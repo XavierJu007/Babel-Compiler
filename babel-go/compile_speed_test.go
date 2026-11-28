@@ -183,7 +183,7 @@ func TestProxyEarlySkipsAuditWhenCandidateNotShorter(t *testing.T) {
 func TestDeepSeekThinkingControlsAndProbeForwarding(t *testing.T) {
 	isolateCompilerState(t)
 
-	// 1) DeepSeek model/endpoint uses thinking:{"type":"disabled"} exclusively without mixing reasoning_effort.
+	// 1) Official DeepSeek endpoint uses thinking:{"type":"disabled"} exclusively without mixing reasoning_effort.
 	dsBody := map[string]any{}
 	applyThinkingControls(dsBody, Profile{
 		BaseURL:         "https://api.deepseek.com/chat/completions",
@@ -192,31 +192,42 @@ func TestDeepSeekThinkingControlsAndProbeForwarding(t *testing.T) {
 		ReasoningEffort: "low",
 	})
 	if len(dsBody) != 1 {
-		t.Fatalf("expected only thinking field for DeepSeek no-thinking, got %+v", dsBody)
+		t.Fatalf("expected only thinking field for official DeepSeek no-thinking, got %+v", dsBody)
 	}
 	thinkingObj, ok := dsBody["thinking"].(map[string]any)
 	if !ok || thinkingObj["type"] != "disabled" {
-		t.Fatalf("unexpected DeepSeek thinking payload: %+v", dsBody)
+		t.Fatalf("unexpected official DeepSeek thinking payload: %+v", dsBody)
 	}
 
-	// reasoning_effort="none" on DeepSeek model also maps cleanly to thinking.type=disabled.
+	// reasoning_effort="none" on official DeepSeek endpoint also maps cleanly to thinking.type=disabled.
 	dsNone := map[string]any{}
-	applyThinkingControls(dsNone, Profile{Model: "deepseek-v4.1-flash", ReasoningEffort: "none"})
+	applyThinkingControls(dsNone, Profile{BaseURL: "https://api.deepseek.com/v1", Model: "deepseek-v4.1-flash", ReasoningEffort: "none"})
 	if len(dsNone) != 1 || dsNone["thinking"].(map[string]any)["type"] != "disabled" {
-		t.Fatalf("expected reasoning_effort=none on deepseek model to emit thinking.type=disabled: %+v", dsNone)
+		t.Fatalf("expected reasoning_effort=none on official DeepSeek host to emit thinking.type=disabled: %+v", dsNone)
 	}
 
-	// Non-none effort on DeepSeek without disable_thinking keeps reasoning_effort only.
+	// Non-none effort on official DeepSeek endpoint without disable_thinking keeps reasoning_effort only.
 	dsLow := map[string]any{}
-	applyThinkingControls(dsLow, Profile{Model: "deepseek-flash", ReasoningEffort: "low"})
+	applyThinkingControls(dsLow, Profile{BaseURL: "https://api.deepseek.com/chat/completions", Model: "deepseek-flash", ReasoningEffort: "low"})
 	if dsLow["reasoning_effort"] != "low" || dsLow["thinking"] != nil {
-		t.Fatalf("expected reasoning_effort=low only: %+v", dsLow)
+		t.Fatalf("expected reasoning_effort=low only on official DeepSeek host: %+v", dsLow)
 	}
 
-	// Generic endpoint with DisableThinking=true and empty ReasoningEffort includes thinking.type=disabled too.
+	// Third-party/local gateway serving DeepSeek includes reasoning_effort="none" plus thinking flags.
+	gwBody := map[string]any{}
+	applyThinkingControls(gwBody, Profile{BaseURL: "http://127.0.0.1:3425/v1/chat/completions", Model: "auto-deepseek-v4-1-flash", DisableThinking: true})
+	kwargsGW, _ := gwBody["chat_template_kwargs"].(map[string]any)
+	if gwBody["reasoning_effort"] != "none" ||
+		gwBody["thinking"].(map[string]any)["type"] != "disabled" ||
+		gwBody["enable_thinking"] != false ||
+		kwargsGW["enable_thinking"] != false {
+		t.Fatalf("expected combined no-thinking controls for local/third-party gateway: %+v", gwBody)
+	}
+
+	// Generic endpoint with DisableThinking=true and empty ReasoningEffort includes reasoning_effort=none & thinking.type=disabled.
 	genericBody := map[string]any{}
 	applyThinkingControls(genericBody, Profile{BaseURL: "https://gateway.example/v1/chat/completions", Model: "qwen3-flash", DisableThinking: true})
-	if genericBody["enable_thinking"] != false || genericBody["thinking"].(map[string]any)["type"] != "disabled" {
+	if genericBody["reasoning_effort"] != "none" || genericBody["enable_thinking"] != false || genericBody["thinking"].(map[string]any)["type"] != "disabled" {
 		t.Fatalf("expected generic disable_thinking flags: %+v", genericBody)
 	}
 
@@ -263,8 +274,8 @@ func TestDeepSeekThinkingControlsAndProbeForwarding(t *testing.T) {
 	if tk, _ := probeBody["thinking"].(map[string]any); tk["type"] != "disabled" {
 		t.Fatalf("probe did not forward DeepSeek thinking.type=disabled: %+v", probeBody)
 	}
-	if _, mixed := probeBody["reasoning_effort"]; mixed {
-		t.Fatalf("probe mixed reasoning_effort with thinking.disabled on deepseek-flash: %+v", probeBody)
+	if probeBody["reasoning_effort"] != "none" {
+		t.Fatalf("probe to loopback gateway did not forward reasoning_effort=none: %+v", probeBody)
 	}
 
 	badPayload, _ := json.Marshal(map[string]any{

@@ -252,12 +252,12 @@ func TestSimulatedDeepSeekV41Flash2SecondLatencySLA(t *testing.T) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 
-		// Verify deepseek-v4.1-flash receives clean no-thinking payload.
+		// Verify loopback gateway running deepseek-v4.1-flash receives combined no-thinking payload.
 		if tk, _ := body["thinking"].(map[string]any); tk["type"] != "disabled" {
 			t.Errorf("expected thinking={type:disabled} on deepseek-flash, got %+v", body)
 		}
-		if _, hasEffort := body["reasoning_effort"]; hasEffort {
-			t.Errorf("unexpected reasoning_effort mixed with thinking.disabled: %+v", body)
+		if body["reasoning_effort"] != "none" {
+			t.Errorf("expected reasoning_effort=none on loopback gateway: %+v", body)
 		}
 
 		llmCalls.Add(1)
