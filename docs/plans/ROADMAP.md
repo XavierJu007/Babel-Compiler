@@ -109,13 +109,31 @@
 
 ## 2026-11-29 产品化与低延迟打磨（`dev` 分支）
 
-围绕“零语义丢失、无图例高语义密度、目标 `<=2s`（`deepseek-flash` 无思考）”推进了 6 轮工程打磨与回归验证：
+围绕“零语义丢失、零私有码本/零图例高语义密度、目标 `<=2s`（`deepseek-flash` 无思考）”完成工程打磨、真机评测与全链路端到端验证：
 
-- **DeepSeek Flash 无思考协议与英文分段提速**：针对 DeepSeek 端点/模型统一只发送官方 `thinking: {"type":"disabled"}`（避免与 `reasoning_effort` 参数冲突触发 HTTP 400）；修复纯英文多章节编排成父级 `- ` / `* ` 列表时被误判触发二次重写的冗余耗时，补全纯英文重组提示词，并在非流式/流式路径补齐 `分块进度 (chunk_done/chunk_total)` 与有序前缀增量流式推送，同时拦截未授权的新增 `图例:/Legend:/Codebook:` 标题。
-- **确定性语义门禁与 Tier-0 本地无损压缩增强**：扩展 `KiB/MiB/GiB/TiB`、`°C/℃/°F/℉`、`week/month/year` 单位与 `未超过/不高于/高于/低于/more than/fewer than` 等比较算子，新增技术 Header 与 `--flag` 保护；本地引擎新增安全的 HTML 注释剥离、Unicode 水平分隔线清理、全角缩进与 CJK 全角标点邻接空格清除、多轮无损样板句压缩，新增 [product_benchmark_test.go](../../babel-go/product_benchmark_test.go)（含 6 类载荷离线基准、30/60 正反例确定性检查与受控本地夹具 `<=2s` 模拟）。
+- **三路 DeepSeek 无思考协议与 3 块均衡前缀缓存并行**：在 [compile_options.go](../../babel-go/compile_options.go) 区分三类目标协议——官方 `api.deepseek.com` 仅发 `thinking: {"type":"disabled"}`；第三方/本机 OpenAI 兼容 DeepSeek 网关仅发 `reasoning_effort: "none"` + `thinking: {"type":"disabled"}`（省略会触发严格上游 HTTP 400 及 27s–60s 故障转移卡顿的 `enable_thinking` / `chat_template_kwargs`）；非 DeepSeek 通用模型发送完整无思考控制字段。在 [chunk_compile.go](../../babel-go/chunk_compile.go) 与 [restructure.go](../../babel-go/restructure.go) 采用 `chunk_hint` 下沉用户 JSON 信封以保证分块 100% 字节一致的系统提示词（最大化上游 KV 前缀缓存命中），并将章节切分收紧为 `autoSectionMinRunes = 240`、`parallelChunkWorkers = 3`（将 1809 字 SOP 均衡切为 3 块单波并行）。同步收紧 [dialects.go](../../babel-go/dialects.go) 高密度电报式零图例提示词，明确逐字保护前导 YAML frontmatter（`---...---`）、独立起止行多行代码围栏、`timeout <= 3s` 类反引号全文及 `TypeScript`/`PostgreSQL` 等驼峰技术名。
+- **确定性语义门禁、并列模态守卫与抗草稿审计增强**：在 [compiler.go](../../babel-go/compiler.go) 扩展 `KiB/MiB/GiB/TiB`、`°C/℃/°F/℉`、`week/month/year` 单位、`未超过/不高于/高于/低于/more than/fewer than` 比较算子、`coordinatedModalItems` 并列禁止/放行冲突守卫与技术 Header/`--flag` 保护；在审计提示词补充逐动作模态对齐、重叠源区间（`A~B`）保真与禁止把 `missing` 当作通过核查草稿箱的约束；本地无损引擎新增 HTML 注释剥离、Unicode 分隔线清理、全角空白收缩与多轮样板句压缩，新增 [product_benchmark_test.go](../../babel-go/product_benchmark_test.go)。
 - **Go CLI 工程化**：补齐 `-strategy`、`-parallel-chunks`、`-disable-thinking`、`-reasoning-effort`、`-audit-profile`、`-upstream-url`、`-json`、`-probe` 与 `-validate-candidate`，保留跨源凭据隔离与未修改字段不动，见 [cli_test.go](../../babel-go/cli_test.go)。
 - **透明代理延迟可观测与缓存管理**：新增最近 256 次编译的 P50/P95/Max 延迟与 `<=2s` 达标统计、分块 `elapsed_ms` 与 `strategy` 日志记录、`/healthz` 缓存占用指标及不改写配置文件的 `POST /api/config` (`action: "clear_cache"`)，见 [proxy_telemetry_test.go](../../babel-go/proxy_telemetry_test.go)。
-- **Web UI 控制台与浏览器实测修复**：工作台新增 `≤2s 达标` SLA 徽标、连接测试慢响无思考提示、弹窗内缓存占用展示与一键清空、代理 P50/P95/缓存命中看板与 IME 安全全局 `Cmd/Ctrl+Enter` 快捷键；通过实时浏览器交互 QA 定位并修复了 `CompileResp.ElapsedMs` 因 `omitempty` 丢失 `0ms` 快速路径耗时的问题。
+- **Web UI 控制台与浏览器实测修复**：工作台新增 `≤2s 达标` SLA 徽标、连接测试慢响无思考提示、弹窗内缓存占用展示与一键清空、代理 P50/P95/缓存命中看板与 IME 安全全局 `Cmd/Ctrl+Enter` 快捷键；修复 `CompileResp.ElapsedMs` 因 `omitempty` 丢失 `0ms` 快速路径耗时的问题。
 - **`babel-eval` 延迟 SLA 报告**：新增 `--strategy` 参数与 `summary.latency`（P50/P95/Max/`<=2000ms` SLA）自动汇总与离线 CSP HTML 报告复核展示。
 
-注：上述性能与门禁回归均通过 Go 单测、真实本地二进制 HTTP/CLI 集成、精确 `tiktoken-go` 计量、Node UI 测试及本地无密钥浏览器交互验证完成；真实远端模型（如线上 `deepseek-flash` API）的实际延迟与语义通过率仍须由用户提供 API Key 后通过 `./bin/babel -probe` 与 `babel-eval --live pipeline` 实测。
+### 脱敏实机评测摘要（`auto-deepseek-v4-1-flash`，无思考模式）
+
+- **评测元数据**：测试日期 `2026-11-29`；目标模型 `auto-deepseek-v4-1-flash`（经本机 OpenAI 兼容测试网关，开启 `disable_thinking: true`，流式与代理探针实测 `reasoning_tokens == 0`）；验证提交 `89f39a1`（`validate-compare`）与 `3d9db68`（`pipeline` / 6 类载荷 / 流式时延 / 代理与 Web UI 端到端）；策略 `auto` 与 `deep`；精确文本编码 `o200k_base` 与 `cl100k_base`（`tiktoken-go/tokenizer v0.3.0`）；案例集 [eval/cases.jsonl](../../eval/cases.jsonl)（`annotation_status: assistant_drafted_requires_human_review`，`billing_cost: not_measured`，`semantic_accuracy: not_established`）。
+
+| 评测维度 | 初始实机基线 | `dev` 最终实测（`3d9db68` / `89f39a1`） | 关键说明 |
+|---|---|---|---|
+| `refund-sop.source.txt`（1809 字，`-gate`） | `33.7s` / 审计 HTTP 502 / `-9.2%` | `o200k_base`: `1329→972`（**-26.9%**，`3.80s` 含门禁通过；`89f39a1` 曾达 `-28.7%`）；`cl100k_base`: `1789→1230`（**-31.2%**，`4.74s` 通过） | 零私有码本/零图例、零漏阈值、双编码门禁通过 |
+| `eval/cases.jsonl` `pipeline --strategy deep`（30 例，`o200k_base`） | — | 通过率 **30/30 (100%)**、`error=0`、`unknown=0`、保护字面量缺失 **0**、30/30 缩短（`880→710`，净省 **170 tok / -19.3%**） | `compile_stage`: **P50=1166.2ms / P95=1532.1ms / Max=1592.3ms**，`<=2s` 达标率 **100%** |
+| `eval/cases.jsonl` `pipeline --strategy auto`（30 例，`o200k_base`） | — | 通过率 **30/30 (100%)** | `compile_stage`: **P50=2.2ms / P95=4.9ms / Max=5.7ms**（0 LLM 调用）；端到端 P95 `1477.6ms` |
+| `eval/cases.jsonl` `validate-compare`（30 正 + 60 反 = 90 请求，`89f39a1`） | — | 总体 `89/90 (98.9%)`、定向反例拦截 **60/60 (100%)**、`error=0`、`unknown=0` | `P50=1013.5ms / P95=1493.6ms / Max=1654.8ms`（`100% <=2s`） |
+| 6 类典型载荷实测（`o200k_base` / `cl100k_base`） | 未全面覆盖 | 1. 长中文 SOP `-26.9%/-31.2%`；2. 英文 Coding Agent `-11.8%/-8.9%`（纯编译 `1765ms`，0 汉字，保留 `TypeScript`）；3. 中英 API 契约 `-15.4%/-24.7%`（100% 原样保留 YAML frontmatter 与多行 JSON 围栏）；4. Pretty JSON `local_fast` `-35.5%/-37.0%`；5/6. 短约束与已紧凑巴别树 `passthrough` `0%`（零膨胀） | 全部 6 类在 `-strategy auto` 下零膨胀且 `-gate` 通过 |
+| 流式物理时延拆解（`stream=true`, `reasoning_tokens=0`） | 仅见整体卡顿 | 小提示（~100 字）：TTFT `1061–1224ms`、解码 `81–109 tok/s`、总耗时 `1.46–1.63s`；520 字单块：TTFT `1088–1214ms`、解码 `148–197 tok/s`、总耗时 `2.21–2.48s` | 证明 1809 字 SOP 单次生成理论下界约 `6.8s`，3 块单波并行理论下界约 `3.1–3.9s` |
+| 透明代理与 Web UI 端到端实测 | 未实机联调 | 代理异步预热 `1ms` 放行 + 后台双缓存入库；Dry-Run 命中预计可省 `199 tok`；热双缓存采用 `0ms`，实测上游整段 `prompt_tokens 190→127 (-33.2%)`；英文冷同步采用 `110→98 (-10.9%)`；`upstream_error_total=0` | Web UI 流式深度编译 `101→81 (-19.8%, 2.82s)`、代理遥测与一键清缓存 `2→0` 全程 **0** 控制台报错 |
+
+- **已知边界与说明**：
+  1. 测试期间观测到自动路由模型池 `auto-deepseek-v4-1-flash` 偶发上游单节点故障转移慢尾（`25s–60s` 请求头超时），属网关上游池抖动而非本地编译/传输阻塞；CLI 遇到单块 60s 超时后按设计安全报错退出，透明代理则受 `compile_budget=5s` 保护自动回退原文透传，不拖垮上游业务请求。
+  2. `auto-deepseek-v4-1-flash` 在无思考模式下执行非缓存 CLI `-gate` 审计时，对已缓存 `已支付未发货|已签收<=7d且未拆封` 这类混合布尔优先级表达偶发保守疑虑；服务/代理模式对通过校验的候选启用生成+校验双缓存（`0ms` 命中），规避重复随机判定。
+  3. 超过 1500 字的多章长文在单波并行下受 `TTFT ~1.1s` 与 `~170 tok/s` 解码吞吐物理限制，冷启动全章生成+全文对照审计无法压入 `<=2s`，但常规单段提示词 `compile_stage` 稳定保持 `P50 ~1.17s / P95 ~1.53s`，代理热缓存命中为 `0ms`。
+  4. `eval/cases.jsonl` 仍为助手草拟待人工复核集合，且上述精确 `o200k_base`/`cl100k_base` 计数与案例通过率不代表跨模型计费账单或完整语义形式化证明。
