@@ -15,16 +15,16 @@ const (
 	parallelChunkThreshold     = 2000
 	chunkTargetRunes           = 1000
 	chunkMinRunes              = 600
-	autoSectionChunkThreshold  = 900
-	autoSectionTargetRunes     = 420
-	autoSectionMinRunes        = 240
+	autoSectionChunkThreshold = 900
+	autoSectionTargetRunes    = 440
+	autoSectionMinRunes       = 140
 	parallelChunkThresholdEN   = 5000
 	chunkTargetRunesEN         = 2500
 	chunkMinRunesEN            = 1400
 	autoSectionChunkThresholdEN = 2800
 	autoSectionTargetRunesEN   = 1200
 	autoSectionMinRunesEN      = 600
-	parallelChunkWorkers       = 6
+	parallelChunkWorkers       = 4
 	defaultChunkMaxConcurrency = 16
 )
 
@@ -281,12 +281,20 @@ func runParallelChunkGenerationWithHooks(ctx context.Context, p Profile, dialect
 					errs[idx] = err
 					return
 				}
-				chunkDialect := dialect
-				if continuationHint && idx > 0 {
-					if englishOnly {
-						chunkDialect.Prompt = dialect.Prompt + fmt.Sprintf("\n\n[Chunk Continuation] Part %d/%d: compress only this section in terse telegraphic English (ZERO Chinese characters); do not repeat the global document header.", idx+1, len(chunks))
+				chunkHint := ""
+				if continuationHint {
+					if idx == 0 {
+						if englishOnly {
+							chunkHint = fmt.Sprintf("Part 1/%d of a multi-section doc: compress only this section in terse English; use short reorganized headings (do not copy full source chapter titles).", len(chunks))
+						} else {
+							chunkHint = fmt.Sprintf("长文档第1/%d段:仅压缩本段;每类主题仅用1个2~3字新语义标签建├分支(严禁照抄原文完整章节名),禁止把每个编号条都单独写成├行,按主题合并为1~2个├/└块并用;同行串联,目标降Token>=35%%。", len(chunks))
+						}
 					} else {
-						chunkDialect.Prompt = dialect.Prompt + fmt.Sprintf("\n\n【分块续写】本段是长文档第 %d/%d 部分：仅精炼本段规则并用 `├` / `╰` 分支承接上文，禁止重复整篇总标题或前文共同主体。", idx+1, len(chunks))
+						if englishOnly {
+							chunkHint = fmt.Sprintf("Part %d/%d continuation: compress only this section in terse English (ZERO Chinese); do not repeat the global document header or copy full source chapter titles.", idx+1, len(chunks))
+						} else {
+							chunkHint = fmt.Sprintf("长文档第%d/%d段续写:仅压缩本段并用├或└承接,每类主题仅用1个2~3字新语义标签(严禁照抄原文完整章节名或作首行标题如勿写执行流程:/职责边界:),禁止把每个编号条都单独写成├行,按主题合并为1~2个├/└块并用;同行串联,禁重复总标题,目标降Token>=35%%。", idx+1, len(chunks))
+						}
 					}
 				}
 				// 使用独立的分块信号量，避免与外层 proxyCompileSem 形成嵌套死锁。
@@ -302,7 +310,7 @@ func runParallelChunkGenerationWithHooks(ctx context.Context, p Profile, dialect
 					errs[idx] = fmt.Errorf("编译并发队列繁忙，分块编译已中止")
 					return
 				}
-				results[idx], errs[idx] = generateBabelCandidate(chunkCtx, p, chunkDialect, chunks[idx])
+				results[idx], errs[idx] = generateBabelCandidateWithHint(chunkCtx, p, dialect, chunks[idx], chunkHint)
 				release()
 				if errs[idx] != nil {
 					cancel()

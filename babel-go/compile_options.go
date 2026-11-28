@@ -65,11 +65,16 @@ func isOfficialDeepSeekHost(baseURL string) bool {
 	return host == "deepseek.com" || strings.HasSuffix(host, ".deepseek.com")
 }
 
+func isDeepSeekModel(model string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(model)), "deepseek")
+}
+
 // applyThinkingControls 按目标服务端协议注入无思考/低推理控制字段。
 // 默认未配置时保持请求体零改动；
 // - 官方 DeepSeek 域名（api.deepseek.com）仅发送 `thinking: {"type":"disabled"}`，避免与 reasoning_effort 冲突 400；
-// - 其他 OpenAI 兼容网关/本地代理在开启 DisableThinking 时同时发送 reasoning_effort:"none"、thinking.type:"disabled"、
-//   enable_thinking:false 与 chat_template_kwargs.enable_thinking:false，确保各类路由都能关闭思考链。
+// - 本地/第三方兼容网关上的 DeepSeek 模型仅发送 reasoning_effort（关闭思考时为 "none"）与 thinking.type:"disabled"，
+//   不发送 enable_thinking / chat_template_kwargs，防止严格 DeepSeek 上游节点返回 400 触发路由重试；
+// - 其他非 DeepSeek 模型保持全量兼容字段（reasoning_effort + enable_thinking + chat_template_kwargs + thinking）。
 func applyThinkingControls(reqBody map[string]any, p Profile) {
 	effort := normalizeReasoningEffort(p.ReasoningEffort)
 	if !p.DisableThinking && effort == "" {
@@ -81,6 +86,17 @@ func applyThinkingControls(reqBody map[string]any, p Profile) {
 			return
 		}
 		reqBody["reasoning_effort"] = effort
+		return
+	}
+	if isDeepSeekModel(p.Model) {
+		if effort != "" {
+			reqBody["reasoning_effort"] = effort
+		} else if p.DisableThinking {
+			reqBody["reasoning_effort"] = "none"
+		}
+		if p.DisableThinking && (effort == "" || effort == "none") {
+			reqBody["thinking"] = map[string]any{"type": "disabled"}
+		}
 		return
 	}
 	if effort != "" {

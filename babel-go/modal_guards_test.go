@@ -81,8 +81,25 @@ func TestModalGuardUncertainCandidateDoesNotBecomeKnownConflict(t *testing.T) {
 
 func TestConditionalNegationDoesNotConflictWithAnotherScope(t *testing.T) {
 	original := "单笔不超过99元时无需审批；未经审批不得导出原始明细。"
-	candidate := "单笔≤99元: 无需审批; 未经审批→禁止导出原始明细。"
-	if issues := checkDeterministicInvariants(original, candidate, nil); len(issues) != 0 {
-		t.Fatalf("approval prerequisite was confused with an exemption in another scope: %v", issues)
+	for _, candidate := range []string{
+		"单笔≤99元: 无需审批; 未经审批→禁止导出原始明细。",
+		"单笔<=99元:免批;未经审批->禁导出原始明细",
+	} {
+		if issues := checkDeterministicInvariants(original, candidate, nil); len(issues) != 0 {
+			t.Fatalf("approval prerequisite was confused with an exemption in another scope (%q): %v", candidate, issues)
+		}
+	}
+}
+
+func TestCoordinatedProhibitionSwallowingPermissionRejected(t *testing.T) {
+	source := "不得修改生产数据，不得删除审计日志，也不得将未验证的猜测写入已确认漏洞清单。允许读取测试环境日志。"
+	valid := "禁止修改生产数据、删除审计日志、将未验证猜测列入已确认漏洞清单；允许读取测试环境日志。"
+	if issues := checkDeterministicInvariants(source, valid, nil); len(issues) != 0 {
+		t.Fatalf("unexpected conflict on valid coordinated candidate: %v", issues)
+	}
+	mutant := "禁止修改生产数据、删除审计日志和读取测试环境日志；未验证猜测不得列入已确认漏洞清单。"
+	issues := checkDeterministicInvariants(source, mutant, nil)
+	if len(issues) == 0 {
+		t.Fatal("coordinated prohibition swallowing an explicit permission was not rejected")
 	}
 }

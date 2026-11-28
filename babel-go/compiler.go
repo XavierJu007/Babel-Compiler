@@ -27,17 +27,18 @@ const verifyGatePrompt = `你是编译候选的语义对照审阅器。用户消
 逐条对照，发现缺失、新增、冲突或无法确定的表达都应不通过：
 1. 主体、动作、对象、条件、例外、作用域、先后次序、量词与不确定性；
 2. 所有业务数值、比较符、单位及它们绑定的字段；出现相同数字不等于保留相同约束。未被引用的纯章节/列表编号可省，实际执行顺序仍须保留；被引用步骤号、代码/引文内的编号和指定输出格式不能丢；
-3. 分别检查每条禁止、义务、许可和事实否定。禁止不得变成尚未，允许不得变成必须；单个 ! 或 ¬ 不能证明全部约束都保留；
+3. 逐动作核对每条禁止、义务（must/必须）、许可（may/允许）、建议（should/建议）和事实否定：禁止不得变成尚未，义务不得弱化为许可或建议（如 must X→MAY X），许可或建议不得强化为义务（如 may/should X→MUST X），严禁动作间模态互换或把允许项并入“禁止A、B和C”等并列禁止范围；单个 ! 或 ¬ 不能证明全部约束都保留；
 4. 技术字面量、参数名、枚举、路径、代码、Payload、实际JSON字符串及明确要求原样的文本，禁止自动修正；普通自然语言条件或说明不会仅因加了引号就变成逐字契约，可以等义压成关系式或去掉装饰性空格/引号，但固定返回值不能改名，条件和作用域不得改变；
 5. 不新增需要私有词表才能读懂的代号，保留原有变量和公共术语。候选须包含理解其关系所需的上下文。
 候选可以是高密度关系式、短语或树形结构；不要求完整句子或与原文逐句同序。按候选自身的标题、缩进、括号及相邻关系读取共享主体、谓词和作用域；这些明确写出的上下文不属于信息缺失。公共符号、常用缩写、混合语言、紧凑枚举与省略虚词本身不是失败原因；仅用于组织段落的编号也不是新增业务数值。仍须核实分支、全称/存在、并行/顺序、必要/充分及模态；不能从原文替候选补齐含糊或缺失的关系，也不能用符号数量代替完整性判断。
 以下巴别语等价简写不算歧义或缺失（不可因此拒判）：
 - <= / ≤ 等价于不超过/未超过/至多；>= / ≥ 等价于不低于/不少于/至少；> 等价于超过/高于；< 等价于低于；
-- ~ / - / [A,B] 等价于“至/到/between A and B”（若原文自身未明示区间开闭端点，候选同形写成 A~B、A-B 或 [A,B] 不算缺失）；
-- 条件与枚举语境中 | 等价于“或”；∧ / & / + 等价于“且/与/并”；→ 等价于“则/时触发/导致”；
-- h / min / s / d / req/s 等价于小时/分钟/秒/天/每秒…次请求；禁 / 须 / 免 分别等价于禁止·不得 / 必须·需 / 无需（原文事实性限制写为“不”或“禁”且动作对象未变时视为等价）。
+- ~ / - / [A,B] 等价于“至/到/between A and B”（若原文自身未明示区间开闭端点或相邻区间端点重叠如 A~B 与 B~C，候选忠实保留同形写法不算冲突或缺失）；
+- 条件与枚举语境中 | 等价于“或”；∧ / & / + 等价于“且/与/并”；-> / → 等价于“则/时触发/导致”；
+- h / min / s / d / req/s 等价于小时/分钟/秒/天/每秒…次请求；禁 / 须 / 免 分别等价于禁止·不得 / 必须·需 / 无需（原文事实性限制写为“不”或“禁”且动作对象未变时视为等价）；
+- 同一语境已明确列出双方主体时，“不证明/未确认任一方向因果”等价于“不能证明A导致B，也不能证明相反方向”。
 这次对照不是形式证明，也不是只见候选的独立阅读实验。仅当存在真实语义缺失、新增、冲突或歧义时返回 false。
-missing 数组只能写入真正导致 pass 为 false 的实质性缺陷（漏约束、改阈值、反否定、丢例外或擅改技术字面量）；绝不可把“已保留/等价/尚可/原文未明确”的逐条核对说明写入 missing。无实质缺陷时必须输出 {"pass": true, "missing": []}。
+严禁把 missing 当作逐条核对草稿箱！默读比对完再输出 JSON：若无实质缺陷（漏约束、改阈值、反否定、丢例外、擅改字面量），直接输出 {"pass": true, "missing": []} 并立即结束；仅在发现真实缺陷时输出 {"pass": false, "missing": ["简短缺陷<=40字"]}，missing 中绝对禁止写入“保留/已保留/等价/尚可/绑定正确/原文同样/非新增/OK”等任何非缺陷说明。
 只输出一个 JSON 对象；必须同时包含 boolean 类型的 pass 和 string[] 类型的 missing。不要代码围栏或其他文字：
 {"pass": true, "missing": []}
 或
@@ -643,7 +644,22 @@ func localModalScope(s string, position int) (string, bool) {
 		_, width := utf8.DecodeRuneInString(prefix[boundary:])
 		prefix = prefix[boundary+width:]
 	}
-	return normalizeClause(strings.TrimRight(strings.TrimSpace(prefix), "→⇒ ")), scopeKnown
+	scopePrefix := strings.TrimRight(strings.TrimSpace(prefix), "→⇒ ")
+	for strings.HasSuffix(scopePrefix, "->") {
+		scopePrefix = strings.TrimSpace(strings.TrimSuffix(scopePrefix, "->"))
+		scopePrefix = strings.TrimRight(scopePrefix, "→⇒ ")
+	}
+	return normalizeClause(scopePrefix), scopeKnown
+}
+
+var coordinatedModalSplitRE = regexp.MustCompile(`(?i)[、|/]|以及|[和及]|\s+(?:and|or)\s+`)
+
+func coordinatedModalItems(rawBody string) []string {
+	parts := coordinatedModalSplitRE.Split(rawBody, -1)
+	if len(parts) < 2 {
+		return nil
+	}
+	return parts
 }
 
 func constraintClauses(s string) []constraintClause {
@@ -654,22 +670,31 @@ func constraintClauses(s string) []constraintClause {
 		if i+1 < len(matches) {
 			end = matches[i+1][0]
 		}
-		body := s[loc[1]:end]
-		if stop := strings.IndexAny(body, "，,。;；\n\r！？"); stop >= 0 {
-			body = body[:stop]
+		rawBody := s[loc[1]:end]
+		if stop := strings.IndexAny(rawBody, "，,。;；\n\r！？"); stop >= 0 {
+			rawBody = rawBody[:stop]
 		}
-		body = strings.TrimSpace(body)
+		rawBody = strings.TrimSpace(rawBody)
 		for _, suffix := range []string{"并且", "而且", "并", "且", "and", "or", "&", "∧"} {
-			body = strings.TrimSpace(strings.TrimSuffix(body, suffix))
+			rawBody = strings.TrimSpace(strings.TrimSuffix(rawBody, suffix))
 		}
-		body = normalizeClause(body)
+		marker := s[loc[0]:loc[1]]
+		kind := constraintKind(marker)
+		body := normalizeClause(rawBody)
 		if body != "" {
 			// A matching action under a different local condition is not a proven
 			// conflict. Mixed-language rewrites may express the original action
 			// elsewhere; semantic comparison must decide these scoped cases.
 			scope, known := localModalScope(s, loc[0])
-			clauses = append(clauses, constraintClause{Kind: constraintKind(s[loc[0]:loc[1]]),
-				Body: body, Marker: s[loc[0]:loc[1]], Scope: scope, ScopeKnown: known})
+			clauses = append(clauses, constraintClause{Kind: kind,
+				Body: body, Marker: marker, Scope: scope, ScopeKnown: known})
+			for _, part := range coordinatedModalItems(rawBody) {
+				norm := normalizeClause(part)
+				if norm != "" && norm != body && utf8.RuneCountInString(norm) >= 4 {
+					clauses = append(clauses, constraintClause{Kind: kind,
+						Body: norm, Marker: marker, Scope: scope, ScopeKnown: known})
+				}
+			}
 		}
 	}
 	return clauses

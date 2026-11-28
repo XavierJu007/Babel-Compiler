@@ -193,12 +193,12 @@ func TestCLIProbeDeepSeekNoThinkingAndJSON(t *testing.T) {
 	mu.Lock()
 	thinking, _ := capturedBody["thinking"].(map[string]any)
 	effort := capturedBody["reasoning_effort"]
-	enableThinking, hasEnableThinking := capturedBody["enable_thinking"]
-	kwargs, _ := capturedBody["chat_template_kwargs"].(map[string]any)
+	_, hasEnableThinking := capturedBody["enable_thinking"]
+	_, hasKwargs := capturedBody["chat_template_kwargs"]
 	mu.Unlock()
 	if thinking == nil || thinking["type"] != "disabled" || effort != "none" ||
-		!hasEnableThinking || enableThinking != false || kwargs == nil || kwargs["enable_thinking"] != false {
-		t.Fatalf("expected full no-thinking fields on loopback gateway, got %+v", capturedBody)
+		hasEnableThinking || hasKwargs {
+		t.Fatalf("expected reasoning_effort=none + thinking=disabled without enable_thinking for DeepSeek gateway model, got %+v", capturedBody)
 	}
 
 	atomic.StoreInt32(&returnCode, http.StatusUnauthorized)

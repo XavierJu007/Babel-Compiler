@@ -213,15 +213,19 @@ func TestDeepSeekThinkingControlsAndProbeForwarding(t *testing.T) {
 		t.Fatalf("expected reasoning_effort=low only on official DeepSeek host: %+v", dsLow)
 	}
 
-	// Third-party/local gateway serving DeepSeek includes reasoning_effort="none" plus thinking flags.
+	// Third-party/local gateway serving DeepSeek includes reasoning_effort="none" + thinking.type="disabled",
+	// and omits enable_thinking / chat_template_kwargs so strict DeepSeek upstreams do not HTTP 400.
 	gwBody := map[string]any{}
 	applyThinkingControls(gwBody, Profile{BaseURL: "http://127.0.0.1:3425/v1/chat/completions", Model: "auto-deepseek-v4-1-flash", DisableThinking: true})
-	kwargsGW, _ := gwBody["chat_template_kwargs"].(map[string]any)
 	if gwBody["reasoning_effort"] != "none" ||
-		gwBody["thinking"].(map[string]any)["type"] != "disabled" ||
-		gwBody["enable_thinking"] != false ||
-		kwargsGW["enable_thinking"] != false {
-		t.Fatalf("expected combined no-thinking controls for local/third-party gateway: %+v", gwBody)
+		gwBody["thinking"].(map[string]any)["type"] != "disabled" {
+		t.Fatalf("expected reasoning_effort=none and thinking.type=disabled for DeepSeek gateway: %+v", gwBody)
+	}
+	if _, hasEnable := gwBody["enable_thinking"]; hasEnable {
+		t.Fatalf("did not expect enable_thinking on DeepSeek gateway model: %+v", gwBody)
+	}
+	if _, hasKwargs := gwBody["chat_template_kwargs"]; hasKwargs {
+		t.Fatalf("did not expect chat_template_kwargs on DeepSeek gateway model: %+v", gwBody)
 	}
 
 	// Generic endpoint with DisableThinking=true and empty ReasoningEffort includes reasoning_effort=none & thinking.type=disabled.

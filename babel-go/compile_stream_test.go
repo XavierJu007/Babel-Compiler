@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -440,5 +442,69 @@ func TestCompileStreamEmitsOrderedParallelChunksAndErrorStats(t *testing.T) {
 	stats, _ := errEvent["stats"].(map[string]any)
 	if stats == nil || stats["measurement_encoding"] != "o200k_base" || stats["original_tokens"].(float64) <= 0 {
 		t.Fatalf("missing stats in SSE error: %+v", errEvent)
+	}
+}
+
+func TestParallelChunksPreserveIdenticalSystemPromptAndSplitBalancedSections(t *testing.T) {
+	sopBytes, err := os.ReadFile(filepath.Join("..", "docs", "examples", "refund-sop.source.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolateCompilerState(t)
+	sop := string(sopBytes)
+	chunks := selectChunksForReq(CompileReq{Text: sop, Strategy: "deep", ParallelChunks: true})
+	if len(chunks) != 4 {
+		t.Fatalf("expected refund-sop to split into 4 balanced section chunks, got %d", len(chunks))
+	}
+	if len(chunks) > parallelChunkWorkers {
+		t.Fatalf("chunks (%d) exceed parallelChunkWorkers (%d)", len(chunks), parallelChunkWorkers)
+	}
+	if strings.Join(chunks, "") != sop {
+		t.Fatal("refund-sop section chunking lost or reordered bytes")
+	}
+
+	var mu sync.Mutex
+	var sysPrompts []string
+	var chunkHints []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		input := decodeCompilerInput(t, body.Messages[1].Content)
+		mu.Lock()
+		sysPrompts = append(sysPrompts, body.Messages[0].Content)
+		chunkHints = append(chunkHints, input.ChunkHint)
+		mu.Unlock()
+		writeModelContent(w, "├规则A:动作A\n└规则B:动作B")
+	}))
+	defer srv.Close()
+
+	dialect, err := composeDialect("", nil, sop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := runParallelChunkGenerationWithHooks(
+		context.Background(),
+		Profile{Name: "test", APIKey: "k", BaseURL: srv.URL, Model: "m"},
+		dialect,
+		sop,
+		chunks,
+		true,
+		chunkStreamHooks{},
+	)
+	if err != nil || out == "" {
+		t.Fatalf("parallel generation failed: err=%v out=%q", err, out)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sysPrompts) != 4 {
+		t.Fatalf("expected 4 chunk requests, got %d", len(sysPrompts))
+	}
+	for i, sp := range sysPrompts {
+		if sp != dialect.Prompt {
+			t.Fatalf("chunk %d mutated system prompt (breaks upstream KV prefix cache)", i)
+		}
+		if strings.TrimSpace(chunkHints[i]) == "" {
+			t.Fatalf("chunk %d omitted chunk_hint in user JSON envelope", i)
+		}
 	}
 }

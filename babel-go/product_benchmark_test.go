@@ -76,6 +76,7 @@ func TestEvalCorpusGuardsZeroFalsePositivesAndMutantInterception(t *testing.T) {
 	for _, mustCatch := range []string{
 		"zh-condition-not-fact/mutant-2",
 		"zh-biconditional/mutant-2",
+		"zh-multiple-prohibitions/mutant-2",
 		"zh-threshold-range/mutant-1",
 		"zh-threshold-range/mutant-2",
 		"en-retries-and-time/mutant-1",

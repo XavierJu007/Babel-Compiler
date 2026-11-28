@@ -34,10 +34,15 @@ type babelCompilerInput struct {
 	Original       string `json:"original"`
 	DomainGuidance string `json:"domain_guidance"`
 	Candidate      string `json:"candidate,omitempty"`
+	ChunkHint      string `json:"chunk_hint,omitempty"`
 }
 
 func generateBabelCandidate(ctx context.Context, p Profile, dialect Dialect, original string) (string, error) {
-	data, _ := json.Marshal(babelCompilerInput{Original: original, DomainGuidance: dialect.Guidance})
+	return generateBabelCandidateWithHint(ctx, p, dialect, original, "")
+}
+
+func generateBabelCandidateWithHint(ctx context.Context, p Profile, dialect Dialect, original, chunkHint string) (string, error) {
+	data, _ := json.Marshal(babelCompilerInput{Original: original, DomainGuidance: dialect.Guidance, ChunkHint: chunkHint})
 	raw, err := callLLMContext(ctx, p, dialect.Prompt, string(data), 0.1)
 	if err != nil {
 		return compactDSL(raw), err
@@ -52,7 +57,7 @@ func generateBabelCandidate(ctx context.Context, p Profile, dialect Dialect, ori
 	if err := ctx.Err(); err != nil {
 		return candidate, err
 	}
-	data, _ = json.Marshal(babelCompilerInput{Original: original, DomainGuidance: dialect.Guidance, Candidate: candidate})
+	data, _ = json.Marshal(babelCompilerInput{Original: original, DomainGuidance: dialect.Guidance, Candidate: candidate, ChunkHint: chunkHint})
 	raw, err = callLLMContext(ctx, p, dialect.Prompt+"\n\n"+rewriteInstructionFor(original), string(data), 0.1)
 	if err != nil {
 		if strings.TrimSpace(raw) != "" {
