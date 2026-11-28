@@ -563,6 +563,15 @@ func normalizeCompileStrategy(raw string) string {
 	}
 }
 
+func validateCompileStrategy(raw string) error {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto", "local", "deep":
+		return nil
+	default:
+		return fmt.Errorf("未知编译策略 %q；仅支持 auto / local / deep", raw)
+	}
+}
+
 // buildLocalFastCompileResp 构造短文本直通或本地无损压缩的完整 CompileResp。
 func buildLocalFastCompileResp(original, compiled, dialectName, encoding, strategy, reason string, cacheHit bool) (CompileResp, error) {
 	out := CompileResp{

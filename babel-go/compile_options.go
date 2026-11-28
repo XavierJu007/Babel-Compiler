@@ -118,6 +118,21 @@ func resolveCompileProfile(cfg Config, req CompileReq) (Profile, error) {
 	if req.AuditProfile != nil {
 		p.AuditProfile = strings.TrimSpace(*req.AuditProfile)
 	}
+	if req.DisableThinking != nil {
+		p.DisableThinking = *req.DisableThinking
+	}
+	if req.ReasoningEffort != nil {
+		if err := validateReasoningEffort(*req.ReasoningEffort); err != nil {
+			return Profile{}, err
+		}
+		p.ReasoningEffort = *req.ReasoningEffort
+	}
+	if err := validateCompileStrategy(req.Strategy); err != nil {
+		return Profile{}, err
+	}
+	if err := validateReasoningEffort(p.ReasoningEffort); err != nil {
+		return Profile{}, err
+	}
 	p.TokenEncoding = normalizeTokenEncoding(p.TokenEncoding)
 	p.ValidationMode = normalizeValidationMode(p.ValidationMode)
 	p.ReasoningEffort = normalizeReasoningEffort(p.ReasoningEffort)
@@ -125,9 +140,6 @@ func resolveCompileProfile(cfg Config, req CompileReq) (Profile, error) {
 		return Profile{}, err
 	}
 	if err := validateValidationMode(p.ValidationMode); err != nil {
-		return Profile{}, err
-	}
-	if err := validateReasoningEffort(p.ReasoningEffort); err != nil {
 		return Profile{}, err
 	}
 	if p.ValidationMode == "blind" {

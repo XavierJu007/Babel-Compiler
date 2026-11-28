@@ -63,6 +63,8 @@ type CompileReq struct {
 	ValidationMode   string   `json:"validation_mode,omitempty"`
 	ReaderProfile    *string  `json:"reader_profile,omitempty"`
 	AuditProfile     *string  `json:"audit_profile,omitempty"`
+	DisableThinking  *bool    `json:"disable_thinking,omitempty"`
+	ReasoningEffort  *string  `json:"reasoning_effort,omitempty"`
 	// SkipAuditIfNotShorter 仅供代理路径：候选不短于原文时无需再跑模型审计。
 	SkipAuditIfNotShorter bool `json:"-"`
 	// proxyPath 标记请求来自 /v1/* 透明代理，用于启用校验缓存等代理专属优化。
