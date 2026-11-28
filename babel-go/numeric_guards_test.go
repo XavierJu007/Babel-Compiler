@@ -157,3 +157,47 @@ func TestNumericGuardRateUnits(t *testing.T) {
 	}
 }
 
+func TestNumericGuardHardenedUnitsAndOperators(t *testing.T) {
+	for _, tc := range []struct{ name, source, equiv, mutated string }{
+		{
+			name:    "celsius vs fahrenheit",
+			source:  "温度 >= -5.0 °C 且未超过 40 ℃。",
+			equiv:   "温度≥-5.0℃∧温度<=40°C。",
+			mutated: "温度 >= -5.0 °F 且未超过 40 °C。",
+		},
+		{
+			name:    "binary byte units KiB vs MiB",
+			source:  "单块大小不得低于 64 KiB 且不高于 16 MiB。",
+			equiv:   "块大小: >=64KiB ∧ <=16MiB。",
+			mutated: "块大小: >=64MiB ∧ <=16MiB。",
+		},
+		{
+			name:    "calendar durations weeks months years",
+			source:  "保留快照至少 2 周、日志 6 个月、审计归档 3 年。",
+			equiv:   "快照>=2weeks; 日志=6months; 归档=3years。",
+			mutated: "快照>=2months; 日志=6months; 归档=3years。",
+		},
+		{
+			name:    "chinese and english comparison phrases",
+			source:  "超时未超过 30 秒，成功率高于 95%，延迟低于 200ms。",
+			equiv:   "超时<=30s, 成功率>95%, 延迟<200ms。",
+			mutated: "超时<30s, 成功率>95%, 延迟<200ms。",
+		},
+		{
+			name:    "english no more than / no less than / more than",
+			source:  "Allow no more than 5 retries, no less than 2 approvals, and reject payloads more than 10 MiB.",
+			equiv:   "retries<=5; approvals>=2; payload>10MiB->reject.",
+			mutated: "retries<5; approvals>=2; payload>10MiB->reject.",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if issues := checkDeterministicInvariants(tc.source, tc.equiv, nil); len(issues) != 0 {
+				t.Fatalf("equivalent numeric rewrite rejected: %v", issues)
+			}
+			if issues := checkDeterministicInvariants(tc.source, tc.mutated, nil); len(issues) == 0 {
+				t.Fatalf("mutated numeric unit/operator escaped local check: %q -> %q", tc.source, tc.mutated)
+			}
+		})
+	}
+}
+

@@ -17,10 +17,10 @@ const (
 )
 
 var (
-	localHRRuleRE      = regexp.MustCompile(`^(?:-[ \t]*){3,}$|^(?:=[ \t]*){3,}$|^(?:\*[ \t]*){3,}$|^(?:_[ \t]*){3,}$`)
+	localHRRuleRE       = regexp.MustCompile(`^(?:-[ \t]*){3,}$|^(?:=[ \t]*){3,}$|^(?:\*[ \t]*){3,}$|^(?:_[ \t]*){3,}$|^(?:─[ \t]*){3,}$|^(?:═[ \t]*){3,}$|^(?:━[ \t]*){3,}$`)
 	localTableSepCellRE = regexp.MustCompile(`^(:?)-{3,}(:?)$`)
-	localListPrefixRE  = regexp.MustCompile(`^(?:[-*+]\s+|\d+[.)]\s+)`)
-	localURLRE         = regexp.MustCompile(`https?://[^\s<>()]+`)
+	localListPrefixRE   = regexp.MustCompile(`^(?:[-*+]\s+|\d+[.)]\s+)`)
+	localURLRE          = regexp.MustCompile(`https?://[^\s<>()]+`)
 )
 
 type localBoilerplateRule struct {
@@ -32,18 +32,36 @@ type localBoilerplateRule struct {
 
 var localBoilerplateRules = []localBoilerplateRule{
 	{prefix: "It is important to note that ", replacement: "", lineStart: true, caseFold: true},
+	{prefix: "It should be noted that ", replacement: "", lineStart: true, caseFold: true},
 	{prefix: "Please be advised that ", replacement: "", lineStart: true, caseFold: true},
+	{prefix: "Please be aware that ", replacement: "", lineStart: true, caseFold: true},
 	{prefix: "Please note that ", replacement: "", lineStart: true, caseFold: true},
 	{prefix: "Kindly note that ", replacement: "", lineStart: true, caseFold: true},
 	{prefix: "Keep in mind that ", replacement: "", lineStart: true, caseFold: true},
+	{prefix: "As a reminder, ", replacement: "", lineStart: true, caseFold: true},
+	{prefix: "For your reference, ", replacement: "", lineStart: true, caseFold: true},
 	{prefix: "In order to ", replacement: "To ", lineStart: true, caseFold: false},
-	{prefix: " in order to ", replacement: " to ", lineStart: false, caseFold: false},
 	{prefix: "需要注意的是，", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "需要注意的是,", replacement: "", lineStart: true, caseFold: false},
+	{prefix: "需要提醒的是，", replacement: "", lineStart: true, caseFold: false},
+	{prefix: "需要提醒的是,", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "请注意，", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "请注意,", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "温馨提示：", replacement: "", lineStart: true, caseFold: false},
+	{prefix: "温馨提示:", replacement: "", lineStart: true, caseFold: false},
+	{prefix: "友情提示：", replacement: "", lineStart: true, caseFold: false},
+	{prefix: "友情提示:", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "特别说明：", replacement: "", lineStart: true, caseFold: false},
+	{prefix: "特别说明:", replacement: "", lineStart: true, caseFold: false},
+	{prefix: " in order to ", replacement: " to ", lineStart: false, caseFold: false},
+	{prefix: " due to the fact that ", replacement: " because ", lineStart: false, caseFold: false},
+	{prefix: " for the purpose of ", replacement: " for ", lineStart: false, caseFold: false},
+	{prefix: " at this point in time", replacement: " now", lineStart: false, caseFold: false},
+	{prefix: " on a daily basis", replacement: " daily", lineStart: false, caseFold: false},
+	{prefix: " prior to ", replacement: " before ", lineStart: false, caseFold: false},
+	{prefix: " subsequent to ", replacement: " after ", lineStart: false, caseFold: false},
+	{prefix: " in the event that ", replacement: " if ", lineStart: false, caseFold: false},
+	{prefix: " with respect to ", replacement: " regarding ", lineStart: false, caseFold: false},
 }
 
 func buildLocalProtectionMask(text string) []bool {
@@ -144,9 +162,134 @@ func compactMarkdownTableLine(line string, lineMask []bool) string {
 	return out.String()
 }
 
-func stripUnmaskedBoilerplate(line string, lineMask []bool) string {
+func frontmatterEndOffset(text string) int {
+	if !strings.HasPrefix(text, "---\n") && !strings.HasPrefix(text, "---\r\n") {
+		return 0
+	}
+	pos := strings.IndexByte(text, '\n') + 1
+	for pos < len(text) {
+		rel := strings.IndexByte(text[pos:], '\n')
+		end := len(text)
+		if rel >= 0 {
+			end = pos + rel
+		}
+		line := strings.TrimSpace(strings.TrimSuffix(text[pos:end], "\r"))
+		if line == "---" || line == "..." {
+			if rel >= 0 {
+				return end + 1
+			}
+			return end
+		}
+		if rel < 0 {
+			break
+		}
+		pos = end + 1
+	}
+	return 0
+}
+
+func stripUnmaskedHTMLComments(text string) string {
+	scanStart := frontmatterEndOffset(text)
+	if !strings.Contains(text[scanStart:], "<!--") {
+		return text
+	}
+	mask := buildLocalProtectionMask(text)
+	var b strings.Builder
+	b.Grow(len(text))
+	b.WriteString(text[:scanStart])
+	pos := scanStart
+	for pos < len(text) {
+		openRel := strings.Index(text[pos:], "<!--")
+		if openRel < 0 {
+			b.WriteString(text[pos:])
+			break
+		}
+		open := pos + openRel
+		closeRel := strings.Index(text[open+4:], "-->")
+		if closeRel < 0 {
+			b.WriteString(text[pos:])
+			break
+		}
+		closeIdx := open + 4 + closeRel + 3
+		if isUnmaskedRange(mask, open, closeIdx) {
+			b.WriteString(text[pos:open])
+			pos = closeIdx
+			continue
+		}
+		b.WriteString(text[pos : open+4])
+		pos = open + 4
+	}
+	return b.String()
+}
+
+func compactUnmaskedATXHeading(line string, lineMask []bool) string {
 	if len(lineMask) != len(line) {
 		return line
+	}
+	lead := 0
+	for lead < len(line) && lead < 4 && line[lead] == ' ' {
+		lead++
+	}
+	if lead > 3 || lead >= len(line) || line[lead] != '#' {
+		return line
+	}
+	hashes := 0
+	for lead+hashes < len(line) && hashes < 7 && line[lead+hashes] == '#' {
+		hashes++
+	}
+	if hashes < 1 || hashes > 6 || lead+hashes >= len(line) {
+		return line
+	}
+	if line[lead+hashes] != ' ' && line[lead+hashes] != '\t' {
+		return line
+	}
+	if !isUnmaskedRange(lineMask, lead, lead+hashes+1) {
+		return line
+	}
+	end := len(line)
+	for end > lead+hashes+1 && line[end-1] == '#' && !lineMask[end-1] {
+		end--
+	}
+	if end == len(line) {
+		return line
+	}
+	spaceEnd := end
+	for spaceEnd > lead+hashes+1 && (line[spaceEnd-1] == ' ' || line[spaceEnd-1] == '\t') && !lineMask[spaceEnd-1] {
+		spaceEnd--
+	}
+	if spaceEnd == end || strings.TrimSpace(line[lead+hashes+1:spaceEnd]) == "" {
+		return line
+	}
+	return line[:spaceEnd]
+}
+
+func isCJKPunct(r rune) bool {
+	return strings.ContainsRune("，。；：！？（）【】、", r)
+}
+
+func isASCIIAlphaNum(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_'
+}
+
+func stripUnmaskedBoilerplate(line string, lineMask []bool) string {
+	cur := line
+	curMask := lineMask
+	for pass := 0; pass < 8; pass++ {
+		if pass > 0 {
+			curMask = buildLocalProtectionMask(cur)
+		}
+		next, changed := stripUnmaskedBoilerplatePass(cur, curMask)
+		if !changed {
+			return cur
+		}
+		cur = next
+	}
+	return cur
+}
+
+func stripUnmaskedBoilerplatePass(line string, lineMask []bool) (string, bool) {
+	if len(lineMask) != len(line) {
+		return line, false
 	}
 	lead := 0
 	for lead < len(line) && (line[lead] == ' ' || line[lead] == '\t') {
@@ -182,8 +325,7 @@ func stripUnmaskedBoilerplate(line string, lineMask []bool) string {
 		}
 		// Avoid altering capitalization awkwardly when dropping an uppercase English lead-in
 		// would leave a lowercase letter unless a replacement capitalizes it.
-		line = line[:candStart] + rule.replacement + rest
-		return line
+		return line[:candStart] + rule.replacement + rest, true
 	}
 
 	// Safe mid-sentence literal replacement (" in order to " -> " to ") only when unmasked.
@@ -198,7 +340,7 @@ func stripUnmaskedBoilerplate(line string, lineMask []bool) string {
 			if absEnd < len(line) && isUnmaskedRange(lineMask, absStart, absEnd) {
 				updated := line[:absStart] + rule.replacement + line[absEnd:]
 				// Mask lengths shift after rewrite; one safe match per pass avoids mask drift.
-				return updated
+				return updated, true
 			}
 			nextOffset := absEnd
 			if nextOffset >= len(line) {
@@ -211,7 +353,7 @@ func stripUnmaskedBoilerplate(line string, lineMask []bool) string {
 			idx = (nextOffset - prefixEnd) + rel
 		}
 	}
-	return line
+	return line, false
 }
 
 func collapseUnmaskedInlineSpaces(line string, lineMask []bool) string {
@@ -225,24 +367,31 @@ func collapseUnmaskedInlineSpaces(line string, lineMask []bool) string {
 	var b strings.Builder
 	b.Grow(len(line))
 	b.WriteString(line[:lead])
+	var prevRune rune
 	pendingSpace := false
+	pendingHasASCII := false
 	for i := lead; i < len(line); {
 		r, w := utf8.DecodeRuneInString(line[i:])
 		unmasked := isUnmaskedRange(lineMask, i, i+w)
-		if unmasked && (r == ' ' || r == '\t') {
+		if unmasked && (r == ' ' || r == '\t' || r == '\u3000') {
 			pendingSpace = true
+			if r != '\u3000' {
+				pendingHasASCII = true
+			}
 			i += w
 			continue
 		}
 		if pendingSpace {
-			b.WriteByte(' ')
+			suppressForCJK := (prevRune != 0 && isCJKPunct(prevRune)) || (unmasked && isCJKPunct(r))
+			if prevRune != 0 && !suppressForCJK && (pendingHasASCII || (isASCIIAlphaNum(prevRune) && isASCIIAlphaNum(r))) {
+				b.WriteByte(' ')
+			}
 			pendingSpace = false
+			pendingHasASCII = false
 		}
 		b.WriteString(line[i : i+w])
+		prevRune = r
 		i += w
-	}
-	if pendingSpace {
-		// Trailing unmasked spaces are stripped.
 	}
 	return b.String()
 }
@@ -277,7 +426,8 @@ func localCompressDeterministic(original, encoding string, requiredKeywords []st
 	}
 
 	// 2) Prose / Markdown lossless pass with full literal mask protection.
-	mask := buildLocalProtectionMask(original)
+	work := stripUnmaskedHTMLComments(original)
+	mask := buildLocalProtectionMask(work)
 	type rawLine struct {
 		start int
 		end   int
@@ -286,20 +436,20 @@ func localCompressDeterministic(original, encoding string, requiredKeywords []st
 	}
 	var lines []rawLine
 	pos := 0
-	for pos <= len(original) {
-		relNL := strings.IndexByte(original[pos:], '\n')
-		end := len(original)
+	for pos <= len(work) {
+		relNL := strings.IndexByte(work[pos:], '\n')
+		end := len(work)
 		if relNL >= 0 {
 			end = pos + relNL
 		}
 		contentEnd := end
-		if contentEnd > pos && original[contentEnd-1] == '\r' && !mask[contentEnd-1] {
+		if contentEnd > pos && work[contentEnd-1] == '\r' && !mask[contentEnd-1] {
 			contentEnd--
 		}
 		lines = append(lines, rawLine{
 			start: pos,
 			end:   contentEnd,
-			text:  original[pos:contentEnd],
+			text:  work[pos:contentEnd],
 			mask:  mask[pos:contentEnd],
 		})
 		if relNL < 0 {
@@ -369,8 +519,12 @@ func localCompressDeterministic(original, encoding string, requiredKeywords []st
 		if strings.HasPrefix(trimmedLine, "|") && strings.HasSuffix(trimmedLine, "|") && strings.Count(trimmedLine, "|") >= 2 {
 			lineText = compactMarkdownTableLine(lineText, lineMask)
 		} else {
-			collapsed := collapseUnmaskedInlineSpaces(lineText, lineMask)
-			if len(collapsed) == len(lineText) {
+			formatted := compactUnmaskedATXHeading(lineText, lineMask)
+			if len(formatted) != len(lineText) {
+				lineMask = lineMask[:len(formatted)]
+			}
+			collapsed := collapseUnmaskedInlineSpaces(formatted, lineMask)
+			if len(collapsed) == len(formatted) {
 				// Mask offsets remain valid when no bytes were removed.
 				lineText = stripUnmaskedBoilerplate(collapsed, lineMask)
 			} else {

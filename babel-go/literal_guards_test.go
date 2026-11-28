@@ -140,3 +140,29 @@ func TestLiteralGuardsRunBeforeBothValidationModes(t *testing.T) {
 		})
 	}
 }
+
+func TestLiteralGuardsProtectHeadersAndCLIFlags(t *testing.T) {
+	for _, tc := range []struct{ name, source, equiv, mutated string }{
+		{
+			name:    "http header exact case and boundary",
+			source:  "Require X-Request-ID and X-Signature-256 on inbound requests.",
+			equiv:   "inbound req: require X-Request-ID & X-Signature-256.",
+			mutated: "inbound req: require x-request-id & X-Signature-256-Extra.",
+		},
+		{
+			name:    "cli flag exact match and boundary",
+			source:  "Never run git reset --hard or push --force-with-lease.",
+			equiv:   "never run git reset --hard | push --force-with-lease.",
+			mutated: "never run git reset --hard-reset | push --force.",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if issues := checkDeterministicInvariants(tc.source, tc.equiv, nil); len(issues) != 0 {
+				t.Fatalf("equivalent expression rejected: %v", issues)
+			}
+			if issues := checkDeterministicInvariants(tc.source, tc.mutated, nil); len(issues) == 0 {
+				t.Fatalf("mutated header/flag escaped local check: %q -> %q", tc.source, tc.mutated)
+			}
+		})
+	}
+}

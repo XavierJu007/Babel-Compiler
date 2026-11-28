@@ -46,9 +46,9 @@ missing 数组只能写入真正导致 pass 为 false 的实质性缺陷（漏�
 // Boundaries are inspected without consuming separators, so adjacent values such
 // as "1,2,3" are all checked. These are lexical guards, not relation proofs.
 var standaloneNumRegex = regexp.MustCompile(`[+-]?\d+(?:\.\d+)*(?:[eE][+-]?\d+)?%?`)
-var numberUnitRegex = regexp.MustCompile(`(?i)^\s*(milliseconds?|seconds?|minutes?|hours?|days?|bytes?|reqs/s|req/s|ops/s|次/秒|次/s|kbps|mbps|gbps|bps|qps|rps|tps|rpm|fps|khz|mhz|ghz|reqs|req|hz|px|pt|rem|em|ms|min|sec|kb|mb|gb|tb|usd|cny|rmb|eur|gbp|jpy|s|h|d|b|毫秒|分钟|小时|字节|秒|天|次|(?:千|万|亿)?元)`)
+var numberUnitRegex = regexp.MustCompile(`(?i)^\s*(milliseconds?|seconds?|minutes?|hours?|days?|weeks?|months?|years?|bytes?|reqs/s|req/s|ops/s|次/秒|次/s|kbps|mbps|gbps|bps|qps|rps|tps|rpm|fps|khz|mhz|ghz|reqs|req|hz|px|pt|rem|em|ms|min|sec|kib|mib|gib|tib|kb|mb|gb|tb|usd|cny|rmb|eur|gbp|jpy|°c|°f|℃|℉|s|h|d|b|毫秒|分钟|小时|字节|个月|周|年|秒|天|次|(?:千|万|亿)?元)`)
 var perSecondPrefixRE = regexp.MustCompile(`(?i)(?:每秒|per\s+second|/\s*s)$`)
-var numberOperatorRegex = regexp.MustCompile(`(?i)([<>=!≤≥≠+\-]+|大于(?:或)?等于|小于(?:或)?等于|不低于|不少于|至少|不超过|至多|超过|大于|小于|等于|\b(?:at\s+least|at\s+most|greater\s+than(?:\s+or\s+equal\s+to)?|less\s+than(?:\s+or\s+equal\s+to)?))\s*$`)
+var numberOperatorRegex = regexp.MustCompile(`(?i)([<>=!≤≥≠+\-]+|大于(?:或)?等于|小于(?:或)?等于|不低于|不少于|至少|未超过|不超过|不高于|至多|超过|高于|大于|低于|小于|等于|\b(?:at\s+least|at\s+most|no\s+less\s+than|no\s+more\s+than|greater\s+than(?:\s+or\s+equal\s+to)?|less\s+than(?:\s+or\s+equal\s+to)?|more\s+than|fewer\s+than))\s*$`)
 var numberTrailingOperatorRegex = regexp.MustCompile(`^\s*([<>=!≤≥≠+\-]+)`)
 
 type numberOccurrence struct {
@@ -63,15 +63,15 @@ func isASCIIIdentifier(b byte) bool {
 
 func normalizeNumberOperator(op string) string {
 	switch strings.ToLower(strings.Join(strings.Fields(op), " ")) {
-	case "≥", "不低于", "不少于", "至少", "大于等于", "大于或等于", "at least", "greater than or equal to":
+	case "≥", "不低于", "不少于", "至少", "大于等于", "大于或等于", "at least", "no less than", "greater than or equal to":
 		return ">="
-	case "≤", "不超过", "至多", "小于等于", "小于或等于", "at most", "less than or equal to":
+	case "≤", "未超过", "不超过", "不高于", "至多", "小于等于", "小于或等于", "at most", "no more than", "less than or equal to":
 		return "<="
 	case "≠":
 		return "!="
-	case "超过", "大于", "greater than":
+	case "超过", "高于", "大于", "greater than", "more than":
 		return ">"
-	case "小于", "less than":
+	case "低于", "小于", "less than", "fewer than":
 		return "<"
 	case "等于", "==":
 		return "="
@@ -193,8 +193,26 @@ func normalizeNumberUnit(unit string) string {
 		return "h"
 	case "day", "days", "d", "天":
 		return "d"
+	case "week", "weeks", "周":
+		return "week"
+	case "month", "months", "个月":
+		return "month"
+	case "year", "years", "年":
+		return "year"
 	case "byte", "bytes", "字节":
 		return "byte"
+	case "kib":
+		return "KiB"
+	case "mib":
+		return "MiB"
+	case "gib":
+		return "GiB"
+	case "tib":
+		return "TiB"
+	case "°c", "℃":
+		return "°C"
+	case "°f", "℉":
+		return "°F"
 	case "req/s", "reqs/s", "qps", "rps", "次/秒", "次/s":
 		return "req/s"
 	default:
@@ -661,6 +679,8 @@ func constraintClauses(s string) []constraintClause {
 // descriptions, unmarked commands and ambiguous paths still need model review.
 var codeDelimiterRegex = regexp.MustCompile("`+|~{3,}")
 var technicalTokenRegex = regexp.MustCompile("(?:[A-Za-z][A-Za-z0-9+.-]*://|[A-Za-z]:[\\\\/]|\\.\\.?/|~/|/)[A-Za-z0-9._~!$&*+,;=:@%/?#\\\\-]+|[A-Za-z0-9_.-]+(?:[\\\\/][A-Za-z0-9_.-]+)*[\\\\/][A-Za-z0-9_.-]+\\.[A-Za-z0-9_-]+|[A-Za-z_][A-Za-z0-9_]*")
+var technicalHeaderRegex = regexp.MustCompile(`\bX-[A-Z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+\b|\bX-[A-Z][A-Za-z0-9]{2,}\b`)
+var technicalCLIFlagRegex = regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])(--[A-Za-z][A-Za-z0-9_-]+)`)
 
 type codeLiteral struct {
 	start, end int
@@ -760,6 +780,10 @@ func technicalTokens(s string) map[string]bool {
 				continue // Bare /name can also be division; leave it to model review.
 			}
 		} else {
+			switch token {
+			case "KiB", "MiB", "GiB", "TiB", "PiB":
+				continue // Binary byte units are validated together with their numeric values.
+			}
 			identifier := strings.Contains(strings.Trim(token, "_"), "_")
 			for i := 1; i < len(token); i++ {
 				identifier = identifier || token[i-1] >= 'a' && token[i-1] <= 'z' && token[i] >= 'A' && token[i] <= 'Z'
@@ -772,7 +796,39 @@ func technicalTokens(s string) map[string]bool {
 			tokens[token] = true
 		}
 	}
+	for _, loc := range technicalHeaderRegex.FindAllStringIndex(s, -1) {
+		start, end := loc[0], loc[1]
+		if (start > 0 && (isASCIIIdentifier(s[start-1]) || s[start-1] == '-')) ||
+			(end < len(s) && (isASCIIIdentifier(s[end]) || s[end] == '-')) {
+			continue
+		}
+		tokens[s[start:end]] = true
+	}
+	for _, loc := range technicalCLIFlagRegex.FindAllStringSubmatchIndex(s, -1) {
+		start, end := loc[2], loc[3]
+		if end < len(s) && (isASCIIIdentifier(s[end]) || s[end] == '-') {
+			continue
+		}
+		tokens[s[start:end]] = true
+	}
 	return tokens
+}
+
+func containsHyphenToken(s, token string) bool {
+	for offset := 0; token != "" && offset <= len(s)-len(token); {
+		found := strings.Index(s[offset:], token)
+		if found < 0 {
+			return false
+		}
+		start, end := offset+found, offset+found+len(token)
+		leftOK := start == 0 || (!isASCIIIdentifier(s[start-1]) && s[start-1] != '-')
+		rightOK := end == len(s) || (!isASCIIIdentifier(s[end]) && s[end] != '-')
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+	}
+	return false
 }
 
 func containsLiteral(s, literal string) bool {
@@ -796,6 +852,9 @@ func containsTechnicalToken(s, token string) bool {
 		return false
 	}
 	if !strings.ContainsAny(token, "/\\") {
+		if strings.HasPrefix(token, "--") || strings.Contains(token, "-") {
+			return containsHyphenToken(s, token)
+		}
 		return containsLiteral(s, token)
 	}
 	const leftDelims = " \t\r\n|,;([{\"'`+="

@@ -251,3 +251,62 @@ func TestProxyLocalFastPathColdStartAndJSON(t *testing.T) {
 	logsMutex.RUnlock()
 }
 
+func TestLocalCompressDeterministicHTMLCommentsATXFullwidthAndMultiPass(t *testing.T) {
+	input := strings.Join([]string{
+		"---",
+		"owner:   platform-ops",
+		"---",
+		"",
+		"## 审批与风控规则 ##",
+		"<!-- internal note: generated draft -->",
+		"",
+		"────────────────────────────────",
+		"",
+		"　　温馨提示：  单笔金额 >= 500 元 ， 必须由主管审批 （ 不可跳过 ） 。",
+		"As a reminder,   please verify   `user_id`   prior to   running   at this point in time.",
+		"",
+		"```html",
+		"<!-- Keep code comment   intact -->",
+		"```",
+	}, "\n")
+
+	comp, origTok, compTok, changed := localCompressDeterministic(input, "o200k_base", nil)
+	if !changed {
+		t.Fatalf("expected upgraded Tier-0 local pass to compress input")
+	}
+	if compTok >= origTok {
+		t.Fatalf("expected compressed tokens (%d) < original (%d)", compTok, origTok)
+	}
+	for _, mustKeep := range []string{
+		"owner:   platform-ops",
+		"## 审批与风控规则",
+		"单笔金额 >= 500 元，必须由主管审批（不可跳过）。",
+		"`user_id`",
+		"<!-- Keep code comment   intact -->",
+	} {
+		if !strings.Contains(comp, mustKeep) {
+			t.Fatalf("missing expected preserved content %q in %q", mustKeep, comp)
+		}
+	}
+	for _, mustDrop := range []string{
+		"## 审批与风控规则 ##",
+		"<!-- internal note: generated draft -->",
+		"────────────────────────────────",
+		"　　",
+		"温馨提示：",
+		"As a reminder,",
+		" prior to ",
+		" at this point in time",
+	} {
+		if strings.Contains(comp, mustDrop) {
+			t.Fatalf("expected %q to be removed/compacted in %q", mustDrop, comp)
+		}
+	}
+	if !strings.Contains(comp, "before running now.") {
+		t.Fatalf("expected multi-pass mid-sentence boilerplate compaction in %q", comp)
+	}
+	if issues := checkDeterministicInvariants(input, comp, nil); len(issues) != 0 {
+		t.Fatalf("Tier-0 output failed deterministic invariants: %v", issues)
+	}
+}
+
