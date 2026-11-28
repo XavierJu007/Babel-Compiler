@@ -210,7 +210,8 @@ func checkedReportSummary(summary Record, observations []Record, operation strin
 	}
 	checked := Record{"requests": summary["requests"], "planned_requests": summary["planned_requests"],
 		"skipped_by_budget": summary["skipped_by_budget"], "error": counts["error"],
-		"unknown": counts["unknown"], "not_validated": counts["not_validated"]}
+		"unknown": counts["unknown"], "not_validated": counts["not_validated"],
+		"latency": summarizeObservationLatency(observations, operation)}
 	if operation == "pipeline" {
 		decided := counts["passed"] + counts["failed"]
 		var rate any
@@ -675,6 +676,40 @@ func renderReportSummary(summary Record, operation string, observationCount int)
 	if selection := object(summary["selection_counts"]); selection != nil {
 		output.WriteString(reportRecordFields(selection, [][2]string{{"按规则采用候选数（未发送下游）", "candidate"}, {"按规则回退原文数", "source"}}))
 	}
+	if latency := object(summary["latency"]); latency != nil {
+		renderLatencyGroup := func(label string, stats Record) string {
+			if stats == nil {
+				return ""
+			}
+			samples, _ := integer(stats["samples"])
+			slaDisplay := "无样本"
+			if samples > 0 {
+				underSLA, _ := integer(stats["under_sla_count"])
+				if rate, ok := reportNumber(stats["under_sla_rate"]); ok {
+					pctStr := strings.TrimSuffix(fmt.Sprintf("%.1f", rate*100), ".0")
+					slaDisplay = fmt.Sprintf("%d / %d（%s%%）", underSLA, samples, pctStr)
+				}
+			}
+			return `<section class="latency-group"><h4>` + reportEscape(label) + "</h4>" + reportFields([][2]any{
+				{"样本数", samples},
+				{"P50 延迟", reportDuration(stats["p50_ms"], true)},
+				{"P95 延迟", reportDuration(stats["p95_ms"], true)},
+				{"最大延迟", reportDuration(stats["max_ms"], true)},
+				{fmt.Sprintf("≤ %d ms 达标", latencySLATargetMS), slaDisplay},
+			}) + "</section>"
+		}
+		var latHTML strings.Builder
+		if operation == "pipeline" {
+			latHTML.WriteString(renderLatencyGroup("生成阶段延迟", object(latency["compile_stage"])))
+			latHTML.WriteString(renderLatencyGroup("端到端总延迟", object(latency["end_to_end"])))
+		} else {
+			latHTML.WriteString(renderLatencyGroup("单次请求延迟", object(latency["observation"])))
+		}
+		if latHTML.Len() > 0 {
+			output.WriteString(fmt.Sprintf(`<h3>延迟统计（观察复核，目标 ≤ %d ms）</h3>`, latencySLATargetMS))
+			output.WriteString(latHTML.String())
+		}
+	}
 	if groups := array(summary["measurement_groups"]); groups != nil {
 		output.WriteString(`<h3>文本计数分组（按观察复核）</h3><p class="muted">不同编码、来源、版本及估算/精确口径分别展示，不合并 Token 总量。采用/回退是评测规则推导，未发送下游。</p>`)
 		for _, raw := range groups {
@@ -739,12 +774,19 @@ func buildReportHTML(run *reportRun, inputName string) string {
 	var content strings.Builder
 	content.WriteString("<header><h1>Babel 离线评测报告</h1><p>" + reportEscape(inputName) + "</p>")
 	content.WriteString(`<p class="muted">本页使用运行器的同一套规则复核已有回执和计量记录，不调用模型、不重新分词、不复核语义。校验通过只表示所选流程的记录结果。</p>`)
-	content.WriteString(reportFields([][2]any{
+	metaItems := [][2]any{
 		{"运行记录状态", state}, {"操作", run.operation}, {"案例标注状态", annotationLabel}, {"标注状态原值", annotation},
 		{"开始时间（记录值）", manifest["started_at_utc"]}, {"编译/主要方案", manifest["profile"]}, {"验证方案", validationProfile},
 		{"阅读器方案", readerLabel}, {"验证模式", manifest["validation_mode"]}, {"输出规则（记录值）", manifest["output_preset"]},
-		{"请求编码", encoding}, {"输出选择范围", selectionScope}, {"数据集 SHA-256", manifest["dataset_sha256"]}, {"上游模型身份", identity},
-	}))
+	}
+	if reqStrategy := textValue(manifest["strategy_requested"]); reqStrategy != "" {
+		metaItems = append(metaItems, [2]any{"请求策略", reqStrategy})
+	}
+	metaItems = append(metaItems,
+		[2]any{"请求编码", encoding}, [2]any{"输出选择范围", selectionScope},
+		[2]any{"数据集 SHA-256", manifest["dataset_sha256"]}, [2]any{"上游模型身份", identity},
+	)
+	content.WriteString(reportFields(metaItems))
 	content.WriteString(reportWarningList(run.warnings) + "</header>")
 	content.WriteString(`<section class="overview"><h2>观察复核汇总</h2><p class="muted">通过率与计数分组来自复核后的观察；原始 summary 不覆盖观察结果。HTTP 请求/预算数量沿用运行记录。</p>`)
 	content.WriteString(renderReportSummary(run.checkedSummary, run.operation, len(run.observations)))
@@ -803,7 +845,7 @@ input,select{font:inherit;border:1px solid #b9c3d0;border-radius:4px;padding:7px
 .result-passed{background:#e7f0fb}.result-failed,.result-error{background:#fbe8e8}.columns{display:grid;grid-template-columns:1fr 1fr;gap:16px}
 .columns>section{min-width:0}pre{background:#f7f8fa;border:1px solid #e1e5eb;padding:12px;margin:8px 0;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4}
 code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}table{border-collapse:collapse;width:100%;margin:10px 0}th,td{border:1px solid #dce2e9;padding:7px;text-align:left;vertical-align:top;overflow-wrap:anywhere}
-details{margin:10px 0}summary{cursor:pointer;color:#255e92}.measurement-group{border-top:1px solid #dce2e9;padding-top:12px;margin-top:14px}
+details{margin:10px 0}summary{cursor:pointer;color:#255e92}.measurement-group,.latency-group{border-top:1px solid #dce2e9;padding-top:12px;margin-top:14px}
 .stage{border-left:2px solid #dce2e9;padding-left:12px;margin:12px 0}[hidden]{display:none!important}footer{color:#596579;margin:24px 0;overflow-wrap:anywhere}
 @media(max-width:700px){body{padding:12px}.columns{grid-template-columns:1fr}dl{grid-template-columns:1fr;gap:2px}dd{margin-bottom:6px}}`
 

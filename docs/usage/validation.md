@@ -55,9 +55,18 @@ Babel 提供两种校验方式。**默认方式是 `compare`；`blind` 需要显
 
 # 保存默认校验方式与阅读器；后续 CLI 仍需 -v 或 -gate 才执行校验
 ./bin/babel -profile compiler -validation-mode blind -reader-profile reader -save-config
+
+# 配置无思考低延迟参数、独立审计方案并探测连通性/首响耗时（-json 输出结构化结果）
+./bin/babel -profile deepseek -base-url https://api.deepseek.com/chat/completions -api-key <KEY> -model deepseek-flash -disable-thinking -audit-profile comparator -save-config
+./bin/babel -profile deepseek -probe -json
+
+# 极速策略与独立候选验证
+./bin/babel -strategy local -json -f payload.json
+./bin/babel -profile deepseek -disable-thinking -strategy auto -parallel-chunks -gate -f prompt.md
+./bin/babel -profile compiler -validate-candidate candidate.txt -json -f prompt.md
 ```
 
-`-v` 执行校验并报告结果，但校验 `failed` 或 `error` 时仍可输出候选；需要阻止失败候选进入后续流程时使用 `-gate`。`-gate` 本身就会开启校验，无需再加 `-v`。`-q` 隐藏统计与审计说明，不改变门禁行为。
+`-v` 执行校验并报告结果，但校验 `failed` 或 `error` 时仍可输出候选；需要阻止失败候选进入后续流程时使用 `-gate`。`-gate` 本身就会开启校验，无需再加 `-v`。`-q` 隐藏统计与审计说明，不改变门禁行为。`-strategy auto|local|deep` 控制本地无损快路径（`<1ms`，零 LLM）或模型深度编译；`-disable-thinking` 与 `-reasoning-effort none|minimal|low` 控制低思考耗时，其中 DeepSeek 端点与模型仅注入官方 `thinking: {"type":"disabled"}`；`-json` 输出结构化 JSON 供脚本/CI 消费。
 
 Web 中，在「本次校验方式」选择 `compare` 或 `blind`，保持「严格校验」勾选。选择 `blind` 后，可在「本次盲读阅读器方案」选择继承方案、与编译方案相同，或另一个已保存方案。失败或异常时，后端已生成的候选仍可查看和复制，但会标为「未通过候选」或「未验收候选」，仅供检查；具体问题及盲读阶段状态同时保留。复制不会改变校验结论，未生成候选时不会展示上一轮结果。
 

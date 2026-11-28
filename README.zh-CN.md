@@ -56,8 +56,18 @@ go build -o bin/babel ./babel-go
 在解压目录运行以下命令；Windows 将 `./babel` 换成 `.\babel.exe`。用 `./babel -version` 查看版本。
 
 ```bash
-./babel -gate "你的提示词"
+# 本地无损极速压缩（<1ms，零 LLM 调用）+ JSON 输出
+./babel -strategy local -json -f payload.json
+
+# 配置 DeepSeek Flash 无思考方案并探测首响延迟
+./babel -profile deepseek -base-url https://api.deepseek.com/chat/completions -api-key <KEY> -model deepseek-flash -disable-thinking -save-config -probe
+
+# 严格门禁编译（支持 -strategy auto|local|deep、-parallel-chunks、-disable-thinking）
+./babel -gate -strategy auto "你的提示词"
 ./babel -gate -q -f prompt.md > compiled.txt
+
+# 独立验证已有候选文件（执行本地字面/数值检查与模型对照）
+./babel -validate-candidate compiled.txt -json -f prompt.md
 ```
 
 用 `./babel -serve 127.0.0.1:8080` 启动固定端口，另开终端调用 API：
@@ -65,7 +75,7 @@ go build -o bin/babel ./babel-go
 ```bash
 curl http://127.0.0.1:8080/api/compile \
   -H 'Content-Type: application/json' \
-  -d '{"text":"你的提示词","strict_gate":true}'
+  -d '{"text":"你的提示词","strategy":"auto","strict_gate":true}'
 ```
 
 ## 透明代理
@@ -81,7 +91,7 @@ curl http://127.0.0.1:8080/api/compile \
 
 **编译使用已保存方案，最终执行使用请求体中的 `model`。** 上游 Key 必须由调用方提供，代理不会借用编译 Key。
 
-代理只替换对应文本字段，保留消息角色、工具结构、查询参数与业务请求头；模型响应（含长 SSE 流）直接透传，不额外回译。支持 `X-Babel-Dry-Run: true` 零风险观察模式、`X-Babel-Bypass: 1` 单次旁路、`X-Babel-Compile-Budget` 编译延迟预算、`X-Babel-Skip-Cache-Control: true` 保护上游 Prompt Cache、Web 代理策略实时切换、单条日志一键复制脱敏诊断包，以及 `GET /healthz` 健康与指标检查。[完整接入与回退规则](docs/usage/validation.md#4-代理使用)。
+代理只替换对应文本字段，保留消息角色、工具结构、查询参数与业务请求头；模型响应（含长 SSE 流）直接透传，不额外回译。支持 `X-Babel-Dry-Run: true` 零风险观察模式、`X-Babel-Bypass: 1` 单次旁路、`X-Babel-Compile-Budget` 编译延迟预算、`X-Babel-Skip-Cache-Control: true` 保护上游 Prompt Cache、Web 代理策略实时切换、单条日志耗时/策略标记与一键复制脱敏诊断包、`POST /api/config` (`action: "clear_cache"`) /「模型配置」内清空运行时缓存，以及 `GET /healthz` 滚动 P50/P95 延迟与 `<= 2s` 达标统计。[完整接入与回退规则](docs/usage/validation.md#4-代理使用)。
 
 ### 为什么调用编译器反而能省钱？（成本与回本账）
 
@@ -124,12 +134,13 @@ docker compose up -d --build
 
 ### 真实模型基准评测（`babel-eval`）
 
-启动 Babel 并保存可用配置方案后，可直接用内置案例或自定义 JSONL 测试集跑真实模型的压缩率与验证通过率：
+启动 Babel 并保存可用配置方案后，可直接用内置案例或自定义 JSONL 测试集跑真实模型的压缩率、验证通过率与 P50/P95/`<= 2000ms` 延迟 SLA 统计：
 
 ```bash
 go run ./cmd/babel-eval --live pipeline \
   --endpoint http://127.0.0.1:8080 \
   --profile default \
+  --strategy auto \
   --limit 10 --max-requests 20 \
   --output eval/results/live.jsonl
 go run ./cmd/babel-eval report eval/results/live.jsonl -output eval/results/live.html

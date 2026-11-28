@@ -106,3 +106,16 @@
 后续维护围绕同一套高密度表达规则修复可复现问题，使用实际输入检查压缩密度、条件保留和独立理解情况。专业词典由使用者维护；新的领域内容、配置模式或平台能力不会自动加入待办。
 
 本页替代早期工程清单，旧版本可从 Git 历史查看。旧文档中混合估算与完整请求 usage 的“真实账单压缩率”、依据数字出现就给语义绿勾，以及“零泄露”“0ms”等绝对保证均已废弃，不是待完成事项。
+
+## 2026-11-29 产品化与低延迟打磨（`dev` 分支）
+
+围绕“零语义丢失、无图例高语义密度、目标 `<=2s`（`deepseek-flash` 无思考）”推进了 6 轮工程打磨与回归验证：
+
+- **DeepSeek Flash 无思考协议与英文分段提速**：针对 DeepSeek 端点/模型统一只发送官方 `thinking: {"type":"disabled"}`（避免与 `reasoning_effort` 参数冲突触发 HTTP 400）；修复纯英文多章节编排成父级 `- ` / `* ` 列表时被误判触发二次重写的冗余耗时，补全纯英文重组提示词，并在非流式/流式路径补齐 `分块进度 (chunk_done/chunk_total)` 与有序前缀增量流式推送，同时拦截未授权的新增 `图例:/Legend:/Codebook:` 标题。
+- **确定性语义门禁与 Tier-0 本地无损压缩增强**：扩展 `KiB/MiB/GiB/TiB`、`°C/℃/°F/℉`、`week/month/year` 单位与 `未超过/不高于/高于/低于/more than/fewer than` 等比较算子，新增技术 Header 与 `--flag` 保护；本地引擎新增安全的 HTML 注释剥离、Unicode 水平分隔线清理、全角缩进与 CJK 全角标点邻接空格清除、多轮无损样板句压缩，新增 [product_benchmark_test.go](../../babel-go/product_benchmark_test.go)（含 6 类载荷离线基准、30/60 正反例确定性检查与受控本地夹具 `<=2s` 模拟）。
+- **Go CLI 工程化**：补齐 `-strategy`、`-parallel-chunks`、`-disable-thinking`、`-reasoning-effort`、`-audit-profile`、`-upstream-url`、`-json`、`-probe` 与 `-validate-candidate`，保留跨源凭据隔离与未修改字段不动，见 [cli_test.go](../../babel-go/cli_test.go)。
+- **透明代理延迟可观测与缓存管理**：新增最近 256 次编译的 P50/P95/Max 延迟与 `<=2s` 达标统计、分块 `elapsed_ms` 与 `strategy` 日志记录、`/healthz` 缓存占用指标及不改写配置文件的 `POST /api/config` (`action: "clear_cache"`)，见 [proxy_telemetry_test.go](../../babel-go/proxy_telemetry_test.go)。
+- **Web UI 控制台与浏览器实测修复**：工作台新增 `≤2s 达标` SLA 徽标、连接测试慢响无思考提示、弹窗内缓存占用展示与一键清空、代理 P50/P95/缓存命中看板与 IME 安全全局 `Cmd/Ctrl+Enter` 快捷键；通过实时浏览器交互 QA 定位并修复了 `CompileResp.ElapsedMs` 因 `omitempty` 丢失 `0ms` 快速路径耗时的问题。
+- **`babel-eval` 延迟 SLA 报告**：新增 `--strategy` 参数与 `summary.latency`（P50/P95/Max/`<=2000ms` SLA）自动汇总与离线 CSP HTML 报告复核展示。
+
+注：上述性能与门禁回归均通过 Go 单测、真实本地二进制 HTTP/CLI 集成、精确 `tiktoken-go` 计量、Node UI 测试及本地无密钥浏览器交互验证完成；真实远端模型（如线上 `deepseek-flash` API）的实际延迟与语义通过率仍须由用户提供 API Key 后通过 `./bin/babel -probe` 与 `babel-eval --live pipeline` 实测。

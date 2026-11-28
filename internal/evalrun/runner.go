@@ -8,15 +8,19 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 )
 
-const maxResponseBytes = 2 * 1024 * 1024
+const (
+	maxResponseBytes  = 2 * 1024 * 1024
+	latencySLATargetMS = 2000
+)
 
 type options struct {
 	cases, live, endpoint, profile, validationProfile, validationMode string
-	mode, tokenEncoding, output                                       string
+	mode, strategy, tokenEncoding, output                             string
 	readerProfile                                                     *string
 	caseIDs                                                           []string
 	limit, maxRequests                                                int
@@ -50,6 +54,7 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 	flags.StringVar(&reader, "reader-profile", "", "blind reader override; an explicit empty value clears the inherited reader")
 	flags.StringVar(&o.validationMode, "validation-mode", "compare", "compare or blind")
 	flags.StringVar(&o.mode, "mode", "mixed", "deprecated builtin alias; product always uses mixed")
+	flags.StringVar(&o.strategy, "strategy", "", "optional compile strategy: auto, local or deep (compile/pipeline only)")
 	flags.StringVar(&o.tokenEncoding, "token-encoding", "", "estimate, cl100k_base or o200k_base")
 	flags.Var(&ids, "case-id", "include this case ID; repeatable")
 	flags.IntVar(&o.limit, "limit", 2, "maximum cases for live mode, in file order")
@@ -89,6 +94,10 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 	if o.tokenEncoding != "" && o.tokenEncoding != "estimate" && o.tokenEncoding != "cl100k_base" && o.tokenEncoding != "o200k_base" {
 		return fail(fmt.Errorf("unsupported --token-encoding"))
 	}
+	o.strategy = strings.ToLower(strings.TrimSpace(o.strategy))
+	if o.strategy != "" && o.strategy != "auto" && o.strategy != "local" && o.strategy != "deep" {
+		return fail(fmt.Errorf("--strategy must be auto, local or deep"))
+	}
 	o.mode = strings.TrimSuffix(strings.TrimSpace(o.mode), ".md")
 	if o.mode == "" {
 		o.mode = "mixed"
@@ -114,7 +123,7 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 		selectedIDs[id] = true
 	}
 	if o.live == "" {
-		for _, key := range []string{"endpoint", "profile", "reader-profile", "max-requests", "token-encoding", "validation-profile"} {
+		for _, key := range []string{"endpoint", "profile", "reader-profile", "max-requests", "token-encoding", "validation-profile", "strategy"} {
 			if provided[key] {
 				return fail(fmt.Errorf("network/model options require explicit --live"))
 			}
@@ -165,6 +174,9 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 	}
 	if provided["token-encoding"] && o.live == "validate" {
 		return fail(fmt.Errorf("--token-encoding is only used with --live compile/pipeline"))
+	}
+	if provided["strategy"] && o.live == "validate" {
+		return fail(fmt.Errorf("--strategy is only used with --live compile/pipeline"))
 	}
 	o.endpoint, err = validateEndpoint(o.endpoint)
 	if err != nil {
@@ -275,6 +287,9 @@ func requestJSON(endpoint string, payload Record, timeout time.Duration) (int, R
 func compilePayload(o options, c Record) Record {
 	payload := Record{"text": c["source"], "profile": o.profile, "mode": o.mode, "domains": c["domains"],
 		"verify": false, "strict_gate": false, "no_cache": true}
+	if o.strategy != "" {
+		payload["strategy"] = o.strategy
+	}
 	if o.tokenEncoding != "" {
 		payload["token_encoding"] = o.tokenEncoding
 	}
@@ -309,16 +324,95 @@ func newManifest(o options, cases []Record, datasetSHA string, planned, format i
 	if o.tokenEncoding != "" {
 		encoding = o.tokenEncoding
 	}
+	var strategy any
+	if o.strategy != "" {
+		strategy = o.strategy
+	}
 	return Record{"record_type": "manifest", "format_version": format, "started_at_utc": time.Now().UTC().Format(time.RFC3339Nano),
 		"annotation_status": AnnotationStatus, "dataset_sha256": datasetSHA, "operation": o.live,
 		"endpoint": o.endpoint, "profile": o.profile, "reader_profile": reader, "validation_mode": o.validationMode,
-		"expected_validation_policy": expectedPolicy, "output_preset": o.mode, "token_encoding_requested": encoding,
+		"expected_validation_policy": expectedPolicy, "output_preset": o.mode, "strategy_requested": strategy, "token_encoding_requested": encoding,
 		"planned_requests": planned, "max_requests": o.maxRequests, "selected_case_ids": ids,
 		"upstream_model_identity": "not_independently_verified",
 		"evidence_scope":          "Babel API observations; HTTP budget is not an upstream-model-call budget"}
 }
 
 func elapsed(start time.Time) float64 { return math.Round(time.Since(start).Seconds()*1e6) / 1e6 }
+
+func latencyPercentileIdx(n, pct int) int {
+	if n <= 1 {
+		return 0
+	}
+	idx := (pct*n+99)/100 - 1
+	if idx < 0 {
+		return 0
+	}
+	if idx >= n {
+		return n - 1
+	}
+	return idx
+}
+
+func computeLatencyStats(msSamples []float64) Record {
+	if len(msSamples) == 0 {
+		return Record{
+			"samples":         int64(0),
+			"p50_ms":          nil,
+			"p95_ms":          nil,
+			"max_ms":          nil,
+			"sla_target_ms":   int64(latencySLATargetMS),
+			"under_sla_count": int64(0),
+			"under_sla_rate":  nil,
+		}
+	}
+	sorted := append([]float64(nil), msSamples...)
+	sort.Float64s(sorted)
+	var underSLA int64
+	for _, sample := range sorted {
+		if sample <= float64(latencySLATargetMS) {
+			underSLA++
+		}
+	}
+	roundMS := func(v float64) float64 { return math.Round(v*10) / 10 }
+	return Record{
+		"samples":         int64(len(sorted)),
+		"p50_ms":          roundMS(sorted[latencyPercentileIdx(len(sorted), 50)]),
+		"p95_ms":          roundMS(sorted[latencyPercentileIdx(len(sorted), 95)]),
+		"max_ms":          roundMS(sorted[len(sorted)-1]),
+		"sla_target_ms":   int64(latencySLATargetMS),
+		"under_sla_count": underSLA,
+		"under_sla_rate":  float64(underSLA) / float64(len(sorted)),
+	}
+}
+
+func summarizeObservationLatency(observations []Record, operation string) Record {
+	var obsMS []float64
+	var compileMS []float64
+	for _, row := range observations {
+		if stages := object(row["stages"]); stages != nil {
+			if comp := object(stages["compile"]); comp != nil {
+				if sec, ok := reportNumber(comp["elapsed_seconds"]); ok && sec >= 0 {
+					compileMS = append(compileMS, sec*1000.0)
+				}
+				if comp["skip_reason"] == "budget_exhausted" {
+					continue
+				}
+			}
+		}
+		if sec, ok := reportNumber(row["elapsed_seconds"]); ok && sec >= 0 {
+			obsMS = append(obsMS, sec*1000.0)
+		}
+	}
+	if operation == "pipeline" {
+		return Record{
+			"compile_stage": computeLatencyStats(compileMS),
+			"end_to_end":    computeLatencyStats(obsMS),
+		}
+	}
+	return Record{
+		"observation": computeLatencyStats(obsMS),
+	}
+}
 
 func missingLiterals(c Record, candidate string) Record {
 	missing := []string{}
@@ -363,6 +457,7 @@ func runLive(o options, cases []Record, datasetSHA string, writer io.Writer) (Re
 	}
 	counts := Record{"requests": int64(0), "api_success": int64(0), "error": int64(0), "unknown": int64(0)}
 	matrix := Record{"draft_valid": Record{"passed": int64(0), "failed": int64(0)}, "draft_invalid": Record{"passed": int64(0), "failed": int64(0)}}
+	var observations []Record
 	for i, entry := range plan {
 		if i >= o.maxRequests {
 			break
@@ -385,6 +480,9 @@ func runLive(o options, cases []Record, datasetSHA string, writer io.Writer) (Re
 			} else if nonempty(body["compiled"]) {
 				category = "api_success"
 				record["candidate"] = body["compiled"]
+				if nonempty(body["strategy"]) {
+					record["compile_strategy"] = body["strategy"]
+				}
 				record["literal_presence_check"] = missingLiterals(entry.c, textValue(body["compiled"]))
 				for _, field := range []string{"stats", "usage"} {
 					if object(body[field]) != nil {
@@ -410,11 +508,13 @@ func runLive(o options, cases []Record, datasetSHA string, writer io.Writer) (Re
 		if _, ok := counts[category]; ok {
 			increment(counts, category, 1)
 		}
+		observations = append(observations, record)
 		if err := writeRecord(writer, record); err != nil {
 			return nil, err
 		}
 	}
 	summary := Record{"record_type": "summary", "operation": o.live, "planned_requests": len(plan),
+		"latency": summarizeObservationLatency(observations, o.live),
 		"annotation_status": AnnotationStatus, "semantic_accuracy": "not_established", "upstream_model_identity": "not_independently_verified"}
 	for field, value := range counts {
 		summary[field] = value
@@ -470,6 +570,7 @@ func runPipeline(o options, cases []Record, datasetSHA string, writer io.Writer)
 	budgetEmpty := func() bool { n, _ := integer(counts["requests"]); return n >= int64(o.maxRequests) }
 	groups, excluded := map[string]Record{}, map[string]int{}
 	selectionCounts := Record{"candidate": int64(0), "source": int64(0)}
+	var observations []Record
 	for _, c := range cases {
 		started := time.Now()
 		stages := Record{}
@@ -491,6 +592,10 @@ func runPipeline(o options, cases []Record, datasetSHA string, writer io.Writer)
 				stage["result"] = "error"
 			} else if success {
 				stage["result"] = "api_success"
+			}
+			if nonempty(body["strategy"]) {
+				stage["strategy"] = body["strategy"]
+				record["compile_strategy"] = body["strategy"]
 			}
 			stages["compile"] = stage
 			if !success {
@@ -527,6 +632,7 @@ func runPipeline(o options, cases []Record, datasetSHA string, writer io.Writer)
 		record["measurement"], record["selection"], record["semantic_accuracy"] = measurement, selection, "not_established"
 		addPipelineMeasurement(groups, excluded, measurement, selection)
 		increment(selectionCounts, textValue(selection["output"]), 1)
+		observations = append(observations, record)
 		if err := writeRecord(writer, record); err != nil {
 			return nil, err
 		}
@@ -541,6 +647,7 @@ func runPipeline(o options, cases []Record, datasetSHA string, writer io.Writer)
 	summary := Record{"record_type": "summary", "operation": "pipeline", "cases": len(cases),
 		"planned_requests": 2 * len(cases), "planned_requests_kind": "upper_bound",
 		"validation_decided": decided, "validation_pass_rate": rate,
+		"latency":                  summarizeObservationLatency(observations, "pipeline"),
 		"excluded_from_validation": Record{"error": counts["error"], "unknown": counts["unknown"], "not_validated": counts["not_validated"]},
 		"selection_counts":         selectionCounts, "selection_scope": "evaluation_rule_only",
 		"measurement_groups": sortedMeasurementGroups(groups), "measurement_excluded": excluded,

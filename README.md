@@ -56,8 +56,18 @@ go build -o bin/babel ./babel-go
 Run these commands in the extracted folder; on Windows, use `.\babel.exe` in place of `./babel`. Check your version with `./babel -version`.
 
 ```bash
-./babel -gate "Your prompt"
+# Deterministic local lossless compression (<1ms, zero LLM calls) + JSON output
+./babel -strategy local -json -f payload.json
+
+# Configure DeepSeek Flash no-thinking profile and probe latency
+./babel -profile deepseek -base-url https://api.deepseek.com/chat/completions -api-key <KEY> -model deepseek-flash -disable-thinking -save-config -probe
+
+# Strict-gate compile (supports -strategy auto|local|deep, -parallel-chunks, -disable-thinking)
+./babel -gate -strategy auto "Your prompt"
 ./babel -gate -q -f prompt.md > compiled.txt
+
+# Validate an existing candidate file without re-generating
+./babel -validate-candidate compiled.txt -json -f prompt.md
 ```
 
 Start a fixed port with `./babel -serve 127.0.0.1:8080`, then call the API from another terminal:
@@ -65,7 +75,7 @@ Start a fixed port with `./babel -serve 127.0.0.1:8080`, then call the API from 
 ```bash
 curl http://127.0.0.1:8080/api/compile \
   -H 'Content-Type: application/json' \
-  -d '{"text":"Your prompt","strict_gate":true}'
+  -d '{"text":"Your prompt","strategy":"auto","strict_gate":true}'
 ```
 
 ## Transparent proxy
@@ -81,7 +91,7 @@ Set the final service's base URL as `upstream_url` in the model settings, then p
 
 **Compilation uses the saved profile; final execution uses `model` from the request body.** The caller must provide the upstream key; the proxy never borrows the compiler key.
 
-The proxy replaces only eligible text fields while preserving roles, tool schemas, query strings and client headers; model responses (including long SSE streams) pass through directly without re-translation. Supports `X-Babel-Dry-Run: true` (zero-risk ROI observation mode), `X-Babel-Bypass: 1`, `X-Babel-Compile-Budget`, `X-Babel-Skip-Cache-Control: true`, live Web UI policy toggles, per-log redacted diagnostic bundles, and `GET /healthz`. [Full setup and fallback rules (Chinese)](docs/usage/validation.md#4-代理使用).
+The proxy replaces only eligible text fields while preserving roles, tool schemas, query strings and client headers; model responses (including long SSE streams) pass through directly without re-translation. Supports `X-Babel-Dry-Run: true` (zero-risk ROI observation mode), `X-Babel-Bypass: 1`, `X-Babel-Compile-Budget`, `X-Babel-Skip-Cache-Control: true`, live Web UI policy toggles, per-log latency/strategy badges and redacted diagnostic bundles, runtime cache clearing via Model Settings or `POST /api/config` (`action: "clear_cache"`), and rolling P50/P95 compile latency + `<= 2s` SLA metrics on `GET /healthz`. [Full setup and fallback rules (Chinese)](docs/usage/validation.md#4-代理使用).
 
 ### Why It Saves Money (Break-Even Economics)
 
@@ -124,12 +134,13 @@ See [docker-compose.yml](docker-compose.yml) for `BABEL_PROXY_DRY_RUN=true` and 
 
 ### Real-Model Evaluation (`babel-eval`)
 
-Once your Babel server is running with a saved profile, measure real compression and validation pass rates on the bundled cases or your own JSONL cases:
+Once your Babel server is running with a saved profile, measure real compression, validation pass rates, and P50/P95/`<= 2000ms` latency SLA metrics on the bundled cases or your own JSONL cases:
 
 ```bash
 go run ./cmd/babel-eval --live pipeline \
   --endpoint http://127.0.0.1:8080 \
   --profile default \
+  --strategy auto \
   --limit 10 --max-requests 20 \
   --output eval/results/live.jsonl
 go run ./cmd/babel-eval report eval/results/live.jsonl -output eval/results/live.html

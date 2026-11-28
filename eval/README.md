@@ -65,12 +65,13 @@ go run ./cmd/babel-eval --live pipeline \
   --endpoint http://127.0.0.1:8080 \
   --profile chosen-compiler \
   --validation-mode blind \
+  --strategy auto \
   --token-encoding o200k_base \
   --limit 2 --max-requests 4 \
   --output eval-runs/pipeline-pilot.jsonl
 ```
 
-默认使用同一方案编译与对照；可另加 `--validation-profile chosen-comparator` 选择比较器，`--reader-profile chosen-reader` 选择盲读阅读器。目标编码应按最终消费模型选择，不由编译器名称推断。
+默认使用同一方案编译与对照；可另加 `--validation-profile chosen-comparator` 选择比较器，`--reader-profile chosen-reader` 选择盲读阅读器，`--strategy auto|local|deep` 选择编译策略（仅 `--live compile` / `pipeline` 可用）。目标编码应按最终消费模型选择，不由编译器名称推断。
 
 每例最多两次 Babel HTTP 请求：生成一次、验证一次，共用 `--max-requests`。完整的 blind 链路通常包含三次上游模型调用；HTTP 请求预算不等于模型调用或费用预算。编译失败不进入验证，预算耗尽时保留已生成但未验证的候选及未开始的案例，标为 `not_validated`，不会自动重试或补跑。
 
@@ -154,6 +155,8 @@ HTTP 502 等非 200 响应始终计为 `error`；HTTP 200 中明确的服务或�
 `api_success` 只表示协议层产生可用结果，不代表候选正确。
 
 `pipeline` 统计的是 `validation_pass_rate = passed / (passed + failed)`，即所选验证流程在已决结果中的通过率；本地检查提前拒绝也属于 `failed`。`error`、`unknown`、`not_validated` 的数量同时单列，不能隐藏这些样本后只展示通过率。pipeline 不计算与拟定合法/非法标签的一致比例，因为它验证的是本次生成的文本。
+
+所有 `--live` 运行均会在最终 `summary.latency` 记录 P50 / P95 / 最大耗时与 `<= 2000ms` 达标率（pipeline 分别汇总生成阶段 `compile_stage` 与端到端总延迟 `end_to_end`，已排除因预算耗尽跳过的用例）。HTML 报告会按观察明细重新复核延迟分组并标记篡改的汇总。
 
 pipeline 的 `measurement_groups` 按 `kind/source/scope/encoding/version` 完整组合分组，分别记录原文量、候选量、膨胀/缩短/不变数量，以及按规则回退后的有效文本量。不同编码和估算/精确结果不相加；无来源、非法计数或互相矛盾的元数据会被排除并记录原因。即使某候选很短，只要验证失败，它在回退后计量中的节省就是零。未知计量的案例不会悄悄填零混入统计。
 

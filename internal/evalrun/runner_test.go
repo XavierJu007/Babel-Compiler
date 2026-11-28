@@ -387,3 +387,79 @@ func TestDecodeRecordRejectsDuplicateKeysAndNonIntegralSchemaNumbers(t *testing.
 		}
 	}
 }
+
+func TestEvalStrategyFlagAndLatencySummary(t *testing.T) {
+	var seenStrategy []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := readRunnerRequest(t, r)
+		switch r.URL.Path {
+		case "/api/compile":
+			seenStrategy = append(seenStrategy, textValue(body["strategy"]))
+			time.Sleep(15 * time.Millisecond)
+			writeRecord(w, Record{"compiled": "short", "strategy": "llm_compile", "stats": runnerStats()})
+		case "/api/validate":
+			writeRecord(w, Record{"validation": Record{"status": "passed", "method": "llm_compare",
+				"policy_version": ComparePolicy, "issues": []any{}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	// Offline/validate rejection checks (0 HTTP calls).
+	beforeCalls := len(seenStrategy)
+	for _, badArgs := range [][]string{
+		{"--strategy", "auto"},
+		{"--live", "validate", "--endpoint", server.URL, "--profile", "p", "--max-requests", "1", "--strategy", "local", "--output", filepath.Join(t.TempDir(), "x.jsonl")},
+		{"--live", "compile", "--endpoint", server.URL, "--profile", "p", "--max-requests", "1", "--strategy", "bogus", "--output", filepath.Join(t.TempDir(), "y.jsonl")},
+	} {
+		if code, _, _ := invokeRunner(t, badArgs...); code != 1 {
+			t.Fatalf("expected exit 1 for %v, got %d", badArgs, code)
+		}
+	}
+	if len(seenStrategy) != beforeCalls {
+		t.Fatal("rejected --strategy flags still made HTTP requests")
+	}
+
+	// Pipeline mode with --strategy auto records compile_strategy + latency SLA summary.
+	outPath := filepath.Join(t.TempDir(), "pipeline.jsonl")
+	code, stdout, stderr := invokeRunner(t,
+		"--live", "pipeline",
+		"--endpoint", server.URL,
+		"--profile", "compiler",
+		"--strategy", "auto",
+		"--limit", "2",
+		"--max-requests", "4",
+		"--output", outPath,
+	)
+	if code != 0 || stderr != "" {
+		t.Fatalf("pipeline --strategy auto failed: code=%d stderr=%s stdout=%s", code, stderr, stdout)
+	}
+	if len(seenStrategy) != 2 || seenStrategy[0] != "auto" || seenStrategy[1] != "auto" {
+		t.Fatalf("unexpected strategies forwarded to /api/compile: %v", seenStrategy)
+	}
+	records := readRunnerRecords(t, outPath)
+	manifest := records[0]
+	if manifest["strategy_requested"] != "auto" {
+		t.Fatalf("manifest strategy_requested=%v; want auto", manifest["strategy_requested"])
+	}
+	summary := records[len(records)-1]
+	latency := object(summary["latency"])
+	if latency == nil {
+		t.Fatalf("expected summary latency object, got %#v", summary)
+	}
+	compileStage := object(latency["compile_stage"])
+	endToEnd := object(latency["end_to_end"])
+	for name, group := range map[string]Record{"compile_stage": compileStage, "end_to_end": endToEnd} {
+		samples, _ := integer(group["samples"])
+		underSLA, _ := integer(group["under_sla_count"])
+		p50, p50OK := reportNumber(group["p50_ms"])
+		p95, p95OK := reportNumber(group["p95_ms"])
+		maxV, maxOK := reportNumber(group["max_ms"])
+		rate, rateOK := reportNumber(group["under_sla_rate"])
+		if samples != 2 || underSLA != 2 || !p50OK || !p95OK || !maxOK || !rateOK ||
+			p50 <= 0 || p95 < p50 || maxV < p95 || rate != 1.0 {
+			t.Fatalf("invalid %s latency group: %#v", name, group)
+		}
+	}
+}

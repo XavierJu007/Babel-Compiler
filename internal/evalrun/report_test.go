@@ -590,3 +590,46 @@ process.stdout.write(JSON.stringify(states));`
 		t.Fatal("zero-match state not announced")
 	}
 }
+
+func TestReportRendersLatencyStatsAndFlagsTamperedSummary(t *testing.T) {
+	rows := []Record{
+		reportTestObservation("pipeline", "case-fast", "passed", nil),
+		reportTestObservation("pipeline", "case-slow", "passed", nil),
+	}
+	object(rows[0]["stages"])["compile"] = Record{"result": "api_success", "http_status": 200, "elapsed_seconds": json.Number("0.4")}
+	rows[0]["elapsed_seconds"] = json.Number("0.65")
+	object(rows[1]["stages"])["compile"] = Record{"result": "api_success", "http_status": 200, "elapsed_seconds": json.Number("2.3")}
+	rows[1]["elapsed_seconds"] = json.Number("2.6")
+
+	// Matching computed summary should produce zero latency mismatch warnings and render SLA fields.
+	matchingLatency := summarizeObservationLatency(rows, "pipeline")
+	records := reportTestRecords("pipeline", rows, true, Record{"latency": matchingLatency})
+	records[0]["strategy_requested"] = "auto"
+	run, _, dom := reportTestRender(t, records, "latency.jsonl")
+	for _, w := range run.warnings {
+		if strings.Contains(w, "latency") {
+			t.Fatalf("unexpected latency mismatch warning on valid run: %v", run.warnings)
+		}
+	}
+	text := dom.text()
+	for _, want := range []string{"请求策略", "auto", "延迟统计", "400 ms", "2300 ms", "1 / 2（50%）"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("expected %q in rendered report text, got:\n%s", want, text)
+		}
+	}
+
+	// Tampered summary["latency"] must trigger mismatch warning while rendering recomputed values.
+	tamperedRecords := reportTestRecords("pipeline", rows, true, Record{
+		"latency": Record{"compile_stage": Record{"samples": int64(2), "p50_ms": 1.0}, "end_to_end": Record{"samples": int64(2)}},
+	})
+	tamperedRun, _, _ := reportTestRender(t, tamperedRecords, "tampered.jsonl")
+	foundWarning := false
+	for _, w := range tamperedRun.warnings {
+		if strings.Contains(w, "latency") {
+			foundWarning = true
+		}
+	}
+	if !foundWarning {
+		t.Fatalf("expected warning when summary.latency was tampered, got %v", tamperedRun.warnings)
+	}
+}
