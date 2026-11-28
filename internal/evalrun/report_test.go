@@ -203,7 +203,7 @@ func reportTestInput(t *testing.T, records []Record, filename string) string {
 
 func reportTestRender(t *testing.T, records []Record, name string) (*reportRun, string, *reportTestNode) {
 	t.Helper()
-	path := reportTestInput(t, records, name)
+	path := reportTestInput(t, records, "run.jsonl")
 	run, err := loadReport(path)
 	if err != nil {
 		t.Fatal(err)

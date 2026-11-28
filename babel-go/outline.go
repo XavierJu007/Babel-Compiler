@@ -38,10 +38,32 @@ func babelStructureIssues(original, candidate string) []string {
 	if titles := inheritedOutlineTitles(original, candidate); len(titles) > 0 {
 		issues = append(issues, "候选仍复刻原章节标题: "+strings.Join(titles, "、"))
 	}
-	if treeBranchCount(candidate) < 2 {
+	hasTree := treeBranchCount(candidate) >= 2
+	if isEnglishOnlySource(original) {
+		hasTree = hasTree || bulletBranchCount(candidate) >= 2
+	}
+	if !hasTree {
 		issues = append(issues, "多分支正文未组织为树：需至少两个带正文的树分支（├ / └ / ╰）")
 	}
 	return issues
+}
+
+func bulletBranchCount(text string) int {
+	mask := outlineLiteralMask(text)
+	count, offset := 0, 0
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimLeftFunc(raw, unicode.IsSpace)
+		if line != "" {
+			start := offset + len(raw) - len(line)
+			if start < len(mask) && !mask[start] && len(line) >= 2 &&
+				(line[0] == '-' || line[0] == '*') && (line[1] == ' ' || line[1] == '\t') &&
+				strings.TrimSpace(line[2:]) != "" {
+				count++
+			}
+		}
+		offset += len(raw) + 1
+	}
+	return count
 }
 
 func outlineSourceTitles(text string) map[string]bool {

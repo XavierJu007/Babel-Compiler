@@ -202,6 +202,11 @@ func splitCompileChunksWithMin(text string, target, minTail int) []string {
 	return chunks
 }
 
+type chunkStreamHooks struct {
+	onProgress     func(done, total int)
+	onOrderedChunk func(chunk string)
+}
+
 // generateBabelCandidateParallel 对超长文档做 Map-Reduce：
 // 分块并行生成，再按原顺序拼接；整体语义/字面量校验仍由调用方对全文执行一次。
 func generateBabelCandidateParallel(ctx context.Context, p Profile, dialect Dialect, original string) (string, error) {
@@ -228,12 +233,30 @@ func generateBabelCandidateParallelForReq(ctx context.Context, req CompileReq, p
 	return runParallelChunkGeneration(ctx, p, dialect, original, chunks, true)
 }
 
+func generateBabelCandidateParallelForReqStream(ctx context.Context, req CompileReq, p Profile, dialect Dialect, original string, hooks chunkStreamHooks) (string, error) {
+	chunks := selectChunksForReq(req)
+	return runParallelChunkGenerationWithHooks(ctx, p, dialect, original, chunks, true, hooks)
+}
+
 func runParallelChunkGeneration(ctx context.Context, p Profile, dialect Dialect, original string, chunks []string, continuationHint bool) (string, error) {
+	return runParallelChunkGenerationWithHooks(ctx, p, dialect, original, chunks, continuationHint, chunkStreamHooks{})
+}
+
+func runParallelChunkGenerationWithHooks(ctx context.Context, p Profile, dialect Dialect, original string, chunks []string, continuationHint bool, hooks chunkStreamHooks) (string, error) {
 	if len(chunks) < 2 {
-		return generateBabelCandidate(ctx, p, dialect, original)
+		out, err := generateBabelCandidate(ctx, p, dialect, original)
+		if err == nil && hooks.onOrderedChunk != nil {
+			hooks.onOrderedChunk(out)
+		}
+		return out, err
 	}
 	results := make([]string, len(chunks))
 	errs := make([]error, len(chunks))
+	ready := make([]bool, len(chunks))
+	var emitMu sync.Mutex
+	doneCount := 0
+	nextEmit := 0
+
 	// 任意一块失败立即取消其余块，避免继续烧上游配额。
 	chunkCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -284,6 +307,25 @@ func runParallelChunkGeneration(ctx context.Context, p Profile, dialect Dialect,
 				if errs[idx] != nil {
 					cancel()
 					return
+				}
+				if hooks.onProgress != nil || hooks.onOrderedChunk != nil {
+					emitMu.Lock()
+					doneCount++
+					if hooks.onProgress != nil {
+						hooks.onProgress(doneCount, len(chunks))
+					}
+					if hooks.onOrderedChunk != nil {
+						ready[idx] = true
+						for nextEmit < len(chunks) && ready[nextEmit] {
+							seg := results[nextEmit]
+							if nextEmit > 0 {
+								seg = "\n" + seg
+							}
+							hooks.onOrderedChunk(seg)
+							nextEmit++
+						}
+					}
+					emitMu.Unlock()
 				}
 			}
 		}()

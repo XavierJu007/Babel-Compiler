@@ -196,3 +196,45 @@ func TestOutlineFailureKeepsProxyOriginalWithoutOpeningCircuit(t *testing.T) {
 		t.Fatalf("expression failure counted as an unavailable model: %+v", status)
 	}
 }
+
+func TestEnglishOutlineRewriteUsesEnglishInstructionWithoutHan(t *testing.T) {
+	isolateDomainIntegration(t)
+	const enSource = "1. Eligibility\nAllow cancel only if order state is pending.\n2. Approval Chain\nRequire manager approval if amount >= 500 USD."
+	const enFlatDraft = "Eligibility: state=pending allows cancel.\nApproval Chain: amount>=500 USD requires manager approval."
+	const enBulletReorg = "Order cancel policy:\n- only if state=pending.\n- amount>=500 USD -> require manager approval."
+
+	var calls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		call := calls.Add(1)
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sys := body.Messages[0].Content
+		if call == 1 {
+			if sys != composedEnglishCompilerPrompt {
+				t.Errorf("expected composedEnglishCompilerPrompt on call 1")
+			}
+			writeModelContent(w, enFlatDraft)
+			return
+		}
+		if !strings.HasSuffix(sys, outlineRewriteInstructionEN) {
+			t.Errorf("expected English rewrite instruction on call 2, got %q", sys)
+		}
+		for _, r := range sys {
+			if r >= 0x4e00 && r <= 0x9fff {
+				t.Errorf("English rewrite prompt contained Han character %q", r)
+				break
+			}
+		}
+		writeModelContent(w, enBulletReorg)
+	}))
+	defer provider.Close()
+
+	dialect, err := composeDialect("", nil, enSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := generateBabelCandidate(context.Background(), Profile{APIKey: "k", BaseURL: provider.URL, Model: "m"}, dialect, enSource)
+	if err != nil || got != enBulletReorg || calls.Load() != 2 {
+		t.Fatalf("English rewrite failed: got=%q calls=%d err=%v", got, calls.Load(), err)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -44,13 +45,7 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 	if maxTokens > 0 {
 		reqBody["max_tokens"] = maxTokens
 	}
-	if effort := normalizeReasoningEffort(p.ReasoningEffort); effort != "" {
-		reqBody["reasoning_effort"] = effort
-	}
-	if p.DisableThinking {
-		reqBody["enable_thinking"] = false
-		reqBody["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
-	}
+	applyThinkingControls(reqBody, p)
 	jsonBytes, _ := json.Marshal(reqBody)
 
 	req, err := http.NewRequestWithContext(ctx, "POST", compilerRequestURL(p.BaseURL), strings.NewReader(string(jsonBytes)))
@@ -158,7 +153,7 @@ func generateBabelCandidateStream(ctx context.Context, p Profile, dialect Dialec
 		hooks.onStage("rewriting")
 	}
 	data, _ = json.Marshal(babelCompilerInput{Original: original, DomainGuidance: dialect.Guidance, Candidate: candidate})
-	raw, _, err = callLLMStreamContext(ctx, p, dialect.Prompt+"\n\n"+outlineRewriteInstruction, string(data), 0.1, 0, func(delta string) {
+	raw, _, err = callLLMStreamContext(ctx, p, dialect.Prompt+"\n\n"+rewriteInstructionFor(original), string(data), 0.1, 0, func(delta string) {
 		if hooks.onDelta != nil {
 			hooks.onDelta(delta)
 		}
@@ -190,6 +185,7 @@ func generateBabelCandidateStream(ctx context.Context, p Profile, dialect Dialec
 }
 
 type compileStreamWriter struct {
+	mu      sync.Mutex
 	w       http.ResponseWriter
 	flusher http.Flusher
 	failed  bool
@@ -204,6 +200,8 @@ func newCompileStreamWriter(w http.ResponseWriter) *compileStreamWriter {
 }
 
 func (s *compileStreamWriter) emit(event string, payload any) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.failed {
 		return false
 	}
@@ -241,55 +239,66 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 
 	stream := newCompileStreamWriter(w)
 	startedAt := time.Now()
-	fail := func(message string, candidate string, validation ValidationResult) {
+	failResp := func(message string, out CompileResp) {
 		payload := map[string]any{"error": message}
-		if candidate != "" {
-			payload["candidate"] = candidate
+		if out.Compiled != "" {
+			payload["candidate"] = out.Compiled
+			payload["compiled"] = out.Compiled
+			payload["dialect"] = out.Dialect
+			payload["cache_hit"] = out.CacheHit
+			payload["elapsed_ms"] = out.ElapsedMs
+			payload["stats"] = out.Stats
+			if out.Strategy != "" {
+				payload["strategy"] = out.Strategy
+			}
 		}
-		if validation.Status != "" {
-			payload["validation"] = validation
+		if out.Validation.Status != "" {
+			payload["validation"] = out.Validation
 		}
 		stream.emit("error", payload)
 	}
+	fail := func(message string) {
+		failResp(message, CompileResp{})
+	}
 
 	if strings.TrimSpace(req.Text) == "" {
-		fail("编译文本不能为空", "", ValidationResult{})
+		fail("编译文本不能为空")
 		return
 	}
 	if !utf8.ValidString(req.Text) {
-		fail("编译文本不是有效 UTF-8", "", ValidationResult{})
+		fail("编译文本不是有效 UTF-8")
 		return
 	}
 	cfg := loadConfig()
 	p, err := resolveCompileProfile(cfg, req)
 	if err != nil {
-		fail(err.Error(), "", ValidationResult{})
+		fail(err.Error())
 		return
 	}
 	reader := p
 	if p.ValidationMode == "blind" {
 		reader, err = resolveReaderProfile(cfg, p)
 		if err != nil {
-			fail(err.Error(), "", ValidationResult{})
+			fail(err.Error())
 			return
 		}
 	}
 	auditor, err := resolveAuditProfile(cfg, p, "")
 	if err != nil {
-		fail(err.Error(), "", ValidationResult{})
+		fail(err.Error())
 		return
 	}
 	dialect, err := composeDialect(req.Mode, req.Domains, req.Text)
 	if err != nil {
-		fail(err.Error(), "", ValidationResult{})
+		fail(err.Error())
 		return
 	}
 	if fastResp, handled, fastErr := tryFastCompileStrategy(req, p, dialect); handled {
+		fastResp.ElapsedMs = time.Since(startedAt).Milliseconds()
 		if fastErr != nil {
-			fail(fastErr.Error(), fastResp.Compiled, fastResp.Validation)
+			failResp(fastErr.Error(), fastResp)
 			return
 		}
-		fastResp.ElapsedMs = time.Since(startedAt).Milliseconds()
 		stream.emit("result", fastResp)
 		return
 	}
@@ -299,11 +308,26 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 	cacheKey := makeCacheKey(dialect, p, req.Text)
 	candidate := ""
 	cacheHit := false
-	if !req.NoCache && cacheKeyHasCandidate(cacheKey) {
+	if !req.NoCache {
+		now := time.Now().Unix()
 		cacheMutex.RLock()
-		candidate = diskCache[cacheKey].Compiled
+		cached, hit := diskCache[cacheKey]
 		cacheMutex.RUnlock()
-		cacheHit = candidate != "" && len(babelStructureIssues(req.Text, candidate)) == 0
+		if hit && cached.Compiled != "" {
+			if cached.Audit != "" || now-cached.LastAccess >= 30 {
+				cacheMutex.Lock()
+				if current, ok := diskCache[cacheKey]; ok && current.Compiled != "" {
+					current.LastAccess = now
+					current.Audit = ""
+					diskCache[cacheKey] = current
+				}
+				cacheMutex.Unlock()
+			}
+			if len(babelStructureIssues(req.Text, cached.Compiled)) == 0 {
+				candidate = cached.Compiled
+				cacheHit = true
+			}
+		}
 	}
 	var genErr error
 	strategy := "llm_compile"
@@ -311,14 +335,24 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 		stream.emit("stage", map[string]string{"stage": "validating"})
 	} else {
 		candidate = ""
-		stream.emit("stage", map[string]string{"stage": "generating"})
 		if shouldCompileInChunks(req) {
 			strategy = "llm_parallel"
-			candidate, genErr = generateBabelCandidateParallelForReq(r.Context(), req, p, dialect, req.Text)
-			if genErr == nil {
-				stream.emit("delta", map[string]any{"chunk": candidate, "reset": false})
+			chunks := selectChunksForReq(req)
+			if len(chunks) >= 2 {
+				stream.emit("stage", map[string]any{"stage": "generating", "chunk_done": 0, "chunk_total": len(chunks)})
+			} else {
+				stream.emit("stage", map[string]string{"stage": "generating"})
 			}
+			candidate, genErr = runParallelChunkGenerationWithHooks(r.Context(), p, dialect, req.Text, chunks, true, chunkStreamHooks{
+				onProgress: func(done, total int) {
+					stream.emit("stage", map[string]any{"stage": "generating", "chunk_done": done, "chunk_total": total})
+				},
+				onOrderedChunk: func(chunk string) {
+					stream.emit("delta", map[string]any{"chunk": chunk, "reset": false})
+				},
+			})
 		} else {
+			stream.emit("stage", map[string]string{"stage": "generating"})
 			candidate, genErr = generateBabelCandidateStream(r.Context(), p, dialect, req.Text, streamHooks{
 				onStage: func(stage string) { stream.emit("stage", map[string]string{"stage": stage}) },
 				onDelta: func(chunk string) { stream.emit("delta", map[string]any{"chunk": chunk, "reset": false}) },
@@ -344,8 +378,9 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 			out.Validation = validationErr.Validation
 		}
 		out.Audit = validationSummary(out.Validation)
+		out.ElapsedMs = time.Since(startedAt).Milliseconds()
 		_ = fillCompileStats(&out, req.Text, p.TokenEncoding)
-		fail(genErr.Error(), candidate, out.Validation)
+		failResp(genErr.Error(), out)
 		return
 	}
 
@@ -356,10 +391,9 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var validationErr *ValidationError
 		if errors.As(err, &validationErr) {
-			fail(err.Error(), out.Compiled, validationErr.Validation)
-			return
+			out.Validation = validationErr.Validation
 		}
-		fail(err.Error(), out.Compiled, out.Validation)
+		failResp(err.Error(), out)
 		return
 	}
 	stream.emit("result", out)

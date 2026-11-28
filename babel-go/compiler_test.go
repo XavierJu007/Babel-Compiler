@@ -419,3 +419,30 @@ func TestCallLLMRejectsExplicitlyIncompleteResponses(t *testing.T) {
 		})
 	}
 }
+
+func TestZeroLegendGuardRejectsAddedLegendsOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name, orig, comp string
+		wantReject         bool
+	}{
+		{"added chinese legend", "必须保留操作记录。", "须留操作记录\n图例: 须=必须", true},
+		{"added english glossary", "Always inspect files before edit.", "read files pre-edit\n**Glossary**: pre=before", true},
+		{"added symbol notes", "禁止修改线上价格。", "禁改线上价格\n符号说明：禁=禁止", true},
+		{"legend already in original", "Legend: A=Alpha.\nAlways verify A.", "Legend: A=Alpha.\nverify A.", false},
+		{"legend inside code fence", "输出以下模板。", "输出模板:\n```text\nLegend: x=y\n```", false},
+		{"legend inside quotes", "保留提示语。", "保留「图例: 无」", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			issues := checkDeterministicInvariants(tc.orig, tc.comp, nil)
+			hasLegendIssue := false
+			for _, issue := range issues {
+				if strings.Contains(issue, "图例/码表") {
+					hasLegendIssue = true
+				}
+			}
+			if hasLegendIssue != tc.wantReject {
+				t.Fatalf("hasLegendIssue=%v (issues=%v); want %v", hasLegendIssue, issues, tc.wantReject)
+			}
+		})
+	}
+}

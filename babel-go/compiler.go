@@ -417,13 +417,7 @@ func callLLMContextLimit(ctx context.Context, p Profile, sysPrompt, userPrompt s
 		reqBody["max_tokens"] = maxTokens
 	}
 	// 仅显式配置时才注入思考控制，默认请求体保持与既有契约一致。
-	if effort := normalizeReasoningEffort(p.ReasoningEffort); effort != "" {
-		reqBody["reasoning_effort"] = effort
-	}
-	if p.DisableThinking {
-		reqBody["enable_thinking"] = false
-		reqBody["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
-	}
+	applyThinkingControls(reqBody, p)
 	jsonBytes, _ := json.Marshal(reqBody)
 	targetURL := compilerRequestURL(baseURL)
 
@@ -939,7 +933,82 @@ func checkDeterministicInvariants(orig, comp string, requiredKeywords []string) 
 			failures = append(failures, fmt.Sprintf("新增可疑私有代号: %s", sym))
 		}
 	}
+	if header := hasNewlyAddedLegendHeader(orig, comp); header != "" {
+		failures = append(failures, fmt.Sprintf("违背无图例自解释原则，新增图例/码表段落: %s", header))
+	}
 	return failures
+}
+
+var legendHeaderLabels = []string{
+	"图例:",
+	"图例：",
+	"符号说明:",
+	"符号说明：",
+	"缩写对照:",
+	"缩写对照：",
+	"legend:",
+	"glossary:",
+	"codebook:",
+}
+
+func extractLegendHeaderLabel(line string) string {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return ""
+	}
+	for len(trimmed) > 0 && trimmed[0] == '#' {
+		trimmed = strings.TrimSpace(trimmed[1:])
+	}
+	trimmed = strings.TrimLeft(trimmed, "*_`")
+	trimmed = strings.TrimSpace(trimmed)
+	lower := strings.ToLower(trimmed)
+	for _, label := range legendHeaderLabels {
+		if strings.HasPrefix(lower, label) {
+			return label
+		}
+		// Allow optional bold marker immediately before colon, e.g. "**Legend**:".
+		plain := strings.TrimSuffix(strings.TrimSuffix(label, ":"), "：")
+		for _, sep := range []string{"**:", "**：", "__:", "__："} {
+			if strings.HasPrefix(lower, plain+sep) {
+				return label
+			}
+		}
+	}
+	return ""
+}
+
+func unmaskedLegendHeaders(text string) map[string]bool {
+	headers := make(map[string]bool)
+	mask := outlineLiteralMask(text)
+	offset := 0
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimLeftFunc(raw, unicode.IsSpace)
+		start := offset + len(raw) - len(line)
+		if line != "" && (start >= len(mask) || !mask[start]) {
+			if label := extractLegendHeaderLabel(line); label != "" {
+				headers[label] = true
+			}
+		}
+		offset += len(raw) + 1
+	}
+	return headers
+}
+
+func hasNewlyAddedLegendHeader(orig, comp string) string {
+	origHeaders := unmaskedLegendHeaders(orig)
+	mask := outlineLiteralMask(comp)
+	offset := 0
+	for _, raw := range strings.Split(comp, "\n") {
+		line := strings.TrimLeftFunc(raw, unicode.IsSpace)
+		start := offset + len(raw) - len(line)
+		if line != "" && (start >= len(mask) || !mask[start]) {
+			if label := extractLegendHeaderLabel(line); label != "" && !origHeaders[label] {
+				return strings.TrimRight(label, ":：")
+			}
+		}
+		offset += len(raw) + 1
+	}
+	return ""
 }
 
 func newValidation(status, method string, issues ...string) ValidationResult {

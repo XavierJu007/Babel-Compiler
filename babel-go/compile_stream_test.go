@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -350,5 +351,94 @@ func TestParallelChunkReportsNonCanceledRootError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "第 2 块编译失败") || strings.Contains(err.Error(), "context canceled") {
 		t.Fatalf("expected chunk 2 root error rather than context canceled, got: %v", err)
+	}
+}
+
+func TestCompileStreamEmitsOrderedParallelChunksAndErrorStats(t *testing.T) {
+	isolateCompilerState(t)
+
+	chunk2Done := make(chan struct{})
+	var closeOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sys := body.Messages[0].Content
+		if sys == verifyGatePrompt {
+			writeModelContent(w, `{"pass":false,"missing":["缺少最终审计要求"]}`)
+			return
+		}
+		if strings.Contains(body.Messages[1].Content, "SECTION_ONE_MARKER") {
+			select {
+			case <-chunk2Done:
+			case <-time.After(2 * time.Second):
+			}
+			writeModelContent(w, "├规则一⇒执行A\n╰规则一补充⇒记录")
+			return
+		}
+		writeModelContent(w, "├规则二⇒执行B\n╰规则二补充⇒告警")
+		closeOnce.Do(func() { close(chunk2Done) })
+	}))
+	defer srv.Close()
+
+	if err := writeConfigFile(Config{ActiveProfile: "compiler", Profiles: map[string]Profile{
+		"compiler": {Name: "compiler", APIKey: "gen-key", BaseURL: srv.URL, Model: "gen", TokenEncoding: "o200k_base"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	sec1 := "一、第一章节规则 SECTION_ONE_MARKER\n" + strings.Repeat("请检查请求签名和时间戳有效期后再执行后续业务处理动作。\n", 18)
+	sec2 := "二、第二章节规则 SECTION_TWO_MARKER\n" + strings.Repeat("发生限流或者上游超时的情况下必须按照指数退避策略进行重试并记录。\n", 18)
+	doc := sec1 + "\n" + sec2
+
+	reqBody, _ := json.Marshal(map[string]any{
+		"text":            doc,
+		"strategy":        "auto",
+		"parallel_chunks": true,
+		"strict_gate":     true,
+		"no_cache":        true,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/compile/stream", strings.NewReader(string(reqBody)))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	newServerMux().ServeHTTP(rec, req)
+
+	events := parseStreamEvents(t, rec.Body.String())
+	var progressCounts []float64
+	var deltas []string
+	var errEvent map[string]any
+	for _, ev := range events {
+		switch ev.Event {
+		case "stage":
+			if ev.Data["stage"] == "generating" {
+				if done, ok := ev.Data["chunk_done"].(float64); ok {
+					progressCounts = append(progressCounts, done)
+				}
+			}
+		case "delta":
+			if chunk, ok := ev.Data["chunk"].(string); ok {
+				deltas = append(deltas, chunk)
+			}
+		case "error":
+			errEvent = ev.Data
+		}
+	}
+	if len(progressCounts) < 3 || progressCounts[0] != 0 || progressCounts[len(progressCounts)-1] != 2 {
+		t.Fatalf("expected chunk progress 0..2, got %v", progressCounts)
+	}
+	if len(deltas) != 2 || !strings.Contains(deltas[0], "规则一") || !strings.HasPrefix(deltas[1], "\n├规则二") {
+		t.Fatalf("expected ordered chunk deltas despite out-of-order completion, got %q", deltas)
+	}
+	if errEvent == nil {
+		t.Fatalf("expected strict_gate rejection error event")
+	}
+	if errEvent["compiled"] != "├规则一⇒执行A\n╰规则一补充⇒记录\n├规则二⇒执行B\n╰规则二补充⇒告警" {
+		t.Fatalf("missing or mismatched compiled field in SSE error: %+v", errEvent)
+	}
+	if errEvent["candidate"] != errEvent["compiled"] || errEvent["dialect"] != defaultDialectName || errEvent["strategy"] != "llm_parallel" {
+		t.Fatalf("missing metadata in SSE error: %+v", errEvent)
+	}
+	stats, _ := errEvent["stats"].(map[string]any)
+	if stats == nil || stats["measurement_encoding"] != "o200k_base" || stats["original_tokens"].(float64) <= 0 {
+		t.Fatalf("missing stats in SSE error: %+v", errEvent)
 	}
 }

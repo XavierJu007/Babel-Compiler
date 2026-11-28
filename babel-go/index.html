@@ -2067,7 +2067,7 @@
         <div class="form-group">
             <span class="form-label">快速填充服务商的完整请求 URL：</span>
             <div class="preset-row">
-                <button type="button" class="btn btn-cyan" onclick="applyPreset('deepseek', 'https://api.deepseek.com/chat/completions', 'deepseek-chat')">DeepSeek</button>
+                <button type="button" class="btn btn-cyan" onclick="applyPreset('deepseek', 'https://api.deepseek.com/chat/completions', 'deepseek-flash', true)">DeepSeek Flash (无思考)</button>
                 <button type="button" class="btn btn-emerald" onclick="applyPreset('openai', 'https://api.openai.com/v1/chat/completions', 'gpt-4o-mini')">OpenAI (4o-mini)</button>
                 <button type="button" class="btn" onclick="applyPreset('openrouter', 'https://openrouter.ai/api/v1/chat/completions', 'google/gemini-2.5-flash')">OpenRouter</button>
                 <button type="button" class="btn" onclick="applyPreset('ollama', 'http://127.0.0.1:11434/v1/chat/completions', 'qwen2.5:7b')">Ollama 本地</button>
@@ -2972,10 +2972,14 @@
         resetConnStatus();
     }
 
-    function applyPreset(name, baseUrl, model) {
+    function applyPreset(name, baseUrl, model, disableThinking = false) {
         document.getElementById('cfgProfileName').value = name;
         document.getElementById('cfgBaseUrl').value = baseUrl;
         document.getElementById('cfgModel').value = model;
+        const disableEl = document.getElementById('cfgDisableThinking');
+        if (disableEl) disableEl.checked = Boolean(disableThinking);
+        const effortEl = document.getElementById('cfgReasoningEffort');
+        if (effortEl && disableThinking) effortEl.value = '';
         resetConnStatus();
     }
 
@@ -3005,7 +3009,9 @@
             profile_name: document.getElementById('cfgProfileName').value.trim() || 'default',
             api_key: document.getElementById('cfgApiKey').value.trim(),
             base_url: document.getElementById('cfgBaseUrl').value.trim(),
-            model: document.getElementById('cfgModel').value.trim()
+            model: document.getElementById('cfgModel').value.trim(),
+            disable_thinking: Boolean(document.getElementById('cfgDisableThinking')?.checked),
+            reasoning_effort: document.getElementById('cfgReasoningEffort')?.value || ''
         };
 
         btn.disabled = true;
@@ -3781,7 +3787,7 @@
                 return;
             }
             if (eventName === 'stage') {
-                callbacks.onStage?.(payload.stage || '');
+                callbacks.onStage?.(payload.stage || '', payload);
             } else if (eventName === 'delta') {
                 callbacks.onDelta?.(payload.chunk || '', Boolean(payload.reset));
             } else if (eventName === 'result') {
@@ -3790,8 +3796,17 @@
                 const err = new Error(payload.error || '编译流失败');
                 err.status = payload.validation?.status === 'failed' ? 422 : 502;
                 err.validation = payload.validation;
-                if (payload.candidate) {
-                    err.data = { compiled: payload.candidate, validation: payload.validation };
+                const failedCompiled = payload.compiled ?? payload.candidate;
+                if (failedCompiled) {
+                    err.data = {
+                        compiled: failedCompiled,
+                        dialect: payload.dialect,
+                        cache_hit: payload.cache_hit,
+                        strategy: payload.strategy,
+                        elapsed_ms: payload.elapsed_ms,
+                        stats: payload.stats,
+                        validation: payload.validation
+                    };
                 }
                 streamErr = err;
             }
@@ -3884,11 +3899,17 @@
                     no_cache: noCache
                 })
             }, {
-                onStage: stage => {
+                onStage: (stage, meta = {}) => {
                     if (!compileRequestIsCurrent(text, requestContext, requestSequence)) return;
                     if (stage === 'generating') {
-                        compileCurrentStage = '生成巴别语中';
-                        btn.textContent = '生成中...';
+                        if (Number.isFinite(meta.chunk_total) && meta.chunk_total > 1) {
+                            const done = Number.isFinite(meta.chunk_done) ? meta.chunk_done : 0;
+                            compileCurrentStage = `并行编译中 (${done}/${meta.chunk_total} 块)`;
+                            btn.textContent = `并行 ${done}/${meta.chunk_total}...`;
+                        } else {
+                            compileCurrentStage = '生成巴别语中';
+                            btn.textContent = '生成中...';
+                        }
                     } else if (stage === 'rewriting') {
                         compileCurrentStage = '结构修正中';
                         btn.textContent = '修正中...';

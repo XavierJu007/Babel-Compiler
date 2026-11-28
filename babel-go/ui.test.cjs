@@ -1674,3 +1674,90 @@ test('proxy log filters and dry-run self-test probe work cleanly', async () => {
     assert.equal(requests[1].options.headers['X-Babel-Dry-Run'], '1');
     assert.match(get('policySaveHint').textContent, /Dry-Run/);
 });
+
+test('DeepSeek preset configures deepseek-flash with disable_thinking and testModelConnection forwards thinking controls', async () => {
+    const { context, get, requests } = setup([
+        { data: configFixture({ reasoning_effort: 'low', disable_thinking: false }) },
+        { data: { ok: true, detail: 'connected', latency_ms: 42, status_code: 200, target_url: 'https://api.deepseek.com/chat/completions' } }
+    ]);
+    await context.loadInitConfig();
+    assert.equal(get('cfgReasoningEffort').value, 'low');
+
+    context.applyPreset('deepseek', 'https://api.deepseek.com/chat/completions', 'deepseek-flash', true);
+    assert.equal(get('cfgProfileName').value, 'deepseek');
+    assert.equal(get('cfgModel').value, 'deepseek-flash');
+    assert.equal(get('cfgDisableThinking').checked, true);
+    assert.equal(get('cfgReasoningEffort').value, '');
+
+    await context.testModelConnection();
+    const probeBody = JSON.parse(requests[1].options.body);
+    assert.equal(probeBody.model, 'deepseek-flash');
+    assert.equal(probeBody.disable_thinking, true);
+    assert.equal(probeBody.reasoning_effort, '');
+    assert.match(get('cfgTestResult').textContent, /连接正常：connected/);
+});
+
+test('runCompile renders chunk progress stages and preserves stats on SSE error events', async () => {
+    const encoder = new TextEncoder();
+    const progressObserved = [];
+    const sseChunks = [
+        'event: stage\ndata: {"stage":"generating","chunk_done":0,"chunk_total":3}\n\n',
+        'event: stage\ndata: {"stage":"generating","chunk_done":2,"chunk_total":3}\n\n',
+        'event: error\ndata: ' + JSON.stringify({
+            error: '[语义门禁拦截] 缺少边界条件',
+            candidate: '├分支1\n╰分支2',
+            compiled: '├分支1\n╰分支2',
+            dialect: 'mixed',
+            strategy: 'llm_parallel',
+            elapsed_ms: 880,
+            cache_hit: false,
+            stats: {
+                original_tokens: 200,
+                compiled_tokens: 90,
+                measurement_kind: 'estimated',
+                measurement_scope: 'text',
+                measurement_encoding: 'estimate',
+                measurement_source: 'heuristic-v2',
+                measurement_version: '2'
+            },
+            validation: validation('failed', 'llm_compare', ['缺少边界条件'])
+        }) + '\n\n'
+    ];
+    let idx = 0;
+    const sseResponse = {
+        status: 200,
+        headers: { get: name => name.toLowerCase() === 'content-type' ? 'text/event-stream; charset=utf-8' : null },
+        body: {
+            getReader() {
+                return {
+                    async read() {
+                        if (idx >= sseChunks.length) return { done: true, value: undefined };
+                        const val = encoder.encode(sseChunks[idx++]);
+                        return { done: false, value: val };
+                    }
+                };
+            }
+        }
+    };
+    const { context, get } = setup([sseResponse]);
+    const origUpdate = context.updateCompileProgressDisplay;
+    context.updateCompileProgressDisplay = function () {
+        origUpdate();
+        progressObserved.push({
+            progress: get('compileProgressText').textContent,
+            btn: get('runBtn').textContent
+        });
+    };
+
+    get('verifyCheck').checked = true;
+    get('compileStrategy').value = 'auto';
+    await context.runCompile();
+
+    assert.ok(progressObserved.some(s => s.progress.includes('0/3 块') && s.btn.includes('0/3')));
+    assert.ok(progressObserved.some(s => s.progress.includes('2/3 块') && s.btn.includes('2/3')));
+    assert.equal(get('dslOutput').value, '├分支1\n╰分支2');
+    assert.equal(get('dslOutput').dataset.candidateStatus, 'failed');
+    assert.equal(get('candidateBadge').textContent, '未通过候选 · 仅供检查');
+    assert.match(get('statsBadge').textContent, /200→90/);
+    assert.match(get('statsBadge').textContent, /并行编译 · 880ms/);
+});

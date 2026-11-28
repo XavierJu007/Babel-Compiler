@@ -55,6 +55,39 @@ func validateReasoningEffort(effort string) error {
 	}
 }
 
+func isDeepSeekTarget(p Profile) bool {
+	return strings.Contains(strings.ToLower(p.BaseURL), "deepseek") ||
+		strings.Contains(strings.ToLower(p.Model), "deepseek")
+}
+
+// applyThinkingControls 按目标服务端协议注入无思考/低推理控制字段。
+// 默认未配置时保持请求体零改动；针对 DeepSeek API/模型使用官方 `thinking: {"type":"disabled"}`，
+// 避免同时发送 reasoning_effort 触发参数冲突 400。
+func applyThinkingControls(reqBody map[string]any, p Profile) {
+	effort := normalizeReasoningEffort(p.ReasoningEffort)
+	if !p.DisableThinking && effort == "" {
+		return
+	}
+	if isDeepSeekTarget(p) {
+		if p.DisableThinking || effort == "none" {
+			reqBody["thinking"] = map[string]any{"type": "disabled"}
+			return
+		}
+		reqBody["reasoning_effort"] = effort
+		return
+	}
+	if effort != "" {
+		reqBody["reasoning_effort"] = effort
+	}
+	if p.DisableThinking {
+		reqBody["enable_thinking"] = false
+		reqBody["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
+		if effort == "" || effort == "none" {
+			reqBody["thinking"] = map[string]any{"type": "disabled"}
+		}
+	}
+}
+
 // Explicit names must never fall back to another account/model. Empty names
 // retain the existing active-profile behavior for backwards compatibility.
 func resolveCompileProfile(cfg Config, req CompileReq) (Profile, error) {

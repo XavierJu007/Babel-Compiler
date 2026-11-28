@@ -44,6 +44,7 @@ func defaultProfile() Profile {
 		TokenEncoding:   os.Getenv("BABEL_TOKEN_ENCODING"),
 		ValidationMode:  os.Getenv("BABEL_VALIDATION_MODE"),
 		AuditProfile:    os.Getenv("BABEL_AUDIT_PROFILE"),
+		DisableThinking: parseProxyBool(os.Getenv("BABEL_DISABLE_THINKING"), false),
 		ReasoningEffort: os.Getenv("BABEL_REASONING_EFFORT"),
 	}
 }
@@ -78,6 +79,7 @@ func configEnvFingerprint() string {
 		os.Getenv("BABEL_TOKEN_ENCODING"),
 		os.Getenv("BABEL_VALIDATION_MODE"),
 		os.Getenv("BABEL_AUDIT_PROFILE"),
+		os.Getenv("BABEL_DISABLE_THINKING"),
 		os.Getenv("BABEL_REASONING_EFFORT"),
 	}, "\x00")
 }
@@ -297,13 +299,15 @@ func probeProfileContext(ctx context.Context, p Profile) ProbeResult {
 		return res
 	}
 
-	body, err := json.Marshal(map[string]any{
+	reqBody := map[string]any{
 		"model":       model,
 		"messages":    []map[string]string{{"role": "user", "content": "ping"}},
 		"max_tokens":  1,
 		"temperature": 0,
 		"stream":      false,
-	})
+	}
+	applyThinkingControls(reqBody, p)
+	body, err := json.Marshal(reqBody)
 	if err != nil {
 		res.Detail = "构造探测请求失败: " + err.Error()
 		return res
@@ -365,7 +369,7 @@ func probeStatusHint(code int) string {
 	case code == 404:
 		return "请求 URL 或模型名不存在：核对服务商实际接收 POST 的地址；以 /v1 结尾的基址会自动补 /chat/completions，其它路径按原样发送"
 	case code == 400:
-		return "请求被拒绝：常见原因是模型名不被支持，或该端点不兼容 max_tokens 参数"
+		return "请求被拒绝：常见原因是模型名不被支持，或该端点不兼容 max_tokens / disable_thinking / reasoning_effort 参数"
 	case code == 429:
 		return "触发上游限流或额度不足，稍后重试"
 	case code >= 500:

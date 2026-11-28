@@ -293,3 +293,30 @@ func TestStandaloneArticleHeadingsDoNotProtectSequentialLists(t *testing.T) {
 		t.Fatalf("inline article reference lost protection: %v", got)
 	}
 }
+
+func TestEnglishMultiSectionAcceptsCompactBulletTreeWithoutFalseRewrite(t *testing.T) {
+	const enSource = "1. Eligibility\nAllow cancel only if state is pending.\n2. Approval Chain\nRequire manager approval when amount >= 500 USD."
+	const enBullets = "Order rules:\n- cancel only if state=pending.\n- amount>=500 USD -> require manager approval."
+	if got := babelStructureIssues(enSource, enBullets); got != nil {
+		t.Fatalf("expected reorganized English bullet tree to pass structure check, got %v", got)
+	}
+
+	// Copied English headings disguised as bullets still fail inheritedOutlineTitles.
+	const copiedBullets = "- Eligibility\n- Approval Chain"
+	if got := babelStructureIssues(enSource, copiedBullets); len(got) == 0 || !strings.Contains(got[0], "复刻原章节标题") {
+		t.Fatalf("expected copied English headings in bullets to fail, got %v", got)
+	}
+
+	// Quoted/fenced bullets do not count as structural bullets.
+	const fencedBullets = "```text\n- item 1\n- item 2\n```"
+	if got := babelStructureIssues(enSource, fencedBullets); len(got) == 0 {
+		t.Fatalf("expected fenced bullets not to satisfy structure check")
+	}
+
+	// Chinese multi-section prose still requires explicit box-tree branches (├/└/╰).
+	const zhSource = "一、受理资格\n订单为待处理才可取消。\n二、审批链\n金额不低于500元须主管审批。"
+	const zhBullets = "订单规则:\n- 仅当状态=待处理可取消\n- 金额>=500元->须主管审批"
+	if got := babelStructureIssues(zhSource, zhBullets); len(got) == 0 {
+		t.Fatalf("expected Chinese multi-section prose without ├/└/╰ branches to require tree branches")
+	}
+}

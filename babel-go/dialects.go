@@ -63,29 +63,7 @@ DB稳定性专家→排查: 慢查询|锁等待|索引失效
 ├2 执行计划
   慢SQL跑` + "`EXPLAIN`" + `→关注` + "`type`" + `/` + "`key`" + `/` + "`rows`" + `
   禁: 索引列函数运算|隐式类型转换|前导` + "`%abc`" + `模糊匹配
-╰3 全程: 生产库只读不写|禁` + "`DROP`" + `·无` + "`WHERE`" + `更新|样本脱敏|未验证根因→单列「待确认」
-
-英文Agent准则（纯英文零汉字，去冠词/套话，不用多余树枝，显著压缩Token）：
-原文：You are a software assistant in a local Git repo. Always inspect relevant files before editing; never guess file paths or signatures. Keep diffs minimal and scoped to the request, and never run ` + "`git reset --hard`" + ` unless explicitly asked. After edits, run tests and fix root causes if any fail.
-巴别语：
-Git repo SWE assistant:
-- read relevant files pre-edit; never guess paths/sigs.
-- diff minimal, scoped to request; never run ` + "`git reset --hard`" + ` unless explicitly asked.
-- post-edit: run tests; on fail, fix root causes.
-
-英文API规范（纯英文零汉字，逐字保护反引号与表达式空格）：
-原文：For inbound requests to ` + "`/v2/orders`" + `, require ` + "`X-Request-Id`" + `; return HTTP 400 if empty. Allow cancel only if caller has ` + "`orders:write`" + ` AND (` + "`caller_id == order.owner_id`" + ` OR ` + "`admin`" + ` role); else HTTP 403 without leaking existence. Reject ` + "`reason`" + ` ` + "`\"\"`" + ` with HTTP 422, while ` + "`null`" + ` means omitted.
-巴别语：
-` + "`/v2/orders`" + `:
-- require ` + "`X-Request-Id`" + `; empty/missing->HTTP 400.
-- cancel only if ` + "`orders:write`" + ` & (` + "`caller_id == order.owner_id`" + ` | ` + "`admin`" + `); else HTTP 403 (don't leak existence).
-- ` + "`reason`" + `: ` + "`\"\"`" + ` invalid->HTTP 422; ` + "`null`" + `=omitted.
-
-英文工具描述（纯英文极紧凑段落，零汉字、不拆树）：
-原文：Searches the internal runbook knowledge base using semantic retrieval. Use this tool whenever you need postmortems or escalation paths. Pass a concise query in ` + "`query`" + `, optionally filter by ` + "`severity`" + ` (` + "`sev1`" + `, ` + "`sev2`" + `). Do not pass secrets. Returns at most ` + "`limit`" + ` results (default 5, max 20).
-巴别语：
-Semantic search internal runbook KB (for postmortems/escalation).
-` + "`query`" + `: concise text (never pass secrets); optional ` + "`severity`" + ` (` + "`sev1`" + `|` + "`sev2`" + `). Return <=` + "`limit`" + ` (default 5, max 20).`
+╰3 全程: 生产库只读不写|禁` + "`DROP`" + `·无` + "`WHERE`" + `更新|样本脱敏|未验证根因→单列「待确认」`
 
 func shortHash(s string) string {
 	h := sha256.Sum256([]byte(strings.TrimSpace(s)))

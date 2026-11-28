@@ -179,3 +179,108 @@ func TestProxyEarlySkipsAuditWhenCandidateNotShorter(t *testing.T) {
 		t.Fatalf("unexpected fallback log: %+v", entry)
 	}
 }
+
+func TestDeepSeekThinkingControlsAndProbeForwarding(t *testing.T) {
+	isolateCompilerState(t)
+
+	// 1) DeepSeek model/endpoint uses thinking:{"type":"disabled"} exclusively without mixing reasoning_effort.
+	dsBody := map[string]any{}
+	applyThinkingControls(dsBody, Profile{
+		BaseURL:         "https://api.deepseek.com/chat/completions",
+		Model:           "deepseek-flash",
+		DisableThinking: true,
+		ReasoningEffort: "low",
+	})
+	if len(dsBody) != 1 {
+		t.Fatalf("expected only thinking field for DeepSeek no-thinking, got %+v", dsBody)
+	}
+	thinkingObj, ok := dsBody["thinking"].(map[string]any)
+	if !ok || thinkingObj["type"] != "disabled" {
+		t.Fatalf("unexpected DeepSeek thinking payload: %+v", dsBody)
+	}
+
+	// reasoning_effort="none" on DeepSeek model also maps cleanly to thinking.type=disabled.
+	dsNone := map[string]any{}
+	applyThinkingControls(dsNone, Profile{Model: "deepseek-v4.1-flash", ReasoningEffort: "none"})
+	if len(dsNone) != 1 || dsNone["thinking"].(map[string]any)["type"] != "disabled" {
+		t.Fatalf("expected reasoning_effort=none on deepseek model to emit thinking.type=disabled: %+v", dsNone)
+	}
+
+	// Non-none effort on DeepSeek without disable_thinking keeps reasoning_effort only.
+	dsLow := map[string]any{}
+	applyThinkingControls(dsLow, Profile{Model: "deepseek-flash", ReasoningEffort: "low"})
+	if dsLow["reasoning_effort"] != "low" || dsLow["thinking"] != nil {
+		t.Fatalf("expected reasoning_effort=low only: %+v", dsLow)
+	}
+
+	// Generic endpoint with DisableThinking=true and empty ReasoningEffort includes thinking.type=disabled too.
+	genericBody := map[string]any{}
+	applyThinkingControls(genericBody, Profile{BaseURL: "https://gateway.example/v1/chat/completions", Model: "qwen3-flash", DisableThinking: true})
+	if genericBody["enable_thinking"] != false || genericBody["thinking"].(map[string]any)["type"] != "disabled" {
+		t.Fatalf("expected generic disable_thinking flags: %+v", genericBody)
+	}
+
+	// 2) BABEL_DISABLE_THINKING env var propagates into defaultProfile and configEnvFingerprint.
+	beforeFP := configEnvFingerprint()
+	t.Setenv("BABEL_DISABLE_THINKING", "true")
+	afterFP := configEnvFingerprint()
+	if beforeFP == afterFP {
+		t.Fatalf("configEnvFingerprint did not include BABEL_DISABLE_THINKING")
+	}
+	if def := defaultProfile(); !def.DisableThinking {
+		t.Fatalf("expected defaultProfile().DisableThinking=true when BABEL_DISABLE_THINKING=true")
+	}
+
+	// 3) /api/config/test forwards disable_thinking and reasoning_effort and rejects invalid effort.
+	var probeBody map[string]any
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &probeBody)
+		writeModelContent(w, "pong")
+	}))
+	defer probeSrv.Close()
+
+	mux := newServerMux()
+	reqPayload, _ := json.Marshal(map[string]any{
+		"profile_name":     "ds-probe",
+		"api_key":          "sk-test-key",
+		"base_url":         probeSrv.URL,
+		"model":            "deepseek-flash",
+		"disable_thinking": true,
+		"reasoning_effort": "none",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/config/test", strings.NewReader(string(reqPayload)))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("probe HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	var probeRes ProbeResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &probeRes); err != nil || !probeRes.OK {
+		t.Fatalf("probe failed: res=%+v err=%v", probeRes, err)
+	}
+	if tk, _ := probeBody["thinking"].(map[string]any); tk["type"] != "disabled" {
+		t.Fatalf("probe did not forward DeepSeek thinking.type=disabled: %+v", probeBody)
+	}
+	if _, mixed := probeBody["reasoning_effort"]; mixed {
+		t.Fatalf("probe mixed reasoning_effort with thinking.disabled on deepseek-flash: %+v", probeBody)
+	}
+
+	badPayload, _ := json.Marshal(map[string]any{
+		"profile_name":     "ds-probe",
+		"api_key":          "sk-test-key",
+		"base_url":         probeSrv.URL,
+		"model":            "deepseek-flash",
+		"reasoning_effort": "bogus",
+	})
+	badRec := httptest.NewRecorder()
+	badReq := httptest.NewRequest(http.MethodPost, "/api/config/test", strings.NewReader(string(badPayload)))
+	badReq.Header.Set("Content-Type", "application/json")
+	mux.ServeHTTP(badRec, badReq)
+	var badRes ProbeResult
+	_ = json.Unmarshal(badRec.Body.Bytes(), &badRes)
+	if badRes.OK || !strings.Contains(badRes.Detail, "reasoning_effort") {
+		t.Fatalf("expected invalid reasoning_effort probe rejection, got %+v", badRes)
+	}
+}

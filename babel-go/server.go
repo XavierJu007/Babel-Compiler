@@ -285,10 +285,12 @@ func newServerMux() *http.ServeMux {
 		}
 
 		var req struct {
-			ProfileName string `json:"profile_name"`
-			APIKey      string `json:"api_key"`
-			BaseURL     string `json:"base_url"`
-			Model       string `json:"model"`
+			ProfileName     string  `json:"profile_name"`
+			APIKey          string  `json:"api_key"`
+			BaseURL         string  `json:"base_url"`
+			Model           string  `json:"model"`
+			DisableThinking *bool   `json:"disable_thinking"`
+			ReasoningEffort *string `json:"reasoning_effort"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			w.WriteHeader(400)
@@ -318,6 +320,23 @@ func newServerMux() *http.ServeMux {
 		prof = updated
 		if model := strings.TrimSpace(req.Model); model != "" {
 			prof.Model = model
+		}
+		if req.DisableThinking != nil {
+			prof.DisableThinking = *req.DisableThinking
+		}
+		if req.ReasoningEffort != nil {
+			if err := validateReasoningEffort(*req.ReasoningEffort); err != nil {
+				eff := effectiveCompilerProfile(prof)
+				json.NewEncoder(w).Encode(ProbeResult{
+					OK:        false,
+					Detail:    err.Error(),
+					Hint:      "reasoning_effort 仅支持 none / minimal / low",
+					TargetURL: compilerRequestURL(eff.BaseURL),
+					Model:     strings.TrimSpace(eff.Model),
+				})
+				return
+			}
+			prof.ReasoningEffort = normalizeReasoningEffort(*req.ReasoningEffort)
 		}
 
 		json.NewEncoder(w).Encode(probeProfileContext(r.Context(), prof))
