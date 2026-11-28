@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,67 @@ var proxyStreamBufPool = sync.Pool{
 		b := make([]byte, 4096)
 		return &b
 	},
+}
+
+const (
+	proxyLatencyWindowSize  = 256
+	proxyLatencySLATargetMS = 2000
+)
+
+type proxyLatencyTracker struct {
+	mu      sync.Mutex
+	samples [proxyLatencyWindowSize]uint64
+	count   int
+	next    int
+}
+
+func (t *proxyLatencyTracker) Record(elapsedMS int64) {
+	if elapsedMS < 0 {
+		elapsedMS = 0
+	}
+	t.mu.Lock()
+	t.samples[t.next] = uint64(elapsedMS)
+	t.next = (t.next + 1) % proxyLatencyWindowSize
+	if t.count < proxyLatencyWindowSize {
+		t.count++
+	}
+	t.mu.Unlock()
+}
+
+func percentileIdx(n, pct int) int {
+	if n <= 1 {
+		return 0
+	}
+	idx := (pct*n+99)/100 - 1
+	if idx < 0 {
+		return 0
+	}
+	if idx >= n {
+		return n - 1
+	}
+	return idx
+}
+
+func (t *proxyLatencyTracker) Percentiles() (sampleCount, p50, p95, maxVal uint64) {
+	t.mu.Lock()
+	n := t.count
+	if n == 0 {
+		t.mu.Unlock()
+		return 0, 0, 0, 0
+	}
+	var buf [proxyLatencyWindowSize]uint64
+	copy(buf[:n], t.samples[:n])
+	t.mu.Unlock()
+
+	slices.Sort(buf[:n])
+	return uint64(n), buf[percentileIdx(n, 50)], buf[percentileIdx(n, 95)], buf[n-1]
+}
+
+func (t *proxyLatencyTracker) Reset() {
+	t.mu.Lock()
+	t.count = 0
+	t.next = 0
+	t.mu.Unlock()
 }
 
 type proxyRuntimeMetrics struct {
@@ -41,30 +103,63 @@ type proxyRuntimeMetrics struct {
 	redactAsyncTotal                atomic.Uint64
 	redactSyncFallbackTotal         atomic.Uint64
 	redactMatchedTotal              atomic.Uint64
+	compileSamplesTotal             atomic.Uint64
+	compileUnder2sTotal             atomic.Uint64
+	compileOver2sTotal              atomic.Uint64
+	localFastTotal                  atomic.Uint64
+	cacheHitTotal                   atomic.Uint64
+	cacheMissTotal                  atomic.Uint64
 }
 
-var proxyMetrics proxyRuntimeMetrics
+var (
+	proxyMetrics        proxyRuntimeMetrics
+	proxyCompileLatency proxyLatencyTracker
+)
+
+func recordProxyCompileLatency(elapsedMS int64) {
+	if elapsedMS < 0 {
+		elapsedMS = 0
+	}
+	proxyCompileLatency.Record(elapsedMS)
+	proxyMetrics.compileSamplesTotal.Add(1)
+	if elapsedMS <= proxyLatencySLATargetMS {
+		proxyMetrics.compileUnder2sTotal.Add(1)
+	} else {
+		proxyMetrics.compileOver2sTotal.Add(1)
+	}
+}
 
 func proxyMetricsSnapshot() map[string]uint64 {
+	windowCount, p50, p95, maxMS := proxyCompileLatency.Percentiles()
 	return map[string]uint64{
-		"requests_total":                      proxyMetrics.requestsTotal.Load(),
-		"adopted_total":                       proxyMetrics.adoptedTotal.Load(),
-		"adopted_orig_tokens_total":           proxyMetrics.adoptedOrigTokensTotal.Load(),
-		"adopted_saved_tokens_total":          proxyMetrics.adoptedSavedTokensTotal.Load(),
-		"fast_path_hit_total":                 proxyMetrics.fastPathHitTotal.Load(),
-		"passthrough_total":                   proxyMetrics.passthroughTotal.Load(),
-		"bypass_total":                        proxyMetrics.bypassTotal.Load(),
-		"dry_run_total":                       proxyMetrics.dryRunTotal.Load(),
-		"dry_run_would_adopt_total":           proxyMetrics.dryRunWouldAdoptTotal.Load(),
-		"dry_run_orig_tokens_total":           proxyMetrics.dryRunOrigTokensTotal.Load(),
+		"requests_total":                       proxyMetrics.requestsTotal.Load(),
+		"adopted_total":                        proxyMetrics.adoptedTotal.Load(),
+		"adopted_orig_tokens_total":            proxyMetrics.adoptedOrigTokensTotal.Load(),
+		"adopted_saved_tokens_total":           proxyMetrics.adoptedSavedTokensTotal.Load(),
+		"fast_path_hit_total":                  proxyMetrics.fastPathHitTotal.Load(),
+		"passthrough_total":                    proxyMetrics.passthroughTotal.Load(),
+		"bypass_total":                         proxyMetrics.bypassTotal.Load(),
+		"dry_run_total":                        proxyMetrics.dryRunTotal.Load(),
+		"dry_run_would_adopt_total":            proxyMetrics.dryRunWouldAdoptTotal.Load(),
+		"dry_run_orig_tokens_total":            proxyMetrics.dryRunOrigTokensTotal.Load(),
 		"dry_run_potential_saved_tokens_total": proxyMetrics.dryRunPotentialSavedTokensTotal.Load(),
-		"validation_rejected_total":           proxyMetrics.validationRejectedTotal.Load(),
-		"oversize_total":                      proxyMetrics.oversizeTotal.Load(),
-		"budget_timeout_total":                proxyMetrics.budgetTimeoutTotal.Load(),
-		"upstream_error_total":                proxyMetrics.upstreamErrorTotal.Load(),
-		"redact_async_total":                  proxyMetrics.redactAsyncTotal.Load(),
-		"redact_sync_fallback_total":          proxyMetrics.redactSyncFallbackTotal.Load(),
-		"redact_matched_total":                proxyMetrics.redactMatchedTotal.Load(),
+		"validation_rejected_total":            proxyMetrics.validationRejectedTotal.Load(),
+		"oversize_total":                       proxyMetrics.oversizeTotal.Load(),
+		"budget_timeout_total":                 proxyMetrics.budgetTimeoutTotal.Load(),
+		"upstream_error_total":                 proxyMetrics.upstreamErrorTotal.Load(),
+		"redact_async_total":                   proxyMetrics.redactAsyncTotal.Load(),
+		"redact_sync_fallback_total":           proxyMetrics.redactSyncFallbackTotal.Load(),
+		"redact_matched_total":                 proxyMetrics.redactMatchedTotal.Load(),
+		"compile_samples_total":                proxyMetrics.compileSamplesTotal.Load(),
+		"compile_under_2s_total":               proxyMetrics.compileUnder2sTotal.Load(),
+		"compile_over_2s_total":                proxyMetrics.compileOver2sTotal.Load(),
+		"compile_ms_window_count":              windowCount,
+		"compile_ms_p50":                       p50,
+		"compile_ms_p95":                       p95,
+		"compile_ms_max":                       maxMS,
+		"local_fast_total":                     proxyMetrics.localFastTotal.Load(),
+		"cache_hit_total":                      proxyMetrics.cacheHitTotal.Load(),
+		"cache_miss_total":                     proxyMetrics.cacheMissTotal.Load(),
 	}
 }
 

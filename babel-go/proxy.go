@@ -367,6 +367,7 @@ func translateMessageBlockWithConfig(ctx context.Context, protocol, role, text s
 }
 
 func tryProxyLocalFastCompress(protocol, role, text string, p Profile, dialect Dialect, domains, activeKeywords []string, reasonWhenWarm, reasonDryRun string, dryRun bool) (string, string, int, bool) {
+	startedAt := time.Now()
 	localComp, _, _, changed := localCompressDeterministic(text, p.TokenEncoding, activeKeywords)
 	if !changed || strings.TrimSpace(localComp) == "" {
 		return "", "", 0, false
@@ -383,6 +384,7 @@ func tryProxyLocalFastCompress(protocol, role, text string, p Profile, dialect D
 		decision = "dry_run_would_adopt"
 		reason = reasonDryRun
 	}
+	proxyMetrics.localFastTotal.Add(1)
 	appendProxyLog(ProxyLog{
 		ID: logID, Timestamp: time.Now().Format("15:04:05"),
 		Protocol: protocol, Dialect: dialect.Name, Domains: domains, Role: role,
@@ -393,6 +395,8 @@ func tryProxyLocalFastCompress(protocol, role, text string, p Profile, dialect D
 		MeasurementKind:     resp.Stats.MeasurementKind,
 		MeasurementEncoding: resp.Stats.MeasurementEncoding,
 		ValidationMethod:    "local_fast",
+		ElapsedMs:           time.Since(startedAt).Milliseconds(),
+		Strategy:            "local_fast",
 	})
 	return localComp, logID, compTok, true
 }
@@ -472,6 +476,7 @@ func translateMessageBlockWithOptions(ctx context.Context, protocol, role, text 
 			Protocol: protocol, Dialect: dialect.Name, Domains: domains, Role: role,
 			Original: text, Compiled: text,
 			Decision: "kept_original",
+			Strategy: "negative_cache",
 			Reason:   "负缓存命中：该文本此前未产生更短候选，已保留原文",
 		})
 		return text, logID, origTok, origTok
@@ -518,6 +523,7 @@ func translateMessageBlockWithOptions(ctx context.Context, protocol, role, text 
 			Protocol: protocol, Dialect: dialect.Name, Domains: domains, Role: role,
 			Original: text, Compiled: text,
 			Decision: "kept_original",
+			Strategy: "async_warmup",
 			Reason:   reason,
 		})
 		return text, logID, origTok, origTok
@@ -535,6 +541,7 @@ func translateMessageBlockWithOptions(ctx context.Context, protocol, role, text 
 			Protocol: protocol, Dialect: dialect.Name, Domains: domains, Role: role,
 			Original: text, Compiled: text,
 			Decision: "kept_original",
+			Strategy: "queue_timeout",
 			Reason:   "编译并发队列繁忙，已保留原文",
 		})
 		return text, logID, origTok, origTok
@@ -551,6 +558,11 @@ func translateMessageBlockWithOptions(ctx context.Context, protocol, role, text 
 		compilerCB.ReleaseProbe(probeID)
 		return text, "", origTok, origTok
 	}
+	if res.CacheHit {
+		proxyMetrics.cacheHitTotal.Add(1)
+	} else {
+		proxyMetrics.cacheMissTotal.Add(1)
+	}
 	// A source-derived cache key is not a request ID: repeated requests must not
 	// overwrite one another's provider usage in the log.
 	logID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
@@ -562,6 +574,8 @@ func translateMessageBlockWithOptions(ctx context.Context, protocol, role, text 
 		MeasurementKind:     res.Stats.MeasurementKind,
 		MeasurementEncoding: res.Stats.MeasurementEncoding,
 		ValidationMethod:    res.Validation.Method,
+		ElapsedMs:           res.ElapsedMs,
+		Strategy:            res.Strategy,
 	}
 	if err != nil {
 		var validationErr *ValidationError
@@ -631,6 +645,7 @@ func proxyCachedAdoptionWithConfig(protocol, role, text string, p Profile, diale
 }
 
 func proxyCachedAdoptionWithOptions(protocol, role, text string, p Profile, dialect Dialect, domains, keywords []string, cacheKey string, preloadedCfg *Config, dryRun bool) (string, string, int, bool) {
+	startedAt := time.Now()
 	if proxyValidationCacheTTL <= 0 {
 		return "", "", 0, false
 	}
@@ -694,6 +709,7 @@ func proxyCachedAdoptionWithOptions(protocol, role, text string, p Profile, dial
 		percent = (1.0 - float64(after.Tokens)/float64(before.Tokens)) * 100
 	}
 	proxyMetrics.fastPathHitTotal.Add(1)
+	proxyMetrics.cacheHitTotal.Add(1)
 	logID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
 	decision := "adopted"
 	reason := "生成缓存与校验缓存双命中，直接采用"
@@ -711,6 +727,8 @@ func proxyCachedAdoptionWithOptions(protocol, role, text string, p Profile, dial
 		MeasurementKind:     before.Kind,
 		MeasurementEncoding: before.Encoding,
 		ValidationMethod:    "cached",
+		ElapsedMs:           time.Since(startedAt).Milliseconds(),
+		Strategy:            "cached",
 	})
 	return entry.Compiled, logID, compTok, true
 }
@@ -1253,6 +1271,9 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	compileElapsedMS := time.Since(compileStart).Milliseconds()
 	if r.Context().Err() != nil {
 		return
+	}
+	if len(blocks) > 0 {
+		recordProxyCompileLatency(compileElapsedMS)
 	}
 
 	babelStatus := "passthrough"

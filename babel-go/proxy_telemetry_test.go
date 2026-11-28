@@ -1,0 +1,311 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestProxyLatencyTrackerPercentilesAndRingWrap(t *testing.T) {
+	var tracker proxyLatencyTracker
+
+	if count, p50, p95, maxMS := tracker.Percentiles(); count != 0 || p50 != 0 || p95 != 0 || maxMS != 0 {
+		t.Fatalf("expected all zeros on empty tracker, got count=%d p50=%d p95=%d max=%d", count, p50, p95, maxMS)
+	}
+
+	for _, ms := range []int64{10, 20, 30, 40, 50, 60, 70, 80, 90, 100} {
+		tracker.Record(ms)
+	}
+	count, p50, p95, maxMS := tracker.Percentiles()
+	if count != 10 || p50 != 50 || p95 != 100 || maxMS != 100 {
+		t.Fatalf("unexpected percentiles: count=%d p50=%d p95=%d max=%d; want 10/50/100/100", count, p50, p95, maxMS)
+	}
+
+	var clampTracker proxyLatencyTracker
+	clampTracker.Record(-25)
+	c2, p50_2, p95_2, max2 := clampTracker.Percentiles()
+	if c2 != 1 || p50_2 != 0 || p95_2 != 0 || max2 != 0 {
+		t.Fatalf("negative sample did not clamp to 0: count=%d p50=%d p95=%d max=%d", c2, p50_2, p95_2, max2)
+	}
+
+	var ringTracker proxyLatencyTracker
+	for i := 1; i <= 300; i++ {
+		ringTracker.Record(int64(i))
+	}
+	rc, rp50, rp95, rmax := ringTracker.Percentiles()
+	if rc != proxyLatencyWindowSize {
+		t.Fatalf("ring window count=%d; want %d", rc, proxyLatencyWindowSize)
+	}
+	// Remaining window is [45..300] (256 samples): p50 index 127 => 172, p95 index 243 => 288, max => 300.
+	if rp50 != 172 || rp95 != 288 || rmax != 300 {
+		t.Fatalf("unexpected wrapped percentiles: p50=%d p95=%d max=%d; want 172/288/300", rp50, rp95, rmax)
+	}
+}
+
+func TestProxyLatencyMetricsAndBlockLogsExposedOnHealthzAndLogs(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	proxyCompileLatency.Reset()
+	t.Cleanup(proxyCompileLatency.Reset)
+
+	proxyValidationCacheTTL = 10 * time.Minute
+	proxySkipNonProse = true
+	proxyLocalFastPath = true
+
+	var genCalls, auditCalls atomic.Int32
+	compiler := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if len(body.Messages) > 0 && body.Messages[0].Content == verifyGatePrompt {
+			auditCalls.Add(1)
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+			return
+		}
+		genCalls.Add(1)
+		time.Sleep(25 * time.Millisecond)
+		writeModelContent(w, "∀req: check sig+order_id; state=pending→update; else reject.")
+	}))
+	defer compiler.Close()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-telemetry","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":18}}`))
+	}))
+	defer upstream.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "fixture",
+		Profiles: map[string]Profile{
+			"fixture": {
+				Name:          "fixture",
+				APIKey:        "compiler-key",
+				BaseURL:       compiler.URL,
+				UpstreamURL:   upstream.URL,
+				Model:         "deepseek-flash",
+				TokenEncoding: "o200k_base",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := newServerMux()
+	proxy := httptest.NewServer(mux)
+	defer proxy.Close()
+
+	before := proxyMetricsSnapshot()
+
+	sendChat := func(content string) {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{
+			"model":    "consumer-model",
+			"messages": []map[string]string{{"role": "user", "content": content}},
+		})
+		req, err := http.NewRequest(http.MethodPost, proxy.URL+"/v1/chat/completions", bytes.NewReader(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer consumer-key")
+		resp, err := proxy.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("proxy returned status %d", resp.StatusCode)
+		}
+	}
+
+	prosePrompt := "Please inspect every inbound customer refund request carefully, verify the cryptographic signature and order identifier, confirm the current order status is pending before changing state, and return a concise JSON audit result."
+	prettyJSON := "{\n  \"service\": \"billing-worker\",\n  \"timeout_ms\": 1500,\n  \"retries\": 3,\n  \"strict\": true,\n  \"rules\": [\n    \"never_delete_ledger\"\n  ]\n}"
+
+	// 1) Cache miss -> llm_compile (elapsed > 0).
+	sendChat(prosePrompt)
+	// 2) Warm hit -> validation + candidate cached fast path.
+	sendChat(prosePrompt)
+	// 3) Pretty JSON -> local_fast without hitting compiler.
+	sendChat(prettyJSON)
+
+	if genCalls.Load() != 1 || auditCalls.Load() != 1 {
+		t.Fatalf("unexpected compiler/audit calls: gen=%d audit=%d; want 1/1", genCalls.Load(), auditCalls.Load())
+	}
+
+	after := proxyMetricsSnapshot()
+	if got := after["compile_samples_total"] - before["compile_samples_total"]; got != 3 {
+		t.Fatalf("compile_samples_total delta=%d; want 3", got)
+	}
+	if got := after["compile_under_2s_total"] - before["compile_under_2s_total"]; got != 3 {
+		t.Fatalf("compile_under_2s_total delta=%d; want 3", got)
+	}
+	if got := after["cache_miss_total"] - before["cache_miss_total"]; got != 1 {
+		t.Fatalf("cache_miss_total delta=%d; want 1", got)
+	}
+	if got := after["cache_hit_total"] - before["cache_hit_total"]; got != 1 {
+		t.Fatalf("cache_hit_total delta=%d; want 1", got)
+	}
+	if got := after["fast_path_hit_total"] - before["fast_path_hit_total"]; got != 1 {
+		t.Fatalf("fast_path_hit_total delta=%d; want 1", got)
+	}
+	if got := after["local_fast_total"] - before["local_fast_total"]; got != 1 {
+		t.Fatalf("local_fast_total delta=%d; want 1", got)
+	}
+
+	// Verify /healthz exposes latency percentiles + cache occupancy.
+	healthResp, err := http.Get(proxy.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer healthResp.Body.Close()
+	var health struct {
+		Status  string            `json:"status"`
+		Metrics map[string]uint64 `json:"metrics"`
+		Cache   struct {
+			Entries int   `json:"entries"`
+			Bytes   int64 `json:"bytes"`
+		} `json:"cache"`
+	}
+	if err := json.NewDecoder(healthResp.Body).Decode(&health); err != nil {
+		t.Fatal(err)
+	}
+	if health.Status != "ok" {
+		t.Fatalf("health status=%q; want ok", health.Status)
+	}
+	if health.Cache.Entries < 1 || health.Cache.Bytes <= 0 {
+		t.Fatalf("expected non-empty cache occupancy in /healthz, got %+v", health.Cache)
+	}
+	if health.Metrics["compile_ms_window_count"] != 3 {
+		t.Fatalf("compile_ms_window_count=%d; want 3", health.Metrics["compile_ms_window_count"])
+	}
+	if !(health.Metrics["compile_ms_max"] >= health.Metrics["compile_ms_p95"] &&
+		health.Metrics["compile_ms_p95"] >= health.Metrics["compile_ms_p50"] &&
+		health.Metrics["compile_ms_max"] >= 10) {
+		t.Fatalf("unexpected latency percentiles in /healthz: %+v", health.Metrics)
+	}
+
+	// Verify /api/logs records per-block strategy and elapsed_ms.
+	logsResp, err := http.Get(proxy.URL + "/api/logs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logsResp.Body.Close()
+	var logsPayload struct {
+		Metrics map[string]uint64 `json:"metrics"`
+		Logs    []ProxyLog        `json:"logs"`
+	}
+	if err := json.NewDecoder(logsResp.Body).Decode(&logsPayload); err != nil {
+		t.Fatal(err)
+	}
+	if len(logsPayload.Logs) != 3 {
+		t.Fatalf("expected 3 proxy logs, got %d", len(logsPayload.Logs))
+	}
+	seenStrategies := make(map[string]ProxyLog)
+	for _, entry := range logsPayload.Logs {
+		seenStrategies[entry.Strategy] = entry
+	}
+	if entry, ok := seenStrategies["llm_compile"]; !ok || entry.ElapsedMs <= 0 {
+		t.Fatalf("expected llm_compile log with positive elapsed_ms, got %+v (all=%+v)", entry, seenStrategies)
+	}
+	if _, ok := seenStrategies["cached"]; !ok {
+		t.Fatalf("expected cached strategy log, got %+v", seenStrategies)
+	}
+	if entry, ok := seenStrategies["local_fast"]; !ok || entry.Decision != "local_fast" {
+		t.Fatalf("expected local_fast strategy log, got %+v", seenStrategies)
+	}
+}
+
+func TestConfigClearCacheActionResetsAllCachesWithoutTouchingConfig(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	const origCfgJSON = "{\n  \"active_profile\": \"fixture\",\n  \"profiles\": {\n    \"fixture\": {\n      \"name\": \"fixture\",\n      \"api_key\": \"secret-key\",\n      \"base_url\": \"https://api.deepseek.com/chat/completions\",\n      \"model\": \"deepseek-flash\"\n    }\n  }\n}\n"
+	if err := os.WriteFile(configPath(), []byte(origCfgJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	valKey := validationCacheKey{SourceSHA256: "src", CandidateSHA256: "cand"}
+	validationCache.Put(valKey, newValidation("passed", "compare"), 10*time.Minute)
+	negativeCache.Put("neg-key", 10*time.Minute)
+	cacheMutex.Lock()
+	diskCache["cand-key"] = CacheEntry{Compiled: "ok", Model: "deepseek-flash", Mode: "mixed", LastAccess: time.Now().Unix()}
+	cacheMutex.Unlock()
+	saveDiskCache()
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/config", strings.NewReader(`{"action":"clear_cache"}`))
+	req.Header.Set("Content-Type", "application/json")
+	newServerMux().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear_cache status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		Status         string `json:"status"`
+		ClearedEntries int    `json:"cleared_entries"`
+		CacheCount     int    `json:"cache_count"`
+		CacheBytes     int64  `json:"cache_bytes"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Status != "ok" || resp.ClearedEntries != 1 || resp.CacheCount != 0 || resp.CacheBytes != 0 {
+		t.Fatalf("unexpected clear_cache response: %+v", resp)
+	}
+	cacheMutex.RLock()
+	remaining := len(diskCache)
+	cacheMutex.RUnlock()
+	if remaining != 0 {
+		t.Fatalf("diskCache still has %d entries after clear_cache", remaining)
+	}
+	if _, hit := validationCache.Get(valKey); hit {
+		t.Fatal("validationCache still hit after clear_cache")
+	}
+	if negativeCache.Get("neg-key") {
+		t.Fatal("negativeCache still hit after clear_cache")
+	}
+	diskBytes, err := os.ReadFile(cacheFilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(diskBytes)) != "{}" {
+		t.Fatalf("expected persisted cache file to equal {}, got %q", string(diskBytes))
+	}
+	cfgBytes, err := os.ReadFile(configPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(cfgBytes) != origCfgJSON {
+		t.Fatalf("clear_cache mutated config file! got=%s want=%s", string(cfgBytes), origCfgJSON)
+	}
+
+	// Verify X-Babel-Dry-Run header is included in default CORS preflight allow-list when origin is explicitly allowed.
+	t.Setenv("BABEL_PROXY_ALLOWED_ORIGINS", "http://localhost:3000")
+	guard, err := newServerHandler("127.0.0.1:18080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	corsReq := httptest.NewRequest(http.MethodOptions, "http://127.0.0.1:18080/v1/chat/completions", nil)
+	corsReq.Host = "127.0.0.1:18080"
+	corsReq.Header.Set("Origin", "http://localhost:3000")
+	corsRec := httptest.NewRecorder()
+	guard.ServeHTTP(corsRec, corsReq)
+	if corsRec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 preflight status, got %d body=%s", corsRec.Code, corsRec.Body.String())
+	}
+	if !strings.Contains(corsRec.Header().Get("Access-Control-Allow-Headers"), "X-Babel-Dry-Run") {
+		t.Fatalf("expected X-Babel-Dry-Run in CORS Allow-Headers, got %q", corsRec.Header().Get("Access-Control-Allow-Headers"))
+	}
+}

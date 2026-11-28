@@ -43,6 +43,20 @@ func diskCacheApproxBytesLocked() int64 {
 	return total
 }
 
+// clearAllRuntimeCaches 清空磁盘/内存候选缓存、校验缓存、负缓存及预热频次记录，
+// 并立即同步落盘空缓存，确保重启后不会回读旧缓存。
+func clearAllRuntimeCaches() int {
+	cacheMutex.Lock()
+	cleared := len(diskCache)
+	diskCache = make(map[string]CacheEntry)
+	cacheMutex.Unlock()
+	validationCache.Reset()
+	negativeCache.Reset()
+	resetWarmupAdmissionCache()
+	saveDiskCache()
+	return cleared
+}
+
 func cacheFilePath() string {
 	localCache := "babel.cache.json"
 	if _, err := os.Stat("babel.config.json"); err == nil {

@@ -142,6 +142,8 @@ type ProxyLog struct {
 	MeasurementKind     string   `json:"measurement_kind,omitempty"`
 	MeasurementEncoding string   `json:"measurement_encoding,omitempty"`
 	ValidationMethod    string   `json:"validation_method,omitempty"`
+	ElapsedMs           int64    `json:"elapsed_ms,omitempty"`
+	Strategy            string   `json:"strategy,omitempty"`
 }
 
 // ==================== 编译器故障熔断器 ====================

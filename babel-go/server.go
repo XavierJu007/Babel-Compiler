@@ -207,6 +207,16 @@ func newServerMux() *http.ServeMux {
 					return
 				}
 				cfg.ActiveProfile = name
+			case "clear_cache":
+				cleared := clearAllRuntimeCaches()
+				json.NewEncoder(w).Encode(map[string]any{
+					"status":          "ok",
+					"cleared_entries": cleared,
+					"cache_count":     0,
+					"cache_bytes":     0,
+					"cache_path":      cacheFilePath(),
+				})
+				return
 			default:
 				existing := cfg.Profiles[name]
 				existing.Name = name
@@ -464,6 +474,10 @@ func newServerMux() *http.ServeMux {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
+		cacheMutex.RLock()
+		cacheCount := len(diskCache)
+		cacheBytes := diskCacheApproxBytesLocked()
+		cacheMutex.RUnlock()
 		json.NewEncoder(w).Encode(map[string]any{
 			"status":      "ok",
 			"version":     version,
@@ -471,6 +485,10 @@ func newServerMux() *http.ServeMux {
 			"concurrency": proxyCompileSem.Status(),
 			"proxy_speed": proxySpeedSummary(),
 			"metrics":     proxyMetricsSnapshot(),
+			"cache": map[string]any{
+				"entries": cacheCount,
+				"bytes":   cacheBytes,
+			},
 		})
 	})
 
