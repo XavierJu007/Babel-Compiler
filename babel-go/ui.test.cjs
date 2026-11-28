@@ -96,7 +96,7 @@ function setup(responses = []) {
     });
     vm.runInContext(app, context);
     get('rawInput').value = '禁止删除订单；金额 > 50 元时审批。';
-    for (const id of ['candidateBadge', 'statsBadge', 'cacheBadge', 'auditBox', 'invariantCapsules', 'logsError', 'dryRunBanner', 'proxyQuickstartPanel', 'stopBtn', 'compileProgressBar', 'operatorBar', 'routePreviewBadge', 'historyPanel', 'forceDeepBtn']) {
+    for (const id of ['candidateBadge', 'statsBadge', 'latencySlaBadge', 'cacheBadge', 'auditBox', 'invariantCapsules', 'logsError', 'dryRunBanner', 'proxyQuickstartPanel', 'stopBtn', 'compileProgressBar', 'operatorBar', 'routePreviewBadge', 'historyPanel', 'forceDeepBtn']) {
         get(id).className = 'hidden';
     }
     return { context, get, requests, storage };
@@ -1760,4 +1760,116 @@ test('runCompile renders chunk progress stages and preserves stats on SSE error 
     assert.equal(get('candidateBadge').textContent, '未通过候选 · 仅供检查');
     assert.match(get('statsBadge').textContent, /200→90/);
     assert.match(get('statsBadge').textContent, /并行编译 · 880ms/);
+});
+
+test('latency SLA badge tracks <=2s threshold and resets cleanly', async () => {
+    const { context, get } = setup([]);
+    const fastData = {
+        compiled: '∀order: ¬del ∧ amount>=500⇒双签',
+        dialect: 'mixed',
+        strategy: 'llm_compile',
+        elapsed_ms: 420,
+        cache_hit: false,
+        stats: {
+            original_tokens: 120,
+            compiled_tokens: 45,
+            measurement_kind: 'estimated',
+            measurement_scope: 'text',
+            measurement_encoding: 'estimate',
+            measurement_source: 'heuristic-v2',
+            measurement_version: '2'
+        }
+    };
+    context.renderCompileCandidate(fastData, validation('passed', 'llm_compare'));
+    const sla = get('latencySlaBadge');
+    assert.equal(sla.classList.contains('is-fast'), true);
+    assert.equal(sla.classList.contains('hidden'), false);
+    assert.equal(sla.textContent, '≤2s 达标');
+
+    const slowData = Object.assign({}, fastData, { elapsed_ms: 2600 });
+    context.renderCompileCandidate(slowData, validation('passed', 'llm_compare'));
+    assert.equal(sla.classList.contains('is-slow'), true);
+    assert.equal(sla.classList.contains('is-fast'), false);
+    assert.equal(sla.textContent, '>2s 偏慢');
+
+    const zeroMsPassthrough = Object.assign({}, fastData, { strategy: 'passthrough', elapsed_ms: 0 });
+    context.renderCompileCandidate(zeroMsPassthrough, validation('passed', 'local_fast'));
+    assert.equal(sla.classList.contains('is-fast'), true);
+    assert.equal(sla.classList.contains('hidden'), false);
+    assert.equal(sla.textContent, '≤2s 达标');
+    assert.match(get('statsBadge').textContent, /短文本直通 · 0ms/);
+
+    context.resetCompileResult();
+    assert.equal(sla.classList.contains('hidden'), true);
+    assert.equal(sla.textContent, '');
+});
+
+test('testModelConnection advises disable_thinking on slow >2s probes only when disabled is false', async () => {
+    const { context, get } = setup([
+        { data: configFixture({ disable_thinking: false }) },
+        { data: { ok: true, detail: 'connected', latency_ms: 2450, status_code: 200, target_url: 'https://api.deepseek.com/chat/completions' } },
+        { data: { ok: true, detail: 'connected', latency_ms: 2450, status_code: 200, target_url: 'https://api.deepseek.com/chat/completions' } }
+    ]);
+    await context.loadInitConfig();
+
+    get('cfgDisableThinking').checked = false;
+    await context.testModelConnection();
+    assert.match(get('cfgTestResult').textContent, /关闭思考模式/);
+
+    get('cfgDisableThinking').checked = true;
+    await context.testModelConnection();
+    assert.doesNotMatch(get('cfgTestResult').textContent, /关闭思考模式/);
+});
+
+test('cache summary displays formatted occupancy and clearRuntimeCache invokes clear_cache action', async () => {
+    const { context, get, requests } = setup([
+        { data: Object.assign(configFixture(), { cache_count: 14, cache_bytes: 4096, cache_path: 'E:/tmp/babel.cache.json' }) },
+        { data: { status: 'ok', cleared_entries: 14, cache_count: 0, cache_bytes: 0 } }
+    ]);
+    await context.loadInitConfig();
+    assert.equal(get('cfgCacheInfo').textContent, '编译缓存：14 条 (4.0 KB)');
+    assert.equal(get('cfgCacheInfo').title, 'E:/tmp/babel.cache.json');
+
+    await context.clearRuntimeCache();
+    assert.equal(requests[1].url, '/api/config');
+    const clearBody = JSON.parse(requests[1].options.body);
+    assert.equal(clearBody.action, 'clear_cache');
+    assert.match(get('cfgCacheInfo').textContent, /已清空 14 条/);
+    assert.equal(get('cfgClearCacheBtn').disabled, false);
+});
+
+test('proxy telemetry renders P50/P95 latency, cache hit ratio, per-log elapsed ms, and diagnostic metadata', async () => {
+    const logsPayload = {
+        proxy_speed: { dry_run: false, async_warmup: true, local_fast_path: true, compile_budget: '5s', warmup_user_min_hits: 2 },
+        metrics: {
+            requests_total: 10,
+            adopted_total: 6,
+            passthrough_total: 4,
+            compile_samples_total: 5,
+            compile_under_2s_total: 4,
+            compile_ms_p50: 320,
+            compile_ms_p95: 1850,
+            local_fast_total: 2,
+            cache_hit_total: 3,
+            cache_miss_total: 1
+        },
+        logs: [
+            {
+                id: 'lat-1', timestamp: '11:22:33', protocol: 'openai', role: 'system',
+                decision: 'adopted', strategy: 'llm_compile', elapsed_ms: 410,
+                reason: 'ok', original: 'orig text', compiled: 'comp text', validation_method: 'llm_compare'
+            }
+        ]
+    };
+    const { context, get } = setup([{ data: logsPayload }]);
+    await context.loadLogs();
+
+    const metricsText = get('proxyMetricsBar').textContent;
+    assert.match(metricsText, /编译延迟 P50 320ms \/ P95 1850ms \(≤2s 80%\)/);
+    assert.match(metricsText, /本地无损 2/);
+    assert.match(metricsText, /缓存命中 3\/4 \(75%\)/);
+
+    assert.match(get('logsContainer').textContent, /耗时 410ms/);
+    const diag = context.buildProxyDiagnosticReport(logsPayload.logs[0]);
+    assert.match(diag, /Strategy: llm_compile \| Elapsed: 410ms/);
 });

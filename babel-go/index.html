@@ -859,6 +859,26 @@
             border: 1px solid rgba(56, 189, 248, 0.28);
         }
 
+        .sla-pill {
+            font-family: var(--font-mono);
+            font-variant-numeric: tabular-nums;
+            font-size: 10.5px;
+            font-weight: 600;
+            padding: 2px 7px;
+            border-radius: 6px;
+            white-space: nowrap;
+        }
+        .sla-pill.is-fast {
+            background: rgba(16, 185, 129, 0.14);
+            color: #6ee7b7;
+            border: 1px solid rgba(16, 185, 129, 0.32);
+        }
+        .sla-pill.is-slow {
+            background: rgba(234, 179, 8, 0.14);
+            color: var(--gold-soft);
+            border: 1px solid rgba(234, 179, 8, 0.34);
+        }
+
         .route-pill {
             font-family: var(--font-mono);
             font-size: 11px;
@@ -1789,6 +1809,7 @@
                     <label for="dslOutput" class="pane-label emerald">OUTPUT / 巴别语</label>
                     <span id="candidateBadge" class="inv-pill-neutral hidden" role="status" aria-live="polite"></span>
                     <span id="statsBadge" class="stat-pill hidden"></span>
+                    <span id="latencySlaBadge" class="sla-pill hidden"></span>
                     <span id="cacheBadge" class="cache-pill hidden">CACHE HIT</span>
                 </div>
                 <div class="pane-actions">
@@ -2163,6 +2184,13 @@
             <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
                 <button type="button" id="cfgTestBtn" class="btn btn-cyan" onclick="testModelConnection()">测试连接</button>
                 <span id="cfgTestResult" class="conn-status">按当前表单地址发送 POST，/v1 基址自动补 /chat/completions，无需先保存</span>
+            </div>
+        </div>
+
+        <div class="form-group" style="border-top: 1px solid var(--border-subtle); padding-top: 12px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
+                <span id="cfgCacheInfo" class="domain-note">编译缓存：加载中…</span>
+                <button type="button" id="cfgClearCacheBtn" class="btn btn-danger" onclick="clearRuntimeCache()">清空编译缓存</button>
             </div>
         </div>
 
@@ -2877,6 +2905,7 @@
             fillFormFromProfile(serverConfig.active_profile);
         }
         populateReaderProfiles('readerProfileSelect', document.getElementById('readerProfileSelect').value, true);
+        renderCacheSummary();
         updateCompileOptionsHint();
     }
 
@@ -3031,7 +3060,11 @@
             ].filter(Boolean).join(' · ');
 
             if (r.ok) {
-                setConnStatus('ok', `连接正常：${r.detail}`, [meta]);
+                const okHints = [meta];
+                if (Number.isFinite(r.latency_ms) && r.latency_ms > 2000 && !payload.disable_thinking) {
+                    okHints.push('提示: 首响超过 2000ms，如使用推理/混合思考模型（如 deepseek-flash），建议勾选「关闭思考模式」');
+                }
+                setConnStatus('ok', `连接正常：${r.detail}`, okHints);
             } else {
                 setConnStatus('err', `连接失败：${r.detail}`, [r.hint ? `建议: ${r.hint}` : '', meta]);
             }
@@ -3137,9 +3170,52 @@
         }
     }
 
+    function formatCacheBytes(bytes) {
+        const n = Number(bytes || 0);
+        if (!Number.isFinite(n) || n <= 0) return '0 B';
+        if (n < 1024) return `${n} B`;
+        if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+        return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+    }
+
+    function renderCacheSummary() {
+        const info = document.getElementById('cfgCacheInfo');
+        if (!info) return;
+        const count = Number(serverConfig.cache_count || 0);
+        const bytes = Number(serverConfig.cache_bytes || 0);
+        info.textContent = `编译缓存：${count} 条 (${formatCacheBytes(bytes)})`;
+        info.title = serverConfig.cache_path || '';
+    }
+
+    async function clearRuntimeCache() {
+        if (!confirm('确定清空本地编译缓存、校验缓存与负缓存吗？不会影响已保存的模型配置与密钥。')) return;
+        const btn = document.getElementById('cfgClearCacheBtn');
+        const info = document.getElementById('cfgCacheInfo');
+        if (btn) btn.disabled = true;
+        try {
+            const res = await fetchJSON('/api/config', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'clear_cache' })
+            });
+            serverConfig.cache_count = Number(res?.cache_count || 0);
+            serverConfig.cache_bytes = Number(res?.cache_bytes || 0);
+            if (info) {
+                info.textContent = `已清空 ${res?.cleared_entries ?? 0} 条磁盘缓存及内存校验/负缓存（当前 0 条 · 0 B）`;
+            }
+        } catch (e) {
+            if (info) info.textContent = `清空缓存失败：${e.message || '请求异常'}`;
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+
     function toggleConfigModal(show) {
         setModalVisible('configModal', show);
-        if (show) fillFormFromProfile(serverConfig.active_profile);
+        if (show) {
+            fillFormFromProfile(serverConfig.active_profile);
+            renderCacheSummary();
+        }
     }
 
     // ==================== 6. 后端校验结果与计量来源 ====================
@@ -3529,10 +3605,11 @@
         const copyBtn = document.getElementById('copyBtn');
         copyBtn.disabled = true;
         copyBtn.textContent = '复制结果';
-        for (const id of ['candidateBadge', 'statsBadge', 'cacheBadge', 'invariantCapsules', 'auditBox', 'forceDeepBtn', 'compileProgressBar']) {
+        for (const id of ['candidateBadge', 'statsBadge', 'latencySlaBadge', 'cacheBadge', 'invariantCapsules', 'auditBox', 'forceDeepBtn', 'compileProgressBar']) {
             const el = document.getElementById(id);
             if (!el) continue;
-            el.classList.add('hidden');
+            if (id === 'latencySlaBadge') el.className = 'sla-pill hidden';
+            else el.classList.add('hidden');
             if (id !== 'cacheBadge' && id !== 'forceDeepBtn' && id !== 'compileProgressBar') el.textContent = '';
         }
         delete document.getElementById('invariantCapsules').dataset.validationStatus;
@@ -3608,6 +3685,19 @@
         }
         badge.title = measurement.available ? measurement.title : '';
         badge.classList.toggle('hidden', !measurement.available);
+        const slaBadge = document.getElementById('latencySlaBadge');
+        if (slaBadge) {
+            if (Number.isFinite(data?.elapsed_ms) && data.elapsed_ms >= 0) {
+                const withinSla = data.elapsed_ms <= 2000;
+                slaBadge.className = 'sla-pill ' + (withinSla ? 'is-fast' : 'is-slow');
+                slaBadge.textContent = withinSla ? '≤2s 达标' : '>2s 偏慢';
+                slaBadge.title = withinSla ? '本次耗时满足 <=2s 目标' : '本次耗时超过 2s；建议在模型配置中开启 disable_thinking 或切换到 deepseek-flash / 开启自动策略';
+            } else {
+                slaBadge.className = 'sla-pill hidden';
+                slaBadge.textContent = '';
+                slaBadge.title = '';
+            }
+        }
         document.getElementById('cacheBadge').classList.toggle('hidden', data.cache_hit !== true);
     }
 
@@ -4342,6 +4432,7 @@
             `- Reason: ${redactDiagnosticText(item.reason || '')}`,
             `- Ratio: ${item.ratio || 'N/A'}`,
             `- Validation Method: ${item.validation_method || 'none'}`,
+            `- Strategy: ${item.strategy || 'N/A'} | Elapsed: ${Number.isFinite(item.elapsed_ms) ? item.elapsed_ms + 'ms' : 'N/A'}`,
             `- Cache Hit: ${Boolean(item.cache_hit)} | Server Redacted: ${Boolean(item.redacted)}`,
             `- Runtime Policy: \`${policy}\``,
             '',
@@ -4393,6 +4484,19 @@
                 addChip(`Dry-Run 预计可省: ${potSaved} (-${pct}%) · 命中 ${metrics.dry_run_would_adopt_total || 0}/${metrics.dry_run_total}`, 'tag tag-dryrun');
             }
             if (metrics.fast_path_hit_total) addChip(`快路径命中 ${metrics.fast_path_hit_total}`);
+            if ((metrics.compile_samples_total || 0) > 0) {
+                const slaPct = Math.round(((metrics.compile_under_2s_total || 0) / metrics.compile_samples_total) * 100);
+                addChip(
+                    `编译延迟 P50 ${metrics.compile_ms_p50 || 0}ms / P95 ${metrics.compile_ms_p95 || 0}ms (≤2s ${slaPct}%)`,
+                    (metrics.compile_ms_p95 || 0) <= 2000 ? 'tag tag-roi' : 'tag tag-dryrun'
+                );
+            }
+            if ((metrics.local_fast_total || 0) > 0) addChip(`本地无损 ${metrics.local_fast_total}`);
+            const totalCache = (metrics.cache_hit_total || 0) + (metrics.cache_miss_total || 0);
+            if (totalCache > 0) {
+                const hitPct = Math.round(((metrics.cache_hit_total || 0) / totalCache) * 100);
+                addChip(`缓存命中 ${metrics.cache_hit_total || 0}/${totalCache} (${hitPct}%)`);
+            }
             addChip(`直通 ${metrics.passthrough_total || 0}`);
             if (metrics.validation_rejected_total) addChip(`校验拦截 ${metrics.validation_rejected_total}`);
             if (metrics.bypass_total) addChip(`旁路 ${metrics.bypass_total}`);
@@ -4503,6 +4607,12 @@
                 addTag(usage, 'tag tag-billing').title = '整次请求的实际用量与所检查文本的估算范围不同，不能据此计算实际节省；同一请求的 usage 可能显示在多条记录中，请勿相加。';
             }
             if (item.cache_hit) addTag('CACHE HIT', 'cache-pill');
+            const effectiveElapsed = Number.isFinite(item.elapsed_ms) && item.elapsed_ms >= 0
+                ? item.elapsed_ms
+                : (['local_fast', 'cached'].includes(item.strategy) || item.decision === 'local_fast') ? 0 : null;
+            if (effectiveElapsed !== null) {
+                addTag(`耗时 ${effectiveElapsed}ms`, effectiveElapsed <= 2000 ? 'tag tag-roi' : 'tag tag-dryrun');
+            }
             if (item.redacted) addTag('已脱敏', 'tag tag-redact');
             header.appendChild(tags);
 
@@ -4642,8 +4752,10 @@
             document.getElementById('zenToggleBtn').focus();
         } else if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' &&
             !document.getElementById('viewCompiler').classList.contains('hidden')) {
+            if (event.isComposing || event.keyCode === 229) return;
             const runBtn = document.getElementById('runBtn');
-            if (runBtn && !runBtn.disabled && document.activeElement === document.getElementById('rawInput')) {
+            const rawInput = document.getElementById('rawInput');
+            if (runBtn && !runBtn.disabled && rawInput && rawInput.value.trim()) {
                 event.preventDefault();
                 runCompile(false);
             }
