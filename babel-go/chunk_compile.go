@@ -17,14 +17,14 @@ const (
 	chunkMinRunes              = 600
 	autoSectionChunkThreshold = 900
 	autoSectionTargetRunes    = 440
-	autoSectionMinRunes       = 140
+	autoSectionMinRunes       = 240
 	parallelChunkThresholdEN   = 5000
 	chunkTargetRunesEN         = 2500
 	chunkMinRunesEN            = 1400
 	autoSectionChunkThresholdEN = 2800
 	autoSectionTargetRunesEN   = 1200
 	autoSectionMinRunesEN      = 600
-	parallelChunkWorkers       = 4
+	parallelChunkWorkers       = 3
 	defaultChunkMaxConcurrency = 16
 )
 

@@ -453,8 +453,8 @@ func TestParallelChunksPreserveIdenticalSystemPromptAndSplitBalancedSections(t *
 	isolateCompilerState(t)
 	sop := string(sopBytes)
 	chunks := selectChunksForReq(CompileReq{Text: sop, Strategy: "deep", ParallelChunks: true})
-	if len(chunks) != 4 {
-		t.Fatalf("expected refund-sop to split into 4 balanced section chunks, got %d", len(chunks))
+	if len(chunks) != 3 {
+		t.Fatalf("expected refund-sop to split into 3 balanced section chunks, got %d", len(chunks))
 	}
 	if len(chunks) > parallelChunkWorkers {
 		t.Fatalf("chunks (%d) exceed parallelChunkWorkers (%d)", len(chunks), parallelChunkWorkers)
@@ -496,8 +496,8 @@ func TestParallelChunksPreserveIdenticalSystemPromptAndSplitBalancedSections(t *
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(sysPrompts) != 4 {
-		t.Fatalf("expected 4 chunk requests, got %d", len(sysPrompts))
+	if len(sysPrompts) != 3 {
+		t.Fatalf("expected 3 chunk requests, got %d", len(sysPrompts))
 	}
 	for i, sp := range sysPrompts {
 		if sp != dialect.Prompt {

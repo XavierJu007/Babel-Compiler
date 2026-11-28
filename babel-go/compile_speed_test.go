@@ -299,3 +299,17 @@ func TestDeepSeekThinkingControlsAndProbeForwarding(t *testing.T) {
 		t.Fatalf("expected invalid reasoning_effort probe rejection, got %+v", badRes)
 	}
 }
+
+func TestCompilerPromptsProtectFrontmatterFencesAndCamelCaseTechNames(t *testing.T) {
+	for _, want := range []string{"YAML frontmatter", "```...```", "TypeScript", "timeout <= 3s"} {
+		if !strings.Contains(composedCompilerPrompt, want) {
+			t.Errorf("composedCompilerPrompt missing %q", want)
+		}
+		if !strings.Contains(composedEnglishCompilerPrompt, want) {
+			t.Errorf("composedEnglishCompilerPrompt missing %q", want)
+		}
+	}
+	if !strings.Contains(composedEnglishCompilerPrompt, "short whole words") {
+		t.Errorf("composedEnglishCompilerPrompt missing whole-word BPE guidance")
+	}
+}
