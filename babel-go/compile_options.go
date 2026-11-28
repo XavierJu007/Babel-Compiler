@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 )
 
 type TokenMeasurementError struct {
@@ -208,11 +209,99 @@ func resolveAuditProfile(cfg Config, compilerProfile Profile, override string) (
 	return effectiveCompilerProfile(auditor), nil
 }
 
+type serverRuntimeOverridesState struct {
+	defaultProfile  string
+	upstreamURL     *string
+	disableThinking *bool
+	reasoningEffort *string
+}
+
+var (
+	serverRuntimeMu        sync.RWMutex
+	serverRuntimeOverrides serverRuntimeOverridesState
+)
+
+func cloneOptionalStringPtr(src *string) *string {
+	if src == nil {
+		return nil
+	}
+	v := strings.TrimSpace(*src)
+	return &v
+}
+
+func cloneOptionalBoolPtr(src *bool) *bool {
+	if src == nil {
+		return nil
+	}
+	v := *src
+	return &v
+}
+
+// setServerRuntimeOverrides configures session-scoped defaults applied when
+// running -serve / -app with CLI flags (-profile / -upstream-url / -disable-thinking / -reasoning-effort),
+// without mutating babel.config.json on disk.
+func setServerRuntimeOverrides(defaultProfile string, upstreamURL *string, disableThinking *bool, reasoningEffort *string) {
+	serverRuntimeMu.Lock()
+	serverRuntimeOverrides = serverRuntimeOverridesState{
+		defaultProfile:  strings.TrimSpace(defaultProfile),
+		upstreamURL:     cloneOptionalStringPtr(upstreamURL),
+		disableThinking: cloneOptionalBoolPtr(disableThinking),
+		reasoningEffort: cloneOptionalStringPtr(reasoningEffort),
+	}
+	serverRuntimeMu.Unlock()
+}
+
+func resetServerRuntimeOverrides() {
+	serverRuntimeMu.Lock()
+	serverRuntimeOverrides = serverRuntimeOverridesState{}
+	serverRuntimeMu.Unlock()
+}
+
+func snapshotServerRuntimeOverrides() serverRuntimeOverridesState {
+	serverRuntimeMu.RLock()
+	defer serverRuntimeMu.RUnlock()
+	return serverRuntimeOverridesState{
+		defaultProfile:  serverRuntimeOverrides.defaultProfile,
+		upstreamURL:     cloneOptionalStringPtr(serverRuntimeOverrides.upstreamURL),
+		disableThinking: cloneOptionalBoolPtr(serverRuntimeOverrides.disableThinking),
+		reasoningEffort: cloneOptionalStringPtr(serverRuntimeOverrides.reasoningEffort),
+	}
+}
+
+func resolveEffectiveServerProfile(cfg Config) (Profile, string) {
+	ovr := snapshotServerRuntimeOverrides()
+	p := getActiveProfile(cfg, ovr.defaultProfile)
+	if ovr.disableThinking != nil {
+		p.DisableThinking = *ovr.disableThinking
+	}
+	if ovr.reasoningEffort != nil {
+		p.ReasoningEffort = normalizeReasoningEffort(*ovr.reasoningEffort)
+	}
+	if ovr.upstreamURL != nil && strings.TrimSpace(*ovr.upstreamURL) != "" {
+		p.UpstreamURL = strings.TrimSpace(*ovr.upstreamURL)
+	}
+	p.TokenEncoding = normalizeTokenEncoding(p.TokenEncoding)
+	p = effectiveCompilerProfile(p)
+	return p, strings.TrimSpace(p.UpstreamURL)
+}
+
 func resolveProxyProfile(r *http.Request, cfg Config) (Profile, error) {
+	ovr := snapshotServerRuntimeOverrides()
 	req := CompileReq{
-		Profile:        r.Header.Get("X-Babel-Profile"),
+		Profile:        strings.TrimSpace(r.Header.Get("X-Babel-Profile")),
 		TokenEncoding:  r.Header.Get("X-Babel-Token-Encoding"),
 		ValidationMode: r.Header.Get("X-Babel-Validation-Mode"),
+	}
+	if req.Profile == "" && ovr.defaultProfile != "" {
+		req.Profile = ovr.defaultProfile
+	}
+	if ovr.disableThinking != nil {
+		v := *ovr.disableThinking
+		req.DisableThinking = &v
+	}
+	if ovr.reasoningEffort != nil {
+		v := *ovr.reasoningEffort
+		req.ReasoningEffort = &v
 	}
 	if values, ok := r.Header[http.CanonicalHeaderKey("X-Babel-Reader-Profile")]; ok {
 		value := strings.Join(values, ",")
@@ -222,5 +311,12 @@ func resolveProxyProfile(r *http.Request, cfg Config) (Profile, error) {
 		value := strings.Join(values, ",")
 		req.AuditProfile = &value
 	}
-	return resolveCompileProfile(cfg, req)
+	p, err := resolveCompileProfile(cfg, req)
+	if err != nil {
+		return Profile{}, err
+	}
+	if ovr.upstreamURL != nil && strings.TrimSpace(*ovr.upstreamURL) != "" {
+		p.UpstreamURL = strings.TrimSpace(*ovr.upstreamURL)
+	}
+	return p, nil
 }

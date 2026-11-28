@@ -59,20 +59,27 @@ go build -o bin/babel ./babel-go
 # 本地无损极速压缩（<1ms，零 LLM 调用）+ JSON 输出
 ./babel -strategy local -json -f payload.json
 
+# 查看已保存方案（密钥脱敏）或清空运行期缓存
+./babel -list-profiles
+./babel -clear-cache
+
 # 配置 DeepSeek Flash 无思考方案并探测首响延迟
 ./babel -profile deepseek -base-url https://api.deepseek.com/chat/completions -api-key <KEY> -model deepseek-flash -disable-thinking -save-config -probe
 
-# 严格门禁编译（支持 -strategy auto|local|deep、-parallel-chunks、-disable-thinking）
-./babel -gate -strategy auto "你的提示词"
-./babel -gate -q -f prompt.md > compiled.txt
+# 严格门禁编译（CLI 默认 strategy=auto；-o 原子写入无 BOM UTF-8 且失败绝不写盘）
+./babel -f prompt.md -gate -o prompt.babel.txt
+./babel -gate -strategy deep "你的提示词"
 
 # 独立验证已有候选文件（执行本地字面/数值检查与模型对照）
 ./babel -validate-candidate compiled.txt -json -f prompt.md
 ```
 
-用 `./babel -serve 127.0.0.1:8080` 启动固定端口，另开终端调用 API：
+通过 CLI 直接带参数启动透明代理（会话级覆盖方案、上游基址、Dry-Run 与编译预算），并随时查看运行状态：
 
 ```bash
+./babel -serve 127.0.0.1:8080 -profile deepseek -upstream-url https://api.openai.com/v1 -dry-run -compile-budget 5s
+./babel -proxy-status -serve 127.0.0.1:8080
+
 curl http://127.0.0.1:8080/api/compile \
   -H 'Content-Type: application/json' \
   -d '{"text":"你的提示词","strategy":"auto","strict_gate":true}'

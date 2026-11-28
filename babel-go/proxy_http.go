@@ -552,11 +552,11 @@ func streamPassthroughRequestWithStatus(w http.ResponseWriter, r *http.Request, 
 	streamPassthroughBodyWithStatus(w, r, protocol, targetURL, babelStatus, r.Body, r.ContentLength, extraHeaders)
 }
 
-func streamPassthroughBodyWithStatus(w http.ResponseWriter, r *http.Request, protocol, targetURL, babelStatus string, body io.Reader, contentLength int64, extraHeaders func(http.Header)) {
+func streamPassthroughBodyWithStatus(w http.ResponseWriter, r *http.Request, protocol, targetURL, babelStatus string, body io.Reader, contentLength int64, extraHeaders func(http.Header)) int {
 	proxyReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, body)
 	if err != nil {
 		writeProxyError(w, protocol, http.StatusInternalServerError, "api_error", err.Error())
-		return
+		return http.StatusInternalServerError
 	}
 	if contentLength >= 0 {
 		proxyReq.ContentLength = contentLength
@@ -571,16 +571,16 @@ func streamPassthroughBodyWithStatus(w http.ResponseWriter, r *http.Request, pro
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			writeProxyError(w, protocol, http.StatusRequestEntityTooLarge, "invalid_request_error", fmt.Sprintf("请求正文超过 %d 字节上限", maxErr.Limit))
-			return
+			return http.StatusRequestEntityTooLarge
 		}
 		proxyMetrics.upstreamErrorTotal.Add(1)
 		writeProxyError(w, protocol, http.StatusBadGateway, "api_error", fmt.Sprintf("上游转发失败: %v", err))
-		return
+		return http.StatusBadGateway
 	}
 	defer resp.Body.Close()
 	if rejectProxyRedirectForProtocol(w, protocol, resp) {
 		proxyMetrics.upstreamErrorTotal.Add(1)
-		return
+		return http.StatusBadGateway
 	}
 
 	copyProxyResponseHeaders(w.Header(), resp.Header)
@@ -596,7 +596,7 @@ func streamPassthroughBodyWithStatus(w http.ResponseWriter, r *http.Request, pro
 			n, readErr := resp.Body.Read(buf)
 			if n > 0 {
 				if _, writeErr := w.Write(buf[:n]); writeErr != nil {
-					return
+					return resp.StatusCode
 				}
 				if canFlush {
 					flusher.Flush()
@@ -606,7 +606,7 @@ func streamPassthroughBodyWithStatus(w http.ResponseWriter, r *http.Request, pro
 				if !errors.Is(readErr, io.EOF) && r.Context().Err() == nil {
 					panic(http.ErrAbortHandler)
 				}
-				return
+				return resp.StatusCode
 			}
 		}
 	}
@@ -614,6 +614,7 @@ func streamPassthroughBodyWithStatus(w http.ResponseWriter, r *http.Request, pro
 	if _, copyErr := io.Copy(w, resp.Body); copyErr != nil && r.Context().Err() == nil {
 		panic(http.ErrAbortHandler)
 	}
+	return resp.StatusCode
 }
 
 // v1PassthroughProxyHandler transparently forwards non-compressed /v1/* endpoints

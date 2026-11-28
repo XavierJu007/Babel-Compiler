@@ -478,6 +478,7 @@ func newServerMux() *http.ServeMux {
 		cacheCount := len(diskCache)
 		cacheBytes := diskCacheApproxBytesLocked()
 		cacheMutex.RUnlock()
+		effProfile, effUpstream := resolveEffectiveServerProfile(loadConfig())
 		json.NewEncoder(w).Encode(map[string]any{
 			"status":      "ok",
 			"version":     version,
@@ -485,6 +486,14 @@ func newServerMux() *http.ServeMux {
 			"concurrency": proxyCompileSem.Status(),
 			"proxy_speed": proxySpeedSummary(),
 			"metrics":     proxyMetricsSnapshot(),
+			"profile": map[string]any{
+				"name":             effProfile.Name,
+				"model":            effProfile.Model,
+				"disable_thinking": effProfile.DisableThinking,
+				"reasoning_effort": effProfile.ReasoningEffort,
+				"token_encoding":   normalizeTokenEncoding(effProfile.TokenEncoding),
+				"upstream_url":     effUpstream,
+			},
 			"cache": map[string]any{
 				"entries": cacheCount,
 				"bytes":   cacheBytes,
@@ -501,21 +510,87 @@ func newServerMux() *http.ServeMux {
 	return mux
 }
 
+type serverStartOpts struct {
+	PreferredAddr     string
+	AutoOpen          bool
+	Quiet             bool
+	DefaultProfile    string
+	UpstreamURL       *string
+	DisableThinking   *bool
+	ReasoningEffort   *string
+	DryRun            *bool
+	CompileBudget     *string
+	AsyncWarmup       *bool
+	LocalFastPath     *bool
+	SkipCacheControl  *bool
+	CompressDeveloper *bool
+}
+
 func startServer(preferredAddr string, autoOpen bool) {
-	ln, actualAddr, err := bindAvailableListener(preferredAddr)
-	if err != nil {
+	if err := startServerWithOptions(serverStartOpts{
+		PreferredAddr: preferredAddr,
+		AutoOpen:      autoOpen,
+	}); err != nil {
 		fmt.Fprintf(os.Stderr, "[Error] 启动失败: %v\n", err)
 		os.Exit(1)
+	}
+}
+
+func startServerWithOptions(opts serverStartOpts) error {
+	if profName := strings.TrimSpace(opts.DefaultProfile); profName != "" {
+		cfg := loadConfig()
+		if _, exists := cfg.Profiles[profName]; !exists {
+			return fmt.Errorf("配置方案不存在: %s", profName)
+		}
+	}
+	if opts.UpstreamURL != nil && strings.TrimSpace(*opts.UpstreamURL) != "" {
+		if err := validateOutboundURL(strings.TrimSpace(*opts.UpstreamURL)); err != nil {
+			return fmt.Errorf("上游地址无效: %v", err)
+		}
+	}
+	if opts.ReasoningEffort != nil {
+		if err := validateReasoningEffort(*opts.ReasoningEffort); err != nil {
+			return err
+		}
+	}
+	if opts.CompileBudget != nil {
+		if _, err := parseStrictProxyDuration(*opts.CompileBudget); err != nil {
+			return err
+		}
+	}
+
+	ln, actualAddr, err := bindAvailableListener(opts.PreferredAddr)
+	if err != nil {
+		return err
 	}
 	handler, err := newServerHandler(actualAddr)
 	if err != nil {
 		_ = ln.Close()
-		fmt.Fprintf(os.Stderr, "[Error] 启动失败: %v\n", err)
-		os.Exit(1)
+		return err
 	}
 
-	// 服务端模式才启用代理提速默认值；显式 =0 / =false 会覆盖这里的默认。
+	// 服务端模式才启用代理提速默认值；显式环境变量与 CLI 会话标志按顺序覆盖这里的默认。
 	configureProxySpeedDefaults()
+	if opts.DryRun != nil || opts.CompileBudget != nil || opts.AsyncWarmup != nil ||
+		opts.LocalFastPath != nil || opts.SkipCacheControl != nil || opts.CompressDeveloper != nil {
+		if err := updateProxyPolicy(proxyPolicyPatch{
+			DryRun:            opts.DryRun,
+			CompileBudget:     opts.CompileBudget,
+			AsyncWarmup:       opts.AsyncWarmup,
+			LocalFastPath:     opts.LocalFastPath,
+			SkipCacheControl:  opts.SkipCacheControl,
+			CompressDeveloper: opts.CompressDeveloper,
+		}); err != nil {
+			_ = ln.Close()
+			return err
+		}
+	}
+
+	setServerRuntimeOverrides(opts.DefaultProfile, opts.UpstreamURL, opts.DisableThinking, opts.ReasoningEffort)
+	defer resetServerRuntimeOverrides()
+
+	proxyTerminalLogEnabled.Store(!opts.Quiet)
+	defer proxyTerminalLogEnabled.Store(false)
 
 	// 服务端模式下日志脱敏移到后台 goroutine，避免大文本每块同步跑正则。
 	startAsyncLogRedaction()
@@ -532,23 +607,42 @@ func startServer(preferredAddr string, autoOpen bool) {
 	}
 
 	webURL := "http://" + actualAddr
-	fmt.Printf("[+] Babel-DSL 服务已就绪:\n")
-	fmt.Printf("    - 配置文件:       %s\n", configPath())
-	fmt.Printf("    - 表达策略:       mixed（高密度巴别语 / 关系·条件·约束）\n")
-	fmt.Printf("    - 领域表达目录:   %s (支持 ./domains 覆盖)\n", globalDomainsDir())
-	fmt.Printf("    - LRU 缓存池:     %s (上限 %d 条 / %d MiB，异步防抖落盘)\n", cacheFilePath(), maxCacheEntries, maxCacheBytesLimit()/(1024*1024))
-	fmt.Printf("    - 代理并发控制:   全局上限 %d / 单请求块并发 %d / 队列超时 %v\n",
-		proxyCompileSem.Status()["limit"], proxyBlockConcurrency, proxyCompileQueueTimeout)
-	snap := snapshotProxyPolicy()
-	fmt.Printf("    - 代理策略:       Dry-Run %t / 校验缓存 %s / 负缓存 %s / 编译预算 %s / 异步预热 %t (user≥%d次) / 本地快路径 %t / 保护cache_control %t / 最小长度 %d / 跳过非散文 %t\n",
-		snap.DryRun, proxySpeedDurationLabel(proxyValidationCacheTTL), proxySpeedDurationLabel(proxyNegativeCacheTTL),
-		proxySpeedDurationLabel(snap.CompileBudget), snap.AsyncWarmup, snap.WarmupUserMinHits, snap.LocalFastPath, snap.SkipCacheControl, snap.MinRunes, snap.SkipNonProse)
-	fmt.Printf("    - Web 控制台:     %s\n", webURL)
-	fmt.Printf("    - 健康检查:       %s/healthz\n", webURL)
-	fmt.Printf("    - OpenAI 代理:    %s/v1/chat/completions · %s/v1/responses\n", webURL, webURL)
-	fmt.Printf("    - Anthropic 代理: %s/v1/messages (其余 /v1/* 自动流式透传)\n", webURL)
+	if !opts.Quiet {
+		effProfile, effUpstream := resolveEffectiveServerProfile(loadConfig())
+		snap := snapshotProxyPolicy()
+		fmt.Printf("[+] Babel-DSL 服务已就绪:\n")
+		fmt.Printf("    - Web 控制台:     %s\n", webURL)
+		fmt.Printf("    - 健康检查:       %s/healthz\n", webURL)
+		fmt.Printf("    - OpenAI 代理:    %s/v1/chat/completions · %s/v1/responses\n", webURL, webURL)
+		fmt.Printf("    - Anthropic 代理: %s/v1/messages (其余 /v1/* 自动流式透传)\n", webURL)
+		fmt.Printf("    - 配置文件:       %s\n", configPath())
+		fmt.Printf("    - 生效模型方案:   %s (model=%s | disable_thinking=%t | encoding=%s)\n",
+			firstNonEmpty(effProfile.Name, "default"), effProfile.Model, effProfile.DisableThinking, normalizeTokenEncoding(effProfile.TokenEncoding))
+		if effUpstream != "" {
+			fmt.Printf("    - 代理上游基址:   %s\n", effUpstream)
+		} else {
+			fmt.Printf("    - 代理上游基址:   [!] 未单独配置 upstream_url，将默认转发至编译器 base_url (%s)\n", effProfile.BaseURL)
+		}
+		fmt.Printf("    - 表达策略:       mixed（高密度巴别语 / 关系·条件·约束）\n")
+		fmt.Printf("    - 领域表达目录:   %s (支持 ./domains 覆盖)\n", globalDomainsDir())
+		fmt.Printf("    - LRU 缓存池:     %s (上限 %d 条 / %d MiB，异步防抖落盘)\n", cacheFilePath(), maxCacheEntries, maxCacheBytesLimit()/(1024*1024))
+		fmt.Printf("    - 代理并发控制:   全局上限 %d / 单请求块并发 %d / 队列超时 %v\n",
+			proxyCompileSem.Status()["limit"], proxyBlockConcurrency, proxyCompileQueueTimeout)
+		fmt.Printf("    - 代理策略:       Dry-Run %t / 校验缓存 %s / 负缓存 %s / 编译预算 %s / 异步预热 %t (user≥%d次) / 本地快路径 %t / 保护cache_control %t / 最小长度 %d / 跳过非散文 %t\n",
+			snap.DryRun, proxySpeedDurationLabel(proxyValidationCacheTTL), proxySpeedDurationLabel(proxyNegativeCacheTTL),
+			proxySpeedDurationLabel(snap.CompileBudget), snap.AsyncWarmup, snap.WarmupUserMinHits, snap.LocalFastPath, snap.SkipCacheControl, snap.MinRunes, snap.SkipNonProse)
+		fmt.Printf("    - 客户端接入示例:\n")
+		if runtime.GOOS == "windows" {
+			fmt.Printf("        $env:OPENAI_BASE_URL=\"%s/v1\"\n", webURL)
+			fmt.Printf("        $env:ANTHROPIC_BASE_URL=\"%s\"\n", webURL)
+		} else {
+			fmt.Printf("        export OPENAI_BASE_URL=\"%s/v1\"\n", webURL)
+			fmt.Printf("        export ANTHROPIC_BASE_URL=\"%s\"\n", webURL)
+		}
+		fmt.Printf("    - 终端监测命令:   babel -proxy-status -serve %s (加 -q 可静默请求流水线日志)\n", actualAddr)
+	}
 
-	if autoOpen {
+	if opts.AutoOpen {
 		openBrowser(webURL)
 	}
 
@@ -563,8 +657,7 @@ func startServer(preferredAddr string, autoOpen bool) {
 	select {
 	case err := <-errCh:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			fmt.Fprintf(os.Stderr, "[Error] 服务异常退出: %v\n", err)
-			os.Exit(1)
+			return fmt.Errorf("服务异常退出: %w", err)
 		}
 	case <-sigCtx.Done():
 		// 停止接收新连接，给在途请求（含 SSE）15s 收尾时间，再排空预热与日志并刷缓存。
@@ -577,4 +670,5 @@ func startServer(preferredAddr string, autoOpen bool) {
 		sharedOutboundTransport.CloseIdleConnections()
 		sharedProxyOutboundTransport.CloseIdleConnections()
 	}
+	return nil
 }

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestCLIStrategyLocalAndJSONOutput(t *testing.T) {
@@ -405,6 +406,7 @@ func TestCLISaveConfigNewFieldsAndPerRunOverrides(t *testing.T) {
 	stderr.Reset()
 	code = runCLI([]string{
 		"-profile", "plain",
+		"-strategy", "deep",
 		"-disable-thinking",
 		"-no-cache",
 		"当状态为活跃时允许同步数据。",
@@ -469,5 +471,349 @@ func TestCLICompileParallelChunksAndLatencySummary(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "Sec1") || !strings.Contains(stdout.String(), "Sec2") {
 		t.Fatalf("unexpected compiled output: %q", stdout.String())
+	}
+}
+
+func TestCLIDefaultAutoStrategyAndOutputFile(t *testing.T) {
+	isolateDomainIntegration(t)
+
+	var llmCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmCalls.Add(1)
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if len(body.Messages) > 0 && body.Messages[0].Content == verifyGatePrompt {
+			writeModelContent(w, `{"pass":false,"missing":["缺少阈值500与24h"]}`)
+			return
+		}
+		// Candidate intentionally drops numeric threshold so deterministic or audit gate rejects.
+		writeModelContent(w, "必须先经过审批流程，且任何情况下都不能删除线上交易记录，违者须升级处理。")
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	shortOut := filepath.Join(dir, "nested", "short.babel.txt")
+	shortPrompt := "禁止删除线上账务流水，单笔 >= 500 元须双签审批。"
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{
+		"-base-url", srv.URL,
+		"-api-key", "k",
+		"-model", "deepseek-flash",
+		"-token-encoding", "o200k_base",
+		"-o", shortOut,
+		shortPrompt,
+	}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("default auto short exit=%d stderr=%s", code, stderr.String())
+	}
+	if llmCalls.Load() != 0 {
+		t.Fatalf("expected 0 LLM calls under default auto strategy on short prompt, got %d", llmCalls.Load())
+	}
+	if stdout.Len() != 0 || !strings.Contains(stderr.String(), "已写入") {
+		t.Fatalf("expected empty stdout and write confirmation on stderr, stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	rawShort, err := os.ReadFile(shortOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.HasPrefix(rawShort, []byte{0xEF, 0xBB, 0xBF}) {
+		t.Fatal("output file contains UTF-8 BOM")
+	}
+	if string(rawShort) != shortPrompt {
+		t.Fatalf("output file=%q; want %q", string(rawShort), shortPrompt)
+	}
+
+	jsonIn := filepath.Join(dir, "pretty.json")
+	jsonOut := filepath.Join(dir, "min.json")
+	if err := os.WriteFile(jsonIn, []byte("{\n  \"service\": \"babel\",\n  \"ok\": true,\n  \"limit\": 120\n}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{
+		"-base-url", srv.URL,
+		"-api-key", "k",
+		"-model", "deepseek-flash",
+		"-token-encoding", "o200k_base",
+		"-f", jsonIn,
+		"-o", jsonOut,
+	}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("default auto JSON exit=%d stderr=%s", code, stderr.String())
+	}
+	if llmCalls.Load() != 0 {
+		t.Fatalf("expected 0 LLM calls on JSON payload, got %d", llmCalls.Load())
+	}
+	rawJSON, err := os.ReadFile(jsonOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid(rawJSON) || strings.Contains(string(rawJSON), "\n  ") {
+		t.Fatalf("expected minified valid JSON in -o file, got %q", string(rawJSON))
+	}
+
+	// Gate failure must keep existing -o file completely untouched and surface diagnostics on stderr.
+	failOut := filepath.Join(dir, "gate-fail.txt")
+	if err := os.WriteFile(failOut, []byte("ORIGINAL_SENTINEL"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	longPrompt := strings.Repeat("生产环境部署变更前必须在预发环境完成全量回归测试并保留灰度记录，", 4) +
+		"任何情况下必须先经过金额 >= 500 元的审批流程，且不得删除线上交易记录，违者须在 24 小时内升级处理。"
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{
+		"-base-url", srv.URL,
+		"-api-key", "k",
+		"-model", "deepseek-flash",
+		"-token-encoding", "o200k_base",
+		"-gate",
+		"-no-cache",
+		"-o", failOut,
+		longPrompt,
+	}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("expected exit 1 on strict gate failure, got %d", code)
+	}
+	afterFail, _ := os.ReadFile(failOut)
+	if string(afterFail) != "ORIGINAL_SENTINEL" {
+		t.Fatalf("gate failure overwrote -o sentinel: %q", string(afterFail))
+	}
+	if stdout.Len() != 0 || !strings.Contains(stderr.String(), "计量") || !strings.Contains(stderr.String(), "门禁") {
+		t.Fatalf("expected empty stdout and gate/metrics diagnostics on stderr, stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+}
+
+func TestCLIListProfilesClearCacheAndProxyStatus(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	const secretAlpha = "sk-secret-alpha-should-never-appear-999"
+	const secretBeta = "sk-secret-beta-should-never-appear-888"
+	seed := Config{
+		ActiveProfile: "alpha",
+		Profiles: map[string]Profile{
+			"alpha": {
+				Name:            "alpha",
+				APIKey:          secretAlpha,
+				BaseURL:         "https://alpha.example.invalid/v1/chat/completions",
+				UpstreamURL:     "https://upstream.example.invalid/v1",
+				Model:           "deepseek-flash",
+				TokenEncoding:   "o200k_base",
+				DisableThinking: true,
+				ReasoningEffort: "none",
+			},
+			"beta": {
+				Name:   "beta",
+				APIKey: secretBeta,
+				BaseURL: "https://beta.example.invalid/v1",
+				Model:  "gpt-4o-mini",
+			},
+		},
+	}
+	if err := writeConfigFile(seed); err != nil {
+		t.Fatal(err)
+	}
+	cfgBefore, _ := os.ReadFile(configPath())
+
+	// 1) -list-profiles human & JSON (never leaks plaintext secret).
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"-list-profiles"}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("-list-profiles exit=%d stderr=%s", code, stderr.String())
+	}
+	outText := stdout.String()
+	if strings.Contains(outText, secretAlpha) || strings.Contains(outText, secretBeta) {
+		t.Fatal("-list-profiles leaked plaintext API key")
+	}
+	if !strings.Contains(outText, "* alpha") || !strings.Contains(outText, "beta") || !strings.Contains(outText, "deepseek-flash") {
+		t.Fatalf("unexpected -list-profiles output:\n%s", outText)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"-list-profiles", "-json"}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("-list-profiles -json exit=%d stderr=%s", code, stderr.String())
+	}
+	if strings.Contains(stdout.String(), secretAlpha) || strings.Contains(stdout.String(), secretBeta) {
+		t.Fatal("-list-profiles -json leaked plaintext API key")
+	}
+	var profPayload struct {
+		ActiveProfile string           `json:"active_profile"`
+		Profiles      []cliProfileInfo `json:"profiles"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &profPayload); err != nil {
+		t.Fatal(err)
+	}
+	if profPayload.ActiveProfile != "alpha" || len(profPayload.Profiles) != 2 || profPayload.Profiles[0].Name != "alpha" || !profPayload.Profiles[0].Active {
+		t.Fatalf("unexpected -list-profiles JSON payload: %+v", profPayload)
+	}
+
+	// 2) -clear-cache clears disk & runtime caches without touching babel.config.json.
+	validationCache.Put(validationCacheKey{SourceSHA256: "a", CandidateSHA256: "b"}, newValidation("passed", "compare"), 5*time.Minute)
+	negativeCache.Put("neg", 5*time.Minute)
+	cacheMutex.Lock()
+	diskCache["cli-cache-entry"] = CacheEntry{Compiled: "ok", Model: "deepseek-flash", LastAccess: time.Now().Unix()}
+	cacheMutex.Unlock()
+	saveDiskCache()
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"-clear-cache", "-json"}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("-clear-cache exit=%d stderr=%s", code, stderr.String())
+	}
+	var clrPayload struct {
+		Status         string `json:"status"`
+		ClearedEntries int    `json:"cleared_entries"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &clrPayload); err != nil || clrPayload.Status != "ok" || clrPayload.ClearedEntries != 1 {
+		t.Fatalf("unexpected -clear-cache payload: err=%v out=%s", err, stdout.String())
+	}
+	cfgAfter, _ := os.ReadFile(configPath())
+	if !bytes.Equal(cfgBefore, cfgAfter) {
+		t.Fatal("-clear-cache modified babel.config.json")
+	}
+
+	// 3) -proxy-status live, offline, and remote rejection.
+	srv := httptest.NewServer(newServerMux())
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"-proxy-status", "-serve", addr}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("-proxy-status exit=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "[OK]") || !strings.Contains(stdout.String(), "alpha") || strings.Contains(stdout.String(), secretAlpha) {
+		t.Fatalf("unexpected -proxy-status human output:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"-proxy-status", "-serve", addr, "-json"}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("-proxy-status -json exit=%d stderr=%s", code, stderr.String())
+	}
+	if strings.Contains(stdout.String(), secretAlpha) {
+		t.Fatal("-proxy-status -json leaked API key")
+	}
+	var hzMap map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &hzMap); err != nil || hzMap["status"] != "ok" {
+		t.Fatalf("unexpected -proxy-status JSON: err=%v out=%s", err, stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"-proxy-status", "-serve", "127.0.0.1:1"}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "OFFLINE") {
+		t.Fatalf("expected offline error exit 1, code=%d stderr=%s", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"-proxy-status", "-serve", "8.8.8.8:8080"}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "仅允许") {
+		t.Fatalf("expected remote host rejection, code=%d stderr=%s", code, stderr.String())
+	}
+}
+
+func TestCLIStrictGateRecoversFromStaleFailedCache(t *testing.T) {
+	isolateDomainIntegration(t)
+
+	var generations atomic.Int32
+	var audits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if len(body.Messages) > 0 && body.Messages[0].Content == verifyGatePrompt {
+			audits.Add(1)
+			if strings.Contains(body.Messages[1].Content, "BAD_STALE_DRAFT") {
+				writeModelContent(w, `{"pass":false,"missing":["stale draft invalid"]}`)
+				return
+			}
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+			return
+		}
+		generations.Add(1)
+		writeModelContent(w, "GOOD_HEALED_DRAFT <= 500")
+	}))
+	defer srv.Close()
+
+	source := "Every refund request exceeding threshold must preserve limit <= 500 CNY explicitly."
+	seedReq := CompileReq{
+		Text:          source,
+		Strategy:      "deep",
+		APIKey:        "test-key",
+		BaseURL:       srv.URL,
+		Model:         "deepseek-flash",
+		TokenEncoding: "o200k_base",
+	}
+	dialect, err := composeDialect("", nil, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof, err := resolveCompileProfile(loadConfig(), seedReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheKey := makeCacheKey(dialect, prof, source)
+	cacheMutex.Lock()
+	diskCache[cacheKey] = CacheEntry{
+		Compiled:   "BAD_STALE_DRAFT <= 500",
+		Model:      prof.Model,
+		Mode:       dialect.Name,
+		CreatedAt:  time.Now().Format(time.RFC3339),
+		LastAccess: time.Now().Unix(),
+	}
+	cacheMutex.Unlock()
+	saveDiskCache()
+
+	// Run 1: stale cache fails -gate -> CLI auto-recovers via NoCache retry and heals diskCache.
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{
+		"-base-url", srv.URL,
+		"-api-key", "test-key",
+		"-model", "deepseek-flash",
+		"-token-encoding", "o200k_base",
+		"-strategy", "deep",
+		"-gate",
+		source,
+	}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("CLI stale cache recovery exit=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "GOOD_HEALED_DRAFT <= 500" {
+		t.Fatalf("stdout=%q; want GOOD_HEALED_DRAFT <= 500", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "跳过旧缓存重新编译") {
+		t.Fatalf("expected stale cache recovery notice on stderr, got %q", stderr.String())
+	}
+	if generations.Load() != 1 || audits.Load() != 2 {
+		t.Fatalf("expected generations=1 audits=2 on recovery, got gen=%d audit=%d", generations.Load(), audits.Load())
+	}
+
+	// Run 2: hits the healed diskCache without regenerating (generations stays 1, audits == 3, Cache: HIT).
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{
+		"-base-url", srv.URL,
+		"-api-key", "test-key",
+		"-model", "deepseek-flash",
+		"-token-encoding", "o200k_base",
+		"-strategy", "deep",
+		"-gate",
+		source,
+	}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("CLI second run exit=%d stderr=%s", code, stderr.String())
+	}
+	if generations.Load() != 1 || audits.Load() != 3 {
+		t.Fatalf("expected healed cache hit on second run (gen=1, audit=3), got gen=%d audit=%d", generations.Load(), audits.Load())
+	}
+	if !strings.Contains(stderr.String(), "[Cache: HIT]") {
+		t.Fatalf("expected [Cache: HIT] on healed run, got %q", stderr.String())
 	}
 }

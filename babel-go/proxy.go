@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -18,7 +19,45 @@ import (
 	"unicode/utf8"
 )
 
-var proxyLogSequence atomic.Uint64
+var (
+	proxyLogSequence        atomic.Uint64
+	proxyTerminalLogEnabled atomic.Bool
+	proxyTerminalLogMu      sync.Mutex
+	proxyTerminalLogWriter  io.Writer = os.Stdout
+)
+
+func formatProxyTerminalLog(ts, protocol, babelStatus string, compileMS int64, origTokens, savedTokens, blocksCount, upstreamCode int, totalMS int64) string {
+	var detail string
+	if origTokens > 0 && savedTokens > 0 {
+		pct := float64(savedTokens) * 100.0 / float64(origTokens)
+		if babelStatus == "dry-run-hit" {
+			detail = fmt.Sprintf("potential=%d tok (-%.1f%%)", savedTokens, pct)
+		} else {
+			detail = fmt.Sprintf("saved=%d->%d (-%.1f%%)", origTokens, origTokens-savedTokens, pct)
+		}
+	} else if blocksCount > 0 {
+		detail = fmt.Sprintf("blocks=%d", blocksCount)
+	}
+	if detail != "" {
+		return fmt.Sprintf("[%s] PROXY %s status=%s compile=%dms %s upstream=%d total=%dms\n",
+			ts, protocol, babelStatus, compileMS, detail, upstreamCode, totalMS)
+	}
+	return fmt.Sprintf("[%s] PROXY %s status=%s compile=%dms upstream=%d total=%dms\n",
+		ts, protocol, babelStatus, compileMS, upstreamCode, totalMS)
+}
+
+func emitProxyTerminalLog(protocol, babelStatus string, compileMS int64, origTokens, savedTokens, blocksCount, upstreamCode int, totalMS int64) {
+	if !proxyTerminalLogEnabled.Load() {
+		return
+	}
+	line := formatProxyTerminalLog(time.Now().Format("15:04:05"), protocol, babelStatus, compileMS, origTokens, savedTokens, blocksCount, upstreamCode, totalMS)
+	proxyTerminalLogMu.Lock()
+	w := proxyTerminalLogWriter
+	if w != nil {
+		_, _ = io.WriteString(w, line)
+	}
+	proxyTerminalLogMu.Unlock()
+}
 
 func containsASCIIFold(s, lowerNeedle string) bool {
 	n := len(lowerNeedle)
@@ -442,17 +481,22 @@ func translateMessageBlockWithOptions(ctx context.Context, protocol, role, text 
 		return text, "", origTok, origTok
 	}
 	cacheKey := makeCacheKey(blockDialect, p, text)
+	disableThinking := p.DisableThinking
+	reasoningEffort := p.ReasoningEffort
 	req := CompileReq{
 		Profile:               p.Name,
 		Text:                  text,
 		Mode:                  dialect.Name,
 		Domains:               domains,
 		StrictGate:            true,
+		Strategy:              "deep",
 		RequiredKeywords:      activeKeywords,
 		APIKey:                p.APIKey,
 		BaseURL:               p.BaseURL,
 		Model:                 p.Model,
 		ParallelChunks:        true,
+		DisableThinking:       &disableThinking,
+		ReasoningEffort:       &reasoningEffort,
 		TokenEncoding:         p.TokenEncoding,
 		ValidationMode:        p.ValidationMode,
 		ReaderProfile:         &p.ReaderProfile,
@@ -1152,6 +1196,7 @@ func isProxyBypassRequested(r *http.Request) bool {
 }
 
 func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxyProtocolAdapter) {
+	reqStartedAt := time.Now()
 	proxyMetrics.requestsTotal.Add(1)
 	if r.Method != http.MethodPost {
 		writeProxyError(w, adapter.protocol, http.StatusMethodNotAllowed, "invalid_request_error", "Method Not Allowed")
@@ -1187,7 +1232,8 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				}
 			}
 		}
-		streamPassthroughBodyWithStatus(w, r, adapter.protocol, targetURL, status, body, contentLength, extra)
+		upstreamStatus := streamPassthroughBodyWithStatus(w, r, adapter.protocol, targetURL, status, body, contentLength, extra)
+		emitProxyTerminalLog(adapter.protocol, status, 0, 0, 0, 0, upstreamStatus, time.Since(reqStartedAt).Milliseconds())
 	}
 
 	compileLimit := proxyMaxCompileBodyLimit()
@@ -1329,13 +1375,18 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	if err != nil {
 		proxyMetrics.upstreamErrorTotal.Add(1)
 		writeProxyError(w, adapter.protocol, http.StatusBadGateway, "api_error", fmt.Sprintf("上游转发失败: %v", err))
+		emitProxyTerminalLog(adapter.protocol, babelStatus, compileElapsedMS, origTokens, savedTokens, len(blocks), http.StatusBadGateway, time.Since(reqStartedAt).Milliseconds())
 		return
 	}
 	defer resp.Body.Close()
 	if rejectProxyRedirectForProtocol(w, adapter.protocol, resp) {
 		proxyMetrics.upstreamErrorTotal.Add(1)
+		emitProxyTerminalLog(adapter.protocol, babelStatus, compileElapsedMS, origTokens, savedTokens, len(blocks), http.StatusBadGateway, time.Since(reqStartedAt).Milliseconds())
 		return
 	}
+	defer func(upstreamCode int) {
+		emitProxyTerminalLog(adapter.protocol, babelStatus, compileElapsedMS, origTokens, savedTokens, len(blocks), upstreamCode, time.Since(reqStartedAt).Milliseconds())
+	}(resp.StatusCode)
 
 	copyProxyResponseHeaders(w.Header(), resp.Header)
 	setDiagnosticHeader(w.Header(), "X-Babel-Status", babelStatus)

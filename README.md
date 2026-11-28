@@ -59,20 +59,27 @@ Run these commands in the extracted folder; on Windows, use `.\babel.exe` in pla
 # Deterministic local lossless compression (<1ms, zero LLM calls) + JSON output
 ./babel -strategy local -json -f payload.json
 
+# Inspect saved profiles (keys masked) or clear runtime cache from CLI
+./babel -list-profiles
+./babel -clear-cache
+
 # Configure DeepSeek Flash no-thinking profile and probe latency
 ./babel -profile deepseek -base-url https://api.deepseek.com/chat/completions -api-key <KEY> -model deepseek-flash -disable-thinking -save-config -probe
 
-# Strict-gate compile (supports -strategy auto|local|deep, -parallel-chunks, -disable-thinking)
-./babel -gate -strategy auto "Your prompt"
-./babel -gate -q -f prompt.md > compiled.txt
+# Strict-gate compile (default strategy=auto; atomic UTF-8 output via -o; fails never overwrite -o)
+./babel -f prompt.md -gate -o prompt.babel.txt
+./babel -gate -strategy deep "Your prompt"
 
 # Validate an existing candidate file without re-generating
 ./babel -validate-candidate compiled.txt -json -f prompt.md
 ```
 
-Start a fixed port with `./babel -serve 127.0.0.1:8080`, then call the API from another terminal:
+Start a fixed port with session-level CLI proxy options (profile, upstream URL, Dry-Run, compile budget) and inspect live proxy status:
 
 ```bash
+./babel -serve 127.0.0.1:8080 -profile deepseek -upstream-url https://api.openai.com/v1 -dry-run -compile-budget 5s
+./babel -proxy-status -serve 127.0.0.1:8080
+
 curl http://127.0.0.1:8080/api/compile \
   -H 'Content-Type: application/json' \
   -d '{"text":"Your prompt","strategy":"auto","strict_gate":true}'

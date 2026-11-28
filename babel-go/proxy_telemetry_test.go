@@ -309,3 +309,132 @@ func TestConfigClearCacheActionResetsAllCachesWithoutTouchingConfig(t *testing.T
 		t.Fatalf("expected X-Babel-Dry-Run in CORS Allow-Headers, got %q", corsRec.Header().Get("Access-Control-Allow-Headers"))
 	}
 }
+
+func TestProxySessionOverridesParallelChunkingAndTerminalLog(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	proxyValidationCacheTTL = 10 * time.Minute
+	proxyAsyncWarmup = false
+	proxyCompileBudget = 0
+
+	var chunkGenCalls atomic.Int32
+	var auditCalls atomic.Int32
+	var sawNoThinking atomic.Bool
+	compSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		msgs, _ := body["messages"].([]any)
+		sys, _ := msgs[0].(map[string]any)["content"].(string)
+		if sys == verifyGatePrompt {
+			auditCalls.Add(1)
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+			return
+		}
+		if body["reasoning_effort"] == "none" {
+			if tk, ok := body["thinking"].(map[string]any); ok && tk["type"] == "disabled" {
+				sawNoThinking.Store(true)
+			}
+		}
+		n := chunkGenCalls.Add(1)
+		writeModelContent(w, "├规则段"+string(rune('0'+n))+":仅执行已批准变更\n└边界:禁未批放款")
+	}))
+	defer compSrv.Close()
+
+	var upstreamHits atomic.Int32
+	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"resp-1","choices":[{"finish_reason":"stop","message":{"content":"OK"}}],"usage":{"prompt_tokens":180,"completion_tokens":2,"total_tokens":182}}`)
+	}))
+	defer upSrv.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "default",
+		Profiles: map[string]Profile{
+			"default": {Name: "default", APIKey: "sk-default-key", BaseURL: "https://unused.example.invalid/v1", Model: "gpt-4o-mini"},
+			"sess":    {Name: "sess", APIKey: "sk-sess-secret-key", BaseURL: compSrv.URL, Model: "deepseek-v4.1-flash", DisableThinking: false},
+			"hdr":     {Name: "hdr", APIKey: "sk-hdr-key", BaseURL: compSrv.URL, Model: "gpt-4o-mini"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sessionUpstream := upSrv.URL + "/v1"
+	disableTrue := true
+	effortNone := "none"
+	setServerRuntimeOverrides("sess", &sessionUpstream, &disableTrue, &effortNone)
+	defer resetServerRuntimeOverrides()
+
+	var logBuf bytes.Buffer
+	proxyTerminalLogMu.Lock()
+	oldWriter := proxyTerminalLogWriter
+	proxyTerminalLogWriter = &logBuf
+	proxyTerminalLogMu.Unlock()
+	proxyTerminalLogEnabled.Store(true)
+	t.Cleanup(func() {
+		proxyTerminalLogEnabled.Store(false)
+		proxyTerminalLogMu.Lock()
+		proxyTerminalLogWriter = oldWriter
+		proxyTerminalLogMu.Unlock()
+	})
+
+	longSectionDoc := "## 第一章 审批准入条件\n" +
+		strings.Repeat("所有生产退款请求在进入自动化执行环节之前，必须严格校验订单签收时间窗口、实付金额上限及历史并发锁定记录，确保账务一致性并留下可追溯操作凭证。", 8) +
+		"\n\n## 第二章 异常回滚与风控\n" +
+		strings.Repeat("遇到库存服务不可用或对账金额差异超出允许阈值时，必须立即挂起流程并转交人工与财务联合复核，严禁跳过校验环节直接自动放款。", 8)
+
+	reqPayload, _ := json.Marshal(map[string]any{
+		"model": "auto-deepseek-v4-1-flash",
+		"messages": []map[string]string{
+			{"role": "system", "content": longSectionDoc},
+			{"role": "user", "content": "请只回复 OK"},
+		},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqPayload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer caller-upstream-secret-token")
+	rec := httptest.NewRecorder()
+	newServerMux().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("proxy HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("X-Babel-Status") != "adopted" {
+		t.Fatalf("X-Babel-Status=%q; want adopted", rec.Header().Get("X-Babel-Status"))
+	}
+	if chunkGenCalls.Load() < 2 {
+		t.Fatalf("expected >= 2 parallel chunk generation calls inside proxy, got %d", chunkGenCalls.Load())
+	}
+	if auditCalls.Load() != 1 {
+		t.Fatalf("expected 1 audit call, got %d", auditCalls.Load())
+	}
+	if !sawNoThinking.Load() {
+		t.Fatal("expected CLI session override -disable-thinking/-reasoning-effort to propagate into proxy compiler calls")
+	}
+	if upstreamHits.Load() != 1 {
+		t.Fatalf("expected 1 upstream call using session upstream URL override, got %d", upstreamHits.Load())
+	}
+
+	proxyTerminalLogMu.Lock()
+	logged := logBuf.String()
+	proxyTerminalLogMu.Unlock()
+	if !strings.Contains(logged, "PROXY openai status=adopted") || !strings.Contains(logged, "upstream=200") || !strings.Contains(logged, "saved=") {
+		t.Fatalf("unexpected proxy terminal log: %q", logged)
+	}
+	if strings.Contains(logged, "生产退款请求") || strings.Contains(logged, "sk-sess") || strings.Contains(logged, "caller-upstream") {
+		t.Fatalf("proxy terminal log exposed prompt content or secret: %q", logged)
+	}
+
+	// Verify explicit request headers take precedence over session overrides.
+	hdrReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	hdrReq.Header.Set("X-Babel-Profile", "hdr")
+	resolved, err := resolveProxyProfile(hdrReq, loadConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.Name != "hdr" || resolved.UpstreamURL != sessionUpstream {
+		t.Fatalf("unexpected header precedence profile: %+v", resolved)
+	}
+}

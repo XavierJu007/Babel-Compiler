@@ -421,17 +421,22 @@ func runShadowWarmup(job shadowWarmupJob) {
 	if !allowed {
 		return
 	}
+	disableThinking := job.profile.DisableThinking
+	reasoningEffort := job.profile.ReasoningEffort
 	res, err := doCompileContext(ctx, CompileReq{
 		Profile:               job.profile.Name,
 		Text:                  job.text,
 		Mode:                  job.dialect.Name,
 		Domains:               job.domains,
 		StrictGate:            true,
+		Strategy:              "deep",
 		RequiredKeywords:      job.keywords,
 		APIKey:                job.profile.APIKey,
 		BaseURL:               job.profile.BaseURL,
 		Model:                 job.profile.Model,
 		ParallelChunks:        true,
+		DisableThinking:       &disableThinking,
+		ReasoningEffort:       &reasoningEffort,
 		TokenEncoding:         job.profile.TokenEncoding,
 		ValidationMode:        job.profile.ValidationMode,
 		ReaderProfile:         &job.profile.ReaderProfile,

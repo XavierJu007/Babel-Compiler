@@ -1,14 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -54,15 +59,19 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 	domains := fs.String("domains", "", "组合领域名称，以逗号分隔 (如 application-security,api-contract)")
 	listDialects := fs.Bool("list-dialects", false, "已弃用，显示唯一固定表达策略并退出")
 	listDomains := fs.Bool("list-domains", false, "列出所有已加载的领域表达库并退出")
+	listProfiles := fs.Bool("list-profiles", false, "列出所有已保存模型配置方案（密钥脱敏）并退出")
+	clearCache := fs.Bool("clear-cache", false, "清空磁盘编译缓存、内存校验缓存与负缓存")
+	proxyStatus := fs.Bool("proxy-status", false, "查询运行中的代理 /healthz 状态与吞吐统计（配合 -serve 指定地址，默认 127.0.0.1:8080）")
 	verify := fs.Bool("v", false, "开启原文与候选的语义对照审计")
 	strictGate := fs.Bool("gate", false, "严格检查：无法通过本次审计时返回错误")
 	noCache := fs.Bool("no-cache", false, "跳过缓存读写，强制重新编译")
 	quiet := fs.Bool("q", false, "静默模式，仅输出纯文本")
 	file := fs.String("f", "", "从文件读取输入")
+	outputPath := fs.String("o", "", "将编译结果或 -json 载荷以无 BOM UTF-8 原子写入指定文件（失败时不写盘）")
 	apiKey := fs.String("api-key", "", "指定 API Key")
 	baseURL := fs.String("base-url", "", "指定编译/校验请求 URL（以 /v1 或主机根结尾时自动补全 /chat/completions，其它完整路径按原样发送）")
 	model := fs.String("model", "", "指定编译器模型名称")
-	strategy := fs.String("strategy", "", "编译策略：auto 自动快路径 | local 仅本地无损(<1ms，零 LLM) | deep 强制模型编译（留空保持默认）")
+	strategy := fs.String("strategy", "auto", "编译策略：auto 自动快路径 | local 仅本地无损(<1ms，零 LLM) | deep 强制模型编译")
 	parallelChunks := fs.Bool("parallel-chunks", false, "开启多段落并行分块编译（降低长文耗时）")
 	disableThinking := fs.Bool("disable-thinking", false, "关闭模型思考/推理模式以压低延迟（如 deepseek-flash 发送 thinking.type=disabled）")
 	reasoningEffort := fs.String("reasoning-effort", "", "低推理档位：none | minimal | low（留空继承方案）")
@@ -70,11 +79,27 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 	validationMode := fs.String("validation-mode", "", "验证模式：compare 原文对照 | blind 独立阅读后对照（配合 -v/-gate）")
 	readerName := fs.String("reader-profile", "", "blind 阅读器的已保存方案（显式空值使用编译方案）")
 	auditProfileName := fs.String("audit-profile", "", "语义校验方案名称（显式空值沿用编译方案）")
-	upstreamURL := fs.String("upstream-url", "", "透明代理默认上游地址（配合 -save-config 保存）")
-	jsonOut := fs.Bool("json", false, "以 JSON 格式输出编译、探测、验证或列表结果，便于脚本/CI 消费")
+	upstreamURL := fs.String("upstream-url", "", "透明代理上游基址（配合 -save-config 持久化，或配合 -serve 作为会话覆盖）")
+	dryRunFlag := fs.Bool("dry-run", false, "开启代理 Dry-Run 观察模式（配合 -serve/-app：仅测算可省 Token，原样转发原文）")
+	compileBudgetFlag := fs.String("compile-budget", "", "代理单请求编译预算，如 5s / 10s / off（配合 -serve/-app 会话覆盖）")
+	asyncWarmupFlag := fs.Bool("async-warmup", true, "开启代理后台异步预热（配合 -serve/-app，可用 -async-warmup=false 关闭）")
+	localFastFlag := fs.Bool("local-fast", true, "开启代理本地无损快路径（配合 -serve/-app，可用 -local-fast=false 关闭）")
+	skipCacheControlFlag := fs.Bool("skip-cache-control", false, "跳过含 Anthropic cache_control 标记的消息前缀以保护上游缓存命中（配合 -serve/-app）")
+	compressDevFlag := fs.Bool("compress-developer", false, "允许代理压缩 developer 角色消息（配合 -serve/-app）")
+	jsonOut := fs.Bool("json", false, "以 JSON 格式输出编译、探测、验证、状态或列表结果，便于脚本/CI 消费")
 	probe := fs.Bool("probe", false, "探测当前或指定配置方案的模型连通性与首响延迟后退出")
 	validateCandidate := fs.String("validate-candidate", "", "待验证候选文本文件路径（与位置参数/-f/stdin 中的原文执行独立语义门禁验证，不重新生成）")
 	saveCfg := fs.Bool("save-config", false, "保存当前参数为配置方案")
+
+	fs.Usage = func() {
+		fmt.Fprintf(stderr, "用法: babel [参数] [文本]\n\n常用工作流:\n")
+		fmt.Fprintf(stderr, "  babel -f prompt.md -gate -o prompt.babel.txt      默认 auto 策略编译并严格校验，原子写盘\n")
+		fmt.Fprintf(stderr, "  babel -serve 127.0.0.1:8080 -profile myprof -dry-run  启动透明代理（会话覆盖配置，观察模式）\n")
+		fmt.Fprintf(stderr, "  babel -proxy-status -serve 127.0.0.1:8080          查看代理实时健康状态、延迟 SLA 与节省统计\n")
+		fmt.Fprintf(stderr, "  babel -list-profiles [-json]                       列出所有已保存模型方案（密钥自动脱敏）\n")
+		fmt.Fprintf(stderr, "  babel -clear-cache                                 清空运行期磁盘与内存缓存\n\n全部参数:\n")
+		fs.PrintDefaults()
+	}
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -102,14 +127,26 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 	_, domainLoadErr := reloadDomains()
 
 	var (
-		readerOverride          *string
-		auditOverride           *string
-		disableThinkingOverride *bool
-		reasoningEffortOverride *string
-		upstreamURLOverride     *string
+		serveProvided             bool
+		strategyProvided          bool
+		readerOverride            *string
+		auditOverride             *string
+		disableThinkingOverride   *bool
+		reasoningEffortOverride   *string
+		upstreamURLOverride       *string
+		dryRunOverride            *bool
+		compileBudgetOverride     *string
+		asyncWarmupOverride       *bool
+		localFastOverride         *bool
+		skipCacheControlOverride  *bool
+		compressDeveloperOverride *bool
 	)
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "serve":
+			serveProvided = true
+		case "strategy":
+			strategyProvided = true
 		case "reader-profile":
 			readerOverride = readerName
 		case "audit-profile":
@@ -120,6 +157,18 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 			reasoningEffortOverride = reasoningEffort
 		case "upstream-url":
 			upstreamURLOverride = upstreamURL
+		case "dry-run":
+			dryRunOverride = dryRunFlag
+		case "compile-budget":
+			compileBudgetOverride = compileBudgetFlag
+		case "async-warmup":
+			asyncWarmupOverride = asyncWarmupFlag
+		case "local-fast":
+			localFastOverride = localFastFlag
+		case "skip-cache-control":
+			skipCacheControlOverride = skipCacheControlFlag
+		case "compress-developer":
+			compressDeveloperOverride = compressDevFlag
 		}
 	})
 
@@ -151,6 +200,14 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 		return 0
 	}
 
+	if *listProfiles {
+		return runCLIListProfiles(*jsonOut, stdout)
+	}
+
+	if *proxyStatus {
+		return runCLIProxyStatus(*serveAddr, *jsonOut, stdout, stderr)
+	}
+
 	if *saveCfg {
 		if code := saveCLIConfig(cliSaveConfigOpts{
 			profileName:     *profileName,
@@ -169,8 +226,31 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 		}, stdout, stderr); code != 0 {
 			return code
 		}
-		if *serveAddr == "" && !*appMode && !*probe && *validateCandidate == "" && *file == "" && fs.NArg() == 0 {
+		if !serveProvided && !*appMode && !*probe && !*clearCache && *validateCandidate == "" && *file == "" && fs.NArg() == 0 {
 			return 0
+		}
+	}
+
+	if *clearCache {
+		cleared := clearAllRuntimeCaches()
+		if !serveProvided && !*appMode && !*probe && *validateCandidate == "" && *file == "" && fs.NArg() == 0 {
+			if *jsonOut {
+				_ = writeCLIJSON(stdout, map[string]any{
+					"status":          "ok",
+					"cleared_entries": cleared,
+					"cache_count":     0,
+					"cache_bytes":     0,
+					"cache_path":      cacheFilePath(),
+				})
+				return 0
+			}
+			if !*quiet {
+				fmt.Fprintf(stdout, "[+] 已清空 %d 条运行缓存（%s）\n", cleared, cacheFilePath())
+			}
+			return 0
+		}
+		if !*quiet && !*jsonOut {
+			fmt.Fprintf(stderr, "[+] 已清空 %d 条运行缓存（%s）\n", cleared, cacheFilePath())
 		}
 	}
 
@@ -185,12 +265,28 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 		}, *quiet, *jsonOut, stdout, stderr)
 	}
 
-	if *serveAddr != "" {
-		startServer(*serveAddr, false)
-		return 0
+	buildServerOpts := func(autoOpen bool) serverStartOpts {
+		return serverStartOpts{
+			PreferredAddr:     strings.TrimSpace(*serveAddr),
+			AutoOpen:          autoOpen,
+			Quiet:             *quiet,
+			DefaultProfile:    strings.TrimSpace(*profileName),
+			UpstreamURL:       upstreamURLOverride,
+			DisableThinking:   disableThinkingOverride,
+			ReasoningEffort:   reasoningEffortOverride,
+			DryRun:            dryRunOverride,
+			CompileBudget:     compileBudgetOverride,
+			AsyncWarmup:       asyncWarmupOverride,
+			LocalFastPath:     localFastOverride,
+			SkipCacheControl:  skipCacheControlOverride,
+			CompressDeveloper: compressDeveloperOverride,
+		}
 	}
-	if *appMode {
-		startServer("", true)
+
+	if serveProvided || *appMode {
+		if err := startServerWithOptions(buildServerOpts(*appMode)); err != nil {
+			return writeCLIError(stderr, stdout, *jsonOut, err.Error())
+		}
 		return 0
 	}
 
@@ -224,10 +320,12 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 	}
 
 	if !hasInput {
-		if *jsonOut || strings.TrimSpace(*strategy) != "" || *verify || *strictGate || *parallelChunks {
+		if *jsonOut || strategyProvided || *verify || *strictGate || *parallelChunks || strings.TrimSpace(*outputPath) != "" {
 			return writeCLIError(stderr, stdout, *jsonOut, "请通过位置参数、-f 文件或标准输入提供编译文本")
 		}
-		startServer("", true)
+		if err := startServerWithOptions(buildServerOpts(true)); err != nil {
+			return writeCLIError(stderr, stdout, *jsonOut, err.Error())
+		}
 		return 0
 	}
 
@@ -235,7 +333,7 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 	if strings.TrimSpace(*domains) != "" {
 		domainNames = strings.Split(*domains, ",")
 	}
-	res, err := doCompile(CompileReq{
+	compileReq := CompileReq{
 		Text:            input,
 		Mode:            *mode,
 		Domains:         domainNames,
@@ -254,7 +352,40 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 		AuditProfile:    auditOverride,
 		DisableThinking: disableThinkingOverride,
 		ReasoningEffort: reasoningEffortOverride,
-	})
+	}
+	res, err := doCompile(compileReq)
+	if err != nil && *strictGate && !*noCache && res.CacheHit {
+		var validationErr *ValidationError
+		if errors.As(err, &validationErr) && validationErr.Validation.Status == "failed" {
+			if !*quiet && !*jsonOut {
+				fmt.Fprintln(stderr, "[提示] 缓存候选未通过严格门禁，正在跳过旧缓存重新编译...")
+			}
+			retryReq := compileReq
+			retryReq.NoCache = true
+			res, err = doCompile(retryReq)
+			if err == nil && res.Validation.Status == "passed" &&
+				(res.Strategy == "llm_compile" || res.Strategy == "llm_parallel") &&
+				strings.TrimSpace(res.Compiled) != "" {
+				cfg := loadConfig()
+				if resolvedProf, profErr := resolveCompileProfile(cfg, compileReq); profErr == nil {
+					if key, keyErr := candidateCacheKey(compileReq, resolvedProf); keyErr == nil {
+						now := time.Now()
+						cacheMutex.Lock()
+						diskCache[key] = CacheEntry{
+							Compiled:   res.Compiled,
+							Model:      resolvedProf.Model,
+							Mode:       res.Dialect,
+							CreatedAt:  now.Format(time.RFC3339),
+							LastAccess: now.Unix(),
+						}
+						evictCacheIfNeededLocked()
+						cacheMutex.Unlock()
+						scheduleDiskCacheSave()
+					}
+				}
+			}
+		}
+	}
 	if err != nil {
 		if *jsonOut {
 			payload := map[string]any{"error": err.Error()}
@@ -270,15 +401,51 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 			return 1
 		}
 		fmt.Fprintf(stderr, "[Error] %v\n", err)
+		if res.Compiled != "" {
+			meta := fmt.Sprintf("%s | %dms", res.Dialect, res.ElapsedMs)
+			if res.Strategy != "" {
+				meta = fmt.Sprintf("%s | %s | %dms", res.Dialect, res.Strategy, res.ElapsedMs)
+			}
+			if res.Stats.CompressionRatio != "" {
+				fmt.Fprintf(stderr, "--- 计量 [%s]: %s ---\n", meta, res.Stats.CompressionRatio)
+			}
+			if res.Audit != "" {
+				fmt.Fprintf(stderr, "--- 门禁: %s ---\n", res.Audit)
+			}
+		}
 		return 1
 	}
 
+	outTarget := strings.TrimSpace(*outputPath)
+	if outTarget != "" {
+		var outBytes []byte
+		if *jsonOut {
+			var buf bytes.Buffer
+			if encErr := writeCLIJSON(&buf, res); encErr != nil {
+				return writeCLIError(stderr, stdout, *jsonOut, fmt.Sprintf("序列化 JSON 失败: %v", encErr))
+			}
+			outBytes = buf.Bytes()
+		} else {
+			outBytes = []byte(res.Compiled)
+		}
+		if writeErr := writeCLIOutputFile(outTarget, outBytes); writeErr != nil {
+			return writeCLIError(stderr, stdout, *jsonOut, fmt.Sprintf("写入输出文件失败: %v", writeErr))
+		}
+		if !*quiet && !*jsonOut {
+			fmt.Fprintf(stderr, "[+] 编译结果已写入 %s\n", outTarget)
+		}
+	} else {
+		if *jsonOut {
+			_ = writeCLIJSON(stdout, res)
+			return 0
+		}
+		fmt.Fprintln(stdout, res.Compiled)
+	}
+
 	if *jsonOut {
-		_ = writeCLIJSON(stdout, res)
 		return 0
 	}
 
-	fmt.Fprintln(stdout, res.Compiled)
 	if !*quiet {
 		cacheTag := "MISS"
 		if res.CacheHit {
@@ -512,4 +679,233 @@ func runCLIValidateCandidate(orig, candidatePath string, req CompileReq, jsonOut
 		return 0
 	}
 	return 1
+}
+
+type cliProfileInfo struct {
+	Name            string `json:"name"`
+	Active          bool   `json:"active"`
+	Model           string `json:"model"`
+	BaseURL         string `json:"base_url"`
+	UpstreamURL     string `json:"upstream_url,omitempty"`
+	APIKeyMasked    string `json:"api_key_masked"`
+	HasAPIKey       bool   `json:"has_api_key"`
+	TokenEncoding   string `json:"token_encoding"`
+	ValidationMode  string `json:"validation_mode"`
+	DisableThinking bool   `json:"disable_thinking"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	AuditProfile    string `json:"audit_profile,omitempty"`
+	ReaderProfile   string `json:"reader_profile,omitempty"`
+}
+
+func runCLIListProfiles(jsonOut bool, stdout io.Writer) int {
+	cfg := loadConfig()
+	names := make([]string, 0, len(cfg.Profiles))
+	for name := range cfg.Profiles {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	items := make([]cliProfileInfo, 0, len(names))
+	for _, name := range names {
+		p := cfg.Profiles[name]
+		items = append(items, cliProfileInfo{
+			Name:            name,
+			Active:          name == cfg.ActiveProfile,
+			Model:           firstNonEmpty(strings.TrimSpace(p.Model), "gpt-4o-mini"),
+			BaseURL:         compilerRequestURL(p.BaseURL),
+			UpstreamURL:     strings.TrimSpace(p.UpstreamURL),
+			APIKeyMasked:    maskKey(p.APIKey),
+			HasAPIKey:       p.APIKey != "",
+			TokenEncoding:   normalizeTokenEncoding(p.TokenEncoding),
+			ValidationMode:  normalizeValidationMode(p.ValidationMode),
+			DisableThinking: p.DisableThinking,
+			ReasoningEffort: normalizeReasoningEffort(p.ReasoningEffort),
+			AuditProfile:    strings.TrimSpace(p.AuditProfile),
+			ReaderProfile:   strings.TrimSpace(p.ReaderProfile),
+		})
+	}
+	if jsonOut {
+		_ = writeCLIJSON(stdout, map[string]any{
+			"active_profile": cfg.ActiveProfile,
+			"config_path":    configPath(),
+			"profiles":       items,
+		})
+		return 0
+	}
+	fmt.Fprintf(stdout, "配置文件: %s (当前激活: %s)\n", configPath(), cfg.ActiveProfile)
+	for _, it := range items {
+		marker := " "
+		if it.Active {
+			marker = "*"
+		}
+		keyLabel := "(未设置)"
+		if it.HasAPIKey {
+			keyLabel = it.APIKeyMasked
+		}
+		upstreamLabel := "(同 compiler base_url)"
+		if it.UpstreamURL != "" {
+			upstreamLabel = it.UpstreamURL
+		}
+		fmt.Fprintf(stdout, "%s %-16s | model=%s | encoding=%s | disable_thinking=%t | key=%s\n",
+			marker, it.Name, it.Model, it.TokenEncoding, it.DisableThinking, keyLabel)
+		fmt.Fprintf(stdout, "    compiler=%s | upstream=%s", it.BaseURL, upstreamLabel)
+		if it.ReasoningEffort != "" {
+			fmt.Fprintf(stdout, " | reasoning_effort=%s", it.ReasoningEffort)
+		}
+		if it.AuditProfile != "" {
+			fmt.Fprintf(stdout, " | audit=%s", it.AuditProfile)
+		}
+		fmt.Fprintln(stdout)
+	}
+	return 0
+}
+
+func runCLIProxyStatus(serveAddr string, jsonOut bool, stdout, stderr io.Writer) int {
+	rawAddr := strings.TrimSpace(serveAddr)
+	if rawAddr == "" {
+		rawAddr = "127.0.0.1:8080"
+	}
+	host, port, err := loopbackListenAddress(rawAddr)
+	if err != nil {
+		return writeCLIError(stderr, stdout, jsonOut, err.Error())
+	}
+	targetURL := "http://" + net.JoinHostPort(host, port) + "/healthz"
+	client := newOutboundHTTPClient(5 * time.Second)
+	resp, err := client.Get(targetURL)
+	if err != nil {
+		if jsonOut {
+			_ = writeCLIJSON(stdout, map[string]any{
+				"status": "offline",
+				"target": targetURL,
+				"error":  err.Error(),
+			})
+			return 1
+		}
+		fmt.Fprintf(stderr, "[OFFLINE] 代理未在 %s 运行: %v\n", targetURL, err)
+		return 1
+	}
+	defer resp.Body.Close()
+
+	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if readErr != nil {
+		return writeCLIError(stderr, stdout, jsonOut, fmt.Sprintf("读取 /healthz 响应失败: %v", readErr))
+	}
+	if resp.StatusCode != http.StatusOK {
+		return writeCLIError(stderr, stdout, jsonOut, fmt.Sprintf("健康检查返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes))))
+	}
+	if jsonOut {
+		var raw map[string]any
+		if json.Unmarshal(bodyBytes, &raw) == nil {
+			_ = writeCLIJSON(stdout, raw)
+			return 0
+		}
+		fmt.Fprintln(stdout, strings.TrimSpace(string(bodyBytes)))
+		return 0
+	}
+
+	var status struct {
+		Status  string `json:"status"`
+		Version string `json:"version"`
+		Profile struct {
+			Name            string `json:"name"`
+			Model           string `json:"model"`
+			DisableThinking bool   `json:"disable_thinking"`
+			ReasoningEffort string `json:"reasoning_effort"`
+			TokenEncoding   string `json:"token_encoding"`
+			UpstreamURL     string `json:"upstream_url"`
+		} `json:"profile"`
+		Circuit struct {
+			State        string `json:"state"`
+			Failures     int    `json:"failures"`
+			Threshold    int    `json:"threshold"`
+			RemainingSec int    `json:"remaining_sec"`
+		} `json:"circuit"`
+		Concurrency struct {
+			InFlight int `json:"in_flight"`
+			Limit    int `json:"limit"`
+		} `json:"concurrency"`
+		Cache struct {
+			Entries int   `json:"entries"`
+			Bytes   int64 `json:"bytes"`
+		} `json:"cache"`
+		ProxySpeed struct {
+			DryRun            bool   `json:"dry_run"`
+			CompileBudget     string `json:"compile_budget"`
+			AsyncWarmup       bool   `json:"async_warmup"`
+			LocalFastPath     bool   `json:"local_fast_path"`
+			SkipCacheControl  bool   `json:"skip_cache_control"`
+			CompressDeveloper bool   `json:"compress_developer"`
+			ValidationTTL     string `json:"validation_cache_ttl"`
+		} `json:"proxy_speed"`
+		Metrics map[string]uint64 `json:"metrics"`
+	}
+	if err := json.Unmarshal(bodyBytes, &status); err != nil {
+		return writeCLIError(stderr, stdout, jsonOut, fmt.Sprintf("解析 /healthz JSON 失败: %v", err))
+	}
+
+	samples := status.Metrics["compile_samples_total"]
+	under2s := status.Metrics["compile_under_2s_total"]
+	slaPct := 0.0
+	if samples > 0 {
+		slaPct = float64(under2s) * 100.0 / float64(samples)
+	}
+	origTok := status.Metrics["adopted_orig_tokens_total"]
+	savedTok := status.Metrics["adopted_saved_tokens_total"]
+	savedPct := 0.0
+	if origTok > 0 {
+		savedPct = float64(savedTok) * 100.0 / float64(origTok)
+	}
+	upstreamDisplay := status.Profile.UpstreamURL
+	if upstreamDisplay == "" {
+		upstreamDisplay = "(默认沿用编译器 base_url)"
+	}
+
+	fmt.Fprintf(stdout, "[OK] Babel 代理运行中: http://%s (%s / %s)\n", net.JoinHostPort(host, port), status.Status, firstNonEmpty(status.Version, "dev"))
+	if status.Profile.Name != "" || status.Profile.Model != "" {
+		fmt.Fprintf(stdout, "  生效方案: %s | model=%s | disable_thinking=%t | encoding=%s\n",
+			firstNonEmpty(status.Profile.Name, "default"), status.Profile.Model, status.Profile.DisableThinking, status.Profile.TokenEncoding)
+		fmt.Fprintf(stdout, "  代理上游: %s\n", upstreamDisplay)
+	}
+	fmt.Fprintf(stdout, "  熔断/并发: %s (%d/%d) | 并发 %d/%d | 缓存 %d 条 (%d B)\n",
+		status.Circuit.State, status.Circuit.Failures, status.Circuit.Threshold,
+		status.Concurrency.InFlight, status.Concurrency.Limit,
+		status.Cache.Entries, status.Cache.Bytes)
+	fmt.Fprintf(stdout, "  编译延迟: P50=%dms | P95=%dms | Max=%dms | <=2s达标=%.1f%% (%d/%d)\n",
+		status.Metrics["compile_ms_p50"], status.Metrics["compile_ms_p95"], status.Metrics["compile_ms_max"],
+		slaPct, under2s, samples)
+	fmt.Fprintf(stdout, "  代理吞吐: 请求=%d | 采用=%d (实省 %d/%d tok, -%.1f%%) | Dry-Run命中=%d (预省 %d) | 缓存命中=%d | 上游错误=%d\n",
+		status.Metrics["requests_total"], status.Metrics["adopted_total"],
+		savedTok, origTok, savedPct,
+		status.Metrics["dry_run_would_adopt_total"], status.Metrics["dry_run_potential_saved_tokens_total"],
+		status.Metrics["cache_hit_total"], status.Metrics["upstream_error_total"])
+	fmt.Fprintf(stdout, "  当前策略: dry_run=%t | budget=%s | async_warmup=%t | local_fast=%t | skip_cache_control=%t | compress_dev=%t\n",
+		status.ProxySpeed.DryRun, status.ProxySpeed.CompileBudget,
+		status.ProxySpeed.AsyncWarmup, status.ProxySpeed.LocalFastPath,
+		status.ProxySpeed.SkipCacheControl, status.ProxySpeed.CompressDeveloper)
+	return 0
+}
+
+func writeCLIOutputFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".babel-out-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(0644); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }

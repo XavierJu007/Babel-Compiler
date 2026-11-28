@@ -119,6 +119,8 @@ func TestCompactDSLPreservesTechnicalContent(t *testing.T) {
 // A task-private working directory prevents reading or writing real settings.
 func isolateCompilerState(t *testing.T) string {
 	t.Helper()
+	resetServerRuntimeOverrides()
+	proxyTerminalLogEnabled.Store(false)
 	previousDir, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
@@ -136,6 +138,8 @@ func isolateCompilerState(t *testing.T) string {
 	cacheMutex.Unlock()
 	compileFlight = flightGroup{}
 	t.Cleanup(func() {
+		resetServerRuntimeOverrides()
+		proxyTerminalLogEnabled.Store(false)
 		cacheMutex.Lock()
 		diskCache = previousCache
 		cacheMutex.Unlock()
