@@ -36,16 +36,19 @@ func defaultProfile() Profile {
 		model = "gpt-4o-mini"
 	}
 	return Profile{
-		Name:            "default",
-		APIKey:          os.Getenv("BABEL_API_KEY"),
-		BaseURL:         base,
-		Model:           model,
-		UpstreamURL:     os.Getenv("BABEL_UPSTREAM_URL"),
-		TokenEncoding:   os.Getenv("BABEL_TOKEN_ENCODING"),
-		ValidationMode:  os.Getenv("BABEL_VALIDATION_MODE"),
-		AuditProfile:    os.Getenv("BABEL_AUDIT_PROFILE"),
-		DisableThinking: parseProxyBool(os.Getenv("BABEL_DISABLE_THINKING"), false),
-		ReasoningEffort: os.Getenv("BABEL_REASONING_EFFORT"),
+		Name:              "default",
+		APIKey:            os.Getenv("BABEL_API_KEY"),
+		BaseURL:           base,
+		Model:             model,
+		UpstreamURL:       os.Getenv("BABEL_UPSTREAM_URL"),
+		UpstreamOpenAI:    os.Getenv("BABEL_UPSTREAM_OPENAI"),
+		UpstreamAnthropic: os.Getenv("BABEL_UPSTREAM_ANTHROPIC"),
+		UpstreamGemini:    os.Getenv("BABEL_UPSTREAM_GEMINI"),
+		TokenEncoding:     os.Getenv("BABEL_TOKEN_ENCODING"),
+		ValidationMode:    os.Getenv("BABEL_VALIDATION_MODE"),
+		AuditProfile:      os.Getenv("BABEL_AUDIT_PROFILE"),
+		DisableThinking:   parseProxyBool(os.Getenv("BABEL_DISABLE_THINKING"), false),
+		ReasoningEffort:   os.Getenv("BABEL_REASONING_EFFORT"),
 	}
 }
 
@@ -76,6 +79,9 @@ func configEnvFingerprint() string {
 		os.Getenv("BABEL_MODEL"),
 		os.Getenv("BABEL_API_KEY"),
 		os.Getenv("BABEL_UPSTREAM_URL"),
+		os.Getenv("BABEL_UPSTREAM_OPENAI"),
+		os.Getenv("BABEL_UPSTREAM_ANTHROPIC"),
+		os.Getenv("BABEL_UPSTREAM_GEMINI"),
 		os.Getenv("BABEL_TOKEN_ENCODING"),
 		os.Getenv("BABEL_VALIDATION_MODE"),
 		os.Getenv("BABEL_AUDIT_PROFILE"),

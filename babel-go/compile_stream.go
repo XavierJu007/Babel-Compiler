@@ -69,10 +69,12 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 
 	var content strings.Builder
 	finishReason := ""
+	streamPromptTok := 0
+	streamCompletionTok := 0
 	total := 0
-	rawBytesRead := 0
 	// Bound total raw bytes read from the upstream SSE stream so an unterminated
 	// line or endless comments cannot exceed maxModelResponseBytes in memory.
+	rawBytesRead := 0
 	limitedBody := io.LimitReader(resp.Body, maxModelResponseBytes+1)
 	reader := bufio.NewReaderSize(limitedBody, 64*1024)
 	for {
@@ -93,20 +95,32 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 					} `json:"delta"`
 					FinishReason string `json:"finish_reason"`
 				} `json:"choices"`
+				Usage struct {
+					PromptTokens     int `json:"prompt_tokens"`
+					CompletionTokens int `json:"completion_tokens"`
+				} `json:"usage"`
 			}
-			if json.Unmarshal([]byte(payload), &chunk) == nil && len(chunk.Choices) > 0 {
-				if delta := chunk.Choices[0].Delta.Content; delta != "" {
-					total += len(delta)
-					if total > maxModelResponseBytes {
-						return content.String(), finishReason, fmt.Errorf("模型响应超过 %d 字节上限，未解析或采用", maxModelResponseBytes)
-					}
-					content.WriteString(delta)
-					if onDelta != nil {
-						onDelta(delta)
-					}
+			if json.Unmarshal([]byte(payload), &chunk) == nil {
+				if chunk.Usage.PromptTokens > 0 {
+					streamPromptTok = chunk.Usage.PromptTokens
 				}
-				if finish := chunk.Choices[0].FinishReason; finish != "" {
-					finishReason = finish
+				if chunk.Usage.CompletionTokens > 0 {
+					streamCompletionTok = chunk.Usage.CompletionTokens
+				}
+				if len(chunk.Choices) > 0 {
+					if delta := chunk.Choices[0].Delta.Content; delta != "" {
+						total += len(delta)
+						if total > maxModelResponseBytes {
+							return content.String(), finishReason, fmt.Errorf("模型响应超过 %d 字节上限，未解析或采用", maxModelResponseBytes)
+						}
+						content.WriteString(delta)
+						if onDelta != nil {
+							onDelta(delta)
+						}
+					}
+					if finish := chunk.Choices[0].FinishReason; finish != "" {
+						finishReason = finish
+					}
 				}
 			}
 		}
@@ -117,6 +131,13 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 			return content.String(), finishReason, readErr
 		}
 	}
+	if streamPromptTok <= 0 {
+		streamPromptTok = estimateTokensBPE(sysPrompt + "\n" + userPrompt)
+	}
+	if streamCompletionTok <= 0 {
+		streamCompletionTok = estimateTokensBPE(content.String())
+	}
+	recordCompilerUsage(streamPromptTok, streamCompletionTok)
 	if finishReason != "" && finishReason != "stop" {
 		return content.String(), finishReason, fmt.Errorf("模型响应未完整结束: finish_reason=%s", finishReason)
 	}
@@ -343,7 +364,7 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 			} else {
 				stream.emit("stage", map[string]string{"stage": "generating"})
 			}
-			candidate, genErr = runParallelChunkGenerationWithHooks(r.Context(), p, dialect, req.Text, chunks, true, chunkStreamHooks{
+			candidate, genErr = runParallelChunkGenerationWithOptions(r.Context(), p, dialect, req.Text, chunks, true, req.NoCache, chunkStreamHooks{
 				onProgress: func(done, total int) {
 					stream.emit("stage", map[string]any{"stage": "generating", "chunk_done": done, "chunk_total": total})
 				},

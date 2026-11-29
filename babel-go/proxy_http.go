@@ -106,9 +106,27 @@ type proxyRuntimeMetrics struct {
 	compileSamplesTotal             atomic.Uint64
 	compileUnder2sTotal             atomic.Uint64
 	compileOver2sTotal              atomic.Uint64
-	localFastTotal                  atomic.Uint64
-	cacheHitTotal                   atomic.Uint64
-	cacheMissTotal                  atomic.Uint64
+	localFastTotal                   atomic.Uint64
+	cacheHitTotal                    atomic.Uint64
+	cacheMissTotal                   atomic.Uint64
+	cachePrefixProtectedTotal        atomic.Uint64
+	chunkCacheHitTotal               atomic.Uint64
+	upstreamPromptTokensTotal        atomic.Uint64
+	upstreamCachedTokensTotal        atomic.Uint64
+	upstreamCacheCreationTokensTotal atomic.Uint64
+	compilerCallsTotal               atomic.Uint64
+	compilerPromptTokensTotal        atomic.Uint64
+	compilerCompletionTokensTotal    atomic.Uint64
+}
+
+func recordCompilerUsage(promptTok, completionTok int) {
+	proxyMetrics.compilerCallsTotal.Add(1)
+	if promptTok > 0 {
+		proxyMetrics.compilerPromptTokensTotal.Add(uint64(promptTok))
+	}
+	if completionTok > 0 {
+		proxyMetrics.compilerCompletionTokensTotal.Add(uint64(completionTok))
+	}
 }
 
 var (
@@ -160,7 +178,41 @@ func proxyMetricsSnapshot() map[string]uint64 {
 		"local_fast_total":                     proxyMetrics.localFastTotal.Load(),
 		"cache_hit_total":                      proxyMetrics.cacheHitTotal.Load(),
 		"cache_miss_total":                     proxyMetrics.cacheMissTotal.Load(),
+		"cache_prefix_protected_total":         proxyMetrics.cachePrefixProtectedTotal.Load(),
+		"chunk_cache_hit_total":                proxyMetrics.chunkCacheHitTotal.Load(),
+		"upstream_prompt_tokens_total":         proxyMetrics.upstreamPromptTokensTotal.Load(),
+		"upstream_cached_tokens_total":         proxyMetrics.upstreamCachedTokensTotal.Load(),
+		"upstream_cache_creation_tokens_total": proxyMetrics.upstreamCacheCreationTokensTotal.Load(),
+		"compiler_calls_total":                 proxyMetrics.compilerCallsTotal.Load(),
+		"compiler_prompt_tokens_total":         proxyMetrics.compilerPromptTokensTotal.Load(),
+		"compiler_completion_tokens_total":     proxyMetrics.compilerCompletionTokensTotal.Load(),
 	}
+}
+
+func proxyROISummary() map[string]any {
+	adoptedSaved := proxyMetrics.adoptedSavedTokensTotal.Load()
+	compIn := proxyMetrics.compilerPromptTokensTotal.Load()
+	compOut := proxyMetrics.compilerCompletionTokensTotal.Load()
+	compTotal := compIn + compOut
+	netSaved := int64(adoptedSaved) - int64(compTotal)
+	return map[string]any{
+		"adopted_saved_tokens":           adoptedSaved,
+		"compiler_calls":                 proxyMetrics.compilerCallsTotal.Load(),
+		"compiler_input_tokens":          compIn,
+		"compiler_output_tokens":         compOut,
+		"compiler_total_tokens":          compTotal,
+		"net_saved_tokens":               netSaved,
+		"upstream_prompt_tokens":         proxyMetrics.upstreamPromptTokensTotal.Load(),
+		"upstream_cached_tokens":         proxyMetrics.upstreamCachedTokensTotal.Load(),
+		"upstream_cache_creation_tokens": proxyMetrics.upstreamCacheCreationTokensTotal.Load(),
+		"break_even_reached":             adoptedSaved > 0 && netSaved >= 0,
+	}
+}
+
+type proxyUpstreamUsage struct {
+	PromptTokens        int
+	CachedTokens        int
+	CacheCreationTokens int
 }
 
 func setDiagnosticHeader(h http.Header, key, val string) {
@@ -178,8 +230,8 @@ type sseUsageSampler struct {
 	lineBuf  []byte
 	overflow bool
 	done     bool
-	tokens   int
-	parse    func(line []byte) (int, bool)
+	usage    proxyUpstreamUsage
+	parse    func(line []byte) (proxyUpstreamUsage, bool)
 }
 
 func (s *sseUsageSampler) Write(chunk []byte) {
@@ -216,8 +268,8 @@ func (s *sseUsageSampler) Write(chunk []byte) {
 			line = part
 		}
 		if len(line) > 0 {
-			if tokens, stop := s.parse(line); tokens > 0 {
-				s.tokens = tokens
+			if u, stop := s.parse(line); u.PromptTokens > 0 {
+				s.usage = u
 				if stop {
 					s.done = true
 				}
@@ -233,15 +285,19 @@ func (s *sseUsageSampler) Flush() {
 	if s.done || s.overflow || len(s.lineBuf) == 0 {
 		return
 	}
-	if tokens, _ := s.parse(s.lineBuf); tokens > 0 {
-		s.tokens = tokens
+	if u, _ := s.parse(s.lineBuf); u.PromptTokens > 0 {
+		s.usage = u
 	}
 	s.lineBuf = s.lineBuf[:0]
 }
 
-func (s *sseUsageSampler) Tokens() int {
+func (s *sseUsageSampler) Usage() proxyUpstreamUsage {
 	s.Flush()
-	return s.tokens
+	return s.usage
+}
+
+func (s *sseUsageSampler) Tokens() int {
+	return s.Usage().PromptTokens
 }
 
 func parseSSEDataPayload(line []byte) []byte {
@@ -258,70 +314,88 @@ func parseSSEDataPayload(line []byte) []byte {
 
 func newOpenAISSEUsageSampler() *sseUsageSampler {
 	return &sseUsageSampler{
-		parse: func(line []byte) (int, bool) {
+		parse: func(line []byte) (proxyUpstreamUsage, bool) {
 			if !bytes.Contains(line, []byte("prompt_tokens")) {
-				return 0, false
+				return proxyUpstreamUsage{}, false
 			}
 			payload := parseSSEDataPayload(line)
 			if payload == nil {
-				return 0, false
+				return proxyUpstreamUsage{}, false
 			}
 			var chunk struct {
 				Usage struct {
-					PromptTokens int `json:"prompt_tokens"`
+					PromptTokens        int `json:"prompt_tokens"`
+					PromptTokensDetails struct {
+						CachedTokens int `json:"cached_tokens"`
+					} `json:"prompt_tokens_details"`
 				} `json:"usage"`
 			}
 			if json.Unmarshal(payload, &chunk) == nil && chunk.Usage.PromptTokens > 0 {
-				return chunk.Usage.PromptTokens, false
+				return proxyUpstreamUsage{
+					PromptTokens: chunk.Usage.PromptTokens,
+					CachedTokens: chunk.Usage.PromptTokensDetails.CachedTokens,
+				}, false
 			}
-			return 0, false
+			return proxyUpstreamUsage{}, false
 		},
 	}
 }
 
 func newOpenAIResponsesSSEUsageSampler() *sseUsageSampler {
 	return &sseUsageSampler{
-		parse: func(line []byte) (int, bool) {
+		parse: func(line []byte) (proxyUpstreamUsage, bool) {
 			if !bytes.Contains(line, []byte("input_tokens")) {
-				return 0, false
+				return proxyUpstreamUsage{}, false
 			}
 			payload := parseSSEDataPayload(line)
 			if payload == nil {
-				return 0, false
+				return proxyUpstreamUsage{}, false
 			}
 			var evt struct {
 				Type     string `json:"type"`
 				Response struct {
 					Usage struct {
-						InputTokens int `json:"input_tokens"`
+						InputTokens        int `json:"input_tokens"`
+						InputTokensDetails struct {
+							CachedTokens int `json:"cached_tokens"`
+						} `json:"input_tokens_details"`
 					} `json:"usage"`
 				} `json:"response"`
 				Usage struct {
-					InputTokens int `json:"input_tokens"`
+					InputTokens        int `json:"input_tokens"`
+					InputTokensDetails struct {
+						CachedTokens int `json:"cached_tokens"`
+					} `json:"input_tokens_details"`
 				} `json:"usage"`
 			}
 			if json.Unmarshal(payload, &evt) == nil {
 				if evt.Response.Usage.InputTokens > 0 {
-					return evt.Response.Usage.InputTokens, evt.Type == "response.completed"
+					return proxyUpstreamUsage{
+						PromptTokens: evt.Response.Usage.InputTokens,
+						CachedTokens: evt.Response.Usage.InputTokensDetails.CachedTokens,
+					}, evt.Type == "response.completed"
 				}
 				if evt.Usage.InputTokens > 0 {
-					return evt.Usage.InputTokens, evt.Type == "response.completed"
+					return proxyUpstreamUsage{
+						PromptTokens: evt.Usage.InputTokens,
+						CachedTokens: evt.Usage.InputTokensDetails.CachedTokens,
+					}, evt.Type == "response.completed"
 				}
 			}
-			return 0, false
+			return proxyUpstreamUsage{}, false
 		},
 	}
 }
 
 func newAnthropicSSEUsageSampler() *sseUsageSampler {
 	return &sseUsageSampler{
-		parse: func(line []byte) (int, bool) {
+		parse: func(line []byte) (proxyUpstreamUsage, bool) {
 			if !bytes.Contains(line, []byte("message_start")) {
-				return 0, false
+				return proxyUpstreamUsage{}, false
 			}
 			payload := parseSSEDataPayload(line)
 			if payload == nil {
-				return 0, false
+				return proxyUpstreamUsage{}, false
 			}
 			var evt struct {
 				Type    string `json:"type"`
@@ -334,10 +408,14 @@ func newAnthropicSSEUsageSampler() *sseUsageSampler {
 				} `json:"message"`
 			}
 			if json.Unmarshal(payload, &evt) == nil && evt.Type == "message_start" {
-				total := evt.Message.Usage.InputTokens + evt.Message.Usage.CacheCreationInputTokens + evt.Message.Usage.CacheReadInputTokens
-				return total, true
+				u := evt.Message.Usage
+				return proxyUpstreamUsage{
+					PromptTokens:        u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens,
+					CachedTokens:        u.CacheReadInputTokens,
+					CacheCreationTokens: u.CacheCreationInputTokens,
+				}, true
 			}
-			return 0, false
+			return proxyUpstreamUsage{}, false
 		},
 	}
 }
@@ -447,12 +525,30 @@ func writeProxyError(w http.ResponseWriter, protocol string, status int, errType
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
+	message = redactURLQuerySecret(message)
 	if protocol == "anthropic" {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"type": "error",
 			"error": map[string]any{
 				"type":    errType,
 				"message": message,
+			},
+		})
+		return
+	}
+	if protocol == "gemini" {
+		statusStr := "INTERNAL"
+		switch status {
+		case http.StatusUnauthorized:
+			statusStr = "UNAUTHENTICATED"
+		case http.StatusBadRequest, http.StatusMethodNotAllowed, http.StatusRequestEntityTooLarge, http.StatusUnsupportedMediaType:
+			statusStr = "INVALID_ARGUMENT"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]any{
+				"code":    status,
+				"message": message,
+				"status":  statusStr,
 			},
 		})
 		return
@@ -574,7 +670,7 @@ func streamPassthroughBodyWithStatus(w http.ResponseWriter, r *http.Request, pro
 			return http.StatusRequestEntityTooLarge
 		}
 		proxyMetrics.upstreamErrorTotal.Add(1)
-		writeProxyError(w, protocol, http.StatusBadGateway, "api_error", fmt.Sprintf("上游转发失败: %v", err))
+		writeProxyError(w, protocol, http.StatusBadGateway, "api_error", fmt.Sprintf("上游转发失败: %s", redactURLQuerySecret(err.Error())))
 		return http.StatusBadGateway
 	}
 	defer resp.Body.Close()
@@ -642,15 +738,12 @@ func v1PassthroughProxyHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	upstreamBase := strings.TrimSpace(r.Header.Get("X-Upstream-BaseURL"))
-	if upstreamBase == "" {
-		upstreamBase = strings.TrimSpace(p.UpstreamURL)
-	}
+	upstreamBase := resolveUpstreamBase(r, protocol, p)
 	if upstreamBase == "" && protocol == "openai" {
 		upstreamBase = inferOpenAIBaseFromCompilerURL(p.BaseURL)
 	}
 	if upstreamBase == "" {
-		writeProxyError(w, protocol, http.StatusBadRequest, "invalid_request_error", "该代理路径需要配置 upstream_url 或携带 X-Upstream-BaseURL")
+		writeProxyError(w, protocol, http.StatusBadRequest, "invalid_request_error", "该代理路径需要配置 upstream_url（或对应协议专属 upstream）或携带 X-Upstream-BaseURL")
 		return
 	}
 

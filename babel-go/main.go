@@ -24,19 +24,22 @@ var version = "dev"
 var commit = "unknown"
 
 type cliSaveConfigOpts struct {
-	profileName     string
-	baseURL         string
-	apiKey          string
-	model           string
-	tokenEncoding   string
-	validationMode  string
-	readerOverride  *string
-	auditOverride   *string
-	disableThinking *bool
-	reasoningEffort *string
-	upstreamURL     *string
-	quiet           bool
-	jsonOut         bool
+	profileName       string
+	baseURL           string
+	apiKey            string
+	model             string
+	tokenEncoding     string
+	validationMode    string
+	readerOverride    *string
+	auditOverride     *string
+	disableThinking   *bool
+	reasoningEffort   *string
+	upstreamURL       *string
+	upstreamOpenAI    *string
+	upstreamAnthropic *string
+	upstreamGemini    *string
+	quiet             bool
+	jsonOut           bool
 }
 
 func main() {
@@ -79,12 +82,15 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 	validationMode := fs.String("validation-mode", "", "验证模式：compare 原文对照 | blind 独立阅读后对照（配合 -v/-gate）")
 	readerName := fs.String("reader-profile", "", "blind 阅读器的已保存方案（显式空值使用编译方案）")
 	auditProfileName := fs.String("audit-profile", "", "语义校验方案名称（显式空值沿用编译方案）")
-	upstreamURL := fs.String("upstream-url", "", "透明代理上游基址（配合 -save-config 持久化，或配合 -serve 作为会话覆盖）")
+	upstreamURL := fs.String("upstream-url", "", "透明代理默认上游基址（配合 -save-config 持久化，或配合 -serve 作为会话覆盖）")
+	upstreamOpenAI := fs.String("upstream-openai", "", "OpenAI (/v1/chat/completions, /v1/responses) 专属上游基址")
+	upstreamAnthropic := fs.String("upstream-anthropic", "", "Anthropic (/v1/messages) 专属上游基址")
+	upstreamGemini := fs.String("upstream-gemini", "", "Gemini (/v1beta/models/*) 专属上游基址")
 	dryRunFlag := fs.Bool("dry-run", false, "开启代理 Dry-Run 观察模式（配合 -serve/-app：仅测算可省 Token，原样转发原文）")
 	compileBudgetFlag := fs.String("compile-budget", "", "代理单请求编译预算，如 5s / 10s / off（配合 -serve/-app 会话覆盖）")
 	asyncWarmupFlag := fs.Bool("async-warmup", true, "开启代理后台异步预热（配合 -serve/-app，可用 -async-warmup=false 关闭）")
 	localFastFlag := fs.Bool("local-fast", true, "开启代理本地无损快路径（配合 -serve/-app，可用 -local-fast=false 关闭）")
-	skipCacheControlFlag := fs.Bool("skip-cache-control", false, "跳过含 Anthropic cache_control 标记的消息前缀以保护上游缓存命中（配合 -serve/-app）")
+	skipCacheControlFlag := fs.Bool("skip-cache-control", false, "跳过含 cache_control / prompt_cache_key / cachedContent 的上游缓存前缀（-serve 服务端默认开启，可用 -skip-cache-control=false 关闭）")
 	compressDevFlag := fs.Bool("compress-developer", false, "允许代理压缩 developer 角色消息（配合 -serve/-app）")
 	jsonOut := fs.Bool("json", false, "以 JSON 格式输出编译、探测、验证、状态或列表结果，便于脚本/CI 消费")
 	probe := fs.Bool("probe", false, "探测当前或指定配置方案的模型连通性与首响延迟后退出")
@@ -134,6 +140,9 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 		disableThinkingOverride   *bool
 		reasoningEffortOverride   *string
 		upstreamURLOverride       *string
+		upstreamOpenAIOverride    *string
+		upstreamAnthropicOverride *string
+		upstreamGeminiOverride    *string
 		dryRunOverride            *bool
 		compileBudgetOverride     *string
 		asyncWarmupOverride       *bool
@@ -157,6 +166,12 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 			reasoningEffortOverride = reasoningEffort
 		case "upstream-url":
 			upstreamURLOverride = upstreamURL
+		case "upstream-openai":
+			upstreamOpenAIOverride = upstreamOpenAI
+		case "upstream-anthropic":
+			upstreamAnthropicOverride = upstreamAnthropic
+		case "upstream-gemini":
+			upstreamGeminiOverride = upstreamGemini
 		case "dry-run":
 			dryRunOverride = dryRunFlag
 		case "compile-budget":
@@ -210,19 +225,22 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 
 	if *saveCfg {
 		if code := saveCLIConfig(cliSaveConfigOpts{
-			profileName:     *profileName,
-			baseURL:         *baseURL,
-			apiKey:          *apiKey,
-			model:           *model,
-			tokenEncoding:   *tokenEncoding,
-			validationMode:  *validationMode,
-			readerOverride:  readerOverride,
-			auditOverride:   auditOverride,
-			disableThinking: disableThinkingOverride,
-			reasoningEffort: reasoningEffortOverride,
-			upstreamURL:     upstreamURLOverride,
-			quiet:           *quiet,
-			jsonOut:         *jsonOut,
+			profileName:       *profileName,
+			baseURL:           *baseURL,
+			apiKey:            *apiKey,
+			model:             *model,
+			tokenEncoding:     *tokenEncoding,
+			validationMode:    *validationMode,
+			readerOverride:    readerOverride,
+			auditOverride:     auditOverride,
+			disableThinking:   disableThinkingOverride,
+			reasoningEffort:   reasoningEffortOverride,
+			upstreamURL:       upstreamURLOverride,
+			upstreamOpenAI:    upstreamOpenAIOverride,
+			upstreamAnthropic: upstreamAnthropicOverride,
+			upstreamGemini:    upstreamGeminiOverride,
+			quiet:             *quiet,
+			jsonOut:           *jsonOut,
 		}, stdout, stderr); code != 0 {
 			return code
 		}
@@ -272,6 +290,9 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 			Quiet:             *quiet,
 			DefaultProfile:    strings.TrimSpace(*profileName),
 			UpstreamURL:       upstreamURLOverride,
+			UpstreamOpenAI:    upstreamOpenAIOverride,
+			UpstreamAnthropic: upstreamAnthropicOverride,
+			UpstreamGemini:    upstreamGeminiOverride,
 			DisableThinking:   disableThinkingOverride,
 			ReasoningEffort:   reasoningEffortOverride,
 			DryRun:            dryRunOverride,
@@ -523,6 +544,23 @@ func saveCLIConfig(opts cliSaveConfigOpts, stdout, stderr io.Writer) int {
 	if opts.upstreamURL != nil {
 		p.UpstreamURL = strings.TrimSpace(*opts.upstreamURL)
 	}
+	if opts.upstreamOpenAI != nil {
+		p.UpstreamOpenAI = strings.TrimSpace(*opts.upstreamOpenAI)
+	}
+	if opts.upstreamAnthropic != nil {
+		p.UpstreamAnthropic = strings.TrimSpace(*opts.upstreamAnthropic)
+	}
+	if opts.upstreamGemini != nil {
+		p.UpstreamGemini = strings.TrimSpace(*opts.upstreamGemini)
+	}
+	for _, rawUp := range []string{p.UpstreamOpenAI, p.UpstreamAnthropic, p.UpstreamGemini} {
+		if rawUp != "" {
+			if err := validateOutboundURL(rawUp); err != nil {
+				fmt.Fprintf(stderr, "[Error] 协议上游地址无效: %v\n", err)
+				return 1
+			}
+		}
+	}
 	if opts.tokenEncoding != "" {
 		p.TokenEncoding = normalizeTokenEncoding(opts.tokenEncoding)
 	}
@@ -682,19 +720,22 @@ func runCLIValidateCandidate(orig, candidatePath string, req CompileReq, jsonOut
 }
 
 type cliProfileInfo struct {
-	Name            string `json:"name"`
-	Active          bool   `json:"active"`
-	Model           string `json:"model"`
-	BaseURL         string `json:"base_url"`
-	UpstreamURL     string `json:"upstream_url,omitempty"`
-	APIKeyMasked    string `json:"api_key_masked"`
-	HasAPIKey       bool   `json:"has_api_key"`
-	TokenEncoding   string `json:"token_encoding"`
-	ValidationMode  string `json:"validation_mode"`
-	DisableThinking bool   `json:"disable_thinking"`
-	ReasoningEffort string `json:"reasoning_effort,omitempty"`
-	AuditProfile    string `json:"audit_profile,omitempty"`
-	ReaderProfile   string `json:"reader_profile,omitempty"`
+	Name              string `json:"name"`
+	Active            bool   `json:"active"`
+	Model             string `json:"model"`
+	BaseURL           string `json:"base_url"`
+	UpstreamURL       string `json:"upstream_url,omitempty"`
+	UpstreamOpenAI    string `json:"upstream_openai,omitempty"`
+	UpstreamAnthropic string `json:"upstream_anthropic,omitempty"`
+	UpstreamGemini    string `json:"upstream_gemini,omitempty"`
+	APIKeyMasked      string `json:"api_key_masked"`
+	HasAPIKey         bool   `json:"has_api_key"`
+	TokenEncoding     string `json:"token_encoding"`
+	ValidationMode    string `json:"validation_mode"`
+	DisableThinking   bool   `json:"disable_thinking"`
+	ReasoningEffort   string `json:"reasoning_effort,omitempty"`
+	AuditProfile      string `json:"audit_profile,omitempty"`
+	ReaderProfile     string `json:"reader_profile,omitempty"`
 }
 
 func runCLIListProfiles(jsonOut bool, stdout io.Writer) int {
@@ -709,19 +750,22 @@ func runCLIListProfiles(jsonOut bool, stdout io.Writer) int {
 	for _, name := range names {
 		p := cfg.Profiles[name]
 		items = append(items, cliProfileInfo{
-			Name:            name,
-			Active:          name == cfg.ActiveProfile,
-			Model:           firstNonEmpty(strings.TrimSpace(p.Model), "gpt-4o-mini"),
-			BaseURL:         compilerRequestURL(p.BaseURL),
-			UpstreamURL:     strings.TrimSpace(p.UpstreamURL),
-			APIKeyMasked:    maskKey(p.APIKey),
-			HasAPIKey:       p.APIKey != "",
-			TokenEncoding:   normalizeTokenEncoding(p.TokenEncoding),
-			ValidationMode:  normalizeValidationMode(p.ValidationMode),
-			DisableThinking: p.DisableThinking,
-			ReasoningEffort: normalizeReasoningEffort(p.ReasoningEffort),
-			AuditProfile:    strings.TrimSpace(p.AuditProfile),
-			ReaderProfile:   strings.TrimSpace(p.ReaderProfile),
+			Name:              name,
+			Active:            name == cfg.ActiveProfile,
+			Model:             firstNonEmpty(strings.TrimSpace(p.Model), "gpt-4o-mini"),
+			BaseURL:           compilerRequestURL(p.BaseURL),
+			UpstreamURL:       strings.TrimSpace(p.UpstreamURL),
+			UpstreamOpenAI:    strings.TrimSpace(p.UpstreamOpenAI),
+			UpstreamAnthropic: strings.TrimSpace(p.UpstreamAnthropic),
+			UpstreamGemini:    strings.TrimSpace(p.UpstreamGemini),
+			APIKeyMasked:      maskKey(p.APIKey),
+			HasAPIKey:         p.APIKey != "",
+			TokenEncoding:     normalizeTokenEncoding(p.TokenEncoding),
+			ValidationMode:    normalizeValidationMode(p.ValidationMode),
+			DisableThinking:   p.DisableThinking,
+			ReasoningEffort:   normalizeReasoningEffort(p.ReasoningEffort),
+			AuditProfile:      strings.TrimSpace(p.AuditProfile),
+			ReaderProfile:     strings.TrimSpace(p.ReaderProfile),
 		})
 	}
 	if jsonOut {
@@ -749,6 +793,15 @@ func runCLIListProfiles(jsonOut bool, stdout io.Writer) int {
 		fmt.Fprintf(stdout, "%s %-16s | model=%s | encoding=%s | disable_thinking=%t | key=%s\n",
 			marker, it.Name, it.Model, it.TokenEncoding, it.DisableThinking, keyLabel)
 		fmt.Fprintf(stdout, "    compiler=%s | upstream=%s", it.BaseURL, upstreamLabel)
+		if it.UpstreamOpenAI != "" {
+			fmt.Fprintf(stdout, " | openai=%s", it.UpstreamOpenAI)
+		}
+		if it.UpstreamAnthropic != "" {
+			fmt.Fprintf(stdout, " | anthropic=%s", it.UpstreamAnthropic)
+		}
+		if it.UpstreamGemini != "" {
+			fmt.Fprintf(stdout, " | gemini=%s", it.UpstreamGemini)
+		}
 		if it.ReasoningEffort != "" {
 			fmt.Fprintf(stdout, " | reasoning_effort=%s", it.ReasoningEffort)
 		}
@@ -807,12 +860,15 @@ func runCLIProxyStatus(serveAddr string, jsonOut bool, stdout, stderr io.Writer)
 		Status  string `json:"status"`
 		Version string `json:"version"`
 		Profile struct {
-			Name            string `json:"name"`
-			Model           string `json:"model"`
-			DisableThinking bool   `json:"disable_thinking"`
-			ReasoningEffort string `json:"reasoning_effort"`
-			TokenEncoding   string `json:"token_encoding"`
-			UpstreamURL     string `json:"upstream_url"`
+			Name              string `json:"name"`
+			Model             string `json:"model"`
+			DisableThinking   bool   `json:"disable_thinking"`
+			ReasoningEffort   string `json:"reasoning_effort"`
+			TokenEncoding     string `json:"token_encoding"`
+			UpstreamURL       string `json:"upstream_url"`
+			UpstreamOpenAI    string `json:"upstream_openai"`
+			UpstreamAnthropic string `json:"upstream_anthropic"`
+			UpstreamGemini    string `json:"upstream_gemini"`
 		} `json:"profile"`
 		Circuit struct {
 			State        string `json:"state"`
@@ -837,6 +893,16 @@ func runCLIProxyStatus(serveAddr string, jsonOut bool, stdout, stderr io.Writer)
 			CompressDeveloper bool   `json:"compress_developer"`
 			ValidationTTL     string `json:"validation_cache_ttl"`
 		} `json:"proxy_speed"`
+		ROI struct {
+			AdoptedSavedTokens          uint64 `json:"adopted_saved_tokens"`
+			CompilerCalls               uint64 `json:"compiler_calls"`
+			CompilerTotalTokens         uint64 `json:"compiler_total_tokens"`
+			NetSavedTokens              int64  `json:"net_saved_tokens"`
+			UpstreamPromptTokens        uint64 `json:"upstream_prompt_tokens"`
+			UpstreamCachedTokens        uint64 `json:"upstream_cached_tokens"`
+			UpstreamCacheCreationTokens uint64 `json:"upstream_cache_creation_tokens"`
+			BreakEvenReached            bool   `json:"break_even_reached"`
+		} `json:"roi"`
 		Metrics map[string]uint64 `json:"metrics"`
 	}
 	if err := json.Unmarshal(bodyBytes, &status); err != nil {
@@ -865,6 +931,12 @@ func runCLIProxyStatus(serveAddr string, jsonOut bool, stdout, stderr io.Writer)
 		fmt.Fprintf(stdout, "  生效方案: %s | model=%s | disable_thinking=%t | encoding=%s\n",
 			firstNonEmpty(status.Profile.Name, "default"), status.Profile.Model, status.Profile.DisableThinking, status.Profile.TokenEncoding)
 		fmt.Fprintf(stdout, "  代理上游: %s\n", upstreamDisplay)
+		if status.Profile.UpstreamOpenAI != "" || status.Profile.UpstreamAnthropic != "" || status.Profile.UpstreamGemini != "" {
+			fmt.Fprintf(stdout, "  协议路由: openai=%s | anthropic=%s | gemini=%s\n",
+				firstNonEmpty(status.Profile.UpstreamOpenAI, "(默认)"),
+				firstNonEmpty(status.Profile.UpstreamAnthropic, "(默认)"),
+				firstNonEmpty(status.Profile.UpstreamGemini, "(默认)"))
+		}
 	}
 	fmt.Fprintf(stdout, "  熔断/并发: %s (%d/%d) | 并发 %d/%d | 缓存 %d 条 (%d B)\n",
 		status.Circuit.State, status.Circuit.Failures, status.Circuit.Threshold,
@@ -873,11 +945,16 @@ func runCLIProxyStatus(serveAddr string, jsonOut bool, stdout, stderr io.Writer)
 	fmt.Fprintf(stdout, "  编译延迟: P50=%dms | P95=%dms | Max=%dms | <=2s达标=%.1f%% (%d/%d)\n",
 		status.Metrics["compile_ms_p50"], status.Metrics["compile_ms_p95"], status.Metrics["compile_ms_max"],
 		slaPct, under2s, samples)
-	fmt.Fprintf(stdout, "  代理吞吐: 请求=%d | 采用=%d (实省 %d/%d tok, -%.1f%%) | Dry-Run命中=%d (预省 %d) | 缓存命中=%d | 上游错误=%d\n",
+	fmt.Fprintf(stdout, "  代理吞吐: 请求=%d | 采用=%d (实省 %d/%d tok, -%.1f%%) | Dry-Run命中=%d (预省 %d) | 缓存命中=%d (块命中=%d) | 前缀保护=%d | 上游错误=%d\n",
 		status.Metrics["requests_total"], status.Metrics["adopted_total"],
 		savedTok, origTok, savedPct,
 		status.Metrics["dry_run_would_adopt_total"], status.Metrics["dry_run_potential_saved_tokens_total"],
-		status.Metrics["cache_hit_total"], status.Metrics["upstream_error_total"])
+		status.Metrics["cache_hit_total"], status.Metrics["chunk_cache_hit_total"],
+		status.Metrics["cache_prefix_protected_total"], status.Metrics["upstream_error_total"])
+	fmt.Fprintf(stdout, "  ROI 账本: 编译消耗=%d tok (%d 次) | 净节省=%+d tok (已回本=%t) | 上游输入=%d tok (缓存读=%d, 缓存写=%d)\n",
+		status.ROI.CompilerTotalTokens, status.ROI.CompilerCalls,
+		status.ROI.NetSavedTokens, status.ROI.BreakEvenReached,
+		status.ROI.UpstreamPromptTokens, status.ROI.UpstreamCachedTokens, status.ROI.UpstreamCacheCreationTokens)
 	fmt.Fprintf(stdout, "  当前策略: dry_run=%t | budget=%s | async_warmup=%t | local_fast=%t | skip_cache_control=%t | compress_dev=%t\n",
 		status.ProxySpeed.DryRun, status.ProxySpeed.CompileBudget,
 		status.ProxySpeed.AsyncWarmup, status.ProxySpeed.LocalFastPath,

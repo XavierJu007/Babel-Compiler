@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -24,6 +26,8 @@ func unsetProxySpeedEnv(t *testing.T) {
 		"BABEL_PROXY_MIN_RUNES",
 		"BABEL_PROXY_SKIP_NON_PROSE",
 		"BABEL_PROXY_LOCAL_FAST",
+		"BABEL_PROXY_SKIP_CACHE_CONTROL",
+		"BABEL_PROXY_VALIDATION_CACHE_PERSIST",
 	} {
 		old, existed := os.LookupEnv(name)
 		if err := os.Unsetenv(name); err != nil {
@@ -49,6 +53,7 @@ func resetProxySpeedVars(t *testing.T) {
 	proxyCompileBudget = 0
 	proxyAsyncWarmup = false
 	proxySkipCacheControl = false
+	proxyValidationCachePersist = false
 	proxyCompressDeveloper = false
 	proxyWarmupUserMinHits = 1
 	proxyMinRunes = 35
@@ -66,6 +71,7 @@ func resetProxySpeedVars(t *testing.T) {
 		proxyCompileBudget = 0
 		proxyAsyncWarmup = false
 		proxySkipCacheControl = false
+		proxyValidationCachePersist = false
 		proxyCompressDeveloper = false
 		proxyWarmupUserMinHits = 1
 		proxyMinRunes = 35
@@ -85,9 +91,10 @@ func TestProxySpeedProductionDefaultsAndExplicitOverrides(t *testing.T) {
 	unsetProxySpeedEnv(t)
 	configureProxySpeedDefaults()
 	if proxyValidationCacheTTL != 10*time.Minute || proxyNegativeCacheTTL != 10*time.Minute ||
-		!proxyAsyncWarmup || proxyMinRunes != 150 || !proxySkipNonProse || !proxyLocalFastPath {
-		t.Fatalf("production defaults not applied: ttl=%v/%v warmup=%t minRunes=%d skipNonProse=%t localFast=%t",
-			proxyValidationCacheTTL, proxyNegativeCacheTTL, proxyAsyncWarmup, proxyMinRunes, proxySkipNonProse, proxyLocalFastPath)
+		!proxyAsyncWarmup || proxyMinRunes != 150 || !proxySkipNonProse || !proxyLocalFastPath ||
+		!proxySkipCacheControl || !proxyValidationCachePersist {
+		t.Fatalf("production defaults not applied: ttl=%v/%v warmup=%t minRunes=%d skipNonProse=%t localFast=%t skipCacheCtrl=%t valPersist=%t",
+			proxyValidationCacheTTL, proxyNegativeCacheTTL, proxyAsyncWarmup, proxyMinRunes, proxySkipNonProse, proxyLocalFastPath, proxySkipCacheControl, proxyValidationCachePersist)
 	}
 
 	t.Setenv("BABEL_PROXY_VALIDATION_CACHE_TTL", "0")
@@ -96,11 +103,14 @@ func TestProxySpeedProductionDefaultsAndExplicitOverrides(t *testing.T) {
 	t.Setenv("BABEL_PROXY_MIN_RUNES", "35")
 	t.Setenv("BABEL_PROXY_SKIP_NON_PROSE", "false")
 	t.Setenv("BABEL_PROXY_LOCAL_FAST", "false")
+	t.Setenv("BABEL_PROXY_SKIP_CACHE_CONTROL", "false")
+	t.Setenv("BABEL_PROXY_VALIDATION_CACHE_PERSIST", "false")
 	configureProxySpeedDefaults()
 	if proxyValidationCacheTTL != 0 || proxyNegativeCacheTTL != 0 ||
-		proxyAsyncWarmup || proxyMinRunes != 35 || proxySkipNonProse || proxyLocalFastPath {
-		t.Fatalf("explicit overrides ignored: ttl=%v/%v warmup=%t minRunes=%d skipNonProse=%t localFast=%t",
-			proxyValidationCacheTTL, proxyNegativeCacheTTL, proxyAsyncWarmup, proxyMinRunes, proxySkipNonProse, proxyLocalFastPath)
+		proxyAsyncWarmup || proxyMinRunes != 35 || proxySkipNonProse || proxyLocalFastPath ||
+		proxySkipCacheControl || proxyValidationCachePersist {
+		t.Fatalf("explicit overrides ignored: ttl=%v/%v warmup=%t minRunes=%d skipNonProse=%t localFast=%t skipCacheCtrl=%t valPersist=%t",
+			proxyValidationCacheTTL, proxyNegativeCacheTTL, proxyAsyncWarmup, proxyMinRunes, proxySkipNonProse, proxyLocalFastPath, proxySkipCacheControl, proxyValidationCachePersist)
 	}
 
 	t.Setenv("BABEL_PROXY_VALIDATION_CACHE_TTL", "90s")
@@ -388,5 +398,179 @@ func TestNegativeCacheKeySeparatesTokenEncodings(t *testing.T) {
 	exact.TokenEncoding = "cl100k_base"
 	if negativeCacheKey(dialect, estimated, text) == negativeCacheKey(dialect, exact, text) {
 		t.Fatal("negative cache key ignored token encoding")
+	}
+}
+
+func TestOpenAIPromptCacheKeyPrefixProtection(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	proxySkipCacheControl = true
+
+	const sysPrefix = "Static OpenAI system instructions shared across many agent turns under prompt_cache_key; must remain byte-identical."
+	const toolDesc = "Static tool description shared under OpenAI prompt caching prefix; must stay untouched."
+	const userTurn = "Verbose trailing user instruction asking the assistant to inspect the current repository status and summarize pending changes clearly."
+	const userShort = "Inspect repo status; summarize pending changes."
+
+	compiler := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if len(body.Messages) > 0 && body.Messages[0].Content == verifyGatePrompt {
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+			return
+		}
+		orig := decodeCompilerInput(t, body.Messages[1].Content).Original
+		if orig == userTurn {
+			writeModelContent(w, userShort)
+			return
+		}
+		t.Errorf("compiler unexpectedly touched protected prompt_cache_key prefix block: %q", orig)
+		writeModelContent(w, orig)
+	}))
+	defer compiler.Close()
+
+	var forwarded []map[string]any
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		doc, err := decodeProxyPayload(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		forwarded = append(forwarded, doc)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"resp","usage":{"prompt_tokens":100,"input_tokens":100}}`)
+	}))
+	defer upstream.Close()
+
+	if err := writeConfigFile(Config{ActiveProfile: "fx", Profiles: map[string]Profile{
+		"fx": {Name: "fx", APIKey: "k", BaseURL: compiler.URL, UpstreamURL: upstream.URL, Model: "m"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	beforeProtected := proxyMetrics.cachePrefixProtectedTotal.Load()
+
+	// 1) Chat Completions with prompt_cache_key
+	chatPayload, _ := json.Marshal(map[string]any{
+		"model":            "gpt-4o",
+		"prompt_cache_key": "agent-session-42",
+		"messages": []any{
+			map[string]any{"role": "system", "content": sysPrefix},
+			map[string]any{"role": "user", "content": userTurn},
+		},
+		"tools": []any{
+			map[string]any{"type": "function", "function": map[string]any{"name": "stat", "description": toolDesc}},
+		},
+	})
+	chatReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(chatPayload))
+	chatReq.Header.Set("Content-Type", "application/json")
+	chatReq.Header.Set("Authorization", "Bearer up-k")
+	chatRec := httptest.NewRecorder()
+	newServerMux().ServeHTTP(chatRec, chatReq)
+	if chatRec.Code != http.StatusOK {
+		t.Fatalf("chat status=%d body=%s", chatRec.Code, chatRec.Body.String())
+	}
+
+	// 2) Responses API with prompt_cache_key
+	respPayload, _ := json.Marshal(map[string]any{
+		"model":            "gpt-5",
+		"prompt_cache_key": "agent-session-42",
+		"instructions":     sysPrefix,
+		"input": []any{
+			map[string]any{"type": "message", "role": "user", "content": userTurn},
+		},
+		"tools": []any{
+			map[string]any{"type": "function", "name": "stat", "description": toolDesc},
+		},
+	})
+	respReq := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(respPayload))
+	respReq.Header.Set("Content-Type", "application/json")
+	respReq.Header.Set("Authorization", "Bearer up-k")
+	respRec := httptest.NewRecorder()
+	newServerMux().ServeHTTP(respRec, respReq)
+	if respRec.Code != http.StatusOK {
+		t.Fatalf("responses status=%d body=%s", respRec.Code, respRec.Body.String())
+	}
+
+	if len(forwarded) != 2 {
+		t.Fatalf("expected 2 forwarded requests, got %d", len(forwarded))
+	}
+	chatMsgs := forwarded[0]["messages"].([]any)
+	if chatMsgs[0].(map[string]any)["content"] != sysPrefix || chatMsgs[1].(map[string]any)["content"] != userShort {
+		t.Fatalf("chat prefix/user mismatch: %+v", chatMsgs)
+	}
+	chatTool := forwarded[0]["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)["description"]
+	if chatTool != toolDesc {
+		t.Fatalf("chat tool description mutated under prompt_cache_key: %q", chatTool)
+	}
+	if forwarded[1]["instructions"] != sysPrefix {
+		t.Fatalf("responses instructions mutated under prompt_cache_key: %v", forwarded[1]["instructions"])
+	}
+	respTool := forwarded[1]["tools"].([]any)[0].(map[string]any)["description"]
+	if respTool != toolDesc {
+		t.Fatalf("responses tool description mutated under prompt_cache_key: %q", respTool)
+	}
+	if got := proxyMetrics.cachePrefixProtectedTotal.Load() - beforeProtected; got != 2 {
+		t.Fatalf("cache_prefix_protected_total delta=%d; want 2", got)
+	}
+}
+
+func TestValidationCachePersistsAcrossReloadAndInvalidatesOnPromptChange(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	proxyValidationCacheTTL = 10 * time.Minute
+	proxyValidationCachePersist = true
+
+	p := Profile{Name: "p", APIKey: "k", BaseURL: "https://comp.example/v1/chat/completions", Model: "m", ValidationMode: "compare"}
+	req := CompileReq{Text: "All production refunds require dual approval when amount >= 500."}
+	validKey := makeValidationCacheKey(req, "compare", p, p, "∀refund>=500⇒dual_approval")
+	validationCache.Put(validKey, newValidation("passed", "compare"), 10*time.Minute)
+	saveValidationCache()
+
+	// Append one expired entry and one stale-PromptHash entry on disk, then reload.
+	raw, err := os.ReadFile(validationCacheFilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc persistedValidationCacheFile
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Entries) != 1 {
+		t.Fatalf("expected 1 persisted entry, got %d", len(doc.Entries))
+	}
+	staleKey := validKey
+	staleKey.PromptHash = "outdated-prompt-digest"
+	staleKey.CandidateSHA256 = sha256Hex("stale-candidate")
+	expiredKey := validKey
+	expiredKey.CandidateSHA256 = sha256Hex("expired-candidate")
+	doc.Entries = append(doc.Entries,
+		persistedValidationEntry{Key: staleKey, Result: newValidation("passed", "compare"), ExpiresAt: time.Now().Add(5 * time.Minute).Unix()},
+		persistedValidationEntry{Key: expiredKey, Result: newValidation("passed", "compare"), ExpiresAt: time.Now().Add(-1 * time.Minute).Unix()},
+	)
+	updatedBytes, _ := json.Marshal(doc)
+	if err := os.WriteFile(validationCacheFilePath(), updatedBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	validationCache.Reset()
+	initValidationCacheFromDisk()
+
+	if res, ok := validationCache.Get(validKey); !ok || res.Status != "passed" {
+		t.Fatalf("expected persisted valid validation entry to survive reload, ok=%t res=%+v", ok, res)
+	}
+	if _, ok := validationCache.Get(staleKey); ok {
+		t.Fatal("stale PromptHash validation entry was wrongly reloaded")
+	}
+	if _, ok := validationCache.Get(expiredKey); ok {
+		t.Fatal("expired validation entry was wrongly reloaded")
+	}
+
+	clearAllRuntimeCaches()
+	validationCache.Reset()
+	initValidationCacheFromDisk()
+	if _, ok := validationCache.Get(validKey); ok {
+		t.Fatal("clearAllRuntimeCaches failed to clear persisted validation cache")
 	}
 }

@@ -94,18 +94,21 @@ func newServerMux() *http.ServeMux {
 			safeProfiles := make(map[string]map[string]any)
 			for name, prof := range cfg.Profiles {
 				safeProfiles[name] = map[string]any{
-					"name":             name,
-					"api_key_masked":   maskKey(prof.APIKey),
-					"has_api_key":      prof.APIKey != "",
-					"base_url":         prof.BaseURL,
-					"model":            prof.Model,
-					"upstream_url":     prof.UpstreamURL,
-					"token_encoding":   normalizeTokenEncoding(prof.TokenEncoding),
-					"validation_mode":  normalizeValidationMode(prof.ValidationMode),
-					"reader_profile":   prof.ReaderProfile,
-					"audit_profile":    prof.AuditProfile,
-					"disable_thinking": prof.DisableThinking,
-					"reasoning_effort": prof.ReasoningEffort,
+					"name":               name,
+					"api_key_masked":     maskKey(prof.APIKey),
+					"has_api_key":        prof.APIKey != "",
+					"base_url":           prof.BaseURL,
+					"model":              prof.Model,
+					"upstream_url":       prof.UpstreamURL,
+					"upstream_openai":    prof.UpstreamOpenAI,
+					"upstream_anthropic": prof.UpstreamAnthropic,
+					"upstream_gemini":    prof.UpstreamGemini,
+					"token_encoding":     normalizeTokenEncoding(prof.TokenEncoding),
+					"validation_mode":    normalizeValidationMode(prof.ValidationMode),
+					"reader_profile":     prof.ReaderProfile,
+					"audit_profile":      prof.AuditProfile,
+					"disable_thinking":   prof.DisableThinking,
+					"reasoning_effort":   prof.ReasoningEffort,
 				}
 			}
 			cacheMutex.RLock()
@@ -128,18 +131,21 @@ func newServerMux() *http.ServeMux {
 
 		if r.Method == "POST" {
 			var req struct {
-				Action          string  `json:"action"`
-				ProfileName     string  `json:"profile_name"`
-				APIKey          string  `json:"api_key"`
-				BaseURL         string  `json:"base_url"`
-				Model           string  `json:"model"`
-				UpstreamURL     *string `json:"upstream_url"`
-				TokenEncoding   *string `json:"token_encoding"`
-				ValidationMode  *string `json:"validation_mode"`
-				ReaderProfile   *string `json:"reader_profile"`
-				AuditProfile    *string `json:"audit_profile"`
-				DisableThinking *bool   `json:"disable_thinking"`
-				ReasoningEffort *string `json:"reasoning_effort"`
+				Action            string  `json:"action"`
+				ProfileName       string  `json:"profile_name"`
+				APIKey            string  `json:"api_key"`
+				BaseURL           string  `json:"base_url"`
+				Model             string  `json:"model"`
+				UpstreamURL       *string `json:"upstream_url"`
+				UpstreamOpenAI    *string `json:"upstream_openai"`
+				UpstreamAnthropic *string `json:"upstream_anthropic"`
+				UpstreamGemini    *string `json:"upstream_gemini"`
+				TokenEncoding     *string `json:"token_encoding"`
+				ValidationMode    *string `json:"validation_mode"`
+				ReaderProfile     *string `json:"reader_profile"`
+				AuditProfile      *string `json:"audit_profile"`
+				DisableThinking   *bool   `json:"disable_thinking"`
+				ReasoningEffort   *string `json:"reasoning_effort"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				w.WriteHeader(400)
@@ -233,6 +239,15 @@ func newServerMux() *http.ServeMux {
 				if req.UpstreamURL != nil {
 					existing.UpstreamURL = *req.UpstreamURL
 				}
+				if req.UpstreamOpenAI != nil {
+					existing.UpstreamOpenAI = strings.TrimSpace(*req.UpstreamOpenAI)
+				}
+				if req.UpstreamAnthropic != nil {
+					existing.UpstreamAnthropic = strings.TrimSpace(*req.UpstreamAnthropic)
+				}
+				if req.UpstreamGemini != nil {
+					existing.UpstreamGemini = strings.TrimSpace(*req.UpstreamGemini)
+				}
 				if req.TokenEncoding != nil {
 					existing.TokenEncoding = normalizeTokenEncoding(*req.TokenEncoding)
 				}
@@ -266,6 +281,16 @@ func newServerMux() *http.ServeMux {
 				if optionErr == nil && existing.AuditProfile != "" {
 					if _, exists := cfg.Profiles[existing.AuditProfile]; !exists {
 						optionErr = fmt.Errorf("校验配置方案不存在: %s", existing.AuditProfile)
+					}
+				}
+				if optionErr == nil {
+					for _, rawUp := range []string{existing.UpstreamOpenAI, existing.UpstreamAnthropic, existing.UpstreamGemini} {
+						if rawUp != "" {
+							if err := validateOutboundURL(rawUp); err != nil {
+								optionErr = fmt.Errorf("协议上游地址无效: %v", err)
+								break
+							}
+						}
 					}
 				}
 				if optionErr != nil {
@@ -459,6 +484,7 @@ func newServerMux() *http.ServeMux {
 			"concurrency":    proxyCompileSem.Status(),
 			"proxy_speed":    proxySpeedSummary(),
 			"metrics":        proxyMetricsSnapshot(),
+			"roi":            proxyROISummary(),
 			"logs":           list,
 		})
 	})
@@ -486,13 +512,17 @@ func newServerMux() *http.ServeMux {
 			"concurrency": proxyCompileSem.Status(),
 			"proxy_speed": proxySpeedSummary(),
 			"metrics":     proxyMetricsSnapshot(),
+			"roi":         proxyROISummary(),
 			"profile": map[string]any{
-				"name":             effProfile.Name,
-				"model":            effProfile.Model,
-				"disable_thinking": effProfile.DisableThinking,
-				"reasoning_effort": effProfile.ReasoningEffort,
-				"token_encoding":   normalizeTokenEncoding(effProfile.TokenEncoding),
-				"upstream_url":     effUpstream,
+				"name":               effProfile.Name,
+				"model":              effProfile.Model,
+				"disable_thinking":   effProfile.DisableThinking,
+				"reasoning_effort":   effProfile.ReasoningEffort,
+				"token_encoding":     normalizeTokenEncoding(effProfile.TokenEncoding),
+				"upstream_url":       effUpstream,
+				"upstream_openai":    effProfile.UpstreamOpenAI,
+				"upstream_anthropic": effProfile.UpstreamAnthropic,
+				"upstream_gemini":    effProfile.UpstreamGemini,
 			},
 			"cache": map[string]any{
 				"entries": cacheCount,
@@ -506,6 +536,7 @@ func newServerMux() *http.ServeMux {
 	mux.HandleFunc("/v1/responses", openAIResponsesProxyHandler)
 	mux.HandleFunc("/v1/messages", anthropicProxyHandler)
 	mux.HandleFunc("/v1/", v1PassthroughProxyHandler)
+	mux.HandleFunc("/v1beta/", geminiRouteHandler)
 
 	return mux
 }
@@ -516,6 +547,9 @@ type serverStartOpts struct {
 	Quiet             bool
 	DefaultProfile    string
 	UpstreamURL       *string
+	UpstreamOpenAI    *string
+	UpstreamAnthropic *string
+	UpstreamGemini    *string
 	DisableThinking   *bool
 	ReasoningEffort   *string
 	DryRun            *bool
@@ -543,9 +577,11 @@ func startServerWithOptions(opts serverStartOpts) error {
 			return fmt.Errorf("配置方案不存在: %s", profName)
 		}
 	}
-	if opts.UpstreamURL != nil && strings.TrimSpace(*opts.UpstreamURL) != "" {
-		if err := validateOutboundURL(strings.TrimSpace(*opts.UpstreamURL)); err != nil {
-			return fmt.Errorf("上游地址无效: %v", err)
+	for _, rawUp := range []*string{opts.UpstreamURL, opts.UpstreamOpenAI, opts.UpstreamAnthropic, opts.UpstreamGemini} {
+		if rawUp != nil && strings.TrimSpace(*rawUp) != "" {
+			if err := validateOutboundURL(strings.TrimSpace(*rawUp)); err != nil {
+				return fmt.Errorf("上游地址无效: %v", err)
+			}
 		}
 	}
 	if opts.ReasoningEffort != nil {
@@ -571,6 +607,9 @@ func startServerWithOptions(opts serverStartOpts) error {
 
 	// 服务端模式才启用代理提速默认值；显式环境变量与 CLI 会话标志按顺序覆盖这里的默认。
 	configureProxySpeedDefaults()
+	if proxyValidationCachePersist {
+		initValidationCacheFromDisk()
+	}
 	if opts.DryRun != nil || opts.CompileBudget != nil || opts.AsyncWarmup != nil ||
 		opts.LocalFastPath != nil || opts.SkipCacheControl != nil || opts.CompressDeveloper != nil {
 		if err := updateProxyPolicy(proxyPolicyPatch{
@@ -586,7 +625,7 @@ func startServerWithOptions(opts serverStartOpts) error {
 		}
 	}
 
-	setServerRuntimeOverrides(opts.DefaultProfile, opts.UpstreamURL, opts.DisableThinking, opts.ReasoningEffort)
+	setServerRuntimeOverridesWithUpstreams(opts.DefaultProfile, opts.UpstreamURL, opts.UpstreamOpenAI, opts.UpstreamAnthropic, opts.UpstreamGemini, opts.DisableThinking, opts.ReasoningEffort)
 	defer resetServerRuntimeOverrides()
 
 	proxyTerminalLogEnabled.Store(!opts.Quiet)
@@ -615,6 +654,7 @@ func startServerWithOptions(opts serverStartOpts) error {
 		fmt.Printf("    - 健康检查:       %s/healthz\n", webURL)
 		fmt.Printf("    - OpenAI 代理:    %s/v1/chat/completions · %s/v1/responses\n", webURL, webURL)
 		fmt.Printf("    - Anthropic 代理: %s/v1/messages (其余 /v1/* 自动流式透传)\n", webURL)
+		fmt.Printf("    - Gemini 代理:    %s/v1beta/models/<model>:generateContent\n", webURL)
 		fmt.Printf("    - 配置文件:       %s\n", configPath())
 		fmt.Printf("    - 生效模型方案:   %s (model=%s | disable_thinking=%t | encoding=%s)\n",
 			firstNonEmpty(effProfile.Name, "default"), effProfile.Model, effProfile.DisableThinking, normalizeTokenEncoding(effProfile.TokenEncoding))
@@ -623,9 +663,15 @@ func startServerWithOptions(opts serverStartOpts) error {
 		} else {
 			fmt.Printf("    - 代理上游基址:   [!] 未单独配置 upstream_url，将默认转发至编译器 base_url (%s)\n", effProfile.BaseURL)
 		}
+		if effProfile.UpstreamOpenAI != "" || effProfile.UpstreamAnthropic != "" || effProfile.UpstreamGemini != "" {
+			fmt.Printf("    - 协议专属上游:   openai=%s | anthropic=%s | gemini=%s\n",
+				firstNonEmpty(effProfile.UpstreamOpenAI, "(默认)"),
+				firstNonEmpty(effProfile.UpstreamAnthropic, "(默认)"),
+				firstNonEmpty(effProfile.UpstreamGemini, "(默认)"))
+		}
 		fmt.Printf("    - 表达策略:       mixed（高密度巴别语 / 关系·条件·约束）\n")
 		fmt.Printf("    - 领域表达目录:   %s (支持 ./domains 覆盖)\n", globalDomainsDir())
-		fmt.Printf("    - LRU 缓存池:     %s (上限 %d 条 / %d MiB，异步防抖落盘)\n", cacheFilePath(), maxCacheEntries, maxCacheBytesLimit()/(1024*1024))
+		fmt.Printf("    - LRU 缓存池:     %s (上限 %d 条 / %d MiB，异步防抖落盘；校验缓存持久化=%t)\n", cacheFilePath(), maxCacheEntries, maxCacheBytesLimit()/(1024*1024), proxyValidationCachePersist)
 		fmt.Printf("    - 代理并发控制:   全局上限 %d / 单请求块并发 %d / 队列超时 %v\n",
 			proxyCompileSem.Status()["limit"], proxyBlockConcurrency, proxyCompileQueueTimeout)
 		fmt.Printf("    - 代理策略:       Dry-Run %t / 校验缓存 %s / 负缓存 %s / 编译预算 %s / 异步预热 %t (user≥%d次) / 本地快路径 %t / 保护cache_control %t / 最小长度 %d / 跳过非散文 %t\n",
@@ -635,9 +681,11 @@ func startServerWithOptions(opts serverStartOpts) error {
 		if runtime.GOOS == "windows" {
 			fmt.Printf("        $env:OPENAI_BASE_URL=\"%s/v1\"\n", webURL)
 			fmt.Printf("        $env:ANTHROPIC_BASE_URL=\"%s\"\n", webURL)
+			fmt.Printf("        $env:GOOGLE_GEMINI_BASE_URL=\"%s\"\n", webURL)
 		} else {
 			fmt.Printf("        export OPENAI_BASE_URL=\"%s/v1\"\n", webURL)
 			fmt.Printf("        export ANTHROPIC_BASE_URL=\"%s\"\n", webURL)
+			fmt.Printf("        export GOOGLE_GEMINI_BASE_URL=\"%s\"\n", webURL)
 		}
 		fmt.Printf("    - 终端监测命令:   babel -proxy-status -serve %s (加 -q 可静默请求流水线日志)\n", actualAddr)
 	}

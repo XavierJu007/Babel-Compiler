@@ -121,6 +121,16 @@ var secretPatterns = []struct {
 		maybeMatch: func(s string) bool { return strings.Contains(s, "eyJ") && strings.Contains(s, ".") },
 	},
 	{
+		re:         regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{20,}\b`),
+		repl:       `AIza***[REDACTED]`,
+		maybeMatch: func(s string) bool { return strings.Contains(s, "AIza") },
+	},
+	{
+		re:         regexp.MustCompile(`(?i)([?&]key=)[^&\s"']+`),
+		repl:       `${1}***[REDACTED]`,
+		maybeMatch: func(s string) bool { return containsASCIIFold(s, "key=") },
+	},
+	{
 		re:         regexp.MustCompile(`(?i)(\bBearer\s+)[a-zA-Z0-9._\-+/=]{12,}`),
 		repl:       `${1}***[REDACTED]`,
 		maybeMatch: func(s string) bool { return containsASCIIFold(s, "bearer") },
@@ -159,13 +169,13 @@ const (
 )
 
 type proxyLogEvent struct {
-	kind             proxyLogEventKind
-	entry            ProxyLog
-	logIDs           []string
-	estOrigTotal     int
-	estCompTotal     int
-	realPromptTokens int
-	done             chan struct{}
+	kind          proxyLogEventKind
+	entry         ProxyLog
+	logIDs        []string
+	estOrigTotal  int
+	estCompTotal  int
+	upstreamUsage proxyUpstreamUsage
+	done          chan struct{}
 }
 
 var (
@@ -183,7 +193,7 @@ func startAsyncLogRedaction() {
 				case proxyLogEventAppend:
 					insertProxyLog(redactProxyLog(ev.entry))
 				case proxyLogEventUsage:
-					applyUpstreamUsageSync(ev.logIDs, ev.estOrigTotal, ev.estCompTotal, ev.realPromptTokens)
+					applyUpstreamUsageSync(ev.logIDs, ev.estOrigTotal, ev.estCompTotal, ev.upstreamUsage)
 				case proxyLogEventClear:
 					logsMutex.Lock()
 					proxyLogs = nil
@@ -276,35 +286,52 @@ func appendProxyLog(entry ProxyLog) {
 }
 
 func applyUpstreamUsage(logIDs []string, estOrigTotal, estCompTotal, realPromptTokens int) {
-	if realPromptTokens <= 0 || len(logIDs) == 0 {
+	applyUpstreamUsageDetails(logIDs, estOrigTotal, estCompTotal, proxyUpstreamUsage{PromptTokens: realPromptTokens})
+}
+
+func applyUpstreamUsageDetails(logIDs []string, estOrigTotal, estCompTotal int, usage proxyUpstreamUsage) {
+	if usage.PromptTokens <= 0 {
+		return
+	}
+	proxyMetrics.upstreamPromptTokensTotal.Add(uint64(usage.PromptTokens))
+	if usage.CachedTokens > 0 {
+		proxyMetrics.upstreamCachedTokensTotal.Add(uint64(usage.CachedTokens))
+	}
+	if usage.CacheCreationTokens > 0 {
+		proxyMetrics.upstreamCacheCreationTokensTotal.Add(uint64(usage.CacheCreationTokens))
+	}
+	if len(logIDs) == 0 {
 		return
 	}
 	if logRedactAsync.Load() && logRedactQueue != nil {
 		idsCopy := append([]string(nil), logIDs...)
 		select {
 		case logRedactQueue <- proxyLogEvent{
-			kind:             proxyLogEventUsage,
-			logIDs:           idsCopy,
-			estOrigTotal:     estOrigTotal,
-			estCompTotal:     estCompTotal,
-			realPromptTokens: realPromptTokens,
+			kind:          proxyLogEventUsage,
+			logIDs:        idsCopy,
+			estOrigTotal:  estOrigTotal,
+			estCompTotal:  estCompTotal,
+			upstreamUsage: usage,
 		}:
 			return
 		default: // 队列满时退回同步路径，绝不阻塞请求
 		}
 	}
-	applyUpstreamUsageSync(logIDs, estOrigTotal, estCompTotal, realPromptTokens)
+	applyUpstreamUsageSync(logIDs, estOrigTotal, estCompTotal, usage)
 }
 
-func applyUpstreamUsageSync(logIDs []string, estOrigTotal, estCompTotal, realPromptTokens int) {
-	if realPromptTokens <= 0 || len(logIDs) == 0 {
+func applyUpstreamUsageSync(logIDs []string, estOrigTotal, estCompTotal int, usage proxyUpstreamUsage) {
+	if usage.PromptTokens <= 0 || len(logIDs) == 0 {
 		return
 	}
 
 	// The provider reports the whole forwarded request, including tool schemas,
 	// message framing and possibly multimodal input. The original request was not
 	// sent to the provider, so its cost and actual savings are unknown.
-	usageTag := fmt.Sprintf("上游实际输入 %d tok（整次请求）；文本估算 %d→%d tok", realPromptTokens, estOrigTotal, estCompTotal)
+	usageTag := fmt.Sprintf("上游实际输入 %d tok（整次请求）；文本估算 %d→%d tok", usage.PromptTokens, estOrigTotal, estCompTotal)
+	if usage.CachedTokens > 0 {
+		usageTag += fmt.Sprintf(" (缓存命中 %d tok)", usage.CachedTokens)
+	}
 
 	idSet := make(map[string]bool, len(logIDs))
 	for _, id := range logIDs {
@@ -315,7 +342,9 @@ func applyUpstreamUsageSync(logIDs []string, estOrigTotal, estCompTotal, realPro
 	defer logsMutex.Unlock()
 	for i := range proxyLogs {
 		if idSet[proxyLogs[i].ID] {
-			proxyLogs[i].RealPromptTokens = realPromptTokens
+			proxyLogs[i].RealPromptTokens = usage.PromptTokens
+			proxyLogs[i].UpstreamCachedTokens = usage.CachedTokens
+			proxyLogs[i].UpstreamCacheCreationTokens = usage.CacheCreationTokens
 			proxyLogs[i].EstOrigTokens = estOrigTotal
 			proxyLogs[i].RealBillingRatio = usageTag
 		}
@@ -743,6 +772,9 @@ func proxyCachedAdoptionWithOptions(protocol, role, text string, p Profile, dial
 		}
 		cacheMutex.Unlock()
 	}
+	if proxyValidationCachePersist {
+		scheduleDiskCacheSave()
+	}
 	compTok := estimateTokensBPE(entry.Compiled)
 	label := "估算"
 	if before.Kind == "exact" {
@@ -887,7 +919,99 @@ func messageHasCacheControl(msgMap map[string]any) bool {
 	return false
 }
 
-func collectToolsBlocksWithOptions(tools []any, skipCacheControl bool, blocks *[]proxyTextBlock, estOrig, estComp *int) {
+func hasOpenAIPromptCacheKey(payload map[string]any) bool {
+	if payload == nil {
+		return false
+	}
+	for _, field := range []string{"prompt_cache_key", "prompt_cache_retention"} {
+		if s, ok := payload[field].(string); ok && strings.TrimSpace(s) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func estimateSchemaDescriptionTokens(node map[string]any, depth int, estOrig, estComp *int) {
+	if node == nil || depth > maxSchemaTraversalDepth {
+		return
+	}
+	if desc, ok := node["description"].(string); ok {
+		t := estimateTokensBPE(desc)
+		*estOrig += t
+		*estComp += t
+	}
+	if props, ok := node["properties"].(map[string]any); ok {
+		for _, propVal := range props {
+			if propMap, ok := propVal.(map[string]any); ok {
+				estimateSchemaDescriptionTokens(propMap, depth+1, estOrig, estComp)
+			}
+		}
+	}
+	if items, ok := node["items"].(map[string]any); ok {
+		estimateSchemaDescriptionTokens(items, depth+1, estOrig, estComp)
+	}
+	if prefixItems, ok := node["prefixItems"].([]any); ok {
+		for _, item := range prefixItems {
+			if itemMap, ok := item.(map[string]any); ok {
+				estimateSchemaDescriptionTokens(itemMap, depth+1, estOrig, estComp)
+			}
+		}
+	}
+	if addProps, ok := node["additionalProperties"].(map[string]any); ok {
+		estimateSchemaDescriptionTokens(addProps, depth+1, estOrig, estComp)
+	}
+	for _, keyword := range []string{"anyOf", "oneOf", "allOf"} {
+		if variants, ok := node[keyword].([]any); ok {
+			for _, v := range variants {
+				if vMap, ok := v.(map[string]any); ok {
+					estimateSchemaDescriptionTokens(vMap, depth+1, estOrig, estComp)
+				}
+			}
+		}
+	}
+	for _, defsKey := range []string{"$defs", "definitions"} {
+		if defs, ok := node[defsKey].(map[string]any); ok {
+			for _, defVal := range defs {
+				if defMap, ok := defVal.(map[string]any); ok {
+					estimateSchemaDescriptionTokens(defMap, depth+1, estOrig, estComp)
+				}
+			}
+		}
+	}
+}
+
+func estimateToolsDescriptionsTokens(tools []any, estOrig, estComp *int) {
+	for _, item := range tools {
+		toolMap, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if fnMap, ok := toolMap["function"].(map[string]any); ok {
+			if desc, ok := fnMap["description"].(string); ok {
+				t := estimateTokensBPE(desc)
+				*estOrig += t
+				*estComp += t
+			}
+			if params, ok := fnMap["parameters"].(map[string]any); ok {
+				estimateSchemaDescriptionTokens(params, 0, estOrig, estComp)
+			}
+			continue
+		}
+		if desc, ok := toolMap["description"].(string); ok {
+			t := estimateTokensBPE(desc)
+			*estOrig += t
+			*estComp += t
+		}
+		if schema, ok := toolMap["input_schema"].(map[string]any); ok {
+			estimateSchemaDescriptionTokens(schema, 0, estOrig, estComp)
+		}
+		if params, ok := toolMap["parameters"].(map[string]any); ok {
+			estimateSchemaDescriptionTokens(params, 0, estOrig, estComp)
+		}
+	}
+}
+
+func collectToolsBlocksWithOptions(tools []any, skipCacheControl bool, blocks *[]proxyTextBlock, estOrig, estComp *int) bool {
 	lastCachedIdx := -1
 	if skipCacheControl {
 		// In Anthropic prompt caching, placing cache_control on tool[k] caches the
@@ -939,10 +1063,11 @@ func collectToolsBlocksWithOptions(tools []any, skipCacheControl bool, blocks *[
 			collectSchemaBlocks(label, params, blocks, estOrig, estComp)
 		}
 	}
+	return lastCachedIdx >= 0
 }
 
 func collectToolsBlocks(tools []any, blocks *[]proxyTextBlock, estOrig, estComp *int) {
-	collectToolsBlocksWithOptions(tools, false, blocks, estOrig, estComp)
+	_ = collectToolsBlocksWithOptions(tools, false, blocks, estOrig, estComp)
 }
 
 func runProxyBlockTranslations(ctx context.Context, protocol string, blocks []proxyTextBlock, p Profile, dialect Dialect, domains []string, preloadedCfg *Config, dryRun bool) []proxyBlockResult {
@@ -1143,8 +1268,29 @@ type proxyProtocolAdapter struct {
 	resolveTargetURL   func(r *http.Request, p Profile) (string, error)
 	collectBlocks      func(payload map[string]any, opts proxyCollectOptions, blocks *[]proxyTextBlock, estOrig, estComp *int)
 	prepareHeaders     func(dst, src http.Header)
-	extractUsage       func(respBytes []byte) int
+	extractUsage       func(respBytes []byte) proxyUpstreamUsage
 	newSSESampler      func() *sseUsageSampler
+}
+
+func resolveUpstreamBase(r *http.Request, protocol string, p Profile) string {
+	if hdr := strings.TrimSpace(r.Header.Get("X-Upstream-BaseURL")); hdr != "" {
+		return hdr
+	}
+	switch protocol {
+	case "openai":
+		if u := strings.TrimSpace(p.UpstreamOpenAI); u != "" {
+			return u
+		}
+	case "anthropic":
+		if u := strings.TrimSpace(p.UpstreamAnthropic); u != "" {
+			return u
+		}
+	case "gemini":
+		if u := strings.TrimSpace(p.UpstreamGemini); u != "" {
+			return u
+		}
+	}
+	return strings.TrimSpace(p.UpstreamURL)
 }
 
 func resolveRequestCompileBudget(r *http.Request) time.Duration {
@@ -1374,7 +1520,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	resp, err := newProxyForwardHTTPClient().Do(proxyReq)
 	if err != nil {
 		proxyMetrics.upstreamErrorTotal.Add(1)
-		writeProxyError(w, adapter.protocol, http.StatusBadGateway, "api_error", fmt.Sprintf("上游转发失败: %v", err))
+		writeProxyError(w, adapter.protocol, http.StatusBadGateway, "api_error", fmt.Sprintf("上游转发失败: %s", redactURLQuerySecret(err.Error())))
 		emitProxyTerminalLog(adapter.protocol, babelStatus, compileElapsedMS, origTokens, savedTokens, len(blocks), http.StatusBadGateway, time.Since(reqStartedAt).Milliseconds())
 		return
 	}
@@ -1412,8 +1558,8 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			}
 			return
 		}
-		if realTokens := adapter.extractUsage(respBytes); realTokens > 0 {
-			applyUpstreamUsage(logIDs, estOrigTotal, estCompTotal, realTokens)
+		if realUsage := adapter.extractUsage(respBytes); realUsage.PromptTokens > 0 {
+			applyUpstreamUsageDetails(logIDs, estOrigTotal, estCompTotal, realUsage)
 		}
 		return
 	}
@@ -1449,8 +1595,30 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	}
 
 	if sampler != nil {
-		if realTokens := sampler.Tokens(); realTokens > 0 {
-			applyUpstreamUsage(logIDs, estOrigTotal, estCompTotal, realTokens)
+		if realUsage := sampler.Usage(); realUsage.PromptTokens > 0 {
+			applyUpstreamUsageDetails(logIDs, estOrigTotal, estCompTotal, realUsage)
+		}
+	}
+}
+
+func accumulateRawContentTokens(content any, estOrig, estComp *int) {
+	switch c := content.(type) {
+	case string:
+		t := estimateTokensBPE(c)
+		*estOrig += t
+		*estComp += t
+	case []any:
+		for _, part := range c {
+			if partMap, ok := part.(map[string]any); ok {
+				pt, _ := partMap["type"].(string)
+				if pt == "text" || pt == "input_text" {
+					if txt, ok := partMap["text"].(string); ok {
+						t := estimateTokensBPE(txt)
+						*estOrig += t
+						*estComp += t
+					}
+				}
+			}
 		}
 	}
 }
@@ -1462,10 +1630,7 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 		return strings.TrimSpace(r.Header.Get("Authorization")) != "" || strings.TrimSpace(r.Header.Get("api-key")) != ""
 	},
 	resolveTargetURL: func(r *http.Request, p Profile) (string, error) {
-		upstreamBase := strings.TrimSpace(r.Header.Get("X-Upstream-BaseURL"))
-		if upstreamBase == "" {
-			upstreamBase = strings.TrimSpace(p.UpstreamURL)
-		}
+		upstreamBase := resolveUpstreamBase(r, "openai", p)
 		targetURL := compilerRequestURL(p.BaseURL)
 		if upstreamBase != "" {
 			targetURL = buildOpenAICompletionsURL(upstreamBase)
@@ -1481,6 +1646,8 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 		if isJSONResponseFormat(payload) {
 			reqKeywords = append(reqKeywords, "json")
 		}
+		cacheKeyProtected := opts.skipCacheControl && hasOpenAIPromptCacheKey(payload)
+		protected := false
 		if msgs, ok := payload["messages"].([]any); ok {
 			lastCachedMsgIdx := -1
 			if opts.skipCacheControl {
@@ -1488,6 +1655,9 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 					if msgMap, ok := m.(map[string]any); ok && messageHasCacheControl(msgMap) {
 						lastCachedMsgIdx = i
 					}
+				}
+				if lastCachedMsgIdx >= 0 {
+					protected = true
 				}
 			}
 			for i, m := range msgs {
@@ -1507,6 +1677,11 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 					}
 					continue
 				}
+				if cacheKeyProtected && (role == "system" || role == "developer") {
+					protected = true
+					accumulateRawContentTokens(msgMap["content"], estOrig, estComp)
+					continue
+				}
 				switch content := msgMap["content"].(type) {
 				case string:
 					if i <= lastCachedMsgIdx {
@@ -1524,6 +1699,9 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 							if partMap, ok := part.(map[string]any); ok && hasCacheControl(partMap) {
 								lastCachedPartIdx = j
 							}
+						}
+						if lastCachedPartIdx >= 0 {
+							protected = true
 						}
 					}
 					for j, part := range content {
@@ -1546,23 +1724,37 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 			}
 		}
 		if tools, ok := payload["tools"].([]any); ok {
-			collectToolsBlocksWithOptions(tools, opts.skipCacheControl, blocks, estOrig, estComp)
+			if cacheKeyProtected {
+				protected = true
+				estimateToolsDescriptionsTokens(tools, estOrig, estComp)
+			} else if collectToolsBlocksWithOptions(tools, opts.skipCacheControl, blocks, estOrig, estComp) {
+				protected = true
+			}
+		}
+		if protected {
+			proxyMetrics.cachePrefixProtectedTotal.Add(1)
 		}
 	},
 	prepareHeaders: func(dst, src http.Header) {
 		copyProxyRequestHeaders(dst, src)
 		dst.Set("Content-Type", "application/json")
 	},
-	extractUsage: func(respBytes []byte) int {
+	extractUsage: func(respBytes []byte) proxyUpstreamUsage {
 		var nonStreamResp struct {
 			Usage struct {
-				PromptTokens int `json:"prompt_tokens"`
+				PromptTokens        int `json:"prompt_tokens"`
+				PromptTokensDetails struct {
+					CachedTokens int `json:"cached_tokens"`
+				} `json:"prompt_tokens_details"`
 			} `json:"usage"`
 		}
 		if json.Unmarshal(respBytes, &nonStreamResp) == nil && nonStreamResp.Usage.PromptTokens > 0 {
-			return nonStreamResp.Usage.PromptTokens
+			return proxyUpstreamUsage{
+				PromptTokens: nonStreamResp.Usage.PromptTokens,
+				CachedTokens: nonStreamResp.Usage.PromptTokensDetails.CachedTokens,
+			}
 		}
-		return 0
+		return proxyUpstreamUsage{}
 	},
 	newSSESampler: newOpenAISSEUsageSampler,
 }
@@ -1574,12 +1766,9 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 		return strings.TrimSpace(r.Header.Get("x-api-key")) != "" || strings.TrimSpace(r.Header.Get("Authorization")) != ""
 	},
 	resolveTargetURL: func(r *http.Request, p Profile) (string, error) {
-		upstreamBase := strings.TrimSpace(r.Header.Get("X-Upstream-BaseURL"))
+		upstreamBase := resolveUpstreamBase(r, "anthropic", p)
 		if upstreamBase == "" {
-			upstreamBase = strings.TrimSpace(p.UpstreamURL)
-		}
-		if upstreamBase == "" {
-			return "", fmt.Errorf("Anthropic 代理需要 upstream_url 或 X-Upstream-BaseURL；无法从编译请求 URL 推导 Messages 地址")
+			return "", fmt.Errorf("Anthropic 代理需要 upstream_anthropic / upstream_url 或 X-Upstream-BaseURL；无法从编译请求 URL 推导 Messages 地址")
 		}
 		targetURL := mergeRequestQuery(buildAnthropicMessagesURL(upstreamBase), r.URL.RawQuery)
 		if err := validateOutboundURL(targetURL); err != nil {
@@ -1588,6 +1777,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 		return targetURL, nil
 	},
 	collectBlocks: func(payload map[string]any, opts proxyCollectOptions, blocks *[]proxyTextBlock, estOrig, estComp *int) {
+		protected := false
 		switch sysVal := payload["system"].(type) {
 		case string:
 			target := payload
@@ -1599,6 +1789,9 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 					if blockMap, ok := block.(map[string]any); ok && hasCacheControl(blockMap) {
 						lastCachedSysIdx = i
 					}
+				}
+				if lastCachedSysIdx >= 0 {
+					protected = true
 				}
 			}
 			for i, block := range sysVal {
@@ -1626,6 +1819,9 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 					if msgMap, ok := m.(map[string]any); ok && messageHasCacheControl(msgMap) {
 						lastCachedMsgIdx = i
 					}
+				}
+				if lastCachedMsgIdx >= 0 {
+					protected = true
 				}
 			}
 			for i, m := range msgs {
@@ -1660,6 +1856,9 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 								lastCachedPartIdx = j
 							}
 						}
+						if lastCachedPartIdx >= 0 {
+							protected = true
+						}
 					}
 					for j, part := range content {
 						if partMap, ok := part.(map[string]any); ok {
@@ -1682,7 +1881,12 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 		}
 
 		if tools, ok := payload["tools"].([]any); ok {
-			collectToolsBlocksWithOptions(tools, opts.skipCacheControl, blocks, estOrig, estComp)
+			if collectToolsBlocksWithOptions(tools, opts.skipCacheControl, blocks, estOrig, estComp) {
+				protected = true
+			}
+		}
+		if protected {
+			proxyMetrics.cachePrefixProtectedTotal.Add(1)
 		}
 	},
 	prepareHeaders: func(dst, src http.Header) {
@@ -1692,7 +1896,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 			dst.Set("anthropic-version", "2023-06-01")
 		}
 	},
-	extractUsage: func(respBytes []byte) int {
+	extractUsage: func(respBytes []byte) proxyUpstreamUsage {
 		var nonStreamResp struct {
 			Usage struct {
 				InputTokens              int `json:"input_tokens"`
@@ -1701,9 +1905,14 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 			} `json:"usage"`
 		}
 		if json.Unmarshal(respBytes, &nonStreamResp) == nil {
-			return nonStreamResp.Usage.InputTokens + nonStreamResp.Usage.CacheCreationInputTokens + nonStreamResp.Usage.CacheReadInputTokens
+			u := nonStreamResp.Usage
+			return proxyUpstreamUsage{
+				PromptTokens:        u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens,
+				CachedTokens:        u.CacheReadInputTokens,
+				CacheCreationTokens: u.CacheCreationInputTokens,
+			}
 		}
-		return 0
+		return proxyUpstreamUsage{}
 	},
 	newSSESampler: newAnthropicSSEUsageSampler,
 }
@@ -1715,15 +1924,12 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 		return strings.TrimSpace(r.Header.Get("Authorization")) != "" || strings.TrimSpace(r.Header.Get("api-key")) != ""
 	},
 	resolveTargetURL: func(r *http.Request, p Profile) (string, error) {
-		upstreamBase := strings.TrimSpace(r.Header.Get("X-Upstream-BaseURL"))
-		if upstreamBase == "" {
-			upstreamBase = strings.TrimSpace(p.UpstreamURL)
-		}
+		upstreamBase := resolveUpstreamBase(r, "openai", p)
 		if upstreamBase == "" {
 			upstreamBase = inferOpenAIBaseFromCompilerURL(p.BaseURL)
 		}
 		if upstreamBase == "" {
-			return "", fmt.Errorf("OpenAI Responses 代理需要 upstream_url 或 X-Upstream-BaseURL")
+			return "", fmt.Errorf("OpenAI Responses 代理需要 upstream_openai / upstream_url 或 X-Upstream-BaseURL")
 		}
 		targetURL := mergeRequestQuery(buildOpenAIResponsesURL(upstreamBase), r.URL.RawQuery)
 		if err := validateOutboundURL(targetURL); err != nil {
@@ -1736,9 +1942,18 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 		if isResponsesJSONFormat(payload) {
 			reqKeywords = append(reqKeywords, "json")
 		}
+		cacheKeyProtected := opts.skipCacheControl && hasOpenAIPromptCacheKey(payload)
+		protected := false
 		if instr, ok := payload["instructions"].(string); ok {
-			target := payload
-			appendProxyTextBlock(blocks, "system", instr, reqKeywords, func(v string) { target["instructions"] = v }, estOrig, estComp)
+			if cacheKeyProtected {
+				protected = true
+				t := estimateTokensBPE(instr)
+				*estOrig += t
+				*estComp += t
+			} else {
+				target := payload
+				appendProxyTextBlock(blocks, "system", instr, reqKeywords, func(v string) { target["instructions"] = v }, estOrig, estComp)
+			}
 		}
 		switch inputVal := payload["input"].(type) {
 		case string:
@@ -1751,6 +1966,9 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 					if itemMap, ok := item.(map[string]any); ok && messageHasCacheControl(itemMap) {
 						lastCachedInputIdx = i
 					}
+				}
+				if lastCachedInputIdx >= 0 {
+					protected = true
 				}
 			}
 			for i, item := range inputVal {
@@ -1772,6 +1990,11 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 					}
 					continue
 				}
+				if cacheKeyProtected && (role == "system" || role == "developer") {
+					protected = true
+					accumulateRawContentTokens(itemMap["content"], estOrig, estComp)
+					continue
+				}
 				switch content := itemMap["content"].(type) {
 				case string:
 					if i <= lastCachedInputIdx {
@@ -1789,6 +2012,9 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 							if partMap, ok := part.(map[string]any); ok && hasCacheControl(partMap) {
 								lastCachedPartIdx = j
 							}
+						}
+						if lastCachedPartIdx >= 0 {
+							protected = true
 						}
 					}
 					for j, part := range content {
@@ -1814,23 +2040,37 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 			}
 		}
 		if tools, ok := payload["tools"].([]any); ok {
-			collectToolsBlocksWithOptions(tools, opts.skipCacheControl, blocks, estOrig, estComp)
+			if cacheKeyProtected {
+				protected = true
+				estimateToolsDescriptionsTokens(tools, estOrig, estComp)
+			} else if collectToolsBlocksWithOptions(tools, opts.skipCacheControl, blocks, estOrig, estComp) {
+				protected = true
+			}
+		}
+		if protected {
+			proxyMetrics.cachePrefixProtectedTotal.Add(1)
 		}
 	},
 	prepareHeaders: func(dst, src http.Header) {
 		copyProxyRequestHeaders(dst, src)
 		dst.Set("Content-Type", "application/json")
 	},
-	extractUsage: func(respBytes []byte) int {
+	extractUsage: func(respBytes []byte) proxyUpstreamUsage {
 		var nonStreamResp struct {
 			Usage struct {
-				InputTokens int `json:"input_tokens"`
+				InputTokens        int `json:"input_tokens"`
+				InputTokensDetails struct {
+					CachedTokens int `json:"cached_tokens"`
+				} `json:"input_tokens_details"`
 			} `json:"usage"`
 		}
 		if json.Unmarshal(respBytes, &nonStreamResp) == nil && nonStreamResp.Usage.InputTokens > 0 {
-			return nonStreamResp.Usage.InputTokens
+			return proxyUpstreamUsage{
+				PromptTokens: nonStreamResp.Usage.InputTokens,
+				CachedTokens: nonStreamResp.Usage.InputTokensDetails.CachedTokens,
+			}
 		}
-		return 0
+		return proxyUpstreamUsage{}
 	},
 	newSSESampler: newOpenAIResponsesSSEUsageSampler,
 }

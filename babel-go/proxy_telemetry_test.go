@@ -438,3 +438,123 @@ func TestProxySessionOverridesParallelChunkingAndTerminalLog(t *testing.T) {
 		t.Fatalf("unexpected header precedence profile: %+v", resolved)
 	}
 }
+
+func TestProxyROIAccountingAndCachedTokens(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	proxyValidationCacheTTL = 10 * time.Minute
+	proxyAsyncWarmup = false
+
+	longSource := "All deployment changes must pass full staging verification, preserve audit trail records for at least 180 days, and require manager approval before rollout."
+	shortCand := "Deploy⇒pass staging∧audit>=180d∧manager approval."
+
+	compSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		if len(body.Messages) > 0 && body.Messages[0].Content == verifyGatePrompt {
+			_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"content":"{\"pass\":true,\"missing\":[]}"}}],"usage":{"prompt_tokens":15,"completion_tokens":5}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"content":"`+shortCand+`"}}],"usage":{"prompt_tokens":18,"completion_tokens":8}}`)
+	}))
+	defer compSrv.Close()
+
+	var reqCount atomic.Int32
+	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := reqCount.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/v1/messages") {
+			_, _ = io.WriteString(w, `{"id":"msg1","type":"message","usage":{"input_tokens":40,"cache_creation_input_tokens":120,"cache_read_input_tokens":300}}`)
+			return
+		}
+		cached := 0
+		if n >= 2 {
+			cached = 80
+		}
+		_, _ = io.WriteString(w, `{"id":"oa1","choices":[{"message":{"role":"assistant","content":"OK"}}],"usage":{"prompt_tokens":110,"prompt_tokens_details":{"cached_tokens":`+string(rune('0'+cached/10))+`0}}}`)
+	}))
+	defer upSrv.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "roi",
+		Profiles: map[string]Profile{
+			"roi": {
+				Name:              "roi",
+				APIKey:            "k-comp",
+				BaseURL:           compSrv.URL,
+				Model:             "m-comp",
+				UpstreamOpenAI:    upSrv.URL + "/v1",
+				UpstreamAnthropic: upSrv.URL,
+				TokenEncoding:     "o200k_base",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	beforeMetrics := proxyMetricsSnapshot()
+	mux := newServerMux()
+
+	for i := 0; i < 4; i++ {
+		reqBody, _ := json.Marshal(map[string]any{
+			"model":    "gpt-4o",
+			"messages": []map[string]string{{"role": "user", "content": longSource}},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(reqBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer up-k")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("OpenAI request %d failed: %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+
+	anthReqBody, _ := json.Marshal(map[string]any{
+		"model":      "claude-sonnet",
+		"max_tokens": 16,
+		"messages":   []map[string]string{{"role": "user", "content": longSource}},
+	})
+	anthReq := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(anthReqBody))
+	anthReq.Header.Set("Content-Type", "application/json")
+	anthReq.Header.Set("x-api-key", "anth-k")
+	anthRec := httptest.NewRecorder()
+	mux.ServeHTTP(anthRec, anthReq)
+	if anthRec.Code != http.StatusOK {
+		t.Fatalf("Anthropic request failed: %d %s", anthRec.Code, anthRec.Body.String())
+	}
+
+	afterMetrics := proxyMetricsSnapshot()
+	// Compiler called only once for generate (18+8=26) + once for audit (15+5=20) = 2 calls, 46 tokens!
+	if gotCalls := afterMetrics["compiler_calls_total"] - beforeMetrics["compiler_calls_total"]; gotCalls != 2 {
+		t.Fatalf("expected 2 compiler calls across 5 requests, got %d", gotCalls)
+	}
+	if gotCompIn := afterMetrics["compiler_prompt_tokens_total"] - beforeMetrics["compiler_prompt_tokens_total"]; gotCompIn != 33 {
+		t.Fatalf("compiler_prompt_tokens_total delta=%d; want 33", gotCompIn)
+	}
+	if gotCompOut := afterMetrics["compiler_completion_tokens_total"] - beforeMetrics["compiler_completion_tokens_total"]; gotCompOut != 13 {
+		t.Fatalf("compiler_completion_tokens_total delta=%d; want 13", gotCompOut)
+	}
+	if gotCached := afterMetrics["upstream_cached_tokens_total"] - beforeMetrics["upstream_cached_tokens_total"]; gotCached != 3*80+300 {
+		t.Fatalf("upstream_cached_tokens_total delta=%d; want 540", gotCached)
+	}
+	if gotCacheCreate := afterMetrics["upstream_cache_creation_tokens_total"] - beforeMetrics["upstream_cache_creation_tokens_total"]; gotCacheCreate != 120 {
+		t.Fatalf("upstream_cache_creation_tokens_total delta=%d; want 120", gotCacheCreate)
+	}
+
+	// Verify /healthz roi summary and -proxy-status display.
+	liveProxy := httptest.NewServer(mux)
+	defer liveProxy.Close()
+	addr := strings.TrimPrefix(liveProxy.URL, "http://")
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"-proxy-status", "-serve", addr}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("-proxy-status failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "ROI 账本:") || !strings.Contains(stdout.String(), "协议路由:") {
+		t.Fatalf("expected ROI 账本 and 协议路由 in -proxy-status output:\n%s", stdout.String())
+	}
+}

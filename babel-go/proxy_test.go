@@ -28,6 +28,7 @@ func isolateProxyState(t *testing.T) {
 	proxyPolicyMu.Lock()
 	oldDryRun := proxyDryRun
 	oldSkipCache := proxySkipCacheControl
+	oldValPersist := proxyValidationCachePersist
 	oldCompressDev := proxyCompressDeveloper
 	oldBudget := proxyCompileBudget
 	oldWarmup := proxyAsyncWarmup
@@ -45,6 +46,7 @@ func isolateProxyState(t *testing.T) {
 		proxyPolicyMu.Lock()
 		proxyDryRun = oldDryRun
 		proxySkipCacheControl = oldSkipCache
+		proxyValidationCachePersist = oldValPersist
 		proxyCompressDeveloper = oldCompressDev
 		proxyCompileBudget = oldBudget
 		proxyAsyncWarmup = oldWarmup

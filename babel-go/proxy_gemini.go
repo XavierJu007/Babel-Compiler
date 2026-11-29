@@ -1,0 +1,290 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+)
+
+var geminiQuerySecretRE = regexp.MustCompile(`(?i)([?&](?:key|api_key|token)=)[^&\s"']+`)
+
+// redactURLQuerySecret 脱敏错误信息或 URL 字符串中的 Gemini ?key=... 等凭据查询参数。
+func redactURLQuerySecret(raw string) string {
+	return geminiQuerySecretRE.ReplaceAllString(raw, `${1}***[REDACTED]`)
+}
+
+// isGeminiGeneratePath 匹配 /v1beta/models/<model>:generateContent 与 :streamGenerateContent。
+func isGeminiGeneratePath(reqPath string) bool {
+	if !strings.HasPrefix(reqPath, "/v1beta/models/") || strings.Contains(reqPath, "..") {
+		return false
+	}
+	rest := strings.TrimPrefix(reqPath, "/v1beta/models/")
+	colon := strings.IndexByte(rest, ':')
+	if colon <= 0 {
+		return false
+	}
+	model := rest[:colon]
+	if strings.Contains(model, "/") || strings.TrimSpace(model) == "" {
+		return false
+	}
+	action := rest[colon+1:]
+	return action == "generateContent" || action == "streamGenerateContent"
+}
+
+// buildGeminiProxyURL 将 /v1beta/... 请求路径映射到 Gemini 上游基址，避免重复 /v1beta。
+func buildGeminiProxyURL(upstreamBase, reqPath, rawQuery string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(upstreamBase))
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", fmt.Errorf("Gemini 上游地址不是有效的 HTTP(S) URL")
+	}
+	basePath := strings.TrimRight(u.Path, "/")
+	relPath := reqPath
+	if strings.HasSuffix(strings.ToLower(basePath), "/v1beta") &&
+		(strings.HasPrefix(strings.ToLower(relPath), "/v1beta/") || strings.EqualFold(relPath, "/v1beta")) {
+		relPath = relPath[len("/v1beta"):]
+	}
+	if !strings.HasPrefix(relPath, "/") && relPath != "" {
+		relPath = "/" + relPath
+	}
+	u.Path = basePath + relPath
+	u.RawPath = ""
+	return mergeRequestQuery(u.String(), rawQuery), nil
+}
+
+func extractGeminiUsage(data []byte) proxyUpstreamUsage {
+	var resp struct {
+		UsageMetadata struct {
+			PromptTokenCount        int `json:"promptTokenCount"`
+			CachedContentTokenCount int `json:"cachedContentTokenCount"`
+		} `json:"usageMetadata"`
+	}
+	if json.Unmarshal(data, &resp) == nil && resp.UsageMetadata.PromptTokenCount > 0 {
+		return proxyUpstreamUsage{
+			PromptTokens: resp.UsageMetadata.PromptTokenCount,
+			CachedTokens: resp.UsageMetadata.CachedContentTokenCount,
+		}
+	}
+	return proxyUpstreamUsage{}
+}
+
+func newGeminiSSEUsageSampler() *sseUsageSampler {
+	return &sseUsageSampler{
+		parse: func(line []byte) (proxyUpstreamUsage, bool) {
+			if !bytes.Contains(line, []byte("usageMetadata")) {
+				return proxyUpstreamUsage{}, false
+			}
+			payload := parseSSEDataPayload(line)
+			if payload == nil {
+				return proxyUpstreamUsage{}, false
+			}
+			u := extractGeminiUsage(payload)
+			return u, false
+		},
+	}
+}
+
+func geminiHasCallerAuth(r *http.Request) bool {
+	if strings.TrimSpace(r.Header.Get("x-goog-api-key")) != "" || strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+		return true
+	}
+	return strings.TrimSpace(r.URL.Query().Get("key")) != ""
+}
+
+func geminiResolveTargetURL(r *http.Request, p Profile) (string, error) {
+	upstreamBase := resolveUpstreamBase(r, "gemini", p)
+	if upstreamBase == "" {
+		return "", fmt.Errorf("Gemini 代理需要 upstream_gemini / upstream_url 或 X-Upstream-BaseURL")
+	}
+	targetURL, err := buildGeminiProxyURL(upstreamBase, r.URL.Path, r.URL.RawQuery)
+	if err != nil {
+		return "", err
+	}
+	if err := validateOutboundURL(targetURL); err != nil {
+		return "", fmt.Errorf("上游地址无效: %v", err)
+	}
+	return targetURL, nil
+}
+
+func geminiPartIsText(part map[string]any) (string, bool) {
+	if part == nil {
+		return "", false
+	}
+	if thought, ok := part["thought"].(bool); ok && thought {
+		return "", false
+	}
+	for _, nonTextKey := range []string{"inlineData", "fileData", "functionCall", "functionResponse", "executableCode", "codeExecutionResult"} {
+		if _, exists := part[nonTextKey]; exists {
+			return "", false
+		}
+	}
+	txt, ok := part["text"].(string)
+	return txt, ok
+}
+
+func collectGeminiSystemParts(sysObj map[string]any, skipProtect bool, protected *bool, blocks *[]proxyTextBlock, estOrig, estComp *int) {
+	if sysObj == nil {
+		return
+	}
+	parts, ok := sysObj["parts"].([]any)
+	if !ok {
+		return
+	}
+	for _, rawPart := range parts {
+		partMap, ok := rawPart.(map[string]any)
+		if !ok {
+			continue
+		}
+		txt, ok := geminiPartIsText(partMap)
+		if !ok {
+			continue
+		}
+		if skipProtect {
+			*protected = true
+			t := estimateTokensBPE(txt)
+			*estOrig += t
+			*estComp += t
+			continue
+		}
+		target := partMap
+		appendProxyTextBlock(blocks, "system", txt, nil, func(v string) { target["text"] = v }, estOrig, estComp)
+	}
+}
+
+func collectGeminiToolsBlocks(tools []any, skipProtect bool, protected *bool, blocks *[]proxyTextBlock, estOrig, estComp *int) {
+	for _, rawTool := range tools {
+		toolMap, ok := rawTool.(map[string]any)
+		if !ok {
+			continue
+		}
+		decls, ok := toolMap["functionDeclarations"].([]any)
+		if !ok {
+			decls, ok = toolMap["function_declarations"].([]any)
+		}
+		if !ok {
+			continue
+		}
+		for _, rawDecl := range decls {
+			declMap, ok := rawDecl.(map[string]any)
+			if !ok {
+				continue
+			}
+			name, _ := declMap["name"].(string)
+			if name == "" {
+				name = "unknown"
+			}
+			label := "tool:" + name
+			if desc, ok := declMap["description"].(string); ok {
+				if skipProtect {
+					*protected = true
+					t := estimateTokensBPE(desc)
+					*estOrig += t
+					*estComp += t
+				} else {
+					target := declMap
+					appendProxyTextBlock(blocks, label, desc, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+				}
+			}
+			if params, ok := declMap["parameters"].(map[string]any); ok {
+				if skipProtect {
+					*protected = true
+					estimateSchemaDescriptionTokens(params, 0, estOrig, estComp)
+				} else {
+					collectSchemaBlocks(label, params, blocks, estOrig, estComp)
+				}
+			}
+		}
+	}
+}
+
+var geminiProxyAdapter = proxyProtocolAdapter{
+	protocol:           "gemini",
+	missingAuthMessage: "Gemini 代理请求必须携带 x-goog-api-key、Authorization 或 ?key=；不会使用已保存的编译密钥",
+	hasCallerAuth:      geminiHasCallerAuth,
+	resolveTargetURL:   geminiResolveTargetURL,
+	collectBlocks: func(payload map[string]any, opts proxyCollectOptions, blocks *[]proxyTextBlock, estOrig, estComp *int) {
+		cachedContent, _ := payload["cachedContent"].(string)
+		if cachedContent == "" {
+			cachedContent, _ = payload["cached_content"].(string)
+		}
+		cachedProtected := opts.skipCacheControl && strings.TrimSpace(cachedContent) != ""
+		protected := false
+
+		for _, sysKey := range []string{"systemInstruction", "system_instruction"} {
+			if sysObj, ok := payload[sysKey].(map[string]any); ok {
+				collectGeminiSystemParts(sysObj, cachedProtected, &protected, blocks, estOrig, estComp)
+			}
+		}
+
+		if contents, ok := payload["contents"].([]any); ok {
+			for _, rawItem := range contents {
+				itemMap, ok := rawItem.(map[string]any)
+				if !ok {
+					continue
+				}
+				role, _ := itemMap["role"].(string)
+				eligible := role == "" || role == "user"
+				parts, _ := itemMap["parts"].([]any)
+				for _, rawPart := range parts {
+					partMap, ok := rawPart.(map[string]any)
+					if !ok {
+						continue
+					}
+					txt, ok := geminiPartIsText(partMap)
+					if !ok {
+						continue
+					}
+					if !eligible {
+						t := estimateTokensBPE(txt)
+						*estOrig += t
+						*estComp += t
+						continue
+					}
+					target := partMap
+					appendProxyTextBlock(blocks, "user", txt, nil, func(v string) { target["text"] = v }, estOrig, estComp)
+				}
+			}
+		}
+
+		if tools, ok := payload["tools"].([]any); ok {
+			collectGeminiToolsBlocks(tools, cachedProtected, &protected, blocks, estOrig, estComp)
+		}
+		if protected {
+			proxyMetrics.cachePrefixProtectedTotal.Add(1)
+		}
+	},
+	prepareHeaders: func(dst, src http.Header) {
+		copyProxyRequestHeaders(dst, src)
+		dst.Set("Content-Type", "application/json")
+	},
+	extractUsage:  extractGeminiUsage,
+	newSSESampler: newGeminiSSEUsageSampler,
+}
+
+func geminiRouteHandler(w http.ResponseWriter, r *http.Request) {
+	if isGeminiGeneratePath(r.URL.Path) {
+		handleStructuredProxy(w, r, geminiProxyAdapter)
+		return
+	}
+	proxyMetrics.requestsTotal.Add(1)
+	if !geminiHasCallerAuth(r) {
+		writeProxyError(w, "gemini", http.StatusUnauthorized, "authentication_error", geminiProxyAdapter.missingAuthMessage)
+		return
+	}
+	cfg := loadConfig()
+	p, err := resolveProxyProfile(r, cfg)
+	if err != nil {
+		writeProxyError(w, "gemini", http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+	targetURL, err := geminiResolveTargetURL(r, p)
+	if err != nil {
+		writeProxyError(w, "gemini", http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+	proxyMetrics.passthroughTotal.Add(1)
+	streamPassthroughRequestWithStatus(w, r, "gemini", targetURL, "passthrough", nil)
+}

@@ -210,10 +210,13 @@ func resolveAuditProfile(cfg Config, compilerProfile Profile, override string) (
 }
 
 type serverRuntimeOverridesState struct {
-	defaultProfile  string
-	upstreamURL     *string
-	disableThinking *bool
-	reasoningEffort *string
+	defaultProfile    string
+	upstreamURL       *string
+	upstreamOpenAI    *string
+	upstreamAnthropic *string
+	upstreamGemini    *string
+	disableThinking   *bool
+	reasoningEffort   *string
 }
 
 var (
@@ -241,12 +244,19 @@ func cloneOptionalBoolPtr(src *bool) *bool {
 // running -serve / -app with CLI flags (-profile / -upstream-url / -disable-thinking / -reasoning-effort),
 // without mutating babel.config.json on disk.
 func setServerRuntimeOverrides(defaultProfile string, upstreamURL *string, disableThinking *bool, reasoningEffort *string) {
+	setServerRuntimeOverridesWithUpstreams(defaultProfile, upstreamURL, nil, nil, nil, disableThinking, reasoningEffort)
+}
+
+func setServerRuntimeOverridesWithUpstreams(defaultProfile string, upstreamURL, upstreamOpenAI, upstreamAnthropic, upstreamGemini *string, disableThinking *bool, reasoningEffort *string) {
 	serverRuntimeMu.Lock()
 	serverRuntimeOverrides = serverRuntimeOverridesState{
-		defaultProfile:  strings.TrimSpace(defaultProfile),
-		upstreamURL:     cloneOptionalStringPtr(upstreamURL),
-		disableThinking: cloneOptionalBoolPtr(disableThinking),
-		reasoningEffort: cloneOptionalStringPtr(reasoningEffort),
+		defaultProfile:    strings.TrimSpace(defaultProfile),
+		upstreamURL:       cloneOptionalStringPtr(upstreamURL),
+		upstreamOpenAI:    cloneOptionalStringPtr(upstreamOpenAI),
+		upstreamAnthropic: cloneOptionalStringPtr(upstreamAnthropic),
+		upstreamGemini:    cloneOptionalStringPtr(upstreamGemini),
+		disableThinking:   cloneOptionalBoolPtr(disableThinking),
+		reasoningEffort:   cloneOptionalStringPtr(reasoningEffort),
 	}
 	serverRuntimeMu.Unlock()
 }
@@ -261,11 +271,30 @@ func snapshotServerRuntimeOverrides() serverRuntimeOverridesState {
 	serverRuntimeMu.RLock()
 	defer serverRuntimeMu.RUnlock()
 	return serverRuntimeOverridesState{
-		defaultProfile:  serverRuntimeOverrides.defaultProfile,
-		upstreamURL:     cloneOptionalStringPtr(serverRuntimeOverrides.upstreamURL),
-		disableThinking: cloneOptionalBoolPtr(serverRuntimeOverrides.disableThinking),
-		reasoningEffort: cloneOptionalStringPtr(serverRuntimeOverrides.reasoningEffort),
+		defaultProfile:    serverRuntimeOverrides.defaultProfile,
+		upstreamURL:       cloneOptionalStringPtr(serverRuntimeOverrides.upstreamURL),
+		upstreamOpenAI:    cloneOptionalStringPtr(serverRuntimeOverrides.upstreamOpenAI),
+		upstreamAnthropic: cloneOptionalStringPtr(serverRuntimeOverrides.upstreamAnthropic),
+		upstreamGemini:    cloneOptionalStringPtr(serverRuntimeOverrides.upstreamGemini),
+		disableThinking:   cloneOptionalBoolPtr(serverRuntimeOverrides.disableThinking),
+		reasoningEffort:   cloneOptionalStringPtr(serverRuntimeOverrides.reasoningEffort),
 	}
+}
+
+func applyRuntimeUpstreamOverrides(p Profile, ovr serverRuntimeOverridesState) Profile {
+	if ovr.upstreamURL != nil && strings.TrimSpace(*ovr.upstreamURL) != "" {
+		p.UpstreamURL = strings.TrimSpace(*ovr.upstreamURL)
+	}
+	if ovr.upstreamOpenAI != nil && strings.TrimSpace(*ovr.upstreamOpenAI) != "" {
+		p.UpstreamOpenAI = strings.TrimSpace(*ovr.upstreamOpenAI)
+	}
+	if ovr.upstreamAnthropic != nil && strings.TrimSpace(*ovr.upstreamAnthropic) != "" {
+		p.UpstreamAnthropic = strings.TrimSpace(*ovr.upstreamAnthropic)
+	}
+	if ovr.upstreamGemini != nil && strings.TrimSpace(*ovr.upstreamGemini) != "" {
+		p.UpstreamGemini = strings.TrimSpace(*ovr.upstreamGemini)
+	}
+	return p
 }
 
 func resolveEffectiveServerProfile(cfg Config) (Profile, string) {
@@ -277,9 +306,7 @@ func resolveEffectiveServerProfile(cfg Config) (Profile, string) {
 	if ovr.reasoningEffort != nil {
 		p.ReasoningEffort = normalizeReasoningEffort(*ovr.reasoningEffort)
 	}
-	if ovr.upstreamURL != nil && strings.TrimSpace(*ovr.upstreamURL) != "" {
-		p.UpstreamURL = strings.TrimSpace(*ovr.upstreamURL)
-	}
+	p = applyRuntimeUpstreamOverrides(p, ovr)
 	p.TokenEncoding = normalizeTokenEncoding(p.TokenEncoding)
 	p = effectiveCompilerProfile(p)
 	return p, strings.TrimSpace(p.UpstreamURL)
@@ -315,8 +342,6 @@ func resolveProxyProfile(r *http.Request, cfg Config) (Profile, error) {
 	if err != nil {
 		return Profile{}, err
 	}
-	if ovr.upstreamURL != nil && strings.TrimSpace(*ovr.upstreamURL) != "" {
-		p.UpstreamURL = strings.TrimSpace(*ovr.upstreamURL)
-	}
+	p = applyRuntimeUpstreamOverrides(p, ovr)
 	return p, nil
 }

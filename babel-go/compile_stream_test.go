@@ -508,3 +508,77 @@ func TestParallelChunksPreserveIdenticalSystemPromptAndSplitBalancedSections(t *
 		}
 	}
 }
+
+func TestParallelChunkIncrementalCacheReusesUnchangedSections(t *testing.T) {
+	isolateCompilerState(t)
+
+	var llmCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		orig := decodeCompilerInput(t, body.Messages[1].Content).Original
+		llmCalls.Add(1)
+		switch {
+		case strings.Contains(orig, "SEC_ONE_TAG"):
+			writeModelContent(w, "├规则1⇒校验SEC1\n╰审计1⇒留痕1")
+		case strings.Contains(orig, "SEC_TWO_TAG"):
+			writeModelContent(w, "├规则2⇒校验SEC2\n╰审计2⇒留痕2")
+		case strings.Contains(orig, "SEC_THREE_V2"):
+			writeModelContent(w, "├规则3⇒校验SEC3_V2\n╰审计3⇒留痕3V2")
+		default:
+			writeModelContent(w, "├规则3⇒校验SEC3_V1\n╰审计3⇒留痕3V1")
+		}
+	}))
+	defer srv.Close()
+
+	sec1 := "## 一、身份核验 SEC_ONE_TAG\n" + strings.Repeat("请求入口必须校验身份签名、商户权限及并发锁状态。\n", 20)
+	sec2 := "## 二、额度规则 SEC_TWO_TAG\n" + strings.Repeat("单笔金额超过限额时须触发财务复核并保留审计记录。\n", 20)
+	sec3v1 := "## 三、归档策略 SEC_THREE_V1\n" + strings.Repeat("所有归档日志必须保留至少一百八十天以供事后核查。\n", 20)
+	sec3v2 := "## 三、归档策略 SEC_THREE_V2\n" + strings.Repeat("所有归档日志必须保留至少三百六十五天以供合规审计。\n", 20)
+
+	prof := Profile{Name: "test", APIKey: "k", BaseURL: srv.URL, Model: "m"}
+	dialect, err := composeDialect("", nil, sec1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req1 := CompileReq{Text: sec1 + "\n" + sec2 + "\n" + sec3v1, Strategy: "deep", ParallelChunks: true}
+	out1, err := generateBabelCandidateParallelForReq(context.Background(), req1, prof, dialect, req1.Text)
+	if err != nil {
+		t.Fatalf("first parallel compile failed: %v", err)
+	}
+	if llmCalls.Load() != 3 {
+		t.Fatalf("expected 3 initial chunk calls, got %d", llmCalls.Load())
+	}
+	if !strings.Contains(out1, "校验SEC1") || !strings.Contains(out1, "校验SEC3_V1") {
+		t.Fatalf("unexpected first parallel output: %q", out1)
+	}
+
+	// Edit ONLY section 3: sections 1 & 2 must be served from chunk cache (only 1 LLM call).
+	beforeChunkHits := proxyMetrics.chunkCacheHitTotal.Load()
+	req2 := CompileReq{Text: sec1 + "\n" + sec2 + "\n" + sec3v2, Strategy: "deep", ParallelChunks: true}
+	out2, err := generateBabelCandidateParallelForReq(context.Background(), req2, prof, dialect, req2.Text)
+	if err != nil {
+		t.Fatalf("second parallel compile failed: %v", err)
+	}
+	if llmCalls.Load() != 4 {
+		t.Fatalf("expected only 1 incremental chunk LLM call (total 4), got %d", llmCalls.Load())
+	}
+	if gotHits := proxyMetrics.chunkCacheHitTotal.Load() - beforeChunkHits; gotHits != 2 {
+		t.Fatalf("chunk_cache_hit_total delta=%d; want 2", gotHits)
+	}
+	wantOut2 := "├规则1⇒校验SEC1\n╰审计1⇒留痕1\n├规则2⇒校验SEC2\n╰审计2⇒留痕2\n├规则3⇒校验SEC3_V2\n╰审计3⇒留痕3V2"
+	if out2 != wantOut2 {
+		t.Fatalf("ordered stitched chunk output mismatch:\ngot:  %q\nwant: %q", out2, wantOut2)
+	}
+
+	// NoCache must bypass chunk cache and invoke all 3 chunks again.
+	req3 := req2
+	req3.NoCache = true
+	if _, err := generateBabelCandidateParallelForReq(context.Background(), req3, prof, dialect, req3.Text); err != nil {
+		t.Fatalf("no-cache parallel compile failed: %v", err)
+	}
+	if llmCalls.Load() != 7 {
+		t.Fatalf("expected NoCache to execute all 3 chunk calls (total 7), got %d", llmCalls.Load())
+	}
+}

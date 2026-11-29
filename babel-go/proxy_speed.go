@@ -19,11 +19,12 @@ var (
 	proxyDryRun             bool
 	proxyValidationCacheTTL time.Duration
 	proxyNegativeCacheTTL   time.Duration
-	proxyCompileBudget      time.Duration
-	proxyAsyncWarmup        bool
-	proxySkipCacheControl   bool
-	proxyCompressDeveloper  bool
-	proxyMinRunes           = 35
+	proxyCompileBudget          time.Duration
+	proxyAsyncWarmup            bool
+	proxySkipCacheControl       bool
+	proxyCompressDeveloper      bool
+	proxyValidationCachePersist bool
+	proxyMinRunes               = 35
 	proxySkipNonProse       bool
 	proxyLocalFastPath      bool
 	proxyWarmupWorkers      = 2
@@ -120,9 +121,14 @@ func configureProxySpeedDefaults() {
 		proxyCompileBudget = 5 * time.Second
 	}
 	if raw, ok := os.LookupEnv("BABEL_PROXY_SKIP_CACHE_CONTROL"); ok {
-		proxySkipCacheControl = parseProxyBool(raw, false)
+		proxySkipCacheControl = parseProxyBool(raw, true)
 	} else {
-		proxySkipCacheControl = false
+		proxySkipCacheControl = true
+	}
+	if raw, ok := os.LookupEnv("BABEL_PROXY_VALIDATION_CACHE_PERSIST"); ok {
+		proxyValidationCachePersist = parseProxyBool(raw, true)
+	} else {
+		proxyValidationCachePersist = true
 	}
 	if raw, ok := os.LookupEnv("BABEL_PROXY_COMPRESS_DEVELOPER"); ok {
 		proxyCompressDeveloper = parseProxyBool(raw, false)
@@ -259,9 +265,10 @@ func proxySpeedSummary() map[string]any {
 		"validation_cache_ttl": proxyValidationCacheTTL.String(),
 		"negative_cache_ttl":   proxyNegativeCacheTTL.String(),
 		"compile_budget":       proxySpeedDurationLabel(snap.CompileBudget),
-		"async_warmup":         snap.AsyncWarmup,
-		"skip_cache_control":   snap.SkipCacheControl,
-		"compress_developer":   snap.CompressDeveloper,
+		"async_warmup":             snap.AsyncWarmup,
+		"skip_cache_control":       snap.SkipCacheControl,
+		"validation_cache_persist": proxyValidationCachePersist,
+		"compress_developer":       snap.CompressDeveloper,
 		"warmup_user_min_hits": snap.WarmupUserMinHits,
 		"min_runes":            snap.MinRunes,
 		"skip_non_prose":       snap.SkipNonProse,

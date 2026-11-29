@@ -54,6 +54,11 @@ func clearAllRuntimeCaches() int {
 	negativeCache.Reset()
 	resetWarmupAdmissionCache()
 	saveDiskCache()
+	if proxyValidationCachePersist {
+		saveValidationCache()
+	} else if _, err := os.Stat(validationCacheFilePath()); err == nil {
+		saveValidationCache()
+	}
 	return cleared
 }
 
@@ -160,6 +165,9 @@ func saveDiskCache() {
 		return
 	}
 	_ = os.Rename(tmp, path)
+	if proxyValidationCachePersist {
+		saveValidationCache()
+	}
 }
 
 var (
@@ -313,4 +321,44 @@ func makeCacheKey(dialect Dialect, p Profile, text string) string {
 	raw, _ := json.Marshal(identity)
 	h := sha256.Sum256(raw)
 	return hex.EncodeToString(h[:])
+}
+
+const chunkCacheVersion = "chunk-v1"
+
+// makeChunkCacheKey 为并行分块的单个章节生成隔离键，前缀 chunk-v1 防止与全文缓存碰撞。
+func makeChunkCacheKey(dialect Dialect, p Profile, chunkText, chunkRole string, englishOnly bool) string {
+	p = effectiveCompilerProfile(p)
+	promptDigest := composedCompilerPromptSHA256
+	if dialect.Prompt != composedCompilerPrompt {
+		promptDigest = sha256Hex(dialect.Prompt)
+	}
+	guidanceDigest := emptyStringSHA256
+	if dialect.Guidance != "" {
+		guidanceDigest = sha256Hex(dialect.Guidance)
+	}
+	credentialDigest := emptyStringSHA256
+	if p.APIKey != "" {
+		credentialDigest = sha256Hex(p.APIKey)
+	}
+	identity := struct {
+		Version          string
+		Endpoint         string
+		Model            string
+		Dialect          string
+		PromptVersion    string
+		PromptSHA256     string
+		GuidanceSHA256   string
+		CredentialSHA256 string
+		ChunkRole        string
+		EnglishOnly      bool
+		Text             string
+	}{
+		Version: chunkCacheVersion, Endpoint: compilerRequestURL(p.BaseURL), Model: p.Model,
+		Dialect: dialect.Name, PromptVersion: dialect.PromptHash, PromptSHA256: promptDigest,
+		GuidanceSHA256: guidanceDigest, CredentialSHA256: credentialDigest,
+		ChunkRole: chunkRole, EnglishOnly: englishOnly, Text: chunkText,
+	}
+	raw, _ := json.Marshal(identity)
+	h := sha256.Sum256(raw)
+	return "chunk-v1:" + hex.EncodeToString(h[:])
 }

@@ -472,10 +472,23 @@ func callLLMContextLimit(ctx context.Context, p Profile, sysPrompt, userPrompt s
 				Content string `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
+		Usage struct {
+			PromptTokens     int `json:"prompt_tokens"`
+			CompletionTokens int `json:"completion_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(bodyBytes, &result); err != nil || len(result.Choices) == 0 {
 		return "", fmt.Errorf("解析响应失败: %s", string(bodyBytes))
 	}
+	promptTok := result.Usage.PromptTokens
+	if promptTok <= 0 {
+		promptTok = estimateTokensBPE(sysPrompt + "\n" + userPrompt)
+	}
+	compTok := result.Usage.CompletionTokens
+	if compTok <= 0 {
+		compTok = estimateTokensBPE(result.Choices[0].Message.Content)
+	}
+	recordCompilerUsage(promptTok, compTok)
 	if reason := result.Choices[0].FinishReason; reason != "" && reason != "stop" {
 		// Preserve the returned text for inspection, while keeping the error
 		// authoritative. Readers and comparators must never accept partial JSON.
@@ -1287,6 +1300,9 @@ func validateCompileResponse(ctx context.Context, req CompileReq, p, auditor, re
 		// 只缓存通过的结论；error / not_run / failed 一律不缓存。
 		if cacheable && out.Validation.Status == "passed" {
 			validationCache.Put(cacheKey, cloneValidationResult(out.Validation), proxyValidationCacheTTL)
+			if proxyValidationCachePersist {
+				scheduleDiskCacheSave()
+			}
 		}
 	} else if len(req.RequiredKeywords) > 0 {
 		if issues := checkDeterministicInvariants(req.Text, out.Compiled, req.RequiredKeywords); len(issues) > 0 {

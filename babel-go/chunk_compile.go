@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 )
 
@@ -230,19 +231,23 @@ func selectChunksForReq(req CompileReq) []string {
 
 func generateBabelCandidateParallelForReq(ctx context.Context, req CompileReq, p Profile, dialect Dialect, original string) (string, error) {
 	chunks := selectChunksForReq(req)
-	return runParallelChunkGeneration(ctx, p, dialect, original, chunks, true)
+	return runParallelChunkGenerationWithOptions(ctx, p, dialect, original, chunks, true, req.NoCache, chunkStreamHooks{})
 }
 
 func generateBabelCandidateParallelForReqStream(ctx context.Context, req CompileReq, p Profile, dialect Dialect, original string, hooks chunkStreamHooks) (string, error) {
 	chunks := selectChunksForReq(req)
-	return runParallelChunkGenerationWithHooks(ctx, p, dialect, original, chunks, true, hooks)
+	return runParallelChunkGenerationWithOptions(ctx, p, dialect, original, chunks, true, req.NoCache, hooks)
 }
 
 func runParallelChunkGeneration(ctx context.Context, p Profile, dialect Dialect, original string, chunks []string, continuationHint bool) (string, error) {
-	return runParallelChunkGenerationWithHooks(ctx, p, dialect, original, chunks, continuationHint, chunkStreamHooks{})
+	return runParallelChunkGenerationWithOptions(ctx, p, dialect, original, chunks, continuationHint, false, chunkStreamHooks{})
 }
 
 func runParallelChunkGenerationWithHooks(ctx context.Context, p Profile, dialect Dialect, original string, chunks []string, continuationHint bool, hooks chunkStreamHooks) (string, error) {
+	return runParallelChunkGenerationWithOptions(ctx, p, dialect, original, chunks, continuationHint, false, hooks)
+}
+
+func runParallelChunkGenerationWithOptions(ctx context.Context, p Profile, dialect Dialect, original string, chunks []string, continuationHint, noCache bool, hooks chunkStreamHooks) (string, error) {
 	if len(chunks) < 2 {
 		out, err := generateBabelCandidate(ctx, p, dialect, original)
 		if err == nil && hooks.onOrderedChunk != nil {
@@ -281,40 +286,72 @@ func runParallelChunkGenerationWithHooks(ctx context.Context, p Profile, dialect
 					errs[idx] = err
 					return
 				}
+				chunkRole := "continuation"
+				if idx == 0 {
+					chunkRole = "first"
+				}
 				chunkHint := ""
 				if continuationHint {
 					if idx == 0 {
 						if englishOnly {
-							chunkHint = fmt.Sprintf("Part 1/%d of a multi-section doc: compress only this section in terse English; use short reorganized headings (do not copy full source chapter titles).", len(chunks))
+							chunkHint = "Part of a multi-section doc (opening section): compress only this section in terse English; use short reorganized headings (do not copy full source chapter titles)."
 						} else {
-							chunkHint = fmt.Sprintf("长文档第1/%d段:仅压缩本段;每类主题仅用1个2~3字新语义标签建├分支(严禁照抄原文完整章节名),禁止把每个编号条都单独写成├行,按主题合并为1~2个├/└块并用;同行串联,目标降Token>=35%%。", len(chunks))
+							chunkHint = "长文档首段:仅压缩本段;每类主题仅用1个2~3字新语义标签建├分支(严禁照抄原文完整章节名),禁止把每个编号条都单独写成├行,按主题合并为1~2个├/└块并用;同行串联,目标降Token>=35%。"
 						}
 					} else {
 						if englishOnly {
-							chunkHint = fmt.Sprintf("Part %d/%d continuation: compress only this section in terse English (ZERO Chinese); do not repeat the global document header or copy full source chapter titles.", idx+1, len(chunks))
+							chunkHint = "Multi-section doc continuation: compress only this section in terse English (ZERO Chinese); do not repeat the global document header or copy full source chapter titles."
 						} else {
-							chunkHint = fmt.Sprintf("长文档第%d/%d段续写:仅压缩本段并用├或└承接,每类主题仅用1个2~3字新语义标签(严禁照抄原文完整章节名或作首行标题如勿写执行流程:/职责边界:),禁止把每个编号条都单独写成├行,按主题合并为1~2个├/└块并用;同行串联,禁重复总标题,目标降Token>=35%%。", idx+1, len(chunks))
+							chunkHint = "长文档续写段:仅压缩本段并用├或└承接,每类主题仅用1个2~3字新语义标签(严禁照抄原文完整章节名或作首行标题如勿写执行流程:/职责边界:),禁止把每个编号条都单独写成├行,按主题合并为1~2个├/└块并用;同行串联,禁重复总标题,目标降Token>=35%。"
 						}
 					}
 				}
-				// 使用独立的分块信号量，避免与外层 proxyCompileSem 形成嵌套死锁。
-				release, acquired, canceled := chunkCompileSem.Acquire(chunkCtx, proxyCompileQueueTimeout)
-				if canceled {
-					errs[idx] = chunkCtx.Err()
-					if errs[idx] == nil {
-						errs[idx] = ctx.Err()
+				chunkKey := makeChunkCacheKey(dialect, p, chunks[idx], chunkRole, englishOnly)
+				cacheHit := false
+				if !noCache {
+					cacheMutex.RLock()
+					cachedEntry, ok := diskCache[chunkKey]
+					cacheMutex.RUnlock()
+					if ok && strings.TrimSpace(cachedEntry.Compiled) != "" {
+						results[idx] = cachedEntry.Compiled
+						cacheHit = true
+						proxyMetrics.chunkCacheHitTotal.Add(1)
 					}
-					return
 				}
-				if !acquired {
-					errs[idx] = fmt.Errorf("编译并发队列繁忙，分块编译已中止")
-					return
-				}
-				results[idx], errs[idx] = generateBabelCandidateWithHint(chunkCtx, p, dialect, chunks[idx], chunkHint)
-				release()
-				if errs[idx] != nil {
-					cancel()
-					return
+				if !cacheHit {
+					// 使用独立的分块信号量，避免与外层 proxyCompileSem 形成嵌套死锁。
+					release, acquired, canceled := chunkCompileSem.Acquire(chunkCtx, proxyCompileQueueTimeout)
+					if canceled {
+						errs[idx] = chunkCtx.Err()
+						if errs[idx] == nil {
+							errs[idx] = ctx.Err()
+						}
+						return
+					}
+					if !acquired {
+						errs[idx] = fmt.Errorf("编译并发队列繁忙，分块编译已中止")
+						return
+					}
+					results[idx], errs[idx] = generateBabelCandidateWithHint(chunkCtx, p, dialect, chunks[idx], chunkHint)
+					release()
+					if errs[idx] != nil {
+						cancel()
+						return
+					}
+					if !noCache && strings.TrimSpace(results[idx]) != "" {
+						now := time.Now()
+						cacheMutex.Lock()
+						diskCache[chunkKey] = CacheEntry{
+							Compiled:   results[idx],
+							Model:      p.Model,
+							Mode:       dialect.Name,
+							CreatedAt:  now.Format(time.RFC3339),
+							LastAccess: now.Unix(),
+						}
+						evictCacheIfNeededLocked()
+						cacheMutex.Unlock()
+						scheduleDiskCacheSave()
+					}
 				}
 				if hooks.onProgress != nil || hooks.onOrderedChunk != nil {
 					emitMu.Lock()

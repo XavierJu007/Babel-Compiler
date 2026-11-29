@@ -10,14 +10,17 @@ import (
 )
 
 type Profile struct {
-	Name           string `json:"name"`
-	APIKey         string `json:"api_key"`
-	BaseURL        string `json:"base_url"` // Exact compiler/validation POST URL; legacy field name retained.
-	Model          string `json:"model"`
-	UpstreamURL    string `json:"upstream_url"`
-	TokenEncoding  string `json:"token_encoding,omitempty"`
-	ValidationMode string `json:"validation_mode,omitempty"`
-	ReaderProfile  string `json:"reader_profile,omitempty"`
+	Name              string `json:"name"`
+	APIKey            string `json:"api_key"`
+	BaseURL           string `json:"base_url"` // Exact compiler/validation POST URL; legacy field name retained.
+	Model             string `json:"model"`
+	UpstreamURL       string `json:"upstream_url"`
+	UpstreamOpenAI    string `json:"upstream_openai,omitempty"`
+	UpstreamAnthropic string `json:"upstream_anthropic,omitempty"`
+	UpstreamGemini    string `json:"upstream_gemini,omitempty"`
+	TokenEncoding     string `json:"token_encoding,omitempty"`
+	ValidationMode    string `json:"validation_mode,omitempty"`
+	ReaderProfile     string `json:"reader_profile,omitempty"`
 	// AuditProfile 指定 compare 校验与 blind 对照使用的方案；留空沿用编译方案。
 	AuditProfile string `json:"audit_profile,omitempty"`
 	// DisableThinking / ReasoningEffort 只在显式配置时注入请求体，
@@ -136,9 +139,11 @@ type ProxyLog struct {
 	Ratio               string   `json:"ratio"`
 	CacheHit            bool     `json:"cache_hit"`
 	Redacted            bool     `json:"redacted"`
-	RealPromptTokens    int      `json:"real_prompt_tokens,omitempty"`
-	EstOrigTokens       int      `json:"est_orig_tokens,omitempty"`
-	RealBillingRatio    string   `json:"real_billing_ratio,omitempty"`
+	RealPromptTokens            int      `json:"real_prompt_tokens,omitempty"`
+	UpstreamCachedTokens        int      `json:"upstream_cached_tokens,omitempty"`
+	UpstreamCacheCreationTokens int      `json:"upstream_cache_creation_tokens,omitempty"`
+	EstOrigTokens               int      `json:"est_orig_tokens,omitempty"`
+	RealBillingRatio            string   `json:"real_billing_ratio,omitempty"`
 	MeasurementKind     string   `json:"measurement_kind,omitempty"`
 	MeasurementEncoding string   `json:"measurement_encoding,omitempty"`
 	ValidationMethod    string   `json:"validation_method,omitempty"`

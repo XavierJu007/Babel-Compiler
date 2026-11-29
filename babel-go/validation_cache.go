@@ -4,6 +4,9 @@ import (
 	"container/list"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -11,7 +14,9 @@ import (
 	"time"
 )
 
-// ttlLRU 是带容量上限与过期时间的进程内 LRU，只存活于内存，不落盘。
+const validationCacheSchemaVersion = "valcache-v1"
+
+// ttlLRU 是带容量上限与过期时间的进程内 LRU。
 type ttlLRU[K comparable, V any] struct {
 	mu       sync.Mutex
 	capacity int
@@ -58,12 +63,16 @@ func (c *ttlLRU[K, V]) Get(key K) (V, bool) {
 }
 
 func (c *ttlLRU[K, V]) Put(key K, value V, ttl time.Duration) {
-	if ttl <= 0 {
+	c.PutWithExpiry(key, value, ttl, ttl)
+}
+
+func (c *ttlLRU[K, V]) PutWithExpiry(key K, value V, ttl, initialRemaining time.Duration) {
+	if ttl <= 0 || initialRemaining <= 0 {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	expires := time.Now().Add(ttl)
+	expires := time.Now().Add(initialRemaining)
 	if element, ok := c.entries[key]; ok {
 		entry := element.Value.(*ttlEntry[K, V])
 		entry.value = value
@@ -92,19 +101,20 @@ func (c *ttlLRU[K, V]) Reset() {
 }
 
 // validationCacheKey 覆盖全部会改变「通过/不通过」判断的因子：
-// 候选内容、原策略版本、校验端点/模型/凭据、盲读阅读器，以及必含关键词。
+// 候选内容、原策略版本、审阅提示词摘要、校验端点/模型/凭据、盲读阅读器，以及必含关键词。
 type validationCacheKey struct {
-	SourceSHA256     string
-	CandidateSHA256  string
-	ValidationMode   string
-	PolicyVersion    string
-	AuditEndpoint    string
-	AuditModel       string
-	AuditCredSHA256  string
-	ReaderEndpoint   string
-	ReaderModel      string
-	ReaderCredSHA256 string
-	RequiredKeywords string
+	SourceSHA256     string `json:"source_sha256"`
+	CandidateSHA256  string `json:"candidate_sha256"`
+	ValidationMode   string `json:"validation_mode"`
+	PolicyVersion    string `json:"policy_version"`
+	PromptHash       string `json:"prompt_hash"`
+	AuditEndpoint    string `json:"audit_endpoint"`
+	AuditModel       string `json:"audit_model"`
+	AuditCredSHA256  string `json:"audit_cred_sha256"`
+	ReaderEndpoint   string `json:"reader_endpoint"`
+	ReaderModel      string `json:"reader_model"`
+	ReaderCredSHA256 string `json:"reader_cred_sha256"`
+	RequiredKeywords string `json:"required_keywords"`
 }
 
 // 16 分片：校验缓存是高并发下最热的共享结构，分片后跨请求不再抢同一把锁。
@@ -171,18 +181,30 @@ func sha256Hex(value string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func makeValidationCacheKey(req CompileReq, mode string, auditor, reader Profile, candidate string) validationCacheKey {
-	policy := validationPolicyVersion
+func expectedPolicyVersionForMode(mode string) string {
 	if normalizeValidationMode(mode) == "blind" {
-		policy = blindValidationPolicyVersion
+		return blindValidationPolicyVersion
 	}
+	return validationPolicyVersion
+}
+
+func expectedPromptHashForMode(mode string) string {
+	if normalizeValidationMode(mode) == "blind" {
+		return sha256Hex(blindReaderPrompt + "\x00" + blindComparatorPrompt)
+	}
+	return sha256Hex(verifyGatePrompt)
+}
+
+func makeValidationCacheKey(req CompileReq, mode string, auditor, reader Profile, candidate string) validationCacheKey {
+	normMode := normalizeValidationMode(mode)
 	keywords := append([]string(nil), req.RequiredKeywords...)
 	sort.Strings(keywords)
 	return validationCacheKey{
 		SourceSHA256:     sha256Hex(req.Text),
 		CandidateSHA256:  sha256Hex(candidate),
-		ValidationMode:   normalizeValidationMode(mode),
-		PolicyVersion:    policy,
+		ValidationMode:   normMode,
+		PolicyVersion:    expectedPolicyVersionForMode(normMode),
+		PromptHash:       expectedPromptHashForMode(normMode),
 		AuditEndpoint:    compilerRequestURL(auditor.BaseURL),
 		AuditModel:       auditor.Model,
 		AuditCredSHA256:  sha256Hex(auditor.APIKey),
@@ -191,4 +213,139 @@ func makeValidationCacheKey(req CompileReq, mode string, auditor, reader Profile
 		ReaderCredSHA256: sha256Hex(reader.APIKey),
 		RequiredKeywords: strings.Join(keywords, "\x00"),
 	}
+}
+
+type persistedValidationEntry struct {
+	Key       validationCacheKey `json:"key"`
+	Result    ValidationResult   `json:"result"`
+	ExpiresAt int64              `json:"expires_at"`
+}
+
+type persistedValidationCacheFile struct {
+	SchemaVersion string                     `json:"schema_version"`
+	Entries       []persistedValidationEntry `json:"entries"`
+}
+
+var valCachePersistMutex sync.Mutex
+
+func validationCacheFilePath() string {
+	const localFile = "babel.valcache.json"
+	if _, err := os.Stat("babel.config.json"); err == nil {
+		return localFile
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return localFile
+	}
+	return filepath.Join(home, ".babel_valcache.json")
+}
+
+func (c *shardedValidationCache) Snapshot(now time.Time) []persistedValidationEntry {
+	var out []persistedValidationEntry
+	for _, shard := range c.shards {
+		shard.mu.Lock()
+		for el := shard.order.Front(); el != nil; {
+			next := el.Next()
+			ent := el.Value.(*ttlEntry[validationCacheKey, ValidationResult])
+			if !ent.expires.IsZero() && now.After(ent.expires) {
+				shard.order.Remove(el)
+				delete(shard.entries, ent.key)
+				el = next
+				continue
+			}
+			if ent.value.Status == "passed" {
+				out = append(out, persistedValidationEntry{
+					Key:       ent.key,
+					Result:    cloneValidationResult(ent.value),
+					ExpiresAt: ent.expires.Unix(),
+				})
+			}
+			el = next
+		}
+		shard.mu.Unlock()
+	}
+	if len(out) > proxyValidationCacheCapacity {
+		sort.Slice(out, func(i, j int) bool {
+			return out[i].ExpiresAt > out[j].ExpiresAt
+		})
+		out = out[:proxyValidationCacheCapacity]
+	}
+	return out
+}
+
+func (c *shardedValidationCache) LoadEntries(entries []persistedValidationEntry, now time.Time) int {
+	loaded := 0
+	for _, item := range entries {
+		if item.Result.Status != "passed" || item.ExpiresAt <= now.Unix() {
+			continue
+		}
+		normMode := normalizeValidationMode(item.Key.ValidationMode)
+		if item.Key.PolicyVersion != expectedPolicyVersionForMode(normMode) ||
+			item.Key.PromptHash != expectedPromptHashForMode(normMode) {
+			continue
+		}
+		remaining := time.Unix(item.ExpiresAt, 0).Sub(now)
+		if remaining <= 0 {
+			continue
+		}
+		slidingTTL := proxyValidationCacheTTL
+		if slidingTTL <= 0 {
+			slidingTTL = remaining
+		}
+		c.shardFor(item.Key).PutWithExpiry(item.Key, cloneValidationResult(item.Result), slidingTTL, remaining)
+		loaded++
+	}
+	return loaded
+}
+
+func saveValidationCache() {
+	valCachePersistMutex.Lock()
+	defer valCachePersistMutex.Unlock()
+
+	doc := persistedValidationCacheFile{
+		SchemaVersion: validationCacheSchemaVersion,
+		Entries:       validationCache.Snapshot(time.Now()),
+	}
+	if doc.Entries == nil {
+		doc.Entries = []persistedValidationEntry{}
+	}
+	data, err := json.Marshal(doc)
+	if err != nil {
+		return
+	}
+	path := validationCacheFilePath()
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return
+	}
+	f, err := os.CreateTemp(dir, ".babel-valcache-*")
+	if err != nil {
+		return
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return
+	}
+	if err := f.Chmod(0600); err != nil {
+		_ = f.Close()
+		return
+	}
+	if err := f.Close(); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
+}
+
+func initValidationCacheFromDisk() {
+	data, err := os.ReadFile(validationCacheFilePath())
+	if err != nil {
+		return
+	}
+	var doc persistedValidationCacheFile
+	if err := json.Unmarshal(data, &doc); err != nil || doc.SchemaVersion != validationCacheSchemaVersion {
+		return
+	}
+	validationCache.LoadEntries(doc.Entries, time.Now())
 }

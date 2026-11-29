@@ -69,7 +69,7 @@ func (g *localHTTPGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(http.StatusForbidden, "拒绝与本机监听地址不匹配的 Host")
 		return
 	}
-	isProxyRoute := strings.HasPrefix(r.URL.Path, "/v1/")
+	isProxyRoute := strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/v1beta/")
 	allowedProxyOrigin := ""
 	if origins, present := r.Header["Origin"]; present {
 		if len(origins) != 1 {
@@ -97,7 +97,7 @@ func (g *localHTTPGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			protected.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 			reqHeaders := sanitizeCORSRequestHeaders(r.Header.Get("Access-Control-Request-Headers"))
 			if reqHeaders == "" {
-				reqHeaders = "Authorization, Content-Type, x-api-key, api-key, anthropic-version, anthropic-beta, OpenAI-Organization, OpenAI-Beta, X-Babel-Profile, X-Babel-Domains, X-Babel-Validation-Mode, X-Babel-Reader-Profile, X-Babel-Audit-Profile, X-Babel-Bypass, X-Babel-Dry-Run, X-Babel-Compile-Budget, X-Babel-Skip-Cache-Control, X-Babel-Compress-Developer, X-Upstream-BaseURL"
+				reqHeaders = "Authorization, Content-Type, x-api-key, api-key, x-goog-api-key, anthropic-version, anthropic-beta, OpenAI-Organization, OpenAI-Beta, X-Babel-Profile, X-Babel-Domains, X-Babel-Validation-Mode, X-Babel-Reader-Profile, X-Babel-Audit-Profile, X-Babel-Bypass, X-Babel-Dry-Run, X-Babel-Compile-Budget, X-Babel-Skip-Cache-Control, X-Babel-Compress-Developer, X-Upstream-BaseURL"
 			}
 			protected.Header().Set("Access-Control-Allow-Headers", reqHeaders)
 			protected.Header().Set("Access-Control-Max-Age", "600")
@@ -106,7 +106,7 @@ func (g *localHTTPGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	apiRoute := strings.HasPrefix(r.URL.Path, "/api/")
-	proxyJSONRoute := r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/responses" || r.URL.Path == "/v1/messages"
+	proxyJSONRoute := r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/responses" || r.URL.Path == "/v1/messages" || isGeminiGeneratePath(r.URL.Path)
 	if apiRoute || proxyJSONRoute {
 		maxBytes := int64(maxLocalJSONBodyBytes)
 		if proxyJSONRoute {
