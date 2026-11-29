@@ -180,6 +180,9 @@ func TestSelectTargetsAndMacOSBundleMetadata(t *testing.T) {
 	if got := macosAppBundleVersion("v0.2.0-rc.1"); got != "0.2.0" {
 		t.Fatalf("macosAppBundleVersion mismatch: %q", got)
 	}
+	if got := macosAppBundleVersion("v1.0.0"); got != "1.0.0" {
+		t.Fatalf("macosAppBundleVersion v1.0.0 mismatch: %q", got)
+	}
 	plist := renderMacOSInfoPlist("v0.2.0", "6wyndoIin")
 	for _, want := range []string{
 		"<string>6wyndoIin</string>",
@@ -189,6 +192,12 @@ func TestSelectTargetsAndMacOSBundleMetadata(t *testing.T) {
 	} {
 		if !strings.Contains(plist, want) {
 			t.Fatalf("Info.plist missing %q:\n%s", want, plist)
+		}
+	}
+	plistV1 := renderMacOSInfoPlist("v1.0.0", "6wyndoIin")
+	for _, want := range []string{"<string>6wyndoIin</string>", "<string>1.0.0</string>"} {
+		if !strings.Contains(plistV1, want) {
+			t.Fatalf("v1.0.0 Info.plist missing %q:\n%s", want, plistV1)
 		}
 	}
 }

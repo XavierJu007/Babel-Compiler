@@ -30,10 +30,10 @@
 | 系统 | 程序包后缀 |
 | --- | --- |
 | Windows | 普通 Intel/AMD 电脑：`windows_amd64.zip` · ARM 电脑：`windows_arm64.zip` |
-| macOS | Apple Silicon：`macos_arm64.tar.gz` · Intel：`macos_amd64.tar.gz` |
+| macOS | 桌面安装（自签名 `6wyndoIin`）：`macos_arm64.dmg` (Apple Silicon) · `macos_amd64.dmg` (Intel)<br>命令行 CLI（自签名 `6wyndoIin`）：`macos_arm64.tar.gz` · `macos_amd64.tar.gz` |
 | Linux | x86-64：`linux_amd64.tar.gz` · ARM64：`linux_arm64.tar.gz` |
 
-1. 解压程序包。**Windows：**双击 `babel.exe`，使用期间保持控制台窗口打开。**macOS/Linux：**在解压目录打开终端，运行 `./babel`。
+1. 安装或解压程序包。**Windows：**双击 `babel.exe`，使用期间保持控制台窗口打开。**macOS：**桌面版打开 `.dmg` 将 `Babel.app` 拖入「应用程序」，若浏览器下载后首次打开被系统拦截可执行一次 `xattr -cr /Applications/Babel.app`（命令行版执行 `xattr -cr ./babel` 后运行 `./babel`）。**Linux：**在解压目录打开终端，运行 `./babel`。
 2. 程序自动选择 `127.0.0.1:8080–8099` 的可用端口并尝试打开浏览器；未自动打开时，访问终端显示的地址。
 3. 自备一个 OpenAI Chat Completions 兼容的模型服务，在「模型配置中心」保存请求 URL、API Key、模型名，即可粘贴文本编译；专业词典在「领域表达库」自建。
 

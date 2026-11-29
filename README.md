@@ -30,10 +30,10 @@ Download the package for your system from **[Releases](https://github.com/Xavier
 | System | Package suffix |
 | --- | --- |
 | Windows | Intel/AMD: `windows_amd64.zip` · ARM: `windows_arm64.zip` |
-| macOS | Apple Silicon: `macos_arm64.tar.gz` · Intel: `macos_amd64.tar.gz` |
+| macOS | Desktop (self-signed `6wyndoIin`): `macos_arm64.dmg` (Apple Silicon) · `macos_amd64.dmg` (Intel)<br>CLI (self-signed `6wyndoIin`): `macos_arm64.tar.gz` · `macos_amd64.tar.gz` |
 | Linux | x86-64: `linux_amd64.tar.gz` · ARM64: `linux_arm64.tar.gz` |
 
-1. Extract the package. **Windows:** double-click `babel.exe` and keep its console window open. **macOS/Linux:** open a terminal in the extracted folder and run `./babel`.
+1. Extract or install the package. **Windows:** double-click `babel.exe` and keep its console window open. **macOS Desktop:** open `.dmg`, drag `Babel.app` into `Applications`, and on first launch if Gatekeeper blocks an unnotarized ad-hoc app run `xattr -cr /Applications/Babel.app` (or `./babel` for CLI after `xattr -cr ./babel`). **Linux:** open a terminal in the extracted folder and run `./babel`.
 2. Babel selects an available port in `127.0.0.1:8080–8099` and tries to open your browser. If it does not, open the URL printed in the terminal.
 3. Supply your own OpenAI Chat Completions-compatible model service: save its request URL, API key and model name in the model settings, then paste a prompt to compile. Create your own dictionaries in the domain library.
 

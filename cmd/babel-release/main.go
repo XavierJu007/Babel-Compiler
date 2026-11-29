@@ -54,6 +54,14 @@ Windows：解压后双击 babel.exe，使用期间保持程序窗口打开。
 macOS Desktop (.dmg): Drag Babel.app into Applications and open it.
 macOS CLI / Linux (.tar.gz): Open a terminal in this folder and run ./babel.
 macOS 桌面安装 (.dmg)：将 Babel.app 拖入「应用程序」双击启动；命令行版在此目录运行 ./babel。
+macOS Gatekeeper (ad-hoc signed 6wyndoIin): On first launch if blocked, run:
+  xattr -cr /Applications/Babel.app   (Desktop)  or  xattr -cr ./babel   (CLI)
+macOS 首次启动若被系统拦截（已使用 6wyndoIin 自签名），请执行上面对应命令或前往「隐私与安全性 → 仍要打开」。
+
+Quick CLI / CLI 常用命令:
+  ./babel -f prompt.md -gate -o out.txt
+  ./babel -serve 127.0.0.1:8080 -upstream-url <URL>
+  ./babel -proxy-status
 
 Babel selects an available local port (127.0.0.1:8080–8099) and tries to open
 your browser. If it does not open, use the address printed in the terminal.

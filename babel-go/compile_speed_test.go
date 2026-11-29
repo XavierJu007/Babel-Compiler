@@ -216,7 +216,7 @@ func TestDeepSeekThinkingControlsAndProbeForwarding(t *testing.T) {
 	// Third-party/local gateway serving DeepSeek includes reasoning_effort="none" + thinking.type="disabled",
 	// and omits enable_thinking / chat_template_kwargs so strict DeepSeek upstreams do not HTTP 400.
 	gwBody := map[string]any{}
-	applyThinkingControls(gwBody, Profile{BaseURL: "http://127.0.0.1:3425/v1/chat/completions", Model: "auto-deepseek-v4-1-flash", DisableThinking: true})
+	applyThinkingControls(gwBody, Profile{BaseURL: "http://127.0.0.1:18080/v1/chat/completions", Model: "auto-deepseek-v4-1-flash", DisableThinking: true})
 	if gwBody["reasoning_effort"] != "none" ||
 		gwBody["thinking"].(map[string]any)["type"] != "disabled" {
 		t.Fatalf("expected reasoning_effort=none and thinking.type=disabled for DeepSeek gateway: %+v", gwBody)

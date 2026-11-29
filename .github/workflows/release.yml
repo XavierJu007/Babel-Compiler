@@ -94,16 +94,38 @@ jobs:
       - name: Build self-signed macOS CLI packages and DMG installers
         run: go run ./cmd/babel-release -commit "$GITHUB_SHA" -targets macos -macos-sign-id 6wyndoIin -dmg -skip-checksums
 
-      - name: Verify macOS ARM64 signature and version
+      - name: Verify macOS CLI & DMG signatures and version
         shell: bash
         run: |
-          mkdir "$RUNNER_TEMP/babel-mac-smoke"
-          tar -xzf "dist/babel_${BABEL_RELEASE_VERSION}_macos_arm64.tar.gz" -C "$RUNNER_TEMP/babel-mac-smoke"
-          binary="$RUNNER_TEMP/babel-mac-smoke/babel"
+          mkdir -p "$RUNNER_TEMP/babel-mac-smoke-arm64" "$RUNNER_TEMP/babel-mac-smoke-amd64"
+          tar -xzf "dist/babel_${BABEL_RELEASE_VERSION}_macos_arm64.tar.gz" -C "$RUNNER_TEMP/babel-mac-smoke-arm64"
+          binary="$RUNNER_TEMP/babel-mac-smoke-arm64/babel"
+          codesign --verify --verbose=2 "$binary"
           codesign -dv --verbose=2 "$binary" 2>&1 | awk '/^Identifier=6wyndoIin$/{found=1} END{exit !found}'
           actual="$("$binary" -version)"
           [[ "$actual" == "Babel $BABEL_RELEASE_VERSION ($GITHUB_SHA, darwin/arm64, "* ]]
           printf '%s\n' "$actual"
+
+          tar -xzf "dist/babel_${BABEL_RELEASE_VERSION}_macos_amd64.tar.gz" -C "$RUNNER_TEMP/babel-mac-smoke-amd64"
+          amd64_binary="$RUNNER_TEMP/babel-mac-smoke-amd64/babel"
+          codesign --verify --verbose=2 "$amd64_binary"
+          codesign -dv --verbose=2 "$amd64_binary" 2>&1 | awk '/^Identifier=6wyndoIin$/{found=1} END{exit !found}'
+
+          for arch in arm64 amd64; do
+            dmg="dist/babel_${BABEL_RELEASE_VERSION}_macos_${arch}.dmg"
+            mnt="$RUNNER_TEMP/babel-dmg-${arch}"
+            mkdir -p "$mnt"
+            hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg"
+            rc=0
+            (
+              codesign --verify --deep --strict --verbose=2 "$mnt/Babel.app" &&
+              codesign -dv --verbose=2 "$mnt/Babel.app" 2>&1 | awk '/^Identifier=6wyndoIin$/{found=1} END{exit !found}'
+            ) || rc=$?
+            hdiutil detach "$mnt" || hdiutil detach -force "$mnt"
+            if [[ "$rc" -ne 0 ]]; then
+              exit "$rc"
+            fi
+          done
 
       - uses: actions/upload-artifact@v4
         with:
