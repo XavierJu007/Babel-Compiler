@@ -16,6 +16,7 @@ func isolateProxyState(t *testing.T) {
 	t.Setenv("HOME", homeDir)
 	t.Setenv("USERPROFILE", homeDir)
 	resetServerRuntimeOverrides()
+	resetProxyBreakdownMetrics()
 	proxyTerminalLogEnabled.Store(false)
 	drainAsyncLogRedaction(time.Second)
 	oldLogRedactAsync := logRedactAsync.Swap(false)
@@ -61,6 +62,7 @@ func isolateProxyState(t *testing.T) {
 		proxyWarmupUserMinHits = oldMinHits
 		proxyPolicyMu.Unlock()
 		resetServerRuntimeOverrides()
+		resetProxyBreakdownMetrics()
 		proxyTerminalLogEnabled.Store(false)
 	})
 }

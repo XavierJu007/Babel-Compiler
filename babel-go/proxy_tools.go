@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -256,26 +257,26 @@ func collectToolsBlocks(tools []any, blocks *[]proxyTextBlock, estOrig, estComp 
 	_ = collectToolsBlocksWithOptions(tools, false, blocks, estOrig, estComp)
 }
 
-func compactUnprotectedToolSchemas(protocol string, payload map[string]any, skipCacheControl bool) bool {
+func compactUnprotectedToolSchemas(protocol string, payload map[string]any, skipCacheControl bool) (int, bool) {
 	if payload == nil {
-		return false
+		return 0, false
 	}
 	if skipCacheControl {
 		if hasOpenAIPromptCacheKey(payload) {
-			return false
+			return 0, false
 		}
 		if protocol == "anthropic" {
 			if sysSlice, ok := payload["system"].([]any); ok {
 				for _, block := range sysSlice {
 					if blockMap, ok := block.(map[string]any); ok && hasCacheControl(blockMap) {
-						return false
+						return 0, false
 					}
 				}
 			}
 			if msgs, ok := payload["messages"].([]any); ok {
 				for _, m := range msgs {
 					if msgMap, ok := m.(map[string]any); ok && messageHasCacheControl(msgMap) {
-						return false
+						return 0, false
 					}
 				}
 			}
@@ -286,14 +287,15 @@ func compactUnprotectedToolSchemas(protocol string, payload map[string]any, skip
 				cc, _ = payload["cached_content"].(string)
 			}
 			if strings.TrimSpace(cc) != "" {
-				return false
+				return 0, false
 			}
 		}
 	}
 	tools, ok := payload["tools"].([]any)
 	if !ok || len(tools) == 0 {
-		return false
+		return 0, false
 	}
+	beforeRaw, beforeErr := json.Marshal(tools)
 	lastCachedIdx := -1
 	if skipCacheControl {
 		for i, item := range tools {
@@ -334,5 +336,17 @@ func compactUnprotectedToolSchemas(protocol string, payload map[string]any, skip
 			}
 		}
 	}
-	return pruned
+	if !pruned {
+		return 0, false
+	}
+	savedTokens := 0
+	if beforeErr == nil {
+		if afterRaw, afterErr := json.Marshal(tools); afterErr == nil {
+			diff := estimateTokensBPE(string(beforeRaw)) - estimateTokensBPE(string(afterRaw))
+			if diff > 0 {
+				savedTokens = diff
+			}
+		}
+	}
+	return savedTokens, true
 }

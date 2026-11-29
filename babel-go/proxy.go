@@ -61,10 +61,11 @@ func resolveProxyDialect(r *http.Request) (Dialect, []string, error) {
 	if selected := strings.TrimSpace(r.Header.Get("X-Babel-Domains")); selected != "" {
 		domains = strings.Split(selected, ",")
 	}
+	filteredDomains, hasAuto := filterAndHasAutoDomainNames(domains)
 	// Validate configuration before forwarding, even when every message is short.
 	// Resolve legacy code-audit's default before canonicalizing to mixed. Later
 	// block compilation receives explicit domain names, so the default survives.
-	packs, err := resolveDomainPacks(mode, domains)
+	packs, err := resolveDomainPacks(mode, filteredDomains)
 	if err != nil {
 		return Dialect{}, nil, err
 	}
@@ -72,7 +73,10 @@ func resolveProxyDialect(r *http.Request) (Dialect, []string, error) {
 	for _, pack := range packs {
 		domains = append(domains, pack.Name)
 	}
-	dialect, err := composeDialect(defaultDialectName, domains, "")
+	if hasAuto {
+		domains = append(domains, "auto")
+	}
+	dialect, err := composeDialect(defaultDialectName, filteredDomains, "")
 	if err != nil {
 		return Dialect{}, nil, err
 	}
@@ -593,6 +597,9 @@ func compileProxyBlocksWithOptions(ctx context.Context, protocol string, blocks 
 			if saved := r.origTok - r.compTok; saved > 0 {
 				*origTokens += r.origTok
 				*savedTokens += saved
+				if !dryRun {
+					recordProxyRoleSavings(b.role, r.origTok, saved)
+				}
 			}
 			if !dryRun {
 				b.apply(r.compiled)
@@ -925,10 +932,21 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	}
 
 	if !dryRun && snapshotProxyPolicy().LocalFastPath {
-		if compactUnprotectedToolSchemas(adapter.protocol, payload, skipCache) {
+		if schemaSaved, ok := compactUnprotectedToolSchemas(adapter.protocol, payload, skipCache); ok {
 			mutated = true
+			if schemaSaved > 0 {
+				origTokens += schemaSaved
+				savedTokens += schemaSaved
+				recordProxyRoleSavings("tools", schemaSaved, schemaSaved)
+			}
 		}
 	}
+
+	protoSaved := 0
+	if !dryRun && mutated && savedTokens > 0 {
+		protoSaved = savedTokens
+	}
+	recordProxyProtocolStats(adapter.protocol, protoSaved)
 
 	babelStatus := "passthrough"
 	switch {

@@ -417,6 +417,44 @@ func newServerMux() *http.ServeMux {
 		json.NewEncoder(w).Encode(probeProfileContext(r.Context(), prof))
 	})
 
+	mux.HandleFunc("/api/analyze", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			json.NewEncoder(w).Encode(map[string]string{"detail": "仅支持 POST"})
+			return
+		}
+		var req struct {
+			Text          string `json:"text"`
+			TokenEncoding string `json:"token_encoding"`
+			Profile       string `json:"profile"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"detail": "无效JSON"})
+			return
+		}
+		var profilePtr *Profile
+		if strings.TrimSpace(req.Profile) != "" || strings.TrimSpace(req.TokenEncoding) == "" {
+			cfg := loadConfig()
+			if prof, profErr := resolveCompileProfile(cfg, CompileReq{Profile: strings.TrimSpace(req.Profile)}); profErr == nil {
+				profilePtr = &prof
+			} else if strings.TrimSpace(req.Profile) != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]string{"detail": profErr.Error()})
+				return
+			}
+		}
+		analysis, err := analyzePrompt(req.Text, req.TokenEncoding, profilePtr)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"detail": err.Error()})
+			return
+		}
+		json.NewEncoder(w).Encode(analysis)
+	})
+
 	mux.HandleFunc("/api/compile", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method != http.MethodPost {
@@ -527,6 +565,7 @@ func newServerMux() *http.ServeMux {
 			"proxy_speed":    proxySpeedSummary(),
 			"metrics":        proxyMetricsSnapshot(),
 			"roi":            proxyROISummary(),
+			"breakdown":      proxyBreakdownSnapshot(),
 			"logs":           list,
 		})
 	})
@@ -555,6 +594,7 @@ func newServerMux() *http.ServeMux {
 			"proxy_speed": proxySpeedSummary(),
 			"metrics":     proxyMetricsSnapshot(),
 			"roi":         proxyROISummary(),
+			"breakdown":   proxyBreakdownSnapshot(),
 			"profile": map[string]any{
 				"name":               effProfile.Name,
 				"model":              effProfile.Model,

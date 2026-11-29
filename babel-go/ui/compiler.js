@@ -438,8 +438,125 @@
 
     function clearCompileInput() {
         document.getElementById('rawInput').value = '';
+        hidePromptInsight();
         updateInputCount();
         resetCompileResult();
+    }
+
+    function hidePromptInsight() {
+        const bar = document.getElementById('promptInsightBar');
+        if (!bar) return;
+        bar.textContent = '';
+        bar.classList.add('hidden');
+    }
+
+    function applySuggestedDomains(names) {
+        if (!Array.isArray(names) || !names.length) return;
+        let changed = false;
+        for (const name of names) {
+            if (!name || name === 'common') continue;
+            if (!domainPacks.some(p => p.name === name)) continue;
+            if (!selectedDomains.has(name)) {
+                selectedDomains.add(name);
+                changed = true;
+            }
+        }
+        renderDomainChoices();
+        updateDomainSelectionHint();
+        if (changed) invalidateCompileContext(false);
+    }
+
+    function renderPromptAnalysis(analysis) {
+        const bar = document.getElementById('promptInsightBar');
+        if (!bar || !analysis) return;
+        bar.textContent = '';
+
+        const makeChip = (text, cls = 'insight-chip') => {
+            const span = document.createElement('span');
+            span.className = cls;
+            span.textContent = text;
+            bar.appendChild(span);
+        };
+
+        const protPct = Number.isFinite(analysis.protected_ratio) ? (analysis.protected_ratio * 100).toFixed(0) : '0';
+        makeChip(`${analysis.original_tokens ?? 0} tok [${analysis.measurement_encoding || 'estimate'}] · 语言 ${analysis.language || 'unknown'} · 保护字面量 ${protPct}% (${analysis.protected_tokens ?? 0} tok)`);
+
+        if (analysis.local_fast_changed && (analysis.local_fast_saved_tokens || 0) > 0) {
+            makeChip(`本地无损可省 ${analysis.local_fast_saved_tokens} tok (-${Number(analysis.local_fast_saved_pct || 0).toFixed(1)}%)`, 'insight-chip insight-chip-ok');
+        }
+
+        const strategyLabels = {
+            passthrough: '原样直通 (<1ms)',
+            local_fast: '本地无损 (<1ms)',
+            llm_compile: '语义编译 (LLM)',
+            llm_parallel: '并行编译 (LLM)'
+        };
+        const stratText = strategyLabels[analysis.recommended_strategy] || analysis.recommended_strategy || 'auto';
+        const breakEven = analysis.estimated_break_even_turns > 0 ? ` · 约 ${analysis.estimated_break_even_turns} 轮回本` : ' · 零成本';
+        makeChip(`建议: ${stratText}${breakEven}`, analysis.recommended_strategy === 'passthrough' ? 'insight-chip insight-chip-warn' : 'insight-chip insight-chip-ok');
+
+        if (Array.isArray(analysis.suggested_domains)) {
+            for (const dom of analysis.suggested_domains) {
+                if (!dom || !dom.name) continue;
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'insight-domain-btn';
+                btn.textContent = `+ 启用领域: ${dom.name}${dom.label ? ` (${dom.label})` : ''}`;
+                btn.onclick = () => applySuggestedDomains([dom.name]);
+                bar.appendChild(btn);
+            }
+        }
+
+        if (Array.isArray(analysis.reasons) && analysis.reasons.length) {
+            const reasonDiv = document.createElement('div');
+            reasonDiv.className = 'insight-reason';
+            reasonDiv.textContent = analysis.reasons[0];
+            bar.appendChild(reasonDiv);
+        }
+        bar.classList.remove('hidden');
+    }
+
+    async function runPromptAnalysis() {
+        const rawEl = document.getElementById('rawInput');
+        const btn = document.getElementById('analyzePromptBtn');
+        const text = rawEl ? rawEl.value : '';
+        if (!text.trim()) {
+            hidePromptInsight();
+            return;
+        }
+        const options = selectedCompileOptions();
+        const profile = selectedCompileProfileName();
+        if (btn) {
+            btn.disabled = true;
+            btn.textContent = '诊断中...';
+        }
+        try {
+            const analysis = await fetchJSON('/api/analyze', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    text,
+                    ...(options.token_encoding ? { token_encoding: options.token_encoding } : {}),
+                    ...(profile ? { profile } : {})
+                })
+            });
+            renderPromptAnalysis(analysis);
+        } catch (err) {
+            const bar = document.getElementById('promptInsightBar');
+            if (bar) {
+                bar.textContent = '';
+                const msg = document.createElement('div');
+                msg.className = 'insight-reason';
+                msg.textContent = err?.message || '潜力诊断失败';
+                bar.appendChild(msg);
+                bar.classList.remove('hidden');
+            }
+        } finally {
+            if (btn) {
+                btn.disabled = false;
+                btn.textContent = '诊断潜力';
+            }
+        }
     }
 
     async function pasteAndCompile() {
@@ -639,6 +756,7 @@
         const runes = Array.from(raw).length;
         const estTok = raw.trim() ? estimateTokensQuick(raw) : 0;
         document.getElementById('inputCharCount').textContent = `${runes} 字 · ~${estTok} tok`;
+        if (!raw.trim()) hidePromptInsight();
         updateRoutePreview();
         if (document.getElementById('runBtn').disabled || document.getElementById('dslOutput').value ||
             document.getElementById('invariantCapsules').dataset.validationStatus !== undefined) {

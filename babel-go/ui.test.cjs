@@ -97,7 +97,7 @@ function setup(responses = []) {
     });
     vm.runInContext(app, context);
     get('rawInput').value = '禁止删除订单；金额 > 50 元时审批。';
-    for (const id of ['candidateBadge', 'statsBadge', 'latencySlaBadge', 'cacheBadge', 'auditBox', 'invariantCapsules', 'logsError', 'dryRunBanner', 'proxyQuickstartPanel', 'stopBtn', 'compileProgressBar', 'operatorBar', 'routePreviewBadge', 'historyPanel', 'forceDeepBtn', 'toggleDiffViewBtn', 'diffCompareView']) {
+    for (const id of ['candidateBadge', 'statsBadge', 'latencySlaBadge', 'cacheBadge', 'auditBox', 'invariantCapsules', 'logsError', 'dryRunBanner', 'proxyQuickstartPanel', 'stopBtn', 'compileProgressBar', 'operatorBar', 'routePreviewBadge', 'historyPanel', 'forceDeepBtn', 'toggleDiffViewBtn', 'diffCompareView', 'promptInsightBar']) {
         get(id).className = 'hidden';
     }
     return { context, get, requests, storage };
@@ -2138,4 +2138,73 @@ test('applyPricingPreset populates USD pricing inputs and saves via API', async 
     assert.equal(saved.consumer_input_usd_per_1m, 3);
     assert.equal(saved.cache_read_discount, 0.9);
 });
+
+test('runPromptAnalysis renders safe insight chips, applies suggested domains, and renders proxy role breakdown', async () => {
+    const { context, get, requests } = setup([
+        {
+            data: {
+                domains: [
+                    { name: 'common', label: '公共逻辑与关系', entries: [] },
+                    { name: 'coding-agent', label: '编程 Agent 与工具治理', entries: [] }
+                ]
+            }
+        },
+        {
+            data: {
+                original_tokens: 180,
+                measurement_encoding: 'o200k_base',
+                language: 'en',
+                protected_tokens: 36,
+                protected_ratio: 0.2,
+                local_fast_changed: true,
+                local_fast_saved_tokens: 12,
+                local_fast_saved_pct: 6.7,
+                recommended_strategy: 'llm_compile',
+                estimated_break_even_turns: 2,
+                reasons: ['<script>alert(1)</script> prose compressible'],
+                suggested_domains: [
+                    { name: 'coding-agent', label: '编程 Agent 与工具治理', score: 12 }
+                ]
+            }
+        }
+    ]);
+
+    await context.loadDomainPacks();
+    get('rawInput').value = 'You are an autonomous coding agent. Inspect callers before editing.';
+    await context.runPromptAnalysis();
+
+    const analyzeReq = requests.find(r => r.url === '/api/analyze');
+    assert.ok(analyzeReq);
+    const insightBar = get('promptInsightBar');
+    assert.equal(insightBar.classList.contains('hidden'), false);
+    assert.equal(insightBar._text, '');
+    assert.match(insightBar.textContent, /180 tok \[o200k_base\]/);
+    assert.match(insightBar.textContent, /本地无损可省 12 tok/);
+    assert.match(insightBar.textContent, /<script>alert\(1\)<\/script>/);
+
+    const domBtn = insightBar.children.find(c => c.className === 'insight-domain-btn');
+    assert.ok(domBtn);
+    assert.match(domBtn.textContent, /coding-agent/);
+    domBtn.onclick();
+    assert.equal(get('domainChoices').children.some(l => l.children?.[0]?.checked && l.children[0].value === 'coding-agent'), true);
+
+    context.clearCompileInput();
+    assert.equal(insightBar.classList.contains('hidden'), true);
+
+    context.renderProxyMetrics(
+        { requests_total: 2, adopted_total: 2, adopted_orig_tokens_total: 100, adopted_saved_tokens_total: 54 },
+        { dry_run: false, compile_budget: '5s' },
+        { compiler_calls: 0, compiler_total_tokens: 0, net_saved_tokens: 54, break_even_reached: true },
+        {
+            by_role: {
+                system: { saved_tokens: 18 },
+                tools: { saved_tokens: 22 },
+                tool_result: { saved_tokens: 14 },
+                user: { saved_tokens: 0 }
+            }
+        }
+    );
+    assert.match(get('proxyMetricsBar').textContent, /角色节省: system -18 · tools -22 · tool_result -14/);
+});
+
 

@@ -67,6 +67,9 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 	if len(args) > 0 && args[0] == "doctor" {
 		return runCLIDoctor(args[1:], stdout, stderr)
 	}
+	if len(args) > 0 && args[0] == "analyze" {
+		return runCLIAnalyze(args[1:], stdin, stdinIsTTY, stdout, stderr)
+	}
 	fs := flag.NewFlagSet("babel", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
@@ -123,11 +126,12 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 	saveCfg := fs.Bool("save-config", false, "保存当前参数为配置方案")
 
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "用法: babel [参数] [文本]  |  babel wrap [代理参数] -- <命令> [参数...]  |  babel mcp [-profile 方案]  |  babel service <print|install|uninstall>  |  babel doctor [-probe]\n\n常用工作流:\n")
+		fmt.Fprintf(stderr, "用法: babel [参数] [文本]  |  babel wrap [代理参数] -- <命令> [参数...]  |  babel mcp [-profile 方案]  |  babel service <print|install|uninstall>  |  babel doctor [-probe]  |  babel analyze [-f 文件]\n\n常用工作流:\n")
 		fmt.Fprintf(stderr, "  babel wrap -- claude                               自动拉起/复用透明代理并启动 Claude Code/Codex/Gemini CLI\n")
-		fmt.Fprintf(stderr, "  babel mcp [-profile P] [-strategy auto|local|deep] 以 stdio JSON-RPC 2.0 MCP Server 模式暴露编译/验证/状态工具\n")
+		fmt.Fprintf(stderr, "  babel mcp [-profile P] [-strategy auto|local|deep] 以 stdio JSON-RPC 2.0 MCP Server 模式暴露编译/验证/分析/状态工具\n")
 		fmt.Fprintf(stderr, "  babel service print|install|uninstall              生成或安装本机环回用户级后台服务单元\n")
 		fmt.Fprintf(stderr, "  babel doctor [-serve addr] [-probe] [-json]        只读体检配置、env:KEY 凭据、思考开关、缓存与代理状态\n")
+		fmt.Fprintf(stderr, "  babel analyze [-f 文件|-glob 模式] [-json]          零 LLM/零密钥诊断 Token 构成、本地压缩潜力与推荐领域\n")
 		fmt.Fprintf(stderr, "  babel -f prompt.md -gate -o prompt.babel.txt      默认 auto 策略编译并严格校验，原子写盘\n")
 		fmt.Fprintf(stderr, "  babel -glob 'prompts/**/*.md' -out-dir dist -gate  递归批量编译目录并在任一失败时退出非零\n")
 		fmt.Fprintf(stderr, "  babel -serve 127.0.0.1:8080 -profile myprof -dry-run  启动透明代理（会话覆盖配置，观察模式）\n")
@@ -985,7 +989,14 @@ func runCLIProxyStatus(serveAddr string, jsonOut bool, stdout, stderr io.Writer)
 			ROIMultiple                 *float64 `json:"roi_multiple"`
 			CostBreakEvenReached        bool     `json:"cost_break_even_reached"`
 		} `json:"roi"`
-		Metrics map[string]uint64 `json:"metrics"`
+		Metrics   map[string]uint64 `json:"metrics"`
+		Breakdown struct {
+			ByRole map[string]struct {
+				OrigTokens   uint64 `json:"orig_tokens"`
+				SavedTokens  uint64 `json:"saved_tokens"`
+				AdoptedCount uint64 `json:"adopted_count"`
+			} `json:"by_role"`
+		} `json:"breakdown"`
 	}
 	if err := json.Unmarshal(bodyBytes, &status); err != nil {
 		return writeCLIError(stderr, stdout, jsonOut, fmt.Sprintf("解析 /healthz JSON 失败: %v", err))
@@ -1033,6 +1044,15 @@ func runCLIProxyStatus(serveAddr string, jsonOut bool, stdout, stderr io.Writer)
 		status.Metrics["dry_run_would_adopt_total"], status.Metrics["dry_run_potential_saved_tokens_total"],
 		status.Metrics["cache_hit_total"], status.Metrics["chunk_cache_hit_total"],
 		status.Metrics["cache_prefix_protected_total"], status.Metrics["upstream_error_total"])
+	var roleParts []string
+	for _, rName := range []string{"system", "tools", "tool_result", "user"} {
+		if rc, ok := status.Breakdown.ByRole[rName]; ok && rc.SavedTokens > 0 {
+			roleParts = append(roleParts, fmt.Sprintf("%s=-%d tok(%d)", rName, rc.SavedTokens, rc.AdoptedCount))
+		}
+	}
+	if len(roleParts) > 0 {
+		fmt.Fprintf(stdout, "  分角色节省: %s\n", strings.Join(roleParts, " | "))
+	}
 	fmt.Fprintf(stdout, "  ROI 账本: 编译消耗=%d tok (%d 次) | 净节省=%+d tok (已回本=%t) | 上游输入=%d tok (缓存读=%d, 缓存写=%d)\n",
 		status.ROI.CompilerTotalTokens, status.ROI.CompilerCalls,
 		status.ROI.NetSavedTokens, status.ROI.BreakEvenReached,

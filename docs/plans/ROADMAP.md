@@ -178,3 +178,23 @@
   - 只读诊断 `babel doctor -profile deepseek-live -probe`（配合本机环回测试守护进程）：**8/8 `[PASS]`**（`probe 956ms`），零明文密钥泄露。
   - 全量 14 例 `babel-eval parity --live`（`concurrency=4`, `max_requests=42`）：`evaluated_pairs=14/14`、`compile_errors=0`、`consumer_errors=0`、`incomplete=0`；**等价保持率 `parity_preserved_rate = 100%`（`13/13` 保持、`regressed = 0`、`both_failed = 1`）**；有效净节省 **`236 tok`（`1587 → 1351`，`-14.87%`）**；`compile_latency` **`P50 = 1851.3ms` / `P95 = 2466.3ms`**（`<=2000ms` 10/14 = `71.4%`），并已离线生成单文件 HTML Parity 报告。
   - Web UI 真机浏览器冒烟：JSON 样本本地无损编译 `130→88 tok (-32.3%, 1ms)`，切换「行对比」正确展示 `原文 19 行 -> 编译 1 行`（`20` 行 diff），一键预设正确填充 USD 单价字段，全程 **0** 控制台/页面报错。
+
+## 产品化预检、英文深度压缩与多Agent领域引擎（Wave 5，`dev` 分支）
+
+从产品经理与 AI 系统工程师视角针对真实 Agent 负载短板落地 5 项高杠杆演进：
+
+1. **英文紧凑语义编译提示词锐化（[dialects.go](../../babel-go/dialects.go)）**：针对 Wave 4 实测中紧凑单段英文技术规范（`<=150 tok`）易因人为添加多级 `- ` 列表/句点导致膨胀直通的问题，优化 `composedEnglishCompilerPrompt` 密度规则与样例（按输入密度自适应单行/分号紧凑块、砍掉冗余模板前缀，同时严格保留技术字面量、YAML frontmatter、代码围栏与模态语义边界）。
+2. **内置 `coding-agent` 领域包与 `auto` 领域路由（[domains_builtin.json](../../babel-go/domains_builtin.json)、[domains.go](../../babel-go/domains.go)、[proxy.go](../../babel-go/proxy.go)）**：新增第 5 个内置领域 `coding-agent`（覆盖改前核查、限定 Diff 范围、高危 Git/DB 确认、实测真实汇报、密钥防泄漏/工具边界 5 个核心条目）；新增 `suggestDomainsForText` 与 `expandAutoDomainNames`，支持 `-domains auto` 与 `X-Babel-Domains: auto` 按请求文本自动注入高匹配领域约束，同时不干扰显式零领域选择。
+3. **零 LLM / 零密钥全端前瞻诊断 `babel analyze`（[analyze.go](../../babel-go/analyze.go)、[main.go](../../babel-go/main.go)、[cli_mcp.go](../../babel-go/cli_mcp.go)、[server.go](../../babel-go/server.go)）**：以一套核心逻辑打通 CLI（`babel analyze [-f|-glob|-json]`）、MCP 第 4 个工具 `babel_analyze` 与 HTTP `POST /api/analyze`，在 `<5ms` 且无需任何 API Key 下量化字面量保护占比、Tier-0 本地无损空间、推荐编译策略、参考回本轮次与推荐领域包。
+4. **Schema 样板深入剪枝与代理分角色/分协议收益归因（[local_compress.go](../../babel-go/local_compress.go)、[proxy_tools.go](../../babel-go/proxy_tools.go)、[proxy_http.go](../../babel-go/proxy_http.go)、[proxy.go](../../babel-go/proxy.go)）**：安全扩充无损 Schema 剪枝规则（新增空 `required: []`、`deprecated: false` 与 `$comment`，严守 `additionalProperties: false`）；真实计量 Schema 压缩净省 Token 并纳入 `X-Babel-Saved-Tokens` 与 `tools` 角色账本；`/healthz`、`/api/logs` 与 `babel -proxy-status` 新增按 `system` / `tools` / `tool_result` / `user` 与 `openai` / `anthropic` / `gemini` 维度的实时节省归因。
+5. **Web UI「诊断潜力」与代理角色芯片（[babel-go/ui/](../../babel-go/ui/index.html)）**：输入框旁新增「诊断潜力」按钮与安全 DOM `#promptInsightBar`（展示受保护字面量占比、本地无损节省、回本轮次并支持一键启用推荐领域），代理指标栏新增 `角色节省: system / tools / tool_result / user` 实时归因芯片（全前端保持 0 象形 Emoji）。
+
+- **Wave 4 → Wave 5 实机对比与全量回归摘要（2026-11-30，`auto-deepseek-v4-1-flash`，`strategy=auto`，`o200k_base`）**：
+  - 离线全量回归：`go test ./... -count=1`（`babel-go`、`cmd/babel-release`、`internal/evalrun` 全部通过）、`babel-eval` 离线结构检查（30 例 / 60 反例通过）、`babel-eval parity` 离线检查（14 例通过）、`node --test babel-go/ui.test.cjs babel-go/ui-theme.test.cjs` **80/80** 全部通过、零密钥 `babel analyze -f docs/examples/refund-sop.source.txt` 正常输出诊断。
+  - `docs/examples/refund-sop.source.txt` 严格 `-gate`（`-no-cache`）：**`[PASS]` 通过**（`1329 → 980 tok`，`o200k_base` 精确节省 **`-26.3%`**）。
+  - 全量 14 例 `babel-eval parity --live`（`concurrency=4`, `max_requests=42`）：
+    - **等价保持率**：`parity_preserved_rate = 100%`（`13/13` 保持、`regressed = 0`、`both_failed = 1`、`compile_errors = 0`、`consumer_errors = 0`）。
+    - **总净节省（`o200k_base`）**：由 Wave 4 的 `236 tok (1587→1351, -14.87%)` 提升至 **`334 tok (1587→1253, -21.05%)`**（多省 **41.5%**）。
+    - **英文 8 例专项突破**：由 Wave 4 的 **3 例直通（均值 5.7%）** 提升至 **8/8 全部成功压缩（0 直通、总计节省 118/783 tok 即 `15.1%`）**。
+    - **编译延迟 SLA**：`P50` 由 `1851.3ms` 降至 **`1583.9ms`**（`Max=2227.0ms`），`<=2000ms` 达标率由 `71.4% (10/14)` 跃升至 **`92.9% (13/14)`**。
+  - Web UI 真机浏览器冒烟：选择 `agent` 规范样例 → 点击「诊断潜力」（`POST /api/analyze` HTTP `200`）正确展示 `135 tok [o200k_base] · 语言 en · 约 2 轮回本` 与推荐领域按钮，一键点击启用 `coding-agent` 成功勾选对应领域，全程 **0** 控制台/页面报错。

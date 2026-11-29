@@ -1672,3 +1672,54 @@
         .diff-line-add .diff-line-prefix {
             color: var(--emerald);
         }
+
+        .insight-bar {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px;
+            padding: 10px 14px;
+            border-bottom: 1px solid var(--border-subtle);
+            background: var(--bg-surface);
+            font-size: 12px;
+        }
+        .insight-chip {
+            display: inline-flex;
+            align-items: center;
+            padding: 3px 9px;
+            border-radius: 999px;
+            border: 1px solid var(--border-subtle);
+            background: var(--bg-input);
+            color: var(--text-secondary);
+            font-family: var(--font-mono);
+            font-size: 11.5px;
+        }
+        .insight-chip-ok {
+            border-color: rgba(16, 185, 129, 0.45);
+            color: var(--emerald-light);
+            background: rgba(16, 185, 129, 0.1);
+        }
+        .insight-chip-warn {
+            border-color: rgba(245, 158, 11, 0.45);
+            color: var(--gold-soft);
+            background: rgba(245, 158, 11, 0.1);
+        }
+        .insight-domain-btn {
+            appearance: none;
+            cursor: pointer;
+            padding: 3px 10px;
+            border-radius: 999px;
+            border: 1px solid var(--cyan);
+            background: rgba(56, 189, 248, 0.12);
+            color: var(--cyan-light);
+            font-size: 11.5px;
+            transition: background 0.15s ease, transform 0.15s ease;
+        }
+        .insight-domain-btn:hover {
+            background: rgba(56, 189, 248, 0.22);
+        }
+        .insight-reason {
+            flex-basis: 100%;
+            color: var(--text-secondary);
+            line-height: 1.45;
+        }

@@ -239,13 +239,47 @@ func TestDomainValidationAndCacheIdentity(t *testing.T) {
 func TestDomainListDoesNotExposeMutableRegistry(t *testing.T) {
 	isolateCompilerLibraries(t)
 	packs := listSortedDomains()
-	if len(packs) != 4 || packs[0].Name != "common" {
+	if len(packs) != 5 || packs[0].Name != "common" {
 		t.Fatalf("unexpected builtins: %#v", packs)
 	}
 	packs[0].Entries[0].Canonical = "mutated outside"
 	again := listSortedDomains()
 	if again[0].Entries[0].Canonical == "mutated outside" {
 		t.Fatal("list mutation affected registry")
+	}
+}
+
+func TestDomainCodingAgentBuiltinAndAutoSuggestion(t *testing.T) {
+	isolateCompilerLibraries(t)
+
+	pack, ok := builtinDomainPacks["coding-agent"]
+	if !ok {
+		t.Fatalf("expected coding-agent builtin domain pack")
+	}
+	if len(pack.Entries) < 5 {
+		t.Fatalf("expected >=5 entries in coding-agent pack, got %d", len(pack.Entries))
+	}
+
+	agentPrompt := "You are an autonomous coding agent. Always inspect callers and tests before editing public function signatures, never run git reset --hard without confirmation, and never commit API keys or JWT secrets."
+	suggestions := suggestDomainsForText(agentPrompt, 2)
+	if len(suggestions) == 0 || suggestions[0].Name != "coding-agent" {
+		t.Fatalf("expected coding-agent top domain suggestion, got %+v", suggestions)
+	}
+
+	composed, err := composeDialect(defaultDialectName, []string{"auto"}, agentPrompt)
+	if err != nil {
+		t.Fatalf("composeDialect auto: %v", err)
+	}
+	if !strings.Contains(composed.Guidance, "修改前先读调用方与测试") {
+		t.Fatalf("expected auto domain expansion to inject coding-agent guidance, got %q", composed.Guidance)
+	}
+
+	explicitOnly, err := composeDialect(defaultDialectName, nil, agentPrompt)
+	if err != nil {
+		t.Fatalf("composeDialect explicit nil: %v", err)
+	}
+	if strings.Contains(explicitOnly.Guidance, "修改前先读调用方与测试") {
+		t.Fatalf("expected non-auto selection to leave explicit domain scope untouched, got %q", explicitOnly.Guidance)
 	}
 }
 
@@ -269,7 +303,7 @@ func TestDomainConcurrentReloadAndComposition(t *testing.T) {
 				t.Error(err)
 				return
 			}
-			if len(listSortedDomains()) != 4 {
+			if len(listSortedDomains()) != len(builtinDomainPacks) {
 				t.Error("reload published incomplete domain registry")
 				return
 			}

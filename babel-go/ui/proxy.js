@@ -42,6 +42,7 @@
     let latestProxyMetrics = null;
     let latestProxySpeed = null;
     let latestProxyROI = null;
+    let latestProxyBreakdown = null;
     let latestProxyLogs = [];
     let proxyLogFilter = 'all';
 
@@ -268,7 +269,7 @@
             });
             if (res && res.proxy_speed) {
                 renderProxyPolicy(res.proxy_speed);
-                renderProxyMetrics(latestProxyMetrics, res.proxy_speed, latestProxyROI);
+                renderProxyMetrics(latestProxyMetrics, res.proxy_speed, latestProxyROI, latestProxyBreakdown);
             }
             if (hint) {
                 hint.style.color = 'var(--emerald-light)';
@@ -342,11 +343,13 @@
         await copyTextWithFeedback(buildProxyDiagnosticReport(item), btn, '复制脱敏诊断');
     }
 
-    function renderProxyMetrics(metrics, speed, roi) {
+    function renderProxyMetrics(metrics, speed, roi, breakdown) {
         latestProxyMetrics = metrics || latestProxyMetrics;
         latestProxySpeed = speed || latestProxySpeed;
         if (roi !== undefined) latestProxyROI = roi;
+        if (breakdown !== undefined) latestProxyBreakdown = breakdown;
         roi = roi !== undefined ? roi : latestProxyROI;
+        const bd = breakdown !== undefined ? breakdown : latestProxyBreakdown;
         const bar = document.getElementById('proxyMetricsBar');
         if (!bar) return;
         bar.innerHTML = '';
@@ -423,6 +426,18 @@
                 bar.appendChild(chip);
             }
         }
+        if (bd && bd.by_role) {
+            const roleParts = [];
+            for (const roleName of ['system', 'tools', 'tool_result', 'user']) {
+                const item = bd.by_role[roleName];
+                if (item && (item.saved_tokens || 0) > 0) {
+                    roleParts.push(`${roleName} -${item.saved_tokens}`);
+                }
+            }
+            if (roleParts.length) {
+                addChip(`角色节省: ${roleParts.join(' · ')}`, 'tag tag-roi');
+            }
+        }
         if (speed) {
             if (speed.dry_run) addChip('Dry-Run 开', 'tag tag-dryrun');
             addChip(`编译预算 ${speed.compile_budget || 'off'}`);
@@ -481,6 +496,7 @@
                 policy: latestProxySpeed || {},
                 metrics: latestProxyMetrics || {},
                 roi: latestProxyROI || {},
+                breakdown: latestProxyBreakdown || {},
                 logs: safeLogs
             }, null, 2)
         };
@@ -685,7 +701,7 @@
             }
             if (payload.circuit) renderCircuitStatus(payload.circuit);
             renderProxyPolicy(payload.proxy_speed);
-            renderProxyMetrics(payload.metrics, payload.proxy_speed, payload.roi);
+            renderProxyMetrics(payload.metrics, payload.proxy_speed, payload.roi, payload.breakdown);
             document.getElementById('logsError').classList.add('hidden');
 
             const badge = document.getElementById('logCountBadge');

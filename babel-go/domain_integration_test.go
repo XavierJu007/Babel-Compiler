@@ -152,6 +152,18 @@ func TestProxyDomainHeaderIsValidatedForBothProtocols(t *testing.T) {
 			}
 		}
 	}
+
+	autoReq := httptest.NewRequest(http.MethodPost, "/", nil)
+	autoReq.Header.Set("X-Babel-Domains", "auto")
+	selectedAuto, autoDomains, autoErr := resolveProxyDialect(autoReq)
+	if autoErr != nil || selectedAuto.Name != defaultDialectName || strings.Join(autoDomains, ",") != "common,auto" {
+		t.Fatalf("expected auto proxy domain resolution, got %q %v %v", selectedAuto.Name, autoDomains, autoErr)
+	}
+	badAutoReq := httptest.NewRequest(http.MethodPost, "/", nil)
+	badAutoReq.Header.Set("X-Babel-Domains", "auto,")
+	if _, _, badErr := resolveProxyDialect(badAutoReq); badErr == nil {
+		t.Fatalf("expected trailing comma alongside auto to remain invalid")
+	}
 }
 
 // These mock providers test transport and structural preservation, not the

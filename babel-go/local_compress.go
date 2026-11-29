@@ -825,6 +825,18 @@ func compactJSONSchemaNode(node map[string]any, propKey string) bool {
 			mutated = true
 		}
 	}
+	if reqs, ok := node["required"].([]any); ok && len(reqs) == 0 {
+		delete(node, "required")
+		mutated = true
+	}
+	if dep, ok := node["deprecated"].(bool); ok && !dep {
+		delete(node, "deprecated")
+		mutated = true
+	}
+	if _, ok := node["$comment"].(string); ok {
+		delete(node, "$comment")
+		mutated = true
+	}
 	if props, ok := node["properties"].(map[string]any); ok {
 		for k, rawChild := range props {
 			if child, ok := rawChild.(map[string]any); ok && compactJSONSchemaNode(child, k) {

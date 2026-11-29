@@ -627,3 +627,97 @@ func selectDomainGuidance(packs []DomainPack, text string) string {
 	}
 	return strings.Join(selected, "\n")
 }
+
+// DomainSuggestion describes an automatically matched domain dictionary
+// scored strictly locally by keyword triggers against source text.
+type DomainSuggestion struct {
+	Name           string   `json:"name"`
+	Label          string   `json:"label"`
+	Score          int      `json:"score"`
+	MatchedEntries []string `json:"matched_entries,omitempty"`
+}
+
+func suggestDomainsForText(text string, maxDomains int) []DomainSuggestion {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	if maxDomains <= 0 {
+		maxDomains = 2
+	}
+	ensureDomainsLoaded()
+	lower := strings.ToLower(text)
+	domainsMutex.RLock()
+	var suggestions []DomainSuggestion
+	for _, pack := range loadedDomains {
+		if pack.Name == "common" {
+			continue
+		}
+		totalScore := 0
+		var matched []string
+		for _, entry := range pack.Entries {
+			if s := domainEntryScore(entry, lower); s > 0 {
+				totalScore += s
+				matched = append(matched, entry.Canonical)
+			}
+		}
+		if totalScore < 6 {
+			continue
+		}
+		suggestions = append(suggestions, DomainSuggestion{
+			Name:           pack.Name,
+			Label:          pack.Label,
+			Score:          totalScore,
+			MatchedEntries: matched,
+		})
+	}
+	domainsMutex.RUnlock()
+	sort.Slice(suggestions, func(i, j int) bool {
+		if suggestions[i].Score != suggestions[j].Score {
+			return suggestions[i].Score > suggestions[j].Score
+		}
+		return suggestions[i].Name < suggestions[j].Name
+	})
+	if len(suggestions) > maxDomains {
+		suggestions = suggestions[:maxDomains]
+	}
+	return suggestions
+}
+
+func filterAndHasAutoDomainNames(names []string) ([]string, bool) {
+	hasAuto := false
+	filtered := make([]string, 0, len(names))
+	for _, raw := range names {
+		if strings.EqualFold(strings.TrimSpace(raw), "auto") {
+			hasAuto = true
+			continue
+		}
+		filtered = append(filtered, raw)
+	}
+	return filtered, hasAuto
+}
+
+func expandAutoDomainNames(names []string, text string) []string {
+	filtered, hasAuto := filterAndHasAutoDomainNames(names)
+	if !hasAuto {
+		return names
+	}
+	seen := make(map[string]bool, len(filtered)+2)
+	out := make([]string, 0, len(filtered)+2)
+	for _, n := range filtered {
+		trimmed := strings.TrimSpace(n)
+		if trimmed != "" {
+			seen[trimmed] = true
+		}
+		out = append(out, n)
+	}
+	if strings.TrimSpace(text) == "" {
+		return out
+	}
+	for _, s := range suggestDomainsForText(text, 2) {
+		if !seen[s.Name] {
+			seen[s.Name] = true
+			out = append(out, s.Name)
+		}
+	}
+	return out
+}

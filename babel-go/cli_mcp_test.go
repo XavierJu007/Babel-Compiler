@@ -87,8 +87,8 @@ func TestMCPProtocolLifecycleAndToolsList(t *testing.T) {
 	if err := json.Unmarshal([]byte(outLines[2]), &listResp); err != nil {
 		t.Fatalf("decode tools/list response: %v", err)
 	}
-	if len(listResp.Result.Tools) != 3 {
-		t.Fatalf("expected 3 MCP tools, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 4 {
+		t.Fatalf("expected 4 MCP tools, got %d", len(listResp.Result.Tools))
 	}
 	seen := make(map[string]bool)
 	for _, tool := range listResp.Result.Tools {
@@ -97,10 +97,34 @@ func TestMCPProtocolLifecycleAndToolsList(t *testing.T) {
 			t.Fatalf("tool %s missing inputSchema", tool.Name)
 		}
 	}
-	for _, want := range []string{"babel_compile", "babel_validate", "babel_proxy_status"} {
+	for _, want := range []string{"babel_compile", "babel_analyze", "babel_validate", "babel_proxy_status"} {
 		if !seen[want] {
 			t.Fatalf("missing tool %s in tools/list", want)
 		}
+	}
+
+	analyzeCall := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"babel_analyze","arguments":{"text":"You are an autonomous coding agent. Always inspect callers and unit tests before editing any function signature, and never commit API keys or JWT secrets."}}}`
+	analyzeOut, analyzeErr, analyzeCode := runMCPConversation(t, nil, analyzeCall)
+	if analyzeCode != 0 || len(analyzeOut) != 1 {
+		t.Fatalf("babel_analyze failed: code=%d lines=%d err=%s", analyzeCode, len(analyzeOut), analyzeErr)
+	}
+	var callResp struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(analyzeOut[0]), &callResp); err != nil || callResp.Result.IsError || len(callResp.Result.Content) == 0 {
+		t.Fatalf("decode babel_analyze envelope: err=%v raw=%s", err, analyzeOut[0])
+	}
+	var parsedAnalysis PromptAnalysis
+	if err := json.Unmarshal([]byte(callResp.Result.Content[0].Text), &parsedAnalysis); err != nil {
+		t.Fatalf("decode babel_analyze payload: %v", err)
+	}
+	if parsedAnalysis.Language != "en" || len(parsedAnalysis.SuggestedDomains) == 0 || parsedAnalysis.SuggestedDomains[0].Name != "coding-agent" {
+		t.Fatalf("unexpected babel_analyze MCP output: %+v", parsedAnalysis)
 	}
 }
 

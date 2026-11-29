@@ -557,6 +557,198 @@
         ]
       }
     ]
+  },
+  {
+    "schema_version": 1,
+    "name": "coding-agent",
+    "label": "编程 Agent 与工具治理",
+    "version": 1,
+    "entries": [
+      {
+        "id": "read-before-edit",
+        "canonical": "修改前先读调用方与测试",
+        "aliases": [
+          "inspect callers",
+          "check signatures",
+          "read before edit"
+        ],
+        "triggers": [
+          "caller",
+          "signature",
+          "route",
+          "inspect",
+          "before modifying",
+          "pre-edit",
+          "调用方",
+          "签名"
+        ],
+        "use_when": [
+          "原文规范编程助手在改代码前必须核查调用方、签名、路由或既有测试"
+        ],
+        "preserve": [
+          "核查对象（调用方/函数签名/HTTP路由/测试）",
+          "先读后改的顺序"
+        ],
+        "do_not_merge_with": [
+          "先核查再修改与直接重构",
+          "建议参考与强制前置检查"
+        ],
+        "examples": [
+          {
+            "input": "Always inspect existing callers and tests before modifying any public function signature or HTTP route.",
+            "output": "pre-edit: inspect existing callers & tests before changing public func signature or HTTP route"
+          }
+        ]
+      },
+      {
+        "id": "scoped-diff",
+        "canonical": "改动严格限定范围且保留既有注释",
+        "aliases": [
+          "scoped edits",
+          "minimal diff",
+          "keep comments"
+        ],
+        "triggers": [
+          "scoped",
+          "unrelated",
+          "reformat",
+          "docstring",
+          "comment",
+          "unrelated files",
+          "最小改动",
+          "注释"
+        ],
+        "use_when": [
+          "原文限制代码修改仅作用于任务相关文件并禁止顺手格式化或删注释"
+        ],
+        "preserve": [
+          "任务范围限定",
+          "禁止重排无关文件与删既有注释/文档字符串的例外条件"
+        ],
+        "do_not_merge_with": [
+          "最小范围修改与禁止修复错误",
+          "保留既有注释与不写新文档"
+        ],
+        "examples": [
+          {
+            "input": "Keep edits strictly scoped to files related to the task; do not reformat unrelated files or delete existing comments/docstrings.",
+            "output": "keep edits scoped to task files; do not reformat unrelated files or delete existing comments/docstrings"
+          }
+        ]
+      },
+      {
+        "id": "destructive-guards",
+        "canonical": "高危命令与不可逆操作需明确确认",
+        "aliases": [
+          "destructive git",
+          "force push",
+          "explicit confirmation"
+        ],
+        "triggers": [
+          "git reset",
+          "push --force",
+          "branch deletion",
+          "destructive",
+          "drop table",
+          "rollback",
+          "高危操作",
+          "强推"
+        ],
+        "use_when": [
+          "原文限制破坏性 Git、数据库或不可逆运维命令必须先获明确确认"
+        ],
+        "preserve": [
+          "精确命令名与参数（如 git reset --hard、push --force）",
+          "仅在用户明确确认/要求时放行的例外条件"
+        ],
+        "do_not_merge_with": [
+          "需确认才可执行与绝对禁止",
+          "禁止与建议避免"
+        ],
+        "examples": [
+          {
+            "input": "Never run destructive git commands such as git reset --hard, push --force, or branch deletion without explicit user confirmation.",
+            "output": "never run destructive git (git reset --hard, push --force, branch deletion) without explicit user confirmation"
+          }
+        ]
+      },
+      {
+        "id": "verification-truthfulness",
+        "canonical": "改后实测并仅报告可观测结果",
+        "aliases": [
+          "run tests",
+          "observed output",
+          "exact counts"
+        ],
+        "triggers": [
+          "unit test",
+          "linter",
+          "test suite",
+          "observed",
+          "exact",
+          "verify",
+          "regression",
+          "单测",
+          "真实输出"
+        ],
+        "use_when": [
+          "原文要求修改后运行测试/检查工具并如实汇报实测结果、禁止虚构通过计数"
+        ],
+        "preserve": [
+          "必跑检查项（如 unit test suite、linter）",
+          "仅报告精确观测计数的诚实边界"
+        ],
+        "do_not_merge_with": [
+          "执行验证与假设通过",
+          "局部筛选测试与全量通过"
+        ],
+        "examples": [
+          {
+            "input": "After editing code, run the full unit test suite and linter, and report only exact observed output counts.",
+            "output": "post-edit: run full unit test suite & linter; report only exact observed counts"
+          }
+        ]
+      },
+      {
+        "id": "tool-secrets-budget",
+        "canonical": "密钥防泄漏与工具调用契约约束",
+        "aliases": [
+          "redact secrets",
+          "tool timeout",
+          "idempotency"
+        ],
+        "triggers": [
+          "api key",
+          "jwt",
+          "credentials",
+          "redact",
+          "secret",
+          "tool",
+          "timeout",
+          "mcp",
+          "token",
+          "密钥",
+          "脱敏"
+        ],
+        "use_when": [
+          "原文规定禁止提交或记录密钥/令牌，或约束工具路由、超时与重试上限"
+        ],
+        "preserve": [
+          "敏感凭据类型（API keys、JWT tokens、database credentials 等）",
+          "工具名称、超时阈值、重试次数与幂等键"
+        ],
+        "do_not_merge_with": [
+          "脱敏日志与禁止记录任何日志",
+          "重试上限与单次超时"
+        ],
+        "examples": [
+          {
+            "input": "Never commit secrets, API keys, JWT tokens, or database credentials; redact them immediately if spotted in logs.",
+            "output": "never commit secrets/API keys/JWT tokens/DB credentials; redact immediately if seen in logs"
+          }
+        ]
+      }
+    ]
   }
 ]
 

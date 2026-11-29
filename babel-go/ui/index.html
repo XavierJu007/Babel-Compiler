@@ -183,6 +183,7 @@
                 <div class="pane-actions">
                     <button id="clearInputBtn" type="button" class="btn" onclick="clearCompileInput()" title="清空输入与当前结果">清空</button>
                     <button id="pasteCompileBtn" type="button" class="btn" onclick="pasteAndCompile()" title="从剪贴板粘贴并立即编译">粘贴并编译</button>
+                    <button id="analyzePromptBtn" type="button" class="btn" onclick="runPromptAnalysis()" title="零 LLM 成本诊断 Token 构成、本地可省空间与推荐领域">诊断潜力</button>
                     <select id="compileStrategy" class="select-dark" onchange="updateCompileOptionsHint()" title="auto：短文本(<180字或<80tok)与JSON走<1ms本地策略，超长文本(>2000字)自动并行；local：<1ms零LLM；deep：强制LLM" style="padding: 4px 8px; font-size: 12px;">
                         <option value="auto" selected>自动策略 · 短直通/长并行</option>
                         <option value="local">极速本地 · &lt;1ms</option>
@@ -195,6 +196,7 @@
                     <button id="stopBtn" type="button" class="btn btn-danger hidden" onclick="cancelCompile()" title="中止正在进行的编译请求">停止</button>
                 </div>
             </div>
+            <div id="promptInsightBar" class="insight-bar hidden" role="status" aria-live="polite"></div>
             <textarea id="rawInput" class="code-area" oninput="updateInputCount()" placeholder="在这里粘贴提示词、工作流程或 SOP。&#10;&#10;主体、条件、例外与约束，将被整理成紧凑的语义树。"></textarea>
         </section>
 

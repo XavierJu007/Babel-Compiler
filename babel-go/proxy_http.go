@@ -136,6 +136,108 @@ var (
 	proxyCompileLatency proxyLatencyTracker
 )
 
+type proxyRoleCounters struct {
+	origTokens   atomic.Uint64
+	savedTokens  atomic.Uint64
+	adoptedCount atomic.Uint64
+}
+
+type proxyProtocolCounters struct {
+	requests    atomic.Uint64
+	savedTokens atomic.Uint64
+}
+
+var proxyBreakdown = struct {
+	roles map[string]*proxyRoleCounters
+	proto map[string]*proxyProtocolCounters
+}{
+	roles: map[string]*proxyRoleCounters{
+		"system":      {},
+		"user":        {},
+		"tools":       {},
+		"tool_result": {},
+	},
+	proto: map[string]*proxyProtocolCounters{
+		"openai":    {},
+		"anthropic": {},
+		"gemini":    {},
+	},
+}
+
+func normalizeProxyBreakdownRole(role string) string {
+	lower := strings.ToLower(strings.TrimSpace(role))
+	switch {
+	case lower == "tool_result":
+		return "tool_result"
+	case strings.HasPrefix(lower, "tool"):
+		return "tools"
+	case lower == "system" || lower == "developer":
+		return "system"
+	default:
+		return "user"
+	}
+}
+
+func recordProxyRoleSavings(role string, origTok, savedTok int) {
+	if savedTok <= 0 {
+		return
+	}
+	counters, ok := proxyBreakdown.roles[normalizeProxyBreakdownRole(role)]
+	if !ok {
+		return
+	}
+	if origTok > 0 {
+		counters.origTokens.Add(uint64(origTok))
+	}
+	counters.savedTokens.Add(uint64(savedTok))
+	counters.adoptedCount.Add(1)
+}
+
+func recordProxyProtocolStats(protocol string, savedTok int) {
+	counters, ok := proxyBreakdown.proto[strings.ToLower(strings.TrimSpace(protocol))]
+	if !ok {
+		return
+	}
+	counters.requests.Add(1)
+	if savedTok > 0 {
+		counters.savedTokens.Add(uint64(savedTok))
+	}
+}
+
+func proxyBreakdownSnapshot() map[string]any {
+	rolesOut := make(map[string]map[string]uint64, len(proxyBreakdown.roles))
+	for name, c := range proxyBreakdown.roles {
+		rolesOut[name] = map[string]uint64{
+			"orig_tokens":   c.origTokens.Load(),
+			"saved_tokens":  c.savedTokens.Load(),
+			"adopted_count": c.adoptedCount.Load(),
+		}
+	}
+	protoOut := make(map[string]map[string]uint64, len(proxyBreakdown.proto))
+	for name, c := range proxyBreakdown.proto {
+		protoOut[name] = map[string]uint64{
+			"requests":     c.requests.Load(),
+			"saved_tokens": c.savedTokens.Load(),
+		}
+	}
+	return map[string]any{
+		"by_role":     rolesOut,
+		"by_protocol": protoOut,
+	}
+}
+
+func resetProxyBreakdownMetrics() {
+	for _, c := range proxyBreakdown.roles {
+		c.origTokens.Store(0)
+		c.savedTokens.Store(0)
+		c.adoptedCount.Store(0)
+	}
+	for _, c := range proxyBreakdown.proto {
+		c.requests.Store(0)
+		c.savedTokens.Store(0)
+	}
+}
+
 func recordProxyCompileLatency(elapsedMS int64) {
 	if elapsedMS < 0 {
 		elapsedMS = 0

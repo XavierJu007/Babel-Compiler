@@ -558,3 +558,105 @@ func TestProxyROIAccountingAndCachedTokens(t *testing.T) {
 		t.Fatalf("expected ROI 账本 and 协议路由 in -proxy-status output:\n%s", stdout.String())
 	}
 }
+
+func TestProxyRoleBreakdownAndSchemaSavingsAccounting(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	proxyLocalFastPath = true
+	proxyCompressToolResults = true
+	proxyAsyncWarmup = false
+	proxyMinRunes = 40
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		if len(body.Messages) > 0 && body.Messages[0].Content == verifyGatePrompt {
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+			return
+		}
+		if len(body.Messages) > 1 && strings.Contains(body.Messages[1].Content, `"original"`) {
+			writeModelContent(w, "Billing actions require audit logging across all regions pre-settlement.")
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-bd","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":40,"completion_tokens":2}}`))
+	}))
+	defer upstream.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "bd",
+		Profiles: map[string]Profile{
+			"bd": {Name: "bd", BaseURL: upstream.URL + "/v1", Model: "mock-model", APIKey: "mock-key", TokenEncoding: "o200k_base", UpstreamOpenAI: upstream.URL},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reqBody := `{
+		"model": "mock-model",
+		"messages": [
+			{"role": "system", "content": "<!-- strip comment -->\n---\nPlease note that all billing actions require audit logging across every single region before settlement."},
+			{"role": "tool", "tool_call_id": "t1", "content": "\u001b[32mExit code: 0\u001b[0m\n{\n  \"status\": \"ok\",\n  \"records\": [\n    {\n      \"id\": \"r-101\",\n      \"amount\": 250\n    }\n  ]\n}\n"},
+			{"role": "user", "content": "step 2"},
+			{"role": "assistant", "content": "ok"},
+			{"role": "tool", "tool_call_id": "t2", "content": "latest tool kept"}
+		],
+		"tools": [{
+			"type": "function",
+			"function": {
+				"name": "lookup_order",
+				"description": "Fetch order metadata",
+				"parameters": {
+					"$schema": "https://json-schema.org/draft/2020-12/schema",
+					"$comment": "internal schema comment that adds bloat",
+					"type": "object",
+					"required": [],
+					"additionalProperties": false,
+					"properties": {
+						"order_id": {"type": "string", "title": "order_id", "deprecated": false, "description": ""}
+					}
+				}
+			}
+		}]
+	}`
+
+	mux := newServerMux()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(reqBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer downstream-key")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("proxy status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("X-Babel-Status") != "adopted" {
+		t.Fatalf("expected adopted status, got %q", rec.Header().Get("X-Babel-Status"))
+	}
+	if savedHdr := rec.Header().Get("X-Babel-Saved-Tokens"); savedHdr == "" || savedHdr == "0" {
+		t.Fatalf("expected positive X-Babel-Saved-Tokens reflecting role + schema savings, got %q", savedHdr)
+	}
+
+	drainAsyncLogRedaction(time.Second)
+	snap := proxyBreakdownSnapshot()
+	byRole := snap["by_role"].(map[string]map[string]uint64)
+	if byRole["system"]["saved_tokens"] == 0 || byRole["tools"]["saved_tokens"] == 0 || byRole["tool_result"]["saved_tokens"] == 0 {
+		t.Fatalf("expected positive system, tools, and tool_result saved_tokens, got %+v", byRole)
+	}
+	byProto := snap["by_protocol"].(map[string]map[string]uint64)
+	if byProto["openai"]["requests"] != 1 || byProto["openai"]["saved_tokens"] == 0 {
+		t.Fatalf("expected openai protocol stats recorded, got %+v", byProto)
+	}
+
+	// Verify /healthz & -proxy-status expose breakdown cleanly
+	liveSrv := httptest.NewServer(mux)
+	defer liveSrv.Close()
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"-proxy-status", "-serve", strings.TrimPrefix(liveSrv.URL, "http://")}, strings.NewReader(""), true, &stdout, &stderr); code != 0 {
+		t.Fatalf("-proxy-status failed: code=%d err=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "分角色节省:") || !strings.Contains(stdout.String(), "tools=-") {
+		t.Fatalf("expected 分角色节省 in -proxy-status, got:\n%s", stdout.String())
+	}
+}

@@ -45,6 +45,7 @@ func runCLIMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "用法: babel mcp [-profile 方案] [-strategy auto|local|deep]\n\n")
 		fmt.Fprintf(stderr, "以标准输入/输出（stdio）JSON-RPC 2.0 MCP Server 模式运行，暴露工具：\n")
 		fmt.Fprintf(stderr, "  babel_compile       语义编译原文（支持 auto/local/deep 与严格门禁）\n")
+		fmt.Fprintf(stderr, "  babel_analyze       零 LLM 成本诊断 Token 构成、本地无损压缩空间与推荐领域\n")
 		fmt.Fprintf(stderr, "  babel_validate      独立校验原文与候选文本的语义保真度\n")
 		fmt.Fprintf(stderr, "  babel_proxy_status  查询本机环回地址透明代理的 /healthz 状态与 ROI 账本\n\n参数:\n")
 		fs.PrintDefaults()
@@ -214,6 +215,20 @@ func mcpToolDefinitions() []map[string]any {
 			},
 		},
 		{
+			"name":        "babel_analyze",
+			"description": "Zero-LLM pre-flight prompt analysis: token count, protected literals ratio, lossless fast-path savings, recommended strategy, and suggested domain dictionaries.",
+			"inputSchema": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"text"},
+				"properties": map[string]any{
+					"text":           map[string]any{"type": "string", "description": "Prompt text to inspect"},
+					"token_encoding": map[string]any{"type": "string", "enum": []string{"estimate", "cl100k_base", "o200k_base"}},
+					"profile":        map[string]any{"type": "string"},
+				},
+			},
+		},
+		{
 			"name":        "babel_validate",
 			"description": "Validate semantic preservation between an original prompt and a compiled candidate without re-compiling.",
 			"inputSchema": map[string]any{
@@ -341,6 +356,31 @@ func handleMCPToolsCall(rawParams json.RawMessage, defaultProfile, defaultStrate
 			return makeMCPToolResult(payload, true), nil
 		}
 		return makeMCPToolResult(res, false), nil
+
+	case "babel_analyze":
+		var a struct {
+			Text          string `json:"text"`
+			TokenEncoding string `json:"token_encoding"`
+			Profile       string `json:"profile"`
+		}
+		if err := decodeMCPToolArgs(params.Arguments, &a); err != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_analyze: %v", err)}
+		}
+		var profilePtr *Profile
+		profName := firstNonEmpty(strings.TrimSpace(a.Profile), defaultProfile)
+		if profName != "" || strings.TrimSpace(a.TokenEncoding) == "" {
+			cfg := loadConfig()
+			if prof, profErr := resolveCompileProfile(cfg, CompileReq{Profile: profName}); profErr == nil {
+				profilePtr = &prof
+			} else if strings.TrimSpace(a.Profile) != "" {
+				return makeMCPToolResult(map[string]any{"error": profErr.Error()}, true), nil
+			}
+		}
+		analysis, err := analyzePrompt(a.Text, a.TokenEncoding, profilePtr)
+		if err != nil {
+			return makeMCPToolResult(map[string]any{"error": err.Error()}, true), nil
+		}
+		return makeMCPToolResult(analysis, false), nil
 
 	case "babel_validate":
 		var a struct {

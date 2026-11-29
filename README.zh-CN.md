@@ -80,7 +80,12 @@ go build -o bin/babel ./babel-go
 # 只读体检：检查配置文件、env:VAR 凭据（不泄密）、思考开关、出站边界、缓存健康、运行中代理与可选 1-token 上游探测
 ./babel doctor -probe -json
 
-# 原生 stdio JSON-RPC 2.0 MCP Server（向 Claude Desktop/Cursor 等暴露 babel_compile / babel_validate / babel_proxy_status）
+# 零 LLM / 零密钥压缩潜力诊断（字面量占比、本地可省空间、推荐策略、预估回本轮次与领域自动推荐）
+./babel analyze -f prompt.md -encoding o200k_base
+./babel analyze -glob 'prompts/**/*.md' -json
+./babel -f agent.md -domains auto -gate
+
+# 原生 stdio JSON-RPC 2.0 MCP Server（向 Claude Desktop/Cursor 等暴露 babel_compile / babel_analyze / babel_validate / babel_proxy_status）
 ./babel mcp -profile deepseek -strategy auto
 
 # 生成/安装本机环回用户级后台代理服务（macOS launchd / Linux systemd --user / Windows 任务计划）
@@ -126,7 +131,7 @@ Homebrew（macOS/Linux）与 Scoop（Windows）打包清单位于 [packaging/](p
 
 **编译使用已保存方案，最终执行使用请求体中的 `model`。** 上游 Key 必须由调用方提供，代理不会借用编译 Key。
 
-代理只替换对应文本字段，保留消息角色、工具结构、查询参数与业务请求头；模型响应（含长 SSE 流）直接透传，不额外回译。Tier-0.5 确定性结构无损压缩（<1ms、零 LLM 成本：ANSI CSI/OSC 清理与 `\r` 进度行折叠、代码块外多行嵌合 JSON 紧凑化、XML 包装紧凑化、Markdown 列表/表格压缩与未加锁 Schema 默认元数据瘦身）支持对历史轮次工具输出瘦身（`-compress-tool-results`，保留最近 2 条），同时严格遵循跨段 Prompt Cache 前缀顺序（含 Anthropic `tools -> system -> messages` 断点保护 `skip_cache_control=true`）、持久化校验缓存（`valcache-v1`）与含章节 hint 指纹的分块缓存。响应诊断头（`X-Babel-Original-Tokens`、`X-Babel-Saved-Tokens`）与真实成本闭环通过 `GET /healthz`、`GET /api/logs`、`-proxy-status` 与 Web 看板输出 `net_saved_tokens`、`upstream_cached_tokens` 与基于单价估算的 `net_saved_usd` / `roi_multiple`（Web 端支持一键 USD 费率预设、安全逐行 diff 对照视图与脱敏 JSON/CSV 会话账单导出）。同时支持 `X-Babel-Dry-Run: true`、`X-Babel-Bypass: 1`、`X-Babel-Compile-Budget`、`X-Babel-Skip-Cache-Control`、`X-Babel-Compress-Tool-Results`、运行时清空缓存与 `POST /api/shutdown` 优雅退出。[完整接入与回退规则](docs/usage/validation.md#4-代理使用)。
+代理只替换对应文本字段，保留消息角色、工具结构、查询参数与业务请求头；模型响应（含长 SSE 流）直接透传，不额外回译。Tier-0.5 确定性结构无损压缩（<1ms、零 LLM 成本：ANSI CSI/OSC 清理与 `\r` 进度行折叠、代码块外多行嵌合 JSON 紧凑化、XML 包装紧凑化、Markdown 列表/表格压缩与未加锁 Schema 样板元数据剪枝含 `$schema`/`$comment`/空 `required`/`deprecated:false`）支持对历史轮次工具输出（`-compress-tool-results`，保留最近 2 条）及工具 Schema 瘦身，同时严格遵循跨段 Prompt Cache 前缀顺序（含 Anthropic `tools -> system -> messages` 断点保护 `skip_cache_control=true`）、持久化校验缓存（`valcache-v1`）、内置 `coding-agent` 领域包与 `X-Babel-Domains: auto` 自动领域路由以及含章节 hint 指纹的分块缓存。响应诊断头（`X-Babel-Original-Tokens`、`X-Babel-Saved-Tokens`）与真实成本闭环通过 `GET /healthz`、`GET /api/logs`、`-proxy-status` 与 Web 看板输出 `net_saved_tokens`、`upstream_cached_tokens`、分角色/分协议节省归因（`system`/`tools`/`tool_result`/`user`）与基于单价估算的 `net_saved_usd` / `roi_multiple`（Web 端支持「诊断潜力」预分析 `/api/analyze`、一键 USD 费率预设、安全逐行 diff 对照视图与脱敏 JSON/CSV 会话账单导出）。同时支持 `X-Babel-Dry-Run: true`、`X-Babel-Bypass: 1`、`X-Babel-Compile-Budget`、`X-Babel-Skip-Cache-Control`、`X-Babel-Compress-Tool-Results`、运行时清空缓存与 `POST /api/shutdown` 优雅退出。[完整接入与回退规则](docs/usage/validation.md#4-代理使用)。
 
 ### 为什么调用编译器反而能省钱？（成本与回本账）
 
