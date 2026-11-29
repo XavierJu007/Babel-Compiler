@@ -302,8 +302,8 @@ func makeCacheKey(dialect Dialect, p Profile, text string) string {
 		guidanceDigest = sha256Hex(dialect.Guidance)
 	}
 	credentialDigest := emptyStringSHA256
-	if p.APIKey != "" {
-		credentialDigest = sha256Hex(p.APIKey)
+	if resolvedKey := resolveAPIKeyBestEffort(p.APIKey); resolvedKey != "" {
+		credentialDigest = sha256Hex(resolvedKey)
 	}
 	identity := struct {
 		Version          string
@@ -337,8 +337,8 @@ func makeChunkCacheKey(dialect Dialect, p Profile, chunkText, chunkRole string, 
 		guidanceDigest = sha256Hex(dialect.Guidance)
 	}
 	credentialDigest := emptyStringSHA256
-	if p.APIKey != "" {
-		credentialDigest = sha256Hex(p.APIKey)
+	if resolvedKey := resolveAPIKeyBestEffort(p.APIKey); resolvedKey != "" {
+		credentialDigest = sha256Hex(resolvedKey)
 	}
 	identity := struct {
 		Version          string

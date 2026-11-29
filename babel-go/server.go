@@ -14,12 +14,30 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
 
 //go:embed index.html
 var indexHTML string
+
+var (
+	serverShutdownMu sync.Mutex
+	serverShutdownFn func()
+)
+
+func setServerShutdownFunc(fn func()) func() {
+	serverShutdownMu.Lock()
+	prev := serverShutdownFn
+	serverShutdownFn = fn
+	serverShutdownMu.Unlock()
+	return func() {
+		serverShutdownMu.Lock()
+		serverShutdownFn = prev
+		serverShutdownMu.Unlock()
+	}
+}
 
 func openBrowser(url string) {
 	var cmd *exec.Cmd
@@ -532,6 +550,24 @@ func newServerMux() *http.ServeMux {
 	})
 
 	mux.HandleFunc("/api/compile/stream", compileStreamHandler)
+	mux.HandleFunc("/api/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			json.NewEncoder(w).Encode(map[string]string{"detail": "仅支持 POST"})
+			return
+		}
+		serverShutdownMu.Lock()
+		fn := serverShutdownFn
+		serverShutdownMu.Unlock()
+		if fn == nil {
+			json.NewEncoder(w).Encode(map[string]string{"status": "no_active_server"})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]string{"status": "shutting_down"})
+		time.AfterFunc(80*time.Millisecond, fn)
+	})
 	mux.HandleFunc("/v1/chat/completions", openAIProxyHandler)
 	mux.HandleFunc("/v1/responses", openAIResponsesProxyHandler)
 	mux.HandleFunc("/v1/messages", anthropicProxyHandler)
@@ -570,39 +606,39 @@ func startServer(preferredAddr string, autoOpen bool) {
 	}
 }
 
-func startServerWithOptions(opts serverStartOpts) error {
+func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan error, error) {
 	if profName := strings.TrimSpace(opts.DefaultProfile); profName != "" {
 		cfg := loadConfig()
 		if _, exists := cfg.Profiles[profName]; !exists {
-			return fmt.Errorf("配置方案不存在: %s", profName)
+			return "", nil, nil, fmt.Errorf("配置方案不存在: %s", profName)
 		}
 	}
 	for _, rawUp := range []*string{opts.UpstreamURL, opts.UpstreamOpenAI, opts.UpstreamAnthropic, opts.UpstreamGemini} {
 		if rawUp != nil && strings.TrimSpace(*rawUp) != "" {
 			if err := validateOutboundURL(strings.TrimSpace(*rawUp)); err != nil {
-				return fmt.Errorf("上游地址无效: %v", err)
+				return "", nil, nil, fmt.Errorf("上游地址无效: %v", err)
 			}
 		}
 	}
 	if opts.ReasoningEffort != nil {
 		if err := validateReasoningEffort(*opts.ReasoningEffort); err != nil {
-			return err
+			return "", nil, nil, err
 		}
 	}
 	if opts.CompileBudget != nil {
 		if _, err := parseStrictProxyDuration(*opts.CompileBudget); err != nil {
-			return err
+			return "", nil, nil, err
 		}
 	}
 
 	ln, actualAddr, err := bindAvailableListener(opts.PreferredAddr)
 	if err != nil {
-		return err
+		return "", nil, nil, err
 	}
 	handler, err := newServerHandler(actualAddr)
 	if err != nil {
 		_ = ln.Close()
-		return err
+		return "", nil, nil, err
 	}
 
 	// 服务端模式才启用代理提速默认值；显式环境变量与 CLI 会话标志按顺序覆盖这里的默认。
@@ -621,22 +657,15 @@ func startServerWithOptions(opts serverStartOpts) error {
 			CompressDeveloper: opts.CompressDeveloper,
 		}); err != nil {
 			_ = ln.Close()
-			return err
+			return "", nil, nil, err
 		}
 	}
 
 	setServerRuntimeOverridesWithUpstreams(opts.DefaultProfile, opts.UpstreamURL, opts.UpstreamOpenAI, opts.UpstreamAnthropic, opts.UpstreamGemini, opts.DisableThinking, opts.ReasoningEffort)
-	defer resetServerRuntimeOverrides()
-
 	proxyTerminalLogEnabled.Store(!opts.Quiet)
-	defer proxyTerminalLogEnabled.Store(false)
-
-	// 服务端模式下日志脱敏移到后台 goroutine，避免大文本每块同步跑正则。
+	prevLogRedactAsync := logRedactAsync.Load()
 	startAsyncLogRedaction()
-
-	// 服务端模式才启用异步落盘；退出前会强制刷盘，不丢缓存。
 	stopCacheFlusher := startAsyncCacheFlusher(500 * time.Millisecond)
-	defer stopCacheFlusher()
 
 	srv := &http.Server{
 		Handler:           handler,
@@ -644,6 +673,44 @@ func startServerWithOptions(opts serverStartOpts) error {
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20, // 1 MiB；WriteTimeout 留空以支持长 SSE 流。
 	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Serve(ln)
+	}()
+
+	var stopOnce sync.Once
+	shutdown := func() {
+		stopOnce.Do(func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(shutdownCtx)
+			<-errCh
+			drainShadowWarmup(3 * time.Second)
+			drainAsyncLogRedaction(2 * time.Second)
+			logRedactAsync.Store(prevLogRedactAsync)
+			sharedOutboundTransport.CloseIdleConnections()
+			sharedProxyOutboundTransport.CloseIdleConnections()
+			stopCacheFlusher()
+			proxyTerminalLogEnabled.Store(false)
+			resetServerRuntimeOverrides()
+		})
+	}
+	return actualAddr, shutdown, errCh, nil
+}
+
+func startServerWithOptions(opts serverStartOpts) error {
+	actualAddr, shutdown, errCh, err := startEmbeddedProxyServer(opts)
+	if err != nil {
+		return err
+	}
+	defer shutdown()
+
+	manualStopCh := make(chan struct{})
+	var manualOnce sync.Once
+	restoreShutdown := setServerShutdownFunc(func() {
+		manualOnce.Do(func() { close(manualStopCh) })
+	})
+	defer restoreShutdown()
 
 	webURL := "http://" + actualAddr
 	if !opts.Quiet {
@@ -697,26 +764,13 @@ func startServerWithOptions(opts serverStartOpts) error {
 	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
 
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- srv.Serve(ln)
-	}()
-
 	select {
 	case err := <-errCh:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			return fmt.Errorf("服务异常退出: %w", err)
 		}
+	case <-manualStopCh:
 	case <-sigCtx.Done():
-		// 停止接收新连接，给在途请求（含 SSE）15s 收尾时间，再排空预热与日志并刷缓存。
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
-		<-errCh
-		drainShadowWarmup(3 * time.Second)
-		drainAsyncLogRedaction(2 * time.Second)
-		sharedOutboundTransport.CloseIdleConnections()
-		sharedProxyOutboundTransport.CloseIdleConnections()
 	}
 	return nil
 }

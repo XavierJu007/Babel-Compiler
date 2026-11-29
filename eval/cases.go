@@ -5,3 +5,6 @@ import _ "embed"
 
 //go:embed cases.jsonl
 var Cases []byte
+
+//go:embed parity_cases.jsonl
+var ParityCases []byte

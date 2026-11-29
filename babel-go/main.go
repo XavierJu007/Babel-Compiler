@@ -51,6 +51,9 @@ func main() {
 }
 
 func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "wrap" {
+		return runCLIWrap(args[1:], stdin, stdout, stderr)
+	}
 	fs := flag.NewFlagSet("babel", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
@@ -71,6 +74,10 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 	quiet := fs.Bool("q", false, "静默模式，仅输出纯文本")
 	file := fs.String("f", "", "从文件读取输入")
 	outputPath := fs.String("o", "", "将编译结果或 -json 载荷以无 BOM UTF-8 原子写入指定文件（失败时不写盘）")
+	globPattern := fs.String("glob", "", "批量匹配输入文件（支持 ** 递归），需配合 -out-dir 输出到目标目录")
+	outDir := fs.String("out-dir", "", "配合 -glob 使用的批量输出目录（按相对路径写盘）")
+	showDiff := fs.Bool("diff", false, "在 stderr 输出紧凑行级对照 diff（保持 stdout 纯净供管道复用）")
+	completionShell := fs.String("completion", "", "输出指定 Shell 的命令自动补全脚本并退出：bash | zsh | powershell")
 	apiKey := fs.String("api-key", "", "指定 API Key")
 	baseURL := fs.String("base-url", "", "指定编译/校验请求 URL（以 /v1 或主机根结尾时自动补全 /chat/completions，其它完整路径按原样发送）")
 	model := fs.String("model", "", "指定编译器模型名称")
@@ -98,11 +105,13 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 	saveCfg := fs.Bool("save-config", false, "保存当前参数为配置方案")
 
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "用法: babel [参数] [文本]\n\n常用工作流:\n")
+		fmt.Fprintf(stderr, "用法: babel [参数] [文本]  |  babel wrap [代理参数] -- <命令> [参数...]\n\n常用工作流:\n")
+		fmt.Fprintf(stderr, "  babel wrap -- claude                               自动拉起/复用透明代理并启动 Claude Code/Codex/Gemini CLI\n")
 		fmt.Fprintf(stderr, "  babel -f prompt.md -gate -o prompt.babel.txt      默认 auto 策略编译并严格校验，原子写盘\n")
+		fmt.Fprintf(stderr, "  babel -glob 'prompts/**/*.md' -out-dir dist -gate  递归批量编译目录并在任一失败时退出非零\n")
 		fmt.Fprintf(stderr, "  babel -serve 127.0.0.1:8080 -profile myprof -dry-run  启动透明代理（会话覆盖配置，观察模式）\n")
-		fmt.Fprintf(stderr, "  babel -proxy-status -serve 127.0.0.1:8080          查看代理实时健康状态、延迟 SLA 与节省统计\n")
-		fmt.Fprintf(stderr, "  babel -list-profiles [-json]                       列出所有已保存模型方案（密钥自动脱敏）\n")
+		fmt.Fprintf(stderr, "  babel -proxy-status -serve 127.0.0.1:8080          查看代理实时健康状态、SLA 与 ROI 账本\n")
+		fmt.Fprintf(stderr, "  babel -list-profiles [-json]                       列出所有已保存模型方案（支持 env:VAR 密钥引用）\n")
 		fmt.Fprintf(stderr, "  babel -clear-cache                                 清空运行期磁盘与内存缓存\n\n全部参数:\n")
 		fs.PrintDefaults()
 	}
@@ -126,6 +135,15 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 			return 0
 		}
 		fmt.Fprintf(stdout, "Babel %s (%s, %s/%s, %s)\n", version, commit, runtime.GOOS, runtime.GOARCH, runtime.Version())
+		return 0
+	}
+
+	if strings.TrimSpace(*completionShell) != "" {
+		script, err := renderCLICompletion(*completionShell)
+		if err != nil {
+			return writeCLIError(stderr, stdout, *jsonOut, err.Error())
+		}
+		fmt.Fprint(stdout, script)
 		return 0
 	}
 
@@ -311,6 +329,33 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 		return 0
 	}
 
+	if strings.TrimSpace(*globPattern) != "" {
+		var domainNames []string
+		if strings.TrimSpace(*domains) != "" {
+			domainNames = strings.Split(*domains, ",")
+		}
+		baseReq := CompileReq{
+			Mode:            *mode,
+			Domains:         domainNames,
+			Verify:          *verify,
+			StrictGate:      *strictGate,
+			NoCache:         *noCache,
+			Profile:         *profileName,
+			APIKey:          *apiKey,
+			BaseURL:         *baseURL,
+			Model:           *model,
+			Strategy:        *strategy,
+			ParallelChunks:  *parallelChunks,
+			TokenEncoding:   *tokenEncoding,
+			ValidationMode:  *validationMode,
+			ReaderProfile:   readerOverride,
+			AuditProfile:    auditOverride,
+			DisableThinking: disableThinkingOverride,
+			ReasoningEffort: reasoningEffortOverride,
+		}
+		return runCLIGlobBatch(*globPattern, *outDir, baseReq, *quiet, *jsonOut, stdout, stderr)
+	}
+
 	input, hasInput, err := readCLIInput(fs.Args(), *file, stdin, stdinIsTTY)
 	if err != nil {
 		if *jsonOut {
@@ -374,39 +419,7 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 		DisableThinking: disableThinkingOverride,
 		ReasoningEffort: reasoningEffortOverride,
 	}
-	res, err := doCompile(compileReq)
-	if err != nil && *strictGate && !*noCache && res.CacheHit {
-		var validationErr *ValidationError
-		if errors.As(err, &validationErr) && validationErr.Validation.Status == "failed" {
-			if !*quiet && !*jsonOut {
-				fmt.Fprintln(stderr, "[提示] 缓存候选未通过严格门禁，正在跳过旧缓存重新编译...")
-			}
-			retryReq := compileReq
-			retryReq.NoCache = true
-			res, err = doCompile(retryReq)
-			if err == nil && res.Validation.Status == "passed" &&
-				(res.Strategy == "llm_compile" || res.Strategy == "llm_parallel") &&
-				strings.TrimSpace(res.Compiled) != "" {
-				cfg := loadConfig()
-				if resolvedProf, profErr := resolveCompileProfile(cfg, compileReq); profErr == nil {
-					if key, keyErr := candidateCacheKey(compileReq, resolvedProf); keyErr == nil {
-						now := time.Now()
-						cacheMutex.Lock()
-						diskCache[key] = CacheEntry{
-							Compiled:   res.Compiled,
-							Model:      resolvedProf.Model,
-							Mode:       res.Dialect,
-							CreatedAt:  now.Format(time.RFC3339),
-							LastAccess: now.Unix(),
-						}
-						evictCacheIfNeededLocked()
-						cacheMutex.Unlock()
-						scheduleDiskCacheSave()
-					}
-				}
-			}
-		}
-	}
+	res, err := compileCLISingleRequestWithRecovery(compileReq, *quiet, *jsonOut, stderr)
 	if err != nil {
 		if *jsonOut {
 			payload := map[string]any{"error": err.Error()}
@@ -465,6 +478,10 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 
 	if *jsonOut {
 		return 0
+	}
+
+	if *showDiff {
+		fmt.Fprint(stderr, renderUnifiedLineDiff(input, res.Compiled, res))
 	}
 
 	if !*quiet {

@@ -207,10 +207,10 @@ func makeValidationCacheKey(req CompileReq, mode string, auditor, reader Profile
 		PromptHash:       expectedPromptHashForMode(normMode),
 		AuditEndpoint:    compilerRequestURL(auditor.BaseURL),
 		AuditModel:       auditor.Model,
-		AuditCredSHA256:  sha256Hex(auditor.APIKey),
+		AuditCredSHA256:  sha256Hex(resolveAPIKeyBestEffort(auditor.APIKey)),
 		ReaderEndpoint:   compilerRequestURL(reader.BaseURL),
 		ReaderModel:      reader.Model,
-		ReaderCredSHA256: sha256Hex(reader.APIKey),
+		ReaderCredSHA256: sha256Hex(resolveAPIKeyBestEffort(reader.APIKey)),
 		RequiredKeywords: strings.Join(keywords, "\x00"),
 	}
 }

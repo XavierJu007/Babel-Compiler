@@ -1,0 +1,378 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+func compileCLISingleRequestWithRecovery(compileReq CompileReq, quiet, jsonOut bool, stderr io.Writer) (CompileResp, error) {
+	res, err := doCompile(compileReq)
+	if err != nil && compileReq.StrictGate && !compileReq.NoCache && res.CacheHit {
+		var validationErr *ValidationError
+		if errors.As(err, &validationErr) && validationErr.Validation.Status == "failed" {
+			if !quiet && !jsonOut {
+				fmt.Fprintln(stderr, "[提示] 缓存候选未通过严格门禁，正在跳过旧缓存重新编译...")
+			}
+			retryReq := compileReq
+			retryReq.NoCache = true
+			res, err = doCompile(retryReq)
+			if err == nil && res.Validation.Status == "passed" &&
+				(res.Strategy == "llm_compile" || res.Strategy == "llm_parallel") &&
+				strings.TrimSpace(res.Compiled) != "" {
+				cfg := loadConfig()
+				if resolvedProf, profErr := resolveCompileProfile(cfg, compileReq); profErr == nil {
+					if key, keyErr := candidateCacheKey(compileReq, resolvedProf); keyErr == nil {
+						now := time.Now()
+						cacheMutex.Lock()
+						diskCache[key] = CacheEntry{
+							Compiled:   res.Compiled,
+							Model:      resolvedProf.Model,
+							Mode:       res.Dialect,
+							CreatedAt:  now.Format(time.RFC3339),
+							LastAccess: now.Unix(),
+						}
+						evictCacheIfNeededLocked()
+						cacheMutex.Unlock()
+						scheduleDiskCacheSave()
+					}
+				}
+			}
+		}
+	}
+	return res, err
+}
+
+func matchGlobSegments(patSegs, pathSegs []string) bool {
+	if len(patSegs) == 0 {
+		return len(pathSegs) == 0
+	}
+	if patSegs[0] == "**" {
+		for len(patSegs) > 1 && patSegs[1] == "**" {
+			patSegs = patSegs[1:]
+		}
+		if len(patSegs) == 1 {
+			return true
+		}
+		for i := 0; i <= len(pathSegs); i++ {
+			if matchGlobSegments(patSegs[1:], pathSegs[i:]) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(pathSegs) == 0 {
+		return false
+	}
+	ok, err := path.Match(patSegs[0], pathSegs[0])
+	if err != nil || !ok {
+		return false
+	}
+	return matchGlobSegments(patSegs[1:], pathSegs[1:])
+}
+
+type globMatch struct {
+	fullPath string
+	relPath  string
+}
+
+func globBaseDir(pattern string) string {
+	slash := filepath.ToSlash(strings.TrimSpace(pattern))
+	segs := strings.Split(slash, "/")
+	var base []string
+	for _, seg := range segs {
+		if strings.ContainsAny(seg, "*?[") {
+			break
+		}
+		base = append(base, seg)
+	}
+	if len(base) == 0 {
+		return "."
+	}
+	joined := strings.Join(base, "/")
+	if strings.HasSuffix(joined, ":") {
+		joined += "/"
+	}
+	return filepath.FromSlash(joined)
+}
+
+func expandCLIGlob(pattern string) ([]globMatch, error) {
+	slashPat := strings.TrimSpace(filepath.ToSlash(pattern))
+	if slashPat == "" {
+		return nil, fmt.Errorf("-glob 模式不能为空")
+	}
+	baseDir := globBaseDir(pattern)
+	if info, err := os.Stat(baseDir); err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	} else if !info.IsDir() {
+		return []globMatch{{fullPath: baseDir, relPath: filepath.Base(baseDir)}}, nil
+	}
+
+	baseSlash := strings.TrimSuffix(filepath.ToSlash(filepath.Clean(baseDir)), "/")
+	relPat := slashPat
+	if baseSlash == "." {
+		relPat = strings.TrimPrefix(relPat, "./")
+	} else if strings.HasPrefix(relPat, baseSlash+"/") {
+		relPat = strings.TrimPrefix(relPat, baseSlash+"/")
+	}
+	patSegs := strings.Split(strings.Trim(relPat, "/"), "/")
+
+	var matches []globMatch
+	err := filepath.WalkDir(baseDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(baseDir, p)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		if matchGlobSegments(patSegs, strings.Split(relSlash, "/")) {
+			matches = append(matches, globMatch{fullPath: p, relPath: rel})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		return filepath.ToSlash(matches[i].fullPath) < filepath.ToSlash(matches[j].fullPath)
+	})
+	return matches, nil
+}
+
+type cliBatchFileResult struct {
+	Input          string `json:"input"`
+	Output         string `json:"output"`
+	Status         string `json:"status"`
+	Strategy       string `json:"strategy,omitempty"`
+	OriginalTokens int    `json:"original_tokens,omitempty"`
+	CompiledTokens int    `json:"compiled_tokens,omitempty"`
+	SavedTokens    int    `json:"saved_tokens,omitempty"`
+	Error          string `json:"error,omitempty"`
+}
+
+func runCLIGlobBatch(pattern, outDir string, baseReq CompileReq, quiet, jsonOut bool, stdout, stderr io.Writer) int {
+	outDir = strings.TrimSpace(outDir)
+	if outDir == "" {
+		return writeCLIError(stderr, stdout, jsonOut, "-glob 批量模式必须配合 -out-dir 指定输出目录")
+	}
+	matches, err := expandCLIGlob(pattern)
+	if err != nil {
+		return writeCLIError(stderr, stdout, jsonOut, fmt.Sprintf("解析 -glob 失败: %v", err))
+	}
+	if len(matches) == 0 {
+		return writeCLIError(stderr, stdout, jsonOut, fmt.Sprintf("未匹配到任何文件: %s", pattern))
+	}
+
+	results := make([]cliBatchFileResult, 0, len(matches))
+	succeeded, failed := 0, 0
+	totalOrigTok, totalCompTok := 0, 0
+
+	for _, m := range matches {
+		dest := filepath.Join(outDir, m.relPath)
+		rawBytes, readErr := os.ReadFile(m.fullPath)
+		if readErr != nil {
+			failed++
+			results = append(results, cliBatchFileResult{Input: m.fullPath, Output: dest, Status: "error", Error: readErr.Error()})
+			continue
+		}
+		req := baseReq
+		req.Text = string(rawBytes)
+		res, compErr := compileCLISingleRequestWithRecovery(req, quiet, jsonOut, stderr)
+		if compErr != nil {
+			failed++
+			results = append(results, cliBatchFileResult{
+				Input: m.fullPath, Output: dest, Status: "failed",
+				Strategy: res.Strategy, OriginalTokens: res.Stats.OriginalTokens, CompiledTokens: res.Stats.CompiledTokens,
+				Error: compErr.Error(),
+			})
+			continue
+		}
+		outBytes := []byte(res.Compiled)
+		if writeErr := writeCLIOutputFile(dest, outBytes); writeErr != nil {
+			failed++
+			results = append(results, cliBatchFileResult{Input: m.fullPath, Output: dest, Status: "error", Error: writeErr.Error()})
+			continue
+		}
+		succeeded++
+		totalOrigTok += res.Stats.OriginalTokens
+		totalCompTok += res.Stats.CompiledTokens
+		saved := res.Stats.OriginalTokens - res.Stats.CompiledTokens
+		results = append(results, cliBatchFileResult{
+			Input: m.fullPath, Output: dest, Status: "ok", Strategy: res.Strategy,
+			OriginalTokens: res.Stats.OriginalTokens, CompiledTokens: res.Stats.CompiledTokens, SavedTokens: saved,
+		})
+	}
+
+	totalSaved := totalOrigTok - totalCompTok
+	if jsonOut {
+		_ = writeCLIJSON(stdout, map[string]any{
+			"total":           len(matches),
+			"succeeded":       succeeded,
+			"failed":          failed,
+			"original_tokens": totalOrigTok,
+			"compiled_tokens": totalCompTok,
+			"saved_tokens":    totalSaved,
+			"files":           results,
+		})
+	} else {
+		for _, r := range results {
+			if r.Status == "ok" {
+				fmt.Fprintf(stdout, "[OK] %s -> %s (%d->%d tok, %+d)\n", r.Input, r.Output, r.OriginalTokens, r.CompiledTokens, -r.SavedTokens)
+			} else {
+				fmt.Fprintf(stderr, "[FAIL] %s: %s\n", r.Input, r.Error)
+			}
+		}
+		if !quiet {
+			fmt.Fprintf(stderr, "\n--- 批量完成: 成功 %d/%d | Token %d→%d (净省 %d) ---\n",
+				succeeded, len(matches), totalOrigTok, totalCompTok, totalSaved)
+		}
+	}
+	if failed > 0 {
+		return 1
+	}
+	return 0
+}
+
+// renderUnifiedLineDiff 面向 CLI stderr 生成紧凑可读的行级 diff 摘要，保留 stdout 纯净输出。
+func renderUnifiedLineDiff(orig, comp string, stats CompileResp) string {
+	const maxDiffLines = 200
+	a := strings.Split(strings.ReplaceAll(orig, "\r\n", "\n"), "\n")
+	b := strings.Split(strings.ReplaceAll(comp, "\r\n", "\n"), "\n")
+
+	var buf bytes.Buffer
+	pct := 0.0
+	if stats.Stats.OriginalTokens > 0 {
+		pct = float64(stats.Stats.OriginalTokens-stats.Stats.CompiledTokens) * 100.0 / float64(stats.Stats.OriginalTokens)
+	}
+	fmt.Fprintf(&buf, "--- original (%d tokens, %d lines)\n", stats.Stats.OriginalTokens, len(a))
+	fmt.Fprintf(&buf, "+++ compiled (%d tokens, %d lines, -%.1f%%)\n", stats.Stats.CompiledTokens, len(b), pct)
+
+	if len(a) > maxDiffLines || len(b) > maxDiffLines {
+		limit := maxDiffLines / 2
+		for i := 0; i < len(a) && i < limit; i++ {
+			fmt.Fprintf(&buf, "- %s\n", a[i])
+		}
+		if len(a) > limit {
+			fmt.Fprintf(&buf, "... (%d more original lines)\n", len(a)-limit)
+		}
+		for i := 0; i < len(b) && i < limit; i++ {
+			fmt.Fprintf(&buf, "+ %s\n", b[i])
+		}
+		if len(b) > limit {
+			fmt.Fprintf(&buf, "... (%d more compiled lines)\n", len(b)-limit)
+		}
+		return buf.String()
+	}
+
+	m, n := len(a), len(b)
+	dp := make([][]int, m+1)
+	for i := range dp {
+		dp[i] = make([]int, n+1)
+	}
+	for i := m - 1; i >= 0; i-- {
+		for j := n - 1; j >= 0; j-- {
+			if a[i] == b[j] {
+				dp[i][j] = dp[i+1][j+1] + 1
+			} else if dp[i+1][j] >= dp[i][j+1] {
+				dp[i][j] = dp[i+1][j]
+			} else {
+				dp[i][j] = dp[i][j+1]
+			}
+		}
+	}
+	for i, j := 0, 0; i < m || j < n; {
+		if i < m && j < n && a[i] == b[j] {
+			fmt.Fprintf(&buf, "  %s\n", a[i])
+			i++
+			j++
+		} else if j < n && (i == m || dp[i][j+1] >= dp[i+1][j]) {
+			fmt.Fprintf(&buf, "+ %s\n", b[j])
+			j++
+		} else {
+			fmt.Fprintf(&buf, "- %s\n", a[i])
+			i++
+		}
+	}
+	return buf.String()
+}
+
+func renderCLICompletion(shell string) (string, error) {
+	flags := []string{
+		"-version", "-serve", "-app", "-profile", "-domains", "-list-domains",
+		"-list-profiles", "-clear-cache", "-proxy-status", "-v", "-gate", "-no-cache",
+		"-q", "-f", "-o", "-glob", "-out-dir", "-diff", "-api-key", "-base-url", "-model",
+		"-strategy", "-parallel-chunks", "-disable-thinking", "-reasoning-effort",
+		"-token-encoding", "-validation-mode", "-reader-profile", "-audit-profile",
+		"-upstream-url", "-upstream-openai", "-upstream-anthropic", "-upstream-gemini",
+		"-dry-run", "-compile-budget", "-async-warmup", "-local-fast",
+		"-skip-cache-control", "-compress-developer", "-json", "-probe",
+		"-validate-candidate", "-save-config", "-completion",
+	}
+	flagList := strings.Join(flags, " ")
+	switch strings.ToLower(strings.TrimSpace(shell)) {
+	case "bash":
+		return fmt.Sprintf(`# bash completion for babel
+_babel_complete() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  if [[ "$COMP_CWORD" -eq 1 && "$cur" != -* ]]; then
+    COMPREPLY=( $(compgen -W "wrap %s" -- "$cur") )
+    return
+  fi
+  if [[ "$cur" == -* ]]; then
+    COMPREPLY=( $(compgen -W "%s" -- "$cur") )
+    return
+  fi
+  COMPREPLY=( $(compgen -f -- "$cur") )
+}
+complete -F _babel_complete babel babel.exe
+`, flagList, flagList), nil
+	case "zsh":
+		return fmt.Sprintf(`#compdef babel
+_babel() {
+  local -a cmds flags
+  cmds=('wrap:Launch interactive CLI behind Babel transparent proxy')
+  flags=(%s)
+  if (( CURRENT == 2 )); then
+    _describe 'subcommand' cmds
+    _values 'flags' $flags
+    return
+  fi
+  _values 'flags' $flags
+  _files
+}
+compdef _babel babel
+`, flagList), nil
+	case "powershell", "pwsh":
+		quoted := make([]string, len(flags))
+		for i, f := range flags {
+			quoted[i] = "'" + f + "'"
+		}
+		return fmt.Sprintf(`# PowerShell completion for babel
+Register-ArgumentCompleter -Native -CommandName @('babel', 'babel.exe') -ScriptBlock {
+  param($wordToComplete, $commandAst, $cursorPosition)
+  $candidates = @('wrap', %s)
+  $candidates | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+    [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+  }
+}
+`, strings.Join(quoted, ", ")), nil
+	default:
+		return "", fmt.Errorf("不支持的 shell 类型 %q；请使用 bash、zsh 或 powershell", shell)
+	}
+}

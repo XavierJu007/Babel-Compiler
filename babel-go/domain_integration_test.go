@@ -15,7 +15,9 @@ import (
 func isolateDomainIntegration(t *testing.T) {
 	t.Helper()
 	isolateCompilerState(t)
-	t.Setenv("HOME", t.TempDir())
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
 	isolateCompilerLibraries(t)
 }
 

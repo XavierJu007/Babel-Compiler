@@ -31,6 +31,10 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 	if p.APIKey == "" {
 		return "", "", fmt.Errorf("当前配置方案 [%s] 未设置 API Key", p.Name)
 	}
+	resolvedKey, err := resolveAPIKeyValue(p.APIKey)
+	if err != nil {
+		return "", "", err
+	}
 	p = effectiveCompilerProfile(p)
 
 	reqBody := map[string]any{
@@ -53,7 +57,7 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 		return "", "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+p.APIKey)
+	req.Header.Set("Authorization", "Bearer "+resolvedKey)
 	req.Header.Set("Accept", "text/event-stream")
 
 	resp, err := newOutboundHTTPClient(120 * time.Second).Do(req)

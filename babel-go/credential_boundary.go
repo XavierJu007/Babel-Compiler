@@ -42,7 +42,11 @@ func applyCompilerCredentials(p Profile, baseURL, apiKey string) (Profile, error
 		p.BaseURL = baseURL
 	}
 	if explicitAPIKey(apiKey) {
-		p.APIKey = strings.TrimSpace(apiKey)
+		trimmed := strings.TrimSpace(apiKey)
+		if isEnvSecretRef(trimmed) && !envSecretRefPattern.MatchString(strings.TrimPrefix(trimmed, "env:")) {
+			return Profile{}, fmt.Errorf("无效的环境变量密钥引用 %q（格式应为 env:VAR_NAME）", trimmed)
+		}
+		p.APIKey = trimmed
 	}
 	return p, nil
 }

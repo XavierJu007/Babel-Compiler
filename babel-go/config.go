@@ -9,10 +9,41 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 )
+
+var envSecretRefPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func isEnvSecretRef(raw string) bool {
+	return strings.HasPrefix(strings.TrimSpace(raw), "env:")
+}
+
+// resolveAPIKeyValue 解析明文 Key 或 `env:VAR_NAME` 环境变量间接引用。
+func resolveAPIKeyValue(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "env:") {
+		return trimmed, nil
+	}
+	varName := strings.TrimPrefix(trimmed, "env:")
+	if !envSecretRefPattern.MatchString(varName) {
+		return "", fmt.Errorf("无效的环境变量密钥引用 %q（格式应为 env:VAR_NAME）", trimmed)
+	}
+	val := strings.TrimSpace(os.Getenv(varName))
+	if val == "" {
+		return "", fmt.Errorf("环境变量 %s 未设置或为空（配置引用了 %s）", varName, trimmed)
+	}
+	return val, nil
+}
+
+func resolveAPIKeyBestEffort(raw string) string {
+	if val, err := resolveAPIKeyValue(raw); err == nil {
+		return val
+	}
+	return strings.TrimSpace(raw)
+}
 
 func configPath() string {
 	localCfg := "babel.config.json"
@@ -261,6 +292,9 @@ func writeConfigFile(cfg Config) error {
 }
 
 func maskKey(k string) string {
+	if isEnvSecretRef(k) {
+		return strings.TrimSpace(k)
+	}
 	if len(k) <= 6 {
 		if k == "" {
 			return ""
@@ -301,7 +335,13 @@ func probeProfileContext(ctx context.Context, p Profile) ProbeResult {
 
 	if strings.TrimSpace(p.APIKey) == "" {
 		res.Detail = fmt.Sprintf("配置方案 [%s] 未设置 API Key", p.Name)
-		res.Hint = "在弹窗填入 API Key 后可直接测试，无需先保存"
+		res.Hint = "在弹窗填入 API Key 或使用 env:VAR_NAME 引用后即可测试，无需先保存"
+		return res
+	}
+	resolvedKey, keyErr := resolveAPIKeyValue(p.APIKey)
+	if keyErr != nil {
+		res.Detail = keyErr.Error()
+		res.Hint = "请在系统/终端环境导出对应变量后重试，或改填直接 API Key"
 		return res
 	}
 
@@ -326,7 +366,7 @@ func probeProfileContext(ctx context.Context, p Profile) ProbeResult {
 		return res
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+p.APIKey)
+	req.Header.Set("Authorization", "Bearer "+resolvedKey)
 
 	client := newOutboundHTTPClient(probeTimeout)
 	start := time.Now()

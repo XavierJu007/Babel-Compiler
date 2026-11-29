@@ -12,9 +12,13 @@ import (
 
 func isolateProxyState(t *testing.T) {
 	t.Helper()
-	t.Setenv("HOME", t.TempDir())
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
 	resetServerRuntimeOverrides()
 	proxyTerminalLogEnabled.Store(false)
+	drainAsyncLogRedaction(time.Second)
+	oldLogRedactAsync := logRedactAsync.Swap(false)
 	cacheMutex.Lock()
 	oldCache := diskCache
 	diskCache = make(map[string]CacheEntry)
@@ -36,6 +40,8 @@ func isolateProxyState(t *testing.T) {
 	proxyPolicyMu.Unlock()
 	t.Cleanup(func() {
 		drainShadowWarmup(2 * time.Second)
+		drainAsyncLogRedaction(time.Second)
+		logRedactAsync.Store(oldLogRedactAsync)
 		cacheMutex.Lock()
 		diskCache = oldCache
 		cacheMutex.Unlock()
