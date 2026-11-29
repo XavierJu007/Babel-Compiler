@@ -771,9 +771,9 @@ func startServerWithOptions(opts serverStartOpts) error {
 		fmt.Printf("    - LRU 缓存池:     %s (上限 %d 条 / %d MiB，异步防抖落盘；校验缓存持久化=%t)\n", cacheFilePath(), maxCacheEntries, maxCacheBytesLimit()/(1024*1024), proxyValidationCachePersist)
 		fmt.Printf("    - 代理并发控制:   全局上限 %d / 单请求块并发 %d / 队列超时 %v\n",
 			proxyCompileSem.Status()["limit"], proxyBlockConcurrency, proxyCompileQueueTimeout)
-		fmt.Printf("    - 代理策略:       Dry-Run %t / 校验缓存 %s / 负缓存 %s / 编译预算 %s / 异步预热 %t (user≥%d次) / 本地快路径 %t / 保护cache_control %t / 最小长度 %d / 跳过非散文 %t\n",
+		fmt.Printf("    - 代理策略:       Dry-Run %t / 校验缓存 %s / 负缓存 %s / 编译预算 %s / 异步预热 %t (user≥%d次) / 本地快路径 %t / 工具输出瘦身 %t / 保护cache_control %t / 最小长度 %d / 跳过非散文 %t\n",
 			snap.DryRun, proxySpeedDurationLabel(proxyValidationCacheTTL), proxySpeedDurationLabel(proxyNegativeCacheTTL),
-			proxySpeedDurationLabel(snap.CompileBudget), snap.AsyncWarmup, snap.WarmupUserMinHits, snap.LocalFastPath, snap.SkipCacheControl, snap.MinRunes, snap.SkipNonProse)
+			proxySpeedDurationLabel(snap.CompileBudget), snap.AsyncWarmup, snap.WarmupUserMinHits, snap.LocalFastPath, snap.CompressToolResults, snap.SkipCacheControl, snap.MinRunes, snap.SkipNonProse)
 		fmt.Printf("    - 客户端接入示例:\n")
 		if runtime.GOOS == "windows" {
 			fmt.Printf("        $env:OPENAI_BASE_URL=\"%s/v1\"\n", webURL)

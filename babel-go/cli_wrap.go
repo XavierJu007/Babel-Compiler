@@ -157,6 +157,13 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 	})
 
+	hasSessionOverrides := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name != "serve" && f.Name != "quiet" {
+			hasSessionOverrides = true
+		}
+	})
+
 	var (
 		proxyAddr string
 		shutdown  func()
@@ -164,6 +171,11 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	)
 	if trimmed := strings.TrimSpace(*serveAddr); trimmed != "" {
 		if existingAddr, alive := checkRunningBabelProxy(trimmed); alive {
+			proxyAddr = existingAddr
+			reused = true
+		}
+	} else if !hasSessionOverrides {
+		if existingAddr, alive := checkRunningBabelProxy(defaultWrapReuseAddr); alive {
 			proxyAddr = existingAddr
 			reused = true
 		}
@@ -209,6 +221,8 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "[babel wrap] %s %s -> %s\n", modeLabel, proxyURL, strings.Join(cmdArgs, " "))
 	}
 
+	beforeStats, hasBeforeStats := fetchWrapProxyStats(proxyAddr)
+
 	child := exec.Command(cmdArgs[0], cmdArgs[1:]...)
 	child.Stdin = stdin
 	child.Stdout = stdout
@@ -219,13 +233,93 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		"GOOGLE_GEMINI_BASE_URL": proxyURL,
 		"BABEL_PROXY_URL":        proxyURL,
 	})
-	if err := child.Run(); err != nil {
+	runErr := child.Run()
+	if !*quiet && hasBeforeStats {
+		if afterStats, hasAfterStats := fetchWrapProxyStats(proxyAddr); hasAfterStats {
+			printWrapSessionStats(stderr, beforeStats, afterStats)
+		}
+	}
+	if runErr != nil {
 		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
+		if errors.As(runErr, &exitErr) {
 			return exitErr.ExitCode()
 		}
-		fmt.Fprintf(stderr, "[Error] 启动子进程 %s 失败: %v\n", cmdArgs[0], err)
+		fmt.Fprintf(stderr, "[Error] 启动子进程 %s 失败: %v\n", cmdArgs[0], runErr)
 		return 1
 	}
 	return 0
+}
+
+var defaultWrapReuseAddr = "127.0.0.1:8080"
+
+type wrapProxyStats struct {
+	Profile struct {
+		Name  string `json:"name"`
+		Model string `json:"model"`
+	} `json:"profile"`
+	Metrics struct {
+		RequestsTotal            int64 `json:"requests_total"`
+		AdoptedTotal             int64 `json:"adopted_total"`
+		AdoptedOrigTokensTotal   int64 `json:"adopted_orig_tokens_total"`
+		AdoptedSavedTokensTotal  int64 `json:"adopted_saved_tokens_total"`
+		ToolResultCompactedTotal int64 `json:"tool_result_compacted_total"`
+	} `json:"metrics"`
+	ROI struct {
+		PricingConfigured   bool    `json:"pricing_configured"`
+		CompilerTotalTokens int64   `json:"compiler_total_tokens"`
+		NetSavedTokens      int64   `json:"net_saved_tokens"`
+		NetSavedUSD         float64 `json:"net_saved_usd"`
+	} `json:"roi"`
+}
+
+func fetchWrapProxyStats(addr string) (wrapProxyStats, bool) {
+	var stats wrapProxyStats
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return stats, false
+	}
+	client := &http.Client{
+		Timeout:   500 * time.Millisecond,
+		Transport: &http.Transport{Proxy: nil},
+	}
+	resp, err := client.Get("http://" + addr + "/healthz")
+	if err != nil {
+		return stats, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return stats, false
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&stats); err != nil {
+		return stats, false
+	}
+	return stats, true
+}
+
+func nonNegDelta(after, before int64) int64 {
+	if after <= before {
+		return 0
+	}
+	return after - before
+}
+
+func printWrapSessionStats(stderr io.Writer, before, after wrapProxyStats) {
+	reqs := nonNegDelta(after.Metrics.RequestsTotal, before.Metrics.RequestsTotal)
+	if reqs == 0 {
+		return
+	}
+	adopted := nonNegDelta(after.Metrics.AdoptedTotal, before.Metrics.AdoptedTotal)
+	origTok := nonNegDelta(after.Metrics.AdoptedOrigTokensTotal, before.Metrics.AdoptedOrigTokensTotal)
+	savedTok := nonNegDelta(after.Metrics.AdoptedSavedTokensTotal, before.Metrics.AdoptedSavedTokensTotal)
+	toolCompacted := nonNegDelta(after.Metrics.ToolResultCompactedTotal, before.Metrics.ToolResultCompactedTotal)
+	compilerTok := nonNegDelta(after.ROI.CompilerTotalTokens, before.ROI.CompilerTotalTokens)
+	netSavedTok := after.ROI.NetSavedTokens - before.ROI.NetSavedTokens
+
+	fmt.Fprintf(stderr, "[babel wrap] 会话统计: 请求 %d | 采用 %d | 工具瘦身 %d | 原文->节省 %d->%d tok | 编译消耗 %d tok | 净节省 %d tok",
+		reqs, adopted, toolCompacted, origTok, savedTok, compilerTok, netSavedTok)
+	if after.ROI.PricingConfigured {
+		netSavedUSD := after.ROI.NetSavedUSD - before.ROI.NetSavedUSD
+		fmt.Fprintf(stderr, " (净 ROI $%.4f)", netSavedUSD)
+	}
+	fmt.Fprintln(stderr)
 }

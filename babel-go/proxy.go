@@ -1001,6 +1001,9 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	setDiagnosticHeader(w.Header(), "X-Babel-Compile-Ms", fmt.Sprintf("%d", compileElapsedMS))
 	if dryRun && savedTokens > 0 {
 		setDiagnosticHeader(w.Header(), "X-Babel-Dry-Run-Saved-Tokens", strconv.Itoa(savedTokens))
+	} else if !dryRun && mutated && savedTokens > 0 {
+		setDiagnosticHeader(w.Header(), "X-Babel-Original-Tokens", strconv.Itoa(origTokens))
+		setDiagnosticHeader(w.Header(), "X-Babel-Saved-Tokens", strconv.Itoa(savedTokens))
 	}
 	w.WriteHeader(resp.StatusCode)
 

@@ -64,6 +64,9 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 	if len(args) > 0 && args[0] == "service" {
 		return runCLIService(args[1:], stdout, stderr)
 	}
+	if len(args) > 0 && args[0] == "doctor" {
+		return runCLIDoctor(args[1:], stdout, stderr)
+	}
 	fs := flag.NewFlagSet("babel", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
@@ -120,10 +123,11 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 	saveCfg := fs.Bool("save-config", false, "保存当前参数为配置方案")
 
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "用法: babel [参数] [文本]  |  babel wrap [代理参数] -- <命令> [参数...]  |  babel mcp [-profile 方案]  |  babel service <print|install|uninstall>\n\n常用工作流:\n")
+		fmt.Fprintf(stderr, "用法: babel [参数] [文本]  |  babel wrap [代理参数] -- <命令> [参数...]  |  babel mcp [-profile 方案]  |  babel service <print|install|uninstall>  |  babel doctor [-probe]\n\n常用工作流:\n")
 		fmt.Fprintf(stderr, "  babel wrap -- claude                               自动拉起/复用透明代理并启动 Claude Code/Codex/Gemini CLI\n")
 		fmt.Fprintf(stderr, "  babel mcp [-profile P] [-strategy auto|local|deep] 以 stdio JSON-RPC 2.0 MCP Server 模式暴露编译/验证/状态工具\n")
 		fmt.Fprintf(stderr, "  babel service print|install|uninstall              生成或安装本机环回用户级后台服务单元\n")
+		fmt.Fprintf(stderr, "  babel doctor [-serve addr] [-probe] [-json]        只读体检配置、env:KEY 凭据、思考开关、缓存与代理状态\n")
 		fmt.Fprintf(stderr, "  babel -f prompt.md -gate -o prompt.babel.txt      默认 auto 策略编译并严格校验，原子写盘\n")
 		fmt.Fprintf(stderr, "  babel -glob 'prompts/**/*.md' -out-dir dist -gate  递归批量编译目录并在任一失败时退出非零\n")
 		fmt.Fprintf(stderr, "  babel -serve 127.0.0.1:8080 -profile myprof -dry-run  启动透明代理（会话覆盖配置，观察模式）\n")

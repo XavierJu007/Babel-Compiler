@@ -326,7 +326,7 @@ func makeCacheKey(dialect Dialect, p Profile, text string) string {
 const chunkCacheVersion = "chunk-v1"
 
 // makeChunkCacheKey 为并行分块的单个章节生成隔离键，前缀 chunk-v1 防止与全文缓存碰撞。
-func makeChunkCacheKey(dialect Dialect, p Profile, chunkText, chunkRole string, englishOnly bool) string {
+func makeChunkCacheKey(dialect Dialect, p Profile, chunkText, chunkRole string, englishOnly bool, chunkHint string) string {
 	p = effectiveCompilerProfile(p)
 	promptDigest := composedCompilerPromptSHA256
 	if dialect.Prompt != composedCompilerPrompt {
@@ -340,6 +340,10 @@ func makeChunkCacheKey(dialect Dialect, p Profile, chunkText, chunkRole string, 
 	if resolvedKey := resolveAPIKeyBestEffort(p.APIKey); resolvedKey != "" {
 		credentialDigest = sha256Hex(resolvedKey)
 	}
+	hintDigest := emptyStringSHA256
+	if chunkHint != "" {
+		hintDigest = sha256Hex(chunkHint)
+	}
 	identity := struct {
 		Version          string
 		Endpoint         string
@@ -351,12 +355,13 @@ func makeChunkCacheKey(dialect Dialect, p Profile, chunkText, chunkRole string, 
 		CredentialSHA256 string
 		ChunkRole        string
 		EnglishOnly      bool
+		ChunkHintSHA256  string
 		Text             string
 	}{
 		Version: chunkCacheVersion, Endpoint: compilerRequestURL(p.BaseURL), Model: p.Model,
 		Dialect: dialect.Name, PromptVersion: dialect.PromptHash, PromptSHA256: promptDigest,
 		GuidanceSHA256: guidanceDigest, CredentialSHA256: credentialDigest,
-		ChunkRole: chunkRole, EnglishOnly: englishOnly, Text: chunkText,
+		ChunkRole: chunkRole, EnglishOnly: englishOnly, ChunkHintSHA256: hintDigest, Text: chunkText,
 	}
 	raw, _ := json.Marshal(identity)
 	h := sha256.Sum256(raw)

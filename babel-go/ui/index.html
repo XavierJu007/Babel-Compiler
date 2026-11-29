@@ -210,6 +210,7 @@
                     <span id="cacheBadge" class="cache-pill hidden">CACHE HIT</span>
                 </div>
                 <div class="pane-actions">
+                    <button id="toggleDiffViewBtn" type="button" class="btn hidden" onclick="toggleDiffView()" aria-pressed="false" title="在巴别语结果与逐行对照视图间切换">行对比</button>
                     <button id="forceDeepBtn" type="button" class="btn hidden" onclick="forceDeepCompile()" title="跳过短文本直通阈值，强制执行 LLM 语义编译">强制深度编译</button>
                     <button id="forceBtn" type="button" class="btn" onclick="runCompile(true)" title="跳过本地缓存强制重新编译">重编译</button>
                     <button id="historyToggleBtn" type="button" class="btn" onclick="toggleHistoryPanel()" aria-expanded="false">历史 (0)</button>
@@ -224,6 +225,7 @@
                 <span id="compileTimerText" class="compile-progress-timer">0.0s</span>
             </div>
             <textarea id="dslOutput" readonly class="code-area output" placeholder="用公开术语、符号和紧凑层级表达关系、条件与约束；无需额外图例..."></textarea>
+            <div id="diffCompareView" class="diff-compare hidden" aria-label="原文与巴别语逐行对比"></div>
             <div id="invariantCapsules" class="capsules-bar hidden" aria-live="polite"></div>
             <div id="auditBox" class="audit-bar hidden" role="status" aria-live="polite"></div>
         </section>
@@ -605,6 +607,11 @@
 
         <details class="compile-settings" style="margin-bottom: 12px;">
             <summary>费率与美元 ROI 估算（可选 · 仅本机计算） <span>留空不计费</span></summary>
+            <div class="preset-row" style="margin-top: 8px;">
+                <button type="button" class="btn" onclick="applyPricingPreset(0.14, 0.28, 3.0, 0.9)">DeepSeek 编 + Claude 4 消 ($0.14/$0.28 -> $3.0)</button>
+                <button type="button" class="btn" onclick="applyPricingPreset(0.14, 0.28, 2.5, 0.5)">DeepSeek 编 + GPT-4o 消 ($0.14/$0.28 -> $2.5)</button>
+                <button type="button" class="btn" onclick="applyPricingPreset(0.15, 0.6, 15.0, 0.9)">GPT-4o-mini 编 + Opus 消 ($0.15/$0.6 -> $15)</button>
+            </div>
             <div class="form-grid-2" style="margin-top: 8px;">
                 <div class="form-group">
                     <label for="cfgCompilerInputPrice" class="form-label">编译器输入单价 (USD / 1M tok)</label>

@@ -306,7 +306,7 @@ func runParallelChunkGenerationWithOptions(ctx context.Context, p Profile, diale
 						}
 					}
 				}
-				chunkKey := makeChunkCacheKey(dialect, p, chunks[idx], chunkRole, englishOnly)
+				chunkKey := makeChunkCacheKey(dialect, p, chunks[idx], chunkRole, englishOnly, chunkHint)
 				cacheHit := false
 				if !noCache {
 					cacheMutex.RLock()
@@ -315,6 +315,15 @@ func runParallelChunkGenerationWithOptions(ctx context.Context, p Profile, diale
 					if ok && strings.TrimSpace(cachedEntry.Compiled) != "" {
 						results[idx] = cachedEntry.Compiled
 						cacheHit = true
+						nowUnix := time.Now().Unix()
+						if nowUnix-cachedEntry.LastAccess >= 30 {
+							cacheMutex.Lock()
+							if current, exists := diskCache[chunkKey]; exists && current.Compiled != "" {
+								current.LastAccess = nowUnix
+								diskCache[chunkKey] = current
+							}
+							cacheMutex.Unlock()
+						}
 						proxyMetrics.chunkCacheHitTotal.Add(1)
 					}
 				}

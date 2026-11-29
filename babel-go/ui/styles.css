@@ -1605,3 +1605,70 @@
         ::-webkit-scrollbar-track { background: transparent; }
         ::-webkit-scrollbar-thumb { background: rgba(165, 186, 240, 0.2); border-radius: 3px; }
         ::-webkit-scrollbar-thumb:hover { background: rgba(125, 211, 252, 0.45); }
+
+        .btn[aria-pressed="true"] {
+            border-color: var(--cyan);
+            color: var(--cyan-light);
+            background: rgba(56, 189, 248, 0.12);
+        }
+
+        .diff-compare {
+            flex: 1;
+            min-height: 450px;
+            max-height: 620px;
+            overflow: auto;
+            padding: 14px 16px;
+            background: var(--bg-input);
+            border-top: 1px solid var(--border-subtle);
+            font-family: var(--font-mono);
+            font-size: 13px;
+            line-height: 1.6;
+            color: var(--text-primary);
+        }
+        .diff-summary {
+            font-size: 12px;
+            color: var(--text-secondary);
+            padding: 6px 10px;
+            margin-bottom: 10px;
+            border: 1px solid var(--border-subtle);
+            border-radius: 8px;
+            background: var(--bg-surface);
+        }
+        .diff-line {
+            display: flex;
+            align-items: flex-start;
+            gap: 8px;
+            padding: 2px 8px;
+            border-radius: 4px;
+            white-space: pre-wrap;
+            word-break: break-word;
+            border-left: 3px solid transparent;
+        }
+        .diff-line-prefix {
+            flex: 0 0 auto;
+            min-width: 14px;
+            user-select: none;
+            color: var(--text-muted);
+            font-weight: 600;
+        }
+        .diff-line-text {
+            flex: 1;
+            min-width: 0;
+        }
+        .diff-line-same {
+            color: var(--text-secondary);
+        }
+        .diff-line-del {
+            background: rgba(251, 113, 133, 0.11);
+            border-left-color: var(--rose);
+        }
+        .diff-line-del .diff-line-prefix {
+            color: var(--rose);
+        }
+        .diff-line-add {
+            background: rgba(16, 185, 129, 0.12);
+            border-left-color: var(--emerald);
+        }
+        .diff-line-add .diff-line-prefix {
+            color: var(--emerald);
+        }

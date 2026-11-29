@@ -163,3 +163,18 @@
 5. **持续集成 CI 与自动校验和清单同步（P1-5）**：新增 `.github/workflows/ci.yml`（全量 Go 测试、3 二进制构建、`babel-eval` / `parity` 离线校验与 Node UI 测试）；在 [manifests.go](../../cmd/babel-release/manifests.go) 与 `.github/workflows/release.yml` 自动解析 `SHA256SUMS` 生成 Homebrew / Scoop 清单，并将真实 `v1.1.0` SHA-256 写入 [packaging/](../../packaging/)。
 6. **`babel-eval parity` v2 并发与 HTML 报告（P2-6）**：扩充 [eval/parity_cases.jsonl](../../eval/parity_cases.jsonl) 至 14 例（覆盖多轮工单升级、并发围栏令牌、工具日志归因与 MCP 安全治理），新增 `--concurrency` 与原子 CAS `--max-requests` 预算锁定，并扩展 `babel-eval report` 生成单文件离线 CSP HTML Parity 报告。
 7. **`proxy.go` 模块化拆分、`babel service` 与 Web UI 导出（P2-7）**：将 [proxy.go](../../babel-go/proxy.go) 拆出 [proxy_logs.go](../../babel-go/proxy_logs.go) 与 [proxy_tools.go](../../babel-go/proxy_tools.go)；新增 `babel service <print|install|uninstall>` 生成 macOS `launchd` / Linux `systemd --user` / Windows 任务计划脚本；Web 端补齐策略勾选、费率设置、USD ROI 芯片与客户端脱敏 JSON/CSV 会话导出。
+
+## 代理前缀稳定性、只读诊断与开发体验打磨（Wave 4，`dev` 分支）
+
+1. **Anthropic 跨段 Prompt Cache 前缀层次与可观测性（[proxy_anthropic.go](../../babel-go/proxy_anthropic.go)、[proxy_tools.go](../../babel-go/proxy_tools.go)、[proxy.go](../../babel-go/proxy.go)、[server.go](../../babel-go/server.go)）**：修正 `tools -> system -> messages` 跨段缓存前缀失效隐患（`messages` 或 `system` 带 `cache_control` 时自动保护前序 `tools`/`system`，不再仅看单段断点）；实际改写并节省 Token 时向调用方返回 `X-Babel-Original-Tokens` 与 `X-Babel-Saved-Tokens` 诊断头；启动策略横幅补充展示 `工具输出瘦身` 状态。
+2. **分块缓存 `chunkHint` 身份隔离与 LRU 保活（[cache.go](../../babel-go/cache.go)、[chunk_compile.go](../../babel-go/chunk_compile.go)）**：`makeChunkCacheKey` 将 `ChunkHintSHA256` 纳入键摘要，避免上下文标签变化误命中旧块缓存；命中缓存且间隔 `>=30s` 时异步刷新 `LastAccess`。
+3. **Tier-0.5 工具输出确定性清理升级（[local_compress.go](../../babel-go/local_compress.go)）**：新增 ANSI OSC 转义剥离（`\x1b]...\x07|\x1b\\`）、终端 `\r` 进度刷屏折叠（严格保留 `\r\n`）以及代码块外多行嵌合 JSON 无损紧凑化，并通过终端控制参数基线剥离在不放松 `checkDeterministicInvariants` 硬门禁的前提下保留隐藏 hyperlink URL 与数值约束保护。
+4. **`babel wrap` 自动复用与会话统计摘要（[cli_wrap.go](../../babel-go/cli_wrap.go)）**：无 `-serve` 且无会话级覆盖参数时自动探测复用 `127.0.0.1:8080`；子进程退出前对比 `/healthz` 前后快照向 `stderr` 打印 `[babel wrap] 会话统计:`（请求数、采用数、工具瘦身、净节省 Token 与 USD ROI）。
+5. **只读排障命令 `babel doctor`（[cli_doctor.go](../../babel-go/cli_doctor.go)）**：严格只读检查配置文件/方案、`env:VAR` 凭据（永不回显明文密钥）、编译网关与思考开关（DeepSeek 未关闭思考给出修复提示）、多协议上游安全策略、ROI 单价校验、本地磁盘缓存完整性、环回代理 `/healthz` 与可选 `-probe` 探测，并更新 bash/zsh/PowerShell 补全。
+6. **Web UI 安全逐行 Diff 视图与一键美元 ROI 费率预设（[babel-go/ui/](../../babel-go/ui/index.html)）**：编译输出栏新增「行对比 / 返回文本」开关（纯 DOM `textContent` 构建有界 LCS 逐行增删高亮与行数摘要，无 `innerHTML` 注入风险，全前端保持 0 象形 Emoji）；模型配置弹窗新增 3 套常见编码+消费组合一键定价预设。
+
+- **实机验证与基准测试摘要（2026-11-29，`auto-deepseek-v4-1-flash`，`strategy=auto`，`o200k_base`）**：
+  - 离线全量回归：`go test ./... -count=1`（`babel-go`、`cmd/babel-release`、`internal/evalrun` 全部通过）、`babel-eval` 离线结构检查（30 例 / 60 反例通过）、`babel-eval parity` 离线检查（14 例通过）、`node --test babel-go/ui.test.cjs babel-go/ui-theme.test.cjs` **79/79** 全部通过。
+  - 只读诊断 `babel doctor -profile deepseek-live -probe`（配合本机环回测试守护进程）：**8/8 `[PASS]`**（`probe 956ms`），零明文密钥泄露。
+  - 全量 14 例 `babel-eval parity --live`（`concurrency=4`, `max_requests=42`）：`evaluated_pairs=14/14`、`compile_errors=0`、`consumer_errors=0`、`incomplete=0`；**等价保持率 `parity_preserved_rate = 100%`（`13/13` 保持、`regressed = 0`、`both_failed = 1`）**；有效净节省 **`236 tok`（`1587 → 1351`，`-14.87%`）**；`compile_latency` **`P50 = 1851.3ms` / `P95 = 2466.3ms`**（`<=2000ms` 10/14 = `71.4%`），并已离线生成单文件 HTML Parity 报告。
+  - Web UI 真机浏览器冒烟：JSON 样本本地无损编译 `130→88 tok (-32.3%, 1ms)`，切换「行对比」正确展示 `原文 19 行 -> 编译 1 行`（`20` 行 diff），一键预设正确填充 USD 单价字段，全程 **0** 控制台/页面报错。

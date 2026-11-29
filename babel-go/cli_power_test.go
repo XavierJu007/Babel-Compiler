@@ -222,6 +222,117 @@ func TestCLIWrapInjectsProxyEnvReusesServerAndForwardsExitCode(t *testing.T) {
 	}
 }
 
+func TestCLIWrapStatsHelperProcess(t *testing.T) {
+	if os.Getenv("BABEL_WRAP_STATS_HELPER") != "1" {
+		return
+	}
+	proxyURL := os.Getenv("BABEL_PROXY_URL")
+	if proxyURL == "" {
+		os.Exit(2)
+	}
+	payload := `{"model":"mock-model","messages":[{"role":"system","content":"<!-- verbose -->\n---\nPlease always verify user permissions before refunds across all regions and ensure audit trail logging is preserved cleanly.\n---"},{"role":"user","content":"ping"}]}`
+	req, err := http.NewRequest(http.MethodPost, proxyURL+"/v1/chat/completions", strings.NewReader(payload))
+	if err != nil {
+		os.Exit(3)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer client-key")
+	client := &http.Client{Transport: &http.Transport{Proxy: nil}}
+	resp, err := client.Do(req)
+	if err != nil {
+		os.Exit(4)
+	}
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "helper unexpected status=%d body=%s\n", resp.StatusCode, string(bodyBytes))
+		os.Exit(5)
+	}
+	os.Exit(0)
+}
+
+func TestCLIWrapAutoReusesDefaultProxyAndPrintsSessionStats(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":2,"total_tokens":14}}`))
+	}))
+	defer upstream.Close()
+
+	cfg := Config{
+		ActiveProfile: "wrap-roi",
+		Profiles: map[string]Profile{
+			"wrap-roi": {
+				Name:                   "wrap-roi",
+				BaseURL:                upstream.URL + "/v1",
+				Model:                  "mock-model",
+				APIKey:                 "mock-key",
+				TokenEncoding:          "o200k_base",
+				CompilerInputUSDPer1M:  0.14,
+				CompilerOutputUSDPer1M: 0.28,
+				ConsumerInputUSDPer1M:  3.0,
+				CacheReadDiscount:      0.9,
+			},
+		},
+	}
+	if err := writeConfigFile(cfg); err != nil {
+		t.Fatalf("writeConfigFile: %v", err)
+	}
+
+	upstreamAddr := upstream.URL
+	runningAddr, shutdownRunning, _, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr:  "127.0.0.1:0",
+		AutoOpen:       false,
+		Quiet:          true,
+		DefaultProfile: "wrap-roi",
+		UpstreamOpenAI: &upstreamAddr,
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer: %v", err)
+	}
+	defer shutdownRunning()
+
+	prevDefault := defaultWrapReuseAddr
+	defaultWrapReuseAddr = runningAddr
+	t.Cleanup(func() { defaultWrapReuseAddr = prevDefault })
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	t.Setenv("BABEL_WRAP_STATS_HELPER", "1")
+
+	var stdout, stderr bytes.Buffer
+	code := runCLIWrap([]string{"--", exe, "-test.run=^TestCLIWrapStatsHelperProcess$"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected auto-reused wrap exit 0, got %d stderr=%s", code, stderr.String())
+	}
+	outErr := stderr.String()
+	if !strings.Contains(outErr, "复用运行中代理 http://"+runningAddr) {
+		t.Fatalf("expected auto-reuse of default proxy %s, got stderr:\n%s", runningAddr, outErr)
+	}
+	if !strings.Contains(outErr, "[babel wrap] 会话统计: 请求 1 |") || !strings.Contains(outErr, "净 ROI $") {
+		t.Fatalf("expected wrap session stats with USD ROI, got stderr:\n%s", outErr)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLIWrap([]string{"-dry-run", "-profile", "wrap-roi", "--", exe, "-test.run=^TestCLIWrapStatsHelperProcess$"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected session-override wrap exit 0, got %d stderr=%s", code, stderr.String())
+	}
+	overrideErr := stderr.String()
+	if !strings.Contains(overrideErr, "临时内置代理") || strings.Contains(overrideErr, "复用运行中代理") {
+		t.Fatalf("expected session override flags to skip default proxy reuse, got stderr:\n%s", overrideErr)
+	}
+	if !strings.Contains(overrideErr, "[babel wrap] 会话统计: 请求 1 |") {
+		t.Fatalf("expected session stats after ephemeral wrap run, got stderr:\n%s", overrideErr)
+	}
+}
+
 func TestCLIGlobBatchDiffAndCompletions(t *testing.T) {
 	isolateDomainIntegration(t)
 

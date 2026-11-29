@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"os"
 	"testing"
+	"time"
 )
 
 func TestCandidateCacheIdentityIncludesProviderPromptAndExactSource(t *testing.T) {
@@ -84,5 +86,46 @@ func TestInvalidDiskCacheDoesNotReplaceLiveMap(t *testing.T) {
 	initDiskCache()
 	if diskCache["candidate"].Compiled != "text" || diskCache["candidate"].Audit != "" {
 		t.Fatal("legacy audit must not be restored as evidence")
+	}
+}
+
+func TestChunkCacheIdentityIncludesHintAndRefreshesLastAccess(t *testing.T) {
+	isolateCompilerState(t)
+
+	dialect := Dialect{Name: defaultDialectName, Prompt: composedCompilerPrompt, PromptHash: "v1"}
+	profile := Profile{BaseURL: "https://compiler.example/v1/chat/completions", Model: "mock-model"}
+	k1 := makeChunkCacheKey(dialect, profile, "chunk body", "first", false, "hint v1")
+	k2 := makeChunkCacheKey(dialect, profile, "chunk body", "first", false, "hint v2")
+	kEmpty := makeChunkCacheKey(dialect, profile, "chunk body", "first", false, "")
+	if k1 == k2 || k1 == kEmpty {
+		t.Fatalf("expected chunk hint changes to alter chunk cache key: k1=%s k2=%s kEmpty=%s", k1, k2, kEmpty)
+	}
+
+	c0 := "Section 1 source content"
+	c1 := "Section 2 source content"
+	key0 := makeChunkCacheKey(dialect, profile, c0, "first", true, "")
+	key1 := makeChunkCacheKey(dialect, profile, c1, "continuation", true, "")
+	staleAccess := time.Now().Unix() - 120
+	cacheMutex.Lock()
+	diskCache[key0] = CacheEntry{Compiled: "S1_COMPACT", Model: profile.Model, Mode: dialect.Name, LastAccess: staleAccess}
+	diskCache[key1] = CacheEntry{Compiled: "S2_COMPACT", Model: profile.Model, Mode: dialect.Name, LastAccess: staleAccess}
+	cacheMutex.Unlock()
+
+	beforeHits := proxyMetrics.chunkCacheHitTotal.Load()
+	out, err := runParallelChunkGenerationWithOptions(context.Background(), profile, dialect, c0+"\n"+c1, []string{c0, c1}, false, false, chunkStreamHooks{})
+	if err != nil {
+		t.Fatalf("parallel chunk cache hit failed: %v", err)
+	}
+	if out != "S1_COMPACT\nS2_COMPACT" {
+		t.Fatalf("unexpected cached parallel output: %q", out)
+	}
+	if proxyMetrics.chunkCacheHitTotal.Load()-beforeHits != 2 {
+		t.Fatalf("expected 2 chunk cache hits, got delta=%d", proxyMetrics.chunkCacheHitTotal.Load()-beforeHits)
+	}
+	cacheMutex.RLock()
+	a0, a1 := diskCache[key0].LastAccess, diskCache[key1].LastAccess
+	cacheMutex.RUnlock()
+	if a0 <= staleAccess || a1 <= staleAccess {
+		t.Fatalf("expected chunk hit to refresh LastAccess beyond %d, got a0=%d a1=%d", staleAccess, a0, a1)
 	}
 }

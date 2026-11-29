@@ -73,9 +73,12 @@ go build -o bin/babel ./babel-go
 # 独立验证已有候选文件（执行本地字面/数值检查与模型对照）
 ./babel -validate-candidate compiled.txt -json -f prompt.md
 
-# 一键代理启动 CLI 工具（自动复用或拉起本机代理，自动注入 OPENAI / ANTHROPIC / GOOGLE_GEMINI_BASE_URL）
+# 一键代理启动 CLI 工具（无会话覆盖时自动复用 127.0.0.1:8080 或临时拉起，注入 *_BASE_URL，退出前打印会话统计与 ROI）
 ./babel wrap -- claude
 ./babel wrap -profile deepseek -upstream-gemini https://generativelanguage.googleapis.com -- gemini
+
+# 只读体检：检查配置文件、env:VAR 凭据（不泄密）、思考开关、出站边界、缓存健康、运行中代理与可选 1-token 上游探测
+./babel doctor -probe -json
 
 # 原生 stdio JSON-RPC 2.0 MCP Server（向 Claude Desktop/Cursor 等暴露 babel_compile / babel_validate / babel_proxy_status）
 ./babel mcp -profile deepseek -strategy auto
@@ -123,7 +126,7 @@ Homebrew（macOS/Linux）与 Scoop（Windows）打包清单位于 [packaging/](p
 
 **编译使用已保存方案，最终执行使用请求体中的 `model`。** 上游 Key 必须由调用方提供，代理不会借用编译 Key。
 
-代理只替换对应文本字段，保留消息角色、工具结构、查询参数与业务请求头；模型响应（含长 SSE 流）直接透传，不额外回译。Tier-0.5 确定性结构无损压缩（<1ms、零 LLM 成本：ANSI/JSON 日志清理、XML 包装紧凑化、Markdown 列表/表格压缩与未加锁 Schema 默认元数据瘦身）支持对历史轮次工具输出瘦身（`-compress-tool-results`，保留最近 2 条并避开缓存前缀），同时默认开启上游 Prompt Cache 前缀保护（`skip_cache_control=true`）、持久化校验缓存（`valcache-v1`）与分块级增量缓存。真实成本闭环通过 `GET /healthz`、`GET /api/logs`、`-proxy-status` 与 Web 看板输出 `net_saved_tokens`、`upstream_cached_tokens` 与基于单价估算的 `net_saved_usd` / `roi_multiple`，并支持前端一键导出脱敏 JSON/CSV 会话账单。同时支持 `X-Babel-Dry-Run: true`、`X-Babel-Bypass: 1`、`X-Babel-Compile-Budget`、`X-Babel-Skip-Cache-Control`、`X-Babel-Compress-Tool-Results`、运行时清空缓存与 `POST /api/shutdown` 优雅退出。[完整接入与回退规则](docs/usage/validation.md#4-代理使用)。
+代理只替换对应文本字段，保留消息角色、工具结构、查询参数与业务请求头；模型响应（含长 SSE 流）直接透传，不额外回译。Tier-0.5 确定性结构无损压缩（<1ms、零 LLM 成本：ANSI CSI/OSC 清理与 `\r` 进度行折叠、代码块外多行嵌合 JSON 紧凑化、XML 包装紧凑化、Markdown 列表/表格压缩与未加锁 Schema 默认元数据瘦身）支持对历史轮次工具输出瘦身（`-compress-tool-results`，保留最近 2 条），同时严格遵循跨段 Prompt Cache 前缀顺序（含 Anthropic `tools -> system -> messages` 断点保护 `skip_cache_control=true`）、持久化校验缓存（`valcache-v1`）与含章节 hint 指纹的分块缓存。响应诊断头（`X-Babel-Original-Tokens`、`X-Babel-Saved-Tokens`）与真实成本闭环通过 `GET /healthz`、`GET /api/logs`、`-proxy-status` 与 Web 看板输出 `net_saved_tokens`、`upstream_cached_tokens` 与基于单价估算的 `net_saved_usd` / `roi_multiple`（Web 端支持一键 USD 费率预设、安全逐行 diff 对照视图与脱敏 JSON/CSV 会话账单导出）。同时支持 `X-Babel-Dry-Run: true`、`X-Babel-Bypass: 1`、`X-Babel-Compile-Budget`、`X-Babel-Skip-Cache-Control`、`X-Babel-Compress-Tool-Results`、运行时清空缓存与 `POST /api/shutdown` 优雅退出。[完整接入与回退规则](docs/usage/validation.md#4-代理使用)。
 
 ### 为什么调用编译器反而能省钱？（成本与回本账）
 

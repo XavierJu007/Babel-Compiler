@@ -22,6 +22,7 @@ var (
 	localListPrefixRE    = regexp.MustCompile(`^(?:[-*+]\s+|\d+[.)]\s+)`)
 	localURLRE           = regexp.MustCompile(`https?://[^\s<>()]+`)
 	localANSIEscapeRE    = regexp.MustCompile("\x1b\\[[0-9;?]*[ -/]*[@-~]")
+	localANSIOSCRE       = regexp.MustCompile("\x1b\\][^\x07\x1b]*(?:\x07|\x1b\\\\)")
 	localXMLWrapperTagRE = regexp.MustCompile(`^<(/?)(?:instructions|rules|context|examples|constraints|system)>$`)
 )
 
@@ -591,24 +592,205 @@ func compactOverIndentedListLine(line string, lineMask []bool) (string, []bool) 
 	return line[lead-compactLead:], lineMask[lead-compactLead:]
 }
 
+// resolveTerminalCRProgress collapses carriage-return redraw frames on a line
+// while preserving CRLF line endings (\r\n).
+func resolveTerminalCRProgress(text string) string {
+	if !strings.Contains(text, "\r") {
+		return text
+	}
+	lines := strings.Split(text, "\n")
+	changed := false
+	for i, line := range lines {
+		trailingCR := ""
+		body := line
+		if i < len(lines)-1 && strings.HasSuffix(line, "\r") {
+			trailingCR = "\r"
+			body = strings.TrimSuffix(line, "\r")
+		}
+		if !strings.Contains(body, "\r") {
+			continue
+		}
+		frames := strings.Split(body, "\r")
+		kept := frames[len(frames)-1]
+		for j := len(frames) - 1; j >= 0; j-- {
+			if strings.TrimSpace(frames[j]) != "" {
+				kept = frames[j]
+				break
+			}
+		}
+		if kept+trailingCR != line {
+			lines[i] = kept + trailingCR
+			changed = true
+		}
+	}
+	if !changed {
+		return text
+	}
+	return strings.Join(lines, "\n")
+}
+
+// compactEmbeddedJSONBlocks minifies multi-line balanced JSON objects/arrays
+// standing on their own lines outside Markdown code fences.
+func compactEmbeddedJSONBlocks(text string) string {
+	if !strings.Contains(text, "\n") || (!strings.Contains(text, "{") && !strings.Contains(text, "[")) {
+		return text
+	}
+	var out strings.Builder
+	out.Grow(len(text))
+	inFence := false
+	i := 0
+	for i < len(text) {
+		lineEnd := strings.IndexByte(text[i:], '\n')
+		hasNewline := lineEnd >= 0
+		var lineSlice string
+		var nextLine int
+		if hasNewline {
+			lineSlice = text[i : i+lineEnd]
+			nextLine = i + lineEnd + 1
+		} else {
+			lineSlice = text[i:]
+			nextLine = len(text)
+		}
+
+		trimmedLine := strings.TrimSpace(strings.TrimSuffix(lineSlice, "\r"))
+		if strings.HasPrefix(trimmedLine, "```") || strings.HasPrefix(trimmedLine, "~~~") {
+			inFence = !inFence
+			out.WriteString(lineSlice)
+			if hasNewline {
+				out.WriteByte('\n')
+			}
+			i = nextLine
+			continue
+		}
+
+		if !inFence {
+			ws := 0
+			for ws < len(lineSlice) && (lineSlice[ws] == ' ' || lineSlice[ws] == '\t') {
+				ws++
+			}
+			if ws < len(lineSlice) && (lineSlice[ws] == '{' || lineSlice[ws] == '[') {
+				jsonStart := i + ws
+				if jsonEnd, ok := scanBalancedJSONEnd(text, jsonStart); ok {
+					after := jsonEnd
+					for after < len(text) && (text[after] == ' ' || text[after] == '\t') {
+						after++
+					}
+					atLineEnd := after == len(text) || text[after] == '\n' || (text[after] == '\r' && after+1 < len(text) && text[after+1] == '\n')
+					candidate := text[jsonStart:jsonEnd]
+					if atLineEnd && strings.Contains(candidate, "\n") {
+						var compact bytes.Buffer
+						if err := json.Compact(&compact, []byte(candidate)); err == nil && compact.Len() < len(candidate) {
+							out.WriteString(lineSlice[:ws])
+							out.Write(compact.Bytes())
+							if after < len(text) {
+								if text[after] == '\r' && after+1 < len(text) && text[after+1] == '\n' {
+									out.WriteString("\r\n")
+									after += 2
+								} else if text[after] == '\n' {
+									out.WriteByte('\n')
+									after++
+								}
+							}
+							i = after
+							continue
+						}
+					}
+				}
+			}
+		}
+
+		out.WriteString(lineSlice)
+		if hasNewline {
+			out.WriteByte('\n')
+		}
+		i = nextLine
+	}
+	return out.String()
+}
+
+func scanBalancedJSONEnd(text string, start int) (int, bool) {
+	if start >= len(text) || (text[start] != '{' && text[start] != '[') {
+		return 0, false
+	}
+	stack := make([]byte, 0, 16)
+	inString := false
+	escaped := false
+	for i := start; i < len(text); i++ {
+		b := text[i]
+		if inString {
+			if escaped {
+				escaped = false
+			} else if b == '\\' {
+				escaped = true
+			} else if b == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			inString = true
+		case '{':
+			stack = append(stack, '}')
+		case '[':
+			stack = append(stack, ']')
+		case '}', ']':
+			if len(stack) == 0 || stack[len(stack)-1] != b {
+				return 0, false
+			}
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				return i + 1, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func stripANSIBaselineForToolResult(original string) string {
+	noCSI := localANSIEscapeRE.ReplaceAllString(original, "")
+	return localANSIOSCRE.ReplaceAllStringFunc(noCSI, func(seq string) string {
+		if urls := localURLRE.FindAllString(seq, -1); len(urls) > 0 {
+			return " " + strings.Join(urls, " ") + " "
+		}
+		return ""
+	})
+}
+
+func tryToolResultCandidate(baseline, original, work, encoding string, origTokens int, requiredKeywords []string) (string, int, bool) {
+	if cand, _, compTok, changed := localCompressDeterministic(work, encoding, requiredKeywords); changed && compTok < origTokens {
+		if len(checkDeterministicInvariants(baseline, cand, requiredKeywords)) == 0 {
+			return cand, compTok, true
+		}
+	}
+	if work != original && strings.TrimSpace(work) != "" {
+		if after, mErr := measureTokens(work, encoding); mErr == nil && after.Tokens < origTokens {
+			if len(checkDeterministicInvariants(baseline, work, requiredKeywords)) == 0 {
+				return work, after.Tokens, true
+			}
+		}
+	}
+	return "", 0, false
+}
+
 // localCompressToolResult cleans historical tool/function output without LLM calls:
-// strips ANSI CSI escape codes, minifies JSON, or runs Tier-0 deterministic markdown cleanup.
+// strips ANSI CSI/OSC escape codes, collapses CR progress frames, compacts embedded JSON,
+// or runs Tier-0 deterministic markdown cleanup while enforcing deterministic invariants.
 func localCompressToolResult(original, encoding string, requiredKeywords []string) (string, int, int, bool) {
 	origCount, err := measureTokens(original, encoding)
 	if err != nil || strings.TrimSpace(original) == "" {
 		return original, 0, 0, false
 	}
-	work := localANSIEscapeRE.ReplaceAllString(original, "")
-	if cand, _, compTok, changed := localCompressDeterministic(work, encoding, requiredKeywords); changed && compTok < origCount.Tokens {
-		if len(checkDeterministicInvariants(original, cand, requiredKeywords)) == 0 {
-			return cand, origCount.Tokens, compTok, true
-		}
+	baseline := stripANSIBaselineForToolResult(original)
+	cleanedANSI := localANSIEscapeRE.ReplaceAllString(localANSIOSCRE.ReplaceAllString(original, ""), "")
+	withCR := compactEmbeddedJSONBlocks(resolveTerminalCRProgress(cleanedANSI))
+	if cand, compTok, ok := tryToolResultCandidate(baseline, original, withCR, encoding, origCount.Tokens, requiredKeywords); ok {
+		return cand, origCount.Tokens, compTok, true
 	}
-	if work != original && strings.TrimSpace(work) != "" {
-		if after, mErr := measureTokens(work, encoding); mErr == nil && after.Tokens < origCount.Tokens {
-			if len(checkDeterministicInvariants(original, work, requiredKeywords)) == 0 {
-				return work, origCount.Tokens, after.Tokens, true
-			}
+	withoutCR := compactEmbeddedJSONBlocks(cleanedANSI)
+	if withoutCR != withCR {
+		if cand, compTok, ok := tryToolResultCandidate(baseline, original, withoutCR, encoding, origCount.Tokens, requiredKeywords); ok {
+			return cand, origCount.Tokens, compTok, true
 		}
 	}
 	return original, origCount.Tokens, origCount.Tokens, false

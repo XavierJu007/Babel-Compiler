@@ -167,6 +167,17 @@
         resetConnStatus();
     }
 
+    function applyPricingPreset(compilerIn, compilerOut, consumerIn, cacheDiscount) {
+        const assign = (id, val) => {
+            const el = document.getElementById(id);
+            if (el) el.value = val === undefined || val === null ? '' : String(val);
+        };
+        assign('cfgCompilerInputPrice', compilerIn);
+        assign('cfgCompilerOutputPrice', compilerOut);
+        assign('cfgConsumerInputPrice', consumerIn);
+        assign('cfgCacheReadDiscount', cacheDiscount);
+    }
+
     // ==================== 5.1 模型连通性测试 ====================
     const CONN_IDLE_TEXT = '按当前表单地址发送 POST，/v1 基址自动补 /chat/completions，无需先保存';
 

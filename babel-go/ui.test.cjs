@@ -97,7 +97,7 @@ function setup(responses = []) {
     });
     vm.runInContext(app, context);
     get('rawInput').value = '禁止删除订单；金额 > 50 元时审批。';
-    for (const id of ['candidateBadge', 'statsBadge', 'latencySlaBadge', 'cacheBadge', 'auditBox', 'invariantCapsules', 'logsError', 'dryRunBanner', 'proxyQuickstartPanel', 'stopBtn', 'compileProgressBar', 'operatorBar', 'routePreviewBadge', 'historyPanel', 'forceDeepBtn']) {
+    for (const id of ['candidateBadge', 'statsBadge', 'latencySlaBadge', 'cacheBadge', 'auditBox', 'invariantCapsules', 'logsError', 'dryRunBanner', 'proxyQuickstartPanel', 'stopBtn', 'compileProgressBar', 'operatorBar', 'routePreviewBadge', 'historyPanel', 'forceDeepBtn', 'toggleDiffViewBtn', 'diffCompareView']) {
         get(id).className = 'hidden';
     }
     return { context, get, requests, storage };
@@ -2076,3 +2076,66 @@ test('buildProxySessionExport outputs redacted JSON and properly escaped RFC-418
     assert.match(csvOut.content, /^id,timestamp,protocol,role,decision/);
     assert.match(csvOut.content, /"auth=Bearer (?:sk-)?\*\*\*\[REDACTED\]\nline ""two"", ok"/);
 });
+
+test('line diff view renders safe textContent diffs and resets cleanly', async () => {
+    const { context, get } = setup([{ data: result({
+        compiled: 'keep-line\n<script>alert(1)</script>\nadded-constraint',
+        validation: validation('passed')
+    }) }]);
+    get('rawInput').value = 'keep-line\nremoved-verbose-line';
+    await context.runCompile();
+
+    assert.equal(get('toggleDiffViewBtn').classList.contains('hidden'), false);
+    assert.equal(get('diffCompareView').classList.contains('hidden'), true);
+
+    context.toggleDiffView(true);
+    assert.equal(get('toggleDiffViewBtn').aria_pressed ?? get('toggleDiffViewBtn')['aria-pressed'], 'true');
+    assert.equal(get('toggleDiffViewBtn').textContent, '返回文本');
+    assert.equal(get('dslOutput').classList.contains('hidden'), true);
+    assert.equal(get('diffCompareView').classList.contains('hidden'), false);
+    assert.equal(get('diffCompareView')._text, '');
+    assert.match(get('diffCompareView').textContent, /原文 2 行 -> 编译 3 行/);
+    assert.match(get('diffCompareView').textContent, /<script>alert\(1\)<\/script>/);
+    assert.equal(get('diffCompareView').children.some(el => el.className === 'diff-line diff-line-del'), true);
+    assert.equal(get('diffCompareView').children.some(el => el.className === 'diff-line diff-line-add'), true);
+
+    context.toggleDiffView(false);
+    assert.equal(get('dslOutput').classList.contains('hidden'), false);
+    assert.equal(get('diffCompareView').classList.contains('hidden'), true);
+    assert.equal(get('toggleDiffViewBtn').textContent, '行对比');
+
+    context.resetCompileResult();
+    assert.equal(get('toggleDiffViewBtn').classList.contains('hidden'), true);
+    assert.equal(get('diffCompareView').classList.contains('hidden'), true);
+});
+
+test('applyPricingPreset populates USD pricing inputs and saves via API', async () => {
+    const { context, get, requests } = setup([{
+        data: {
+            active_profile: 'default',
+            profiles: {
+                default: { name: 'default', base_url: 'https://api.example.com/v1', model: 'deepseek-chat' }
+            }
+        }
+    }]);
+    await context.loadConfig?.();
+    get('cfgProfileName').value = 'preset-roi';
+    get('cfgBaseUrl').value = 'https://api.example.com/v1';
+    get('cfgModel').value = 'deepseek-chat';
+    context.applyPricingPreset(0.14, 0.28, 3.0, 0.9);
+
+    assert.equal(get('cfgCompilerInputPrice').value, '0.14');
+    assert.equal(get('cfgCompilerOutputPrice').value, '0.28');
+    assert.equal(get('cfgConsumerInputPrice').value, '3');
+    assert.equal(get('cfgCacheReadDiscount').value, '0.9');
+
+    await context.saveProfileConfig();
+    const saveReq = requests.find(r => r.url === '/api/config' && r.options?.method === 'POST');
+    assert.ok(saveReq);
+    const saved = JSON.parse(saveReq.options.body);
+    assert.equal(saved.compiler_input_usd_per_1m, 0.14);
+    assert.equal(saved.compiler_output_usd_per_1m, 0.28);
+    assert.equal(saved.consumer_input_usd_per_1m, 3);
+    assert.equal(saved.cache_read_discount, 0.9);
+});
+

@@ -264,6 +264,22 @@ func compactUnprotectedToolSchemas(protocol string, payload map[string]any, skip
 		if hasOpenAIPromptCacheKey(payload) {
 			return false
 		}
+		if protocol == "anthropic" {
+			if sysSlice, ok := payload["system"].([]any); ok {
+				for _, block := range sysSlice {
+					if blockMap, ok := block.(map[string]any); ok && hasCacheControl(blockMap) {
+						return false
+					}
+				}
+			}
+			if msgs, ok := payload["messages"].([]any); ok {
+				for _, m := range msgs {
+					if msgMap, ok := m.(map[string]any); ok && messageHasCacheControl(msgMap) {
+						return false
+					}
+				}
+			}
+		}
 		if protocol == "gemini" {
 			cc, _ := payload["cachedContent"].(string)
 			if cc == "" {

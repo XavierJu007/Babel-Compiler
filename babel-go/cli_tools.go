@@ -333,7 +333,7 @@ func renderCLICompletion(shell string) (string, error) {
 _babel_complete() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   if [[ "$COMP_CWORD" -eq 1 && "$cur" != -* ]]; then
-    COMPREPLY=( $(compgen -W "wrap mcp service %s" -- "$cur") )
+    COMPREPLY=( $(compgen -W "wrap mcp service doctor %s" -- "$cur") )
     return
   fi
   if [[ "$cur" == -* ]]; then
@@ -348,7 +348,7 @@ complete -F _babel_complete babel babel.exe
 		return fmt.Sprintf(`#compdef babel
 _babel() {
   local -a cmds flags
-  cmds=('wrap:Launch interactive CLI behind Babel transparent proxy' 'mcp:Run stdio JSON-RPC 2.0 MCP server' 'service:Generate or install user-level background proxy service')
+  cmds=('wrap:Launch interactive CLI behind Babel transparent proxy' 'mcp:Run stdio JSON-RPC 2.0 MCP server' 'service:Generate or install user-level background proxy service' 'doctor:Run read-only diagnostics on config, credentials, caches, and proxy')
   flags=(%s)
   if (( CURRENT == 2 )); then
     _describe 'subcommand' cmds
@@ -368,7 +368,7 @@ compdef _babel babel
 		return fmt.Sprintf(`# PowerShell completion for babel
 Register-ArgumentCompleter -Native -CommandName @('babel', 'babel.exe') -ScriptBlock {
   param($wordToComplete, $commandAst, $cursorPosition)
-  $candidates = @('wrap', 'mcp', 'service', %s)
+  $candidates = @('wrap', 'mcp', 'service', 'doctor', %s)
   $candidates | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
     [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
   }

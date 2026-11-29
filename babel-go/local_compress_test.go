@@ -422,3 +422,45 @@ func TestTier05StructuralToolResultAndSchemaLosslessCompression(t *testing.T) {
 	}
 }
 
+func TestTier05ToolResultOSCProgressAndEmbeddedJSON(t *testing.T) {
+	oscAndCR := "\x1b]0;deploy-step\x07\x1b[32mConnecting...\r\x1b[33mUploading artifacts...\r\x1b[36mUploaded 14 files in 3.2s\x1b[0m\r\n" +
+		"\x1b]8;;https://example.com/build/99\x1b\\https://example.com/build/99\x1b]8;;\x1b\\\r\n"
+	out, origTok, compTok, changed := localCompressToolResult(oscAndCR, "o200k_base", nil)
+	if !changed || compTok >= origTok {
+		t.Fatalf("expected Tier-0.5 OSC/CR cleanup to save tokens: changed=%v %d->%d out=%q", changed, origTok, compTok, out)
+	}
+	for _, want := range []string{"Uploaded 14 files in 3.2s", "https://example.com/build/99"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected cleaned output to retain %q, got %q", want, out)
+		}
+	}
+	if strings.Contains(out, "Connecting...") || strings.Contains(out, "\x1b") || strings.Contains(out, "\x07") {
+		t.Fatalf("expected OSC/CSI and overwritten CR spinner frames stripped, got %q", out)
+	}
+
+	if got := resolveTerminalCRProgress("first\r\nsecond\r\n"); got != "first\r\nsecond\r\n" {
+		t.Fatalf("expected CRLF endings without bare CR redraw to stay untouched, got %q", got)
+	}
+
+	numericProgressWithJSON := "Downloading 10%\rDownloading 50%\rComplete\n{\n  \"status\": \"ok\",\n  \"items\": [\n    {\n      \"id\": \"ord-9\",\n      \"count\": 3\n    }\n  ]\n}\n"
+	mixedOut, mixedOrigTok, mixedCompTok, mixedChanged := localCompressToolResult(numericProgressWithJSON, "o200k_base", nil)
+	if !mixedChanged || mixedCompTok >= mixedOrigTok {
+		t.Fatalf("expected embedded JSON compaction even when numeric CR invariant guards CR frames: changed=%v %d->%d", mixedChanged, mixedOrigTok, mixedCompTok)
+	}
+	for _, want := range []string{"10%", "50%", `{"status":"ok","items":[{"id":"ord-9","count":3}]}`} {
+		if !strings.Contains(mixedOut, want) {
+			t.Fatalf("expected %q in output, got %q", want, mixedOut)
+		}
+	}
+
+	fencedExample := "Result:\n```json\n{\n  \"keep\": true\n}\n```\nTail:\n{\n  \"compact\": true,\n  \"nested\": [\n    1,\n    2\n  ]\n}\n"
+	embeddedOnly := compactEmbeddedJSONBlocks(fencedExample)
+	if !strings.Contains(embeddedOnly, "```json\n{\n  \"keep\": true\n}\n```") {
+		t.Fatalf("expected fenced JSON inside markdown fence to remain untouched, got %q", embeddedOnly)
+	}
+	if !strings.Contains(embeddedOnly, `{"compact":true,"nested":[1,2]}`) {
+		t.Fatalf("expected bare embedded multi-line JSON block outside fence to compact, got %q", embeddedOnly)
+	}
+}
+
+

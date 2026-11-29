@@ -745,7 +745,57 @@ func TestProxySkipCacheControlProtectsCachedPrefix(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	payload := map[string]any{
+	payloadToolsOnly := map[string]any{
+		"model":      "claude-sonnet",
+		"max_tokens": 128,
+		"tools": []any{
+			map[string]any{"name": "t0", "description": cachedTool0, "input_schema": map[string]any{"type": "object"}},
+			map[string]any{"name": "t1", "description": cachedTool1, "cache_control": map[string]any{"type": "ephemeral"}, "input_schema": map[string]any{"type": "object"}},
+			map[string]any{"name": "t2", "description": uncachedTool2, "input_schema": map[string]any{"type": "object"}},
+		},
+		"messages": []any{
+			map[string]any{"role": "user", "content": latestUser},
+		},
+	}
+	rawA, _ := json.Marshal(payloadToolsOnly)
+	reqA := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(rawA))
+	reqA.Header.Set("Content-Type", "application/json")
+	reqA.Header.Set("x-api-key", "anth-key")
+	reqA.Header.Set("X-Babel-Skip-Cache-Control", "true")
+
+	recA := httptest.NewRecorder()
+	newServerMux().ServeHTTP(recA, reqA)
+	if recA.Code != http.StatusOK || recA.Header().Get("X-Babel-Status") != "adopted" {
+		t.Fatalf("tools-only status=%d babel=%q body=%s", recA.Code, recA.Header().Get("X-Babel-Status"), recA.Body.String())
+	}
+	if recA.Header().Get("X-Babel-Saved-Tokens") == "" || recA.Header().Get("X-Babel-Original-Tokens") == "" {
+		t.Fatalf("expected X-Babel-Original-Tokens and X-Babel-Saved-Tokens headers, got %v", recA.Header())
+	}
+	toolsA := forwarded["tools"].([]any)
+	if toolsA[0].(map[string]any)["description"] != cachedTool0 || toolsA[1].(map[string]any)["description"] != cachedTool1 {
+		t.Fatal("cached tools prefix was mutated")
+	}
+	if toolsA[2].(map[string]any)["description"] != uncachedTool2Short {
+		t.Fatalf("uncached tool after breakpoint was not compressed: got %q", toolsA[2].(map[string]any)["description"])
+	}
+	if forwarded["messages"].([]any)[0].(map[string]any)["content"] != latestUserShort {
+		t.Fatalf("uncached user message was not compressed: got %v", forwarded["messages"].([]any)[0])
+	}
+
+	// Subcase B: Anthropic prefix order is tools -> system -> messages.
+	// A cache_control marker on system/messages must protect ALL tools (including trailing
+	// tools and their $schema boilerplate) as well as cached system/message prefixes.
+	proxyPolicyMu.Lock()
+	oldLocalFast := proxyLocalFastPath
+	proxyLocalFastPath = true
+	proxyPolicyMu.Unlock()
+	t.Cleanup(func() {
+		proxyPolicyMu.Lock()
+		proxyLocalFastPath = oldLocalFast
+		proxyPolicyMu.Unlock()
+	})
+
+	payloadHierarchy := map[string]any{
 		"model":      "claude-sonnet",
 		"max_tokens": 128,
 		"system": []any{
@@ -754,8 +804,8 @@ func TestProxySkipCacheControlProtectsCachedPrefix(t *testing.T) {
 		},
 		"tools": []any{
 			map[string]any{"name": "t0", "description": cachedTool0, "input_schema": map[string]any{"type": "object"}},
-			map[string]any{"name": "t1", "description": cachedTool1, "cache_control": map[string]any{"type": "ephemeral"}, "input_schema": map[string]any{"type": "object"}},
-			map[string]any{"name": "t2", "description": uncachedTool2, "input_schema": map[string]any{"type": "object"}},
+			map[string]any{"name": "t1", "description": cachedTool1, "input_schema": map[string]any{"type": "object"}},
+			map[string]any{"name": "t2", "description": uncachedTool2, "input_schema": map[string]any{"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object"}},
 		},
 		"messages": []any{
 			map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": cachedUser0, "cache_control": map[string]any{"type": "ephemeral"}}}},
@@ -763,19 +813,16 @@ func TestProxySkipCacheControlProtectsCachedPrefix(t *testing.T) {
 			map[string]any{"role": "user", "content": latestUser},
 		},
 	}
-	raw, _ := json.Marshal(payload)
-	req := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(raw))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("x-api-key", "anth-key")
-	req.Header.Set("X-Babel-Skip-Cache-Control", "true")
+	rawB, _ := json.Marshal(payloadHierarchy)
+	reqB := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(rawB))
+	reqB.Header.Set("Content-Type", "application/json")
+	reqB.Header.Set("x-api-key", "anth-key")
+	reqB.Header.Set("X-Babel-Skip-Cache-Control", "true")
 
-	rec := httptest.NewRecorder()
-	newServerMux().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if rec.Header().Get("X-Babel-Status") != "adopted" {
-		t.Fatalf("X-Babel-Status=%q; want adopted", rec.Header().Get("X-Babel-Status"))
+	recB := httptest.NewRecorder()
+	newServerMux().ServeHTTP(recB, reqB)
+	if recB.Code != http.StatusOK || recB.Header().Get("X-Babel-Status") != "adopted" {
+		t.Fatalf("hierarchy status=%d babel=%q body=%s", recB.Code, recB.Header().Get("X-Babel-Status"), recB.Body.String())
 	}
 
 	sys := forwarded["system"].([]any)
@@ -783,11 +830,11 @@ func TestProxySkipCacheControlProtectsCachedPrefix(t *testing.T) {
 		t.Fatal("cached system prefix was mutated")
 	}
 	tools := forwarded["tools"].([]any)
-	if tools[0].(map[string]any)["description"] != cachedTool0 || tools[1].(map[string]any)["description"] != cachedTool1 {
-		t.Fatal("cached tools prefix was mutated")
+	if tools[0].(map[string]any)["description"] != cachedTool0 || tools[1].(map[string]any)["description"] != cachedTool1 || tools[2].(map[string]any)["description"] != uncachedTool2 {
+		t.Fatal("tools must remain untouched when system/messages carries cache_control")
 	}
-	if tools[2].(map[string]any)["description"] != uncachedTool2Short {
-		t.Fatalf("uncached tool after breakpoint was not compressed: got %q", tools[2].(map[string]any)["description"])
+	if t2Schema := tools[2].(map[string]any)["input_schema"].(map[string]any); t2Schema["$schema"] != "https://json-schema.org/draft/2020-12/schema" {
+		t.Fatalf("expected protected tool schema $schema kept intact, got %v", t2Schema)
 	}
 	msgs := forwarded["messages"].([]any)
 	if msgs[2].(map[string]any)["content"] != latestUserShort {

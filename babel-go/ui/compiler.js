@@ -289,6 +289,118 @@
         renderCompileHistory();
     }
 
+    let diffViewActive = false;
+
+    function computeLineDiff(sourceText, compiledText) {
+        const a = String(sourceText || '').split(/\r?\n/);
+        const b = String(compiledText || '').split(/\r?\n/);
+        const n = a.length;
+        const m = b.length;
+        if (n * m > 160000) {
+            const ops = [];
+            for (const line of a) ops.push({ type: 'del', text: line });
+            for (const line of b) ops.push({ type: 'add', text: line });
+            return { same: 0, del: n, add: m, srcLines: n, outLines: m, ops };
+        }
+        const width = m + 1;
+        const dp = new Int32Array((n + 1) * width);
+        for (let i = n - 1; i >= 0; i--) {
+            const row = i * width;
+            const nextRow = (i + 1) * width;
+            for (let j = m - 1; j >= 0; j--) {
+                if (a[i] === b[j]) {
+                    dp[row + j] = 1 + dp[nextRow + j + 1];
+                } else {
+                    const down = dp[nextRow + j];
+                    const right = dp[row + j + 1];
+                    dp[row + j] = down >= right ? down : right;
+                }
+            }
+        }
+        const ops = [];
+        let i = 0;
+        let j = 0;
+        let same = 0;
+        let del = 0;
+        let add = 0;
+        while (i < n && j < m) {
+            if (a[i] === b[j]) {
+                ops.push({ type: 'same', text: a[i] });
+                same++;
+                i++;
+                j++;
+            } else if (dp[(i + 1) * width + j] >= dp[i * width + (j + 1)]) {
+                ops.push({ type: 'del', text: a[i] });
+                del++;
+                i++;
+            } else {
+                ops.push({ type: 'add', text: b[j] });
+                add++;
+                j++;
+            }
+        }
+        while (i < n) {
+            ops.push({ type: 'del', text: a[i++] });
+            del++;
+        }
+        while (j < m) {
+            ops.push({ type: 'add', text: b[j++] });
+            add++;
+        }
+        return { same, del, add, srcLines: n, outLines: m, ops };
+    }
+
+    function renderDiffView() {
+        const view = document.getElementById('diffCompareView');
+        const rawEl = document.getElementById('rawInput');
+        const outEl = document.getElementById('dslOutput');
+        if (!view || !rawEl || !outEl) return;
+        view.textContent = '';
+        if (!outEl.value) return;
+
+        const diff = computeLineDiff(rawEl.value, outEl.value);
+        const summary = document.createElement('div');
+        summary.className = 'diff-summary';
+        summary.textContent = `原文 ${diff.srcLines} 行 -> 编译 ${diff.outLines} 行 · 保留 ${diff.same} / 删减 ${diff.del} / 新增 ${diff.add}`;
+        view.appendChild(summary);
+
+        for (const op of diff.ops) {
+            const row = document.createElement('div');
+            row.className = `diff-line diff-line-${op.type}`;
+            const prefix = document.createElement('span');
+            prefix.className = 'diff-line-prefix';
+            prefix.textContent = op.type === 'del' ? '- ' : op.type === 'add' ? '+ ' : '  ';
+            const body = document.createElement('span');
+            body.className = 'diff-line-text';
+            body.textContent = op.text;
+            row.appendChild(prefix);
+            row.appendChild(body);
+            view.appendChild(row);
+        }
+    }
+
+    function toggleDiffView(force) {
+        const view = document.getElementById('diffCompareView');
+        const outEl = document.getElementById('dslOutput');
+        const btn = document.getElementById('toggleDiffViewBtn');
+        if (!view || !outEl || !btn) return;
+        const next = force !== undefined ? Boolean(force) : !diffViewActive;
+        if (next && !outEl.value) return;
+        diffViewActive = next;
+        if (diffViewActive) {
+            renderDiffView();
+            outEl.classList.add('hidden');
+            view.classList.remove('hidden');
+            btn.textContent = '返回文本';
+            btn.setAttribute('aria-pressed', 'true');
+        } else {
+            view.classList.add('hidden');
+            outEl.classList.remove('hidden');
+            btn.textContent = '行对比';
+            btn.setAttribute('aria-pressed', 'false');
+        }
+    }
+
     function restoreCompileHistory(index) {
         const list = readCompileHistory();
         const entry = list[index];
@@ -300,6 +412,12 @@
         const copyBtn = document.getElementById('copyBtn');
         copyBtn.disabled = !entry.compiled;
         copyBtn.textContent = '复制结果';
+        const diffBtn = document.getElementById('toggleDiffViewBtn');
+        if (diffBtn) diffBtn.classList.toggle('hidden', !entry.compiled);
+        if (diffViewActive) {
+            if (entry.compiled) renderDiffView();
+            else toggleDiffView(false);
+        }
         toggleHistoryPanel(false);
     }
 
@@ -380,17 +498,18 @@
 
     function resetCompileResult() {
         copyResultSequence++;
+        toggleDiffView(false);
         document.getElementById('dslOutput').value = '';
         delete document.getElementById('dslOutput').dataset.candidateStatus;
         const copyBtn = document.getElementById('copyBtn');
         copyBtn.disabled = true;
         copyBtn.textContent = '复制结果';
-        for (const id of ['candidateBadge', 'statsBadge', 'latencySlaBadge', 'cacheBadge', 'invariantCapsules', 'auditBox', 'forceDeepBtn', 'compileProgressBar']) {
+        for (const id of ['candidateBadge', 'statsBadge', 'latencySlaBadge', 'cacheBadge', 'invariantCapsules', 'auditBox', 'forceDeepBtn', 'toggleDiffViewBtn', 'diffCompareView', 'compileProgressBar']) {
             const el = document.getElementById(id);
             if (!el) continue;
             if (id === 'latencySlaBadge') el.className = 'sla-pill hidden';
             else el.classList.add('hidden');
-            if (id !== 'cacheBadge' && id !== 'forceDeepBtn' && id !== 'compileProgressBar') el.textContent = '';
+            if (id !== 'cacheBadge' && id !== 'forceDeepBtn' && id !== 'toggleDiffViewBtn' && id !== 'compileProgressBar') el.textContent = '';
         }
         delete document.getElementById('invariantCapsules').dataset.validationStatus;
         document.getElementById('auditBox').className = 'audit-bar hidden';
@@ -439,6 +558,9 @@
         const copyBtn = document.getElementById('copyBtn');
         copyBtn.disabled = false;
         copyBtn.textContent = copyResultLabel();
+        const diffBtn = document.getElementById('toggleDiffViewBtn');
+        if (diffBtn) diffBtn.classList.remove('hidden');
+        if (diffViewActive) renderDiffView();
 
         const candidateBadge = document.getElementById('candidateBadge');
         candidateBadge.textContent = validation.status === 'failed' ? '未通过候选 · 仅供检查' : '未验收候选 · 仅供检查';

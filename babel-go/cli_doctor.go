@@ -1,0 +1,455 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"strings"
+)
+
+type doctorCheck struct {
+	Name    string `json:"name"`
+	Status  string `json:"status"` // pass | warn | fail | skip
+	Summary string `json:"summary"`
+	Detail  string `json:"detail,omitempty"`
+	Hint    string `json:"hint,omitempty"`
+	FixCmd  string `json:"fix_cmd,omitempty"`
+}
+
+type doctorReport struct {
+	OK         bool          `json:"ok"`
+	Summary    string        `json:"summary"`
+	Profile    string        `json:"profile,omitempty"`
+	ConfigPath string        `json:"config_path,omitempty"`
+	Checks     []doctorCheck `json:"checks"`
+}
+
+// runCLIDoctor performs a strictly read-only health check across configuration,
+// credentials (without exposing secrets), outbound endpoints, caches, proxy, and optional probe.
+func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	profileName := fs.String("profile", "", "指定要体检的模型配置方案（默认当前激活方案）")
+	serveAddr := fs.String("serve", "127.0.0.1:8080", "探测运行中的本地透明代理 /healthz 地址")
+	probe := fs.Bool("probe", false, "发送最小 1-token 上游请求校验连通性与鉴权")
+	jsonOut := fs.Bool("json", false, "以结构化 JSON 格式输出体检结果")
+	fs.Usage = func() {
+		fmt.Fprintf(stderr, "用法: babel doctor [-profile 方案] [-serve 127.0.0.1:8080] [-probe] [-json]\n\n只读诊断本机配置、密钥引用、思考开关、上游策略、磁盘缓存与运行中代理。\n")
+		fs.PrintDefaults()
+	}
+
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "[Error] babel doctor 不接受多余位置参数: %v\n", fs.Args())
+		return 2
+	}
+
+	explicitServe := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "serve" {
+			explicitServe = true
+		}
+	})
+
+	cfgPath := configPath()
+	cfgInfo, cfgStatErr := os.Stat(cfgPath)
+	cfgExists := cfgStatErr == nil && !cfgInfo.IsDir()
+	cfg := loadConfig()
+	prof, resolveErr := resolveCompileProfile(cfg, CompileReq{Profile: strings.TrimSpace(*profileName)})
+
+	var checks []doctorCheck
+
+	// 1. config
+	if resolveErr != nil {
+		checks = append(checks, doctorCheck{
+			Name:    "config",
+			Status:  "fail",
+			Summary: fmt.Sprintf("配置方案 [%s] 解析失败", strings.TrimSpace(*profileName)),
+			Detail:  resolveErr.Error(),
+			Hint:    "检查 babel -list-profiles 中的已有方案名称，或保存新配置方案。",
+			FixCmd:  "babel -list-profiles",
+		})
+	} else if !cfgExists && strings.TrimSpace(prof.APIKey) == "" {
+		checks = append(checks, doctorCheck{
+			Name:    "config",
+			Status:  "warn",
+			Summary: fmt.Sprintf("未发现配置文件 %s（当前回退默认内存配置）", cfgPath),
+			Hint:    "保存至少一个模型方案，或通过环境变量 BABEL_API_KEY / BABEL_BASE_URL 提供参数。",
+			FixCmd:  "babel -save-config -profile default -base-url https://api.openai.com/v1 -model gpt-4o-mini -api-key env:BABEL_API_KEY",
+		})
+	} else {
+		checks = append(checks, doctorCheck{
+			Name:    "config",
+			Status:  "pass",
+			Summary: fmt.Sprintf("已加载方案 [%s] (model=%s, encoding=%s)", prof.Name, prof.Model, normalizeTokenEncoding(prof.TokenEncoding)),
+			Detail:  cfgPath,
+		})
+	}
+
+	// 2. credential (never prints plaintext API key)
+	credFailed := false
+	switch {
+	case resolveErr != nil:
+		credFailed = true
+		checks = append(checks, doctorCheck{
+			Name:    "credential",
+			Status:  "fail",
+			Summary: "无法校验证书：目标配置方案不存在",
+		})
+	case strings.TrimSpace(prof.APIKey) == "":
+		credFailed = true
+		checks = append(checks, doctorCheck{
+			Name:    "credential",
+			Status:  "fail",
+			Summary: fmt.Sprintf("方案 [%s] 未设置 API Key", prof.Name),
+			Hint:    "推荐使用 env:VAR_NAME 间接引用环境变量，避免明文密钥落盘。",
+			FixCmd:  fmt.Sprintf("babel -save-config -profile %s -api-key env:BABEL_API_KEY", prof.Name),
+		})
+	case isEnvSecretRef(prof.APIKey):
+		resolvedKey, keyErr := resolveAPIKeyValue(prof.APIKey)
+		ref := strings.TrimSpace(prof.APIKey)
+		if keyErr != nil {
+			credFailed = true
+			checks = append(checks, doctorCheck{
+				Name:    "credential",
+				Status:  "fail",
+				Summary: fmt.Sprintf("环境变量引用 %s 未就绪", ref),
+				Detail:  keyErr.Error(),
+				Hint:    "在当前终端导出对应环境变量后重试，或更新配置的 env:VAR_NAME 引用。",
+			})
+		} else {
+			checks = append(checks, doctorCheck{
+				Name:    "credential",
+				Status:  "pass",
+				Summary: fmt.Sprintf("凭据引用 %s 已解析（有效长度 %d）", ref, len(resolvedKey)),
+			})
+		}
+	default:
+		checks = append(checks, doctorCheck{
+			Name:    "credential",
+			Status:  "pass",
+			Summary: fmt.Sprintf("已配置直接密钥 (%s)", maskKey(prof.APIKey)),
+			Hint:    "安全建议：可改用 env:BABEL_API_KEY 避免密钥写入配置文件。",
+		})
+	}
+
+	// 3. compiler_url + thinking control
+	urlFailed := false
+	if resolveErr != nil {
+		urlFailed = true
+		checks = append(checks, doctorCheck{
+			Name:    "compiler_url",
+			Status:  "fail",
+			Summary: "无法校验编译网关 URL：目标配置方案不存在",
+		})
+	} else {
+		effProf := effectiveCompilerProfile(prof)
+		targetURL := compilerRequestURL(effProf.BaseURL)
+		if err := validateOutboundURL(targetURL); err != nil {
+			urlFailed = true
+			checks = append(checks, doctorCheck{
+				Name:    "compiler_url",
+				Status:  "fail",
+				Summary: fmt.Sprintf("编译目标 URL 未通过出站安全校验: %s", targetURL),
+				Detail:  err.Error(),
+				Hint:    "仅允许 http/https 公网目标或显式环回测试地址。",
+			})
+		} else if isDeepSeekModel(effProf.Model) && !effProf.DisableThinking && strings.TrimSpace(effProf.ReasoningEffort) == "" {
+			checks = append(checks, doctorCheck{
+				Name:    "compiler_url",
+				Status:  "warn",
+				Summary: fmt.Sprintf("编译目标 %s (%s) 未关闭思考模式", targetURL, effProf.Model),
+				Hint:    "DeepSeek 模型建议开启 disable_thinking（或 -reasoning-effort none）以避免长推理延迟与预算耗尽 502。",
+				FixCmd:  fmt.Sprintf("babel -save-config -profile %s -disable-thinking", prof.Name),
+			})
+		} else {
+			checks = append(checks, doctorCheck{
+				Name:    "compiler_url",
+				Status:  "pass",
+				Summary: fmt.Sprintf("编译网关就绪 %s (model=%s, disable_thinking=%t)", targetURL, effProf.Model, effProf.DisableThinking),
+			})
+		}
+	}
+
+	// 4. upstreams
+	checks = append(checks, checkDoctorUpstreams(prof, resolveErr))
+
+	// 5. pricing
+	if resolveErr != nil {
+		checks = append(checks, doctorCheck{
+			Name:    "pricing",
+			Status:  "skip",
+			Summary: "方案未解析，跳过 ROI 单价检查",
+		})
+	} else if err := validateProfilePricing(prof.CompilerInputUSDPer1M, prof.CompilerOutputUSDPer1M, prof.ConsumerInputUSDPer1M, prof.CacheReadDiscount); err != nil {
+		checks = append(checks, doctorCheck{
+			Name:    "pricing",
+			Status:  "fail",
+			Summary: "模型费率或缓存折扣参数非法",
+			Detail:  err.Error(),
+			Hint:    "单价须 >= 0，cache_read_discount 须在 [0, 1] 区间内。",
+		})
+	} else if prof.CompilerInputUSDPer1M > 0 || prof.CompilerOutputUSDPer1M > 0 || prof.ConsumerInputUSDPer1M > 0 {
+		checks = append(checks, doctorCheck{
+			Name:    "pricing",
+			Status:  "pass",
+			Summary: fmt.Sprintf("已配置美元 ROI 单价 (comp=%.3g/%.3g, cons=%.3g, cache_disc=%.2g)", prof.CompilerInputUSDPer1M, prof.CompilerOutputUSDPer1M, prof.ConsumerInputUSDPer1M, prof.CacheReadDiscount),
+		})
+	} else {
+		checks = append(checks, doctorCheck{
+			Name:    "pricing",
+			Status:  "pass",
+			Summary: "未配置 USD 单价（可选，仍统计精确净 Token 节省）",
+		})
+	}
+
+	// 6. caches (strictly read-only stat + JSON integrity check)
+	checks = append(checks, checkDoctorCaches())
+
+	// 7. proxy (/healthz on loopback)
+	checks = append(checks, checkDoctorProxy(*serveAddr, explicitServe))
+
+	// 8. optional -probe
+	if !*probe {
+		checks = append(checks, doctorCheck{
+			Name:    "probe",
+			Status:  "skip",
+			Summary: "未启用最小连通性探测（加 -probe 可校验上游推理接口与鉴权）",
+		})
+	} else if credFailed || urlFailed {
+		checks = append(checks, doctorCheck{
+			Name:    "probe",
+			Status:  "fail",
+			Summary: "前置凭据或编译网关 URL 检查失败，跳过上游 -probe",
+		})
+	} else {
+		res := probeProfileContext(context.Background(), prof)
+		if res.OK {
+			detail := fmt.Sprintf("URL=%s", res.TargetURL)
+			if res.ProviderModel != "" {
+				detail += fmt.Sprintf(" provider_model=%s", res.ProviderModel)
+			}
+			checks = append(checks, doctorCheck{
+				Name:    "probe",
+				Status:  "pass",
+				Summary: fmt.Sprintf("上游探测成功 (%dms, model=%s)", res.LatencyMS, res.Model),
+				Detail:  detail,
+			})
+		} else {
+			checks = append(checks, doctorCheck{
+				Name:    "probe",
+				Status:  "fail",
+				Summary: fmt.Sprintf("上游探测失败 (%dms, HTTP %d)", res.LatencyMS, res.StatusCode),
+				Detail:  res.Detail,
+				Hint:    res.Hint,
+			})
+		}
+	}
+
+	passCount, warnCount, failCount, skipCount := 0, 0, 0, 0
+	for _, c := range checks {
+		switch c.Status {
+		case "pass":
+			passCount++
+		case "warn":
+			warnCount++
+		case "fail":
+			failCount++
+		case "skip":
+			skipCount++
+		}
+	}
+
+	summary := fmt.Sprintf("%d 通过 · %d 警告 · %d 失败 · %d 跳过", passCount, warnCount, failCount, skipCount)
+	report := doctorReport{
+		OK:         failCount == 0,
+		Summary:    summary,
+		Profile:    prof.Name,
+		ConfigPath: cfgPath,
+		Checks:     checks,
+	}
+
+	if *jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(report)
+	} else {
+		fmt.Fprintf(stdout, "Babel Doctor 体检报告 (%s)\n", summary)
+		for _, c := range checks {
+			badge := "[" + strings.ToUpper(c.Status) + "]"
+			fmt.Fprintf(stdout, "  %-6s %-13s %s\n", badge, c.Name, c.Summary)
+			if c.Detail != "" {
+				fmt.Fprintf(stdout, "         详情: %s\n", c.Detail)
+			}
+			if c.Hint != "" {
+				fmt.Fprintf(stdout, "         建议: %s\n", c.Hint)
+			}
+			if c.FixCmd != "" {
+				fmt.Fprintf(stdout, "         修复: %s\n", c.FixCmd)
+			}
+		}
+	}
+
+	if failCount > 0 {
+		return 1
+	}
+	return 0
+}
+
+func checkDoctorUpstreams(prof Profile, resolveErr error) doctorCheck {
+	if resolveErr != nil {
+		return doctorCheck{
+			Name:    "upstreams",
+			Status:  "skip",
+			Summary: "方案未解析，跳过代理上游检查",
+		}
+	}
+	candidates := []struct {
+		label string
+		val   string
+	}{
+		{"upstream_url", strings.TrimSpace(prof.UpstreamURL)},
+		{"upstream_openai", strings.TrimSpace(prof.UpstreamOpenAI)},
+		{"upstream_anthropic", strings.TrimSpace(prof.UpstreamAnthropic)},
+		{"upstream_gemini", strings.TrimSpace(prof.UpstreamGemini)},
+	}
+	var configured []string
+	var invalid []string
+	for _, item := range candidates {
+		if item.val == "" {
+			continue
+		}
+		if err := validateOutboundURL(item.val); err != nil {
+			invalid = append(invalid, fmt.Sprintf("%s=%s (%v)", item.label, item.val, err))
+		} else {
+			configured = append(configured, fmt.Sprintf("%s=%s", item.label, item.val))
+		}
+	}
+	if len(invalid) > 0 {
+		return doctorCheck{
+			Name:    "upstreams",
+			Status:  "fail",
+			Summary: "存在未通过安全校验的代理上游 URL",
+			Detail:  strings.Join(invalid, "; "),
+		}
+	}
+	if len(configured) == 0 {
+		return doctorCheck{
+			Name:    "upstreams",
+			Status:  "pass",
+			Summary: "未固定方案级 upstream_url（运行代理时将按协议默认上游或 -upstream-* 参数转发）",
+		}
+	}
+	return doctorCheck{
+		Name:    "upstreams",
+		Status:  "pass",
+		Summary: fmt.Sprintf("代理上游策略有效 (%s)", strings.Join(configured, ", ")),
+	}
+}
+
+func inspectCacheFileReadOnly(label, path string) (string, string) {
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Sprintf("%s: 未创建 (%s)", label, path), ""
+		}
+		return fmt.Sprintf("%s: 不可读取 (%s: %v)", label, path, err), fmt.Sprintf("%s stat 失败", label)
+	}
+	if info.IsDir() {
+		return fmt.Sprintf("%s: 异常目录占用 (%s)", label, path), fmt.Sprintf("%s 路径是目录而非文件", label)
+	}
+	if info.Size() > 0 && info.Size() <= 16*1024*1024 {
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return fmt.Sprintf("%s: 读取失败 (%v)", label, readErr), fmt.Sprintf("%s 读取失败", label)
+		}
+		if len(strings.TrimSpace(string(data))) > 0 && !json.Valid(data) {
+			return fmt.Sprintf("%s: JSON 已损坏 (%s, %d B)", label, path, info.Size()), fmt.Sprintf("%s JSON 校验失败", label)
+		}
+	}
+	return fmt.Sprintf("%s: %d B (%s)", label, info.Size(), path), ""
+}
+
+func checkDoctorCaches() doctorCheck {
+	compileDesc, compileWarn := inspectCacheFileReadOnly("编译缓存", cacheFilePath())
+	valDesc, valWarn := inspectCacheFileReadOnly("校验缓存", validationCacheFilePath())
+	var warns []string
+	if compileWarn != "" {
+		warns = append(warns, compileWarn)
+	}
+	if valWarn != "" {
+		warns = append(warns, valWarn)
+	}
+	if len(warns) > 0 {
+		return doctorCheck{
+			Name:    "caches",
+			Status:  "warn",
+			Summary: strings.Join(warns, "; "),
+			Detail:  compileDesc + " | " + valDesc,
+			Hint:    "可执行 babel -clear-cache 安全清理损坏缓存。",
+			FixCmd:  "babel -clear-cache",
+		}
+	}
+	return doctorCheck{
+		Name:    "caches",
+		Status:  "pass",
+		Summary: "本机缓存健康",
+		Detail:  compileDesc + " | " + valDesc,
+	}
+}
+
+func checkDoctorProxy(rawAddr string, explicitServe bool) doctorCheck {
+	trimmed := strings.TrimSpace(rawAddr)
+	if trimmed == "" {
+		trimmed = "127.0.0.1:8080"
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "http://") {
+		trimmed = strings.TrimSuffix(trimmed[len("http://"):], "/")
+	}
+	host, port, err := loopbackListenAddress(trimmed)
+	if err != nil {
+		return doctorCheck{
+			Name:    "proxy",
+			Status:  "fail",
+			Summary: fmt.Sprintf("代理探测地址非法: %s", rawAddr),
+			Detail:  err.Error(),
+			Hint:    "Babel 代理仅允许绑定与探测本机环回地址（例如 127.0.0.1:8080）。",
+		}
+	}
+	normAddr := net.JoinHostPort(host, port)
+	if stats, ok := fetchWrapProxyStats(normAddr); ok {
+		return doctorCheck{
+			Name:    "proxy",
+			Status:  "pass",
+			Summary: fmt.Sprintf("本地代理运行中 http://%s (方案=%s, 请求=%d, 采用=%d, 净节省=%d tok)",
+				normAddr, firstNonEmpty(stats.Profile.Name, "default"),
+				stats.Metrics.RequestsTotal, stats.Metrics.AdoptedTotal, stats.ROI.NetSavedTokens),
+		}
+	}
+	if explicitServe {
+		return doctorCheck{
+			Name:    "proxy",
+			Status:  "fail",
+			Summary: fmt.Sprintf("指定的本地代理未响应 http://%s/healthz", normAddr),
+			Hint:    "请确认对应端口的服务已启动，或检查端口号是否正确。",
+			FixCmd:  fmt.Sprintf("babel -serve %s", normAddr),
+		}
+	}
+	return doctorCheck{
+		Name:    "proxy",
+		Status:  "warn",
+		Summary: fmt.Sprintf("未检测到运行中默认代理 http://%s（按需启动或使用 babel wrap）", normAddr),
+		Hint:    "若需常驻后台透明代理可手动启动，或直接运行 babel wrap -- <cli>。",
+		FixCmd:  fmt.Sprintf("babel -serve %s", normAddr),
+	}
+}

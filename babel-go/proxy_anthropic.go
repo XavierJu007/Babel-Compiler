@@ -26,52 +26,64 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 	},
 	collectBlocks: func(payload map[string]any, opts proxyCollectOptions, blocks *[]proxyTextBlock, estOrig, estComp *int) {
 		protected := false
-		switch sysVal := payload["system"].(type) {
-		case string:
-			target := payload
-			appendProxyTextBlock(blocks, "system", sysVal, nil, func(v string) { target["system"] = v }, estOrig, estComp)
-		case []any:
-			lastCachedSysIdx := -1
-			if opts.skipCacheControl {
-				for i, block := range sysVal {
-					if blockMap, ok := block.(map[string]any); ok && hasCacheControl(blockMap) {
-						lastCachedSysIdx = i
-					}
-				}
-				if lastCachedSysIdx >= 0 {
-					protected = true
+		msgs, hasMsgs := payload["messages"].([]any)
+		lastCachedMsgIdx := -1
+		if hasMsgs && opts.skipCacheControl {
+			for i, m := range msgs {
+				if msgMap, ok := m.(map[string]any); ok && messageHasCacheControl(msgMap) {
+					lastCachedMsgIdx = i
 				}
 			}
+			if lastCachedMsgIdx >= 0 {
+				protected = true
+			}
+		}
+		messagesHasCache := lastCachedMsgIdx >= 0
+
+		lastCachedSysIdx := -1
+		if sysSlice, ok := payload["system"].([]any); ok && opts.skipCacheControl {
+			for i, block := range sysSlice {
+				if blockMap, ok := block.(map[string]any); ok && hasCacheControl(blockMap) {
+					lastCachedSysIdx = i
+				}
+			}
+			if lastCachedSysIdx >= 0 {
+				protected = true
+			}
+		}
+		systemHasCache := lastCachedSysIdx >= 0
+
+		// Anthropic prompt cache prefix hierarchy: tools -> system -> messages.
+		// A cache breakpoint on messages protects all of tools and system; a breakpoint
+		// on system protects all of tools as well as system[0..lastCachedSysIdx].
+		switch sysVal := payload["system"].(type) {
+		case string:
+			if messagesHasCache {
+				t := estimateTokensBPE(sysVal)
+				*estOrig += t
+				*estComp += t
+			} else {
+				target := payload
+				appendProxyTextBlock(blocks, "system", sysVal, nil, func(v string) { target["system"] = v }, estOrig, estComp)
+			}
+		case []any:
 			for i, block := range sysVal {
-				if blockMap, ok := block.(map[string]any); ok {
-					if blockMap["type"] == "text" {
-						if txt, ok := blockMap["text"].(string); ok {
-							if i <= lastCachedSysIdx {
-								t := estimateTokensBPE(txt)
-								*estOrig += t
-								*estComp += t
-								continue
-							}
-							target := blockMap
-							appendProxyTextBlock(blocks, "system", txt, nil, func(v string) { target["text"] = v }, estOrig, estComp)
+				if blockMap, ok := block.(map[string]any); ok && blockMap["type"] == "text" {
+					if txt, ok := blockMap["text"].(string); ok {
+						if messagesHasCache || i <= lastCachedSysIdx {
+							t := estimateTokensBPE(txt)
+							*estOrig += t
+							*estComp += t
+							continue
 						}
+						target := blockMap
+						appendProxyTextBlock(blocks, "system", txt, nil, func(v string) { target["text"] = v }, estOrig, estComp)
 					}
 				}
 			}
 		}
 
-		if msgs, ok := payload["messages"].([]any); ok {
-			lastCachedMsgIdx := -1
-			if opts.skipCacheControl {
-				for i, m := range msgs {
-					if msgMap, ok := m.(map[string]any); ok && messageHasCacheControl(msgMap) {
-						lastCachedMsgIdx = i
-					}
-				}
-				if lastCachedMsgIdx >= 0 {
-					protected = true
-				}
-			}
+		if hasMsgs {
 			for i, m := range msgs {
 				msgMap, ok := m.(map[string]any)
 				if !ok {
@@ -151,7 +163,10 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 		}
 
 		if tools, ok := payload["tools"].([]any); ok {
-			if collectToolsBlocksWithOptions(tools, opts.skipCacheControl, blocks, estOrig, estComp) {
+			if messagesHasCache || systemHasCache {
+				protected = true
+				estimateToolsDescriptionsTokens(tools, estOrig, estComp)
+			} else if collectToolsBlocksWithOptions(tools, opts.skipCacheControl, blocks, estOrig, estComp) {
 				protected = true
 			}
 		}
