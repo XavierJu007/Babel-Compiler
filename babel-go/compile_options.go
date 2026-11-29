@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -55,6 +56,26 @@ func validateReasoningEffort(effort string) error {
 	default:
 		return fmt.Errorf("未知 reasoning_effort %q；仅支持 none / minimal / low", effort)
 	}
+}
+
+func validateProfilePricing(compIn, compOut, consIn, cacheDiscount float64) error {
+	for _, field := range []struct {
+		name string
+		val  float64
+	}{
+		{"compiler_input_usd_per_1m", compIn},
+		{"compiler_output_usd_per_1m", compOut},
+		{"consumer_input_usd_per_1m", consIn},
+		{"cache_read_discount", cacheDiscount},
+	} {
+		if math.IsNaN(field.val) || math.IsInf(field.val, 0) || field.val < 0 {
+			return fmt.Errorf("费率参数 %s 必须为非负有限数字", field.name)
+		}
+	}
+	if cacheDiscount > 1 {
+		return fmt.Errorf("cache_read_discount 必须在 [0, 1] 之间")
+	}
+	return nil
 }
 
 func isOfficialDeepSeekHost(baseURL string) bool {

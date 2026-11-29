@@ -310,3 +310,115 @@ func TestLocalCompressDeterministicHTMLCommentsATXFullwidthAndMultiPass(t *testi
 	}
 }
 
+func TestTier05StructuralToolResultAndSchemaLosslessCompression(t *testing.T) {
+	input := strings.Join([]string{
+		"    <instructions>",
+		"",
+		"| Field      | Rule           | Boundary     |",
+		"| ---------- | :------------: | -----------: |",
+		"| `user_id`  | required       | >= 1         |",
+		"",
+		"- Top item",
+		"    - Sub item A",
+		"        - Leaf item B",
+		"",
+		"```xml",
+		"    <instructions>",
+		"",
+		"    - Preserve code block indentation",
+		"```",
+		"",
+		"    </instructions>",
+	}, "\n")
+
+	comp, origTok, compTok, changed := localCompressDeterministic(input, "o200k_base", nil)
+	if !changed || compTok >= origTok {
+		t.Fatalf("expected Tier-0.5 to compress XML/table/list input (%d -> %d): %q", origTok, compTok, comp)
+	}
+	for _, want := range []string{
+		"|---|---|---|",
+		"|---|---:|",
+		"\n<instructions>\n",
+		"\n  - Sub item A\n",
+		"\n    - Leaf item B\n",
+		"    - Preserve code block indentation",
+		"</instructions>",
+	} {
+		// Normalize expected first line check for <instructions>.
+		if want == "\n<instructions>\n" {
+			if !strings.HasPrefix(comp, "<instructions>\n|") {
+				t.Fatalf("expected trimmed <instructions> wrapper without leading blank line, got:\n%s", comp)
+			}
+			continue
+		}
+		if want == "|---|---:|" {
+			if !strings.Contains(comp, "|---|:---:|---:|") {
+				t.Fatalf("expected collapsed table alignment separator, got:\n%s", comp)
+			}
+			continue
+		}
+		if want == "|---|---|---|" {
+			continue
+		}
+		if !strings.Contains(comp, want) {
+			t.Fatalf("expected %q in compressed output:\n%s", want, comp)
+		}
+	}
+	if issues := checkDeterministicInvariants(input, comp, nil); len(issues) != 0 {
+		t.Fatalf("Tier-0.5 violated invariants: %v", issues)
+	}
+
+	// Tool result cleaner strips ANSI escapes + minifies pretty JSON cleanly.
+	ansiJSON := "\x1b[32m{\n  \"status\": \"ok\",\n  \"exit_code\": 0,\n  \"message\": \"All 12 tests passed\"\n}\x1b[0m"
+	toolOut, tOrig, tComp, tChanged := localCompressToolResult(ansiJSON, "o200k_base", nil)
+	if !tChanged || tComp >= tOrig || strings.Contains(toolOut, "\x1b[") || !strings.HasPrefix(toolOut, `{"`) {
+		t.Fatalf("unexpected tool result cleanup (%d->%d, changed=%t): %q", tOrig, tComp, tChanged, toolOut)
+	}
+
+	// Lossless JSON schema pruning drops $schema, empty description/examples, redundant title; keeps enum/required/non-empty desc.
+	schema := map[string]any{
+		"$schema":     "https://json-schema.org/draft/2020-12/schema",
+		"type":        "object",
+		"description": "",
+		"examples":    []any{},
+		"required":    []any{"order_id"},
+		"properties": map[string]any{
+			"order_id": map[string]any{
+				"type":        "string",
+				"title":       "order_id",
+				"description": "Exact order identifier",
+				"pattern":     "^ORD-[0-9]+$",
+			},
+			"mode": map[string]any{
+				"type":  "string",
+				"title": "Execution Mode",
+				"enum":  []any{"fast", "strict"},
+			},
+		},
+	}
+	if !compactJSONSchemaLossless(schema) {
+		t.Fatalf("expected schema boilerplate to be pruned")
+	}
+	if _, exists := schema["$schema"]; exists {
+		t.Fatalf("$schema should be pruned")
+	}
+	if _, exists := schema["description"]; exists {
+		t.Fatalf("empty description should be pruned")
+	}
+	if _, exists := schema["examples"]; exists {
+		t.Fatalf("empty examples should be pruned")
+	}
+	props := schema["properties"].(map[string]any)
+	orderProp := props["order_id"].(map[string]any)
+	if _, exists := orderProp["title"]; exists {
+		t.Fatalf("redundant title matching key should be pruned")
+	}
+	if orderProp["description"] != "Exact order identifier" || orderProp["pattern"] != "^ORD-[0-9]+$" {
+		t.Fatalf("real schema constraints were lost: %+v", orderProp)
+	}
+	modeProp := props["mode"].(map[string]any)
+	if modeProp["title"] != "Execution Mode" {
+		t.Fatalf("meaningful distinct title should be preserved: %+v", modeProp)
+	}
+}
+

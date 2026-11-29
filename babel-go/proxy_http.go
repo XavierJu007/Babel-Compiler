@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -117,6 +118,7 @@ type proxyRuntimeMetrics struct {
 	compilerCallsTotal               atomic.Uint64
 	compilerPromptTokensTotal        atomic.Uint64
 	compilerCompletionTokensTotal    atomic.Uint64
+	toolResultCompactedTotal         atomic.Uint64
 }
 
 func recordCompilerUsage(promptTok, completionTok int) {
@@ -186,15 +188,38 @@ func proxyMetricsSnapshot() map[string]uint64 {
 		"compiler_calls_total":                 proxyMetrics.compilerCallsTotal.Load(),
 		"compiler_prompt_tokens_total":         proxyMetrics.compilerPromptTokensTotal.Load(),
 		"compiler_completion_tokens_total":     proxyMetrics.compilerCompletionTokensTotal.Load(),
+		"tool_result_compacted_total":          proxyMetrics.toolResultCompactedTotal.Load(),
 	}
 }
 
 func proxyROISummary() map[string]any {
+	effProfile, _ := resolveEffectiveServerProfile(loadConfig())
+	return proxyROISummaryForProfile(effProfile)
+}
+
+func proxyROISummaryForProfile(p Profile) map[string]any {
 	adoptedSaved := proxyMetrics.adoptedSavedTokensTotal.Load()
 	compIn := proxyMetrics.compilerPromptTokensTotal.Load()
 	compOut := proxyMetrics.compilerCompletionTokensTotal.Load()
 	compTotal := compIn + compOut
 	netSaved := int64(adoptedSaved) - int64(compTotal)
+	upstreamCached := proxyMetrics.upstreamCachedTokensTotal.Load()
+
+	roundUSD := func(v float64) float64 {
+		return math.Round(v*1e6) / 1e6
+	}
+	pricingConfigured := p.CompilerInputUSDPer1M > 0 || p.CompilerOutputUSDPer1M > 0 || p.ConsumerInputUSDPer1M > 0
+	compilerCostUSD := roundUSD((float64(compIn)*p.CompilerInputUSDPer1M + float64(compOut)*p.CompilerOutputUSDPer1M) / 1e6)
+	consumerGrossSavedUSD := roundUSD(float64(adoptedSaved) * p.ConsumerInputUSDPer1M / 1e6)
+	upstreamCacheSavedUSD := roundUSD(float64(upstreamCached) * p.ConsumerInputUSDPer1M * p.CacheReadDiscount / 1e6)
+	netSavedUSD := roundUSD(consumerGrossSavedUSD + upstreamCacheSavedUSD - compilerCostUSD)
+
+	var roiMultiple any
+	if pricingConfigured && compilerCostUSD > 0 {
+		roiMultiple = math.Round(((consumerGrossSavedUSD+upstreamCacheSavedUSD)/compilerCostUSD)*100) / 100
+	}
+	costBreakEven := pricingConfigured && (adoptedSaved > 0 || upstreamCached > 0) && netSavedUSD >= 0
+
 	return map[string]any{
 		"adopted_saved_tokens":           adoptedSaved,
 		"compiler_calls":                 proxyMetrics.compilerCallsTotal.Load(),
@@ -203,9 +228,17 @@ func proxyROISummary() map[string]any {
 		"compiler_total_tokens":          compTotal,
 		"net_saved_tokens":               netSaved,
 		"upstream_prompt_tokens":         proxyMetrics.upstreamPromptTokensTotal.Load(),
-		"upstream_cached_tokens":         proxyMetrics.upstreamCachedTokensTotal.Load(),
+		"upstream_cached_tokens":         upstreamCached,
 		"upstream_cache_creation_tokens": proxyMetrics.upstreamCacheCreationTokensTotal.Load(),
 		"break_even_reached":             adoptedSaved > 0 && netSaved >= 0,
+		"pricing_configured":             pricingConfigured,
+		"compiler_cost_usd":              compilerCostUSD,
+		"consumer_gross_saved_usd":       consumerGrossSavedUSD,
+		"upstream_cache_saved_usd":       upstreamCacheSavedUSD,
+		"net_saved_usd":                  netSavedUSD,
+		"roi_multiple":                   roiMultiple,
+		"cost_break_even_reached":        costBreakEven,
+		"pricing_disclaimer":             "估算费用基于方案单价配置，不代表实际账单",
 	}
 }
 

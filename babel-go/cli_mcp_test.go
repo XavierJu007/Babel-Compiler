@@ -1,0 +1,394 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func runMCPConversation(t *testing.T, args []string, lines ...string) ([]string, string, int) {
+	t.Helper()
+	input := strings.Join(lines, "\n")
+	if input != "" {
+		input += "\n"
+	}
+	var stdout, stderr bytes.Buffer
+	code := runCLIMCP(args, strings.NewReader(input), &stdout, &stderr)
+	outText := strings.TrimSpace(stdout.String())
+	if outText == "" {
+		return nil, stderr.String(), code
+	}
+	return strings.Split(outText, "\n"), stderr.String(), code
+}
+
+func TestMCPProtocolLifecycleAndToolsList(t *testing.T) {
+	isolateProxyState(t)
+
+	initReq := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"test"}}}`
+	notifyReq := `{"jsonrpc":"2.0","method":"notifications/initialized"}`
+	pingReq := `{"jsonrpc":"2.0","id":"ping-1","method":"ping"}`
+	listReq := `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`
+
+	outLines, stderr, code := runMCPConversation(t, nil, initReq, notifyReq, pingReq, listReq)
+	if code != 0 {
+		t.Fatalf("runCLIMCP exited %d: stderr=%s", code, stderr)
+	}
+	if len(outLines) != 3 {
+		t.Fatalf("expected 3 response lines (notification must emit none), got %d: %v", len(outLines), outLines)
+	}
+
+	var initResp struct {
+		ID     int `json:"id"`
+		Result struct {
+			ProtocolVersion string `json:"protocolVersion"`
+			Capabilities    struct {
+				Tools struct {
+					ListChanged bool `json:"listChanged"`
+				} `json:"tools"`
+			} `json:"capabilities"`
+			ServerInfo struct {
+				Name    string `json:"name"`
+				Version string `json:"version"`
+			} `json:"serverInfo"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(outLines[0]), &initResp); err != nil {
+		t.Fatalf("decode initialize response: %v", err)
+	}
+	if initResp.ID != 1 || initResp.Result.ProtocolVersion != "2025-03-26" || initResp.Result.ServerInfo.Name != "babel-compiler" {
+		t.Fatalf("unexpected initialize response: %+v", initResp)
+	}
+
+	var pingResp struct {
+		ID     string         `json:"id"`
+		Result map[string]any `json:"result"`
+		Error  any            `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(outLines[1]), &pingResp); err != nil {
+		t.Fatalf("decode ping response: %v", err)
+	}
+	if pingResp.ID != "ping-1" || pingResp.Error != nil || pingResp.Result == nil {
+		t.Fatalf("unexpected ping response: %+v", pingResp)
+	}
+
+	var listResp struct {
+		ID     int `json:"id"`
+		Result struct {
+			Tools []struct {
+				Name        string         `json:"name"`
+				InputSchema map[string]any `json:"inputSchema"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(outLines[2]), &listResp); err != nil {
+		t.Fatalf("decode tools/list response: %v", err)
+	}
+	if len(listResp.Result.Tools) != 3 {
+		t.Fatalf("expected 3 MCP tools, got %d", len(listResp.Result.Tools))
+	}
+	seen := make(map[string]bool)
+	for _, tool := range listResp.Result.Tools {
+		seen[tool.Name] = true
+		if len(tool.InputSchema) == 0 {
+			t.Fatalf("tool %s missing inputSchema", tool.Name)
+		}
+	}
+	for _, want := range []string{"babel_compile", "babel_validate", "babel_proxy_status"} {
+		if !seen[want] {
+			t.Fatalf("missing tool %s in tools/list", want)
+		}
+	}
+}
+
+func TestMCPCompileValidateProxyStatusAndErrorCodes(t *testing.T) {
+	isolateProxyState(t)
+
+	const secretKey = "sk-mcp-super-secret-test-key-999"
+	var auditorCalls atomic.Int32
+	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if len(req.Messages) > 0 && strings.Contains(req.Messages[0].Content, "语义对照审阅器") {
+			auditorCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": `{"pass":true,"missing":[]}`}}},
+			})
+			return
+		}
+		// Simulate compiler dropping a required port literal 8443 while returning shorter text.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": "Gateway listens on loopback."}}},
+		})
+	}))
+	defer mockUpstream.Close()
+
+	cfg := Config{
+		ActiveProfile: "mock",
+		Profiles: map[string]Profile{
+			"mock": {
+				Name:          "mock",
+				APIKey:        secretKey,
+				BaseURL:       mockUpstream.URL + "/v1/chat/completions",
+				Model:         "mock-fast",
+				TokenEncoding: "o200k_base",
+			},
+		},
+	}
+	if err := writeConfigFile(cfg); err != nil {
+		t.Fatalf("writeConfigFile: %v", err)
+	}
+
+	proxyHealthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "ok",
+			"roi":    map[string]any{"net_saved_tokens": 420},
+		})
+	}))
+	defer proxyHealthSrv.Close()
+	proxyAddr := strings.TrimPrefix(proxyHealthSrv.URL, "http://")
+
+	prettyJSON := "{\n  \"service\": \"babel-proxy\",\n  \"listen\": \"127.0.0.1\",\n  \"port\": 8080,\n  \"strict_gate\": true,\n  \"retries\": 3,\n  \"features\": [\n    \"tool-compaction\",\n    \"mcp-stdio\",\n    \"roi-ledger\"\n  ]\n}"
+
+	requests := []string{
+		// 1. Local pretty JSON compile
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "babel_compile",
+				"arguments": map[string]any{
+					"text":     prettyJSON,
+					"strategy": "local",
+				},
+			},
+		}),
+		// 2. strict_gate rejection when compiler drops literal 8443
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "babel_compile",
+				"arguments": map[string]any{
+					"text":        "Always bind API gateway on loopback port `8443` with TLS 1.3 and never bypass strict audit gate.",
+					"strategy":    "deep",
+					"strict_gate": true,
+					"no_cache":    true,
+					"profile":     "mock",
+				},
+			},
+		}),
+		// 3. babel_validate local_checks failure (no LLM call)
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      3,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "babel_validate",
+				"arguments": map[string]any{
+					"original":  "Timeout must stay <= 15s on port 8443.",
+					"candidate": "Timeout must stay <= 30s on port 80.",
+					"profile":   "mock",
+				},
+			},
+		}),
+	}
+
+	outLines, stderr, code := runMCPConversation(t, []string{"-profile", "mock", "-strategy", "auto"}, requests...)
+	if code != 0 {
+		t.Fatalf("runCLIMCP phase 1 exited %d: stderr=%s", code, stderr)
+	}
+	if auditorCalls.Load() != 0 {
+		t.Fatalf("expected 0 auditor calls on local_checks / strict_gate local rejection, got %d", auditorCalls.Load())
+	}
+
+	requests2 := []string{
+		// 4. babel_validate mock pass (calls auditor)
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      4,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "babel_validate",
+				"arguments": map[string]any{
+					"original":  "Timeout must stay <= 15s on port 8443.",
+					"candidate": "Timeout <= 15s @ port 8443.",
+					"profile":   "mock",
+				},
+			},
+		}),
+		// 5. babel_proxy_status loopback pass
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      5,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "babel_proxy_status",
+				"arguments": map[string]any{
+					"addr": proxyAddr,
+				},
+			},
+		}),
+		// 6 & 7. babel_proxy_status SSRF blocks
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      6,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "babel_proxy_status",
+				"arguments": map[string]any{"addr": "192.168.1.10:8080"},
+			},
+		}),
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      7,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "babel_proxy_status",
+				"arguments": map[string]any{"addr": "example.com:8080"},
+			},
+		}),
+		// 8. Parse error (-32700)
+		`{"jsonrpc":"2.0","id":8,`,
+		// 9. Unknown method (-32601)
+		`{"jsonrpc":"2.0","id":9,"method":"resources/list"}`,
+		// 10. Unknown tool (-32602)
+		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}`,
+	}
+
+	outLines2, stderr2, code2 := runMCPConversation(t, []string{"-profile", "mock", "-strategy", "auto"}, requests2...)
+	if code2 != 0 {
+		t.Fatalf("runCLIMCP phase 2 exited %d: stderr=%s", code2, stderr2)
+	}
+	outLines = append(outLines, outLines2...)
+	stderr += stderr2
+	totalExpected := len(requests) + len(requests2)
+	joinedOut := strings.Join(outLines, "\n")
+	if strings.Contains(joinedOut, secretKey) || strings.Contains(stderr, secretKey) {
+		t.Fatal("MCP output leaked raw API key")
+	}
+	if len(outLines) != totalExpected {
+		t.Fatalf("expected %d output lines, got %d:\n%s", totalExpected, len(outLines), joinedOut)
+	}
+
+	decodeToolPayload := func(line string) (isError bool, payload map[string]any) {
+		t.Helper()
+		var resp struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+			Error *mcpRPCError `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(line), &resp); err != nil {
+			t.Fatalf("decode tool response %s: %v", line, err)
+		}
+		if resp.Error != nil {
+			t.Fatalf("unexpected RPC error in %s: %+v", line, resp.Error)
+		}
+		if len(resp.Result.Content) != 1 {
+			t.Fatalf("expected 1 content block in %s", line)
+		}
+		if err := json.Unmarshal([]byte(resp.Result.Content[0].Text), &payload); err != nil {
+			t.Fatalf("decode content JSON in %s: %v", line, err)
+		}
+		return resp.Result.IsError, payload
+	}
+
+	// 1. Local compile
+	isErr, p1 := decodeToolPayload(outLines[0])
+	if isErr {
+		t.Fatalf("expected local compile isError=false, got %v", p1)
+	}
+	stats1 := p1["stats"].(map[string]any)
+	if stats1["compiled_tokens"].(float64) >= stats1["original_tokens"].(float64) {
+		t.Fatalf("expected token reduction for pretty JSON, got %v", stats1)
+	}
+
+	// 2. strict_gate rejection
+	isErr, p2 := decodeToolPayload(outLines[1])
+	if !isErr || p2["error"] == "" {
+		t.Fatalf("expected strict_gate error payload with isError=true, got isErr=%v payload=%v", isErr, p2)
+	}
+
+	// 3. local_checks failure is a normal completed validation (isError=false)
+	isErr, p3 := decodeToolPayload(outLines[2])
+	val3 := p3["validation"].(map[string]any)
+	if isErr || val3["status"] != "failed" || val3["method"] != "local_checks" {
+		t.Fatalf("unexpected local validate result isErr=%v val=%v", isErr, val3)
+	}
+
+	// 4. mock validate pass calls auditor once
+	isErr, p4 := decodeToolPayload(outLines[3])
+	val4 := p4["validation"].(map[string]any)
+	if isErr || val4["status"] != "passed" || auditorCalls.Load() != 1 {
+		t.Fatalf("unexpected pass validate result isErr=%v val=%v auditorCalls=%d", isErr, val4, auditorCalls.Load())
+	}
+
+	// 5. loopback proxy status
+	isErr, p5 := decodeToolPayload(outLines[4])
+	if isErr || p5["status"] != "ok" {
+		t.Fatalf("expected loopback status ok, got isErr=%v payload=%v", isErr, p5)
+	}
+
+	// 6 & 7. SSRF rejection
+	for _, idx := range []int{5, 6} {
+		isErr, px := decodeToolPayload(outLines[idx])
+		if !isErr {
+			t.Fatalf("expected non-loopback addr at index %d to be rejected, got %v", idx, px)
+		}
+	}
+
+	// 8, 9, 10. JSON-RPC error codes
+	wantCodes := map[int]int{7: -32700, 8: -32601, 9: -32602}
+	for idx, wantCode := range wantCodes {
+		var resp mcpJSONRPCResponse
+		if err := json.Unmarshal([]byte(outLines[idx]), &resp); err != nil {
+			t.Fatalf("decode rpc error %d: %v", idx, err)
+		}
+		if resp.Error == nil || resp.Error.Code != wantCode {
+			t.Fatalf("line %d expected error code %d, got %+v", idx, wantCode, resp.Error)
+		}
+	}
+}
+
+func TestCLICompletionIncludesMCPAndROIFlags(t *testing.T) {
+	for _, shell := range []string{"bash", "zsh", "powershell"} {
+		script, err := renderCLICompletion(shell)
+		if err != nil {
+			t.Fatalf("renderCLICompletion(%s): %v", shell, err)
+		}
+		for _, want := range []string{"mcp", "-compress-tool-results", "-compiler-input-price", "-cache-read-discount"} {
+			if !strings.Contains(script, want) {
+				t.Fatalf("%s completion missing %q", shell, want)
+			}
+		}
+	}
+}
+
+func mustJSONLine(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal test JSON: %v", err)
+	}
+	return string(b)
+}

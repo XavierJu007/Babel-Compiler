@@ -17,10 +17,12 @@ const (
 )
 
 var (
-	localHRRuleRE       = regexp.MustCompile(`^(?:-[ \t]*){3,}$|^(?:=[ \t]*){3,}$|^(?:\*[ \t]*){3,}$|^(?:_[ \t]*){3,}$|^(?:─[ \t]*){3,}$|^(?:═[ \t]*){3,}$|^(?:━[ \t]*){3,}$`)
-	localTableSepCellRE = regexp.MustCompile(`^(:?)-{3,}(:?)$`)
-	localListPrefixRE   = regexp.MustCompile(`^(?:[-*+]\s+|\d+[.)]\s+)`)
-	localURLRE          = regexp.MustCompile(`https?://[^\s<>()]+`)
+	localHRRuleRE        = regexp.MustCompile(`^(?:-[ \t]*){3,}$|^(?:=[ \t]*){3,}$|^(?:\*[ \t]*){3,}$|^(?:_[ \t]*){3,}$|^(?:─[ \t]*){3,}$|^(?:═[ \t]*){3,}$|^(?:━[ \t]*){3,}$`)
+	localTableSepCellRE  = regexp.MustCompile(`^(:?)-{3,}(:?)$`)
+	localListPrefixRE    = regexp.MustCompile(`^(?:[-*+]\s+|\d+[.)]\s+)`)
+	localURLRE           = regexp.MustCompile(`https?://[^\s<>()]+`)
+	localANSIEscapeRE    = regexp.MustCompile("\x1b\\[[0-9;?]*[ -/]*[@-~]")
+	localXMLWrapperTagRE = regexp.MustCompile(`^<(/?)(?:instructions|rules|context|examples|constraints|system)>$`)
 )
 
 type localBoilerplateRule struct {
@@ -501,9 +503,14 @@ func localCompressDeterministic(original, encoding string, requiredKeywords []st
 		}
 		prevRawBlank = trimmedLine == ""
 
-		// Collapse excess unmasked blank lines (keep at most 1 blank line between blocks).
+		// Collapse excess unmasked blank lines (keep at most 1 blank line between blocks,
+		// and omit blank lines immediately inside standalone opening XML wrapper tags).
 		if trimmedLine == "" && allUnmasked {
 			if len(outLines) == 0 {
+				continue
+			}
+			prevLine := outLines[len(outLines)-1]
+			if localXMLWrapperTagRE.MatchString(prevLine) && !strings.HasPrefix(prevLine, "</") {
 				continue
 			}
 			blankRun++
@@ -516,9 +523,17 @@ func localCompressDeterministic(original, encoding string, requiredKeywords []st
 		blankRun = 0
 
 		// Table formatting vs ordinary inline spacing & boilerplate cleanup.
+		if allUnmasked && localXMLWrapperTagRE.MatchString(trimmedLine) {
+			if strings.HasPrefix(trimmedLine, "</") && len(outLines) > 0 && outLines[len(outLines)-1] == "" {
+				outLines = outLines[:len(outLines)-1]
+			}
+			outLines = append(outLines, trimmedLine)
+			continue
+		}
 		if strings.HasPrefix(trimmedLine, "|") && strings.HasSuffix(trimmedLine, "|") && strings.Count(trimmedLine, "|") >= 2 {
 			lineText = compactMarkdownTableLine(lineText, lineMask)
 		} else {
+			lineText, lineMask = compactOverIndentedListLine(lineText, lineMask)
 			formatted := compactUnmaskedATXHeading(lineText, lineMask)
 			if len(formatted) != len(lineText) {
 				lineMask = lineMask[:len(formatted)]
@@ -552,6 +567,118 @@ func localCompressDeterministic(original, encoding string, requiredKeywords []st
 		return original, origTok, origTok, false
 	}
 	return candidate, origTok, afterCount.Tokens, true
+}
+
+func compactOverIndentedListLine(line string, lineMask []bool) (string, []bool) {
+	if len(lineMask) != len(line) {
+		return line, lineMask
+	}
+	lead := 0
+	for lead < len(line) && line[lead] == ' ' {
+		lead++
+	}
+	if lead < 4 || !isUnmaskedRange(lineMask, 0, lead) {
+		return line, lineMask
+	}
+	if !localListPrefixRE.MatchString(line[lead:]) {
+		return line, lineMask
+	}
+	// Convert 4-space nested list steps cleanly to 2-space steps.
+	compactLead := (lead/4)*2 + (lead % 4)
+	if compactLead >= lead {
+		return line, lineMask
+	}
+	return line[lead-compactLead:], lineMask[lead-compactLead:]
+}
+
+// localCompressToolResult cleans historical tool/function output without LLM calls:
+// strips ANSI CSI escape codes, minifies JSON, or runs Tier-0 deterministic markdown cleanup.
+func localCompressToolResult(original, encoding string, requiredKeywords []string) (string, int, int, bool) {
+	origCount, err := measureTokens(original, encoding)
+	if err != nil || strings.TrimSpace(original) == "" {
+		return original, 0, 0, false
+	}
+	work := localANSIEscapeRE.ReplaceAllString(original, "")
+	if cand, _, compTok, changed := localCompressDeterministic(work, encoding, requiredKeywords); changed && compTok < origCount.Tokens {
+		if len(checkDeterministicInvariants(original, cand, requiredKeywords)) == 0 {
+			return cand, origCount.Tokens, compTok, true
+		}
+	}
+	if work != original && strings.TrimSpace(work) != "" {
+		if after, mErr := measureTokens(work, encoding); mErr == nil && after.Tokens < origCount.Tokens {
+			if len(checkDeterministicInvariants(original, work, requiredKeywords)) == 0 {
+				return work, origCount.Tokens, after.Tokens, true
+			}
+		}
+	}
+	return original, origCount.Tokens, origCount.Tokens, false
+}
+
+// compactJSONSchemaLossless prunes strictly zero-semantics schema boilerplate ($schema URI,
+// empty descriptions, empty examples arrays, and titles identical to their property key).
+func compactJSONSchemaLossless(schema map[string]any) bool {
+	return compactJSONSchemaNode(schema, "")
+}
+
+func compactJSONSchemaNode(node map[string]any, propKey string) bool {
+	if node == nil {
+		return false
+	}
+	mutated := false
+	if s, ok := node["$schema"].(string); ok && s != "" {
+		delete(node, "$schema")
+		mutated = true
+	}
+	if desc, ok := node["description"].(string); ok && strings.TrimSpace(desc) == "" {
+		delete(node, "description")
+		mutated = true
+	}
+	if ex, ok := node["examples"].([]any); ok && len(ex) == 0 {
+		delete(node, "examples")
+		mutated = true
+	}
+	if propKey != "" {
+		if title, ok := node["title"].(string); ok && strings.EqualFold(strings.TrimSpace(title), propKey) {
+			delete(node, "title")
+			mutated = true
+		}
+	}
+	if props, ok := node["properties"].(map[string]any); ok {
+		for k, rawChild := range props {
+			if child, ok := rawChild.(map[string]any); ok && compactJSONSchemaNode(child, k) {
+				mutated = true
+			}
+		}
+	}
+	if items, ok := node["items"].(map[string]any); ok {
+		if compactJSONSchemaNode(items, "") {
+			mutated = true
+		}
+	}
+	if addl, ok := node["additionalProperties"].(map[string]any); ok {
+		if compactJSONSchemaNode(addl, "") {
+			mutated = true
+		}
+	}
+	for _, combiner := range []string{"anyOf", "oneOf", "allOf"} {
+		if list, ok := node[combiner].([]any); ok {
+			for _, rawItem := range list {
+				if itemMap, ok := rawItem.(map[string]any); ok && compactJSONSchemaNode(itemMap, "") {
+					mutated = true
+				}
+			}
+		}
+	}
+	for _, defsKey := range []string{"$defs", "definitions"} {
+		if defs, ok := node[defsKey].(map[string]any); ok {
+			for k, rawDef := range defs {
+				if defMap, ok := rawDef.(map[string]any); ok && compactJSONSchemaNode(defMap, k) {
+					mutated = true
+				}
+			}
+		}
+	}
+	return mutated
 }
 
 func normalizeCompileStrategy(raw string) string {

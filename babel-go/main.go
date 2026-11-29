@@ -36,9 +36,13 @@ type cliSaveConfigOpts struct {
 	reasoningEffort   *string
 	upstreamURL       *string
 	upstreamOpenAI    *string
-	upstreamAnthropic *string
-	upstreamGemini    *string
-	quiet             bool
+	upstreamAnthropic      *string
+	upstreamGemini         *string
+	compilerInputPriceUSD  *float64
+	compilerOutputPriceUSD *float64
+	consumerInputPriceUSD  *float64
+	cacheReadDiscount      *float64
+	quiet                  bool
 	jsonOut           bool
 }
 
@@ -53,6 +57,9 @@ func main() {
 func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "wrap" {
 		return runCLIWrap(args[1:], stdin, stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "mcp" {
+		return runCLIMCP(args[1:], stdin, stdout, stderr)
 	}
 	fs := flag.NewFlagSet("babel", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -99,14 +106,20 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 	localFastFlag := fs.Bool("local-fast", true, "开启代理本地无损快路径（配合 -serve/-app，可用 -local-fast=false 关闭）")
 	skipCacheControlFlag := fs.Bool("skip-cache-control", false, "跳过含 cache_control / prompt_cache_key / cachedContent 的上游缓存前缀（-serve 服务端默认开启，可用 -skip-cache-control=false 关闭）")
 	compressDevFlag := fs.Bool("compress-developer", false, "允许代理压缩 developer 角色消息（配合 -serve/-app）")
+	compressToolsFlag := fs.Bool("compress-tool-results", true, "开启代理历史 tool_result <1ms 本地无损瘦身（配合 -serve/-app，可用 -compress-tool-results=false 关闭）")
+	compInPriceFlag := fs.Float64("compiler-input-price", 0, "编译模型输入单价（USD / 1M tok，配合 -save-config 计算加权 ROI）")
+	compOutPriceFlag := fs.Float64("compiler-output-price", 0, "编译模型输出单价（USD / 1M tok，配合 -save-config）")
+	consInPriceFlag := fs.Float64("consumer-input-price", 0, "下游消费模型输入单价（USD / 1M tok，配合 -save-config）")
+	cacheDiscountFlag := fs.Float64("cache-read-discount", 0, "上游 Prompt Cache 命中折扣系数 [0..1]（配合 -save-config，如 0.9）")
 	jsonOut := fs.Bool("json", false, "以 JSON 格式输出编译、探测、验证、状态或列表结果，便于脚本/CI 消费")
 	probe := fs.Bool("probe", false, "探测当前或指定配置方案的模型连通性与首响延迟后退出")
 	validateCandidate := fs.String("validate-candidate", "", "待验证候选文本文件路径（与位置参数/-f/stdin 中的原文执行独立语义门禁验证，不重新生成）")
 	saveCfg := fs.Bool("save-config", false, "保存当前参数为配置方案")
 
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "用法: babel [参数] [文本]  |  babel wrap [代理参数] -- <命令> [参数...]\n\n常用工作流:\n")
+		fmt.Fprintf(stderr, "用法: babel [参数] [文本]  |  babel wrap [代理参数] -- <命令> [参数...]  |  babel mcp [-profile 方案] [-strategy auto|local|deep]\n\n常用工作流:\n")
 		fmt.Fprintf(stderr, "  babel wrap -- claude                               自动拉起/复用透明代理并启动 Claude Code/Codex/Gemini CLI\n")
+		fmt.Fprintf(stderr, "  babel mcp [-profile P] [-strategy auto|local|deep] 以 stdio JSON-RPC 2.0 MCP Server 模式暴露编译/验证/状态工具\n")
 		fmt.Fprintf(stderr, "  babel -f prompt.md -gate -o prompt.babel.txt      默认 auto 策略编译并严格校验，原子写盘\n")
 		fmt.Fprintf(stderr, "  babel -glob 'prompts/**/*.md' -out-dir dist -gate  递归批量编译目录并在任一失败时退出非零\n")
 		fmt.Fprintf(stderr, "  babel -serve 127.0.0.1:8080 -profile myprof -dry-run  启动透明代理（会话覆盖配置，观察模式）\n")
@@ -165,8 +178,13 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 		compileBudgetOverride     *string
 		asyncWarmupOverride       *bool
 		localFastOverride         *bool
-		skipCacheControlOverride  *bool
-		compressDeveloperOverride *bool
+		skipCacheControlOverride    *bool
+		compressDeveloperOverride   *bool
+		compressToolResultsOverride *bool
+		compInPriceOverride         *float64
+		compOutPriceOverride        *float64
+		consInPriceOverride         *float64
+		cacheDiscountOverride       *float64
 	)
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
@@ -202,6 +220,16 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 			skipCacheControlOverride = skipCacheControlFlag
 		case "compress-developer":
 			compressDeveloperOverride = compressDevFlag
+		case "compress-tool-results":
+			compressToolResultsOverride = compressToolsFlag
+		case "compiler-input-price":
+			compInPriceOverride = compInPriceFlag
+		case "compiler-output-price":
+			compOutPriceOverride = compOutPriceFlag
+		case "consumer-input-price":
+			consInPriceOverride = consInPriceFlag
+		case "cache-read-discount":
+			cacheDiscountOverride = cacheDiscountFlag
 		}
 	})
 
@@ -254,10 +282,14 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 			disableThinking:   disableThinkingOverride,
 			reasoningEffort:   reasoningEffortOverride,
 			upstreamURL:       upstreamURLOverride,
-			upstreamOpenAI:    upstreamOpenAIOverride,
-			upstreamAnthropic: upstreamAnthropicOverride,
-			upstreamGemini:    upstreamGeminiOverride,
-			quiet:             *quiet,
+			upstreamOpenAI:         upstreamOpenAIOverride,
+			upstreamAnthropic:      upstreamAnthropicOverride,
+			upstreamGemini:         upstreamGeminiOverride,
+			compilerInputPriceUSD:  compInPriceOverride,
+			compilerOutputPriceUSD: compOutPriceOverride,
+			consumerInputPriceUSD:  consInPriceOverride,
+			cacheReadDiscount:      cacheDiscountOverride,
+			quiet:                  *quiet,
 			jsonOut:           *jsonOut,
 		}, stdout, stderr); code != 0 {
 			return code
@@ -317,8 +349,9 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 			CompileBudget:     compileBudgetOverride,
 			AsyncWarmup:       asyncWarmupOverride,
 			LocalFastPath:     localFastOverride,
-			SkipCacheControl:  skipCacheControlOverride,
-			CompressDeveloper: compressDeveloperOverride,
+			SkipCacheControl:    skipCacheControlOverride,
+			CompressDeveloper:   compressDeveloperOverride,
+			CompressToolResults: compressToolResultsOverride,
 		}
 	}
 
@@ -569,6 +602,22 @@ func saveCLIConfig(opts cliSaveConfigOpts, stdout, stderr io.Writer) int {
 	}
 	if opts.upstreamGemini != nil {
 		p.UpstreamGemini = strings.TrimSpace(*opts.upstreamGemini)
+	}
+	if opts.compilerInputPriceUSD != nil {
+		p.CompilerInputUSDPer1M = *opts.compilerInputPriceUSD
+	}
+	if opts.compilerOutputPriceUSD != nil {
+		p.CompilerOutputUSDPer1M = *opts.compilerOutputPriceUSD
+	}
+	if opts.consumerInputPriceUSD != nil {
+		p.ConsumerInputUSDPer1M = *opts.consumerInputPriceUSD
+	}
+	if opts.cacheReadDiscount != nil {
+		p.CacheReadDiscount = *opts.cacheReadDiscount
+	}
+	if err := validateProfilePricing(p.CompilerInputUSDPer1M, p.CompilerOutputUSDPer1M, p.ConsumerInputUSDPer1M, p.CacheReadDiscount); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
 	}
 	for _, rawUp := range []string{p.UpstreamOpenAI, p.UpstreamAnthropic, p.UpstreamGemini} {
 		if rawUp != "" {
@@ -902,23 +951,31 @@ func runCLIProxyStatus(serveAddr string, jsonOut bool, stdout, stderr io.Writer)
 			Bytes   int64 `json:"bytes"`
 		} `json:"cache"`
 		ProxySpeed struct {
-			DryRun            bool   `json:"dry_run"`
-			CompileBudget     string `json:"compile_budget"`
-			AsyncWarmup       bool   `json:"async_warmup"`
-			LocalFastPath     bool   `json:"local_fast_path"`
-			SkipCacheControl  bool   `json:"skip_cache_control"`
-			CompressDeveloper bool   `json:"compress_developer"`
-			ValidationTTL     string `json:"validation_cache_ttl"`
+			DryRun              bool   `json:"dry_run"`
+			CompileBudget       string `json:"compile_budget"`
+			AsyncWarmup         bool   `json:"async_warmup"`
+			LocalFastPath       bool   `json:"local_fast_path"`
+			SkipCacheControl    bool   `json:"skip_cache_control"`
+			CompressDeveloper   bool   `json:"compress_developer"`
+			CompressToolResults bool   `json:"compress_tool_results"`
+			ValidationTTL       string `json:"validation_cache_ttl"`
 		} `json:"proxy_speed"`
 		ROI struct {
-			AdoptedSavedTokens          uint64 `json:"adopted_saved_tokens"`
-			CompilerCalls               uint64 `json:"compiler_calls"`
-			CompilerTotalTokens         uint64 `json:"compiler_total_tokens"`
-			NetSavedTokens              int64  `json:"net_saved_tokens"`
-			UpstreamPromptTokens        uint64 `json:"upstream_prompt_tokens"`
-			UpstreamCachedTokens        uint64 `json:"upstream_cached_tokens"`
-			UpstreamCacheCreationTokens uint64 `json:"upstream_cache_creation_tokens"`
-			BreakEvenReached            bool   `json:"break_even_reached"`
+			AdoptedSavedTokens          uint64   `json:"adopted_saved_tokens"`
+			CompilerCalls               uint64   `json:"compiler_calls"`
+			CompilerTotalTokens         uint64   `json:"compiler_total_tokens"`
+			NetSavedTokens              int64    `json:"net_saved_tokens"`
+			UpstreamPromptTokens        uint64   `json:"upstream_prompt_tokens"`
+			UpstreamCachedTokens        uint64   `json:"upstream_cached_tokens"`
+			UpstreamCacheCreationTokens uint64   `json:"upstream_cache_creation_tokens"`
+			BreakEvenReached            bool     `json:"break_even_reached"`
+			PricingConfigured           bool     `json:"pricing_configured"`
+			CompilerCostUSD             float64  `json:"compiler_cost_usd"`
+			ConsumerGrossSavedUSD       float64  `json:"consumer_gross_saved_usd"`
+			UpstreamCacheSavedUSD       float64  `json:"upstream_cache_saved_usd"`
+			NetSavedUSD                 float64  `json:"net_saved_usd"`
+			ROIMultiple                 *float64 `json:"roi_multiple"`
+			CostBreakEvenReached        bool     `json:"cost_break_even_reached"`
 		} `json:"roi"`
 		Metrics map[string]uint64 `json:"metrics"`
 	}
@@ -972,10 +1029,21 @@ func runCLIProxyStatus(serveAddr string, jsonOut bool, stdout, stderr io.Writer)
 		status.ROI.CompilerTotalTokens, status.ROI.CompilerCalls,
 		status.ROI.NetSavedTokens, status.ROI.BreakEvenReached,
 		status.ROI.UpstreamPromptTokens, status.ROI.UpstreamCachedTokens, status.ROI.UpstreamCacheCreationTokens)
-	fmt.Fprintf(stdout, "  当前策略: dry_run=%t | budget=%s | async_warmup=%t | local_fast=%t | skip_cache_control=%t | compress_dev=%t\n",
+	if status.ROI.PricingConfigured {
+		multText := "free/inf"
+		if status.ROI.ROIMultiple != nil {
+			multText = fmt.Sprintf("%.2fx", *status.ROI.ROIMultiple)
+		}
+		fmt.Fprintf(stdout, "  美元 ROI: 编译成本=$%.6f | 消费毛省=$%.6f | 缓存折省=$%.6f | 净省=$%+.6f (倍数=%s, 回本=%t)\n",
+			status.ROI.CompilerCostUSD, status.ROI.ConsumerGrossSavedUSD,
+			status.ROI.UpstreamCacheSavedUSD, status.ROI.NetSavedUSD,
+			multText, status.ROI.CostBreakEvenReached)
+	}
+	fmt.Fprintf(stdout, "  当前策略: dry_run=%t | budget=%s | async_warmup=%t | local_fast=%t | skip_cache_control=%t | compress_dev=%t | compress_tools=%t\n",
 		status.ProxySpeed.DryRun, status.ProxySpeed.CompileBudget,
 		status.ProxySpeed.AsyncWarmup, status.ProxySpeed.LocalFastPath,
-		status.ProxySpeed.SkipCacheControl, status.ProxySpeed.CompressDeveloper)
+		status.ProxySpeed.SkipCacheControl, status.ProxySpeed.CompressDeveloper,
+		status.ProxySpeed.CompressToolResults)
 	return 0
 }
 

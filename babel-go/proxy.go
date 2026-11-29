@@ -460,6 +460,47 @@ func tryProxyLocalFastCompress(protocol, role, text string, p Profile, dialect D
 	return localComp, logID, compTok, true
 }
 
+func translateToolResultBlock(protocol, role, text string, p Profile, dialect Dialect, domains, activeKeywords []string, dryRun bool) (string, string, int, int) {
+	startedAt := time.Now()
+	origTok := estimateTokensBPE(text)
+	localComp, _, _, changed := localCompressToolResult(text, p.TokenEncoding, activeKeywords)
+	if !changed || strings.TrimSpace(localComp) == "" {
+		return text, "", origTok, origTok
+	}
+	resp, err := buildLocalFastCompileResp(text, localComp, dialect.Name, p.TokenEncoding, "local_tool_result", "历史工具输出本地无损瘦身（<1ms），跳过模型往返", false)
+	if err != nil {
+		return text, "", origTok, origTok
+	}
+	compTok := estimateTokensBPE(localComp)
+	if compTok >= origTok {
+		return text, "", origTok, origTok
+	}
+	logID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
+	decision := "local_fast"
+	reason := "历史工具输出本地无损瘦身（<1ms），跳过模型往返"
+	if dryRun {
+		decision = "dry_run_would_adopt"
+		reason = "Dry-Run 观察模式：历史工具输出本地无损瘦身可省 Token，实际已原样转发原文"
+	} else {
+		proxyMetrics.toolResultCompactedTotal.Add(1)
+	}
+	proxyMetrics.localFastTotal.Add(1)
+	appendProxyLog(ProxyLog{
+		ID: logID, Timestamp: time.Now().Format("15:04:05"),
+		Protocol: protocol, Dialect: dialect.Name, Domains: domains, Role: role,
+		Original: text, Compiled: localComp,
+		Decision:            decision,
+		Reason:              reason,
+		Ratio:               resp.Stats.CompressionRatio,
+		MeasurementKind:     resp.Stats.MeasurementKind,
+		MeasurementEncoding: resp.Stats.MeasurementEncoding,
+		ValidationMethod:    "local_fast",
+		ElapsedMs:           time.Since(startedAt).Milliseconds(),
+		Strategy:            "local_tool_result",
+	})
+	return localComp, logID, origTok, compTok
+}
+
 func translateMessageBlockWithOptions(ctx context.Context, protocol, role, text string, p Profile, dialect Dialect, reqKeywords, domains []string, preloadedCfg *Config, dryRun bool) (string, string, int, int) {
 	origTok := estimateTokensBPE(text)
 	if ctx.Err() != nil {
@@ -807,6 +848,7 @@ type proxyTextBlock struct {
 	text        string
 	reqKeywords []string
 	apply       func(string)
+	localOnly   bool
 }
 
 type proxyBlockResult struct {
@@ -814,6 +856,23 @@ type proxyBlockResult struct {
 	logID    string
 	origTok  int
 	compTok  int
+}
+
+const minToolResultCompressRunes = 80
+
+func appendProxyToolResultBlock(blocks *[]proxyTextBlock, text string, apply func(string), estOrig, estComp *int) {
+	if utf8.RuneCountInString(strings.TrimSpace(text)) < minToolResultCompressRunes {
+		t := estimateTokensBPE(text)
+		*estOrig += t
+		*estComp += t
+		return
+	}
+	*blocks = append(*blocks, proxyTextBlock{
+		role:      "tool_result",
+		text:      text,
+		apply:     apply,
+		localOnly: true,
+	})
 }
 
 // appendProxyTextBlock 只把够长的文本加入编译队列；短文本按原文计入统计。
@@ -1051,10 +1110,16 @@ func collectToolsBlocks(tools []any, blocks *[]proxyTextBlock, estOrig, estComp 
 
 func runProxyBlockTranslations(ctx context.Context, protocol string, blocks []proxyTextBlock, p Profile, dialect Dialect, domains []string, preloadedCfg *Config, dryRun bool) []proxyBlockResult {
 	results := make([]proxyBlockResult, len(blocks))
-	if len(blocks) == 1 {
-		b := blocks[0]
+	translateOne := func(b proxyTextBlock) proxyBlockResult {
+		if b.localOnly {
+			comp, id, oTok, cTok := translateToolResultBlock(protocol, b.role, b.text, p, dialect, domains, b.reqKeywords, dryRun)
+			return proxyBlockResult{compiled: comp, logID: id, origTok: oTok, compTok: cTok}
+		}
 		comp, id, oTok, cTok := translateMessageBlockWithOptions(ctx, protocol, b.role, b.text, p, dialect, b.reqKeywords, domains, preloadedCfg, dryRun)
-		results[0] = proxyBlockResult{compiled: comp, logID: id, origTok: oTok, compTok: cTok}
+		return proxyBlockResult{compiled: comp, logID: id, origTok: oTok, compTok: cTok}
+	}
+	if len(blocks) == 1 {
+		results[0] = translateOne(blocks[0])
 		return results
 	}
 	workers := proxyBlockConcurrency
@@ -1075,9 +1140,7 @@ func runProxyBlockTranslations(ctx context.Context, protocol string, blocks []pr
 				if idx >= len(blocks) {
 					return
 				}
-				b := blocks[idx]
-				comp, id, oTok, cTok := translateMessageBlockWithOptions(ctx, protocol, b.role, b.text, p, dialect, b.reqKeywords, domains, preloadedCfg, dryRun)
-				results[idx] = proxyBlockResult{compiled: comp, logID: id, origTok: oTok, compTok: cTok}
+				results[idx] = translateOne(blocks[idx])
 			}
 		}()
 	}
@@ -1135,7 +1198,7 @@ func compileProxyBlocksWithOptions(ctx context.Context, protocol string, blocks 
 				sort.Strings(kws)
 				kwKey = strings.Join(kws, "\x00")
 			}
-			key := b.text + "\x00" + kwKey
+			key := fmt.Sprintf("%t\x00%s\x00%s", b.localOnly, kwKey, b.text)
 			if gIdx, exists := groupIdxByKey[key]; exists {
 				if groups[gIdx].rep.role == "user" && b.role != "user" {
 					groups[gIdx].rep.role = b.role
@@ -1236,8 +1299,9 @@ func extractUsageFromAnthropicSSE(buf string) int {
 }
 
 type proxyCollectOptions struct {
-	skipCacheControl  bool
-	compressDeveloper bool
+	skipCacheControl    bool
+	compressDeveloper   bool
+	compressToolResults bool
 }
 
 type proxyProtocolAdapter struct {
@@ -1293,6 +1357,79 @@ func resolveRequestCompressDeveloper(r *http.Request) bool {
 		return parseProxyBool(raw, defaultCompress)
 	}
 	return defaultCompress
+}
+
+func resolveRequestCompressToolResults(r *http.Request) bool {
+	defaultCompress := snapshotProxyPolicy().CompressToolResults
+	if raw := strings.TrimSpace(r.Header.Get("X-Babel-Compress-Tool-Results")); raw != "" {
+		return parseProxyBool(raw, defaultCompress)
+	}
+	return defaultCompress
+}
+
+func compactUnprotectedToolSchemas(protocol string, payload map[string]any, skipCacheControl bool) bool {
+	if payload == nil {
+		return false
+	}
+	if skipCacheControl {
+		if hasOpenAIPromptCacheKey(payload) {
+			return false
+		}
+		if protocol == "gemini" {
+			cc, _ := payload["cachedContent"].(string)
+			if cc == "" {
+				cc, _ = payload["cached_content"].(string)
+			}
+			if strings.TrimSpace(cc) != "" {
+				return false
+			}
+		}
+	}
+	tools, ok := payload["tools"].([]any)
+	if !ok || len(tools) == 0 {
+		return false
+	}
+	lastCachedIdx := -1
+	if skipCacheControl {
+		for i, item := range tools {
+			if toolMap, ok := item.(map[string]any); ok && hasCacheControl(toolMap) {
+				lastCachedIdx = i
+			}
+		}
+	}
+	pruned := false
+	for i, rawTool := range tools {
+		if i <= lastCachedIdx {
+			continue
+		}
+		toolMap, ok := rawTool.(map[string]any)
+		if !ok {
+			continue
+		}
+		if fnMap, ok := toolMap["function"].(map[string]any); ok {
+			if params, ok := fnMap["parameters"].(map[string]any); ok && compactJSONSchemaLossless(params) {
+				pruned = true
+			}
+		}
+		if schema, ok := toolMap["input_schema"].(map[string]any); ok && compactJSONSchemaLossless(schema) {
+			pruned = true
+		}
+		if params, ok := toolMap["parameters"].(map[string]any); ok && compactJSONSchemaLossless(params) {
+			pruned = true
+		}
+		for _, declKey := range []string{"functionDeclarations", "function_declarations"} {
+			if decls, ok := toolMap[declKey].([]any); ok {
+				for _, rawDecl := range decls {
+					if declMap, ok := rawDecl.(map[string]any); ok {
+						if params, ok := declMap["parameters"].(map[string]any); ok && compactJSONSchemaLossless(params) {
+							pruned = true
+						}
+					}
+				}
+			}
+		}
+	}
+	return pruned
 }
 
 func resolveRequestDryRun(r *http.Request) bool {
@@ -1409,9 +1546,11 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		estCompTotal int
 		blocks       []proxyTextBlock
 	)
+	skipCache := resolveRequestSkipCacheControl(r)
 	adapter.collectBlocks(payload, proxyCollectOptions{
-		skipCacheControl:  resolveRequestSkipCacheControl(r),
-		compressDeveloper: resolveRequestCompressDeveloper(r),
+		skipCacheControl:    skipCache,
+		compressDeveloper:   resolveRequestCompressDeveloper(r),
+		compressToolResults: resolveRequestCompressToolResults(r),
 	}, &blocks, &estOrigTotal, &estCompTotal)
 
 	dryRun := resolveRequestDryRun(r)
@@ -1432,6 +1571,12 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	}
 	if len(blocks) > 0 {
 		recordProxyCompileLatency(compileElapsedMS)
+	}
+
+	if !dryRun && snapshotProxyPolicy().LocalFastPath {
+		if compactUnprotectedToolSchemas(adapter.protocol, payload, skipCache) {
+			mutated = true
+		}
 	}
 
 	babelStatus := "passthrough"

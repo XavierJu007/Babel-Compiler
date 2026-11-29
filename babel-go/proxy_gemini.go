@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -220,7 +221,7 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 		}
 
 		if contents, ok := payload["contents"].([]any); ok {
-			for _, rawItem := range contents {
+			for idx, rawItem := range contents {
 				itemMap, ok := rawItem.(map[string]any)
 				if !ok {
 					continue
@@ -232,6 +233,29 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 					partMap, ok := rawPart.(map[string]any)
 					if !ok {
 						continue
+					}
+					if opts.compressToolResults && !cachedProtected && idx < len(contents)-2 {
+						fnResp, ok := partMap["functionResponse"].(map[string]any)
+						if !ok {
+							fnResp, ok = partMap["function_response"].(map[string]any)
+						}
+						if ok {
+							if respObj, ok := fnResp["response"].(map[string]any); ok {
+								keys := make([]string, 0, len(respObj))
+								for k := range respObj {
+									keys = append(keys, k)
+								}
+								sort.Strings(keys)
+								for _, k := range keys {
+									if strVal, ok := respObj[k].(string); ok {
+										targetObj := respObj
+										fieldKey := k
+										appendProxyToolResultBlock(blocks, strVal, func(v string) { targetObj[fieldKey] = v }, estOrig, estComp)
+									}
+								}
+							}
+							continue
+						}
 					}
 					txt, ok := geminiPartIsText(partMap)
 					if !ok {

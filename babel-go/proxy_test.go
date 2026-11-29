@@ -34,6 +34,7 @@ func isolateProxyState(t *testing.T) {
 	oldSkipCache := proxySkipCacheControl
 	oldValPersist := proxyValidationCachePersist
 	oldCompressDev := proxyCompressDeveloper
+	oldCompressTools := proxyCompressToolResults
 	oldBudget := proxyCompileBudget
 	oldWarmup := proxyAsyncWarmup
 	oldMinHits := proxyWarmupUserMinHits
@@ -54,6 +55,7 @@ func isolateProxyState(t *testing.T) {
 		proxySkipCacheControl = oldSkipCache
 		proxyValidationCachePersist = oldValPersist
 		proxyCompressDeveloper = oldCompressDev
+		proxyCompressToolResults = oldCompressTools
 		proxyCompileBudget = oldBudget
 		proxyAsyncWarmup = oldWarmup
 		proxyWarmupUserMinHits = oldMinHits

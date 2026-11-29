@@ -1,0 +1,206 @@
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestProxyHistoricalToolResultsCompactedAcrossAllProtocols(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	proxyPolicyMu.Lock()
+	proxyCompressToolResults = true
+	proxySkipCacheControl = true
+	proxyLocalFastPath = true
+	proxyPolicyMu.Unlock()
+
+	longPrettyToolOutput := "\x1b[32m{\n  \"status\": \"passed\",\n  \"suite\": \"integration_auth\",\n  \"details\": \"Verified 18 test assertions in 420ms with exit_code 0 across all endpoints.\"\n}\x1b[0m"
+	recentPrettyToolOutput := "{\n  \"status\": \"recent_turn\",\n  \"details\": \"This latest turn output must stay byte-identical and never be modified.\"\n}"
+	cachedPrefixToolOutput := "{\n  \"status\": \"cached_prefix\",\n  \"details\": \"Locked by cache_control prefix so mutating this would bust prompt cache.\"\n}"
+
+	t.Run("openai_chat_compacts_history_keeps_last_two_and_respects_cache_and_dryrun", func(t *testing.T) {
+		proxyMetrics.toolResultCompactedTotal.Store(0)
+		var captured map[string]any
+		var rawCaptured string
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			rawCaptured = string(b)
+			_ = json.Unmarshal(b, &captured)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "ok"}}},
+				"usage":   map[string]any{"prompt_tokens": 50},
+			})
+		}))
+		defer upstream.Close()
+		if err := writeConfigFile(Config{
+			ActiveProfile: "default",
+			Profiles: map[string]Profile{
+				"default": {Name: "default", BaseURL: upstream.URL + "/v1/chat/completions", UpstreamURL: upstream.URL, APIKey: "k", Model: "gpt-4o-mini"},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		bodyPayload := map[string]any{
+			"model": "gpt-4o-mini",
+			"tools": []any{
+				map[string]any{
+					"type": "function",
+					"function": map[string]any{
+						"name": "lookup_order",
+						"parameters": map[string]any{
+							"$schema":     "https://json-schema.org/draft/2020-12/schema",
+							"type":        "object",
+							"description": "",
+							"examples":    []any{},
+							"properties": map[string]any{
+								"order_id": map[string]any{"type": "string", "title": "order_id"},
+							},
+						},
+					},
+				},
+			},
+			"messages": []any{
+				map[string]any{"role": "tool", "content": cachedPrefixToolOutput, "cache_control": map[string]any{"type": "ephemeral"}},
+				map[string]any{"role": "tool", "content": longPrettyToolOutput},
+				map[string]any{"role": "assistant", "content": "working"},
+				map[string]any{"role": "tool", "content": recentPrettyToolOutput},
+			},
+		}
+		raw, _ := json.Marshal(bodyPayload)
+
+		// Dry-run must observe potential compaction without mutating request bytes.
+		dryReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(raw)))
+		dryReq.Header.Set("Content-Type", "application/json")
+		dryReq.Header.Set("Authorization", "Bearer test-key")
+		dryReq.Header.Set("X-Babel-Dry-Run", "true")
+		dryRec := httptest.NewRecorder()
+		openAIProxyHandler(dryRec, dryReq)
+		if dryRec.Code != http.StatusOK || rawCaptured != string(raw) {
+			t.Fatalf("dry-run mutated request bytes or failed: status=%d", dryRec.Code)
+		}
+
+		// Live mode compacts index 1 historical tool message + prunes schema boilerplate,
+		// preserves cache_control index 0 and latest turn index 3.
+		liveReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(raw)))
+		liveReq.Header.Set("Content-Type", "application/json")
+		liveReq.Header.Set("Authorization", "Bearer test-key")
+		liveRec := httptest.NewRecorder()
+		openAIProxyHandler(liveRec, liveReq)
+		if liveRec.Code != http.StatusOK {
+			t.Fatalf("live proxy status=%d body=%s", liveRec.Code, liveRec.Body.String())
+		}
+		msgs := captured["messages"].([]any)
+		if msgs[0].(map[string]any)["content"] != cachedPrefixToolOutput {
+			t.Fatalf("cache_control protected tool output was modified")
+		}
+		hist := msgs[1].(map[string]any)["content"].(string)
+		if !strings.HasPrefix(hist, `{"`) || strings.Contains(hist, "\x1b[") {
+			t.Fatalf("expected historical tool output compacted without ANSI escapes, got %q", hist)
+		}
+		if msgs[3].(map[string]any)["content"] != recentPrettyToolOutput {
+			t.Fatalf("recent tool output (last 2 messages) should remain untouched")
+		}
+		if strings.Contains(rawCaptured, `"$schema"`) {
+			t.Fatalf("expected tool JSON schema $schema boilerplate pruned")
+		}
+		if proxyMetrics.toolResultCompactedTotal.Load() < 1 {
+			t.Fatalf("expected tool_result_compacted_total >= 1")
+		}
+	})
+
+	t.Run("anthropic_responses_and_gemini_tool_outputs", func(t *testing.T) {
+		var captured map[string]any
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&captured)
+			_ = json.NewEncoder(w).Encode(map[string]any{"usage": map[string]any{"input_tokens": 20}})
+		}))
+		defer upstream.Close()
+		if err := writeConfigFile(Config{
+			ActiveProfile: "default",
+			Profiles: map[string]Profile{
+				"default": {Name: "default", BaseURL: upstream.URL + "/v1/chat/completions", UpstreamURL: upstream.URL, APIKey: "k", Model: "gpt-4o-mini"},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Anthropic tool_result
+		anthRaw, _ := json.Marshal(map[string]any{
+			"model": "claude-3-5-sonnet-latest",
+			"messages": []any{
+				map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "t1", "content": longPrettyToolOutput}}},
+				map[string]any{"role": "assistant", "content": "step 2"},
+				map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "t2", "content": recentPrettyToolOutput}}},
+			},
+		})
+		aReq := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(string(anthRaw)))
+		aReq.Header.Set("Content-Type", "application/json")
+		aReq.Header.Set("x-api-key", "ant-key")
+		aRec := httptest.NewRecorder()
+		anthropicProxyHandler(aRec, aReq)
+		if aRec.Code != http.StatusOK {
+			t.Fatalf("anthropic status=%d body=%s", aRec.Code, aRec.Body.String())
+		}
+		aMsgs := captured["messages"].([]any)
+		aHist := aMsgs[0].(map[string]any)["content"].([]any)[0].(map[string]any)["content"].(string)
+		aRecent := aMsgs[2].(map[string]any)["content"].([]any)[0].(map[string]any)["content"].(string)
+		if !strings.HasPrefix(aHist, `{"`) || aRecent != recentPrettyToolOutput {
+			t.Fatalf("unexpected anthropic tool_result handling: hist=%q recent=%q", aHist, aRecent)
+		}
+
+		// OpenAI Responses function_call_output
+		respRaw, _ := json.Marshal(map[string]any{
+			"model": "gpt-4.1",
+			"input": []any{
+				map[string]any{"type": "function_call_output", "call_id": "c1", "output": longPrettyToolOutput},
+				map[string]any{"type": "message", "role": "assistant", "content": "step 2"},
+				map[string]any{"type": "function_call_output", "call_id": "c2", "output": recentPrettyToolOutput},
+			},
+		})
+		rReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(respRaw)))
+		rReq.Header.Set("Content-Type", "application/json")
+		rReq.Header.Set("Authorization", "Bearer oai-key")
+		rRec := httptest.NewRecorder()
+		openAIResponsesProxyHandler(rRec, rReq)
+		if rRec.Code != http.StatusOK {
+			t.Fatalf("responses status=%d body=%s", rRec.Code, rRec.Body.String())
+		}
+		rInputs := captured["input"].([]any)
+		if rOut0 := rInputs[0].(map[string]any)["output"].(string); !strings.HasPrefix(rOut0, `{"`) {
+			t.Fatalf("expected responses function_call_output compacted, got %q", rOut0)
+		}
+		if rOut2 := rInputs[2].(map[string]any)["output"].(string); rOut2 != recentPrettyToolOutput {
+			t.Fatalf("expected recent responses output untouched, got %q", rOut2)
+		}
+
+		// Gemini functionResponse
+		gemRaw, _ := json.Marshal(map[string]any{
+			"contents": []any{
+				map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "run_test", "response": map[string]any{"output": longPrettyToolOutput}}}}},
+				map[string]any{"role": "model", "parts": []any{map[string]any{"text": "next"}}},
+				map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "run_test", "response": map[string]any{"output": recentPrettyToolOutput}}}}},
+			},
+		})
+		gReq := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-2.5-flash:generateContent", strings.NewReader(string(gemRaw)))
+		gReq.Header.Set("Content-Type", "application/json")
+		gReq.Header.Set("x-goog-api-key", "gem-key")
+		gRec := httptest.NewRecorder()
+		geminiRouteHandler(gRec, gReq)
+		if gRec.Code != http.StatusOK {
+			t.Fatalf("gemini status=%d body=%s", gRec.Code, gRec.Body.String())
+		}
+		gContents := captured["contents"].([]any)
+		gHist := gContents[0].(map[string]any)["parts"].([]any)[0].(map[string]any)["functionResponse"].(map[string]any)["response"].(map[string]any)["output"].(string)
+		gRecent := gContents[2].(map[string]any)["parts"].([]any)[0].(map[string]any)["functionResponse"].(map[string]any)["response"].(map[string]any)["output"].(string)
+		if !strings.HasPrefix(gHist, `{"`) || gRecent != recentPrettyToolOutput {
+			t.Fatalf("unexpected gemini functionResponse handling: hist=%q recent=%q", gHist, gRecent)
+		}
+	})
+}

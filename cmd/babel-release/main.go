@@ -89,10 +89,30 @@ func main() {
 	macosSignID := flag.String("macos-sign-id", "", "macOS ad-hoc codesign identifier (e.g. 6wyndoIin)")
 	buildDMG := flag.Bool("dmg", false, "package macOS .app inside .dmg installer (requires macOS)")
 	skipChecksums := flag.Bool("skip-checksums", false, "skip writing SHA256SUMS (for multi-runner CI merge)")
+	syncManifestsFrom := flag.String("sync-manifests-from", "", "sync Homebrew/Scoop manifests from a SHA256SUMS file and exit")
+	manifestsVersion := flag.String("manifests-version", "", "release version for synced manifests (defaults to -version or VERSION)")
+	manifestsDir := flag.String("manifests-dir", "", "optional output directory for synced babel-compiler.rb and babel-compiler.json")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "unexpected positional arguments")
 		os.Exit(1)
+	}
+	if sumPath := strings.TrimSpace(*syncManifestsFrom); sumPath != "" {
+		ver := strings.TrimSpace(*manifestsVersion)
+		if ver == "" {
+			ver = strings.TrimSpace(*version)
+		}
+		rbOut := filepath.Join("packaging", "homebrew", "babel-compiler.rb")
+		scoopOut := filepath.Join("packaging", "scoop", "babel-compiler.json")
+		if dir := strings.TrimSpace(*manifestsDir); dir != "" {
+			rbOut = filepath.Join(dir, "babel-compiler.rb")
+			scoopOut = filepath.Join(dir, "babel-compiler.json")
+		}
+		if err := syncPackageManifests(sumPath, ver, rbOut, scoopOut); err != nil {
+			fmt.Fprintln(os.Stderr, "sync manifests:", err)
+			os.Exit(1)
+		}
+		return
 	}
 	err := buildReleaseWithOptions(releaseOptions{
 		version:       *version,

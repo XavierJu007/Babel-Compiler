@@ -97,7 +97,7 @@ func (g *localHTTPGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			protected.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 			reqHeaders := sanitizeCORSRequestHeaders(r.Header.Get("Access-Control-Request-Headers"))
 			if reqHeaders == "" {
-				reqHeaders = "Authorization, Content-Type, x-api-key, api-key, x-goog-api-key, anthropic-version, anthropic-beta, OpenAI-Organization, OpenAI-Beta, X-Babel-Profile, X-Babel-Domains, X-Babel-Validation-Mode, X-Babel-Reader-Profile, X-Babel-Audit-Profile, X-Babel-Bypass, X-Babel-Dry-Run, X-Babel-Compile-Budget, X-Babel-Skip-Cache-Control, X-Babel-Compress-Developer, X-Upstream-BaseURL"
+				reqHeaders = "Authorization, Content-Type, x-api-key, api-key, x-goog-api-key, anthropic-version, anthropic-beta, OpenAI-Organization, OpenAI-Beta, X-Babel-Profile, X-Babel-Domains, X-Babel-Validation-Mode, X-Babel-Reader-Profile, X-Babel-Audit-Profile, X-Babel-Bypass, X-Babel-Dry-Run, X-Babel-Compile-Budget, X-Babel-Skip-Cache-Control, X-Babel-Compress-Developer, X-Babel-Compress-Tool-Results, X-Upstream-BaseURL"
 			}
 			protected.Header().Set("Access-Control-Allow-Headers", reqHeaders)
 			protected.Header().Set("Access-Control-Max-Age", "600")

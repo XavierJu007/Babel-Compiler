@@ -79,8 +79,35 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 				if !ok {
 					continue
 				}
-				// Only compress message items; skip function_call / function_call_output / reasoning items.
-				if itemType, _ := itemMap["type"].(string); itemType != "" && itemType != "message" {
+				itemType, _ := itemMap["type"].(string)
+				if itemType == "function_call_output" {
+					if opts.compressToolResults && i > lastCachedInputIdx && i < len(inputVal)-2 {
+						switch outVal := itemMap["output"].(type) {
+						case string:
+							target := itemMap
+							appendProxyToolResultBlock(blocks, outVal, func(v string) { target["output"] = v }, estOrig, estComp)
+						case []any:
+							for _, sub := range outVal {
+								if subMap, ok := sub.(map[string]any); ok {
+									subType, _ := subMap["type"].(string)
+									if subType == "input_text" || subType == "text" {
+										if txt, ok := subMap["text"].(string); ok {
+											target := subMap
+											appendProxyToolResultBlock(blocks, txt, func(v string) { target["text"] = v }, estOrig, estComp)
+										}
+									}
+								}
+							}
+						}
+					} else if outStr, ok := itemMap["output"].(string); ok {
+						t := estimateTokensBPE(outStr)
+						*estOrig += t
+						*estComp += t
+					}
+					continue
+				}
+				// Only compress message items; skip function_call / reasoning items.
+				if itemType != "" && itemType != "message" {
 					continue
 				}
 				role, _ := itemMap["role"].(string)

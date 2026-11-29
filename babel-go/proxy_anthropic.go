@@ -110,7 +110,8 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 					}
 					for j, part := range content {
 						if partMap, ok := part.(map[string]any); ok {
-							if partMap["type"] == "text" {
+							switch partMap["type"] {
+							case "text":
 								if txt, ok := partMap["text"].(string); ok {
 									if i < lastCachedMsgIdx || j <= lastCachedPartIdx {
 										t := estimateTokensBPE(txt)
@@ -120,6 +121,27 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 									}
 									target := partMap
 									appendProxyTextBlock(blocks, "user", txt, nil, func(v string) { target["text"] = v }, estOrig, estComp)
+								}
+							case "tool_result":
+								if opts.compressToolResults && i > lastCachedMsgIdx && j > lastCachedPartIdx && i < len(msgs)-2 {
+									switch tc := partMap["content"].(type) {
+									case string:
+										target := partMap
+										appendProxyToolResultBlock(blocks, tc, func(v string) { target["content"] = v }, estOrig, estComp)
+									case []any:
+										for _, sub := range tc {
+											if subMap, ok := sub.(map[string]any); ok && subMap["type"] == "text" {
+												if txt, ok := subMap["text"].(string); ok {
+													target := subMap
+													appendProxyToolResultBlock(blocks, txt, func(v string) { target["text"] = v }, estOrig, estComp)
+												}
+											}
+										}
+									}
+								} else if trStr, ok := partMap["content"].(string); ok {
+									t := estimateTokensBPE(trStr)
+									*estOrig += t
+									*estComp += t
 								}
 							}
 						}

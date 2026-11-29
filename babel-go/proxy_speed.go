@@ -23,6 +23,7 @@ var (
 	proxyAsyncWarmup            bool
 	proxySkipCacheControl       bool
 	proxyCompressDeveloper      bool
+	proxyCompressToolResults    bool
 	proxyValidationCachePersist bool
 	proxyMinRunes               = 35
 	proxySkipNonProse       bool
@@ -135,6 +136,11 @@ func configureProxySpeedDefaults() {
 	} else {
 		proxyCompressDeveloper = false
 	}
+	if raw, ok := os.LookupEnv("BABEL_PROXY_COMPRESS_TOOL_RESULTS"); ok {
+		proxyCompressToolResults = parseProxyBool(raw, true)
+	} else {
+		proxyCompressToolResults = true
+	}
 	if raw, ok := os.LookupEnv("BABEL_PROXY_WARMUP_USER_MIN_HITS"); ok {
 		if value, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && value >= 0 {
 			proxyWarmupUserMinHits = value
@@ -162,41 +168,44 @@ func configureProxySpeedDefaults() {
 }
 
 type proxyPolicySnapshot struct {
-	DryRun            bool
-	SkipCacheControl  bool
-	CompressDeveloper bool
-	AsyncWarmup       bool
-	SkipNonProse      bool
-	LocalFastPath     bool
-	CompileBudget     time.Duration
-	WarmupUserMinHits int
-	MinRunes          int
+	DryRun              bool
+	SkipCacheControl    bool
+	CompressDeveloper   bool
+	CompressToolResults bool
+	AsyncWarmup         bool
+	SkipNonProse        bool
+	LocalFastPath       bool
+	CompileBudget       time.Duration
+	WarmupUserMinHits   int
+	MinRunes            int
 }
 
 func snapshotProxyPolicy() proxyPolicySnapshot {
 	proxyPolicyMu.RLock()
 	defer proxyPolicyMu.RUnlock()
 	return proxyPolicySnapshot{
-		DryRun:            proxyDryRun,
-		SkipCacheControl:  proxySkipCacheControl,
-		CompressDeveloper: proxyCompressDeveloper,
-		AsyncWarmup:       proxyAsyncWarmup,
-		SkipNonProse:      proxySkipNonProse,
-		LocalFastPath:     proxyLocalFastPath,
-		CompileBudget:     proxyCompileBudget,
-		WarmupUserMinHits: proxyWarmupUserMinHits,
-		MinRunes:          proxyMinRunes,
+		DryRun:              proxyDryRun,
+		SkipCacheControl:    proxySkipCacheControl,
+		CompressDeveloper:   proxyCompressDeveloper,
+		CompressToolResults: proxyCompressToolResults,
+		AsyncWarmup:         proxyAsyncWarmup,
+		SkipNonProse:        proxySkipNonProse,
+		LocalFastPath:       proxyLocalFastPath,
+		CompileBudget:       proxyCompileBudget,
+		WarmupUserMinHits:   proxyWarmupUserMinHits,
+		MinRunes:            proxyMinRunes,
 	}
 }
 
 type proxyPolicyPatch struct {
-	DryRun            *bool
-	SkipCacheControl  *bool
-	CompressDeveloper *bool
-	AsyncWarmup       *bool
-	LocalFastPath     *bool
-	CompileBudget     *string
-	WarmupUserMinHits *int
+	DryRun              *bool
+	SkipCacheControl    *bool
+	CompressDeveloper   *bool
+	CompressToolResults *bool
+	AsyncWarmup         *bool
+	LocalFastPath       *bool
+	CompileBudget       *string
+	WarmupUserMinHits   *int
 }
 
 func parseStrictProxyDuration(raw string) (time.Duration, error) {
@@ -235,6 +244,9 @@ func updateProxyPolicy(patch proxyPolicyPatch) error {
 	if patch.CompressDeveloper != nil {
 		proxyCompressDeveloper = *patch.CompressDeveloper
 	}
+	if patch.CompressToolResults != nil {
+		proxyCompressToolResults = *patch.CompressToolResults
+	}
 	if patch.AsyncWarmup != nil {
 		proxyAsyncWarmup = *patch.AsyncWarmup
 	}
@@ -269,6 +281,7 @@ func proxySpeedSummary() map[string]any {
 		"skip_cache_control":       snap.SkipCacheControl,
 		"validation_cache_persist": proxyValidationCachePersist,
 		"compress_developer":       snap.CompressDeveloper,
+		"compress_tool_results":    snap.CompressToolResults,
 		"warmup_user_min_hits": snap.WarmupUserMinHits,
 		"min_runes":            snap.MinRunes,
 		"skip_non_prose":       snap.SkipNonProse,

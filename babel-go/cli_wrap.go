@@ -85,6 +85,7 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	localFastFlag := fs.Bool("local-fast", true, "开启代理本地无损快路径")
 	skipCacheControlFlag := fs.Bool("skip-cache-control", true, "保护 cache_control / prompt_cache_key / cachedContent 前缀")
 	compressDevFlag := fs.Bool("compress-developer", false, "允许压缩 developer 角色消息")
+	compressToolsFlag := fs.Bool("compress-tool-results", true, "允许代理对历史 tool/tool_result 执行 <1ms 本地无损瘦身（保留最近 2 轮）")
 	quiet := fs.Bool("q", false, "静默 wrap 就绪提示与实时代理日志")
 
 	fs.Usage = func() {
@@ -121,8 +122,9 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		compileBudgetOverride     *string
 		asyncWarmupOverride       *bool
 		localFastOverride         *bool
-		skipCacheControlOverride  *bool
-		compressDeveloperOverride *bool
+		skipCacheControlOverride    *bool
+		compressDeveloperOverride   *bool
+		compressToolResultsOverride *bool
 	)
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
@@ -150,6 +152,8 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			skipCacheControlOverride = skipCacheControlFlag
 		case "compress-developer":
 			compressDeveloperOverride = compressDevFlag
+		case "compress-tool-results":
+			compressToolResultsOverride = compressToolsFlag
 		}
 	})
 
@@ -185,8 +189,9 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			CompileBudget:     compileBudgetOverride,
 			AsyncWarmup:       asyncWarmupOverride,
 			LocalFastPath:     localFastOverride,
-			SkipCacheControl:  skipCacheControlOverride,
-			CompressDeveloper: compressDeveloperOverride,
+			SkipCacheControl:    skipCacheControlOverride,
+			CompressDeveloper:   compressDeveloperOverride,
+			CompressToolResults: compressToolResultsOverride,
 		})
 		if err != nil {
 			fmt.Fprintf(stderr, "[Error] babel wrap 启动透明代理失败: %v\n", err)

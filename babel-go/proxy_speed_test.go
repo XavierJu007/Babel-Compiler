@@ -28,6 +28,7 @@ func unsetProxySpeedEnv(t *testing.T) {
 		"BABEL_PROXY_LOCAL_FAST",
 		"BABEL_PROXY_SKIP_CACHE_CONTROL",
 		"BABEL_PROXY_VALIDATION_CACHE_PERSIST",
+		"BABEL_PROXY_COMPRESS_TOOL_RESULTS",
 	} {
 		old, existed := os.LookupEnv(name)
 		if err := os.Unsetenv(name); err != nil {
@@ -55,6 +56,7 @@ func resetProxySpeedVars(t *testing.T) {
 	proxySkipCacheControl = false
 	proxyValidationCachePersist = false
 	proxyCompressDeveloper = false
+	proxyCompressToolResults = false
 	proxyWarmupUserMinHits = 1
 	proxyMinRunes = 35
 	proxySkipNonProse = false
@@ -73,6 +75,7 @@ func resetProxySpeedVars(t *testing.T) {
 		proxySkipCacheControl = false
 		proxyValidationCachePersist = false
 		proxyCompressDeveloper = false
+		proxyCompressToolResults = false
 		proxyWarmupUserMinHits = 1
 		proxyMinRunes = 35
 		proxySkipNonProse = false

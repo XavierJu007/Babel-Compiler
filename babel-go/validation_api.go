@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,6 +9,36 @@ import (
 	"strings"
 	"unicode/utf8"
 )
+
+func validateCandidateContext(ctx context.Context, req CompileReq, candidate string) (ValidationResult, int, error) {
+	if strings.TrimSpace(req.Text) == "" || strings.TrimSpace(candidate) == "" || !utf8.ValidString(req.Text) || !utf8.ValidString(candidate) {
+		return ValidationResult{}, http.StatusBadRequest, fmt.Errorf("原文和候选必须是非空 UTF-8 文本")
+	}
+	cfg := loadConfig()
+	p, err := resolveCompileProfile(cfg, req)
+	if err != nil {
+		return ValidationResult{}, http.StatusBadRequest, err
+	}
+	auditor, err := resolveAuditProfile(cfg, p, "")
+	if err != nil {
+		return ValidationResult{}, http.StatusBadRequest, err
+	}
+	var result ValidationResult
+	if p.ValidationMode == "blind" {
+		reader, err := resolveReaderProfile(cfg, p)
+		if err != nil {
+			return ValidationResult{}, http.StatusBadRequest, err
+		}
+		result = runBlindValidationContext(ctx, reader, auditor, req.Text, candidate, req.RequiredKeywords)
+	} else {
+		result = runValidationContext(ctx, auditor, req.Text, candidate, req.RequiredKeywords)
+	}
+	status := http.StatusOK
+	if result.Status == "error" {
+		status = http.StatusBadGateway
+	}
+	return result, status, nil
+}
 
 // Validate an existing candidate without paying for generation or trusting its
 // author's declaration of validity. A completed rejection is a normal result.
@@ -39,34 +70,13 @@ func candidateValidationHandler(w http.ResponseWriter, r *http.Request) {
 		writeError(http.StatusBadRequest, fmt.Errorf("请求必须只有一个 JSON 对象"))
 		return
 	}
-	if strings.TrimSpace(req.Text) == "" || strings.TrimSpace(req.Candidate) == "" || !utf8.ValidString(req.Text) || !utf8.ValidString(req.Candidate) {
-		writeError(http.StatusBadRequest, fmt.Errorf("原文和候选必须是非空 UTF-8 文本"))
-		return
-	}
-	cfg := loadConfig()
-	p, err := resolveCompileProfile(cfg, req.CompileReq)
+	result, status, err := validateCandidateContext(r.Context(), req.CompileReq, req.Candidate)
 	if err != nil {
-		writeError(http.StatusBadRequest, err)
+		writeError(status, err)
 		return
 	}
-	auditor, err := resolveAuditProfile(cfg, p, "")
-	if err != nil {
-		writeError(http.StatusBadRequest, err)
-		return
-	}
-	var result ValidationResult
-	if p.ValidationMode == "blind" {
-		reader, err := resolveReaderProfile(cfg, p)
-		if err != nil {
-			writeError(http.StatusBadRequest, err)
-			return
-		}
-		result = runBlindValidationContext(r.Context(), reader, auditor, req.Text, req.Candidate, req.RequiredKeywords)
-	} else {
-		result = runValidationContext(r.Context(), auditor, req.Text, req.Candidate, req.RequiredKeywords)
-	}
-	if result.Status == "error" {
-		w.WriteHeader(http.StatusBadGateway)
+	if status != http.StatusOK {
+		w.WriteHeader(status)
 	}
 	json.NewEncoder(w).Encode(map[string]any{"validation": result})
 }

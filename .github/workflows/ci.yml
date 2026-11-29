@@ -1,0 +1,55 @@
+name: CI
+# Verifies Go build, unit/integration suites, offline eval parity, and modular Web UI checks.
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: babel-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: stable
+          cache: true
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Verify Go dependencies and build binaries
+        shell: bash
+        run: |
+          go mod download
+          go mod verify
+          mkdir -p bin
+          go build -o bin/babel ./babel-go
+          go build -o bin/babel-eval ./cmd/babel-eval
+          go build -o bin/babel-release ./cmd/babel-release
+
+      - name: Run full Go test suite
+        shell: bash
+        run: BABEL_TEST_BINARY="$PWD/bin/babel" go test ./... -count=1
+
+      - name: Run offline eval and parity gates
+        shell: bash
+        run: |
+          ./bin/babel-eval
+          ./bin/babel-eval parity
+
+      - name: Run Web UI automated tests
+        shell: bash
+        run: node --test babel-go/ui.test.cjs babel-go/ui-theme.test.cjs

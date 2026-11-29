@@ -27,6 +27,11 @@ type Profile struct {
 	// 默认保持字节级不变的请求，避免非标准字段被严格端点拒绝。
 	DisableThinking bool   `json:"disable_thinking,omitempty"`
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	// 可选费率配置（美元/百万 Token 与上游缓存读取折扣率 [0..1]），仅用于本地估算 ROI。
+	CompilerInputUSDPer1M  float64 `json:"compiler_input_usd_per_1m,omitempty"`
+	CompilerOutputUSDPer1M float64 `json:"compiler_output_usd_per_1m,omitempty"`
+	ConsumerInputUSDPer1M  float64 `json:"consumer_input_usd_per_1m,omitempty"`
+	CacheReadDiscount      float64 `json:"cache_read_discount,omitempty"`
 }
 
 type Config struct {

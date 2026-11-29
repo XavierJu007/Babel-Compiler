@@ -143,6 +143,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: stable
+          cache: true
 
       - name: Read release version
         shell: bash
@@ -162,6 +166,13 @@ jobs:
           LC_ALL=C ls -1 *.zip *.tar.gz *.dmg | xargs sha256sum > SHA256SUMS
           sha256sum --check SHA256SUMS
 
+      - name: Sync Homebrew and Scoop manifests from SHA256SUMS
+        shell: bash
+        run: |
+          go run ./cmd/babel-release -sync-manifests-from dist/SHA256SUMS -manifests-version "$BABEL_RELEASE_VERSION" -manifests-dir dist
+          test -s dist/babel-compiler.rb
+          test -s dist/babel-compiler.json
+
       - name: Publish complete release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -177,6 +188,6 @@ jobs:
           if [[ "$BABEL_RELEASE_VERSION" == *-* ]]; then
             options=(--prerelease --latest=false)
           fi
-          gh release create "$BABEL_RELEASE_VERSION" dist/*.zip dist/*.tar.gz dist/*.dmg dist/SHA256SUMS \
+          gh release create "$BABEL_RELEASE_VERSION" dist/*.zip dist/*.tar.gz dist/*.dmg dist/SHA256SUMS dist/babel-compiler.rb dist/babel-compiler.json \
             --target "$GITHUB_SHA" --title "Babel $BABEL_RELEASE_VERSION" \
             --notes-file .github/RELEASE_NOTES.md "${options[@]}"

@@ -321,7 +321,9 @@ func renderCLICompletion(shell string) (string, error) {
 		"-token-encoding", "-validation-mode", "-reader-profile", "-audit-profile",
 		"-upstream-url", "-upstream-openai", "-upstream-anthropic", "-upstream-gemini",
 		"-dry-run", "-compile-budget", "-async-warmup", "-local-fast",
-		"-skip-cache-control", "-compress-developer", "-json", "-probe",
+		"-skip-cache-control", "-compress-developer", "-compress-tool-results",
+		"-compiler-input-price", "-compiler-output-price", "-consumer-input-price",
+		"-cache-read-discount", "-json", "-probe",
 		"-validate-candidate", "-save-config", "-completion",
 	}
 	flagList := strings.Join(flags, " ")
@@ -331,7 +333,7 @@ func renderCLICompletion(shell string) (string, error) {
 _babel_complete() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   if [[ "$COMP_CWORD" -eq 1 && "$cur" != -* ]]; then
-    COMPREPLY=( $(compgen -W "wrap %s" -- "$cur") )
+    COMPREPLY=( $(compgen -W "wrap mcp %s" -- "$cur") )
     return
   fi
   if [[ "$cur" == -* ]]; then
@@ -346,7 +348,7 @@ complete -F _babel_complete babel babel.exe
 		return fmt.Sprintf(`#compdef babel
 _babel() {
   local -a cmds flags
-  cmds=('wrap:Launch interactive CLI behind Babel transparent proxy')
+  cmds=('wrap:Launch interactive CLI behind Babel transparent proxy' 'mcp:Run stdio JSON-RPC 2.0 MCP server')
   flags=(%s)
   if (( CURRENT == 2 )); then
     _describe 'subcommand' cmds
@@ -366,7 +368,7 @@ compdef _babel babel
 		return fmt.Sprintf(`# PowerShell completion for babel
 Register-ArgumentCompleter -Native -CommandName @('babel', 'babel.exe') -ScriptBlock {
   param($wordToComplete, $commandAst, $cursorPosition)
-  $candidates = @('wrap', %s)
+  $candidates = @('wrap', 'mcp', %s)
   $candidates | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
     [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
   }

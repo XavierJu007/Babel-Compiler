@@ -124,8 +124,12 @@ func newServerMux() *http.ServeMux {
 					"validation_mode":    normalizeValidationMode(prof.ValidationMode),
 					"reader_profile":     prof.ReaderProfile,
 					"audit_profile":      prof.AuditProfile,
-					"disable_thinking":   prof.DisableThinking,
-					"reasoning_effort":   prof.ReasoningEffort,
+					"disable_thinking":          prof.DisableThinking,
+					"reasoning_effort":          prof.ReasoningEffort,
+					"compiler_input_usd_per_1m":  prof.CompilerInputUSDPer1M,
+					"compiler_output_usd_per_1m": prof.CompilerOutputUSDPer1M,
+					"consumer_input_usd_per_1m":  prof.ConsumerInputUSDPer1M,
+					"cache_read_discount":       prof.CacheReadDiscount,
 				}
 			}
 			cacheMutex.RLock()
@@ -161,8 +165,12 @@ func newServerMux() *http.ServeMux {
 				ValidationMode    *string `json:"validation_mode"`
 				ReaderProfile     *string `json:"reader_profile"`
 				AuditProfile      *string `json:"audit_profile"`
-				DisableThinking   *bool   `json:"disable_thinking"`
-				ReasoningEffort   *string `json:"reasoning_effort"`
+				DisableThinking        *bool    `json:"disable_thinking"`
+				ReasoningEffort        *string  `json:"reasoning_effort"`
+				CompilerInputUSDPer1M  *float64 `json:"compiler_input_usd_per_1m"`
+				CompilerOutputUSDPer1M *float64 `json:"compiler_output_usd_per_1m"`
+				ConsumerInputUSDPer1M  *float64 `json:"consumer_input_usd_per_1m"`
+				CacheReadDiscount      *float64 `json:"cache_read_discount"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				w.WriteHeader(400)
@@ -283,12 +291,27 @@ func newServerMux() *http.ServeMux {
 				if req.ReasoningEffort != nil {
 					existing.ReasoningEffort = normalizeReasoningEffort(*req.ReasoningEffort)
 				}
+				if req.CompilerInputUSDPer1M != nil {
+					existing.CompilerInputUSDPer1M = *req.CompilerInputUSDPer1M
+				}
+				if req.CompilerOutputUSDPer1M != nil {
+					existing.CompilerOutputUSDPer1M = *req.CompilerOutputUSDPer1M
+				}
+				if req.ConsumerInputUSDPer1M != nil {
+					existing.ConsumerInputUSDPer1M = *req.ConsumerInputUSDPer1M
+				}
+				if req.CacheReadDiscount != nil {
+					existing.CacheReadDiscount = *req.CacheReadDiscount
+				}
 				optionErr := validateTokenEncoding(existing.TokenEncoding)
 				if optionErr == nil {
 					optionErr = validateValidationMode(existing.ValidationMode)
 				}
 				if optionErr == nil && req.ReasoningEffort != nil {
 					optionErr = validateReasoningEffort(*req.ReasoningEffort)
+				}
+				if optionErr == nil {
+					optionErr = validateProfilePricing(existing.CompilerInputUSDPer1M, existing.CompilerOutputUSDPer1M, existing.ConsumerInputUSDPer1M, existing.CacheReadDiscount)
 				}
 				if optionErr == nil && existing.ReaderProfile != "" {
 					if _, exists := cfg.Profiles[existing.ReaderProfile]; !exists {
@@ -448,10 +471,11 @@ func newServerMux() *http.ServeMux {
 			var req struct {
 				Action            string  `json:"action"` // toggle_redact | reset_circuit | update_policy
 				Enabled           bool    `json:"enabled"`
-				DryRun            *bool   `json:"dry_run"`
-				SkipCacheControl  *bool   `json:"skip_cache_control"`
-				CompressDeveloper *bool   `json:"compress_developer"`
-				AsyncWarmup       *bool   `json:"async_warmup"`
+				DryRun              *bool   `json:"dry_run"`
+				SkipCacheControl    *bool   `json:"skip_cache_control"`
+				CompressDeveloper   *bool   `json:"compress_developer"`
+				CompressToolResults *bool   `json:"compress_tool_results"`
+				AsyncWarmup         *bool   `json:"async_warmup"`
 				LocalFastPath     *bool   `json:"local_fast_path"`
 				CompileBudget     *string `json:"compile_budget"`
 				WarmupUserMinHits *int    `json:"warmup_user_min_hits"`
@@ -468,10 +492,11 @@ func newServerMux() *http.ServeMux {
 				compilerCB.Reset()
 			case "update_policy":
 				if err := updateProxyPolicy(proxyPolicyPatch{
-					DryRun:            req.DryRun,
-					SkipCacheControl:  req.SkipCacheControl,
-					CompressDeveloper: req.CompressDeveloper,
-					AsyncWarmup:       req.AsyncWarmup,
+					DryRun:              req.DryRun,
+					SkipCacheControl:    req.SkipCacheControl,
+					CompressDeveloper:   req.CompressDeveloper,
+					CompressToolResults: req.CompressToolResults,
+					AsyncWarmup:         req.AsyncWarmup,
 					LocalFastPath:     req.LocalFastPath,
 					CompileBudget:     req.CompileBudget,
 					WarmupUserMinHits: req.WarmupUserMinHits,
@@ -539,7 +564,11 @@ func newServerMux() *http.ServeMux {
 				"upstream_url":       effUpstream,
 				"upstream_openai":    effProfile.UpstreamOpenAI,
 				"upstream_anthropic": effProfile.UpstreamAnthropic,
-				"upstream_gemini":    effProfile.UpstreamGemini,
+				"upstream_gemini":            effProfile.UpstreamGemini,
+				"compiler_input_usd_per_1m":  effProfile.CompilerInputUSDPer1M,
+				"compiler_output_usd_per_1m": effProfile.CompilerOutputUSDPer1M,
+				"consumer_input_usd_per_1m":  effProfile.ConsumerInputUSDPer1M,
+				"cache_read_discount":        effProfile.CacheReadDiscount,
 			},
 			"cache": map[string]any{
 				"entries": cacheCount,
@@ -591,8 +620,9 @@ type serverStartOpts struct {
 	CompileBudget     *string
 	AsyncWarmup       *bool
 	LocalFastPath     *bool
-	SkipCacheControl  *bool
-	CompressDeveloper *bool
+	SkipCacheControl    *bool
+	CompressDeveloper   *bool
+	CompressToolResults *bool
 }
 
 func startServer(preferredAddr string, autoOpen bool) {
@@ -646,14 +676,15 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 		initValidationCacheFromDisk()
 	}
 	if opts.DryRun != nil || opts.CompileBudget != nil || opts.AsyncWarmup != nil ||
-		opts.LocalFastPath != nil || opts.SkipCacheControl != nil || opts.CompressDeveloper != nil {
+		opts.LocalFastPath != nil || opts.SkipCacheControl != nil || opts.CompressDeveloper != nil || opts.CompressToolResults != nil {
 		if err := updateProxyPolicy(proxyPolicyPatch{
-			DryRun:            opts.DryRun,
-			CompileBudget:     opts.CompileBudget,
-			AsyncWarmup:       opts.AsyncWarmup,
-			LocalFastPath:     opts.LocalFastPath,
-			SkipCacheControl:  opts.SkipCacheControl,
-			CompressDeveloper: opts.CompressDeveloper,
+			DryRun:              opts.DryRun,
+			CompileBudget:       opts.CompileBudget,
+			AsyncWarmup:         opts.AsyncWarmup,
+			LocalFastPath:       opts.LocalFastPath,
+			SkipCacheControl:    opts.SkipCacheControl,
+			CompressDeveloper:   opts.CompressDeveloper,
+			CompressToolResults: opts.CompressToolResults,
 		}); err != nil {
 			_ = ln.Close()
 			return "", nil, nil, err
