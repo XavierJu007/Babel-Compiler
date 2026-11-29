@@ -77,8 +77,14 @@ Run these commands in the extracted folder; on Windows, use `.\babel.exe` in pla
 ./babel wrap -- claude
 ./babel wrap -profile deepseek -upstream-gemini https://generativelanguage.googleapis.com -- gemini
 
-# Store keys by environment variable name without writing secrets to disk
-./babel -save-config -profile deepseek -api-key env:DEEPSEEK_API_KEY -base-url https://api.deepseek.com/chat/completions -model deepseek-flash
+# Native stdio JSON-RPC 2.0 MCP Server (exposes babel_compile, babel_validate, babel_proxy_status)
+./babel mcp -profile deepseek -strategy auto
+
+# Generate or install a loopback user-level background proxy unit (launchd / systemd --user / Windows Task)
+./babel service print -serve 127.0.0.1:8080 -profile deepseek
+
+# Store keys by environment variable name and optional USD/1M token pricing for ROI estimation
+./babel -save-config -profile deepseek -api-key env:DEEPSEEK_API_KEY -base-url https://api.deepseek.com/chat/completions -model deepseek-flash -compiler-input-price 0.14 -compiler-output-price 0.28 -consumer-input-price 3.0 -cache-read-discount 0.9
 
 # Batch directory compilation (atomic write on pass, -diff on stderr, shell completions)
 ./babel -glob 'prompts/**/*.md' -out-dir dist/prompts -gate -json
@@ -109,15 +115,15 @@ Set a default `upstream_url` or dedicated per-protocol upstreams (`upstream_open
 
 | Protocol | Endpoint | Upstream authentication supplied by the caller | Behavior |
 | --- | --- | --- | --- |
-| OpenAI Chat | `/v1/chat/completions` | `Authorization` or `api-key` | Compresses `system`, `user` and tool descriptions; protects `prompt_cache_key` / `prompt_cache_retention` |
-| OpenAI Responses | `/v1/responses` | `Authorization` or `api-key` | Compresses `instructions`, `input` and tool descriptions |
-| Anthropic | `/v1/messages` | `x-api-key` or `Authorization` | Compresses `system`, `user` and tool descriptions; protects `cache_control` prefixes |
-| Gemini | `/v1beta/models/*:generateContent` | `x-goog-api-key`, `Authorization`, or `?key=` | Compresses `systemInstruction` & `contents`; protects `cachedContent` prefixes |
+| OpenAI Chat | `/v1/chat/completions` | `Authorization` or `api-key` | Compresses `system`, `user`, tool descriptions, and historical `tool` outputs (`<1ms` lossless); protects `prompt_cache_key` / `prompt_cache_retention` |
+| OpenAI Responses | `/v1/responses` | `Authorization` or `api-key` | Compresses `instructions`, `input`, tool descriptions, and historical `function_call_output` items |
+| Anthropic | `/v1/messages` | `x-api-key` or `Authorization` | Compresses `system`, `user`, tool descriptions, and historical `tool_result` blocks; protects `cache_control` prefixes |
+| Gemini | `/v1beta/models/*:generateContent` | `x-goog-api-key`, `Authorization`, or `?key=` | Compresses `systemInstruction`, `contents`, and historical `functionResponse` parts; protects `cachedContent` prefixes |
 | Other endpoints | `/v1/*`, `/v1beta/*` (e.g. `/v1/models`, `/v1/embeddings`) | Same as above | Zero-parse streaming passthrough |
 
 **Compilation uses the saved profile; final execution uses `model` from the request body.** The caller must provide the upstream key; the proxy never borrows the compiler key.
 
-The proxy replaces only eligible text fields while preserving roles, tool schemas, query strings and client headers; model responses (including long SSE streams) pass through directly without re-translation. Prompt cache prefix protection (`skip_cache_control` server default `true` for `cache_control`, OpenAI `prompt_cache_key`, and Gemini `cachedContent`), persistent validation caching (`valcache-v1`), and chunk-level incremental caching avoid redundant rewrites and cache invalidation. Real ROI accounting tracks compiler tokens consumed vs. consumer tokens saved (`net_saved_tokens`, `upstream_cached_tokens`, `break_even_reached`) on `GET /healthz`, `GET /api/logs`, `-proxy-status`, and the Web UI telemetry bar. Supports `X-Babel-Dry-Run: true`, `X-Babel-Bypass: 1`, `X-Babel-Compile-Budget`, `X-Babel-Skip-Cache-Control`, runtime cache clearing, and graceful shutdown (`POST /api/shutdown`). [Full setup and fallback rules (Chinese)](docs/usage/validation.md#4-代理使用).
+The proxy replaces only eligible text fields while preserving roles, tool schemas, query strings and client headers; model responses (including long SSE streams) pass through directly without re-translation. Tier-0.5 deterministic structural lossless compression (`<1ms`, 0 LLM cost: ANSI/JSON log cleanup, XML wrapper tightening, Markdown list/table compaction, unprotected schema default/metadata pruning) compacts historical tool outputs (`-compress-tool-results`, preserving the latest 2 turns) while protecting prompt cache prefixes (`skip_cache_control` server default `true` for `cache_control`, OpenAI `prompt_cache_key`, and Gemini `cachedContent`). Real ROI accounting tracks both tokens (`net_saved_tokens`, `upstream_cached_tokens`, `break_even_reached`) and optional USD cost-weighted estimates (`net_saved_usd`, `roi_multiple`) on `GET /healthz`, `GET /api/logs`, `-proxy-status`, and the Web UI telemetry bar (with client-side redacted JSON/CSV session export). Supports `X-Babel-Dry-Run: true`, `X-Babel-Bypass: 1`, `X-Babel-Compile-Budget`, `X-Babel-Skip-Cache-Control`, `X-Babel-Compress-Tool-Results`, runtime cache clearing, and graceful shutdown (`POST /api/shutdown`). [Full setup and fallback rules (Chinese)](docs/usage/validation.md#4-代理使用).
 
 ### Why It Saves Money (Break-Even Economics)
 
@@ -172,13 +178,14 @@ go run ./cmd/babel-eval --live pipeline \
   --output eval/results/live.jsonl
 go run ./cmd/babel-eval report eval/results/live.jsonl -output eval/results/live.html
 
-# Measure downstream answer parity (baseline vs. compiled system prompt) offline or live:
+# Measure downstream answer parity (baseline vs. compiled system prompt) offline or live (14 cases, concurrent):
 go run ./cmd/babel-eval parity
 go run ./cmd/babel-eval parity --live \
   --endpoint http://127.0.0.1:8080 --profile default \
   --consumer-endpoint https://api.openai.com --consumer-model gpt-4o-mini \
-  --consumer-key-env OPENAI_API_KEY --max-requests 15 \
+  --consumer-key-env OPENAI_API_KEY --concurrency 4 --limit 14 --max-requests 42 \
   --output eval/results/parity.jsonl
+go run ./cmd/babel-eval report eval/results/parity.jsonl -output eval/results/parity.html
 ```
 
 See [eval/README.md](eval/README.md) for all flags and reporting options.

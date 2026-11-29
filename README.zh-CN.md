@@ -77,8 +77,14 @@ go build -o bin/babel ./babel-go
 ./babel wrap -- claude
 ./babel wrap -profile deepseek -upstream-gemini https://generativelanguage.googleapis.com -- gemini
 
-# 通过 env:VAR 引用环境变量密钥（配置仅保存引用名，绝不落盘明文密钥）
-./babel -save-config -profile deepseek -api-key env:DEEPSEEK_API_KEY -base-url https://api.deepseek.com/chat/completions -model deepseek-flash
+# 原生 stdio JSON-RPC 2.0 MCP Server（向 Claude Desktop/Cursor 等暴露 babel_compile / babel_validate / babel_proxy_status）
+./babel mcp -profile deepseek -strategy auto
+
+# 生成/安装本机环回用户级后台代理服务（macOS launchd / Linux systemd --user / Windows 任务计划）
+./babel service print -serve 127.0.0.1:8080 -profile deepseek
+
+# 通过 env:VAR 引用环境变量密钥，并配置可选美元单价估算加权 ROI（绝不落盘明文密钥）
+./babel -save-config -profile deepseek -api-key env:DEEPSEEK_API_KEY -base-url https://api.deepseek.com/chat/completions -model deepseek-flash -compiler-input-price 0.14 -compiler-output-price 0.28 -consumer-input-price 3.0 -cache-read-discount 0.9
 
 # 递归批量编译（支持 -diff 输出统一对照到 stderr，以及 Shell 自动补全）
 ./babel -glob 'prompts/**/*.md' -out-dir dist/prompts -gate -json
@@ -109,15 +115,15 @@ Homebrew（macOS/Linux）与 Scoop（Windows）打包清单位于 [packaging/](p
 
 | 协议 | 入口 | 调用方携带的上游认证 | 行为 |
 | --- | --- | --- | --- |
-| OpenAI Chat | `/v1/chat/completions` | `Authorization` 或 `api-key` | 压缩 `system`/`user` 与工具描述；保护 `prompt_cache_key` / `prompt_cache_retention` |
-| OpenAI Responses | `/v1/responses` | `Authorization` 或 `api-key` | 压缩 `instructions`/`input` 与工具描述 |
-| Anthropic | `/v1/messages` | `x-api-key` 或 `Authorization` | 压缩 `system`/`user` 与工具描述；保护 `cache_control` 前缀 |
-| Gemini | `/v1beta/models/*:generateContent` | `x-goog-api-key`、`Authorization` 或 `?key=` | 压缩 `systemInstruction` 与 `contents`；保护 `cachedContent` 前缀 |
+| OpenAI Chat | `/v1/chat/completions` | `Authorization` 或 `api-key` | 压缩 `system`/`user`、工具描述及历史 `tool` 输出（<1ms 无损）；保护 `prompt_cache_key` / `prompt_cache_retention` |
+| OpenAI Responses | `/v1/responses` | `Authorization` 或 `api-key` | 压缩 `instructions`/`input`、工具描述及历史 `function_call_output` |
+| Anthropic | `/v1/messages` | `x-api-key` 或 `Authorization` | 压缩 `system`/`user`、工具描述及历史 `tool_result`；保护 `cache_control` 前缀 |
+| Gemini | `/v1beta/models/*:generateContent` | `x-goog-api-key`、`Authorization` 或 `?key=` | 压缩 `systemInstruction`、`contents` 及历史 `functionResponse`；保护 `cachedContent` 前缀 |
 | 其他端点 | `/v1/*`、`/v1beta/*`（如 `/v1/models`、`/v1/embeddings`） | 同上 | 零解析流式透传 |
 
 **编译使用已保存方案，最终执行使用请求体中的 `model`。** 上游 Key 必须由调用方提供，代理不会借用编译 Key。
 
-代理只替换对应文本字段，保留消息角色、工具结构、查询参数与业务请求头；模型响应（含长 SSE 流）直接透传，不额外回译。服务端默认开启上游 Prompt Cache 前缀保护（`skip_cache_control=true`，保护 `cache_control` / `prompt_cache_key` / `cachedContent`），并配套持久化校验缓存（`valcache-v1`）与分块级增量缓存。真实成本闭环通过 `GET /healthz`、`GET /api/logs`、`-proxy-status` 与 Web 看板输出 `compiler_total_tokens`、`net_saved_tokens`、`upstream_cached_tokens` 与 `break_even_reached`。同时支持 `X-Babel-Dry-Run: true`、`X-Babel-Bypass: 1`、`X-Babel-Compile-Budget`、`X-Babel-Skip-Cache-Control`、运行时清空缓存与 `POST /api/shutdown` 优雅退出。[完整接入与回退规则](docs/usage/validation.md#4-代理使用)。
+代理只替换对应文本字段，保留消息角色、工具结构、查询参数与业务请求头；模型响应（含长 SSE 流）直接透传，不额外回译。Tier-0.5 确定性结构无损压缩（<1ms、零 LLM 成本：ANSI/JSON 日志清理、XML 包装紧凑化、Markdown 列表/表格压缩与未加锁 Schema 默认元数据瘦身）支持对历史轮次工具输出瘦身（`-compress-tool-results`，保留最近 2 条并避开缓存前缀），同时默认开启上游 Prompt Cache 前缀保护（`skip_cache_control=true`）、持久化校验缓存（`valcache-v1`）与分块级增量缓存。真实成本闭环通过 `GET /healthz`、`GET /api/logs`、`-proxy-status` 与 Web 看板输出 `net_saved_tokens`、`upstream_cached_tokens` 与基于单价估算的 `net_saved_usd` / `roi_multiple`，并支持前端一键导出脱敏 JSON/CSV 会话账单。同时支持 `X-Babel-Dry-Run: true`、`X-Babel-Bypass: 1`、`X-Babel-Compile-Budget`、`X-Babel-Skip-Cache-Control`、`X-Babel-Compress-Tool-Results`、运行时清空缓存与 `POST /api/shutdown` 优雅退出。[完整接入与回退规则](docs/usage/validation.md#4-代理使用)。
 
 ### 为什么调用编译器反而能省钱？（成本与回本账）
 
@@ -172,13 +178,14 @@ go run ./cmd/babel-eval --live pipeline \
   --output eval/results/live.jsonl
 go run ./cmd/babel-eval report eval/results/live.jsonl -output eval/results/live.html
 
-# 评测下游大模型消费任务等价性（原 Prompt 与编译后 Prompt 的任务通过率与 Token 净节省）：
+# 评测下游大模型消费任务等价性（14 例并发评测 + 一键生成 CSP HTML Parity 报告）：
 go run ./cmd/babel-eval parity
 go run ./cmd/babel-eval parity --live \
   --endpoint http://127.0.0.1:8080 --profile default \
   --consumer-endpoint https://api.openai.com --consumer-model gpt-4o-mini \
-  --consumer-key-env OPENAI_API_KEY --max-requests 15 \
+  --consumer-key-env OPENAI_API_KEY --concurrency 4 --limit 14 --max-requests 42 \
   --output eval/results/parity.jsonl
+go run ./cmd/babel-eval report eval/results/parity.jsonl -output eval/results/parity.html
 ```
 
 更多参数与自建测试集规范见 [eval/README.md](eval/README.md)。

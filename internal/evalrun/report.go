@@ -263,6 +263,75 @@ func checkedReportSummary(summary Record, observations []Record, operation strin
 		checked["draft_label_confusion_matrix"], checked["draft_label_agreement"] = matrix, rate
 		checked["draft_label_agreement_denominator"] = decided
 		checked["excluded_from_agreement"] = Record{"error": counts["error"], "unknown": counts["unknown"], "missing_draft_label": missing}
+	} else if operation == "parity_live" {
+		counts := map[string]int64{}
+		var origPassed, compiledPassed int64
+		var origTokTotal, compTokTotal int64
+		var compileMS []float64
+		for _, row := range observations {
+			status := textValue(row["_display_result"])
+			counts[status]++
+			if b := object(row["baseline"]); b != nil && b["passed"] == true {
+				origPassed++
+			}
+			if c := object(row["compiled_run"]); c != nil && c["passed"] == true {
+				compiledPassed++
+			}
+			if st := object(row["stats"]); st != nil {
+				origT, ok1 := integer(st["original_tokens"])
+				compT, ok2 := integer(st["compiled_tokens"])
+				if ok1 && ok2 && origT > 0 && compT >= 0 {
+					origTokTotal += origT
+					compTokTotal += compT
+				}
+			}
+			if compStage := object(row["compile"]); compStage != nil && compStage["skip_reason"] == nil {
+				if sec, ok := reportNumber(compStage["elapsed_seconds"]); ok && sec >= 0 {
+					compileMS = append(compileMS, sec*1000.0)
+				}
+			}
+		}
+		preserved := counts["preserved_pass"]
+		improved := counts["improved_pass"]
+		regressed := counts["regressed"]
+		bothFailed := counts["both_failed"]
+		incomplete := counts["incomplete"] + counts["unknown"]
+		evaluatedPairs := preserved + improved + regressed + bothFailed
+		var origRate, compiledRate, parityRate, sameOrBetterRate, savingsPct any
+		if evaluatedPairs > 0 {
+			origRate = float64(origPassed) / float64(evaluatedPairs)
+			compiledRate = float64(compiledPassed) / float64(evaluatedPairs)
+			sameOrBetterRate = float64(preserved+improved) / float64(evaluatedPairs)
+		}
+		if origPassed > 0 {
+			parityRate = float64(preserved) / float64(origPassed)
+		}
+		if origTokTotal > 0 {
+			savingsPct = math.Round(float64(origTokTotal-compTokTotal)/float64(origTokTotal)*10000) / 100
+		}
+		return Record{
+			"requests":                    summary["requests"],
+			"skipped_by_budget":           summary["skipped_by_budget"],
+			"compile_errors":              summary["compile_errors"],
+			"consumer_errors":             summary["consumer_errors"],
+			"evaluated_pairs":             evaluatedPairs,
+			"orig_passed":                 origPassed,
+			"compiled_passed":             compiledPassed,
+			"preserved_pass":              preserved,
+			"improved_pass":               improved,
+			"regressed":                   regressed,
+			"both_failed":                 bothFailed,
+			"incomplete":                  incomplete,
+			"orig_pass_rate":              origRate,
+			"compiled_pass_rate":          compiledRate,
+			"parity_preserved_rate":       parityRate,
+			"same_or_better_rate":         sameOrBetterRate,
+			"original_tokens_total":       origTokTotal,
+			"compiled_tokens_total":       compTokTotal,
+			"effective_savings_tokens":    origTokTotal - compTokTotal,
+			"effective_token_savings_pct": savingsPct,
+			"compile_latency":             computeLatencyStats(compileMS),
+		}
 	}
 	return checked
 }
@@ -289,7 +358,7 @@ func loadReport(path string) (*reportRun, error) {
 			}
 			operation := textValue(record["operation"])
 			version, valid := integer(record["format_version"])
-			if !valid || !((operation == "compile" || operation == "validate") && version == 1 || operation == "pipeline" && version == 2) {
+			if !valid || !((operation == "compile" || operation == "validate" || operation == "parity_live") && version == 1 || operation == "pipeline" && version == 2) {
 				return nil, fmt.Errorf("unsupported run format: operation=%s, format_version=%s", reportPlain(record["operation"]), reportPlain(record["format_version"]))
 			}
 			run.manifest, run.operation = record, operation
@@ -307,6 +376,30 @@ func loadReport(path string) (*reportRun, error) {
 		case "observation":
 			if operation, exists := record["operation"]; exists && operation != run.operation {
 				return nil, fmt.Errorf("line %d: observation operation differs from manifest", number)
+			}
+			if run.operation == "parity_live" {
+				if !nonempty(record["case_id"]) {
+					return nil, fmt.Errorf("line %d: observation needs nonempty case_id", number)
+				}
+				record["_line"], record["_warnings"] = number, []string{}
+				parityStatus := textValue(record["parity_status"])
+				switch parityStatus {
+				case "preserved_pass", "improved_pass", "regressed", "both_failed", "incomplete":
+					record["_display_result"] = parityStatus
+					if parityStatus != "incomplete" && (object(record["baseline"]) == nil || object(record["compiled_run"]) == nil) {
+						reportWarn(record, "配对记录缺少 baseline 或 compiled_run 明细。")
+					}
+				default:
+					record["_display_result"] = "unknown"
+					reportWarn(record, "未知或缺失的 parity_status；保留原始值，按未知结果筛选。")
+				}
+				key := [2]string{textValue(record["case_id"]), ""}
+				if seen[key] {
+					reportWarn(record, "案例标识重复；报告保留全部记录。")
+				}
+				seen[key] = true
+				run.observations = append(run.observations, record)
+				continue
 			}
 			if !nonempty(record["case_id"]) || !nonempty(record["candidate_id"]) {
 				return nil, fmt.Errorf("line %d: observation needs nonempty case_id and candidate_id", number)
@@ -344,7 +437,7 @@ func loadReport(path string) (*reportRun, error) {
 		run.warnings = append(run.warnings, "缺少最终 summary：运行可能被中断。本页只展示已经写入的观察，不补算运行汇总。")
 	} else {
 		key := "requests"
-		if run.operation == "pipeline" {
+		if run.operation == "pipeline" || run.operation == "parity_live" {
 			key = "cases"
 		}
 		number, valid := integer(run.summary[key])
@@ -736,6 +829,9 @@ func renderReportSummary(summary Record, operation string, observationCount int)
 }
 
 func buildReportHTML(run *reportRun, inputName string) string {
+	if run.operation == "parity_live" {
+		return buildParityReportHTML(run, inputName)
+	}
 	manifest := run.manifest
 	annotation := manifest["annotation_status"]
 	annotationLabel := reportPlain(annotation)
@@ -869,7 +965,251 @@ const reportScript = `(() => {
     count.textContent = '显示 ' + visible + ' / ' + cards.length + ' 条观察';
     noMatches.hidden = visible !== 0 || cards.length === 0;
   }
-  search.addEventListener('input', applyFilters);
-  result.addEventListener('change', applyFilters);
-  applyFilters();
+	search.addEventListener('input', applyFilters);
+	result.addEventListener('change', applyFilters);
+	applyFilters();
 })();`
+
+var parityResultOrder = []string{"preserved_pass", "improved_pass", "regressed", "both_failed", "incomplete", "unknown"}
+
+var parityResultLabels = map[string]string{
+	"preserved_pass": "保持通过 (Preserved)",
+	"improved_pass":  "编译反超 (Improved)",
+	"regressed":      "编译退化 (Regressed)",
+	"both_failed":    "双侧均未达标 (Both Failed)",
+	"incomplete":     "未完成 (Incomplete)",
+	"unknown":        "状态未知 (Unknown)",
+}
+
+func parityBadgeClass(status string) string {
+	switch status {
+	case "preserved_pass", "improved_pass":
+		return "result-passed"
+	case "regressed", "both_failed":
+		return "result-failed"
+	case "unknown":
+		return "result-error"
+	default:
+		return ""
+	}
+}
+
+func formatParityRateField(summary Record, key string) string {
+	if summary == nil {
+		return "未建立"
+	}
+	rate, ok := reportNumber(summary[key])
+	if !ok || rate < 0 || rate > 1 {
+		return "未建立"
+	}
+	return fmt.Sprintf("%.1f%%", rate*100)
+}
+
+func renderParityAnswerColumn(title string, rawStage any) string {
+	var out strings.Builder
+	out.WriteString("<section><h3>" + reportEscape(title) + "</h3>")
+	stage := object(rawStage)
+	if stage == nil {
+		out.WriteString(`<p class="note">阶段记录缺失或未执行。</p></section>`)
+		return out.String()
+	}
+	if skip := textValue(stage["skip_reason"]); skip != "" {
+		out.WriteString(`<p class="note">未执行：` + reportEscape(skip) + "</p></section>")
+		return out.String()
+	}
+	passLabel := "未通过"
+	if stage["passed"] == true {
+		passLabel = "通过"
+	}
+	if errStr := textValue(stage["error"]); errStr != "" {
+		passLabel = "请求异常 (" + errStr + ")"
+	}
+	out.WriteString(reportFields([][2]any{
+		{"判定结果", passLabel},
+		{"HTTP", stage["http_status"]},
+		{"耗时", reportDuration(stage["elapsed_seconds"], false)},
+	}))
+	if fails := array(stage["failures"]); len(fails) > 0 {
+		out.WriteString("<ul>")
+		for _, f := range fails {
+			out.WriteString("<li>" + reportEscape(f) + "</li>")
+		}
+		out.WriteString("</ul>")
+	}
+	if ans, ok := stage["answer"].(string); ok {
+		out.WriteString(`<pre><code>` + reportEscape(ans) + "</code></pre>")
+	} else {
+		out.WriteString(`<p class="note">未记录模型回答正文。</p>`)
+	}
+	out.WriteString("</section>")
+	return out.String()
+}
+
+func buildParityReportHTML(run *reportRun, inputName string) string {
+	manifest := run.manifest
+	annotation := manifest["annotation_status"]
+	annotationLabel := reportPlain(annotation)
+	if annotation == "assistant_drafted_requires_human_review" {
+		annotationLabel = "助手草拟，待人工复核"
+	}
+	state := "缺少最终汇总 · 运行记录不完整"
+	if run.summary != nil {
+		state = "已记录最终汇总"
+		if len(run.warnings) > 0 {
+			state += " · 存在记录警示"
+		}
+	}
+	strategyLabel := textValue(manifest["strategy"])
+	if strategyLabel == "" {
+		strategyLabel = "默认"
+	}
+	encodingLabel := textValue(manifest["token_encoding"])
+	if encodingLabel == "" {
+		encodingLabel = "继承所选方案"
+	}
+	concurrencyVal := manifest["concurrency"]
+	if concurrencyVal == nil {
+		concurrencyVal = 1
+	}
+
+	var content strings.Builder
+	content.WriteString("<header><h1>Babel 下游行为等价性（Parity）离线评测报告</h1><p>" + reportEscape(inputName) + "</p>")
+	content.WriteString(`<p class="muted">本页比较下游消费模型在原始 system_prompt 与 Babel 编译后 system_prompt 下的实测输出，复核全部观察记录。所有内容均为脱敏静态 HTML，不含外部资源，也不展示服务 endpoint。</p>`)
+	content.WriteString(reportFields([][2]any{
+		{"运行记录状态", state},
+		{"操作", run.operation},
+		{"案例标注状态", annotationLabel},
+		{"开始时间（记录值）", manifest["started_at_utc"]},
+		{"编译方案", manifest["profile"]},
+		{"消费模型", manifest["consumer_model"]},
+		{"编译策略", strategyLabel},
+		{"目标编码", encodingLabel},
+		{"并发度", concurrencyVal},
+		{"数据集 SHA-256", manifest["dataset_sha256"]},
+	}))
+	content.WriteString(reportWarningList(run.warnings) + "</header>")
+
+	summary := run.checkedSummary
+	if summary == nil {
+		summary = run.summary
+	}
+	content.WriteString(`<section class="overview"><h2>Parity 核心指标汇总</h2>`)
+	if summary == nil {
+		content.WriteString(`<p class="note">运行被中断，缺少可汇总统计；下面仍列出已写入的观察记录。</p>`)
+	} else {
+		origTok, _ := integer(summary["original_tokens_total"])
+		compTok, _ := integer(summary["compiled_tokens_total"])
+		savedTok, _ := integer(summary["effective_savings_tokens"])
+		savingsDisplay := "未记录 Token 计数"
+		if origTok > 0 {
+			pctVal, _ := reportNumber(summary["effective_token_savings_pct"])
+			savingsDisplay = fmt.Sprintf("%+d tok (-%.2f%% | %d → %d tok)", savedTok, pctVal, origTok, compTok)
+		}
+		content.WriteString(reportFields([][2]any{
+			{"已评估配对数", summary["evaluated_pairs"]},
+			{"原文通过率 (Baseline)", formatParityRateField(summary, "orig_pass_rate")},
+			{"编译后通过率 (Compiled)", formatParityRateField(summary, "compiled_pass_rate")},
+			{"行为等价保持率 (Preserved)", formatParityRateField(summary, "parity_preserved_rate")},
+			{"持平或更优率 (Same/Better)", formatParityRateField(summary, "same_or_better_rate")},
+			{"有效节省 Token", savingsDisplay},
+			{"HTTP 请求数 / 预算跳过", fmt.Sprintf("%v / %v", summary["requests"], summary["skipped_by_budget"])},
+			{"编译异常 / 消费异常", fmt.Sprintf("%v / %v", summary["compile_errors"], summary["consumer_errors"])},
+		}))
+		if lat := object(summary["compile_latency"]); lat != nil {
+			samples, _ := integer(lat["samples"])
+			slaDisplay := "无样本"
+			if samples > 0 {
+				underSLA, _ := integer(lat["under_sla_count"])
+				if rate, ok := reportNumber(lat["under_sla_rate"]); ok {
+					pctStr := strings.TrimSuffix(fmt.Sprintf("%.1f", rate*100), ".0")
+					slaDisplay = fmt.Sprintf("%d / %d（%s%%）", underSLA, samples, pctStr)
+				}
+			}
+			content.WriteString(fmt.Sprintf(`<h3>编译阶段延迟统计（目标 ≤ %d ms）</h3>`, latencySLATargetMS))
+			content.WriteString(reportFields([][2]any{
+				{"样本数", samples},
+				{"P50 延迟", reportDuration(lat["p50_ms"], true)},
+				{"P95 延迟", reportDuration(lat["p95_ms"], true)},
+				{"最大延迟", reportDuration(lat["max_ms"], true)},
+				{fmt.Sprintf("≤ %d ms 达标", latencySLATargetMS), slaDisplay},
+			}))
+		}
+	}
+	if run.summary != nil {
+		original := Record{}
+		for key, value := range run.summary {
+			if key != "endpoint" && key != "consumer_endpoint" {
+				original[key] = value
+			}
+		}
+		content.WriteString(reportJSONDetails("原始运行器汇总（保留供核查）", original))
+	}
+	content.WriteString("</section>")
+
+	counts := map[string]int{}
+	for _, row := range run.observations {
+		status := textValue(row["_display_result"])
+		if _, exists := parityResultLabels[status]; !exists {
+			status = "unknown"
+		}
+		counts[status]++
+	}
+	content.WriteString(`<section class="overview"><h2>观察记录筛选</h2>`)
+	var countItems [][2]any
+	for _, key := range parityResultOrder {
+		if count := counts[key]; count > 0 {
+			countItems = append(countItems, [2]any{parityResultLabels[key], count})
+		}
+	}
+	content.WriteString(reportFields(countItems))
+	content.WriteString(`<div class="filters"><label>对比结论 <select id="result-filter"><option value="all">全部</option>`)
+	for _, key := range parityResultOrder {
+		content.WriteString(`<option value="` + key + `">` + reportEscape(parityResultLabels[key]) + "</option>")
+	}
+	content.WriteString(`</select></label><label>搜索 <input id="search" type="search" placeholder="案例 ID、类别、回答或失败项" autocomplete="off"></label>`)
+	fmt.Fprintf(&content, `<span id="visible-count" role="status">显示 %d / %d 条观察</span></div>`, len(run.observations), len(run.observations))
+	content.WriteString("<noscript><p>JavaScript 未启用，当前展示全部记录；筛选和搜索不可用。</p></noscript></section>")
+	if len(run.observations) == 0 {
+		content.WriteString(`<section class="overview" id="empty-results"><h2>没有观察记录</h2><p>本文件没有实际配对运行结果。</p></section>`)
+	}
+	content.WriteString(`<p id="no-matches" class="note" hidden>没有符合当前筛选条件的记录。</p>`)
+
+	for index, row := range run.observations {
+		status := textValue(row["_display_result"])
+		if _, exists := parityResultLabels[status]; !exists {
+			status = "unknown"
+		}
+		badgeCls := parityBadgeClass(status)
+		content.WriteString(fmt.Sprintf(`<article class="case" data-case="%d" data-result="%s">`, index+1, status))
+		content.WriteString(`<div class="case-head"><h2>` + reportEscape(row["case_id"]) + `</h2><span class="badge ` + badgeCls + `">` + reportEscape(parityResultLabels[status]) + "</span></div>")
+		warnings, _ := row["_warnings"].([]string)
+		content.WriteString(reportWarningList(warnings))
+		var meta [][2]any
+		meta = append(meta, [2]any{"类别", row["category"]}, [2]any{"语言", row["language"]}, [2]any{"JSONL 行号", row["_line"]})
+		if compStage := object(row["compile"]); compStage != nil {
+			meta = append(meta, [2]any{"编译策略", compStage["strategy"]}, [2]any{"编译耗时", reportDuration(compStage["elapsed_seconds"], false)})
+		}
+		if st := object(row["stats"]); st != nil && reportNonnegativeInt(st["original_tokens"]) && reportNonnegativeInt(st["compiled_tokens"]) {
+			meta = append(meta, [2]any{"Token 变化", fmt.Sprintf("%v → %v (%v)", st["original_tokens"], st["compiled_tokens"], reportPlain(st["compression_ratio"]))})
+		}
+		content.WriteString(reportFields(meta))
+		content.WriteString(`<div class="columns">`)
+		content.WriteString(renderParityAnswerColumn("基线回答 (Baseline)", row["baseline"]))
+		content.WriteString(renderParityAnswerColumn("编译后回答 (Compiled)", row["compiled_run"]))
+		content.WriteString("</div>")
+		if compStage := object(row["compile"]); compStage != nil {
+			content.WriteString(reportJSONDetails("编译阶段记录", compStage))
+		}
+		if st := object(row["stats"]); st != nil {
+			content.WriteString(reportJSONDetails("服务计量元数据", st))
+		}
+		content.WriteString("</article>")
+	}
+
+	content.WriteString("<footer>输入文件 SHA-256：<code>" + run.sha256 + "</code><br>所有内容来自输入记录；运行配置的 endpoint 未展示。报告无外部资源。</footer>")
+	scriptHash := sha256.Sum256([]byte(reportScript))
+	policy := "default-src 'none'; script-src 'sha256-" + base64.StdEncoding.EncodeToString(scriptHash[:]) + "'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'"
+	return "<!doctype html>\n" + `<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">` +
+		`<meta http-equiv="Content-Security-Policy" content="` + reportEscape(policy) + `"><title>Babel Parity 评测报告 · ` + reportEscape(inputName) +
+		"</title><style>" + reportCSS + "</style></head><body>" + content.String() + "<script>" + reportScript + "</script></body></html>\n"
+}

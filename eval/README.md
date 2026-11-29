@@ -191,13 +191,13 @@ PowerShell 可先用 `go build -o bin/babel.exe ./babel-go` 构建，再设置 `
 
 ## 7. 下游消费模型等价性评测（`babel-eval parity`）
 
-除了编译和语法审计通过率外，`babel-eval parity` 使用内置的 10 个代表性任务夹具 [eval/parity_cases.jsonl](parity_cases.jsonl)（涵盖中文售后 SOP、编码 Agent 规则、MCP 工具路由、中英混合 API 契约、RBAC 数值边界、P0 故障响应 SLA、只读 SQL 守卫、PII 脱敏、灰度发布门禁与风险枚举分类）比较消费模型在原始 `system_prompt` 与 Babel 编译后 `system_prompt` 下的真实输出等价率：
+除了编译和语法审计通过率外，`babel-eval parity` 使用内置的 14 个代表性任务夹具 [eval/parity_cases.jsonl](parity_cases.jsonl)（涵盖中文售后 SOP、编码 Agent 规则、MCP 工具路由、中英混合 API 契约、RBAC 数值边界、P0 故障响应 SLA、只读 SQL 守卫、PII 脱敏、灰度发布门禁、风险枚举分类、工具日志归因、多轮工单升级、并发锁围栏令牌与 MCP 安全治理）比较消费模型在原始 `system_prompt` 与 Babel 编译后 `system_prompt` 下的真实输出等价率：
 
 ```bash
 # 1) 离线检查内置 parity 夹具 schema 与分布（0 网络请求）
 go run ./cmd/babel-eval parity
 
-# 2) 在线端到端等价评测（消费者密钥仅通过环境变量名传入，绝不写入输出文件）
+# 2) 在线并发端到端等价评测（消费者密钥仅通过环境变量名传入，支持 --concurrency 1..8 与原子预算上限）
 go run ./cmd/babel-eval parity --live \
   --endpoint http://127.0.0.1:8080 \
   --profile default \
@@ -206,10 +206,14 @@ go run ./cmd/babel-eval parity --live \
   --consumer-key-env OPENAI_API_KEY \
   --strategy auto \
   --token-encoding o200k_base \
-  --limit 10 \
-  --max-requests 30 \
+  --concurrency 4 \
+  --limit 14 \
+  --max-requests 42 \
   --output eval-runs/parity.jsonl
+
+# 3) 生成单文件离线 CSP HTML Parity 报告（自动脱敏隐藏 endpoint）
+go run ./cmd/babel-eval report eval-runs/parity.jsonl --output eval-runs/parity.html
 ```
 
-结果汇总输出 `orig_pass_rate`、`compiled_pass_rate`、`parity_preserved_rate`、`same_or_better_rate`、`effective_savings_tokens` 及编译延迟 P50/P95。消费密钥仅存在于 `--consumer-key-env` 指定的进程环境变量中，不写入任何报告或日志。
+结果汇总输出 `orig_pass_rate`、`compiled_pass_rate`、`parity_preserved_rate`、`same_or_better_rate`、`effective_savings_tokens` 及编译延迟 P50/P95。`babel-eval report` 已支持直接渲染 `parity_live` JSONL，提供配对筛选与双栏并排答案对照。消费密钥仅存在于 `--consumer-key-env` 指定的进程环境变量中，不写入任何报告或日志。
 

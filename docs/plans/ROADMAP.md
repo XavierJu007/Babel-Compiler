@@ -151,3 +151,15 @@
 5. **终端高阶工作流、环境变量密钥引用与跨平台包管理（P1-4）**：新增 `babel wrap [--] <cmd>`（自动拉起/复用透明代理并注入多协议 `*_BASE_URL` 与状态感知 EXIT 透传）、`env:VAR_NAME` 引用避免磁盘明文密钥、`-glob` + `-out-dir` 递归批量编译、`-diff` stderr 统一对照、`-completion bash|zsh|powershell`，以及 Homebrew/Scoop 配方（[packaging/](../../packaging/)）。
 6. **前后端模块化拆分与优雅停机（P1-6）**：后端拆出 `guards_numeric.go` / `guards_modal.go` / `guards_literal.go` 与 `proxy_openai.go` / `proxy_anthropic.go` / `proxy_responses.go`；前端将原 `4774` 行单体 HTML 拆为 `babel-go/ui/` 下 HTML + CSS + 6 个原生 JS 模块并通过 [ui_assets.go](../../babel-go/ui_assets.go) `//go:embed ui/*` 白名单内嵌（零额外构建工具，保持单二进制与 `ui.test.cjs` 73/73、`ui-theme.test.cjs` 全绿）；新增受环回守卫保护的 `POST /api/shutdown` 与 Web 顶栏「停止服务」按钮。
 7. **下游消费任务等价性评测基准（P2-7）**：新增 `babel-eval parity`（离线 + `--live`）与 10 例多语言多领域基准集 [eval/parity_cases.jsonl](../../eval/parity_cases.jsonl)，实测验证压缩前后下游模型在真实任务指令上的输出等价率与净 Token 收益。
+
+## `v1.2.0` 下一阶段 7 项工程升级（`dev` 分支）
+
+在发布 `v1.1.0` 后继续按 P0–P2 完成 7 项深度演进，持续压低 Agent 长上下文成本并完善生态集成：
+
+1. **历史工具输出安全确定性压缩（P0-1）**：在 OpenAI Chat（`tool`）、OpenAI Responses（`function_call_output`）、Anthropic（`tool_result`）与 Gemini（`functionResponse`）四协议适配器统一加入 `-compress-tool-results` / `X-Babel-Compress-Tool-Results` / Web 策略开关，严格保留最近 2 条交互及 `cache_control` / `prompt_cache_key` / `cachedContent` 缓存前缀，耗时 `<1ms` 且零 LLM 调用。
+2. **美元成本加权 ROI 账本（P0-2）**：支持按方案配置 `compiler_input_usd_per_1m`、`compiler_output_usd_per_1m`、`consumer_input_usd_per_1m` 与 `cache_read_discount`（CLI `-save-config`、`/api/config`、`/healthz`、`-proxy-status` 与 Web UI 配置表单/遥测条），透明展示本地估算净节省美元与 ROI 倍数。
+3. **原生 stdio MCP Server（P1-3）**：新增 `babel mcp [-profile P] [-strategy auto|local|deep]`，基于换行 JSON-RPC 2.0 暴露 `babel_compile`、`babel_validate` 与强制环回守卫的 `babel_proxy_status`，且复用统一候选验证辅助与零密钥泄露边界。
+4. **Tier-0.5 结构化无损压缩与 Schema 瘦身（P1-4）**：扩展 `localCompressDeterministic`、`localCompressToolResult` 与 `compactJSONSchemaLossless`，在 `<2ms` 内无损清理 ANSI 转义与冗长 JSON 日志、收紧 XML 包装空白与过度缩进列表，并安全剪枝未受保护的冗余 JSON Schema 默认元数据（`default`、`examples`、`additionalProperties: false`、`title`、`$schema`）。
+5. **持续集成 CI 与自动校验和清单同步（P1-5）**：新增 `.github/workflows/ci.yml`（全量 Go 测试、3 二进制构建、`babel-eval` / `parity` 离线校验与 Node UI 测试）；在 [manifests.go](../../cmd/babel-release/manifests.go) 与 `.github/workflows/release.yml` 自动解析 `SHA256SUMS` 生成 Homebrew / Scoop 清单，并将真实 `v1.1.0` SHA-256 写入 [packaging/](../../packaging/)。
+6. **`babel-eval parity` v2 并发与 HTML 报告（P2-6）**：扩充 [eval/parity_cases.jsonl](../../eval/parity_cases.jsonl) 至 14 例（覆盖多轮工单升级、并发围栏令牌、工具日志归因与 MCP 安全治理），新增 `--concurrency` 与原子 CAS `--max-requests` 预算锁定，并扩展 `babel-eval report` 生成单文件离线 CSP HTML Parity 报告。
+7. **`proxy.go` 模块化拆分、`babel service` 与 Web UI 导出（P2-7）**：将 [proxy.go](../../babel-go/proxy.go) 拆出 [proxy_logs.go](../../babel-go/proxy_logs.go) 与 [proxy_tools.go](../../babel-go/proxy_tools.go)；新增 `babel service <print|install|uninstall>` 生成 macOS `launchd` / Linux `systemd --user` / Windows 任务计划脚本；Web 端补齐策略勾选、费率设置、USD ROI 芯片与客户端脱敏 JSON/CSV 会话导出。

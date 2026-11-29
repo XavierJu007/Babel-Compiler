@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -33,6 +35,7 @@ type parityOptions struct {
 	tokenEncoding    string
 	caseIDs          []string
 	limit            int
+	concurrency      int
 	maxRequests      int
 	timeout          time.Duration
 	output           string
@@ -374,7 +377,8 @@ func parityCLI(args []string, stdout, stderr io.Writer) int {
 	flags.StringVar(&o.strategy, "strategy", "", "optional compile strategy: auto, local or deep")
 	flags.StringVar(&o.tokenEncoding, "token-encoding", "", "estimate, cl100k_base or o200k_base")
 	flags.Var(&ids, "case-id", "include this case ID; repeatable")
-	flags.IntVar(&o.limit, "limit", 10, "maximum cases for --live, in file order")
+	flags.IntVar(&o.limit, "limit", 14, "maximum cases for --live, in file order")
+	flags.IntVar(&o.concurrency, "concurrency", 1, "concurrent case workers for --live parity (1..8)")
 	flags.IntVar(&o.maxRequests, "max-requests", 0, "explicit hard HTTP request budget for --live; no retries")
 	seconds := flags.Float64("timeout", 60, "timeout for each HTTP request, in seconds")
 	flags.StringVar(&o.output, "output", "", "new JSONL output file; required for --live")
@@ -394,6 +398,9 @@ func parityCLI(args []string, stdout, stderr io.Writer) int {
 	if o.limit <= 0 || *seconds <= 0 || math.IsNaN(*seconds) || math.IsInf(*seconds, 0) ||
 		*seconds >= float64(int64(^uint64(0)>>1))/float64(time.Second) {
 		return fail(fmt.Errorf("--limit and --timeout must be positive and finite"))
+	}
+	if o.concurrency < 1 || o.concurrency > 8 {
+		return fail(fmt.Errorf("--concurrency must be between 1 and 8"))
 	}
 	o.timeout = time.Duration(*seconds * float64(time.Second))
 	if o.tokenEncoding != "" && o.tokenEncoding != "estimate" && o.tokenEncoding != "cl100k_base" && o.tokenEncoding != "o200k_base" {
@@ -521,7 +528,25 @@ func parityCLI(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+type parityCaseOutcome struct {
+	rec              Record
+	compileElapsedMS float64
+	hasCompileSample bool
+	origTokens       int64
+	compiledTokens   int64
+	hasTokenCounts   bool
+	skippedBudget    int64
+	compileErrors    int64
+	consumerErrors   int64
+	origPassed       bool
+	compiledPassed   bool
+	parityStatus     string
+}
+
 func runLiveParity(o parityOptions, consumerChatURL, consumerKey string, cases []Record, datasetSHA string, writer io.Writer) (Record, error) {
+	if o.concurrency <= 0 {
+		o.concurrency = 1
+	}
 	ids := make([]string, 0, len(cases))
 	for _, c := range cases {
 		ids = append(ids, textValue(c["id"]))
@@ -540,6 +565,7 @@ func runLiveParity(o parityOptions, consumerChatURL, consumerKey string, cases [
 		"consumer_key_env":  o.consumerKeyEnv,
 		"strategy":          o.strategy,
 		"token_encoding":    o.tokenEncoding,
+		"concurrency":       o.concurrency,
 		"planned_requests":  3 * len(cases),
 		"max_requests":      o.maxRequests,
 		"selected_case_ids": ids,
@@ -548,15 +574,20 @@ func runLiveParity(o parityOptions, consumerChatURL, consumerKey string, cases [
 		return nil, err
 	}
 
-	var requests int64
-	budgetExhausted := func() bool { return requests >= int64(o.maxRequests) }
-	var compileMS []float64
-	var origTokTotal, compiledTokTotal int64
-	var compileErrors, consumerErrors, skippedBudget int64
-	var origPassedCount, compiledPassedCount int64
-	var preservedCount, improvedCount, regressedCount, bothFailedCount, incompleteCount int64
+	var requestsUsed atomic.Int64
+	reserveRequest := func() bool {
+		for {
+			cur := requestsUsed.Load()
+			if cur >= int64(o.maxRequests) {
+				return false
+			}
+			if requestsUsed.CompareAndSwap(cur, cur+1) {
+				return true
+			}
+		}
+	}
 
-	for _, c := range cases {
+	runOneCase := func(c Record) parityCaseOutcome {
 		checks := object(c["expected_checks"])
 		sysPrompt := textValue(c["system_prompt"])
 		userInput := textValue(c["user_input"])
@@ -569,20 +600,20 @@ func runLiveParity(o parityOptions, consumerChatURL, consumerKey string, cases [
 			"language":      c["language"],
 			"parity_status": "incomplete",
 		}
+		out := parityCaseOutcome{
+			rec:          rec,
+			parityStatus: "incomplete",
+		}
 
 		// Stage 1: compile system_prompt via Babel
 		var compiledText string
 		var compileOK bool
-		if budgetExhausted() {
-			skippedBudget += 3
+		if !reserveRequest() {
+			out.skippedBudget += 3
 			rec["compile"] = Record{"result": "not_run", "skip_reason": "budget_exhausted"}
 			rec["baseline"] = Record{"result": "not_run", "skip_reason": "budget_exhausted"}
 			rec["compiled_run"] = Record{"result": "not_run", "skip_reason": "budget_exhausted"}
-			incompleteCount++
-			if err := writeRecord(writer, rec); err != nil {
-				return nil, err
-			}
-			continue
+			return out
 		}
 		compilePayload := Record{
 			"text":        sysPrompt,
@@ -602,8 +633,8 @@ func runLiveParity(o parityOptions, consumerChatURL, consumerKey string, cases [
 		cStart := time.Now()
 		cStatus, cBody := requestJSON(o.endpoint+"/api/compile", compilePayload, o.timeout)
 		cElapsed := elapsed(cStart)
-		requests++
-		compileMS = append(compileMS, cElapsed*1000.0)
+		out.compileElapsedMS = cElapsed * 1000.0
+		out.hasCompileSample = true
 		compileOK = cStatus == http.StatusOK && nonempty(cBody["compiled"])
 		compileStage := Record{
 			"http_status":     httpStatus(cStatus),
@@ -621,38 +652,32 @@ func runLiveParity(o parityOptions, consumerChatURL, consumerKey string, cases [
 				origT, ok1 := integer(st["original_tokens"])
 				compT, ok2 := integer(st["compiled_tokens"])
 				if ok1 && ok2 && origT > 0 && compT >= 0 {
-					origTokTotal += origT
-					compiledTokTotal += compT
+					out.origTokens = origT
+					out.compiledTokens = compT
+					out.hasTokenCounts = true
 				}
 			}
 		} else {
-			compileErrors++
+			out.compileErrors++
 		}
 		rec["compile"] = compileStage
 
 		// Stage 2: baseline consumer call (original system_prompt)
 		var origDone, origPassed bool
-		if budgetExhausted() {
-			skippedBudget += 2
+		if !reserveRequest() {
+			out.skippedBudget += 2
 			rec["baseline"] = Record{"result": "not_run", "skip_reason": "budget_exhausted"}
 			rec["compiled_run"] = Record{"result": "not_run", "skip_reason": "budget_exhausted"}
-			incompleteCount++
-			if err := writeRecord(writer, rec); err != nil {
-				return nil, err
-			}
-			continue
+			return out
 		}
 		bStart := time.Now()
 		bStatus, bBody, bText := requestConsumerChat(consumerChatURL, o.consumerModel, consumerKey, sysPrompt, userInput, o.timeout)
 		bElapsed := elapsed(bStart)
-		requests++
 		if bStatus == http.StatusOK && bText != "" {
 			origDone = true
 			fails := EvaluateParityChecks(checks, bText)
 			origPassed = len(fails) == 0
-			if origPassed {
-				origPassedCount++
-			}
+			out.origPassed = origPassed
 			rec["baseline"] = Record{
 				"http_status":     bStatus,
 				"elapsed_seconds": bElapsed,
@@ -662,7 +687,7 @@ func runLiveParity(o parityOptions, consumerChatURL, consumerKey string, cases [
 				"answer":          bText,
 			}
 		} else {
-			consumerErrors++
+			out.consumerErrors++
 			rec["baseline"] = Record{
 				"http_status":     httpStatus(bStatus),
 				"elapsed_seconds": bElapsed,
@@ -675,21 +700,18 @@ func runLiveParity(o parityOptions, consumerChatURL, consumerKey string, cases [
 		var compDone, compPassed bool
 		if !compileOK {
 			rec["compiled_run"] = Record{"result": "not_run", "skip_reason": "compile_unavailable"}
-		} else if budgetExhausted() {
-			skippedBudget++
+		} else if !reserveRequest() {
+			out.skippedBudget++
 			rec["compiled_run"] = Record{"result": "not_run", "skip_reason": "budget_exhausted"}
 		} else {
 			kStart := time.Now()
 			kStatus, kBody, kText := requestConsumerChat(consumerChatURL, o.consumerModel, consumerKey, compiledText, userInput, o.timeout)
 			kElapsed := elapsed(kStart)
-			requests++
 			if kStatus == http.StatusOK && kText != "" {
 				compDone = true
 				fails := EvaluateParityChecks(checks, kText)
 				compPassed = len(fails) == 0
-				if compPassed {
-					compiledPassedCount++
-				}
+				out.compiledPassed = compPassed
 				rec["compiled_run"] = Record{
 					"http_status":     kStatus,
 					"elapsed_seconds": kElapsed,
@@ -699,7 +721,7 @@ func runLiveParity(o parityOptions, consumerChatURL, consumerKey string, cases [
 					"answer":          kText,
 				}
 			} else {
-				consumerErrors++
+				out.consumerErrors++
 				rec["compiled_run"] = Record{
 					"http_status":     httpStatus(kStatus),
 					"elapsed_seconds": kElapsed,
@@ -712,26 +734,88 @@ func runLiveParity(o parityOptions, consumerChatURL, consumerKey string, cases [
 		if origDone && compDone {
 			switch {
 			case origPassed && compPassed:
-				rec["parity_status"] = "preserved_pass"
-				preservedCount++
+				out.parityStatus = "preserved_pass"
 			case !origPassed && compPassed:
-				rec["parity_status"] = "improved_pass"
-				improvedCount++
+				out.parityStatus = "improved_pass"
 			case origPassed && !compPassed:
-				rec["parity_status"] = "regressed"
-				regressedCount++
+				out.parityStatus = "regressed"
 			default:
-				rec["parity_status"] = "both_failed"
-				bothFailedCount++
+				out.parityStatus = "both_failed"
 			}
-		} else {
+			rec["parity_status"] = out.parityStatus
+		}
+		return out
+	}
+
+	outcomes := make([]parityCaseOutcome, len(cases))
+	workers := o.concurrency
+	if workers > len(cases) {
+		workers = len(cases)
+	}
+	if workers <= 1 {
+		for i, c := range cases {
+			outcomes[i] = runOneCase(c)
+		}
+	} else {
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(cases) {
+						return
+					}
+					outcomes[idx] = runOneCase(cases[idx])
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	var compileMS []float64
+	var origTokTotal, compiledTokTotal int64
+	var compileErrors, consumerErrors, skippedBudget int64
+	var origPassedCount, compiledPassedCount int64
+	var preservedCount, improvedCount, regressedCount, bothFailedCount, incompleteCount int64
+
+	for _, out := range outcomes {
+		if out.hasCompileSample {
+			compileMS = append(compileMS, out.compileElapsedMS)
+		}
+		if out.hasTokenCounts {
+			origTokTotal += out.origTokens
+			compiledTokTotal += out.compiledTokens
+		}
+		skippedBudget += out.skippedBudget
+		compileErrors += out.compileErrors
+		consumerErrors += out.consumerErrors
+		if out.origPassed {
+			origPassedCount++
+		}
+		if out.compiledPassed {
+			compiledPassedCount++
+		}
+		switch out.parityStatus {
+		case "preserved_pass":
+			preservedCount++
+		case "improved_pass":
+			improvedCount++
+		case "regressed":
+			regressedCount++
+		case "both_failed":
+			bothFailedCount++
+		default:
 			incompleteCount++
 		}
-		if err := writeRecord(writer, rec); err != nil {
+		if err := writeRecord(writer, out.rec); err != nil {
 			return nil, err
 		}
 	}
 
+	requests := requestsUsed.Load()
 	evaluatedPairs := preservedCount + improvedCount + regressedCount + bothFailedCount
 	var origRate, compiledRate, parityRate, sameOrBetterRate, savingsPct any
 	if evaluatedPairs > 0 {

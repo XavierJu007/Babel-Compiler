@@ -281,6 +281,8 @@
             </label>
             <button id="quickstartToggleBtn" type="button" class="btn" onclick="toggleQuickstartPanel()">60 秒接入指南</button>
             <button id="proxyDryRunProbeBtn" type="button" class="btn" onclick="runProxyDryRunProbe()" title="向本机代理发送一条安全的 Dry-Run 探测请求验证链路">测试代理链路 (Dry-Run)</button>
+            <button id="exportSessionJsonBtn" type="button" class="btn" onclick="exportProxySession('json')" title="导出脱敏后的当前代理会话指标与日志为 JSON">导出 JSON</button>
+            <button id="exportSessionCsvBtn" type="button" class="btn" onclick="exportProxySession('csv')" title="导出脱敏后的当前代理会话日志为 CSV">导出 CSV</button>
             <button type="button" class="btn btn-cyan" onclick="loadLogs()">立即刷新</button>
             <button type="button" class="btn btn-danger" onclick="clearLogs()">清空记录</button>
         </div>
@@ -308,6 +310,9 @@
             </label>
             <label class="checkbox-label" title="冷启动与纯JSON先做<1ms本地无损压缩即时生效，同时后台预热深度编译">
                 <input id="policyLocalFastCheck" type="checkbox" checked onchange="updateProxyPolicyField({ local_fast_path: this.checked })"> 本地快路径(&lt;1ms)
+            </label>
+            <label class="checkbox-label" title="对历史轮次 tool / tool_result / functionResponse 进行 <1ms 确定性瘦身（保留最近 2 条及缓存前缀）">
+                <input id="policyCompressToolResultsCheck" type="checkbox" checked onchange="updateProxyPolicyField({ compress_tool_results: this.checked })"> 瘦身历史工具输出(&lt;1ms)
             </label>
             <label class="policy-inline-field" for="policyCompileBudgetSelect">
                 <span>编译预算</span>
@@ -597,6 +602,29 @@
             <span id="cfgValidationHint" class="domain-note"></span>
             <span class="domain-note">目标编码与编译模型独立；不能把 OpenAI 编码默认用于 Qwen 或 Claude。计数仅含文本本体，不代表整次请求账单。</span>
         </div>
+
+        <details class="compile-settings" style="margin-bottom: 12px;">
+            <summary>费率与美元 ROI 估算（可选 · 仅本机计算） <span>留空不计费</span></summary>
+            <div class="form-grid-2" style="margin-top: 8px;">
+                <div class="form-group">
+                    <label for="cfgCompilerInputPrice" class="form-label">编译器输入单价 (USD / 1M tok)</label>
+                    <input id="cfgCompilerInputPrice" type="number" min="0" step="0.001" class="form-input" placeholder="例如 0.14">
+                </div>
+                <div class="form-group">
+                    <label for="cfgCompilerOutputPrice" class="form-label">编译器输出单价 (USD / 1M tok)</label>
+                    <input id="cfgCompilerOutputPrice" type="number" min="0" step="0.001" class="form-input" placeholder="例如 0.28">
+                </div>
+                <div class="form-group">
+                    <label for="cfgConsumerInputPrice" class="form-label">消费模型输入单价 (USD / 1M tok)</label>
+                    <input id="cfgConsumerInputPrice" type="number" min="0" step="0.001" class="form-input" placeholder="例如 3.00">
+                </div>
+                <div class="form-group">
+                    <label for="cfgCacheReadDiscount" class="form-label">上游缓存读取折扣率 [0..1]</label>
+                    <input id="cfgCacheReadDiscount" type="number" min="0" max="1" step="0.05" class="form-input" placeholder="例如 0.9">
+                </div>
+            </div>
+            <span class="domain-note">用于代理遥测条估算成本与净节省美元（基于本地计数与方案单价，不代表服务商实际账单）。</span>
+        </details>
 
         <div class="form-group" style="border-top: 1px solid var(--border-subtle); padding-top: 12px;">
             <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">

@@ -1,0 +1,322 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+	"unicode/utf8"
+)
+
+const minToolResultCompressRunes = 80
+
+func appendProxyToolResultBlock(blocks *[]proxyTextBlock, text string, apply func(string), estOrig, estComp *int) {
+	if utf8.RuneCountInString(strings.TrimSpace(text)) < minToolResultCompressRunes {
+		t := estimateTokensBPE(text)
+		*estOrig += t
+		*estComp += t
+		return
+	}
+	*blocks = append(*blocks, proxyTextBlock{
+		role:      "tool_result",
+		text:      text,
+		apply:     apply,
+		localOnly: true,
+	})
+}
+
+// appendProxyTextBlock 只把够长的文本加入编译队列；短文本按原文计入统计。
+func appendProxyTextBlock(blocks *[]proxyTextBlock, role, text string, reqKeywords []string, apply func(string), estOrig, estComp *int) {
+	if utf8.RuneCountInString(strings.TrimSpace(text)) < snapshotProxyPolicy().MinRunes {
+		t := estimateTokensBPE(text)
+		*estOrig += t
+		*estComp += t
+		return
+	}
+	*blocks = append(*blocks, proxyTextBlock{
+		role:        role,
+		text:        text,
+		reqKeywords: reqKeywords,
+		apply:       apply,
+	})
+}
+
+const maxSchemaTraversalDepth = 16
+
+// Only description strings are eligible for compilation. Schema keywords,
+// property names, enum values and all other protocol data keep their values.
+func collectSchemaBlocks(toolLabel string, node map[string]any, blocks *[]proxyTextBlock, estOrig, estComp *int) {
+	collectSchemaBlocksDepth(toolLabel, node, 0, blocks, estOrig, estComp)
+}
+
+func collectSchemaBlocksDepth(toolLabel string, node map[string]any, depth int, blocks *[]proxyTextBlock, estOrig, estComp *int) {
+	if node == nil || depth > maxSchemaTraversalDepth {
+		return
+	}
+	if desc, ok := node["description"].(string); ok {
+		target := node
+		appendProxyTextBlock(blocks, toolLabel, desc, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+	}
+	if props, ok := node["properties"].(map[string]any); ok {
+		for propName, propVal := range props {
+			if propMap, ok := propVal.(map[string]any); ok {
+				collectSchemaBlocksDepth(toolLabel+"."+propName, propMap, depth+1, blocks, estOrig, estComp)
+			}
+		}
+	}
+	if items, ok := node["items"].(map[string]any); ok {
+		collectSchemaBlocksDepth(toolLabel+"[]", items, depth+1, blocks, estOrig, estComp)
+	}
+	if prefixItems, ok := node["prefixItems"].([]any); ok {
+		for i, item := range prefixItems {
+			if itemMap, ok := item.(map[string]any); ok {
+				collectSchemaBlocksDepth(fmt.Sprintf("%s[%d]", toolLabel, i), itemMap, depth+1, blocks, estOrig, estComp)
+			}
+		}
+	}
+	if addProps, ok := node["additionalProperties"].(map[string]any); ok {
+		collectSchemaBlocksDepth(toolLabel+".*", addProps, depth+1, blocks, estOrig, estComp)
+	}
+	for _, keyword := range []string{"anyOf", "oneOf", "allOf"} {
+		if variants, ok := node[keyword].([]any); ok {
+			for i, v := range variants {
+				if vMap, ok := v.(map[string]any); ok {
+					collectSchemaBlocksDepth(fmt.Sprintf("%s.%s[%d]", toolLabel, keyword, i), vMap, depth+1, blocks, estOrig, estComp)
+				}
+			}
+		}
+	}
+	for _, defsKey := range []string{"$defs", "definitions"} {
+		if defs, ok := node[defsKey].(map[string]any); ok {
+			for defName, defVal := range defs {
+				if defMap, ok := defVal.(map[string]any); ok {
+					collectSchemaBlocksDepth(toolLabel+"."+defsKey+"."+defName, defMap, depth+1, blocks, estOrig, estComp)
+				}
+			}
+		}
+	}
+}
+
+func hasCacheControl(m map[string]any) bool {
+	if m == nil {
+		return false
+	}
+	v, ok := m["cache_control"]
+	return ok && v != nil
+}
+
+func messageHasCacheControl(msgMap map[string]any) bool {
+	if hasCacheControl(msgMap) {
+		return true
+	}
+	if parts, ok := msgMap["content"].([]any); ok {
+		for _, part := range parts {
+			if partMap, ok := part.(map[string]any); ok && hasCacheControl(partMap) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func estimateSchemaDescriptionTokens(node map[string]any, depth int, estOrig, estComp *int) {
+	if node == nil || depth > maxSchemaTraversalDepth {
+		return
+	}
+	if desc, ok := node["description"].(string); ok {
+		t := estimateTokensBPE(desc)
+		*estOrig += t
+		*estComp += t
+	}
+	if props, ok := node["properties"].(map[string]any); ok {
+		for _, propVal := range props {
+			if propMap, ok := propVal.(map[string]any); ok {
+				estimateSchemaDescriptionTokens(propMap, depth+1, estOrig, estComp)
+			}
+		}
+	}
+	if items, ok := node["items"].(map[string]any); ok {
+		estimateSchemaDescriptionTokens(items, depth+1, estOrig, estComp)
+	}
+	if prefixItems, ok := node["prefixItems"].([]any); ok {
+		for _, item := range prefixItems {
+			if itemMap, ok := item.(map[string]any); ok {
+				estimateSchemaDescriptionTokens(itemMap, depth+1, estOrig, estComp)
+			}
+		}
+	}
+	if addProps, ok := node["additionalProperties"].(map[string]any); ok {
+		estimateSchemaDescriptionTokens(addProps, depth+1, estOrig, estComp)
+	}
+	for _, keyword := range []string{"anyOf", "oneOf", "allOf"} {
+		if variants, ok := node[keyword].([]any); ok {
+			for _, v := range variants {
+				if vMap, ok := v.(map[string]any); ok {
+					estimateSchemaDescriptionTokens(vMap, depth+1, estOrig, estComp)
+				}
+			}
+		}
+	}
+	for _, defsKey := range []string{"$defs", "definitions"} {
+		if defs, ok := node[defsKey].(map[string]any); ok {
+			for _, defVal := range defs {
+				if defMap, ok := defVal.(map[string]any); ok {
+					estimateSchemaDescriptionTokens(defMap, depth+1, estOrig, estComp)
+				}
+			}
+		}
+	}
+}
+
+func estimateToolsDescriptionsTokens(tools []any, estOrig, estComp *int) {
+	for _, item := range tools {
+		toolMap, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if fnMap, ok := toolMap["function"].(map[string]any); ok {
+			if desc, ok := fnMap["description"].(string); ok {
+				t := estimateTokensBPE(desc)
+				*estOrig += t
+				*estComp += t
+			}
+			if params, ok := fnMap["parameters"].(map[string]any); ok {
+				estimateSchemaDescriptionTokens(params, 0, estOrig, estComp)
+			}
+			continue
+		}
+		if desc, ok := toolMap["description"].(string); ok {
+			t := estimateTokensBPE(desc)
+			*estOrig += t
+			*estComp += t
+		}
+		if schema, ok := toolMap["input_schema"].(map[string]any); ok {
+			estimateSchemaDescriptionTokens(schema, 0, estOrig, estComp)
+		}
+		if params, ok := toolMap["parameters"].(map[string]any); ok {
+			estimateSchemaDescriptionTokens(params, 0, estOrig, estComp)
+		}
+	}
+}
+
+func collectToolsBlocksWithOptions(tools []any, skipCacheControl bool, blocks *[]proxyTextBlock, estOrig, estComp *int) bool {
+	lastCachedIdx := -1
+	if skipCacheControl {
+		// In Anthropic prompt caching, placing cache_control on tool[k] caches the
+		// entire tools[0..k] prefix; mutating any earlier tool busts that prefix.
+		for i, item := range tools {
+			if toolMap, ok := item.(map[string]any); ok && hasCacheControl(toolMap) {
+				lastCachedIdx = i
+			}
+		}
+	}
+	for i, item := range tools {
+		if i <= lastCachedIdx {
+			continue
+		}
+		toolMap, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if fnMap, ok := toolMap["function"].(map[string]any); ok {
+			fnName, _ := fnMap["name"].(string)
+			if fnName == "" {
+				fnName = "unknown"
+			}
+			label := "tool:" + fnName
+			if desc, ok := fnMap["description"].(string); ok {
+				target := fnMap
+				appendProxyTextBlock(blocks, label, desc, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+			}
+			if params, ok := fnMap["parameters"].(map[string]any); ok {
+				collectSchemaBlocks(label, params, blocks, estOrig, estComp)
+			}
+			continue
+		}
+
+		toolName, _ := toolMap["name"].(string)
+		if toolName == "" {
+			toolName = "unknown"
+		}
+		label := "tool:" + toolName
+		if desc, ok := toolMap["description"].(string); ok {
+			target := toolMap
+			appendProxyTextBlock(blocks, label, desc, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+		}
+		if schema, ok := toolMap["input_schema"].(map[string]any); ok {
+			collectSchemaBlocks(label, schema, blocks, estOrig, estComp)
+		}
+		// OpenAI Responses API uses flat function tools with top-level "parameters".
+		if params, ok := toolMap["parameters"].(map[string]any); ok {
+			collectSchemaBlocks(label, params, blocks, estOrig, estComp)
+		}
+	}
+	return lastCachedIdx >= 0
+}
+
+func collectToolsBlocks(tools []any, blocks *[]proxyTextBlock, estOrig, estComp *int) {
+	_ = collectToolsBlocksWithOptions(tools, false, blocks, estOrig, estComp)
+}
+
+func compactUnprotectedToolSchemas(protocol string, payload map[string]any, skipCacheControl bool) bool {
+	if payload == nil {
+		return false
+	}
+	if skipCacheControl {
+		if hasOpenAIPromptCacheKey(payload) {
+			return false
+		}
+		if protocol == "gemini" {
+			cc, _ := payload["cachedContent"].(string)
+			if cc == "" {
+				cc, _ = payload["cached_content"].(string)
+			}
+			if strings.TrimSpace(cc) != "" {
+				return false
+			}
+		}
+	}
+	tools, ok := payload["tools"].([]any)
+	if !ok || len(tools) == 0 {
+		return false
+	}
+	lastCachedIdx := -1
+	if skipCacheControl {
+		for i, item := range tools {
+			if toolMap, ok := item.(map[string]any); ok && hasCacheControl(toolMap) {
+				lastCachedIdx = i
+			}
+		}
+	}
+	pruned := false
+	for i, rawTool := range tools {
+		if i <= lastCachedIdx {
+			continue
+		}
+		toolMap, ok := rawTool.(map[string]any)
+		if !ok {
+			continue
+		}
+		if fnMap, ok := toolMap["function"].(map[string]any); ok {
+			if params, ok := fnMap["parameters"].(map[string]any); ok && compactJSONSchemaLossless(params) {
+				pruned = true
+			}
+		}
+		if schema, ok := toolMap["input_schema"].(map[string]any); ok && compactJSONSchemaLossless(schema) {
+			pruned = true
+		}
+		if params, ok := toolMap["parameters"].(map[string]any); ok && compactJSONSchemaLossless(params) {
+			pruned = true
+		}
+		for _, declKey := range []string{"functionDeclarations", "function_declarations"} {
+			if decls, ok := toolMap[declKey].([]any); ok {
+				for _, rawDecl := range decls {
+					if declMap, ok := rawDecl.(map[string]any); ok {
+						if params, ok := declMap["parameters"].(map[string]any); ok && compactJSONSchemaLossless(params) {
+							pruned = true
+						}
+					}
+				}
+			}
+		}
+	}
+	return pruned
+}

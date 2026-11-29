@@ -1959,3 +1959,120 @@ test('renderProxyMetrics displays real ROI chips, prefix protection count, and G
     assert.match(metricsText, /上游缓存命中 950 tok/);
     assert.match(get('logsContainer').textContent, /GEMINI/);
 });
+
+test('config modal loads, validates, and saves USD ROI pricing without persisting secrets', async () => {
+    const initial = configFixture({
+        compiler_input_usd_per_1m: 0.14,
+        compiler_output_usd_per_1m: 0.28,
+        consumer_input_usd_per_1m: 3.0,
+        cache_read_discount: 0.9
+    });
+    const refreshed = configFixture({
+        compiler_input_usd_per_1m: 0.15,
+        compiler_output_usd_per_1m: 0.60,
+        consumer_input_usd_per_1m: 15.0,
+        cache_read_discount: 0.75
+    });
+    const { context, get, requests, storage } = setup([
+        { data: initial },
+        { data: { status: 'ok' } },
+        { data: refreshed }
+    ]);
+    await context.loadInitConfig();
+    assert.equal(get('cfgCompilerInputPrice').value, '0.14');
+    assert.equal(get('cfgCompilerOutputPrice').value, '0.28');
+    assert.equal(get('cfgConsumerInputPrice').value, '3');
+    assert.equal(get('cfgCacheReadDiscount').value, '0.9');
+
+    get('cfgCompilerInputPrice').value = '0.15';
+    get('cfgCompilerOutputPrice').value = '0.60';
+    get('cfgConsumerInputPrice').value = '15';
+    get('cfgCacheReadDiscount').value = '0.75';
+    await context.saveProfileConfig();
+
+    const saveBody = JSON.parse(requests[1].options.body);
+    assert.equal(saveBody.compiler_input_usd_per_1m, 0.15);
+    assert.equal(saveBody.compiler_output_usd_per_1m, 0.6);
+    assert.equal(saveBody.consumer_input_usd_per_1m, 15);
+    assert.equal(saveBody.cache_read_discount, 0.75);
+    const backup = JSON.parse(storage.get('babel_dsl_backup_v2'));
+    assert.equal(backup.consumer_input_usd_per_1m, 15);
+    assert.equal(Object.hasOwn(backup, 'api_key'), false);
+});
+
+test('proxy policy renders and updates compress_tool_results toggle', async () => {
+    const { context, get, requests } = setup([
+        {
+            data: {
+                proxy_speed: { dry_run: false, async_warmup: true, local_fast_path: true, compress_tool_results: true, skip_cache_control: true, compile_budget: '5s' },
+                metrics: { requests_total: 1, adopted_total: 0 },
+                logs: []
+            }
+        },
+        {
+            data: {
+                proxy_speed: { dry_run: false, async_warmup: true, local_fast_path: true, compress_tool_results: false, skip_cache_control: true, compile_budget: '5s' }
+            }
+        }
+    ]);
+    await context.loadLogs();
+    assert.equal(get('policyCompressToolResultsCheck').checked, true);
+
+    await context.updateProxyPolicyField({ compress_tool_results: false });
+    assert.deepEqual(JSON.parse(requests[1].options.body), { action: 'update_policy', compress_tool_results: false });
+    assert.equal(get('policyCompressToolResultsCheck').checked, false);
+});
+
+test('renderProxyMetrics displays tool_result compaction count and USD ROI multiple', async () => {
+    const { context, get } = setup([{
+        data: {
+            proxy_speed: { dry_run: false, async_warmup: true, local_fast_path: true, compress_tool_results: true, skip_cache_control: true, compile_budget: '5s' },
+            metrics: { requests_total: 5, adopted_total: 3, tool_result_compacted_total: 4, adopted_saved_tokens_total: 2000, adopted_orig_tokens_total: 4000 },
+            roi: {
+                compiler_calls: 2, compiler_total_tokens: 300, adopted_saved_tokens: 2000, net_saved_tokens: 1700,
+                break_even_reached: true, pricing_configured: true, compiler_cost_usd: 0.002,
+                net_saved_usd: 0.0425, roi_multiple: 22.25, pricing_disclaimer: 'estimate only'
+            },
+            logs: []
+        }
+    }]);
+    await context.loadLogs();
+    const text = get('proxyMetricsBar').textContent;
+    assert.match(text, /工具输出瘦身 4/);
+    assert.match(text, /估算净省 \+\$0\.0425 \(22\.25x\)/);
+    assert.match(text, /工具输出瘦身\(<1ms\)/);
+});
+
+test('buildProxySessionExport outputs redacted JSON and properly escaped RFC-4180 CSV', async () => {
+    const rawSecret = 'sk-proj-secretExportToken123456';
+    const { context } = setup([{
+        data: {
+            proxy_speed: { dry_run: false, compress_tool_results: true },
+            metrics: { requests_total: 1, tool_result_compacted_total: 1 },
+            roi: { net_saved_usd: 0.0123, pricing_configured: true },
+            logs: [{
+                id: 'exp-1', timestamp: '14:00:00', protocol: 'openai', role: 'tool_result',
+                decision: 'local_fast', elapsed_ms: 0, strategy: 'local_tool_result',
+                cache_hit: false, redacted: false, ratio: '500->100',
+                validation_method: 'local_fast', reason: 'compacted',
+                original: `auth=Bearer ${rawSecret}\nline "two", ok`,
+                compiled: 'line "two", ok'
+            }]
+        }
+    }]);
+    await context.loadLogs();
+
+    const jsonOut = context.buildProxySessionExport('json');
+    assert.match(jsonOut.filename, /^babel-proxy-session-.*\.json$/);
+    assert.equal(jsonOut.content.includes(rawSecret), false);
+    const parsed = JSON.parse(jsonOut.content);
+    assert.equal(parsed.logs.length, 1);
+    assert.equal(parsed.roi.net_saved_usd, 0.0123);
+    assert.match(parsed.logs[0].original, /\*\*\*\[REDACTED\]/);
+
+    const csvOut = context.buildProxySessionExport('csv');
+    assert.match(csvOut.filename, /^babel-proxy-session-.*\.csv$/);
+    assert.equal(csvOut.content.includes(rawSecret), false);
+    assert.match(csvOut.content, /^id,timestamp,protocol,role,decision/);
+    assert.match(csvOut.content, /"auth=Bearer (?:sk-)?\*\*\*\[REDACTED\]\nline ""two"", ok"/);
+});

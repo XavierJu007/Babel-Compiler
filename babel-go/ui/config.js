@@ -140,6 +140,14 @@
         setSelectValue('cfgReasoningEffort', p.reasoning_effort || '');
         const disableThinkingEl = document.getElementById('cfgDisableThinking');
         if (disableThinkingEl) disableThinkingEl.checked = Boolean(p.disable_thinking);
+        const setNumVal = (id, val) => {
+            const el = document.getElementById(id);
+            if (el) el.value = (typeof val === 'number' && Number.isFinite(val) && val > 0) ? String(val) : '';
+        };
+        setNumVal('cfgCompilerInputPrice', p.compiler_input_usd_per_1m);
+        setNumVal('cfgCompilerOutputPrice', p.compiler_output_usd_per_1m);
+        setNumVal('cfgConsumerInputPrice', p.consumer_input_usd_per_1m);
+        setNumVal('cfgCacheReadDiscount', p.cache_read_discount);
         updateConfigValidationHint();
         document.getElementById('cfgApiKey').value = '';
         document.getElementById('cfgApiKey').placeholder = p.has_api_key
@@ -249,6 +257,20 @@
         const auditProfile = document.getElementById('cfgAuditProfile').value;
         const disableThinking = Boolean(document.getElementById('cfgDisableThinking').checked);
         const reasoningEffort = document.getElementById('cfgReasoningEffort').value;
+        const parsePriceVal = id => {
+            const raw = document.getElementById(id)?.value?.trim() || '';
+            if (!raw) return 0;
+            const num = Number(raw);
+            return Number.isFinite(num) && num >= 0 ? num : NaN;
+        };
+        const compilerInputPrice = parsePriceVal('cfgCompilerInputPrice');
+        const compilerOutputPrice = parsePriceVal('cfgCompilerOutputPrice');
+        const consumerInputPrice = parsePriceVal('cfgConsumerInputPrice');
+        const cacheReadDiscount = parsePriceVal('cfgCacheReadDiscount');
+        if ([compilerInputPrice, compilerOutputPrice, consumerInputPrice, cacheReadDiscount].some(Number.isNaN) || cacheReadDiscount > 1) {
+            alert('费率需为非负数字，缓存读取折扣率需在 0 至 1 之间');
+            return;
+        }
 
         try {
             await fetchJSON('/api/config', {
@@ -269,7 +291,11 @@
                     reader_profile: readerProfile,
                     audit_profile: auditProfile,
                     disable_thinking: disableThinking,
-                    reasoning_effort: reasoningEffort
+                    reasoning_effort: reasoningEffort,
+                    compiler_input_usd_per_1m: compilerInputPrice,
+                    compiler_output_usd_per_1m: compilerOutputPrice,
+                    consumer_input_usd_per_1m: consumerInputPrice,
+                    cache_read_discount: cacheReadDiscount
                 })
             });
             invalidateCompileContext(true);
@@ -287,7 +313,11 @@
                 reader_profile: readerProfile,
                 audit_profile: auditProfile,
                 disable_thinking: disableThinking,
-                reasoning_effort: reasoningEffort
+                reasoning_effort: reasoningEffort,
+                compiler_input_usd_per_1m: compilerInputPrice,
+                compiler_output_usd_per_1m: compilerOutputPrice,
+                consumer_input_usd_per_1m: consumerInputPrice,
+                cache_read_discount: cacheReadDiscount
             }));
 
             await loadInitConfig();

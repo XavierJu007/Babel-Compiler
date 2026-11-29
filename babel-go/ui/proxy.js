@@ -241,6 +241,7 @@
         setCheck('policyCompressDevCheck', speed.compress_developer);
         setCheck('policyAsyncWarmupCheck', speed.async_warmup);
         setCheck('policyLocalFastCheck', speed.local_fast_path);
+        setCheck('policyCompressToolResultsCheck', speed.compress_tool_results);
 
         const budgetSelect = document.getElementById('policyCompileBudgetSelect');
         if (budgetSelect && speed.compile_budget) {
@@ -383,6 +384,7 @@
                 );
             }
             if ((metrics.local_fast_total || 0) > 0) addChip(`本地无损 ${metrics.local_fast_total}`);
+            if ((metrics.tool_result_compacted_total || 0) > 0) addChip(`工具输出瘦身 ${metrics.tool_result_compacted_total}`, 'tag tag-roi');
             const totalCache = (metrics.cache_hit_total || 0) + (metrics.cache_miss_total || 0);
             if (totalCache > 0) {
                 const hitPct = Math.round(((metrics.cache_hit_total || 0) / totalCache) * 100);
@@ -396,7 +398,7 @@
             if (metrics.budget_timeout_total) addChip(`预算回退 ${metrics.budget_timeout_total}`);
             if (metrics.upstream_error_total) addChip(`上游异常 ${metrics.upstream_error_total}`);
         }
-        if (roi && ((roi.compiler_calls || 0) > 0 || (roi.adopted_saved_tokens || 0) > 0 || (roi.upstream_cached_tokens || 0) > 0)) {
+        if (roi && ((roi.compiler_calls || 0) > 0 || (roi.adopted_saved_tokens || 0) > 0 || (roi.upstream_cached_tokens || 0) > 0 || roi.pricing_configured)) {
             addChip(`编译消耗 ${roi.compiler_total_tokens || 0} tok (${roi.compiler_calls || 0} 次)`);
             const netSaved = roi.net_saved_tokens || 0;
             addChip(
@@ -404,15 +406,109 @@
                 netSaved >= 0 ? 'tag tag-roi' : 'tag tag-dryrun'
             );
             if ((roi.upstream_cached_tokens || 0) > 0) addChip(`上游缓存命中 ${roi.upstream_cached_tokens} tok`, 'tag tag-roi');
+            if (roi.pricing_configured) {
+                const netUSD = Number(roi.net_saved_usd || 0);
+                const sign = netUSD >= 0 ? '+' : '-';
+                const absUSD = Math.abs(netUSD).toFixed(4);
+                let multText = '';
+                if (typeof roi.roi_multiple === 'number' && Number.isFinite(roi.roi_multiple)) {
+                    multText = ` (${roi.roi_multiple.toFixed(2)}x)`;
+                } else if (netUSD > 0) {
+                    multText = ' (free)';
+                }
+                const chip = document.createElement('span');
+                chip.className = netUSD >= 0 ? 'tag tag-roi' : 'tag tag-dryrun';
+                chip.textContent = `估算净省 ${sign}$${absUSD}${multText}`;
+                if (roi.pricing_disclaimer) chip.title = roi.pricing_disclaimer;
+                bar.appendChild(chip);
+            }
         }
         if (speed) {
             if (speed.dry_run) addChip('Dry-Run 开', 'tag tag-dryrun');
             addChip(`编译预算 ${speed.compile_budget || 'off'}`);
             addChip(`异步预热 ${speed.async_warmup ? '开(user≥' + (speed.warmup_user_min_hits ?? 1) + ')' : '关'}`);
             if (speed.local_fast_path) addChip('本地快路径(<1ms)');
+            if (speed.compress_tool_results) addChip('工具输出瘦身(<1ms)');
             if (speed.skip_cache_control) addChip('保护 cache_control');
         }
         bar.classList.remove('hidden');
+    }
+
+    function escapeCSVCell(val) {
+        const str = String(val ?? '');
+        if (/[",\r\n]/.test(str)) return `"${str.replace(/"/g, '""')}"`;
+        return str;
+    }
+
+    function buildProxySessionExport(format) {
+        const safeLogs = (latestProxyLogs || []).map(item => ({
+            id: item.id || '',
+            timestamp: item.timestamp || '',
+            protocol: item.protocol || '',
+            dialect: item.dialect || '',
+            role: redactDiagnosticText(item.role || ''),
+            decision: item.decision || '',
+            elapsed_ms: Number.isFinite(item.elapsed_ms) ? item.elapsed_ms : null,
+            strategy: item.strategy || '',
+            cache_hit: Boolean(item.cache_hit),
+            redacted: Boolean(item.redacted),
+            ratio: item.ratio || '',
+            validation_method: item.validation_method || '',
+            reason: redactDiagnosticText(item.reason || ''),
+            original: redactDiagnosticText(item.original || ''),
+            compiled: redactDiagnosticText(item.compiled || '')
+        }));
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        if (format === 'csv') {
+            const cols = ['id', 'timestamp', 'protocol', 'role', 'decision', 'elapsed_ms', 'strategy', 'cache_hit', 'redacted', 'ratio', 'validation_method', 'reason', 'original', 'compiled'];
+            const rows = [cols.join(',')];
+            for (const item of safeLogs) {
+                rows.push(cols.map(c => escapeCSVCell(item[c])).join(','));
+            }
+            return {
+                filename: `babel-proxy-session-${stamp}.csv`,
+                mimeType: 'text/csv;charset=utf-8',
+                count: safeLogs.length,
+                content: rows.join('\n')
+            };
+        }
+        return {
+            filename: `babel-proxy-session-${stamp}.json`,
+            mimeType: 'application/json;charset=utf-8',
+            count: safeLogs.length,
+            content: JSON.stringify({
+                exported_at: new Date().toISOString(),
+                policy: latestProxySpeed || {},
+                metrics: latestProxyMetrics || {},
+                roi: latestProxyROI || {},
+                logs: safeLogs
+            }, null, 2)
+        };
+    }
+
+    function exportProxySession(format) {
+        const hint = document.getElementById('policySaveHint');
+        const payload = buildProxySessionExport(format === 'csv' ? 'csv' : 'json');
+        try {
+            const blob = new Blob([payload.content], { type: payload.mimeType });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = payload.filename;
+            document.body?.appendChild?.(a);
+            a.click?.();
+            a.remove?.();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            if (hint) {
+                hint.style.color = 'var(--emerald-light)';
+                hint.textContent = `已导出 ${payload.count} 条脱敏代理记录 (${payload.filename})`;
+            }
+        } catch (e) {
+            if (hint) {
+                hint.style.color = 'var(--rose)';
+                hint.textContent = `导出会话失败：${e.message || '浏览器不支持'}`;
+            }
+        }
     }
 
     function renderFilteredProxyLogs() {

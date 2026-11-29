@@ -376,7 +376,7 @@ func TestCLICompletionIncludesMCPAndROIFlags(t *testing.T) {
 		if err != nil {
 			t.Fatalf("renderCLICompletion(%s): %v", shell, err)
 		}
-		for _, want := range []string{"mcp", "-compress-tool-results", "-compiler-input-price", "-cache-read-discount"} {
+		for _, want := range []string{"mcp", "service", "-compress-tool-results", "-compiler-input-price", "-cache-read-discount"} {
 			if !strings.Contains(script, want) {
 				t.Fatalf("%s completion missing %q", shell, want)
 			}
