@@ -2154,8 +2154,10 @@ test('runPromptAnalysis renders safe insight chips, applies suggested domains, a
                 original_tokens: 180,
                 measurement_encoding: 'o200k_base',
                 language: 'en',
-                protected_tokens: 36,
-                protected_ratio: 0.2,
+                protected_tokens: 72,
+                json_tokens: 54,
+                protected_ratio: 0.4,
+                json_ratio: 0.3,
                 local_fast_changed: true,
                 local_fast_saved_tokens: 12,
                 local_fast_saved_pct: 6.7,
@@ -2179,6 +2181,7 @@ test('runPromptAnalysis renders safe insight chips, applies suggested domains, a
     assert.equal(insightBar.classList.contains('hidden'), false);
     assert.equal(insightBar._text, '');
     assert.match(insightBar.textContent, /180 tok \[o200k_base\]/);
+    assert.match(insightBar.textContent, /含 JSON 54 tok \(30%\)/);
     assert.match(insightBar.textContent, /本地无损可省 12 tok/);
     assert.match(insightBar.textContent, /<script>alert\(1\)<\/script>/);
 

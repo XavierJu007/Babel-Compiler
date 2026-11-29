@@ -399,6 +399,39 @@ func collapseUnmaskedInlineSpaces(line string, lineMask []bool) string {
 	return b.String()
 }
 
+// compactInlineJSONSpans minifies valid JSON objects/arrays embedded inline or on their own lines
+// outside YAML frontmatter, quotes, and Markdown code fences, preserving exact key order and numbers.
+func compactInlineJSONSpans(text string) string {
+	if !strings.Contains(text, "{") && !strings.Contains(text, "[") {
+		return text
+	}
+	codeMask, fmEnd := findCodeAndFrontmatterMasks(text)
+	skipMask := buildLocalProtectionMask(text)
+	spans := findValidJSONSpansOutsideFences(text, skipMask, codeMask, fmEnd)
+	if len(spans) == 0 {
+		return text
+	}
+	var out strings.Builder
+	out.Grow(len(text))
+	last := 0
+	changed := false
+	for _, span := range spans {
+		cand := text[span[0]:span[1]]
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, []byte(cand)); err == nil && compact.Len() < len(cand) {
+			out.WriteString(text[last:span[0]])
+			out.Write(compact.Bytes())
+			last = span[1]
+			changed = true
+		}
+	}
+	if !changed {
+		return text
+	}
+	out.WriteString(text[last:])
+	return out.String()
+}
+
 // localCompressDeterministic 在毫秒内执行零 LLM、严格保真（避开代码围栏/引文/URL/字面量/数字/否定）
 // 的本地确定性压缩；仅当本地不变量全部通过且目标 Token 严格减少时才会采用。
 func localCompressDeterministic(original, encoding string, requiredKeywords []string) (compressed string, origTok, compTok int, changed bool) {
@@ -430,6 +463,7 @@ func localCompressDeterministic(original, encoding string, requiredKeywords []st
 
 	// 2) Prose / Markdown lossless pass with full literal mask protection.
 	work := stripUnmaskedHTMLComments(original)
+	work = compactInlineJSONSpans(work)
 	mask := buildLocalProtectionMask(work)
 	type rawLine struct {
 		start int
@@ -956,6 +990,21 @@ func tryFastCompileStrategy(req CompileReq, p Profile, dialect Dialect) (Compile
 		resp, buildErr := buildLocalFastCompileResp(
 			req.Text, req.Text, dialect.Name, p.TokenEncoding,
 			"passthrough", fmt.Sprintf("短文本低于 LLM 压缩收益阈值（<%d 字或 <%d token），原样直通（<1ms）", autoMinLLMRunes, autoMinLLMTokens), false,
+		)
+		return resp, true, buildErr
+	}
+	if comp := measureLiteralComposition(req.Text, p.TokenEncoding); isLiteralDominatedForAuto(comp) {
+		c, _, _, changed := localCompressDeterministic(req.Text, p.TokenEncoding, req.RequiredKeywords)
+		if changed {
+			resp, buildErr := buildLocalFastCompileResp(
+				req.Text, c, dialect.Name, p.TokenEncoding,
+				"local_fast", "字面量/JSON 占比较高，采用本地无损压缩（<1ms），跳过低收益 LLM 往返", false,
+			)
+			return resp, true, buildErr
+		}
+		resp, buildErr := buildLocalFastCompileResp(
+			req.Text, req.Text, dialect.Name, p.TokenEncoding,
+			"passthrough", fmt.Sprintf("受保护字面量/JSON 占比偏高 (%.1f%%，含 JSON %.1f%%，可改写散文仅 %d tok)，自动直通避免低收益 LLM 往返（可用 deep 强制编译）", comp.ProtectedRatio*100, comp.JSONRatio*100, comp.ProseTokens), false,
 		)
 		return resp, true, buildErr
 	}

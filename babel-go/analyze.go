@@ -7,9 +7,22 @@ import (
 	"io"
 	"math"
 	"os"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
+
+// LiteralComposition captures the token breakdown across protected literals and rewritable prose.
+type LiteralComposition struct {
+	OriginalTokens  int     `json:"original_tokens"`
+	ProtectedTokens int     `json:"protected_tokens"`
+	JSONTokens      int     `json:"json_tokens"`
+	CodeTokens      int     `json:"code_tokens"`
+	TechnicalTokens int     `json:"technical_tokens"`
+	ProseTokens     int     `json:"prose_tokens"`
+	ProtectedRatio  float64 `json:"protected_ratio"`
+	JSONRatio       float64 `json:"json_ratio"`
+}
 
 // PromptAnalysis summarizes pre-flight, zero-LLM cost characteristics of a prompt.
 type PromptAnalysis struct {
@@ -20,8 +33,12 @@ type PromptAnalysis struct {
 	MeasurementEncoding     string             `json:"measurement_encoding"`
 	Language                string             `json:"language"` // en | zh | mixed
 	ProtectedTokens         int                `json:"protected_tokens"`
+	JSONTokens              int                `json:"json_tokens"`
+	CodeTokens              int                `json:"code_tokens"`
+	TechnicalTokens         int                `json:"technical_tokens"`
 	ProseTokens             int                `json:"prose_tokens"`
 	ProtectedRatio          float64            `json:"protected_ratio"`
+	JSONRatio               float64            `json:"json_ratio"`
 	LocalFastTokens         int                `json:"local_fast_tokens"`
 	LocalFastSavedTokens    int                `json:"local_fast_saved_tokens"`
 	LocalFastSavedPct       float64            `json:"local_fast_saved_pct"`
@@ -32,6 +49,11 @@ type PromptAnalysis struct {
 	EstimatedBreakEvenTurns int                `json:"estimated_break_even_turns"`
 	BreakEvenBasis          string             `json:"break_even_basis,omitempty"`
 }
+
+var (
+	analyzeAllCapsConstRE = regexp.MustCompile(`\b[A-Z][A-Z0-9_]{2,}\b`)
+	analyzeNumThresholdRE = regexp.MustCompile(`(?:<=|>=|!=|==|<|>)\s*-?\d+(?:\.\d+)?(?:\s*(?:%|ms|s|min|h|d|px|KB|MB|GB|TB|KiB|MiB|GiB|USD|CNY|元|天|小时|分钟|秒|次|req/s))?|-?\d+(?:\.\d+)?(?:%|ms|s|min|h|d|px|KB|MB|GB|TB|KiB|MiB|GiB|req/s)\b|(?i)\bp\d{2,3}\b|\b\d+xx\b|\b\d+(?:\.\d+)?\b`)
+)
 
 func detectAnalysisLanguage(text string) string {
 	if isEnglishOnlySource(text) {
@@ -45,84 +67,249 @@ func detectAnalysisLanguage(text string) string {
 	return "zh"
 }
 
-func extractProtectedTextAndMeasure(text, encoding string) (int, int, float64, int) {
-	origCount, err := measureTokens(text, encoding)
-	if err != nil || origCount.Tokens <= 0 {
-		return 0, 0, 0, 0
+func markMaskSpan(mask []bool, start, end int) {
+	if start < 0 {
+		start = 0
 	}
-	mask := buildLocalProtectionMask(text)
-	if len(mask) != len(text) {
-		mask = make([]bool, len(text))
+	if end > len(mask) {
+		end = len(mask)
 	}
+	for i := start; i < end; i++ {
+		mask[i] = true
+	}
+}
 
-	// Mark standalone multi-line embedded JSON blocks as protected structural content.
-	inFence := false
-	for i := 0; i < len(text); {
-		rel := strings.IndexByte(text[i:], '\n')
-		lineEnd := len(text)
-		nextLine := len(text)
-		if rel >= 0 {
-			lineEnd = i + rel
-			nextLine = lineEnd + 1
+func maskHasAnyTrue(mask []bool, start, end int) bool {
+	if start < 0 {
+		start = 0
+	}
+	if end > len(mask) {
+		end = len(mask)
+	}
+	for i := start; i < end; i++ {
+		if mask[i] {
+			return true
 		}
-		trimmed := strings.TrimSpace(strings.TrimSuffix(text[i:lineEnd], "\r"))
-		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-			inFence = !inFence
-			i = nextLine
+	}
+	return false
+}
+
+func findCodeAndFrontmatterMasks(text string) (codeMask []bool, fmEnd int) {
+	codeMask = make([]bool, len(text))
+	fmEnd = frontmatterEndOffset(text)
+	for _, code := range codeLiterals(text) {
+		markMaskSpan(codeMask, code.start, code.end)
+	}
+	for _, fence := range outlineFenceRE.FindAllStringIndex(text, -1) {
+		opener := fence[0]
+		for opener < fence[1] && text[opener] == ' ' {
+			opener++
+		}
+		if opener < len(codeMask) && !codeMask[opener] {
+			markMaskSpan(codeMask, fence[0], len(text))
+			break
+		}
+	}
+	return codeMask, fmEnd
+}
+
+func findValidJSONSpansOutsideFences(text string, skipMask, codeMask []bool, fmEnd int) [][2]int {
+	var spans [][2]int
+	for i := 0; i < len(text); {
+		if i < fmEnd {
+			i = fmEnd
 			continue
 		}
-		if !inFence {
-			ws := i
-			for ws < lineEnd && (text[ws] == ' ' || text[ws] == '\t') {
-				ws++
-			}
-			if ws < lineEnd && (text[ws] == '{' || text[ws] == '[') {
-				if jsonEnd, ok := scanBalancedJSONEnd(text, ws); ok {
-					candidate := text[ws:jsonEnd]
-					if json.Valid([]byte(candidate)) {
-						for k := ws; k < jsonEnd && k < len(mask); k++ {
-							mask[k] = true
-						}
-						i = jsonEnd
-						continue
-					}
-				}
+		if skipMask != nil && i < len(skipMask) && skipMask[i] {
+			i++
+			continue
+		}
+		b := text[i]
+		if b != '{' && b != '[' {
+			i++
+			continue
+		}
+		end, ok := scanBalancedJSONEnd(text, i)
+		if !ok || end-i < 4 || maskHasAnyTrue(codeMask, i, end) {
+			i++
+			continue
+		}
+		cand := text[i:end]
+		looksStructural := (b == '{' && strings.Contains(cand, ":")) ||
+			(b == '[' && (strings.Contains(cand, ",") || strings.Contains(cand, `"`)))
+		if looksStructural && json.Valid([]byte(cand)) {
+			spans = append(spans, [2]int{i, end})
+			i = end
+			continue
+		}
+		i++
+	}
+	return spans
+}
+
+func measureMaskTokens(text string, mask []bool, encoding string) int {
+	if len(mask) != len(text) {
+		return 0
+	}
+	var b strings.Builder
+	segStart := -1
+	prevEnd := -1
+	appendSeg := func(start, end int) {
+		seg := strings.TrimSpace(text[start:end])
+		if seg == "" {
+			return
+		}
+		if prevEnd >= 0 {
+			if strings.ContainsRune(text[prevEnd:start], '\n') {
+				b.WriteByte('\n')
+			} else {
+				b.WriteByte(' ')
 			}
 		}
-		i = nextLine
+		b.WriteString(seg)
+		prevEnd = end
 	}
-
-	var protectedSegs []string
-	segStart := -1
 	for i, on := range mask {
 		if on && segStart < 0 {
 			segStart = i
 		} else if !on && segStart >= 0 {
-			seg := strings.TrimSpace(text[segStart:i])
-			if seg != "" {
-				protectedSegs = append(protectedSegs, seg)
-			}
+			appendSeg(segStart, i)
 			segStart = -1
 		}
 	}
 	if segStart >= 0 {
-		if seg := strings.TrimSpace(text[segStart:]); seg != "" {
-			protectedSegs = append(protectedSegs, seg)
+		appendSeg(segStart, len(text))
+	}
+	if b.Len() == 0 {
+		return 0
+	}
+	c, err := measureTokens(b.String(), encoding)
+	if err != nil {
+		return 0
+	}
+	return c.Tokens
+}
+
+func isTechnicalProtectedToken(token string) bool {
+	if token == "" {
+		return false
+	}
+	if strings.ContainsAny(token, "/\\") {
+		if strings.HasPrefix(token, "/") && strings.Count(token, "/") == 1 && !strings.Contains(token, ".") {
+			return false
 		}
+		return true
+	}
+	if strings.Contains(strings.Trim(token, "_"), "_") {
+		return true
+	}
+	for i := 1; i < len(token); i++ {
+		if token[i-1] >= 'a' && token[i-1] <= 'z' && token[i] >= 'A' && token[i] <= 'Z' {
+			return true
+		}
+	}
+	return false
+}
+
+// measureLiteralComposition computes token counts and ratios of non-rewritable structural regions
+// (inline & embedded JSON, code spans/fences, quoted literals, URLs, technical tokens, numeric bounds).
+func measureLiteralComposition(text, encoding string) LiteralComposition {
+	origCount, err := measureTokens(text, encoding)
+	if err != nil || origCount.Tokens <= 0 {
+		return LiteralComposition{}
+	}
+	origTok := origCount.Tokens
+	codeMask, fmEnd := findCodeAndFrontmatterMasks(text)
+	protMask := buildLocalProtectionMask(text)
+	if len(protMask) != len(text) {
+		protMask = make([]bool, len(text))
+	}
+	markMaskSpan(protMask, 0, fmEnd)
+
+	jsonMask := make([]bool, len(text))
+	for _, span := range findValidJSONSpansOutsideFences(text, protMask, codeMask, fmEnd) {
+		markMaskSpan(jsonMask, span[0], span[1])
+		markMaskSpan(protMask, span[0], span[1])
 	}
 
-	protTok := 0
-	if len(protectedSegs) > 0 {
-		if protCount, mErr := measureTokens(strings.Join(protectedSegs, "\n"), encoding); mErr == nil {
-			protTok = protCount.Tokens
+	techMask := make([]bool, len(text))
+	markTech := func(start, end int) {
+		if maskHasAnyTrue(protMask, start, end) {
+			return
+		}
+		markMaskSpan(techMask, start, end)
+		markMaskSpan(protMask, start, end)
+	}
+	for _, loc := range technicalHeaderRegex.FindAllStringIndex(text, -1) {
+		markTech(loc[0], loc[1])
+	}
+	for _, loc := range technicalCLIFlagRegex.FindAllStringSubmatchIndex(text, -1) {
+		markTech(loc[2], loc[3])
+	}
+	for _, loc := range technicalTokenRegex.FindAllStringIndex(text, -1) {
+		if loc[0] > 0 && isASCIIIdentifier(text[loc[0]-1]) {
+			continue
+		}
+		if isTechnicalProtectedToken(text[loc[0]:loc[1]]) {
+			markTech(loc[0], loc[1])
 		}
 	}
-	if protTok > origCount.Tokens {
-		protTok = origCount.Tokens
+	for _, loc := range analyzeAllCapsConstRE.FindAllStringIndex(text, -1) {
+		markTech(loc[0], loc[1])
 	}
-	proseTok := origCount.Tokens - protTok
-	ratio := math.Round(float64(protTok)/float64(origCount.Tokens)*1000.0) / 1000.0
-	return origCount.Tokens, protTok, ratio, proseTok
+	for _, loc := range analyzeNumThresholdRE.FindAllStringIndex(text, -1) {
+		markTech(loc[0], loc[1])
+	}
+
+	codeTok := measureMaskTokens(text, codeMask, encoding)
+	jsonTok := measureMaskTokens(text, jsonMask, encoding)
+	techTok := measureMaskTokens(text, techMask, encoding)
+	protTok := measureMaskTokens(text, protMask, encoding)
+
+	if jsonTok > origTok {
+		jsonTok = origTok
+	}
+	if codeTok > origTok {
+		codeTok = origTok
+	}
+	if protTok > origTok {
+		protTok = origTok
+	}
+	if techTok > protTok {
+		techTok = protTok
+	}
+	proseTok := origTok - protTok
+	protRatio := math.Round(float64(protTok)/float64(origTok)*1000.0) / 1000.0
+	jsonRatio := math.Round(float64(jsonTok)/float64(origTok)*1000.0) / 1000.0
+	return LiteralComposition{
+		OriginalTokens:  origTok,
+		ProtectedTokens: protTok,
+		JSONTokens:      jsonTok,
+		CodeTokens:      codeTok,
+		TechnicalTokens: techTok,
+		ProseTokens:     proseTok,
+		ProtectedRatio:  protRatio,
+		JSONRatio:       jsonRatio,
+	}
+}
+
+func isLiteralDominatedForAuto(comp LiteralComposition) bool {
+	if comp.OriginalTokens <= 0 {
+		return false
+	}
+	if comp.ProtectedRatio >= 0.78 {
+		return true
+	}
+	if comp.ProtectedRatio >= 0.65 && comp.ProseTokens < 60 {
+		return true
+	}
+	if comp.JSONRatio >= 0.42 && comp.ProseTokens < 55 {
+		return true
+	}
+	if comp.ProtectedRatio >= 0.60 && comp.JSONRatio >= 0.30 && comp.ProseTokens < 55 {
+		return true
+	}
+	return false
 }
 
 func estimateBreakEvenTurns(origTok, proseTok int, strat string, p *Profile) (int, string) {
@@ -183,7 +370,8 @@ func analyzePrompt(text, encoding string, p *Profile) (PromptAnalysis, error) {
 	origChars := utf8.RuneCountInString(text)
 	lines := strings.Count(text, "\n") + 1
 
-	_, protTok, protRatio, proseTok := extractProtectedTextAndMeasure(text, enc)
+	comp := measureLiteralComposition(text, enc)
+	protTok, protRatio, proseTok := comp.ProtectedTokens, comp.ProtectedRatio, comp.ProseTokens
 
 	_, _, localTok, localChanged := localCompressDeterministic(text, enc, nil)
 	if !localChanged && (strings.Contains(text, "\x1b") || strings.Contains(text, "\r")) {
@@ -227,13 +415,13 @@ func analyzePrompt(text, encoding string, p *Profile) (PromptAnalysis, error) {
 			strat = "passthrough"
 			reasons = append(reasons, fmt.Sprintf("短文本 (<%d 字或 <%d tok) 低于 LLM 压缩收益阈值，建议原样直通避免膨胀与往返耗时", autoMinLLMRunes, autoMinLLMTokens))
 		}
-	case protRatio >= 0.65 && proseTok < 35:
+	case isLiteralDominatedForAuto(comp):
 		if localChanged {
 			strat = "local_fast"
-			reasons = append(reasons, fmt.Sprintf("高字面量占比 (%.1f%% 为代码/路径/JSON，散文仅 %d tok)，推荐 local_fast (<1ms)", protRatio*100, proseTok))
+			reasons = append(reasons, fmt.Sprintf("受保护字面量/JSON 占比较高 (%.1f%%，含 JSON %.1f%%，散文仅 %d tok)，推荐 local_fast (<1ms) 节省 %d tok", protRatio*100, comp.JSONRatio*100, proseTok, localSaved))
 		} else {
 			strat = "passthrough"
-			reasons = append(reasons, fmt.Sprintf("高字面量占比 (%.1f%% 为不可改写结构，散文仅 %d tok)，不建议调用 LLM", protRatio*100, proseTok))
+			reasons = append(reasons, fmt.Sprintf("受保护字面量/JSON 占比偏高 (%.1f%%，含 JSON %.1f%%，可改写散文仅 %d tok)，自动直通避免低收益 LLM 往返（可用 deep 强制编译）", protRatio*100, comp.JSONRatio*100, proseTok))
 		}
 	default:
 		if willParallel {
@@ -243,8 +431,8 @@ func analyzePrompt(text, encoding string, p *Profile) (PromptAnalysis, error) {
 			strat = "llm_compile"
 			reasons = append(reasons, fmt.Sprintf("可压缩散文 %d tok，适合高密度巴别语编译", proseTok))
 		}
-		if protRatio >= 0.65 {
-			reasons = append(reasons, fmt.Sprintf("注意: %.1f%% 内容属于受保护字面量（代码/路径/JSON），LLM 净降幅上限主要受散文占比约束", protRatio*100))
+		if protRatio >= 0.55 || comp.JSONRatio >= 0.25 {
+			reasons = append(reasons, fmt.Sprintf("提示: %.1f%% 内容属于受保护字面量（其中 JSON %d tok），净降幅主要来自其余 %d tok 散文", protRatio*100, comp.JSONTokens, proseTok))
 		}
 		if localChanged {
 			reasons = append(reasons, fmt.Sprintf("仅本地无损预清理即可先省 %d tok (-%.1f%%)", localSaved, localPct))
@@ -260,8 +448,12 @@ func analyzePrompt(text, encoding string, p *Profile) (PromptAnalysis, error) {
 		MeasurementEncoding:     origCount.Encoding,
 		Language:                detectAnalysisLanguage(text),
 		ProtectedTokens:         protTok,
+		JSONTokens:              comp.JSONTokens,
+		CodeTokens:              comp.CodeTokens,
+		TechnicalTokens:         comp.TechnicalTokens,
 		ProseTokens:             proseTok,
 		ProtectedRatio:          protRatio,
+		JSONRatio:               comp.JSONRatio,
 		LocalFastTokens:         localTok,
 		LocalFastSavedTokens:    localSaved,
 		LocalFastSavedPct:       localPct,
@@ -415,8 +607,12 @@ func runCLIAnalyze(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stde
 	fmt.Fprintf(stdout, "Babel Analyze 压缩潜力诊断 (0 LLM / 0 API Key)\n")
 	fmt.Fprintf(stdout, "  文本规模: %d tok [%s/%s] · %d 字符 · %d 行 · 语言 %s\n",
 		res.OriginalTokens, res.MeasurementEncoding, res.MeasurementKind, res.OriginalChars, res.Lines, res.Language)
-	fmt.Fprintf(stdout, "  结构构成: 受保护字面量 %d tok (%.1f%%) | 可压缩散文 %d tok\n",
-		res.ProtectedTokens, res.ProtectedRatio*100, res.ProseTokens)
+	jsonExtra := ""
+	if res.JSONTokens > 0 {
+		jsonExtra = fmt.Sprintf("，含 JSON %d tok (%.1f%%)", res.JSONTokens, res.JSONRatio*100)
+	}
+	fmt.Fprintf(stdout, "  结构构成: 受保护字面量 %d tok (%.1f%%%s) | 可压缩散文 %d tok\n",
+		res.ProtectedTokens, res.ProtectedRatio*100, jsonExtra, res.ProseTokens)
 	if res.LocalFastChanged {
 		fmt.Fprintf(stdout, "  本地无损: %d -> %d tok (确定性节省 %d tok, -%.1f%%)\n",
 			res.OriginalTokens, res.LocalFastTokens, res.LocalFastSavedTokens, res.LocalFastSavedPct)

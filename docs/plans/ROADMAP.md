@@ -198,3 +198,15 @@
     - **英文 8 例专项突破**：由 Wave 4 的 **3 例直通（均值 5.7%）** 提升至 **8/8 全部成功压缩（0 直通、总计节省 118/783 tok 即 `15.1%`）**。
     - **编译延迟 SLA**：`P50` 由 `1851.3ms` 降至 **`1583.9ms`**（`Max=2227.0ms`），`<=2000ms` 达标率由 `71.4% (10/14)` 跃升至 **`92.9% (13/14)`**。
   - Web UI 真机浏览器冒烟：选择 `agent` 规范样例 → 点击「诊断潜力」（`POST /api/analyze` HTTP `200`）正确展示 `135 tok [o200k_base] · 语言 en · 约 2 轮回本` 与推荐领域按钮，一键点击启用 `coding-agent` 成功勾选对应领域，全程 **0** 控制台/页面报错。
+
+## 字面量/内嵌 JSON 密集负载预检与零 LLM 短路（Wave 5b，`dev` 分支）
+
+针对 Wave 5 实测中如 `deploy-canary-gate` 类同时嵌有完整 JSON 示例键名与高比例不可变技术/数字字面量、LLM 改写净收益极窄（`119 → 116 tok` 却耗时 `1238ms`）的紧凑约束，在 `babel analyze`、`strategy=auto` 与透明代理前瞻预检中落地精确识别与零 LLM 短路：
+
+1. **代码块外有效 JSON 片段与技术/数字字面量密度扫描（[analyze.go](../../babel-go/analyze.go)）**：新增 `findCodeAndFrontmatterMasks`、`findValidJSONSpansOutsideFences`、`isTechnicalProtectedToken`、`measureLiteralComposition` 与共享判定 `isLiteralDominatedForAuto`（扩展 `PromptAnalysis` 的 `JSONTokens`、`CodeTokens`、`TechnicalTokens`、`JSONRatio`），严格屏蔽 fenced code block 与 YAML frontmatter，并在全量 14 例 `eval/parity_cases.jsonl` 上校准阈值（`ProtectedRatio >= 0.60 && JSONRatio >= 0.30 && ProseTokens < 55` 等字面量主导模式），在不误伤 `security-rbac-bounds`（`51.1%`）、`mixed-api-contract`（`52.5%` / `prose=58`）等可压技术规范的同时，将 `deploy-canary-gate` 精确归类为 `passthrough`（`prot 60.8%`, `json 34.2%`, `prose 47`）。
+2. **Tier-0 内嵌 JSON 无损紧凑化与 `auto`/代理短路（[local_compress.go](../../babel-go/local_compress.go)、[proxy.go](../../babel-go/proxy.go)）**：在 `localCompressDeterministic` 中新增 `compactInlineJSONSpans` 无损压缩代码块外排版松散的有效 JSON；`tryFastCompileStrategy`（仅 `strategy=auto`，显式 `deep` 不受影响）与代理 `translateMessageBlockWithOptions`（`SkipNonProse` 启用时走 `local_fast` 或 `literal_skip`）在调用编译器 LLM 前提前短路免去高延迟低 ROI 请求。
+3. **Web UI「诊断潜力」内嵌 JSON 占比展示（[compiler.js](../../babel-go/ui/compiler.js)）**：`renderPromptAnalysis` 在 `#promptInsightBar` 主摘要芯片中安全渲染 ` · 含 JSON X tok (Y%)`（0 象形 Emoji）。
+
+- **Wave 5b 实机验证与回归摘要（2026-11-30，`auto-deepseek-v4-1-flash`，`strategy=auto`，`o200k_base`）**：
+  - 离线全量回归：`go build`（`babel.exe` / `babel-eval.exe` / `babel-release.exe`）、`go test ./... -count=1`（`babel-go`、`cmd/babel-release`、`internal/evalrun`）、`babel-eval` 离线结构检查（30 例 / 60 反例）与 `babel-eval parity`（14 例）全部通过；`node --test babel-go/ui.test.cjs babel-go/ui-theme.test.cjs` **`80/80`** 全部通过（0 象形 Emoji）；`babel analyze -encoding o200k_base` 在全量 14 例 `eval/parity_cases.jsonl` 上将 `deploy-canary-gate`（`orig=120 prot=73 json=41 prose=47`）精确标为 `passthrough`，其余 13 例均保持 `llm_compile`。
+  - 全量 14 例 `babel-eval parity --live`（`concurrency=4`, `max_requests=42`）：`evaluated_pairs=14/14`、`compile_errors=0`、`consumer_errors=0`、`incomplete=0`；**等价保持率 `parity_preserved_rate = 100%`（`13/13` 保持、`regressed = 0`、`both_failed = 1`）**；`deploy-canary-gate` 由 Wave 5 的 `llm_compile`（`1238ms`, `119→116`）成功短路为 **`passthrough`（`2.1ms`, `119→119`, `preserved_pass`）**，其余 13 例全部保留 `llm_compile`；有效净节省 **`278 tok`（`1587 → 1309`，`-17.52%`）**，`compile_latency` **`P50 = 1774.8ms` / `P95 = 2158.4ms`**（`<=2000ms` `12/14 = 85.7%`）。

@@ -479,7 +479,10 @@
         };
 
         const protPct = Number.isFinite(analysis.protected_ratio) ? (analysis.protected_ratio * 100).toFixed(0) : '0';
-        makeChip(`${analysis.original_tokens ?? 0} tok [${analysis.measurement_encoding || 'estimate'}] · 语言 ${analysis.language || 'unknown'} · 保护字面量 ${protPct}% (${analysis.protected_tokens ?? 0} tok)`);
+        const jsonPart = (analysis.json_tokens || 0) > 0
+            ? ` · 含 JSON ${analysis.json_tokens} tok (${Math.round((analysis.json_ratio || 0) * 100)}%)`
+            : '';
+        makeChip(`${analysis.original_tokens ?? 0} tok [${analysis.measurement_encoding || 'estimate'}] · 语言 ${analysis.language || 'unknown'} · 保护字面量 ${protPct}% (${analysis.protected_tokens ?? 0} tok${jsonPart})`);
 
         if (analysis.local_fast_changed && (analysis.local_fast_saved_tokens || 0) > 0) {
             makeChip(`本地无损可省 ${analysis.local_fast_saved_tokens} tok (-${Number(analysis.local_fast_saved_pct || 0).toFixed(1)}%)`, 'insight-chip insight-chip-ok');

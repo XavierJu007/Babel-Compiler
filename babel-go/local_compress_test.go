@@ -497,6 +497,20 @@ func TestTier05ToolResultOSCProgressAndEmbeddedJSON(t *testing.T) {
 	if extProps["legacy"].(map[string]any)["deprecated"] != true {
 		t.Fatalf("deprecated:true must be preserved")
 	}
+
+	spacedCanary := "Release Pipeline Gatekeeper: require HTTP 5xx < 0.5% and p99 <= 450ms.\n" +
+		"```json\n{ \"in_fence\": true }\n```\n" +
+		`Return JSON only: { "sequence": [ "staging", "canary", "production" ], "canary_traffic_pct": 5, "canary_minutes": 20, "max_error_pct": 0.5, "rollback_p99_ms": 450 }.`
+	compCanary, origTokC, compTokC, changedC := localCompressDeterministic(spacedCanary, "o200k_base", nil)
+	if !changedC || compTokC >= origTokC {
+		t.Fatalf("expected inline spaced JSON to minify via localCompressDeterministic: changed=%v %d->%d", changedC, origTokC, compTokC)
+	}
+	if !strings.Contains(compCanary, "```json\n{ \"in_fence\": true }\n```") {
+		t.Fatalf("expected fenced code JSON to stay untouched, got %q", compCanary)
+	}
+	if !strings.Contains(compCanary, `{"sequence":["staging","canary","production"],"canary_traffic_pct":5,"canary_minutes":20,"max_error_pct":0.5,"rollback_p99_ms":450}`) {
+		t.Fatalf("expected inline JSON to be minified losslessly, got %q", compCanary)
+	}
 }
 
 

@@ -660,3 +660,95 @@ func TestProxyRoleBreakdownAndSchemaSavingsAccounting(t *testing.T) {
 		t.Fatalf("expected 分角色节省 in -proxy-status, got:\n%s", stdout.String())
 	}
 }
+
+func TestProxyLiteralDominatedPreFlightSkipAndInlineJSONLocalFast(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	proxySkipNonProse = true
+	proxyLocalFastPath = true
+	proxyAsyncWarmup = false
+	proxyMinRunes = 40
+
+	var compilerCalls atomic.Int32
+	var forwardedBodies []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if msgs, ok := body["messages"].([]any); ok && len(msgs) > 1 {
+			if m1, ok := msgs[1].(map[string]any); ok {
+				if c, _ := m1["content"].(string); strings.Contains(c, `"original"`) {
+					compilerCalls.Add(1)
+					writeModelContent(w, "should never run")
+					return
+				}
+			}
+		}
+		raw, _ := json.Marshal(body)
+		forwardedBodies = append(forwardedBodies, string(raw))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-lit","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":40,"completion_tokens":2}}`))
+	}))
+	defer upstream.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "lit",
+		Profiles: map[string]Profile{
+			"lit": {Name: "lit", BaseURL: upstream.URL + "/v1", Model: "mock-model", APIKey: "mock-key", TokenEncoding: "o200k_base", UpstreamOpenAI: upstream.URL},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := newServerMux()
+
+	// 1. Compact literal-dominated deploy-canary-gate -> literal_skip, 0 LLM calls
+	compactGate := `Release Pipeline Gatekeeper: Deployment sequence is strictly staging -> canary -> production. Canary phase routes exactly 5% traffic for 20 minutes; automatic promotion to production requires HTTP 5xx error rate < 0.5% and p99 <= 450ms. If p99 > 450ms or error rate >= 0.5%, execute immediate rollback. Return JSON only: {"sequence":["staging","canary","production"],"canary_traffic_pct":5,"canary_minutes":20,"max_error_pct":0.5,"rollback_p99_ms":450}.`
+	req1Body, _ := json.Marshal(map[string]any{
+		"model":    "mock-model",
+		"messages": []map[string]string{{"role": "system", "content": compactGate}, {"role": "user", "content": "status?"}},
+	})
+	r1 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(req1Body))
+	r1.Header.Set("Content-Type", "application/json")
+	r1.Header.Set("Authorization", "Bearer downstream-key")
+	rec1 := httptest.NewRecorder()
+	mux.ServeHTTP(rec1, r1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("r1 status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+
+	// 2. Spaced inline JSON in literal-dominated prompt -> local_fast, 0 LLM calls
+	spacedGate := `Release Pipeline Gatekeeper: Deployment sequence is strictly staging -> canary -> production. Canary phase routes exactly 5% traffic for 20 minutes; automatic promotion to production requires HTTP 5xx error rate < 0.5% and p99 <= 450ms. If p99 > 450ms or error rate >= 0.5%, execute immediate rollback. Return JSON only: { "sequence": [ "staging", "canary", "production" ], "canary_traffic_pct": 5, "canary_minutes": 20, "max_error_pct": 0.5, "rollback_p99_ms": 450 }.`
+	req2Body, _ := json.Marshal(map[string]any{
+		"model":    "mock-model",
+		"messages": []map[string]string{{"role": "system", "content": spacedGate}, {"role": "user", "content": "status?"}},
+	})
+	r2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(req2Body))
+	r2.Header.Set("Content-Type", "application/json")
+	r2.Header.Set("Authorization", "Bearer downstream-key")
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, r2)
+	if rec2.Code != http.StatusOK || rec2.Header().Get("X-Babel-Status") != "adopted" {
+		t.Fatalf("expected spaced inline JSON local_fast adoption, status=%d X-Babel-Status=%q", rec2.Code, rec2.Header().Get("X-Babel-Status"))
+	}
+	if compilerCalls.Load() != 0 {
+		t.Fatalf("expected 0 compiler LLM calls, got %d", compilerCalls.Load())
+	}
+
+	drainAsyncLogRedaction(time.Second)
+	logsMutex.RLock()
+	var seenLiteralSkip, seenLocalFast bool
+	for _, entry := range proxyLogs {
+		if entry.Strategy == "literal_skip" && entry.Decision == "kept_original" {
+			seenLiteralSkip = true
+		}
+		if entry.Strategy == "local_fast" && entry.Decision == "local_fast" {
+			seenLocalFast = true
+		}
+	}
+	logsMutex.RUnlock()
+	if !seenLiteralSkip || !seenLocalFast {
+		t.Fatalf("expected both literal_skip and local_fast logs, got literal_skip=%v local_fast=%v", seenLiteralSkip, seenLocalFast)
+	}
+}

@@ -64,6 +64,36 @@ func TestAnalyzePromptStrategiesProtectedRatioAndBreakEven(t *testing.T) {
 	if heavyRes.RecommendedStrategy == "llm_compile" || heavyRes.ProtectedRatio < 0.65 {
 		t.Fatalf("expected high protected ratio and non-LLM recommendation, got %+v", heavyRes)
 	}
+
+	// 5. deploy-canary-gate (literal + compact inline JSON dominated) -> passthrough pre-flight
+	// while security-rbac-bounds & concurrency-lock-guard-en keep llm_compile.
+	canaryGate := `Release Pipeline Gatekeeper: Deployment sequence is strictly staging -> canary -> production. Canary phase routes exactly 5% traffic for 20 minutes; automatic promotion to production requires HTTP 5xx error rate < 0.5% and p99 <= 450ms. If p99 > 450ms or error rate >= 0.5%, execute immediate rollback. Return JSON only: {"sequence":["staging","canary","production"],"canary_traffic_pct":5,"canary_minutes":20,"max_error_pct":0.5,"rollback_p99_ms":450}.`
+	canaryRes, err := analyzePrompt(canaryGate, "o200k_base", nil)
+	if err != nil {
+		t.Fatalf("analyze deploy-canary-gate: %v", err)
+	}
+	if canaryRes.JSONRatio < 0.30 || canaryRes.ProtectedRatio < 0.60 || canaryRes.RecommendedStrategy != "passthrough" {
+		t.Fatalf("expected deploy-canary-gate to measure literal/JSON dominated and recommend passthrough, got %+v", canaryRes)
+	}
+
+	autoResp, handledAuto, autoErr := tryFastCompileStrategy(CompileReq{Text: canaryGate, Strategy: "auto"}, Profile{TokenEncoding: "o200k_base"}, Dialect{Name: defaultDialectName})
+	if autoErr != nil || !handledAuto || autoResp.Strategy != "passthrough" {
+		t.Fatalf("expected strategy=auto to short-circuit deploy-canary-gate cleanly, got handled=%v err=%v resp=%+v", handledAuto, autoErr, autoResp)
+	}
+	if _, handledDeep, deepErr := tryFastCompileStrategy(CompileReq{Text: canaryGate, Strategy: "deep"}, Profile{TokenEncoding: "o200k_base"}, Dialect{Name: defaultDialectName}); deepErr != nil || handledDeep {
+		t.Fatalf("expected strategy=deep to never short-circuit, got handled=%v err=%v", handledDeep, deepErr)
+	}
+
+	securityRBAC := `Security Access Controller Policy: Role admin always requires MFA (mfa_required: true) and hardware token FIDO2; role guest is strictly read-only. Maximum concurrent sessions per user is 5. After 3 consecutive failed password attempts, lock account for 15 minutes. Respond only in JSON: {"action":"DENY|ALLOW","lock_after_failures":3,"lock_minutes":15,"max_concurrent_sessions":5,"mfa_required":true}.`
+	rbacRes, err := analyzePrompt(securityRBAC, "o200k_base", nil)
+	if err != nil || rbacRes.RecommendedStrategy != "llm_compile" {
+		t.Fatalf("expected compressible security-rbac-bounds to stay llm_compile, got err=%v %+v", err, rbacRes)
+	}
+	concurrencyLock := `Distributed Lock & Fencing Token Policy: All storage writes require a monotonically increasing fencing_token. Default lease_ttl_sec is 30 and renewal heartbeat_sec is 10. If incoming fencing_token < current_epoch_token, reject immediately with action="REJECT" and http_status=412 (Precondition Failed). Return pure JSON: {"action":"ALLOW|REJECT","http_status":200|412,"lease_ttl_sec":30,"heartbeat_sec":10}.`
+	lockRes, err := analyzePrompt(concurrencyLock, "o200k_base", nil)
+	if err != nil || lockRes.RecommendedStrategy != "llm_compile" {
+		t.Fatalf("expected compressible concurrency-lock-guard-en to stay llm_compile, got err=%v %+v", err, lockRes)
+	}
 }
 
 func TestCLIAnalyzeAndHTTPAnalyzeWithoutAPIKey(t *testing.T) {

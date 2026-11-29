@@ -205,6 +205,28 @@ func translateMessageBlockWithOptions(ctx context.Context, protocol, role, text 
 		}
 		return text, "", origTok, origTok
 	}
+	if policy.SkipNonProse && isLiteralDominatedForAuto(measureLiteralComposition(text, p.TokenEncoding)) {
+		if policy.LocalFastPath {
+			if compiled, logID, compTok, ok := tryProxyLocalFastCompress(
+				protocol, role, text, p, dialect, domains, activeKeywords,
+				"字面量/JSON 占比较高且本地无损压缩生效（<1ms），跳过模型往返",
+				"Dry-Run 观察模式：字面量/JSON 本地无损压缩可省 Token，实际已原样转发原文",
+				dryRun,
+			); ok {
+				return compiled, logID, origTok, compTok
+			}
+		}
+		logID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
+		appendProxyLog(ProxyLog{
+			ID: logID, Timestamp: time.Now().Format("15:04:05"),
+			Protocol: protocol, Dialect: dialect.Name, Domains: domains, Role: role,
+			Original: text, Compiled: text,
+			Decision: "kept_original",
+			Strategy: "literal_skip",
+			Reason:   "受保护字面量/JSON 占比偏高，本地跳过 LLM 避免低收益往返",
+		})
+		return text, logID, origTok, origTok
+	}
 
 	// 单块只组合一次 dialect 与缓存键，供快路径、预热判断和 doCompileContext 复用。
 	blockDialect, dialectErr := composeDialect(dialect.Name, domains, text)
