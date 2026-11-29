@@ -1,36 +1,38 @@
-## v1.0.0 — 低延迟高密度语义编译引擎、CLI 优先透明代理与全链路可观测大版本 / Low-Latency Semantic Compiler, CLI-First Proxy & Full Observability
+## v1.1.0 — 原生 Gemini 代理、Prompt Cache 保护、CLI `babel wrap` 与真实净 ROI 闭环 / Native Gemini Proxy, Prompt Cache Protection, CLI `babel wrap` & Real ROI Loop
 
 ### 更新亮点 / Highlights
 
-- **三路 DeepSeek 无思考协议与低延迟编译引擎 / 3-Way No-Thinking Protocol & Low-Latency Engine**:
-  - 区分官方 `api.deepseek.com`（仅发送 `thinking: {"type":"disabled"}`）、第三方/兼容 OpenAI 网关（发送 `reasoning_effort: "none"` + `thinking: {"type":"disabled"}`，规避严格上游 HTTP 400 与故障转移慢尾）及通用模型；实测编审阶段 `reasoning_tokens == 0`，消除推理耗尽导致的空响应 502。
-  - **前缀缓存友好的 3 块均衡并行编译**：将 `chunk_hint` 下沉至 user JSON 信封，确保各并行块系统提示词 100% 字节一致以最大化上游 KV Prefix Cache 命中；同步提供渐进式 SSE 分块流式输出与英文原生高密度浅树编译。
-  - **零私有码本高密度浅树压缩**：升级混语浅树电报式提示词，明确保护前导 YAML frontmatter（`---...---`）、独立起止行多行代码围栏、`timeout <= 3s` 类反引号内联式及驼峰技术标识（如 `TypeScript`、`PostgreSQL`）。
-  - **Tier-0 本地无损压缩升级（`< 1ms`、零 LLM 调用）**：新增 HTML 注释剥离、Unicode 分隔线清理、全角空白收缩与高频样板短语压缩，短约束、已紧凑巴别树与 Pretty JSON 在 `auto` 策略下自动走本地极速通道或零膨胀直通。
-- **零语义丢失确定性门禁与抗草稿审计 / Hardened Deterministic Guards & Anti-Scratchpad Audit**:
-  - 确定性局部守卫扩展 `KiB/MiB/GiB/TiB`、`°C/℃/°F/℉`、`week/month/year` 单位、`未超过/不高于/高于/低于/more than/fewer than` 比较算子、HTTP Header/`--flag` 字面量保护，以及 `coordinatedModalItems` 并列禁止/放行冲突校验。
-  - 加强 `compare` 与 `blind` 审计提示词：严格校验逐动作模态对齐与重叠源区间（`A~B`）保真，禁止把非缺陷说明当草稿写入 `missing[]`。
-- **CLI 优先工作流与透明代理控制面 / CLI-First Workflow & Transparent Proxy**:
-  - CLI `-strategy` 默认切为 `auto`（短文本/结构化载荷本地极速通道，长多章文本自动并行深度编译），配合 `-o <path>` 原子写盘（无 BOM UTF-8；`-gate` 校验失败绝不创建或覆盖目标文件）。
-  - 新增运维与自动化参数：`-list-profiles`（密钥脱敏）、`-clear-cache`、`-proxy-status`（环回 `/healthz` 实时状态查看）、`-probe`、`-validate-candidate`、`-json`、`-parallel-chunks`、`-disable-thinking`、`-reasoning-effort`、`-audit-profile`、`-upstream-url`，并在 CLI `-gate` 遇到失效旧缓存时自动跳过重编译自愈。
-  - `-serve` / `-app` 支持会话级只读代理参数（`-profile`、`-upstream-url`、`-disable-thinking`、`-reasoning-effort`、`-dry-run`、`-compile-budget`、`-async-warmup`、`-local-fast`、`-skip-cache-control`、`-compress-developer`），启动横幅内含跨平台接入命令与零密钥单行实时终端流水线 HUD（`-q` 可静默）。
-  - 透明代理启用 3 块均衡并行切分并将无思考控制透传至生成与 `async_warmup`；`GET /healthz` 暴露最近 256 次编译滚动 P50/P95/Max 延迟、`<= 2s` SLA 达标统计、缓存占用及脱敏当前激活方案。
-- **Web UI 控制台与 `babel-eval` SLA 评测 / Web UI & Evaluation**:
-  - 工作台新增 `≤2s 达标` SLA 徽标、慢试连无思考提示、配置弹窗内缓存占用展示与一键清空（`POST /api/config` 支持 `action: "clear_cache"` 不改写配置文件）、透明代理 P50/P95 与缓存命中看板、IME 安全全局 `Cmd/Ctrl+Enter` 快捷键，并修复 `elapsed_ms` 因 `omitempty` 丢失 `0ms` 快速路径耗时的问题。
-  - `babel-eval` 新增 `--strategy` 与 `summary.latency`（P50/P95/Max/`<=2000ms` SLA）自动汇总与离线 HTML 报告展示。
+- **上游 Prompt Cache 前缀保护与持久化校验缓存 / Upstream Prompt Cache Protection & Persistent ValCache (P0-1)**:
+  - 服务端（`-serve` / `-app`）默认开启 `proxySkipCacheControl = true`，自动识别并跳过含 OpenAI `prompt_cache_key` / `prompt_cache_retention`、Anthropic `cache_control` 与 Gemini `cachedContent` 的前缀区间，防止改写破坏上游 KV 前缀缓存命中，并新增 `cache_prefix_protected_total` 指标计数。
+  - [babel-go/validation_cache.go](babel-go/validation_cache.go) 新增 `valcache-v1` 持久化校验缓存（`babel.valcache.json` / `~/.babel_valcache.json`），按 `PromptHash` 与有效期自动失效，重启代理免重复审计。
+- **分块级增量缓存 / Chunk-Level Incremental Cache (P1-5)**:
+  - 长文档分块采用与总块数解耦的 `chunk-v1:` 键和 `chunkHint`，局部微调某章节时未改动章节直接命中旧缓存。
+- **原生 Gemini 代理与按协议多上游分流 / Native Gemini Proxy & Per-Protocol Multi-Upstream Routing (P0-2)**:
+  - 新增原生 Gemini `/v1beta/models/*:generateContent` 与 `:streamGenerateContent` 透明代理（支持 `systemInstruction`/`contents` 压缩、`cachedContent` 前缀保护、SSE `usageMetadata` 解析及 URL 查询密钥 `?key=` 日志脱敏）。
+  - 支持 `upstream_openai`、`upstream_anthropic`、`upstream_gemini` 配置字段、`BABEL_UPSTREAM_*` 环境变量及 CLI / Web 表单分协议路由，单个代理进程即可同时承接 Claude Code、Codex 与 Gemini CLI。
+- **真实净 ROI 成本闭环 / Real Net ROI Accounting Loop (P0-3)**:
+  - 精确统计编译侧消耗 `compiler_calls` / `compiler_prompt_tokens` / `compiler_completion_tokens`、消费端实省 `adopted_saved_tokens`、上游缓存命中 `upstream_cached_tokens` 以及 `net_saved_tokens` / `break_even_reached`，透出至 `GET /healthz`、`GET /api/logs`、`-proxy-status` 与 Web 代理遥测条。
+- **终端高阶工作流与跨平台包管理 / CLI Power-User Suite & Packaging (P1-4)**:
+  - **`babel wrap [--] <cmd>`**：一条命令自动复用运行中代理或拉起临时内置代理，注入 `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` / `GOOGLE_GEMINI_BASE_URL` / `BABEL_PROXY_URL` 并原样透传子进程退出码。
+  - **`env:VAR_NAME` 环境变量密钥引用**：`-save-config` 与 Web UI 支持保存环境引用名而非明文密钥。
+  - **批量与管道增强**：新增 `-glob` + `-out-dir` 递归批量编译（`-gate` 校验失败不写盘）、`-diff`（向 `stderr` 输出统一对照 diff，保持 `stdout` 纯净）、`-completion bash|zsh|powershell` 自动补全脚本，以及 [packaging/](packaging/) Homebrew 与 Scoop 安装清单。
+- **前后端模块化拆分与优雅停机 / Modular Architecture & Graceful Shutdown (P1-6)**:
+  - 后端拆出 `guards_numeric.go` / `guards_modal.go` / `guards_literal.go` 与 `proxy_openai.go` / `proxy_anthropic.go` / `proxy_responses.go` / `proxy_gemini.go`。
+  - 前端将单体 `index.html` 拆分为 `babel-go/ui/` 模块并通过 `//go:embed ui/*` 白名单内嵌（零外部构建依赖、保持单二进制与 `0` 图像类 Emoji）；新增受环回守卫保护的 `POST /api/shutdown` 与 Web 顶栏「停止服务」按钮。
+- **下游消费任务等价性评测基准 / Downstream Task Parity Benchmark (`babel-eval parity`, P2-7)**:
+  - 新增 `babel-eval parity`（离线结构验证 + `--live` 消费端基线对照）与 10 例覆盖中英 SOP、Coding Agent、MCP 工具路由、API 契约、RBAC、SQL 守卫、PII 脱敏、灰度发布与风险分类的测试集 [eval/parity_cases.jsonl](eval/parity_cases.jsonl)。
 
 ---
 
 ### 脱敏实机评测摘要 / Sanitized Reference Benchmarks
 
-以下为 `2026-11-29` 基于 `auto-deepseek-v4-1-flash`（开启无思考控制、实测 `reasoning_tokens == 0`、`o200k_base` / `cl100k_base` 精确分词）的脱敏实测参考，详情见 [docs/plans/ROADMAP.md](docs/plans/ROADMAP.md)：
+基于 `auto-deepseek-v4-1-flash`（无思考模式，`reasoning_tokens == 0`，精确计数 `tiktoken-go/tokenizer v0.3.0`）：
 
-- **完整售后 SOP（`docs/examples/refund-sop.source.txt`，1809 字，`-gate` 严格门禁）**：`o200k_base` `1329 → 972`（**-26.9%**，`3.80s` 含门禁通过）；`cl100k_base` `1789 → 1230`（**-31.2%**，`4.74s` 通过），零私有码本/零图例、零漏阈值。
-- **`eval/cases.jsonl` `pipeline --strategy deep`（30 例，`o200k_base`）**：通过率 **30/30 (100%)**（`error=0`、`unknown=0`、保护字面量缺失 `0`、净省 **-19.3%**），`compile_stage` **P50 = 1166.2ms / P95 = 1532.1ms**（`<= 2s` 达标率 **100%**）。
-- **`eval/cases.jsonl` `validate-compare`（30 正 + 60 反）**：总一致率 `89/90 (98.9%)`，定向反例拦截 **60/60 (100%)**，`P50 = 1013.5ms / P95 = 1493.6ms`。
-- **透明代理热缓存端到端实测**：异步预热后热双缓存采用耗时 `0ms`，实测上游整段 `prompt_tokens` `190 → 127`（**-33.2%**），`upstream_error_total = 0`。
-
-> 说明：`eval/cases.jsonl` 仍为助手草拟待人工复核集合，实际节流收益取决于具体输入文本、目标模型与 Token 编码；校验通过代表当前审计与确定性检查放行，不替代人工对高风险生产规则的最终复核。
+- **下游任务等价性实测（`babel-eval parity --live`，`--strategy deep --token-encoding o200k_base`）**：
+  - 抽取 `refund-sop-zh`、`coding-agent-rules-en`、`mixed-api-contract`（`requests = 9`，`compile_errors = 0`，`consumer_errors = 0`）：
+  - 下游任务通过率：**原始 `3/3 (100%)` vs 编译后 `3/3 (100%)`**，`parity_preserved_rate = 100%`（`regressed = 0`）。
+  - 精确文本 Token 合计（`o200k_base`）：`409 → 342`（净省 **-16.38%**），且 3 个用例下游端到端耗时均缩短（`1.68s→1.37s`、`1.09s→0.91s`、`1.76s→1.59s`）。
+- **基准与回归套件**：`eval/cases.jsonl`（30 例 + 60 定向反例）与 `eval/parity_cases.jsonl`（10 例）全部离线门禁通过；前端 `ui.test.cjs` + `ui-theme.test.cjs` **73 / 73 PASS**。
 
 ---
 
@@ -40,12 +42,12 @@ Windows、macOS 和 Linux 均提供 `amd64` / `arm64` 独立便携安装包。�
 
 | 系统 / System | 安装包 / Package | 说明 / Notes |
 | :--- | :--- | :--- |
-| **macOS Apple Silicon (桌面安装)** | `babel_v1.0.0_macos_arm64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
-| **macOS Intel (桌面安装)** | `babel_v1.0.0_macos_amd64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
-| **macOS Apple Silicon (CLI)** | `babel_v1.0.0_macos_arm64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
-| **macOS Intel (CLI)** | `babel_v1.0.0_macos_amd64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
-| **Windows x64 / ARM64** | `babel_v1.0.0_windows_amd64.zip` / `babel_v1.0.0_windows_arm64.zip` | 解压后双击带图标的 `babel.exe` 运行或命令行调用 |
-| **Linux x86-64 / ARM64** | `babel_v1.0.0_linux_amd64.tar.gz` / `babel_v1.0.0_linux_arm64.tar.gz` | 解压后在终端运行 `./babel` |
+| **macOS Apple Silicon (桌面安装)** | `babel_v1.1.0_macos_arm64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
+| **macOS Intel (桌面安装)** | `babel_v1.1.0_macos_amd64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
+| **macOS Apple Silicon (CLI)** | `babel_v1.1.0_macos_arm64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
+| **macOS Intel (CLI)** | `babel_v1.1.0_macos_amd64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
+| **Windows x64 / ARM64** | `babel_v1.1.0_windows_amd64.zip` / `babel_v1.1.0_windows_arm64.zip` | 解压后双击带图标的 `babel.exe` 运行或命令行调用 |
+| **Linux x86-64 / ARM64** | `babel_v1.1.0_linux_amd64.tar.gz` / `babel_v1.1.0_linux_arm64.tar.gz` | 解压后在终端运行 `./babel` |
 
 ### macOS 自签名与首次启动说明 / macOS Self-Signing (`6wyndoIin`)
 
