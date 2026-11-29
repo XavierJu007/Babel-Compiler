@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -124,5 +125,56 @@ func TestPosterAssetKeepsLocalRequestBoundary(t *testing.T) {
 				t.Fatalf("asset bypassed request boundary: status=%d headers=%v", response.Code, response.Header())
 			}
 		})
+	}
+}
+
+func TestUIAssetsEmbeddedAndAllowlisted(t *testing.T) {
+	handler := guardedLocalHandler(t)
+	expected := map[string]string{
+		"/ui/styles.css":   "text/css; charset=utf-8",
+		"/ui/canvas.js":    "application/javascript; charset=utf-8",
+		"/ui/domains.js":   "application/javascript; charset=utf-8",
+		"/ui/config.js":    "application/javascript; charset=utf-8",
+		"/ui/compiler.js":  "application/javascript; charset=utf-8",
+		"/ui/proxy.js":     "application/javascript; charset=utf-8",
+		"/ui/bootstrap.js": "application/javascript; charset=utf-8",
+	}
+	if len(uiAssetPaths()) != len(expected) {
+		t.Fatalf("unexpected uiAssetPaths count: %v", uiAssetPaths())
+	}
+	for path, wantType := range expected {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			req := httptest.NewRequest(method, "http://127.0.0.1:8080"+path, nil)
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+			res := httptest.NewRecorder()
+			handler.ServeHTTP(res, req)
+			if res.Code != http.StatusOK || res.Header().Get("Content-Type") != wantType {
+				t.Fatalf("%s %s: status=%d type=%q", method, path, res.Code, res.Header().Get("Content-Type"))
+			}
+			if res.Header().Get("Content-Security-Policy") != localDataCSP ||
+				res.Header().Get("X-Content-Type-Options") != "nosniff" ||
+				res.Header().Get("X-Frame-Options") != "DENY" ||
+				res.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("%s %s missing security headers: %v", method, path, res.Header())
+			}
+			if method == http.MethodGet && res.Body.Len() == 0 {
+				t.Fatalf("%s %s returned empty body", method, path)
+			}
+		}
+	}
+	if !strings.Contains(indexHTML, `/ui/styles.css`) || !strings.Contains(indexHTML, `/ui/bootstrap.js`) {
+		t.Fatalf("embedded ui/index.html missing modular stylesheet/script links")
+	}
+	for _, blocked := range []string{"/ui/", "/ui/index.html", "/ui/missing.js", "/ui/styles.css/extra", "/config.go"} {
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080"+blocked, nil))
+		if res.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for %s, got %d", blocked, res.Code)
+		}
+	}
+	traversal := httptest.NewRecorder()
+	handler.ServeHTTP(traversal, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/ui/../config.go", nil))
+	if traversal.Code == http.StatusOK || strings.Contains(traversal.Body.String(), "package main") {
+		t.Fatalf("path traversal leaked source: status=%d", traversal.Code)
 	}
 }

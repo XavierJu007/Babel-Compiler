@@ -72,12 +72,28 @@ go build -o bin/babel ./babel-go
 
 # 独立验证已有候选文件（执行本地字面/数值检查与模型对照）
 ./babel -validate-candidate compiled.txt -json -f prompt.md
+
+# 一键代理启动 CLI 工具（自动复用或拉起本机代理，自动注入 OPENAI / ANTHROPIC / GOOGLE_GEMINI_BASE_URL）
+./babel wrap -- claude
+./babel wrap -profile deepseek -upstream-gemini https://generativelanguage.googleapis.com -- gemini
+
+# 通过 env:VAR 引用环境变量密钥（配置仅保存引用名，绝不落盘明文密钥）
+./babel -save-config -profile deepseek -api-key env:DEEPSEEK_API_KEY -base-url https://api.deepseek.com/chat/completions -model deepseek-flash
+
+# 递归批量编译（支持 -diff 输出统一对照到 stderr，以及 Shell 自动补全）
+./babel -glob 'prompts/**/*.md' -out-dir dist/prompts -gate -json
+./babel -f prompt.md -diff > prompt.babel.txt
+./babel -completion zsh
 ```
 
-通过 CLI 直接带参数启动透明代理（会话级覆盖方案、上游基址、Dry-Run 与编译预算），并随时查看运行状态：
+通过 CLI 直接带参数启动透明代理（会话级覆盖方案、按协议分流上游、Dry-Run 与编译预算），并随时查看运行状态与真实净 ROI（支持 Web 顶栏「停止服务」或 `POST /api/shutdown` 优雅退出）：
 
 ```bash
-./babel -serve 127.0.0.1:8080 -profile deepseek -upstream-url https://api.openai.com/v1 -dry-run -compile-budget 5s
+./babel -serve 127.0.0.1:8080 -profile deepseek \
+  -upstream-openai https://api.openai.com \
+  -upstream-anthropic https://api.anthropic.com \
+  -upstream-gemini https://generativelanguage.googleapis.com \
+  -dry-run -compile-budget 5s
 ./babel -proxy-status -serve 127.0.0.1:8080
 
 curl http://127.0.0.1:8080/api/compile \
@@ -85,20 +101,23 @@ curl http://127.0.0.1:8080/api/compile \
   -d '{"text":"你的提示词","strategy":"auto","strict_gate":true}'
 ```
 
+Homebrew（macOS/Linux）与 Scoop（Windows）打包清单位于 [packaging/](packaging/)。
+
 ## 透明代理
 
-在模型配置中填写最终服务基址 `upstream_url`，客户端连接本机对应入口：
+在模型配置中填写默认上游 `upstream_url`，或分别指定多协议专属上游 `upstream_openai` / `upstream_anthropic` / `upstream_gemini`，客户端连接本机对应入口：
 
 | 协议 | 入口 | 调用方携带的上游认证 | 行为 |
 | --- | --- | --- | --- |
-| OpenAI Chat | `/v1/chat/completions` | `Authorization` 或 `api-key` | 压缩 `system`/`user` 与工具描述 |
+| OpenAI Chat | `/v1/chat/completions` | `Authorization` 或 `api-key` | 压缩 `system`/`user` 与工具描述；保护 `prompt_cache_key` / `prompt_cache_retention` |
 | OpenAI Responses | `/v1/responses` | `Authorization` 或 `api-key` | 压缩 `instructions`/`input` 与工具描述 |
-| Anthropic | `/v1/messages` | `x-api-key` 或 `Authorization` | 压缩 `system`/`user` 与工具描述 |
-| 其他端点 | `/v1/*`（如 `/v1/models`、`/v1/messages/count_tokens`、`/v1/embeddings`） | 同上 | 零解析流式透传 |
+| Anthropic | `/v1/messages` | `x-api-key` 或 `Authorization` | 压缩 `system`/`user` 与工具描述；保护 `cache_control` 前缀 |
+| Gemini | `/v1beta/models/*:generateContent` | `x-goog-api-key`、`Authorization` 或 `?key=` | 压缩 `systemInstruction` 与 `contents`；保护 `cachedContent` 前缀 |
+| 其他端点 | `/v1/*`、`/v1beta/*`（如 `/v1/models`、`/v1/embeddings`） | 同上 | 零解析流式透传 |
 
 **编译使用已保存方案，最终执行使用请求体中的 `model`。** 上游 Key 必须由调用方提供，代理不会借用编译 Key。
 
-代理只替换对应文本字段，保留消息角色、工具结构、查询参数与业务请求头；模型响应（含长 SSE 流）直接透传，不额外回译。支持 `X-Babel-Dry-Run: true` 零风险观察模式、`X-Babel-Bypass: 1` 单次旁路、`X-Babel-Compile-Budget` 编译延迟预算、`X-Babel-Skip-Cache-Control: true` 保护上游 Prompt Cache、Web 代理策略实时切换、单条日志耗时/策略标记与一键复制脱敏诊断包、`POST /api/config` (`action: "clear_cache"`) /「模型配置」内清空运行时缓存，以及 `GET /healthz` 滚动 P50/P95 延迟与 `<= 2s` 达标统计。[完整接入与回退规则](docs/usage/validation.md#4-代理使用)。
+代理只替换对应文本字段，保留消息角色、工具结构、查询参数与业务请求头；模型响应（含长 SSE 流）直接透传，不额外回译。服务端默认开启上游 Prompt Cache 前缀保护（`skip_cache_control=true`，保护 `cache_control` / `prompt_cache_key` / `cachedContent`），并配套持久化校验缓存（`valcache-v1`）与分块级增量缓存。真实成本闭环通过 `GET /healthz`、`GET /api/logs`、`-proxy-status` 与 Web 看板输出 `compiler_total_tokens`、`net_saved_tokens`、`upstream_cached_tokens` 与 `break_even_reached`。同时支持 `X-Babel-Dry-Run: true`、`X-Babel-Bypass: 1`、`X-Babel-Compile-Budget`、`X-Babel-Skip-Cache-Control`、运行时清空缓存与 `POST /api/shutdown` 优雅退出。[完整接入与回退规则](docs/usage/validation.md#4-代理使用)。
 
 ### 为什么调用编译器反而能省钱？（成本与回本账）
 
@@ -128,6 +147,7 @@ curl http://127.0.0.1:8080/api/compile \
    ```
 3. **Ollama 本地零编译成本**：右上角「模型配置中心」填入 BaseURL `http://127.0.0.1:11434/v1/chat/completions`、API Key `ollama`、Model `qwen2.5:7b`（`upstream_url` 仍填你的云端主力模型服务）。
 4. **Cursor / Cline / Cherry Studio**：将 Base URL 指向 `http://127.0.0.1:8080/v1`（或 `http://127.0.0.1:8080`）；若客户端附带浏览器 `Origin` 头，启动时加上 `BABEL_PROXY_ALLOWED_ORIGINS="http://localhost:3000"`。
+5. **一键包装运行 / Gemini CLI**：终端运行 `babel wrap -- claude` / `babel wrap -- codex` / `babel wrap -- gemini`（或手动设置 `export GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:8080"`）。
 
 ### Docker Sidecar 部署
 
@@ -151,6 +171,14 @@ go run ./cmd/babel-eval --live pipeline \
   --limit 10 --max-requests 20 \
   --output eval/results/live.jsonl
 go run ./cmd/babel-eval report eval/results/live.jsonl -output eval/results/live.html
+
+# 评测下游大模型消费任务等价性（原 Prompt 与编译后 Prompt 的任务通过率与 Token 净节省）：
+go run ./cmd/babel-eval parity
+go run ./cmd/babel-eval parity --live \
+  --endpoint http://127.0.0.1:8080 --profile default \
+  --consumer-endpoint https://api.openai.com --consumer-model gpt-4o-mini \
+  --consumer-key-env OPENAI_API_KEY --max-requests 15 \
+  --output eval/results/parity.jsonl
 ```
 
 更多参数与自建测试集规范见 [eval/README.md](eval/README.md)。

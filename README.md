@@ -72,12 +72,28 @@ Run these commands in the extracted folder; on Windows, use `.\babel.exe` in pla
 
 # Validate an existing candidate file without re-generating
 ./babel -validate-candidate compiled.txt -json -f prompt.md
+
+# One-command agent proxy wrapper (auto-starts/reuses proxy and exports OPENAI / ANTHROPIC / GOOGLE_GEMINI_BASE_URL)
+./babel wrap -- claude
+./babel wrap -profile deepseek -upstream-gemini https://generativelanguage.googleapis.com -- gemini
+
+# Store keys by environment variable name without writing secrets to disk
+./babel -save-config -profile deepseek -api-key env:DEEPSEEK_API_KEY -base-url https://api.deepseek.com/chat/completions -model deepseek-flash
+
+# Batch directory compilation (atomic write on pass, -diff on stderr, shell completions)
+./babel -glob 'prompts/**/*.md' -out-dir dist/prompts -gate -json
+./babel -f prompt.md -diff > prompt.babel.txt
+./babel -completion zsh
 ```
 
-Start a fixed port with session-level CLI proxy options (profile, upstream URL, Dry-Run, compile budget) and inspect live proxy status:
+Start a fixed port with session-level CLI proxy options (profile, per-protocol upstream URLs, Dry-Run, compile budget) and inspect live proxy status / ROI ledger (stop cleanly via `POST /api/shutdown` or the Web UI button):
 
 ```bash
-./babel -serve 127.0.0.1:8080 -profile deepseek -upstream-url https://api.openai.com/v1 -dry-run -compile-budget 5s
+./babel -serve 127.0.0.1:8080 -profile deepseek \
+  -upstream-openai https://api.openai.com \
+  -upstream-anthropic https://api.anthropic.com \
+  -upstream-gemini https://generativelanguage.googleapis.com \
+  -dry-run -compile-budget 5s
 ./babel -proxy-status -serve 127.0.0.1:8080
 
 curl http://127.0.0.1:8080/api/compile \
@@ -85,20 +101,23 @@ curl http://127.0.0.1:8080/api/compile \
   -d '{"text":"Your prompt","strategy":"auto","strict_gate":true}'
 ```
 
+Homebrew and Scoop package manifests are also provided in [packaging/](packaging/).
+
 ## Transparent proxy
 
-Set the final service's base URL as `upstream_url` in the model settings, then point your client at the corresponding local endpoint:
+Set a default `upstream_url` or dedicated per-protocol upstreams (`upstream_openai`, `upstream_anthropic`, `upstream_gemini` or CLI/env overrides) in Model Settings, then point your client at the corresponding local endpoint:
 
 | Protocol | Endpoint | Upstream authentication supplied by the caller | Behavior |
 | --- | --- | --- | --- |
-| OpenAI Chat | `/v1/chat/completions` | `Authorization` or `api-key` | Compresses `system`, `user` and tool descriptions |
+| OpenAI Chat | `/v1/chat/completions` | `Authorization` or `api-key` | Compresses `system`, `user` and tool descriptions; protects `prompt_cache_key` / `prompt_cache_retention` |
 | OpenAI Responses | `/v1/responses` | `Authorization` or `api-key` | Compresses `instructions`, `input` and tool descriptions |
-| Anthropic | `/v1/messages` | `x-api-key` or `Authorization` | Compresses `system`, `user` and tool descriptions |
-| Other endpoints | `/v1/*` (e.g. `/v1/models`, `/v1/messages/count_tokens`, `/v1/embeddings`) | Same as above | Zero-parse streaming passthrough |
+| Anthropic | `/v1/messages` | `x-api-key` or `Authorization` | Compresses `system`, `user` and tool descriptions; protects `cache_control` prefixes |
+| Gemini | `/v1beta/models/*:generateContent` | `x-goog-api-key`, `Authorization`, or `?key=` | Compresses `systemInstruction` & `contents`; protects `cachedContent` prefixes |
+| Other endpoints | `/v1/*`, `/v1beta/*` (e.g. `/v1/models`, `/v1/embeddings`) | Same as above | Zero-parse streaming passthrough |
 
 **Compilation uses the saved profile; final execution uses `model` from the request body.** The caller must provide the upstream key; the proxy never borrows the compiler key.
 
-The proxy replaces only eligible text fields while preserving roles, tool schemas, query strings and client headers; model responses (including long SSE streams) pass through directly without re-translation. Supports `X-Babel-Dry-Run: true` (zero-risk ROI observation mode), `X-Babel-Bypass: 1`, `X-Babel-Compile-Budget`, `X-Babel-Skip-Cache-Control: true`, live Web UI policy toggles, per-log latency/strategy badges and redacted diagnostic bundles, runtime cache clearing via Model Settings or `POST /api/config` (`action: "clear_cache"`), and rolling P50/P95 compile latency + `<= 2s` SLA metrics on `GET /healthz`. [Full setup and fallback rules (Chinese)](docs/usage/validation.md#4-代理使用).
+The proxy replaces only eligible text fields while preserving roles, tool schemas, query strings and client headers; model responses (including long SSE streams) pass through directly without re-translation. Prompt cache prefix protection (`skip_cache_control` server default `true` for `cache_control`, OpenAI `prompt_cache_key`, and Gemini `cachedContent`), persistent validation caching (`valcache-v1`), and chunk-level incremental caching avoid redundant rewrites and cache invalidation. Real ROI accounting tracks compiler tokens consumed vs. consumer tokens saved (`net_saved_tokens`, `upstream_cached_tokens`, `break_even_reached`) on `GET /healthz`, `GET /api/logs`, `-proxy-status`, and the Web UI telemetry bar. Supports `X-Babel-Dry-Run: true`, `X-Babel-Bypass: 1`, `X-Babel-Compile-Budget`, `X-Babel-Skip-Cache-Control`, runtime cache clearing, and graceful shutdown (`POST /api/shutdown`). [Full setup and fallback rules (Chinese)](docs/usage/validation.md#4-代理使用).
 
 ### Why It Saves Money (Break-Even Economics)
 
@@ -128,6 +147,7 @@ Not ready to rewrite live production prompts? Enable **Dry-Run 观察模式** in
    ```
 3. **Zero-Cost Local Compiler (Ollama)**: In Model Settings set BaseURL `http://127.0.0.1:11434/v1/chat/completions`, API Key `ollama`, Model `qwen2.5:7b` (and keep `upstream_url` pointed at your cloud provider).
 4. **Cursor / Cline / Cherry Studio**: Set your OpenAI/Anthropic base URL to `http://127.0.0.1:8080/v1` (or `http://127.0.0.1:8080`); if a desktop/web client sends a browser `Origin` header, start Babel with `BABEL_PROXY_ALLOWED_ORIGINS="http://localhost:3000"`.
+5. **One-Command Wrapper / Gemini CLI**: Run `babel wrap -- claude` / `babel wrap -- codex` / `babel wrap -- gemini` (or manually set `export GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:8080"`).
 
 ### Docker Sidecar
 
@@ -151,6 +171,14 @@ go run ./cmd/babel-eval --live pipeline \
   --limit 10 --max-requests 20 \
   --output eval/results/live.jsonl
 go run ./cmd/babel-eval report eval/results/live.jsonl -output eval/results/live.html
+
+# Measure downstream answer parity (baseline vs. compiled system prompt) offline or live:
+go run ./cmd/babel-eval parity
+go run ./cmd/babel-eval parity --live \
+  --endpoint http://127.0.0.1:8080 --profile default \
+  --consumer-endpoint https://api.openai.com --consumer-model gpt-4o-mini \
+  --consumer-key-env OPENAI_API_KEY --max-requests 15 \
+  --output eval/results/parity.jsonl
 ```
 
 See [eval/README.md](eval/README.md) for all flags and reporting options.

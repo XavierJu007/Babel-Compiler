@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,9 +17,6 @@ import (
 	"syscall"
 	"time"
 )
-
-//go:embed index.html
-var indexHTML string
 
 var (
 	serverShutdownMu sync.Mutex
@@ -77,6 +73,9 @@ func newServerMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	for _, path := range posterAssetPaths() {
 		mux.HandleFunc(path, servePosterAsset)
+	}
+	for _, path := range uiAssetPaths() {
+		mux.HandleFunc(path, serveUIAsset)
 	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {

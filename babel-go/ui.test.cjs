@@ -4,13 +4,14 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
-const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
-// Parse the whole shipped script, then run application functions without the
-// decorative canvas animation, startup network requests, or polling timers.
-new vm.Script(script, { filename: 'index.html' });
-const app = 'let isOverdrive = false;\n' + script.slice(
-    script.indexOf('// ==================== 2.'), script.lastIndexOf('    setInterval('));
+const html = fs.readFileSync(path.join(__dirname, 'ui', 'index.html'), 'utf8');
+const uiModuleNames = ['canvas.js', 'domains.js', 'config.js', 'compiler.js', 'proxy.js', 'bootstrap.js'];
+const uiModuleSources = uiModuleNames.map(name => fs.readFileSync(path.join(__dirname, 'ui', name), 'utf8'));
+const script = uiModuleSources.join('\n');
+// Parse the whole shipped script modules, then run application functions without
+// the decorative canvas animation, startup network requests, or polling timers.
+new vm.Script(script, { filename: 'ui/app.js' });
+const app = 'let isOverdrive = false;\n' + uiModuleSources.slice(1, 5).join('\n');
 
 class Element {
     constructor(tagName = 'div') {
@@ -1296,7 +1297,7 @@ function findElements(root, predicate) {
     return hits;
 }
 
-test('empty proxy logs render 4 quickstart recipes without placeholder text', async () => {
+test('empty proxy logs render 5 quickstart recipes including babel wrap & Gemini without placeholder text', async () => {
     const { context, get } = setup([{ data: { logs: [], proxy_speed: { dry_run: false, compile_budget: '5s', async_warmup: true, warmup_user_min_hits: 2 } } }]);
     await context.loadLogs();
     const text = get('logsContainer').textContent;
@@ -1305,6 +1306,8 @@ test('empty proxy logs render 4 quickstart recipes without placeholder text', as
     assert.match(text, /Codex CLI/);
     assert.match(text, /Ollama/);
     assert.match(text, /Cursor \/ Cline \/ Cherry Studio/);
+    assert.match(text, /babel wrap -- claude/);
+    assert.match(text, /GOOGLE_GEMINI_BASE_URL/);
     assert.match(text, /127\.0\.0\.1:8080\/v1/);
 
     context.toggleQuickstartPanel(true);
@@ -1394,7 +1397,11 @@ test('dry-run proxy logs render banner, ROI chips, policy updates, and redacted 
 });
 
 test('frontend stays free of pictograph emojis and exposes clean endpoint copy + status labels', async () => {
-    assert.equal(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{23F0}-\u{23FF}]/u.test(html), false, 'index.html must not contain pictograph emojis');
+    const uiDir = path.join(__dirname, 'ui');
+    for (const fileName of fs.readdirSync(uiDir)) {
+        const content = fs.readFileSync(path.join(uiDir, fileName), 'utf8');
+        assert.equal(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{23F0}-\u{23FF}]/u.test(content), false, `ui/${fileName} must not contain pictograph emojis`);
+    }
     const { context, get } = setup();
     get('proxyEndpointOpenAI').textContent = 'http://127.0.0.1:8080/v1';
     let copiedEndpoint = '';
@@ -1872,4 +1879,83 @@ test('proxy telemetry renders P50/P95 latency, cache hit ratio, per-log elapsed 
     assert.match(get('logsContainer').textContent, /耗时 410ms/);
     const diag = context.buildProxyDiagnosticReport(logsPayload.logs[0]);
     assert.match(diag, /Strategy: llm_compile \| Elapsed: 410ms/);
+});
+
+test('shutdownLocalService confirms before posting /api/shutdown and updates button state cleanly', async () => {
+    const cancelled = setup([]);
+    cancelled.context.confirm = () => false;
+    await cancelled.context.shutdownLocalService();
+    assert.equal(cancelled.requests.length, 0);
+
+    const confirmed = setup([{ data: { status: 'shutting_down' } }]);
+    confirmed.context.confirm = () => true;
+    await confirmed.context.shutdownLocalService();
+    assert.equal(confirmed.requests.length, 1);
+    assert.equal(confirmed.requests[0].url, '/api/shutdown');
+    assert.equal(confirmed.requests[0].options.method, 'POST');
+    assert.equal(confirmed.requests[0].options.headers['Content-Type'], 'application/json');
+    assert.equal(confirmed.get('shutdownServiceBtn').textContent, '服务已停止');
+    assert.equal(confirmed.get('shutdownServiceBtn').disabled, true);
+});
+
+test('multi-upstream fields and env:VAR key helper load, save, and persist cleanly', async () => {
+    const initial = configFixture({
+        api_key_masked: 'env:MY_GATEWAY_KEY',
+        has_api_key: true,
+        upstream_openai: 'https://openai.example',
+        upstream_anthropic: 'https://anthropic.example',
+        upstream_gemini: 'https://gemini.example'
+    });
+    const refreshed = configFixture({
+        api_key_masked: 'env:NEW_KEY',
+        has_api_key: true,
+        upstream_openai: 'https://oai2.example',
+        upstream_anthropic: 'https://ant2.example',
+        upstream_gemini: 'https://gem2.example'
+    });
+    const { context, get, requests, storage } = setup([
+        { data: initial },
+        { data: { status: 'ok' } },
+        { data: refreshed }
+    ]);
+    await context.loadInitConfig();
+    assert.equal(get('cfgUpstreamOpenAI').value, 'https://openai.example');
+    assert.equal(get('cfgUpstreamAnthropic').value, 'https://anthropic.example');
+    assert.equal(get('cfgUpstreamGemini').value, 'https://gemini.example');
+    assert.match(get('cfgApiKey').placeholder, /env:MY_GATEWAY_KEY/);
+
+    get('cfgApiKey').value = 'env:NEW_KEY';
+    get('cfgUpstreamOpenAI').value = 'https://oai2.example';
+    get('cfgUpstreamAnthropic').value = 'https://ant2.example';
+    get('cfgUpstreamGemini').value = 'https://gem2.example';
+    await context.saveProfileConfig();
+
+    const saveBody = JSON.parse(requests[1].options.body);
+    assert.equal(saveBody.api_key, 'env:NEW_KEY');
+    assert.equal(saveBody.upstream_openai, 'https://oai2.example');
+    assert.equal(saveBody.upstream_anthropic, 'https://ant2.example');
+    assert.equal(saveBody.upstream_gemini, 'https://gem2.example');
+    assert.equal(JSON.parse(storage.get('babel_dsl_backup_v2')).upstream_gemini, 'https://gem2.example');
+});
+
+test('renderProxyMetrics displays real ROI chips, prefix protection count, and GEMINI protocol badges', async () => {
+    const { context, get } = setup([{
+        data: {
+            proxy_speed: { dry_run: false, async_warmup: true, local_fast_path: true, skip_cache_control: true, compile_budget: '5s', warmup_user_min_hits: 1 },
+            metrics: { requests_total: 4, adopted_total: 2, cache_prefix_protected_total: 3, adopted_saved_tokens_total: 600, adopted_orig_tokens_total: 1200 },
+            roi: { compiler_calls: 2, compiler_total_tokens: 180, adopted_saved_tokens: 600, net_saved_tokens: 420, upstream_cached_tokens: 950, break_even_reached: true },
+            logs: [{
+                id: 'gem-1', timestamp: '12:00:00', protocol: 'gemini', role: 'system',
+                decision: 'adopted', reason: 'ok', original: 'original system prompt', compiled: 'compressed',
+                validation_method: 'local_checks'
+            }]
+        }
+    }]);
+    await context.loadLogs();
+    const metricsText = get('proxyMetricsBar').textContent;
+    assert.match(metricsText, /前缀保护 3/);
+    assert.match(metricsText, /编译消耗 180 tok \(2 次\)/);
+    assert.match(metricsText, /净省 \+420 tok · 已回本/);
+    assert.match(metricsText, /上游缓存命中 950 tok/);
+    assert.match(get('logsContainer').textContent, /GEMINI/);
 });

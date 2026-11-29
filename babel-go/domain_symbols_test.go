@@ -69,7 +69,7 @@ func TestPrivateAndRedefinedSymbolsAreRejected(t *testing.T) {
 }
 
 func TestQuickInsertSymbolsAreAvailableToDomainEditor(t *testing.T) {
-	html, err := os.ReadFile("index.html")
+	html, err := os.ReadFile(filepath.Join("ui", "index.html"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -139,3 +139,15 @@
   2. `auto-deepseek-v4-1-flash` 在无思考模式下执行非缓存 CLI `-gate` 审计时，对已缓存 `已支付未发货|已签收<=7d且未拆封` 这类混合布尔优先级表达偶发保守疑虑；服务/代理模式对通过校验的候选启用生成+校验双缓存（`0ms` 命中），规避重复随机判定。
   3. 超过 1500 字的多章长文在单波并行下受 `TTFT ~1.1s` 与 `~170 tok/s` 解码吞吐物理限制，冷启动全章生成+全文对照审计无法压入 `<=2s`，但常规单段提示词 `compile_stage` 稳定保持 `P50 ~1.17s / P95 ~1.53s`，代理热缓存命中为 `0ms`。
   4. `eval/cases.jsonl` 仍为助手草拟待人工复核集合，且上述精确 `o200k_base`/`cl100k_base` 计数与案例通过率不代表跨模型计费账单或完整语义形式化证明。
+
+## 后 v1.0.0 工程与生态 7 项全面升级（`dev` 分支）
+
+在 `v1.0.0` 版本基础上按 P0–P2 优先级落地全套工程优化：
+
+1. **上游 Prompt Cache 前缀保护与持久化校验缓存（P0-1）**：服务端默认启用 `proxySkipCacheControl = true`，识别并跳过含 OpenAI `prompt_cache_key` / `prompt_cache_retention`、Anthropic `cache_control` 与 Gemini `cachedContent` 前缀，新增 `cache_prefix_protected_total` 计数；[validation_cache.go](../../babel-go/validation_cache.go) 实现带 schema `valcache-v1`、`PromptHash` 与过期时间校验的持久化 `babel.valcache.json`。
+2. **分块级增量缓存（P1-5）**：[chunk_compile.go](../../babel-go/chunk_compile.go) 使用与分块总数解耦的 `chunk-v1:` 键和 `chunkHint`，单章微调时未改动章节直接命中旧缓存。
+3. **原生 Gemini 代理与按协议多上游分流（P0-2）**：[config.go](../../babel-go/config.go) 支持 `upstream_openai`、`upstream_anthropic`、`upstream_gemini`、`BABEL_UPSTREAM_*` 与对应 CLI/Web 表单字段；新增 [proxy_gemini.go](../../babel-go/proxy_gemini.go) 完整支持 `/v1beta/models/*:generateContent`（`cachedContent` 保护、SSE `usageMetadata` 解析、`?key=` URL 查询密钥脱敏）。
+4. **真实净 ROI 成本闭环（P0-3）**：精确累计 `compiler_calls`、`compiler_prompt_tokens`、`compiler_completion_tokens`、`upstream_cached_tokens` 与 `net_saved_tokens` / `break_even_reached`，透出至 `/healthz`、`/api/logs`、`-proxy-status` 与 Web 代理遥测条。
+5. **终端高阶工作流、环境变量密钥引用与跨平台包管理（P1-4）**：新增 `babel wrap [--] <cmd>`（自动拉起/复用透明代理并注入多协议 `*_BASE_URL` 与状态感知 EXIT 透传）、`env:VAR_NAME` 引用避免磁盘明文密钥、`-glob` + `-out-dir` 递归批量编译、`-diff` stderr 统一对照、`-completion bash|zsh|powershell`，以及 Homebrew/Scoop 配方（[packaging/](../../packaging/)）。
+6. **前后端模块化拆分与优雅停机（P1-6）**：后端拆出 `guards_numeric.go` / `guards_modal.go` / `guards_literal.go` 与 `proxy_openai.go` / `proxy_anthropic.go` / `proxy_responses.go`；前端将原 `4774` 行单体 HTML 拆为 `babel-go/ui/` 下 HTML + CSS + 6 个原生 JS 模块并通过 [ui_assets.go](../../babel-go/ui_assets.go) `//go:embed ui/*` 白名单内嵌（零额外构建工具，保持单二进制与 `ui.test.cjs` 73/73、`ui-theme.test.cjs` 全绿）；新增受环回守卫保护的 `POST /api/shutdown` 与 Web 顶栏「停止服务」按钮。
+7. **下游消费任务等价性评测基准（P2-7）**：新增 `babel-eval parity`（离线 + `--live`）与 10 例多语言多领域基准集 [eval/parity_cases.jsonl](../../eval/parity_cases.jsonl)，实测验证压缩前后下游模型在真实任务指令上的输出等价率与净 Token 收益。

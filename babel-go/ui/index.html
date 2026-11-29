@@ -1,0 +1,629 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#050916">
+    <title>Babel Compiler — 高密度语义编译</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230d1017'/%3E%3Crect x='2' y='2' width='60' height='60' rx='12' fill='none' stroke='%2338bdf8' stroke-opacity='0.38' stroke-width='2'/%3E%3Cpolygon points='32,12 12,50 52,50' fill='%2338bdf8' fill-opacity='0.14' stroke='%237dd3fc' stroke-width='4' stroke-linejoin='round'/%3E%3Cline x1='32' y1='12' x2='32' y2='50' stroke='%2338bdf8' stroke-width='3'/%3E%3Cline x1='21' y1='35' x2='43' y2='35' stroke='%237dd3fc' stroke-width='3.2' stroke-linecap='round'/%3E%3C/svg%3E">
+    <link rel="stylesheet" href="/ui/styles.css">
+</head>
+<body>
+<!-- 海报柔光氛围底层 + 轻量星尘画布 + 纯享背景展示框 -->
+<div class="ambient-poster" aria-hidden="true">
+    <img src="/assets/babel-poster.png" alt="" decoding="async">
+</div>
+<canvas id="bg-canvas" aria-hidden="true"></canvas>
+<div class="zen-poster" aria-hidden="true">
+    <div class="zen-frame">
+        <img src="/assets/babel-poster.png" alt="" decoding="async">
+    </div>
+    <div class="zen-caption">Babel Compiler · Press Esc to Return</div>
+</div>
+
+<!-- 顶部导航栏 -->
+<header class="topbar">
+    <div class="topbar-left">
+        <div class="brand" aria-label="Babel Compiler">
+            <div class="brand-emblem" aria-hidden="true">
+                <svg viewBox="0 0 24 24">
+                    <path d="M12 3 4 20h16L12 3Z"/>
+                    <path d="M12 3v17"/>
+                    <path d="M7.5 13h9"/>
+                </svg>
+            </div>
+            <span class="brand-wordmark">
+                <span class="brand-title">BABEL</span>
+                <span class="brand-sub">SEMANTIC COMPILER</span>
+            </span>
+        </div>
+
+        <nav id="mainNav" class="nav-tabs ui-fade" aria-label="工作台视图">
+            <button id="tabBtnCompiler" class="nav-tab active" aria-current="page" onclick="switchTab('compiler')">
+                <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m18 16 4-4-4-4"/><path d="m6 8-4 4 4 4"/><path d="m14.5 4-5 16"/></svg>
+                <span>提示词编译</span>
+            </button>
+            <button id="tabBtnProxy" class="nav-tab" onclick="switchTab('proxy')">
+                <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/></svg>
+                <span>透明代理透视</span>
+                <span id="logCountBadge" class="badge-count hidden">0</span>
+            </button>
+        </nav>
+    </div>
+
+    <div class="topbar-right">
+        <button id="zenToggleBtn" class="btn btn-zen" aria-pressed="false" onclick="toggleZenMode()">
+            <span id="zenIcon" class="zen-indicator" aria-hidden="true"></span>
+            <span id="zenText">纯享背景</span>
+        </button>
+
+        <div id="headerControls" class="topbar-right ui-fade">
+            <button class="btn btn-cyan" onclick="toggleDomainModal(true)">
+                <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+                <span>领域表达库</span>
+            </button>
+
+            <div class="profile-pill">
+                <span class="profile-dot" aria-hidden="true"></span>
+                <span style="color: var(--text-muted)">方案</span>
+                <select id="headerProfileSelect" aria-label="当前模型方案" onchange="quickSwitchProfile(this.value)"></select>
+                <span id="headerModelBadge" class="model-tag"></span>
+            </div>
+
+            <button class="btn btn-emerald" onclick="toggleConfigModal(true)">
+                <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+                <span>模型配置</span>
+            </button>
+
+            <button id="shutdownServiceBtn" type="button" class="btn btn-danger" onclick="shutdownLocalService()" title="安全停止本机 Babel 服务与透明代理">
+                <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+                <span>停止服务</span>
+            </button>
+        </div>
+    </div>
+</header>
+
+<!-- 视图 1：手动符号编译器 -->
+<main id="viewCompiler" class="workspace ui-fade">
+    <section class="glass-card brand-banner" aria-labelledby="workspaceTitle">
+        <h1 id="workspaceTitle" class="sr-only">Babel Compiler — 高密度自然语言提示词编译与透明代理</h1>
+        <div class="banner-meta-bar">
+            <div class="banner-meta-left">
+                <div class="banner-flow">INPUT <span aria-hidden="true">→</span> BABEL</div>
+                <span class="banner-divider" aria-hidden="true"></span>
+                <span class="banner-tagline">短文本/JSON &lt;1ms 本地处理 · 长文本并行分块流式编译 · 支持 OpenAI / Anthropic 透明代理</span>
+            </div>
+            <div class="pane-actions">
+                <button id="toggleOperatorsBtn" type="button" class="btn" onclick="toggleOperatorBar()" aria-expanded="false">公共符号</button>
+                <select id="demoPresetSelect" class="select-dark" aria-label="选择示例模板" style="padding: 4px 8px; font-size: 12px;">
+                    <option value="sop" selected>长篇 SOP (数值+否定密集)</option>
+                    <option value="agent">编程 Agent 规范 (英文)</option>
+                    <option value="json">格式化 JSON Schema (&lt;1ms)</option>
+                    <option value="short">短约束直通样本 (&lt;1ms)</option>
+                </select>
+                <button type="button" class="btn btn-gold" onclick="fillDemoText(document.getElementById('demoPresetSelect').value)">
+                    <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+                    <span>填入测试样本</span>
+                </button>
+            </div>
+        </div>
+    </section>
+
+    <!-- 公共逻辑符号速查栏（默认收起，按需展开） -->
+    <div id="operatorBar" class="glass-card operator-bar hidden">
+        <div class="operator-list">
+            <span class="op-title">
+                <span>公共符号</span>
+            </span>
+            <button type="button" class="op-chip" onclick="insertOperator('∵')"><code>∵</code>因为</button>
+            <button type="button" class="op-chip" onclick="insertOperator('⇒')"><code>⇒</code>逻辑蕴涵</button>
+            <button type="button" class="op-chip" onclick="insertOperator('∧')"><code>∧</code>且</button>
+            <button type="button" class="op-chip" onclick="insertOperator('∨')"><code>∨</code>或</button>
+            <button type="button" class="op-chip" onclick="insertOperator('¬')"><code>¬</code>命题否定</button>
+            <button type="button" class="op-chip" onclick="insertOperator('∈')"><code>∈</code>属于</button>
+            <button type="button" class="op-chip" onclick="insertOperator('∉')"><code>∉</code>不属于</button>
+            <button type="button" class="op-chip" onclick="insertOperator('∅')"><code>∅</code>空集合</button>
+            <button type="button" class="op-chip" onclick="insertOperator('∀')"><code>∀</code>全部</button>
+            <button type="button" class="op-chip" onclick="insertOperator('∃')"><code>∃</code>存在</button>
+            <button type="button" class="op-chip" onclick="insertOperator('⇔')"><code>⇔</code>当且仅当</button>
+            <button type="button" class="op-chip" onclick="insertOperator('>=')"><code>&gt;=</code>大于等于</button>
+        </div>
+    </div>
+
+    <div class="glass-card domain-select-bar">
+        <div class="domain-choices">
+            <span class="form-label">领域（可多选）</span>
+            <div id="domainChoices" class="domain-choices"><span class="domain-note">正在加载领域…</span></div>
+            <button type="button" class="link-btn" onclick="toggleDomainModal(true)">编辑领域词条</button>
+        </div>
+        <div id="domainSelectionHint" class="domain-note">固定编译为高密度巴别语：关系·条件·约束；公共表达始终参与，专业词条按原文选取。</div>
+        <details class="compile-settings">
+        <summary>计数与校验选项 <span>默认继承当前模型方案</span></summary>
+        <div class="form-grid-3">
+            <div class="form-group">
+                <label for="tokenEncodingSelect" class="form-label">本次目标 Token 编码</label>
+                <select id="tokenEncodingSelect" class="select-dark" onchange="updateCompileOptionsHint()">
+                    <option value="">继承方案</option>
+                    <option value="estimate">estimate · 启发式估算</option>
+                    <option value="cl100k_base">cl100k_base · 本地文本计数</option>
+                    <option value="o200k_base">o200k_base · 本地文本计数</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label for="validationModeSelect" class="form-label">本次校验方式</label>
+                <select id="validationModeSelect" class="select-dark" onchange="updateCompileOptionsHint()">
+                    <option value="">继承方案</option>
+                    <option value="compare">compare · 原文与候选对照</option>
+                    <option value="blind">blind · 独立盲读后对照</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label for="readerProfileSelect" class="form-label">本次盲读阅读器方案</label>
+                <select id="readerProfileSelect" class="select-dark" onchange="updateCompileOptionsHint()">
+                    <option value="">继承方案</option>
+                    <option value="same">与编译方案相同</option>
+                </select>
+            </div>
+        </div>
+        <div id="compileOptionsHint" class="domain-note">默认 estimate；目标编码由用户确认，不根据编译模型推测。</div>
+        </details>
+    </div>
+
+    <!-- 双栏语义编译工作台 -->
+    <div class="editor-grid">
+        <!-- 左侧输入 -->
+        <section class="glass-card pane pane-input">
+            <div class="pane-header">
+                <div class="pane-title-group">
+                    <span class="pane-dot" aria-hidden="true"></span>
+                    <label for="rawInput" class="pane-label">INPUT / 自然语言</label>
+                    <span id="inputCharCount" class="char-counter">0 字 · ~0 tok</span>
+                    <span id="routePreviewBadge" class="route-pill hidden" title="根据长度、结构和当前策略预判的执行路径"></span>
+                </div>
+                <div class="pane-actions">
+                    <button id="clearInputBtn" type="button" class="btn" onclick="clearCompileInput()" title="清空输入与当前结果">清空</button>
+                    <button id="pasteCompileBtn" type="button" class="btn" onclick="pasteAndCompile()" title="从剪贴板粘贴并立即编译">粘贴并编译</button>
+                    <select id="compileStrategy" class="select-dark" onchange="updateCompileOptionsHint()" title="auto：短文本(<180字或<80tok)与JSON走<1ms本地策略，超长文本(>2000字)自动并行；local：<1ms零LLM；deep：强制LLM" style="padding: 4px 8px; font-size: 12px;">
+                        <option value="auto" selected>自动策略 · 短直通/长并行</option>
+                        <option value="local">极速本地 · &lt;1ms</option>
+                        <option value="deep">深度语义 · LLM</option>
+                    </select>
+                    <label class="checkbox-label" title="由后端执行本地检查及所选校验；未通过或异常时保留候选供检查，透明代理回退原文。通过不代表完整语义证明。">
+                        <input id="verifyCheck" type="checkbox" checked onchange="updateCompileOptionsHint()"> 严格校验
+                    </label>
+                    <button id="runBtn" type="button" class="btn btn-primary" onclick="runCompile(false)" title="编译（Cmd/Ctrl + Enter）">编译</button>
+                    <button id="stopBtn" type="button" class="btn btn-danger hidden" onclick="cancelCompile()" title="中止正在进行的编译请求">停止</button>
+                </div>
+            </div>
+            <textarea id="rawInput" class="code-area" oninput="updateInputCount()" placeholder="在这里粘贴提示词、工作流程或 SOP。&#10;&#10;主体、条件、例外与约束，将被整理成紧凑的语义树。"></textarea>
+        </section>
+
+        <!-- 右侧输出 -->
+        <section class="glass-card pane pane-output">
+            <div class="pane-header">
+                <div class="pane-title-group">
+                    <span class="pane-dot output" aria-hidden="true"></span>
+                    <label for="dslOutput" class="pane-label emerald">OUTPUT / 巴别语</label>
+                    <span id="candidateBadge" class="inv-pill-neutral hidden" role="status" aria-live="polite"></span>
+                    <span id="statsBadge" class="stat-pill hidden"></span>
+                    <span id="latencySlaBadge" class="sla-pill hidden"></span>
+                    <span id="cacheBadge" class="cache-pill hidden">CACHE HIT</span>
+                </div>
+                <div class="pane-actions">
+                    <button id="forceDeepBtn" type="button" class="btn hidden" onclick="forceDeepCompile()" title="跳过短文本直通阈值，强制执行 LLM 语义编译">强制深度编译</button>
+                    <button id="forceBtn" type="button" class="btn" onclick="runCompile(true)" title="跳过本地缓存强制重新编译">重编译</button>
+                    <button id="historyToggleBtn" type="button" class="btn" onclick="toggleHistoryPanel()" aria-expanded="false">历史 (0)</button>
+                    <button id="copyBtn" type="button" class="btn btn-cyan" onclick="copyResult()" disabled>复制结果</button>
+                </div>
+            </div>
+            <div id="compileProgressBar" class="compile-progress hidden" role="status" aria-live="polite">
+                <div class="compile-progress-left">
+                    <span class="compile-progress-dot" aria-hidden="true"></span>
+                    <span id="compileProgressText">编译中...</span>
+                </div>
+                <span id="compileTimerText" class="compile-progress-timer">0.0s</span>
+            </div>
+            <textarea id="dslOutput" readonly class="code-area output" placeholder="用公开术语、符号和紧凑层级表达关系、条件与约束；无需额外图例..."></textarea>
+            <div id="invariantCapsules" class="capsules-bar hidden" aria-live="polite"></div>
+            <div id="auditBox" class="audit-bar hidden" role="status" aria-live="polite"></div>
+        </section>
+    </div>
+
+    <section id="historyPanel" class="glass-card history-panel hidden" aria-label="本地编译历史">
+        <div class="history-head">
+            <strong style="color: var(--text-primary);">最近编译记录（仅保存在当前浏览器）</strong>
+            <button type="button" class="btn" onclick="clearCompileHistory()">清空历史</button>
+        </div>
+        <div id="historyList" class="history-list"></div>
+    </section>
+
+    <footer class="workspace-footer">
+        <span>公开符号 · 自解释 · 混合语言 · 本地运行，零外部依赖</span>
+        <span>Cmd/Ctrl + Enter 编译</span>
+    </footer>
+</main>
+
+<!-- 视图 2：透明代理流量透视 -->
+<main id="viewProxy" class="workspace ui-fade hidden">
+    <div class="glass-card proxy-banner">
+        <div>
+            <div class="endpoint-row">
+                <div class="endpoint-chip">
+                    <span style="color: var(--accent-light)">OpenAI BaseURL:</span>
+                    <code id="proxyEndpointOpenAI" style="color: var(--accent-ice); user-select: all;">http://127.0.0.1:8080/v1</code>
+                    <button type="button" class="btn endpoint-copy-btn" onclick="copyEndpoint('proxyEndpointOpenAI', this)">复制</button>
+                </div>
+                <div class="endpoint-chip">
+                    <span style="color: var(--lilac)">Anthropic BaseURL:</span>
+                    <code id="proxyEndpointAnthropic" style="color: var(--lilac-soft); user-select: all;">http://127.0.0.1:8080</code>
+                    <button type="button" class="btn endpoint-copy-btn" onclick="copyEndpoint('proxyEndpointAnthropic', this)">复制</button>
+                </div>
+                <div class="endpoint-chip">
+                    <span style="color: var(--emerald-light)">Gemini BaseURL:</span>
+                    <code id="proxyEndpointGemini" style="color: var(--emerald-light); user-select: all;">http://127.0.0.1:8080</code>
+                    <button type="button" class="btn endpoint-copy-btn" onclick="copyEndpoint('proxyEndpointGemini', this)">复制</button>
+                </div>
+                <div id="circuitStatusPill" class="cb-pill cb-closed">熔断器 CLOSED</div>
+                <button id="resetCircuitBtn" type="button" class="btn btn-danger hidden" onclick="resetCircuitBreaker()">立即恢复编译</button>
+            </div>
+            <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.65;">
+                固定编译为高密度巴别语，校验通过且文本更短时才替换。支持 <code style="color: var(--accent-ice)">/v1/chat/completions</code>、<code style="color: var(--accent-ice)">/v1/responses</code>、<code style="color: var(--lilac-soft)">/v1/messages</code>、<code style="color: var(--emerald-light)">/v1beta/models/*</code>（Gemini）压缩与透传，终端也可用 <code style="color: var(--gold-soft)">babel wrap -- claude / codex / gemini</code> 一键接入。<code style="color: var(--gold-soft)">X-Babel-Dry-Run: 1</code> 仅观察算省钱，<code style="color: var(--gold-soft)">X-Babel-Domains</code> 选领域，<code style="color: var(--gold-soft)">X-Babel-Bypass: 1</code> 单次直通。
+            </p>
+            <div id="proxyMetricsBar" class="endpoint-row hidden" style="margin-top: 8px;"></div>
+        </div>
+
+        <div class="pane-actions">
+            <label class="checkbox-label">
+                <input id="redactCheck" type="checkbox" checked onchange="toggleLogRedaction(this.checked)"> 凭据自动脱敏
+            </label>
+            <label class="checkbox-label">
+                <input id="autoRefreshCheck" type="checkbox" checked> 自动刷新 (3s)
+            </label>
+            <button id="quickstartToggleBtn" type="button" class="btn" onclick="toggleQuickstartPanel()">60 秒接入指南</button>
+            <button id="proxyDryRunProbeBtn" type="button" class="btn" onclick="runProxyDryRunProbe()" title="向本机代理发送一条安全的 Dry-Run 探测请求验证链路">测试代理链路 (Dry-Run)</button>
+            <button type="button" class="btn btn-cyan" onclick="loadLogs()">立即刷新</button>
+            <button type="button" class="btn btn-danger" onclick="clearLogs()">清空记录</button>
+        </div>
+    </div>
+
+    <div id="dryRunBanner" class="glass-card dry-run-banner hidden" role="status" aria-live="polite">
+        <span><strong>Dry-Run 观察模式已开启：</strong>所有代理请求均 100% 原样转发给上游（零语义风险、零等待改写），后台继续测算可省 Token 与缓存命中收益。</span>
+        <button type="button" class="btn btn-cyan" onclick="updateProxyPolicyField({ dry_run: false })">切换为正式压缩</button>
+    </div>
+
+    <div id="proxyPolicyBar" class="glass-card policy-bar" aria-label="代理运行时策略">
+        <div class="policy-controls">
+            <strong style="color: var(--accent-ice); font-size: 12px;">代理策略</strong>
+            <label class="checkbox-label" title="开启后只观察算 ROI，请求正文 100% 原样转发">
+                <input id="policyDryRunCheck" type="checkbox" onchange="updateProxyPolicyField({ dry_run: this.checked })"> Dry-Run 观察模式
+            </label>
+            <label class="checkbox-label" title="跳过带有 cache_control 标记的前缀，避免破坏上游 Prompt Cache">
+                <input id="policySkipCacheCheck" type="checkbox" onchange="updateProxyPolicyField({ skip_cache_control: this.checked })"> 保护 cache_control
+            </label>
+            <label class="checkbox-label" title="允许压缩 OpenAI developer 角色消息">
+                <input id="policyCompressDevCheck" type="checkbox" onchange="updateProxyPolicyField({ compress_developer: this.checked })"> 压缩 developer
+            </label>
+            <label class="checkbox-label" title="冷启动先原文直通并在后台异步预热缓存">
+                <input id="policyAsyncWarmupCheck" type="checkbox" checked onchange="updateProxyPolicyField({ async_warmup: this.checked })"> 异步预热
+            </label>
+            <label class="checkbox-label" title="冷启动与纯JSON先做<1ms本地无损压缩即时生效，同时后台预热深度编译">
+                <input id="policyLocalFastCheck" type="checkbox" checked onchange="updateProxyPolicyField({ local_fast_path: this.checked })"> 本地快路径(&lt;1ms)
+            </label>
+            <label class="policy-inline-field" for="policyCompileBudgetSelect">
+                <span>编译预算</span>
+                <select id="policyCompileBudgetSelect" class="policy-mini-input" onchange="updateProxyPolicyField({ compile_budget: this.value })">
+                    <option value="off">off（无限等）</option>
+                    <option value="2s">2s</option>
+                    <option value="5s" selected>5s</option>
+                    <option value="10s">10s</option>
+                    <option value="30s">30s</option>
+                </select>
+            </label>
+            <label class="policy-inline-field" for="policyWarmupMinHitsInput">
+                <span>user 预热阈值</span>
+                <input id="policyWarmupMinHitsInput" type="number" min="0" max="10" step="1" value="2" class="policy-mini-input" style="width: 56px;" onchange="updateWarmupMinHitsPolicy(this)">
+            </label>
+        </div>
+        <span id="policySaveHint" style="color: var(--text-muted); font-size: 11.5px;"></span>
+    </div>
+
+    <div id="proxyQuickstartPanel" class="glass-card quickstart-panel hidden"></div>
+
+    <div id="proxyFilterBar" class="glass-card proxy-filter-bar" aria-label="代理记录筛选">
+        <div class="filter-pill-group">
+            <button id="filterBtn-all" type="button" class="filter-pill active" onclick="setProxyLogFilter('all')">全部</button>
+            <button id="filterBtn-adopted" type="button" class="filter-pill" onclick="setProxyLogFilter('adopted')">已采用(LLM)</button>
+            <button id="filterBtn-local_fast" type="button" class="filter-pill" onclick="setProxyLogFilter('local_fast')">本地快路径</button>
+            <button id="filterBtn-dry_run" type="button" class="filter-pill" onclick="setProxyLogFilter('dry_run')">Dry-Run</button>
+            <button id="filterBtn-kept_original" type="button" class="filter-pill" onclick="setProxyLogFilter('kept_original')">保留原文</button>
+            <button id="filterBtn-system_tools" type="button" class="filter-pill" onclick="setProxyLogFilter('system_tools')">仅 system/tools</button>
+        </div>
+        <div style="display: flex; align-items: center; gap: 10px;">
+            <input id="proxyLogSearchInput" type="search" class="policy-mini-input" style="min-width: 200px;" placeholder="按角色 / 原因 / 内容过滤..." oninput="renderFilteredProxyLogs()">
+            <span id="proxyFilterCount" class="domain-note"></span>
+        </div>
+    </div>
+
+    <div id="logsError" class="audit-bar is-error hidden" role="status" aria-live="polite"></div>
+    <div id="logsContainer" class="log-list"></div>
+</main>
+
+<!-- 领域表达库：逐词条编辑公开语义、适用条件与保留边界 -->
+<div id="domainModal" class="modal-backdrop hidden">
+    <div class="modal-box domains-wide" role="dialog" aria-modal="true" aria-labelledby="domainModalTitle" tabindex="-1">
+        <div class="modal-header">
+            <div>
+                <div id="domainModalTitle" class="modal-title cyan">
+                    <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+                    <span>领域表达库</span>
+                </div>
+                <div class="modal-sub">专业内置词典作为示例，可复制后自行编写。词条指导公共表达，最终文本无需词典或图例即可理解。</div>
+            </div>
+            <div class="pane-actions">
+                <button type="button" class="btn" onclick="reloadDomainLibrary()">从磁盘重载</button>
+                <button type="button" class="btn" onclick="toggleDomainModal(false)" aria-label="关闭领域表达库"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+            </div>
+        </div>
+        <div id="domainWarning" class="audit-bar is-error domain-status hidden" role="status"></div>
+        <div id="domainStatus" class="audit-bar domain-status hidden" role="status" aria-live="polite"></div>
+        <div class="domain-layout">
+            <div class="domain-sidebar">
+                <div class="domain-section-head">
+                    <span class="form-label">领域库</span>
+                    <button type="button" class="link-btn" onclick="prepareNewDomain()">+ 新建领域</button>
+                </div>
+                <div id="domainPackList" class="domain-row-list"></div>
+                <div class="domain-note">优先级：工作区覆盖 → 全局覆盖 → 内置。删除覆盖后，下一层同名领域重新生效。</div>
+            </div>
+            <div class="domain-form">
+                <div class="domain-section-head">
+                    <span class="form-label">当前词典</span>
+                    <button id="copyDomainBtn" type="button" class="btn btn-cyan" onclick="copyDomainPack()" disabled>复制为新词典</button>
+                </div>
+                <div class="form-grid-2">
+                    <div class="form-group">
+                        <label for="dmName" class="form-label">领域标识</label>
+                        <input id="dmName" class="form-input" maxlength="64" placeholder="例如 application-security" oninput="markDomainDirty()">
+                    </div>
+                    <div class="form-group">
+                        <label for="dmLabel" class="form-label">显示名称</label>
+                        <input id="dmLabel" class="form-input" maxlength="120" placeholder="例如 应用安全" oninput="markDomainDirty()">
+                    </div>
+                </div>
+                <div class="form-grid-2">
+                    <div class="form-group">
+                        <label for="dmVersion" class="form-label">词典版本</label>
+                        <input id="dmVersion" type="number" min="1" step="1" class="form-input" value="1" oninput="markDomainDirty()">
+                    </div>
+                    <div class="form-group">
+                        <label for="dmScope" class="form-label">保存位置</label>
+                        <select id="dmScope" class="form-input" onchange="updateDomainDeleteButton()">
+                            <option value="global">全局覆盖</option>
+                            <option value="workspace">工作区覆盖</option>
+                        </select>
+                    </div>
+                </div>
+                <div id="domainSourceInfo" class="domain-source"></div>
+                <div class="domain-section-head">
+                    <span class="form-label">词条</span>
+                    <button type="button" class="link-btn" onclick="addDomainEntry()">+ 新增词条</button>
+                </div>
+                <div id="domainEntryList" class="domain-entry-tabs"></div>
+                <div id="domainEntryEditor" class="domain-entry-editor">
+                    <div class="form-grid-2">
+                        <div class="form-group">
+                            <label for="deId" class="form-label">词条标识（仅内部管理）</label>
+                            <input id="deId" class="form-input" maxlength="128" oninput="updateDomainEntryField('id', this.value)">
+                        </div>
+                        <div class="form-group">
+                            <label for="deCanonical" class="form-label">公开术语 / 关系名称</label>
+                            <input id="deCanonical" class="form-input" maxlength="240" oninput="updateDomainEntryField('canonical', this.value)">
+                        </div>
+                    </div>
+                    <div class="form-grid-2">
+                        <div class="form-group">
+                            <label for="deAliases" class="form-label">等价表达候选（每行一项）</label>
+                            <textarea id="deAliases" rows="2" class="form-input" oninput="updateDomainEntryField('aliases', this.value)"></textarea>
+                        </div>
+                        <div class="form-group">
+                            <label for="deTriggers" class="form-label">相关关键词（用于选出词条，每行一项）</label>
+                            <textarea id="deTriggers" rows="2" class="form-input" oninput="updateDomainEntryField('triggers', this.value)"></textarea>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label for="deUseWhen" class="form-label">适用条件（必填，每行一项）</label>
+                        <textarea id="deUseWhen" rows="3" class="form-input" placeholder="何时可采用这个表达；何时必须保留原文" oninput="updateDomainEntryField('use_when', this.value)"></textarea>
+                    </div>
+                    <div class="form-grid-2">
+                        <div class="form-group">
+                            <label for="dePreserve" class="form-label">原文出现时必须保留（每行一项）</label>
+                            <textarea id="dePreserve" rows="3" class="form-input" oninput="updateDomainEntryField('preserve', this.value)"></textarea>
+                        </div>
+                        <div class="form-group">
+                            <label for="deDoNotMerge" class="form-label">不可混淆的概念（每行一项）</label>
+                            <textarea id="deDoNotMerge" rows="3" class="form-input" oninput="updateDomainEntryField('do_not_merge_with', this.value)"></textarea>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <div class="domain-section-head">
+                            <span class="form-label">公共符号及其含义</span>
+                            <button type="button" class="link-btn" onclick="addDomainSymbol()">+ 添加符号</button>
+                        </div>
+                        <div class="domain-note">从公共符号目录选用；标准含义只读。该领域的使用前提请写在“适用条件”，不能重新定义符号。</div>
+                        <div id="domainSymbolRows" class="domain-row-list"></div>
+                    </div>
+                    <div class="form-group">
+                        <div class="domain-section-head">
+                            <span class="form-label">输入 → 输出示例</span>
+                            <button type="button" class="link-btn" onclick="addDomainExample()">+ 添加示例</button>
+                        </div>
+                        <div id="domainExampleRows" class="domain-row-list"></div>
+                    </div>
+                    <div><button id="deleteDomainEntryBtn" type="button" class="btn btn-danger" onclick="removeDomainEntry()">删除当前词条</button></div>
+                </div>
+                <details ontoggle="if (this.open) refreshDomainJSON()">
+                    <summary class="form-label" style="cursor: pointer;">高级：查看完整 JSON</summary>
+                    <textarea id="domainJSON" readonly rows="10" class="form-input" aria-label="领域完整 JSON" style="margin-top: 8px;"></textarea>
+                </details>
+                <div class="modal-footer">
+                    <button id="deleteDomainBtn" type="button" class="btn btn-danger" onclick="deleteDomainPack()" disabled>内置领域不可删除</button>
+                    <button id="saveDomainBtn" type="button" class="btn btn-primary" onclick="saveDomainPack()">保存并加载领域</button>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- 模型与持久化配置弹窗 -->
+<div id="configModal" class="modal-backdrop hidden">
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="configModalTitle" tabindex="-1">
+        <div class="modal-header">
+            <div>
+                <div id="configModalTitle" class="modal-title">
+                    <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+                    <span>模型配置中心</span>
+                </div>
+            </div>
+            <button type="button" class="btn" onclick="toggleConfigModal(false)" aria-label="关闭模型配置"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+        </div>
+
+        <div class="form-group">
+            <span class="form-label">快速填充服务商的完整请求 URL：</span>
+            <div class="preset-row">
+                <button type="button" class="btn btn-cyan" onclick="applyPreset('deepseek', 'https://api.deepseek.com/chat/completions', 'deepseek-flash', true)">DeepSeek Flash (无思考)</button>
+                <button type="button" class="btn btn-emerald" onclick="applyPreset('openai', 'https://api.openai.com/v1/chat/completions', 'gpt-4o-mini')">OpenAI (4o-mini)</button>
+                <button type="button" class="btn" onclick="applyPreset('openrouter', 'https://openrouter.ai/api/v1/chat/completions', 'google/gemini-2.5-flash')">OpenRouter</button>
+                <button type="button" class="btn" onclick="applyPreset('ollama', 'http://127.0.0.1:11434/v1/chat/completions', 'qwen2.5:7b')">Ollama 本地</button>
+            </div>
+        </div>
+
+        <div class="form-grid-2">
+            <div class="form-group">
+                <label class="form-label">配置方案名称 (新建或覆盖)</label>
+                <input id="cfgProfileName" type="text" class="form-input" placeholder="default / deepseek">
+            </div>
+            <div class="form-group">
+                <label class="form-label">切换到已有方案</label>
+                <div style="display: flex; gap: 6px;">
+                    <select id="modalProfileSelect" class="select-dark" style="flex: 1;" onchange="fillFormFromProfile(this.value)"></select>
+                    <button type="button" class="btn btn-danger" onclick="deleteCurrentProfile()">删</button>
+                </div>
+            </div>
+        </div>
+
+        <div class="form-group">
+            <label class="form-label">编译器请求 URL（完整端点，或 /v1 基址）</label>
+            <input id="cfgBaseUrl" type="text" class="form-input" placeholder="https://api.openai.com/v1/chat/completions">
+            <span class="domain-note">完整端点按填写值原样发送，保留路径、末尾斜杠与查询参数；只填主机或以 /v1 结尾时自动补 /chat/completions。</span>
+        </div>
+
+        <div class="form-grid-2">
+            <div class="form-group">
+                <label class="form-label">API Key (留空保留已存密钥，支持 env:VAR_NAME)</label>
+                <input id="cfgApiKey" type="password" class="form-input" placeholder="sk-... 或 env:MY_API_KEY">
+                <span class="domain-note">支持填写环境变量引用 <code>env:MY_API_KEY</code>，配置仅存引用名、不落盘明文密钥。</span>
+            </div>
+            <div class="form-group">
+                <label class="form-label">编译器模型名称 (Model)</label>
+                <input id="cfgModel" type="text" class="form-input" placeholder="gpt-4o-mini / deepseek-chat">
+            </div>
+        </div>
+
+        <div class="form-group">
+            <label class="form-label">上游服务基址（透明代理转发）</label>
+            <input id="cfgUpstreamUrl" type="text" class="form-input" placeholder="OpenAI 留空复用编译请求 URL；Anthropic 需填写">
+            <span class="domain-note">显式填写基址时，按代理协议构造目标路径。Anthropic 也可通过 X-Upstream-BaseURL 指定基址。</span>
+        </div>
+
+        <div class="form-group" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px;">
+            <div style="display: flex; flex-direction: column; justify-content: space-between;">
+                <label for="cfgUpstreamOpenAI" class="form-label">OpenAI 上游 (/v1/*)</label>
+                <input id="cfgUpstreamOpenAI" type="text" class="form-input" placeholder="可选，如 https://api.openai.com">
+            </div>
+            <div style="display: flex; flex-direction: column; justify-content: space-between;">
+                <label for="cfgUpstreamAnthropic" class="form-label">Anthropic 上游 (/v1/messages)</label>
+                <input id="cfgUpstreamAnthropic" type="text" class="form-input" placeholder="可选，如 https://api.anthropic.com">
+            </div>
+            <div style="display: flex; flex-direction: column; justify-content: space-between;">
+                <label for="cfgUpstreamGemini" class="form-label">Gemini 上游 (/v1beta/*)</label>
+                <input id="cfgUpstreamGemini" type="text" class="form-input" placeholder="可选，如 https://generativelanguage.googleapis.com">
+            </div>
+        </div>
+
+        <div class="form-grid-2">
+            <div class="form-group">
+                <label for="cfgTokenEncoding" class="form-label">目标 Token 编码</label>
+                <select id="cfgTokenEncoding" class="select-dark">
+                    <option value="estimate">estimate · 启发式估算</option>
+                    <option value="cl100k_base">cl100k_base · 本地文本计数</option>
+                    <option value="o200k_base">o200k_base · 本地文本计数</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label for="cfgValidationMode" class="form-label">严格校验方式</label>
+                <select id="cfgValidationMode" class="select-dark" onchange="updateConfigValidationHint()">
+                    <option value="compare">compare · 原文与候选对照</option>
+                    <option value="blind">blind · 独立盲读后对照</option>
+                </select>
+            </div>
+        </div>
+        <div class="form-grid-2">
+            <div class="form-group">
+                <label for="cfgReaderProfile" class="form-label">盲读阅读器（已保存的模型方案）</label>
+                <select id="cfgReaderProfile" class="select-dark"><option value="">与编译方案相同</option></select>
+            </div>
+            <div class="form-group">
+                <label for="cfgAuditProfile" class="form-label">独立语义审计方案（可用极速小模型）</label>
+                <select id="cfgAuditProfile" class="select-dark"><option value="">与编译方案相同</option></select>
+            </div>
+        </div>
+        <div class="form-grid-2">
+            <div class="form-group">
+                <label for="cfgReasoningEffort" class="form-label">推理深度上限 (reasoning_effort)</label>
+                <select id="cfgReasoningEffort" class="select-dark">
+                    <option value="">默认不注入（保持上游默认）</option>
+                    <option value="none">none · 关闭推理</option>
+                    <option value="minimal">minimal · 极低</option>
+                    <option value="low">low · 低耗时</option>
+                </select>
+            </div>
+            <div class="form-group" style="display: flex; flex-direction: column; justify-content: flex-end; padding-bottom: 6px;">
+                <label class="checkbox-label" title="显式注入思考关闭开关以消除 reasoning token 长尾等待（部分网关兼容）">
+                    <input id="cfgDisableThinking" type="checkbox"> 关闭思考模式 (disable_thinking)
+                </label>
+            </div>
+        </div>
+        <div class="form-group">
+            <span id="cfgValidationHint" class="domain-note"></span>
+            <span class="domain-note">目标编码与编译模型独立；不能把 OpenAI 编码默认用于 Qwen 或 Claude。计数仅含文本本体，不代表整次请求账单。</span>
+        </div>
+
+        <div class="form-group" style="border-top: 1px solid var(--border-subtle); padding-top: 12px;">
+            <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                <button type="button" id="cfgTestBtn" class="btn btn-cyan" onclick="testModelConnection()">测试连接</button>
+                <span id="cfgTestResult" class="conn-status">按当前表单地址发送 POST，/v1 基址自动补 /chat/completions，无需先保存</span>
+            </div>
+        </div>
+
+        <div class="form-group" style="border-top: 1px solid var(--border-subtle); padding-top: 12px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
+                <span id="cfgCacheInfo" class="domain-note">编译缓存：加载中…</span>
+                <button type="button" id="cfgClearCacheBtn" class="btn btn-danger" onclick="clearRuntimeCache()">清空编译缓存</button>
+            </div>
+        </div>
+
+        <div class="modal-footer">
+            <button type="button" class="btn" onclick="toggleConfigModal(false)">取消</button>
+            <button type="button" class="btn btn-primary" onclick="saveProfileConfig()">保存并激活方案</button>
+        </div>
+    </div>
+</div>
+
+<script src="/ui/canvas.js"></script>
+<script src="/ui/domains.js"></script>
+<script src="/ui/config.js"></script>
+<script src="/ui/compiler.js"></script>
+<script src="/ui/proxy.js"></script>
+<script src="/ui/bootstrap.js"></script>
+</body>
+</html>

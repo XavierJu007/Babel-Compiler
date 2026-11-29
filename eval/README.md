@@ -189,3 +189,27 @@ PowerShell 可先用 `go build -o bin/babel.exe ./babel-go` 构建，再设置 `
 
 集成检查覆盖实际候选逐字传入阅读器、独立方案路由、精确计量元数据、共享请求预算及生成 HTML 报告。它验证产品和评测器的配合；上游回答仍为 fixture，不构成真实模型语义效果证据。
 
+## 7. 下游消费模型等价性评测（`babel-eval parity`）
+
+除了编译和语法审计通过率外，`babel-eval parity` 使用内置的 10 个代表性任务夹具 [eval/parity_cases.jsonl](parity_cases.jsonl)（涵盖中文售后 SOP、编码 Agent 规则、MCP 工具路由、中英混合 API 契约、RBAC 数值边界、P0 故障响应 SLA、只读 SQL 守卫、PII 脱敏、灰度发布门禁与风险枚举分类）比较消费模型在原始 `system_prompt` 与 Babel 编译后 `system_prompt` 下的真实输出等价率：
+
+```bash
+# 1) 离线检查内置 parity 夹具 schema 与分布（0 网络请求）
+go run ./cmd/babel-eval parity
+
+# 2) 在线端到端等价评测（消费者密钥仅通过环境变量名传入，绝不写入输出文件）
+go run ./cmd/babel-eval parity --live \
+  --endpoint http://127.0.0.1:8080 \
+  --profile default \
+  --consumer-endpoint https://api.openai.com \
+  --consumer-model gpt-4o-mini \
+  --consumer-key-env OPENAI_API_KEY \
+  --strategy auto \
+  --token-encoding o200k_base \
+  --limit 10 \
+  --max-requests 30 \
+  --output eval-runs/parity.jsonl
+```
+
+结果汇总输出 `orig_pass_rate`、`compiled_pass_rate`、`parity_preserved_rate`、`same_or_better_rate`、`effective_savings_tokens` 及编译延迟 P50/P95。消费密钥仅存在于 `--consumer-key-env` 指定的进程环境变量中，不写入任何报告或日志。
+

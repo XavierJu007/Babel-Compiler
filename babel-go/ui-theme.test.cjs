@@ -4,8 +4,11 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
-const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+const html = fs.readFileSync(path.join(__dirname, 'ui', 'index.html'), 'utf8');
+const jsFiles = ['canvas.js', 'domains.js', 'config.js', 'compiler.js', 'proxy.js', 'bootstrap.js'];
+const script = jsFiles
+    .map(name => fs.readFileSync(path.join(__dirname, 'ui', name), 'utf8'))
+    .join('\n');
 // Exercise the shipped animation and keyboard listeners, but omit startup API
 // calls. Timers are captured without running the proxy's polling callback.
 const startup = script.lastIndexOf('    loadDomainPacks().catch(');
@@ -85,7 +88,7 @@ function setup({ reduced = false, hidden = false } = {}) {
         setInterval: () => 1,
         fetch: () => { throw new Error('Theme regression must not call the network'); }
     });
-    vm.runInContext(script.slice(0, startup), context, { filename: 'index.html' });
+    vm.runInContext(script.slice(0, startup), context, { filename: 'ui/app.js' });
     return {
         context, document, window, get, media, frames, drawing,
         element: () => new Element(),
