@@ -1,16 +1,16 @@
 {
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Semantic prompt compiler & self-explanatory transparent LLM proxy",
   "homepage": "https://github.com/XavierJu007/Babel-Compiler",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/XavierJu007/Babel-Compiler/releases/download/v1.1.0/babel_v1.1.0_windows_amd64.zip",
-      "hash": "sha256:6f90b5a8742f2ad2d2b077e6c561613902e380d7f590753a13843874b66d6dad"
+      "url": "https://github.com/XavierJu007/Babel-Compiler/releases/download/v1.2.0/babel_v1.2.0_windows_amd64.zip",
+      "hash": "sha256:REPLACE_WITH_WINDOWS_AMD64_SHA256_FROM_SHA256SUMS"
     },
     "arm64": {
-      "url": "https://github.com/XavierJu007/Babel-Compiler/releases/download/v1.1.0/babel_v1.1.0_windows_arm64.zip",
-      "hash": "sha256:9f1efdde367708db2c6f3f63c4006e9208c1594de86f21ec4d75d1fde436ca44"
+      "url": "https://github.com/XavierJu007/Babel-Compiler/releases/download/v1.2.0/babel_v1.2.0_windows_arm64.zip",
+      "hash": "sha256:REPLACE_WITH_WINDOWS_ARM64_SHA256_FROM_SHA256SUMS"
     }
   },
   "bin": "babel.exe",
