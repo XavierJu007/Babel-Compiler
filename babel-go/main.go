@@ -116,6 +116,8 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 	skipCacheControlFlag := fs.Bool("skip-cache-control", false, "跳过含 cache_control / prompt_cache_key / cachedContent 的上游缓存前缀（-serve 服务端默认开启，可用 -skip-cache-control=false 关闭）")
 	compressDevFlag := fs.Bool("compress-developer", false, "允许代理压缩 developer 角色消息（配合 -serve/-app）")
 	compressToolsFlag := fs.Bool("compress-tool-results", true, "开启代理历史 tool_result <1ms 本地无损瘦身（配合 -serve/-app，可用 -compress-tool-results=false 关闭）")
+	proxyDomainsFlag := fs.String("proxy-domains", "", "代理默认领域（未带 X-Babel-Domains 请求头时生效，如 auto、coding-agent 或 off）")
+	toolResultKeepFlag := fs.Int("tool-result-keep", 2, "代理历史工具输出保留最近未压缩轮次（0..20，配合 -serve/-app）")
 	compInPriceFlag := fs.Float64("compiler-input-price", 0, "编译模型输入单价（USD / 1M tok，配合 -save-config 计算加权 ROI）")
 	compOutPriceFlag := fs.Float64("compiler-output-price", 0, "编译模型输出单价（USD / 1M tok，配合 -save-config）")
 	consInPriceFlag := fs.Float64("consumer-input-price", 0, "下游消费模型输入单价（USD / 1M tok，配合 -save-config）")
@@ -193,6 +195,8 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 		skipCacheControlOverride    *bool
 		compressDeveloperOverride   *bool
 		compressToolResultsOverride *bool
+		proxyDomainsOverride        *string
+		toolResultKeepOverride      *int
 		compInPriceOverride         *float64
 		compOutPriceOverride        *float64
 		consInPriceOverride         *float64
@@ -234,6 +238,10 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 			compressDeveloperOverride = compressDevFlag
 		case "compress-tool-results":
 			compressToolResultsOverride = compressToolsFlag
+		case "proxy-domains":
+			proxyDomainsOverride = proxyDomainsFlag
+		case "tool-result-keep":
+			toolResultKeepOverride = toolResultKeepFlag
 		case "compiler-input-price":
 			compInPriceOverride = compInPriceFlag
 		case "compiler-output-price":
@@ -362,8 +370,10 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 			AsyncWarmup:       asyncWarmupOverride,
 			LocalFastPath:     localFastOverride,
 			SkipCacheControl:    skipCacheControlOverride,
-			CompressDeveloper:   compressDeveloperOverride,
-			CompressToolResults: compressToolResultsOverride,
+			CompressDeveloper:    compressDeveloperOverride,
+			CompressToolResults:  compressToolResultsOverride,
+			DefaultDomains:       proxyDomainsOverride,
+			ToolResultKeepRecent: toolResultKeepOverride,
 		}
 	}
 

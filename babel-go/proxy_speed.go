@@ -29,6 +29,10 @@ var (
 	proxySkipNonProse       bool
 	proxyLocalFastPath      bool
 	proxyWarmupWorkers      = 2
+	// proxyDefaultDomains 与 proxyToolResultKeepRecent 为包级保守默认（nil / 2），
+	// 仅在 startServer / configureProxySpeedDefaults() 启动服务端默认值后默认激活 ["auto"] / 2。
+	proxyDefaultDomains       []string
+	proxyToolResultKeepRecent = 2
 	// proxyWarmupUserMinHits 控制 user 角色文本进入后台异步预热前需被观测到的次数：
 	// 包级默认 1 保持单测零变化；服务端生产默认 2，避免一次性 user 提问白烧编译配额与污染 LRU。
 	// system 与 tool:* 属于高复用前缀，始终在首次命中即预热；0 表示禁用 user 预热。
@@ -71,11 +75,67 @@ func parseProxyBool(raw string, fallback bool) bool {
 	}
 }
 
+func parseProxyDefaultDomains(raw string) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "off") || strings.EqualFold(trimmed, "none") {
+		return nil, nil
+	}
+	parts := strings.Split(trimmed, ",")
+	seen := make(map[string]bool, len(parts))
+	out := make([]string, 0, len(parts))
+	var explicit []string
+	for _, part := range parts {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			return nil, fmt.Errorf("默认领域列表中存在空项: %q", raw)
+		}
+		if strings.EqualFold(name, "auto") {
+			name = "auto"
+		}
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+		if name != "auto" {
+			explicit = append(explicit, name)
+		}
+	}
+	if len(explicit) > 0 {
+		if _, err := resolveDomainPacks(defaultDialectName, explicit); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // configureProxySpeedDefaults 在服务端模式应用生产默认值：
 // 环境变量"未设置"才取默认，"显式 =0/=false"必须覆盖默认。
 func configureProxySpeedDefaults() {
+	var parsedDefaultDomains []string
+	if raw, ok := os.LookupEnv("BABEL_PROXY_DOMAINS"); ok {
+		if parsed, err := parseProxyDefaultDomains(raw); err == nil {
+			parsedDefaultDomains = parsed
+		} else {
+			parsedDefaultDomains = []string{"auto"}
+		}
+	} else {
+		parsedDefaultDomains = []string{"auto"}
+	}
+
 	proxyPolicyMu.Lock()
 	defer proxyPolicyMu.Unlock()
+
+	proxyDefaultDomains = parsedDefaultDomains
+	if raw, ok := os.LookupEnv("BABEL_PROXY_TOOL_RESULT_KEEP_RECENT"); ok {
+		if value, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && value >= 0 && value <= 20 {
+			proxyToolResultKeepRecent = value
+		} else {
+			proxyToolResultKeepRecent = 2
+		}
+	} else {
+		proxyToolResultKeepRecent = 2
+	}
 
 	if raw, ok := os.LookupEnv("BABEL_PROXY_DRY_RUN"); ok {
 		proxyDryRun = parseProxyBool(raw, false)
@@ -168,44 +228,50 @@ func configureProxySpeedDefaults() {
 }
 
 type proxyPolicySnapshot struct {
-	DryRun              bool
-	SkipCacheControl    bool
-	CompressDeveloper   bool
-	CompressToolResults bool
-	AsyncWarmup         bool
-	SkipNonProse        bool
-	LocalFastPath       bool
-	CompileBudget       time.Duration
-	WarmupUserMinHits   int
-	MinRunes            int
+	DryRun               bool
+	SkipCacheControl     bool
+	CompressDeveloper    bool
+	CompressToolResults  bool
+	AsyncWarmup          bool
+	SkipNonProse         bool
+	LocalFastPath        bool
+	CompileBudget        time.Duration
+	WarmupUserMinHits    int
+	MinRunes             int
+	DefaultDomains       []string
+	ToolResultKeepRecent int
 }
 
 func snapshotProxyPolicy() proxyPolicySnapshot {
 	proxyPolicyMu.RLock()
 	defer proxyPolicyMu.RUnlock()
 	return proxyPolicySnapshot{
-		DryRun:              proxyDryRun,
-		SkipCacheControl:    proxySkipCacheControl,
-		CompressDeveloper:   proxyCompressDeveloper,
-		CompressToolResults: proxyCompressToolResults,
-		AsyncWarmup:         proxyAsyncWarmup,
-		SkipNonProse:        proxySkipNonProse,
-		LocalFastPath:       proxyLocalFastPath,
-		CompileBudget:       proxyCompileBudget,
-		WarmupUserMinHits:   proxyWarmupUserMinHits,
-		MinRunes:            proxyMinRunes,
+		DryRun:               proxyDryRun,
+		SkipCacheControl:     proxySkipCacheControl,
+		CompressDeveloper:    proxyCompressDeveloper,
+		CompressToolResults:  proxyCompressToolResults,
+		AsyncWarmup:          proxyAsyncWarmup,
+		SkipNonProse:         proxySkipNonProse,
+		LocalFastPath:        proxyLocalFastPath,
+		CompileBudget:        proxyCompileBudget,
+		WarmupUserMinHits:    proxyWarmupUserMinHits,
+		MinRunes:             proxyMinRunes,
+		DefaultDomains:       append([]string(nil), proxyDefaultDomains...),
+		ToolResultKeepRecent: proxyToolResultKeepRecent,
 	}
 }
 
 type proxyPolicyPatch struct {
-	DryRun              *bool
-	SkipCacheControl    *bool
-	CompressDeveloper   *bool
-	CompressToolResults *bool
-	AsyncWarmup         *bool
-	LocalFastPath       *bool
-	CompileBudget       *string
-	WarmupUserMinHits   *int
+	DryRun               *bool
+	SkipCacheControl     *bool
+	CompressDeveloper    *bool
+	CompressToolResults  *bool
+	AsyncWarmup          *bool
+	LocalFastPath        *bool
+	CompileBudget        *string
+	WarmupUserMinHits    *int
+	DefaultDomains       *string
+	ToolResultKeepRecent *int
 }
 
 func parseStrictProxyDuration(raw string) (time.Duration, error) {
@@ -233,6 +299,17 @@ func updateProxyPolicy(patch proxyPolicyPatch) error {
 	if patch.WarmupUserMinHits != nil && *patch.WarmupUserMinHits < 0 {
 		return fmt.Errorf("user 预热频次阈值不能为负数")
 	}
+	if patch.ToolResultKeepRecent != nil && (*patch.ToolResultKeepRecent < 0 || *patch.ToolResultKeepRecent > 20) {
+		return fmt.Errorf("历史工具输出保留轮次须在 0 至 20 之间")
+	}
+	var parsedDomains []string
+	if patch.DefaultDomains != nil {
+		var err error
+		parsedDomains, err = parseProxyDefaultDomains(*patch.DefaultDomains)
+		if err != nil {
+			return err
+		}
+	}
 	proxyPolicyMu.Lock()
 	defer proxyPolicyMu.Unlock()
 	if patch.DryRun != nil {
@@ -259,6 +336,12 @@ func updateProxyPolicy(patch proxyPolicyPatch) error {
 	if patch.WarmupUserMinHits != nil {
 		proxyWarmupUserMinHits = *patch.WarmupUserMinHits
 	}
+	if patch.DefaultDomains != nil {
+		proxyDefaultDomains = parsedDomains
+	}
+	if patch.ToolResultKeepRecent != nil {
+		proxyToolResultKeepRecent = *patch.ToolResultKeepRecent
+	}
 	return nil
 }
 
@@ -272,21 +355,27 @@ func proxySpeedDurationLabel(value time.Duration) string {
 
 func proxySpeedSummary() map[string]any {
 	snap := snapshotProxyPolicy()
+	defaultDomains := snap.DefaultDomains
+	if defaultDomains == nil {
+		defaultDomains = []string{}
+	}
 	return map[string]any{
-		"dry_run":              snap.DryRun,
-		"validation_cache_ttl": proxyValidationCacheTTL.String(),
-		"negative_cache_ttl":   proxyNegativeCacheTTL.String(),
-		"compile_budget":       proxySpeedDurationLabel(snap.CompileBudget),
+		"dry_run":                  snap.DryRun,
+		"validation_cache_ttl":     proxyValidationCacheTTL.String(),
+		"negative_cache_ttl":       proxyNegativeCacheTTL.String(),
+		"compile_budget":           proxySpeedDurationLabel(snap.CompileBudget),
 		"async_warmup":             snap.AsyncWarmup,
 		"skip_cache_control":       snap.SkipCacheControl,
 		"validation_cache_persist": proxyValidationCachePersist,
 		"compress_developer":       snap.CompressDeveloper,
 		"compress_tool_results":    snap.CompressToolResults,
-		"warmup_user_min_hits": snap.WarmupUserMinHits,
-		"min_runes":            snap.MinRunes,
-		"skip_non_prose":       snap.SkipNonProse,
-		"local_fast_path":      snap.LocalFastPath,
-		"warmup_workers":       proxyWarmupWorkers,
+		"warmup_user_min_hits":     snap.WarmupUserMinHits,
+		"min_runes":                snap.MinRunes,
+		"skip_non_prose":           snap.SkipNonProse,
+		"local_fast_path":          snap.LocalFastPath,
+		"warmup_workers":           proxyWarmupWorkers,
+		"default_domains":          defaultDomains,
+		"tool_result_keep_recent":  snap.ToolResultKeepRecent,
 	}
 }
 

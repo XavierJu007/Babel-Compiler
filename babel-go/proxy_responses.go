@@ -81,7 +81,7 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 				}
 				itemType, _ := itemMap["type"].(string)
 				if itemType == "function_call_output" {
-					if opts.compressToolResults && i > lastCachedInputIdx && i < len(inputVal)-2 {
+					if opts.compressToolResults && i > lastCachedInputIdx && i < len(inputVal)-opts.keepRecentTurns() {
 						switch outVal := itemMap["output"].(type) {
 						case string:
 							target := itemMap

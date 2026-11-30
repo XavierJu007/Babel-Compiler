@@ -191,7 +191,7 @@ PowerShell 可先用 `go build -o bin/babel.exe ./babel-go` 构建，再设置 `
 
 ## 7. 下游消费模型等价性评测（`babel-eval parity`）
 
-除了编译和语法审计通过率外，`babel-eval parity` 使用内置的 14 个代表性任务夹具 [eval/parity_cases.jsonl](parity_cases.jsonl)（涵盖中文售后 SOP、编码 Agent 规则、MCP 工具路由、中英混合 API 契约、RBAC 数值边界、P0 故障响应 SLA、只读 SQL 守卫、PII 脱敏、灰度发布门禁、风险枚举分类、工具日志归因、多轮工单升级、并发锁围栏令牌与 MCP 安全治理）比较消费模型在原始 `system_prompt` 与 Babel 编译后 `system_prompt` 下的真实输出等价率：
+除了编译和语法审计通过率外，`babel-eval parity` 使用内置的 16 个代表性任务夹具 [eval/parity_cases.jsonl](parity_cases.jsonl)（涵盖中文售后 SOP、编码 Agent 规则、MCP 工具路由、中英混合 API 契约、RBAC 数值边界、P0 故障响应 SLA、只读 SQL 守卫、PII 脱敏、灰度发布门禁、风险枚举分类、工具日志归因、多轮工单升级、并发锁围栏令牌、MCP 安全治理，以及长篇多章节 Coding Playbook 与事故运行手册）比较消费模型在原始 `system_prompt` 与 Babel 编译后 `system_prompt` 下的真实输出等价率：
 
 ```bash
 # 1) 离线检查内置 parity 夹具 schema 与分布（0 网络请求）
@@ -207,8 +207,8 @@ go run ./cmd/babel-eval parity --live \
   --strategy auto \
   --token-encoding o200k_base \
   --concurrency 4 \
-  --limit 14 \
-  --max-requests 42 \
+  --limit 16 \
+  --max-requests 48 \
   --output eval-runs/parity.jsonl
 
 # 3) 生成单文件离线 CSP HTML Parity 报告（自动脱敏隐藏 endpoint）

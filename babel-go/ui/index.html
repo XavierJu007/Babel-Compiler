@@ -332,6 +332,19 @@
                 <span>user 预热阈值</span>
                 <input id="policyWarmupMinHitsInput" type="number" min="0" max="10" step="1" value="2" class="policy-mini-input" style="width: 56px;" onchange="updateWarmupMinHitsPolicy(this)">
             </label>
+            <label class="policy-inline-field" for="policyDefaultDomainsSelect" title="当代理请求未携带 X-Babel-Domains 请求头时自动套用的默认领域">
+                <span>默认领域</span>
+                <select id="policyDefaultDomainsSelect" class="policy-mini-input" onchange="updateDefaultDomainsPolicy(this.value)">
+                    <option value="off">off（不追加）</option>
+                    <option value="auto" selected>auto（按文本自动匹配）</option>
+                    <option value="coding-agent">coding-agent</option>
+                    <option value="api-contract,application-security">api-contract + security</option>
+                </select>
+            </label>
+            <label class="policy-inline-field" for="policyToolResultKeepInput" title="历史 tool / tool_result 瘦身时保留最近未压缩的轮次（0..20）">
+                <span>保留 tool_result 轮次</span>
+                <input id="policyToolResultKeepInput" type="number" min="0" max="20" step="1" value="2" class="policy-mini-input" style="width: 56px;" onchange="updateToolResultKeepPolicy(this)">
+            </label>
         </div>
         <span id="policySaveHint" style="color: var(--text-muted); font-size: 11.5px;"></span>
     </div>

@@ -28,8 +28,8 @@ func TestParityOfflineAndSchemaValidation(t *testing.T) {
 	if summary["operation"] != "parity_offline_check" {
 		t.Fatalf("unexpected operation: %v", summary["operation"])
 	}
-	if total, ok := integer(summary["cases_total"]); !ok || total != 14 {
-		t.Fatalf("expected 14 parity cases, got %v", summary["cases_total"])
+	if total, ok := integer(summary["cases_total"]); !ok || total != 16 {
+		t.Fatalf("expected 16 parity cases, got %v", summary["cases_total"])
 	}
 	if reqs, ok := integer(summary["network_requests"]); !ok || reqs != 0 {
 		t.Fatalf("expected 0 network requests, got %v", summary["network_requests"])

@@ -752,3 +752,144 @@ func TestProxyLiteralDominatedPreFlightSkipAndInlineJSONLocalFast(t *testing.T) 
 		t.Fatalf("expected both literal_skip and local_fast logs, got literal_skip=%v local_fast=%v", seenLiteralSkip, seenLocalFast)
 	}
 }
+
+func TestProxyDefaultAutoDomainsAndDryRunSchemaSavings(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	configureProxySpeedDefaults()
+
+	proxyPolicyMu.Lock()
+	proxyAsyncWarmup = false
+	proxyLocalFastPath = true
+	proxySkipCacheControl = true
+	proxyMinRunes = 40
+	proxyPolicyMu.Unlock()
+
+	var seenDomains []string
+	var upstreamBodies []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		msgs, _ := body["messages"].([]any)
+		if len(msgs) > 1 {
+			if m0, ok := msgs[0].(map[string]any); ok {
+				if sys, _ := m0["content"].(string); sys == verifyGatePrompt {
+					writeModelContent(w, `{"pass":true,"missing":[]}`)
+					return
+				}
+			}
+			if m1, ok := msgs[1].(map[string]any); ok {
+				if content, _ := m1["content"].(string); strings.Contains(content, `"original"`) {
+					input := decodeCompilerInput(t, content)
+					if strings.Contains(input.DomainGuidance, "修改前先读调用方与测试") || strings.Contains(input.DomainGuidance, "高危命令") {
+						seenDomains = append(seenDomains, "matched-domain")
+					} else {
+						seenDomains = append(seenDomains, "no-domain")
+					}
+					writeModelContent(w, "R[agent]: inspect callers & tests before edit; forbid git push --force; keep edits minimal; pass unit tests")
+					return
+				}
+			}
+		}
+		upstreamBodies = append(upstreamBodies, string(raw))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-dom","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":30,"completion_tokens":2}}`))
+	}))
+	defer upstream.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "dom",
+		Profiles: map[string]Profile{
+			"dom": {Name: "dom", BaseURL: upstream.URL + "/v1", Model: "mock-model", APIKey: "mock-key", TokenEncoding: "o200k_base", UpstreamOpenAI: upstream.URL},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := newServerMux()
+
+	// 1. Dry-run without X-Babel-Domains: applies default auto domains & counts schema pruning savings without mutating body.
+	agentPayload := map[string]any{
+		"model": "mock-model",
+		"messages": []map[string]string{
+			{"role": "system", "content": "You are an autonomous coding agent. Inspect relevant source signature and existing callers before editing, preserve docstring comments, never invoke git reset --hard or push --force without confirmation, never leak secret tokens or API key values, and run the full unit test suite before reporting completion."},
+			{"role": "user", "content": "check"},
+		},
+		"tools": []any{
+			map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name": "edit_file",
+					"parameters": map[string]any{
+						"$schema":  "https://json-schema.org/draft/2020-12/schema",
+						"$comment": "generated bloat comment",
+						"type":     "object",
+						"required": []any{},
+						"properties": map[string]any{
+							"path": map[string]any{"type": "string", "title": "path", "deprecated": false, "examples": []any{}},
+						},
+					},
+				},
+			},
+		},
+	}
+	rawAgent, _ := json.Marshal(agentPayload)
+
+	dryReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(rawAgent))
+	dryReq.Header.Set("Content-Type", "application/json")
+	dryReq.Header.Set("Authorization", "Bearer downstream-key")
+	dryReq.Header.Set("X-Babel-Dry-Run", "true")
+	dryRec := httptest.NewRecorder()
+	mux.ServeHTTP(dryRec, dryReq)
+	if dryRec.Code != http.StatusOK {
+		t.Fatalf("dryReq status=%d body=%s", dryRec.Code, dryRec.Body.String())
+	}
+	if dryRec.Header().Get("X-Babel-Status") != "dry-run-hit" {
+		t.Fatalf("expected X-Babel-Status=dry-run-hit, got %q", dryRec.Header().Get("X-Babel-Status"))
+	}
+	if len(upstreamBodies) == 0 || upstreamBodies[0] != string(rawAgent) {
+		t.Fatalf("dry-run mutated forwarded request body")
+	}
+	if len(seenDomains) == 0 || seenDomains[0] != "matched-domain" {
+		t.Fatalf("expected default auto domains to inject coding-agent domain guidance, got %v", seenDomains)
+	}
+	if pot := proxyMetrics.dryRunPotentialSavedTokensTotal.Load(); pot == 0 {
+		t.Fatalf("expected dry_run_potential_saved_tokens_total > 0 including schema savings")
+	}
+
+	// Schema-only Dry-Run request (no long prose messages): must still report schema pruning savings.
+	schemaOnlyPayload := map[string]any{
+		"model":    "mock-model",
+		"messages": []map[string]string{{"role": "user", "content": "hi"}},
+		"tools":    agentPayload["tools"],
+	}
+	rawSchemaOnly, _ := json.Marshal(schemaOnlyPayload)
+	schemaDryReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(rawSchemaOnly))
+	schemaDryReq.Header.Set("Content-Type", "application/json")
+	schemaDryReq.Header.Set("Authorization", "Bearer downstream-key")
+	schemaDryReq.Header.Set("X-Babel-Dry-Run", "true")
+	schemaDryRec := httptest.NewRecorder()
+	mux.ServeHTTP(schemaDryRec, schemaDryReq)
+	if schemaDryRec.Header().Get("X-Babel-Status") != "dry-run-hit" || schemaDryRec.Header().Get("X-Babel-Dry-Run-Saved-Tokens") == "" {
+		t.Fatalf("expected schema-only dry-run to report dry-run-hit and saved tokens, headers=%v", schemaDryRec.Header())
+	}
+	if len(upstreamBodies) < 2 || upstreamBodies[1] != string(rawSchemaOnly) {
+		t.Fatalf("schema-only dry-run mutated forwarded request body")
+	}
+
+	// Explicit X-Babel-Domains: off suppresses default auto domains cleanly.
+	offReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(rawAgent))
+	offReq.Header.Set("Content-Type", "application/json")
+	offReq.Header.Set("Authorization", "Bearer downstream-key")
+	offReq.Header.Set("X-Babel-Domains", "off")
+	offRec := httptest.NewRecorder()
+	mux.ServeHTTP(offRec, offReq)
+	if offRec.Code != http.StatusOK {
+		t.Fatalf("offReq status=%d", offRec.Code)
+	}
+	if len(seenDomains) < 2 || seenDomains[1] != "no-domain" {
+		t.Fatalf("expected X-Babel-Domains: off to suppress default auto domains, got %v", seenDomains)
+	}
+}

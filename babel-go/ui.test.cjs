@@ -2210,4 +2210,51 @@ test('runPromptAnalysis renders safe insight chips, applies suggested domains, a
     assert.match(get('proxyMetricsBar').textContent, /角色节省: system -18 · tools -22 · tool_result -14/);
 });
 
+test('proxy policy updates default_domains and tool_result_keep_recent cleanly', async () => {
+    const { context, get, requests } = setup([
+        {
+            data: {
+                proxy_speed: {
+                    dry_run: false, async_warmup: true, local_fast_path: true,
+                    compress_tool_results: true, skip_cache_control: true, compile_budget: '5s',
+                    default_domains: ['auto'], tool_result_keep_recent: 2
+                },
+                metrics: { requests_total: 1, adopted_total: 0 },
+                logs: []
+            }
+        },
+        {
+            data: {
+                proxy_speed: {
+                    dry_run: false, async_warmup: true, local_fast_path: true,
+                    compress_tool_results: true, skip_cache_control: true, compile_budget: '5s',
+                    default_domains: ['coding-agent'], tool_result_keep_recent: 2
+                }
+            }
+        },
+        {
+            data: {
+                proxy_speed: {
+                    dry_run: false, async_warmup: true, local_fast_path: true,
+                    compress_tool_results: true, skip_cache_control: true, compile_budget: '5s',
+                    default_domains: ['coding-agent'], tool_result_keep_recent: 4
+                }
+            }
+        }
+    ]);
+    await context.loadLogs();
+    assert.equal(get('policyDefaultDomainsSelect').value, 'auto');
+    assert.equal(get('policyToolResultKeepInput').value, '2');
+    assert.match(get('proxyMetricsBar').textContent, /默认领域 auto/);
+    assert.match(get('proxyMetricsBar').textContent, /保留最近 2 轮/);
+
+    await context.updateDefaultDomainsPolicy('coding-agent');
+    assert.deepEqual(JSON.parse(requests[1].options.body), { action: 'update_policy', default_domains: 'coding-agent' });
+    assert.equal(get('policyDefaultDomainsSelect').value, 'coding-agent');
+
+    await context.updateToolResultKeepPolicy({ value: '4' });
+    assert.deepEqual(JSON.parse(requests[2].options.body), { action: 'update_policy', tool_result_keep_recent: 4 });
+    assert.equal(get('policyToolResultKeepInput').value, '4');
+});
+
 

@@ -322,6 +322,7 @@ func renderCLICompletion(shell string) (string, error) {
 		"-upstream-url", "-upstream-openai", "-upstream-anthropic", "-upstream-gemini",
 		"-dry-run", "-compile-budget", "-async-warmup", "-local-fast",
 		"-skip-cache-control", "-compress-developer", "-compress-tool-results",
+		"-proxy-domains", "-tool-result-keep",
 		"-compiler-input-price", "-compiler-output-price", "-consumer-input-price",
 		"-cache-read-discount", "-json", "-probe",
 		"-validate-candidate", "-save-config", "-completion",

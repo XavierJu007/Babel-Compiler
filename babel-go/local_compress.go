@@ -807,9 +807,326 @@ func tryToolResultCandidate(baseline, original, work, encoding string, origToken
 	return "", 0, false
 }
 
+func isBannerGlyph(r rune) bool {
+	switch r {
+	case '=', '-', '*', '_', '~', '─', '═', '━':
+		return true
+	default:
+		return false
+	}
+}
+
+func isPureBannerLine(trimmed string) bool {
+	if utf8.RuneCountInString(trimmed) < 8 {
+		return false
+	}
+	var first rune
+	for i, r := range trimmed {
+		if i == 0 {
+			if !isBannerGlyph(r) {
+				return false
+			}
+			first = r
+			continue
+		}
+		if r != first {
+			return false
+		}
+	}
+	return true
+}
+
+func shortenBannerLine(trimmed, prevTrimmed string) (string, bool) {
+	if isPureBannerLine(trimmed) {
+		r, _ := utf8.DecodeRuneInString(trimmed)
+		if (r == '=' || r == '-') && prevTrimmed != "" && !isPureBannerLine(prevTrimmed) {
+			return trimmed, false // Preserve Setext heading underlines.
+		}
+		return strings.Repeat(string(r), 3), true
+	}
+	firstRune, _ := utf8.DecodeRuneInString(trimmed)
+	if !isBannerGlyph(firstRune) {
+		return trimmed, false
+	}
+	leftBytes, leftRunes := 0, 0
+	for leftBytes < len(trimmed) {
+		r, w := utf8.DecodeRuneInString(trimmed[leftBytes:])
+		if r != firstRune {
+			break
+		}
+		leftBytes += w
+		leftRunes++
+	}
+	rightStart, rightRunes := len(trimmed), 0
+	for rightStart > leftBytes {
+		r, w := utf8.DecodeLastRuneInString(trimmed[leftBytes:rightStart])
+		if r != firstRune {
+			break
+		}
+		rightStart -= w
+		rightRunes++
+	}
+	if leftRunes < 6 || rightRunes < 6 {
+		return trimmed, false
+	}
+	middle := strings.TrimSpace(trimmed[leftBytes:rightStart])
+	if middle == "" || strings.Contains(middle, "\n") {
+		return trimmed, false
+	}
+	bar := strings.Repeat(string(firstRune), 3)
+	return bar + " " + middle + " " + bar, true
+}
+
+// compactDecorativeBannerLines shortens long divider bars and test-runner banners
+// outside YAML frontmatter and Markdown code fences while preserving Setext headings.
+func compactDecorativeBannerLines(text string) string {
+	codeMask, fmEnd := findCodeAndFrontmatterMasks(text)
+	rawLines := strings.Split(text, "\n")
+	out := make([]string, len(rawLines))
+	offset, prevTrimmed, changed := 0, "", false
+	for i, rawLine := range rawLines {
+		lineLen := len(rawLine)
+		trimmedCR := strings.TrimSuffix(rawLine, "\r")
+		cr := ""
+		if len(trimmedCR) != len(rawLine) {
+			cr = "\r"
+		}
+		trimmed := strings.TrimSpace(trimmedCR)
+		inProtected := offset < fmEnd || (offset < len(codeMask) && codeMask[offset])
+		if inProtected || trimmed == "" {
+			out[i] = rawLine
+			prevTrimmed = trimmed
+			offset += lineLen + 1
+			continue
+		}
+		lead := 0
+		for lead < len(trimmedCR) && (trimmedCR[lead] == ' ' || trimmedCR[lead] == '\t') {
+			lead++
+		}
+		if shortened, ok := shortenBannerLine(trimmed, prevTrimmed); ok && len(shortened) < len(trimmed) {
+			out[i] = trimmedCR[:lead] + shortened + cr
+			changed = true
+		} else {
+			out[i] = rawLine
+		}
+		prevTrimmed = trimmed
+		offset += lineLen + 1
+	}
+	if !changed {
+		return text
+	}
+	return strings.Join(out, "\n")
+}
+
+func compactWideSpacesInLine(line string, lineCodeMask []bool) (string, bool) {
+	lead := 0
+	for lead < len(line) && (line[lead] == ' ' || line[lead] == '\t') {
+		lead++
+	}
+	if lead >= len(line) {
+		return line, false
+	}
+	rest := line[lead:]
+	if !strings.Contains(rest, "   ") {
+		return line, false
+	}
+	// Protect bytes masked by fenced/inline code as well as line-local inline code and balanced quotes.
+	protected := make([]bool, len(rest))
+	for i := 0; i < len(rest); i++ {
+		if lead+i < len(lineCodeMask) && lineCodeMask[lead+i] {
+			protected[i] = true
+		}
+	}
+	for i := 0; i < len(rest); {
+		ch := rest[i]
+		if ch == '`' {
+			end := i + 1
+			for end < len(rest) && rest[end] != '`' {
+				end++
+			}
+			if end < len(rest) {
+				end++
+			}
+			for k := i; k < end; k++ {
+				protected[k] = true
+			}
+			i = end
+			continue
+		}
+		if ch == '"' || (ch == '\'' && (i == 0 || !isASCIIIdentifier(rest[i-1]))) {
+			quote, end, escaped := ch, i+1, false
+			for end < len(rest) {
+				if escaped {
+					escaped = false
+					end++
+					continue
+				}
+				if rest[end] == '\\' {
+					escaped = true
+					end++
+					continue
+				}
+				if rest[end] == quote {
+					end++
+					break
+				}
+				end++
+			}
+			for k := i; k < end; k++ {
+				protected[k] = true
+			}
+			i = end
+			continue
+		}
+		i++
+	}
+	var b strings.Builder
+	b.Grow(len(line))
+	b.WriteString(line[:lead])
+	changed := false
+	for i := 0; i < len(rest); {
+		if rest[i] == ' ' && !protected[i] {
+			j := i
+			for j < len(rest) && rest[j] == ' ' && !protected[j] {
+				j++
+			}
+			if j-i >= 3 {
+				b.WriteString("  ")
+				changed = true
+			} else {
+				b.WriteString(rest[i:j])
+			}
+			i = j
+			continue
+		}
+		b.WriteByte(rest[i])
+		i++
+	}
+	if !changed {
+		return line, false
+	}
+	return b.String(), true
+}
+
+// compactWideAlignedColumns collapses horizontal alignment padding (>= 3 spaces)
+// outside code fences and inline quoted/backtick spans down to 2 spaces.
+func compactWideAlignedColumns(text string) string {
+	if !strings.Contains(text, "   ") {
+		return text
+	}
+	codeMask, fmEnd := findCodeAndFrontmatterMasks(text)
+	rawLines := strings.Split(text, "\n")
+	out := make([]string, len(rawLines))
+	offset, changed := 0, false
+	for i, rawLine := range rawLines {
+		lineLen := len(rawLine)
+		if offset < fmEnd {
+			out[i] = rawLine
+			offset += lineLen + 1
+			continue
+		}
+		trimmedCR := strings.TrimSuffix(rawLine, "\r")
+		cr := ""
+		if len(trimmedCR) != len(rawLine) {
+			cr = "\r"
+		}
+		var lineMask []bool
+		if offset < len(codeMask) {
+			maskEnd := offset + len(trimmedCR)
+			if maskEnd > len(codeMask) {
+				maskEnd = len(codeMask)
+			}
+			lineMask = codeMask[offset:maskEnd]
+		}
+		if compacted, ok := compactWideSpacesInLine(trimmedCR, lineMask); ok {
+			out[i] = compacted + cr
+			changed = true
+		} else {
+			out[i] = rawLine
+		}
+		offset += lineLen + 1
+	}
+	if !changed {
+		return text
+	}
+	return strings.Join(out, "\n")
+}
+
+// collapseRepeatedToolLines folds >= 3 consecutive identical non-empty lines
+// outside YAML frontmatter and Markdown code fences into the first line plus
+// an explicit exact repeat-count marker.
+func collapseRepeatedToolLines(text string) string {
+	codeMask, fmEnd := findCodeAndFrontmatterMasks(text)
+	rawLines := strings.Split(text, "\n")
+	if len(rawLines) < 3 {
+		return text
+	}
+	offsets := make([]int, len(rawLines))
+	pos := 0
+	for i, ln := range rawLines {
+		offsets[i] = pos
+		pos += len(ln) + 1
+	}
+	lineEligible := func(idx int) (string, string, string, bool) {
+		off := offsets[idx]
+		if off < fmEnd || (off < len(codeMask) && codeMask[off]) {
+			return "", "", "", false
+		}
+		raw := rawLines[idx]
+		trimmedCR := strings.TrimSuffix(raw, "\r")
+		cr := ""
+		if len(trimmedCR) != len(raw) {
+			cr = "\r"
+		}
+		trimmed := strings.TrimSpace(trimmedCR)
+		if trimmed == "" {
+			return "", "", "", false
+		}
+		lead := 0
+		for lead < len(trimmedCR) && (trimmedCR[lead] == ' ' || trimmedCR[lead] == '\t') {
+			lead++
+		}
+		return trimmed, trimmedCR[:lead], cr, true
+	}
+
+	out := make([]string, 0, len(rawLines))
+	changed := false
+	for i := 0; i < len(rawLines); {
+		trimmed, indent, cr, ok := lineEligible(i)
+		if !ok {
+			out = append(out, rawLines[i])
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(rawLines) {
+			nextTrimmed, _, _, nextOK := lineEligible(j)
+			if !nextOK || nextTrimmed != trimmed {
+				break
+			}
+			j++
+		}
+		if runLen := j - i; runLen >= 3 {
+			out = append(out, rawLines[i], fmt.Sprintf("%s[... repeated %d more times]%s", indent, runLen-1, cr))
+			changed = true
+			i = j
+			continue
+		}
+		for k := i; k < j; k++ {
+			out = append(out, rawLines[k])
+		}
+		i = j
+	}
+	if !changed {
+		return text
+	}
+	return strings.Join(out, "\n")
+}
+
 // localCompressToolResult cleans historical tool/function output without LLM calls:
 // strips ANSI CSI/OSC escape codes, collapses CR progress frames, compacts embedded JSON,
-// or runs Tier-0 deterministic markdown cleanup while enforcing deterministic invariants.
+// folds decorative banners / wide aligned columns / repeated lines, or runs Tier-0 deterministic
+// markdown cleanup while enforcing deterministic invariants.
 func localCompressToolResult(original, encoding string, requiredKeywords []string) (string, int, int, bool) {
 	origCount, err := measureTokens(original, encoding)
 	if err != nil || strings.TrimSpace(original) == "" {
@@ -818,6 +1135,12 @@ func localCompressToolResult(original, encoding string, requiredKeywords []strin
 	baseline := stripANSIBaselineForToolResult(original)
 	cleanedANSI := localANSIEscapeRE.ReplaceAllString(localANSIOSCRE.ReplaceAllString(original, ""), "")
 	withCR := compactEmbeddedJSONBlocks(resolveTerminalCRProgress(cleanedANSI))
+	enhanced := collapseRepeatedToolLines(compactWideAlignedColumns(compactDecorativeBannerLines(withCR)))
+	if enhanced != withCR {
+		if cand, compTok, ok := tryToolResultCandidate(baseline, original, enhanced, encoding, origCount.Tokens, requiredKeywords); ok {
+			return cand, origCount.Tokens, compTok, true
+		}
+	}
 	if cand, compTok, ok := tryToolResultCandidate(baseline, original, withCR, encoding, origCount.Tokens, requiredKeywords); ok {
 		return cand, origCount.Tokens, compTok, true
 	}

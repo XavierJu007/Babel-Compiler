@@ -97,7 +97,7 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 				// BABEL_PROXY_COMPRESS_DEVELOPER / X-Babel-Compress-Developer.
 				eligible := role == "system" || role == "user" || (opts.compressDeveloper && role == "developer")
 				if !eligible {
-					if opts.compressToolResults && role == "tool" && i > lastCachedMsgIdx && i < len(msgs)-2 {
+					if opts.compressToolResults && role == "tool" && i > lastCachedMsgIdx && i < len(msgs)-opts.keepRecentTurns() {
 						switch tc := msgMap["content"].(type) {
 						case string:
 							target := msgMap
@@ -120,11 +120,7 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 						}
 						continue
 					}
-					if contentStr, ok := msgMap["content"].(string); ok {
-						t := estimateTokensBPE(contentStr)
-						*estOrig += t
-						*estComp += t
-					}
+					accumulateRawContentTokens(msgMap["content"], estOrig, estComp)
 					continue
 				}
 				if cacheKeyProtected && (role == "system" || role == "developer") {

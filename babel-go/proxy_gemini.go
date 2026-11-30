@@ -234,7 +234,7 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 					if !ok {
 						continue
 					}
-					if opts.compressToolResults && !cachedProtected && idx < len(contents)-2 {
+					if opts.compressToolResults && !cachedProtected && idx < len(contents)-opts.keepRecentTurns() {
 						fnResp, ok := partMap["functionResponse"].(map[string]any)
 						if !ok {
 							fnResp, ok = partMap["function_response"].(map[string]any)

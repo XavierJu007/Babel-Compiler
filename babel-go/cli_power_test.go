@@ -333,6 +333,150 @@ func TestCLIWrapAutoReusesDefaultProxyAndPrintsSessionStats(t *testing.T) {
 	}
 }
 
+func TestCLIWrapQuietReusesRunningProxy(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-q","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}`))
+	}))
+	defer upstream.Close()
+
+	cfg := Config{
+		ActiveProfile: "wrap-q",
+		Profiles: map[string]Profile{
+			"wrap-q": {Name: "wrap-q", BaseURL: upstream.URL + "/v1", Model: "mock-model", APIKey: "mock-key"},
+		},
+	}
+	if err := writeConfigFile(cfg); err != nil {
+		t.Fatalf("writeConfigFile: %v", err)
+	}
+
+	upstreamAddr := upstream.URL
+	runningAddr, shutdownRunning, _, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr:  "127.0.0.1:0",
+		AutoOpen:       false,
+		Quiet:          true,
+		DefaultProfile: "wrap-q",
+		UpstreamOpenAI: &upstreamAddr,
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer: %v", err)
+	}
+	defer shutdownRunning()
+
+	prevDefault := defaultWrapReuseAddr
+	defaultWrapReuseAddr = runningAddr
+	t.Cleanup(func() { defaultWrapReuseAddr = prevDefault })
+
+	beforeStats, ok := fetchWrapProxyStats(runningAddr)
+	if !ok {
+		t.Fatalf("expected running proxy /healthz reachable")
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	t.Setenv("BABEL_WRAP_STATS_HELPER", "1")
+
+	var stdout, stderr bytes.Buffer
+	code := runCLIWrap([]string{"-q", "--", exe, "-test.run=^TestCLIWrapStatsHelperProcess$"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected wrap -q exit 0, got %d stderr=%s", code, stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("expected wrap -q to keep stderr quiet, got:\n%s", stderr.String())
+	}
+	afterStats, ok := fetchWrapProxyStats(runningAddr)
+	if !ok || afterStats.Metrics.RequestsTotal <= beforeStats.Metrics.RequestsTotal {
+		t.Fatalf("expected wrap -q to reuse running proxy %s instead of starting an ephemeral proxy: before=%d after=%d",
+			runningAddr, beforeStats.Metrics.RequestsTotal, afterStats.Metrics.RequestsTotal)
+	}
+}
+
+func TestCLIWrapDisplaysDryRunStatusWhenReusingProxy(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-dry","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}`))
+	}))
+	defer upstream.Close()
+
+	cfg := Config{
+		ActiveProfile: "wrap-mode",
+		Profiles: map[string]Profile{
+			"wrap-mode": {Name: "wrap-mode", BaseURL: upstream.URL + "/v1", Model: "mock-model", APIKey: "mock-key"},
+		},
+	}
+	if err := writeConfigFile(cfg); err != nil {
+		t.Fatalf("writeConfigFile: %v", err)
+	}
+
+	upstreamAddr := upstream.URL
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	t.Setenv("BABEL_WRAP_STATS_HELPER", "1")
+
+	dryTrue := true
+	dryAddr, shutdownDry, _, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr:  "127.0.0.1:0",
+		AutoOpen:       false,
+		Quiet:          true,
+		DefaultProfile: "wrap-mode",
+		UpstreamOpenAI: &upstreamAddr,
+		DryRun:         &dryTrue,
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer dry-run: %v", err)
+	}
+	prevDefault := defaultWrapReuseAddr
+	defaultWrapReuseAddr = dryAddr
+	t.Cleanup(func() { defaultWrapReuseAddr = prevDefault })
+
+	var stdout, stderr bytes.Buffer
+	code := runCLIWrap([]string{"--", exe, "-test.run=^TestCLIWrapStatsHelperProcess$"}, strings.NewReader(""), &stdout, &stderr)
+	shutdownDry()
+	if code != 0 {
+		t.Fatalf("expected wrap exit 0 for dry-run proxy, got %d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "复用运行中代理 http://"+dryAddr) || !strings.Contains(stderr.String(), "[DRY-RUN 观察模式]") {
+		t.Fatalf("expected wrap startup banner to show [DRY-RUN 观察模式], got:\n%s", stderr.String())
+	}
+
+	liveFalse := false
+	liveAddr, shutdownLive, _, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr:  "127.0.0.1:0",
+		AutoOpen:       false,
+		Quiet:          true,
+		DefaultProfile: "wrap-mode",
+		UpstreamOpenAI: &upstreamAddr,
+		DryRun:         &liveFalse,
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer live: %v", err)
+	}
+	defer shutdownLive()
+	defaultWrapReuseAddr = liveAddr
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLIWrap([]string{"--", exe, "-test.run=^TestCLIWrapStatsHelperProcess$"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected wrap exit 0 for live proxy, got %d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "复用运行中代理 http://"+liveAddr) || !strings.Contains(stderr.String(), "[LIVE]") {
+		t.Fatalf("expected wrap startup banner to show [LIVE], got:\n%s", stderr.String())
+	}
+}
+
 func TestCLIGlobBatchDiffAndCompletions(t *testing.T) {
 	isolateDomainIntegration(t)
 

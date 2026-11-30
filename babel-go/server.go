@@ -507,16 +507,18 @@ func newServerMux() *http.ServeMux {
 
 		if r.Method == "POST" {
 			var req struct {
-				Action            string  `json:"action"` // toggle_redact | reset_circuit | update_policy
-				Enabled           bool    `json:"enabled"`
-				DryRun              *bool   `json:"dry_run"`
-				SkipCacheControl    *bool   `json:"skip_cache_control"`
-				CompressDeveloper   *bool   `json:"compress_developer"`
-				CompressToolResults *bool   `json:"compress_tool_results"`
-				AsyncWarmup         *bool   `json:"async_warmup"`
-				LocalFastPath     *bool   `json:"local_fast_path"`
-				CompileBudget     *string `json:"compile_budget"`
-				WarmupUserMinHits *int    `json:"warmup_user_min_hits"`
+				Action               string  `json:"action"` // toggle_redact | reset_circuit | update_policy
+				Enabled              bool    `json:"enabled"`
+				DryRun               *bool   `json:"dry_run"`
+				SkipCacheControl     *bool   `json:"skip_cache_control"`
+				CompressDeveloper    *bool   `json:"compress_developer"`
+				CompressToolResults  *bool   `json:"compress_tool_results"`
+				AsyncWarmup          *bool   `json:"async_warmup"`
+				LocalFastPath        *bool   `json:"local_fast_path"`
+				CompileBudget        *string `json:"compile_budget"`
+				WarmupUserMinHits    *int    `json:"warmup_user_min_hits"`
+				DefaultDomains       *string `json:"default_domains"`
+				ToolResultKeepRecent *int    `json:"tool_result_keep_recent"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
@@ -530,14 +532,16 @@ func newServerMux() *http.ServeMux {
 				compilerCB.Reset()
 			case "update_policy":
 				if err := updateProxyPolicy(proxyPolicyPatch{
-					DryRun:              req.DryRun,
-					SkipCacheControl:    req.SkipCacheControl,
-					CompressDeveloper:   req.CompressDeveloper,
-					CompressToolResults: req.CompressToolResults,
-					AsyncWarmup:         req.AsyncWarmup,
-					LocalFastPath:     req.LocalFastPath,
-					CompileBudget:     req.CompileBudget,
-					WarmupUserMinHits: req.WarmupUserMinHits,
+					DryRun:               req.DryRun,
+					SkipCacheControl:     req.SkipCacheControl,
+					CompressDeveloper:    req.CompressDeveloper,
+					CompressToolResults:  req.CompressToolResults,
+					AsyncWarmup:          req.AsyncWarmup,
+					LocalFastPath:        req.LocalFastPath,
+					CompileBudget:        req.CompileBudget,
+					WarmupUserMinHits:    req.WarmupUserMinHits,
+					DefaultDomains:       req.DefaultDomains,
+					ToolResultKeepRecent: req.ToolResultKeepRecent,
 				}); err != nil {
 					w.WriteHeader(http.StatusBadRequest)
 					json.NewEncoder(w).Encode(map[string]string{"detail": err.Error()})
@@ -646,23 +650,25 @@ func newServerMux() *http.ServeMux {
 }
 
 type serverStartOpts struct {
-	PreferredAddr     string
-	AutoOpen          bool
-	Quiet             bool
-	DefaultProfile    string
-	UpstreamURL       *string
-	UpstreamOpenAI    *string
-	UpstreamAnthropic *string
-	UpstreamGemini    *string
-	DisableThinking   *bool
-	ReasoningEffort   *string
-	DryRun            *bool
-	CompileBudget     *string
-	AsyncWarmup       *bool
-	LocalFastPath     *bool
-	SkipCacheControl    *bool
-	CompressDeveloper   *bool
-	CompressToolResults *bool
+	PreferredAddr        string
+	AutoOpen             bool
+	Quiet                bool
+	DefaultProfile       string
+	UpstreamURL          *string
+	UpstreamOpenAI       *string
+	UpstreamAnthropic    *string
+	UpstreamGemini       *string
+	DisableThinking      *bool
+	ReasoningEffort      *string
+	DryRun               *bool
+	CompileBudget        *string
+	AsyncWarmup          *bool
+	LocalFastPath        *bool
+	SkipCacheControl     *bool
+	CompressDeveloper    *bool
+	CompressToolResults  *bool
+	DefaultDomains       *string
+	ToolResultKeepRecent *int
 }
 
 func startServer(preferredAddr string, autoOpen bool) {
@@ -699,6 +705,14 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 			return "", nil, nil, err
 		}
 	}
+	if opts.DefaultDomains != nil {
+		if _, err := parseProxyDefaultDomains(*opts.DefaultDomains); err != nil {
+			return "", nil, nil, err
+		}
+	}
+	if opts.ToolResultKeepRecent != nil && (*opts.ToolResultKeepRecent < 0 || *opts.ToolResultKeepRecent > 20) {
+		return "", nil, nil, fmt.Errorf("历史工具输出保留轮次须在 0 至 20 之间")
+	}
 
 	ln, actualAddr, err := bindAvailableListener(opts.PreferredAddr)
 	if err != nil {
@@ -716,15 +730,18 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 		initValidationCacheFromDisk()
 	}
 	if opts.DryRun != nil || opts.CompileBudget != nil || opts.AsyncWarmup != nil ||
-		opts.LocalFastPath != nil || opts.SkipCacheControl != nil || opts.CompressDeveloper != nil || opts.CompressToolResults != nil {
+		opts.LocalFastPath != nil || opts.SkipCacheControl != nil || opts.CompressDeveloper != nil ||
+		opts.CompressToolResults != nil || opts.DefaultDomains != nil || opts.ToolResultKeepRecent != nil {
 		if err := updateProxyPolicy(proxyPolicyPatch{
-			DryRun:              opts.DryRun,
-			CompileBudget:       opts.CompileBudget,
-			AsyncWarmup:         opts.AsyncWarmup,
-			LocalFastPath:       opts.LocalFastPath,
-			SkipCacheControl:    opts.SkipCacheControl,
-			CompressDeveloper:   opts.CompressDeveloper,
-			CompressToolResults: opts.CompressToolResults,
+			DryRun:               opts.DryRun,
+			CompileBudget:        opts.CompileBudget,
+			AsyncWarmup:          opts.AsyncWarmup,
+			LocalFastPath:        opts.LocalFastPath,
+			SkipCacheControl:     opts.SkipCacheControl,
+			CompressDeveloper:    opts.CompressDeveloper,
+			CompressToolResults:  opts.CompressToolResults,
+			DefaultDomains:       opts.DefaultDomains,
+			ToolResultKeepRecent: opts.ToolResultKeepRecent,
 		}); err != nil {
 			_ = ln.Close()
 			return "", nil, nil, err
@@ -811,9 +828,13 @@ func startServerWithOptions(opts serverStartOpts) error {
 		fmt.Printf("    - LRU 缓存池:     %s (上限 %d 条 / %d MiB，异步防抖落盘；校验缓存持久化=%t)\n", cacheFilePath(), maxCacheEntries, maxCacheBytesLimit()/(1024*1024), proxyValidationCachePersist)
 		fmt.Printf("    - 代理并发控制:   全局上限 %d / 单请求块并发 %d / 队列超时 %v\n",
 			proxyCompileSem.Status()["limit"], proxyBlockConcurrency, proxyCompileQueueTimeout)
-		fmt.Printf("    - 代理策略:       Dry-Run %t / 校验缓存 %s / 负缓存 %s / 编译预算 %s / 异步预热 %t (user≥%d次) / 本地快路径 %t / 工具输出瘦身 %t / 保护cache_control %t / 最小长度 %d / 跳过非散文 %t\n",
+		domainSummary := "off"
+		if len(snap.DefaultDomains) > 0 {
+			domainSummary = strings.Join(snap.DefaultDomains, ",")
+		}
+		fmt.Printf("    - 代理策略:       Dry-Run %t / 校验缓存 %s / 负缓存 %s / 编译预算 %s / 异步预热 %t (user≥%d次) / 本地快路径 %t / 工具输出瘦身 %t (保留最近%d条) / 默认领域 %s / 保护cache_control %t / 最小长度 %d / 跳过非散文 %t\n",
 			snap.DryRun, proxySpeedDurationLabel(proxyValidationCacheTTL), proxySpeedDurationLabel(proxyNegativeCacheTTL),
-			proxySpeedDurationLabel(snap.CompileBudget), snap.AsyncWarmup, snap.WarmupUserMinHits, snap.LocalFastPath, snap.CompressToolResults, snap.SkipCacheControl, snap.MinRunes, snap.SkipNonProse)
+			proxySpeedDurationLabel(snap.CompileBudget), snap.AsyncWarmup, snap.WarmupUserMinHits, snap.LocalFastPath, snap.CompressToolResults, snap.ToolResultKeepRecent, domainSummary, snap.SkipCacheControl, snap.MinRunes, snap.SkipNonProse)
 		fmt.Printf("    - 客户端接入示例:\n")
 		if runtime.GOOS == "windows" {
 			fmt.Printf("        $env:OPENAI_BASE_URL=\"%s/v1\"\n", webURL)

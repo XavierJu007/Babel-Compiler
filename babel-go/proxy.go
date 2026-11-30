@@ -58,8 +58,13 @@ func resolveProxyDialect(r *http.Request) (Dialect, []string, error) {
 		return Dialect{}, nil, err
 	}
 	var domains []string
-	if selected := strings.TrimSpace(r.Header.Get("X-Babel-Domains")); selected != "" {
-		domains = strings.Split(selected, ",")
+	if vals := r.Header.Values("X-Babel-Domains"); len(vals) > 0 {
+		selected := strings.TrimSpace(vals[0])
+		if selected != "" && !strings.EqualFold(selected, "off") && !strings.EqualFold(selected, "none") {
+			domains = strings.Split(selected, ",")
+		}
+	} else {
+		domains = snapshotProxyPolicy().DefaultDomains
 	}
 	filteredDomains, hasAuto := filterAndHasAutoDomainNames(domains)
 	// Validate configuration before forwarding, even when every message is short.
@@ -744,9 +749,21 @@ func extractUsageFromAnthropicSSE(buf string) int {
 }
 
 type proxyCollectOptions struct {
-	skipCacheControl    bool
-	compressDeveloper   bool
-	compressToolResults bool
+	skipCacheControl        bool
+	compressDeveloper       bool
+	compressToolResults     bool
+	toolResultKeepRecent    int
+	toolResultKeepRecentSet bool
+}
+
+func (o proxyCollectOptions) keepRecentTurns() int {
+	if !o.toolResultKeepRecentSet {
+		return 2
+	}
+	if o.toolResultKeepRecent < 0 {
+		return 0
+	}
+	return o.toolResultKeepRecent
 }
 
 type proxyProtocolAdapter struct {
@@ -927,10 +944,13 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		blocks       []proxyTextBlock
 	)
 	skipCache := resolveRequestSkipCacheControl(r)
+	policy := snapshotProxyPolicy()
 	adapter.collectBlocks(payload, proxyCollectOptions{
-		skipCacheControl:    skipCache,
-		compressDeveloper:   resolveRequestCompressDeveloper(r),
-		compressToolResults: resolveRequestCompressToolResults(r),
+		skipCacheControl:        skipCache,
+		compressDeveloper:       resolveRequestCompressDeveloper(r),
+		compressToolResults:     resolveRequestCompressToolResults(r),
+		toolResultKeepRecent:    policy.ToolResultKeepRecent,
+		toolResultKeepRecentSet: true,
 	}, &blocks, &estOrigTotal, &estCompTotal)
 
 	dryRun := resolveRequestDryRun(r)
@@ -953,14 +973,19 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		recordProxyCompileLatency(compileElapsedMS)
 	}
 
-	if !dryRun && snapshotProxyPolicy().LocalFastPath {
-		if schemaSaved, ok := compactUnprotectedToolSchemas(adapter.protocol, payload, skipCache); ok {
-			mutated = true
-			if schemaSaved > 0 {
-				origTokens += schemaSaved
-				savedTokens += schemaSaved
-				recordProxyRoleSavings("tools", schemaSaved, schemaSaved)
+	if policy.LocalFastPath {
+		if !dryRun {
+			if schemaSaved, ok := compactUnprotectedToolSchemas(adapter.protocol, payload, skipCache); ok {
+				mutated = true
+				if schemaSaved > 0 {
+					origTokens += schemaSaved
+					savedTokens += schemaSaved
+					recordProxyRoleSavings("tools", schemaSaved, schemaSaved)
+				}
 			}
+		} else if schemaSaved := estimateUnprotectedToolSchemasSavings(adapter.protocol, payload, skipCache); schemaSaved > 0 {
+			origTokens += schemaSaved
+			savedTokens += schemaSaved
 		}
 	}
 

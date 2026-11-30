@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // 默认请求体必须与改造前一致：只有显式开启时才注入思考控制字段。
@@ -311,5 +312,60 @@ func TestCompilerPromptsProtectFrontmatterFencesAndCamelCaseTechNames(t *testing
 	}
 	if !strings.Contains(composedEnglishCompilerPrompt, "short whole words") {
 		t.Errorf("composedEnglishCompilerPrompt missing whole-word BPE guidance")
+	}
+}
+
+func TestParallelChunkWorkersRunUpToSixConcurrent(t *testing.T) {
+	isolateCompilerState(t)
+
+	var inFlight, maxInFlight, totalCalls atomic.Int32
+	fourEntered := make(chan struct{})
+	var closeOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := inFlight.Add(1)
+		totalCalls.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		if cur >= 4 {
+			closeOnce.Do(func() { close(fourEntered) })
+		}
+		defer inFlight.Add(-1)
+		select {
+		case <-fourEntered:
+		case <-time.After(1500 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		writeModelContent(w, "├段:约束保持;禁越界操作")
+	}))
+	defer srv.Close()
+
+	// Five ~900-rune Chinese paragraphs (>= softTarget 750) -> 5 chunks -> should fan out > 3 workers concurrently.
+	sec := strings.Repeat("核心链路写入请求必须校验幂等键与递增锁令牌，禁止未批越权放款并留存完整审计凭证。", 22)
+	longDoc := strings.Join([]string{sec + "\n", sec + "\n", sec + "\n", sec + "\n", sec}, "\n")
+	p := Profile{Name: "p6", BaseURL: srv.URL, APIKey: "k", Model: "m", TokenEncoding: "o200k_base"}
+	res, err := doCompileContext(context.Background(), CompileReq{
+		APIKey:         p.APIKey,
+		BaseURL:        p.BaseURL,
+		Model:          p.Model,
+		TokenEncoding:  p.TokenEncoding,
+		Strategy:       "auto",
+		ParallelChunks: true,
+		StrictGate:     false,
+		NoCache:        true,
+		Text:           longDoc,
+	})
+	if err != nil {
+		t.Fatalf("doCompileContext parallel 5 chunks failed: %v", err)
+	}
+	if totalCalls.Load() < 5 {
+		t.Fatalf("expected >= 5 chunk calls, got %d", totalCalls.Load())
+	}
+	if peak := maxInFlight.Load(); peak < 4 || peak > parallelChunkWorkers {
+		t.Fatalf("expected peak concurrent chunk workers between 4 and %d, got %d (compiled=%q)", parallelChunkWorkers, peak, res.Compiled)
 	}
 }

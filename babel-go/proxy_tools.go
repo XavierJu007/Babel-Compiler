@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -257,45 +258,42 @@ func collectToolsBlocks(tools []any, blocks *[]proxyTextBlock, estOrig, estComp 
 	_ = collectToolsBlocksWithOptions(tools, false, blocks, estOrig, estComp)
 }
 
-func compactUnprotectedToolSchemas(protocol string, payload map[string]any, skipCacheControl bool) (int, bool) {
-	if payload == nil {
-		return 0, false
+func isToolSchemaCacheProtected(protocol string, payload map[string]any, skipCacheControl bool) bool {
+	if payload == nil || !skipCacheControl {
+		return false
 	}
-	if skipCacheControl {
-		if hasOpenAIPromptCacheKey(payload) {
-			return 0, false
-		}
-		if protocol == "anthropic" {
-			if sysSlice, ok := payload["system"].([]any); ok {
-				for _, block := range sysSlice {
-					if blockMap, ok := block.(map[string]any); ok && hasCacheControl(blockMap) {
-						return 0, false
-					}
-				}
-			}
-			if msgs, ok := payload["messages"].([]any); ok {
-				for _, m := range msgs {
-					if msgMap, ok := m.(map[string]any); ok && messageHasCacheControl(msgMap) {
-						return 0, false
-					}
+	if hasOpenAIPromptCacheKey(payload) {
+		return true
+	}
+	if protocol == "anthropic" {
+		if sysSlice, ok := payload["system"].([]any); ok {
+			for _, block := range sysSlice {
+				if blockMap, ok := block.(map[string]any); ok && hasCacheControl(blockMap) {
+					return true
 				}
 			}
 		}
-		if protocol == "gemini" {
-			cc, _ := payload["cachedContent"].(string)
-			if cc == "" {
-				cc, _ = payload["cached_content"].(string)
-			}
-			if strings.TrimSpace(cc) != "" {
-				return 0, false
+		if msgs, ok := payload["messages"].([]any); ok {
+			for _, m := range msgs {
+				if msgMap, ok := m.(map[string]any); ok && messageHasCacheControl(msgMap) {
+					return true
+				}
 			}
 		}
 	}
-	tools, ok := payload["tools"].([]any)
-	if !ok || len(tools) == 0 {
-		return 0, false
+	if protocol == "gemini" {
+		cc, _ := payload["cachedContent"].(string)
+		if cc == "" {
+			cc, _ = payload["cached_content"].(string)
+		}
+		if strings.TrimSpace(cc) != "" {
+			return true
+		}
 	}
-	beforeRaw, beforeErr := json.Marshal(tools)
+	return false
+}
+
+func pruneToolsListSchemas(tools []any, skipCacheControl bool) bool {
 	lastCachedIdx := -1
 	if skipCacheControl {
 		for i, item := range tools {
@@ -336,12 +334,33 @@ func compactUnprotectedToolSchemas(protocol string, payload map[string]any, skip
 			}
 		}
 	}
-	if !pruned {
+	return pruned
+}
+
+func measurePrunedToolsSavings(tools []any, cloneFirst, skipCacheControl bool) (int, bool) {
+	if len(tools) == 0 {
+		return 0, false
+	}
+	beforeRaw, beforeErr := json.Marshal(tools)
+	targetTools := tools
+	if cloneFirst {
+		if beforeErr != nil {
+			return 0, false
+		}
+		dec := json.NewDecoder(bytes.NewReader(beforeRaw))
+		dec.UseNumber()
+		var cloned []any
+		if err := dec.Decode(&cloned); err != nil {
+			return 0, false
+		}
+		targetTools = cloned
+	}
+	if !pruneToolsListSchemas(targetTools, skipCacheControl) {
 		return 0, false
 	}
 	savedTokens := 0
 	if beforeErr == nil {
-		if afterRaw, afterErr := json.Marshal(tools); afterErr == nil {
+		if afterRaw, afterErr := json.Marshal(targetTools); afterErr == nil {
 			diff := estimateTokensBPE(string(beforeRaw)) - estimateTokensBPE(string(afterRaw))
 			if diff > 0 {
 				savedTokens = diff
@@ -349,4 +368,27 @@ func compactUnprotectedToolSchemas(protocol string, payload map[string]any, skip
 		}
 	}
 	return savedTokens, true
+}
+
+func compactUnprotectedToolSchemas(protocol string, payload map[string]any, skipCacheControl bool) (int, bool) {
+	if payload == nil || isToolSchemaCacheProtected(protocol, payload, skipCacheControl) {
+		return 0, false
+	}
+	tools, ok := payload["tools"].([]any)
+	if !ok || len(tools) == 0 {
+		return 0, false
+	}
+	return measurePrunedToolsSavings(tools, false, skipCacheControl)
+}
+
+func estimateUnprotectedToolSchemasSavings(protocol string, payload map[string]any, skipCacheControl bool) int {
+	if payload == nil || isToolSchemaCacheProtected(protocol, payload, skipCacheControl) {
+		return 0
+	}
+	tools, ok := payload["tools"].([]any)
+	if !ok || len(tools) == 0 {
+		return 0
+	}
+	saved, _ := measurePrunedToolsSavings(tools, true, skipCacheControl)
+	return saved
 }

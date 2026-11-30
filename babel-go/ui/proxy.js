@@ -257,6 +257,19 @@
         if (minHitsInput && typeof speed.warmup_user_min_hits === 'number') {
             minHitsInput.value = String(speed.warmup_user_min_hits);
         }
+        const domainsSelect = document.getElementById('policyDefaultDomainsSelect');
+        if (domainsSelect && Array.isArray(speed.default_domains)) {
+            const domVal = speed.default_domains.length ? speed.default_domains.join(',') : 'off';
+            const hasDomOpt = Array.from(domainsSelect.options || []).some(opt => opt.value === domVal);
+            if (!hasDomOpt && typeof Option === 'function') {
+                domainsSelect.add(new Option(domVal, domVal, false, true));
+            }
+            domainsSelect.value = domVal;
+        }
+        const keepInput = document.getElementById('policyToolResultKeepInput');
+        if (keepInput && typeof speed.tool_result_keep_recent === 'number') {
+            keepInput.value = String(speed.tool_result_keep_recent);
+        }
     }
 
     async function updateProxyPolicyField(patch) {
@@ -291,8 +304,18 @@
 
     function updateWarmupMinHitsPolicy(input) {
         const parsed = Number.parseInt(input?.value ?? '', 10);
-        if (!Number.isFinite(parsed) || parsed < 0) return;
-        updateProxyPolicyField({ warmup_user_min_hits: parsed });
+        if (!Number.isFinite(parsed) || parsed < 0) return Promise.resolve();
+        return updateProxyPolicyField({ warmup_user_min_hits: parsed });
+    }
+
+    function updateDefaultDomainsPolicy(val) {
+        return updateProxyPolicyField({ default_domains: String(val || 'off') });
+    }
+
+    function updateToolResultKeepPolicy(input) {
+        const parsed = Number.parseInt(input?.value ?? '', 10);
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 20) return Promise.resolve();
+        return updateProxyPolicyField({ tool_result_keep_recent: parsed });
     }
 
     function redactDiagnosticText(text) {
@@ -443,7 +466,15 @@
             addChip(`编译预算 ${speed.compile_budget || 'off'}`);
             addChip(`异步预热 ${speed.async_warmup ? '开(user≥' + (speed.warmup_user_min_hits ?? 1) + ')' : '关'}`);
             if (speed.local_fast_path) addChip('本地快路径(<1ms)');
-            if (speed.compress_tool_results) addChip('工具输出瘦身(<1ms)');
+            if (speed.compress_tool_results) {
+                addChip('工具输出瘦身(<1ms)');
+                if (typeof speed.tool_result_keep_recent === 'number') {
+                    addChip(`保留最近 ${speed.tool_result_keep_recent} 轮`);
+                }
+            }
+            if (Array.isArray(speed.default_domains) && speed.default_domains.length > 0) {
+                addChip(`默认领域 ${speed.default_domains.join(',')}`);
+            }
             if (speed.skip_cache_control) addChip('保护 cache_control');
         }
         bar.classList.remove('hidden');

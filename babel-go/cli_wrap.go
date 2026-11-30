@@ -86,6 +86,8 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	skipCacheControlFlag := fs.Bool("skip-cache-control", true, "保护 cache_control / prompt_cache_key / cachedContent 前缀")
 	compressDevFlag := fs.Bool("compress-developer", false, "允许压缩 developer 角色消息")
 	compressToolsFlag := fs.Bool("compress-tool-results", true, "允许代理对历史 tool/tool_result 执行 <1ms 本地无损瘦身（保留最近 2 轮）")
+	proxyDomainsFlag := fs.String("proxy-domains", "", "临时代理默认领域（如 auto、coding-agent 或 off）")
+	toolResultKeepFlag := fs.Int("tool-result-keep", 2, "历史工具输出保留最近轮次（0..20）")
 	quiet := fs.Bool("q", false, "静默 wrap 就绪提示与实时代理日志")
 
 	fs.Usage = func() {
@@ -125,6 +127,8 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		skipCacheControlOverride    *bool
 		compressDeveloperOverride   *bool
 		compressToolResultsOverride *bool
+		proxyDomainsOverride        *string
+		toolResultKeepOverride      *int
 	)
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
@@ -154,12 +158,16 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			compressDeveloperOverride = compressDevFlag
 		case "compress-tool-results":
 			compressToolResultsOverride = compressToolsFlag
+		case "proxy-domains":
+			proxyDomainsOverride = proxyDomainsFlag
+		case "tool-result-keep":
+			toolResultKeepOverride = toolResultKeepFlag
 		}
 	})
 
 	hasSessionOverrides := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name != "serve" && f.Name != "quiet" {
+		if f.Name != "serve" && f.Name != "q" {
 			hasSessionOverrides = true
 		}
 	})
@@ -202,8 +210,10 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			AsyncWarmup:       asyncWarmupOverride,
 			LocalFastPath:     localFastOverride,
 			SkipCacheControl:    skipCacheControlOverride,
-			CompressDeveloper:   compressDeveloperOverride,
-			CompressToolResults: compressToolResultsOverride,
+			CompressDeveloper:    compressDeveloperOverride,
+			CompressToolResults:  compressToolResultsOverride,
+			DefaultDomains:       proxyDomainsOverride,
+			ToolResultKeepRecent: toolResultKeepOverride,
 		})
 		if err != nil {
 			fmt.Fprintf(stderr, "[Error] babel wrap 启动透明代理失败: %v\n", err)
@@ -213,15 +223,25 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	proxyURL := "http://" + proxyAddr
+	beforeStats, hasBeforeStats := fetchWrapProxyStats(proxyAddr)
 	if !*quiet {
 		modeLabel := "临时内置代理"
 		if reused {
 			modeLabel = "复用运行中代理"
 		}
-		fmt.Fprintf(stderr, "[babel wrap] %s %s -> %s\n", modeLabel, proxyURL, strings.Join(cmdArgs, " "))
+		statusSuffix := ""
+		if hasBeforeStats {
+			if beforeStats.ProxySpeed.DryRun {
+				statusSuffix += " [DRY-RUN 观察模式]"
+			} else {
+				statusSuffix += " [LIVE]"
+			}
+			if len(beforeStats.ProxySpeed.DefaultDomains) > 0 {
+				statusSuffix += " [domains=" + strings.Join(beforeStats.ProxySpeed.DefaultDomains, ",") + "]"
+			}
+		}
+		fmt.Fprintf(stderr, "[babel wrap] %s %s%s -> %s\n", modeLabel, proxyURL, statusSuffix, strings.Join(cmdArgs, " "))
 	}
-
-	beforeStats, hasBeforeStats := fetchWrapProxyStats(proxyAddr)
 
 	child := exec.Command(cmdArgs[0], cmdArgs[1:]...)
 	child.Stdin = stdin
@@ -257,6 +277,12 @@ type wrapProxyStats struct {
 		Name  string `json:"name"`
 		Model string `json:"model"`
 	} `json:"profile"`
+	ProxySpeed struct {
+		DryRun           bool     `json:"dry_run"`
+		SkipCacheControl bool     `json:"skip_cache_control"`
+		DefaultDomains   []string `json:"default_domains"`
+		ToolResultKeep   int      `json:"tool_result_keep_recent"`
+	} `json:"proxy_speed"`
 	Metrics struct {
 		RequestsTotal            int64 `json:"requests_total"`
 		AdoptedTotal             int64 `json:"adopted_total"`

@@ -203,4 +203,76 @@ func TestProxyHistoricalToolResultsCompactedAcrossAllProtocols(t *testing.T) {
 			t.Fatalf("unexpected gemini functionResponse handling: hist=%q recent=%q", gHist, gRecent)
 		}
 	})
+
+	t.Run("configurable_tool_result_keep_recent_via_policy_api", func(t *testing.T) {
+		var captured map[string]any
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&captured)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "ok"}}},
+				"usage":   map[string]any{"prompt_tokens": 30},
+			})
+		}))
+		defer upstream.Close()
+		if err := writeConfigFile(Config{
+			ActiveProfile: "default",
+			Profiles: map[string]Profile{
+				"default": {Name: "default", BaseURL: upstream.URL + "/v1/chat/completions", UpstreamURL: upstream.URL, APIKey: "k", Model: "gpt-4o-mini"},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Set tool_result_keep_recent=4 via HTTP policy API -> both index 1 and index 3 stay uncompacted.
+		patchRec := httptest.NewRecorder()
+		patchReq := httptest.NewRequest(http.MethodPost, "/api/logs", strings.NewReader(`{"action":"update_policy","tool_result_keep_recent":4}`))
+		patchReq.Header.Set("Content-Type", "application/json")
+		newServerMux().ServeHTTP(patchRec, patchReq)
+		if patchRec.Code != http.StatusOK {
+			t.Fatalf("update_policy failed: %d %s", patchRec.Code, patchRec.Body.String())
+		}
+
+		rawBody, _ := json.Marshal(map[string]any{
+			"model": "gpt-4o-mini",
+			"messages": []any{
+				map[string]any{"role": "user", "content": "start"},
+				map[string]any{"role": "tool", "content": longPrettyToolOutput},
+				map[string]any{"role": "assistant", "content": "step"},
+				map[string]any{"role": "tool", "content": recentPrettyToolOutput},
+			},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(rawBody)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer test-key")
+		rec := httptest.NewRecorder()
+		openAIProxyHandler(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("proxy status=%d", rec.Code)
+		}
+		msgs := captured["messages"].([]any)
+		if msgs[1].(map[string]any)["content"] != longPrettyToolOutput {
+			t.Fatalf("expected index 1 kept untouched when keep_recent=4")
+		}
+
+		// Set tool_result_keep_recent=0 -> even the final turn tool output is compacted.
+		patchRec0 := httptest.NewRecorder()
+		patchReq0 := httptest.NewRequest(http.MethodPost, "/api/logs", strings.NewReader(`{"action":"update_policy","tool_result_keep_recent":0}`))
+		patchReq0.Header.Set("Content-Type", "application/json")
+		newServerMux().ServeHTTP(patchRec0, patchReq0)
+		if patchRec0.Code != http.StatusOK {
+			t.Fatalf("update_policy=0 failed: %d", patchRec0.Code)
+		}
+		req0 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(rawBody)))
+		req0.Header.Set("Content-Type", "application/json")
+		req0.Header.Set("Authorization", "Bearer test-key")
+		rec0 := httptest.NewRecorder()
+		openAIProxyHandler(rec0, req0)
+		if rec0.Code != http.StatusOK {
+			t.Fatalf("proxy keep=0 status=%d", rec0.Code)
+		}
+		msgs0 := captured["messages"].([]any)
+		if msgs0[3].(map[string]any)["content"] == recentPrettyToolOutput {
+			t.Fatalf("expected final turn tool output compacted when keep_recent=0")
+		}
+	})
 }

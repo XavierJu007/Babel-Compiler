@@ -29,6 +29,8 @@ func unsetProxySpeedEnv(t *testing.T) {
 		"BABEL_PROXY_SKIP_CACHE_CONTROL",
 		"BABEL_PROXY_VALIDATION_CACHE_PERSIST",
 		"BABEL_PROXY_COMPRESS_TOOL_RESULTS",
+		"BABEL_PROXY_DOMAINS",
+		"BABEL_PROXY_TOOL_RESULT_KEEP_RECENT",
 	} {
 		old, existed := os.LookupEnv(name)
 		if err := os.Unsetenv(name); err != nil {
@@ -61,6 +63,8 @@ func resetProxySpeedVars(t *testing.T) {
 	proxyMinRunes = 35
 	proxySkipNonProse = false
 	proxyLocalFastPath = false
+	proxyDefaultDomains = nil
+	proxyToolResultKeepRecent = 2
 	proxyPolicyMu.Unlock()
 	validationCache.Reset()
 	negativeCache.Reset()
@@ -80,6 +84,8 @@ func resetProxySpeedVars(t *testing.T) {
 		proxyMinRunes = 35
 		proxySkipNonProse = false
 		proxyLocalFastPath = false
+		proxyDefaultDomains = nil
+		proxyToolResultKeepRecent = 2
 		proxyPolicyMu.Unlock()
 		validationCache.Reset()
 		negativeCache.Reset()
@@ -95,9 +101,10 @@ func TestProxySpeedProductionDefaultsAndExplicitOverrides(t *testing.T) {
 	configureProxySpeedDefaults()
 	if proxyValidationCacheTTL != 10*time.Minute || proxyNegativeCacheTTL != 10*time.Minute ||
 		!proxyAsyncWarmup || proxyMinRunes != 150 || !proxySkipNonProse || !proxyLocalFastPath ||
-		!proxySkipCacheControl || !proxyValidationCachePersist {
-		t.Fatalf("production defaults not applied: ttl=%v/%v warmup=%t minRunes=%d skipNonProse=%t localFast=%t skipCacheCtrl=%t valPersist=%t",
-			proxyValidationCacheTTL, proxyNegativeCacheTTL, proxyAsyncWarmup, proxyMinRunes, proxySkipNonProse, proxyLocalFastPath, proxySkipCacheControl, proxyValidationCachePersist)
+		!proxySkipCacheControl || !proxyValidationCachePersist || proxyToolResultKeepRecent != 2 ||
+		len(proxyDefaultDomains) != 1 || proxyDefaultDomains[0] != "auto" {
+		t.Fatalf("production defaults not applied: ttl=%v/%v warmup=%t minRunes=%d skipNonProse=%t localFast=%t skipCacheCtrl=%t valPersist=%t keepRecent=%d domains=%v",
+			proxyValidationCacheTTL, proxyNegativeCacheTTL, proxyAsyncWarmup, proxyMinRunes, proxySkipNonProse, proxyLocalFastPath, proxySkipCacheControl, proxyValidationCachePersist, proxyToolResultKeepRecent, proxyDefaultDomains)
 	}
 
 	t.Setenv("BABEL_PROXY_VALIDATION_CACHE_TTL", "0")
@@ -108,12 +115,14 @@ func TestProxySpeedProductionDefaultsAndExplicitOverrides(t *testing.T) {
 	t.Setenv("BABEL_PROXY_LOCAL_FAST", "false")
 	t.Setenv("BABEL_PROXY_SKIP_CACHE_CONTROL", "false")
 	t.Setenv("BABEL_PROXY_VALIDATION_CACHE_PERSIST", "false")
+	t.Setenv("BABEL_PROXY_DOMAINS", "off")
+	t.Setenv("BABEL_PROXY_TOOL_RESULT_KEEP_RECENT", "4")
 	configureProxySpeedDefaults()
 	if proxyValidationCacheTTL != 0 || proxyNegativeCacheTTL != 0 ||
 		proxyAsyncWarmup || proxyMinRunes != 35 || proxySkipNonProse || proxyLocalFastPath ||
-		proxySkipCacheControl || proxyValidationCachePersist {
-		t.Fatalf("explicit overrides ignored: ttl=%v/%v warmup=%t minRunes=%d skipNonProse=%t localFast=%t skipCacheCtrl=%t valPersist=%t",
-			proxyValidationCacheTTL, proxyNegativeCacheTTL, proxyAsyncWarmup, proxyMinRunes, proxySkipNonProse, proxyLocalFastPath, proxySkipCacheControl, proxyValidationCachePersist)
+		proxySkipCacheControl || proxyValidationCachePersist || len(proxyDefaultDomains) != 0 || proxyToolResultKeepRecent != 4 {
+		t.Fatalf("explicit overrides ignored: ttl=%v/%v warmup=%t minRunes=%d skipNonProse=%t localFast=%t skipCacheCtrl=%t valPersist=%t keepRecent=%d domains=%v",
+			proxyValidationCacheTTL, proxyNegativeCacheTTL, proxyAsyncWarmup, proxyMinRunes, proxySkipNonProse, proxyLocalFastPath, proxySkipCacheControl, proxyValidationCachePersist, proxyToolResultKeepRecent, proxyDefaultDomains)
 	}
 
 	t.Setenv("BABEL_PROXY_VALIDATION_CACHE_TTL", "90s")

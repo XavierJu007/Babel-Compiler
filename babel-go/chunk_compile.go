@@ -25,7 +25,7 @@ const (
 	autoSectionChunkThresholdEN = 2800
 	autoSectionTargetRunesEN   = 1200
 	autoSectionMinRunesEN      = 600
-	parallelChunkWorkers       = 3
+	parallelChunkWorkers       = 6
 	defaultChunkMaxConcurrency = 16
 )
 

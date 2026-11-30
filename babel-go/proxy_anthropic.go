@@ -91,11 +91,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 				}
 				role, _ := msgMap["role"].(string)
 				if role != "user" {
-					if contentStr, ok := msgMap["content"].(string); ok {
-						t := estimateTokensBPE(contentStr)
-						*estOrig += t
-						*estComp += t
-					}
+					accumulateRawContentTokens(msgMap["content"], estOrig, estComp)
 					continue
 				}
 				switch content := msgMap["content"].(type) {
@@ -135,7 +131,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 									appendProxyTextBlock(blocks, "user", txt, nil, func(v string) { target["text"] = v }, estOrig, estComp)
 								}
 							case "tool_result":
-								if opts.compressToolResults && i > lastCachedMsgIdx && j > lastCachedPartIdx && i < len(msgs)-2 {
+								if opts.compressToolResults && i > lastCachedMsgIdx && j > lastCachedPartIdx && i < len(msgs)-opts.keepRecentTurns() {
 									switch tc := partMap["content"].(type) {
 									case string:
 										target := partMap
@@ -150,10 +146,8 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 											}
 										}
 									}
-								} else if trStr, ok := partMap["content"].(string); ok {
-									t := estimateTokensBPE(trStr)
-									*estOrig += t
-									*estComp += t
+								} else {
+									accumulateRawContentTokens(partMap["content"], estOrig, estComp)
 								}
 							}
 						}

@@ -513,4 +513,68 @@ func TestTier05ToolResultOSCProgressAndEmbeddedJSON(t *testing.T) {
 	}
 }
 
+func TestTier05ToolResultBannersWideColumnsAndRepeatedLines(t *testing.T) {
+	// 1. Decorative banners & test runner headers outside code fences; Setext headings stay intact.
+	withBanners := "Setext Title\n================\n\n" +
+		"======================================== test session starts ========================================\n" +
+		"----------------------------------------\n" +
+		"```txt\n======================================== fenced ========================================\n```\n" +
+		"FAILED tests/auth_test.py::test_token_expiry\n" +
+		"======================================== 1 failed, 12 passed in 0.42s ========================================\n"
+	compBan, banOrig, banComp, banChanged := localCompressToolResult(withBanners, "o200k_base", nil)
+	if !banChanged || banComp >= banOrig {
+		t.Fatalf("expected banner compaction to save tokens: changed=%v %d->%d", banChanged, banOrig, banComp)
+	}
+	for _, want := range []string{
+		"Setext Title\n================",
+		"=== test session starts ===",
+		"=== 1 failed, 12 passed in 0.42s ===",
+		"```txt\n======================================== fenced ========================================\n```",
+		"FAILED tests/auth_test.py::test_token_expiry",
+	} {
+		if !strings.Contains(compBan, want) {
+			t.Fatalf("missing %q after banner compaction; got:\n%s", want, compBan)
+		}
+	}
+
+	// 2. Wide aligned CLI columns collapse cleanly outside fenced code & inline quotes.
+	wideTable := "NAME                        READY     STATUS      RESTARTS   AGE\n" +
+		"payment-api-6d9c8           1/1       Running     0          12m\n" +
+		"`  preserve   inline  `     \"  keep   quoted  \"   worker-2   Active\n"
+	wideOnly := compactWideAlignedColumns(wideTable)
+	for _, want := range []string{
+		"NAME  READY  STATUS  RESTARTS  AGE",
+		"payment-api-6d9c8  1/1  Running  0  12m",
+		"`  preserve   inline  `  \"  keep   quoted  \"  worker-2  Active",
+	} {
+		if !strings.Contains(wideOnly, want) {
+			t.Fatalf("expected wide column %q in compacted output, got:\n%s", want, wideOnly)
+		}
+	}
+	if _, oTok, cTok, changed := localCompressToolResult(wideTable, "o200k_base", nil); !changed || cTok >= oTok {
+		t.Fatalf("expected wide table localCompressToolResult to save tokens: changed=%v %d->%d", changed, oTok, cTok)
+	}
+
+	// 3. Consecutive repeated lines fold cleanly outside code fences while keeping first line & unique lines.
+	repeatedLog := "step 1: migrate_schema start\n" +
+		strings.Repeat("DEPRECATION WARNING: legacy v1 signer will be removed in v2.\n", 15) +
+		"```log\nrepeat line inside fence\nrepeat line inside fence\nrepeat line inside fence\n```\n" +
+		"step 2: migrate_schema done\n"
+	repOut, repOrig, repComp, repChanged := localCompressToolResult(repeatedLog, "o200k_base", nil)
+	if !repChanged || repComp >= repOrig {
+		t.Fatalf("expected repeated log folding to save tokens: changed=%v %d->%d", repChanged, repOrig, repComp)
+	}
+	for _, want := range []string{
+		"step 1: migrate_schema start",
+		"DEPRECATION WARNING: legacy v1 signer will be removed in v2.",
+		"[... repeated 14 more times]",
+		"```log\nrepeat line inside fence\nrepeat line inside fence\nrepeat line inside fence\n```",
+		"step 2: migrate_schema done",
+	} {
+		if !strings.Contains(repOut, want) {
+			t.Fatalf("missing %q after repeat folding; got:\n%s", want, repOut)
+		}
+	}
+}
+
 
