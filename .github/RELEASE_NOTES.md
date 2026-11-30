@@ -1,25 +1,31 @@
-## v1.3.0 — 多轮透明代理回放基准与完整缓存前缀验证 / Multi-Turn Proxy Replay Benchmark & Cache-Prefix Verification
+## v1.3.1 — 安全边界加固与核心热路径性能优化 / Security Hardening & Hot-Path Performance Optimizations
 
 ### 更新亮点 / Highlights
 
-- **全新 `babel-eval proxy-replay` 多轮代理回放基准 / New Multi-Turn Transparent Proxy Replay Benchmark**:
-  - [eval/proxy_sessions.jsonl](eval/proxy_sessions.jsonl) 新增并内嵌 3 组真实感多轮 Agent 累计会话（共 **26 轮**）：
-    1. `coding-agent-openai-10t`（OpenAI 10 轮）：3 章节英文 Coding Agent 系统规范 + 含样板元数据的多工具 Schema + 含 ANSI/进度刷新帧/装饰横幅/宽对齐列/重复日志的历史 `tool` 输出；
-    2. `claude-agent-anthropic-10t`（Anthropic 10 轮）：`tools` + `system[0]` Ephemeral Cache 断点（T1–T5）及在 T6 向前递增扩展至 `messages[2]` 的跨段断点前缀保护与断点后历史 `tool_result` 瘦身；
-    3. `incident-ops-openai-6t`（OpenAI 6 轮）：中文核心支付 P0/P1 值班手册系统提示词与多轮网关指标/日志瘦身。
-  - [internal/evalrun/proxy_replay.go](internal/evalrun/proxy_replay.go) 支持离线结构校验（`go run ./cmd/babel-eval proxy-replay`，0 网络请求）与带 `--mock-upstream` 的端到端在线回放，逐轮校验受 `cache_control` 保护的字节级前缀 SHA-256 稳定性，采集字节级压缩比、`X-Babel-*` 节省量、`/healthz` 服务遥测增量及累计 USD 回本拐点（`break_even_turn`）。
-- **真实二进制多轮代理集成门禁 / Real-Binary Proxy Replay Integration Gate**:
-  - [internal/evalrun/service_integration_test.go](internal/evalrun/service_integration_test.go) 新增 `TestRealProxyReplayAgainstBabelBinary`，直接在 CI 中面向实际构建的 `babel` 二进制跑通 26 轮 OpenAI/Anthropic 会话回放并强断言零错、零缓存前缀篡改与历史 `tool_result` 瘦身生效（继承 `v1.2.1` 全部英文标题并发分块、`babel service` / `doctor` / `mcp` 加固及精确代理计量能力）。
+- **安全边界与资源上限加固 / Security Boundaries & Resource Limits (SEC-1 ~ SEC-6)**:
+  - **出站 SSRF 与代理自环防护 / Outbound SSRF & Self-Loop Protection**:
+    - `validateOutboundDestination`（[babel-go/outbound_http.go](babel-go/outbound_http.go)）即使在使用 `https://` 时也会拒绝链路本地单播（`169.254.0.0/16`、`fe80::/10`）、链路本地组播及未指定地址（`0.0.0.0`、`::`）字面量 IP。
+    - `isProxySelfTarget`（[babel-go/proxy_http.go](babel-go/proxy_http.go)、[babel-go/proxy.go](babel-go/proxy.go)、[babel-go/proxy_gemini.go](babel-go/proxy_gemini.go)）在不额外添加上游请求头的前提下，对指向自身的转发请求在拨号前返回 HTTP `508`（`Loop Detected`）。
+  - **MCP 与代理日志有界保护 / Bounded MCP Input & Proxy Logs**:
+    - `readBoundedMCPLine`（[babel-go/cli_mcp.go](babel-go/cli_mcp.go)）将 MCP stdio 单行读取上限设为 `8 MiB`，丢弃超长行保持流同步并返回 JSON-RPC `-32600` 错误。
+    - `redactProxyLog` 与 `insertProxyLog`（[babel-go/proxy_logs.go](babel-go/proxy_logs.go)）在完成敏感凭据脱敏后，按 UTF-8 字符边界将日志载荷截断至 `64 KiB`（`maxProxyLogTextBytes`）。
+  - **权限、路径穿越、透传上限与递归保护 / Permissions, Traversal, Passthrough Cap & Recursion Depth**:
+    - `writeConfigFile`（[babel-go/config.go](babel-go/config.go)）与 `saveDiskCache`（[babel-go/cache.go](babel-go/cache.go)）显式执行 `0600` 文件权限，[babel-go/cli_service.go](babel-go/cli_service.go) 收紧至 `0700` / `0600`。
+    - `runCLIGlobBatch`（[babel-go/cli_tools.go](babel-go/cli_tools.go)）增加 `resolveContainedOutputPath` 防止 `-glob` 输出路径穿越；`localHTTPGuard`（[babel-go/local_http_guard.go](babel-go/local_http_guard.go)）为非 JSON 的 `/v1/*` 与 `/v1beta/*` 透传路由增加 `>= 64 MiB` 请求体上限；`compactJSONSchemaNode`（[babel-go/local_compress.go](babel-go/local_compress.go)）限制 Schema 递归深度为 `maxSchemaTraversalDepth`（`16`）。
+- **核心热路径性能优化 / Hot-Path Performance Optimizations (PERF-1 ~ PERF-5)**:
+  - **Tool Schema 免序列化快跳 / Zero-Marshal Schema Fast Skip**: `hasPrunableToolsListSchemas`（[babel-go/proxy_tools.go](babel-go/proxy_tools.go)）与 `hasPrunableJSONSchema`（[babel-go/local_compress.go](babel-go/local_compress.go)）在 `json.Marshal` / 深拷贝前快速检测并返回无须瘦身的 Schema。
+  - **线性时间 JSON 扫描与零分配预检 / Linear JSON Scanning & Zero-Alloc Pre-Checks**: `scanBalancedJSONEndBudget`（[babel-go/local_compress.go](babel-go/local_compress.go)、[babel-go/analyze.go](babel-go/analyze.go)）通过 `64 KiB` 跨度、`64` 层嵌套与 `max(256 KiB, 2*len)` 每文档扫描预算防止恶意或畸形大括号触发 O(N^2) 退化；`hasCandidateBannerLine` 与 `hasConsecutiveRepeatedLines` 为常规输出绕过代码掩码与行切分堆分配。
+  - **缓存哈希与 `/healthz` 去重 / Validation Hash Caching & `/healthz` Dedup**: `expectedPromptHashForMode` 与 `makeValidationCacheKey`（[babel-go/validation_cache.go](babel-go/validation_cache.go)）使用 `sync.Once` 缓存提示词摘要并在同凭据时复用哈希；`/healthz`（[babel-go/server.go](babel-go/server.go)）复用 `effProfile` 调用 `proxyROISummaryForProfile` 消除重复 `loadConfig()`。
+- **静态检查修复 / CI Static Check Fix**: 修复 [internal/evalrun/proxy_replay_test.go](internal/evalrun/proxy_replay_test.go) 中 `faultyProxy` 回调内 HTTP 响应错误检查顺序，消除全仓 `go vet ./...` 告警。
 
 ---
 
-### 真实构建二进制回放与回归验证 / Real-Binary Replay & Regression Summary
+### 回归验证 / Regression Verification
 
-- **真实 `babel.exe` 本地 Fixture 回放实测（`TestRealProxyReplayAgainstBabelBinary`，上游编译器与消费上游均使用本地确定性 mock fixture，`o200k_base`，`consumer=$3.0/1M`）**：
-  - `sessions = 3` · `total_turns = 26` · `error_turns = 0`（`adopted_turns = 24`，`passthrough_turns = 2`）
-  - **缓存前缀完整性**：`cache_prefix_checks = 10` · **`cache_prefix_violations = 0`** · `cache_prefix_protected_total = 10`
-  - **代理节省与回本**：线上传输字节 `145,160 → 128,937 B`（净缩减 **`11.18%`**），累计节省 **`3,453 tok`**，`tool_result_compacted_total = 45`，`cache_hit_total = 23`，vs 本地 mock 编译器开销净节省 **`+813 tok`**（`$+0.018352` USD，`break_even_turn = 1`），`compile_latency_ms` `p50 = 8ms` / `p95 = 13ms`
-- **全量测试套件**：`go test ./... -count=1`（`babel-go`、`cmd/babel-release`、`internal/evalrun`）全量通过；`node --test babel-go/ui.test.cjs babel-go/ui-theme.test.cjs` **81 / 81 PASS**。
+- **静态检查与单元测试**：
+  - `go vet ./...` 全仓通过（0 警告）。
+  - `go test ./... -count=1`（`babel-go`、`cmd/babel-release`、`internal/evalrun`）全量通过，覆盖 `SEC-1..6` 与 `PERF-1..3` 新增单测。
+  - `node --test babel-go/ui.test.cjs babel-go/ui-theme.test.cjs` **81 / 81 PASS**。
 
 ---
 
@@ -29,12 +35,12 @@ Windows、macOS 和 Linux 均提供 `amd64` / `arm64` 独立便携安装包。�
 
 | 系统 / System | 安装包 / Package | 说明 / Notes |
 | :--- | :--- | :--- |
-| **macOS Apple Silicon (桌面安装)** | `babel_v1.3.0_macos_arm64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
-| **macOS Intel (桌面安装)** | `babel_v1.3.0_macos_amd64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
-| **macOS Apple Silicon (CLI)** | `babel_v1.3.0_macos_arm64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
-| **macOS Intel (CLI)** | `babel_v1.3.0_macos_amd64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
-| **Windows x64 / ARM64** | `babel_v1.3.0_windows_amd64.zip` / `babel_v1.3.0_windows_arm64.zip` | 解压后双击带图标的 `babel.exe` 运行或命令行调用 |
-| **Linux x86-64 / ARM64** | `babel_v1.3.0_linux_amd64.tar.gz` / `babel_v1.3.0_linux_arm64.tar.gz` | 解压后在终端运行 `./babel` |
+| **macOS Apple Silicon (桌面安装)** | `babel_v1.3.1_macos_arm64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
+| **macOS Intel (桌面安装)** | `babel_v1.3.1_macos_amd64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
+| **macOS Apple Silicon (CLI)** | `babel_v1.3.1_macos_arm64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
+| **macOS Intel (CLI)** | `babel_v1.3.1_macos_amd64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
+| **Windows x64 / ARM64** | `babel_v1.3.1_windows_amd64.zip` / `babel_v1.3.1_windows_arm64.zip` | 解压后双击带图标的 `babel.exe` 运行或命令行调用 |
+| **Linux x86-64 / ARM64** | `babel_v1.3.1_linux_amd64.tar.gz` / `babel_v1.3.1_linux_arm64.tar.gz` | 解压后在终端运行 `./babel` |
 
 ### macOS 自签名与首次启动说明 / macOS Self-Signing (`6wyndoIin`)
 
