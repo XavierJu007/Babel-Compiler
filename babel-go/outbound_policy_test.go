@@ -30,6 +30,8 @@ func TestOutboundURLRequiresTLSExceptExplicitLoopback(t *testing.T) {
 	for _, raw := range []string{
 		"http://provider.example/v1", "http://10.0.0.5/v1", "http://192.168.1.2/v1",
 		"http://0.0.0.0/v1", "http://[::]/v1", "http://[fe80::1]/v1",
+		"https://169.254.169.254/latest/meta-data/", "https://169.254.170.2/v2/credentials",
+		"https://[fe80::1]/v1", "https://0.0.0.0/v1", "https://[::]/v1",
 		"http://127.0.0.1.attacker.example/v1", "http://localhost.attacker.example/v1",
 		"http://localhost./v1", "http://2130706433/v1", "http://127.1/v1",
 		"ftp://provider.example/v1", "/v1", "https:provider.example",

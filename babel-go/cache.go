@@ -161,6 +161,10 @@ func saveDiskCache() {
 		_ = f.Close()
 		return
 	}
+	if err := f.Chmod(0600); err != nil {
+		_ = f.Close()
+		return
+	}
 	if err := f.Close(); err != nil {
 		return
 	}

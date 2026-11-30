@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestProxyLatencyTrackerPercentilesAndRingWrap(t *testing.T) {
@@ -891,5 +892,38 @@ func TestProxyDefaultAutoDomainsAndDryRunSchemaSavings(t *testing.T) {
 	}
 	if len(seenDomains) < 2 || seenDomains[1] != "no-domain" {
 		t.Fatalf("expected X-Babel-Domains: off to suppress default auto domains, got %v", seenDomains)
+	}
+}
+
+func TestProxyLogsTruncateOversizedPayloadsAfterRedaction(t *testing.T) {
+	isolateProxyState(t)
+
+	// Place a Chinese multi-byte boundary and a raw secret near the end past 64 KiB.
+	const rawSecret = "sk-oversized-secret-token-should-be-redacted-99999"
+	bigOrig := strings.Repeat("中文日志段A", 7500) + " auth=" + rawSecret
+	if len(bigOrig) <= maxProxyLogTextBytes {
+		t.Fatalf("expected test string > %d bytes, got %d", maxProxyLogTextBytes, len(bigOrig))
+	}
+
+	appendProxyLog(ProxyLog{
+		ID:       "oversized-1",
+		Original: bigOrig,
+		Compiled: bigOrig,
+		Reason:   "test reason " + rawSecret,
+	})
+
+	logsMutex.RLock()
+	if len(proxyLogs) != 1 {
+		logsMutex.RUnlock()
+		t.Fatalf("expected 1 proxy log, got %d", len(proxyLogs))
+	}
+	got := proxyLogs[0]
+	logsMutex.RUnlock()
+
+	if !got.Redacted || strings.Contains(got.Original, rawSecret) || strings.Contains(got.Reason, rawSecret) {
+		t.Fatalf("secret leaked or Redacted flag missing: redacted=%v reason=%q", got.Redacted, got.Reason)
+	}
+	if len(got.Original) > maxProxyLogTextBytes+32 || !strings.HasSuffix(got.Original, "...[truncated]") || !utf8.ValidString(got.Original) {
+		t.Fatalf("invalid log truncation: len=%d validUTF8=%v", len(got.Original), utf8.ValidString(got.Original))
 	}
 }

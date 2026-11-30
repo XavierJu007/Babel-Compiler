@@ -882,6 +882,10 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			writeProxyError(w, adapter.protocol, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return
 		}
+		if isProxySelfTarget(r, targetURL) {
+			writeProxyError(w, adapter.protocol, http.StatusLoopDetected, "invalid_request_error", "代理上游地址指向当前 Babel 自身监听地址，已拒绝循环转发")
+			return
+		}
 		if status == "bypass" {
 			proxyMetrics.bypassTotal.Add(1)
 		} else {
@@ -951,6 +955,10 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	targetURL, err := adapter.resolveTargetURL(r, p)
 	if err != nil {
 		writeProxyError(w, adapter.protocol, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+	if isProxySelfTarget(r, targetURL) {
+		writeProxyError(w, adapter.protocol, http.StatusLoopDetected, "invalid_request_error", "代理上游地址指向当前 Babel 自身监听地址，已拒绝循环转发")
 		return
 	}
 

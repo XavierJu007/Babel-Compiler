@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
@@ -532,6 +533,41 @@ func TestMCPCompileTimeoutPreventsSessionHang(t *testing.T) {
 	}
 	if pingResp.ID != 3 || pingResp.Error != nil {
 		t.Fatalf("follow-up ping failed after timed-out tool call: %+v", pingResp)
+	}
+}
+
+func TestMCPRejectsOversizedLineWithoutOOMAndContinues(t *testing.T) {
+	// 1. Unit check readBoundedMCPLine discards oversized line while preserving next line.
+	r := bufio.NewReaderSize(strings.NewReader(strings.Repeat("x", 200)+"\n"+`{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n"), 64)
+	line1, tooLarge1, err1 := readBoundedMCPLine(r, 128)
+	if !tooLarge1 || err1 != nil || len(line1) != 0 {
+		t.Fatalf("expected oversized discard: lineLen=%d tooLarge=%v err=%v", len(line1), tooLarge1, err1)
+	}
+	line2, tooLarge2, err2 := readBoundedMCPLine(r, 128)
+	if tooLarge2 || err2 != nil || !strings.Contains(string(line2), `"ping"`) {
+		t.Fatalf("expected second line intact: line=%q tooLarge=%v err=%v", string(line2), tooLarge2, err2)
+	}
+
+	// 2. Full runCLIMCP rejects >8 MiB line with -32600 and still answers follow-up ping.
+	oversized := `{"jsonrpc":"2.0","id":1,"method":"ping","pad":"` + strings.Repeat("a", maxMCPLineBytes+1024) + `"}`
+	ping := `{"jsonrpc":"2.0","id":2,"method":"ping"}`
+	outLines, stderr, code := runMCPConversation(t, nil, oversized, ping)
+	if code != 0 || len(outLines) != 2 {
+		t.Fatalf("expected clean exit & 2 responses, got code=%d lines=%d stderr=%s", code, len(outLines), stderr)
+	}
+	var errResp mcpJSONRPCResponse
+	if err := json.Unmarshal([]byte(outLines[0]), &errResp); err != nil {
+		t.Fatalf("decode oversized resp: %v", err)
+	}
+	if errResp.Error == nil || errResp.Error.Code != -32600 {
+		t.Fatalf("expected -32600 on oversized line, got %+v", errResp.Error)
+	}
+	var pingResp mcpJSONRPCResponse
+	if err := json.Unmarshal([]byte(outLines[1]), &pingResp); err != nil {
+		t.Fatalf("decode follow-up ping: %v", err)
+	}
+	if pingResp.Error != nil {
+		t.Fatalf("expected follow-up ping success after oversized line, got %+v", pingResp.Error)
 	}
 }
 

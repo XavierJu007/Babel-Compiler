@@ -9,7 +9,21 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
+
+const maxProxyLogTextBytes = 64 * 1024
+
+func truncateProxyLogText(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "\n...[truncated]"
+}
 
 var (
 	proxyLogSequence        atomic.Uint64
@@ -236,6 +250,9 @@ func drainAsyncLogRedaction(timeout time.Duration) {
 
 func redactProxyLog(entry ProxyLog) ProxyLog {
 	if !isLogRedactEnabled() {
+		entry.Original = truncateProxyLogText(entry.Original, maxProxyLogTextBytes)
+		entry.Compiled = truncateProxyLogText(entry.Compiled, maxProxyLogTextBytes)
+		entry.Reason = truncateProxyLogText(entry.Reason, maxProxyLogTextBytes)
 		return entry
 	}
 	redactedOrig := redactSecrets(entry.Original)
@@ -247,13 +264,16 @@ func redactProxyLog(entry ProxyLog) ProxyLog {
 		entry.Redacted = true
 		proxyMetrics.redactMatchedTotal.Add(1)
 	}
-	entry.Original = redactedOrig
-	entry.Compiled = redactedComp
-	entry.Reason = redactSecrets(entry.Reason)
+	entry.Original = truncateProxyLogText(redactedOrig, maxProxyLogTextBytes)
+	entry.Compiled = truncateProxyLogText(redactedComp, maxProxyLogTextBytes)
+	entry.Reason = truncateProxyLogText(redactSecrets(entry.Reason), maxProxyLogTextBytes)
 	return entry
 }
 
 func insertProxyLog(entry ProxyLog) {
+	entry.Original = truncateProxyLogText(entry.Original, maxProxyLogTextBytes)
+	entry.Compiled = truncateProxyLogText(entry.Compiled, maxProxyLogTextBytes)
+	entry.Reason = truncateProxyLogText(entry.Reason, maxProxyLogTextBytes)
 	logsMutex.Lock()
 	defer logsMutex.Unlock()
 	// 原地移位：单次追加不分配新切片，避免高并发下反复复制整段日志。

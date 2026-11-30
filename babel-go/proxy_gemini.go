@@ -309,6 +309,10 @@ func geminiRouteHandler(w http.ResponseWriter, r *http.Request) {
 		writeProxyError(w, "gemini", http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
+	if isProxySelfTarget(r, targetURL) {
+		writeProxyError(w, "gemini", http.StatusLoopDetected, "invalid_request_error", "代理上游地址指向当前 Babel 自身监听地址，已拒绝循环转发")
+		return
+	}
 	proxyMetrics.passthroughTotal.Add(1)
 	streamPassthroughRequestWithStatus(w, r, "gemini", targetURL, "passthrough", nil)
 }

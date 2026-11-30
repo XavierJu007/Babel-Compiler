@@ -115,6 +115,7 @@ func findCodeAndFrontmatterMasks(text string) (codeMask []bool, fmEnd int) {
 
 func findValidJSONSpansOutsideFences(text string, skipMask, codeMask []bool, fmEnd int) [][2]int {
 	var spans [][2]int
+	budget := jsonDocScanBudget(len(text))
 	for i := 0; i < len(text); {
 		if i < fmEnd {
 			i = fmEnd
@@ -129,7 +130,11 @@ func findValidJSONSpansOutsideFences(text string, skipMask, codeMask []bool, fmE
 			i++
 			continue
 		}
-		end, ok := scanBalancedJSONEnd(text, i)
+		if budget <= 0 {
+			break
+		}
+		end, steps, ok := scanBalancedJSONEndBudget(text, i, budget)
+		budget -= steps
 		if !ok || end-i < 4 || maskHasAnyTrue(codeMask, i, end) {
 			i++
 			continue

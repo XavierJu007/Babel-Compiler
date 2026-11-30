@@ -577,4 +577,122 @@ func TestTier05ToolResultBannersWideColumnsAndRepeatedLines(t *testing.T) {
 	}
 }
 
+func TestJSONSpanScanIsLinearOnPathologicalBraces(t *testing.T) {
+	pathological := strings.Repeat("{\n", 30000)
+	start := time.Now()
+	spans := findValidJSONSpansOutsideFences(pathological, nil, nil, 0)
+	compacted := compactEmbeddedJSONBlocks(pathological)
+	out, _, _, changed := localCompressDeterministic(pathological, "", nil)
+	elapsed := time.Since(start)
+
+	if len(spans) != 0 {
+		t.Fatalf("expected 0 valid JSON spans on unclosed braces, got %d", len(spans))
+	}
+	if compacted != pathological {
+		t.Fatalf("expected unclosed brace text to remain unchanged")
+	}
+	if changed && out == "" {
+		t.Fatalf("unexpected empty compressed output")
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("expected O(N) budgeted JSON scan to finish quickly, took %v", elapsed)
+	}
+
+	mixed := strings.Repeat("{\n", 200) + "Intro line\n{\n  \"ok\": true,\n  \"count\": 3\n}\nOutro line"
+	mixedOut := compactEmbeddedJSONBlocks(mixed)
+	if !strings.Contains(mixedOut, `{"ok":true,"count":3}`) {
+		t.Fatalf("expected valid embedded JSON after moderate unclosed braces to still compact, got:\n%s", mixedOut)
+	}
+}
+
+func TestHasPrunableToolSchemasFastSkipsCleanSchemas(t *testing.T) {
+	cleanTools := []any{
+		map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "search_files",
+				"description": "Search workspace files by glob pattern.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"pattern": map[string]any{
+							"type":        "string",
+							"title":       "Glob Pattern",
+							"description": "Pattern to match",
+						},
+					},
+					"required":   []any{"pattern"},
+					"deprecated": true,
+				},
+			},
+		},
+	}
+	if hasPrunableToolsListSchemas(cleanTools, false) {
+		t.Fatalf("expected clean schemas to fast-skip pruning check")
+	}
+	if saved, ok := measurePrunedToolsSavings(cleanTools, true, false); ok || saved != 0 {
+		t.Fatalf("expected clean schemas to return (0, false), got (%d, %v)", saved, ok)
+	}
+
+	dirtyTools := []any{
+		map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name": "search_files",
+				"parameters": map[string]any{
+					"type":    "object",
+					"$schema": "https://json-schema.org/draft/2020-12/schema",
+					"properties": map[string]any{
+						"pattern": map[string]any{
+							"type":     "string",
+							"title":    "pattern",
+							"examples": []any{},
+						},
+					},
+					"required": []any{},
+				},
+			},
+		},
+		map[string]any{
+			"type":          "function",
+			"cache_control": map[string]any{"type": "ephemeral"},
+			"function": map[string]any{
+				"name": "cached_tool",
+			},
+		},
+	}
+	if hasPrunableToolsListSchemas(dirtyTools, true) {
+		t.Fatalf("expected tool before cache_control marker to be skipped when skipCacheControl=true")
+	}
+	if !hasPrunableToolsListSchemas(dirtyTools, false) {
+		t.Fatalf("expected dirty schema to be detected when skipCacheControl=false")
+	}
+	if saved, ok := measurePrunedToolsSavings(dirtyTools, true, false); !ok || saved <= 0 {
+		t.Fatalf("expected positive token savings on dirty cloned schema, got (%d, %v)", saved, ok)
+	}
+	// Verify cloneFirst=true preserved caller's original schema fields.
+	fnParams := dirtyTools[0].(map[string]any)["function"].(map[string]any)["parameters"].(map[string]any)
+	if _, exists := fnParams["$schema"]; !exists {
+		t.Fatalf("expected cloneFirst=true to leave original tool schema untouched")
+	}
+
+	// Verify schema traversal depth limit stops deep recursion cleanly.
+	root := map[string]any{"type": "object"}
+	cur := root
+	for depth := 1; depth <= maxSchemaTraversalDepth+4; depth++ {
+		next := map[string]any{"type": "object"}
+		if depth == maxSchemaTraversalDepth+2 {
+			next["$comment"] = "beyond_depth_cap"
+		}
+		cur["properties"] = map[string]any{"nested": next}
+		cur = next
+	}
+	if hasPrunableJSONSchema(root) {
+		t.Fatalf("expected $comment beyond maxSchemaTraversalDepth (%d) not to trigger pruning", maxSchemaTraversalDepth)
+	}
+	if compactJSONSchemaLossless(root) {
+		t.Fatalf("expected compactJSONSchemaLossless not to mutate nodes beyond maxSchemaTraversalDepth")
+	}
+}
+
 

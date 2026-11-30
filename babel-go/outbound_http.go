@@ -42,6 +42,11 @@ func validateOutboundDestination(u *url.URL) error {
 			return fmt.Errorf("请求地址端口须为 1 至 65535 的整数")
 		}
 	}
+	if ip := net.ParseIP(u.Hostname()); ip != nil {
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+			return fmt.Errorf("出站目标地址不允许访问链路本地、云元数据或未指定网段")
+		}
+	}
 	if u.Scheme == "http" && !isOutboundLoopback(u.Hostname()) {
 		return fmt.Errorf("远程请求必须使用 HTTPS；仅本机环回地址 127.0.0.0/8、[::1] 或 localhost 允许 HTTP")
 	}

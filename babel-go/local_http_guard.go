@@ -126,6 +126,18 @@ func (g *localHTTPGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.Body != nil {
 			r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 		}
+	} else if isProxyRoute {
+		maxPassthrough := proxyMaxBodyLimit()
+		if maxPassthrough < 64*1024*1024 {
+			maxPassthrough = 64 * 1024 * 1024
+		}
+		if r.ContentLength > maxPassthrough {
+			reject(http.StatusRequestEntityTooLarge, fmt.Sprintf("请求正文超过 %d 字节上限", maxPassthrough))
+			return
+		}
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, maxPassthrough)
+		}
 	}
 	g.next.ServeHTTP(protected, r)
 	if !protected.wroteHeader {

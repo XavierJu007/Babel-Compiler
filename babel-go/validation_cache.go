@@ -188,17 +188,39 @@ func expectedPolicyVersionForMode(mode string) string {
 	return validationPolicyVersion
 }
 
+var (
+	comparePromptHashOnce sync.Once
+	comparePromptSHA256   string
+	blindPromptHashOnce   sync.Once
+	blindPromptSHA256     string
+)
+
 func expectedPromptHashForMode(mode string) string {
 	if normalizeValidationMode(mode) == "blind" {
-		return sha256Hex(blindReaderPrompt + "\x00" + blindComparatorPrompt)
+		blindPromptHashOnce.Do(func() {
+			blindPromptSHA256 = sha256Hex(blindReaderPrompt + "\x00" + blindComparatorPrompt)
+		})
+		return blindPromptSHA256
 	}
-	return sha256Hex(verifyGatePrompt)
+	comparePromptHashOnce.Do(func() {
+		comparePromptSHA256 = sha256Hex(verifyGatePrompt)
+	})
+	return comparePromptSHA256
 }
 
 func makeValidationCacheKey(req CompileReq, mode string, auditor, reader Profile, candidate string) validationCacheKey {
 	normMode := normalizeValidationMode(mode)
 	keywords := append([]string(nil), req.RequiredKeywords...)
 	sort.Strings(keywords)
+	auditKey := resolveAPIKeyBestEffort(auditor.APIKey)
+	auditCredSHA256 := sha256Hex(auditKey)
+	readerCredSHA256 := auditCredSHA256
+	if reader.APIKey != auditor.APIKey {
+		readerKey := resolveAPIKeyBestEffort(reader.APIKey)
+		if readerKey != auditKey {
+			readerCredSHA256 = sha256Hex(readerKey)
+		}
+	}
 	return validationCacheKey{
 		SourceSHA256:     sha256Hex(req.Text),
 		CandidateSHA256:  sha256Hex(candidate),
@@ -207,10 +229,10 @@ func makeValidationCacheKey(req CompileReq, mode string, auditor, reader Profile
 		PromptHash:       expectedPromptHashForMode(normMode),
 		AuditEndpoint:    compilerRequestURL(auditor.BaseURL),
 		AuditModel:       auditor.Model,
-		AuditCredSHA256:  sha256Hex(resolveAPIKeyBestEffort(auditor.APIKey)),
+		AuditCredSHA256:  auditCredSHA256,
 		ReaderEndpoint:   compilerRequestURL(reader.BaseURL),
 		ReaderModel:      reader.Model,
-		ReaderCredSHA256: sha256Hex(resolveAPIKeyBestEffort(reader.APIKey)),
+		ReaderCredSHA256: readerCredSHA256,
 		RequiredKeywords: strings.Join(keywords, "\x00"),
 	}
 }

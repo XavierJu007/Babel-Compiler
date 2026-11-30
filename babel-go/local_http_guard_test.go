@@ -238,3 +238,14 @@ func TestLocalHTTPOnlyLoopbackListeners(t *testing.T) {
 		t.Fatalf("localhost binding resolved outside the fixed loopback address: %s", addr)
 	}
 }
+
+func TestLocalHTTPPassthroughRouteEnforcesBodyCap(t *testing.T) {
+	guard := guardedLocalHandler(t)
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/v1/embeddings", strings.NewReader(`{}`))
+	req.ContentLength = 65 * 1024 * 1024
+	w := httptest.NewRecorder()
+	guard.ServeHTTP(w, req)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized passthrough Content-Length, got %d body=%s", w.Code, w.Body.String())
+	}
+}

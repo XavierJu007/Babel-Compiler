@@ -166,6 +166,25 @@ type cliBatchFileResult struct {
 	Error          string `json:"error,omitempty"`
 }
 
+func resolveContainedOutputPath(outDir, relPath string) (string, error) {
+	if filepath.IsAbs(relPath) {
+		return "", fmt.Errorf("输出相对路径非法: %s", relPath)
+	}
+	absOut, err := filepath.Abs(outDir)
+	if err != nil {
+		return "", err
+	}
+	dest := filepath.Join(absOut, relPath)
+	relCheck, err := filepath.Rel(absOut, dest)
+	if err != nil {
+		return "", err
+	}
+	if relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) || filepath.IsAbs(relCheck) {
+		return "", fmt.Errorf("输出路径超出目标目录范围: %s", relPath)
+	}
+	return dest, nil
+}
+
 func runCLIGlobBatch(pattern, outDir string, baseReq CompileReq, quiet, jsonOut bool, stdout, stderr io.Writer) int {
 	outDir = strings.TrimSpace(outDir)
 	if outDir == "" {
@@ -184,7 +203,12 @@ func runCLIGlobBatch(pattern, outDir string, baseReq CompileReq, quiet, jsonOut 
 	totalOrigTok, totalCompTok := 0, 0
 
 	for _, m := range matches {
-		dest := filepath.Join(outDir, m.relPath)
+		dest, pathErr := resolveContainedOutputPath(outDir, m.relPath)
+		if pathErr != nil {
+			failed++
+			results = append(results, cliBatchFileResult{Input: m.fullPath, Status: "error", Error: pathErr.Error()})
+			continue
+		}
 		rawBytes, readErr := os.ReadFile(m.fullPath)
 		if readErr != nil {
 			failed++

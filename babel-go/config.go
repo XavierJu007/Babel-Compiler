@@ -281,6 +281,10 @@ func writeConfigFile(cfg Config) error {
 		_ = f.Close()
 		return err
 	}
+	if err := f.Chmod(0600); err != nil {
+		_ = f.Close()
+		return err
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}

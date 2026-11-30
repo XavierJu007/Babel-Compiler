@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -740,6 +741,45 @@ func proxyMaxCompileBodyLimit() int64 {
 	return maxLocalJSONBodyBytes
 }
 
+func isProxySelfTarget(r *http.Request, targetURL string) bool {
+	if r == nil || strings.TrimSpace(r.Host) == "" {
+		return false
+	}
+	u, err := url.Parse(strings.TrimSpace(targetURL))
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	targetHost := strings.ToLower(u.Hostname())
+	if !isOutboundLoopback(targetHost) {
+		return false
+	}
+	if strings.EqualFold(targetHost, "localhost") {
+		targetHost = "127.0.0.1"
+	}
+	if ip := net.ParseIP(targetHost); ip != nil {
+		targetHost = ip.String()
+	}
+	targetPort := u.Port()
+	if targetPort == "" {
+		if strings.EqualFold(u.Scheme, "https") {
+			targetPort = "443"
+		} else {
+			targetPort = "80"
+		}
+	}
+	reqHost, reqPort, ok := localRequestAuthority(r.Host)
+	if !ok {
+		return false
+	}
+	if strings.EqualFold(reqHost, "localhost") {
+		reqHost = "127.0.0.1"
+	}
+	if r.TLS != nil && !strings.Contains(r.Host, ":") {
+		reqPort = "443"
+	}
+	return targetHost == reqHost && targetPort == reqPort
+}
+
 // buildV1PassthroughURL maps an arbitrary /v1/... request path onto upstreamBase
 // without duplicating /v1 or appending onto a configured chat/messages endpoint.
 func buildV1PassthroughURL(upstreamBase, reqPath, rawQuery string) (string, error) {
@@ -896,6 +936,10 @@ func v1PassthroughProxyHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := validateOutboundURL(targetURL); err != nil {
 		writeProxyError(w, protocol, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("上游地址无效: %v", err))
+		return
+	}
+	if isProxySelfTarget(r, targetURL) {
+		writeProxyError(w, protocol, http.StatusLoopDetected, "invalid_request_error", "代理上游地址指向当前 Babel 自身监听地址，已拒绝循环转发")
 		return
 	}
 

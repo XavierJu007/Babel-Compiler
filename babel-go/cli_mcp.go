@@ -20,7 +20,36 @@ const (
 	mcpDefaultProtocolVersion = "2024-11-05"
 	mcpDefaultCallTimeout     = 60 * time.Second
 	mcpMaxCallTimeout         = 600 * time.Second
+	maxMCPLineBytes           = maxLocalJSONBodyBytes
 )
+
+func readBoundedMCPLine(r *bufio.Reader, limit int) (line []byte, tooLarge bool, err error) {
+	if limit <= 0 {
+		limit = maxMCPLineBytes
+	}
+	var buf []byte
+	for {
+		chunk, sliceErr := r.ReadSlice('\n')
+		if !tooLarge {
+			if len(buf)+len(chunk) > limit {
+				tooLarge = true
+				buf = nil
+			} else if len(buf) == 0 && sliceErr == nil {
+				line = append([]byte(nil), chunk...)
+				return line, false, nil
+			} else if len(chunk) > 0 {
+				buf = append(buf, chunk...)
+			}
+		}
+		if sliceErr == nil {
+			return buf, tooLarge, nil
+		}
+		if errors.Is(sliceErr, bufio.ErrBufferFull) {
+			continue
+		}
+		return buf, tooLarge, sliceErr
+	}
+}
 
 type mcpJSONRPCRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -82,8 +111,17 @@ func runCLIMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	reader := bufio.NewReaderSize(stdin, 64*1024)
 	profName := strings.TrimSpace(*defaultProfile)
 	for {
-		lineBytes, readErr := reader.ReadBytes('\n')
-		if len(bytes.TrimSpace(lineBytes)) > 0 {
+		lineBytes, tooLarge, readErr := readBoundedMCPLine(reader, maxMCPLineBytes)
+		if tooLarge {
+			if err := writeMCPJSONLine(stdout, &mcpJSONRPCResponse{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   &mcpRPCError{Code: -32600, Message: fmt.Sprintf("invalid request: line exceeds %d byte limit", maxMCPLineBytes)},
+			}); err != nil {
+				fmt.Fprintf(stderr, "[Error] 写入 MCP 响应失败: %v\n", err)
+				return 1
+			}
+		} else if len(bytes.TrimSpace(lineBytes)) > 0 {
 			resp := handleMCPLineWithTimeout(lineBytes, profName, normStrategy, *defaultTimeout)
 			if resp != nil {
 				if err := writeMCPJSONLine(stdout, resp); err != nil {

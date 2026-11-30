@@ -317,7 +317,7 @@ func isToolSchemaCacheProtected(protocol string, payload map[string]any, skipCac
 	return false
 }
 
-func pruneToolsListSchemas(tools []any, skipCacheControl bool) bool {
+func visitToolsListSchemas(tools []any, skipCacheControl, stopOnFirst bool, fn func(map[string]any) bool) bool {
 	lastCachedIdx := -1
 	if skipCacheControl {
 		for i, item := range tools {
@@ -326,7 +326,14 @@ func pruneToolsListSchemas(tools []any, skipCacheControl bool) bool {
 			}
 		}
 	}
-	pruned := false
+	matched := false
+	check := func(schema map[string]any) bool {
+		if schema != nil && fn(schema) {
+			matched = true
+			return stopOnFirst
+		}
+		return false
+	}
 	for i, rawTool := range tools {
 		if i <= lastCachedIdx {
 			continue
@@ -336,29 +343,37 @@ func pruneToolsListSchemas(tools []any, skipCacheControl bool) bool {
 			continue
 		}
 		if fnMap, ok := toolMap["function"].(map[string]any); ok {
-			if params, ok := fnMap["parameters"].(map[string]any); ok && compactJSONSchemaLossless(params) {
-				pruned = true
+			if params, ok := fnMap["parameters"].(map[string]any); ok && check(params) {
+				return true
 			}
 		}
-		if schema, ok := toolMap["input_schema"].(map[string]any); ok && compactJSONSchemaLossless(schema) {
-			pruned = true
+		if schema, ok := toolMap["input_schema"].(map[string]any); ok && check(schema) {
+			return true
 		}
-		if params, ok := toolMap["parameters"].(map[string]any); ok && compactJSONSchemaLossless(params) {
-			pruned = true
+		if params, ok := toolMap["parameters"].(map[string]any); ok && check(params) {
+			return true
 		}
 		for _, declKey := range []string{"functionDeclarations", "function_declarations"} {
 			if decls, ok := toolMap[declKey].([]any); ok {
 				for _, rawDecl := range decls {
 					if declMap, ok := rawDecl.(map[string]any); ok {
-						if params, ok := declMap["parameters"].(map[string]any); ok && compactJSONSchemaLossless(params) {
-							pruned = true
+						if params, ok := declMap["parameters"].(map[string]any); ok && check(params) {
+							return true
 						}
 					}
 				}
 			}
 		}
 	}
-	return pruned
+	return matched
+}
+
+func hasPrunableToolsListSchemas(tools []any, skipCacheControl bool) bool {
+	return visitToolsListSchemas(tools, skipCacheControl, true, hasPrunableJSONSchema)
+}
+
+func pruneToolsListSchemas(tools []any, skipCacheControl bool) bool {
+	return visitToolsListSchemas(tools, skipCacheControl, false, compactJSONSchemaLossless)
 }
 
 func measurePrunedToolsSavings(tools []any, cloneFirst, skipCacheControl bool) (int, bool) {
@@ -366,7 +381,7 @@ func measurePrunedToolsSavings(tools []any, cloneFirst, skipCacheControl bool) (
 }
 
 func measurePrunedToolsSavingsWithEncoding(tools []any, cloneFirst, skipCacheControl bool, encoding string) (int, bool) {
-	if len(tools) == 0 {
+	if len(tools) == 0 || !hasPrunableToolsListSchemas(tools, skipCacheControl) {
 		return 0, false
 	}
 	beforeRaw, beforeErr := json.Marshal(tools)

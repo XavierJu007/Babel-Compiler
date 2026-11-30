@@ -663,6 +663,20 @@ func resolveTerminalCRProgress(text string) string {
 	return strings.Join(lines, "\n")
 }
 
+const (
+	maxInlineJSONSpanBytes = 64 * 1024
+	maxJSONScanDepth       = 64
+	minJSONDocScanBudget   = 256 * 1024
+)
+
+func jsonDocScanBudget(textLen int) int {
+	budget := textLen * 2
+	if budget < minJSONDocScanBudget {
+		return minJSONDocScanBudget
+	}
+	return budget
+}
+
 // compactEmbeddedJSONBlocks minifies multi-line balanced JSON objects/arrays
 // standing on their own lines outside Markdown code fences.
 func compactEmbeddedJSONBlocks(text string) string {
@@ -671,6 +685,7 @@ func compactEmbeddedJSONBlocks(text string) string {
 	}
 	var out strings.Builder
 	out.Grow(len(text))
+	budget := jsonDocScanBudget(len(text))
 	inFence := false
 	i := 0
 	for i < len(text) {
@@ -697,14 +712,16 @@ func compactEmbeddedJSONBlocks(text string) string {
 			continue
 		}
 
-		if !inFence {
+		if !inFence && budget > 0 {
 			ws := 0
 			for ws < len(lineSlice) && (lineSlice[ws] == ' ' || lineSlice[ws] == '\t') {
 				ws++
 			}
 			if ws < len(lineSlice) && (lineSlice[ws] == '{' || lineSlice[ws] == '[') {
 				jsonStart := i + ws
-				if jsonEnd, ok := scanBalancedJSONEnd(text, jsonStart); ok {
+				jsonEnd, steps, ok := scanBalancedJSONEndBudget(text, jsonStart, budget)
+				budget -= steps
+				if ok {
 					after := jsonEnd
 					for after < len(text) && (text[after] == ' ' || text[after] == '\t') {
 						after++
@@ -743,13 +760,27 @@ func compactEmbeddedJSONBlocks(text string) string {
 }
 
 func scanBalancedJSONEnd(text string, start int) (int, bool) {
-	if start >= len(text) || (text[start] != '{' && text[start] != '[') {
-		return 0, false
+	end, _, ok := scanBalancedJSONEndBudget(text, start, maxInlineJSONSpanBytes)
+	return end, ok
+}
+
+func scanBalancedJSONEndBudget(text string, start, maxSteps int) (int, int, bool) {
+	if start >= len(text) || maxSteps <= 0 || (text[start] != '{' && text[start] != '[') {
+		return 0, 0, false
+	}
+	limit := len(text)
+	if start+maxInlineJSONSpanBytes < limit {
+		limit = start + maxInlineJSONSpanBytes
+	}
+	if start+maxSteps < limit {
+		limit = start + maxSteps
 	}
 	stack := make([]byte, 0, 16)
 	inString := false
 	escaped := false
-	for i := start; i < len(text); i++ {
+	steps := 0
+	for i := start; i < limit; i++ {
+		steps++
 		b := text[i]
 		if inString {
 			if escaped {
@@ -765,20 +796,26 @@ func scanBalancedJSONEnd(text string, start int) (int, bool) {
 		case '"':
 			inString = true
 		case '{':
+			if len(stack) >= maxJSONScanDepth {
+				return 0, steps, false
+			}
 			stack = append(stack, '}')
 		case '[':
+			if len(stack) >= maxJSONScanDepth {
+				return 0, steps, false
+			}
 			stack = append(stack, ']')
 		case '}', ']':
 			if len(stack) == 0 || stack[len(stack)-1] != b {
-				return 0, false
+				return 0, steps, false
 			}
 			stack = stack[:len(stack)-1]
 			if len(stack) == 0 {
-				return i + 1, true
+				return i + 1, steps, true
 			}
 		}
 	}
-	return 0, false
+	return 0, steps, false
 }
 
 func stripANSIBaselineForToolResult(original string) string {
@@ -877,9 +914,68 @@ func shortenBannerLine(trimmed, prevTrimmed string) (string, bool) {
 	return bar + " " + middle + " " + bar, true
 }
 
+func hasCandidateBannerLine(text string) bool {
+	if len(text) < 4 {
+		return false
+	}
+	var prev byte
+	run := 0
+	symCount := 0
+	boxE2Count := 0
+	for i := 0; i < len(text); i++ {
+		b := text[i]
+		if b == '\n' {
+			prev = 0
+			run = 0
+			symCount = 0
+			boxE2Count = 0
+			continue
+		}
+		if b == 0xE2 {
+			boxE2Count++
+			if boxE2Count >= 3 {
+				return true
+			}
+		}
+		switch b {
+		case '-', '=', '_', '*', '~', '#', '+':
+			symCount++
+			if symCount >= 6 {
+				return true
+			}
+			if b == prev {
+				run++
+				if run >= 3 {
+					return true
+				}
+			} else {
+				prev = b
+				run = 1
+			}
+		case '.', '|':
+			if b == prev {
+				run++
+				if run >= 3 {
+					return true
+				}
+			} else {
+				prev = b
+				run = 1
+			}
+		default:
+			prev = 0
+			run = 0
+		}
+	}
+	return false
+}
+
 // compactDecorativeBannerLines shortens long divider bars and test-runner banners
 // outside YAML frontmatter and Markdown code fences while preserving Setext headings.
 func compactDecorativeBannerLines(text string) string {
+	if !hasCandidateBannerLine(text) {
+		return text
+	}
 	codeMask, fmEnd := findCodeAndFrontmatterMasks(text)
 	rawLines := strings.Split(text, "\n")
 	out := make([]string, len(rawLines))
@@ -1052,10 +1148,49 @@ func compactWideAlignedColumns(text string) string {
 	return strings.Join(out, "\n")
 }
 
+func hasConsecutiveRepeatedLines(text string) bool {
+	if !strings.Contains(text, "\n") {
+		return false
+	}
+	prev := ""
+	run := 0
+	start := 0
+	for start <= len(text) {
+		relEnd := strings.IndexByte(text[start:], '\n')
+		var raw string
+		if relEnd < 0 {
+			raw = text[start:]
+			start = len(text) + 1
+		} else {
+			raw = text[start : start+relEnd]
+			start += relEnd + 1
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			prev = ""
+			run = 0
+			continue
+		}
+		if trimmed == prev {
+			run++
+			if run >= 3 {
+				return true
+			}
+		} else {
+			prev = trimmed
+			run = 1
+		}
+	}
+	return false
+}
+
 // collapseRepeatedToolLines folds >= 3 consecutive identical non-empty lines
 // outside YAML frontmatter and Markdown code fences into the first line plus
 // an explicit exact repeat-count marker.
 func collapseRepeatedToolLines(text string) string {
+	if !hasConsecutiveRepeatedLines(text) {
+		return text
+	}
 	codeMask, fmEnd := findCodeAndFrontmatterMasks(text)
 	rawLines := strings.Split(text, "\n")
 	if len(rawLines) < 3 {
@@ -1153,14 +1288,95 @@ func localCompressToolResult(original, encoding string, requiredKeywords []strin
 	return original, origCount.Tokens, origCount.Tokens, false
 }
 
+func visitSchemaChildren(node map[string]any, stopOnFirst bool, visit func(child map[string]any, propKey string) bool) bool {
+	matched := false
+	check := func(child map[string]any, key string) bool {
+		if child != nil && visit(child, key) {
+			matched = true
+			return stopOnFirst
+		}
+		return false
+	}
+	if props, ok := node["properties"].(map[string]any); ok {
+		for k, rawChild := range props {
+			if child, ok := rawChild.(map[string]any); ok && check(child, k) {
+				return true
+			}
+		}
+	}
+	if items, ok := node["items"].(map[string]any); ok && check(items, "") {
+		return true
+	}
+	if addl, ok := node["additionalProperties"].(map[string]any); ok && check(addl, "") {
+		return true
+	}
+	for _, combiner := range []string{"anyOf", "oneOf", "allOf"} {
+		if list, ok := node[combiner].([]any); ok {
+			for _, rawItem := range list {
+				if itemMap, ok := rawItem.(map[string]any); ok && check(itemMap, "") {
+					return true
+				}
+			}
+		}
+	}
+	for _, defsKey := range []string{"$defs", "definitions"} {
+		if defs, ok := node[defsKey].(map[string]any); ok {
+			for k, rawDef := range defs {
+				if defMap, ok := rawDef.(map[string]any); ok && check(defMap, k) {
+					return true
+				}
+			}
+		}
+	}
+	return matched
+}
+
+// hasPrunableJSONSchema checks without mutation whether any subtree up to
+// maxSchemaTraversalDepth contains prunable schema boilerplate.
+func hasPrunableJSONSchema(schema map[string]any) bool {
+	return hasPrunableJSONSchemaNode(schema, "", 0)
+}
+
+func hasPrunableJSONSchemaNode(node map[string]any, propKey string, depth int) bool {
+	if node == nil || depth > maxSchemaTraversalDepth {
+		return false
+	}
+	if s, ok := node["$schema"].(string); ok && s != "" {
+		return true
+	}
+	if desc, ok := node["description"].(string); ok && strings.TrimSpace(desc) == "" {
+		return true
+	}
+	if ex, ok := node["examples"].([]any); ok && len(ex) == 0 {
+		return true
+	}
+	if propKey != "" {
+		if title, ok := node["title"].(string); ok && strings.EqualFold(strings.TrimSpace(title), propKey) {
+			return true
+		}
+	}
+	if reqs, ok := node["required"].([]any); ok && len(reqs) == 0 {
+		return true
+	}
+	if dep, ok := node["deprecated"].(bool); ok && !dep {
+		return true
+	}
+	if _, ok := node["$comment"].(string); ok {
+		return true
+	}
+	return visitSchemaChildren(node, true, func(child map[string]any, key string) bool {
+		return hasPrunableJSONSchemaNode(child, key, depth+1)
+	})
+}
+
 // compactJSONSchemaLossless prunes strictly zero-semantics schema boilerplate ($schema URI,
 // empty descriptions, empty examples arrays, and titles identical to their property key).
 func compactJSONSchemaLossless(schema map[string]any) bool {
-	return compactJSONSchemaNode(schema, "")
+	return compactJSONSchemaNode(schema, "", 0)
 }
 
-func compactJSONSchemaNode(node map[string]any, propKey string) bool {
-	if node == nil {
+func compactJSONSchemaNode(node map[string]any, propKey string, depth int) bool {
+	if node == nil || depth > maxSchemaTraversalDepth {
 		return false
 	}
 	mutated := false
@@ -1194,40 +1410,10 @@ func compactJSONSchemaNode(node map[string]any, propKey string) bool {
 		delete(node, "$comment")
 		mutated = true
 	}
-	if props, ok := node["properties"].(map[string]any); ok {
-		for k, rawChild := range props {
-			if child, ok := rawChild.(map[string]any); ok && compactJSONSchemaNode(child, k) {
-				mutated = true
-			}
-		}
-	}
-	if items, ok := node["items"].(map[string]any); ok {
-		if compactJSONSchemaNode(items, "") {
-			mutated = true
-		}
-	}
-	if addl, ok := node["additionalProperties"].(map[string]any); ok {
-		if compactJSONSchemaNode(addl, "") {
-			mutated = true
-		}
-	}
-	for _, combiner := range []string{"anyOf", "oneOf", "allOf"} {
-		if list, ok := node[combiner].([]any); ok {
-			for _, rawItem := range list {
-				if itemMap, ok := rawItem.(map[string]any); ok && compactJSONSchemaNode(itemMap, "") {
-					mutated = true
-				}
-			}
-		}
-	}
-	for _, defsKey := range []string{"$defs", "definitions"} {
-		if defs, ok := node[defsKey].(map[string]any); ok {
-			for k, rawDef := range defs {
-				if defMap, ok := rawDef.(map[string]any); ok && compactJSONSchemaNode(defMap, k) {
-					mutated = true
-				}
-			}
-		}
+	if visitSchemaChildren(node, false, func(child map[string]any, key string) bool {
+		return compactJSONSchemaNode(child, key, depth+1)
+	}) {
+		mutated = true
 	}
 	return mutated
 }

@@ -2284,3 +2284,81 @@ func TestProxyExactTokenAccountingMatchesProfileEncoding(t *testing.T) {
 		t.Fatalf("expected /healthz roi exact %s attribution, got %+v", enc, health.ROI)
 	}
 }
+
+func TestProxyRejectsSelfLoopUpstreamBeforeDialing(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	mux := newServerMux()
+	for _, tc := range []struct {
+		name         string
+		method, path string
+		host         string
+		upstreamHdr  string
+		body         string
+		authHeader   string
+		authValue    string
+	}{
+		{
+			name:        "openai chat exact self",
+			method:      http.MethodPost,
+			path:        "/v1/chat/completions",
+			host:        "127.0.0.1:8080",
+			upstreamHdr: "http://127.0.0.1:8080/v1",
+			body:        `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"ping"}]}`,
+			authHeader:  "Authorization",
+			authValue:   "Bearer test-key",
+		},
+		{
+			name:        "openai chat bypass localhost alias",
+			method:      http.MethodPost,
+			path:        "/v1/chat/completions",
+			host:        "127.0.0.1:8080",
+			upstreamHdr: "http://localhost:8080/v1",
+			body:        `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"ping"}]}`,
+			authHeader:  "Authorization",
+			authValue:   "Bearer test-key",
+		},
+		{
+			name:        "v1 passthrough models",
+			method:      http.MethodGet,
+			path:        "/v1/models",
+			host:        "127.0.0.1:8080",
+			upstreamHdr: "http://localhost:8080/v1",
+			authHeader:  "Authorization",
+			authValue:   "Bearer test-key",
+		},
+		{
+			name:        "gemini passthrough",
+			method:      http.MethodGet,
+			path:        "/v1beta/models",
+			host:        "[::1]:8080",
+			upstreamHdr: "http://[::1]:8080",
+			authHeader:  "x-goog-api-key",
+			authValue:   "goog-test-key",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var bodyReader io.Reader
+			if tc.body != "" {
+				bodyReader = strings.NewReader(tc.body)
+			}
+			req := httptest.NewRequest(tc.method, "http://"+tc.host+tc.path, bodyReader)
+			req.Host = tc.host
+			req.Header.Set(tc.authHeader, tc.authValue)
+			req.Header.Set("X-Upstream-BaseURL", tc.upstreamHdr)
+			if tc.body != "" {
+				req.Header.Set("Content-Type", "application/json")
+				if strings.Contains(tc.name, "bypass") {
+					req.Header.Set("X-Babel-Bypass", "true")
+				}
+			}
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusLoopDetected {
+				t.Fatalf("expected HTTP 508 Loop Detected for self-targeting %s, got %d body=%s", tc.upstreamHdr, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}

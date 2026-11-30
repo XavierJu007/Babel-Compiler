@@ -205,16 +205,16 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "install":
 		if spec.extraDir != "" {
-			if err := os.MkdirAll(spec.extraDir, 0755); err != nil {
+			if err := os.MkdirAll(spec.extraDir, 0700); err != nil {
 				fmt.Fprintf(stderr, "[Error] 创建目录失败: %v\n", err)
 				return 1
 			}
 		}
-		if err := os.MkdirAll(filepath.Dir(spec.unitPath), 0755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(spec.unitPath), 0700); err != nil {
 			fmt.Fprintf(stderr, "[Error] 创建服务配置目录失败: %v\n", err)
 			return 1
 		}
-		if err := os.WriteFile(spec.unitPath, []byte(spec.content), 0644); err != nil {
+		if err := os.WriteFile(spec.unitPath, []byte(spec.content), 0600); err != nil {
 			fmt.Fprintf(stderr, "[Error] 写入服务文件失败: %v\n", err)
 			return 1
 		}

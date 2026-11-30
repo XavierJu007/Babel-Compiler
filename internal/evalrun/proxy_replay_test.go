@@ -146,11 +146,19 @@ func TestProxyReplayPrefixPreservationAndViolationDetection(t *testing.T) {
 		}
 		mutated, _ := json.Marshal(doc)
 		upBase := r.Header.Get("X-Upstream-BaseURL")
-		req, _ := http.NewRequest(http.MethodPost, upBase+r.URL.Path, bytes.NewReader(mutated))
+		req, err := http.NewRequest(http.MethodPost, upBase+r.URL.Path, bytes.NewReader(mutated))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Replay-Session", r.Header.Get("X-Replay-Session"))
 		req.Header.Set("X-Replay-Turn", r.Header.Get("X-Replay-Turn"))
-		resp, _ := http.DefaultClient.Do(req)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
 		defer resp.Body.Close()
 		body, _ := io.ReadAll(resp.Body)
 		w.Header().Set("X-Babel-Status", "adopted")

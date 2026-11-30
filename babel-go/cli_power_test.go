@@ -702,3 +702,16 @@ func TestShutdownEndpointAndMethodBoundary(t *testing.T) {
 		t.Fatalf("expected shutdown callback triggered once, got %d", triggered.Load())
 	}
 }
+
+func TestResolveContainedOutputPathPreventsTraversal(t *testing.T) {
+	outDir := t.TempDir()
+	okDest, err := resolveContainedOutputPath(outDir, filepath.Join("nested", "prompt.babel.txt"))
+	if err != nil || !strings.HasPrefix(okDest, outDir) {
+		t.Fatalf("expected valid contained path, got dest=%q err=%v", okDest, err)
+	}
+	for _, bad := range []string{"..", filepath.Join("..", "escape.txt"), filepath.Join("sub", "..", "..", "escape.txt"), outDir} {
+		if _, err := resolveContainedOutputPath(outDir, bad); err == nil {
+			t.Fatalf("expected error for escaping path %q", bad)
+		}
+	}
+}

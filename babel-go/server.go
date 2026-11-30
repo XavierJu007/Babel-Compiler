@@ -597,7 +597,7 @@ func newServerMux() *http.ServeMux {
 			"concurrency": proxyCompileSem.Status(),
 			"proxy_speed": proxySpeedSummary(),
 			"metrics":     proxyMetricsSnapshot(),
-			"roi":         proxyROISummary(),
+			"roi":         proxyROISummaryForProfile(effProfile),
 			"breakdown":   proxyBreakdownSnapshot(),
 			"profile": map[string]any{
 				"name":               effProfile.Name,
