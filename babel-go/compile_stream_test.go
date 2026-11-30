@@ -322,6 +322,43 @@ func TestEnglishChunkThresholdsAvoidOverSplittingShortEnglishDocs(t *testing.T) 
 	}
 }
 
+func TestEnglishMultiHeadingPlaybookEnablesParallelChunks(t *testing.T) {
+	sec1 := "You are a senior repository engineering agent operating in automated pull-request verification workflows across multiple backend services and packages.\n\n" +
+		"## 1. Repository Inspection and Package Discipline\n" +
+		"Before editing any public function, interface, or configuration file, you must carefully inspect all existing callers, related unit tests, and caller contracts across every package. " +
+		"Always use `pnpm` when installing, auditing, or running JavaScript and TypeScript package scripts, and explicitly forbid invoking `npm` or `yarn` anywhere in the repository. " +
+		"Keep every modification strictly scoped to files directly required for the task, with at most `max_files=8` changed per PR, while preserving docstrings and comments.\n\n"
+	sec2 := "## 2. Credentials Security and Destructive Command Guards\n" +
+		"Under no circumstances may plaintext API keys, JWT bearer tokens, private keys, or database passwords be committed to version control, test fixtures, or console logs. " +
+		"External compiler and upstream credentials must always use environment variable indirection (`key_storage=\"env:VAR\"`). Never execute `git push --force`, `git reset --hard`, or `DROP TABLE` without maintainer sign-off.\n" +
+		"```sh\n# Heading inside fenced code block must never trigger a chunk split\necho \"verify env:VAR guard\"\n```\n\n"
+	sec3 := "## 3. Verification Budget and Deterministic Output Contract\n" +
+		"After completing implementation changes, execute the relevant unit test suite with a hard per-run timeout limit of `timeout_sec=120` seconds and report only exact counts directly observed from tool outputs without extrapolating skipped or unexecuted checks or invented statuses. " +
+		"Respond strictly with one valid pure JSON object (without Markdown fences or commentary) containing package_manager, max_files, timeout_sec, allow_force_push, and key_storage fields for downstream automation."
+	doc := sec1 + sec2 + sec3
+
+	runes := utf8.RuneCountInString(doc)
+	if runes <= autoHeadingSectionChunkThresholdEN || runes > autoSectionChunkThresholdEN {
+		t.Fatalf("unexpected fixture rune count: %d (want (%d, %d])", runes, autoHeadingSectionChunkThresholdEN, autoSectionChunkThresholdEN)
+	}
+	req := enableAutoParallelChunks(CompileReq{Text: doc, Strategy: "auto"})
+	if !shouldCompileInChunks(req) {
+		t.Fatalf("expected multi-heading %d-rune English playbook to enable parallel chunks", runes)
+	}
+	chunks := selectChunksForReq(req)
+	if len(chunks) != 3 {
+		t.Fatalf("expected 3 English heading chunks, got %d", len(chunks))
+	}
+	if strings.Join(chunks, "") != doc {
+		t.Fatal("heading chunking altered source bytes")
+	}
+	for idx, chunk := range chunks {
+		if strings.Count(chunk, "```")%2 != 0 {
+			t.Fatalf("chunk %d split a fenced code block: %q", idx, chunk)
+		}
+	}
+}
+
 func TestParallelChunkReportsNonCanceledRootError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body compilerRequestBody

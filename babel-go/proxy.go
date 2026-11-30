@@ -110,7 +110,13 @@ func tryProxyLocalFastCompress(protocol, role, text string, p Profile, dialect D
 	if err != nil {
 		return "", "", 0, false
 	}
-	compTok := estimateTokensBPE(localComp)
+	compTok := resp.Stats.CompiledTokens
+	if compTok <= 0 {
+		compTok = countProxyTokens(localComp, p.TokenEncoding)
+	}
+	if resp.Stats.OriginalTokens > 0 && compTok >= resp.Stats.OriginalTokens {
+		return "", "", 0, false
+	}
 	logID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
 	decision := "local_fast"
 	reason := reasonWhenWarm
@@ -137,7 +143,7 @@ func tryProxyLocalFastCompress(protocol, role, text string, p Profile, dialect D
 
 func translateToolResultBlock(protocol, role, text string, p Profile, dialect Dialect, domains, activeKeywords []string, dryRun bool) (string, string, int, int) {
 	startedAt := time.Now()
-	origTok := estimateTokensBPE(text)
+	origTok := countProxyTokens(text, p.TokenEncoding)
 	localComp, _, _, changed := localCompressToolResult(text, p.TokenEncoding, activeKeywords)
 	if !changed || strings.TrimSpace(localComp) == "" {
 		return text, "", origTok, origTok
@@ -146,7 +152,13 @@ func translateToolResultBlock(protocol, role, text string, p Profile, dialect Di
 	if err != nil {
 		return text, "", origTok, origTok
 	}
-	compTok := estimateTokensBPE(localComp)
+	if resp.Stats.OriginalTokens > 0 {
+		origTok = resp.Stats.OriginalTokens
+	}
+	compTok := resp.Stats.CompiledTokens
+	if compTok <= 0 {
+		compTok = countProxyTokens(localComp, p.TokenEncoding)
+	}
 	if compTok >= origTok {
 		return text, "", origTok, origTok
 	}
@@ -177,7 +189,7 @@ func translateToolResultBlock(protocol, role, text string, p Profile, dialect Di
 }
 
 func translateMessageBlockWithOptions(ctx context.Context, protocol, role, text string, p Profile, dialect Dialect, reqKeywords, domains []string, preloadedCfg *Config, dryRun bool) (string, string, int, int) {
-	origTok := estimateTokensBPE(text)
+	origTok := countProxyTokens(text, p.TokenEncoding)
 	if ctx.Err() != nil {
 		return text, "", origTok, origTok
 	}
@@ -401,9 +413,13 @@ func translateMessageBlockWithOptions(ctx context.Context, protocol, role, text 
 	}
 
 	compilerCB.RecordSuccess()
-	// Aggregate log totals stay explicitly heuristic. Adoption uses the selected
-	// encoding's per-request counts, never an earlier singleflight caller's count.
-	compTok := estimateTokensBPE(res.Compiled)
+	if res.Stats.OriginalTokens > 0 {
+		origTok = res.Stats.OriginalTokens
+	}
+	compTok := res.Stats.CompiledTokens
+	if compTok <= 0 && res.Compiled != "" {
+		compTok = countProxyTokens(res.Compiled, p.TokenEncoding)
+	}
 	countLabel := "估算 Token"
 	if res.Stats.MeasurementKind == "exact" {
 		countLabel = res.Stats.MeasurementEncoding + " 文本 Token"
@@ -504,7 +520,7 @@ func proxyCachedAdoptionWithOptions(protocol, role, text string, p Profile, dial
 	if proxyValidationCachePersist {
 		scheduleDiskCacheSave()
 	}
-	compTok := estimateTokensBPE(entry.Compiled)
+	compTok := after.Tokens
 	label := "估算"
 	if before.Kind == "exact" {
 		label = "所选编码精确计数: " + before.Encoding
@@ -754,6 +770,7 @@ type proxyCollectOptions struct {
 	compressToolResults     bool
 	toolResultKeepRecent    int
 	toolResultKeepRecentSet bool
+	tokenEncoding           string
 }
 
 func (o proxyCollectOptions) keepRecentTurns() int {
@@ -951,6 +968,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		compressToolResults:     resolveRequestCompressToolResults(r),
 		toolResultKeepRecent:    policy.ToolResultKeepRecent,
 		toolResultKeepRecentSet: true,
+		tokenEncoding:           p.TokenEncoding,
 	}, &blocks, &estOrigTotal, &estCompTotal)
 
 	dryRun := resolveRequestDryRun(r)
@@ -975,7 +993,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 
 	if policy.LocalFastPath {
 		if !dryRun {
-			if schemaSaved, ok := compactUnprotectedToolSchemas(adapter.protocol, payload, skipCache); ok {
+			if schemaSaved, ok := compactUnprotectedToolSchemasWithEncoding(adapter.protocol, payload, skipCache, p.TokenEncoding); ok {
 				mutated = true
 				if schemaSaved > 0 {
 					origTokens += schemaSaved
@@ -983,7 +1001,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 					recordProxyRoleSavings("tools", schemaSaved, schemaSaved)
 				}
 			}
-		} else if schemaSaved := estimateUnprotectedToolSchemasSavings(adapter.protocol, payload, skipCache); schemaSaved > 0 {
+		} else if schemaSaved := estimateUnprotectedToolSchemasSavingsWithEncoding(adapter.protocol, payload, skipCache, p.TokenEncoding); schemaSaved > 0 {
 			origTokens += schemaSaved
 			savedTokens += schemaSaved
 		}

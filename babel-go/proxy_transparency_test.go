@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2108,5 +2109,178 @@ func BenchmarkRedactSecretsRawRegexes(b *testing.B) {
 			res = p.re.ReplaceAllString(res, p.repl)
 		}
 		_ = res
+	}
+}
+
+func TestProxyExactTokenAccountingMatchesProfileEncoding(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateCompilerState(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	proxyLocalFastPath = true
+	proxyCompressToolResults = true
+	proxyToolResultKeepRecent = 1
+	proxySkipCacheControl = true
+	proxyValidationCacheTTL = 10 * time.Minute
+
+	const enc = "o200k_base"
+	origSys := "You are an infrastructure release controller. Always verify checksums before deployment and preserve complete audit trails for every change."
+	compSys := "ReleaseCtl: verify(checksums) before deploy; keep audit_trails."
+
+	origToolDesc := "Query deployment health across staging or production clusters, including pod status, readiness gates, error rate telemetry, and rollback snapshots."
+	compToolDesc := "Query cluster deploy health: pods, readiness, errRate, rollback snapshots."
+
+	compiler := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if len(body.Messages) > 0 && strings.Contains(body.Messages[0].Content, "语义对照审阅器") {
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+			return
+		}
+		orig := ""
+		if len(body.Messages) > 1 {
+			var in babelCompilerInput
+			if err := json.Unmarshal([]byte(body.Messages[1].Content), &in); err == nil {
+				orig = in.Original
+			}
+		}
+		if strings.Contains(orig, "infrastructure release controller") {
+			writeModelContent(w, compSys)
+			return
+		}
+		if strings.Contains(orig, "Query deployment health") {
+			writeModelContent(w, compToolDesc)
+			return
+		}
+		writeModelContent(w, orig)
+	}))
+	defer compiler.Close()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-exact-1","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":120}}`))
+	}))
+	defer upstream.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "exact-proxy",
+		Profiles: map[string]Profile{
+			"exact-proxy": {
+				Name:          "exact-proxy",
+				APIKey:        "sk-comp-key",
+				BaseURL:       compiler.URL + "/v1/chat/completions",
+				Model:         "comp-model",
+				UpstreamURL:   upstream.URL + "/v1",
+				TokenEncoding: enc,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rawToolSchema := map[string]any{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"type":    "object",
+		"title":   "deploy_health",
+		"properties": map[string]any{
+			"cluster": map[string]any{"type": "string", "title": "cluster", "description": "target cluster"},
+		},
+		"required": []any{},
+	}
+	rawTools := []any{
+		map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "deploy_health",
+				"description": origToolDesc,
+				"parameters":  rawToolSchema,
+			},
+		},
+	}
+
+	noisyToolOut := "\x1b[32mOK\x1b[0m\rBuilding deployment matrix\rMatrix ready\n" +
+		"============================================================\n" +
+		strings.Repeat("WARN upstream probe transient timeout on canary node\n", 4) +
+		"{\n  \"status\": \"healthy\",\n  \"ready_pods\": 4\n}"
+
+	reqBody := map[string]any{
+		"model": "gpt-4o",
+		"messages": []any{
+			map[string]any{"role": "system", "content": origSys},
+			map[string]any{"role": "tool", "tool_call_id": "call_1", "content": noisyToolOut},
+			map[string]any{"role": "user", "content": "status?"},
+		},
+		"tools": rawTools,
+	}
+	rawJSON, err := json.Marshal(reqBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mux := newServerMux()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(rawJSON))
+	req.Header.Set("Authorization", "Bearer sk-user-upstream")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("proxy HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+
+	gotOrig, _ := strconv.Atoi(rec.Header().Get("X-Babel-Original-Tokens"))
+	gotSaved, _ := strconv.Atoi(rec.Header().Get("X-Babel-Saved-Tokens"))
+
+	// Compute exact expected savings under o200k_base across all 4 mutated targets.
+	sysBefore, _ := measureTokens(origSys, enc)
+	sysAfter, _ := measureTokens(compSys, enc)
+	descBefore, _ := measureTokens(origToolDesc, enc)
+	descAfter, _ := measureTokens(compToolDesc, enc)
+	compactedTool, _, _, changed := localCompressToolResult(noisyToolOut, enc, nil)
+	if !changed {
+		t.Fatal("expected noisyToolOut to compact locally")
+	}
+	trBefore, _ := measureTokens(noisyToolOut, enc)
+	trAfter, _ := measureTokens(compactedTool, enc)
+
+	// Tools with compiled description, measured before and after lossless schema pruning.
+	schemaCheckTools := []any{
+		map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "deploy_health",
+				"description": compToolDesc,
+				"parameters":  rawToolSchema,
+			},
+		},
+	}
+	schemaSavedExact, schemaOk := measurePrunedToolsSavingsWithEncoding(schemaCheckTools, true, true, enc)
+	if !schemaOk || schemaSavedExact <= 0 {
+		t.Fatalf("expected positive exact schema savings, got ok=%v saved=%d", schemaOk, schemaSavedExact)
+	}
+
+	wantOrig := sysBefore.Tokens + descBefore.Tokens + trBefore.Tokens + schemaSavedExact
+	wantSaved := (sysBefore.Tokens - sysAfter.Tokens) + (descBefore.Tokens - descAfter.Tokens) + (trBefore.Tokens - trAfter.Tokens) + schemaSavedExact
+	if gotOrig != wantOrig || gotSaved != wantSaved {
+		t.Fatalf("exact proxy accounting mismatch under %s: got orig=%d saved=%d, want orig=%d saved=%d",
+			enc, gotOrig, gotSaved, wantOrig, wantSaved)
+	}
+
+	healthReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	healthRec := httptest.NewRecorder()
+	mux.ServeHTTP(healthRec, healthReq)
+	if healthRec.Code != http.StatusOK {
+		t.Fatalf("/healthz failed: %d", healthRec.Code)
+	}
+	var health struct {
+		ROI struct {
+			TokenEncoding   string `json:"token_encoding"`
+			MeasurementKind string `json:"measurement_kind"`
+		} `json:"roi"`
+	}
+	if err := json.Unmarshal(healthRec.Body.Bytes(), &health); err != nil {
+		t.Fatalf("decode /healthz: %v", err)
+	}
+	if health.ROI.TokenEncoding != enc || health.ROI.MeasurementKind != "exact" {
+		t.Fatalf("expected /healthz roi exact %s attribution, got %+v", enc, health.ROI)
 	}
 }

@@ -29,9 +29,13 @@ func hasOpenAIPromptCacheKey(payload map[string]any) bool {
 }
 
 func accumulateRawContentTokens(content any, estOrig, estComp *int) {
+	accumulateRawContentTokensWithEncoding(content, "", estOrig, estComp)
+}
+
+func accumulateRawContentTokensWithEncoding(content any, encoding string, estOrig, estComp *int) {
 	switch c := content.(type) {
 	case string:
-		t := estimateTokensBPE(c)
+		t := countProxyTokens(c, encoding)
 		*estOrig += t
 		*estComp += t
 	case []any:
@@ -40,7 +44,7 @@ func accumulateRawContentTokens(content any, estOrig, estComp *int) {
 				pt, _ := partMap["type"].(string)
 				if pt == "text" || pt == "input_text" {
 					if txt, ok := partMap["text"].(string); ok {
-						t := estimateTokensBPE(txt)
+						t := countProxyTokens(txt, encoding)
 						*estOrig += t
 						*estComp += t
 					}
@@ -101,43 +105,44 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 						switch tc := msgMap["content"].(type) {
 						case string:
 							target := msgMap
-							appendProxyToolResultBlock(blocks, tc, func(v string) { target["content"] = v }, estOrig, estComp)
+							appendProxyToolResultBlockWithEncoding(blocks, tc, opts.tokenEncoding, func(v string) { target["content"] = v }, estOrig, estComp)
 						case []any:
 							for _, part := range tc {
 								if partMap, ok := part.(map[string]any); ok && partMap["type"] == "text" {
 									if opts.skipCacheControl && hasCacheControl(partMap) {
 										t, _ := partMap["text"].(string)
-										*estOrig += estimateTokensBPE(t)
-										*estComp += estimateTokensBPE(t)
+										tok := countProxyTokens(t, opts.tokenEncoding)
+										*estOrig += tok
+										*estComp += tok
 										continue
 									}
 									if txt, ok := partMap["text"].(string); ok {
 										target := partMap
-										appendProxyToolResultBlock(blocks, txt, func(v string) { target["text"] = v }, estOrig, estComp)
+										appendProxyToolResultBlockWithEncoding(blocks, txt, opts.tokenEncoding, func(v string) { target["text"] = v }, estOrig, estComp)
 									}
 								}
 							}
 						}
 						continue
 					}
-					accumulateRawContentTokens(msgMap["content"], estOrig, estComp)
+					accumulateRawContentTokensWithEncoding(msgMap["content"], opts.tokenEncoding, estOrig, estComp)
 					continue
 				}
 				if cacheKeyProtected && (role == "system" || role == "developer") {
 					protected = true
-					accumulateRawContentTokens(msgMap["content"], estOrig, estComp)
+					accumulateRawContentTokensWithEncoding(msgMap["content"], opts.tokenEncoding, estOrig, estComp)
 					continue
 				}
 				switch content := msgMap["content"].(type) {
 				case string:
 					if i <= lastCachedMsgIdx {
-						t := estimateTokensBPE(content)
+						t := countProxyTokens(content, opts.tokenEncoding)
 						*estOrig += t
 						*estComp += t
 						continue
 					}
 					target := msgMap
-					appendProxyTextBlock(blocks, role, content, reqKeywords, func(v string) { target["content"] = v }, estOrig, estComp)
+					appendProxyTextBlockWithEncoding(blocks, role, content, opts.tokenEncoding, reqKeywords, func(v string) { target["content"] = v }, estOrig, estComp)
 				case []any:
 					lastCachedPartIdx := -1
 					if opts.skipCacheControl {
@@ -155,13 +160,13 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 							if partMap["type"] == "text" {
 								if txt, ok := partMap["text"].(string); ok {
 									if i < lastCachedMsgIdx || j <= lastCachedPartIdx {
-										t := estimateTokensBPE(txt)
+										t := countProxyTokens(txt, opts.tokenEncoding)
 										*estOrig += t
 										*estComp += t
 										continue
 									}
 									target := partMap
-									appendProxyTextBlock(blocks, role, txt, reqKeywords, func(v string) { target["text"] = v }, estOrig, estComp)
+									appendProxyTextBlockWithEncoding(blocks, role, txt, opts.tokenEncoding, reqKeywords, func(v string) { target["text"] = v }, estOrig, estComp)
 								}
 							}
 						}
@@ -172,8 +177,8 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 		if tools, ok := payload["tools"].([]any); ok {
 			if cacheKeyProtected {
 				protected = true
-				estimateToolsDescriptionsTokens(tools, estOrig, estComp)
-			} else if collectToolsBlocksWithOptions(tools, opts.skipCacheControl, blocks, estOrig, estComp) {
+				estimateToolsDescriptionsTokensWithEncoding(tools, opts.tokenEncoding, estOrig, estComp)
+			} else if collectToolsBlocksWithEncoding(tools, opts.skipCacheControl, opts.tokenEncoding, blocks, estOrig, estComp) {
 				protected = true
 			}
 		}

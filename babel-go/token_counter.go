@@ -149,3 +149,17 @@ func measureTokens(text, encoding string) (TokenCount, error) {
 	}
 	return counted, nil
 }
+
+// countProxyTokens 使用配置方案的 TokenEncoding 计量（cl100k_base / o200k_base
+// 命中 16 分片 LRU 缓存），仅在未配置或发生极端编码错误时回退估算启发式。
+func countProxyTokens(text, encoding string) int {
+	norm := normalizeTokenEncoding(encoding)
+	if norm == "estimate" {
+		return estimateTokensBPE(text)
+	}
+	tc, err := measureTokens(text, norm)
+	if err != nil {
+		return estimateTokensBPE(text)
+	}
+	return tc.Tokens
+}

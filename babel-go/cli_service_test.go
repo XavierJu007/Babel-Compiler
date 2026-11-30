@@ -111,3 +111,85 @@ func TestCLIServiceInstallAndUninstallRoundtrip(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIServiceProxyPolicyAndUpstreamFlags(t *testing.T) {
+	home := t.TempDir()
+	baseFlags := []string{
+		"print",
+		"-home", home,
+		"-bin", "/usr/local/bin/babel",
+		"-serve", "127.0.0.1:8080",
+		"-profile", "prod",
+		"-dry-run",
+		"-proxy-domains", "auto,coding-agent",
+		"-tool-result-keep", "4",
+		"-compile-budget", "8s",
+		"-upstream-url", "https://api.example.com/v1",
+		"-upstream-openai", "https://api.openai.com/v1",
+		"-upstream-anthropic", "https://api.anthropic.com",
+		"-upstream-gemini", "https://generativelanguage.googleapis.com",
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := runCLIService(append(append([]string(nil), baseFlags...), "-os", "linux"), &out, &errBuf); code != 0 {
+		t.Fatalf("linux print with policy flags failed code=%d stderr=%s", code, errBuf.String())
+	}
+	linuxUnit := out.String()
+	for _, want := range []string{
+		"-proxy-domains auto,coding-agent",
+		"-tool-result-keep 4",
+		"-compile-budget 8s",
+		"-upstream-url https://api.example.com/v1",
+		"-upstream-openai https://api.openai.com/v1",
+		"-upstream-anthropic https://api.anthropic.com",
+		"-upstream-gemini https://generativelanguage.googleapis.com",
+	} {
+		if !strings.Contains(linuxUnit, want) {
+			t.Fatalf("linux unit missing %q:\n%s", want, linuxUnit)
+		}
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLIService(append(append([]string(nil), baseFlags...), "-os", "darwin"), &out, &errBuf); code != 0 {
+		t.Fatalf("darwin print with policy flags failed code=%d stderr=%s", code, errBuf.String())
+	}
+	darwinPlist := out.String()
+	for _, want := range []string{
+		"<string>-proxy-domains</string>",
+		"<string>auto,coding-agent</string>",
+		"<string>-tool-result-keep</string>",
+		"<string>4</string>",
+		"<string>-compile-budget</string>",
+		"<string>8s</string>",
+		"<string>-upstream-anthropic</string>",
+	} {
+		if !strings.Contains(darwinPlist, want) {
+			t.Fatalf("darwin plist missing %q:\n%s", want, darwinPlist)
+		}
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLIService(append(append([]string(nil), baseFlags...), "-os", "windows"), &out, &errBuf); code != 0 {
+		t.Fatalf("windows print with policy flags failed code=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `'-proxy-domains' 'auto,coding-agent' '-tool-result-keep' '4' '-compile-budget' '8s'`) {
+		t.Fatalf("windows script missing expected flags:\n%s", out.String())
+	}
+
+	for _, badArgs := range [][]string{
+		{"print", "-os", "linux", "-tool-result-keep", "-1"},
+		{"print", "-os", "linux", "-tool-result-keep", "21"},
+		{"print", "-os", "linux", "-compile-budget", "bogus"},
+		{"print", "-os", "linux", "-proxy-domains", "nonexistent-domain"},
+		{"print", "-os", "linux", "-upstream-openai", "http://169.254.169.254/v1"},
+		{"print", "-os", "linux", "-upstream-url", "https://api.openai.com/v1\nExecStart=/bin/sh"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if code := runCLIService(badArgs, &out, &errBuf); code == 0 {
+			t.Fatalf("expected non-zero exit for invalid service args %v, got:\n%s", badArgs, out.String())
+		}
+	}
+}

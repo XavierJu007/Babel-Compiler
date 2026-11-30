@@ -181,7 +181,10 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	// 4. upstreams
+	// 4. linked_profiles (audit_profile / reader_profile)
+	checks = append(checks, checkDoctorLinkedProfiles(cfg, strings.TrimSpace(*profileName), prof, resolveErr))
+
+	// 5. upstreams
 	checks = append(checks, checkDoctorUpstreams(prof, resolveErr))
 
 	// 5. pricing
@@ -357,6 +360,88 @@ func checkDoctorUpstreams(prof Profile, resolveErr error) doctorCheck {
 	}
 }
 
+func checkDoctorLinkedProfiles(cfg Config, requestedName string, prof Profile, resolveErr error) doctorCheck {
+	targetProf := prof
+	if resolveErr != nil {
+		rawName := strings.TrimSpace(requestedName)
+		if rawName == "" {
+			rawName = strings.TrimSpace(cfg.ActiveProfile)
+		}
+		rawProf, exists := cfg.Profiles[rawName]
+		if !exists {
+			return doctorCheck{
+				Name:    "linked_profiles",
+				Status:  "skip",
+				Summary: "方案未解析，跳过关联审计/阅读方案检查",
+			}
+		}
+		rawProf.Name = rawName
+		targetProf = rawProf
+	}
+	type linkedRef struct {
+		field string
+		name  string
+	}
+	var refs []linkedRef
+	if ap := strings.TrimSpace(targetProf.AuditProfile); ap != "" && ap != targetProf.Name {
+		refs = append(refs, linkedRef{"audit_profile", ap})
+	}
+	if rp := strings.TrimSpace(targetProf.ReaderProfile); rp != "" && rp != targetProf.Name {
+		refs = append(refs, linkedRef{"reader_profile", rp})
+	}
+	if len(refs) == 0 {
+		return doctorCheck{
+			Name:    "linked_profiles",
+			Status:  "pass",
+			Summary: "未引用独立 audit_profile / reader_profile（沿用主编译方案）",
+		}
+	}
+
+	var verified []string
+	var problems []string
+	for _, ref := range refs {
+		sec, ok := cfg.Profiles[ref.name]
+		if !ok {
+			problems = append(problems, fmt.Sprintf("%s=%s 不存在", ref.field, ref.name))
+			continue
+		}
+		sec.Name = ref.name
+		apiKey := strings.TrimSpace(sec.APIKey)
+		if apiKey == "" {
+			problems = append(problems, fmt.Sprintf("%s=%s 未设置 API Key", ref.field, ref.name))
+			continue
+		}
+		if isEnvSecretRef(apiKey) {
+			if _, err := resolveAPIKeyValue(apiKey); err != nil {
+				problems = append(problems, fmt.Sprintf("%s=%s 凭据引用 %s 未就绪 (%v)", ref.field, ref.name, apiKey, err))
+				continue
+			}
+		}
+		targetURL := compilerRequestURL(effectiveCompilerProfile(sec).BaseURL)
+		if err := validateOutboundURL(targetURL); err != nil {
+			problems = append(problems, fmt.Sprintf("%s=%s 目标 URL 未通过出站安全校验: %s (%v)", ref.field, ref.name, targetURL, err))
+			continue
+		}
+		verified = append(verified, fmt.Sprintf("%s=%s (model=%s)", ref.field, ref.name, sec.Model))
+	}
+	if len(problems) > 0 {
+		return doctorCheck{
+			Name:    "linked_profiles",
+			Status:  "fail",
+			Summary: "关联的 audit_profile / reader_profile 配置存在异常",
+			Detail:  strings.Join(problems, "; "),
+			Hint:    "检查引用方案名是否存在、对应 env:VAR 环境变量是否导出以及 base_url 是否有效。",
+		}
+	}
+	return doctorCheck{
+		Name:    "linked_profiles",
+		Status:  "pass",
+		Summary: fmt.Sprintf("关联方案就绪 (%s)", strings.Join(verified, ", ")),
+	}
+}
+
+const maxDoctorCacheInspectBytes int64 = 64 * 1024 * 1024
+
 func inspectCacheFileReadOnly(label, path string) (string, string) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -368,7 +453,14 @@ func inspectCacheFileReadOnly(label, path string) (string, string) {
 	if info.IsDir() {
 		return fmt.Sprintf("%s: 异常目录占用 (%s)", label, path), fmt.Sprintf("%s 路径是目录而非文件", label)
 	}
-	if info.Size() > 0 && info.Size() <= 16*1024*1024 {
+	limit := maxCacheBytesLimit()
+	if limit > maxDoctorCacheInspectBytes {
+		limit = maxDoctorCacheInspectBytes
+	}
+	if info.Size() > limit {
+		return fmt.Sprintf("%s: %d B (%s)（超过校验上限，已跳过完整性校验）", label, info.Size(), path), ""
+	}
+	if info.Size() > 0 {
 		data, readErr := os.ReadFile(path)
 		if readErr != nil {
 			return fmt.Sprintf("%s: 读取失败 (%v)", label, readErr), fmt.Sprintf("%s 读取失败", label)
@@ -428,12 +520,34 @@ func checkDoctorProxy(rawAddr string, explicitServe bool) doctorCheck {
 	}
 	normAddr := net.JoinHostPort(host, port)
 	if stats, ok := fetchWrapProxyStats(normAddr); ok {
+		mode := "LIVE"
+		if stats.ProxySpeed.DryRun {
+			mode = "DRY-RUN"
+		}
+		domainsDesc := "off"
+		if len(stats.ProxySpeed.DefaultDomains) > 0 {
+			domainsDesc = strings.Join(stats.ProxySpeed.DefaultDomains, ",")
+		}
+		cbState := firstNonEmpty(stats.Circuit.State, "CLOSED")
+		detail := fmt.Sprintf("domains=%s, tool_result_keep=%d, p95=%dms, circuit=%s",
+			domainsDesc, stats.ProxySpeed.ToolResultKeep, stats.Metrics.CompileMsP95, cbState)
+		summary := fmt.Sprintf("本地代理运行中 [%s] http://%s (方案=%s, 请求=%d, 采用=%d, 净节省=%d tok)",
+			mode, normAddr, firstNonEmpty(stats.Profile.Name, "default"),
+			stats.Metrics.RequestsTotal, stats.Metrics.AdoptedTotal, stats.ROI.NetSavedTokens)
+		if cbState != "CLOSED" {
+			return doctorCheck{
+				Name:    "proxy",
+				Status:  "warn",
+				Summary: summary,
+				Detail:  detail,
+				Hint:    fmt.Sprintf("编译熔断器处于 %s 状态，代理将暂回退原文转发；可执行 POST /api/logs {\"action\":\"reset_circuit\"} 手动重置。", cbState),
+			}
+		}
 		return doctorCheck{
 			Name:    "proxy",
 			Status:  "pass",
-			Summary: fmt.Sprintf("本地代理运行中 http://%s (方案=%s, 请求=%d, 采用=%d, 净节省=%d tok)",
-				normAddr, firstNonEmpty(stats.Profile.Name, "default"),
-				stats.Metrics.RequestsTotal, stats.Metrics.AdoptedTotal, stats.ROI.NetSavedTokens),
+			Summary: summary,
+			Detail:  detail,
 		}
 	}
 	if explicitServe {

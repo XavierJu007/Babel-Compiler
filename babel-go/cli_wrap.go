@@ -283,12 +283,17 @@ type wrapProxyStats struct {
 		DefaultDomains   []string `json:"default_domains"`
 		ToolResultKeep   int      `json:"tool_result_keep_recent"`
 	} `json:"proxy_speed"`
+	Circuit struct {
+		State    string `json:"state"`
+		Failures int    `json:"failures"`
+	} `json:"circuit"`
 	Metrics struct {
-		RequestsTotal            int64 `json:"requests_total"`
-		AdoptedTotal             int64 `json:"adopted_total"`
-		AdoptedOrigTokensTotal   int64 `json:"adopted_orig_tokens_total"`
-		AdoptedSavedTokensTotal  int64 `json:"adopted_saved_tokens_total"`
-		ToolResultCompactedTotal int64 `json:"tool_result_compacted_total"`
+		RequestsTotal            int64  `json:"requests_total"`
+		AdoptedTotal             int64  `json:"adopted_total"`
+		AdoptedOrigTokensTotal   int64  `json:"adopted_orig_tokens_total"`
+		AdoptedSavedTokensTotal  int64  `json:"adopted_saved_tokens_total"`
+		ToolResultCompactedTotal int64  `json:"tool_result_compacted_total"`
+		CompileMsP95             uint64 `json:"compile_ms_p95"`
 	} `json:"metrics"`
 	ROI struct {
 		PricingConfigured   bool    `json:"pricing_configured"`

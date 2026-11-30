@@ -50,18 +50,18 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 		if instr, ok := payload["instructions"].(string); ok {
 			if cacheKeyProtected {
 				protected = true
-				t := estimateTokensBPE(instr)
+				t := countProxyTokens(instr, opts.tokenEncoding)
 				*estOrig += t
 				*estComp += t
 			} else {
 				target := payload
-				appendProxyTextBlock(blocks, "system", instr, reqKeywords, func(v string) { target["instructions"] = v }, estOrig, estComp)
+				appendProxyTextBlockWithEncoding(blocks, "system", instr, opts.tokenEncoding, reqKeywords, func(v string) { target["instructions"] = v }, estOrig, estComp)
 			}
 		}
 		switch inputVal := payload["input"].(type) {
 		case string:
 			target := payload
-			appendProxyTextBlock(blocks, "user", inputVal, reqKeywords, func(v string) { target["input"] = v }, estOrig, estComp)
+			appendProxyTextBlockWithEncoding(blocks, "user", inputVal, opts.tokenEncoding, reqKeywords, func(v string) { target["input"] = v }, estOrig, estComp)
 		case []any:
 			lastCachedInputIdx := -1
 			if opts.skipCacheControl {
@@ -85,7 +85,7 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 						switch outVal := itemMap["output"].(type) {
 						case string:
 							target := itemMap
-							appendProxyToolResultBlock(blocks, outVal, func(v string) { target["output"] = v }, estOrig, estComp)
+							appendProxyToolResultBlockWithEncoding(blocks, outVal, opts.tokenEncoding, func(v string) { target["output"] = v }, estOrig, estComp)
 						case []any:
 							for _, sub := range outVal {
 								if subMap, ok := sub.(map[string]any); ok {
@@ -93,14 +93,14 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 									if subType == "input_text" || subType == "text" {
 										if txt, ok := subMap["text"].(string); ok {
 											target := subMap
-											appendProxyToolResultBlock(blocks, txt, func(v string) { target["text"] = v }, estOrig, estComp)
+											appendProxyToolResultBlockWithEncoding(blocks, txt, opts.tokenEncoding, func(v string) { target["text"] = v }, estOrig, estComp)
 										}
 									}
 								}
 							}
 						}
 					} else if outStr, ok := itemMap["output"].(string); ok {
-						t := estimateTokensBPE(outStr)
+						t := countProxyTokens(outStr, opts.tokenEncoding)
 						*estOrig += t
 						*estComp += t
 					}
@@ -114,7 +114,7 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 				eligible := role == "system" || role == "user" || (opts.compressDeveloper && role == "developer")
 				if !eligible {
 					if contentStr, ok := itemMap["content"].(string); ok {
-						t := estimateTokensBPE(contentStr)
+						t := countProxyTokens(contentStr, opts.tokenEncoding)
 						*estOrig += t
 						*estComp += t
 					}
@@ -122,19 +122,19 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 				}
 				if cacheKeyProtected && (role == "system" || role == "developer") {
 					protected = true
-					accumulateRawContentTokens(itemMap["content"], estOrig, estComp)
+					accumulateRawContentTokensWithEncoding(itemMap["content"], opts.tokenEncoding, estOrig, estComp)
 					continue
 				}
 				switch content := itemMap["content"].(type) {
 				case string:
 					if i <= lastCachedInputIdx {
-						t := estimateTokensBPE(content)
+						t := countProxyTokens(content, opts.tokenEncoding)
 						*estOrig += t
 						*estComp += t
 						continue
 					}
 					target := itemMap
-					appendProxyTextBlock(blocks, role, content, reqKeywords, func(v string) { target["content"] = v }, estOrig, estComp)
+					appendProxyTextBlockWithEncoding(blocks, role, content, opts.tokenEncoding, reqKeywords, func(v string) { target["content"] = v }, estOrig, estComp)
 				case []any:
 					lastCachedPartIdx := -1
 					if opts.skipCacheControl {
@@ -156,13 +156,13 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 						if partType == "input_text" || partType == "text" {
 							if txt, ok := partMap["text"].(string); ok {
 								if i < lastCachedInputIdx || j <= lastCachedPartIdx {
-									t := estimateTokensBPE(txt)
+									t := countProxyTokens(txt, opts.tokenEncoding)
 									*estOrig += t
 									*estComp += t
 									continue
 								}
 								target := partMap
-								appendProxyTextBlock(blocks, role, txt, reqKeywords, func(v string) { target["text"] = v }, estOrig, estComp)
+								appendProxyTextBlockWithEncoding(blocks, role, txt, opts.tokenEncoding, reqKeywords, func(v string) { target["text"] = v }, estOrig, estComp)
 							}
 						}
 					}
@@ -172,8 +172,8 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 		if tools, ok := payload["tools"].([]any); ok {
 			if cacheKeyProtected {
 				protected = true
-				estimateToolsDescriptionsTokens(tools, estOrig, estComp)
-			} else if collectToolsBlocksWithOptions(tools, opts.skipCacheControl, blocks, estOrig, estComp) {
+				estimateToolsDescriptionsTokensWithEncoding(tools, opts.tokenEncoding, estOrig, estComp)
+			} else if collectToolsBlocksWithEncoding(tools, opts.skipCacheControl, opts.tokenEncoding, blocks, estOrig, estComp) {
 				protected = true
 			}
 		}

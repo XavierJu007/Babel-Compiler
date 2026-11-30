@@ -11,12 +11,31 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"time"
 )
+
+type serviceSpecOptions struct {
+	OSName             string
+	HomeDir            string
+	BinPath            string
+	ListenAddr         string
+	Profile            string
+	DryRun             bool
+	ProxyDomains       string
+	ToolResultKeep     int
+	ToolResultKeepSet  bool
+	CompileBudget      string
+	UpstreamURL        string
+	UpstreamOpenAI     string
+	UpstreamAnthropic  string
+	UpstreamGemini     string
+}
 
 func runCLIService(args []string, stdout, stderr io.Writer) int {
 	usage := func(w io.Writer) {
-		fmt.Fprintf(w, "用法: babel service <print|install|uninstall> [-serve 127.0.0.1:8080] [-profile 方案] [-dry-run] [-os darwin|linux|windows]\n\n")
+		fmt.Fprintf(w, "用法: babel service <print|install|uninstall> [-serve 127.0.0.1:8080] [-profile 方案] [-dry-run] [-proxy-domains auto] [-tool-result-keep 2] [-compile-budget 5s] [-upstream-url URL] [-os darwin|linux|windows]\n\n")
 		fmt.Fprintf(w, "生成、写入或卸载用户级后台服务单元（launchd / systemd --user / Windows 任务计划），仅允许本机环回监听。\n")
 	}
 	if len(args) == 0 {
@@ -41,6 +60,13 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 	serveAddr := fs.String("serve", "127.0.0.1:8080", "服务监听地址（仅允许环回地址）")
 	profileName := fs.String("profile", "", "可选：默认使用的模型配置方案名称")
 	dryRun := fs.Bool("dry-run", false, "可选：以 Dry-Run 观察模式启动透明代理")
+	proxyDomains := fs.String("proxy-domains", "", "可选：透明代理默认领域（如 auto、coding-agent 或 off）")
+	toolResultKeep := fs.Int("tool-result-keep", 2, "可选：历史工具输出保留最近未压缩轮次（0..20）")
+	compileBudget := fs.String("compile-budget", "", "可选：代理单请求编译预算（如 5s / 10s / off）")
+	upstreamURL := fs.String("upstream-url", "", "可选：透明代理默认上游基址")
+	upstreamOpenAI := fs.String("upstream-openai", "", "可选：OpenAI 专属上游基址")
+	upstreamAnthropic := fs.String("upstream-anthropic", "", "可选：Anthropic 专属上游基址")
+	upstreamGemini := fs.String("upstream-gemini", "", "可选：Gemini 专属上游基址")
 	targetOS := fs.String("os", runtime.GOOS, "目标系统：darwin | linux | windows")
 	binOverride := fs.String("bin", "", "可选：babel 可执行文件路径（默认取当前程序路径）")
 	homeOverride := fs.String("home", "", "可选：用户主目录覆盖路径")
@@ -55,6 +81,13 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	toolResultKeepSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "tool-result-keep" {
+			toolResultKeepSet = true
+		}
+	})
+
 	host, port, err := loopbackListenAddress(strings.TrimSpace(*serveAddr))
 	if err != nil {
 		fmt.Fprintf(stderr, "[Error] %v\n", err)
@@ -67,11 +100,56 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 		val  string
 	}{
 		{"-profile", *profileName},
+		{"-proxy-domains", *proxyDomains},
+		{"-compile-budget", *compileBudget},
+		{"-upstream-url", *upstreamURL},
+		{"-upstream-openai", *upstreamOpenAI},
+		{"-upstream-anthropic", *upstreamAnthropic},
+		{"-upstream-gemini", *upstreamGemini},
 		{"-bin", *binOverride},
 		{"-home", *homeOverride},
 	} {
 		if strings.ContainsAny(field.val, "\r\n\x00") {
 			fmt.Fprintf(stderr, "[Error] %s 包含非法控制字符\n", field.name)
+			return 1
+		}
+	}
+
+	if toolResultKeepSet && (*toolResultKeep < 0 || *toolResultKeep > 20) {
+		fmt.Fprintln(stderr, "[Error] -tool-result-keep 必须位于 0..20 区间")
+		return 1
+	}
+
+	trimmedDomains := strings.TrimSpace(*proxyDomains)
+	if trimmedDomains != "" {
+		if _, err := parseProxyDefaultDomains(trimmedDomains); err != nil {
+			fmt.Fprintf(stderr, "[Error] -proxy-domains 无效: %v\n", err)
+			return 1
+		}
+	}
+
+	trimmedBudget := strings.TrimSpace(*compileBudget)
+	if trimmedBudget != "" {
+		if err := validateServiceCompileBudget(trimmedBudget); err != nil {
+			fmt.Fprintf(stderr, "[Error] %v\n", err)
+			return 1
+		}
+	}
+
+	for _, up := range []struct {
+		flagName string
+		raw      string
+	}{
+		{"-upstream-url", strings.TrimSpace(*upstreamURL)},
+		{"-upstream-openai", strings.TrimSpace(*upstreamOpenAI)},
+		{"-upstream-anthropic", strings.TrimSpace(*upstreamAnthropic)},
+		{"-upstream-gemini", strings.TrimSpace(*upstreamGemini)},
+	} {
+		if up.raw == "" {
+			continue
+		}
+		if err := validateOutboundURL(up.raw); err != nil {
+			fmt.Fprintf(stderr, "[Error] %s URL 未通过出站安全校验: %v\n", up.flagName, err)
 			return 1
 		}
 	}
@@ -100,7 +178,22 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 	if osName == "macos" {
 		osName = "darwin"
 	}
-	spec, err := buildServiceSpec(osName, homeDir, binPath, listenAddr, prof, *dryRun)
+	spec, err := buildServiceSpec(serviceSpecOptions{
+		OSName:            osName,
+		HomeDir:           homeDir,
+		BinPath:           binPath,
+		ListenAddr:        listenAddr,
+		Profile:           prof,
+		DryRun:            *dryRun,
+		ProxyDomains:      trimmedDomains,
+		ToolResultKeep:    *toolResultKeep,
+		ToolResultKeepSet: toolResultKeepSet,
+		CompileBudget:     trimmedBudget,
+		UpstreamURL:       strings.TrimSpace(*upstreamURL),
+		UpstreamOpenAI:    strings.TrimSpace(*upstreamOpenAI),
+		UpstreamAnthropic: strings.TrimSpace(*upstreamAnthropic),
+		UpstreamGemini:    strings.TrimSpace(*upstreamGemini),
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "[Error] %v\n", err)
 		return 1
@@ -174,13 +267,52 @@ func quotePowerShellSingle(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
-func buildServiceSpec(osName, homeDir, binPath, listenAddr, profile string, dryRun bool) (serviceSpec, error) {
-	execArgs := []string{"-serve", listenAddr}
-	if profile != "" {
-		execArgs = append(execArgs, "-profile", profile)
+func validateServiceCompileBudget(raw string) error {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	switch lower {
+	case "0", "off", "false", "no":
+		return nil
 	}
-	if dryRun {
+	dur, err := time.ParseDuration(lower)
+	if err != nil || dur <= 0 {
+		return fmt.Errorf("-compile-budget 无效 %q（示例：5s、10s 或 off）", raw)
+	}
+	return nil
+}
+
+func buildServiceSpec(opts serviceSpecOptions) (serviceSpec, error) {
+	osName := opts.OSName
+	homeDir := opts.HomeDir
+	binPath := opts.BinPath
+	listenAddr := opts.ListenAddr
+
+	execArgs := []string{"-serve", listenAddr}
+	if opts.Profile != "" {
+		execArgs = append(execArgs, "-profile", opts.Profile)
+	}
+	if opts.DryRun {
 		execArgs = append(execArgs, "-dry-run")
+	}
+	if opts.ProxyDomains != "" {
+		execArgs = append(execArgs, "-proxy-domains", opts.ProxyDomains)
+	}
+	if opts.ToolResultKeepSet {
+		execArgs = append(execArgs, "-tool-result-keep", strconv.Itoa(opts.ToolResultKeep))
+	}
+	if opts.CompileBudget != "" {
+		execArgs = append(execArgs, "-compile-budget", opts.CompileBudget)
+	}
+	if opts.UpstreamURL != "" {
+		execArgs = append(execArgs, "-upstream-url", opts.UpstreamURL)
+	}
+	if opts.UpstreamOpenAI != "" {
+		execArgs = append(execArgs, "-upstream-openai", opts.UpstreamOpenAI)
+	}
+	if opts.UpstreamAnthropic != "" {
+		execArgs = append(execArgs, "-upstream-anthropic", opts.UpstreamAnthropic)
+	}
+	if opts.UpstreamGemini != "" {
+		execArgs = append(execArgs, "-upstream-gemini", opts.UpstreamGemini)
 	}
 
 	switch osName {

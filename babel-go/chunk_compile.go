@@ -19,13 +19,16 @@ const (
 	autoSectionChunkThreshold = 900
 	autoSectionTargetRunes    = 440
 	autoSectionMinRunes       = 240
-	parallelChunkThresholdEN   = 5000
-	chunkTargetRunesEN         = 2500
-	chunkMinRunesEN            = 1400
-	autoSectionChunkThresholdEN = 2800
-	autoSectionTargetRunesEN   = 1200
-	autoSectionMinRunesEN      = 600
-	parallelChunkWorkers       = 6
+	parallelChunkThresholdEN           = 5000
+	chunkTargetRunesEN                 = 2500
+	chunkMinRunesEN                    = 1400
+	autoSectionChunkThresholdEN        = 2800
+	autoSectionTargetRunesEN           = 1200
+	autoSectionMinRunesEN              = 600
+	autoHeadingSectionChunkThresholdEN = 1500
+	autoHeadingSectionTargetRunesEN    = 500
+	autoHeadingSectionMinRunesEN       = 280
+	parallelChunkWorkers               = 6
 	defaultChunkMaxConcurrency = 16
 )
 
@@ -45,7 +48,7 @@ func enableAutoParallelChunks(req CompileReq) CompileReq {
 	case "auto", "deep":
 		pThresh, secThresh, secTarget, secMin, _, _ := chunkParamsForText(req.Text)
 		runes := utf8.RuneCountInString(req.Text)
-		if runes > pThresh || (runes > secThresh && len(splitSectionChunks(req.Text, secTarget, secMin)) >= 2) {
+		if runes > pThresh || len(autoEnglishHeadingChunks(req.Text)) >= 2 || (runes > secThresh && len(splitSectionChunks(req.Text, secTarget, secMin)) >= 2) {
 			req.ParallelChunks = true
 		}
 	}
@@ -65,7 +68,7 @@ func shouldCompileInChunks(req CompileReq) bool {
 		if !req.ParallelChunks {
 			return false
 		}
-		if runes > pThresh {
+		if runes > pThresh || len(autoEnglishHeadingChunks(req.Text)) >= 2 {
 			return true
 		}
 		return runes > secThresh && len(splitSectionChunks(req.Text, secTarget, secMin)) >= 2
@@ -74,6 +77,80 @@ func shouldCompileInChunks(req CompileReq) bool {
 }
 
 var topLevelSectionHeadingRE = regexp.MustCompile(`^(?:#{1,3}\s|[一二三四五六七八九十]+、|第[一二三四五六七八九十\d]+[章节部分])`)
+
+// topLevelHeadingOffsets 返回代码块/引文之外的顶层章节标题行起始字节偏移。
+func topLevelHeadingOffsets(text string, mask []bool) []int {
+	var offsets []int
+	pos := 0
+	for pos <= len(text) {
+		relNL := strings.IndexByte(text[pos:], '\n')
+		var lineEnd int
+		if relNL < 0 {
+			lineEnd = len(text)
+		} else {
+			lineEnd = pos + relNL
+		}
+		if pos < len(text) && (pos >= len(mask) || !mask[pos]) {
+			line := strings.TrimRight(text[pos:lineEnd], "\r")
+			if topLevelSectionHeadingRE.MatchString(line) {
+				offsets = append(offsets, pos)
+			}
+		}
+		if relNL < 0 {
+			break
+		}
+		pos = lineEnd + 1
+	}
+	return offsets
+}
+
+// splitHeadingSectionChunks 仅在顶层标题起始行之前按目标长度切分，保持每块自包含且不破坏围栏/行内字面量。
+func splitHeadingSectionChunks(text string, target, minTail int) []string {
+	if target <= 0 {
+		target = autoHeadingSectionTargetRunesEN
+	}
+	if minTail <= 0 {
+		minTail = autoHeadingSectionMinRunesEN
+	}
+	mask := outlineLiteralMask(text)
+	offsets := topLevelHeadingOffsets(text, mask)
+	if len(offsets) < 2 {
+		return []string{text}
+	}
+	var chunks []string
+	chunkStart := 0
+	for _, pos := range offsets {
+		if pos > chunkStart && utf8.RuneCountInString(text[chunkStart:pos]) >= target {
+			chunks = append(chunks, text[chunkStart:pos])
+			chunkStart = pos
+		}
+	}
+	if chunkStart < len(text) {
+		chunks = append(chunks, text[chunkStart:])
+	}
+	if len(chunks) < 2 {
+		return []string{text}
+	}
+	if utf8.RuneCountInString(chunks[len(chunks)-1]) < minTail {
+		chunks[len(chunks)-2] += chunks[len(chunks)-1]
+		chunks = chunks[:len(chunks)-1]
+	}
+	if len(chunks) < 2 {
+		return []string{text}
+	}
+	return chunks
+}
+
+func autoEnglishHeadingChunks(text string) []string {
+	if !isEnglishOnlySource(text) || utf8.RuneCountInString(text) <= autoHeadingSectionChunkThresholdEN {
+		return nil
+	}
+	chunks := splitHeadingSectionChunks(text, autoHeadingSectionTargetRunesEN, autoHeadingSectionMinRunesEN)
+	if len(chunks) < 2 {
+		return nil
+	}
+	return chunks
+}
 
 // splitSectionChunks 仅在代码围栏/引文之外的空行边界(\n\n)或顶层章节标题行处按目标尺寸切分，
 // 用于中等长度多章节文本并行提速且绝不把同一章节或列表从中间劈开。
@@ -219,6 +296,9 @@ func selectChunksForReq(req CompileReq) []string {
 	s := normalizeCompileStrategy(req.Strategy)
 	pThresh, _, secTarget, secMin, chunkTarget, chunkMin := chunkParamsForText(req.Text)
 	if (s == "auto" || s == "deep") && utf8.RuneCountInString(req.Text) <= pThresh {
+		if chunks := autoEnglishHeadingChunks(req.Text); len(chunks) >= 2 {
+			return chunks
+		}
 		if sec := splitSectionChunks(req.Text, secTarget, secMin); len(sec) >= 2 {
 			return sec
 		}

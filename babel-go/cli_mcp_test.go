@@ -3,11 +3,13 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func runMCPConversation(t *testing.T, args []string, lines ...string) ([]string, string, int) {
@@ -100,6 +102,23 @@ func TestMCPProtocolLifecycleAndToolsList(t *testing.T) {
 	for _, want := range []string{"babel_compile", "babel_analyze", "babel_validate", "babel_proxy_status"} {
 		if !seen[want] {
 			t.Fatalf("missing tool %s in tools/list", want)
+		}
+	}
+	for _, tool := range listResp.Result.Tools {
+		props, _ := tool.InputSchema["properties"].(map[string]any)
+		switch tool.Name {
+		case "babel_compile":
+			if _, ok := props["timeout_sec"]; !ok {
+				t.Fatalf("babel_compile missing timeout_sec in inputSchema")
+			}
+			domSchema, _ := props["domains"].(map[string]any)
+			if desc, _ := domSchema["description"].(string); !strings.Contains(strings.ToLower(desc), "auto") {
+				t.Fatalf("babel_compile domains description should mention auto, got %q", desc)
+			}
+		case "babel_validate":
+			if _, ok := props["timeout_sec"]; !ok {
+				t.Fatalf("babel_validate missing timeout_sec in inputSchema")
+			}
 		}
 	}
 
@@ -405,6 +424,114 @@ func TestCLICompletionIncludesMCPAndROIFlags(t *testing.T) {
 				t.Fatalf("%s completion missing %q", shell, want)
 			}
 		}
+	}
+}
+
+func TestMCPCompileTimeoutPreventsSessionHang(t *testing.T) {
+	isolateProxyState(t)
+
+	release := make(chan struct{})
+	slowUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer slowUpstream.Close()
+	defer close(release)
+
+	cfg := Config{
+		ActiveProfile: "slow",
+		Profiles: map[string]Profile{
+			"slow": {
+				Name:          "slow",
+				APIKey:        "sk-mcp-timeout-key",
+				BaseURL:       slowUpstream.URL + "/v1/chat/completions",
+				Model:         "slow-model",
+				TokenEncoding: "o200k_base",
+			},
+		},
+	}
+	if err := writeConfigFile(cfg); err != nil {
+		t.Fatalf("writeConfigFile: %v", err)
+	}
+
+	req1 := mustJSONLine(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "babel_compile",
+			"arguments": map[string]any{
+				"text":        "Always validate signatures, preserve audit logs, and avoid force push on shared branches.",
+				"strategy":    "deep",
+				"no_cache":    true,
+				"profile":     "slow",
+				"timeout_sec": 0.15,
+			},
+		},
+	})
+	req2 := mustJSONLine(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "babel_compile",
+			"arguments": map[string]any{
+				"text":        "hello world prompt text",
+				"timeout_sec": -5,
+			},
+		},
+	})
+	req3 := `{"jsonrpc":"2.0","id":3,"method":"ping"}`
+
+	started := time.Now()
+	outLines, stderr, code := runMCPConversation(t, []string{"-profile", "slow"}, req1, req2, req3)
+	elapsed := time.Since(started)
+	if code != 0 {
+		t.Fatalf("runCLIMCP exited %d: stderr=%s", code, stderr)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("MCP session hung for %v despite 0.15s timeout", elapsed)
+	}
+	if len(outLines) != 3 {
+		t.Fatalf("expected 3 responses, got %d: %v", len(outLines), outLines)
+	}
+
+	var compileResp struct {
+		ID     int `json:"id"`
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(outLines[0]), &compileResp); err != nil {
+		t.Fatalf("decode timeout compile resp: %v", err)
+	}
+	if !compileResp.Result.IsError || len(compileResp.Result.Content) == 0 || !strings.Contains(compileResp.Result.Content[0].Text, "error") {
+		t.Fatalf("expected timeout tool error, got %+v", compileResp)
+	}
+
+	var invalidResp mcpJSONRPCResponse
+	if err := json.Unmarshal([]byte(outLines[1]), &invalidResp); err != nil {
+		t.Fatalf("decode invalid timeout resp: %v", err)
+	}
+	if invalidResp.Error == nil || invalidResp.Error.Code != -32602 {
+		t.Fatalf("expected -32602 for negative timeout_sec, got %+v", invalidResp.Error)
+	}
+
+	var pingResp struct {
+		ID    int `json:"id"`
+		Error any `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(outLines[2]), &pingResp); err != nil {
+		t.Fatalf("decode ping resp: %v", err)
+	}
+	if pingResp.ID != 3 || pingResp.Error != nil {
+		t.Fatalf("follow-up ping failed after timed-out tool call: %+v", pingResp)
 	}
 }
 

@@ -11,8 +11,12 @@ import (
 const minToolResultCompressRunes = 80
 
 func appendProxyToolResultBlock(blocks *[]proxyTextBlock, text string, apply func(string), estOrig, estComp *int) {
+	appendProxyToolResultBlockWithEncoding(blocks, text, "", apply, estOrig, estComp)
+}
+
+func appendProxyToolResultBlockWithEncoding(blocks *[]proxyTextBlock, text, encoding string, apply func(string), estOrig, estComp *int) {
 	if utf8.RuneCountInString(strings.TrimSpace(text)) < minToolResultCompressRunes {
-		t := estimateTokensBPE(text)
+		t := countProxyTokens(text, encoding)
 		*estOrig += t
 		*estComp += t
 		return
@@ -27,8 +31,12 @@ func appendProxyToolResultBlock(blocks *[]proxyTextBlock, text string, apply fun
 
 // appendProxyTextBlock 只把够长的文本加入编译队列；短文本按原文计入统计。
 func appendProxyTextBlock(blocks *[]proxyTextBlock, role, text string, reqKeywords []string, apply func(string), estOrig, estComp *int) {
+	appendProxyTextBlockWithEncoding(blocks, role, text, "", reqKeywords, apply, estOrig, estComp)
+}
+
+func appendProxyTextBlockWithEncoding(blocks *[]proxyTextBlock, role, text, encoding string, reqKeywords []string, apply func(string), estOrig, estComp *int) {
 	if utf8.RuneCountInString(strings.TrimSpace(text)) < snapshotProxyPolicy().MinRunes {
-		t := estimateTokensBPE(text)
+		t := countProxyTokens(text, encoding)
 		*estOrig += t
 		*estComp += t
 		return
@@ -46,42 +54,46 @@ const maxSchemaTraversalDepth = 16
 // Only description strings are eligible for compilation. Schema keywords,
 // property names, enum values and all other protocol data keep their values.
 func collectSchemaBlocks(toolLabel string, node map[string]any, blocks *[]proxyTextBlock, estOrig, estComp *int) {
-	collectSchemaBlocksDepth(toolLabel, node, 0, blocks, estOrig, estComp)
+	collectSchemaBlocksDepth(toolLabel, node, "", 0, blocks, estOrig, estComp)
 }
 
-func collectSchemaBlocksDepth(toolLabel string, node map[string]any, depth int, blocks *[]proxyTextBlock, estOrig, estComp *int) {
+func collectSchemaBlocksWithEncoding(toolLabel string, node map[string]any, encoding string, blocks *[]proxyTextBlock, estOrig, estComp *int) {
+	collectSchemaBlocksDepth(toolLabel, node, encoding, 0, blocks, estOrig, estComp)
+}
+
+func collectSchemaBlocksDepth(toolLabel string, node map[string]any, encoding string, depth int, blocks *[]proxyTextBlock, estOrig, estComp *int) {
 	if node == nil || depth > maxSchemaTraversalDepth {
 		return
 	}
 	if desc, ok := node["description"].(string); ok {
 		target := node
-		appendProxyTextBlock(blocks, toolLabel, desc, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+		appendProxyTextBlockWithEncoding(blocks, toolLabel, desc, encoding, nil, func(v string) { target["description"] = v }, estOrig, estComp)
 	}
 	if props, ok := node["properties"].(map[string]any); ok {
 		for propName, propVal := range props {
 			if propMap, ok := propVal.(map[string]any); ok {
-				collectSchemaBlocksDepth(toolLabel+"."+propName, propMap, depth+1, blocks, estOrig, estComp)
+				collectSchemaBlocksDepth(toolLabel+"."+propName, propMap, encoding, depth+1, blocks, estOrig, estComp)
 			}
 		}
 	}
 	if items, ok := node["items"].(map[string]any); ok {
-		collectSchemaBlocksDepth(toolLabel+"[]", items, depth+1, blocks, estOrig, estComp)
+		collectSchemaBlocksDepth(toolLabel+"[]", items, encoding, depth+1, blocks, estOrig, estComp)
 	}
 	if prefixItems, ok := node["prefixItems"].([]any); ok {
 		for i, item := range prefixItems {
 			if itemMap, ok := item.(map[string]any); ok {
-				collectSchemaBlocksDepth(fmt.Sprintf("%s[%d]", toolLabel, i), itemMap, depth+1, blocks, estOrig, estComp)
+				collectSchemaBlocksDepth(fmt.Sprintf("%s[%d]", toolLabel, i), itemMap, encoding, depth+1, blocks, estOrig, estComp)
 			}
 		}
 	}
 	if addProps, ok := node["additionalProperties"].(map[string]any); ok {
-		collectSchemaBlocksDepth(toolLabel+".*", addProps, depth+1, blocks, estOrig, estComp)
+		collectSchemaBlocksDepth(toolLabel+".*", addProps, encoding, depth+1, blocks, estOrig, estComp)
 	}
 	for _, keyword := range []string{"anyOf", "oneOf", "allOf"} {
 		if variants, ok := node[keyword].([]any); ok {
 			for i, v := range variants {
 				if vMap, ok := v.(map[string]any); ok {
-					collectSchemaBlocksDepth(fmt.Sprintf("%s.%s[%d]", toolLabel, keyword, i), vMap, depth+1, blocks, estOrig, estComp)
+					collectSchemaBlocksDepth(fmt.Sprintf("%s.%s[%d]", toolLabel, keyword, i), vMap, encoding, depth+1, blocks, estOrig, estComp)
 				}
 			}
 		}
@@ -90,7 +102,7 @@ func collectSchemaBlocksDepth(toolLabel string, node map[string]any, depth int, 
 		if defs, ok := node[defsKey].(map[string]any); ok {
 			for defName, defVal := range defs {
 				if defMap, ok := defVal.(map[string]any); ok {
-					collectSchemaBlocksDepth(toolLabel+"."+defsKey+"."+defName, defMap, depth+1, blocks, estOrig, estComp)
+					collectSchemaBlocksDepth(toolLabel+"."+defsKey+"."+defName, defMap, encoding, depth+1, blocks, estOrig, estComp)
 				}
 			}
 		}
@@ -120,39 +132,43 @@ func messageHasCacheControl(msgMap map[string]any) bool {
 }
 
 func estimateSchemaDescriptionTokens(node map[string]any, depth int, estOrig, estComp *int) {
+	estimateSchemaDescriptionTokensWithEncoding(node, "", depth, estOrig, estComp)
+}
+
+func estimateSchemaDescriptionTokensWithEncoding(node map[string]any, encoding string, depth int, estOrig, estComp *int) {
 	if node == nil || depth > maxSchemaTraversalDepth {
 		return
 	}
 	if desc, ok := node["description"].(string); ok {
-		t := estimateTokensBPE(desc)
+		t := countProxyTokens(desc, encoding)
 		*estOrig += t
 		*estComp += t
 	}
 	if props, ok := node["properties"].(map[string]any); ok {
 		for _, propVal := range props {
 			if propMap, ok := propVal.(map[string]any); ok {
-				estimateSchemaDescriptionTokens(propMap, depth+1, estOrig, estComp)
+				estimateSchemaDescriptionTokensWithEncoding(propMap, encoding, depth+1, estOrig, estComp)
 			}
 		}
 	}
 	if items, ok := node["items"].(map[string]any); ok {
-		estimateSchemaDescriptionTokens(items, depth+1, estOrig, estComp)
+		estimateSchemaDescriptionTokensWithEncoding(items, encoding, depth+1, estOrig, estComp)
 	}
 	if prefixItems, ok := node["prefixItems"].([]any); ok {
 		for _, item := range prefixItems {
 			if itemMap, ok := item.(map[string]any); ok {
-				estimateSchemaDescriptionTokens(itemMap, depth+1, estOrig, estComp)
+				estimateSchemaDescriptionTokensWithEncoding(itemMap, encoding, depth+1, estOrig, estComp)
 			}
 		}
 	}
 	if addProps, ok := node["additionalProperties"].(map[string]any); ok {
-		estimateSchemaDescriptionTokens(addProps, depth+1, estOrig, estComp)
+		estimateSchemaDescriptionTokensWithEncoding(addProps, encoding, depth+1, estOrig, estComp)
 	}
 	for _, keyword := range []string{"anyOf", "oneOf", "allOf"} {
 		if variants, ok := node[keyword].([]any); ok {
 			for _, v := range variants {
 				if vMap, ok := v.(map[string]any); ok {
-					estimateSchemaDescriptionTokens(vMap, depth+1, estOrig, estComp)
+					estimateSchemaDescriptionTokensWithEncoding(vMap, encoding, depth+1, estOrig, estComp)
 				}
 			}
 		}
@@ -161,7 +177,7 @@ func estimateSchemaDescriptionTokens(node map[string]any, depth int, estOrig, es
 		if defs, ok := node[defsKey].(map[string]any); ok {
 			for _, defVal := range defs {
 				if defMap, ok := defVal.(map[string]any); ok {
-					estimateSchemaDescriptionTokens(defMap, depth+1, estOrig, estComp)
+					estimateSchemaDescriptionTokensWithEncoding(defMap, encoding, depth+1, estOrig, estComp)
 				}
 			}
 		}
@@ -169,6 +185,10 @@ func estimateSchemaDescriptionTokens(node map[string]any, depth int, estOrig, es
 }
 
 func estimateToolsDescriptionsTokens(tools []any, estOrig, estComp *int) {
+	estimateToolsDescriptionsTokensWithEncoding(tools, "", estOrig, estComp)
+}
+
+func estimateToolsDescriptionsTokensWithEncoding(tools []any, encoding string, estOrig, estComp *int) {
 	for _, item := range tools {
 		toolMap, ok := item.(map[string]any)
 		if !ok {
@@ -176,30 +196,34 @@ func estimateToolsDescriptionsTokens(tools []any, estOrig, estComp *int) {
 		}
 		if fnMap, ok := toolMap["function"].(map[string]any); ok {
 			if desc, ok := fnMap["description"].(string); ok {
-				t := estimateTokensBPE(desc)
+				t := countProxyTokens(desc, encoding)
 				*estOrig += t
 				*estComp += t
 			}
 			if params, ok := fnMap["parameters"].(map[string]any); ok {
-				estimateSchemaDescriptionTokens(params, 0, estOrig, estComp)
+				estimateSchemaDescriptionTokensWithEncoding(params, encoding, 0, estOrig, estComp)
 			}
 			continue
 		}
 		if desc, ok := toolMap["description"].(string); ok {
-			t := estimateTokensBPE(desc)
+			t := countProxyTokens(desc, encoding)
 			*estOrig += t
 			*estComp += t
 		}
 		if schema, ok := toolMap["input_schema"].(map[string]any); ok {
-			estimateSchemaDescriptionTokens(schema, 0, estOrig, estComp)
+			estimateSchemaDescriptionTokensWithEncoding(schema, encoding, 0, estOrig, estComp)
 		}
 		if params, ok := toolMap["parameters"].(map[string]any); ok {
-			estimateSchemaDescriptionTokens(params, 0, estOrig, estComp)
+			estimateSchemaDescriptionTokensWithEncoding(params, encoding, 0, estOrig, estComp)
 		}
 	}
 }
 
 func collectToolsBlocksWithOptions(tools []any, skipCacheControl bool, blocks *[]proxyTextBlock, estOrig, estComp *int) bool {
+	return collectToolsBlocksWithEncoding(tools, skipCacheControl, "", blocks, estOrig, estComp)
+}
+
+func collectToolsBlocksWithEncoding(tools []any, skipCacheControl bool, encoding string, blocks *[]proxyTextBlock, estOrig, estComp *int) bool {
 	lastCachedIdx := -1
 	if skipCacheControl {
 		// In Anthropic prompt caching, placing cache_control on tool[k] caches the
@@ -226,10 +250,10 @@ func collectToolsBlocksWithOptions(tools []any, skipCacheControl bool, blocks *[
 			label := "tool:" + fnName
 			if desc, ok := fnMap["description"].(string); ok {
 				target := fnMap
-				appendProxyTextBlock(blocks, label, desc, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+				appendProxyTextBlockWithEncoding(blocks, label, desc, encoding, nil, func(v string) { target["description"] = v }, estOrig, estComp)
 			}
 			if params, ok := fnMap["parameters"].(map[string]any); ok {
-				collectSchemaBlocks(label, params, blocks, estOrig, estComp)
+				collectSchemaBlocksWithEncoding(label, params, encoding, blocks, estOrig, estComp)
 			}
 			continue
 		}
@@ -241,14 +265,14 @@ func collectToolsBlocksWithOptions(tools []any, skipCacheControl bool, blocks *[
 		label := "tool:" + toolName
 		if desc, ok := toolMap["description"].(string); ok {
 			target := toolMap
-			appendProxyTextBlock(blocks, label, desc, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+			appendProxyTextBlockWithEncoding(blocks, label, desc, encoding, nil, func(v string) { target["description"] = v }, estOrig, estComp)
 		}
 		if schema, ok := toolMap["input_schema"].(map[string]any); ok {
-			collectSchemaBlocks(label, schema, blocks, estOrig, estComp)
+			collectSchemaBlocksWithEncoding(label, schema, encoding, blocks, estOrig, estComp)
 		}
 		// OpenAI Responses API uses flat function tools with top-level "parameters".
 		if params, ok := toolMap["parameters"].(map[string]any); ok {
-			collectSchemaBlocks(label, params, blocks, estOrig, estComp)
+			collectSchemaBlocksWithEncoding(label, params, encoding, blocks, estOrig, estComp)
 		}
 	}
 	return lastCachedIdx >= 0
@@ -338,6 +362,10 @@ func pruneToolsListSchemas(tools []any, skipCacheControl bool) bool {
 }
 
 func measurePrunedToolsSavings(tools []any, cloneFirst, skipCacheControl bool) (int, bool) {
+	return measurePrunedToolsSavingsWithEncoding(tools, cloneFirst, skipCacheControl, "")
+}
+
+func measurePrunedToolsSavingsWithEncoding(tools []any, cloneFirst, skipCacheControl bool, encoding string) (int, bool) {
 	if len(tools) == 0 {
 		return 0, false
 	}
@@ -361,7 +389,7 @@ func measurePrunedToolsSavings(tools []any, cloneFirst, skipCacheControl bool) (
 	savedTokens := 0
 	if beforeErr == nil {
 		if afterRaw, afterErr := json.Marshal(targetTools); afterErr == nil {
-			diff := estimateTokensBPE(string(beforeRaw)) - estimateTokensBPE(string(afterRaw))
+			diff := countProxyTokens(string(beforeRaw), encoding) - countProxyTokens(string(afterRaw), encoding)
 			if diff > 0 {
 				savedTokens = diff
 			}
@@ -371,6 +399,10 @@ func measurePrunedToolsSavings(tools []any, cloneFirst, skipCacheControl bool) (
 }
 
 func compactUnprotectedToolSchemas(protocol string, payload map[string]any, skipCacheControl bool) (int, bool) {
+	return compactUnprotectedToolSchemasWithEncoding(protocol, payload, skipCacheControl, "")
+}
+
+func compactUnprotectedToolSchemasWithEncoding(protocol string, payload map[string]any, skipCacheControl bool, encoding string) (int, bool) {
 	if payload == nil || isToolSchemaCacheProtected(protocol, payload, skipCacheControl) {
 		return 0, false
 	}
@@ -378,10 +410,14 @@ func compactUnprotectedToolSchemas(protocol string, payload map[string]any, skip
 	if !ok || len(tools) == 0 {
 		return 0, false
 	}
-	return measurePrunedToolsSavings(tools, false, skipCacheControl)
+	return measurePrunedToolsSavingsWithEncoding(tools, false, skipCacheControl, encoding)
 }
 
 func estimateUnprotectedToolSchemasSavings(protocol string, payload map[string]any, skipCacheControl bool) int {
+	return estimateUnprotectedToolSchemasSavingsWithEncoding(protocol, payload, skipCacheControl, "")
+}
+
+func estimateUnprotectedToolSchemasSavingsWithEncoding(protocol string, payload map[string]any, skipCacheControl bool, encoding string) int {
 	if payload == nil || isToolSchemaCacheProtected(protocol, payload, skipCacheControl) {
 		return 0
 	}
@@ -389,6 +425,6 @@ func estimateUnprotectedToolSchemasSavings(protocol string, payload map[string]a
 	if !ok || len(tools) == 0 {
 		return 0
 	}
-	saved, _ := measurePrunedToolsSavings(tools, true, skipCacheControl)
+	saved, _ := measurePrunedToolsSavingsWithEncoding(tools, true, skipCacheControl, encoding)
 	return saved
 }

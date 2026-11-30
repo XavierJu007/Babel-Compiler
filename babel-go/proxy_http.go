@@ -340,6 +340,13 @@ func proxyROISummaryForProfile(p Profile) map[string]any {
 		"net_saved_usd":                  netSavedUSD,
 		"roi_multiple":                   roiMultiple,
 		"cost_break_even_reached":        costBreakEven,
+		"token_encoding":                 normalizeTokenEncoding(p.TokenEncoding),
+		"measurement_kind":               func() string {
+			if normalizeTokenEncoding(p.TokenEncoding) == "estimate" {
+				return "estimated"
+			}
+			return "exact"
+		}(),
 		"pricing_disclaimer":             "估算费用基于方案单价配置，不代表实际账单",
 	}
 }

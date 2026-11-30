@@ -126,7 +126,7 @@ func geminiPartIsText(part map[string]any) (string, bool) {
 	return txt, ok
 }
 
-func collectGeminiSystemParts(sysObj map[string]any, skipProtect bool, protected *bool, blocks *[]proxyTextBlock, estOrig, estComp *int) {
+func collectGeminiSystemParts(sysObj map[string]any, skipProtect bool, encoding string, protected *bool, blocks *[]proxyTextBlock, estOrig, estComp *int) {
 	if sysObj == nil {
 		return
 	}
@@ -145,17 +145,17 @@ func collectGeminiSystemParts(sysObj map[string]any, skipProtect bool, protected
 		}
 		if skipProtect {
 			*protected = true
-			t := estimateTokensBPE(txt)
+			t := countProxyTokens(txt, encoding)
 			*estOrig += t
 			*estComp += t
 			continue
 		}
 		target := partMap
-		appendProxyTextBlock(blocks, "system", txt, nil, func(v string) { target["text"] = v }, estOrig, estComp)
+		appendProxyTextBlockWithEncoding(blocks, "system", txt, encoding, nil, func(v string) { target["text"] = v }, estOrig, estComp)
 	}
 }
 
-func collectGeminiToolsBlocks(tools []any, skipProtect bool, protected *bool, blocks *[]proxyTextBlock, estOrig, estComp *int) {
+func collectGeminiToolsBlocks(tools []any, skipProtect bool, encoding string, protected *bool, blocks *[]proxyTextBlock, estOrig, estComp *int) {
 	for _, rawTool := range tools {
 		toolMap, ok := rawTool.(map[string]any)
 		if !ok {
@@ -181,20 +181,20 @@ func collectGeminiToolsBlocks(tools []any, skipProtect bool, protected *bool, bl
 			if desc, ok := declMap["description"].(string); ok {
 				if skipProtect {
 					*protected = true
-					t := estimateTokensBPE(desc)
+					t := countProxyTokens(desc, encoding)
 					*estOrig += t
 					*estComp += t
 				} else {
 					target := declMap
-					appendProxyTextBlock(blocks, label, desc, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+					appendProxyTextBlockWithEncoding(blocks, label, desc, encoding, nil, func(v string) { target["description"] = v }, estOrig, estComp)
 				}
 			}
 			if params, ok := declMap["parameters"].(map[string]any); ok {
 				if skipProtect {
 					*protected = true
-					estimateSchemaDescriptionTokens(params, 0, estOrig, estComp)
+					estimateSchemaDescriptionTokensWithEncoding(params, encoding, 0, estOrig, estComp)
 				} else {
-					collectSchemaBlocks(label, params, blocks, estOrig, estComp)
+					collectSchemaBlocksWithEncoding(label, params, encoding, blocks, estOrig, estComp)
 				}
 			}
 		}
@@ -216,7 +216,7 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 
 		for _, sysKey := range []string{"systemInstruction", "system_instruction"} {
 			if sysObj, ok := payload[sysKey].(map[string]any); ok {
-				collectGeminiSystemParts(sysObj, cachedProtected, &protected, blocks, estOrig, estComp)
+				collectGeminiSystemParts(sysObj, cachedProtected, opts.tokenEncoding, &protected, blocks, estOrig, estComp)
 			}
 		}
 
@@ -250,7 +250,7 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 									if strVal, ok := respObj[k].(string); ok {
 										targetObj := respObj
 										fieldKey := k
-										appendProxyToolResultBlock(blocks, strVal, func(v string) { targetObj[fieldKey] = v }, estOrig, estComp)
+										appendProxyToolResultBlockWithEncoding(blocks, strVal, opts.tokenEncoding, func(v string) { targetObj[fieldKey] = v }, estOrig, estComp)
 									}
 								}
 							}
@@ -262,19 +262,19 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 						continue
 					}
 					if !eligible {
-						t := estimateTokensBPE(txt)
+						t := countProxyTokens(txt, opts.tokenEncoding)
 						*estOrig += t
 						*estComp += t
 						continue
 					}
 					target := partMap
-					appendProxyTextBlock(blocks, "user", txt, nil, func(v string) { target["text"] = v }, estOrig, estComp)
+					appendProxyTextBlockWithEncoding(blocks, "user", txt, opts.tokenEncoding, nil, func(v string) { target["text"] = v }, estOrig, estComp)
 				}
 			}
 		}
 
 		if tools, ok := payload["tools"].([]any); ok {
-			collectGeminiToolsBlocks(tools, cachedProtected, &protected, blocks, estOrig, estComp)
+			collectGeminiToolsBlocks(tools, cachedProtected, opts.tokenEncoding, &protected, blocks, estOrig, estComp)
 		}
 		if protected {
 			proxyMetrics.cachePrefixProtectedTotal.Add(1)

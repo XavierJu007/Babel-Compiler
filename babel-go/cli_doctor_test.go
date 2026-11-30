@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCLIDoctorReadOnlyCredentialBoundariesWarningsAndProbe(t *testing.T) {
@@ -157,5 +158,148 @@ func TestCLIDoctorReadOnlyCredentialBoundariesWarningsAndProbe(t *testing.T) {
 	}
 	if okMap["proxy"] != "pass" || okMap["probe"] != "pass" || okMap["credential"] != "pass" {
 		t.Fatalf("expected proxy/probe/credential pass, got %+v", okMap)
+	}
+}
+
+func TestCLIDoctorLinkedProfilesDryRunBreakerAndCacheThreshold(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer upstream.Close()
+
+	// 1. Missing audit_profile & unresolved reader_profile env:VAR fail cleanly in linked_profiles without leaking secrets.
+	mainSecret := "sk-doctor-main-secret-should-hide"
+	t.Setenv("BABEL_DOCTOR_MAIN_KEY", mainSecret)
+	cfgBrokenLink := Config{
+		ActiveProfile: "mainp",
+		Profiles: map[string]Profile{
+			"mainp": {
+				Name:          "mainp",
+				BaseURL:       upstream.URL + "/v1",
+				Model:         "gpt-4o-mini",
+				APIKey:        "env:BABEL_DOCTOR_MAIN_KEY",
+				AuditProfile:  "missing-auditor",
+				ReaderProfile: "readerp",
+			},
+			"readerp": {
+				Name:    "readerp",
+				BaseURL: upstream.URL + "/v1",
+				Model:   "gpt-4o-mini",
+				APIKey:  "env:MISSING_READER_VAR_XYZ",
+			},
+		},
+	}
+	if err := writeConfigFile(cfgBrokenLink); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"doctor", "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit when linked_profiles fail, got 0")
+	}
+	var brokenRep doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &brokenRep); err != nil {
+		t.Fatalf("decode broken report: %v\n%s", err, stdout.String())
+	}
+	brokenMap := map[string]doctorCheck{}
+	for _, c := range brokenRep.Checks {
+		brokenMap[c.Name] = c
+	}
+	lp := brokenMap["linked_profiles"]
+	if lp.Status != "fail" || !strings.Contains(lp.Detail, "audit_profile=missing-auditor") || !strings.Contains(lp.Detail, "MISSING_READER_VAR_XYZ") {
+		t.Fatalf("unexpected linked_profiles check: %+v", lp)
+	}
+	if strings.Contains(stdout.String(), mainSecret) || strings.Contains(stderr.String(), mainSecret) {
+		t.Fatalf("doctor leaked main secret")
+	}
+
+	// 2. Valid linked_profiles pass without leaking secondary secrets; oversized cache reports skip notice.
+	secSecret := "sk-doctor-linked-secret-888"
+	t.Setenv("BABEL_DOCTOR_LINKED_KEY", secSecret)
+	cfgValid := Config{
+		ActiveProfile: "mainp",
+		Profiles: map[string]Profile{
+			"mainp": {
+				Name:          "mainp",
+				BaseURL:       upstream.URL + "/v1",
+				Model:         "gpt-4o-mini",
+				APIKey:        "env:BABEL_DOCTOR_MAIN_KEY",
+				AuditProfile:  "auditorp",
+				ReaderProfile: "readerp",
+			},
+			"auditorp": {
+				Name:    "auditorp",
+				BaseURL: upstream.URL + "/v1",
+				Model:   "gpt-4o-mini",
+				APIKey:  "env:BABEL_DOCTOR_LINKED_KEY",
+			},
+			"readerp": {
+				Name:    "readerp",
+				BaseURL: upstream.URL + "/v1",
+				Model:   "gpt-4o-mini",
+				APIKey:  "env:BABEL_DOCTOR_LINKED_KEY",
+			},
+		},
+	}
+	if err := writeConfigFile(cfgValid); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("BABEL_CACHE_MAX_BYTES", "16")
+	if err := os.WriteFile(cacheFilePath(), []byte(strings.Repeat("x", 64)), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Running proxy in Dry-Run with default_domains=["auto"] and OPEN breaker reports mode, domains, and warn status.
+	dryRunTrue := true
+	autoDomains := "auto"
+	proxyAddr, shutdownProxy, _, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr:  "127.0.0.1:0",
+		AutoOpen:       false,
+		Quiet:          true,
+		DefaultProfile: "mainp",
+		DryRun:         &dryRunTrue,
+		DefaultDomains: &autoDomains,
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer: %v", err)
+	}
+	defer shutdownProxy()
+
+	compilerCB = newCircuitBreaker(1, 60*time.Second)
+	compilerCB.RecordFailure()
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"doctor", "-serve", proxyAddr, "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected warn-only report to exit 0, got %d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+	if strings.Contains(stdout.String(), mainSecret) || strings.Contains(stdout.String(), secSecret) {
+		t.Fatalf("doctor leaked resolved API secret")
+	}
+	var rep doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("decode report: %v\n%s", err, stdout.String())
+	}
+	checkMap := map[string]doctorCheck{}
+	for _, c := range rep.Checks {
+		checkMap[c.Name] = c
+	}
+	if checkMap["linked_profiles"].Status != "pass" {
+		t.Fatalf("expected linked_profiles pass, got %+v", checkMap["linked_profiles"])
+	}
+	if !strings.Contains(checkMap["caches"].Detail, "已跳过完整性校验") {
+		t.Fatalf("expected cache threshold skip notice, got %+v", checkMap["caches"])
+	}
+	proxyCheck := checkMap["proxy"]
+	if proxyCheck.Status != "warn" || !strings.Contains(proxyCheck.Summary, "[DRY-RUN]") ||
+		!strings.Contains(proxyCheck.Detail, "domains=auto") || !strings.Contains(proxyCheck.Detail, "circuit=OPEN") {
+		t.Fatalf("unexpected proxy check for dry-run + open breaker: %+v", proxyCheck)
 	}
 }
