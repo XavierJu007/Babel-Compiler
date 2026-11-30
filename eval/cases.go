@@ -8,3 +8,6 @@ var Cases []byte
 
 //go:embed parity_cases.jsonl
 var ParityCases []byte
+
+//go:embed proxy_sessions.jsonl
+var ProxySessions []byte

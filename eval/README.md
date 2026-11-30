@@ -217,3 +217,23 @@ go run ./cmd/babel-eval report eval-runs/parity.jsonl --output eval-runs/parity.
 
 结果汇总输出 `orig_pass_rate`、`compiled_pass_rate`、`parity_preserved_rate`、`same_or_better_rate`、`effective_savings_tokens` 及编译延迟 P50/P95。`babel-eval report` 已支持直接渲染 `parity_live` JSONL，提供配对筛选与双栏并排答案对照。消费密钥仅存在于 `--consumer-key-env` 指定的进程环境变量中，不写入任何报告或日志。
 
+## 8. 多轮透明代理回放基准（`babel-eval proxy-replay`）
+
+使用内置 3 组累计多轮会话夹具 [eval/proxy_sessions.jsonl](proxy_sessions.jsonl)（共 26 轮，涵盖 10 轮英文 Coding Agent OpenAI 会话、10 轮含递增 `cache_control` 断点的 Anthropic 会话与 6 轮中文稳定性值班 OpenAI 会话），连续回放真实透明代理链路：
+
+```bash
+# 1) 离线检查内置多轮会话夹具 schema 与轮次连续性（0 网络请求）
+go run ./cmd/babel-eval proxy-replay
+
+# 2) 配合内置环回模拟上游对本地 Babel 透明代理执行 26 轮完整回放
+go run ./cmd/babel-eval proxy-replay --live --mock-upstream \
+  --endpoint http://127.0.0.1:8080 \
+  --max-requests 30 \
+  --consumer-input-price 3.0 \
+  --cache-read-discount 0.9 \
+  --output eval-runs/proxy-replay.jsonl
+```
+
+回放汇总直接核验并报告 `cache_prefix_checks` / `cache_prefix_violations`（受 `cache_control` 保护的字节前缀零篡改）、`total_saved_tokens`、字节级 `total_saved_ratio`、代理 `/healthz` 增量（含 `tool_result_compacted_total` 与 `compiler_total_tokens`）、编译 P50/P95 延迟以及按轮次累计的 `break_even_turn` 回本拐点。
+
+

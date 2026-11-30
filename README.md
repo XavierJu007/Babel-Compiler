@@ -186,14 +186,20 @@ go run ./cmd/babel-eval --live pipeline \
   --output eval/results/live.jsonl
 go run ./cmd/babel-eval report eval/results/live.jsonl -output eval/results/live.html
 
-# Measure downstream answer parity (baseline vs. compiled system prompt) offline or live (14 cases, concurrent):
+# Measure downstream answer parity (baseline vs. compiled system prompt) offline or live (16 cases, concurrent):
 go run ./cmd/babel-eval parity
 go run ./cmd/babel-eval parity --live \
   --endpoint http://127.0.0.1:8080 --profile default \
   --consumer-endpoint https://api.openai.com --consumer-model gpt-4o-mini \
-  --consumer-key-env OPENAI_API_KEY --concurrency 4 --limit 14 --max-requests 42 \
+  --consumer-key-env OPENAI_API_KEY --concurrency 4 --limit 16 --max-requests 48 \
   --output eval/results/parity.jsonl
 go run ./cmd/babel-eval report eval/results/parity.jsonl -output eval/results/parity.html
+
+# Replay multi-turn OpenAI & Anthropic agent sessions (26 turns) through the proxy with cache-prefix checks:
+go run ./cmd/babel-eval proxy-replay
+go run ./cmd/babel-eval proxy-replay --live --mock-upstream \
+  --endpoint http://127.0.0.1:8080 --max-requests 30 --consumer-input-price 3.0 \
+  --output eval/results/proxy-replay.jsonl
 ```
 
 See [eval/README.md](eval/README.md) for all flags and reporting options.

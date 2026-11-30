@@ -44,6 +44,9 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "parity" {
 		return parityCLI(args[1:], stdout, stderr)
 	}
+	if len(args) > 0 && args[0] == "proxy-replay" {
+		return proxyReplayCLI(args[1:], stdout, stderr)
+	}
 	flags := flag.NewFlagSet("babel-eval", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	var o options

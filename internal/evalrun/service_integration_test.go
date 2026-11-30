@@ -31,7 +31,7 @@ type servicePipelineFixture struct {
 	providerErrors []string
 }
 
-func newServicePipelineFixture(t *testing.T) *servicePipelineFixture {
+func startBabelServerProcess(t *testing.T, root string, profiles Record, activeProfile string) string {
 	t.Helper()
 	binary := strings.TrimSpace(os.Getenv("BABEL_TEST_BINARY"))
 	if binary == "" {
@@ -41,33 +41,25 @@ func newServicePipelineFixture(t *testing.T) *servicePipelineFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture := &servicePipelineFixture{root: t.TempDir(), calls: make(map[string]int)}
-	provider := httptest.NewServer(http.HandlerFunc(fixture.serveModel))
-	t.Cleanup(provider.Close)
-	profiles := Record{}
-	for _, name := range []string{"compiler", "reader", "checker"} {
-		model := name + "-fixture"
-		profiles[name] = Record{"base_url": provider.URL, "api_key": "mock-" + model, "model": model}
-	}
-	config, err := json.Marshal(Record{"active_profile": "compiler", "profiles": profiles})
+	config, err := json.Marshal(Record{"active_profile": activeProfile, "profiles": profiles})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(fixture.root, "babel.config.json"), config, 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "babel.config.json"), config, 0600); err != nil {
 		t.Fatal(err)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	command := exec.CommandContext(ctx, binary, "-serve", "127.0.0.1:0")
-	command.Dir = fixture.root
+	command.Dir = root
 	for _, setting := range os.Environ() {
 		key, _, _ := strings.Cut(setting, "=")
 		if key != "HOME" && key != "USERPROFILE" && !strings.HasPrefix(key, "BABEL_") {
 			command.Env = append(command.Env, setting)
 		}
 	}
-	command.Env = append(command.Env, "HOME="+fixture.root, "USERPROFILE="+fixture.root)
+	command.Env = append(command.Env, "HOME="+root, "USERPROFILE="+root)
 	stdout, err := command.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -124,8 +116,8 @@ func newServicePipelineFixture(t *testing.T) *servicePipelineFixture {
 		}
 	})
 	select {
-	case fixture.endpoint = <-started:
-		return fixture
+	case endpoint := <-started:
+		return endpoint
 	case <-waitDone:
 		stateMu.Lock()
 		defer stateMu.Unlock()
@@ -135,7 +127,21 @@ func newServicePipelineFixture(t *testing.T) *servicePipelineFixture {
 		defer stateMu.Unlock()
 		t.Fatalf("Babel did not report its listening address:\n%s", logs.String())
 	}
-	return nil
+	return ""
+}
+
+func newServicePipelineFixture(t *testing.T) *servicePipelineFixture {
+	t.Helper()
+	fixture := &servicePipelineFixture{root: t.TempDir(), calls: make(map[string]int)}
+	provider := httptest.NewServer(http.HandlerFunc(fixture.serveModel))
+	t.Cleanup(provider.Close)
+	profiles := Record{}
+	for _, name := range []string{"compiler", "reader", "checker"} {
+		model := name + "-fixture"
+		profiles[name] = Record{"base_url": provider.URL, "api_key": "mock-" + model, "model": model}
+	}
+	fixture.endpoint = startBabelServerProcess(t, fixture.root, profiles, "compiler")
+	return fixture
 }
 
 func (fixture *servicePipelineFixture) serveModel(w http.ResponseWriter, r *http.Request) {
@@ -296,4 +302,115 @@ func TestRealServiceBudgetKeepsCandidateUnvalidated(t *testing.T) {
 		t.Fatalf("budget exhaustion produced a validation receipt: %+v", summary)
 	}
 	fixture.assertCalls(t, map[string]int{"compiler-fixture": 1})
+}
+
+func compactMockCompilerText(src string) string {
+	repl := strings.NewReplacer(
+		"Before editing any public function signature, interface, or configuration file, you must carefully inspect all existing callers, related unit tests, and downstream caller contracts across every package.",
+		"- inspect callers, tests & contracts across packages before signature/config edits.",
+		"Always use `pnpm` when installing, auditing, or running JavaScript and TypeScript scripts, and explicitly forbid invoking `npm` or `yarn` anywhere in the workspace.",
+		"- use `pnpm` only; forbid `npm`/`yarn`.",
+		"Keep every modification strictly scoped to files directly required for the task (`max_files=8`) while keeping existing docstrings and explanatory comments intact.",
+		"- scope edits (`max_files=8`); keep docstrings/comments.",
+		"Under no circumstances may plaintext API keys, JWT bearer tokens, private keys, or database passwords be committed to version control, test fixtures, or terminal logs.",
+		"- never commit secrets/JWTs/keys/passwords.",
+		"Always reference external secrets using `env:VAR` (`key_storage=\"env:VAR\"`), and never execute destructive operations including `git push --force`, `git reset --hard`, or `DROP TABLE`.",
+		"- secrets=`key_storage=\"env:VAR\"`; forbid `git push --force`, `git reset --hard`, `DROP TABLE`.",
+		"Run the relevant test suite after completing edits with a hard per-run timeout limit of `timeout_sec=120` seconds and report only directly observed exact pass counts without extrapolating unexecuted checks or invented statuses.",
+		"- run tests (`timeout_sec=120`); report exact observed counts only, no extrapolation.",
+		"from the local repository workspace by relative path and optional line range without altering repository state",
+		"at relative path & line range (read-only)",
+		"using the sanctioned language toolchain and collect deterministic exit codes and console telemetry",
+		"and capture exit code/logs",
+		"before committing changes or opening automated checks",
+		"before commit/PR",
+	)
+	if strings.Contains(src, "一、故障定级与升级时限") && strings.Contains(src, "二、并发锁与下游限流契约") {
+		return "支付稳定性值班:\n├ 定级: 核心支付报错⇒P0(p0_ack_minutes=5, 同步 #inc-ops); 非核心降级⇒P1(p1_ack_minutes=15); >30m未恢复⇒升VP\n╰ 契约: 资金写必带 X-Idempotency-Key ∧ fencing_token; 重放不同金额⇒HTTP 409; 过期令牌⇒HTTP 412; 限流 rate_limit_rps=200 ∧ 重试<=3 ∧ 禁私关闭"
+	}
+	return repl.Replace(src)
+}
+
+func TestRealProxyReplayAgainstBabelBinary(t *testing.T) {
+	root := t.TempDir()
+	compilerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, maxResponseBytes))
+		body, _ := DecodeRecord(raw)
+		msgs := array(body["messages"])
+		answer := "ok"
+		if len(msgs) >= 2 {
+			sysMsg := textValue(object(msgs[0])["content"])
+			if strings.Contains(sysMsg, "语义对照审阅器") {
+				answer = `{"pass":true,"missing":[]}`
+			} else {
+				inRec, err := DecodeRecord([]byte(textValue(object(msgs[1])["content"])))
+				if err == nil {
+					answer = compactMockCompilerText(textValue(inRec["original"]))
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(Record{
+			"choices": []Record{{"finish_reason": "stop", "message": Record{"content": answer}}},
+			"usage":   Record{"prompt_tokens": 90, "completion_tokens": 30},
+		})
+	}))
+	defer compilerSrv.Close()
+
+	profiles := Record{
+		"replay": Record{
+			"base_url":                   compilerSrv.URL,
+			"api_key":                    "sk-replay-mock-compiler",
+			"model":                      "mock-flash",
+			"token_encoding":             "o200k_base",
+			"compiler_input_usd_per_1m":  0.25,
+			"compiler_output_usd_per_1m": 1.0,
+			"consumer_input_usd_per_1m":  3.0,
+			"cache_read_discount":        0.9,
+		},
+	}
+	endpoint := startBabelServerProcess(t, root, profiles, "replay")
+
+	outPath := filepath.Join(root, "proxy-replay.jsonl")
+	var stdout, stderr bytes.Buffer
+	code := RunCLI([]string{
+		"proxy-replay", "--live", "--mock-upstream",
+		"--endpoint", endpoint,
+		"--max-requests", "30",
+		"--consumer-input-price", "3.0",
+		"--cache-read-discount", "0.9",
+		"--output", outPath,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("proxy-replay against real binary failed code=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+
+	summary, err := DecodeRecord(bytes.TrimSpace(stdout.Bytes()))
+	if err != nil {
+		t.Fatalf("decode proxy-replay summary: %v\n%s", err, stdout.String())
+	}
+	t.Logf("proxy_replay_summary: %s", strings.TrimSpace(stdout.String()))
+
+	if errTurns, _ := integer(summary["error_turns"]); errTurns != 0 {
+		t.Fatalf("expected 0 error_turns, got %v", summary["error_turns"])
+	}
+	if totalTurns, _ := integer(summary["total_turns"]); totalTurns != 26 {
+		t.Fatalf("expected 26 executed turns, got %v", summary["total_turns"])
+	}
+	if violations, _ := integer(summary["cache_prefix_violations"]); violations != 0 {
+		t.Fatalf("real Babel proxy violated cache prefix %v time(s)!", summary["cache_prefix_violations"])
+	}
+	if checks, _ := integer(summary["cache_prefix_checks"]); checks <= 0 {
+		t.Fatalf("expected positive cache_prefix_checks, got %v", summary["cache_prefix_checks"])
+	}
+	if savedTok, _ := integer(summary["total_saved_tokens"]); savedTok <= 0 {
+		t.Fatalf("expected positive total_saved_tokens, got %v", summary["total_saved_tokens"])
+	}
+	delta := object(summary["proxy_healthz_delta"])
+	if delta == nil {
+		t.Fatalf("missing proxy_healthz_delta")
+	}
+	if compacted, _ := integer(delta["tool_result_compacted_total"]); compacted <= 0 {
+		t.Fatalf("expected positive tool_result_compacted_total in /healthz delta, got %v", delta["tool_result_compacted_total"])
+	}
 }

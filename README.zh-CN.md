@@ -186,14 +186,20 @@ go run ./cmd/babel-eval --live pipeline \
   --output eval/results/live.jsonl
 go run ./cmd/babel-eval report eval/results/live.jsonl -output eval/results/live.html
 
-# 评测下游大模型消费任务等价性（14 例并发评测 + 一键生成 CSP HTML Parity 报告）：
+# 评测下游大模型消费任务等价性（16 例并发评测 + 一键生成 CSP HTML Parity 报告）：
 go run ./cmd/babel-eval parity
 go run ./cmd/babel-eval parity --live \
   --endpoint http://127.0.0.1:8080 --profile default \
   --consumer-endpoint https://api.openai.com --consumer-model gpt-4o-mini \
-  --consumer-key-env OPENAI_API_KEY --concurrency 4 --limit 14 --max-requests 42 \
+  --consumer-key-env OPENAI_API_KEY --concurrency 4 --limit 16 --max-requests 48 \
   --output eval/results/parity.jsonl
 go run ./cmd/babel-eval report eval/results/parity.jsonl -output eval/results/parity.html
+
+# 多轮透明代理回放基准（26 轮 OpenAI + Anthropic 会话、cache_control 前缀零篡改校验与回本曲线）：
+go run ./cmd/babel-eval proxy-replay
+go run ./cmd/babel-eval proxy-replay --live --mock-upstream \
+  --endpoint http://127.0.0.1:8080 --max-requests 30 --consumer-input-price 3.0 \
+  --output eval/results/proxy-replay.jsonl
 ```
 
 更多参数与自建测试集规范见 [eval/README.md](eval/README.md)。
