@@ -221,7 +221,13 @@ func callLLMContextLimit(ctx context.Context, p Profile, sysPrompt, userPrompt s
 
 	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxModelResponseBytes+1))
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
 		return "", fmt.Errorf("读取模型响应失败: %w", err)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", ctxErr
 	}
 	if len(bodyBytes) > maxModelResponseBytes {
 		return "", fmt.Errorf("模型响应超过 %d 字节上限，未解析或采用", maxModelResponseBytes)
