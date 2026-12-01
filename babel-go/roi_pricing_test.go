@@ -66,9 +66,15 @@ func TestCostWeightedROICalculationAndConfigRoundTrip(t *testing.T) {
 	if freeROI["roi_multiple"] != nil {
 		t.Fatalf("expected nil roi_multiple when compiler cost is $0, got %v", freeROI["roi_multiple"])
 	}
-	// gross saved = 200 * 15 / 1e6 = 0.003; cache saved = 500 * 15 * 0.9 / 1e6 = 0.00675; net = 0.00975
-	if got := freeROI["net_saved_usd"].(float64); math.Abs(got-0.00975) > 1e-9 {
-		t.Fatalf("expected net_saved_usd=0.00975, got %v", got)
+	// gross saved = 200 * 15 / 1e6 = 0.003; cache saved = 500 * 15 * 0.9 / 1e6 = 0.00675 (tracked separately); combined = 0.00975
+	if got := freeROI["net_saved_usd"].(float64); math.Abs(got-0.003) > 1e-9 {
+		t.Fatalf("expected Babel-only net_saved_usd=0.003, got %v", got)
+	}
+	if got := freeROI["upstream_cache_saved_usd"].(float64); math.Abs(got-0.00675) > 1e-9 {
+		t.Fatalf("expected upstream_cache_saved_usd=0.00675, got %v", got)
+	}
+	if got := freeROI["combined_saved_usd"].(float64); math.Abs(got-0.00975) > 1e-9 {
+		t.Fatalf("expected combined_saved_usd=0.00975, got %v", got)
 	}
 
 	// Scenario 2: Cheap DeepSeek compiler ($0.20/1M in, $0.60/1M out) vs $10/1M consumer.
@@ -80,12 +86,22 @@ func TestCostWeightedROICalculationAndConfigRoundTrip(t *testing.T) {
 	}
 	paidROI := proxyROISummaryForProfile(paidProf)
 	// comp cost = (700*0.2 + 300*0.6)/1e6 = 0.00032
-	// gross = 200*10/1e6 = 0.002; cache = 500*10*0.5/1e6 = 0.0025; total gross = 0.0045; mult = 0.0045 / 0.00032 = 14.0625 -> 14.06
+	// gross = 200*10/1e6 = 0.002; Babel-only mult = 0.002 / 0.00032 = 6.25
 	if got := paidROI["compiler_cost_usd"].(float64); math.Abs(got-0.00032) > 1e-9 {
 		t.Fatalf("expected compiler_cost_usd=0.00032, got %v", got)
 	}
-	if mult, ok := paidROI["roi_multiple"].(float64); !ok || math.Abs(mult-14.06) > 0.01 {
-		t.Fatalf("expected roi_multiple ~14.06, got %v", paidROI["roi_multiple"])
+	if mult, ok := paidROI["roi_multiple"].(float64); !ok || math.Abs(mult-6.25) > 0.01 {
+		t.Fatalf("expected Babel-only roi_multiple ~6.25, got %v", paidROI["roi_multiple"])
+	}
+
+	// Zero-adoption guard (NS-06): provider prompt cache alone must NEVER mark Babel break-even.
+	proxyMetrics.adoptedSavedTokensTotal.Store(0)
+	proxyMetrics.compilerPromptTokensTotal.Store(0)
+	proxyMetrics.compilerCompletionTokensTotal.Store(0)
+	proxyMetrics.upstreamCachedTokensTotal.Store(5000)
+	zeroAdoptROI := proxyROISummaryForProfile(freeCompProf)
+	if zeroAdoptROI["cost_break_even_reached"] != false || zeroAdoptROI["net_saved_usd"].(float64) != 0 {
+		t.Fatalf("expected zero-adoption session not to claim break-even from upstream caching: %+v", zeroAdoptROI)
 	}
 
 	// Scenario 3: Save pricing via /api/config + CLI -proxy-status displays USD ROI cleanly.

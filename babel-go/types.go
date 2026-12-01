@@ -75,12 +75,17 @@ type CompileReq struct {
 	ReasoningEffort  *string  `json:"reasoning_effort,omitempty"`
 	// SkipAuditIfNotShorter 仅供代理路径：候选不短于原文时无需再跑模型审计。
 	SkipAuditIfNotShorter bool `json:"-"`
+	// allowEnvKeyOverride 仅在本地 CLI 进程直接调用时允许临时参数使用 env:VAR 引用；
+	// HTTP API 请求始终禁用请求级 env: 覆盖，防止跨接口读取任意进程环境变量。
+	allowEnvKeyOverride bool
 	// proxyPath 标记请求来自 /v1/* 透明代理，用于启用校验缓存等代理专属优化。
 	proxyPath bool
-	// preparedDialect / preparedCacheKey 由代理热路径算好后透传，
-	// 避免 doCompileContext 重复组合词典与序列化指纹。
+	// preparedDialect / preparedCacheKey / preparedConfig / preparedProfile
+	// 由代理热路径算好后成对透传，避免重复 loadConfig/组合词典，并保证缓存键与凭据快照严格一致。
 	preparedDialect  *Dialect
 	preparedCacheKey string
+	preparedConfig   *Config
+	preparedProfile  *Profile
 }
 
 // ValidationResult describes this request's checks, never a cached assertion.

@@ -12,7 +12,10 @@ import (
 	"unicode/utf8"
 )
 
-const maxProxyLogTextBytes = 64 * 1024
+const (
+	maxProxyLogTextBytes = 64 * 1024
+	maxProxyLogRoleBytes = 128
+)
 
 func truncateProxyLogText(s string, maxBytes int) string {
 	if maxBytes <= 0 || len(s) <= maxBytes {
@@ -170,18 +173,22 @@ type proxyLogEventKind int
 const (
 	proxyLogEventAppend proxyLogEventKind = iota
 	proxyLogEventUsage
+	proxyLogEventOutcome
 	proxyLogEventClear
 	proxyLogEventBarrier
 )
 
 type proxyLogEvent struct {
-	kind          proxyLogEventKind
-	entry         ProxyLog
-	logIDs        []string
-	estOrigTotal  int
-	estCompTotal  int
-	upstreamUsage proxyUpstreamUsage
-	done          chan struct{}
+	kind            proxyLogEventKind
+	entry           ProxyLog
+	logIDs          []string
+	estOrigTotal    int
+	estCompTotal    int
+	upstreamUsage   proxyUpstreamUsage
+	outcomeDecision string
+	outcomeNote     string
+	reservedBytes   int64
+	done            chan struct{}
 }
 
 var (
@@ -190,19 +197,44 @@ var (
 	logRedactOnce  sync.Once
 )
 
+const maxAsyncLogQueueBytes = 16 * 1024 * 1024
+
+var (
+	logRedactQueueBytes atomic.Int64
+)
+
+func approxProxyLogEventBytes(entry ProxyLog) int64 {
+	return int64(len(entry.Original) + len(entry.Compiled) + len(entry.Reason) + len(entry.Role) + len(entry.Ratio))
+}
+
+func approxProxyLogIDsBytes(logIDs []string, note string) int64 {
+	total := int64(len(note))
+	for _, id := range logIDs {
+		total += int64(len(id)) + 16
+	}
+	return total
+}
+
 func startAsyncLogRedaction() {
 	logRedactOnce.Do(func() {
 		logRedactQueue = make(chan proxyLogEvent, 2048)
 		go func() {
 			for ev := range logRedactQueue {
+				if ev.reservedBytes > 0 {
+					logRedactQueueBytes.Add(-ev.reservedBytes)
+				}
 				switch ev.kind {
 				case proxyLogEventAppend:
 					insertProxyLog(redactProxyLog(ev.entry))
 				case proxyLogEventUsage:
 					applyUpstreamUsageSync(ev.logIDs, ev.estOrigTotal, ev.estCompTotal, ev.upstreamUsage)
+				case proxyLogEventOutcome:
+					markProxyLogsUpstreamOutcomeSync(ev.logIDs, ev.outcomeDecision, ev.outcomeNote)
 				case proxyLogEventClear:
 					logsMutex.Lock()
 					proxyLogs = nil
+					pendingLogOutcomes = map[string]pendingLogOutcome{}
+					pendingLogOutcomeOrder = nil
 					logsMutex.Unlock()
 					if ev.done != nil {
 						close(ev.done)
@@ -227,6 +259,8 @@ func clearProxyLogs() {
 	}
 	logsMutex.Lock()
 	proxyLogs = nil
+	pendingLogOutcomes = map[string]pendingLogOutcome{}
+	pendingLogOutcomeOrder = nil
 	logsMutex.Unlock()
 }
 
@@ -270,12 +304,45 @@ func redactProxyLog(entry ProxyLog) ProxyLog {
 	return entry
 }
 
+type pendingLogOutcome struct {
+	decision string
+	note     string
+}
+
+const maxPendingLogOutcomes = 4096
+
+var (
+	pendingLogOutcomes     = map[string]pendingLogOutcome{}
+	pendingLogOutcomeOrder []string
+)
+
+func applyOutcomeToProxyLog(entry *ProxyLog, decision, note string) {
+	if entry == nil || decision == "" {
+		return
+	}
+	if entry.Decision == "adopted" || entry.Decision == "local_fast" || entry.Decision == "dry_run_would_adopt" {
+		entry.Decision = decision
+		if note != "" {
+			if entry.Reason != "" {
+				entry.Reason = truncateProxyLogText(entry.Reason+"；"+note, maxProxyLogTextBytes)
+			} else {
+				entry.Reason = truncateProxyLogText(note, maxProxyLogTextBytes)
+			}
+		}
+	}
+}
+
 func insertProxyLog(entry ProxyLog) {
+	entry.Role = truncateProxyLogText(entry.Role, maxProxyLogRoleBytes)
 	entry.Original = truncateProxyLogText(entry.Original, maxProxyLogTextBytes)
 	entry.Compiled = truncateProxyLogText(entry.Compiled, maxProxyLogTextBytes)
 	entry.Reason = truncateProxyLogText(entry.Reason, maxProxyLogTextBytes)
 	logsMutex.Lock()
 	defer logsMutex.Unlock()
+	if pending, ok := pendingLogOutcomes[entry.ID]; ok {
+		delete(pendingLogOutcomes, entry.ID)
+		applyOutcomeToProxyLog(&entry, pending.decision, pending.note)
+	}
 	// 原地移位：单次追加不分配新切片，避免高并发下反复复制整段日志。
 	if len(proxyLogs) < maxLogs {
 		proxyLogs = append(proxyLogs, ProxyLog{})
@@ -285,12 +352,30 @@ func insertProxyLog(entry ProxyLog) {
 }
 
 func appendProxyLog(entry ProxyLog) {
+	entry.Role = truncateProxyLogText(entry.Role, maxProxyLogRoleBytes)
 	if logRedactAsync.Load() && logRedactQueue != nil {
+		evBytes := approxProxyLogEventBytes(entry)
+		if logRedactQueueBytes.Add(evBytes) > maxAsyncLogQueueBytes {
+			// In-flight byte budget exceeded: retain sanitized metadata without
+			// blocking the request thread on synchronous regex redaction or hoarding raw text.
+			logRedactQueueBytes.Add(-evBytes)
+			entry.Original = ""
+			entry.Compiled = ""
+			entry.Reason = truncateProxyLogText(entry.Reason, maxProxyLogTextBytes)
+			evBytes = approxProxyLogEventBytes(entry)
+			if logRedactQueueBytes.Add(evBytes) > maxAsyncLogQueueBytes {
+				logRedactQueueBytes.Add(-evBytes)
+				proxyMetrics.redactSyncFallbackTotal.Add(1)
+				insertProxyLog(redactProxyLog(entry))
+				return
+			}
+		}
 		select {
-		case logRedactQueue <- proxyLogEvent{kind: proxyLogEventAppend, entry: entry}:
+		case logRedactQueue <- proxyLogEvent{kind: proxyLogEventAppend, entry: entry, reservedBytes: evBytes}:
 			proxyMetrics.redactAsyncTotal.Add(1)
 			return
-		default: // 队列满时退回同步路径，绝不阻塞请求
+		default: // 队列满时释放字节配额并退回同步路径，绝不阻塞请求
+			logRedactQueueBytes.Add(-evBytes)
 			proxyMetrics.redactSyncFallbackTotal.Add(1)
 		}
 	}
@@ -317,19 +402,100 @@ func applyUpstreamUsageDetails(logIDs []string, estOrigTotal, estCompTotal int, 
 	}
 	if logRedactAsync.Load() && logRedactQueue != nil {
 		idsCopy := append([]string(nil), logIDs...)
-		select {
-		case logRedactQueue <- proxyLogEvent{
-			kind:          proxyLogEventUsage,
-			logIDs:        idsCopy,
-			estOrigTotal:  estOrigTotal,
-			estCompTotal:  estCompTotal,
-			upstreamUsage: usage,
-		}:
-			return
-		default: // 队列满时退回同步路径，绝不阻塞请求
+		evBytes := approxProxyLogIDsBytes(idsCopy, "")
+		if logRedactQueueBytes.Add(evBytes) <= maxAsyncLogQueueBytes {
+			select {
+			case logRedactQueue <- proxyLogEvent{
+				kind:          proxyLogEventUsage,
+				logIDs:        idsCopy,
+				estOrigTotal:  estOrigTotal,
+				estCompTotal:  estCompTotal,
+				upstreamUsage: usage,
+				reservedBytes: evBytes,
+			}:
+				return
+			default: // 队列满时释放配额并退回同步路径，绝不阻塞请求
+				logRedactQueueBytes.Add(-evBytes)
+			}
+		} else {
+			logRedactQueueBytes.Add(-evBytes)
 		}
 	}
 	applyUpstreamUsageSync(logIDs, estOrigTotal, estCompTotal, usage)
+}
+
+func markProxyLogsUpstreamOutcome(logIDs []string, decision, note string) {
+	if len(logIDs) == 0 || decision == "" {
+		return
+	}
+	if logRedactAsync.Load() && logRedactQueue != nil {
+		idsCopy := append([]string(nil), logIDs...)
+		evBytes := approxProxyLogIDsBytes(idsCopy, note)
+		if logRedactQueueBytes.Add(evBytes) <= maxAsyncLogQueueBytes {
+			select {
+			case logRedactQueue <- proxyLogEvent{
+				kind:            proxyLogEventOutcome,
+				logIDs:          idsCopy,
+				outcomeDecision: decision,
+				outcomeNote:     note,
+				reservedBytes:   evBytes,
+			}:
+				return
+			default:
+				logRedactQueueBytes.Add(-evBytes)
+			}
+		} else {
+			logRedactQueueBytes.Add(-evBytes)
+		}
+	}
+	markProxyLogsUpstreamOutcomeSync(logIDs, decision, note)
+}
+
+func markProxyLogsUpstreamOutcomeSync(logIDs []string, decision, note string) {
+	if len(logIDs) == 0 || decision == "" {
+		return
+	}
+	idSet := make(map[string]bool, len(logIDs))
+	for _, id := range logIDs {
+		idSet[id] = true
+	}
+	logsMutex.Lock()
+	defer logsMutex.Unlock()
+	matched := make(map[string]bool, len(logIDs))
+	for i := range proxyLogs {
+		id := proxyLogs[i].ID
+		if !idSet[id] {
+			continue
+		}
+		matched[id] = true
+		applyOutcomeToProxyLog(&proxyLogs[i], decision, note)
+	}
+	// If an async append for an ID is still in flight on logRedactQueue, stash the
+	// terminal outcome so insertProxyLog applies it atomically when the entry lands.
+	// Use FIFO eviction of the oldest unmatched ID so recent in-flight entries are never wiped.
+	for id := range idSet {
+		if matched[id] {
+			continue
+		}
+		if _, exists := pendingLogOutcomes[id]; !exists {
+			for len(pendingLogOutcomes) >= maxPendingLogOutcomes && len(pendingLogOutcomeOrder) > 0 {
+				oldest := pendingLogOutcomeOrder[0]
+				pendingLogOutcomeOrder = pendingLogOutcomeOrder[1:]
+				delete(pendingLogOutcomes, oldest)
+			}
+			pendingLogOutcomeOrder = append(pendingLogOutcomeOrder, id)
+		}
+		pendingLogOutcomes[id] = pendingLogOutcome{decision: decision, note: note}
+	}
+	if len(pendingLogOutcomeOrder) > maxPendingLogOutcomes*2 {
+		compacted := pendingLogOutcomeOrder[:0]
+		for _, id := range pendingLogOutcomeOrder {
+			if _, ok := pendingLogOutcomes[id]; ok {
+				compacted = append(compacted, id)
+			}
+		}
+		pendingLogOutcomeOrder = compacted
+	}
 }
 
 func applyUpstreamUsageSync(logIDs []string, estOrigTotal, estCompTotal int, usage proxyUpstreamUsage) {

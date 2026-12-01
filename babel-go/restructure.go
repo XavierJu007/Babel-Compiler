@@ -41,24 +41,15 @@ func generateBabelCandidate(ctx context.Context, p Profile, dialect Dialect, ori
 	return generateBabelCandidateWithHint(ctx, p, dialect, original, "")
 }
 
-func generateBabelCandidateWithHint(ctx context.Context, p Profile, dialect Dialect, original, chunkHint string) (string, error) {
-	data, _ := json.Marshal(babelCompilerInput{Original: original, DomainGuidance: dialect.Guidance, ChunkHint: chunkHint})
-	raw, err := callLLMContext(ctx, p, dialect.Prompt, string(data), 0.1)
-	if err != nil {
-		return compactDSL(raw), err
-	}
-	candidate := compactDSL(raw)
-	if strings.TrimSpace(candidate) == "" {
-		return "", fmt.Errorf("编译服务返回空候选")
-	}
+func enforceBabelStructureContract(ctx context.Context, p Profile, dialect Dialect, original, candidate, chunkHint string) (string, error) {
 	if len(babelStructureIssues(original, candidate)) == 0 {
 		return candidate, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return candidate, err
 	}
-	data, _ = json.Marshal(babelCompilerInput{Original: original, DomainGuidance: dialect.Guidance, Candidate: candidate, ChunkHint: chunkHint})
-	raw, err = callLLMContext(ctx, p, dialect.Prompt+"\n\n"+rewriteInstructionFor(original), string(data), 0.1)
+	data, _ := json.Marshal(babelCompilerInput{Original: original, DomainGuidance: dialect.Guidance, Candidate: candidate, ChunkHint: chunkHint})
+	raw, err := callLLMContext(ctx, p, dialect.Prompt+"\n\n"+rewriteInstructionFor(original), string(data), 0.1)
 	if err != nil {
 		if strings.TrimSpace(raw) != "" {
 			candidate = compactDSL(raw)
@@ -75,4 +66,17 @@ func generateBabelCandidateWithHint(ctx context.Context, p Profile, dialect Dial
 			"表达结构未达标："+strings.Join(issues, "；")+"；已尝试重组 1 次，未作为巴别语接受。")}
 	}
 	return candidate, nil
+}
+
+func generateBabelCandidateWithHint(ctx context.Context, p Profile, dialect Dialect, original, chunkHint string) (string, error) {
+	data, _ := json.Marshal(babelCompilerInput{Original: original, DomainGuidance: dialect.Guidance, ChunkHint: chunkHint})
+	raw, err := callLLMContext(ctx, p, dialect.Prompt, string(data), 0.1)
+	if err != nil {
+		return compactDSL(raw), err
+	}
+	candidate := compactDSL(raw)
+	if strings.TrimSpace(candidate) == "" {
+		return "", fmt.Errorf("编译服务返回空候选")
+	}
+	return enforceBabelStructureContract(ctx, p, dialect, original, candidate, chunkHint)
 }

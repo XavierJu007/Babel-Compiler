@@ -75,7 +75,11 @@ func cacheFilePath() string {
 }
 
 func initDiskCache() {
-	data, err := os.ReadFile(cacheFilePath())
+	readLimit := int64(maxCacheBytesLimit()) * 2
+	if readLimit < 64*1024*1024 {
+		readLimit = 64 * 1024 * 1024
+	}
+	data, err := readBoundedRegularFile(cacheFilePath(), readLimit)
 	if err != nil {
 		return
 	}

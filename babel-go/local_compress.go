@@ -42,7 +42,6 @@ var localBoilerplateRules = []localBoilerplateRule{
 	{prefix: "Kindly note that ", replacement: "", lineStart: true, caseFold: true},
 	{prefix: "Keep in mind that ", replacement: "", lineStart: true, caseFold: true},
 	{prefix: "As a reminder, ", replacement: "", lineStart: true, caseFold: true},
-	{prefix: "For your reference, ", replacement: "", lineStart: true, caseFold: true},
 	{prefix: "In order to ", replacement: "To ", lineStart: true, caseFold: false},
 	{prefix: "需要注意的是，", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "需要注意的是,", replacement: "", lineStart: true, caseFold: false},
@@ -67,6 +66,99 @@ var localBoilerplateRules = []localBoilerplateRule{
 	{prefix: " with respect to ", replacement: " regarding ", lineStart: false, caseFold: false},
 }
 
+func isMarkdownATXHeading(trimmed string) bool {
+	if !strings.HasPrefix(trimmed, "#") {
+		return false
+	}
+	hashes := 0
+	for hashes < len(trimmed) && trimmed[hashes] == '#' {
+		hashes++
+	}
+	return hashes >= 1 && hashes <= 6 && (hashes == len(trimmed) || trimmed[hashes] == ' ' || trimmed[hashes] == '\t')
+}
+
+func firstNonBlankLine(s string) string {
+	pos := 0
+	for pos <= len(s) {
+		rel := strings.IndexByte(s[pos:], '\n')
+		end := len(s)
+		if rel >= 0 {
+			end = pos + rel
+		}
+		line := strings.TrimSuffix(s[pos:end], "\r")
+		if strings.TrimSpace(line) != "" {
+			return line
+		}
+		if rel < 0 {
+			break
+		}
+		pos = end + 1
+	}
+	return ""
+}
+
+func markIndentedCodeBlocks(text string, mask []bool) {
+	if len(mask) != len(text) {
+		return
+	}
+	fmEnd := frontmatterEndOffset(text)
+	pos := 0
+	prevAllowsIndented := true
+	prevWasList := false
+	inIndented := false
+	for pos <= len(text) {
+		relNL := strings.IndexByte(text[pos:], '\n')
+		end := len(text)
+		if relNL >= 0 {
+			end = pos + relNL
+		}
+		raw := text[pos:end]
+		line := strings.TrimSuffix(raw, "\r")
+		if pos < fmEnd {
+			prevAllowsIndented = strings.TrimSpace(line) == ""
+			if relNL < 0 {
+				break
+			}
+			pos = end + 1
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		// Do not reclassify lines already inside fenced code blocks or HTML comments.
+		leadingMasked := len(line) > 0 && pos < len(mask) && mask[pos]
+		if leadingMasked {
+			inIndented = false
+			prevAllowsIndented = true
+			prevWasList = false
+		} else if trimmed == "" {
+			prevAllowsIndented = true
+		} else {
+			if inIndented {
+				if !hasMarkdownIndentedCodePrefix(line) {
+					inIndented = false
+				}
+			} else if prevAllowsIndented && !prevWasList && hasMarkdownIndentedCodePrefix(line) {
+				inIndented = true
+			}
+			if inIndented {
+				for i := pos; i < end && i < len(mask); i++ {
+					mask[i] = true
+				}
+				prevAllowsIndented = false
+			} else {
+				isHR := localHRRuleRE.MatchString(trimmed)
+				prevWasList = !isHR && localListPrefixRE.MatchString(strings.TrimLeft(line, " \t"))
+				// Per CommonMark §4.4, indented code blocks cannot interrupt a paragraph,
+				// but can immediately follow blank lines, ATX headings, or thematic breaks.
+				prevAllowsIndented = isMarkdownATXHeading(trimmed) || isHR
+			}
+		}
+		if relNL < 0 {
+			break
+		}
+		pos = end + 1
+	}
+}
+
 func buildLocalProtectionMask(text string) []bool {
 	mask := outlineLiteralMask(text)
 	for _, span := range localURLRE.FindAllStringIndex(text, -1) {
@@ -74,6 +166,30 @@ func buildLocalProtectionMask(text string) []bool {
 			mask[i] = true
 		}
 	}
+	// Protect HTML comments (including multi-line blocks and unclosed comments)
+	// so directive comments in prompts are never mutated by spacing/boilerplate rules.
+	for pos := 0; pos < len(text); {
+		rel := strings.Index(text[pos:], "<!--")
+		if rel < 0 {
+			break
+		}
+		open := pos + rel
+		if open < len(mask) && mask[open] {
+			pos = open + 4
+			continue
+		}
+		end := len(text)
+		if closeRel := strings.Index(text[open+4:], "-->"); closeRel >= 0 {
+			end = open + 4 + closeRel + 3
+		}
+		for i := open; i < end && i < len(mask); i++ {
+			mask[i] = true
+		}
+		pos = end
+	}
+	// Protect CommonMark 4-space / tab indented code blocks uniformly before
+	// inline JSON, XML wrapper, wide-column, or per-line prose compaction.
+	markIndentedCodeBlocks(text, mask)
 	return mask
 }
 
@@ -108,6 +224,11 @@ func compactMarkdownTableLine(line string, lineMask []bool) string {
 	}
 	body = body[:trailEnd]
 	bodyMask = bodyMask[:trailEnd]
+	// Both outer table pipes must be unmasked; never drop protected content (such as
+	// an HTML comment or quoted literal) that precedes the first unmasked pipe.
+	if len(body) < 2 || body[0] != '|' || bodyMask[0] || body[len(body)-1] != '|' || bodyMask[len(body)-1] {
+		return line
+	}
 
 	type cellSlice struct {
 		text     string
@@ -134,7 +255,7 @@ func compactMarkdownTableLine(line string, lineMask []bool) string {
 			cellStart = i + 1
 		}
 	}
-	if len(cells) < 2 {
+	if len(cells) < 2 || cells[0].text != "" || !cells[0].unmasked {
 		return line
 	}
 	// Trailing text after the closing pipe should be empty because trimmed ended with '|'.
@@ -278,21 +399,30 @@ func stripUnmaskedBoilerplate(line string, lineMask []bool) string {
 	cur := line
 	curMask := lineMask
 	for pass := 0; pass < 8; pass++ {
-		if pass > 0 {
-			curMask = buildLocalProtectionMask(cur)
-		}
-		next, changed := stripUnmaskedBoilerplatePass(cur, curMask)
+		next, nextMask, changed := stripUnmaskedBoilerplatePass(cur, curMask)
 		if !changed {
 			return cur
 		}
 		cur = next
+		curMask = nextMask
 	}
 	return cur
 }
 
-func stripUnmaskedBoilerplatePass(line string, lineMask []bool) (string, bool) {
+func spliceLineWithMask(line string, lineMask []bool, start, end int, replacement string) (string, []bool) {
+	updated := line[:start] + replacement + line[end:]
+	updatedMask := make([]bool, 0, len(updated))
+	updatedMask = append(updatedMask, lineMask[:start]...)
+	for i := 0; i < len(replacement); i++ {
+		updatedMask = append(updatedMask, false)
+	}
+	updatedMask = append(updatedMask, lineMask[end:]...)
+	return updated, updatedMask
+}
+
+func stripUnmaskedBoilerplatePass(line string, lineMask []bool) (string, []bool, bool) {
 	if len(lineMask) != len(line) {
-		return line, false
+		return line, lineMask, false
 	}
 	lead := 0
 	for lead < len(line) && (line[lead] == ' ' || line[lead] == '\t') {
@@ -328,7 +458,8 @@ func stripUnmaskedBoilerplatePass(line string, lineMask []bool) (string, bool) {
 		}
 		// Avoid altering capitalization awkwardly when dropping an uppercase English lead-in
 		// would leave a lowercase letter unless a replacement capitalizes it.
-		return line[:candStart] + rule.replacement + rest, true
+		updated, updatedMask := spliceLineWithMask(line, lineMask, candStart, candEnd, rule.replacement)
+		return updated, updatedMask, true
 	}
 
 	// Safe mid-sentence literal replacement (" in order to " -> " to ") only when unmasked.
@@ -341,9 +472,8 @@ func stripUnmaskedBoilerplatePass(line string, lineMask []bool) (string, bool) {
 			absStart := prefixEnd + idx
 			absEnd := absStart + len(rule.prefix)
 			if absEnd < len(line) && isUnmaskedRange(lineMask, absStart, absEnd) {
-				updated := line[:absStart] + rule.replacement + line[absEnd:]
-				// Mask lengths shift after rewrite; one safe match per pass avoids mask drift.
-				return updated, true
+				updated, updatedMask := spliceLineWithMask(line, lineMask, absStart, absEnd, rule.replacement)
+				return updated, updatedMask, true
 			}
 			nextOffset := absEnd
 			if nextOffset >= len(line) {
@@ -356,12 +486,17 @@ func stripUnmaskedBoilerplatePass(line string, lineMask []bool) (string, bool) {
 			idx = (nextOffset - prefixEnd) + rel
 		}
 	}
-	return line, false
+	return line, lineMask, false
 }
 
 func collapseUnmaskedInlineSpaces(line string, lineMask []bool) string {
+	collapsed, _ := collapseUnmaskedInlineSpacesWithMask(line, lineMask)
+	return collapsed
+}
+
+func collapseUnmaskedInlineSpacesWithMask(line string, lineMask []bool) (string, []bool) {
 	if len(lineMask) != len(line) {
-		return line
+		return line, lineMask
 	}
 	lead := 0
 	for lead < len(line) && (line[lead] == ' ' || line[lead] == '\t') {
@@ -369,7 +504,9 @@ func collapseUnmaskedInlineSpaces(line string, lineMask []bool) string {
 	}
 	var b strings.Builder
 	b.Grow(len(line))
+	outMask := make([]bool, 0, len(line))
 	b.WriteString(line[:lead])
+	outMask = append(outMask, lineMask[:lead]...)
 	var prevRune rune
 	pendingSpace := false
 	pendingHasASCII := false
@@ -388,28 +525,35 @@ func collapseUnmaskedInlineSpaces(line string, lineMask []bool) string {
 			suppressForCJK := (prevRune != 0 && isCJKPunct(prevRune)) || (unmasked && isCJKPunct(r))
 			if prevRune != 0 && !suppressForCJK && (pendingHasASCII || (isASCIIAlphaNum(prevRune) && isASCIIAlphaNum(r))) {
 				b.WriteByte(' ')
+				outMask = append(outMask, false)
 			}
 			pendingSpace = false
 			pendingHasASCII = false
 		}
 		b.WriteString(line[i : i+w])
+		outMask = append(outMask, lineMask[i:i+w]...)
 		prevRune = r
 		i += w
 	}
-	return b.String()
+	return b.String(), outMask
 }
 
 // compactInlineJSONSpans minifies valid JSON objects/arrays embedded inline or on their own lines
 // outside YAML frontmatter, quotes, and Markdown code fences, preserving exact key order and numbers.
 func compactInlineJSONSpans(text string) string {
+	out, _, _ := compactInlineJSONSpansWithMask(text)
+	return out
+}
+
+func compactInlineJSONSpansWithMask(text string) (string, []bool, bool) {
 	if !strings.Contains(text, "{") && !strings.Contains(text, "[") {
-		return text
+		return text, nil, false
 	}
 	codeMask, fmEnd := findCodeAndFrontmatterMasks(text)
 	skipMask := buildLocalProtectionMask(text)
 	spans := findValidJSONSpansOutsideFences(text, skipMask, codeMask, fmEnd)
 	if len(spans) == 0 {
-		return text
+		return text, skipMask, false
 	}
 	var out strings.Builder
 	out.Grow(len(text))
@@ -426,10 +570,10 @@ func compactInlineJSONSpans(text string) string {
 		}
 	}
 	if !changed {
-		return text
+		return text, skipMask, false
 	}
 	out.WriteString(text[last:])
-	return out.String()
+	return out.String(), nil, true
 }
 
 // localCompressDeterministic 在毫秒内执行零 LLM、严格保真（避开代码围栏/引文/URL/字面量/数字/否定）
@@ -446,9 +590,10 @@ func localCompressDeterministic(original, encoding string, requiredKeywords []st
 		return original, origTok, origTok, false
 	}
 
-	// 1) Pure JSON fast-path: minify whitespace cleanly when valid.
+	// 1) Pure JSON fast-path: minify whitespace cleanly when valid, unless the
+	// document begins with a CommonMark 4-space/tab indented code block.
 	first, last := trimmed[0], trimmed[len(trimmed)-1]
-	if ((first == '{' && last == '}') || (first == '[' && last == ']')) && json.Valid([]byte(trimmed)) {
+	if !hasMarkdownIndentedCodePrefix(firstNonBlankLine(original)) && ((first == '{' && last == '}') || (first == '[' && last == ']')) && json.Valid([]byte(trimmed)) {
 		var buf bytes.Buffer
 		if json.Compact(&buf, []byte(trimmed)) == nil {
 			cand := buf.String()
@@ -462,9 +607,12 @@ func localCompressDeterministic(original, encoding string, requiredKeywords []st
 	}
 
 	// 2) Prose / Markdown lossless pass with full literal mask protection.
-	work := stripUnmaskedHTMLComments(original)
-	work = compactInlineJSONSpans(work)
-	mask := buildLocalProtectionMask(work)
+	// Never strip HTML comments (`<!-- ... -->`) in local_fast because LLM prompts
+	// routinely embed operational constraints/directives inside comment tags.
+	work, mask, _ := compactInlineJSONSpansWithMask(original)
+	if mask == nil {
+		mask = buildLocalProtectionMask(work)
+	}
 	type rawLine struct {
 		start int
 		end   int
@@ -498,30 +646,33 @@ func localCompressDeterministic(original, encoding string, requiredKeywords []st
 	outLines := make([]string, 0, len(lines))
 	blankRun := 0
 	inFrontmatter := false
+	inIndentedCode := false
 	prevRawBlank := true
+	prevNonBlankWasList := false
 	for idx, ln := range lines {
 		lineText := ln.text
 		lineMask := ln.mask
-
-		// Strip trailing horizontal whitespace while unmasked.
-		tEnd := len(lineText)
-		for tEnd > 0 && (lineText[tEnd-1] == ' ' || lineText[tEnd-1] == '\t') && !lineMask[tEnd-1] {
-			tEnd--
-		}
-		lineText = lineText[:tEnd]
-		lineMask = lineMask[:tEnd]
-
 		allUnmasked := isUnmaskedRange(lineMask, 0, len(lineMask))
-		trimmedLine := strings.TrimSpace(lineText)
+		trimmedRaw := strings.TrimSpace(lineText)
 
 		// Preserve YAML frontmatter delimiters and contents intact.
-		if idx == 0 && allUnmasked && trimmedLine == "---" {
+		if idx == 0 && allUnmasked && trimmedRaw == "---" {
+			tEnd := len(lineText)
+			for tEnd > 0 && (lineText[tEnd-1] == ' ' || lineText[tEnd-1] == '\t') && !lineMask[tEnd-1] {
+				tEnd--
+			}
 			inFrontmatter = true
 			prevRawBlank = false
-			outLines = append(outLines, lineText)
+			outLines = append(outLines, lineText[:tEnd])
 			continue
 		}
 		if inFrontmatter {
+			tEnd := len(lineText)
+			for tEnd > 0 && (lineText[tEnd-1] == ' ' || lineText[tEnd-1] == '\t') && !lineMask[tEnd-1] {
+				tEnd--
+			}
+			lineText = lineText[:tEnd]
+			trimmedLine := strings.TrimSpace(lineText)
 			if allUnmasked && (trimmedLine == "---" || trimmedLine == "...") {
 				inFrontmatter = false
 			}
@@ -530,12 +681,58 @@ func localCompressDeterministic(original, encoding string, requiredKeywords []st
 			continue
 		}
 
+		// Standalone XML wrapper tags take precedence over 4-space indented code blocks.
+		if allUnmasked && localXMLWrapperTagRE.MatchString(trimmedRaw) {
+			inIndentedCode = false
+			prevRawBlank = false
+			prevNonBlankWasList = false
+			blankRun = 0
+			if strings.HasPrefix(trimmedRaw, "</") && len(outLines) > 0 && outLines[len(outLines)-1] == "" {
+				outLines = outLines[:len(outLines)-1]
+			}
+			outLines = append(outLines, trimmedRaw)
+			continue
+		}
+
+		// Preserve CommonMark 4-space / tab indented code blocks verbatim.
+		if trimmedRaw != "" {
+			if inIndentedCode {
+				if !hasMarkdownIndentedCodePrefix(lineText) {
+					inIndentedCode = false
+				}
+			} else if prevRawBlank && !prevNonBlankWasList && allUnmasked && hasMarkdownIndentedCodePrefix(lineText) {
+				inIndentedCode = true
+			}
+			if inIndentedCode {
+				prevRawBlank = false
+				blankRun = 0
+				outLines = append(outLines, lineText)
+				continue
+			}
+		}
+
+		// Strip trailing horizontal whitespace while unmasked, preserving
+		// CommonMark 2-space hard line breaks before a non-blank continuation line.
+		rawLen := len(lineText)
+		tEnd := rawLen
+		for tEnd > 0 && (lineText[tEnd-1] == ' ' || lineText[tEnd-1] == '\t') && !lineMask[tEnd-1] {
+			tEnd--
+		}
+		hardBreak := tEnd > 0 && rawLen-tEnd >= 2 && strings.HasSuffix(lineText, "  ") &&
+			idx+1 < len(lines) && strings.TrimSpace(lines[idx+1].text) != ""
+		lineText = lineText[:tEnd]
+		lineMask = lineMask[:tEnd]
+
+		allUnmasked = isUnmaskedRange(lineMask, 0, len(lineMask))
+		trimmedLine := strings.TrimSpace(lineText)
+
 		// Drop standalone decorative horizontal rules when preceded by a blank line
 		// (preserving Setext H1/H2 underlines like "Heading\n---").
 		if prevRawBlank && allUnmasked && trimmedLine != "" && localHRRuleRE.MatchString(trimmedLine) {
 			prevRawBlank = true
 			continue
 		}
+		wasPrevRawBlank := prevRawBlank
 		prevRawBlank = trimmedLine == ""
 
 		// Collapse excess unmasked blank lines (keep at most 1 blank line between blocks,
@@ -556,32 +753,24 @@ func localCompressDeterministic(original, encoding string, requiredKeywords []st
 			continue
 		}
 		blankRun = 0
+		prevNonBlankWasList = localListPrefixRE.MatchString(strings.TrimLeft(lineText, " \t"))
 
 		// Table formatting vs ordinary inline spacing & boilerplate cleanup.
-		if allUnmasked && localXMLWrapperTagRE.MatchString(trimmedLine) {
-			if strings.HasPrefix(trimmedLine, "</") && len(outLines) > 0 && outLines[len(outLines)-1] == "" {
-				outLines = outLines[:len(outLines)-1]
-			}
-			outLines = append(outLines, trimmedLine)
-			continue
-		}
 		if strings.HasPrefix(trimmedLine, "|") && strings.HasSuffix(trimmedLine, "|") && strings.Count(trimmedLine, "|") >= 2 {
 			lineText = compactMarkdownTableLine(lineText, lineMask)
 		} else {
-			lineText, lineMask = compactOverIndentedListLine(lineText, lineMask)
+			if !wasPrevRawBlank {
+				lineText, lineMask = compactOverIndentedListLine(lineText, lineMask)
+			}
 			formatted := compactUnmaskedATXHeading(lineText, lineMask)
 			if len(formatted) != len(lineText) {
 				lineMask = lineMask[:len(formatted)]
 			}
-			collapsed := collapseUnmaskedInlineSpaces(formatted, lineMask)
-			if len(collapsed) == len(formatted) {
-				// Mask offsets remain valid when no bytes were removed.
-				lineText = stripUnmaskedBoilerplate(collapsed, lineMask)
-			} else {
-				// Recompute slice-local mask after collapsing spaces so boilerplate check stays aligned.
-				subMask := buildLocalProtectionMask(collapsed)
-				lineText = stripUnmaskedBoilerplate(collapsed, subMask)
-			}
+			collapsed, collapsedMask := collapseUnmaskedInlineSpacesWithMask(formatted, lineMask)
+			lineText = stripUnmaskedBoilerplate(collapsed, collapsedMask)
+		}
+		if hardBreak {
+			lineText += "  "
 		}
 		outLines = append(outLines, lineText)
 	}
@@ -602,6 +791,24 @@ func localCompressDeterministic(original, encoding string, requiredKeywords []st
 		return original, origTok, origTok, false
 	}
 	return candidate, origTok, afterCount.Tokens, true
+}
+
+func hasMarkdownIndentedCodePrefix(line string) bool {
+	cols := 0
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case ' ':
+			cols++
+		case '\t':
+			cols += 4 - (cols % 4)
+		default:
+			return false
+		}
+		if cols >= 4 {
+			return true
+		}
+	}
+	return false
 }
 
 func compactOverIndentedListLine(line string, lineMask []bool) (string, []bool) {
@@ -678,11 +885,14 @@ func jsonDocScanBudget(textLen int) int {
 }
 
 // compactEmbeddedJSONBlocks minifies multi-line balanced JSON objects/arrays
-// standing on their own lines outside Markdown code fences.
+// standing on their own lines outside YAML frontmatter, Markdown fences, HTML comments,
+// and CommonMark 4-space/tab indented code blocks.
 func compactEmbeddedJSONBlocks(text string) string {
 	if !strings.Contains(text, "\n") || (!strings.Contains(text, "{") && !strings.Contains(text, "[")) {
 		return text
 	}
+	var mask []bool
+	fmEnd := -1
 	var out strings.Builder
 	out.Grow(len(text))
 	budget := jsonDocScanBudget(len(text))
@@ -718,32 +928,39 @@ func compactEmbeddedJSONBlocks(text string) string {
 				ws++
 			}
 			if ws < len(lineSlice) && (lineSlice[ws] == '{' || lineSlice[ws] == '[') {
-				jsonStart := i + ws
-				jsonEnd, steps, ok := scanBalancedJSONEndBudget(text, jsonStart, budget)
-				budget -= steps
-				if ok {
-					after := jsonEnd
-					for after < len(text) && (text[after] == ' ' || text[after] == '\t') {
-						after++
-					}
-					atLineEnd := after == len(text) || text[after] == '\n' || (text[after] == '\r' && after+1 < len(text) && text[after+1] == '\n')
-					candidate := text[jsonStart:jsonEnd]
-					if atLineEnd && strings.Contains(candidate, "\n") {
-						var compact bytes.Buffer
-						if err := json.Compact(&compact, []byte(candidate)); err == nil && compact.Len() < len(candidate) {
-							out.WriteString(lineSlice[:ws])
-							out.Write(compact.Bytes())
-							if after < len(text) {
-								if text[after] == '\r' && after+1 < len(text) && text[after+1] == '\n' {
-									out.WriteString("\r\n")
-									after += 2
-								} else if text[after] == '\n' {
-									out.WriteByte('\n')
-									after++
+				// Lazily build the protection mask only when a line actually starts a candidate JSON block.
+				if mask == nil {
+					mask = buildLocalProtectionMask(text)
+					fmEnd = frontmatterEndOffset(text)
+				}
+				if i >= fmEnd && !mask[i] && !mask[i+ws] {
+					jsonStart := i + ws
+					jsonEnd, steps, ok := scanBalancedJSONEndBudget(text, jsonStart, budget)
+					budget -= steps
+					if ok {
+						after := jsonEnd
+						for after < len(text) && (text[after] == ' ' || text[after] == '\t') {
+							after++
+						}
+						atLineEnd := after == len(text) || text[after] == '\n' || (text[after] == '\r' && after+1 < len(text) && text[after+1] == '\n')
+						candidate := text[jsonStart:jsonEnd]
+						if atLineEnd && strings.Contains(candidate, "\n") {
+							var compact bytes.Buffer
+							if err := json.Compact(&compact, []byte(candidate)); err == nil && compact.Len() < len(candidate) {
+								out.WriteString(lineSlice[:ws])
+								out.Write(compact.Bytes())
+								if after < len(text) {
+									if text[after] == '\r' && after+1 < len(text) && text[after+1] == '\n' {
+										out.WriteString("\r\n")
+										after += 2
+									} else if text[after] == '\n' {
+										out.WriteByte('\n')
+										after++
+									}
 								}
+								i = after
+								continue
 							}
-							i = after
-							continue
 						}
 					}
 				}
@@ -765,15 +982,26 @@ func scanBalancedJSONEnd(text string, start int) (int, bool) {
 }
 
 func scanBalancedJSONEndBudget(text string, start, maxSteps int) (int, int, bool) {
-	if start >= len(text) || maxSteps <= 0 || (text[start] != '{' && text[start] != '[') {
-		return 0, 0, false
+	end, steps, ok, _ := scanBalancedJSONEndBudgetStatus(text, start, maxSteps)
+	return end, steps, ok
+}
+
+func scanBalancedJSONEndBudgetStatus(text string, start, maxSteps int) (int, int, bool, bool) {
+	if start >= len(text) || (text[start] != '{' && text[start] != '[') {
+		return 0, 0, false, false
+	}
+	if maxSteps <= 0 {
+		return 0, 0, false, true
 	}
 	limit := len(text)
+	truncatedByCap := false
 	if start+maxInlineJSONSpanBytes < limit {
 		limit = start + maxInlineJSONSpanBytes
+		truncatedByCap = true
 	}
 	if start+maxSteps < limit {
 		limit = start + maxSteps
+		truncatedByCap = true
 	}
 	stack := make([]byte, 0, 16)
 	inString := false
@@ -797,25 +1025,25 @@ func scanBalancedJSONEndBudget(text string, start, maxSteps int) (int, int, bool
 			inString = true
 		case '{':
 			if len(stack) >= maxJSONScanDepth {
-				return 0, steps, false
+				return 0, steps, false, true
 			}
 			stack = append(stack, '}')
 		case '[':
 			if len(stack) >= maxJSONScanDepth {
-				return 0, steps, false
+				return 0, steps, false, true
 			}
 			stack = append(stack, ']')
 		case '}', ']':
 			if len(stack) == 0 || stack[len(stack)-1] != b {
-				return 0, steps, false
+				return 0, steps, false, false
 			}
 			stack = stack[:len(stack)-1]
 			if len(stack) == 0 {
-				return i + 1, steps, true
+				return i + 1, steps, true, false
 			}
 		}
 	}
-	return 0, steps, false
+	return 0, steps, false, truncatedByCap
 }
 
 func stripANSIBaselineForToolResult(original string) string {
@@ -1111,6 +1339,7 @@ func compactWideAlignedColumns(text string) string {
 		return text
 	}
 	codeMask, fmEnd := findCodeAndFrontmatterMasks(text)
+	markIndentedCodeBlocks(text, codeMask)
 	rawLines := strings.Split(text, "\n")
 	out := make([]string, len(rawLines))
 	offset, changed := 0, false
@@ -1165,33 +1394,43 @@ func hasConsecutiveRepeatedLines(text string) bool {
 			raw = text[start : start+relEnd]
 			start += relEnd + 1
 		}
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
+		trimmedCR := strings.TrimSuffix(raw, "\r")
+		if strings.TrimSpace(trimmedCR) == "" {
 			prev = ""
 			run = 0
 			continue
 		}
-		if trimmed == prev {
+		if trimmedCR == prev {
 			run++
 			if run >= 3 {
 				return true
 			}
 		} else {
-			prev = trimmed
+			prev = trimmedCR
 			run = 1
 		}
 	}
 	return false
 }
 
-// collapseRepeatedToolLines folds >= 3 consecutive identical non-empty lines
-// outside YAML frontmatter and Markdown code fences into the first line plus
-// an explicit exact repeat-count marker.
+// Require an explicit diagnostic/log severity tag (optionally preceded by a
+// whitespace-separated timestamp) so structured CSV/TSV rows beginning with
+// bare timestamps like "12:00:00,alpha,ok" are never misclassified as logs.
+var foldableRepeatedLogLineRE = regexp.MustCompile(`(?i)^(?:(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?|\d{2}:\d{2}:\d{2}(?:[.,]\d+)?)[ \t]+)?(?:\[(?:INFO|WARN|WARNING|ERROR|ERR|DEBUG|TRACE|NOTICE|FATAL|DEPRECATION|RETRY|SKIP|PASS|FAIL|OK)\b|(?:DEPRECATION\s+WARNING|WARNING|WARN|ERROR|INFO|DEBUG|TRACE|NOTICE|FATAL|RETRYING|RETRY|SKIPPED|PASSED|FAILED)(?:[ \t]*[:!\-]|[ \t]+\S))`)
+
+func isFoldableRepeatedLogLine(trimmed string) bool {
+	return foldableRepeatedLogLineRE.MatchString(trimmed)
+}
+
+// collapseRepeatedToolLines folds >= 3 consecutive identical non-empty diagnostic/log
+// lines (exact original text and indentation, outside YAML frontmatter, protected masks,
+// and 4-space indented code blocks) into the first line plus an explicit repeat marker.
 func collapseRepeatedToolLines(text string) string {
 	if !hasConsecutiveRepeatedLines(text) {
 		return text
 	}
-	codeMask, fmEnd := findCodeAndFrontmatterMasks(text)
+	mask := buildLocalProtectionMask(text)
+	fmEnd := frontmatterEndOffset(text)
 	rawLines := strings.Split(text, "\n")
 	if len(rawLines) < 3 {
 		return text
@@ -1204,30 +1443,33 @@ func collapseRepeatedToolLines(text string) string {
 	}
 	lineEligible := func(idx int) (string, string, string, bool) {
 		off := offsets[idx]
-		if off < fmEnd || (off < len(codeMask) && codeMask[off]) {
-			return "", "", "", false
-		}
 		raw := rawLines[idx]
 		trimmedCR := strings.TrimSuffix(raw, "\r")
+		if off < fmEnd || !isUnmaskedRange(mask, off, off+len(trimmedCR)) {
+			return "", "", "", false
+		}
+		if hasMarkdownIndentedCodePrefix(trimmedCR) {
+			return "", "", "", false
+		}
 		cr := ""
 		if len(trimmedCR) != len(raw) {
 			cr = "\r"
 		}
 		trimmed := strings.TrimSpace(trimmedCR)
-		if trimmed == "" {
+		if trimmed == "" || !isFoldableRepeatedLogLine(trimmed) {
 			return "", "", "", false
 		}
 		lead := 0
 		for lead < len(trimmedCR) && (trimmedCR[lead] == ' ' || trimmedCR[lead] == '\t') {
 			lead++
 		}
-		return trimmed, trimmedCR[:lead], cr, true
+		return trimmedCR, trimmedCR[:lead], cr, true
 	}
 
 	out := make([]string, 0, len(rawLines))
 	changed := false
 	for i := 0; i < len(rawLines); {
-		trimmed, indent, cr, ok := lineEligible(i)
+		exactLine, indent, cr, ok := lineEligible(i)
 		if !ok {
 			out = append(out, rawLines[i])
 			i++
@@ -1235,8 +1477,8 @@ func collapseRepeatedToolLines(text string) string {
 		}
 		j := i + 1
 		for j < len(rawLines) {
-			nextTrimmed, _, _, nextOK := lineEligible(j)
-			if !nextOK || nextTrimmed != trimmed {
+			nextLine, _, _, nextOK := lineEligible(j)
+			if !nextOK || nextLine != exactLine {
 				break
 			}
 			j++
@@ -1269,8 +1511,9 @@ func localCompressToolResult(original, encoding string, requiredKeywords []strin
 	}
 	baseline := stripANSIBaselineForToolResult(original)
 	cleanedANSI := localANSIEscapeRE.ReplaceAllString(localANSIOSCRE.ReplaceAllString(original, ""), "")
-	withCR := compactEmbeddedJSONBlocks(resolveTerminalCRProgress(cleanedANSI))
-	enhanced := collapseRepeatedToolLines(compactWideAlignedColumns(compactDecorativeBannerLines(withCR)))
+	afterCR := resolveTerminalCRProgress(cleanedANSI)
+	withCR := compactEmbeddedJSONBlocks(afterCR)
+	enhanced := compactWideAlignedColumns(collapseRepeatedToolLines(compactDecorativeBannerLines(withCR)))
 	if enhanced != withCR {
 		if cand, compTok, ok := tryToolResultCandidate(baseline, original, enhanced, encoding, origCount.Tokens, requiredKeywords); ok {
 			return cand, origCount.Tokens, compTok, true
@@ -1279,10 +1522,12 @@ func localCompressToolResult(original, encoding string, requiredKeywords []strin
 	if cand, compTok, ok := tryToolResultCandidate(baseline, original, withCR, encoding, origCount.Tokens, requiredKeywords); ok {
 		return cand, origCount.Tokens, compTok, true
 	}
-	withoutCR := compactEmbeddedJSONBlocks(cleanedANSI)
-	if withoutCR != withCR {
-		if cand, compTok, ok := tryToolResultCandidate(baseline, original, withoutCR, encoding, origCount.Tokens, requiredKeywords); ok {
-			return cand, origCount.Tokens, compTok, true
+	if afterCR != cleanedANSI {
+		withoutCR := compactEmbeddedJSONBlocks(cleanedANSI)
+		if withoutCR != withCR {
+			if cand, compTok, ok := tryToolResultCandidate(baseline, original, withoutCR, encoding, origCount.Tokens, requiredKeywords); ok {
+				return cand, origCount.Tokens, compTok, true
+			}
 		}
 	}
 	return original, origCount.Tokens, origCount.Tokens, false
@@ -1341,19 +1586,14 @@ func hasPrunableJSONSchemaNode(node map[string]any, propKey string, depth int) b
 	if node == nil || depth > maxSchemaTraversalDepth {
 		return false
 	}
-	if s, ok := node["$schema"].(string); ok && s != "" {
-		return true
-	}
 	if desc, ok := node["description"].(string); ok && strings.TrimSpace(desc) == "" {
 		return true
 	}
 	if ex, ok := node["examples"].([]any); ok && len(ex) == 0 {
 		return true
 	}
-	if propKey != "" {
-		if title, ok := node["title"].(string); ok && strings.EqualFold(strings.TrimSpace(title), propKey) {
-			return true
-		}
+	if title, ok := node["title"].(string); ok && strings.TrimSpace(title) == "" {
+		return true
 	}
 	if reqs, ok := node["required"].([]any); ok && len(reqs) == 0 {
 		return true
@@ -1361,7 +1601,7 @@ func hasPrunableJSONSchemaNode(node map[string]any, propKey string, depth int) b
 	if dep, ok := node["deprecated"].(bool); ok && !dep {
 		return true
 	}
-	if _, ok := node["$comment"].(string); ok {
+	if comment, ok := node["$comment"].(string); ok && strings.TrimSpace(comment) == "" {
 		return true
 	}
 	return visitSchemaChildren(node, true, func(child map[string]any, key string) bool {
@@ -1369,8 +1609,10 @@ func hasPrunableJSONSchemaNode(node map[string]any, propKey string, depth int) b
 	})
 }
 
-// compactJSONSchemaLossless prunes strictly zero-semantics schema boilerplate ($schema URI,
-// empty descriptions, empty examples arrays, and titles identical to their property key).
+// compactJSONSchemaLossless prunes strictly zero-semantics schema boilerplate (empty
+// descriptions, empty examples arrays, titles identical to their property key, empty
+// required arrays, deprecated:false, and empty $comment) while preserving $schema
+// dialect URIs and non-empty $comment guidance.
 func compactJSONSchemaLossless(schema map[string]any) bool {
 	return compactJSONSchemaNode(schema, "", 0)
 }
@@ -1380,10 +1622,6 @@ func compactJSONSchemaNode(node map[string]any, propKey string, depth int) bool 
 		return false
 	}
 	mutated := false
-	if s, ok := node["$schema"].(string); ok && s != "" {
-		delete(node, "$schema")
-		mutated = true
-	}
 	if desc, ok := node["description"].(string); ok && strings.TrimSpace(desc) == "" {
 		delete(node, "description")
 		mutated = true
@@ -1392,11 +1630,9 @@ func compactJSONSchemaNode(node map[string]any, propKey string, depth int) bool 
 		delete(node, "examples")
 		mutated = true
 	}
-	if propKey != "" {
-		if title, ok := node["title"].(string); ok && strings.EqualFold(strings.TrimSpace(title), propKey) {
-			delete(node, "title")
-			mutated = true
-		}
+	if title, ok := node["title"].(string); ok && strings.TrimSpace(title) == "" {
+		delete(node, "title")
+		mutated = true
 	}
 	if reqs, ok := node["required"].([]any); ok && len(reqs) == 0 {
 		delete(node, "required")
@@ -1406,7 +1642,7 @@ func compactJSONSchemaNode(node map[string]any, propKey string, depth int) bool 
 		delete(node, "deprecated")
 		mutated = true
 	}
-	if _, ok := node["$comment"].(string); ok {
+	if comment, ok := node["$comment"].(string); ok && strings.TrimSpace(comment) == "" {
 		delete(node, "$comment")
 		mutated = true
 	}

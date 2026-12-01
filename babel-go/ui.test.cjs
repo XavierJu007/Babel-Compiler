@@ -708,7 +708,7 @@ test('model request URLs retain custom paths, trailing slashes and queries when 
         assert.equal(JSON.parse(requests[1].options.body).base_url, url);
         await context.saveProfileConfig();
         assert.equal(JSON.parse(requests[2].options.body).base_url, url);
-        assert.equal(JSON.parse(storage.get('babel_dsl_backup_v2')).base_url, url);
+        assert.equal(Object.hasOwn(JSON.parse(storage.get('babel_dsl_backup_v2')), 'base_url'), false);
         assert.equal(get('cfgBaseUrl').value, url);
     }
 });
@@ -1935,7 +1935,7 @@ test('multi-upstream fields and env:VAR key helper load, save, and persist clean
     assert.equal(saveBody.upstream_openai, 'https://oai2.example');
     assert.equal(saveBody.upstream_anthropic, 'https://ant2.example');
     assert.equal(saveBody.upstream_gemini, 'https://gem2.example');
-    assert.equal(JSON.parse(storage.get('babel_dsl_backup_v2')).upstream_gemini, 'https://gem2.example');
+    assert.equal(Object.hasOwn(JSON.parse(storage.get('babel_dsl_backup_v2')), 'upstream_gemini'), false);
 });
 
 test('renderProxyMetrics displays real ROI chips, prefix protection count, and GEMINI protocol badges', async () => {
@@ -2075,6 +2075,35 @@ test('buildProxySessionExport outputs redacted JSON and properly escaped RFC-418
     assert.equal(csvOut.content.includes(rawSecret), false);
     assert.match(csvOut.content, /^id,timestamp,protocol,role,decision/);
     assert.match(csvOut.content, /"auth=Bearer (?:sk-)?\*\*\*\[REDACTED\]\nline ""two"", ok"/);
+});
+
+test('buildProxySessionExport neutralizes spreadsheet formula injection in CSV while keeping JSON verbatim', async () => {
+    const { context } = setup([{
+        data: {
+            proxy_speed: { dry_run: false },
+            metrics: { requests_total: 1 },
+            roi: { net_saved_usd: 0, pricing_configured: false },
+            logs: [{
+                id: 'csv-sec-1', timestamp: '14:05:00', protocol: 'openai', role: 'user',
+                decision: 'adopted', elapsed_ms: 12, strategy: 'cached',
+                cache_hit: true, redacted: false, ratio: '10->5',
+                validation_method: 'cached', reason: ' =HYPERLINK("http://evil","x")',
+                original: '=cmd|\'/C calc\'!A0',
+                compiled: '+SUM(A1:A2)'
+            }]
+        }
+    }]);
+    await context.loadLogs();
+
+    const csvOut = context.buildProxySessionExport('csv');
+    assert.match(csvOut.content, /"' =HYPERLINK\(""http:\/\/evil"",""x""\)"/);
+    assert.match(csvOut.content, /'=cmd\|'\/C calc'!A0/);
+    assert.match(csvOut.content, /'\+SUM\(A1:A2\)/);
+    assert.match(csvOut.content, /,12,/);
+
+    const jsonOut = context.buildProxySessionExport('json');
+    const parsed = JSON.parse(jsonOut.content);
+    assert.equal(parsed.logs[0].original, "=cmd|'/C calc'!A0");
 });
 
 test('line diff view renders safe textContent diffs and resets cleanly', async () => {
@@ -2255,6 +2284,46 @@ test('proxy policy updates default_domains and tool_result_keep_recent cleanly',
     await context.updateToolResultKeepPolicy({ value: '4' });
     assert.deepEqual(JSON.parse(requests[2].options.body), { action: 'update_policy', tool_result_keep_recent: 4 });
     assert.equal(get('policyToolResultKeepInput').value, '4');
+});
+
+test('R2 UI: upstream_error badge, separate upstream cache USD chip, strict free label, and fullwidth CSV neutralization', async () => {
+    const { context, get } = setup([{
+        data: {
+            proxy_speed: { dry_run: false, async_warmup: true, local_fast_path: true, skip_cache_control: true, compile_budget: '5s' },
+            metrics: { requests_total: 2, adopted_total: 1 },
+            roi: {
+                pricing_configured: true,
+                compiler_calls: 1,
+                compiler_total_tokens: 100,
+                compiler_cost_usd: 0.0005,
+                adopted_saved_tokens: 500,
+                net_saved_tokens: 400,
+                net_saved_usd: 0.001,
+                roi_multiple: null,
+                upstream_cache_saved_usd: 0.0042,
+                break_even_reached: true
+            },
+            logs: [{
+                id: 'err-1', timestamp: '12:00:01', protocol: 'openai', role: 'system',
+                decision: 'upstream_error', reason: '上游返回 HTTP 500，未计入有效节省',
+                original: 'orig prompt', compiled: 'comp prompt', validation_method: 'local_fast'
+            }]
+        }
+    }]);
+    await context.loadLogs();
+    const metricsText = get('proxyMetricsBar').textContent;
+    assert.match(metricsText, /上游缓存折扣 \$0\.0042/);
+    assert.doesNotMatch(metricsText, /\(free\)/);
+
+    const logsText = get('logsContainer').textContent;
+    assert.match(logsText, /上游错误（未计入）/);
+    assert.doesNotMatch(logsText, /已采用候选/);
+
+    const exported = context.buildProxySessionExport('csv');
+    assert.equal(context.neutralizeCSVFormula('\uFEFF＝SUM(1,2)'), "'\uFEFF＝SUM(1,2)");
+    assert.equal(context.neutralizeCSVFormula('\u3000＋CMD()'), "'\u3000＋CMD()");
+    assert.equal(context.neutralizeCSVFormula('-42.5'), '-42.5');
+    assert.ok(exported.content.includes('upstream_error'));
 });
 
 

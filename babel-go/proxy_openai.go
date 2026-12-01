@@ -58,15 +58,15 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 	protocol:           "openai",
 	missingAuthMessage: "代理请求必须携带最终服务的 Authorization 或 api-key；不会使用已保存的编译密钥",
 	hasCallerAuth: func(r *http.Request) bool {
-		return strings.TrimSpace(r.Header.Get("Authorization")) != "" || strings.TrimSpace(r.Header.Get("api-key")) != ""
+		return hasEffectiveRequestHeader(r.Header, "Authorization") || hasEffectiveRequestHeader(r.Header, "api-key")
 	},
 	resolveTargetURL: func(r *http.Request, p Profile) (string, error) {
 		upstreamBase := resolveUpstreamBase(r, "openai", p)
-		targetURL := compilerRequestURL(p.BaseURL)
+		targetURL := stripAuthQueryParams(compilerRequestURL(p.BaseURL))
 		if upstreamBase != "" {
 			targetURL = buildOpenAICompletionsURL(upstreamBase)
 		}
-		targetURL = mergeRequestQuery(targetURL, r.URL.RawQuery)
+		targetURL = mergeRequestQuery(targetURL, stripAuthRawQuery(r.URL.RawQuery))
 		if err := validateOutboundURL(targetURL); err != nil {
 			return "", fmt.Errorf("上游地址无效: %v", err)
 		}
@@ -79,8 +79,8 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 		}
 		cacheKeyProtected := opts.skipCacheControl && hasOpenAIPromptCacheKey(payload)
 		protected := false
+		lastCachedMsgIdx := -1
 		if msgs, ok := payload["messages"].([]any); ok {
-			lastCachedMsgIdx := -1
 			if opts.skipCacheControl {
 				for i, m := range msgs {
 					if msgMap, ok := m.(map[string]any); ok && messageHasCacheControl(msgMap) {
@@ -91,7 +91,11 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 					protected = true
 				}
 			}
+			protectedToolTurns := protectedOpenAIChatToolIndices(msgs, opts.keepRecentTurns())
 			for i, m := range msgs {
+				if opts.ctx != nil && opts.ctx.Err() != nil {
+					return
+				}
 				msgMap, ok := m.(map[string]any)
 				if !ok {
 					continue
@@ -101,7 +105,7 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 				// BABEL_PROXY_COMPRESS_DEVELOPER / X-Babel-Compress-Developer.
 				eligible := role == "system" || role == "user" || (opts.compressDeveloper && role == "developer")
 				if !eligible {
-					if opts.compressToolResults && role == "tool" && i > lastCachedMsgIdx && i < len(msgs)-opts.keepRecentTurns() {
+					if opts.compressToolResults && role == "tool" && i > lastCachedMsgIdx && !protectedToolTurns[i] {
 						switch tc := msgMap["content"].(type) {
 						case string:
 							target := msgMap
@@ -144,6 +148,7 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 					target := msgMap
 					appendProxyTextBlockWithEncoding(blocks, role, content, opts.tokenEncoding, reqKeywords, func(v string) { target["content"] = v }, estOrig, estComp)
 				case []any:
+					msgLevelCached := opts.skipCacheControl && hasCacheControl(msgMap)
 					lastCachedPartIdx := -1
 					if opts.skipCacheControl {
 						for j, part := range content {
@@ -151,7 +156,7 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 								lastCachedPartIdx = j
 							}
 						}
-						if lastCachedPartIdx >= 0 {
+						if msgLevelCached || lastCachedPartIdx >= 0 {
 							protected = true
 						}
 					}
@@ -159,7 +164,7 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 						if partMap, ok := part.(map[string]any); ok {
 							if partMap["type"] == "text" {
 								if txt, ok := partMap["text"].(string); ok {
-									if i < lastCachedMsgIdx || j <= lastCachedPartIdx {
+									if i < lastCachedMsgIdx || msgLevelCached || j <= lastCachedPartIdx {
 										t := countProxyTokens(txt, opts.tokenEncoding)
 										*estOrig += t
 										*estComp += t
@@ -175,10 +180,10 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 			}
 		}
 		if tools, ok := payload["tools"].([]any); ok {
-			if cacheKeyProtected {
+			if cacheKeyProtected || lastCachedMsgIdx >= 0 {
 				protected = true
-				estimateToolsDescriptionsTokensWithEncoding(tools, opts.tokenEncoding, estOrig, estComp)
-			} else if collectToolsBlocksWithEncoding(tools, opts.skipCacheControl, opts.tokenEncoding, blocks, estOrig, estComp) {
+				estimateToolsDescriptionsTokensWithContext(opts.ctx, tools, opts.tokenEncoding, estOrig, estComp)
+			} else if collectToolsBlocksWithContext(opts.ctx, tools, opts.skipCacheControl, opts.tokenEncoding, blocks, estOrig, estComp) {
 				protected = true
 			}
 		}
@@ -187,7 +192,7 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 		}
 	},
 	prepareHeaders: func(dst, src http.Header) {
-		copyProxyRequestHeaders(dst, src)
+		copyProxyRequestHeadersForProtocol(dst, src, "openai")
 		dst.Set("Content-Type", "application/json")
 	},
 	extractUsage: func(respBytes []byte) proxyUpstreamUsage {

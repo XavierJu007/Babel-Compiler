@@ -344,12 +344,13 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 
 	if *probe {
 		return runCLIProbe(CompileReq{
-			Profile:         *profileName,
-			APIKey:          *apiKey,
-			BaseURL:         *baseURL,
-			Model:           *model,
-			DisableThinking: disableThinkingOverride,
-			ReasoningEffort: reasoningEffortOverride,
+			Profile:             *profileName,
+			APIKey:              *apiKey,
+			BaseURL:             *baseURL,
+			Model:               *model,
+			DisableThinking:     disableThinkingOverride,
+			ReasoningEffort:     reasoningEffortOverride,
+			allowEnvKeyOverride: true,
 		}, *quiet, *jsonOut, stdout, stderr)
 	}
 
@@ -390,23 +391,24 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 			domainNames = strings.Split(*domains, ",")
 		}
 		baseReq := CompileReq{
-			Mode:            *mode,
-			Domains:         domainNames,
-			Verify:          *verify,
-			StrictGate:      *strictGate,
-			NoCache:         *noCache,
-			Profile:         *profileName,
-			APIKey:          *apiKey,
-			BaseURL:         *baseURL,
-			Model:           *model,
-			Strategy:        *strategy,
-			ParallelChunks:  *parallelChunks,
-			TokenEncoding:   *tokenEncoding,
-			ValidationMode:  *validationMode,
-			ReaderProfile:   readerOverride,
-			AuditProfile:    auditOverride,
-			DisableThinking: disableThinkingOverride,
-			ReasoningEffort: reasoningEffortOverride,
+			Mode:                *mode,
+			Domains:             domainNames,
+			Verify:              *verify,
+			StrictGate:          *strictGate,
+			NoCache:             *noCache,
+			Profile:             *profileName,
+			APIKey:              *apiKey,
+			BaseURL:             *baseURL,
+			Model:               *model,
+			Strategy:            *strategy,
+			ParallelChunks:      *parallelChunks,
+			TokenEncoding:       *tokenEncoding,
+			ValidationMode:      *validationMode,
+			ReaderProfile:       readerOverride,
+			AuditProfile:        auditOverride,
+			DisableThinking:     disableThinkingOverride,
+			ReasoningEffort:     reasoningEffortOverride,
+			allowEnvKeyOverride: true,
 		}
 		return runCLIGlobBatch(*globPattern, *outDir, baseReq, *quiet, *jsonOut, stdout, stderr)
 	}
@@ -426,17 +428,18 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 			return writeCLIError(stderr, stdout, *jsonOut, "请通过位置参数、-f 文件或标准输入提供待验证原文")
 		}
 		return runCLIValidateCandidate(input, *validateCandidate, CompileReq{
-			Text:            input,
-			Profile:         *profileName,
-			APIKey:          *apiKey,
-			BaseURL:         *baseURL,
-			Model:           *model,
-			TokenEncoding:   *tokenEncoding,
-			ValidationMode:  *validationMode,
-			ReaderProfile:   readerOverride,
-			AuditProfile:    auditOverride,
-			DisableThinking: disableThinkingOverride,
-			ReasoningEffort: reasoningEffortOverride,
+			Text:                input,
+			Profile:             *profileName,
+			APIKey:              *apiKey,
+			BaseURL:             *baseURL,
+			Model:               *model,
+			TokenEncoding:       *tokenEncoding,
+			ValidationMode:      *validationMode,
+			ReaderProfile:       readerOverride,
+			AuditProfile:        auditOverride,
+			DisableThinking:     disableThinkingOverride,
+			ReasoningEffort:     reasoningEffortOverride,
+			allowEnvKeyOverride: true,
 		}, *jsonOut, stdout, stderr)
 	}
 
@@ -455,24 +458,25 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 		domainNames = strings.Split(*domains, ",")
 	}
 	compileReq := CompileReq{
-		Text:            input,
-		Mode:            *mode,
-		Domains:         domainNames,
-		Verify:          *verify,
-		StrictGate:      *strictGate,
-		NoCache:         *noCache,
-		Profile:         *profileName,
-		APIKey:          *apiKey,
-		BaseURL:         *baseURL,
-		Model:           *model,
-		Strategy:        *strategy,
-		ParallelChunks:  *parallelChunks,
-		TokenEncoding:   *tokenEncoding,
-		ValidationMode:  *validationMode,
-		ReaderProfile:   readerOverride,
-		AuditProfile:    auditOverride,
-		DisableThinking: disableThinkingOverride,
-		ReasoningEffort: reasoningEffortOverride,
+		Text:                input,
+		Mode:                *mode,
+		Domains:             domainNames,
+		Verify:              *verify,
+		StrictGate:          *strictGate,
+		NoCache:             *noCache,
+		Profile:             *profileName,
+		APIKey:              *apiKey,
+		BaseURL:             *baseURL,
+		Model:               *model,
+		Strategy:            *strategy,
+		ParallelChunks:      *parallelChunks,
+		TokenEncoding:       *tokenEncoding,
+		ValidationMode:      *validationMode,
+		ReaderProfile:       readerOverride,
+		AuditProfile:        auditOverride,
+		DisableThinking:     disableThinkingOverride,
+		ReasoningEffort:     reasoningEffortOverride,
+		allowEnvKeyOverride: true,
 	}
 	res, err := compileCLISingleRequestWithRecovery(compileReq, *quiet, *jsonOut, stderr)
 	if err != nil {

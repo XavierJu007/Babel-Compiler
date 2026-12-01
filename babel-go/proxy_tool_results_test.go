@@ -107,11 +107,43 @@ func TestProxyHistoricalToolResultsCompactedAcrossAllProtocols(t *testing.T) {
 		if msgs[3].(map[string]any)["content"] != recentPrettyToolOutput {
 			t.Fatalf("recent tool output (last 2 messages) should remain untouched")
 		}
-		if strings.Contains(rawCaptured, `"$schema"`) {
-			t.Fatalf("expected tool JSON schema $schema boilerplate pruned")
+		if !strings.Contains(rawCaptured, `"$schema"`) {
+			t.Fatalf("expected tool JSON schema $schema dialect URI to be preserved")
+		}
+		// Because messages[0] carries cache_control, preceding tools are part of the cached
+		// prefix and must NOT be pruned.
+		if !strings.Contains(rawCaptured, `"examples":[]`) || !strings.Contains(rawCaptured, `"description":""`) {
+			t.Fatalf("expected tools before cache_control message to stay unpruned to protect prompt cache, got %s", rawCaptured)
 		}
 		if proxyMetrics.toolResultCompactedTotal.Load() < 1 {
 			t.Fatalf("expected tool_result_compacted_total >= 1")
+		}
+
+		// Without cache_control on messages, unprotected tool JSON schema boilerplate IS pruned
+		// while $schema dialect URI is preserved.
+		unprotectedPayload := map[string]any{
+			"model": "gpt-4o-mini",
+			"tools": bodyPayload["tools"],
+			"messages": []any{
+				map[string]any{"role": "tool", "content": longPrettyToolOutput},
+				map[string]any{"role": "assistant", "content": "working"},
+				map[string]any{"role": "tool", "content": recentPrettyToolOutput},
+			},
+		}
+		unprotRaw, _ := json.Marshal(unprotectedPayload)
+		unprotReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(unprotRaw)))
+		unprotReq.Header.Set("Content-Type", "application/json")
+		unprotReq.Header.Set("Authorization", "Bearer test-key")
+		unprotRec := httptest.NewRecorder()
+		openAIProxyHandler(unprotRec, unprotReq)
+		if unprotRec.Code != http.StatusOK {
+			t.Fatalf("unprotected live proxy status=%d body=%s", unprotRec.Code, unprotRec.Body.String())
+		}
+		if !strings.Contains(rawCaptured, `"$schema"`) {
+			t.Fatalf("expected tool JSON schema $schema dialect URI to be preserved")
+		}
+		if strings.Contains(rawCaptured, `"examples":[]`) || strings.Contains(rawCaptured, `"description":""`) {
+			t.Fatalf("expected unprotected empty tool JSON schema boilerplate pruned, got %s", rawCaptured)
 		}
 	})
 

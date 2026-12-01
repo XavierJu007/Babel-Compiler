@@ -66,12 +66,34 @@ func bulletBranchCount(text string) int {
 	return count
 }
 
+var unnumberedATXHeadingRE = regexp.MustCompile(`^[ ]{0,3}(#{2,6})[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$`)
+
+func unnumberedMarkdownHeadingLabel(line string) string {
+	m := unnumberedATXHeadingRE.FindStringSubmatch(strings.TrimRight(line, "\r"))
+	if len(m) < 3 {
+		return ""
+	}
+	return outlineHeadingLabel(strings.TrimSpace(m[2]))
+}
+
 func outlineSourceTitles(text string) map[string]bool {
 	titles := make(map[string]bool)
 	for _, line := range numberedOutlineLines(text) {
 		if title := standaloneOutlineTitle(outlineHeadingLabel(line.body)); title != "" {
 			titles[title] = true
 		}
+	}
+	mask := outlineLiteralMask(text)
+	offset := 0
+	for _, raw := range strings.Split(text, "\n") {
+		if offset < len(mask) && !mask[offset] {
+			if body := unnumberedMarkdownHeadingLabel(raw); body != "" {
+				if title := standaloneOutlineTitle(body); title != "" {
+					titles[title] = true
+				}
+			}
+		}
+		offset += len(raw) + 1
 	}
 	return titles
 }
@@ -201,6 +223,8 @@ func outlineHasOnlyRelationBody(text string) bool {
 				continue
 			}
 			line = parts[5]
+		} else if body := unnumberedMarkdownHeadingLabel(raw); body != "" && standaloneOutlineTitle(body) != "" {
+			continue
 		}
 		if strings.ContainsAny(line, "∧∨∀∃∈∉⊆→←⇒⇔=<>≤≥") {
 			seenRelation = true

@@ -102,13 +102,144 @@ func coordinatedModalItems(rawBody string) []string {
 	return parts
 }
 
+var shortProhibitCompounds = []string{
+	"禁止", "禁用", "禁令", "禁区", "禁忌", "禁烟", "禁售", "禁闭", "禁言", "禁食", "禁毒", "禁赛", "禁运", "禁书", "禁词",
+}
+
+var shortExemptCompounds = []string{
+	"免费", "免税", "免除", "免于", "免得", "免受", "免疫", "免职", "免责", "免签", "免单", "免息", "免押", "免邮",
+	"免打扰", "免考", "免试", "免赔", "免罚", "免洗", "免拆", "免冠",
+}
+
+func isShortModalBoundaryBefore(s string, pos int) bool {
+	if pos <= 0 {
+		return true
+	}
+	r, _ := utf8.DecodeLastRuneInString(s[:pos])
+	return unicode.IsSpace(r) || strings.ContainsRune("，,。.;；!！?？:：→⇒|├└╰─━()（）[]【】、", r)
+}
+
+func hasAnyPrefixString(s string, prefixes []string) bool {
+	for _, p := range prefixes {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func startsWithCJKAction(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	cjk := 0
+	for _, r := range trimmed {
+		if unicode.Is(unicode.Han, r) {
+			cjk++
+			if cjk >= 2 {
+				return true
+			}
+		} else {
+			break
+		}
+	}
+	return false
+}
+
+const (
+	maxShortModalClauses    = 128
+	maxShortModalSliceBytes = 256
+	maxConstraintClauses    = 256
+)
+
+func boundedLocalModalScope(s string, pos int) (string, bool) {
+	start := 0
+	if pos > maxShortModalSliceBytes {
+		start = pos - maxShortModalSliceBytes
+		for start < pos && !utf8.RuneStart(s[start]) {
+			start++
+		}
+	}
+	return localModalScope(s[start:], pos-start)
+}
+
+func appendShortModalClauses(s string, clauses []constraintClause) []constraintClause {
+	type shortMatch struct {
+		pos    int
+		width  int
+		kind   string
+		marker string
+	}
+	var matches []shortMatch
+	for i := 0; i < len(s) && len(matches) < maxShortModalClauses; {
+		r, w := utf8.DecodeRuneInString(s[i:])
+		if (r == '禁' || r == '免') && isShortModalBoundaryBefore(s, i) {
+			restFromMarker := s[i:]
+			skip := false
+			kind := "prohibition"
+			marker := "禁"
+			if r == '禁' {
+				skip = hasAnyPrefixString(restFromMarker, shortProhibitCompounds)
+			} else {
+				kind = "exemption"
+				marker = "免"
+				skip = hasAnyPrefixString(restFromMarker, shortExemptCompounds)
+			}
+			if !skip {
+				matches = append(matches, shortMatch{pos: i, width: w, kind: kind, marker: marker})
+			}
+		}
+		i += w
+	}
+	for idx, m := range matches {
+		bodyStart := m.pos + m.width
+		bodyEnd := len(s)
+		if idx+1 < len(matches) && matches[idx+1].pos < bodyEnd {
+			bodyEnd = matches[idx+1].pos
+		}
+		if bodyStart+maxShortModalSliceBytes < bodyEnd {
+			bodyEnd = bodyStart + maxShortModalSliceBytes
+			for bodyEnd > bodyStart && !utf8.RuneStart(s[bodyEnd]) {
+				bodyEnd--
+			}
+		}
+		rawBody := s[bodyStart:bodyEnd]
+		if stop := strings.IndexAny(rawBody, "，,。;；\n\r！？"); stop >= 0 {
+			rawBody = rawBody[:stop]
+		}
+		rawBody = strings.TrimSpace(rawBody)
+		for _, suffix := range []string{"并且", "而且", "并", "且", "and", "or", "&", "∧"} {
+			rawBody = strings.TrimSpace(strings.TrimSuffix(rawBody, suffix))
+		}
+		if !startsWithCJKAction(rawBody) {
+			continue
+		}
+		body := normalizeClause(rawBody)
+		if body == "" {
+			continue
+		}
+		scope, known := boundedLocalModalScope(s, m.pos)
+		clauses = append(clauses, constraintClause{
+			Kind: m.kind, Body: body, Marker: m.marker, Scope: scope, ScopeKnown: known,
+		})
+	}
+	return clauses
+}
+
 func constraintClauses(s string) []constraintClause {
-	matches := constraintMarkerRegex.FindAllStringIndex(s, -1)
-	var clauses []constraintClause
+	matches := constraintMarkerRegex.FindAllStringIndex(s, maxConstraintClauses)
+	clauses := make([]constraintClause, 0, len(matches))
 	for i, loc := range matches {
+		if len(clauses) >= maxConstraintClauses {
+			break
+		}
 		end := len(s)
 		if i+1 < len(matches) {
 			end = matches[i+1][0]
+		}
+		if loc[1]+maxShortModalSliceBytes < end {
+			end = loc[1] + maxShortModalSliceBytes
+			for end > loc[1] && !utf8.RuneStart(s[end]) {
+				end--
+			}
 		}
 		rawBody := s[loc[1]:end]
 		if stop := strings.IndexAny(rawBody, "，,。;；\n\r！？"); stop >= 0 {
@@ -125,10 +256,13 @@ func constraintClauses(s string) []constraintClause {
 			// A matching action under a different local condition is not a proven
 			// conflict. Mixed-language rewrites may express the original action
 			// elsewhere; semantic comparison must decide these scoped cases.
-			scope, known := localModalScope(s, loc[0])
+			scope, known := boundedLocalModalScope(s, loc[0])
 			clauses = append(clauses, constraintClause{Kind: kind,
 				Body: body, Marker: marker, Scope: scope, ScopeKnown: known})
 			for _, part := range coordinatedModalItems(rawBody) {
+				if len(clauses) >= maxConstraintClauses {
+					break
+				}
 				norm := normalizeClause(part)
 				if norm != "" && norm != body && utf8.RuneCountInString(norm) >= 4 {
 					clauses = append(clauses, constraintClause{Kind: kind,
@@ -137,5 +271,5 @@ func constraintClauses(s string) []constraintClause {
 			}
 		}
 	}
-	return clauses
+	return appendShortModalClauses(s, clauses)
 }

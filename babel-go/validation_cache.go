@@ -227,10 +227,10 @@ func makeValidationCacheKey(req CompileReq, mode string, auditor, reader Profile
 		ValidationMode:   normMode,
 		PolicyVersion:    expectedPolicyVersionForMode(normMode),
 		PromptHash:       expectedPromptHashForMode(normMode),
-		AuditEndpoint:    compilerRequestURL(auditor.BaseURL),
+		AuditEndpoint:    sanitizeEndpointForCacheKey(compilerRequestURL(auditor.BaseURL)),
 		AuditModel:       auditor.Model,
 		AuditCredSHA256:  auditCredSHA256,
-		ReaderEndpoint:   compilerRequestURL(reader.BaseURL),
+		ReaderEndpoint:   sanitizeEndpointForCacheKey(compilerRequestURL(reader.BaseURL)),
 		ReaderModel:      reader.Model,
 		ReaderCredSHA256: readerCredSHA256,
 		RequiredKeywords: strings.Join(keywords, "\x00"),
@@ -360,8 +360,10 @@ func saveValidationCache() {
 	_ = os.Rename(tmp, path)
 }
 
+const maxValCacheFileBytes = 32 * 1024 * 1024
+
 func initValidationCacheFromDisk() {
-	data, err := os.ReadFile(validationCacheFilePath())
+	data, err := readBoundedRegularFile(validationCacheFilePath(), maxValCacheFileBytes)
 	if err != nil {
 		return
 	}

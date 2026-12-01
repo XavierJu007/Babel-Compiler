@@ -54,7 +54,7 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 
 	req, err := http.NewRequestWithContext(ctx, "POST", compilerRequestURL(p.BaseURL), strings.NewReader(string(jsonBytes)))
 	if err != nil {
-		return "", "", err
+		return "", "", sanitizeOutboundError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+resolvedKey)
@@ -62,13 +62,14 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 
 	resp, err := newOutboundHTTPClient(120 * time.Second).Do(req)
 	if err != nil {
-		return "", "", err
+		return "", "", sanitizeOutboundError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		safeErrBody := redactSecrets(redactURLQuerySecret(strings.TrimSpace(string(raw))))
 		return "", "", fmt.Errorf("上游 API 错误 (%d)\n请求地址: %s\n响应: %s",
-			resp.StatusCode, compilerRequestURL(p.BaseURL), strings.TrimSpace(string(raw)))
+			resp.StatusCode, sanitizeURLForDisplay(compilerRequestURL(p.BaseURL)), safeErrBody)
 	}
 
 	var content strings.Builder
@@ -213,15 +214,16 @@ type compileStreamWriter struct {
 	mu      sync.Mutex
 	w       http.ResponseWriter
 	flusher http.Flusher
+	onFail  func()
 	failed  bool
 }
 
-func newCompileStreamWriter(w http.ResponseWriter) *compileStreamWriter {
+func newCompileStreamWriter(w http.ResponseWriter, onFail func()) *compileStreamWriter {
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 	flusher, _ := w.(http.Flusher)
-	return &compileStreamWriter{w: w, flusher: flusher}
+	return &compileStreamWriter{w: w, flusher: flusher, onFail: onFail}
 }
 
 func (s *compileStreamWriter) emit(event string, payload any) bool {
@@ -233,14 +235,32 @@ func (s *compileStreamWriter) emit(event string, payload any) bool {
 	data, err := json.Marshal(payload)
 	if err != nil {
 		s.failed = true
+		if s.onFail != nil {
+			s.onFail()
+		}
 		return false
 	}
+	rc := http.NewResponseController(s.w)
+	_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
 	if _, err := fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", event, data); err != nil {
 		s.failed = true
+		if s.onFail != nil {
+			s.onFail()
+		}
 		return false
 	}
-	if s.flusher != nil {
-		s.flusher.Flush()
+	if err := rc.Flush(); err != nil {
+		if errors.Is(err, http.ErrNotSupported) {
+			if s.flusher != nil {
+				s.flusher.Flush()
+			}
+		} else {
+			s.failed = true
+			if s.onFail != nil {
+				s.onFail()
+			}
+			return false
+		}
 	}
 	return true
 }
@@ -262,7 +282,9 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stream := newCompileStreamWriter(w)
+	streamCtx, cancelStream := context.WithCancel(r.Context())
+	defer cancelStream()
+	stream := newCompileStreamWriter(w, cancelStream)
 	startedAt := time.Now()
 	failResp := func(message string, out CompileResp) {
 		payload := map[string]any{"error": message}
@@ -341,7 +363,7 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 		if hit && cached.Compiled != "" {
 			if cached.Audit != "" || now-cached.LastAccess >= 30 {
 				cacheMutex.Lock()
-				if current, ok := diskCache[cacheKey]; ok && current.Compiled != "" {
+				if current, ok := diskCache[cacheKey]; ok && current.Compiled != "" && (current.Audit != "" || now-current.LastAccess >= 30) {
 					current.LastAccess = now
 					current.Audit = ""
 					diskCache[cacheKey] = current
@@ -368,7 +390,7 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 			} else {
 				stream.emit("stage", map[string]string{"stage": "generating"})
 			}
-			candidate, genErr = runParallelChunkGenerationWithOptions(r.Context(), p, dialect, req.Text, chunks, true, req.NoCache, chunkStreamHooks{
+			candidate, genErr = runParallelChunkGenerationWithOptions(streamCtx, p, dialect, req.Text, chunks, true, req.NoCache, chunkStreamHooks{
 				onProgress: func(done, total int) {
 					stream.emit("stage", map[string]any{"stage": "generating", "chunk_done": done, "chunk_total": total})
 				},
@@ -376,15 +398,23 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 					stream.emit("delta", map[string]any{"chunk": chunk, "reset": false})
 				},
 			})
+			if genErr == nil && streamCtx.Err() == nil && len(babelStructureIssues(req.Text, candidate)) > 0 {
+				stream.emit("delta", map[string]any{"chunk": "", "reset": true})
+				stream.emit("stage", map[string]string{"stage": "rewriting"})
+				candidate, genErr = enforceBabelStructureContract(streamCtx, p, dialect, req.Text, candidate, "")
+				if genErr == nil && strings.TrimSpace(candidate) != "" {
+					stream.emit("delta", map[string]any{"chunk": candidate, "reset": false})
+				}
+			}
 		} else {
 			stream.emit("stage", map[string]string{"stage": "generating"})
-			candidate, genErr = generateBabelCandidateStream(r.Context(), p, dialect, req.Text, streamHooks{
+			candidate, genErr = generateBabelCandidateStream(streamCtx, p, dialect, req.Text, streamHooks{
 				onStage: func(stage string) { stream.emit("stage", map[string]string{"stage": stage}) },
 				onDelta: func(chunk string) { stream.emit("delta", map[string]any{"chunk": chunk, "reset": false}) },
 				onReset: func() { stream.emit("delta", map[string]any{"chunk": "", "reset": true}) },
 			})
 		}
-		if genErr == nil && !req.NoCache && strings.TrimSpace(candidate) != "" {
+		if genErr == nil && streamCtx.Err() == nil && !req.NoCache && strings.TrimSpace(candidate) != "" {
 			now := time.Now()
 			cacheMutex.Lock()
 			diskCache[cacheKey] = CacheEntry{Compiled: candidate, Model: p.Model, Mode: dialect.Name,
@@ -396,6 +426,9 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	out := CompileResp{Compiled: candidate, Dialect: dialect.Name, CacheHit: cacheHit, Strategy: strategy}
+	if genErr == nil && streamCtx.Err() != nil {
+		genErr = streamCtx.Err()
+	}
 	if genErr != nil {
 		out.Validation = newValidation("error", "none", genErr.Error())
 		var validationErr *ValidationError
@@ -412,7 +445,7 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 	if !cacheHit {
 		stream.emit("stage", map[string]string{"stage": "validating"})
 	}
-	out, err = validateAndFinalizeCompileResponse(r.Context(), req, p, auditor, reader, out, startedAt)
+	out, err = validateAndFinalizeCompileResponse(streamCtx, req, p, auditor, reader, out, startedAt)
 	if err != nil {
 		var validationErr *ValidationError
 		if errors.As(err, &validationErr) {

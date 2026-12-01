@@ -18,6 +18,10 @@ func isolateDomainIntegration(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
 	t.Setenv("USERPROFILE", homeDir)
+	_ = os.Remove("babel.config.json")
+	if err := os.WriteFile(filepath.Join(homeDir, ".babel_config.json"), []byte(`{"active_profile":"test","profiles":{"test":{"name":"test"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	isolateCompilerLibraries(t)
 }
 

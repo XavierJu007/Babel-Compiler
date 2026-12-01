@@ -436,10 +436,11 @@
                 const netUSD = Number(roi.net_saved_usd || 0);
                 const sign = netUSD >= 0 ? '+' : '-';
                 const absUSD = Math.abs(netUSD).toFixed(4);
+                const compCost = Number(roi.compiler_cost_usd || 0);
                 let multText = '';
                 if (typeof roi.roi_multiple === 'number' && Number.isFinite(roi.roi_multiple)) {
                     multText = ` (${roi.roi_multiple.toFixed(2)}x)`;
-                } else if (netUSD > 0) {
+                } else if (compCost === 0 && netUSD > 0) {
                     multText = ' (free)';
                 }
                 const chip = document.createElement('span');
@@ -447,6 +448,10 @@
                 chip.textContent = `估算净省 ${sign}$${absUSD}${multText}`;
                 if (roi.pricing_disclaimer) chip.title = roi.pricing_disclaimer;
                 bar.appendChild(chip);
+                const cacheUSD = Number(roi.upstream_cache_saved_usd || 0);
+                if (cacheUSD > 0) {
+                    addChip(`上游缓存折扣 $${cacheUSD.toFixed(4)}`, 'tag tag-roi');
+                }
             }
         }
         if (bd && bd.by_role) {
@@ -480,8 +485,21 @@
         bar.classList.remove('hidden');
     }
 
+    function neutralizeCSVFormula(str) {
+        if (!str) return str;
+        // Preserve plain numeric literals (including negative numbers) while
+        // neutralizing spreadsheet formula prefixes (=, +, -, @, |, % and fullwidth
+        // equivalents) even after leading Unicode whitespace, BOM, or control chars.
+        if (/^-?\d+(?:\.\d+)?$/.test(str)) return str;
+        const trimmedLeading = str.replace(/^[\uFEFF\u200B-\u200D\x00-\x20\s]+/, '');
+        if (/^[=+\-@|%＝＋－＠｜％]/.test(trimmedLeading) || /^[\t\r\uFEFF]/.test(str)) {
+            return `'${str}`;
+        }
+        return str;
+    }
+
     function escapeCSVCell(val) {
-        const str = String(val ?? '');
+        const str = neutralizeCSVFormula(String(val ?? ''));
         if (/[",\r\n]/.test(str)) return `"${str.replace(/"/g, '""')}"`;
         return str;
     }
@@ -639,9 +657,10 @@
             const localFast = item.decision === 'local_fast';
             const dryRunWouldAdopt = item.decision === 'dry_run_would_adopt';
             const keptOriginal = item.decision === 'kept_original';
+            const upstreamError = item.decision === 'upstream_error';
             addTag(
-                adopted ? '已采用候选' : localFast ? '本地无损压缩' : dryRunWouldAdopt ? 'Dry-Run 可省（原样转发）' : keptOriginal ? '已保留原文' : '决策未提供',
-                (adopted || localFast) ? 'tag tag-dialect' : dryRunWouldAdopt ? 'tag tag-dryrun' : 'tag tag-role'
+                adopted ? '已采用候选' : localFast ? '本地无损压缩' : dryRunWouldAdopt ? 'Dry-Run 可省（原样转发）' : upstreamError ? '上游错误（未计入）' : keptOriginal ? '已保留原文' : '决策未提供',
+                (adopted || localFast) ? 'tag tag-dialect' : dryRunWouldAdopt ? 'tag tag-dryrun' : upstreamError ? 'tag tag-redact' : 'tag tag-role'
             );
             const measurement = formatProxyMeasurement(item);
             if (measurement) addTag(measurement, 'tag tag-estimated');

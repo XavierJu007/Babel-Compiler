@@ -12,9 +12,17 @@
         // Remove the older plaintext copy without using it to restore settings.
         try {
             const backup = JSON.parse(localStorage.getItem(LOCAL_BACKUP_KEY) || 'null');
-            if (backup && typeof backup === 'object' && Object.prototype.hasOwnProperty.call(backup, 'api_key')) {
-                delete backup.api_key;
-                localStorage.setItem(LOCAL_BACKUP_KEY, JSON.stringify(backup));
+            if (backup && typeof backup === 'object') {
+                let mutated = false;
+                for (const sensitiveKey of ['api_key', 'base_url', 'upstream_url', 'upstream_openai', 'upstream_anthropic', 'upstream_gemini']) {
+                    if (Object.prototype.hasOwnProperty.call(backup, sensitiveKey)) {
+                        delete backup[sensitiveKey];
+                        mutated = true;
+                    }
+                }
+                if (mutated) {
+                    localStorage.setItem(LOCAL_BACKUP_KEY, JSON.stringify(backup));
+                }
             }
         } catch (e) {}
         try {
@@ -313,12 +321,7 @@
 
             localStorage.setItem(LOCAL_BACKUP_KEY, JSON.stringify({
                 profile_name: profileName,
-                base_url: baseUrl,
                 model: model,
-                upstream_url: upstreamUrl,
-                upstream_openai: upstreamOpenAI,
-                upstream_anthropic: upstreamAnthropic,
-                upstream_gemini: upstreamGemini,
                 token_encoding: tokenEncoding,
                 validation_mode: validationMode,
                 reader_profile: readerProfile,

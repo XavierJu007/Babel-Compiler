@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -401,21 +402,26 @@ func isNonProsePayload(text string) bool {
 
 // ==================== Shadow 预热 ====================
 
+const maxShadowWarmupQueueBytes = 16 * 1024 * 1024
+
 type shadowWarmupJob struct {
-	protocol string
-	role     string
-	text     string
-	profile  Profile
-	dialect  Dialect
-	keywords []string
-	domains  []string
+	protocol      string
+	role          string
+	text          string
+	profile       Profile
+	dialect       Dialect
+	keywords      []string
+	domains       []string
+	cacheKey      string
+	reservedBytes int64
 }
 
 var (
-	shadowWarmupOnce    sync.Once
-	shadowWarmupQueue   chan shadowWarmupJob
-	shadowWarmupFlight  sync.Map
-	shadowWarmupPending sync.WaitGroup
+	shadowWarmupOnce       sync.Once
+	shadowWarmupQueue      chan shadowWarmupJob
+	shadowWarmupFlight     sync.Map
+	shadowWarmupPending    sync.WaitGroup
+	shadowWarmupQueueBytes atomic.Int64
 
 	warmupSeenMu    sync.Mutex
 	warmupSeenCache = newTTLLRU[string, int](proxyWarmupSeenCapacity)
@@ -474,22 +480,53 @@ func startShadowWarmupWorkers() {
 	}
 }
 
-// enqueueShadowWarmup 去重后投递后台预热任务；队列满则丢弃，绝不阻塞请求。
+// enqueueShadowWarmup 去重后投递后台预热任务；条数或总字节超预算则丢弃，绝不阻塞请求。
 func enqueueShadowWarmup(protocol, role, text string, p Profile, dialect Dialect, keywords, domains []string) warmupStatus {
-	key := makeCacheKey(dialect, p, text)
+	return enqueueShadowWarmupWithKey(protocol, role, text, p, dialect, keywords, domains, "")
+}
+
+func approxShadowWarmupJobBytes(job shadowWarmupJob) int64 {
+	total := int64(len(job.protocol) + len(job.role) + len(job.text) + len(job.cacheKey) +
+		len(job.dialect.Name) + len(job.dialect.Prompt) + len(job.dialect.Guidance) +
+		len(job.profile.Name) + len(job.profile.APIKey) + len(job.profile.BaseURL) + len(job.profile.Model) +
+		len(job.profile.UpstreamURL) + len(job.profile.UpstreamOpenAI) + len(job.profile.UpstreamAnthropic) + len(job.profile.UpstreamGemini) +
+		len(job.profile.TokenEncoding) + len(job.profile.ValidationMode) + len(job.profile.ReaderProfile) + len(job.profile.AuditProfile) +
+		len(job.profile.ReasoningEffort) + 256)
+	for _, kw := range job.keywords {
+		total += int64(len(kw)) + 16
+	}
+	for _, d := range job.domains {
+		total += int64(len(d)) + 16
+	}
+	return total
+}
+
+func enqueueShadowWarmupWithKey(protocol, role, text string, p Profile, dialect Dialect, keywords, domains []string, precomputedKey string) warmupStatus {
+	key := precomputedKey
+	if key == "" {
+		key = makeCacheKey(dialect, p, text)
+	}
 	if _, exists := shadowWarmupFlight.LoadOrStore(key, struct{}{}); exists {
 		// 同一文本已在预热：调用方必须继续直通，绝不能跌穿到同步编译。
 		return warmupInFlight
 	}
-	shadowWarmupOnce.Do(startShadowWarmupWorkers)
 	job := shadowWarmupJob{protocol: protocol, role: role, text: text, profile: p,
-		dialect: dialect, keywords: keywords, domains: domains}
+		dialect: dialect, keywords: keywords, domains: domains, cacheKey: key}
+	jobBytes := approxShadowWarmupJobBytes(job)
+	if shadowWarmupQueueBytes.Add(jobBytes) > maxShadowWarmupQueueBytes {
+		shadowWarmupQueueBytes.Add(-jobBytes)
+		shadowWarmupFlight.Delete(key)
+		return warmupQueueFull
+	}
+	job.reservedBytes = jobBytes
+	shadowWarmupOnce.Do(startShadowWarmupWorkers)
 	shadowWarmupPending.Add(1)
 	select {
 	case shadowWarmupQueue <- job:
 		return warmupEnqueued
 	default:
 		shadowWarmupPending.Done()
+		shadowWarmupQueueBytes.Add(-jobBytes)
 		shadowWarmupFlight.Delete(key)
 		return warmupQueueFull
 	}
@@ -511,27 +548,29 @@ func drainShadowWarmup(timeout time.Duration) {
 
 func runShadowWarmup(job shadowWarmupJob) {
 	defer shadowWarmupPending.Done()
-	key := makeCacheKey(job.dialect, job.profile, job.text)
+	if job.reservedBytes > 0 {
+		defer shadowWarmupQueueBytes.Add(-job.reservedBytes)
+	}
+	key := job.cacheKey
+	if key == "" {
+		key = makeCacheKey(job.dialect, job.profile, job.text)
+	}
 	defer shadowWarmupFlight.Delete(key)
 
 	// 后台任务脱离请求生命周期，避免调用方断开就丢掉预热。
 	ctx, cancel := context.WithTimeout(context.Background(), shadowWarmupTimeout)
 	defer cancel()
 
-	release, acquired, canceled := proxyCompileSem.Acquire(ctx, proxyCompileQueueTimeout)
-	if canceled || !acquired {
-		return
-	}
-	defer release()
 	if compilerCB.IsOpen() {
 		return
 	}
-	allowed, _ := compilerCB.Acquire()
+	allowed, probeID := compilerCB.Acquire()
 	if !allowed {
 		return
 	}
 	disableThinking := job.profile.DisableThinking
 	reasoningEffort := job.profile.ReasoningEffort
+	pCopy := job.profile
 	res, err := doCompileContext(ctx, CompileReq{
 		Profile:               job.profile.Name,
 		Text:                  job.text,
@@ -554,7 +593,12 @@ func runShadowWarmup(job shadowWarmupJob) {
 		proxyPath:             true,
 		preparedDialect:       &job.dialect,
 		preparedCacheKey:      key,
+		preparedProfile:       &pCopy,
 	})
+	if errors.Is(err, errProxyCompileQueueTimeout) {
+		compilerCB.ReleaseProbe(probeID)
+		return
+	}
 	if ctx.Err() != nil {
 		// shadowWarmupTimeout is an internal compiler timeout, not a caller
 		// cancellation. Record failure so a stalled compiler still trips the breaker.
@@ -563,7 +607,7 @@ func runShadowWarmup(job shadowWarmupJob) {
 	}
 	storeNegative := func() {
 		if res.Stats.OriginalTokens > 0 && res.Stats.CompiledTokens >= res.Stats.OriginalTokens {
-			negativeCache.Put(negativeCacheKey(job.dialect, job.profile, job.text), proxyNegativeCacheTTL)
+			negativeCache.Put(negativeCacheKeyFromCandidateKey(key, job.profile.TokenEncoding), proxyNegativeCacheTTL)
 		}
 	}
 	if err != nil {

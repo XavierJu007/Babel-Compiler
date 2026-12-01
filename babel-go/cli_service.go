@@ -214,7 +214,7 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "[Error] 创建服务配置目录失败: %v\n", err)
 			return 1
 		}
-		if err := os.WriteFile(spec.unitPath, []byte(spec.content), 0600); err != nil {
+		if err := writePrivateFileAtomic(spec.unitPath, []byte(spec.content)); err != nil {
 			fmt.Fprintf(stderr, "[Error] 写入服务文件失败: %v\n", err)
 			return 1
 		}
@@ -241,6 +241,31 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 	}
 }
 
+func writePrivateFileAtomic(targetPath string, data []byte) error {
+	if info, err := os.Lstat(targetPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("拒绝覆盖符号链接目标: %s", targetPath)
+	}
+	dir := filepath.Dir(targetPath)
+	f, err := os.CreateTemp(dir, ".babel-service-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(0600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, targetPath)
+}
+
 type serviceSpec struct {
 	unitPath    string
 	extraDir    string
@@ -256,15 +281,27 @@ func serviceXMLEscape(s string) string {
 }
 
 func quoteSystemdArg(s string) string {
-	if s == "" || strings.ContainsAny(s, " \t\"'\\$") {
-		escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `$$`).Replace(s)
+	escaped := strings.ReplaceAll(s, `%`, `%%`)
+	if escaped == "" || strings.ContainsAny(escaped, " \t\"'\\$") {
+		escaped = strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `$$`).Replace(escaped)
 		return `"` + escaped + `"`
 	}
-	return s
+	return escaped
+}
+
+func quotePOSIXShellSingle(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func quotePowerShellSingle(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+	replacer := strings.NewReplacer(
+		"'", "''",
+		"\u2018", "\u2018\u2018",
+		"\u2019", "\u2019\u2019",
+		"\u201a", "\u201a\u201a",
+		"\u201b", "\u201b\u201b",
+	)
+	return "'" + replacer.Replace(s) + "'"
 }
 
 func validateServiceCompileBudget(raw string) error {
@@ -353,7 +390,7 @@ func buildServiceSpec(opts serviceSpecOptions) (serviceSpec, error) {
 			unitPath:    unitPath,
 			extraDir:    logDir,
 			content:     plist,
-			enableHint:  fmt.Sprintf("launchctl bootstrap gui/$(id -u) %q", plistSlash),
+			enableHint:  fmt.Sprintf("launchctl bootstrap gui/$(id -u) %s", quotePOSIXShellSingle(plistSlash)),
 			disableHint: `launchctl bootout gui/$(id -u)/com.babel-compiler.proxy`,
 		}, nil
 
@@ -390,7 +427,8 @@ WantedBy=default.target
 		for _, arg := range execArgs {
 			argExprs = append(argExprs, quotePowerShellSingle(arg))
 		}
-		psScript := fmt.Sprintf("# Babel Compiler user-level proxy launcher (%s)\n& %s %s\n",
+		// Prepend UTF-8 BOM so Windows PowerShell 5.1 parses non-ASCII paths cleanly.
+		psScript := fmt.Sprintf("\xef\xbb\xbf# Babel Compiler user-level proxy launcher (%s)\n& %s %s\n",
 			listenAddr, quotePowerShellSingle(binPath), strings.Join(argExprs, " "))
 		return serviceSpec{
 			unitPath:    scriptPath,

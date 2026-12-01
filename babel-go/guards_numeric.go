@@ -19,6 +19,27 @@ type numberOccurrence struct {
 	Value    string
 	Operator string
 	Unit     string
+	Subject  string
+}
+
+var numberSubjectTokenRE = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_.\-]{1,31}|[\p{Han}]{2,8})\s*$`)
+
+func adjacentNumberSubject(prefix, op string) string {
+	if op == "" {
+		return ""
+	}
+	loc := numberOperatorRegex.FindStringIndex(prefix)
+	if loc == nil {
+		return ""
+	}
+	beforeOp := strings.TrimSpace(prefix[:loc[0]])
+	if beforeOp == "" {
+		return ""
+	}
+	if m := numberSubjectTokenRE.FindStringSubmatch(beforeOp); len(m) > 1 {
+		return strings.ToLower(strings.TrimSpace(m[1]))
+	}
+	return ""
 }
 
 func isASCIIIdentifier(b byte) bool {
@@ -184,19 +205,18 @@ func normalizeNumberUnit(unit string) string {
 	}
 }
 
+const maxNumericWindowBytes = 256
+
 func numberOccurrences(s string) []numberOccurrence {
 	var result []numberOccurrence
 	labels := structuralNumberSpans(s)
+	labelIdx := 0
 	for _, loc := range standaloneNumRegex.FindAllStringIndex(s, -1) {
 		start, end := loc[0], loc[1]
-		structural := false
-		for _, label := range labels {
-			if start >= label[0] && end <= label[1] {
-				structural = true
-				break
-			}
+		for labelIdx < len(labels) && labels[labelIdx][1] <= start {
+			labelIdx++
 		}
-		if structural {
+		if labelIdx < len(labels) && start >= labels[labelIdx][0] && end <= labels[labelIdx][1] {
 			continue // Unreferenced list labels are layout, not business values.
 		}
 		// A hyphen between two numeric endpoints is a range separator.
@@ -218,15 +238,32 @@ func numberOccurrences(s string) []numberOccurrence {
 		if end < len(s) && isASCIIIdentifier(s[end]) && unit == "" {
 			continue
 		}
-		op := adjacentNumberOperator(s[:start], s[unitEnd:])
+		prefixStart := 0
+		if start > maxNumericWindowBytes {
+			prefixStart = start - maxNumericWindowBytes
+			for prefixStart < start && !utf8.RuneStart(s[prefixStart]) {
+				prefixStart++
+			}
+		}
+		suffixEnd := len(s)
+		if unitEnd+maxNumericWindowBytes < suffixEnd {
+			suffixEnd = unitEnd + maxNumericWindowBytes
+			for suffixEnd > unitEnd && !utf8.RuneStart(s[suffixEnd]) {
+				suffixEnd--
+			}
+		}
+		prefix := s[prefixStart:start]
+		suffix := s[unitEnd:suffixEnd]
+		op := adjacentNumberOperator(prefix, suffix)
+		subject := adjacentNumberSubject(prefix, op)
 		normUnit := normalizeNumberUnit(unit)
 		if normUnit == "次" {
-			prefixTrimmed := strings.TrimSpace(s[:start])
+			prefixTrimmed := strings.TrimSpace(prefix)
 			if strings.HasSuffix(prefixTrimmed, "每秒") || perSecondPrefixRE.MatchString(prefixTrimmed) {
 				normUnit = "req/s"
 			}
 		}
-		result = append(result, numberOccurrence{Value: s[start:end], Operator: op, Unit: normUnit})
+		result = append(result, numberOccurrence{Value: s[start:end], Operator: op, Unit: normUnit, Subject: subject})
 	}
 	return result
 }

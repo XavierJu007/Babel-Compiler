@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -307,7 +308,7 @@ func scanDomainDir(dir, source string, target map[string]DomainPack, invalid map
 		case info.Size() > maxDomainFileBytes:
 			readErr = fmt.Errorf("领域文件超过 %d 字节", maxDomainFileBytes)
 		default:
-			b, err := os.ReadFile(path)
+			b, err := readBoundedRegularFile(path, maxDomainFileBytes)
 			if err != nil {
 				readErr = err
 			} else {
@@ -539,9 +540,18 @@ func domainTermMatches(text, term string) bool {
 	return false
 }
 
+func hasSemanticTermChars(s string) bool {
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return true
+		}
+	}
+	return false
+}
+
 func domainEntryScore(e DomainEntry, text string) int {
 	score := 0
-	if domainTermMatches(text, e.Canonical) {
+	if hasSemanticTermChars(e.Canonical) && domainTermMatches(text, e.Canonical) {
 		score += 6
 	}
 	terms := e.normTerms
@@ -558,9 +568,15 @@ func domainEntryScore(e DomainEntry, text string) int {
 		}
 	}
 	for _, normalized := range terms {
-		if domainTermMatches(text, normalized) {
+		if hasSemanticTermChars(normalized) && domainTermMatches(text, normalized) {
 			score += 2
 		}
+	}
+	// Common symbols (e.g. `→`, `∧`) only act as a secondary tie-breaker when
+	// at least one canonical term, alias, or trigger matched; never trigger a
+	// domain entry or auto-domain suggestion on symbols alone.
+	if score == 0 {
+		return 0
 	}
 	symbols := e.normSymbols
 	if symbols == nil {

@@ -155,12 +155,13 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 	} else {
 		effProf := effectiveCompilerProfile(prof)
 		targetURL := compilerRequestURL(effProf.BaseURL)
+		safeTargetURL := sanitizeURLForDisplay(targetURL)
 		if err := validateOutboundURL(targetURL); err != nil {
 			urlFailed = true
 			checks = append(checks, doctorCheck{
 				Name:    "compiler_url",
 				Status:  "fail",
-				Summary: fmt.Sprintf("编译目标 URL 未通过出站安全校验: %s", targetURL),
+				Summary: fmt.Sprintf("编译目标 URL 未通过出站安全校验: %s", safeTargetURL),
 				Detail:  err.Error(),
 				Hint:    "仅允许 http/https 公网目标或显式环回测试地址。",
 			})
@@ -168,7 +169,7 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 			checks = append(checks, doctorCheck{
 				Name:    "compiler_url",
 				Status:  "warn",
-				Summary: fmt.Sprintf("编译目标 %s (%s) 未关闭思考模式", targetURL, effProf.Model),
+				Summary: fmt.Sprintf("编译目标 %s (%s) 未关闭思考模式", safeTargetURL, effProf.Model),
 				Hint:    "DeepSeek 模型建议开启 disable_thinking（或 -reasoning-effort none）以避免长推理延迟与预算耗尽 502。",
 				FixCmd:  fmt.Sprintf("babel -save-config -profile %s -disable-thinking", prof.Name),
 			})
@@ -176,7 +177,7 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 			checks = append(checks, doctorCheck{
 				Name:    "compiler_url",
 				Status:  "pass",
-				Summary: fmt.Sprintf("编译网关就绪 %s (model=%s, disable_thinking=%t)", targetURL, effProf.Model, effProf.DisableThinking),
+				Summary: fmt.Sprintf("编译网关就绪 %s (model=%s, disable_thinking=%t)", safeTargetURL, effProf.Model, effProf.DisableThinking),
 			})
 		}
 	}
@@ -332,10 +333,11 @@ func checkDoctorUpstreams(prof Profile, resolveErr error) doctorCheck {
 		if item.val == "" {
 			continue
 		}
+		safeVal := sanitizeURLForDisplay(item.val)
 		if err := validateOutboundURL(item.val); err != nil {
-			invalid = append(invalid, fmt.Sprintf("%s=%s (%v)", item.label, item.val, err))
+			invalid = append(invalid, fmt.Sprintf("%s=%s (%v)", item.label, safeVal, err))
 		} else {
-			configured = append(configured, fmt.Sprintf("%s=%s", item.label, item.val))
+			configured = append(configured, fmt.Sprintf("%s=%s", item.label, safeVal))
 		}
 	}
 	if len(invalid) > 0 {
@@ -346,17 +348,58 @@ func checkDoctorUpstreams(prof Profile, resolveErr error) doctorCheck {
 			Detail:  strings.Join(invalid, "; "),
 		}
 	}
+	// Compute actual per-protocol routing readiness matching proxy adapters so one
+	// configured protocol never implies all other protocols are ready.
+	var routeStates []string
+	defaultUp := strings.TrimSpace(prof.UpstreamURL)
+	openaiUp := strings.TrimSpace(prof.UpstreamOpenAI)
+	if openaiUp == "" {
+		openaiUp = defaultUp
+	}
+	if openaiUp != "" {
+		routeStates = append(routeStates, fmt.Sprintf("openai-chat=显式配置(%s)", sanitizeURLForDisplay(openaiUp)))
+		routeStates = append(routeStates, fmt.Sprintf("openai-responses=显式配置(%s)", sanitizeURLForDisplay(openaiUp)))
+	} else {
+		chatFallback := sanitizeURLForDisplay(stripAuthQueryParams(compilerRequestURL(prof.BaseURL)))
+		routeStates = append(routeStates, fmt.Sprintf("openai-chat=可回退编译地址(%s)", chatFallback))
+		if inferred := inferOpenAIBaseFromCompilerURL(prof.BaseURL); inferred != "" {
+			routeStates = append(routeStates, fmt.Sprintf("openai-responses=可推导(%s)", sanitizeURLForDisplay(inferred)))
+		} else {
+			routeStates = append(routeStates, "openai-responses=需覆盖(-upstream-openai 或 X-Upstream-BaseURL)")
+		}
+	}
+	anthUp := strings.TrimSpace(prof.UpstreamAnthropic)
+	if anthUp == "" {
+		anthUp = defaultUp
+	}
+	if anthUp != "" {
+		routeStates = append(routeStates, fmt.Sprintf("anthropic=显式配置(%s)", sanitizeURLForDisplay(anthUp)))
+	} else {
+		routeStates = append(routeStates, "anthropic=需覆盖(-upstream-anthropic 或 X-Upstream-BaseURL)")
+	}
+	gemUp := strings.TrimSpace(prof.UpstreamGemini)
+	if gemUp == "" {
+		gemUp = defaultUp
+	}
+	if gemUp != "" {
+		routeStates = append(routeStates, fmt.Sprintf("gemini=显式配置(%s)", sanitizeURLForDisplay(gemUp)))
+	} else {
+		routeStates = append(routeStates, "gemini=需覆盖(-upstream-gemini 或 X-Upstream-BaseURL)")
+	}
+	routeDetail := strings.Join(routeStates, "; ")
 	if len(configured) == 0 {
 		return doctorCheck{
 			Name:    "upstreams",
 			Status:  "pass",
-			Summary: "未固定方案级 upstream_url（运行代理时将按协议默认上游或 -upstream-* 参数转发）",
+			Summary: "未固定方案级上游 URL（按协议回退/覆盖路由）",
+			Detail:  routeDetail,
 		}
 	}
 	return doctorCheck{
 		Name:    "upstreams",
 		Status:  "pass",
 		Summary: fmt.Sprintf("代理上游策略有效 (%s)", strings.Join(configured, ", ")),
+		Detail:  routeDetail,
 	}
 }
 
@@ -419,7 +462,7 @@ func checkDoctorLinkedProfiles(cfg Config, requestedName string, prof Profile, r
 		}
 		targetURL := compilerRequestURL(effectiveCompilerProfile(sec).BaseURL)
 		if err := validateOutboundURL(targetURL); err != nil {
-			problems = append(problems, fmt.Sprintf("%s=%s 目标 URL 未通过出站安全校验: %s (%v)", ref.field, ref.name, targetURL, err))
+			problems = append(problems, fmt.Sprintf("%s=%s 目标 URL 未通过出站安全校验: %s (%v)", ref.field, ref.name, sanitizeURLForDisplay(targetURL), err))
 			continue
 		}
 		verified = append(verified, fmt.Sprintf("%s=%s (model=%s)", ref.field, ref.name, sec.Model))
@@ -461,8 +504,11 @@ func inspectCacheFileReadOnly(label, path string) (string, string) {
 		return fmt.Sprintf("%s: %d B (%s)（超过校验上限，已跳过完整性校验）", label, info.Size(), path), ""
 	}
 	if info.Size() > 0 {
-		data, readErr := os.ReadFile(path)
+		data, readErr := readBoundedRegularFile(path, limit)
 		if readErr != nil {
+			if strings.Contains(readErr.Error(), "上限") {
+				return fmt.Sprintf("%s: %d B (%s)（超过校验上限，已跳过完整性校验）", label, info.Size(), path), ""
+			}
 			return fmt.Sprintf("%s: 读取失败 (%v)", label, readErr), fmt.Sprintf("%s 读取失败", label)
 		}
 		if len(strings.TrimSpace(string(data))) > 0 && !json.Valid(data) {

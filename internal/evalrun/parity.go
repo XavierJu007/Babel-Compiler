@@ -89,6 +89,18 @@ func validateParityCase(value any) (Record, error) {
 				return nil, fmt.Errorf("json_fields must be a nonempty object")
 			}
 			hasCheck = true
+		case "json_only":
+			b, ok := val.(bool)
+			if !ok {
+				return nil, fmt.Errorf("%s must be a boolean", key)
+			}
+			if b {
+				hasCheck = true
+			}
+		case "exact_case":
+			if _, ok := val.(bool); !ok {
+				return nil, fmt.Errorf("%s must be a boolean", key)
+			}
 		default:
 			return nil, fmt.Errorf("unsupported expected_checks field %q", key)
 		}
@@ -174,11 +186,28 @@ func EvaluateParityChecks(checks Record, responseText string) []string {
 			}
 		}
 	}
-	if expectedFields := object(checks["json_fields"]); len(expectedFields) > 0 {
-		parsed := extractJSONObject(responseText)
-		if parsed == nil {
-			failures = append(failures, "invalid_json_response")
+	jsonOnly, _ := checks["json_only"].(bool)
+	expectedFields := object(checks["json_fields"])
+	if jsonOnly || len(expectedFields) > 0 {
+		exactCase, _ := checks["exact_case"].(bool)
+		var parsed Record
+		if jsonOnly {
+			trimmed := strings.TrimSpace(responseText)
+			if trimmed != "" {
+				if rec, err := DecodeRecord([]byte(trimmed)); err == nil && rec != nil {
+					parsed = rec
+				}
+			}
+			if parsed == nil {
+				failures = append(failures, "non_pure_json_response")
+			}
 		} else {
+			parsed = extractJSONObject(responseText)
+			if parsed == nil {
+				failures = append(failures, "invalid_json_response")
+			}
+		}
+		if parsed != nil && len(expectedFields) > 0 {
 			keys := make([]string, 0, len(expectedFields))
 			for k := range expectedFields {
 				keys = append(keys, k)
@@ -190,7 +219,7 @@ func EvaluateParityChecks(checks Record, responseText string) []string {
 					failures = append(failures, "json_missing:"+k)
 					continue
 				}
-				if !jsonFieldMatches(expectedFields[k], actual) {
+				if !jsonFieldMatchesWithCase(expectedFields[k], actual, exactCase) {
 					failures = append(failures, "json_mismatch:"+k)
 				}
 			}
@@ -249,6 +278,10 @@ func extractJSONObject(raw string) Record {
 }
 
 func jsonFieldMatches(expected, actual any) bool {
+	return jsonFieldMatchesWithCase(expected, actual, false)
+}
+
+func jsonFieldMatchesWithCase(expected, actual any, exactCase bool) bool {
 	if expNum, ok := reportNumber(expected); ok {
 		actNum, actOK := reportNumber(actual)
 		return actOK && math.Abs(expNum-actNum) <= 1e-9
@@ -259,7 +292,13 @@ func jsonFieldMatches(expected, actual any) bool {
 		return ok && exp == act
 	case string:
 		act, ok := actual.(string)
-		return ok && strings.EqualFold(strings.TrimSpace(exp), strings.TrimSpace(act))
+		if !ok {
+			return false
+		}
+		if exactCase {
+			return exp == act
+		}
+		return strings.EqualFold(strings.TrimSpace(exp), strings.TrimSpace(act))
 	default:
 		expBytes, expErr := json.Marshal(expected)
 		actBytes, actErr := json.Marshal(actual)
@@ -777,8 +816,9 @@ func runLiveParity(o parityOptions, consumerChatURL, consumerKey string, cases [
 
 	var compileMS []float64
 	var origTokTotal, compiledTokTotal int64
+	var pairedOrigTokTotal, pairedCompiledTokTotal int64
 	var compileErrors, consumerErrors, skippedBudget int64
-	var origPassedCount, compiledPassedCount int64
+	var origPassedAll, compiledPassedAll int64
 	var preservedCount, improvedCount, regressedCount, bothFailedCount, incompleteCount int64
 
 	for _, out := range outcomes {
@@ -793,22 +833,31 @@ func runLiveParity(o parityOptions, consumerChatURL, consumerKey string, cases [
 		compileErrors += out.compileErrors
 		consumerErrors += out.consumerErrors
 		if out.origPassed {
-			origPassedCount++
+			origPassedAll++
 		}
 		if out.compiledPassed {
-			compiledPassedCount++
+			compiledPassedAll++
 		}
+		isCompletePair := false
 		switch out.parityStatus {
 		case "preserved_pass":
 			preservedCount++
+			isCompletePair = true
 		case "improved_pass":
 			improvedCount++
+			isCompletePair = true
 		case "regressed":
 			regressedCount++
+			isCompletePair = true
 		case "both_failed":
 			bothFailedCount++
+			isCompletePair = true
 		default:
 			incompleteCount++
+		}
+		if isCompletePair && out.hasTokenCounts {
+			pairedOrigTokTotal += out.origTokens
+			pairedCompiledTokTotal += out.compiledTokens
 		}
 		if err := writeRecord(writer, out.rec); err != nil {
 			return nil, err
@@ -817,17 +866,21 @@ func runLiveParity(o parityOptions, consumerChatURL, consumerKey string, cases [
 
 	requests := requestsUsed.Load()
 	evaluatedPairs := preservedCount + improvedCount + regressedCount + bothFailedCount
+	// Paired pass rates use only complete evaluated pairs so incomplete single-sided
+	// runs can never push orig_pass_rate or compiled_pass_rate above 100%.
+	pairedOrigPassed := preservedCount + regressedCount
+	pairedCompiledPassed := preservedCount + improvedCount
 	var origRate, compiledRate, parityRate, sameOrBetterRate, savingsPct any
 	if evaluatedPairs > 0 {
-		origRate = float64(origPassedCount) / float64(evaluatedPairs)
-		compiledRate = float64(compiledPassedCount) / float64(evaluatedPairs)
+		origRate = float64(pairedOrigPassed) / float64(evaluatedPairs)
+		compiledRate = float64(pairedCompiledPassed) / float64(evaluatedPairs)
 		sameOrBetterRate = float64(preservedCount+improvedCount) / float64(evaluatedPairs)
 	}
-	if origPassedCount > 0 {
-		parityRate = float64(preservedCount) / float64(origPassedCount)
+	if pairedOrigPassed > 0 {
+		parityRate = float64(preservedCount) / float64(pairedOrigPassed)
 	}
-	if origTokTotal > 0 {
-		savingsPct = math.Round(float64(origTokTotal-compiledTokTotal)/float64(origTokTotal)*10000) / 100
+	if pairedOrigTokTotal > 0 {
+		savingsPct = math.Round(float64(pairedOrigTokTotal-pairedCompiledTokTotal)/float64(pairedOrigTokTotal)*10000) / 100
 	}
 
 	summary := Record{
@@ -839,8 +892,10 @@ func runLiveParity(o parityOptions, consumerChatURL, consumerKey string, cases [
 		"skipped_by_budget":           skippedBudget,
 		"compile_errors":              compileErrors,
 		"consumer_errors":             consumerErrors,
-		"orig_passed":                 origPassedCount,
-		"compiled_passed":             compiledPassedCount,
+		"orig_passed":                 pairedOrigPassed,
+		"compiled_passed":             pairedCompiledPassed,
+		"orig_passed_all":             origPassedAll,
+		"compiled_passed_all":         compiledPassedAll,
 		"preserved_pass":              preservedCount,
 		"improved_pass":               improvedCount,
 		"regressed":                   regressedCount,
@@ -852,7 +907,9 @@ func runLiveParity(o parityOptions, consumerChatURL, consumerKey string, cases [
 		"same_or_better_rate":         sameOrBetterRate,
 		"original_tokens_total":       origTokTotal,
 		"compiled_tokens_total":       compiledTokTotal,
-		"effective_savings_tokens":    origTokTotal - compiledTokTotal,
+		"paired_original_tokens":      pairedOrigTokTotal,
+		"paired_compiled_tokens":      pairedCompiledTokTotal,
+		"effective_savings_tokens":    pairedOrigTokTotal - pairedCompiledTokTotal,
 		"effective_token_savings_pct": savingsPct,
 		"compile_latency":             computeLatencyStats(compileMS),
 	}

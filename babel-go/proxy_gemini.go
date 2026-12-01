@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,13 +10,18 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
-var geminiQuerySecretRE = regexp.MustCompile(`(?i)([?&](?:key|api_key|token)=)[^&\s"']+`)
+var (
+	geminiQuerySecretRE = regexp.MustCompile(`(?i)([?&](?:key|api_key|api-key|apikey|x-api-key|x-goog-api-key|authorization|token|access_token|auth|secret|sig|signature|password|credential)=)[^&\s"']+`)
+	urlUserinfoSecretRE = regexp.MustCompile(`(://)[^/\s@"']+@`)
+)
 
-// redactURLQuerySecret 脱敏错误信息或 URL 字符串中的 Gemini ?key=... 等凭据查询参数。
+// redactURLQuerySecret 脱敏错误信息或 URL 字符串中的 userinfo 与凭据查询参数。
 func redactURLQuerySecret(raw string) string {
-	return geminiQuerySecretRE.ReplaceAllString(raw, `${1}***[REDACTED]`)
+	cleaned := urlUserinfoSecretRE.ReplaceAllString(raw, `${1}***[REDACTED]@`)
+	return geminiQuerySecretRE.ReplaceAllString(cleaned, `${1}***[REDACTED]`)
 }
 
 // isGeminiGeneratePath 匹配 /v1beta/models/<model>:generateContent 与 :streamGenerateContent。
@@ -89,7 +95,7 @@ func newGeminiSSEUsageSampler() *sseUsageSampler {
 }
 
 func geminiHasCallerAuth(r *http.Request) bool {
-	if strings.TrimSpace(r.Header.Get("x-goog-api-key")) != "" || strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+	if hasEffectiveRequestHeader(r.Header, "x-goog-api-key") || hasEffectiveRequestHeader(r.Header, "Authorization") {
 		return true
 	}
 	return strings.TrimSpace(r.URL.Query().Get("key")) != ""
@@ -155,8 +161,11 @@ func collectGeminiSystemParts(sysObj map[string]any, skipProtect bool, encoding 
 	}
 }
 
-func collectGeminiToolsBlocks(tools []any, skipProtect bool, encoding string, protected *bool, blocks *[]proxyTextBlock, estOrig, estComp *int) {
+func collectGeminiToolsBlocks(ctx context.Context, tools []any, skipProtect bool, encoding string, protected *bool, blocks *[]proxyTextBlock, estOrig, estComp *int) {
 	for _, rawTool := range tools {
+		if len(*blocks) >= maxProxyCollectedBlocks || (ctx != nil && ctx.Err() != nil) {
+			return
+		}
 		toolMap, ok := rawTool.(map[string]any)
 		if !ok {
 			continue
@@ -169,6 +178,9 @@ func collectGeminiToolsBlocks(tools []any, skipProtect bool, encoding string, pr
 			continue
 		}
 		for _, rawDecl := range decls {
+			if len(*blocks) >= maxProxyCollectedBlocks || (ctx != nil && ctx.Err() != nil) {
+				return
+			}
 			declMap, ok := rawDecl.(map[string]any)
 			if !ok {
 				continue
@@ -177,7 +189,7 @@ func collectGeminiToolsBlocks(tools []any, skipProtect bool, encoding string, pr
 			if name == "" {
 				name = "unknown"
 			}
-			label := "tool:" + name
+			label := capToolLabel("tool:" + name)
 			if desc, ok := declMap["description"].(string); ok {
 				if skipProtect {
 					*protected = true
@@ -192,9 +204,9 @@ func collectGeminiToolsBlocks(tools []any, skipProtect bool, encoding string, pr
 			if params, ok := declMap["parameters"].(map[string]any); ok {
 				if skipProtect {
 					*protected = true
-					estimateSchemaDescriptionTokensWithEncoding(params, encoding, 0, estOrig, estComp)
+					estimateSchemaDescriptionTokensWithContext(ctx, params, encoding, 0, estOrig, estComp)
 				} else {
-					collectSchemaBlocksWithEncoding(label, params, encoding, blocks, estOrig, estComp)
+					collectSchemaBlocksWithContext(ctx, label, params, encoding, blocks, estOrig, estComp)
 				}
 			}
 		}
@@ -221,7 +233,11 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 		}
 
 		if contents, ok := payload["contents"].([]any); ok {
+			protectedToolTurns := protectedGeminiToolIndices(contents, opts.keepRecentTurns())
 			for idx, rawItem := range contents {
+				if opts.ctx != nil && opts.ctx.Err() != nil {
+					return
+				}
 				itemMap, ok := rawItem.(map[string]any)
 				if !ok {
 					continue
@@ -234,7 +250,7 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 					if !ok {
 						continue
 					}
-					if opts.compressToolResults && !cachedProtected && idx < len(contents)-opts.keepRecentTurns() {
+					if opts.compressToolResults && !cachedProtected && !protectedToolTurns[idx] {
 						fnResp, ok := partMap["functionResponse"].(map[string]any)
 						if !ok {
 							fnResp, ok = partMap["function_response"].(map[string]any)
@@ -274,14 +290,14 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 		}
 
 		if tools, ok := payload["tools"].([]any); ok {
-			collectGeminiToolsBlocks(tools, cachedProtected, opts.tokenEncoding, &protected, blocks, estOrig, estComp)
+			collectGeminiToolsBlocks(opts.ctx, tools, cachedProtected, opts.tokenEncoding, &protected, blocks, estOrig, estComp)
 		}
 		if protected {
 			proxyMetrics.cachePrefixProtectedTotal.Add(1)
 		}
 	},
 	prepareHeaders: func(dst, src http.Header) {
-		copyProxyRequestHeaders(dst, src)
+		copyProxyRequestHeadersForProtocol(dst, src, "gemini")
 		dst.Set("Content-Type", "application/json")
 	},
 	extractUsage:  extractGeminiUsage,
@@ -313,6 +329,10 @@ func geminiRouteHandler(w http.ResponseWriter, r *http.Request) {
 		writeProxyError(w, "gemini", http.StatusLoopDetected, "invalid_request_error", "代理上游地址指向当前 Babel 自身监听地址，已拒绝循环转发")
 		return
 	}
+	reqStartedAt := time.Now()
 	proxyMetrics.passthroughTotal.Add(1)
-	streamPassthroughRequestWithStatus(w, r, "gemini", targetURL, "passthrough", nil)
+	status := streamPassthroughBodyWithStatus(w, r, "gemini", targetURL, "passthrough", r.Body, r.ContentLength, nil)
+	if status < 200 || status >= 300 {
+		emitProxyTerminalLog("gemini", "upstream_error", 0, 0, 0, 0, status, time.Since(reqStartedAt).Milliseconds())
+	}
 }

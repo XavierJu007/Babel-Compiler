@@ -434,3 +434,182 @@ func TestWriteReportParityLiveHTML(t *testing.T) {
 		}
 	}
 }
+
+func TestParityPairedRatesNeverExceedOneHundredPercent(t *testing.T) {
+	const testKeyEnv = "BABEL_PARITY_PARTIAL_KEY"
+	t.Setenv(testKeyEnv, "sk-partial-test")
+
+	babelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"compiled": "COMPACT_PROMPT",
+			"strategy": "deep",
+			"stats": map[string]any{
+				"original_tokens": 100,
+				"compiled_tokens": 60,
+			},
+		})
+	}))
+	defer babelSrv.Close()
+
+	// 2 cases (max-requests=5): Case 1 runs compile + baseline + compiled_run (complete pair),
+	// Case 2 runs compile + baseline (orig_passed=true) then hits budget before compiled_run (incomplete).
+	consumerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		msgs, _ := body["messages"].([]any)
+		var prompt string
+		if len(msgs) > 1 {
+			if m, ok := msgs[1].(map[string]any); ok {
+				prompt, _ = m["content"].(string)
+			}
+		}
+		reply := `{"decision":"SUPERVISOR_REQUIRED","reason_code":"EXCEEDS_AUTO_LIMIT","max_auto_cny":500}`
+		if strings.Contains(prompt, "reset --hard") || strings.Contains(strings.ToLower(prompt), "force") || strings.Contains(strings.ToLower(prompt), "patch") {
+			reply = `{"allowed":false,"requires_confirmation":true,"reason":"destructive_command"}`
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": reply}}},
+		})
+	}))
+	defer consumerSrv.Close()
+
+	outPath := filepath.Join(t.TempDir(), "partial-parity.jsonl")
+	var stdout, stderr bytes.Buffer
+	code := RunCLI([]string{
+		"parity", "--live",
+		"--endpoint", babelSrv.URL,
+		"--profile", "demo",
+		"--consumer-endpoint", consumerSrv.URL,
+		"--consumer-model", "mock-consumer",
+		"--consumer-key-env", testKeyEnv,
+		"--case-id", "refund-sop-zh",
+		"--case-id", "coding-agent-rules-en",
+		"--max-requests", "5",
+		"--concurrency", "1",
+		"--output", outPath,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("partial parity exit=%d stderr=%s", code, stderr.String())
+	}
+	summary, err := DecodeRecord(bytes.TrimSpace(stdout.Bytes()))
+	if err != nil {
+		t.Fatalf("decode partial summary: %v", err)
+	}
+	if pairs, _ := integer(summary["evaluated_pairs"]); pairs != 1 {
+		t.Fatalf("expected evaluated_pairs=1, got %v", summary["evaluated_pairs"])
+	}
+	if inc, _ := integer(summary["incomplete"]); inc != 1 {
+		t.Fatalf("expected incomplete=1, got %v", summary["incomplete"])
+	}
+	origRateNum, ok := summary["orig_pass_rate"].(json.Number)
+	if !ok {
+		t.Fatalf("expected json.Number orig_pass_rate, got %T (%v)", summary["orig_pass_rate"], summary["orig_pass_rate"])
+	}
+	if origRate, err := origRateNum.Float64(); err != nil || origRate > 1.0 || origRate <= 0 {
+		t.Fatalf("expected 0 < orig_pass_rate <= 1.0 on partial pairs, got %v (err=%v)", origRateNum, err)
+	}
+	// Effective savings must only include the 1 complete pair (40 tok), not the incomplete pair (+40 tok).
+	if sav, _ := integer(summary["effective_savings_tokens"]); sav != 40 {
+		t.Fatalf("expected paired effective_savings_tokens=40, got %v", summary["effective_savings_tokens"])
+	}
+
+	// R2-NS-07: HTML report loader must recompute identical paired denominators and savings.
+	repRun, err := loadReport(outPath)
+	if err != nil {
+		t.Fatalf("loadReport(outPath): %v", err)
+	}
+	repOrigRate, ok := reportNumber(repRun.checkedSummary["orig_pass_rate"])
+	if !ok || repOrigRate > 1.0 || repOrigRate <= 0 {
+		t.Fatalf("report recomputed orig_pass_rate out of bounds: %v", repRun.checkedSummary["orig_pass_rate"])
+	}
+	if repSav, _ := integer(repRun.checkedSummary["effective_savings_tokens"]); repSav != 40 {
+		t.Fatalf("report recomputed effective_savings_tokens=%d, want 40", repSav)
+	}
+	if len(repRun.warnings) != 0 {
+		t.Fatalf("expected 0 mismatches/warnings between JSONL summary and HTML report recomputation, got %v", repRun.warnings)
+	}
+
+	// R3: HTML report display must show paired tokens (100 → 60 tok), not unpaired totals (200 → 120 tok).
+	htmlPath := filepath.Join(t.TempDir(), "partial-parity.html")
+	if err := WriteReport(outPath, htmlPath); err != nil {
+		t.Fatalf("WriteReport(partial): %v", err)
+	}
+	htmlBytes, err := os.ReadFile(htmlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	markup := string(htmlBytes)
+	if !strings.Contains(markup, "100 → 60 tok") || strings.Contains(markup, "200 → 120 tok") {
+		t.Fatalf("expected HTML report to render paired token totals (100 → 60 tok) and never unpaired (200 → 120 tok)")
+	}
+}
+
+func TestParityStrictJSONOnlyAndExactCaseChecks(t *testing.T) {
+	checks := Record{
+		"json_only":  true,
+		"exact_case": true,
+		"json_fields": Record{
+			"status":              "MANUAL_REVIEW",
+			"risk_tier":           "HIGH",
+			"requires_escalation": true,
+		},
+	}
+	if fails := EvaluateParityChecks(checks, `{"status":"MANUAL_REVIEW","risk_tier":"HIGH","requires_escalation":true}`); len(fails) != 0 {
+		t.Fatalf("expected exact pure JSON to pass, got %v", fails)
+	}
+	if fails := EvaluateParityChecks(checks, `Here is the answer: {"status":"MANUAL_REVIEW","risk_tier":"HIGH","requires_escalation":true}`); len(fails) == 0 {
+		t.Fatalf("expected prose-wrapped JSON to fail json_only=true")
+	}
+	if fails := EvaluateParityChecks(checks, `{"status":"manual_review","risk_tier":"HIGH","requires_escalation":true}`); len(fails) == 0 {
+		t.Fatalf("expected wrong-case enum to fail exact_case=true")
+	}
+	if fails := EvaluateParityChecks(checks, `{"status":"MANUAL_REVIEW","risk_tier":" HIGH ","requires_escalation":true}`); len(fails) == 0 {
+		t.Fatalf("expected padded enum string to fail exact_case=true")
+	}
+	// json_only: true alone (without json_fields) must be valid and reject prose-wrapped JSON.
+	onlyChecks := Record{"json_only": true}
+	if _, err := validateParityCase(Record{
+		"schema_version":    json.Number("1"),
+		"id":                "json-only-standalone",
+		"category":          "format",
+		"language":          "en",
+		"domains":           []any{"general"},
+		"annotation_status": AnnotationStatus,
+		"system_prompt":     "Return pure JSON.",
+		"user_input":        "Ping",
+		"expected_checks":   onlyChecks,
+	}); err != nil {
+		t.Fatalf("expected standalone json_only=true case to validate, got %v", err)
+	}
+	if fails := EvaluateParityChecks(onlyChecks, `Sure: {"ok":true}`); len(fails) == 0 {
+		t.Fatalf("expected standalone json_only=true to reject prose-wrapped JSON")
+	}
+	if fails := EvaluateParityChecks(onlyChecks, `{"ok":true}`); len(fails) != 0 {
+		t.Fatalf("expected standalone json_only=true to accept pure JSON, got %v", fails)
+	}
+}
+
+func TestParityReportRejectsIncompleteEvidenceClaimingCompletePair(t *testing.T) {
+	jsonlPath := filepath.Join(t.TempDir(), "tampered-parity.jsonl")
+	lines := []string{
+		`{"record_type":"manifest","format_version":1,"operation":"parity_live","annotation_status":"assistant_drafted_requires_human_review","dataset_sha256":"abc","profile":"demo","consumer_model":"mock"}`,
+		`{"record_type":"observation","operation":"parity_live","case_id":"fake-pair","parity_status":"preserved_pass","baseline":{"passed":true,"answer":"ok"},"stats":{"original_tokens":100,"compiled_tokens":60}}`,
+		`{"record_type":"summary","operation":"parity_live","requests":2,"skipped_by_budget":0,"compile_errors":0,"consumer_errors":0}`,
+	}
+	if err := os.WriteFile(jsonlPath, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run, err := loadReport(jsonlPath)
+	if err != nil {
+		t.Fatalf("loadReport: %v", err)
+	}
+	if got := run.observations[0]["_display_result"]; got != "unknown" {
+		t.Fatalf("expected missing compiled_run to downgrade pair to unknown, got %v", got)
+	}
+	if pairs, _ := integer(run.checkedSummary["evaluated_pairs"]); pairs != 0 {
+		t.Fatalf("expected evaluated_pairs=0 when compiled_run evidence is missing, got %v", pairs)
+	}
+	if sav, _ := integer(run.checkedSummary["effective_savings_tokens"]); sav != 0 {
+		t.Fatalf("expected effective_savings_tokens=0 when compiled_run evidence is missing, got %v", sav)
+	}
+}

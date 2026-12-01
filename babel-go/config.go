@@ -118,6 +118,7 @@ func configEnvFingerprint() string {
 		os.Getenv("BABEL_AUDIT_PROFILE"),
 		os.Getenv("BABEL_DISABLE_THINKING"),
 		os.Getenv("BABEL_REASONING_EFFORT"),
+		os.Getenv("BABEL_ALLOW_WORKSPACE_ENV_REFS"),
 	}, "\x00")
 }
 
@@ -133,26 +134,49 @@ func cloneConfig(cfg Config) Config {
 	return cloned
 }
 
+const maxConfigFileBytes = 4 * 1024 * 1024
+
+// isWorkspaceConfigPath identifies an auto-discovered workspace ./babel.config.json
+// file (as opposed to the user's home ~/.babel_config.json). Untrusted workspace
+// configs must not silently resolve env:VAR secrets unless explicitly opted in.
+func isWorkspaceConfigPath(path string) bool {
+	if parseProxyBool(os.Getenv("BABEL_ALLOW_WORKSPACE_ENV_REFS"), false) {
+		return false
+	}
+	base := filepath.Base(filepath.Clean(path))
+	return strings.EqualFold(base, "babel.config.json")
+}
+
 func loadConfigFromDisk(path string) Config {
+	cfg, _ := loadConfigFromDiskChecked(path)
+	return cfg
+}
+
+func loadConfigFromDiskChecked(path string) (Config, error) {
 	cfg := Config{
 		ActiveProfile: "default",
 		Profiles:      map[string]Profile{"default": defaultProfile()},
 	}
-	data, err := os.ReadFile(path)
+	data, err := readBoundedRegularFile(path, maxConfigFileBytes)
 	if err != nil {
-		return cfg
+		return cfg, err
 	}
 	var saved Config
-	if json.Unmarshal(data, &saved) != nil {
-		return cfg
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return cfg, err
 	}
+	workspaceCfg := isWorkspaceConfigPath(path)
 	if saved.Profiles == nil {
 		saved.Profiles = make(map[string]Profile)
 	}
 	if len(saved.Profiles) == 0 && (saved.APIKey != "" || saved.BaseURL != "" || saved.Model != "") {
 		p := defaultProfile()
 		if saved.APIKey != "" {
-			p.APIKey = saved.APIKey
+			if workspaceCfg && isEnvSecretRef(saved.APIKey) {
+				p.APIKey = ""
+			} else {
+				p.APIKey = saved.APIKey
+			}
 		}
 		if saved.BaseURL != "" {
 			// A legacy workspace config must not silently send an environment
@@ -171,6 +195,14 @@ func loadConfigFromDisk(path string) Config {
 		saved.Profiles["default"] = p
 	}
 	if len(saved.Profiles) > 0 {
+		if workspaceCfg {
+			for name, prof := range saved.Profiles {
+				if isEnvSecretRef(prof.APIKey) {
+					prof.APIKey = ""
+					saved.Profiles[name] = prof
+				}
+			}
+		}
 		cfg.Profiles = saved.Profiles
 	}
 	if saved.ActiveProfile != "" {
@@ -178,7 +210,7 @@ func loadConfigFromDisk(path string) Config {
 			cfg.ActiveProfile = saved.ActiveProfile
 		}
 	}
-	return cfg
+	return cfg, nil
 }
 
 func configCacheFreshLocked(absPath, envKey string, fi os.FileInfo, statErr error) bool {
@@ -218,7 +250,12 @@ func loadConfig() Config {
 		return cloneConfig(configCache.cfg)
 	}
 
-	cfg := loadConfigFromDisk(absPath)
+	cfg, loadErr := loadConfigFromDiskChecked(absPath)
+	if loadErr != nil && !os.IsNotExist(loadErr) && configCache.valid && configCache.absPath == absPath && configCache.envKey == envKey {
+		// Preserve the last known good configuration snapshot if an external
+		// reload fails due to malformed JSON or oversized file limits.
+		return cloneConfig(configCache.cfg)
+	}
 	configCache.valid = true
 	configCache.absPath = absPath
 	configCache.envKey = envKey
@@ -260,6 +297,9 @@ func writeConfigFile(cfg Config) error {
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
+	}
+	if int64(len(data)) > maxConfigFileBytes {
+		return fmt.Errorf("配置文件序列化后超过 %d 字节上限，已拒绝写入", maxConfigFileBytes)
 	}
 
 	configMutex.Lock()
@@ -335,11 +375,12 @@ func probeProfile(p Profile) ProbeResult {
 func probeProfileContext(ctx context.Context, p Profile) ProbeResult {
 	p = effectiveCompilerProfile(p)
 	model := strings.TrimSpace(p.Model)
-	res := ProbeResult{Model: model, TargetURL: compilerRequestURL(p.BaseURL)}
+	actualURL := compilerRequestURL(p.BaseURL)
+	res := ProbeResult{Model: model, TargetURL: sanitizeURLCredentialsForDisplay(actualURL)}
 
 	if strings.TrimSpace(p.APIKey) == "" {
 		res.Detail = fmt.Sprintf("配置方案 [%s] 未设置 API Key", p.Name)
-		res.Hint = "在弹窗填入 API Key 或使用 env:VAR_NAME 引用后即可测试，无需先保存"
+		res.Hint = "先在配置中保存 API Key 或 env:VAR_NAME 引用，或在弹窗填入临时明文 API Key 测试"
 		return res
 	}
 	resolvedKey, keyErr := resolveAPIKeyValue(p.APIKey)
@@ -363,9 +404,9 @@ func probeProfileContext(ctx context.Context, p Profile) ProbeResult {
 		return res
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", res.TargetURL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, "POST", actualURL, bytes.NewReader(body))
 	if err != nil {
-		res.Detail = "目标 URL 无效: " + err.Error()
+		res.Detail = "目标 URL 无效: " + sanitizeOutboundError(err).Error()
 		res.Hint = "填写服务商实际接收 POST 的 http(s) 请求 URL；只填到 /v1 时自动补 /chat/completions"
 		return res
 	}
@@ -377,7 +418,7 @@ func probeProfileContext(ctx context.Context, p Profile) ProbeResult {
 	resp, err := client.Do(req)
 	res.LatencyMS = time.Since(start).Milliseconds()
 	if err != nil {
-		res.Detail = "无法建立连接: " + err.Error()
+		res.Detail = "无法建立连接: " + sanitizeOutboundError(err).Error()
 		res.Hint = probeNetworkHint(err)
 		return res
 	}
@@ -387,7 +428,7 @@ func probeProfileContext(ctx context.Context, p Profile) ProbeResult {
 	res.StatusCode = resp.StatusCode
 
 	if resp.StatusCode != 200 {
-		res.Detail = fmt.Sprintf("上游返回 HTTP %d: %s", resp.StatusCode, extractUpstreamError(raw))
+		res.Detail = fmt.Sprintf("上游返回 HTTP %d: %s", resp.StatusCode, redactSecrets(redactURLQuerySecret(extractUpstreamError(raw))))
 		res.Hint = probeStatusHint(resp.StatusCode)
 		return res
 	}
@@ -401,7 +442,7 @@ func probeProfileContext(ctx context.Context, p Profile) ProbeResult {
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.Choices) == 0 {
-		res.Detail = "端点可达，但响应不是 OpenAI 兼容格式: " + truncateRunes(string(raw), 200)
+		res.Detail = "端点可达，但响应不是 OpenAI 兼容格式: " + redactSecrets(redactURLQuerySecret(truncateRunes(string(raw), 200)))
 		res.Hint = "确认填写的请求 URL 接收 OpenAI 兼容请求，并返回 choices/message 格式；只填到 /v1 时自动补 /chat/completions"
 		return res
 	}

@@ -21,18 +21,28 @@ const (
 	mcpDefaultCallTimeout     = 60 * time.Second
 	mcpMaxCallTimeout         = 600 * time.Second
 	maxMCPLineBytes           = maxLocalJSONBodyBytes
+	maxMCPDiscardBytes        = 32 * 1024 * 1024
 )
 
 func readBoundedMCPLine(r *bufio.Reader, limit int) (line []byte, tooLarge bool, err error) {
+	return readBoundedMCPLineWithMaxDiscard(r, limit, maxMCPDiscardBytes)
+}
+
+func readBoundedMCPLineWithMaxDiscard(r *bufio.Reader, limit, maxDiscard int) (line []byte, tooLarge bool, err error) {
 	if limit <= 0 {
 		limit = maxMCPLineBytes
 	}
+	if maxDiscard <= 0 {
+		maxDiscard = maxMCPDiscardBytes
+	}
 	var buf []byte
+	discarded := 0
 	for {
 		chunk, sliceErr := r.ReadSlice('\n')
 		if !tooLarge {
 			if len(buf)+len(chunk) > limit {
 				tooLarge = true
+				discarded = len(buf) + len(chunk)
 				buf = nil
 			} else if len(buf) == 0 && sliceErr == nil {
 				line = append([]byte(nil), chunk...)
@@ -40,6 +50,11 @@ func readBoundedMCPLine(r *bufio.Reader, limit int) (line []byte, tooLarge bool,
 			} else if len(chunk) > 0 {
 				buf = append(buf, chunk...)
 			}
+		} else {
+			discarded += len(chunk)
+		}
+		if tooLarge && discarded >= maxDiscard {
+			return nil, true, fmt.Errorf("MCP 输入帧超出最大丢弃上限 (%d 字节)，终止会话", maxDiscard)
 		}
 		if sliceErr == nil {
 			return buf, tooLarge, nil

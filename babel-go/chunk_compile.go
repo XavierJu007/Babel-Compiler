@@ -386,9 +386,10 @@ func runParallelChunkGenerationWithOptions(ctx context.Context, p Profile, diale
 						}
 					}
 				}
-				chunkKey := makeChunkCacheKey(dialect, p, chunks[idx], chunkRole, englishOnly, chunkHint)
+				chunkKey := ""
 				cacheHit := false
 				if !noCache {
+					chunkKey = makeChunkCacheKey(dialect, p, chunks[idx], chunkRole, englishOnly, chunkHint)
 					cacheMutex.RLock()
 					cachedEntry, ok := diskCache[chunkKey]
 					cacheMutex.RUnlock()
@@ -398,7 +399,7 @@ func runParallelChunkGenerationWithOptions(ctx context.Context, p Profile, diale
 						nowUnix := time.Now().Unix()
 						if nowUnix-cachedEntry.LastAccess >= 30 {
 							cacheMutex.Lock()
-							if current, exists := diskCache[chunkKey]; exists && current.Compiled != "" {
+							if current, exists := diskCache[chunkKey]; exists && current.Compiled != "" && nowUnix-current.LastAccess >= 30 {
 								current.LastAccess = nowUnix
 								diskCache[chunkKey] = current
 							}
@@ -419,6 +420,7 @@ func runParallelChunkGenerationWithOptions(ctx context.Context, p Profile, diale
 					}
 					if !acquired {
 						errs[idx] = fmt.Errorf("编译并发队列繁忙，分块编译已中止")
+						cancel()
 						return
 					}
 					results[idx], errs[idx] = generateBabelCandidateWithHint(chunkCtx, p, dialect, chunks[idx], chunkHint)

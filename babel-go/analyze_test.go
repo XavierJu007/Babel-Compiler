@@ -144,7 +144,7 @@ func TestCLIAnalyzeAndHTTPAnalyzeWithoutAPIKey(t *testing.T) {
 	}
 
 	// HTTP POST /api/analyze (loopback, 0 LLM calls)
-	req := httptest.NewRequest(http.MethodPost, "/api/analyze", strings.NewReader(`{"text":"<!-- comment -->\nRun full unit test suite and never commit secrets.","token_encoding":"o200k_base"}`))
+	req := httptest.NewRequest(http.MethodPost, "/api/analyze", strings.NewReader(`{"text":"────────────────────────────────\n\nPlease note that   run full unit test suite and never commit secrets.","token_encoding":"o200k_base"}`))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	newServerMux().ServeHTTP(rec, req)

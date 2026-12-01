@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 var proxyStreamBufPool = sync.Pool{
@@ -312,16 +314,23 @@ func proxyROISummaryForProfile(p Profile) map[string]any {
 		return math.Round(v*1e6) / 1e6
 	}
 	pricingConfigured := p.CompilerInputUSDPer1M > 0 || p.CompilerOutputUSDPer1M > 0 || p.ConsumerInputUSDPer1M > 0
-	compilerCostUSD := roundUSD((float64(compIn)*p.CompilerInputUSDPer1M + float64(compOut)*p.CompilerOutputUSDPer1M) / 1e6)
-	consumerGrossSavedUSD := roundUSD(float64(adoptedSaved) * p.ConsumerInputUSDPer1M / 1e6)
-	upstreamCacheSavedUSD := roundUSD(float64(upstreamCached) * p.ConsumerInputUSDPer1M * p.CacheReadDiscount / 1e6)
-	netSavedUSD := roundUSD(consumerGrossSavedUSD + upstreamCacheSavedUSD - compilerCostUSD)
+	rawCompilerCostUSD := (float64(compIn)*p.CompilerInputUSDPer1M + float64(compOut)*p.CompilerOutputUSDPer1M) / 1e6
+	rawGrossSavedUSD := float64(adoptedSaved) * p.ConsumerInputUSDPer1M / 1e6
+	rawUpstreamCacheSavedUSD := float64(upstreamCached) * p.ConsumerInputUSDPer1M * p.CacheReadDiscount / 1e6
+	// Compute net USD, ROI multiple, and break-even from unrounded values so
+	// sub-microdollar deficits never round to 0 and falsely claim break-even.
+	rawNetSavedUSD := rawGrossSavedUSD - rawCompilerCostUSD
+	compilerCostUSD := roundUSD(rawCompilerCostUSD)
+	consumerGrossSavedUSD := roundUSD(rawGrossSavedUSD)
+	upstreamCacheSavedUSD := roundUSD(rawUpstreamCacheSavedUSD)
+	netSavedUSD := roundUSD(rawNetSavedUSD)
+	combinedSavedUSD := roundUSD(rawNetSavedUSD + rawUpstreamCacheSavedUSD)
 
 	var roiMultiple any
-	if pricingConfigured && compilerCostUSD > 0 {
-		roiMultiple = math.Round(((consumerGrossSavedUSD+upstreamCacheSavedUSD)/compilerCostUSD)*100) / 100
+	if pricingConfigured && rawCompilerCostUSD > 0 {
+		roiMultiple = math.Round((rawGrossSavedUSD/rawCompilerCostUSD)*100) / 100
 	}
-	costBreakEven := pricingConfigured && (adoptedSaved > 0 || upstreamCached > 0) && netSavedUSD >= 0
+	costBreakEven := pricingConfigured && adoptedSaved > 0 && rawNetSavedUSD >= 0
 
 	return map[string]any{
 		"adopted_saved_tokens":           adoptedSaved,
@@ -336,9 +345,12 @@ func proxyROISummaryForProfile(p Profile) map[string]any {
 		"break_even_reached":             adoptedSaved > 0 && netSaved >= 0,
 		"pricing_configured":             pricingConfigured,
 		"compiler_cost_usd":              compilerCostUSD,
+		"compiler_cost_usd_exact":        rawCompilerCostUSD,
 		"consumer_gross_saved_usd":       consumerGrossSavedUSD,
 		"upstream_cache_saved_usd":       upstreamCacheSavedUSD,
 		"net_saved_usd":                  netSavedUSD,
+		"net_saved_usd_exact":            rawNetSavedUSD,
+		"combined_saved_usd":             combinedSavedUSD,
 		"roi_multiple":                   roiMultiple,
 		"cost_break_even_reached":        costBreakEven,
 		"token_encoding":                 normalizeTokenEncoding(p.TokenEncoding),
@@ -359,7 +371,7 @@ type proxyUpstreamUsage struct {
 }
 
 func setDiagnosticHeader(h http.Header, key, val string) {
-	if val == "" || h.Get(key) != "" {
+	if val == "" {
 		return
 	}
 	h.Set(key, val)
@@ -613,7 +625,7 @@ func copyProxyRequestHeaders(dst, src http.Header) {
 		if isHopByHopHeader(ck, connTokens) || isBabelControlHeader(ck) {
 			continue
 		}
-		if ck == "Host" || ck == "Content-Length" || ck == "Accept-Encoding" || ck == "Origin" || strings.HasPrefix(ck, "Sec-Fetch-") {
+		if ck == "Host" || ck == "Content-Length" || ck == "Accept-Encoding" || ck == "Origin" || ck == "Cookie" || strings.HasPrefix(ck, "Sec-Fetch-") {
 			continue
 		}
 		for _, v := range vals {
@@ -623,12 +635,17 @@ func copyProxyRequestHeaders(dst, src http.Header) {
 }
 
 // copyProxyResponseHeaders forwards upstream response headers while stripping
-// hop-by-hop headers and Content-Length (framing is managed by net/http).
+// hop-by-hop headers, Content-Length, browser cookie/CORS directives, and any
+// upstream-supplied X-Babel-* diagnostic headers.
 func copyProxyResponseHeaders(dst, src http.Header) {
 	connTokens := connectionHeaderTokens(src)
 	for k, vals := range src {
 		ck := http.CanonicalHeaderKey(k)
-		if isHopByHopHeader(ck, connTokens) || ck == "Content-Length" {
+		if isHopByHopHeader(ck, connTokens) || ck == "Content-Length" || ck == "Set-Cookie" {
+			continue
+		}
+		lower := strings.ToLower(ck)
+		if strings.HasPrefix(lower, "x-babel-") || strings.HasPrefix(lower, "access-control-") {
 			continue
 		}
 		for _, v := range vals {
@@ -741,23 +758,43 @@ func proxyMaxCompileBodyLimit() int64 {
 	return maxLocalJSONBodyBytes
 }
 
+func normalizePortNumber(port string) string {
+	n, err := strconv.Atoi(strings.TrimSpace(port))
+	if err != nil || n < 1 || n > 65535 {
+		return ""
+	}
+	return strconv.Itoa(n)
+}
+
+func normalizeLoopbackAuthority(rawHost, rawPort string) (string, string, bool) {
+	host := strings.ToLower(strings.TrimSpace(rawHost))
+	if host == "" {
+		return "", "", false
+	}
+	if strings.EqualFold(host, "localhost") {
+		host = "127.0.0.1"
+	} else if addr, ok := parseOutboundIP(host); ok {
+		if !addr.IsLoopback() {
+			return "", "", false
+		}
+		host = addr.String()
+	} else {
+		return "", "", false
+	}
+	port := normalizePortNumber(rawPort)
+	if port == "" {
+		return "", "", false
+	}
+	return host, port, true
+}
+
 func isProxySelfTarget(r *http.Request, targetURL string) bool {
-	if r == nil || strings.TrimSpace(r.Host) == "" {
+	if r == nil {
 		return false
 	}
 	u, err := url.Parse(strings.TrimSpace(targetURL))
 	if err != nil || u.Hostname() == "" {
 		return false
-	}
-	targetHost := strings.ToLower(u.Hostname())
-	if !isOutboundLoopback(targetHost) {
-		return false
-	}
-	if strings.EqualFold(targetHost, "localhost") {
-		targetHost = "127.0.0.1"
-	}
-	if ip := net.ParseIP(targetHost); ip != nil {
-		targetHost = ip.String()
 	}
 	targetPort := u.Port()
 	if targetPort == "" {
@@ -767,17 +804,36 @@ func isProxySelfTarget(r *http.Request, targetURL string) bool {
 			targetPort = "80"
 		}
 	}
+	targetHost, normTargetPort, ok := normalizeLoopbackAuthority(u.Hostname(), targetPort)
+	if !ok {
+		return false
+	}
+	// 1. Check actual TCP listener address from server context (immune to Host alias/zero-padding).
+	if localAddr, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && localAddr != nil {
+		if lHost, lPort, splitErr := net.SplitHostPort(localAddr.String()); splitErr == nil {
+			if normLHost, normLPort, lOK := normalizeLoopbackAuthority(lHost, lPort); lOK {
+				if targetHost == normLHost && normTargetPort == normLPort {
+					return true
+				}
+			}
+		}
+	}
+	// 2. Fallback to incoming request Host header (covers httptest/unit tests without LocalAddrContextKey).
+	if strings.TrimSpace(r.Host) == "" {
+		return false
+	}
 	reqHost, reqPort, ok := localRequestAuthority(r.Host)
 	if !ok {
 		return false
 	}
-	if strings.EqualFold(reqHost, "localhost") {
-		reqHost = "127.0.0.1"
-	}
 	if r.TLS != nil && !strings.Contains(r.Host, ":") {
 		reqPort = "443"
 	}
-	return targetHost == reqHost && targetPort == reqPort
+	normReqHost, normReqPort, ok := normalizeLoopbackAuthority(reqHost, reqPort)
+	if !ok {
+		return false
+	}
+	return targetHost == normReqHost && normTargetPort == normReqPort
 }
 
 // buildV1PassthroughURL maps an arbitrary /v1/... request path onto upstreamBase
@@ -807,8 +863,41 @@ func buildV1PassthroughURL(upstreamBase, reqPath, rawQuery string) (string, erro
 	return mergeRequestQuery(u.String(), rawQuery), nil
 }
 
+// hasEffectiveRequestHeader returns true when name is non-empty AND will not be
+// stripped as a hop-by-hop header nominated in the incoming Connection header.
+func hasEffectiveRequestHeader(h http.Header, name string) bool {
+	if strings.TrimSpace(h.Get(name)) == "" {
+		return false
+	}
+	connTokens := connectionHeaderTokens(h)
+	return !isHopByHopHeader(http.CanonicalHeaderKey(name), connTokens)
+}
+
+func copyProxyRequestHeadersForProtocol(dst, src http.Header, protocol string) {
+	copyProxyRequestHeaders(dst, src)
+	switch protocol {
+	case "openai":
+		dst.Del("X-Api-Key")
+		dst.Del("X-Goog-Api-Key")
+	case "anthropic":
+		dst.Del("Api-Key")
+		dst.Del("X-Goog-Api-Key")
+	case "gemini":
+		dst.Del("Api-Key")
+		dst.Del("X-Api-Key")
+	}
+}
+
+func proxyForwardContext(r *http.Request) context.Context {
+	ctx := r.Context()
+	if la, ok := ctx.Value(http.LocalAddrContextKey).(net.Addr); ok && la != nil {
+		return withProxyLocalAddr(ctx, la.String())
+	}
+	return ctx
+}
+
 func inferOpenAIBaseFromCompilerURL(raw string) string {
-	resolved := compilerRequestURL(raw)
+	resolved := stripAuthQueryParams(compilerRequestURL(raw))
 	u, err := url.Parse(resolved)
 	if err != nil || u.Host == "" {
 		return ""
@@ -830,8 +919,109 @@ func streamPassthroughRequestWithStatus(w http.ResponseWriter, r *http.Request, 
 	streamPassthroughBodyWithStatus(w, r, protocol, targetURL, babelStatus, r.Body, r.ContentLength, extraHeaders)
 }
 
+func proxyStreamWriteTimeout() time.Duration {
+	if raw, ok := os.LookupEnv("BABEL_PROXY_STREAM_WRITE_TIMEOUT"); ok {
+		trimmed := strings.TrimSpace(raw)
+		if v, err := time.ParseDuration(trimmed); err == nil && v > 0 {
+			return v
+		}
+	}
+	return 30 * time.Second
+}
+
+type proxyDeadlineWriter struct {
+	w                 http.ResponseWriter
+	rc                *http.ResponseController
+	timeout           time.Duration
+	refreshEvery      time.Duration
+	lastDeadlineSet   time.Time
+	deadlineSupported bool
+}
+
+func newProxyDeadlineWriter(w http.ResponseWriter, timeout time.Duration) *proxyDeadlineWriter {
+	return &proxyDeadlineWriter{
+		w:                 w,
+		rc:                http.NewResponseController(w),
+		timeout:           timeout,
+		refreshEvery:      timeout / 4,
+		deadlineSupported: timeout > 0,
+	}
+}
+
+func (pw *proxyDeadlineWriter) ensureDeadline() error {
+	if !pw.deadlineSupported {
+		return nil
+	}
+	now := time.Now()
+	if !pw.lastDeadlineSet.IsZero() && pw.refreshEvery > 0 && now.Sub(pw.lastDeadlineSet) < pw.refreshEvery {
+		return nil
+	}
+	if err := pw.rc.SetWriteDeadline(now.Add(pw.timeout)); err != nil {
+		if errors.Is(err, http.ErrNotSupported) {
+			pw.deadlineSupported = false
+			return nil
+		}
+		return err
+	}
+	pw.lastDeadlineSet = now
+	return nil
+}
+
+func (pw *proxyDeadlineWriter) WriteAndFlush(chunk []byte) error {
+	if err := pw.ensureDeadline(); err != nil {
+		return err
+	}
+	if len(chunk) > 0 {
+		if _, err := pw.w.Write(chunk); err != nil {
+			return err
+		}
+	}
+	if err := pw.rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return nil
+}
+
+// writeAndFlushProxyChunk applies a downstream write deadline and uses
+// http.ResponseController.Flush so stalled or disconnected clients immediately
+// abort forwarding and close the upstream response body.
+func writeAndFlushProxyChunk(w http.ResponseWriter, chunk []byte, writeTimeout time.Duration) error {
+	return newProxyDeadlineWriter(w, writeTimeout).WriteAndFlush(chunk)
+}
+
+// copyProxyBodyWithWriteDeadline streams a non-SSE upstream response body to the
+// downstream client with an amortized write deadline so slow or stalled clients
+// cannot pin handler goroutines indefinitely without calling SetWriteDeadline on every chunk.
+func copyProxyBodyWithWriteDeadline(w http.ResponseWriter, src io.Reader, capture io.Writer, writeTimeout time.Duration) error {
+	pw := newProxyDeadlineWriter(w, writeTimeout)
+	bufPtr := proxyStreamBufPool.Get().(*[]byte)
+	defer proxyStreamBufPool.Put(bufPtr)
+	buf := *bufPtr
+	for {
+		n, readErr := src.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			if err := pw.ensureDeadline(); err != nil {
+				return err
+			}
+			if _, writeErr := w.Write(chunk); writeErr != nil {
+				return writeErr
+			}
+			if capture != nil {
+				_, _ = capture.Write(chunk)
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return nil
+			}
+			return readErr
+		}
+	}
+}
+
 func streamPassthroughBodyWithStatus(w http.ResponseWriter, r *http.Request, protocol, targetURL, babelStatus string, body io.Reader, contentLength int64, extraHeaders func(http.Header)) int {
-	proxyReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, body)
+	proxyReq, err := http.NewRequestWithContext(proxyForwardContext(r), r.Method, targetURL, body)
 	if err != nil {
 		writeProxyError(w, protocol, http.StatusInternalServerError, "api_error", err.Error())
 		return http.StatusInternalServerError
@@ -839,7 +1029,7 @@ func streamPassthroughBodyWithStatus(w http.ResponseWriter, r *http.Request, pro
 	if contentLength >= 0 {
 		proxyReq.ContentLength = contentLength
 	}
-	copyProxyRequestHeaders(proxyReq.Header, r.Header)
+	copyProxyRequestHeadersForProtocol(proxyReq.Header, r.Header, protocol)
 	if extraHeaders != nil {
 		extraHeaders(proxyReq.Header)
 	}
@@ -852,32 +1042,40 @@ func streamPassthroughBodyWithStatus(w http.ResponseWriter, r *http.Request, pro
 			return http.StatusRequestEntityTooLarge
 		}
 		proxyMetrics.upstreamErrorTotal.Add(1)
-		writeProxyError(w, protocol, http.StatusBadGateway, "api_error", fmt.Sprintf("上游转发失败: %s", redactURLQuerySecret(err.Error())))
+		setDiagnosticHeader(w.Header(), "X-Babel-Status", "upstream_error")
+		writeProxyError(w, protocol, http.StatusBadGateway, "api_error", fmt.Sprintf("上游转发失败: %s", sanitizeOutboundError(err).Error()))
 		return http.StatusBadGateway
 	}
-	defer resp.Body.Close()
+	respBody := wrapIdleTimeoutBody(resp.Body, proxyStreamIdleTimeout())
+	defer respBody.Close()
 	if rejectProxyRedirectForProtocol(w, protocol, resp) {
 		proxyMetrics.upstreamErrorTotal.Add(1)
 		return http.StatusBadGateway
 	}
 
+	effectiveStatus := babelStatus
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		proxyMetrics.upstreamErrorTotal.Add(1)
+		effectiveStatus = "upstream_error"
+	}
+
 	copyProxyResponseHeaders(w.Header(), resp.Header)
-	setDiagnosticHeader(w.Header(), "X-Babel-Status", babelStatus)
+	setDiagnosticHeader(w.Header(), "X-Babel-Status", effectiveStatus)
 	w.WriteHeader(resp.StatusCode)
 
 	if isEventStreamResponse(resp) {
-		flusher, canFlush := w.(http.Flusher)
+		pw := newProxyDeadlineWriter(w, proxyStreamWriteTimeout())
+		if err := pw.WriteAndFlush(nil); err != nil {
+			return resp.StatusCode
+		}
 		bufPtr := proxyStreamBufPool.Get().(*[]byte)
 		defer proxyStreamBufPool.Put(bufPtr)
 		buf := *bufPtr
 		for {
-			n, readErr := resp.Body.Read(buf)
+			n, readErr := respBody.Read(buf)
 			if n > 0 {
-				if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				if writeErr := pw.WriteAndFlush(buf[:n]); writeErr != nil {
 					return resp.StatusCode
-				}
-				if canFlush {
-					flusher.Flush()
 				}
 			}
 			if readErr != nil {
@@ -889,7 +1087,7 @@ func streamPassthroughBodyWithStatus(w http.ResponseWriter, r *http.Request, pro
 		}
 	}
 
-	if _, copyErr := io.Copy(w, resp.Body); copyErr != nil && r.Context().Err() == nil {
+	if copyErr := copyProxyBodyWithWriteDeadline(w, respBody, nil, proxyStreamWriteTimeout()); copyErr != nil && r.Context().Err() == nil {
 		panic(http.ErrAbortHandler)
 	}
 	return resp.StatusCode
@@ -901,14 +1099,17 @@ func streamPassthroughBodyWithStatus(w http.ResponseWriter, r *http.Request, pro
 func v1PassthroughProxyHandler(w http.ResponseWriter, r *http.Request) {
 	proxyMetrics.requestsTotal.Add(1)
 	protocol := "openai"
-	if strings.HasPrefix(r.URL.Path, "/v1/messages") || r.Header.Get("x-api-key") != "" || r.Header.Get("anthropic-version") != "" {
+	if strings.HasPrefix(r.URL.Path, "/v1/messages") || hasEffectiveRequestHeader(r.Header, "x-api-key") || hasEffectiveRequestHeader(r.Header, "anthropic-version") {
 		protocol = "anthropic"
 	}
 
-	callerAuth := strings.TrimSpace(r.Header.Get("Authorization"))
-	callerAPIKey := strings.TrimSpace(r.Header.Get("x-api-key"))
-	callerAzureKey := strings.TrimSpace(r.Header.Get("api-key"))
-	if callerAuth == "" && callerAPIKey == "" && callerAzureKey == "" {
+	hasAuth := false
+	if protocol == "anthropic" {
+		hasAuth = hasEffectiveRequestHeader(r.Header, "x-api-key") || hasEffectiveRequestHeader(r.Header, "Authorization")
+	} else {
+		hasAuth = hasEffectiveRequestHeader(r.Header, "Authorization") || hasEffectiveRequestHeader(r.Header, "api-key")
+	}
+	if !hasAuth {
 		writeProxyError(w, protocol, http.StatusUnauthorized, "authentication_error", "代理请求必须携带最终服务的认证头（Authorization / x-api-key / api-key）；不会使用已保存的编译密钥")
 		return
 	}
@@ -929,7 +1130,7 @@ func v1PassthroughProxyHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	targetURL, err := buildV1PassthroughURL(upstreamBase, r.URL.Path, r.URL.RawQuery)
+	targetURL, err := buildV1PassthroughURL(upstreamBase, r.URL.Path, stripAuthRawQuery(r.URL.RawQuery))
 	if err != nil {
 		writeProxyError(w, protocol, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("上游地址无效: %v", err))
 		return
@@ -951,6 +1152,10 @@ func v1PassthroughProxyHandler(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	reqStartedAt := time.Now()
 	proxyMetrics.passthroughTotal.Add(1)
-	streamPassthroughRequestWithStatus(w, r, protocol, targetURL, "passthrough", extra)
+	status := streamPassthroughBodyWithStatus(w, r, protocol, targetURL, "passthrough", r.Body, r.ContentLength, extra)
+	if status < 200 || status >= 300 {
+		emitProxyTerminalLog(protocol, "upstream_error", 0, 0, 0, 0, status, time.Since(reqStartedAt).Milliseconds())
+	}
 }

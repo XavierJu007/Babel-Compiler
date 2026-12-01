@@ -150,9 +150,9 @@ X-Babel-Compress-Developer: true     # 可选：允许压缩 OpenAI developer �
 省略请求头时继承所选方案与服务端默认配置；方案未设置校验方式时使用 `compare`。`X-Babel-Reader-Profile` 需要指向已保存方案；显式发送空值可以清除继承的阅读器，改用本次编译方案。代理会在响应头附加不覆写上游的 `X-Babel-Status`（采纳时 `adopted`、观察命中时 `dry-run-hit`）、`X-Babel-Dry-Run-Saved-Tokens` 与 `X-Babel-Compile-Ms` 便于排查，并提供 `GET /healthz` 返回运行状态与代理指标；Web 控制台「透明代理」页签中的「代理策略」栏也支持运行期免重启动态切换 Dry-Run 等策略（`POST /api/logs` `action="update_policy"`）。
 
 常用服务端环境变量（均可通过环境变量覆写）：
-- `BABEL_PROXY_DRY_RUN`（默认 `false`）：开启后进入 Dry-Run 观察模式，所有代理请求均 100% 原样转发上游，同时测算潜在节省 Token 与缓存命中率并展示在 Web ROI 看板中。
+- `BABEL_PROXY_DRY_RUN`（默认 `false`）：开启后进入 Dry-Run 观察模式，所有代理请求均 100% 原样转发上游；配合默认的异步预热策略时不阻塞首包，若关闭异步预热则在 `compile_budget` 内测算潜在节省 Token 并展示在 Web ROI 看板中。
 - `BABEL_PROXY_COMPILE_BUDGET`（默认 `5s`，`0`/`off` 关闭）：单次请求的编译延迟预算，超时立刻 fail-open 转发原文。
-- `BABEL_PROXY_SKIP_CACHE_CONTROL`（默认 `false`）：开启后按前缀断点跳过 `system` / `tools` / `messages` 中 `cache_control` 及其之前的内容，避免击穿上游 Prompt Caching。
+- `BABEL_PROXY_SKIP_CACHE_CONTROL`（默认 `true`）：默认开启，按协议保护缓存前缀（Anthropic 含顶层自动 `cache_control` 与分块断点前缀、Gemini `cachedContent` 前缀、OpenAI 含 `prompt_cache_key` 时的 `system`/`developer`/`tools` 前缀），避免击穿上游 Prompt Caching。
 - `BABEL_PROXY_WARMUP_USER_MIN_HITS`（默认 `2`，`0` 禁用 `user` 预热）：异步预热时 `system`/`tool:*` 首次即预热，`user` 需重复出现达到阈值才入队，避免一次性输入浪费编译配额。
 - `BABEL_PROXY_COMPRESS_DEVELOPER`（默认 `false`）：是否允许压缩 OpenAI `developer` 消息。
 - `BABEL_PROXY_MAX_BODY_BYTES` / `BABEL_PROXY_MAX_COMPILE_BYTES`（默认均为 8 MiB）：提高前者后，超出编译上限的大请求体（含 chunked）直接流式透传原文。

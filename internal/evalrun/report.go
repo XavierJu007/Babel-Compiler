@@ -265,24 +265,30 @@ func checkedReportSummary(summary Record, observations []Record, operation strin
 		checked["excluded_from_agreement"] = Record{"error": counts["error"], "unknown": counts["unknown"], "missing_draft_label": missing}
 	} else if operation == "parity_live" {
 		counts := map[string]int64{}
-		var origPassed, compiledPassed int64
+		var origPassedAll, compiledPassedAll int64
 		var origTokTotal, compTokTotal int64
+		var pairedOrigTokTotal, pairedCompiledTokTotal int64
 		var compileMS []float64
 		for _, row := range observations {
 			status := textValue(row["_display_result"])
 			counts[status]++
 			if b := object(row["baseline"]); b != nil && b["passed"] == true {
-				origPassed++
+				origPassedAll++
 			}
 			if c := object(row["compiled_run"]); c != nil && c["passed"] == true {
-				compiledPassed++
+				compiledPassedAll++
 			}
+			isCompletePair := status == "preserved_pass" || status == "improved_pass" || status == "regressed" || status == "both_failed"
 			if st := object(row["stats"]); st != nil {
 				origT, ok1 := integer(st["original_tokens"])
 				compT, ok2 := integer(st["compiled_tokens"])
 				if ok1 && ok2 && origT > 0 && compT >= 0 {
 					origTokTotal += origT
 					compTokTotal += compT
+					if isCompletePair {
+						pairedOrigTokTotal += origT
+						pairedCompiledTokTotal += compT
+					}
 				}
 			}
 			if compStage := object(row["compile"]); compStage != nil && compStage["skip_reason"] == nil {
@@ -297,17 +303,19 @@ func checkedReportSummary(summary Record, observations []Record, operation strin
 		bothFailed := counts["both_failed"]
 		incomplete := counts["incomplete"] + counts["unknown"]
 		evaluatedPairs := preserved + improved + regressed + bothFailed
+		pairedOrigPassed := preserved + regressed
+		pairedCompiledPassed := preserved + improved
 		var origRate, compiledRate, parityRate, sameOrBetterRate, savingsPct any
 		if evaluatedPairs > 0 {
-			origRate = float64(origPassed) / float64(evaluatedPairs)
-			compiledRate = float64(compiledPassed) / float64(evaluatedPairs)
+			origRate = float64(pairedOrigPassed) / float64(evaluatedPairs)
+			compiledRate = float64(pairedCompiledPassed) / float64(evaluatedPairs)
 			sameOrBetterRate = float64(preserved+improved) / float64(evaluatedPairs)
 		}
-		if origPassed > 0 {
-			parityRate = float64(preserved) / float64(origPassed)
+		if pairedOrigPassed > 0 {
+			parityRate = float64(preserved) / float64(pairedOrigPassed)
 		}
-		if origTokTotal > 0 {
-			savingsPct = math.Round(float64(origTokTotal-compTokTotal)/float64(origTokTotal)*10000) / 100
+		if pairedOrigTokTotal > 0 {
+			savingsPct = math.Round(float64(pairedOrigTokTotal-pairedCompiledTokTotal)/float64(pairedOrigTokTotal)*10000) / 100
 		}
 		return Record{
 			"requests":                    summary["requests"],
@@ -315,8 +323,10 @@ func checkedReportSummary(summary Record, observations []Record, operation strin
 			"compile_errors":              summary["compile_errors"],
 			"consumer_errors":             summary["consumer_errors"],
 			"evaluated_pairs":             evaluatedPairs,
-			"orig_passed":                 origPassed,
-			"compiled_passed":             compiledPassed,
+			"orig_passed":                 pairedOrigPassed,
+			"compiled_passed":             pairedCompiledPassed,
+			"orig_passed_all":             origPassedAll,
+			"compiled_passed_all":         compiledPassedAll,
 			"preserved_pass":              preserved,
 			"improved_pass":               improved,
 			"regressed":                   regressed,
@@ -328,7 +338,9 @@ func checkedReportSummary(summary Record, observations []Record, operation strin
 			"same_or_better_rate":         sameOrBetterRate,
 			"original_tokens_total":       origTokTotal,
 			"compiled_tokens_total":       compTokTotal,
-			"effective_savings_tokens":    origTokTotal - compTokTotal,
+			"paired_original_tokens":      pairedOrigTokTotal,
+			"paired_compiled_tokens":      pairedCompiledTokTotal,
+			"effective_savings_tokens":    pairedOrigTokTotal - pairedCompiledTokTotal,
 			"effective_token_savings_pct": savingsPct,
 			"compile_latency":             computeLatencyStats(compileMS),
 		}
@@ -384,10 +396,38 @@ func loadReport(path string) (*reportRun, error) {
 				record["_line"], record["_warnings"] = number, []string{}
 				parityStatus := textValue(record["parity_status"])
 				switch parityStatus {
-				case "preserved_pass", "improved_pass", "regressed", "both_failed", "incomplete":
+				case "incomplete":
 					record["_display_result"] = parityStatus
-					if parityStatus != "incomplete" && (object(record["baseline"]) == nil || object(record["compiled_run"]) == nil) {
-						reportWarn(record, "配对记录缺少 baseline 或 compiled_run 明细。")
+				case "preserved_pass", "improved_pass", "regressed", "both_failed":
+					base := object(record["baseline"])
+					comp := object(record["compiled_run"])
+					basePass, baseHasPass := false, false
+					compPass, compHasPass := false, false
+					if base != nil && base["skip_reason"] == nil && textValue(base["error"]) == "" {
+						basePass, baseHasPass = base["passed"].(bool)
+					}
+					if comp != nil && comp["skip_reason"] == nil && textValue(comp["error"]) == "" {
+						compPass, compHasPass = comp["passed"].(bool)
+					}
+					if !baseHasPass || !compHasPass {
+						record["_display_result"] = "unknown"
+						reportWarn(record, "配对记录缺少完整的 baseline 或 compiled_run 执行证据；已降级为 unknown 并排除配对分母与有效节省统计。")
+					} else {
+						expectedStatus := "both_failed"
+						switch {
+						case basePass && compPass:
+							expectedStatus = "preserved_pass"
+						case !basePass && compPass:
+							expectedStatus = "improved_pass"
+						case basePass && !compPass:
+							expectedStatus = "regressed"
+						}
+						if parityStatus != expectedStatus {
+							record["_display_result"] = "unknown"
+							reportWarn(record, fmt.Sprintf("原始 parity_status=%s 与实际双侧结果(%s)不一致；已降级为 unknown 并排除配对分母与有效节省统计。", parityStatus, expectedStatus))
+						} else {
+							record["_display_result"] = parityStatus
+						}
 					}
 				default:
 					record["_display_result"] = "unknown"
@@ -1097,13 +1137,25 @@ func buildParityReportHTML(run *reportRun, inputName string) string {
 	if summary == nil {
 		content.WriteString(`<p class="note">运行被中断，缺少可汇总统计；下面仍列出已写入的观察记录。</p>`)
 	} else {
-		origTok, _ := integer(summary["original_tokens_total"])
-		compTok, _ := integer(summary["compiled_tokens_total"])
-		savedTok, _ := integer(summary["effective_savings_tokens"])
+		evaluatedPairs, _ := integer(summary["evaluated_pairs"])
+		incompleteCount, _ := integer(summary["incomplete"])
+		pairedOrigTok, hasPairedOrig := integer(summary["paired_original_tokens"])
+		pairedCompTok, hasPairedComp := integer(summary["paired_compiled_tokens"])
+		if !hasPairedOrig && !hasPairedComp && incompleteCount == 0 {
+			pairedOrigTok, _ = integer(summary["original_tokens_total"])
+			pairedCompTok, _ = integer(summary["compiled_tokens_total"])
+		}
+		savedTok, hasSavedTok := integer(summary["effective_savings_tokens"])
+		if !hasSavedTok {
+			savedTok = pairedOrigTok - pairedCompTok
+		}
 		savingsDisplay := "未记录 Token 计数"
-		if origTok > 0 {
-			pctVal, _ := reportNumber(summary["effective_token_savings_pct"])
-			savingsDisplay = fmt.Sprintf("%+d tok (-%.2f%% | %d → %d tok)", savedTok, pctVal, origTok, compTok)
+		if evaluatedPairs == 0 {
+			savingsDisplay = "无已完成配对"
+		} else if pairedOrigTok > 0 {
+			if pctVal, ok := reportNumber(summary["effective_token_savings_pct"]); ok {
+				savingsDisplay = fmt.Sprintf("%+d tok (-%.2f%% | %d → %d tok)", savedTok, pctVal, pairedOrigTok, pairedCompTok)
+			}
 		}
 		content.WriteString(reportFields([][2]any{
 			{"已评估配对数", summary["evaluated_pairs"]},

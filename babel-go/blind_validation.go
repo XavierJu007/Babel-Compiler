@@ -425,7 +425,7 @@ func checkBlindJSONKeys(decoder *json.Decoder, depth int) error {
 	return nil
 }
 
-func candidateContainsEntity(candidate, entity string) bool {
+func candidateContainsEntityNormalized(candidate, lowerCand, noBackticksCand, entity string) bool {
 	if strings.Contains(candidate, entity) {
 		return true
 	}
@@ -437,14 +437,17 @@ func candidateContainsEntity(candidate, entity string) bool {
 		return true
 	}
 	lowerClean := strings.ToLower(clean)
-	lowerCand := strings.ToLower(candidate)
 	if strings.Contains(lowerCand, lowerClean) {
 		return true
 	}
 	// Tolerate inline backticks inside multi-word phrases (e.g. candidate has "`WITH` CTE" while entity says "WITH CTE").
 	noBackticksClean := strings.ReplaceAll(lowerClean, "`", "")
-	noBackticksCand := strings.ReplaceAll(lowerCand, "`", "")
 	return noBackticksClean != "" && strings.Contains(noBackticksCand, noBackticksClean)
+}
+
+func candidateContainsEntity(candidate, entity string) bool {
+	lowerCand := strings.ToLower(candidate)
+	return candidateContainsEntityNormalized(candidate, lowerCand, strings.ReplaceAll(lowerCand, "`", ""), entity)
 }
 
 // These checks ground literal evidence and reject ambiguities or explicit contradictions.
@@ -458,8 +461,10 @@ func checkBlindReadingGrounding(reading BlindReading, candidate string) []string
 	for _, ambiguity := range reading.Ambiguities {
 		issues = append(issues, "独立阅读存在未决歧义: "+ambiguity)
 	}
+	lowerCand := strings.ToLower(candidate)
+	noBackticksCand := strings.ReplaceAll(lowerCand, "`", "")
 	for _, entity := range reading.Entities {
-		if !candidateContainsEntity(candidate, entity) {
+		if !candidateContainsEntityNormalized(candidate, lowerCand, noBackticksCand, entity) {
 			issues = append(issues, "阅读器列出了候选中不存在的实体名称: "+entity)
 		}
 	}
@@ -501,16 +506,18 @@ func checkBlindReadingGrounding(reading BlindReading, candidate string) []string
 		if conflict && !compatible {
 			issues = append(issues, fmt.Sprintf("关系 %d 的模态/否定与同一动作的引文冲突", i+1))
 		}
+		var evidenceNumSet map[string]struct{}
 		for _, quantity := range relation.Quantities {
 			found := strings.Contains(relation.Evidence, quantity.Value)
 			if numbers := numberOccurrences(quantity.Value); len(numbers) == 1 && numbers[0].Value == quantity.Value {
-				found = false
-				for _, number := range numberOccurrences(relation.Evidence) {
-					if number.Value == quantity.Value {
-						found = true
-						break
+				if evidenceNumSet == nil {
+					evNums := numberOccurrences(relation.Evidence)
+					evidenceNumSet = make(map[string]struct{}, len(evNums))
+					for _, num := range evNums {
+						evidenceNumSet[num.Value] = struct{}{}
 					}
 				}
+				_, found = evidenceNumSet[quantity.Value]
 			}
 			if !found || !strings.Contains(relation.Evidence, quantity.Unit) || !strings.Contains(relation.Evidence, quantity.Comparison) {
 				issues = append(issues, fmt.Sprintf("关系 %d 的数值、单位或比较词无对应字面引文", i+1))

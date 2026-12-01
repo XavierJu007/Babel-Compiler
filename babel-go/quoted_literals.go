@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -42,25 +43,49 @@ func quotedTexts(s string) []quotedText {
 }
 
 // Decode actual JSON containers, including strings after null, numbers or
-// nested objects. Mere surrounding prose is not a machine string declaration.
+// nested objects. Uses a bounded O(N) per-document scan budget; if the budget
+// is exhausted on pathological unclosed braces, the remaining tail is marked
+// conservatively as protected so literals are never silently dropped.
 func jsonContainerSpans(s string) [][2]int {
 	var spans [][2]int
+	budget := jsonDocScanBudget(len(s))
 	for offset := 0; offset < len(s); {
 		at := strings.IndexAny(s[offset:], "[{")
 		if at < 0 {
 			break
 		}
 		start := offset + at
-		decoder := json.NewDecoder(strings.NewReader(s[start:]))
-		var value json.RawMessage
-		if err := decoder.Decode(&value); err == nil {
-			offset = start + int(decoder.InputOffset())
-			spans = append(spans, [2]int{start, offset})
+		if budget <= 0 {
+			spans = append(spans, [2]int{start, len(s)})
+			break
+		}
+		end, steps, ok, limitHit := scanBalancedJSONEndBudgetStatus(s, start, budget)
+		budget -= steps
+		if ok && end > start && json.Valid([]byte(s[start:end])) {
+			spans = append(spans, [2]int{start, end})
+			offset = end
+		} else if limitHit || budget <= 0 {
+			spans = append(spans, [2]int{start, len(s)})
+			break
 		} else {
 			offset = start + 1
 		}
 	}
 	return spans
+}
+
+func lastNonSpaceByteBefore(s string, pos int) byte {
+	for pos > 0 {
+		r, size := utf8.DecodeLastRuneInString(s[:pos])
+		if !unicode.IsSpace(r) {
+			if size == 1 {
+				return s[pos-1]
+			}
+			return 0
+		}
+		pos -= size
+	}
+	return 0
 }
 
 // Quotation marks alone do not make prose a byte-level contract. These narrow
@@ -89,7 +114,7 @@ func protectedQuotedLiterals(s string) []string {
 		if at := strings.IndexAny(suffix, "\n\r。！？!?；;，,."); at >= 0 {
 			suffix = suffix[:at]
 		}
-		before := strings.TrimSpace(s[:quote.start])
+		prevByte := lastNonSpaceByteBefore(s, quote.start)
 		between := ""
 		sameLine := false
 		if i > 0 {
@@ -104,7 +129,7 @@ func protectedQuotedLiterals(s string) []string {
 		inJSON := containerIndex < len(containers) && quote.start >= containers[containerIndex][0] && quote.end <= containers[containerIndex][1]
 		// A prose heading followed by ':' is not JSON. Actual containers above
 		// establish JSON string syntax, including multiline objects and arrays.
-		syntax := inJSON || asciiQuote && (strings.HasSuffix(before, "=") || strings.HasSuffix(before, "[") ||
+		syntax := inJSON || asciiQuote && (prevByte == '=' || prevByte == '[' ||
 			previousSyntax && sameLine && between == ",")
 		// An explicit waiver such as 无需逐字保留 is not a byte contract. Remove
 		// only that local phrase so a separate positive requirement still applies.

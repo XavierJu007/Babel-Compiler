@@ -289,4 +289,11 @@ func (w *localResponseWriter) Flush() {
 	}
 }
 
+func (w *localResponseWriter) FlushError() error {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return http.NewResponseController(w.ResponseWriter).Flush()
+}
+
 func (w *localResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }

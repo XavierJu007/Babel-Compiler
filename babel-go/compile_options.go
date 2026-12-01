@@ -146,7 +146,11 @@ func resolveCompileProfile(cfg Config, req CompileReq) (Profile, error) {
 	}
 	p := getActiveProfile(cfg, name)
 	var err error
-	p, err = applyCompilerCredentials(p, req.BaseURL, req.APIKey)
+	if req.allowEnvKeyOverride {
+		p, err = applyCompilerCredentials(p, req.BaseURL, req.APIKey)
+	} else {
+		p, err = applyRequestCompilerCredentials(p, req.BaseURL, req.APIKey)
+	}
 	if err != nil {
 		return Profile{}, err
 	}

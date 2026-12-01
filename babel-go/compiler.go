@@ -207,7 +207,7 @@ func callLLMContextLimit(ctx context.Context, p Profile, sysPrompt, userPrompt s
 
 	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewBuffer(jsonBytes))
 	if err != nil {
-		return "", err
+		return "", sanitizeOutboundError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+resolvedKey)
@@ -215,7 +215,7 @@ func callLLMContextLimit(ctx context.Context, p Profile, sysPrompt, userPrompt s
 	client := newOutboundHTTPClient(60 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", err
+		return "", sanitizeOutboundError(err)
 	}
 	defer resp.Body.Close()
 
@@ -233,7 +233,8 @@ func callLLMContextLimit(ctx context.Context, p Profile, sysPrompt, userPrompt s
 		return "", fmt.Errorf("模型响应超过 %d 字节上限，未解析或采用", maxModelResponseBytes)
 	}
 	if resp.StatusCode != 200 {
-		return "", fmt.Errorf("上游 API 错误 (%d)\n请求地址: %s\n响应: %s", resp.StatusCode, targetURL, string(bodyBytes))
+		safeErrBody := redactSecrets(redactURLQuerySecret(string(bodyBytes)))
+		return "", fmt.Errorf("上游 API 错误 (%d)\n请求地址: %s\n响应: %s", resp.StatusCode, sanitizeURLForDisplay(targetURL), safeErrBody)
 	}
 
 	var result struct {
@@ -249,7 +250,7 @@ func callLLMContextLimit(ctx context.Context, p Profile, sysPrompt, userPrompt s
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(bodyBytes, &result); err != nil || len(result.Choices) == 0 {
-		return "", fmt.Errorf("解析响应失败: %s", string(bodyBytes))
+		return "", fmt.Errorf("解析响应失败: %s", redactSecrets(redactURLQuerySecret(string(bodyBytes))))
 	}
 	promptTok := result.Usage.PromptTokens
 	if promptTok <= 0 {
@@ -508,6 +509,8 @@ func fillCompileStats(out *CompileResp, original, encoding string) error {
 	return nil
 }
 
+var errProxyCompileQueueTimeout = errors.New("proxy compile queue timeout")
+
 func validateCompileResponse(ctx context.Context, req CompileReq, p, auditor, reader Profile, out CompileResp) (CompileResp, error) {
 	out.Audit = ""
 	out.Validation = newValidation("not_run", "none")
@@ -533,6 +536,25 @@ func validateCompileResponse(ctx context.Context, req CompileReq, p, auditor, re
 				out.Validation = cloneValidationResult(cached)
 				out.Audit = validationSummary(out.Validation)
 				return out, nil
+			}
+		}
+		var releaseAuditSem func()
+		if req.proxyPath {
+			releaseSem, acquired, canceled := proxyCompileSem.Acquire(ctx, proxyCompileQueueTimeout)
+			if canceled {
+				return out, ctx.Err()
+			}
+			if !acquired {
+				return out, errProxyCompileQueueTimeout
+			}
+			releaseAuditSem = releaseSem
+			defer releaseAuditSem()
+			if cacheable {
+				if cached, ok := validationCache.Get(cacheKey); ok {
+					out.Validation = cloneValidationResult(cached)
+					out.Audit = validationSummary(out.Validation)
+					return out, nil
+				}
 			}
 		}
 		if p.ValidationMode == "blind" {
@@ -645,10 +667,21 @@ func doCompileContext(ctx context.Context, req CompileReq) (CompileResp, error) 
 	if strings.TrimSpace(req.Text) == "" {
 		return CompileResp{}, fmt.Errorf("编译文本不能为空")
 	}
-	cfg := loadConfig()
-	p, err := resolveCompileProfile(cfg, req)
-	if err != nil {
-		return CompileResp{}, err
+	var cfg Config
+	if req.preparedConfig != nil {
+		cfg = *req.preparedConfig
+	} else {
+		cfg = loadConfig()
+	}
+	var p Profile
+	var err error
+	if req.preparedProfile != nil {
+		p = *req.preparedProfile
+	} else {
+		p, err = resolveCompileProfile(cfg, req)
+		if err != nil {
+			return CompileResp{}, err
+		}
 	}
 	reader := p
 	if p.ValidationMode == "blind" {
@@ -666,7 +699,12 @@ func doCompileContext(ctx context.Context, req CompileReq) (CompileResp, error) 
 	}
 
 	var dialect Dialect
-	cacheKey := req.preparedCacheKey
+	// Only reuse preparedCacheKey when paired with preparedProfile so cache keys
+	// and effective outbound credentials always belong to the exact same snapshot.
+	cacheKey := ""
+	if req.preparedProfile != nil {
+		cacheKey = req.preparedCacheKey
+	}
 	if req.preparedDialect != nil {
 		dialect = *req.preparedDialect
 	} else {
@@ -694,7 +732,7 @@ func doCompileContext(ctx context.Context, req CompileReq) (CompileResp, error) 
 		// 热路径只读；LastAccess 每 30s 刷新一次即可满足 LRU 精度，避免每次命中都抢写锁。
 		if cached.Audit != "" || now-cached.LastAccess >= 30 {
 			cacheMutex.Lock()
-			if current, ok := diskCache[cacheKey]; ok && current.Compiled != "" {
+			if current, ok := diskCache[cacheKey]; ok && current.Compiled != "" && (current.Audit != "" || now-current.LastAccess >= 30) {
 				current.LastAccess = now
 				current.Audit = "" // old audit strings are never validation evidence
 				diskCache[cacheKey] = current
@@ -723,12 +761,25 @@ func doCompileContext(ctx context.Context, req CompileReq) (CompileResp, error) 
 				return out, nil
 			}
 		}
+		if req.proxyPath {
+			releaseSem, acquired, canceled := proxyCompileSem.Acquire(generationContext, proxyCompileQueueTimeout)
+			if canceled {
+				return CompileResp{}, generationContext.Err()
+			}
+			if !acquired {
+				return CompileResp{}, errProxyCompileQueueTimeout
+			}
+			defer releaseSem()
+		}
 		var compiled string
 		var genErr error
 		strategy := "llm_compile"
 		if shouldCompileInChunks(req) {
 			strategy = "llm_parallel"
 			compiled, genErr = generateBabelCandidateParallelForReq(generationContext, req, p, dialect, req.Text)
+			if genErr == nil {
+				compiled, genErr = enforceBabelStructureContract(generationContext, p, dialect, req.Text, compiled, "")
+			}
 		} else {
 			compiled, genErr = generateBabelCandidate(generationContext, p, dialect, req.Text)
 		}

@@ -114,12 +114,12 @@ func newServerMux() *http.ServeMux {
 					"name":               name,
 					"api_key_masked":     maskKey(prof.APIKey),
 					"has_api_key":        prof.APIKey != "",
-					"base_url":           prof.BaseURL,
+					"base_url":           sanitizeURLCredentialsForDisplay(prof.BaseURL),
 					"model":              prof.Model,
-					"upstream_url":       prof.UpstreamURL,
-					"upstream_openai":    prof.UpstreamOpenAI,
-					"upstream_anthropic": prof.UpstreamAnthropic,
-					"upstream_gemini":    prof.UpstreamGemini,
+					"upstream_url":       sanitizeURLCredentialsForDisplay(prof.UpstreamURL),
+					"upstream_openai":    sanitizeURLCredentialsForDisplay(prof.UpstreamOpenAI),
+					"upstream_anthropic": sanitizeURLCredentialsForDisplay(prof.UpstreamAnthropic),
+					"upstream_gemini":    sanitizeURLCredentialsForDisplay(prof.UpstreamGemini),
 					"token_encoding":     normalizeTokenEncoding(prof.TokenEncoding),
 					"validation_mode":    normalizeValidationMode(prof.ValidationMode),
 					"reader_profile":     prof.ReaderProfile,
@@ -251,7 +251,12 @@ func newServerMux() *http.ServeMux {
 			default:
 				existing := cfg.Profiles[name]
 				existing.Name = name
-				updated, err := applyCompilerCredentials(existing, req.BaseURL, req.APIKey)
+				effectiveBaseURL := req.BaseURL
+				if strings.TrimSpace(effectiveBaseURL) != "" &&
+					strings.TrimSpace(effectiveBaseURL) == sanitizeURLCredentialsForDisplay(existing.BaseURL) {
+					effectiveBaseURL = existing.BaseURL
+				}
+				updated, err := applyHTTPConfigSaveCredentials(existing, effectiveBaseURL, req.APIKey)
 				if err != nil {
 					w.WriteHeader(http.StatusBadRequest)
 					json.NewEncoder(w).Encode(map[string]string{"detail": err.Error()})
@@ -261,18 +266,20 @@ func newServerMux() *http.ServeMux {
 				if req.Model != "" {
 					existing.Model = req.Model
 				}
-				if req.UpstreamURL != nil {
-					existing.UpstreamURL = *req.UpstreamURL
+				preserveOrUpdateURL := func(existingVal string, incoming *string) string {
+					if incoming == nil {
+						return existingVal
+					}
+					trimmed := strings.TrimSpace(*incoming)
+					if trimmed != "" && trimmed == sanitizeURLCredentialsForDisplay(existingVal) {
+						return existingVal
+					}
+					return trimmed
 				}
-				if req.UpstreamOpenAI != nil {
-					existing.UpstreamOpenAI = strings.TrimSpace(*req.UpstreamOpenAI)
-				}
-				if req.UpstreamAnthropic != nil {
-					existing.UpstreamAnthropic = strings.TrimSpace(*req.UpstreamAnthropic)
-				}
-				if req.UpstreamGemini != nil {
-					existing.UpstreamGemini = strings.TrimSpace(*req.UpstreamGemini)
-				}
+				existing.UpstreamURL = preserveOrUpdateURL(existing.UpstreamURL, req.UpstreamURL)
+				existing.UpstreamOpenAI = preserveOrUpdateURL(existing.UpstreamOpenAI, req.UpstreamOpenAI)
+				existing.UpstreamAnthropic = preserveOrUpdateURL(existing.UpstreamAnthropic, req.UpstreamAnthropic)
+				existing.UpstreamGemini = preserveOrUpdateURL(existing.UpstreamGemini, req.UpstreamGemini)
 				if req.TokenEncoding != nil {
 					existing.TokenEncoding = normalizeTokenEncoding(*req.TokenEncoding)
 				}
@@ -385,11 +392,17 @@ func newServerMux() *http.ServeMux {
 			prof.Name = name
 		}
 
-		// 表单值优先于已存配置：允许在保存前先验证一份新的 Key / 地址 / 模型。
-		updated, err := applyCompilerCredentials(prof, req.BaseURL, req.APIKey)
+		// 表单值优先于已存配置：允许在保存前先验证一份新的 Key / 地址 / 模型；
+		// 请求级临时覆盖禁止使用 env:VAR 引用，防止通过试连接口外发进程环境变量。
+		effectiveTestBaseURL := req.BaseURL
+		if strings.TrimSpace(effectiveTestBaseURL) != "" &&
+			strings.TrimSpace(effectiveTestBaseURL) == sanitizeURLCredentialsForDisplay(prof.BaseURL) {
+			effectiveTestBaseURL = prof.BaseURL
+		}
+		updated, err := applyRequestCompilerCredentials(prof, effectiveTestBaseURL, req.APIKey)
 		if err != nil {
 			json.NewEncoder(w).Encode(ProbeResult{OK: false, Detail: err.Error(),
-				Hint: "更换请求地址时，请重新输入该地址对应的 API Key"})
+				Hint: "更换请求地址时，请重新输入该地址对应的明文 API Key；env:VAR 需通过本机 CLI (-save-config) 配置"})
 			return
 		}
 		prof = updated
@@ -406,7 +419,7 @@ func newServerMux() *http.ServeMux {
 					OK:        false,
 					Detail:    err.Error(),
 					Hint:      "reasoning_effort 仅支持 none / minimal / low",
-					TargetURL: compilerRequestURL(eff.BaseURL),
+					TargetURL: sanitizeURLCredentialsForDisplay(compilerRequestURL(eff.BaseURL)),
 					Model:     strings.TrimSpace(eff.Model),
 				})
 				return
@@ -581,6 +594,14 @@ func newServerMux() *http.ServeMux {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Babel-Service", "babel-compiler")
+		if challenge := strings.TrimSpace(r.Header.Get("X-Babel-Instance-Challenge")); challenge != "" {
+			if la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && la != nil {
+				if proof, ok := signInstanceChallenge(la.String(), challenge); ok {
+					w.Header().Set("X-Babel-Instance-Proof", proof)
+				}
+			}
+		}
 		if r.Method == http.MethodHead {
 			w.WriteHeader(http.StatusOK)
 			return
@@ -600,15 +621,15 @@ func newServerMux() *http.ServeMux {
 			"roi":         proxyROISummaryForProfile(effProfile),
 			"breakdown":   proxyBreakdownSnapshot(),
 			"profile": map[string]any{
-				"name":               effProfile.Name,
-				"model":              effProfile.Model,
-				"disable_thinking":   effProfile.DisableThinking,
-				"reasoning_effort":   effProfile.ReasoningEffort,
-				"token_encoding":     normalizeTokenEncoding(effProfile.TokenEncoding),
-				"upstream_url":       effUpstream,
-				"upstream_openai":    effProfile.UpstreamOpenAI,
-				"upstream_anthropic": effProfile.UpstreamAnthropic,
-				"upstream_gemini":            effProfile.UpstreamGemini,
+				"name":                       effProfile.Name,
+				"model":                      effProfile.Model,
+				"disable_thinking":           effProfile.DisableThinking,
+				"reasoning_effort":           effProfile.ReasoningEffort,
+				"token_encoding":             normalizeTokenEncoding(effProfile.TokenEncoding),
+				"upstream_url":               sanitizeURLForDisplay(effUpstream),
+				"upstream_openai":            sanitizeURLForDisplay(effProfile.UpstreamOpenAI),
+				"upstream_anthropic":         sanitizeURLForDisplay(effProfile.UpstreamAnthropic),
+				"upstream_gemini":            sanitizeURLForDisplay(effProfile.UpstreamGemini),
 				"compiler_input_usd_per_1m":  effProfile.CompilerInputUSDPer1M,
 				"compiler_output_usd_per_1m": effProfile.CompilerOutputUSDPer1M,
 				"consumer_input_usd_per_1m":  effProfile.ConsumerInputUSDPer1M,
@@ -754,24 +775,35 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 	startAsyncLogRedaction()
 	stopCacheFlusher := startAsyncCacheFlusher(500 * time.Millisecond)
 
+	baseCtx, cancelBase := context.WithCancel(context.Background())
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20, // 1 MiB；WriteTimeout 留空以支持长 SSE 流。
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
+	unregisterProof := registerInstanceProof(actualAddr)
 	errCh := make(chan error, 1)
+	serveDone := make(chan struct{})
 	go func() {
+		defer close(serveDone)
 		errCh <- srv.Serve(ln)
 	}()
 
 	var stopOnce sync.Once
 	shutdown := func() {
 		stopOnce.Do(func() {
+			unregisterProof()
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			_ = srv.Shutdown(shutdownCtx)
-			<-errCh
+			if err := srv.Shutdown(shutdownCtx); err != nil {
+				cancelBase()
+				_ = srv.Close()
+			} else {
+				cancelBase()
+			}
+			<-serveDone
 			drainShadowWarmup(3 * time.Second)
 			drainAsyncLogRedaction(2 * time.Second)
 			logRedactAsync.Store(prevLogRedactAsync)
@@ -813,15 +845,15 @@ func startServerWithOptions(opts serverStartOpts) error {
 		fmt.Printf("    - 生效模型方案:   %s (model=%s | disable_thinking=%t | encoding=%s)\n",
 			firstNonEmpty(effProfile.Name, "default"), effProfile.Model, effProfile.DisableThinking, normalizeTokenEncoding(effProfile.TokenEncoding))
 		if effUpstream != "" {
-			fmt.Printf("    - 代理上游基址:   %s\n", effUpstream)
+			fmt.Printf("    - 代理上游基址:   %s\n", sanitizeURLForDisplay(effUpstream))
 		} else {
-			fmt.Printf("    - 代理上游基址:   [!] 未单独配置 upstream_url，将默认转发至编译器 base_url (%s)\n", effProfile.BaseURL)
+			fmt.Printf("    - 代理上游基址:   [!] 未单独配置 upstream_url，将默认转发至编译器 base_url (%s)\n", sanitizeURLForDisplay(effProfile.BaseURL))
 		}
 		if effProfile.UpstreamOpenAI != "" || effProfile.UpstreamAnthropic != "" || effProfile.UpstreamGemini != "" {
 			fmt.Printf("    - 协议专属上游:   openai=%s | anthropic=%s | gemini=%s\n",
-				firstNonEmpty(effProfile.UpstreamOpenAI, "(默认)"),
-				firstNonEmpty(effProfile.UpstreamAnthropic, "(默认)"),
-				firstNonEmpty(effProfile.UpstreamGemini, "(默认)"))
+				firstNonEmpty(sanitizeURLForDisplay(effProfile.UpstreamOpenAI), "(默认)"),
+				firstNonEmpty(sanitizeURLForDisplay(effProfile.UpstreamAnthropic), "(默认)"),
+				firstNonEmpty(sanitizeURLForDisplay(effProfile.UpstreamGemini), "(默认)"))
 		}
 		fmt.Printf("    - 表达策略:       mixed（高密度巴别语 / 关系·条件·约束）\n")
 		fmt.Printf("    - 领域表达目录:   %s (支持 ./domains 覆盖)\n", globalDomainsDir())

@@ -264,52 +264,84 @@ func checkLiteralInvariants(orig, comp string) []string {
 func checkDeterministicInvariants(orig, comp string, requiredKeywords []string) []string {
 	failures := checkLiteralInvariants(orig, comp)
 	candidateNumbers := numberOccurrences(comp)
+	candByValue := make(map[string][]numberOccurrence, len(candidateNumbers))
+	candBySubject := make(map[string][]numberOccurrence, len(candidateNumbers))
+	for _, cand := range candidateNumbers {
+		candByValue[cand.Value] = append(candByValue[cand.Value], cand)
+		if cand.Subject != "" {
+			candBySubject[cand.Subject] = append(candBySubject[cand.Subject], cand)
+		}
+	}
 	seenNumbers := make(map[numberOccurrence]bool)
 	for _, number := range numberOccurrences(orig) {
 		if seenNumbers[number] {
 			continue
 		}
 		seenNumbers[number] = true
-		valueFound, compatible := false, false
-		for _, candidate := range candidateNumbers {
-			if candidate.Value != number.Value {
-				continue
-			}
-			valueFound = true
-			// An unrecognized unit scope or comparison is unknown, not a proven
+		cands := candByValue[number.Value]
+		if len(cands) == 0 {
+			failures = append(failures, fmt.Sprintf("未保留数值字面量: %s", number.Value))
+			continue
+		}
+		compatible := false
+		subjectConflictSeen := false
+		for _, candidate := range cands {
+			// An unrecognized unit scope, subject, or comparison is unknown, not a proven
 			// omission. Only reject conflicts between two locally known values;
 			// full relation/scope preservation still requires model comparison.
 			unitConflict := number.Unit != "" && candidate.Unit != "" && number.Unit != candidate.Unit
 			operatorConflict := number.Operator != "" && candidate.Operator != "" && number.Operator != candidate.Operator
-			if !unitConflict && !operatorConflict {
+			// Cross-subject value/operator swap (e.g. 退款额<=500元；运费<=200元 -> 退款额<=200元；运费<=500元):
+			// only treat as a proven conflict when both subjects are explicitly bound, disjoint
+			// (not a shortened paraphrase like 金额 vs 报销金额), and the original subject still
+			// appears explicitly in the candidate bound to another value/operator.
+			subjectConflict := number.Subject != "" &&
+				candidate.Subject != "" &&
+				number.Subject != candidate.Subject &&
+				!strings.Contains(number.Subject, candidate.Subject) &&
+				!strings.Contains(candidate.Subject, number.Subject) &&
+				len(candBySubject[number.Subject]) > 0
+			if subjectConflict {
+				subjectConflictSeen = true
+			}
+			if !unitConflict && !operatorConflict && !subjectConflict {
 				compatible = true
 				break
 			}
 		}
-		if !valueFound {
-			failures = append(failures, fmt.Sprintf("未保留数值字面量: %s", number.Value))
-		} else if !compatible {
-			failures = append(failures, fmt.Sprintf("同值数值的已知比较符/单位冲突: %s%s%s", number.Operator, number.Value, number.Unit))
+		if !compatible {
+			if subjectConflictSeen {
+				failures = append(failures, fmt.Sprintf("同对象数值的已知比较符/单位或绑定值冲突: %s %s%s%s", number.Subject, number.Operator, number.Value, number.Unit))
+			} else {
+				failures = append(failures, fmt.Sprintf("同值数值的已知比较符/单位冲突: %s%s%s", number.Operator, number.Value, number.Unit))
+			}
 		}
 	}
 
 	candidateClauses := constraintClauses(comp)
+	type modalClauseKey struct {
+		body  string
+		scope string
+	}
+	candKinds := make(map[modalClauseKey]map[string]bool, len(candidateClauses))
+	for _, candidate := range candidateClauses {
+		if candidate.Kind == "ambiguous" || !candidate.ScopeKnown {
+			continue
+		}
+		key := modalClauseKey{body: candidate.Body, scope: candidate.Scope}
+		kinds := candKinds[key]
+		if kinds == nil {
+			kinds = make(map[string]bool, 2)
+			candKinds[key] = kinds
+		}
+		kinds[candidate.Kind] = true
+	}
 	for _, original := range constraintClauses(orig) {
 		if original.Kind == "ambiguous" || !original.ScopeKnown {
 			continue
 		}
-		compatible, conflict := false, false
-		for _, candidate := range candidateClauses {
-			if candidate.Body != original.Body || candidate.Kind == "ambiguous" || !candidate.ScopeKnown || candidate.Scope != original.Scope {
-				continue
-			}
-			if candidate.Kind == original.Kind {
-				compatible = true
-			} else {
-				conflict = true
-			}
-		}
-		if conflict && !compatible {
+		kinds := candKinds[modalClauseKey{body: original.Body, scope: original.Scope}]
+		if len(kinds) > 0 && !kinds[original.Kind] {
 			failures = append(failures, fmt.Sprintf("同一动作的模态发生冲突: %s%s", original.Marker, original.Body))
 		}
 	}
@@ -387,19 +419,95 @@ func unmaskedLegendHeaders(text string) map[string]bool {
 	return headers
 }
 
-func hasNewlyAddedLegendHeader(orig, comp string) string {
-	origHeaders := unmaskedLegendHeaders(orig)
-	mask := outlineLiteralMask(comp)
+var standaloneLegendHeadingNames = map[string]string{
+	"图例":   "图例",
+	"码表":   "码表",
+	"符号说明": "符号说明",
+	"缩写对照": "缩写对照",
+	"legend":   "legend",
+	"glossary": "glossary",
+	"codebook": "codebook",
+}
+
+var codebookEntryRE = regexp.MustCompile(`^[ \t]*(?:[-*•][ \t]+)?([A-Za-z][A-Za-z0-9_]{0,4})[ \t]*(?:=|:=|:|：|→|⇒)[ \t]*\S+`)
+
+func extractStandaloneLegendHeading(line string) string {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return ""
+	}
+	trimmed = strings.TrimLeft(trimmed, "#")
+	trimmed = strings.TrimRight(trimmed, "#")
+	trimmed = strings.TrimSpace(trimmed)
+	for _, wrap := range []string{"**", "__", "`"} {
+		if len(trimmed) >= 2*len(wrap) && strings.HasPrefix(trimmed, wrap) && strings.HasSuffix(trimmed, wrap) {
+			trimmed = strings.TrimSpace(trimmed[len(wrap) : len(trimmed)-len(wrap)])
+		}
+	}
+	trimmed = strings.TrimRight(trimmed, ":：")
+	if canon, ok := standaloneLegendHeadingNames[strings.ToLower(strings.TrimSpace(trimmed))]; ok {
+		return canon
+	}
+	return ""
+}
+
+func unmaskedStandaloneLegendHeadings(text string) map[string]bool {
+	headings := make(map[string]bool)
+	mask := outlineLiteralMask(text)
 	offset := 0
-	for _, raw := range strings.Split(comp, "\n") {
+	for _, raw := range strings.Split(text, "\n") {
 		line := strings.TrimLeftFunc(raw, unicode.IsSpace)
 		start := offset + len(raw) - len(line)
 		if line != "" && (start >= len(mask) || !mask[start]) {
-			if label := extractLegendHeaderLabel(line); label != "" && !origHeaders[label] {
-				return strings.TrimRight(label, ":：")
+			if heading := extractStandaloneLegendHeading(line); heading != "" {
+				headings[heading] = true
 			}
 		}
 		offset += len(raw) + 1
+	}
+	return headings
+}
+
+func hasNewlyAddedLegendHeader(orig, comp string) string {
+	origHeaders := unmaskedLegendHeaders(orig)
+	origStandalone := unmaskedStandaloneLegendHeadings(orig)
+	mask := outlineLiteralMask(comp)
+	compLines := strings.Split(comp, "\n")
+	offsets := make([]int, len(compLines))
+	offset := 0
+	for i, raw := range compLines {
+		offsets[i] = offset
+		offset += len(raw) + 1
+	}
+	for i, raw := range compLines {
+		line := strings.TrimLeftFunc(raw, unicode.IsSpace)
+		start := offsets[i] + len(raw) - len(line)
+		if line == "" || (start < len(mask) && mask[start]) {
+			continue
+		}
+		if label := extractLegendHeaderLabel(line); label != "" && !origHeaders[label] {
+			return strings.TrimRight(label, ":：")
+		}
+		if heading := extractStandaloneLegendHeading(line); heading != "" &&
+			!origHeaders[heading+":"] && !origHeaders[heading+"："] &&
+			!origStandalone[heading] {
+			// Require a newly introduced short code mapping within the next 3 non-blank lines
+			// so ordinary domain titles without newly coined codes are never falsely rejected.
+			checked := 0
+			for j := i + 1; j < len(compLines) && checked < 3; j++ {
+				nextLine := strings.TrimSpace(compLines[j])
+				if nextLine == "" {
+					continue
+				}
+				checked++
+				if m := codebookEntryRE.FindStringSubmatch(nextLine); len(m) > 1 {
+					code := m[1]
+					if !containsTechnicalToken(orig, code) {
+						return heading
+					}
+				}
+			}
+		}
 	}
 	return ""
 }

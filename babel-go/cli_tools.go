@@ -104,18 +104,28 @@ func globBaseDir(pattern string) string {
 	return filepath.FromSlash(joined)
 }
 
+const (
+	maxCLIGlobFiles     = 2000
+	maxCLIGlobFileBytes = 8 * 1024 * 1024
+)
+
 func expandCLIGlob(pattern string) ([]globMatch, error) {
 	slashPat := strings.TrimSpace(filepath.ToSlash(pattern))
 	if slashPat == "" {
 		return nil, fmt.Errorf("-glob 模式不能为空")
 	}
 	baseDir := globBaseDir(pattern)
-	if info, err := os.Stat(baseDir); err != nil {
+	if info, err := os.Lstat(baseDir); err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
 		return nil, err
+	} else if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("-glob 不允许直接跟随符号链接路径: %s", baseDir)
 	} else if !info.IsDir() {
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("-glob 仅允许读取常规文件: %s", baseDir)
+		}
 		return []globMatch{{fullPath: baseDir, relPath: filepath.Base(baseDir)}}, nil
 	}
 
@@ -133,7 +143,13 @@ func expandCLIGlob(pattern string) ([]globMatch, error) {
 		if walkErr != nil {
 			return walkErr
 		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
 		if d.IsDir() {
+			return nil
+		}
+		if !d.Type().IsRegular() {
 			return nil
 		}
 		rel, err := filepath.Rel(baseDir, p)
@@ -142,6 +158,9 @@ func expandCLIGlob(pattern string) ([]globMatch, error) {
 		}
 		relSlash := filepath.ToSlash(rel)
 		if matchGlobSegments(patSegs, strings.Split(relSlash, "/")) {
+			if len(matches) >= maxCLIGlobFiles {
+				return fmt.Errorf("-glob 匹配文件数超过上限 (%d)", maxCLIGlobFiles)
+			}
 			matches = append(matches, globMatch{fullPath: p, relPath: rel})
 		}
 		return nil
@@ -166,6 +185,14 @@ type cliBatchFileResult struct {
 	Error          string `json:"error,omitempty"`
 }
 
+func isPathWithinDir(root, candidate string) bool {
+	relCheck, err := filepath.Rel(root, candidate)
+	if err != nil {
+		return false
+	}
+	return relCheck != ".." && !strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) && !filepath.IsAbs(relCheck)
+}
+
 func resolveContainedOutputPath(outDir, relPath string) (string, error) {
 	if filepath.IsAbs(relPath) {
 		return "", fmt.Errorf("输出相对路径非法: %s", relPath)
@@ -182,7 +209,76 @@ func resolveContainedOutputPath(outDir, relPath string) (string, error) {
 	if relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) || filepath.IsAbs(relCheck) {
 		return "", fmt.Errorf("输出路径超出目标目录范围: %s", relPath)
 	}
+	// Resolve symlinks top-down from outDir to dest's parent so symlinked
+	// subdirectories inside outDir cannot escape outDir, while allowing outDir
+	// and new subdirectories to be created on first write.
+	if info, statErr := os.Lstat(absOut); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("输出根目录不允许符号链接: %s", absOut)
+	}
+	resolvedOut := absOut
+	if evalOut, evalErr := filepath.EvalSymlinks(absOut); evalErr == nil {
+		resolvedOut = evalOut
+	}
+	subDirRel := filepath.Dir(relCheck)
+	if subDirRel != "." && subDirRel != "" {
+		cur := absOut
+		for _, seg := range strings.Split(filepath.ToSlash(subDirRel), "/") {
+			if seg == "" || seg == "." {
+				continue
+			}
+			cur = filepath.Join(cur, seg)
+			info, statErr := os.Lstat(cur)
+			if statErr != nil {
+				if os.IsNotExist(statErr) {
+					break
+				}
+				return "", statErr
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("输出父目录不允许符号链接: %s", cur)
+			}
+			if evalDir, evalErr := filepath.EvalSymlinks(cur); evalErr == nil && !isPathWithinDir(resolvedOut, evalDir) {
+				return "", fmt.Errorf("输出目录解析后超出目标目录范围: %s", relPath)
+			}
+		}
+	}
+	if info, statErr := os.Lstat(dest); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("输出目标不允许覆盖符号链接: %s", relPath)
+	}
 	return dest, nil
+}
+
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("仅允许读取常规文件: %s", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !finfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("仅允许读取常规文件: %s", path)
+	}
+	if finfo.Size() > maxBytes {
+		return nil, fmt.Errorf("输入文件超过单文件大小上限 (%d 字节): %s", maxBytes, path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("输入文件超过单文件大小上限 (%d 字节): %s", maxBytes, path)
+	}
+	return data, nil
 }
 
 func runCLIGlobBatch(pattern, outDir string, baseReq CompileReq, quiet, jsonOut bool, stdout, stderr io.Writer) int {
@@ -209,7 +305,7 @@ func runCLIGlobBatch(pattern, outDir string, baseReq CompileReq, quiet, jsonOut 
 			results = append(results, cliBatchFileResult{Input: m.fullPath, Status: "error", Error: pathErr.Error()})
 			continue
 		}
-		rawBytes, readErr := os.ReadFile(m.fullPath)
+		rawBytes, readErr := readBoundedRegularFile(m.fullPath, maxCLIGlobFileBytes)
 		if readErr != nil {
 			failed++
 			results = append(results, cliBatchFileResult{Input: m.fullPath, Output: dest, Status: "error", Error: readErr.Error()})

@@ -379,16 +379,15 @@ func analyzePrompt(text, encoding string, p *Profile) (PromptAnalysis, error) {
 	protTok, protRatio, proseTok := comp.ProtectedTokens, comp.ProtectedRatio, comp.ProseTokens
 
 	_, _, localTok, localChanged := localCompressDeterministic(text, enc, nil)
-	if !localChanged && (strings.Contains(text, "\x1b") || strings.Contains(text, "\r")) {
-		_, _, toolTok, toolChanged := localCompressToolResult(text, enc, nil)
-		if toolChanged && toolTok < origTok {
-			localTok = toolTok
-			localChanged = true
-		}
-	}
 	if !localChanged || localTok >= origTok {
 		localTok = origTok
 		localChanged = false
+	}
+	toolOnlySaved := 0
+	if !localChanged && (strings.Contains(text, "\x1b") || strings.Contains(text, "\r")) {
+		if _, _, toolTok, toolChanged := localCompressToolResult(text, enc, nil); toolChanged && toolTok < origTok {
+			toolOnlySaved = origTok - toolTok
+		}
 	}
 	localSaved := origTok - localTok
 	localPct := 0.0
@@ -442,6 +441,9 @@ func analyzePrompt(text, encoding string, p *Profile) (PromptAnalysis, error) {
 		if localChanged {
 			reasons = append(reasons, fmt.Sprintf("仅本地无损预清理即可先省 %d tok (-%.1f%%)", localSaved, localPct))
 		}
+	}
+	if toolOnlySaved > 0 {
+		reasons = append(reasons, fmt.Sprintf("检测到 ANSI/终端进度输出：经透明代理工具结果瘦身路径可额外节省 %d tok（常规 -strategy local 不启用工具结果专用清理）", toolOnlySaved))
 	}
 
 	turns, basis := estimateBreakEvenTurns(origTok, proseTok, strat, p)

@@ -2253,12 +2253,12 @@ func TestProxyExactTokenAccountingMatchesProfileEncoding(t *testing.T) {
 			},
 		},
 	}
-	schemaSavedExact, schemaOk := measurePrunedToolsSavingsWithEncoding(schemaCheckTools, true, true, enc)
-	if !schemaOk || schemaSavedExact <= 0 {
-		t.Fatalf("expected positive exact schema savings, got ok=%v saved=%d", schemaOk, schemaSavedExact)
+	schemaOrigExact, schemaSavedExact, schemaOk := measurePrunedToolsTotalsWithEncoding(schemaCheckTools, true, true, enc)
+	if !schemaOk || schemaSavedExact <= 0 || schemaOrigExact <= schemaSavedExact {
+		t.Fatalf("expected positive exact schema savings with orig > saved, got ok=%v orig=%d saved=%d", schemaOk, schemaOrigExact, schemaSavedExact)
 	}
 
-	wantOrig := sysBefore.Tokens + descBefore.Tokens + trBefore.Tokens + schemaSavedExact
+	wantOrig := sysBefore.Tokens + descBefore.Tokens + trBefore.Tokens + schemaOrigExact
 	wantSaved := (sysBefore.Tokens - sysAfter.Tokens) + (descBefore.Tokens - descAfter.Tokens) + (trBefore.Tokens - trAfter.Tokens) + schemaSavedExact
 	if gotOrig != wantOrig || gotSaved != wantSaved {
 		t.Fatalf("exact proxy accounting mismatch under %s: got orig=%d saved=%d, want orig=%d saved=%d",

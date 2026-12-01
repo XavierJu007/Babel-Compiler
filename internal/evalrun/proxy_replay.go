@@ -325,6 +325,45 @@ func canonicalSHA256(value any) (string, int) {
 	return hex.EncodeToString(sum[:]), len(raw)
 }
 
+func sliceMessagePrefixAtLastCacheControl(msg Record) any {
+	if msg == nil || mapHasCacheControl(msg) {
+		return msg
+	}
+	parts := array(msg["content"])
+	if len(parts) == 0 {
+		return msg
+	}
+	lastCachedPart := -1
+	for j, part := range parts {
+		if pm := object(part); pm != nil && mapHasCacheControl(pm) {
+			lastCachedPart = j
+		}
+	}
+	if lastCachedPart < 0 || lastCachedPart == len(parts)-1 {
+		return msg
+	}
+	cloned := make(Record, len(msg))
+	for k, v := range msg {
+		cloned[k] = v
+	}
+	cloned["content"] = parts[:lastCachedPart+1]
+	return cloned
+}
+
+func sliceMessagesUpToLastCacheControl(msgs []any, lastCachedMsg int) []any {
+	if lastCachedMsg < 0 || lastCachedMsg >= len(msgs) {
+		return nil
+	}
+	out := make([]any, lastCachedMsg+1)
+	copy(out, msgs[:lastCachedMsg])
+	if lastMap := object(msgs[lastCachedMsg]); lastMap != nil {
+		out[lastCachedMsg] = sliceMessagePrefixAtLastCacheControl(lastMap)
+	} else {
+		out[lastCachedMsg] = msgs[lastCachedMsg]
+	}
+	return out
+}
+
 func computeProtectedPrefixHash(protocol string, payload Record) (string, int, bool) {
 	if payload == nil {
 		return "", 0, false
@@ -334,6 +373,19 @@ func computeProtectedPrefixHash(protocol string, payload Record) (string, int, b
 
 	switch protocol {
 	case "anthropic":
+		// Anthropic automatic prompt caching puts top-level cache_control on the
+		// request object; production protects cache_control (including ttl), tools,
+		// system, and messages wholesale.
+		if mapHasCacheControl(payload) {
+			obj := Record{
+				"cache_control": payload["cache_control"],
+				"tools":         tools,
+				"system":        payload["system"],
+				"messages":      msgs,
+			}
+			h, size := canonicalSHA256(obj)
+			return h, size, true
+		}
 		lastCachedMsg := -1
 		for i, item := range msgs {
 			if mm := object(item); mm != nil && messageRecordHasCacheControl(mm) {
@@ -355,7 +407,7 @@ func computeProtectedPrefixHash(protocol string, payload Record) (string, int, b
 		}
 		switch {
 		case lastCachedMsg >= 0:
-			obj := Record{"tools": tools, "system": payload["system"], "messages": msgs[:lastCachedMsg+1]}
+			obj := Record{"tools": tools, "system": payload["system"], "messages": sliceMessagesUpToLastCacheControl(msgs, lastCachedMsg)}
 			h, size := canonicalSHA256(obj)
 			return h, size, true
 		case lastCachedSys >= 0:
@@ -394,11 +446,15 @@ func computeProtectedPrefixHash(protocol string, payload Record) (string, int, b
 					}
 				}
 			}
-			h, size := canonicalSHA256(Record{"tools": tools, "system_messages": sysMsgs})
+			obj := Record{"tools": tools, "system_messages": sysMsgs}
+			if lastCachedMsg >= 0 {
+				obj["messages"] = sliceMessagesUpToLastCacheControl(msgs, lastCachedMsg)
+			}
+			h, size := canonicalSHA256(obj)
 			return h, size, true
 		}
 		if lastCachedMsg >= 0 {
-			h, size := canonicalSHA256(Record{"tools": tools, "messages": msgs[:lastCachedMsg+1]})
+			h, size := canonicalSHA256(Record{"tools": tools, "messages": sliceMessagesUpToLastCacheControl(msgs, lastCachedMsg)})
 			return h, size, true
 		}
 		if lastCachedTool >= 0 {
@@ -540,6 +596,10 @@ type proxyHealthSnapshot struct {
 	PricingConfigured        bool
 	CompilerCostUSD          float64
 	NetSavedUSD              float64
+	CompilerCostUSDExact     float64
+	NetSavedUSDExact         float64
+	HasExactCompilerCost     bool
+	HasExactNetUSD           bool
 }
 
 func fetchReplayProxyHealth(client *http.Client, endpoint string) (proxyHealthSnapshot, bool) {
@@ -561,25 +621,43 @@ func fetchReplayProxyHealth(client *http.Client, endpoint string) (proxyHealthSn
 		return snap, false
 	}
 	rec, err := DecodeRecord(raw)
-	if err != nil {
+	if err != nil || textValue(rec["status"]) != "ok" {
 		return snap, false
 	}
 	metrics := object(rec["metrics"])
 	roi := object(rec["roi"])
-	snap.RequestsTotal, _ = integer(metrics["requests_total"])
+	if metrics == nil || roi == nil {
+		return snap, false
+	}
+	reqTotal, okReq := integer(metrics["requests_total"])
+	adoptedSaved, okSaved := integer(metrics["adopted_saved_tokens_total"])
+	compTok, okComp := integer(roi["compiler_total_tokens"])
+	netTok, okNet := integer(roi["net_saved_tokens"])
+	if !okReq || !okSaved || !okComp || !okNet {
+		return snap, false
+	}
+	snap.RequestsTotal = reqTotal
 	snap.AdoptedTotal, _ = integer(metrics["adopted_total"])
-	snap.AdoptedSavedTokensTotal, _ = integer(metrics["adopted_saved_tokens_total"])
+	snap.AdoptedSavedTokensTotal = adoptedSaved
 	snap.ToolResultCompactedTotal, _ = integer(metrics["tool_result_compacted_total"])
 	snap.CacheHitTotal, _ = integer(metrics["cache_hit_total"])
 	snap.CachePrefixProtected, _ = integer(metrics["cache_prefix_protected_total"])
-	snap.CompilerTotalTokens, _ = integer(roi["compiler_total_tokens"])
-	snap.NetSavedTokens, _ = integer(roi["net_saved_tokens"])
+	snap.CompilerTotalTokens = compTok
+	snap.NetSavedTokens = netTok
 	snap.PricingConfigured, _ = roi["pricing_configured"].(bool)
 	if v, ok := reportNumber(roi["compiler_cost_usd"]); ok {
 		snap.CompilerCostUSD = v
 	}
+	if v, ok := reportNumber(roi["compiler_cost_usd_exact"]); ok {
+		snap.CompilerCostUSDExact = v
+		snap.HasExactCompilerCost = true
+	}
 	if v, ok := reportNumber(roi["net_saved_usd"]); ok {
 		snap.NetSavedUSD = v
+	}
+	if v, ok := reportNumber(roi["net_saved_usd_exact"]); ok {
+		snap.NetSavedUSDExact = v
+		snap.HasExactNetUSD = true
 	}
 	return snap, true
 }
@@ -647,11 +725,15 @@ func runLiveProxyReplay(o proxyReplayOptions, sessions []Record, datasetSHA stri
 		cachePrefixChecks      int
 		cachePrefixViolations  int
 		totalRawBytes          int64
+		observedRawBytes       int64
 		totalForwardedBytes    int64
-		totalOriginalTokens    int64
-		totalSavedTokens       int64
-		cumulativeSavedUSD     float64
-		breakEvenTurn          int
+		observedForwardedTurns int
+		totalOriginalTokens        int64
+		totalSavedTokens           int64
+		totalDryRunPotentialTokens int64
+		cumulativeSavedUSD         float64
+		hasCumulativeNetUSD        bool
+		breakEvenTurn              int
 		compileMS              []float64
 		globalTurnIdx          int
 	)
@@ -756,7 +838,7 @@ func runLiveProxyReplay(o proxyReplayOptions, sessions []Record, datasetSHA stri
 
 			var babelStatus string
 			var httpStatus int
-			var hdrOrigTok, hdrSavedTok int64
+			var hdrOrigTok, hdrSavedTok, hdrDryRunSavedTok int64
 			var hdrCompileMS float64
 			var respErr string
 
@@ -773,20 +855,18 @@ func runLiveProxyReplay(o proxyReplayOptions, sessions []Record, datasetSHA stri
 				if v, err := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("X-Babel-Original-Tokens")), 10, 64); err == nil && v > 0 {
 					hdrOrigTok = v
 				}
-				savedHdr := strings.TrimSpace(resp.Header.Get("X-Babel-Saved-Tokens"))
-				if o.dryRun {
-					if dr := strings.TrimSpace(resp.Header.Get("X-Babel-Dry-Run-Saved-Tokens")); dr != "" {
-						savedHdr = dr
-					}
-				}
-				if v, err := strconv.ParseInt(savedHdr, 10, 64); err == nil && v > 0 {
+				if v, err := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("X-Babel-Saved-Tokens")), 10, 64); err == nil && v > 0 {
 					hdrSavedTok = v
+				}
+				if v, err := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("X-Babel-Dry-Run-Saved-Tokens")), 10, 64); err == nil && v > 0 {
+					hdrDryRunSavedTok = v
 				}
 				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBytes))
 				_ = resp.Body.Close()
 			}
 
-			if httpStatus != http.StatusOK && respErr == "" {
+			isHTTP2xx := httpStatus >= 200 && httpStatus < 300
+			if !isHTTP2xx && respErr == "" {
 				respErr = fmt.Sprintf("http_%d", httpStatus)
 				if babelStatus == "" {
 					babelStatus = "error"
@@ -795,6 +875,9 @@ func runLiveProxyReplay(o proxyReplayOptions, sessions []Record, datasetSHA stri
 
 			if respErr != "" {
 				errorTurns++
+				hdrOrigTok = 0
+				hdrSavedTok = 0
+				hdrDryRunSavedTok = 0
 			} else {
 				switch babelStatus {
 				case "adopted":
@@ -804,12 +887,12 @@ func runLiveProxyReplay(o proxyReplayOptions, sessions []Record, datasetSHA stri
 				default:
 					passthroughTurns++
 				}
+				totalOriginalTokens += hdrOrigTok
+				totalSavedTokens += hdrSavedTok
+				totalDryRunPotentialTokens += hdrDryRunSavedTok
 			}
 
-			totalOriginalTokens += hdrOrigTok
-			totalSavedTokens += hdrSavedTok
-
-			forwardedBytes := int64(len(rawBytes))
+			var forwardedBytesVal any
 			prefixChecked := false
 			prefixPreserved := true
 			prefixReason := ""
@@ -817,7 +900,11 @@ func runLiveProxyReplay(o proxyReplayOptions, sessions []Record, datasetSHA stri
 
 			if mockUp != nil {
 				if obs, ok := mockUp.popObservation(sessionID, turnNum); ok {
-					forwardedBytes = int64(obs.forwardedBytes)
+					fb := int64(obs.forwardedBytes)
+					forwardedBytesVal = fb
+					totalForwardedBytes += fb
+					observedRawBytes += int64(len(rawBytes))
+					observedForwardedTurns++
 					mockCachedTokens = obs.cachedTokens
 					if origHasPrefix {
 						prefixChecked = true
@@ -846,66 +933,82 @@ func runLiveProxyReplay(o proxyReplayOptions, sessions []Record, datasetSHA stri
 				hasPrevForwardedPrefix = false
 				prevForwardedPrefix = ""
 			}
-			totalForwardedBytes += forwardedBytes
 
 			if !expectStable && !origHasPrefix {
 				hasPrevForwardedPrefix = false
 				prevForwardedPrefix = ""
 			}
 
-			var curNetTokens int64
-			var curNetUSD float64
+			var curNetTokensVal any
+			var curNetUSDVal any
+			var upstreamCacheSavedUSD float64
+			if mockCachedTokens > 0 && o.consumerInputPrice > 0 {
+				upstreamCacheSavedUSD = roundUSD(float64(mockCachedTokens) * o.consumerInputPrice * o.cacheReadDiscount / 1e6)
+			}
 			if hasBeforeHealth {
 				if snap, ok := fetchReplayProxyHealth(client, o.endpoint); ok {
-					curNetTokens = (snap.AdoptedSavedTokensTotal - beforeHealth.AdoptedSavedTokensTotal) -
+					curNetTokens := (snap.AdoptedSavedTokensTotal - beforeHealth.AdoptedSavedTokensTotal) -
 						(snap.CompilerTotalTokens - beforeHealth.CompilerTotalTokens)
+					curNetTokensVal = curNetTokens
+					var rawNetUSD float64
+					hasUSD := false
+					deltaCompilerTok := snap.CompilerTotalTokens - beforeHealth.CompilerTotalTokens
 					if snap.PricingConfigured {
-						curNetUSD = roundUSD(snap.NetSavedUSD - beforeHealth.NetSavedUSD)
+						if beforeHealth.HasExactNetUSD && snap.HasExactNetUSD {
+							rawNetUSD = snap.NetSavedUSDExact - beforeHealth.NetSavedUSDExact
+							hasUSD = true
+						}
 					} else if o.consumerInputPrice > 0 {
-						gross := float64(snap.AdoptedSavedTokensTotal-beforeHealth.AdoptedSavedTokensTotal) * o.consumerInputPrice / 1e6
-						cacheBonus := float64(mockCachedTokens) * o.consumerInputPrice * o.cacheReadDiscount / 1e6
-						curNetUSD = roundUSD(gross + cacheBonus - (snap.CompilerCostUSD - beforeHealth.CompilerCostUSD))
+						if deltaCompilerTok == 0 || (beforeHealth.HasExactCompilerCost && snap.HasExactCompilerCost) {
+							gross := float64(snap.AdoptedSavedTokensTotal-beforeHealth.AdoptedSavedTokensTotal) * o.consumerInputPrice / 1e6
+							compCostDelta := 0.0
+							if beforeHealth.HasExactCompilerCost && snap.HasExactCompilerCost {
+								compCostDelta = snap.CompilerCostUSDExact - beforeHealth.CompilerCostUSDExact
+							}
+							rawNetUSD = gross - compCostDelta
+							hasUSD = true
+						}
 					}
-					if breakEvenTurn == 0 {
-						if o.consumerInputPrice > 0 || snap.PricingConfigured {
-							if snap.AdoptedSavedTokensTotal > beforeHealth.AdoptedSavedTokensTotal && curNetUSD >= 0 {
+					if hasUSD {
+						curNetUSD := roundUSD(rawNetUSD)
+						curNetUSDVal = curNetUSD
+						cumulativeSavedUSD = curNetUSD
+						hasCumulativeNetUSD = true
+					}
+					if breakEvenTurn == 0 && !o.dryRun {
+						if hasUSD {
+							if snap.AdoptedSavedTokensTotal > beforeHealth.AdoptedSavedTokensTotal && rawNetUSD >= 0 {
 								breakEvenTurn = globalTurnIdx
 							}
-						} else if snap.AdoptedSavedTokensTotal > beforeHealth.AdoptedSavedTokensTotal && curNetTokens >= 0 {
+						} else if !snap.PricingConfigured && o.consumerInputPrice <= 0 && snap.AdoptedSavedTokensTotal > beforeHealth.AdoptedSavedTokensTotal && curNetTokens >= 0 {
 							breakEvenTurn = globalTurnIdx
 						}
 					}
 				}
 			}
-			if !hasBeforeHealth && o.consumerInputPrice > 0 && hdrSavedTok > 0 {
-				cumulativeSavedUSD = roundUSD(cumulativeSavedUSD + float64(hdrSavedTok)*o.consumerInputPrice/1e6)
-				curNetUSD = cumulativeSavedUSD
-				if breakEvenTurn == 0 {
-					breakEvenTurn = globalTurnIdx
-				}
-			} else {
-				cumulativeSavedUSD = curNetUSD
-			}
 
 			obsRec := Record{
-				"record_type":          "observation",
-				"operation":            "proxy_replay_live",
-				"session_id":           sessionID,
-				"protocol":             protocol,
-				"turn":                 turnNum,
-				"http_status":          httpStatus,
-				"babel_status":         babelStatus,
-				"compile_ms":           hdrCompileMS,
-				"roundtrip_ms":         roundtripMS,
-				"raw_bytes":            len(rawBytes),
-				"forwarded_bytes":      forwardedBytes,
-				"header_orig_tokens":   hdrOrigTok,
-				"header_saved_tokens":  hdrSavedTok,
-				"mock_cached_tokens":   mockCachedTokens,
-				"cache_prefix_checked": prefixChecked,
-				"cache_prefix_ok":      prefixPreserved,
-				"cumulative_net_tok":   curNetTokens,
-				"cumulative_net_usd":   curNetUSD,
+				"record_type":              "observation",
+				"operation":                "proxy_replay_live",
+				"session_id":               sessionID,
+				"protocol":                 protocol,
+				"turn":                     turnNum,
+				"http_status":              httpStatus,
+				"babel_status":             babelStatus,
+				"compile_ms":               hdrCompileMS,
+				"roundtrip_ms":             roundtripMS,
+				"raw_bytes":                len(rawBytes),
+				"forwarded_bytes":          forwardedBytesVal,
+				"header_orig_tokens":       hdrOrigTok,
+				"header_saved_tokens":      hdrSavedTok,
+				"header_dry_run_potential": hdrDryRunSavedTok,
+				"mock_cached_tokens":       mockCachedTokens,
+				"upstream_cache_saved_usd": upstreamCacheSavedUSD,
+				"cache_prefix_checked":     prefixChecked,
+				"cache_prefix_ok":          prefixPreserved,
+				"cache_prefix_comparison":  "canonical_json_sha256",
+				"cumulative_net_tok":       curNetTokensVal,
+				"cumulative_net_usd":       curNetUSDVal,
 			}
 			if prefixReason != "" {
 				obsRec["cache_prefix_issue"] = prefixReason
@@ -919,25 +1022,41 @@ func runLiveProxyReplay(o proxyReplayOptions, sessions []Record, datasetSHA stri
 		}
 	}
 
+	var totalForwardedBytesVal any
 	var savedRatio any
-	if totalRawBytes > 0 {
-		savedRatio = math.Round(float64(totalRawBytes-totalForwardedBytes)/float64(totalRawBytes)*10000) / 100
+	if observedForwardedTurns > 0 {
+		totalForwardedBytesVal = totalForwardedBytes
+		if observedRawBytes > 0 {
+			savedRatio = math.Round(float64(observedRawBytes-totalForwardedBytes)/float64(observedRawBytes)*10000) / 100
+		}
 	}
 
 	var healthDelta any
 	afterHealth, hasAfterHealth := fetchReplayProxyHealth(client, o.endpoint)
 	if hasBeforeHealth && hasAfterHealth {
-		deltaCompilerCost := roundUSD(afterHealth.CompilerCostUSD - beforeHealth.CompilerCostUSD)
 		deltaSavedTok := afterHealth.AdoptedSavedTokensTotal - beforeHealth.AdoptedSavedTokensTotal
 		deltaCompilerTok := afterHealth.CompilerTotalTokens - beforeHealth.CompilerTotalTokens
 		deltaNetTok := deltaSavedTok - deltaCompilerTok
-		var deltaNetUSD float64
+		var deltaNetUSDVal any
 		if afterHealth.PricingConfigured {
-			deltaNetUSD = roundUSD(afterHealth.NetSavedUSD - beforeHealth.NetSavedUSD)
+			if beforeHealth.HasExactNetUSD && afterHealth.HasExactNetUSD {
+				deltaNetUSD := roundUSD(afterHealth.NetSavedUSDExact - beforeHealth.NetSavedUSDExact)
+				deltaNetUSDVal = deltaNetUSD
+				cumulativeSavedUSD = deltaNetUSD
+				hasCumulativeNetUSD = true
+			}
 		} else if o.consumerInputPrice > 0 {
-			deltaNetUSD = roundUSD(float64(deltaSavedTok)*o.consumerInputPrice/1e6 - deltaCompilerCost)
+			if deltaCompilerTok == 0 || (beforeHealth.HasExactCompilerCost && afterHealth.HasExactCompilerCost) {
+				compCostDelta := 0.0
+				if beforeHealth.HasExactCompilerCost && afterHealth.HasExactCompilerCost {
+					compCostDelta = afterHealth.CompilerCostUSDExact - beforeHealth.CompilerCostUSDExact
+				}
+				deltaNetUSD := roundUSD(float64(deltaSavedTok)*o.consumerInputPrice/1e6 - compCostDelta)
+				deltaNetUSDVal = deltaNetUSD
+				cumulativeSavedUSD = deltaNetUSD
+				hasCumulativeNetUSD = true
+			}
 		}
-		cumulativeSavedUSD = deltaNetUSD
 		healthDelta = Record{
 			"requests_total":               afterHealth.RequestsTotal - beforeHealth.RequestsTotal,
 			"adopted_total":                afterHealth.AdoptedTotal - beforeHealth.AdoptedTotal,
@@ -947,7 +1066,7 @@ func runLiveProxyReplay(o proxyReplayOptions, sessions []Record, datasetSHA stri
 			"cache_prefix_protected_total": afterHealth.CachePrefixProtected - beforeHealth.CachePrefixProtected,
 			"compiler_total_tokens":        deltaCompilerTok,
 			"net_saved_tokens":             deltaNetTok,
-			"net_saved_usd":                deltaNetUSD,
+			"net_saved_usd":                deltaNetUSDVal,
 		}
 	}
 
@@ -955,28 +1074,34 @@ func runLiveProxyReplay(o proxyReplayOptions, sessions []Record, datasetSHA stri
 	if breakEvenTurn > 0 {
 		breakEvenVal = breakEvenTurn
 	}
+	var netUSDVal any
+	if hasCumulativeNetUSD {
+		netUSDVal = cumulativeSavedUSD
+	}
 
 	summary := Record{
-		"record_type":             "summary",
-		"operation":               "proxy_replay_summary",
-		"sessions":                len(sessions),
-		"total_turns":             executedTurns,
-		"skipped_by_budget":       skippedByBudget,
-		"adopted_turns":           adoptedTurns,
-		"dry_run_hit_turns":       dryRunHitTurns,
-		"passthrough_turns":       passthroughTurns,
-		"error_turns":             errorTurns,
-		"cache_prefix_checks":     cachePrefixChecks,
-		"cache_prefix_violations": cachePrefixViolations,
-		"compile_latency_ms":      computeLatencyStats(compileMS),
-		"total_raw_bytes":         totalRawBytes,
-		"total_forwarded_bytes":   totalForwardedBytes,
-		"total_original_tokens":   totalOriginalTokens,
-		"total_saved_tokens":      totalSavedTokens,
-		"total_saved_ratio":       savedRatio,
-		"cumulative_net_saved_usd": cumulativeSavedUSD,
-		"break_even_turn":         breakEvenVal,
-		"proxy_healthz_delta":     healthDelta,
+		"record_type":                  "summary",
+		"operation":                    "proxy_replay_summary",
+		"sessions":                     len(sessions),
+		"total_turns":                  executedTurns,
+		"skipped_by_budget":            skippedByBudget,
+		"adopted_turns":                adoptedTurns,
+		"dry_run_hit_turns":            dryRunHitTurns,
+		"passthrough_turns":            passthroughTurns,
+		"error_turns":                  errorTurns,
+		"cache_prefix_checks":          cachePrefixChecks,
+		"cache_prefix_violations":      cachePrefixViolations,
+		"cache_prefix_comparison":      "canonical_json_sha256",
+		"compile_latency_ms":           computeLatencyStats(compileMS),
+		"total_raw_bytes":              totalRawBytes,
+		"total_forwarded_bytes":        totalForwardedBytesVal,
+		"total_original_tokens":        totalOriginalTokens,
+		"total_saved_tokens":           totalSavedTokens,
+		"total_dry_run_potential_tok":  totalDryRunPotentialTokens,
+		"total_saved_ratio":            savedRatio,
+		"cumulative_net_saved_usd":     netUSDVal,
+		"break_even_turn":              breakEvenVal,
+		"proxy_healthz_delta":          healthDelta,
 	}
 	return summary, writeRecord(writer, summary)
 }

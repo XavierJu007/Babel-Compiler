@@ -4,21 +4,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 )
 
 var anthropicProxyAdapter = proxyProtocolAdapter{
 	protocol:           "anthropic",
 	missingAuthMessage: "代理请求必须携带最终服务的 x-api-key 或 Authorization；不会使用已保存的编译密钥",
 	hasCallerAuth: func(r *http.Request) bool {
-		return strings.TrimSpace(r.Header.Get("x-api-key")) != "" || strings.TrimSpace(r.Header.Get("Authorization")) != ""
+		return hasEffectiveRequestHeader(r.Header, "x-api-key") || hasEffectiveRequestHeader(r.Header, "Authorization")
 	},
 	resolveTargetURL: func(r *http.Request, p Profile) (string, error) {
 		upstreamBase := resolveUpstreamBase(r, "anthropic", p)
 		if upstreamBase == "" {
 			return "", fmt.Errorf("Anthropic 代理需要 upstream_anthropic / upstream_url 或 X-Upstream-BaseURL；无法从编译请求 URL 推导 Messages 地址")
 		}
-		targetURL := mergeRequestQuery(buildAnthropicMessagesURL(upstreamBase), r.URL.RawQuery)
+		targetURL := mergeRequestQuery(buildAnthropicMessagesURL(upstreamBase), stripAuthRawQuery(r.URL.RawQuery))
 		if err := validateOutboundURL(targetURL); err != nil {
 			return "", fmt.Errorf("上游地址无效: %v", err)
 		}
@@ -26,10 +25,36 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 	},
 	collectBlocks: func(payload map[string]any, opts proxyCollectOptions, blocks *[]proxyTextBlock, estOrig, estComp *int) {
 		protected := false
+		// Anthropic automatic prompt caching sets a top-level `cache_control` object
+		// on the request payload; protect tools, system, and messages wholesale so
+		// Babel never alters the automatic prefix boundary.
+		if opts.skipCacheControl && hasCacheControl(payload) {
+			if sysVal, ok := payload["system"]; ok {
+				accumulateRawContentTokensWithEncoding(sysVal, opts.tokenEncoding, estOrig, estComp)
+			}
+			if msgs, ok := payload["messages"].([]any); ok {
+				for _, m := range msgs {
+					if opts.ctx != nil && opts.ctx.Err() != nil {
+						return
+					}
+					if msgMap, ok := m.(map[string]any); ok {
+						accumulateRawContentTokensWithEncoding(msgMap["content"], opts.tokenEncoding, estOrig, estComp)
+					}
+				}
+			}
+			if tools, ok := payload["tools"].([]any); ok {
+				estimateToolsDescriptionsTokensWithContext(opts.ctx, tools, opts.tokenEncoding, estOrig, estComp)
+			}
+			proxyMetrics.cachePrefixProtectedTotal.Add(1)
+			return
+		}
 		msgs, hasMsgs := payload["messages"].([]any)
 		lastCachedMsgIdx := -1
 		if hasMsgs && opts.skipCacheControl {
 			for i, m := range msgs {
+				if opts.ctx != nil && opts.ctx.Err() != nil {
+					return
+				}
 				if msgMap, ok := m.(map[string]any); ok && messageHasCacheControl(msgMap) {
 					lastCachedMsgIdx = i
 				}
@@ -84,7 +109,11 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 		}
 
 		if hasMsgs {
+			protectedToolTurns := protectedAnthropicToolIndices(msgs, opts.keepRecentTurns())
 			for i, m := range msgs {
+				if opts.ctx != nil && opts.ctx.Err() != nil {
+					return
+				}
 				msgMap, ok := m.(map[string]any)
 				if !ok {
 					continue
@@ -105,6 +134,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 					target := msgMap
 					appendProxyTextBlockWithEncoding(blocks, "user", content, opts.tokenEncoding, nil, func(v string) { target["content"] = v }, estOrig, estComp)
 				case []any:
+					msgLevelCached := opts.skipCacheControl && hasCacheControl(msgMap)
 					lastCachedPartIdx := -1
 					if opts.skipCacheControl {
 						for j, part := range content {
@@ -112,7 +142,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 								lastCachedPartIdx = j
 							}
 						}
-						if lastCachedPartIdx >= 0 {
+						if msgLevelCached || lastCachedPartIdx >= 0 {
 							protected = true
 						}
 					}
@@ -121,7 +151,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 							switch partMap["type"] {
 							case "text":
 								if txt, ok := partMap["text"].(string); ok {
-									if i < lastCachedMsgIdx || j <= lastCachedPartIdx {
+									if i < lastCachedMsgIdx || msgLevelCached || j <= lastCachedPartIdx {
 										t := countProxyTokens(txt, opts.tokenEncoding)
 										*estOrig += t
 										*estComp += t
@@ -131,7 +161,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 									appendProxyTextBlockWithEncoding(blocks, "user", txt, opts.tokenEncoding, nil, func(v string) { target["text"] = v }, estOrig, estComp)
 								}
 							case "tool_result":
-								if opts.compressToolResults && i > lastCachedMsgIdx && j > lastCachedPartIdx && i < len(msgs)-opts.keepRecentTurns() {
+								if opts.compressToolResults && i > lastCachedMsgIdx && !msgLevelCached && j > lastCachedPartIdx && !protectedToolTurns[i] {
 									switch tc := partMap["content"].(type) {
 									case string:
 										target := partMap
@@ -159,8 +189,8 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 		if tools, ok := payload["tools"].([]any); ok {
 			if messagesHasCache || systemHasCache {
 				protected = true
-				estimateToolsDescriptionsTokensWithEncoding(tools, opts.tokenEncoding, estOrig, estComp)
-			} else if collectToolsBlocksWithEncoding(tools, opts.skipCacheControl, opts.tokenEncoding, blocks, estOrig, estComp) {
+				estimateToolsDescriptionsTokensWithContext(opts.ctx, tools, opts.tokenEncoding, estOrig, estComp)
+			} else if collectToolsBlocksWithContext(opts.ctx, tools, opts.skipCacheControl, opts.tokenEncoding, blocks, estOrig, estComp) {
 				protected = true
 			}
 		}
@@ -169,7 +199,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 		}
 	},
 	prepareHeaders: func(dst, src http.Header) {
-		copyProxyRequestHeaders(dst, src)
+		copyProxyRequestHeadersForProtocol(dst, src, "anthropic")
 		dst.Set("Content-Type", "application/json")
 		if dst.Get("anthropic-version") == "" {
 			dst.Set("anthropic-version", "2023-06-01")

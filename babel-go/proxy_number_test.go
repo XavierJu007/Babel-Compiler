@@ -63,7 +63,9 @@ func TestProxyRejectsNonObjectOrTrailingJSONBeforeForwarding(t *testing.T) {
 	for _, route := range []string{"/v1/chat/completions", "/v1/messages"} {
 		for _, body := range []string{"null", "[]", "{} {}", "{} true", "{\"seed\":01}", ""} {
 			response := httptest.NewRecorder()
-			newServerMux().ServeHTTP(response, httptest.NewRequest(http.MethodPost, route, strings.NewReader(body)))
+			req := httptest.NewRequest(http.MethodPost, route, strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer consumer-fixture")
+			newServerMux().ServeHTTP(response, req)
 			if response.Code != http.StatusBadRequest {
 				t.Fatalf("%s accepted malformed/objectless request %q: %d", route, body, response.Code)
 			}

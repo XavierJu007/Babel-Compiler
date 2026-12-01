@@ -3,22 +3,118 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
+
+func parseOutboundIP(host string) (netip.Addr, bool) {
+	trimmed := strings.TrimSpace(host)
+	if trimmed == "" {
+		return netip.Addr{}, false
+	}
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		return addr.WithZone("").Unmap(), true
+	}
+	if zoneIdx := strings.IndexByte(trimmed, '%'); zoneIdx > 0 {
+		if addr, err := netip.ParseAddr(trimmed[:zoneIdx]); err == nil {
+			return addr.WithZone("").Unmap(), true
+		}
+	}
+	return netip.Addr{}, false
+}
+
+var blockedMetadataAddrs = []netip.Addr{
+	netip.MustParseAddr("100.100.100.200"), // Alibaba Cloud metadata
+	netip.MustParseAddr("192.0.0.192"),     // Oracle / IETF special metadata
+	netip.MustParseAddr("fd00:ec2::254"),   // AWS IPv6 IMDS
+}
+
+var blockedMetadataHosts = map[string]bool{
+	"metadata.google.internal":    true,
+	"metadata.goog":               true,
+	"metadata.azure.internal":     true,
+	"metadata.tencentyun.com":     true,
+	"instance-data":               true,
+	"instance-data.ec2.internal":  true,
+}
+
+func isBlockedMetadataHostname(host string) bool {
+	trimmed := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	return blockedMetadataHosts[trimmed]
+}
+
+type proxyLocalAddrCtxKeyType struct{}
+
+var proxyLocalAddrCtxKey = proxyLocalAddrCtxKeyType{}
+
+func withProxyLocalAddr(ctx context.Context, localAddr string) context.Context {
+	if strings.TrimSpace(localAddr) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, proxyLocalAddrCtxKey, strings.TrimSpace(localAddr))
+}
+
+func matchesProxySelfListenAddr(ctx context.Context, targetIP netip.Addr, targetPort string) bool {
+	if ctx == nil {
+		return false
+	}
+	localRaw, _ := ctx.Value(proxyLocalAddrCtxKey).(string)
+	if localRaw == "" {
+		return false
+	}
+	lh, lp, err := net.SplitHostPort(localRaw)
+	if err != nil {
+		return false
+	}
+	if normalizePortNumber(lp) != normalizePortNumber(targetPort) {
+		return false
+	}
+	targetIP = targetIP.WithZone("").Unmap()
+	if lIP, ok := parseOutboundIP(lh); ok {
+		lIP = lIP.WithZone("").Unmap()
+		if lIP.IsUnspecified() {
+			return targetIP.IsLoopback() || targetIP == lIP
+		}
+		if lIP == targetIP {
+			return true
+		}
+	}
+	return false
+}
+
+func isBlockedOutboundAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	addr = addr.WithZone("").Unmap()
+	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast() {
+		return true
+	}
+	for _, blocked := range blockedMetadataAddrs {
+		if addr == blocked {
+			return true
+		}
+	}
+	return false
+}
 
 func isOutboundLoopback(host string) bool {
 	if strings.EqualFold(host, "localhost") {
 		return true
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	addr, ok := parseOutboundIP(host)
+	return ok && addr.IsLoopback()
 }
 
 // Check the actual destination, without resolving names or rewriting paths.
@@ -42,8 +138,11 @@ func validateOutboundDestination(u *url.URL) error {
 			return fmt.Errorf("请求地址端口须为 1 至 65535 的整数")
 		}
 	}
-	if ip := net.ParseIP(u.Hostname()); ip != nil {
-		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+	if isBlockedMetadataHostname(u.Hostname()) {
+		return fmt.Errorf("出站目标地址不允许访问云元数据主机")
+	}
+	if addr, ok := parseOutboundIP(u.Hostname()); ok {
+		if isBlockedOutboundAddr(addr) {
 			return fmt.Errorf("出站目标地址不允许访问链路本地、云元数据或未指定网段")
 		}
 	}
@@ -64,6 +163,67 @@ func (t *outboundTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			_ = req.Body.Close()
 		}
 		return nil, err
+	}
+	// When an environment proxy is active, enforce zero-cost in-memory checks
+	// on metadata hostnames, blocked IP literals, and loopback self-loops without
+	// blocking every keep-alive request on local DNS (which may be unavailable in
+	// corporate/proxy-only networks).
+	if t.base != nil && t.base.Proxy != nil {
+		if proxyURL, pErr := t.base.Proxy(req); pErr == nil && proxyURL != nil {
+			proxyHost := proxyURL.Hostname()
+			proxyPort := proxyURL.Port()
+			if proxyPort == "" {
+				if strings.EqualFold(proxyURL.Scheme, "https") {
+					proxyPort = "443"
+				} else {
+					proxyPort = "80"
+				}
+			}
+			if isBlockedMetadataHostname(proxyHost) {
+				if req.Body != nil {
+					_ = req.Body.Close()
+				}
+				return nil, fmt.Errorf("出站代理地址不允许指向云元数据主机")
+			}
+			if pAddr, ok := parseOutboundIP(proxyHost); ok {
+				if isBlockedOutboundAddr(pAddr) {
+					if req.Body != nil {
+						_ = req.Body.Close()
+					}
+					return nil, fmt.Errorf("出站代理地址不允许指向链路本地、云元数据或未指定网段")
+				}
+				if matchesProxySelfListenAddr(req.Context(), pAddr, proxyPort) {
+					if req.Body != nil {
+						_ = req.Body.Close()
+					}
+					return nil, fmt.Errorf("出站代理地址指向当前 Babel 代理监听地址，已拒绝循环转发")
+				}
+			} else if isOutboundLoopback(proxyHost) &&
+				(matchesProxySelfListenAddr(req.Context(), netip.MustParseAddr("127.0.0.1"), proxyPort) ||
+					matchesProxySelfListenAddr(req.Context(), netip.MustParseAddr("::1"), proxyPort)) {
+				if req.Body != nil {
+					_ = req.Body.Close()
+				}
+				return nil, fmt.Errorf("出站代理地址指向当前 Babel 代理监听地址，已拒绝循环转发")
+			}
+			targetPort := req.URL.Port()
+			if targetPort == "" {
+				if req.URL.Scheme == "http" {
+					targetPort = "80"
+				} else {
+					targetPort = "443"
+				}
+			}
+			host := req.URL.Hostname()
+			if ipAddr, isIP := parseOutboundIP(host); isIP {
+				if matchesProxySelfListenAddr(req.Context(), ipAddr, targetPort) {
+					if req.Body != nil {
+						_ = req.Body.Close()
+					}
+					return nil, fmt.Errorf("出站目标地址指向当前 Babel 代理监听地址，已拒绝循环转发")
+				}
+			}
+		}
 	}
 	return t.base.RoundTrip(req)
 }
@@ -93,9 +253,54 @@ func newSecureOutboundTransportWithHeaderTimeout(responseHeaderTimeout time.Dura
 			if strings.EqualFold(host, "localhost") {
 				// Keep the HTTP exception on this machine even if hosts/DNS is
 				// changed. Explicit [::1] remains available for IPv6-only services.
-				address = net.JoinHostPort("127.0.0.1", port)
+				if matchesProxySelfListenAddr(ctx, netip.MustParseAddr("127.0.0.1"), port) {
+					return nil, fmt.Errorf("出站拨号目标指向当前 Babel 代理监听地址，已拒绝循环转发")
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
 			}
-			return dialer.DialContext(ctx, network, address)
+			if addr, ok := parseOutboundIP(host); ok {
+				if isBlockedOutboundAddr(addr) {
+					return nil, fmt.Errorf("出站目标地址不允许访问链路本地、云元数据或未指定网段")
+				}
+				if matchesProxySelfListenAddr(ctx, addr, port) {
+					return nil, fmt.Errorf("出站拨号目标指向当前 Babel 代理监听地址，已拒绝循环转发")
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort(addr.String(), port))
+			}
+			ips, lookupErr := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if lookupErr != nil {
+				return nil, lookupErr
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("无法解析出站目标主机 %q", host)
+			}
+			allowedIPs := make([]netip.Addr, 0, len(ips))
+			for _, ipAddr := range ips {
+				parsed, ok := netip.AddrFromSlice(ipAddr.IP)
+				if !ok {
+					continue
+				}
+				parsed = parsed.WithZone("").Unmap()
+				if isBlockedOutboundAddr(parsed) {
+					return nil, fmt.Errorf("出站目标域名解析到了受限网段（链路本地/云元数据/未指定地址）")
+				}
+				if matchesProxySelfListenAddr(ctx, parsed, port) {
+					return nil, fmt.Errorf("出站目标域名解析到了当前 Babel 代理监听地址，已拒绝循环转发")
+				}
+				allowedIPs = append(allowedIPs, parsed)
+			}
+			if len(allowedIPs) == 0 {
+				return nil, fmt.Errorf("出站目标主机 %q 无可用合法 IP", host)
+			}
+			var lastErr error
+			for _, ip := range allowedIPs {
+				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+			}
+			return nil, lastErr
 		},
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
@@ -117,6 +322,127 @@ func proxyUpstreamHeaderTimeout() time.Duration {
 		return parseProxyDuration(raw)
 	}
 	return 300 * time.Second
+}
+
+func proxyStreamIdleTimeout() time.Duration {
+	if raw, ok := os.LookupEnv("BABEL_PROXY_STREAM_IDLE_TIMEOUT"); ok {
+		return parseProxyDuration(raw)
+	}
+	return 300 * time.Second
+}
+
+type idleTimeoutBody struct {
+	body         io.ReadCloser
+	idleTimeout  time.Duration
+	lastActivity atomic.Int64
+	inRead       atomic.Bool
+	armed        atomic.Bool
+	closed       atomic.Bool
+	timedOut     atomic.Bool
+	mu           sync.Mutex
+	timer        *time.Timer
+}
+
+func wrapIdleTimeoutBody(body io.ReadCloser, idleTimeout time.Duration) io.ReadCloser {
+	if body == nil || idleTimeout <= 0 {
+		return body
+	}
+	b := &idleTimeoutBody{body: body, idleTimeout: idleTimeout}
+	b.lastActivity.Store(time.Now().UnixNano())
+	return b
+}
+
+func (b *idleTimeoutBody) armTimer() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed.Load() || b.timer != nil {
+		return
+	}
+	var onFire func()
+	onFire = func() {
+		if b.closed.Load() {
+			return
+		}
+		elapsed := time.Duration(time.Now().UnixNano() - b.lastActivity.Load())
+		if b.inRead.Load() && elapsed >= b.idleTimeout {
+			b.timedOut.Store(true)
+			_ = b.body.Close()
+			return
+		}
+		rem := b.idleTimeout - elapsed
+		if rem < time.Millisecond {
+			rem = time.Millisecond
+		}
+		b.mu.Lock()
+		if !b.closed.Load() && b.timer != nil {
+			b.timer.Reset(rem)
+		}
+		b.mu.Unlock()
+	}
+	b.timer = time.AfterFunc(b.idleTimeout, onFire)
+	b.armed.Store(true)
+}
+
+func (b *idleTimeoutBody) Read(p []byte) (int, error) {
+	if b.idleTimeout <= 0 {
+		return b.body.Read(p)
+	}
+	b.lastActivity.Store(time.Now().UnixNano())
+	b.inRead.Store(true)
+	if !b.armed.Load() {
+		b.armTimer()
+	}
+	n, err := b.body.Read(p)
+	b.lastActivity.Store(time.Now().UnixNano())
+	b.inRead.Store(false)
+	if b.timedOut.Load() && err != nil {
+		return n, fmt.Errorf("上游响应流空闲超时 (%s)", b.idleTimeout)
+	}
+	return n, err
+}
+
+func (b *idleTimeoutBody) Close() error {
+	b.closed.Store(true)
+	b.inRead.Store(false)
+	b.mu.Lock()
+	if b.timer != nil {
+		b.timer.Stop()
+		b.timer = nil
+	}
+	b.mu.Unlock()
+	return b.body.Close()
+}
+
+type sanitizedOutboundErr struct {
+	msg   string
+	cause error
+}
+
+func (e *sanitizedOutboundErr) Error() string { return e.msg }
+func (e *sanitizedOutboundErr) Unwrap() error { return e.cause }
+
+// sanitizeOutboundError strips URL query credentials and userinfo from *url.Error
+// before surfacing network failures to callers or logs, while preserving Unwrap()
+// so callers can still detect context.Canceled / context.DeadlineExceeded.
+func sanitizeOutboundError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		innerMsg := ""
+		if urlErr.Err != nil {
+			innerMsg = redactSecrets(redactURLQuerySecret(urlErr.Err.Error()))
+		}
+		return &sanitizedOutboundErr{
+			msg:   fmt.Sprintf("%s %q: %s", urlErr.Op, sanitizeURLForDisplay(urlErr.URL), innerMsg),
+			cause: urlErr.Err,
+		}
+	}
+	return &sanitizedOutboundErr{
+		msg:   redactSecrets(redactURLQuerySecret(err.Error())),
+		cause: err,
+	}
 }
 
 // Reuse connections while keeping our security policy independent of mutable

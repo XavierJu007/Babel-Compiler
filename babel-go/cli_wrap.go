@@ -1,6 +1,10 @@
 package main
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -10,32 +14,220 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
-func checkRunningBabelProxy(rawAddr string) (string, bool) {
-	host, port, err := loopbackListenAddress(rawAddr)
+type instanceProofRecord struct {
+	Addr  string `json:"addr"`
+	PID   int    `json:"pid"`
+	Token string `json:"token"`
+}
+
+var (
+	activeInstanceTokensMu sync.RWMutex
+	activeInstanceTokens   = map[string]string{}
+)
+
+// babelInstanceProofPath anchors wrap instance proofs exclusively in the OS
+// user's private home runtime directory — never in a workspace directory or
+// alongside an auto-discovered ./babel.config.json.
+func babelInstanceProofPath(addr string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return "", fmt.Errorf("cannot resolve user home directory for instance proof")
+	}
+	absHome, err := filepath.Abs(home)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(absHome, ".babel_runtime", "instance-"+sha256Hex(addr)[:24]+".json"), nil
+}
+
+func randomHexBytes(n int) (string, error) {
+	buf := make([]byte, n)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func computeInstanceHMAC(token, challenge string) string {
+	mac := hmac.New(sha256.New, []byte(token))
+	_, _ = mac.Write([]byte(challenge))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func verifyInstanceHMAC(token, challenge, gotProof string) bool {
+	if token == "" || challenge == "" || gotProof == "" {
+		return false
+	}
+	expected := computeInstanceHMAC(token, challenge)
+	return hmac.Equal([]byte(strings.ToLower(strings.TrimSpace(gotProof))), []byte(expected))
+}
+
+func signInstanceChallenge(localAddr, challenge string) (string, bool) {
+	if localAddr == "" || challenge == "" || len(challenge) > 128 {
+		return "", false
+	}
+	activeInstanceTokensMu.RLock()
+	token, ok := activeInstanceTokens[localAddr]
+	activeInstanceTokensMu.RUnlock()
+	if !ok || token == "" {
+		return "", false
+	}
+	return computeInstanceHMAC(token, challenge), true
+}
+
+func registerInstanceProof(addr string) func() {
+	token, err := randomHexBytes(32)
+	if err != nil {
+		return func() {}
+	}
+	proofPath, pathErr := babelInstanceProofPath(addr)
+	activeInstanceTokensMu.Lock()
+	activeInstanceTokens[addr] = token
+	activeInstanceTokensMu.Unlock()
+
+	proofCreated := false
+	if pathErr == nil {
+		dir := filepath.Dir(proofPath)
+		dirInfo, lErr := os.Lstat(dir)
+		if os.IsNotExist(lErr) {
+			if os.MkdirAll(dir, 0700) == nil {
+				dirInfo, lErr = os.Lstat(dir)
+			}
+		}
+		// Establish non-symlink directory identity and ownership BEFORE any Chmod or file creation.
+		if lErr == nil && dirInfo.IsDir() && dirInfo.Mode()&os.ModeSymlink == 0 && isOwnedByCurrentUser(dirInfo) {
+			dirTrusted := true
+			if runtime.GOOS != "windows" {
+				if dirInfo.Mode().Perm()&0077 != 0 {
+					if err := os.Chmod(dir, 0700); err != nil {
+						dirTrusted = false
+					} else if refreshed, rErr := os.Lstat(dir); rErr != nil || !refreshed.IsDir() || refreshed.Mode()&os.ModeSymlink != 0 || !isOwnedByCurrentUser(refreshed) || refreshed.Mode().Perm()&0077 != 0 {
+						dirTrusted = false
+					}
+				}
+			}
+			if dirTrusted {
+				if data, mErr := json.Marshal(instanceProofRecord{Addr: addr, PID: os.Getpid(), Token: token}); mErr == nil {
+					if tmp, cErr := os.CreateTemp(dir, ".instance-*"); cErr == nil {
+						tmpName := tmp.Name()
+						_, wErr := tmp.Write(data)
+						chmodErr := tmp.Chmod(0600)
+						closeErr := tmp.Close()
+						if wErr == nil && (runtime.GOOS == "windows" || chmodErr == nil) && closeErr == nil {
+							if os.Rename(tmpName, proofPath) == nil {
+								proofCreated = true
+							} else {
+								_ = os.Remove(tmpName)
+							}
+						} else {
+							_ = os.Remove(tmpName)
+						}
+					}
+				}
+			}
+		}
+	}
+	return func() {
+		activeInstanceTokensMu.Lock()
+		if activeInstanceTokens[addr] == token {
+			delete(activeInstanceTokens, addr)
+		}
+		activeInstanceTokensMu.Unlock()
+		if proofCreated && pathErr == nil {
+			if fi, lErr := os.Lstat(proofPath); lErr == nil && fi.Mode().IsRegular() && fi.Mode()&os.ModeSymlink == 0 && isOwnedByCurrentUser(fi) {
+				_ = os.Remove(proofPath)
+			}
+		}
+	}
+}
+
+func readInstanceProofToken(addr string) (string, bool) {
+	proofPath, err := babelInstanceProofPath(addr)
 	if err != nil {
 		return "", false
 	}
-	addr := net.JoinHostPort(host, port)
-	client := newOutboundHTTPClient(1500 * time.Millisecond)
-	resp, err := client.Get("http://" + addr + "/healthz")
+	dir := filepath.Dir(proofPath)
+	dirInfo, err := os.Lstat(dir)
+	if err != nil || !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 || !isOwnedByCurrentUser(dirInfo) {
+		return "", false
+	}
+	if runtime.GOOS != "windows" && dirInfo.Mode().Perm()&0077 != 0 {
+		return "", false
+	}
+	fileInfo, err := os.Lstat(proofPath)
+	if err != nil || !fileInfo.Mode().IsRegular() || fileInfo.Mode()&os.ModeSymlink != 0 || !isOwnedByCurrentUser(fileInfo) {
+		return "", false
+	}
+	if runtime.GOOS != "windows" && fileInfo.Mode().Perm()&0077 != 0 {
+		return "", false
+	}
+	data, err := readBoundedRegularFile(proofPath, 4096)
 	if err != nil {
 		return "", false
+	}
+	var rec instanceProofRecord
+	if json.Unmarshal(data, &rec) != nil || rec.Addr != addr || len(rec.Token) < 32 {
+		return "", false
+	}
+	return rec.Token, true
+}
+
+func checkRunningBabelProxy(rawAddr string) (string, bool) {
+	addr, _, ok := checkRunningBabelProxyWithToken(rawAddr)
+	return addr, ok
+}
+
+func checkRunningBabelProxyWithToken(rawAddr string) (string, string, bool) {
+	host, port, err := loopbackListenAddress(rawAddr)
+	if err != nil {
+		return "", "", false
+	}
+	addr := net.JoinHostPort(host, port)
+	token, ok := readInstanceProofToken(addr)
+	if !ok {
+		return "", "", false
+	}
+	challenge, err := randomHexBytes(16)
+	if err != nil {
+		return "", "", false
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/healthz", nil)
+	if err != nil {
+		return "", "", false
+	}
+	req.Header.Set("X-Babel-Instance-Challenge", challenge)
+	client := newOutboundHTTPClient(1500 * time.Millisecond)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", false
+		return "", "", false
+	}
+	if resp.Header.Get("X-Babel-Service") != "babel-compiler" {
+		return "", "", false
+	}
+	if !verifyInstanceHMAC(token, challenge, resp.Header.Get("X-Babel-Instance-Proof")) {
+		return "", "", false
 	}
 	var doc struct {
-		Status string `json:"status"`
+		Status     string         `json:"status"`
+		Version    string         `json:"version"`
+		ProxySpeed map[string]any `json:"proxy_speed"`
 	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&doc) != nil || doc.Status != "ok" {
-		return "", false
+	if json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&doc) != nil ||
+		doc.Status != "ok" || strings.TrimSpace(doc.Version) == "" || doc.ProxySpeed == nil {
+		return "", "", false
 	}
-	return addr, true
+	return addr, token, true
 }
 
 func mergeChildEnv(base []string, overrides map[string]string) []string {
@@ -173,18 +365,25 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	})
 
 	var (
-		proxyAddr string
-		shutdown  func()
-		reused    bool
+		proxyAddr   string
+		reusedToken string
+		shutdown    func()
+		reused      bool
 	)
 	if trimmed := strings.TrimSpace(*serveAddr); trimmed != "" {
-		if existingAddr, alive := checkRunningBabelProxy(trimmed); alive {
+		if existingAddr, token, alive := checkRunningBabelProxyWithToken(trimmed); alive {
+			if hasSessionOverrides {
+				fmt.Fprintf(stderr, "[Error] 目标代理 %s 已在运行中，不能同时指定会话覆盖参数（如 -dry-run / -profile / -upstream-*）静默复用；请省略 -serve 以启动隔离临时代理，或移除覆盖参数。\n", existingAddr)
+				return 2
+			}
 			proxyAddr = existingAddr
+			reusedToken = token
 			reused = true
 		}
 	} else if !hasSessionOverrides {
-		if existingAddr, alive := checkRunningBabelProxy(defaultWrapReuseAddr); alive {
+		if existingAddr, token, alive := checkRunningBabelProxyWithToken(defaultWrapReuseAddr); alive {
 			proxyAddr = existingAddr
+			reusedToken = token
 			reused = true
 		}
 	}
@@ -223,7 +422,11 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	proxyURL := "http://" + proxyAddr
-	beforeStats, hasBeforeStats := fetchWrapProxyStats(proxyAddr)
+	beforeStats, hasBeforeStats := fetchWrapProxyStatsVerified(proxyAddr, reusedToken)
+	if reused && !hasBeforeStats {
+		fmt.Fprintf(stderr, "[Error] 复用目标代理 %s 实例身份校验或健康探针失败，已拒绝启动子进程。\n", proxyAddr)
+		return 1
+	}
 	if !*quiet {
 		modeLabel := "临时内置代理"
 		if reused {
@@ -255,8 +458,8 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	})
 	runErr := child.Run()
 	if !*quiet && hasBeforeStats {
-		if afterStats, hasAfterStats := fetchWrapProxyStats(proxyAddr); hasAfterStats {
-			printWrapSessionStats(stderr, beforeStats, afterStats)
+		if afterStats, hasAfterStats := fetchWrapProxyStatsVerified(proxyAddr, reusedToken); hasAfterStats {
+			printWrapSessionStats(stderr, beforeStats, afterStats, reused)
 		}
 	}
 	if runErr != nil {
@@ -304,24 +507,40 @@ type wrapProxyStats struct {
 }
 
 func fetchWrapProxyStats(addr string) (wrapProxyStats, bool) {
+	return fetchWrapProxyStatsVerified(addr, "")
+}
+
+func fetchWrapProxyStatsVerified(addr, expectedToken string) (wrapProxyStats, bool) {
 	var stats wrapProxyStats
 	addr = strings.TrimSpace(addr)
 	if addr == "" {
 		return stats, false
 	}
-	client := &http.Client{
-		Timeout:   500 * time.Millisecond,
-		Transport: &http.Transport{Proxy: nil},
+	req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/healthz", nil)
+	if err != nil {
+		return stats, false
 	}
-	resp, err := client.Get("http://" + addr + "/healthz")
+	challenge := ""
+	if expectedToken != "" {
+		challenge, err = randomHexBytes(16)
+		if err != nil {
+			return stats, false
+		}
+		req.Header.Set("X-Babel-Instance-Challenge", challenge)
+	}
+	client := newOutboundHTTPClient(500 * time.Millisecond)
+	resp, err := client.Do(req)
 	if err != nil {
 		return stats, false
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Babel-Service") != "babel-compiler" {
 		return stats, false
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&stats); err != nil {
+	if expectedToken != "" && !verifyInstanceHMAC(expectedToken, challenge, resp.Header.Get("X-Babel-Instance-Proof")) {
+		return stats, false
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&stats); err != nil {
 		return stats, false
 	}
 	return stats, true
@@ -334,7 +553,7 @@ func nonNegDelta(after, before int64) int64 {
 	return after - before
 }
 
-func printWrapSessionStats(stderr io.Writer, before, after wrapProxyStats) {
+func printWrapSessionStats(stderr io.Writer, before, after wrapProxyStats, reused bool) {
 	reqs := nonNegDelta(after.Metrics.RequestsTotal, before.Metrics.RequestsTotal)
 	if reqs == 0 {
 		return
@@ -351,6 +570,9 @@ func printWrapSessionStats(stderr io.Writer, before, after wrapProxyStats) {
 	if after.ROI.PricingConfigured {
 		netSavedUSD := after.ROI.NetSavedUSD - before.ROI.NetSavedUSD
 		fmt.Fprintf(stderr, " (净 ROI $%.4f)", netSavedUSD)
+	}
+	if reused {
+		fmt.Fprint(stderr, " [共享代理期间增量]")
 	}
 	fmt.Fprintln(stderr)
 }
