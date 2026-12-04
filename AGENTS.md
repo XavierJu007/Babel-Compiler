@@ -1,0 +1,235 @@
+# AGENTS.md — Set up the Babel transparent proxy for a user
+
+You are an AI assistant (Claude Code, Codex, Cursor, ChatGPT, etc.). A user gave you this repository link and asked you to set up Babel on **their computer**. Follow this runbook top to bottom. Do **not** build from source, do **not** guess ports or flags, and talk to the user in **their language** (most users of this project speak Chinese).
+
+> If you cannot run commands on the user's machine (e.g. a chat-only assistant), walk the user through the same steps one at a time and ask them to paste back each command's output.
+
+---
+
+## 0. What Babel is (explain this to the user in one sentence)
+
+Babel is a local proxy that runs on the user's computer:
+
+```text
+client (Claude Code / Codex / Gemini CLI / Cline / SDK)
+   → Babel on 127.0.0.1 (compresses redundant prompt text)
+   → the user's original model provider, called the "upstream"
+```
+
+There are **two separate roles**. Never mix them up:
+
+| Role | What it is | Who pays |
+| --- | --- | --- |
+| **Upstream** | The service the client *already* talks to (Anthropic, OpenAI, Gemini, or a relay/中转站). The client's own API key or login is forwarded to it unchanged. | Same as before |
+| **Compiler model** | A cheap OpenAI-compatible Chat Completions model that Babel uses only to compress and validate text (e.g. DeepSeek, gpt-4o-mini, local Ollama). Needs its own key. | Small extra cost, or free with Ollama |
+
+Without a compiler model Babel still works: it forwards everything and applies `<1ms` lossless compaction (old tool outputs, JSON, logs), but it will not do LLM rewriting.
+
+---
+
+## 1. Ask the user exactly these questions (then stop asking)
+
+1. **Which client?** Claude Code · Codex CLI · Gemini CLI · Cline / Cherry Studio / other desktop app · their own code using the OpenAI SDK.
+2. **Upstream:** do they use the official service, or a relay (中转站)? If a relay, get its base URL.
+   - Check first: if `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` / `GOOGLE_GEMINI_BASE_URL` is already set in their shell, that value is probably their relay. Show it and confirm.
+3. **Compiler model (optional but recommended):** request URL, model name, and API key of a cheap OpenAI-compatible model. Common choices:
+   - DeepSeek: `https://api.deepseek.com/chat/completions`, model `deepseek-chat`
+   - OpenAI: `https://api.openai.com/v1/chat/completions`, model `gpt-4o-mini`
+   - Local Ollama (free): `http://127.0.0.1:11434/v1/chat/completions`, model `qwen2.5:7b`, key `ollama`
+
+Official upstream base URLs:
+
+| Protocol | Official upstream |
+| --- | --- |
+| Anthropic (Claude Code) | `https://api.anthropic.com` |
+| OpenAI (Codex, SDKs, most desktop apps) | `https://api.openai.com/v1` |
+| Gemini (Gemini CLI) | `https://generativelanguage.googleapis.com` |
+
+---
+
+## 2. Install the latest release (no Go / Node needed)
+
+Do not download GitHub's "Source code" archive. Use the release assets below. These commands find the latest version without the GitHub API (which is often rate-limited), verify the checksum, and install the binary.
+
+### macOS / Linux
+
+```bash
+set -e
+REPO=XavierJu007/Babel-Compiler
+TAG=$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest"); TAG=${TAG##*/}
+case "$(uname -s)" in Darwin) OS=macos ;; Linux) OS=linux ;; *) echo "unsupported OS"; exit 1 ;; esac
+case "$(uname -m)" in arm64|aarch64) ARCH=arm64 ;; x86_64|amd64) ARCH=amd64 ;; *) echo "unsupported arch"; exit 1 ;; esac
+ASSET="babel_${TAG}_${OS}_${ARCH}.tar.gz"
+TMP=$(mktemp -d)
+curl -fsSL -o "$TMP/$ASSET" "https://github.com/$REPO/releases/download/$TAG/$ASSET"
+curl -fsSL -o "$TMP/SHA256SUMS" "https://github.com/$REPO/releases/download/$TAG/SHA256SUMS"
+cd "$TMP"
+if command -v sha256sum >/dev/null 2>&1; then grep " $ASSET\$" SHA256SUMS | sha256sum -c -; else grep " $ASSET\$" SHA256SUMS | shasum -a 256 -c -; fi
+tar -xzf "$ASSET"
+mkdir -p "$HOME/.local/bin"
+install -m 0755 babel "$HOME/.local/bin/babel"
+if [ "$OS" = macos ]; then xattr -cr "$HOME/.local/bin/babel"; fi
+"$HOME/.local/bin/babel" -version
+```
+
+If `~/.local/bin` is not on `PATH`, either use the full path `~/.local/bin/babel` in every later command, or ask the user before adding `export PATH="$HOME/.local/bin:$PATH"` to their `~/.zshrc` / `~/.bashrc`.
+
+### Windows (PowerShell)
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$repo = 'XavierJu007/Babel-Compiler'
+$tag = (curl.exe -fsSL -o NUL -w '%{url_effective}' "https://github.com/$repo/releases/latest").Split('/')[-1]
+$arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }
+$asset = "babel_${tag}_windows_$arch.zip"
+$tmp = Join-Path $env:TEMP 'babel-install'
+New-Item -ItemType Directory -Force $tmp | Out-Null
+curl.exe -fsSL -o "$tmp\$asset" "https://github.com/$repo/releases/download/$tag/$asset"
+curl.exe -fsSL -o "$tmp\SHA256SUMS" "https://github.com/$repo/releases/download/$tag/SHA256SUMS"
+$line = Get-Content "$tmp\SHA256SUMS" | Where-Object { $_ -match (' ' + [regex]::Escape($asset) + '$') }
+$expected = ($line -split '\s+')[0].ToLower()
+$actual = (Get-FileHash "$tmp\$asset" -Algorithm SHA256).Hash.ToLower()
+if ($expected -ne $actual) { throw "SHA256 mismatch for $asset" }
+$dest = Join-Path $env:LOCALAPPDATA 'Babel'
+Expand-Archive "$tmp\$asset" -DestinationPath $dest -Force
+& "$dest\babel.exe" -version
+```
+
+On Windows use `& "$env:LOCALAPPDATA\Babel\babel.exe"` wherever this guide says `babel`.
+
+---
+
+## 3. Save the configuration (one command)
+
+Run Babel commands from the user's **home directory**. Babel prefers a `babel.config.json` in the current folder if one exists; running from home makes it use `~/.babel_config.json`, the same file the server reads.
+
+Add only the upstream flag(s) for the user's client. Include the compiler flags if the user gave you a compiler model.
+
+```bash
+cd ~
+babel -profile main \
+  -base-url https://api.deepseek.com/chat/completions \
+  -api-key env:DEEPSEEK_API_KEY \
+  -model deepseek-chat -disable-thinking \
+  -upstream-anthropic https://api.anthropic.com \
+  -save-config
+```
+
+- Upstream flags: `-upstream-anthropic` (Claude Code), `-upstream-openai` (Codex / SDK / desktop apps), `-upstream-gemini` (Gemini CLI). Use the relay URL instead of the official one if the user has a relay.
+- **Always set `-upstream-openai` for OpenAI-protocol clients.** If it is empty, Babel forwards OpenAI requests to the *compiler model's* address, which is wrong unless both are the same service.
+- API key: `env:VAR_NAME` keeps the key out of the config file, but that variable must also be set wherever Babel runs. A plain key also works and is stored in `~/.babel_config.json`. Let the user choose. Never print or echo the key.
+- `-save-config` only updates the flags you pass; other saved fields are kept. Saved changes apply to a running Babel immediately, no restart needed.
+- Optional connectivity test for the compiler model: `babel -profile main -probe`.
+
+---
+
+## 4. Start Babel on a fixed port
+
+Use `127.0.0.1:8080`. `babel wrap` and `babel doctor` both default to it.
+
+```bash
+babel -serve 127.0.0.1:8080
+```
+
+Keep it running (a separate terminal window or a background process). The web console is then at `http://127.0.0.1:8080`.
+
+- If port 8080 is taken by another program, use another port (e.g. `127.0.0.1:8081`) and pass the same `-serve 127.0.0.1:8081` to `wrap` and `doctor` below.
+- To run Babel in the background at login (ask the user first): `babel service install -serve 127.0.0.1:8080 -profile main`, then run the enable command it prints. Remove later with `babel service uninstall`.
+
+---
+
+## 5. Point the client at Babel
+
+The client keeps its own API key or login. Change **only** the base URL.
+
+| Client | Babel address to use |
+| --- | --- |
+| Claude Code | `ANTHROPIC_BASE_URL=http://127.0.0.1:8080` |
+| Codex CLI / OpenAI SDK / desktop apps (OpenAI protocol) | `OPENAI_BASE_URL=http://127.0.0.1:8080/v1` |
+| Gemini CLI | `GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8080` |
+
+### CLI clients (Claude Code, Codex, Gemini CLI)
+
+Easiest, per session: `babel wrap` sets the variables and launches the client through the Babel instance on `127.0.0.1:8080`.
+
+```bash
+babel wrap -- claude      # or: babel wrap -- codex / babel wrap -- gemini
+```
+
+Permanent alternative (ask the user before writing any shell profile, and tell them which file you changed):
+
+```bash
+# macOS / Linux (zsh; use ~/.bashrc for bash)
+echo 'export ANTHROPIC_BASE_URL="http://127.0.0.1:8080"' >> ~/.zshrc
+```
+
+```powershell
+# Windows (new terminals pick it up)
+setx ANTHROPIC_BASE_URL "http://127.0.0.1:8080"
+```
+
+### Desktop apps (Cline, Cherry Studio, …)
+
+In the app's model / API provider settings, choose OpenAI-compatible (or Anthropic) and set the base URL to `http://127.0.0.1:8080/v1` (Anthropic: `http://127.0.0.1:8080`). Keep the API key and model name unchanged.
+
+- **Cursor** sends custom-base-URL requests from Cursor's cloud, which cannot reach the user's `127.0.0.1`. Tell the user Cursor is not supported this way.
+- If the app reports a CORS / Origin error, restart Babel with the app's origin allowed: `BABEL_PROXY_ALLOWED_ORIGINS="http://localhost:3000" babel -serve 127.0.0.1:8080`.
+
+### Own code (OpenAI SDK)
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="<the user's existing key>")
+```
+
+---
+
+## 6. Verify
+
+1. Run the read-only health check and read every item, not just `ok`:
+
+   ```bash
+   babel doctor -json
+   ```
+
+   - `proxy` must be `pass` (Babel is running on 8080).
+   - In `upstreams.detail`, the user's protocol must say `显式配置(<url>)` (explicitly configured). `需覆盖` means the upstream is missing; for OpenAI, `可回退编译地址` means requests would go to the compiler model's address. In both cases go back to step 3. (The overall `ok` can still be `true` in these cases, so check the detail.)
+   - `credential` / `compiler_url` failures concern the compiler model only. Each failing item includes a `fix_cmd`.
+2. Ask the user to send one normal message from the client, then run `curl -s http://127.0.0.1:8080/healthz`. `metrics.requests_total` must have increased.
+3. Optionally have the user open `http://127.0.0.1:8080` → 「透明代理透视」 to see each request, and 「节省看板」 for token savings.
+
+The first request often shows 「原文透传」 (passed through unchanged). That is expected: new text is compiled in the background and compression applies once the same text repeats (system prompts and tool definitions from the 2nd request; user messages only after they recur). Text shorter than 150 characters is never compressed.
+
+---
+
+## 7. Troubleshooting
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| HTTP 400 "未配置 … 上游" | Upstream for that protocol is empty | Step 3 with the right `-upstream-*` flag |
+| HTTP 401 | The client sent no upstream key | Check the client's own login / key; Babel never uses the compiler key for upstream calls |
+| `connection refused` | Babel not running, or wrong port | Step 4; make the port identical everywhere |
+| OpenAI client gets odd replies or model errors | `-upstream-openai` empty, so requests went to the compiler model's address | Set `-upstream-openai` (step 3) |
+| CORS / Origin rejected | Desktop or web client sends an `Origin` header | `BABEL_PROXY_ALLOWED_ORIGINS="<origin>"` when starting Babel |
+| Web console shows 「熔断器 OPEN」 | Compiler model keeps failing; Babel passes traffic through unchanged | Fix the compiler settings (`babel -profile main -probe`), then click 「立即恢复编译」 |
+| Nothing is ever compressed | No working compiler model, or prompts are short / one-off | Expected without a compiler model; repeated long prompts are where savings appear |
+
+Low-risk trial mode: start with `babel -serve 127.0.0.1:8080 -dry-run`. Everything is forwarded unchanged and Babel only measures what it *would* save.
+
+---
+
+## 8. Undo
+
+- Remove the base-URL variable: `unset ANTHROPIC_BASE_URL` (PowerShell: `Remove-Item Env:ANTHROPIC_BASE_URL` and `[Environment]::SetEnvironmentVariable("ANTHROPIC_BASE_URL", $null, "User")`), and delete any line you added to a shell profile.
+- Stop Babel (Ctrl+C, the power button in the web console, or `babel service uninstall`).
+- The client then talks directly to its upstream again.
+
+---
+
+## Rules for you, the assistant
+
+- Never read, print, log, or commit API keys. Never send them anywhere except as the user instructs.
+- Ask before editing shell profiles, installing background services, or changing client settings. Report every file you changed.
+- Babel listens on loopback only. Do not expose it on `0.0.0.0` or the internet.
+- Do not hand-edit `~/.babel_config.json`; use the `babel … -save-config` command.
+- When done, tell the user: what you installed and where, which files you changed, how to verify (step 6), and how to undo (step 8).

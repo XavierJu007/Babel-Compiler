@@ -72,7 +72,7 @@ flowchart LR
 - **Gemini 上游 (`/v1beta/*`)**：如 `https://generativelanguage.googleapis.com`（**不可留空**，留空会返回 400）
 - 或者填写通用的 **上游服务基址（透明代理转发）**（`upstream_url`）作为默认上游；如果你使用第三方中转站，直接填中转站基址即可。
 
-点击保存后，**重启正在运行的 Babel 服务**使默认配置生效（如果是用 `-serve` 临时带 `-upstream-*` 启动，则立即生效）。
+点击保存后**立即生效，无需重启** Babel（代理每次请求都会重新读取配置；用 `-serve` 带 `-upstream-*` 启动时，这些会话参数优先于已保存配置）。
 
 ### 方式 B：命令行保存或会话覆盖
 
@@ -181,7 +181,7 @@ flowchart LR
 
 | 现象 / 状态码 | 原因 | 修复方式 |
 | --- | --- | --- |
-| `400` 提示「未配置 Anthropic / Gemini / OpenAI 上游」 | 方案里没有填写对应协议的上游地址 | 按第 3 步填好 `upstream_anthropic` / `upstream_gemini` / `upstream_openai` 或 `upstream_url` 并重启，或用 `babel wrap -- claude` |
+| `400` 提示「未配置 Anthropic / Gemini / OpenAI 上游」 | 方案里没有填写对应协议的上游地址 | 按第 3 步填好 `upstream_anthropic` / `upstream_gemini` / `upstream_openai` 或 `upstream_url`（保存即生效），或用 `babel wrap -- claude` |
 | `401` 提示「代理请求必须携带最终服务的 Authorization / x-api-key…」 | 客户端请求没带上游 API Key | 检查客户端是否填入了真实的上游 API Key（Babel 不会借用编译模型的 Key） |
 | 跨源请求被拒 | 浏览器或带 `Origin` 头的桌面端被同源策略拦截 | 启动 Babel 时通过 `BABEL_PROXY_ALLOWED_ORIGINS` 显式放行来源 |
 | `502` 提示重定向被拒绝 | 配置的上游或编译 URL 触发了 3xx 跳转 | 按终端提示把 URL 改成最终直接接收 `POST` 的地址 |

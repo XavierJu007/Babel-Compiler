@@ -1,0 +1,15 @@
+# Babel-Compiler
+
+> Local transparent LLM proxy and prompt compiler. Compresses redundant prompt text between a client (Claude Code, Codex CLI, Gemini CLI, Cline, OpenAI SDK) and the user's existing model provider, with semantic validation and token-savings accounting.
+
+## For AI assistants setting this up for a user
+
+- [AGENTS.md](https://github.com/XavierJu007/Babel-Compiler/blob/main/AGENTS.md): step-by-step setup runbook (install the release, save config, start on 127.0.0.1:8080, point the client at it, verify, troubleshoot, undo). Follow it instead of building from source.
+
+## Docs
+
+- [README](https://github.com/XavierJu007/Babel-Compiler/blob/main/README.md)
+- [README (简体中文)](https://github.com/XavierJu007/Babel-Compiler/blob/main/README.zh-CN.md)
+- [Reference: CLI flags, HTTP API, proxy behavior](https://github.com/XavierJu007/Babel-Compiler/blob/main/docs/usage/reference.md)
+- [Proxy quickstart (Chinese)](https://github.com/XavierJu007/Babel-Compiler/blob/main/docs/usage/proxy-quickstart.md)
+- [Releases](https://github.com/XavierJu007/Babel-Compiler/releases/latest)
