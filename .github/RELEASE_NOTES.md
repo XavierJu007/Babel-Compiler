@@ -1,28 +1,23 @@
-## v1.3.2 — 多轮深度审计修复、缓存前缀保真与流式热路径优化 / Deep Audit Hardening, Cache Prefix Fidelity & Streaming Hot-Path Optimizations
+## v1.4.0 — 压缩效果与速度升级、透明代理交互式接入向导与「节省看板」可视化 / Compression & Speed Upgrades, Interactive Proxy Guide & Savings Insights
 
 ### 更新亮点 / Highlights
 
-- **安全边界与凭据零泄露加固 / Security Boundaries & Zero Credential Leak**:
-  - **请求级 `env:` 与工作区凭据隔离 / Request-Level `env:` & Workspace Secret Isolation**: HTTP 请求级覆盖（`/api/compile`、`/api/compile/stream`、`/api/validate`、`/api/config/test`）禁止传入 `env:VAR` 引用；工作区自动发现的 `./babel.config.json` 默认禁用 `env:` 密钥解析（需显式开启 `BABEL_ALLOW_WORKSPACE_ENV_REFS=true`）；前端 `localStorage` 不再持久化服务地址。
-  - **URL 与错误信息全面脱敏 / Comprehensive URL & Error Sanitization**: [babel-go/credential_boundary.go](babel-go/credential_boundary.go)、[babel-go/compiler.go](babel-go/compiler.go)、[babel-go/compile_stream.go](babel-go/compile_stream.go)、[babel-go/config.go](babel-go/config.go) 与 [babel-go/server.go](babel-go/server.go) 统一拦截 userinfo 与凭据查询参数，畸形/不可解析 URL 返回固定占位符 `"[invalid-url]"`，同时保留 UI 正常保存时的原始凭据与非敏感路由参数（如 `api-version`）。
-  - **出站安全、实例证明与边界防护 / Outbound Security, Instance Proof & I/O Bounds**: [babel-go/outbound_http.go](babel-go/outbound_http.go) 拦截 IPv6 `%zone` 与 IPv4-mapped metadata IP，直连 `DialContext` 先解析验证再拨号；[babel-go/cli_wrap.go](babel-go/cli_wrap.go) 引入 HMAC 实例挑战证明并固定锚定至 `~/.babel_runtime/`（含非 symlink、属主与权限核验）；代理剥离 `Cookie`/`Set-Cookie`/`Access-Control-*`/上游伪造 `X-Babel-*` 头；`-glob`、`cli_service`、MCP、CSV 导出（含全角公式中和）均补齐安全边界。
-- **北极星目标对齐（零语义丢失、缓存前缀零破坏、真实计量）/ North Star Alignment**:
-  - **本地无损压缩保真 / Local Lossless Fidelity**: [babel-go/local_compress.go](babel-go/local_compress.go) 不再默认剥离 HTML 注释并修复表格前多行注释被吞的 P0 问题；统一保护 CommonMark 4 空格/Tab 缩进代码块（含 ATX 标题、`* * *` 分隔线后及纯 JSON / 嵌入 JSON 路径）；保留表格硬换行；重复日志折叠强制要求显式诊断级别标签（不误折裸时间戳 CSV）。
-  - **跨协议 Prompt-Cache 前缀保护 / Cross-Protocol Prompt-Cache Prefix Protection**: 覆盖 Anthropic 顶层自动缓存 `cache_control`、消息级 `cache_control` 配合数组 `content` / `output[]` 子块、OpenAI Chat / Responses 消息或 `input` 断点触发前置 `instructions` 与 `tools`（含 schema 裁剪）保护，以及按逻辑轮次保护最近工具结果批次。
-  - **真实 ROI、结构合同与离线评测可信度 / Honest ROI, Structure Contract & Eval Integrity**: [babel-go/proxy.go](babel-go/proxy.go) 与 [babel-go/proxy_tools.go](babel-go/proxy_tools.go) 修复纯 schema 裁剪 `orig == saved`（100% 节省假象）；仅在上游返回非重定向 `2xx` 后入账采用节省，预算超时/取消/上游失败统一经有界 FIFO `pendingLogOutcomes` 回写终态；流式/非流式并行分块合并后统一校验全文结构合同；[internal/evalrun/parity.go](internal/evalrun/parity.go)、[internal/evalrun/report.go](internal/evalrun/report.go) 与 [internal/evalrun/proxy_replay.go](internal/evalrun/proxy_replay.go) 对齐配对 Token 口径、缺双侧证据记录降级 `unknown`、拒绝 `200 {}`、采用未舍入 `*_exact` USD 判定回本点，并在外部上游无法观测转发字节时诚实输出 `null`。
-- **核心热路径与流式性能优化 / Core Hot-Path & Streaming Performance**:
-  - **确定性守卫全面线性化 / Linear-Time Deterministic Guards**: [babel-go/guards_modal.go](babel-go/guards_modal.go)、[babel-go/guards_numeric.go](babel-go/guards_numeric.go) 与 [babel-go/guards_literal.go](babel-go/guards_literal.go) 通过 `256` 字节有界窗口、双指针与哈希索引消除密集文本下的 `O(n²)` 退化。
-  - **流式零逐块分配与写期限均摊 / Zero-Per-Read Idle Timer & Amortized Write Deadlines**: [babel-go/outbound_http.go](babel-go/outbound_http.go) 将 `idleTimeoutBody` 重构为每条响应单复用定时器 + 原子活跃时间戳；[babel-go/proxy_http.go](babel-go/proxy_http.go) 新增 `proxyDeadlineWriter` 按 `timeout/4` 均摊刷新下游写期限并处理 `FlushError`；环境代理模式保持零 DNS 阻塞以保障长连接与企业代理可用性。
-  - **消除重复刷盘、重复掩码与队列无界 / Cache Flush, Mask Reuse & Queue Budgets**: 消除热双命中每 500ms 磁盘写放大；异步日志与影子预热队列增加 `16 MiB` 在途字节预算；[babel-go/local_compress.go](babel-go/local_compress.go) 复用/懒构建保护掩码并跳过无 `\r` 重复扫描。
+- **压缩效果与流式速度升级 / Compression Quality & Streaming Speed**:
+  - **长文档分块校验与流水线并发 / Parallel Chunk Compilation & Streaming Validation**: [babel-go/chunk_compile.go](babel-go/chunk_compile.go)、[babel-go/chunk_validate.go](babel-go/chunk_validate.go) 与 [babel-go/compile_stream.go](babel-go/compile_stream.go) 支持长提示词分块并行编译与逐块等义校验，仅回退未通过校验的局部块，同时提供大纲摘要压缩（[babel-go/outline.go](babel-go/outline.go)）与 `local_fast` 本地 `<1ms` 快路径。
+  - **高密度方言与缓存加速 / High-Density Dialects & Cache Acceleration**: 优化 [babel-go/dialects.go](babel-go/dialects.go)、[babel-go/validation_cache.go](babel-go/validation_cache.go) 与 [babel-go/negative_cache.go](babel-go/negative_cache.go)，减少重复调用与冷启动等待。
+- **透明代理优化与内置交互式「接入向导」 / Transparent Proxy & In-App Interactive Connection Guide**:
+  - **`babel wrap` 自动继承上游与复用实例 / Upstream Auto-Inheritance & Instance Reuse**: [babel-go/cli_wrap.go](babel-go/cli_wrap.go) 自动沿用原上游环境变量或官方默认地址，并与 `babel wrap -serve <host:port> -- <cli>` 协同复用运行中代理。
+  - **零翻文档的 3 步交互式向导 / Zero-Doc 3-Step Interactive Guide**: [babel-go/ui/proxy.js](babel-go/ui/proxy.js) 与 [babel-go/server.go](babel-go/server.go)（`/api/logs` 新增 `setup` 实时状态）提供按客户端（Claude Code / Codex CLI / Gemini CLI / Cursor·Cline·Cherry Studio / Python·Node SDK / curl）和操作系统（macOS·Linux / Windows PowerShell）分步引导、上游空值一键预填（保存即生效）、首请求确认与内置 FAQ；完整文字手册见 [docs/usage/proxy-quickstart.md](docs/usage/proxy-quickstart.md)。
+- **「Babel Night」视觉重构与「节省看板」可视化 / Babel Night UI Redesign & Savings Insights**:
+  - **暗夜星穹主题 / Babel Night Theme**: [babel-go/ui/index.html](babel-go/ui/index.html) 与 [babel-go/ui/styles.css](babel-go/ui/styles.css) 对齐 [babel-poster.png](babel-go/assets/babel-poster.png) 深靛蓝星空与薰衣草/冰蓝光效，收敛导航栏与折叠低频策略面板。
+  - **「节省看板」（`1h` / `24h` / `7d`）/ Savings Insights Dashboard**: [babel-go/savings_history.go](babel-go/savings_history.go) 与 [babel-go/ui/insights.js](babel-go/ui/insights.js) 按编译台、透明代理实省（仅上游 2xx 采用）与 Dry-Run 潜在可省分账统计并持久化至 `~/.babel_savings.json`，提供 Token 流向比例条、「累计节省 / 每段明细」双模式图表与悬停详情提示卡。
 
 ---
 
 ### 回归验证 / Regression Verification
 
-- **静态检查与单元测试**：
-  - `go vet ./...`（Windows）与 `GOOS=linux GOARCH=amd64 go vet ./...`（Linux 交叉校验）全仓通过（0 警告）。
-  - `go test ./... -count=1`（`babel-go`、`cmd/babel-release`、`internal/evalrun`）全量通过，包含 [babel-go/audit_remediation_test.go](babel-go/audit_remediation_test.go) 覆盖 Round-1 ~ Round-5 及热路径优化的全部回归测试。
-  - `node --test babel-go/ui.test.cjs babel-go/ui-theme.test.cjs` **83 / 83 PASS**。
+- `go vet ./...` 与 `go test ./... -count=1`（`babel-go`、`cmd/babel-release`、`internal/evalrun`）全量通过。
+- `node --test babel-go/ui.test.cjs babel-go/ui-theme.test.cjs` **86 / 86 PASS**。
 
 ---
 
@@ -32,12 +27,12 @@ Windows、macOS 和 Linux 均提供 `amd64` / `arm64` 独立便携安装包。�
 
 | 系统 / System | 安装包 / Package | 说明 / Notes |
 | :--- | :--- | :--- |
-| **macOS Apple Silicon (桌面安装)** | `babel_v1.3.2_macos_arm64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
-| **macOS Intel (桌面安装)** | `babel_v1.3.2_macos_amd64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
-| **macOS Apple Silicon (CLI)** | `babel_v1.3.2_macos_arm64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
-| **macOS Intel (CLI)** | `babel_v1.3.2_macos_amd64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
-| **Windows x64 / ARM64** | `babel_v1.3.2_windows_amd64.zip` / `babel_v1.3.2_windows_arm64.zip` | 解压后双击带图标的 `babel.exe` 运行或命令行调用 |
-| **Linux x86-64 / ARM64** | `babel_v1.3.2_linux_amd64.tar.gz` / `babel_v1.3.2_linux_arm64.tar.gz` | 解压后在终端运行 `./babel` |
+| **macOS Apple Silicon (桌面安装)** | `babel_v1.4.0_macos_arm64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
+| **macOS Intel (桌面安装)** | `babel_v1.4.0_macos_amd64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
+| **macOS Apple Silicon (CLI)** | `babel_v1.4.0_macos_arm64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
+| **macOS Intel (CLI)** | `babel_v1.4.0_macos_amd64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
+| **Windows x64 / ARM64** | `babel_v1.4.0_windows_amd64.zip` / `babel_v1.4.0_windows_arm64.zip` | 解压后双击带图标的 `babel.exe` 运行或命令行调用 |
+| **Linux x86-64 / ARM64** | `babel_v1.4.0_linux_amd64.tar.gz` / `babel_v1.4.0_linux_arm64.tar.gz` | 解压后在终端运行 `./babel` |
 
 ### macOS 自签名与首次启动说明 / macOS Self-Signing (`6wyndoIin`)
 
