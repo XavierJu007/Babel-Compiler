@@ -30,6 +30,8 @@ func TestPosterAssetEmbeddedAndServed(t *testing.T) {
 		{"poster", "/assets/babel-poster.png", posterPNG, 2172, 362},
 		{"6x1 alias", "/assets/babel-poster-6x1.png", posterPNG, 2172, 362},
 		{"4x1", "/assets/babel-poster-4x1.png", posterWidePNG, 2172, 543},
+		{"logo dark", "/assets/babel-logo-dark.png", logoDarkPNG, 256, 256},
+		{"logo light", "/assets/babel-logo-light.png", logoLightPNG, 256, 256},
 	}
 	for _, asset := range assets {
 		for _, method := range []string{http.MethodGet, http.MethodHead} {
@@ -78,7 +80,7 @@ func TestPosterAliasReusesEmbeddedBytes(t *testing.T) {
 	if wide := posterAssets["/assets/babel-poster-4x1.png"]; len(wide) == 0 || &wide[0] == &posterPNG[0] {
 		t.Fatal("4x1 artwork unexpectedly shares the 6:1 bytes")
 	}
-	if got := posterAssetPaths(); len(got) != 3 {
+	if got := posterAssetPaths(); len(got) != 5 {
 		t.Fatalf("unexpected asset allowlist: %v", got)
 	}
 }
@@ -132,7 +134,7 @@ func TestUIAssetsEmbeddedAndAllowlisted(t *testing.T) {
 	handler := guardedLocalHandler(t)
 	expected := map[string]string{
 		"/ui/styles.css":   "text/css; charset=utf-8",
-		"/ui/canvas.js":    "application/javascript; charset=utf-8",
+		"/ui/shell.js":     "application/javascript; charset=utf-8",
 		"/ui/domains.js":   "application/javascript; charset=utf-8",
 		"/ui/config.js":    "application/javascript; charset=utf-8",
 		"/ui/compiler.js":  "application/javascript; charset=utf-8",

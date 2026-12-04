@@ -205,7 +205,7 @@
         );
         if (!hasAnyData) {
             if (emptyEl) {
-                emptyEl.textContent = '该时间段还没有节省记录：去「提示词编译」完成一次编译，或让客户端通过透明代理发起请求后再来看看。';
+                emptyEl.textContent = '该时间段还没有节省记录：去「编译」页完成一次编译，或让客户端通过透明代理发起请求后再来看看。';
                 emptyEl.classList.remove('hidden');
             }
             return;
@@ -245,33 +245,17 @@
 
         const svg = svgEl('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': '节省趋势图表' });
 
-        const defs = svgEl('defs');
-        const gradProxy = svgEl('linearGradient', { id: 'gradProxy', x1: '0', y1: '0', x2: '0', y2: '1' });
-        gradProxy.appendChild(svgEl('stop', { offset: '0%', 'stop-color': '#b9a6ff' }));
-        gradProxy.appendChild(svgEl('stop', { offset: '100%', 'stop-color': '#8f7bff' }));
-        const gradCompile = svgEl('linearGradient', { id: 'gradCompile', x1: '0', y1: '0', x2: '0', y2: '1' });
-        gradCompile.appendChild(svgEl('stop', { offset: '0%', 'stop-color': '#a8ecff' }));
-        gradCompile.appendChild(svgEl('stop', { offset: '100%', 'stop-color': '#6fd6ff' }));
-        const gradCumArea = svgEl('linearGradient', { id: 'gradCumArea', x1: '0', y1: '0', x2: '0', y2: '1' });
-        gradCumArea.appendChild(svgEl('stop', { offset: '0%', 'stop-color': '#b9a6ff', 'stop-opacity': '0.35' }));
-        gradCumArea.appendChild(svgEl('stop', { offset: '100%', 'stop-color': '#b9a6ff', 'stop-opacity': '0.02' }));
-        defs.appendChild(gradProxy);
-        defs.appendChild(gradCompile);
-        defs.appendChild(gradCumArea);
-        svg.appendChild(defs);
-
         // 5 条水平网格线与左侧刻度
         for (let i = 0; i <= 4; i++) {
             const frac = i / 4;
             const y = pad.top + plotH * (1 - frac);
             svg.appendChild(svgEl('line', {
                 x1: pad.left, y1: y.toFixed(1), x2: W - pad.right, y2: y.toFixed(1),
-                stroke: i === 0 ? 'rgba(185,166,255,0.22)' : 'rgba(185,166,255,0.12)',
-                'stroke-width': '1'
+                class: i === 0 ? 'ch-grid ch-axis' : 'ch-grid'
             }));
             const leftLbl = svgEl('text', {
                 x: pad.left - 8, y: (y + 4).toFixed(1),
-                'text-anchor': 'end', fill: '#8f98c8', 'font-size': '12'
+                'text-anchor': 'end', class: 'ch-label'
             });
             leftLbl.textContent = formatTokenCount(yMax * frac);
             svg.appendChild(leftLbl);
@@ -304,11 +288,11 @@
             ];
             svg.appendChild(svgEl('polygon', {
                 points: areaPts.join(' '),
-                fill: 'url(#gradCumArea)'
+                class: 'ch-area'
             }));
             svg.appendChild(svgEl('polyline', {
                 points: realPts.join(' '),
-                fill: 'none', stroke: '#c9b8ff', 'stroke-width': '2'
+                class: 'ch-line'
             }));
 
             for (let i = 0; i < points.length; i++) {
@@ -316,8 +300,8 @@
                 if (realSaved > 0) {
                     const cx = pad.left + (i + 0.5) * slotW;
                     svg.appendChild(svgEl('circle', {
-                        cx: cx.toFixed(1), cy: yFor(cum[i]).toFixed(1), r: '3.5',
-                        fill: '#eef0ff'
+                        cx: cx.toFixed(1), cy: yFor(cum[i]).toFixed(1), r: '3',
+                        class: 'ch-dot'
                     }));
                 }
             }
@@ -327,7 +311,7 @@
             const endLbl = svgEl('text', {
                 x: (W - pad.right).toFixed(1),
                 y: Math.max(pad.top + 12, finalY - 8).toFixed(1),
-                'text-anchor': 'end', fill: '#eef0ff', 'font-size': '13', 'font-weight': '600'
+                'text-anchor': 'end', class: 'ch-end'
             });
             endLbl.textContent = `累计 ${formatTokenCount(finalCum)}`;
             svg.appendChild(endLbl);
@@ -336,8 +320,7 @@
                 const dryPts = buildStepPts(dcum);
                 svg.appendChild(svgEl('polyline', {
                     points: dryPts.join(' '),
-                    fill: 'none', stroke: '#e9c98b', 'stroke-width': '1.6',
-                    'stroke-dasharray': '5 4'
+                    class: 'ch-dry-line'
                 }));
                 const finalDry = dcum[dcum.length - 1] || 0;
                 const finalDryY = yFor(finalDry);
@@ -348,7 +331,7 @@
                 const dryLbl = svgEl('text', {
                     x: (W - pad.right).toFixed(1),
                     y: dryLblY.toFixed(1),
-                    'text-anchor': 'end', fill: '#e9c98b', 'font-size': '13', 'font-weight': '600'
+                    'text-anchor': 'end', class: 'ch-end ch-end-dry'
                 });
                 dryLbl.textContent = `潜在 ${formatTokenCount(finalDry)}`;
                 svg.appendChild(dryLbl);
@@ -369,14 +352,14 @@
                     svg.appendChild(svgEl('rect', {
                         x: bx.toFixed(1), y: (baseBottom - pH).toFixed(1),
                         width: realW.toFixed(1), height: pH.toFixed(1),
-                        rx: '3', fill: 'url(#gradProxy)'
+                        rx: '2', class: 'ch-bar-proxy'
                     }));
                 }
                 if (cH > 0) {
                     svg.appendChild(svgEl('rect', {
                         x: bx.toFixed(1), y: (baseBottom - pH - cH).toFixed(1),
                         width: realW.toFixed(1), height: cH.toFixed(1),
-                        rx: '3', fill: 'url(#gradCompile)'
+                        rx: '2', class: 'ch-bar-compile'
                     }));
                 }
                 if (hasDryRun && drSaved > 0) {
@@ -386,11 +369,8 @@
                         y: (baseBottom - drH).toFixed(1),
                         width: dryW.toFixed(1),
                         height: drH.toFixed(1),
-                        rx: '3',
-                        fill: 'rgba(233,201,139,0.08)',
-                        stroke: '#e9c98b',
-                        'stroke-width': '1.2',
-                        'stroke-dasharray': '4 3'
+                        rx: '2',
+                        class: 'ch-bar-dry'
                     }));
                 }
                 const realTotal = pSaved + cSaved;
@@ -398,7 +378,7 @@
                     const valLbl = svgEl('text', {
                         x: (bx + realW / 2).toFixed(1),
                         y: Math.max(pad.top + 10, baseBottom - pH - cH - 5).toFixed(1),
-                        'text-anchor': 'middle', fill: '#eef0ff', 'font-size': '11'
+                        'text-anchor': 'middle', class: 'ch-value'
                     });
                     valLbl.textContent = formatTokenCount(realTotal);
                     svg.appendChild(valLbl);
@@ -415,7 +395,7 @@
                     const cx = pad.left + (idx + 0.5) * slotW;
                     const xLbl = svgEl('text', {
                         x: cx.toFixed(1), y: H - 12,
-                        'text-anchor': 'middle', fill: '#8f98c8', 'font-size': '12'
+                        'text-anchor': 'middle', class: 'ch-label'
                     });
                     xLbl.textContent = formatInsightsPointTime(pt.t, rangeKey, false);
                     svg.appendChild(xLbl);
@@ -426,7 +406,7 @@
         // 悬停标线与 HTML 提示卡
         const guideLine = svgEl('line', {
             x1: 0, y1: pad.top, x2: 0, y2: baseBottom,
-            stroke: 'rgba(238,240,255,0.35)', 'stroke-dasharray': '3 3', visibility: 'hidden'
+            class: 'ch-guide', visibility: 'hidden'
         });
         svg.appendChild(guideLine);
 

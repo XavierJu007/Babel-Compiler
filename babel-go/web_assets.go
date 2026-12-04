@@ -19,11 +19,21 @@ var posterPNG []byte
 //go:embed assets/babel-poster-4x1.png
 var posterWidePNG []byte
 
+// 界面 Logo：深色瓦片用于深色 / 星夜主题，象牙色瓦片用于浅色主题（256×256）。
+//
+//go:embed assets/babel-logo-dark.png
+var logoDarkPNG []byte
+
+//go:embed assets/babel-logo-light.png
+var logoLightPNG []byte
+
 // posterAssets 是唯一的公开资源白名单：精确路径 -> 内嵌字节。
 var posterAssets = map[string][]byte{
 	"/assets/babel-poster.png":     posterPNG,
 	"/assets/babel-poster-6x1.png": posterPNG,
 	"/assets/babel-poster-4x1.png": posterWidePNG,
+	"/assets/babel-logo-dark.png":  logoDarkPNG,
+	"/assets/babel-logo-light.png": logoLightPNG,
 }
 
 // posterAssetPaths 按字典序返回注册路径，保证 mux 注册顺序稳定。

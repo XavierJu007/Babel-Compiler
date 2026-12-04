@@ -21,7 +21,7 @@
         return data;
     }
 
-    // ==================== 3. 算子快捷插入 & 纯享背景开关 ====================
+    // ==================== 3. 算子快捷插入 ====================
     function insertOperator(sym) {
         const el = document.getElementById('rawInput');
         const start = el.selectionStart || 0;
@@ -31,21 +31,6 @@
         el.focus();
         el.selectionStart = el.selectionEnd = start + sym.length;
         updateInputCount();
-    }
-
-    let isZen = false;
-    function toggleZenMode() {
-        isZen = !isZen;
-        document.body.classList.toggle('zen-mode', isZen);
-        ['mainNav', 'headerControls', 'viewCompiler', 'viewProxy', 'viewInsights'].forEach(id => {
-            const el = document.getElementById(id);
-            if (el) {
-                el.classList.toggle('ui-hidden', isZen);
-                el.inert = isZen;
-            }
-        });
-        document.getElementById('zenToggleBtn').setAttribute('aria-pressed', String(isZen));
-        document.getElementById('zenText').textContent = isZen ? '恢复工作台' : '纯享背景';
     }
 
     // ==================== 4. 用户领域表达库 ====================
@@ -554,7 +539,7 @@
 
     async function toggleDomainModal(show) {
         if (domainSavePending) return;
-        setModalVisible('domainModal', show);
+        switchTab(show ? 'domains' : lastWorkTab);
         if (!show) return;
         try {
             await loadDomainPacks();

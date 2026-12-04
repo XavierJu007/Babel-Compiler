@@ -47,6 +47,7 @@
         modalSel.value = serverConfig.active_profile;
 
         const active = serverConfig.profiles[serverConfig.active_profile];
+        updateStatusBar({ profile: serverConfig.active_profile });
         if (active) {
             const modelBadge = document.getElementById('headerModelBadge');
             modelBadge.textContent = `${active.model || '未设模型'}${active.has_api_key ? '' : ' · 缺Key'}`;
@@ -373,20 +374,6 @@
         }
     }
 
-    const modalReturnFocus = new Map();
-    function setModalVisible(id, show) {
-        const modal = document.getElementById(id);
-        const wasOpen = !modal.classList.contains('hidden');
-        if (show && !wasOpen) modalReturnFocus.set(id, document.activeElement);
-        modal.classList.toggle('hidden', !show);
-        if (show && !wasOpen) {
-            modal.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled)')[0]?.focus();
-        } else if (!show && wasOpen) {
-            modalReturnFocus.get(id)?.focus();
-            modalReturnFocus.delete(id);
-        }
-    }
-
     function formatCacheBytes(bytes) {
         const n = Number(bytes || 0);
         if (!Number.isFinite(n) || n <= 0) return '0 B';
@@ -428,7 +415,7 @@
     }
 
     function toggleConfigModal(show) {
-        setModalVisible('configModal', show);
+        switchTab(show ? 'settings' : lastWorkTab);
         if (show) {
             fillFormFromProfile(serverConfig.active_profile);
             renderCacheSummary();

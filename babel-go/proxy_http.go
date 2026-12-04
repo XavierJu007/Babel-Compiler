@@ -1100,12 +1100,12 @@ const proxyQuickstartDocHint = "接入指南: docs/usage/proxy-quickstart.md"
 
 func missingOpenAIUpstreamMessage(profName string) string {
 	name := firstNonEmpty(strings.TrimSpace(profName), "default")
-	return fmt.Sprintf("Babel 透明代理未配置 OpenAI 上游（upstream_openai / upstream_url），不知道把请求转发到哪里。修复：在 Web「模型配置中心」填写「OpenAI 上游」（官方为 https://api.openai.com/v1），或运行 babel -profile %s -upstream-openai https://api.openai.com/v1 -save-config 后重启；也可在请求头携带 X-Upstream-BaseURL。%s", name, proxyQuickstartDocHint)
+	return fmt.Sprintf("Babel 透明代理未配置 OpenAI 上游（upstream_openai / upstream_url），不知道把请求转发到哪里。修复：在 Web「设置」页填写「OpenAI 上游」（官方为 https://api.openai.com/v1），或运行 babel -profile %s -upstream-openai https://api.openai.com/v1 -save-config 后重启；也可在请求头携带 X-Upstream-BaseURL。%s", name, proxyQuickstartDocHint)
 }
 
 func missingAnthropicUpstreamMessage(profName string) string {
 	name := firstNonEmpty(strings.TrimSpace(profName), "default")
-	return fmt.Sprintf("Babel 透明代理未配置 Anthropic 上游（upstream_anthropic / upstream_url），不知道把请求转发到哪里。修复：在 Web「模型配置中心」填写「Anthropic 上游」（官方为 https://api.anthropic.com），或运行 babel -profile %s -upstream-anthropic https://api.anthropic.com -save-config 后重启；也可用 babel wrap -- claude 自动配置。也可在请求头携带 X-Upstream-BaseURL。%s", name, proxyQuickstartDocHint)
+	return fmt.Sprintf("Babel 透明代理未配置 Anthropic 上游（upstream_anthropic / upstream_url），不知道把请求转发到哪里。修复：在 Web「设置」页填写「Anthropic 上游」（官方为 https://api.anthropic.com），或运行 babel -profile %s -upstream-anthropic https://api.anthropic.com -save-config 后重启；也可用 babel wrap -- claude 自动配置。也可在请求头携带 X-Upstream-BaseURL。%s", name, proxyQuickstartDocHint)
 }
 
 func v1PassthroughProxyHandler(w http.ResponseWriter, r *http.Request) {

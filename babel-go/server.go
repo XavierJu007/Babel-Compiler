@@ -894,7 +894,7 @@ func startServerWithOptions(opts serverStartOpts) error {
 		fmt.Printf("        OpenAI    → %s\n", openAIUp)
 		fmt.Printf("        Anthropic → %s\n", anthropicUp)
 		fmt.Printf("        Gemini    → %s\n", geminiUp)
-		fmt.Printf("    - 接入指南:       docs/usage/proxy-quickstart.md（或 Web「透明代理透视」→「60 秒接入指南」）\n")
+		fmt.Printf("    - 接入指南:       docs/usage/proxy-quickstart.md（或 Web「透明代理」→「接入向导」）\n")
 		fmt.Printf("    - 表达策略:       mixed（高密度巴别语 / 关系·条件·约束）\n")
 		fmt.Printf("    - 领域表达目录:   %s (支持 ./domains 覆盖)\n", globalDomainsDir())
 		fmt.Printf("    - LRU 缓存池:     %s (上限 %d 条 / %d MiB，异步防抖落盘；校验缓存持久化=%t)\n", cacheFilePath(), maxCacheEntries, maxCacheBytesLimit()/(1024*1024), proxyValidationCachePersist)

@@ -27,7 +27,7 @@
 请阅读 https://github.com/XavierJu007/Babel-Compiler/blob/main/AGENTS.md ，严格按其中步骤在我这台电脑上安装并配置 Babel 透明代理，把我的 Claude Code 接入它（请把 Claude Code 换成你实际用的客户端）。不要从源码编译，需要我提供信息时先问我，不要打印我的 API Key，完成后告诉我改了哪些文件以及如何撤销。
 ```
 
-已经打开 Babel 网页的话，也可以在「透明代理透视 → 接入向导」点击 **「复制给 AI 的配置提示词」**，它会带上本机端口和上游状态。
+已经打开 Babel 网页的话，也可以在「透明代理 → 接入向导」点击 **「复制给 AI 的配置提示词」**，它会带上本机端口和上游状态。
 
 ## 快速开始
 
@@ -41,7 +41,7 @@
 
 1. **Windows：**双击 `babel.exe`，使用期间保持窗口打开。**macOS：**把 `Babel.app` 拖入「应用程序」，被系统拦截时执行 `xattr -cr /Applications/Babel.app`（命令行版：`xattr -cr ./babel`）。**Linux：**运行 `./babel`。
 2. Babel 会在浏览器中打开控制台（没打开就访问终端里显示的地址）。
-3. 在「模型配置」保存一个 OpenAI 兼容模型（请求 URL、API Key、模型名），它就是用来压缩和校验的便宜**编译模型**。
+3. 在「设置」页保存一个 OpenAI 兼容模型（请求 URL、API Key、模型名），它就是用来压缩和校验的便宜**编译模型**。
 
 <details>
 <summary>从源码构建（需要 Go 1.22+）</summary>
@@ -64,7 +64,7 @@ go build -o bin/babel ./babel-go
 客户端保留自己的 API Key 或登录方式，Babel 原样转发，绝不借用编译模型的 Key。
 
 1. **固定端口启动**：`./babel -serve 127.0.0.1:8080`（`babel wrap` 与 `babel doctor` 默认都用 8080）。
-2. **填写上游**：在「模型配置」填客户端原本访问的 Anthropic / OpenAI / Gemini 地址（官方或中转站），保存即生效。OpenAI 协议客户端务必填「OpenAI 上游」，否则请求会被转发到编译模型地址。
+2. **填写上游**：在「设置」页填客户端原本访问的 Anthropic / OpenAI / Gemini 地址（官方或中转站），保存即生效。OpenAI 协议客户端务必填「OpenAI 上游」，否则请求会被转发到编译模型地址。
 3. **让客户端指向 Babel**：
 
 | 客户端 | 接入方式 |
@@ -77,7 +77,7 @@ go build -o bin/babel ./babel-go
 - Cursor 的自定义 Base URL 由其云端发起请求，访问不到你本机的 `127.0.0.1`。
 - 零成本编译模型：本地 Ollama，`http://127.0.0.1:11434/v1/chat/completions`，Key `ollama`，模型 `qwen2.5:7b`。
 - 想零风险试用就开 **Dry-Run**（`-dry-run` 或「代理策略」里的开关）：请求原样转发，Babel 只测算能省多少。
-- 用 `babel doctor -json` 一键体检。控制台「透明代理透视」页有分步接入向导，「节省看板」按 1h / 24h / 7d 展示节省的 Token。
+- 用 `babel doctor -json` 一键体检。控制台「透明代理」页有分步接入向导，「节省看板」按 1h / 24h / 7d 展示节省的 Token。
 
 首次请求常显示「原文透传」：新文本先在后台编译，再次出现时才会压缩。编译模型远比主力模型便宜、且长 system 提示词与工具定义在多轮 Agent 对话中重复时，最省钱。
 

@@ -186,9 +186,9 @@
 
         const activeProfile = serverConfig?.profiles?.[serverConfig?.active_profile];
         const compilerUrl = latestProxySetup?.compiler_url || activeProfile?.base_url || '（未读取到）';
-        let compilerKeyText = '未知（请提醒我在 Babel 网页「模型配置」确认已保存 API Key）';
+        let compilerKeyText = '未知（请提醒我在 Babel 网页「设置 → 模型配置」确认已保存 API Key）';
         if (activeProfile && activeProfile.has_api_key === true) compilerKeyText = '已保存 API Key';
-        else if (activeProfile && activeProfile.has_api_key === false) compilerKeyText = '未保存 API Key：压缩不会生效，请提醒我在 Babel 网页「模型配置」中填写';
+        else if (activeProfile && activeProfile.has_api_key === false) compilerKeyText = '未保存 API Key：压缩不会生效，请提醒我在 Babel 网页「设置 → 模型配置」中填写';
 
         const lines = [];
         lines.push(`你是我的本机配置助手。请帮我把「${c.label}」接入我电脑上正在运行的 Babel 透明代理。请严格依据下面的实时信息操作，不要猜测端口、地址或命令。`);
@@ -215,7 +215,7 @@
         } else {
             lines.push('上游尚未就绪。请先问我：我原本用的是官方服务还是中转站？');
             lines.push(`- 官方地址：${officialUrls[c.protocol]}；如果是中转站，请向我索要中转站的基址。`);
-            lines.push('- 然后让我在 Babel 网页「透明代理透视 → 接入向导 → 第 1 步」点击「填入官方地址并打开设置」，确认或替换为中转站地址后点击保存（保存后立即生效，无需重启 Babel）。');
+            lines.push('- 然后让我在 Babel 网页「透明代理 → 接入向导 → 第 1 步」点击「填入官方地址并打开设置」，确认或替换为中转站地址后点击保存（保存后立即生效，无需重启 Babel）。');
             lines.push('- 不要自行编辑 Babel 的配置文件。');
             lines.push(`- 如果我不想配置上游：可以改用 babel wrap -- ${c.launch || '<客户端命令>'}，它会启动独立的临时代理并自动沿用我原来的上游，但请求记录不会显示在当前这个 Babel 网页中。`);
         }
@@ -253,7 +253,7 @@
 
         lines.push('');
         lines.push('### 第 3 步：验证');
-        lines.push(`- 让我用客户端正常发一条消息，然后运行 curl -s ${origin}/healthz ，确认 metrics.requests_total 增加；或让我在 Babel 网页「透明代理透视」查看是否出现拦截记录。`);
+        lines.push(`- 让我用客户端正常发一条消息，然后运行 curl -s ${origin}/healthz ，确认 metrics.requests_total 增加；或让我在 Babel 网页「透明代理」页查看是否出现拦截记录。`);
         lines.push('- 第一次请求显示「原文透传」是正常的：新文本先在后台预热，从第 2 次起命中缓存才会压缩；短于 150 字符的文本不会压缩。');
 
         lines.push('');
@@ -262,7 +262,7 @@
         lines.push('- HTTP 401 → 客户端没有携带上游 API Key，检查客户端原本的登录 / Key 配置（Babel 不会借用编译模型的 Key）。');
         lines.push(`- connection refused → Babel 未运行或地址不一致，正确地址是 ${origin}。`);
         lines.push('- 跨源 / CORS 被拒 → 用 BABEL_PROXY_ALLOWED_ORIGINS 放行客户端来源后重启 Babel。');
-        lines.push('- Babel 网页显示「熔断器 OPEN」→ 编译模型连续失败，提醒我检查「模型配置」后点击「立即恢复编译」。');
+        lines.push('- Babel 网页显示「熔断器 OPEN」→ 编译模型连续失败，提醒我检查「设置 → 模型配置」后点击「立即恢复编译」。');
 
         if (c.env) {
             lines.push('');
@@ -575,7 +575,7 @@
             upRow.appendChild(upText);
             upRow.appendChild(upBtn);
             step1.body.appendChild(upRow);
-            appendNote(step1.body, '在弹出的「模型配置」中确认地址（用中转站就换成中转站地址），点击保存后立即生效，无需重启。');
+            appendNote(step1.body, '在打开的「设置」页确认地址（用中转站就换成中转站地址），点击保存后立即生效，无需重启。');
             reg.upstreamRows.push({ protocol: c.protocol, textEl: upText, dotEl: upDot, btn: upBtn });
             panel.appendChild(step1.step);
 
@@ -693,7 +693,7 @@
             ['connection refused', `Babel 没在运行或端口不一致，当前地址为 ${origin}。`],
             ['跨源 / CORS 被拒', '见 Cursor / Cline / Cherry Studio 页签中的放行命令。'],
             ['熔断器 OPEN', '编译模型连续失败，检查模型配置后点页面上方的「立即恢复编译」。'],
-            ['想零成本编译', '在「模型配置」用本地 Ollama：BaseURL http://127.0.0.1:11434/v1/chat/completions，Key ollama，模型 qwen2.5:7b。'],
+            ['想零成本编译', '在「设置 → 模型配置」用本地 Ollama：BaseURL http://127.0.0.1:11434/v1/chat/completions，Key ollama，模型 qwen2.5:7b。'],
             ['如何撤销', '关闭终端或执行第 2 步里的撤销命令，即刻恢复直连。']
         ];
         for (const [q, a] of faqItems) {
@@ -1270,6 +1270,11 @@
             if (payload.circuit) renderCircuitStatus(payload.circuit);
             renderProxyPolicy(payload.proxy_speed);
             renderProxyMetrics(payload.metrics, payload.proxy_speed, payload.roi, payload.breakdown);
+            updateStatusBar({
+                online: true,
+                requests: Number(payload.metrics?.requests_total) || 0,
+                circuit: payload.circuit?.state || 'CLOSED'
+            });
             document.getElementById('logsError').classList.add('hidden');
 
             const badge = document.getElementById('logCountBadge');

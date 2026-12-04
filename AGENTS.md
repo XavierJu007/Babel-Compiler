@@ -196,7 +196,7 @@ client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="<the user's existi
    - In `upstreams.detail`, the user's protocol must say `显式配置(<url>)` (explicitly configured). `需覆盖` means the upstream is missing; for OpenAI, `可回退编译地址` means requests would go to the compiler model's address. In both cases go back to step 3. (The overall `ok` can still be `true` in these cases, so check the detail.)
    - `credential` / `compiler_url` failures concern the compiler model only. Each failing item includes a `fix_cmd`.
 2. Ask the user to send one normal message from the client, then run `curl -s http://127.0.0.1:8080/healthz`. `metrics.requests_total` must have increased.
-3. Optionally have the user open `http://127.0.0.1:8080` → 「透明代理透视」 to see each request, and 「节省看板」 for token savings.
+3. Optionally have the user open `http://127.0.0.1:8080` → 「透明代理」 to see each request, and 「节省看板」 for token savings.
 
 The first request often shows 「原文透传」 (passed through unchanged). That is expected: new text is compiled in the background and compression applies once the same text repeats (system prompts and tool definitions from the 2nd request; user messages only after they recur). Text shorter than 150 characters is never compressed.
 

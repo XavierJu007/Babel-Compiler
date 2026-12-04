@@ -13,8 +13,8 @@ var indexHTML string
 //go:embed ui/styles.css
 var uiStylesCSS []byte
 
-//go:embed ui/canvas.js
-var uiCanvasJS []byte
+//go:embed ui/shell.js
+var uiShellJS []byte
 
 //go:embed ui/domains.js
 var uiDomainsJS []byte
@@ -41,7 +41,7 @@ type embeddedUIAsset struct {
 
 var uiAssets = map[string]embeddedUIAsset{
 	"/ui/styles.css":   {contentType: "text/css; charset=utf-8", data: uiStylesCSS},
-	"/ui/canvas.js":    {contentType: "application/javascript; charset=utf-8", data: uiCanvasJS},
+	"/ui/shell.js":     {contentType: "application/javascript; charset=utf-8", data: uiShellJS},
 	"/ui/domains.js":   {contentType: "application/javascript; charset=utf-8", data: uiDomainsJS},
 	"/ui/config.js":    {contentType: "application/javascript; charset=utf-8", data: uiConfigJS},
 	"/ui/compiler.js":  {contentType: "application/javascript; charset=utf-8", data: uiCompilerJS},

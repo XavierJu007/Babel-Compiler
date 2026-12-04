@@ -5,13 +5,13 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const html = fs.readFileSync(path.join(__dirname, 'ui', 'index.html'), 'utf8');
-const uiModuleNames = ['canvas.js', 'domains.js', 'config.js', 'compiler.js', 'proxy.js', 'insights.js', 'bootstrap.js'];
+const uiModuleNames = ['shell.js', 'domains.js', 'config.js', 'compiler.js', 'proxy.js', 'insights.js', 'bootstrap.js'];
 const uiModuleSources = uiModuleNames.map(name => fs.readFileSync(path.join(__dirname, 'ui', name), 'utf8'));
 const script = uiModuleSources.join('\n');
 // Parse the whole shipped script modules, then run application functions without
-// the decorative canvas animation, startup network requests, or polling timers.
+// startup network requests or polling timers.
 new vm.Script(script, { filename: 'ui/app.js' });
-const app = 'let isOverdrive = false;\n' + uiModuleSources.slice(1, 5).join('\n');
+const app = uiModuleSources.slice(0, 5).join('\n');
 
 class Element {
     constructor(tagName = 'div') {

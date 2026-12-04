@@ -141,7 +141,6 @@
             stopBtn.classList.add('hidden');
         }
         if (progressBar) progressBar.classList.add('hidden');
-        isOverdrive = false;
         renderValidation({
             status: 'not_run',
             method: 'none',
@@ -741,12 +740,18 @@
     }
 
     // ==================== 7. 编译与透明代理透视 ====================
+    // 领域库与设置是侧栏中的独立页面；离开它们时回到最近一次的工作页。
+    let lastWorkTab = 'compiler';
+
     function switchTab(tab) {
         const tabs = [
             ['compiler', 'viewCompiler', 'tabBtnCompiler'],
             ['proxy', 'viewProxy', 'tabBtnProxy'],
-            ['insights', 'viewInsights', 'tabBtnInsights']
+            ['insights', 'viewInsights', 'tabBtnInsights'],
+            ['domains', 'domainModal', 'tabBtnDomains'],
+            ['settings', 'configModal', 'tabBtnSettings']
         ];
+        if (tab !== 'domains' && tab !== 'settings') lastWorkTab = tab;
         for (const [key, viewId, btnId] of tabs) {
             const active = tab === key;
             const viewEl = document.getElementById(viewId);
@@ -995,7 +1000,6 @@
                 updateCompileProgressDisplay();
             }, 100);
         }
-        isOverdrive = true;
 
         const strictGate = document.getElementById('verifyCheck').checked;
         const profile = selectedCompileProfileName();
@@ -1118,7 +1122,6 @@
                     stopBtn.classList.add('hidden');
                 }
                 if (progressBar) progressBar.classList.add('hidden');
-                isOverdrive = false;
             }
         }
     }

@@ -27,7 +27,7 @@ Send this to your AI assistant (Claude Code, Codex, Cursor, ChatGPT, …). It fo
 Read https://github.com/XavierJu007/Babel-Compiler/blob/main/AGENTS.md and follow its steps exactly to install and configure the Babel transparent proxy on this computer, then connect my Claude Code to it (replace Claude Code with the client you actually use). Do not build from source, ask me before you need information, never print my API keys, and tell me which files you changed and how to undo it.
 ```
 
-With the web console already open, you can instead click **「复制给 AI 的配置提示词」** in 「透明代理透视 → 接入向导」; that prompt includes your live port and upstream status.
+With the web console already open, you can instead click **「复制给 AI 的配置提示词」** in 「透明代理 → 接入向导」; that prompt includes your live port and upstream status.
 
 ## Quick start
 
@@ -41,7 +41,7 @@ Download your package from **[Releases](https://github.com/XavierJu007/Babel-Com
 
 1. **Windows:** double-click `babel.exe` and keep the window open. **macOS:** drag `Babel.app` to Applications; if Gatekeeper blocks it, run `xattr -cr /Applications/Babel.app` (CLI: `xattr -cr ./babel`). **Linux:** run `./babel`.
 2. Babel opens the web console in your browser (or open the URL printed in the terminal).
-3. In 「模型配置」, save an OpenAI-compatible model (request URL, API key, model name). This is the cheap **compiler model** used for compression and checks.
+3. In 「设置」, save an OpenAI-compatible model (request URL, API key, model name). This is the cheap **compiler model** used for compression and checks.
 
 <details>
 <summary>Build from source (Go 1.22+)</summary>
@@ -64,7 +64,7 @@ your client → Babel (127.0.0.1:8080, compresses prompts) → your provider ("u
 Your client keeps its own API key or login; Babel forwards it unchanged and never uses the compiler model's key.
 
 1. **Start on a fixed port:** `./babel -serve 127.0.0.1:8080` (`babel wrap` and `babel doctor` default to 8080).
-2. **Set the upstream** in 「模型配置」: the Anthropic / OpenAI / Gemini address your client normally uses (official or relay). Saving takes effect immediately. OpenAI-protocol clients must set the OpenAI upstream, otherwise requests go to the compiler model's address.
+2. **Set the upstream** in 「设置」: the Anthropic / OpenAI / Gemini address your client normally uses (official or relay). Saving takes effect immediately. OpenAI-protocol clients must set the OpenAI upstream, otherwise requests go to the compiler model's address.
 3. **Point your client at Babel:**
 
 | Client | How |
@@ -77,7 +77,7 @@ Your client keeps its own API key or login; Babel forwards it unchanged and neve
 - Cursor sends custom-base-URL requests from its cloud, so it cannot reach your local `127.0.0.1`.
 - Free compiler model: local Ollama, `http://127.0.0.1:11434/v1/chat/completions`, key `ollama`, model `qwen2.5:7b`.
 - Try it risk-free with **Dry-Run** (`-dry-run` or the toggle in 「代理策略」): requests are forwarded untouched while Babel measures what it would save.
-- Check everything with `babel doctor -json`. The web console's 「透明代理透视」 page has a step-by-step setup guide, and 「节省看板」 charts token savings over 1h / 24h / 7d.
+- Check everything with `babel doctor -json`. The web console's 「透明代理」 page has a step-by-step setup guide, and 「节省看板」 charts token savings over 1h / 24h / 7d.
 
 The first request is often passed through unchanged: new text is compiled in the background and compression applies once it repeats. Saving pays off when the compiler is much cheaper than your main model and long system prompts / tool schemas repeat across agent turns.
 
