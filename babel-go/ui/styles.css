@@ -2284,6 +2284,42 @@
         .guide-faq-item strong {
             color: var(--accent-light);
         }
+        .guide-ai {
+            border: 1px solid var(--border-lavender);
+            background: linear-gradient(135deg, rgba(185, 166, 255, 0.12), rgba(143, 227, 255, 0.06));
+            border-radius: 12px;
+            padding: 12px 14px;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        .guide-ai-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+        .guide-ai-text {
+            flex: 1 1 420px;
+            font-size: 12.5px;
+            color: var(--text-secondary);
+            line-height: 1.6;
+        }
+        .guide-ai-text strong {
+            color: var(--accent-light);
+        }
+        .guide-ai-preview summary {
+            cursor: pointer;
+            font-size: 12px;
+            color: var(--text-secondary);
+        }
+        .guide-ai-pre {
+            margin-top: 8px;
+            max-height: 280px;
+            overflow: auto;
+            color: var(--text-primary);
+        }
 
         /* ==================== 节省看板清晰度升级 ==================== */
         .flow-card {

@@ -129,6 +129,161 @@
         return 'OpenAI';
     }
 
+    function getProxyGuideClients(origin) {
+        return [
+            { id: 'claude', label: 'Claude Code', protocol: 'anthropic', env: 'ANTHROPIC_BASE_URL', val: origin, launch: 'claude' },
+            { id: 'codex', label: 'Codex CLI', protocol: 'openai', env: 'OPENAI_BASE_URL', val: `${origin}/v1`, launch: 'codex' },
+            { id: 'gemini', label: 'Gemini CLI', protocol: 'gemini', env: 'GOOGLE_GEMINI_BASE_URL', val: origin, launch: 'gemini' },
+            { id: 'gui', label: 'Cursor / Cline / Cherry Studio', protocol: 'openai' },
+            { id: 'sdk', label: 'Python / Node SDK', protocol: 'openai' },
+            { id: 'curl', label: 'curl 自测', protocol: 'openai' }
+        ];
+    }
+
+    function buildProxyGuideEnvCode(c, os) {
+        if (os === 'powershell') {
+            return [
+                '# 当前窗口临时生效',
+                `$env:${c.env} = "${c.val}"`,
+                c.launch,
+                '',
+                '# 永久生效（新开窗口后生效）',
+                `setx ${c.env} "${c.val}"`,
+                '',
+                '# 撤销，恢复直连',
+                `Remove-Item Env:${c.env}`,
+                `[Environment]::SetEnvironmentVariable("${c.env}", $null, "User")`
+            ].join('\n');
+        }
+        return [
+            '# 当前终端临时生效',
+            `export ${c.env}="${c.val}"`,
+            c.launch,
+            '',
+            '# 永久生效（zsh；bash 改为 ~/.bashrc）',
+            `echo 'export ${c.env}="${c.val}"' >> ~/.zshrc`,
+            '',
+            '# 撤销，恢复直连',
+            `unset ${c.env}`
+        ].join('\n');
+    }
+
+    function buildProxyAIPrompt() {
+        const origin = getProxyGuideOrigin();
+        const host = origin.replace(/^https?:\/\//, '');
+        const clients = getProxyGuideClients(origin);
+        const c = clients.find(item => item.id === proxyGuideState.client) || clients[0];
+        const protoLabel = getProxyGuideProtocolLabel(c.protocol);
+        const isPS = proxyGuideState.os === 'powershell';
+        const osLabel = isPS ? 'Windows PowerShell' : 'macOS / Linux（zsh / bash）';
+        const upstream = describeProxyUpstream(c.protocol, latestProxySetup);
+        const officialUrls = {
+            openai: 'https://api.openai.com/v1',
+            anthropic: 'https://api.anthropic.com',
+            gemini: 'https://generativelanguage.googleapis.com'
+        };
+        const requestCount = Number(latestProxyBreakdown?.by_protocol?.[c.protocol]?.requests) || 0;
+
+        const activeProfile = serverConfig?.profiles?.[serverConfig?.active_profile];
+        const compilerUrl = latestProxySetup?.compiler_url || activeProfile?.base_url || '（未读取到）';
+        let compilerKeyText = '未知（请提醒我在 Babel 网页「模型配置」确认已保存 API Key）';
+        if (activeProfile && activeProfile.has_api_key === true) compilerKeyText = '已保存 API Key';
+        else if (activeProfile && activeProfile.has_api_key === false) compilerKeyText = '未保存 API Key：压缩不会生效，请提醒我在 Babel 网页「模型配置」中填写';
+
+        const lines = [];
+        lines.push(`你是我的本机配置助手。请帮我把「${c.label}」接入我电脑上正在运行的 Babel 透明代理。请严格依据下面的实时信息操作，不要猜测端口、地址或命令。`);
+        lines.push('');
+        lines.push('## 背景：Babel 是什么');
+        lines.push('Babel 是运行在我电脑上的本地中间人：客户端 → Babel（压缩冗余提示词）→ 我原来的模型服务商（称为「上游」）。');
+        lines.push('- 客户端自带的 API Key 会原样透传给上游，Babel 不保存、不借用。');
+        lines.push('- Babel 的「编译模型」只负责压缩与校验，和上游是两个独立角色，不要混用。');
+        lines.push('');
+        lines.push('## 当前实时状态（从 Babel 网页读取）');
+        lines.push(`- Babel 服务地址：${origin}（已在运行；不要再启动新实例，也不要改端口）`);
+        lines.push(`- 要接入的客户端：${c.label}（${protoLabel} 协议）`);
+        lines.push(`- 我的系统终端：${osLabel}`);
+        lines.push(`- ${protoLabel} 上游：${upstream.text}`);
+        lines.push(`- 编译模型：${compilerUrl}（${compilerKeyText}）`);
+        lines.push(`- Babel 已收到的 ${protoLabel} 请求：${requestCount} 条`);
+        lines.push('');
+        lines.push('## 请按顺序完成');
+
+        lines.push('');
+        lines.push('### 第 1 步：确认上游');
+        if (upstream.state === 'ok') {
+            lines.push('上游已配置，跳过此步。');
+        } else {
+            lines.push('上游尚未就绪。请先问我：我原本用的是官方服务还是中转站？');
+            lines.push(`- 官方地址：${officialUrls[c.protocol]}；如果是中转站，请向我索要中转站的基址。`);
+            lines.push('- 然后让我在 Babel 网页「透明代理透视 → 接入向导 → 第 1 步」点击「填入官方地址并打开设置」，确认或替换为中转站地址后点击保存（保存后立即生效，无需重启 Babel）。');
+            lines.push('- 不要自行编辑 Babel 的配置文件。');
+            lines.push(`- 如果我不想配置上游：可以改用 babel wrap -- ${c.launch || '<客户端命令>'}，它会启动独立的临时代理并自动沿用我原来的上游，但请求记录不会显示在当前这个 Babel 网页中。`);
+        }
+
+        lines.push('');
+        lines.push('### 第 2 步：让客户端指向 Babel');
+        if (c.env) {
+            lines.push(`方式一（推荐，一条命令）：babel wrap -serve ${host} -- ${c.launch}`);
+            lines.push('- babel 指 Babel 程序本体；如果它不在 PATH 中，请先在我电脑上找到我下载解压后的 babel 可执行文件（Windows 为 babel.exe），使用完整路径执行。');
+            lines.push(`方式二（手动设置环境变量，${osLabel}）：`);
+            lines.push('```');
+            lines.push(buildProxyGuideEnvCode(c, proxyGuideState.os));
+            lines.push('```');
+            lines.push('永久生效前请先征得我的同意，并告诉我写入了哪个文件。');
+        } else if (c.id === 'gui') {
+            lines.push('请指导我在客户端设置界面完成（你无法替我点击时，就逐步告诉我点哪里）：');
+            lines.push('1. 打开客户端设置里的模型 / API Provider；');
+            lines.push('2. 选择 OpenAI 兼容（或 Anthropic）；');
+            lines.push(`3. Base URL 改为 ${origin}/v1（Anthropic 协议填 ${origin}）；`);
+            lines.push('4. API Key 填我原来服务商的 Key，模型名保持不变。');
+            lines.push('注意：Cursor 的自定义 Base URL 由 Cursor 云端发起请求，访问不到我本机的 127.0.0.1；Cline、Cherry Studio 等本地客户端可以直接使用。');
+            lines.push(`若客户端报跨源（CORS）错误，需要用 BABEL_PROXY_ALLOWED_ORIGINS="<客户端的 Origin>" babel -serve ${host} 重启 Babel。`);
+        } else if (c.id === 'sdk') {
+            lines.push(`把 SDK 的 base_url / baseURL 设置为 ${origin}/v1，api_key 保持我原来服务商的 Key。例如：`);
+            lines.push('```python');
+            lines.push(`from openai import OpenAI\nclient = OpenAI(base_url="${origin}/v1", api_key="我原来的 OpenAI Key")`);
+            lines.push('```');
+            lines.push('```js');
+            lines.push(`import OpenAI from "openai";\nconst client = new OpenAI({ baseURL: "${origin}/v1", apiKey: "我原来的 OpenAI Key" });`);
+            lines.push('```');
+        } else {
+            lines.push(`向 ${origin}/v1/chat/completions 发送一条带请求头 X-Babel-Dry-Run: true 的测试请求（Authorization 使用我自己的上游 Key，由我亲自填入），然后查看响应头 X-Babel-Status：adopted = 已压缩，dry-run-hit = 测算可压缩，passthrough = 原文透传。`);
+        }
+        lines.push('- 不要读取、修改、导出或打印我的任何 API Key；客户端原来怎么登录 / 配置 Key 就保持原样。');
+
+        lines.push('');
+        lines.push('### 第 3 步：验证');
+        lines.push(`- 让我用客户端正常发一条消息，然后运行 curl -s ${origin}/healthz ，确认 metrics.requests_total 增加；或让我在 Babel 网页「透明代理透视」查看是否出现拦截记录。`);
+        lines.push('- 第一次请求显示「原文透传」是正常的：新文本先在后台预热，从第 2 次起命中缓存才会压缩；短于 150 字符的文本不会压缩。');
+
+        lines.push('');
+        lines.push('### 出错时按下表处理');
+        lines.push('- HTTP 400 且提示未配置上游 → 回到第 1 步。');
+        lines.push('- HTTP 401 → 客户端没有携带上游 API Key，检查客户端原本的登录 / Key 配置（Babel 不会借用编译模型的 Key）。');
+        lines.push(`- connection refused → Babel 未运行或地址不一致，正确地址是 ${origin}。`);
+        lines.push('- 跨源 / CORS 被拒 → 用 BABEL_PROXY_ALLOWED_ORIGINS 放行客户端来源后重启 Babel。');
+        lines.push('- Babel 网页显示「熔断器 OPEN」→ 编译模型连续失败，提醒我检查「模型配置」后点击「立即恢复编译」。');
+
+        if (c.env) {
+            lines.push('');
+            lines.push('### 撤销方式');
+            lines.push(isPS ? `Remove-Item Env:${c.env}（若做过永久设置，再执行 [Environment]::SetEnvironmentVariable("${c.env}", $null, "User")）` : `unset ${c.env}（若写入过 ~/.zshrc 或 ~/.bashrc，请删除对应那一行）`);
+        }
+
+        lines.push('');
+        lines.push('完成后请告诉我：你做了哪些修改、写入了哪些文件、以及如何撤销。');
+        return lines.join('\n');
+    }
+
+    function refreshProxyGuidePrompts() {
+        let text = null;
+        for (const reg of proxyGuideInstances.values()) {
+            if (!reg.promptPre) continue;
+            if (text === null) text = buildProxyAIPrompt();
+            reg.promptPre.textContent = text;
+        }
+    }
+
     function createGuideCodeBlock(codeText) {
         const wrap = document.createElement('div');
         wrap.className = 'guide-code-wrap';
@@ -184,6 +339,7 @@
                 item.el.classList.toggle('hidden', item.os !== proxyGuideState.os);
             }
         }
+        refreshProxyGuidePrompts();
     }
 
     function selectProxyGuideClient(id) {
@@ -247,6 +403,7 @@
                 }
             }
         }
+        refreshProxyGuidePrompts();
     }
 
     function openProxyUpstreamSetup(protocol) {
@@ -339,15 +496,41 @@
         header.appendChild(osSeg);
         root.appendChild(header);
 
+        // AI 协助接入：基于实时状态生成可直接粘贴给 AI 助手的提示词
+        const aiBox = document.createElement('div');
+        aiBox.className = 'guide-ai';
+        const aiRow = document.createElement('div');
+        aiRow.className = 'guide-ai-row';
+        const aiText = document.createElement('div');
+        aiText.className = 'guide-ai-text';
+        const aiTitle = document.createElement('strong');
+        aiTitle.textContent = '让 AI 帮你配';
+        const aiDesc = document.createElement('span');
+        aiDesc.textContent = '：先在下方选好客户端和系统，再点按钮，把内容粘贴给 Claude Code、Cursor、ChatGPT 等 AI 助手。提示词已包含本机端口、上游状态与逐步命令，AI 不用再翻项目文档。';
+        aiText.appendChild(aiTitle);
+        aiText.appendChild(aiDesc);
+        const aiBtn = document.createElement('button');
+        aiBtn.type = 'button';
+        aiBtn.className = 'btn btn-primary';
+        aiBtn.textContent = '复制给 AI 的配置提示词';
+        aiBtn.onclick = () => copyTextWithFeedback(buildProxyAIPrompt(), aiBtn, '复制给 AI 的配置提示词');
+        aiRow.appendChild(aiText);
+        aiRow.appendChild(aiBtn);
+        aiBox.appendChild(aiRow);
+        const aiPreview = document.createElement('details');
+        aiPreview.className = 'guide-ai-preview';
+        const aiPreviewSummary = document.createElement('summary');
+        aiPreviewSummary.textContent = '预览将要复制的内容（复制失败时可手动全选复制）';
+        const aiPre = document.createElement('pre');
+        aiPre.className = 'quickstart-code guide-ai-pre';
+        aiPreview.appendChild(aiPreviewSummary);
+        aiPreview.appendChild(aiPre);
+        aiBox.appendChild(aiPreview);
+        root.appendChild(aiBox);
+        reg.promptPre = aiPre;
+
         // 2. 客户端选项卡
-        const clients = [
-            { id: 'claude', label: 'Claude Code', protocol: 'anthropic', env: 'ANTHROPIC_BASE_URL', val: origin, launch: 'claude' },
-            { id: 'codex', label: 'Codex CLI', protocol: 'openai', env: 'OPENAI_BASE_URL', val: `${origin}/v1`, launch: 'codex' },
-            { id: 'gemini', label: 'Gemini CLI', protocol: 'gemini', env: 'GOOGLE_GEMINI_BASE_URL', val: origin, launch: 'gemini' },
-            { id: 'gui', label: 'Cursor / Cline / Cherry Studio', protocol: 'openai' },
-            { id: 'sdk', label: 'Python / Node SDK', protocol: 'openai' },
-            { id: 'curl', label: 'curl 自测', protocol: 'openai' }
-        ];
+        const clients = getProxyGuideClients(origin);
 
         const tabRow = document.createElement('div');
         tabRow.className = 'guide-tabs';
@@ -412,32 +595,8 @@
                 sub2.textContent = '方式二：手动设置环境变量';
                 step2.body.appendChild(sub2);
 
-                const unixCode = [
-                    '# 当前终端临时生效',
-                    `export ${c.env}="${c.val}"`,
-                    c.launch,
-                    '',
-                    '# 永久生效（zsh；bash 改为 ~/.bashrc）',
-                    `echo 'export ${c.env}="${c.val}"' >> ~/.zshrc`,
-                    '',
-                    '# 撤销，恢复直连',
-                    `unset ${c.env}`
-                ].join('\n');
-                const psCode = [
-                    '# 当前窗口临时生效',
-                    `$env:${c.env} = "${c.val}"`,
-                    c.launch,
-                    '',
-                    '# 永久生效（新开窗口后生效）',
-                    `setx ${c.env} "${c.val}"`,
-                    '',
-                    '# 撤销，恢复直连',
-                    `Remove-Item Env:${c.env}`,
-                    `[Environment]::SetEnvironmentVariable("${c.env}", $null, "User")`
-                ].join('\n');
-
-                const unixBlock = createGuideCodeBlock(unixCode);
-                const psBlock = createGuideCodeBlock(psCode);
+                const unixBlock = createGuideCodeBlock(buildProxyGuideEnvCode(c, 'unix'));
+                const psBlock = createGuideCodeBlock(buildProxyGuideEnvCode(c, 'powershell'));
                 step2.body.appendChild(unixBlock);
                 step2.body.appendChild(psBlock);
                 reg.osBlocks.push({ os: 'unix', el: unixBlock }, { os: 'powershell', el: psBlock });

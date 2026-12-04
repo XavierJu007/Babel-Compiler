@@ -2381,6 +2381,55 @@ test('connection guide shows live upstream and first-request status without rebu
     context.selectProxyGuideOS('powershell');
 });
 
+test('AI setup prompt reflects live port, upstream, client and OS without secrets or doc references', async () => {
+    const { context, get } = setup([{
+        data: {
+            logs: [],
+            setup: {
+                upstream_openai: '',
+                upstream_anthropic: '',
+                upstream_gemini: '',
+                upstream_url: '',
+                compiler_url: 'https://api.deepseek.com/chat/completions'
+            }
+        }
+    }]);
+    await context.loadLogs();
+
+    const guideText = get('logsContainer').textContent;
+    assert.match(guideText, /复制给 AI 的配置提示词/);
+
+    const claudePrompt = context.buildProxyAIPrompt();
+    assert.match(claudePrompt, /Babel 服务地址：http:\/\/127\.0\.0\.1:8080/);
+    assert.match(claudePrompt, /Claude Code（Anthropic 协议）/);
+    assert.match(claudePrompt, /未配置 Anthropic 上游/);
+    assert.match(claudePrompt, /https:\/\/api\.anthropic\.com/);
+    assert.match(claudePrompt, /babel wrap -serve 127\.0\.0\.1:8080 -- claude/);
+    assert.match(claudePrompt, /export ANTHROPIC_BASE_URL="http:\/\/127\.0\.0\.1:8080"/);
+    assert.match(claudePrompt, /curl -s http:\/\/127\.0\.0\.1:8080\/healthz/);
+    assert.doesNotMatch(claudePrompt, /docs\/usage/);
+    assert.doesNotMatch(claudePrompt, /sk-[A-Za-z0-9]/);
+    // 预览区域与当前提示词保持一致
+    assert.match(guideText, /Claude Code（Anthropic 协议）/);
+
+    context.selectProxyGuideClient('codex');
+    context.selectProxyGuideOS('powershell');
+    const codexPrompt = context.buildProxyAIPrompt();
+    assert.match(codexPrompt, /Codex CLI（OpenAI 协议）/);
+    assert.match(codexPrompt, /\$env:OPENAI_BASE_URL = "http:\/\/127\.0\.0\.1:8080\/v1"/);
+    assert.match(codexPrompt, /Windows PowerShell/);
+    assert.match(codexPrompt, /转发到编译模型地址 https:\/\/api\.deepseek\.com/);
+    assert.match(get('logsContainer').textContent, /Codex CLI（OpenAI 协议）/);
+
+    let copied = '';
+    context.navigator.clipboard.writeText = async text => { copied = text; };
+    await context.copyTextWithFeedback(context.buildProxyAIPrompt(), get('dummyCopyBtn'), '复制');
+    assert.equal(copied, codexPrompt);
+
+    context.selectProxyGuideClient('claude');
+    context.selectProxyGuideOS('unix');
+});
+
 test('openProxyUpstreamSetup prefills only empty upstream fields', async () => {
     const { context, get } = setup([]);
     get('cfgUpstreamAnthropic').value = '';
