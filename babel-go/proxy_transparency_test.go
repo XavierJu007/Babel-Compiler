@@ -970,6 +970,40 @@ func TestHealthzEndpointAndMetrics(t *testing.T) {
 	}
 }
 
+func TestLogsExposeEffectiveProxySetup(t *testing.T) {
+	isolateCompilerState(t)
+	up := "https://api.anthropic.com"
+	setServerRuntimeOverridesWithUpstreams("", nil, nil, &up, nil, nil, nil)
+	defer resetServerRuntimeOverrides()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/logs", nil)
+	req.RemoteAddr = "127.0.0.1:12345"
+	rec := httptest.NewRecorder()
+	newServerMux().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/logs status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var payload struct {
+		Setup struct {
+			UpstreamOpenAI    string `json:"upstream_openai"`
+			UpstreamAnthropic string `json:"upstream_anthropic"`
+			UpstreamGemini    string `json:"upstream_gemini"`
+			UpstreamURL       string `json:"upstream_url"`
+			CompilerURL       string `json:"compiler_url"`
+		} `json:"setup"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("invalid /api/logs JSON: %v", err)
+	}
+	if payload.Setup.UpstreamAnthropic != "https://api.anthropic.com" {
+		t.Fatalf("setup.upstream_anthropic = %q; want https://api.anthropic.com", payload.Setup.UpstreamAnthropic)
+	}
+	if payload.Setup.UpstreamGemini != "" {
+		t.Fatalf("setup.upstream_gemini = %q; want empty", payload.Setup.UpstreamGemini)
+	}
+}
+
 func TestProxyWarmupAdmissionFilterProtectsOneOffUserPrompts(t *testing.T) {
 	isolateDomainIntegration(t)
 	isolateCompilerState(t)

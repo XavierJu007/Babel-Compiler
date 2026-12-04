@@ -320,3 +320,20 @@ func TestEnglishMultiSectionAcceptsCompactBulletTreeWithoutFalseRewrite(t *testi
 		t.Fatalf("expected Chinese multi-section prose without ├/└/╰ branches to require tree branches")
 	}
 }
+
+func TestMixedDigitBodyListExemptsAllFiveLabelsWhileKeepingBodyValues(t *testing.T) {
+	const src = "1. 单笔不超过 99 元：一线客服可直接处理，无需审批。\n" +
+		"2. 99 元至 500 元：需主管审批。\n" +
+		"3. 500 元至 2000 元：需售后经理与财务双签。\n" +
+		"4. 超过 2000 元：必须走线下复核会签。\n" +
+		"5. 同一订单 30 天内退款申请不得超过 3 次。"
+	if got := structuralNumberSpans(src); len(got) != 5 {
+		t.Fatalf("expected all 5 sequential labels exempted despite digit-starting bodies, got %d (%v)", len(got), got)
+	}
+	const cand = "<=99元一线直办免批;99~500元须主管批;500~2000元须售后经理+财务双签;>2000元须线下复核会签;同单30d<=3次"
+	for _, issue := range checkDeterministicInvariants(src, cand, nil) {
+		if strings.Contains(issue, "未保留数值字面量: 1") || strings.Contains(issue, "未保留数值字面量: 4") {
+			t.Fatalf("sequential list label leaked into numeric invariant failure: %q", issue)
+		}
+	}
+}

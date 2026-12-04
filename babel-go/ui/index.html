@@ -3,9 +3,9 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="theme-color" content="#050916">
+    <meta name="theme-color" content="#050817">
     <title>Babel Compiler — 高密度语义编译</title>
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230d1017'/%3E%3Crect x='2' y='2' width='60' height='60' rx='12' fill='none' stroke='%2338bdf8' stroke-opacity='0.38' stroke-width='2'/%3E%3Cpolygon points='32,12 12,50 52,50' fill='%2338bdf8' fill-opacity='0.14' stroke='%237dd3fc' stroke-width='4' stroke-linejoin='round'/%3E%3Cline x1='32' y1='12' x2='32' y2='50' stroke='%2338bdf8' stroke-width='3'/%3E%3Cline x1='21' y1='35' x2='43' y2='35' stroke='%237dd3fc' stroke-width='3.2' stroke-linecap='round'/%3E%3C/svg%3E">
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230a0f2c'/%3E%3Crect x='2' y='2' width='60' height='60' rx='12' fill='none' stroke='%23b9a6ff' stroke-opacity='0.45' stroke-width='2'/%3E%3Cpolygon points='32,12 12,50 52,50' fill='%23b9a6ff' fill-opacity='0.14' stroke='%23b9a6ff' stroke-width='4' stroke-linejoin='round'/%3E%3Cline x1='32' y1='12' x2='32' y2='50' stroke='%238fe3ff' stroke-width='3'/%3E%3Cline x1='21' y1='35' x2='43' y2='35' stroke='%23d9ceff' stroke-width='3.2' stroke-linecap='round'/%3E%3C/svg%3E">
     <link rel="stylesheet" href="/ui/styles.css">
 </head>
 <body>
@@ -48,6 +48,10 @@
                 <span>透明代理透视</span>
                 <span id="logCountBadge" class="badge-count hidden">0</span>
             </button>
+            <button id="tabBtnInsights" class="nav-tab" onclick="switchTab('insights')">
+                <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15l4-4 3 3 5-6"/></svg>
+                <span>节省看板</span>
+            </button>
         </nav>
     </div>
 
@@ -58,7 +62,7 @@
         </button>
 
         <div id="headerControls" class="topbar-right ui-fade">
-            <button class="btn btn-cyan" onclick="toggleDomainModal(true)">
+            <button class="btn" onclick="toggleDomainModal(true)">
                 <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
                 <span>领域表达库</span>
             </button>
@@ -75,9 +79,9 @@
                 <span>模型配置</span>
             </button>
 
-            <button id="shutdownServiceBtn" type="button" class="btn btn-danger" onclick="shutdownLocalService()" title="安全停止本机 Babel 服务与透明代理">
+            <button id="shutdownServiceBtn" type="button" class="btn btn-danger" onclick="shutdownLocalService()" title="安全停止本机 Babel 服务与透明代理" aria-label="停止服务">
                 <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
-                <span>停止服务</span>
+                <span class="sr-only">停止服务</span>
             </button>
         </div>
     </div>
@@ -87,6 +91,7 @@
 <main id="viewCompiler" class="workspace ui-fade">
     <section class="glass-card brand-banner" aria-labelledby="workspaceTitle">
         <h1 id="workspaceTitle" class="sr-only">Babel Compiler — 高密度自然语言提示词编译与透明代理</h1>
+        <div class="hero-art" aria-hidden="true"><img src="/assets/babel-poster.png" alt="" decoding="async"></div>
         <div class="banner-meta-bar">
             <div class="banner-meta-left">
                 <div class="banner-flow">INPUT <span aria-hidden="true">→</span> BABEL</div>
@@ -173,27 +178,31 @@
     <div class="editor-grid">
         <!-- 左侧输入 -->
         <section class="glass-card pane pane-input">
-            <div class="pane-header">
+            <div class="pane-header pane-header-stacked">
                 <div class="pane-title-group">
                     <span class="pane-dot" aria-hidden="true"></span>
                     <label for="rawInput" class="pane-label">INPUT / 自然语言</label>
                     <span id="inputCharCount" class="char-counter">0 字 · ~0 tok</span>
                     <span id="routePreviewBadge" class="route-pill hidden" title="根据长度、结构和当前策略预判的执行路径"></span>
                 </div>
-                <div class="pane-actions">
-                    <button id="clearInputBtn" type="button" class="btn" onclick="clearCompileInput()" title="清空输入与当前结果">清空</button>
-                    <button id="pasteCompileBtn" type="button" class="btn" onclick="pasteAndCompile()" title="从剪贴板粘贴并立即编译">粘贴并编译</button>
-                    <button id="analyzePromptBtn" type="button" class="btn" onclick="runPromptAnalysis()" title="零 LLM 成本诊断 Token 构成、本地可省空间与推荐领域">诊断潜力</button>
-                    <select id="compileStrategy" class="select-dark" onchange="updateCompileOptionsHint()" title="auto：短文本(<180字或<80tok)与JSON走<1ms本地策略，超长文本(>2000字)自动并行；local：<1ms零LLM；deep：强制LLM" style="padding: 4px 8px; font-size: 12px;">
-                        <option value="auto" selected>自动策略 · 短直通/长并行</option>
-                        <option value="local">极速本地 · &lt;1ms</option>
-                        <option value="deep">深度语义 · LLM</option>
-                    </select>
-                    <label class="checkbox-label" title="由后端执行本地检查及所选校验；未通过或异常时保留候选供检查，透明代理回退原文。通过不代表完整语义证明。">
-                        <input id="verifyCheck" type="checkbox" checked onchange="updateCompileOptionsHint()"> 严格校验
-                    </label>
-                    <button id="runBtn" type="button" class="btn btn-primary" onclick="runCompile(false)" title="编译（Cmd/Ctrl + Enter）">编译</button>
-                    <button id="stopBtn" type="button" class="btn btn-danger hidden" onclick="cancelCompile()" title="中止正在进行的编译请求">停止</button>
+                <div class="pane-actions pane-toolbar">
+                    <div class="toolbar-group">
+                        <button id="clearInputBtn" type="button" class="btn" onclick="clearCompileInput()" title="清空输入与当前结果">清空</button>
+                        <button id="pasteCompileBtn" type="button" class="btn" onclick="pasteAndCompile()" title="从剪贴板粘贴并立即编译">粘贴并编译</button>
+                        <button id="analyzePromptBtn" type="button" class="btn" onclick="runPromptAnalysis()" title="零 LLM 成本诊断 Token 构成、本地可省空间与推荐领域">诊断潜力</button>
+                    </div>
+                    <div class="toolbar-group toolbar-primary">
+                        <select id="compileStrategy" class="select-dark" onchange="updateCompileOptionsHint()" title="auto：短文本(<180字或<80tok)与JSON走<1ms本地策略，超长文本(>2000字)自动并行；local：<1ms零LLM；deep：强制LLM" style="padding: 4px 8px; font-size: 12px;">
+                            <option value="auto" selected>自动策略 · 短直通/长并行</option>
+                            <option value="local">极速本地 · &lt;1ms</option>
+                            <option value="deep">深度语义 · LLM</option>
+                        </select>
+                        <label class="checkbox-label" title="由后端执行本地检查及所选校验；未通过或异常时保留候选供检查，透明代理回退原文。通过不代表完整语义证明。">
+                            <input id="verifyCheck" type="checkbox" checked onchange="updateCompileOptionsHint()"> 严格校验
+                        </label>
+                        <button id="runBtn" type="button" class="btn btn-primary" onclick="runCompile(false)" title="编译（Cmd/Ctrl + Enter）">编译</button>
+                        <button id="stopBtn" type="button" class="btn btn-danger hidden" onclick="cancelCompile()" title="中止正在进行的编译请求">停止</button>
+                    </div>
                 </div>
             </div>
             <div id="promptInsightBar" class="insight-bar hidden" role="status" aria-live="polite"></div>
@@ -216,7 +225,7 @@
                     <button id="forceDeepBtn" type="button" class="btn hidden" onclick="forceDeepCompile()" title="跳过短文本直通阈值，强制执行 LLM 语义编译">强制深度编译</button>
                     <button id="forceBtn" type="button" class="btn" onclick="runCompile(true)" title="跳过本地缓存强制重新编译">重编译</button>
                     <button id="historyToggleBtn" type="button" class="btn" onclick="toggleHistoryPanel()" aria-expanded="false">历史 (0)</button>
-                    <button id="copyBtn" type="button" class="btn btn-cyan" onclick="copyResult()" disabled>复制结果</button>
+                    <button id="copyBtn" type="button" class="btn btn-primary" onclick="copyResult()" disabled>复制结果</button>
                 </div>
             </div>
             <div id="compileProgressBar" class="compile-progress hidden" role="status" aria-live="polite">
@@ -270,25 +279,32 @@
                 <div id="circuitStatusPill" class="cb-pill cb-closed">熔断器 CLOSED</div>
                 <button id="resetCircuitBtn" type="button" class="btn btn-danger hidden" onclick="resetCircuitBreaker()">立即恢复编译</button>
             </div>
-            <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.65;">
-                固定编译为高密度巴别语，校验通过且文本更短时才替换。支持 <code style="color: var(--accent-ice)">/v1/chat/completions</code>、<code style="color: var(--accent-ice)">/v1/responses</code>、<code style="color: var(--lilac-soft)">/v1/messages</code>、<code style="color: var(--emerald-light)">/v1beta/models/*</code>（Gemini）压缩与透传，终端也可用 <code style="color: var(--gold-soft)">babel wrap -- claude / codex / gemini</code> 一键接入。<code style="color: var(--gold-soft)">X-Babel-Dry-Run: 1</code> 仅观察算省钱，<code style="color: var(--gold-soft)">X-Babel-Domains</code> 选领域，<code style="color: var(--gold-soft)">X-Babel-Bypass: 1</code> 单次直通。
-            </p>
+            <details class="proxy-help">
+                <summary>接入说明与请求头</summary>
+                <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.65; margin-top: 8px;">
+                    固定编译为高密度巴别语，校验通过且文本更短时才替换。支持 <code style="color: var(--accent-ice)">/v1/chat/completions</code>、<code style="color: var(--accent-ice)">/v1/responses</code>、<code style="color: var(--lilac-soft)">/v1/messages</code>、<code style="color: var(--emerald-light)">/v1beta/models/*</code>（Gemini）压缩与透传，终端也可用 <code style="color: var(--gold-soft)">babel wrap -- claude / codex / gemini</code> 一键接入。<code style="color: var(--gold-soft)">X-Babel-Dry-Run: 1</code> 仅观察算省钱，<code style="color: var(--gold-soft)">X-Babel-Domains</code> 选领域，<code style="color: var(--gold-soft)">X-Babel-Bypass: 1</code> 单次直通。
+                </p>
+            </details>
             <div id="proxyMetricsBar" class="endpoint-row hidden" style="margin-top: 8px;"></div>
         </div>
 
-        <div class="pane-actions">
-            <label class="checkbox-label">
-                <input id="redactCheck" type="checkbox" checked onchange="toggleLogRedaction(this.checked)"> 凭据自动脱敏
-            </label>
-            <label class="checkbox-label">
-                <input id="autoRefreshCheck" type="checkbox" checked> 自动刷新 (3s)
-            </label>
-            <button id="quickstartToggleBtn" type="button" class="btn" onclick="toggleQuickstartPanel()">60 秒接入指南</button>
-            <button id="proxyDryRunProbeBtn" type="button" class="btn" onclick="runProxyDryRunProbe()" title="向本机代理发送一条安全的 Dry-Run 探测请求验证链路">测试代理链路 (Dry-Run)</button>
-            <button id="exportSessionJsonBtn" type="button" class="btn" onclick="exportProxySession('json')" title="导出脱敏后的当前代理会话指标与日志为 JSON">导出 JSON</button>
-            <button id="exportSessionCsvBtn" type="button" class="btn" onclick="exportProxySession('csv')" title="导出脱敏后的当前代理会话日志为 CSV">导出 CSV</button>
-            <button type="button" class="btn btn-cyan" onclick="loadLogs()">立即刷新</button>
-            <button type="button" class="btn btn-danger" onclick="clearLogs()">清空记录</button>
+        <div class="pane-actions proxy-banner-actions">
+            <div class="toolbar-group">
+                <label class="checkbox-label">
+                    <input id="redactCheck" type="checkbox" checked onchange="toggleLogRedaction(this.checked)"> 凭据自动脱敏
+                </label>
+                <label class="checkbox-label">
+                    <input id="autoRefreshCheck" type="checkbox" checked> 自动刷新 (3s)
+                </label>
+            </div>
+            <div class="toolbar-group">
+                <button id="quickstartToggleBtn" type="button" class="btn btn-primary" onclick="toggleQuickstartPanel()">接入向导</button>
+                <button id="proxyDryRunProbeBtn" type="button" class="btn" onclick="runProxyDryRunProbe()" title="向本机代理发送一条安全的 Dry-Run 探测请求验证链路">测试代理链路 (Dry-Run)</button>
+                <button id="exportSessionJsonBtn" type="button" class="btn" onclick="exportProxySession('json')" title="导出脱敏后的当前代理会话指标与日志为 JSON">导出 JSON</button>
+                <button id="exportSessionCsvBtn" type="button" class="btn" onclick="exportProxySession('csv')" title="导出脱敏后的当前代理会话日志为 CSV">导出 CSV</button>
+                <button type="button" class="btn" onclick="loadLogs()">立即刷新</button>
+                <button type="button" class="btn btn-danger" onclick="clearLogs()">清空记录</button>
+            </div>
         </div>
     </div>
 
@@ -298,55 +314,58 @@
     </div>
 
     <div id="proxyPolicyBar" class="glass-card policy-bar" aria-label="代理运行时策略">
-        <div class="policy-controls">
-            <strong style="color: var(--accent-ice); font-size: 12px;">代理策略</strong>
-            <label class="checkbox-label" title="开启后只观察算 ROI，请求正文 100% 原样转发">
-                <input id="policyDryRunCheck" type="checkbox" onchange="updateProxyPolicyField({ dry_run: this.checked })"> Dry-Run 观察模式
-            </label>
-            <label class="checkbox-label" title="跳过带有 cache_control 标记的前缀，避免破坏上游 Prompt Cache">
-                <input id="policySkipCacheCheck" type="checkbox" onchange="updateProxyPolicyField({ skip_cache_control: this.checked })"> 保护 cache_control
-            </label>
-            <label class="checkbox-label" title="允许压缩 OpenAI developer 角色消息">
-                <input id="policyCompressDevCheck" type="checkbox" onchange="updateProxyPolicyField({ compress_developer: this.checked })"> 压缩 developer
-            </label>
-            <label class="checkbox-label" title="冷启动先原文直通并在后台异步预热缓存">
-                <input id="policyAsyncWarmupCheck" type="checkbox" checked onchange="updateProxyPolicyField({ async_warmup: this.checked })"> 异步预热
-            </label>
-            <label class="checkbox-label" title="冷启动与纯JSON先做<1ms本地无损压缩即时生效，同时后台预热深度编译">
-                <input id="policyLocalFastCheck" type="checkbox" checked onchange="updateProxyPolicyField({ local_fast_path: this.checked })"> 本地快路径(&lt;1ms)
-            </label>
-            <label class="checkbox-label" title="对历史轮次 tool / tool_result / functionResponse 进行 <1ms 确定性瘦身（保留最近 2 条及缓存前缀）">
-                <input id="policyCompressToolResultsCheck" type="checkbox" checked onchange="updateProxyPolicyField({ compress_tool_results: this.checked })"> 瘦身历史工具输出(&lt;1ms)
-            </label>
-            <label class="policy-inline-field" for="policyCompileBudgetSelect">
-                <span>编译预算</span>
-                <select id="policyCompileBudgetSelect" class="policy-mini-input" onchange="updateProxyPolicyField({ compile_budget: this.value })">
-                    <option value="off">off（无限等）</option>
-                    <option value="2s">2s</option>
-                    <option value="5s" selected>5s</option>
-                    <option value="10s">10s</option>
-                    <option value="30s">30s</option>
-                </select>
-            </label>
-            <label class="policy-inline-field" for="policyWarmupMinHitsInput">
-                <span>user 预热阈值</span>
-                <input id="policyWarmupMinHitsInput" type="number" min="0" max="10" step="1" value="2" class="policy-mini-input" style="width: 56px;" onchange="updateWarmupMinHitsPolicy(this)">
-            </label>
-            <label class="policy-inline-field" for="policyDefaultDomainsSelect" title="当代理请求未携带 X-Babel-Domains 请求头时自动套用的默认领域">
-                <span>默认领域</span>
-                <select id="policyDefaultDomainsSelect" class="policy-mini-input" onchange="updateDefaultDomainsPolicy(this.value)">
-                    <option value="off">off（不追加）</option>
-                    <option value="auto" selected>auto（按文本自动匹配）</option>
-                    <option value="coding-agent">coding-agent</option>
-                    <option value="api-contract,application-security">api-contract + security</option>
-                </select>
-            </label>
-            <label class="policy-inline-field" for="policyToolResultKeepInput" title="历史 tool / tool_result 瘦身时保留最近未压缩的轮次（0..20）">
-                <span>保留 tool_result 轮次</span>
-                <input id="policyToolResultKeepInput" type="number" min="0" max="20" step="1" value="2" class="policy-mini-input" style="width: 56px;" onchange="updateToolResultKeepPolicy(this)">
-            </label>
-        </div>
-        <span id="policySaveHint" style="color: var(--text-muted); font-size: 11.5px;"></span>
+        <details class="policy-details">
+            <summary>代理策略 <span class="domain-note">Dry-Run · 预热 · 预算 · 领域</span></summary>
+            <div class="policy-controls" style="margin-top: 10px;">
+                <strong style="color: var(--accent-ice); font-size: 12px;">代理策略</strong>
+                <label class="checkbox-label" title="开启后只观察算 ROI，请求正文 100% 原样转发">
+                    <input id="policyDryRunCheck" type="checkbox" onchange="updateProxyPolicyField({ dry_run: this.checked })"> Dry-Run 观察模式
+                </label>
+                <label class="checkbox-label" title="跳过带有 cache_control 标记的前缀，避免破坏上游 Prompt Cache">
+                    <input id="policySkipCacheCheck" type="checkbox" onchange="updateProxyPolicyField({ skip_cache_control: this.checked })"> 保护 cache_control
+                </label>
+                <label class="checkbox-label" title="允许压缩 OpenAI developer 角色消息">
+                    <input id="policyCompressDevCheck" type="checkbox" onchange="updateProxyPolicyField({ compress_developer: this.checked })"> 压缩 developer
+                </label>
+                <label class="checkbox-label" title="冷启动先原文直通并在后台异步预热缓存">
+                    <input id="policyAsyncWarmupCheck" type="checkbox" checked onchange="updateProxyPolicyField({ async_warmup: this.checked })"> 异步预热
+                </label>
+                <label class="checkbox-label" title="冷启动与纯JSON先做<1ms本地无损压缩即时生效，同时后台预热深度编译">
+                    <input id="policyLocalFastCheck" type="checkbox" checked onchange="updateProxyPolicyField({ local_fast_path: this.checked })"> 本地快路径(&lt;1ms)
+                </label>
+                <label class="checkbox-label" title="对历史轮次 tool / tool_result / functionResponse 进行 <1ms 确定性瘦身（保留最近 2 条及缓存前缀）">
+                    <input id="policyCompressToolResultsCheck" type="checkbox" checked onchange="updateProxyPolicyField({ compress_tool_results: this.checked })"> 瘦身历史工具输出(&lt;1ms)
+                </label>
+                <label class="policy-inline-field" for="policyCompileBudgetSelect">
+                    <span>编译预算</span>
+                    <select id="policyCompileBudgetSelect" class="policy-mini-input" onchange="updateProxyPolicyField({ compile_budget: this.value })">
+                        <option value="off">off（无限等）</option>
+                        <option value="2s">2s</option>
+                        <option value="5s" selected>5s</option>
+                        <option value="10s">10s</option>
+                        <option value="30s">30s</option>
+                    </select>
+                </label>
+                <label class="policy-inline-field" for="policyWarmupMinHitsInput">
+                    <span>user 预热阈值</span>
+                    <input id="policyWarmupMinHitsInput" type="number" min="0" max="10" step="1" value="2" class="policy-mini-input" style="width: 56px;" onchange="updateWarmupMinHitsPolicy(this)">
+                </label>
+                <label class="policy-inline-field" for="policyDefaultDomainsSelect" title="当代理请求未携带 X-Babel-Domains 请求头时自动套用的默认领域">
+                    <span>默认领域</span>
+                    <select id="policyDefaultDomainsSelect" class="policy-mini-input" onchange="updateDefaultDomainsPolicy(this.value)">
+                        <option value="off">off（不追加）</option>
+                        <option value="auto" selected>auto（按文本自动匹配）</option>
+                        <option value="coding-agent">coding-agent</option>
+                        <option value="api-contract,application-security">api-contract + security</option>
+                    </select>
+                </label>
+                <label class="policy-inline-field" for="policyToolResultKeepInput" title="历史 tool / tool_result 瘦身时保留最近未压缩的轮次（0..20）">
+                    <span>保留 tool_result 轮次</span>
+                    <input id="policyToolResultKeepInput" type="number" min="0" max="20" step="1" value="2" class="policy-mini-input" style="width: 56px;" onchange="updateToolResultKeepPolicy(this)">
+                </label>
+            </div>
+            <span id="policySaveHint" style="color: var(--text-muted); font-size: 11.5px;"></span>
+        </details>
     </div>
 
     <div id="proxyQuickstartPanel" class="glass-card quickstart-panel hidden"></div>
@@ -368,6 +387,67 @@
 
     <div id="logsError" class="audit-bar is-error hidden" role="status" aria-live="polite"></div>
     <div id="logsContainer" class="log-list"></div>
+</main>
+
+<!-- 视图 3：节省看板 -->
+<main id="viewInsights" class="workspace ui-fade hidden">
+    <section class="glass-card insights-header">
+        <div>
+            <h2 class="section-title">节省趋势</h2>
+            <p class="domain-note" style="margin-top: 4px;">直观查看编译台与透明代理节省的 Token 与压缩比</p>
+        </div>
+        <div class="toolbar-group">
+            <div class="segmented" role="group" aria-label="时间范围">
+                <button id="insightsRange-1h" type="button" class="segmented-btn" aria-pressed="false" onclick="loadSavingsInsights('1h')">近 1 小时</button>
+                <button id="insightsRange-24h" type="button" class="segmented-btn active" aria-pressed="true" onclick="loadSavingsInsights('24h')">近 24 小时</button>
+                <button id="insightsRange-7d" type="button" class="segmented-btn" aria-pressed="false" onclick="loadSavingsInsights('7d')">近 7 天</button>
+            </div>
+            <button type="button" class="btn" onclick="loadSavingsInsights()">刷新</button>
+        </div>
+    </section>
+
+    <div class="kpi-grid">
+        <div class="glass-card kpi-card">
+            <div class="kpi-label">节省 Token</div>
+            <div id="insightsSavedTotal" class="kpi-value">—</div>
+        </div>
+        <div class="glass-card kpi-card">
+            <div class="kpi-label">原始 Token</div>
+            <div id="insightsOrigTotal" class="kpi-value">—</div>
+        </div>
+        <div class="glass-card kpi-card">
+            <div class="kpi-label">综合压缩比</div>
+            <div id="insightsRatio" class="kpi-value">—</div>
+        </div>
+        <div class="glass-card kpi-card">
+            <div class="kpi-label">采用次数</div>
+            <div id="insightsEvents" class="kpi-value">—</div>
+        </div>
+        <div class="glass-card kpi-card">
+            <div class="kpi-label">Dry-Run 潜在可省</div>
+            <div id="insightsDryRun" class="kpi-value">—</div>
+        </div>
+    </div>
+
+    <section class="glass-card flow-card">
+        <div id="insightsFlowHeadline" class="flow-headline">—</div>
+        <div class="flow-bar"><div id="insightsFlowSent" class="flow-sent"></div><div id="insightsFlowSaved" class="flow-saved"></div></div>
+        <div class="flow-legend"><span id="insightsFlowSentLabel"></span><span id="insightsFlowSavedLabel"></span></div>
+        <div id="insightsFlowDryRun" class="domain-note"></div>
+    </section>
+
+    <section class="glass-card chart-card">
+        <div class="chart-card-head">
+            <div id="insightsLegend" class="chart-legend"></div>
+            <div class="segmented" role="group" aria-label="图表视图切换">
+                <button id="insightsMode-cumulative" type="button" class="segmented-btn active" aria-pressed="true" onclick="setInsightsChartMode('cumulative')">累计节省</button>
+                <button id="insightsMode-detail" type="button" class="segmented-btn" aria-pressed="false" onclick="setInsightsChartMode('detail')">每段明细</button>
+            </div>
+        </div>
+        <div id="insightsChart" class="chart-canvas"></div>
+        <div id="insightsEmpty" class="empty-state hidden"></div>
+        <p id="insightsNote" class="domain-note" style="margin-top: 10px;"></p>
+    </section>
 </main>
 
 <!-- 领域表达库：逐词条编辑公开语义、适用条件与保留边界 -->
@@ -674,6 +754,7 @@
 <script src="/ui/config.js"></script>
 <script src="/ui/compiler.js"></script>
 <script src="/ui/proxy.js"></script>
+<script src="/ui/insights.js"></script>
 <script src="/ui/bootstrap.js"></script>
 </body>
 </html>

@@ -119,6 +119,14 @@ Homebrew（macOS/Linux）与 Scoop（Windows）打包清单位于 [packaging/](p
 
 ## 透明代理
 
+### 三步接入（第一次用先看这里）
+
+1. **启动服务**：运行 `./babel`（默认监听 `127.0.0.1:8080–8099`，或 `./babel -serve 127.0.0.1:15678`）。
+2. **填两个地方**：在 Web 控制台「模型配置中心」填写**编译模型**（便宜快速的模型，用来压缩和校验）和**上游服务**（`OpenAI / Anthropic / Gemini 上游` 或 `upstream_url`，即你的客户端原本要访问的地址；保存后重启服务）。
+3. **接入客户端**：运行一键托管 `./babel wrap -- claude`（自动沿用上游），或在客户端把 Base URL 指向本机代理（如 `export ANTHROPIC_BASE_URL="http://127.0.0.1:15678"` / `export OPENAI_BASE_URL="http://127.0.0.1:15678/v1"`）。
+
+详细图文流程、多客户端示例与排查见 **[透明代理接入指南（60 秒上手）](docs/usage/proxy-quickstart.md)**。
+
 在模型配置中填写默认上游 `upstream_url`，或分别指定多协议专属上游 `upstream_openai` / `upstream_anthropic` / `upstream_gemini`，客户端连接本机对应入口：
 
 | 协议 | 入口 | 调用方携带的上游认证 | 行为 |
@@ -206,4 +214,4 @@ go run ./cmd/babel-eval proxy-replay --live --mock-upstream \
 
 ## 文档
 
-[领域表达库](docs/usage/domain-library.md) · [Token 计数](docs/usage/token-counting.md) · [设计说明](docs/design/semantic-compression.md) · [传输安全](docs/security/transparent-proxy-review.md) · [路线图](docs/plans/ROADMAP.md) · [MIT License](LICENSE)
+[透明代理接入](docs/usage/proxy-quickstart.md) · [领域表达库](docs/usage/domain-library.md) · [Token 计数](docs/usage/token-counting.md) · [设计说明](docs/design/semantic-compression.md) · [传输安全](docs/security/transparent-proxy-review.md) · [路线图](docs/plans/ROADMAP.md) · [MIT License](LICENSE)

@@ -15,7 +15,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 	resolveTargetURL: func(r *http.Request, p Profile) (string, error) {
 		upstreamBase := resolveUpstreamBase(r, "anthropic", p)
 		if upstreamBase == "" {
-			return "", fmt.Errorf("Anthropic 代理需要 upstream_anthropic / upstream_url 或 X-Upstream-BaseURL；无法从编译请求 URL 推导 Messages 地址")
+			return "", fmt.Errorf("%s", missingAnthropicUpstreamMessage(p.Name))
 		}
 		targetURL := mergeRequestQuery(buildAnthropicMessagesURL(upstreamBase), stripAuthRawQuery(r.URL.RawQuery))
 		if err := validateOutboundURL(targetURL); err != nil {

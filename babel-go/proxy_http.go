@@ -89,27 +89,27 @@ func (t *proxyLatencyTracker) Reset() {
 }
 
 type proxyRuntimeMetrics struct {
-	requestsTotal                   atomic.Uint64
-	adoptedTotal                    atomic.Uint64
-	adoptedOrigTokensTotal          atomic.Uint64
-	adoptedSavedTokensTotal         atomic.Uint64
-	fastPathHitTotal                atomic.Uint64
-	passthroughTotal                atomic.Uint64
-	bypassTotal                     atomic.Uint64
-	dryRunTotal                     atomic.Uint64
-	dryRunWouldAdoptTotal           atomic.Uint64
-	dryRunOrigTokensTotal           atomic.Uint64
-	dryRunPotentialSavedTokensTotal atomic.Uint64
-	validationRejectedTotal         atomic.Uint64
-	oversizeTotal                   atomic.Uint64
-	budgetTimeoutTotal              atomic.Uint64
-	upstreamErrorTotal              atomic.Uint64
-	redactAsyncTotal                atomic.Uint64
-	redactSyncFallbackTotal         atomic.Uint64
-	redactMatchedTotal              atomic.Uint64
-	compileSamplesTotal             atomic.Uint64
-	compileUnder2sTotal             atomic.Uint64
-	compileOver2sTotal              atomic.Uint64
+	requestsTotal                    atomic.Uint64
+	adoptedTotal                     atomic.Uint64
+	adoptedOrigTokensTotal           atomic.Uint64
+	adoptedSavedTokensTotal          atomic.Uint64
+	fastPathHitTotal                 atomic.Uint64
+	passthroughTotal                 atomic.Uint64
+	bypassTotal                      atomic.Uint64
+	dryRunTotal                      atomic.Uint64
+	dryRunWouldAdoptTotal            atomic.Uint64
+	dryRunOrigTokensTotal            atomic.Uint64
+	dryRunPotentialSavedTokensTotal  atomic.Uint64
+	validationRejectedTotal          atomic.Uint64
+	oversizeTotal                    atomic.Uint64
+	budgetTimeoutTotal               atomic.Uint64
+	upstreamErrorTotal               atomic.Uint64
+	redactAsyncTotal                 atomic.Uint64
+	redactSyncFallbackTotal          atomic.Uint64
+	redactMatchedTotal               atomic.Uint64
+	compileSamplesTotal              atomic.Uint64
+	compileUnder2sTotal              atomic.Uint64
+	compileOver2sTotal               atomic.Uint64
 	localFastTotal                   atomic.Uint64
 	cacheHitTotal                    atomic.Uint64
 	cacheMissTotal                   atomic.Uint64
@@ -354,13 +354,13 @@ func proxyROISummaryForProfile(p Profile) map[string]any {
 		"roi_multiple":                   roiMultiple,
 		"cost_break_even_reached":        costBreakEven,
 		"token_encoding":                 normalizeTokenEncoding(p.TokenEncoding),
-		"measurement_kind":               func() string {
+		"measurement_kind": func() string {
 			if normalizeTokenEncoding(p.TokenEncoding) == "estimate" {
 				return "estimated"
 			}
 			return "exact"
 		}(),
-		"pricing_disclaimer":             "估算费用基于方案单价配置，不代表实际账单",
+		"pricing_disclaimer": "估算费用基于方案单价配置，不代表实际账单",
 	}
 }
 
@@ -1096,6 +1096,18 @@ func streamPassthroughBodyWithStatus(w http.ResponseWriter, r *http.Request, pro
 // v1PassthroughProxyHandler transparently forwards non-compressed /v1/* endpoints
 // (e.g. GET /v1/models, POST /v1/responses, POST /v1/messages/count_tokens,
 // POST /v1/embeddings) so standard LLM SDKs and IDEs work out of the box.
+const proxyQuickstartDocHint = "接入指南: docs/usage/proxy-quickstart.md"
+
+func missingOpenAIUpstreamMessage(profName string) string {
+	name := firstNonEmpty(strings.TrimSpace(profName), "default")
+	return fmt.Sprintf("Babel 透明代理未配置 OpenAI 上游（upstream_openai / upstream_url），不知道把请求转发到哪里。修复：在 Web「模型配置中心」填写「OpenAI 上游」（官方为 https://api.openai.com/v1），或运行 babel -profile %s -upstream-openai https://api.openai.com/v1 -save-config 后重启；也可在请求头携带 X-Upstream-BaseURL。%s", name, proxyQuickstartDocHint)
+}
+
+func missingAnthropicUpstreamMessage(profName string) string {
+	name := firstNonEmpty(strings.TrimSpace(profName), "default")
+	return fmt.Sprintf("Babel 透明代理未配置 Anthropic 上游（upstream_anthropic / upstream_url），不知道把请求转发到哪里。修复：在 Web「模型配置中心」填写「Anthropic 上游」（官方为 https://api.anthropic.com），或运行 babel -profile %s -upstream-anthropic https://api.anthropic.com -save-config 后重启；也可用 babel wrap -- claude 自动配置。也可在请求头携带 X-Upstream-BaseURL。%s", name, proxyQuickstartDocHint)
+}
+
 func v1PassthroughProxyHandler(w http.ResponseWriter, r *http.Request) {
 	proxyMetrics.requestsTotal.Add(1)
 	protocol := "openai"
@@ -1126,7 +1138,11 @@ func v1PassthroughProxyHandler(w http.ResponseWriter, r *http.Request) {
 		upstreamBase = inferOpenAIBaseFromCompilerURL(p.BaseURL)
 	}
 	if upstreamBase == "" {
-		writeProxyError(w, protocol, http.StatusBadRequest, "invalid_request_error", "该代理路径需要配置 upstream_url（或对应协议专属 upstream）或携带 X-Upstream-BaseURL")
+		msg := missingOpenAIUpstreamMessage(p.Name)
+		if protocol == "anthropic" {
+			msg = missingAnthropicUpstreamMessage(p.Name)
+		}
+		writeProxyError(w, protocol, http.StatusBadRequest, "invalid_request_error", msg)
 		return
 	}
 

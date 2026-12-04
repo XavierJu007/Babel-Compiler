@@ -132,14 +132,14 @@ func TestCompileStreamEmitsStagesAndRejectsTruncatedStream(t *testing.T) {
 	}
 }
 
-// 长文分块：只在受保护片段之外切分，所有块并行生成后统一做一次全局校验。
+// 长文分块：只在受保护片段之外切分，每块生成后立即对照对应原文块校验。
 func TestParallelChunkCompilePreservesCodeBlocksAndRunsGlobalValidation(t *testing.T) {
 	isolateCompilerState(t)
 
 	var genCalls, auditCalls atomic.Int32
 	var mu sync.Mutex
 	var chunkInputs []string
-	var auditOriginal string
+	auditOriginals := make(map[string]int)
 	compiler := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body compilerRequestBody
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -148,7 +148,7 @@ func TestParallelChunkCompilePreservesCodeBlocksAndRunsGlobalValidation(t *testi
 			var payload struct{ Original, Candidate string }
 			_ = json.Unmarshal([]byte(body.Messages[1].Content), &payload)
 			mu.Lock()
-			auditOriginal = payload.Original
+			auditOriginals[payload.Original]++
 			mu.Unlock()
 			writeModelContent(w, `{"pass":true,"missing":[]}`)
 			return
@@ -161,7 +161,7 @@ func TestParallelChunkCompilePreservesCodeBlocksAndRunsGlobalValidation(t *testi
 		mu.Unlock()
 		candidate := "├─关系A⇒结果A\n└─关系B⇒结果B"
 		if strings.Contains(payload.Original, "```text") {
-			// 分块必须整段保留围栏内容，否则全局字面量校验会拦下候选。
+			// 分块必须整段保留围栏内容，否则本地/模型字面量校验会拦下候选。
 			candidate = "```text\n" + strings.Repeat("keep this code line intact\n", 6) + "```\n├─代码⇒原样保留\n└─其余⇒压缩"
 		}
 		writeModelContent(w, candidate)
@@ -195,18 +195,17 @@ func TestParallelChunkCompilePreservesCodeBlocksAndRunsGlobalValidation(t *testi
 	if genCalls.Load() < 2 {
 		t.Fatalf("expected multiple chunk generations, got %d", genCalls.Load())
 	}
-	if auditCalls.Load() != 1 {
-		t.Fatalf("global validation ran %d times; want exactly 1", auditCalls.Load())
-	}
-	if auditOriginal != source {
-		t.Fatalf("validation did not run against the full source (got %d runes, want %d)",
-			len([]rune(auditOriginal)), len([]rune(source)))
+	if auditCalls.Load() != genCalls.Load() {
+		t.Fatalf("chunked validation ran %d times; want %d (once per chunk)", auditCalls.Load(), genCalls.Load())
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	for idx, chunk := range chunkInputs {
 		if strings.Count(chunk, "```")%2 != 0 {
 			t.Fatalf("chunk %d split a fenced block: %q", idx, chunk)
+		}
+		if auditOriginals[chunk] != 1 {
+			t.Fatalf("chunk %d audited %d times; want 1", idx, auditOriginals[chunk])
 		}
 	}
 }

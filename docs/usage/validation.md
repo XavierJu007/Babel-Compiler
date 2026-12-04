@@ -102,6 +102,8 @@ curl http://127.0.0.1:8080/api/compile \
 
 `strict_gate:true` 时，校验通过返回 HTTP 200 和候选；校验拒绝返回 HTTP 422，校验服务或响应格式异常返回 HTTP 502。错误响应保留 `detail` 和 `validation`；若已生成候选，还包含 `compiled`、`dialect`、`cache_hit` 和 `stats`，供检查文本、计量与失败原因。**错误响应包含候选不代表候选通过或已被采用。** 若仅设置 `verify:true`、不设置严格门禁，则接口仍可返回 HTTP 200 和候选，调用方必须检查 `validation.status`。
 
+在Web、CLI、`/api/compile`、`/api/compile/stream` 与透明代理（含透明代理分块路径）启用分块编译并开启校验（`verify` 或 `strict_gate`）时，系统采取流水线按块校验与按块回退：每块生成完成后立即对照该块原文执行校验，未通过、异常或（`auto` 策略或跳过未缩短审计下）未缩短的块保留原文，其余通过的块采用压缩结果，整体返回 `passed` 并在 `reason` 中列出回退块原因；若所有块均未通过，则沿用既有严格门禁错误语义（如返回 422/`502`）；若全部生成候选但整篇结构检查未达标，则退回整篇重组与整篇校验。代理路径按块复用校验缓存；同一候选被拒绝后在负缓存 TTL（默认 10 分钟）内不重复校验，直接保留原文。
+
 ### 只校验已有候选
 
 `POST /api/validate` 不生成或修改候选，适合检查手写压缩文本和运行评测。它始终执行所选校验，不需要 `verify` 或 `strict_gate`。
@@ -133,6 +135,8 @@ curl http://127.0.0.1:8080/api/validate \
 盲读结果还包含 `stages`：`local_checks`、`reader`、`comparator`。前两步正常完成时为 `completed`；只有对照通过才得到整体 `passed`。未执行的后续阶段为 `not_run`。阅读器阶段的 `reading` 可用于查看模型实际读出了什么；`model` 是配置中的模型名称。
 
 ## 4. 代理使用
+
+第一次接入请先看 [透明代理接入指南](proxy-quickstart.md)。
 
 OpenAI `/v1/chat/completions`、OpenAI `/v1/responses` 与 Anthropic `/v1/messages` 代理均支持以下请求头（其余 `/v1/*` 路径如 `/v1/models`、`/v1/messages/count_tokens`、`/v1/embeddings` 自动零解析流式透传）：
 

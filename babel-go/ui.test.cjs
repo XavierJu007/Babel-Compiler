@@ -5,7 +5,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const html = fs.readFileSync(path.join(__dirname, 'ui', 'index.html'), 'utf8');
-const uiModuleNames = ['canvas.js', 'domains.js', 'config.js', 'compiler.js', 'proxy.js', 'bootstrap.js'];
+const uiModuleNames = ['canvas.js', 'domains.js', 'config.js', 'compiler.js', 'proxy.js', 'insights.js', 'bootstrap.js'];
 const uiModuleSources = uiModuleNames.map(name => fs.readFileSync(path.join(__dirname, 'ui', name), 'utf8'));
 const script = uiModuleSources.join('\n');
 // Parse the whole shipped script modules, then run application functions without
@@ -61,6 +61,7 @@ function setup(responses = []) {
     const context = vm.createContext({
         document: {
             getElementById: get, createElement: tagName => new Element(tagName),
+            createTextNode: txt => ({ textContent: String(txt) }),
             querySelectorAll: () => [], querySelector: () => null
         },
         Option: function(text, value, defaultSelected, selected) {
@@ -1297,16 +1298,20 @@ function findElements(root, predicate) {
     return hits;
 }
 
-test('empty proxy logs render 5 quickstart recipes including babel wrap & Gemini without placeholder text', async () => {
+test('empty proxy logs render the in-app connection guide for every client without doc references', async () => {
     const { context, get } = setup([{ data: { logs: [], proxy_speed: { dry_run: false, compile_budget: '5s', async_warmup: true, warmup_user_min_hits: 2 } } }]);
     await context.loadLogs();
     const text = get('logsContainer').textContent;
     assert.doesNotMatch(text, /Product/);
+    assert.doesNotMatch(text, /docs\/usage/);
     assert.match(text, /Claude Code/);
     assert.match(text, /Codex CLI/);
     assert.match(text, /Ollama/);
     assert.match(text, /Cursor \/ Cline \/ Cherry Studio/);
     assert.match(text, /babel wrap -- claude/);
+    assert.match(text, /babel wrap -serve 127\.0\.0\.1:8080 -- claude/);
+    assert.match(text, /\$env:ANTHROPIC_BASE_URL/);
+    assert.match(text, /unset ANTHROPIC_BASE_URL/);
     assert.match(text, /GOOGLE_GEMINI_BASE_URL/);
     assert.match(text, /127\.0\.0\.1:8080\/v1/);
 
@@ -2324,6 +2329,124 @@ test('R2 UI: upstream_error badge, separate upstream cache USD chip, strict free
     assert.equal(context.neutralizeCSVFormula('\u3000＋CMD()'), "'\u3000＋CMD()");
     assert.equal(context.neutralizeCSVFormula('-42.5'), '-42.5');
     assert.ok(exported.content.includes('upstream_error'));
+});
+
+test('connection guide shows live upstream and first-request status without rebuilding on poll', async () => {
+    const { context, get } = setup([
+        {
+            data: {
+                logs: [],
+                setup: {
+                    upstream_openai: '',
+                    upstream_anthropic: '',
+                    upstream_gemini: '',
+                    upstream_url: '',
+                    compiler_url: 'https://api.deepseek.com/chat/completions'
+                }
+            }
+        },
+        {
+            data: {
+                logs: [],
+                setup: {
+                    upstream_openai: '',
+                    upstream_anthropic: 'https://api.anthropic.com',
+                    upstream_gemini: '',
+                    upstream_url: '',
+                    compiler_url: 'https://api.deepseek.com/chat/completions'
+                },
+                breakdown: {
+                    by_protocol: {
+                        anthropic: { requests: 2, saved_tokens: 0 }
+                    }
+                }
+            }
+        }
+    ]);
+
+    await context.loadLogs();
+    const text1 = get('logsContainer').textContent;
+    assert.match(text1, /未配置 Anthropic 上游/);
+    assert.match(text1, /转发到编译模型地址 https:\/\/api\.deepseek\.com/);
+    const first = get('logsContainer').children[0];
+    assert.ok(first);
+
+    await context.loadLogs();
+    assert.equal(get('logsContainer').children[0], first);
+    const text2 = get('logsContainer').textContent;
+    assert.match(text2, /Anthropic 上游已配置：https:\/\/api\.anthropic\.com/);
+    assert.match(text2, /已收到 2 条 Anthropic 请求/);
+
+    context.selectProxyGuideClient('codex');
+    context.selectProxyGuideOS('powershell');
+});
+
+test('openProxyUpstreamSetup prefills only empty upstream fields', async () => {
+    const { context, get } = setup([]);
+    get('cfgUpstreamAnthropic').value = '';
+    get('cfgUpstreamGemini').value = 'https://relay.example';
+
+    context.openProxyUpstreamSetup('anthropic');
+    assert.equal(get('cfgUpstreamAnthropic').value, 'https://api.anthropic.com');
+
+    context.openProxyUpstreamSetup('gemini');
+    assert.equal(get('cfgUpstreamGemini').value, 'https://relay.example');
+});
+
+test('savings insights show token flow headline, cumulative chart, detail mode and readable tooltips', async () => {
+    const elements = new Map();
+    const get = id => {
+        if (!elements.has(id)) elements.set(id, new Element());
+        return elements.get(id);
+    };
+    const ctx = vm.createContext({
+        document: {
+            getElementById: get,
+            createElement: tag => new Element(tag),
+            createElementNS: (_ns, tag) => new Element(tag),
+            createTextNode: txt => ({ textContent: String(txt) })
+        },
+        console: { error: () => {} }
+    });
+    vm.runInContext(uiModuleSources[uiModuleNames.indexOf('insights.js')], ctx);
+
+    const data = {
+        range: '1h',
+        step_seconds: 60,
+        totals: {
+            orig_tokens: 1086,
+            saved_tokens: 462,
+            ratio_pct: 42.54,
+            events: 3,
+            dry_run_orig: 1360,
+            dry_run_saved: 301
+        },
+        points: [
+            { t: 1796385000, proxy_orig: 0, proxy_saved: 0, compile_orig: 0, compile_saved: 0, dry_run_orig: 0, dry_run_saved: 0, events: 0 },
+            { t: 1796385060, proxy_orig: 0, proxy_saved: 0, compile_orig: 1086, compile_saved: 462, dry_run_orig: 1360, dry_run_saved: 301, events: 4 }
+        ]
+    };
+
+    ctx.renderSavingsKpis(data);
+    ctx.renderSavingsChart(data);
+
+    const headline = get('insightsFlowHeadline').textContent;
+    assert.match(headline, /1,086/);
+    assert.match(headline, /624/);
+    assert.match(headline, /462/);
+    assert.match(headline, /42\.5%/);
+    assert.match(get('insightsChart').textContent, /累计 462/);
+    assert.match(get('insightsFlowDryRun').textContent, /301/);
+
+    ctx.setInsightsChartMode('detail');
+    assert.equal(get('insightsMode-detail').classList.contains('active'), true);
+
+    const tipText = ctx.describeInsightsPoint(data.points[1], 462, '1h', 60).join('\n');
+    assert.match(tipText, /压缩 42\.5%/);
+    assert.match(tipText, /Dry-Run 潜在可省 301/);
+
+    const zeroTipText = ctx.describeInsightsPoint(data.points[0], 0, '1h', 60).join('\n');
+    assert.match(zeroTipText, /该时段无节省记录/);
 });
 
 

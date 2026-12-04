@@ -13,12 +13,12 @@ import (
 )
 
 const (
-	parallelChunkThreshold     = 2000
-	chunkTargetRunes           = 1000
-	chunkMinRunes              = 600
-	autoSectionChunkThreshold = 900
-	autoSectionTargetRunes    = 440
-	autoSectionMinRunes       = 240
+	parallelChunkThreshold             = 2000
+	chunkTargetRunes                   = 1000
+	chunkMinRunes                      = 600
+	autoSectionChunkThreshold          = 900
+	autoSectionTargetRunes             = 440
+	autoSectionMinRunes                = 240
 	parallelChunkThresholdEN           = 5000
 	chunkTargetRunesEN                 = 2500
 	chunkMinRunesEN                    = 1400
@@ -29,7 +29,7 @@ const (
 	autoHeadingSectionTargetRunesEN    = 500
 	autoHeadingSectionMinRunesEN       = 280
 	parallelChunkWorkers               = 6
-	defaultChunkMaxConcurrency = 16
+	defaultChunkMaxConcurrency         = 16
 )
 
 func chunkParamsForText(text string) (int, int, int, int, int, int) {
@@ -283,6 +283,9 @@ func splitCompileChunksWithMin(text string, target, minTail int) []string {
 type chunkStreamHooks struct {
 	onProgress     func(done, total int)
 	onOrderedChunk func(chunk string)
+	onFirstDelta   func(delta string)
+	onFirstReset   func()
+	onAllGenerated func()
 }
 
 // generateBabelCandidateParallel 对超长文档做 Map-Reduce：
@@ -327,6 +330,81 @@ func runParallelChunkGenerationWithHooks(ctx context.Context, p Profile, dialect
 	return runParallelChunkGenerationWithOptions(ctx, p, dialect, original, chunks, continuationHint, false, hooks)
 }
 
+func generateChunk(ctx context.Context, p Profile, dialect Dialect, chunks []string, idx int, englishOnly, continuationHint, noCache bool, live *streamHooks) (result string, cacheHit bool, err error) {
+	chunkRole := "continuation"
+	if idx == 0 {
+		chunkRole = "first"
+	}
+	chunkHint := ""
+	if continuationHint {
+		if idx == 0 {
+			if englishOnly {
+				chunkHint = "Part of a multi-section doc (opening section): compress only this section in terse English; use short reorganized headings (do not copy full source chapter titles)."
+			} else {
+				chunkHint = "长文档首段:仅压缩本段;每类主题仅用1个2~3字新语义标签建├分支(严禁照抄原文完整章节名),禁止把每个编号条都单独写成├行,按主题合并为1~2个├/└块并用;同行串联。"
+			}
+		} else {
+			if englishOnly {
+				chunkHint = "Multi-section doc continuation: compress only this section in terse English (ZERO Chinese); do not repeat the global document header or copy full source chapter titles."
+			} else {
+				chunkHint = "长文档续写段:仅压缩本段并用├或└承接,每类主题仅用1个2~3字新语义标签(严禁照抄原文完整章节名或作首行标题如勿写执行流程:/职责边界:),禁止把每个编号条都单独写成├行,按主题合并为1~2个├/└块并用;同行串联,禁重复总标题。"
+			}
+		}
+	}
+	chunkKey := ""
+	if !noCache {
+		chunkKey = makeChunkCacheKey(dialect, p, chunks[idx], chunkRole, englishOnly, chunkHint)
+		cacheMutex.RLock()
+		cachedEntry, ok := diskCache[chunkKey]
+		cacheMutex.RUnlock()
+		if ok && strings.TrimSpace(cachedEntry.Compiled) != "" {
+			nowUnix := time.Now().Unix()
+			if nowUnix-cachedEntry.LastAccess >= 30 {
+				cacheMutex.Lock()
+				if current, exists := diskCache[chunkKey]; exists && current.Compiled != "" && nowUnix-current.LastAccess >= 30 {
+					current.LastAccess = nowUnix
+					diskCache[chunkKey] = current
+				}
+				cacheMutex.Unlock()
+			}
+			proxyMetrics.chunkCacheHitTotal.Add(1)
+			return cachedEntry.Compiled, true, nil
+		}
+	}
+	// 使用独立的分块信号量，避免与外层 proxyCompileSem 形成嵌套死锁。
+	release, acquired, canceled := chunkCompileSem.Acquire(ctx, proxyCompileQueueTimeout)
+	if canceled {
+		return "", false, ctx.Err()
+	}
+	if !acquired {
+		return "", false, fmt.Errorf("编译并发队列繁忙，分块编译已中止")
+	}
+	if live != nil {
+		result, err = generateBabelCandidateStreamWithHint(ctx, p, dialect, chunks[idx], chunkHint, *live)
+	} else {
+		result, err = generateBabelCandidateWithHint(ctx, p, dialect, chunks[idx], chunkHint)
+	}
+	release()
+	if err != nil {
+		return result, false, err
+	}
+	if !noCache && strings.TrimSpace(result) != "" {
+		now := time.Now()
+		cacheMutex.Lock()
+		diskCache[chunkKey] = CacheEntry{
+			Compiled:   result,
+			Model:      p.Model,
+			Mode:       dialect.Name,
+			CreatedAt:  now.Format(time.RFC3339),
+			LastAccess: now.Unix(),
+		}
+		evictCacheIfNeededLocked()
+		cacheMutex.Unlock()
+		scheduleDiskCacheSave()
+	}
+	return result, false, nil
+}
+
 func runParallelChunkGenerationWithOptions(ctx context.Context, p Profile, dialect Dialect, original string, chunks []string, continuationHint, noCache bool, hooks chunkStreamHooks) (string, error) {
 	if len(chunks) < 2 {
 		out, err := generateBabelCandidate(ctx, p, dialect, original)
@@ -341,6 +419,7 @@ func runParallelChunkGenerationWithOptions(ctx context.Context, p Profile, diale
 	var emitMu sync.Mutex
 	doneCount := 0
 	nextEmit := 0
+	firstStreamed := false
 
 	// 任意一块失败立即取消其余块，避免继续烧上游配额。
 	chunkCtx, cancel := context.WithCancel(ctx)
@@ -366,93 +445,36 @@ func runParallelChunkGenerationWithOptions(ctx context.Context, p Profile, diale
 					errs[idx] = err
 					return
 				}
-				chunkRole := "continuation"
-				if idx == 0 {
-					chunkRole = "first"
+				var live *streamHooks
+				if idx == 0 && hooks.onFirstDelta != nil {
+					live = &streamHooks{onDelta: hooks.onFirstDelta, onReset: hooks.onFirstReset}
 				}
-				chunkHint := ""
-				if continuationHint {
-					if idx == 0 {
-						if englishOnly {
-							chunkHint = "Part of a multi-section doc (opening section): compress only this section in terse English; use short reorganized headings (do not copy full source chapter titles)."
-						} else {
-							chunkHint = "长文档首段:仅压缩本段;每类主题仅用1个2~3字新语义标签建├分支(严禁照抄原文完整章节名),禁止把每个编号条都单独写成├行,按主题合并为1~2个├/└块并用;同行串联,目标降Token>=35%。"
-						}
-					} else {
-						if englishOnly {
-							chunkHint = "Multi-section doc continuation: compress only this section in terse English (ZERO Chinese); do not repeat the global document header or copy full source chapter titles."
-						} else {
-							chunkHint = "长文档续写段:仅压缩本段并用├或└承接,每类主题仅用1个2~3字新语义标签(严禁照抄原文完整章节名或作首行标题如勿写执行流程:/职责边界:),禁止把每个编号条都单独写成├行,按主题合并为1~2个├/└块并用;同行串联,禁重复总标题,目标降Token>=35%。"
-						}
+				res, cacheHit, err := generateChunk(chunkCtx, p, dialect, chunks, idx, englishOnly, continuationHint, noCache, live)
+				if err != nil {
+					if err == context.Canceled && chunkCtx.Err() == nil && ctx.Err() != nil {
+						err = ctx.Err()
 					}
+					errs[idx] = err
+					cancel()
+					return
 				}
-				chunkKey := ""
-				cacheHit := false
-				if !noCache {
-					chunkKey = makeChunkCacheKey(dialect, p, chunks[idx], chunkRole, englishOnly, chunkHint)
-					cacheMutex.RLock()
-					cachedEntry, ok := diskCache[chunkKey]
-					cacheMutex.RUnlock()
-					if ok && strings.TrimSpace(cachedEntry.Compiled) != "" {
-						results[idx] = cachedEntry.Compiled
-						cacheHit = true
-						nowUnix := time.Now().Unix()
-						if nowUnix-cachedEntry.LastAccess >= 30 {
-							cacheMutex.Lock()
-							if current, exists := diskCache[chunkKey]; exists && current.Compiled != "" && nowUnix-current.LastAccess >= 30 {
-								current.LastAccess = nowUnix
-								diskCache[chunkKey] = current
-							}
-							cacheMutex.Unlock()
-						}
-						proxyMetrics.chunkCacheHitTotal.Add(1)
-					}
-				}
-				if !cacheHit {
-					// 使用独立的分块信号量，避免与外层 proxyCompileSem 形成嵌套死锁。
-					release, acquired, canceled := chunkCompileSem.Acquire(chunkCtx, proxyCompileQueueTimeout)
-					if canceled {
-						errs[idx] = chunkCtx.Err()
-						if errs[idx] == nil {
-							errs[idx] = ctx.Err()
-						}
-						return
-					}
-					if !acquired {
-						errs[idx] = fmt.Errorf("编译并发队列繁忙，分块编译已中止")
-						cancel()
-						return
-					}
-					results[idx], errs[idx] = generateBabelCandidateWithHint(chunkCtx, p, dialect, chunks[idx], chunkHint)
-					release()
-					if errs[idx] != nil {
-						cancel()
-						return
-					}
-					if !noCache && strings.TrimSpace(results[idx]) != "" {
-						now := time.Now()
-						cacheMutex.Lock()
-						diskCache[chunkKey] = CacheEntry{
-							Compiled:   results[idx],
-							Model:      p.Model,
-							Mode:       dialect.Name,
-							CreatedAt:  now.Format(time.RFC3339),
-							LastAccess: now.Unix(),
-						}
-						evictCacheIfNeededLocked()
-						cacheMutex.Unlock()
-						scheduleDiskCacheSave()
-					}
-				}
+				results[idx] = res
 				if hooks.onProgress != nil || hooks.onOrderedChunk != nil {
 					emitMu.Lock()
 					doneCount++
+					if idx == 0 {
+						firstStreamed = !cacheHit
+					}
 					if hooks.onProgress != nil {
 						hooks.onProgress(doneCount, len(chunks))
 					}
 					if hooks.onOrderedChunk != nil {
 						ready[idx] = true
 						for nextEmit < len(chunks) && ready[nextEmit] {
+							if nextEmit == 0 && firstStreamed {
+								nextEmit++
+								continue
+							}
 							seg := results[nextEmit]
 							if nextEmit > 0 {
 								seg = "\n" + seg

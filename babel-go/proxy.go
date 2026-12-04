@@ -433,6 +433,9 @@ func translateMessageBlockWithOptions(ctx context.Context, protocol, role, text 
 		entry.Decision = "adopted"
 		entry.Reason = "本次审计通过，且" + countLabel + "更少"
 	}
+	if res.Reason != "" {
+		entry.Reason += "；" + res.Reason
+	}
 	appendProxyLog(entry)
 	return res.Compiled, logID, origTok, compTok
 }
@@ -1181,12 +1184,14 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			proxyMetrics.dryRunWouldAdoptTotal.Add(1)
 			proxyMetrics.dryRunOrigTokensTotal.Add(uint64(origTokens))
 			proxyMetrics.dryRunPotentialSavedTokensTotal.Add(uint64(savedTokens))
+			recordSavingsEvent("dry_run", origTokens, savedTokens, time.Now())
 		}
 	case mutated && upstreamOK:
 		proxyMetrics.adoptedTotal.Add(1)
 		if savedTokens > 0 {
 			proxyMetrics.adoptedOrigTokensTotal.Add(uint64(origTokens))
 			proxyMetrics.adoptedSavedTokensTotal.Add(uint64(savedTokens))
+			recordSavingsEvent("proxy", origTokens, savedTokens, time.Now())
 		}
 		if pendingToolCompacted > 0 {
 			proxyMetrics.toolResultCompactedTotal.Add(uint64(pendingToolCompacted))

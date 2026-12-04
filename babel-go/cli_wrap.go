@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -306,16 +307,16 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	_, _ = reloadDomains()
 
 	var (
-		upstreamURLOverride       *string
-		upstreamOpenAIOverride    *string
-		upstreamAnthropicOverride *string
-		upstreamGeminiOverride    *string
-		disableThinkingOverride   *bool
-		reasoningEffortOverride   *string
-		dryRunOverride            *bool
-		compileBudgetOverride     *string
-		asyncWarmupOverride       *bool
-		localFastOverride         *bool
+		upstreamURLOverride         *string
+		upstreamOpenAIOverride      *string
+		upstreamAnthropicOverride   *string
+		upstreamGeminiOverride      *string
+		disableThinkingOverride     *bool
+		reasoningEffortOverride     *string
+		dryRunOverride              *bool
+		compileBudgetOverride       *string
+		asyncWarmupOverride         *bool
+		localFastOverride           *bool
 		skipCacheControlOverride    *bool
 		compressDeveloperOverride   *bool
 		compressToolResultsOverride *bool
@@ -364,6 +365,19 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 	})
 
+	cfg := loadConfig()
+	activeProf := getActiveProfile(cfg, strings.TrimSpace(*profileName))
+	explicitUpstreams := map[string]bool{
+		"url":       upstreamURLOverride != nil,
+		"openai":    upstreamOpenAIOverride != nil,
+		"anthropic": upstreamAnthropicOverride != nil,
+		"gemini":    upstreamGeminiOverride != nil,
+	}
+	var derivedUpstreams map[string]string
+	if !explicitUpstreams["url"] {
+		derivedUpstreams = deriveWrapUpstreams(activeProf, explicitUpstreams, os.Getenv, isRunningBabelProxyURL)
+	}
+
 	var (
 		proxyAddr   string
 		reusedToken string
@@ -388,27 +402,39 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 	}
 	if proxyAddr == "" {
+		if v, ok := derivedUpstreams["openai"]; ok && upstreamOpenAIOverride == nil {
+			vCopy := v
+			upstreamOpenAIOverride = &vCopy
+		}
+		if v, ok := derivedUpstreams["anthropic"]; ok && upstreamAnthropicOverride == nil {
+			vCopy := v
+			upstreamAnthropicOverride = &vCopy
+		}
+		if v, ok := derivedUpstreams["gemini"]; ok && upstreamGeminiOverride == nil {
+			vCopy := v
+			upstreamGeminiOverride = &vCopy
+		}
 		listenPref := strings.TrimSpace(*serveAddr)
 		if listenPref == "" {
 			listenPref = "127.0.0.1:0"
 		}
 		var err error
 		proxyAddr, shutdown, _, err = startEmbeddedProxyServer(serverStartOpts{
-			PreferredAddr:     listenPref,
-			AutoOpen:          false,
-			Quiet:             true,
-			DefaultProfile:    strings.TrimSpace(*profileName),
-			UpstreamURL:       upstreamURLOverride,
-			UpstreamOpenAI:    upstreamOpenAIOverride,
-			UpstreamAnthropic: upstreamAnthropicOverride,
-			UpstreamGemini:    upstreamGeminiOverride,
-			DisableThinking:   disableThinkingOverride,
-			ReasoningEffort:   reasoningEffortOverride,
-			DryRun:            dryRunOverride,
-			CompileBudget:     compileBudgetOverride,
-			AsyncWarmup:       asyncWarmupOverride,
-			LocalFastPath:     localFastOverride,
-			SkipCacheControl:    skipCacheControlOverride,
+			PreferredAddr:        listenPref,
+			AutoOpen:             false,
+			Quiet:                true,
+			DefaultProfile:       strings.TrimSpace(*profileName),
+			UpstreamURL:          upstreamURLOverride,
+			UpstreamOpenAI:       upstreamOpenAIOverride,
+			UpstreamAnthropic:    upstreamAnthropicOverride,
+			UpstreamGemini:       upstreamGeminiOverride,
+			DisableThinking:      disableThinkingOverride,
+			ReasoningEffort:      reasoningEffortOverride,
+			DryRun:               dryRunOverride,
+			CompileBudget:        compileBudgetOverride,
+			AsyncWarmup:          asyncWarmupOverride,
+			LocalFastPath:        localFastOverride,
+			SkipCacheControl:     skipCacheControlOverride,
 			CompressDeveloper:    compressDeveloperOverride,
 			CompressToolResults:  compressToolResultsOverride,
 			DefaultDomains:       proxyDomainsOverride,
@@ -444,6 +470,22 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			}
 		}
 		fmt.Fprintf(stderr, "[babel wrap] %s %s%s -> %s\n", modeLabel, proxyURL, statusSuffix, strings.Join(cmdArgs, " "))
+		if reused && hasBeforeStats && strings.TrimSpace(beforeStats.Profile.UpstreamURL) == "" {
+			profName := firstNonEmpty(strings.TrimSpace(beforeStats.Profile.Name), "default")
+			for _, spec := range []struct {
+				proto string
+				val   string
+			}{
+				{"openai", beforeStats.Profile.UpstreamOpenAI},
+				{"anthropic", beforeStats.Profile.UpstreamAnthropic},
+				{"gemini", beforeStats.Profile.UpstreamGemini},
+			} {
+				if target, ok := derivedUpstreams[spec.proto]; ok && strings.TrimSpace(spec.val) == "" {
+					fmt.Fprintf(stderr, "[babel wrap] 提示：复用的代理 %s 未配置 %s 上游，相关客户端请求会被拒绝；可运行 babel -profile %s -upstream-%s %s -save-config 后重启该代理，或先停止它让 wrap 自动启动临时代理。\n",
+						proxyAddr, spec.proto, profName, spec.proto, target)
+				}
+			}
+		}
 	}
 
 	child := exec.Command(cmdArgs[0], cmdArgs[1:]...)
@@ -475,10 +517,55 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 var defaultWrapReuseAddr = "127.0.0.1:8080"
 
+func isRunningBabelProxyURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if !isOutboundLoopback(u.Hostname()) {
+		return false
+	}
+	_, alive := checkRunningBabelProxy(u.Host)
+	return alive
+}
+
+// deriveWrapUpstreams 在未显式指定且方案未配置时，沿用子进程原本会访问的上游。
+func deriveWrapUpstreams(p Profile, explicit map[string]bool, getenv func(string) string, isBabel func(string) bool) map[string]string {
+	out := make(map[string]string)
+	hasGlobal := strings.TrimSpace(p.UpstreamURL) != ""
+	if hasGlobal || explicit["url"] {
+		return out
+	}
+	pick := func(envKey, fallback string) string {
+		if getenv != nil {
+			if raw := strings.TrimSpace(getenv(envKey)); raw != "" && (isBabel == nil || !isBabel(raw)) {
+				return raw
+			}
+		}
+		return fallback
+	}
+	if !explicit["openai"] && strings.TrimSpace(p.UpstreamOpenAI) == "" {
+		if v := pick("OPENAI_BASE_URL", ""); v != "" {
+			out["openai"] = v
+		}
+	}
+	if !explicit["anthropic"] && strings.TrimSpace(p.UpstreamAnthropic) == "" {
+		out["anthropic"] = pick("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+	}
+	if !explicit["gemini"] && strings.TrimSpace(p.UpstreamGemini) == "" {
+		out["gemini"] = pick("GOOGLE_GEMINI_BASE_URL", "https://generativelanguage.googleapis.com")
+	}
+	return out
+}
+
 type wrapProxyStats struct {
 	Profile struct {
-		Name  string `json:"name"`
-		Model string `json:"model"`
+		Name              string `json:"name"`
+		Model             string `json:"model"`
+		UpstreamURL       string `json:"upstream_url"`
+		UpstreamOpenAI    string `json:"upstream_openai"`
+		UpstreamAnthropic string `json:"upstream_anthropic"`
+		UpstreamGemini    string `json:"upstream_gemini"`
 	} `json:"profile"`
 	ProxySpeed struct {
 		DryRun           bool     `json:"dry_run"`

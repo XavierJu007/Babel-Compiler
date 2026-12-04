@@ -373,3 +373,9 @@ func initValidationCacheFromDisk() {
 	}
 	validationCache.LoadEntries(doc.Entries, time.Now())
 }
+
+// validationRejectMemoKey 绑定同一原文、同一候选与同一校验配置；只用于代理负缓存。
+func validationRejectMemoKey(key validationCacheKey) string {
+	b, _ := json.Marshal(key)
+	return "valfail\x00" + sha256Hex(string(b))
+}

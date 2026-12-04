@@ -71,6 +71,54 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 		return "", "", fmt.Errorf("上游 API 错误 (%d)\n请求地址: %s\n响应: %s",
 			resp.StatusCode, sanitizeURLForDisplay(compilerRequestURL(p.BaseURL)), safeErrBody)
 	}
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
+		bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxModelResponseBytes+1))
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return "", "", ctxErr
+			}
+			return "", "", fmt.Errorf("读取模型响应失败: %w", err)
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", "", ctxErr
+		}
+		if len(bodyBytes) > maxModelResponseBytes {
+			return "", "", fmt.Errorf("模型响应超过 %d 字节上限，未解析或采用", maxModelResponseBytes)
+		}
+		var result struct {
+			Choices []struct {
+				FinishReason string `json:"finish_reason"`
+				Message      struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
+			Usage struct {
+				PromptTokens     int `json:"prompt_tokens"`
+				CompletionTokens int `json:"completion_tokens"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal(bodyBytes, &result); err != nil || len(result.Choices) == 0 {
+			return "", "", fmt.Errorf("解析响应失败: %s", redactSecrets(redactURLQuerySecret(string(bodyBytes))))
+		}
+		msgContent := result.Choices[0].Message.Content
+		promptTok := result.Usage.PromptTokens
+		if promptTok <= 0 {
+			promptTok = estimateTokensBPE(sysPrompt + "\n" + userPrompt)
+		}
+		compTok := result.Usage.CompletionTokens
+		if compTok <= 0 {
+			compTok = estimateTokensBPE(msgContent)
+		}
+		recordCompilerUsage(promptTok, compTok)
+		if msgContent != "" && onDelta != nil {
+			onDelta(msgContent)
+		}
+		finish := result.Choices[0].FinishReason
+		if finish != "" && finish != "stop" {
+			return msgContent, finish, fmt.Errorf("模型响应未完整结束: finish_reason=%s", finish)
+		}
+		return msgContent, finish, nil
+	}
 
 	var content strings.Builder
 	finishReason := ""
@@ -152,7 +200,11 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 // generateBabelCandidateStream 与 generateBabelCandidate 同构：
 // 主生成流式推送；需要一次有界重组时先发 reset，再推送最终候选。
 func generateBabelCandidateStream(ctx context.Context, p Profile, dialect Dialect, original string, hooks streamHooks) (string, error) {
-	data, _ := json.Marshal(babelCompilerInput{Original: original, DomainGuidance: dialect.Guidance})
+	return generateBabelCandidateStreamWithHint(ctx, p, dialect, original, "", hooks)
+}
+
+func generateBabelCandidateStreamWithHint(ctx context.Context, p Profile, dialect Dialect, original, chunkHint string, hooks streamHooks) (string, error) {
+	data, _ := json.Marshal(babelCompilerInput{Original: original, DomainGuidance: dialect.Guidance, ChunkHint: chunkHint})
 	raw, _, err := callLLMStreamContext(ctx, p, dialect.Prompt, string(data), 0.1, 0, func(delta string) {
 		if hooks.onDelta != nil {
 			hooks.onDelta(delta)
@@ -178,7 +230,7 @@ func generateBabelCandidateStream(ctx context.Context, p Profile, dialect Dialec
 	if hooks.onStage != nil {
 		hooks.onStage("rewriting")
 	}
-	data, _ = json.Marshal(babelCompilerInput{Original: original, DomainGuidance: dialect.Guidance, Candidate: candidate})
+	data, _ = json.Marshal(babelCompilerInput{Original: original, DomainGuidance: dialect.Guidance, Candidate: candidate, ChunkHint: chunkHint})
 	raw, _, err = callLLMStreamContext(ctx, p, dialect.Prompt+"\n\n"+rewriteInstructionFor(original), string(data), 0.1, 0, func(delta string) {
 		if hooks.onDelta != nil {
 			hooks.onDelta(delta)
@@ -346,10 +398,44 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 			failResp(fastErr.Error(), fastResp)
 			return
 		}
+		recordCompileSavings(fastResp)
 		stream.emit("result", fastResp)
 		return
 	}
 	req = enableAutoParallelChunks(req)
+	if useChunkedValidation(req) {
+		if chunks := selectChunksForReq(req); len(chunks) >= 2 {
+			stream.emit("stage", map[string]any{"stage": "generating", "chunk_done": 0, "chunk_total": len(chunks)})
+			out, err := compileChunkedValidated(streamCtx, req, p, auditor, reader, dialect, makeCacheKey(dialect, p, req.Text), chunks, chunkStreamHooks{
+				onProgress: func(done, total int) {
+					stream.emit("stage", map[string]any{"stage": "generating", "chunk_done": done, "chunk_total": total})
+				},
+				onOrderedChunk: func(chunk string) {
+					stream.emit("delta", map[string]any{"chunk": chunk, "reset": false})
+				},
+				onFirstDelta: func(d string) {
+					stream.emit("delta", map[string]any{"chunk": d, "reset": false})
+				},
+				onFirstReset: func() {
+					stream.emit("delta", map[string]any{"chunk": "", "reset": true})
+				},
+				onAllGenerated: func() {
+					stream.emit("stage", map[string]string{"stage": "validating"})
+				},
+			}, startedAt)
+			if err != nil {
+				var validationErr *ValidationError
+				if errors.As(err, &validationErr) {
+					out.Validation = validationErr.Validation
+				}
+				failResp(err.Error(), out)
+				return
+			}
+			recordCompileSavings(out)
+			stream.emit("result", out)
+			return
+		}
+	}
 
 	// 生成缓存命中时不做流式（没有可流的内容），直接进入校验并给结果。
 	cacheKey := makeCacheKey(dialect, p, req.Text)
@@ -396,6 +482,12 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 				},
 				onOrderedChunk: func(chunk string) {
 					stream.emit("delta", map[string]any{"chunk": chunk, "reset": false})
+				},
+				onFirstDelta: func(d string) {
+					stream.emit("delta", map[string]any{"chunk": d, "reset": false})
+				},
+				onFirstReset: func() {
+					stream.emit("delta", map[string]any{"chunk": "", "reset": true})
 				},
 			})
 			if genErr == nil && streamCtx.Err() == nil && len(babelStructureIssues(req.Text, candidate)) > 0 {
@@ -454,5 +546,6 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 		failResp(err.Error(), out)
 		return
 	}
+	recordCompileSavings(out)
 	stream.emit("result", out)
 }

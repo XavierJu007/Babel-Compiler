@@ -37,7 +37,7 @@
     function toggleZenMode() {
         isZen = !isZen;
         document.body.classList.toggle('zen-mode', isZen);
-        ['mainNav', 'headerControls', 'viewCompiler', 'viewProxy'].forEach(id => {
+        ['mainNav', 'headerControls', 'viewCompiler', 'viewProxy', 'viewInsights'].forEach(id => {
             const el = document.getElementById(id);
             if (el) {
                 el.classList.toggle('ui-hidden', isZen);

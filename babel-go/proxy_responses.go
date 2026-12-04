@@ -31,7 +31,7 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 			upstreamBase = inferOpenAIBaseFromCompilerURL(p.BaseURL)
 		}
 		if upstreamBase == "" {
-			return "", fmt.Errorf("OpenAI Responses 代理需要 upstream_openai / upstream_url 或 X-Upstream-BaseURL")
+			return "", fmt.Errorf("%s", missingOpenAIUpstreamMessage(p.Name))
 		}
 		targetURL := mergeRequestQuery(buildOpenAIResponsesURL(upstreamBase), stripAuthRawQuery(r.URL.RawQuery))
 		if err := validateOutboundURL(targetURL); err != nil {

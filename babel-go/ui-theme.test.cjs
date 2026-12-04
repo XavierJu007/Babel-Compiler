@@ -5,7 +5,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const html = fs.readFileSync(path.join(__dirname, 'ui', 'index.html'), 'utf8');
-const jsFiles = ['canvas.js', 'domains.js', 'config.js', 'compiler.js', 'proxy.js', 'bootstrap.js'];
+const jsFiles = ['canvas.js', 'domains.js', 'config.js', 'compiler.js', 'proxy.js', 'insights.js', 'bootstrap.js'];
 const script = jsFiles
     .map(name => fs.readFileSync(path.join(__dirname, 'ui', name), 'utf8'))
     .join('\n');

@@ -113,35 +113,157 @@
         }
     }
 
-    function getProxyQuickstartRecipes() {
-        const origin = (typeof window !== 'undefined' && window.location && window.location.origin) ? window.location.origin : 'http://127.0.0.1:8080';
-        return [
-            {
-                title: '1. Claude Code（Anthropic 协议）',
-                note: '先在模型设置填写最终上游（upstream_url，例如 https://api.anthropic.com），再在终端运行：',
-                code: `export ANTHROPIC_BASE_URL="${origin}"\nclaude`
-            },
-            {
-                title: '2. Codex CLI / OpenAI SDK',
-                note: '指向本地 OpenAI 代理前缀（支持 /v1/chat/completions 与 /v1/responses）：',
-                code: `export OPENAI_BASE_URL="${origin}/v1"\ncodex`
-            },
-            {
-                title: '3. Ollama 本地零编译成本',
-                note: '在右上角「模型设置」用本地小模型充当编译/校验器（上游仍可填云端昂贵模型）：',
-                code: `BaseURL: http://127.0.0.1:11434/v1/chat/completions\nAPI Key: ollama\nModel:   qwen2.5:7b`
-            },
-            {
-                title: '4. Cursor / Cline / Cherry Studio',
-                note: '在客户端把 OpenAI / Anthropic Base URL 改到本地代理；若客户端带浏览器 Origin 需配置：',
-                code: `BABEL_PROXY_ALLOWED_ORIGINS="http://localhost:3000" ./babel\n# 客户端 Base URL: ${origin}/v1`
-            },
-            {
-                title: '5. babel wrap 一键托管 / Gemini CLI',
-                note: '一条命令自动注入 OPENAI / ANTHROPIC / GOOGLE_GEMINI_BASE_URL 并复用或拉起代理：',
-                code: `babel wrap -- claude\nbabel wrap -- gemini\n# 手动配置 Gemini:\nexport GOOGLE_GEMINI_BASE_URL="${origin}"`
+    let latestProxySetup = null;
+    const proxyGuideState = { client: 'claude', os: 'unix' };
+    const proxyGuideInstances = new Map();
+
+    function getProxyGuideOrigin() {
+        return (typeof window !== 'undefined' && window.location && window.location.origin)
+            ? window.location.origin
+            : 'http://127.0.0.1:8080';
+    }
+
+    function getProxyGuideProtocolLabel(protocol) {
+        if (protocol === 'anthropic') return 'Anthropic';
+        if (protocol === 'gemini') return 'Gemini';
+        return 'OpenAI';
+    }
+
+    function createGuideCodeBlock(codeText) {
+        const wrap = document.createElement('div');
+        wrap.className = 'guide-code-wrap';
+        const pre = document.createElement('pre');
+        pre.className = 'quickstart-code';
+        pre.textContent = codeText;
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'btn guide-copy-btn';
+        copyBtn.textContent = '复制';
+        copyBtn.onclick = () => copyTextWithFeedback(codeText, copyBtn, '复制');
+        wrap.appendChild(pre);
+        wrap.appendChild(copyBtn);
+        return wrap;
+    }
+
+    function createGuideStep(num, titleText) {
+        const step = document.createElement('div');
+        step.className = 'guide-step';
+        const head = document.createElement('div');
+        head.className = 'guide-step-head';
+        const badge = document.createElement('span');
+        badge.className = 'guide-step-no';
+        badge.textContent = String(num);
+        const title = document.createElement('span');
+        title.className = 'guide-step-title';
+        title.textContent = titleText;
+        head.appendChild(badge);
+        head.appendChild(title);
+        const body = document.createElement('div');
+        body.className = 'guide-step-body';
+        step.appendChild(head);
+        step.appendChild(body);
+        return { step, body };
+    }
+
+    function applyProxyGuideSelection() {
+        for (const reg of proxyGuideInstances.values()) {
+            for (const [id, tabBtn] of reg.clientTabs) {
+                const active = id === proxyGuideState.client;
+                tabBtn.classList.toggle('active', active);
+                tabBtn.setAttribute('aria-pressed', String(active));
             }
-        ];
+            for (const [id, panel] of reg.clientPanels) {
+                panel.classList.toggle('hidden', id !== proxyGuideState.client);
+            }
+            for (const [os, osBtn] of reg.osButtons) {
+                const active = os === proxyGuideState.os;
+                osBtn.classList.toggle('active', active);
+                osBtn.setAttribute('aria-pressed', String(active));
+            }
+            for (const item of reg.osBlocks) {
+                item.el.classList.toggle('hidden', item.os !== proxyGuideState.os);
+            }
+        }
+    }
+
+    function selectProxyGuideClient(id) {
+        if (!['claude', 'codex', 'gemini', 'gui', 'sdk', 'curl'].includes(id)) return;
+        proxyGuideState.client = id;
+        applyProxyGuideSelection();
+    }
+
+    function selectProxyGuideOS(os) {
+        if (os !== 'unix' && os !== 'powershell') return;
+        proxyGuideState.os = os;
+        applyProxyGuideSelection();
+    }
+
+    function describeProxyUpstream(protocol, setup) {
+        const label = getProxyGuideProtocolLabel(protocol);
+        if (!setup) {
+            return { state: 'unknown', text: '暂未读取到上游状态，稍后自动刷新', url: '' };
+        }
+        const specific = protocol === 'openai'
+            ? (setup.upstream_openai || '')
+            : (protocol === 'anthropic' ? (setup.upstream_anthropic || '') : (setup.upstream_gemini || ''));
+        if (String(specific).trim()) {
+            const url = String(specific).trim();
+            return { state: 'ok', text: `${label} 上游已配置：${url}`, url };
+        }
+        if (String(setup.upstream_url || '').trim()) {
+            const url = String(setup.upstream_url).trim();
+            return { state: 'ok', text: `使用通用上游：${url}`, url };
+        }
+        if (protocol === 'openai') {
+            return {
+                state: 'fallback',
+                text: `未单独配置 OpenAI 上游：请求将转发到编译模型地址 ${setup.compiler_url || '（未设置）'}。若客户端原本连接 OpenAI 官方或其他服务，请填写 OpenAI 上游。`,
+                url: ''
+            };
+        }
+        return { state: 'missing', text: `未配置 ${label} 上游：请求会被拒绝（HTTP 400）`, url: '' };
+    }
+
+    function updateProxyGuideStatus() {
+        for (const reg of proxyGuideInstances.values()) {
+            for (const row of reg.upstreamRows) {
+                const info = describeProxyUpstream(row.protocol, latestProxySetup);
+                row.textEl.textContent = info.text;
+                if (info.state === 'ok') row.dotEl.className = 'guide-dot is-ok';
+                else if (info.state === 'fallback') row.dotEl.className = 'guide-dot is-warn';
+                else if (info.state === 'missing') row.dotEl.className = 'guide-dot is-error';
+                else row.dotEl.className = 'guide-dot is-muted';
+                row.btn.classList.toggle('hidden', info.state === 'ok');
+            }
+            for (const row of reg.verifyRows) {
+                const label = getProxyGuideProtocolLabel(row.protocol);
+                const count = Number(latestProxyBreakdown?.by_protocol?.[row.protocol]?.requests) || 0;
+                if (count > 0) {
+                    row.dotEl.className = 'guide-dot is-ok';
+                    row.textEl.textContent = `已收到 ${count} 条 ${label} 请求，下方拦截记录可查看每条的压缩结果`;
+                } else {
+                    row.dotEl.className = 'guide-dot is-muted';
+                    row.textEl.textContent = `等待第一条 ${label} 请求…本页每 3 秒自动刷新`;
+                }
+            }
+        }
+    }
+
+    function openProxyUpstreamSetup(protocol) {
+        toggleConfigModal(true);
+        const mapping = {
+            openai: { id: 'cfgUpstreamOpenAI', url: 'https://api.openai.com/v1' },
+            anthropic: { id: 'cfgUpstreamAnthropic', url: 'https://api.anthropic.com' },
+            gemini: { id: 'cfgUpstreamGemini', url: 'https://generativelanguage.googleapis.com' }
+        };
+        const target = mapping[protocol];
+        if (!target) return;
+        const input = document.getElementById(target.id);
+        if (!input) return;
+        if (!String(input.value || '').trim()) {
+            input.value = target.url;
+        }
+        input.focus?.();
     }
 
     async function copyTextWithFeedback(text, btn, defaultLabel) {
@@ -163,51 +285,278 @@
         await copyTextWithFeedback(el.textContent || '', btn, '复制');
     }
 
-    function renderQuickstartCards(container) {
+    function renderProxyGuide(container, key = 'panel') {
         if (!container) return;
         container.innerHTML = '';
 
+        const origin = getProxyGuideOrigin();
+        const host = origin.replace(/^https?:\/\//, '');
+
+        const root = document.createElement('div');
+        root.className = 'guide';
+
+        const reg = {
+            root,
+            clientTabs: new Map(),
+            clientPanels: new Map(),
+            osButtons: new Map(),
+            osBlocks: [],
+            upstreamRows: [],
+            verifyRows: []
+        };
+
+        // 1. 头部：标题 + 原理说明 + 系统切换
         const header = document.createElement('div');
-        header.className = 'quickstart-title-row';
-        const title = document.createElement('strong');
-        title.style.color = 'var(--accent-light)';
-        title.textContent = '60 秒接入配方（可先开启上方 Dry-Run 观察模式，零风险测算实际省钱比）';
-        header.appendChild(title);
-        container.appendChild(header);
+        header.className = 'guide-header';
 
-        const grid = document.createElement('div');
-        grid.className = 'quickstart-grid';
-        for (const recipe of getProxyQuickstartRecipes()) {
-            const card = document.createElement('div');
-            card.className = 'quickstart-card';
+        const headerText = document.createElement('div');
+        const title = document.createElement('div');
+        title.className = 'guide-title';
+        title.textContent = '接入向导 · 3 步把客户端接到 Babel';
+        const sub = document.createElement('p');
+        sub.className = 'guide-sub';
+        sub.textContent = 'Babel 是你本机上的中间人：客户端 → Babel（压缩冗余文本）→ 你原来的服务商。API Key 由客户端原样透传，Babel 不保存、不借用。';
+        headerText.appendChild(title);
+        headerText.appendChild(sub);
 
-            const head = document.createElement('div');
-            head.className = 'quickstart-card-head';
-            const cardTitle = document.createElement('span');
-            cardTitle.className = 'quickstart-card-title';
-            cardTitle.textContent = recipe.title;
-            const copyBtn = document.createElement('button');
-            copyBtn.type = 'button';
-            copyBtn.className = 'btn';
-            copyBtn.textContent = '复制';
-            copyBtn.onclick = () => copyTextWithFeedback(recipe.code, copyBtn, '复制');
-            head.appendChild(cardTitle);
-            head.appendChild(copyBtn);
-
-            const note = document.createElement('div');
-            note.className = 'quickstart-card-note';
-            note.textContent = recipe.note;
-
-            const pre = document.createElement('pre');
-            pre.className = 'quickstart-code';
-            pre.textContent = recipe.code;
-
-            card.appendChild(head);
-            card.appendChild(note);
-            card.appendChild(pre);
-            grid.appendChild(card);
+        const osSeg = document.createElement('div');
+        osSeg.className = 'segmented guide-os';
+        osSeg.setAttribute('role', 'group');
+        osSeg.setAttribute('aria-label', '操作系统终端切换');
+        for (const osItem of [
+            { id: 'unix', label: 'macOS / Linux' },
+            { id: 'powershell', label: 'Windows PowerShell' }
+        ]) {
+            const osBtn = document.createElement('button');
+            osBtn.type = 'button';
+            osBtn.className = 'segmented-btn';
+            osBtn.textContent = osItem.label;
+            osBtn.onclick = () => selectProxyGuideOS(osItem.id);
+            osSeg.appendChild(osBtn);
+            reg.osButtons.set(osItem.id, osBtn);
         }
-        container.appendChild(grid);
+        header.appendChild(headerText);
+        header.appendChild(osSeg);
+        root.appendChild(header);
+
+        // 2. 客户端选项卡
+        const clients = [
+            { id: 'claude', label: 'Claude Code', protocol: 'anthropic', env: 'ANTHROPIC_BASE_URL', val: origin, launch: 'claude' },
+            { id: 'codex', label: 'Codex CLI', protocol: 'openai', env: 'OPENAI_BASE_URL', val: `${origin}/v1`, launch: 'codex' },
+            { id: 'gemini', label: 'Gemini CLI', protocol: 'gemini', env: 'GOOGLE_GEMINI_BASE_URL', val: origin, launch: 'gemini' },
+            { id: 'gui', label: 'Cursor / Cline / Cherry Studio', protocol: 'openai' },
+            { id: 'sdk', label: 'Python / Node SDK', protocol: 'openai' },
+            { id: 'curl', label: 'curl 自测', protocol: 'openai' }
+        ];
+
+        const tabRow = document.createElement('div');
+        tabRow.className = 'guide-tabs';
+        for (const c of clients) {
+            const tabBtn = document.createElement('button');
+            tabBtn.type = 'button';
+            tabBtn.className = 'guide-tab';
+            tabBtn.textContent = c.label;
+            tabBtn.onclick = () => selectProxyGuideClient(c.id);
+            tabRow.appendChild(tabBtn);
+            reg.clientTabs.set(c.id, tabBtn);
+        }
+        root.appendChild(tabRow);
+
+        // 3. 每个客户端的 3 步引导面板
+        const appendNote = (parent, text) => {
+            const note = document.createElement('div');
+            note.className = 'guide-note';
+            note.textContent = text;
+            parent.appendChild(note);
+            return note;
+        };
+
+        for (const c of clients) {
+            const panel = document.createElement('div');
+            panel.className = 'guide-panel';
+
+            // 第 1 步 · 确认上游
+            const step1 = createGuideStep(1, '确认上游（Babel 压缩后把请求转发到哪里）');
+            const upRow = document.createElement('div');
+            upRow.className = 'guide-status';
+            const upDot = document.createElement('span');
+            upDot.className = 'guide-dot is-muted';
+            const upText = document.createElement('span');
+            upText.className = 'guide-status-text';
+            const upBtn = document.createElement('button');
+            upBtn.type = 'button';
+            upBtn.className = 'btn btn-primary';
+            upBtn.textContent = '填入官方地址并打开设置';
+            upBtn.onclick = () => openProxyUpstreamSetup(c.protocol);
+            upRow.appendChild(upDot);
+            upRow.appendChild(upText);
+            upRow.appendChild(upBtn);
+            step1.body.appendChild(upRow);
+            appendNote(step1.body, '在弹出的「模型配置」中确认地址（用中转站就换成中转站地址），点击保存后立即生效，无需重启。');
+            reg.upstreamRows.push({ protocol: c.protocol, textEl: upText, dotEl: upDot, btn: upBtn });
+            panel.appendChild(step1.step);
+
+            // 第 2 步 · 运行
+            const step2 = createGuideStep(2, '运行');
+            if (c.env) {
+                const sub1 = document.createElement('div');
+                sub1.className = 'guide-subhead';
+                sub1.textContent = '方式一：一键托管（推荐）';
+                step2.body.appendChild(sub1);
+                step2.body.appendChild(createGuideCodeBlock(`babel wrap -serve ${host} -- ${c.launch}`));
+                appendNote(step2.body, '命令里的 babel 指本程序；不在 PATH 中时换成完整路径（如 ./bin/babel）。');
+                appendNote(step2.body, `不想配置上游？直接运行 babel wrap -- ${c.launch} 会启动独立临时代理并自动沿用你原来的上游，但它的记录不会出现在本页。`);
+
+                const sub2 = document.createElement('div');
+                sub2.className = 'guide-subhead';
+                sub2.textContent = '方式二：手动设置环境变量';
+                step2.body.appendChild(sub2);
+
+                const unixCode = [
+                    '# 当前终端临时生效',
+                    `export ${c.env}="${c.val}"`,
+                    c.launch,
+                    '',
+                    '# 永久生效（zsh；bash 改为 ~/.bashrc）',
+                    `echo 'export ${c.env}="${c.val}"' >> ~/.zshrc`,
+                    '',
+                    '# 撤销，恢复直连',
+                    `unset ${c.env}`
+                ].join('\n');
+                const psCode = [
+                    '# 当前窗口临时生效',
+                    `$env:${c.env} = "${c.val}"`,
+                    c.launch,
+                    '',
+                    '# 永久生效（新开窗口后生效）',
+                    `setx ${c.env} "${c.val}"`,
+                    '',
+                    '# 撤销，恢复直连',
+                    `Remove-Item Env:${c.env}`,
+                    `[Environment]::SetEnvironmentVariable("${c.env}", $null, "User")`
+                ].join('\n');
+
+                const unixBlock = createGuideCodeBlock(unixCode);
+                const psBlock = createGuideCodeBlock(psCode);
+                step2.body.appendChild(unixBlock);
+                step2.body.appendChild(psBlock);
+                reg.osBlocks.push({ os: 'unix', el: unixBlock }, { os: 'powershell', el: psBlock });
+                appendNote(step2.body, 'API Key 不用改：客户端原来怎么登录/配置 Key 就怎么用。');
+            } else if (c.id === 'gui') {
+                const ol = document.createElement('ol');
+                ol.className = 'guide-list';
+                for (const txt of [
+                    '打开客户端设置里的模型 / API Provider',
+                    '选择 OpenAI 兼容（或 Anthropic）',
+                    '把 Base URL 改成下面的地址',
+                    'API Key 填你原来服务商的 Key，模型名保持不变'
+                ]) {
+                    const li = document.createElement('li');
+                    li.textContent = txt;
+                    ol.appendChild(li);
+                }
+                step2.body.appendChild(ol);
+                step2.body.appendChild(createGuideCodeBlock(`Base URL（OpenAI 兼容）: ${origin}/v1\nBase URL（Anthropic）:   ${origin}`));
+                appendNote(step2.body, '注意：Cursor 的自定义 Base URL 由 Cursor 云端发起请求，访问不到你本机的 127.0.0.1；Cline、Cherry Studio 等本地客户端可直接使用。若客户端报跨源（CORS）错误，用下面的命令重启 Babel 放行来源：');
+                step2.body.appendChild(createGuideCodeBlock(`BABEL_PROXY_ALLOWED_ORIGINS="http://localhost:3000" babel -serve ${host}`));
+            } else if (c.id === 'sdk') {
+                const pyLabel = document.createElement('div');
+                pyLabel.className = 'guide-subhead';
+                pyLabel.textContent = 'Python OpenAI SDK';
+                step2.body.appendChild(pyLabel);
+                step2.body.appendChild(createGuideCodeBlock(`from openai import OpenAI\nclient = OpenAI(base_url="${origin}/v1", api_key="你原来的 OpenAI Key")`));
+
+                const jsLabel = document.createElement('div');
+                jsLabel.className = 'guide-subhead';
+                jsLabel.textContent = 'Node / TypeScript OpenAI SDK';
+                step2.body.appendChild(jsLabel);
+                step2.body.appendChild(createGuideCodeBlock(`import OpenAI from "openai";\nconst client = new OpenAI({ baseURL: "${origin}/v1", apiKey: "你原来的 OpenAI Key" });`));
+            } else if (c.id === 'curl') {
+                const longPrompt = '请严格按照以下规范执行代码审查任务：第一，检查所有外部输入和边界条件是否完成校验；第二，确认核心状态变更是否具备原子性与幂等性保护；第三，排查异步任务或网络请求是否存在超时、重试失控及资源泄漏风险；第四，若发现潜在安全漏洞或性能瓶颈，请给出精确的代码位置、触发路径以及最小化修复方案，禁止在未验证前直接修改无关逻辑。';
+                const curlCmd = [
+                    `curl ${origin}/v1/chat/completions \\`,
+                    '  -H "Content-Type: application/json" \\',
+                    '  -H "Authorization: Bearer 你的上游 Key" \\',
+                    '  -H "X-Babel-Dry-Run: true" \\',
+                    `  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"${longPrompt}"}]}'`
+                ].join('\n');
+                step2.body.appendChild(createGuideCodeBlock(curlCmd));
+                appendNote(step2.body, '看响应头 X-Babel-Status：adopted = 已压缩，dry-run-hit = 测算可压缩，passthrough = 原文透传；X-Babel-Saved-Tokens 为节省的 token。');
+            }
+            panel.appendChild(step2.step);
+
+            // 第 3 步 · 验证
+            const step3 = createGuideStep(3, '验证');
+            const vRow = document.createElement('div');
+            vRow.className = 'guide-status';
+            const vDot = document.createElement('span');
+            vDot.className = 'guide-dot is-muted';
+            const vText = document.createElement('span');
+            vText.className = 'guide-status-text';
+            vRow.appendChild(vDot);
+            vRow.appendChild(vText);
+            step3.body.appendChild(vRow);
+
+            const actionRow = document.createElement('div');
+            actionRow.className = 'guide-actions';
+            const probeBtn = document.createElement('button');
+            probeBtn.type = 'button';
+            probeBtn.className = 'btn';
+            probeBtn.textContent = '发送一条测试请求 (Dry-Run)';
+            probeBtn.onclick = () => runProxyDryRunProbe();
+            const dryBtn = document.createElement('button');
+            dryBtn.type = 'button';
+            dryBtn.className = 'btn';
+            dryBtn.textContent = '先开启 Dry-Run 观察模式（只测算不改写）';
+            dryBtn.onclick = () => updateProxyPolicyField({ dry_run: true });
+            actionRow.appendChild(probeBtn);
+            actionRow.appendChild(dryBtn);
+            step3.body.appendChild(actionRow);
+            appendNote(step3.body, '第一次请求显示「原文透传」是正常的：新文本先在后台预热，从第 2 次起命中缓存才会压缩；短于 150 字符的文本不压缩。');
+            reg.verifyRows.push({ protocol: c.protocol, textEl: vText, dotEl: vDot });
+            panel.appendChild(step3.step);
+
+            root.appendChild(panel);
+            reg.clientPanels.set(c.id, panel);
+        }
+
+        // 4. 常见问题与排查
+        const faq = document.createElement('details');
+        faq.className = 'guide-faq';
+        const faqSummary = document.createElement('summary');
+        faqSummary.textContent = '常见问题与排查';
+        faq.appendChild(faqSummary);
+        const faqList = document.createElement('div');
+        faqList.className = 'guide-faq-list';
+        const faqItems = [
+            ['HTTP 400 未配置上游', '按第 1 步填写对应上游。'],
+            ['HTTP 401', '客户端没有带上游 API Key；Babel 不会借用编译模型的 Key。'],
+            ['connection refused', `Babel 没在运行或端口不一致，当前地址为 ${origin}。`],
+            ['跨源 / CORS 被拒', '见 Cursor / Cline / Cherry Studio 页签中的放行命令。'],
+            ['熔断器 OPEN', '编译模型连续失败，检查模型配置后点页面上方的「立即恢复编译」。'],
+            ['想零成本编译', '在「模型配置」用本地 Ollama：BaseURL http://127.0.0.1:11434/v1/chat/completions，Key ollama，模型 qwen2.5:7b。'],
+            ['如何撤销', '关闭终端或执行第 2 步里的撤销命令，即刻恢复直连。']
+        ];
+        for (const [q, a] of faqItems) {
+            const item = document.createElement('div');
+            item.className = 'guide-faq-item';
+            const qEl = document.createElement('strong');
+            qEl.textContent = q;
+            const sep = document.createTextNode(' → ');
+            const aEl = document.createElement('span');
+            aEl.textContent = a;
+            item.appendChild(qEl);
+            item.appendChild(sep);
+            item.appendChild(aEl);
+            faqList.appendChild(item);
+        }
+        faq.appendChild(faqList);
+        root.appendChild(faq);
+
+        container.appendChild(root);
+        proxyGuideInstances.set(key, reg);
+        applyProxyGuideSelection();
+        updateProxyGuideStatus();
     }
 
     function toggleQuickstartPanel(force) {
@@ -216,12 +565,13 @@
         if (!panel) return;
         const willOpen = force !== undefined ? Boolean(force) : panel.classList.contains('hidden');
         if (willOpen) {
-            renderQuickstartCards(panel);
+            renderProxyGuide(panel, 'panel');
             panel.classList.remove('hidden');
-            if (btn) btn.textContent = '收起接入指南';
+            if (btn) btn.textContent = '收起接入向导';
         } else {
             panel.classList.add('hidden');
-            if (btn) btn.textContent = '60 秒接入指南';
+            proxyGuideInstances.delete('panel');
+            if (btn) btn.textContent = '接入向导';
         }
     }
 
@@ -579,25 +929,34 @@
     function renderFilteredProxyLogs() {
         const container = document.getElementById('logsContainer');
         if (!container) return;
-        container.innerHTML = '';
 
         const total = latestProxyLogs.length;
         const countEl = document.getElementById('proxyFilterCount');
 
         if (!total) {
             if (countEl) countEl.textContent = '';
+            if (container.dataset.view === 'guide' && proxyGuideInstances.has('empty')) {
+                updateProxyGuideStatus();
+                return;
+            }
+            container.innerHTML = '';
             const emptyCard = document.createElement('div');
             emptyCard.className = 'glass-card empty-state';
             const lead = document.createElement('div');
             lead.style.marginBottom = '16px';
-            lead.textContent = '暂无代理拦截记录。复制下方任一客户端接入命令启动流量（怕影响业务可先打开上方「Dry-Run 观察模式」零风险试用）：';
+            lead.textContent = '还没有收到代理请求。按下面 3 步接入任意客户端，第一条请求到达后这里会显示每条的压缩记录。';
             emptyCard.appendChild(lead);
-            const quickstartBox = document.createElement('div');
-            renderQuickstartCards(quickstartBox);
-            emptyCard.appendChild(quickstartBox);
+            const guideBox = document.createElement('div');
+            renderProxyGuide(guideBox, 'empty');
+            emptyCard.appendChild(guideBox);
             container.appendChild(emptyCard);
+            container.dataset.view = 'guide';
             return;
         }
+
+        container.innerHTML = '';
+        container.dataset.view = 'logs';
+        proxyGuideInstances.delete('empty');
 
         const query = (document.getElementById('proxyLogSearchInput')?.value || '').trim().toLowerCase();
         const filtered = latestProxyLogs.filter(item => {
@@ -762,8 +1121,11 @@
                 badge.classList.add('hidden');
             }
 
+            latestProxySetup = payload.setup || null;
+            latestProxyBreakdown = payload.breakdown || null;
             latestProxyLogs = logs;
             renderFilteredProxyLogs();
+            updateProxyGuideStatus();
         } catch (e) {
             const box = document.getElementById('logsError');
             box.textContent = `代理记录刷新失败：${e.message || '请求异常'}。当前记录可能过期。`;

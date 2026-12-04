@@ -111,25 +111,25 @@ func newServerMux() *http.ServeMux {
 			safeProfiles := make(map[string]map[string]any)
 			for name, prof := range cfg.Profiles {
 				safeProfiles[name] = map[string]any{
-					"name":               name,
-					"api_key_masked":     maskKey(prof.APIKey),
-					"has_api_key":        prof.APIKey != "",
-					"base_url":           sanitizeURLCredentialsForDisplay(prof.BaseURL),
-					"model":              prof.Model,
-					"upstream_url":       sanitizeURLCredentialsForDisplay(prof.UpstreamURL),
-					"upstream_openai":    sanitizeURLCredentialsForDisplay(prof.UpstreamOpenAI),
-					"upstream_anthropic": sanitizeURLCredentialsForDisplay(prof.UpstreamAnthropic),
-					"upstream_gemini":    sanitizeURLCredentialsForDisplay(prof.UpstreamGemini),
-					"token_encoding":     normalizeTokenEncoding(prof.TokenEncoding),
-					"validation_mode":    normalizeValidationMode(prof.ValidationMode),
-					"reader_profile":     prof.ReaderProfile,
-					"audit_profile":      prof.AuditProfile,
-					"disable_thinking":          prof.DisableThinking,
-					"reasoning_effort":          prof.ReasoningEffort,
+					"name":                       name,
+					"api_key_masked":             maskKey(prof.APIKey),
+					"has_api_key":                prof.APIKey != "",
+					"base_url":                   sanitizeURLCredentialsForDisplay(prof.BaseURL),
+					"model":                      prof.Model,
+					"upstream_url":               sanitizeURLCredentialsForDisplay(prof.UpstreamURL),
+					"upstream_openai":            sanitizeURLCredentialsForDisplay(prof.UpstreamOpenAI),
+					"upstream_anthropic":         sanitizeURLCredentialsForDisplay(prof.UpstreamAnthropic),
+					"upstream_gemini":            sanitizeURLCredentialsForDisplay(prof.UpstreamGemini),
+					"token_encoding":             normalizeTokenEncoding(prof.TokenEncoding),
+					"validation_mode":            normalizeValidationMode(prof.ValidationMode),
+					"reader_profile":             prof.ReaderProfile,
+					"audit_profile":              prof.AuditProfile,
+					"disable_thinking":           prof.DisableThinking,
+					"reasoning_effort":           prof.ReasoningEffort,
 					"compiler_input_usd_per_1m":  prof.CompilerInputUSDPer1M,
 					"compiler_output_usd_per_1m": prof.CompilerOutputUSDPer1M,
 					"consumer_input_usd_per_1m":  prof.ConsumerInputUSDPer1M,
-					"cache_read_discount":       prof.CacheReadDiscount,
+					"cache_read_discount":        prof.CacheReadDiscount,
 				}
 			}
 			cacheMutex.RLock()
@@ -152,19 +152,19 @@ func newServerMux() *http.ServeMux {
 
 		if r.Method == "POST" {
 			var req struct {
-				Action            string  `json:"action"`
-				ProfileName       string  `json:"profile_name"`
-				APIKey            string  `json:"api_key"`
-				BaseURL           string  `json:"base_url"`
-				Model             string  `json:"model"`
-				UpstreamURL       *string `json:"upstream_url"`
-				UpstreamOpenAI    *string `json:"upstream_openai"`
-				UpstreamAnthropic *string `json:"upstream_anthropic"`
-				UpstreamGemini    *string `json:"upstream_gemini"`
-				TokenEncoding     *string `json:"token_encoding"`
-				ValidationMode    *string `json:"validation_mode"`
-				ReaderProfile     *string `json:"reader_profile"`
-				AuditProfile      *string `json:"audit_profile"`
+				Action                 string   `json:"action"`
+				ProfileName            string   `json:"profile_name"`
+				APIKey                 string   `json:"api_key"`
+				BaseURL                string   `json:"base_url"`
+				Model                  string   `json:"model"`
+				UpstreamURL            *string  `json:"upstream_url"`
+				UpstreamOpenAI         *string  `json:"upstream_openai"`
+				UpstreamAnthropic      *string  `json:"upstream_anthropic"`
+				UpstreamGemini         *string  `json:"upstream_gemini"`
+				TokenEncoding          *string  `json:"token_encoding"`
+				ValidationMode         *string  `json:"validation_mode"`
+				ReaderProfile          *string  `json:"reader_profile"`
+				AuditProfile           *string  `json:"audit_profile"`
 				DisableThinking        *bool    `json:"disable_thinking"`
 				ReasoningEffort        *string  `json:"reasoning_effort"`
 				CompilerInputUSDPer1M  *float64 `json:"compiler_input_usd_per_1m"`
@@ -507,6 +507,7 @@ func newServerMux() *http.ServeMux {
 			json.NewEncoder(w).Encode(body)
 			return
 		}
+		recordCompileSavings(res)
 		json.NewEncoder(w).Encode(res)
 	})
 
@@ -575,6 +576,8 @@ func newServerMux() *http.ServeMux {
 		copy(list, proxyLogs)
 		logsMutex.RUnlock()
 
+		effProfile, effUpstream := resolveEffectiveServerProfile(loadConfig())
+
 		json.NewEncoder(w).Encode(map[string]any{
 			"redact_enabled": isLogRedactEnabled(),
 			"circuit":        compilerCB.Status(),
@@ -583,8 +586,36 @@ func newServerMux() *http.ServeMux {
 			"metrics":        proxyMetricsSnapshot(),
 			"roi":            proxyROISummary(),
 			"breakdown":      proxyBreakdownSnapshot(),
-			"logs":           list,
+			"setup": map[string]any{
+				"upstream_openai":    sanitizeURLForDisplay(effProfile.UpstreamOpenAI),
+				"upstream_anthropic": sanitizeURLForDisplay(effProfile.UpstreamAnthropic),
+				"upstream_gemini":    sanitizeURLForDisplay(effProfile.UpstreamGemini),
+				"upstream_url":       sanitizeURLForDisplay(effUpstream),
+				"compiler_url":       sanitizeURLForDisplay(effProfile.BaseURL),
+			},
+			"logs": list,
 		})
+	})
+
+	mux.HandleFunc("/api/savings", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			json.NewEncoder(w).Encode(map[string]string{"detail": "仅支持 GET"})
+			return
+		}
+		rangeKey := strings.TrimSpace(r.URL.Query().Get("range"))
+		if rangeKey == "" {
+			rangeKey = "24h"
+		}
+		series, err := savingsHistory.query(rangeKey, time.Now())
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"detail": "range 仅支持 1h / 24h / 7d"})
+			return
+		}
+		json.NewEncoder(w).Encode(series)
 	})
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -750,6 +781,8 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 	if proxyValidationCachePersist {
 		initValidationCacheFromDisk()
 	}
+	loadSavingsHistory()
+	startSavingsFlusher()
 	if opts.DryRun != nil || opts.CompileBudget != nil || opts.AsyncWarmup != nil ||
 		opts.LocalFastPath != nil || opts.SkipCacheControl != nil || opts.CompressDeveloper != nil ||
 		opts.CompressToolResults != nil || opts.DefaultDomains != nil || opts.ToolResultKeepRecent != nil {
@@ -810,6 +843,7 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 			sharedOutboundTransport.CloseIdleConnections()
 			sharedProxyOutboundTransport.CloseIdleConnections()
 			stopCacheFlusher()
+			stopSavingsFlusher()
 			proxyTerminalLogEnabled.Store(false)
 			resetServerRuntimeOverrides()
 		})
@@ -844,17 +878,23 @@ func startServerWithOptions(opts serverStartOpts) error {
 		fmt.Printf("    - 配置文件:       %s\n", configPath())
 		fmt.Printf("    - 生效模型方案:   %s (model=%s | disable_thinking=%t | encoding=%s)\n",
 			firstNonEmpty(effProfile.Name, "default"), effProfile.Model, effProfile.DisableThinking, normalizeTokenEncoding(effProfile.TokenEncoding))
-		if effUpstream != "" {
-			fmt.Printf("    - 代理上游基址:   %s\n", sanitizeURLForDisplay(effUpstream))
-		} else {
-			fmt.Printf("    - 代理上游基址:   [!] 未单独配置 upstream_url，将默认转发至编译器 base_url (%s)\n", sanitizeURLForDisplay(effProfile.BaseURL))
+		openAIUp := firstNonEmpty(sanitizeURLForDisplay(effProfile.UpstreamOpenAI), sanitizeURLForDisplay(effUpstream))
+		if openAIUp == "" {
+			openAIUp = fmt.Sprintf("未配置：回退到编译器 base_url %s（通常应改为真实服务，如 https://api.openai.com/v1）", sanitizeURLForDisplay(effProfile.BaseURL))
 		}
-		if effProfile.UpstreamOpenAI != "" || effProfile.UpstreamAnthropic != "" || effProfile.UpstreamGemini != "" {
-			fmt.Printf("    - 协议专属上游:   openai=%s | anthropic=%s | gemini=%s\n",
-				firstNonEmpty(sanitizeURLForDisplay(effProfile.UpstreamOpenAI), "(默认)"),
-				firstNonEmpty(sanitizeURLForDisplay(effProfile.UpstreamAnthropic), "(默认)"),
-				firstNonEmpty(sanitizeURLForDisplay(effProfile.UpstreamGemini), "(默认)"))
+		anthropicUp := firstNonEmpty(sanitizeURLForDisplay(effProfile.UpstreamAnthropic), sanitizeURLForDisplay(effUpstream))
+		if anthropicUp == "" {
+			anthropicUp = "[!] 未配置：Claude Code 等请求会被拒绝（400）"
 		}
+		geminiUp := firstNonEmpty(sanitizeURLForDisplay(effProfile.UpstreamGemini), sanitizeURLForDisplay(effUpstream))
+		if geminiUp == "" {
+			geminiUp = "[!] 未配置：Gemini CLI 等请求会被拒绝（400）"
+		}
+		fmt.Printf("    - 代理上游（你的客户端请求最终发往哪里）:\n")
+		fmt.Printf("        OpenAI    → %s\n", openAIUp)
+		fmt.Printf("        Anthropic → %s\n", anthropicUp)
+		fmt.Printf("        Gemini    → %s\n", geminiUp)
+		fmt.Printf("    - 接入指南:       docs/usage/proxy-quickstart.md（或 Web「透明代理透视」→「60 秒接入指南」）\n")
 		fmt.Printf("    - 表达策略:       mixed（高密度巴别语 / 关系·条件·约束）\n")
 		fmt.Printf("    - 领域表达目录:   %s (支持 ./domains 覆盖)\n", globalDomainsDir())
 		fmt.Printf("    - LRU 缓存池:     %s (上限 %d 条 / %d MiB，异步防抖落盘；校验缓存持久化=%t)\n", cacheFilePath(), maxCacheEntries, maxCacheBytesLimit()/(1024*1024), proxyValidationCachePersist)

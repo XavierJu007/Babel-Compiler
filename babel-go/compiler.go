@@ -537,6 +537,14 @@ func validateCompileResponse(ctx context.Context, req CompileReq, p, auditor, re
 				out.Audit = validationSummary(out.Validation)
 				return out, nil
 			}
+			if proxyNegativeCacheTTL > 0 && negativeCache.Get(validationRejectMemoKey(cacheKey)) {
+				out.Validation = newValidation("failed", validationMethodForMode(p.ValidationMode), "近期同一候选已被同一校验配置拒绝，已跳过重复校验")
+				out.Audit = validationSummary(out.Validation)
+				if req.StrictGate {
+					return out, &ValidationError{Validation: out.Validation}
+				}
+				return out, nil
+			}
 		}
 		var releaseAuditSem func()
 		if req.proxyPath {
@@ -562,12 +570,14 @@ func validateCompileResponse(ctx context.Context, req CompileReq, p, auditor, re
 		} else {
 			out.Validation = runValidationContext(ctx, auditor, req.Text, out.Compiled, req.RequiredKeywords)
 		}
-		// 只缓存通过的结论；error / not_run / failed 一律不缓存。
+		// 只缓存通过的结论；failed 仅写入代理拒绝负缓存；error / not_run 一律不缓存。
 		if cacheable && out.Validation.Status == "passed" {
 			validationCache.Put(cacheKey, cloneValidationResult(out.Validation), proxyValidationCacheTTL)
 			if proxyValidationCachePersist {
 				scheduleDiskCacheSave()
 			}
+		} else if cacheable && out.Validation.Status == "failed" && proxyNegativeCacheTTL > 0 {
+			negativeCache.Put(validationRejectMemoKey(cacheKey), proxyNegativeCacheTTL)
 		}
 	} else if len(req.RequiredKeywords) > 0 {
 		if issues := checkDeterministicInvariants(req.Text, out.Compiled, req.RequiredKeywords); len(issues) > 0 {
@@ -720,6 +730,11 @@ func doCompileContext(ctx context.Context, req CompileReq) (CompileResp, error) 
 	req = enableAutoParallelChunks(req)
 	if cacheKey == "" {
 		cacheKey = makeCacheKey(dialect, p, req.Text)
+	}
+	if useChunkedValidation(req) {
+		if chunks := selectChunksForReq(req); len(chunks) >= 2 {
+			return compileChunkedValidated(ctx, req, p, auditor, reader, dialect, cacheKey, chunks, chunkStreamHooks{}, startedAt)
+		}
 	}
 	readCandidate := func() (CompileResp, bool) {
 		now := time.Now().Unix()

@@ -104,7 +104,8 @@ func geminiHasCallerAuth(r *http.Request) bool {
 func geminiResolveTargetURL(r *http.Request, p Profile) (string, error) {
 	upstreamBase := resolveUpstreamBase(r, "gemini", p)
 	if upstreamBase == "" {
-		return "", fmt.Errorf("Gemini 代理需要 upstream_gemini / upstream_url 或 X-Upstream-BaseURL")
+		return "", fmt.Errorf("Babel 透明代理未配置 Gemini 上游（upstream_gemini / upstream_url），不知道把请求转发到哪里。修复：在 Web「模型配置中心」填写「Gemini 上游」（官方为 https://generativelanguage.googleapis.com），或运行 babel -profile %s -upstream-gemini https://generativelanguage.googleapis.com -save-config 后重启；也可用 babel wrap -- gemini 自动配置。也可在请求头携带 X-Upstream-BaseURL。%s",
+			firstNonEmpty(strings.TrimSpace(p.Name), "default"), proxyQuickstartDocHint)
 	}
 	targetURL, err := buildGeminiProxyURL(upstreamBase, r.URL.Path, r.URL.RawQuery)
 	if err != nil {

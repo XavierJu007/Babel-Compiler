@@ -119,6 +119,14 @@ Homebrew and Scoop package manifests are also provided in [packaging/](packaging
 
 ## Transparent proxy
 
+### 3-Step Setup (Start Here)
+
+1. **Start Babel**: run `./babel` (binds `127.0.0.1:8080–8099`, or `./babel -serve 127.0.0.1:15678`).
+2. **Configure two roles**: in Web "Model Settings", set your **compiler model** (cheap/fast model for compression & validation) and **upstream** (`upstream_openai` / `upstream_anthropic` / `upstream_gemini` or `upstream_url`, where your client actually sends requests; restart after saving).
+3. **Point your client at Babel**: run `babel wrap -- claude` (auto-derives upstreams), or set `ANTHROPIC_BASE_URL="http://127.0.0.1:15678"` / `OPENAI_BASE_URL="http://127.0.0.1:15678/v1"`.
+
+Full walkthrough & troubleshooting (Chinese): [Proxy Quickstart Guide](docs/usage/proxy-quickstart.md).
+
 Set a default `upstream_url` or dedicated per-protocol upstreams (`upstream_openai`, `upstream_anthropic`, `upstream_gemini` or CLI/env overrides) in Model Settings, then point your client at the corresponding local endpoint:
 
 | Protocol | Endpoint | Upstream authentication supplied by the caller | Behavior |
@@ -206,4 +214,4 @@ See [eval/README.md](eval/README.md) for all flags and reporting options.
 
 ## Documentation
 
-Guides in Chinese: [Domain library](docs/usage/domain-library.md) · [Token counting](docs/usage/token-counting.md) · [Design](docs/design/semantic-compression.md) · [Transport security](docs/security/transparent-proxy-review.md) · [Roadmap](docs/plans/ROADMAP.md). License: [MIT](LICENSE).
+Guides in Chinese: [Proxy Quickstart](docs/usage/proxy-quickstart.md) · [Domain library](docs/usage/domain-library.md) · [Token counting](docs/usage/token-counting.md) · [Design](docs/design/semantic-compression.md) · [Transport security](docs/security/transparent-proxy-review.md) · [Roadmap](docs/plans/ROADMAP.md). License: [MIT](LICENSE).

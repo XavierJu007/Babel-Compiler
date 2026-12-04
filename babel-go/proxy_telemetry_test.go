@@ -408,8 +408,8 @@ func TestProxySessionOverridesParallelChunkingAndTerminalLog(t *testing.T) {
 	if chunkGenCalls.Load() < 2 {
 		t.Fatalf("expected >= 2 parallel chunk generation calls inside proxy, got %d", chunkGenCalls.Load())
 	}
-	if auditCalls.Load() != 1 {
-		t.Fatalf("expected 1 audit call, got %d", auditCalls.Load())
+	if auditCalls.Load() != chunkGenCalls.Load() {
+		t.Fatalf("expected 1 pipelined audit call per chunk (%d), got %d", chunkGenCalls.Load(), auditCalls.Load())
 	}
 	if !sawNoThinking.Load() {
 		t.Fatal("expected CLI session override -disable-thinking/-reasoning-effort to propagate into proxy compiler calls")

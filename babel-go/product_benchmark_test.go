@@ -312,7 +312,7 @@ func TestSimulatedDeepSeekV41Flash2SecondLatencySLA(t *testing.T) {
 		t.Fatalf("JSON auto fast-path failed: res=%+v calls=%d dur=%v err=%v", jsonRes, llmCalls.Load(), jsonDur, err)
 	}
 
-	// 3) Multi-section Chinese SOP -> parallel chunks overlap 60ms latency (3*60ms chunks + 35ms audit < 165ms vs 215ms serial).
+	// 3) Multi-section Chinese SOP -> parallel chunks overlap 60ms latency (3*60ms chunks + 3*35ms pipelined audits < 165ms vs 315ms serial).
 	sec1 := "一、资格判定\n" + strings.Repeat("请检查请求权限与状态并保留操作记录以便追溯。\n", 20)
 	sec2 := "二、金额审批\n" + strings.Repeat("金额达到阈值时必须经过主管审批并记录时间。\n", 21)
 	sec3 := "三、异常处理\n" + strings.Repeat("发生限流超时时按照指数退避重试并告警。\n", 14)
@@ -329,8 +329,8 @@ func TestSimulatedDeepSeekV41Flash2SecondLatencySLA(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parallel SOP compile failed: %v", err)
 	}
-	if longRes.Strategy != "llm_parallel" || llmCalls.Load() != 4 {
-		t.Fatalf("expected llm_parallel with 3 chunk calls + 1 audit call (4 total), got strategy=%q calls=%d", longRes.Strategy, llmCalls.Load())
+	if longRes.Strategy != "llm_parallel" || llmCalls.Load() != 6 {
+		t.Fatalf("expected llm_parallel with 3 chunk calls + 3 pipelined audit calls (6 total), got strategy=%q calls=%d", longRes.Strategy, llmCalls.Load())
 	}
 	if longDur >= 165*time.Millisecond {
 		t.Fatalf("parallel chunking did not overlap latency effectively: elapsed=%v (serial would be >=215ms)", longDur)

@@ -742,16 +742,26 @@
 
     // ==================== 7. 编译与透明代理透视 ====================
     function switchTab(tab) {
-        const isCompiler = tab === 'compiler';
-        document.getElementById('viewCompiler').classList.toggle('hidden', !isCompiler);
-        document.getElementById('viewProxy').classList.toggle('hidden', isCompiler);
-
-        document.getElementById('tabBtnCompiler').classList.toggle('active', isCompiler);
-        document.getElementById('tabBtnProxy').classList.toggle('active', !isCompiler);
-        document.getElementById('tabBtnCompiler').setAttribute('aria-current', isCompiler ? 'page' : 'false');
-        document.getElementById('tabBtnProxy').setAttribute('aria-current', isCompiler ? 'false' : 'page');
-
-        if (!isCompiler) loadLogs();
+        const tabs = [
+            ['compiler', 'viewCompiler', 'tabBtnCompiler'],
+            ['proxy', 'viewProxy', 'tabBtnProxy'],
+            ['insights', 'viewInsights', 'tabBtnInsights']
+        ];
+        for (const [key, viewId, btnId] of tabs) {
+            const active = tab === key;
+            const viewEl = document.getElementById(viewId);
+            const btnEl = document.getElementById(btnId);
+            if (viewEl) viewEl.classList.toggle('hidden', !active);
+            if (btnEl) {
+                btnEl.classList.toggle('active', active);
+                btnEl.setAttribute('aria-current', active ? 'page' : 'false');
+            }
+        }
+        if (tab === 'proxy') loadLogs();
+        if (tab === 'insights' && typeof loadSavingsInsights === 'function') {
+            loadSavingsInsights();
+            if (typeof ensureInsightsAutoRefresh === 'function') ensureInsightsAutoRefresh();
+        }
     }
 
     function updateInputCount() {

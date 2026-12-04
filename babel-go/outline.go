@@ -25,7 +25,8 @@ type numberedOutlineLine struct {
 	start, end int // Byte span of the label itself, excluding punctuation.
 	body       string
 	family     string
-	number     int // Zero for Chinese labels; only Arabic labels feed numeric guards.
+	number     int  // Zero for Chinese labels; only Arabic labels feed numeric guards.
+	digitBody  bool // True when body starts with a digit (requires non-digit siblings in sequence).
 }
 
 // Multi-section prose has a fixed tree-format contract. This checks visible
@@ -265,8 +266,16 @@ func structuralNumberSpans(text string) [][2]int {
 				end++
 			}
 			if end-i >= 2 {
+				nonDigitCount := 0
 				for _, line := range lines[i:end] {
-					spans = append(spans, [2]int{line.start, line.end})
+					if !line.digitBody {
+						nonDigitCount++
+					}
+				}
+				if nonDigitCount >= 2 {
+					for _, line := range lines[i:end] {
+						spans = append(spans, [2]int{line.start, line.end})
+					}
 				}
 			}
 			i = end
@@ -295,11 +304,12 @@ func numberedOutlineLines(text string) []numberedOutlineLine {
 			number, _ := strconv.Atoi(label)
 			arabicLabel := label[0] >= '0' && label[0] <= '9'
 			first, _ := utf8.DecodeRuneInString(body)
+			digitBody := unicode.IsDigit(first)
 			start, stop := offset+loc[4], offset+loc[5]
-			if body != "" && !unicode.IsDigit(first) && !outlineDateOrUnitRE.MatchString(body) &&
+			if body != "" && (!digitBody || space != "") && !outlineDateOrUnitRE.MatchString(body) &&
 				!(arabicLabel && (punctuation == "." || punctuation == "．") && space == "") &&
 				!outlineSpanProtected(protected, start, stop) {
-				result = append(result, numberedOutlineLine{start, stop, body, line[loc[2]:loc[3]] + punctuation, number})
+				result = append(result, numberedOutlineLine{start, stop, body, line[loc[2]:loc[3]] + punctuation, number, digitBody})
 			}
 		}
 		offset = end + 1

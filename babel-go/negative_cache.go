@@ -7,7 +7,7 @@ import (
 )
 
 // negativeCache 记录「确定性低收益」的文本指纹，避免同一段长文反复消耗编译配额。
-// 只允许写入可复现的结果：未变短或结构未达标。
+// 只允许写入可复现的结果：未变短、结构未达标，或同一原文/候选被同一校验配置明确拒绝（failed）。
 // 429、5xx、超时与熔断属于瞬时状态，绝不能进入这里。
 type negativeCacheStore struct {
 	mu       sync.Mutex
