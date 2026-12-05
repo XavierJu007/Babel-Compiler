@@ -1,19 +1,20 @@
     // ==================== 0. 应用外壳：主题与底部状态栏 ====================
     const THEME_STORAGE_KEY = 'babel_theme';
-    const THEME_PREFERENCES = ['system', 'dark', 'light', 'night'];
+    const DEFAULT_THEME = 'night';
+    const THEME_PREFERENCES = ['night', 'dark', 'light', 'system'];
     let themeMediaQuery = null;
 
     function getThemePreference() {
-        let pref = 'system';
+        let pref = DEFAULT_THEME;
         try {
-            pref = localStorage.getItem(THEME_STORAGE_KEY) || 'system';
+            pref = localStorage.getItem(THEME_STORAGE_KEY) || DEFAULT_THEME;
         } catch (e) {}
-        return THEME_PREFERENCES.includes(pref) ? pref : 'system';
+        return THEME_PREFERENCES.includes(pref) ? pref : DEFAULT_THEME;
     }
 
     function resolveTheme(pref) {
         if (pref === 'system') {
-            return themeMediaQuery && themeMediaQuery.matches ? 'light' : 'dark';
+            return themeMediaQuery && themeMediaQuery.matches ? 'light' : DEFAULT_THEME;
         }
         return pref;
     }

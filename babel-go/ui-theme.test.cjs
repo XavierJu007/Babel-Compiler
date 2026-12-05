@@ -93,30 +93,35 @@ function setup({ prefersLight = false, storedTheme = null } = {}) {
     };
 }
 
-test('theme follows the system until the user picks dark, light or night, and the choice persists', () => {
-    const ui = setup({ prefersLight: false });
+test('theme defaults to night (previous style), keeps dark/light/system selectable, and persists', () => {
+    const ui = setup({ prefersLight: true });
     ui.context.initTheme();
     const root = ui.document.documentElement;
-    assert.equal(root.getAttribute('data-theme'), 'dark');
+    assert.equal(root.getAttribute('data-theme'), 'night');
+    assert.equal(ui.get('themeOpt-night').classList.contains('active'), true);
+
+    ui.context.setTheme('system');
+    assert.equal(root.getAttribute('data-theme'), 'light');
+    assert.equal(ui.storage.get('babel_theme'), 'system');
     assert.equal(ui.get('themeOpt-system').classList.contains('active'), true);
 
-    ui.media.matches = true;
-    ui.media.emit('change');
-    assert.equal(root.getAttribute('data-theme'), 'light');
-
-    ui.context.setTheme('night');
-    assert.equal(root.getAttribute('data-theme'), 'night');
-    assert.equal(ui.storage.get('babel_theme'), 'night');
-    assert.equal(ui.get('themeOpt-night').getAttribute('aria-pressed'), 'true');
-    assert.equal(ui.get('themeOpt-system').classList.contains('active'), false);
-
-    // An explicit theme ignores later system changes.
     ui.media.matches = false;
     ui.media.emit('change');
     assert.equal(root.getAttribute('data-theme'), 'night');
 
+    ui.context.setTheme('dark');
+    assert.equal(root.getAttribute('data-theme'), 'dark');
+    assert.equal(ui.storage.get('babel_theme'), 'dark');
+    assert.equal(ui.get('themeOpt-dark').getAttribute('aria-pressed'), 'true');
+    assert.equal(ui.get('themeOpt-system').classList.contains('active'), false);
+
+    // An explicit theme ignores later system changes.
+    ui.media.matches = true;
+    ui.media.emit('change');
+    assert.equal(root.getAttribute('data-theme'), 'dark');
+
     ui.context.setTheme('not-a-theme');
-    assert.equal(ui.storage.get('babel_theme'), 'night');
+    assert.equal(ui.storage.get('babel_theme'), 'dark');
 
     const reloaded = setup({ storedTheme: 'light', prefersLight: false });
     reloaded.context.initTheme();
@@ -125,7 +130,12 @@ test('theme follows the system until the user picks dark, light or night, and th
 
     const invalid = setup({ storedTheme: 'neon', prefersLight: true });
     invalid.context.initTheme();
-    assert.equal(invalid.document.documentElement.getAttribute('data-theme'), 'light');
+    assert.equal(invalid.document.documentElement.getAttribute('data-theme'), 'night');
+});
+
+test('stylesheet avoids pill/capsule border-radius bloat', () => {
+    const css = fs.readFileSync(path.join(__dirname, 'ui', 'styles.css'), 'utf8');
+    assert.doesNotMatch(css, /border-radius:\s*999(?:9)?px/);
 });
 
 test('sidebar navigation shows one page at a time and settings/domains return to the last work page', () => {

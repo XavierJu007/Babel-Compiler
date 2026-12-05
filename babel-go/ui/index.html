@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="night">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -8,20 +8,23 @@
     <script>
         // 在样式渲染前确定主题，避免首屏闪烁。
         (function () {
-            var theme = 'dark';
+            var theme = 'night';
             try {
-                var pref = localStorage.getItem('babel_theme') || 'system';
+                var pref = localStorage.getItem('babel_theme') || 'night';
                 theme = pref === 'system'
-                    ? (window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark')
+                    ? (window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'night')
                     : pref;
             } catch (e) {}
-            if (['dark', 'light', 'night'].indexOf(theme) < 0) theme = 'dark';
+            if (['night', 'dark', 'light'].indexOf(theme) < 0) theme = 'night';
             document.documentElement.setAttribute('data-theme', theme);
         })();
     </script>
     <link rel="stylesheet" href="/ui/styles.css">
 </head>
 <body>
+<div class="ambient-poster" aria-hidden="true">
+    <img src="/assets/babel-poster.png" alt="" decoding="async">
+</div>
 <div class="app">
 
 <!-- ==================== 侧栏导航 ==================== -->
@@ -724,17 +727,17 @@
             <p class="card-desc">主题只保存在当前浏览器。</p>
         </div>
         <div class="theme-options" role="group" aria-label="主题">
-            <button id="themeOpt-system" type="button" class="theme-option" aria-pressed="false" onclick="setTheme('system')">
-                <span class="theme-swatch swatch-system" aria-hidden="true"></span><span>跟随系统</span>
+            <button id="themeOpt-night" type="button" class="theme-option" aria-pressed="false" onclick="setTheme('night')">
+                <span class="theme-swatch swatch-night" aria-hidden="true"></span><span>星夜（默认）</span>
             </button>
             <button id="themeOpt-dark" type="button" class="theme-option" aria-pressed="false" onclick="setTheme('dark')">
-                <span class="theme-swatch swatch-dark" aria-hidden="true"></span><span>深色</span>
+                <span class="theme-swatch swatch-dark" aria-hidden="true"></span><span>深黑</span>
             </button>
             <button id="themeOpt-light" type="button" class="theme-option" aria-pressed="false" onclick="setTheme('light')">
                 <span class="theme-swatch swatch-light" aria-hidden="true"></span><span>浅色</span>
             </button>
-            <button id="themeOpt-night" type="button" class="theme-option" aria-pressed="false" onclick="setTheme('night')">
-                <span class="theme-swatch swatch-night" aria-hidden="true"></span><span>星夜</span>
+            <button id="themeOpt-system" type="button" class="theme-option" aria-pressed="false" onclick="setTheme('system')">
+                <span class="theme-swatch swatch-system" aria-hidden="true"></span><span>跟随系统</span>
             </button>
         </div>
     </section>
