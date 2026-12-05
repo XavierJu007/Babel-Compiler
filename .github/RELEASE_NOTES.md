@@ -1,23 +1,22 @@
-## v1.4.0 — 压缩效果与速度升级、透明代理交互式接入向导与「节省看板」可视化 / Compression & Speed Upgrades, Interactive Proxy Guide & Savings Insights
+## v1.5.0 — UI 架构重构、零胶囊细线扁平布局与 AI 零门槛接入引导 / UI Architecture Overhaul, Zero-Capsule Hairline Layout & AI Setup Runbook
 
 ### 更新亮点 / Highlights
 
-- **压缩效果与流式速度升级 / Compression Quality & Streaming Speed**:
-  - **长文档分块校验与流水线并发 / Parallel Chunk Compilation & Streaming Validation**: [babel-go/chunk_compile.go](babel-go/chunk_compile.go)、[babel-go/chunk_validate.go](babel-go/chunk_validate.go) 与 [babel-go/compile_stream.go](babel-go/compile_stream.go) 支持长提示词分块并行编译与逐块等义校验，仅回退未通过校验的局部块，同时提供大纲摘要压缩（[babel-go/outline.go](babel-go/outline.go)）与 `local_fast` 本地 `<1ms` 快路径。
-  - **高密度方言与缓存加速 / High-Density Dialects & Cache Acceleration**: 优化 [babel-go/dialects.go](babel-go/dialects.go)、[babel-go/validation_cache.go](babel-go/validation_cache.go) 与 [babel-go/negative_cache.go](babel-go/negative_cache.go)，减少重复调用与冷启动等待。
-- **透明代理优化与内置交互式「接入向导」 / Transparent Proxy & In-App Interactive Connection Guide**:
-  - **`babel wrap` 自动继承上游与复用实例 / Upstream Auto-Inheritance & Instance Reuse**: [babel-go/cli_wrap.go](babel-go/cli_wrap.go) 自动沿用原上游环境变量或官方默认地址，并与 `babel wrap -serve <host:port> -- <cli>` 协同复用运行中代理。
-  - **零翻文档的 3 步交互式向导 / Zero-Doc 3-Step Interactive Guide**: [babel-go/ui/proxy.js](babel-go/ui/proxy.js) 与 [babel-go/server.go](babel-go/server.go)（`/api/logs` 新增 `setup` 实时状态）提供按客户端（Claude Code / Codex CLI / Gemini CLI / Cursor·Cline·Cherry Studio / Python·Node SDK / curl）和操作系统（macOS·Linux / Windows PowerShell）分步引导、上游空值一键预填（保存即生效）、首请求确认与内置 FAQ；完整文字手册见 [docs/usage/proxy-quickstart.md](docs/usage/proxy-quickstart.md)。
-- **「Babel Night」视觉重构与「节省看板」可视化 / Babel Night UI Redesign & Savings Insights**:
-  - **暗夜星穹主题 / Babel Night Theme**: [babel-go/ui/index.html](babel-go/ui/index.html) 与 [babel-go/ui/styles.css](babel-go/ui/styles.css) 对齐 [babel-poster.png](babel-go/assets/babel-poster.png) 深靛蓝星空与薰衣草/冰蓝光效，收敛导航栏与折叠低频策略面板。
-  - **「节省看板」（`1h` / `24h` / `7d`）/ Savings Insights Dashboard**: [babel-go/savings_history.go](babel-go/savings_history.go) 与 [babel-go/ui/insights.js](babel-go/ui/insights.js) 按编译台、透明代理实省（仅上游 2xx 采用）与 Dry-Run 潜在可省分账统计并持久化至 `~/.babel_savings.json`，提供 Token 流向比例条、「累计节省 / 每段明细」双模式图表与悬停详情提示卡。
+- **全新侧边栏外壳与零胶囊扁平视觉架构 / Sidebar Shell & Zero-Capsule Hairline UI**:
+  - **独立页面架构与全新图标 / Sidebar Navigation & New Raster Logo**: [babel-go/ui/index.html](babel-go/ui/index.html)、[babel-go/ui/shell.js](babel-go/ui/shell.js) 与 [babel-go/web_assets.go](babel-go/web_assets.go) 将顶部导航重构为左侧栏（`编译` / `透明代理` / `节省看板` / `领域库` / `设置`）与底部实时服务状态栏；「设置」与「领域库」升级为独立页面，并更换全新深浅双色光栅 Logo（`babel-logo-dark.png` / `babel-logo-light.png`）。
+  - **全站零胶囊、无悬浮卡片堆叠 / Zero-Capsule Hairline Layout Across All Pages**: [babel-go/ui/styles.css](babel-go/ui/styles.css) 清除全站 `999px` 胶囊元素与多余的悬浮圆角卡片，全 5 页统一采用 `1px` 细线分屏/分隔、下划线 Tab 与排版指标流。
+  - **三套主题可选 + 默认「星夜」视觉 / Three Themes with Night Default**: 默认启用深蓝星夜（`night`）视觉风格（含海报氛围光层与紫青渐变主操作按钮），并保留曜黑纯黑（`dark`）、浅色（`light`）与跟随系统（`system`）在「设置 → 外观」中自由切换。
+- **把项目链接发给 AI 即可自动配通透明代理 / AI-Assisted Zero-Friction Proxy Setup**:
+  - **仓库级 AI 操作手册 [`AGENTS.md`](AGENTS.md)**: 把仓库链接直接交给 Claude Code / Codex / Cursor / ChatGPT 等 AI 助手时，AI 将按步骤询问客户端与上游、下载校验对应平台 Release、保存配置、启动代理、配置客户端并执行 `babel doctor` 自检。
+  - **页内「复制给 AI 的配置提示词」 / In-App Copy Setup Prompt for AI**: [babel-go/ui/proxy.js](babel-go/ui/proxy.js) 在透明代理「接入向导」中提供一键复制按钮，自动填入本机实时端口、所选客户端/终端系统与上游状态（不含任何密钥）。
+  - **精简版中英文 README / Slimmed READMEs**: [README.md](README.md) 与 [README.zh-CN.md](README.zh-CN.md) 聚焦核心定位、安装与透明代理接入，长篇设计说明归档至 `docs/reference/`。
 
 ---
 
 ### 回归验证 / Regression Verification
 
 - `go vet ./...` 与 `go test ./... -count=1`（`babel-go`、`cmd/babel-release`、`internal/evalrun`）全量通过。
-- `node --test babel-go/ui.test.cjs babel-go/ui-theme.test.cjs` **86 / 86 PASS**。
+- `node --test babel-go/ui.test.cjs babel-go/ui-theme.test.cjs` **88 / 88 PASS**。
 
 ---
 
@@ -27,12 +26,12 @@ Windows、macOS 和 Linux 均提供 `amd64` / `arm64` 独立便携安装包。�
 
 | 系统 / System | 安装包 / Package | 说明 / Notes |
 | :--- | :--- | :--- |
-| **macOS Apple Silicon (桌面安装)** | `babel_v1.4.0_macos_arm64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
-| **macOS Intel (桌面安装)** | `babel_v1.4.0_macos_amd64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
-| **macOS Apple Silicon (CLI)** | `babel_v1.4.0_macos_arm64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
-| **macOS Intel (CLI)** | `babel_v1.4.0_macos_amd64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
-| **Windows x64 / ARM64** | `babel_v1.4.0_windows_amd64.zip` / `babel_v1.4.0_windows_arm64.zip` | 解压后双击带图标的 `babel.exe` 运行或命令行调用 |
-| **Linux x86-64 / ARM64** | `babel_v1.4.0_linux_amd64.tar.gz` / `babel_v1.4.0_linux_arm64.tar.gz` | 解压后在终端运行 `./babel` |
+| **macOS Apple Silicon (桌面安装)** | `babel_v1.5.0_macos_arm64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
+| **macOS Intel (桌面安装)** | `babel_v1.5.0_macos_amd64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
+| **macOS Apple Silicon (CLI)** | `babel_v1.5.0_macos_arm64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
+| **macOS Intel (CLI)** | `babel_v1.5.0_macos_amd64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
+| **Windows x64 / ARM64** | `babel_v1.5.0_windows_amd64.zip` / `babel_v1.5.0_windows_arm64.zip` | 解压后双击带图标的 `babel.exe` 运行或命令行调用 |
+| **Linux x86-64 / ARM64** | `babel_v1.5.0_linux_amd64.tar.gz` / `babel_v1.5.0_linux_arm64.tar.gz` | 解压后在终端运行 `./babel` |
 
 ### macOS 自签名与首次启动说明 / macOS Self-Signing (`6wyndoIin`)
 
