@@ -1,7 +1,7 @@
 class BabelCompiler < Formula
   desc "Semantic prompt compiler & self-explanatory transparent LLM proxy"
   homepage "https://github.com/XavierJu007/Babel-Compiler"
-  version "1.5.0"
+  version "1.6.0"
   license "MIT"
 
   on_macos do

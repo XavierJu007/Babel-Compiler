@@ -1,22 +1,23 @@
-## v1.5.0 — UI 架构重构、零胶囊细线扁平布局与 AI 零门槛接入引导 / UI Architecture Overhaul, Zero-Capsule Hairline Layout & AI Setup Runbook
+## v1.6.0 — 支持 `0.0.0.0` 局域网访问、无桌面 Linux 终端体验优化与 Docker 端口映射增强 / `0.0.0.0` LAN Access, Headless Linux UX & Docker Port Mapping
 
 ### 更新亮点 / Highlights
 
-- **全新侧边栏外壳与零胶囊扁平视觉架构 / Sidebar Shell & Zero-Capsule Hairline UI**:
-  - **独立页面架构与全新图标 / Sidebar Navigation & New Raster Logo**: [babel-go/ui/index.html](babel-go/ui/index.html)、[babel-go/ui/shell.js](babel-go/ui/shell.js) 与 [babel-go/web_assets.go](babel-go/web_assets.go) 将顶部导航重构为左侧栏（`编译` / `透明代理` / `节省看板` / `领域库` / `设置`）与底部实时服务状态栏；「设置」与「领域库」升级为独立页面，并更换全新深浅双色光栅 Logo（`babel-logo-dark.png` / `babel-logo-light.png`）。
-  - **全站零胶囊、无悬浮卡片堆叠 / Zero-Capsule Hairline Layout Across All Pages**: [babel-go/ui/styles.css](babel-go/ui/styles.css) 清除全站 `999px` 胶囊元素与多余的悬浮圆角卡片，全 5 页统一采用 `1px` 细线分屏/分隔、下划线 Tab 与排版指标流。
-  - **三套主题可选 + 默认「星夜」视觉 / Three Themes with Night Default**: 默认启用深蓝星夜（`night`）视觉风格（含海报氛围光层与紫青渐变主操作按钮），并保留曜黑纯黑（`dark`）、浅色（`light`）与跟随系统（`system`）在「设置 → 外观」中自由切换。
-- **把项目链接发给 AI 即可自动配通透明代理 / AI-Assisted Zero-Friction Proxy Setup**:
-  - **仓库级 AI 操作手册 [`AGENTS.md`](AGENTS.md)**: 把仓库链接直接交给 Claude Code / Codex / Cursor / ChatGPT 等 AI 助手时，AI 将按步骤询问客户端与上游、下载校验对应平台 Release、保存配置、启动代理、配置客户端并执行 `babel doctor` 自检。
-  - **页内「复制给 AI 的配置提示词」 / In-App Copy Setup Prompt for AI**: [babel-go/ui/proxy.js](babel-go/ui/proxy.js) 在透明代理「接入向导」中提供一键复制按钮，自动填入本机实时端口、所选客户端/终端系统与上游状态（不含任何密钥）。
-  - **精简版中英文 README / Slimmed READMEs**: [README.md](README.md) 与 [README.zh-CN.md](README.zh-CN.md) 聚焦核心定位、安装与透明代理接入，长篇设计说明归档至 `docs/reference/`。
+- **可选局域网监听与自定义端口 / Opt-In `0.0.0.0` LAN Listening & Custom Ports**:
+  - **默认仍保持本机安全环回，按需一键放开局域网 / Safe Loopback by Default, Opt-In LAN Access**: 不带参数或普通启动仍默认绑定 `127.0.0.1:8080–8099`；显式传入 `-serve 0.0.0.0:18080`、`-serve :18080`、`-serve <本机/私有LAN IP>:<端口>`、`-lan` 快捷开关或环境变量 `BABEL_SERVE_ADDR` 时，支持在可信局域网内开放控制台与透明代理（仍禁止直接绑定公网 IP 或任意域名）。
+  - **严格保留安全边界 / Security Boundaries Intact**: 在 `0.0.0.0` / LAN 模式下依然严格校验 `Host`（仅放行字面量 IP、`localhost`、本机 Hostname/`.local` 及显式配置的 `BABEL_ALLOWED_HOSTS`，拦截 `rebind.attacker.example` 等 DNS Rebinding 域名并拒绝 `*` 通配）、同源 `Origin` / `Sec-Fetch-Site` 跨站 CSRF 拦截，以及针对 `0.0.0.0` 与本机局域网网卡 IP 的代理自环拦截；IPv4 通配绑定显式使用 `tcp4` 避免端口占用静默降级。
+  - **全工具链无缝适配 / Full CLI & Service Parity**: `babel doctor`、`babel -proxy-status`、`babel wrap`、`babel service print/install` 及 `/healthz`（新增 `listen.addr` / `listen.mode` / `listen.lan_urls`）均完整支持通配 `0.0.0.0` 与私有局域网地址探测与凭据签名校验。
+- **无桌面 Linux 终端友好引导 / Headless Linux Terminal Experience**:
+  - **自动识别无桌面 Linux 并输出即用局域网 URL / Auto-Detect Headless Linux & Ready-to-Open URLs**: 检测到无桌面环境（无 `DISPLAY` / `WAYLAND_DISPLAY`）时自动跳过桌面浏览器拉起，在启动横幅自动发现并打印可直接用其他设备打开的 `http://<局域网IP>:<端口>`、配套客户端环境变量示例、可信内网安全提示以及 SSH 端口转发备选命令。
+- **Docker 与 Compose 跨平台开箱即用 / Cross-Platform Docker & Compose Defaults**:
+  - [Dockerfile](Dockerfile) 改为 `ENTRYPOINT ["/usr/local/bin/babel"]` + `CMD ["-serve", "0.0.0.0:8080"]`，[docker-compose.yml](docker-compose.yml) 默认采用 `127.0.0.1:8080:8080` 宿主机环回端口映射（在 Linux / macOS / Windows 上开箱即用），并提供一行切换 `0.0.0.0:18080:8080` 与 `BABEL_ALLOWED_HOSTS` 的局域网示例。
 
 ---
 
 ### 回归验证 / Regression Verification
 
-- `go vet ./...` 与 `go test ./... -count=1`（`babel-go`、`cmd/babel-release`、`internal/evalrun`）全量通过。
+- `go vet ./...` 与 `go test ./... -count=1`（`babel-go`、`cmd/babel-release`、`internal/evalrun`）全量通过，新增 `0.0.0.0` / LAN 监听守卫、DNS Rebinding / CSRF 拦截、自环防护、`doctor` / `-proxy-status` / `service` 单元测试。
 - `node --test babel-go/ui.test.cjs babel-go/ui-theme.test.cjs` **88 / 88 PASS**。
+- 实机 `0.0.0.0` 局域网冒烟验证通过（IPv4 端口冲突快速失败、LAN IP 同源访问 200、跨站 CSRF 403、DNS Rebinding 403、`doctor` 与 `-proxy-status` 全通过）。
 
 ---
 
@@ -26,12 +27,12 @@ Windows、macOS 和 Linux 均提供 `amd64` / `arm64` 独立便携安装包。�
 
 | 系统 / System | 安装包 / Package | 说明 / Notes |
 | :--- | :--- | :--- |
-| **macOS Apple Silicon (桌面安装)** | `babel_v1.5.0_macos_arm64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
-| **macOS Intel (桌面安装)** | `babel_v1.5.0_macos_amd64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
-| **macOS Apple Silicon (CLI)** | `babel_v1.5.0_macos_arm64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
-| **macOS Intel (CLI)** | `babel_v1.5.0_macos_amd64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
-| **Windows x64 / ARM64** | `babel_v1.5.0_windows_amd64.zip` / `babel_v1.5.0_windows_arm64.zip` | 解压后双击带图标的 `babel.exe` 运行或命令行调用 |
-| **Linux x86-64 / ARM64** | `babel_v1.5.0_linux_amd64.tar.gz` / `babel_v1.5.0_linux_arm64.tar.gz` | 解压后在终端运行 `./babel` |
+| **macOS Apple Silicon (桌面安装)** | `babel_v1.6.0_macos_arm64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
+| **macOS Intel (桌面安装)** | `babel_v1.6.0_macos_amd64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
+| **macOS Apple Silicon (CLI)** | `babel_v1.6.0_macos_arm64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
+| **macOS Intel (CLI)** | `babel_v1.6.0_macos_amd64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
+| **Windows x64 / ARM64** | `babel_v1.6.0_windows_amd64.zip` / `babel_v1.6.0_windows_arm64.zip` | 解压后双击带图标的 `babel.exe` 运行或命令行调用 |
+| **Linux x86-64 / ARM64** | `babel_v1.6.0_linux_amd64.tar.gz` / `babel_v1.6.0_linux_arm64.tar.gz` | 解压后在终端运行 `./babel`（无桌面可用 `./babel -lan` 或 `./babel -serve 0.0.0.0:18080`） |
 
 ### macOS 自签名与首次启动说明 / macOS Self-Signing (`6wyndoIin`)
 
