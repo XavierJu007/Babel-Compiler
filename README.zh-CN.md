@@ -63,7 +63,7 @@ go build -o bin/babel ./babel-go
 
 客户端保留自己的 API Key 或登录方式，Babel 原样转发，绝不借用编译模型的 Key。
 
-1. **固定端口启动**：`./babel -serve 127.0.0.1:8080`（`babel wrap` 与 `babel doctor` 默认都用 8080）。
+1. **固定端口启动**：`./babel -serve 127.0.0.1:8080`（`babel wrap` 与 `babel doctor` 默认都用 8080）。如需**局域网访问**或在**无桌面 Linux 终端**里方便用其他设备打开控制台，运行 `./babel -lan` 或 `./babel -serve 0.0.0.0:18080`（简写 `-serve :18080`），启动后会自动打印可直接访问的 `http://<局域网IP>:<端口>` 地址（仍保留 DNS Rebinding 与跨站拦截，请勿直接暴露公网）。
 2. **填写上游**：在「设置」页填客户端原本访问的 Anthropic / OpenAI / Gemini 地址（官方或中转站），保存即生效。OpenAI 协议客户端务必填「OpenAI 上游」，否则请求会被转发到编译模型地址。
 3. **让客户端指向 Babel**：
 
@@ -84,7 +84,9 @@ go build -o bin/babel ./babel-go
 ## 常用命令
 
 ```bash
-./babel -serve 127.0.0.1:8080            # 固定端口启动控制台与代理
+./babel -serve 127.0.0.1:8080            # 固定端口启动控制台与代理（默认仅本机）
+./babel -serve 0.0.0.0:18080             # 局域网 / 无桌面 Linux 服务器监听（自动打印局域网 URL）
+./babel -lan                             # 快捷开启局域网监听（0.0.0.0:8080–8099）
 ./babel wrap -- claude                    # 让命令行客户端经由 Babel 运行
 ./babel doctor -json                      # 只读体检
 ./babel -f prompt.md -gate -o out.txt     # 严格校验编译文件

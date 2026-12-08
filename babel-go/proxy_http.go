@@ -10,6 +10,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"slices"
@@ -766,26 +767,24 @@ func normalizePortNumber(port string) string {
 	return strconv.Itoa(n)
 }
 
-func normalizeLoopbackAuthority(rawHost, rawPort string) (string, string, bool) {
+func normalizeSelfTargetAuthority(rawHost, rawPort string) (netip.Addr, string, bool) {
 	host := strings.ToLower(strings.TrimSpace(rawHost))
 	if host == "" {
-		return "", "", false
+		return netip.Addr{}, "", false
 	}
+	var addr netip.Addr
 	if strings.EqualFold(host, "localhost") {
-		host = "127.0.0.1"
-	} else if addr, ok := parseOutboundIP(host); ok {
-		if !addr.IsLoopback() {
-			return "", "", false
-		}
-		host = addr.String()
+		addr = netip.MustParseAddr("127.0.0.1")
+	} else if parsed, ok := parseOutboundIP(host); ok {
+		addr = parsed.WithZone("").Unmap()
 	} else {
-		return "", "", false
+		return netip.Addr{}, "", false
 	}
 	port := normalizePortNumber(rawPort)
 	if port == "" {
-		return "", "", false
+		return netip.Addr{}, "", false
 	}
-	return host, port, true
+	return addr, port, true
 }
 
 func isProxySelfTarget(r *http.Request, targetURL string) bool {
@@ -804,19 +803,33 @@ func isProxySelfTarget(r *http.Request, targetURL string) bool {
 			targetPort = "80"
 		}
 	}
-	targetHost, normTargetPort, ok := normalizeLoopbackAuthority(u.Hostname(), targetPort)
+	targetIP, normTargetPort, ok := normalizeSelfTargetAuthority(u.Hostname(), targetPort)
 	if !ok {
 		return false
 	}
-	// 1. Check actual TCP listener address from server context (immune to Host alias/zero-padding).
-	if localAddr, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && localAddr != nil {
-		if lHost, lPort, splitErr := net.SplitHostPort(localAddr.String()); splitErr == nil {
-			if normLHost, normLPort, lOK := normalizeLoopbackAuthority(lHost, lPort); lOK {
-				if targetHost == normLHost && normTargetPort == normLPort {
-					return true
-				}
-			}
+	// 1. Check bound server listener address and actual TCP connection address (immune to Host alias/zero-padding).
+	matchListenerAddr := func(raw string) bool {
+		if raw == "" {
+			return false
 		}
+		lHost, lPort, splitErr := net.SplitHostPort(raw)
+		if splitErr != nil {
+			return false
+		}
+		lIP, normLPort, lOK := normalizeSelfTargetAuthority(lHost, lPort)
+		if !lOK || normTargetPort != normLPort {
+			return false
+		}
+		if lIP.IsUnspecified() {
+			return targetIP.IsLoopback() || targetIP == lIP || isLocalInterfaceIP(targetIP)
+		}
+		return targetIP == lIP
+	}
+	if listenAddr, ok := r.Context().Value(serverListenAddrCtxKey).(string); ok && matchListenerAddr(listenAddr) {
+		return true
+	}
+	if localAddr, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && localAddr != nil && matchListenerAddr(localAddr.String()) {
+		return true
 	}
 	// 2. Fallback to incoming request Host header (covers httptest/unit tests without LocalAddrContextKey).
 	if strings.TrimSpace(r.Host) == "" {
@@ -826,14 +839,16 @@ func isProxySelfTarget(r *http.Request, targetURL string) bool {
 	if !ok {
 		return false
 	}
-	if r.TLS != nil && !strings.Contains(r.Host, ":") {
-		reqPort = "443"
+	if r.TLS != nil {
+		if _, _, splitErr := net.SplitHostPort(r.Host); splitErr != nil {
+			reqPort = "443"
+		}
 	}
-	normReqHost, normReqPort, ok := normalizeLoopbackAuthority(reqHost, reqPort)
+	reqIP, normReqPort, ok := normalizeSelfTargetAuthority(reqHost, reqPort)
 	if !ok {
 		return false
 	}
-	return targetHost == normReqHost && normTargetPort == normReqPort
+	return targetIP == reqIP && normTargetPort == normReqPort
 }
 
 // buildV1PassthroughURL maps an arbitrary /v1/... request path onto upstreamBase
@@ -890,6 +905,9 @@ func copyProxyRequestHeadersForProtocol(dst, src http.Header, protocol string) {
 
 func proxyForwardContext(r *http.Request) context.Context {
 	ctx := r.Context()
+	if listenAddr, ok := ctx.Value(serverListenAddrCtxKey).(string); ok && strings.TrimSpace(listenAddr) != "" {
+		return withProxyLocalAddr(ctx, listenAddr)
+	}
 	if la, ok := ctx.Value(http.LocalAddrContextKey).(net.Addr); ok && la != nil {
 		return withProxyLocalAddr(ctx, la.String())
 	}

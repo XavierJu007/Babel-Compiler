@@ -8,7 +8,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -74,7 +73,8 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 	fs.SetOutput(stderr)
 
 	showVersion := fs.Bool("version", false, "显示版本、提交和构建平台后退出")
-	serveAddr := fs.String("serve", "", "指定 Web/API/代理服务地址 (留空则自动探测可用端口)")
+	serveAddr := fs.String("serve", "", "指定 Web/API/代理服务地址（默认 127.0.0.1:8080；填 0.0.0.0:18080 或 :18080 可开启局域网访问；也可通过 BABEL_SERVE_ADDR 设置）")
+	lanMode := fs.Bool("lan", false, "快捷开启局域网监听（等同于 -serve 0.0.0.0:<可用端口>，方便无桌面 Linux 或局域网设备打开控制台）")
 	appMode := fs.Bool("app", false, "以桌面应用模式启动并自动打开浏览器")
 	profileName := fs.String("profile", "", "指定使用的已保存配置方案名称")
 	mode := fs.String("m", defaultDialectName, "已弃用，仅兼容旧内置名称；当前固定使用混合表达，无需指定")
@@ -355,22 +355,27 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 	}
 
 	buildServerOpts := func(autoOpen bool) serverStartOpts {
+		preferred := strings.TrimSpace(*serveAddr)
+		if !serveProvided && preferred == "" {
+			preferred = strings.TrimSpace(os.Getenv("BABEL_SERVE_ADDR"))
+		}
 		return serverStartOpts{
-			PreferredAddr:     strings.TrimSpace(*serveAddr),
-			AutoOpen:          autoOpen,
-			Quiet:             *quiet,
-			DefaultProfile:    strings.TrimSpace(*profileName),
-			UpstreamURL:       upstreamURLOverride,
-			UpstreamOpenAI:    upstreamOpenAIOverride,
-			UpstreamAnthropic: upstreamAnthropicOverride,
-			UpstreamGemini:    upstreamGeminiOverride,
-			DisableThinking:   disableThinkingOverride,
-			ReasoningEffort:   reasoningEffortOverride,
-			DryRun:            dryRunOverride,
-			CompileBudget:     compileBudgetOverride,
-			AsyncWarmup:       asyncWarmupOverride,
-			LocalFastPath:     localFastOverride,
-			SkipCacheControl:    skipCacheControlOverride,
+			PreferredAddr:        preferred,
+			LANMode:              *lanMode,
+			AutoOpen:             autoOpen,
+			Quiet:                *quiet,
+			DefaultProfile:       strings.TrimSpace(*profileName),
+			UpstreamURL:          upstreamURLOverride,
+			UpstreamOpenAI:       upstreamOpenAIOverride,
+			UpstreamAnthropic:    upstreamAnthropicOverride,
+			UpstreamGemini:       upstreamGeminiOverride,
+			DisableThinking:      disableThinkingOverride,
+			ReasoningEffort:      reasoningEffortOverride,
+			DryRun:               dryRunOverride,
+			CompileBudget:        compileBudgetOverride,
+			AsyncWarmup:          asyncWarmupOverride,
+			LocalFastPath:        localFastOverride,
+			SkipCacheControl:     skipCacheControlOverride,
 			CompressDeveloper:    compressDeveloperOverride,
 			CompressToolResults:  compressToolResultsOverride,
 			DefaultDomains:       proxyDomainsOverride,
@@ -378,7 +383,7 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 		}
 	}
 
-	if serveProvided || *appMode {
+	if serveProvided || *appMode || *lanMode {
 		if err := startServerWithOptions(buildServerOpts(*appMode)); err != nil {
 			return writeCLIError(stderr, stdout, *jsonOut, err.Error())
 		}
@@ -908,13 +913,13 @@ func runCLIListProfiles(jsonOut bool, stdout io.Writer) int {
 func runCLIProxyStatus(serveAddr string, jsonOut bool, stdout, stderr io.Writer) int {
 	rawAddr := strings.TrimSpace(serveAddr)
 	if rawAddr == "" {
-		rawAddr = "127.0.0.1:8080"
+		rawAddr = firstNonEmpty(strings.TrimSpace(os.Getenv("BABEL_SERVE_ADDR")), "127.0.0.1:8080")
 	}
-	host, port, err := loopbackListenAddress(rawAddr)
+	dialAddr, _, err := localProbeAddress(rawAddr)
 	if err != nil {
 		return writeCLIError(stderr, stdout, jsonOut, err.Error())
 	}
-	targetURL := "http://" + net.JoinHostPort(host, port) + "/healthz"
+	targetURL := "http://" + dialAddr + "/healthz"
 	client := newOutboundHTTPClient(5 * time.Second)
 	resp, err := client.Get(targetURL)
 	if err != nil {
@@ -951,6 +956,11 @@ func runCLIProxyStatus(serveAddr string, jsonOut bool, stdout, stderr io.Writer)
 	var status struct {
 		Status  string `json:"status"`
 		Version string `json:"version"`
+		Listen  struct {
+			Addr    string   `json:"addr"`
+			Mode    string   `json:"mode"`
+			LANURLs []string `json:"lan_urls"`
+		} `json:"listen"`
 		Profile struct {
 			Name              string `json:"name"`
 			Model             string `json:"model"`
@@ -1033,7 +1043,14 @@ func runCLIProxyStatus(serveAddr string, jsonOut bool, stdout, stderr io.Writer)
 		upstreamDisplay = "(默认沿用编译器 base_url)"
 	}
 
-	fmt.Fprintf(stdout, "[OK] Babel 代理运行中: http://%s (%s / %s)\n", net.JoinHostPort(host, port), status.Status, firstNonEmpty(status.Version, "dev"))
+	fmt.Fprintf(stdout, "[OK] Babel 代理运行中: http://%s (%s / %s)\n", dialAddr, status.Status, firstNonEmpty(status.Version, "dev"))
+	if status.Listen.Mode == "lan" {
+		if len(status.Listen.LANURLs) > 0 {
+			fmt.Fprintf(stdout, "  局域网地址: %s (监听 %s)\n", strings.Join(status.Listen.LANURLs, " · "), status.Listen.Addr)
+		} else if status.Listen.Addr != "" {
+			fmt.Fprintf(stdout, "  监听模式: lan (%s)\n", status.Listen.Addr)
+		}
+	}
 	if status.Profile.Name != "" || status.Profile.Model != "" {
 		fmt.Fprintf(stdout, "  生效方案: %s | model=%s | disable_thinking=%t | encoding=%s\n",
 			firstNonEmpty(status.Profile.Name, "default"), status.Profile.Model, status.Profile.DisableThinking, status.Profile.TokenEncoding)

@@ -95,15 +95,15 @@ Homebrew（macOS/Linux）与 Scoop（Windows）打包清单位于 [packaging/](.
 1. **便宜/本地免费编译器 -> 昂贵主力消费模型**：编译器和校验器配置本地 Ollama（如 `qwen2.5:7b`，边际成本接近 0）或极低价小模型（`gpt-4o-mini` / `deepseek-chat`），而实际业务/Agent 流量调用 Claude Sonnet/Opus 或 GPT-5。
 2. **多轮 Agent 摊薄编译成本**：Claude Code、Codex 与多工具 MCP 对话中，冗长的 `system` 提示词和 `tools` JSON Schema 在几十上百轮里高度重复。Babel 在后台异步预热（`async_warmup`）并验证一次后，后续请求全部走内存双缓存快路径（接近 0 ms 额外延迟，零重复编译调用）。
 
-## Docker Sidecar 部署
+## Docker 部署
 
-出于安全边界设计，Babel 仅绑定环回地址（`127.0.0.1:8080`），避免本地凭据与 Prompt 暴露到局域网：
+容器内默认监听 `0.0.0.0:8080`，而 [docker-compose.yml](../../docker-compose.yml) 默认仅映射到宿主机环回端口（`127.0.0.1:8080:8080`），在 Linux / macOS / Windows 上开箱即用且不暴露到局域网：
 
 ```bash
 docker compose up -d --build
 ```
 
-[docker-compose.yml](../../docker-compose.yml) 中已包含 `BABEL_PROXY_DRY_RUN=true` 与容器 sidecar（`network_mode: "service:babel"`）注释示例。
+如需可信局域网或无桌面 Linux 远程访问，可将 Compose 端口映射改为 `"0.0.0.0:18080:8080"`（或宿主机直接运行 `./babel -serve 0.0.0.0:18080` / `./babel -lan`）。[docker-compose.yml](../../docker-compose.yml) 中已包含 `BABEL_ALLOWED_HOSTS`、`BABEL_PROXY_DRY_RUN=true` 与容器 sidecar（`network_mode: "service:babel"`）注释示例。
 
 ## 真实模型基准评测（`babel-eval`）
 

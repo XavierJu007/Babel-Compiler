@@ -35,8 +35,8 @@ type serviceSpecOptions struct {
 
 func runCLIService(args []string, stdout, stderr io.Writer) int {
 	usage := func(w io.Writer) {
-		fmt.Fprintf(w, "用法: babel service <print|install|uninstall> [-serve 127.0.0.1:8080] [-profile 方案] [-dry-run] [-proxy-domains auto] [-tool-result-keep 2] [-compile-budget 5s] [-upstream-url URL] [-os darwin|linux|windows]\n\n")
-		fmt.Fprintf(w, "生成、写入或卸载用户级后台服务单元（launchd / systemd --user / Windows 任务计划），仅允许本机环回监听。\n")
+		fmt.Fprintf(w, "用法: babel service <print|install|uninstall> [-serve 127.0.0.1:8080|0.0.0.0:18080] [-profile 方案] [-dry-run] [-proxy-domains auto] [-tool-result-keep 2] [-compile-budget 5s] [-upstream-url URL] [-os darwin|linux|windows]\n\n")
+		fmt.Fprintf(w, "生成、写入或卸载用户级后台服务单元（launchd / systemd --user / Windows 任务计划），支持本机环回监听及 0.0.0.0 / 局域网 IP 监听。\n")
 	}
 	if len(args) == 0 {
 		usage(stderr)
@@ -57,7 +57,7 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 
 	fs := flag.NewFlagSet("babel service", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	serveAddr := fs.String("serve", "127.0.0.1:8080", "服务监听地址（仅允许环回地址）")
+	serveAddr := fs.String("serve", "127.0.0.1:8080", "服务监听地址（默认 127.0.0.1:8080；可设为 0.0.0.0:18080 或本机局域网 IP 开启局域网访问）")
 	profileName := fs.String("profile", "", "可选：默认使用的模型配置方案名称")
 	dryRun := fs.Bool("dry-run", false, "可选：以 Dry-Run 观察模式启动透明代理")
 	proxyDomains := fs.String("proxy-domains", "", "可选：透明代理默认领域（如 auto、coding-agent 或 off）")
@@ -88,7 +88,7 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 		}
 	})
 
-	host, port, err := loopbackListenAddress(strings.TrimSpace(*serveAddr))
+	host, port, _, err := serverListenAddress(strings.TrimSpace(*serveAddr))
 	if err != nil {
 		fmt.Fprintf(stderr, "[Error] %v\n", err)
 		return 1

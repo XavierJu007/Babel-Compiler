@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -247,5 +250,181 @@ func TestLocalHTTPPassthroughRouteEnforcesBodyCap(t *testing.T) {
 	guard.ServeHTTP(w, req)
 	if w.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 for oversized passthrough Content-Length, got %d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestServerListenAddressSupportsLoopbackWildcardAndLAN(t *testing.T) {
+	for _, tc := range []struct {
+		raw           string
+		wantHost      string
+		wantPort      string
+		wantNonLoop   bool
+	}{
+		{"127.0.0.1:8080", "127.0.0.1", "8080", false},
+		{"[::1]:8080", "::1", "8080", false},
+		{"localhost:18080", "127.0.0.1", "18080", false},
+		{"0.0.0.0:18080", "0.0.0.0", "18080", true},
+		{":18080", "0.0.0.0", "18080", true},
+		{"[::]:18080", "::", "18080", true},
+		{"192.168.1.20:18080", "192.168.1.20", "18080", true},
+		{"10.0.0.5:8080", "10.0.0.5", "8080", true},
+		{"100.64.1.2:8080", "100.64.1.2", "8080", true},
+	} {
+		host, port, nonLoop, err := serverListenAddress(tc.raw)
+		if err != nil {
+			t.Errorf("serverListenAddress(%q) unexpected error: %v", tc.raw, err)
+			continue
+		}
+		if host != tc.wantHost || port != tc.wantPort || nonLoop != tc.wantNonLoop {
+			t.Errorf("serverListenAddress(%q) = (%q, %q, %v); want (%q, %q, %v)", tc.raw, host, port, nonLoop, tc.wantHost, tc.wantPort, tc.wantNonLoop)
+		}
+	}
+
+	for _, bad := range []string{"192.0.2.1:8080", "8.8.8.8:8080", "outside.example:8080", "0.0.0.0:not-a-port", "0.0.0.0:65536", "0.0.0.0:-1"} {
+		if _, _, _, err := serverListenAddress(bad); err == nil {
+			t.Errorf("serverListenAddress(%q) unexpectedly accepted", bad)
+		}
+	}
+
+	dial, bound, err := localProbeAddress("0.0.0.0:18080")
+	if err != nil || dial != "127.0.0.1:18080" || bound != "0.0.0.0:18080" {
+		t.Fatalf("localProbeAddress(0.0.0.0:18080) = (%q, %q, %v)", dial, bound, err)
+	}
+	dial6, bound6, err := localProbeAddress("[::]:18080")
+	if err != nil || dial6 != "[::1]:18080" || bound6 != "[::]:18080" {
+		t.Fatalf("localProbeAddress([::]:18080) = (%q, %q, %v)", dial6, bound6, err)
+	}
+
+	proofAddrs := instanceProofAddrs("0.0.0.0:18080")
+	wantProof := map[string]bool{"0.0.0.0:18080": true, "[::]:18080": true, "127.0.0.1:18080": true, "[::1]:18080": true}
+	if len(proofAddrs) != len(wantProof) {
+		t.Fatalf("unexpected instanceProofAddrs(0.0.0.0:18080): %v", proofAddrs)
+	}
+	for _, a := range proofAddrs {
+		if !wantProof[a] {
+			t.Fatalf("unexpected addr %q in instanceProofAddrs: %v", a, proofAddrs)
+		}
+	}
+}
+
+func TestWildcardLANGuardAllowsLANIPAndBlocksDNSRebindingAndCSRF(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	t.Setenv("BABEL_ALLOWED_HOSTS", "babel.lan, * , mybox.local:18080")
+
+	handler, err := newServerHandler("0.0.0.0:18080")
+	if err != nil {
+		t.Fatalf("newServerHandler(0.0.0.0:18080): %v", err)
+	}
+
+	for _, tc := range []struct {
+		name, host, origin, fetchSite string
+		want                          int
+	}{
+		{"LAN IP same-origin browser", "192.168.1.50:18080", "http://192.168.1.50:18080", "same-origin", 200},
+		{"LAN IP curl", "192.168.1.50:18080", "", "", 200},
+		{"loopback IP", "127.0.0.1:18080", "http://127.0.0.1:18080", "same-origin", 200},
+		{"localhost alias", "localhost:18080", "http://localhost:18080", "same-origin", 200},
+		{"Docker remapped host port", "192.168.1.50:28080", "http://192.168.1.50:28080", "same-origin", 200},
+		{"explicit BABEL_ALLOWED_HOSTS", "babel.lan:18080", "http://babel.lan:18080", "same-origin", 200},
+		{"explicit BABEL_ALLOWED_HOSTS strips port", "mybox.local:18080", "http://mybox.local:18080", "same-origin", 200},
+		{"DNS rebinding domain rejected despite wildcard entry", "rebind.attacker.example:18080", "http://rebind.attacker.example:18080", "same-origin", 403},
+		{"cross-origin CSRF rejected on LAN IP", "192.168.1.50:18080", "http://evil.example", "cross-site", 403},
+		{"mismatched origin rejected on LAN IP", "192.168.1.50:18080", "http://127.0.0.1:18080", "same-origin", 403},
+	} {
+		t.Run("wildcard/"+tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18080/healthz", nil)
+			r.Host = tc.host
+			if tc.origin != "" {
+				r.Header.Set("Origin", tc.origin)
+			}
+			if tc.fetchSite != "" {
+				r.Header.Set("Sec-Fetch-Site", tc.fetchSite)
+			}
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			if w.Code != tc.want {
+				t.Fatalf("status=%d; want %d body=%s", w.Code, tc.want, w.Body.String())
+			}
+		})
+	}
+
+	// Explicit LAN IP listener enforces exact port + matching IP (or loopback / BABEL_ALLOWED_HOSTS).
+	explicitHandler, err := newServerHandler("192.168.1.50:18080")
+	if err != nil {
+		t.Fatalf("newServerHandler(192.168.1.50:18080): %v", err)
+	}
+	for _, tc := range []struct {
+		name, host string
+		want       int
+	}{
+		{"matching LAN IP and port", "192.168.1.50:18080", 200},
+		{"wrong port rejected", "192.168.1.50:9999", 403},
+		{"other LAN IP rejected", "192.168.1.51:18080", 403},
+		{"rebinding domain rejected", "rebind.attacker.example:18080", 403},
+	} {
+		t.Run("explicit-lan/"+tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "http://192.168.1.50:18080/healthz", nil)
+			r.Host = tc.host
+			w := httptest.NewRecorder()
+			explicitHandler.ServeHTTP(w, r)
+			if w.Code != tc.want {
+				t.Fatalf("status=%d; want %d body=%s", w.Code, tc.want, w.Body.String())
+			}
+		})
+	}
+
+	// Real TCP wildcard bind via bindAvailableListenerWithLAN
+	ln, boundAddr, err := bindAvailableListenerWithLAN("0.0.0.0:0", false)
+	if err != nil {
+		t.Fatalf("bindAvailableListenerWithLAN(0.0.0.0:0): %v", err)
+	}
+	defer ln.Close()
+	if _, port, splitErr := net.SplitHostPort(boundAddr); splitErr != nil || port == "" || port == "0" {
+		t.Fatalf("unexpected bound wildcard addr %q (err=%v)", boundAddr, splitErr)
+	}
+}
+
+func TestProxySelfLoopBlocksWildcardAndLANTargets(t *testing.T) {
+	wildcardAddr := &net.TCPAddr{IP: net.IPv4zero, Port: 18080}
+	req := httptest.NewRequest(http.MethodPost, "http://192.168.1.50:18080/v1/chat/completions", nil)
+	req.Host = "192.168.1.50:18080"
+	req = req.WithContext(context.WithValue(req.Context(), http.LocalAddrContextKey, wildcardAddr))
+
+	for _, selfURL := range []string{
+		"http://127.0.0.1:18080/v1/chat/completions",
+		"http://localhost:18080/v1/chat/completions",
+		"http://[::1]:18080/v1/chat/completions",
+		"http://192.168.1.50:18080/v1/chat/completions",
+	} {
+		if !isProxySelfTarget(req, selfURL) {
+			t.Errorf("isProxySelfTarget should block self-target %q", selfURL)
+		}
+	}
+	for _, otherURL := range []string{
+		"http://127.0.0.1:9999/v1/chat/completions",
+		"https://192.168.1.99:18080/v1/chat/completions",
+		"https://api.openai.com/v1/chat/completions",
+	} {
+		if isProxySelfTarget(req, otherURL) {
+			t.Errorf("isProxySelfTarget falsely blocked non-self target %q", otherURL)
+		}
+	}
+
+	ctx := withProxyLocalAddr(context.Background(), "0.0.0.0:18080")
+	if !matchesProxySelfListenAddr(ctx, netip.MustParseAddr("127.0.0.1"), "18080") {
+		t.Fatalf("matchesProxySelfListenAddr should block 127.0.0.1 on wildcard port")
+	}
+	if matchesProxySelfListenAddr(ctx, netip.MustParseAddr("198.51.100.7"), "18080") {
+		t.Fatalf("matchesProxySelfListenAddr falsely blocked non-local IP")
+	}
+	for _, lanIP := range discoverLANIPv4s() {
+		addr, err := netip.ParseAddr(lanIP)
+		if err != nil {
+			continue
+		}
+		if !matchesProxySelfListenAddr(ctx, addr, "18080") {
+			t.Fatalf("matchesProxySelfListenAddr should block local LAN IP %s on wildcard listener", lanIP)
+		}
 	}
 }

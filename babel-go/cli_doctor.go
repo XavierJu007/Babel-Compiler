@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"strings"
 )
@@ -554,17 +553,16 @@ func checkDoctorProxy(rawAddr string, explicitServe bool) doctorCheck {
 	if strings.HasPrefix(strings.ToLower(trimmed), "http://") {
 		trimmed = strings.TrimSuffix(trimmed[len("http://"):], "/")
 	}
-	host, port, err := loopbackListenAddress(trimmed)
+	normAddr, _, err := localProbeAddress(trimmed)
 	if err != nil {
 		return doctorCheck{
 			Name:    "proxy",
 			Status:  "fail",
 			Summary: fmt.Sprintf("代理探测地址非法: %s", rawAddr),
 			Detail:  err.Error(),
-			Hint:    "Babel 代理仅允许绑定与探测本机环回地址（例如 127.0.0.1:8080）。",
+			Hint:    "请填写本机环回地址（如 127.0.0.1:8080）、通配地址（0.0.0.0:18080）或局域网私有 IP。",
 		}
 	}
-	normAddr := net.JoinHostPort(host, port)
 	if stats, ok := fetchWrapProxyStats(normAddr); ok {
 		mode := "LIVE"
 		if stats.ProxySpeed.DryRun {

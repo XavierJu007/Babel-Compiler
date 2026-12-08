@@ -84,7 +84,7 @@ func matchesProxySelfListenAddr(ctx context.Context, targetIP netip.Addr, target
 	if lIP, ok := parseOutboundIP(lh); ok {
 		lIP = lIP.WithZone("").Unmap()
 		if lIP.IsUnspecified() {
-			return targetIP.IsLoopback() || targetIP == lIP
+			return targetIP.IsLoopback() || targetIP == lIP || isLocalInterfaceIP(targetIP)
 		}
 		if lIP == targetIP {
 			return true

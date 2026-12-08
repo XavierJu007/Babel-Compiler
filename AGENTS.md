@@ -134,7 +134,8 @@ babel -serve 127.0.0.1:8080
 Keep it running (a separate terminal window or a background process). The web console is then at `http://127.0.0.1:8080`.
 
 - If port 8080 is taken by another program, use another port (e.g. `127.0.0.1:8081`) and pass the same `-serve 127.0.0.1:8081` to `wrap` and `doctor` below.
-- To run Babel in the background at login (ask the user first): `babel service install -serve 127.0.0.1:8080 -profile main`, then run the enable command it prints. Remove later with `babel service uninstall`.
+- If the user wants **LAN access** (e.g. port `18080`) or is developing on a **headless Linux terminal** without a desktop browser, ask first and start with `babel -serve 0.0.0.0:18080` (or `babel -lan`). Babel will print ready-to-open `http://<LAN-IP>:<port>` URLs and skip launching a local desktop browser. (`BABEL_SERVE_ADDR` can also set the default listen address, and `BABEL_ALLOWED_HOSTS` allows custom LAN hostnames.)
+- To run Babel in the background at login (ask the user first): `babel service install -serve 127.0.0.1:8080 -profile main` (or `-serve 0.0.0.0:18080` for trusted LAN), then run the enable command it prints. Remove later with `babel service uninstall`.
 
 ---
 
@@ -230,6 +231,6 @@ Low-risk trial mode: start with `babel -serve 127.0.0.1:8080 -dry-run`. Everythi
 
 - Never read, print, log, or commit API keys. Never send them anywhere except as the user instructs.
 - Ask before editing shell profiles, installing background services, or changing client settings. Report every file you changed.
-- Babel listens on loopback only. Do not expose it on `0.0.0.0` or the internet.
+- Babel defaults to loopback (`127.0.0.1`). Only enable `0.0.0.0` / `-lan` when the user asks for trusted LAN or headless-Linux remote access; never expose Babel directly to the public internet.
 - Do not hand-edit `~/.babel_config.json`; use the `babel … -save-config` command.
 - When done, tell the user: what you installed and where, which files you changed, how to verify (step 6), and how to undo (step 8).

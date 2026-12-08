@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -17,8 +20,24 @@ const maxLocalJSONBodyBytes = 8 * 1024 * 1024
 const localPageCSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 const localDataCSP = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; sandbox"
 
-// Babel has no network-user authentication. Keep its management and proxy
-// authority on an explicit loopback listener rather than exposing it on a LAN.
+func parseStrictPort(port string) (string, error) {
+	if port == "" {
+		return "", fmt.Errorf("服务端口须为 0 至 65535 的整数")
+	}
+	for _, r := range port {
+		if r < '0' || r > '9' {
+			return "", fmt.Errorf("服务端口须为 0 至 65535 的整数")
+		}
+	}
+	number, err := strconv.Atoi(port)
+	if err != nil || number < 0 || number > 65535 {
+		return "", fmt.Errorf("服务端口须为 0 至 65535 的整数")
+	}
+	return strconv.Itoa(number), nil
+}
+
+// loopbackListenAddress validates strict loopback listeners (used by loopback-only
+// callers such as MCP status probes).
 func loopbackListenAddress(addr string) (string, string, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -31,29 +50,256 @@ func loopbackListenAddress(addr string) (string, string, error) {
 	if ip == nil || !ip.IsLoopback() {
 		return "", "", fmt.Errorf("本机服务仅允许 127.0.0.0/8、[::1] 或 localhost 环回监听")
 	}
-	for _, r := range port {
-		if r < '0' || r > '9' {
-			return "", "", fmt.Errorf("服务端口须为 0 至 65535 的整数")
+	normPort, err := parseStrictPort(port)
+	if err != nil {
+		return "", "", err
+	}
+	return ip.String(), normPort, nil
+}
+
+func isCGNATIP(ip net.IP) bool {
+	ip4 := ip.To4()
+	return ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
+}
+
+func isLocalInterfaceIP(target netip.Addr) bool {
+	if !target.IsValid() {
+		return false
+	}
+	target = target.WithZone("").Unmap()
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip == nil {
+			continue
+		}
+		if parsed, ok := netip.AddrFromSlice(ip); ok && parsed.WithZone("").Unmap() == target {
+			return true
 		}
 	}
-	number, err := strconv.Atoi(port)
-	if err != nil || number < 0 || number > 65535 {
-		return "", "", fmt.Errorf("服务端口须为 0 至 65535 的整数")
+	return false
+}
+
+func isLocalInterfaceNetIP(ip net.IP) bool {
+	if ip == nil {
+		return false
 	}
-	return ip.String(), strconv.Itoa(number), nil
+	parsed, ok := netip.AddrFromSlice(ip)
+	return ok && isLocalInterfaceIP(parsed)
+}
+
+func discoverLANIPv4s() []string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	type rankedIP struct {
+		rank int
+		ip   string
+	}
+	seen := make(map[string]bool)
+	var list []rankedIP
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, addrErr := iface.Addrs()
+		if addrErr != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			ip4 := ip.To4()
+			if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() || ip4.IsUnspecified() || ip4.IsMulticast() {
+				continue
+			}
+			s := ip4.String()
+			if seen[s] {
+				continue
+			}
+			seen[s] = true
+			rank := 2
+			if ip4.IsPrivate() {
+				rank = 0
+			} else if isCGNATIP(ip4) {
+				rank = 1
+			}
+			list = append(list, rankedIP{rank: rank, ip: s})
+		}
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].rank != list[j].rank {
+			return list[i].rank < list[j].rank
+		}
+		return list[i].ip < list[j].ip
+	})
+	out := make([]string, 0, len(list))
+	for _, item := range list {
+		out = append(out, item.ip)
+	}
+	return out
+}
+
+// serverListenAddress validates server listen addresses for -serve / service units.
+// Default startups remain loopback-only; explicit 0.0.0.0:<port>, :<port>, [::]:<port>,
+// or private/local LAN interface IPs are permitted so LAN & headless Linux users can
+// reach the Web UI and proxy without SSH tunneling.
+func serverListenAddress(addr string) (string, string, bool, error) {
+	trimmed := strings.TrimSpace(addr)
+	host, port, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return "", "", false, fmt.Errorf("服务地址须为 <IP>:<端口> 或 :<端口>，例如 127.0.0.1:8080、0.0.0.0:18080 或 :18080: %w", err)
+	}
+	normPort, err := parseStrictPort(port)
+	if err != nil {
+		return "", "", false, err
+	}
+	if host == "" {
+		return "0.0.0.0", normPort, true, nil
+	}
+	if strings.EqualFold(host, "localhost") {
+		return "127.0.0.1", normPort, false, nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return "", "", false, fmt.Errorf("服务地址须为环回地址（127.0.0.1 / [::1] / localhost）、通配地址（0.0.0.0 / [::] / :端口）或本机/局域网 IP，不支持域名绑定")
+	}
+	if ip.IsLoopback() {
+		return ip.String(), normPort, false, nil
+	}
+	if ip.IsUnspecified() {
+		return ip.String(), normPort, true, nil
+	}
+	if ip.IsPrivate() || isCGNATIP(ip) || isLocalInterfaceNetIP(ip) {
+		return ip.String(), normPort, true, nil
+	}
+	return "", "", false, fmt.Errorf("服务地址仅允许环回地址（127.0.0.1 / [::1] / localhost）、通配地址（0.0.0.0 / [::]）或本机/局域网私有 IP")
+}
+
+// localProbeAddress resolves a user-supplied -serve address to a dialable local
+// address (mapping wildcard 0.0.0.0 / [::] to 127.0.0.1 / [::1]) and the bound address.
+func localProbeAddress(rawAddr string) (dialAddr, boundAddr string, err error) {
+	host, port, _, err := serverListenAddress(rawAddr)
+	if err != nil {
+		return "", "", err
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+		if ip.To4() != nil {
+			return net.JoinHostPort("127.0.0.1", port), net.JoinHostPort("0.0.0.0", port), nil
+		}
+		return net.JoinHostPort("::1", port), net.JoinHostPort("::", port), nil
+	}
+	joined := net.JoinHostPort(host, port)
+	return joined, joined, nil
+}
+
+func isAllowedCustomHost(host string) bool {
+	raw := strings.TrimSpace(os.Getenv("BABEL_ALLOWED_HOSTS"))
+	if raw == "" {
+		return false
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	for _, entry := range strings.Split(raw, ",") {
+		candidate := strings.ToLower(strings.TrimSpace(entry))
+		if candidate == "" || candidate == "*" {
+			continue
+		}
+		if h, _, err := net.SplitHostPort(candidate); err == nil {
+			candidate = strings.ToLower(strings.TrimSpace(h))
+		}
+		candidate = strings.Trim(candidate, "[]")
+		if candidate == "" || candidate == "*" {
+			continue
+		}
+		if candidate == host {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllowedWildcardHost(host string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	// Raw IP literals (LAN IPs, loopback, Tailscale, etc.) cannot be DNS-rebound.
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	if hn, err := os.Hostname(); err == nil {
+		hn = strings.ToLower(strings.TrimSpace(hn))
+		if hn != "" {
+			bare := strings.TrimSuffix(hn, ".local")
+			if host == hn || host == bare || host == bare+".local" {
+				return true
+			}
+		}
+	}
+	return isAllowedCustomHost(host)
 }
 
 func newServerHandler(listenAddr string) (http.Handler, error) {
-	host, port, err := loopbackListenAddress(listenAddr)
+	host, port, nonLoopback, err := serverListenAddress(listenAddr)
 	if err != nil {
 		return nil, err
 	}
-	return &localHTTPGuard{next: newServerMux(), host: host, port: port}, nil
+	ip := net.ParseIP(host)
+	return &localHTTPGuard{
+		next:        newServerMux(),
+		host:        host,
+		port:        port,
+		wildcard:    ip != nil && ip.IsUnspecified(),
+		nonLoopback: nonLoopback,
+	}, nil
 }
 
+type serverListenAddrCtxKeyType struct{}
+
+var serverListenAddrCtxKey = serverListenAddrCtxKeyType{}
+
 type localHTTPGuard struct {
-	next       http.Handler
-	host, port string
+	next        http.Handler
+	host, port  string
+	wildcard    bool
+	nonLoopback bool
+}
+
+func (g *localHTTPGuard) allowRequestHost(host, port string) bool {
+	if !g.nonLoopback {
+		return port == g.port && (host == "localhost" || host == g.host)
+	}
+	if g.wildcard {
+		return isAllowedWildcardHost(host)
+	}
+	if port != g.port {
+		return false
+	}
+	if host == g.host || host == "localhost" || isAllowedCustomHost(host) {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
 }
 
 func (g *localHTTPGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -65,7 +311,7 @@ func (g *localHTTPGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(protected).Encode(map[string]string{"detail": detail})
 	}
 	host, port, ok := localRequestAuthority(r.Host)
-	if !ok || port != g.port || host != "localhost" && host != g.host {
+	if !ok || !g.allowRequestHost(host, port) {
 		reject(http.StatusForbidden, "拒绝与本机监听地址不匹配的 Host")
 		return
 	}
@@ -138,6 +384,9 @@ func (g *localHTTPGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.Body != nil {
 			r.Body = http.MaxBytesReader(w, r.Body, maxPassthrough)
 		}
+	}
+	if g.host != "" && g.port != "" {
+		r = r.WithContext(context.WithValue(r.Context(), serverListenAddrCtxKey, net.JoinHostPort(g.host, g.port)))
 	}
 	g.next.ServeHTTP(protected, r)
 	if !protected.wroteHeader {

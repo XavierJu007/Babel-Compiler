@@ -35,7 +35,16 @@ func setServerShutdownFunc(fn func()) func() {
 	}
 }
 
+func isHeadlessLinux() bool {
+	return runtime.GOOS == "linux" &&
+		strings.TrimSpace(os.Getenv("DISPLAY")) == "" &&
+		strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY")) == ""
+}
+
 func openBrowser(url string) {
+	if isHeadlessLinux() {
+		return
+	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
@@ -49,24 +58,78 @@ func openBrowser(url string) {
 }
 
 func bindAvailableListener(preferredAddr string) (net.Listener, string, error) {
+	return bindAvailableListenerWithLAN(preferredAddr, false)
+}
+
+func normalizeBoundListenerAddr(requestedHost string, ln net.Listener) string {
+	actual := ln.Addr().String()
+	if requestedHost == "0.0.0.0" {
+		if _, actualPort, err := net.SplitHostPort(actual); err == nil && actualPort != "" {
+			return net.JoinHostPort("0.0.0.0", actualPort)
+		}
+	}
+	return actual
+}
+
+func listenNetworkForHost(host string) string {
+	if host == "0.0.0.0" {
+		// Force IPv4 bind so an occupied IPv4 port fails fast (or gets skipped in
+		// auto-port scan) instead of silently binding IPv6-only [::] on macOS/Linux.
+		return "tcp4"
+	}
+	return "tcp"
+}
+
+func bindAvailableListenerWithLAN(preferredAddr string, lan bool) (net.Listener, string, error) {
 	if preferredAddr != "" {
-		host, port, err := loopbackListenAddress(preferredAddr)
+		host, port, _, err := serverListenAddress(preferredAddr)
 		if err != nil {
 			return nil, preferredAddr, err
 		}
-		ln, err := net.Listen("tcp", net.JoinHostPort(host, port))
+		ln, err := net.Listen(listenNetworkForHost(host), net.JoinHostPort(host, port))
 		if err != nil {
 			return nil, preferredAddr, err
 		}
-		return ln, ln.Addr().String(), nil
+		return ln, normalizeBoundListenerAddr(host, ln), nil
 	}
+	bindHost := "127.0.0.1"
+	if lan {
+		bindHost = "0.0.0.0"
+	}
+	network := listenNetworkForHost(bindHost)
 	for port := 8080; port <= 8099; port++ {
-		addr := fmt.Sprintf("127.0.0.1:%d", port)
-		if ln, err := net.Listen("tcp", addr); err == nil {
-			return ln, addr, nil
+		addr := net.JoinHostPort(bindHost, fmt.Sprintf("%d", port))
+		if ln, err := net.Listen(network, addr); err == nil {
+			return ln, normalizeBoundListenerAddr(bindHost, ln), nil
 		}
 	}
-	return nil, "", fmt.Errorf("8080-8099 端口均被占用，请通过 -serve 127.0.0.1:<端口> 手动指定")
+	return nil, "", fmt.Errorf("8080-8099 端口均被占用，请通过 -serve %s:<端口> 手动指定", bindHost)
+}
+
+func describeListenEndpoints(actualAddr string) (localURL string, lanURLs []string, nonLoopback bool, port string) {
+	host, parsedPort, isNonLoop, err := serverListenAddress(actualAddr)
+	if err != nil {
+		return "http://" + actualAddr, nil, false, ""
+	}
+	port = parsedPort
+	nonLoopback = isNonLoop
+	ip := net.ParseIP(host)
+	if ip != nil && ip.IsUnspecified() {
+		if ip.To4() != nil {
+			localURL = "http://" + net.JoinHostPort("127.0.0.1", port)
+		} else {
+			localURL = "http://" + net.JoinHostPort("::1", port)
+		}
+		for _, lanIP := range discoverLANIPv4s() {
+			lanURLs = append(lanURLs, "http://"+net.JoinHostPort(lanIP, port))
+		}
+		return localURL, lanURLs, true, port
+	}
+	directURL := "http://" + net.JoinHostPort(host, port)
+	if isNonLoop {
+		return directURL, []string{directURL}, true, port
+	}
+	return directURL, nil, false, port
 }
 
 func newServerMux() *http.ServeMux {
@@ -627,7 +690,11 @@ func newServerMux() *http.ServeMux {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Babel-Service", "babel-compiler")
 		if challenge := strings.TrimSpace(r.Header.Get("X-Babel-Instance-Challenge")); challenge != "" {
-			if la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && la != nil {
+			if listenAddr, ok := r.Context().Value(serverListenAddrCtxKey).(string); ok && listenAddr != "" {
+				if proof, ok := signInstanceChallenge(listenAddr, challenge); ok {
+					w.Header().Set("X-Babel-Instance-Proof", proof)
+				}
+			} else if la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && la != nil {
 				if proof, ok := signInstanceChallenge(la.String(), challenge); ok {
 					w.Header().Set("X-Babel-Instance-Proof", proof)
 				}
@@ -642,7 +709,7 @@ func newServerMux() *http.ServeMux {
 		cacheBytes := diskCacheApproxBytesLocked()
 		cacheMutex.RUnlock()
 		effProfile, effUpstream := resolveEffectiveServerProfile(loadConfig())
-		json.NewEncoder(w).Encode(map[string]any{
+		healthPayload := map[string]any{
 			"status":      "ok",
 			"version":     version,
 			"circuit":     compilerCB.Status(),
@@ -670,7 +737,29 @@ func newServerMux() *http.ServeMux {
 				"entries": cacheCount,
 				"bytes":   cacheBytes,
 			},
-		})
+		}
+		listenAddrStr, _ := r.Context().Value(serverListenAddrCtxKey).(string)
+		if listenAddrStr == "" {
+			if la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && la != nil {
+				listenAddrStr = la.String()
+			}
+		}
+		if listenAddrStr != "" {
+			_, lanURLs, nonLoop, _ := describeListenEndpoints(listenAddrStr)
+			mode := "loopback"
+			if nonLoop {
+				mode = "lan"
+			}
+			listenInfo := map[string]any{
+				"addr": listenAddrStr,
+				"mode": mode,
+			}
+			if len(lanURLs) > 0 {
+				listenInfo["lan_urls"] = lanURLs
+			}
+			healthPayload["listen"] = listenInfo
+		}
+		json.NewEncoder(w).Encode(healthPayload)
 	})
 
 	mux.HandleFunc("/api/compile/stream", compileStreamHandler)
@@ -703,6 +792,7 @@ func newServerMux() *http.ServeMux {
 
 type serverStartOpts struct {
 	PreferredAddr        string
+	LANMode              bool
 	AutoOpen             bool
 	Quiet                bool
 	DefaultProfile       string
@@ -766,7 +856,7 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 		return "", nil, nil, fmt.Errorf("历史工具输出保留轮次须在 0 至 20 之间")
 	}
 
-	ln, actualAddr, err := bindAvailableListener(opts.PreferredAddr)
+	ln, actualAddr, err := bindAvailableListenerWithLAN(opts.PreferredAddr, opts.LANMode)
 	if err != nil {
 		return "", nil, nil, err
 	}
@@ -865,16 +955,36 @@ func startServerWithOptions(opts serverStartOpts) error {
 	})
 	defer restoreShutdown()
 
-	webURL := "http://" + actualAddr
+	localURL, lanURLs, nonLoopback, listenPort := describeListenEndpoints(actualAddr)
+	displayURL := localURL
+	if len(lanURLs) > 0 {
+		displayURL = lanURLs[0]
+	}
+	probeAddr := actualAddr
+	if dAddr, _, pErr := localProbeAddress(actualAddr); pErr == nil {
+		probeAddr = dAddr
+	}
 	if !opts.Quiet {
 		effProfile, effUpstream := resolveEffectiveServerProfile(loadConfig())
 		snap := snapshotProxyPolicy()
-		fmt.Printf("[+] Babel-DSL 服务已就绪:\n")
-		fmt.Printf("    - Web 控制台:     %s\n", webURL)
-		fmt.Printf("    - 健康检查:       %s/healthz\n", webURL)
-		fmt.Printf("    - OpenAI 代理:    %s/v1/chat/completions · %s/v1/responses\n", webURL, webURL)
-		fmt.Printf("    - Anthropic 代理: %s/v1/messages (其余 /v1/* 自动流式透传)\n", webURL)
-		fmt.Printf("    - Gemini 代理:    %s/v1beta/models/<model>:generateContent\n", webURL)
+		if nonLoopback {
+			fmt.Printf("[+] Babel-DSL 服务已就绪（局域网监听模式）:\n")
+			fmt.Printf("    - 监听地址:       %s\n", actualAddr)
+			fmt.Printf("    - 本机访问:       %s\n", localURL)
+			if len(lanURLs) > 0 {
+				fmt.Printf("    - 局域网访问:     %s\n", strings.Join(lanURLs, " · "))
+			} else if listenPort != "" {
+				fmt.Printf("    - 局域网访问:     http://<本机局域网IP>:%s\n", listenPort)
+			}
+			fmt.Printf("    - [!] 安全提示:   当前已开放非环回监听，同局域网设备可直接访问控制台与代理；请仅在可信内网使用，切勿直接暴露公网。\n")
+		} else {
+			fmt.Printf("[+] Babel-DSL 服务已就绪:\n")
+			fmt.Printf("    - Web 控制台:     %s\n", localURL)
+		}
+		fmt.Printf("    - 健康检查:       %s/healthz\n", displayURL)
+		fmt.Printf("    - OpenAI 代理:    %s/v1/chat/completions · %s/v1/responses\n", displayURL, displayURL)
+		fmt.Printf("    - Anthropic 代理: %s/v1/messages (其余 /v1/* 自动流式透传)\n", displayURL)
+		fmt.Printf("    - Gemini 代理:    %s/v1beta/models/<model>:generateContent\n", displayURL)
 		fmt.Printf("    - 配置文件:       %s\n", configPath())
 		fmt.Printf("    - 生效模型方案:   %s (model=%s | disable_thinking=%t | encoding=%s)\n",
 			firstNonEmpty(effProfile.Name, "default"), effProfile.Model, effProfile.DisableThinking, normalizeTokenEncoding(effProfile.TokenEncoding))
@@ -909,19 +1019,29 @@ func startServerWithOptions(opts serverStartOpts) error {
 			proxySpeedDurationLabel(snap.CompileBudget), snap.AsyncWarmup, snap.WarmupUserMinHits, snap.LocalFastPath, snap.CompressToolResults, snap.ToolResultKeepRecent, domainSummary, snap.SkipCacheControl, snap.MinRunes, snap.SkipNonProse)
 		fmt.Printf("    - 客户端接入示例:\n")
 		if runtime.GOOS == "windows" {
-			fmt.Printf("        $env:OPENAI_BASE_URL=\"%s/v1\"\n", webURL)
-			fmt.Printf("        $env:ANTHROPIC_BASE_URL=\"%s\"\n", webURL)
-			fmt.Printf("        $env:GOOGLE_GEMINI_BASE_URL=\"%s\"\n", webURL)
+			fmt.Printf("        $env:OPENAI_BASE_URL=\"%s/v1\"\n", displayURL)
+			fmt.Printf("        $env:ANTHROPIC_BASE_URL=\"%s\"\n", displayURL)
+			fmt.Printf("        $env:GOOGLE_GEMINI_BASE_URL=\"%s\"\n", displayURL)
 		} else {
-			fmt.Printf("        export OPENAI_BASE_URL=\"%s/v1\"\n", webURL)
-			fmt.Printf("        export ANTHROPIC_BASE_URL=\"%s\"\n", webURL)
-			fmt.Printf("        export GOOGLE_GEMINI_BASE_URL=\"%s\"\n", webURL)
+			fmt.Printf("        export OPENAI_BASE_URL=\"%s/v1\"\n", displayURL)
+			fmt.Printf("        export ANTHROPIC_BASE_URL=\"%s\"\n", displayURL)
+			fmt.Printf("        export GOOGLE_GEMINI_BASE_URL=\"%s\"\n", displayURL)
 		}
-		fmt.Printf("    - 终端监测命令:   babel -proxy-status -serve %s (加 -q 可静默请求流水线日志)\n", actualAddr)
+		fmt.Printf("    - 终端监测命令:   babel -proxy-status -serve %s (加 -q 可静默请求流水线日志)\n", probeAddr)
+		if isHeadlessLinux() {
+			if nonLoopback {
+				fmt.Printf("    - 无桌面终端提示: 已跳过自动打开浏览器，请直接从同局域网电脑的浏览器访问上方「局域网访问」地址。\n")
+			} else if listenPort != "" {
+				fmt.Printf("    - 无桌面终端提示: 当前仅监听 127.0.0.1；若需从局域网电脑直接打开控制台（免配 SSH 隧道），可改用：\n")
+				fmt.Printf("        babel -serve 0.0.0.0:%s   （或直接执行 babel -lan）\n", listenPort)
+				fmt.Printf("      若需保持仅本机监听，可在本地电脑执行 SSH 转发后打开 %s：\n", localURL)
+				fmt.Printf("        ssh -L %s:127.0.0.1:%s <user>@<server-ip>\n", listenPort, listenPort)
+			}
+		}
 	}
 
-	if opts.AutoOpen {
-		openBrowser(webURL)
+	if opts.AutoOpen && !isHeadlessLinux() {
+		openBrowser(localURL)
 	}
 
 	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

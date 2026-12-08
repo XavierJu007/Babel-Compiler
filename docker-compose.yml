@@ -1,18 +1,23 @@
-# Babel binds strictly to loopback (127.0.0.1:8080) by security design so local
-# API keys and prompt traffic are never exposed to the LAN.
-# - On Linux hosts: network_mode: host lets local tools (Claude Code, Codex CLI,
-#   curl) reach http://127.0.0.1:8080 directly.
+# By default Babel publishes only to host loopback (127.0.0.1:8080) so local API keys
+# and prompt traffic stay on your machine, working cleanly across Linux, macOS, and Windows.
+# - Trusted LAN / headless Linux server: switch ports to "0.0.0.0:18080:8080" (never expose
+#   Babel directly to the public internet).
 # - As an agent sidecar: attach your agent container with network_mode: "service:babel"
-#   so it talks to Babel over 127.0.0.1:8080 without exposing a public port.
+#   so it talks to Babel over 127.0.0.1:8080 without publishing a host port.
 services:
   babel:
     build: .
     image: babel-compiler:local
-    network_mode: host
+    ports:
+      - "127.0.0.1:8080:8080"
+      # Trusted LAN example (uncomment and comment the line above):
+      # - "0.0.0.0:18080:8080"
     restart: unless-stopped
     volumes:
       - babel-data:/data
     environment:
+      # Optional: allow custom LAN reverse-proxy / mDNS hostnames (comma-separated, no wildcard *)
+      # BABEL_ALLOWED_HOSTS: "babel.lan,myserver.local"
       # Start risk-free by forwarding requests unchanged while measuring ROI:
       # BABEL_PROXY_DRY_RUN: "true"
       # Compiler / auditor configuration (or omit and configure via the Web UI):

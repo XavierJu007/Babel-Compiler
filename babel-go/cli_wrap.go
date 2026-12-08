@@ -83,18 +83,46 @@ func signInstanceChallenge(localAddr, challenge string) (string, bool) {
 	return computeInstanceHMAC(token, challenge), true
 }
 
+func instanceProofAddrs(addr string) []string {
+	addrs := []string{addr}
+	seen := map[string]bool{addr: true}
+	addUnique := func(candidate string) {
+		if candidate != "" && !seen[candidate] {
+			seen[candidate] = true
+			addrs = append(addrs, candidate)
+		}
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addrs
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+		addUnique(net.JoinHostPort("0.0.0.0", port))
+		addUnique(net.JoinHostPort("::", port))
+		addUnique(net.JoinHostPort("127.0.0.1", port))
+		addUnique(net.JoinHostPort("::1", port))
+	}
+	return addrs
+}
+
 func registerInstanceProof(addr string) func() {
 	token, err := randomHexBytes(32)
 	if err != nil {
 		return func() {}
 	}
-	proofPath, pathErr := babelInstanceProofPath(addr)
+	allAddrs := instanceProofAddrs(addr)
 	activeInstanceTokensMu.Lock()
-	activeInstanceTokens[addr] = token
+	for _, a := range allAddrs {
+		activeInstanceTokens[a] = token
+	}
 	activeInstanceTokensMu.Unlock()
 
-	proofCreated := false
-	if pathErr == nil {
+	var createdPaths []string
+	for _, a := range allAddrs {
+		proofPath, pathErr := babelInstanceProofPath(a)
+		if pathErr != nil {
+			continue
+		}
 		dir := filepath.Dir(proofPath)
 		dirInfo, lErr := os.Lstat(dir)
 		if os.IsNotExist(lErr) {
@@ -115,7 +143,7 @@ func registerInstanceProof(addr string) func() {
 				}
 			}
 			if dirTrusted {
-				if data, mErr := json.Marshal(instanceProofRecord{Addr: addr, PID: os.Getpid(), Token: token}); mErr == nil {
+				if data, mErr := json.Marshal(instanceProofRecord{Addr: a, PID: os.Getpid(), Token: token}); mErr == nil {
 					if tmp, cErr := os.CreateTemp(dir, ".instance-*"); cErr == nil {
 						tmpName := tmp.Name()
 						_, wErr := tmp.Write(data)
@@ -123,7 +151,7 @@ func registerInstanceProof(addr string) func() {
 						closeErr := tmp.Close()
 						if wErr == nil && (runtime.GOOS == "windows" || chmodErr == nil) && closeErr == nil {
 							if os.Rename(tmpName, proofPath) == nil {
-								proofCreated = true
+								createdPaths = append(createdPaths, proofPath)
 							} else {
 								_ = os.Remove(tmpName)
 							}
@@ -137,11 +165,13 @@ func registerInstanceProof(addr string) func() {
 	}
 	return func() {
 		activeInstanceTokensMu.Lock()
-		if activeInstanceTokens[addr] == token {
-			delete(activeInstanceTokens, addr)
+		for _, a := range allAddrs {
+			if activeInstanceTokens[a] == token {
+				delete(activeInstanceTokens, a)
+			}
 		}
 		activeInstanceTokensMu.Unlock()
-		if proofCreated && pathErr == nil {
+		for _, proofPath := range createdPaths {
 			if fi, lErr := os.Lstat(proofPath); lErr == nil && fi.Mode().IsRegular() && fi.Mode()&os.ModeSymlink == 0 && isOwnedByCurrentUser(fi) {
 				_ = os.Remove(proofPath)
 			}
@@ -186,12 +216,14 @@ func checkRunningBabelProxy(rawAddr string) (string, bool) {
 }
 
 func checkRunningBabelProxyWithToken(rawAddr string) (string, string, bool) {
-	host, port, err := loopbackListenAddress(rawAddr)
+	addr, boundAddr, err := localProbeAddress(rawAddr)
 	if err != nil {
 		return "", "", false
 	}
-	addr := net.JoinHostPort(host, port)
 	token, ok := readInstanceProofToken(addr)
+	if !ok && boundAddr != addr {
+		token, ok = readInstanceProofToken(boundAddr)
+	}
 	if !ok {
 		return "", "", false
 	}
@@ -447,6 +479,9 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		defer shutdown()
 	}
 
+	if dAddr, _, dErr := localProbeAddress(proxyAddr); dErr == nil {
+		proxyAddr = dAddr
+	}
 	proxyURL := "http://" + proxyAddr
 	beforeStats, hasBeforeStats := fetchWrapProxyStatsVerified(proxyAddr, reusedToken)
 	if reused && !hasBeforeStats {

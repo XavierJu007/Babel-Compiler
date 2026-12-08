@@ -95,15 +95,15 @@ Calling an LLM to compile prompts only pays off when the **compiler is far cheap
 1. **Cheap or free compiler -> Frontier consumer**: Point Babel's compiler/auditor profile at a local Ollama model (e.g. `qwen2.5:7b` at \$0 marginal cost) or a low-cost model (`gpt-4o-mini` / `deepseek-chat`), while your downstream client calls Claude Sonnet/Opus or GPT-5.
 2. **Amortized over repeated agent turns**: In multi-turn coding agents and MCP workflows, long `system` prompts and `tools` schema descriptions stay identical across 10–100+ turns. Babel compiles once in the background (`async_warmup`), then hits its dual LRU generation + validation cache with ~0 ms proxy overhead on every subsequent turn.
 
-## Docker Sidecar
+## Docker Deployment
 
-Babel intentionally binds strictly to loopback (`127.0.0.1:8080`) so credentials and prompt traffic stay local:
+The container listens on `0.0.0.0:8080` internally, while [docker-compose.yml](../../docker-compose.yml) binds the host port to loopback (`127.0.0.1:8080:8080`) by default so credentials and prompt traffic stay local across Linux, macOS, and Windows:
 
 ```bash
 docker compose up -d --build
 ```
 
-See [docker-compose.yml](../../docker-compose.yml) for `BABEL_PROXY_DRY_RUN=true` and container sidecar (`network_mode: "service:babel"`) examples.
+For trusted LAN or headless Linux access, switch the Compose port mapping to `"0.0.0.0:18080:8080"` (or run natively with `./babel -serve 0.0.0.0:18080` / `./babel -lan`). See [docker-compose.yml](../../docker-compose.yml) for `BABEL_ALLOWED_HOSTS`, `BABEL_PROXY_DRY_RUN=true`, and container sidecar (`network_mode: "service:babel"`) examples.
 
 ## Real-Model Evaluation (`babel-eval`)
 

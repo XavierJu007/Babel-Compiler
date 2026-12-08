@@ -62,10 +62,29 @@ func TestCLIServicePrintAllOSAndSecurityValidation(t *testing.T) {
 		t.Fatalf("windows launcher script escaping mismatch:\n%s", out.String())
 	}
 
-	// Reject non-loopback addresses and newline injection
+	// Allow explicit wildcard / private LAN addresses for trusted LAN and headless Linux deployments
+	for _, lanArgs := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"print", "-os", "linux", "-home", home, "-bin", "/usr/local/bin/babel", "-serve", "0.0.0.0:18080"}, "ExecStart=/usr/local/bin/babel -serve 0.0.0.0:18080"},
+		{[]string{"print", "-os", "linux", "-home", home, "-bin", "/usr/local/bin/babel", "-serve", ":18080"}, "ExecStart=/usr/local/bin/babel -serve 0.0.0.0:18080"},
+		{[]string{"print", "-os", "linux", "-home", home, "-bin", "/usr/local/bin/babel", "-serve", "192.168.1.2:18080"}, "ExecStart=/usr/local/bin/babel -serve 192.168.1.2:18080"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if c := runCLIService(lanArgs.args, &out, &errBuf); c != 0 {
+			t.Fatalf("expected zero exit for LAN service args %v, got %d stderr=%s", lanArgs.args, c, errBuf.String())
+		}
+		if !strings.Contains(out.String(), lanArgs.want) {
+			t.Fatalf("LAN service output missing %q:\n%s", lanArgs.want, out.String())
+		}
+	}
+
+	// Reject non-local public IPs, hostnames, and newline injection
 	for _, badArgs := range [][]string{
-		{"print", "-os", "linux", "-serve", "0.0.0.0:8080"},
-		{"print", "-os", "linux", "-serve", "192.168.1.2:8080"},
+		{"print", "-os", "linux", "-serve", "192.0.2.1:8080"},
+		{"print", "-os", "linux", "-serve", "outside.example:8080"},
 		{"print", "-os", "linux", "-profile", "bad\nExecStart=/bin/sh"},
 		{"print", "-os", "darwin", "-bin", "/bin/babel\n"},
 	} {

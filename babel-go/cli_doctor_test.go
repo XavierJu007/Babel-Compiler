@@ -38,7 +38,7 @@ func TestCLIDoctorReadOnlyCredentialBoundariesWarningsAndProbe(t *testing.T) {
 		t.Fatalf("write corrupt cache: %v", err)
 	}
 
-	// 3. Invalid outbound URL & non-loopback proxy fail cleanly.
+	// 3. Invalid outbound URL & non-local public proxy address fail cleanly.
 	cfgBad := Config{
 		ActiveProfile: "badprof",
 		Profiles: map[string]Profile{
@@ -55,9 +55,9 @@ func TestCLIDoctorReadOnlyCredentialBoundariesWarningsAndProbe(t *testing.T) {
 	}
 	stdout.Reset()
 	stderr.Reset()
-	code = runCLI([]string{"doctor", "-serve", "0.0.0.0:8080", "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	code = runCLI([]string{"doctor", "-serve", "192.0.2.1:8080", "-json"}, strings.NewReader(""), false, &stdout, &stderr)
 	if code != 1 {
-		t.Fatalf("expected exit 1 for missing env var + SSRF URL + non-loopback serve, got %d", code)
+		t.Fatalf("expected exit 1 for missing env var + SSRF URL + non-local public serve, got %d", code)
 	}
 	var badRep doctorReport
 	if err := json.Unmarshal(stdout.Bytes(), &badRep); err != nil {
@@ -301,5 +301,74 @@ func TestCLIDoctorLinkedProfilesDryRunBreakerAndCacheThreshold(t *testing.T) {
 	if proxyCheck.Status != "warn" || !strings.Contains(proxyCheck.Summary, "[DRY-RUN]") ||
 		!strings.Contains(proxyCheck.Detail, "domains=auto") || !strings.Contains(proxyCheck.Detail, "circuit=OPEN") {
 		t.Fatalf("unexpected proxy check for dry-run + open breaker: %+v", proxyCheck)
+	}
+}
+
+func TestCLIDoctorAndProxyStatusSupportWildcardLANListener(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	t.Setenv("BABEL_LAN_TEST_KEY", "sk-lan-doctor-test")
+	cfg := Config{
+		ActiveProfile: "main",
+		Profiles: map[string]Profile{
+			"main": {
+				Name:            "main",
+				BaseURL:         "https://api.openai.com/v1/chat/completions",
+				Model:           "gpt-4o-mini",
+				APIKey:          "env:BABEL_LAN_TEST_KEY",
+				UpstreamOpenAI:  "https://api.openai.com",
+				DisableThinking: true,
+			},
+		},
+	}
+	if err := writeConfigFile(cfg); err != nil {
+		t.Fatalf("writeConfigFile: %v", err)
+	}
+
+	proxyAddr, shutdownProxy, _, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr:  "0.0.0.0:0",
+		AutoOpen:       false,
+		Quiet:          true,
+		DefaultProfile: "main",
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer(0.0.0.0:0): %v", err)
+	}
+	defer shutdownProxy()
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"doctor", "-serve", proxyAddr, "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("doctor -serve %s failed code=%d out=%s err=%s", proxyAddr, code, stdout.String(), stderr.String())
+	}
+	var rep doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("decode doctor report: %v\n%s", err, stdout.String())
+	}
+	var proxyStatus string
+	for _, c := range rep.Checks {
+		if c.Name == "proxy" {
+			proxyStatus = c.Status
+		}
+	}
+	if proxyStatus != "pass" {
+		t.Fatalf("expected proxy=pass for wildcard LAN listener %s, got %q (checks=%+v)", proxyAddr, proxyStatus, rep.Checks)
+	}
+
+	if !strings.HasPrefix(proxyAddr, "0.0.0.0:") {
+		t.Fatalf("expected 0.0.0.0:<port> actual addr, got %q", proxyAddr)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"-proxy-status", "-serve", proxyAddr}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("-proxy-status -serve %s failed code=%d out=%s err=%s", proxyAddr, code, stdout.String(), stderr.String())
+	}
+	statusOut := stdout.String()
+	if !strings.Contains(statusOut, "[OK] Babel 代理运行中: http://127.0.0.1:") ||
+		(!strings.Contains(statusOut, "局域网地址:") && !strings.Contains(statusOut, "监听模式: lan")) {
+		t.Fatalf("unexpected -proxy-status output:\n%s", statusOut)
 	}
 }

@@ -63,7 +63,7 @@ your client → Babel (127.0.0.1:8080, compresses prompts) → your provider ("u
 
 Your client keeps its own API key or login; Babel forwards it unchanged and never uses the compiler model's key.
 
-1. **Start on a fixed port:** `./babel -serve 127.0.0.1:8080` (`babel wrap` and `babel doctor` default to 8080).
+1. **Start on a fixed port:** `./babel -serve 127.0.0.1:8080` (`babel wrap` and `babel doctor` default to 8080). For trusted LAN access or a headless Linux server without a desktop, run `./babel -lan` (or `./babel -serve 0.0.0.0:18080` / `./babel -serve :18080`) — Babel prints ready-to-open `http://<LAN-IP>:<port>` URLs and keeps DNS-rebinding/CSRF guards active.
 2. **Set the upstream** in 「设置」: the Anthropic / OpenAI / Gemini address your client normally uses (official or relay). Saving takes effect immediately. OpenAI-protocol clients must set the OpenAI upstream, otherwise requests go to the compiler model's address.
 3. **Point your client at Babel:**
 
@@ -84,7 +84,9 @@ The first request is often passed through unchanged: new text is compiled in the
 ## Common commands
 
 ```bash
-./babel -serve 127.0.0.1:8080            # web console + proxy on a fixed port
+./babel -serve 127.0.0.1:8080            # web console + proxy on loopback (default)
+./babel -serve 0.0.0.0:18080             # trusted LAN / headless Linux server (prints LAN URLs)
+./babel -lan                             # shortcut for LAN listening on 0.0.0.0:8080–8099
 ./babel wrap -- claude                    # run a CLI client through Babel
 ./babel doctor -json                      # read-only health check
 ./babel -f prompt.md -gate -o out.txt     # compile a file with strict checking
