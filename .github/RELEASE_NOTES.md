@@ -1,23 +1,24 @@
-## v1.6.0 — 支持 `0.0.0.0` 局域网访问、无桌面 Linux 终端体验优化与 Docker 端口映射增强 / `0.0.0.0` LAN Access, Headless Linux UX & Docker Port Mapping
+## v1.7.0 — 持久化历史审计面板、透明代理 UI/UX 重构与高并发弹性调度 / Persistent History Audit Tab, Proxy UI/UX Redesign & High-Concurrency Resilience
 
 ### 更新亮点 / Highlights
 
-- **可选局域网监听与自定义端口 / Opt-In `0.0.0.0` LAN Listening & Custom Ports**:
-  - **默认仍保持本机安全环回，按需一键放开局域网 / Safe Loopback by Default, Opt-In LAN Access**: 不带参数或普通启动仍默认绑定 `127.0.0.1:8080–8099`；显式传入 `-serve 0.0.0.0:18080`、`-serve :18080`、`-serve <本机/私有LAN IP>:<端口>`、`-lan` 快捷开关或环境变量 `BABEL_SERVE_ADDR` 时，支持在可信局域网内开放控制台与透明代理（仍禁止直接绑定公网 IP 或任意域名）。
-  - **严格保留安全边界 / Security Boundaries Intact**: 在 `0.0.0.0` / LAN 模式下依然严格校验 `Host`（仅放行字面量 IP、`localhost`、本机 Hostname/`.local` 及显式配置的 `BABEL_ALLOWED_HOSTS`，拦截 `rebind.attacker.example` 等 DNS Rebinding 域名并拒绝 `*` 通配）、同源 `Origin` / `Sec-Fetch-Site` 跨站 CSRF 拦截，以及针对 `0.0.0.0` 与本机局域网网卡 IP 的代理自环拦截；IPv4 通配绑定显式使用 `tcp4` 避免端口占用静默降级。
-  - **全工具链无缝适配 / Full CLI & Service Parity**: `babel doctor`、`babel -proxy-status`、`babel wrap`、`babel service print/install` 及 `/healthz`（新增 `listen.addr` / `listen.mode` / `listen.lan_urls`）均完整支持通配 `0.0.0.0` 与私有局域网地址探测与凭据签名校验。
-- **无桌面 Linux 终端友好引导 / Headless Linux Terminal Experience**:
-  - **自动识别无桌面 Linux 并输出即用局域网 URL / Auto-Detect Headless Linux & Ready-to-Open URLs**: 检测到无桌面环境（无 `DISPLAY` / `WAYLAND_DISPLAY`）时自动跳过桌面浏览器拉起，在启动横幅自动发现并打印可直接用其他设备打开的 `http://<局域网IP>:<端口>`、配套客户端环境变量示例、可信内网安全提示以及 SSH 端口转发备选命令。
-- **Docker 与 Compose 跨平台开箱即用 / Cross-Platform Docker & Compose Defaults**:
-  - [Dockerfile](Dockerfile) 改为 `ENTRYPOINT ["/usr/local/bin/babel"]` + `CMD ["-serve", "0.0.0.0:8080"]`，[docker-compose.yml](docker-compose.yml) 默认采用 `127.0.0.1:8080:8080` 宿主机环回端口映射（在 Linux / macOS / Windows 上开箱即用），并提供一行切换 `0.0.0.0:18080:8080` 与 `BABEL_ALLOWED_HOSTS` 的局域网示例。
+- **持久化历史审计面板 / Persistent History Audit Tab (`/api/history`)**:
+  - **跨重启 30 天脱敏审计库 / Cross-Restart 30-Day Redacted Audit Store**: 新增 `~/.babel_audit_history.json`（工作区模式 `./babel.audit_history.json`），以 `0600` 原子写入保存透明代理与编译台记录；默认上限 2000 条 / 16 MiB、30 天过期自动清理，采用 SHA-256 内容寻址去重池与最旧超限正文可控回收，并在入库与加载前强制执行凭据脱敏（不受实时日志脱敏开关影响）。
+  - **独立时间线与审计导出 / Dedicated Timeline, Filters & Safe Export**: 新增「历史记录」侧边栏视图，支持按时间范围（`1h`/`24h`/`7d`/`30d`）、来源（透明代理 / 编译台）、协议、决策状态与关键词检索分页浏览、按需加载原文/输出对照 Diff，以及带公式注入中和的 JSON / CSV 脱敏导出；清空实时「拦截记录」（`DELETE /api/logs`）不会误删持久化审计库。
+- **透明代理 UI/UX 重构与纵向滚动修复 / Proxy Workbench UI/UX Redesign & Scroll Fix**:
+  - **4 卡 KPI + 两行折叠列表 + 分页与内存预算 / 4-Card KPI, Two-Line Rows & Bounded Log Pool**: 收敛主卡片指标为 4 张核心 KPI（节省概览、编译采纳、延迟与缓存、并发与健康），次要计数器收纳进策略抽屉，拦截记录默认两行摘要折叠并支持按需加载超长对比正文与分页控制，修复 `.page` / `.log-workbench` Flexbox 纵向溢出裁剪导致的无法下拉问题。
+- **高并发自适应调度与三层优先级队列 / Adaptive Concurrency, 3-Tier Warmup Queue & Failover**:
+  - **AIMD 自适应并发 + 单飞合并 + 备用编译分流 / AIMD Pacing, Chunk Singleflight & Fallback Profile**: 引入基于信号量与延迟/429 背压信号的动态并发调窗、3 级优先级异步预热队列与可观测低优卸载（`queue_depth` / `shed_total`）、高优先分块并发去重（`singleflight`），以及编译服务熔断时的 `fallback_profile` 自动备用分流与可视化状态展示。
+- **可选 Coding Agent 深度优化与代理可靠性增强 / Opt-In Coding Agent Optimizations & Reliability Fixes**:
+  - **默认保守 + 一键策略开关 / Conservative Defaults + Policy Toggles**: 在代理策略抽屉与 `X-Babel-*` 请求头中新增可选开关（`compress_developer`、`auto_repair_literals`、`compress_tool_descriptions`、`tool_result_distill` `off`/`epoch`/`aggressive`），默认全部关闭以保护 90%+ 上游 Prompt Cache 前缀命中，支持按需启用与一键套用方案；同步完善 CORS 允许头、代理日志指标口径与 SSE/上游异常记录完整性。
 
 ---
 
 ### 回归验证 / Regression Verification
 
-- `go vet ./...` 与 `go test ./... -count=1`（`babel-go`、`cmd/babel-release`、`internal/evalrun`）全量通过，新增 `0.0.0.0` / LAN 监听守卫、DNS Rebinding / CSRF 拦截、自环防护、`doctor` / `-proxy-status` / `service` 单元测试。
-- `node --test babel-go/ui.test.cjs babel-go/ui-theme.test.cjs` **88 / 88 PASS**。
-- 实机 `0.0.0.0` 局域网冒烟验证通过（IPv4 端口冲突快速失败、LAN IP 同源访问 200、跨站 CSRF 403、DNS Rebinding 403、`doctor` 与 `-proxy-status` 全通过）。
+- `CGO_ENABLED=0 go vet ./...` 与 `CGO_ENABLED=0 BABEL_TEST_BINARY="$PWD/bin/babel" go test ./... -count=1`（`babel-go`、`cmd/babel-release`、`internal/evalrun`）全量通过，新增 `audit_history_test.go`、`proxy_coding_agent_opt_test.go`、`proxy_reliability_test.go`。
+- `./bin/babel-eval` 与 `./bin/babel-eval parity` 离线结构检查通过。
+- `node --test babel-go/ui.test.cjs babel-go/ui-theme.test.cjs` 全部通过（**94 / 94 PASS**），并通过实机浏览器完成透明代理纵向滚动与历史记录面板交互验证。
 
 ---
 
@@ -27,12 +28,12 @@ Windows、macOS 和 Linux 均提供 `amd64` / `arm64` 独立便携安装包。�
 
 | 系统 / System | 安装包 / Package | 说明 / Notes |
 | :--- | :--- | :--- |
-| **macOS Apple Silicon (桌面安装)** | `babel_v1.6.0_macos_arm64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
-| **macOS Intel (桌面安装)** | `babel_v1.6.0_macos_amd64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
-| **macOS Apple Silicon (CLI)** | `babel_v1.6.0_macos_arm64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
-| **macOS Intel (CLI)** | `babel_v1.6.0_macos_amd64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
-| **Windows x64 / ARM64** | `babel_v1.6.0_windows_amd64.zip` / `babel_v1.6.0_windows_arm64.zip` | 解压后双击带图标的 `babel.exe` 运行或命令行调用 |
-| **Linux x86-64 / ARM64** | `babel_v1.6.0_linux_amd64.tar.gz` / `babel_v1.6.0_linux_arm64.tar.gz` | 解压后在终端运行 `./babel`（无桌面可用 `./babel -lan` 或 `./babel -serve 0.0.0.0:18080`） |
+| **macOS Apple Silicon (桌面安装)** | `babel_v1.7.0_macos_arm64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
+| **macOS Intel (桌面安装)** | `babel_v1.7.0_macos_amd64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
+| **macOS Apple Silicon (CLI)** | `babel_v1.7.0_macos_arm64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
+| **macOS Intel (CLI)** | `babel_v1.7.0_macos_amd64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
+| **Windows x64 / ARM64** | `babel_v1.7.0_windows_amd64.zip` / `babel_v1.7.0_windows_arm64.zip` | 解压后双击带图标的 `babel.exe` 运行或命令行调用 |
+| **Linux x86-64 / ARM64** | `babel_v1.7.0_linux_amd64.tar.gz` / `babel_v1.7.0_linux_arm64.tar.gz` | 解压后在终端运行 `./babel`（无桌面可用 `./babel -lan` 或 `./babel -serve 0.0.0.0:18080`） |
 
 ### macOS 自签名与首次启动说明 / macOS Self-Signing (`6wyndoIin`)
 
