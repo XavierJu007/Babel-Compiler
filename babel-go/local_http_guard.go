@@ -20,6 +20,36 @@ const maxLocalJSONBodyBytes = 8 * 1024 * 1024
 const localPageCSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 const localDataCSP = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; sandbox"
 
+type lanModeCtxKeyType struct{}
+
+var lanModeCtxKey = lanModeCtxKeyType{}
+
+func isRequestInLANMode(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	v, _ := r.Context().Value(lanModeCtxKey).(bool)
+	return v
+}
+
+func rejectDisallowedLANUpstreamHeader(r *http.Request) error {
+	if r == nil || strings.TrimSpace(r.Header.Get("X-Upstream-BaseURL")) == "" {
+		return nil
+	}
+	if !isRequestInLANMode(r) {
+		return nil
+	}
+	if parseProxyBool(os.Getenv("BABEL_ALLOW_LAN_UPSTREAM_HEADER"), false) {
+		return nil
+	}
+	return fmt.Errorf("局域网监听模式下默认禁止通过 X-Upstream-BaseURL 动态覆盖上游地址；请在服务端固定上游，或显式设置 BABEL_ALLOW_LAN_UPSTREAM_HEADER=1")
+}
+
+func isStructuredProxyJSONPath(path string) bool {
+	trimmed := strings.TrimRight(path, "/")
+	return trimmed == "/v1/chat/completions" || trimmed == "/v1/responses" || trimmed == "/v1/messages" || isGeminiGeneratePath(path)
+}
+
 func parseStrictPort(port string) (string, error) {
 	if port == "" {
 		return "", fmt.Errorf("服务端口须为 0 至 65535 的整数")
@@ -343,7 +373,7 @@ func (g *localHTTPGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			protected.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 			reqHeaders := sanitizeCORSRequestHeaders(r.Header.Get("Access-Control-Request-Headers"))
 			if reqHeaders == "" {
-				reqHeaders = "Authorization, Content-Type, x-api-key, api-key, x-goog-api-key, anthropic-version, anthropic-beta, OpenAI-Organization, OpenAI-Beta, X-Babel-Profile, X-Babel-Domains, X-Babel-Validation-Mode, X-Babel-Reader-Profile, X-Babel-Audit-Profile, X-Babel-Bypass, X-Babel-Dry-Run, X-Babel-Compile-Budget, X-Babel-Skip-Cache-Control, X-Babel-Compress-Developer, X-Babel-Compress-Tool-Results, X-Upstream-BaseURL"
+				reqHeaders = "Authorization, Content-Type, x-api-key, api-key, x-goog-api-key, anthropic-version, anthropic-beta, OpenAI-Organization, OpenAI-Beta, X-Babel-Profile, X-Babel-Domains, X-Babel-Validation-Mode, X-Babel-Reader-Profile, X-Babel-Audit-Profile, X-Babel-Bypass, X-Babel-Dry-Run, X-Babel-Compile-Budget, X-Babel-Skip-Cache-Control, X-Babel-Compress-Developer, X-Babel-Compress-Tool-Results, X-Babel-Auto-Repair-Literals, X-Babel-Compress-Tool-Descriptions, X-Babel-Tool-Result-Distill, X-Upstream-BaseURL"
 			}
 			protected.Header().Set("Access-Control-Allow-Headers", reqHeaders)
 			protected.Header().Set("Access-Control-Max-Age", "600")
@@ -352,7 +382,7 @@ func (g *localHTTPGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	apiRoute := strings.HasPrefix(r.URL.Path, "/api/")
-	proxyJSONRoute := r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/responses" || r.URL.Path == "/v1/messages" || isGeminiGeneratePath(r.URL.Path)
+	proxyJSONRoute := isStructuredProxyJSONPath(r.URL.Path)
 	if apiRoute || proxyJSONRoute {
 		maxBytes := int64(maxLocalJSONBodyBytes)
 		if proxyJSONRoute {
@@ -369,7 +399,7 @@ func (g *localHTTPGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if r.Body != nil {
+		if r.Body != nil && r.Body != http.NoBody {
 			r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 		}
 	} else if isProxyRoute {
@@ -381,12 +411,15 @@ func (g *localHTTPGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			reject(http.StatusRequestEntityTooLarge, fmt.Sprintf("请求正文超过 %d 字节上限", maxPassthrough))
 			return
 		}
-		if r.Body != nil {
+		if r.Body != nil && r.Body != http.NoBody {
 			r.Body = http.MaxBytesReader(w, r.Body, maxPassthrough)
 		}
 	}
 	if g.host != "" && g.port != "" {
 		r = r.WithContext(context.WithValue(r.Context(), serverListenAddrCtxKey, net.JoinHostPort(g.host, g.port)))
+	}
+	if g.nonLoopback {
+		r = r.WithContext(context.WithValue(r.Context(), lanModeCtxKey, true))
 	}
 	g.next.ServeHTTP(protected, r)
 	if !protected.wroteHeader {

@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -187,6 +188,7 @@ func newServerMux() *http.ServeMux {
 					"validation_mode":            normalizeValidationMode(prof.ValidationMode),
 					"reader_profile":             prof.ReaderProfile,
 					"audit_profile":              prof.AuditProfile,
+					"fallback_profile":           prof.FallbackProfile,
 					"disable_thinking":           prof.DisableThinking,
 					"reasoning_effort":           prof.ReasoningEffort,
 					"compiler_input_usd_per_1m":  prof.CompilerInputUSDPer1M,
@@ -228,6 +230,7 @@ func newServerMux() *http.ServeMux {
 				ValidationMode         *string  `json:"validation_mode"`
 				ReaderProfile          *string  `json:"reader_profile"`
 				AuditProfile           *string  `json:"audit_profile"`
+				FallbackProfile        *string  `json:"fallback_profile"`
 				DisableThinking        *bool    `json:"disable_thinking"`
 				ReasoningEffort        *string  `json:"reasoning_effort"`
 				CompilerInputUSDPer1M  *float64 `json:"compiler_input_usd_per_1m"`
@@ -256,7 +259,7 @@ func newServerMux() *http.ServeMux {
 
 			switch req.Action {
 			case "delete":
-				var readers, auditors []string
+				var readers, auditors, fallbacks []string
 				for profileName, profile := range cfg.Profiles {
 					if profileName == name {
 						continue
@@ -267,8 +270,11 @@ func newServerMux() *http.ServeMux {
 					if strings.TrimSpace(profile.AuditProfile) == name {
 						auditors = append(auditors, profileName)
 					}
+					if strings.TrimSpace(profile.FallbackProfile) == name {
+						fallbacks = append(fallbacks, profileName)
+					}
 				}
-				if len(readers) > 0 || len(auditors) > 0 {
+				if len(readers) > 0 || len(auditors) > 0 || len(fallbacks) > 0 {
 					var details []string
 					if len(readers) > 0 {
 						sort.Strings(readers)
@@ -277,6 +283,10 @@ func newServerMux() *http.ServeMux {
 					if len(auditors) > 0 {
 						sort.Strings(auditors)
 						details = append(details, "校验方案: "+strings.Join(auditors, ", "))
+					}
+					if len(fallbacks) > 0 {
+						sort.Strings(fallbacks)
+						details = append(details, "备用编译方案: "+strings.Join(fallbacks, ", "))
 					}
 					w.WriteHeader(http.StatusBadRequest)
 					json.NewEncoder(w).Encode(map[string]string{"detail": "该方案仍被引用，请先修改这些方案的设置（" + strings.Join(details, "；") + "）"})
@@ -355,6 +365,12 @@ func newServerMux() *http.ServeMux {
 				if req.AuditProfile != nil {
 					existing.AuditProfile = strings.TrimSpace(*req.AuditProfile)
 				}
+				if req.FallbackProfile != nil {
+					existing.FallbackProfile = strings.TrimSpace(*req.FallbackProfile)
+					if existing.FallbackProfile == name {
+						existing.FallbackProfile = ""
+					}
+				}
 				if req.DisableThinking != nil {
 					existing.DisableThinking = *req.DisableThinking
 				}
@@ -391,6 +407,11 @@ func newServerMux() *http.ServeMux {
 				if optionErr == nil && existing.AuditProfile != "" {
 					if _, exists := cfg.Profiles[existing.AuditProfile]; !exists {
 						optionErr = fmt.Errorf("校验配置方案不存在: %s", existing.AuditProfile)
+					}
+				}
+				if optionErr == nil && existing.FallbackProfile != "" {
+					if _, exists := cfg.Profiles[existing.FallbackProfile]; !exists {
+						optionErr = fmt.Errorf("备用编译方案不存在: %s", existing.FallbackProfile)
 					}
 				}
 				if optionErr == nil {
@@ -547,6 +568,7 @@ func newServerMux() *http.ServeMux {
 		}
 		res, err := doCompileContext(r.Context(), req)
 		if err != nil {
+			recordCompileAuditHistory(req, res, err)
 			status := 400
 			body := map[string]any{"detail": err.Error()}
 			if res.Compiled != "" {
@@ -571,6 +593,7 @@ func newServerMux() *http.ServeMux {
 			return
 		}
 		recordCompileSavings(res)
+		recordCompileAuditHistory(req, res, nil)
 		json.NewEncoder(w).Encode(res)
 	})
 
@@ -584,18 +607,21 @@ func newServerMux() *http.ServeMux {
 
 		if r.Method == "POST" {
 			var req struct {
-				Action               string  `json:"action"` // toggle_redact | reset_circuit | update_policy
-				Enabled              bool    `json:"enabled"`
-				DryRun               *bool   `json:"dry_run"`
-				SkipCacheControl     *bool   `json:"skip_cache_control"`
-				CompressDeveloper    *bool   `json:"compress_developer"`
-				CompressToolResults  *bool   `json:"compress_tool_results"`
-				AsyncWarmup          *bool   `json:"async_warmup"`
-				LocalFastPath        *bool   `json:"local_fast_path"`
-				CompileBudget        *string `json:"compile_budget"`
-				WarmupUserMinHits    *int    `json:"warmup_user_min_hits"`
-				DefaultDomains       *string `json:"default_domains"`
-				ToolResultKeepRecent *int    `json:"tool_result_keep_recent"`
+				Action                   string          `json:"action"` // toggle_redact | reset_circuit | update_policy
+				Enabled                  bool            `json:"enabled"`
+				DryRun                   *bool           `json:"dry_run"`
+				SkipCacheControl         *bool           `json:"skip_cache_control"`
+				CompressDeveloper        *bool           `json:"compress_developer"`
+				CompressToolResults      *bool           `json:"compress_tool_results"`
+				AutoRepairLiterals       *bool           `json:"auto_repair_literals"`
+				CompressToolDescriptions *bool           `json:"compress_tool_descriptions"`
+				ToolResultDistill        json.RawMessage `json:"tool_result_distill"`
+				AsyncWarmup              *bool           `json:"async_warmup"`
+				LocalFastPath            *bool           `json:"local_fast_path"`
+				CompileBudget            *string         `json:"compile_budget"`
+				WarmupUserMinHits        *int            `json:"warmup_user_min_hits"`
+				DefaultDomains           *string         `json:"default_domains"`
+				ToolResultKeepRecent     *int            `json:"tool_result_keep_recent"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
@@ -607,18 +633,41 @@ func newServerMux() *http.ServeMux {
 				setLogRedactEnabled(req.Enabled)
 			case "reset_circuit":
 				compilerCB.Reset()
+				fallbackCompilerCB.Reset()
+				warmupLimiter.Reset()
 			case "update_policy":
+				var toolResultDistillPtr *string
+				if rawDistill := strings.TrimSpace(string(req.ToolResultDistill)); rawDistill != "" && rawDistill != "null" {
+					var asStr string
+					var asBool bool
+					if json.Unmarshal(req.ToolResultDistill, &asStr) == nil {
+						toolResultDistillPtr = &asStr
+					} else if json.Unmarshal(req.ToolResultDistill, &asBool) == nil {
+						mode := "off"
+						if asBool {
+							mode = "epoch"
+						}
+						toolResultDistillPtr = &mode
+					} else {
+						w.WriteHeader(http.StatusBadRequest)
+						json.NewEncoder(w).Encode(map[string]string{"detail": "tool_result_distill 必须是字符串或布尔值"})
+						return
+					}
+				}
 				if err := updateProxyPolicy(proxyPolicyPatch{
-					DryRun:               req.DryRun,
-					SkipCacheControl:     req.SkipCacheControl,
-					CompressDeveloper:    req.CompressDeveloper,
-					CompressToolResults:  req.CompressToolResults,
-					AsyncWarmup:          req.AsyncWarmup,
-					LocalFastPath:        req.LocalFastPath,
-					CompileBudget:        req.CompileBudget,
-					WarmupUserMinHits:    req.WarmupUserMinHits,
-					DefaultDomains:       req.DefaultDomains,
-					ToolResultKeepRecent: req.ToolResultKeepRecent,
+					DryRun:                   req.DryRun,
+					SkipCacheControl:         req.SkipCacheControl,
+					CompressDeveloper:        req.CompressDeveloper,
+					CompressToolResults:      req.CompressToolResults,
+					AutoRepairLiterals:       req.AutoRepairLiterals,
+					CompressToolDescriptions: req.CompressToolDescriptions,
+					ToolResultDistill:        toolResultDistillPtr,
+					AsyncWarmup:              req.AsyncWarmup,
+					LocalFastPath:            req.LocalFastPath,
+					CompileBudget:            req.CompileBudget,
+					WarmupUserMinHits:        req.WarmupUserMinHits,
+					DefaultDomains:           req.DefaultDomains,
+					ToolResultKeepRecent:     req.ToolResultKeepRecent,
 				}); err != nil {
 					w.WriteHeader(http.StatusBadRequest)
 					json.NewEncoder(w).Encode(map[string]string{"detail": err.Error()})
@@ -634,29 +683,124 @@ func newServerMux() *http.ServeMux {
 			return
 		}
 
-		logsMutex.RLock()
-		list := make([]ProxyLog, len(proxyLogs))
-		copy(list, proxyLogs)
-		logsMutex.RUnlock()
+		if detailID := strings.TrimSpace(r.URL.Query().Get("id")); detailID != "" {
+			entry, found := findProxyLogByID(detailID)
+			if !found {
+				w.WriteHeader(http.StatusNotFound)
+				json.NewEncoder(w).Encode(map[string]string{"detail": "该拦截记录已过期或不存在"})
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{"log": entry})
+			return
+		}
 
 		effProfile, effUpstream := resolveEffectiveServerProfile(loadConfig())
+		q := r.URL.Query()
+		summaryMode := strings.EqualFold(strings.TrimSpace(q.Get("view")), "summary")
+		paginated := summaryMode || q.Get("page") != "" || q.Get("page_size") != ""
 
-		json.NewEncoder(w).Encode(map[string]any{
-			"redact_enabled": isLogRedactEnabled(),
-			"circuit":        compilerCB.Status(),
-			"concurrency":    proxyCompileSem.Status(),
-			"proxy_speed":    proxySpeedSummary(),
-			"metrics":        proxyMetricsSnapshot(),
-			"roi":            proxyROISummary(),
-			"breakdown":      proxyBreakdownSnapshot(),
+		var (
+			list       []ProxyLog
+			pagination map[string]any
+			storage    map[string]any
+		)
+		if paginated {
+			page := 1
+			if rawPage, err := strconv.Atoi(strings.TrimSpace(q.Get("page"))); err == nil && rawPage > 0 {
+				page = rawPage
+			}
+			pageSize := 20
+			if rawSize, err := strconv.Atoi(strings.TrimSpace(q.Get("page_size"))); err == nil && rawSize > 0 {
+				pageSize = rawSize
+			}
+			list, pagination, storage = queryProxyLogs(q.Get("filter"), q.Get("q"), page, pageSize, summaryMode)
+		} else {
+			logsMutex.RLock()
+			list = make([]ProxyLog, len(proxyLogs))
+			copy(list, proxyLogs)
+			storage = proxyLogStorageSnapshotLocked()
+			logsMutex.RUnlock()
+		}
+
+		resp := map[string]any{
+			"redact_enabled":       isLogRedactEnabled(),
+			"circuit":              compilerCB.Status(),
+			"concurrency":          proxyCompileSem.Status(),
+			"adaptive_concurrency": proxyAdaptiveConcurrencyStatus(),
+			"proxy_speed":          proxySpeedSummary(),
+			"metrics":              proxyMetricsSnapshot(),
+			"roi":                  proxyROISummary(),
+			"breakdown":            proxyBreakdownSnapshot(),
+			"storage":              storage,
 			"setup": map[string]any{
 				"upstream_openai":    sanitizeURLForDisplay(effProfile.UpstreamOpenAI),
 				"upstream_anthropic": sanitizeURLForDisplay(effProfile.UpstreamAnthropic),
 				"upstream_gemini":    sanitizeURLForDisplay(effProfile.UpstreamGemini),
 				"upstream_url":       sanitizeURLForDisplay(effUpstream),
 				"compiler_url":       sanitizeURLForDisplay(effProfile.BaseURL),
+				"fallback_profile":   strings.TrimSpace(effProfile.FallbackProfile),
 			},
 			"logs": list,
+		}
+		if fbName := strings.TrimSpace(effProfile.FallbackProfile); fbName != "" && fbName != effProfile.Name {
+			fbStatus := fallbackCompilerCB.Status()
+			fbStatus["profile"] = fbName
+			resp["fallback_circuit"] = fbStatus
+		}
+		if pagination != nil {
+			resp["pagination"] = pagination
+		}
+		json.NewEncoder(w).Encode(resp)
+	})
+
+	mux.HandleFunc("/api/history", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodDelete {
+			clearAuditHistory()
+			json.NewEncoder(w).Encode(map[string]string{"status": "cleared"})
+			return
+		}
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET, DELETE")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			json.NewEncoder(w).Encode(map[string]string{"detail": "仅支持 GET 与 DELETE"})
+			return
+		}
+		if detailID := strings.TrimSpace(r.URL.Query().Get("id")); detailID != "" {
+			entry, found := findAuditHistoryByID(detailID)
+			if !found {
+				w.WriteHeader(http.StatusNotFound)
+				json.NewEncoder(w).Encode(map[string]string{"detail": "该历史审计记录已过期或不存在"})
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{"entry": entry})
+			return
+		}
+		q := r.URL.Query()
+		summaryMode := strings.EqualFold(strings.TrimSpace(q.Get("view")), "summary")
+		page := 1
+		if rawPage, err := strconv.Atoi(strings.TrimSpace(q.Get("page"))); err == nil && rawPage > 0 {
+			page = rawPage
+		}
+		pageSize := 20
+		if rawSize, err := strconv.Atoi(strings.TrimSpace(q.Get("page_size"))); err == nil && rawSize > 0 {
+			pageSize = rawSize
+		}
+		entries, pagination, summaryStats, storage := queryAuditHistory(
+			q.Get("source"),
+			q.Get("decision"),
+			q.Get("protocol"),
+			q.Get("range"),
+			q.Get("q"),
+			page,
+			pageSize,
+			summaryMode,
+		)
+		json.NewEncoder(w).Encode(map[string]any{
+			"entries":    entries,
+			"pagination": pagination,
+			"summary":    summaryStats,
+			"storage":    storage,
 		})
 	})
 
@@ -710,17 +854,19 @@ func newServerMux() *http.ServeMux {
 		cacheMutex.RUnlock()
 		effProfile, effUpstream := resolveEffectiveServerProfile(loadConfig())
 		healthPayload := map[string]any{
-			"status":      "ok",
-			"version":     version,
-			"circuit":     compilerCB.Status(),
-			"concurrency": proxyCompileSem.Status(),
-			"proxy_speed": proxySpeedSummary(),
-			"metrics":     proxyMetricsSnapshot(),
-			"roi":         proxyROISummaryForProfile(effProfile),
-			"breakdown":   proxyBreakdownSnapshot(),
+			"status":               "ok",
+			"version":              version,
+			"circuit":              compilerCB.Status(),
+			"concurrency":          proxyCompileSem.Status(),
+			"adaptive_concurrency": proxyAdaptiveConcurrencyStatus(),
+			"proxy_speed":          proxySpeedSummary(),
+			"metrics":              proxyMetricsSnapshot(),
+			"roi":                  proxyROISummaryForProfile(effProfile),
+			"breakdown":            proxyBreakdownSnapshot(),
 			"profile": map[string]any{
 				"name":                       effProfile.Name,
 				"model":                      effProfile.Model,
+				"fallback_profile":           effProfile.FallbackProfile,
 				"disable_thinking":           effProfile.DisableThinking,
 				"reasoning_effort":           effProfile.ReasoningEffort,
 				"token_encoding":             normalizeTokenEncoding(effProfile.TokenEncoding),
@@ -873,6 +1019,8 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 	}
 	loadSavingsHistory()
 	startSavingsFlusher()
+	loadAuditHistory()
+	startAuditHistoryFlusher()
 	if opts.DryRun != nil || opts.CompileBudget != nil || opts.AsyncWarmup != nil ||
 		opts.LocalFastPath != nil || opts.SkipCacheControl != nil || opts.CompressDeveloper != nil ||
 		opts.CompressToolResults != nil || opts.DefaultDomains != nil || opts.ToolResultKeepRecent != nil {
@@ -907,6 +1055,7 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
 	unregisterProof := registerInstanceProof(actualAddr)
+	unregisterListenAddr := registerActiveServerListenAddr(actualAddr)
 	errCh := make(chan error, 1)
 	serveDone := make(chan struct{})
 	go func() {
@@ -917,6 +1066,7 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 	var stopOnce sync.Once
 	shutdown := func() {
 		stopOnce.Do(func() {
+			unregisterListenAddr()
 			unregisterProof()
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
@@ -934,6 +1084,7 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 			sharedProxyOutboundTransport.CloseIdleConnections()
 			stopCacheFlusher()
 			stopSavingsFlusher()
+			stopAuditHistoryFlusher()
 			proxyTerminalLogEnabled.Store(false)
 			resetServerRuntimeOverrides()
 		})
@@ -1014,9 +1165,9 @@ func startServerWithOptions(opts serverStartOpts) error {
 		if len(snap.DefaultDomains) > 0 {
 			domainSummary = strings.Join(snap.DefaultDomains, ",")
 		}
-		fmt.Printf("    - 代理策略:       Dry-Run %t / 校验缓存 %s / 负缓存 %s / 编译预算 %s / 异步预热 %t (user≥%d次) / 本地快路径 %t / 工具输出瘦身 %t (保留最近%d条) / 默认领域 %s / 保护cache_control %t / 最小长度 %d / 跳过非散文 %t\n",
+		fmt.Printf("    - 代理策略:       Dry-Run %t / 校验缓存 %s / 负缓存 %s / 编译预算 %s / 异步预热 %t (user≥%d次) / 本地快路径 %t / 工具输出瘦身 %t (保留最近%d条 · 蒸馏=%s) / 字面量修复 %t / 工具描述深压 %t / 默认领域 %s / 保护cache_control %t / 最小长度 %d / 跳过非散文 %t\n",
 			snap.DryRun, proxySpeedDurationLabel(proxyValidationCacheTTL), proxySpeedDurationLabel(proxyNegativeCacheTTL),
-			proxySpeedDurationLabel(snap.CompileBudget), snap.AsyncWarmup, snap.WarmupUserMinHits, snap.LocalFastPath, snap.CompressToolResults, snap.ToolResultKeepRecent, domainSummary, snap.SkipCacheControl, snap.MinRunes, snap.SkipNonProse)
+			proxySpeedDurationLabel(snap.CompileBudget), snap.AsyncWarmup, snap.WarmupUserMinHits, snap.LocalFastPath, snap.CompressToolResults, snap.ToolResultKeepRecent, snap.ToolResultDistill, snap.AutoRepairLiterals, snap.CompressToolDescriptions, domainSummary, snap.SkipCacheControl, snap.MinRunes, snap.SkipNonProse)
 		fmt.Printf("    - 客户端接入示例:\n")
 		if runtime.GOOS == "windows" {
 			fmt.Printf("        $env:OPENAI_BASE_URL=\"%s/v1\"\n", displayURL)

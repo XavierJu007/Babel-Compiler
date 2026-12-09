@@ -205,14 +205,14 @@ func callLLMContextLimit(ctx context.Context, p Profile, sysPrompt, userPrompt s
 	jsonBytes, _ := json.Marshal(reqBody)
 	targetURL := compilerRequestURL(baseURL)
 
-	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewBuffer(jsonBytes))
+	req, err := http.NewRequestWithContext(withActiveServerSelfLoopGuard(ctx), "POST", targetURL, bytes.NewBuffer(jsonBytes))
 	if err != nil {
 		return "", sanitizeOutboundError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+resolvedKey)
 
-	client := newOutboundHTTPClient(60 * time.Second)
+	client := newOutboundHTTPClient(compilerHTTPTimeout())
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", sanitizeOutboundError(err)
@@ -234,7 +234,11 @@ func callLLMContextLimit(ctx context.Context, p Profile, sysPrompt, userPrompt s
 	}
 	if resp.StatusCode != 200 {
 		safeErrBody := redactSecrets(redactURLQuerySecret(string(bodyBytes)))
-		return "", fmt.Errorf("上游 API 错误 (%d)\n请求地址: %s\n响应: %s", resp.StatusCode, sanitizeURLForDisplay(targetURL), safeErrBody)
+		return "", &upstreamAPIError{
+			StatusCode: resp.StatusCode,
+			TargetURL:  sanitizeURLForDisplay(targetURL),
+			SafeBody:   safeErrBody,
+		}
 	}
 
 	var result struct {
@@ -512,6 +516,10 @@ func fillCompileStats(out *CompileResp, original, encoding string) error {
 var errProxyCompileQueueTimeout = errors.New("proxy compile queue timeout")
 
 func validateCompileResponse(ctx context.Context, req CompileReq, p, auditor, reader Profile, out CompileResp) (CompileResp, error) {
+	return validateCompileResponseWithRepair(ctx, req, p, auditor, reader, req.preparedDialect, req.preparedCacheKey, out)
+}
+
+func validateCompileResponseWithRepair(ctx context.Context, req CompileReq, p, auditor, reader Profile, dialect *Dialect, cacheKeyStr string, out CompileResp) (CompileResp, error) {
 	out.Audit = ""
 	out.Validation = newValidation("not_run", "none")
 	if err := ctx.Err(); err != nil {
@@ -530,6 +538,7 @@ func validateCompileResponse(ctx context.Context, req CompileReq, p, auditor, re
 		// 校验缓存只服务 /v1/* 代理且 TTL>0；Web/CLI 与 eval 永远走新鲜校验。
 		cacheable := req.proxyPath && proxyValidationCacheTTL > 0
 		var cacheKey validationCacheKey
+		negativeHit := false
 		if cacheable {
 			cacheKey = makeValidationCacheKey(req, p.ValidationMode, auditor, reader, out.Compiled)
 			if cached, ok := validationCache.Get(cacheKey); ok {
@@ -539,11 +548,14 @@ func validateCompileResponse(ctx context.Context, req CompileReq, p, auditor, re
 			}
 			if proxyNegativeCacheTTL > 0 && negativeCache.Get(validationRejectMemoKey(cacheKey)) {
 				out.Validation = newValidation("failed", validationMethodForMode(p.ValidationMode), "近期同一候选已被同一校验配置拒绝，已跳过重复校验")
-				out.Audit = validationSummary(out.Validation)
-				if req.StrictGate {
-					return out, &ValidationError{Validation: out.Validation}
+				negativeHit = true
+				if !req.AutoRepairLiterals || len(checkDeterministicInvariants(req.Text, out.Compiled, req.RequiredKeywords)) == 0 {
+					out.Audit = validationSummary(out.Validation)
+					if req.StrictGate {
+						return out, &ValidationError{Validation: out.Validation}
+					}
+					return out, nil
 				}
-				return out, nil
 			}
 		}
 		var releaseAuditSem func()
@@ -557,7 +569,7 @@ func validateCompileResponse(ctx context.Context, req CompileReq, p, auditor, re
 			}
 			releaseAuditSem = releaseSem
 			defer releaseAuditSem()
-			if cacheable {
+			if cacheable && !negativeHit {
 				if cached, ok := validationCache.Get(cacheKey); ok {
 					out.Validation = cloneValidationResult(cached)
 					out.Audit = validationSummary(out.Validation)
@@ -565,19 +577,102 @@ func validateCompileResponse(ctx context.Context, req CompileReq, p, auditor, re
 				}
 			}
 		}
-		if p.ValidationMode == "blind" {
-			out.Validation = runBlindValidationContext(ctx, reader, auditor, req.Text, out.Compiled, req.RequiredKeywords)
-		} else {
-			out.Validation = runValidationContext(ctx, auditor, req.Text, out.Compiled, req.RequiredKeywords)
-		}
-		// 只缓存通过的结论；failed 仅写入代理拒绝负缓存；error / not_run 一律不缓存。
-		if cacheable && out.Validation.Status == "passed" {
-			validationCache.Put(cacheKey, cloneValidationResult(out.Validation), proxyValidationCacheTTL)
-			if proxyValidationCachePersist {
-				scheduleDiskCacheSave()
+		if !negativeHit {
+			if p.ValidationMode == "blind" {
+				out.Validation = runBlindValidationContext(ctx, reader, auditor, req.Text, out.Compiled, req.RequiredKeywords)
+			} else {
+				out.Validation = runValidationContext(ctx, auditor, req.Text, out.Compiled, req.RequiredKeywords)
 			}
-		} else if cacheable && out.Validation.Status == "failed" && proxyNegativeCacheTTL > 0 {
-			negativeCache.Put(validationRejectMemoKey(cacheKey), proxyNegativeCacheTTL)
+			// 只缓存通过的结论；failed 仅写入代理拒绝负缓存；error / not_run 一律不缓存。
+			if cacheable && out.Validation.Status == "passed" {
+				validationCache.Put(cacheKey, cloneValidationResult(out.Validation), proxyValidationCacheTTL)
+				if proxyValidationCachePersist {
+					scheduleDiskCacheSave()
+				}
+			} else if cacheable && out.Validation.Status == "failed" && proxyNegativeCacheTTL > 0 {
+				negativeCache.Put(validationRejectMemoKey(cacheKey), proxyNegativeCacheTTL)
+			}
+		}
+		if req.AutoRepairLiterals && ctx.Err() == nil && out.Validation.Status == "failed" {
+			var repairIssues []string
+			if out.Validation.Method == "local_checks" && len(out.Validation.Issues) > 0 {
+				repairIssues = out.Validation.Issues
+			} else if negativeHit {
+				repairIssues = checkDeterministicInvariants(req.Text, out.Compiled, req.RequiredKeywords)
+			}
+			if len(repairIssues) > 0 {
+				var repairDialect Dialect
+				var dialectErr error
+				if dialect != nil {
+					repairDialect = *dialect
+				} else {
+					repairDialect, dialectErr = composeDialect(req.Mode, req.Domains, req.Text)
+				}
+				if dialectErr == nil {
+					repaired, repErr := repairLiteralInvariants(ctx, p, repairDialect, req.Text, out.Compiled, repairIssues)
+					if repErr == nil && strings.TrimSpace(repaired) != "" && ctx.Err() == nil {
+						origCount, oErr := measureTokens(req.Text, p.TokenEncoding)
+						repCount, rErr := measureTokens(repaired, p.TokenEncoding)
+						if oErr == nil && rErr == nil && repCount.Tokens < origCount.Tokens &&
+							len(checkDeterministicInvariants(req.Text, repaired, req.RequiredKeywords)) == 0 {
+							var repV ValidationResult
+							repFromCache := false
+							var repVKey validationCacheKey
+							if cacheable {
+								repVKey = makeValidationCacheKey(req, p.ValidationMode, auditor, reader, repaired)
+								if cached, ok := validationCache.Get(repVKey); ok {
+									repV = cloneValidationResult(cached)
+									repFromCache = true
+								} else if proxyNegativeCacheTTL > 0 && negativeCache.Get(validationRejectMemoKey(repVKey)) {
+									repV = newValidation("failed", validationMethodForMode(p.ValidationMode), "近期同一修复候选已被同一校验配置拒绝")
+									repFromCache = true
+								}
+							}
+							if !repFromCache {
+								if p.ValidationMode == "blind" {
+									repV = runBlindValidationContext(ctx, reader, auditor, req.Text, repaired, req.RequiredKeywords)
+								} else {
+									repV = runValidationContext(ctx, auditor, req.Text, repaired, req.RequiredKeywords)
+								}
+								if cacheable {
+									if repV.Status == "passed" {
+										validationCache.Put(repVKey, cloneValidationResult(repV), proxyValidationCacheTTL)
+										if proxyValidationCachePersist {
+											scheduleDiskCacheSave()
+										}
+									} else if repV.Status == "failed" && proxyNegativeCacheTTL > 0 {
+										negativeCache.Put(validationRejectMemoKey(repVKey), proxyNegativeCacheTTL)
+									}
+								}
+							}
+							if repV.Status == "passed" {
+								proxyMetrics.literalRepairSuccessTotal.Add(1)
+								out.Compiled = repaired
+								out.Validation = repV
+								_ = fillCompileStats(&out, req.Text, p.TokenEncoding)
+								if !req.NoCache {
+									targetDiskKey := cacheKeyStr
+									if targetDiskKey == "" {
+										targetDiskKey = makeCacheKey(repairDialect, p, req.Text)
+									}
+									now := time.Now()
+									cacheMutex.Lock()
+									diskCache[targetDiskKey] = CacheEntry{
+										Compiled:   repaired,
+										Model:      p.Model,
+										Mode:       repairDialect.Name,
+										CreatedAt:  now.Format(time.RFC3339),
+										LastAccess: now.Unix(),
+									}
+									evictCacheIfNeededLocked()
+									cacheMutex.Unlock()
+									scheduleDiskCacheSave()
+								}
+							}
+						}
+					}
+				}
+			}
 		}
 	} else if len(req.RequiredKeywords) > 0 {
 		if issues := checkDeterministicInvariants(req.Text, out.Compiled, req.RequiredKeywords); len(issues) > 0 {
@@ -638,6 +733,10 @@ func autoFallbackCompileResp(req CompileReq, p Profile, out CompileResp) Compile
 }
 
 func validateAndFinalizeCompileResponse(ctx context.Context, req CompileReq, p, auditor, reader Profile, out CompileResp, startedAt time.Time) (CompileResp, error) {
+	return validateAndFinalizeCompileResponseWithCache(ctx, req, p, auditor, reader, req.preparedDialect, req.preparedCacheKey, out, startedAt)
+}
+
+func validateAndFinalizeCompileResponseWithCache(ctx context.Context, req CompileReq, p, auditor, reader Profile, dialect *Dialect, cacheKey string, out CompileResp, startedAt time.Time) (CompileResp, error) {
 	if out.Strategy == "" {
 		if shouldCompileInChunks(req) {
 			out.Strategy = "llm_parallel"
@@ -656,7 +755,7 @@ func validateAndFinalizeCompileResponse(ctx context.Context, req CompileReq, p, 
 			return out, nil
 		}
 	}
-	validated, err := validateCompileResponse(ctx, req, p, auditor, reader, out)
+	validated, err := validateCompileResponseWithRepair(ctx, req, p, auditor, reader, dialect, cacheKey, out)
 	if err == nil && normalizeCompileStrategy(req.Strategy) == "auto" &&
 		validated.Stats.OriginalTokens > 0 && validated.Stats.CompiledTokens >= validated.Stats.OriginalTokens {
 		validated = autoFallbackCompileResp(req, p, validated)
@@ -762,7 +861,7 @@ func doCompileContext(ctx context.Context, req CompileReq) (CompileResp, error) 
 	}
 	if !req.NoCache {
 		if out, hit := readCandidate(); hit {
-			return validateAndFinalizeCompileResponse(ctx, req, p, auditor, reader, out, startedAt)
+			return validateAndFinalizeCompileResponseWithCache(ctx, req, p, auditor, reader, &dialect, cacheKey, out, startedAt)
 		}
 	}
 
@@ -844,5 +943,5 @@ func doCompileContext(ctx context.Context, req CompileReq) (CompileResp, error) 
 	}
 	// Only generation is shared. Every request satisfies its own current gate,
 	// including cache hits and followers of a non-verifying request.
-	return validateAndFinalizeCompileResponse(ctx, req, p, auditor, reader, out, startedAt)
+	return validateAndFinalizeCompileResponseWithCache(ctx, req, p, auditor, reader, &dialect, cacheKey, out, startedAt)
 }

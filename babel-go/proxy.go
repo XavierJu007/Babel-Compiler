@@ -146,26 +146,120 @@ func tryProxyLocalFastCompress(protocol, role, text string, p Profile, dialect D
 	return localComp, logID, compTok, true
 }
 
+type toolResultMemoEntry struct {
+	compiled  string
+	origTok   int
+	compTok   int
+	changed   bool
+	distilled bool
+}
+
+const (
+	toolResultMemoCapacity = 512
+	toolResultMemoTTL      = 30 * time.Minute
+)
+
+var (
+	toolResultMemoMu    sync.Mutex
+	toolResultMemoCache = newTTLLRU[string, toolResultMemoEntry](toolResultMemoCapacity)
+)
+
+func resetToolResultMemoCache() {
+	toolResultMemoMu.Lock()
+	toolResultMemoCache.Reset()
+	toolResultMemoMu.Unlock()
+}
+
+func makeToolResultMemoKey(encoding, distillMode string, keywords []string, text string) string {
+	var b strings.Builder
+	b.Grow(len(encoding) + len(distillMode) + len(text) + 32)
+	b.WriteString(normalizeTokenEncoding(encoding))
+	b.WriteByte('\x00')
+	b.WriteString(distillMode)
+	b.WriteByte('\x00')
+	for _, kw := range keywords {
+		b.WriteString(kw)
+		b.WriteByte('\x00')
+	}
+	b.WriteString(text)
+	return sha256Hex(b.String())
+}
+
 func translateToolResultBlock(ctx context.Context, protocol, role, text string, p Profile, dialect Dialect, domains, activeKeywords []string, dryRun bool) (string, string, int, int, bool) {
+	comp, id, oTok, cTok, compacted, _ := translateToolResultBlockWithMode(ctx, protocol, role, text, p, dialect, domains, activeKeywords, "", dryRun)
+	return comp, id, oTok, cTok, compacted
+}
+
+func translateToolResultBlockWithMode(ctx context.Context, protocol, role, text string, p Profile, dialect Dialect, domains, activeKeywords []string, distillMode string, dryRun bool) (string, string, int, int, bool, bool) {
 	if ctx != nil && ctx.Err() != nil {
-		return text, "", 0, 0, false
+		return text, "", 0, 0, false, false
 	}
 	startedAt := time.Now()
-	localComp, origTok, compTok, changed := localCompressToolResult(text, p.TokenEncoding, activeKeywords)
+	memoKey := makeToolResultMemoKey(p.TokenEncoding, distillMode, activeKeywords, text)
+	toolResultMemoMu.Lock()
+	memo, memoHit := toolResultMemoCache.Get(memoKey)
+	toolResultMemoMu.Unlock()
+
+	var (
+		localComp string
+		origTok   int
+		compTok   int
+		changed   bool
+		distilled bool
+	)
+	if memoHit {
+		localComp, origTok, compTok, changed, distilled = memo.compiled, memo.origTok, memo.compTok, memo.changed, memo.distilled
+	} else {
+		if distillMode == "epoch" || distillMode == "aggressive" {
+			localComp, origTok, compTok, distilled = distillToolResultDeterministic(text, p.TokenEncoding, distillMode)
+			changed = distilled
+		}
+		if !changed {
+			localComp, origTok, compTok, changed = localCompressToolResult(text, p.TokenEncoding, activeKeywords)
+		}
+		toolResultMemoMu.Lock()
+		toolResultMemoCache.Put(memoKey, toolResultMemoEntry{
+			compiled:  localComp,
+			origTok:   origTok,
+			compTok:   compTok,
+			changed:   changed,
+			distilled: distilled,
+		}, toolResultMemoTTL)
+		toolResultMemoMu.Unlock()
+	}
+
 	if !changed || strings.TrimSpace(localComp) == "" || compTok >= origTok {
-		return text, "", origTok, origTok, false
+		return text, "", origTok, origTok, false, false
+	}
+	compacted := !dryRun
+	proxyMetrics.localFastTotal.Add(1)
+	// Repeated historical tool outputs already compacted and logged on an earlier
+	// turn reuse the memoized result in <1ms without re-flooding proxyLogs.
+	if memoHit {
+		return localComp, "", origTok, compTok, compacted, distilled && !dryRun
 	}
 	ratio, kind, enc := formatLocalFastRatio(origTok, compTok, p.TokenEncoding)
 	logID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
 	decision := "local_fast"
+	strategy := "local_tool_result"
+	validationMethod := "local_fast"
 	reason := "历史工具输出本地无损瘦身（<1ms），跳过模型往返"
-	compacted := true
-	if dryRun {
+	if distilled {
+		strategy = "tool_result_distill"
+		validationMethod = "local_distill"
+		modeLabel := "分代固化"
+		if distillMode == "aggressive" {
+			modeLabel = "实时蒸馏"
+		}
+		reason = fmt.Sprintf("历史工具输出结构化蒸馏（%s · <1ms），保留首尾与结构签名", modeLabel)
+		if dryRun {
+			decision = "dry_run_would_adopt"
+			reason = fmt.Sprintf("Dry-Run 观察模式：历史工具输出结构化蒸馏（%s · <1ms）可省 Token，实际已原样转发原文", modeLabel)
+		}
+	} else if dryRun {
 		decision = "dry_run_would_adopt"
 		reason = "Dry-Run 观察模式：历史工具输出本地无损瘦身可省 Token，实际已原样转发原文"
-		compacted = false
 	}
-	proxyMetrics.localFastTotal.Add(1)
 	appendProxyLog(ProxyLog{
 		ID: logID, Timestamp: time.Now().Format("15:04:05"),
 		Protocol: protocol, Dialect: dialect.Name, Domains: domains, Role: role,
@@ -175,14 +269,18 @@ func translateToolResultBlock(ctx context.Context, protocol, role, text string, 
 		Ratio:               ratio,
 		MeasurementKind:     kind,
 		MeasurementEncoding: enc,
-		ValidationMethod:    "local_fast",
+		ValidationMethod:    validationMethod,
 		ElapsedMs:           time.Since(startedAt).Milliseconds(),
-		Strategy:            "local_tool_result",
+		Strategy:            strategy,
 	})
-	return localComp, logID, origTok, compTok, compacted
+	return localComp, logID, origTok, compTok, compacted, distilled && !dryRun
 }
 
 func translateMessageBlockWithOptions(ctx context.Context, protocol, role, text string, p Profile, dialect Dialect, reqKeywords, domains []string, preloadedCfg *Config, dryRun bool) (string, string, int, int) {
+	return translateMessageBlockWithPolicy(ctx, protocol, role, text, p, dialect, reqKeywords, domains, preloadedCfg, dryRun, snapshotProxyPolicy().AutoRepairLiterals)
+}
+
+func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text string, p Profile, dialect Dialect, reqKeywords, domains []string, preloadedCfg *Config, dryRun, autoRepairLiterals bool) (string, string, int, int) {
 	if ctx.Err() != nil {
 		return text, "", 0, 0
 	}
@@ -245,38 +343,56 @@ func translateMessageBlockWithOptions(ctx context.Context, protocol, role, text 
 		return text, "", origTok, origTok
 	}
 	cacheKey := makeCacheKey(blockDialect, p, text)
-	disableThinking := p.DisableThinking
-	reasoningEffort := p.ReasoningEffort
-	pCopy := p
-	req := CompileReq{
-		Profile:               p.Name,
-		Text:                  text,
-		Mode:                  dialect.Name,
-		Domains:               domains,
-		StrictGate:            true,
-		Strategy:              "deep",
-		RequiredKeywords:      activeKeywords,
-		APIKey:                p.APIKey,
-		BaseURL:               p.BaseURL,
-		Model:                 p.Model,
-		ParallelChunks:        true,
-		DisableThinking:       &disableThinking,
-		ReasoningEffort:       &reasoningEffort,
-		TokenEncoding:         p.TokenEncoding,
-		ValidationMode:        p.ValidationMode,
-		ReaderProfile:         &p.ReaderProfile,
-		AuditProfile:          &p.AuditProfile,
-		SkipAuditIfNotShorter: true,
-		proxyPath:             true,
-		preparedDialect:       &blockDialect,
-		preparedCacheKey:      cacheKey,
-		preparedConfig:        preloadedCfg,
-		preparedProfile:       &pCopy,
+	cfgSnapshot := loadConfig()
+	if preloadedCfg != nil {
+		cfgSnapshot = *preloadedCfg
+	}
+	fbProfile, hasFallback, _ := resolveFallbackProfile(cfgSnapshot, p)
+	fbCacheKey := ""
+	if hasFallback {
+		fbCacheKey = makeCacheKey(blockDialect, fbProfile, text)
 	}
 
-	// 纯内存快路径：生成缓存 + 校验缓存双命中时，完全不碰信号量与熔断器。
-	if compiled, logID, compTok, hit := proxyCachedAdoptionWithOptions(protocol, role, text, p, blockDialect, domains, activeKeywords, cacheKey, preloadedCfg, dryRun); hit {
+	buildCompileReq := func(target Profile, targetKey string) CompileReq {
+		dt := target.DisableThinking
+		re := target.ReasoningEffort
+		cp := target
+		return CompileReq{
+			Profile:               target.Name,
+			Text:                  text,
+			Mode:                  dialect.Name,
+			Domains:               domains,
+			StrictGate:            true,
+			Strategy:              "deep",
+			RequiredKeywords:      activeKeywords,
+			APIKey:                target.APIKey,
+			BaseURL:               target.BaseURL,
+			Model:                 target.Model,
+			ParallelChunks:        true,
+			DisableThinking:       &dt,
+			ReasoningEffort:       &re,
+			TokenEncoding:         target.TokenEncoding,
+			ValidationMode:        target.ValidationMode,
+			ReaderProfile:         &target.ReaderProfile,
+			AuditProfile:          &target.AuditProfile,
+			SkipAuditIfNotShorter: true,
+			AutoRepairLiterals:    autoRepairLiterals,
+			proxyPath:             true,
+			preparedDialect:       &blockDialect,
+			preparedCacheKey:      targetKey,
+			preparedConfig:        &cfgSnapshot,
+			preparedProfile:       &cp,
+		}
+	}
+
+	// 纯内存快路径：主方案缓存优先；主方案未命中时若配置了备用方案则检查备用方案缓存。
+	if compiled, logID, compTok, hit := proxyCachedAdoptionWithOptions(protocol, role, text, p, blockDialect, domains, activeKeywords, cacheKey, &cfgSnapshot, dryRun); hit {
 		return compiled, logID, origTok, compTok
+	}
+	if hasFallback {
+		if compiled, logID, compTok, hit := proxyCachedAdoptionWithOptions(protocol, role, text, fbProfile, blockDialect, domains, activeKeywords, fbCacheKey, &cfgSnapshot, dryRun); hit {
+			return compiled, logID, origTok, compTok
+		}
 	}
 
 	// 负缓存命中：这段文本此前确定压不短，直接返回原文，省掉一次模型往返。
@@ -294,20 +410,31 @@ func translateMessageBlockWithOptions(ctx context.Context, protocol, role, text 
 		return text, logID, origTok, origTok
 	}
 
-	// 熔断窗口内直接短路：既不排队占槽位，也不额外记录失败。
-	if compilerCB.IsOpen() {
+	// 主编译不可准入且无健康备用方案时直接短路：既不排队占槽位，也不误刷「已触发后台异步预热」。
+	primaryAdmit := compilerCB.CanAdmit()
+	fallbackAdmit := hasFallback && fallbackCompilerCB.CanAdmit()
+	if !primaryAdmit && !fallbackAdmit {
 		return text, "", origTok, origTok
 	}
 
 	// 预热只覆盖「本地没有候选」的冷启动；已有缓存时走正常路径直接采用。
-	if policy.AsyncWarmup && !cacheKeyHasCandidate(cacheKey) {
+	hasAnyCandidate := cacheKeyHasCandidate(cacheKey) || (hasFallback && cacheKeyHasCandidate(fbCacheKey))
+	if policy.AsyncWarmup && !hasAnyCandidate {
 		reason := "已触发后台异步预热，本次保留原文直通"
+		if !primaryAdmit && fallbackAdmit {
+			reason = fmt.Sprintf("主编译熔断，已触发备用方案 [%s] 后台预热，本次保留原文直通", fbProfile.Name)
+		}
+		strategy := "async_warmup"
 		warmed := true
-		if !shouldWarmupBlock(role, cacheKey) {
+		if failReason, recentlyFailed := getWarmupFailureReason(cacheKey); recentlyFailed {
+			warmed = false
+			strategy = "warmup_cooldown"
+			reason = "该文本上次后台预热失败，冷却期暂保留原文：" + failReason
+		} else if !shouldWarmupBlock(role, cacheKey) {
 			warmed = false
 			reason = "一次性 user 文本未达预热频次阈值，本次保留原文直通"
 		} else {
-			status := enqueueShadowWarmupWithKey(protocol, role, text, p, blockDialect, activeKeywords, domains, cacheKey)
+			status := enqueueShadowWarmupWithOptions(protocol, role, text, p, &cfgSnapshot, blockDialect, activeKeywords, domains, cacheKey, autoRepairLiterals)
 			switch status {
 			case warmupInFlight:
 				reason = "该文本已在后台预热，本次保留原文直通"
@@ -318,7 +445,7 @@ func translateMessageBlockWithOptions(ctx context.Context, protocol, role, text 
 		if policy.LocalFastPath {
 			localReason := "本地无损压缩（<1ms）即时生效，同时后台预热深度编译"
 			if !warmed {
-				localReason = "一次性 user 文本本地无损压缩（<1ms）"
+				localReason = "本地无损压缩（<1ms）即时生效"
 			}
 			if compiled, logID, compTok, ok := tryProxyLocalFastCompress(
 				protocol, role, text, p, dialect, domains, activeKeywords,
@@ -335,20 +462,112 @@ func translateMessageBlockWithOptions(ctx context.Context, protocol, role, text 
 			Protocol: protocol, Dialect: dialect.Name, Domains: domains, Role: role,
 			Original: text, Compiled: text,
 			Decision: "kept_original",
-			Strategy: "async_warmup",
+			Strategy: strategy,
 			Reason:   reason,
 		})
 		return text, logID, origTok, origTok
 	}
 
-	allowed, probeID := compilerCB.Acquire()
-	if !allowed {
-		return text, "", origTok, origTok
+	// 若主/备缓存均已存在候选但近期在同一文本上反复出现审计响应格式错误，
+	// 在服务端负缓存启用期间短路 60s，避免每轮重复打爆审计接口。
+	if proxyNegativeCacheTTL > 0 {
+		if failReason, recentlyFailed := getWarmupFailureReason(cacheKey); recentlyFailed && strings.Contains(failReason, "审计响应格式") {
+			logID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
+			appendProxyLog(ProxyLog{
+				ID: logID, Timestamp: time.Now().Format("15:04:05"),
+				Protocol: protocol, Dialect: dialect.Name, Domains: domains, Role: role,
+				Original: text, Compiled: text,
+				Decision: "kept_original",
+				Strategy: "audit_format_cooldown",
+				Reason:   "该文本近期审计返回非标准 JSON，冷却期暂保留原文：" + failReason,
+			})
+			return text, logID, origTok, origTok
+		}
 	}
 
-	res, err := doCompileContext(ctx, req)
+	activeProfile := p
+	activeKey := cacheKey
+	activeCB := compilerCB
+	usingFallback := false
+	if (!primaryAdmit || (warmupLimiter.IsSaturated() && !cacheKeyHasCandidate(cacheKey))) && fallbackAdmit {
+		activeProfile = fbProfile
+		activeKey = fbCacheKey
+		activeCB = fallbackCompilerCB
+		usingFallback = true
+		proxyMetrics.compilerFailoverTotal.Add(1)
+	}
+
+	runSyncCompile := func(target Profile, targetKey string, cb *CircuitBreaker, trackLimiter bool) (CompileResp, error, compilerErrorKind, bool) {
+		allowed, probeID := cb.Acquire()
+		if !allowed {
+			return CompileResp{}, nil, compilerErrNone, false
+		}
+		startedAt := time.Now()
+		res, err := doCompileContext(ctx, buildCompileReq(target, targetKey))
+		elapsed := time.Since(startedAt)
+		if errors.Is(err, errProxyCompileQueueTimeout) {
+			cb.ReleaseProbe(probeID)
+			if trackLimiter {
+				warmupLimiter.RecordBackpressure(compilerErrTimeout)
+			}
+			return res, err, compilerErrTimeout, true
+		}
+		if ctx.Err() != nil {
+			cb.ReleaseProbe(probeID)
+			return res, err, compilerErrCanceled, true
+		}
+		kind := classifyCompilerError(err, nil)
+		switch kind {
+		case compilerErrNone, compilerErrMeasurement, compilerErrValidation:
+			cb.RecordSuccess()
+			if trackLimiter {
+				warmupLimiter.RecordSuccess(elapsed)
+			}
+		case compilerErrModelFormat:
+			// 模型可达但审计输出了非标准 JSON：释放半开探针、不收缩 AIMD、不拉闸熔断。
+			cb.RecordSuccess()
+		case compilerErrRateLimit:
+			cb.ReleaseProbe(probeID)
+			proxyMetrics.compilerRateLimitTotal.Add(1)
+			if trackLimiter {
+				warmupLimiter.RecordBackpressure(compilerErrRateLimit)
+			}
+		default:
+			if trackLimiter {
+				warmupLimiter.RecordBackpressure(kind)
+			}
+			errDetail := sanitizeCircuitError(err.Error())
+			cb.RecordFailureWithReason(errDetail)
+		}
+		return res, err, kind, true
+	}
+
+	res, err, kind, ran := runSyncCompile(activeProfile, activeKey, activeCB, !usingFallback)
+	if !ran {
+		if !usingFallback && hasFallback && fallbackCompilerCB.CanAdmit() {
+			usingFallback = true
+			activeProfile = fbProfile
+			activeKey = fbCacheKey
+			proxyMetrics.compilerFailoverTotal.Add(1)
+			res, err, kind, ran = runSyncCompile(fbProfile, fbCacheKey, fallbackCompilerCB, false)
+		}
+		if !ran {
+			return text, "", origTok, origTok
+		}
+	}
+	if !usingFallback && hasFallback && fallbackCompilerCB.CanAdmit() && ctx.Err() == nil &&
+		(kind == compilerErrRateLimit || kind == compilerErrOverloaded || kind == compilerErrTimeout || kind == compilerErrHardFailure) {
+		proxyMetrics.compilerFailoverTotal.Add(1)
+		fbRes, fbErr, fbKind, fbRan := runSyncCompile(fbProfile, fbCacheKey, fallbackCompilerCB, false)
+		if fbRan {
+			usingFallback = true
+			activeProfile = fbProfile
+			activeKey = fbCacheKey
+			res, err, kind = fbRes, fbErr, fbKind
+		}
+	}
+
 	if errors.Is(err, errProxyCompileQueueTimeout) {
-		compilerCB.ReleaseProbe(probeID)
 		logID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
 		appendProxyLog(ProxyLog{
 			ID: logID, Timestamp: time.Now().Format("15:04:05"),
@@ -361,7 +580,6 @@ func translateMessageBlockWithOptions(ctx context.Context, protocol, role, text 
 		return text, logID, origTok, origTok
 	}
 	if ctx.Err() != nil {
-		compilerCB.ReleaseProbe(probeID)
 		return text, "", origTok, origTok
 	}
 	if res.CacheHit {
@@ -387,30 +605,40 @@ func translateMessageBlockWithOptions(ctx context.Context, protocol, role, text 
 		var validationErr *ValidationError
 		var measurementErr *TokenMeasurementError
 		if errors.As(err, &measurementErr) {
-			compilerCB.RecordSuccess()
 			entry.Reason = "目标文本计数不可用，已保留原文"
 		} else if errors.As(err, &validationErr) && validationErr.Validation.Status == "failed" {
-			// A rejected candidate proves the compiler is reachable. Release any
-			// half-open probe rather than leaving the circuit permanently busy.
-			compilerCB.RecordSuccess()
 			proxyMetrics.validationRejectedTotal.Add(1)
 			entry.ValidationMethod = validationErr.Validation.Method
 			entry.Reason = "候选未通过编译检查，已保留原文"
+		} else if kind == compilerErrModelFormat {
+			errDetail := sanitizeCircuitError(err.Error())
+			if proxyNegativeCacheTTL > 0 {
+				recordWarmupFailure(cacheKey, "审计响应格式异常: "+errDetail)
+			}
+			entry.Strategy = "audit_format_error"
+			entry.Reason = "审计模型返回非标准 JSON（未影响熔断与并发窗口），已保留原文：" + errDetail
+		} else if kind == compilerErrRateLimit {
+			errDetail := sanitizeCircuitError(err.Error())
+			entry.Strategy = "rate_limited"
+			entry.Reason = "编译触发 429 限流（AIMD 已降并发退避，未熔断），已保留原文：" + errDetail
 		} else {
-			compilerCB.RecordFailure()
-			entry.Reason = "编译或审计服务异常，已保留原文"
+			errDetail := sanitizeCircuitError(err.Error())
+			if errDetail != "" {
+				entry.Reason = "编译或审计服务异常，已保留原文：" + errDetail
+			} else {
+				entry.Reason = "编译或审计服务异常，已保留原文"
+			}
 		}
 		appendProxyLog(entry)
 		return text, logID, origTok, origTok
 	}
 
-	compilerCB.RecordSuccess()
 	if res.Stats.OriginalTokens > 0 {
 		origTok = res.Stats.OriginalTokens
 	}
 	compTok := res.Stats.CompiledTokens
 	if compTok <= 0 && res.Compiled != "" {
-		compTok = countProxyTokens(res.Compiled, p.TokenEncoding)
+		compTok = countProxyTokens(res.Compiled, activeProfile.TokenEncoding)
 	}
 	countLabel := "估算 Token"
 	if res.Stats.MeasurementKind == "exact" {
@@ -418,7 +646,7 @@ func translateMessageBlockWithOptions(ctx context.Context, protocol, role, text 
 	}
 	if strings.TrimSpace(res.Compiled) == "" || res.Stats.CompiledTokens >= res.Stats.OriginalTokens {
 		if proxyNegativeCacheTTL > 0 && res.Stats.OriginalTokens > 0 {
-			negativeCache.Put(negKey, proxyNegativeCacheTTL)
+			negativeCache.Put(negativeCacheKeyFromCandidateKey(activeKey, activeProfile.TokenEncoding), proxyNegativeCacheTTL)
 		}
 		entry.Reason = "候选未减少" + countLabel + "，已保留原文"
 		appendProxyLog(entry)
@@ -432,6 +660,9 @@ func translateMessageBlockWithOptions(ctx context.Context, protocol, role, text 
 	} else {
 		entry.Decision = "adopted"
 		entry.Reason = "本次审计通过，且" + countLabel + "更少"
+	}
+	if usingFallback {
+		entry.Reason += fmt.Sprintf("（备用编译方案 %s 分流）", activeProfile.Name)
 	}
 	if res.Reason != "" {
 		entry.Reason += "；" + res.Reason
@@ -559,6 +790,7 @@ type proxyTextBlock struct {
 	reqKeywords []string
 	apply       func(string)
 	localOnly   bool
+	distillMode string
 }
 
 type proxyBlockResult struct {
@@ -567,6 +799,7 @@ type proxyBlockResult struct {
 	origTok       int
 	compTok       int
 	toolCompacted bool
+	toolDistilled bool
 }
 
 type proxyRoleSaving struct {
@@ -576,12 +809,17 @@ type proxyRoleSaving struct {
 }
 
 type proxyBlockDedupKey struct {
-	localOnly bool
-	kwKey     string
-	text      string
+	localOnly   bool
+	distillMode string
+	kwKey       string
+	text        string
 }
 
 func runProxyBlockTranslations(ctx context.Context, protocol string, blocks []proxyTextBlock, p Profile, dialect Dialect, domains []string, preloadedCfg *Config, dryRun bool) ([]proxyBlockResult, bool) {
+	return runProxyBlockTranslationsWithPolicy(ctx, protocol, blocks, p, dialect, domains, preloadedCfg, dryRun, snapshotProxyPolicy().AutoRepairLiterals)
+}
+
+func runProxyBlockTranslationsWithPolicy(ctx context.Context, protocol string, blocks []proxyTextBlock, p Profile, dialect Dialect, domains []string, preloadedCfg *Config, dryRun, autoRepairLiterals bool) ([]proxyBlockResult, bool) {
 	results := make([]proxyBlockResult, len(blocks))
 	if ctx != nil && ctx.Err() != nil {
 		return results, false
@@ -591,10 +829,10 @@ func runProxyBlockTranslations(ctx context.Context, protocol string, blocks []pr
 			return proxyBlockResult{compiled: b.text}
 		}
 		if b.localOnly {
-			comp, id, oTok, cTok, compacted := translateToolResultBlock(ctx, protocol, b.role, b.text, p, dialect, domains, b.reqKeywords, dryRun)
-			return proxyBlockResult{compiled: comp, logID: id, origTok: oTok, compTok: cTok, toolCompacted: compacted}
+			comp, id, oTok, cTok, compacted, distilled := translateToolResultBlockWithMode(ctx, protocol, b.role, b.text, p, dialect, domains, b.reqKeywords, b.distillMode, dryRun)
+			return proxyBlockResult{compiled: comp, logID: id, origTok: oTok, compTok: cTok, toolCompacted: compacted, toolDistilled: distilled}
 		}
-		comp, id, oTok, cTok := translateMessageBlockWithOptions(ctx, protocol, b.role, b.text, p, dialect, b.reqKeywords, domains, preloadedCfg, dryRun)
+		comp, id, oTok, cTok := translateMessageBlockWithPolicy(ctx, protocol, b.role, b.text, p, dialect, b.reqKeywords, domains, preloadedCfg, dryRun, autoRepairLiterals)
 		return proxyBlockResult{compiled: comp, logID: id, origTok: oTok, compTok: cTok}
 	}
 	if len(blocks) == 1 {
@@ -659,11 +897,17 @@ func compileProxyBlocksWithOptions(ctx context.Context, protocol string, blocks 
 // 若编译预算在完成前耗尽，直接放弃本次暂存结果回退原文，不污染请求体。
 // 当传入 pendingRoleSavings 时，角色节省与工具瘦身计数将延后至上游成功返回 2xx 后统一入账。
 func compileProxyBlocksWithDeferredStats(ctx context.Context, protocol string, blocks []proxyTextBlock, p Profile, dialect Dialect, domains []string, preloadedCfg *Config, logIDs *[]string, estOrig, estComp *int, dryRun bool, pendingRoleSavings *[]proxyRoleSaving) (bool, int, int, int) {
+	mutated, origTokens, savedTokens, toolCompacted, _ := compileProxyBlocksWithPolicy(ctx, protocol, blocks, p, dialect, domains, preloadedCfg, logIDs, estOrig, estComp, dryRun, snapshotProxyPolicy().AutoRepairLiterals, pendingRoleSavings)
+	return mutated, origTokens, savedTokens, toolCompacted
+}
+
+func compileProxyBlocksWithPolicy(ctx context.Context, protocol string, blocks []proxyTextBlock, p Profile, dialect Dialect, domains []string, preloadedCfg *Config, logIDs *[]string, estOrig, estComp *int, dryRun, autoRepairLiterals bool, pendingRoleSavings *[]proxyRoleSaving) (bool, int, int, int, int) {
 	if len(blocks) == 0 || (ctx != nil && ctx.Err() != nil) {
-		return false, 0, 0, 0
+		return false, 0, 0, 0, 0
 	}
 	policy := snapshotProxyPolicy()
 	toolCompactedCount := 0
+	toolDistilledCount := 0
 	applyResult := func(b proxyTextBlock, r proxyBlockResult, mutated *bool, origTokens, savedTokens *int) {
 		*estOrig += r.origTok
 		if dryRun {
@@ -678,6 +922,9 @@ func compileProxyBlocksWithDeferredStats(ctx context.Context, protocol string, b
 				if !dryRun {
 					if r.toolCompacted {
 						toolCompactedCount++
+					}
+					if r.toolDistilled {
+						toolDistilledCount++
 					}
 					if pendingRoleSavings != nil {
 						*pendingRoleSavings = append(*pendingRoleSavings, proxyRoleSaving{role: b.role, orig: r.origTok, saved: saved})
@@ -701,7 +948,7 @@ func compileProxyBlocksWithDeferredStats(ctx context.Context, protocol string, b
 		groupIdxByKey := make(map[proxyBlockDedupKey]int, len(blocks))
 		for i, b := range blocks {
 			if ctx != nil && ctx.Err() != nil {
-				return false, 0, 0, 0
+				return false, 0, 0, 0, 0
 			}
 			var kwKey string
 			if len(b.reqKeywords) > 0 {
@@ -709,7 +956,7 @@ func compileProxyBlocksWithDeferredStats(ctx context.Context, protocol string, b
 				sort.Strings(kws)
 				kwKey = strings.Join(kws, "\x00")
 			}
-			key := proxyBlockDedupKey{localOnly: b.localOnly, kwKey: kwKey, text: b.text}
+			key := proxyBlockDedupKey{localOnly: b.localOnly, distillMode: b.distillMode, kwKey: kwKey, text: b.text}
 			if gIdx, exists := groupIdxByKey[key]; exists {
 				if groups[gIdx].rep.role == "user" && b.role != "user" {
 					groups[gIdx].rep.role = b.role
@@ -725,14 +972,14 @@ func compileProxyBlocksWithDeferredStats(ctx context.Context, protocol string, b
 			for i, g := range groups {
 				reps[i] = g.rep
 			}
-			repResults, completed := runProxyBlockTranslations(ctx, protocol, reps, p, dialect, domains, preloadedCfg, dryRun)
+			repResults, completed := runProxyBlockTranslationsWithPolicy(ctx, protocol, reps, p, dialect, domains, preloadedCfg, dryRun, autoRepairLiterals)
 			if !completed {
 				for _, r := range repResults {
 					if r.logID != "" {
 						*logIDs = append(*logIDs, r.logID)
 					}
 				}
-				return false, 0, 0, 0
+				return false, 0, 0, 0, 0
 			}
 			mutated := false
 			origTokens := 0
@@ -746,17 +993,17 @@ func compileProxyBlocksWithDeferredStats(ctx context.Context, protocol string, b
 					*logIDs = append(*logIDs, r.logID)
 				}
 			}
-			return mutated, origTokens, savedTokens, toolCompactedCount
+			return mutated, origTokens, savedTokens, toolCompactedCount, toolDistilledCount
 		}
 	}
-	results, completed := runProxyBlockTranslations(ctx, protocol, blocks, p, dialect, domains, preloadedCfg, dryRun)
+	results, completed := runProxyBlockTranslationsWithPolicy(ctx, protocol, blocks, p, dialect, domains, preloadedCfg, dryRun, autoRepairLiterals)
 	if !completed {
 		for _, r := range results {
 			if r.logID != "" {
 				*logIDs = append(*logIDs, r.logID)
 			}
 		}
-		return false, 0, 0, 0
+		return false, 0, 0, 0, 0
 	}
 	mutated := false
 	origTokens := 0
@@ -768,7 +1015,7 @@ func compileProxyBlocksWithDeferredStats(ctx context.Context, protocol string, b
 			*logIDs = append(*logIDs, r.logID)
 		}
 	}
-	return mutated, origTokens, savedTokens, toolCompactedCount
+	return mutated, origTokens, savedTokens, toolCompactedCount, toolDistilledCount
 }
 
 func extractUsageFromOpenAISSETail(tail string) int {
@@ -826,13 +1073,15 @@ func extractUsageFromAnthropicSSE(buf string) int {
 }
 
 type proxyCollectOptions struct {
-	ctx                     context.Context
-	skipCacheControl        bool
-	compressDeveloper       bool
-	compressToolResults     bool
-	toolResultKeepRecent    int
-	toolResultKeepRecentSet bool
-	tokenEncoding           string
+	ctx                      context.Context
+	skipCacheControl         bool
+	compressDeveloper        bool
+	compressToolResults      bool
+	compressToolDescriptions bool
+	toolResultDistill        string
+	toolResultKeepRecent     int
+	toolResultKeepRecentSet  bool
+	tokenEncoding            string
 }
 
 func (o proxyCollectOptions) keepRecentTurns() int {
@@ -908,6 +1157,32 @@ func resolveRequestCompressToolResults(r *http.Request) bool {
 	return defaultCompress
 }
 
+func resolveRequestAutoRepairLiterals(r *http.Request) bool {
+	defaultRepair := snapshotProxyPolicy().AutoRepairLiterals
+	if raw := strings.TrimSpace(r.Header.Get("X-Babel-Auto-Repair-Literals")); raw != "" {
+		return parseProxyBool(raw, defaultRepair)
+	}
+	return defaultRepair
+}
+
+func resolveRequestCompressToolDescriptions(r *http.Request) bool {
+	defaultCompress := snapshotProxyPolicy().CompressToolDescriptions
+	if raw := strings.TrimSpace(r.Header.Get("X-Babel-Compress-Tool-Descriptions")); raw != "" {
+		return parseProxyBool(raw, defaultCompress)
+	}
+	return defaultCompress
+}
+
+func resolveRequestToolResultDistill(r *http.Request) string {
+	defaultMode := snapshotProxyPolicy().ToolResultDistill
+	if raw := strings.TrimSpace(r.Header.Get("X-Babel-Tool-Result-Distill")); raw != "" {
+		if mode, err := normalizeToolResultDistillMode(raw); err == nil {
+			return mode
+		}
+	}
+	return defaultMode
+}
+
 func resolveRequestDryRun(r *http.Request) bool {
 	defaultDryRun := snapshotProxyPolicy().DryRun
 	if raw := strings.TrimSpace(r.Header.Get("X-Babel-Dry-Run")); raw != "" {
@@ -930,6 +1205,10 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	// Reject unauthenticated requests before reading or JSON-decoding the body.
 	if !adapter.hasCallerAuth(r) {
 		writeProxyError(w, adapter.protocol, http.StatusUnauthorized, "authentication_error", adapter.missingAuthMessage)
+		return
+	}
+	if err := rejectDisallowedLANUpstreamHeader(r); err != nil {
+		writeProxyError(w, adapter.protocol, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
 
@@ -962,10 +1241,30 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				}
 			}
 		}
+		directLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
+		directPlaceholder := "(请求体超过编译缓冲上限，已直接流式透传至上游)"
+		directReason := "请求体超过编译缓冲上限，已流式直通未解析正文"
+		if status == "bypass" {
+			directPlaceholder = "(请求携带 X-Babel-Bypass，已跳过编译直接流式透传至上游)"
+			directReason = "请求头开启 X-Babel-Bypass，已旁路直通上游"
+		}
+		appendProxyLog(ProxyLog{
+			ID: directLogID, Timestamp: time.Now().Format("15:04:05"),
+			Protocol: adapter.protocol, Role: "request",
+			Original: directPlaceholder, Compiled: directPlaceholder,
+			Decision:         status,
+			Reason:           directReason,
+			ValidationMethod: "none",
+			Strategy:         status,
+		})
 		upstreamStatus := streamPassthroughBodyWithStatus(w, r, adapter.protocol, targetURL, status, body, contentLength, extra)
 		termStatus := status
 		if upstreamStatus < 200 || upstreamStatus >= 300 {
 			termStatus = "upstream_error"
+			proxyMetrics.upstreamErrorTotal.Add(1)
+			markProxyLogsUpstreamOutcomeWithStatus([]string{directLogID}, "upstream_error", fmt.Sprintf("直通上游返回 HTTP %d", upstreamStatus), upstreamStatus)
+		} else {
+			markProxyLogsUpstreamOutcomeWithStatus([]string{directLogID}, "", "", upstreamStatus)
 		}
 		emitProxyTerminalLog(adapter.protocol, termStatus, 0, 0, 0, 0, upstreamStatus, time.Since(reqStartedAt).Milliseconds())
 	}
@@ -1032,6 +1331,10 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		blocks       []proxyTextBlock
 	)
 	skipCache := resolveRequestSkipCacheControl(r)
+	compressDev := resolveRequestCompressDeveloper(r)
+	autoRepairLiterals := resolveRequestAutoRepairLiterals(r)
+	compressToolDescs := resolveRequestCompressToolDescriptions(r)
+	toolResultDistill := resolveRequestToolResultDistill(r)
 	policy := snapshotProxyPolicy()
 	dryRun := resolveRequestDryRun(r)
 	compileStart := time.Now()
@@ -1041,30 +1344,78 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		compileCtx, cancelCompile = context.WithTimeout(r.Context(), budget)
 	}
 	adapter.collectBlocks(payload, proxyCollectOptions{
-		ctx:                     compileCtx,
-		skipCacheControl:        skipCache,
-		compressDeveloper:       resolveRequestCompressDeveloper(r),
-		compressToolResults:     resolveRequestCompressToolResults(r),
-		toolResultKeepRecent:    policy.ToolResultKeepRecent,
-		toolResultKeepRecentSet: true,
-		tokenEncoding:           p.TokenEncoding,
+		ctx:                      compileCtx,
+		skipCacheControl:         skipCache,
+		compressDeveloper:        compressDev,
+		compressToolResults:      resolveRequestCompressToolResults(r),
+		compressToolDescriptions: compressToolDescs,
+		toolResultDistill:        toolResultDistill,
+		toolResultKeepRecent:     policy.ToolResultKeepRecent,
+		toolResultKeepRecentSet:  true,
+		tokenEncoding:            p.TokenEncoding,
 	}, &blocks, &estOrigTotal, &estCompTotal)
 
 	var pendingRoleSavings []proxyRoleSaving
-	mutated, origTokens, savedTokens, pendingToolCompacted := compileProxyBlocksWithDeferredStats(compileCtx, adapter.protocol, blocks, p, dialect, domains, &cfg, &logIDs, &estOrigTotal, &estCompTotal, dryRun, &pendingRoleSavings)
+	mutated, origTokens, savedTokens, pendingToolCompacted, pendingToolDistilled := compileProxyBlocksWithPolicy(compileCtx, adapter.protocol, blocks, p, dialect, domains, &cfg, &logIDs, &estOrigTotal, &estCompTotal, dryRun, autoRepairLiterals, &pendingRoleSavings)
 	if policy.LocalFastPath && compileCtx.Err() == nil {
 		if !dryRun {
-			if schemaOrig, schemaSaved, ok := compactUnprotectedToolSchemasWithTotals(adapter.protocol, payload, skipCache, p.TokenEncoding); ok && schemaSaved > 0 {
+			var origToolsJSON string
+			if len(logIDs) == 0 && payload["tools"] != nil {
+				if raw, mErr := json.Marshal(payload["tools"]); mErr == nil {
+					origToolsJSON = string(raw)
+				}
+			}
+			if schemaOrig, schemaSaved, ok := compactUnprotectedToolSchemasWithOptions(adapter.protocol, payload, skipCache, compressToolDescs, p.TokenEncoding); ok && schemaSaved > 0 {
 				mutated = true
 				origTokens += schemaOrig
 				savedTokens += schemaSaved
 				estOrigTotal += schemaOrig
 				estCompTotal += schemaOrig - schemaSaved
 				pendingRoleSavings = append(pendingRoleSavings, proxyRoleSaving{role: "tools", orig: schemaOrig, saved: schemaSaved})
+				if len(logIDs) == 0 && origToolsJSON != "" {
+					if compRaw, mErr := json.Marshal(payload["tools"]); mErr == nil {
+						ratio, kind, enc := formatLocalFastRatio(schemaOrig, schemaOrig-schemaSaved, p.TokenEncoding)
+						schemaLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
+						appendProxyLog(ProxyLog{
+							ID: schemaLogID, Timestamp: time.Now().Format("15:04:05"),
+							Protocol: adapter.protocol, Dialect: dialect.Name, Domains: domains, Role: "tools",
+							Original: origToolsJSON, Compiled: string(compRaw),
+							Decision:            "local_fast",
+							Reason:              "工具定义 Schema 本地无损瘦身（<1ms），跳过模型往返",
+							Ratio:               ratio,
+							MeasurementKind:     kind,
+							MeasurementEncoding: enc,
+							ValidationMethod:    "local_fast",
+							ElapsedMs:           time.Since(compileStart).Milliseconds(),
+							Strategy:            "local_tool_schema",
+						})
+						logIDs = append(logIDs, schemaLogID)
+					}
+				}
 			}
-		} else if schemaOrig, schemaSaved := estimateUnprotectedToolSchemasTotals(adapter.protocol, payload, skipCache, p.TokenEncoding); schemaSaved > 0 {
+		} else if schemaOrig, schemaSaved := estimateUnprotectedToolSchemasTotalsWithOptions(adapter.protocol, payload, skipCache, compressToolDescs, p.TokenEncoding); schemaSaved > 0 {
 			origTokens += schemaOrig
 			savedTokens += schemaSaved
+			if len(logIDs) == 0 && payload["tools"] != nil {
+				if raw, mErr := json.Marshal(payload["tools"]); mErr == nil {
+					ratio, kind, enc := formatLocalFastRatio(schemaOrig, schemaOrig-schemaSaved, p.TokenEncoding)
+					schemaLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
+					appendProxyLog(ProxyLog{
+						ID: schemaLogID, Timestamp: time.Now().Format("15:04:05"),
+						Protocol: adapter.protocol, Dialect: dialect.Name, Domains: domains, Role: "tools",
+						Original: string(raw), Compiled: string(raw),
+						Decision:            "dry_run_would_adopt",
+						Reason:              "Dry-Run 观察模式：工具定义 Schema 本地无损瘦身可省 Token，实际已原样转发原文",
+						Ratio:               ratio,
+						MeasurementKind:     kind,
+						MeasurementEncoding: enc,
+						ValidationMethod:    "local_fast",
+						ElapsedMs:           time.Since(compileStart).Milliseconds(),
+						Strategy:            "local_tool_schema",
+					})
+					logIDs = append(logIDs, schemaLogID)
+				}
+			}
 		}
 	}
 	budgetExceeded := cancelCompile != nil && compileCtx.Err() != nil && r.Context().Err() == nil
@@ -1081,6 +1432,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	if len(blocks) > 0 {
 		recordProxyCompileLatency(compileElapsedMS)
 	}
+	hadLogsBeforeBudget := len(logIDs) > 0
 	if budgetExceeded {
 		if len(logIDs) > 0 {
 			markProxyLogsUpstreamOutcome(logIDs, "budget_timeout", "编译预算耗尽，已回退原文")
@@ -1090,7 +1442,32 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		origTokens = 0
 		savedTokens = 0
 		pendingToolCompacted = 0
+		pendingToolDistilled = 0
 		pendingRoleSavings = nil
+	}
+
+	// Ensure every structured proxy request that proceeds to upstream leaves a visible
+	// original-vs-forwarded prompt record even when all blocks were protected by cache
+	// prefix rules, shorter than min_runes, developer-only, non-prose, or circuit-open.
+	if len(logIDs) == 0 && !hadLogsBeforeBudget && !mutated {
+		snapRole, snapText := extractProxyPromptSnapshot(adapter.protocol, payload)
+		_, hasFallback, _ := resolveFallbackProfile(cfg, p)
+		circuitBlocked := !compilerCB.CanAdmit() && (!hasFallback || !fallbackCompilerCB.CanAdmit())
+		fallbackDecision, fallbackStrategy, fallbackReason := detectProxyPassthroughReason(
+			adapter.protocol, payload, blocks, skipCache, compressDev, budgetExceeded, circuitBlocked, policy,
+		)
+		fallbackLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
+		appendProxyLog(ProxyLog{
+			ID: fallbackLogID, Timestamp: time.Now().Format("15:04:05"),
+			Protocol: adapter.protocol, Dialect: dialect.Name, Domains: domains, Role: snapRole,
+			Original: snapText, Compiled: snapText,
+			Decision:         fallbackDecision,
+			Reason:           fallbackReason,
+			ValidationMethod: "none",
+			ElapsedMs:        compileElapsedMS,
+			Strategy:         fallbackStrategy,
+		})
+		logIDs = append(logIDs, fallbackLogID)
 	}
 
 	babelStatus := "passthrough"
@@ -1126,12 +1503,13 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		return
 	}
 	adapter.prepareHeaders(proxyReq.Header, r.Header)
+	configureProxyUpstreamAcceptEncoding(proxyReq.Header, r.Header, isStream)
 
 	resp, err := newProxyForwardHTTPClient().Do(proxyReq)
 	if err != nil {
 		proxyMetrics.upstreamErrorTotal.Add(1)
 		if len(logIDs) > 0 {
-			markProxyLogsUpstreamOutcome(logIDs, "upstream_error", "上游转发失败，未计入有效节省")
+			markProxyLogsUpstreamOutcomeWithStatus(logIDs, "upstream_error", "上游转发失败，未计入有效节省", http.StatusBadGateway)
 		}
 		setDiagnosticHeader(w.Header(), "X-Babel-Status", "upstream_error")
 		writeProxyError(w, adapter.protocol, http.StatusBadGateway, "api_error", fmt.Sprintf("上游转发失败: %s", sanitizeOutboundError(err).Error()))
@@ -1143,7 +1521,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	if rejectProxyRedirectForProtocol(w, adapter.protocol, resp) {
 		proxyMetrics.upstreamErrorTotal.Add(1)
 		if len(logIDs) > 0 {
-			markProxyLogsUpstreamOutcome(logIDs, "upstream_error", fmt.Sprintf("上游重定向 (HTTP %d) 已拒绝，未计入有效节省", resp.StatusCode))
+			markProxyLogsUpstreamOutcomeWithStatus(logIDs, "upstream_error", fmt.Sprintf("上游重定向 (HTTP %d) 已拒绝，未计入有效节省", resp.StatusCode), resp.StatusCode)
 		}
 		emitProxyTerminalLog(adapter.protocol, "upstream_error", compileElapsedMS, 0, 0, len(blocks), http.StatusBadGateway, time.Since(reqStartedAt).Milliseconds())
 		return
@@ -1157,8 +1535,10 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		proxyMetrics.upstreamErrorTotal.Add(1)
 		babelStatus = "upstream_error"
 		if len(logIDs) > 0 {
-			markProxyLogsUpstreamOutcome(logIDs, "upstream_error", fmt.Sprintf("上游返回 HTTP %d，未计入有效节省", resp.StatusCode))
+			markProxyLogsUpstreamOutcomeWithStatus(logIDs, "upstream_error", fmt.Sprintf("上游返回 HTTP %d，未计入有效节省", resp.StatusCode), resp.StatusCode)
 		}
+	} else if len(logIDs) > 0 {
+		markProxyLogsUpstreamOutcomeWithStatus(logIDs, "", "", resp.StatusCode)
 	}
 	termOrig, termSaved := origTokens, savedTokens
 	if !upstreamOK {
@@ -1196,6 +1576,9 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		if pendingToolCompacted > 0 {
 			proxyMetrics.toolResultCompactedTotal.Add(uint64(pendingToolCompacted))
 		}
+		if pendingToolDistilled > 0 {
+			proxyMetrics.toolResultDistilledTotal.Add(uint64(pendingToolDistilled))
+		}
 		for _, rs := range pendingRoleSavings {
 			recordProxyRoleSavings(rs.role, rs.orig, rs.saved)
 		}
@@ -1222,6 +1605,8 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		writeTimeout := proxyStreamWriteTimeout()
 		if hasEncodedBody || resp.ContentLength > maxProxyUsageCaptureBytes {
 			if copyErr := copyProxyBodyWithWriteDeadline(w, respBody, nil, writeTimeout); copyErr != nil && r.Context().Err() == nil {
+				proxyMetrics.upstreamErrorTotal.Add(1)
+				markProxyLogsUpstreamOutcomeWithStatus(logIDs, "upstream_error", "上游响应正文转发中途中断："+sanitizeOutboundError(copyErr).Error(), resp.StatusCode)
 				panic(http.ErrAbortHandler)
 			}
 			return
@@ -1229,6 +1614,8 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		respBytes, copyErr := forwardProxyResponseBodyWithWriteDeadline(w, respBody, writeTimeout)
 		if copyErr != nil {
 			if r.Context().Err() == nil {
+				proxyMetrics.upstreamErrorTotal.Add(1)
+				markProxyLogsUpstreamOutcomeWithStatus(logIDs, "upstream_error", "上游响应正文转发中途中断："+sanitizeOutboundError(copyErr).Error(), resp.StatusCode)
 				panic(http.ErrAbortHandler)
 			}
 			return
@@ -1240,6 +1627,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	}
 
 	pw := newProxyDeadlineWriter(w, proxyStreamWriteTimeout())
+	defer pw.Clear()
 	if err := pw.WriteAndFlush(nil); err != nil {
 		return
 	}
@@ -1263,6 +1651,8 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		}
 		if readErr != nil {
 			if !errors.Is(readErr, io.EOF) && r.Context().Err() == nil {
+				proxyMetrics.upstreamErrorTotal.Add(1)
+				markProxyLogsUpstreamOutcomeWithStatus(logIDs, "upstream_error", "上游 SSE 流中途中断："+sanitizeOutboundError(readErr).Error(), resp.StatusCode)
 				panic(http.ErrAbortHandler)
 			}
 			break
@@ -1334,7 +1724,7 @@ func rejectProxyRedirect(w http.ResponseWriter, resp *http.Response) bool {
 }
 
 func rejectProxyRedirectForProtocol(w http.ResponseWriter, protocol string, resp *http.Response) bool {
-	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 || resp.StatusCode == http.StatusNotModified {
 		return false
 	}
 	// Relaying Location would let an auto-following SDK perform the same unsafe

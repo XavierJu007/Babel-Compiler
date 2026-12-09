@@ -162,7 +162,11 @@ func collectGeminiSystemParts(sysObj map[string]any, skipProtect bool, encoding 
 	}
 }
 
-func collectGeminiToolsBlocks(ctx context.Context, tools []any, skipProtect bool, encoding string, protected *bool, blocks *[]proxyTextBlock, estOrig, estComp *int) {
+func collectGeminiToolsBlocks(ctx context.Context, tools []any, skipProtect, compressToolDescs bool, encoding string, protected *bool, blocks *[]proxyTextBlock, estOrig, estComp *int) {
+	minRunes := snapshotProxyPolicy().MinRunes
+	if compressToolDescs && minToolDescriptionRunes < minRunes {
+		minRunes = minToolDescriptionRunes
+	}
 	for _, rawTool := range tools {
 		if len(*blocks) >= maxProxyCollectedBlocks || (ctx != nil && ctx.Err() != nil) {
 			return
@@ -199,7 +203,7 @@ func collectGeminiToolsBlocks(ctx context.Context, tools []any, skipProtect bool
 					*estComp += t
 				} else {
 					target := declMap
-					appendProxyTextBlockWithEncoding(blocks, label, desc, encoding, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+					appendProxyTextBlockWithMinRunes(blocks, label, desc, encoding, minRunes, nil, func(v string) { target["description"] = v }, estOrig, estComp)
 				}
 			}
 			if params, ok := declMap["parameters"].(map[string]any); ok {
@@ -207,7 +211,7 @@ func collectGeminiToolsBlocks(ctx context.Context, tools []any, skipProtect bool
 					*protected = true
 					estimateSchemaDescriptionTokensWithContext(ctx, params, encoding, 0, estOrig, estComp)
 				} else {
-					collectSchemaBlocksWithContext(ctx, label, params, encoding, blocks, estOrig, estComp)
+					collectSchemaBlocksWithMinRunes(ctx, label, params, encoding, minRunes, blocks, estOrig, estComp)
 				}
 			}
 		}
@@ -234,7 +238,12 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 		}
 
 		if contents, ok := payload["contents"].([]any); ok {
-			protectedToolTurns := protectedGeminiToolIndices(contents, opts.keepRecentTurns())
+			gemTurns := geminiLogicalTurns(contents)
+			protectedToolTurns := protectedIndicesFromLogicalTurns(gemTurns, opts.keepRecentTurns())
+			var distillableToolTurns map[int]bool
+			if !cachedProtected {
+				distillableToolTurns = distillableIndicesFromLogicalTurns(gemTurns, protectedToolTurns, -1, opts.toolResultDistill)
+			}
 			for idx, rawItem := range contents {
 				if opts.ctx != nil && opts.ctx.Err() != nil {
 					return
@@ -267,7 +276,11 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 									if strVal, ok := respObj[k].(string); ok {
 										targetObj := respObj
 										fieldKey := k
-										appendProxyToolResultBlockWithEncoding(blocks, strVal, opts.tokenEncoding, func(v string) { targetObj[fieldKey] = v }, estOrig, estComp)
+										distillMode := ""
+										if distillableToolTurns[idx] {
+											distillMode = opts.toolResultDistill
+										}
+										appendProxyToolResultBlockWithOptions(blocks, strVal, opts.tokenEncoding, distillMode, func(v string) { targetObj[fieldKey] = v }, estOrig, estComp)
 									}
 								}
 							}
@@ -291,7 +304,7 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 		}
 
 		if tools, ok := payload["tools"].([]any); ok {
-			collectGeminiToolsBlocks(opts.ctx, tools, cachedProtected, opts.tokenEncoding, &protected, blocks, estOrig, estComp)
+			collectGeminiToolsBlocks(opts.ctx, tools, cachedProtected, opts.compressToolDescriptions, opts.tokenEncoding, &protected, blocks, estOrig, estComp)
 		}
 		if protected {
 			proxyMetrics.cachePrefixProtectedTotal.Add(1)

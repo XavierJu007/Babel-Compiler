@@ -748,6 +748,7 @@
             ['compiler', 'viewCompiler', 'tabBtnCompiler'],
             ['proxy', 'viewProxy', 'tabBtnProxy'],
             ['insights', 'viewInsights', 'tabBtnInsights'],
+            ['history', 'viewHistory', 'tabBtnHistory'],
             ['domains', 'domainModal', 'tabBtnDomains'],
             ['settings', 'configModal', 'tabBtnSettings']
         ];
@@ -766,6 +767,9 @@
         if (tab === 'insights' && typeof loadSavingsInsights === 'function') {
             loadSavingsInsights();
             if (typeof ensureInsightsAutoRefresh === 'function') ensureInsightsAutoRefresh();
+        }
+        if (tab === 'history' && typeof loadAuditHistory === 'function') {
+            loadAuditHistory();
         }
     }
 

@@ -31,6 +31,9 @@ var uiProxyJS []byte
 //go:embed ui/insights.js
 var uiInsightsJS []byte
 
+//go:embed ui/history.js
+var uiHistoryJS []byte
+
 //go:embed ui/bootstrap.js
 var uiBootstrapJS []byte
 
@@ -47,6 +50,7 @@ var uiAssets = map[string]embeddedUIAsset{
 	"/ui/compiler.js":  {contentType: "application/javascript; charset=utf-8", data: uiCompilerJS},
 	"/ui/proxy.js":     {contentType: "application/javascript; charset=utf-8", data: uiProxyJS},
 	"/ui/insights.js":  {contentType: "application/javascript; charset=utf-8", data: uiInsightsJS},
+	"/ui/history.js":   {contentType: "application/javascript; charset=utf-8", data: uiHistoryJS},
 	"/ui/bootstrap.js": {contentType: "application/javascript; charset=utf-8", data: uiBootstrapJS},
 }
 

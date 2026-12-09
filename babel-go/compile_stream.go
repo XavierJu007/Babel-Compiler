@@ -52,7 +52,7 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 	applyThinkingControls(reqBody, p)
 	jsonBytes, _ := json.Marshal(reqBody)
 
-	req, err := http.NewRequestWithContext(ctx, "POST", compilerRequestURL(p.BaseURL), strings.NewReader(string(jsonBytes)))
+	req, err := http.NewRequestWithContext(withActiveServerSelfLoopGuard(ctx), "POST", compilerRequestURL(p.BaseURL), strings.NewReader(string(jsonBytes)))
 	if err != nil {
 		return "", "", sanitizeOutboundError(err)
 	}
@@ -60,7 +60,7 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 	req.Header.Set("Authorization", "Bearer "+resolvedKey)
 	req.Header.Set("Accept", "text/event-stream")
 
-	resp, err := newOutboundHTTPClient(120 * time.Second).Do(req)
+	resp, err := newOutboundHTTPClient(compilerStreamHTTPTimeout()).Do(req)
 	if err != nil {
 		return "", "", sanitizeOutboundError(err)
 	}
@@ -68,8 +68,11 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 	if resp.StatusCode != 200 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 		safeErrBody := redactSecrets(redactURLQuerySecret(strings.TrimSpace(string(raw))))
-		return "", "", fmt.Errorf("上游 API 错误 (%d)\n请求地址: %s\n响应: %s",
-			resp.StatusCode, sanitizeURLForDisplay(compilerRequestURL(p.BaseURL)), safeErrBody)
+		return "", "", &upstreamAPIError{
+			StatusCode: resp.StatusCode,
+			TargetURL:  sanitizeURLForDisplay(compilerRequestURL(p.BaseURL)),
+			SafeBody:   safeErrBody,
+		}
 	}
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
 		bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxModelResponseBytes+1))
@@ -395,10 +398,12 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 	if fastResp, handled, fastErr := tryFastCompileStrategy(req, p, dialect); handled {
 		fastResp.ElapsedMs = time.Since(startedAt).Milliseconds()
 		if fastErr != nil {
+			recordCompileAuditHistory(req, fastResp, fastErr)
 			failResp(fastErr.Error(), fastResp)
 			return
 		}
 		recordCompileSavings(fastResp)
+		recordCompileAuditHistory(req, fastResp, nil)
 		stream.emit("result", fastResp)
 		return
 	}
@@ -428,10 +433,12 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 				if errors.As(err, &validationErr) {
 					out.Validation = validationErr.Validation
 				}
+				recordCompileAuditHistory(req, out, err)
 				failResp(err.Error(), out)
 				return
 			}
 			recordCompileSavings(out)
+			recordCompileAuditHistory(req, out, nil)
 			stream.emit("result", out)
 			return
 		}
@@ -530,6 +537,7 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 		out.Audit = validationSummary(out.Validation)
 		out.ElapsedMs = time.Since(startedAt).Milliseconds()
 		_ = fillCompileStats(&out, req.Text, p.TokenEncoding)
+		recordCompileAuditHistory(req, out, genErr)
 		failResp(genErr.Error(), out)
 		return
 	}
@@ -543,9 +551,11 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &validationErr) {
 			out.Validation = validationErr.Validation
 		}
+		recordCompileAuditHistory(req, out, err)
 		failResp(err.Error(), out)
 		return
 	}
 	recordCompileSavings(out)
+	recordCompileAuditHistory(req, out, nil)
 	stream.emit("result", out)
 }

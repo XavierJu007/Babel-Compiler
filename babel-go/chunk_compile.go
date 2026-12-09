@@ -43,6 +43,69 @@ func chunkParamsForText(text string) (int, int, int, int, int, int) {
 // already holding a proxyCompileSem slot can never self-deadlock on nested acquire.
 var chunkCompileSem = newCompileSemaphore(envPositiveInt("BABEL_CHUNK_MAX_CONCURRENCY", defaultChunkMaxConcurrency))
 
+type chunkFlightCall struct {
+	done   chan struct{}
+	result string
+	err    error
+	active int
+	cancel context.CancelFunc
+}
+
+type chunkFlightGroup struct {
+	mu    sync.Mutex
+	calls map[string]*chunkFlightCall
+}
+
+// Do deduplicates concurrent compilation of identical document chunks across
+// overlapping requests while keeping per-caller cancellation safe.
+func (g *chunkFlightGroup) Do(ctx context.Context, key string, fn func(context.Context) (string, error)) (string, bool, error) {
+	if ctx.Err() != nil {
+		return "", false, ctx.Err()
+	}
+	g.mu.Lock()
+	if g.calls == nil {
+		g.calls = make(map[string]*chunkFlightCall)
+	}
+	c, shared := g.calls[key]
+	if shared {
+		c.active++
+	} else {
+		workCtx, cancel := context.WithCancel(context.Background())
+		c = &chunkFlightCall{done: make(chan struct{}), active: 1, cancel: cancel}
+		g.calls[key] = c
+		go func() {
+			defer cancel()
+			c.result, c.err = fn(workCtx)
+			g.mu.Lock()
+			if g.calls[key] == c {
+				delete(g.calls, key)
+			}
+			g.mu.Unlock()
+			close(c.done)
+		}()
+	}
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		c.active--
+		if c.active == 0 {
+			c.cancel()
+			if g.calls[key] == c {
+				delete(g.calls, key)
+			}
+		}
+		g.mu.Unlock()
+	}()
+	select {
+	case <-ctx.Done():
+		return "", shared, ctx.Err()
+	case <-c.done:
+		return c.result, shared, c.err
+	}
+}
+
+var chunkFlight chunkFlightGroup
+
 func enableAutoParallelChunks(req CompileReq) CompileReq {
 	switch normalizeCompileStrategy(req.Strategy) {
 	case "auto", "deep":
@@ -330,12 +393,11 @@ func runParallelChunkGenerationWithHooks(ctx context.Context, p Profile, dialect
 	return runParallelChunkGenerationWithOptions(ctx, p, dialect, original, chunks, continuationHint, false, hooks)
 }
 
-func generateChunk(ctx context.Context, p Profile, dialect Dialect, chunks []string, idx int, englishOnly, continuationHint, noCache bool, live *streamHooks) (result string, cacheHit bool, err error) {
+func chunkPromptHintAndKey(dialect Dialect, p Profile, chunks []string, idx int, englishOnly, continuationHint bool) (chunkHint string, chunkKey string) {
 	chunkRole := "continuation"
 	if idx == 0 {
 		chunkRole = "first"
 	}
-	chunkHint := ""
 	if continuationHint {
 		if idx == 0 {
 			if englishOnly {
@@ -351,9 +413,15 @@ func generateChunk(ctx context.Context, p Profile, dialect Dialect, chunks []str
 			}
 		}
 	}
+	chunkKey = makeChunkCacheKey(dialect, p, chunks[idx], chunkRole, englishOnly, chunkHint)
+	return chunkHint, chunkKey
+}
+
+func generateChunk(ctx context.Context, p Profile, dialect Dialect, chunks []string, idx int, englishOnly, continuationHint, noCache bool, live *streamHooks) (result string, cacheHit bool, err error) {
+	chunkHint, computedKey := chunkPromptHintAndKey(dialect, p, chunks, idx, englishOnly, continuationHint)
 	chunkKey := ""
 	if !noCache {
-		chunkKey = makeChunkCacheKey(dialect, p, chunks[idx], chunkRole, englishOnly, chunkHint)
+		chunkKey = computedKey
 		cacheMutex.RLock()
 		cachedEntry, ok := diskCache[chunkKey]
 		cacheMutex.RUnlock()
@@ -371,38 +439,53 @@ func generateChunk(ctx context.Context, p Profile, dialect Dialect, chunks []str
 			return cachedEntry.Compiled, true, nil
 		}
 	}
-	// 使用独立的分块信号量，避免与外层 proxyCompileSem 形成嵌套死锁。
-	release, acquired, canceled := chunkCompileSem.Acquire(ctx, proxyCompileQueueTimeout)
-	if canceled {
-		return "", false, ctx.Err()
-	}
-	if !acquired {
-		return "", false, fmt.Errorf("编译并发队列繁忙，分块编译已中止")
-	}
-	if live != nil {
-		result, err = generateBabelCandidateStreamWithHint(ctx, p, dialect, chunks[idx], chunkHint, *live)
-	} else {
-		result, err = generateBabelCandidateWithHint(ctx, p, dialect, chunks[idx], chunkHint)
-	}
-	release()
-	if err != nil {
-		return result, false, err
-	}
-	if !noCache && strings.TrimSpace(result) != "" {
-		now := time.Now()
-		cacheMutex.Lock()
-		diskCache[chunkKey] = CacheEntry{
-			Compiled:   result,
-			Model:      p.Model,
-			Mode:       dialect.Name,
-			CreatedAt:  now.Format(time.RFC3339),
-			LastAccess: now.Unix(),
+	runChunk := func(workCtx context.Context) (string, error) {
+		// 使用独立的分块信号量，避免与外层 proxyCompileSem 形成嵌套死锁。
+		release, acquired, canceled := chunkCompileSem.Acquire(workCtx, proxyCompileQueueTimeout)
+		if canceled {
+			return "", workCtx.Err()
 		}
-		evictCacheIfNeededLocked()
-		cacheMutex.Unlock()
-		scheduleDiskCacheSave()
+		if !acquired {
+			return "", fmt.Errorf("编译并发队列繁忙，分块编译已中止")
+		}
+		var out string
+		var genErr error
+		if live != nil {
+			out, genErr = generateBabelCandidateStreamWithHint(workCtx, p, dialect, chunks[idx], chunkHint, *live)
+		} else {
+			out, genErr = generateBabelCandidateWithHint(workCtx, p, dialect, chunks[idx], chunkHint)
+		}
+		release()
+		if genErr != nil {
+			return out, genErr
+		}
+		if !noCache && strings.TrimSpace(out) != "" {
+			now := time.Now()
+			cacheMutex.Lock()
+			diskCache[chunkKey] = CacheEntry{
+				Compiled:   out,
+				Model:      p.Model,
+				Mode:       dialect.Name,
+				CreatedAt:  now.Format(time.RFC3339),
+				LastAccess: now.Unix(),
+			}
+			evictCacheIfNeededLocked()
+			cacheMutex.Unlock()
+			scheduleDiskCacheSave()
+		}
+		return out, nil
 	}
-	return result, false, nil
+
+	if !noCache && live == nil && chunkKey != "" {
+		var shared bool
+		result, shared, err = chunkFlight.Do(ctx, chunkKey, runChunk)
+		if shared && err == nil {
+			proxyMetrics.chunkSingleflightSavedTotal.Add(1)
+		}
+		return result, shared && err == nil, err
+	}
+	result, err = runChunk(ctx)
+	return result, false, err
 }
 
 func runParallelChunkGenerationWithOptions(ctx context.Context, p Profile, dialect Dialect, original string, chunks []string, continuationHint, noCache bool, hooks chunkStreamHooks) (string, error) {

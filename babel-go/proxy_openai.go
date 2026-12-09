@@ -91,7 +91,12 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 					protected = true
 				}
 			}
-			protectedToolTurns := protectedOpenAIChatToolIndices(msgs, opts.keepRecentTurns())
+			openAITurns := openAIChatLogicalTurns(msgs)
+			protectedToolTurns := protectedIndicesFromLogicalTurns(openAITurns, opts.keepRecentTurns())
+			var distillableToolTurns map[int]bool
+			if !cacheKeyProtected {
+				distillableToolTurns = distillableIndicesFromLogicalTurns(openAITurns, protectedToolTurns, lastCachedMsgIdx, opts.toolResultDistill)
+			}
 			for i, m := range msgs {
 				if opts.ctx != nil && opts.ctx.Err() != nil {
 					return
@@ -106,10 +111,14 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 				eligible := role == "system" || role == "user" || (opts.compressDeveloper && role == "developer")
 				if !eligible {
 					if opts.compressToolResults && role == "tool" && i > lastCachedMsgIdx && !protectedToolTurns[i] {
+						distillMode := ""
+						if distillableToolTurns[i] {
+							distillMode = opts.toolResultDistill
+						}
 						switch tc := msgMap["content"].(type) {
 						case string:
 							target := msgMap
-							appendProxyToolResultBlockWithEncoding(blocks, tc, opts.tokenEncoding, func(v string) { target["content"] = v }, estOrig, estComp)
+							appendProxyToolResultBlockWithOptions(blocks, tc, opts.tokenEncoding, distillMode, func(v string) { target["content"] = v }, estOrig, estComp)
 						case []any:
 							for _, part := range tc {
 								if partMap, ok := part.(map[string]any); ok && partMap["type"] == "text" {
@@ -122,7 +131,7 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 									}
 									if txt, ok := partMap["text"].(string); ok {
 										target := partMap
-										appendProxyToolResultBlockWithEncoding(blocks, txt, opts.tokenEncoding, func(v string) { target["text"] = v }, estOrig, estComp)
+										appendProxyToolResultBlockWithOptions(blocks, txt, opts.tokenEncoding, distillMode, func(v string) { target["text"] = v }, estOrig, estComp)
 									}
 								}
 							}
@@ -183,7 +192,7 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 			if cacheKeyProtected || lastCachedMsgIdx >= 0 {
 				protected = true
 				estimateToolsDescriptionsTokensWithContext(opts.ctx, tools, opts.tokenEncoding, estOrig, estComp)
-			} else if collectToolsBlocksWithContext(opts.ctx, tools, opts.skipCacheControl, opts.tokenEncoding, blocks, estOrig, estComp) {
+			} else if collectToolsBlocksWithPolicy(opts.ctx, tools, opts.skipCacheControl, opts.compressToolDescriptions, opts.tokenEncoding, blocks, estOrig, estComp) {
 				protected = true
 			}
 		}

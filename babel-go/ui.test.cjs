@@ -5,7 +5,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const html = fs.readFileSync(path.join(__dirname, 'ui', 'index.html'), 'utf8');
-const uiModuleNames = ['shell.js', 'domains.js', 'config.js', 'compiler.js', 'proxy.js', 'insights.js', 'bootstrap.js'];
+const uiModuleNames = ['shell.js', 'domains.js', 'config.js', 'compiler.js', 'proxy.js', 'insights.js', 'history.js', 'bootstrap.js'];
 const uiModuleSources = uiModuleNames.map(name => fs.readFileSync(path.join(__dirname, 'ui', name), 'utf8'));
 const script = uiModuleSources.join('\n');
 // Parse the whole shipped script modules, then run application functions without
@@ -2497,5 +2497,490 @@ test('savings insights show token flow headline, cumulative chart, detail mode a
     const zeroTipText = ctx.describeInsightsPoint(data.points[0], 0, '1h', 60).join('\n');
     assert.match(zeroTipText, /该时段无节省记录/);
 });
+
+test('proxy logs empty state reflects non-zero passthrough requests and renders extended decision labels', async () => {
+    const { context, get } = setup([
+        {
+            data: {
+                logs: [],
+                metrics: { requests_total: 5, passthrough_total: 5 },
+                proxy_speed: { dry_run: false, compile_budget: '5s', async_warmup: true, warmup_user_min_hits: 2 }
+            }
+        },
+        {
+            data: {
+                logs: [
+                    {
+                        id: 'bt-1', timestamp: '14:10:00', protocol: 'openai', role: 'request',
+                        decision: 'budget_timeout', reason: '编译预算耗尽，已回退原文并直通上游',
+                        original: 'orig A', compiled: 'orig A'
+                    },
+                    {
+                        id: 'bp-1', timestamp: '14:10:01', protocol: 'openai', role: 'request',
+                        decision: 'bypass', reason: '请求头开启 X-Babel-Bypass，已旁路直通上游',
+                        original: 'bypass text', compiled: 'bypass text'
+                    }
+                ],
+                metrics: { requests_total: 7, passthrough_total: 7 },
+                proxy_speed: { dry_run: false, compile_budget: '5s', async_warmup: true, warmup_user_min_hits: 2 }
+            }
+        }
+    ]);
+
+    await context.loadLogs();
+    const emptyText = get('logsContainer').textContent;
+    assert.match(emptyText, /已收到 5 条代理请求/);
+    assert.doesNotMatch(emptyText, /还没有收到代理请求/);
+
+    await context.loadLogs();
+    const logsText = get('logsContainer').textContent;
+    assert.match(logsText, /预算回退原文/);
+    assert.match(logsText, /实际发送：原文（预算回退）/);
+    assert.match(logsText, /旁路直通/);
+    assert.match(logsText, /实际发送：原样直通/);
+    assert.doesNotMatch(logsText, /决策未提供/);
+
+    context.setProxyLogFilter('kept_original');
+    assert.equal(get('proxyFilterCount').textContent, '共 2 条');
+});
+
+test('circuit breaker renders last_error and proxy logs default collapsed with pagination and on-demand detail loading', async () => {
+    const longText = 'A'.repeat(3000);
+    const page1Payload = {
+        circuit: { state: 'OPEN', failures: 3, threshold: 3, remaining_sec: 45, last_error: '后台预热超时 (90s，模型 qwen4-35b-a3b 无响应)' },
+        metrics: { requests_total: 42 },
+        pagination: { page: 1, page_size: 20, total_logs: 45, filtered_total: 45, total_pages: 3 },
+        storage: { entries: 45, max_entries: 500, unique_bytes: 16384, logical_bytes: 524288, dedup_saved_bytes: 507904, max_bytes: 8388608, evicted_bodies: 0 },
+        logs: [
+            {
+                id: 'log-1', timestamp: '15:00:01', protocol: 'openai', role: 'developer',
+                decision: 'kept_original', reason: '后台预热超时', original: '', compiled: '',
+                original_chars: 3000, compiled_chars: 3000, text_omitted: true
+            }
+        ]
+    };
+    const detailPayload = {
+        log: {
+            id: 'log-1', timestamp: '15:00:01', protocol: 'openai', role: 'developer',
+            decision: 'kept_original', reason: '后台预热超时', original: longText, compiled: longText,
+            original_chars: 3000, compiled_chars: 3000, text_omitted: false
+        }
+    };
+    const page2Payload = {
+        ...page1Payload,
+        pagination: { page: 2, page_size: 20, total_logs: 45, filtered_total: 45, total_pages: 3 },
+        logs: [
+            {
+                id: 'log-21', timestamp: '14:58:00', protocol: 'openai', role: 'user',
+                decision: 'adopted', reason: 'cache hit', original: 'short orig', compiled: 'short comp',
+                original_chars: 10, compiled_chars: 10, text_omitted: false
+            }
+        ]
+    };
+
+    const { context, get, requests } = setup([
+        { data: page1Payload },
+        { data: page1Payload },
+        { data: detailPayload },
+        { data: page2Payload }
+    ]);
+
+    await context.loadLogs();
+    assert.match(requests[0].url, /\/api\/logs\?view=summary&page=1&page_size=20&filter=all/);
+    assert.match(get('circuitStatusPill').textContent, /熔断直通 OPEN \(剩余 45s · 后台预热超时/);
+    assert.match(get('circuitStatusPill').title, /qwen4-35b-a3b 无响应/);
+    assert.equal(get('logCountBadge').textContent, '45');
+    assert.match(get('proxyPaginationBar').textContent, /第 1 \/ 3 页 · 共 45 条/);
+    assert.match(get('proxyPaginationBar').textContent, /去重省 496\.0 KB/);
+
+    // Default collapsed: no .log-diff node rendered before user expands.
+    assert.equal(findElements(get('logsContainer'), el => el.className === 'log-diff').length, 0);
+    const firstCard = get('logsContainer').children[0];
+    assert.ok(firstCard);
+
+    // Unchanged 3s poll skips DOM rebuild completely.
+    await context.loadLogs();
+    assert.equal(get('logsContainer').children[0], firstCard);
+
+    // Expanding a summary item fetches /api/logs?id=log-1 on demand and folds >2400 chars preview.
+    const expandBtn = findElements(get('logsContainer'), el => el.tagName === 'BUTTON' && el.textContent === '展开对比')[0];
+    assert.ok(expandBtn, 'missing expand button on collapsed log card');
+    expandBtn.onclick();
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(requests[2].url, '/api/logs?id=log-1');
+    assert.equal(findElements(get('logsContainer'), el => el.className === 'log-diff').length, 1);
+    assert.match(get('logsContainer').textContent, /已折叠预览，共 3000 字符/);
+    const expandFullBtns = findElements(get('logsContainer'), el => el.tagName === 'BUTTON' && el.textContent === '展开全文 (3000 字)');
+    assert.equal(expandFullBtns.length, 2);
+    expandFullBtns[0].onclick();
+    assert.equal(expandFullBtns[0].textContent, '收起全文');
+
+    // Navigating to page 2 fetches server page 2 cleanly.
+    const nextBtn = findElements(get('proxyPaginationBar'), el => el.tagName === 'BUTTON' && el.textContent === '下一页')[0];
+    assert.ok(nextBtn, 'missing next page button');
+    nextBtn.onclick();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(requests[3].url, /\/api\/logs\?view=summary&page=2&page_size=20&filter=all/);
+    assert.match(get('proxyPaginationBar').textContent, /第 2 \/ 3 页/);
+    assert.match(get('logsContainer').textContent, /#log-21/);
+});
+
+test('adaptive concurrency chips, fallback circuit pill, and fallback_profile config save cleanly', async () => {
+    const { context, get, requests } = setup([
+        {
+            data: {
+                active_profile: 'spark',
+                profiles: {
+                    spark: { name: 'spark', model: 'qwen4-35b-a3b', base_url: 'http://127.0.0.1:3425/v1', has_api_key: true, fallback_profile: 'backup' },
+                    backup: { name: 'backup', model: 'deepseek-v4.1-flash', base_url: 'http://127.0.0.1:3425/v1', has_api_key: true }
+                }
+            }
+        },
+        { data: { status: 'ok' } },
+        {
+            data: {
+                active_profile: 'spark',
+                profiles: {
+                    spark: { name: 'spark', model: 'qwen4-35b-a3b', base_url: 'http://127.0.0.1:3425/v1', has_api_key: true, fallback_profile: 'backup' },
+                    backup: { name: 'backup', model: 'deepseek-v4.1-flash', base_url: 'http://127.0.0.1:3425/v1', has_api_key: true }
+                }
+            }
+        },
+        {
+            data: {
+                circuit: { state: 'OPEN', failures: 3, threshold: 3, remaining_sec: 30, last_error: '503 overloaded' },
+                fallback_circuit: { state: 'CLOSED', failures: 0, threshold: 3, profile: 'backup' },
+                adaptive_concurrency: {
+                    in_flight: 3, limit: 8, min_limit: 1, max_limit: 16,
+                    queue_depth: 5, queue_high: 1, queue_medium: 2, queue_low: 2,
+                    backpressure_total: 2, rate_limit_total: 1, failover_total: 4,
+                    shed_total: 1, chunk_singleflight_saved: 3, pacing_ms: 0
+                },
+                metrics: { requests_total: 10 },
+                logs: []
+            }
+        }
+    ]);
+
+    await context.loadInitConfig();
+    assert.equal(get('cfgFallbackProfile').value, 'backup');
+    await context.saveProfileConfig();
+    const saveBody = JSON.parse(requests[1].options.body);
+    assert.equal(saveBody.fallback_profile, 'backup');
+
+    await context.loadLogs();
+    assert.match(get('circuitStatusPill').textContent, /已切备用 backup/);
+    const metricsText = get('proxyMetricsBar').textContent;
+    assert.match(metricsText, /自适应并发 3\/8 \(上限 16\)/);
+    assert.match(metricsText, /预热队列 5 \(高1\/中2\/低2\)/);
+    assert.match(metricsText, /背压调窗 2 · 429:1/);
+    assert.match(metricsText, /备用分流 4/);
+    assert.match(metricsText, /低优卸载 1/);
+    assert.match(metricsText, /分块去重 3/);
+});
+
+test('export redacts Google AIza and query key secrets, preserves billing/status fields, and upstream_error filter works', async () => {
+    const googleKey = 'AIzaSyD1234567890abcdefghijkLMN';
+    const { context, get } = setup([{
+        data: {
+            metrics: { requests_total: 2, upstream_error_total: 1 },
+            logs: [
+                {
+                    id: 'uerr-1', timestamp: '16:00:01', protocol: 'gemini', dialect: 'mixed', domains: ['coding-agent'],
+                    role: 'request', decision: 'upstream_error', upstream_status: 502, elapsed_ms: 44,
+                    strategy: 'short_prompt', reason: '上游返回 HTTP 502',
+                    real_prompt_tokens: 120, upstream_cached_tokens: 80, real_billing_ratio: '上游实际输入 120 tok',
+                    measurement_kind: 'exact', measurement_encoding: 'o200k_base',
+                    original: `GET https://generativelanguage.googleapis.com/v1beta?key=${googleKey}`,
+                    compiled: `token=${googleKey}`
+                },
+                {
+                    id: 'ok-1', timestamp: '16:00:02', protocol: 'openai', role: 'user',
+                    decision: 'adopted', upstream_status: 200, reason: 'ok', original: 'orig', compiled: 'comp'
+                }
+            ]
+        }
+    }]);
+
+    await context.loadLogs();
+    assert.match(get('logsContainer').textContent, /HTTP 502/);
+    assert.match(get('logsContainer').textContent, /HTTP 200/);
+
+    context.setProxyLogFilter('upstream_error');
+    assert.equal(get('proxyFilterCount').textContent, '显示 1 / 2 条');
+    assert.match(get('logsContainer').textContent, /#uerr-1/);
+    assert.doesNotMatch(get('logsContainer').textContent, /#ok-1/);
+
+    const jsonOut = context.buildProxySessionExport('json');
+    assert.equal(jsonOut.content.includes(googleKey), false);
+    const parsed = JSON.parse(jsonOut.content);
+    assert.equal(parsed.logs[0].upstream_status, 502);
+    assert.equal(parsed.logs[0].real_prompt_tokens, 120);
+    assert.equal(parsed.logs[0].upstream_cached_tokens, 80);
+    assert.deepEqual(parsed.logs[0].domains, ['coding-agent']);
+    assert.match(parsed.logs[0].original, /\?key=\*\*\*\[REDACTED\]/);
+    assert.match(parsed.logs[0].compiled, /AIza\*\*\*\[REDACTED\]/);
+
+    const csvOut = context.buildProxySessionExport('csv');
+    assert.equal(csvOut.content.includes(googleKey), false);
+    assert.match(csvOut.content, /upstream_status,real_prompt_tokens,upstream_cached_tokens/);
+    assert.match(csvOut.content, /,502,120,80,/);
+});
+
+test('coding agent Plan A + B policy controls, presets, and telemetry chips render cleanly', async () => {
+    const { context, get, requests } = setup([
+        {
+            data: {
+                metrics: {
+                    requests_total: 12,
+                    tool_result_compacted_total: 4,
+                    tool_result_distilled_total: 3,
+                    literal_repair_attempt_total: 5,
+                    literal_repair_success_total: 4
+                },
+                proxy_speed: {
+                    dry_run: false,
+                    skip_cache_control: true,
+                    compress_developer: false,
+                    compress_tool_results: true,
+                    auto_repair_literals: false,
+                    compress_tool_descriptions: false,
+                    tool_result_distill: 'off',
+                    compile_budget: '5s',
+                    async_warmup: true,
+                    local_fast_path: true,
+                    warmup_user_min_hits: 2,
+                    tool_result_keep_recent: 2
+                },
+                logs: []
+            }
+        },
+        {
+            data: {
+                status: 'ok',
+                proxy_speed: {
+                    dry_run: false,
+                    skip_cache_control: true,
+                    compress_developer: true,
+                    compress_tool_results: true,
+                    auto_repair_literals: true,
+                    compress_tool_descriptions: true,
+                    tool_result_distill: 'epoch',
+                    compile_budget: '5s',
+                    async_warmup: true,
+                    local_fast_path: true,
+                    warmup_user_min_hits: 2,
+                    tool_result_keep_recent: 2
+                }
+            }
+        },
+        {
+            data: {
+                status: 'ok',
+                proxy_speed: {
+                    dry_run: false,
+                    skip_cache_control: true,
+                    compress_developer: true,
+                    compress_tool_results: true,
+                    auto_repair_literals: true,
+                    compress_tool_descriptions: true,
+                    tool_result_distill: 'aggressive',
+                    compile_budget: '5s',
+                    async_warmup: true,
+                    local_fast_path: true,
+                    warmup_user_min_hits: 2,
+                    tool_result_keep_recent: 2
+                }
+            }
+        },
+        {
+            data: {
+                status: 'ok',
+                proxy_speed: {
+                    dry_run: false,
+                    skip_cache_control: true,
+                    compress_developer: false,
+                    compress_tool_results: true,
+                    auto_repair_literals: false,
+                    compress_tool_descriptions: false,
+                    tool_result_distill: 'off',
+                    compile_budget: '5s',
+                    async_warmup: true,
+                    local_fast_path: true,
+                    warmup_user_min_hits: 2,
+                    tool_result_keep_recent: 2
+                }
+            }
+        }
+    ]);
+
+    await context.loadLogs();
+    assert.equal(get('policyAutoRepairLiteralsCheck').checked, false);
+    assert.equal(get('policyCompressToolDescCheck').checked, false);
+    assert.equal(get('policyToolResultDistillSelect').value, 'off');
+    const metricsBefore = get('proxyMetricsBar').textContent;
+    assert.match(metricsBefore, /字面量修复 4\/5/);
+    assert.match(metricsBefore, /历史工具蒸馏 3/);
+
+    await context.applyProxyPolicyPreset('coding_cached');
+    assert.deepEqual(JSON.parse(requests[1].options.body), {
+        action: 'update_policy',
+        compress_developer: true,
+        auto_repair_literals: true,
+        compress_tool_descriptions: true,
+        tool_result_distill: 'epoch',
+        skip_cache_control: true
+    });
+    assert.equal(get('policyAutoRepairLiteralsCheck').checked, true);
+    assert.equal(get('policyCompressToolDescCheck').checked, true);
+    assert.equal(get('policyToolResultDistillSelect').value, 'epoch');
+    const metricsCached = get('proxyMetricsBar').textContent;
+    assert.match(metricsCached, /字面量自动修复/);
+    assert.match(metricsCached, /工具描述深压/);
+    assert.match(metricsCached, /工具蒸馏\(epoch\)/);
+
+    await context.updateToolResultDistillPolicy('aggressive');
+    assert.deepEqual(JSON.parse(requests[2].options.body), {
+        action: 'update_policy',
+        tool_result_distill: 'aggressive'
+    });
+    assert.equal(get('policyToolResultDistillSelect').value, 'aggressive');
+
+    await context.applyProxyPolicyPreset('conservative');
+    assert.deepEqual(JSON.parse(requests[3].options.body), {
+        action: 'update_policy',
+        compress_developer: false,
+        auto_repair_literals: false,
+        compress_tool_descriptions: false,
+        tool_result_distill: 'off',
+        skip_cache_control: true
+    });
+    assert.equal(get('policyToolResultDistillSelect').value, 'off');
+});
+
+test('history audit tab loads summary/entries, filters, expands detail, exports safely and clears', async () => {
+    const historyScript = uiModuleSources[uiModuleNames.indexOf('history.js')];
+    const summaryEntry = {
+        id: 'aud-h-1',
+        created_at: '2026-12-09T20:00:00+08:00',
+        timestamp: '2026-12-09 20:00:00',
+        source: 'proxy',
+        protocol: 'anthropic',
+        role: 'system',
+        decision: 'adopted',
+        strategy: 'deep',
+        validation_method: 'blind_read',
+        upstream_status: 200,
+        elapsed_ms: 420,
+        cache_hit: false,
+        redacted: true,
+        ratio: '400→200 tok (-50%)',
+        saved_tokens: 200,
+        original_tokens: 400,
+        compiled_tokens: 200,
+        original_chars: 1200,
+        compiled_chars: 600,
+        reason: '语义等价压缩',
+        text_omitted: true,
+        original: '',
+        compiled: ''
+    };
+    const compileEntry = {
+        id: 'cmp-h-2',
+        created_at: '2026-12-09 19:58:00',
+        timestamp: '2026-12-09 19:58:00',
+        source: 'compile',
+        protocol: 'compiler',
+        role: 'compile',
+        decision: 'failed',
+        reason: '=CMD() sk-ant-rawsecret1234567890abcdef',
+        original: 'Original sk-proj-rawsecret1234567890abcdef prompt',
+        compiled: 'Failed output'
+    };
+    const responses = [
+        {
+            data: {
+                entries: [summaryEntry, compileEntry],
+                pagination: { page: 1, page_size: 20, total_entries: 2, filtered_total: 2, total_pages: 1 },
+                summary: { total: 2, proxy_count: 1, compile_count: 1, adopted_count: 1, local_count: 0, dry_run_count: 0, error_count: 0, failed_count: 1, saved_tokens: 200, orig_tokens: 400, retention_days: 30 },
+                storage: { entries: 2, max_entries: 2000, retention_days: 30, unique_bytes: 2048, logical_bytes: 4096, dedup_saved_bytes: 2048, max_bytes: 16777216, evicted_bodies: 0 }
+            }
+        },
+        {
+            data: {
+                entry: {
+                    ...summaryEntry,
+                    text_omitted: false,
+                    original: 'Full redacted original prompt body.',
+                    compiled: 'Full concise compiled prompt body.'
+                }
+            }
+        },
+        {
+            data: {
+                entries: [compileEntry],
+                pagination: { page: 1, page_size: 20, total_entries: 2, filtered_total: 1, total_pages: 1 },
+                summary: { total: 1, proxy_count: 0, compile_count: 1, adopted_count: 0, local_count: 0, dry_run_count: 0, error_count: 0, failed_count: 1, saved_tokens: 0, orig_tokens: 0, retention_days: 30 },
+                storage: { entries: 2, max_entries: 2000, retention_days: 30, unique_bytes: 2048, logical_bytes: 4096, dedup_saved_bytes: 2048, max_bytes: 16777216, evicted_bodies: 0 }
+            }
+        },
+        { data: { status: 'cleared' } },
+        {
+            data: {
+                entries: [],
+                pagination: { page: 1, page_size: 20, total_entries: 0, filtered_total: 0, total_pages: 1 },
+                summary: { total: 0, proxy_count: 0, compile_count: 0, adopted_count: 0, local_count: 0, dry_run_count: 0, error_count: 0, failed_count: 0, saved_tokens: 0, orig_tokens: 0, retention_days: 30 },
+                storage: { entries: 0, max_entries: 2000, retention_days: 30, unique_bytes: 0, logical_bytes: 0, dedup_saved_bytes: 0, max_bytes: 16777216, evicted_bodies: 0 }
+            }
+        }
+    ];
+    const { context, get, requests } = setup(responses);
+    vm.runInContext(historyScript, context);
+
+    await context.loadAuditHistory();
+    assert.match(requests[0].url, /\/api\/history\?view=summary/);
+    assert.equal(get('historyCountBadge').textContent, '2');
+    assert.equal(get('historyCountBadge').classList.contains('hidden'), false);
+    assert.match(get('historySummaryBar').textContent, /匹配记录.*2/);
+    assert.match(get('historySummaryBar').textContent, /SHA-256 去重省 2\.0 KB/);
+    assert.match(get('historyContainer').textContent, /透明代理/);
+    assert.match(get('historyContainer').textContent, /编译台/);
+    assert.match(get('historyContainer').textContent, /HTTP 200/);
+    assert.match(get('historyPaginationBar').textContent, /第 1 \/ 1 页/);
+
+    // Expanding omitted entry fetches /api/history?id=... and renders full diff.
+    context.toggleHistoryEntryExpand(summaryEntry);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(requests[1].url, '/api/history?id=aud-h-1');
+    assert.match(get('historyContainer').textContent, /Full redacted original prompt body\./);
+    assert.match(get('historyContainer').textContent, /Full concise compiled prompt body\./);
+
+    // Filter by source/protocol/decision triggers filtered query.
+    get('historyProtocolSelect').value = 'compiler';
+    get('historyDecisionSelect').value = 'failed';
+    context.setHistorySourceFilter('compile');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(requests[2].url, /source=compile/);
+    assert.match(requests[2].url, /protocol=compiler/);
+    assert.match(requests[2].url, /decision=failed/);
+
+    // Safe export neutralizes CSV formula prefixes and redacts secrets.
+    const csvExport = context.buildAuditHistoryExport('csv', [compileEntry]);
+    assert.doesNotMatch(csvExport.content, /sk-ant-rawsecret1234567890abcdef|sk-proj-rawsecret1234567890abcdef/);
+    assert.match(csvExport.content, /'=CMD\(\)/);
+
+    const jsonExport = context.buildAuditHistoryExport('json', [compileEntry]);
+    assert.doesNotMatch(jsonExport.content, /sk-ant-rawsecret1234567890abcdef|sk-proj-rawsecret1234567890abcdef/);
+
+    // Clear history sends DELETE /api/history and refreshes to empty state.
+    await context.clearAuditHistoryLogs();
+    assert.equal(requests[3].url, '/api/history');
+    assert.equal(requests[3].options.method, 'DELETE');
+    assert.equal(get('historyCountBadge').classList.contains('hidden'), true);
+});
+
+
+
 
 

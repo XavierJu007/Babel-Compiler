@@ -23,6 +23,8 @@ type Profile struct {
 	ReaderProfile     string `json:"reader_profile,omitempty"`
 	// AuditProfile 指定 compare 校验与 blind 对照使用的方案；留空沿用编译方案。
 	AuditProfile string `json:"audit_profile,omitempty"`
+	// FallbackProfile 指定主编译方案发生高并发溢出、限流或熔断时自动切换的备用编译方案。
+	FallbackProfile string `json:"fallback_profile,omitempty"`
 	// DisableThinking / ReasoningEffort 只在显式配置时注入请求体，
 	// 默认保持字节级不变的请求，避免非标准字段被严格端点拒绝。
 	DisableThinking bool   `json:"disable_thinking,omitempty"`
@@ -71,8 +73,11 @@ type CompileReq struct {
 	ValidationMode   string   `json:"validation_mode,omitempty"`
 	ReaderProfile    *string  `json:"reader_profile,omitempty"`
 	AuditProfile     *string  `json:"audit_profile,omitempty"`
+	FallbackProfile  *string  `json:"fallback_profile,omitempty"`
 	DisableThinking  *bool    `json:"disable_thinking,omitempty"`
 	ReasoningEffort  *string  `json:"reasoning_effort,omitempty"`
+	// AutoRepairLiterals 仅由代理热路径/显式开关启用：本地字面量不变量失败时做至多 1 次定向修复，修复后仍须通过完整语义校验。
+	AutoRepairLiterals bool `json:"auto_repair_literals,omitempty"`
 	// SkipAuditIfNotShorter 仅供代理路径：候选不短于原文时无需再跑模型审计。
 	SkipAuditIfNotShorter bool `json:"-"`
 	// allowEnvKeyOverride 仅在本地 CLI 进程直接调用时允许临时参数使用 env:VAR 引用；
@@ -150,6 +155,7 @@ type ProxyLog struct {
 	CacheHit            bool     `json:"cache_hit"`
 	Redacted            bool     `json:"redacted"`
 	RealPromptTokens            int      `json:"real_prompt_tokens,omitempty"`
+	UpstreamStatus              int      `json:"upstream_status,omitempty"`
 	UpstreamCachedTokens        int      `json:"upstream_cached_tokens,omitempty"`
 	UpstreamCacheCreationTokens int      `json:"upstream_cache_creation_tokens,omitempty"`
 	EstOrigTokens               int      `json:"est_orig_tokens,omitempty"`
@@ -159,6 +165,12 @@ type ProxyLog struct {
 	ValidationMethod    string   `json:"validation_method,omitempty"`
 	ElapsedMs           int64    `json:"elapsed_ms,omitempty"`
 	Strategy            string   `json:"strategy,omitempty"`
+	OriginalChars       int      `json:"original_chars,omitempty"`
+	CompiledChars       int      `json:"compiled_chars,omitempty"`
+	BodyEvicted         bool     `json:"body_evicted,omitempty"`
+	TextOmitted         bool     `json:"text_omitted,omitempty"`
+	origHash            string
+	compHash            string
 }
 
 // ==================== 编译器故障熔断器 ====================
@@ -171,6 +183,20 @@ type CircuitBreaker struct {
 	openedAt     time.Time
 	halfOpenBusy bool
 	probeID      uint64
+	lastError    string
+}
+
+func sanitizeCircuitError(reason string) string {
+	trimmed := strings.TrimSpace(redactSecrets(redactURLQuerySecret(reason)))
+	if trimmed == "" {
+		return ""
+	}
+	trimmed = strings.Join(strings.Fields(trimmed), " ")
+	runes := []rune(trimmed)
+	if len(runes) > 220 {
+		return string(runes[:220]) + "..."
+	}
+	return trimmed
 }
 
 func newCircuitBreaker(threshold int, cooldown time.Duration) *CircuitBreaker {
@@ -188,6 +214,20 @@ func (cb *CircuitBreaker) IsOpen() bool {
 	cb.mu.RLock()
 	defer cb.mu.RUnlock()
 	return cb.failures >= cb.threshold && time.Since(cb.openedAt) < cb.cooldown
+}
+
+// CanAdmit 只读快判：当熔断器处于 OPEN 冷却期或 HALF-OPEN 已有探针在途时返回 false，
+// 避免并发请求持续入队/刷日志后又被 Acquire() 立即丢弃。
+func (cb *CircuitBreaker) CanAdmit() bool {
+	cb.mu.RLock()
+	defer cb.mu.RUnlock()
+	if cb.failures < cb.threshold {
+		return true
+	}
+	if time.Since(cb.openedAt) < cb.cooldown {
+		return false
+	}
+	return !cb.halfOpenBusy
 }
 
 func (cb *CircuitBreaker) Acquire() (bool, uint64) {
@@ -213,13 +253,22 @@ func (cb *CircuitBreaker) RecordSuccess() {
 	cb.failures = 0
 	cb.halfOpenBusy = false
 	cb.openedAt = time.Time{}
+	cb.lastError = ""
 }
 
 func (cb *CircuitBreaker) RecordFailure() {
+	cb.RecordFailureWithReason("")
+}
+
+func (cb *CircuitBreaker) RecordFailureWithReason(reason string) {
+	safeReason := sanitizeCircuitError(reason)
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
 	cb.halfOpenBusy = false
 	cb.failures++
+	if safeReason != "" {
+		cb.lastError = safeReason
+	}
 	if cb.failures >= cb.threshold {
 		cb.openedAt = time.Now()
 	}
@@ -241,6 +290,7 @@ func (cb *CircuitBreaker) Reset() {
 	cb.failures = 0
 	cb.halfOpenBusy = false
 	cb.openedAt = time.Time{}
+	cb.lastError = ""
 }
 
 func (cb *CircuitBreaker) Status() map[string]any {
@@ -257,12 +307,16 @@ func (cb *CircuitBreaker) Status() map[string]any {
 			state = "HALF-OPEN"
 		}
 	}
-	return map[string]any{
+	out := map[string]any{
 		"state":         state,
 		"failures":      cb.failures,
 		"threshold":     cb.threshold,
 		"remaining_sec": remainingSec,
 	}
+	if cb.lastError != "" {
+		out["last_error"] = cb.lastError
+	}
+	return out
 }
 
 // ==================== Singleflight 防缓存击穿 ====================
@@ -423,7 +477,8 @@ var (
 	diskCache     = make(map[string]CacheEntry)
 	compileFlight flightGroup
 
-	compilerCB = newCircuitBreaker(3, 60*time.Second)
+	compilerCB         = newCircuitBreaker(3, 60*time.Second)
+	fallbackCompilerCB = newCircuitBreaker(3, 60*time.Second)
 
 	proxyCompileSem          = newCompileSemaphore(envPositiveInt("BABEL_PROXY_MAX_CONCURRENCY", defaultProxyMaxConcurrency))
 	proxyBlockConcurrency    = envPositiveInt("BABEL_PROXY_BLOCK_CONCURRENCY", defaultProxyBlockConcurrency)

@@ -1,20 +1,34 @@
-    function renderCircuitStatus(circuit) {
+    function renderCircuitStatus(circuit, fallbackCircuit) {
         if (!circuit) return;
         const pill = document.getElementById('circuitStatusPill');
         const resetBtn = document.getElementById('resetCircuitBtn');
+        const lastErr = String(circuit.last_error || '').trim();
+        const shortErr = lastErr.length > 48 ? `${lastErr.slice(0, 48)}…` : lastErr;
+        const fbName = String(fallbackCircuit?.profile || '').trim();
+        const fbHealthy = Boolean(fbName && fallbackCircuit?.state !== 'OPEN');
+        if (pill) {
+            const titleParts = [];
+            if (lastErr) titleParts.push(`主编译异常: ${lastErr}`);
+            if (fbName) titleParts.push(`备用方案: ${fbName} (${fallbackCircuit?.state || 'CLOSED'})`);
+            pill.title = titleParts.join(' | ');
+        }
 
         if (circuit.state === 'OPEN') {
-            pill.className = 'cb-pill cb-open';
-            pill.textContent = `熔断直通 OPEN (剩余 ${circuit.remaining_sec}s)`;
+            pill.className = fbHealthy ? 'cb-pill cb-half' : 'cb-pill cb-open';
+            const fbTag = fbHealthy ? ` · 已切备用 ${fbName}` : '';
+            pill.textContent = shortErr
+                ? `熔断直通 OPEN (剩余 ${circuit.remaining_sec}s${fbTag} · ${shortErr})`
+                : `熔断直通 OPEN (剩余 ${circuit.remaining_sec}s${fbTag})`;
             resetBtn.classList.remove('hidden');
         } else if (circuit.state === 'HALF-OPEN') {
             pill.className = 'cb-pill cb-half';
-            pill.textContent = '熔断探测 HALF-OPEN';
+            pill.textContent = shortErr ? `熔断探测 HALF-OPEN (${shortErr})` : '熔断探测 HALF-OPEN';
             resetBtn.classList.remove('hidden');
         } else {
             pill.className = 'cb-pill cb-closed';
-            pill.textContent = `熔断器 CLOSED (${circuit.failures}/${circuit.threshold})`;
-            resetBtn.classList.add('hidden');
+            const fbNote = fbName && fallbackCircuit?.state === 'OPEN' ? ` · 备用 ${fbName} 熔断` : '';
+            pill.textContent = `熔断器 CLOSED (${circuit.failures}/${circuit.threshold})${fbNote}`;
+            resetBtn.classList.toggle('hidden', !fbNote);
         }
     }
 
@@ -39,20 +53,223 @@
         } catch (e) {}
     }
 
+    const PROXY_LOG_DEFAULT_PAGE_SIZE = 20;
+    const PROXY_LOG_PREVIEW_CHARS = 2400;
+    const PROXY_LOG_DETAIL_CACHE_MAX = 60;
     let latestProxyMetrics = null;
     let latestProxySpeed = null;
     let latestProxyROI = null;
     let latestProxyBreakdown = null;
+    let latestProxyAdaptive = null;
+    let latestProxyStorage = null;
+    let latestProxyPagination = null;
     let latestProxyLogs = [];
+    let proxyMoreMetricsOpen = false;
     let proxyLogFilter = 'all';
+    let proxyLogPage = 1;
+    let proxyLogPageSize = PROXY_LOG_DEFAULT_PAGE_SIZE;
+    let proxyLogSearchTimer = null;
+    let lastRenderedProxyLogsKey = '';
+    let loadLogsInFlight = false;
+    const expandedProxyLogIds = new Set();
+    const expandedProxyLogCols = new Set();
+    const proxyLogDetailCache = new Map();
+    const proxyLogDetailLoading = new Set();
+
+    function formatCompactBytes(bytes) {
+        const n = Number(bytes) || 0;
+        if (n < 1024) return `${n} B`;
+        if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+        return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+    }
+
+    function proxyLogRightHeader(item) {
+        if (item.decision === 'adopted') return '实际发送：候选';
+        if (item.decision === 'local_fast') return '实际发送：本地无损压缩';
+        if (item.decision === 'dry_run_would_adopt') return 'Dry-Run 候选（实际已原样转发）';
+        if (item.decision === 'upstream_error') return '尝试发送文本（上游异常）';
+        if (item.decision === 'budget_timeout') return '实际发送：原文（预算回退）';
+        if (item.decision === 'canceled') return '已取消（未发送）';
+        if (item.decision === 'bypass' || item.decision === 'oversize') return '实际发送：原样直通';
+        if (item.decision === 'kept_original') return '实际发送：原文';
+        return '记录文本（决策未提供）';
+    }
+
+    function proxyLogCharCounts(item) {
+        const origChars = Number.isFinite(item.original_chars) && item.original_chars > 0
+            ? item.original_chars
+            : String(item.original || '').length;
+        const compChars = Number.isFinite(item.compiled_chars) && item.compiled_chars > 0
+            ? item.compiled_chars
+            : String(item.compiled || '').length;
+        return { origChars, compChars };
+    }
+
+    function cacheProxyLogDetail(id, detail) {
+        if (!id || !detail) return;
+        if (proxyLogDetailCache.has(id)) proxyLogDetailCache.delete(id);
+        proxyLogDetailCache.set(id, detail);
+        while (proxyLogDetailCache.size > PROXY_LOG_DETAIL_CACHE_MAX) {
+            const oldestKey = proxyLogDetailCache.keys().next().value;
+            proxyLogDetailCache.delete(oldestKey);
+        }
+    }
+
+    async function fetchProxyLogDetail(id) {
+        if (!id) return null;
+        if (proxyLogDetailCache.has(id)) return proxyLogDetailCache.get(id);
+        const res = await fetchJSON(`/api/logs?id=${encodeURIComponent(id)}`);
+        const entry = res?.log || null;
+        if (entry) cacheProxyLogDetail(id, entry);
+        return entry;
+    }
+
+    function resolveProxyLogDetail(item) {
+        if (!item) return null;
+        if (!item.text_omitted) return item;
+        return proxyLogDetailCache.get(item.id) || null;
+    }
+
+    async function ensureProxyLogDetailLoaded(item) {
+        if (!item || !item.id || !item.text_omitted) return;
+        if (proxyLogDetailCache.has(item.id) || proxyLogDetailLoading.has(item.id)) return;
+        proxyLogDetailLoading.add(item.id);
+        lastRenderedProxyLogsKey = '';
+        renderFilteredProxyLogs();
+        try {
+            const detail = await fetchProxyLogDetail(item.id);
+            if (!detail) {
+                cacheProxyLogDetail(item.id, { ...item, text_omitted: false, _loadError: '该记录已从内存环中淘汰' });
+            }
+        } catch (e) {
+            cacheProxyLogDetail(item.id, { ...item, text_omitted: false, _loadError: e.message || '加载失败' });
+        } finally {
+            proxyLogDetailLoading.delete(item.id);
+            lastRenderedProxyLogsKey = '';
+            renderFilteredProxyLogs();
+        }
+    }
+
+    function toggleProxyLogExpand(item) {
+        if (!item || !item.id) return;
+        if (expandedProxyLogIds.has(item.id)) {
+            expandedProxyLogIds.delete(item.id);
+            lastRenderedProxyLogsKey = '';
+            renderFilteredProxyLogs();
+            return;
+        }
+        expandedProxyLogIds.add(item.id);
+        lastRenderedProxyLogsKey = '';
+        renderFilteredProxyLogs();
+        if (item.text_omitted) {
+            ensureProxyLogDetailLoaded(item);
+        }
+    }
+
+    function getCurrentVisibleProxyLogs() {
+        const query = (document.getElementById('proxyLogSearchInput')?.value || '').trim().toLowerCase();
+        if (latestProxyPagination) {
+            return latestProxyLogs.slice();
+        }
+        const filtered = filterClientProxyLogs(latestProxyLogs, proxyLogFilter, query);
+        const totalPages = Math.max(1, Math.ceil(filtered.length / proxyLogPageSize));
+        const page = Math.min(Math.max(1, proxyLogPage), totalPages);
+        const start = (page - 1) * proxyLogPageSize;
+        return filtered.slice(start, start + proxyLogPageSize);
+    }
+
+    function toggleAllVisibleProxyLogs() {
+        const visible = getCurrentVisibleProxyLogs();
+        if (!visible.length) return;
+        const allExpanded = visible.every(item => expandedProxyLogIds.has(item.id));
+        if (allExpanded) {
+            for (const item of visible) expandedProxyLogIds.delete(item.id);
+            lastRenderedProxyLogsKey = '';
+            renderFilteredProxyLogs();
+            return;
+        }
+        for (const item of visible) expandedProxyLogIds.add(item.id);
+        lastRenderedProxyLogsKey = '';
+        renderFilteredProxyLogs();
+        for (const item of visible) {
+            if (item.text_omitted) ensureProxyLogDetailLoaded(item);
+        }
+    }
 
     function setProxyLogFilter(filterName) {
         proxyLogFilter = filterName || 'all';
-        for (const key of ['all', 'adopted', 'local_fast', 'dry_run', 'kept_original', 'system_tools']) {
+        proxyLogPage = 1;
+        lastRenderedProxyLogsKey = '';
+        for (const key of ['all', 'adopted', 'local_fast', 'dry_run', 'kept_original', 'upstream_error', 'system_tools']) {
             const btn = document.getElementById(`filterBtn-${key}`);
             if (btn) btn.classList.toggle('active', key === proxyLogFilter);
         }
-        renderFilteredProxyLogs();
+        if (latestProxyPagination) {
+            loadLogs();
+        } else {
+            renderFilteredProxyLogs();
+        }
+    }
+
+    function onProxyLogSearchInput() {
+        proxyLogPage = 1;
+        lastRenderedProxyLogsKey = '';
+        if (!latestProxyPagination) {
+            renderFilteredProxyLogs();
+            return;
+        }
+        if (proxyLogSearchTimer && typeof clearTimeout === 'function') {
+            clearTimeout(proxyLogSearchTimer);
+        }
+        proxyLogSearchTimer = setTimeout(() => {
+            proxyLogSearchTimer = null;
+            loadLogs();
+        }, 220);
+    }
+
+    function setProxyLogPage(page) {
+        const next = Math.max(1, Number.parseInt(page, 10) || 1);
+        if (next === proxyLogPage) return;
+        proxyLogPage = next;
+        lastRenderedProxyLogsKey = '';
+        if (latestProxyPagination) {
+            loadLogs();
+        } else {
+            renderFilteredProxyLogs();
+        }
+    }
+
+    function setProxyLogPageSize(size) {
+        const parsed = Math.min(100, Math.max(1, Number.parseInt(size, 10) || PROXY_LOG_DEFAULT_PAGE_SIZE));
+        if (parsed === proxyLogPageSize) return;
+        proxyLogPageSize = parsed;
+        proxyLogPage = 1;
+        lastRenderedProxyLogsKey = '';
+        if (latestProxyPagination) {
+            loadLogs();
+        } else {
+            renderFilteredProxyLogs();
+        }
+    }
+
+    function filterClientProxyLogs(items, filterName, queryLower) {
+        return (items || []).filter(item => {
+            if (filterName === 'adopted' && item.decision !== 'adopted') return false;
+            if (filterName === 'local_fast' && item.decision !== 'local_fast') return false;
+            if (filterName === 'dry_run' && item.decision !== 'dry_run_would_adopt') return false;
+            if (filterName === 'kept_original' && !['kept_original', 'budget_timeout', 'bypass', 'oversize'].includes(item.decision)) return false;
+            if (filterName === 'upstream_error' && !['upstream_error', 'canceled'].includes(item.decision)) return false;
+            if (filterName === 'system_tools') {
+                const role = item.role || '';
+                if (role !== 'system' && role !== 'developer' && !role.startsWith('tool:')) return false;
+            }
+            if (queryLower) {
+                const hay = [item.role, item.decision, item.reason, item.original, item.compiled, item.protocol]
+                    .filter(Boolean).join('\n').toLowerCase();
+                if (!hay.includes(queryLower)) return false;
+            }
+            return true;
+        });
     }
 
     async function runProxyDryRunProbe() {
@@ -114,6 +331,7 @@
     }
 
     let latestProxySetup = null;
+    let emptyGuideLeadEl = null;
     const proxyGuideState = { client: 'claude', os: 'unix' };
     const proxyGuideInstances = new Map();
 
@@ -247,7 +465,7 @@
             lines.push(`import OpenAI from "openai";\nconst client = new OpenAI({ baseURL: "${origin}/v1", apiKey: "我原来的 OpenAI Key" });`);
             lines.push('```');
         } else {
-            lines.push(`向 ${origin}/v1/chat/completions 发送一条带请求头 X-Babel-Dry-Run: true 的测试请求（Authorization 使用我自己的上游 Key，由我亲自填入），然后查看响应头 X-Babel-Status：adopted = 已压缩，dry-run-hit = 测算可压缩，passthrough = 原文透传。`);
+            lines.push(`向 ${origin}/v1/chat/completions 发送一条带请求头 X-Babel-Dry-Run: true 的测试请求（Authorization 使用我自己的上游 Key，由我亲自填入），然后查看响应头 X-Babel-Status：adopted = 已压缩，dry-run-hit = 测算可压缩，dry-run = Dry-Run 原样，fallback/passthrough = 原文透传，budget_timeout = 预算回退，upstream_error = 上游异常，bypass/oversize = 旁路/大包直通。`);
         }
         lines.push('- 不要读取、修改、导出或打印我的任何 API Key；客户端原来怎么登录 / 配置 Key 就保持原样。');
 
@@ -640,7 +858,7 @@
                     `  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"${longPrompt}"}]}'`
                 ].join('\n');
                 step2.body.appendChild(createGuideCodeBlock(curlCmd));
-                appendNote(step2.body, '看响应头 X-Babel-Status：adopted = 已压缩，dry-run-hit = 测算可压缩，passthrough = 原文透传；X-Babel-Saved-Tokens 为节省的 token。');
+                appendNote(step2.body, '看响应头 X-Babel-Status：adopted = 已压缩，dry-run-hit = 测算可压缩，dry-run = Dry-Run 原样，fallback/passthrough = 原文透传，budget_timeout = 预算回退，upstream_error = 上游异常，bypass/oversize = 旁路/大包直通；实际压缩成功时附带 X-Babel-Saved-Tokens。');
             }
             panel.appendChild(step2.step);
 
@@ -749,9 +967,21 @@
         setCheck('policyDryRunCheck', speed.dry_run);
         setCheck('policySkipCacheCheck', speed.skip_cache_control);
         setCheck('policyCompressDevCheck', speed.compress_developer);
+        setCheck('policyAutoRepairLiteralsCheck', speed.auto_repair_literals);
+        setCheck('policyCompressToolDescCheck', speed.compress_tool_descriptions);
         setCheck('policyAsyncWarmupCheck', speed.async_warmup);
         setCheck('policyLocalFastCheck', speed.local_fast_path);
         setCheck('policyCompressToolResultsCheck', speed.compress_tool_results);
+
+        const distillSelect = document.getElementById('policyToolResultDistillSelect');
+        if (distillSelect) {
+            const mode = String(speed.tool_result_distill || 'off');
+            const hasOpt = Array.from(distillSelect.options || []).some(opt => opt.value === mode);
+            if (!hasOpt && typeof Option === 'function') {
+                distillSelect.add(new Option(mode, mode, false, true));
+            }
+            distillSelect.value = mode;
+        }
 
         const budgetSelect = document.getElementById('policyCompileBudgetSelect');
         if (budgetSelect && speed.compile_budget) {
@@ -827,12 +1057,46 @@
         return updateProxyPolicyField({ tool_result_keep_recent: parsed });
     }
 
+    function updateToolResultDistillPolicy(val) {
+        return updateProxyPolicyField({ tool_result_distill: String(val || 'off') });
+    }
+
+    function applyProxyPolicyPreset(preset) {
+        if (preset === 'coding_cached') {
+            return updateProxyPolicyField({
+                compress_developer: true,
+                auto_repair_literals: true,
+                compress_tool_descriptions: true,
+                tool_result_distill: 'epoch',
+                skip_cache_control: true
+            });
+        }
+        if (preset === 'coding_aggressive') {
+            return updateProxyPolicyField({
+                compress_developer: true,
+                auto_repair_literals: true,
+                compress_tool_descriptions: true,
+                tool_result_distill: 'aggressive',
+                skip_cache_control: true
+            });
+        }
+        return updateProxyPolicyField({
+            compress_developer: false,
+            auto_repair_literals: false,
+            compress_tool_descriptions: false,
+            tool_result_distill: 'off',
+            skip_cache_control: true
+        });
+    }
+
     function redactDiagnosticText(text) {
         return String(text || '')
             .replace(/\bsk-(?:ant-|proj-)?[a-zA-Z0-9_-]{16,}\b/g, 'sk-***[REDACTED]')
             .replace(/\bAKIA[0-9A-Z]{16}\b/g, 'AKIA***[REDACTED]')
             .replace(/\bgh[pousr]_[a-zA-Z0-9]{20,}\b/g, 'gh*_***[REDACTED]')
             .replace(/\beyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\b/g, 'eyJ***[JWT_REDACTED]')
+            .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, 'AIza***[REDACTED]')
+            .replace(/([?&]key=)[^&\s"']+/gi, '$1***[REDACTED]')
             .replace(/(\bBearer\s+)[a-zA-Z0-9._\-+/=]{12,}/gi, '$1***[REDACTED]')
             .replace(/((?:api[_-]?key|secret[_-]?key|password|passwd|pwd|access[_-]?token|auth[_-]?token)\s*[:=]\s*["']?)[a-zA-Z0-9._\-+/=!@#$%^&*]{6,}(["']?)/gi, '$1***[REDACTED]$2');
     }
@@ -872,75 +1136,103 @@
     }
 
     async function copyProxyDiagnostic(item, btn) {
-        await copyTextWithFeedback(buildProxyDiagnosticReport(item), btn, '复制脱敏诊断');
+        let target = resolveProxyLogDetail(item) || item;
+        if (item?.text_omitted && !proxyLogDetailCache.has(item.id)) {
+            try {
+                const fetched = await fetchProxyLogDetail(item.id);
+                if (fetched) target = fetched;
+            } catch (e) {}
+        }
+        await copyTextWithFeedback(buildProxyDiagnosticReport(target), btn, '复制脱敏诊断');
     }
 
-    function renderProxyMetrics(metrics, speed, roi, breakdown) {
+    function renderProxyMetrics(metrics, speed, roi, breakdown, adaptive) {
         latestProxyMetrics = metrics || latestProxyMetrics;
         latestProxySpeed = speed || latestProxySpeed;
         if (roi !== undefined) latestProxyROI = roi;
         if (breakdown !== undefined) latestProxyBreakdown = breakdown;
+        if (adaptive !== undefined) latestProxyAdaptive = adaptive;
         roi = roi !== undefined ? roi : latestProxyROI;
         const bd = breakdown !== undefined ? breakdown : latestProxyBreakdown;
+        const ac = adaptive !== undefined ? adaptive : latestProxyAdaptive;
         const bar = document.getElementById('proxyMetricsBar');
         if (!bar) return;
         bar.innerHTML = '';
-        if (!metrics && !speed && !roi) {
+        if (!metrics && !speed && !roi && !ac) {
             bar.classList.add('hidden');
             return;
         }
-        const addChip = (text, className = 'tag tag-role') => {
-            const chip = document.createElement('span');
-            chip.className = className;
-            chip.textContent = text;
-            bar.appendChild(chip);
+
+        const fmtNum = n => {
+            const val = Number(n) || 0;
+            return val.toLocaleString('en-US');
         };
-        if (metrics) {
-            addChip(`请求 ${metrics.requests_total || 0}`);
-            addChip(`采纳 ${metrics.adopted_total || 0}`);
-            if ((metrics.adopted_saved_tokens_total || 0) > 0) {
-                const orig = metrics.adopted_orig_tokens_total || 0;
-                const saved = metrics.adopted_saved_tokens_total;
-                const pct = orig > 0 ? ((saved / orig) * 100).toFixed(1) : '0.0';
-                addChip(`实省 Token: ${saved} (-${pct}%)`, 'tag tag-roi');
+        const makeKpiCard = (label, valueText, valueTone, subLines, isPrimary = false) => {
+            const card = document.createElement('div');
+            card.className = isPrimary ? 'proxy-kpi-card is-primary' : 'proxy-kpi-card';
+            const lbl = document.createElement('div');
+            lbl.className = 'proxy-kpi-label';
+            lbl.textContent = label;
+            const val = document.createElement('div');
+            val.className = 'proxy-kpi-value' + (valueTone ? ` ${valueTone}` : '');
+            val.textContent = valueText;
+            card.appendChild(lbl);
+            card.appendChild(val);
+            if (subLines.length) {
+                const sub = document.createElement('div');
+                sub.className = 'proxy-kpi-sub';
+                subLines.forEach(item => {
+                    const line = document.createElement('div');
+                    line.className = 'proxy-kpi-sub-line' + (item.tone ? ` ${item.tone}` : '');
+                    line.textContent = item.text;
+                    if (item.title) line.title = item.title;
+                    sub.appendChild(line);
+                });
+                card.appendChild(sub);
             }
-            if ((metrics.dry_run_total || 0) > 0) {
-                const orig = metrics.dry_run_orig_tokens_total || 0;
-                const potSaved = metrics.dry_run_potential_saved_tokens_total || 0;
-                const pct = orig > 0 ? ((potSaved / orig) * 100).toFixed(1) : '0.0';
-                addChip(`Dry-Run 预计可省: ${potSaved} (-${pct}%) · 命中 ${metrics.dry_run_would_adopt_total || 0}/${metrics.dry_run_total}`, 'tag tag-dryrun');
-            }
-            if (metrics.fast_path_hit_total) addChip(`快路径命中 ${metrics.fast_path_hit_total}`);
-            if ((metrics.compile_samples_total || 0) > 0) {
-                const slaPct = Math.round(((metrics.compile_under_2s_total || 0) / metrics.compile_samples_total) * 100);
-                addChip(
-                    `编译延迟 P50 ${metrics.compile_ms_p50 || 0}ms / P95 ${metrics.compile_ms_p95 || 0}ms (≤2s ${slaPct}%)`,
-                    (metrics.compile_ms_p95 || 0) <= 2000 ? 'tag tag-roi' : 'tag tag-dryrun'
-                );
-            }
-            if ((metrics.local_fast_total || 0) > 0) addChip(`本地无损 ${metrics.local_fast_total}`);
-            if ((metrics.tool_result_compacted_total || 0) > 0) addChip(`工具输出瘦身 ${metrics.tool_result_compacted_total}`, 'tag tag-roi');
-            const totalCache = (metrics.cache_hit_total || 0) + (metrics.cache_miss_total || 0);
-            if (totalCache > 0) {
-                const hitPct = Math.round(((metrics.cache_hit_total || 0) / totalCache) * 100);
-                addChip(`缓存命中 ${metrics.cache_hit_total || 0}/${totalCache} (${hitPct}%)`);
-            }
-            if ((metrics.cache_prefix_protected_total || 0) > 0) addChip(`前缀保护 ${metrics.cache_prefix_protected_total}`);
-            addChip(`直通 ${metrics.passthrough_total || 0}`);
-            if (metrics.validation_rejected_total) addChip(`校验拦截 ${metrics.validation_rejected_total}`);
-            if (metrics.bypass_total) addChip(`旁路 ${metrics.bypass_total}`);
-            if (metrics.oversize_total) addChip(`大包透传 ${metrics.oversize_total}`);
-            if (metrics.budget_timeout_total) addChip(`预算回退 ${metrics.budget_timeout_total}`);
-            if (metrics.upstream_error_total) addChip(`上游异常 ${metrics.upstream_error_total}`);
+            return card;
+        };
+
+        const grid = document.createElement('div');
+        grid.className = 'proxy-kpi-grid';
+
+        // Card 1: Compression & Savings
+        const reqTotal = Number(metrics?.requests_total) || 0;
+        const adoptedTotal = Number(metrics?.adopted_total) || 0;
+        const origSaved = Number(metrics?.adopted_orig_tokens_total) || 0;
+        const savedTok = Number(metrics?.adopted_saved_tokens_total) || 0;
+        const savedPct = origSaved > 0 ? ((savedTok / origSaved) * 100).toFixed(1) : '0.0';
+        const c1Sub = [{ text: `请求 ${reqTotal} · 采纳 ${adoptedTotal}` }];
+        let c1Val = `${fmtNum(savedTok)} tok`;
+        let c1Tone = savedTok > 0 ? 'is-ok' : '';
+        if (savedTok > 0) {
+            c1Val = `-${savedPct}%`;
+            c1Sub.push({ text: `实省 Token: ${savedTok} (-${savedPct}%)`, tone: 'is-ok' });
+        } else if ((metrics?.dry_run_total || 0) > 0) {
+            const dOrig = Number(metrics.dry_run_orig_tokens_total) || 0;
+            const dSaved = Number(metrics.dry_run_potential_saved_tokens_total) || 0;
+            const dPct = dOrig > 0 ? ((dSaved / dOrig) * 100).toFixed(1) : '0.0';
+            c1Val = `Dry -${dPct}%`;
+            c1Tone = 'is-warn';
         }
-        if (roi && ((roi.compiler_calls || 0) > 0 || (roi.adopted_saved_tokens || 0) > 0 || (roi.upstream_cached_tokens || 0) > 0 || roi.pricing_configured)) {
-            addChip(`编译消耗 ${roi.compiler_total_tokens || 0} tok (${roi.compiler_calls || 0} 次)`);
-            const netSaved = roi.net_saved_tokens || 0;
-            addChip(
-                `净省 ${netSaved >= 0 ? '+' : ''}${netSaved} tok${roi.break_even_reached ? ' · 已回本' : ''}`,
-                netSaved >= 0 ? 'tag tag-roi' : 'tag tag-dryrun'
-            );
-            if ((roi.upstream_cached_tokens || 0) > 0) addChip(`上游缓存命中 ${roi.upstream_cached_tokens} tok`, 'tag tag-roi');
+        if ((metrics?.dry_run_total || 0) > 0) {
+            const dOrig = Number(metrics.dry_run_orig_tokens_total) || 0;
+            const dSaved = Number(metrics.dry_run_potential_saved_tokens_total) || 0;
+            const dPct = dOrig > 0 ? ((dSaved / dOrig) * 100).toFixed(1) : '0.0';
+            c1Sub.push({
+                text: `Dry-Run 预计可省: ${dSaved} (-${dPct}%) · 命中 ${metrics.dry_run_would_adopt_total || 0}/${metrics.dry_run_total}`,
+                tone: 'is-warn'
+            });
+        }
+        grid.appendChild(makeKpiCard('压缩节省', c1Val, c1Tone, c1Sub, true));
+
+        // Card 2: Net ROI & Upstream Cache
+        const hasROI = Boolean(roi && ((roi.compiler_calls || 0) > 0 || (roi.adopted_saved_tokens || 0) > 0 || (roi.upstream_cached_tokens || 0) > 0 || roi.pricing_configured));
+        let c2Val = '—';
+        let c2Tone = '';
+        const c2Sub = [];
+        if (hasROI) {
+            const netSaved = Number(roi.net_saved_tokens) || 0;
             if (roi.pricing_configured) {
                 const netUSD = Number(roi.net_saved_usd || 0);
                 const sign = netUSD >= 0 ? '+' : '-';
@@ -952,17 +1244,105 @@
                 } else if (compCost === 0 && netUSD > 0) {
                     multText = ' (free)';
                 }
-                const chip = document.createElement('span');
-                chip.className = netUSD >= 0 ? 'tag tag-roi' : 'tag tag-dryrun';
-                chip.textContent = `估算净省 ${sign}$${absUSD}${multText}`;
-                if (roi.pricing_disclaimer) chip.title = roi.pricing_disclaimer;
-                bar.appendChild(chip);
+                c2Val = `${sign}$${absUSD}`;
+                c2Tone = netUSD >= 0 ? 'is-ok' : 'is-warn';
+                c2Sub.push({
+                    text: `估算净省 ${sign}$${absUSD}${multText}`,
+                    tone: netUSD >= 0 ? 'is-ok' : 'is-warn',
+                    title: roi.pricing_disclaimer || ''
+                });
                 const cacheUSD = Number(roi.upstream_cache_saved_usd || 0);
                 if (cacheUSD > 0) {
-                    addChip(`上游缓存折扣 $${cacheUSD.toFixed(4)}`, 'tag tag-roi');
+                    c2Sub.push({ text: `上游缓存折扣 $${cacheUSD.toFixed(4)}`, tone: 'is-ok' });
                 }
+            } else {
+                c2Val = `${netSaved >= 0 ? '+' : ''}${fmtNum(netSaved)}`;
+                c2Tone = netSaved >= 0 ? 'is-ok' : 'is-warn';
             }
+            c2Sub.push({
+                text: `净省 ${netSaved >= 0 ? '+' : ''}${netSaved} tok${roi.break_even_reached ? ' · 已回本' : ''}`,
+                tone: netSaved >= 0 ? 'is-ok' : 'is-warn'
+            });
+            c2Sub.push({ text: `编译消耗 ${roi.compiler_total_tokens || 0} tok (${roi.compiler_calls || 0} 次)` });
+            if ((roi.upstream_cached_tokens || 0) > 0) {
+                c2Sub.push({ text: `上游缓存命中 ${roi.upstream_cached_tokens} tok`, tone: 'is-ok' });
+            }
+        } else {
+            c2Sub.push({ text: '等待产生编译与上游计费统计' });
         }
+        grid.appendChild(makeKpiCard('净收益 / ROI', c2Val, c2Tone, c2Sub));
+
+        // Card 3: Latency & Cache Hit Rate
+        const samples = Number(metrics?.compile_samples_total) || 0;
+        const p50 = Number(metrics?.compile_ms_p50) || 0;
+        const p95 = Number(metrics?.compile_ms_p95) || 0;
+        const cacheHits = Number(metrics?.cache_hit_total) || 0;
+        const totalCache = cacheHits + (Number(metrics?.cache_miss_total) || 0);
+        let c3Val = '待机';
+        let c3Tone = '';
+        const c3Sub = [];
+        if (samples > 0) {
+            const slaPct = Math.round(((metrics.compile_under_2s_total || 0) / samples) * 100);
+            c3Val = `P95 ${p95}ms`;
+            c3Tone = p95 <= 2000 ? 'is-ok' : 'is-warn';
+            c3Sub.push({
+                text: `编译延迟 P50 ${p50}ms / P95 ${p95}ms (≤2s ${slaPct}%)`,
+                tone: p95 <= 2000 ? 'is-ok' : 'is-warn'
+            });
+        }
+        if (totalCache > 0) {
+            const hitPct = Math.round((cacheHits / totalCache) * 100);
+            if (samples === 0) {
+                c3Val = `命中 ${hitPct}%`;
+                c3Tone = hitPct >= 50 ? 'is-ok' : '';
+            }
+            c3Sub.push({ text: `缓存命中 ${cacheHits}/${totalCache} (${hitPct}%)` });
+        }
+        if (metrics?.fast_path_hit_total) {
+            c3Sub.push({ text: `快路径命中 ${metrics.fast_path_hit_total}` });
+        }
+        if (!c3Sub.length) {
+            c3Sub.push({ text: '尚无编译样本与缓存统计' });
+        }
+        grid.appendChild(makeKpiCard('延迟与缓存', c3Val, c3Tone, c3Sub));
+
+        // Card 4: Adaptive Concurrency / Traffic Health
+        let c4Val = '—';
+        let c4Tone = '';
+        const c4Sub = [];
+        if (ac) {
+            const limit = Number(ac.limit) || 0;
+            const maxLimit = Number(ac.max_limit) || limit;
+            const inFlight = Number(ac.in_flight) || 0;
+            const pacing = Number(ac.pacing_ms) || 0;
+            c4Val = `${inFlight} / ${limit}`;
+            c4Tone = pacing > 0 || limit <= 1 ? 'is-warn' : 'is-ok';
+            c4Sub.push({ text: `自适应并发 ${inFlight}/${limit} (上限 ${maxLimit})`, tone: c4Tone });
+            if ((ac.queue_depth || 0) > 0) {
+                c4Sub.push({ text: `预热队列 ${ac.queue_depth} (高${ac.queue_high || 0}/中${ac.queue_medium || 0}/低${ac.queue_low || 0})` });
+            }
+            if ((ac.backpressure_total || 0) > 0) {
+                const rl = ac.rate_limit_total ? ` · 429:${ac.rate_limit_total}` : '';
+                c4Sub.push({ text: `背压调窗 ${ac.backpressure_total}${rl}`, tone: 'is-warn' });
+            }
+            if ((ac.failover_total || 0) > 0) {
+                c4Sub.push({ text: `备用分流 ${ac.failover_total}`, tone: 'is-ok' });
+            }
+            if (c4Sub.length === 1) {
+                c4Sub.push({ text: '调度健康 · 无排队积压' });
+            }
+        } else {
+            const errs = Number(metrics?.upstream_error_total) || 0;
+            c4Val = errs > 0 ? `异常 ${errs}` : '正常';
+            c4Tone = errs > 0 ? 'is-danger' : 'is-ok';
+            c4Sub.push({ text: `直通 ${metrics?.passthrough_total || 0}` });
+            if (metrics?.upstream_error_total) c4Sub.push({ text: `上游异常 ${metrics.upstream_error_total}`, tone: 'is-danger' });
+        }
+        grid.appendChild(makeKpiCard('并发与健康', c4Val, c4Tone, c4Sub));
+
+        bar.appendChild(grid);
+
+        // Optional Role Breakdown Strip
         if (bd && bd.by_role) {
             const roleParts = [];
             for (const roleName of ['system', 'tools', 'tool_result', 'user']) {
@@ -972,25 +1352,75 @@
                 }
             }
             if (roleParts.length) {
-                addChip(`角色节省: ${roleParts.join(' · ')}`, 'tag tag-roi');
+                const roleRow = document.createElement('div');
+                roleRow.className = 'proxy-role-strip';
+                roleRow.textContent = `角色节省: ${roleParts.join(' · ')}`;
+                bar.appendChild(roleRow);
             }
         }
+
+        // Secondary Counters & Policy Echo tucked cleanly inside a collapsed drawer
+        const secondaryItems = [];
+        const pushSec = (text, tone = '') => secondaryItems.push({ text, tone });
+        if (metrics) {
+            if ((metrics.local_fast_total || 0) > 0) pushSec(`本地无损 ${metrics.local_fast_total}`);
+            if ((metrics.tool_result_compacted_total || 0) > 0) pushSec(`工具输出瘦身 ${metrics.tool_result_compacted_total}`, 'is-ok');
+            if ((metrics.tool_result_distilled_total || 0) > 0) pushSec(`历史工具蒸馏 ${metrics.tool_result_distilled_total}`, 'is-ok');
+            if ((metrics.literal_repair_attempt_total || 0) > 0) pushSec(`字面量修复 ${metrics.literal_repair_success_total || 0}/${metrics.literal_repair_attempt_total}`, (metrics.literal_repair_success_total || 0) > 0 ? 'is-ok' : '');
+            if ((metrics.cache_prefix_protected_total || 0) > 0) pushSec(`前缀保护 ${metrics.cache_prefix_protected_total}`);
+            if (ac) pushSec(`直通 ${metrics.passthrough_total || 0}`);
+            if (metrics.validation_rejected_total) pushSec(`校验拦截 ${metrics.validation_rejected_total}`);
+            if (metrics.bypass_total) pushSec(`旁路 ${metrics.bypass_total}`);
+            if (metrics.oversize_total) pushSec(`大包透传 ${metrics.oversize_total}`);
+            if (metrics.budget_timeout_total) pushSec(`预算回退 ${metrics.budget_timeout_total}`, 'is-warn');
+            if (ac && metrics.upstream_error_total) pushSec(`上游异常 ${metrics.upstream_error_total}`, 'is-danger');
+        }
+        if (ac) {
+            if ((ac.shed_total || 0) > 0) pushSec(`低优卸载 ${ac.shed_total}`);
+            if ((ac.chunk_singleflight_saved || 0) > 0) pushSec(`分块去重 ${ac.chunk_singleflight_saved}`);
+        }
         if (speed) {
-            if (speed.dry_run) addChip('Dry-Run 开', 'tag tag-dryrun');
-            addChip(`编译预算 ${speed.compile_budget || 'off'}`);
-            addChip(`异步预热 ${speed.async_warmup ? '开(user≥' + (speed.warmup_user_min_hits ?? 1) + ')' : '关'}`);
-            if (speed.local_fast_path) addChip('本地快路径(<1ms)');
+            if (speed.dry_run) pushSec('Dry-Run 开', 'is-warn');
+            pushSec(`编译预算 ${speed.compile_budget || 'off'}`);
+            pushSec(`异步预热 ${speed.async_warmup ? '开(user≥' + (speed.warmup_user_min_hits ?? 1) + ')' : '关'}`);
+            if (speed.local_fast_path) pushSec('本地快路径(<1ms)');
+            if (speed.auto_repair_literals) pushSec('字面量自动修复');
+            if (speed.compress_tool_descriptions) pushSec('工具描述深压');
+            if (speed.tool_result_distill && speed.tool_result_distill !== 'off') {
+                pushSec(`工具蒸馏(${speed.tool_result_distill})`, 'is-ok');
+            }
             if (speed.compress_tool_results) {
-                addChip('工具输出瘦身(<1ms)');
+                pushSec('工具输出瘦身(<1ms)');
                 if (typeof speed.tool_result_keep_recent === 'number') {
-                    addChip(`保留最近 ${speed.tool_result_keep_recent} 轮`);
+                    pushSec(`保留最近 ${speed.tool_result_keep_recent} 轮`);
                 }
             }
             if (Array.isArray(speed.default_domains) && speed.default_domains.length > 0) {
-                addChip(`默认领域 ${speed.default_domains.join(',')}`);
+                pushSec(`默认领域 ${speed.default_domains.join(',')}`);
             }
-            if (speed.skip_cache_control) addChip('保护 cache_control');
+            if (speed.skip_cache_control) pushSec('保护 cache_control');
         }
+
+        if (secondaryItems.length > 0) {
+            const details = document.createElement('details');
+            details.className = 'proxy-more-metrics';
+            if (proxyMoreMetricsOpen) details.open = true;
+            details.ontoggle = () => { proxyMoreMetricsOpen = Boolean(details.open); };
+            const summary = document.createElement('summary');
+            summary.textContent = `更多运行指标与生效策略（${secondaryItems.length} 项）`;
+            details.appendChild(summary);
+            const list = document.createElement('div');
+            list.className = 'proxy-more-metrics-grid';
+            secondaryItems.forEach(item => {
+                const chip = document.createElement('span');
+                chip.className = 'proxy-meta-item' + (item.tone ? ` ${item.tone}` : '');
+                chip.textContent = item.text;
+                list.appendChild(chip);
+            });
+            details.appendChild(list);
+            bar.appendChild(details);
+        }
+
         bar.classList.remove('hidden');
     }
 
@@ -1013,30 +1443,49 @@
         return str;
     }
 
-    function buildProxySessionExport(format) {
-        const safeLogs = (latestProxyLogs || []).map(item => ({
+    function buildProxySessionExport(format, logsOverride) {
+        const sourceLogs = Array.isArray(logsOverride) ? logsOverride : (latestProxyLogs || []);
+        const safeLogs = sourceLogs.map(item => ({
             id: item.id || '',
             timestamp: item.timestamp || '',
             protocol: item.protocol || '',
             dialect: item.dialect || '',
+            domains: Array.isArray(item.domains) ? item.domains.slice() : [],
             role: redactDiagnosticText(item.role || ''),
             decision: item.decision || '',
+            upstream_status: Number.isFinite(item.upstream_status) && item.upstream_status > 0 ? item.upstream_status : null,
             elapsed_ms: Number.isFinite(item.elapsed_ms) ? item.elapsed_ms : null,
             strategy: item.strategy || '',
             cache_hit: Boolean(item.cache_hit),
             redacted: Boolean(item.redacted),
             ratio: item.ratio || '',
             validation_method: item.validation_method || '',
+            measurement_kind: item.measurement_kind || '',
+            measurement_encoding: item.measurement_encoding || '',
+            real_prompt_tokens: Number.isFinite(item.real_prompt_tokens) && item.real_prompt_tokens > 0 ? item.real_prompt_tokens : null,
+            upstream_cached_tokens: Number.isFinite(item.upstream_cached_tokens) && item.upstream_cached_tokens > 0 ? item.upstream_cached_tokens : null,
+            upstream_cache_creation_tokens: Number.isFinite(item.upstream_cache_creation_tokens) && item.upstream_cache_creation_tokens > 0 ? item.upstream_cache_creation_tokens : null,
+            est_orig_tokens: Number.isFinite(item.est_orig_tokens) && item.est_orig_tokens > 0 ? item.est_orig_tokens : null,
+            real_billing_ratio: item.real_billing_ratio || '',
+            original_chars: Number.isFinite(item.original_chars) && item.original_chars > 0 ? item.original_chars : String(item.original || '').length,
+            compiled_chars: Number.isFinite(item.compiled_chars) && item.compiled_chars > 0 ? item.compiled_chars : String(item.compiled || '').length,
+            body_evicted: Boolean(item.body_evicted),
             reason: redactDiagnosticText(item.reason || ''),
             original: redactDiagnosticText(item.original || ''),
             compiled: redactDiagnosticText(item.compiled || '')
         }));
         const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
         if (format === 'csv') {
-            const cols = ['id', 'timestamp', 'protocol', 'role', 'decision', 'elapsed_ms', 'strategy', 'cache_hit', 'redacted', 'ratio', 'validation_method', 'reason', 'original', 'compiled'];
+            const cols = [
+                'id', 'timestamp', 'protocol', 'role', 'decision', 'elapsed_ms', 'strategy', 'cache_hit', 'redacted',
+                'ratio', 'validation_method', 'reason', 'original', 'compiled',
+                'dialect', 'domains', 'upstream_status', 'real_prompt_tokens', 'upstream_cached_tokens',
+                'upstream_cache_creation_tokens', 'est_orig_tokens', 'real_billing_ratio',
+                'measurement_kind', 'measurement_encoding', 'original_chars', 'compiled_chars', 'body_evicted'
+            ];
             const rows = [cols.join(',')];
             for (const item of safeLogs) {
-                rows.push(cols.map(c => escapeCSVCell(item[c])).join(','));
+                rows.push(cols.map(c => escapeCSVCell(c === 'domains' ? (item.domains || []).join('|') : item[c])).join(','));
             }
             return {
                 filename: `babel-proxy-session-${stamp}.csv`,
@@ -1055,15 +1504,21 @@
                 metrics: latestProxyMetrics || {},
                 roi: latestProxyROI || {},
                 breakdown: latestProxyBreakdown || {},
+                storage: latestProxyStorage || {},
                 logs: safeLogs
             }, null, 2)
         };
     }
 
-    function exportProxySession(format) {
+    async function exportProxySession(format) {
         const hint = document.getElementById('policySaveHint');
-        const payload = buildProxySessionExport(format === 'csv' ? 'csv' : 'json');
         try {
+            let exportLogs = latestProxyLogs;
+            if (latestProxyPagination) {
+                const fullPayload = await fetchJSON('/api/logs');
+                if (Array.isArray(fullPayload?.logs)) exportLogs = fullPayload.logs;
+            }
+            const payload = buildProxySessionExport(format === 'csv' ? 'csv' : 'json', exportLogs);
             const blob = new Blob([payload.content], { type: payload.mimeType });
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
@@ -1085,16 +1540,92 @@
         }
     }
 
+    function emptyProxyLogsLeadText() {
+        const reqs = Number(latestProxyMetrics?.requests_total) || 0;
+        if (reqs > 0) {
+            return `已收到 ${reqs} 条代理请求（如 /v1/models 透传，尚未产生对话提示词记录）。发送对话提示词后这里会显示每条的原文与处理后对照。`;
+        }
+        return '还没有收到代理请求。按下面 3 步接入任意客户端，第一条请求到达后这里会显示每条的压缩记录。';
+    }
+
+    function renderProxyPaginationBar(totalLogs, filteredTotal, currentPage, totalPages) {
+        const bar = document.getElementById('proxyPaginationBar');
+        if (!bar) return;
+        if (!totalLogs) {
+            bar.innerHTML = '';
+            bar.classList.add('hidden');
+            return;
+        }
+        bar.classList.remove('hidden');
+        bar.innerHTML = '';
+
+        const meta = document.createElement('div');
+        meta.className = 'log-pagination-meta';
+        const parts = [`第 ${currentPage} / ${totalPages} 页 · 共 ${filteredTotal} 条`];
+        if (latestProxyStorage) {
+            const st = latestProxyStorage;
+            let memText = `内存池 ${st.entries || 0}/${st.max_entries || 500} 条 · 唯一文本 ${formatCompactBytes(st.unique_bytes)} / ${formatCompactBytes(st.max_bytes)}`;
+            if ((st.dedup_saved_bytes || 0) > 0) {
+                memText += `（去重省 ${formatCompactBytes(st.dedup_saved_bytes)}）`;
+            }
+            if ((st.evicted_bodies || 0) > 0) {
+                memText += ` · 已回收旧全文 ${st.evicted_bodies} 条`;
+            }
+            parts.push(memText);
+        }
+        meta.textContent = parts.join(' ｜ ');
+        bar.appendChild(meta);
+
+        const controls = document.createElement('div');
+        controls.className = 'log-pagination-controls';
+
+        const sizeSelect = document.createElement('select');
+        sizeSelect.className = 'input input-sm log-page-size-select';
+        sizeSelect.setAttribute('aria-label', '每页条数');
+        for (const sz of [10, 20, 50]) {
+            const opt = document.createElement('option');
+            opt.value = String(sz);
+            opt.textContent = `每页 ${sz} 条`;
+            opt.selected = sz === proxyLogPageSize;
+            sizeSelect.appendChild(opt);
+        }
+        sizeSelect.value = String(proxyLogPageSize);
+        sizeSelect.onchange = () => setProxyLogPageSize(sizeSelect.value);
+        controls.appendChild(sizeSelect);
+
+        const addPageBtn = (label, targetPage, disabled) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'btn btn-xs btn-ghost';
+            btn.textContent = label;
+            btn.disabled = disabled;
+            btn.onclick = () => setProxyLogPage(targetPage);
+            controls.appendChild(btn);
+        };
+        addPageBtn('首页', 1, currentPage <= 1);
+        addPageBtn('上一页', currentPage - 1, currentPage <= 1);
+        addPageBtn('下一页', currentPage + 1, currentPage >= totalPages);
+        addPageBtn('末页', totalPages, currentPage >= totalPages);
+
+        bar.appendChild(controls);
+    }
+
     function renderFilteredProxyLogs() {
         const container = document.getElementById('logsContainer');
         if (!container) return;
 
-        const total = latestProxyLogs.length;
+        const serverMode = Boolean(latestProxyPagination);
+        const total = serverMode ? (Number(latestProxyPagination.total_logs) || 0) : latestProxyLogs.length;
         const countEl = document.getElementById('proxyFilterCount');
+        const toggleAllBtn = document.getElementById('toggleAllLogsBtn');
 
         if (!total) {
+            lastRenderedProxyLogsKey = '';
             if (countEl) countEl.textContent = '';
+            if (toggleAllBtn) toggleAllBtn.classList.add('hidden');
+            renderProxyPaginationBar(0, 0, 1, 1);
             if (container.dataset.view === 'guide' && proxyGuideInstances.has('empty')) {
+                if (emptyGuideLeadEl) emptyGuideLeadEl.textContent = emptyProxyLogsLeadText();
                 updateProxyGuideStatus();
                 return;
             }
@@ -1103,7 +1634,8 @@
             emptyCard.className = 'glass-card empty-state';
             const lead = document.createElement('div');
             lead.style.marginBottom = '16px';
-            lead.textContent = '还没有收到代理请求。按下面 3 步接入任意客户端，第一条请求到达后这里会显示每条的压缩记录。';
+            lead.textContent = emptyProxyLogsLeadText();
+            emptyGuideLeadEl = lead;
             emptyCard.appendChild(lead);
             const guideBox = document.createElement('div');
             renderProxyGuide(guideBox, 'empty');
@@ -1113,33 +1645,68 @@
             return;
         }
 
-        container.innerHTML = '';
-        container.dataset.view = 'logs';
-        proxyGuideInstances.delete('empty');
-
         const query = (document.getElementById('proxyLogSearchInput')?.value || '').trim().toLowerCase();
-        const filtered = latestProxyLogs.filter(item => {
-            if (proxyLogFilter === 'adopted' && item.decision !== 'adopted') return false;
-            if (proxyLogFilter === 'local_fast' && item.decision !== 'local_fast') return false;
-            if (proxyLogFilter === 'dry_run' && item.decision !== 'dry_run_would_adopt') return false;
-            if (proxyLogFilter === 'kept_original' && item.decision !== 'kept_original') return false;
-            if (proxyLogFilter === 'system_tools') {
-                const role = item.role || '';
-                if (role !== 'system' && role !== 'developer' && !role.startsWith('tool:')) return false;
-            }
-            if (query) {
-                const hay = [item.role, item.decision, item.reason, item.original, item.compiled, item.protocol]
-                    .filter(Boolean).join('\n').toLowerCase();
-                if (!hay.includes(query)) return false;
-            }
-            return true;
-        });
-
-        if (countEl) {
-            countEl.textContent = filtered.length === total ? `共 ${total} 条` : `显示 ${filtered.length} / ${total} 条`;
+        let filteredTotal = 0;
+        let totalPages = 1;
+        let currentPage = 1;
+        let visible = [];
+        if (serverMode) {
+            filteredTotal = Number(latestProxyPagination.filtered_total) || 0;
+            totalPages = Math.max(1, Number(latestProxyPagination.total_pages) || 1);
+            currentPage = Math.min(Math.max(1, Number(latestProxyPagination.page) || 1), totalPages);
+            proxyLogPage = currentPage;
+            visible = latestProxyLogs;
+        } else {
+            const filtered = filterClientProxyLogs(latestProxyLogs, proxyLogFilter, query);
+            filteredTotal = filtered.length;
+            totalPages = Math.max(1, Math.ceil(filteredTotal / proxyLogPageSize));
+            currentPage = Math.min(Math.max(1, proxyLogPage), totalPages);
+            proxyLogPage = currentPage;
+            const start = (currentPage - 1) * proxyLogPageSize;
+            visible = filtered.slice(start, start + proxyLogPageSize);
         }
 
-        if (!filtered.length) {
+        if (countEl) {
+            countEl.textContent = filteredTotal === total ? `共 ${total} 条` : `显示 ${filteredTotal} / ${total} 条`;
+        }
+        if (toggleAllBtn) {
+            if (visible.length > 0) {
+                toggleAllBtn.classList.remove('hidden');
+                const allExpanded = visible.every(item => expandedProxyLogIds.has(item.id));
+                toggleAllBtn.textContent = allExpanded ? '收起本页' : '展开本页';
+            } else {
+                toggleAllBtn.classList.add('hidden');
+            }
+        }
+        renderProxyPaginationBar(total, filteredTotal, currentPage, totalPages);
+
+        const renderKey = [
+            proxyLogFilter,
+            query,
+            currentPage,
+            proxyLogPageSize,
+            total,
+            filteredTotal,
+            visible.map(item => {
+                const expanded = expandedProxyLogIds.has(item.id) ? '1' : '0';
+                const loading = proxyLogDetailLoading.has(item.id) ? '1' : '0';
+                const cached = proxyLogDetailCache.has(item.id) ? '1' : '0';
+                const counts = proxyLogCharCounts(item);
+                return `${item.id || ''}:${item.decision || ''}:${item.real_prompt_tokens || 0}:${item.upstream_cached_tokens || 0}:${(item.reason || '').length}:${counts.origChars}:${counts.compChars}:${expanded}:${loading}:${cached}`;
+            }).join('|')
+        ].join('##');
+
+        if (container.dataset.view === 'logs' && renderKey === lastRenderedProxyLogsKey) {
+            return;
+        }
+
+        container.innerHTML = '';
+        container.dataset.view = 'logs';
+        emptyGuideLeadEl = null;
+        proxyGuideInstances.delete('empty');
+        lastRenderedProxyLogsKey = renderKey;
+
+        if (!visible.length) {
             const emptyCard = document.createElement('div');
             emptyCard.className = 'glass-card empty-state';
             emptyCard.textContent = '没有符合当前筛选或搜索条件的代理记录。';
@@ -1147,129 +1714,259 @@
             return;
         }
 
-        filtered.forEach(item => {
-            const card = document.createElement('div');
-            card.className = 'glass-card log-card';
-
-            const isTool = (item.role || '').startsWith('tool:');
-            const roleClass = isTool ? 'tag tag-tool' : 'tag tag-role';
-            const header = document.createElement('div');
-            header.className = 'log-card-header';
-            const tags = document.createElement('div');
-            tags.className = 'log-tags';
-            function addTag(text, className) {
-                const tag = document.createElement('span');
-                tag.className = className;
-                tag.textContent = text;
-                tags.appendChild(tag);
-                return tag;
+        function attachBoundedLogText(headEl, bodyEl, text, colKey) {
+            const full = String(text || '');
+            if (full.length <= PROXY_LOG_PREVIEW_CHARS) {
+                bodyEl.textContent = full;
+                return;
             }
-            addTag(`[${item.timestamp || ''}]`, '');
-            const protoLabel = item.protocol === 'anthropic' ? 'ANTHROPIC' : item.protocol === 'gemini' ? 'GEMINI' : 'OPENAI';
-            const protoClass = item.protocol === 'anthropic' ? 'tag tag-anthropic' : item.protocol === 'gemini' ? 'tag tag-dialect' : 'tag tag-openai';
-            addTag(protoLabel, protoClass);
-            if (item.dialect) addTag(item.dialect, 'tag tag-dialect');
-            if (Array.isArray(item.domains) && item.domains.length) addTag(`领域：${item.domains.join(' · ')}`, 'tag tag-dialect');
-            addTag(item.role || '', roleClass);
+            const toggleBtn = document.createElement('button');
+            toggleBtn.type = 'button';
+            toggleBtn.className = 'link-btn';
+            toggleBtn.style.marginLeft = '8px';
+            const applyState = () => {
+                const expanded = expandedProxyLogCols.has(colKey);
+                bodyEl.textContent = expanded
+                    ? full
+                    : `${full.slice(0, PROXY_LOG_PREVIEW_CHARS)}\n...（已折叠预览，共 ${full.length} 字符）`;
+                toggleBtn.textContent = expanded ? '收起全文' : `展开全文 (${full.length} 字)`;
+            };
+            toggleBtn.onclick = () => {
+                if (expandedProxyLogCols.has(colKey)) expandedProxyLogCols.delete(colKey);
+                else expandedProxyLogCols.add(colKey);
+                applyState();
+            };
+            applyState();
+            headEl.appendChild(toggleBtn);
+        }
+
+        visible.forEach(item => {
+            const isExpanded = expandedProxyLogIds.has(item.id);
+            const card = document.createElement('div');
+            card.className = isExpanded ? 'glass-card log-card is-expanded' : 'glass-card log-card';
+
             const adopted = item.decision === 'adopted';
             const localFast = item.decision === 'local_fast';
             const dryRunWouldAdopt = item.decision === 'dry_run_would_adopt';
             const keptOriginal = item.decision === 'kept_original';
             const upstreamError = item.decision === 'upstream_error';
-            addTag(
-                adopted ? '已采用候选' : localFast ? '本地无损压缩' : dryRunWouldAdopt ? 'Dry-Run 可省（原样转发）' : upstreamError ? '上游错误（未计入）' : keptOriginal ? '已保留原文' : '决策未提供',
-                (adopted || localFast) ? 'tag tag-dialect' : dryRunWouldAdopt ? 'tag tag-dryrun' : upstreamError ? 'tag tag-redact' : 'tag tag-role'
-            );
-            const measurement = formatProxyMeasurement(item);
-            if (measurement) addTag(measurement, 'tag tag-estimated');
-            const validationLabel = { blind_read: '盲读对照', llm_compare: '模型对照', local_checks: '本地检查', local_fast: '本地快路径', cached: '缓存校验', none: '未执行校验' }[item.validation_method];
-            if (validationLabel) addTag(`校验方式：${validationLabel}`, 'tag tag-role');
-            const usage = formatProxyUsage(item);
-            if (usage) {
-                addTag(usage, 'tag tag-billing').title = '整次请求的实际用量与所检查文本的估算范围不同，不能据此计算实际节省；同一请求的 usage 可能显示在多条记录中，请勿相加。';
+            const budgetTimeout = item.decision === 'budget_timeout';
+            const canceled = item.decision === 'canceled';
+            const bypass = item.decision === 'bypass';
+            const oversize = item.decision === 'oversize';
+
+            const decisionText = adopted ? '已采用候选'
+                : localFast ? '本地无损压缩'
+                : dryRunWouldAdopt ? 'Dry-Run 可省（原样转发）'
+                : upstreamError ? '上游错误（未计入）'
+                : budgetTimeout ? '预算回退原文'
+                : canceled ? '请求已取消'
+                : bypass ? '旁路直通'
+                : oversize ? '大包直通'
+                : keptOriginal ? '已保留原文'
+                : '决策未提供';
+            const decisionClass = (adopted || localFast) ? 'log-badge is-ok'
+                : (dryRunWouldAdopt || budgetTimeout) ? 'log-badge is-warn'
+                : (upstreamError || canceled) ? 'log-badge is-danger'
+                : 'log-badge is-muted';
+
+            // Row 1: Primary scan line (time, decision badge, role, protocol, HTTP, cache | ratio, latency, actions)
+            const header = document.createElement('div');
+            header.className = 'log-row-main';
+
+            const primary = document.createElement('div');
+            primary.className = 'log-row-primary';
+
+            const tsEl = document.createElement('span');
+            tsEl.className = 'log-time';
+            tsEl.textContent = item.timestamp || '';
+            primary.appendChild(tsEl);
+
+            const decEl = document.createElement('span');
+            decEl.className = decisionClass;
+            decEl.textContent = decisionText;
+            primary.appendChild(decEl);
+
+            if (item.role) {
+                const roleEl = document.createElement('span');
+                roleEl.className = (item.role || '').startsWith('tool:') ? 'log-role is-tool' : 'log-role';
+                roleEl.textContent = item.role;
+                primary.appendChild(roleEl);
             }
-            if (item.cache_hit) addTag('CACHE HIT', 'cache-pill');
+
+            const protoLabel = item.protocol === 'anthropic' ? 'ANTHROPIC' : item.protocol === 'gemini' ? 'GEMINI' : 'OPENAI';
+            const protoEl = document.createElement('span');
+            protoEl.className = 'log-proto';
+            protoEl.textContent = protoLabel;
+            primary.appendChild(protoEl);
+
+            if (Number.isFinite(item.upstream_status) && item.upstream_status > 0) {
+                const httpEl = document.createElement('span');
+                httpEl.className = item.upstream_status >= 400 ? 'log-http is-danger' : 'log-http';
+                httpEl.textContent = `HTTP ${item.upstream_status}`;
+                primary.appendChild(httpEl);
+            }
+            if (item.cache_hit) {
+                const cacheEl = document.createElement('span');
+                cacheEl.className = 'log-cache-hit';
+                cacheEl.textContent = 'CACHE HIT';
+                primary.appendChild(cacheEl);
+            }
+            if (item.redacted) {
+                const redEl = document.createElement('span');
+                redEl.className = 'log-redacted';
+                redEl.textContent = '已脱敏';
+                primary.appendChild(redEl);
+            }
+            header.appendChild(primary);
+
+            const actions = document.createElement('div');
+            actions.className = 'log-row-right';
+
+            const measurement = formatProxyMeasurement(item);
+            if (measurement) {
+                const measEl = document.createElement('span');
+                measEl.className = 'log-metric-chip is-info';
+                measEl.textContent = measurement;
+                actions.appendChild(measEl);
+            }
+
             const effectiveElapsed = Number.isFinite(item.elapsed_ms) && item.elapsed_ms >= 0
                 ? item.elapsed_ms
                 : (['local_fast', 'cached'].includes(item.strategy) || item.decision === 'local_fast') ? 0 : null;
             if (effectiveElapsed !== null) {
-                addTag(`耗时 ${effectiveElapsed}ms`, effectiveElapsed <= 2000 ? 'tag tag-roi' : 'tag tag-dryrun');
+                const elEl = document.createElement('span');
+                elEl.className = effectiveElapsed <= 2000 ? 'log-elapsed is-ok' : 'log-elapsed is-warn';
+                elEl.textContent = `耗时 ${effectiveElapsed}ms`;
+                actions.appendChild(elEl);
             }
-            if (item.redacted) addTag('已脱敏', 'tag tag-redact');
-            header.appendChild(tags);
 
-            const actions = document.createElement('div');
-            actions.className = 'log-header-actions';
+            const expandBtn = document.createElement('button');
+            expandBtn.type = 'button';
+            expandBtn.className = 'btn btn-xs btn-ghost';
+            expandBtn.textContent = isExpanded ? '收起对比' : '展开对比';
+            expandBtn.setAttribute('aria-expanded', String(isExpanded));
+            expandBtn.onclick = () => toggleProxyLogExpand(item);
+            actions.appendChild(expandBtn);
+
             const diagBtn = document.createElement('button');
             diagBtn.type = 'button';
-            diagBtn.className = 'btn';
+            diagBtn.className = 'btn btn-xs btn-ghost';
             diagBtn.textContent = '复制脱敏诊断';
             diagBtn.onclick = () => copyProxyDiagnostic(item, diagBtn);
             actions.appendChild(diagBtn);
 
-            const id = document.createElement('span');
-            id.style.color = 'var(--text-muted)';
-            id.textContent = `#${item.id || ''}`;
-            actions.appendChild(id);
             header.appendChild(actions);
+
+            // Row 2: Calm secondary line (reason + concise operational metadata)
+            const rightHeader = proxyLogRightHeader(item);
+            const { origChars, compChars } = proxyLogCharCounts(item);
+            const summaryRow = document.createElement('div');
+            summaryRow.className = 'log-row-sub';
+            summaryRow.onclick = () => toggleProxyLogExpand(item);
 
             const reason = document.createElement('div');
             reason.className = 'log-reason';
             reason.textContent = item.reason || '后端未提供本次处理原因。';
+            summaryRow.appendChild(reason);
 
-            const grid = document.createElement('div');
-            grid.className = 'log-diff';
+            const metaParts = [rightHeader];
+            if (origChars || compChars) metaParts.push(`${origChars}→${compChars} 字`);
+            const validationLabel = { blind_read: '盲读对照', llm_compare: '模型对照', local_checks: '本地检查', local_fast: '本地快路径', local_distill: '结构化蒸馏', cached: '缓存校验', none: '未执行校验' }[item.validation_method];
+            if (validationLabel) metaParts.push(`校验方式：${validationLabel}`);
+            if (item.dialect) metaParts.push(item.dialect);
+            if (Array.isArray(item.domains) && item.domains.length) metaParts.push(`领域：${item.domains.join(' · ')}`);
+            const usage = formatProxyUsage(item);
+            if (usage) metaParts.push(usage);
+            if (item.body_evicted) metaParts.push('旧全文已回收');
+            if (item.id) metaParts.push(`#${item.id}`);
 
-            const left = document.createElement('div');
-            left.className = 'log-col';
-            const leftHead = document.createElement('div');
-            leftHead.className = 'log-col-head';
-            leftHead.textContent = '原文';
-            const leftBody = document.createElement('pre');
-            leftBody.className = 'log-col-body';
-            leftBody.textContent = item.original || '';
-            left.appendChild(leftHead);
-            left.appendChild(leftBody);
+            const summaryMeta = document.createElement('div');
+            summaryMeta.className = 'log-summary-meta';
+            summaryMeta.textContent = metaParts.join(' · ');
+            if (usage) {
+                summaryMeta.title = '整次请求的实际用量与所检查文本的估算范围不同，不能据此计算实际节省；同一请求的 usage 可能显示在多条记录中，请勿相加。';
+            }
+            summaryRow.appendChild(summaryMeta);
 
-            const right = document.createElement('div');
-            right.className = 'log-col';
-            const rightHeader = adopted
-                ? '实际发送：候选'
-                : localFast
-                    ? '实际发送：本地无损压缩'
-                    : dryRunWouldAdopt
-                        ? 'Dry-Run 候选（实际已原样转发）'
-                        : keptOriginal
-                            ? '实际发送：原文'
-                            : '记录文本（决策未提供）';
-            const rightHead = document.createElement('div');
-            rightHead.className = 'log-col-head';
-            rightHead.textContent = rightHeader;
-            const rightBody = document.createElement('pre');
-            rightBody.className = 'log-col-body';
-            rightBody.textContent = item.compiled || '';
-            right.appendChild(rightHead);
-            right.appendChild(rightBody);
-
-            grid.appendChild(left);
-            grid.appendChild(right);
             card.appendChild(header);
-            card.appendChild(reason);
-            card.appendChild(grid);
+            card.appendChild(summaryRow);
+
+            if (isExpanded) {
+                const detail = resolveProxyLogDetail(item);
+                if (!detail || proxyLogDetailLoading.has(item.id)) {
+                    const loadingBox = document.createElement('div');
+                    loadingBox.className = 'log-diff-loading';
+                    loadingBox.textContent = '正在按需加载原文与处理后对比...';
+                    card.appendChild(loadingBox);
+                } else if (detail._loadError) {
+                    const errBox = document.createElement('div');
+                    errBox.className = 'log-diff-loading';
+                    errBox.textContent = `无法加载原文对比：${detail._loadError}`;
+                    card.appendChild(errBox);
+                } else {
+                    const grid = document.createElement('div');
+                    grid.className = 'log-diff';
+
+                    const left = document.createElement('div');
+                    left.className = 'log-col';
+                    const leftHead = document.createElement('div');
+                    leftHead.className = 'log-col-head';
+                    const leftTitle = document.createElement('span');
+                    leftTitle.textContent = `原文 (${origChars} 字)`;
+                    leftHead.appendChild(leftTitle);
+                    const leftBody = document.createElement('pre');
+                    leftBody.className = 'log-col-body';
+                    attachBoundedLogText(leftHead, leftBody, detail.original || '', `${item.id || ''}:orig`);
+                    left.appendChild(leftHead);
+                    left.appendChild(leftBody);
+
+                    const right = document.createElement('div');
+                    right.className = 'log-col';
+                    const rightHead = document.createElement('div');
+                    rightHead.className = 'log-col-head';
+                    const rightTitle = document.createElement('span');
+                    rightTitle.textContent = `${rightHeader} (${compChars} 字)`;
+                    rightHead.appendChild(rightTitle);
+                    const rightBody = document.createElement('pre');
+                    rightBody.className = 'log-col-body';
+                    attachBoundedLogText(rightHead, rightBody, detail.compiled || '', `${item.id || ''}:comp`);
+                    right.appendChild(rightHead);
+                    right.appendChild(rightBody);
+
+                    grid.appendChild(left);
+                    grid.appendChild(right);
+                    card.appendChild(grid);
+                }
+            }
             container.appendChild(card);
         });
     }
 
+    function buildProxyLogsQueryURL() {
+        const query = (document.getElementById('proxyLogSearchInput')?.value || '').trim();
+        const parts = [
+            'view=summary',
+            `page=${encodeURIComponent(String(proxyLogPage))}`,
+            `page_size=${encodeURIComponent(String(proxyLogPageSize))}`,
+            `filter=${encodeURIComponent(proxyLogFilter || 'all')}`
+        ];
+        if (query) parts.push(`q=${encodeURIComponent(query)}`);
+        return `/api/logs?${parts.join('&')}`;
+    }
+
     async function loadLogs() {
+        if (loadLogsInFlight) return;
+        loadLogsInFlight = true;
         try {
-            const payload = await fetchJSON('/api/logs');
+            const payload = await fetchJSON(buildProxyLogsQueryURL());
             const logs = Array.isArray(payload) ? payload : (payload.logs || []);
             if (typeof payload.redact_enabled === 'boolean') {
                 document.getElementById('redactCheck').checked = payload.redact_enabled;
             }
-            if (payload.circuit) renderCircuitStatus(payload.circuit);
+            if (payload.circuit) renderCircuitStatus(payload.circuit, payload.fallback_circuit);
             renderProxyPolicy(payload.proxy_speed);
-            renderProxyMetrics(payload.metrics, payload.proxy_speed, payload.roi, payload.breakdown);
+            renderProxyMetrics(payload.metrics, payload.proxy_speed, payload.roi, payload.breakdown, payload.adaptive_concurrency);
             updateStatusBar({
                 online: true,
                 requests: Number(payload.metrics?.requests_total) || 0,
@@ -1277,9 +1974,13 @@
             });
             document.getElementById('logsError').classList.add('hidden');
 
+            latestProxyPagination = payload.pagination || null;
+            latestProxyStorage = payload.storage || null;
+            const totalCount = latestProxyPagination ? (Number(latestProxyPagination.total_logs) || 0) : logs.length;
+
             const badge = document.getElementById('logCountBadge');
-            if (logs.length > 0) {
-                badge.textContent = logs.length;
+            if (totalCount > 0) {
+                badge.textContent = totalCount;
                 badge.classList.remove('hidden');
             } else {
                 badge.classList.add('hidden');
@@ -1294,12 +1995,20 @@
             const box = document.getElementById('logsError');
             box.textContent = `代理记录刷新失败：${e.message || '请求异常'}。当前记录可能过期。`;
             box.classList.remove('hidden');
+        } finally {
+            loadLogsInFlight = false;
         }
     }
 
     async function clearLogs() {
         try {
             await fetchJSON('/api/logs', { method: 'DELETE', headers: { 'Content-Type': 'application/json' } });
+            proxyLogPage = 1;
+            lastRenderedProxyLogsKey = '';
+            expandedProxyLogIds.clear();
+            expandedProxyLogCols.clear();
+            proxyLogDetailCache.clear();
+            proxyLogDetailLoading.clear();
             await loadLogs();
         } catch (e) {
             const box = document.getElementById('logsError');

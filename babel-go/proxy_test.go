@@ -17,6 +17,7 @@ func isolateProxyState(t *testing.T) {
 	t.Setenv("USERPROFILE", homeDir)
 	resetServerRuntimeOverrides()
 	resetProxyBreakdownMetrics()
+	resetWarmupAdmissionCache()
 	proxyTerminalLogEnabled.Store(false)
 	drainAsyncLogRedaction(time.Second)
 	oldLogRedactAsync := logRedactAsync.Swap(false)
@@ -27,9 +28,12 @@ func isolateProxyState(t *testing.T) {
 	logsMutex.Lock()
 	oldLogs := proxyLogs
 	proxyLogs = nil
+	resetProxyLogPoolLocked()
 	logsMutex.Unlock()
 	oldBreaker := compilerCB
+	oldFallbackBreaker := fallbackCompilerCB
 	compilerCB = newCircuitBreaker(3, time.Minute)
+	fallbackCompilerCB = newCircuitBreaker(3, time.Minute)
 	proxyPolicyMu.Lock()
 	oldDryRun := proxyDryRun
 	oldSkipCache := proxySkipCacheControl
@@ -49,8 +53,10 @@ func isolateProxyState(t *testing.T) {
 		cacheMutex.Unlock()
 		logsMutex.Lock()
 		proxyLogs = oldLogs
+		rebuildProxyLogPoolLocked()
 		logsMutex.Unlock()
 		compilerCB = oldBreaker
+		fallbackCompilerCB = oldFallbackBreaker
 		proxyPolicyMu.Lock()
 		proxyDryRun = oldDryRun
 		proxySkipCacheControl = oldSkipCache

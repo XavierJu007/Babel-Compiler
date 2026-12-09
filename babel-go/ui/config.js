@@ -70,8 +70,9 @@
         select.value = value;
     }
 
-    function populateReaderProfiles(id, selected = '', allowInherit = false) {
+    function populateReaderProfiles(id, selected = '', allowInherit = false, emptyLabel = '与编译方案相同') {
         const select = document.getElementById(id);
+        if (!select) return;
         select.replaceChildren();
         function add(value, label) {
             const option = document.createElement('option');
@@ -80,7 +81,7 @@
             select.appendChild(option);
         }
         if (allowInherit) add('', '继承方案');
-        add(allowInherit ? 'same' : '', '与编译方案相同');
+        add(allowInherit ? 'same' : '', emptyLabel);
         Object.entries(serverConfig.profiles || {}).forEach(([name, profile]) => {
             add(allowInherit ? `profile:${name}` : name, `${name} · ${profile.model || '未设模型'}`);
         });
@@ -146,6 +147,7 @@
         setSelectValue('cfgValidationMode', p.validation_mode || 'compare');
         populateReaderProfiles('cfgReaderProfile', p.reader_profile || '');
         populateReaderProfiles('cfgAuditProfile', p.audit_profile || '');
+        populateReaderProfiles('cfgFallbackProfile', p.fallback_profile || '', false, '不启用备用分流');
         setSelectValue('cfgReasoningEffort', p.reasoning_effort || '');
         const disableThinkingEl = document.getElementById('cfgDisableThinking');
         if (disableThinkingEl) disableThinkingEl.checked = Boolean(p.disable_thinking);
@@ -275,6 +277,7 @@
         const validationMode = document.getElementById('cfgValidationMode').value || 'compare';
         const readerProfile = document.getElementById('cfgReaderProfile').value;
         const auditProfile = document.getElementById('cfgAuditProfile').value;
+        const fallbackProfile = document.getElementById('cfgFallbackProfile')?.value || '';
         const disableThinking = Boolean(document.getElementById('cfgDisableThinking').checked);
         const reasoningEffort = document.getElementById('cfgReasoningEffort').value;
         const parsePriceVal = id => {
@@ -310,6 +313,7 @@
                     validation_mode: validationMode,
                     reader_profile: readerProfile,
                     audit_profile: auditProfile,
+                    fallback_profile: fallbackProfile,
                     disable_thinking: disableThinking,
                     reasoning_effort: reasoningEffort,
                     compiler_input_usd_per_1m: compilerInputPrice,
@@ -327,6 +331,7 @@
                 validation_mode: validationMode,
                 reader_profile: readerProfile,
                 audit_profile: auditProfile,
+                fallback_profile: fallbackProfile,
                 disable_thinking: disableThinking,
                 reasoning_effort: reasoningEffort,
                 compiler_input_usd_per_1m: compilerInputPrice,

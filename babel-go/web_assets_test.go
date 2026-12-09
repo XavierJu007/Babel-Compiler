@@ -140,6 +140,7 @@ func TestUIAssetsEmbeddedAndAllowlisted(t *testing.T) {
 		"/ui/compiler.js":  "application/javascript; charset=utf-8",
 		"/ui/proxy.js":     "application/javascript; charset=utf-8",
 		"/ui/insights.js":  "application/javascript; charset=utf-8",
+		"/ui/history.js":   "application/javascript; charset=utf-8",
 		"/ui/bootstrap.js": "application/javascript; charset=utf-8",
 	}
 	if len(uiAssetPaths()) != len(expected) {

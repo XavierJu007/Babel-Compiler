@@ -191,6 +191,95 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 				}
 
 				outcomes[idx].Validation = v
+				if req.AutoRepairLiterals && ctx.Err() == nil && v.Status == "failed" {
+					var repairIssues []string
+					if v.Method == "local_checks" && len(v.Issues) > 0 {
+						repairIssues = v.Issues
+					} else if fromCache {
+						repairIssues = checkDeterministicInvariants(src, cand, kw)
+					}
+					if len(repairIssues) > 0 {
+						relGen, acqGen, canGen := chunkCompileSem.Acquire(ctx, proxyCompileQueueTimeout)
+						if canGen {
+							return
+						}
+						if acqGen {
+							repaired, repErr := repairLiteralInvariants(ctx, p, dialect, src, cand, repairIssues)
+							relGen()
+							if repErr == nil && strings.TrimSpace(repaired) != "" && ctx.Err() == nil {
+								srcMeasure, sErr := measureTokens(src, p.TokenEncoding)
+								repMeasure, rErr := measureTokens(repaired, p.TokenEncoding)
+								if sErr == nil && rErr == nil && repMeasure.Tokens < srcMeasure.Tokens &&
+									len(checkDeterministicInvariants(src, repaired, kw)) == 0 {
+									var repV ValidationResult
+									repFromCache := false
+									var repVKey validationCacheKey
+									if cacheable {
+										repVKey = makeValidationCacheKey(CompileReq{Text: src, RequiredKeywords: kw}, p.ValidationMode, auditor, reader, repaired)
+										if cached, ok := validationCache.Get(repVKey); ok {
+											repV = cloneValidationResult(cached)
+											repFromCache = true
+										} else if proxyNegativeCacheTTL > 0 && negativeCache.Get(validationRejectMemoKey(repVKey)) {
+											repV = newValidation("failed", validationMethodForMode(p.ValidationMode), "近期同一修复候选已被同一校验配置拒绝")
+											repFromCache = true
+										}
+									}
+									if !repFromCache {
+										relAud, acqAud, canAud := chunkCompileSem.Acquire(ctx, proxyCompileQueueTimeout)
+										if canAud {
+											return
+										}
+										if acqAud {
+											if p.ValidationMode == "blind" {
+												repV = runBlindValidationContext(ctx, reader, auditor, src, repaired, kw)
+											} else {
+												repV = runValidationContext(ctx, auditor, src, repaired, kw)
+											}
+											relAud()
+											if ctx.Err() != nil {
+												return
+											}
+											if cacheable {
+												if repV.Status == "passed" {
+													validationCache.Put(repVKey, cloneValidationResult(repV), proxyValidationCacheTTL)
+													if proxyValidationCachePersist {
+														scheduleDiskCacheSave()
+													}
+												} else if repV.Status == "failed" && proxyNegativeCacheTTL > 0 {
+													negativeCache.Put(validationRejectMemoKey(repVKey), proxyNegativeCacheTTL)
+												}
+											}
+										}
+									}
+									if repV.Status == "passed" {
+										proxyMetrics.literalRepairSuccessTotal.Add(1)
+										cand = repaired
+										outcomes[idx].Candidate = repaired
+										v = repV
+										outcomes[idx].Validation = repV
+										if !req.NoCache {
+											_, chunkKey := chunkPromptHintAndKey(dialect, p, chunks, idx, englishOnly, true)
+											if chunkKey != "" {
+												now := time.Now()
+												cacheMutex.Lock()
+												diskCache[chunkKey] = CacheEntry{
+													Compiled:   repaired,
+													Model:      p.Model,
+													Mode:       dialect.Name,
+													CreatedAt:  now.Format(time.RFC3339),
+													LastAccess: now.Unix(),
+												}
+												evictCacheIfNeededLocked()
+												cacheMutex.Unlock()
+												scheduleDiskCacheSave()
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
 				outcomes[idx].Adopted = v.Status == "passed"
 				if !outcomes[idx].Adopted {
 					issue := v.Status

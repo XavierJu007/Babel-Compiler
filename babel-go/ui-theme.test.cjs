@@ -5,7 +5,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const html = fs.readFileSync(path.join(__dirname, 'ui', 'index.html'), 'utf8');
-const jsFiles = ['shell.js', 'domains.js', 'config.js', 'compiler.js', 'proxy.js', 'insights.js', 'bootstrap.js'];
+const jsFiles = ['shell.js', 'domains.js', 'config.js', 'compiler.js', 'proxy.js', 'insights.js', 'history.js', 'bootstrap.js'];
 const script = jsFiles
     .map(name => fs.readFileSync(path.join(__dirname, 'ui', name), 'utf8'))
     .join('\n');
@@ -140,15 +140,21 @@ test('stylesheet avoids pill/capsule border-radius bloat', () => {
 
 test('sidebar navigation shows one page at a time and settings/domains return to the last work page', () => {
     const ui = setup();
-    const pages = ['viewCompiler', 'viewProxy', 'viewInsights', 'domainModal', 'configModal'];
+    const pages = ['viewCompiler', 'viewProxy', 'viewInsights', 'viewHistory', 'domainModal', 'configModal'];
     const visible = () => pages.filter(id => !ui.get(id).classList.contains('hidden'));
     assert.deepEqual(visible(), ['viewCompiler']);
+
+    ui.context.switchTab('history');
+    assert.deepEqual(visible(), ['viewHistory']);
+    assert.equal(ui.get('tabBtnHistory').classList.contains('active'), true);
+    assert.equal(ui.get('tabBtnHistory').getAttribute('aria-current'), 'page');
 
     ui.context.switchTab('insights');
     assert.deepEqual(visible(), ['viewInsights']);
     assert.equal(ui.get('tabBtnInsights').classList.contains('active'), true);
     assert.equal(ui.get('tabBtnInsights').getAttribute('aria-current'), 'page');
     assert.equal(ui.get('tabBtnCompiler').classList.contains('active'), false);
+    assert.equal(ui.get('tabBtnHistory').classList.contains('active'), false);
 
     ui.context.toggleConfigModal(true);
     assert.deepEqual(visible(), ['configModal']);

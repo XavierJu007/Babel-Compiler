@@ -109,7 +109,9 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 		}
 
 		if hasMsgs {
-			protectedToolTurns := protectedAnthropicToolIndices(msgs, opts.keepRecentTurns())
+			anthTurns := anthropicLogicalTurns(msgs)
+			protectedToolTurns := protectedIndicesFromLogicalTurns(anthTurns, opts.keepRecentTurns())
+			distillableToolTurns := distillableIndicesFromLogicalTurns(anthTurns, protectedToolTurns, lastCachedMsgIdx, opts.toolResultDistill)
 			for i, m := range msgs {
 				if opts.ctx != nil && opts.ctx.Err() != nil {
 					return
@@ -162,16 +164,20 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 								}
 							case "tool_result":
 								if opts.compressToolResults && i > lastCachedMsgIdx && !msgLevelCached && j > lastCachedPartIdx && !protectedToolTurns[i] {
+									distillMode := ""
+									if distillableToolTurns[i] {
+										distillMode = opts.toolResultDistill
+									}
 									switch tc := partMap["content"].(type) {
 									case string:
 										target := partMap
-										appendProxyToolResultBlockWithEncoding(blocks, tc, opts.tokenEncoding, func(v string) { target["content"] = v }, estOrig, estComp)
+										appendProxyToolResultBlockWithOptions(blocks, tc, opts.tokenEncoding, distillMode, func(v string) { target["content"] = v }, estOrig, estComp)
 									case []any:
 										for _, sub := range tc {
 											if subMap, ok := sub.(map[string]any); ok && subMap["type"] == "text" {
 												if txt, ok := subMap["text"].(string); ok {
 													target := subMap
-													appendProxyToolResultBlockWithEncoding(blocks, txt, opts.tokenEncoding, func(v string) { target["text"] = v }, estOrig, estComp)
+													appendProxyToolResultBlockWithOptions(blocks, txt, opts.tokenEncoding, distillMode, func(v string) { target["text"] = v }, estOrig, estComp)
 												}
 											}
 										}
@@ -190,7 +196,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 			if messagesHasCache || systemHasCache {
 				protected = true
 				estimateToolsDescriptionsTokensWithContext(opts.ctx, tools, opts.tokenEncoding, estOrig, estComp)
-			} else if collectToolsBlocksWithContext(opts.ctx, tools, opts.skipCacheControl, opts.tokenEncoding, blocks, estOrig, estComp) {
+			} else if collectToolsBlocksWithPolicy(opts.ctx, tools, opts.skipCacheControl, opts.compressToolDescriptions, opts.tokenEncoding, blocks, estOrig, estComp) {
 				protected = true
 			}
 		}

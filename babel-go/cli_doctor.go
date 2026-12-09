@@ -431,6 +431,9 @@ func checkDoctorLinkedProfiles(cfg Config, requestedName string, prof Profile, r
 	if rp := strings.TrimSpace(targetProf.ReaderProfile); rp != "" && rp != targetProf.Name {
 		refs = append(refs, linkedRef{"reader_profile", rp})
 	}
+	if fp := strings.TrimSpace(targetProf.FallbackProfile); fp != "" && fp != targetProf.Name {
+		refs = append(refs, linkedRef{"fallback_profile", fp})
+	}
 	if len(refs) == 0 {
 		return doctorCheck{
 			Name:    "linked_profiles",

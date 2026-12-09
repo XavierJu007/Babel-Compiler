@@ -31,6 +31,7 @@ type cliSaveConfigOpts struct {
 	validationMode    string
 	readerOverride    *string
 	auditOverride     *string
+	fallbackOverride  *string
 	disableThinking   *bool
 	reasoningEffort   *string
 	upstreamURL       *string
@@ -105,6 +106,7 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 	validationMode := fs.String("validation-mode", "", "验证模式：compare 原文对照 | blind 独立阅读后对照（配合 -v/-gate）")
 	readerName := fs.String("reader-profile", "", "blind 阅读器的已保存方案（显式空值使用编译方案）")
 	auditProfileName := fs.String("audit-profile", "", "语义校验方案名称（显式空值沿用编译方案）")
+	fallbackProfileName := fs.String("fallback-profile", "", "高并发溢出/熔断时的备用编译方案名称（显式空值禁用）")
 	upstreamURL := fs.String("upstream-url", "", "透明代理默认上游基址（配合 -save-config 持久化，或配合 -serve 作为会话覆盖）")
 	upstreamOpenAI := fs.String("upstream-openai", "", "OpenAI (/v1/chat/completions, /v1/responses) 专属上游基址")
 	upstreamAnthropic := fs.String("upstream-anthropic", "", "Anthropic (/v1/messages) 专属上游基址")
@@ -182,6 +184,7 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 		strategyProvided          bool
 		readerOverride            *string
 		auditOverride             *string
+		fallbackOverride          *string
 		disableThinkingOverride   *bool
 		reasoningEffortOverride   *string
 		upstreamURLOverride       *string
@@ -212,6 +215,8 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 			readerOverride = readerName
 		case "audit-profile":
 			auditOverride = auditProfileName
+		case "fallback-profile":
+			fallbackOverride = fallbackProfileName
 		case "disable-thinking":
 			disableThinkingOverride = disableThinking
 		case "reasoning-effort":
@@ -299,6 +304,7 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 			validationMode:    *validationMode,
 			readerOverride:    readerOverride,
 			auditOverride:     auditOverride,
+			fallbackOverride:  fallbackOverride,
 			disableThinking:   disableThinkingOverride,
 			reasoningEffort:   reasoningEffortOverride,
 			upstreamURL:       upstreamURLOverride,
@@ -670,6 +676,12 @@ func saveCLIConfig(opts cliSaveConfigOpts, stdout, stderr io.Writer) int {
 	if opts.auditOverride != nil {
 		p.AuditProfile = strings.TrimSpace(*opts.auditOverride)
 	}
+	if opts.fallbackOverride != nil {
+		p.FallbackProfile = strings.TrimSpace(*opts.fallbackOverride)
+		if p.FallbackProfile == name {
+			p.FallbackProfile = ""
+		}
+	}
 	if opts.disableThinking != nil {
 		p.DisableThinking = *opts.disableThinking
 	}
@@ -697,6 +709,12 @@ func saveCLIConfig(opts cliSaveConfigOpts, stdout, stderr io.Writer) int {
 	if p.AuditProfile != "" {
 		if _, exists := cfg.Profiles[p.AuditProfile]; !exists {
 			fmt.Fprintf(stderr, "校验配置方案不存在: %s\n", p.AuditProfile)
+			return 1
+		}
+	}
+	if p.FallbackProfile != "" {
+		if _, exists := cfg.Profiles[p.FallbackProfile]; !exists {
+			fmt.Fprintf(stderr, "备用编译方案不存在: %s\n", p.FallbackProfile)
 			return 1
 		}
 	}
@@ -833,6 +851,7 @@ type cliProfileInfo struct {
 	ReasoningEffort   string `json:"reasoning_effort,omitempty"`
 	AuditProfile      string `json:"audit_profile,omitempty"`
 	ReaderProfile     string `json:"reader_profile,omitempty"`
+	FallbackProfile   string `json:"fallback_profile,omitempty"`
 }
 
 func runCLIListProfiles(jsonOut bool, stdout io.Writer) int {
@@ -863,6 +882,7 @@ func runCLIListProfiles(jsonOut bool, stdout io.Writer) int {
 			ReasoningEffort:   normalizeReasoningEffort(p.ReasoningEffort),
 			AuditProfile:      strings.TrimSpace(p.AuditProfile),
 			ReaderProfile:     strings.TrimSpace(p.ReaderProfile),
+			FallbackProfile:   strings.TrimSpace(p.FallbackProfile),
 		})
 	}
 	if jsonOut {
@@ -904,6 +924,9 @@ func runCLIListProfiles(jsonOut bool, stdout io.Writer) int {
 		}
 		if it.AuditProfile != "" {
 			fmt.Fprintf(stdout, " | audit=%s", it.AuditProfile)
+		}
+		if it.FallbackProfile != "" {
+			fmt.Fprintf(stdout, " | fallback=%s", it.FallbackProfile)
 		}
 		fmt.Fprintln(stdout)
 	}

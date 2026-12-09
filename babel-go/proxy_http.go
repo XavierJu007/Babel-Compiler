@@ -123,6 +123,13 @@ type proxyRuntimeMetrics struct {
 	compilerPromptTokensTotal        atomic.Uint64
 	compilerCompletionTokensTotal    atomic.Uint64
 	toolResultCompactedTotal         atomic.Uint64
+	compilerFailoverTotal            atomic.Uint64
+	compilerRateLimitTotal           atomic.Uint64
+	warmupShedTotal                  atomic.Uint64
+	chunkSingleflightSavedTotal      atomic.Uint64
+	literalRepairAttemptTotal        atomic.Uint64
+	literalRepairSuccessTotal        atomic.Uint64
+	toolResultDistilledTotal         atomic.Uint64
 }
 
 func recordCompilerUsage(promptTok, completionTok int) {
@@ -295,6 +302,13 @@ func proxyMetricsSnapshot() map[string]uint64 {
 		"compiler_prompt_tokens_total":         proxyMetrics.compilerPromptTokensTotal.Load(),
 		"compiler_completion_tokens_total":     proxyMetrics.compilerCompletionTokensTotal.Load(),
 		"tool_result_compacted_total":          proxyMetrics.toolResultCompactedTotal.Load(),
+		"compiler_failover_total":              proxyMetrics.compilerFailoverTotal.Load(),
+		"compiler_rate_limit_total":            proxyMetrics.compilerRateLimitTotal.Load(),
+		"warmup_shed_total":                    proxyMetrics.warmupShedTotal.Load(),
+		"chunk_singleflight_saved_total":       proxyMetrics.chunkSingleflightSavedTotal.Load(),
+		"literal_repair_attempt_total":         proxyMetrics.literalRepairAttemptTotal.Load(),
+		"literal_repair_success_total":         proxyMetrics.literalRepairSuccessTotal.Load(),
+		"tool_result_distilled_total":          proxyMetrics.toolResultDistilledTotal.Load(),
 	}
 }
 
@@ -966,6 +980,25 @@ func newProxyDeadlineWriter(w http.ResponseWriter, timeout time.Duration) *proxy
 	}
 }
 
+func configureProxyUpstreamAcceptEncoding(dst, src http.Header, isStream bool) {
+	if isStream ||
+		strings.Contains(strings.ToLower(src.Get("Accept")), "text/event-stream") ||
+		strings.EqualFold(strings.TrimSpace(src.Get("Accept-Encoding")), "identity") {
+		// Prevent Go's http.Transport from injecting "Accept-Encoding: gzip" on SSE
+		// or explicit identity requests, which causes reverse proxies to gzip-buffer
+		// real-time streaming chunks and trigger downstream read timeouts.
+		dst.Set("Accept-Encoding", "identity")
+	}
+}
+
+func (pw *proxyDeadlineWriter) Clear() {
+	if !pw.deadlineSupported || pw.lastDeadlineSet.IsZero() {
+		return
+	}
+	_ = pw.rc.SetWriteDeadline(time.Time{})
+	pw.lastDeadlineSet = time.Time{}
+}
+
 func (pw *proxyDeadlineWriter) ensureDeadline() error {
 	if !pw.deadlineSupported {
 		return nil
@@ -1004,7 +1037,9 @@ func (pw *proxyDeadlineWriter) WriteAndFlush(chunk []byte) error {
 // http.ResponseController.Flush so stalled or disconnected clients immediately
 // abort forwarding and close the upstream response body.
 func writeAndFlushProxyChunk(w http.ResponseWriter, chunk []byte, writeTimeout time.Duration) error {
-	return newProxyDeadlineWriter(w, writeTimeout).WriteAndFlush(chunk)
+	pw := newProxyDeadlineWriter(w, writeTimeout)
+	defer pw.Clear()
+	return pw.WriteAndFlush(chunk)
 }
 
 // copyProxyBodyWithWriteDeadline streams a non-SSE upstream response body to the
@@ -1012,6 +1047,7 @@ func writeAndFlushProxyChunk(w http.ResponseWriter, chunk []byte, writeTimeout t
 // cannot pin handler goroutines indefinitely without calling SetWriteDeadline on every chunk.
 func copyProxyBodyWithWriteDeadline(w http.ResponseWriter, src io.Reader, capture io.Writer, writeTimeout time.Duration) error {
 	pw := newProxyDeadlineWriter(w, writeTimeout)
+	defer pw.Clear()
 	bufPtr := proxyStreamBufPool.Get().(*[]byte)
 	defer proxyStreamBufPool.Put(bufPtr)
 	buf := *bufPtr
@@ -1038,16 +1074,36 @@ func copyProxyBodyWithWriteDeadline(w http.ResponseWriter, src io.Reader, captur
 	}
 }
 
+func isBodylessPassthroughRequest(r *http.Request, body io.Reader, contentLength int64) bool {
+	if body == nil || body == http.NoBody {
+		return true
+	}
+	if r == nil || contentLength != 0 || len(r.TransferEncoding) > 0 {
+		return false
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodDelete, http.MethodOptions:
+		return true
+	default:
+		return false
+	}
+}
+
 func streamPassthroughBodyWithStatus(w http.ResponseWriter, r *http.Request, protocol, targetURL, babelStatus string, body io.Reader, contentLength int64, extraHeaders func(http.Header)) int {
-	proxyReq, err := http.NewRequestWithContext(proxyForwardContext(r), r.Method, targetURL, body)
+	reqBody := body
+	if isBodylessPassthroughRequest(r, body, contentLength) {
+		reqBody = nil
+	}
+	proxyReq, err := http.NewRequestWithContext(proxyForwardContext(r), r.Method, targetURL, reqBody)
 	if err != nil {
 		writeProxyError(w, protocol, http.StatusInternalServerError, "api_error", err.Error())
 		return http.StatusInternalServerError
 	}
-	if contentLength >= 0 {
+	if reqBody != nil && contentLength >= 0 {
 		proxyReq.ContentLength = contentLength
 	}
 	copyProxyRequestHeadersForProtocol(proxyReq.Header, r.Header, protocol)
+	configureProxyUpstreamAcceptEncoding(proxyReq.Header, r.Header, false)
 	if extraHeaders != nil {
 		extraHeaders(proxyReq.Header)
 	}
@@ -1083,6 +1139,7 @@ func streamPassthroughBodyWithStatus(w http.ResponseWriter, r *http.Request, pro
 
 	if isEventStreamResponse(resp) {
 		pw := newProxyDeadlineWriter(w, proxyStreamWriteTimeout())
+		defer pw.Clear()
 		if err := pw.WriteAndFlush(nil); err != nil {
 			return resp.StatusCode
 		}
@@ -1127,10 +1184,25 @@ func missingAnthropicUpstreamMessage(profName string) string {
 }
 
 func v1PassthroughProxyHandler(w http.ResponseWriter, r *http.Request) {
+	switch strings.TrimRight(r.URL.Path, "/") {
+	case "/v1/chat/completions":
+		openAIProxyHandler(w, r)
+		return
+	case "/v1/responses":
+		openAIResponsesProxyHandler(w, r)
+		return
+	case "/v1/messages":
+		anthropicProxyHandler(w, r)
+		return
+	}
 	proxyMetrics.requestsTotal.Add(1)
 	protocol := "openai"
 	if strings.HasPrefix(r.URL.Path, "/v1/messages") || hasEffectiveRequestHeader(r.Header, "x-api-key") || hasEffectiveRequestHeader(r.Header, "anthropic-version") {
 		protocol = "anthropic"
+	}
+	if err := rejectDisallowedLANUpstreamHeader(r); err != nil {
+		writeProxyError(w, protocol, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
 	}
 
 	hasAuth := false

@@ -55,8 +55,34 @@ func isBlockedMetadataHostname(host string) bool {
 }
 
 type proxyLocalAddrCtxKeyType struct{}
+type compilerSelfLoopGuardCtxKeyType struct{}
 
-var proxyLocalAddrCtxKey = proxyLocalAddrCtxKeyType{}
+var (
+	proxyLocalAddrCtxKey        = proxyLocalAddrCtxKeyType{}
+	compilerSelfLoopGuardCtxKey = compilerSelfLoopGuardCtxKeyType{}
+	activeListenAddrsMu         sync.RWMutex
+	activeListenAddrs           = map[uint64]string{}
+	activeListenAddrSeq         atomic.Uint64
+)
+
+func registerActiveServerListenAddr(localAddr string) func() {
+	trimmed := strings.TrimSpace(localAddr)
+	if trimmed == "" {
+		return func() {}
+	}
+	id := activeListenAddrSeq.Add(1)
+	activeListenAddrsMu.Lock()
+	activeListenAddrs[id] = trimmed
+	activeListenAddrsMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			activeListenAddrsMu.Lock()
+			delete(activeListenAddrs, id)
+			activeListenAddrsMu.Unlock()
+		})
+	}
+}
 
 func withProxyLocalAddr(ctx context.Context, localAddr string) context.Context {
 	if strings.TrimSpace(localAddr) == "" {
@@ -65,11 +91,14 @@ func withProxyLocalAddr(ctx context.Context, localAddr string) context.Context {
 	return context.WithValue(ctx, proxyLocalAddrCtxKey, strings.TrimSpace(localAddr))
 }
 
-func matchesProxySelfListenAddr(ctx context.Context, targetIP netip.Addr, targetPort string) bool {
+func withActiveServerSelfLoopGuard(ctx context.Context) context.Context {
 	if ctx == nil {
-		return false
+		ctx = context.Background()
 	}
-	localRaw, _ := ctx.Value(proxyLocalAddrCtxKey).(string)
+	return context.WithValue(ctx, compilerSelfLoopGuardCtxKey, true)
+}
+
+func matchesListenAddrValue(localRaw string, targetIP netip.Addr, targetPort string) bool {
 	if localRaw == "" {
 		return false
 	}
@@ -93,6 +122,27 @@ func matchesProxySelfListenAddr(ctx context.Context, targetIP netip.Addr, target
 	return false
 }
 
+func matchesProxySelfListenAddr(ctx context.Context, targetIP netip.Addr, targetPort string) bool {
+	if ctx == nil {
+		return false
+	}
+	if localRaw, _ := ctx.Value(proxyLocalAddrCtxKey).(string); localRaw != "" {
+		if matchesListenAddrValue(localRaw, targetIP, targetPort) {
+			return true
+		}
+	}
+	if checkActive, _ := ctx.Value(compilerSelfLoopGuardCtxKey).(bool); checkActive {
+		activeListenAddrsMu.RLock()
+		defer activeListenAddrsMu.RUnlock()
+		for _, localRaw := range activeListenAddrs {
+			if matchesListenAddrValue(localRaw, targetIP, targetPort) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func isBlockedOutboundAddr(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return true
@@ -100,6 +150,13 @@ func isBlockedOutboundAddr(addr netip.Addr) bool {
 	addr = addr.WithZone("").Unmap()
 	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast() {
 		return true
+	}
+	if addr.Is4() {
+		b := addr.As4()
+		// Block 0.0.0.0/8 ("this network", routed to loopback on Linux) and limited broadcast 255.255.255.255.
+		if b[0] == 0 || b == [4]byte{255, 255, 255, 255} {
+			return true
+		}
 	}
 	for _, blocked := range blockedMetadataAddrs {
 		if addr == blocked {
@@ -267,7 +324,15 @@ func newSecureOutboundTransportWithHeaderTimeout(responseHeaderTimeout time.Dura
 				}
 				return dialer.DialContext(ctx, network, net.JoinHostPort(addr.String(), port))
 			}
-			ips, lookupErr := net.DefaultResolver.LookupIPAddr(ctx, host)
+			dnsCtx := ctx
+			var dnsCancel context.CancelFunc
+			if dnsTimeout := outboundDNSTimeout(); dnsTimeout > 0 {
+				dnsCtx, dnsCancel = context.WithTimeout(ctx, dnsTimeout)
+			}
+			ips, lookupErr := net.DefaultResolver.LookupIPAddr(dnsCtx, host)
+			if dnsCancel != nil {
+				dnsCancel()
+			}
 			if lookupErr != nil {
 				return nil, lookupErr
 			}
@@ -317,18 +382,72 @@ func newSecureOutboundTransportWithHeaderTimeout(responseHeaderTimeout time.Dura
 	}}
 }
 
+// parseFailSafeTimeout parses an environment duration fail-safely:
+// only explicit disable tokens ("0"/"off"/"false"/"no") disable the timeout (return 0);
+// empty or malformed values fall back to defaultTimeout so a typo never disables timeouts.
+func parseFailSafeTimeout(raw string, defaultTimeout time.Duration) time.Duration {
+	trimmed := strings.TrimSpace(strings.ToLower(raw))
+	switch trimmed {
+	case "":
+		return defaultTimeout
+	case "0", "off", "false", "no":
+		return 0
+	}
+	if d, err := time.ParseDuration(trimmed); err == nil && d > 0 {
+		return d
+	}
+	return defaultTimeout
+}
+
+func outboundDNSTimeout() time.Duration {
+	if raw, ok := os.LookupEnv("BABEL_OUTBOUND_DNS_TIMEOUT"); ok {
+		return parseFailSafeTimeout(raw, 10*time.Second)
+	}
+	return 10 * time.Second
+}
+
+func compilerHTTPTimeout() time.Duration {
+	const fallback = 120 * time.Second
+	d := fallback
+	if raw, ok := os.LookupEnv("BABEL_COMPILER_HTTP_TIMEOUT"); ok {
+		d = parseFailSafeTimeout(raw, fallback)
+	}
+	if d > 0 && d < 5*time.Second {
+		return 5 * time.Second
+	}
+	if d > 30*time.Minute {
+		return 30 * time.Minute
+	}
+	return d
+}
+
+func compilerStreamHTTPTimeout() time.Duration {
+	const fallback = 180 * time.Second
+	d := fallback
+	if raw, ok := os.LookupEnv("BABEL_COMPILER_STREAM_TIMEOUT"); ok {
+		d = parseFailSafeTimeout(raw, fallback)
+	}
+	if d > 0 && d < 10*time.Second {
+		return 10 * time.Second
+	}
+	if d > 30*time.Minute {
+		return 30 * time.Minute
+	}
+	return d
+}
+
 func proxyUpstreamHeaderTimeout() time.Duration {
 	if raw, ok := os.LookupEnv("BABEL_PROXY_UPSTREAM_HEADER_TIMEOUT"); ok {
-		return parseProxyDuration(raw)
+		return parseFailSafeTimeout(raw, 15*time.Minute)
 	}
-	return 300 * time.Second
+	return 15 * time.Minute
 }
 
 func proxyStreamIdleTimeout() time.Duration {
 	if raw, ok := os.LookupEnv("BABEL_PROXY_STREAM_IDLE_TIMEOUT"); ok {
-		return parseProxyDuration(raw)
+		return parseFailSafeTimeout(raw, 15*time.Minute)
 	}
-	return 300 * time.Second
+	return 15 * time.Minute
 }
 
 type idleTimeoutBody struct {

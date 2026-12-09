@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -13,9 +14,347 @@ import (
 )
 
 const (
-	maxProxyLogTextBytes = 64 * 1024
-	maxProxyLogRoleBytes = 128
+	maxProxyLogTextBytes          = 64 * 1024
+	maxProxyLogRoleBytes          = 128
+	defaultMaxProxyLogsBytes      = 8 * 1024 * 1024
+	minProxyLogsBytes             = 256 * 1024
+	maxProxyLogsBytesCap          = 128 * 1024 * 1024
+	minProxyLogsEntries           = 20
+	maxProxyLogsEntriesCap        = 2000
+	evictedProxyLogPreviewBytes   = 512
+	proxyLogSummaryInlineMaxBytes = 256
+	proxyLogEvictedNotice         = "\n...[已自动回收旧记录全文以控制内存]"
 )
+
+type proxyLogTextRef struct {
+	text string
+	refs int
+}
+
+var (
+	proxyLogsMaxEntries  = clampInt(envPositiveInt("BABEL_PROXY_LOG_MAX_ENTRIES", maxLogs), minProxyLogsEntries, maxProxyLogsEntriesCap)
+	proxyLogsMaxBytes    = int64(clampInt(envPositiveInt("BABEL_PROXY_LOG_MAX_BYTES", defaultMaxProxyLogsBytes), minProxyLogsBytes, maxProxyLogsBytesCap))
+	proxyLogTextPool     = make(map[string]*proxyLogTextRef)
+	proxyLogUniqueBytes  int64
+	proxyLogEvictedTotal int64
+)
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func resetProxyLogPoolLocked() {
+	proxyLogTextPool = make(map[string]*proxyLogTextRef)
+	proxyLogUniqueBytes = 0
+	proxyLogEvictedTotal = 0
+}
+
+func rebuildProxyLogPoolLocked() {
+	resetProxyLogPoolLocked()
+	for i := range proxyLogs {
+		proxyLogs[i].Original, proxyLogs[i].origHash = internProxyLogTextLocked(proxyLogs[i].Original)
+		if proxyLogs[i].Compiled == proxyLogs[i].Original {
+			proxyLogs[i].Compiled = proxyLogs[i].Original
+			proxyLogs[i].compHash = ""
+			if proxyLogs[i].origHash != "" {
+				if ref := proxyLogTextPool[proxyLogs[i].origHash]; ref != nil {
+					ref.refs++
+					proxyLogs[i].compHash = proxyLogs[i].origHash
+				}
+			}
+		} else {
+			proxyLogs[i].Compiled, proxyLogs[i].compHash = internProxyLogTextLocked(proxyLogs[i].Compiled)
+		}
+		if proxyLogs[i].BodyEvicted {
+			proxyLogEvictedTotal++
+		}
+	}
+}
+
+func internProxyLogTextLocked(s string) (string, string) {
+	if s == "" {
+		return "", ""
+	}
+	hash := sha256Hex(s)
+	if ref, ok := proxyLogTextPool[hash]; ok && ref.text == s {
+		ref.refs++
+		return ref.text, hash
+	}
+	// Extremely unlikely hash collision guard: do not share mismatched content.
+	if _, exists := proxyLogTextPool[hash]; exists {
+		return s, ""
+	}
+	proxyLogTextPool[hash] = &proxyLogTextRef{text: s, refs: 1}
+	proxyLogUniqueBytes += int64(len(s))
+	return s, hash
+}
+
+func releaseProxyLogTextLocked(hash string) {
+	if hash == "" {
+		return
+	}
+	ref, ok := proxyLogTextPool[hash]
+	if !ok {
+		return
+	}
+	ref.refs--
+	if ref.refs <= 0 {
+		delete(proxyLogTextPool, hash)
+		proxyLogUniqueBytes -= int64(len(ref.text))
+		if proxyLogUniqueBytes < 0 {
+			proxyLogUniqueBytes = 0
+		}
+	}
+}
+
+func releaseProxyLogEntryLocked(entry ProxyLog) {
+	releaseProxyLogTextLocked(entry.origHash)
+	releaseProxyLogTextLocked(entry.compHash)
+}
+
+func truncateProxyLogPreview(s string, maxBytes int, suffix string) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + suffix
+}
+
+func proxyLogHasExclusiveLargeBodyLocked(entry ProxyLog) bool {
+	if entry.origHash != "" && len(entry.Original) > evictedProxyLogPreviewBytes {
+		if ref := proxyLogTextPool[entry.origHash]; ref != nil {
+			needed := 1
+			if entry.compHash == entry.origHash {
+				needed = 2
+			}
+			if ref.refs <= needed {
+				return true
+			}
+		}
+	}
+	if entry.compHash != "" && entry.compHash != entry.origHash && len(entry.Compiled) > evictedProxyLogPreviewBytes {
+		if ref := proxyLogTextPool[entry.compHash]; ref != nil && ref.refs <= 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func evictProxyLogBodyLocked(entry *ProxyLog) {
+	origPreview := truncateProxyLogPreview(entry.Original, evictedProxyLogPreviewBytes, proxyLogEvictedNotice)
+	compPreview := origPreview
+	if entry.Compiled != entry.Original {
+		compPreview = truncateProxyLogPreview(entry.Compiled, evictedProxyLogPreviewBytes, proxyLogEvictedNotice)
+	}
+	releaseProxyLogEntryLocked(*entry)
+	entry.Original, entry.origHash = internProxyLogTextLocked(origPreview)
+	if compPreview == origPreview {
+		entry.Compiled = entry.Original
+		entry.compHash = ""
+		if entry.origHash != "" {
+			if ref := proxyLogTextPool[entry.origHash]; ref != nil {
+				ref.refs++
+				entry.compHash = entry.origHash
+			}
+		}
+	} else {
+		entry.Compiled, entry.compHash = internProxyLogTextLocked(compPreview)
+	}
+	entry.BodyEvicted = true
+	proxyLogEvictedTotal++
+}
+
+func enforceProxyLogMemoryBudgetLocked() {
+	limit := proxyLogsMaxBytes
+	if limit <= 0 || proxyLogUniqueBytes <= limit {
+		return
+	}
+	// Pass 1: evict oldest entries holding exclusive large bodies so RAM drops immediately
+	// without needlessly fragmenting shared strings still referenced by newer turns.
+	for i := len(proxyLogs) - 1; i >= 1 && proxyLogUniqueBytes > limit; i-- {
+		if proxyLogs[i].BodyEvicted || !proxyLogHasExclusiveLargeBodyLocked(proxyLogs[i]) {
+			continue
+		}
+		evictProxyLogBodyLocked(&proxyLogs[i])
+	}
+	// Pass 2: if shared blobs across many older turns still exceed the cap, evict oldest
+	// remaining large bodies until all references to old blobs drop to zero.
+	for i := len(proxyLogs) - 1; i >= 1 && proxyLogUniqueBytes > limit; i-- {
+		if proxyLogs[i].BodyEvicted {
+			continue
+		}
+		if len(proxyLogs[i].Original) <= evictedProxyLogPreviewBytes && len(proxyLogs[i].Compiled) <= evictedProxyLogPreviewBytes {
+			continue
+		}
+		evictProxyLogBodyLocked(&proxyLogs[i])
+	}
+}
+
+func proxyLogStorageSnapshotLocked() map[string]any {
+	var logicalBytes int64
+	var evictedCount int64
+	for i := range proxyLogs {
+		logicalBytes += int64(len(proxyLogs[i].Original) + len(proxyLogs[i].Compiled))
+		if proxyLogs[i].BodyEvicted {
+			evictedCount++
+		}
+	}
+	uniqueBytes := proxyLogUniqueBytes
+	if len(proxyLogs) == 0 {
+		uniqueBytes = 0
+	}
+	dedupSaved := logicalBytes - uniqueBytes
+	if dedupSaved < 0 {
+		dedupSaved = 0
+	}
+	return map[string]any{
+		"entries":           len(proxyLogs),
+		"max_entries":       proxyLogsMaxEntries,
+		"unique_bytes":      uniqueBytes,
+		"logical_bytes":     logicalBytes,
+		"dedup_saved_bytes": dedupSaved,
+		"max_bytes":         proxyLogsMaxBytes,
+		"evicted_bodies":    evictedCount,
+	}
+}
+
+func proxyLogStorageSnapshot() map[string]any {
+	logsMutex.RLock()
+	defer logsMutex.RUnlock()
+	return proxyLogStorageSnapshotLocked()
+}
+
+func matchesProxyLogFilter(item ProxyLog, filter, queryLower string) bool {
+	switch filter {
+	case "", "all":
+	case "adopted":
+		if item.Decision != "adopted" {
+			return false
+		}
+	case "local_fast":
+		if item.Decision != "local_fast" {
+			return false
+		}
+	case "dry_run":
+		if item.Decision != "dry_run_would_adopt" {
+			return false
+		}
+	case "kept_original":
+		switch item.Decision {
+		case "kept_original", "budget_timeout", "bypass", "oversize":
+		default:
+			return false
+		}
+	case "upstream_error":
+		if item.Decision != "upstream_error" && item.Decision != "canceled" {
+			return false
+		}
+	case "system_tools":
+		if item.Role != "system" && item.Role != "developer" && !strings.HasPrefix(item.Role, "tool:") {
+			return false
+		}
+	}
+	if queryLower != "" {
+		if !containsASCIIFold(item.Role, queryLower) &&
+			!containsASCIIFold(item.Decision, queryLower) &&
+			!containsASCIIFold(item.Reason, queryLower) &&
+			!containsASCIIFold(item.Protocol, queryLower) &&
+			!containsASCIIFold(item.Original, queryLower) &&
+			!containsASCIIFold(item.Compiled, queryLower) {
+			// Fallback for non-ASCII case folding (e.g. CJK or accented chars).
+			if !strings.Contains(strings.ToLower(item.Role), queryLower) &&
+				!strings.Contains(strings.ToLower(item.Decision), queryLower) &&
+				!strings.Contains(strings.ToLower(item.Reason), queryLower) &&
+				!strings.Contains(strings.ToLower(item.Protocol), queryLower) &&
+				!strings.Contains(strings.ToLower(item.Original), queryLower) &&
+				!strings.Contains(strings.ToLower(item.Compiled), queryLower) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func summarizeProxyLog(item ProxyLog) ProxyLog {
+	if item.OriginalChars == 0 && item.Original != "" {
+		item.OriginalChars = utf8.RuneCountInString(item.Original)
+	}
+	if item.CompiledChars == 0 && item.Compiled != "" {
+		item.CompiledChars = utf8.RuneCountInString(item.Compiled)
+	}
+	if len(item.Original) > proxyLogSummaryInlineMaxBytes || len(item.Compiled) > proxyLogSummaryInlineMaxBytes {
+		item.Original = ""
+		item.Compiled = ""
+		item.TextOmitted = true
+	}
+	return item
+}
+
+func queryProxyLogs(filter, query string, page, pageSize int, summary bool) ([]ProxyLog, map[string]any, map[string]any) {
+	pageSize = clampInt(pageSize, 1, 100)
+	queryLower := strings.ToLower(strings.TrimSpace(query))
+	filter = strings.TrimSpace(filter)
+
+	logsMutex.RLock()
+	defer logsMutex.RUnlock()
+
+	totalLogs := len(proxyLogs)
+	matched := make([]ProxyLog, 0, totalLogs)
+	for i := range proxyLogs {
+		if matchesProxyLogFilter(proxyLogs[i], filter, queryLower) {
+			matched = append(matched, proxyLogs[i])
+		}
+	}
+	filteredTotal := len(matched)
+	totalPages := (filteredTotal + pageSize - 1) / pageSize
+	if totalPages < 1 {
+		totalPages = 1
+	}
+	page = clampInt(page, 1, totalPages)
+	start := (page - 1) * pageSize
+	if start > filteredTotal {
+		start = filteredTotal
+	}
+	end := start + pageSize
+	if end > filteredTotal {
+		end = filteredTotal
+	}
+	items := make([]ProxyLog, 0, end-start)
+	for _, item := range matched[start:end] {
+		if summary {
+			item = summarizeProxyLog(item)
+		}
+		items = append(items, item)
+	}
+	pagination := map[string]any{
+		"page":           page,
+		"page_size":      pageSize,
+		"total_logs":     totalLogs,
+		"filtered_total": filteredTotal,
+		"total_pages":    totalPages,
+	}
+	return items, pagination, proxyLogStorageSnapshotLocked()
+}
+
+func findProxyLogByID(id string) (ProxyLog, bool) {
+	logsMutex.RLock()
+	defer logsMutex.RUnlock()
+	for i := range proxyLogs {
+		if proxyLogs[i].ID == id {
+			return proxyLogs[i], true
+		}
+	}
+	return ProxyLog{}, false
+}
 
 func truncateProxyLogText(s string, maxBytes int) string {
 	if maxBytes <= 0 || len(s) <= maxBytes {
@@ -187,6 +526,7 @@ type proxyLogEvent struct {
 	upstreamUsage   proxyUpstreamUsage
 	outcomeDecision string
 	outcomeNote     string
+	outcomeStatus   int
 	reservedBytes   int64
 	done            chan struct{}
 }
@@ -229,10 +569,11 @@ func startAsyncLogRedaction() {
 				case proxyLogEventUsage:
 					applyUpstreamUsageSync(ev.logIDs, ev.estOrigTotal, ev.estCompTotal, ev.upstreamUsage)
 				case proxyLogEventOutcome:
-					markProxyLogsUpstreamOutcomeSync(ev.logIDs, ev.outcomeDecision, ev.outcomeNote)
+					markProxyLogsUpstreamOutcomeWithStatusSync(ev.logIDs, ev.outcomeDecision, ev.outcomeNote, ev.outcomeStatus)
 				case proxyLogEventClear:
 					logsMutex.Lock()
 					proxyLogs = nil
+					resetProxyLogPoolLocked()
 					pendingLogOutcomes = map[string]pendingLogOutcome{}
 					pendingLogOutcomeOrder = nil
 					logsMutex.Unlock()
@@ -259,6 +600,7 @@ func clearProxyLogs() {
 	}
 	logsMutex.Lock()
 	proxyLogs = nil
+	resetProxyLogPoolLocked()
 	pendingLogOutcomes = map[string]pendingLogOutcome{}
 	pendingLogOutcomeOrder = nil
 	logsMutex.Unlock()
@@ -305,8 +647,9 @@ func redactProxyLog(entry ProxyLog) ProxyLog {
 }
 
 type pendingLogOutcome struct {
-	decision string
-	note     string
+	decision       string
+	note           string
+	upstreamStatus int
 }
 
 const maxPendingLogOutcomes = 4096
@@ -316,11 +659,21 @@ var (
 	pendingLogOutcomeOrder []string
 )
 
-func applyOutcomeToProxyLog(entry *ProxyLog, decision, note string) {
-	if entry == nil || decision == "" {
+func applyOutcomeToProxyLog(entry *ProxyLog, decision, note string, upstreamStatus int) {
+	if entry == nil {
 		return
 	}
-	if entry.Decision == "adopted" || entry.Decision == "local_fast" || entry.Decision == "dry_run_would_adopt" {
+	if upstreamStatus > 0 {
+		entry.UpstreamStatus = upstreamStatus
+	}
+	if decision == "" {
+		return
+	}
+	canRewrite := entry.Decision == "adopted" || entry.Decision == "local_fast" || entry.Decision == "dry_run_would_adopt"
+	if decision == "upstream_error" {
+		canRewrite = canRewrite || entry.Decision == "kept_original" || entry.Decision == "bypass" || entry.Decision == "oversize"
+	}
+	if canRewrite {
 		entry.Decision = decision
 		if note != "" {
 			if entry.Reason != "" {
@@ -335,20 +688,56 @@ func applyOutcomeToProxyLog(entry *ProxyLog, decision, note string) {
 func insertProxyLog(entry ProxyLog) {
 	entry.Role = truncateProxyLogText(entry.Role, maxProxyLogRoleBytes)
 	entry.Original = truncateProxyLogText(entry.Original, maxProxyLogTextBytes)
-	entry.Compiled = truncateProxyLogText(entry.Compiled, maxProxyLogTextBytes)
+	if entry.Compiled == entry.Original {
+		entry.Compiled = entry.Original
+	} else {
+		entry.Compiled = truncateProxyLogText(entry.Compiled, maxProxyLogTextBytes)
+	}
 	entry.Reason = truncateProxyLogText(entry.Reason, maxProxyLogTextBytes)
+	if entry.OriginalChars == 0 && entry.Original != "" {
+		entry.OriginalChars = utf8.RuneCountInString(entry.Original)
+	}
+	if entry.CompiledChars == 0 && entry.Compiled != "" {
+		entry.CompiledChars = utf8.RuneCountInString(entry.Compiled)
+	}
 	logsMutex.Lock()
-	defer logsMutex.Unlock()
+	if len(proxyLogs) == 0 && len(proxyLogTextPool) > 0 {
+		resetProxyLogPoolLocked()
+	}
 	if pending, ok := pendingLogOutcomes[entry.ID]; ok {
 		delete(pendingLogOutcomes, entry.ID)
-		applyOutcomeToProxyLog(&entry, pending.decision, pending.note)
+		applyOutcomeToProxyLog(&entry, pending.decision, pending.note, pending.upstreamStatus)
 	}
-	// 原地移位：单次追加不分配新切片，避免高并发下反复复制整段日志。
-	if len(proxyLogs) < maxLogs {
+	entry.Original, entry.origHash = internProxyLogTextLocked(entry.Original)
+	if entry.Compiled == entry.Original {
+		entry.Compiled = entry.Original
+		entry.compHash = ""
+		if entry.origHash != "" {
+			if ref := proxyLogTextPool[entry.origHash]; ref != nil {
+				ref.refs++
+				entry.compHash = entry.origHash
+			}
+		}
+	} else {
+		entry.Compiled, entry.compHash = internProxyLogTextLocked(entry.Compiled)
+	}
+	limitEntries := proxyLogsMaxEntries
+	if limitEntries <= 0 {
+		limitEntries = maxLogs
+	}
+	// 原地移位：单次追加不分配新切片，避免高并发下反复复制整段日志；淘汰最旧条时释放共享文本引用。
+	if len(proxyLogs) < limitEntries {
 		proxyLogs = append(proxyLogs, ProxyLog{})
+	} else {
+		releaseProxyLogEntryLocked(proxyLogs[len(proxyLogs)-1])
 	}
 	copy(proxyLogs[1:], proxyLogs[:len(proxyLogs)-1])
 	proxyLogs[0] = entry
+	histEntry := entry
+	enforceProxyLogMemoryBudgetLocked()
+	logsMutex.Unlock()
+
+	recordProxyAuditHistory(histEntry)
 }
 
 func appendProxyLog(entry ProxyLog) {
@@ -425,7 +814,11 @@ func applyUpstreamUsageDetails(logIDs []string, estOrigTotal, estCompTotal int, 
 }
 
 func markProxyLogsUpstreamOutcome(logIDs []string, decision, note string) {
-	if len(logIDs) == 0 || decision == "" {
+	markProxyLogsUpstreamOutcomeWithStatus(logIDs, decision, note, 0)
+}
+
+func markProxyLogsUpstreamOutcomeWithStatus(logIDs []string, decision, note string, upstreamStatus int) {
+	if len(logIDs) == 0 || (decision == "" && upstreamStatus <= 0) {
 		return
 	}
 	if logRedactAsync.Load() && logRedactQueue != nil {
@@ -438,6 +831,7 @@ func markProxyLogsUpstreamOutcome(logIDs []string, decision, note string) {
 				logIDs:          idsCopy,
 				outcomeDecision: decision,
 				outcomeNote:     note,
+				outcomeStatus:   upstreamStatus,
 				reservedBytes:   evBytes,
 			}:
 				return
@@ -448,11 +842,15 @@ func markProxyLogsUpstreamOutcome(logIDs []string, decision, note string) {
 			logRedactQueueBytes.Add(-evBytes)
 		}
 	}
-	markProxyLogsUpstreamOutcomeSync(logIDs, decision, note)
+	markProxyLogsUpstreamOutcomeWithStatusSync(logIDs, decision, note, upstreamStatus)
 }
 
 func markProxyLogsUpstreamOutcomeSync(logIDs []string, decision, note string) {
-	if len(logIDs) == 0 || decision == "" {
+	markProxyLogsUpstreamOutcomeWithStatusSync(logIDs, decision, note, 0)
+}
+
+func markProxyLogsUpstreamOutcomeWithStatusSync(logIDs []string, decision, note string, upstreamStatus int) {
+	if len(logIDs) == 0 || (decision == "" && upstreamStatus <= 0) {
 		return
 	}
 	idSet := make(map[string]bool, len(logIDs))
@@ -460,7 +858,6 @@ func markProxyLogsUpstreamOutcomeSync(logIDs []string, decision, note string) {
 		idSet[id] = true
 	}
 	logsMutex.Lock()
-	defer logsMutex.Unlock()
 	matched := make(map[string]bool, len(logIDs))
 	for i := range proxyLogs {
 		id := proxyLogs[i].ID
@@ -468,7 +865,7 @@ func markProxyLogsUpstreamOutcomeSync(logIDs []string, decision, note string) {
 			continue
 		}
 		matched[id] = true
-		applyOutcomeToProxyLog(&proxyLogs[i], decision, note)
+		applyOutcomeToProxyLog(&proxyLogs[i], decision, note, upstreamStatus)
 	}
 	// If an async append for an ID is still in flight on logRedactQueue, stash the
 	// terminal outcome so insertProxyLog applies it atomically when the entry lands.
@@ -485,7 +882,15 @@ func markProxyLogsUpstreamOutcomeSync(logIDs []string, decision, note string) {
 			}
 			pendingLogOutcomeOrder = append(pendingLogOutcomeOrder, id)
 		}
-		pendingLogOutcomes[id] = pendingLogOutcome{decision: decision, note: note}
+		prev := pendingLogOutcomes[id]
+		if decision != "" {
+			prev.decision = decision
+			prev.note = note
+		}
+		if upstreamStatus > 0 {
+			prev.upstreamStatus = upstreamStatus
+		}
+		pendingLogOutcomes[id] = prev
 	}
 	if len(pendingLogOutcomeOrder) > maxPendingLogOutcomes*2 {
 		compacted := pendingLogOutcomeOrder[:0]
@@ -496,6 +901,9 @@ func markProxyLogsUpstreamOutcomeSync(logIDs []string, decision, note string) {
 		}
 		pendingLogOutcomeOrder = compacted
 	}
+	logsMutex.Unlock()
+
+	updateProxyAuditHistoryOutcome(logIDs, decision, note, upstreamStatus)
 }
 
 func applyUpstreamUsageSync(logIDs []string, estOrigTotal, estCompTotal int, usage proxyUpstreamUsage) {
@@ -517,7 +925,6 @@ func applyUpstreamUsageSync(logIDs []string, estOrigTotal, estCompTotal int, usa
 	}
 
 	logsMutex.Lock()
-	defer logsMutex.Unlock()
 	for i := range proxyLogs {
 		if idSet[proxyLogs[i].ID] {
 			proxyLogs[i].RealPromptTokens = usage.PromptTokens
@@ -527,4 +934,383 @@ func applyUpstreamUsageSync(logIDs []string, estOrigTotal, estCompTotal int, usa
 			proxyLogs[i].RealBillingRatio = usageTag
 		}
 	}
+	logsMutex.Unlock()
+
+	updateProxyAuditHistoryUsage(logIDs, estOrigTotal, estCompTotal, usage)
+}
+
+type proxyPromptSegment struct {
+	role string
+	text string
+}
+
+func appendPromptSegment(out *[]proxyPromptSegment, role, text string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	*out = append(*out, proxyPromptSegment{role: role, text: text})
+}
+
+func collectPromptTextFromContent(role string, content any, out *[]proxyPromptSegment) {
+	switch c := content.(type) {
+	case string:
+		appendPromptSegment(out, role, c)
+	case []any:
+		for _, part := range c {
+			pm, ok := part.(map[string]any)
+			if !ok {
+				continue
+			}
+			pt, _ := pm["type"].(string)
+			if pt == "text" || pt == "input_text" {
+				if txt, ok := pm["text"].(string); ok {
+					appendPromptSegment(out, role, txt)
+				}
+			}
+		}
+	}
+}
+
+func formatPromptSegment(seg proxyPromptSegment) string {
+	return "[" + seg.role + "]\n" + seg.text
+}
+
+func extractProxyPromptSegments(protocol string, payload map[string]any) (primary []proxyPromptSegment, fallback []proxyPromptSegment) {
+	if payload == nil {
+		return nil, nil
+	}
+	switch protocol {
+	case "anthropic":
+		collectPromptTextFromContent("system", payload["system"], &primary)
+		if msgs, ok := payload["messages"].([]any); ok {
+			for _, m := range msgs {
+				mm, ok := m.(map[string]any)
+				if !ok {
+					continue
+				}
+				role, _ := mm["role"].(string)
+				if role != "user" {
+					continue
+				}
+				collectPromptTextFromContent("user", mm["content"], &primary)
+				if parts, ok := mm["content"].([]any); ok {
+					for _, part := range parts {
+						if pm, ok := part.(map[string]any); ok && pm["type"] == "tool_result" {
+							collectPromptTextFromContent("tool_result", pm["content"], &fallback)
+						}
+					}
+				}
+			}
+		}
+	case "gemini":
+		for _, sysKey := range []string{"systemInstruction", "system_instruction"} {
+			if sysObj, ok := payload[sysKey].(map[string]any); ok {
+				if parts, ok := sysObj["parts"].([]any); ok {
+					for _, rawPart := range parts {
+						if pm, ok := rawPart.(map[string]any); ok {
+							if txt, ok := geminiPartIsText(pm); ok {
+								appendPromptSegment(&primary, "system", txt)
+							}
+						}
+					}
+				}
+			}
+		}
+		if contents, ok := payload["contents"].([]any); ok {
+			for _, rawItem := range contents {
+				im, ok := rawItem.(map[string]any)
+				if !ok {
+					continue
+				}
+				role, _ := im["role"].(string)
+				if role != "" && role != "user" {
+					continue
+				}
+				if parts, ok := im["parts"].([]any); ok {
+					for _, rawPart := range parts {
+						pm, ok := rawPart.(map[string]any)
+						if !ok {
+							continue
+						}
+						if txt, ok := geminiPartIsText(pm); ok {
+							appendPromptSegment(&primary, "user", txt)
+							continue
+						}
+						fnResp, ok := pm["functionResponse"].(map[string]any)
+						if !ok {
+							fnResp, ok = pm["function_response"].(map[string]any)
+						}
+						if ok {
+							if respObj, ok := fnResp["response"].(map[string]any); ok {
+								if raw, err := json.Marshal(respObj); err == nil {
+									appendPromptSegment(&fallback, "tool_result", string(raw))
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	default: // openai (/v1/chat/completions & /v1/responses)
+		if instr, ok := payload["instructions"].(string); ok {
+			appendPromptSegment(&primary, "system", instr)
+		}
+		switch inputVal := payload["input"].(type) {
+		case string:
+			appendPromptSegment(&primary, "user", inputVal)
+		case []any:
+			for _, item := range inputVal {
+				im, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				itemType, _ := im["type"].(string)
+				if itemType == "function_call_output" {
+					collectPromptTextFromContent("tool_result", im["output"], &fallback)
+					continue
+				}
+				if itemType != "" && itemType != "message" {
+					continue
+				}
+				role, _ := im["role"].(string)
+				if role == "system" || role == "developer" || role == "user" {
+					collectPromptTextFromContent(role, im["content"], &primary)
+				}
+			}
+		}
+		if msgs, ok := payload["messages"].([]any); ok {
+			for _, m := range msgs {
+				mm, ok := m.(map[string]any)
+				if !ok {
+					continue
+				}
+				role, _ := mm["role"].(string)
+				switch role {
+				case "system", "developer", "user":
+					collectPromptTextFromContent(role, mm["content"], &primary)
+				case "tool":
+					collectPromptTextFromContent("tool_result", mm["content"], &fallback)
+				}
+			}
+		}
+	}
+	return primary, fallback
+}
+
+// extractProxyPromptSnapshot extracts a bounded, human-readable snapshot of the
+// incoming prompt text from a structured proxy request so passthrough / cache-protected
+// requests still appear in 「透明代理 → 拦截记录」 with original vs forwarded text.
+func extractProxyPromptSnapshot(protocol string, payload map[string]any) (string, string) {
+	if payload == nil {
+		return "request", "(空请求体)"
+	}
+	primary, fallback := extractProxyPromptSegments(protocol, payload)
+
+	segs := primary
+	if len(segs) == 0 {
+		segs = fallback
+	}
+	if len(segs) == 0 {
+		return "request", "(本次请求不包含可展示的文本提示词，例如仅含图片或工具调用结构)"
+	}
+
+	role := segs[0].role
+	for _, s := range segs[1:] {
+		if s.role != role {
+			role = "request"
+			break
+		}
+	}
+	if len(segs) == 1 {
+		return role, segs[0].text
+	}
+
+	// Build a head+tail bounded snapshot within maxProxyLogTextBytes so long
+	// multi-turn sessions retain both leading instructions and latest user turns.
+	const sep = "\n\n"
+	totalLen := 0
+	for i, s := range segs {
+		if i > 0 {
+			totalLen += len(sep)
+		}
+		totalLen += len(s.role) + 3 + len(s.text)
+	}
+	if totalLen <= maxProxyLogTextBytes {
+		var b strings.Builder
+		b.Grow(totalLen)
+		for i, s := range segs {
+			if i > 0 {
+				b.WriteString(sep)
+			}
+			b.WriteString(formatPromptSegment(s))
+		}
+		return role, b.String()
+	}
+
+	headBudget := maxProxyLogTextBytes / 2
+	tailBudget := maxProxyLogTextBytes - headBudget - 128
+	var headParts []string
+	headUsed := 0
+	headEnd := 0
+	for headEnd < len(segs)-1 {
+		part := formatPromptSegment(segs[headEnd])
+		extra := len(part)
+		if len(headParts) > 0 {
+			extra += len(sep)
+		}
+		if headUsed+extra > headBudget {
+			if len(headParts) == 0 {
+				headParts = append(headParts, truncateProxyLogText(part, headBudget))
+				headEnd++
+			}
+			break
+		}
+		headParts = append(headParts, part)
+		headUsed += extra
+		headEnd++
+	}
+
+	var tailPartsRev []string
+	tailUsed := 0
+	tailStart := len(segs)
+	for tailStart > headEnd {
+		part := formatPromptSegment(segs[tailStart-1])
+		extra := len(part)
+		if len(tailPartsRev) > 0 {
+			extra += len(sep)
+		}
+		if tailUsed+extra > tailBudget {
+			if len(tailPartsRev) == 0 {
+				tailPartsRev = append(tailPartsRev, truncateProxyLogText(part, tailBudget))
+				tailStart--
+			}
+			break
+		}
+		tailPartsRev = append(tailPartsRev, part)
+		tailUsed += extra
+		tailStart--
+	}
+
+	var parts []string
+	parts = append(parts, headParts...)
+	if omitted := tailStart - headEnd; omitted > 0 {
+		parts = append(parts, fmt.Sprintf("...[中间省略 %d 条历史文本块]...", omitted))
+	}
+	for i := len(tailPartsRev) - 1; i >= 0; i-- {
+		parts = append(parts, tailPartsRev[i])
+	}
+	return role, strings.Join(parts, sep)
+}
+
+func isPayloadCacheProtected(protocol string, payload map[string]any, skipCache bool) bool {
+	if !skipCache || payload == nil {
+		return false
+	}
+	if protocol == "gemini" {
+		if s, ok := payload["cachedContent"].(string); ok && strings.TrimSpace(s) != "" {
+			return true
+		}
+		if s, ok := payload["cached_content"].(string); ok && strings.TrimSpace(s) != "" {
+			return true
+		}
+		return false
+	}
+	if hasCacheControl(payload) {
+		return true
+	}
+	if protocol == "openai" && hasOpenAIPromptCacheKey(payload) {
+		return true
+	}
+	if sysSlice, ok := payload["system"].([]any); ok {
+		for _, block := range sysSlice {
+			if bm, ok := block.(map[string]any); ok && hasCacheControl(bm) {
+				return true
+			}
+		}
+	}
+	for _, listKey := range []string{"messages", "input", "tools"} {
+		if items, ok := payload[listKey].([]any); ok {
+			for _, item := range items {
+				if im, ok := item.(map[string]any); ok && messageHasCacheControl(im) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func payloadHasDeveloperMessage(payload map[string]any) bool {
+	if payload == nil {
+		return false
+	}
+	for _, listKey := range []string{"messages", "input"} {
+		if items, ok := payload[listKey].([]any); ok {
+			for _, item := range items {
+				if im, ok := item.(map[string]any); ok {
+					if role, _ := im["role"].(string); role == "developer" {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func detectProxyPassthroughReason(protocol string, payload map[string]any, blocks []proxyTextBlock, skipCache, compressDeveloper, budgetExceeded, circuitOpen bool, policy proxyPolicySnapshot) (decision, strategy, reason string) {
+	if budgetExceeded {
+		return "budget_timeout", "budget_timeout", "编译预算耗尽，已回退原文并直通上游"
+	}
+	if isPayloadCacheProtected(protocol, payload, skipCache) {
+		return "kept_original", "cache_protected", "已开启「保护 cache_control / prompt_cache_key」：为避免破坏上游 Prompt Cache 前缀，已保留原文直通（如需压缩可在代理策略中关闭该选项）"
+	}
+	if circuitOpen {
+		msg := "编译熔断器处于 OPEN 状态，已跳过编译并保留原文直通（请检查模型配置后点击「立即恢复编译」）"
+		if lastErr, _ := compilerCB.Status()["last_error"].(string); lastErr != "" {
+			msg += "；最近错误：" + lastErr
+		}
+		return "kept_original", "circuit_open", msg
+	}
+	nonLocalCount := 0
+	shortCount := 0
+	nonProseCount := 0
+	for _, b := range blocks {
+		if b.localOnly {
+			continue
+		}
+		nonLocalCount++
+		if utf8.RuneCountInString(strings.TrimSpace(b.text)) < policy.MinRunes {
+			shortCount++
+		} else if policy.SkipNonProse && isNonProsePayload(b.text) {
+			nonProseCount++
+		}
+	}
+	if nonLocalCount > 0 && shortCount == nonLocalCount {
+		return "kept_original", "short_prompt", fmt.Sprintf("提示词长度低于最小压缩阈值（%d 字符），已保留原文直通", policy.MinRunes)
+	}
+	if nonLocalCount > 0 && shortCount+nonProseCount == nonLocalCount {
+		return "kept_original", "non_prose", "纯 JSON 或代码块载荷，本地跳过编译并保留原文直通"
+	}
+	if !compressDeveloper && payloadHasDeveloperMessage(payload) {
+		return "kept_original", "developer_skipped", "请求包含 developer 角色消息且当前未开启「压缩 developer」，已保留原文直通"
+	}
+	if len(blocks) == 0 {
+		if primary, _ := extractProxyPromptSegments(protocol, payload); len(primary) > 0 {
+			allShort := true
+			for _, seg := range primary {
+				if utf8.RuneCountInString(strings.TrimSpace(seg.text)) >= policy.MinRunes {
+					allShort = false
+					break
+				}
+			}
+			if allShort {
+				return "kept_original", "short_prompt", fmt.Sprintf("提示词长度低于最小压缩阈值（%d 字符），已保留原文直通", policy.MinRunes)
+			}
+		}
+	}
+	if len(blocks) > 0 {
+		return "kept_original", "passthrough", "历史工具输出无需瘦身或无可省空间，已保留原文直通"
+	}
+	return "kept_original", "passthrough", "本次请求无满足压缩条件的文本块，已保留原文直通"
 }

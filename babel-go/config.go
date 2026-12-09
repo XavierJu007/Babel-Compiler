@@ -78,6 +78,7 @@ func defaultProfile() Profile {
 		TokenEncoding:     os.Getenv("BABEL_TOKEN_ENCODING"),
 		ValidationMode:    os.Getenv("BABEL_VALIDATION_MODE"),
 		AuditProfile:      os.Getenv("BABEL_AUDIT_PROFILE"),
+		FallbackProfile:   os.Getenv("BABEL_FALLBACK_PROFILE"),
 		DisableThinking:   parseProxyBool(os.Getenv("BABEL_DISABLE_THINKING"), false),
 		ReasoningEffort:   os.Getenv("BABEL_REASONING_EFFORT"),
 	}

@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -23,13 +22,16 @@ var (
 	proxyCompileBudget          time.Duration
 	proxyAsyncWarmup            bool
 	proxySkipCacheControl       bool
-	proxyCompressDeveloper      bool
-	proxyCompressToolResults    bool
-	proxyValidationCachePersist bool
+	proxyCompressDeveloper        bool
+	proxyCompressToolResults      bool
+	proxyValidationCachePersist   bool
+	proxyAutoRepairLiterals       bool
+	proxyCompressToolDescriptions bool
+	proxyToolResultDistill        = "off"
 	proxyMinRunes               = 35
 	proxySkipNonProse       bool
 	proxyLocalFastPath      bool
-	proxyWarmupWorkers      = 2
+	proxyWarmupWorkers      = defaultProxyMaxConcurrency
 	// proxyDefaultDomains 与 proxyToolResultKeepRecent 为包级保守默认（nil / 2），
 	// 仅在 startServer / configureProxySpeedDefaults() 启动服务端默认值后默认激活 ["auto"] / 2。
 	proxyDefaultDomains       []string
@@ -45,9 +47,14 @@ const (
 	proxyNegativeCacheCapacity   = 2000
 	proxyWarmupSeenCapacity      = 4096
 	proxyWarmupSeenTTL           = 30 * time.Minute
-	shadowWarmupQueueSize        = 256
-	shadowWarmupTimeout          = 45 * time.Second
-	shadowWarmupWorkers          = 2
+	shadowWarmupQueueSize         = 256
+	shadowWarmupTimeout           = 90 * time.Second
+	shadowWarmupQueueWaitTimeout  = 45 * time.Second
+	shadowWarmupStaleLowWait      = 60 * time.Second
+	defaultWarmupInitConcurrency  = 4
+	warmupFailCooldown            = 60 * time.Second
+	warmupRateLimitCooldown       = 15 * time.Second
+	warmupFailCacheCapacity       = 1024
 )
 
 // parseProxyDuration 接受 "0"/"off" 与 Go duration（10m、30s）。
@@ -73,6 +80,23 @@ func parseProxyBool(raw string, fallback bool) bool {
 		return false
 	default:
 		return fallback
+	}
+}
+
+// normalizeToolResultDistillMode 解析历史工具结果蒸馏模式：
+// ""/"off"/"0"/"false"/"no" -> "off"（默认保守，不改写结构）
+// "epoch"/"batch"/"1"/"true"/"yes"/"on" -> "epoch"（每 4 个历史批次分代固化，兼顾前缀缓存）
+// "aggressive"/"always"/"immediate" -> "aggressive"（实时逐轮蒸馏）
+func normalizeToolResultDistillMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "off", "0", "false", "no":
+		return "off", nil
+	case "epoch", "batch", "1", "true", "yes", "on":
+		return "epoch", nil
+	case "aggressive", "always", "immediate":
+		return "aggressive", nil
+	default:
+		return "", fmt.Errorf("无效的历史工具结果蒸馏模式: %q（仅支持 off / epoch / aggressive）", raw)
 	}
 }
 
@@ -202,6 +226,25 @@ func configureProxySpeedDefaults() {
 	} else {
 		proxyCompressToolResults = true
 	}
+	if raw, ok := os.LookupEnv("BABEL_PROXY_AUTO_REPAIR_LITERALS"); ok {
+		proxyAutoRepairLiterals = parseProxyBool(raw, false)
+	} else {
+		proxyAutoRepairLiterals = false
+	}
+	if raw, ok := os.LookupEnv("BABEL_PROXY_COMPRESS_TOOL_DESCRIPTIONS"); ok {
+		proxyCompressToolDescriptions = parseProxyBool(raw, false)
+	} else {
+		proxyCompressToolDescriptions = false
+	}
+	if raw, ok := os.LookupEnv("BABEL_PROXY_TOOL_RESULT_DISTILL"); ok {
+		if mode, err := normalizeToolResultDistillMode(raw); err == nil {
+			proxyToolResultDistill = mode
+		} else {
+			proxyToolResultDistill = "off"
+		}
+	} else {
+		proxyToolResultDistill = "off"
+	}
 	if raw, ok := os.LookupEnv("BABEL_PROXY_WARMUP_USER_MIN_HITS"); ok {
 		if value, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && value >= 0 {
 			proxyWarmupUserMinHits = value
@@ -211,68 +254,79 @@ func configureProxySpeedDefaults() {
 	} else {
 		proxyWarmupUserMinHits = 2
 	}
-	// 预热 worker 数量：默认 min(8, max(2, 全局槽位/2))，可按环境变量覆盖。
+	// 预热 worker 池上限与全局编译并发上限对齐（默认 16），实际并发度由 AIMD 自适应控制器
+	// 在 [1, maxLimit] 之间按延迟/背压动态扩缩，高并发云端或 vLLM 集群可自动跑满，拥塞时平滑收缩。
+	maxWarmup := defaultProxyMaxConcurrency
+	if proxyCompileSem != nil && cap(proxyCompileSem.slots) > 0 {
+		maxWarmup = cap(proxyCompileSem.slots)
+	}
 	if raw, ok := os.LookupEnv("BABEL_PROXY_WARMUP_WORKERS"); ok {
 		if value, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && value > 0 {
-			proxyWarmupWorkers = value
+			maxWarmup = clampInt(value, 1, 64)
 		}
-	} else {
-		workers := proxyCompileSem.Status()["limit"] / 2
-		if workers < 2 {
-			workers = 2
-		}
-		if workers > 8 {
-			workers = 8
-		}
-		proxyWarmupWorkers = workers
 	}
+	proxyWarmupWorkers = maxWarmup
+	warmupLimiter.Configure(1, clampInt(defaultWarmupInitConcurrency, 1, maxWarmup), maxWarmup)
 }
 
 type proxyPolicySnapshot struct {
-	DryRun               bool
-	SkipCacheControl     bool
-	CompressDeveloper    bool
-	CompressToolResults  bool
-	AsyncWarmup          bool
-	SkipNonProse         bool
-	LocalFastPath        bool
-	CompileBudget        time.Duration
-	WarmupUserMinHits    int
-	MinRunes             int
-	DefaultDomains       []string
-	ToolResultKeepRecent int
+	DryRun                   bool
+	SkipCacheControl         bool
+	CompressDeveloper        bool
+	CompressToolResults      bool
+	AutoRepairLiterals       bool
+	CompressToolDescriptions bool
+	ToolResultDistill        string
+	AsyncWarmup              bool
+	SkipNonProse             bool
+	LocalFastPath            bool
+	CompileBudget            time.Duration
+	WarmupUserMinHits        int
+	MinRunes                 int
+	DefaultDomains           []string
+	ToolResultKeepRecent     int
 }
 
 func snapshotProxyPolicy() proxyPolicySnapshot {
 	proxyPolicyMu.RLock()
 	defer proxyPolicyMu.RUnlock()
+	distillMode := proxyToolResultDistill
+	if distillMode == "" {
+		distillMode = "off"
+	}
 	return proxyPolicySnapshot{
-		DryRun:               proxyDryRun,
-		SkipCacheControl:     proxySkipCacheControl,
-		CompressDeveloper:    proxyCompressDeveloper,
-		CompressToolResults:  proxyCompressToolResults,
-		AsyncWarmup:          proxyAsyncWarmup,
-		SkipNonProse:         proxySkipNonProse,
-		LocalFastPath:        proxyLocalFastPath,
-		CompileBudget:        proxyCompileBudget,
-		WarmupUserMinHits:    proxyWarmupUserMinHits,
-		MinRunes:             proxyMinRunes,
-		DefaultDomains:       append([]string(nil), proxyDefaultDomains...),
-		ToolResultKeepRecent: proxyToolResultKeepRecent,
+		DryRun:                   proxyDryRun,
+		SkipCacheControl:         proxySkipCacheControl,
+		CompressDeveloper:        proxyCompressDeveloper,
+		CompressToolResults:      proxyCompressToolResults,
+		AutoRepairLiterals:       proxyAutoRepairLiterals,
+		CompressToolDescriptions: proxyCompressToolDescriptions,
+		ToolResultDistill:        distillMode,
+		AsyncWarmup:              proxyAsyncWarmup,
+		SkipNonProse:             proxySkipNonProse,
+		LocalFastPath:            proxyLocalFastPath,
+		CompileBudget:            proxyCompileBudget,
+		WarmupUserMinHits:        proxyWarmupUserMinHits,
+		MinRunes:                 proxyMinRunes,
+		DefaultDomains:           append([]string(nil), proxyDefaultDomains...),
+		ToolResultKeepRecent:     proxyToolResultKeepRecent,
 	}
 }
 
 type proxyPolicyPatch struct {
-	DryRun               *bool
-	SkipCacheControl     *bool
-	CompressDeveloper    *bool
-	CompressToolResults  *bool
-	AsyncWarmup          *bool
-	LocalFastPath        *bool
-	CompileBudget        *string
-	WarmupUserMinHits    *int
-	DefaultDomains       *string
-	ToolResultKeepRecent *int
+	DryRun                   *bool
+	SkipCacheControl         *bool
+	CompressDeveloper        *bool
+	CompressToolResults      *bool
+	AutoRepairLiterals       *bool
+	CompressToolDescriptions *bool
+	ToolResultDistill        *string
+	AsyncWarmup              *bool
+	LocalFastPath            *bool
+	CompileBudget            *string
+	WarmupUserMinHits        *int
+	DefaultDomains           *string
+	ToolResultKeepRecent     *int
 }
 
 func parseStrictProxyDuration(raw string) (time.Duration, error) {
@@ -311,6 +365,14 @@ func updateProxyPolicy(patch proxyPolicyPatch) error {
 			return err
 		}
 	}
+	var parsedDistill string
+	if patch.ToolResultDistill != nil {
+		var err error
+		parsedDistill, err = normalizeToolResultDistillMode(*patch.ToolResultDistill)
+		if err != nil {
+			return err
+		}
+	}
 	proxyPolicyMu.Lock()
 	defer proxyPolicyMu.Unlock()
 	if patch.DryRun != nil {
@@ -324,6 +386,15 @@ func updateProxyPolicy(patch proxyPolicyPatch) error {
 	}
 	if patch.CompressToolResults != nil {
 		proxyCompressToolResults = *patch.CompressToolResults
+	}
+	if patch.AutoRepairLiterals != nil {
+		proxyAutoRepairLiterals = *patch.AutoRepairLiterals
+	}
+	if patch.CompressToolDescriptions != nil {
+		proxyCompressToolDescriptions = *patch.CompressToolDescriptions
+	}
+	if patch.ToolResultDistill != nil {
+		proxyToolResultDistill = parsedDistill
 	}
 	if patch.AsyncWarmup != nil {
 		proxyAsyncWarmup = *patch.AsyncWarmup
@@ -368,9 +439,12 @@ func proxySpeedSummary() map[string]any {
 		"async_warmup":             snap.AsyncWarmup,
 		"skip_cache_control":       snap.SkipCacheControl,
 		"validation_cache_persist": proxyValidationCachePersist,
-		"compress_developer":       snap.CompressDeveloper,
-		"compress_tool_results":    snap.CompressToolResults,
-		"warmup_user_min_hits":     snap.WarmupUserMinHits,
+		"compress_developer":         snap.CompressDeveloper,
+		"compress_tool_results":      snap.CompressToolResults,
+		"auto_repair_literals":       snap.AutoRepairLiterals,
+		"compress_tool_descriptions": snap.CompressToolDescriptions,
+		"tool_result_distill":        snap.ToolResultDistill,
+		"warmup_user_min_hits":       snap.WarmupUserMinHits,
 		"min_runes":                snap.MinRunes,
 		"skip_non_prose":           snap.SkipNonProse,
 		"local_fast_path":          snap.LocalFastPath,
@@ -400,32 +474,175 @@ func isNonProsePayload(text string) bool {
 	return false
 }
 
-// ==================== Shadow 预热 ====================
+// ==================== Shadow 预热（优先级队列 + AIMD 自适应并发 + 溢出/故障转移） ====================
 
-const maxShadowWarmupQueueBytes = 16 * 1024 * 1024
+const maxShadowWarmupQueueBytes = 32 * 1024 * 1024
 
 type shadowWarmupJob struct {
-	protocol      string
-	role          string
-	text          string
-	profile       Profile
-	dialect       Dialect
-	keywords      []string
-	domains       []string
-	cacheKey      string
-	reservedBytes int64
+	protocol           string
+	role               string
+	text               string
+	profile            Profile
+	cfg                *Config
+	dialect            Dialect
+	keywords           []string
+	domains            []string
+	cacheKey           string
+	autoRepairLiterals bool
+	reservedBytes      int64
+	enqueuedAt         time.Time
+}
+
+// warmupPriorityForRole orders high-reuse prefixes ahead of one-off user turns:
+// 0 = system/developer (highest), 1 = tool schemas, 2 = user/other.
+func warmupPriorityForRole(role string) int {
+	lower := strings.ToLower(strings.TrimSpace(role))
+	switch {
+	case lower == "system" || lower == "developer":
+		return 0
+	case strings.HasPrefix(lower, "tool"):
+		return 1
+	default:
+		return 2
+	}
+}
+
+type shadowWarmupPriorityQueue struct {
+	mu         sync.Mutex
+	cond       *sync.Cond
+	buckets    [3][]shadowWarmupJob
+	totalItems int
+	totalBytes int64
+	maxItems   int
+	maxBytes   int64
+}
+
+func newShadowWarmupPriorityQueue(maxItems int, maxBytes int64) *shadowWarmupPriorityQueue {
+	q := &shadowWarmupPriorityQueue{
+		maxItems: maxItems,
+		maxBytes: maxBytes,
+	}
+	q.cond = sync.NewCond(&q.mu)
+	return q
+}
+
+// Enqueue inserts a warmup job in its priority tier, shedding oldest strictly
+// lower-priority jobs first if capacity or byte budget would be exceeded.
+func (q *shadowWarmupPriorityQueue) Enqueue(job shadowWarmupJob) (accepted bool, evicted []shadowWarmupJob) {
+	prio := warmupPriorityForRole(job.role)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for q.totalItems >= q.maxItems || q.totalBytes+job.reservedBytes > q.maxBytes {
+		shed := false
+		for tier := 2; tier > prio; tier-- {
+			if len(q.buckets[tier]) > 0 {
+				victim := q.buckets[tier][0]
+				q.buckets[tier] = q.buckets[tier][1:]
+				q.totalItems--
+				q.totalBytes -= victim.reservedBytes
+				if q.totalBytes < 0 {
+					q.totalBytes = 0
+				}
+				evicted = append(evicted, victim)
+				shed = true
+				break
+			}
+		}
+		if !shed {
+			return false, evicted
+		}
+	}
+	q.buckets[prio] = append(q.buckets[prio], job)
+	q.totalItems++
+	q.totalBytes += job.reservedBytes
+	q.cond.Signal()
+	return true, evicted
+}
+
+func (q *shadowWarmupPriorityQueue) Pop() shadowWarmupJob {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for q.totalItems == 0 {
+		q.cond.Wait()
+	}
+	for tier := 0; tier < 3; tier++ {
+		if len(q.buckets[tier]) > 0 {
+			job := q.buckets[tier][0]
+			q.buckets[tier] = q.buckets[tier][1:]
+			q.totalItems--
+			q.totalBytes -= job.reservedBytes
+			if q.totalBytes < 0 {
+				q.totalBytes = 0
+			}
+			return job
+		}
+	}
+	return shadowWarmupJob{}
+}
+
+func (q *shadowWarmupPriorityQueue) Depth() (total, high, med, low int, bytes int64) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.totalItems, len(q.buckets[0]), len(q.buckets[1]), len(q.buckets[2]), q.totalBytes
 }
 
 var (
-	shadowWarmupOnce       sync.Once
-	shadowWarmupQueue      chan shadowWarmupJob
-	shadowWarmupFlight     sync.Map
-	shadowWarmupPending    sync.WaitGroup
-	shadowWarmupQueueBytes atomic.Int64
+	shadowWarmupOnce    sync.Once
+	shadowWarmupPQ      = newShadowWarmupPriorityQueue(shadowWarmupQueueSize, maxShadowWarmupQueueBytes)
+	shadowWarmupFlight  sync.Map
+	shadowWarmupPending sync.WaitGroup
+	warmupLimiter       = newAdaptiveConcurrencyLimiter(1, defaultWarmupInitConcurrency, defaultProxyMaxConcurrency)
 
 	warmupSeenMu    sync.Mutex
 	warmupSeenCache = newTTLLRU[string, int](proxyWarmupSeenCapacity)
+
+	warmupFailMu    sync.Mutex
+	warmupFailCache = newTTLLRU[string, string](warmupFailCacheCapacity)
 )
+
+func proxyAdaptiveConcurrencyStatus() map[string]any {
+	st := warmupLimiter.Status()
+	total, high, med, low, qBytes := shadowWarmupPQ.Depth()
+	st["queue_depth"] = total
+	st["queue_high"] = high
+	st["queue_medium"] = med
+	st["queue_low"] = low
+	st["queue_bytes"] = qBytes
+	st["shed_total"] = proxyMetrics.warmupShedTotal.Load()
+	st["failover_total"] = proxyMetrics.compilerFailoverTotal.Load()
+	st["chunk_singleflight_saved"] = proxyMetrics.chunkSingleflightSavedTotal.Load()
+	return st
+}
+
+func recordWarmupFailureWithTTL(key, reason string, ttl time.Duration) {
+	if key == "" {
+		return
+	}
+	if ttl <= 0 {
+		ttl = warmupFailCooldown
+	}
+	msg := sanitizeCircuitError(reason)
+	if msg == "" {
+		msg = "编译模型调用失败"
+	}
+	warmupFailMu.Lock()
+	warmupFailCache.Put(key, msg, ttl)
+	warmupFailMu.Unlock()
+}
+
+func recordWarmupFailure(key, reason string) {
+	recordWarmupFailureWithTTL(key, reason, warmupFailCooldown)
+}
+
+func getWarmupFailureReason(key string) (string, bool) {
+	if key == "" {
+		return "", false
+	}
+	warmupFailMu.Lock()
+	reason, ok := warmupFailCache.Get(key)
+	warmupFailMu.Unlock()
+	return reason, ok
+}
 
 // shouldWarmupBlock implements a frequency admission filter for async warmup:
 // high-reuse prefixes (system, tool:*) always warm immediately, while user text
@@ -454,6 +671,11 @@ func resetWarmupAdmissionCache() {
 	warmupSeenMu.Lock()
 	warmupSeenCache.Reset()
 	warmupSeenMu.Unlock()
+	warmupFailMu.Lock()
+	warmupFailCache.Reset()
+	warmupFailMu.Unlock()
+	warmupLimiter.Reset()
+	resetToolResultMemoCache()
 }
 
 // warmupStatus 区分「新入队 / 已在预热 / 队列满」：三者都意味着不能同步等待。
@@ -468,21 +690,25 @@ const (
 func startShadowWarmupWorkers() {
 	workers := proxyWarmupWorkers
 	if workers < 1 {
-		workers = 1
+		workers = defaultProxyMaxConcurrency
 	}
-	shadowWarmupQueue = make(chan shadowWarmupJob, shadowWarmupQueueSize)
 	for i := 0; i < workers; i++ {
 		go func() {
-			for job := range shadowWarmupQueue {
+			for {
+				job := shadowWarmupPQ.Pop()
 				runShadowWarmup(job)
 			}
 		}()
 	}
 }
 
-// enqueueShadowWarmup 去重后投递后台预热任务；条数或总字节超预算则丢弃，绝不阻塞请求。
+// enqueueShadowWarmup 去重后投递后台预热任务；条数或总字节超预算时优先卸载低优先级任务，绝不阻塞请求。
 func enqueueShadowWarmup(protocol, role, text string, p Profile, dialect Dialect, keywords, domains []string) warmupStatus {
-	return enqueueShadowWarmupWithKey(protocol, role, text, p, dialect, keywords, domains, "")
+	return enqueueShadowWarmupWithKeyAndConfig(protocol, role, text, p, nil, dialect, keywords, domains, "")
+}
+
+func enqueueShadowWarmupWithKey(protocol, role, text string, p Profile, dialect Dialect, keywords, domains []string, precomputedKey string) warmupStatus {
+	return enqueueShadowWarmupWithKeyAndConfig(protocol, role, text, p, nil, dialect, keywords, domains, precomputedKey)
 }
 
 func approxShadowWarmupJobBytes(job shadowWarmupJob) int64 {
@@ -491,7 +717,7 @@ func approxShadowWarmupJobBytes(job shadowWarmupJob) int64 {
 		len(job.profile.Name) + len(job.profile.APIKey) + len(job.profile.BaseURL) + len(job.profile.Model) +
 		len(job.profile.UpstreamURL) + len(job.profile.UpstreamOpenAI) + len(job.profile.UpstreamAnthropic) + len(job.profile.UpstreamGemini) +
 		len(job.profile.TokenEncoding) + len(job.profile.ValidationMode) + len(job.profile.ReaderProfile) + len(job.profile.AuditProfile) +
-		len(job.profile.ReasoningEffort) + 256)
+		len(job.profile.FallbackProfile) + len(job.profile.ReasoningEffort) + 256)
 	for _, kw := range job.keywords {
 		total += int64(len(kw)) + 16
 	}
@@ -501,7 +727,11 @@ func approxShadowWarmupJobBytes(job shadowWarmupJob) int64 {
 	return total
 }
 
-func enqueueShadowWarmupWithKey(protocol, role, text string, p Profile, dialect Dialect, keywords, domains []string, precomputedKey string) warmupStatus {
+func enqueueShadowWarmupWithKeyAndConfig(protocol, role, text string, p Profile, cfg *Config, dialect Dialect, keywords, domains []string, precomputedKey string) warmupStatus {
+	return enqueueShadowWarmupWithOptions(protocol, role, text, p, cfg, dialect, keywords, domains, precomputedKey, snapshotProxyPolicy().AutoRepairLiterals)
+}
+
+func enqueueShadowWarmupWithOptions(protocol, role, text string, p Profile, cfg *Config, dialect Dialect, keywords, domains []string, precomputedKey string, autoRepairLiterals bool) warmupStatus {
 	key := precomputedKey
 	if key == "" {
 		key = makeCacheKey(dialect, p, text)
@@ -510,26 +740,27 @@ func enqueueShadowWarmupWithKey(protocol, role, text string, p Profile, dialect 
 		// 同一文本已在预热：调用方必须继续直通，绝不能跌穿到同步编译。
 		return warmupInFlight
 	}
-	job := shadowWarmupJob{protocol: protocol, role: role, text: text, profile: p,
-		dialect: dialect, keywords: keywords, domains: domains, cacheKey: key}
-	jobBytes := approxShadowWarmupJobBytes(job)
-	if shadowWarmupQueueBytes.Add(jobBytes) > maxShadowWarmupQueueBytes {
-		shadowWarmupQueueBytes.Add(-jobBytes)
-		shadowWarmupFlight.Delete(key)
-		return warmupQueueFull
+	job := shadowWarmupJob{
+		protocol: protocol, role: role, text: text, profile: p, cfg: cfg,
+		dialect: dialect, keywords: keywords, domains: domains, cacheKey: key,
+		autoRepairLiterals: autoRepairLiterals,
+		enqueuedAt:         time.Now(),
 	}
-	job.reservedBytes = jobBytes
+	job.reservedBytes = approxShadowWarmupJobBytes(job)
 	shadowWarmupOnce.Do(startShadowWarmupWorkers)
 	shadowWarmupPending.Add(1)
-	select {
-	case shadowWarmupQueue <- job:
-		return warmupEnqueued
-	default:
+	accepted, evicted := shadowWarmupPQ.Enqueue(job)
+	for _, victim := range evicted {
+		shadowWarmupFlight.Delete(victim.cacheKey)
 		shadowWarmupPending.Done()
-		shadowWarmupQueueBytes.Add(-jobBytes)
+		proxyMetrics.warmupShedTotal.Add(1)
+	}
+	if !accepted {
+		shadowWarmupPending.Done()
 		shadowWarmupFlight.Delete(key)
 		return warmupQueueFull
 	}
+	return warmupEnqueued
 }
 
 func drainShadowWarmup(timeout time.Duration) {
@@ -546,86 +777,262 @@ func drainShadowWarmup(timeout time.Duration) {
 	}
 }
 
-func runShadowWarmup(job shadowWarmupJob) {
-	defer shadowWarmupPending.Done()
-	if job.reservedBytes > 0 {
-		defer shadowWarmupQueueBytes.Add(-job.reservedBytes)
+func executeWarmupTarget(job shadowWarmupJob, target Profile, cfg *Config, cb *CircuitBreaker, trackLimiter bool) (CompileResp, error, compilerErrorKind, bool) {
+	if !cb.CanAdmit() {
+		return CompileResp{}, nil, compilerErrNone, false
 	}
-	key := job.cacheKey
-	if key == "" {
-		key = makeCacheKey(job.dialect, job.profile, job.text)
+	allowed, probeID := cb.Acquire()
+	if !allowed {
+		return CompileResp{}, nil, compilerErrNone, false
 	}
-	defer shadowWarmupFlight.Delete(key)
 
-	// 后台任务脱离请求生命周期，避免调用方断开就丢掉预热。
-	ctx, cancel := context.WithTimeout(context.Background(), shadowWarmupTimeout)
+	// Execution timeout starts AFTER queue/limiter admission so queueing time
+	// never eats into the LLM round-trip deadline.
+	execCtx, cancel := context.WithTimeout(context.Background(), shadowWarmupTimeout)
 	defer cancel()
 
-	if compilerCB.IsOpen() {
-		return
+	targetKey := job.cacheKey
+	if target.Name != job.profile.Name || target.Model != job.profile.Model || target.BaseURL != job.profile.BaseURL {
+		targetKey = makeCacheKey(job.dialect, target, job.text)
 	}
-	allowed, probeID := compilerCB.Acquire()
-	if !allowed {
-		return
-	}
-	disableThinking := job.profile.DisableThinking
-	reasoningEffort := job.profile.ReasoningEffort
-	pCopy := job.profile
-	res, err := doCompileContext(ctx, CompileReq{
-		Profile:               job.profile.Name,
+	disableThinking := target.DisableThinking
+	reasoningEffort := target.ReasoningEffort
+	pCopy := target
+	startedAt := time.Now()
+	res, err := doCompileContext(execCtx, CompileReq{
+		Profile:               target.Name,
 		Text:                  job.text,
 		Mode:                  job.dialect.Name,
 		Domains:               job.domains,
 		StrictGate:            true,
 		Strategy:              "deep",
 		RequiredKeywords:      job.keywords,
-		APIKey:                job.profile.APIKey,
-		BaseURL:               job.profile.BaseURL,
-		Model:                 job.profile.Model,
+		APIKey:                target.APIKey,
+		BaseURL:               target.BaseURL,
+		Model:                 target.Model,
 		ParallelChunks:        true,
 		DisableThinking:       &disableThinking,
 		ReasoningEffort:       &reasoningEffort,
-		TokenEncoding:         job.profile.TokenEncoding,
-		ValidationMode:        job.profile.ValidationMode,
-		ReaderProfile:         &job.profile.ReaderProfile,
-		AuditProfile:          &job.profile.AuditProfile,
+		TokenEncoding:         target.TokenEncoding,
+		ValidationMode:        target.ValidationMode,
+		ReaderProfile:         &target.ReaderProfile,
+		AuditProfile:          &target.AuditProfile,
 		SkipAuditIfNotShorter: true,
+		AutoRepairLiterals:    job.autoRepairLiterals,
 		proxyPath:             true,
 		preparedDialect:       &job.dialect,
-		preparedCacheKey:      key,
+		preparedCacheKey:      targetKey,
+		preparedConfig:        cfg,
 		preparedProfile:       &pCopy,
 	})
+	elapsed := time.Since(startedAt)
+
 	if errors.Is(err, errProxyCompileQueueTimeout) {
-		compilerCB.ReleaseProbe(probeID)
-		return
+		cb.ReleaseProbe(probeID)
+		if trackLimiter {
+			warmupLimiter.RecordBackpressure(compilerErrTimeout)
+		}
+		return res, err, compilerErrTimeout, true
 	}
-	if ctx.Err() != nil {
-		// shadowWarmupTimeout is an internal compiler timeout, not a caller
-		// cancellation. Record failure so a stalled compiler still trips the breaker.
-		compilerCB.RecordFailure()
-		return
-	}
+
+	kind := classifyCompilerError(err, execCtx.Err())
 	storeNegative := func() {
 		if res.Stats.OriginalTokens > 0 && res.Stats.CompiledTokens >= res.Stats.OriginalTokens {
-			negativeCache.Put(negativeCacheKeyFromCandidateKey(key, job.profile.TokenEncoding), proxyNegativeCacheTTL)
+			negativeCache.Put(negativeCacheKeyFromCandidateKey(targetKey, target.TokenEncoding), proxyNegativeCacheTTL)
 		}
 	}
-	if err != nil {
-		var measurementErr *TokenMeasurementError
-		var validationErr *ValidationError
-		switch {
-		case errors.As(err, &measurementErr):
-			// 计数不可用与上游健康无关。
-			compilerCB.RecordSuccess()
-		case errors.As(err, &validationErr) && validationErr.Validation.Status == "failed":
-			// 模型可达但候选未通过检查：不计失败，只有确定性低收益才写负缓存。
-			compilerCB.RecordSuccess()
+
+	switch kind {
+	case compilerErrNone, compilerErrMeasurement:
+		cb.RecordSuccess()
+		if trackLimiter {
+			warmupLimiter.RecordSuccess(elapsed)
+		}
+		if kind == compilerErrNone {
 			storeNegative()
-		default:
-			compilerCB.RecordFailure()
+		}
+	case compilerErrValidation:
+		cb.RecordSuccess()
+		if trackLimiter {
+			warmupLimiter.RecordSuccess(elapsed)
+		}
+		storeNegative()
+	case compilerErrModelFormat:
+		// The audit/reader model responded over HTTP 200 but emitted non-conforming JSON.
+		// Treat the backend as reachable so malformed model output never contracts AIMD
+		// or opens the outage circuit breaker.
+		cb.RecordSuccess()
+	case compilerErrRateLimit:
+		// 429 means the backend is alive and throttling concurrency: shrink AIMD window
+		// and pace, without tripping the outage circuit breaker.
+		cb.ReleaseProbe(probeID)
+		proxyMetrics.compilerRateLimitTotal.Add(1)
+		if trackLimiter {
+			warmupLimiter.RecordBackpressure(compilerErrRateLimit)
+		}
+	case compilerErrCanceled:
+		cb.ReleaseProbe(probeID)
+	case compilerErrTimeout:
+		if trackLimiter {
+			warmupLimiter.RecordBackpressure(compilerErrTimeout)
+		}
+		msg := fmt.Sprintf("后台预热超时 (%s，模型 %s 无响应)", shadowWarmupTimeout, strings.TrimSpace(target.Model))
+		cb.RecordFailureWithReason(msg)
+	default:
+		if trackLimiter {
+			warmupLimiter.RecordBackpressure(kind)
+		}
+		detail := sanitizeCircuitError(err.Error())
+		if detail == "" {
+			detail = "编译或审计服务异常"
+		}
+		cb.RecordFailureWithReason(detail)
+	}
+	return res, err, kind, true
+}
+
+func runShadowWarmup(job shadowWarmupJob) {
+	defer shadowWarmupPending.Done()
+	key := job.cacheKey
+	if key == "" {
+		key = makeCacheKey(job.dialect, job.profile, job.text)
+	}
+	defer shadowWarmupFlight.Delete(key)
+
+	// Shed stale low-priority user jobs if backlog has accumulated.
+	if !job.enqueuedAt.IsZero() && warmupPriorityForRole(job.role) >= 2 && time.Since(job.enqueuedAt) > shadowWarmupStaleLowWait {
+		if total, _, _, _, _ := shadowWarmupPQ.Depth(); total > 0 {
+			proxyMetrics.warmupShedTotal.Add(1)
+			return
+		}
+	}
+
+	cfgVal := loadConfig()
+	if job.cfg != nil {
+		cfgVal = *job.cfg
+	}
+	fbProfile, hasFallback, _ := resolveFallbackProfile(cfgVal, job.profile)
+
+	logWarmupNote := func(strategy, reason string) {
+		appendProxyLog(ProxyLog{
+			ID:        fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1)),
+			Timestamp: time.Now().Format("15:04:05"),
+			Protocol:  job.protocol, Dialect: job.dialect.Name, Domains: job.domains, Role: job.role,
+			Original: job.text, Compiled: job.text,
+			Decision:         "kept_original",
+			Strategy:         strategy,
+			ValidationMethod: "none",
+			Reason:           reason,
+		})
+	}
+
+	tryFallback := func(triggerReason string) bool {
+		if !hasFallback || !fallbackCompilerCB.CanAdmit() {
+			return false
+		}
+		proxyMetrics.compilerFailoverTotal.Add(1)
+		_, fbErr, fbKind, ran := executeWarmupTarget(job, fbProfile, &cfgVal, fallbackCompilerCB, false)
+		if !ran {
+			return false
+		}
+		if fbKind == compilerErrNone || fbKind == compilerErrMeasurement {
+			return true
+		}
+		if fbKind == compilerErrValidation {
+			var validationErr *ValidationError
+			detail := ""
+			if errors.As(fbErr, &validationErr) {
+				detail = sanitizeCircuitError(strings.Join(validationErr.Validation.Issues, "; "))
+			}
+			if detail == "" && fbErr != nil {
+				detail = sanitizeCircuitError(fbErr.Error())
+			}
+			recordWarmupFailure(key, "备用编译候选未通过语义校验: "+detail)
+			logWarmupNote("warmup_rejected", fmt.Sprintf("备用方案 [%s] 预热未通过校验（%s）：%s", fbProfile.Name, triggerReason, detail))
+			return true
+		}
+		return false
+	}
+
+	// Route directly to fallback if primary circuit breaker is open/busy.
+	if !compilerCB.CanAdmit() {
+		if tryFallback("主编译熔断") {
+			return
 		}
 		return
 	}
-	compilerCB.RecordSuccess()
-	storeNegative()
+
+	// Non-blocking check against primary AIMD window: if saturated and fallback is
+	// healthy, overflow directly to fallback to aggregate multi-backend throughput.
+	releaseLimiter, acquired := warmupLimiter.TryAcquire()
+	if !acquired {
+		if hasFallback && fallbackCompilerCB.CanAdmit() {
+			if tryFallback("主编译高并发溢出分流") {
+				return
+			}
+		}
+		waitCtx, cancelWait := context.WithTimeout(context.Background(), shadowWarmupQueueWaitTimeout)
+		releaseLimiter, acquired = warmupLimiter.Acquire(waitCtx)
+		cancelWait()
+		if !acquired {
+			return
+		}
+	}
+
+	_, err, kind, ran := executeWarmupTarget(job, job.profile, &cfgVal, compilerCB, true)
+	releaseLimiter()
+	if !ran {
+		_ = tryFallback("主编译半开探针在途")
+		return
+	}
+
+	switch kind {
+	case compilerErrNone, compilerErrMeasurement, compilerErrCanceled:
+		return
+	case compilerErrValidation:
+		var validationErr *ValidationError
+		detail := ""
+		if errors.As(err, &validationErr) {
+			detail = sanitizeCircuitError(strings.Join(validationErr.Validation.Issues, "; "))
+		}
+		if detail == "" && err != nil {
+			detail = sanitizeCircuitError(err.Error())
+		}
+		recordWarmupFailure(key, "候选未通过语义校验: "+detail)
+		logWarmupNote("warmup_rejected", "后台预热候选未通过编译检查（暂冷却 60s）："+detail)
+	case compilerErrModelFormat:
+		detail := ""
+		if err != nil {
+			detail = sanitizeCircuitError(err.Error())
+		}
+		recordWarmupFailure(key, "审计响应格式异常: "+detail)
+		logWarmupNote("audit_format_error", "审计模型返回非标准 JSON（不影响熔断与并发窗口，冷却 60s 保留原文）："+detail)
+	case compilerErrRateLimit:
+		if tryFallback("主编译 429 限流") {
+			return
+		}
+		detail := sanitizeCircuitError(err.Error())
+		recordWarmupFailureWithTTL(key, "触发 429 限流，AIMD 已自动降并发退避: "+detail, warmupRateLimitCooldown)
+		logWarmupNote("warmup_rate_limited", "后台预热触发 429 限流（AIMD 已收缩并发并短暂退避，未拉闸熔断）："+detail)
+	case compilerErrTimeout:
+		if tryFallback("主编译超时") {
+			return
+		}
+		msg := fmt.Sprintf("后台预热超时 (%s，模型 %s 无响应)", shadowWarmupTimeout, strings.TrimSpace(job.profile.Model))
+		recordWarmupFailure(key, msg)
+		logWarmupNote("warmup_failed", msg)
+	default:
+		if tryFallback("主编译异常") {
+			return
+		}
+		detail := ""
+		if err != nil {
+			detail = sanitizeCircuitError(err.Error())
+		}
+		if detail == "" {
+			detail = "编译或审计服务异常"
+		}
+		recordWarmupFailure(key, detail)
+		logWarmupNote("warmup_failed", "后台预热编译失败："+detail)
+	}
 }

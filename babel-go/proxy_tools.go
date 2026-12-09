@@ -11,6 +11,8 @@ import (
 
 const (
 	minToolResultCompressRunes = 80
+	minToolDescriptionRunes    = 60
+	toolResultDistillEpoch     = 4
 	maxProxyCollectedBlocks    = 256
 	maxToolLabelBytes          = 128
 )
@@ -79,10 +81,7 @@ func protectedIndicesFromLogicalTurns(turns []logicalToolTurn, keepRecent int) m
 	return protected
 }
 
-func protectedOpenAIChatToolIndices(msgs []any, keepRecent int) map[int]bool {
-	if keepRecent <= 0 || len(msgs) == 0 {
-		return nil
-	}
+func openAIChatLogicalTurns(msgs []any) []logicalToolTurn {
 	turns := make([]logicalToolTurn, 0, len(msgs))
 	pendingBatchByID := make(map[string]int)
 	batchTurnIdx := make(map[int]int)
@@ -129,13 +128,17 @@ func protectedOpenAIChatToolIndices(msgs []any, keepRecent int) map[int]bool {
 			turns = append(turns, logicalToolTurn{indices: []int{i}})
 		}
 	}
-	return protectedIndicesFromLogicalTurns(turns, keepRecent)
+	return turns
 }
 
-func protectedResponsesToolIndices(items []any, keepRecent int) map[int]bool {
-	if keepRecent <= 0 || len(items) == 0 {
+func protectedOpenAIChatToolIndices(msgs []any, keepRecent int) map[int]bool {
+	if keepRecent <= 0 || len(msgs) == 0 {
 		return nil
 	}
+	return protectedIndicesFromLogicalTurns(openAIChatLogicalTurns(msgs), keepRecent)
+}
+
+func responsesLogicalTurns(items []any) []logicalToolTurn {
 	turns := make([]logicalToolTurn, 0, len(items))
 	pendingBatchByID := make(map[string]int)
 	batchTurnIdx := make(map[int]int)
@@ -185,13 +188,17 @@ func protectedResponsesToolIndices(items []any, keepRecent int) map[int]bool {
 			turns = append(turns, logicalToolTurn{indices: []int{i}})
 		}
 	}
-	return protectedIndicesFromLogicalTurns(turns, keepRecent)
+	return turns
 }
 
-func protectedAnthropicToolIndices(msgs []any, keepRecent int) map[int]bool {
-	if keepRecent <= 0 || len(msgs) == 0 {
+func protectedResponsesToolIndices(items []any, keepRecent int) map[int]bool {
+	if keepRecent <= 0 || len(items) == 0 {
 		return nil
 	}
+	return protectedIndicesFromLogicalTurns(responsesLogicalTurns(items), keepRecent)
+}
+
+func anthropicLogicalTurns(msgs []any) []logicalToolTurn {
 	turns := make([]logicalToolTurn, 0, len(msgs))
 	pendingBatchByID := make(map[string]int)
 	batchTurnIdx := make(map[int]int)
@@ -253,13 +260,17 @@ func protectedAnthropicToolIndices(msgs []any, keepRecent int) map[int]bool {
 		}
 		turns = append(turns, logicalToolTurn{indices: []int{i}})
 	}
-	return protectedIndicesFromLogicalTurns(turns, keepRecent)
+	return turns
 }
 
-func protectedGeminiToolIndices(contents []any, keepRecent int) map[int]bool {
-	if keepRecent <= 0 || len(contents) == 0 {
+func protectedAnthropicToolIndices(msgs []any, keepRecent int) map[int]bool {
+	if keepRecent <= 0 || len(msgs) == 0 {
 		return nil
 	}
+	return protectedIndicesFromLogicalTurns(anthropicLogicalTurns(msgs), keepRecent)
+}
+
+func geminiLogicalTurns(contents []any) []logicalToolTurn {
 	turns := make([]logicalToolTurn, 0, len(contents))
 	pendingBatchByID := make(map[string]int)
 	batchTurnIdx := make(map[int]int)
@@ -335,14 +346,68 @@ func protectedGeminiToolIndices(contents []any, keepRecent int) map[int]bool {
 		}
 		turns = append(turns, logicalToolTurn{indices: []int{i}})
 	}
-	return protectedIndicesFromLogicalTurns(turns, keepRecent)
+	return turns
+}
+
+func protectedGeminiToolIndices(contents []any, keepRecent int) map[int]bool {
+	if keepRecent <= 0 || len(contents) == 0 {
+		return nil
+	}
+	return protectedIndicesFromLogicalTurns(geminiLogicalTurns(contents), keepRecent)
+}
+
+// distillableIndicesFromLogicalTurns selects historical tool batches eligible for
+// structural distillation. In "epoch" mode it only freezes batches in completed
+// multiples of toolResultDistillEpoch (4 batches) so the upstream prompt-cache prefix
+// stays byte-stable for several turns between epoch commits.
+func distillableIndicesFromLogicalTurns(turns []logicalToolTurn, protected map[int]bool, lastCachedIdx int, mode string) map[int]bool {
+	if (mode != "epoch" && mode != "aggressive") || len(turns) == 0 {
+		return nil
+	}
+	var oldBatches []logicalToolTurn
+	for _, turn := range turns {
+		if !turn.isToolBatch || len(turn.indices) == 0 {
+			continue
+		}
+		eligible := true
+		for _, idx := range turn.indices {
+			if idx <= lastCachedIdx || protected[idx] {
+				eligible = false
+				break
+			}
+		}
+		if eligible {
+			oldBatches = append(oldBatches, turn)
+		}
+	}
+	if len(oldBatches) == 0 {
+		return nil
+	}
+	cutoff := len(oldBatches)
+	if mode == "epoch" {
+		cutoff = (len(oldBatches) / toolResultDistillEpoch) * toolResultDistillEpoch
+	}
+	if cutoff <= 0 {
+		return nil
+	}
+	distillable := make(map[int]bool, cutoff*2)
+	for _, batch := range oldBatches[:cutoff] {
+		for _, idx := range batch.indices {
+			distillable[idx] = true
+		}
+	}
+	return distillable
 }
 
 func appendProxyToolResultBlock(blocks *[]proxyTextBlock, text string, apply func(string), estOrig, estComp *int) {
-	appendProxyToolResultBlockWithEncoding(blocks, text, "", apply, estOrig, estComp)
+	appendProxyToolResultBlockWithOptions(blocks, text, "", "", apply, estOrig, estComp)
 }
 
 func appendProxyToolResultBlockWithEncoding(blocks *[]proxyTextBlock, text, encoding string, apply func(string), estOrig, estComp *int) {
+	appendProxyToolResultBlockWithOptions(blocks, text, encoding, "", apply, estOrig, estComp)
+}
+
+func appendProxyToolResultBlockWithOptions(blocks *[]proxyTextBlock, text, encoding, distillMode string, apply func(string), estOrig, estComp *int) {
 	if len(*blocks) >= maxProxyCollectedBlocks || utf8.RuneCountInString(strings.TrimSpace(text)) < minToolResultCompressRunes {
 		t := countProxyTokens(text, encoding)
 		*estOrig += t
@@ -350,10 +415,11 @@ func appendProxyToolResultBlockWithEncoding(blocks *[]proxyTextBlock, text, enco
 		return
 	}
 	*blocks = append(*blocks, proxyTextBlock{
-		role:      "tool_result",
-		text:      text,
-		apply:     apply,
-		localOnly: true,
+		role:        "tool_result",
+		text:        text,
+		apply:       apply,
+		localOnly:   true,
+		distillMode: distillMode,
 	})
 }
 
@@ -363,7 +429,14 @@ func appendProxyTextBlock(blocks *[]proxyTextBlock, role, text string, reqKeywor
 }
 
 func appendProxyTextBlockWithEncoding(blocks *[]proxyTextBlock, role, text, encoding string, reqKeywords []string, apply func(string), estOrig, estComp *int) {
-	if len(*blocks) >= maxProxyCollectedBlocks || utf8.RuneCountInString(strings.TrimSpace(text)) < snapshotProxyPolicy().MinRunes {
+	appendProxyTextBlockWithMinRunes(blocks, role, text, encoding, snapshotProxyPolicy().MinRunes, reqKeywords, apply, estOrig, estComp)
+}
+
+func appendProxyTextBlockWithMinRunes(blocks *[]proxyTextBlock, role, text, encoding string, minRunes int, reqKeywords []string, apply func(string), estOrig, estComp *int) {
+	if minRunes <= 0 {
+		minRunes = snapshotProxyPolicy().MinRunes
+	}
+	if len(*blocks) >= maxProxyCollectedBlocks || utf8.RuneCountInString(strings.TrimSpace(text)) < minRunes {
 		t := countProxyTokens(text, encoding)
 		*estOrig += t
 		*estComp += t
@@ -382,25 +455,33 @@ const maxSchemaTraversalDepth = 16
 // Only description strings are eligible for compilation. Schema keywords,
 // property names, enum values and all other protocol data keep their values.
 func collectSchemaBlocks(toolLabel string, node map[string]any, blocks *[]proxyTextBlock, estOrig, estComp *int) {
-	collectSchemaBlocksDepth(context.Background(), toolLabel, node, "", 0, blocks, estOrig, estComp)
+	collectSchemaBlocksDepthWithMinRunes(context.Background(), toolLabel, node, "", snapshotProxyPolicy().MinRunes, 0, blocks, estOrig, estComp)
 }
 
 func collectSchemaBlocksWithEncoding(toolLabel string, node map[string]any, encoding string, blocks *[]proxyTextBlock, estOrig, estComp *int) {
-	collectSchemaBlocksDepth(context.Background(), toolLabel, node, encoding, 0, blocks, estOrig, estComp)
+	collectSchemaBlocksDepthWithMinRunes(context.Background(), toolLabel, node, encoding, snapshotProxyPolicy().MinRunes, 0, blocks, estOrig, estComp)
 }
 
 func collectSchemaBlocksWithContext(ctx context.Context, toolLabel string, node map[string]any, encoding string, blocks *[]proxyTextBlock, estOrig, estComp *int) {
-	collectSchemaBlocksDepth(ctx, toolLabel, node, encoding, 0, blocks, estOrig, estComp)
+	collectSchemaBlocksDepthWithMinRunes(ctx, toolLabel, node, encoding, snapshotProxyPolicy().MinRunes, 0, blocks, estOrig, estComp)
+}
+
+func collectSchemaBlocksWithMinRunes(ctx context.Context, toolLabel string, node map[string]any, encoding string, minRunes int, blocks *[]proxyTextBlock, estOrig, estComp *int) {
+	collectSchemaBlocksDepthWithMinRunes(ctx, toolLabel, node, encoding, minRunes, 0, blocks, estOrig, estComp)
 }
 
 func collectSchemaBlocksDepth(ctx context.Context, toolLabel string, node map[string]any, encoding string, depth int, blocks *[]proxyTextBlock, estOrig, estComp *int) {
+	collectSchemaBlocksDepthWithMinRunes(ctx, toolLabel, node, encoding, snapshotProxyPolicy().MinRunes, depth, blocks, estOrig, estComp)
+}
+
+func collectSchemaBlocksDepthWithMinRunes(ctx context.Context, toolLabel string, node map[string]any, encoding string, minRunes, depth int, blocks *[]proxyTextBlock, estOrig, estComp *int) {
 	if node == nil || depth > maxSchemaTraversalDepth || len(*blocks) >= maxProxyCollectedBlocks || (ctx != nil && ctx.Err() != nil) {
 		return
 	}
 	toolLabel = capToolLabel(toolLabel)
 	if desc, ok := node["description"].(string); ok {
 		target := node
-		appendProxyTextBlockWithEncoding(blocks, toolLabel, desc, encoding, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+		appendProxyTextBlockWithMinRunes(blocks, toolLabel, desc, encoding, minRunes, nil, func(v string) { target["description"] = v }, estOrig, estComp)
 	}
 	if props, ok := node["properties"].(map[string]any); ok {
 		for propName, propVal := range props {
@@ -408,12 +489,12 @@ func collectSchemaBlocksDepth(ctx context.Context, toolLabel string, node map[st
 				return
 			}
 			if propMap, ok := propVal.(map[string]any); ok {
-				collectSchemaBlocksDepth(ctx, appendToolLabelSegment(toolLabel, "."+propName), propMap, encoding, depth+1, blocks, estOrig, estComp)
+				collectSchemaBlocksDepthWithMinRunes(ctx, appendToolLabelSegment(toolLabel, "."+propName), propMap, encoding, minRunes, depth+1, blocks, estOrig, estComp)
 			}
 		}
 	}
 	if items, ok := node["items"].(map[string]any); ok {
-		collectSchemaBlocksDepth(ctx, appendToolLabelSegment(toolLabel, "[]"), items, encoding, depth+1, blocks, estOrig, estComp)
+		collectSchemaBlocksDepthWithMinRunes(ctx, appendToolLabelSegment(toolLabel, "[]"), items, encoding, minRunes, depth+1, blocks, estOrig, estComp)
 	}
 	if prefixItems, ok := node["prefixItems"].([]any); ok {
 		for i, item := range prefixItems {
@@ -421,12 +502,12 @@ func collectSchemaBlocksDepth(ctx context.Context, toolLabel string, node map[st
 				return
 			}
 			if itemMap, ok := item.(map[string]any); ok {
-				collectSchemaBlocksDepth(ctx, appendToolLabelSegment(toolLabel, fmt.Sprintf("[%d]", i)), itemMap, encoding, depth+1, blocks, estOrig, estComp)
+				collectSchemaBlocksDepthWithMinRunes(ctx, appendToolLabelSegment(toolLabel, fmt.Sprintf("[%d]", i)), itemMap, encoding, minRunes, depth+1, blocks, estOrig, estComp)
 			}
 		}
 	}
 	if addProps, ok := node["additionalProperties"].(map[string]any); ok {
-		collectSchemaBlocksDepth(ctx, appendToolLabelSegment(toolLabel, ".*"), addProps, encoding, depth+1, blocks, estOrig, estComp)
+		collectSchemaBlocksDepthWithMinRunes(ctx, appendToolLabelSegment(toolLabel, ".*"), addProps, encoding, minRunes, depth+1, blocks, estOrig, estComp)
 	}
 	for _, keyword := range []string{"anyOf", "oneOf", "allOf"} {
 		if variants, ok := node[keyword].([]any); ok {
@@ -435,7 +516,7 @@ func collectSchemaBlocksDepth(ctx context.Context, toolLabel string, node map[st
 					return
 				}
 				if vMap, ok := v.(map[string]any); ok {
-					collectSchemaBlocksDepth(ctx, appendToolLabelSegment(toolLabel, fmt.Sprintf(".%s[%d]", keyword, i)), vMap, encoding, depth+1, blocks, estOrig, estComp)
+					collectSchemaBlocksDepthWithMinRunes(ctx, appendToolLabelSegment(toolLabel, fmt.Sprintf(".%s[%d]", keyword, i)), vMap, encoding, minRunes, depth+1, blocks, estOrig, estComp)
 				}
 			}
 		}
@@ -447,7 +528,7 @@ func collectSchemaBlocksDepth(ctx context.Context, toolLabel string, node map[st
 					return
 				}
 				if defMap, ok := defVal.(map[string]any); ok {
-					collectSchemaBlocksDepth(ctx, appendToolLabelSegment(toolLabel, "."+defsKey+"."+defName), defMap, encoding, depth+1, blocks, estOrig, estComp)
+					collectSchemaBlocksDepthWithMinRunes(ctx, appendToolLabelSegment(toolLabel, "."+defsKey+"."+defName), defMap, encoding, minRunes, depth+1, blocks, estOrig, estComp)
 				}
 			}
 		}
@@ -598,6 +679,14 @@ func collectToolsBlocksWithEncoding(tools []any, skipCacheControl bool, encoding
 }
 
 func collectToolsBlocksWithContext(ctx context.Context, tools []any, skipCacheControl bool, encoding string, blocks *[]proxyTextBlock, estOrig, estComp *int) bool {
+	return collectToolsBlocksWithPolicy(ctx, tools, skipCacheControl, false, encoding, blocks, estOrig, estComp)
+}
+
+func collectToolsBlocksWithPolicy(ctx context.Context, tools []any, skipCacheControl, compressToolDescs bool, encoding string, blocks *[]proxyTextBlock, estOrig, estComp *int) bool {
+	minRunes := snapshotProxyPolicy().MinRunes
+	if compressToolDescs && minToolDescriptionRunes < minRunes {
+		minRunes = minToolDescriptionRunes
+	}
 	lastCachedIdx := -1
 	if skipCacheControl {
 		// In Anthropic prompt caching, placing cache_control on tool[k] caches the
@@ -630,10 +719,10 @@ func collectToolsBlocksWithContext(ctx context.Context, tools []any, skipCacheCo
 			label := appendToolLabelSegment("tool:", fnName)
 			if desc, ok := fnMap["description"].(string); ok {
 				target := fnMap
-				appendProxyTextBlockWithEncoding(blocks, label, desc, encoding, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+				appendProxyTextBlockWithMinRunes(blocks, label, desc, encoding, minRunes, nil, func(v string) { target["description"] = v }, estOrig, estComp)
 			}
 			if params, ok := fnMap["parameters"].(map[string]any); ok {
-				collectSchemaBlocksWithContext(ctx, label, params, encoding, blocks, estOrig, estComp)
+				collectSchemaBlocksDepthWithMinRunes(ctx, label, params, encoding, minRunes, 0, blocks, estOrig, estComp)
 			}
 			continue
 		}
@@ -645,14 +734,14 @@ func collectToolsBlocksWithContext(ctx context.Context, tools []any, skipCacheCo
 		label := appendToolLabelSegment("tool:", toolName)
 		if desc, ok := toolMap["description"].(string); ok {
 			target := toolMap
-			appendProxyTextBlockWithEncoding(blocks, label, desc, encoding, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+			appendProxyTextBlockWithMinRunes(blocks, label, desc, encoding, minRunes, nil, func(v string) { target["description"] = v }, estOrig, estComp)
 		}
 		if schema, ok := toolMap["input_schema"].(map[string]any); ok {
-			collectSchemaBlocksWithContext(ctx, label, schema, encoding, blocks, estOrig, estComp)
+			collectSchemaBlocksDepthWithMinRunes(ctx, label, schema, encoding, minRunes, 0, blocks, estOrig, estComp)
 		}
 		// OpenAI Responses API uses flat function tools with top-level "parameters".
 		if params, ok := toolMap["parameters"].(map[string]any); ok {
-			collectSchemaBlocksWithContext(ctx, label, params, encoding, blocks, estOrig, estComp)
+			collectSchemaBlocksDepthWithMinRunes(ctx, label, params, encoding, minRunes, 0, blocks, estOrig, estComp)
 		}
 	}
 	return lastCachedIdx >= 0
@@ -767,26 +856,104 @@ func visitToolsListSchemas(tools []any, skipCacheControl, stopOnFirst bool, fn f
 	return matched
 }
 
+func visitToolTopLevelDescriptions(tools []any, skipCacheControl, stopOnFirst, mutate bool) bool {
+	lastCachedIdx := -1
+	if skipCacheControl {
+		for i, item := range tools {
+			if toolMap, ok := item.(map[string]any); ok && hasCacheControl(toolMap) {
+				lastCachedIdx = i
+			}
+		}
+	}
+	matched := false
+	handleDesc := func(holder map[string]any) bool {
+		if desc, ok := holder["description"].(string); ok {
+			if trimmed, changed := localCompactToolDescription(desc); changed {
+				if mutate {
+					holder["description"] = trimmed
+				}
+				matched = true
+				return stopOnFirst
+			}
+		}
+		return false
+	}
+	for i, rawTool := range tools {
+		if i <= lastCachedIdx {
+			continue
+		}
+		toolMap, ok := rawTool.(map[string]any)
+		if !ok {
+			continue
+		}
+		if fnMap, ok := toolMap["function"].(map[string]any); ok {
+			if handleDesc(fnMap) {
+				return true
+			}
+		} else if handleDesc(toolMap) {
+			return true
+		}
+		for _, declKey := range []string{"functionDeclarations", "function_declarations"} {
+			if decls, ok := toolMap[declKey].([]any); ok {
+				for _, rawDecl := range decls {
+					if declMap, ok := rawDecl.(map[string]any); ok {
+						if handleDesc(declMap) {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return matched
+}
+
 func hasPrunableToolsListSchemas(tools []any, skipCacheControl bool) bool {
-	return visitToolsListSchemas(tools, skipCacheControl, true, hasPrunableJSONSchema)
+	return hasPrunableToolsListSchemasWithOptions(tools, skipCacheControl, false)
+}
+
+func hasPrunableToolsListSchemasWithOptions(tools []any, skipCacheControl, compactDescs bool) bool {
+	if compactDescs && visitToolTopLevelDescriptions(tools, skipCacheControl, true, false) {
+		return true
+	}
+	return visitToolsListSchemas(tools, skipCacheControl, true, func(schema map[string]any) bool {
+		return hasPrunableJSONSchemaWithOptions(schema, compactDescs)
+	})
 }
 
 func pruneToolsListSchemas(tools []any, skipCacheControl bool) bool {
-	return visitToolsListSchemas(tools, skipCacheControl, false, compactJSONSchemaLossless)
+	return pruneToolsListSchemasWithOptions(tools, skipCacheControl, false)
+}
+
+func pruneToolsListSchemasWithOptions(tools []any, skipCacheControl, compactDescs bool) bool {
+	mutated := false
+	if compactDescs && visitToolTopLevelDescriptions(tools, skipCacheControl, false, true) {
+		mutated = true
+	}
+	if visitToolsListSchemas(tools, skipCacheControl, false, func(schema map[string]any) bool {
+		return compactJSONSchemaLosslessWithOptions(schema, compactDescs)
+	}) {
+		mutated = true
+	}
+	return mutated
 }
 
 func measurePrunedToolsSavings(tools []any, cloneFirst, skipCacheControl bool) (int, bool) {
-	_, saved, ok := measurePrunedToolsTotalsWithEncoding(tools, cloneFirst, skipCacheControl, "")
+	_, saved, ok := measurePrunedToolsTotalsWithOptions(tools, cloneFirst, skipCacheControl, false, "")
 	return saved, ok
 }
 
 func measurePrunedToolsSavingsWithEncoding(tools []any, cloneFirst, skipCacheControl bool, encoding string) (int, bool) {
-	_, saved, ok := measurePrunedToolsTotalsWithEncoding(tools, cloneFirst, skipCacheControl, encoding)
+	_, saved, ok := measurePrunedToolsTotalsWithOptions(tools, cloneFirst, skipCacheControl, false, encoding)
 	return saved, ok
 }
 
 func measurePrunedToolsTotalsWithEncoding(tools []any, cloneFirst, skipCacheControl bool, encoding string) (origTokens int, savedTokens int, ok bool) {
-	if len(tools) == 0 || !hasPrunableToolsListSchemas(tools, skipCacheControl) {
+	return measurePrunedToolsTotalsWithOptions(tools, cloneFirst, skipCacheControl, false, encoding)
+}
+
+func measurePrunedToolsTotalsWithOptions(tools []any, cloneFirst, skipCacheControl, compactDescs bool, encoding string) (origTokens int, savedTokens int, ok bool) {
+	if len(tools) == 0 || !hasPrunableToolsListSchemasWithOptions(tools, skipCacheControl, compactDescs) {
 		return 0, 0, false
 	}
 	beforeRaw, beforeErr := json.Marshal(tools)
@@ -802,7 +969,7 @@ func measurePrunedToolsTotalsWithEncoding(tools []any, cloneFirst, skipCacheCont
 	if err := dec.Decode(&cloned); err != nil || len(cloned) != len(tools) {
 		return 0, 0, false
 	}
-	if !pruneToolsListSchemas(cloned, skipCacheControl) {
+	if !pruneToolsListSchemasWithOptions(cloned, skipCacheControl, compactDescs) {
 		return 0, 0, false
 	}
 	afterRaw, afterErr := json.Marshal(cloned)
@@ -822,16 +989,20 @@ func measurePrunedToolsTotalsWithEncoding(tools []any, cloneFirst, skipCacheCont
 }
 
 func compactUnprotectedToolSchemas(protocol string, payload map[string]any, skipCacheControl bool) (int, bool) {
-	_, saved, ok := compactUnprotectedToolSchemasWithTotals(protocol, payload, skipCacheControl, "")
+	_, saved, ok := compactUnprotectedToolSchemasWithOptions(protocol, payload, skipCacheControl, false, "")
 	return saved, ok
 }
 
 func compactUnprotectedToolSchemasWithEncoding(protocol string, payload map[string]any, skipCacheControl bool, encoding string) (int, bool) {
-	_, saved, ok := compactUnprotectedToolSchemasWithTotals(protocol, payload, skipCacheControl, encoding)
+	_, saved, ok := compactUnprotectedToolSchemasWithOptions(protocol, payload, skipCacheControl, false, encoding)
 	return saved, ok
 }
 
 func compactUnprotectedToolSchemasWithTotals(protocol string, payload map[string]any, skipCacheControl bool, encoding string) (int, int, bool) {
+	return compactUnprotectedToolSchemasWithOptions(protocol, payload, skipCacheControl, false, encoding)
+}
+
+func compactUnprotectedToolSchemasWithOptions(protocol string, payload map[string]any, skipCacheControl, compactDescs bool, encoding string) (int, int, bool) {
 	if payload == nil || isToolSchemaCacheProtected(protocol, payload, skipCacheControl) {
 		return 0, 0, false
 	}
@@ -839,20 +1010,24 @@ func compactUnprotectedToolSchemasWithTotals(protocol string, payload map[string
 	if !ok || len(tools) == 0 {
 		return 0, 0, false
 	}
-	return measurePrunedToolsTotalsWithEncoding(tools, false, skipCacheControl, encoding)
+	return measurePrunedToolsTotalsWithOptions(tools, false, skipCacheControl, compactDescs, encoding)
 }
 
 func estimateUnprotectedToolSchemasSavings(protocol string, payload map[string]any, skipCacheControl bool) int {
-	_, saved := estimateUnprotectedToolSchemasTotals(protocol, payload, skipCacheControl, "")
+	_, saved := estimateUnprotectedToolSchemasTotalsWithOptions(protocol, payload, skipCacheControl, false, "")
 	return saved
 }
 
 func estimateUnprotectedToolSchemasSavingsWithEncoding(protocol string, payload map[string]any, skipCacheControl bool, encoding string) int {
-	_, saved := estimateUnprotectedToolSchemasTotals(protocol, payload, skipCacheControl, encoding)
+	_, saved := estimateUnprotectedToolSchemasTotalsWithOptions(protocol, payload, skipCacheControl, false, encoding)
 	return saved
 }
 
 func estimateUnprotectedToolSchemasTotals(protocol string, payload map[string]any, skipCacheControl bool, encoding string) (int, int) {
+	return estimateUnprotectedToolSchemasTotalsWithOptions(protocol, payload, skipCacheControl, false, encoding)
+}
+
+func estimateUnprotectedToolSchemasTotalsWithOptions(protocol string, payload map[string]any, skipCacheControl, compactDescs bool, encoding string) (int, int) {
 	if payload == nil || isToolSchemaCacheProtected(protocol, payload, skipCacheControl) {
 		return 0, 0
 	}
@@ -860,7 +1035,7 @@ func estimateUnprotectedToolSchemasTotals(protocol string, payload map[string]an
 	if !ok || len(tools) == 0 {
 		return 0, 0
 	}
-	orig, saved, ok := measurePrunedToolsTotalsWithEncoding(tools, true, skipCacheControl, encoding)
+	orig, saved, ok := measurePrunedToolsTotalsWithOptions(tools, true, skipCacheControl, compactDescs, encoding)
 	if !ok {
 		return 0, 0
 	}

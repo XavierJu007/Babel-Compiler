@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -1579,15 +1581,30 @@ func visitSchemaChildren(node map[string]any, stopOnFirst bool, visit func(child
 // hasPrunableJSONSchema checks without mutation whether any subtree up to
 // maxSchemaTraversalDepth contains prunable schema boilerplate.
 func hasPrunableJSONSchema(schema map[string]any) bool {
-	return hasPrunableJSONSchemaNode(schema, "", 0)
+	return hasPrunableJSONSchemaNodeWithOptions(schema, "", 0, false)
+}
+
+func hasPrunableJSONSchemaWithOptions(schema map[string]any, compactDescs bool) bool {
+	return hasPrunableJSONSchemaNodeWithOptions(schema, "", 0, compactDescs)
 }
 
 func hasPrunableJSONSchemaNode(node map[string]any, propKey string, depth int) bool {
+	return hasPrunableJSONSchemaNodeWithOptions(node, propKey, depth, false)
+}
+
+func hasPrunableJSONSchemaNodeWithOptions(node map[string]any, propKey string, depth int, compactDescs bool) bool {
 	if node == nil || depth > maxSchemaTraversalDepth {
 		return false
 	}
-	if desc, ok := node["description"].(string); ok && strings.TrimSpace(desc) == "" {
-		return true
+	if desc, ok := node["description"].(string); ok {
+		if strings.TrimSpace(desc) == "" {
+			return true
+		}
+		if compactDescs {
+			if _, changed := localCompactToolDescription(desc); changed {
+				return true
+			}
+		}
 	}
 	if ex, ok := node["examples"].([]any); ok && len(ex) == 0 {
 		return true
@@ -1605,7 +1622,7 @@ func hasPrunableJSONSchemaNode(node map[string]any, propKey string, depth int) b
 		return true
 	}
 	return visitSchemaChildren(node, true, func(child map[string]any, key string) bool {
-		return hasPrunableJSONSchemaNode(child, key, depth+1)
+		return hasPrunableJSONSchemaNodeWithOptions(child, key, depth+1, compactDescs)
 	})
 }
 
@@ -1614,17 +1631,32 @@ func hasPrunableJSONSchemaNode(node map[string]any, propKey string, depth int) b
 // required arrays, deprecated:false, and empty $comment) while preserving $schema
 // dialect URIs and non-empty $comment guidance.
 func compactJSONSchemaLossless(schema map[string]any) bool {
-	return compactJSONSchemaNode(schema, "", 0)
+	return compactJSONSchemaNodeWithOptions(schema, "", 0, false)
+}
+
+func compactJSONSchemaLosslessWithOptions(schema map[string]any, compactDescs bool) bool {
+	return compactJSONSchemaNodeWithOptions(schema, "", 0, compactDescs)
 }
 
 func compactJSONSchemaNode(node map[string]any, propKey string, depth int) bool {
+	return compactJSONSchemaNodeWithOptions(node, propKey, depth, false)
+}
+
+func compactJSONSchemaNodeWithOptions(node map[string]any, propKey string, depth int, compactDescs bool) bool {
 	if node == nil || depth > maxSchemaTraversalDepth {
 		return false
 	}
 	mutated := false
-	if desc, ok := node["description"].(string); ok && strings.TrimSpace(desc) == "" {
-		delete(node, "description")
-		mutated = true
+	if desc, ok := node["description"].(string); ok {
+		if strings.TrimSpace(desc) == "" {
+			delete(node, "description")
+			mutated = true
+		} else if compactDescs {
+			if trimmed, changed := localCompactToolDescription(desc); changed {
+				node["description"] = trimmed
+				mutated = true
+			}
+		}
 	}
 	if ex, ok := node["examples"].([]any); ok && len(ex) == 0 {
 		delete(node, "examples")
@@ -1647,11 +1679,405 @@ func compactJSONSchemaNode(node map[string]any, propKey string, depth int) bool 
 		mutated = true
 	}
 	if visitSchemaChildren(node, false, func(child map[string]any, key string) bool {
-		return compactJSONSchemaNode(child, key, depth+1)
+		return compactJSONSchemaNodeWithOptions(child, key, depth+1, compactDescs)
 	}) {
 		mutated = true
 	}
 	return mutated
+}
+
+// localCompactToolDescription losslessly trims redundant whitespace and blank lines
+// inside tool schema descriptions while preserving code fences, inline backticks,
+// and all literal invariants.
+func localCompactToolDescription(desc string) (string, bool) {
+	if strings.TrimSpace(desc) == "" || strings.ContainsAny(desc, "├└│") {
+		return desc, false
+	}
+	mask := outlineLiteralMask(desc)
+	var b strings.Builder
+	b.Grow(len(desc))
+	atLineStart := true
+	pendingSpace := false
+	newlineRun := 0
+	for i := 0; i < len(desc); {
+		if i < len(mask) && mask[i] {
+			if newlineRun > 0 {
+				b.WriteByte('\n')
+				newlineRun = 0
+			}
+			if pendingSpace && !atLineStart {
+				b.WriteByte(' ')
+			}
+			pendingSpace = false
+			b.WriteByte(desc[i])
+			atLineStart = desc[i] == '\n'
+			i++
+			continue
+		}
+		ch := desc[i]
+		if ch == '\r' {
+			i++
+			continue
+		}
+		if ch == '\n' {
+			pendingSpace = false
+			if b.Len() > 0 {
+				newlineRun++
+			}
+			atLineStart = true
+			i++
+			continue
+		}
+		if ch == ' ' || ch == '\t' {
+			if !atLineStart {
+				pendingSpace = true
+			}
+			i++
+			continue
+		}
+		if newlineRun > 0 {
+			b.WriteByte('\n')
+			newlineRun = 0
+		}
+		if pendingSpace && !atLineStart {
+			b.WriteByte(' ')
+		}
+		pendingSpace = false
+		atLineStart = false
+		_, sz := utf8.DecodeRuneInString(desc[i:])
+		if sz <= 0 {
+			sz = 1
+		}
+		b.WriteString(desc[i : i+sz])
+		i += sz
+	}
+	out := strings.TrimSpace(b.String())
+	if out == "" || out == desc {
+		return desc, false
+	}
+	if len(checkDeterministicInvariants(desc, out, nil)) > 0 {
+		return desc, false
+	}
+	return out, true
+}
+
+const (
+	minToolResultDistillRunes       = 2000
+	distillCodeHeadLines            = 15
+	distillCodeTailLines            = 10
+	distillCodeMaxAnchors           = 80
+	distillLogHeadLines             = 20
+	distillLogTailLines             = 20
+	distillLogMaxDiagLines          = 60
+	distillJSONArraySampleKeepTotal = 5
+	distillJSONMaxKeys              = 20
+	distillJSONKeepKeys             = 15
+	distillJSONMaxStringRunes       = 240
+	distillJSONKeepStringRunes      = 160
+	distillJSONMaxDepth             = 6
+)
+
+var (
+	numberedFileLineRE  = regexp.MustCompile(`^\s*(\d+)[:|]\s?`)
+	codeStructuralRE    = regexp.MustCompile(`^\s*(?:\d+[:|]\s*)?(?:package\s+\S+|import\s+|from\s+\S+\s+import|func\s+|async\s+def\s+|def\s+|class\s+|type\s+\S+\s+(?:struct|interface|enum|=)|export\s+(?:default\s+|async\s+)?(?:function|class|const|interface|type|enum)\b|(?:pub\s+)?(?:async\s+)?fn\s+|impl\b|trait\b|enum\b|const\s+\S+\s*=|var\s+\S+\s*=|Showing lines\b|(?:mux|router|app)\.(?:Handle|HandleFunc|Get|Post|Put|Delete|Use)\b|CREATE\s+TABLE\b|##\s|//\s*---|/\*.*?\*/|<!--.*?-->|TODO\b|FIXME\b|ERROR\b|FAIL\b|PANIC\b)`)
+	codeLineSyntaxRE    = regexp.MustCompile(`^\s*(?:\d+[:|]\s*)?(?:func\s+|type\s+|import\s+|package\s+|class\s+|def\s+|function\s+|export\s+|const\s+|var\s+|return\b|if\s+.*\{|\}\s*(?:else\b.*)?)`)
+	distillDiagMarkerRE = regexp.MustCompile(`(?i)(?:error|fail(?:ed|ure)?|panic|fatal|warn(?:ing)?|exception|traceback|assertion|exit\s+code|status=|summary|total|passed|--- fail|^ok\t|✔|✖)`)
+)
+
+func parseNumberedLineNo(line string) (int, bool) {
+	m := numberedFileLineRE.FindStringSubmatch(line)
+	if len(m) < 2 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func looksLikeCodeToolOutput(cleaned string) bool {
+	lines := strings.Split(cleaned, "\n")
+	if len(lines) < 30 {
+		return false
+	}
+	numberedCount := 0
+	codeSyntaxCount := 0
+	limit := len(lines)
+	if limit > 120 {
+		limit = 120
+	}
+	for i := 0; i < limit; i++ {
+		if _, ok := parseNumberedLineNo(lines[i]); ok {
+			numberedCount++
+		}
+		if codeLineSyntaxRE.MatchString(lines[i]) {
+			codeSyntaxCount++
+		}
+	}
+	return numberedCount >= 8 || codeSyntaxCount >= 3
+}
+
+func distillJSONNode(val any, depth int) any {
+	if depth >= distillJSONMaxDepth {
+		switch v := val.(type) {
+		case map[string]any:
+			return map[string]any{"_babel_omitted_object_keys": len(v)}
+		case []any:
+			return []any{map[string]any{"_babel_omitted_items": len(v)}}
+		}
+	}
+	switch v := val.(type) {
+	case string:
+		runes := []rune(v)
+		if len(runes) > distillJSONMaxStringRunes {
+			omitted := len(runes) - distillJSONKeepStringRunes
+			return fmt.Sprintf("%s... [%d chars omitted]", string(runes[:distillJSONKeepStringRunes]), omitted)
+		}
+		return v
+	case []any:
+		if len(v) <= distillJSONArraySampleKeepTotal {
+			out := make([]any, len(v))
+			for i, item := range v {
+				out[i] = distillJSONNode(item, depth+1)
+			}
+			return out
+		}
+		out := make([]any, 0, 4)
+		out = append(out, distillJSONNode(v[0], depth+1))
+		out = append(out, distillJSONNode(v[1], depth+1))
+		out = append(out, map[string]any{"_babel_omitted_items": len(v) - 3})
+		out = append(out, distillJSONNode(v[len(v)-1], depth+1))
+		return out
+	case map[string]any:
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		out := make(map[string]any, min(len(keys), distillJSONKeepKeys)+1)
+		limit := len(keys)
+		if len(keys) > distillJSONMaxKeys {
+			limit = distillJSONKeepKeys
+			out["_babel_omitted_keys"] = len(keys) - distillJSONKeepKeys
+		}
+		for i := 0; i < limit; i++ {
+			k := keys[i]
+			out[k] = distillJSONNode(v[k], depth+1)
+		}
+		return out
+	default:
+		return val
+	}
+}
+
+func distillToolResultCode(lines []string, origRunes int) string {
+	total := len(lines)
+	keep := make([]bool, total)
+	headEnd := distillCodeHeadLines
+	if headEnd > total {
+		headEnd = total
+	}
+	for i := 0; i < headEnd; i++ {
+		keep[i] = true
+	}
+	tailStart := total - distillCodeTailLines
+	if tailStart < headEnd {
+		tailStart = headEnd
+	}
+	for i := tailStart; i < total; i++ {
+		keep[i] = true
+	}
+	anchors := 0
+	for i := headEnd; i < tailStart && anchors < distillCodeMaxAnchors; i++ {
+		if codeStructuralRE.MatchString(lines[i]) {
+			keep[i] = true
+			anchors++
+		}
+	}
+	// Do not emit a marker for tiny 1..2 line gaps; keep those lines instead.
+	for i := 0; i < total; {
+		if keep[i] {
+			i++
+			continue
+		}
+		j := i
+		for j < total && !keep[j] {
+			j++
+		}
+		if j-i < 3 {
+			for k := i; k < j; k++ {
+				keep[k] = true
+			}
+		}
+		i = j
+	}
+	omittedTotal := 0
+	for i := 0; i < total; i++ {
+		if !keep[i] {
+			omittedTotal++
+		}
+	}
+	if omittedTotal == 0 {
+		return ""
+	}
+	var out []string
+	out = append(out, fmt.Sprintf("[Babel 历史工具输出蒸馏：保留首尾与结构签名，原 %d 行 / %d 字，已折叠 %d 行细节；如需细节可按行号重读]", total, origRunes, omittedTotal))
+	for i := 0; i < total; {
+		if keep[i] {
+			out = append(out, lines[i])
+			i++
+			continue
+		}
+		j := i
+		for j < total && !keep[j] {
+			j++
+		}
+		startLine := i + 1
+		endLine := j
+		if ln, ok := parseNumberedLineNo(lines[i]); ok {
+			startLine = ln
+		}
+		if ln, ok := parseNumberedLineNo(lines[j-1]); ok {
+			endLine = ln
+		}
+		out = append(out, fmt.Sprintf("... [omitted %d lines (L%d-L%d)] ...", j-i, startLine, endLine))
+		i = j
+	}
+	return strings.Join(out, "\n")
+}
+
+func distillToolResultLogOrText(cleaned string, origRunes int) string {
+	lines := strings.Split(cleaned, "\n")
+	if len(lines) < 10 {
+		runes := []rune(cleaned)
+		if len(runes) <= 1300 {
+			return ""
+		}
+		omitted := len(runes) - 1200
+		return fmt.Sprintf("%s\n... [Babel 已折叠中间 %d 字] ...\n%s", string(runes[:800]), omitted, string(runes[len(runes)-400:]))
+	}
+	total := len(lines)
+	keep := make([]bool, total)
+	headEnd := distillLogHeadLines
+	if headEnd > total {
+		headEnd = total
+	}
+	for i := 0; i < headEnd; i++ {
+		keep[i] = true
+	}
+	tailStart := total - distillLogTailLines
+	if tailStart < headEnd {
+		tailStart = headEnd
+	}
+	for i := tailStart; i < total; i++ {
+		keep[i] = true
+	}
+	diagCount := 0
+	for i := headEnd; i < tailStart && diagCount < distillLogMaxDiagLines; i++ {
+		if distillDiagMarkerRE.MatchString(lines[i]) {
+			keep[i] = true
+			diagCount++
+		}
+	}
+	for i := 0; i < total; {
+		if keep[i] {
+			i++
+			continue
+		}
+		j := i
+		for j < total && !keep[j] {
+			j++
+		}
+		if j-i < 3 {
+			for k := i; k < j; k++ {
+				keep[k] = true
+			}
+		}
+		i = j
+	}
+	omittedTotal := 0
+	for i := 0; i < total; i++ {
+		if !keep[i] {
+			omittedTotal++
+		}
+	}
+	if omittedTotal == 0 {
+		return ""
+	}
+	var out []string
+	out = append(out, fmt.Sprintf("[Babel 历史工具输出蒸馏：保留首尾与关键诊断行，原 %d 行 / %d 字，已折叠 %d 行]", total, origRunes, omittedTotal))
+	for i := 0; i < total; {
+		if keep[i] {
+			out = append(out, lines[i])
+			i++
+			continue
+		}
+		j := i
+		for j < total && !keep[j] {
+			j++
+		}
+		out = append(out, fmt.Sprintf("... [omitted %d lines] ...", j-i))
+		i = j
+	}
+	return strings.Join(out, "\n")
+}
+
+// distillToolResultDeterministic performs <1ms structural distillation of oversized
+// historical tool_result payloads (large source files, JSON arrays/objects, or long
+// build/test logs). It runs strictly after turn/prefix guards and enforces minimum
+// token savings gates (>=40% in epoch mode so cache rewrites pay off rapidly; >=25%
+// in aggressive mode).
+func distillToolResultDeterministic(original, encoding, mode string) (string, int, int, bool) {
+	if mode != "epoch" && mode != "aggressive" {
+		return original, 0, 0, false
+	}
+	origCount, err := measureTokens(original, encoding)
+	if err != nil || origCount.Tokens <= 0 {
+		return original, 0, 0, false
+	}
+	origRunes := utf8.RuneCountInString(strings.TrimSpace(original))
+	if origRunes < minToolResultDistillRunes {
+		return original, origCount.Tokens, origCount.Tokens, false
+	}
+	cleanedANSI := localANSIEscapeRE.ReplaceAllString(localANSIOSCRE.ReplaceAllString(original, ""), "")
+	cleaned := resolveTerminalCRProgress(cleanedANSI)
+	trimmed := strings.TrimSpace(cleaned)
+
+	var distilled string
+	if (strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}")) ||
+		(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")) {
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		var parsed any
+		if dec.Decode(&parsed) == nil {
+			if marshaled, mErr := json.Marshal(distillJSONNode(parsed, 0)); mErr == nil {
+				distilled = string(marshaled)
+			}
+		}
+	}
+	if distilled == "" {
+		if looksLikeCodeToolOutput(cleaned) {
+			distilled = distillToolResultCode(strings.Split(cleaned, "\n"), origRunes)
+		} else {
+			distilled = distillToolResultLogOrText(cleaned, origRunes)
+		}
+	}
+	if strings.TrimSpace(distilled) == "" || distilled == original {
+		return original, origCount.Tokens, origCount.Tokens, false
+	}
+	compCount, err := measureTokens(distilled, encoding)
+	if err != nil || compCount.Tokens <= 0 || compCount.Tokens >= origCount.Tokens {
+		return original, origCount.Tokens, origCount.Tokens, false
+	}
+	if mode == "epoch" {
+		if compCount.Tokens*100 > origCount.Tokens*60 {
+			return original, origCount.Tokens, origCount.Tokens, false
+		}
+	} else if compCount.Tokens*100 > origCount.Tokens*75 {
+		return original, origCount.Tokens, origCount.Tokens, false
+	}
+	return distilled, origCount.Tokens, compCount.Tokens, true
 }
 
 func normalizeCompileStrategy(raw string) string {

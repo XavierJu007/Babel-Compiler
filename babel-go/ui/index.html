@@ -52,6 +52,11 @@
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
             <span>节省看板</span>
         </button>
+        <button id="tabBtnHistory" type="button" class="nav-item" onclick="switchTab('history')">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+            <span>历史记录</span>
+            <span id="historyCountBadge" class="nav-badge hidden"></span>
+        </button>
         <div class="sb-divider" role="presentation"></div>
         <button id="tabBtnDomains" type="button" class="nav-item" onclick="toggleDomainModal(true)">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/></svg>
@@ -225,73 +230,88 @@
 
 <!-- ==================== 透明代理 ==================== -->
 <main id="viewProxy" class="page hidden">
-    <header class="page-header">
+    <header class="page-header proxy-page-header">
         <div class="page-heading">
             <h1 class="page-title">透明代理</h1>
-            <p class="page-desc">客户端 → Babel → 你原来的服务商。压缩冗余提示词，校验不通过就保留原文；客户端的 API Key 原样透传。</p>
+            <p class="page-desc">本地透明转发并压缩重复提示词，校验不通过自动回退原文，客户端 API Key 原样透传。</p>
         </div>
         <div class="page-actions">
-            <button id="proxyDryRunProbeBtn" type="button" class="btn btn-sm" onclick="runProxyDryRunProbe()" title="向本机代理发送一条安全的 Dry-Run 探测请求验证链路">测试代理链路 (Dry-Run)</button>
+            <div class="proxy-health-inline">
+                <div id="circuitStatusPill" class="cb-pill cb-closed">熔断器 CLOSED</div>
+                <button id="resetCircuitBtn" type="button" class="btn btn-xs btn-danger hidden" onclick="resetCircuitBreaker()">立即恢复编译</button>
+            </div>
+            <button id="proxyDryRunProbeBtn" type="button" class="btn btn-sm" onclick="runProxyDryRunProbe()" title="向本机代理发送一条安全的 Dry-Run 探测请求验证链路">测试链路</button>
             <button id="quickstartToggleBtn" type="button" class="btn btn-sm btn-primary" onclick="toggleQuickstartPanel()">接入向导</button>
         </div>
     </header>
 
-    <section class="card proxy-overview">
-        <div class="endpoint-list">
-            <div class="endpoint-row">
-                <span class="endpoint-label">OpenAI</span>
-                <code id="proxyEndpointOpenAI" class="endpoint-value">http://127.0.0.1:8080/v1</code>
-                <button type="button" class="btn btn-xs btn-ghost" onclick="copyEndpoint('proxyEndpointOpenAI', this)">复制</button>
-            </div>
-            <div class="endpoint-row">
-                <span class="endpoint-label">Anthropic</span>
-                <code id="proxyEndpointAnthropic" class="endpoint-value">http://127.0.0.1:8080</code>
-                <button type="button" class="btn btn-xs btn-ghost" onclick="copyEndpoint('proxyEndpointAnthropic', this)">复制</button>
-            </div>
-            <div class="endpoint-row">
-                <span class="endpoint-label">Gemini</span>
-                <code id="proxyEndpointGemini" class="endpoint-value">http://127.0.0.1:8080</code>
-                <button type="button" class="btn btn-xs btn-ghost" onclick="copyEndpoint('proxyEndpointGemini', this)">复制</button>
-            </div>
-        </div>
-        <div class="proxy-overview-side">
-            <div class="proxy-status-row">
-                <div id="circuitStatusPill" class="cb-pill cb-closed">熔断器 CLOSED</div>
-                <button id="resetCircuitBtn" type="button" class="btn btn-xs btn-danger hidden" onclick="resetCircuitBreaker()">立即恢复编译</button>
-            </div>
-            <label class="checkbox-label">
-                <input id="redactCheck" type="checkbox" checked onchange="toggleLogRedaction(this.checked)"> 凭据自动脱敏
-            </label>
-            <label class="checkbox-label">
-                <input id="autoRefreshCheck" type="checkbox" checked> 每 3 秒自动刷新
-            </label>
-        </div>
-        <div id="proxyMetricsBar" class="metrics-bar hidden"></div>
-        <details class="proxy-help">
-            <summary>支持的入口与调试请求头</summary>
-            <p>校验通过且文本更短时才替换。支持 <code>/v1/chat/completions</code>、<code>/v1/responses</code>、<code>/v1/messages</code>、<code>/v1beta/models/*</code>（Gemini）压缩与透传；终端可用 <code>babel wrap -- claude / codex / gemini</code> 一键接入。<code>X-Babel-Dry-Run: 1</code> 仅观察算省钱，<code>X-Babel-Domains</code> 选领域，<code>X-Babel-Bypass: 1</code> 单次直通。</p>
-        </details>
-    </section>
-
     <div id="dryRunBanner" class="banner banner-warn dry-run-banner hidden" role="status" aria-live="polite">
-        <span><strong>Dry-Run 观察模式已开启</strong>　所有请求原样转发给上游，后台只测算可省 Token 与缓存收益。</span>
+        <span><strong>Dry-Run 观察模式已开启</strong>　所有请求原样转发给上游，后台仅测算可省 Token 与缓存收益。</span>
         <button type="button" class="btn btn-sm" onclick="updateProxyPolicyField({ dry_run: false })">切换为正式压缩</button>
     </div>
 
-    <div id="proxyQuickstartPanel" class="card quickstart-panel hidden"></div>
+    <div id="proxyQuickstartPanel" class="surface-panel quickstart-panel hidden"></div>
 
-    <section id="proxyPolicyBar" class="card policy-bar" aria-label="代理运行时策略">
+    <!-- 4 卡片核心遥测看板（次级指标自动折叠在下方抽屉） -->
+    <section id="proxyMetricsBar" class="proxy-metrics-shell hidden" aria-label="代理核心指标"></section>
+
+    <!-- 紧凑单行接入端点 + 实时开关条 -->
+    <section class="surface-panel proxy-connect-strip" aria-label="代理接入地址与开关">
+        <div class="endpoint-strip-list">
+            <div class="endpoint-chip">
+                <span class="endpoint-chip-label">OpenAI</span>
+                <code id="proxyEndpointOpenAI" class="endpoint-chip-val">http://127.0.0.1:8080/v1</code>
+                <button type="button" class="btn btn-xs btn-ghost" onclick="copyEndpoint('proxyEndpointOpenAI', this)">复制</button>
+            </div>
+            <div class="endpoint-chip">
+                <span class="endpoint-chip-label">Anthropic</span>
+                <code id="proxyEndpointAnthropic" class="endpoint-chip-val">http://127.0.0.1:8080</code>
+                <button type="button" class="btn btn-xs btn-ghost" onclick="copyEndpoint('proxyEndpointAnthropic', this)">复制</button>
+            </div>
+            <div class="endpoint-chip">
+                <span class="endpoint-chip-label">Gemini</span>
+                <code id="proxyEndpointGemini" class="endpoint-chip-val">http://127.0.0.1:8080</code>
+                <button type="button" class="btn btn-xs btn-ghost" onclick="copyEndpoint('proxyEndpointGemini', this)">复制</button>
+            </div>
+        </div>
+        <div class="proxy-connect-controls">
+            <label class="checkbox-label">
+                <input id="redactCheck" type="checkbox" checked onchange="toggleLogRedaction(this.checked)"> 凭据脱敏
+            </label>
+            <label class="checkbox-label">
+                <input id="autoRefreshCheck" type="checkbox" checked> 3s 自动刷新
+            </label>
+        </div>
+    </section>
+
+    <!-- 折叠式运行时策略与调试头说明 -->
+    <section id="proxyPolicyBar" class="surface-panel policy-panel" aria-label="代理运行时策略">
         <details class="policy-details">
-            <summary>代理策略 <span class="domain-note">Dry-Run · 预热 · 预算 · 领域</span></summary>
+            <summary>
+                <span class="policy-summary-title">代理策略与调试头</span>
+                <span class="domain-note">场景预设 · 缓存保护 · 字面量修复 · 工具描述深压 · 历史工具蒸馏</span>
+            </summary>
+            <div class="policy-presets" role="group" aria-label="代理场景预设">
+                <span class="policy-presets-label">场景预设：</span>
+                <button id="policyPresetConservativeBtn" type="button" class="btn btn-xs" onclick="applyProxyPolicyPreset('conservative')">保守默认（缓存优先）</button>
+                <button id="policyPresetCodingCachedBtn" type="button" class="btn btn-xs" onclick="applyProxyPolicyPreset('coding_cached')">Coding Agent · 缓存友好</button>
+                <button id="policyPresetCodingAggressiveBtn" type="button" class="btn btn-xs" onclick="applyProxyPolicyPreset('coding_aggressive')">Coding Agent · 极致省 Token</button>
+            </div>
             <div class="policy-controls">
                 <label class="checkbox-label" title="开启后只观察算 ROI，请求正文 100% 原样转发">
                     <input id="policyDryRunCheck" type="checkbox" onchange="updateProxyPolicyField({ dry_run: this.checked })"> Dry-Run 观察模式
                 </label>
-                <label class="checkbox-label" title="跳过带有 cache_control 标记的前缀，避免破坏上游 Prompt Cache">
+                <label class="checkbox-label" title="跳过带有 cache_control / prompt_cache_key 标记的前缀，避免破坏上游 Prompt Cache">
                     <input id="policySkipCacheCheck" type="checkbox" onchange="updateProxyPolicyField({ skip_cache_control: this.checked })"> 保护 cache_control
                 </label>
                 <label class="checkbox-label" title="允许压缩 OpenAI developer 角色消息">
                     <input id="policyCompressDevCheck" type="checkbox" onchange="updateProxyPolicyField({ compress_developer: this.checked })"> 压缩 developer
+                </label>
+                <label class="checkbox-label" title="当候选因漏掉反引号字面量/路径/参数名被本地门禁拦截时，自动做 1 次定向修复并重跑完整语义校验">
+                    <input id="policyAutoRepairLiteralsCheck" type="checkbox" onchange="updateProxyPolicyField({ auto_repair_literals: this.checked })"> 字面量缺失自动修复
+                </label>
+                <label class="checkbox-label" title="把工具 Schema 描述压缩门槛降至 60 字并先做无损空白折叠（仍严格受 cache_control 保护）">
+                    <input id="policyCompressToolDescCheck" type="checkbox" onchange="updateProxyPolicyField({ compress_tool_descriptions: this.checked })"> 深度压缩工具描述
                 </label>
                 <label class="checkbox-label" title="冷启动先原文直通并在后台异步预热缓存">
                     <input id="policyAsyncWarmupCheck" type="checkbox" checked onchange="updateProxyPolicyField({ async_warmup: this.checked })"> 异步预热
@@ -304,6 +324,14 @@
                 </label>
             </div>
             <div class="policy-fields">
+                <label class="policy-inline-field" for="policyToolResultDistillSelect" title="缓存经济学提示：命中 90% 折扣上游缓存时每轮改写前缀反而可能多花缓存写入费；分代蒸馏每 4 批固化一次且要求 >=40% 节省，约 3~4 轮回本">
+                    <span>历史工具结果蒸馏</span>
+                    <select id="policyToolResultDistillSelect" class="input input-sm" onchange="updateToolResultDistillPolicy(this.value)">
+                        <option value="off" selected>关闭（保守 · 缓存优先）</option>
+                        <option value="epoch">分代蒸馏（每 4 轮固化 · 兼顾缓存）</option>
+                        <option value="aggressive">实时蒸馏（每轮即压 · 无缓存/本地）</option>
+                    </select>
+                </label>
                 <label class="policy-inline-field" for="policyCompileBudgetSelect">
                     <span>编译预算</span>
                     <select id="policyCompileBudgetSelect" class="input input-sm" onchange="updateProxyPolicyField({ compile_budget: this.value })">
@@ -332,37 +360,44 @@
                     <input id="policyToolResultKeepInput" type="number" min="0" max="20" step="1" value="2" class="input input-sm input-num" onchange="updateToolResultKeepPolicy(this)">
                 </label>
             </div>
+            <p class="policy-help-note">支持 <code>/v1/chat/completions</code>、<code>/v1/responses</code>、<code>/v1/messages</code>、<code>/v1beta/models/*</code>；终端可用 <code>babel wrap -- claude / codex / gemini</code> 一键接入。常用请求头：<code>X-Babel-Dry-Run: 1</code>、<code>X-Babel-Domains</code>、<code>X-Babel-Auto-Repair-Literals: 1</code>、<code>X-Babel-Compress-Tool-Descriptions: 1</code>、<code>X-Babel-Tool-Result-Distill: epoch</code>、<code>X-Babel-Bypass: 1</code>。上游命中 90% 缓存折扣时，建议用「分代蒸馏」每 4 批锁定一次前缀（&gt;=40% 缩减门限），避免逐轮破缓存。</p>
             <span id="policySaveHint" class="domain-note"></span>
         </details>
     </section>
 
-    <div class="section-head">
-        <h2 class="section-title">拦截记录</h2>
-        <div class="section-head-actions">
-            <button id="exportSessionJsonBtn" type="button" class="btn btn-xs btn-ghost" onclick="exportProxySession('json')" title="导出脱敏后的当前代理会话指标与日志为 JSON">导出 JSON</button>
-            <button id="exportSessionCsvBtn" type="button" class="btn btn-xs btn-ghost" onclick="exportProxySession('csv')" title="导出脱敏后的当前代理会话日志为 CSV">导出 CSV</button>
-            <button type="button" class="btn btn-xs btn-ghost" onclick="loadLogs()">刷新</button>
-            <button type="button" class="btn btn-xs btn-ghost btn-danger-text" onclick="clearLogs()">清空</button>
+    <!-- 拦截记录检查工作台 -->
+    <section class="surface-panel log-workbench" aria-label="拦截记录">
+        <div class="log-workbench-head">
+            <div class="log-workbench-title-group">
+                <h2 class="section-title">拦截记录</h2>
+                <span id="proxyFilterCount" class="domain-note"></span>
+            </div>
+            <div class="log-workbench-actions">
+                <input id="proxyLogSearchInput" type="search" class="input input-sm log-search-input" placeholder="搜索角色、原因或文本..." oninput="onProxyLogSearchInput()">
+                <button id="toggleAllLogsBtn" type="button" class="btn btn-xs btn-ghost hidden" onclick="toggleAllVisibleProxyLogs()">展开本页</button>
+                <button id="exportSessionJsonBtn" type="button" class="btn btn-xs btn-ghost" onclick="exportProxySession('json')" title="导出脱敏后的当前代理会话指标与日志为 JSON">导出 JSON</button>
+                <button id="exportSessionCsvBtn" type="button" class="btn btn-xs btn-ghost" onclick="exportProxySession('csv')" title="导出脱敏后的当前代理会话日志为 CSV">导出 CSV</button>
+                <button type="button" class="btn btn-xs btn-ghost" onclick="loadLogs()">刷新</button>
+                <button type="button" class="btn btn-xs btn-ghost btn-danger-text" onclick="clearLogs()">清空</button>
+            </div>
         </div>
-    </div>
 
-    <div id="proxyFilterBar" class="filter-bar" aria-label="代理记录筛选">
-        <div class="filter-pill-group">
-            <button id="filterBtn-all" type="button" class="filter-pill active" onclick="setProxyLogFilter('all')">全部</button>
-            <button id="filterBtn-adopted" type="button" class="filter-pill" onclick="setProxyLogFilter('adopted')">已采用(LLM)</button>
-            <button id="filterBtn-local_fast" type="button" class="filter-pill" onclick="setProxyLogFilter('local_fast')">本地快路径</button>
-            <button id="filterBtn-dry_run" type="button" class="filter-pill" onclick="setProxyLogFilter('dry_run')">Dry-Run</button>
-            <button id="filterBtn-kept_original" type="button" class="filter-pill" onclick="setProxyLogFilter('kept_original')">保留原文</button>
-            <button id="filterBtn-system_tools" type="button" class="filter-pill" onclick="setProxyLogFilter('system_tools')">仅 system/tools</button>
+        <div id="proxyFilterBar" class="filter-bar" aria-label="代理记录筛选">
+            <div class="filter-pill-group">
+                <button id="filterBtn-all" type="button" class="filter-pill active" onclick="setProxyLogFilter('all')">全部</button>
+                <button id="filterBtn-adopted" type="button" class="filter-pill" onclick="setProxyLogFilter('adopted')">已采用</button>
+                <button id="filterBtn-local_fast" type="button" class="filter-pill" onclick="setProxyLogFilter('local_fast')">本地快路径</button>
+                <button id="filterBtn-dry_run" type="button" class="filter-pill" onclick="setProxyLogFilter('dry_run')">Dry-Run</button>
+                <button id="filterBtn-kept_original" type="button" class="filter-pill" onclick="setProxyLogFilter('kept_original')">保留原文</button>
+                <button id="filterBtn-upstream_error" type="button" class="filter-pill" onclick="setProxyLogFilter('upstream_error')">上游异常</button>
+                <button id="filterBtn-system_tools" type="button" class="filter-pill" onclick="setProxyLogFilter('system_tools')">仅 system/tools</button>
+            </div>
         </div>
-        <div class="filter-search">
-            <input id="proxyLogSearchInput" type="search" class="input input-sm" placeholder="按角色 / 原因 / 内容过滤" oninput="renderFilteredProxyLogs()">
-            <span id="proxyFilterCount" class="domain-note"></span>
-        </div>
-    </div>
 
-    <div id="logsError" class="audit-bar is-error hidden" role="status" aria-live="polite"></div>
-    <div id="logsContainer" class="log-list"></div>
+        <div id="logsError" class="audit-bar is-error hidden" role="status" aria-live="polite"></div>
+        <div id="logsContainer" class="log-list"></div>
+        <div id="proxyPaginationBar" class="log-pagination hidden" aria-label="拦截记录分页"></div>
+    </section>
 </main>
 
 <!-- ==================== 节省看板 ==================== -->
@@ -423,6 +458,73 @@
         <div id="insightsChart" class="chart-canvas"></div>
         <div id="insightsEmpty" class="empty-state hidden"></div>
         <p id="insightsNote" class="domain-note"></p>
+    </section>
+</main>
+
+<!-- ==================== 历史记录 ==================== -->
+<main id="viewHistory" class="page hidden">
+    <header class="page-header">
+        <div class="page-heading">
+            <h1 class="page-title">历史审计记录</h1>
+            <p class="page-desc">跨重启持久化的脱敏审计库（默认保留 30 天、内容寻址去重、仅本机 0600 存储）。清空实时「拦截记录」不会删除历史审计。</p>
+        </div>
+        <div class="page-actions">
+            <button type="button" class="btn btn-sm btn-ghost" onclick="exportAuditHistory('json')" title="导出当前筛选结果（脱敏后）为 JSON">导出 JSON</button>
+            <button type="button" class="btn btn-sm btn-ghost" onclick="exportAuditHistory('csv')" title="导出当前筛选结果（脱敏后）为 CSV">导出 CSV</button>
+            <button type="button" class="btn btn-sm btn-ghost" onclick="loadAuditHistory()">刷新</button>
+            <button type="button" class="btn btn-sm btn-ghost btn-danger-text" onclick="clearAuditHistoryLogs()">清空历史</button>
+        </div>
+    </header>
+
+    <section id="historySummaryBar" class="proxy-metrics-wrap hidden" aria-label="历史审计指标"></section>
+
+    <section class="surface-panel log-workbench" aria-label="历史审计列表">
+        <div class="log-workbench-head">
+            <div class="log-workbench-title-group">
+                <h2 class="section-title">审计时间线</h2>
+                <span id="historyFilterCount" class="domain-note"></span>
+                <span id="historySaveHint" class="domain-note"></span>
+            </div>
+            <div class="log-workbench-actions">
+                <select id="historyRangeSelect" class="input input-sm history-filter-select" aria-label="时间范围" onchange="onHistoryFilterChange()">
+                    <option value="all" selected>全部时间 (30天)</option>
+                    <option value="1h">最近 1 小时</option>
+                    <option value="24h">最近 24 小时</option>
+                    <option value="7d">最近 7 天</option>
+                    <option value="30d">最近 30 天</option>
+                </select>
+                <select id="historyProtocolSelect" class="input input-sm history-filter-select" aria-label="协议" onchange="onHistoryFilterChange()">
+                    <option value="all" selected>全部协议</option>
+                    <option value="openai">OPENAI</option>
+                    <option value="anthropic">ANTHROPIC</option>
+                    <option value="gemini">GEMINI</option>
+                    <option value="compiler">COMPILER</option>
+                </select>
+                <select id="historyDecisionSelect" class="input input-sm history-filter-select" aria-label="决策状态" onchange="onHistoryFilterChange()">
+                    <option value="all" selected>全部决策</option>
+                    <option value="adopted">已采用 / 编译通过</option>
+                    <option value="local_fast">本地无损压缩</option>
+                    <option value="dry_run">Dry-Run 可省</option>
+                    <option value="kept_original">保留原文 / 直通</option>
+                    <option value="upstream_error">上游异常 / 取消</option>
+                    <option value="failed">编译失败</option>
+                </select>
+                <input id="historySearchInput" type="search" class="input input-sm log-search-input" placeholder="搜索时间、角色、原因或脱敏正文..." oninput="onHistorySearchInput()">
+                <button id="toggleAllHistoryBtn" type="button" class="btn btn-xs btn-ghost hidden" onclick="toggleAllVisibleHistory()">展开本页</button>
+            </div>
+        </div>
+
+        <div id="historySourceBar" class="filter-bar" aria-label="来源筛选">
+            <div class="filter-pill-group">
+                <button id="historySource-all" type="button" class="filter-pill active" onclick="setHistorySourceFilter('all')">全部来源</button>
+                <button id="historySource-proxy" type="button" class="filter-pill" onclick="setHistorySourceFilter('proxy')">透明代理</button>
+                <button id="historySource-compile" type="button" class="filter-pill" onclick="setHistorySourceFilter('compile')">编译台</button>
+            </div>
+        </div>
+
+        <div id="historyError" class="audit-bar is-error hidden" role="status" aria-live="polite"></div>
+        <div id="historyContainer" class="log-list"></div>
+        <div id="historyPaginationBar" class="log-pagination hidden" aria-label="历史审计分页"></div>
     </section>
 </main>
 
@@ -660,6 +762,10 @@
                 <select id="cfgAuditProfile" class="input"><option value="">与编译方案相同</option></select>
             </div>
             <div class="form-group">
+                <label for="cfgFallbackProfile" class="form-label" title="主编译方案高并发溢出、触发 429 或熔断时自动切换的备用编译方案">备用 / 溢出编译方案</label>
+                <select id="cfgFallbackProfile" class="input"><option value="">不启用备用分流</option></select>
+            </div>
+            <div class="form-group">
                 <label for="cfgReasoningEffort" class="form-label">推理深度上限（reasoning_effort）</label>
                 <select id="cfgReasoningEffort" class="input">
                     <option value="">默认不注入（保持上游默认）</option>
@@ -779,6 +885,7 @@
 <script src="/ui/compiler.js"></script>
 <script src="/ui/proxy.js"></script>
 <script src="/ui/insights.js"></script>
+<script src="/ui/history.js"></script>
 <script src="/ui/bootstrap.js"></script>
 </body>
 </html>

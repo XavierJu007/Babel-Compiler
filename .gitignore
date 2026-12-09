@@ -41,6 +41,10 @@ babel-go/babel
 babel.config.json
 .babel_cache.json
 babel.cache.json
+.babel_audit_history.json
+babel.audit_history.json
+.babel_savings.json
+babel.savings.json
 .DS_Store
 .idea/
 .vscode/

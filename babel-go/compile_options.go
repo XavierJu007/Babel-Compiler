@@ -169,6 +169,9 @@ func resolveCompileProfile(cfg Config, req CompileReq) (Profile, error) {
 	if req.AuditProfile != nil {
 		p.AuditProfile = strings.TrimSpace(*req.AuditProfile)
 	}
+	if req.FallbackProfile != nil {
+		p.FallbackProfile = strings.TrimSpace(*req.FallbackProfile)
+	}
 	if req.DisableThinking != nil {
 		p.DisableThinking = *req.DisableThinking
 	}
@@ -199,6 +202,9 @@ func resolveCompileProfile(cfg Config, req CompileReq) (Profile, error) {
 		}
 	}
 	if _, err := resolveAuditProfile(cfg, p, p.AuditProfile); err != nil {
+		return Profile{}, err
+	}
+	if _, _, err := resolveFallbackProfile(cfg, p); err != nil {
 		return Profile{}, err
 	}
 	return effectiveCompilerProfile(p), nil
@@ -232,6 +238,21 @@ func resolveAuditProfile(cfg Config, compilerProfile Profile, override string) (
 	}
 	auditor.Name = name
 	return effectiveCompilerProfile(auditor), nil
+}
+
+// resolveFallbackProfile 解析备用/溢出编译方案：留空或指向自身表示未配置；
+// 若指向不存在的方案名则显式报错，绝不静默借用别的账号。
+func resolveFallbackProfile(cfg Config, primary Profile) (Profile, bool, error) {
+	name := strings.TrimSpace(primary.FallbackProfile)
+	if name == "" || name == strings.TrimSpace(primary.Name) {
+		return Profile{}, false, nil
+	}
+	fb, ok := cfg.Profiles[name]
+	if !ok {
+		return Profile{}, false, fmt.Errorf("备用编译方案不存在: %s", name)
+	}
+	fb.Name = name
+	return effectiveCompilerProfile(fb), true, nil
 }
 
 type serverRuntimeOverridesState struct {
