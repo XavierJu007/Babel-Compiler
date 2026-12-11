@@ -51,3 +51,5 @@ babel.savings.json
 
 # WorkBuddy workspace memory
 .workbuddy/
+web/node_modules/
+
