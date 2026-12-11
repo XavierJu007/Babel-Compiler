@@ -436,3 +436,144 @@ func TestPromptAvoidsFragmentationAndHardRatioTargets(t *testing.T) {
 		t.Error("composedCompilerPrompt missing anti-fragmentation rule")
 	}
 }
+
+func TestChunkedValidationPartialFailureDoesNotPoisonDiskCache(t *testing.T) {
+	isolateCompilerState(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Messages[0].Content == verifyGatePrompt {
+			if strings.Contains(body.Messages[1].Content, "SECTION_TWO_MARKER") {
+				writeModelContent(w, `{"pass":false,"missing":["第二块漏了指数退避"]}`)
+				return
+			}
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+			return
+		}
+		if strings.Contains(body.Messages[1].Content, "SECTION_ONE_MARKER") {
+			writeModelContent(w, "├块一:SECTION_ONE_MARKER 验签名与时间戳")
+			return
+		}
+		writeModelContent(w, "└块二候选:SECTION_TWO_MARKER CANDIDATE_TWO_SHOULD_NOT_BE_CACHED")
+	}))
+	defer srv.Close()
+
+	if err := writeConfigFile(Config{ActiveProfile: "compiler", Profiles: map[string]Profile{
+		"compiler": {Name: "compiler", APIKey: "gen-key", BaseURL: srv.URL, Model: "gen", TokenEncoding: "o200k_base"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	doc, _, _ := twoSectionChunkedDoc()
+	out1, err := doCompileContext(context.Background(), CompileReq{
+		Profile:        "compiler",
+		Text:           doc,
+		Strategy:       "auto",
+		ParallelChunks: true,
+		Verify:         true,
+	})
+	if err != nil {
+		t.Fatalf("partial fallback compile failed: %v", err)
+	}
+	if strings.Contains(out1.Compiled, "CANDIDATE_TWO_SHOULD_NOT_BE_CACHED") {
+		t.Fatalf("failed chunk leaked into partial fallback response: %q", out1.Compiled)
+	}
+
+	// Verify whole-doc diskCache does not hold the poisoned rawJoined entry.
+	p, err := resolveCompileProfile(loadConfig(), CompileReq{Profile: "compiler"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialect, err := composeDialect("", nil, doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := makeCacheKey(dialect, p, doc)
+	cacheMutex.RLock()
+	_, poisoned := diskCache[key]
+	cacheMutex.RUnlock()
+	if poisoned {
+		t.Fatalf("diskCache was poisoned by partially-failed chunked compilation")
+	}
+
+	// Subsequent Verify:false request must not receive the rejected chunk candidate from diskCache.
+	out2, err := doCompileContext(context.Background(), CompileReq{
+		Profile:        "compiler",
+		Text:           doc,
+		Strategy:       "auto",
+		ParallelChunks: true,
+		Verify:         false,
+	})
+	if err != nil {
+		t.Fatalf("second compile failed: %v", err)
+	}
+	if out2.CacheHit && strings.Contains(out2.Compiled, "CANDIDATE_TWO_SHOULD_NOT_BE_CACHED") {
+		t.Fatalf("subsequent Verify:false hit poisoned diskCache: %q", out2.Compiled)
+	}
+}
+
+func TestChunkedValidationBlindModeAutoRepairLiterals(t *testing.T) {
+	isolateCompilerState(t)
+
+	sec1 := "一、第一章节规则 `sig_chunk_one`\n" + strings.Repeat("请检查请求签名 `sig_chunk_one` 和时间戳有效期后再执行。\n", 18)
+	sec2 := "二、第二章节规则 SECTION_TWO_MARKER\n" + strings.Repeat("发生限流或者上游超时的情况下必须按照指数退避策略进行重试并记录。\n", 18)
+	doc := sec1 + "\n" + sec2
+
+	var repairCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sys := body.Messages[0].Content
+		switch {
+		case sys == blindReaderPrompt:
+			var req struct {
+				Candidate string `json:"candidate"`
+			}
+			_ = json.Unmarshal([]byte(body.Messages[1].Content), &req)
+			writeModelContent(w, blindReadingJSON(t, BlindReading{
+				SchemaVersion: 1,
+				Entities:      []string{},
+				Ambiguities:   []string{},
+				Relations: []BlindRelation{{
+					Relation: "rule", Conditions: []string{}, Modality: "obligation", Quantities: []BlindQuantity{}, Evidence: req.Candidate,
+				}},
+			}))
+		case sys == blindComparatorPrompt:
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+		case strings.Contains(sys, literalRepairInstruction):
+			repairCalls.Add(1)
+			writeModelContent(w, "├块一:验 `sig_chunk_one` 签名与时间戳")
+		case strings.Contains(body.Messages[1].Content, "sig_chunk_one"):
+			writeModelContent(w, "├块一:验签名与时间戳")
+		default:
+			writeModelContent(w, "└块二:SECTION_TWO_MARKER 限流退避重试")
+		}
+	}))
+	defer srv.Close()
+
+	if err := writeConfigFile(Config{ActiveProfile: "compiler", Profiles: map[string]Profile{
+		"compiler": {Name: "compiler", APIKey: "gen-key", BaseURL: srv.URL, Model: "gen", TokenEncoding: "o200k_base", ValidationMode: "blind"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := doCompileContext(context.Background(), CompileReq{
+		Profile:            "compiler",
+		Text:               doc,
+		Strategy:           "auto",
+		ParallelChunks:     true,
+		StrictGate:         true,
+		NoCache:            true,
+		AutoRepairLiterals: true,
+	})
+	if err != nil {
+		t.Fatalf("expected blind chunked literal repair to pass, got err=%v val=%+v", err, out.Validation)
+	}
+	if repairCalls.Load() != 1 {
+		t.Fatalf("expected 1 repair call in blind chunked mode, got %d", repairCalls.Load())
+	}
+	if out.Validation.Status != "passed" || out.Validation.Method != "blind_read" || !strings.Contains(out.Compiled, "`sig_chunk_one`") {
+		t.Fatalf("unexpected blind chunked repair result: %+v", out)
+	}
+}

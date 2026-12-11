@@ -519,6 +519,20 @@ func validateCompileResponse(ctx context.Context, req CompileReq, p, auditor, re
 	return validateCompileResponseWithRepair(ctx, req, p, auditor, reader, req.preparedDialect, req.preparedCacheKey, out)
 }
 
+func literalRepairIssues(v ValidationResult, fromCache bool, orig, cand string, required []string) []string {
+	if v.Status != "failed" {
+		return nil
+	}
+	if len(v.Issues) > 0 && (v.Method == "local_checks" ||
+		(v.Method == "blind_read" && len(v.Stages) > 0 && v.Stages[0].Name == "local_checks" && v.Stages[0].Status == "failed")) {
+		return v.Issues
+	}
+	if fromCache {
+		return checkDeterministicInvariants(orig, cand, required)
+	}
+	return nil
+}
+
 func validateCompileResponseWithRepair(ctx context.Context, req CompileReq, p, auditor, reader Profile, dialect *Dialect, cacheKeyStr string, out CompileResp) (CompileResp, error) {
 	out.Audit = ""
 	out.Validation = newValidation("not_run", "none")
@@ -594,12 +608,7 @@ func validateCompileResponseWithRepair(ctx context.Context, req CompileReq, p, a
 			}
 		}
 		if req.AutoRepairLiterals && ctx.Err() == nil && out.Validation.Status == "failed" {
-			var repairIssues []string
-			if out.Validation.Method == "local_checks" && len(out.Validation.Issues) > 0 {
-				repairIssues = out.Validation.Issues
-			} else if negativeHit {
-				repairIssues = checkDeterministicInvariants(req.Text, out.Compiled, req.RequiredKeywords)
-			}
+			repairIssues := literalRepairIssues(out.Validation, negativeHit, req.Text, out.Compiled, req.RequiredKeywords)
 			if len(repairIssues) > 0 {
 				var repairDialect Dialect
 				var dialectErr error
@@ -614,7 +623,8 @@ func validateCompileResponseWithRepair(ctx context.Context, req CompileReq, p, a
 						origCount, oErr := measureTokens(req.Text, p.TokenEncoding)
 						repCount, rErr := measureTokens(repaired, p.TokenEncoding)
 						if oErr == nil && rErr == nil && repCount.Tokens < origCount.Tokens &&
-							len(checkDeterministicInvariants(req.Text, repaired, req.RequiredKeywords)) == 0 {
+							len(checkDeterministicInvariants(req.Text, repaired, req.RequiredKeywords)) == 0 &&
+							len(babelStructureIssues(req.Text, repaired)) == 0 {
 							var repV ValidationResult
 							repFromCache := false
 							var repVKey validationCacheKey

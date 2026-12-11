@@ -450,3 +450,123 @@ func TestZeroLegendGuardRejectsAddedLegendsOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestAutoRepairLiteralsBlindModeTriggersOnLocalChecksFailure(t *testing.T) {
+	isolateCompilerState(t)
+	var genCalls, repairCalls, readerCalls, comparatorCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Messages) < 2 {
+			http.Error(w, "bad request", 400)
+			return
+		}
+		sys := body.Messages[0].Content
+		switch {
+		case sys == blindReaderPrompt:
+			readerCalls.Add(1)
+			var req struct {
+				Candidate string `json:"candidate"`
+			}
+			_ = json.Unmarshal([]byte(body.Messages[1].Content), &req)
+			reading := BlindReading{
+				SchemaVersion: 1,
+				Entities:      []string{},
+				Ambiguities:   []string{},
+				Relations: []BlindRelation{{
+					Relation: "must include", Object: "`auth_token`", Conditions: []string{}, Modality: "obligation",
+					Quantities: []BlindQuantity{}, Evidence: req.Candidate,
+				}},
+			}
+			writeModelContent(w, blindReadingJSON(t, reading))
+		case sys == blindComparatorPrompt:
+			comparatorCalls.Add(1)
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+		case strings.Contains(sys, literalRepairInstruction) || strings.Contains(sys, literalRepairInstructionEN):
+			repairCalls.Add(1)
+			writeModelContent(w, "must include `auth_token` header")
+		default:
+			genCalls.Add(1)
+			writeModelContent(w, "must include header")
+		}
+	}))
+	defer srv.Close()
+
+	out, err := doCompile(CompileReq{
+		Text:               "Every outbound request must include the `auth_token` header without exception.",
+		Verify:             true,
+		StrictGate:         true,
+		NoCache:            true,
+		ValidationMode:     "blind",
+		AutoRepairLiterals: true,
+		APIKey:             "test",
+		BaseURL:            srv.URL,
+		Model:              "test",
+		TokenEncoding:      "o200k_base",
+	})
+	if err != nil {
+		t.Fatalf("expected blind literal repair to succeed, got err=%v val=%+v", err, out.Validation)
+	}
+	if repairCalls.Load() != 1 || readerCalls.Load() != 1 || comparatorCalls.Load() != 1 {
+		t.Fatalf("unexpected call counts gen=%d repair=%d reader=%d comp=%d", genCalls.Load(), repairCalls.Load(), readerCalls.Load(), comparatorCalls.Load())
+	}
+	if out.Validation.Status != "passed" || out.Validation.Method != "blind_read" || !strings.Contains(out.Compiled, "`auth_token`") {
+		t.Fatalf("unexpected repaired output: %+v", out)
+	}
+}
+
+func TestAutoRepairLiteralsRejectsStructureContractViolation(t *testing.T) {
+	isolateCompilerState(t)
+	source := "一、验签规则\n所有请求必须校验 `sig_v2` 签名头并且保留审计日志记录。\n\n二、限流规则\n超过每秒 20 次请求时必须返回 429 并等待重试。"
+	var repairCalls, auditCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sys := body.Messages[0].Content
+		switch {
+		case sys == verifyGatePrompt:
+			auditCalls.Add(1)
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+		case strings.Contains(sys, literalRepairInstruction):
+			repairCalls.Add(1)
+			// Restores 429 but violates tree structure contract by copying headings without tree branches.
+			writeModelContent(w, "验签规则: 须校验 `sig_v2` 签名\n限流规则: >20 req/s 须返回 429")
+		default:
+			// Tree-structured candidate that drops numeric literal 429.
+			writeModelContent(w, "├验签: 须校验 `sig_v2` 签名\n└限流: >20 req/s 须拒并重试")
+		}
+	}))
+	defer srv.Close()
+
+	out, err := doCompile(CompileReq{
+		Text:               source,
+		Verify:             true,
+		AutoRepairLiterals: true,
+		APIKey:             "test",
+		BaseURL:            srv.URL,
+		Model:              "test",
+		TokenEncoding:      "o200k_base",
+	})
+	if err != nil {
+		t.Fatalf("non-strict compile returned error: %v", err)
+	}
+	if repairCalls.Load() != 1 || auditCalls.Load() != 0 {
+		t.Fatalf("expected 1 repair attempt and 0 audits after structure rejection, got repair=%d audit=%d", repairCalls.Load(), auditCalls.Load())
+	}
+	if out.Validation.Status != "failed" || strings.Contains(out.Compiled, "429") {
+		t.Fatalf("structure-breaking repair was unexpectedly accepted: %+v", out)
+	}
+
+	// Ensure diskCache was not overwritten with the structure-breaking repair.
+	p := Profile{APIKey: "test", BaseURL: srv.URL, Model: "test", TokenEncoding: "o200k_base"}
+	dialect, dErr := composeDialect("", nil, source)
+	if dErr != nil {
+		t.Fatal(dErr)
+	}
+	key := makeCacheKey(dialect, p, source)
+	cacheMutex.RLock()
+	entry, ok := diskCache[key]
+	cacheMutex.RUnlock()
+	if ok && len(babelStructureIssues(source, entry.Compiled)) > 0 {
+		t.Fatalf("diskCache poisoned with structure-breaking repair: %q", entry.Compiled)
+	}
+}

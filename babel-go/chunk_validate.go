@@ -192,12 +192,7 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 
 				outcomes[idx].Validation = v
 				if req.AutoRepairLiterals && ctx.Err() == nil && v.Status == "failed" {
-					var repairIssues []string
-					if v.Method == "local_checks" && len(v.Issues) > 0 {
-						repairIssues = v.Issues
-					} else if fromCache {
-						repairIssues = checkDeterministicInvariants(src, cand, kw)
-					}
+					repairIssues := literalRepairIssues(v, fromCache, src, cand, kw)
 					if len(repairIssues) > 0 {
 						relGen, acqGen, canGen := chunkCompileSem.Acquire(ctx, proxyCompileQueueTimeout)
 						if canGen {
@@ -210,7 +205,8 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 								srcMeasure, sErr := measureTokens(src, p.TokenEncoding)
 								repMeasure, rErr := measureTokens(repaired, p.TokenEncoding)
 								if sErr == nil && rErr == nil && repMeasure.Tokens < srcMeasure.Tokens &&
-									len(checkDeterministicInvariants(src, repaired, kw)) == 0 {
+									len(checkDeterministicInvariants(src, repaired, kw)) == 0 &&
+									len(babelStructureIssues(src, repaired)) == 0 {
 									var repV ValidationResult
 									repFromCache := false
 									var repVKey validationCacheKey
@@ -411,21 +407,6 @@ func compileChunkedValidated(ctx context.Context, req CompileReq, p, auditor, re
 		}, startedAt)
 	}
 
-	if allGenerated && !req.NoCache && strings.TrimSpace(rawJoined) != "" {
-		now := time.Now()
-		cacheMutex.Lock()
-		diskCache[cacheKey] = CacheEntry{
-			Compiled:   rawJoined,
-			Model:      p.Model,
-			Mode:       dialect.Name,
-			CreatedAt:  now.Format(time.RFC3339),
-			LastAccess: now.Unix(),
-		}
-		evictCacheIfNeededLocked()
-		cacheMutex.Unlock()
-		scheduleDiskCacheSave()
-	}
-
 	method := validationMethodForMode(p.ValidationMode)
 
 	adopted := 0
@@ -556,6 +537,21 @@ func compileChunkedValidated(ctx context.Context, req CompileReq, p, auditor, re
 	out.Validation = newValidation("passed", method)
 	if p.ValidationMode == "blind" {
 		out.Validation.PolicyVersion = blindValidationPolicyVersion
+	}
+	if allGenerated && adopted == len(outcomes) && !req.NoCache && strings.TrimSpace(rawJoined) != "" &&
+		len(babelStructureIssues(req.Text, rawJoined)) == 0 {
+		now := time.Now()
+		cacheMutex.Lock()
+		diskCache[cacheKey] = CacheEntry{
+			Compiled:   rawJoined,
+			Model:      p.Model,
+			Mode:       dialect.Name,
+			CreatedAt:  now.Format(time.RFC3339),
+			LastAccess: now.Unix(),
+		}
+		evictCacheIfNeededLocked()
+		cacheMutex.Unlock()
+		scheduleDiskCacheSave()
 	}
 	if req.proxyPath && proxyValidationCacheTTL > 0 && adopted == len(outcomes) {
 		validationCache.Put(makeValidationCacheKey(req, p.ValidationMode, auditor, reader, rawJoined), cloneValidationResult(out.Validation), proxyValidationCacheTTL)

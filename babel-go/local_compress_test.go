@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -698,5 +699,66 @@ func TestHasPrunableToolSchemasFastSkipsCleanSchemas(t *testing.T) {
 		t.Fatalf("expected compactJSONSchemaLossless not to mutate nodes beyond maxSchemaTraversalDepth")
 	}
 }
+
+func TestDistillToolResultPreservesNDJSONAndJSONL(t *testing.T) {
+	var lines []string
+	for i := 1; i <= 150; i++ {
+		lines = append(lines, fmt.Sprintf(`{"id":%d,"status":"ok","msg":"record_%03d_payload_for_ndjson_distill_test"}`, i, i))
+	}
+	lines = append(lines, `{"id":151,"status":"error","msg":"tail_final_record_must_remain"}`)
+	ndjson := strings.Join(lines, "\n")
+
+	for _, mode := range []string{"epoch", "aggressive"} {
+		distilled, origTok, compTok, changed := distillToolResultDeterministic(ndjson, "o200k_base", mode)
+		if !changed || compTok >= origTok {
+			t.Fatalf("mode=%s expected NDJSON log distillation to save tokens: changed=%v %d->%d", mode, changed, origTok, compTok)
+		}
+		if !strings.Contains(distilled, `"id":1`) || !strings.Contains(distilled, `"tail_final_record_must_remain"`) {
+			t.Fatalf("mode=%s NDJSON distillation truncated records (must keep head and tail): %s", mode, distilled)
+		}
+	}
+
+	// Single valid JSON array must still take the structural JSON distillation path.
+	arr := make([]map[string]any, 0, 40)
+	for i := 1; i <= 40; i++ {
+		arr = append(arr, map[string]any{"id": i, "payload": strings.Repeat("x", 60)})
+	}
+	rawArr, _ := json.Marshal(arr)
+	distilledJSON, _, _, changedJSON := distillToolResultDeterministic(string(rawArr), "o200k_base", "epoch")
+	if !changedJSON || !json.Valid([]byte(distilledJSON)) {
+		t.Fatalf("expected single valid JSON array to distill as valid JSON, changed=%v out=%s", changedJSON, distilledJSON)
+	}
+}
+
+func TestLocalCompactToolDescriptionPreservesIndentedCodeAndNestedLists(t *testing.T) {
+	withIndentedCode := "Usage:\n\n    if x:\n        return 1\n\nExtra   spaces   here."
+	compCode, changedCode := localCompactToolDescription(withIndentedCode)
+	if !changedCode {
+		t.Fatalf("expected whitespace compaction on prose line")
+	}
+	if !strings.Contains(compCode, "    if x:\n        return 1") {
+		t.Fatalf("expected 4-space indented code block to keep indentation, got %q", compCode)
+	}
+	if !strings.Contains(compCode, "Extra spaces here.") {
+		t.Fatalf("expected prose spacing compaction, got %q", compCode)
+	}
+
+	leadingIndented := "\n\n    if x:\n        return 1"
+	compLeading, changedLeading := localCompactToolDescription(leadingIndented)
+	if !changedLeading || compLeading != "    if x:\n        return 1" {
+		t.Fatalf("expected leading blank lines removed without stripping code indent, got (%q, %v)", compLeading, changedLeading)
+	}
+
+	nestedList := "Rules:\n- top   item\n  - nested   subitem\n    1. deep   step\n\n   Plain   intro"
+	compList, changedList := localCompactToolDescription(nestedList)
+	if !changedList {
+		t.Fatalf("expected nested list description to compact internal spaces")
+	}
+	wantList := "Rules:\n- top item\n  - nested subitem\n    1. deep step\nPlain intro"
+	if compList != wantList {
+		t.Fatalf("got %q; want %q", compList, wantList)
+	}
+}
+
 
 

@@ -167,3 +167,22 @@ func TestDenseContractExplicitModalConflictsStillFailLocally(t *testing.T) {
 		}
 	}
 }
+
+func TestNumericGuardChineseRateLimitsWithOperators(t *testing.T) {
+	for _, tc := range []struct{ orig, equiv, mutated string }{
+		{"限流每秒不超过 50 次", "限流<=50req/s", "限流<50req/s"},
+		{"限流每秒至少 10 次", "限流>=10req/s", "限流>10req/s"},
+		{"并发每秒低于 100 次", "并发<100req/s", "并发<=100req/s"},
+		{"限流每秒不超过 50 次", "限流<=50req/s", "限流<=50次"},
+	} {
+		if issues := checkDeterministicInvariants(tc.orig, tc.equiv, nil); len(issues) != 0 {
+			t.Fatalf("equivalent rate limit rejected: %q vs %q -> %v", tc.orig, tc.equiv, issues)
+		}
+		if issues := checkDeterministicInvariants(tc.orig, tc.mutated, nil); len(issues) == 0 {
+			t.Fatalf("mutated rate limit unexpectedly passed: %q vs %q", tc.orig, tc.mutated)
+		}
+	}
+	if issues := checkDeterministicInvariants("限流每分钟不超过 50 次", "限流<=50req/s", nil); len(issues) == 0 {
+		t.Fatalf("per-minute rate limit unexpectedly matched req/s")
+	}
+}

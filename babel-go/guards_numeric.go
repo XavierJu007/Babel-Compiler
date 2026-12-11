@@ -258,7 +258,7 @@ func numberOccurrences(s string) []numberOccurrence {
 		subject := adjacentNumberSubject(prefix, op)
 		normUnit := normalizeNumberUnit(unit)
 		if normUnit == "次" {
-			prefixTrimmed := strings.TrimSpace(prefix)
+			prefixTrimmed := strings.TrimSpace(numberOperatorRegex.ReplaceAllString(strings.TrimSpace(prefix), ""))
 			if strings.HasSuffix(prefixTrimmed, "每秒") || perSecondPrefixRE.MatchString(prefixTrimmed) {
 				normUnit = "req/s"
 			}

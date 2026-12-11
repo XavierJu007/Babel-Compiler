@@ -1693,7 +1693,7 @@ func localCompactToolDescription(desc string) (string, bool) {
 	if strings.TrimSpace(desc) == "" || strings.ContainsAny(desc, "├└│") {
 		return desc, false
 	}
-	mask := outlineLiteralMask(desc)
+	mask := buildLocalProtectionMask(desc)
 	var b strings.Builder
 	b.Grow(len(desc))
 	atLineStart := true
@@ -1729,7 +1729,26 @@ func localCompactToolDescription(desc string) (string, bool) {
 			continue
 		}
 		if ch == ' ' || ch == '\t' {
-			if !atLineStart {
+			if atLineStart {
+				lead := i
+				for lead < len(desc) && (desc[lead] == ' ' || desc[lead] == '\t') {
+					lead++
+				}
+				lineEnd := lead
+				for lineEnd < len(desc) && desc[lineEnd] != '\n' && desc[lineEnd] != '\r' {
+					lineEnd++
+				}
+				if lead > i && localListPrefixRE.MatchString(desc[lead:lineEnd]) && isUnmaskedRange(mask, i, lead) {
+					if newlineRun > 0 {
+						b.WriteByte('\n')
+						newlineRun = 0
+					}
+					b.WriteString(desc[i:lead])
+					atLineStart = false
+					i = lead
+					continue
+				}
+			} else {
 				pendingSpace = true
 			}
 			i++
@@ -1751,7 +1770,7 @@ func localCompactToolDescription(desc string) (string, bool) {
 		b.WriteString(desc[i : i+sz])
 		i += sz
 	}
-	out := strings.TrimSpace(b.String())
+	out := strings.Trim(b.String(), "\r\n")
 	if out == "" || out == desc {
 		return desc, false
 	}
@@ -2045,8 +2064,9 @@ func distillToolResultDeterministic(original, encoding, mode string) (string, in
 	trimmed := strings.TrimSpace(cleaned)
 
 	var distilled string
-	if (strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}")) ||
-		(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")) {
+	if ((strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}")) ||
+		(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]"))) &&
+		json.Valid([]byte(trimmed)) {
 		dec := json.NewDecoder(strings.NewReader(trimmed))
 		dec.UseNumber()
 		var parsed any
