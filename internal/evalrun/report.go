@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -42,12 +41,19 @@ type reportRun struct {
 	sha256         string
 }
 
-func writeNewReportOutput(outputPath string, fn func(io.Writer) error) error {
+// WriteReport renders an existing JSONL run without model calls, configuration
+// reads, tokenization or external resources. Existing output is never replaced.
+func WriteReport(inputPath, outputPath string) error {
+	run, err := loadReport(inputPath)
+	if err != nil {
+		return err
+	}
+	rendered := buildReportHTML(run, filepath.Base(inputPath))
 	output, err := createOutput(outputPath)
 	if err != nil {
 		return fmt.Errorf("create report: %w", err)
 	}
-	writeErr := fn(output)
+	_, writeErr := output.WriteString(rendered)
 	closeErr := output.Close()
 	if writeErr != nil {
 		_ = os.Remove(outputPath)
@@ -58,20 +64,6 @@ func writeNewReportOutput(outputPath string, fn func(io.Writer) error) error {
 		return fmt.Errorf("close report: %w", closeErr)
 	}
 	return nil
-}
-
-// WriteReport renders an existing JSONL run without model calls, configuration
-// reads, tokenization or external resources. Existing output is never replaced.
-func WriteReport(inputPath, outputPath string) error {
-	run, err := loadReport(inputPath)
-	if err != nil {
-		return err
-	}
-	rendered := buildReportHTML(run, filepath.Base(inputPath))
-	return writeNewReportOutput(outputPath, func(w io.Writer) error {
-		_, err := io.WriteString(w, rendered)
-		return err
-	})
 }
 
 func reportPlain(value any) string {
@@ -1166,7 +1158,7 @@ func buildParityReportHTML(run *reportRun, inputName string) string {
 			if pctVal, ok := reportNumber(summary["effective_token_savings_pct"]); ok {
 				pctDelta := -pctVal
 				if pctDelta == 0 {
-					pctDelta = 0
+					pctDelta = 0 // Normalize -0.0 so %+.2f formats +0.00% rather than -0.00%.
 				}
 				savingsDisplay = fmt.Sprintf("%+d tok (%+.2f%% | %d → %d tok)", savedTok, pctDelta, pairedOrigTok, pairedCompTok)
 			}

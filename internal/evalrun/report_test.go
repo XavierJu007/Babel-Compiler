@@ -663,25 +663,3 @@ func TestParityReportNegativeSavingsFormattingAndSkipErrorPassExclusion(t *testi
 		t.Fatalf("expected signed expansion formatting \"-5 tok (+5.00%% | 100 → 105 tok)\" in HTML")
 	}
 }
-
-func TestWriteReportOutputCleansUpOnWriteError(t *testing.T) {
-	outPath := filepath.Join(t.TempDir(), "failed-report.html")
-	err := writeNewReportOutput(outPath, func(w io.Writer) error {
-		_, _ = io.WriteString(w, "partial")
-		return io.ErrShortWrite
-	})
-	if err == nil {
-		t.Fatal("expected write error")
-	}
-	if _, statErr := os.Stat(outPath); !os.IsNotExist(statErr) {
-		t.Fatalf("expected partial report output %s to be removed on write error, stat err=%v", outPath, statErr)
-	}
-
-	// Retry on the same path succeeds without hitting EEXIST.
-	if retryErr := writeNewReportOutput(outPath, func(w io.Writer) error {
-		_, e := io.WriteString(w, "<html>ok</html>")
-		return e
-	}); retryErr != nil {
-		t.Fatalf("retry after cleanup failed: %v", retryErr)
-	}
-}

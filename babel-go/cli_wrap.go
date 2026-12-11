@@ -367,7 +367,11 @@ func runWrappedChild(child *exec.Cmd) error {
 		for {
 			select {
 			case sig := <-sigCh:
-				_ = child.Process.Signal(sig)
+				// Terminal Ctrl+C delivers SIGINT to the whole foreground process group;
+				// forwarding it again would double-signal the child.
+				if sig != os.Interrupt {
+					_ = child.Process.Signal(sig)
+				}
 			case <-doneCh:
 				return
 			}

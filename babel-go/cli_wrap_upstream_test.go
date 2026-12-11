@@ -387,20 +387,14 @@ func TestWrapSignalForwardingAndProxyCleanup(t *testing.T) {
 		t.Fatalf("os.FindProcess: %v", err)
 	}
 
-	// Interactive Ctrl+C (SIGINT): child traps SIGINT and stays running; proxy proof remains active.
+	// Interactive Ctrl+C (SIGINT): Babel catches SIGINT without killing the proxy
+	// and does not send a duplicate SIGINT to the child process.
 	if err := selfProc.Signal(os.Interrupt); err != nil {
 		t.Fatalf("send SIGINT: %v", err)
 	}
-	sigintDeadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(sigintDeadline) {
-		b, _ := os.ReadFile(logFile)
-		if strings.Contains(string(b), "sigint") {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if b, _ := os.ReadFile(logFile); !strings.Contains(string(b), "sigint") {
-		t.Fatalf("expected child to receive forwarded SIGINT, log=%q", string(b))
+	time.Sleep(100 * time.Millisecond)
+	if b, _ := os.ReadFile(logFile); strings.Contains(string(b), "sigint") {
+		t.Fatalf("expected wrapped child not to receive a forwarded duplicate SIGINT, log=%q", string(b))
 	}
 	if _, err := os.Stat(proofPath); err != nil {
 		t.Fatalf("expected instance proof %s to remain alive after interactive SIGINT: %v", proofPath, err)
@@ -427,7 +421,7 @@ func TestWrapSignalForwardingAndProxyCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read signal log: %v", err)
 	}
-	if string(logBytes) != "sigint,sigterm" {
-		t.Fatalf("expected sigint,sigterm forwarded to child, got %q", string(logBytes))
+	if string(logBytes) != "sigterm" {
+		t.Fatalf("expected only sigterm forwarded to child, got %q", string(logBytes))
 	}
 }

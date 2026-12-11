@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -614,7 +616,7 @@ func TestParityReportRejectsIncompleteEvidenceClaimingCompletePair(t *testing.T)
 	}
 }
 
-func TestParityStrategyLocalFastSubNanosecondTimeoutAndOutputCleanup(t *testing.T) {
+func TestParityStrategyLocalFastAndSubNanosecondTimeout(t *testing.T) {
 	// 1) Sub-nanosecond --timeout must fail fast instead of silently becoming infinite (0).
 	var stdout, stderr bytes.Buffer
 	code := RunCLI([]string{"parity", "--timeout", "1e-12"}, &stdout, &stderr)
@@ -688,5 +690,25 @@ func TestParityStrategyLocalFastSubNanosecondTimeoutAndOutputCleanup(t *testing.
 	}
 	if manifest["strategy"] != "local" {
 		t.Fatalf("expected manifest strategy=\"local\", got %v", manifest["strategy"])
+	}
+}
+
+func TestParityOutputCleanupOnWriteError(t *testing.T) {
+	outPath := filepath.Join(t.TempDir(), "partial-parity.jsonl")
+	_, err := writeNewJSONLOutput(outPath, func(w io.Writer) (Record, error) {
+		_ = writeRecord(w, Record{"record_type": "manifest"})
+		return nil, errors.New("simulated write failure")
+	})
+	if err == nil {
+		t.Fatal("expected writeNewJSONLOutput error")
+	}
+	if _, statErr := os.Stat(outPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected partial parity file %s to be removed on error, stat err=%v", outPath, statErr)
+	}
+
+	// Retry on the same path via offline parityCLI succeeds without hitting O_EXCL EEXIST.
+	var stdout, stderr bytes.Buffer
+	if code := RunCLI([]string{"parity", "--output", outPath}, &stdout, &stderr); code != 0 {
+		t.Fatalf("retry parity --output failed: code=%d stderr=%s", code, stderr.String())
 	}
 }
