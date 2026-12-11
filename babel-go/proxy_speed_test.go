@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -825,4 +826,206 @@ func TestShadowWarmupPriorityQueueMemoryHygiene(t *testing.T) {
 		t.Fatalf("expected shed empty bucket slice to be nil, got cap=%d", cap(q2.buckets[2]))
 	}
 	q2.mu.Unlock()
+}
+
+func TestProxyLocalFastPrecomputedParity(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	proxyPolicyMu.Lock()
+	oldSkipNonProse := proxySkipNonProse
+	oldLocalFast := proxyLocalFastPath
+	oldAsyncWarmup := proxyAsyncWarmup
+	oldMinRunes := proxyMinRunes
+	proxySkipNonProse = true
+	proxyLocalFastPath = true
+	proxyAsyncWarmup = false
+	proxyMinRunes = 35
+	proxyPolicyMu.Unlock()
+	oldCB := compilerCB
+	oldFallbackCB := fallbackCompilerCB
+	t.Cleanup(func() {
+		proxyPolicyMu.Lock()
+		proxySkipNonProse = oldSkipNonProse
+		proxyLocalFastPath = oldLocalFast
+		proxyAsyncWarmup = oldAsyncWarmup
+		proxyMinRunes = oldMinRunes
+		proxyPolicyMu.Unlock()
+		compilerCB = oldCB
+		fallbackCompilerCB = oldFallbackCB
+		clearProxyLogs()
+	})
+
+	compilerCB = newCircuitBreaker(1, time.Minute)
+	compilerCB.RecordFailure()
+	fallbackCompilerCB = newCircuitBreaker(1, time.Minute)
+	fallbackCompilerCB.RecordFailure()
+
+	prof := Profile{Name: "p", Model: "gpt-4o-mini", TokenEncoding: "o200k_base"}
+	cfg := Config{ActiveProfile: "p", Profiles: map[string]Profile{"p": prof}}
+	dialect := getDialect(defaultDialectName)
+
+	samples := []struct {
+		name     string
+		text     string
+		keywords []string
+	}{
+		{
+			name: "prose_with_frontmatter_comment_fence_inline_json",
+			text: strings.Join([]string{
+				"---",
+				"owner:   platform-ops",
+				"version: 2",
+				"---",
+				"<!--   do not mutate   this directive   -->",
+				"Please note that   every request must check `verifySig(req)`   in order to   avoid errors.",
+				"",
+				"```go",
+				"func ok() bool { return true }",
+				"```",
+				"",
+				`{"service": "orders", "max_retries": 3, "strict": true}`,
+			}, "\n"),
+			keywords: []string{"verifySig", "orders"},
+		},
+		{
+			name: "literal_dominated_with_compactable_json",
+			text: strings.Join([]string{
+				"Check https://api.example.com/v1/orders and `AUTH_TOKEN`.",
+				`{"service": "orders", "max_retries": 3, "strict": true, "region": "us-east-1"}`,
+				`{"timeout_ms": 450, "retry_budget": 2, "fail_open": false, "mode": "strict"}`,
+			}, "\n"),
+		},
+		{
+			name: "pure_json",
+			text: "{\n  \"service\": \"orders\",\n  \"max_retries\": 3,\n  \"strict\": true,\n  \"notes\": \"please preserve\"\n}",
+		},
+		{
+			name: "invalid_utf8_fallback",
+			text: strings.Repeat("Please   note   that   in   order   to   verify   correctly. ", 3) + string([]byte{0xff, 0xfe}),
+		},
+	}
+
+	for _, tc := range samples {
+		t.Run(tc.name, func(t *testing.T) {
+			gotComp, _, gotOrigTok, gotCompTok := translateMessageBlockWithPolicy(
+				context.Background(), "openai", "system", tc.text, prof, dialect, tc.keywords, nil, &cfg, false, false, 0,
+			)
+			wantComp, wantOrigTok, wantCompTok, wantChanged := localCompressDeterministic(tc.text, prof.TokenEncoding, tc.keywords)
+			if !wantChanged || wantCompTok >= wantOrigTok {
+				if gotComp != tc.text || gotCompTok != gotOrigTok {
+					t.Fatalf("expected unchanged passthrough when deterministic didn't shrink: got=%q (%d->%d)", gotComp, gotOrigTok, gotCompTok)
+				}
+				return
+			}
+			if gotComp != wantComp {
+				t.Fatalf("compiled mismatch:\ngot:  %q\nwant: %q", gotComp, wantComp)
+			}
+			if gotOrigTok != wantOrigTok || gotCompTok != wantCompTok {
+				t.Fatalf("token count mismatch: got=(%d->%d) want=(%d->%d)", gotOrigTok, gotCompTok, wantOrigTok, wantCompTok)
+			}
+		})
+	}
+}
+
+func TestProxyPreloadedConfigSkipsDiskLoad(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	// Disk config has no fallback profile; preloadedCfg provides one.
+	if err := writeConfigFile(Config{
+		ActiveProfile: "primary",
+		Profiles: map[string]Profile{
+			"primary": {Name: "primary", APIKey: "k1", BaseURL: "http://127.0.0.1:1/v1", Model: "m1", TokenEncoding: "estimate"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	primary := Profile{
+		Name:            "primary",
+		APIKey:          "k1",
+		BaseURL:         "http://127.0.0.1:1/v1",
+		Model:           "m1",
+		FallbackProfile: "fallback",
+		ValidationMode:  "structure",
+		TokenEncoding:   "estimate",
+	}
+	fallback := Profile{
+		Name:           "fallback",
+		APIKey:         "k2",
+		BaseURL:        "http://127.0.0.1:1/v1",
+		Model:          "m2",
+		ValidationMode: "structure",
+		TokenEncoding:  "estimate",
+	}
+	preloadedCfg := Config{
+		ActiveProfile: "primary",
+		Profiles: map[string]Profile{
+			"primary":  primary,
+			"fallback": fallback,
+		},
+	}
+
+	dialect := getDialect(defaultDialectName)
+	text := strings.Repeat("Please carefully verify every deployment check and configuration rule before rollout. ", 4)
+	blockDialect, err := composeDialect(dialect.Name, nil, text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fbKey := makeCacheKey(blockDialect, fallback, text)
+	compiled := "Verify all deployment checks and config rules before rollout."
+
+	cacheMutex.Lock()
+	diskCache[fbKey] = CacheEntry{Compiled: compiled}
+	cacheMutex.Unlock()
+	auditor, err := resolveAuditProfile(preloadedCfg, fallback, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	valKey := makeValidationCacheKey(CompileReq{Text: text}, fallback.ValidationMode, auditor, fallback, compiled)
+	validationCache.Put(valKey, ValidationResult{Status: "passed", Method: "structure"}, 5*time.Minute)
+
+	proxyPolicyMu.Lock()
+	oldTTL := proxyValidationCacheTTL
+	oldSkipNonProse := proxySkipNonProse
+	proxyValidationCacheTTL = 5 * time.Minute
+	proxySkipNonProse = false
+	proxyPolicyMu.Unlock()
+	t.Cleanup(func() {
+		proxyPolicyMu.Lock()
+		proxyValidationCacheTTL = oldTTL
+		proxySkipNonProse = oldSkipNonProse
+		proxyPolicyMu.Unlock()
+		cacheMutex.Lock()
+		delete(diskCache, fbKey)
+		cacheMutex.Unlock()
+		validationCache.Reset()
+		clearProxyLogs()
+	})
+
+	got, _, _, _ := translateMessageBlockWithPolicy(
+		context.Background(), "openai", "system", text, primary, dialect, nil, nil, &preloadedCfg, false, false, 0,
+	)
+	if got != compiled {
+		t.Fatalf("expected fallback candidate via preloadedCfg %q, got %q", compiled, got)
+	}
+}
+
+func TestProxyToolResultTrackerRecordHashParity(t *testing.T) {
+	tracker := newProxyToolResultTracker(true)
+	samples := []string{
+		strings.Repeat("stdout line ok\n", 10),
+		strings.Repeat("中文日志输出：校验通过 ✅\n", 10),
+	}
+	for i, s := range samples {
+		tracker.record(s, i+1, 0, "call_1", "shell", "off", i)
+		got := tracker.occurs[i].hash
+		want := sha256.Sum256([]byte(s))
+		if got != want {
+			t.Fatalf("sample %d hash mismatch: got=%x want=%x", i, got, want)
+		}
+	}
 }

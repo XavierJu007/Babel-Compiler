@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"strings"
@@ -445,7 +444,7 @@ func (t *proxyToolResultTracker) record(text string, turnIndex, slotGroup int, c
 		return
 	}
 	t.occurs = append(t.occurs, proxyToolResultOccur{
-		hash:        sha256.Sum256([]byte(text)),
+		hash:        sha256SumString(text),
 		text:        text,
 		turnIndex:   turnIndex,
 		slotGroup:   slotGroup,

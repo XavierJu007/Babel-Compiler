@@ -123,8 +123,19 @@ func formatLocalFastRatio(origTok, compTok int, encoding string) (string, string
 }
 
 func tryProxyLocalFastCompress(protocol, role, text string, p Profile, dialect Dialect, domains, activeKeywords []string, reasonWhenWarm, reasonDryRun string, dryRun bool) (string, string, int, bool) {
+	return tryProxyLocalFastCompressWithPrecomputed(
+		protocol, role, text, p, dialect, domains, activeKeywords,
+		reasonWhenWarm, reasonDryRun, dryRun,
+		0, false, nil, 0, nil,
+	)
+}
+
+func tryProxyLocalFastCompressWithPrecomputed(protocol, role, text string, p Profile, dialect Dialect, domains, activeKeywords []string, reasonWhenWarm, reasonDryRun string, dryRun bool, preOrigTok int, hasPrecomputed bool, preSkipMask []bool, preFMEnd int, preJSONSpans [][2]int) (string, string, int, bool) {
 	startedAt := time.Now()
-	localComp, origTok, compTok, changed := localCompressDeterministic(text, p.TokenEncoding, activeKeywords)
+	localComp, origTok, compTok, changed := localCompressDeterministicWithPrecomputed(
+		text, p.TokenEncoding, activeKeywords,
+		preOrigTok, hasPrecomputed, preSkipMask, preFMEnd, preJSONSpans,
+	)
 	if !changed || strings.TrimSpace(localComp) == "" || (origTok > 0 && compTok >= origTok) {
 		return "", "", 0, false
 	}
@@ -308,7 +319,12 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 	if ctx.Err() != nil {
 		return text, "", 0, 0
 	}
-	origTok := countProxyTokens(text, p.TokenEncoding)
+	origCount, origErr := measureTokens(text, p.TokenEncoding)
+	origTok := origCount.Tokens
+	origMeasureOK := origErr == nil
+	if !origMeasureOK {
+		origTok = countProxyTokens(text, p.TokenEncoding)
+	}
 	policy := snapshotProxyPolicy()
 	effectiveMinRunes := policy.MinRunes
 	if minRunes > 0 {
@@ -342,27 +358,39 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 		}
 		return text, "", origTok, origTok
 	}
-	if policy.SkipNonProse && isLiteralDominatedForAuto(measureLiteralComposition(text, p.TokenEncoding)) {
-		if policy.LocalFastPath {
-			if compiled, logID, compTok, ok := tryProxyLocalFastCompress(
-				protocol, role, text, p, dialect, domains, activeKeywords,
-				"字面量/JSON 占比较高且本地无损压缩生效（<1ms），跳过模型往返",
-				"Dry-Run 观察模式：字面量/JSON 本地无损压缩可省 Token，实际已原样转发原文",
-				dryRun,
-			); ok {
-				return compiled, logID, origTok, compTok
+	var (
+		hasPrecomputed bool
+		preSkipMask    []bool
+		preFMEnd       int
+		preJSONSpans   [][2]int
+	)
+	if policy.SkipNonProse && origMeasureOK && origTok > 0 {
+		var comp LiteralComposition
+		comp, preSkipMask, preFMEnd, preJSONSpans = measureLiteralCompositionWithPrecomputed(text, p.TokenEncoding, origTok, true)
+		hasPrecomputed = len(preSkipMask) == len(text)
+		if isLiteralDominatedForAuto(comp) {
+			if policy.LocalFastPath {
+				if compiled, logID, compTok, ok := tryProxyLocalFastCompressWithPrecomputed(
+					protocol, role, text, p, dialect, domains, activeKeywords,
+					"字面量/JSON 占比较高且本地无损压缩生效（<1ms），跳过模型往返",
+					"Dry-Run 观察模式：字面量/JSON 本地无损压缩可省 Token，实际已原样转发原文",
+					dryRun,
+					origTok, hasPrecomputed, preSkipMask, preFMEnd, preJSONSpans,
+				); ok {
+					return compiled, logID, origTok, compTok
+				}
 			}
+			logID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
+			appendProxyLog(ProxyLog{
+				ID: logID, Timestamp: time.Now().Format("15:04:05"),
+				Protocol: protocol, Dialect: dialect.Name, Domains: domains, Role: role,
+				Original: text, Compiled: text,
+				Decision: "kept_original",
+				Strategy: "literal_skip",
+				Reason:   "受保护字面量/JSON 占比偏高，本地跳过 LLM 避免低收益往返",
+			})
+			return text, logID, origTok, origTok
 		}
-		logID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
-		appendProxyLog(ProxyLog{
-			ID: logID, Timestamp: time.Now().Format("15:04:05"),
-			Protocol: protocol, Dialect: dialect.Name, Domains: domains, Role: role,
-			Original: text, Compiled: text,
-			Decision: "kept_original",
-			Strategy: "literal_skip",
-			Reason:   "受保护字面量/JSON 占比偏高，本地跳过 LLM 避免低收益往返",
-		})
-		return text, logID, origTok, origTok
 	}
 
 	// 单块只组合一次 dialect 与缓存键，供快路径、预热判断和 doCompileContext 复用。
@@ -371,9 +399,11 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 		return text, "", origTok, origTok
 	}
 	cacheKey := makeCacheKey(blockDialect, p, text)
-	cfgSnapshot := loadConfig()
+	var cfgSnapshot Config
 	if preloadedCfg != nil {
 		cfgSnapshot = *preloadedCfg
+	} else {
+		cfgSnapshot = loadConfig()
 	}
 	fbProfile, hasFallback, _ := resolveFallbackProfile(cfgSnapshot, p)
 	fbCacheKey := ""
@@ -444,11 +474,12 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 	fallbackAdmit := hasFallback && fallbackCompilerCB.CanAdmit()
 	if !primaryAdmit && !fallbackAdmit {
 		if policy.LocalFastPath {
-			if compiled, logID, compTok, ok := tryProxyLocalFastCompress(
+			if compiled, logID, compTok, ok := tryProxyLocalFastCompressWithPrecomputed(
 				protocol, role, text, p, dialect, domains, activeKeywords,
 				"编译熔断中：本地无损压缩（<1ms）即时生效",
 				"Dry-Run 观察模式：编译熔断中，本地无损压缩（<1ms）已测算可省 Token，实际已原样转发原文",
 				dryRun,
+				origTok, hasPrecomputed, preSkipMask, preFMEnd, preJSONSpans,
 			); ok {
 				return compiled, logID, origTok, compTok
 			}
@@ -486,11 +517,12 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 			if !warmed {
 				localReason = "本地无损压缩（<1ms）即时生效"
 			}
-			if compiled, logID, compTok, ok := tryProxyLocalFastCompress(
+			if compiled, logID, compTok, ok := tryProxyLocalFastCompressWithPrecomputed(
 				protocol, role, text, p, dialect, domains, activeKeywords,
 				localReason,
 				"Dry-Run 观察模式：本地无损压缩（<1ms）已测算可省 Token，实际已原样转发原文",
 				dryRun,
+				origTok, hasPrecomputed, preSkipMask, preFMEnd, preJSONSpans,
 			); ok {
 				return compiled, logID, origTok, compTok
 			}
@@ -592,11 +624,12 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 		}
 		if !ran {
 			if policy.LocalFastPath {
-				if compiled, logID, compTok, ok := tryProxyLocalFastCompress(
+				if compiled, logID, compTok, ok := tryProxyLocalFastCompressWithPrecomputed(
 					protocol, role, text, p, dialect, domains, activeKeywords,
 					"编译熔断探针在途：本地无损压缩（<1ms）即时生效",
 					"Dry-Run 观察模式：编译熔断探针在途，本地无损压缩（<1ms）已测算可省 Token，实际已原样转发原文",
 					dryRun,
+					origTok, hasPrecomputed, preSkipMask, preFMEnd, preJSONSpans,
 				); ok {
 					return compiled, logID, origTok, compTok
 				}

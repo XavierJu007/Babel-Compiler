@@ -908,9 +908,11 @@ func runShadowWarmup(job shadowWarmupJob) {
 		}
 	}
 
-	cfgVal := loadConfig()
+	var cfgVal Config
 	if job.cfg != nil {
 		cfgVal = *job.cfg
+	} else {
+		cfgVal = loadConfig()
 	}
 	fbProfile, hasFallback, _ := resolveFallbackProfile(cfgVal, job.profile)
 
