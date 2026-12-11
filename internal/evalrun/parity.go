@@ -413,7 +413,7 @@ func parityCLI(args []string, stdout, stderr io.Writer) int {
 	flags.StringVar(&o.consumerEndpoint, "consumer-endpoint", "", "consumer OpenAI-compatible endpoint URL, required for --live")
 	flags.StringVar(&o.consumerModel, "consumer-model", "", "downstream LLM model name, required for --live")
 	flags.StringVar(&o.consumerKeyEnv, "consumer-key-env", "", "environment variable holding consumer API key, required for --live")
-	flags.StringVar(&o.strategy, "strategy", "", "optional compile strategy: auto, local or deep")
+	flags.StringVar(&o.strategy, "strategy", "", "optional compile strategy: auto, local, local_fast or deep")
 	flags.StringVar(&o.tokenEncoding, "token-encoding", "", "estimate, cl100k_base or o200k_base")
 	flags.Var(&ids, "case-id", "include this case ID; repeatable")
 	flags.IntVar(&o.limit, "limit", 16, "maximum cases for --live, in file order")

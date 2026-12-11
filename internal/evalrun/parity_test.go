@@ -617,7 +617,16 @@ func TestParityReportRejectsIncompleteEvidenceClaimingCompletePair(t *testing.T)
 }
 
 func TestParityStrategyLocalFastAndSubNanosecondTimeout(t *testing.T) {
-	// 1) Sub-nanosecond --timeout must fail fast instead of silently becoming infinite (0).
+	// 1) Help text documents local_fast alongside auto, local and deep.
+	var helpOut, helpErr bytes.Buffer
+	if code := RunCLI([]string{"parity", "--help"}, &helpOut, &helpErr); code != 0 {
+		t.Fatalf("parity --help exit=%d stderr=%s", code, helpErr.String())
+	}
+	if !strings.Contains(helpErr.String(), "auto, local, local_fast or deep") {
+		t.Fatalf("parity --help --strategy missing local_fast:\n%s", helpErr.String())
+	}
+
+	// 1b) Sub-nanosecond --timeout must fail fast instead of silently becoming infinite (0).
 	var stdout, stderr bytes.Buffer
 	code := RunCLI([]string{"parity", "--timeout", "1e-12"}, &stdout, &stderr)
 	if code != 1 || !strings.Contains(stderr.String(), "nanosecond") {

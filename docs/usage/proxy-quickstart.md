@@ -113,7 +113,7 @@ flowchart LR
 ./babel wrap -- gemini
 ```
 
-`babel wrap` 会自动注入 `OPENAI_BASE_URL`、`ANTHROPIC_BASE_URL`、`GOOGLE_GEMINI_BASE_URL`；如果你的方案没有显式配置上游，启动临时代理时会自动沿用当前终端里原本的中转地址环境变量，否则默认采用官方 Anthropic / Gemini 地址（OpenAI 若未设 `OPENAI_BASE_URL` 则沿用现有回退规则）。如需复用特定端口，可运行 `./babel wrap -serve 127.0.0.1:15678 -- claude`（复用已有服务时请确保该服务已配置好对应上游）。
+`babel wrap` 会自动注入 `OPENAI_BASE_URL`、`ANTHROPIC_BASE_URL`、`GOOGLE_GEMINI_BASE_URL`；如果你的方案没有显式配置上游，启动临时代理时会自动沿用当前终端里原本的中转地址环境变量，否则默认采用官方 Anthropic / Gemini 地址（OpenAI 若未设 `OPENAI_BASE_URL` 则沿用现有回退规则）。若当前终端设置了 `HTTP_PROXY` / `HTTPS_PROXY`，`babel wrap` 会自动向子进程 `NO_PROXY`（非 Windows 同时设置 `no_proxy`）补全 `127.0.0.1,localhost`（保留已有 `*`），确保环回代理流量不误走外层代理；收到 `SIGTERM` 时会转发给子进程以便干净退出，终端 Ctrl+C 的 `SIGINT` 则由前台进程组直接投递而不重复转发。如需复用特定端口，可运行 `./babel wrap -serve 127.0.0.1:15678 -- claude`（复用已有服务时请确保该服务已配置好对应上游）。
 
 ### 手动方式：各客户端配置示例
 

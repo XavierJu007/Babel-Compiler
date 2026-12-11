@@ -986,14 +986,15 @@ func TestCLICompletionFlagParity(t *testing.T) {
 		"-list-profiles", "-clear-cache", "-proxy-status", "-v", "-gate", "-no-cache",
 		"-q", "-f", "-o", "-glob", "-out-dir", "-diff", "-api-key", "-base-url", "-model",
 		"-strategy", "-parallel-chunks", "-disable-thinking", "-reasoning-effort",
-		"-token-encoding", "-validation-mode", "-reader-profile", "-audit-profile",
+		"-token-encoding", "-encoding", "-validation-mode", "-reader-profile", "-audit-profile",
 		"-fallback-profile", "-upstream-url", "-upstream-openai", "-upstream-anthropic",
-		"-upstream-gemini", "-dry-run", "-compile-budget", "-async-warmup", "-local-fast",
+		"-upstream-gemini", "-dry-run", "-compile-budget", "-timeout", "-async-warmup", "-local-fast",
 		"-skip-cache-control", "-compress-developer", "-compress-tool-results",
 		"-proxy-domains", "-tool-result-keep",
 		"-compiler-input-price", "-compiler-output-price", "-consumer-input-price",
 		"-cache-read-discount", "-json", "-probe",
 		"-validate-candidate", "-save-config", "-completion",
+		"-os", "-bin", "-home",
 	}
 	expectedSubcommands := []string{"wrap", "mcp", "service", "doctor", "analyze"}
 
@@ -1028,6 +1029,12 @@ func TestCLICompletionFlagParity(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "bash | zsh | fish | powershell") {
 		t.Fatalf("-completion usage missing fish in help output:\n%s", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "local / local_fast") {
+		t.Fatalf("-strategy usage missing local_fast in help output:\n%s", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "babel mcp [-profile P] [-strategy auto|local|local_fast|deep]") {
+		t.Fatalf("mcp usage line missing local_fast in help output:\n%s", stderr.String())
 	}
 }
 

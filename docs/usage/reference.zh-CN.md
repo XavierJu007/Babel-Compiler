@@ -28,7 +28,8 @@
 # 独立验证已有候选文件（执行本地字面/数值检查与模型对照）
 ./babel -validate-candidate compiled.txt -json -f prompt.md
 
-# 一键代理启动 CLI 工具（无会话覆盖时自动复用 127.0.0.1:8080 或临时拉起，注入 *_BASE_URL，退出前打印会话统计与 ROI）
+# 一键代理启动 CLI 工具（无会话覆盖时自动复用 127.0.0.1:8080 或临时拉起，注入 *_BASE_URL；
+# 若设置了 HTTP(S)_PROXY 自动为 NO_PROXY/no_proxy 补全 127.0.0.1,localhost，转发 SIGTERM 且不重复投递 SIGINT，退出前打印会话统计与 ROI）
 ./babel wrap -- claude
 ./babel wrap -profile deepseek -upstream-gemini https://generativelanguage.googleapis.com -- gemini
 

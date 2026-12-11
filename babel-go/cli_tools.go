@@ -448,14 +448,15 @@ func renderCLICompletion(shell string) (string, error) {
 		"-list-profiles", "-clear-cache", "-proxy-status", "-v", "-gate", "-no-cache",
 		"-q", "-f", "-o", "-glob", "-out-dir", "-diff", "-api-key", "-base-url", "-model",
 		"-strategy", "-parallel-chunks", "-disable-thinking", "-reasoning-effort",
-		"-token-encoding", "-validation-mode", "-reader-profile", "-audit-profile",
+		"-token-encoding", "-encoding", "-validation-mode", "-reader-profile", "-audit-profile",
 		"-fallback-profile", "-upstream-url", "-upstream-openai", "-upstream-anthropic",
-		"-upstream-gemini", "-dry-run", "-compile-budget", "-async-warmup", "-local-fast",
+		"-upstream-gemini", "-dry-run", "-compile-budget", "-timeout", "-async-warmup", "-local-fast",
 		"-skip-cache-control", "-compress-developer", "-compress-tool-results",
 		"-proxy-domains", "-tool-result-keep",
 		"-compiler-input-price", "-compiler-output-price", "-consumer-input-price",
 		"-cache-read-discount", "-json", "-probe",
 		"-validate-candidate", "-save-config", "-completion",
+		"-os", "-bin", "-home",
 	}
 	flagList := strings.Join(flags, " ")
 	cmdNames := make([]string, len(subcommands))

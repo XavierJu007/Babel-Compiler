@@ -28,7 +28,9 @@ Run these commands in the extracted folder; on Windows, use `.\babel.exe` in pla
 # Validate an existing candidate file without re-generating
 ./babel -validate-candidate compiled.txt -json -f prompt.md
 
-# One-command agent proxy wrapper (auto-reuses running :8080 or starts temporary proxy, exports *_BASE_URL, prints session ROI stats)
+# One-command agent proxy wrapper (auto-reuses running :8080 or starts temporary proxy, exports *_BASE_URL,
+# appends 127.0.0.1,localhost to NO_PROXY/no_proxy when HTTP(S)_PROXY is set, forwards SIGTERM without
+# double-sending SIGINT, and prints session ROI stats)
 ./babel wrap -- claude
 ./babel wrap -profile deepseek -upstream-gemini https://generativelanguage.googleapis.com -- gemini
 

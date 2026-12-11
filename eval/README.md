@@ -71,7 +71,7 @@ go run ./cmd/babel-eval --live pipeline \
   --output eval-runs/pipeline-pilot.jsonl
 ```
 
-默认使用同一方案编译与对照；可另加 `--validation-profile chosen-comparator` 选择比较器，`--reader-profile chosen-reader` 选择盲读阅读器，`--strategy auto|local|deep` 选择编译策略（仅 `--live compile` / `pipeline` 可用）。目标编码应按最终消费模型选择，不由编译器名称推断。
+默认使用同一方案编译与对照；可另加 `--validation-profile chosen-comparator` 选择比较器，`--reader-profile chosen-reader` 选择盲读阅读器，`--strategy auto|local|local_fast|deep`（`local_fast` 为 `local` 别名）选择编译策略（仅 `--live compile` / `pipeline` / `parity` 可用）。目标编码应按最终消费模型选择，不由编译器名称推断。
 
 每例最多两次 Babel HTTP 请求：生成一次、验证一次，共用 `--max-requests`。完整的 blind 链路通常包含三次上游模型调用；HTTP 请求预算不等于模型调用或费用预算。编译失败不进入验证，预算耗尽时保留已生成但未验证的候选及未开始的案例，标为 `not_validated`，不会自动重试或补跑。
 

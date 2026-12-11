@@ -936,3 +936,28 @@ func TestLocalHTTPGuardRejectsEmptyHostAndMalformedAuthorities(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalHTTPGuardDefaultProxyCORSAllowHeaders(t *testing.T) {
+	t.Setenv("BABEL_PROXY_ALLOWED_ORIGINS", "http://localhost:3000")
+	guard := &localHTTPGuard{
+		host: "127.0.0.1",
+		port: "8080",
+		next: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Fatalf("OPTIONS preflight should be handled by localHTTPGuard directly")
+		}),
+	}
+	req := httptest.NewRequest(http.MethodOptions, "http://127.0.0.1:8080/v1/chat/completions", nil)
+	req.Host = "127.0.0.1:8080"
+	req.Header.Set("Origin", "http://localhost:3000")
+	rec := httptest.NewRecorder()
+	guard.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("status=%d; want 204", rec.Code)
+	}
+	allowHeaders := rec.Header().Get("Access-Control-Allow-Headers")
+	for _, want := range []string{"Authorization", "Content-Type", "X-Babel-Profile", "X-Babel-Token-Encoding", "X-Upstream-BaseURL"} {
+		if !strings.Contains(allowHeaders, want) {
+			t.Fatalf("default Access-Control-Allow-Headers missing %q: %q", want, allowHeaders)
+		}
+	}
+}
