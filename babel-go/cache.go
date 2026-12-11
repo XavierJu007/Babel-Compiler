@@ -97,10 +97,10 @@ func clearAllRuntimeCaches() int {
 	negativeCache.Reset()
 	resetWarmupAdmissionCache()
 	saveDiskCache()
-	if proxyValidationCachePersist {
-		saveValidationCache()
-	} else if _, err := os.Stat(validationCacheFilePath()); err == nil {
-		saveValidationCache()
+	if !proxyValidationCachePersist {
+		if _, err := os.Stat(validationCacheFilePath()); err == nil {
+			saveValidationCache()
+		}
 	}
 	return cleared
 }

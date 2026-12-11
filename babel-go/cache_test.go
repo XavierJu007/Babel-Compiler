@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -295,6 +299,80 @@ func TestValidationCacheSaveDoesNotRewriteDiskCache(t *testing.T) {
 	}
 	if _, err := os.Stat(cacheFilePath()); !os.IsNotExist(err) {
 		t.Fatalf("async validation-only flush must not write diskCache file, got err=%v", err)
+	}
+}
+
+func TestCLISingleRequestRecoveryTracksCacheBytes(t *testing.T) {
+	isolateCompilerState(t)
+	source := strings.Repeat("Always inspect all callers before editing any shared contract. ", 4)
+	staleCandidate := "role:assistant -> inspect callers"
+	freshCandidate := "role:assistant\n├inspect callers before editing shared contracts\n└preserve existing tests and behavior (" + strings.Repeat("z", 120) + ")"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Messages) < 2 {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if body.Messages[0].Content == verifyGatePrompt {
+			var payload map[string]string
+			_ = json.Unmarshal([]byte(body.Messages[1].Content), &payload)
+			if payload["candidate"] == staleCandidate {
+				writeModelContent(w, `{"pass":false,"missing":["missing shared contract requirement"]}`)
+				return
+			}
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+			return
+		}
+		writeModelContent(w, freshCandidate)
+	}))
+	defer srv.Close()
+
+	req := CompileReq{
+		Text:       source,
+		APIKey:     "fixture-key",
+		BaseURL:    srv.URL,
+		Model:      "fixture-model",
+		Verify:     true,
+		StrictGate: true,
+	}
+	prof, err := resolveCompileProfile(loadConfig(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := candidateCacheKey(req, prof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheMutex.Lock()
+	setDiskCacheEntryLocked(key, CacheEntry{
+		Compiled:   staleCandidate,
+		Model:      prof.Model,
+		Mode:       defaultDialectName,
+		CreatedAt:  time.Now().Format(time.RFC3339),
+		LastAccess: time.Now().Unix(),
+	})
+	cacheMutex.Unlock()
+
+	var stderr bytes.Buffer
+	res, err := compileCLISingleRequestWithRecovery(req, true, true, &stderr)
+	if err != nil {
+		t.Fatalf("compileCLISingleRequestWithRecovery failed: %v", err)
+	}
+	if res.Compiled != freshCandidate {
+		t.Fatalf("expected fresh candidate %q, got %q", freshCandidate, res.Compiled)
+	}
+
+	cacheMutex.Lock()
+	tracked := diskCacheTrackedBytes
+	approx := diskCacheApproxBytesLocked()
+	cached := diskCache[key].Compiled
+	cacheMutex.Unlock()
+	if cached != freshCandidate {
+		t.Fatalf("expected diskCache updated to %q, got %q", freshCandidate, cached)
+	}
+	if tracked != approx {
+		t.Fatalf("diskCacheTrackedBytes drifted after CLI recovery: tracked=%d approx=%d", tracked, approx)
 	}
 }
 

@@ -226,3 +226,57 @@ func TestTableAlignmentBoilerplateAndSchemaZeroDefaults(t *testing.T) {
 		t.Fatalf("additionalProperties:true must be preserved")
 	}
 }
+
+func TestLocalCompactToolDescriptionCRAndIdempotence(t *testing.T) {
+	cases := []string{
+		"\r 0",
+		" \r 0",
+		"0 \r\r\n",
+		"\r- item",
+		"\r-  item",
+		"Please note that # foo ###",
+		"\"foo\r\n",
+		"```\n\n\n",
+	}
+	for _, input := range cases {
+		first, changed1 := localCompactToolDescription(input)
+		second, changed2 := localCompactToolDescription(first)
+		if changed2 || second != first {
+			t.Fatalf("localCompactToolDescription(%q) not idempotent: pass1=(%q, %v) pass2=(%q, %v)", input, first, changed1, second, changed2)
+		}
+		schema := map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"p": map[string]any{
+					"type":        "string",
+					"description": input,
+				},
+			},
+		}
+		if hasPrunableJSONSchemaWithOptions(schema, true) != compactJSONSchemaLosslessWithOptions(schema, true) {
+			t.Fatalf("hasPrunableJSONSchemaWithOptions disagreed with compactJSONSchemaLosslessWithOptions for %q", input)
+		}
+		if hasPrunableJSONSchemaWithOptions(schema, true) || compactJSONSchemaLosslessWithOptions(schema, true) {
+			t.Fatalf("schema compaction not idempotent on second pass for %q", input)
+		}
+	}
+}
+
+func TestDistillNDJSONRejectsMultiObjectLines(t *testing.T) {
+	var lines []string
+	for i := 0; i < 12; i++ {
+		if i == 5 {
+			lines = append(lines, `{"id":5,"level":"info","msg":"ok"}{"id":500,"level":"error","error":"must_not_drop_second_object"}`)
+			continue
+		}
+		lines = append(lines, fmt.Sprintf(`{"id":%d,"level":"info","msg":"normal log payload padding for distillation check %d"}`, i, i))
+	}
+	if folded, count := distillNDJSONRun(lines); count != 0 || folded != nil {
+		t.Fatalf("expected multi-object NDJSON line to abort distillNDJSONRun, got count=%d folded=%v", count, folded)
+	}
+	raw := strings.Join(lines, "\n")
+	distilled, _, _, _ := distillToolResultDeterministic(raw, "o200k_base", "epoch")
+	if !strings.Contains(distilled, "must_not_drop_second_object") {
+		t.Fatalf("expected multi-object second record to remain preserved, got:\n%s", distilled)
+	}
+}

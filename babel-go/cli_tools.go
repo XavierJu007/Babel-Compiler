@@ -33,13 +33,13 @@ func compileCLISingleRequestWithRecovery(compileReq CompileReq, quiet, jsonOut b
 					if key, keyErr := candidateCacheKey(compileReq, resolvedProf); keyErr == nil {
 						now := time.Now()
 						cacheMutex.Lock()
-						diskCache[key] = CacheEntry{
+						setDiskCacheEntryLocked(key, CacheEntry{
 							Compiled:   res.Compiled,
 							Model:      resolvedProf.Model,
 							Mode:       res.Dialect,
 							CreatedAt:  now.Format(time.RFC3339),
 							LastAccess: now.Unix(),
-						}
+						})
 						evictCacheIfNeededLocked()
 						cacheMutex.Unlock()
 						scheduleDiskCacheSave()

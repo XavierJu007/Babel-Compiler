@@ -544,17 +544,22 @@ func isASCIIAlphaNum(r rune) bool {
 }
 
 func stripUnmaskedBoilerplate(line string, lineMask []bool) string {
+	cleaned, _ := stripUnmaskedBoilerplateWithMask(line, lineMask)
+	return cleaned
+}
+
+func stripUnmaskedBoilerplateWithMask(line string, lineMask []bool) (string, []bool) {
 	cur := line
 	curMask := lineMask
 	for pass := 0; pass < 8; pass++ {
 		next, nextMask, changed := stripUnmaskedBoilerplatePass(cur, curMask)
 		if !changed {
-			return cur
+			return cur, curMask
 		}
 		cur = next
 		curMask = nextMask
 	}
-	return cur
+	return cur, curMask
 }
 
 func spliceLineWithMask(line string, lineMask []bool, start, end int, replacement string) (string, []bool) {
@@ -2164,14 +2169,14 @@ func localCompactToolDescription(desc string) (string, bool) {
 		}
 
 		tEnd := len(lineText)
-		for tEnd > 0 && (lineText[tEnd-1] == ' ' || lineText[tEnd-1] == '\t') && !lineMask[tEnd-1] {
+		for tEnd > 0 && (lineText[tEnd-1] == ' ' || lineText[tEnd-1] == '\t' || lineText[tEnd-1] == '\r') && !lineMask[tEnd-1] {
 			tEnd--
 		}
 		lineText = lineText[:tEnd]
 		lineMask = lineMask[:tEnd]
 
 		lead := 0
-		for lead < len(lineText) && (lineText[lead] == ' ' || lineText[lead] == '\t') && !lineMask[lead] {
+		for lead < len(lineText) && (lineText[lead] == ' ' || lineText[lead] == '\t' || lineText[lead] == '\r') && !lineMask[lead] {
 			lead++
 		}
 		if lead > 0 && listPrefixLen(lineText[lead:]) == 0 {
@@ -2184,7 +2189,19 @@ func localCompactToolDescription(desc string) (string, bool) {
 			lineMask = lineMask[:len(formatted)]
 		}
 		collapsed, collapsedMask := collapseUnmaskedInlineSpacesWithMask(formatted, lineMask)
-		cleaned := stripUnmaskedBoilerplate(collapsed, collapsedMask)
+		cleaned, cleanedMask := stripUnmaskedBoilerplateWithMask(collapsed, collapsedMask)
+		if cleaned != collapsed {
+			reformatted := compactUnmaskedATXHeading(cleaned, cleanedMask)
+			if len(reformatted) != len(cleaned) {
+				cleanedMask = cleanedMask[:len(reformatted)]
+			}
+			cleaned = reformatted
+		}
+		cEnd := len(cleaned)
+		for cEnd > 0 && (cleaned[cEnd-1] == ' ' || cleaned[cEnd-1] == '\t' || cleaned[cEnd-1] == '\r') && cEnd <= len(cleanedMask) && !cleanedMask[cEnd-1] {
+			cEnd--
+		}
+		cleaned = cleaned[:cEnd]
 		outLines = append(outLines, cleaned)
 
 		if relNL < 0 {
@@ -2192,7 +2209,10 @@ func localCompactToolDescription(desc string) (string, bool) {
 		}
 		pos = end + 1
 	}
-	out := strings.Trim(strings.Join(outLines, "\n"), "\r\n")
+	for len(outLines) > 0 && outLines[len(outLines)-1] == "" {
+		outLines = outLines[:len(outLines)-1]
+	}
+	out := strings.Join(outLines, "\n")
 	if out == "" || out == desc {
 		return desc, false
 	}
@@ -2547,7 +2567,7 @@ func distillNDJSONRun(lines []string) ([]string, int) {
 	recs := make([]parsedRec, n)
 	for i, raw := range lines {
 		t := strings.TrimSpace(raw)
-		if !isNDJSONLineCandidate(t) {
+		if !isNDJSONLineCandidate(t) || !json.Valid([]byte(t)) {
 			return nil, 0
 		}
 		var val any

@@ -180,7 +180,7 @@ func unwrapBareMarkdownFence(original, candidate string) string {
 	if firstNL+1 >= len(wrapped)-suffixLen {
 		return candidate
 	}
-	body := wrapped[firstNL+1 : len(wrapped)-suffixLen]
+	body := strings.Trim(wrapped[firstNL+1:len(wrapped)-suffixLen], "\r\n")
 	if strings.Contains(body, "```") || strings.TrimSpace(body) == "" {
 		return candidate
 	}
@@ -197,9 +197,12 @@ func postCompactBabelCandidate(original, candidate string) string {
 	if strings.TrimSpace(candidate) == "" {
 		return candidate
 	}
-	work := unwrapBareMarkdownFence(original, candidate)
-	work = compactInlineJSONSpans(work)
+	unwrapped := unwrapBareMarkdownFence(original, candidate)
+	work := compactInlineJSONSpans(unwrapped)
 	work = trimUnmaskedTrailingSpacesAndBlankRuns(work, true)
+	if strings.HasSuffix(unwrapped, "\n") && strings.TrimSpace(work) != "" && !strings.HasSuffix(work, "\n") {
+		work += "\n"
+	}
 	if work == candidate || len(work) >= len(candidate) || strings.TrimSpace(work) == "" {
 		return candidate
 	}

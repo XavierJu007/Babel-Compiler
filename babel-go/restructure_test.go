@@ -448,4 +448,16 @@ func TestRestructurePreCompactsOriginalAndPostCompactsCandidate(t *testing.T) {
 			t.Fatalf("post-compacted output failed invariants against exact original: %v", issues)
 		}
 	})
+
+	t.Run("postCompactBabelCandidate preserves single trailing newline when present", func(t *testing.T) {
+		orig := "When the certificate expires, the service becomes unavailable. Restart only after replacing the certificate."
+		cand := "certificate expired → service unavailable.\nRestart only after certificate replacement.\n"
+		if got := postCompactBabelCandidate(orig, cand); got != cand {
+			t.Fatalf("expected exact trailing newline candidate preserved:\ngot:  %q\nwant: %q", got, cand)
+		}
+		candWithSpaces := "certificate expired → service unavailable. \nRestart only after certificate replacement.   \n"
+		if got := postCompactBabelCandidate(orig, candWithSpaces); got != cand {
+			t.Fatalf("expected trailing spaces compacted while preserving trailing newline:\ngot:  %q\nwant: %q", got, cand)
+		}
+	})
 }
