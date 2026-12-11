@@ -833,3 +833,339 @@ func TestDistillToolResultDeterministicIdempotentAcrossAllTypes(t *testing.T) {
 		}
 	}
 }
+
+func TestDistillPythonTracebackAndJSWebpackStacks(t *testing.T) {
+	// 1) Python traceback containing code lines (def/import/return/if) must NOT hit distillToolResultCode,
+	// must fold site-packages/.venv/dist-packages/stdlib runs >=3 and ^^^ carets, while keeping all user frames,
+	// chained exception headers, and final exception lines.
+	var py strings.Builder
+	py.WriteString("Traceback (most recent call last):\n")
+	py.WriteString("  File \"/app/src/orders/checkout.py\", line 84, in charge_order\n")
+	py.WriteString("    def _send(): return client.post(url, json=payload)\n")
+	py.WriteString("                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n")
+	py.WriteString("  File \"/app/.venv/lib/python3.12/site-packages/httpx/_client.py\", line 1145, in post\n")
+	py.WriteString("    return self.request(\"POST\", url, json=json)\n")
+	py.WriteString("           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n")
+	py.WriteString("  File \"/app/.venv/lib/python3.12/site-packages/httpx/_client.py\", line 825, in request\n")
+	py.WriteString("    return self.send(request, auth=auth)\n")
+	py.WriteString("           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n")
+	py.WriteString("  File \"/usr/lib/python3.12/asyncio/runners.py\", line 118, in run\n")
+	py.WriteString("    return self._loop.run_until_complete(task)\n")
+	py.WriteString("           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n")
+	py.WriteString("  File \"/app/.venv/dist-packages/httpcore/_sync/connection_pool.py\", line 216, in handle_request\n")
+	py.WriteString("    import ssl; return conn.handle_request(request)\n")
+	py.WriteString("                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n")
+	py.WriteString("  File \"/app/src/orders/retry_hook.py\", line 19, in on_timeout\n")
+	py.WriteString("    if should_retry: return fallback_charge()\n")
+	py.WriteString("                     ^^^^^^^^^^^^^^^^^^^^^^^^\n")
+	py.WriteString("httpx.ReadTimeout: timed out after 5.0s\n\n")
+	py.WriteString("During handling of the above exception, another exception occurred:\n\n")
+	py.WriteString("Traceback (most recent call last):\n")
+	py.WriteString("  File \"/app/src/api/routes.py\", line 42, in create_order\n")
+	py.WriteString("    return charge_order(req)\n")
+	py.WriteString("           ^^^^^^^^^^^^^^^^^\n")
+	for i := 0; i < 16; i++ {
+		fmt.Fprintf(&py, "  File \"/app/.venv/lib/python3.12/site-packages/starlette/routing_%02d.py\", line %d, in handle\n", i, 100+i*10)
+		py.WriteString("    return await self.app(scope, receive, send)\n")
+		py.WriteString("           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n")
+	}
+	py.WriteString("RuntimeError: order checkout failed for order_id=ord_98765\n")
+
+	pyRaw := py.String()
+	if looksLikeCodeToolOutput(pyRaw) {
+		t.Fatalf("looksLikeCodeToolOutput must reject Python tracebacks containing code snippets")
+	}
+	pyOut, pyOrig, pyComp, pyChanged := distillToolResultDeterministic(pyRaw, "o200k_base", "epoch")
+	if !pyChanged || pyComp >= pyOrig {
+		t.Fatalf("expected Python traceback distillation to save tokens: changed=%v %d->%d", pyChanged, pyOrig, pyComp)
+	}
+	for _, want := range []string{
+		`File "/app/src/orders/checkout.py", line 84, in charge_order`,
+		`File "/app/src/orders/retry_hook.py", line 19, in on_timeout`,
+		`File "/app/src/api/routes.py", line 42, in create_order`,
+		"httpx.ReadTimeout: timed out after 5.0s",
+		"During handling of the above exception, another exception occurred:",
+		"RuntimeError: order checkout failed for order_id=ord_98765",
+		"site-packages/stdlib frames",
+	} {
+		if !strings.Contains(pyOut, want) {
+			t.Fatalf("Python traceback distillation missing %q:\n%s", want, pyOut)
+		}
+	}
+	if strings.Contains(pyOut, "^^^") {
+		t.Fatalf("expected Python traceback caret lines to be collapsed:\n%s", pyOut)
+	}
+	if pyOut2, _, _, ch2 := distillToolResultDeterministic(pyOut, "o200k_base", "epoch"); ch2 || pyOut2 != pyOut {
+		t.Fatalf("Python traceback distillation not idempotent: ch2=%v", ch2)
+	}
+	if folded2, fCnt := foldStackTracesInLines(strings.Split(pyOut, "\n")); fCnt != 0 || len(folded2) == 0 {
+		t.Fatalf("expected direct foldStackTracesInLines on distilled Python traceback to be idempotent, got fCnt=%d", fCnt)
+	}
+
+	// 2) JS/Webpack/Vite/Next/pnpm stack frames (including 4-frame run threshold).
+	jsFrames := []string{
+		"TypeError: Cannot read properties of undefined (reading 'userId')",
+		"    at CheckoutPage (/app/src/pages/checkout.tsx:18:5)",
+		"    at renderWithHooks (webpack-internal:///./node_modules/react-dom/cjs/react-dom.development.js:15486:18)",
+		"    at mountIndeterminateComponent (webpack://next-app/./dist/chunk-abc.js:4102:11)",
+		"    at callCallback (http://localhost:5173/deps/.vite/chunk-XYZ.js:120:9)",
+		"    at runLoader (/app/.next/server/chunks/842.js:55:3)",
+		"    at invokeHook (/repo/.pnpm/react@18.3.1/index.js:88:12)",
+		"    at submitOrder (/app/src/api/submit.ts:91:4)",
+	}
+	jsFolded, jsFoldCount := foldStackTracesInLines(jsFrames)
+	if jsFoldCount != 4 {
+		t.Fatalf("expected 4 bundled/dep JS frames folded, got %d:\n%s", jsFoldCount, strings.Join(jsFolded, "\n"))
+	}
+	jsJoined := strings.Join(jsFolded, "\n")
+	if !strings.Contains(jsJoined, "CheckoutPage (/app/src/pages/checkout.tsx:18:5)") ||
+		!strings.Contains(jsJoined, "submitOrder (/app/src/api/submit.ts:91:4)") ||
+		!strings.Contains(jsJoined, "node_modules/runtime frames") {
+		t.Fatalf("unexpected JS/webpack stack folding:\n%s", jsJoined)
+	}
+	// Threshold == 4 consecutive frames
+	short4 := []string{
+		"Error: boom",
+		"    at a (webpack://app/a.js:1:1)",
+		"    at b (webpack-internal:///b.js:2:2)",
+		"    at c (http://localhost/.vite/c.js:3:3)",
+		"    at d (/app/.next/d.js:4:4)",
+	}
+	shortFolded, shortCnt := foldStackTracesInLines(short4)
+	if shortCnt != 3 {
+		t.Fatalf("expected 4-frame JS run threshold to fold 3 frames, got %d:\n%s", shortCnt, strings.Join(shortFolded, "\n"))
+	}
+	if _, reCnt := foldStackTracesInLines(shortFolded); reCnt != 0 {
+		t.Fatalf("expected JS stack folding to be idempotent, got reCnt=%d", reCnt)
+	}
+}
+
+func TestDistillJSONArrayPreservesMiddleErrorsAndColumnarTables(t *testing.T) {
+	// 1) 60-item JSON array with middle CrashLoopBackOff / OOMKilled / status>=400 / ok:false / error items.
+	arr := make([]map[string]any, 60)
+	for i := 0; i < 60; i++ {
+		item := map[string]any{
+			"name":        fmt.Sprintf("pod-%03d", i),
+			"namespace":   "prod-billing",
+			"status":      "Running",
+			"http_status": 200,
+			"ok":          true,
+			"restarts":    0,
+			"image":       "ghcr.io/acme/billing-worker:v2.4.1-sha256-abcdef1234567890",
+		}
+		if i == 23 {
+			item["status"] = "CrashLoopBackOff"
+			item["reason"] = "OOMKilled_exit_137"
+			item["restarts"] = 14
+		}
+		if i == 37 {
+			item["ok"] = false
+			item["http_status"] = 503
+			item["error"] = "upstream_connection_refused"
+		}
+		if i == 45 {
+			item["status"] = "ImagePullBackOff"
+		}
+		arr[i] = item
+	}
+	rawJSON, _ := json.MarshalIndent(arr, "", "  ")
+	jsonOut, jOrig, jComp, jChanged := distillToolResultDeterministic(string(rawJSON), "o200k_base", "epoch")
+	if !jChanged || jComp >= jOrig {
+		t.Fatalf("expected 60-item JSON array distillation to save tokens: changed=%v %d->%d", jChanged, jOrig, jComp)
+	}
+	for _, want := range []string{
+		"pod-000", "pod-001", "pod-023", "CrashLoopBackOff", "OOMKilled_exit_137",
+		"pod-037", "upstream_connection_refused", "pod-045", "ImagePullBackOff", "pod-059",
+		"_babel_omitted_items",
+	} {
+		if !strings.Contains(jsonOut, want) {
+			t.Fatalf("60-item JSON array distillation missing %q:\n%s", want, jsonOut)
+		}
+	}
+	if jOut2, _, _, ch2 := distillToolResultDeterministic(jsonOut, "o200k_base", "epoch"); ch2 || jOut2 != jsonOut {
+		t.Fatalf("60-item JSON array distillation not idempotent: ch2=%v\nout2:\n%s", ch2, jOut2)
+	}
+
+	// 2) kubectl get pods (55 rows with middle CrashLoopBackOff / ImagePullBackOff)
+	var k8s strings.Builder
+	k8s.WriteString("NAME                                READY   STATUS             RESTARTS      AGE\n")
+	for i := 0; i < 55; i++ {
+		ready, status, restarts := "1/1", "Running", "0"
+		if i == 28 {
+			ready, status, restarts = "0/1", "CrashLoopBackOff", "19 (1m ago)"
+		} else if i == 41 {
+			ready, status, restarts = "0/1", "ImagePullBackOff", "3"
+		}
+		fmt.Fprintf(&k8s, "billing-worker-%03d-7d8f9c6b4-xyz   %s     %-16s   %-11s   4d\n", i, ready, status, restarts)
+	}
+	kOut, kOrig, kComp, kChanged := distillToolResultDeterministic(k8s.String(), "o200k_base", "epoch")
+	if !kChanged || kComp >= kOrig {
+		t.Fatalf("expected kubectl distillation to save tokens: changed=%v %d->%d", kChanged, kOrig, kComp)
+	}
+	for _, want := range []string{
+		"NAME", "billing-worker-000", "billing-worker-028", "CrashLoopBackOff",
+		"billing-worker-041", "ImagePullBackOff", "billing-worker-054", "folded ",
+	} {
+		if !strings.Contains(kOut, want) {
+			t.Fatalf("kubectl distillation missing %q:\n%s", want, kOut)
+		}
+	}
+	if kOut2, _, _, ch2 := distillToolResultDeterministic(kOut, "o200k_base", "epoch"); ch2 || kOut2 != kOut {
+		t.Fatalf("kubectl distillation not idempotent: ch2=%v", ch2)
+	}
+
+	// 3) docker ps -a (40 rows with middle Exited (137) + OOMKilled)
+	var dps strings.Builder
+	dps.WriteString("CONTAINER ID   IMAGE                        COMMAND                  CREATED        STATUS                    PORTS                    NAMES\n")
+	for i := 0; i < 40; i++ {
+		status := "Up 2 days (healthy)"
+		ports := "0.0.0.0:8080->8080/tcp"
+		if i == 19 {
+			status = "Exited (137) 4 minutes ago"
+			ports = ""
+		}
+		fmt.Fprintf(&dps, "a1b2c3d4e%03d   ghcr.io/acme/svc:v1.2.%02d     \"/app/server --run\"      2 days ago     %-23s   %-22s   acme-svc-%02d\n", i, i, status, ports, i)
+	}
+	dOut, dOrig, dComp, dChanged := distillToolResultDeterministic(dps.String(), "o200k_base", "epoch")
+	if !dChanged || dComp >= dOrig {
+		t.Fatalf("expected docker ps distillation to save tokens: changed=%v %d->%d", dChanged, dOrig, dComp)
+	}
+	for _, want := range []string{"CONTAINER ID", "acme-svc-00", "acme-svc-19", "Exited (137)", "acme-svc-39"} {
+		if !strings.Contains(dOut, want) {
+			t.Fatalf("docker ps distillation missing %q:\n%s", want, dOut)
+		}
+	}
+	if dOut2, _, _, ch2 := distillToolResultDeterministic(dOut, "o200k_base", "epoch"); ch2 || dOut2 != dOut {
+		t.Fatalf("docker ps distillation not idempotent: ch2=%v", ch2)
+	}
+
+	// 4) psql aligned table (55 rows with middle failed/error row + footer)
+	var psql strings.Builder
+	psql.WriteString(" id |         email          |   status   |          created_at\n")
+	psql.WriteString("----+------------------------+------------+-------------------------------\n")
+	for i := 1; i <= 55; i++ {
+		st := "active"
+		if i == 27 {
+			st = "error"
+		}
+		fmt.Fprintf(&psql, " %2d | user%03d@example.com    | %-10s | 2026-12-01 10:00:%02d+00\n", i, i, st, i%60)
+	}
+	psql.WriteString("(55 rows)\n")
+	pOut, pOrig, pComp, pChanged := distillToolResultDeterministic(psql.String(), "o200k_base", "epoch")
+	if !pChanged || pComp >= pOrig {
+		t.Fatalf("expected psql distillation to save tokens: changed=%v %d->%d", pChanged, pOrig, pComp)
+	}
+	for _, want := range []string{"id |", "----+---", "user001@example.com", "user027@example.com", "error", "user055@example.com", "(55 rows)"} {
+		if !strings.Contains(pOut, want) {
+			t.Fatalf("psql distillation missing %q:\n%s", want, pOut)
+		}
+	}
+	if pOut2, _, _, ch2 := distillToolResultDeterministic(pOut, "o200k_base", "epoch"); ch2 || pOut2 != pOut {
+		t.Fatalf("psql distillation not idempotent: ch2=%v", pOut2)
+	}
+
+	// 5) Tab-indented tree listing preserves deeper children correctly (consistency between treeIndentCols and isTreeLineAtDepthOrMore).
+	var tabTree strings.Builder
+	tabTree.WriteString("root/\n")
+	tabTree.WriteString("\t├── parent_dir\n")
+	tabTree.WriteString("\t\t├── child_keep_a.go\n")
+	tabTree.WriteString("\t\t└── child_keep_b.go\n")
+	for i := 0; i < 12; i++ {
+		fmt.Fprintf(&tabTree, "\t├── leaf_file_%02d_with_long_name_for_distill.go\n", i)
+	}
+	tabOut := distillDirListingLines(strings.Split(tabTree.String(), "\n"), len(tabTree.String()))
+	if !strings.Contains(tabOut, "\t├── parent_dir") || !strings.Contains(tabOut, "\t\t├── child_keep_a.go") || !strings.Contains(tabOut, "\t... [folded 6 tree entries") {
+		t.Fatalf("unexpected tab-indented tree distillation:\n%s", tabOut)
+	}
+}
+
+func TestDistillPackageManagersAndCargoBuildLogs(t *testing.T) {
+	// 1) pip install (alternating Collecting + Downloading + error/warning/summary)
+	var pip strings.Builder
+	for i := 0; i < 24; i++ {
+		fmt.Fprintf(&pip, "Collecting package-alpha-%02d==1.%d.0\n", i, i)
+		fmt.Fprintf(&pip, "  Downloading package_alpha_%02d-1.%d.0-py3-none-any.whl (124 kB)\n", i, i)
+	}
+	pip.WriteString("WARNING: Running pip as the 'root' user can result in broken permissions.\n")
+	pip.WriteString("Successfully installed package-alpha-00-1.0.0 package-alpha-23-1.23.0\n")
+
+	pipOut, pipOrig, pipComp, pipChanged := distillToolResultDeterministic(pip.String(), "o200k_base", "epoch")
+	if !pipChanged || pipComp >= pipOrig {
+		t.Fatalf("expected pip log distillation to save tokens: changed=%v %d->%d", pipChanged, pipOrig, pipComp)
+	}
+	for _, want := range []string{"Collecting package-alpha-00", "WARNING: Running pip", "Successfully installed", "pip install steps"} {
+		if !strings.Contains(pipOut, want) {
+			t.Fatalf("pip distillation missing %q:\n%s", want, pipOut)
+		}
+	}
+	if pipOut2, _, _, ch2 := distillToolResultDeterministic(pipOut, "o200k_base", "epoch"); ch2 || pipOut2 != pipOut {
+		t.Fatalf("pip distillation not idempotent: ch2=%v", ch2)
+	}
+
+	// 2) cargo build (Compiling thiserror + crates + warning/error + Finished)
+	var cargo strings.Builder
+	cargo.WriteString("   Compiling thiserror v1.0.69\n")
+	for i := 0; i < 55; i++ {
+		fmt.Fprintf(&cargo, "   Compiling dep-crate-component-%02d v0.%d.2 (https://github.com/acme/crates#abcd1234)\n", i, i)
+	}
+	cargo.WriteString("warning: unused variable: `token`\n  --> src/main.rs:14:9\n")
+	cargo.WriteString("error[E0308]: mismatched types\n  --> src/main.rs:28:5\n")
+	cargo.WriteString("    Finished `dev` profile [unoptimized + debuginfo] target(s) in 12.40s\n")
+
+	cargoOut, cOrig, cComp, cChanged := distillToolResultDeterministic(cargo.String(), "o200k_base", "epoch")
+	if !cChanged || cComp >= cOrig {
+		t.Fatalf("expected cargo build distillation to save tokens: changed=%v %d->%d", cChanged, cOrig, cComp)
+	}
+	for _, want := range []string{"Compiling thiserror", "warning: unused variable", "error[E0308]: mismatched types", "Finished `dev` profile", "cargo build steps"} {
+		if !strings.Contains(cargoOut, want) {
+			t.Fatalf("cargo distillation missing %q:\n%s", want, cargoOut)
+		}
+	}
+	if cargoOut2, _, _, ch2 := distillToolResultDeterministic(cargoOut, "o200k_base", "epoch"); ch2 || cargoOut2 != cargoOut {
+		t.Fatalf("cargo distillation not idempotent: ch2=%v", ch2)
+	}
+
+	// 3) npm ci (npm http fetch + npm warn + npm ERR! + summary)
+	var npm strings.Builder
+	for i := 0; i < 26; i++ {
+		fmt.Fprintf(&npm, "npm http fetch GET 200 https://registry.npmjs.org/@acme/pkg-%02d/-/pkg-%02d-1.0.0.tgz 42ms\n", i, i)
+	}
+	npm.WriteString("npm warn deprecated inflight@1.0.6: This module is not supported\n")
+	npm.WriteString("npm ERR! code ERESOLVE\n")
+	npm.WriteString("added 260 packages in 6s\n")
+
+	npmOut, nOrig, nComp, nChanged := distillToolResultDeterministic(npm.String(), "o200k_base", "epoch")
+	if !nChanged || nComp >= nOrig {
+		t.Fatalf("expected npm ci distillation to save tokens: changed=%v %d->%d", nChanged, nOrig, nComp)
+	}
+	for _, want := range []string{"npm warn deprecated", "npm ERR! code ERESOLVE", "added 260 packages in 6s", "npm install steps"} {
+		if !strings.Contains(npmOut, want) {
+			t.Fatalf("npm distillation missing %q:\n%s", want, npmOut)
+		}
+	}
+	if npmOut2, _, _, ch2 := distillToolResultDeterministic(npmOut, "o200k_base", "epoch"); ch2 || npmOut2 != npmOut {
+		t.Fatalf("npm distillation not idempotent: ch2=%v", ch2)
+	}
+
+	// 4) pnpm install (Progress/Downloading + ERR_PNPM_ + Done summary)
+	var pnpm strings.Builder
+	for i := 0; i < 24; i++ {
+		fmt.Fprintf(&pnpm, "Progress: resolved %d, reused %d, downloaded %d, added 0\n", 100+i*10, 90+i*9, i)
+		fmt.Fprintf(&pnpm, "Downloading @acme/worker-%02d@1.2.0: 120 kB/120 kB, done\n", i)
+	}
+	pnpm.WriteString("ERR_PNPM_PEER_DEP_ISSUES  Unmet peer dependencies\n")
+	pnpm.WriteString("Done in 4.2s\n")
+
+	pnpmOut, pnOrig, pnComp, pnChanged := distillToolResultDeterministic(pnpm.String(), "o200k_base", "epoch")
+	if !pnChanged || pnComp >= pnOrig {
+		t.Fatalf("expected pnpm distillation to save tokens: changed=%v %d->%d", pnChanged, pnOrig, pnComp)
+	}
+	for _, want := range []string{"ERR_PNPM_PEER_DEP_ISSUES", "Done in 4.2s", "pnpm install steps"} {
+		if !strings.Contains(pnpmOut, want) {
+			t.Fatalf("pnpm distillation missing %q:\n%s", want, pnpmOut)
+		}
+	}
+	if pnpmOut2, _, _, ch2 := distillToolResultDeterministic(pnpmOut, "o200k_base", "epoch"); ch2 || pnpmOut2 != pnpmOut {
+		t.Fatalf("pnpm distillation not idempotent: ch2=%v", ch2)
+	}
+}

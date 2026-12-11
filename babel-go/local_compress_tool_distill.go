@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -670,27 +671,31 @@ func parseTreeLinePrefix(line string) (indentPart, branchGlyph, name string, ok 
 	return "", "", "", false
 }
 
-func isTreeLineAtDepthOrMore(line string, minCols int) bool {
+func treeIndentCols(prefix string) int {
 	cols := 0
-	for i := 0; i < len(line); {
-		if strings.HasPrefix(line[i:], "│") {
+	for i := 0; i < len(prefix); {
+		if strings.HasPrefix(prefix[i:], "│") {
 			cols++
 			i += len("│")
 			continue
 		}
-		if line[i] == ' ' {
+		if prefix[i] == ' ' {
 			cols++
 			i++
 			continue
 		}
-		if line[i] == '\t' {
-			cols += 4
+		if prefix[i] == '\t' {
+			cols += 4 - (cols % 4)
 			i++
 			continue
 		}
 		break
 	}
-	return cols > minCols
+	return cols
+}
+
+func isTreeLineAtDepthOrMore(line string, minCols int) bool {
+	return treeIndentCols(line) > minCols
 }
 
 // distillDirListingLines distills ls -la, tree, and find directory outputs
@@ -743,7 +748,7 @@ func distillDirListingLines(lines []string, origRunes int) string {
 				i++
 				continue
 			}
-			indentCols := len([]rune(indent))
+			indentCols := treeIndentCols(indent)
 			isLeaf := func(idx int) bool {
 				if idx+1 >= len(out) {
 					return true
@@ -1297,6 +1302,338 @@ func distillLargeMarkdownTablesLines(lines []string) ([]string, int) {
 
 		out = append(out, lines[i])
 		i++
+	}
+	return out, folded
+}
+
+var (
+	columnarAnomalyRE      = regexp.MustCompile(`(?i)(?:CrashLoopBackOff|ImagePullBackOff|ErrImagePull|CreateContainerConfigError|InvalidImageName|RunContainerError|OOMKilled|Evicted|NotReady|NodeLost|Unhealthy|Init:Error|Init:CrashLoopBackOff|Exited\s*\(|ERR_PNPM_|panic|fatal|exception|traceback|assertion|corrupt|timed?\s*out|timeout|--- fail|✖|(?:^|[^a-z])(?:error|fail(?:ed|ure)?|warn(?:ing)?|dead|degraded)(?:[^a-z]|$))`)
+	columnarReadyPartialRE = regexp.MustCompile(`(?:^|\s)0/[1-9]\d*(?:\s|$)`)
+)
+
+func isAnomalousColumnarRow(row string) bool {
+	if columnarAnomalyRE.MatchString(row) {
+		return true
+	}
+	if columnarReadyPartialRE.MatchString(row) && !strings.Contains(row, "Completed") && !strings.Contains(row, "Succeeded") {
+		return true
+	}
+	return false
+}
+
+func isPsqlBorderLine(line string) bool {
+	t := strings.TrimSpace(line)
+	if len(t) < 5 || t[0] != '+' || t[len(t)-1] != '+' {
+		return false
+	}
+	plusCount := 0
+	dashCount := 0
+	for i := 0; i < len(t); i++ {
+		switch t[i] {
+		case '+':
+			plusCount++
+		case '-':
+			dashCount++
+		default:
+			return false
+		}
+	}
+	return plusCount >= 2 && dashCount >= 3
+}
+
+func isPsqlAlignedSepLine(line string, expectedPipes int) bool {
+	t := strings.TrimSpace(line)
+	if len(t) < 5 || !strings.ContainsRune(t, '+') || !strings.ContainsRune(t, '-') {
+		return false
+	}
+	if t[0] == '|' || t[0] == '+' {
+		return false
+	}
+	plusCount := 0
+	dashCount := 0
+	for i := 0; i < len(t); i++ {
+		switch t[i] {
+		case '+':
+			plusCount++
+		case '-':
+			dashCount++
+		default:
+			return false
+		}
+	}
+	return plusCount == expectedPipes && dashCount >= 3
+}
+
+func isPsqlAlignedDataRow(line string, expectedPipes int) bool {
+	if !strings.ContainsRune(line, '|') {
+		return false
+	}
+	t := strings.TrimSpace(line)
+	if t == "" || strings.HasPrefix(t, "... [") || isPsqlAlignedSepLine(line, expectedPipes) {
+		return false
+	}
+	return strings.Count(line, "|") == expectedPipes
+}
+
+func countMultiSpaceColsValid(line string, validateHeader bool) int {
+	t := strings.TrimSpace(line)
+	if t == "" || !strings.Contains(t, "  ") {
+		return 0
+	}
+	cols := 0
+	start := 0
+	for i := 0; i < len(t); {
+		if t[i] == ' ' && i+1 < len(t) && t[i+1] == ' ' {
+			if validateHeader && !isColumnarHeaderCol(t[start:i]) {
+				return 0
+			}
+			cols++
+			for i < len(t) && t[i] == ' ' {
+				i++
+			}
+			start = i
+			continue
+		}
+		i++
+	}
+	if start < len(t) {
+		if validateHeader && !isColumnarHeaderCol(t[start:]) {
+			return 0
+		}
+		cols++
+	}
+	return cols
+}
+
+func isColumnarHeaderCol(col string) bool {
+	if col == "" || len(col) > 28 {
+		return false
+	}
+	hasUpper := false
+	inParens := false
+	for i := 0; i < len(col); i++ {
+		c := col[i]
+		if c == '(' {
+			inParens = true
+			continue
+		}
+		if c == ')' {
+			inParens = false
+			continue
+		}
+		if inParens {
+			continue
+		}
+		switch {
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c >= '0' && c <= '9', c == ' ', c == '-', c == '_', c == '/', c == '.', c == '%':
+		default:
+			return false
+		}
+	}
+	return hasUpper && !inParens
+}
+
+func isColumnarSpaceHeader(line string) bool {
+	if line == "" || line[0] == ' ' || line[0] == '\t' {
+		return false
+	}
+	switch line[0] {
+	case '|', '+', '-', '#', '[', '$', '{', '/':
+		return false
+	}
+	if !strings.Contains(line, "  ") || strings.Contains(line, "://") {
+		return false
+	}
+	return countMultiSpaceColsValid(line, true) >= 3
+}
+
+func isColumnarSpaceDataRow(line string) bool {
+	t := strings.TrimSpace(line)
+	if t == "" || strings.HasPrefix(t, "... [") || strings.HasPrefix(t, "===") || strings.HasPrefix(t, "---") {
+		return false
+	}
+	if t[0] == '{' || t[0] == '[' || t[0] == '|' {
+		return false
+	}
+	if isColumnarSpaceHeader(line) {
+		return false
+	}
+	return countMultiSpaceColsValid(line, false) >= 2
+}
+
+func foldColumnarRows(data []string, out []string) ([]string, int) {
+	dataRows := len(data)
+	keep := make([]bool, dataRows)
+	for k := 0; k < 2 && k < dataRows; k++ {
+		keep[k] = true
+	}
+	for k := dataRows - 2; k < dataRows; k++ {
+		if k >= 0 {
+			keep[k] = true
+		}
+	}
+	diagKept := 0
+	for k := 2; k < dataRows-2 && diagKept < 15; k++ {
+		if isAnomalousColumnarRow(data[k]) {
+			keep[k] = true
+			diagKept++
+		}
+	}
+	for k := 0; k < dataRows; {
+		if keep[k] {
+			k++
+			continue
+		}
+		m := k
+		for m < dataRows && !keep[m] {
+			m++
+		}
+		if m-k < 2 {
+			keep[k] = true
+		}
+		k = m
+	}
+	folded := 0
+	for k := 0; k < dataRows; {
+		if keep[k] {
+			out = append(out, data[k])
+			k++
+			continue
+		}
+		m := k
+		for m < dataRows && !keep[m] {
+			m++
+		}
+		out = append(out, fmt.Sprintf("... [folded %d table rows (%d total)] ...", m-k, dataRows))
+		folded += m - k
+		k = m
+	}
+	return out, folded
+}
+
+// distillColumnarTablesLines folds large space-aligned CLI tables (kubectl, docker ps)
+// and psql/mysql aligned or bordered tables while preserving headers, separators,
+// head/tail sample rows, and all middle anomalous rows.
+func distillColumnarTablesLines(lines []string) ([]string, int) {
+	if len(lines) < 10 {
+		return lines, 0
+	}
+	var out []string
+	ensureOut := func(upTo int) {
+		if out == nil {
+			out = make([]string, 0, len(lines))
+			out = append(out, lines[:upTo]...)
+		}
+	}
+	folded := 0
+	var fenceChar byte
+	fenceLen := 0
+
+	for i := 0; i < len(lines); {
+		trimmed := strings.TrimSpace(lines[i])
+		if fenceChar == 0 {
+			if ch, n, ok := fenceDelimiterRun(trimmed); ok {
+				fenceChar, fenceLen = ch, n
+				if out != nil {
+					out = append(out, lines[i])
+				}
+				i++
+				continue
+			}
+		} else {
+			if len(trimmed) >= fenceLen && trimmed[0] == fenceChar {
+				allSame := true
+				for k := 0; k < len(trimmed); k++ {
+					if trimmed[k] != fenceChar && trimmed[k] != ' ' && trimmed[k] != '\t' {
+						allSame = false
+						break
+					}
+				}
+				cnt := 0
+				for cnt < len(trimmed) && trimmed[cnt] == fenceChar {
+					cnt++
+				}
+				if allSame && cnt >= fenceLen {
+					fenceChar, fenceLen = 0, 0
+				}
+			}
+			if out != nil {
+				out = append(out, lines[i])
+			}
+			i++
+			continue
+		}
+
+		// 1) psql/mysql bordered tables (+---+ header +---+ rows +---+)
+		if i+3 < len(lines) && isPsqlBorderLine(lines[i]) && isMarkdownTablePipeRow(lines[i+1]) && isPsqlBorderLine(lines[i+2]) {
+			end := i + 3
+			for end < len(lines) && isMarkdownTablePipeRow(lines[end]) {
+				end++
+			}
+			dataRows := end - (i + 3)
+			if dataRows >= 8 {
+				ensureOut(i)
+				out = append(out, lines[i], lines[i+1], lines[i+2])
+				var f int
+				out, f = foldColumnarRows(lines[i+3:end], out)
+				folded += f
+				if end < len(lines) && isPsqlBorderLine(lines[end]) {
+					out = append(out, lines[end])
+					end++
+				}
+				i = end
+				continue
+			}
+		}
+
+		// 2) psql aligned tables (col | col \n ---+--- \n rows)
+		if i+2 < len(lines) && strings.ContainsRune(lines[i], '|') && !isMarkdownTablePipeRow(lines[i]) {
+			pipes := strings.Count(lines[i], "|")
+			if pipes >= 1 && isPsqlAlignedSepLine(lines[i+1], pipes) {
+				end := i + 2
+				for end < len(lines) && isPsqlAlignedDataRow(lines[end], pipes) {
+					end++
+				}
+				dataRows := end - (i + 2)
+				if dataRows >= 8 {
+					ensureOut(i)
+					out = append(out, lines[i], lines[i+1])
+					var f int
+					out, f = foldColumnarRows(lines[i+2:end], out)
+					folded += f
+					i = end
+					continue
+				}
+			}
+		}
+
+		// 3) Space-aligned CLI tables (kubectl, docker ps)
+		if i+8 < len(lines) && isColumnarSpaceHeader(lines[i]) {
+			end := i + 1
+			for end < len(lines) && isColumnarSpaceDataRow(lines[end]) {
+				end++
+			}
+			dataRows := end - (i + 1)
+			if dataRows >= 8 {
+				ensureOut(i)
+				out = append(out, lines[i])
+				var f int
+				out, f = foldColumnarRows(lines[i+1:end], out)
+				folded += f
+				i = end
+				continue
+			}
+		}
+
+		if out != nil {
+			out = append(out, lines[i])
+		}
+		i++
+	}
+	if out == nil {
+		return lines, 0
 	}
 	return out, folded
 }

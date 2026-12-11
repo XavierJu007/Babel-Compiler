@@ -928,10 +928,20 @@ func TestLocalCompressChineseBoilerplatePunctuationSpacingAndCJKLists(t *testing
 		{"wenxin comma", "温馨提示，不得跳过审批", "不得跳过审批"},
 		{"youqing comma", "友情提示, 不得跳过审批", "不得跳过审批"},
 		{"tebie comma", "特别说明，不得跳过审批", "不得跳过审批"},
+		{"zhidezhuyi comma", "值得注意的是，不得跳过审批", "不得跳过审批"},
+		{"zhidezhuyi colon", "值得注意的是：不得跳过审批", "不得跳过审批"},
+		{"cjk book title punct space", "请参阅 《部署手册》 并执行校验", "请参阅《部署手册》并执行校验"},
+		{"bilingual han ascii space preserved", "请严格执行 deploy check 验证步骤", "请严格执行 deploy check 验证步骤"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			comp, _, _, changed := localCompressDeterministic(tc.in, "o200k_base", nil)
+			if tc.in == tc.want {
+				if changed || comp != tc.want {
+					t.Fatalf("localCompressDeterministic(%q) = (%q, %v); want (%q, false)", tc.in, comp, changed, tc.want)
+				}
+				return
+			}
 			if !changed || comp != tc.want {
 				t.Fatalf("localCompressDeterministic(%q) = (%q, %v); want (%q, true)", tc.in, comp, changed, tc.want)
 			}
@@ -946,6 +956,33 @@ func TestLocalCompressChineseBoilerplatePunctuationSpacingAndCJKLists(t *testing
 				t.Fatalf("tool desc not idempotent on %q: (%q, %v)", descComp, descComp2, descCh2)
 			}
 		})
+	}
+}
+
+func TestLocalCompressBilingualMixedPromptAndJSONFastPathRequiredKeyword(t *testing.T) {
+	bilingual := "值得注意的是，请确保 deploy 服务在 30 秒内完成健康检查。\n\n" +
+		"Please note that in order to prevent data loss, you must verify 《操作规范》 before running `migrate`.\n\n" +
+		"{\n  \"service\": \"checkout\",\n  \"timeout_sec\": 30\n}"
+	comp, origTok, compTok, changed := localCompressDeterministic(bilingual, "o200k_base", []string{"checkout", "30"})
+	if !changed || compTok >= origTok {
+		t.Fatalf("expected bilingual prompt compression to save tokens: changed=%v %d->%d", changed, origTok, compTok)
+	}
+	for _, want := range []string{"deploy 服务", "《操作规范》", `{"service":"checkout","timeout_sec":30}`, "must verify"} {
+		if !strings.Contains(comp, want) {
+			t.Fatalf("bilingual compression missing %q:\n%s", want, comp)
+		}
+	}
+	if comp2, _, _, ch2 := localCompressDeterministic(comp, "o200k_base", []string{"checkout", "30"}); ch2 || comp2 != comp {
+		t.Fatalf("bilingual compression not idempotent: ch2=%v", ch2)
+	}
+
+	// Pure JSON fast-path must still enforce requiredKeywords via hasRequiredKeywordsFold.
+	pureJSON := "{\n  \"service\": \"checkout\",\n  \"timeout_sec\": 30\n}"
+	if got, _, _, ch := localCompressDeterministic(pureJSON, "o200k_base", []string{"missing_required_kw"}); ch || got != pureJSON {
+		t.Fatalf("expected pure JSON fast path to reject when required keyword is missing, got ch=%v", ch)
+	}
+	if got, oTok, cTok, ch := localCompressDeterministic(pureJSON, "o200k_base", []string{"CHECKOUT"}); !ch || cTok >= oTok || got != `{"service":"checkout","timeout_sec":30}` {
+		t.Fatalf("expected pure JSON fast path to succeed with case-folded required keyword, got ch=%v %d->%d %q", ch, oTok, cTok, got)
 	}
 }
 

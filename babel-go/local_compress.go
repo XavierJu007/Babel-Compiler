@@ -215,6 +215,10 @@ var localBoilerplateRules = []localBoilerplateRule{
 	{prefix: "特别说明,", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "特别说明：", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "特别说明:", replacement: "", lineStart: true, caseFold: false},
+	{prefix: "值得注意的是，", replacement: "", lineStart: true, caseFold: false},
+	{prefix: "值得注意的是,", replacement: "", lineStart: true, caseFold: false},
+	{prefix: "值得注意的是：", replacement: "", lineStart: true, caseFold: false},
+	{prefix: "值得注意的是:", replacement: "", lineStart: true, caseFold: false},
 	{prefix: " in order to ", replacement: " to ", lineStart: false, caseFold: false},
 	{prefix: " due to the fact that ", replacement: " because ", lineStart: false, caseFold: false},
 	{prefix: " for the purpose of ", replacement: " for ", lineStart: false, caseFold: false},
@@ -572,7 +576,12 @@ func compactUnmaskedATXHeading(line string, lineMask []bool) string {
 }
 
 func isCJKPunct(r rune) bool {
-	return strings.ContainsRune("，。；：！？（）【】、", r)
+	switch r {
+	case '，', '。', '；', '：', '！', '？', '（', '）', '【', '】', '、', '《', '》':
+		return true
+	default:
+		return false
+	}
 }
 
 func isASCIIAlphaNum(r rune) bool {
@@ -766,9 +775,23 @@ func collapseUnmaskedInlineSpacesCore(line string, lineMask []bool, wantMask boo
 			break
 		}
 		if b == ' ' && !lineMask[i] {
-			if i == lead || i+1 >= len(line) || line[i+1] == ' ' || line[i+1] == '\t' || line[i-1] >= 0x80 || line[i+1] >= 0x80 {
+			if i == lead || i+1 >= len(line) || line[i+1] == ' ' || line[i+1] == '\t' {
 				needsSlow = true
 				break
+			}
+			if line[i-1] >= 0x80 {
+				prevRune, _ := utf8.DecodeLastRuneInString(line[lead:i])
+				if isCJKPunct(prevRune) {
+					needsSlow = true
+					break
+				}
+			}
+			if line[i+1] >= 0x80 {
+				nextRune, nw := utf8.DecodeRuneInString(line[i+1:])
+				if nextRune == '\u3000' || (isCJKPunct(nextRune) && isUnmaskedRange(lineMask, i+1, i+1+nw)) {
+					needsSlow = true
+					break
+				}
 			}
 		}
 	}
@@ -1003,8 +1026,8 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 		var buf bytes.Buffer
 		if json.Compact(&buf, []byte(trimmed)) == nil {
 			cand := buf.String()
-			if cand != "" && cand != original {
-				if after, mErr := measureTokens(cand, encoding); mErr == nil && after.Tokens < origTok && len(checkDeterministicInvariants(original, cand, requiredKeywords)) == 0 {
+			if cand != "" && cand != original && hasRequiredKeywordsFold(cand, requiredKeywords) {
+				if after, mErr := measureTokens(cand, encoding); mErr == nil && after.Tokens < origTok {
 					return cand, origTok, after.Tokens, true
 				}
 			}
@@ -1015,12 +1038,12 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 	// 2) Prose / Markdown lossless pass with full literal mask protection.
 	// Never strip HTML comments (`<!-- ... -->`) in local_fast because LLM prompts
 	// routinely embed operational constraints/directives inside comment tags.
-	var work, jsonOrig, jsonComp string
+	var work string
 	var mask []bool
 	if hasPrecomputed {
-		work, mask, _, jsonOrig, jsonComp = compactInlineJSONSpansFromPrecomputedWithDiff(original, preSkipMask, preJSONSpans)
+		work, mask, _ = compactInlineJSONSpansFromPrecomputed(original, preSkipMask, preJSONSpans)
 	} else {
-		work, mask, _, jsonOrig, jsonComp = compactInlineJSONSpansWithMaskDiff(original)
+		work, mask, _ = compactInlineJSONSpansWithMask(original)
 	}
 	var fmEnd int
 	if mask == nil {
@@ -1064,10 +1087,6 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 	// on >2KB markdown prompts without EOF masks, check changed non-whitespace spans directly.
 	needsFullGuard := len(original) <= 2048 || (len(mask) > 0 && mask[len(mask)-1])
 	var diffOrig, diffComp strings.Builder
-	if jsonOrig != "" {
-		diffOrig.WriteString(jsonOrig)
-		diffComp.WriteString(jsonComp)
-	}
 
 	outLines := make([]string, 0, len(lines))
 	var collapseMaskBuf, stripMaskBuf []bool
@@ -1183,15 +1202,8 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 		prevNonBlankWasList = listPrefixLen(strings.TrimLeft(lineText, " \t")) > 0
 
 		// Table formatting vs ordinary inline spacing & boilerplate cleanup.
-		beforeContent := lineText
 		if strings.HasPrefix(trimmedLine, "|") && strings.HasSuffix(trimmedLine, "|") && strings.Count(trimmedLine, "|") >= 2 {
 			lineText = compactMarkdownTableLine(lineText, lineMask)
-			if !needsFullGuard && lineText != beforeContent && containsASCIIDigit(lineText) {
-				diffOrig.WriteString(beforeContent)
-				diffOrig.WriteByte('\n')
-				diffComp.WriteString(lineText)
-				diffComp.WriteByte('\n')
-			}
 		} else {
 			if !wasPrevRawBlank {
 				shifted, shiftedMask := compactOverIndentedListLine(lineText, lineMask)
@@ -1552,7 +1564,7 @@ func stripANSIBaselineForToolResult(original string) string {
 
 func tryToolResultCandidate(baseline, original, work, encoding string, origTokens int, requiredKeywords []string) (string, int, bool) {
 	if cand, _, compTok, changed := localCompressDeterministic(work, encoding, requiredKeywords); changed && compTok < origTokens {
-		if len(checkDeterministicInvariants(baseline, cand, requiredKeywords)) == 0 {
+		if work == baseline || len(checkDeterministicInvariants(baseline, cand, requiredKeywords)) == 0 {
 			return cand, compTok, true
 		}
 	}
@@ -2401,7 +2413,7 @@ const (
 var (
 	codeStructuralRE    = regexp.MustCompile(`^\s*(?:\d+[:|]\s*)?(?:package\s+\S+|import\s+|from\s+\S+\s+import|func\s+|async\s+def\s+|def\s+|class\s+|type\s+\S+\s+(?:struct|interface|enum|=)|export\s+(?:default\s+|async\s+)?(?:function|class|const|interface|type|enum)\b|(?:pub\s+)?(?:async\s+)?fn\s+|impl\b|trait\b|enum\b|const\s+\S+\s*=|var\s+\S+\s*=|Showing lines\b|(?:mux|router|app)\.(?:Handle|HandleFunc|Get|Post|Put|Delete|Use)\b|CREATE\s+TABLE\b|##\s|//\s*---|/\*.*?\*/|<!--.*?-->|TODO\b|FIXME\b|ERROR\b|FAIL\b|PANIC\b)`)
 	codeLineSyntaxRE    = regexp.MustCompile(`^\s*(?:\d+[:|]\s*)?(?:func\s+|type\s+|import\s+|package\s+|class\s+|def\s+|function\s+|export\s+|const\s+|var\s+|return\b|if\s+.*\{|\}\s*(?:else\b.*)?)`)
-	distillDiagMarkerRE = regexp.MustCompile(`(?i)(?:error|fail(?:ed|ure)?|panic|fatal|warn(?:ing)?|exception|traceback|assertion|exit\s+code|status=|summary|total|passed|--- fail|^ok\t|✔|✖)`)
+	distillDiagMarkerRE = regexp.MustCompile(`(?i)(?:error|fail(?:ed|ure)?|panic|fatal|warn(?:ing)?|exception|traceback|assertion|exit\s+code|status=|summary|total|passed|--- fail|^ok\t|✔|✖|CrashLoopBackOff|ImagePullBackOff|OOMKilled|Exited\s*\(|ERR_PNPM_)`)
 )
 
 func parseNumberedLineNo(line string) (int, bool) {
@@ -2423,35 +2435,316 @@ func parseNumberedLineNo(line string) (int, bool) {
 	return n, true
 }
 
+func isPythonTracebackFileLine(line string) bool {
+	if len(line) < 12 || (line[0] != ' ' && line[0] != '\t') {
+		return false
+	}
+	trimmed := strings.TrimSpace(line)
+	return strings.HasPrefix(trimmed, `File "`) && strings.Contains(trimmed, `", line `)
+}
+
+func isPythonDepFrame(fileLine string) bool {
+	return strings.Contains(fileLine, "site-packages") ||
+		strings.Contains(fileLine, ".venv") ||
+		strings.Contains(fileLine, "dist-packages") ||
+		strings.Contains(fileLine, "/lib/python3.") ||
+		strings.Contains(fileLine, `\lib\python3.`) ||
+		strings.Contains(fileLine, "<frozen ")
+}
+
+func isPythonCaretLine(line string) bool {
+	if len(line) == 0 || (line[0] != ' ' && line[0] != '\t') {
+		return false
+	}
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return false
+	}
+	hasCaret := false
+	for i := 0; i < len(trimmed); i++ {
+		switch trimmed[i] {
+		case '^':
+			hasCaret = true
+		case '~', ' ', '\t':
+		default:
+			return false
+		}
+	}
+	return hasCaret
+}
+
 func looksLikeCodeToolOutput(cleaned string) bool {
 	if strings.Count(cleaned, "\n") < 29 {
 		return false
 	}
 	numberedCount := 0
 	codeSyntaxCount := 0
+	hasTracebackHeader := false
+	pyFrameCount := 0
+	jsFrameCount := 0
+	goPanicCount := 0
+	compilerDiagCount := 0
 	pos := 0
-	for lineNo := 0; lineNo < 120 && pos <= len(cleaned); lineNo++ {
+	for lineNo := 0; lineNo < 200 && pos <= len(cleaned); lineNo++ {
 		relNL := strings.IndexByte(cleaned[pos:], '\n')
 		end := len(cleaned)
 		if relNL >= 0 {
 			end = pos + relNL
 		}
-		line := cleaned[pos:end]
-		if _, ok := parseNumberedLineNo(line); ok {
-			numberedCount++
+		line := strings.TrimSuffix(cleaned[pos:end], "\r")
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "Traceback (most recent call last):") {
+			hasTracebackHeader = true
 		}
-		if codeLineSyntaxRE.MatchString(line) {
-			codeSyntaxCount++
+		if isPythonTracebackFileLine(line) {
+			pyFrameCount++
 		}
-		if numberedCount >= 8 || codeSyntaxCount >= 3 {
-			return true
+		if isJSStackFrameLine(line) {
+			jsFrameCount++
+		}
+		if strings.HasPrefix(trimmed, "panic:") || (strings.HasPrefix(trimmed, "goroutine ") && strings.Contains(trimmed, "]:")) {
+			goPanicCount++
+		}
+		if _, _, _, _, ok := parseCompilerDiagLine(line); ok {
+			compilerDiagCount++
+		}
+		if lineNo < 120 && numberedCount < 8 && codeSyntaxCount < 3 {
+			if _, ok := parseNumberedLineNo(line); ok {
+				numberedCount++
+			}
+			if codeLineSyntaxRE.MatchString(line) {
+				codeSyntaxCount++
+			}
 		}
 		if relNL < 0 {
 			break
 		}
 		pos = end + 1
 	}
+	if (hasTracebackHeader && pyFrameCount >= 1) || pyFrameCount >= 2 || jsFrameCount >= 4 || goPanicCount >= 1 || compilerDiagCount >= 3 {
+		return false
+	}
+	return numberedCount >= 8 || codeSyntaxCount >= 3
+}
+
+func isBabelOmittedJSONMarker(val any) bool {
+	m, ok := val.(map[string]any)
+	if !ok || len(m) != 1 {
+		return false
+	}
+	_, has := m["_babel_omitted_items"]
+	return has
+}
+
+func jsonNumberFloat(val any) (float64, bool) {
+	switch n := val.(type) {
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	case float64:
+		return n, true
+	case float32:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	default:
+		return 0, false
+	}
+}
+
+func isNonEmptyJSONErrVal(val any) bool {
+	switch v := val.(type) {
+	case nil:
+		return false
+	case bool:
+		return v
+	case string:
+		s := strings.TrimSpace(v)
+		return s != "" && !strings.EqualFold(s, "none") && !strings.EqualFold(s, "null") && !strings.EqualFold(s, "nil") && !strings.EqualFold(s, "ok")
+	case []any:
+		return len(v) > 0
+	case map[string]any:
+		return len(v) > 0
+	default:
+		if f, ok := jsonNumberFloat(val); ok {
+			return f != 0
+		}
+		return true
+	}
+}
+
+func isAnomalousJSONLevel(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "error", "err", "fatal", "panic", "critical", "crit", "warn", "warning", "fail", "failed", "alert", "emerg":
+		return true
+	default:
+		return false
+	}
+}
+
+func isASCIILetterByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func hasJSONAnomalyText(s string) bool {
+	n := len(s)
+	if n < 4 {
+		return false
+	}
+	matchWord := func(pos int, kw string) bool {
+		end := pos + len(kw)
+		if end > n || !strings.EqualFold(s[pos:end], kw) {
+			return false
+		}
+		if pos > 0 && isASCIILetterByte(s[pos-1]) {
+			return false
+		}
+		if end < n && isASCIILetterByte(s[end]) {
+			return false
+		}
+		return true
+	}
+	matchSub := func(pos int, kw string) bool {
+		end := pos + len(kw)
+		return end <= n && strings.EqualFold(s[pos:end], kw)
+	}
+	for i := 0; i < n; i++ {
+		switch s[i] | 0x20 {
+		case 'c':
+			if matchSub(i, "crashloopbackoff") || matchSub(i, "createcontainerconfigerror") {
+				return true
+			}
+		case 'd':
+			if matchSub(i, "degraded") {
+				return true
+			}
+		case 'e':
+			if matchWord(i, "error") || matchSub(i, "errimagepull") || matchSub(i, "err_pnpm_") || matchSub(i, "evicted") || matchSub(i, "exception") {
+				return true
+			}
+			if matchSub(i, "exited") {
+				j := i + len("exited")
+				for j < n && (s[j] == ' ' || s[j] == '\t') {
+					j++
+				}
+				if j+1 < n && s[j] == '(' && s[j+1] >= '1' && s[j+1] <= '9' {
+					return true
+				}
+			}
+		case 'f':
+			if matchWord(i, "fail") || matchWord(i, "failed") || matchWord(i, "failure") || matchSub(i, "fatal") {
+				return true
+			}
+		case 'i':
+			if matchSub(i, "imagepullbackoff") {
+				return true
+			}
+		case 'o':
+			if matchSub(i, "oomkilled") {
+				return true
+			}
+		case 'p':
+			if matchSub(i, "panic") {
+				return true
+			}
+		case 's':
+			if matchSub(i, "status") {
+				j := i + len("status")
+				if j < n && (s[j] == '=' || s[j] == ':' || s[j] == ' ' || s[j] == '\t') {
+					for j < n && (s[j] == '=' || s[j] == ':' || s[j] == ' ' || s[j] == '\t') {
+						j++
+					}
+					if j+2 < n && (s[j] == '4' || s[j] == '5') && s[j+1] >= '0' && s[j+1] <= '9' && s[j+2] >= '0' && s[j+2] <= '9' {
+						return true
+					}
+				}
+			}
+		case 't':
+			if matchSub(i, "timeout") || matchSub(i, "traceback") {
+				return true
+			}
+			if matchSub(i, "timed") {
+				j := i + len("timed")
+				for j < n && (s[j] == ' ' || s[j] == '\t') {
+					j++
+				}
+				if matchSub(j, "out") {
+					return true
+				}
+			}
+		case 'u':
+			if matchSub(i, "unhealthy") {
+				return true
+			}
+		case 'w':
+			if matchWord(i, "warn") || matchWord(i, "warning") {
+				return true
+			}
+		}
+	}
 	return false
+}
+
+func isAnomalousJSONItem(val any, depth int) bool {
+	if depth > 3 || val == nil {
+		return false
+	}
+	switch v := val.(type) {
+	case string:
+		return hasJSONAnomalyText(v)
+	case map[string]any:
+		if len(v) == 1 {
+			if _, ok := v["_babel_omitted_items"]; ok {
+				return false
+			}
+		}
+		for k, item := range v {
+			switch strings.ToLower(k) {
+			case "error", "err", "exception", "traceback", "stack", "failure", "failures":
+				if isNonEmptyJSONErrVal(item) {
+					return true
+				}
+			case "ok", "success", "healthy", "ready":
+				if b, ok := item.(bool); ok && !b {
+					return true
+				}
+				if s, ok := item.(string); ok && strings.EqualFold(strings.TrimSpace(s), "false") {
+					return true
+				}
+			case "status", "status_code", "http_status", "statuscode":
+				if f, ok := jsonNumberFloat(item); ok && f >= 400 {
+					return true
+				}
+			case "exit_code", "exitcode":
+				if f, ok := jsonNumberFloat(item); ok && f != 0 {
+					return true
+				}
+			case "level", "severity", "lvl":
+				if s, ok := item.(string); ok && isAnomalousJSONLevel(s) {
+					return true
+				}
+			}
+			if isAnomalousJSONItem(item, depth+1) {
+				return true
+			}
+		}
+		return false
+	case []any:
+		limit := len(v)
+		if limit > 32 {
+			limit = 32
+		}
+		for i := 0; i < limit; i++ {
+			if isAnomalousJSONItem(v[i], depth+1) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
 }
 
 func distillJSONNode(val any, depth int) any {
@@ -2465,6 +2758,9 @@ func distillJSONNode(val any, depth int) any {
 	}
 	switch v := val.(type) {
 	case string:
+		if len(v) <= distillJSONMaxStringRunes {
+			return v
+		}
 		runes := []rune(v)
 		if len(runes) > distillJSONMaxStringRunes {
 			omitted := len(runes) - distillJSONKeepStringRunes
@@ -2479,11 +2775,49 @@ func distillJSONNode(val any, depth int) any {
 			}
 			return out
 		}
-		out := make([]any, 0, 4)
-		out = append(out, distillJSONNode(v[0], depth+1))
-		out = append(out, distillJSONNode(v[1], depth+1))
-		out = append(out, map[string]any{"_babel_omitted_items": len(v) - 3})
-		out = append(out, distillJSONNode(v[len(v)-1], depth+1))
+		keep := make([]bool, len(v))
+		keep[0] = true
+		keep[1] = true
+		keep[len(v)-1] = true
+		keptAnomalies := 0
+		for i := 2; i < len(v)-1; i++ {
+			if isBabelOmittedJSONMarker(v[i]) {
+				keep[i] = true
+				continue
+			}
+			if keptAnomalies < 15 && isAnomalousJSONItem(v[i], 0) {
+				keep[i] = true
+				keptAnomalies++
+			}
+		}
+		for i := 0; i < len(v); {
+			if keep[i] {
+				i++
+				continue
+			}
+			j := i
+			for j < len(v) && !keep[j] {
+				j++
+			}
+			if j-i == 1 {
+				keep[i] = true
+			}
+			i = j
+		}
+		out := make([]any, 0, 8+keptAnomalies)
+		for i := 0; i < len(v); {
+			if keep[i] {
+				out = append(out, distillJSONNode(v[i], depth+1))
+				i++
+				continue
+			}
+			j := i
+			for j < len(v) && !keep[j] {
+				j++
+			}
+			out = append(out, map[string]any{"_babel_omitted_items": j - i})
+			i = j
+		}
 		return out
 	case map[string]any:
 		keys := make([]string, 0, len(v))
@@ -3424,7 +3758,12 @@ func parseJSStackFrame(line string) (isDep bool, normKey string, loc string) {
 		strings.Contains(trimmed, "node_modules\\") ||
 		strings.Contains(trimmed, "(node:") ||
 		strings.Contains(trimmed, "internal/") ||
-		strings.Contains(trimmed, "<anonymous>")
+		strings.Contains(trimmed, "<anonymous>") ||
+		strings.Contains(trimmed, "webpack://") ||
+		strings.Contains(trimmed, "webpack-internal:///") ||
+		strings.Contains(trimmed, "/.vite/") ||
+		strings.Contains(trimmed, "/.next/") ||
+		strings.Contains(trimmed, "/.pnpm/")
 	// Strip trailing :line:col (with optional closing ')') so recursive/repeated frames share normKey.
 	s := trimmed
 	suffix := ""
@@ -3510,17 +3849,105 @@ func parseGoStackFramePair(call, fileLine string) (isStdlib bool, normCall, file
 	return isStdlib, normCall, filePath, lineNo
 }
 
+func leadingIndentCols(line string) int {
+	cols := 0
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case ' ':
+			cols++
+		case '\t':
+			cols += 4 - (cols % 4)
+		default:
+			return cols
+		}
+	}
+	return cols
+}
+
 func foldStackTracesInLines(lines []string) ([]string, int) {
 	out := make([]string, 0, len(lines))
 	folded := 0
 	for i := 0; i < len(lines); {
-		// 1) JS/TS stack frame run (>= 5 consecutive "    at " frames)
+		// 0) Python traceback block ("Traceback (most recent call last):")
+		if strings.HasPrefix(strings.TrimSpace(lines[i]), "Traceback (most recent call last):") {
+			type pyFrame struct {
+				fileLine string
+				body     []string
+				isDep    bool
+			}
+			var frames []pyFrame
+			j := i + 1
+			for j < len(lines) && isPythonTracebackFileLine(lines[j]) {
+				fileLine := lines[j]
+				fileIndent := leadingIndentCols(fileLine)
+				b := j + 1
+				var body []string
+				for b < len(lines) {
+					nxt := lines[b]
+					if isPythonTracebackFileLine(nxt) {
+						break
+					}
+					trimmedNxt := strings.TrimSpace(nxt)
+					if trimmedNxt == "" || leadingIndentCols(nxt) <= fileIndent ||
+						strings.HasPrefix(trimmedNxt, "... [folded ") ||
+						strings.HasPrefix(trimmedNxt, "[Previous line repeated ") {
+						break
+					}
+					if isPythonCaretLine(nxt) {
+						folded++
+					} else {
+						body = append(body, nxt)
+					}
+					b++
+				}
+				frames = append(frames, pyFrame{
+					fileLine: fileLine,
+					body:     body,
+					isDep:    isPythonDepFrame(fileLine),
+				})
+				j = b
+			}
+			if len(frames) > 0 {
+				out = append(out, lines[i])
+				frameIndent := lines[i][:len(lines[i])-len(strings.TrimLeft(lines[i], " \t"))] + "  "
+				for k := 0; k < len(frames); {
+					if frames[k].isDep {
+						m := k + 1
+						for m < len(frames) && frames[m].isDep {
+							m++
+						}
+						if m-k >= 3 {
+							out = append(out, frames[k].fileLine)
+							out = append(out, frames[k].body...)
+							if m == len(frames) && m-k >= 4 {
+								out = append(out, fmt.Sprintf("%s... [folded %d site-packages/stdlib frames] ...", frameIndent, m-k-2))
+								out = append(out, frames[m-1].fileLine)
+								out = append(out, frames[m-1].body...)
+								folded += m - k - 2
+							} else {
+								out = append(out, fmt.Sprintf("%s... [folded %d site-packages/stdlib frames] ...", frameIndent, m-k-1))
+								folded += m - k - 1
+							}
+							k = m
+							continue
+						}
+					}
+					out = append(out, frames[k].fileLine)
+					out = append(out, frames[k].body...)
+					k++
+				}
+				i = j
+				continue
+			}
+		}
+
+		// 1) JS/TS stack frame run (>= 4 consecutive "    at " frames)
 		if isJSStackFrameLine(lines[i]) {
 			j := i + 1
 			for j < len(lines) && isJSStackFrameLine(lines[j]) {
 				j++
 			}
-			if j-i >= 5 {
+			if j-i >= 4 {
 				type jsFrame struct {
 					raw   string
 					isDep bool
@@ -3655,6 +4082,114 @@ func foldStackTracesInLines(lines []string) ([]string, int) {
 	return out, folded
 }
 
+func isPipProgressBarLine(t string) bool {
+	if !strings.HasPrefix(t, "━━") {
+		return false
+	}
+	for _, r := range t {
+		switch {
+		case r == '━' || r == ' ' || r == '.' || r == '/' || r == ':' || r == '-' || r == '%':
+		case r >= '0' && r <= '9':
+		case r == 'k' || r == 'M' || r == 'G' || r == 'B' || r == 's' || r == 'e' || r == 't' || r == 'a' || r == 'i' || r == 'n' || r == 'f':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isPnpmPlusBarLine(t string) bool {
+	if len(t) < 8 || t[0] != '+' {
+		return false
+	}
+	for i := 0; i < len(t); i++ {
+		if t[i] != '+' && t[i] != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func hasFoldStopPrefixCI(t string) bool {
+	// Reject error/warning lines without allocating strings.ToLower(t).
+	if (len(t) >= 5 && strings.EqualFold(t[:5], "error")) ||
+		(len(t) >= 4 && strings.EqualFold(t[:4], "warn")) ||
+		(len(t) >= 7 && strings.EqualFold(t[:7], "npm err")) ||
+		(len(t) >= 8 && strings.EqualFold(t[:8], "npm warn")) ||
+		strings.HasPrefix(t, "ERR_PNPM_") {
+		return true
+	}
+	for i := 0; i+8 <= len(t); i++ {
+		if t[i] == ':' && t[i+1] == ' ' {
+			if i+8 <= len(t) && strings.EqualFold(t[i:i+8], ": error:") {
+				return true
+			}
+			if i+10 <= len(t) && strings.EqualFold(t[i:i+10], ": warning:") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func packageManagerProgressKind(line string) (kind string, ok bool) {
+	t := strings.TrimSpace(line)
+	if t == "" || hasFoldStopPrefixCI(t) {
+		return "", false
+	}
+	switch {
+	case strings.HasPrefix(t, "npm http ") ||
+		strings.HasPrefix(t, "npm timing ") ||
+		strings.HasPrefix(t, "npm info ") ||
+		strings.HasPrefix(t, "npm verbose ") ||
+		strings.HasPrefix(t, "npm verb ") ||
+		strings.HasPrefix(t, "npm sill ") ||
+		strings.HasPrefix(t, "npm silly ") ||
+		strings.HasPrefix(t, "reify:") ||
+		strings.HasPrefix(t, "idealTree:"):
+		return "npm", true
+	case strings.HasPrefix(t, "Progress: resolved ") ||
+		strings.HasPrefix(t, "Packages are hard linked") ||
+		isPnpmPlusBarLine(t) ||
+		(strings.Contains(t, "node_modules/") && (strings.HasSuffix(t, "postinstall: Done") || strings.HasSuffix(t, "prepare: Done") || strings.Contains(t, " postinstall$ ") || strings.Contains(t, " prepare$ "))):
+		return "pnpm", true
+	case strings.HasPrefix(t, "Collecting ") ||
+		strings.HasPrefix(t, "Using cached ") ||
+		strings.HasPrefix(t, "Requirement already satisfied: ") ||
+		(strings.HasPrefix(t, "Preparing metadata ") && strings.HasSuffix(t, " done")) ||
+		(strings.HasPrefix(t, "Getting requirements to build wheel ") && strings.HasSuffix(t, " done")) ||
+		(strings.HasPrefix(t, "Building wheel for ") && strings.HasSuffix(t, " done")) ||
+		strings.HasPrefix(t, "Created wheel for ") ||
+		strings.HasPrefix(t, "Stored in directory: ") ||
+		isPipProgressBarLine(t):
+		return "pip", true
+	case strings.HasPrefix(t, "Compiling ") ||
+		strings.HasPrefix(t, "Checking ") ||
+		strings.HasPrefix(t, "Downloaded ") ||
+		strings.HasPrefix(t, "Fresh ") ||
+		strings.HasPrefix(t, "Locking ") ||
+		strings.HasPrefix(t, "Updating "):
+		return "cargo", true
+	case strings.HasPrefix(t, "Downloading ") || strings.HasPrefix(t, "Fetching ") || strings.HasPrefix(t, "Resolving "):
+		return "pkg", true
+	default:
+		return "", false
+	}
+}
+
+func samePkgProgressGroup(a, b string) (merged string, ok bool) {
+	if a == b {
+		return a, true
+	}
+	if a == "pkg" {
+		return b, true
+	}
+	if b == "pkg" {
+		return a, true
+	}
+	return "", false
+}
+
 func foldCompilerDiagsAndRepeats(lines []string) ([]string, int) {
 	type diagEntry struct {
 		startIdx int
@@ -3786,6 +4321,41 @@ func foldCompilerDiagsAndRepeats(lines []string) ([]string, int) {
 			}
 		}
 
+		// Fold consecutive package-manager / build progress lines (cargo, pip, npm, pnpm; >= 4 lines)
+		if kind, ok := packageManagerProgressKind(lines[i]); ok {
+			mergedKind := kind
+			j := i + 1
+			for j < len(lines) {
+				nextKind, nextOK := packageManagerProgressKind(lines[j])
+				if !nextOK {
+					break
+				}
+				nextMerged, same := samePkgProgressGroup(mergedKind, nextKind)
+				if !same {
+					break
+				}
+				mergedKind = nextMerged
+				j++
+			}
+			if j-i >= 4 {
+				label := "build/install steps"
+				switch mergedKind {
+				case "cargo":
+					label = "cargo build steps"
+				case "pip":
+					label = "pip install steps"
+				case "npm":
+					label = "npm install steps"
+				case "pnpm":
+					label = "pnpm install steps"
+				}
+				out = append(out, lines[i], fmt.Sprintf("... [folded %d %s (%d total)] ...", j-i-2, label, j-i), lines[j-1])
+				folded += j - i - 2
+				i = j
+				continue
+			}
+		}
+
 		// Fold consecutive parameterized passing/info lines (>= 4 consecutive lines sharing normalized template)
 		t := strings.TrimSpace(lines[i])
 		if t != "" && (strings.HasPrefix(t, "✓ ") || strings.HasPrefix(t, "--- PASS: ") || isFoldableRepeatedLogLine(t)) {
@@ -3870,6 +4440,13 @@ func distillLogOutputDeterministic(cleaned string, origRunes int) string {
 		var testFolded int
 		cur, testFolded = distillTestRunnerLines(cur)
 		totalFolded += testFolded
+	}
+
+	// Pass 2d: Anomaly-preserving columnar table folding (kubectl, docker ps, psql/mysql).
+	if len(cur) >= 10 && (strings.Contains(cleaned, "  ") || strings.Contains(cleaned, "|")) {
+		var colFolded int
+		cur, colFolded = distillColumnarTablesLines(cur)
+		totalFolded += colFolded
 	}
 
 	// Pass 3: Compiler diagnostic deduplication & repeated warning/retry/test folding.
