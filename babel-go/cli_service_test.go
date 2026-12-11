@@ -212,3 +212,106 @@ func TestCLIServiceProxyPolicyAndUpstreamFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIServiceEnvSecretGuidanceAndNoSecretLeak(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	const (
+		mainSecret     = "sk-svc-main-secret-should-never-appear-123"
+		fallbackSecret = "sk-svc-fallback-secret-should-never-appear-456"
+	)
+	t.Setenv("BABEL_SVC_MAIN_KEY", mainSecret)
+	t.Setenv("BABEL_SVC_FALLBACK_KEY", fallbackSecret)
+
+	cfg := Config{
+		ActiveProfile: "prod",
+		Profiles: map[string]Profile{
+			"prod": {
+				Name:            "prod",
+				APIKey:          "env:BABEL_SVC_MAIN_KEY",
+				BaseURL:         "https://api.deepseek.com/chat/completions",
+				Model:           "deepseek-chat",
+				FallbackProfile: "backup",
+			},
+			"backup": {
+				Name:    "backup",
+				APIKey:  "env:BABEL_SVC_FALLBACK_KEY",
+				BaseURL: "https://api.openai.com/v1/chat/completions",
+				Model:   "gpt-4o-mini",
+			},
+			"direct": {
+				Name:    "direct",
+				APIKey:  "sk-direct-literal-789",
+				BaseURL: "https://api.openai.com/v1/chat/completions",
+				Model:   "gpt-4o-mini",
+			},
+		},
+	}
+	if err := writeConfigFile(cfg); err != nil {
+		t.Fatalf("writeConfigFile: %v", err)
+	}
+
+	cases := []struct {
+		osName    string
+		unitRel   string
+		wantGuide string
+		wantUnit  string
+	}{
+		{"darwin", filepath.Join("Library", "LaunchAgents", "com.babel-compiler.proxy.plist"), "launchctl setenv", ""},
+		{"linux", filepath.Join(".config", "systemd", "user", "babel-proxy.service"), "systemctl --user set-environment", "EnvironmentFile=-%h/.config/babel/service.env"},
+		{"windows", filepath.Join(".babel", "babel-proxy-service.ps1"), "setx", ""},
+	}
+
+	for _, tc := range cases {
+		var out, errBuf bytes.Buffer
+		code := runCLIService([]string{"install", "-os", tc.osName, "-home", home, "-bin", "/usr/local/bin/babel"}, &out, &errBuf)
+		if code != 0 {
+			t.Fatalf("install %s failed code=%d stderr=%s", tc.osName, code, errBuf.String())
+		}
+		warnText := errBuf.String()
+		for _, want := range []string{"env:BABEL_SVC_MAIN_KEY", "env:BABEL_SVC_FALLBACK_KEY", tc.wantGuide} {
+			if !strings.Contains(warnText, want) {
+				t.Fatalf("%s stderr missing %q:\n%s", tc.osName, want, warnText)
+			}
+		}
+		unitBytes, err := os.ReadFile(filepath.Join(home, tc.unitRel))
+		if err != nil {
+			t.Fatalf("read installed unit %s: %v", tc.osName, err)
+		}
+		unitStr := string(unitBytes)
+		if tc.wantUnit != "" && !strings.Contains(unitStr, tc.wantUnit) {
+			t.Fatalf("%s unit missing %q:\n%s", tc.osName, tc.wantUnit, unitStr)
+		}
+		for _, leaked := range []string{mainSecret, fallbackSecret} {
+			if strings.Contains(out.String(), leaked) || strings.Contains(warnText, leaked) || strings.Contains(unitStr, leaked) {
+				t.Fatalf("%s leaked secret value %q", tc.osName, leaked)
+			}
+		}
+
+		// print should emit warning on stderr while keeping stdout unit-only
+		out.Reset()
+		errBuf.Reset()
+		code = runCLIService([]string{"print", "-os", tc.osName, "-home", home, "-bin", "/usr/local/bin/babel"}, &out, &errBuf)
+		if code != 0 {
+			t.Fatalf("print %s failed code=%d stderr=%s", tc.osName, code, errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "env:BABEL_SVC_MAIN_KEY") {
+			t.Fatalf("print %s expected warning on stderr, got %q", tc.osName, errBuf.String())
+		}
+		if strings.Contains(out.String(), "[Warning]") {
+			t.Fatalf("print %s polluted stdout with warning:\n%s", tc.osName, out.String())
+		}
+	}
+
+	// Direct-key profile should not trigger env:VAR warning.
+	var out, errBuf bytes.Buffer
+	code := runCLIService([]string{"install", "-os", "linux", "-home", home, "-bin", "/usr/local/bin/babel", "-profile", "direct"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("install direct failed code=%d stderr=%s", code, errBuf.String())
+	}
+	if strings.Contains(errBuf.String(), "env:") {
+		t.Fatalf("expected no env: warning for direct-key profile, got:\n%s", errBuf.String())
+	}
+}

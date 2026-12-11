@@ -978,3 +978,46 @@ func TestCLIFileInputsRejectSymlinksAndOversizedFiles(t *testing.T) {
 		})
 	}
 }
+
+func TestCLICompletionFlagParity(t *testing.T) {
+	expectedFlags := []string{
+		"-version", "-serve", "-lan", "-app", "-profile", "-domains", "-list-domains",
+		"-list-profiles", "-clear-cache", "-proxy-status", "-v", "-gate", "-no-cache",
+		"-q", "-f", "-o", "-glob", "-out-dir", "-diff", "-api-key", "-base-url", "-model",
+		"-strategy", "-parallel-chunks", "-disable-thinking", "-reasoning-effort",
+		"-token-encoding", "-validation-mode", "-reader-profile", "-audit-profile",
+		"-fallback-profile", "-upstream-url", "-upstream-openai", "-upstream-anthropic",
+		"-upstream-gemini", "-dry-run", "-compile-budget", "-async-warmup", "-local-fast",
+		"-skip-cache-control", "-compress-developer", "-compress-tool-results",
+		"-proxy-domains", "-tool-result-keep",
+		"-compiler-input-price", "-compiler-output-price", "-consumer-input-price",
+		"-cache-read-discount", "-json", "-probe",
+		"-validate-candidate", "-save-config", "-completion",
+	}
+	expectedSubcommands := []string{"wrap", "mcp", "service", "doctor", "analyze"}
+
+	for _, shell := range []string{"bash", "zsh", "fish", "powershell"} {
+		script, err := renderCLICompletion(shell)
+		if err != nil {
+			t.Fatalf("renderCLICompletion(%s): %v", shell, err)
+		}
+		for _, sub := range expectedSubcommands {
+			if !strings.Contains(script, sub) {
+				t.Fatalf("%s completion missing subcommand %q", shell, sub)
+			}
+		}
+		for _, flagName := range expectedFlags {
+			needle := flagName
+			if shell == "fish" {
+				needle = strings.TrimPrefix(flagName, "-")
+			}
+			if !strings.Contains(script, needle) {
+				t.Fatalf("%s completion missing flag %q", shell, flagName)
+			}
+		}
+	}
+
+	if _, err := renderCLICompletion("tcsh"); err == nil {
+		t.Fatalf("expected error for unsupported shell")
+	}
+}

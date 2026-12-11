@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -199,9 +200,12 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	envVars := detectServiceEnvSecretRefs(homeDir, strings.TrimSpace(*homeOverride) != "", prof)
+
 	switch action {
 	case "print":
 		fmt.Fprint(stdout, spec.content)
+		writeServiceEnvVarWarning(stderr, osName, envVars)
 		return 0
 	case "install":
 		if spec.extraDir != "" {
@@ -220,6 +224,7 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintf(stdout, "[OK] 已写入用户级服务文件: %s\n", spec.unitPath)
 		fmt.Fprintf(stdout, "启用命令:\n  %s\n", spec.enableHint)
+		writeServiceEnvVarWarning(stderr, osName, envVars)
 		return 0
 	case "uninstall":
 		removed := false
@@ -407,6 +412,7 @@ After=network-online.target
 
 [Service]
 Type=simple
+EnvironmentFile=-%%h/.config/babel/service.env
 ExecStart=%s
 Restart=on-failure
 RestartSec=3
@@ -439,5 +445,91 @@ WantedBy=default.target
 
 	default:
 		return serviceSpec{}, fmt.Errorf("不支持的操作系统 %q；请使用 darwin、linux 或 windows", osName)
+	}
+}
+
+func detectServiceEnvSecretRefs(homeDir string, homeOverridden bool, profileName string) []string {
+	var cfg Config
+	if homeOverridden {
+		var err error
+		cfg, err = loadConfigFromDiskChecked(filepath.Join(homeDir, ".babel_config.json"))
+		if err != nil {
+			return nil
+		}
+	} else {
+		cfg = loadConfig()
+	}
+
+	var active Profile
+	if profileName != "" {
+		p, ok := cfg.Profiles[profileName]
+		if !ok {
+			return nil
+		}
+		p.Name = profileName
+		active = p
+	} else {
+		active = getActiveProfile(cfg, "")
+	}
+
+	seenProfiles := make(map[string]bool)
+	seenVars := make(map[string]bool)
+	var collect func(p Profile)
+	collect = func(p Profile) {
+		if isEnvSecretRef(p.APIKey) {
+			varName := strings.TrimPrefix(strings.TrimSpace(p.APIKey), "env:")
+			if envSecretRefPattern.MatchString(varName) {
+				seenVars[varName] = true
+			}
+		}
+		for _, linked := range []string{p.AuditProfile, p.ReaderProfile, p.FallbackProfile} {
+			name := strings.TrimSpace(linked)
+			if name == "" || seenProfiles[name] {
+				continue
+			}
+			if sub, ok := cfg.Profiles[name]; ok {
+				seenProfiles[name] = true
+				collect(sub)
+			}
+		}
+	}
+	if active.Name != "" {
+		seenProfiles[active.Name] = true
+	}
+	collect(active)
+	if len(seenVars) == 0 {
+		return nil
+	}
+	vars := make([]string, 0, len(seenVars))
+	for v := range seenVars {
+		vars = append(vars, v)
+	}
+	sort.Strings(vars)
+	return vars
+}
+
+func writeServiceEnvVarWarning(w io.Writer, osName string, envVars []string) {
+	if len(envVars) == 0 {
+		return
+	}
+	refs := make([]string, len(envVars))
+	for i, v := range envVars {
+		refs[i] = "env:" + v
+	}
+	fmt.Fprintf(w, "[Warning] 当前配置使用了环境变量密钥引用 (%s)；后台服务不会自动继承 ~/.zshrc / ~/.bashrc 中的 export，且 Babel 不会把明文密钥写入服务文件。\n", strings.Join(refs, ", "))
+	switch osName {
+	case "darwin":
+		for _, v := range envVars {
+			fmt.Fprintf(w, "  请先注入环境变量再启动 launchd 服务（当前登录会话有效）：launchctl setenv %s \"<你的密钥>\"\n", v)
+		}
+	case "linux":
+		fmt.Fprintf(w, "  请将密钥写入 chmod 600 的 ~/.config/babel/service.env（每行 VAR=VALUE，服务已配置 EnvironmentFile=-%%h/.config/babel/service.env），或运行：\n")
+		for _, v := range envVars {
+			fmt.Fprintf(w, "    systemctl --user set-environment %s=\"<你的密钥>\"\n", v)
+		}
+	case "windows":
+		for _, v := range envVars {
+			fmt.Fprintf(w, "  请运行 setx %s \"<你的密钥>\" 写入用户级环境变量后重启/触发计划任务。\n", v)
+		}
 	}
 }

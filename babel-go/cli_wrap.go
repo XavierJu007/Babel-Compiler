@@ -407,7 +407,10 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	var derivedUpstreams map[string]string
 	if !explicitUpstreams["url"] {
-		derivedUpstreams = deriveWrapUpstreams(activeProf, explicitUpstreams, os.Getenv, isRunningBabelProxyURL)
+		targetServe := strings.TrimSpace(*serveAddr)
+		derivedUpstreams = deriveWrapUpstreams(activeProf, explicitUpstreams, os.Getenv, func(raw string) bool {
+			return isBabelWrapLoopbackEnvURL(raw, targetServe)
+		})
 	}
 
 	var (
@@ -562,6 +565,42 @@ func isRunningBabelProxyURL(raw string) bool {
 	}
 	_, alive := checkRunningBabelProxy(u.Host)
 	return alive
+}
+
+func matchesWrapBabelPort(port, addr string) bool {
+	if port == "" || strings.TrimSpace(addr) == "" {
+		return false
+	}
+	_, candidatePort, _, err := serverListenAddress(addr)
+	return err == nil && candidatePort != "" && candidatePort != "0" && port == candidatePort
+}
+
+// isBabelWrapLoopbackEnvURL returns true when raw points either to a live Babel
+// proxy or to a dead loopback port matching Babel's default/target -serve port
+// with no live non-Babel upstream listening (e.g., stale shell exports after
+// stopping a previous proxy). Live non-Babel relays on other ports (like
+// Ollama :11434 or test httptest.Servers) return false and are preserved.
+func isBabelWrapLoopbackEnvURL(raw, targetServeAddr string) bool {
+	if isRunningBabelProxyURL(raw) {
+		return true
+	}
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" || !isOutboundLoopback(u.Hostname()) {
+		return false
+	}
+	port := u.Port()
+	if port == "" {
+		return false
+	}
+	if !matchesWrapBabelPort(port, defaultWrapReuseAddr) && !matchesWrapBabelPort(port, targetServeAddr) {
+		return false
+	}
+	conn, dialErr := net.DialTimeout("tcp", u.Host, 150*time.Millisecond)
+	if dialErr == nil {
+		_ = conn.Close()
+		return false
+	}
+	return true
 }
 
 // deriveWrapUpstreams 在未显式指定且方案未配置时，沿用子进程原本会访问的上游。

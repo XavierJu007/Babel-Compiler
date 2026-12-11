@@ -433,14 +433,24 @@ func renderUnifiedLineDiff(orig, comp string, stats CompileResp) string {
 }
 
 func renderCLICompletion(shell string) (string, error) {
+	subcommands := []struct {
+		name string
+		desc string
+	}{
+		{"wrap", "Launch interactive CLI behind Babel transparent proxy"},
+		{"mcp", "Run stdio JSON-RPC 2.0 MCP server"},
+		{"service", "Generate or install user-level background proxy service"},
+		{"doctor", "Run read-only diagnostics on config, credentials, caches, and proxy"},
+		{"analyze", "Inspect token composition, lossless headroom, strategy, and domain suggestions with zero LLM cost"},
+	}
 	flags := []string{
-		"-version", "-serve", "-app", "-profile", "-domains", "-list-domains",
+		"-version", "-serve", "-lan", "-app", "-profile", "-domains", "-list-domains",
 		"-list-profiles", "-clear-cache", "-proxy-status", "-v", "-gate", "-no-cache",
 		"-q", "-f", "-o", "-glob", "-out-dir", "-diff", "-api-key", "-base-url", "-model",
 		"-strategy", "-parallel-chunks", "-disable-thinking", "-reasoning-effort",
 		"-token-encoding", "-validation-mode", "-reader-profile", "-audit-profile",
-		"-upstream-url", "-upstream-openai", "-upstream-anthropic", "-upstream-gemini",
-		"-dry-run", "-compile-budget", "-async-warmup", "-local-fast",
+		"-fallback-profile", "-upstream-url", "-upstream-openai", "-upstream-anthropic",
+		"-upstream-gemini", "-dry-run", "-compile-budget", "-async-warmup", "-local-fast",
 		"-skip-cache-control", "-compress-developer", "-compress-tool-results",
 		"-proxy-domains", "-tool-result-keep",
 		"-compiler-input-price", "-compiler-output-price", "-consumer-input-price",
@@ -448,13 +458,19 @@ func renderCLICompletion(shell string) (string, error) {
 		"-validate-candidate", "-save-config", "-completion",
 	}
 	flagList := strings.Join(flags, " ")
+	cmdNames := make([]string, len(subcommands))
+	for i, c := range subcommands {
+		cmdNames[i] = c.name
+	}
+	cmdList := strings.Join(cmdNames, " ")
+
 	switch strings.ToLower(strings.TrimSpace(shell)) {
 	case "bash":
 		return fmt.Sprintf(`# bash completion for babel
 _babel_complete() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   if [[ "$COMP_CWORD" -eq 1 && "$cur" != -* ]]; then
-    COMPREPLY=( $(compgen -W "wrap mcp service doctor analyze %s" -- "$cur") )
+    COMPREPLY=( $(compgen -W "%s %s" -- "$cur") )
     return
   fi
   if [[ "$cur" == -* ]]; then
@@ -464,12 +480,16 @@ _babel_complete() {
   COMPREPLY=( $(compgen -f -- "$cur") )
 }
 complete -F _babel_complete babel babel.exe
-`, flagList, flagList), nil
+`, cmdList, flagList, flagList), nil
 	case "zsh":
+		zshCmds := make([]string, len(subcommands))
+		for i, c := range subcommands {
+			zshCmds[i] = fmt.Sprintf("'%s:%s'", c.name, c.desc)
+		}
 		return fmt.Sprintf(`#compdef babel
 _babel() {
   local -a cmds flags
-  cmds=('wrap:Launch interactive CLI behind Babel transparent proxy' 'mcp:Run stdio JSON-RPC 2.0 MCP server' 'service:Generate or install user-level background proxy service' 'doctor:Run read-only diagnostics on config, credentials, caches, and proxy' 'analyze:Inspect token composition, lossless headroom, strategy, and domain suggestions with zero LLM cost')
+  cmds=(%s)
   flags=(%s)
   if (( CURRENT == 2 )); then
     _describe 'subcommand' cmds
@@ -480,22 +500,41 @@ _babel() {
   _files
 }
 compdef _babel babel
-`, flagList), nil
+`, strings.Join(zshCmds, " "), flagList), nil
+	case "fish":
+		var b strings.Builder
+		b.WriteString("# fish completion for babel\n")
+		for _, c := range subcommands {
+			fmt.Fprintf(&b, "complete -c babel -n '__fish_use_subcommand' -a %s -d '%s'\n", c.name, c.desc)
+		}
+		for _, f := range flags {
+			name := strings.TrimPrefix(f, "-")
+			if len(name) == 1 {
+				fmt.Fprintf(&b, "complete -c babel -s %s\n", name)
+			} else {
+				fmt.Fprintf(&b, "complete -c babel -o %s\n", name)
+			}
+		}
+		return b.String(), nil
 	case "powershell", "pwsh":
-		quoted := make([]string, len(flags))
+		quotedCmds := make([]string, len(cmdNames))
+		for i, c := range cmdNames {
+			quotedCmds[i] = "'" + c + "'"
+		}
+		quotedFlags := make([]string, len(flags))
 		for i, f := range flags {
-			quoted[i] = "'" + f + "'"
+			quotedFlags[i] = "'" + f + "'"
 		}
 		return fmt.Sprintf(`# PowerShell completion for babel
 Register-ArgumentCompleter -Native -CommandName @('babel', 'babel.exe') -ScriptBlock {
   param($wordToComplete, $commandAst, $cursorPosition)
-  $candidates = @('wrap', 'mcp', 'service', 'doctor', 'analyze', %s)
+  $candidates = @(%s, %s)
   $candidates | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
     [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
   }
 }
-`, strings.Join(quoted, ", ")), nil
+`, strings.Join(quotedCmds, ", "), strings.Join(quotedFlags, ", ")), nil
 	default:
-		return "", fmt.Errorf("不支持的 shell 类型 %q；请使用 bash、zsh 或 powershell", shell)
+		return "", fmt.Errorf("不支持的 shell 类型 %q；请使用 bash、zsh、fish 或 powershell", shell)
 	}
 }

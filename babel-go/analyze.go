@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"os"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -524,7 +523,7 @@ func runCLIAnalyze(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stde
 		domainCounts := map[string]int{}
 		failed := 0
 		for _, m := range matches {
-			rawBytes, readErr := os.ReadFile(m.fullPath)
+			rawBytes, readErr := readBoundedRegularFile(m.fullPath, maxCLIGlobFileBytes)
 			if readErr != nil {
 				failed++
 				items = append(items, globAnalysisItem{File: m.relPath, Error: readErr.Error()})
@@ -582,7 +581,7 @@ func runCLIAnalyze(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stde
 	var input string
 	switch {
 	case strings.TrimSpace(*file) != "":
-		rawBytes, readErr := os.ReadFile(*file)
+		rawBytes, readErr := readBoundedRegularFile(*file, maxCLIGlobFileBytes)
 		if readErr != nil {
 			return writeCLIError(stderr, stdout, *jsonOut, fmt.Sprintf("无法读取文件 %s: %v", *file, readErr))
 		}

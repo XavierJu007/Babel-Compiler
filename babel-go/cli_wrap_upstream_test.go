@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
 
 func TestDeriveWrapUpstreams(t *testing.T) {
 	noEnv := func(string) string { return "" }
@@ -64,4 +69,85 @@ func TestDeriveWrapUpstreams(t *testing.T) {
 			t.Fatalf("expected gemini still derived, got %+v", got)
 		}
 	})
+}
+
+func TestWrapLoopbackEnvURLAndStaleFallback(t *testing.T) {
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	// Allocate two closed ephemeral ports to guarantee no listener is running.
+	allocUnusedAddr := func() string {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := ln.Addr().String()
+		_ = ln.Close()
+		return addr
+	}
+
+	deadDefaultAddr := allocUnusedAddr()
+	oldDefault := defaultWrapReuseAddr
+	defaultWrapReuseAddr = deadDefaultAddr
+	t.Cleanup(func() { defaultWrapReuseAddr = oldDefault })
+
+	deadTargetAddr := allocUnusedAddr()
+
+	// Dead default Babel loopback URL -> treated as stale Babel and dropped.
+	env := map[string]string{
+		"OPENAI_BASE_URL":        "http://" + deadDefaultAddr + "/v1",
+		"ANTHROPIC_BASE_URL":     "http://" + deadDefaultAddr,
+		"GOOGLE_GEMINI_BASE_URL": "http://" + deadTargetAddr,
+	}
+	got := deriveWrapUpstreams(Profile{}, map[string]bool{}, func(k string) string { return env[k] }, func(raw string) bool {
+		return isBabelWrapLoopbackEnvURL(raw, deadTargetAddr)
+	})
+	if _, ok := got["openai"]; ok {
+		t.Fatalf("expected dead default Babel OPENAI_BASE_URL to be ignored, got %q", got["openai"])
+	}
+	if got["anthropic"] != "https://api.anthropic.com" {
+		t.Fatalf("expected official anthropic default when stale Babel env set, got %q", got["anthropic"])
+	}
+	if got["gemini"] != "https://generativelanguage.googleapis.com" {
+		t.Fatalf("expected official gemini default when stale target -serve env set, got %q", got["gemini"])
+	}
+
+	// Valid local relays on other ports (e.g. Ollama :11434 or httptest.Server) are preserved.
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer relaySrv.Close()
+
+	relayEnv := map[string]string{
+		"OPENAI_BASE_URL":    "http://127.0.0.1:11434/v1",
+		"ANTHROPIC_BASE_URL": relaySrv.URL,
+	}
+	gotRelay := deriveWrapUpstreams(Profile{}, map[string]bool{}, func(k string) string { return relayEnv[k] }, func(raw string) bool {
+		return isBabelWrapLoopbackEnvURL(raw, deadTargetAddr)
+	})
+	if gotRelay["openai"] != "http://127.0.0.1:11434/v1" {
+		t.Fatalf("expected Ollama local URL preserved, got %q", gotRelay["openai"])
+	}
+	if gotRelay["anthropic"] != relaySrv.URL {
+		t.Fatalf("expected live httptest.Server local relay preserved, got %q", gotRelay["anthropic"])
+	}
+
+	// A live non-Babel upstream that happens to listen on defaultWrapReuseAddr is preserved.
+	defaultWrapReuseAddr = relaySrv.Listener.Addr().String()
+	if isBabelWrapLoopbackEnvURL(relaySrv.URL, "") {
+		t.Fatalf("expected live non-Babel server on default port not to be treated as dead Babel proxy")
+	}
+
+	// A live Babel proxy on an ephemeral port is detected via instance proof and ignored.
+	liveBabelAddr, shutdown, _, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr: "127.0.0.1:0",
+		Quiet:         true,
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer: %v", err)
+	}
+	defer shutdown()
+	if !isBabelWrapLoopbackEnvURL("http://"+liveBabelAddr, "") {
+		t.Fatalf("expected running Babel proxy %s to be detected", liveBabelAddr)
+	}
 }

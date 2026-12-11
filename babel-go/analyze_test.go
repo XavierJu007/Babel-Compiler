@@ -159,3 +159,42 @@ func TestCLIAnalyzeAndHTTPAnalyzeWithoutAPIKey(t *testing.T) {
 		t.Fatalf("expected lossless local preview in /api/analyze, got %+v", httpOut)
 	}
 }
+
+func TestCLIAnalyzeBoundedRegularFileRejectsSymlinksAndOversizedFiles(t *testing.T) {
+	isolateDomainIntegration(t)
+
+	dir := t.TempDir()
+	realFile := filepath.Join(dir, "real.txt")
+	if err := os.WriteFile(realFile, []byte("hello world"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	linkFile := filepath.Join(dir, "link.txt")
+	if err := os.Symlink(realFile, linkFile); err != nil {
+		t.Skipf("symlink unsupported in test environment: %v", err)
+	}
+	bigDir := t.TempDir()
+	bigFile := filepath.Join(bigDir, "oversized.txt")
+	if err := os.WriteFile(bigFile, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(bigFile, maxCLIGlobFileBytes+1); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"analyze -f symlink", []string{"analyze", "-f", linkFile}},
+		{"analyze -f oversized", []string{"analyze", "-f", bigFile}},
+		{"analyze -glob oversized", []string{"analyze", "-glob", filepath.Join(bigDir, "*.txt"), "-json"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := runCLI(tc.args, strings.NewReader(""), true, &stdout, &stderr)
+			if code == 0 {
+				t.Fatalf("expected non-zero exit for %s, got 0 (stdout=%s stderr=%s)", tc.name, stdout.String(), stderr.String())
+			}
+		})
+	}
+}
