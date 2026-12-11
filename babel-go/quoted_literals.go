@@ -22,6 +22,9 @@ type quotedText struct {
 }
 
 func quotedTexts(s string) []quotedText {
+	if !strings.ContainsAny(s, "\"'“‘「『") {
+		return nil
+	}
 	var result []quotedText
 	for offset := 0; offset < len(s); {
 		loc := quotedLiteralRegex.FindStringIndex(s[offset:])
@@ -93,6 +96,9 @@ func lastNonSpaceByteBefore(s string, pos int) byte {
 // ordinary descriptions still undergo the same semantic comparison as prose.
 func protectedQuotedLiterals(s string) []string {
 	quotes := quotedTexts(s)
+	if len(quotes) == 0 {
+		return nil
+	}
 	containers := jsonContainerSpans(s)
 	containerIndex := 0
 	var result []string

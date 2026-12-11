@@ -22,6 +22,9 @@ type codeLiteral struct {
 }
 
 func codeLiterals(s string) []codeLiteral {
+	if !strings.Contains(s, "`") && !strings.Contains(s, "~~~") {
+		return nil
+	}
 	marks := codeDelimiterRegex.FindAllStringIndex(s, -1)
 	var result []codeLiteral
 	for i := 0; i < len(marks); i++ {
@@ -130,20 +133,24 @@ func technicalTokens(s string) map[string]bool {
 			tokens[token] = true
 		}
 	}
-	for _, loc := range technicalHeaderRegex.FindAllStringIndex(s, -1) {
-		start, end := loc[0], loc[1]
-		if (start > 0 && (isASCIIIdentifier(s[start-1]) || s[start-1] == '-')) ||
-			(end < len(s) && (isASCIIIdentifier(s[end]) || s[end] == '-')) {
-			continue
+	if strings.Contains(s, "X-") {
+		for _, loc := range technicalHeaderRegex.FindAllStringIndex(s, -1) {
+			start, end := loc[0], loc[1]
+			if (start > 0 && (isASCIIIdentifier(s[start-1]) || s[start-1] == '-')) ||
+				(end < len(s) && (isASCIIIdentifier(s[end]) || s[end] == '-')) {
+				continue
+			}
+			tokens[s[start:end]] = true
 		}
-		tokens[s[start:end]] = true
 	}
-	for _, loc := range technicalCLIFlagRegex.FindAllStringSubmatchIndex(s, -1) {
-		start, end := loc[2], loc[3]
-		if end < len(s) && (isASCIIIdentifier(s[end]) || s[end] == '-') {
-			continue
+	if strings.Contains(s, "--") {
+		for _, loc := range technicalCLIFlagRegex.FindAllStringSubmatchIndex(s, -1) {
+			start, end := loc[2], loc[3]
+			if end < len(s) && (isASCIIIdentifier(s[end]) || s[end] == '-') {
+				continue
+			}
+			tokens[s[start:end]] = true
 		}
-		tokens[s[start:end]] = true
 	}
 	return tokens
 }
@@ -263,7 +270,8 @@ func checkLiteralInvariants(orig, comp string) []string {
 
 func checkDeterministicInvariants(orig, comp string, requiredKeywords []string) []string {
 	failures := checkLiteralInvariants(orig, comp)
-	candidateNumbers := numberOccurrences(comp)
+	var origMask, compMask []bool
+	candidateNumbers := numberOccurrencesWithMask(comp, &compMask)
 	candByValue := make(map[string][]numberOccurrence, len(candidateNumbers))
 	candBySubject := make(map[string][]numberOccurrence, len(candidateNumbers))
 	for _, cand := range candidateNumbers {
@@ -273,7 +281,7 @@ func checkDeterministicInvariants(orig, comp string, requiredKeywords []string) 
 		}
 	}
 	seenNumbers := make(map[numberOccurrence]bool)
-	for _, number := range numberOccurrences(orig) {
+	for _, number := range numberOccurrencesWithMask(orig, &origMask) {
 		if seenNumbers[number] {
 			continue
 		}
@@ -358,10 +366,49 @@ func checkDeterministicInvariants(orig, comp string, requiredKeywords []string) 
 			failures = append(failures, fmt.Sprintf("新增可疑私有代号: %s", sym))
 		}
 	}
-	if header := hasNewlyAddedLegendHeader(orig, comp); header != "" {
+	if header := hasNewlyAddedLegendHeaderWithMasks(orig, comp, &origMask, &compMask); header != "" {
 		failures = append(failures, fmt.Sprintf("违背无图例自解释原则，新增图例/码表段落: %s", header))
 	}
 	return failures
+}
+
+func hasASCIIFoldAt(s string, pos int, lowerNeedle string) bool {
+	if pos+len(lowerNeedle) > len(s) {
+		return false
+	}
+	for i := 0; i < len(lowerNeedle); i++ {
+		c := s[pos+i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerNeedle[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func containsAnyLegendKeyword(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] | 0x20 {
+		case 'l':
+			if hasASCIIFoldAt(s, i, "legend") {
+				return true
+			}
+		case 'g':
+			if hasASCIIFoldAt(s, i, "glossary") {
+				return true
+			}
+		case 'c':
+			if hasASCIIFoldAt(s, i, "codebook") {
+				return true
+			}
+		}
+	}
+	return strings.Contains(s, "图例") ||
+		strings.Contains(s, "码表") ||
+		strings.Contains(s, "符号说明") ||
+		strings.Contains(s, "缩写对照")
 }
 
 var legendHeaderLabels = []string{
@@ -403,10 +450,19 @@ func extractLegendHeaderLabel(line string) string {
 }
 
 func unmaskedLegendHeaders(text string) map[string]bool {
+	if !containsAnyLegendKeyword(text) {
+		return nil
+	}
 	headers := make(map[string]bool)
 	mask := outlineLiteralMask(text)
 	offset := 0
-	for _, raw := range strings.Split(text, "\n") {
+	for offset <= len(text) {
+		nl := strings.IndexByte(text[offset:], '\n')
+		end := len(text)
+		if nl >= 0 {
+			end = offset + nl
+		}
+		raw := text[offset:end]
 		line := strings.TrimLeftFunc(raw, unicode.IsSpace)
 		start := offset + len(raw) - len(line)
 		if line != "" && (start >= len(mask) || !mask[start]) {
@@ -414,7 +470,10 @@ func unmaskedLegendHeaders(text string) map[string]bool {
 				headers[label] = true
 			}
 		}
-		offset += len(raw) + 1
+		if nl < 0 {
+			break
+		}
+		offset = end + 1
 	}
 	return headers
 }
@@ -452,10 +511,19 @@ func extractStandaloneLegendHeading(line string) string {
 }
 
 func unmaskedStandaloneLegendHeadings(text string) map[string]bool {
+	if !containsAnyLegendKeyword(text) {
+		return nil
+	}
 	headings := make(map[string]bool)
 	mask := outlineLiteralMask(text)
 	offset := 0
-	for _, raw := range strings.Split(text, "\n") {
+	for offset <= len(text) {
+		nl := strings.IndexByte(text[offset:], '\n')
+		end := len(text)
+		if nl >= 0 {
+			end = offset + nl
+		}
+		raw := text[offset:end]
 		line := strings.TrimLeftFunc(raw, unicode.IsSpace)
 		start := offset + len(raw) - len(line)
 		if line != "" && (start >= len(mask) || !mask[start]) {
@@ -463,15 +531,73 @@ func unmaskedStandaloneLegendHeadings(text string) map[string]bool {
 				headings[heading] = true
 			}
 		}
-		offset += len(raw) + 1
+		if nl < 0 {
+			break
+		}
+		offset = end + 1
 	}
 	return headings
 }
 
+func collectUnmaskedLegendSets(text string, maskPtr *[]bool) (headers map[string]bool, standalone map[string]bool) {
+	if !containsAnyLegendKeyword(text) {
+		return nil, nil
+	}
+	var mask []bool
+	if maskPtr != nil {
+		if *maskPtr == nil {
+			*maskPtr = outlineLiteralMask(text)
+		}
+		mask = *maskPtr
+	} else {
+		mask = outlineLiteralMask(text)
+	}
+	headers = make(map[string]bool)
+	standalone = make(map[string]bool)
+	offset := 0
+	for offset <= len(text) {
+		nl := strings.IndexByte(text[offset:], '\n')
+		end := len(text)
+		if nl >= 0 {
+			end = offset + nl
+		}
+		raw := text[offset:end]
+		line := strings.TrimLeftFunc(raw, unicode.IsSpace)
+		start := offset + len(raw) - len(line)
+		if line != "" && (start >= len(mask) || !mask[start]) {
+			if label := extractLegendHeaderLabel(line); label != "" {
+				headers[label] = true
+			}
+			if heading := extractStandaloneLegendHeading(line); heading != "" {
+				standalone[heading] = true
+			}
+		}
+		if nl < 0 {
+			break
+		}
+		offset = end + 1
+	}
+	return headers, standalone
+}
+
 func hasNewlyAddedLegendHeader(orig, comp string) string {
-	origHeaders := unmaskedLegendHeaders(orig)
-	origStandalone := unmaskedStandaloneLegendHeadings(orig)
-	mask := outlineLiteralMask(comp)
+	return hasNewlyAddedLegendHeaderWithMasks(orig, comp, nil, nil)
+}
+
+func hasNewlyAddedLegendHeaderWithMasks(orig, comp string, origMaskPtr, compMaskPtr *[]bool) string {
+	if !containsAnyLegendKeyword(comp) {
+		return ""
+	}
+	origHeaders, origStandalone := collectUnmaskedLegendSets(orig, origMaskPtr)
+	var mask []bool
+	if compMaskPtr != nil {
+		if *compMaskPtr == nil {
+			*compMaskPtr = outlineLiteralMask(comp)
+		}
+		mask = *compMaskPtr
+	} else {
+		mask = outlineLiteralMask(comp)
+	}
 	compLines := strings.Split(comp, "\n")
 	offsets := make([]int, len(compLines))
 	offset := 0

@@ -18,7 +18,20 @@ type constraintClause struct {
 }
 
 func constraintKind(marker string) string {
-	m := strings.ToLower(strings.Join(strings.Fields(marker), " "))
+	m := marker
+	if len(marker) > 0 && marker[0] < utf8.RuneSelf {
+		needsNorm := false
+		for i := 0; i < len(marker); i++ {
+			b := marker[i]
+			if (b >= 'A' && b <= 'Z') || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' {
+				needsNorm = true
+				break
+			}
+		}
+		if needsNorm {
+			m = strings.ToLower(strings.Join(strings.Fields(marker), " "))
+		}
+	}
 	switch m {
 	case "cannot", "may not", "not", "no", "不", "未", "未经":
 		// Bare negation can be a statement, an imperative or part of a modal
@@ -44,11 +57,34 @@ func constraintKind(marker string) string {
 }
 
 func normalizeClause(s string) string {
+	if s == "" {
+		return ""
+	}
 	var out strings.Builder
-	for _, r := range strings.ToLower(s) {
-		if !unicode.IsSpace(r) && !strings.ContainsRune("`\"'：:()（）[]【】", r) {
-			out.WriteRune(r)
+	out.Grow(len(s))
+	for _, r := range s {
+		if r < utf8.RuneSelf {
+			if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\v' || r == '\f' {
+				continue
+			}
+			switch r {
+			case '`', '"', '\'', ':', '(', ')', '[', ']':
+				continue
+			}
+			if r >= 'A' && r <= 'Z' {
+				r += 'a' - 'A'
+			}
+			out.WriteByte(byte(r))
+			continue
 		}
+		if unicode.IsSpace(r) {
+			continue
+		}
+		switch r {
+		case '：', '（', '）', '【', '】':
+			continue
+		}
+		out.WriteRune(unicode.ToLower(r))
 	}
 	return strings.Trim(out.String(), "，,。.;；、&∧ ")
 }
@@ -94,7 +130,27 @@ func localModalScope(s string, position int) (string, bool) {
 
 var coordinatedModalSplitRE = regexp.MustCompile(`(?i)[、|/]|以及|[和及]|\s+(?:and|or)\s+`)
 
+func mightHaveCoordinatedModal(rawBody string) bool {
+	if strings.ContainsAny(rawBody, "、|/和及") {
+		return true
+	}
+	hasSpace := false
+	for i := 0; i < len(rawBody); i++ {
+		if isRE2Space(rawBody[i]) {
+			hasSpace = true
+			break
+		}
+	}
+	if !hasSpace {
+		return false
+	}
+	return containsASCIIFold(rawBody, "and") || containsASCIIFold(rawBody, "or")
+}
+
 func coordinatedModalItems(rawBody string) []string {
+	if !mightHaveCoordinatedModal(rawBody) {
+		return nil
+	}
 	parts := coordinatedModalSplitRE.Split(rawBody, -1)
 	if len(parts) < 2 {
 		return nil
@@ -161,33 +217,72 @@ func boundedLocalModalScope(s string, pos int) (string, bool) {
 	return localModalScope(s[start:], pos-start)
 }
 
+func extractModalClauseBody(rawBody string) string {
+	if stop := strings.IndexAny(rawBody, "，,。;；\n\r！？"); stop >= 0 {
+		rawBody = rawBody[:stop]
+	}
+	rawBody = strings.TrimSpace(rawBody)
+	if rawBody == "" {
+		return ""
+	}
+	for _, suffix := range []string{"并且", "而且", "并", "且", "and", "or", "&", "∧"} {
+		if strings.HasSuffix(rawBody, suffix) {
+			rawBody = strings.TrimSpace(strings.TrimSuffix(rawBody, suffix))
+		}
+	}
+	return rawBody
+}
+
 func appendShortModalClauses(s string, clauses []constraintClause) []constraintClause {
+	nextJin := strings.Index(s, "禁")
+	nextMian := strings.Index(s, "免")
+	if nextJin < 0 && nextMian < 0 {
+		return clauses
+	}
 	type shortMatch struct {
 		pos    int
 		width  int
 		kind   string
 		marker string
 	}
+	const markerLen = 3 // len("禁") == len("免") == 3
 	var matches []shortMatch
-	for i := 0; i < len(s) && len(matches) < maxShortModalClauses; {
-		r, w := utf8.DecodeRuneInString(s[i:])
-		if (r == '禁' || r == '免') && isShortModalBoundaryBefore(s, i) {
-			restFromMarker := s[i:]
-			skip := false
-			kind := "prohibition"
-			marker := "禁"
-			if r == '禁' {
-				skip = hasAnyPrefixString(restFromMarker, shortProhibitCompounds)
+	for len(matches) < maxShortModalClauses && (nextJin >= 0 || nextMian >= 0) {
+		var pos int
+		var isJin bool
+		if nextJin >= 0 && (nextMian < 0 || nextJin < nextMian) {
+			pos = nextJin
+			isJin = true
+		} else {
+			pos = nextMian
+			isJin = false
+		}
+		if isShortModalBoundaryBefore(s, pos) {
+			restFromMarker := s[pos:]
+			if isJin {
+				if !hasAnyPrefixString(restFromMarker, shortProhibitCompounds) {
+					matches = append(matches, shortMatch{pos: pos, width: markerLen, kind: "prohibition", marker: "禁"})
+				}
 			} else {
-				kind = "exemption"
-				marker = "免"
-				skip = hasAnyPrefixString(restFromMarker, shortExemptCompounds)
-			}
-			if !skip {
-				matches = append(matches, shortMatch{pos: i, width: w, kind: kind, marker: marker})
+				if !hasAnyPrefixString(restFromMarker, shortExemptCompounds) {
+					matches = append(matches, shortMatch{pos: pos, width: markerLen, kind: "exemption", marker: "免"})
+				}
 			}
 		}
-		i += w
+		nextPos := pos + markerLen
+		if isJin {
+			if idx := strings.Index(s[nextPos:], "禁"); idx >= 0 {
+				nextJin = nextPos + idx
+			} else {
+				nextJin = -1
+			}
+		} else {
+			if idx := strings.Index(s[nextPos:], "免"); idx >= 0 {
+				nextMian = nextPos + idx
+			} else {
+				nextMian = -1
+			}
+		}
 	}
 	for idx, m := range matches {
 		bodyStart := m.pos + m.width
@@ -201,14 +296,7 @@ func appendShortModalClauses(s string, clauses []constraintClause) []constraintC
 				bodyEnd--
 			}
 		}
-		rawBody := s[bodyStart:bodyEnd]
-		if stop := strings.IndexAny(rawBody, "，,。;；\n\r！？"); stop >= 0 {
-			rawBody = rawBody[:stop]
-		}
-		rawBody = strings.TrimSpace(rawBody)
-		for _, suffix := range []string{"并且", "而且", "并", "且", "and", "or", "&", "∧"} {
-			rawBody = strings.TrimSpace(strings.TrimSuffix(rawBody, suffix))
-		}
+		rawBody := extractModalClauseBody(s[bodyStart:bodyEnd])
 		if !startsWithCJKAction(rawBody) {
 			continue
 		}
@@ -224,8 +312,64 @@ func appendShortModalClauses(s string, clauses []constraintClause) []constraintC
 	return clauses
 }
 
+func mightHaveConstraintMarker(s string) bool {
+	if s == "" {
+		return false
+	}
+	hasNonASCII := false
+	prevWord := false
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b >= utf8.RuneSelf {
+			hasNonASCII = true
+			prevWord = false
+			continue
+		}
+		curWord := isASCIIIdentifier(b)
+		if !prevWord && curWord && i+1 < len(s) {
+			c2 := s[i+1] | 0x20
+			switch b | 0x20 {
+			case 'm':
+				if c2 == 'a' || c2 == 'u' {
+					return true
+				}
+			case 's':
+				if c2 == 'h' {
+					return true
+				}
+			case 'c':
+				if c2 == 'a' {
+					return true
+				}
+			case 'n':
+				if c2 == 'e' || c2 == 'o' {
+					return true
+				}
+			}
+		}
+		prevWord = curWord
+	}
+	if !hasNonASCII {
+		return false
+	}
+	return strings.Contains(s, "不") ||
+		strings.Contains(s, "未") ||
+		strings.Contains(s, "须") ||
+		strings.Contains(s, "可") ||
+		strings.Contains(s, "禁止") ||
+		strings.Contains(s, "严禁") ||
+		strings.Contains(s, "务必") ||
+		strings.Contains(s, "应当") ||
+		strings.Contains(s, "建议") ||
+		strings.Contains(s, "允许") ||
+		strings.Contains(s, "无需")
+}
+
 func constraintClauses(s string) []constraintClause {
-	matches := constraintMarkerRegex.FindAllStringIndex(s, maxConstraintClauses)
+	var matches [][]int
+	if mightHaveConstraintMarker(s) {
+		matches = constraintMarkerRegex.FindAllStringIndex(s, maxConstraintClauses)
+	}
 	clauses := make([]constraintClause, 0, len(matches))
 	for i, loc := range matches {
 		if len(clauses) >= maxConstraintClauses {
@@ -241,14 +385,7 @@ func constraintClauses(s string) []constraintClause {
 				end--
 			}
 		}
-		rawBody := s[loc[1]:end]
-		if stop := strings.IndexAny(rawBody, "，,。;；\n\r！？"); stop >= 0 {
-			rawBody = rawBody[:stop]
-		}
-		rawBody = strings.TrimSpace(rawBody)
-		for _, suffix := range []string{"并且", "而且", "并", "且", "and", "or", "&", "∧"} {
-			rawBody = strings.TrimSpace(strings.TrimSuffix(rawBody, suffix))
-		}
+		rawBody := extractModalClauseBody(s[loc[1]:end])
 		marker := s[loc[0]:loc[1]]
 		kind := constraintKind(marker)
 		body := normalizeClause(rawBody)

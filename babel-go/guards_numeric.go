@@ -2,6 +2,7 @@ package main
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -24,22 +25,161 @@ type numberOccurrence struct {
 
 var numberSubjectTokenRE = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_.\-]{1,31}|[\p{Han}]{2,8})\s*$`)
 
+func isASCIIOperatorSymbol(b byte) bool {
+	switch b {
+	case '<', '>', '=', '!', '+', '-':
+		return true
+	}
+	return false
+}
+
+func isRE2Space(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f'
+}
+
+func isNumberSubjectASCIIByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-'
+}
+
+func isNumberSubjectStartByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+func toLowerASCIIFast(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			buf := make([]byte, len(s))
+			copy(buf, s[:i])
+			for j := i; j < len(s); j++ {
+				c := s[j]
+				if c >= 'A' && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				buf[j] = c
+			}
+			return string(buf)
+		}
+	}
+	return s
+}
+
+func matchNumberOperator(before string) (op string, opStart int, trimEnd int, ok bool) {
+	trimEnd = len(before)
+	for trimEnd > 0 && isRE2Space(before[trimEnd-1]) {
+		trimEnd--
+	}
+	if trimEnd == 0 {
+		return "", -1, 0, false
+	}
+	last := before[trimEnd-1]
+	if last < 0x80 {
+		if isASCIIOperatorSymbol(last) {
+			start := trimEnd - 1
+			for start > 0 && isASCIIOperatorSymbol(before[start-1]) {
+				start--
+			}
+			if start == 0 || before[start-1] < 0x80 {
+				return before[start:trimEnd], start, trimEnd, true
+			}
+		} else {
+			if trimEnd < 2 {
+				return "", -1, trimEnd, false
+			}
+			c1 := before[trimEnd-2] | 0x20
+			c2 := last | 0x20
+			if !((c1 == 's' && c2 == 't') || (c1 == 'a' && c2 == 'n') || (c1 == 't' && c2 == 'o')) {
+				return "", -1, trimEnd, false
+			}
+		}
+	}
+	if idx := numberOperatorRegex.FindStringSubmatchIndex(before[:trimEnd]); len(idx) >= 4 {
+		return before[idx[2]:idx[3]], idx[2], trimEnd, true
+	}
+	return "", -1, trimEnd, false
+}
+
+func matchTrailingNumberOperator(after string) string {
+	i := 0
+	for i < len(after) && isRE2Space(after[i]) {
+		i++
+	}
+	if i == len(after) {
+		return ""
+	}
+	if after[i] < 0x80 {
+		if !isASCIIOperatorSymbol(after[i]) {
+			return ""
+		}
+		j := i + 1
+		for j < len(after) && isASCIIOperatorSymbol(after[j]) {
+			j++
+		}
+		if j == len(after) || after[j] < 0x80 {
+			return after[i:j]
+		}
+	}
+	if m := numberTrailingOperatorRegex.FindStringSubmatch(after); len(m) > 1 {
+		return m[1]
+	}
+	return ""
+}
+
+func adjacentNumberSubjectWithLoc(prefix, op string, opStart int) string {
+	if op == "" || opStart < 0 {
+		return ""
+	}
+	beforeOp := strings.TrimSpace(prefix[:opStart])
+	if beforeOp == "" {
+		return ""
+	}
+	last := beforeOp[len(beforeOp)-1]
+	if last < 0x80 {
+		if !isNumberSubjectASCIIByte(last) {
+			return ""
+		}
+		start := len(beforeOp) - 1
+		for start > 0 && isNumberSubjectASCIIByte(beforeOp[start-1]) {
+			start--
+		}
+		run := beforeOp[start:]
+		if len(run) < 2 {
+			return ""
+		}
+		if len(run) > 32 {
+			run = run[len(run)-32:]
+		}
+		for i := 0; i <= len(run)-2; i++ {
+			if isNumberSubjectStartByte(run[i]) {
+				return toLowerASCIIFast(run[i:])
+			}
+		}
+		return ""
+	}
+	pos := len(beforeOp)
+	hanCount := 0
+	for pos > 0 && hanCount < 8 {
+		r, w := utf8.DecodeLastRuneInString(beforeOp[:pos])
+		if !unicode.Is(unicode.Han, r) {
+			break
+		}
+		pos -= w
+		hanCount++
+	}
+	if hanCount >= 2 {
+		return beforeOp[pos:]
+	}
+	return ""
+}
+
 func adjacentNumberSubject(prefix, op string) string {
 	if op == "" {
 		return ""
 	}
-	loc := numberOperatorRegex.FindStringIndex(prefix)
-	if loc == nil {
+	_, opStart, _, ok := matchNumberOperator(prefix)
+	if !ok {
 		return ""
 	}
-	beforeOp := strings.TrimSpace(prefix[:loc[0]])
-	if beforeOp == "" {
-		return ""
-	}
-	if m := numberSubjectTokenRE.FindStringSubmatch(beforeOp); len(m) > 1 {
-		return strings.ToLower(strings.TrimSpace(m[1]))
-	}
-	return ""
+	return adjacentNumberSubjectWithLoc(prefix, op, opStart)
 }
 
 func isASCIIIdentifier(b byte) bool {
@@ -86,6 +226,9 @@ func reverseNumberOperator(op string) string {
 // invert operators or try to prove Boolean equivalence. Balanced, completed
 // negations before an unrelated comparison do not hide that comparison.
 func numberNegationUncertain(prefix string) bool {
+	if !strings.Contains(prefix, "¬") {
+		return false
+	}
 	localStart := len(prefix) - len(localClausePrefix(prefix))
 	for offset := 0; offset < len(prefix); {
 		relative := strings.IndexRune(prefix[offset:], '¬')
@@ -133,37 +276,60 @@ func numberNegationUncertain(prefix string) bool {
 	return false
 }
 
-func adjacentNumberOperator(before, after string) string {
+func adjacentNumberOperatorWithLoc(before, after string) (op string, opStart int, trimEnd int) {
 	left, right := "", ""
 	scopePrefix := before
-	if m := numberOperatorRegex.FindStringSubmatch(before); len(m) > 1 {
-		left = normalizeNumberOperator(m[1])
-		scopePrefix = strings.TrimSuffix(strings.TrimSpace(before), m[1])
+	var rawOp string
+	var hasOp bool
+	rawOp, opStart, trimEnd, hasOp = matchNumberOperator(before)
+	if hasOp {
+		left = normalizeNumberOperator(rawOp)
+		scopePrefix = strings.TrimSuffix(strings.TrimSpace(before), rawOp)
 	}
-	if m := numberTrailingOperatorRegex.FindStringSubmatch(after); len(m) > 1 {
+	if trailing := matchTrailingNumberOperator(after); trailing != "" {
 		// Store the relation with the number on the right: 5 <= x becomes x >= 5.
-		right = reverseNumberOperator(normalizeNumberOperator(m[1]))
+		right = reverseNumberOperator(normalizeNumberOperator(trailing))
+	}
+	if left == "" && right == "" {
+		return "", opStart, trimEnd
 	}
 	// Negation can change a comparison's meaning or scope. This lexer does not
 	// prove what "not less than" / "cannot exceed" means; leave such clauses to
 	// model comparison instead of treating an inner operator as the whole claim.
 	if numberNegationUncertain(scopePrefix) {
-		return "" // Do not compare an inner operator as if its negation were absent.
+		return "", opStart, trimEnd // Do not compare an inner operator as if its negation were absent.
 	}
 	scopePrefix = localClausePrefix(scopePrefix)
-	for _, marker := range constraintMarkerRegex.FindAllString(scopePrefix, -1) {
-		switch constraintKind(marker) {
-		case "prohibition", "factual_negation", "negative_recommendation", "exemption", "ambiguous":
-			return ""
+	if scopePrefix != "" {
+		for offset := 0; offset < len(scopePrefix); {
+			loc := constraintMarkerRegex.FindStringIndex(scopePrefix[offset:])
+			if loc == nil {
+				break
+			}
+			marker := scopePrefix[offset+loc[0] : offset+loc[1]]
+			switch constraintKind(marker) {
+			case "prohibition", "factual_negation", "negative_recommendation", "exemption", "ambiguous":
+				return "", opStart, trimEnd
+			}
+			if loc[1] == 0 {
+				offset++
+			} else {
+				offset += loc[1]
+			}
 		}
 	}
 	if left != "" && right != "" && left != right {
-		return "" // Two different relations cannot be represented by one operator.
+		return "", opStart, trimEnd // Two different relations cannot be represented by one operator.
 	}
 	if left != "" {
-		return left
+		return left, opStart, trimEnd
 	}
-	return right
+	return right, opStart, trimEnd
+}
+
+func adjacentNumberOperator(before, after string) string {
+	op, _, _ := adjacentNumberOperatorWithLoc(before, after)
+	return op
 }
 
 func normalizeNumberUnit(unit string) string {
@@ -207,11 +373,123 @@ func normalizeNumberUnit(unit string) string {
 
 const maxNumericWindowBytes = 256
 
+func hasASCIIDigit(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPotentialNumberedOutline(text string) bool {
+	count := 0
+	for offset := 0; offset < len(text); {
+		nl := strings.IndexByte(text[offset:], '\n')
+		end := len(text)
+		if nl >= 0 {
+			end = offset + nl
+		}
+		i := offset
+		spaces := 0
+		for i < end && text[i] == ' ' && spaces < 3 {
+			i++
+			spaces++
+		}
+		if i < end && text[i] == '#' {
+			hashes := 0
+			for i < end && text[i] == '#' && hashes < 6 {
+				i++
+				hashes++
+			}
+			for i < end && (text[i] == ' ' || text[i] == '\t') {
+				i++
+			}
+		}
+		if i < end && text[i] >= '0' && text[i] <= '9' {
+			count++
+			if count >= 2 {
+				return true
+			}
+		}
+		if nl < 0 {
+			break
+		}
+		offset = end + 1
+	}
+	return false
+}
+
+func structuralNumberSpansWithMask(text string, mask []bool) [][2]int {
+	if !hasPotentialNumberedOutline(text) {
+		return nil
+	}
+	groups := make(map[string][]numberedOutlineLine)
+	for _, line := range numberedOutlineLinesWithMask(text, mask) {
+		if line.number > 0 {
+			groups[line.family] = append(groups[line.family], line)
+		}
+	}
+	var spans [][2]int
+	for _, lines := range groups {
+		for i := 0; i < len(lines); {
+			if lines[i].number != 1 {
+				i++
+				continue
+			}
+			end := i + 1
+			for end < len(lines) && lines[end].number == end-i+1 {
+				end++
+			}
+			if end-i >= 2 {
+				nonDigitCount := 0
+				for _, line := range lines[i:end] {
+					if !line.digitBody {
+						nonDigitCount++
+					}
+				}
+				if nonDigitCount >= 2 {
+					for _, line := range lines[i:end] {
+						spans = append(spans, [2]int{line.start, line.end})
+					}
+				}
+			}
+			i = end
+		}
+	}
+	if len(spans) == 0 || outlineLabelsProtectedWithMask(text, mask) {
+		return nil
+	}
+	sort.Slice(spans, func(i, j int) bool { return spans[i][0] < spans[j][0] })
+	return spans
+}
+
 func numberOccurrences(s string) []numberOccurrence {
+	return numberOccurrencesWithMask(s, nil)
+}
+
+func numberOccurrencesWithMask(s string, maskPtr *[]bool) []numberOccurrence {
+	if !hasASCIIDigit(s) {
+		return nil
+	}
+	locs := standaloneNumRegex.FindAllStringIndex(s, -1)
+	if len(locs) == 0 {
+		return nil
+	}
+	var labels [][2]int
+	if hasPotentialNumberedOutline(s) {
+		if maskPtr != nil {
+			if *maskPtr == nil {
+				*maskPtr = outlineLiteralMask(s)
+			}
+			labels = structuralNumberSpansWithMask(s, *maskPtr)
+		} else {
+			labels = structuralNumberSpans(s)
+		}
+	}
 	var result []numberOccurrence
-	labels := structuralNumberSpans(s)
 	labelIdx := 0
-	for _, loc := range standaloneNumRegex.FindAllStringIndex(s, -1) {
+	for _, loc := range locs {
 		start, end := loc[0], loc[1]
 		for labelIdx < len(labels) && labels[labelIdx][1] <= start {
 			labelIdx++
@@ -227,9 +505,17 @@ func numberOccurrences(s string) []numberOccurrence {
 			continue
 		}
 		unit, unitEnd := "", end
-		if m := numberUnitRegex.FindStringSubmatch(s[end:]); len(m) > 1 {
-			unit = m[1]
-			unitEnd = end + len(m[0])
+		unitLimit := end + 32
+		if unitLimit >= len(s) {
+			unitLimit = len(s)
+		} else {
+			for unitLimit > end && !utf8.RuneStart(s[unitLimit]) {
+				unitLimit--
+			}
+		}
+		if idx := numberUnitRegex.FindStringSubmatchIndex(s[end:unitLimit]); len(idx) >= 4 {
+			unit = s[end+idx[2] : end+idx[3]]
+			unitEnd = end + idx[1]
 			if unitEnd < len(s) && isASCIIIdentifier(s[unitEnd]) {
 				unit = ""
 				unitEnd = end
@@ -254,11 +540,24 @@ func numberOccurrences(s string) []numberOccurrence {
 		}
 		prefix := s[prefixStart:start]
 		suffix := s[unitEnd:suffixEnd]
-		op := adjacentNumberOperator(prefix, suffix)
-		subject := adjacentNumberSubject(prefix, op)
+		op, opStart, trimEnd := adjacentNumberOperatorWithLoc(prefix, suffix)
+		subject := adjacentNumberSubjectWithLoc(prefix, op, opStart)
 		normUnit := normalizeNumberUnit(unit)
-		if normUnit == "次" {
-			prefixTrimmed := strings.TrimSpace(numberOperatorRegex.ReplaceAllString(strings.TrimSpace(prefix), ""))
+		if normUnit == "次" && (strings.Contains(prefix, "每秒") || strings.Contains(prefix, "/") || containsASCIIFold(prefix, "per")) {
+			var prefixTrimmed string
+			trailingNonASCII := false
+			if trimEnd > 0 && prefix[trimEnd-1] >= utf8.RuneSelf {
+				if r, _ := utf8.DecodeLastRuneInString(prefix[:trimEnd]); unicode.IsSpace(r) {
+					trailingNonASCII = true
+				}
+			}
+			if trailingNonASCII {
+				prefixTrimmed = strings.TrimSpace(numberOperatorRegex.ReplaceAllString(strings.TrimSpace(prefix), ""))
+			} else if opStart >= 0 {
+				prefixTrimmed = strings.TrimSpace(prefix[:opStart])
+			} else {
+				prefixTrimmed = strings.TrimSpace(prefix)
+			}
 			if strings.HasSuffix(prefixTrimmed, "每秒") || perSecondPrefixRE.MatchString(prefixTrimmed) {
 				normUnit = "req/s"
 			}

@@ -4,7 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash"
 	"strings"
+	"sync"
 	"unicode"
 )
 
@@ -121,16 +123,77 @@ func isEnglishOnlySource(text string) bool {
 	return hasASCIIAlpha
 }
 
+var (
+	defaultDialectPrompt = mixedCompilerStyle + "\n\n" + mixedCompilerExamples
+	defaultDialect       = Dialect{
+		Name:       defaultDialectName,
+		Label:      "高密度巴别语 / 关系·条件·约束",
+		Prompt:     defaultDialectPrompt,
+		PromptHash: shortHash(defaultDialectPrompt),
+		Source:     "builtin",
+	}
+	composedCompilerPromptBytes        = []byte(composedCompilerPrompt + "\n")
+	composedEnglishCompilerPromptBytes = []byte(composedEnglishCompilerPrompt + "\n")
+	dialectHashNewlineBracket          = []byte("\n[")
+	dialectHashComma                   = []byte(",")
+	dialectHashCloseBracket            = []byte("]")
+)
+
+type dialectHashState struct {
+	h   hash.Hash
+	buf [256]byte
+	sum [sha256.Size]byte
+	hex [sha256.Size * 2]byte
+}
+
+var dialectHashPool = sync.Pool{
+	New: func() any {
+		return &dialectHashState{h: sha256.New()}
+	},
+}
+
+func writeStringHashed(state *dialectHashState, s string) {
+	for offset := 0; offset < len(s); {
+		n := copy(state.buf[:], s[offset:])
+		_, _ = state.h.Write(state.buf[:n])
+		offset += n
+	}
+}
+
+func computeDialectPromptHash(promptBytes []byte, guidance string, packs []DomainPack) string {
+	state := dialectHashPool.Get().(*dialectHashState)
+	state.h.Reset()
+	_, _ = state.h.Write(promptBytes)
+	if guidance != "" {
+		writeStringHashed(state, guidance)
+	}
+	_, _ = state.h.Write(dialectHashNewlineBracket)
+	for i, pack := range packs {
+		if i > 0 {
+			_, _ = state.h.Write(dialectHashComma)
+		}
+		if len(pack.fingerprintBytes) > 0 {
+			_, _ = state.h.Write(pack.fingerprintBytes)
+		} else if pack.fingerprint != "" {
+			writeStringHashed(state, pack.fingerprint)
+		}
+	}
+	_, _ = state.h.Write(dialectHashCloseBracket)
+	state.h.Sum(state.sum[:0])
+	hex.Encode(state.hex[:], state.sum[:])
+	out := string(state.hex[:12])
+	dialectHashPool.Put(state)
+	return out
+}
+
 func getDialect(name string) Dialect {
 	if _, err := normalizeDialectMode(name); err != nil {
 		return Dialect{}
 	}
-	prompt := mixedCompilerStyle + "\n\n" + mixedCompilerExamples
-	return Dialect{Name: defaultDialectName, Label: "高密度巴别语 / 关系·条件·约束", Prompt: prompt,
-		PromptHash: shortHash(prompt), Source: "builtin"}
+	return defaultDialect
 }
 
-func listSortedDialects() []Dialect { return []Dialect{getDialect(defaultDialectName)} }
+func listSortedDialects() []Dialect { return []Dialect{defaultDialect} }
 
 // composeDialect combines the single fixed style with semantic rules and the
 // relevant entries from user-maintained domain dictionaries.
@@ -144,27 +207,25 @@ func composeDialect(mode string, domainNames []string, text string) (Dialect, er
 	if err != nil {
 		return Dialect{}, err
 	}
-	d := getDialect(defaultDialectName)
+	d := Dialect{
+		Name:   defaultDialectName,
+		Label:  defaultDialect.Label,
+		Source: "builtin",
+	}
 	d.Guidance = selectDomainGuidance(packs, text)
 	// 固定提示词是常量：初始化时拼一次，请求期直接复用；纯英文输入自动切换纯英文提示词。
+	var promptBytes []byte
 	if isEnglishOnlySource(text) {
 		d.Prompt = composedEnglishCompilerPrompt
+		promptBytes = composedEnglishCompilerPromptBytes
 	} else {
 		d.Prompt = composedCompilerPrompt
+		promptBytes = composedCompilerPromptBytes
 	}
 	// Include every explicitly selected pack's version/content, even when its
 	// current entries were not selected by the relevance budget.
-	// 每包的规范 JSON 在加载期已算好，这里只做一次数组拼接，
-	// 与 json.Marshal(packs) 的字节结果一致。
-	var fingerprint strings.Builder
-	fingerprint.WriteByte('[')
-	for i, pack := range packs {
-		if i > 0 {
-			fingerprint.WriteByte(',')
-		}
-		fingerprint.WriteString(pack.fingerprint)
-	}
-	fingerprint.WriteByte(']')
-	d.PromptHash = shortHash(d.Prompt + "\n" + d.Guidance + "\n" + fingerprint.String())
+	// 每包的规范 JSON 在加载期已算好，这里直接流式写入 sha256，
+	// 与 json.Marshal(packs) 的字节结果一致且零中间拼接分配。
+	d.PromptHash = computeDialectPromptHash(promptBytes, d.Guidance, packs)
 	return d, nil
 }

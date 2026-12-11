@@ -1,0 +1,211 @@
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func referenceShortHash(s string) string {
+	h := sha256.Sum256([]byte(strings.TrimSpace(s)))
+	return hex.EncodeToString(h[:])[:12]
+}
+
+func TestComposeDialectPromptHashMatchesReferenceAndStreamsGuidance(t *testing.T) {
+	isolateCompilerLibraries(t)
+
+	cases := []struct {
+		name    string
+		mode    string
+		domains []string
+		text    string
+	}{
+		{
+			name:    "zh_no_guidance_default",
+			mode:    "",
+			domains: nil,
+			text:    "请保持输出简洁。",
+		},
+		{
+			name:    "en_only_with_guidance",
+			mode:    "mixed",
+			domains: []string{"api-contract", "application-security"},
+			text:    "POST /orders must include Idempotency-Key and verify caller_id == order.owner_id; only if authenticated, otherwise return HTTP 401. " + strings.Repeat("Check authorization scope and replay protection. ", 6),
+		},
+		{
+			name:    "zh_long_guidance_multi_chunk",
+			mode:    "code-audit",
+			domains: []string{"common", "application-security", "api-contract", "concurrency"},
+			text:    "仅当鉴权通过且携带幂等键 Idempotency-Key 时才允许扣减库存；若发生并发冲突必须使用 CAS 版本号原子更新，不得越权访问或跳过证据校验。",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d, err := composeDialect(tc.mode, tc.domains, tc.text)
+			if err != nil {
+				t.Fatalf("composeDialect failed: %v", err)
+			}
+			clean, err := normalizeDialectMode(tc.mode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			packs, err := resolveDomainPacks(clean, expandAutoDomainNames(tc.domains, tc.text))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fp strings.Builder
+			fp.WriteByte('[')
+			for i, p := range packs {
+				if i > 0 {
+					fp.WriteByte(',')
+				}
+				fp.WriteString(p.fingerprint)
+			}
+			fp.WriteByte(']')
+			wantHash := referenceShortHash(d.Prompt + "\n" + d.Guidance + "\n" + fp.String())
+			if d.PromptHash != wantHash {
+				t.Fatalf("PromptHash mismatch: got %q want %q", d.PromptHash, wantHash)
+			}
+		})
+	}
+
+	// Verify fingerprint fallback when a DomainPack only populates string fingerprint.
+	manualPacks := []DomainPack{{fingerprint: `{"name":"manual","version":1}`}}
+	longGuidance := strings.Repeat("rule: preserve bounds <= 10s; ", 25)
+	got := computeDialectPromptHash(composedCompilerPromptBytes, longGuidance, manualPacks)
+	want := referenceShortHash(composedCompilerPrompt + "\n" + longGuidance + "\n[" + manualPacks[0].fingerprint + "]")
+	if got != want {
+		t.Fatalf("computeDialectPromptHash fallback mismatch: got %q want %q", got, want)
+	}
+}
+
+func TestGuardsNumericFastPathsPreserveExactSemantics(t *testing.T) {
+	// Operator matching: ASCII symbols, English phrases with word boundaries, Chinese operators, and non-operators.
+	opCases := []struct {
+		before, after string
+		wantOp        string
+	}{
+		{"limit >= ", " ms", ">="},
+		{"limit <= ", " ms", "<="},
+		{"count != ", " items", "!="},
+		{"x == ", " y", "="},
+		{"x --- ", " y", ""},
+		{"", " <= x", ">="},
+		{"x <= ", " >= y", "<="},
+		{"x <= ", " <= y", ""},
+		{"count ", " items", ""},
+		{"token ", " items", ""},
+		{"ratio ", " items", ""},
+		{"at least ", " items", ">="},
+		{"AT MOST ", " items", "<="},
+		{"greater than or equal to ", " items", ">="},
+		{"Less Than Or Equal To ", " items", "<="},
+		{"flat least ", " items", ""},
+		{"不低于 ", " 元", ">="},
+		{"不超过 ", " 次", "<="},
+		{"must not exceed ", " ms", ""},
+		{"¬(x >= ", ")", ""},
+	}
+	for _, tc := range opCases {
+		if got := adjacentNumberOperator(tc.before, tc.after); got != tc.wantOp {
+			t.Fatalf("adjacentNumberOperator(%q, %q) = %q, want %q", tc.before, tc.after, got, tc.wantOp)
+		}
+	}
+
+	// Subject matching: length boundaries, mixed digits/identifiers, Han lengths.
+	subjCases := []struct {
+		prefix, op string
+		want       string
+	}{
+		{"limit >= ", ">=", "limit"},
+		{"1.2_ab >= ", ">=", "_ab"},
+		{"1.2a >= ", ">=", ""},
+		{strings.Repeat("a", 32) + " >= ", ">=", strings.Repeat("a", 32)},
+		{"a" + strings.Repeat("1", 32) + " >= ", ">=", ""},
+		{"退款额 <= ", "<=", "退款额"},
+		{"额 <= ", "<=", ""},
+		{"一二三四五六七八九十 <= ", "<=", "三四五六七八九十"},
+		{"limit ", "", ""},
+	}
+	for _, tc := range subjCases {
+		if got := adjacentNumberSubject(tc.prefix, tc.op); got != tc.want {
+			t.Fatalf("adjacentNumberSubject(%q, %q) = %q, want %q", tc.prefix, tc.op, got, tc.want)
+		}
+	}
+
+	// Per-second unit normalization including trailing Unicode ideographic space.
+	nums := numberOccurrences("限流每秒 <= 50 次，或 per second >= 10 次，普通 3 次，每秒 <=\u3000 20 次")
+	if len(nums) != 4 || nums[0].Unit != "req/s" || nums[1].Unit != "req/s" || nums[2].Unit != "次" || nums[3].Unit != "req/s" {
+		t.Fatalf("unexpected numberOccurrences units: %+v", nums)
+	}
+
+	// Boundary case: end + 32 == len(s) must not panic in unitLimit rune alignment.
+	exact32 := "5" + strings.Repeat(" ", 32)
+	if got := numberOccurrences(exact32); len(got) != 1 || got[0].Value != "5" {
+		t.Fatalf("exact end+32 boundary failed: %+v", got)
+	}
+
+	// Shared outline mask across structuralNumberSpans and legend checks.
+	textWithList := "1. 超时上限 100 ms\n2. 重试上限 200 ms\n"
+	mask := outlineLiteralMask(textWithList)
+	gotWithMask := numberOccurrencesWithMask(textWithList, &mask)
+	gotDirect := numberOccurrences(textWithList)
+	if !reflect.DeepEqual(gotWithMask, gotDirect) || len(gotDirect) != 2 {
+		t.Fatalf("numberOccurrencesWithMask drifted: %+v vs %+v", gotWithMask, gotDirect)
+	}
+}
+
+func TestGuardsModalAndLegendFastPathsPreserveExactSemantics(t *testing.T) {
+	// constraintClauses: English word boundaries, Chinese markers, short modals, coordination.
+	en := "Format the output. Do not know why, but caller MUST NOT delete logs and should verify audit or trace."
+	enClauses := constraintClauses(en)
+	if len(enClauses) < 2 {
+		t.Fatalf("expected English constraint clauses, got %+v", enClauses)
+	}
+	foundProhibit := false
+	foundRec := false
+	for _, c := range enClauses {
+		if c.Kind == "prohibition" && strings.Contains(c.Body, "deletelogs") {
+			foundProhibit = true
+		}
+		if c.Kind == "recommendation" && c.Body == "verifyaudit" {
+			foundRec = true
+		}
+	}
+	if !foundProhibit || !foundRec {
+		t.Fatalf("missing expected English/coordinated clauses: %+v", enClauses)
+	}
+
+	// Word without coordination ("band", "order") must not split; "and"/"or" with space must split.
+	if items := coordinatedModalItems("check band order"); items != nil {
+		t.Fatalf("unexpected split on non-coordinated words: %+v", items)
+	}
+	if items := coordinatedModalItems("check logs OR verify trace"); len(items) != 2 {
+		t.Fatalf("expected uppercase OR split, got %+v", items)
+	}
+
+	// Short modals skip compounds and keep uncompounded actions.
+	shortClauses := constraintClauses("免费配送；禁用缓存；禁导出报表；免提交复核。")
+	if len(shortClauses) != 2 || shortClauses[0].Kind != "prohibition" || shortClauses[1].Kind != "exemption" {
+		t.Fatalf("short modal filtering drifted: %+v", shortClauses)
+	}
+
+	// Legend header detection with precheck and mask sharing.
+	if h := hasNewlyAddedLegendHeader("普通说明", "普通约束: >= 10ms"); h != "" {
+		t.Fatalf("unexpected legend rejection on clean text: %q", h)
+	}
+	if h := hasNewlyAddedLegendHeader("普通说明", "```md\nLegend: A=1\n```\n正文"); h != "" {
+		t.Fatalf("fenced Legend triggered false positive: %q", h)
+	}
+	if h := hasNewlyAddedLegendHeader("普通说明", "**GLOSSARY**: A=1"); h != "glossary" {
+		t.Fatalf("expected case-insensitive GLOSSARY header detection, got %q", h)
+	}
+
+	// Quoted literals fast-path on quote-free pathological braces.
+	if got := protectedQuotedLiterals(strings.Repeat("{\n", 5000)); got != nil {
+		t.Fatalf("expected nil for quote-free braces, got %v", got)
+	}
+}
