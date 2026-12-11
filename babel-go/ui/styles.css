@@ -398,10 +398,13 @@ code {
     align-items: center;
     gap: 6px;
     flex-wrap: wrap;
+    max-width: 100%;
 }
 
-.auth-token-input { width: 220px; }
-.auth-token-settings-input { width: 280px; max-width: 100%; }
+.auth-token-input,
+.input-sm.auth-token-input { width: min(264px, 100%); }
+.auth-token-settings-input,
+.input-sm.auth-token-settings-input { width: min(300px, 100%); }
 
 .page {
     grid-row: 2;
@@ -1284,15 +1287,15 @@ details[open] > summary::before { transform: translateY(-3px) rotate(45deg); }
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px 14px;
+    gap: 8px 10px;
     flex-wrap: wrap;
-    padding: 10px 14px;
+    padding: 9px 12px;
 }
 
 .endpoint-strip-list {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     flex-wrap: wrap;
     min-width: 0;
     flex: 1 1 560px;
@@ -1301,13 +1304,19 @@ details[open] > summary::before { transform: translateY(-3px) rotate(45deg); }
 .endpoint-chip {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-    padding: 2px 3px 2px 7px;
+    gap: 3px;
+    padding: 2px 3px 2px 6px;
     background: var(--surface-2);
     border: 1px solid var(--border);
     border-radius: var(--r-md);
     min-width: 0;
     max-width: 100%;
+}
+
+.endpoint-chip .btn-xs {
+    height: 22px;
+    padding: 0 5px;
+    font-size: 11px;
 }
 
 .endpoint-chip-label {
@@ -1333,9 +1342,14 @@ details[open] > summary::before { transform: translateY(-3px) rotate(45deg); }
 .proxy-connect-controls {
     display: inline-flex;
     align-items: center;
-    gap: 12px;
+    gap: 10px;
     flex-wrap: wrap;
     flex-shrink: 0;
+}
+
+.proxy-connect-controls .checkbox-label {
+    gap: 5px;
+    font-size: 12px;
 }
 
 .policy-panel {

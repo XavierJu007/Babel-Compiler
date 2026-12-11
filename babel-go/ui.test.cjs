@@ -3374,12 +3374,15 @@ test('zero-saving percentages omit negative sign, history subline is clear, and 
     }, {});
     assert.match(get('historySummaryBar').textContent, /样本 162 tok \(0%\)/);
 
-    // CSS & HTML QA fixes (sticky bottom, narrow tabs, history header, WCAG contrast)
+    // CSS & HTML QA fixes (sticky bottom, narrow tabs, history header, WCAG contrast, endpoint strip & auth token width)
     assert.match(css, /\[data-theme="dark"\][\s\S]*?--text-3:\s*#858590;/);
     assert.match(css, /\[data-theme="light"\][\s\S]*?--text-3:\s*#6c6c76;[\s\S]*?--success:\s*#19784c;[\s\S]*?--warning:\s*#945c04;/);
     assert.match(css, /\.settings-actions\s*\{[\s\S]*?bottom:\s*calc\(-1 \* var\(--page-pb, 48px\)\);/);
     assert.match(css, /@media\s*\(max-width:\s*960px\)[\s\S]*?--page-pb:\s*36px;[\s\S]*?\.guide-tabs\s*\{[\s\S]*?flex-wrap:\s*nowrap;[\s\S]*?overflow-x:\s*auto;/);
     assert.match(css, /#viewHistory\s+\.page-heading\s*\{[^}]*max-width:\s*620px;/);
+    assert.match(css, /\.input-sm\.auth-token-input\s*\{\s*width:\s*min\(264px,\s*100%\);/);
+    assert.match(css, /\.endpoint-strip-list\s*\{[\s\S]*?gap:\s*5px;[\s\S]*?flex-wrap:\s*wrap;/);
+    assert.match(css, /\.endpoint-chip\s+\.btn-xs\s*\{[^}]*padding:\s*0 5px;/);
     assert.match(html, /id="historySearchInput"[^>]*placeholder="搜索角色 \/ 原因 \/ 正文"/);
 });
 
