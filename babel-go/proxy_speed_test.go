@@ -596,3 +596,228 @@ func TestValidationCachePersistsAcrossReloadAndInvalidatesOnPromptChange(t *test
 		t.Fatal("clearAllRuntimeCaches failed to clear persisted validation cache")
 	}
 }
+
+func TestCircuitOpenLocalFastPathBehavior(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	var compilerCalls atomic.Int32
+	compilerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		compilerCalls.Add(1)
+		http.Error(w, "compiler down", http.StatusServiceUnavailable)
+	}))
+	defer compilerSrv.Close()
+
+	var upstreamBody atomic.Value
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		doc, err := decodeProxyPayload(raw)
+		if err != nil {
+			t.Errorf("decode upstream: %v", err)
+		}
+		upstreamBody.Store(doc)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"ok","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":20}}`)
+	}))
+	defer upstreamSrv.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "primary",
+		Profiles: map[string]Profile{
+			"primary":  {Name: "primary", APIKey: "k", BaseURL: compilerSrv.URL, UpstreamOpenAI: upstreamSrv.URL + "/v1", Model: "m", FallbackProfile: "fallback", TokenEncoding: "estimate"},
+			"fallback": {Name: "fallback", APIKey: "k2", BaseURL: compilerSrv.URL, Model: "m2", TokenEncoding: "estimate"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open both primary and fallback circuit breakers.
+	compilerCB = newCircuitBreaker(1, time.Minute)
+	compilerCB.RecordFailure()
+	fallbackCompilerCB = newCircuitBreaker(1, time.Minute)
+	fallbackCompilerCB.RecordFailure()
+
+	// Redundant spaces/filler prose that localCompressDeterministic compresses deterministically in <1ms.
+	redundantPrompt := strings.Repeat("Please   note   that   in   order   to   verify   this   configuration   correctly,   we   should   always   preserve   every   exact   flag   and   check   the   output   carefully.   ", 2)
+
+	sendReq := func(dryRun bool) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]any{
+			"model": "gpt-4o-mini",
+			"messages": []any{
+				map[string]any{"role": "user", "content": redundantPrompt},
+			},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer user-key")
+		if dryRun {
+			req.Header.Set("X-Babel-Dry-Run", "true")
+		}
+		rec := httptest.NewRecorder()
+		openAIProxyHandler(rec, req)
+		return rec
+	}
+
+	// 1) LocalFastPath enabled -> deterministic <1ms savings active even when both CBs are open.
+	proxyPolicyMu.Lock()
+	proxyLocalFastPath = true
+	proxyAsyncWarmup = true
+	proxyPolicyMu.Unlock()
+
+	start := time.Now()
+	recOn := sendReq(false)
+	elapsed := time.Since(start)
+	if recOn.Code != http.StatusOK {
+		t.Fatalf("cb-open local_fast status=%d body=%s", recOn.Code, recOn.Body.String())
+	}
+	if recOn.Header().Get("X-Babel-Status") != "adopted" {
+		t.Fatalf("expected X-Babel-Status=adopted with LocalFastPath=true and CBs open, got %q", recOn.Header().Get("X-Babel-Status"))
+	}
+	if recOn.Header().Get("X-Babel-Saved-Tokens") == "" {
+		t.Fatalf("expected X-Babel-Saved-Tokens header set")
+	}
+	gotMsg := upstreamBody.Load().(map[string]any)["messages"].([]any)[0].(map[string]any)["content"].(string)
+	if gotMsg == redundantPrompt || len(gotMsg) >= len(redundantPrompt) {
+		t.Fatalf("expected compacted prompt sent upstream, got len=%d (orig=%d)", len(gotMsg), len(redundantPrompt))
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("cb-open local_fast took too long: %v", elapsed)
+	}
+	if compilerCalls.Load() != 0 {
+		t.Fatalf("expected 0 compiler LLM calls while CBs open, got %d", compilerCalls.Load())
+	}
+
+	// 2) DryRun with LocalFastPath enabled & CBs open -> dry-run-hit, original text sent upstream.
+	recDry := sendReq(true)
+	if recDry.Code != http.StatusOK || recDry.Header().Get("X-Babel-Status") != "dry-run-hit" {
+		t.Fatalf("expected dry-run-hit, got code=%d status=%q", recDry.Code, recDry.Header().Get("X-Babel-Status"))
+	}
+	if upstreamBody.Load().(map[string]any)["messages"].([]any)[0].(map[string]any)["content"] != redundantPrompt {
+		t.Fatalf("dry-run mutated prompt sent upstream")
+	}
+	if compilerCalls.Load() != 0 {
+		t.Fatalf("expected 0 compiler LLM calls in dry-run while CBs open, got %d", compilerCalls.Load())
+	}
+
+	// 3) LocalFastPath disabled -> passthrough when both CBs are open.
+	proxyPolicyMu.Lock()
+	proxyLocalFastPath = false
+	proxyPolicyMu.Unlock()
+
+	recOff := sendReq(false)
+	if recOff.Code != http.StatusOK {
+		t.Fatalf("cb-open passthrough status=%d", recOff.Code)
+	}
+	if recOff.Header().Get("X-Babel-Status") != "fallback" {
+		t.Fatalf("expected X-Babel-Status=fallback when LocalFastPath=false and CBs open, got %q", recOff.Header().Get("X-Babel-Status"))
+	}
+	if upstreamBody.Load().(map[string]any)["messages"].([]any)[0].(map[string]any)["content"] != redundantPrompt {
+		t.Fatalf("expected original prompt forwarded unchanged when LocalFastPath=false")
+	}
+	if compilerCalls.Load() != 0 {
+		t.Fatalf("expected 0 compiler LLM calls when LocalFastPath=false and CBs open, got %d", compilerCalls.Load())
+	}
+}
+
+func TestShadowWarmupPriorityQueueMemoryHygiene(t *testing.T) {
+	q := newShadowWarmupPriorityQueue(4, 1024*1024)
+
+	largeCfg := &Config{ActiveProfile: "test"}
+	job1 := shadowWarmupJob{
+		role:          "system",
+		text:          strings.Repeat("payload-1 ", 32),
+		cacheKey:      "k1",
+		cfg:           largeCfg,
+		keywords:      []string{"kw1"},
+		domains:       []string{"code"},
+		reservedBytes: 512,
+	}
+	job2 := shadowWarmupJob{
+		role:          "system",
+		text:          strings.Repeat("payload-2 ", 32),
+		cacheKey:      "k2",
+		cfg:           largeCfg,
+		keywords:      []string{"kw2"},
+		domains:       []string{"sql"},
+		reservedBytes: 512,
+	}
+	if ok, _ := q.Enqueue(job1); !ok {
+		t.Fatal("failed to enqueue job1")
+	}
+	if ok, _ := q.Enqueue(job2); !ok {
+		t.Fatal("failed to enqueue job2")
+	}
+
+	// Capture backing slice for tier 0 before popping.
+	q.mu.Lock()
+	backing0 := q.buckets[0][:cap(q.buckets[0])]
+	q.mu.Unlock()
+
+	got1 := q.Pop()
+	if got1.cacheKey != "k1" {
+		t.Fatalf("expected k1 popped first, got %q", got1.cacheKey)
+	}
+	q.mu.Lock()
+	if backing0[0].text != "" || backing0[0].cfg != nil || backing0[0].keywords != nil || backing0[0].domains != nil || backing0[0].cacheKey != "" {
+		q.mu.Unlock()
+		t.Fatalf("popped slice element was not zeroed: %+v", backing0[0])
+	}
+	if len(q.buckets[0]) != 1 {
+		q.mu.Unlock()
+		t.Fatalf("expected 1 remaining element in tier 0, got %d", len(q.buckets[0]))
+	}
+	q.mu.Unlock()
+
+	got2 := q.Pop()
+	if got2.cacheKey != "k2" {
+		t.Fatalf("expected k2 popped second, got %q", got2.cacheKey)
+	}
+	q.mu.Lock()
+	if backing0[1].text != "" || backing0[1].cfg != nil {
+		q.mu.Unlock()
+		t.Fatalf("second popped slice element was not zeroed: %+v", backing0[1])
+	}
+	if q.buckets[0] != nil {
+		q.mu.Unlock()
+		t.Fatalf("expected empty bucket slice to be nil, got len=%d cap=%d", len(q.buckets[0]), cap(q.buckets[0]))
+	}
+	q.mu.Unlock()
+
+	// Verify priority shedding in Enqueue also zeroes popped victim slots and nils empty tier slices.
+	q2 := newShadowWarmupPriorityQueue(1, 1024*1024)
+	lowJob := shadowWarmupJob{
+		role:          "user",
+		text:          strings.Repeat("low-prio ", 32),
+		cacheKey:      "low-1",
+		cfg:           largeCfg,
+		reservedBytes: 256,
+	}
+	if ok, _ := q2.Enqueue(lowJob); !ok {
+		t.Fatal("failed to enqueue lowJob")
+	}
+	q2.mu.Lock()
+	backingLow := q2.buckets[2][:cap(q2.buckets[2])]
+	q2.mu.Unlock()
+
+	highJob := shadowWarmupJob{
+		role:          "system",
+		text:          "high-1",
+		cacheKey:      "high-1",
+		reservedBytes: 128,
+	}
+	ok, evicted := q2.Enqueue(highJob)
+	if !ok || len(evicted) != 1 || evicted[0].cacheKey != "low-1" {
+		t.Fatalf("expected lowJob evicted on highJob enqueue, ok=%v evicted=%+v", ok, evicted)
+	}
+	q2.mu.Lock()
+	if backingLow[0].text != "" || backingLow[0].cfg != nil || backingLow[0].cacheKey != "" {
+		q2.mu.Unlock()
+		t.Fatalf("shed slice element was not zeroed: %+v", backingLow[0])
+	}
+	if q2.buckets[2] != nil {
+		q2.mu.Unlock()
+		t.Fatalf("expected shed empty bucket slice to be nil, got cap=%d", cap(q2.buckets[2]))
+	}
+	q2.mu.Unlock()
+}

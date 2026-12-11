@@ -407,8 +407,21 @@ func appendProxyToolResultBlockWithEncoding(blocks *[]proxyTextBlock, text, enco
 	appendProxyToolResultBlockWithOptions(blocks, text, encoding, "", apply, estOrig, estComp)
 }
 
+func hasAtLeastRunes(s string, minRunes int) bool {
+	if minRunes <= 0 {
+		return true
+	}
+	if len(s) < minRunes {
+		return false
+	}
+	if len(s) >= minRunes*utf8.UTFMax {
+		return true
+	}
+	return utf8.RuneCountInString(s) >= minRunes
+}
+
 func appendProxyToolResultBlockWithOptions(blocks *[]proxyTextBlock, text, encoding, distillMode string, apply func(string), estOrig, estComp *int) {
-	if len(*blocks) >= maxProxyCollectedBlocks || utf8.RuneCountInString(strings.TrimSpace(text)) < minToolResultCompressRunes {
+	if len(*blocks) >= maxProxyCollectedBlocks || !hasAtLeastRunes(strings.TrimSpace(text), minToolResultCompressRunes) {
 		t := countProxyTokens(text, encoding)
 		*estOrig += t
 		*estComp += t
@@ -436,7 +449,7 @@ func appendProxyTextBlockWithMinRunes(blocks *[]proxyTextBlock, role, text, enco
 	if minRunes <= 0 {
 		minRunes = snapshotProxyPolicy().MinRunes
 	}
-	if len(*blocks) >= maxProxyCollectedBlocks || utf8.RuneCountInString(strings.TrimSpace(text)) < minRunes {
+	if len(*blocks) >= maxProxyCollectedBlocks || !hasAtLeastRunes(strings.TrimSpace(text), minRunes) {
 		t := countProxyTokens(text, encoding)
 		*estOrig += t
 		*estComp += t
@@ -662,11 +675,31 @@ func estimateToolsDescriptionsTokensWithContext(ctx context.Context, tools []any
 			*estOrig += t
 			*estComp += t
 		}
-		if schema, ok := toolMap["input_schema"].(map[string]any); ok {
-			estimateSchemaDescriptionTokensWithContext(ctx, schema, encoding, 0, estOrig, estComp)
+		for _, schemaKey := range []string{"input_schema", "parameters", "parametersJsonSchema", "parameters_json_schema"} {
+			if schema, ok := toolMap[schemaKey].(map[string]any); ok {
+				estimateSchemaDescriptionTokensWithContext(ctx, schema, encoding, 0, estOrig, estComp)
+			}
 		}
-		if params, ok := toolMap["parameters"].(map[string]any); ok {
-			estimateSchemaDescriptionTokensWithContext(ctx, params, encoding, 0, estOrig, estComp)
+		for _, declKey := range []string{"functionDeclarations", "function_declarations"} {
+			if decls, ok := toolMap[declKey].([]any); ok {
+				for _, rawDecl := range decls {
+					if ctx != nil && ctx.Err() != nil {
+						return
+					}
+					if declMap, ok := rawDecl.(map[string]any); ok {
+						if desc, ok := declMap["description"].(string); ok {
+							t := countProxyTokens(desc, encoding)
+							*estOrig += t
+							*estComp += t
+						}
+						for _, schemaKey := range []string{"parameters", "parametersJsonSchema", "parameters_json_schema"} {
+							if params, ok := declMap[schemaKey].(map[string]any); ok {
+								estimateSchemaDescriptionTokensWithContext(ctx, params, encoding, 0, estOrig, estComp)
+							}
+						}
+					}
+				}
+			}
 		}
 	}
 }
@@ -836,18 +869,19 @@ func visitToolsListSchemas(tools []any, skipCacheControl, stopOnFirst bool, fn f
 				return true
 			}
 		}
-		if schema, ok := toolMap["input_schema"].(map[string]any); ok && check(schema) {
-			return true
-		}
-		if params, ok := toolMap["parameters"].(map[string]any); ok && check(params) {
-			return true
+		for _, schemaKey := range []string{"input_schema", "parameters", "parametersJsonSchema", "parameters_json_schema"} {
+			if schema, ok := toolMap[schemaKey].(map[string]any); ok && check(schema) {
+				return true
+			}
 		}
 		for _, declKey := range []string{"functionDeclarations", "function_declarations"} {
 			if decls, ok := toolMap[declKey].([]any); ok {
 				for _, rawDecl := range decls {
 					if declMap, ok := rawDecl.(map[string]any); ok {
-						if params, ok := declMap["parameters"].(map[string]any); ok && check(params) {
-							return true
+						for _, schemaKey := range []string{"parameters", "parametersJsonSchema", "parameters_json_schema"} {
+							if params, ok := declMap[schemaKey].(map[string]any); ok && check(params) {
+								return true
+							}
 						}
 					}
 				}
@@ -954,12 +988,17 @@ func measurePrunedToolsTotalsWithEncoding(tools []any, cloneFirst, skipCacheCont
 }
 
 func measurePrunedToolsTotalsWithOptions(tools []any, cloneFirst, skipCacheControl, compactDescs bool, encoding string) (origTokens int, savedTokens int, ok bool) {
+	origTokens, savedTokens, _, _, ok = measurePrunedToolsDetailsWithOptions(tools, cloneFirst, skipCacheControl, compactDescs, encoding, false)
+	return origTokens, savedTokens, ok
+}
+
+func measurePrunedToolsDetailsWithOptions(tools []any, cloneFirst, skipCacheControl, compactDescs bool, encoding string, wantJSON bool) (origTokens int, savedTokens int, beforeJSON string, afterJSON string, ok bool) {
 	if len(tools) == 0 || !hasPrunableToolsListSchemasWithOptions(tools, skipCacheControl, compactDescs) {
-		return 0, 0, false
+		return 0, 0, "", "", false
 	}
-	beforeRaw, beforeErr := json.Marshal(tools)
+	beforeRaw, beforeErr := marshalProxyValue(tools)
 	if beforeErr != nil {
-		return 0, 0, false
+		return 0, 0, "", "", false
 	}
 	// Always prune on a cloned copy first and commit back to caller's slice only
 	// after verifying positive token savings, so zero-gain or errored measurements
@@ -968,25 +1007,30 @@ func measurePrunedToolsTotalsWithOptions(tools []any, cloneFirst, skipCacheContr
 	dec.UseNumber()
 	var cloned []any
 	if err := dec.Decode(&cloned); err != nil || len(cloned) != len(tools) {
-		return 0, 0, false
+		return 0, 0, "", "", false
 	}
 	if !pruneToolsListSchemasWithOptions(cloned, skipCacheControl, compactDescs) {
-		return 0, 0, false
+		return 0, 0, "", "", false
 	}
-	afterRaw, afterErr := json.Marshal(cloned)
+	afterRaw, afterErr := marshalProxyValue(cloned)
 	if afterErr != nil {
-		return 0, 0, false
+		return 0, 0, "", "", false
 	}
-	beforeTok := countProxyTokens(string(beforeRaw), encoding)
-	afterTok := countProxyTokens(string(afterRaw), encoding)
+	beforeStr := string(beforeRaw)
+	afterStr := string(afterRaw)
+	beforeTok := countProxyTokens(beforeStr, encoding)
+	afterTok := countProxyTokens(afterStr, encoding)
 	savedTok := beforeTok - afterTok
 	if savedTok <= 0 {
-		return 0, 0, false
+		return 0, 0, "", "", false
 	}
 	if !cloneFirst {
 		copy(tools, cloned)
 	}
-	return beforeTok, savedTok, true
+	if wantJSON {
+		return beforeTok, savedTok, beforeStr, afterStr, true
+	}
+	return beforeTok, savedTok, "", "", true
 }
 
 func compactUnprotectedToolSchemas(protocol string, payload map[string]any, skipCacheControl bool) (int, bool) {
@@ -1004,14 +1048,19 @@ func compactUnprotectedToolSchemasWithTotals(protocol string, payload map[string
 }
 
 func compactUnprotectedToolSchemasWithOptions(protocol string, payload map[string]any, skipCacheControl, compactDescs bool, encoding string) (int, int, bool) {
+	origTok, savedTok, _, _, ok := compactUnprotectedToolSchemasDetailsWithOptions(protocol, payload, skipCacheControl, compactDescs, encoding, false)
+	return origTok, savedTok, ok
+}
+
+func compactUnprotectedToolSchemasDetailsWithOptions(protocol string, payload map[string]any, skipCacheControl, compactDescs bool, encoding string, wantJSON bool) (int, int, string, string, bool) {
 	if payload == nil || isToolSchemaCacheProtected(protocol, payload, skipCacheControl) {
-		return 0, 0, false
+		return 0, 0, "", "", false
 	}
 	tools, ok := payload["tools"].([]any)
 	if !ok || len(tools) == 0 {
-		return 0, 0, false
+		return 0, 0, "", "", false
 	}
-	return measurePrunedToolsTotalsWithOptions(tools, false, skipCacheControl, compactDescs, encoding)
+	return measurePrunedToolsDetailsWithOptions(tools, false, skipCacheControl, compactDescs, encoding, wantJSON)
 }
 
 func estimateUnprotectedToolSchemasSavings(protocol string, payload map[string]any, skipCacheControl bool) int {
@@ -1029,16 +1078,21 @@ func estimateUnprotectedToolSchemasTotals(protocol string, payload map[string]an
 }
 
 func estimateUnprotectedToolSchemasTotalsWithOptions(protocol string, payload map[string]any, skipCacheControl, compactDescs bool, encoding string) (int, int) {
+	origTok, savedTok, _ := estimateUnprotectedToolSchemasDetailsWithOptions(protocol, payload, skipCacheControl, compactDescs, encoding, false)
+	return origTok, savedTok
+}
+
+func estimateUnprotectedToolSchemasDetailsWithOptions(protocol string, payload map[string]any, skipCacheControl, compactDescs bool, encoding string, wantJSON bool) (int, int, string) {
 	if payload == nil || isToolSchemaCacheProtected(protocol, payload, skipCacheControl) {
-		return 0, 0
+		return 0, 0, ""
 	}
 	tools, ok := payload["tools"].([]any)
 	if !ok || len(tools) == 0 {
-		return 0, 0
+		return 0, 0, ""
 	}
-	orig, saved, ok := measurePrunedToolsTotalsWithOptions(tools, true, skipCacheControl, compactDescs, encoding)
+	orig, saved, beforeJSON, _, ok := measurePrunedToolsDetailsWithOptions(tools, true, skipCacheControl, compactDescs, encoding, wantJSON)
 	if !ok {
-		return 0, 0
+		return 0, 0, ""
 	}
-	return orig, saved
+	return orig, saved, beforeJSON
 }

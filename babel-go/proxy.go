@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +16,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 )
 
 // Keep every JSON number's original spelling. Passing unrelated fields such as
@@ -36,16 +37,22 @@ func decodeProxyPayload(raw []byte) (map[string]any, error) {
 	return payload, nil
 }
 
-// marshalProxyPayload disables Go's default HTML escaping so `<`, `>`, `&` in
-// code blocks, tool outputs and user prompts stay untouched in forwarded JSON.
-func marshalProxyPayload(payload map[string]any) ([]byte, error) {
+// marshalProxyValue disables Go's default HTML escaping so `<`, `>`, `&` in
+// code blocks, tool outputs, tool schemas and prompts stay untouched in JSON.
+func marshalProxyValue(v any) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(payload); err != nil {
+	if err := enc.Encode(v); err != nil {
 		return nil, err
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// marshalProxyPayload disables Go's default HTML escaping so `<`, `>`, `&` in
+// code blocks, tool outputs and user prompts stay untouched in forwarded JSON.
+func marshalProxyPayload(payload map[string]any) ([]byte, error) {
+	return marshalProxyValue(payload)
 }
 
 func resolveProxyDialect(r *http.Request) (Dialect, []string, error) {
@@ -171,18 +178,30 @@ func resetToolResultMemoCache() {
 }
 
 func makeToolResultMemoKey(encoding, distillMode string, keywords []string, text string) string {
-	var b strings.Builder
-	b.Grow(len(encoding) + len(distillMode) + len(text) + 32)
-	b.WriteString(normalizeTokenEncoding(encoding))
-	b.WriteByte('\x00')
-	b.WriteString(distillMode)
-	b.WriteByte('\x00')
-	for _, kw := range keywords {
-		b.WriteString(kw)
-		b.WriteByte('\x00')
+	h := sha256.New()
+	var buf [1024]byte
+	writeStr := func(s string) {
+		for off := 0; off < len(s); {
+			n := copy(buf[:], s[off:])
+			_, _ = h.Write(buf[:n])
+			off += n
+		}
 	}
-	b.WriteString(text)
-	return sha256Hex(b.String())
+	writeSep := func() {
+		buf[0] = 0
+		_, _ = h.Write(buf[:1])
+	}
+	writeStr(normalizeTokenEncoding(encoding))
+	writeSep()
+	writeStr(distillMode)
+	writeSep()
+	for _, kw := range keywords {
+		writeStr(kw)
+		writeSep()
+	}
+	writeStr(text)
+	var sum [sha256.Size]byte
+	return hex.EncodeToString(h.Sum(sum[:0]))
 }
 
 func translateToolResultBlock(ctx context.Context, protocol, role, text string, p Profile, dialect Dialect, domains, activeKeywords []string, dryRun bool) (string, string, int, int, bool) {
@@ -290,7 +309,7 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 	if minRunes > 0 {
 		effectiveMinRunes = minRunes
 	}
-	if utf8.RuneCountInString(strings.TrimSpace(text)) < effectiveMinRunes {
+	if !hasAtLeastRunes(strings.TrimSpace(text), effectiveMinRunes) {
 		return text, "", origTok, origTok
 	}
 
@@ -414,10 +433,21 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 		return text, logID, origTok, origTok
 	}
 
-	// 主编译不可准入且无健康备用方案时直接短路：既不排队占槽位，也不误刷「已触发后台异步预热」。
+	// 主编译不可准入且无健康备用方案时直接短路：既不排队占槽位，也不误刷「已触发后台异步预热」；
+	// 若已开启本地无损快路径（<1ms），仍执行零 LLM 的确定性压缩以保持熔断期间持续省流。
 	primaryAdmit := compilerCB.CanAdmit()
 	fallbackAdmit := hasFallback && fallbackCompilerCB.CanAdmit()
 	if !primaryAdmit && !fallbackAdmit {
+		if policy.LocalFastPath {
+			if compiled, logID, compTok, ok := tryProxyLocalFastCompress(
+				protocol, role, text, p, dialect, domains, activeKeywords,
+				"编译熔断中：本地无损压缩（<1ms）即时生效",
+				"Dry-Run 观察模式：编译熔断中，本地无损压缩（<1ms）已测算可省 Token，实际已原样转发原文",
+				dryRun,
+			); ok {
+				return compiled, logID, origTok, compTok
+			}
+		}
 		return text, "", origTok, origTok
 	}
 
@@ -556,6 +586,16 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 			res, err, kind, ran = runSyncCompile(fbProfile, fbCacheKey, fallbackCompilerCB, false)
 		}
 		if !ran {
+			if policy.LocalFastPath {
+				if compiled, logID, compTok, ok := tryProxyLocalFastCompress(
+					protocol, role, text, p, dialect, domains, activeKeywords,
+					"编译熔断探针在途：本地无损压缩（<1ms）即时生效",
+					"Dry-Run 观察模式：编译熔断探针在途，本地无损压缩（<1ms）已测算可省 Token，实际已原样转发原文",
+					dryRun,
+				); ok {
+					return compiled, logID, origTok, compTok
+				}
+			}
 			return text, "", origTok, origTok
 		}
 	}
@@ -1363,54 +1403,24 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	var pendingRoleSavings []proxyRoleSaving
 	mutated, origTokens, savedTokens, pendingToolCompacted, pendingToolDistilled := compileProxyBlocksWithPolicy(compileCtx, adapter.protocol, blocks, p, dialect, domains, &cfg, &logIDs, &estOrigTotal, &estCompTotal, dryRun, autoRepairLiterals, &pendingRoleSavings)
 	if policy.LocalFastPath && compileCtx.Err() == nil {
+		wantToolsLogJSON := len(logIDs) == 0 && payload["tools"] != nil
 		if !dryRun {
-			var origToolsJSON string
-			if len(logIDs) == 0 && payload["tools"] != nil {
-				if raw, mErr := json.Marshal(payload["tools"]); mErr == nil {
-					origToolsJSON = string(raw)
-				}
-			}
-			if schemaOrig, schemaSaved, ok := compactUnprotectedToolSchemasWithOptions(adapter.protocol, payload, skipCache, compressToolDescs, p.TokenEncoding); ok && schemaSaved > 0 {
+			if schemaOrig, schemaSaved, origToolsJSON, compToolsJSON, ok := compactUnprotectedToolSchemasDetailsWithOptions(adapter.protocol, payload, skipCache, compressToolDescs, p.TokenEncoding, wantToolsLogJSON); ok && schemaSaved > 0 {
 				mutated = true
 				origTokens += schemaOrig
 				savedTokens += schemaSaved
 				estOrigTotal += schemaOrig
 				estCompTotal += schemaOrig - schemaSaved
 				pendingRoleSavings = append(pendingRoleSavings, proxyRoleSaving{role: "tools", orig: schemaOrig, saved: schemaSaved})
-				if len(logIDs) == 0 && origToolsJSON != "" {
-					if compRaw, mErr := json.Marshal(payload["tools"]); mErr == nil {
-						ratio, kind, enc := formatLocalFastRatio(schemaOrig, schemaOrig-schemaSaved, p.TokenEncoding)
-						schemaLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
-						appendProxyLog(ProxyLog{
-							ID: schemaLogID, Timestamp: time.Now().Format("15:04:05"),
-							Protocol: adapter.protocol, Dialect: dialect.Name, Domains: domains, Role: "tools",
-							Original: origToolsJSON, Compiled: string(compRaw),
-							Decision:            "local_fast",
-							Reason:              "工具定义 Schema 本地无损瘦身（<1ms），跳过模型往返",
-							Ratio:               ratio,
-							MeasurementKind:     kind,
-							MeasurementEncoding: enc,
-							ValidationMethod:    "local_fast",
-							ElapsedMs:           time.Since(compileStart).Milliseconds(),
-							Strategy:            "local_tool_schema",
-						})
-						logIDs = append(logIDs, schemaLogID)
-					}
-				}
-			}
-		} else if schemaOrig, schemaSaved := estimateUnprotectedToolSchemasTotalsWithOptions(adapter.protocol, payload, skipCache, compressToolDescs, p.TokenEncoding); schemaSaved > 0 {
-			origTokens += schemaOrig
-			savedTokens += schemaSaved
-			if len(logIDs) == 0 && payload["tools"] != nil {
-				if raw, mErr := json.Marshal(payload["tools"]); mErr == nil {
+				if wantToolsLogJSON && origToolsJSON != "" && compToolsJSON != "" {
 					ratio, kind, enc := formatLocalFastRatio(schemaOrig, schemaOrig-schemaSaved, p.TokenEncoding)
 					schemaLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
 					appendProxyLog(ProxyLog{
 						ID: schemaLogID, Timestamp: time.Now().Format("15:04:05"),
 						Protocol: adapter.protocol, Dialect: dialect.Name, Domains: domains, Role: "tools",
-						Original: string(raw), Compiled: string(raw),
-						Decision:            "dry_run_would_adopt",
-						Reason:              "Dry-Run 观察模式：工具定义 Schema 本地无损瘦身可省 Token，实际已原样转发原文",
+						Original: origToolsJSON, Compiled: compToolsJSON,
+						Decision:            "local_fast",
+						Reason:              "工具定义 Schema 本地无损瘦身（<1ms），跳过模型往返",
 						Ratio:               ratio,
 						MeasurementKind:     kind,
 						MeasurementEncoding: enc,
@@ -1420,6 +1430,27 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 					})
 					logIDs = append(logIDs, schemaLogID)
 				}
+			}
+		} else if schemaOrig, schemaSaved, origToolsJSON := estimateUnprotectedToolSchemasDetailsWithOptions(adapter.protocol, payload, skipCache, compressToolDescs, p.TokenEncoding, wantToolsLogJSON); schemaSaved > 0 {
+			origTokens += schemaOrig
+			savedTokens += schemaSaved
+			if wantToolsLogJSON && origToolsJSON != "" {
+				ratio, kind, enc := formatLocalFastRatio(schemaOrig, schemaOrig-schemaSaved, p.TokenEncoding)
+				schemaLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
+				appendProxyLog(ProxyLog{
+					ID: schemaLogID, Timestamp: time.Now().Format("15:04:05"),
+					Protocol: adapter.protocol, Dialect: dialect.Name, Domains: domains, Role: "tools",
+					Original: origToolsJSON, Compiled: origToolsJSON,
+					Decision:            "dry_run_would_adopt",
+					Reason:              "Dry-Run 观察模式：工具定义 Schema 本地无损瘦身可省 Token，实际已原样转发原文",
+					Ratio:               ratio,
+					MeasurementKind:     kind,
+					MeasurementEncoding: enc,
+					ValidationMethod:    "local_fast",
+					ElapsedMs:           time.Since(compileStart).Milliseconds(),
+					Strategy:            "local_tool_schema",
+				})
+				logIDs = append(logIDs, schemaLogID)
 			}
 		}
 	}

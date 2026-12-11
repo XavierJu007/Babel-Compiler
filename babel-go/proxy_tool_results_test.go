@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestProxyHistoricalToolResultsCompactedAcrossAllProtocols(t *testing.T) {
@@ -305,6 +307,155 @@ func TestProxyHistoricalToolResultsCompactedAcrossAllProtocols(t *testing.T) {
 		msgs0 := captured["messages"].([]any)
 		if msgs0[3].(map[string]any)["content"] == recentPrettyToolOutput {
 			t.Fatalf("expected final turn tool output compacted when keep_recent=0")
+		}
+	})
+}
+
+func BenchmarkProxyLocalDeterministic(b *testing.B) {
+	oldHome := b.TempDir()
+	b.Setenv("HOME", oldHome)
+	b.Setenv("USERPROFILE", oldHome)
+	oldAsync := logRedactAsync.Swap(false)
+	oldLocalFast := proxyLocalFastPath
+	oldCompressTools := proxyCompressToolResults
+	oldSkipCache := proxySkipCacheControl
+	oldBreaker := compilerCB
+	oldFallbackBreaker := fallbackCompilerCB
+	proxyPolicyMu.Lock()
+	proxyLocalFastPath = true
+	proxyCompressToolResults = true
+	proxySkipCacheControl = true
+	proxyPolicyMu.Unlock()
+	compilerCB = newCircuitBreaker(1, time.Hour)
+	compilerCB.RecordFailure()
+	fallbackCompilerCB = newCircuitBreaker(1, time.Hour)
+	fallbackCompilerCB.RecordFailure()
+	b.Cleanup(func() {
+		logRedactAsync.Store(oldAsync)
+		proxyPolicyMu.Lock()
+		proxyLocalFastPath = oldLocalFast
+		proxyCompressToolResults = oldCompressTools
+		proxySkipCacheControl = oldSkipCache
+		proxyPolicyMu.Unlock()
+		compilerCB = oldBreaker
+		fallbackCompilerCB = oldFallbackBreaker
+		resetToolResultMemoCache()
+	})
+
+	prettyToolOut := "\x1b[32m{\n  \"status\": \"passed\",\n  \"suite\": \"integration_auth\",\n  \"details\": \"Verified 18 test assertions in 420ms with exit_code 0 across all endpoints.\"\n}\x1b[0m"
+	recentToolOut := "{\n  \"status\": \"recent_turn\",\n  \"details\": \"Latest turn output stays untouched.\"\n}"
+	redundantProse := "Please   note   that   in   order   to   verify   this   configuration   correctly,   we   should   always   preserve   every   exact   flag   and   check   the   output   carefully.   "
+	cleanSchema := map[string]any{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"type":    "object",
+		"properties": map[string]any{
+			"path": map[string]any{"type": "string", "description": "Target file path"},
+		},
+	}
+	prunableSchema := map[string]any{
+		"$schema":     "https://json-schema.org/draft/2020-12/schema",
+		"type":        "object",
+		"description": "",
+		"examples":    []any{},
+		"required":    []any{},
+		"deprecated":  false,
+		"properties": map[string]any{
+			"path": map[string]any{"type": "string", "title": "", "description": "Target file path"},
+		},
+	}
+	profile := Profile{Name: "bench", Model: "m", TokenEncoding: "estimate"}
+	dialect := getDialect(defaultDialectName)
+
+	runCollectAndCompile := func(b *testing.B, adapter proxyProtocolAdapter, rawBody []byte) {
+		b.Helper()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			payload, err := decodeProxyPayload(rawBody)
+			if err != nil {
+				b.Fatal(err)
+			}
+			var blocks []proxyTextBlock
+			var estOrig, estComp int
+			var logIDs []string
+			adapter.collectBlocks(payload, proxyCollectOptions{
+				ctx:                     context.Background(),
+				skipCacheControl:        true,
+				compressToolResults:     true,
+				toolResultKeepRecent:    2,
+				toolResultKeepRecentSet: true,
+				tokenEncoding:           "estimate",
+			}, &blocks, &estOrig, &estComp)
+			_, _, _, _, _ = compileProxyBlocksWithPolicy(context.Background(), adapter.protocol, blocks, profile, dialect, nil, nil, &logIDs, &estOrig, &estComp, false, false, nil)
+			_, _, _, _, _ = compactUnprotectedToolSchemasDetailsWithOptions(adapter.protocol, payload, true, false, "estimate", false)
+		}
+	}
+
+	b.Run("openai_chat_clean_schema", func(b *testing.B) {
+		raw, _ := json.Marshal(map[string]any{
+			"model": "gpt-4o",
+			"tools": []any{map[string]any{"type": "function", "function": map[string]any{"name": "read_file", "parameters": cleanSchema}}},
+			"messages": []any{
+				map[string]any{"role": "tool", "content": prettyToolOut},
+				map[string]any{"role": "assistant", "content": "next"},
+				map[string]any{"role": "tool", "content": recentToolOut},
+				map[string]any{"role": "user", "content": redundantProse},
+			},
+		})
+		runCollectAndCompile(b, openAIProxyAdapter, raw)
+	})
+
+	b.Run("openai_responses_prunable_schema", func(b *testing.B) {
+		raw, _ := json.Marshal(map[string]any{
+			"model": "gpt-5",
+			"tools": []any{map[string]any{"type": "function", "name": "read_file", "parameters": prunableSchema}},
+			"input": []any{
+				map[string]any{"type": "function_call_output", "call_id": "c1", "output": prettyToolOut},
+				map[string]any{"type": "message", "role": "assistant", "content": "next"},
+				map[string]any{"type": "function_call_output", "call_id": "c2", "output": recentToolOut},
+				map[string]any{"type": "message", "role": "user", "content": redundantProse},
+			},
+		})
+		runCollectAndCompile(b, openAIResponsesProxyAdapter, raw)
+	})
+
+	b.Run("anthropic_prunable_schema", func(b *testing.B) {
+		raw, _ := json.Marshal(map[string]any{
+			"model": "claude-sonnet",
+			"tools": []any{map[string]any{"name": "read_file", "input_schema": prunableSchema}},
+			"messages": []any{
+				map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "t1", "content": prettyToolOut}}},
+				map[string]any{"role": "assistant", "content": "next"},
+				map[string]any{"role": "user", "content": []any{
+					map[string]any{"type": "tool_result", "tool_use_id": "t2", "content": recentToolOut},
+					map[string]any{"type": "text", "text": redundantProse},
+				}},
+			},
+		})
+		runCollectAndCompile(b, anthropicProxyAdapter, raw)
+	})
+
+	b.Run("gemini_parametersJsonSchema", func(b *testing.B) {
+		raw, _ := json.Marshal(map[string]any{
+			"tools": []any{map[string]any{"functionDeclarations": []any{map[string]any{"name": "read_file", "parametersJsonSchema": prunableSchema}}}},
+			"contents": []any{
+				map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "read_file", "response": map[string]any{"output": prettyToolOut}}}}},
+				map[string]any{"role": "model", "parts": []any{map[string]any{"text": "next"}}},
+				map[string]any{"role": "user", "parts": []any{
+					map[string]any{"functionResponse": map[string]any{"name": "read_file", "response": map[string]any{"output": recentToolOut}}},
+					map[string]any{"text": redundantProse},
+				}},
+			},
+		})
+		runCollectAndCompile(b, geminiProxyAdapter, raw)
+	})
+
+	b.Run("tool_result_memo_key_64kb", func(b *testing.B) {
+		large := strings.Repeat("line 12345 status=ok duration=12ms\n", 1800)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = makeToolResultMemoKey("o200k_base", "epoch", []string{"json"}, large)
 		}
 	})
 }

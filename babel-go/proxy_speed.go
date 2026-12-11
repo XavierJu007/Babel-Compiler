@@ -526,6 +526,21 @@ func newShadowWarmupPriorityQueue(maxItems int, maxBytes int64) *shadowWarmupPri
 	return q
 }
 
+func (q *shadowWarmupPriorityQueue) popTierHeadLocked(tier int) shadowWarmupJob {
+	job := q.buckets[tier][0]
+	q.buckets[tier][0] = shadowWarmupJob{}
+	q.buckets[tier] = q.buckets[tier][1:]
+	if len(q.buckets[tier]) == 0 {
+		q.buckets[tier] = nil
+	}
+	q.totalItems--
+	q.totalBytes -= job.reservedBytes
+	if q.totalBytes < 0 {
+		q.totalBytes = 0
+	}
+	return job
+}
+
 // Enqueue inserts a warmup job in its priority tier, shedding oldest strictly
 // lower-priority jobs first if capacity or byte budget would be exceeded.
 func (q *shadowWarmupPriorityQueue) Enqueue(job shadowWarmupJob) (accepted bool, evicted []shadowWarmupJob) {
@@ -536,14 +551,7 @@ func (q *shadowWarmupPriorityQueue) Enqueue(job shadowWarmupJob) (accepted bool,
 		shed := false
 		for tier := 2; tier > prio; tier-- {
 			if len(q.buckets[tier]) > 0 {
-				victim := q.buckets[tier][0]
-				q.buckets[tier] = q.buckets[tier][1:]
-				q.totalItems--
-				q.totalBytes -= victim.reservedBytes
-				if q.totalBytes < 0 {
-					q.totalBytes = 0
-				}
-				evicted = append(evicted, victim)
+				evicted = append(evicted, q.popTierHeadLocked(tier))
 				shed = true
 				break
 			}
@@ -567,14 +575,7 @@ func (q *shadowWarmupPriorityQueue) Pop() shadowWarmupJob {
 	}
 	for tier := 0; tier < 3; tier++ {
 		if len(q.buckets[tier]) > 0 {
-			job := q.buckets[tier][0]
-			q.buckets[tier] = q.buckets[tier][1:]
-			q.totalItems--
-			q.totalBytes -= job.reservedBytes
-			if q.totalBytes < 0 {
-				q.totalBytes = 0
-			}
-			return job
+			return q.popTierHeadLocked(tier)
 		}
 	}
 	return shadowWarmupJob{}

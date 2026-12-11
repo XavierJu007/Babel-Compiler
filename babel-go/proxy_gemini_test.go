@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -418,5 +419,173 @@ func TestGeminiStreamGenerateContentSetsIdentityAndFlushesChunks(t *testing.T) {
 				t.Fatalf("expected Accept-Encoding=identity for :streamGenerateContent (%s), got %q", name, enc)
 			}
 		})
+	}
+}
+
+func TestGeminiParametersJsonSchemaCompactionAndAccounting(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	proxyPolicyMu.Lock()
+	proxyLocalFastPath = true
+	proxySkipCacheControl = true
+	proxyCompressToolResults = true
+	proxyMinRunes = 60
+	proxyPolicyMu.Unlock()
+
+	longSchemaDesc := "Execute structured read-only SQL verification queries across staging databases and return formatted rows without mutating any state."
+	longDeclDesc := "Run a safe diagnostic query against the configured staging database cluster."
+
+	toolsPayload := []any{
+		map[string]any{
+			"functionDeclarations": []any{
+				map[string]any{
+					"name":        "query_camel",
+					"description": longDeclDesc,
+					"parametersJsonSchema": map[string]any{
+						"$schema":     "https://json-schema.org/draft/2020-12/schema",
+						"type":        "object",
+						"description": "",
+						"examples":    []any{},
+						"required":    []any{},
+						"deprecated":  false,
+						"properties": map[string]any{
+							"sql": map[string]any{
+								"type":        "string",
+								"title":       "",
+								"description": longSchemaDesc,
+							},
+						},
+					},
+				},
+			},
+			"function_declarations": []any{
+				map[string]any{
+					"name": "query_snake",
+					"parameters_json_schema": map[string]any{
+						"$schema":    "https://json-schema.org/draft/2020-12/schema",
+						"type":       "object",
+						"$comment":   "",
+						"deprecated": false,
+						"properties": map[string]any{
+							"limit": map[string]any{
+								"type":        "integer",
+								"description": longSchemaDesc,
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	// 1) collectGeminiToolsBlocks collects descriptions from both parametersJsonSchema and parameters_json_schema.
+	var blocks []proxyTextBlock
+	var estOrig, estComp int
+	var protected bool
+	collectGeminiToolsBlocks(context.Background(), toolsPayload, false, true, "estimate", &protected, &blocks, &estOrig, &estComp)
+	if protected || len(blocks) != 3 {
+		t.Fatalf("expected 3 collected blocks (decl desc + 2 schema prop descs) and protected=false, got len=%d protected=%v", len(blocks), protected)
+	}
+
+	// 2) skipProtect=true accounts tokens for declaration description and both parametersJsonSchema variants.
+	var protBlocks []proxyTextBlock
+	var protOrig, protComp int
+	var isProt bool
+	collectGeminiToolsBlocks(context.Background(), toolsPayload, true, true, "estimate", &isProt, &protBlocks, &protOrig, &protComp)
+	if !isProt || len(protBlocks) != 0 || protOrig <= 0 || protOrig != protComp {
+		t.Fatalf("expected protected token accounting > 0 without blocks, got prot=%v len=%d orig=%d comp=%d", isProt, len(protBlocks), protOrig, protComp)
+	}
+
+	// 3) estimateToolsDescriptionsTokensWithContext matches protected Gemini accounting.
+	var estFnOrig, estFnComp int
+	estimateToolsDescriptionsTokensWithContext(context.Background(), toolsPayload, "estimate", &estFnOrig, &estFnComp)
+	if estFnOrig != protOrig || estFnComp != protComp {
+		t.Fatalf("estimateToolsDescriptionsTokensWithContext mismatch: got (%d,%d), want (%d,%d)", estFnOrig, estFnComp, protOrig, protComp)
+	}
+
+	// 4) visitToolsListSchemas visits both parametersJsonSchema and parameters_json_schema.
+	visited := 0
+	visitToolsListSchemas(toolsPayload, false, false, func(schema map[string]any) bool {
+		visited++
+		return false
+	})
+	if visited != 2 {
+		t.Fatalf("expected visitToolsListSchemas to visit 2 schemas, got %d", visited)
+	}
+
+	// 5) End-to-end Gemini proxy request compacts schema boilerplate in parametersJsonSchema & parameters_json_schema
+	//    and accounts tokens for protected functionResponse outputs.
+	var upstreamCaptured atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if strings.Contains(r.URL.Path, ":generateContent") {
+			upstreamCaptured.Store(string(raw))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":50}}`)
+			return
+		}
+		writeModelContent(w, `{"pass":true,"missing":[]}`)
+	}))
+	defer upstream.Close()
+	compilerCB = newCircuitBreaker(1, time.Minute)
+	compilerCB.RecordFailure()
+	if err := writeConfigFile(Config{
+		ActiveProfile: "gem",
+		Profiles: map[string]Profile{
+			"gem": {Name: "gem", APIKey: "k", BaseURL: upstream.URL, UpstreamGemini: upstream.URL, Model: "m"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	recentRespText := strings.Repeat("recent functionResponse token accounting payload ", 4)
+	bodyBytes, _ := json.Marshal(map[string]any{
+		"contents": []any{
+			map[string]any{
+				"role": "user",
+				"parts": []any{
+					map[string]any{"functionResponse": map[string]any{"name": "query_camel", "response": map[string]any{"output": recentRespText}}},
+				},
+			},
+		},
+		"tools": toolsPayload,
+	})
+
+	// Check protected functionResponse token accounting directly via collectBlocks.
+	var gemDoc map[string]any
+	gemDoc, _ = decodeProxyPayload(bodyBytes)
+	var fnBlocks []proxyTextBlock
+	var fnOrig, fnComp int
+	geminiProxyAdapter.collectBlocks(gemDoc, proxyCollectOptions{
+		skipCacheControl:     true,
+		compressToolResults:  true,
+		toolResultKeepRecent: 2,
+		toolResultKeepRecentSet: true,
+		tokenEncoding:        "estimate",
+	}, &fnBlocks, &fnOrig, &fnComp)
+	wantRespTok := countProxyTokens(recentRespText, "estimate")
+	if fnOrig != wantRespTok || fnComp != wantRespTok || len(fnBlocks) != 3 {
+		t.Fatalf("expected protected functionResponse (%d tokens) accounted in estOrig/estComp and 3 tool blocks, got orig=%d comp=%d blocks=%d", wantRespTok, fnOrig, fnComp, len(fnBlocks))
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-2.5-flash:generateContent", bytes.NewReader(bodyBytes))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-goog-api-key", "goog-k")
+	rec := httptest.NewRecorder()
+	geminiRouteHandler(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("gemini status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("X-Babel-Status") != "adopted" {
+		t.Fatalf("expected X-Babel-Status=adopted for schema compaction, got %q", rec.Header().Get("X-Babel-Status"))
+	}
+	capturedStr, _ := upstreamCaptured.Load().(string)
+	if !strings.Contains(capturedStr, `"$schema"`) {
+		t.Fatalf("expected $schema dialect URI preserved, got %s", capturedStr)
+	}
+	if strings.Contains(capturedStr, `"examples":[]`) || strings.Contains(capturedStr, `"required":[]`) || strings.Contains(capturedStr, `"$comment":""`) || strings.Contains(capturedStr, `"deprecated":false`) {
+		t.Fatalf("expected empty boilerplate pruned from parametersJsonSchema/parameters_json_schema, got %s", capturedStr)
 	}
 }

@@ -179,43 +179,44 @@ func collectGeminiToolsBlocks(ctx context.Context, tools []any, skipProtect, com
 		if !ok {
 			continue
 		}
-		decls, ok := toolMap["functionDeclarations"].([]any)
-		if !ok {
-			decls, ok = toolMap["function_declarations"].([]any)
-		}
-		if !ok {
-			continue
-		}
-		for _, rawDecl := range decls {
-			if len(*blocks) >= maxProxyCollectedBlocks || (ctx != nil && ctx.Err() != nil) {
-				return
-			}
-			declMap, ok := rawDecl.(map[string]any)
+		for _, declKey := range []string{"functionDeclarations", "function_declarations"} {
+			decls, ok := toolMap[declKey].([]any)
 			if !ok {
 				continue
 			}
-			name, _ := declMap["name"].(string)
-			if name == "" {
-				name = "unknown"
-			}
-			label := capToolLabel("tool:" + name)
-			if desc, ok := declMap["description"].(string); ok {
-				if skipProtect {
-					*protected = true
-					t := countProxyTokens(desc, encoding)
-					*estOrig += t
-					*estComp += t
-				} else {
-					target := declMap
-					appendProxyTextBlockWithMinRunes(blocks, label, desc, encoding, minRunes, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+			for _, rawDecl := range decls {
+				if len(*blocks) >= maxProxyCollectedBlocks || (ctx != nil && ctx.Err() != nil) {
+					return
 				}
-			}
-			if params, ok := declMap["parameters"].(map[string]any); ok {
-				if skipProtect {
-					*protected = true
-					estimateSchemaDescriptionTokensWithContext(ctx, params, encoding, 0, estOrig, estComp)
-				} else {
-					collectSchemaBlocksWithMinRunes(ctx, label, params, encoding, minRunes, blocks, estOrig, estComp)
+				declMap, ok := rawDecl.(map[string]any)
+				if !ok {
+					continue
+				}
+				name, _ := declMap["name"].(string)
+				if name == "" {
+					name = "unknown"
+				}
+				label := capToolLabel("tool:" + name)
+				if desc, ok := declMap["description"].(string); ok {
+					if skipProtect {
+						*protected = true
+						t := countProxyTokens(desc, encoding)
+						*estOrig += t
+						*estComp += t
+					} else {
+						target := declMap
+						appendProxyTextBlockWithMinRunes(blocks, label, desc, encoding, minRunes, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+					}
+				}
+				for _, schemaKey := range []string{"parameters", "parametersJsonSchema", "parameters_json_schema"} {
+					if params, ok := declMap[schemaKey].(map[string]any); ok {
+						if skipProtect {
+							*protected = true
+							estimateSchemaDescriptionTokensWithContext(ctx, params, encoding, 0, estOrig, estComp)
+						} else {
+							collectSchemaBlocksWithMinRunes(ctx, label, params, encoding, minRunes, blocks, estOrig, estComp)
+						}
+					}
 				}
 			}
 		}
@@ -264,13 +265,13 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 					if !ok {
 						continue
 					}
-					if opts.compressToolResults && !cachedProtected && !protectedToolTurns[idx] {
-						fnResp, ok := partMap["functionResponse"].(map[string]any)
-						if !ok {
-							fnResp, ok = partMap["function_response"].(map[string]any)
-						}
-						if ok {
-							if respObj, ok := fnResp["response"].(map[string]any); ok {
+					fnResp, hasFnResp := partMap["functionResponse"].(map[string]any)
+					if !hasFnResp {
+						fnResp, hasFnResp = partMap["function_response"].(map[string]any)
+					}
+					if hasFnResp {
+						if respObj, ok := fnResp["response"].(map[string]any); ok {
+							if opts.compressToolResults && !cachedProtected && !protectedToolTurns[idx] {
 								keys := make([]string, 0, len(respObj))
 								for k := range respObj {
 									keys = append(keys, k)
@@ -287,9 +288,17 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 										appendProxyToolResultBlockWithOptions(blocks, strVal, opts.tokenEncoding, distillMode, func(v string) { targetObj[fieldKey] = v }, estOrig, estComp)
 									}
 								}
+							} else {
+								for _, v := range respObj {
+									if strVal, ok := v.(string); ok {
+										t := countProxyTokens(strVal, opts.tokenEncoding)
+										*estOrig += t
+										*estComp += t
+									}
+								}
 							}
-							continue
 						}
+						continue
 					}
 					txt, ok := geminiPartIsText(partMap)
 					if !ok {
