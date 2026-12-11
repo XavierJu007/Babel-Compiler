@@ -18,8 +18,8 @@ Run these commands in the extracted folder; on Windows, use `.\babel.exe` in pla
 ./babel -list-profiles
 ./babel -clear-cache
 
-# Configure DeepSeek Flash no-thinking profile and probe latency
-./babel -profile deepseek -base-url https://api.deepseek.com/chat/completions -api-key <KEY> -model deepseek-flash -disable-thinking -save-config -probe
+# Configure DeepSeek Flash no-thinking profile (with optional -fallback-profile for overflow/429/circuit failover) and probe latency
+./babel -profile deepseek -base-url https://api.deepseek.com/chat/completions -api-key <KEY> -model deepseek-flash -disable-thinking -fallback-profile backup -save-config -probe
 
 # Strict-gate compile (default strategy=auto; atomic UTF-8 output via -o; fails never overwrite -o)
 ./babel -f prompt.md -gate -o prompt.babel.txt
@@ -55,7 +55,7 @@ Run these commands in the extracted folder; on Windows, use `.\babel.exe` in pla
 ./babel -completion zsh
 ```
 
-Start a fixed port with session-level CLI proxy options (profile, per-protocol upstream URLs, Dry-Run, compile budget) and inspect live proxy status / ROI ledger (stop cleanly via `POST /api/shutdown` or the Web UI button):
+Start a fixed port (or `-lan` for `0.0.0.0:8080–8099`, or `BABEL_SERVE_ADDR` for the default listen address used by the server, `doctor`, and `-proxy-status`) with session-level CLI proxy options (profile, per-protocol upstream URLs, Dry-Run, compile budget) and inspect live proxy status / ROI ledger (stop cleanly via `POST /api/shutdown` or the Web UI button):
 
 ```bash
 ./babel -serve 127.0.0.1:8080 -profile deepseek \
@@ -63,6 +63,7 @@ Start a fixed port with session-level CLI proxy options (profile, per-protocol u
   -upstream-anthropic https://api.anthropic.com \
   -upstream-gemini https://generativelanguage.googleapis.com \
   -dry-run -compile-budget 5s
+./babel -lan -profile deepseek                  # shortcut for 0.0.0.0:8080-8099 LAN / headless Linux access
 ./babel -proxy-status -serve 127.0.0.1:8080
 
 curl http://127.0.0.1:8080/api/compile \
@@ -81,12 +82,14 @@ Set a default `upstream_url` or dedicated per-protocol upstreams (`upstream_open
 | OpenAI Chat | `/v1/chat/completions` | `Authorization` or `api-key` | Compresses `system`, `user`, tool descriptions, and historical `tool` outputs (`<1ms` lossless); protects `prompt_cache_key` / `prompt_cache_retention` |
 | OpenAI Responses | `/v1/responses` | `Authorization` or `api-key` | Compresses `instructions`, `input`, tool descriptions, and historical `function_call_output` items |
 | Anthropic | `/v1/messages` | `x-api-key` or `Authorization` | Compresses `system`, `user`, tool descriptions, and historical `tool_result` blocks; protects `cache_control` prefixes |
-| Gemini | `/v1beta/models/*:generateContent` | `x-goog-api-key`, `Authorization`, or `?key=` | Compresses `systemInstruction`, `contents`, and historical `functionResponse` parts; protects `cachedContent` prefixes |
+| Gemini | `/v1beta/models/*:generateContent` | `x-goog-api-key`, `Authorization`, or `?key=` | Compresses `systemInstruction`, `contents`, `functionDeclarations` (`parameters` / `parametersJsonSchema` / `parameters_json_schema`), and historical `functionResponse` parts (`<1ms` lossless / optional distillation); protects `cachedContent` prefixes |
 | Other endpoints | `/v1/*`, `/v1beta/*` (e.g. `/v1/models`, `/v1/embeddings`) | Same as above | Zero-parse streaming passthrough |
 
 **Compilation uses the saved profile; final execution uses `model` from the request body.** The caller must provide the upstream key; the proxy never borrows the compiler key.
 
-The proxy replaces only eligible text fields while preserving roles, tool schemas, query strings and client headers; model responses (including long SSE streams) pass through directly without re-translation. Tier-0.5 deterministic structural lossless compression (`<1ms`, 0 LLM cost: ANSI CSI/OSC & `\r` progress collapse, multi-line and inline JSON minification outside code fences, decorative test-banner & repeated-line folding, wide-column table compaction, XML wrapper tightening, Markdown list/table compaction, unprotected schema boilerplate pruning including empty `description`/`examples`/`$comment`/`required` and `deprecated:false` while preserving `$schema` and non-empty `$comment` with Dry-Run potential accounting, and `babel analyze`-aligned literal-heavy pre-flight short-circuit) compacts historical tool outputs (`-compress-tool-results`, configurable keep window via `-tool-result-keep` defaulting to 2 turns) and tool schemas while strictly respecting cross-section prompt cache prefix order (including Anthropic `tools -> system -> messages` breakpoints under `skip_cache_control=true`), persistent validation cache (`valcache-v1`), built-in `coding-agent` domain & server-default `auto` domain routing (`-proxy-domains` / `X-Babel-Domains`), and hint-aware chunk caching. Diagnostic headers (`X-Babel-Original-Tokens`, `X-Babel-Saved-Tokens`) and real ROI accounting track both tokens (`net_saved_tokens`, `upstream_cached_tokens`, `break_even_reached`), per-role / per-protocol bloat breakdown (`system`, `tools`, `tool_result`, `user`), and optional USD cost-weighted estimates (`net_saved_usd`, `roi_multiple`, with 1-click pricing presets, zero-LLM prompt insight bar `/api/analyze`, and toggleable line-diff preview in Web UI) on `GET /healthz`, `GET /api/logs`, `-proxy-status`, and the Web UI telemetry bar (with client-side redacted JSON/CSV session export). Supports `X-Babel-Dry-Run: true`, `X-Babel-Bypass: 1`, `X-Babel-Compile-Budget`, `X-Babel-Skip-Cache-Control`, `X-Babel-Compress-Tool-Results`, runtime cache clearing, and graceful shutdown (`POST /api/shutdown`). [Full setup and fallback rules (Chinese)](validation.md#4-代理使用).
+The proxy replaces only eligible text fields while preserving roles, tool schemas, query strings and client headers; model responses (including long SSE streams) pass through directly without re-translation. Tier-0.5 deterministic structural lossless compression (`<1ms`, 0 LLM cost: ANSI CSI/OSC & `\r` progress collapse, multi-line and inline JSON minification outside code fences, decorative test-banner & repeated-line folding, wide-column table compaction, XML wrapper tightening, Markdown list/table compaction, unprotected schema boilerplate pruning including empty `description`/`examples`/`$comment`/`required` and `deprecated:false` while preserving `$schema` and non-empty `$comment` with Dry-Run potential accounting, and `babel analyze`-aligned literal-heavy pre-flight short-circuit) compacts historical tool outputs (`-compress-tool-results`, configurable keep window via `-tool-result-keep` defaulting to 2 turns, plus optional structural distillation via `BABEL_PROXY_TOOL_RESULT_DISTILL` / `X-Babel-Tool-Result-Distill` = `off` | `epoch` | `aggressive` or `POST /api/logs` `action="update_policy"` `tool_result_distill`) and tool schemas while strictly respecting cross-section prompt cache prefix order (including Anthropic `tools -> system -> messages` breakpoints under `skip_cache_control=true`), persistent validation cache (`valcache-v1`), built-in `coding-agent` domain & server-default `auto` domain routing (`-proxy-domains` / `X-Babel-Domains`), and hint-aware chunk caching. Diagnostic headers (`X-Babel-Original-Tokens`, `X-Babel-Saved-Tokens`) and real ROI accounting track both tokens (`net_saved_tokens`, `upstream_cached_tokens`, `break_even_reached`), per-role / per-protocol bloat breakdown (`system`, `tools`, `tool_result`, `user`), and optional USD cost-weighted estimates (`net_saved_usd`, `roi_multiple`, with 1-click pricing presets, zero-LLM prompt insight bar `/api/analyze`, and toggleable line-diff preview in Web UI) on `GET /healthz`, `GET /api/logs`, `-proxy-status`, and the Web UI telemetry bar (with client-side redacted JSON/CSV session export). Supports `X-Babel-Dry-Run: true`, `X-Babel-Bypass: 1`, `X-Babel-Compile-Budget`, `X-Babel-Skip-Cache-Control`, `X-Babel-Compress-Tool-Results`, `X-Babel-Tool-Result-Distill`, runtime cache clearing, and graceful shutdown (`POST /api/shutdown`).
+
+The Web UI provides tabs **「编译」**, **「透明代理」**, **「历史记录」**, **「节省看板」**, **「领域库」**, and **「设置」** (with appearance themes **「星夜（默认）」** / **「深黑」** / **「浅色」** / **「跟随系统」**). In **「历史记录」**, `GET /api/history` (supporting `source`, `decision`, `protocol`, `range`, `q`, `view=summary`, `page`, `page_size`, and `id`) and `DELETE /api/history` persist redacted audit records across restarts (default 30-day retention, 2000 entries, 16 MiB cap). For non-loopback/LAN security boundaries, `BABEL_ALLOWED_HOSTS` whitelists custom hostnames, `BABEL_AUTH_TOKEN` (when set) requires `Authorization: Bearer` or `X-Babel-Auth-Token` on all `/api/*` management endpoints without affecting `/v1/*` or `/v1beta/*` proxy traffic, and LAN mode rejects `X-Upstream-BaseURL` overrides unless `BABEL_ALLOW_LAN_UPSTREAM_HEADER=1` (`BABEL_PROXY_ALLOWED_ORIGINS` applies to `/v1/` and `/v1beta/` only). [Full setup and fallback rules (Chinese)](validation.md#4-代理使用).
 
 ## Why It Saves Money (Break-Even Economics)
 
@@ -103,7 +106,7 @@ The container listens on `0.0.0.0:8080` internally, while [docker-compose.yml](.
 docker compose up -d --build
 ```
 
-For trusted LAN or headless Linux access, switch the Compose port mapping to `"0.0.0.0:18080:8080"` (or run natively with `./babel -serve 0.0.0.0:18080` / `./babel -lan`). See [docker-compose.yml](../../docker-compose.yml) for `BABEL_ALLOWED_HOSTS`, `BABEL_PROXY_DRY_RUN=true`, and container sidecar (`network_mode: "service:babel"`) examples.
+For trusted LAN or headless Linux access, switch the Compose port mapping to `"0.0.0.0:18080:8080"` (or run natively with `./babel -serve 0.0.0.0:18080`, `./babel -lan`, or `BABEL_SERVE_ADDR`). See [docker-compose.yml](../../docker-compose.yml) for `BABEL_ALLOWED_HOSTS`, `BABEL_AUTH_TOKEN`, `BABEL_PROXY_DRY_RUN=true`, and container sidecar (`network_mode: "service:babel"`) examples.
 
 ## Real-Model Evaluation (`babel-eval`)
 

@@ -48,7 +48,7 @@ flowchart LR
 > - 在没有图形界面的 Linux 终端下启动时，Babel 会自动跳过桌面浏览器拉起，并在终端直接给出可访问地址与操作指引；加上 `-lan` 或 `-serve 0.0.0.0:18080` 后，直接用同局域网电脑/手机浏览器打开终端打印的 `http://<局域网IP>:<端口>` 即可。
 > - 也支持环境变量 `BABEL_SERVE_ADDR=0.0.0.0:18080` 持久化默认监听地址；若通过内网自定义域名访问，可配置 `BABEL_ALLOWED_HOSTS=babel.lan,myserver.local`。
 > - 若主机仅允许本机环回监听，也可在本机执行 SSH 端口转发 `ssh -N -L 8080:127.0.0.1:8080 <user>@<host>` 后打开 `http://127.0.0.1:8080`。
-> - **安全提示**：Babel 无内置用户登录鉴权，请仅在可信局域网内启用 `0.0.0.0` / `-lan`，切勿直接暴露到公网。
+> - **安全提示**：默认 `/api/*` 管理接口不设登录鉴权；在局域网模式下建议设置 `BABEL_AUTH_TOKEN`（要求管理请求通过 `Authorization: Bearer <token>` 或 `X-Babel-Auth-Token: <token>` 鉴权，不影响客户端代理请求），且服务端默认拒绝 `X-Upstream-BaseURL` 动态覆盖上游（除非显式设置 `BABEL_ALLOW_LAN_UPSTREAM_HEADER=1`）。请仅在可信局域网内启用 `0.0.0.0` / `-lan`，切勿直接暴露到公网。
 
 ---
 
@@ -141,9 +141,9 @@ flowchart LR
   import OpenAI from "openai";
   const client = new OpenAI({ baseURL: "http://127.0.0.1:15678/v1", apiKey: "你的真实OpenAI_Key" });
   ```
-- **Cursor / Cline / Cherry Studio**
-  - 在客户端设置的 Base URL / API Host 中填入 `http://127.0.0.1:15678/v1`（Anthropic 协议填 `http://127.0.0.1:15678`）。
-  - 如果客户端从带浏览器 `Origin` 的 WebView 发起请求并遇到跨源拒绝，启动 Babel 时加环境变量白名单：
+- **Cline / Cherry Studio**
+  - 在客户端设置的 Base URL / API Host 中填入 `http://127.0.0.1:15678/v1`（Anthropic 协议填 `http://127.0.0.1:15678`）。Cursor 的自定义 Base URL 由其云端发起请求，访问不到本机 `127.0.0.1`。
+  - 如果客户端从带浏览器 `Origin` 的 WebView 发起请求并遇到跨源拒绝，启动 Babel 时加环境变量白名单（同时作用于 `/v1/*` 与 `/v1beta/*`）：
     ```bash
     BABEL_PROXY_ALLOWED_ORIGINS="http://localhost:3000" ./bin/babel -serve 127.0.0.1:15678
     ```
@@ -160,7 +160,7 @@ flowchart LR
 
 ## 第 5 步：验证是否接通
 
-1. **Web 控制台一键探测**：切到侧栏「透明代理」页，点击 **「测试代理链路 (Dry-Run)」**，查看上方状态提示和下方日志列表。
+1. **Web 控制台一键探测**：切到侧栏「透明代理」页，点击页面右上方 **「测试链路」**（或「接入向导」里的 **「发送一条测试请求 (Dry-Run)」**），查看上方状态提示和下方日志列表；如需跨重启追溯所有脱敏审计记录，可切到侧栏 **「历史记录」** 页（对应 `GET`/`DELETE /api/history`）。
 2. **检查 `curl` 响应头**：发送带 `X-Babel-Dry-Run: true` 的请求，观察返回头：
    - `X-Babel-Status`：`adopted`（正式采用压缩）、`dry-run-hit`（Dry-Run 测算命中）或 `passthrough`（透传原文）
    - `X-Babel-Compile-Ms`：编译/校验耗时（缓存双命中时接近 0 ms）
@@ -184,7 +184,7 @@ flowchart LR
 1. **后台异步预热（`async_warmup=true`）**：首次见到一段新的 `system` 或工具定义文本时，当前请求直接原样转发（不让用户干等），同时在后台完成编译与校验；**从第 2 次请求起**命中内存缓存直接采用。
 2. **`user` 文本频次门槛（默认 ≥ 2 次）**：一次性的短提问只预热 `system` / 工具定义；同样的 `user` 长文本出现至少 2 次才会触发后台预热。
 3. **最小长度门槛（默认 150 字符）**：短于 150 字符的文本块跳过编译，直接保留原文。
-4. **缓存前缀保护（`skip_cache_control=true`）**：默认保护 Anthropic `cache_control` 断点前缀、OpenAI `prompt_cache_key` 前缀和 Gemini `cachedContent` 前缀，避免破坏上游 Prompt Caching 折扣。因此像 Claude Code 这样带缓存断点的客户端，命中省钱主要来自**历史 `tool_result` 无损瘦身（`<1ms`）**和长 `user` 消息。
+4. **缓存前缀保护（`skip_cache_control=true`）**：默认保护 Anthropic `cache_control` 断点前缀、OpenAI `prompt_cache_key` 前缀和 Gemini `cachedContent` 前缀，避免破坏上游 Prompt Caching 折扣。因此像 Claude Code 这样带缓存断点的客户端，命中省钱主要来自**历史 `tool` / `tool_result` / `functionResponse` `<1ms` 无损瘦身**（或按需在「代理策略与调试头」开启「历史工具结果蒸馏」`epoch`/`aggressive`）和长 `user` 消息；Gemini 也支持 `functionDeclarations` 下 `parametersJsonSchema` / `parameters_json_schema` 的描述与样板剪枝。
 5. **未缩短或校验未通过的块保留原文**：如果候选没有比原文更短，或等义校验未通过，Babel 会安全回退保留原文；长文本按块流水校验，仅回退未通过的块，通过的块照常采用。
 
 ---
@@ -205,5 +205,5 @@ flowchart LR
 ## 安全回退与调试开关
 
 - **单次请求跳过压缩**：在请求头加上 `X-Babel-Bypass: 1`，Babel 零解析流式直通。
-- **Dry-Run 观察模式**：在 Web「透明代理 → 代理策略」勾选 **Dry-Run 观察模式**，或加请求头 `X-Babel-Dry-Run: true`——100% 原样转发上游，仅在后台测算可省 token。
+- **Dry-Run 观察模式**：在 Web「透明代理 → 代理策略与调试头」勾选 **Dry-Run 观察模式**，或加请求头 `X-Babel-Dry-Run: true`——100% 原样转发上游，仅在后台测算可省 token。
 - **随时恢复直连**：在终端执行 `unset ANTHROPIC_BASE_URL OPENAI_BASE_URL GOOGLE_GEMINI_BASE_URL`，即可立刻退回直连原始服务。

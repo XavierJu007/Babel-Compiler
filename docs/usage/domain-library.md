@@ -54,9 +54,9 @@ curl http://127.0.0.1:8080/api/compile \
 X-Babel-Domains: application-security,api-contract
 ```
 
-名称以逗号分隔，适用于 OpenAI 与 Anthropic 代理入口。未知领域返回明确错误；未选择时只使用 `common`。
+名称以逗号分隔，适用于 OpenAI、Anthropic 与 Gemini 代理入口。未知领域返回明确错误；未选择时只使用 `common`。
 
-所有入口使用固定的 `mixed` 表达规则，优先把句子展开压成紧凑关系行。原文语言、英语、缩写和公共符号可以混用，不需要给消费模型附加词典。透明代理压缩 OpenAI 的 `system` / `user`、Anthropic 顶层 `system` 与 `user` 文本，以及工具和参数 schema 的描述；候选只替换对应文本字段，不改变角色或工具结构。具体范围见[代理使用](validation.md#4-代理使用)，选择领域不会扩大范围。自解释不要求完整自然语言句子；原任务的回答语言和格式要求仍须保留，代理直接透传模型响应，不额外回译。
+所有入口使用固定的 `mixed` 表达规则，优先把句子展开压成紧凑关系行。原文语言、英语、缩写和公共符号可以混用，不需要给消费模型附加词典。透明代理压缩 OpenAI 的 `system` / `user`、Anthropic 顶层 `system` 与 `user`、Gemini 的 `systemInstruction` 与 `contents` 文本，以及工具和参数 schema 的描述；候选只替换对应文本字段，不改变角色或工具结构。具体范围见[代理使用](validation.md#4-代理使用)，选择领域不会扩大范围。自解释不要求完整自然语言句子；原任务的回答语言和格式要求仍须保留，代理直接透传模型响应，不额外回译。
 
 ## 4. 创建或编辑领域
 
@@ -145,7 +145,7 @@ API 保存采用临时文件后替换。直接编辑文件时，保存后需重�
 
 ## 5. 管理 API 与重载
 
-服务只允许环回监听。浏览器访问须来自控制台同源，不能从其他网站或 `Origin: null` 修改领域；原生本机客户端可按下列方式调用。写请求须带 `Content-Type: application/json`。统一入口的 8 MiB 请求上限不会放宽领域文件自身的 256 KiB 限制。
+服务默认仅监听本机环回地址（`127.0.0.1` / `[::1]` / `localhost`）；如需局域网访问，可通过 `-lan` 或 `-serve 0.0.0.0:<端口>` 开启，并可通过 `BABEL_ALLOWED_HOSTS` 放行自定义内网主机名。若服务端设置了 `BABEL_AUTH_TOKEN`，调用 `/api/domains` 等 `/api/*` 管理接口时须在 `Authorization: Bearer <token>` 或 `X-Babel-Auth-Token: <token>` 中携带匹配凭据（未设置时保持本地/可信局域网免密访问）。浏览器访问须来自控制台同源，不能从其他网站或 `Origin: null` 修改领域；原生本机客户端可按下列方式调用。写请求须带 `Content-Type: application/json`。统一入口的 8 MiB 请求上限不会放宽领域文件自身的 256 KiB 限制。
 
 | 请求 | 请求体 | 用途 |
 | --- | --- | --- |

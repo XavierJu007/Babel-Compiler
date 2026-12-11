@@ -63,7 +63,7 @@ go build -o bin/babel ./babel-go
 
 客户端保留自己的 API Key 或登录方式，Babel 原样转发，绝不借用编译模型的 Key。
 
-1. **固定端口启动**：`./babel -serve 127.0.0.1:8080`（`babel wrap` 与 `babel doctor` 默认都用 8080）。如需**局域网访问**或在**无桌面 Linux 终端**里方便用其他设备打开控制台，运行 `./babel -lan` 或 `./babel -serve 0.0.0.0:18080`（简写 `-serve :18080`），启动后会自动打印可直接访问的 `http://<局域网IP>:<端口>` 地址（仍保留 DNS Rebinding 与跨站拦截，请勿直接暴露公网）。
+1. **固定端口启动**：`./babel -serve 127.0.0.1:8080`（`babel wrap` 与 `babel doctor` 默认都用 8080，亦读取 `BABEL_SERVE_ADDR`）。如需**局域网访问**或在**无桌面 Linux 终端**里方便用其他设备打开控制台，运行 `./babel -lan` 或 `./babel -serve 0.0.0.0:18080`（简写 `-serve :18080`），启动后会自动打印可直接访问的 `http://<局域网IP>:<端口>` 地址（仍保留 DNS Rebinding、跨站拦截与默认禁止 `X-Upstream-BaseURL` 覆盖，并可用 `BABEL_AUTH_TOKEN` 保护 `/api/*`；请勿直接暴露公网）。
 2. **填写上游**：在「设置」页填客户端原本访问的 Anthropic / OpenAI / Gemini 地址（官方或中转站），保存即生效。OpenAI 协议客户端务必填「OpenAI 上游」，否则请求会被转发到编译模型地址。
 3. **让客户端指向 Babel**：
 
@@ -76,8 +76,8 @@ go build -o bin/babel ./babel-go
 
 - Cursor 的自定义 Base URL 由其云端发起请求，访问不到你本机的 `127.0.0.1`。
 - 零成本编译模型：本地 Ollama，`http://127.0.0.1:11434/v1/chat/completions`，Key `ollama`，模型 `qwen2.5:7b`。
-- 想零风险试用就开 **Dry-Run**（`-dry-run` 或「代理策略」里的开关）：请求原样转发，Babel 只测算能省多少。
-- 用 `babel doctor -json` 一键体检。控制台「透明代理」页有分步接入向导，「节省看板」按 1h / 24h / 7d 展示节省的 Token。
+- 想零风险试用就开 **Dry-Run**（`-dry-run` 或「代理策略与调试头」里的开关）：请求原样转发，Babel 只测算能省多少。
+- 用 `babel doctor -json` 一键体检。控制台「透明代理」页有实时请求与接入向导，「历史记录」页（`GET/DELETE /api/history`）跨重启持久化脱敏审计记录，「节省看板」按 1h / 24h / 7d 展示节省的 Token。
 
 首次请求常显示「原文透传」：新文本先在后台编译，再次出现时才会压缩。编译模型远比主力模型便宜、且长 system 提示词与工具定义在多轮 Agent 对话中重复时，最省钱。
 

@@ -119,6 +119,7 @@ babel -profile main \
 - **Always set `-upstream-openai` for OpenAI-protocol clients.** If it is empty, Babel forwards OpenAI requests to the *compiler model's* address, which is wrong unless both are the same service.
 - API key: `env:VAR_NAME` keeps the key out of the config file, but that variable must also be set wherever Babel runs. A plain key also works and is stored in `~/.babel_config.json`. Let the user choose. Never print or echo the key.
 - `-save-config` only updates the flags you pass; other saved fields are kept. Saved changes apply to a running Babel immediately, no restart needed.
+- Optional failover: `-fallback-profile <name>` specifies a saved profile to use automatically when the primary compiler overflows, hits 429, or trips its circuit breaker.
 - Optional connectivity test for the compiler model: `babel -profile main -probe`.
 
 ---
@@ -134,7 +135,7 @@ babel -serve 127.0.0.1:8080
 Keep it running (a separate terminal window or a background process). The web console is then at `http://127.0.0.1:8080`.
 
 - If port 8080 is taken by another program, use another port (e.g. `127.0.0.1:8081`) and pass the same `-serve 127.0.0.1:8081` to `wrap` and `doctor` below.
-- If the user wants **LAN access** (e.g. port `18080`) or is developing on a **headless Linux terminal** without a desktop browser, ask first and start with `babel -serve 0.0.0.0:18080` (or `babel -lan`). Babel will print ready-to-open `http://<LAN-IP>:<port>` URLs and skip launching a local desktop browser. (`BABEL_SERVE_ADDR` can also set the default listen address, and `BABEL_ALLOWED_HOSTS` allows custom LAN hostnames.)
+- If the user wants **LAN access** (e.g. port `18080`) or is developing on a **headless Linux terminal** without a desktop browser, ask first and start with `babel -serve 0.0.0.0:18080` (or `babel -lan`). Babel will print ready-to-open `http://<LAN-IP>:<port>` URLs and skip launching a local desktop browser. (`BABEL_SERVE_ADDR` sets the default listen address, `BABEL_ALLOWED_HOSTS` allows custom LAN hostnames, `BABEL_AUTH_TOKEN` protects `/api/*` management endpoints with `Authorization: Bearer` or `X-Babel-Auth-Token` without affecting `/v1/*` or `/v1beta/*` proxy traffic, and LAN mode blocks `X-Upstream-BaseURL` overrides unless `BABEL_ALLOW_LAN_UPSTREAM_HEADER=1`.)
 - To run Babel in the background at login (ask the user first): `babel service install -serve 127.0.0.1:8080 -profile main` (or `-serve 0.0.0.0:18080` for trusted LAN), then run the enable command it prints. Remove later with `babel service uninstall`.
 
 ---
@@ -197,7 +198,7 @@ client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="<the user's existi
    - In `upstreams.detail`, the user's protocol must say `显式配置(<url>)` (explicitly configured). `需覆盖` means the upstream is missing; for OpenAI, `可回退编译地址` means requests would go to the compiler model's address. In both cases go back to step 3. (The overall `ok` can still be `true` in these cases, so check the detail.)
    - `credential` / `compiler_url` failures concern the compiler model only. Each failing item includes a `fix_cmd`.
 2. Ask the user to send one normal message from the client, then run `curl -s http://127.0.0.1:8080/healthz`. `metrics.requests_total` must have increased.
-3. Optionally have the user open `http://127.0.0.1:8080` → 「透明代理」 to see each request, and 「节省看板」 for token savings.
+3. Optionally have the user open `http://127.0.0.1:8080` → 「透明代理」 to see live requests, 「历史记录」 (`GET /api/history`, cleared with `DELETE /api/history`) for persistent redacted audit logs across restarts, and 「节省看板」 for token savings.
 
 The first request often shows 「原文透传」 (passed through unchanged). That is expected: new text is compiled in the background and compression applies once the same text repeats (system prompts and tool definitions from the 2nd request; user messages only after they recur). Text shorter than 150 characters is never compressed.
 

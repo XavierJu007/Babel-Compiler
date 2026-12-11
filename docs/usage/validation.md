@@ -82,7 +82,7 @@ Web 中，在「本次校验方式」选择 `compare` 或 `blind`，保持「严
 ./bin/babel -serve 127.0.0.1:8080
 ```
 
-服务只允许明确的环回地址，`localhost` 固定绑定到 `127.0.0.1`，不支持 `0.0.0.0` 或局域网监听。入口校验与监听地址对应的 `Host` 和端口，浏览器请求还须同源，拒绝 `Origin: null` 与跨站来源。API 和代理写请求只接受 `application/json`，入站正文最多 8 MiB；领域文件另有更小限制。页面禁止嵌入，API/代理响应强制 `nosniff` 和限制脚本执行的 CSP。原生本机客户端无须增加浏览器来源头。
+默认监听环回地址（`127.0.0.1`、`[::1]` 或 `localhost`，其中 `localhost` 固定绑定 `127.0.0.1`）；需要局域网访问或在无桌面 Linux 终端使用时，可通过 `-lan`（自动绑定 `0.0.0.0:8080–8099`）或 `-serve 0.0.0.0:<端口>` / `-serve :<端口>` / `-serve [::]:<端口>` / 本机或局域网私有 IP 开启（也可由 `BABEL_SERVE_ADDR` 设置默认监听地址，不支持域名绑定）。入口校验与监听地址对应的 `Host` 和端口：环回模式仅放行监听地址、`localhost` 与回环 IP；非环回模式允许 `localhost`、字面量 IP、本机主机名及通过 `BABEL_ALLOWED_HOSTS` 显式放行的自定义主机名（逗号分隔，忽略 `*`）。浏览器请求还须同源，拒绝 `Origin: null` 与跨站来源（`/v1/`、`/v1beta/` 代理路由在 `BABEL_PROXY_ALLOWED_ORIGINS` 显式放行时除外）。若配置了环境变量 `BABEL_AUTH_TOKEN`，所有 `/api/*` 管理接口均须在 `Authorization: Bearer <token>` 或 `X-Babel-Auth-Token: <token>` 中携带匹配凭据（恒定时间校验）；未设置时保持本机/可信局域网免密访问，代理路径（`/v1/*`、`/v1beta/*`）仍使用调用方自身的上游认证而不要求 `BABEL_AUTH_TOKEN`。局域网监听模式下默认拒绝 `X-Upstream-BaseURL` 动态覆盖上游地址（返回 `400`），仅在服务端显式设置 `BABEL_ALLOW_LAN_UPSTREAM_HEADER=1` 时放行。API 和代理结构化 JSON 写请求只接受 `application/json`，管理 API 入站正文最多 8 MiB；领域文件另有更小限制。页面禁止嵌入，API/代理响应强制 `nosniff` 和限制脚本执行的 CSP。原生本机客户端无须增加浏览器来源头。
 
 ### 编译并严格校验
 
@@ -138,47 +138,55 @@ curl http://127.0.0.1:8080/api/validate \
 
 第一次接入请先看 [透明代理接入指南](proxy-quickstart.md)。
 
-OpenAI `/v1/chat/completions`、OpenAI `/v1/responses` 与 Anthropic `/v1/messages` 代理均支持以下请求头（其余 `/v1/*` 路径如 `/v1/models`、`/v1/messages/count_tokens`、`/v1/embeddings` 自动零解析流式透传）：
+OpenAI `/v1/chat/completions`、OpenAI `/v1/responses`、Anthropic `/v1/messages` 与 Gemini `/v1beta/models/*:generateContent` 代理均支持以下请求头（其余 `/v1/*`、`/v1beta/*` 路径如 `/v1/models`、`/v1/messages/count_tokens`、`/v1/embeddings` 自动零解析流式透传）：
 
 ```text
 X-Babel-Profile: compiler
 X-Babel-Validation-Mode: blind
 X-Babel-Reader-Profile: reader
-X-Babel-Dry-Run: true                # 可选：观察模式，100% 原样转发上游并后台测算可省 Token
-X-Babel-Bypass: 1                    # 可选：跳过压缩直接流式透传
-X-Babel-Compile-Budget: 3s           # 可选：单次请求编译预算，超时立即回退原文
-X-Babel-Skip-Cache-Control: true     # 可选：保护带 cache_control 的前缀不被改动
-X-Babel-Compress-Developer: true     # 可选：允许压缩 OpenAI developer 角色（默认关闭）
+X-Babel-Dry-Run: true                     # 可选：观察模式，100% 原样转发上游并后台测算可省 Token
+X-Babel-Bypass: 1                         # 可选：跳过压缩直接流式透传
+X-Babel-Compile-Budget: 3s                # 可选：单次请求编译预算，超时立即回退原文
+X-Babel-Skip-Cache-Control: true          # 可选：保护带 cache_control / cachedContent / prompt_cache_key 的前缀不被改动
+X-Babel-Compress-Developer: true          # 可选：允许压缩 OpenAI developer 角色（默认关闭）
+X-Babel-Compress-Tool-Results: true       # 可选：开启历史工具输出 <1ms 无损瘦身（默认开启）
+X-Babel-Tool-Result-Distill: epoch        # 可选：历史工具输出结构化蒸馏模式（off / epoch / aggressive，默认 off）
 ```
 
-省略请求头时继承所选方案与服务端默认配置；方案未设置校验方式时使用 `compare`。`X-Babel-Reader-Profile` 需要指向已保存方案；显式发送空值可以清除继承的阅读器，改用本次编译方案。代理会在响应头附加不覆写上游的 `X-Babel-Status`（采纳时 `adopted`、观察命中时 `dry-run-hit`）、`X-Babel-Dry-Run-Saved-Tokens` 与 `X-Babel-Compile-Ms` 便于排查，并提供 `GET /healthz` 返回运行状态与代理指标；Web 控制台「透明代理」页签中的「代理策略」栏也支持运行期免重启动态切换 Dry-Run 等策略（`POST /api/logs` `action="update_policy"`）。
+省略请求头时继承所选方案与服务端默认配置；方案未设置校验方式时使用 `compare`。`X-Babel-Reader-Profile` 需要指向已保存方案；显式发送空值可以清除继承的阅读器，改用本次编译方案。代理会在响应头附加不覆写上游的 `X-Babel-Status`（采纳时 `adopted`、观察命中时 `dry-run-hit`）、`X-Babel-Dry-Run-Saved-Tokens` 与 `X-Babel-Compile-Ms` 便于排查，并提供 `GET /healthz` 返回运行状态与代理指标；Web 控制台「透明代理」页签中的「代理策略与调试头」栏也支持运行期免重启动态切换 Dry-Run 等策略（`POST /api/logs` `action="update_policy"`），「历史记录」页签及 `GET`/`DELETE /api/history` 则提供跨重启持久化脱敏审计记录（默认保留 30 天）。
 
 常用服务端环境变量（均可通过环境变量覆写）：
+- `BABEL_SERVE_ADDR`（默认 `127.0.0.1:8080`）：默认 Web/API/代理监听地址；未传 `-serve` / `-lan` 时生效（`babel doctor` 与 `-proxy-status` 亦默认读取该变量）。
+- `BABEL_ALLOWED_HOSTS`（默认空）：非环回/局域网监听时额外允许的自定义 `Host` 主机名（逗号分隔，忽略 `*`）。
+- `BABEL_AUTH_TOKEN`（默认空）：设置后，所有 `/api/*` 管理接口均须携带 `Authorization: Bearer <token>` 或 `X-Babel-Auth-Token: <token>`；代理路由（`/v1/*`、`/v1beta/*`）仍仅校验调用方上游密钥。
+- `BABEL_ALLOW_LAN_UPSTREAM_HEADER`（默认 `false`）：局域网监听模式下是否允许通过 `X-Upstream-BaseURL` 动态覆盖上游地址（默认拒绝）。
 - `BABEL_PROXY_DRY_RUN`（默认 `false`）：开启后进入 Dry-Run 观察模式，所有代理请求均 100% 原样转发上游；配合默认的异步预热策略时不阻塞首包，若关闭异步预热则在 `compile_budget` 内测算潜在节省 Token 并展示在 Web ROI 看板中。
 - `BABEL_PROXY_COMPILE_BUDGET`（默认 `5s`，`0`/`off` 关闭）：单次请求的编译延迟预算，超时立刻 fail-open 转发原文。
 - `BABEL_PROXY_SKIP_CACHE_CONTROL`（默认 `true`）：默认开启，按协议保护缓存前缀（Anthropic 含顶层自动 `cache_control` 与分块断点前缀、Gemini `cachedContent` 前缀、OpenAI 含 `prompt_cache_key` 时的 `system`/`developer`/`tools` 前缀），避免击穿上游 Prompt Caching。
 - `BABEL_PROXY_WARMUP_USER_MIN_HITS`（默认 `2`，`0` 禁用 `user` 预热）：异步预热时 `system`/`tool:*` 首次即预热，`user` 需重复出现达到阈值才入队，避免一次性输入浪费编译配额。
 - `BABEL_PROXY_COMPRESS_DEVELOPER`（默认 `false`）：是否允许压缩 OpenAI `developer` 消息。
+- `BABEL_PROXY_COMPRESS_TOOL_RESULTS` / `BABEL_PROXY_TOOL_RESULT_KEEP_RECENT` / `BABEL_PROXY_TOOL_RESULT_DISTILL`（默认 `true` / `2` / `off`）：控制历史 `tool` / `tool_result` / `functionResponse` 的 `<1ms` 无损压缩、保留最近未压缩轮次（`0..20`）以及结构化蒸馏模式（`off` / `epoch` / `aggressive`）。
 - `BABEL_PROXY_MAX_BODY_BYTES` / `BABEL_PROXY_MAX_COMPILE_BYTES`（默认均为 8 MiB）：提高前者后，超出编译上限的大请求体（含 chunked）直接流式透传原文。
-- `BABEL_PROXY_ALLOWED_ORIGINS`（默认空）：仅对 `/v1/*` 开放显式 CORS 来源白名单（逗号分隔，拒绝 `*` 与 `null`），管理接口 `/` 与 `/api/*` 仍严格同源。
+- `BABEL_PROXY_ALLOWED_ORIGINS`（默认空）：同时对 `/v1/` 与 `/v1beta/` 代理路由开放显式 CORS 来源白名单（逗号分隔，拒绝 `*` 与 `null`），管理接口 `/` 与 `/api/*` 仍严格同源。
 - `BABEL_CACHE_MAX_BYTES`（默认 32 MiB）：磁盘候选缓存总字节上限。
 
 代理按固定范围尝试压缩，并对每个实际编译的文本独立执行严格等义校验：
 
 | 请求位置 | 可压缩文本 |
 | --- | --- |
-| OpenAI Chat (`messages`) | `system` 和 `user`（以及显式开启后的 `developer`）的字符串内容或显式 `text` 块 |
-| OpenAI Responses | 顶层 `instructions`、`input` 字符串或 `system`/`user` 消息中的 `input_text`/`text` 块 |
-| Anthropic (`messages`) | 顶层 `system` 的字符串或 `text` 块，以及 `user` 的字符串或 `text` 块 |
-| 两种协议的工具定义 | 工具 `description`，以及参数 schema 根节点及递归遍历 `properties`、`items`、`prefixItems`、`additionalProperties`、`anyOf`/`oneOf`/`allOf`、`$defs`/`definitions` 得到的 `description` |
+| OpenAI Chat (`messages`) | `system` 和 `user`（以及显式开启后的 `developer`）的字符串内容或显式 `text` 块，以及历史 `tool` 输出（`<1ms` 无损压缩/可选蒸馏） |
+| OpenAI Responses | 顶层 `instructions`、`input` 字符串或 `system`/`user` 消息中的 `input_text`/`text` 块，以及历史 `function_call_output` |
+| Anthropic (`messages`) | 顶层 `system` 的字符串或 `text` 块、`user` 的字符串或 `text` 块，以及历史 `tool_result` 块 |
+| Gemini (`generateContent`) | `systemInstruction`、`contents` 中 `user`/无角色 `text` 块，以及历史 `functionResponse` 响应文本 |
+| 各协议工具定义 | 工具 `description`，以及 `input_schema`、`parameters`、`parametersJsonSchema` / `parameters_json_schema` 根节点及递归遍历 `properties`、`items`、`prefixItems`、`additionalProperties`、`anyOf`/`oneOf`/`allOf`、`$defs`/`definitions` 得到的 `description` |
 
-候选只写回原文本字段，不改变消息角色、块元数据或工具结构。`developer`、assistant 历史、工具调用与结果、工具名、参数名、类型、枚举和必填约束保留。`381efa0` 的仅 `user` 限制已纠正；上述校验用于保留原意，不承担原始 prompt 内容审查。
+候选只写回原文本字段，不改变消息角色、块元数据或工具结构。`developer`（默认关闭）、assistant/model 历史、工具调用、工具名、参数名、类型、枚举和必填约束保留。`381efa0` 的仅 `user` 限制已纠正；上述校验用于保留原意，不承担原始 prompt 内容审查。
 
-只有所选校验通过，且候选在所选计数方式下 token 更少，才采用候选。Babel 的生成、校验或计数失败，或候选未变短时保留原文，继续向最终上游转发请求。最终上游的普通错误响应继续返回；3xx 重定向转为 HTTP 502，不透传 `Location`，避免客户端继续转发 prompt 和凭据。配置参数本身无效时返回 HTTP 400。
+只有所选校验通过，且候选在所选计数方式下 token 更少，才采用候选（历史工具结果无损压缩与蒸馏走 `<1ms` 确定性路径）。Babel 的生成、校验或计数失败，或候选未变短时保留原文，继续向最终上游转发请求。最终上游的普通错误响应继续返回；3xx 重定向转为 HTTP 502，不透传 `Location`，避免客户端继续转发 prompt 和凭据。配置参数本身无效时返回 HTTP 400。
 
 流式请求保留客户端提供的 `stream_options`，不为了统计而自动添加 `include_usage`；实际用量只在上游返回时记录。回退同样保留图像等非文本消息块、客户端协议选项及流式响应，不重发最终请求。非流式响应为 usage 统计最多保留 1 MiB 副本，超过后放弃统计，不截断实际转发的正文；SSE 使用有界的首部或尾部采样。生成与校验模型的 8 MiB 响应上限不套用到最终上游响应。
 
-这些请求头不改变最终消费模型。方案中的请求 URL、API Key 和模型用于编译及对照，阅读器可另用自己的方案；请求体中的 `model` 和客户端认证信息属于最终上游。OpenAI 代理必须收到调用方的 `Authorization`；Anthropic 必须收到调用方的 `x-api-key` 或 `Authorization`。缺失时返回 HTTP 401，不借用编译密钥。代理的 `upstream_url` / `X-Upstream-BaseURL` 表示最终服务基址，按相应协议构造转发路径。OpenAI 代理未指定基址时原样使用编译请求 URL；Anthropic 代理须显式指定基址。所有最终转发也拒绝重定向。具体接入见 [README](../../README.md#transparent-proxy) 或 [简体中文 README](../../README.zh-CN.md#透明代理)。
+这些请求头不改变最终消费模型。方案中的请求 URL、API Key 和模型用于编译及对照，阅读器可另用自己的方案；请求体中的 `model` 和客户端认证信息属于最终上游。OpenAI 代理必须收到调用方的 `Authorization` 或 `api-key`；Anthropic 必须收到调用方的 `x-api-key` 或 `Authorization`；Gemini 必须收到调用方的 `x-goog-api-key`、`Authorization` 或 `?key=`。缺失时返回 HTTP 401，不借用编译密钥。代理的 `upstream_url` / `X-Upstream-BaseURL` 表示最终服务基址，按相应协议构造转发路径（局域网监听模式下 `X-Upstream-BaseURL` 需显式配置 `BABEL_ALLOW_LAN_UPSTREAM_HEADER=1` 才放行）。OpenAI 代理未指定基址时原样使用编译请求 URL；Anthropic 与 Gemini 代理须显式指定基址。所有最终转发也拒绝重定向。具体接入见 [README](../../README.md#transparent-proxy) 或 [简体中文 README](../../README.zh-CN.md#透明代理)。
 
 ## 5. 调用次数、缓存与成本
 

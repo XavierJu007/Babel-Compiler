@@ -18,8 +18,8 @@
 ./babel -list-profiles
 ./babel -clear-cache
 
-# 配置 DeepSeek Flash 无思考方案并探测首响延迟
-./babel -profile deepseek -base-url https://api.deepseek.com/chat/completions -api-key <KEY> -model deepseek-flash -disable-thinking -save-config -probe
+# 配置 DeepSeek Flash 无思考方案（可选 -fallback-profile 指定高并发溢出/429/熔断备用方案）并探测首响延迟
+./babel -profile deepseek -base-url https://api.deepseek.com/chat/completions -api-key <KEY> -model deepseek-flash -disable-thinking -fallback-profile backup -save-config -probe
 
 # 严格门禁编译（CLI 默认 strategy=auto；-o 原子写入无 BOM UTF-8 且失败绝不写盘）
 ./babel -f prompt.md -gate -o prompt.babel.txt
@@ -55,7 +55,7 @@
 ./babel -completion zsh
 ```
 
-通过 CLI 直接带参数启动透明代理（会话级覆盖方案、按协议分流上游、Dry-Run 与编译预算），并随时查看运行状态与真实净 ROI（支持 Web 顶栏「停止服务」或 `POST /api/shutdown` 优雅退出）：
+通过 CLI 直接带参数启动透明代理（会话级覆盖方案、按协议分流上游、Dry-Run 与编译预算；亦可用 `-lan` 快捷开启 `0.0.0.0:8080–8099` 局域网监听，或通过 `BABEL_SERVE_ADDR` 设置服务端与 `doctor`/`-proxy-status` 默认监听地址），并随时查看运行状态与真实净 ROI（支持 Web 顶栏「停止服务」或 `POST /api/shutdown` 优雅退出）：
 
 ```bash
 ./babel -serve 127.0.0.1:8080 -profile deepseek \
@@ -63,6 +63,7 @@
   -upstream-anthropic https://api.anthropic.com \
   -upstream-gemini https://generativelanguage.googleapis.com \
   -dry-run -compile-budget 5s
+./babel -lan -profile deepseek                  # 快捷开启 0.0.0.0:8080-8099 局域网 / 无桌面 Linux 监听
 ./babel -proxy-status -serve 127.0.0.1:8080
 
 curl http://127.0.0.1:8080/api/compile \
@@ -81,12 +82,14 @@ Homebrew（macOS/Linux）与 Scoop（Windows）打包清单位于 [packaging/](.
 | OpenAI Chat | `/v1/chat/completions` | `Authorization` 或 `api-key` | 压缩 `system`/`user`、工具描述及历史 `tool` 输出（<1ms 无损）；保护 `prompt_cache_key` / `prompt_cache_retention` |
 | OpenAI Responses | `/v1/responses` | `Authorization` 或 `api-key` | 压缩 `instructions`/`input`、工具描述及历史 `function_call_output` |
 | Anthropic | `/v1/messages` | `x-api-key` 或 `Authorization` | 压缩 `system`/`user`、工具描述及历史 `tool_result`；保护 `cache_control` 前缀 |
-| Gemini | `/v1beta/models/*:generateContent` | `x-goog-api-key`、`Authorization` 或 `?key=` | 压缩 `systemInstruction`、`contents` 及历史 `functionResponse`；保护 `cachedContent` 前缀 |
+| Gemini | `/v1beta/models/*:generateContent` | `x-goog-api-key`、`Authorization` 或 `?key=` | 压缩 `systemInstruction`、`contents`、`functionDeclarations`（`parameters` / `parametersJsonSchema` / `parameters_json_schema`）及历史 `functionResponse`（<1ms 无损/可选蒸馏）；保护 `cachedContent` 前缀 |
 | 其他端点 | `/v1/*`、`/v1beta/*`（如 `/v1/models`、`/v1/embeddings`） | 同上 | 零解析流式透传 |
 
 **编译使用已保存方案，最终执行使用请求体中的 `model`。** 上游 Key 必须由调用方提供，代理不会借用编译 Key。
 
-代理只替换对应文本字段，保留消息角色、工具结构、查询参数与业务请求头；模型响应（含长 SSE 流）直接透传，不额外回译。Tier-0.5 确定性结构无损压缩（<1ms、零 LLM 成本：ANSI CSI/OSC 清理与 `\r` 进度行折叠、代码块外多行及内嵌 JSON 无损紧凑化、测试装饰横幅缩短、宽对齐列空格折叠、连续重复日志行折叠、XML 包装紧凑化、Markdown 列表/表格压缩、未加锁 Schema 样板元数据剪枝（含空 `description`/`examples`/`$comment`/`required` 与 `deprecated:false`，同时保留 `$schema` 与非空 `$comment`）且在 Dry-Run 下完整测算可省收益，以及与 `babel analyze` 对齐的字面量主导预检短路）支持对历史轮次工具输出（`-compress-tool-results`，可通过 `-tool-result-keep` 调整保留最近轮次，默认 2）及工具 Schema 瘦身，同时严格遵循跨段 Prompt Cache 前缀顺序（含 Anthropic `tools -> system -> messages` 断点保护 `skip_cache_control=true`）、持久化校验缓存（`valcache-v1`）、内置 `coding-agent` 领域包与服务端默认 `auto` 领域路由（`-proxy-domains` / `X-Babel-Domains`）以及含章节 hint 指纹的分块缓存。响应诊断头（`X-Babel-Original-Tokens`、`X-Babel-Saved-Tokens`）与真实成本闭环通过 `GET /healthz`、`GET /api/logs`、`-proxy-status` 与 Web 看板输出 `net_saved_tokens`、`upstream_cached_tokens`、分角色/分协议节省归因（`system`/`tools`/`tool_result`/`user`）与基于单价估算的 `net_saved_usd` / `roi_multiple`（Web 端支持「诊断潜力」预分析 `/api/analyze`、一键 USD 费率预设、安全逐行 diff 对照视图与脱敏 JSON/CSV 会话账单导出）。同时支持 `X-Babel-Dry-Run: true`、`X-Babel-Bypass: 1`、`X-Babel-Compile-Budget`、`X-Babel-Skip-Cache-Control`、`X-Babel-Compress-Tool-Results`、运行时清空缓存与 `POST /api/shutdown` 优雅退出。[完整接入与回退规则](validation.md#4-代理使用)。
+代理只替换对应文本字段，保留消息角色、工具结构、查询参数与业务请求头；模型响应（含长 SSE 流）直接透传，不额外回译。Tier-0.5 确定性结构无损压缩（<1ms、零 LLM 成本：ANSI CSI/OSC 清理与 `\r` 进度行折叠、代码块外多行及内嵌 JSON 无损紧凑化、测试装饰横幅缩短、宽对齐列空格折叠、连续重复日志行折叠、XML 包装紧凑化、Markdown 列表/表格压缩、未加锁 Schema 样板元数据剪枝（含空 `description`/`examples`/`$comment`/`required` 与 `deprecated:false`，同时保留 `$schema` 与非空 `$comment`）且在 Dry-Run 下完整测算可省收益，以及与 `babel analyze` 对齐的字面量主导预检短路）支持对历史轮次工具输出（`-compress-tool-results`，可通过 `-tool-result-keep` 调整保留最近轮次，默认 2；另可通过 `BABEL_PROXY_TOOL_RESULT_DISTILL` / `X-Babel-Tool-Result-Distill` 或 `POST /api/logs` `action="update_policy"` 的 `tool_result_distill` 启用 `off` / `epoch` / `aggressive` 结构化蒸馏）及工具 Schema 瘦身，同时严格遵循跨段 Prompt Cache 前缀顺序（含 Anthropic `tools -> system -> messages` 断点保护 `skip_cache_control=true`）、持久化校验缓存（`valcache-v1`）、内置 `coding-agent` 领域包与服务端默认 `auto` 领域路由（`-proxy-domains` / `X-Babel-Domains`）以及含章节 hint 指纹的分块缓存。响应诊断头（`X-Babel-Original-Tokens`、`X-Babel-Saved-Tokens`）与真实成本闭环通过 `GET /healthz`、`GET /api/logs`、`-proxy-status` 与 Web 看板输出 `net_saved_tokens`、`upstream_cached_tokens`、分角色/分协议节省归因（`system`/`tools`/`tool_result`/`user`）与基于单价估算的 `net_saved_usd` / `roi_multiple`（Web 端支持「诊断潜力」预分析 `/api/analyze`、一键 USD 费率预设、安全逐行 diff 对照视图与脱敏 JSON/CSV 会话账单导出）。同时支持 `X-Babel-Dry-Run: true`、`X-Babel-Bypass: 1`、`X-Babel-Compile-Budget`、`X-Babel-Skip-Cache-Control`、`X-Babel-Compress-Tool-Results`、`X-Babel-Tool-Result-Distill`、运行时清空缓存与 `POST /api/shutdown` 优雅退出。
+
+Web 控制台提供 **「编译」**、**「透明代理」**、**「历史记录」**、**「节省看板」**、**「领域库」** 与 **「设置」** 页签（外观主题：**「星夜（默认）」** / **「深黑」** / **「浅色」** / **「跟随系统」**）。其中 **「历史记录」** 由 `GET /api/history`（支持 `source`、`decision`、`protocol`、`range`、`q`、`view=summary`、`page`、`page_size` 与 `id` 查询）及 `DELETE /api/history` 提供跨重启持久化脱敏审计库（默认保留 30 天、2000 条、16 MiB 上限）。非环回/局域网安全边界支持 `BABEL_ALLOWED_HOSTS` 自定义主机名白名单；设置 `BABEL_AUTH_TOKEN` 后所有 `/api/*` 管理接口均须携带 `Authorization: Bearer` 或 `X-Babel-Auth-Token`（不影响 `/v1/*` 与 `/v1beta/*` 代理转发）；局域网模式下默认拒绝 `X-Upstream-BaseURL` 动态覆盖上游，除非显式设置 `BABEL_ALLOW_LAN_UPSTREAM_HEADER=1`（`BABEL_PROXY_ALLOWED_ORIGINS` 仅对 `/v1/` 与 `/v1beta/` 生效）。[完整接入与回退规则](validation.md#4-代理使用)。
 
 ## 为什么调用编译器反而能省钱？（成本与回本账）
 
@@ -103,7 +106,7 @@ Homebrew（macOS/Linux）与 Scoop（Windows）打包清单位于 [packaging/](.
 docker compose up -d --build
 ```
 
-如需可信局域网或无桌面 Linux 远程访问，可将 Compose 端口映射改为 `"0.0.0.0:18080:8080"`（或宿主机直接运行 `./babel -serve 0.0.0.0:18080` / `./babel -lan`）。[docker-compose.yml](../../docker-compose.yml) 中已包含 `BABEL_ALLOWED_HOSTS`、`BABEL_PROXY_DRY_RUN=true` 与容器 sidecar（`network_mode: "service:babel"`）注释示例。
+如需可信局域网或无桌面 Linux 远程访问，可将 Compose 端口映射改为 `"0.0.0.0:18080:8080"`（或宿主机直接运行 `./babel -serve 0.0.0.0:18080` / `./babel -lan` / `BABEL_SERVE_ADDR`）。[docker-compose.yml](../../docker-compose.yml) 中已包含 `BABEL_ALLOWED_HOSTS`、`BABEL_AUTH_TOKEN`、`BABEL_PROXY_DRY_RUN=true` 与容器 sidecar（`network_mode: "service:babel"`）注释示例。
 
 ## 真实模型基准评测（`babel-eval`）
 
