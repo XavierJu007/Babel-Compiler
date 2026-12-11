@@ -70,6 +70,8 @@
     const PROXY_LOG_DEFAULT_PAGE_SIZE = 20;
     const PROXY_LOG_PREVIEW_CHARS = 2400;
     const PROXY_LOG_DETAIL_CACHE_MAX = 60;
+    const PROXY_EXPORT_BATCH_SIZE = 100;
+    const PROXY_EXPORT_MAX_RECORDS = 2000;
     let latestProxyMetrics = null;
     let latestProxySpeed = null;
     let latestProxyROI = null;
@@ -84,12 +86,54 @@
     let proxyLogPageSize = PROXY_LOG_DEFAULT_PAGE_SIZE;
     let proxyLogSearchTimer = null;
     let lastRenderedProxyLogsKey = '';
+    let lastRenderedProxyMetricsKey = '';
+    let lastRenderedProxyPaginationKey = '';
     let loadLogsRequestSeq = 0;
     let loadLogsAbortController = null;
     const expandedProxyLogIds = new Set();
     const expandedProxyLogCols = new Set();
     const proxyLogDetailCache = new Map();
     const proxyLogDetailLoading = new Set();
+
+    function yieldExportTurn() {
+        if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+            return new Promise(resolve => window.setTimeout(resolve, 0));
+        }
+        return Promise.resolve();
+    }
+
+    async function sanitizeRecordsInBatches(items, sanitizeFn, batchSize, maxRecords, onProgress) {
+        const list = Array.isArray(items) ? items : [];
+        const limit = Math.min(list.length, maxRecords);
+        const out = [];
+        for (let i = 0; i < limit; i += batchSize) {
+            const end = Math.min(i + batchSize, limit);
+            for (let j = i; j < end; j++) {
+                out.push(sanitizeFn(list[j]));
+            }
+            if (onProgress) onProgress(out.length, limit);
+            if (end < limit) {
+                await yieldExportTurn();
+            }
+        }
+        return out;
+    }
+
+    function pruneExpandedEntryState(expandedIds, expandedCols, visibleItems) {
+        if (!expandedIds.size && !expandedCols.size) return;
+        const visibleIds = new Set();
+        for (const item of visibleItems) {
+            if (item && item.id) visibleIds.add(item.id);
+        }
+        for (const id of expandedIds) {
+            if (!visibleIds.has(id)) expandedIds.delete(id);
+        }
+        for (const colKey of expandedCols) {
+            const sepIdx = colKey.lastIndexOf(':');
+            const id = sepIdx > 0 ? colKey.slice(0, sepIdx) : colKey;
+            if (!visibleIds.has(id)) expandedCols.delete(colKey);
+        }
+    }
 
     function formatCompactBytes(bytes) {
         const n = Number(bytes) || 0;
@@ -1114,7 +1158,9 @@
     }
 
     function redactDiagnosticText(text) {
-        return String(text || '')
+        const str = String(text || '');
+        if (!str) return '';
+        return str
             .replace(/\bsk-(?:ant-|proj-)?[a-zA-Z0-9_-]{16,}\b/g, 'sk-***[REDACTED]')
             .replace(/\bAKIA[0-9A-Z]{16}\b/g, 'AKIA***[REDACTED]')
             .replace(/\bgh[pousr]_[a-zA-Z0-9]{20,}\b/g, 'gh*_***[REDACTED]')
@@ -1181,11 +1227,22 @@
         const ac = adaptive !== undefined ? adaptive : latestProxyAdaptive;
         const bar = document.getElementById('proxyMetricsBar');
         if (!bar) return;
-        bar.innerHTML = '';
         if (!metrics && !speed && !roi && !ac) {
+            if (bar.dataset.view !== 'empty') {
+                bar.innerHTML = '';
+                bar.dataset.view = 'empty';
+            }
             bar.classList.add('hidden');
+            lastRenderedProxyMetricsKey = 'empty';
             return;
         }
+        const renderKey = JSON.stringify([metrics || null, speed || null, roi || null, bd || null, ac || null]);
+        if (bar.dataset.view === 'metrics' && renderKey === lastRenderedProxyMetricsKey) {
+            return;
+        }
+        bar.innerHTML = '';
+        bar.dataset.view = 'metrics';
+        lastRenderedProxyMetricsKey = renderKey;
 
         const fmtNum = n => {
             const val = Number(n) || 0;
@@ -1472,9 +1529,8 @@
         return str;
     }
 
-    function buildProxySessionExport(format, logsOverride) {
-        const sourceLogs = Array.isArray(logsOverride) ? logsOverride : (latestProxyLogs || []);
-        const safeLogs = sourceLogs.map(item => ({
+    function sanitizeProxyExportItem(item) {
+        return {
             id: item.id || '',
             timestamp: item.timestamp || '',
             protocol: item.protocol || '',
@@ -1502,7 +1558,10 @@
             reason: redactDiagnosticText(item.reason || ''),
             original: redactDiagnosticText(item.original || ''),
             compiled: redactDiagnosticText(item.compiled || '')
-        }));
+        };
+    }
+
+    function formatProxySessionExport(format, safeLogs, metaOverrides = {}) {
         const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
         if (format === 'csv') {
             const cols = [
@@ -1529,25 +1588,72 @@
             count: safeLogs.length,
             content: JSON.stringify({
                 exported_at: new Date().toISOString(),
-                policy: latestProxySpeed || {},
-                metrics: latestProxyMetrics || {},
-                roi: latestProxyROI || {},
-                breakdown: latestProxyBreakdown || {},
-                storage: latestProxyStorage || {},
+                policy: metaOverrides.policy || latestProxySpeed || {},
+                metrics: metaOverrides.metrics || latestProxyMetrics || {},
+                roi: metaOverrides.roi || latestProxyROI || {},
+                breakdown: metaOverrides.breakdown || latestProxyBreakdown || {},
+                storage: metaOverrides.storage || latestProxyStorage || {},
                 logs: safeLogs
             }, null, 2)
         };
     }
 
+    function buildProxySessionExport(format, logsOverride) {
+        const sourceLogs = Array.isArray(logsOverride) ? logsOverride : (latestProxyLogs || []);
+        const safeLogs = sourceLogs.map(sanitizeProxyExportItem);
+        return formatProxySessionExport(format, safeLogs);
+    }
+
     async function exportProxySession(format) {
         const hint = document.getElementById('policySaveHint');
+        const fmt = format === 'csv' ? 'csv' : 'json';
+        const setProgress = (done, total) => {
+            if (!hint) return;
+            hint.style.color = 'var(--text-2)';
+            hint.textContent = `正在导出代理记录 (${done}/${total})...`;
+        };
         try {
-            let exportLogs = latestProxyLogs;
+            let safeLogs = [];
+            let exportMeta = {};
+            let capped = false;
             if (latestProxyPagination) {
-                const fullPayload = await fetchJSON('/api/logs');
-                if (Array.isArray(fullPayload?.logs)) exportLogs = fullPayload.logs;
+                const firstPayload = await fetchJSON(`/api/logs?page=1&page_size=${PROXY_EXPORT_BATCH_SIZE}`);
+                if (Array.isArray(firstPayload?.logs)) {
+                    exportMeta = {
+                        policy: firstPayload.proxy_speed || latestProxySpeed || {},
+                        metrics: firstPayload.metrics || latestProxyMetrics || {},
+                        roi: firstPayload.roi || latestProxyROI || {},
+                        breakdown: firstPayload.breakdown || latestProxyBreakdown || {},
+                        storage: firstPayload.storage || latestProxyStorage || {}
+                    };
+                    const filteredTotal = Number(firstPayload?.pagination?.filtered_total ?? firstPayload?.pagination?.total_logs ?? firstPayload.logs.length) || firstPayload.logs.length;
+                    const maxPages = Math.ceil(PROXY_EXPORT_MAX_RECORDS / PROXY_EXPORT_BATCH_SIZE);
+                    const totalPages = Math.min(Math.max(1, Number(firstPayload?.pagination?.total_pages) || 1), maxPages);
+                    const targetTotal = Math.min(filteredTotal, PROXY_EXPORT_MAX_RECORDS);
+                    const firstBatch = await sanitizeRecordsInBatches(firstPayload.logs, sanitizeProxyExportItem, PROXY_EXPORT_BATCH_SIZE, PROXY_EXPORT_MAX_RECORDS);
+                    safeLogs.push(...firstBatch);
+                    for (let page = 2; page <= totalPages && safeLogs.length < PROXY_EXPORT_MAX_RECORDS; page++) {
+                        setProgress(safeLogs.length, targetTotal);
+                        await yieldExportTurn();
+                        const nextPayload = await fetchJSON(`/api/logs?page=${page}&page_size=${PROXY_EXPORT_BATCH_SIZE}`);
+                        const rawBatch = Array.isArray(nextPayload?.logs) ? nextPayload.logs : [];
+                        if (!rawBatch.length) break;
+                        const remaining = PROXY_EXPORT_MAX_RECORDS - safeLogs.length;
+                        const batch = await sanitizeRecordsInBatches(rawBatch, sanitizeProxyExportItem, PROXY_EXPORT_BATCH_SIZE, remaining);
+                        safeLogs.push(...batch);
+                    }
+                    capped = filteredTotal > PROXY_EXPORT_MAX_RECORDS && safeLogs.length >= PROXY_EXPORT_MAX_RECORDS;
+                } else {
+                    const source = latestProxyLogs || [];
+                    capped = source.length > PROXY_EXPORT_MAX_RECORDS;
+                    safeLogs = await sanitizeRecordsInBatches(source, sanitizeProxyExportItem, PROXY_EXPORT_BATCH_SIZE, PROXY_EXPORT_MAX_RECORDS, source.length > PROXY_EXPORT_BATCH_SIZE ? setProgress : null);
+                }
+            } else {
+                const source = latestProxyLogs || [];
+                capped = source.length > PROXY_EXPORT_MAX_RECORDS;
+                safeLogs = await sanitizeRecordsInBatches(source, sanitizeProxyExportItem, PROXY_EXPORT_BATCH_SIZE, PROXY_EXPORT_MAX_RECORDS, source.length > PROXY_EXPORT_BATCH_SIZE ? setProgress : null);
             }
-            const payload = buildProxySessionExport(format === 'csv' ? 'csv' : 'json', exportLogs);
+            const payload = formatProxySessionExport(fmt, safeLogs, exportMeta);
             const blob = new Blob([payload.content], { type: payload.mimeType });
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
@@ -1559,7 +1665,7 @@
             setTimeout(() => URL.revokeObjectURL(url), 1000);
             if (hint) {
                 hint.style.color = 'var(--emerald-light)';
-                hint.textContent = `已导出 ${payload.count} 条脱敏代理记录 (${payload.filename})`;
+                hint.textContent = `已导出 ${payload.count} 条脱敏代理记录 (${payload.filename})${capped ? `（已达单次导出上限 ${PROXY_EXPORT_MAX_RECORDS} 条）` : ''}`;
             }
         } catch (e) {
             if (hint) {
@@ -1581,12 +1687,22 @@
         const bar = document.getElementById('proxyPaginationBar');
         if (!bar) return;
         if (!totalLogs) {
-            bar.innerHTML = '';
+            if (bar.dataset.view !== 'empty') {
+                bar.innerHTML = '';
+                bar.dataset.view = 'empty';
+            }
             bar.classList.add('hidden');
+            lastRenderedProxyPaginationKey = 'empty';
+            return;
+        }
+        const renderKey = JSON.stringify([totalLogs, filteredTotal, currentPage, totalPages, proxyLogPageSize, latestProxyStorage || null]);
+        if (bar.dataset.view === 'pagination' && renderKey === lastRenderedProxyPaginationKey) {
             return;
         }
         bar.classList.remove('hidden');
         bar.innerHTML = '';
+        bar.dataset.view = 'pagination';
+        lastRenderedProxyPaginationKey = renderKey;
 
         const meta = document.createElement('div');
         meta.className = 'log-pagination-meta';
@@ -1650,6 +1766,8 @@
 
         if (!total) {
             lastRenderedProxyLogsKey = '';
+            expandedProxyLogIds.clear();
+            expandedProxyLogCols.clear();
             if (countEl) countEl.textContent = '';
             if (toggleAllBtn) toggleAllBtn.classList.add('hidden');
             renderProxyPaginationBar(0, 0, 1, 1);
@@ -1694,6 +1812,8 @@
             const start = (currentPage - 1) * proxyLogPageSize;
             visible = filtered.slice(start, start + proxyLogPageSize);
         }
+
+        pruneExpandedEntryState(expandedProxyLogIds, expandedProxyLogCols, visible);
 
         if (countEl) {
             countEl.textContent = filteredTotal === total ? `共 ${total} 条` : `显示 ${filteredTotal} / ${total} 条`;
@@ -2048,6 +2168,8 @@
             await fetchJSON('/api/logs', { method: 'DELETE', headers: { 'Content-Type': 'application/json' } });
             proxyLogPage = 1;
             lastRenderedProxyLogsKey = '';
+            lastRenderedProxyMetricsKey = '';
+            lastRenderedProxyPaginationKey = '';
             expandedProxyLogIds.clear();
             expandedProxyLogCols.clear();
             proxyLogDetailCache.clear();

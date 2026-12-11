@@ -1,6 +1,8 @@
     const HISTORY_DEFAULT_PAGE_SIZE = 20;
     const HISTORY_PREVIEW_CHARS = 6000;
     const HISTORY_DETAIL_CACHE_MAX = 40;
+    const HISTORY_EXPORT_BATCH_SIZE = 100;
+    const HISTORY_EXPORT_MAX_RECORDS = 10000;
 
     let latestAuditHistoryEntries = [];
     let latestAuditHistoryPagination = null;
@@ -11,6 +13,8 @@
     let historyPageSize = HISTORY_DEFAULT_PAGE_SIZE;
     let historySearchTimer = null;
     let lastRenderedHistoryKey = '';
+    let lastRenderedHistorySummaryKey = '';
+    let lastRenderedHistoryPaginationKey = '';
     let loadHistoryRequestSeq = 0;
     let loadHistoryAbortController = null;
     const expandedHistoryIds = new Set();
@@ -224,9 +228,8 @@
         await copyTextWithFeedback(buildHistoryDiagnosticReport(target), btn, '复制脱敏审计');
     }
 
-    function buildAuditHistoryExport(format, entriesOverride) {
-        const sourceEntries = Array.isArray(entriesOverride) ? entriesOverride : (latestAuditHistoryEntries || []);
-        const safeEntries = sourceEntries.map(item => ({
+    function sanitizeHistoryExportEntry(item) {
+        return {
             id: item.id || '',
             created_at: item.created_at || '',
             timestamp: item.timestamp || '',
@@ -259,7 +262,10 @@
             reason: redactDiagnosticText(item.reason || ''),
             original: redactDiagnosticText(item.original || ''),
             compiled: redactDiagnosticText(item.compiled || '')
-        }));
+        };
+    }
+
+    function formatAuditHistoryExport(format, safeEntries, summaryOverride, storageOverride) {
         const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
         if (format === 'csv') {
             const cols = [
@@ -286,20 +292,59 @@
             content: JSON.stringify({
                 exported_at: new Date().toISOString(),
                 filters: readHistoryFilterValues(),
-                summary: latestAuditHistorySummary || {},
-                storage: latestAuditHistoryStorage || {},
+                summary: summaryOverride || latestAuditHistorySummary || {},
+                storage: storageOverride || latestAuditHistoryStorage || {},
                 entries: safeEntries
             }, null, 2)
         };
     }
 
+    function buildAuditHistoryExport(format, entriesOverride) {
+        const sourceEntries = Array.isArray(entriesOverride) ? entriesOverride : (latestAuditHistoryEntries || []);
+        const safeEntries = sourceEntries.map(sanitizeHistoryExportEntry);
+        return formatAuditHistoryExport(format, safeEntries);
+    }
+
     async function exportAuditHistory(format) {
         const hint = document.getElementById('historySaveHint');
+        const fmt = format === 'csv' ? 'csv' : 'json';
+        const setProgress = (done, total) => {
+            if (!hint) return;
+            hint.style.color = 'var(--text-2)';
+            hint.textContent = `正在导出历史审计记录 (${done}/${total})...`;
+        };
         try {
-            const totalMatched = Math.max(100, Math.min(10000, Number(latestAuditHistoryPagination?.filtered_total) || 2000));
-            const fullPayload = await fetchJSON(buildAuditHistoryQueryURL({ summary: false, page: 1, pageSize: totalMatched }));
-            const exportEntries = Array.isArray(fullPayload?.entries) ? fullPayload.entries : latestAuditHistoryEntries;
-            const payload = buildAuditHistoryExport(format === 'csv' ? 'csv' : 'json', exportEntries);
+            let safeEntries = [];
+            let exportSummary = latestAuditHistorySummary || {};
+            let exportStorage = latestAuditHistoryStorage || {};
+            let capped = false;
+            const firstPayload = await fetchJSON(buildAuditHistoryQueryURL({ summary: false, page: 1, pageSize: HISTORY_EXPORT_BATCH_SIZE }));
+            if (Array.isArray(firstPayload?.entries)) {
+                exportSummary = firstPayload.summary || exportSummary;
+                exportStorage = firstPayload.storage || exportStorage;
+                const filteredTotal = Number(firstPayload?.pagination?.filtered_total ?? latestAuditHistoryPagination?.filtered_total ?? firstPayload.entries.length) || firstPayload.entries.length;
+                const maxPages = Math.ceil(HISTORY_EXPORT_MAX_RECORDS / HISTORY_EXPORT_BATCH_SIZE);
+                const totalPages = Math.min(Math.max(1, Number(firstPayload?.pagination?.total_pages) || 1), maxPages);
+                const targetTotal = Math.min(filteredTotal, HISTORY_EXPORT_MAX_RECORDS);
+                const firstBatch = await sanitizeRecordsInBatches(firstPayload.entries, sanitizeHistoryExportEntry, HISTORY_EXPORT_BATCH_SIZE, HISTORY_EXPORT_MAX_RECORDS);
+                safeEntries.push(...firstBatch);
+                for (let page = 2; page <= totalPages && safeEntries.length < HISTORY_EXPORT_MAX_RECORDS; page++) {
+                    setProgress(safeEntries.length, targetTotal);
+                    await yieldExportTurn();
+                    const nextPayload = await fetchJSON(buildAuditHistoryQueryURL({ summary: false, page, pageSize: HISTORY_EXPORT_BATCH_SIZE }));
+                    const rawBatch = Array.isArray(nextPayload?.entries) ? nextPayload.entries : [];
+                    if (!rawBatch.length) break;
+                    const remaining = HISTORY_EXPORT_MAX_RECORDS - safeEntries.length;
+                    const batch = await sanitizeRecordsInBatches(rawBatch, sanitizeHistoryExportEntry, HISTORY_EXPORT_BATCH_SIZE, remaining);
+                    safeEntries.push(...batch);
+                }
+                capped = filteredTotal > HISTORY_EXPORT_MAX_RECORDS && safeEntries.length >= HISTORY_EXPORT_MAX_RECORDS;
+            } else {
+                const source = latestAuditHistoryEntries || [];
+                capped = source.length > HISTORY_EXPORT_MAX_RECORDS;
+                safeEntries = await sanitizeRecordsInBatches(source, sanitizeHistoryExportEntry, HISTORY_EXPORT_BATCH_SIZE, HISTORY_EXPORT_MAX_RECORDS, source.length > HISTORY_EXPORT_BATCH_SIZE ? setProgress : null);
+            }
+            const payload = formatAuditHistoryExport(fmt, safeEntries, exportSummary, exportStorage);
             const blob = new Blob([payload.content], { type: payload.mimeType });
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
@@ -311,7 +356,7 @@
             setTimeout(() => URL.revokeObjectURL(url), 1000);
             if (hint) {
                 hint.style.color = 'var(--emerald-light)';
-                hint.textContent = `已导出 ${payload.count} 条历史审计记录 (${payload.filename})`;
+                hint.textContent = `已导出 ${payload.count} 条历史审计记录 (${payload.filename})${capped ? `（已达单次导出上限 ${HISTORY_EXPORT_MAX_RECORDS} 条）` : ''}`;
             }
         } catch (e) {
             if (hint) {
@@ -326,14 +371,25 @@
         latestAuditHistoryStorage = storage || latestAuditHistoryStorage;
         const bar = document.getElementById('historySummaryBar');
         if (!bar) return;
-        bar.innerHTML = '';
 
         const s = latestAuditHistorySummary;
         const st = latestAuditHistoryStorage;
         if (!s && !st) {
+            if (bar.dataset.view !== 'empty') {
+                bar.innerHTML = '';
+                bar.dataset.view = 'empty';
+            }
             bar.classList.add('hidden');
+            lastRenderedHistorySummaryKey = 'empty';
             return;
         }
+        const renderKey = JSON.stringify([s || null, st || null]);
+        if (bar.dataset.view === 'summary' && renderKey === lastRenderedHistorySummaryKey) {
+            return;
+        }
+        bar.innerHTML = '';
+        bar.dataset.view = 'summary';
+        lastRenderedHistorySummaryKey = renderKey;
         bar.classList.remove('hidden');
 
         const fmtNum = n => (Number(n) || 0).toLocaleString('en-US');
@@ -430,12 +486,22 @@
         const bar = document.getElementById('historyPaginationBar');
         if (!bar) return;
         if (!totalEntries && !filteredTotal) {
-            bar.innerHTML = '';
+            if (bar.dataset.view !== 'empty') {
+                bar.innerHTML = '';
+                bar.dataset.view = 'empty';
+            }
             bar.classList.add('hidden');
+            lastRenderedHistoryPaginationKey = 'empty';
+            return;
+        }
+        const renderKey = JSON.stringify([totalEntries, filteredTotal, currentPage, totalPages, historyPageSize, latestAuditHistoryStorage || null]);
+        if (bar.dataset.view === 'pagination' && renderKey === lastRenderedHistoryPaginationKey) {
             return;
         }
         bar.classList.remove('hidden');
         bar.innerHTML = '';
+        bar.dataset.view = 'pagination';
+        lastRenderedHistoryPaginationKey = renderKey;
 
         const meta = document.createElement('div');
         meta.className = 'log-pagination-meta';
@@ -502,6 +568,7 @@
         const countEl = document.getElementById('historyFilterCount');
         const toggleAllBtn = document.getElementById('toggleAllHistoryBtn');
         const visible = latestAuditHistoryEntries.slice();
+        pruneExpandedEntryState(expandedHistoryIds, expandedHistoryCols, visible);
 
         if (countEl) {
             if (!total && !filteredTotal) {
@@ -860,6 +927,8 @@
             await fetchJSON('/api/history', { method: 'DELETE', headers: { 'Content-Type': 'application/json' } });
             historyPage = 1;
             lastRenderedHistoryKey = '';
+            lastRenderedHistorySummaryKey = '';
+            lastRenderedHistoryPaginationKey = '';
             expandedHistoryIds.clear();
             expandedHistoryCols.clear();
             historyDetailCache.clear();

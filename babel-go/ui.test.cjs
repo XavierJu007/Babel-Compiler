@@ -3386,6 +3386,255 @@ test('zero-saving percentages omit negative sign, history subline is clear, and 
     assert.match(html, /id="historySearchInput"[^>]*placeholder="搜索角色 \/ 原因 \/ 正文"/);
 });
 
+test('renderProxyMetrics, renderHistorySummary, and pagination bars skip redundant DOM rebuilds on unchanged polls', async () => {
+    const historyScript = uiModuleSources[uiModuleNames.indexOf('history.js')];
+    const proxyPage = {
+        metrics: { requests_total: 5, adopted_total: 2, adopted_orig_tokens_total: 500, adopted_saved_tokens_total: 200 },
+        proxy_speed: { dry_run: false, compile_budget: '5s', async_warmup: true, local_fast_path: true },
+        roi: { compiler_calls: 1, compiler_total_tokens: 50, adopted_saved_tokens: 200, net_saved_tokens: 150 },
+        pagination: { page: 1, page_size: 20, total_logs: 5, filtered_total: 5, total_pages: 1 },
+        storage: { entries: 5, max_entries: 500, unique_bytes: 1024, max_bytes: 8388608 },
+        logs: [{ id: 'p-1', timestamp: '10:00:00', protocol: 'openai', role: 'system', decision: 'adopted', reason: 'ok', original: '', compiled: '', text_omitted: true, original_chars: 100, compiled_chars: 50 }]
+    };
+    const proxyUpdated = {
+        ...proxyPage,
+        metrics: { ...proxyPage.metrics, requests_total: 6 }
+    };
+    const histPage = {
+        entries: [{ id: 'h-1', created_at: '2026-12-10 10:00:00', timestamp: '2026-12-10 10:00:00', source: 'proxy', protocol: 'openai', role: 'system', decision: 'adopted', reason: 'ok', original: '', compiled: '', text_omitted: true, original_chars: 100, compiled_chars: 50 }],
+        pagination: { page: 1, page_size: 20, total_entries: 3, filtered_total: 3, total_pages: 1 },
+        summary: { total: 3, proxy_count: 3, compile_count: 0, adopted_count: 2, local_count: 1, saved_tokens: 200, orig_tokens: 500, retention_days: 30 },
+        storage: { entries: 3, max_entries: 2000, retention_days: 30, unique_bytes: 1024, max_bytes: 16777216 }
+    };
+    const histUpdated = {
+        ...histPage,
+        summary: { ...histPage.summary, saved_tokens: 260 }
+    };
+
+    const { context, get } = setup([
+        { data: proxyPage },
+        { data: proxyPage },
+        { data: proxyUpdated },
+        { data: histPage },
+        { data: histPage },
+        { data: histUpdated }
+    ]);
+    vm.runInContext(historyScript, context);
+
+    const countClears = el => {
+        let clears = 0;
+        let text = el._text || '';
+        Object.defineProperty(el, 'innerHTML', {
+            configurable: true,
+            set(value) {
+                if (value === '') clears++;
+                text = String(value);
+                el._text = text;
+                el.children = [];
+            },
+            get() { return text; }
+        });
+        return () => clears;
+    };
+
+    const proxyMetricsClears = countClears(get('proxyMetricsBar'));
+    const proxyPageClears = countClears(get('proxyPaginationBar'));
+    const histSummaryClears = countClears(get('historySummaryBar'));
+    const histPageClears = countClears(get('historyPaginationBar'));
+
+    await context.loadLogs();
+    const metricsGrid1 = get('proxyMetricsBar').children[0];
+    const proxyPageMeta1 = get('proxyPaginationBar').children[0];
+    assert.ok(metricsGrid1);
+    assert.ok(proxyPageMeta1);
+    assert.equal(proxyMetricsClears(), 1);
+    assert.equal(proxyPageClears(), 1);
+
+    // Unchanged 3s poll must skip innerHTML = '' and keep DOM nodes intact.
+    await context.loadLogs();
+    assert.equal(get('proxyMetricsBar').children[0], metricsGrid1);
+    assert.equal(get('proxyPaginationBar').children[0], proxyPageMeta1);
+    assert.equal(proxyMetricsClears(), 1);
+    assert.equal(proxyPageClears(), 1);
+
+    // Changed metric value triggers metrics rebuild while unchanged pagination stays intact.
+    await context.loadLogs();
+    assert.notEqual(get('proxyMetricsBar').children[0], metricsGrid1);
+    assert.equal(get('proxyPaginationBar').children[0], proxyPageMeta1);
+    assert.equal(proxyMetricsClears(), 2);
+    assert.equal(proxyPageClears(), 1);
+
+    await context.loadAuditHistory();
+    const histGrid1 = get('historySummaryBar').children[0];
+    const histPageMeta1 = get('historyPaginationBar').children[0];
+    assert.ok(histGrid1);
+    assert.ok(histPageMeta1);
+    assert.equal(histSummaryClears(), 1);
+    assert.equal(histPageClears(), 1);
+
+    // Unchanged history poll must skip innerHTML = '' and keep DOM nodes intact.
+    await context.loadAuditHistory();
+    assert.equal(get('historySummaryBar').children[0], histGrid1);
+    assert.equal(get('historyPaginationBar').children[0], histPageMeta1);
+    assert.equal(histSummaryClears(), 1);
+    assert.equal(histPageClears(), 1);
+
+    // Changed summary triggers summary rebuild while unchanged pagination stays intact.
+    await context.loadAuditHistory();
+    assert.notEqual(get('historySummaryBar').children[0], histGrid1);
+    assert.equal(get('historyPaginationBar').children[0], histPageMeta1);
+    assert.equal(histSummaryClears(), 2);
+    assert.equal(histPageClears(), 1);
+});
+
+test('expandedProxyLogIds and expandedHistoryIds prune stale IDs when items leave the loaded page', async () => {
+    const historyScript = uiModuleSources[uiModuleNames.indexOf('history.js')];
+    const longBody = 'X'.repeat(7000);
+    const proxyItem1 = { id: 'px-1', timestamp: '10:00:01', protocol: 'openai', role: 'system', decision: 'adopted', reason: 'ok', original: longBody, compiled: longBody, text_omitted: false };
+    const proxyItem2 = { id: 'px-2', timestamp: '10:00:02', protocol: 'openai', role: 'user', decision: 'kept_original', reason: 'ok', original: 'a', compiled: 'a', text_omitted: false };
+    const proxyItem3 = { id: 'px-3', timestamp: '10:00:03', protocol: 'openai', role: 'user', decision: 'adopted', reason: 'ok', original: 'b', compiled: 'c', text_omitted: false };
+
+    const histItem1 = { id: 'hs-1', created_at: '2026-12-10 10:00:01', timestamp: '2026-12-10 10:00:01', source: 'proxy', protocol: 'openai', role: 'system', decision: 'adopted', reason: 'ok', original: longBody, compiled: longBody, text_omitted: false };
+    const histItem2 = { id: 'hs-2', created_at: '2026-12-10 10:00:02', timestamp: '2026-12-10 10:00:02', source: 'compile', protocol: 'compiler', role: 'compile', decision: 'adopted', reason: 'ok', original: 'a', compiled: 'b', text_omitted: false };
+    const histItem3 = { id: 'hs-3', created_at: '2026-12-10 10:00:03', timestamp: '2026-12-10 10:00:03', source: 'proxy', protocol: 'openai', role: 'user', decision: 'adopted', reason: 'ok', original: 'c', compiled: 'd', text_omitted: false };
+
+    const { context } = setup([
+        { data: { pagination: { page: 1, page_size: 20, total_logs: 2, filtered_total: 2, total_pages: 1 }, logs: [proxyItem1, proxyItem2] } },
+        { data: { pagination: { page: 1, page_size: 20, total_logs: 3, filtered_total: 3, total_pages: 1 }, logs: [proxyItem1, proxyItem2] } },
+        { data: { pagination: { page: 1, page_size: 20, total_logs: 3, filtered_total: 3, total_pages: 1 }, logs: [proxyItem3] } },
+        { data: { pagination: { page: 1, page_size: 20, total_entries: 2, filtered_total: 2, total_pages: 1 }, summary: { total: 2 }, storage: { entries: 2 }, entries: [histItem1, histItem2] } },
+        { data: { pagination: { page: 1, page_size: 20, total_entries: 3, filtered_total: 3, total_pages: 1 }, summary: { total: 3 }, storage: { entries: 3 }, entries: [histItem1, histItem2] } },
+        { data: { pagination: { page: 1, page_size: 20, total_entries: 3, filtered_total: 3, total_pages: 1 }, summary: { total: 3 }, storage: { entries: 3 }, entries: [histItem3] } }
+    ]);
+    vm.runInContext(historyScript, context);
+
+    await context.loadLogs();
+    context.toggleProxyLogExpand(proxyItem1);
+    vm.runInContext("expandedProxyLogCols.add('px-1:orig')", context);
+    assert.equal(vm.runInContext('expandedProxyLogIds.has("px-1")', context), true);
+    assert.equal(vm.runInContext('expandedProxyLogCols.has("px-1:orig")', context), true);
+
+    // Item remains on page -> stays expanded.
+    await context.loadLogs();
+    assert.equal(vm.runInContext('expandedProxyLogIds.has("px-1")', context), true);
+    assert.equal(vm.runInContext('expandedProxyLogCols.has("px-1:orig")', context), true);
+
+    // Item scrolls out -> pruned cleanly.
+    await context.loadLogs();
+    assert.equal(vm.runInContext('expandedProxyLogIds.size', context), 0);
+    assert.equal(vm.runInContext('expandedProxyLogCols.size', context), 0);
+
+    await context.loadAuditHistory();
+    context.toggleHistoryEntryExpand(histItem1);
+    vm.runInContext("expandedHistoryCols.add('hs-1:orig')", context);
+    assert.equal(vm.runInContext('expandedHistoryIds.has("hs-1")', context), true);
+    assert.equal(vm.runInContext('expandedHistoryCols.has("hs-1:orig")', context), true);
+
+    await context.loadAuditHistory();
+    assert.equal(vm.runInContext('expandedHistoryIds.has("hs-1")', context), true);
+
+    await context.loadAuditHistory();
+    assert.equal(vm.runInContext('expandedHistoryIds.size', context), 0);
+    assert.equal(vm.runInContext('expandedHistoryCols.size', context), 0);
+});
+
+test('exportProxySession and exportAuditHistory fetch paginated batches, respect safe caps, and keep small exports intact', async () => {
+    const historyScript = uiModuleSources[uiModuleNames.indexOf('history.js')];
+    const makeProxyLogs = (prefix, count, withSecretIndex = -1) => Array.from({ length: count }, (_, idx) => ({
+        id: `${prefix}-${idx + 1}`,
+        timestamp: '12:00:00',
+        protocol: 'openai',
+        role: 'user',
+        decision: 'adopted',
+        reason: 'ok',
+        original: idx === withSecretIndex ? 'Authorization: Bearer sk-proj-secretBatchToken123456' : `orig-${idx + 1}`,
+        compiled: `comp-${idx + 1}`
+    }));
+    const makeHistoryEntries = (prefix, count, withSecretIndex = -1) => Array.from({ length: count }, (_, idx) => ({
+        id: `${prefix}-${idx + 1}`,
+        created_at: '2026-12-10 12:00:00',
+        timestamp: '2026-12-10 12:00:00',
+        source: 'proxy',
+        protocol: 'openai',
+        role: 'user',
+        decision: 'adopted',
+        reason: idx === withSecretIndex ? '=CMD()' : 'ok',
+        original: idx === withSecretIndex ? 'sk-ant-secretBatchHistory123456' : `orig-${idx + 1}`,
+        compiled: `comp-${idx + 1}`
+    }));
+
+    const capPages = Array.from({ length: 20 }, (_, idx) => ({
+        data: {
+            pagination: { page: idx + 1, page_size: 100, total_logs: 2500, filtered_total: 2500, total_pages: 25 },
+            logs: makeProxyLogs(`cap-${idx + 1}`, 100)
+        }
+    }));
+
+    const responses = [
+        // 1. Initial paginated loadLogs
+        { data: { pagination: { page: 1, page_size: 20, total_logs: 150, filtered_total: 150, total_pages: 8 }, metrics: { requests_total: 150 }, logs: makeProxyLogs('view', 20) } },
+        // 2-3. exportProxySession('json') paginated 100 + 50
+        { data: { pagination: { page: 1, page_size: 100, total_logs: 150, filtered_total: 150, total_pages: 2 }, metrics: { requests_total: 150 }, logs: makeProxyLogs('p1', 100) } },
+        { data: { pagination: { page: 2, page_size: 100, total_logs: 150, filtered_total: 150, total_pages: 2 }, logs: makeProxyLogs('p2', 50, 10) } },
+        // 4. Initial paginated loadAuditHistory
+        { data: { pagination: { page: 1, page_size: 20, total_entries: 120, filtered_total: 120, total_pages: 6 }, summary: { total: 120 }, storage: { entries: 120 }, entries: makeHistoryEntries('hv', 20) } },
+        // 5-6. exportAuditHistory('json') paginated 100 + 20
+        { data: { pagination: { page: 1, page_size: 100, total_entries: 120, filtered_total: 120, total_pages: 2 }, summary: { total: 120 }, storage: { entries: 120 }, entries: makeHistoryEntries('h1', 100) } },
+        { data: { pagination: { page: 2, page_size: 100, total_entries: 120, filtered_total: 120, total_pages: 2 }, entries: makeHistoryEntries('h2', 20, 5) } },
+        // 7. Small single-page CSV exportAuditHistory('csv')
+        { data: { pagination: { page: 1, page_size: 100, total_entries: 2, filtered_total: 2, total_pages: 1 }, entries: makeHistoryEntries('small', 2, 0) } },
+        // 8-27. exportProxySession('json') capped at 2000 (25 pages available -> stops at 20; 21st throws)
+        ...capPages,
+        () => { throw new Error('must not fetch page 21 beyond PROXY_EXPORT_MAX_RECORDS'); }
+    ];
+
+    const { context, get, requests } = setup(responses);
+    vm.runInContext(historyScript, context);
+    const exportedPayloads = [];
+    context.Blob = class MockBlob {
+        constructor(parts, opts) {
+            this.parts = parts;
+            this.type = opts?.type || '';
+            exportedPayloads.push(parts.join(''));
+        }
+    };
+    context.URL = { createObjectURL: () => 'blob:mock-export', revokeObjectURL: () => {} };
+
+    await context.loadLogs();
+    await context.exportProxySession('json');
+    assert.equal(requests[1].url, '/api/logs?page=1&page_size=100');
+    assert.equal(requests[2].url, '/api/logs?page=2&page_size=100');
+    const proxyExported = JSON.parse(exportedPayloads[0]);
+    assert.equal(proxyExported.logs.length, 150);
+    assert.equal(exportedPayloads[0].includes('sk-proj-secretBatchToken123456'), false);
+    assert.match(proxyExported.logs[110].original, /\*\*\*\[REDACTED\]/);
+    assert.match(get('policySaveHint').textContent, /已导出 150 条脱敏代理记录/);
+
+    await context.loadAuditHistory();
+    const beforeHistReqCount = requests.length;
+    await context.exportAuditHistory('json');
+    assert.equal(requests.length - beforeHistReqCount, 2);
+    assert.match(requests[beforeHistReqCount].url, /\/api\/history\?page=1&page_size=100/);
+    assert.doesNotMatch(requests[beforeHistReqCount].url, /view=summary/);
+    assert.match(requests[beforeHistReqCount + 1].url, /\/api\/history\?page=2&page_size=100/);
+    const histExported = JSON.parse(exportedPayloads[1]);
+    assert.equal(histExported.entries.length, 120);
+    assert.equal(exportedPayloads[1].includes('sk-ant-secretBatchHistory123456'), false);
+    assert.match(get('historySaveHint').textContent, /已导出 120 条历史审计记录/);
+
+    await context.exportAuditHistory('csv');
+    assert.equal(exportedPayloads[2].includes('sk-ant-secretBatchHistory123456'), false);
+    assert.match(exportedPayloads[2], /'=CMD\(\)/);
+    assert.match(get('historySaveHint').textContent, /已导出 2 条历史审计记录/);
+
+    // Verify safe cap stops at 2000 (20 pages of 100) without requesting page 21.
+    await context.exportProxySession('json');
+    const cappedProxy = JSON.parse(exportedPayloads[3]);
+    assert.equal(cappedProxy.logs.length, 2000);
+    assert.match(get('policySaveHint').textContent, /已导出 2000 条脱敏代理记录.*已达单次导出上限 2000 条/);
+});
+
+
 
 
 
