@@ -2,10 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -384,5 +388,70 @@ func TestSecurityProxyChecksFinalDestinationBeforeCompilation(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestSecurityOutboundSSRFHardeningAndRoundTripGuards(t *testing.T) {
+	// 1. Non-canonical numeric/octal/hex/short IPv4 literals, deprecated IPv4-compatible IPv6,
+	// and metadata subdomains must all be rejected even over HTTPS.
+	for _, raw := range []string{
+		"https://2852039166/latest/meta-data",
+		"https://0xa9fea9fe/v1",
+		"https://0251.0376.0251.0376/v1",
+		"https://127.1/v1",
+		"https://2130706433/v1",
+		"https://[::169.254.169.254]/latest/meta-data",
+		"https://[::100.100.100.200]/v1",
+		"https://compute.metadata.google.internal/v1",
+		"https://metadata.google.internal../v1",
+		"https://127.0.0.1./v1",
+	} {
+		if err := validateOutboundURL(raw); err == nil {
+			t.Errorf("expected SSRF/ambiguous destination %q to be rejected", raw)
+		}
+	}
+	// Legitimate canonical private HTTPS and normal hostnames with IP prefixes stay valid.
+	for _, raw := range []string{
+		"https://10.0.0.5/custom?route=a",
+		"https://127.0.0.1.nip.io/v1",
+		"https://api.deepseek.com/chat/completions",
+	} {
+		if err := validateOutboundURL(raw); err != nil {
+			t.Errorf("expected legitimate destination %q to pass validation, got %v", raw, err)
+		}
+	}
+
+	// 2. RoundTrip handles nil request, rejects non-canonical proxy/target via Proxy, and enforces self-loop before dial.
+	tr := newSecureOutboundTransport()
+	defer tr.CloseIdleConnections()
+	var dialed atomic.Int32
+	tr.base.DialContext = func(context.Context, string, string) (net.Conn, error) {
+		dialed.Add(1)
+		return nil, fmt.Errorf("dial must not be reached")
+	}
+	if _, err := tr.RoundTrip(nil); err == nil {
+		t.Fatal("expected nil request to return error")
+	}
+
+	// Proxy URL pointing to non-canonical IPv4 or metadata subdomain must be blocked before dial and close body.
+	proxyTr := newSecureOutboundTransport()
+	defer proxyTr.CloseIdleConnections()
+	proxyTr.base.DialContext = tr.base.DialContext
+	proxyTr.base.Proxy = func(*http.Request) (*url.URL, error) {
+		return url.Parse("http://2852039166:8080")
+	}
+	body1 := &outboundBodyCloseProbe{Reader: strings.NewReader("payload")}
+	req1, _ := http.NewRequest(http.MethodPost, "https://api.openai.com/v1/chat/completions", body1)
+	if _, err := proxyTr.RoundTrip(req1); err == nil || !body1.closed || dialed.Load() != 0 {
+		t.Fatalf("expected non-canonical proxy host rejection + closed body without dial, err=%v closed=%v dialed=%d", err, body1.closed, dialed.Load())
+	}
+
+	// Self-loop on localhost target must be rejected in RoundTrip before dialing or reusing idle connections.
+	unreg := registerActiveServerListenAddr("127.0.0.1:19877")
+	defer unreg()
+	body2 := &outboundBodyCloseProbe{Reader: strings.NewReader("loop payload")}
+	req2, _ := http.NewRequestWithContext(withActiveServerSelfLoopGuard(context.Background()), http.MethodPost, "http://localhost:19877/v1/chat/completions", body2)
+	if _, err := tr.RoundTrip(req2); err == nil || !strings.Contains(err.Error(), "循环转发") || !body2.closed || dialed.Load() != 0 {
+		t.Fatalf("expected RoundTrip self-loop rejection before dial, err=%v closed=%v dialed=%d", err, body2.closed, dialed.Load())
 	}
 }

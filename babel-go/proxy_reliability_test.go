@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -1079,5 +1081,132 @@ func TestProxyForwardDirectDoesNotDoubleCountUpstreamErrors(t *testing.T) {
 	}
 	if delta := proxyMetrics.upstreamErrorTotal.Load() - beforeErrors; delta != 1 {
 		t.Fatalf("expected upstreamErrorTotal delta == 1 for single bypass 502 (no double-count), got %d", delta)
+	}
+}
+
+func TestOutboundIdleTimeoutBodyEOFAndBetweenReadBehavior(t *testing.T) {
+	// 1. Pauses BETWEEN Read calls (consumer backpressure) must NOT trigger an upstream idle timeout,
+	// and must not spin the timer.
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	wrapped := wrapIdleTimeoutBody(pr, 40*time.Millisecond)
+	defer wrapped.Close()
+
+	go func() {
+		_, _ = pw.Write([]byte("part1"))
+		time.Sleep(15 * time.Millisecond)
+		_, _ = pw.Write([]byte("part2"))
+		_ = pw.Close()
+	}()
+
+	buf := make([]byte, 16)
+	n, err := wrapped.Read(buf)
+	if err != nil || string(buf[:n]) != "part1" {
+		t.Fatalf("first read failed: n=%d err=%v", n, err)
+	}
+	// Pause longer than idleTimeout while NOT inside Read.
+	time.Sleep(70 * time.Millisecond)
+
+	n, err = wrapped.Read(buf)
+	if err != nil || string(buf[:n]) != "part2" {
+		t.Fatalf("second read after consumer pause should succeed, got n=%d err=%v", n, err)
+	}
+	_, err = wrapped.Read(buf)
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("expected clean io.EOF after stream finish, got %v", err)
+	}
+
+	// 2. Underlying body Close() must be invoked at most once even when idle timeout fires and Close() is called.
+	var closeCalls atomic.Int32
+	pr2, pw2 := io.Pipe()
+	defer pw2.Close()
+	tracked := &struct {
+		io.Reader
+		closeFn func() error
+	}{
+		Reader: pr2,
+		closeFn: func() error {
+			closeCalls.Add(1)
+			return pr2.Close()
+		},
+	}
+	wrapped2 := wrapIdleTimeoutBody(&funcReadCloser{Reader: tracked.Reader, closeFn: tracked.closeFn}, 25*time.Millisecond)
+	_, err = wrapped2.Read(buf)
+	if err == nil || !strings.Contains(err.Error(), "空闲超时") {
+		t.Fatalf("expected idle timeout on stalled read, got %v", err)
+	}
+	_ = wrapped2.Close()
+	if closeCalls.Load() != 1 {
+		t.Fatalf("expected underlying body Close() to be called once, got %d", closeCalls.Load())
+	}
+}
+
+type funcReadCloser struct {
+	io.Reader
+	closeFn func() error
+}
+
+func (f *funcReadCloser) Close() error { return f.closeFn() }
+
+func TestOutboundHappyEyeballsAndHeaderTimeoutPool(t *testing.T) {
+	// 1. dialValidatedIPs falls back cleanly to working IPv4 listener even when primary family fails.
+	ln4, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp4: %v", err)
+	}
+	defer ln4.Close()
+	doneAccept := make(chan struct{})
+	go func() {
+		defer close(doneAccept)
+		c, acceptErr := ln4.Accept()
+		if acceptErr == nil {
+			_ = c.Close()
+		}
+	}()
+	_, port4, _ := net.SplitHostPort(ln4.Addr().String())
+
+	// Pick an unreachable/closed IPv4 or IPv6 address on the same port.
+	// Closing a temporary listener gives a deterministic closed loopback port on IPv6 if available.
+	ips := []netip.Addr{netip.MustParseAddr("127.0.0.1")}
+	if ln6, err6 := net.Listen("tcp6", "[::1]:"+port4); err6 == nil {
+		_ = ln6.Close()
+		ips = []netip.Addr{netip.MustParseAddr("::1"), netip.MustParseAddr("127.0.0.1")}
+	}
+
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	conn, dialErr := dialValidatedIPs(context.Background(), dialer, "tcp", ips, port4)
+	if dialErr != nil {
+		t.Fatalf("expected dialValidatedIPs fallback to succeed, got %v", dialErr)
+	}
+	_ = conn.Close()
+	<-doneAccept
+
+	// Verify partialDialDeadline divides budget across multiple remaining addrs.
+	now := time.Now()
+	d := partialDialDeadline(now, now.Add(12*time.Second), 3)
+	if got := d.Sub(now); got < 3*time.Second || got > 5*time.Second {
+		t.Fatalf("expected partialDialDeadline ~4s for 12s/3 addrs, got %v", got)
+	}
+
+	// 2. newProxyForwardHTTPClient reuses shared transport by default and honors BABEL_PROXY_UPSTREAM_HEADER_TIMEOUT.
+	defaultClient := newProxyForwardHTTPClient()
+	if defaultClient.Transport != sharedProxyOutboundTransport {
+		t.Fatal("expected default newProxyForwardHTTPClient to reuse sharedProxyOutboundTransport")
+	}
+
+	slowHeaderSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(120 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slowHeaderSrv.Close()
+
+	t.Setenv("BABEL_PROXY_UPSTREAM_HEADER_TIMEOUT", "40ms")
+	c1 := newProxyForwardHTTPClient()
+	c2 := newProxyForwardHTTPClient()
+	if c1.Transport != c2.Transport {
+		t.Fatal("expected cached transport reuse for matching BABEL_PROXY_UPSTREAM_HEADER_TIMEOUT")
+	}
+	if _, reqErr := c1.Get(slowHeaderSrv.URL); reqErr == nil {
+		t.Fatal("expected 40ms ResponseHeaderTimeout to abort 120ms delayed header server")
 	}
 }

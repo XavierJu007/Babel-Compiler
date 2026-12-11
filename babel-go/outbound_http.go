@@ -50,8 +50,19 @@ var blockedMetadataHosts = map[string]bool{
 }
 
 func isBlockedMetadataHostname(host string) bool {
-	trimmed := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	return blockedMetadataHosts[trimmed]
+	trimmed := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	if trimmed == "" {
+		return false
+	}
+	if blockedMetadataHosts[trimmed] {
+		return true
+	}
+	for blocked := range blockedMetadataHosts {
+		if strings.HasSuffix(trimmed, "."+blocked) {
+			return true
+		}
+	}
+	return false
 }
 
 type proxyLocalAddrCtxKeyType struct{}
@@ -157,6 +168,14 @@ func isBlockedOutboundAddr(addr netip.Addr) bool {
 		if b[0] == 0 || b == [4]byte{255, 255, 255, 255} {
 			return true
 		}
+	} else if addr.Is6() && !addr.IsLoopback() {
+		b := addr.As16()
+		// Block deprecated IPv4-compatible IPv6 (::/96 other than :: and ::1, e.g. ::169.254.169.254).
+		if b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 &&
+			b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+			b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 {
+			return true
+		}
 	}
 	for _, blocked := range blockedMetadataAddrs {
 		if addr == blocked {
@@ -164,6 +183,44 @@ func isBlockedOutboundAddr(addr netip.Addr) bool {
 		}
 	}
 	return false
+}
+
+// isNonCanonicalIPv4Host detects inet_aton-style numeric/octal/hex/short IPv4
+// host literals (e.g. 2130706433, 0x7f000001, 0177.0.0.1, 127.1) that bypass
+// strict netip.ParseAddr checks yet can be resolved by libc or HTTP proxies.
+func isNonCanonicalIPv4Host(host string) bool {
+	trimmed := strings.TrimSuffix(strings.TrimSpace(host), ".")
+	if trimmed == "" {
+		return false
+	}
+	parts := strings.Split(trimmed, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		if strings.HasPrefix(part, "0x") || strings.HasPrefix(part, "0X") {
+			hexDigits := part[2:]
+			if hexDigits == "" {
+				return false
+			}
+			for i := 0; i < len(hexDigits); i++ {
+				c := hexDigits[i]
+				if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+					return false
+				}
+			}
+			continue
+		}
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func isOutboundLoopback(host string) bool {
@@ -195,18 +252,54 @@ func validateOutboundDestination(u *url.URL) error {
 			return fmt.Errorf("请求地址端口须为 1 至 65535 的整数")
 		}
 	}
-	if isBlockedMetadataHostname(u.Hostname()) {
+	host := u.Hostname()
+	if isBlockedMetadataHostname(host) {
 		return fmt.Errorf("出站目标地址不允许访问云元数据主机")
 	}
-	if addr, ok := parseOutboundIP(u.Hostname()); ok {
+	if addr, ok := parseOutboundIP(host); ok {
 		if isBlockedOutboundAddr(addr) {
 			return fmt.Errorf("出站目标地址不允许访问链路本地、云元数据或未指定网段")
 		}
+	} else if isNonCanonicalIPv4Host(host) {
+		return fmt.Errorf("出站目标地址不允许使用非规范数值 IP 形式")
 	}
-	if u.Scheme == "http" && !isOutboundLoopback(u.Hostname()) {
+	if u.Scheme == "http" && !isOutboundLoopback(host) {
 		return fmt.Errorf("远程请求必须使用 HTTPS；仅本机环回地址 127.0.0.0/8、[::1] 或 localhost 允许 HTTP")
 	}
 	return nil
+}
+
+func closeReqBody(req *http.Request) {
+	if req != nil && req.Body != nil {
+		_ = req.Body.Close()
+	}
+}
+
+func effectiveTargetPort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "socks5", "socks5h":
+		return "1080"
+	default:
+		return "80"
+	}
+}
+
+func checkTargetSelfLoop(ctx context.Context, host, port string) bool {
+	if ipAddr, isIP := parseOutboundIP(host); isIP {
+		return matchesProxySelfListenAddr(ctx, ipAddr, port)
+	}
+	if strings.EqualFold(host, "localhost") {
+		return matchesProxySelfListenAddr(ctx, netip.MustParseAddr("127.0.0.1"), port)
+	}
+	return false
 }
 
 type outboundTransport struct {
@@ -214,78 +307,220 @@ type outboundTransport struct {
 }
 
 func (t *outboundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil {
+		return nil, fmt.Errorf("出站请求为空")
+	}
 	if err := validateOutboundDestination(req.URL); err != nil {
 		// RoundTripper owns the request body even when rejecting before dialing.
-		if req.Body != nil {
-			_ = req.Body.Close()
-		}
+		closeReqBody(req)
 		return nil, err
+	}
+	if t == nil || t.base == nil {
+		closeReqBody(req)
+		return nil, fmt.Errorf("出站 HTTP Transport 未初始化")
+	}
+	targetPort := effectiveTargetPort(req.URL)
+	targetHost := req.URL.Hostname()
+	if checkTargetSelfLoop(req.Context(), targetHost, targetPort) {
+		closeReqBody(req)
+		return nil, fmt.Errorf("出站目标地址指向当前 Babel 代理监听地址，已拒绝循环转发")
 	}
 	// When an environment proxy is active, enforce zero-cost in-memory checks
 	// on metadata hostnames, blocked IP literals, and loopback self-loops without
 	// blocking every keep-alive request on local DNS (which may be unavailable in
 	// corporate/proxy-only networks).
-	if t.base != nil && t.base.Proxy != nil {
-		if proxyURL, pErr := t.base.Proxy(req); pErr == nil && proxyURL != nil {
+	if t.base.Proxy != nil {
+		proxyURL, pErr := t.base.Proxy(req)
+		if pErr != nil {
+			closeReqBody(req)
+			return nil, pErr
+		}
+		if proxyURL != nil {
 			proxyHost := proxyURL.Hostname()
-			proxyPort := proxyURL.Port()
-			if proxyPort == "" {
-				if strings.EqualFold(proxyURL.Scheme, "https") {
-					proxyPort = "443"
-				} else {
-					proxyPort = "80"
-				}
-			}
+			proxyPort := effectiveTargetPort(proxyURL)
 			if isBlockedMetadataHostname(proxyHost) {
-				if req.Body != nil {
-					_ = req.Body.Close()
-				}
+				closeReqBody(req)
 				return nil, fmt.Errorf("出站代理地址不允许指向云元数据主机")
 			}
 			if pAddr, ok := parseOutboundIP(proxyHost); ok {
 				if isBlockedOutboundAddr(pAddr) {
-					if req.Body != nil {
-						_ = req.Body.Close()
-					}
+					closeReqBody(req)
 					return nil, fmt.Errorf("出站代理地址不允许指向链路本地、云元数据或未指定网段")
 				}
 				if matchesProxySelfListenAddr(req.Context(), pAddr, proxyPort) {
-					if req.Body != nil {
-						_ = req.Body.Close()
-					}
+					closeReqBody(req)
 					return nil, fmt.Errorf("出站代理地址指向当前 Babel 代理监听地址，已拒绝循环转发")
 				}
+			} else if isNonCanonicalIPv4Host(proxyHost) {
+				closeReqBody(req)
+				return nil, fmt.Errorf("出站代理地址不允许使用非规范数值 IP 形式")
 			} else if isOutboundLoopback(proxyHost) &&
 				(matchesProxySelfListenAddr(req.Context(), netip.MustParseAddr("127.0.0.1"), proxyPort) ||
 					matchesProxySelfListenAddr(req.Context(), netip.MustParseAddr("::1"), proxyPort)) {
-				if req.Body != nil {
-					_ = req.Body.Close()
-				}
+				closeReqBody(req)
 				return nil, fmt.Errorf("出站代理地址指向当前 Babel 代理监听地址，已拒绝循环转发")
-			}
-			targetPort := req.URL.Port()
-			if targetPort == "" {
-				if req.URL.Scheme == "http" {
-					targetPort = "80"
-				} else {
-					targetPort = "443"
-				}
-			}
-			host := req.URL.Hostname()
-			if ipAddr, isIP := parseOutboundIP(host); isIP {
-				if matchesProxySelfListenAddr(req.Context(), ipAddr, targetPort) {
-					if req.Body != nil {
-						_ = req.Body.Close()
-					}
-					return nil, fmt.Errorf("出站目标地址指向当前 Babel 代理监听地址，已拒绝循环转发")
-				}
 			}
 		}
 	}
 	return t.base.RoundTrip(req)
 }
 
-func (t *outboundTransport) CloseIdleConnections() { t.base.CloseIdleConnections() }
+func (t *outboundTransport) CloseIdleConnections() {
+	if t != nil && t.base != nil {
+		t.base.CloseIdleConnections()
+	}
+}
+
+func partialDialDeadline(now, deadline time.Time, addrsRemaining int) time.Time {
+	if deadline.IsZero() {
+		return time.Time{}
+	}
+	timeRemaining := deadline.Sub(now)
+	if timeRemaining <= 0 || addrsRemaining <= 1 {
+		return deadline
+	}
+	timeout := timeRemaining / time.Duration(addrsRemaining)
+	const minAttemptTimeout = 2 * time.Second
+	if timeout < minAttemptTimeout {
+		timeout = minAttemptTimeout
+		if timeout > timeRemaining {
+			timeout = timeRemaining
+		}
+	}
+	return now.Add(timeout)
+}
+
+func dialSerialIPs(ctx context.Context, dialer *net.Dialer, network string, ips []netip.Addr, port string) (net.Conn, error) {
+	deadline, hasDeadline := ctx.Deadline()
+	if !hasDeadline && dialer.Timeout > 0 {
+		deadline = time.Now().Add(dialer.Timeout)
+	}
+	var lastErr error
+	for i, ip := range ips {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, ctx.Err()
+		}
+		attemptCtx := ctx
+		var attemptCancel context.CancelFunc
+		if !deadline.IsZero() {
+			attemptDeadline := partialDialDeadline(time.Now(), deadline, len(ips)-i)
+			attemptCtx, attemptCancel = context.WithDeadline(ctx, attemptDeadline)
+		}
+		conn, err := dialer.DialContext(attemptCtx, network, net.JoinHostPort(ip.String(), port))
+		if attemptCancel != nil {
+			attemptCancel()
+		}
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func dialValidatedIPs(ctx context.Context, dialer *net.Dialer, network string, allowedIPs []netip.Addr, port string) (net.Conn, error) {
+	if len(allowedIPs) == 1 {
+		return dialer.DialContext(ctx, network, net.JoinHostPort(allowedIPs[0].String(), port))
+	}
+	primaryIs4 := allowedIPs[0].Is4()
+	var primaries, fallbacks []netip.Addr
+	for _, ip := range allowedIPs {
+		if ip.Is4() == primaryIs4 {
+			primaries = append(primaries, ip)
+		} else {
+			fallbacks = append(fallbacks, ip)
+		}
+	}
+	if len(fallbacks) == 0 {
+		return dialSerialIPs(ctx, dialer, network, primaries, port)
+	}
+
+	// RFC 6555 Happy Eyeballs: avoid hanging 30s on unreachable IPv6 when IPv4 is reachable.
+	const fallbackDelay = 300 * time.Millisecond
+	raceCtx, raceCancel := context.WithCancel(ctx)
+	defer raceCancel()
+
+	type dialResult struct {
+		conn    net.Conn
+		err     error
+		primary bool
+	}
+	results := make(chan dialResult, 2)
+	var claimed atomic.Bool
+
+	startRacer := func(ips []netip.Addr, isPrimary bool) {
+		go func() {
+			conn, err := dialSerialIPs(raceCtx, dialer, network, ips, port)
+			if err == nil && conn != nil {
+				if !claimed.CompareAndSwap(false, true) {
+					_ = conn.Close()
+					conn = nil
+					err = context.Canceled
+				}
+			}
+			results <- dialResult{conn: conn, err: err, primary: isPrimary}
+		}()
+	}
+
+	startRacer(primaries, true)
+	fallbackTimer := time.NewTimer(fallbackDelay)
+	defer fallbackTimer.Stop()
+	fallbackStarted := false
+	pending := 1
+	var primaryErr, fallbackErr error
+
+	for pending > 0 {
+		var timerCh <-chan time.Time
+		if !fallbackStarted {
+			timerCh = fallbackTimer.C
+		}
+		select {
+		case <-ctx.Done():
+			raceCancel()
+			if !claimed.CompareAndSwap(false, true) {
+				for pending > 0 {
+					res := <-results
+					pending--
+					if res.conn != nil {
+						_ = res.conn.Close()
+						break
+					}
+				}
+			}
+			return nil, ctx.Err()
+		case <-timerCh:
+			if !fallbackStarted {
+				fallbackStarted = true
+				pending++
+				startRacer(fallbacks, false)
+			}
+		case res := <-results:
+			pending--
+			if res.conn != nil {
+				raceCancel()
+				return res.conn, nil
+			}
+			if res.primary {
+				primaryErr = res.err
+				if !fallbackStarted {
+					fallbackTimer.Stop()
+					fallbackStarted = true
+					pending++
+					startRacer(fallbacks, false)
+				}
+			} else {
+				fallbackErr = res.err
+			}
+		}
+	}
+	if primaryErr != nil {
+		return nil, primaryErr
+	}
+	return nil, fallbackErr
+}
 
 func newSecureOutboundTransport() *outboundTransport {
 	return newSecureOutboundTransportWithHeaderTimeout(0)
@@ -324,6 +559,9 @@ func newSecureOutboundTransportWithHeaderTimeout(responseHeaderTimeout time.Dura
 				}
 				return dialer.DialContext(ctx, network, net.JoinHostPort(addr.String(), port))
 			}
+			if isNonCanonicalIPv4Host(host) {
+				return nil, fmt.Errorf("出站目标地址不允许使用非规范数值 IP 形式")
+			}
 			dnsCtx := ctx
 			var dnsCancel context.CancelFunc
 			if dnsTimeout := outboundDNSTimeout(); dnsTimeout > 0 {
@@ -357,15 +595,7 @@ func newSecureOutboundTransportWithHeaderTimeout(responseHeaderTimeout time.Dura
 			if len(allowedIPs) == 0 {
 				return nil, fmt.Errorf("出站目标主机 %q 无可用合法 IP", host)
 			}
-			var lastErr error
-			for _, ip := range allowedIPs {
-				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-				if dialErr == nil {
-					return conn, nil
-				}
-				lastErr = dialErr
-			}
-			return nil, lastErr
+			return dialValidatedIPs(ctx, dialer, network, allowedIPs, port)
 		},
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
@@ -451,24 +681,38 @@ func proxyStreamIdleTimeout() time.Duration {
 }
 
 type idleTimeoutBody struct {
-	body         io.ReadCloser
-	idleTimeout  time.Duration
-	lastActivity atomic.Int64
-	inRead       atomic.Bool
-	armed        atomic.Bool
-	closed       atomic.Bool
-	timedOut     atomic.Bool
-	mu           sync.Mutex
-	timer        *time.Timer
+	body          io.ReadCloser
+	idleTimeout   time.Duration
+	start         time.Time
+	lastActivity  atomic.Int64
+	inRead        atomic.Bool
+	armed         atomic.Bool
+	closed        atomic.Bool
+	timedOut      atomic.Bool
+	closeBodyOnce sync.Once
+	closeBodyErr  error
+	mu            sync.Mutex
+	timer         *time.Timer
 }
 
 func wrapIdleTimeoutBody(body io.ReadCloser, idleTimeout time.Duration) io.ReadCloser {
 	if body == nil || idleTimeout <= 0 {
 		return body
 	}
-	b := &idleTimeoutBody{body: body, idleTimeout: idleTimeout}
-	b.lastActivity.Store(time.Now().UnixNano())
+	b := &idleTimeoutBody{
+		body:        body,
+		idleTimeout: idleTimeout,
+		start:       time.Now(),
+	}
+	b.lastActivity.Store(0)
 	return b
+}
+
+func (b *idleTimeoutBody) closeBodyOnceOnly() error {
+	b.closeBodyOnce.Do(func() {
+		b.closeBodyErr = b.body.Close()
+	})
+	return b.closeBodyErr
 }
 
 func (b *idleTimeoutBody) armTimer() {
@@ -482,15 +726,25 @@ func (b *idleTimeoutBody) armTimer() {
 		if b.closed.Load() {
 			return
 		}
-		elapsed := time.Duration(time.Now().UnixNano() - b.lastActivity.Load())
-		if b.inRead.Load() && elapsed >= b.idleTimeout {
+		elapsed := time.Since(b.start) - time.Duration(b.lastActivity.Load())
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		inRead := b.inRead.Load()
+		if inRead && elapsed >= b.idleTimeout {
 			b.timedOut.Store(true)
-			_ = b.body.Close()
+			_ = b.closeBodyOnceOnly()
 			return
 		}
-		rem := b.idleTimeout - elapsed
-		if rem < time.Millisecond {
-			rem = time.Millisecond
+		var rem time.Duration
+		if !inRead && elapsed >= b.idleTimeout {
+			// Between Read calls: wait another full idle window instead of spinning every 1ms.
+			rem = b.idleTimeout
+		} else {
+			rem = b.idleTimeout - elapsed
+			if rem < time.Millisecond {
+				rem = time.Millisecond
+			}
 		}
 		b.mu.Lock()
 		if !b.closed.Load() && b.timer != nil {
@@ -506,15 +760,15 @@ func (b *idleTimeoutBody) Read(p []byte) (int, error) {
 	if b.idleTimeout <= 0 {
 		return b.body.Read(p)
 	}
-	b.lastActivity.Store(time.Now().UnixNano())
+	b.lastActivity.Store(int64(time.Since(b.start)))
 	b.inRead.Store(true)
 	if !b.armed.Load() {
 		b.armTimer()
 	}
 	n, err := b.body.Read(p)
-	b.lastActivity.Store(time.Now().UnixNano())
+	b.lastActivity.Store(int64(time.Since(b.start)))
 	b.inRead.Store(false)
-	if b.timedOut.Load() && err != nil {
+	if b.timedOut.Load() && err != nil && !errors.Is(err, io.EOF) {
 		return n, fmt.Errorf("上游响应流空闲超时 (%s)", b.idleTimeout)
 	}
 	return n, err
@@ -529,7 +783,7 @@ func (b *idleTimeoutBody) Close() error {
 		b.timer = nil
 	}
 	b.mu.Unlock()
-	return b.body.Close()
+	return b.closeBodyOnceOnly()
 }
 
 type sanitizedOutboundErr struct {
@@ -564,33 +818,59 @@ func sanitizeOutboundError(err error) error {
 	}
 }
 
+func noRedirectCheck(req *http.Request, via []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 // Reuse connections while keeping our security policy independent of mutable
 // package-wide http.DefaultTransport settings. There is no insecure TLS mode.
 var sharedOutboundTransport = newSecureOutboundTransport()
 
 // Proxy forwarding uses ResponseHeaderTimeout instead of http.Client.Timeout so
 // long-running SSE streams (e.g. reasoning models) are never cut off mid-stream.
-var sharedProxyOutboundTransport = newSecureOutboundTransportWithHeaderTimeout(proxyUpstreamHeaderTimeout())
+var (
+	defaultProxyHeaderTimeout     = proxyUpstreamHeaderTimeout()
+	sharedProxyOutboundTransport  = newSecureOutboundTransportWithHeaderTimeout(defaultProxyHeaderTimeout)
+	proxyTransportByHeaderMu      sync.Mutex
+	proxyTransportByHeaderTimeout = map[time.Duration]*outboundTransport{}
+)
+
+func proxyOutboundTransportForTimeout(headerTimeout time.Duration) *outboundTransport {
+	if headerTimeout == defaultProxyHeaderTimeout {
+		return sharedProxyOutboundTransport
+	}
+	proxyTransportByHeaderMu.Lock()
+	defer proxyTransportByHeaderMu.Unlock()
+	if tr, ok := proxyTransportByHeaderTimeout[headerTimeout]; ok {
+		return tr
+	}
+	if len(proxyTransportByHeaderTimeout) >= 8 {
+		for k, tr := range proxyTransportByHeaderTimeout {
+			tr.CloseIdleConnections()
+			delete(proxyTransportByHeaderTimeout, k)
+			break
+		}
+	}
+	tr := newSecureOutboundTransportWithHeaderTimeout(headerTimeout)
+	proxyTransportByHeaderTimeout[headerTimeout] = tr
+	return tr
+}
 
 // A configured endpoint is the complete destination. Replaying prompts or keys
 // at a provider-supplied Location crosses that boundary, even if Go strips some
 // authentication headers. Callers handle the original 3xx response explicitly.
 func newOutboundHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
-		Timeout:   timeout,
-		Transport: sharedOutboundTransport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+		Timeout:       timeout,
+		Transport:     sharedOutboundTransport,
+		CheckRedirect: noRedirectCheck,
 	}
 }
 
 func newProxyForwardHTTPClient() *http.Client {
 	return &http.Client{
-		Timeout:   0,
-		Transport: sharedProxyOutboundTransport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+		Timeout:       0,
+		Transport:     proxyOutboundTransportForTimeout(proxyUpstreamHeaderTimeout()),
+		CheckRedirect: noRedirectCheck,
 	}
 }

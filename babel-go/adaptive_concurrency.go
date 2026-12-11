@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -111,6 +112,53 @@ func classifyCompilerError(err error, ctxErr error) compilerErrorKind {
 	return compilerErrHardFailure
 }
 
+type concurrencyWaiter struct {
+	ch      chan struct{}
+	prev    *concurrencyWaiter
+	next    *concurrencyWaiter
+	inQueue bool
+}
+
+var concurrencyWaiterPool = sync.Pool{
+	New: func() any {
+		return &concurrencyWaiter{ch: make(chan struct{}, 1)}
+	},
+}
+
+func acquireConcurrencyWaiter() *concurrencyWaiter {
+	w := concurrencyWaiterPool.Get().(*concurrencyWaiter)
+	select {
+	case <-w.ch:
+	default:
+	}
+	return w
+}
+
+func releaseConcurrencyWaiter(w *concurrencyWaiter) {
+	if w == nil {
+		return
+	}
+	w.prev = nil
+	w.next = nil
+	w.inQueue = false
+	select {
+	case <-w.ch:
+	default:
+	}
+	concurrencyWaiterPool.Put(w)
+}
+
+type limiterLease struct {
+	limiter  *adaptiveConcurrencyLimiter
+	released atomic.Bool
+}
+
+func (lease *limiterLease) release() {
+	if lease.released.CompareAndSwap(false, true) {
+		lease.limiter.releaseSlot()
+	}
+}
+
 // adaptiveConcurrencyLimiter implements an AIMD + queueing-delay adaptive window
 // so high-concurrency backends (cloud APIs, multi-GPU vLLM/SGLang) scale up smoothly
 // while congested or rate-limited backends contract gracefully without static hard caps.
@@ -128,7 +176,9 @@ type adaptiveConcurrencyLimiter struct {
 	queueInflationTotal uint64
 	pacingUntil         time.Time
 	consecutive429      int
-	notify              chan struct{}
+	waitHead            *concurrencyWaiter
+	waitTail            *concurrencyWaiter
+	waitersCount        int
 }
 
 func newAdaptiveConcurrencyLimiter(minLimit, initLimit, maxLimit int) *adaptiveConcurrencyLimiter {
@@ -144,19 +194,74 @@ func newAdaptiveConcurrencyLimiter(minLimit, initLimit, maxLimit int) *adaptiveC
 		initLimit: initLimit,
 		maxLimit:  maxLimit,
 		window:    float64(initLimit),
-		notify:    make(chan struct{}),
 	}
 }
 
-func (l *adaptiveConcurrencyLimiter) broadcastLocked() {
-	if l.notify != nil {
-		close(l.notify)
+func (l *adaptiveConcurrencyLimiter) enqueueWaiterLocked(w *concurrencyWaiter) {
+	w.prev = l.waitTail
+	w.next = nil
+	w.inQueue = true
+	if l.waitTail != nil {
+		l.waitTail.next = w
+	} else {
+		l.waitHead = w
 	}
-	l.notify = make(chan struct{})
+	l.waitTail = w
+	l.waitersCount++
+}
+
+func (l *adaptiveConcurrencyLimiter) removeWaiterLocked(w *concurrencyWaiter) bool {
+	if !w.inQueue {
+		return false
+	}
+	wasHead := l.waitHead == w
+	if w.prev != nil {
+		w.prev.next = w.next
+	} else {
+		l.waitHead = w.next
+	}
+	if w.next != nil {
+		w.next.prev = w.prev
+	} else {
+		l.waitTail = w.prev
+	}
+	w.prev = nil
+	w.next = nil
+	w.inQueue = false
+	if l.waitersCount > 0 {
+		l.waitersCount--
+	}
+	return wasHead
+}
+
+func (l *adaptiveConcurrencyLimiter) signalHeadLocked() {
+	if l.waitHead != nil {
+		select {
+		case l.waitHead.ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (l *adaptiveConcurrencyLimiter) wakeNextLocked() {
+	if l.waitHead == nil {
+		return
+	}
+	if l.inFlight < l.limitLocked() && !time.Now().Before(l.pacingUntil) {
+		l.signalHeadLocked()
+	}
 }
 
 func (l *adaptiveConcurrencyLimiter) limitLocked() int {
-	return clampInt(int(math.Floor(l.window)), l.minLimit, l.maxLimit)
+	minL := l.minLimit
+	if minL < 1 {
+		minL = 1
+	}
+	maxL := l.maxLimit
+	if maxL < minL {
+		maxL = minL
+	}
+	return clampInt(int(math.Floor(l.window)), minL, maxL)
 }
 
 func (l *adaptiveConcurrencyLimiter) Limit() int {
@@ -168,13 +273,16 @@ func (l *adaptiveConcurrencyLimiter) Limit() int {
 func (l *adaptiveConcurrencyLimiter) MaxLimit() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.maxLimit < 1 {
+		return 1
+	}
 	return l.maxLimit
 }
 
 func (l *adaptiveConcurrencyLimiter) IsSaturated() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.inFlight >= l.limitLocked() || time.Now().Before(l.pacingUntil)
+	return l.waitersCount > 0 || l.inFlight >= l.limitLocked() || time.Now().Before(l.pacingUntil)
 }
 
 func (l *adaptiveConcurrencyLimiter) Configure(minLimit, initLimit, maxLimit int) {
@@ -194,7 +302,7 @@ func (l *adaptiveConcurrencyLimiter) Configure(minLimit, initLimit, maxLimit int
 	l.healthySamples = 0
 	l.pacingUntil = time.Time{}
 	l.consecutive429 = 0
-	l.broadcastLocked()
+	l.wakeNextLocked()
 	l.mu.Unlock()
 }
 
@@ -208,31 +316,28 @@ func (l *adaptiveConcurrencyLimiter) Reset() {
 	l.queueInflationTotal = 0
 	l.pacingUntil = time.Time{}
 	l.consecutive429 = 0
-	l.broadcastLocked()
+	l.wakeNextLocked()
+	l.mu.Unlock()
+}
+
+func (l *adaptiveConcurrencyLimiter) releaseSlot() {
+	l.mu.Lock()
+	if l.inFlight > 0 {
+		l.inFlight--
+	}
+	l.wakeNextLocked()
 	l.mu.Unlock()
 }
 
 func (l *adaptiveConcurrencyLimiter) makeReleaseFunc() func() {
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			l.mu.Lock()
-			if l.inFlight > 0 {
-				l.inFlight--
-			}
-			l.broadcastLocked()
-			l.mu.Unlock()
-		})
-	}
+	lease := &limiterLease{limiter: l}
+	return lease.release
 }
 
 func (l *adaptiveConcurrencyLimiter) TryAcquire() (func(), bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if time.Now().Before(l.pacingUntil) {
-		return nil, false
-	}
-	if l.inFlight >= l.limitLocked() {
+	if l.waitersCount > 0 || time.Now().Before(l.pacingUntil) || l.inFlight >= l.limitLocked() {
 		return nil, false
 	}
 	l.inFlight++
@@ -240,48 +345,87 @@ func (l *adaptiveConcurrencyLimiter) TryAcquire() (func(), bool) {
 }
 
 func (l *adaptiveConcurrencyLimiter) Acquire(ctx context.Context) (func(), bool) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, false
+	}
+	l.mu.Lock()
+	if l.waitersCount == 0 && !time.Now().Before(l.pacingUntil) && l.inFlight < l.limitLocked() {
+		l.inFlight++
+		l.mu.Unlock()
+		return l.makeReleaseFunc(), true
+	}
+	w := acquireConcurrencyWaiter()
+	l.enqueueWaiterLocked(w)
+	l.mu.Unlock()
+
+	var done <-chan struct{}
+	if ctx != nil {
+		done = ctx.Done()
+	}
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+		releaseConcurrencyWaiter(w)
+	}()
+
+	cancelWait := func() (func(), bool) {
+		l.mu.Lock()
+		wasHead := l.removeWaiterLocked(w)
+		if wasHead {
+			l.signalHeadLocked()
+		} else {
+			l.wakeNextLocked()
+		}
+		l.mu.Unlock()
+		return nil, false
+	}
+
 	for {
 		if ctx != nil && ctx.Err() != nil {
-			return nil, false
+			return cancelWait()
 		}
 		l.mu.Lock()
 		now := time.Now()
-		waitDur := time.Duration(0)
-		if now.Before(l.pacingUntil) {
-			waitDur = l.pacingUntil.Sub(now)
-		} else if l.inFlight < l.limitLocked() {
+		if l.waitHead == w && !now.Before(l.pacingUntil) && l.inFlight < l.limitLocked() {
+			l.removeWaiterLocked(w)
 			l.inFlight++
+			l.wakeNextLocked()
 			l.mu.Unlock()
 			return l.makeReleaseFunc(), true
 		}
-		ch := l.notify
+		var waitDur time.Duration
+		if l.waitHead == w && now.Before(l.pacingUntil) {
+			waitDur = l.pacingUntil.Sub(now)
+		}
 		l.mu.Unlock()
 
 		if waitDur > 0 {
-			timer := time.NewTimer(waitDur)
-			var done <-chan struct{}
-			if ctx != nil {
-				done = ctx.Done()
+			if timer == nil {
+				timer = time.NewTimer(waitDur)
+			} else {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(waitDur)
 			}
 			select {
 			case <-done:
-				timer.Stop()
-				return nil, false
+				return cancelWait()
 			case <-timer.C:
-			case <-ch:
-				timer.Stop()
+			case <-w.ch:
 			}
 			continue
 		}
 
-		var done <-chan struct{}
-		if ctx != nil {
-			done = ctx.Done()
-		}
 		select {
 		case <-done:
-			return nil, false
-		case <-ch:
+			return cancelWait()
+		case <-w.ch:
 		}
 	}
 }
@@ -317,11 +461,14 @@ func (l *adaptiveConcurrencyLimiter) RecordSuccess(elapsed time.Duration) {
 		l.window = math.Min(float64(l.maxLimit), l.window+0.5)
 	}
 	if l.limitLocked() > prevLimit {
-		l.broadcastLocked()
+		l.wakeNextLocked()
 	}
 }
 
 func (l *adaptiveConcurrencyLimiter) RecordBackpressure(kind compilerErrorKind) {
+	if kind == compilerErrNone || kind == compilerErrCanceled {
+		return
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.backpressureTotal++
@@ -356,6 +503,7 @@ func (l *adaptiveConcurrencyLimiter) Status() map[string]any {
 		"limit":                 l.limitLocked(),
 		"min_limit":             l.minLimit,
 		"max_limit":             l.maxLimit,
+		"waiters":               l.waitersCount,
 		"baseline_ms":           l.baselineRTT.Milliseconds(),
 		"backpressure_total":    l.backpressureTotal,
 		"rate_limit_total":      l.rateLimitTotal,
