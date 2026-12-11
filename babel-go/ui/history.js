@@ -326,7 +326,8 @@
                 const maxPages = Math.ceil(HISTORY_EXPORT_MAX_RECORDS / HISTORY_EXPORT_BATCH_SIZE);
                 const totalPages = Math.min(Math.max(1, Number(firstPayload?.pagination?.total_pages) || 1), maxPages);
                 const targetTotal = Math.min(filteredTotal, HISTORY_EXPORT_MAX_RECORDS);
-                const firstBatch = await sanitizeRecordsInBatches(firstPayload.entries, sanitizeHistoryExportEntry, HISTORY_EXPORT_BATCH_SIZE, HISTORY_EXPORT_MAX_RECORDS);
+                const seenIds = new Set();
+                const firstBatch = await sanitizeRecordsInBatches(firstPayload.entries, sanitizeHistoryExportEntry, HISTORY_EXPORT_BATCH_SIZE, HISTORY_EXPORT_MAX_RECORDS, null, seenIds);
                 safeEntries.push(...firstBatch);
                 for (let page = 2; page <= totalPages && safeEntries.length < HISTORY_EXPORT_MAX_RECORDS; page++) {
                     setProgress(safeEntries.length, targetTotal);
@@ -335,7 +336,7 @@
                     const rawBatch = Array.isArray(nextPayload?.entries) ? nextPayload.entries : [];
                     if (!rawBatch.length) break;
                     const remaining = HISTORY_EXPORT_MAX_RECORDS - safeEntries.length;
-                    const batch = await sanitizeRecordsInBatches(rawBatch, sanitizeHistoryExportEntry, HISTORY_EXPORT_BATCH_SIZE, remaining);
+                    const batch = await sanitizeRecordsInBatches(rawBatch, sanitizeHistoryExportEntry, HISTORY_EXPORT_BATCH_SIZE, remaining, null, seenIds);
                     safeEntries.push(...batch);
                 }
                 capped = filteredTotal > HISTORY_EXPORT_MAX_RECORDS && safeEntries.length >= HISTORY_EXPORT_MAX_RECORDS;

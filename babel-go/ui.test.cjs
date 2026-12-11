@@ -3634,6 +3634,56 @@ test('exportProxySession and exportAuditHistory fetch paginated batches, respect
     assert.match(get('policySaveHint').textContent, /已导出 2000 条脱敏代理记录.*已达单次导出上限 2000 条/);
 });
 
+test('paged exports deduplicate overlapping IDs when live traffic shifts pages mid-export', async () => {
+    const historyScript = uiModuleSources[uiModuleNames.indexOf('history.js')];
+    const makeItem = (id, source = 'proxy') => ({
+        id,
+        created_at: '2026-12-10 12:00:00',
+        timestamp: '12:00:00',
+        source,
+        protocol: 'openai',
+        role: 'user',
+        decision: 'adopted',
+        reason: 'ok',
+        original: `orig-${id}`,
+        compiled: `comp-${id}`
+    });
+
+    const proxyPage1Tail = makeItem('px-tail-overlap');
+    const histPage1Tail = makeItem('hs-tail-overlap');
+
+    const { context, get } = setup([
+        // loadLogs initial
+        { data: { pagination: { page: 1, page_size: 20, total_logs: 4, filtered_total: 4, total_pages: 1 }, logs: [makeItem('px-1')] } },
+        // exportProxySession page 1 & page 2 (page 2 repeats px-tail-overlap at head)
+        { data: { pagination: { page: 1, page_size: 100, total_logs: 4, filtered_total: 4, total_pages: 2 }, logs: [makeItem('px-1'), proxyPage1Tail] } },
+        { data: { pagination: { page: 2, page_size: 100, total_logs: 5, filtered_total: 5, total_pages: 2 }, logs: [proxyPage1Tail, makeItem('px-3')] } },
+        // loadAuditHistory initial
+        { data: { pagination: { page: 1, page_size: 20, total_entries: 4, filtered_total: 4, total_pages: 1 }, summary: { total: 4 }, storage: { entries: 4 }, entries: [makeItem('hs-1')] } },
+        // exportAuditHistory page 1 & page 2 (page 2 repeats hs-tail-overlap at head)
+        { data: { pagination: { page: 1, page_size: 100, total_entries: 4, filtered_total: 4, total_pages: 2 }, summary: { total: 4 }, storage: { entries: 4 }, entries: [makeItem('hs-1'), histPage1Tail] } },
+        { data: { pagination: { page: 2, page_size: 100, total_entries: 5, filtered_total: 5, total_pages: 2 }, entries: [histPage1Tail, makeItem('hs-3')] } }
+    ]);
+    vm.runInContext(historyScript, context);
+    const exportedPayloads = [];
+    context.Blob = class MockBlob {
+        constructor(parts) { exportedPayloads.push(parts.join('')); }
+    };
+    context.URL = { createObjectURL: () => 'blob:mock-dedup', revokeObjectURL: () => {} };
+
+    await context.loadLogs();
+    await context.exportProxySession('json');
+    const proxyExported = JSON.parse(exportedPayloads[0]);
+    assert.deepEqual(proxyExported.logs.map(l => l.id), ['px-1', 'px-tail-overlap', 'px-3']);
+    assert.match(get('policySaveHint').textContent, /已导出 3 条脱敏代理记录/);
+
+    await context.loadAuditHistory();
+    await context.exportAuditHistory('json');
+    const histExported = JSON.parse(exportedPayloads[1]);
+    assert.deepEqual(histExported.entries.map(e => e.id), ['hs-1', 'hs-tail-overlap', 'hs-3']);
+    assert.match(get('historySaveHint').textContent, /已导出 3 条历史审计记录/);
+});
+
 
 
 

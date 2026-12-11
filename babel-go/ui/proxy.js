@@ -102,17 +102,23 @@
         return Promise.resolve();
     }
 
-    async function sanitizeRecordsInBatches(items, sanitizeFn, batchSize, maxRecords, onProgress) {
+    async function sanitizeRecordsInBatches(items, sanitizeFn, batchSize, maxRecords, onProgress, seenIds) {
         const list = Array.isArray(items) ? items : [];
-        const limit = Math.min(list.length, maxRecords);
+        const limit = list.length;
         const out = [];
-        for (let i = 0; i < limit; i += batchSize) {
+        for (let i = 0; i < limit && out.length < maxRecords; i += batchSize) {
             const end = Math.min(i + batchSize, limit);
-            for (let j = i; j < end; j++) {
-                out.push(sanitizeFn(list[j]));
+            for (let j = i; j < end && out.length < maxRecords; j++) {
+                const item = list[j];
+                if (seenIds && item && item.id) {
+                    const id = String(item.id);
+                    if (seenIds.has(id)) continue;
+                    seenIds.add(id);
+                }
+                out.push(sanitizeFn(item));
             }
-            if (onProgress) onProgress(out.length, limit);
-            if (end < limit) {
+            if (onProgress) onProgress(out.length, Math.min(limit, maxRecords));
+            if (end < limit && out.length < maxRecords) {
                 await yieldExportTurn();
             }
         }
@@ -1630,7 +1636,8 @@
                     const maxPages = Math.ceil(PROXY_EXPORT_MAX_RECORDS / PROXY_EXPORT_BATCH_SIZE);
                     const totalPages = Math.min(Math.max(1, Number(firstPayload?.pagination?.total_pages) || 1), maxPages);
                     const targetTotal = Math.min(filteredTotal, PROXY_EXPORT_MAX_RECORDS);
-                    const firstBatch = await sanitizeRecordsInBatches(firstPayload.logs, sanitizeProxyExportItem, PROXY_EXPORT_BATCH_SIZE, PROXY_EXPORT_MAX_RECORDS);
+                    const seenIds = new Set();
+                    const firstBatch = await sanitizeRecordsInBatches(firstPayload.logs, sanitizeProxyExportItem, PROXY_EXPORT_BATCH_SIZE, PROXY_EXPORT_MAX_RECORDS, null, seenIds);
                     safeLogs.push(...firstBatch);
                     for (let page = 2; page <= totalPages && safeLogs.length < PROXY_EXPORT_MAX_RECORDS; page++) {
                         setProgress(safeLogs.length, targetTotal);
@@ -1639,7 +1646,7 @@
                         const rawBatch = Array.isArray(nextPayload?.logs) ? nextPayload.logs : [];
                         if (!rawBatch.length) break;
                         const remaining = PROXY_EXPORT_MAX_RECORDS - safeLogs.length;
-                        const batch = await sanitizeRecordsInBatches(rawBatch, sanitizeProxyExportItem, PROXY_EXPORT_BATCH_SIZE, remaining);
+                        const batch = await sanitizeRecordsInBatches(rawBatch, sanitizeProxyExportItem, PROXY_EXPORT_BATCH_SIZE, remaining, null, seenIds);
                         safeLogs.push(...batch);
                     }
                     capped = filteredTotal > PROXY_EXPORT_MAX_RECORDS && safeLogs.length >= PROXY_EXPORT_MAX_RECORDS;
