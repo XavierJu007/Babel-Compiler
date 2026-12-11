@@ -429,9 +429,9 @@ func isSSEErrorLine(line []byte) bool {
 	trimmed := bytes.TrimSpace(line)
 	if bytes.HasPrefix(trimmed, []byte("event:")) {
 		evName := bytes.TrimSpace(trimmed[len("event:"):])
-		return bytes.EqualFold(evName, []byte("error"))
+		return bytes.EqualFold(evName, []byte("error")) || bytes.EqualFold(evName, []byte("response.failed"))
 	}
-	if !bytes.Contains(trimmed, []byte(`"error"`)) {
+	if !bytes.Contains(trimmed, []byte(`"error"`)) && !bytes.Contains(trimmed, []byte(`"response.failed"`)) {
 		return false
 	}
 	payload := parseSSEDataPayload(trimmed)
@@ -445,7 +445,7 @@ func isSSEErrorLine(line []byte) bool {
 	if json.Unmarshal(payload, &evt) != nil {
 		return false
 	}
-	if evt.Type == "error" {
+	if evt.Type == "error" || evt.Type == "response.failed" {
 		return true
 	}
 	errVal := bytes.TrimSpace(evt.Error)

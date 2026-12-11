@@ -383,6 +383,11 @@ func TestProxyDefersSavingsAndMarksErrorOnSSEErrorFrameAndMidStreamAbort(t *test
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
 			_, _ = io.WriteString(w, "data: {\"error\":{\"message\":\"upstream rate limit\",\"type\":\"rate_limit_error\"}}\n\n")
+		case "responses_failed":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n")
+			_, _ = io.WriteString(w, "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"upstream failed\"}}}\n\n")
 		case "sse_abort":
 			hj := w.(http.Hijacker)
 			conn, rw, err := hj.Hijack()
@@ -524,9 +529,15 @@ func TestProxyDefersSavingsAndMarksErrorOnSSEErrorFrameAndMidStreamAbort(t *test
 		"stream":   false,
 		"messages": []any{map[string]any{"role": "user", "content": prettyJSON}},
 	})
+	respBody, _ := json.Marshal(map[string]any{
+		"model":  "gpt-5",
+		"stream": true,
+		"input":  prettyJSON,
+	})
 
 	runCheck("sse_event_error", "/v1/messages", "x-api-key", "anth-k", string(anthBody), false)
 	runCheck("sse_json_error", "/v1/chat/completions", "Authorization", "Bearer oa-k", string(oaBody), false)
+	runCheck("responses_failed", "/v1/responses", "Authorization", "Bearer oa-k", string(respBody), false)
 	runCheck("sse_abort", "/v1/chat/completions", "Authorization", "Bearer oa-k", string(oaBody), true)
 	runCheck("non_sse_abort", "/v1/chat/completions", "Authorization", "Bearer oa-k", string(oaNonStreamBody), true)
 
@@ -536,7 +547,7 @@ func TestProxyDefersSavingsAndMarksErrorOnSSEErrorFrameAndMidStreamAbort(t *test
 	if strings.Contains(logged, "status=adopted") {
 		t.Fatalf("terminal log emitted status=adopted for failed streams:\n%s", logged)
 	}
-	if strings.Count(logged, "status=upstream_error") != 4 {
-		t.Fatalf("expected 4 upstream_error terminal logs, got:\n%s", logged)
+	if strings.Count(logged, "status=upstream_error") != 5 {
+		t.Fatalf("expected 5 upstream_error terminal logs, got:\n%s", logged)
 	}
 }
