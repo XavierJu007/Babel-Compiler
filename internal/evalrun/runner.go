@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -60,7 +61,7 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 	flags.StringVar(&reader, "reader-profile", "", "blind reader override; an explicit empty value clears the inherited reader")
 	flags.StringVar(&o.validationMode, "validation-mode", "compare", "compare or blind")
 	flags.StringVar(&o.mode, "mode", "mixed", "deprecated builtin alias; product always uses mixed")
-	flags.StringVar(&o.strategy, "strategy", "", "optional compile strategy: auto, local or deep (compile/pipeline only)")
+	flags.StringVar(&o.strategy, "strategy", "", "optional compile strategy: auto, local, local_fast or deep (compile/pipeline only)")
 	flags.StringVar(&o.tokenEncoding, "token-encoding", "", "estimate, cl100k_base or o200k_base")
 	flags.Var(&ids, "case-id", "include this case ID; repeatable")
 	flags.IntVar(&o.limit, "limit", 2, "maximum cases for live mode, in file order")
@@ -101,8 +102,10 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 		return fail(fmt.Errorf("unsupported --token-encoding"))
 	}
 	o.strategy = strings.ToLower(strings.TrimSpace(o.strategy))
-	if o.strategy != "" && o.strategy != "auto" && o.strategy != "local" && o.strategy != "deep" {
-		return fail(fmt.Errorf("--strategy must be auto, local or deep"))
+	switch o.strategy {
+	case "", "auto", "local", "local_fast", "deep":
+	default:
+		return fail(fmt.Errorf("--strategy must be auto, local, local_fast or deep"))
 	}
 	o.mode = strings.TrimSuffix(strings.TrimSpace(o.mode), ".md")
 	if o.mode == "" {
@@ -142,17 +145,10 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 			"cases": len(cases), "invalid_candidates": mutants, "dataset_sha256": datasetSHA,
 			"annotation_status": AnnotationStatus, "network_requests": 0, "semantic_quality": "not_evaluated"}
 		if o.output != "" {
-			file, err := createOutput(o.output)
-			if err != nil {
+			if _, err := writeNewJSONLOutput(o.output, func(w io.Writer) (Record, error) {
+				return summary, writeRecord(w, summary)
+			}); err != nil {
 				return fail(err)
-			}
-			writeErr := writeRecord(file, summary)
-			closeErr := file.Close()
-			if writeErr != nil {
-				return fail(writeErr)
-			}
-			if closeErr != nil {
-				return fail(closeErr)
 			}
 		}
 		if err := writeRecord(stdout, summary); err != nil {
@@ -197,17 +193,11 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 	}
-	file, err := createOutput(o.output)
+	summary, err := writeNewJSONLOutput(o.output, func(w io.Writer) (Record, error) {
+		return runLive(o, selected, datasetSHA, w)
+	})
 	if err != nil {
 		return fail(err)
-	}
-	summary, runErr := runLive(o, selected, datasetSHA, file)
-	closeErr := file.Close()
-	if runErr != nil {
-		return fail(runErr)
-	}
-	if closeErr != nil {
-		return fail(closeErr)
 	}
 	if err := writeRecord(stdout, summary); err != nil {
 		return fail(err)
@@ -244,6 +234,26 @@ func reportCLI(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stdout, "Wrote", *output)
 	return 0
+}
+
+// writeNewJSONLOutput creates a fresh output file via O_EXCL and removes any
+// partial file if writing or closing fails so retries are not blocked.
+func writeNewJSONLOutput(path string, fn func(io.Writer) (Record, error)) (Record, error) {
+	file, err := createOutput(path)
+	if err != nil {
+		return nil, err
+	}
+	summary, runErr := fn(file)
+	closeErr := file.Close()
+	if runErr != nil {
+		_ = os.Remove(path)
+		return nil, runErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(path)
+		return nil, closeErr
+	}
+	return summary, nil
 }
 
 func validateEndpoint(endpoint string) (string, error) {

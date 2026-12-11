@@ -512,3 +512,131 @@ func TestLiveCompileRecognizesLocalFastAndNotRunReceipts(t *testing.T) {
 		t.Fatalf("unexpected deep not_run validation record: %+v", deepVal)
 	}
 }
+
+func TestRunnerAcceptsLocalFastStrategy(t *testing.T) {
+	var seenStrategies []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := readRunnerRequest(t, r)
+		switch r.URL.Path {
+		case "/api/compile":
+			seenStrategies = append(seenStrategies, textValue(body["strategy"]))
+			writeRecord(w, Record{
+				"compiled":   "compact output",
+				"strategy":   "local_fast",
+				"stats":      runnerStats(),
+				"validation": Record{"status": "passed", "method": "local_fast", "policy_version": ComparePolicy, "issues": []any{}},
+			})
+		case "/api/validate":
+			writeRecord(w, runnerReceipt("passed"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	// Offline and validate modes must still reject --strategy local_fast with 0 requests.
+	for _, badArgs := range [][]string{
+		{"--strategy", "local_fast"},
+		{"--live", "validate", "--endpoint", server.URL, "--profile", "p", "--max-requests", "1", "--strategy", "local_fast", "--output", filepath.Join(t.TempDir(), "val.jsonl")},
+	} {
+		if code, _, _ := invokeRunner(t, badArgs...); code != 1 {
+			t.Fatalf("expected exit 1 for %v, got %d", badArgs, code)
+		}
+	}
+	if len(seenStrategies) != 0 {
+		t.Fatalf("rejected --strategy local_fast made requests: %v", seenStrategies)
+	}
+
+	compilePath := filepath.Join(t.TempDir(), "compile-local-fast.jsonl")
+	code, _, stderr := invokeRunner(t, append(liveArgs(server.URL, "compile", compilePath, 1), "--strategy", "local_fast")...)
+	if code != 0 || stderr != "" {
+		t.Fatalf("live compile --strategy local_fast failed: code=%d stderr=%s", code, stderr)
+	}
+	records := readRunnerRecords(t, compilePath)
+	if records[0]["strategy_requested"] != "local_fast" || records[1]["compile_strategy"] != "local_fast" {
+		t.Fatalf("unexpected local_fast compile records: manifest=%+v obs=%+v", records[0], records[1])
+	}
+	val := object(records[1]["validation"])
+	if val["receipt_check"] != "recognized_local_fast_receipt" {
+		t.Fatalf("unexpected local_fast receipt_check: %+v", val)
+	}
+
+	pipePath := filepath.Join(t.TempDir(), "pipeline-local-fast.jsonl")
+	code, _, stderr = invokeRunner(t, append(liveArgs(server.URL, "pipeline", pipePath, 2), "--strategy", " LOCAL_FAST ")...)
+	if code != 0 || stderr != "" {
+		t.Fatalf("live pipeline --strategy LOCAL_FAST failed: code=%d stderr=%s", code, stderr)
+	}
+	if len(seenStrategies) != 2 || seenStrategies[0] != "local_fast" || seenStrategies[1] != "local_fast" {
+		t.Fatalf("unexpected forwarded strategies: %v", seenStrategies)
+	}
+}
+
+func TestWriteNewJSONLOutputCleansUpPartialFileOnError(t *testing.T) {
+	t.Run("run_error_removes_partial_file_and_allows_retry", func(t *testing.T) {
+		outPath := filepath.Join(t.TempDir(), "retry.jsonl")
+		_, err := writeNewJSONLOutput(outPath, func(w io.Writer) (Record, error) {
+			if err := writeRecord(w, Record{"partial": true}); err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("simulated write failure")
+		})
+		if err == nil || !strings.Contains(err.Error(), "simulated write failure") {
+			t.Fatalf("expected simulated write failure, got %v", err)
+		}
+		if _, statErr := os.Stat(outPath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected partial file %s to be removed, stat err=%v", outPath, statErr)
+		}
+
+		// Retrying with the same path must succeed instead of failing O_EXCL.
+		code, _, stderr := invokeRunner(t, "--output", outPath)
+		if code != 0 || stderr != "" {
+			t.Fatalf("retry after cleanup failed: code=%d stderr=%s", code, stderr)
+		}
+	})
+
+	t.Run("close_error_removes_partial_file_and_allows_retry", func(t *testing.T) {
+		outPath := filepath.Join(t.TempDir(), "close-err.jsonl")
+		_, err := writeNewJSONLOutput(outPath, func(w io.Writer) (Record, error) {
+			if err := writeRecord(w, Record{"partial": true}); err != nil {
+				return nil, err
+			}
+			// Closing prematurely causes the outer file.Close() to fail.
+			if closer, ok := w.(io.Closer); ok {
+				_ = closer.Close()
+			}
+			return Record{"ok": true}, nil
+		})
+		if err == nil {
+			t.Fatal("expected close error, got nil")
+		}
+		if _, statErr := os.Stat(outPath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected partial file %s to be removed on close error, stat err=%v", outPath, statErr)
+		}
+
+		summary, retryErr := writeNewJSONLOutput(outPath, func(w io.Writer) (Record, error) {
+			rec := Record{"retried": true}
+			return rec, writeRecord(w, rec)
+		})
+		if retryErr != nil || summary["retried"] != true {
+			t.Fatalf("retry after close error failed: summary=%v err=%v", summary, retryErr)
+		}
+	})
+
+	t.Run("existing_file_is_preserved_on_create_error", func(t *testing.T) {
+		outPath := filepath.Join(t.TempDir(), "existing.jsonl")
+		if err := os.WriteFile(outPath, []byte("keep-me"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := writeNewJSONLOutput(outPath, func(io.Writer) (Record, error) {
+			t.Fatal("callback must not run when file already exists")
+			return nil, nil
+		})
+		if !os.IsExist(err) {
+			t.Fatalf("expected os.IsExist error, got %v", err)
+		}
+		raw, readErr := os.ReadFile(outPath)
+		if readErr != nil || string(raw) != "keep-me" {
+			t.Fatalf("existing file altered: data=%q err=%v", string(raw), readErr)
+		}
+	})
+}

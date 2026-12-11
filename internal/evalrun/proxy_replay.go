@@ -250,17 +250,10 @@ func proxyReplayCLI(args []string, stdout, stderr io.Writer) int {
 			"semantic_accuracy": "not_evaluated",
 		}
 		if o.output != "" {
-			f, err := createOutput(o.output)
-			if err != nil {
+			if _, err := writeNewJSONLOutput(o.output, func(w io.Writer) (Record, error) {
+				return summary, writeRecord(w, summary)
+			}); err != nil {
 				return fail(err)
-			}
-			wErr := writeRecord(f, summary)
-			cErr := f.Close()
-			if wErr != nil {
-				return fail(wErr)
-			}
-			if cErr != nil {
-				return fail(cErr)
 			}
 		}
 		if err := writeRecord(stdout, summary); err != nil {
@@ -301,17 +294,11 @@ func proxyReplayCLI(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	file, err := createOutput(o.output)
+	summary, err := writeNewJSONLOutput(o.output, func(w io.Writer) (Record, error) {
+		return runLiveProxyReplay(o, selected, datasetSHA, w)
+	})
 	if err != nil {
 		return fail(err)
-	}
-	summary, runErr := runLiveProxyReplay(o, selected, datasetSHA, file)
-	closeErr := file.Close()
-	if runErr != nil {
-		return fail(runErr)
-	}
-	if closeErr != nil {
-		return fail(closeErr)
 	}
 	if err := writeRecord(stdout, summary); err != nil {
 		return fail(err)

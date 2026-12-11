@@ -6,14 +6,63 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
+
+var babelReleaseBin string
+
+func TestMain(m *testing.M) {
+	tmpDir, err := os.MkdirTemp("", "babel-release-bin-*")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "create temp dir:", err)
+		os.Exit(1)
+	}
+	binName := "babel-release"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	babelReleaseBin = filepath.Join(tmpDir, binName)
+	buildCmd := exec.Command("go", "build", "-o", babelReleaseBin, ".")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "build babel-release failed: %v\n%s\n", err, out)
+		_ = os.RemoveAll(tmpDir)
+		os.Exit(1)
+	}
+	code := m.Run()
+	_ = os.RemoveAll(tmpDir)
+	os.Exit(code)
+}
+
+func runBabelReleaseCLI(t *testing.T, dir string, args ...string) (int, string, string) {
+	t.Helper()
+	cmd := exec.Command(babelReleaseBin, args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err == nil {
+		return 0, stdout.String(), stderr.String()
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode(), stdout.String(), stderr.String()
+	}
+	t.Fatalf("exec babel-release %v failed: %v", args, err)
+	return -1, "", ""
+}
 
 func TestPackagesContainOnlyDistributionFiles(t *testing.T) {
 	dir := t.TempDir()
@@ -200,5 +249,168 @@ func TestSelectTargetsAndMacOSBundleMetadata(t *testing.T) {
 			t.Fatalf("v1.0.0 Info.plist missing %q:\n%s", want, plistV1)
 		}
 	}
+}
+
+func TestBuildReleaseWithOptionsValidationErrors(t *testing.T) {
+	dir := t.TempDir()
+	old, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(old) })
+
+	sha := strings.Repeat("a", 40)
+	if err := buildReleaseWithOptions(releaseOptions{commit: sha, out: filepath.Join(dir, "dist")}); err == nil || !strings.Contains(err.Error(), "VERSION") {
+		t.Fatalf("expected missing VERSION error, got %v", err)
+	}
+
+	if err := buildReleaseWithOptions(releaseOptions{
+		version:     "v1.0.0",
+		commit:      sha,
+		out:         filepath.Join(dir, "dist"),
+		targetsSpec: "plan9",
+	}); err == nil || !strings.Contains(err.Error(), "unknown target selector") {
+		t.Fatalf("expected unknown target selector error, got %v", err)
+	}
+
+	if err := buildReleaseWithOptions(releaseOptions{
+		version:     "v1.0.0",
+		commit:      sha,
+		out:         filepath.Join(dir, "dist"),
+		targetsSpec: "linux",
+	}); err == nil || !strings.Contains(err.Error(), "missing release input") {
+		t.Fatalf("expected missing release input error, got %v", err)
+	}
+
+	// Create minimal required files, verify buildDMG additionally checks babel.icns,
+	// and verify non-empty output dir is rejected.
+	for _, rel := range []string{"go.mod", "LICENSE", "docs/THIRD_PARTY_NOTICES.md", "babel-go/main.go"} {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("stub"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		if err := buildReleaseWithOptions(releaseOptions{
+			version:     "v1.0.0",
+			commit:      sha,
+			out:         filepath.Join(dir, "dist"),
+			targetsSpec: "macos",
+			buildDMG:    true,
+		}); err == nil || !strings.Contains(err.Error(), "babel.icns") {
+			t.Fatalf("expected missing babel.icns error when -dmg set, got %v", err)
+		}
+	} else {
+		if err := buildReleaseWithOptions(releaseOptions{
+			version:     "v1.0.0",
+			commit:      sha,
+			out:         filepath.Join(dir, "dist"),
+			targetsSpec: "macos",
+			macosSignID: "6wyndoIin",
+		}); err == nil || !strings.Contains(err.Error(), "requires running on macOS") {
+			t.Fatalf("expected non-darwin signing error, got %v", err)
+		}
+	}
+
+	nonEmptyOut := filepath.Join(dir, "nonempty")
+	if err := os.MkdirAll(nonEmptyOut, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nonEmptyOut, "existing"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := buildReleaseWithOptions(releaseOptions{
+		version:     "v1.0.0",
+		commit:      sha,
+		out:         nonEmptyOut,
+		targetsSpec: "linux",
+	}); err == nil || !strings.Contains(err.Error(), "output directory must be empty") {
+		t.Fatalf("expected non-empty output error, got %v", err)
+	}
+}
+
+func TestBabelReleaseCLIDispatchAndSyncManifests(t *testing.T) {
+	t.Run("help_and_flag_errors", func(t *testing.T) {
+		code, _, stderr := runBabelReleaseCLI(t, "", "-h")
+		if code != 0 || !strings.Contains(stderr, "-sync-manifests-from") {
+			t.Fatalf("expected help exit 0 with flags on stderr, got code=%d stderr=%q", code, stderr)
+		}
+
+		code, _, _ = runBabelReleaseCLI(t, "", "-unknown-flag")
+		if code != 2 {
+			t.Fatalf("expected exit 2 for unknown flag, got %d", code)
+		}
+
+		code, _, stderr = runBabelReleaseCLI(t, "", "extra-positional")
+		if code != 1 || !strings.Contains(stderr, "unexpected positional arguments") {
+			t.Fatalf("expected positional arg rejection, got code=%d stderr=%q", code, stderr)
+		}
+
+		code, _, stderr = runBabelReleaseCLI(t, t.TempDir(), "-version", "bad", "-commit", strings.Repeat("a", 40))
+		if code != 1 || !strings.Contains(stderr, "release:") {
+			t.Fatalf("expected release error prefix, got code=%d stderr=%q", code, stderr)
+		}
+	})
+
+	t.Run("sync_manifests_cli", func(t *testing.T) {
+		workDir := t.TempDir()
+		sumsPath := filepath.Join(workDir, "SHA256SUMS")
+		sumsText := strings.Join([]string{
+			strings.Repeat("1", 64) + "  babel_v1.2.3_linux_amd64.tar.gz",
+			strings.Repeat("2", 64) + "  babel_v1.2.3_linux_arm64.tar.gz",
+			strings.Repeat("3", 64) + "  babel_v1.2.3_macos_amd64.tar.gz",
+			strings.Repeat("4", 64) + "  babel_v1.2.3_macos_arm64.tar.gz",
+			strings.Repeat("5", 64) + "  babel_v1.2.3_windows_amd64.zip",
+			strings.Repeat("6", 64) + "  babel_v1.2.3_windows_arm64.zip",
+		}, "\n") + "\n"
+		if err := os.WriteFile(sumsPath, []byte(sumsText), 0644); err != nil {
+			t.Fatal(err)
+		}
+		outDir := filepath.Join(workDir, "manifests")
+		code, _, stderr := runBabelReleaseCLI(t, workDir,
+			"-sync-manifests-from", sumsPath,
+			"-manifests-version", "v1.2.3",
+			"-manifests-dir", outDir,
+		)
+		if code != 0 || stderr != "" {
+			t.Fatalf("sync manifests CLI failed: code=%d stderr=%q", code, stderr)
+		}
+		rbRaw, err := os.ReadFile(filepath.Join(outDir, "babel-compiler.rb"))
+		if err != nil || !strings.Contains(string(rbRaw), `version "1.2.3"`) {
+			t.Fatalf("unexpected synced Homebrew formula: err=%v body=%s", err, rbRaw)
+		}
+		scoopRaw, err := os.ReadFile(filepath.Join(outDir, "babel-compiler.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc scoopManifestDoc
+		if err := json.Unmarshal(scoopRaw, &doc); err != nil || doc.Version != "1.2.3" {
+			t.Fatalf("unexpected synced Scoop manifest: err=%v doc=%+v", err, doc)
+		}
+
+		// Omitting -manifests-version falls back to -version or VERSION file in cwd.
+		if err := os.WriteFile(filepath.Join(workDir, "VERSION"), []byte("v1.2.3\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		outFallback := filepath.Join(workDir, "manifests-version-file")
+		code, _, stderr = runBabelReleaseCLI(t, workDir,
+			"-sync-manifests-from", sumsPath,
+			"-manifests-dir", outFallback,
+		)
+		if code != 0 || stderr != "" {
+			t.Fatalf("sync manifests fallback to VERSION failed: code=%d stderr=%q", code, stderr)
+		}
+
+		code, _, stderr = runBabelReleaseCLI(t, workDir, "-sync-manifests-from", filepath.Join(workDir, "missing"))
+		if code != 1 || !strings.Contains(stderr, "sync manifests:") {
+			t.Fatalf("expected sync manifests error, got code=%d stderr=%q", code, stderr)
+		}
+	})
 }
 

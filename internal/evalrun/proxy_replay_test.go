@@ -3,6 +3,7 @@ package evalrun
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestProxyReplayOfflineAndSchemaValidation(t *testing.T) {
@@ -582,5 +584,73 @@ func TestProxyReplayGeminiResponsesAndDistillModes(t *testing.T) {
 	rh2, _, rok2 := computeProtectedPrefixHash("responses", respCached2)
 	if !rok1 || !rok2 || rh1 == rh2 {
 		t.Fatalf("expected Responses prompt_cache_key prefix hash to detect instructions mutation: ok=(%v,%v) h=(%s,%s)", rok1, rok2, rh1, rh2)
+	}
+}
+
+type failingProxyWriter struct {
+	inner     io.Writer
+	failAfter int
+	writes    int
+}
+
+func (f *failingProxyWriter) Write(p []byte) (int, error) {
+	f.writes++
+	if f.writes > f.failAfter {
+		return 0, fmt.Errorf("simulated disk full")
+	}
+	return f.inner.Write(p)
+}
+
+func TestProxyReplayOutputCleanupAndRetry(t *testing.T) {
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Babel-Status", "passthrough")
+		_, _ = w.Write([]byte(`{"id":"ok","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+	}))
+	defer proxySrv.Close()
+
+	sessions, sha, err := LoadProxySessions("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected := sessions[:1]
+	opts := proxyReplayOptions{
+		live:        true,
+		endpoint:    proxySrv.URL,
+		upstream:    "http://127.0.0.1:1",
+		maxRequests: 1,
+		timeout:     5 * time.Second,
+	}
+
+	outPath := filepath.Join(t.TempDir(), "proxy-retry.jsonl")
+	_, writeErr := writeNewJSONLOutput(outPath, func(w io.Writer) (Record, error) {
+		// Allow manifest write, fail on first observation write so a partial file exists.
+		return runLiveProxyReplay(opts, selected, sha, &failingProxyWriter{inner: w, failAfter: 1})
+	})
+	if writeErr == nil || !strings.Contains(writeErr.Error(), "simulated disk full") {
+		t.Fatalf("expected simulated disk full error, got %v", writeErr)
+	}
+	if _, statErr := os.Stat(outPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected truncated proxy replay file %s to be removed, stat err=%v", outPath, statErr)
+	}
+
+	// Retry via RunCLI on the exact same output path must succeed cleanly.
+	var stdout, stderr bytes.Buffer
+	code := RunCLI([]string{
+		"proxy-replay", "--live", "--upstream", "http://127.0.0.1:1",
+		"--endpoint", proxySrv.URL,
+		"--session-id", textValue(selected[0]["id"]),
+		"--max-requests", "1",
+		"--output", outPath,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("retry proxy-replay exited %d: stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+	if _, statErr := os.Stat(outPath); statErr != nil {
+		t.Fatalf("expected retried output file to exist: %v", statErr)
 	}
 }
