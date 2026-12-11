@@ -65,8 +65,10 @@ type AuditHistoryEntry struct {
 	Original                    string   `json:"original"`
 	Compiled                    string   `json:"compiled"`
 
-	origHash string
-	compHash string
+	origHash           string
+	compHash           string
+	preSanitizedBody   bool
+	preSanitizedReason bool
 }
 
 type auditBlobRef struct {
@@ -117,13 +119,18 @@ type persistedAuditHistoryFile struct {
 }
 
 type auditHistoryManager struct {
-	mu           sync.RWMutex
-	entries      []AuditHistoryEntry
-	blobs        map[string]*auditBlobRef
-	uniqueBytes  int64
-	evictedTotal int64
-	dirty        bool
-	dirtySeq     uint64
+	mu              sync.RWMutex
+	entries         []AuditHistoryEntry // oldest at head .. newest at len-1
+	head            int
+	firstNonEvicted int
+	idIndex         map[string]int
+	blobs           map[string]*auditBlobRef
+	uniqueBytes     int64
+	evictedTotal    int64
+	minUnixTS       int64
+	outOfOrderTS    bool
+	dirty           bool
+	dirtySeq        uint64
 }
 
 func (m *auditHistoryManager) markDirtyLocked() {
@@ -137,7 +144,8 @@ var (
 	auditHistoryRetentionDays = clampInt(envPositiveInt("BABEL_AUDIT_HISTORY_RETENTION_DAYS", defaultAuditHistoryRetentionDays), minAuditHistoryRetentionDays, maxAuditHistoryRetentionDaysCap)
 
 	auditHistory = &auditHistoryManager{
-		blobs: make(map[string]*auditBlobRef),
+		idIndex: make(map[string]int),
+		blobs:   make(map[string]*auditBlobRef),
 	}
 	auditHistorySeq            atomic.Uint64
 	auditHistoryPersistEnabled atomic.Bool
@@ -162,7 +170,7 @@ func parseRatioTokenPair(ratio string) (origTok, compTok int) {
 // sanitizeAuditText unconditionally redacts secrets/URL credentials before storing
 // or persisting audit entries so sensitive tokens never touch disk regardless of UI toggles.
 func sanitizeAuditText(raw string) (string, bool) {
-	cleaned := redactSecrets(redactURLQuerySecret(raw))
+	cleaned := redactSecrets(redactURLQuerySecretFast(raw))
 	redacted := cleaned != raw
 	return truncateProxyLogText(cleaned, maxProxyLogTextBytes), redacted
 }
@@ -181,16 +189,59 @@ func auditHistoryFilePath() string {
 
 func (m *auditHistoryManager) resetLocked() {
 	m.entries = nil
+	m.head = 0
+	m.firstNonEvicted = 0
+	m.idIndex = make(map[string]int)
 	m.blobs = make(map[string]*auditBlobRef)
 	m.uniqueBytes = 0
 	m.evictedTotal = 0
+	m.minUnixTS = 0
+	m.outOfOrderTS = false
 }
 
-func (m *auditHistoryManager) internBlobLocked(s string) (string, string) {
+func (m *auditHistoryManager) activeCountLocked() int {
+	if m.head >= len(m.entries) {
+		return 0
+	}
+	return len(m.entries) - m.head
+}
+
+func (m *auditHistoryManager) compactLocked() {
+	if m.head <= 0 {
+		return
+	}
+	if m.head >= len(m.entries) {
+		m.entries = nil
+		m.head = 0
+		m.firstNonEvicted = 0
+		m.idIndex = make(map[string]int)
+		return
+	}
+	active := len(m.entries) - m.head
+	copy(m.entries[:active], m.entries[m.head:])
+	for i := active; i < len(m.entries); i++ {
+		m.entries[i] = AuditHistoryEntry{}
+	}
+	m.entries = m.entries[:active]
+	m.firstNonEvicted -= m.head
+	if m.firstNonEvicted < 0 {
+		m.firstNonEvicted = 0
+	}
+	m.head = 0
+	m.idIndex = make(map[string]int, active)
+	for i := 0; i < active; i++ {
+		m.idIndex[m.entries[i].ID] = i
+	}
+}
+
+func (m *auditHistoryManager) internBlobWithHashLocked(s, preHash string) (string, string) {
 	if s == "" {
 		return "", ""
 	}
-	hash := sha256Hex(s)
+	hash := preHash
+	if hash == "" {
+		hash = sha256Hex(s)
+	}
 	if ref, ok := m.blobs[hash]; ok && ref.text == s {
 		ref.refs++
 		return ref.text, hash
@@ -202,6 +253,10 @@ func (m *auditHistoryManager) internBlobLocked(s string) (string, string) {
 	m.blobs[hash] = &auditBlobRef{text: s, refs: 1}
 	m.uniqueBytes += int64(len(s))
 	return s, hash
+}
+
+func (m *auditHistoryManager) internBlobLocked(s string) (string, string) {
+	return m.internBlobWithHashLocked(s, "")
 }
 
 func (m *auditHistoryManager) releaseBlobLocked(hash string) {
@@ -271,6 +326,31 @@ func (m *auditHistoryManager) evictEntryBodyLocked(entry *AuditHistoryEntry) {
 	m.evictedTotal++
 }
 
+func (m *auditHistoryManager) needsPruneLocked(now time.Time) bool {
+	if m.head >= len(m.entries) {
+		return m.head > 0
+	}
+	maxEntries := auditHistoryMaxEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultAuditHistoryMaxEntries
+	}
+	if len(m.entries)-m.head > maxEntries {
+		return true
+	}
+	if limit := auditHistoryMaxBytes; limit > 0 && m.uniqueBytes > limit {
+		return true
+	}
+	retentionDays := auditHistoryRetentionDays
+	if retentionDays <= 0 {
+		retentionDays = defaultAuditHistoryRetentionDays
+	}
+	cutoffUnix := now.Add(-time.Duration(retentionDays) * 24 * time.Hour).Unix()
+	if m.minUnixTS > 0 && m.minUnixTS < cutoffUnix {
+		return true
+	}
+	return false
+}
+
 func (m *auditHistoryManager) pruneAndBoundLocked(now time.Time) {
 	retentionDays := auditHistoryRetentionDays
 	if retentionDays <= 0 {
@@ -278,40 +358,112 @@ func (m *auditHistoryManager) pruneAndBoundLocked(now time.Time) {
 	}
 	cutoffUnix := now.Add(-time.Duration(retentionDays) * 24 * time.Hour).Unix()
 
-	kept := m.entries[:0]
-	for i := range m.entries {
-		if m.entries[i].UnixTS > 0 && m.entries[i].UnixTS < cutoffUnix {
-			m.releaseEntryBlobsLocked(m.entries[i])
+	if m.minUnixTS > 0 && m.minUnixTS < cutoffUnix {
+		for m.head < len(m.entries) && m.entries[m.head].UnixTS > 0 && m.entries[m.head].UnixTS < cutoffUnix {
+			oldest := m.entries[m.head]
+			m.releaseEntryBlobsLocked(oldest)
+			delete(m.idIndex, oldest.ID)
+			m.entries[m.head] = AuditHistoryEntry{}
+			m.head++
 			m.markDirtyLocked()
-			continue
 		}
-		kept = append(kept, m.entries[i])
+		if m.head >= len(m.entries) {
+			m.minUnixTS = 0
+			m.outOfOrderTS = false
+		} else if !m.outOfOrderTS {
+			m.minUnixTS = m.entries[m.head].UnixTS
+		} else {
+			kept := m.entries[:0]
+			m.minUnixTS = 0
+			m.outOfOrderTS = false
+			var prevTS int64
+			for i := m.head; i < len(m.entries); i++ {
+				e := m.entries[i]
+				if e.UnixTS > 0 && e.UnixTS < cutoffUnix {
+					m.releaseEntryBlobsLocked(e)
+					delete(m.idIndex, e.ID)
+					m.markDirtyLocked()
+					continue
+				}
+				if e.UnixTS == 0 {
+					m.outOfOrderTS = true
+				} else {
+					if m.minUnixTS == 0 || e.UnixTS < m.minUnixTS {
+						m.minUnixTS = e.UnixTS
+					}
+					if prevTS > 0 && e.UnixTS < prevTS {
+						m.outOfOrderTS = true
+					}
+					prevTS = e.UnixTS
+				}
+				kept = append(kept, e)
+			}
+			for i := len(kept); i < len(m.entries); i++ {
+				m.entries[i] = AuditHistoryEntry{}
+			}
+			m.entries = kept
+			m.head = 0
+			m.firstNonEvicted = 0
+			m.idIndex = make(map[string]int, len(kept))
+			for i := range kept {
+				m.idIndex[kept[i].ID] = i
+			}
+		}
 	}
-	m.entries = kept
 
 	maxEntries := auditHistoryMaxEntries
 	if maxEntries <= 0 {
 		maxEntries = defaultAuditHistoryMaxEntries
 	}
-	for len(m.entries) > maxEntries {
-		oldest := m.entries[len(m.entries)-1]
+	for len(m.entries)-m.head > maxEntries {
+		oldest := m.entries[m.head]
 		m.releaseEntryBlobsLocked(oldest)
-		m.entries = m.entries[:len(m.entries)-1]
+		delete(m.idIndex, oldest.ID)
+		m.entries[m.head] = AuditHistoryEntry{}
+		m.head++
 		m.markDirtyLocked()
+		if m.head < len(m.entries) && !m.outOfOrderTS && m.entries[m.head].UnixTS > 0 {
+			m.minUnixTS = m.entries[m.head].UnixTS
+		}
+	}
+	if m.head >= len(m.entries) {
+		m.entries = nil
+		m.head = 0
+		m.firstNonEvicted = 0
+		m.minUnixTS = 0
+		m.outOfOrderTS = false
+		if len(m.idIndex) > 0 {
+			m.idIndex = make(map[string]int)
+		}
+		return
+	}
+	if m.head >= 1024 && m.head*2 >= len(m.entries) {
+		m.compactLocked()
+	}
+	if m.firstNonEvicted < m.head {
+		m.firstNonEvicted = m.head
 	}
 
 	limit := auditHistoryMaxBytes
 	if limit <= 0 || m.uniqueBytes <= limit {
 		return
 	}
-	for i := len(m.entries) - 1; i >= 1 && m.uniqueBytes > limit; i-- {
+	for m.firstNonEvicted < len(m.entries)-1 {
+		cur := &m.entries[m.firstNonEvicted]
+		if cur.BodyEvicted || (len(cur.Original) <= auditHistoryEvictedPreviewBytes && len(cur.Compiled) <= auditHistoryEvictedPreviewBytes) {
+			m.firstNonEvicted++
+			continue
+		}
+		break
+	}
+	for i := m.firstNonEvicted; i < len(m.entries)-1 && m.uniqueBytes > limit; i++ {
 		if m.entries[i].BodyEvicted || !m.hasExclusiveLargeBodyLocked(m.entries[i]) {
 			continue
 		}
 		m.evictEntryBodyLocked(&m.entries[i])
 		m.markDirtyLocked()
 	}
-	for i := len(m.entries) - 1; i >= 1 && m.uniqueBytes > limit; i-- {
+	for i := m.firstNonEvicted; i < len(m.entries)-1 && m.uniqueBytes > limit; i++ {
 		if m.entries[i].BodyEvicted {
 			continue
 		}
@@ -337,19 +489,16 @@ func (m *auditHistoryManager) insertLocked(entry AuditHistoryEntry, now time.Tim
 		entry.Timestamp = now.Format("2006-01-02 15:04:05")
 	}
 
-	var redRole, redOrig, redComp, redReason bool
-	entry.Role, redRole = sanitizeAuditText(entry.Role)
-	entry.Role = truncateProxyLogText(entry.Role, maxProxyLogRoleBytes)
-	entry.Original, redOrig = sanitizeAuditText(entry.Original)
-	if entry.Compiled == entry.Original {
-		entry.Compiled = entry.Original
-	} else {
-		entry.Compiled, redComp = sanitizeAuditText(entry.Compiled)
+	preSanitizedBody := entry.preSanitizedBody
+	preSanitizedReason := entry.preSanitizedReason
+	if !preSanitizedBody || !preSanitizedReason {
+		sanitizeAuditHistoryEntry(&entry, preSanitizedBody, preSanitizedReason)
 	}
-	entry.Reason, redReason = sanitizeAuditText(entry.Reason)
-	if redRole || redOrig || redComp || redReason {
-		entry.Redacted = true
-	}
+	entry.preSanitizedBody = false
+	entry.preSanitizedReason = false
+
+	preOrigHash := entry.origHash
+	preCompHash := entry.compHash
 	if entry.OriginalChars == 0 && entry.Original != "" {
 		entry.OriginalChars = utf8.RuneCountInString(entry.Original)
 	}
@@ -357,7 +506,7 @@ func (m *auditHistoryManager) insertLocked(entry AuditHistoryEntry, now time.Tim
 		entry.CompiledChars = utf8.RuneCountInString(entry.Compiled)
 	}
 
-	entry.Original, entry.origHash = m.internBlobLocked(entry.Original)
+	entry.Original, entry.origHash = m.internBlobWithHashLocked(entry.Original, preOrigHash)
 	if entry.Compiled == entry.Original {
 		entry.Compiled = entry.Original
 		entry.compHash = ""
@@ -368,29 +517,84 @@ func (m *auditHistoryManager) insertLocked(entry AuditHistoryEntry, now time.Tim
 			}
 		}
 	} else {
-		entry.Compiled, entry.compHash = m.internBlobLocked(entry.Compiled)
+		entry.Compiled, entry.compHash = m.internBlobWithHashLocked(entry.Compiled, preCompHash)
 	}
 
-	// Deduplicate by ID when updating/re-inserting.
-	for i := range m.entries {
-		if m.entries[i].ID == entry.ID {
-			m.releaseEntryBlobsLocked(m.entries[i])
-			m.entries[i] = entry
-			m.markDirtyLocked()
-			m.pruneAndBoundLocked(now)
-			return
+	// Deduplicate by ID in O(1) when updating/re-inserting.
+	if oldIdx, exists := m.idIndex[entry.ID]; exists && oldIdx >= m.head && oldIdx < len(m.entries) {
+		m.releaseEntryBlobsLocked(m.entries[oldIdx])
+		m.entries[oldIdx] = entry
+		if oldIdx < m.firstNonEvicted {
+			m.firstNonEvicted = oldIdx
+		}
+		if entry.UnixTS > 0 && (m.minUnixTS == 0 || entry.UnixTS < m.minUnixTS) {
+			m.minUnixTS = entry.UnixTS
+		}
+		if oldIdx > m.head && m.entries[oldIdx-1].UnixTS > 0 && entry.UnixTS < m.entries[oldIdx-1].UnixTS {
+			m.outOfOrderTS = true
+		}
+		if oldIdx+1 < len(m.entries) && m.entries[oldIdx+1].UnixTS > 0 && entry.UnixTS > m.entries[oldIdx+1].UnixTS {
+			m.outOfOrderTS = true
+		}
+		m.markDirtyLocked()
+		m.pruneAndBoundLocked(now)
+		return
+	}
+
+	if m.activeCountLocked() > 0 {
+		if prevTS := m.entries[len(m.entries)-1].UnixTS; prevTS > 0 && entry.UnixTS < prevTS {
+			m.outOfOrderTS = true
 		}
 	}
-
-	m.entries = append(m.entries, AuditHistoryEntry{})
-	copy(m.entries[1:], m.entries[:len(m.entries)-1])
-	m.entries[0] = entry
+	if entry.UnixTS > 0 && (m.minUnixTS == 0 || entry.UnixTS < m.minUnixTS) {
+		m.minUnixTS = entry.UnixTS
+	}
+	idx := len(m.entries)
+	m.entries = append(m.entries, entry)
+	m.idIndex[entry.ID] = idx
 	m.markDirtyLocked()
 	m.pruneAndBoundLocked(now)
 }
 
-func recordProxyAuditHistory(entry ProxyLog) {
-	now := time.Now()
+func sanitizeAuditHistoryEntry(entry *AuditHistoryEntry, bodySanitized, reasonSanitized bool) {
+	if !reasonSanitized {
+		var redRole, redReason bool
+		entry.Role, redRole = sanitizeAuditText(entry.Role)
+		entry.Reason, redReason = sanitizeAuditText(entry.Reason)
+		if redRole || redReason {
+			entry.Redacted = true
+		}
+	}
+	entry.Role = truncateProxyLogText(entry.Role, maxProxyLogRoleBytes)
+	entry.Reason = truncateProxyLogText(entry.Reason, maxProxyLogTextBytes)
+
+	if !bodySanitized {
+		var redOrig, redComp bool
+		origRaw := entry.Original
+		entry.Original, redOrig = sanitizeAuditText(origRaw)
+		if entry.Compiled == origRaw {
+			entry.Compiled = entry.Original
+		} else {
+			entry.Compiled, redComp = sanitizeAuditText(entry.Compiled)
+		}
+		if redOrig || redComp {
+			entry.Redacted = true
+		}
+		entry.origHash = ""
+		entry.compHash = ""
+	} else {
+		entry.Original = truncateProxyLogText(entry.Original, maxProxyLogTextBytes)
+		if entry.Compiled == entry.Original {
+			entry.Compiled = entry.Original
+		} else {
+			entry.Compiled = truncateProxyLogText(entry.Compiled, maxProxyLogTextBytes)
+		}
+	}
+	entry.preSanitizedBody = true
+	entry.preSanitizedReason = true
+}
+
+func buildProxyAuditHistoryEntry(entry ProxyLog, now time.Time, bodySanitized, reasonSanitized bool) AuditHistoryEntry {
 	origTok, compTok := parseRatioTokenPair(entry.Ratio)
 	savedTok := 0
 	if origTok > compTok && (entry.Decision == "adopted" || entry.Decision == "local_fast" || entry.Decision == "dry_run_would_adopt") {
@@ -434,52 +638,85 @@ func recordProxyAuditHistory(entry ProxyLog) {
 		BodyEvicted:                 entry.BodyEvicted,
 		Original:                    entry.Original,
 		Compiled:                    entry.Compiled,
+		origHash:                    entry.origHash,
+		compHash:                    entry.compHash,
 	}
+	sanitizeAuditHistoryEntry(&hist, bodySanitized, reasonSanitized)
+	return hist
+}
+
+func recordProxyAuditHistory(entry ProxyLog) {
+	now := time.Now()
+	hist := buildProxyAuditHistoryEntry(entry, now, false, false)
 	auditHistory.mu.Lock()
 	auditHistory.insertLocked(hist, now)
 	auditHistory.mu.Unlock()
+}
+
+func recordPreparedProxyAuditHistory(hist AuditHistoryEntry, now time.Time) {
+	auditHistory.mu.Lock()
+	auditHistory.insertLocked(hist, now)
+	auditHistory.mu.Unlock()
+}
+
+func applyOutcomeToAuditHistoryEntryLocked(e *AuditHistoryEntry, decision, safeNote string, redNote bool, upstreamStatus int) {
+	if upstreamStatus > 0 {
+		e.UpstreamStatus = upstreamStatus
+		auditHistory.markDirtyLocked()
+	}
+	if decision != "" {
+		tmp := ProxyLog{
+			Decision: e.Decision,
+			Reason:   e.Reason,
+		}
+		applyOutcomeToProxyLog(&tmp, decision, safeNote, upstreamStatus)
+		if tmp.Decision != e.Decision || tmp.Reason != e.Reason {
+			e.Decision = tmp.Decision
+			e.Reason = tmp.Reason
+			if redNote {
+				e.Redacted = true
+			}
+			if decision == "upstream_error" || decision == "canceled" || decision == "budget_timeout" {
+				e.SavedTokens = 0
+			}
+			auditHistory.markDirtyLocked()
+		}
+	}
 }
 
 func updateProxyAuditHistoryOutcome(logIDs []string, decision, note string, upstreamStatus int) {
 	if len(logIDs) == 0 || (decision == "" && upstreamStatus <= 0) {
 		return
 	}
-	idSet := make(map[string]bool, len(logIDs))
-	for _, id := range logIDs {
-		idSet[id] = true
-	}
 	safeNote, redNote := sanitizeAuditText(note)
 
 	auditHistory.mu.Lock()
 	defer auditHistory.mu.Unlock()
-	for i := range auditHistory.entries {
-		e := &auditHistory.entries[i]
-		if !idSet[e.ID] {
+	if len(logIDs) == 1 {
+		if idx, ok := auditHistory.idIndex[logIDs[0]]; ok && idx >= auditHistory.head && idx < len(auditHistory.entries) {
+			applyOutcomeToAuditHistoryEntryLocked(&auditHistory.entries[idx], decision, safeNote, redNote, upstreamStatus)
+		}
+		return
+	}
+	seen := make(map[string]struct{}, len(logIDs))
+	for _, id := range logIDs {
+		if _, dup := seen[id]; dup {
 			continue
 		}
-		if upstreamStatus > 0 {
-			e.UpstreamStatus = upstreamStatus
-			auditHistory.markDirtyLocked()
-		}
-		if decision != "" {
-			tmp := ProxyLog{
-				Decision: e.Decision,
-				Reason:   e.Reason,
-			}
-			applyOutcomeToProxyLog(&tmp, decision, safeNote, upstreamStatus)
-			if tmp.Decision != e.Decision || tmp.Reason != e.Reason {
-				e.Decision = tmp.Decision
-				e.Reason = tmp.Reason
-				if redNote {
-					e.Redacted = true
-				}
-				if decision == "upstream_error" || decision == "canceled" || decision == "budget_timeout" {
-					e.SavedTokens = 0
-				}
-				auditHistory.markDirtyLocked()
-			}
+		seen[id] = struct{}{}
+		if idx, ok := auditHistory.idIndex[id]; ok && idx >= auditHistory.head && idx < len(auditHistory.entries) {
+			applyOutcomeToAuditHistoryEntryLocked(&auditHistory.entries[idx], decision, safeNote, redNote, upstreamStatus)
 		}
 	}
+}
+
+func applyUsageToAuditHistoryEntryLocked(e *AuditHistoryEntry, estOrigTotal int, usage proxyUpstreamUsage, usageTag string) {
+	e.RealPromptTokens = usage.PromptTokens
+	e.UpstreamCachedTokens = usage.CachedTokens
+	e.UpstreamCacheCreationTokens = usage.CacheCreationTokens
+	e.EstOrigTokens = estOrigTotal
+	e.RealBillingRatio = usageTag
+	auditHistory.markDirtyLocked()
 }
 
 func updateProxyAuditHistoryUsage(logIDs []string, estOrigTotal, estCompTotal int, usage proxyUpstreamUsage) {
@@ -490,23 +727,23 @@ func updateProxyAuditHistoryUsage(logIDs []string, estOrigTotal, estCompTotal in
 	if usage.CachedTokens > 0 {
 		usageTag += fmt.Sprintf(" (缓存命中 %d tok)", usage.CachedTokens)
 	}
-	idSet := make(map[string]bool, len(logIDs))
-	for _, id := range logIDs {
-		idSet[id] = true
-	}
 	auditHistory.mu.Lock()
 	defer auditHistory.mu.Unlock()
-	for i := range auditHistory.entries {
-		e := &auditHistory.entries[i]
-		if !idSet[e.ID] {
+	if len(logIDs) == 1 {
+		if idx, ok := auditHistory.idIndex[logIDs[0]]; ok && idx >= auditHistory.head && idx < len(auditHistory.entries) {
+			applyUsageToAuditHistoryEntryLocked(&auditHistory.entries[idx], estOrigTotal, usage, usageTag)
+		}
+		return
+	}
+	seen := make(map[string]struct{}, len(logIDs))
+	for _, id := range logIDs {
+		if _, dup := seen[id]; dup {
 			continue
 		}
-		e.RealPromptTokens = usage.PromptTokens
-		e.UpstreamCachedTokens = usage.CachedTokens
-		e.UpstreamCacheCreationTokens = usage.CacheCreationTokens
-		e.EstOrigTokens = estOrigTotal
-		e.RealBillingRatio = usageTag
-		auditHistory.markDirtyLocked()
+		seen[id] = struct{}{}
+		if idx, ok := auditHistory.idIndex[id]; ok && idx >= auditHistory.head && idx < len(auditHistory.entries) {
+			applyUsageToAuditHistoryEntryLocked(&auditHistory.entries[idx], estOrigTotal, usage, usageTag)
+		}
 	}
 }
 
@@ -591,7 +828,7 @@ func recordCompileAuditHistory(req CompileReq, res CompileResp, compileErr error
 	auditHistory.mu.Unlock()
 }
 
-func matchesAuditHistoryFilter(item AuditHistoryEntry, source, decision, protocol, rangeKey, queryLower string, nowUnix int64) bool {
+func matchesAuditHistoryFilter(item *AuditHistoryEntry, source, decision, protocol, rangeKey, queryLower string, nowUnix int64) bool {
 	if source != "" && source != "all" && item.Source != source {
 		return false
 	}
@@ -654,6 +891,7 @@ func matchesAuditHistoryFilter(item AuditHistoryEntry, source, decision, protoco
 		}
 	}
 	if queryLower != "" {
+		compDifferent := item.Compiled != item.Original
 		if !containsASCIIFold(item.Role, queryLower) &&
 			!containsASCIIFold(item.Decision, queryLower) &&
 			!containsASCIIFold(item.Reason, queryLower) &&
@@ -661,15 +899,16 @@ func matchesAuditHistoryFilter(item AuditHistoryEntry, source, decision, protoco
 			!containsASCIIFold(item.Strategy, queryLower) &&
 			!containsASCIIFold(item.Dialect, queryLower) &&
 			!containsASCIIFold(item.Original, queryLower) &&
-			!containsASCIIFold(item.Compiled, queryLower) {
-			if !strings.Contains(strings.ToLower(item.Role), queryLower) &&
-				!strings.Contains(strings.ToLower(item.Decision), queryLower) &&
-				!strings.Contains(strings.ToLower(item.Reason), queryLower) &&
-				!strings.Contains(strings.ToLower(item.Protocol), queryLower) &&
-				!strings.Contains(strings.ToLower(item.Strategy), queryLower) &&
-				!strings.Contains(strings.ToLower(item.Dialect), queryLower) &&
-				!strings.Contains(strings.ToLower(item.Original), queryLower) &&
-				!strings.Contains(strings.ToLower(item.Compiled), queryLower) {
+			!(compDifferent && containsASCIIFold(item.Compiled, queryLower)) {
+			if isASCII(queryLower) ||
+				(!strings.Contains(strings.ToLower(item.Role), queryLower) &&
+					!strings.Contains(strings.ToLower(item.Decision), queryLower) &&
+					!strings.Contains(strings.ToLower(item.Reason), queryLower) &&
+					!strings.Contains(strings.ToLower(item.Protocol), queryLower) &&
+					!strings.Contains(strings.ToLower(item.Strategy), queryLower) &&
+					!strings.Contains(strings.ToLower(item.Dialect), queryLower) &&
+					!strings.Contains(strings.ToLower(item.Original), queryLower) &&
+					!(compDifferent && strings.Contains(strings.ToLower(item.Compiled), queryLower))) {
 				return false
 			}
 		}
@@ -695,14 +934,15 @@ func summarizeAuditHistoryEntry(item AuditHistoryEntry) AuditHistoryEntry {
 func (m *auditHistoryManager) storageSnapshotLocked() map[string]any {
 	var logicalBytes int64
 	var evictedCount int64
-	for i := range m.entries {
+	active := m.activeCountLocked()
+	for i := m.head; i < len(m.entries); i++ {
 		logicalBytes += int64(len(m.entries[i].Original) + len(m.entries[i].Compiled))
 		if m.entries[i].BodyEvicted {
 			evictedCount++
 		}
 	}
 	uniqueBytes := m.uniqueBytes
-	if len(m.entries) == 0 {
+	if active == 0 {
 		uniqueBytes = 0
 	}
 	dedupSaved := logicalBytes - uniqueBytes
@@ -710,7 +950,7 @@ func (m *auditHistoryManager) storageSnapshotLocked() map[string]any {
 		dedupSaved = 0
 	}
 	return map[string]any{
-		"entries":           len(m.entries),
+		"entries":           active,
 		"max_entries":       auditHistoryMaxEntries,
 		"retention_days":    auditHistoryRetentionDays,
 		"unique_bytes":      uniqueBytes,
@@ -741,8 +981,9 @@ func queryAuditHistory(source, decision, protocol, rangeKey, query string, page,
 	auditHistory.mu.RLock()
 	defer auditHistory.mu.RUnlock()
 
-	totalEntries := len(auditHistory.entries)
-	matched := make([]AuditHistoryEntry, 0, totalEntries)
+	totalEntries := auditHistory.activeCountLocked()
+	var stackIdx [64]int
+	matchedIdx := stackIdx[:0]
 	var (
 		proxyCount     int
 		compileCount   int
@@ -754,12 +995,12 @@ func queryAuditHistory(source, decision, protocol, rangeKey, query string, page,
 		savedTokTotal  int64
 		origTokTotal   int64
 	)
-	for i := range auditHistory.entries {
-		item := auditHistory.entries[i]
+	for i := len(auditHistory.entries) - 1; i >= auditHistory.head; i-- {
+		item := &auditHistory.entries[i]
 		if !matchesAuditHistoryFilter(item, source, decision, protocol, rangeKey, queryLower, nowUnix) {
 			continue
 		}
-		matched = append(matched, item)
+		matchedIdx = append(matchedIdx, i)
 		if item.Source == "compile" {
 			compileCount++
 		} else {
@@ -787,7 +1028,7 @@ func queryAuditHistory(source, decision, protocol, rangeKey, query string, page,
 		}
 	}
 
-	filteredTotal := len(matched)
+	filteredTotal := len(matchedIdx)
 	totalPages := (filteredTotal + pageSize - 1) / pageSize
 	if totalPages < 1 {
 		totalPages = 1
@@ -802,7 +1043,8 @@ func queryAuditHistory(source, decision, protocol, rangeKey, query string, page,
 		end = filteredTotal
 	}
 	out := make([]AuditHistoryEntry, 0, end-start)
-	for _, item := range matched[start:end] {
+	for _, idx := range matchedIdx[start:end] {
+		item := auditHistory.entries[idx]
 		if summary {
 			item = summarizeAuditHistoryEntry(item)
 		}
@@ -835,10 +1077,8 @@ func queryAuditHistory(source, decision, protocol, rangeKey, query string, page,
 func findAuditHistoryByID(id string) (AuditHistoryEntry, bool) {
 	auditHistory.mu.RLock()
 	defer auditHistory.mu.RUnlock()
-	for i := range auditHistory.entries {
-		if auditHistory.entries[i].ID == id {
-			return auditHistory.entries[i], true
-		}
+	if idx, ok := auditHistory.idIndex[id]; ok && idx >= auditHistory.head && idx < len(auditHistory.entries) {
+		return auditHistory.entries[idx], true
 	}
 	return AuditHistoryEntry{}, false
 }
@@ -869,25 +1109,40 @@ func loadAuditHistory() {
 	}
 	cutoffUnix := now.Add(-time.Duration(retentionDays) * 24 * time.Hour).Unix()
 
-	auditHistory.mu.Lock()
-	defer auditHistory.mu.Unlock()
-	auditHistory.resetLocked()
+	// Sanitize each referenced blob in doc.Blobs once rather than redundantly per entry,
+	// and do regex work before acquiring auditHistory.mu.
+	sanitizedBlobs := make(map[string]string, len(doc.Blobs))
+	getSanitizedBlob := func(hash string) string {
+		if hash == "" {
+			return ""
+		}
+		if s, ok := sanitizedBlobs[hash]; ok {
+			return s
+		}
+		raw, exists := doc.Blobs[hash]
+		if !exists || raw == "" {
+			sanitizedBlobs[hash] = ""
+			return ""
+		}
+		cleaned, _ := sanitizeAuditText(raw)
+		sanitizedBlobs[hash] = cleaned
+		return cleaned
+	}
 
-	for _, pe := range doc.Entries {
+	prepared := make([]AuditHistoryEntry, 0, len(doc.Entries))
+	for i := len(doc.Entries) - 1; i >= 0; i-- {
+		pe := doc.Entries[i]
 		if pe.UnixTS > 0 && pe.UnixTS < cutoffUnix {
 			continue
 		}
-		origText := ""
-		if pe.OrigHash != "" {
-			origText, _ = sanitizeAuditText(doc.Blobs[pe.OrigHash])
-		}
+		origText := getSanitizedBlob(pe.OrigHash)
 		compText := origText
 		if pe.CompHash != "" && pe.CompHash != pe.OrigHash {
-			compText, _ = sanitizeAuditText(doc.Blobs[pe.CompHash])
+			compText = getSanitizedBlob(pe.CompHash)
 		}
 		safeRole, _ := sanitizeAuditText(pe.Role)
 		safeReason, _ := sanitizeAuditText(pe.Reason)
-		entry := AuditHistoryEntry{
+		prepared = append(prepared, AuditHistoryEntry{
 			ID:                          pe.ID,
 			CreatedAt:                   pe.CreatedAt,
 			UnixTS:                      pe.UnixTS,
@@ -921,7 +1176,15 @@ func loadAuditHistory() {
 			BodyEvicted:                 pe.BodyEvicted,
 			Original:                    origText,
 			Compiled:                    compText,
-		}
+		})
+	}
+
+	auditHistory.mu.Lock()
+	defer auditHistory.mu.Unlock()
+	auditHistory.resetLocked()
+
+	var prevTS int64
+	for _, entry := range prepared {
 		entry.Original, entry.origHash = auditHistory.internBlobLocked(entry.Original)
 		if entry.Compiled == entry.Original {
 			entry.Compiled = entry.Original
@@ -935,7 +1198,26 @@ func loadAuditHistory() {
 		} else {
 			entry.Compiled, entry.compHash = auditHistory.internBlobLocked(entry.Compiled)
 		}
-		auditHistory.entries = append(auditHistory.entries, entry)
+		if oldIdx, dup := auditHistory.idIndex[entry.ID]; dup && oldIdx >= auditHistory.head && oldIdx < len(auditHistory.entries) {
+			auditHistory.releaseEntryBlobsLocked(auditHistory.entries[oldIdx])
+			auditHistory.entries[oldIdx] = entry
+			auditHistory.outOfOrderTS = true
+		} else {
+			idx := len(auditHistory.entries)
+			auditHistory.entries = append(auditHistory.entries, entry)
+			auditHistory.idIndex[entry.ID] = idx
+			if entry.UnixTS == 0 {
+				auditHistory.outOfOrderTS = true
+			} else {
+				if auditHistory.minUnixTS == 0 || entry.UnixTS < auditHistory.minUnixTS {
+					auditHistory.minUnixTS = entry.UnixTS
+				}
+				if prevTS > 0 && entry.UnixTS < prevTS {
+					auditHistory.outOfOrderTS = true
+				}
+				prevTS = entry.UnixTS
+			}
+		}
 	}
 	auditHistory.dirty = false
 	auditHistory.pruneAndBoundLocked(now)
@@ -946,24 +1228,45 @@ func saveAuditHistory() {
 	defer auditHistoryPersistMu.Unlock()
 
 	now := time.Now()
-	auditHistory.mu.Lock()
-	auditHistory.pruneAndBoundLocked(now)
-	if !auditHistory.dirty {
-		auditHistory.mu.Unlock()
+	auditHistory.mu.RLock()
+	needPrune := auditHistory.needsPruneLocked(now)
+	dirty := auditHistory.dirty
+	auditHistory.mu.RUnlock()
+
+	if !dirty && !needPrune {
 		return
 	}
+	if needPrune {
+		auditHistory.mu.Lock()
+		auditHistory.pruneAndBoundLocked(now)
+		dirty = auditHistory.dirty
+		auditHistory.mu.Unlock()
+		if !dirty {
+			return
+		}
+	}
+
+	auditHistory.mu.RLock()
+	if !auditHistory.dirty {
+		auditHistory.mu.RUnlock()
+		return
+	}
+	active := auditHistory.activeCountLocked()
 	doc := persistedAuditHistoryFile{
 		SchemaVersion: auditHistorySchemaVersion,
 		Blobs:         make(map[string]string, len(auditHistory.blobs)),
-		Entries:       make([]persistedAuditEntry, 0, len(auditHistory.entries)),
+		Entries:       make([]persistedAuditEntry, 0, active),
 	}
-	for i := range auditHistory.entries {
+	for hash, ref := range auditHistory.blobs {
+		if ref != nil && ref.refs > 0 {
+			doc.Blobs[hash] = ref.text
+		}
+	}
+	for i := len(auditHistory.entries) - 1; i >= auditHistory.head; i-- {
 		e := &auditHistory.entries[i]
 		origHash := e.origHash
 		if origHash == "" && e.Original != "" {
 			origHash = sha256Hex(e.Original)
-		}
-		if origHash != "" {
 			doc.Blobs[origHash] = e.Original
 		}
 		compHash := e.compHash
@@ -972,10 +1275,12 @@ func saveAuditHistory() {
 				compHash = origHash
 			} else {
 				compHash = sha256Hex(e.Compiled)
+				doc.Blobs[compHash] = e.Compiled
 			}
 		}
-		if compHash != "" {
-			doc.Blobs[compHash] = e.Compiled
+		var domainsCopy []string
+		if len(e.Domains) > 0 {
+			domainsCopy = append([]string(nil), e.Domains...)
 		}
 		doc.Entries = append(doc.Entries, persistedAuditEntry{
 			ID:                          e.ID,
@@ -993,7 +1298,7 @@ func saveAuditHistory() {
 			CacheHit:                    e.CacheHit,
 			Redacted:                    e.Redacted,
 			Dialect:                     e.Dialect,
-			Domains:                     append([]string(nil), e.Domains...),
+			Domains:                     domainsCopy,
 			Ratio:                       e.Ratio,
 			Reason:                      e.Reason,
 			OriginalTokens:              e.OriginalTokens,
@@ -1014,7 +1319,7 @@ func saveAuditHistory() {
 		})
 	}
 	snapSeq := auditHistory.dirtySeq
-	auditHistory.mu.Unlock()
+	auditHistory.mu.RUnlock()
 
 	data, err := json.Marshal(doc)
 	if err != nil {

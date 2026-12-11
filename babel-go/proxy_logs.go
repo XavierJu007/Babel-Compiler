@@ -233,7 +233,7 @@ func proxyLogStorageSnapshot() map[string]any {
 	return proxyLogStorageSnapshotLocked()
 }
 
-func matchesProxyLogFilter(item ProxyLog, filter, queryLower string) bool {
+func matchesProxyLogFilter(item *ProxyLog, filter, queryLower string) bool {
 	switch filter {
 	case "", "all":
 	case "adopted":
@@ -264,19 +264,21 @@ func matchesProxyLogFilter(item ProxyLog, filter, queryLower string) bool {
 		}
 	}
 	if queryLower != "" {
+		compDifferent := item.Compiled != item.Original
 		if !containsASCIIFold(item.Role, queryLower) &&
 			!containsASCIIFold(item.Decision, queryLower) &&
 			!containsASCIIFold(item.Reason, queryLower) &&
 			!containsASCIIFold(item.Protocol, queryLower) &&
 			!containsASCIIFold(item.Original, queryLower) &&
-			!containsASCIIFold(item.Compiled, queryLower) {
+			!(compDifferent && containsASCIIFold(item.Compiled, queryLower)) {
 			// Fallback for non-ASCII case folding (e.g. CJK or accented chars).
-			if !strings.Contains(strings.ToLower(item.Role), queryLower) &&
-				!strings.Contains(strings.ToLower(item.Decision), queryLower) &&
-				!strings.Contains(strings.ToLower(item.Reason), queryLower) &&
-				!strings.Contains(strings.ToLower(item.Protocol), queryLower) &&
-				!strings.Contains(strings.ToLower(item.Original), queryLower) &&
-				!strings.Contains(strings.ToLower(item.Compiled), queryLower) {
+			if isASCII(queryLower) ||
+				(!strings.Contains(strings.ToLower(item.Role), queryLower) &&
+					!strings.Contains(strings.ToLower(item.Decision), queryLower) &&
+					!strings.Contains(strings.ToLower(item.Reason), queryLower) &&
+					!strings.Contains(strings.ToLower(item.Protocol), queryLower) &&
+					!strings.Contains(strings.ToLower(item.Original), queryLower) &&
+					!(compDifferent && strings.Contains(strings.ToLower(item.Compiled), queryLower))) {
 				return false
 			}
 		}
@@ -308,13 +310,14 @@ func queryProxyLogs(filter, query string, page, pageSize int, summary bool) ([]P
 	defer logsMutex.RUnlock()
 
 	totalLogs := len(proxyLogs)
-	matched := make([]ProxyLog, 0, totalLogs)
+	var stackIdx [64]int
+	matchedIdx := stackIdx[:0]
 	for i := range proxyLogs {
-		if matchesProxyLogFilter(proxyLogs[i], filter, queryLower) {
-			matched = append(matched, proxyLogs[i])
+		if matchesProxyLogFilter(&proxyLogs[i], filter, queryLower) {
+			matchedIdx = append(matchedIdx, i)
 		}
 	}
-	filteredTotal := len(matched)
+	filteredTotal := len(matchedIdx)
 	totalPages := (filteredTotal + pageSize - 1) / pageSize
 	if totalPages < 1 {
 		totalPages = 1
@@ -329,7 +332,8 @@ func queryProxyLogs(filter, query string, page, pageSize int, summary bool) ([]P
 		end = filteredTotal
 	}
 	items := make([]ProxyLog, 0, end-start)
-	for _, item := range matched[start:end] {
+	for _, idx := range matchedIdx[start:end] {
+		item := proxyLogs[idx]
 		if summary {
 			item = summarizeProxyLog(item)
 		}
@@ -405,6 +409,15 @@ func emitProxyTerminalLog(protocol, babelStatus string, compileMS int64, origTok
 		_, _ = io.WriteString(w, line)
 	}
 	proxyTerminalLogMu.Unlock()
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
 }
 
 func containsASCIIFold(s, lowerNeedle string) bool {
@@ -484,13 +497,24 @@ var secretPatterns = []struct {
 		maybeMatch: func(s string) bool { return containsASCIIFold(s, "bearer") },
 	},
 	{
-		re:   regexp.MustCompile(`(?i)((?:api[_-]?key|secret[_-]?key|password|passwd|pwd|access[_-]?token|auth[_-]?token)\s*[:=]\s*["']?)[a-zA-Z0-9._\-+/=!@#$%^&*]{6,}(["']?)`),
+		re:   regexp.MustCompile(`(?i)((?:api[_-]?key|secret[_-]?key|client[_-]?secret|password|passwd|pwd|access[_-]?token|auth[_-]?token|refresh[_-]?token)\s*["']?\s*[:=]\s*["']?)[a-zA-Z0-9._\-+/=!@#$%^&*]{6,}(["']?)`),
 		repl: `${1}***[REDACTED]${2}`,
 		maybeMatch: func(s string) bool {
 			return strings.IndexAny(s, ":=") >= 0 &&
-				(containsASCIIFold(s, "key") || containsASCIIFold(s, "pass") || containsASCIIFold(s, "pwd") || containsASCIIFold(s, "token"))
+				(containsASCIIFold(s, "key") || containsASCIIFold(s, "secret") || containsASCIIFold(s, "pass") || containsASCIIFold(s, "pwd") || containsASCIIFold(s, "token"))
 		},
 	},
+}
+
+func redactURLQuerySecretFast(raw string) string {
+	res := raw
+	if strings.Contains(res, "://") && strings.Contains(res, "@") {
+		res = urlUserinfoSecretRE.ReplaceAllString(res, `${1}***[REDACTED]@`)
+	}
+	if strings.Contains(res, "=") && (strings.Contains(res, "?") || strings.Contains(res, "&")) {
+		res = geminiQuerySecretRE.ReplaceAllString(res, `${1}***[REDACTED]`)
+	}
+	return res
 }
 
 func redactSecrets(text string) string {
@@ -565,7 +589,8 @@ func startAsyncLogRedaction() {
 				}
 				switch ev.kind {
 				case proxyLogEventAppend:
-					insertProxyLog(redactProxyLog(ev.entry))
+					redacted, didRedact := redactProxyLogChecked(ev.entry)
+					insertProxyLogWithSanitized(redacted, didRedact)
 				case proxyLogEventUsage:
 					applyUpstreamUsageSync(ev.logIDs, ev.estOrigTotal, ev.estCompTotal, ev.upstreamUsage)
 				case proxyLogEventOutcome:
@@ -628,26 +653,43 @@ func drainAsyncLogRedaction(timeout time.Duration) {
 	}
 }
 
-func redactProxyLog(entry ProxyLog) ProxyLog {
+func redactProxyLogChecked(entry ProxyLog) (ProxyLog, bool) {
 	if !isLogRedactEnabled() {
+		entry.Role = truncateProxyLogText(entry.Role, maxProxyLogRoleBytes)
 		entry.Original = truncateProxyLogText(entry.Original, maxProxyLogTextBytes)
-		entry.Compiled = truncateProxyLogText(entry.Compiled, maxProxyLogTextBytes)
+		if entry.Compiled == entry.Original {
+			entry.Compiled = entry.Original
+		} else {
+			entry.Compiled = truncateProxyLogText(entry.Compiled, maxProxyLogTextBytes)
+		}
 		entry.Reason = truncateProxyLogText(entry.Reason, maxProxyLogTextBytes)
-		return entry
+		return entry, false
 	}
-	redactedOrig := redactSecrets(entry.Original)
+	redactedRole := redactSecrets(redactURLQuerySecretFast(entry.Role))
+	redactedOrig := redactSecrets(redactURLQuerySecretFast(entry.Original))
 	redactedComp := redactedOrig
 	if entry.Compiled != entry.Original {
-		redactedComp = redactSecrets(entry.Compiled)
+		redactedComp = redactSecrets(redactURLQuerySecretFast(entry.Compiled))
 	}
-	if redactedOrig != entry.Original || redactedComp != entry.Compiled {
+	redactedReason := redactSecrets(redactURLQuerySecretFast(entry.Reason))
+	if redactedRole != entry.Role || redactedOrig != entry.Original || redactedComp != entry.Compiled || redactedReason != entry.Reason {
 		entry.Redacted = true
 		proxyMetrics.redactMatchedTotal.Add(1)
 	}
+	entry.Role = truncateProxyLogText(redactedRole, maxProxyLogRoleBytes)
 	entry.Original = truncateProxyLogText(redactedOrig, maxProxyLogTextBytes)
-	entry.Compiled = truncateProxyLogText(redactedComp, maxProxyLogTextBytes)
-	entry.Reason = truncateProxyLogText(redactSecrets(entry.Reason), maxProxyLogTextBytes)
-	return entry
+	if redactedComp == redactedOrig {
+		entry.Compiled = entry.Original
+	} else {
+		entry.Compiled = truncateProxyLogText(redactedComp, maxProxyLogTextBytes)
+	}
+	entry.Reason = truncateProxyLogText(redactedReason, maxProxyLogTextBytes)
+	return entry, true
+}
+
+func redactProxyLog(entry ProxyLog) ProxyLog {
+	res, _ := redactProxyLogChecked(entry)
+	return res
 }
 
 type pendingLogOutcome struct {
@@ -735,6 +777,10 @@ func applyOutcomeToProxyLog(entry *ProxyLog, decision, note string, upstreamStat
 }
 
 func insertProxyLog(entry ProxyLog) {
+	insertProxyLogWithSanitized(entry, false)
+}
+
+func insertProxyLogWithSanitized(entry ProxyLog, sanitized bool) {
 	entry.Role = truncateProxyLogText(entry.Role, maxProxyLogRoleBytes)
 	entry.Original = truncateProxyLogText(entry.Original, maxProxyLogTextBytes)
 	if entry.Compiled == entry.Original {
@@ -749,17 +795,31 @@ func insertProxyLog(entry ProxyLog) {
 	if entry.CompiledChars == 0 && entry.Compiled != "" {
 		entry.CompiledChars = utf8.RuneCountInString(entry.Compiled)
 	}
+
+	// Build and sanitize the audit history entry outside logsMutex / auditHistory.mu so
+	// regex scans and parseRatioTokenPair never run under lock.
+	now := time.Now()
+	histEntry := buildProxyAuditHistoryEntry(entry, now, sanitized, sanitized)
+
 	logsMutex.Lock()
 	if len(proxyLogs) == 0 && len(proxyLogTextPool) > 0 {
 		resetProxyLogPoolLocked()
 	}
+	var pendingOutcome *pendingLogOutcome
 	if pending, ok := pendingLogOutcomes[entry.ID]; ok {
 		delete(pendingLogOutcomes, entry.ID)
 		applyOutcomeToProxyLog(&entry, pending.decision, pending.note, pending.upstreamStatus)
+		pCopy := pending
+		pendingOutcome = &pCopy
 	}
 	if pendingUsage, ok := pendingLogUsage[entry.ID]; ok {
 		delete(pendingLogUsage, entry.ID)
 		applyUsageToProxyLog(&entry, pendingUsage)
+		histEntry.RealPromptTokens = entry.RealPromptTokens
+		histEntry.UpstreamCachedTokens = entry.UpstreamCachedTokens
+		histEntry.UpstreamCacheCreationTokens = entry.UpstreamCacheCreationTokens
+		histEntry.EstOrigTokens = entry.EstOrigTokens
+		histEntry.RealBillingRatio = entry.RealBillingRatio
 	}
 	entry.Original, entry.origHash = internProxyLogTextLocked(entry.Original)
 	if entry.Compiled == entry.Original {
@@ -786,11 +846,27 @@ func insertProxyLog(entry ProxyLog) {
 	}
 	copy(proxyLogs[1:], proxyLogs[:len(proxyLogs)-1])
 	proxyLogs[0] = entry
-	histEntry := entry
 	enforceProxyLogMemoryBudgetLocked()
+
+	if sanitized {
+		// Reuse SHA-256 hashes already computed by internProxyLogTextLocked.
+		histEntry.origHash = entry.origHash
+		histEntry.compHash = entry.compHash
+	}
+	if pendingOutcome != nil {
+		histEntry.Decision = entry.Decision
+		histEntry.Reason = entry.Reason
+		histEntry.UpstreamStatus = entry.UpstreamStatus
+		if pendingOutcome.decision == "upstream_error" || pendingOutcome.decision == "canceled" || pendingOutcome.decision == "budget_timeout" {
+			histEntry.SavedTokens = 0
+		}
+		if !sanitized || pendingOutcome.note != "" {
+			histEntry.preSanitizedReason = false
+		}
+	}
 	// Record into auditHistory while holding logsMutex so concurrent outcome/usage sync fallbacks
 	// never observe entry in proxyLogs and update auditHistory before histEntry is inserted.
-	recordProxyAuditHistory(histEntry)
+	recordPreparedProxyAuditHistory(histEntry, now)
 	logsMutex.Unlock()
 }
 
@@ -809,7 +885,8 @@ func appendProxyLog(entry ProxyLog) {
 			if logRedactQueueBytes.Add(evBytes) > maxAsyncLogQueueBytes {
 				logRedactQueueBytes.Add(-evBytes)
 				proxyMetrics.redactSyncFallbackTotal.Add(1)
-				insertProxyLog(redactProxyLog(entry))
+				redacted, didRedact := redactProxyLogChecked(entry)
+				insertProxyLogWithSanitized(redacted, didRedact)
 				return
 			}
 		}
@@ -822,7 +899,8 @@ func appendProxyLog(entry ProxyLog) {
 			proxyMetrics.redactSyncFallbackTotal.Add(1)
 		}
 	}
-	insertProxyLog(redactProxyLog(entry))
+	redacted, didRedact := redactProxyLogChecked(entry)
+	insertProxyLogWithSanitized(redacted, didRedact)
 }
 
 func applyUpstreamUsage(logIDs []string, estOrigTotal, estCompTotal, realPromptTokens int) {

@@ -753,7 +753,7 @@ func newServerMux() *http.ServeMux {
 			"adaptive_concurrency": proxyAdaptiveConcurrencyStatus(),
 			"proxy_speed":          proxySpeedSummary(),
 			"metrics":              proxyMetricsSnapshot(),
-			"roi":                  proxyROISummary(),
+			"roi":                  proxyROISummaryForProfile(effProfile),
 			"breakdown":            proxyBreakdownSnapshot(),
 			"storage":              storage,
 			"setup": map[string]any{
