@@ -12,9 +12,9 @@ var quotedLiteralRegex = regexp.MustCompile(`"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[
 var exactQuoteContext = regexp.MustCompile(`(?i)逐字|原样|不得改写|不可改写|不翻译|保留为|\b(?:verbatim|literal|exact(?:ly)?|do not translate|don't translate)\b`)
 var optionalExactQuoteContext = regexp.MustCompile(`(?:无需|无须|不必|不用|不需要|不要求)\s*(?:(?:保持|保留)\s*)?(?:逐字|原样)(?:\s*保留(?:为)?)?`)
 var exactQuoteSuffix = regexp.MustCompile(`(?i)^\s*(?:(?:必须|需要|需|须|应|要|请)\s*)?(?:(?:保持|保留)\s*)?(?:逐字|原样|不得改写|不可改写|不翻译)|^\s*(?:must\s+be\s+)?(?:kept\s+)?(?:verbatim|exact(?:ly)?)\b`)
-var fixedQuoteContext = regexp.MustCompile(`(?i)(?:返回|回复|输出)(?:固定(?:字符串|文本|值)?|字符串|字面量|文本|值)?\s*(?:为|是|:|：)?\s*$|(?:枚举(?:值)?|状态码|错误码|字符串)\s*(?:为|是|包括|取值为|取|含|:|：)?\s*$|\b(?:return|reply|output|header|payload|label|status|enum|string)\s*(?:value\s*)?(?:is|as|to|=|:)?\s*$`)
+var fixedQuoteContext = regexp.MustCompile(`(?i)(?:返回|回复|输出)(?:固定(?:字符串|文本|值)?|字符串|字面量|文本|值)?\s*(?:为|是)?\s*(?::|：)?\s*$|(?:枚举(?:值)?|状态码|错误码|字符串)\s*(?:为|是|包括|取值为|取|含)?\s*(?::|：)?\s*$|\b(?:return|reply|output|header|payload|label|status|enum|string)\s*(?:value\s*)?(?:is|as|to)?\s*(?:=|:)?\s*$`)
 var quoteListSeparator = regexp.MustCompile(`(?i)^\s*(?:[,，、/|]|或|和|及|与|and|or)\s*$`)
-var fieldValueSuffix = regexp.MustCompile(`^\s*(?:写入|存入|赋值给)\s*[A-Za-z_]`)
+var fieldValueSuffix = regexp.MustCompile("(?i)^\\s*(?:写入|存入|赋值给)\\s*[A-Za-z_`\\p{Han}]")
 
 type quotedText struct {
 	start, end int

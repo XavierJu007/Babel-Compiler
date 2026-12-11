@@ -10,7 +10,7 @@ import (
 // Constraint guards reject explicit conflicts for the same lexical action.
 // Unmatched or reordered clauses remain unknown and must be compared by the
 // model; a local non-failure never proves that a constraint was preserved.
-var constraintMarkerRegex = regexp.MustCompile(`(?i)\b(?:must\s+not|shall\s+not|should\s+not|may\s+not|not\s+required\s+to|must|shall|should|may|cannot|never|not|no)\b|不得不|不能不|不允许|不可以|禁止|不得|严禁|绝不|不能|不可|无需|不必|必须|务必|应当|须|建议|允许|可以|仅可|才可|尚未|未经|未曾|未|不`)
+var constraintMarkerRegex = regexp.MustCompile(`(?i)\b(?:must\s+not|shall\s+not|should\s+not|may\s+not|not\s+required\s+to|must|shall|should|may|cannot|never|not|no)\b|不得不|不能不|不允许|不可以|禁止|不得|严禁|绝不|不能|不可|无需|无须|不必|必须|务必|应当|须|建议|允许|可以|仅可|才可|尚未|未经|未曾|未|不`)
 
 type constraintClause struct {
 	Kind, Body, Marker, Scope string
@@ -49,7 +49,7 @@ func constraintKind(marker string) string {
 		return "recommendation"
 	case "should not":
 		return "negative_recommendation"
-	case "not required to", "无需", "不必":
+	case "not required to", "无需", "无须", "不必":
 		return "exemption"
 	default:
 		return "factual_negation"
@@ -128,10 +128,10 @@ func localModalScope(s string, position int) (string, bool) {
 	return normalizeClause(scopePrefix), scopeKnown
 }
 
-var coordinatedModalSplitRE = regexp.MustCompile(`(?i)[、|/]|以及|[和及]|\s+(?:and|or)\s+`)
+var coordinatedModalSplitRE = regexp.MustCompile(`(?i)[、|/]|以及|[和及或]|\s+(?:and|or)\s+`)
 
 func mightHaveCoordinatedModal(rawBody string) bool {
-	if strings.ContainsAny(rawBody, "、|/和及") {
+	if strings.ContainsAny(rawBody, "、|/和及或") {
 		return true
 	}
 	hasSpace := false
@@ -173,6 +173,17 @@ func isShortModalBoundaryBefore(s string, pos int) bool {
 	}
 	r, _ := utf8.DecodeLastRuneInString(s[:pos])
 	return unicode.IsSpace(r) || strings.ContainsRune("，,。.;；!！?？:：→⇒|├└╰─━()（）[]【】、", r)
+}
+
+func isShortProhibitBoundaryBefore(s string, pos int) bool {
+	if isShortModalBoundaryBefore(s, pos) {
+		return true
+	}
+	r, _ := utf8.DecodeLastRuneInString(s[:pos])
+	if unicode.Is(unicode.Han, r) {
+		return !strings.ContainsRune("严封解违门查监囚幽宵海软党书报关开设定不无非自被禁", r)
+	}
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
 }
 
 func hasAnyPrefixString(s string, prefixes []string) bool {
@@ -234,16 +245,21 @@ func extractModalClauseBody(rawBody string) string {
 }
 
 func appendShortModalClauses(s string, clauses []constraintClause) []constraintClause {
+	return appendShortModalClausesCore(s, clauses, false)
+}
+
+func appendShortModalClausesCore(s string, clauses []constraintClause, includeDisable bool) []constraintClause {
 	nextJin := strings.Index(s, "禁")
 	nextMian := strings.Index(s, "免")
 	if nextJin < 0 && nextMian < 0 {
 		return clauses
 	}
 	type shortMatch struct {
-		pos    int
-		width  int
-		kind   string
-		marker string
+		pos         int
+		width       int
+		kind        string
+		marker      string
+		requireCJK2 bool
 	}
 	const markerLen = 3 // len("禁") == len("免") == 3
 	var matches []shortMatch
@@ -257,16 +273,17 @@ func appendShortModalClauses(s string, clauses []constraintClause) []constraintC
 			pos = nextMian
 			isJin = false
 		}
-		if isShortModalBoundaryBefore(s, pos) {
+		if isJin {
 			restFromMarker := s[pos:]
-			if isJin {
-				if !hasAnyPrefixString(restFromMarker, shortProhibitCompounds) {
-					matches = append(matches, shortMatch{pos: pos, width: markerLen, kind: "prohibition", marker: "禁"})
-				}
-			} else {
-				if !hasAnyPrefixString(restFromMarker, shortExemptCompounds) {
-					matches = append(matches, shortMatch{pos: pos, width: markerLen, kind: "exemption", marker: "免"})
-				}
+			if includeDisable && strings.HasPrefix(restFromMarker, "禁用") && isShortProhibitBoundaryBefore(s, pos) {
+				matches = append(matches, shortMatch{pos: pos, width: len("禁用"), kind: "prohibition", marker: "禁用", requireCJK2: false})
+			} else if isShortProhibitBoundaryBefore(s, pos) && !hasAnyPrefixString(restFromMarker, shortProhibitCompounds) {
+				matches = append(matches, shortMatch{pos: pos, width: markerLen, kind: "prohibition", marker: "禁", requireCJK2: true})
+			}
+		} else if isShortModalBoundaryBefore(s, pos) {
+			restFromMarker := s[pos:]
+			if !hasAnyPrefixString(restFromMarker, shortExemptCompounds) {
+				matches = append(matches, shortMatch{pos: pos, width: markerLen, kind: "exemption", marker: "免", requireCJK2: true})
 			}
 		}
 		nextPos := pos + markerLen
@@ -297,7 +314,7 @@ func appendShortModalClauses(s string, clauses []constraintClause) []constraintC
 			}
 		}
 		rawBody := extractModalClauseBody(s[bodyStart:bodyEnd])
-		if !startsWithCJKAction(rawBody) {
+		if m.requireCJK2 && !startsWithCJKAction(rawBody) {
 			continue
 		}
 		body := normalizeClause(rawBody)
@@ -365,7 +382,30 @@ func mightHaveConstraintMarker(s string) bool {
 		strings.Contains(s, "无需")
 }
 
+func isEmbeddedModifierMatch(s string, loc []int) bool {
+	marker := s[loc[0]:loc[1]]
+	if marker != "不" && marker != "未" && marker != "不可" {
+		return false
+	}
+	if loc[0] <= 0 {
+		return false
+	}
+	r, _ := utf8.DecodeLastRuneInString(s[:loc[0]])
+	if unicode.IsSpace(r) || strings.ContainsRune("，,。.;；!！?？:：→⇒|├└╰─━()（）[]【】、&∧且并但而或及和也仍则就才", r) {
+		return false
+	}
+	return unicode.Is(unicode.Han, r)
+}
+
 func constraintClauses(s string) []constraintClause {
+	return constraintClausesCore(s, false)
+}
+
+func constraintClausesInvariant(s string) []constraintClause {
+	return constraintClausesCore(s, true)
+}
+
+func constraintClausesCore(s string, includeDisable bool) []constraintClause {
 	var matches [][]int
 	if mightHaveConstraintMarker(s) {
 		matches = constraintMarkerRegex.FindAllStringIndex(s, maxConstraintClauses)
@@ -376,8 +416,11 @@ func constraintClauses(s string) []constraintClause {
 			break
 		}
 		end := len(s)
-		if i+1 < len(matches) {
-			end = matches[i+1][0]
+		for k := i + 1; k < len(matches); k++ {
+			if !isEmbeddedModifierMatch(s, matches[k]) {
+				end = matches[k][0]
+				break
+			}
 		}
 		if loc[1]+maxShortModalSliceBytes < end {
 			end = loc[1] + maxShortModalSliceBytes
@@ -401,12 +444,12 @@ func constraintClauses(s string) []constraintClause {
 					break
 				}
 				norm := normalizeClause(part)
-				if norm != "" && norm != body && utf8.RuneCountInString(norm) >= 4 {
+				if norm != "" && norm != body && utf8.RuneCountInString(norm) >= 2 {
 					clauses = append(clauses, constraintClause{Kind: kind,
 						Body: norm, Marker: marker, Scope: scope, ScopeKnown: known})
 				}
 			}
 		}
 	}
-	return appendShortModalClauses(s, clauses)
+	return appendShortModalClausesCore(s, clauses, includeDisable)
 }

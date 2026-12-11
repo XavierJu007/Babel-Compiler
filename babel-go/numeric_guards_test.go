@@ -201,3 +201,77 @@ func TestNumericGuardHardenedUnitsAndOperators(t *testing.T) {
 	}
 }
 
+func TestNumericGuardBilingualOperatorsRatesBytes3DAndBackticks(t *testing.T) {
+	for _, tc := range []struct{ name, source, equiv, mutated string }{
+		{
+			name:    "bu dayu operator",
+			source:  "金额不大于 100 元。",
+			equiv:   "金额<=100元。",
+			mutated: "金额 > 100 元。",
+		},
+		{
+			name:    "bu xiaoyu operator",
+			source:  "金额不小于 100 元。",
+			equiv:   "金额>=100元。",
+			mutated: "金额 < 100 元。",
+		},
+		{
+			name:    "bu de chao guo operator",
+			source:  "总超时时间不得超过 30 秒。",
+			equiv:   "总超时<=30s。",
+			mutated: "总超时 > 30 s。",
+		},
+		{
+			name:    "zui duo operator",
+			source:  "最多 3 次尝试。",
+			equiv:   "<=3次尝试。",
+			mutated: "至少 3 次尝试。",
+		},
+		{
+			name:    "per second with intervening verb",
+			source:  "每秒允许 50 次请求。",
+			equiv:   "50req/s。",
+			mutated: "50req/min。",
+		},
+		{
+			name:    "per minute vs per hour",
+			source:  "每分钟不超过 3 次。",
+			equiv:   "<=3次/min。",
+			mutated: "每小时不超过 3 次。",
+		},
+		{
+			name:    "rate unit slash min vs slash h",
+			source:  "限流3次/min。",
+			equiv:   "限流3rpm。",
+			mutated: "限流3次/h。",
+		},
+		{
+			name:    "bytes vs B equivalence",
+			source:  "请求体不超过 10 bytes。",
+			equiv:   "请求体<=10 B。",
+			mutated: "请求体<=10 KiB。",
+		},
+		{
+			name:    "3D not folded to days",
+			source:  "上传 3D模型。",
+			equiv:   "upload 3D model.",
+			mutated: "上传 3天模型。",
+		},
+		{
+			name:    "backticked subjects swap",
+			source:  "配置 `connect_timeout` <= 5s 且 `read_timeout` <= 30s。",
+			equiv:   "`connect_timeout`<=5s ∧ `read_timeout`<=30s。",
+			mutated: "`connect_timeout`<=30s ∧ `read_timeout`<=5s。",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if issues := checkDeterministicInvariants(tc.source, tc.equiv, nil); len(issues) != 0 {
+				t.Fatalf("equivalent numeric expression rejected: %v\nsrc=%+v\neq=%+v", issues, numberOccurrences(tc.source), numberOccurrences(tc.equiv))
+			}
+			if issues := checkDeterministicInvariants(tc.source, tc.mutated, nil); len(issues) == 0 {
+				t.Fatalf("mutated numeric expression escaped check: %q -> %q", tc.source, tc.mutated)
+			}
+		})
+	}
+}
+

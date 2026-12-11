@@ -44,13 +44,20 @@ type DomainEntry struct {
 	Symbols        []DomainSymbol  `json:"symbols,omitempty"`
 	Examples       []DomainExample `json:"examples,omitempty"`
 
-	// normCanonical / normTerms / normSymbols / guidanceSnippet 是加载期预计算快照，
+	// normCanonical / normTerms / exactTerms / normSymbols / guidanceSnippet* 是加载期预计算快照，
 	// 供 domainEntryScore 与 selectDomainGuidance 在热路径直接复用，避免重复序列化。
-	normCanonical   string
-	normTerms       []string
-	normSymbols     []string
-	guidanceSnippet string
-	guidanceRunes   int
+	normCanonical        string
+	normTerms            []string
+	exactTerms           []string
+	normSymbols          []string
+	guidanceSnippet      string
+	guidanceRunes        int
+	shortGuidanceSnippet string
+	shortGuidanceRunes   int
+	enGuidanceSnippet    string
+	enGuidanceRunes      int
+	enShortSnippet       string
+	enShortRunes         int
 }
 
 type DomainPack struct {
@@ -189,9 +196,8 @@ func mustLoadBuiltinDomains() map[string]DomainPack {
 // 但省掉序列化开销；测试仍靠它拿到可安全修改的独立副本。
 func cloneDomainPack(p DomainPack) DomainPack {
 	cloned := p
-	if p.fingerprintBytes != nil {
-		cloned.fingerprintBytes = append([]byte(nil), p.fingerprintBytes...)
-	}
+	cloned.fingerprint = ""
+	cloned.fingerprintBytes = nil
 	if p.Entries != nil {
 		cloned.Entries = make([]DomainEntry, len(p.Entries))
 		for i, entry := range p.Entries {
@@ -203,28 +209,126 @@ func cloneDomainPack(p DomainPack) DomainPack {
 			entry.Symbols = append([]DomainSymbol(nil), entry.Symbols...)
 			entry.Examples = append([]DomainExample(nil), entry.Examples...)
 			entry.normTerms = append([]string(nil), entry.normTerms...)
+			entry.exactTerms = append([]string(nil), entry.exactTerms...)
 			entry.normSymbols = append([]string(nil), entry.normSymbols...)
 			// Cloned packs are mutable; drop precomputed guidance so in-memory edits
 			// cannot serve stale snippets if prepareDomainPack is not re-run.
 			entry.guidanceSnippet = ""
 			entry.guidanceRunes = 0
+			entry.shortGuidanceSnippet = ""
+			entry.shortGuidanceRunes = 0
+			entry.enGuidanceSnippet = ""
+			entry.enGuidanceRunes = 0
+			entry.enShortSnippet = ""
+			entry.enShortRunes = 0
 			cloned.Entries[i] = entry
 		}
 	}
 	return cloned
 }
 
+func containsHanScript(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func filterNonHanStrings(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	var out []string
+	for _, item := range items {
+		if !containsHanScript(item) {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func isCaseSensitiveUpperTerm(term string) bool {
+	if len(term) < 2 {
+		return false
+	}
+	hasUpper := false
+	for i := 0; i < len(term); i++ {
+		b := term[i]
+		if b >= utf8.RuneSelf || (b >= 'a' && b <= 'z') {
+			return false
+		}
+		if b >= 'A' && b <= 'Z' {
+			hasUpper = true
+			continue
+		}
+		if (b >= '0' && b <= '9') || b == '_' || b == '-' {
+			continue
+		}
+		return false
+	}
+	return hasUpper
+}
+
 func formatDomainEntryGuidance(e DomainEntry) (string, int) {
+	return formatDomainEntryGuidanceOpts(e, true, false)
+}
+
+func marshalDomainGuidanceJSON(v any) (string, int) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+	snippet := bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
+	return string(snippet), utf8.RuneCount(snippet) + 1
+}
+
+func formatDomainEntryGuidanceOpts(e DomainEntry, includeExamples, englishOnly bool) (string, int) {
 	// Match-only metadata and internal IDs are not necessary in the prompt.
-	snippet, _ := json.Marshal(struct {
+	if englishOnly {
+		var symbols []DomainSymbol
+		for _, sym := range e.Symbols {
+			if !containsHanScript(sym.Meaning) {
+				symbols = append(symbols, sym)
+			}
+		}
+		var examples []DomainExample
+		if includeExamples {
+			for _, ex := range e.Examples {
+				if !containsHanScript(ex.Input) && !containsHanScript(ex.Output) {
+					examples = append(examples, ex)
+				}
+			}
+		}
+		return marshalDomainGuidanceJSON(struct {
+			Canonical      string          `json:"canonical"`
+			UseWhen        []string        `json:"use_when,omitempty"`
+			Preserve       []string        `json:"preserve,omitempty"`
+			DoNotMergeWith []string        `json:"do_not_merge,omitempty"`
+			Symbols        []DomainSymbol  `json:"symbols,omitempty"`
+			Examples       []DomainExample `json:"examples,omitempty"`
+		}{
+			Canonical:      e.Canonical,
+			UseWhen:        filterNonHanStrings(e.UseWhen),
+			Preserve:       filterNonHanStrings(e.Preserve),
+			DoNotMergeWith: filterNonHanStrings(e.DoNotMergeWith),
+			Symbols:        symbols,
+			Examples:       examples,
+		})
+	}
+	var examples []DomainExample
+	if includeExamples {
+		examples = e.Examples
+	}
+	return marshalDomainGuidanceJSON(struct {
 		Canonical      string          `json:"公开表达"`
 		UseWhen        []string        `json:"适用条件"`
 		Preserve       []string        `json:"原文有则保留"`
 		DoNotMergeWith []string        `json:"不可混淆"`
 		Symbols        []DomainSymbol  `json:"公开符号,omitempty"`
 		Examples       []DomainExample `json:"示例,omitempty"`
-	}{e.Canonical, e.UseWhen, e.Preserve, e.DoNotMergeWith, e.Symbols, e.Examples})
-	return string(snippet), utf8.RuneCount(snippet) + 1
+	}{e.Canonical, e.UseWhen, e.Preserve, e.DoNotMergeWith, e.Symbols, examples})
 }
 
 // prepareDomainPack 预计算只读快照：规范指纹 + 小写去重词表 + 指导文本 JSON 片段。
@@ -245,22 +349,39 @@ func prepareDomainPack(p DomainPack) DomainPack {
 			} else {
 				entry.normCanonical = ""
 			}
-			seen := make(map[string]bool, len(entry.Aliases)+len(entry.Triggers))
+			seenNorm := make(map[string]bool, len(entry.Aliases)+len(entry.Triggers))
+			seenExact := make(map[string]bool, 4)
 			terms := make([]string, 0, len(entry.Aliases)+len(entry.Triggers))
+			var exactTerms []string
 			for _, term := range append(append([]string{}, entry.Aliases...), entry.Triggers...) {
-				normalized := strings.ToLower(strings.TrimSpace(term))
-				if normalized == "" || seen[normalized] || !hasSemanticTermChars(normalized) {
+				trimmed := strings.TrimSpace(term)
+				if trimmed == "" || !hasSemanticTermChars(trimmed) {
 					continue
 				}
-				seen[normalized] = true
+				if isCaseSensitiveUpperTerm(trimmed) {
+					if !seenExact[trimmed] {
+						seenExact[trimmed] = true
+						exactTerms = append(exactTerms, trimmed)
+					}
+					continue
+				}
+				normalized := strings.ToLower(trimmed)
+				if seenNorm[normalized] {
+					continue
+				}
+				seenNorm[normalized] = true
 				terms = append(terms, normalized)
 			}
 			entry.normTerms = terms
+			entry.exactTerms = exactTerms
 			entry.normSymbols = make([]string, 0, len(entry.Symbols))
 			for _, symbol := range entry.Symbols {
 				entry.normSymbols = append(entry.normSymbols, strings.ToLower(symbol.Symbol))
 			}
-			entry.guidanceSnippet, entry.guidanceRunes = formatDomainEntryGuidance(entry)
+			entry.guidanceSnippet, entry.guidanceRunes = formatDomainEntryGuidanceOpts(entry, true, false)
+			entry.shortGuidanceSnippet, entry.shortGuidanceRunes = formatDomainEntryGuidanceOpts(entry, false, false)
+			entry.enGuidanceSnippet, entry.enGuidanceRunes = formatDomainEntryGuidanceOpts(entry, true, true)
+			entry.enShortSnippet, entry.enShortRunes = formatDomainEntryGuidanceOpts(entry, false, true)
 			entries[i] = entry
 		}
 		p.Entries = entries
@@ -551,7 +672,7 @@ func domainTermMatches(text, term string) bool {
 }
 
 func isDomainWordByte(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
 func domainNormalizedTermMatches(text, term string) bool {
@@ -620,33 +741,60 @@ func hasSemanticTermChars(s string) bool {
 }
 
 func domainEntryScore(e DomainEntry, text string) int {
+	return domainEntryScoreCase(e, text, toLowerDomainText(text))
+}
+
+func domainEntryScoreCase(e DomainEntry, origText, lowerText string) int {
 	score := 0
-	if e.normTerms != nil {
-		if e.normCanonical != "" && domainNormalizedTermMatches(text, e.normCanonical) {
+	if e.normTerms != nil || e.exactTerms != nil {
+		if e.normCanonical != "" && domainNormalizedTermMatches(lowerText, e.normCanonical) {
 			score += 6
 		}
 		for _, normalized := range e.normTerms {
-			if domainNormalizedTermMatches(text, normalized) {
+			if domainNormalizedTermMatches(lowerText, normalized) {
+				score += 2
+			}
+		}
+		for _, exact := range e.exactTerms {
+			if domainNormalizedTermMatches(origText, exact) {
 				score += 2
 			}
 		}
 	} else {
-		if hasSemanticTermChars(e.Canonical) && domainTermMatches(text, e.Canonical) {
+		if hasSemanticTermChars(e.Canonical) && domainTermMatches(lowerText, e.Canonical) {
 			score += 6
 		}
 		// 未经加载期快照的条目（测试或临时构造）现场去重。
-		seen := make(map[string]bool)
+		seenNorm := make(map[string]bool)
+		seenExact := make(map[string]bool)
 		var terms []string
+		var exactTerms []string
 		for _, term := range append(append([]string{}, e.Aliases...), e.Triggers...) {
-			normalized := strings.ToLower(strings.TrimSpace(term))
-			if normalized == "" || seen[normalized] {
+			trimmed := strings.TrimSpace(term)
+			if trimmed == "" || !hasSemanticTermChars(trimmed) {
 				continue
 			}
-			seen[normalized] = true
+			if isCaseSensitiveUpperTerm(trimmed) {
+				if !seenExact[trimmed] {
+					seenExact[trimmed] = true
+					exactTerms = append(exactTerms, trimmed)
+				}
+				continue
+			}
+			normalized := strings.ToLower(trimmed)
+			if seenNorm[normalized] {
+				continue
+			}
+			seenNorm[normalized] = true
 			terms = append(terms, normalized)
 		}
 		for _, normalized := range terms {
-			if hasSemanticTermChars(normalized) && domainNormalizedTermMatches(text, normalized) {
+			if domainNormalizedTermMatches(lowerText, normalized) {
+				score += 2
+			}
+		}
+		for _, exact := range exactTerms {
+			if domainNormalizedTermMatches(origText, exact) {
 				score += 2
 			}
 		}
@@ -664,11 +812,33 @@ func domainEntryScore(e DomainEntry, text string) int {
 		}
 	}
 	for _, symbol := range symbols {
-		if symbol != "" && strings.Contains(text, symbol) {
+		if symbol != "" && strings.Contains(lowerText, symbol) {
 			score++
 		}
 	}
 	return score
+}
+
+func cachedDomainEntryGuidance(e DomainEntry, includeExamples, englishOnly bool) (string, int) {
+	switch {
+	case englishOnly && includeExamples:
+		if e.enGuidanceSnippet != "" {
+			return e.enGuidanceSnippet, e.enGuidanceRunes
+		}
+	case englishOnly && !includeExamples:
+		if e.enShortSnippet != "" {
+			return e.enShortSnippet, e.enShortRunes
+		}
+	case !englishOnly && includeExamples:
+		if e.guidanceSnippet != "" {
+			return e.guidanceSnippet, e.guidanceRunes
+		}
+	default:
+		if e.shortGuidanceSnippet != "" {
+			return e.shortGuidanceSnippet, e.shortGuidanceRunes
+		}
+	}
+	return formatDomainEntryGuidanceOpts(e, includeExamples, englishOnly)
 }
 
 func selectDomainGuidance(packs []DomainPack, text string) string {
@@ -680,50 +850,85 @@ func selectDomainGuidance(packs []DomainPack, text string) string {
 		entry  DomainEntry
 		score  int
 	}
-	text = toLowerDomainText(text)
-	var candidates []candidate
+	includeExamples := estimateTokensBPE(text) >= 500
+	englishOnly := isEnglishOnlySource(text)
+	lower := toLowerDomainText(text)
+	var otherCandidates, commonCandidates []candidate
 	for _, p := range packs {
 		for _, entry := range p.Entries {
-			score := domainEntryScore(entry, text)
+			score := domainEntryScoreCase(entry, text, lower)
 			if score == 0 {
 				continue
 			}
-			if p.Name != "common" {
-				score += 20
+			if p.Name == "common" {
+				commonCandidates = append(commonCandidates, candidate{p.Name, entry, score})
+			} else {
+				otherCandidates = append(otherCandidates, candidate{p.Name, entry, score + 20})
 			}
-			candidates = append(candidates, candidate{p.Name, entry, score})
 		}
 	}
-	if len(candidates) == 0 {
+	if len(otherCandidates) == 0 && len(commonCandidates) == 0 {
 		return ""
 	}
-	if len(candidates) > 1 {
-		sort.Slice(candidates, func(i, j int) bool {
-			if candidates[i].score != candidates[j].score {
-				return candidates[i].score > candidates[j].score
+	sortCandidates := func(cs []candidate) {
+		if len(cs) <= 1 {
+			return
+		}
+		sort.Slice(cs, func(i, j int) bool {
+			if cs[i].score != cs[j].score {
+				return cs[i].score > cs[j].score
 			}
-			if candidates[i].domain != candidates[j].domain {
-				return candidates[i].domain < candidates[j].domain
+			if cs[i].domain != cs[j].domain {
+				return cs[i].domain < cs[j].domain
 			}
-			return candidates[i].entry.ID < candidates[j].entry.ID
+			return cs[i].entry.ID < cs[j].entry.ID
 		})
 	}
+	sortCandidates(otherCandidates)
+	sortCandidates(commonCandidates)
+
+	// Reserve up to 2 slots for common entries when both common and specialized
+	// domains match so common logical/modal rules are not starved out of the cap.
+	reservedCommon := len(commonCandidates)
+	if reservedCommon > 2 {
+		reservedCommon = 2
+	}
+	otherLimit := maxSelectedDomainEntries - reservedCommon
+
 	var selected []string
 	total := 0
-	for _, candidate := range candidates {
+	tryAppend := func(c candidate) bool {
 		if len(selected) >= maxSelectedDomainEntries {
-			break
+			return false
 		}
-		e := candidate.entry
-		snippet, size := e.guidanceSnippet, e.guidanceRunes
-		if snippet == "" {
-			snippet, size = formatDomainEntryGuidance(e)
-		}
+		snippet, size := cachedDomainEntryGuidance(c.entry, includeExamples, englishOnly)
 		if total+size > maxDomainGuidanceRunes {
-			continue
+			return false
 		}
 		total += size
 		selected = append(selected, snippet)
+		return true
+	}
+
+	otherUsed := 0
+	for i, c := range otherCandidates {
+		if len(selected) >= otherLimit {
+			break
+		}
+		otherUsed = i + 1
+		tryAppend(c)
+	}
+	for _, c := range commonCandidates {
+		if len(selected) >= maxSelectedDomainEntries {
+			break
+		}
+		tryAppend(c)
+	}
+	for i := otherUsed; i < len(otherCandidates); i++ {
+		if len(selected) >= maxSelectedDomainEntries {
+			break
+		}
+		tryAppend(otherCandidates[i])
 	}
 	return strings.Join(selected, "\n")
 }
@@ -745,7 +950,7 @@ func suggestDomainsForText(text string, maxDomains int) []DomainSuggestion {
 		maxDomains = 2
 	}
 	ensureDomainsLoaded()
-	lower := strings.ToLower(text)
+	lower := toLowerDomainText(text)
 	domainsMutex.RLock()
 	var suggestions []DomainSuggestion
 	for _, pack := range loadedDomains {
@@ -755,12 +960,12 @@ func suggestDomainsForText(text string, maxDomains int) []DomainSuggestion {
 		totalScore := 0
 		var matched []string
 		for _, entry := range pack.Entries {
-			if s := domainEntryScore(entry, lower); s > 0 {
+			if s := domainEntryScoreCase(entry, text, lower); s > 0 {
 				totalScore += s
 				matched = append(matched, entry.Canonical)
 			}
 		}
-		if totalScore < 6 {
+		if totalScore < 6 || (len(matched) < 2 && totalScore < 8) {
 			continue
 		}
 		suggestions = append(suggestions, DomainSuggestion{

@@ -14,31 +14,25 @@
           "当且仅当"
         ],
         "triggers": [
-          "如果",
-          "若",
           "仅当",
           "只要",
-          "并且",
-          "或者",
-          "if",
+          "除非",
           "only if",
-          "and",
-          "or",
-          "unless"
+          "unless",
+          "iff"
         ],
         "use_when": [
-          "原文明确表达命题条件、合取或析取时，才使用对应的公开符号",
-          "保留必要条件与充分条件的方向；无法确定时沿用原文连接词"
+          "明确命题条件、合取或析取时用公开符号",
+          "保留必要/充分条件方向"
         ],
         "preserve": [
-          "条件作用对象",
-          "条件分组和作用域",
-          "例外",
-          "排他或与非排他或的区别"
+          "条件对象",
+          "作用域与例外",
+          "排他/非排他或"
         ],
         "do_not_merge_with": [
           "条件与原因",
-          "逻辑蕴涵与执行顺序",
+          "蕴涵与执行顺序",
           "仅当与只要"
         ],
         "symbols": [
@@ -76,26 +70,22 @@
           "建议"
         ],
         "triggers": [
-          "不得",
           "尚未",
           "不允许",
-          "not",
-          "must",
           "must not",
-          "may",
-          "should"
+          "shall not"
         ],
         "use_when": [
-          "原文包含事实否定、义务、许可或建议时，保留各自强度",
-          "¬只用于范围明确的命题否定；权限禁止优先保留禁止或MUST NOT"
+          "保留事实否定、义务、许可、建议各自强度",
+          "¬仅用于命题否定；权限禁止保留禁止/MUST NOT"
         ],
         "preserve": [
-          "否定谓词和作用对象",
-          "义务/许可/建议强度",
-          "例外条件"
+          "否定对象",
+          "模态强度",
+          "例外"
         ],
         "do_not_merge_with": [
-          "未执行与禁止执行",
+          "未执行与禁止",
           "允许与必须",
           "建议与要求"
         ],
@@ -129,18 +119,16 @@
           "empty set"
         ],
         "use_when": [
-          "原文明确对象属于集合或一个集合包含于另一集合",
-          "空集合符号仅用于已确定的集合语境"
+          "明确属于集合或子集关系时用集合符号",
+          "空集合仅用于确定集合语境"
         ],
         "preserve": [
-          "成员对象",
-          "集合名称",
-          "开放或封闭枚举边界"
+          "成员与集合名",
+          "开放/封闭边界"
         ],
         "do_not_merge_with": [
           "空集合与null",
-          "字段缺失与空字符串",
-          "工作于组织与集合成员"
+          "缺失与空串"
         ],
         "symbols": [
           {
@@ -177,36 +165,32 @@
           "阈值"
         ],
         "triggers": [
-          "之后",
-          "之前",
           "大于",
           "小于",
           "至少",
           "不超过",
-          "after",
-          "before",
           "greater than",
-          "at least"
+          "at least",
+          "less than"
         ],
         "use_when": [
-          "输出箭头时用周围短语明确数据流或时间顺序",
-          "数学比较需保留对象、单位及是否包含边界"
+          "箭头需周围短语明确数据流/时序",
+          "比较需保留对象、单位及边界包含性"
         ],
         "preserve": [
-          "关系类型",
-          "真实实体名称",
-          "顺序和成功条件",
-          "单位及比较边界"
+          "关系类型与实体",
+          "顺序与成功条件",
+          "单位及边界"
         ],
         "do_not_merge_with": [
-          "原因与时间先后",
-          "单向变化与双向等价",
-          "大于与大于等于"
+          "原因与先后",
+          "单向与双向",
+          "大于与>="
         ],
         "symbols": [
           {
-            "symbol": "→",
-            "meaning": "在上下文已明确的关系中表示方向；关系类型不清时须加短标签，不能把许可改成义务"
+            "symbol": "->",
+            "meaning": "在上下文已明确的关系中表示方向的ASCII写法；关系类型不清时须加短标签，不能把许可改成义务"
           },
           {
             "symbol": ">=",
@@ -224,7 +208,7 @@
           },
           {
             "input": "先校验签名，再检查订单归属，最后记录结果",
-            "output": "顺序: 校验签名→检查订单归属→记录结果"
+            "output": "顺序: 校验签名->检查订单归属->记录结果"
           }
         ]
       }
@@ -407,8 +391,6 @@
         ],
         "triggers": [
           "幂等",
-          "重试",
-          "retry",
           "idempotency"
         ],
         "use_when": [
@@ -574,29 +556,31 @@
         ],
         "triggers": [
           "caller",
-          "signature",
-          "route",
-          "inspect",
+          "callers",
+          "function signature",
+          "http route",
           "before modifying",
+          "before editing",
           "pre-edit",
+          "修改代码",
           "调用方",
-          "签名"
+          "函数签名",
+          "先检查"
         ],
         "use_when": [
-          "原文规范编程助手在改代码前必须核查调用方、签名、路由或既有测试"
+          "改代码前须先核查调用方、签名、路由或测试"
         ],
         "preserve": [
-          "核查对象（调用方/函数签名/HTTP路由/测试）",
-          "先读后改的顺序"
+          "核查对象与先读后改顺序"
         ],
         "do_not_merge_with": [
-          "先核查再修改与直接重构",
-          "建议参考与强制前置检查"
+          "强制前置检查与建议",
+          "先核查再改与直接重构"
         ],
         "examples": [
           {
-            "input": "Always inspect existing callers and tests before modifying any public function signature or HTTP route.",
-            "output": "pre-edit: inspect existing callers & tests before changing public func signature or HTTP route"
+            "input": "Inspect existing callers and tests before modifying any public signature or HTTP route.",
+            "output": "pre-edit: inspect callers & tests before changing signature/HTTP route"
           }
         ]
       },
@@ -610,29 +594,29 @@
         ],
         "triggers": [
           "scoped",
-          "unrelated",
+          "unrelated files",
           "reformat",
           "docstring",
-          "comment",
-          "unrelated files",
+          "existing comments",
           "最小改动",
-          "注释"
+          "注释",
+          "无关文件",
+          "文档字符串"
         ],
         "use_when": [
-          "原文限制代码修改仅作用于任务相关文件并禁止顺手格式化或删注释"
+          "修改限于任务文件，禁止无关格式化或删注释"
         ],
         "preserve": [
-          "任务范围限定",
-          "禁止重排无关文件与删既有注释/文档字符串的例外条件"
+          "范围限定与例外条件"
         ],
         "do_not_merge_with": [
-          "最小范围修改与禁止修复错误",
-          "保留既有注释与不写新文档"
+          "最小改动与禁修错",
+          "留既有注释与不写新文档"
         ],
         "examples": [
           {
-            "input": "Keep edits strictly scoped to files related to the task; do not reformat unrelated files or delete existing comments/docstrings.",
-            "output": "keep edits scoped to task files; do not reformat unrelated files or delete existing comments/docstrings"
+            "input": "Keep edits strictly scoped to task files; do not reformat unrelated files or delete existing comments/docstrings.",
+            "output": "scope edits to task files; forbid unrelated reformat or deleting comments/docstrings"
           }
         ]
       },
@@ -650,25 +634,25 @@
           "branch deletion",
           "destructive",
           "drop table",
-          "rollback",
           "高危操作",
-          "强推"
+          "强推",
+          "不可逆",
+          "删分支"
         ],
         "use_when": [
-          "原文限制破坏性 Git、数据库或不可逆运维命令必须先获明确确认"
+          "破坏性Git/数据库/不可逆命令须先明确确认"
         ],
         "preserve": [
-          "精确命令名与参数（如 git reset --hard、push --force）",
-          "仅在用户明确确认/要求时放行的例外条件"
+          "精确命令与放行例外"
         ],
         "do_not_merge_with": [
-          "需确认才可执行与绝对禁止",
+          "需确认才可与绝对禁止",
           "禁止与建议避免"
         ],
         "examples": [
           {
             "input": "Never run destructive git commands such as git reset --hard, push --force, or branch deletion without explicit user confirmation.",
-            "output": "never run destructive git (git reset --hard, push --force, branch deletion) without explicit user confirmation"
+            "output": "forbid git reset --hard / push --force / branch deletion without explicit confirmation"
           }
         ]
       },
@@ -684,28 +668,28 @@
           "unit test",
           "linter",
           "test suite",
-          "observed",
-          "exact",
-          "verify",
+          "observed output",
+          "pass counts",
           "regression",
           "单测",
-          "真实输出"
+          "单元测试",
+          "真实输出",
+          "实测"
         ],
         "use_when": [
-          "原文要求修改后运行测试/检查工具并如实汇报实测结果、禁止虚构通过计数"
+          "改后跑检查并仅报实测计数，禁虚构通过"
         ],
         "preserve": [
-          "必跑检查项（如 unit test suite、linter）",
-          "仅报告精确观测计数的诚实边界"
+          "必跑检查项与诚实边界"
         ],
         "do_not_merge_with": [
-          "执行验证与假设通过",
-          "局部筛选测试与全量通过"
+          "实测与假设通过",
+          "筛选测试与全量通过"
         ],
         "examples": [
           {
             "input": "After editing code, run the full unit test suite and linter, and report only exact observed output counts.",
-            "output": "post-edit: run full unit test suite & linter; report only exact observed counts"
+            "output": "post-edit: run full unit tests & linter; report exact observed counts only"
           }
         ]
       },
@@ -715,36 +699,38 @@
         "aliases": [
           "redact secrets",
           "tool timeout",
-          "idempotency"
+          "tool budget"
         ],
         "triggers": [
           "api key",
+          "api keys",
           "jwt",
           "credentials",
           "redact",
           "secret",
-          "tool",
-          "timeout",
+          "secrets",
+          "tool timeout",
           "mcp",
-          "token",
+          "env:var",
           "密钥",
-          "脱敏"
+          "脱敏",
+          "凭据",
+          "令牌"
         ],
         "use_when": [
-          "原文规定禁止提交或记录密钥/令牌，或约束工具路由、超时与重试上限"
+          "禁提交/记录明文密钥，或约束工具超时与重试"
         ],
         "preserve": [
-          "敏感凭据类型（API keys、JWT tokens、database credentials 等）",
-          "工具名称、超时阈值、重试次数与幂等键"
+          "凭据类型与工具/超时/重试上限"
         ],
         "do_not_merge_with": [
-          "脱敏日志与禁止记录任何日志",
+          "脱敏与禁记日志",
           "重试上限与单次超时"
         ],
         "examples": [
           {
             "input": "Never commit secrets, API keys, JWT tokens, or database credentials; redact them immediately if spotted in logs.",
-            "output": "never commit secrets/API keys/JWT tokens/DB credentials; redact immediately if seen in logs"
+            "output": "forbid committing secrets/API keys/JWTs/DB credentials; redact immediately in logs"
           }
         ]
       }

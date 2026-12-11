@@ -12,7 +12,7 @@ import (
 // Code and recognizable technical tokens are hard guards. Ordinary quoted
 // descriptions, unmarked commands and ambiguous paths still need model review.
 var codeDelimiterRegex = regexp.MustCompile("`+|~{3,}")
-var technicalTokenRegex = regexp.MustCompile("(?:[A-Za-z][A-Za-z0-9+.-]*://|[A-Za-z]:[\\\\/]|\\.\\.?/|~/|/)[A-Za-z0-9._~!$&*+,;=:@%/?#\\\\-]+|[A-Za-z0-9_.-]+(?:[\\\\/][A-Za-z0-9_.-]+)*[\\\\/][A-Za-z0-9_.-]+\\.[A-Za-z0-9_-]+|[A-Za-z_][A-Za-z0-9_]*")
+var technicalTokenRegex = regexp.MustCompile("(?:[A-Za-z][A-Za-z0-9+.-]*://|[A-Za-z]:[\\\\/]|\\.\\.?/|~/|/)[A-Za-z0-9._~!$&*+,;=:@%/?#\\\\-]+|[A-Za-z0-9_.-]+(?:[\\\\/][A-Za-z0-9_.-]+)*[\\\\/][A-Za-z0-9_.-]+\\.[A-Za-z0-9_-]+|[A-Za-z]+\\d+(?:\\.\\d+)+|[A-Za-z_][A-Za-z0-9_]*")
 var technicalHeaderRegex = regexp.MustCompile(`\bX-[A-Z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+\b|\bX-[A-Z][A-Za-z0-9]{2,}\b`)
 var technicalCLIFlagRegex = regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])(--[A-Za-z][A-Za-z0-9_-]+)`)
 
@@ -104,15 +104,19 @@ func technicalTokens(s string) map[string]bool {
 		token := s[start:end]
 		isPath := strings.ContainsAny(token, "/\\")
 		if isPath {
-			if end < len(s) {
-				r, _ := utf8.DecodeRuneInString(s[end:])
-				if r > unicode.MaxASCII && unicode.IsLetter(r) {
-					continue // The end of a mixed-script path is lexically ambiguous.
-				}
-			}
 			// Bare prose may place punctuation immediately after a path. Quoted
 			// strings and code separately preserve any literal trailing punctuation.
 			token = strings.TrimRight(token, ".,;")
+			if strings.HasSuffix(token, ":") {
+				trail := len(s) == end
+				if !trail {
+					r, _ := utf8.DecodeRuneInString(s[end:])
+					trail = unicode.IsSpace(r) || r > unicode.MaxASCII || strings.ContainsRune(".,;", r)
+				}
+				if trail {
+					token = strings.TrimRight(strings.TrimSuffix(token, ":"), ".,;")
+				}
+			}
 			if strings.HasPrefix(token, "/") && strings.Count(token, "/") == 1 && !strings.Contains(token, ".") {
 				continue // Bare /name can also be division; leave it to model review.
 			}
@@ -121,7 +125,7 @@ func technicalTokens(s string) map[string]bool {
 			case "KiB", "MiB", "GiB", "TiB", "PiB":
 				continue // Binary byte units are validated together with their numeric values.
 			}
-			identifier := strings.Contains(strings.Trim(token, "_"), "_")
+			identifier := strings.Contains(strings.Trim(token, "_"), "_") || strings.ContainsRune(token, '.')
 			for i := 1; i < len(token); i++ {
 				identifier = identifier || token[i-1] >= 'a' && token[i-1] <= 'z' && token[i] >= 'A' && token[i] <= 'Z'
 			}
@@ -179,7 +183,9 @@ func containsLiteral(s, literal string) bool {
 			return false
 		}
 		start, end := offset+found, offset+found+len(literal)
+		dotVersionCont := strings.ContainsRune(literal, '.') && end+1 < len(s) && s[end] == '.' && s[end+1] >= '0' && s[end+1] <= '9'
 		if (start == 0 || !isASCIIIdentifier(literal[0]) || !isASCIIIdentifier(s[start-1])) &&
+			!dotVersionCont &&
 			(end == len(s) || !isASCIIIdentifier(literal[len(literal)-1]) || !isASCIIIdentifier(s[end])) {
 			return true
 		}
@@ -212,6 +218,7 @@ func containsTechnicalToken(s, token string) bool {
 			(s[start-1] == ':' && !strings.HasPrefix(token, "/") && !strings.HasPrefix(token, "\\"))
 		rightOK := end == len(s) || s[end] >= 0x80 ||
 			strings.ContainsRune(rightDelims, rune(s[end])) ||
+			(s[end] == ':' && (end+1 == len(s) || s[end+1] >= 0x80 || isRE2Space(s[end+1]))) ||
 			(s[end] == '.' && (end+1 == len(s) || s[end+1] >= 0x80 || strings.ContainsRune(dotFollowDelims, rune(s[end+1]))))
 		if leftOK && rightOK {
 			return true
@@ -326,7 +333,7 @@ func checkDeterministicInvariants(orig, comp string, requiredKeywords []string) 
 		}
 	}
 
-	candidateClauses := constraintClauses(comp)
+	candidateClauses := constraintClausesInvariant(comp)
 	type modalClauseKey struct {
 		body  string
 		scope string
@@ -344,7 +351,7 @@ func checkDeterministicInvariants(orig, comp string, requiredKeywords []string) 
 		}
 		kinds[candidate.Kind] = true
 	}
-	for _, original := range constraintClauses(orig) {
+	for _, original := range constraintClausesInvariant(orig) {
 		if original.Kind == "ambiguous" || !original.ScopeKnown {
 			continue
 		}

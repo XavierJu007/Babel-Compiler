@@ -226,3 +226,47 @@ func TestTechnicalTokenBoundariesAcrossSlashAndCJK(t *testing.T) {
 		})
 	}
 }
+
+func TestBilingualQuotedContextAndFieldTargets(t *testing.T) {
+	for _, tc := range []struct{ name, source, equiv, mutated string }{
+		{
+			name:    "chinese status wei colon",
+			source:  "状态码为：“OK”。",
+			equiv:   `状态码="OK"`,
+			mutated: "状态码为：“ERR”。",
+		},
+		{
+			name:    "chinese return wei colon",
+			source:  "返回为：「PASS」。",
+			equiv:   `返回="PASS"`,
+			mutated: "返回为：「FAIL」。",
+		},
+		{
+			name:    "english return is colon",
+			source:  `return is: "ERR"`,
+			equiv:   `return "ERR"`,
+			mutated: `return is: "OK"`,
+		},
+		{
+			name:    "chinese cjk target field",
+			source:  `将 "unknown" 写入备注字段。`,
+			equiv:   `备注字段="unknown"`,
+			mutated: `将 "empty" 写入备注字段。`,
+		},
+		{
+			name:    "backtick target field",
+			source:  "将 \"0\" 写入 `status`。",
+			equiv:   "`status`=\"0\"",
+			mutated: "将 \"1\" 写入 `status`。",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if issues := checkLiteralInvariants(tc.source, tc.equiv); len(issues) != 0 {
+				t.Fatalf("equivalent quoted literal rejected: %v", issues)
+			}
+			if issues := checkLiteralInvariants(tc.source, tc.mutated); len(issues) == 0 {
+				t.Fatalf("mutated fixed quoted literal escaped guard: %q -> %q", tc.source, tc.mutated)
+			}
+		})
+	}
+}

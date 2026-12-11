@@ -171,6 +171,18 @@ func TestComposeDialectSelectsEnglishPromptForPureEnglish(t *testing.T) {
 			t.Fatalf("English compiler prompt contained Han character: %q", r)
 		}
 	}
+	enWithDomains, err := composeDialect("", []string{"api-contract", "application-security"}, "POST /orders must use READ-ONLY mode and handle null payloads.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, zhKey := range []string{`"公开表达"`, `"适用条件"`, `"原文有则保留"`, `"不可混淆"`, `"公开符号"`, `"示例"`, `"use_when"`, `"preserve"`, `"do_not_merge"`} {
+		if strings.Contains(enWithDomains.Guidance, zhKey) {
+			t.Fatalf("English-only domain_guidance leaked Chinese key/field %s: %s", zhKey, enWithDomains.Guidance)
+		}
+	}
+	if !strings.Contains(enWithDomains.Guidance, `"canonical":`) {
+		t.Fatalf("expected English canonical key in English-only guidance, got: %s", enWithDomains.Guidance)
+	}
 	zh, err := composeDialect("", nil, "Always validate HMAC 签名并检查时间戳。")
 	if err != nil {
 		t.Fatal(err)

@@ -66,6 +66,21 @@ func listPrefixLen(s string) int {
 	if len(s) < 2 {
 		return 0
 	}
+	if strings.HasPrefix(s, "（") {
+		j := len("（")
+		digitStart := j
+		for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+			j++
+		}
+		if j > digitStart && strings.HasPrefix(s[j:], "）") {
+			j += len("）")
+			for j < len(s) && isRE2ASCIIWhitespace(s[j]) {
+				j++
+			}
+			return j
+		}
+		return 0
+	}
 	i := 0
 	switch s[0] {
 	case '-', '*', '+':
@@ -76,6 +91,13 @@ func listPrefixLen(s string) int {
 		}
 		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
 			i++
+		}
+		if i < len(s) && strings.HasPrefix(s[i:], "、") {
+			i += len("、")
+			for i < len(s) && isRE2ASCIIWhitespace(s[i]) {
+				i++
+			}
+			return i
 		}
 		if i >= len(s) || (s[i] != '.' && s[i] != ')') {
 			return 0
@@ -171,14 +193,26 @@ var localBoilerplateRules = []localBoilerplateRule{
 	{prefix: "At this point in time ", replacement: "Now ", lineStart: true, caseFold: true},
 	{prefix: "需要注意的是，", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "需要注意的是,", replacement: "", lineStart: true, caseFold: false},
+	{prefix: "需要注意的是：", replacement: "", lineStart: true, caseFold: false},
+	{prefix: "需要注意的是:", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "需要提醒的是，", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "需要提醒的是,", replacement: "", lineStart: true, caseFold: false},
+	{prefix: "需要提醒的是：", replacement: "", lineStart: true, caseFold: false},
+	{prefix: "需要提醒的是:", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "请注意，", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "请注意,", replacement: "", lineStart: true, caseFold: false},
+	{prefix: "请注意：", replacement: "", lineStart: true, caseFold: false},
+	{prefix: "请注意:", replacement: "", lineStart: true, caseFold: false},
+	{prefix: "温馨提示，", replacement: "", lineStart: true, caseFold: false},
+	{prefix: "温馨提示,", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "温馨提示：", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "温馨提示:", replacement: "", lineStart: true, caseFold: false},
+	{prefix: "友情提示，", replacement: "", lineStart: true, caseFold: false},
+	{prefix: "友情提示,", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "友情提示：", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "友情提示:", replacement: "", lineStart: true, caseFold: false},
+	{prefix: "特别说明，", replacement: "", lineStart: true, caseFold: false},
+	{prefix: "特别说明,", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "特别说明：", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "特别说明:", replacement: "", lineStart: true, caseFold: false},
 	{prefix: " in order to ", replacement: " to ", lineStart: false, caseFold: false},
@@ -660,6 +694,11 @@ func stripUnmaskedBoilerplatePassBounds(line string, lineMask []bool, allowCapit
 			continue
 		}
 		rep := rule.replacement
+		if rep == "" {
+			for candEnd < len(line) && (line[candEnd] == ' ' || line[candEnd] == '\t') && !lineMask[candEnd] {
+				candEnd++
+			}
+		}
 		if rule.caseFold && rep != "" && line[candStart] >= 'a' && line[candStart] <= 'z' && rep[0] >= 'A' && rep[0] <= 'Z' {
 			if candStart > 0 || !allowCapitalizeAt0 {
 				rep = string(rep[0]+('a'-'A')) + rep[1:]

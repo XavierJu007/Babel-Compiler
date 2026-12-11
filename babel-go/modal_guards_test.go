@@ -103,3 +103,63 @@ func TestCoordinatedProhibitionSwallowingPermissionRejected(t *testing.T) {
 		t.Fatal("coordinated prohibition swallowing an explicit permission was not rejected")
 	}
 }
+
+func TestBilingualModalGuardsWuXuEmbeddedModifiersAndCoordination(t *testing.T) {
+	for _, tc := range []struct{ name, source, equiv, mutated string }{
+		{
+			name:    "wu xu exemption",
+			source:  "普通变更无须审批。",
+			equiv:   "普通变更免审批。",
+			mutated: "普通变更必须审批。",
+		},
+		{
+			name:    "embedded modifier with jin",
+			source:  "必须使用不可变对象；禁止使用未签名对象。",
+			equiv:   "必须使用不可变对象；禁使用未签名对象。",
+			mutated: "必须使用不可变对象；允许使用未签名对象。",
+		},
+		{
+			name:    "jinyong protocol vs yunxu",
+			source:  "禁用TLS1.2。",
+			equiv:   "TLS1.2不可启用。",
+			mutated: "允许TLS1.2。",
+		},
+		{
+			name:    "coordinated huo",
+			source:  "禁止修改或删除生产数据。",
+			equiv:   "禁修改/删除生产数据。",
+			mutated: "禁止修改生产数据；允许删除生产数据。",
+		},
+		{
+			name:    "two rune coordinated items",
+			source:  "禁止读取、写入、删除。",
+			equiv:   "禁止读取；禁止写入；禁止删除。",
+			mutated: "禁止读取；允许写入；禁止删除。",
+		},
+		{
+			name:    "cjk prefixed short prohibit",
+			source:  "生产禁直接重置。",
+			equiv:   "生产禁止直接重置。",
+			mutated: "生产允许直接重置。",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if issues := checkDeterministicInvariants(tc.source, tc.equiv, nil); len(issues) != 0 {
+				t.Fatalf("equivalent modal expression rejected: %v", issues)
+			}
+			if issues := checkDeterministicInvariants(tc.source, tc.mutated, nil); len(issues) == 0 {
+				t.Fatalf("mutated modal expression escaped guard: %q -> %q", tc.source, tc.mutated)
+			}
+		})
+	}
+
+	// Compound 禁 words like 封禁/解禁/门禁 must not trigger false short-prohibit conflicts.
+	for _, benign := range []string{
+		"解除封禁后允许修改配置。",
+		"门禁校验通过后允许进入。",
+	} {
+		if issues := checkDeterministicInvariants(benign, benign, nil); len(issues) != 0 {
+			t.Fatalf("compound 禁 triggered self-conflict: %v", issues)
+		}
+	}
+}

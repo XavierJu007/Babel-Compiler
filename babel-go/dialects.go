@@ -176,6 +176,8 @@ func computeDialectPromptHash(promptBytes []byte, guidance string, packs []Domai
 			_, _ = state.h.Write(pack.fingerprintBytes)
 		} else if pack.fingerprint != "" {
 			writeStringHashed(state, pack.fingerprint)
+		} else {
+			writeStringHashed(state, prepareDomainPack(pack).fingerprint)
 		}
 	}
 	_, _ = state.h.Write(dialectHashCloseBracket)

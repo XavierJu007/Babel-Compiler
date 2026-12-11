@@ -166,3 +166,47 @@ func TestLiteralGuardsProtectHeadersAndCLIFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestLiteralGuardsMixedCJKVersionsPathsAndTrailingColons(t *testing.T) {
+	for _, tc := range []struct{ name, source, equiv, mutated string }{
+		{
+			name:    "version token adjacent to CJK",
+			source:  "必须使用v2.1版本接口。",
+			equiv:   "须用 v2.1 version。",
+			mutated: "必须使用v2.2版本接口。",
+		},
+		{
+			name:    "version suffix boundary",
+			source:  "必须使用v2.1版本接口。",
+			equiv:   "必须使用v2.1。",
+			mutated: "必须使用v2.1.3版本接口。",
+		},
+		{
+			name:    "protocol token adjacent to CJK",
+			source:  "必须启用TLS1.3协议。",
+			equiv:   "须启用 TLS1.3。",
+			mutated: "必须启用TLS1.2协议。",
+		},
+		{
+			name:    "path adjacent to CJK suffix",
+			source:  "请调用/api/v1/users接口获取列表。",
+			equiv:   "调 /api/v1/users 获取列表。",
+			mutated: "请调用/api/v2/orders接口获取列表。",
+		},
+		{
+			name:    "path with trailing prose colon",
+			source:  "接口 /api/v1/users: 必须鉴权。",
+			equiv:   "接口 /api/v1/users：必须鉴权。",
+			mutated: "接口 /api/v2/users: 必须鉴权。",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if issues := checkDeterministicInvariants(tc.source, tc.equiv, nil); len(issues) != 0 {
+				t.Fatalf("equivalent bilingual literal rejected: %v", issues)
+			}
+			if issues := checkDeterministicInvariants(tc.source, tc.mutated, nil); len(issues) == 0 {
+				t.Fatalf("mutated bilingual literal escaped guard: %q -> %q", tc.source, tc.mutated)
+			}
+		})
+	}
+}

@@ -11,9 +11,9 @@ import (
 // Boundaries are inspected without consuming separators, so adjacent values such
 // as "1,2,3" are all checked. These are lexical guards, not relation proofs.
 var standaloneNumRegex = regexp.MustCompile(`[+-]?\d+(?:\.\d+)*(?:[eE][+-]?\d+)?%?`)
-var numberUnitRegex = regexp.MustCompile(`(?i)^\s*(milliseconds?|seconds?|minutes?|hours?|days?|weeks?|months?|years?|bytes?|reqs/s|req/s|ops/s|次/秒|次/s|kbps|mbps|gbps|bps|qps|rps|tps|rpm|fps|khz|mhz|ghz|reqs|req|hz|px|pt|rem|em|ms|min|sec|kib|mib|gib|tib|kb|mb|gb|tb|usd|cny|rmb|eur|gbp|jpy|°c|°f|℃|℉|s|h|d|b|毫秒|分钟|小时|字节|个月|周|年|秒|天|次|(?:千|万|亿)?元)`)
+var numberUnitRegex = regexp.MustCompile(`(?i)^\s*(milliseconds?|seconds?|minutes?|hours?|days?|weeks?|months?|years?|bytes?|reqs/s|req/s|ops/s|reqs/min|req/min|reqs/h|req/h|次/秒|次/s|次/分钟|次/min|次/小时|次/h|次/天|次/d|kbps|mbps|gbps|bps|qps|rps|tps|rpm|fps|khz|mhz|ghz|reqs|req|hz|px|pt|rem|em|ms|min|sec|kib|mib|gib|tib|kb|mb|gb|tb|usd|cny|rmb|eur|gbp|jpy|°c|°f|℃|℉|s|h|d|b|毫秒|分钟|小时|字节|个月|周|年|秒|天|次|(?:千|万|亿)?元)`)
 var perSecondPrefixRE = regexp.MustCompile(`(?i)(?:每秒|per\s+second|/\s*s)$`)
-var numberOperatorRegex = regexp.MustCompile(`(?i)([<>=!≤≥≠+\-]+|大于(?:或)?等于|小于(?:或)?等于|不低于|不少于|至少|未超过|不超过|不高于|至多|超过|高于|大于|低于|小于|等于|\b(?:at\s+least|at\s+most|no\s+less\s+than|no\s+more\s+than|greater\s+than(?:\s+or\s+equal\s+to)?|less\s+than(?:\s+or\s+equal\s+to)?|more\s+than|fewer\s+than))\s*$`)
+var numberOperatorRegex = regexp.MustCompile(`(?i)([<>=!≤≥≠+\-]+|大于(?:或)?等于|小于(?:或)?等于|不低于|不少于|不小于|至少|未超过|不得超过|不超过|不高于|不大于|至多|最多|超过|高于|大于|低于|小于|等于|\b(?:at\s+least|at\s+most|no\s+less\s+than|no\s+more\s+than|greater\s+than(?:\s+or\s+equal\s+to)?|less\s+than(?:\s+or\s+equal\s+to)?|more\s+than|fewer\s+than))\s*$`)
 var numberTrailingOperatorRegex = regexp.MustCompile(`^\s*([<>=!≤≥≠+\-]+)`)
 
 type numberOccurrence struct {
@@ -129,6 +129,7 @@ func adjacentNumberSubjectWithLoc(prefix, op string, opStart int) string {
 		return ""
 	}
 	beforeOp := strings.TrimSpace(prefix[:opStart])
+	beforeOp = strings.TrimSpace(strings.TrimRight(beforeOp, "`\"'"))
 	if beforeOp == "" {
 		return ""
 	}
@@ -188,9 +189,9 @@ func isASCIIIdentifier(b byte) bool {
 
 func normalizeNumberOperator(op string) string {
 	switch strings.ToLower(strings.Join(strings.Fields(op), " ")) {
-	case "≥", "不低于", "不少于", "至少", "大于等于", "大于或等于", "at least", "no less than", "greater than or equal to":
+	case "≥", "不低于", "不少于", "不小于", "至少", "大于等于", "大于或等于", "at least", "no less than", "greater than or equal to":
 		return ">="
-	case "≤", "未超过", "不超过", "不高于", "至多", "小于等于", "小于或等于", "at most", "no more than", "less than or equal to":
+	case "≤", "未超过", "不得超过", "不超过", "不高于", "不大于", "至多", "最多", "小于等于", "小于或等于", "at most", "no more than", "less than or equal to":
 		return "<="
 	case "≠":
 		return "!="
@@ -333,6 +334,9 @@ func adjacentNumberOperator(before, after string) string {
 }
 
 func normalizeNumberUnit(unit string) string {
+	if unit == "B" {
+		return "byte"
+	}
 	switch strings.ToLower(unit) {
 	case "millisecond", "milliseconds", "ms", "毫秒":
 		return "ms"
@@ -366,6 +370,12 @@ func normalizeNumberUnit(unit string) string {
 		return "°F"
 	case "req/s", "reqs/s", "qps", "rps", "次/秒", "次/s":
 		return "req/s"
+	case "req/min", "reqs/min", "rpm", "次/分钟", "次/min":
+		return "req/min"
+	case "req/h", "reqs/h", "次/小时", "次/h":
+		return "req/h"
+	case "次/天", "次/d":
+		return "req/d"
 	default:
 		return unit // Case can distinguish bytes from bits; do not fold it.
 	}
@@ -513,12 +523,15 @@ func numberOccurrencesWithMask(s string, maskPtr *[]bool) []numberOccurrence {
 				unitLimit--
 			}
 		}
+		unitAdjacent := false
 		if idx := numberUnitRegex.FindStringSubmatchIndex(s[end:unitLimit]); len(idx) >= 4 {
 			unit = s[end+idx[2] : end+idx[3]]
 			unitEnd = end + idx[1]
+			unitAdjacent = idx[2] == 0
 			if unitEnd < len(s) && isASCIIIdentifier(s[unitEnd]) {
 				unit = ""
 				unitEnd = end
+				unitAdjacent = false
 			}
 		}
 		if end < len(s) && isASCIIIdentifier(s[end]) && unit == "" {
@@ -543,7 +556,16 @@ func numberOccurrencesWithMask(s string, maskPtr *[]bool) []numberOccurrence {
 		op, opStart, trimEnd := adjacentNumberOperatorWithLoc(prefix, suffix)
 		subject := adjacentNumberSubjectWithLoc(prefix, op, opStart)
 		normUnit := normalizeNumberUnit(unit)
-		if normUnit == "次" && (strings.Contains(prefix, "每秒") || strings.Contains(prefix, "/") || containsASCIIFold(prefix, "per")) {
+		if unitAdjacent && unit == "D" {
+			if unitEnd < len(s) {
+				r, _ := utf8.DecodeRuneInString(s[unitEnd:])
+				if unicode.Is(unicode.Han, r) || (r >= 'A' && r <= 'Z') || unicode.IsSpace(r) {
+					normUnit = "D"
+				}
+			}
+		}
+		if normUnit == "次" {
+			localPrefix := localClausePrefix(prefix)
 			var prefixTrimmed string
 			trailingNonASCII := false
 			if trimEnd > 0 && prefix[trimEnd-1] >= utf8.RuneSelf {
@@ -558,8 +580,13 @@ func numberOccurrencesWithMask(s string, maskPtr *[]bool) []numberOccurrence {
 			} else {
 				prefixTrimmed = strings.TrimSpace(prefix)
 			}
-			if strings.HasSuffix(prefixTrimmed, "每秒") || perSecondPrefixRE.MatchString(prefixTrimmed) {
+			switch {
+			case strings.Contains(localPrefix, "每秒") || strings.Contains(localPrefix, "每s") || perSecondPrefixRE.MatchString(prefixTrimmed):
 				normUnit = "req/s"
+			case strings.Contains(localPrefix, "每分钟") || strings.Contains(localPrefix, "每分") || strings.Contains(localPrefix, "每min"):
+				normUnit = "req/min"
+			case strings.Contains(localPrefix, "每小时") || strings.Contains(localPrefix, "每h"):
+				normUnit = "req/h"
 			}
 		}
 		result = append(result, numberOccurrence{Value: s[start:end], Operator: op, Unit: normUnit, Subject: subject})

@@ -911,6 +911,44 @@ func TestLocalCompressBoilerplateCaseFoldAndWrappedContinuation(t *testing.T) {
 	}
 }
 
+func TestLocalCompressChineseBoilerplatePunctuationSpacingAndCJKLists(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"ascii comma space trim", "请注意, 严禁写入生产数据", "严禁写入生产数据"},
+		{"ascii colon space trim", "特别说明: 禁止删除审计日志", "禁止删除审计日志"},
+		{"bullet space trim", "- 请注意, 严禁写入生产数据", "- 严禁写入生产数据"},
+		{"cjk enumeration prefix", "1、请注意，禁止删除审计日志", "1、禁止删除审计日志"},
+		{"cjk paren number prefix", "（1）特别说明: 禁止删除审计日志", "（1）禁止删除审计日志"},
+		{"xuyaozhuyi colon", "需要注意的是：不得跳过审批", "不得跳过审批"},
+		{"xuyaotixing colon", "需要提醒的是: 不得跳过审批", "不得跳过审批"},
+		{"qingzhuyi colon", "请注意：不得跳过审批", "不得跳过审批"},
+		{"wenxin comma", "温馨提示，不得跳过审批", "不得跳过审批"},
+		{"youqing comma", "友情提示, 不得跳过审批", "不得跳过审批"},
+		{"tebie comma", "特别说明，不得跳过审批", "不得跳过审批"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			comp, _, _, changed := localCompressDeterministic(tc.in, "o200k_base", nil)
+			if !changed || comp != tc.want {
+				t.Fatalf("localCompressDeterministic(%q) = (%q, %v); want (%q, true)", tc.in, comp, changed, tc.want)
+			}
+			if comp2, _, _, ch2 := localCompressDeterministic(comp, "o200k_base", nil); ch2 || comp2 != comp {
+				t.Fatalf("not idempotent on %q: (%q, %v)", comp, comp2, ch2)
+			}
+			descComp, descChanged := localCompactToolDescription(tc.in)
+			if !descChanged || descComp != tc.want {
+				t.Fatalf("localCompactToolDescription(%q) = (%q, %v); want (%q, true)", tc.in, descComp, descChanged, tc.want)
+			}
+			if descComp2, descCh2 := localCompactToolDescription(descComp); descCh2 || descComp2 != descComp {
+				t.Fatalf("tool desc not idempotent on %q: (%q, %v)", descComp, descComp2, descCh2)
+			}
+		})
+	}
+}
+
 
 
 
