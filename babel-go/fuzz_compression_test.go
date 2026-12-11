@@ -37,6 +37,8 @@ func FuzzLocalCompressDeterministic(f *testing.F) {
 		{"<rules>\n\nPlease make sure to always preserve `API_KEY` and never exceed 100ms.\n\n</rules>", 0, "API_KEY"},
 		{"中文约束：请勿修改   `max_tokens=2048`   或者   「严格模式」。\n\n\n第一行  \n第二行", 1, ""},
 		{"- item 1\n    - nested item   with   spaces\n        - deep   item", 0, ""},
+		{"值得注意的是：请务必使用v2.1版本调用 `/api/v1/orders`，单租户限流不大于 50 次/秒，无须额外人工审批。\n1、请注意，禁止跳过 `go test -race`。\n2、超时时间不大于 30 秒，且重试次数不大于 3 次。", 1, "v2.1"},
+		{"1、需要注意的是：生产集群节点数不大于 16 个，无须重启 `gateway` 服务。\n2、请使用v2.1版本接口并保持 `TLS1.3`。", 2, ""},
 	}
 	for _, s := range seeds {
 		f.Add(s.text, s.encSel, s.keyword)
@@ -163,6 +165,79 @@ func FuzzDistillToolResultDeterministic(f *testing.F) {
 
 	singleLineHuge := strings.Repeat("0123456789abcdef", 200)
 
+	// Wave 23 seeds: Python traceback w/ code snippets + carets, webpack/vite stack,
+	// 60-item JSON array w/ buried CrashLoopBackOff, kubectl pods, psql aligned table, npm/cargo.
+	var pyTrace strings.Builder
+	pyTrace.WriteString("Traceback (most recent call last):\n")
+	pyTrace.WriteString("  File \"/app/src/orders/checkout.py\", line 84, in charge_order\n")
+	pyTrace.WriteString("    return self.send(request, auth=auth)\n")
+	pyTrace.WriteString("           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n")
+	for i := 0; i < 14; i++ {
+		fmt.Fprintf(&pyTrace, "  File \"/app/.venv/lib/python3.12/site-packages/starlette/routing_%02d.py\", line %d, in handle\n", i, 100+i*10)
+		pyTrace.WriteString("    return await self.app(scope, receive, send)\n")
+		pyTrace.WriteString("           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n")
+	}
+	pyTrace.WriteString("  File \"/app/src/api/routes.py\", line 42, in create_order\n")
+	pyTrace.WriteString("    return charge_order(req)\n")
+	pyTrace.WriteString("           ^^^^^^^^^^^^^^^^^\n")
+	pyTrace.WriteString("RuntimeError: order checkout failed for order_id=ord_98765\n")
+
+	webpackStack := strings.Join([]string{
+		"TypeError: Cannot read properties of undefined (reading 'userId')",
+		"    at CheckoutPage (/app/src/pages/checkout.tsx:18:5)",
+		"    at renderWithHooks (webpack-internal:///./node_modules/react-dom/cjs/react-dom.development.js:15486:18)",
+		"    at mountIndeterminateComponent (webpack://next-app/./dist/chunk-abc.js:4102:11)",
+		"    at callCallback (http://localhost:5173/deps/.vite/chunk-XYZ.js:120:9)",
+		"    at runLoader (/app/.next/server/chunks/842.js:55:3)",
+		"    at invokeHook (/repo/.pnpm/react@18.3.1/index.js:88:12)",
+		"    at submitOrder (/app/src/api/submit.ts:91:4)",
+	}, "\n")
+
+	arr60 := make([]map[string]any, 60)
+	for i := 0; i < 60; i++ {
+		item := map[string]any{
+			"name":        fmt.Sprintf("pod-%03d", i),
+			"namespace":   "prod-billing",
+			"status":      "Running",
+			"http_status": 200,
+			"ok":          true,
+			"image":       "ghcr.io/acme/billing-worker:v2.4.1-sha256-abcdef1234567890",
+		}
+		if i == 23 {
+			item["status"] = "CrashLoopBackOff"
+			item["reason"] = "OOMKilled_exit_137"
+		}
+		if i == 41 {
+			item["ok"] = false
+			item["http_status"] = 503
+			item["error"] = "upstream_connection_refused"
+		}
+		arr60[i] = item
+	}
+	arr60Bytes, _ := json.MarshalIndent(arr60, "", "  ")
+
+	var kubectlSeed strings.Builder
+	kubectlSeed.WriteString("NAME                                READY   STATUS             RESTARTS      AGE\n")
+	for i := 0; i < 50; i++ {
+		ready, status, restarts := "1/1", "Running", "0"
+		if i == 26 {
+			ready, status, restarts = "0/1", "CrashLoopBackOff", "19 (1m ago)"
+		}
+		fmt.Fprintf(&kubectlSeed, "billing-worker-%03d-7d8f9c6b4-xyz   %s     %-16s   %-11s   4d\n", i, ready, status, restarts)
+	}
+
+	var psqlSeed strings.Builder
+	psqlSeed.WriteString(" id |         email          |   status   |          created_at\n")
+	psqlSeed.WriteString("----+------------------------+------------+-------------------------------\n")
+	for i := 1; i <= 50; i++ {
+		st := "active"
+		if i == 25 {
+			st = "error"
+		}
+		fmt.Fprintf(&psqlSeed, " %2d | user%03d@example.com    | %-10s | 2026-12-01 10:00:%02d+00\n", i, i, st, i%60)
+	}
+	psqlSeed.WriteString("(50 rows)\n")
+
 	f.Add(ndjsonSeed, uint8(0), uint8(0))
 	f.Add(ndjsonSeed, uint8(1), uint8(1))
 	f.Add(string(bigArrBytes), uint8(1), uint8(0))
@@ -171,6 +246,11 @@ func FuzzDistillToolResultDeterministic(f *testing.F) {
 	f.Add(singleLineHuge, uint8(0), uint8(1))
 	f.Add("short output", uint8(0), uint8(0))
 	f.Add("\x1b[32mStep 1\r\x1b[33mStep 2\r\x1b[0m\n"+ndjsonSeed, uint8(1), uint8(0))
+	f.Add(pyTrace.String(), uint8(1), uint8(0))
+	f.Add(webpackStack, uint8(1), uint8(1))
+	f.Add(string(arr60Bytes), uint8(1), uint8(0))
+	f.Add(kubectlSeed.String(), uint8(1), uint8(0))
+	f.Add(psqlSeed.String(), uint8(2), uint8(0))
 
 	f.Fuzz(func(t *testing.T, original string, encSel, modeSel uint8) {
 		enc := fuzzEncodingFromSelector(encSel)
@@ -370,5 +450,21 @@ func TestScanBalancedJSONPathologicalLinearBounds(t *testing.T) {
 				t.Fatalf("expected depth cap hit: ok=%v limitHit=%v steps=%d", ok, limitHit, steps)
 			}
 		})
+	}
+}
+
+func TestFuzzCompressionWave23Seeds(t *testing.T) {
+	cjk := "值得注意的是：请务必使用v2.1版本调用 `/api/v1/orders`，单租户限流不大于 50 次/秒，无须额外人工审批。\n1、请注意，禁止跳过 `go test -race`。\n2、超时时间不大于 30 秒，且重试次数不大于 3 次。"
+	comp, oTok, cTok, changed := localCompressDeterministic(cjk, "o200k_base", []string{"v2.1"})
+	if !changed || cTok >= oTok {
+		t.Fatalf("expected CJK Wave 22-23 seed compression: changed=%v %d->%d", changed, oTok, cTok)
+	}
+	if failures := checkDeterministicInvariants(cjk, comp, []string{"v2.1"}); len(failures) > 0 {
+		t.Fatalf("CJK Wave 22-23 seed invariant failures: %v", failures)
+	}
+	for _, want := range []string{"不大于 50", "无须", "v2.1", "1、"} {
+		if !strings.Contains(comp, want) {
+			t.Fatalf("CJK Wave 22-23 seed missing %q in %q", want, comp)
+		}
 	}
 }

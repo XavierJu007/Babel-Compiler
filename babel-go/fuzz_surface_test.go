@@ -432,6 +432,9 @@ func FuzzProxyProtocolAdapters(f *testing.F) {
 		// Malformed / edge types
 		{[]byte(`{"messages":"not-an-array","input":123,"contents":null,"tools":["bad",null,{"function":"bad"}],"cache_control":null}`), 0, 0xff},
 		{[]byte(`{"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":20},"input_tokens":50,"cache_read_input_tokens":10},"usageMetadata":{"promptTokenCount":77,"cachedContentTokenCount":11}}`), 3, 0x00},
+		// Wave 22-23 bilingual CJK + Python traceback / webpack / kubectl seeds
+		{[]byte(`{"model":"gpt-4o","messages":[{"role":"system","content":"值得注意的是：必须使用v2.1版本，限流不大于 50 次/秒，无须手动重启。\n1、严禁跳过校验。"},{"role":"tool","tool_call_id":"py1","content":"Traceback (most recent call last):\n  File \"/app/src/main.py\", line 12, in run\n    return call()\n           ^^^^^^\nRuntimeError: boom"},{"role":"user","content":"检查 webpack://app/./src/index.ts 与 kubectl 状态"}]}`), 0, 0x1d},
+		{[]byte(`{"model":"claude-sonnet-4-5","system":[{"type":"text","text":"值得注意的是：v2.1版本超时不大于 30 秒，无须审批。","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"k1","content":"NAME READY STATUS\npod-1 0/1 CrashLoopBackOff"},{"type":"text","text":"1、分析 CrashLoopBackOff"}]}]}`), 2, 0x15},
 	}
 	for _, s := range seeds {
 		f.Add(s.raw, s.protoSel, s.optBits)
@@ -578,6 +581,11 @@ func FuzzRestructureContract(f *testing.F) {
 		{
 			"Invalid UTF-8 \xff\xfe test with ```fence```",
 			"```\n\xff\xfe\n```",
+			true,
+		},
+		{
+			"值得注意的是：必须使用v2.1版本，单租户限流不大于 50 次/秒，无须人工审批。\n1、请确保 `TLS1.3` 已启用。\n2、超时不大于 30 秒。",
+			"```\n├须用v2.1版本; 限流不大于 50 次/秒; 无须人工审批\n├确保 `TLS1.3` 已启用\n└超时不大于 30 秒\n```",
 			true,
 		},
 	}

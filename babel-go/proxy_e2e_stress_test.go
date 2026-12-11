@@ -2155,3 +2155,1077 @@ func TestProxyE2EWaves14To16MultiTurnProtocolsAndSSEErrors(t *testing.T) {
 	drainAsyncLogRedaction(2 * time.Second)
 	sharedProxyOutboundTransport.CloseIdleConnections()
 }
+
+// Scenario 6 (Wave 22-24): Concurrent SSE proxy + shadow warmup + /api/compile alongside
+// live POST /api/config hot-reload (profile/target switches for CircuitBreaker.SyncTarget),
+// followed by graceful shutdown() and fresh store reload from temp HOME.
+func TestProxyChaosConfigHotReloadGracefulShutdownPersistence(t *testing.T) {
+	isolateDomainIntegration(t)
+	homeDir := isolateAuditHistoryState(t)
+	resetProxySpeedVars(t)
+	savingsHistory.reset()
+	t.Cleanup(func() {
+		savingsHistory.reset()
+		resetToolResultMemoCache()
+	})
+
+	oldShutdownTimeout := serverShutdownTimeout
+	serverShutdownTimeout = 5 * time.Second
+	t.Cleanup(func() { serverShutdownTimeout = oldShutdownTimeout })
+
+	var (
+		compilerAHits atomic.Int64
+		compilerBHits atomic.Int64
+		upstreamHits  atomic.Int64
+	)
+
+	makeMockCompiler := func(name string, hits *atomic.Int64) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			var body compilerRequestBody
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				http.Error(w, "bad compiler json", http.StatusBadRequest)
+				return
+			}
+			if len(body.Messages) > 0 && body.Messages[0].Content == verifyGatePrompt {
+				writeModelContent(w, `{"pass":true,"missing":[]}`)
+				return
+			}
+			orig := ""
+			if len(body.Messages) > 1 {
+				orig = decodeCompilerInput(t, body.Messages[1].Content).Original
+			}
+			tag := extractStressReqTag(orig)
+			if tag == "" {
+				tag = "CHAOS_" + name
+			}
+			writeModelContent(w, fmt.Sprintf("Policy %s: preserve `retry=3`, `TLS1.3`.", tag))
+		}))
+	}
+
+	compilerA := makeMockCompiler("A", &compilerAHits)
+	defer compilerA.Close()
+	compilerB := makeMockCompiler("B", &compilerBHits)
+	defer compilerB.Close()
+
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "read err", http.StatusBadRequest)
+			return
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			http.Error(w, "bad upstream json", http.StatusBadRequest)
+			return
+		}
+		tag := extractStressReqTag(string(raw))
+		if tag == "" {
+			tag = "CHAOS_SSE"
+		}
+		isStream, _ := doc["stream"].(bool)
+		switch r.URL.Path {
+		case "/v1/chat/completions":
+			if isStream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fl, _ := w.(http.Flusher)
+				_, _ = fmt.Fprintf(w, "data: {\"id\":\"chat-%s\",\"choices\":[{\"delta\":{\"content\":\"ok %s \"}}]}\n\n", tag, tag)
+				if fl != nil {
+					fl.Flush()
+				}
+				time.Sleep(15 * time.Millisecond)
+				_, _ = fmt.Fprintf(w, "data: {\"id\":\"chat-%s\",\"choices\":[{\"delta\":{\"content\":\"done\"}}],\"usage\":{\"prompt_tokens\":64}}\n\n", tag)
+				_, _ = io.WriteString(w, "data: [DONE]\n\n")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"id":"chat-%s","choices":[{"message":{"role":"assistant","content":"ok %s"}}],"usage":{"prompt_tokens":64}}`, tag, tag)
+		case "/v1/messages":
+			if isStream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fl, _ := w.(http.Flusher)
+				_, _ = fmt.Fprintf(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg-%s\",\"usage\":{\"input_tokens\":72}}}\n\n", tag)
+				if fl != nil {
+					fl.Flush()
+				}
+				time.Sleep(15 * time.Millisecond)
+				_, _ = fmt.Fprintf(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"ok %s\"}}\n\n", tag)
+				_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"id":"msg-%s","type":"message","content":[{"type":"text","text":"ok %s"}],"usage":{"input_tokens":72}}`, tag, tag)
+		default:
+			http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	defer upstreamSrv.Close()
+
+	initialCfg := Config{
+		ActiveProfile: "profile-a",
+		Profiles: map[string]Profile{
+			"profile-a": {
+				Name:              "profile-a",
+				APIKey:            "comp-key-a",
+				BaseURL:           compilerA.URL,
+				Model:             "chaos-model-a",
+				FallbackProfile:   "fb-a",
+				TokenEncoding:     "o200k_base",
+				UpstreamOpenAI:    upstreamSrv.URL + "/v1",
+				UpstreamAnthropic: upstreamSrv.URL,
+			},
+			"profile-b": {
+				Name:              "profile-b",
+				APIKey:            "comp-key-b",
+				BaseURL:           compilerB.URL,
+				Model:             "chaos-model-b",
+				FallbackProfile:   "fb-b",
+				TokenEncoding:     "o200k_base",
+				UpstreamOpenAI:    upstreamSrv.URL + "/v1",
+				UpstreamAnthropic: upstreamSrv.URL,
+			},
+			"fb-a": {
+				Name:    "fb-a",
+				APIKey:  "fb-key-a",
+				BaseURL: compilerB.URL,
+				Model:   "fb-model-a",
+			},
+			"fb-b": {
+				Name:    "fb-b",
+				APIKey:  "fb-key-b",
+				BaseURL: compilerA.URL,
+				Model:   "fb-model-b",
+			},
+		},
+	}
+	if err := writeConfigFile(initialCfg); err != nil {
+		t.Fatal(err)
+	}
+
+	runtime.GC()
+	baselineGoroutines := runtime.NumGoroutine()
+
+	compilerCB = newCircuitBreaker(2, 30*time.Second)
+	fallbackCompilerCB = newCircuitBreaker(2, 30*time.Second)
+
+	addr, shutdown, errCh, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr: "127.0.0.1:0",
+		Quiet:         true,
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer: %v", err)
+	}
+	t.Cleanup(shutdown)
+
+	baseURL := "http://" + addr
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+	defer httpClient.CloseIdleConnections()
+
+	// Verify CircuitBreaker.SyncTarget resets OPEN breakers across POST /api/config profile switch.
+	compilerCB.SyncTarget(compilerCBTargetKey(initialCfg.Profiles["profile-a"]))
+	compilerCB.RecordFailureWithReason("chaos trip profile-a")
+	compilerCB.RecordFailureWithReason("chaos trip profile-a")
+	fallbackCompilerCB.SyncTarget(compilerCBTargetKey(initialCfg.Profiles["fb-a"]))
+	fallbackCompilerCB.RecordFailureWithReason("chaos trip fb-a")
+	fallbackCompilerCB.RecordFailureWithReason("chaos trip fb-a")
+	if compilerCB.Status()["state"] != "OPEN" || fallbackCompilerCB.Status()["state"] != "OPEN" {
+		t.Fatalf("expected breakers OPEN before hot-reload: primary=%+v fallback=%+v", compilerCB.Status(), fallbackCompilerCB.Status())
+	}
+
+	postJSON := func(path string, headers map[string]string, payload any) (int, []byte, error) {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return 0, nil, err
+		}
+		req, err := http.NewRequest(http.MethodPost, baseURL+path, bytes.NewReader(raw))
+		if err != nil {
+			return 0, nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, body, readErr
+	}
+
+	if code, body, err := postJSON("/api/config", nil, map[string]any{
+		"action":       "switch",
+		"profile_name": "profile-b",
+	}); err != nil || code != http.StatusOK {
+		t.Fatalf("initial hot-reload switch failed: code=%d err=%v body=%s", code, err, string(body))
+	}
+	if st := compilerCB.Status(); st["state"] != "CLOSED" || st["failures"] != 0 {
+		t.Fatalf("expected primary CB reset after SyncTarget hot-reload, got %+v", st)
+	}
+	if st := fallbackCompilerCB.Status(); st["state"] != "CLOSED" || st["failures"] != 0 {
+		t.Fatalf("expected fallback CB reset after SyncTarget hot-reload, got %+v", st)
+	}
+
+	// Run concurrent SSE proxy traffic (also feeding shadow warmup) + /api/compile +
+	// live POST /api/config hot-reload target switches.
+	var (
+		chaosWG       sync.WaitGroup
+		sseSuccess    atomic.Int64
+		compileOK     atomic.Int64
+		configReloads atomic.Int64
+	)
+
+	// 8 concurrent SSE proxy workers across OpenAI Chat and Anthropic Messages.
+	for w := 0; w < 8; w++ {
+		chaosWG.Add(1)
+		go func(worker int) {
+			defer chaosWG.Done()
+			for iter := 0; iter < 4; iter++ {
+				tag := fmt.Sprintf("REQTAG_W%02d", worker*10+iter)
+				// Include both locally compressible JSON/prose and >=160-rune uncompressible developer/system prose
+				// that triggers real shadow warmup workers concurrently with SSE + /api/config + /api/compile.
+				sysText := fmt.Sprintf(
+					"In order to verify %s safely, please note that you must always preserve `retry=3` and `TLS1.3`.\n{\"worker\": %d, \"iter\": %d, \"tag\": %q}",
+					tag, worker, iter, tag,
+				)
+				warmupProse := fmt.Sprintf(
+					"Operational guidance for %s: validate every upstream gateway response header, maintain strict idempotency keys across regional failover boundaries, preserve `retry=3`, and keep `TLS1.3` active.",
+					tag,
+				)
+				if worker%2 == 0 {
+					code, body, err := postJSON("/v1/chat/completions", map[string]string{"Authorization": "Bearer oa-k"}, map[string]any{
+						"model":  "gpt-4o",
+						"stream": true,
+						"messages": []any{
+							map[string]any{"role": "system", "content": sysText},
+							map[string]any{"role": "developer", "content": warmupProse},
+							map[string]any{"role": "user", "content": "Check " + tag},
+						},
+					})
+					if err == nil && code == http.StatusOK && strings.Contains(string(body), tag) && strings.Contains(string(body), "data: [DONE]") {
+						sseSuccess.Add(1)
+					}
+				} else {
+					code, body, err := postJSON("/v1/messages", map[string]string{"x-api-key": "anth-k"}, map[string]any{
+						"model":      "claude-sonnet-4",
+						"max_tokens": 64,
+						"stream":     true,
+						"system": []any{
+							map[string]any{"type": "text", "text": sysText},
+							map[string]any{"type": "text", "text": warmupProse},
+						},
+						"messages": []any{
+							map[string]any{"role": "user", "content": "Check " + tag},
+						},
+					})
+					if err == nil && code == http.StatusOK && strings.Contains(string(body), tag) && strings.Contains(string(body), "message_stop") {
+						sseSuccess.Add(1)
+					}
+				}
+			}
+		}(w)
+	}
+
+	// 4 concurrent /api/compile workers producing persistent cache + savings + audit entries.
+	for w := 0; w < 4; w++ {
+		chaosWG.Add(1)
+		go func(worker int) {
+			defer chaosWG.Done()
+			for iter := 0; iter < 3; iter++ {
+				tag := fmt.Sprintf("REQTAG_CB%02d", worker*10+iter)
+				text := fmt.Sprintf(
+					"In order to preserve operational safety for %s, please note that you must always keep `retry=3` and verify `TLS1.3` across all production clusters.",
+					tag,
+				)
+				code, body, err := postJSON("/api/compile", nil, map[string]any{
+					"text":     text,
+					"mode":     "token",
+					"strategy": "deep",
+				})
+				if err == nil && code == http.StatusOK && strings.Contains(string(body), tag) {
+					compileOK.Add(1)
+				}
+			}
+		}(w)
+	}
+
+	// 2 concurrent live POST /api/config hot-reloaders exercising SyncTarget across profile switches & target saves.
+	for w := 0; w < 2; w++ {
+		chaosWG.Add(1)
+		go func(worker int) {
+			defer chaosWG.Done()
+			for iter := 0; iter < 6; iter++ {
+				var payload map[string]any
+				if (worker+iter)%3 == 0 {
+					payload = map[string]any{
+						"action":        "save",
+						"profile_name":  "profile-b",
+						"base_url":      compilerB.URL,
+						"model":         fmt.Sprintf("chaos-model-b-rev%d", iter),
+						"token_encoding": "o200k_base",
+					}
+				} else if (worker+iter)%2 == 0 {
+					payload = map[string]any{"action": "switch", "profile_name": "profile-a"}
+				} else {
+					payload = map[string]any{"action": "switch", "profile_name": "profile-b"}
+				}
+				code, _, err := postJSON("/api/config", nil, payload)
+				if err == nil && code == http.StatusOK {
+					configReloads.Add(1)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}(w)
+	}
+
+	chaosWG.Wait()
+
+	if sseSuccess.Load() != 32 {
+		t.Fatalf("expected all 32 concurrent SSE proxy requests to succeed, got %d", sseSuccess.Load())
+	}
+	if compileOK.Load() != 12 {
+		t.Fatalf("expected all 12 concurrent /api/compile requests to succeed, got %d", compileOK.Load())
+	}
+	if configReloads.Load() != 12 {
+		t.Fatalf("expected all 12 live POST /api/config hot-reloads to succeed, got %d", configReloads.Load())
+	}
+
+	// Launch a final batch of in-flight SSE + /api/compile traffic right before calling graceful shutdown().
+	var inflightWG sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		inflightWG.Add(1)
+		go func(idx int) {
+			defer inflightWG.Done()
+			tag := fmt.Sprintf("REQTAG_W%02d", 90+idx)
+			_, _, _ = postJSON("/v1/chat/completions", map[string]string{"Authorization": "Bearer oa-k"}, map[string]any{
+				"model":  "gpt-4o",
+				"stream": true,
+				"messages": []any{
+					map[string]any{"role": "system", "content": fmt.Sprintf("Note %s: preserve `retry=3`.\n{\"inflight\": %d}", tag, idx)},
+					map[string]any{"role": "user", "content": "Check " + tag},
+				},
+			})
+		}(i)
+	}
+	time.Sleep(5 * time.Millisecond)
+
+	// Trigger graceful shutdown while shadow warmup, flushers, and in-flight SSE requests drain.
+	shutdown()
+	inflightWG.Wait()
+
+	select {
+	case serveErr := <-errCh:
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			t.Fatalf("unexpected server Serve error on shutdown: %v", serveErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for server Serve exit after shutdown")
+	}
+
+	httpClient.CloseIdleConnections()
+	compilerA.CloseClientConnections()
+	compilerB.CloseClientConnections()
+	upstreamSrv.CloseClientConnections()
+
+	// Verify zero leaked goroutines after shutdown.
+	settleDeadline := time.Now().Add(3 * time.Second)
+	var finalGoroutines int
+	for {
+		runtime.Gosched()
+		runtime.GC()
+		finalGoroutines = runtime.NumGoroutine()
+		if finalGoroutines <= baselineGoroutines+1 || time.Now().After(settleDeadline) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if finalGoroutines > baselineGoroutines+1 {
+		buf := make([]byte, 1<<20)
+		n := runtime.Stack(buf, true)
+		t.Fatalf("goroutine leak detected after shutdown: baseline=%d final=%d\n%s", baselineGoroutines, finalGoroutines, string(buf[:n]))
+	}
+
+	// Verify all 4 persisted JSON files exist in temp HOME, are valid non-corrupted JSON, and decode cleanly.
+	cfgPath := configPath()
+	auditPath := auditHistoryFilePath()
+	savPath := savingsFilePath()
+	diskPath := cacheFilePath()
+	for label, p := range map[string]string{
+		"config":          cfgPath,
+		"audit_history":   auditPath,
+		"savings_history": savPath,
+		"disk_cache":      diskPath,
+	} {
+		if !strings.HasPrefix(filepath.Clean(p), filepath.Clean(homeDir)) {
+			t.Fatalf("%s path %q not isolated inside temp HOME %q", label, p, homeDir)
+		}
+		raw, readErr := os.ReadFile(p)
+		if readErr != nil {
+			t.Fatalf("expected persisted %s file at %q: %v", label, p, readErr)
+		}
+		if !json.Valid(raw) {
+			t.Fatalf("corrupted non-JSON %s file %q: %s", label, p, string(raw))
+		}
+	}
+
+	var diskCfg Config
+	if raw, _ := os.ReadFile(cfgPath); json.Unmarshal(raw, &diskCfg) != nil {
+		t.Fatalf("failed to decode persisted config JSON")
+	}
+	var diskAudit persistedAuditHistoryFile
+	if raw, _ := os.ReadFile(auditPath); json.Unmarshal(raw, &diskAudit) != nil || diskAudit.SchemaVersion != auditHistorySchemaVersion {
+		t.Fatalf("failed to decode persisted audit_history JSON")
+	}
+	var diskSavings persistedSavingsFile
+	if raw, _ := os.ReadFile(savPath); json.Unmarshal(raw, &diskSavings) != nil || diskSavings.SchemaVersion != savingsSchemaVersion {
+		t.Fatalf("failed to decode persisted savings_history JSON")
+	}
+	var diskCacheMap map[string]CacheEntry
+	if raw, _ := os.ReadFile(diskPath); json.Unmarshal(raw, &diskCacheMap) != nil || len(diskCacheMap) == 0 {
+		t.Fatalf("failed to decode persisted disk_cache JSON or empty")
+	}
+
+	// Wipe all in-memory stores and perform a fresh reload from temp HOME.
+	resetServerRuntimeOverrides()
+	cacheMutex.Lock()
+	diskCache = make(map[string]CacheEntry)
+	diskCacheTrackedValid = false
+	cacheMutex.Unlock()
+	auditHistory.mu.Lock()
+	auditHistory.resetLocked()
+	auditHistory.mu.Unlock()
+	savingsHistory.reset()
+
+	reloadedCfg := loadConfig()
+	if _, okA := reloadedCfg.Profiles["profile-a"]; !okA {
+		t.Fatalf("reloaded config missing profile-a: %+v", reloadedCfg.Profiles)
+	}
+	if profB, okB := reloadedCfg.Profiles["profile-b"]; !okB || !strings.HasPrefix(profB.Model, "chaos-model-b") {
+		t.Fatalf("reloaded config missing updated profile-b: %+v", profB)
+	}
+
+	initDiskCache()
+	cacheMutex.RLock()
+	reloadedCacheCount := len(diskCache)
+	cacheMutex.RUnlock()
+	if reloadedCacheCount < 12 {
+		t.Fatalf("expected >=12 persisted disk_cache entries after fresh reload, got %d", reloadedCacheCount)
+	}
+
+	loadAuditHistory()
+	auditEntries, _, _, _ := queryAuditHistory("all", "all", "all", "all", "", 1, 200, true)
+	if len(auditEntries) < 44 {
+		t.Fatalf("expected >=44 preserved audit_history entries (32 SSE + 12 compile) after fresh reload, got %d", len(auditEntries))
+	}
+	compileEntries, _, _, _ := queryAuditHistory("compile", "all", "all", "all", "", 1, 100, true)
+	if len(compileEntries) < 12 {
+		t.Fatalf("expected >=12 preserved compile audit entries after reload, got %d", len(compileEntries))
+	}
+
+	loadSavingsHistory()
+	savSeries, savErr := savingsHistory.query("1h", time.Now())
+	if savErr != nil {
+		t.Fatalf("savingsHistory.query after reload failed: %v", savErr)
+	}
+	if savSeries.Totals.Events == 0 || savSeries.Totals.SavedTokens == 0 {
+		t.Fatalf("expected non-zero preserved savings_history totals after reload, got %+v", savSeries.Totals)
+	}
+	t.Logf("chaos reload & shutdown passed: sse=%d compile=%d reloads=%d compilerHits=%d+%d cache=%d audit=%d savedTok=%d",
+		sseSuccess.Load(), compileOK.Load(), configReloads.Load(),
+		compilerAHits.Load(), compilerBHits.Load(),
+		reloadedCacheCount, len(auditEntries), savSeries.Totals.SavedTokens)
+}
+
+// Scenario 7 (Wave 23): 24-way concurrent burst across /v1/messages, /v1/chat/completions,
+// /v1/responses, and /v1beta/... mixing Python tracebacks, webpack/vite stacks, 60-item JSON
+// arrays w/ buried CrashLoopBackOff, kubectl/docker/psql, npm/cargo logs, and bilingual CJK
+// prompts, verifying anomaly/identifier preservation and zero cache-prefix violations.
+func TestProxyE2EWave23PolyglotAndBilingualBurst(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	t.Cleanup(resetToolResultMemoCache)
+
+	proxyPolicyMu.Lock()
+	proxySkipCacheControl = true
+	proxyLocalFastPath = true
+	proxyCompressToolResults = true
+	proxyToolResultDistill = "epoch"
+	proxyToolResultKeepRecent = 1
+	proxyMinRunes = 35
+	proxySkipNonProse = true
+	proxyAsyncWarmup = false
+	proxyPolicyMu.Unlock()
+
+	var (
+		capturedMu  sync.Mutex
+		capturedRaw = make(map[string][]byte)
+	)
+
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "read error", http.StatusBadRequest)
+			return
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			http.Error(w, "invalid upstream json", http.StatusBadRequest)
+			return
+		}
+		tag := extractStressReqTag(string(raw))
+		if tag == "" {
+			http.Error(w, "missing stress tag", http.StatusBadRequest)
+			return
+		}
+		capturedMu.Lock()
+		capturedRaw[tag] = raw
+		capturedMu.Unlock()
+
+		isStream, _ := doc["stream"].(bool)
+		if isGeminiStreamGeneratePath(r.URL.Path) {
+			isStream = true
+		}
+		switch {
+		case r.URL.Path == "/v1/chat/completions":
+			if isStream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprintf(w, "data: {\"id\":\"oa-%s\",\"choices\":[{\"delta\":{\"content\":\"ok %s\"}}],\"usage\":{\"prompt_tokens\":80}}\n\n", tag, tag)
+				_, _ = io.WriteString(w, "data: [DONE]\n\n")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"id":"oa-%s","choices":[{"message":{"role":"assistant","content":"ok %s"}}],"usage":{"prompt_tokens":80}}`, tag, tag)
+		case r.URL.Path == "/v1/responses":
+			if isStream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprintf(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-%s\",\"usage\":{\"input_tokens\":85}}}\n\n", tag)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"id":"resp-%s","output_text":"ok %s","usage":{"input_tokens":85}}`, tag, tag)
+		case r.URL.Path == "/v1/messages":
+			if isStream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprintf(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg-%s\",\"usage\":{\"input_tokens\":90}}}\n\n", tag)
+				_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"id":"msg-%s","type":"message","content":[{"type":"text","text":"ok %s"}],"usage":{"input_tokens":90}}`, tag, tag)
+		case isGeminiGeneratePath(r.URL.Path):
+			if isStream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok %s\"}]}}],\"usageMetadata\":{\"promptTokenCount\":95}}\n\n", tag)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok %s"}]}}],"usageMetadata":{"promptTokenCount":95}}`, tag)
+		default:
+			http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	defer upstreamSrv.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "w23-burst",
+		Profiles: map[string]Profile{
+			"w23-burst": {
+				Name:              "w23-burst",
+				APIKey:            "comp-key",
+				Model:             "local-only",
+				TokenEncoding:     "o200k_base",
+				UpstreamOpenAI:    upstreamSrv.URL + "/v1",
+				UpstreamAnthropic: upstreamSrv.URL,
+				UpstreamGemini:    upstreamSrv.URL,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	proxySrv := httptest.NewServer(newServerMux())
+	defer proxySrv.Close()
+
+	makePythonTrace := func(tag string) string {
+		var b strings.Builder
+		b.WriteString("Traceback (most recent call last):\n")
+		fmt.Fprintf(&b, "  File \"/app/src/orders/checkout_%s.py\", line 84, in charge_order\n", tag)
+		b.WriteString("    return self.send(request, auth=auth)\n")
+		b.WriteString("           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n")
+		for i := 0; i < 12; i++ {
+			fmt.Fprintf(&b, "  File \"/app/.venv/lib/python3.12/site-packages/starlette/routing_%02d.py\", line %d, in handle\n", i, 100+i*10)
+			b.WriteString("    return await self.app(scope, receive, send)\n")
+			b.WriteString("           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n")
+		}
+		fmt.Fprintf(&b, "  File \"/app/src/api/routes.py\", line 42, in create_order_%s\n", tag)
+		b.WriteString("    return charge_order(req)\n")
+		b.WriteString("           ^^^^^^^^^^^^^^^^^\n")
+		fmt.Fprintf(&b, "RuntimeError: order checkout failed for order_id=ord_%s\n", tag)
+		return b.String()
+	}
+
+	makeWebpackViteStack := func(tag string) string {
+		return strings.Join([]string{
+			fmt.Sprintf("TypeError: Cannot read properties of undefined (reading 'userId_%s')", tag),
+			fmt.Sprintf("    at CheckoutPage (/app/src/pages/checkout_%s.tsx:18:5)", tag),
+			"    at renderWithHooks (webpack-internal:///./node_modules/react-dom/cjs/react-dom.development.js:15486:18)",
+			"    at mountIndeterminateComponent (webpack://next-app/./dist/chunk-abc.js:4102:11)",
+			"    at callCallback (http://localhost:5173/deps/.vite/chunk-XYZ.js:120:9)",
+			"    at runLoader (/app/.next/server/chunks/842.js:55:3)",
+			"    at invokeHook (/repo/.pnpm/react@18.3.1/index.js:88:12)",
+			fmt.Sprintf("    at submitOrder_%s (/app/src/api/submit.ts:91:4)", tag),
+		}, "\n")
+	}
+
+	makeJSON60WithCrashLoop := func(tag string) string {
+		arr := make([]map[string]any, 60)
+		for i := 0; i < 60; i++ {
+			item := map[string]any{
+				"name":        fmt.Sprintf("pod-%s-%03d", tag, i),
+				"namespace":   "prod-billing",
+				"status":      "Running",
+				"http_status": 200,
+				"ok":          true,
+				"image":       "ghcr.io/acme/billing-worker:v2.4.1-sha256-abcdef1234567890",
+			}
+			if i == 23 {
+				item["status"] = "CrashLoopBackOff"
+				item["reason"] = "OOMKilled_exit_137_" + tag
+			}
+			if i == 41 {
+				item["ok"] = false
+				item["http_status"] = 503
+				item["error"] = "upstream_connection_refused_" + tag
+			}
+			arr[i] = item
+		}
+		raw, _ := json.MarshalIndent(arr, "", "  ")
+		return string(raw)
+	}
+
+	makeKubectlDocker := func(tag string) string {
+		var b strings.Builder
+		b.WriteString("NAME                                READY   STATUS             RESTARTS      AGE\n")
+		for i := 0; i < 48; i++ {
+			ready, status, restarts := "1/1", "Running", "0"
+			if i == 24 {
+				ready, status, restarts = "0/1", "CrashLoopBackOff", "19 (1m ago)"
+			}
+			fmt.Fprintf(&b, "billing-worker-%s-%03d   %s     %-16s   %-11s   4d\n", tag, i, ready, status, restarts)
+		}
+		b.WriteString("\nCONTAINER ID   IMAGE                        COMMAND                  CREATED        STATUS                    PORTS                    NAMES\n")
+		for i := 0; i < 36; i++ {
+			status, ports := "Up 2 days (healthy)", "0.0.0.0:8080->8080/tcp"
+			if i == 17 {
+				status, ports = "Exited (137) 4 minutes ago", ""
+			}
+			fmt.Fprintf(&b, "a1b2c3d4e%03d   ghcr.io/acme/svc:v1.2.%02d     \"/app/server --run\"      2 days ago     %-23s   %-22s   acme-%s-%02d\n", i, i, status, ports, tag, i)
+		}
+		return b.String()
+	}
+
+	makePsqlTable := func(tag string) string {
+		var b strings.Builder
+		b.WriteString(" id |            email             |   status   |          created_at\n")
+		b.WriteString("----+------------------------------+------------+-------------------------------\n")
+		for i := 1; i <= 50; i++ {
+			st := "active"
+			if i == 25 {
+				st = "error"
+			}
+			fmt.Fprintf(&b, " %2d | user_%s_%03d@example.com | %-10s | 2026-12-01 10:00:%02d+00\n", i, tag, i, st, i%60)
+		}
+		b.WriteString("(50 rows)\n")
+		return b.String()
+	}
+
+	makeNpmCargoLogs := func(tag string) string {
+		var b strings.Builder
+		for i := 0; i < 24; i++ {
+			fmt.Fprintf(&b, "npm http fetch GET 200 https://registry.npmjs.org/@acme/pkg-%02d/-/pkg-%02d-1.0.0.tgz 42ms\n", i, i)
+		}
+		fmt.Fprintf(&b, "npm ERR! code ERESOLVE_%s\nadded 240 packages in 5s\n", tag)
+		for i := 0; i < 50; i++ {
+			fmt.Fprintf(&b, "   Compiling dep-crate-%02d v0.%d.2 (https://github.com/acme/crates#abcd1234)\n", i, i)
+		}
+		fmt.Fprintf(&b, "error[E0308]: mismatched types in %s\n  --> src/main.rs:28:5\n", tag)
+		b.WriteString("    Finished `dev` profile [unoptimized + debuginfo] target(s) in 12.40s\n")
+		return b.String()
+	}
+
+	type burstJob struct {
+		tag            string
+		endpoint       string
+		headers        map[string]string
+		stream         bool
+		cacheProtected bool
+		protectedSys   string
+		payload        map[string]any
+		mustKeep       []string
+	}
+
+	const totalWorkers = 24
+	jobs := make([]burstJob, 0, totalWorkers)
+	for i := 0; i < totalWorkers; i++ {
+		tag := fmt.Sprintf("REQTAG_W%02d", i)
+		proto := i % 4
+		stream := (i/4)%2 == 0
+		cacheProtected := i%2 == 1
+
+		bilingualSys := fmt.Sprintf(
+			"值得注意的是：必须使用v2.1版本调用 `/api/v1/settlements`，单租户限流不大于 50 次/秒，无须额外人工审批。\n1、请注意，禁止跳过校验，超时不大于 30 秒，标记 `%s`。\n2、In order to preserve safety, please note that you must never drop `CrashLoopBackOff`.",
+			tag,
+		)
+		pyOut := makePythonTrace(tag)
+		wpOut := makeWebpackViteStack(tag)
+		jsonOut := makeJSON60WithCrashLoop(tag)
+		var polyOut string
+		var polyAnomalies []string
+		switch (i / 4) % 3 {
+		case 0:
+			polyOut = makeKubectlDocker(tag)
+			polyAnomalies = []string{
+				"billing-worker-" + tag + "-024",
+				"CrashLoopBackOff",
+				"acme-" + tag + "-17",
+				"Exited (137)",
+			}
+		case 1:
+			polyOut = makePsqlTable(tag)
+			polyAnomalies = []string{
+				"user_" + tag + "_025@example.com",
+				"(50 rows)",
+			}
+		default:
+			polyOut = makeNpmCargoLogs(tag)
+			polyAnomalies = []string{
+				"ERESOLVE_" + tag,
+				"error[E0308]: mismatched types in " + tag,
+			}
+		}
+		recentOut := "recent health check ok: " + tag
+
+		mustKeep := append([]string{
+			tag,
+			"v2.1",
+			"不大于 50",
+			"无须",
+			"不大于 30",
+			"1、",
+			"RuntimeError: order checkout failed for order_id=ord_" + tag,
+			"submitOrder_" + tag,
+			"OOMKilled_exit_137_" + tag,
+			"upstream_connection_refused_" + tag,
+			"CrashLoopBackOff",
+			recentOut,
+		}, polyAnomalies...)
+
+		switch proto {
+		case 0: // /v1/chat/completions
+			body := map[string]any{
+				"model":  "gpt-4o",
+				"stream": stream,
+				"messages": []any{
+					map[string]any{"role": "system", "content": bilingualSys},
+					map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c1", "type": "function"}}},
+					map[string]any{"role": "tool", "tool_call_id": "c1", "content": pyOut},
+					map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c2", "type": "function"}}},
+					map[string]any{"role": "tool", "tool_call_id": "c2", "content": wpOut},
+					map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c3", "type": "function"}}},
+					map[string]any{"role": "tool", "tool_call_id": "c3", "content": jsonOut},
+					map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c4", "type": "function"}}},
+					map[string]any{"role": "tool", "tool_call_id": "c4", "content": polyOut},
+					map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c5", "type": "function"}}},
+					map[string]any{"role": "tool", "tool_call_id": "c5", "content": recentOut},
+					map[string]any{"role": "user", "content": "请汇总所有异常并保留 " + tag},
+				},
+			}
+			if cacheProtected {
+				body["prompt_cache_key"] = "sess-w23-" + tag
+			}
+			jobs = append(jobs, burstJob{
+				tag: tag, endpoint: "/v1/chat/completions",
+				headers: map[string]string{"Authorization": "Bearer oa-k"},
+				stream: stream, cacheProtected: cacheProtected, protectedSys: bilingualSys,
+				payload: body, mustKeep: mustKeep,
+			})
+
+		case 1: // /v1/responses
+			body := map[string]any{
+				"model":        "gpt-5",
+				"stream":       stream,
+				"instructions": bilingualSys,
+				"input": []any{
+					map[string]any{"type": "function_call", "call_id": "r1", "name": "bash"},
+					map[string]any{"type": "function_call_output", "call_id": "r1", "output": pyOut},
+					map[string]any{"type": "function_call", "call_id": "r2", "name": "bash"},
+					map[string]any{"type": "function_call_output", "call_id": "r2", "output": wpOut},
+					map[string]any{"type": "function_call", "call_id": "r3", "name": "bash"},
+					map[string]any{"type": "function_call_output", "call_id": "r3", "output": jsonOut},
+					map[string]any{"type": "function_call", "call_id": "r4", "name": "bash"},
+					map[string]any{"type": "function_call_output", "call_id": "r4", "output": polyOut},
+					map[string]any{"type": "function_call", "call_id": "r5", "name": "bash"},
+					map[string]any{"type": "function_call_output", "call_id": "r5", "output": recentOut},
+					map[string]any{"role": "user", "content": "请汇总所有异常并保留 " + tag},
+				},
+			}
+			if cacheProtected {
+				body["prompt_cache_key"] = "sess-w23-resp-" + tag
+			}
+			jobs = append(jobs, burstJob{
+				tag: tag, endpoint: "/v1/responses",
+				headers: map[string]string{"Authorization": "Bearer oa-k"},
+				stream: stream, cacheProtected: cacheProtected, protectedSys: bilingualSys,
+				payload: body, mustKeep: mustKeep,
+			})
+
+		case 2: // /v1/messages
+			body := map[string]any{
+				"model":      "claude-sonnet-4",
+				"max_tokens": 128,
+				"stream":     stream,
+				"system":     []any{map[string]any{"type": "text", "text": bilingualSys, "cache_control": map[string]any{"type": "ephemeral"}}},
+				"messages": []any{
+					map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "a1", "name": "bash", "input": map[string]any{}}}},
+					map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "a1", "content": pyOut}}},
+					map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "a2", "name": "bash", "input": map[string]any{}}}},
+					map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "a2", "content": wpOut}}},
+					map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "a3", "name": "bash", "input": map[string]any{}}}},
+					map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "a3", "content": jsonOut}}},
+					map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "a4", "name": "bash", "input": map[string]any{}}}},
+					map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "a4", "content": polyOut}}},
+					map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "a5", "name": "bash", "input": map[string]any{}}}},
+					map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "a5", "content": recentOut}}},
+					map[string]any{"role": "user", "content": "请汇总所有异常并保留 " + tag},
+				},
+			}
+			if cacheProtected {
+				body["cache_control"] = map[string]any{"type": "ephemeral", "ttl": "1h"}
+			}
+			jobs = append(jobs, burstJob{
+				tag: tag, endpoint: "/v1/messages",
+				headers: map[string]string{"x-api-key": "anth-k"},
+				stream: stream, cacheProtected: cacheProtected, protectedSys: bilingualSys,
+				payload: body, mustKeep: mustKeep,
+			})
+
+		case 3: // /v1beta/...
+			ep := "/v1beta/models/gemini-2.5-flash:generateContent"
+			if stream {
+				ep = "/v1beta/models/gemini-2.5-flash:streamGenerateContent"
+			}
+			body := map[string]any{
+				"systemInstruction": map[string]any{"parts": []any{map[string]any{"text": bilingualSys}}},
+				"contents": []any{
+					map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "bash", "args": map[string]any{}}}}},
+					map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "bash", "response": map[string]any{"output": pyOut}}}}},
+					map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "bash", "args": map[string]any{}}}}},
+					map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "bash", "response": map[string]any{"output": wpOut}}}}},
+					map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "bash", "args": map[string]any{}}}}},
+					map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "bash", "response": map[string]any{"output": jsonOut}}}}},
+					map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "bash", "args": map[string]any{}}}}},
+					map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "bash", "response": map[string]any{"output": polyOut}}}}},
+					map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "bash", "args": map[string]any{}}}}},
+					map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "bash", "response": map[string]any{"output": recentOut}}}}},
+					map[string]any{"role": "user", "parts": []any{map[string]any{"text": "请汇总所有异常并保留 " + tag}}},
+				},
+			}
+			if cacheProtected {
+				body["cachedContent"] = "cachedContents/w23-" + tag
+			}
+			jobs = append(jobs, burstJob{
+				tag: tag, endpoint: ep,
+				headers: map[string]string{"x-goog-api-key": "gem-k"},
+				stream: stream, cacheProtected: cacheProtected, protectedSys: bilingualSys,
+				payload: body, mustKeep: mustKeep,
+			})
+		}
+	}
+
+	httpClient := &http.Client{Timeout: 15 * time.Second}
+	defer httpClient.CloseIdleConnections()
+
+	var (
+		wg          sync.WaitGroup
+		errMu       sync.Mutex
+		errList     []string
+		adoptedCnt  atomic.Int64
+		origBytes   atomic.Int64
+		upBytes     atomic.Int64
+	)
+
+	recordErr := func(msg string) {
+		errMu.Lock()
+		errList = append(errList, msg)
+		errMu.Unlock()
+	}
+
+	for _, job := range jobs {
+		wg.Add(1)
+		go func(j burstJob) {
+			defer wg.Done()
+			rawReq, err := json.Marshal(j.payload)
+			if err != nil {
+				recordErr(fmt.Sprintf("%s marshal: %v", j.tag, err))
+				return
+			}
+			origBytes.Add(int64(len(rawReq)))
+
+			req, err := http.NewRequest(http.MethodPost, proxySrv.URL+j.endpoint, bytes.NewReader(rawReq))
+			if err != nil {
+				recordErr(fmt.Sprintf("%s new req: %v", j.tag, err))
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			for k, v := range j.headers {
+				req.Header.Set(k, v)
+			}
+			resp, err := httpClient.Do(req)
+			if err != nil {
+				recordErr(fmt.Sprintf("%s http do: %v", j.tag, err))
+				return
+			}
+			respBody, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr != nil || resp.StatusCode != http.StatusOK {
+				recordErr(fmt.Sprintf("%s bad resp: code=%d err=%v body=%s", j.tag, resp.StatusCode, readErr, string(respBody)))
+				return
+			}
+			if !strings.Contains(string(respBody), j.tag) {
+				recordErr(fmt.Sprintf("%s response missing tag: %s", j.tag, string(respBody)))
+				return
+			}
+			for _, found := range stressReqTagRE.FindAllString(string(respBody), -1) {
+				if found != j.tag {
+					recordErr(fmt.Sprintf("%s cross-request bleed in response: found %s", j.tag, found))
+					return
+				}
+			}
+
+			capturedMu.Lock()
+			upRaw := capturedRaw[j.tag]
+			capturedMu.Unlock()
+			if len(upRaw) == 0 {
+				recordErr(fmt.Sprintf("%s missing upstream capture", j.tag))
+				return
+			}
+			upBytes.Add(int64(len(upRaw)))
+
+			var upDoc map[string]any
+			if err := json.Unmarshal(upRaw, &upDoc); err != nil {
+				recordErr(fmt.Sprintf("%s upstream json invalid: %v", j.tag, err))
+				return
+			}
+			upStr := string(upRaw)
+			for _, found := range stressReqTagRE.FindAllString(upStr, -1) {
+				if found != j.tag {
+					recordErr(fmt.Sprintf("%s cross-request bleed in upstream payload: found %s", j.tag, found))
+					return
+				}
+			}
+
+			// Verify every anomaly and bilingual CJK identifier/operator survived.
+			upDecodedJoined := flattenJSONStringsForBurstCheck(upDoc)
+			for _, keep := range j.mustKeep {
+				if !strings.Contains(upDecodedJoined, keep) {
+					recordErr(fmt.Sprintf("%s dropped required anomaly/identifier %q", j.tag, keep))
+					return
+				}
+			}
+
+			// Verify zero cache-prefix violations.
+			switch j.endpoint {
+			case "/v1/messages":
+				gotSys, _ := upDoc["system"].([]any)[0].(map[string]any)["text"].(string)
+				if gotSys != j.protectedSys {
+					recordErr(fmt.Sprintf("%s anthropic system[0] cache_control prefix mutated", j.tag))
+					return
+				}
+				if j.cacheProtected && len(upRaw) < len(rawReq)-8 {
+					// Top-level cache_control protects entire payload wholesale (ignoring JSON key order/spacing diffs if any).
+					if upDoc["messages"].([]any)[1].(map[string]any)["content"].([]any)[0].(map[string]any)["content"] !=
+						j.payload["messages"].([]any)[1].(map[string]any)["content"].([]any)[0].(map[string]any)["content"] {
+						recordErr(fmt.Sprintf("%s anthropic top-level cache_control mutated tool_result", j.tag))
+						return
+					}
+				}
+			case "/v1/chat/completions":
+				if j.cacheProtected {
+					gotSys, _ := upDoc["messages"].([]any)[0].(map[string]any)["content"].(string)
+					gotTool, _ := upDoc["messages"].([]any)[2].(map[string]any)["content"].(string)
+					wantTool := j.payload["messages"].([]any)[2].(map[string]any)["content"].(string)
+					if gotSys != j.protectedSys || gotTool != wantTool {
+						recordErr(fmt.Sprintf("%s openai prompt_cache_key mutated protected prefix", j.tag))
+						return
+					}
+				}
+			case "/v1/responses":
+				if j.cacheProtected {
+					gotInstr, _ := upDoc["instructions"].(string)
+					gotOut, _ := upDoc["input"].([]any)[1].(map[string]any)["output"].(string)
+					wantOut := j.payload["input"].([]any)[1].(map[string]any)["output"].(string)
+					if gotInstr != j.protectedSys || gotOut != wantOut {
+						recordErr(fmt.Sprintf("%s responses prompt_cache_key mutated protected prefix", j.tag))
+						return
+					}
+				}
+			default: // Gemini
+				if j.cacheProtected {
+					gotSys, _ := upDoc["systemInstruction"].(map[string]any)["parts"].([]any)[0].(map[string]any)["text"].(string)
+					gotOut, _ := upDoc["contents"].([]any)[1].(map[string]any)["parts"].([]any)[0].(map[string]any)["functionResponse"].(map[string]any)["response"].(map[string]any)["output"].(string)
+					wantOut := j.payload["contents"].([]any)[1].(map[string]any)["parts"].([]any)[0].(map[string]any)["functionResponse"].(map[string]any)["response"].(map[string]any)["output"].(string)
+					if gotSys != j.protectedSys || gotOut != wantOut {
+						recordErr(fmt.Sprintf("%s gemini cachedContent mutated protected prefix", j.tag))
+						return
+					}
+				}
+			}
+
+			if !j.cacheProtected {
+				if resp.Header.Get("X-Babel-Status") != "adopted" || len(upRaw) >= len(rawReq) {
+					recordErr(fmt.Sprintf("%s expected Wave 23 distillation/compression savings on unprotected burst: status=%q orig=%d up=%d",
+						j.tag, resp.Header.Get("X-Babel-Status"), len(rawReq), len(upRaw)))
+					return
+				}
+				adoptedCnt.Add(1)
+			}
+		}(job)
+	}
+	wg.Wait()
+
+	if len(errList) > 0 {
+		t.Fatalf("Wave 23 polyglot & bilingual burst failures (%d):\n%s", len(errList), strings.Join(errList, "\n"))
+	}
+	if adoptedCnt.Load() != 12 {
+		t.Fatalf("expected 12 unprotected burst workers to adopt Wave 23 savings, got %d", adoptedCnt.Load())
+	}
+	drainAsyncLogRedaction(2 * time.Second)
+	sharedProxyOutboundTransport.CloseIdleConnections()
+	t.Logf("Wave 23 24-way burst passed: adopted=%d/12 unprotected, total origBytes=%d -> upstreamBytes=%d",
+		adoptedCnt.Load(), origBytes.Load(), upBytes.Load())
+}
+
+func flattenJSONStringsForBurstCheck(v any) string {
+	var b strings.Builder
+	var walk func(any)
+	walk = func(x any) {
+		switch tv := x.(type) {
+		case string:
+			b.WriteString(tv)
+			b.WriteByte('\n')
+		case []any:
+			for _, item := range tv {
+				walk(item)
+			}
+		case map[string]any:
+			for _, val := range tv {
+				walk(val)
+			}
+		}
+	}
+	walk(v)
+	return b.String()
+}
