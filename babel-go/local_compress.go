@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"regexp"
 	"sort"
 	"strconv"
@@ -373,7 +374,8 @@ func compactMarkdownTableLine(line string, lineMask []bool) string {
 		mask     []bool
 		unmasked bool
 	}
-	var cells []cellSlice
+	var cellsBuf [12]cellSlice
+	cells := cellsBuf[:0]
 	cellStart := 0
 	for i := 0; i < len(body); i++ {
 		if body[i] == '|' && !bodyMask[i] && (i == 0 || body[i-1] != '\\') {
@@ -543,23 +545,61 @@ func isASCIIAlphaNum(r rune) bool {
 	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_'
 }
 
-func stripUnmaskedBoilerplate(line string, lineMask []bool) string {
-	cleaned, _ := stripUnmaskedBoilerplateWithMask(line, lineMask)
-	return cleaned
+func stripUnmaskedBoilerplateWithMask(line string, lineMask []bool) (string, []bool) {
+	cleaned, outMask, _ := stripUnmaskedBoilerplateCore(line, lineMask, true, nil)
+	return cleaned, outMask
 }
 
-func stripUnmaskedBoilerplateWithMask(line string, lineMask []bool) (string, []bool) {
+func stripUnmaskedBoilerplateCore(line string, lineMask []bool, wantMask bool, maskScratch []bool) (string, []bool, []bool) {
 	cur := line
 	curMask := lineMask
+	copiedMask := false
 	for pass := 0; pass < 8; pass++ {
-		next, nextMask, changed := stripUnmaskedBoilerplatePass(cur, curMask)
+		start, end, rep, changed := stripUnmaskedBoilerplatePassBounds(cur, curMask)
 		if !changed {
-			return cur, curMask
+			if wantMask {
+				return cur, curMask, nil
+			}
+			if copiedMask {
+				return cur, nil, curMask
+			}
+			return cur, nil, maskScratch
 		}
-		cur = next
-		curMask = nextMask
+		cur = cur[:start] + rep + cur[end:]
+		if !copiedMask {
+			if !wantMask {
+				curMask = append(maskScratch[:0], curMask...)
+			} else {
+				cp := make([]bool, len(curMask))
+				copy(cp, curMask)
+				curMask = cp
+			}
+			copiedMask = true
+		}
+		spanLen := end - start
+		if len(rep) <= spanLen {
+			copy(curMask[start+len(rep):], curMask[end:])
+			for i := start; i < start+len(rep); i++ {
+				curMask[i] = false
+			}
+			curMask = curMask[:len(curMask)-(spanLen-len(rep))]
+		} else {
+			grow := len(rep) - spanLen
+			oldLen := len(curMask)
+			curMask = append(curMask, make([]bool, grow)...)
+			copy(curMask[end+grow:], curMask[end:oldLen])
+			for i := start; i < start+len(rep); i++ {
+				curMask[i] = false
+			}
+		}
 	}
-	return cur, curMask
+	if wantMask {
+		return cur, curMask, nil
+	}
+	if copiedMask {
+		return cur, nil, curMask
+	}
+	return cur, nil, maskScratch
 }
 
 func spliceLineWithMask(line string, lineMask []bool, start, end int, replacement string) (string, []bool) {
@@ -574,8 +614,17 @@ func spliceLineWithMask(line string, lineMask []bool, start, end int, replacemen
 }
 
 func stripUnmaskedBoilerplatePass(line string, lineMask []bool) (string, []bool, bool) {
-	if len(lineMask) != len(line) {
+	start, end, rep, ok := stripUnmaskedBoilerplatePassBounds(line, lineMask)
+	if !ok {
 		return line, lineMask, false
+	}
+	updated, updatedMask := spliceLineWithMask(line, lineMask, start, end, rep)
+	return updated, updatedMask, true
+}
+
+func stripUnmaskedBoilerplatePassBounds(line string, lineMask []bool) (int, int, string, bool) {
+	if len(lineMask) != len(line) {
+		return 0, 0, "", false
 	}
 	lead := 0
 	for lead < len(line) && (line[lead] == ' ' || line[lead] == '\t') {
@@ -610,8 +659,7 @@ func stripUnmaskedBoilerplatePass(line string, lineMask []bool) (string, []bool,
 		if rule.caseFold && rep != "" && candStart > 0 && line[candStart] >= 'a' && line[candStart] <= 'z' && rep[0] >= 'A' && rep[0] <= 'Z' {
 			rep = string(rep[0]+('a'-'A')) + rep[1:]
 		}
-		updated, updatedMask := spliceLineWithMask(line, lineMask, candStart, candEnd, rep)
-		return updated, updatedMask, true
+		return candStart, candEnd, rep, true
 	}
 
 	// Safe mid-sentence literal replacement (" in order to " -> " to ") only when unmasked.
@@ -624,8 +672,7 @@ func stripUnmaskedBoilerplatePass(line string, lineMask []bool) (string, []bool,
 			absStart := prefixEnd + idx
 			absEnd := absStart + len(rule.prefix)
 			if absEnd <= len(line) && isUnmaskedRange(lineMask, absStart, absEnd) {
-				updated, updatedMask := spliceLineWithMask(line, lineMask, absStart, absEnd, rule.replacement)
-				return updated, updatedMask, true
+				return absStart, absEnd, rule.replacement, true
 			}
 			nextOffset := absEnd
 			if nextOffset >= len(line) {
@@ -638,15 +685,19 @@ func stripUnmaskedBoilerplatePass(line string, lineMask []bool) (string, []bool,
 			idx = (nextOffset - prefixEnd) + rel
 		}
 	}
-	return line, lineMask, false
+	return 0, 0, "", false
 }
 
 func collapseUnmaskedInlineSpaces(line string, lineMask []bool) string {
-	collapsed, _ := collapseUnmaskedInlineSpacesWithMask(line, lineMask)
+	collapsed, _ := collapseUnmaskedInlineSpacesCore(line, lineMask, false, nil)
 	return collapsed
 }
 
 func collapseUnmaskedInlineSpacesWithMask(line string, lineMask []bool) (string, []bool) {
+	return collapseUnmaskedInlineSpacesCore(line, lineMask, true, nil)
+}
+
+func collapseUnmaskedInlineSpacesCore(line string, lineMask []bool, wantMask bool, maskBuf []bool) (string, []bool) {
 	if len(lineMask) != len(line) {
 		return line, lineMask
 	}
@@ -681,9 +732,16 @@ func collapseUnmaskedInlineSpacesWithMask(line string, lineMask []bool) (string,
 	}
 	var b strings.Builder
 	b.Grow(len(line))
-	outMask := make([]bool, 0, len(line))
+	var outMask []bool
+	if wantMask {
+		if cap(maskBuf) >= len(line) {
+			outMask = maskBuf[:0]
+		} else {
+			outMask = make([]bool, 0, len(line))
+		}
+		outMask = append(outMask, lineMask[:lead]...)
+	}
 	b.WriteString(line[:lead])
-	outMask = append(outMask, lineMask[:lead]...)
 	var prevRune rune
 	pendingSpace := false
 	pendingHasASCII := false
@@ -702,13 +760,17 @@ func collapseUnmaskedInlineSpacesWithMask(line string, lineMask []bool) (string,
 			suppressForCJK := (prevRune != 0 && isCJKPunct(prevRune)) || (unmasked && isCJKPunct(r))
 			if prevRune != 0 && !suppressForCJK && (pendingHasASCII || (isASCIIAlphaNum(prevRune) && isASCIIAlphaNum(r))) {
 				b.WriteByte(' ')
-				outMask = append(outMask, false)
+				if wantMask {
+					outMask = append(outMask, false)
+				}
 			}
 			pendingSpace = false
 			pendingHasASCII = false
 		}
 		b.WriteString(line[i : i+w])
-		outMask = append(outMask, lineMask[i:i+w]...)
+		if wantMask {
+			outMask = append(outMask, lineMask[i:i+w]...)
+		}
 		prevRune = r
 		i += w
 	}
@@ -746,18 +808,23 @@ func compactInlineJSONSpansFromPrecomputedWithDiff(text string, skipMask []bool,
 		return text, skipMask, false, "", ""
 	}
 	var out, jsonOrig, jsonComp strings.Builder
-	out.Grow(len(text))
+	var compact bytes.Buffer
+	var candBuf []byte
 	canSpliceMask := len(skipMask) == len(text)
 	var outMask []bool
-	if canSpliceMask {
-		outMask = make([]bool, 0, len(text))
-	}
 	last := 0
 	changed := false
 	for _, span := range spans {
 		cand := text[span[0]:span[1]]
-		var compact bytes.Buffer
-		if err := json.Compact(&compact, []byte(cand)); err == nil && compact.Len() < len(cand) {
+		candBuf = append(candBuf[:0], cand...)
+		compact.Reset()
+		if err := json.Compact(&compact, candBuf); err == nil && compact.Len() < len(cand) {
+			if !changed {
+				out.Grow(len(text))
+				if canSpliceMask {
+					outMask = make([]bool, 0, len(text))
+				}
+			}
 			out.WriteString(text[last:span[0]])
 			cBytes := compact.Bytes()
 			out.Write(cBytes)
@@ -958,6 +1025,7 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 	}
 
 	outLines := make([]string, 0, len(lines))
+	var collapseMaskBuf, stripMaskBuf []bool
 	blankRun := 0
 	inFrontmatter := false
 	inIndentedCode := false
@@ -1091,8 +1159,11 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 			if len(formatted) != len(lineText) {
 				lineMask = lineMask[:len(formatted)]
 			}
-			collapsed, collapsedMask := collapseUnmaskedInlineSpacesWithMask(formatted, lineMask)
-			lineText = stripUnmaskedBoilerplate(collapsed, collapsedMask)
+			collapsed, collapsedMask := collapseUnmaskedInlineSpacesCore(formatted, lineMask, true, collapseMaskBuf)
+			if collapsed != formatted {
+				collapseMaskBuf = collapsedMask
+			}
+			lineText, _, stripMaskBuf = stripUnmaskedBoilerplateCore(collapsed, collapsedMask, false, stripMaskBuf)
 			if !needsFullGuard && lineText != collapsed {
 				if hasDigitNearBoilerplateEdit(collapsed, lineText) {
 					needsFullGuard = true
@@ -2129,6 +2200,29 @@ func compactJSONSchemaNodeWithOptions(node map[string]any, propKey string, depth
 	return mutated
 }
 
+func nextNonBlankIsMaskedIndentedCode(work string, mask []bool, pos int) bool {
+	for pos <= len(work) {
+		relNL := strings.IndexByte(work[pos:], '\n')
+		end := len(work)
+		if relNL >= 0 {
+			end = pos + relNL
+		}
+		contentEnd := end
+		if contentEnd > pos && work[contentEnd-1] == '\r' && contentEnd-1 < len(mask) && !mask[contentEnd-1] {
+			contentEnd--
+		}
+		line := work[pos:contentEnd]
+		if strings.TrimSpace(line) != "" {
+			return pos < len(mask) && mask[pos] && hasMarkdownIndentedCodePrefix(line)
+		}
+		if relNL < 0 {
+			break
+		}
+		pos = end + 1
+	}
+	return false
+}
+
 // localCompactToolDescription losslessly trims redundant whitespace, blank lines,
 // inline JSON whitespace, ATX heading suffixes, and safe boilerplate lead-ins/phrases
 // inside tool schema descriptions while preserving code blocks, inline backticks,
@@ -2145,6 +2239,7 @@ func localCompactToolDescription(desc string) (string, bool) {
 		return desc, false
 	}
 	outLines := make([]string, 0, strings.Count(work, "\n")+1)
+	checkedBlankRun := false
 	pos := 0
 	for pos <= len(work) {
 		relNL := strings.IndexByte(work[pos:], '\n')
@@ -2161,12 +2256,17 @@ func localCompactToolDescription(desc string) (string, bool) {
 		nlMasked := end < len(work) && mask[end]
 
 		if strings.TrimSpace(lineText) == "" && isUnmaskedRange(lineMask, 0, len(lineMask)) && !nlMasked {
+			if !checkedBlankRun && len(outLines) > 0 && outLines[len(outLines)-1] != "" && relNL >= 0 && nextNonBlankIsMaskedIndentedCode(work, mask, end+1) {
+				outLines = append(outLines, "")
+			}
+			checkedBlankRun = true
 			if relNL < 0 {
 				break
 			}
 			pos = end + 1
 			continue
 		}
+		checkedBlankRun = false
 
 		tEnd := len(lineText)
 		for tEnd > 0 && (lineText[tEnd-1] == ' ' || lineText[tEnd-1] == '\t' || lineText[tEnd-1] == '\r') && !lineMask[tEnd-1] {
@@ -2239,18 +2339,24 @@ const (
 )
 
 var (
-	numberedFileLineRE  = regexp.MustCompile(`^\s*(\d+)[:|]\s?`)
 	codeStructuralRE    = regexp.MustCompile(`^\s*(?:\d+[:|]\s*)?(?:package\s+\S+|import\s+|from\s+\S+\s+import|func\s+|async\s+def\s+|def\s+|class\s+|type\s+\S+\s+(?:struct|interface|enum|=)|export\s+(?:default\s+|async\s+)?(?:function|class|const|interface|type|enum)\b|(?:pub\s+)?(?:async\s+)?fn\s+|impl\b|trait\b|enum\b|const\s+\S+\s*=|var\s+\S+\s*=|Showing lines\b|(?:mux|router|app)\.(?:Handle|HandleFunc|Get|Post|Put|Delete|Use)\b|CREATE\s+TABLE\b|##\s|//\s*---|/\*.*?\*/|<!--.*?-->|TODO\b|FIXME\b|ERROR\b|FAIL\b|PANIC\b)`)
 	codeLineSyntaxRE    = regexp.MustCompile(`^\s*(?:\d+[:|]\s*)?(?:func\s+|type\s+|import\s+|package\s+|class\s+|def\s+|function\s+|export\s+|const\s+|var\s+|return\b|if\s+.*\{|\}\s*(?:else\b.*)?)`)
 	distillDiagMarkerRE = regexp.MustCompile(`(?i)(?:error|fail(?:ed|ure)?|panic|fatal|warn(?:ing)?|exception|traceback|assertion|exit\s+code|status=|summary|total|passed|--- fail|^ok\t|✔|✖)`)
 )
 
 func parseNumberedLineNo(line string) (int, bool) {
-	m := numberedFileLineRE.FindStringSubmatch(line)
-	if len(m) < 2 {
+	i := 0
+	for i < len(line) && isRE2ASCIIWhitespace(line[i]) {
+		i++
+	}
+	start := i
+	for i < len(line) && line[i] >= '0' && line[i] <= '9' {
+		i++
+	}
+	if i == start || i >= len(line) || (line[i] != ':' && line[i] != '|') {
 		return 0, false
 	}
-	n, err := strconv.Atoi(m[1])
+	n, err := strconv.Atoi(line[start:i])
 	if err != nil || n <= 0 {
 		return 0, false
 	}
@@ -2258,25 +2364,34 @@ func parseNumberedLineNo(line string) (int, bool) {
 }
 
 func looksLikeCodeToolOutput(cleaned string) bool {
-	lines := strings.Split(cleaned, "\n")
-	if len(lines) < 30 {
+	if strings.Count(cleaned, "\n") < 29 {
 		return false
 	}
 	numberedCount := 0
 	codeSyntaxCount := 0
-	limit := len(lines)
-	if limit > 120 {
-		limit = 120
-	}
-	for i := 0; i < limit; i++ {
-		if _, ok := parseNumberedLineNo(lines[i]); ok {
+	pos := 0
+	for lineNo := 0; lineNo < 120 && pos <= len(cleaned); lineNo++ {
+		relNL := strings.IndexByte(cleaned[pos:], '\n')
+		end := len(cleaned)
+		if relNL >= 0 {
+			end = pos + relNL
+		}
+		line := cleaned[pos:end]
+		if _, ok := parseNumberedLineNo(line); ok {
 			numberedCount++
 		}
-		if codeLineSyntaxRE.MatchString(lines[i]) {
+		if codeLineSyntaxRE.MatchString(line) {
 			codeSyntaxCount++
 		}
+		if numberedCount >= 8 || codeSyntaxCount >= 3 {
+			return true
+		}
+		if relNL < 0 {
+			break
+		}
+		pos = end + 1
 	}
-	return numberedCount >= 8 || codeSyntaxCount >= 3
+	return false
 }
 
 func distillJSONNode(val any, depth int) any {
@@ -2445,113 +2560,570 @@ var ndjsonClassifierKeys = []string{
 	"error", "err", "msg", "message", "note", "reason", "state", "stage", "phase",
 }
 
-func isNDJSONErrorRecord(val any) bool {
-	m, ok := val.(map[string]any)
-	if !ok {
-		return false
+const (
+	ndjFieldLevel = iota
+	ndjFieldSeverity
+	ndjFieldLvl
+	ndjFieldType
+	ndjFieldEvent
+	ndjFieldKind
+	ndjFieldAction
+	ndjFieldOp
+	ndjFieldMethod
+	ndjFieldPath
+	ndjFieldRoute
+	ndjFieldService
+	ndjFieldComponent
+	ndjFieldModule
+	ndjFieldStatus
+	ndjFieldStatusCode
+	ndjFieldCode
+	ndjFieldOk
+	ndjFieldSuccess
+	ndjFieldError
+	ndjFieldErr
+	ndjFieldMsg
+	ndjFieldMessage
+	ndjFieldNote
+	ndjFieldReason
+	ndjFieldState
+	ndjFieldStage
+	ndjFieldPhase
+	ndjFieldException
+	ndjFieldTraceback
+	ndjFieldStack
+	ndjFieldCount
+)
+
+var (
+	rawJSONTrue  = json.RawMessage("true")
+	rawJSONFalse = json.RawMessage("false")
+
+	ndjsonErrLevelFields   = [...]int{ndjFieldLevel, ndjFieldSeverity, ndjFieldLvl}
+	ndjsonErrStatusFields  = [...]int{ndjFieldStatus, ndjFieldStatusCode}
+	ndjsonErrBoolFields    = [...]int{ndjFieldOk, ndjFieldSuccess}
+	ndjsonErrPayloadFields = [...]int{ndjFieldError, ndjFieldErr, ndjFieldException, ndjFieldTraceback, ndjFieldStack}
+
+	ndjsonClassifierFieldIDs = [...]int{
+		ndjFieldLevel, ndjFieldSeverity, ndjFieldLvl, ndjFieldType, ndjFieldEvent,
+		ndjFieldKind, ndjFieldAction, ndjFieldOp, ndjFieldMethod, ndjFieldPath,
+		ndjFieldRoute, ndjFieldService, ndjFieldComponent, ndjFieldModule,
+		ndjFieldStatus, ndjFieldStatusCode, ndjFieldCode, ndjFieldOk, ndjFieldSuccess,
+		ndjFieldError, ndjFieldErr, ndjFieldMsg, ndjFieldMessage, ndjFieldNote,
+		ndjFieldReason, ndjFieldState, ndjFieldStage, ndjFieldPhase,
 	}
-	for _, k := range []string{"level", "severity", "lvl"} {
-		if s, ok := m[k].(string); ok {
-			switch strings.ToLower(strings.TrimSpace(s)) {
-			case "error", "err", "fatal", "panic", "critical", "crit", "alert", "emerg", "fail", "failed":
-				return true
-			}
-		}
+)
+
+func ndjsonFieldIDFromBytes(k []byte) int {
+	switch string(k) {
+	case "level":
+		return ndjFieldLevel
+	case "severity":
+		return ndjFieldSeverity
+	case "lvl":
+		return ndjFieldLvl
+	case "type":
+		return ndjFieldType
+	case "event":
+		return ndjFieldEvent
+	case "kind":
+		return ndjFieldKind
+	case "action":
+		return ndjFieldAction
+	case "op":
+		return ndjFieldOp
+	case "method":
+		return ndjFieldMethod
+	case "path":
+		return ndjFieldPath
+	case "route":
+		return ndjFieldRoute
+	case "service":
+		return ndjFieldService
+	case "component":
+		return ndjFieldComponent
+	case "module":
+		return ndjFieldModule
+	case "status":
+		return ndjFieldStatus
+	case "status_code":
+		return ndjFieldStatusCode
+	case "code":
+		return ndjFieldCode
+	case "ok":
+		return ndjFieldOk
+	case "success":
+		return ndjFieldSuccess
+	case "error":
+		return ndjFieldError
+	case "err":
+		return ndjFieldErr
+	case "msg":
+		return ndjFieldMsg
+	case "message":
+		return ndjFieldMessage
+	case "note":
+		return ndjFieldNote
+	case "reason":
+		return ndjFieldReason
+	case "state":
+		return ndjFieldState
+	case "stage":
+		return ndjFieldStage
+	case "phase":
+		return ndjFieldPhase
+	case "exception":
+		return ndjFieldException
+	case "traceback":
+		return ndjFieldTraceback
+	case "stack":
+		return ndjFieldStack
+	default:
+		return -1
 	}
-	for _, k := range []string{"status", "status_code"} {
-		switch v := m[k].(type) {
-		case float64:
-			if v >= 400 {
-				return true
-			}
-		case json.Number:
-			if iv, err := v.Int64(); err == nil && iv >= 400 {
-				return true
-			}
-		}
-	}
-	for _, k := range []string{"ok", "success"} {
-		if b, ok := m[k].(bool); ok && !b {
-			return true
-		}
-	}
-	for _, k := range []string{"error", "err", "exception", "traceback", "stack"} {
-		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
-			return true
-		}
-		if sub, ok := m[k].(map[string]any); ok && len(sub) > 0 {
-			return true
-		}
-	}
-	return false
 }
 
-func ndjsonRecordSignature(val any, isErr bool) (sig string, label string) {
-	switch v := val.(type) {
-	case map[string]any:
-		keys := make([]string, 0, len(v))
-		for k := range v {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		var sigB, lblB strings.Builder
-		sigB.WriteString("obj:")
-		for i, k := range keys {
-			if i > 0 {
-				sigB.WriteByte(',')
-			}
-			sigB.WriteString(k)
-		}
-		lblCount := 0
-		for _, k := range ndjsonClassifierKeys {
-			raw, exists := v[k]
-			if !exists {
-				continue
-			}
-			var valStr string
-			switch tv := raw.(type) {
-			case string:
-				if !isErr && (k == "msg" || k == "message" || k == "note" || k == "reason") {
-					valStr = normalizeLogSignatureText(tv)
-				} else {
-					valStr = tv
-				}
-			case bool:
-				if tv {
-					valStr = "true"
-				} else {
-					valStr = "false"
-				}
-			case float64:
-				valStr = strconv.FormatFloat(tv, 'f', -1, 64)
-			case json.Number:
-				valStr = tv.String()
-			default:
-				continue
-			}
-			sigB.WriteByte('|')
-			sigB.WriteString(k)
-			sigB.WriteByte('=')
-			sigB.WriteString(valStr)
-			if lblCount < 3 && (k == "level" || k == "severity" || k == "status" || k == "component" || k == "service" || k == "event" || k == "type") {
-				if lblB.Len() > 0 {
-					lblB.WriteByte(' ')
-				}
-				lblB.WriteString(k)
-				lblB.WriteByte('=')
-				lblB.WriteString(valStr)
-				lblCount++
-			}
-		}
-		if lblB.Len() == 0 {
-			lblB.WriteString(fmt.Sprintf("%d keys", len(keys)))
-		}
-		return sigB.String(), lblB.String()
-	case []any:
-		return fmt.Sprintf("arr:%d", len(v)), fmt.Sprintf("array[%d]", len(v))
-	default:
-		return "scalar", "scalar"
+type ndjsonObjCapture struct {
+	keySpans  [][2]int
+	unescKeys []string
+	keyOrder  []int
+	rawData   []byte
+	fields    [ndjFieldCount]json.RawMessage
+	has       [ndjFieldCount]bool
+}
+
+func (c *ndjsonObjCapture) keyBytes(idx int) []byte {
+	sp := c.keySpans[idx]
+	if sp[0] >= 0 {
+		return c.rawData[sp[0]:sp[1]]
 	}
+	return []byte(c.unescKeys[-sp[0]-1])
+}
+
+func (c *ndjsonObjCapture) UnmarshalJSON(data []byte) error {
+	// encoding/json has already validated data as a single valid JSON object.
+	c.keySpans = c.keySpans[:0]
+	c.unescKeys = c.unescKeys[:0]
+	c.has = [ndjFieldCount]bool{}
+	c.rawData = data
+
+	i := 1
+	limit := len(data) - 1
+	for i < limit {
+		for i < limit && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n') {
+			i++
+		}
+		if i >= limit {
+			break
+		}
+		if data[i] == ',' {
+			i++
+			for i < limit && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n') {
+				i++
+			}
+			if i >= limit {
+				break
+			}
+		}
+		keyQuoteStart := i
+		i++
+		kStart := i
+		hasEsc := false
+		for i < limit {
+			b := data[i]
+			if b == '\\' {
+				hasEsc = true
+				i += 2
+				continue
+			}
+			if b == '"' {
+				break
+			}
+			i++
+		}
+		kEnd := i
+		if i < limit {
+			i++
+		}
+		fIdx := -1
+		if !hasEsc {
+			c.keySpans = append(c.keySpans, [2]int{kStart, kEnd})
+			fIdx = ndjsonFieldIDFromBytes(data[kStart:kEnd])
+		} else {
+			var ks string
+			if err := json.Unmarshal(data[keyQuoteStart:kEnd+1], &ks); err != nil {
+				return err
+			}
+			c.unescKeys = append(c.unescKeys, ks)
+			c.keySpans = append(c.keySpans, [2]int{-len(c.unescKeys), 0})
+			fIdx = ndjsonFieldIDFromBytes([]byte(ks))
+		}
+		for i < limit && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n') {
+			i++
+		}
+		if i < limit && data[i] == ':' {
+			i++
+		}
+		for i < limit && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n') {
+			i++
+		}
+		vStart := i
+		switch data[i] {
+		case '"':
+			i++
+			for i < limit {
+				b := data[i]
+				if b == '\\' {
+					i += 2
+					continue
+				}
+				if b == '"' {
+					i++
+					break
+				}
+				i++
+			}
+		case '{', '[':
+			depth := 0
+			inStr := false
+			for i < limit {
+				b := data[i]
+				if inStr {
+					if b == '\\' {
+						i += 2
+						continue
+					}
+					if b == '"' {
+						inStr = false
+					}
+					i++
+					continue
+				}
+				if b == '"' {
+					inStr = true
+				} else if b == '{' || b == '[' {
+					depth++
+				} else if b == '}' || b == ']' {
+					depth--
+					if depth == 0 {
+						i++
+						break
+					}
+				}
+				i++
+			}
+		default:
+			for i < limit {
+				b := data[i]
+				if b == ',' || b == '}' || b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+					break
+				}
+				i++
+			}
+		}
+		if fIdx >= 0 {
+			c.fields[fIdx] = data[vStart:i]
+			c.has[fIdx] = true
+		}
+	}
+	return nil
+}
+
+type ndjsonArrCounter struct {
+	count int
+}
+
+func (a *ndjsonArrCounter) UnmarshalJSON(data []byte) error {
+	// encoding/json has already validated data as a single valid JSON array.
+	i := 1
+	limit := len(data) - 1
+	for i < limit && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n') {
+		i++
+	}
+	if i >= limit {
+		a.count = 0
+		return nil
+	}
+	count := 1
+	depth := 0
+	inStr := false
+	for i < limit {
+		b := data[i]
+		if inStr {
+			if b == '\\' {
+				i += 2
+				continue
+			}
+			if b == '"' {
+				inStr = false
+			}
+			i++
+			continue
+		}
+		switch b {
+		case '"':
+			inStr = true
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+		case ',':
+			if depth == 0 {
+				count++
+			}
+		}
+		i++
+	}
+	a.count = count
+	return nil
+}
+
+func rawJSONStringToBuf(raw json.RawMessage, buf []byte) ([]byte, bool) {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return buf[:0], false
+	}
+	inner := raw[1 : len(raw)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		return append(buf[:0], inner...), true
+	}
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		return buf[:0], false
+	}
+	return append(buf[:0], s...), true
+}
+
+func isNDJSONErrorLevelBytes(b []byte) bool {
+	trimmed := bytes.TrimSpace(b)
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] >= 0x80 {
+			switch strings.ToLower(string(trimmed)) {
+			case "error", "err", "fatal", "panic", "critical", "crit", "alert", "emerg", "fail", "failed":
+				return true
+			default:
+				return false
+			}
+		}
+	}
+	s := string(trimmed)
+	switch len(trimmed) {
+	case 3:
+		return strings.EqualFold(s, "err")
+	case 4:
+		return strings.EqualFold(s, "fail") || strings.EqualFold(s, "crit")
+	case 5:
+		return strings.EqualFold(s, "error") || strings.EqualFold(s, "fatal") ||
+			strings.EqualFold(s, "panic") || strings.EqualFold(s, "alert") ||
+			strings.EqualFold(s, "emerg")
+	case 6:
+		return strings.EqualFold(s, "failed")
+	case 8:
+		return strings.EqualFold(s, "critical")
+	default:
+		return false
+	}
+}
+
+func isNDJSONErrorRecordCapture(c *ndjsonObjCapture, strBuf []byte) (bool, []byte) {
+	for _, fid := range ndjsonErrLevelFields {
+		if c.has[fid] {
+			raw := c.fields[fid]
+			if len(raw) >= 2 && raw[0] == '"' {
+				var okStr bool
+				strBuf, okStr = rawJSONStringToBuf(raw, strBuf)
+				if okStr && isNDJSONErrorLevelBytes(strBuf) {
+					return true, strBuf
+				}
+			}
+		}
+	}
+	for _, fid := range ndjsonErrStatusFields {
+		if c.has[fid] {
+			raw := c.fields[fid]
+			if len(raw) > 0 && (raw[0] == '-' || (raw[0] >= '0' && raw[0] <= '9')) {
+				if iv, err := strconv.ParseInt(string(raw), 10, 64); err == nil && iv >= 400 {
+					return true, strBuf
+				}
+			}
+		}
+	}
+	for _, fid := range ndjsonErrBoolFields {
+		if c.has[fid] {
+			if bytes.Equal(c.fields[fid], rawJSONFalse) {
+				return true, strBuf
+			}
+		}
+	}
+	for _, fid := range ndjsonErrPayloadFields {
+		if c.has[fid] {
+			raw := c.fields[fid]
+			if len(raw) >= 2 && raw[0] == '"' {
+				var okStr bool
+				strBuf, okStr = rawJSONStringToBuf(raw, strBuf)
+				if okStr && len(bytes.TrimSpace(strBuf)) > 0 {
+					return true, strBuf
+				}
+			} else if len(raw) >= 2 && raw[0] == '{' && raw[len(raw)-1] == '}' {
+				if len(bytes.TrimSpace(raw[1:len(raw)-1])) > 0 {
+					return true, strBuf
+				}
+			}
+		}
+	}
+	return false, strBuf
+}
+
+func appendNormalizedLogSignature(dst, s []byte) []byte {
+	inDigits := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			if !inDigits {
+				dst = append(dst, '#')
+				inDigits = true
+			}
+			continue
+		}
+		inDigits = false
+		dst = append(dst, c)
+	}
+	return dst
+}
+
+func isNDJSONLabelField(fid int) bool {
+	switch fid {
+	case ndjFieldLevel, ndjFieldSeverity, ndjFieldStatus, ndjFieldComponent, ndjFieldService, ndjFieldEvent, ndjFieldType:
+		return true
+	default:
+		return false
+	}
+}
+
+func appendNDJSONObjectSignature(c *ndjsonObjCapture, isErr bool, sigBuf, strBuf []byte) (int, []byte, []byte) {
+	numKeys := len(c.keySpans)
+	c.keyOrder = c.keyOrder[:0]
+	for i := 0; i < numKeys; i++ {
+		c.keyOrder = append(c.keyOrder, i)
+	}
+	if numKeys <= 32 {
+		for i := 1; i < numKeys; i++ {
+			cur := c.keyOrder[i]
+			curB := c.keyBytes(cur)
+			j := i - 1
+			for j >= 0 && bytes.Compare(c.keyBytes(c.keyOrder[j]), curB) > 0 {
+				c.keyOrder[j+1] = c.keyOrder[j]
+				j--
+			}
+			c.keyOrder[j+1] = cur
+		}
+	} else {
+		sort.Slice(c.keyOrder, func(i, j int) bool {
+			return bytes.Compare(c.keyBytes(c.keyOrder[i]), c.keyBytes(c.keyOrder[j])) < 0
+		})
+	}
+
+	sigBuf = append(sigBuf[:0], "obj:"...)
+	uniqueKeys := 0
+	var prevKey []byte
+	for _, idx := range c.keyOrder {
+		kb := c.keyBytes(idx)
+		if uniqueKeys > 0 && bytes.Equal(kb, prevKey) {
+			continue
+		}
+		if uniqueKeys > 0 {
+			sigBuf = append(sigBuf, 0)
+		}
+		sigBuf = append(sigBuf, kb...)
+		prevKey = kb
+		uniqueKeys++
+	}
+	for i, fid := range ndjsonClassifierFieldIDs {
+		if !c.has[fid] {
+			continue
+		}
+		raw := c.fields[fid]
+		if len(raw) == 0 {
+			continue
+		}
+		k := ndjsonClassifierKeys[i]
+		switch {
+		case raw[0] == '"':
+			var okStr bool
+			strBuf, okStr = rawJSONStringToBuf(raw, strBuf)
+			if !okStr {
+				continue
+			}
+			sigBuf = append(sigBuf, 1)
+			sigBuf = append(sigBuf, k...)
+			sigBuf = append(sigBuf, 0)
+			if !isErr && (fid == ndjFieldMsg || fid == ndjFieldMessage || fid == ndjFieldNote || fid == ndjFieldReason) {
+				sigBuf = appendNormalizedLogSignature(sigBuf, strBuf)
+			} else {
+				sigBuf = append(sigBuf, strBuf...)
+			}
+		case bytes.Equal(raw, rawJSONTrue):
+			sigBuf = append(sigBuf, 1)
+			sigBuf = append(sigBuf, k...)
+			sigBuf = append(sigBuf, "\x00true"...)
+		case bytes.Equal(raw, rawJSONFalse):
+			sigBuf = append(sigBuf, 1)
+			sigBuf = append(sigBuf, k...)
+			sigBuf = append(sigBuf, "\x00false"...)
+		case raw[0] == '-' || (raw[0] >= '0' && raw[0] <= '9'):
+			sigBuf = append(sigBuf, 1)
+			sigBuf = append(sigBuf, k...)
+			sigBuf = append(sigBuf, 0)
+			sigBuf = append(sigBuf, raw...)
+		}
+	}
+	return uniqueKeys, sigBuf, strBuf
+}
+
+func buildNDJSONObjectLabel(c *ndjsonObjCapture, keysCount int, lblBuf, strBuf []byte) ([]byte, []byte) {
+	lblBuf = lblBuf[:0]
+	lblCount := 0
+	for i, fid := range ndjsonClassifierFieldIDs {
+		if lblCount >= 3 {
+			break
+		}
+		if !isNDJSONLabelField(fid) || !c.has[fid] {
+			continue
+		}
+		raw := c.fields[fid]
+		if len(raw) == 0 {
+			continue
+		}
+		var val []byte
+		switch {
+		case raw[0] == '"':
+			var okStr bool
+			strBuf, okStr = rawJSONStringToBuf(raw, strBuf)
+			if !okStr {
+				continue
+			}
+			val = strBuf
+		case bytes.Equal(raw, rawJSONTrue):
+			val = rawJSONTrue
+		case bytes.Equal(raw, rawJSONFalse):
+			val = rawJSONFalse
+		case raw[0] == '-' || (raw[0] >= '0' && raw[0] <= '9'):
+			val = raw
+		default:
+			continue
+		}
+		if len(lblBuf) > 0 {
+			lblBuf = append(lblBuf, ' ')
+		}
+		lblBuf = append(lblBuf, ndjsonClassifierKeys[i]...)
+		lblBuf = append(lblBuf, '=')
+		lblBuf = append(lblBuf, val...)
+		lblCount++
+	}
+	if len(lblBuf) == 0 {
+		lblBuf = strconv.AppendInt(lblBuf, int64(keysCount), 10)
+		lblBuf = append(lblBuf, " keys"...)
+	}
+	return lblBuf, strBuf
 }
 
 func distillNDJSONRun(lines []string) ([]string, int) {
@@ -2560,27 +3132,54 @@ func distillNDJSONRun(lines []string) ([]string, int) {
 		return nil, 0
 	}
 	type parsedRec struct {
-		sig   string
-		label string
+		sigID int
 		isErr bool
 	}
 	recs := make([]parsedRec, n)
+	sigToID := make(map[string]int, 8)
+	labels := make([]string, 0, 8)
+
+	var objCap ndjsonObjCapture
+	var arrCap ndjsonArrCounter
+	var lineBuf, sigBuf, strBuf, lblBuf []byte
+
 	for i, raw := range lines {
 		t := strings.TrimSpace(raw)
-		if !isNDJSONLineCandidate(t) || !json.Valid([]byte(t)) {
+		if !isNDJSONLineCandidate(t) {
 			return nil, 0
 		}
-		var val any
-		dec := json.NewDecoder(strings.NewReader(t))
-		dec.UseNumber()
-		if err := dec.Decode(&val); err != nil {
-			return nil, 0
+		lineBuf = append(lineBuf[:0], t...)
+		isErr := false
+		uniqueKeys := 0
+		if t[0] == '{' {
+			if err := json.Unmarshal(lineBuf, &objCap); err != nil {
+				return nil, 0
+			}
+			isErr, strBuf = isNDJSONErrorRecordCapture(&objCap, strBuf)
+			uniqueKeys, sigBuf, strBuf = appendNDJSONObjectSignature(&objCap, isErr, sigBuf, strBuf)
+		} else {
+			if err := json.Unmarshal(lineBuf, &arrCap); err != nil {
+				return nil, 0
+			}
+			sigBuf = append(sigBuf[:0], "arr:"...)
+			sigBuf = strconv.AppendInt(sigBuf, int64(arrCap.count), 10)
 		}
-		isErr := isNDJSONErrorRecord(val)
-		sig, lbl := ndjsonRecordSignature(val, isErr)
+
+		sigID, exists := sigToID[string(sigBuf)]
+		if !exists {
+			if t[0] == '{' {
+				lblBuf, strBuf = buildNDJSONObjectLabel(&objCap, uniqueKeys, lblBuf, strBuf)
+			} else {
+				lblBuf = append(lblBuf[:0], "array["...)
+				lblBuf = strconv.AppendInt(lblBuf, int64(arrCap.count), 10)
+				lblBuf = append(lblBuf, ']')
+			}
+			sigID = len(labels)
+			sigToID[string(sigBuf)] = sigID
+			labels = append(labels, string(lblBuf))
+		}
 		recs[i] = parsedRec{
-			sig:   sig,
-			label: lbl,
+			sigID: sigID,
 			isErr: isErr,
 		}
 	}
@@ -2588,23 +3187,23 @@ func distillNDJSONRun(lines []string) ([]string, int) {
 	keep := make([]bool, n)
 	keep[0] = true
 	keep[n-1] = true
-	errSigCount := make(map[string]int, 8)
-	normSigCount := make(map[string]int, 8)
+	errSigCount := make([]int, len(labels))
+	normSigCount := make([]int, len(labels))
 	keptErrUnique := 0
 	keptNormUnique := 0
 	for i := 0; i < n; i++ {
 		r := recs[i]
 		if r.isErr {
-			errSigCount[r.sig]++
-			if errSigCount[r.sig] <= 2 && keptErrUnique < 25 {
-				if errSigCount[r.sig] == 1 {
+			errSigCount[r.sigID]++
+			if errSigCount[r.sigID] <= 2 && keptErrUnique < 25 {
+				if errSigCount[r.sigID] == 1 {
 					keptErrUnique++
 				}
 				keep[i] = true
 			}
 		} else {
-			normSigCount[r.sig]++
-			if normSigCount[r.sig] == 1 && keptNormUnique < 12 {
+			normSigCount[r.sigID]++
+			if normSigCount[r.sigID] == 1 && keptNormUnique < 12 {
 				keptNormUnique++
 				keep[i] = true
 			}
@@ -2645,7 +3244,7 @@ func distillNDJSONRun(lines []string) ([]string, int) {
 			continue
 		}
 		j := i
-		label := recs[i].label
+		label := labels[recs[i].sigID]
 		for j < n && !keep[j] {
 			j++
 		}
@@ -3003,10 +3602,12 @@ func foldCompilerDiagsAndRepeats(lines []string) ([]string, int) {
 		file     string
 		lineCol  string
 		code     string
-		sig      string
+		groupID  int
 	}
-	diagsByLine := make(map[int]diagEntry)
-	groups := make(map[string][]diagEntry)
+	var diags []diagEntry
+	var sigToGroup map[string]int
+	var groups [][]int
+	var sigBuf []byte
 
 	for i := 0; i < len(lines); {
 		f, lc, code, msg, ok := parseCompilerDiagLine(lines[i])
@@ -3014,8 +3615,15 @@ func foldCompilerDiagsAndRepeats(lines []string) ([]string, int) {
 			i++
 			continue
 		}
+		if sigToGroup == nil {
+			sigToGroup = make(map[string]int, 8)
+		}
+		sigBuf = append(sigBuf[:0], f...)
+		sigBuf = append(sigBuf, '|')
+		sigBuf = append(sigBuf, code...)
+		sigBuf = append(sigBuf, '|')
+		sigBuf = append(sigBuf, msg...)
 		end := i + 1
-		var contB strings.Builder
 		for end < len(lines) && end < i+3 {
 			nxt := lines[end]
 			if !strings.HasPrefix(nxt, "  ") || isJSStackFrameLine(nxt) {
@@ -3024,37 +3632,47 @@ func foldCompilerDiagsAndRepeats(lines []string) ([]string, int) {
 			if _, _, _, _, isNextDiag := parseCompilerDiagLine(nxt); isNextDiag {
 				break
 			}
-			contB.WriteByte('\n')
-			contB.WriteString(nxt)
+			sigBuf = append(sigBuf, '\n')
+			sigBuf = append(sigBuf, nxt...)
 			end++
 		}
-		sig := f + "|" + code + "|" + msg + contB.String()
-		ent := diagEntry{
+		gid, exists := sigToGroup[string(sigBuf)]
+		if !exists {
+			gid = len(groups)
+			sigToGroup[string(sigBuf)] = gid
+			groups = append(groups, nil)
+		}
+		diagIdx := len(diags)
+		diags = append(diags, diagEntry{
 			startIdx: i,
 			endIdx:   end,
 			file:     f,
 			lineCol:  lc,
 			code:     code,
-			sig:      sig,
-		}
-		diagsByLine[i] = ent
-		groups[sig] = append(groups[sig], ent)
+			groupID:  gid,
+		})
+		groups[gid] = append(groups[gid], diagIdx)
 		i = end
 	}
 
 	out := make([]string, 0, len(lines))
 	folded := 0
+	diagCursor := 0
 	for i := 0; i < len(lines); {
-		if ent, isDiag := diagsByLine[i]; isDiag {
-			grp := groups[ent.sig]
+		for diagCursor < len(diags) && diags[diagCursor].startIdx < i {
+			diagCursor++
+		}
+		if diagCursor < len(diags) && diags[diagCursor].startIdx == i {
+			ent := diags[diagCursor]
+			grp := groups[ent.groupID]
 			if len(grp) >= 3 {
-				if grp[0].startIdx == i {
+				if grp[0] == diagCursor {
 					for k := ent.startIdx; k < ent.endIdx; k++ {
 						out = append(out, lines[k])
 					}
 					locs := make([]string, 0, len(grp)-1)
-					for _, g := range grp[1:] {
-						locs = append(locs, g.lineCol)
+					for _, gIdx := range grp[1:] {
+						locs = append(locs, diags[gIdx].lineCol)
 					}
 					label := ent.code
 					if label == "" {
@@ -3062,15 +3680,15 @@ func foldCompilerDiagsAndRepeats(lines []string) ([]string, int) {
 					}
 					out = append(out, fmt.Sprintf("[... +%d more %s in %s at %s (%d total)]", len(grp)-1, label, ent.file, formatLocSampleList(locs), len(grp)))
 					folded += len(grp) - 1
-				} else {
-					// Already summarized at first occurrence.
 				}
+				diagCursor++
 				i = ent.endIdx
 				continue
 			}
 			for k := ent.startIdx; k < ent.endIdx; k++ {
 				out = append(out, lines[k])
 			}
+			diagCursor++
 			i = ent.endIdx
 			continue
 		}
@@ -3281,28 +3899,40 @@ func distillToolResultDeterministic(original, encoding, mode string) (string, in
 	if mode != "epoch" && mode != "aggressive" {
 		return original, 0, 0, false
 	}
+	origRunes := utf8.RuneCountInString(strings.TrimSpace(original))
+	if origRunes < minToolResultDistillRunes {
+		return original, 0, 0, false
+	}
 	origCount, err := measureTokens(original, encoding)
 	if err != nil || origCount.Tokens <= 0 {
 		return original, 0, 0, false
 	}
-	origRunes := utf8.RuneCountInString(strings.TrimSpace(original))
-	if origRunes < minToolResultDistillRunes {
-		return original, origCount.Tokens, origCount.Tokens, false
+	cleaned := original
+	if strings.IndexByte(cleaned, '\x1b') >= 0 {
+		if strings.Contains(cleaned, "\x1b]") {
+			cleaned = localANSIOSCRE.ReplaceAllString(cleaned, "")
+		}
+		if strings.Contains(cleaned, "\x1b[") {
+			cleaned = localANSIEscapeRE.ReplaceAllString(cleaned, "")
+		}
 	}
-	cleanedANSI := localANSIEscapeRE.ReplaceAllString(localANSIOSCRE.ReplaceAllString(original, ""), "")
-	cleaned := resolveTerminalCRProgress(cleanedANSI)
+	if strings.IndexByte(cleaned, '\r') >= 0 {
+		cleaned = resolveTerminalCRProgress(cleaned)
+	}
 	trimmed := strings.TrimSpace(cleaned)
 
 	var distilled string
-	if ((strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}")) ||
-		(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]"))) &&
-		json.Valid([]byte(trimmed)) {
+	if (strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}")) ||
+		(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")) {
 		dec := json.NewDecoder(strings.NewReader(trimmed))
 		dec.UseNumber()
 		var parsed any
 		if dec.Decode(&parsed) == nil {
-			if marshaled, mErr := json.Marshal(distillJSONNode(parsed, 0)); mErr == nil {
-				distilled = string(marshaled)
+			var extra any
+			if dec.Decode(&extra) == io.EOF {
+				if marshaled, mErr := json.Marshal(distillJSONNode(parsed, 0)); mErr == nil {
+					distilled = string(marshaled)
+				}
 			}
 		}
 	}

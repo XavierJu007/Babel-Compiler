@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDistillNDJSONPreservesErrorsSchemasAndNeverInflates(t *testing.T) {
@@ -237,6 +238,9 @@ func TestLocalCompactToolDescriptionCRAndIdempotence(t *testing.T) {
 		"Please note that # foo ###",
 		"\"foo\r\n",
 		"```\n\n\n",
+		"0\n\n\t0",
+		"0\n\t\n\t0",
+		"Usage:\n\n    if x:\n        return 1\n\nExtra   spaces   here.",
 	}
 	for _, input := range cases {
 		first, changed1 := localCompactToolDescription(input)
@@ -278,5 +282,132 @@ func TestDistillNDJSONRejectsMultiObjectLines(t *testing.T) {
 	distilled, _, _, _ := distillToolResultDeterministic(raw, "o200k_base", "epoch")
 	if !strings.Contains(distilled, "must_not_drop_second_object") {
 		t.Fatalf("expected multi-object second record to remain preserved, got:\n%s", distilled)
+	}
+}
+
+func TestDistillNDJSONEdgeCasesAndShortGuard(t *testing.T) {
+	// 1) Short inputs must abort before token counting.
+	short := `{"id":1,"level":"info","msg":"tiny"}`
+	if out, origTok, compTok, changed := distillToolResultDeterministic(short, "o200k_base", "epoch"); changed || out != short || origTok != 0 || compTok != 0 {
+		t.Fatalf("expected short tool result to short-circuit cleanly, got changed=%v orig=%d comp=%d", changed, origTok, compTok)
+	}
+
+	// 2) Escaped keys/values, nested error objects, status>=400, ok=false, duplicate keys, and arrays.
+	lines := []string{
+		`{"id":1,"level":"info","msg":"req 101 \"ok\"","meta":{"a":1}}`,
+		`{"id":2,"level":"info","msg":"req 102 \"ok\"","meta":{"a":2}}`,
+		`{"id":3,"level":"info","msg":"req 103 \"ok\"","meta":{"a":3}}`,
+		`{"id":4,"level":"info","msg":"req 104 \"ok\"","meta":{"a":4}}`,
+		`{"id":5,"\u006cevel":"error","msg":"escaped_error_key_must_stay"}`,
+		`{"id":6,"level":"info","level":"error","msg":"duplicate_key_error_must_stay"}`,
+		`{"id":7,"status":503,"msg":"status_503_must_stay"}`,
+		`{"id":8,"ok":false,"msg":"ok_false_must_stay"}`,
+		`{"id":9,"error":{"code":"E_CONN"},"msg":"nested_err_obj_must_stay"}`,
+		`{"id":10,"error":{},"msg":"empty_err_obj_10"}`,
+		`{"id":11,"level":"info","msg":"req 105 \"ok\"","meta":{"a":5}}`,
+		`{"id":12,"level":"info","msg":"req 106 \"ok\"","meta":{"a":6}}`,
+	}
+	folded, count := distillNDJSONRun(lines)
+	if count == 0 || len(folded) == 0 {
+		t.Fatalf("expected repetitive info lines to fold, got count=%d", count)
+	}
+	joined := strings.Join(folded, "\n")
+	for _, mustKeep := range []string{
+		"escaped_error_key_must_stay",
+		"duplicate_key_error_must_stay",
+		"status_503_must_stay",
+		"ok_false_must_stay",
+		"nested_err_obj_must_stay",
+	} {
+		if !strings.Contains(joined, mustKeep) {
+			t.Fatalf("expected error record %q preserved in:\n%s", mustKeep, joined)
+		}
+	}
+
+	// Array NDJSON run.
+	var arrLines []string
+	for i := 0; i < 10; i++ {
+		arrLines = append(arrLines, fmt.Sprintf(`[1, 2, %d]`, i))
+	}
+	arrFolded, arrCount := distillNDJSONRun(arrLines)
+	if arrCount == 0 || !strings.Contains(strings.Join(arrFolded, "\n"), "array[3]") {
+		t.Fatalf("expected array NDJSON run to fold with array[3] label, got count=%d out=%v", arrCount, arrFolded)
+	}
+
+	// Invalid JSON line aborts run safely.
+	badLines := append([]string{}, lines[:8]...)
+	badLines[4] = `{"id":5,"broken":`
+	if badFolded, badCount := distillNDJSONRun(badLines); badCount != 0 || badFolded != nil {
+		t.Fatalf("expected invalid JSON line to abort distillNDJSONRun, got count=%d", badCount)
+	}
+
+	// Non-ASCII error level (e.g. Turkish İ -> 'i' under strings.ToLower) must still classify as error (R1).
+	unicodeErrLines := []string{
+		`{"id":1,"level":"info","msg":"ok 1"}`,
+		`{"id":2,"level":"info","msg":"ok 2"}`,
+		`{"id":3,"level":"info","msg":"ok 3"}`,
+		`{"id":4,"level":"crİt","msg":"unicode_crit_must_stay"}`,
+		`{"id":5,"level":"info","msg":"ok 4"}`,
+		`{"id":6,"level":"info","msg":"ok 5"}`,
+	}
+	uFolded, uCount := distillNDJSONRun(unicodeErrLines)
+	if uCount == 0 || !strings.Contains(strings.Join(uFolded, "\n"), "unicode_crit_must_stay") {
+		t.Fatalf("expected non-ASCII error level crİt to be preserved, got count=%d out=%v", uCount, uFolded)
+	}
+
+	// Keys containing delimiter characters like ',' must not collide with separate keys (R2).
+	delimLines := []string{
+		`{"a,b":1,"level":"info","msg":"pad 1"}`,
+		`{"a":1,"b":2,"level":"info","msg":"pad 2"}`,
+		`{"a":1,"b":2,"level":"info","msg":"pad 3"}`,
+		`{"a":1,"b":2,"level":"info","msg":"pad 4"}`,
+		`{"a":1,"b":2,"level":"info","msg":"pad 5"}`,
+		`{"a":1,"b":2,"level":"info","msg":"pad 6"}`,
+	}
+	dFolded, dCount := distillNDJSONRun(delimLines)
+	if dCount == 0 || !strings.Contains(strings.Join(dFolded, "\n"), `"a,b":1`) || !strings.Contains(strings.Join(dFolded, "\n"), `"b":2`) {
+		t.Fatalf("expected distinct schemas {\"a,b\"} and {\"a\",\"b\"} to both keep their first record, got count=%d out=%v", dCount, dFolded)
+	}
+}
+
+func TestFoldCompilerDiagsAfterTemplateFoldAndLinearBlankRuns(t *testing.T) {
+	// R4: diagCursor must advance past lines skipped by template/repeat folding so later diagnostics still fold.
+	diagAfterTemplate := []string{
+		"[INFO] ./a.go:#: x",
+		"[INFO] ./a.go:1: x",
+		"[INFO] ./a.go:2: x",
+		"[INFO] ./a.go:3: x",
+		"plain",
+		"src/z.go:1:1: undefined: foo",
+		"src/z.go:2:1: undefined: foo",
+		"src/z.go:3:1: undefined: foo",
+	}
+	out, folded := foldCompilerDiagsAndRepeats(diagAfterTemplate)
+	if folded != 4 {
+		t.Fatalf("expected folded=4 (2 template + 2 compiler diags), got %d; out=%v", folded, out)
+	}
+	if !strings.Contains(strings.Join(out, "\n"), "+2 more similar diagnostics in src/z.go") {
+		t.Fatalf("expected src/z.go diagnostic group to fold after template fold, got %v", out)
+	}
+
+	// R5: large blank-line runs in localCompactToolDescription must remain O(n), not quadratic.
+	start := time.Now()
+	hugeBlank := "a" + strings.Repeat("\n \n", 10000) + "b"
+	comp, changed := localCompactToolDescription(hugeBlank)
+	elapsed := time.Since(start)
+	if !changed || comp != "a\nb" {
+		t.Fatalf("unexpected compaction result: changed=%v out=%q", changed, comp)
+	}
+	if elapsed > 250*time.Millisecond {
+		t.Fatalf("localCompactToolDescription took too long on 10k blank-line run (%v > 250ms)", elapsed)
+	}
+
+	hugeBlankCode := "a" + strings.Repeat("\n \n", 10000) + "\t0"
+	compCode, changedCode := localCompactToolDescription(hugeBlankCode)
+	if !changedCode || compCode != "a\n\n\t0" {
+		t.Fatalf("expected blank line preserved before indented code, got changed=%v out=%q", changedCode, compCode)
+	}
+	if compCode2, changedCode2 := localCompactToolDescription(compCode); changedCode2 || compCode2 != compCode {
+		t.Fatalf("expected idempotent result for hugeBlankCode, got changed=%v out=%q", changedCode2, compCode2)
 	}
 }
