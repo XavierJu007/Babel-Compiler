@@ -3684,6 +3684,34 @@ test('paged exports deduplicate overlapping IDs when live traffic shifts pages m
     assert.match(get('historySaveHint').textContent, /已导出 3 条历史审计记录/);
 });
 
+test('narrow-mobile (<= 640px) CSS rules wrap pane-footer, log-row-right, and constrain guide-tabs without breaking themes or zero-capsule style', () => {
+    const css = fs.readFileSync(path.join(__dirname, 'ui', 'styles.css'), 'utf8');
+
+    // Compiler .pane-footer wraps cleanly on narrow screens while keeping desktop spacer behavior intact.
+    assert.match(css, /\.pane-footer\s*\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;/);
+    assert.match(css, /\.log-row-primary\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/);
+    assert.match(css, /\.log-row-right\s*\{[^}]*flex-wrap:\s*wrap;[^}]*max-width:\s*100%;[^}]*min-width:\s*0;/);
+    assert.match(css, /\.log-role\s*\{[^}]*max-width:\s*100%;[^}]*overflow-wrap:\s*anywhere;/);
+    assert.match(css, /\.guide\s*\{[^}]*min-width:\s*0;/);
+    assert.match(css, /@media\s*\(max-width:\s*960px\)[\s\S]*?\.guide-tabs\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*max-width:\s*100%;[^}]*min-width:\s*0;[^}]*overflow-x:\s*auto;/);
+
+    const mobileMatch = css.match(/@media\s*\(max-width:\s*640px\)\s*\{([\s\S]*?)\n\}/);
+    assert.ok(mobileMatch, '@media (max-width: 640px) block must exist');
+    const mobileBlock = mobileMatch[1];
+    assert.match(mobileBlock, /\.pane-footer\s*\{[^}]*gap:\s*8px 10px;/);
+    assert.match(mobileBlock, /\.pane-footer\s+\.input-sm\s*\{\s*max-width:\s*100%;\s*\}/);
+    assert.match(mobileBlock, /\.pane-footer\s+\.pane-footer-spacer\s*\{\s*display:\s*none;\s*\}/);
+    assert.match(mobileBlock, /\.pane-footer\s+\.kbd-hint\s*\{\s*margin-left:\s*auto;\s*\}/);
+    assert.match(mobileBlock, /\.log-row-primary,\s*\.log-row-right\s*\{[^}]*max-width:\s*100%;[^}]*min-width:\s*0;/);
+    assert.match(mobileBlock, /\.log-row-right\s*\{[^}]*flex:\s*1 1 100%;[^}]*flex-shrink:\s*1;/);
+
+    // Theme tokens and zero-capsule invariant remain intact.
+    assert.match(css, /\[data-theme="night"\]/);
+    assert.match(css, /\[data-theme="dark"\]/);
+    assert.match(css, /\[data-theme="light"\]/);
+    assert.doesNotMatch(css, /border-radius:\s*999(?:9)?px/);
+});
+
 
 
 
