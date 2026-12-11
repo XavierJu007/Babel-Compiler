@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -459,5 +461,120 @@ func TestToolResultDistillationEpochVsAggressiveAndCacheSafety(t *testing.T) {
 				t.Fatalf("expected tool_result_distill=%q, got %v", tc.wantMode, resp.ProxySpeed["tool_result_distill"])
 			}
 		}
+	}
+}
+
+func TestCompressToolDescriptionsEndToEndCompileWithPolicy(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	proxyPolicyMu.Lock()
+	proxyMinRunes = 150
+	proxyAsyncWarmup = false
+	proxyLocalFastPath = true
+	proxySkipCacheControl = true
+	proxyPolicyMu.Unlock()
+
+	const toolDesc = "Read local repository files safely with explicit byte offsets, line limits, and deterministic UTF-8 validation."
+	const toolDescShort = "Read repo files safely with offsets, limits, UTF-8 validation."
+	if r := len([]rune(toolDesc)); r < minToolDescriptionRunes || r >= 150 {
+		t.Fatalf("unexpected fixture rune length %d", r)
+	}
+
+	compiler := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if len(body.Messages) > 0 && body.Messages[0].Content == verifyGatePrompt {
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+			return
+		}
+		orig := decodeCompilerInput(t, body.Messages[1].Content).Original
+		if orig == toolDesc {
+			writeModelContent(w, toolDescShort)
+			return
+		}
+		writeModelContent(w, orig)
+	}))
+	defer compiler.Close()
+
+	var upstreamBody map[string]any
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		upstreamBody, _ = decodeProxyPayload(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"cmpl-1","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":40}}`)
+	}))
+	defer upstream.Close()
+
+	cfg := Config{
+		ActiveProfile: "fixture",
+		Profiles: map[string]Profile{
+			"fixture": {Name: "fixture", APIKey: "k", BaseURL: compiler.URL, UpstreamOpenAI: upstream.URL, Model: "m", TokenEncoding: "estimate"},
+		},
+	}
+	if err := writeConfigFile(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	makePayload := func() map[string]any {
+		return map[string]any{
+			"model": "gpt-4o-mini",
+			"tools": []any{
+				map[string]any{
+					"type": "function",
+					"function": map[string]any{
+						"name":        "read_file",
+						"description": toolDesc,
+					},
+				},
+			},
+			"messages": []any{
+				map[string]any{"role": "user", "content": "hi"},
+			},
+		}
+	}
+
+	// 1. Direct compileProxyBlocksWithPolicy check.
+	payload := makePayload()
+	var blocks []proxyTextBlock
+	var estOrig, estComp int
+	openAIProxyAdapter.collectBlocks(payload, proxyCollectOptions{
+		skipCacheControl:         true,
+		compressToolDescriptions: true,
+		tokenEncoding:            "estimate",
+	}, &blocks, &estOrig, &estComp)
+	if len(blocks) != 1 || blocks[0].minRunes != minToolDescriptionRunes {
+		t.Fatalf("expected 1 collected tool block with minRunes=%d, got %+v", minToolDescriptionRunes, blocks)
+	}
+	var logIDs []string
+	mutated, origTok, savedTok, _, _ := compileProxyBlocksWithPolicy(context.Background(), "openai", blocks, cfg.Profiles["fixture"], getDialect(defaultDialectName), nil, &cfg, &logIDs, &estOrig, &estComp, false, true, nil)
+	if !mutated || savedTok <= 0 || origTok <= 0 || len(logIDs) == 0 {
+		t.Fatalf("expected 60-149 rune tool description to compile and adopt, got mutated=%v orig=%d saved=%d logIDs=%v", mutated, origTok, savedTok, logIDs)
+	}
+	gotDesc := payload["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)["description"].(string)
+	if gotDesc != toolDescShort {
+		t.Fatalf("expected compiled tool description %q, got %q", toolDescShort, gotDesc)
+	}
+
+	// 2. End-to-end HTTP proxy request with X-Babel-Compress-Tool-Descriptions: 1.
+	rawReq, _ := json.Marshal(makePayload())
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(rawReq))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer user-key")
+	req.Header.Set("X-Babel-Compress-Tool-Descriptions", "1")
+	rec := httptest.NewRecorder()
+	newServerMux().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("proxy status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotStatus := rec.Header().Get("X-Babel-Status"); gotStatus != "adopted" {
+		t.Fatalf("expected X-Babel-Status=adopted (not fallback/short_prompt), got %q", gotStatus)
+	}
+	forwardedDesc := upstreamBody["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)["description"].(string)
+	if forwardedDesc != toolDescShort {
+		t.Fatalf("expected upstream to receive compressed tool description %q, got %q", toolDescShort, forwardedDesc)
 	}
 }

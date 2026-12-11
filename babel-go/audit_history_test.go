@@ -428,3 +428,55 @@ func TestAuditHistoryExportExceeds100PageSize(t *testing.T) {
 		t.Fatalf("export view should return all 125 entries, got %d", len(expPayload.Entries))
 	}
 }
+
+func TestAuditHistorySavePreservesDirtyOnFailureAndClearsOnSuccess(t *testing.T) {
+	isolateAuditHistoryState(t)
+
+	recordProxyAuditHistory(ProxyLog{
+		ID:       "aud-dirty-retry-1",
+		Protocol: "openai",
+		Role:     "user",
+		Decision: "adopted",
+		Ratio:    "100→50 tok",
+		Original: "original prompt text",
+		Compiled: "short prompt",
+	})
+
+	// Make auditHistoryFilePath() a non-empty directory so os.Rename(tmp, path) fails.
+	histPath := auditHistoryFilePath()
+	if err := os.MkdirAll(filepath.Join(histPath, "blocker"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	saveAuditHistory()
+
+	auditHistory.mu.RLock()
+	stillDirty := auditHistory.dirty
+	auditHistory.mu.RUnlock()
+	if !stillDirty {
+		t.Fatalf("expected auditHistory.dirty to remain true after saveAuditHistory rename failure")
+	}
+
+	// Remove the blocker and retry saveAuditHistory(); dirty must clear and entry must persist.
+	if err := os.RemoveAll(histPath); err != nil {
+		t.Fatal(err)
+	}
+	saveAuditHistory()
+
+	auditHistory.mu.RLock()
+	dirtyAfter := auditHistory.dirty
+	auditHistory.mu.RUnlock()
+	if dirtyAfter {
+		t.Fatalf("expected auditHistory.dirty to clear after successful os.Rename")
+	}
+
+	auditHistory.mu.Lock()
+	auditHistory.resetLocked()
+	auditHistory.mu.Unlock()
+	loadAuditHistory()
+
+	loaded, ok := findAuditHistoryByID("aud-dirty-retry-1")
+	if !ok || loaded.Compiled != "short prompt" {
+		t.Fatalf("expected entry persisted after retry, got ok=%v loaded=%+v", ok, loaded)
+	}
+}

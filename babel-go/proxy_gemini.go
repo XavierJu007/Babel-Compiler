@@ -42,6 +42,10 @@ func isGeminiGeneratePath(reqPath string) bool {
 	return action == "generateContent" || action == "streamGenerateContent"
 }
 
+func isGeminiStreamGeneratePath(reqPath string) bool {
+	return isGeminiGeneratePath(reqPath) && strings.HasSuffix(reqPath, ":streamGenerateContent")
+}
+
 // buildGeminiProxyURL 将 /v1beta/... 请求路径映射到 Gemini 上游基址，避免重复 /v1beta。
 func buildGeminiProxyURL(upstreamBase, reqPath, rawQuery string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(upstreamBase))
@@ -324,6 +328,10 @@ func geminiRouteHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	proxyMetrics.requestsTotal.Add(1)
+	if err := rejectDisallowedLANUpstreamHeader(r); err != nil {
+		writeProxyError(w, "gemini", http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
 	if !geminiHasCallerAuth(r) {
 		writeProxyError(w, "gemini", http.StatusUnauthorized, "authentication_error", geminiProxyAdapter.missingAuthMessage)
 		return

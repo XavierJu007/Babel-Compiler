@@ -880,3 +880,204 @@ func TestProxyLogStorageDedupMemoryBudgetAndPaginatedAPI(t *testing.T) {
 		t.Fatalf("expected 404 for missing detail ID, got %d", recMissing.Code)
 	}
 }
+
+func TestProxyPassthroughSSEAcceptHeaderSetsIdentityAndFlushes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		path   string
+		bypass bool
+	}{
+		{name: "v1_passthrough", path: "/v1/custom-stream", bypass: false},
+		{name: "bypass_structured", path: "/v1/chat/completions", bypass: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateDomainIntegration(t)
+			isolateProxyState(t)
+
+			var gotAcceptEncoding atomic.Value
+			releaseChunk2 := make(chan struct{})
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotAcceptEncoding.Store(r.Header.Get("Accept-Encoding"))
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"chunk":1}`+"\n")
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				select {
+				case <-releaseChunk2:
+				case <-time.After(3 * time.Second):
+				}
+				_, _ = io.WriteString(w, `{"chunk":2}`+"\n")
+			}))
+			defer upstream.Close()
+
+			if err := writeConfigFile(Config{
+				ActiveProfile: "fixture",
+				Profiles: map[string]Profile{
+					"fixture": {Name: "fixture", APIKey: "k", BaseURL: upstream.URL, UpstreamOpenAI: upstream.URL, Model: "m"},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			srv := httptest.NewServer(newServerMux())
+			defer srv.Close()
+
+			req, err := http.NewRequest(http.MethodPost, srv.URL+tc.path, strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer user-key")
+			req.Header.Set("Accept", "text/event-stream")
+			req.Header.Set("Accept-Encoding", "gzip, br")
+			if tc.bypass {
+				req.Header.Set("X-Babel-Bypass", "1")
+			}
+
+			client := srv.Client()
+			client.Timeout = 5 * time.Second
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+
+			buf := make([]byte, 128)
+			n, readErr := resp.Body.Read(buf)
+			close(releaseChunk2)
+			if readErr != nil || n == 0 || !strings.Contains(string(buf[:n]), `"chunk":1`) {
+				t.Fatalf("expected immediate first chunk flush before chunk2 release, n=%d err=%v got=%q", n, readErr, string(buf[:n]))
+			}
+			rest, err := io.ReadAll(resp.Body)
+			if err != nil || !strings.Contains(string(rest), `"chunk":2`) {
+				t.Fatalf("expected second chunk, err=%v rest=%q", err, string(rest))
+			}
+			if enc, _ := gotAcceptEncoding.Load().(string); enc != "identity" {
+				t.Fatalf("expected Accept-Encoding=identity for %s, got %q", tc.name, enc)
+			}
+		})
+	}
+}
+
+func TestProxyOpenAIResponsesSSEUsageSamplerCapturesOver64KiBCompletedEvent(t *testing.T) {
+	// Non-data line > 64 KiB must be bounded/ignored without breaking later valid events.
+	hugeComment := ": " + strings.Repeat("x", maxSSELineBytes+1024) + "\n"
+
+	// Put large output before type/usage to verify late-appearing usage fields are also captured.
+	largeOutput := strings.Repeat("a", 96*1024)
+	completedLine := `data: {"response":{"output":[{"type":"message","content":[{"type":"output_text","text":"` + largeOutput + `"}]}],"usage":{"input_tokens":777,"input_tokens_details":{"cached_tokens":333}}},"type":"response.completed"}` + "\n\n"
+	if len(completedLine) <= maxSSELineBytes || len(completedLine) >= maxProxyUsageCaptureBytes {
+		t.Fatalf("unexpected fixture size: %d", len(completedLine))
+	}
+
+	sampler := newOpenAIResponsesSSEUsageSampler()
+	// Split "data:" prefix across chunks as well as body chunks.
+	sampler.Write([]byte(hugeComment))
+	sampler.Write([]byte("da"))
+	sampler.Write([]byte(completedLine[2 : len(completedLine)/2]))
+	sampler.Write([]byte(completedLine[len(completedLine)/2:]))
+
+	u := sampler.Usage()
+	if u.PromptTokens != 777 || u.CachedTokens != 333 {
+		t.Fatalf("expected PromptTokens=777 CachedTokens=333 from >64KiB response.completed, got %+v", u)
+	}
+
+	// Oversized data line (> 1 MiB) must drop cleanly without breaking subsequent events.
+	sampler2 := newOpenAIResponsesSSEUsageSampler()
+	oversizedData := "data: " + strings.Repeat("z", maxProxyUsageCaptureBytes+1024) + "\n"
+	smallCompleted := "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":55}}}\n\n"
+	sampler2.Write([]byte(oversizedData))
+	sampler2.Write([]byte(smallCompleted))
+	if got := sampler2.Usage(); got.PromptTokens != 55 {
+		t.Fatalf("expected recovery after >1MiB data line overflow, got %+v", got)
+	}
+}
+
+func TestProxyAsyncLogFallbackPendingUsageAppliesToAuditHistory(t *testing.T) {
+	isolateAuditHistoryState(t)
+
+	const logID = "px-pending-usage-1"
+	// 1. Sync usage arrives before insertProxyLog (simulating async append queued while usage falls back to sync).
+	applyUpstreamUsageSync([]string{logID}, 220, 110, proxyUpstreamUsage{
+		PromptTokens:        350,
+		CachedTokens:        120,
+		CacheCreationTokens: 30,
+	})
+	insertProxyLog(ProxyLog{
+		ID:       logID,
+		Protocol: "openai",
+		Role:     "system",
+		Decision: "adopted",
+		Ratio:    "220→110 tok",
+	})
+
+	entry, ok := findProxyLogByID(logID)
+	if !ok || entry.RealPromptTokens != 350 || entry.UpstreamCachedTokens != 120 || entry.UpstreamCacheCreationTokens != 30 || entry.EstOrigTokens != 220 {
+		t.Fatalf("expected pendingLogUsage applied to proxyLogs, got ok=%v entry=%+v", ok, entry)
+	}
+	hist, hOK := findAuditHistoryByID(logID)
+	if !hOK || hist.RealPromptTokens != 350 || hist.UpstreamCachedTokens != 120 || hist.UpstreamCacheCreationTokens != 30 || hist.EstOrigTokens != 220 {
+		t.Fatalf("expected pendingLogUsage applied to auditHistory, got ok=%v hist=%+v", hOK, hist)
+	}
+
+	// 2. Async queue overflow fallback via applyUpstreamUsageDetails also preserves usage end-to-end.
+	startAsyncLogRedaction()
+	const asyncID = "px-pending-usage-async-2"
+	appendProxyLog(ProxyLog{
+		ID:       asyncID,
+		Protocol: "openai",
+		Role:     "user",
+		Decision: "adopted",
+		Ratio:    "180→90 tok",
+	})
+	oldReserved := logRedactQueueBytes.Swap(maxAsyncLogQueueBytes + 1)
+	applyUpstreamUsageDetails([]string{asyncID}, 180, 90, proxyUpstreamUsage{PromptTokens: 410, CachedTokens: 90})
+	logRedactQueueBytes.Store(oldReserved)
+	drainAsyncLogRedaction(2 * time.Second)
+
+	entry2, ok2 := findProxyLogByID(asyncID)
+	if !ok2 || entry2.RealPromptTokens != 410 || entry2.UpstreamCachedTokens != 90 {
+		t.Fatalf("expected async fallback usage on proxyLogs, got ok=%v entry=%+v", ok2, entry2)
+	}
+	hist2, hOK2 := findAuditHistoryByID(asyncID)
+	if !hOK2 || hist2.RealPromptTokens != 410 || hist2.UpstreamCachedTokens != 90 {
+		t.Fatalf("expected async fallback usage on auditHistory, got ok=%v hist=%+v", hOK2, hist2)
+	}
+}
+
+func TestProxyForwardDirectDoesNotDoubleCountUpstreamErrors(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+
+	beforeErrors := proxyMetrics.upstreamErrorTotal.Load()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, `{"error":"bad_gateway"}`)
+	}))
+	defer upstream.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "fixture",
+		Profiles: map[string]Profile{
+			"fixture": {Name: "fixture", APIKey: "k", BaseURL: upstream.URL, UpstreamOpenAI: upstream.URL, Model: "m"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer user-key")
+	req.Header.Set("X-Babel-Bypass", "1")
+	rec := httptest.NewRecorder()
+	newServerMux().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d", rec.Code)
+	}
+	if delta := proxyMetrics.upstreamErrorTotal.Load() - beforeErrors; delta != 1 {
+		t.Fatalf("expected upstreamErrorTotal delta == 1 for single bypass 502 (no double-count), got %d", delta)
+	}
+}

@@ -447,6 +447,7 @@ func appendProxyTextBlockWithMinRunes(blocks *[]proxyTextBlock, role, text, enco
 		text:        text,
 		reqKeywords: reqKeywords,
 		apply:       apply,
+		minRunes:    minRunes,
 	})
 }
 

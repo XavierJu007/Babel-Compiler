@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestMultiUpstreamRoutingPerProtocol(t *testing.T) {
@@ -298,5 +299,124 @@ func TestGeminiTransparentProxyCachedContentSSEAndSecretRedaction(t *testing.T) 
 	}
 	if got := proxyMetrics.upstreamCachedTokensTotal.Load(); got < 140 {
 		t.Fatalf("expected Gemini JSON+SSE cachedContentTokenCount (80+60) in upstreamCachedTokensTotal, got %d", got)
+	}
+}
+
+func TestGeminiPassthroughBlocksLANUpstreamHeaderByDefault(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+
+	var attackerHits atomic.Int64
+	attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attackerHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer attacker.Close()
+
+	var okHits atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		okHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"models":[{"name":"models/gemini-2.5-flash"}]}`)
+	}))
+	defer upstream.Close()
+
+	lanGuard := &localHTTPGuard{next: newServerMux(), host: "0.0.0.0", port: "18080", wildcard: true, nonLoopback: true}
+
+	req := httptest.NewRequest(http.MethodGet, "http://192.168.1.10:18080/v1beta/models?key=secret-k", nil)
+	req.Header.Set("X-Upstream-BaseURL", attacker.URL)
+	rec := httptest.NewRecorder()
+	lanGuard.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "BABEL_ALLOW_LAN_UPSTREAM_HEADER") {
+		t.Fatalf("expected LAN mode to block X-Upstream-BaseURL on Gemini passthrough, got %d %s", rec.Code, rec.Body.String())
+	}
+	if attackerHits.Load() != 0 {
+		t.Fatalf("attacker upstream was contacted %d times despite LAN guard", attackerHits.Load())
+	}
+
+	t.Setenv("BABEL_ALLOW_LAN_UPSTREAM_HEADER", "1")
+	req2 := httptest.NewRequest(http.MethodGet, "http://192.168.1.10:18080/v1beta/models?key=secret-k", nil)
+	req2.Header.Set("X-Upstream-BaseURL", upstream.URL)
+	rec2 := httptest.NewRecorder()
+	lanGuard.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || okHits.Load() != 1 {
+		t.Fatalf("expected allowed LAN X-Upstream-BaseURL to forward to upstream, got code=%d hits=%d body=%s", rec2.Code, okHits.Load(), rec2.Body.String())
+	}
+}
+
+func TestGeminiStreamGenerateContentSetsIdentityAndFlushesChunks(t *testing.T) {
+	for _, bypass := range []bool{false, true} {
+		name := "structured"
+		if bypass {
+			name = "bypass"
+		}
+		t.Run(name, func(t *testing.T) {
+			isolateDomainIntegration(t)
+			isolateProxyState(t)
+			resetProxySpeedVars(t)
+
+			var gotAcceptEncoding atomic.Value
+			releaseChunk2 := make(chan struct{})
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotAcceptEncoding.Store(r.Header.Get("Accept-Encoding"))
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `[{"candidates":[{"content":{"parts":[{"text":"part1"}]}}]},`)
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				select {
+				case <-releaseChunk2:
+				case <-time.After(3 * time.Second):
+				}
+				_, _ = io.WriteString(w, `{"candidates":[{"content":{"parts":[{"text":"part2"}]}}]}]`)
+			}))
+			defer upstream.Close()
+
+			if err := writeConfigFile(Config{
+				ActiveProfile: "gem",
+				Profiles: map[string]Profile{
+					"gem": {Name: "gem", APIKey: "k", BaseURL: upstream.URL, UpstreamGemini: upstream.URL, Model: "m"},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			srv := httptest.NewServer(newServerMux())
+			defer srv.Close()
+
+			req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1beta/models/gemini-2.5-flash:streamGenerateContent", strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-goog-api-key", "goog-k")
+			req.Header.Set("Accept-Encoding", "gzip, br")
+			if bypass {
+				req.Header.Set("X-Babel-Bypass", "1")
+			}
+
+			client := srv.Client()
+			client.Timeout = 5 * time.Second
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+
+			firstChunk := make([]byte, 128)
+			n, readErr := resp.Body.Read(firstChunk)
+			close(releaseChunk2)
+			if readErr != nil || n == 0 || !strings.Contains(string(firstChunk[:n]), "part1") {
+				t.Fatalf("expected immediate first chunk flush before chunk2 release, n=%d err=%v body=%q", n, readErr, string(firstChunk[:n]))
+			}
+			rest, err := io.ReadAll(resp.Body)
+			if err != nil || !strings.Contains(string(rest), "part2") {
+				t.Fatalf("expected trailing chunk part2, err=%v rest=%q", err, string(rest))
+			}
+			if enc, _ := gotAcceptEncoding.Load().(string); enc != "identity" {
+				t.Fatalf("expected Accept-Encoding=identity for :streamGenerateContent (%s), got %q", name, enc)
+			}
+		})
 	}
 }

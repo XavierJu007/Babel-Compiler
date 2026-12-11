@@ -123,6 +123,12 @@ type auditHistoryManager struct {
 	uniqueBytes  int64
 	evictedTotal int64
 	dirty        bool
+	dirtySeq     uint64
+}
+
+func (m *auditHistoryManager) markDirtyLocked() {
+	m.dirty = true
+	m.dirtySeq++
 }
 
 var (
@@ -276,7 +282,7 @@ func (m *auditHistoryManager) pruneAndBoundLocked(now time.Time) {
 	for i := range m.entries {
 		if m.entries[i].UnixTS > 0 && m.entries[i].UnixTS < cutoffUnix {
 			m.releaseEntryBlobsLocked(m.entries[i])
-			m.dirty = true
+			m.markDirtyLocked()
 			continue
 		}
 		kept = append(kept, m.entries[i])
@@ -291,7 +297,7 @@ func (m *auditHistoryManager) pruneAndBoundLocked(now time.Time) {
 		oldest := m.entries[len(m.entries)-1]
 		m.releaseEntryBlobsLocked(oldest)
 		m.entries = m.entries[:len(m.entries)-1]
-		m.dirty = true
+		m.markDirtyLocked()
 	}
 
 	limit := auditHistoryMaxBytes
@@ -303,7 +309,7 @@ func (m *auditHistoryManager) pruneAndBoundLocked(now time.Time) {
 			continue
 		}
 		m.evictEntryBodyLocked(&m.entries[i])
-		m.dirty = true
+		m.markDirtyLocked()
 	}
 	for i := len(m.entries) - 1; i >= 1 && m.uniqueBytes > limit; i-- {
 		if m.entries[i].BodyEvicted {
@@ -313,7 +319,7 @@ func (m *auditHistoryManager) pruneAndBoundLocked(now time.Time) {
 			continue
 		}
 		m.evictEntryBodyLocked(&m.entries[i])
-		m.dirty = true
+		m.markDirtyLocked()
 	}
 }
 
@@ -370,7 +376,7 @@ func (m *auditHistoryManager) insertLocked(entry AuditHistoryEntry, now time.Tim
 		if m.entries[i].ID == entry.ID {
 			m.releaseEntryBlobsLocked(m.entries[i])
 			m.entries[i] = entry
-			m.dirty = true
+			m.markDirtyLocked()
 			m.pruneAndBoundLocked(now)
 			return
 		}
@@ -379,7 +385,7 @@ func (m *auditHistoryManager) insertLocked(entry AuditHistoryEntry, now time.Tim
 	m.entries = append(m.entries, AuditHistoryEntry{})
 	copy(m.entries[1:], m.entries[:len(m.entries)-1])
 	m.entries[0] = entry
-	m.dirty = true
+	m.markDirtyLocked()
 	m.pruneAndBoundLocked(now)
 }
 
@@ -453,7 +459,7 @@ func updateProxyAuditHistoryOutcome(logIDs []string, decision, note string, upst
 		}
 		if upstreamStatus > 0 {
 			e.UpstreamStatus = upstreamStatus
-			auditHistory.dirty = true
+			auditHistory.markDirtyLocked()
 		}
 		if decision != "" {
 			tmp := ProxyLog{
@@ -470,7 +476,7 @@ func updateProxyAuditHistoryOutcome(logIDs []string, decision, note string, upst
 				if decision == "upstream_error" || decision == "canceled" || decision == "budget_timeout" {
 					e.SavedTokens = 0
 				}
-				auditHistory.dirty = true
+				auditHistory.markDirtyLocked()
 			}
 		}
 	}
@@ -500,7 +506,7 @@ func updateProxyAuditHistoryUsage(logIDs []string, estOrigTotal, estCompTotal in
 		e.UpstreamCacheCreationTokens = usage.CacheCreationTokens
 		e.EstOrigTokens = estOrigTotal
 		e.RealBillingRatio = usageTag
-		auditHistory.dirty = true
+		auditHistory.markDirtyLocked()
 	}
 }
 
@@ -840,7 +846,7 @@ func findAuditHistoryByID(id string) (AuditHistoryEntry, bool) {
 func clearAuditHistory() {
 	auditHistory.mu.Lock()
 	auditHistory.resetLocked()
-	auditHistory.dirty = true
+	auditHistory.markDirtyLocked()
 	auditHistory.mu.Unlock()
 	if auditHistoryPersistEnabled.Load() {
 		saveAuditHistory()
@@ -1007,7 +1013,7 @@ func saveAuditHistory() {
 			CompHash:                    compHash,
 		})
 	}
-	auditHistory.dirty = false
+	snapSeq := auditHistory.dirtySeq
 	auditHistory.mu.Unlock()
 
 	data, err := json.Marshal(doc)
@@ -1036,7 +1042,14 @@ func saveAuditHistory() {
 	if err := f.Close(); err != nil {
 		return
 	}
-	_ = os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return
+	}
+	auditHistory.mu.Lock()
+	if auditHistory.dirtySeq == snapSeq {
+		auditHistory.dirty = false
+	}
+	auditHistory.mu.Unlock()
 }
 
 func startAuditHistoryFlusher() {

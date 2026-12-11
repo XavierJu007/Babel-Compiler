@@ -277,16 +277,20 @@ func translateToolResultBlockWithMode(ctx context.Context, protocol, role, text 
 }
 
 func translateMessageBlockWithOptions(ctx context.Context, protocol, role, text string, p Profile, dialect Dialect, reqKeywords, domains []string, preloadedCfg *Config, dryRun bool) (string, string, int, int) {
-	return translateMessageBlockWithPolicy(ctx, protocol, role, text, p, dialect, reqKeywords, domains, preloadedCfg, dryRun, snapshotProxyPolicy().AutoRepairLiterals)
+	return translateMessageBlockWithPolicy(ctx, protocol, role, text, p, dialect, reqKeywords, domains, preloadedCfg, dryRun, snapshotProxyPolicy().AutoRepairLiterals, 0)
 }
 
-func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text string, p Profile, dialect Dialect, reqKeywords, domains []string, preloadedCfg *Config, dryRun, autoRepairLiterals bool) (string, string, int, int) {
+func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text string, p Profile, dialect Dialect, reqKeywords, domains []string, preloadedCfg *Config, dryRun, autoRepairLiterals bool, minRunes int) (string, string, int, int) {
 	if ctx.Err() != nil {
 		return text, "", 0, 0
 	}
 	origTok := countProxyTokens(text, p.TokenEncoding)
 	policy := snapshotProxyPolicy()
-	if utf8.RuneCountInString(strings.TrimSpace(text)) < policy.MinRunes {
+	effectiveMinRunes := policy.MinRunes
+	if minRunes > 0 {
+		effectiveMinRunes = minRunes
+	}
+	if utf8.RuneCountInString(strings.TrimSpace(text)) < effectiveMinRunes {
 		return text, "", origTok, origTok
 	}
 
@@ -791,6 +795,7 @@ type proxyTextBlock struct {
 	apply       func(string)
 	localOnly   bool
 	distillMode string
+	minRunes    int
 }
 
 type proxyBlockResult struct {
@@ -811,6 +816,7 @@ type proxyRoleSaving struct {
 type proxyBlockDedupKey struct {
 	localOnly   bool
 	distillMode string
+	minRunes    int
 	kwKey       string
 	text        string
 }
@@ -832,7 +838,7 @@ func runProxyBlockTranslationsWithPolicy(ctx context.Context, protocol string, b
 			comp, id, oTok, cTok, compacted, distilled := translateToolResultBlockWithMode(ctx, protocol, b.role, b.text, p, dialect, domains, b.reqKeywords, b.distillMode, dryRun)
 			return proxyBlockResult{compiled: comp, logID: id, origTok: oTok, compTok: cTok, toolCompacted: compacted, toolDistilled: distilled}
 		}
-		comp, id, oTok, cTok := translateMessageBlockWithPolicy(ctx, protocol, b.role, b.text, p, dialect, b.reqKeywords, domains, preloadedCfg, dryRun, autoRepairLiterals)
+		comp, id, oTok, cTok := translateMessageBlockWithPolicy(ctx, protocol, b.role, b.text, p, dialect, b.reqKeywords, domains, preloadedCfg, dryRun, autoRepairLiterals, b.minRunes)
 		return proxyBlockResult{compiled: comp, logID: id, origTok: oTok, compTok: cTok}
 	}
 	if len(blocks) == 1 {
@@ -956,7 +962,7 @@ func compileProxyBlocksWithPolicy(ctx context.Context, protocol string, blocks [
 				sort.Strings(kws)
 				kwKey = strings.Join(kws, "\x00")
 			}
-			key := proxyBlockDedupKey{localOnly: b.localOnly, distillMode: b.distillMode, kwKey: kwKey, text: b.text}
+			key := proxyBlockDedupKey{localOnly: b.localOnly, distillMode: b.distillMode, minRunes: b.minRunes, kwKey: kwKey, text: b.text}
 			if gIdx, exists := groupIdxByKey[key]; exists {
 				if groups[gIdx].rep.role == "user" && b.role != "user" {
 					groups[gIdx].rep.role = b.role
@@ -1261,7 +1267,6 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		termStatus := status
 		if upstreamStatus < 200 || upstreamStatus >= 300 {
 			termStatus = "upstream_error"
-			proxyMetrics.upstreamErrorTotal.Add(1)
 			markProxyLogsUpstreamOutcomeWithStatus([]string{directLogID}, "upstream_error", fmt.Sprintf("直通上游返回 HTTP %d", upstreamStatus), upstreamStatus)
 		} else {
 			markProxyLogsUpstreamOutcomeWithStatus([]string{directLogID}, "", "", upstreamStatus)
@@ -1487,6 +1492,9 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	}
 
 	isStream, _ := payload["stream"].(bool)
+	if !isStream && isGeminiStreamGeneratePath(r.URL.Path) {
+		isStream = true
+	}
 	// Preserve caller-selected streaming options. Compatible providers may reject
 	// optional fields; usage is recorded only when it appears in their response.
 	// 未替换任何文本时直接复用原始字节，避免对上 MB 的工具输出重新序列化。

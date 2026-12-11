@@ -576,6 +576,8 @@ func startAsyncLogRedaction() {
 					resetProxyLogPoolLocked()
 					pendingLogOutcomes = map[string]pendingLogOutcome{}
 					pendingLogOutcomeOrder = nil
+					pendingLogUsage = map[string]pendingLogUsageUpdate{}
+					pendingLogUsageOrder = nil
 					logsMutex.Unlock()
 					if ev.done != nil {
 						close(ev.done)
@@ -603,6 +605,8 @@ func clearProxyLogs() {
 	resetProxyLogPoolLocked()
 	pendingLogOutcomes = map[string]pendingLogOutcome{}
 	pendingLogOutcomeOrder = nil
+	pendingLogUsage = map[string]pendingLogUsageUpdate{}
+	pendingLogUsageOrder = nil
 	logsMutex.Unlock()
 }
 
@@ -652,12 +656,57 @@ type pendingLogOutcome struct {
 	upstreamStatus int
 }
 
+type pendingLogUsageUpdate struct {
+	estOrigTotal int
+	estCompTotal int
+	usage        proxyUpstreamUsage
+	usageTag     string
+}
+
 const maxPendingLogOutcomes = 4096
 
 var (
 	pendingLogOutcomes     = map[string]pendingLogOutcome{}
 	pendingLogOutcomeOrder []string
+	pendingLogUsage        = map[string]pendingLogUsageUpdate{}
+	pendingLogUsageOrder   []string
 )
+
+func stashPendingLogUpdate[T any](m map[string]T, order *[]string, id string, val T) {
+	if _, exists := m[id]; !exists {
+		for len(m) >= maxPendingLogOutcomes && len(*order) > 0 {
+			oldest := (*order)[0]
+			*order = (*order)[1:]
+			delete(m, oldest)
+		}
+		*order = append(*order, id)
+	}
+	m[id] = val
+}
+
+func compactPendingLogOrder[T any](m map[string]T, order *[]string) {
+	if len(*order) <= maxPendingLogOutcomes*2 {
+		return
+	}
+	compacted := (*order)[:0]
+	for _, id := range *order {
+		if _, ok := m[id]; ok {
+			compacted = append(compacted, id)
+		}
+	}
+	*order = compacted
+}
+
+func applyUsageToProxyLog(entry *ProxyLog, u pendingLogUsageUpdate) {
+	if entry == nil || u.usage.PromptTokens <= 0 {
+		return
+	}
+	entry.RealPromptTokens = u.usage.PromptTokens
+	entry.UpstreamCachedTokens = u.usage.CachedTokens
+	entry.UpstreamCacheCreationTokens = u.usage.CacheCreationTokens
+	entry.EstOrigTokens = u.estOrigTotal
+	entry.RealBillingRatio = u.usageTag
+}
 
 func applyOutcomeToProxyLog(entry *ProxyLog, decision, note string, upstreamStatus int) {
 	if entry == nil {
@@ -708,6 +757,10 @@ func insertProxyLog(entry ProxyLog) {
 		delete(pendingLogOutcomes, entry.ID)
 		applyOutcomeToProxyLog(&entry, pending.decision, pending.note, pending.upstreamStatus)
 	}
+	if pendingUsage, ok := pendingLogUsage[entry.ID]; ok {
+		delete(pendingLogUsage, entry.ID)
+		applyUsageToProxyLog(&entry, pendingUsage)
+	}
 	entry.Original, entry.origHash = internProxyLogTextLocked(entry.Original)
 	if entry.Compiled == entry.Original {
 		entry.Compiled = entry.Original
@@ -735,9 +788,10 @@ func insertProxyLog(entry ProxyLog) {
 	proxyLogs[0] = entry
 	histEntry := entry
 	enforceProxyLogMemoryBudgetLocked()
-	logsMutex.Unlock()
-
+	// Record into auditHistory while holding logsMutex so concurrent outcome/usage sync fallbacks
+	// never observe entry in proxyLogs and update auditHistory before histEntry is inserted.
 	recordProxyAuditHistory(histEntry)
+	logsMutex.Unlock()
 }
 
 func appendProxyLog(entry ProxyLog) {
@@ -874,14 +928,6 @@ func markProxyLogsUpstreamOutcomeWithStatusSync(logIDs []string, decision, note 
 		if matched[id] {
 			continue
 		}
-		if _, exists := pendingLogOutcomes[id]; !exists {
-			for len(pendingLogOutcomes) >= maxPendingLogOutcomes && len(pendingLogOutcomeOrder) > 0 {
-				oldest := pendingLogOutcomeOrder[0]
-				pendingLogOutcomeOrder = pendingLogOutcomeOrder[1:]
-				delete(pendingLogOutcomes, oldest)
-			}
-			pendingLogOutcomeOrder = append(pendingLogOutcomeOrder, id)
-		}
 		prev := pendingLogOutcomes[id]
 		if decision != "" {
 			prev.decision = decision
@@ -890,20 +936,11 @@ func markProxyLogsUpstreamOutcomeWithStatusSync(logIDs []string, decision, note 
 		if upstreamStatus > 0 {
 			prev.upstreamStatus = upstreamStatus
 		}
-		pendingLogOutcomes[id] = prev
+		stashPendingLogUpdate(pendingLogOutcomes, &pendingLogOutcomeOrder, id, prev)
 	}
-	if len(pendingLogOutcomeOrder) > maxPendingLogOutcomes*2 {
-		compacted := pendingLogOutcomeOrder[:0]
-		for _, id := range pendingLogOutcomeOrder {
-			if _, ok := pendingLogOutcomes[id]; ok {
-				compacted = append(compacted, id)
-			}
-		}
-		pendingLogOutcomeOrder = compacted
-	}
-	logsMutex.Unlock()
-
+	compactPendingLogOrder(pendingLogOutcomes, &pendingLogOutcomeOrder)
 	updateProxyAuditHistoryOutcome(logIDs, decision, note, upstreamStatus)
+	logsMutex.Unlock()
 }
 
 func applyUpstreamUsageSync(logIDs []string, estOrigTotal, estCompTotal int, usage proxyUpstreamUsage) {
@@ -918,6 +955,12 @@ func applyUpstreamUsageSync(logIDs []string, estOrigTotal, estCompTotal int, usa
 	if usage.CachedTokens > 0 {
 		usageTag += fmt.Sprintf(" (缓存命中 %d tok)", usage.CachedTokens)
 	}
+	u := pendingLogUsageUpdate{
+		estOrigTotal: estOrigTotal,
+		estCompTotal: estCompTotal,
+		usage:        usage,
+		usageTag:     usageTag,
+	}
 
 	idSet := make(map[string]bool, len(logIDs))
 	for _, id := range logIDs {
@@ -925,18 +968,24 @@ func applyUpstreamUsageSync(logIDs []string, estOrigTotal, estCompTotal int, usa
 	}
 
 	logsMutex.Lock()
+	matched := make(map[string]bool, len(logIDs))
 	for i := range proxyLogs {
-		if idSet[proxyLogs[i].ID] {
-			proxyLogs[i].RealPromptTokens = usage.PromptTokens
-			proxyLogs[i].UpstreamCachedTokens = usage.CachedTokens
-			proxyLogs[i].UpstreamCacheCreationTokens = usage.CacheCreationTokens
-			proxyLogs[i].EstOrigTokens = estOrigTotal
-			proxyLogs[i].RealBillingRatio = usageTag
+		id := proxyLogs[i].ID
+		if !idSet[id] {
+			continue
 		}
+		matched[id] = true
+		applyUsageToProxyLog(&proxyLogs[i], u)
 	}
-	logsMutex.Unlock()
-
+	for id := range idSet {
+		if matched[id] {
+			continue
+		}
+		stashPendingLogUpdate(pendingLogUsage, &pendingLogUsageOrder, id, u)
+	}
+	compactPendingLogOrder(pendingLogUsage, &pendingLogUsageOrder)
 	updateProxyAuditHistoryUsage(logIDs, estOrigTotal, estCompTotal, usage)
+	logsMutex.Unlock()
 }
 
 type proxyPromptSegment struct {
@@ -1280,7 +1329,11 @@ func detectProxyPassthroughReason(protocol string, payload map[string]any, block
 			continue
 		}
 		nonLocalCount++
-		if utf8.RuneCountInString(strings.TrimSpace(b.text)) < policy.MinRunes {
+		blockMinRunes := b.minRunes
+		if blockMinRunes <= 0 {
+			blockMinRunes = policy.MinRunes
+		}
+		if utf8.RuneCountInString(strings.TrimSpace(b.text)) < blockMinRunes {
 			shortCount++
 		} else if policy.SkipNonProse && isNonProsePayload(b.text) {
 			nonProseCount++
