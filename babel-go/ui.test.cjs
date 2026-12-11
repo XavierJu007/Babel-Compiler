@@ -45,6 +45,7 @@ class Element {
     add(child) { this.appendChild(child); if (child.selected) this.value = child.value; }
     replaceChildren(...children) { this._text = ''; this.children = children; }
     setAttribute(name, value) { this[name] = value; }
+    getAttribute(name) { return this[name] ?? null; }
     querySelectorAll() { return []; }
     focus() { this.focused = true; }
     select() { this.selected = true; }
@@ -2978,6 +2979,244 @@ test('history audit tab loads summary/entries, filters, expands detail, exports 
     assert.equal(requests[3].url, '/api/history');
     assert.equal(requests[3].options.method, 'DELETE');
     assert.equal(get('historyCountBadge').classList.contains('hidden'), true);
+});
+
+test('loadLogs supersedes stale in-flight requests and clearLogs always refreshes post-DELETE', async () => {
+    const page1All = {
+        pagination: { page: 1, page_size: 20, total_logs: 2, filtered_total: 2, total_pages: 1 },
+        metrics: { requests_total: 2 },
+        logs: [{ id: 'log-1', timestamp: '10:00:01', protocol: 'openai', role: 'system', decision: 'kept_original', reason: 'initial entry', original: 'orig1', compiled: 'orig1' }]
+    };
+    const adoptedPayload = {
+        pagination: { page: 1, page_size: 20, total_logs: 2, filtered_total: 1, total_pages: 1 },
+        metrics: { requests_total: 2 },
+        logs: [{ id: 'log-2', timestamp: '10:00:02', protocol: 'openai', role: 'system', decision: 'adopted', reason: 'adopted winner', original: 'orig2', compiled: 'comp2' }]
+    };
+    const stalePayload = {
+        pagination: { page: 2, page_size: 20, total_logs: 2, filtered_total: 2, total_pages: 2 },
+        metrics: { requests_total: 1 },
+        logs: [{ id: 'log-stale', timestamp: '09:59:00', protocol: 'openai', role: 'user', decision: 'kept_original', reason: 'stale slow response', original: 'stale', compiled: 'stale' }]
+    };
+    const clearedPayload = {
+        pagination: { page: 1, page_size: 20, total_logs: 0, filtered_total: 0, total_pages: 1 },
+        metrics: { requests_total: 0 },
+        logs: []
+    };
+
+    let resolveSlowPoll;
+    let rejectSlowError;
+    let resolvePreDeletePoll;
+    const { context, get, requests } = setup([
+        { data: page1All },
+        () => new Promise(resolve => { resolveSlowPoll = resolve; }),
+        { data: adoptedPayload },
+        () => new Promise((_, reject) => { rejectSlowError = reject; }),
+        { data: adoptedPayload },
+        () => new Promise(resolve => { resolvePreDeletePoll = resolve; }),
+        { data: { status: 'cleared' } },
+        { data: clearedPayload }
+    ]);
+
+    await context.loadLogs();
+    assert.match(get('logsContainer').textContent, /initial entry/);
+
+    // Start slow poll, then immediately switch filter before poll finishes.
+    const slowPollPromise = context.loadLogs();
+    assert.ok(requests[1].options.signal, 'loadLogs must pass AbortSignal');
+    assert.equal(requests[1].options.signal.aborted, false);
+
+    context.setProxyLogFilter('adopted');
+    assert.equal(requests[1].options.signal.aborted, true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(get('logsContainer').textContent, /adopted winner/);
+
+    // Late resolution of superseded slow poll must NOT overwrite newer filter state.
+    resolveSlowPoll({ data: stalePayload });
+    await slowPollPromise;
+    assert.match(get('logsContainer').textContent, /adopted winner/);
+    assert.doesNotMatch(get('logsContainer').textContent, /stale slow response/);
+
+    // Late non-abort error from superseded request must NOT show stale error banner.
+    const slowErrPromise = context.loadLogs();
+    const freshPromise = context.loadLogs();
+    await freshPromise;
+    rejectSlowError(new Error('stale timeout'));
+    await slowErrPromise;
+    assert.equal(get('logsError').classList.contains('hidden'), true);
+
+    // clearLogs aborts in-flight poll and still runs post-DELETE loadLogs refresh.
+    const preDeletePoll = context.loadLogs();
+    await context.clearLogs();
+    assert.equal(requests[5].options.signal.aborted, true);
+    assert.equal(requests[6].options.method, 'DELETE');
+    assert.equal(requests[6].url, '/api/logs');
+    assert.match(requests[7].url, /^\/api\/logs\?view=summary/);
+    assert.equal(get('logCountBadge').classList.contains('hidden'), true);
+
+    // Stale pre-DELETE poll resolving afterwards cannot resurrect cleared logs.
+    resolvePreDeletePoll({ data: stalePayload });
+    await preDeletePoll;
+    assert.equal(get('logCountBadge').classList.contains('hidden'), true);
+    assert.doesNotMatch(get('logsContainer').textContent, /stale slow response/);
+});
+
+test('loadAuditHistory supersedes stale in-flight requests and clearAuditHistoryLogs always refreshes post-DELETE', async () => {
+    const historyScript = uiModuleSources[uiModuleNames.indexOf('history.js')];
+    const staleEntry = {
+        id: 'hist-stale', created_at: '2026-12-10 10:00:00', timestamp: '2026-12-10 10:00:00',
+        source: 'proxy', protocol: 'openai', role: 'system', decision: 'kept_original',
+        reason: 'stale history row', original: 'stale', compiled: 'stale'
+    };
+    const compileEntry = {
+        id: 'hist-compile', created_at: '2026-12-10 10:05:00', timestamp: '2026-12-10 10:05:00',
+        source: 'compile', protocol: 'compiler', role: 'compile', decision: 'adopted',
+        reason: 'compile history winner', original: 'orig', compiled: 'comp'
+    };
+    const compilePayload = {
+        entries: [compileEntry],
+        pagination: { page: 1, page_size: 20, total_entries: 2, filtered_total: 1, total_pages: 1 },
+        summary: { total: 1, proxy_count: 0, compile_count: 1, adopted_count: 1 },
+        storage: { entries: 2, max_entries: 2000, retention_days: 30, unique_bytes: 512, max_bytes: 16777216 }
+    };
+    const stalePayload = {
+        entries: [staleEntry],
+        pagination: { page: 2, page_size: 20, total_entries: 2, filtered_total: 2, total_pages: 2 },
+        summary: { total: 2, proxy_count: 1, compile_count: 1, adopted_count: 1 },
+        storage: { entries: 2, max_entries: 2000, retention_days: 30, unique_bytes: 512, max_bytes: 16777216 }
+    };
+    const emptyPayload = {
+        entries: [],
+        pagination: { page: 1, page_size: 20, total_entries: 0, filtered_total: 0, total_pages: 1 },
+        summary: { total: 0, proxy_count: 0, compile_count: 0, adopted_count: 0 },
+        storage: { entries: 0, max_entries: 2000, retention_days: 30, unique_bytes: 0, max_bytes: 16777216 }
+    };
+
+    let resolveSlowHistory;
+    let rejectSlowHistoryErr;
+    let resolvePreDeleteHistory;
+    const { context, get, requests } = setup([
+        () => new Promise(resolve => { resolveSlowHistory = resolve; }),
+        { data: compilePayload },
+        () => new Promise((_, reject) => { rejectSlowHistoryErr = reject; }),
+        { data: compilePayload },
+        () => new Promise(resolve => { resolvePreDeleteHistory = resolve; }),
+        { data: { status: 'cleared' } },
+        { data: emptyPayload }
+    ]);
+    vm.runInContext(historyScript, context);
+    get('historyError').className = 'audit-bar is-error hidden';
+
+    const slowHistoryPromise = context.loadAuditHistory();
+    assert.ok(requests[0].options.signal, 'loadAuditHistory must pass AbortSignal');
+    assert.equal(requests[0].options.signal.aborted, false);
+
+    context.setHistorySourceFilter('compile');
+    assert.equal(requests[0].options.signal.aborted, true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(get('historyContainer').textContent, /compile history winner/);
+
+    resolveSlowHistory({ data: stalePayload });
+    await slowHistoryPromise;
+    assert.match(get('historyContainer').textContent, /compile history winner/);
+    assert.doesNotMatch(get('historyContainer').textContent, /stale history row/);
+
+    const slowErrPromise = context.loadAuditHistory();
+    const freshPromise = context.loadAuditHistory();
+    await freshPromise;
+    rejectSlowHistoryErr(new Error('stale history error'));
+    await slowErrPromise;
+    assert.equal(get('historyError').classList.contains('hidden'), true);
+
+    const preDeleteHistory = context.loadAuditHistory();
+    await context.clearAuditHistoryLogs();
+    assert.equal(requests[4].options.signal.aborted, true);
+    assert.equal(requests[5].options.method, 'DELETE');
+    assert.equal(requests[5].url, '/api/history');
+    assert.match(requests[6].url, /^\/api\/history\?view=summary/);
+    assert.equal(get('historyCountBadge').classList.contains('hidden'), true);
+
+    resolvePreDeleteHistory({ data: stalePayload });
+    await preDeleteHistory;
+    assert.equal(get('historyCountBadge').classList.contains('hidden'), true);
+    assert.doesNotMatch(get('historyContainer').textContent, /stale history row/);
+});
+
+test('accessibility attributes, aria-pressed sync, theme tokens, and post-action button labels stay consistent', async () => {
+    const historyScript = uiModuleSources[uiModuleNames.indexOf('history.js')];
+    const css = fs.readFileSync(path.join(__dirname, 'ui', 'styles.css'), 'utf8');
+
+    // Verify shipped HTML accessibility & layout classes.
+    for (const id of ['tabBtnCompiler', 'tabBtnProxy', 'tabBtnInsights', 'tabBtnHistory', 'tabBtnDomains', 'tabBtnSettings']) {
+        const tag = html.match(new RegExp(`<button\\s+id="${id}"[^>]*>`))?.[0] || '';
+        assert.ok(tag, `missing nav button ${id}`);
+        assert.match(tag, /\baria-label="[^"]+"/);
+        assert.match(tag, /\btitle="[^"]+"/);
+    }
+    for (const id of ['proxyLogSearchInput', 'historySearchInput']) {
+        const tag = html.match(new RegExp(`<input\\s+id="${id}"[^>]*>`))?.[0] || '';
+        assert.ok(tag, `missing search input ${id}`);
+        assert.match(tag, /\baria-label="[^"]+"/);
+    }
+    assert.match(html, /id="historySummaryBar"[^>]*class="proxy-metrics-shell hidden"/);
+    assert.doesNotMatch(html, /proxy-metrics-wrap/);
+
+    // Verify CSS theme & disabled copy button styles without 999px capsules.
+    assert.match(css, /\.proxy-kpi-value\.is-accent\s*\{\s*color:\s*var\(--accent\);/);
+    assert.doesNotMatch(css, /border-radius:\s*999(?:9)?px/);
+
+    const { context, get } = setup([
+        { status: 200, headers: { get: () => 'dry-run-hit' }, data: {} },
+        { data: { logs: [] } },
+        { status: 500, data: { detail: 'probe error' } },
+        { status: 200, headers: { get: () => 'dry-run-hit' }, data: {} },
+        { data: { logs: [] } },
+        { data: { char_count: 120, estimated_tokens: 40, local_save_pct: 10, suggested_domains: [] } },
+        { status: 500, data: { detail: 'analyze failed' } }
+    ]);
+    vm.runInContext(historyScript, context);
+
+    // Filter pill aria-pressed sync in proxy.js and history.js.
+    context.setProxyLogFilter('local_fast');
+    assert.equal(get('filterBtn-local_fast').getAttribute('aria-pressed'), 'true');
+    assert.equal(get('filterBtn-all').getAttribute('aria-pressed'), 'false');
+    assert.equal(get('filterBtn-adopted').getAttribute('aria-pressed'), 'false');
+
+    context.setHistorySourceFilter('compile');
+    assert.equal(get('historySource-compile').getAttribute('aria-pressed'), 'true');
+    assert.equal(get('historySource-all').getAttribute('aria-pressed'), 'false');
+    assert.equal(get('historySource-proxy').getAttribute('aria-pressed'), 'false');
+
+    // Top-right probe button restores to '测试链路' on both success and failure.
+    get('proxyDryRunProbeBtn').textContent = '测试链路';
+    await context.runProxyDryRunProbe(get('proxyDryRunProbeBtn'));
+    assert.equal(get('proxyDryRunProbeBtn').disabled, false);
+    assert.equal(get('proxyDryRunProbeBtn').textContent, '测试链路');
+
+    await context.runProxyDryRunProbe();
+    assert.equal(get('proxyDryRunProbeBtn').disabled, false);
+    assert.equal(get('proxyDryRunProbeBtn').textContent, '测试链路');
+
+    // Guide probe button restores its own label without mutating #proxyDryRunProbeBtn.
+    const guideBtn = { textContent: '发送一条测试请求 (Dry-Run)', disabled: false };
+    await context.runProxyDryRunProbe(guideBtn);
+    assert.equal(guideBtn.disabled, false);
+    assert.equal(guideBtn.textContent, '发送一条测试请求 (Dry-Run)');
+    assert.equal(get('proxyDryRunProbeBtn').textContent, '测试链路');
+
+    // Analyze prompt button restores to '诊断' on both success and failure.
+    get('analyzePromptBtn').textContent = '诊断';
+    await context.runPromptAnalysis();
+    assert.equal(get('analyzePromptBtn').disabled, false);
+    assert.equal(get('analyzePromptBtn').textContent, '诊断');
+
+    await context.runPromptAnalysis();
+    assert.equal(get('analyzePromptBtn').disabled, false);
+    assert.equal(get('analyzePromptBtn').textContent, '诊断');
+
+    // Domain symbol mismatch warning uses CSS variable var(--danger), not hardcoded #fda4af.
+    const domainsJs = fs.readFileSync(path.join(__dirname, 'ui', 'domains.js'), 'utf8');
+    assert.doesNotMatch(domainsJs, /#fda4af/i);
+    assert.match(domainsJs, /warning\.style\.color\s*=\s*'var\(--danger\)'/);
 });
 
 

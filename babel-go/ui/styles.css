@@ -480,7 +480,12 @@ code {
 
 .btn:hover:not(:disabled) { background: var(--surface-2); border-color: var(--border-strong); }
 .btn:active:not(:disabled) { background: var(--surface-3); }
-.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn:disabled { opacity: 0.48; cursor: not-allowed; }
+.btn:disabled:not(.btn-primary):not(.btn-ghost):not(.btn-danger) {
+    background: transparent;
+    border-color: var(--border);
+    color: var(--text-3);
+}
 .btn .icon { width: 15px; height: 15px; }
 
 [data-theme="night"] .btn {
@@ -945,7 +950,7 @@ details[open] > summary::before { transform: translateY(-3px) rotate(45deg); }
 }
 .pane-label { font-size: 13px; font-weight: 600; color: var(--text); }
 .char-counter { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-3); font-variant-numeric: tabular-nums; }
-.pane-actions { display: flex; align-items: center; gap: 2px; flex-wrap: wrap; }
+.pane-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 
 .pane-footer {
     display: flex;
@@ -1157,6 +1162,7 @@ details[open] > summary::before { transform: translateY(-3px) rotate(45deg); }
     text-overflow: ellipsis;
 }
 
+.proxy-kpi-value.is-accent { color: var(--accent); }
 .proxy-kpi-value.is-ok { color: var(--success); }
 .proxy-kpi-value.is-warn { color: var(--warning); }
 .proxy-kpi-value.is-danger { color: var(--danger); }

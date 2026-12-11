@@ -342,7 +342,7 @@
             if (symbol.symbol && (!known || known.meaning !== symbol.meaning)) {
                 const warning = document.createElement('div');
                 warning.className = 'domain-note';
-                warning.style.color = '#fda4af';
+                warning.style.color = 'var(--danger)';
                 warning.textContent = `符号 ${index + 1} 不在目录中或含义与标准不一致，请重新从目录选用后再保存。`;
                 box.appendChild(warning);
             }

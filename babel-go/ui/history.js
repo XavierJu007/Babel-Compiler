@@ -11,7 +11,8 @@
     let historyPageSize = HISTORY_DEFAULT_PAGE_SIZE;
     let historySearchTimer = null;
     let lastRenderedHistoryKey = '';
-    let loadHistoryInFlight = false;
+    let loadHistoryRequestSeq = 0;
+    let loadHistoryAbortController = null;
     const expandedHistoryIds = new Set();
     const expandedHistoryCols = new Set();
     const historyDetailCache = new Map();
@@ -112,7 +113,11 @@
         lastRenderedHistoryKey = '';
         for (const key of ['all', 'proxy', 'compile']) {
             const btn = document.getElementById(`historySource-${key}`);
-            if (btn) btn.classList.toggle('active', key === historySourceFilter);
+            if (btn) {
+                const active = key === historySourceFilter;
+                btn.classList.toggle('active', active);
+                btn.setAttribute('aria-pressed', String(active));
+            }
         }
         loadAuditHistory();
     }
@@ -797,10 +802,16 @@
     }
 
     async function loadAuditHistory() {
-        if (loadHistoryInFlight) return;
-        loadHistoryInFlight = true;
+        const reqSeq = ++loadHistoryRequestSeq;
+        if (loadHistoryAbortController) loadHistoryAbortController.abort();
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        loadHistoryAbortController = controller;
         try {
-            const payload = await fetchJSON(buildAuditHistoryQueryURL());
+            const payload = await fetchJSON(
+                buildAuditHistoryQueryURL(),
+                controller ? { signal: controller.signal } : {}
+            );
+            if (reqSeq !== loadHistoryRequestSeq) return;
             const entries = Array.isArray(payload?.entries) ? payload.entries : [];
             latestAuditHistoryPagination = payload?.pagination || null;
             latestAuditHistorySummary = payload?.summary || null;
@@ -824,18 +835,26 @@
 
             renderAuditHistoryEntries();
         } catch (e) {
+            if ((e && e.name === 'AbortError') || reqSeq !== loadHistoryRequestSeq) return;
             const errBox = document.getElementById('historyError');
             if (errBox) {
                 errBox.textContent = `历史记录加载失败：${e.message || '请求异常'}`;
                 errBox.classList.remove('hidden');
             }
         } finally {
-            loadHistoryInFlight = false;
+            if (loadHistoryAbortController === controller) {
+                loadHistoryAbortController = null;
+            }
         }
     }
 
     async function clearAuditHistoryLogs() {
         if (typeof confirm === 'function' && !confirm('确定清空本地持久化历史审计记录？清空后无法恢复。')) return;
+        loadHistoryRequestSeq++;
+        if (loadHistoryAbortController) {
+            loadHistoryAbortController.abort();
+            loadHistoryAbortController = null;
+        }
         const hint = document.getElementById('historySaveHint');
         try {
             await fetchJSON('/api/history', { method: 'DELETE', headers: { 'Content-Type': 'application/json' } });

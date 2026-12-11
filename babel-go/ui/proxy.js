@@ -70,7 +70,8 @@
     let proxyLogPageSize = PROXY_LOG_DEFAULT_PAGE_SIZE;
     let proxyLogSearchTimer = null;
     let lastRenderedProxyLogsKey = '';
-    let loadLogsInFlight = false;
+    let loadLogsRequestSeq = 0;
+    let loadLogsAbortController = null;
     const expandedProxyLogIds = new Set();
     const expandedProxyLogCols = new Set();
     const proxyLogDetailCache = new Map();
@@ -202,7 +203,11 @@
         lastRenderedProxyLogsKey = '';
         for (const key of ['all', 'adopted', 'local_fast', 'dry_run', 'kept_original', 'upstream_error', 'system_tools']) {
             const btn = document.getElementById(`filterBtn-${key}`);
-            if (btn) btn.classList.toggle('active', key === proxyLogFilter);
+            if (btn) {
+                const active = key === proxyLogFilter;
+                btn.classList.toggle('active', active);
+                btn.setAttribute('aria-pressed', String(active));
+            }
         }
         if (latestProxyPagination) {
             loadLogs();
@@ -272,8 +277,13 @@
         });
     }
 
-    async function runProxyDryRunProbe() {
-        const btn = document.getElementById('proxyDryRunProbeBtn');
+    async function runProxyDryRunProbe(triggerBtn) {
+        const topBtn = document.getElementById('proxyDryRunProbeBtn');
+        const btn = triggerBtn || topBtn;
+        const defaultLabel = (!btn || btn === topBtn) ? '测试链路' : '发送一条测试请求 (Dry-Run)';
+        const originalLabel = (btn && btn.textContent && btn.textContent !== '探测中...')
+            ? btn.textContent
+            : defaultLabel;
         const hint = document.getElementById('policySaveHint');
         const active = serverConfig.profiles?.[selectedCompileProfileName()] || {};
         if (btn) {
@@ -325,7 +335,7 @@
         } finally {
             if (btn) {
                 btn.disabled = false;
-                btn.textContent = '测试代理链路 (Dry-Run)';
+                btn.textContent = originalLabel;
             }
         }
     }
@@ -880,7 +890,7 @@
             probeBtn.type = 'button';
             probeBtn.className = 'btn';
             probeBtn.textContent = '发送一条测试请求 (Dry-Run)';
-            probeBtn.onclick = () => runProxyDryRunProbe();
+            probeBtn.onclick = () => runProxyDryRunProbe(probeBtn);
             const dryBtn = document.createElement('button');
             dryBtn.type = 'button';
             dryBtn.className = 'btn';
@@ -1956,10 +1966,16 @@
     }
 
     async function loadLogs() {
-        if (loadLogsInFlight) return;
-        loadLogsInFlight = true;
+        const reqSeq = ++loadLogsRequestSeq;
+        if (loadLogsAbortController) loadLogsAbortController.abort();
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        loadLogsAbortController = controller;
         try {
-            const payload = await fetchJSON(buildProxyLogsQueryURL());
+            const payload = await fetchJSON(
+                buildProxyLogsQueryURL(),
+                controller ? { signal: controller.signal } : {}
+            );
+            if (reqSeq !== loadLogsRequestSeq) return;
             const logs = Array.isArray(payload) ? payload : (payload.logs || []);
             if (typeof payload.redact_enabled === 'boolean') {
                 document.getElementById('redactCheck').checked = payload.redact_enabled;
@@ -1992,15 +2008,23 @@
             renderFilteredProxyLogs();
             updateProxyGuideStatus();
         } catch (e) {
+            if ((e && e.name === 'AbortError') || reqSeq !== loadLogsRequestSeq) return;
             const box = document.getElementById('logsError');
             box.textContent = `代理记录刷新失败：${e.message || '请求异常'}。当前记录可能过期。`;
             box.classList.remove('hidden');
         } finally {
-            loadLogsInFlight = false;
+            if (loadLogsAbortController === controller) {
+                loadLogsAbortController = null;
+            }
         }
     }
 
     async function clearLogs() {
+        loadLogsRequestSeq++;
+        if (loadLogsAbortController) {
+            loadLogsAbortController.abort();
+            loadLogsAbortController = null;
+        }
         try {
             await fetchJSON('/api/logs', { method: 'DELETE', headers: { 'Content-Type': 'application/json' } });
             proxyLogPage = 1;

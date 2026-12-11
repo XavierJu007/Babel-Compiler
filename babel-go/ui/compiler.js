@@ -556,7 +556,7 @@
         } finally {
             if (btn) {
                 btn.disabled = false;
-                btn.textContent = '诊断潜力';
+                btn.textContent = '诊断';
             }
         }
     }

@@ -39,30 +39,30 @@
     </div>
 
     <nav id="mainNav" class="sb-nav" aria-label="主导航">
-        <button id="tabBtnCompiler" type="button" class="nav-item active" aria-current="page" onclick="switchTab('compiler')">
+        <button id="tabBtnCompiler" type="button" class="nav-item active" aria-current="page" aria-label="编译" title="编译" onclick="switchTab('compiler')">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m18 16 4-4-4-4"/><path d="m6 8-4 4 4 4"/><path d="m14.5 4-5 16"/></svg>
             <span>编译</span>
         </button>
-        <button id="tabBtnProxy" type="button" class="nav-item" onclick="switchTab('proxy')">
+        <button id="tabBtnProxy" type="button" class="nav-item" aria-label="透明代理" title="透明代理" onclick="switchTab('proxy')">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/></svg>
             <span>透明代理</span>
             <span id="logCountBadge" class="nav-badge hidden">0</span>
         </button>
-        <button id="tabBtnInsights" type="button" class="nav-item" onclick="switchTab('insights')">
+        <button id="tabBtnInsights" type="button" class="nav-item" aria-label="节省看板" title="节省看板" onclick="switchTab('insights')">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
             <span>节省看板</span>
         </button>
-        <button id="tabBtnHistory" type="button" class="nav-item" onclick="switchTab('history')">
+        <button id="tabBtnHistory" type="button" class="nav-item" aria-label="历史记录" title="历史记录" onclick="switchTab('history')">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
             <span>历史记录</span>
             <span id="historyCountBadge" class="nav-badge hidden"></span>
         </button>
         <div class="sb-divider" role="presentation"></div>
-        <button id="tabBtnDomains" type="button" class="nav-item" onclick="toggleDomainModal(true)">
+        <button id="tabBtnDomains" type="button" class="nav-item" aria-label="领域库" title="领域库" onclick="toggleDomainModal(true)">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/></svg>
             <span>领域库</span>
         </button>
-        <button id="tabBtnSettings" type="button" class="nav-item" onclick="toggleConfigModal(true)">
+        <button id="tabBtnSettings" type="button" class="nav-item" aria-label="设置" title="设置" onclick="toggleConfigModal(true)">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>
             <span>设置</span>
         </button>
@@ -240,7 +240,7 @@
                 <div id="circuitStatusPill" class="cb-pill cb-closed">熔断器 CLOSED</div>
                 <button id="resetCircuitBtn" type="button" class="btn btn-xs btn-danger hidden" onclick="resetCircuitBreaker()">立即恢复编译</button>
             </div>
-            <button id="proxyDryRunProbeBtn" type="button" class="btn btn-sm" onclick="runProxyDryRunProbe()" title="向本机代理发送一条安全的 Dry-Run 探测请求验证链路">测试链路</button>
+            <button id="proxyDryRunProbeBtn" type="button" class="btn btn-sm" onclick="runProxyDryRunProbe(this)" title="向本机代理发送一条安全的 Dry-Run 探测请求验证链路">测试链路</button>
             <button id="quickstartToggleBtn" type="button" class="btn btn-sm btn-primary" onclick="toggleQuickstartPanel()">接入向导</button>
         </div>
     </header>
@@ -373,7 +373,7 @@
                 <span id="proxyFilterCount" class="domain-note"></span>
             </div>
             <div class="log-workbench-actions">
-                <input id="proxyLogSearchInput" type="search" class="input input-sm log-search-input" placeholder="搜索角色、原因或文本..." oninput="onProxyLogSearchInput()">
+                <input id="proxyLogSearchInput" type="search" class="input input-sm log-search-input" aria-label="搜索代理拦截记录" placeholder="搜索角色、原因或文本..." oninput="onProxyLogSearchInput()">
                 <button id="toggleAllLogsBtn" type="button" class="btn btn-xs btn-ghost hidden" onclick="toggleAllVisibleProxyLogs()">展开本页</button>
                 <button id="exportSessionJsonBtn" type="button" class="btn btn-xs btn-ghost" onclick="exportProxySession('json')" title="导出脱敏后的当前代理会话指标与日志为 JSON">导出 JSON</button>
                 <button id="exportSessionCsvBtn" type="button" class="btn btn-xs btn-ghost" onclick="exportProxySession('csv')" title="导出脱敏后的当前代理会话日志为 CSV">导出 CSV</button>
@@ -384,13 +384,13 @@
 
         <div id="proxyFilterBar" class="filter-bar" aria-label="代理记录筛选">
             <div class="filter-pill-group">
-                <button id="filterBtn-all" type="button" class="filter-pill active" onclick="setProxyLogFilter('all')">全部</button>
-                <button id="filterBtn-adopted" type="button" class="filter-pill" onclick="setProxyLogFilter('adopted')">已采用</button>
-                <button id="filterBtn-local_fast" type="button" class="filter-pill" onclick="setProxyLogFilter('local_fast')">本地快路径</button>
-                <button id="filterBtn-dry_run" type="button" class="filter-pill" onclick="setProxyLogFilter('dry_run')">Dry-Run</button>
-                <button id="filterBtn-kept_original" type="button" class="filter-pill" onclick="setProxyLogFilter('kept_original')">保留原文</button>
-                <button id="filterBtn-upstream_error" type="button" class="filter-pill" onclick="setProxyLogFilter('upstream_error')">上游异常</button>
-                <button id="filterBtn-system_tools" type="button" class="filter-pill" onclick="setProxyLogFilter('system_tools')">仅 system/tools</button>
+                <button id="filterBtn-all" type="button" class="filter-pill active" aria-pressed="true" onclick="setProxyLogFilter('all')">全部</button>
+                <button id="filterBtn-adopted" type="button" class="filter-pill" aria-pressed="false" onclick="setProxyLogFilter('adopted')">已采用</button>
+                <button id="filterBtn-local_fast" type="button" class="filter-pill" aria-pressed="false" onclick="setProxyLogFilter('local_fast')">本地快路径</button>
+                <button id="filterBtn-dry_run" type="button" class="filter-pill" aria-pressed="false" onclick="setProxyLogFilter('dry_run')">Dry-Run</button>
+                <button id="filterBtn-kept_original" type="button" class="filter-pill" aria-pressed="false" onclick="setProxyLogFilter('kept_original')">保留原文</button>
+                <button id="filterBtn-upstream_error" type="button" class="filter-pill" aria-pressed="false" onclick="setProxyLogFilter('upstream_error')">上游异常</button>
+                <button id="filterBtn-system_tools" type="button" class="filter-pill" aria-pressed="false" onclick="setProxyLogFilter('system_tools')">仅 system/tools</button>
             </div>
         </div>
 
@@ -476,7 +476,7 @@
         </div>
     </header>
 
-    <section id="historySummaryBar" class="proxy-metrics-wrap hidden" aria-label="历史审计指标"></section>
+    <section id="historySummaryBar" class="proxy-metrics-shell hidden" aria-label="历史审计指标"></section>
 
     <section class="surface-panel log-workbench" aria-label="历史审计列表">
         <div class="log-workbench-head">
@@ -509,16 +509,16 @@
                     <option value="upstream_error">上游异常 / 取消</option>
                     <option value="failed">编译失败</option>
                 </select>
-                <input id="historySearchInput" type="search" class="input input-sm log-search-input" placeholder="搜索时间、角色、原因或脱敏正文..." oninput="onHistorySearchInput()">
+                <input id="historySearchInput" type="search" class="input input-sm log-search-input" aria-label="搜索历史审计记录" placeholder="搜索时间、角色、原因或脱敏正文..." oninput="onHistorySearchInput()">
                 <button id="toggleAllHistoryBtn" type="button" class="btn btn-xs btn-ghost hidden" onclick="toggleAllVisibleHistory()">展开本页</button>
             </div>
         </div>
 
         <div id="historySourceBar" class="filter-bar" aria-label="来源筛选">
             <div class="filter-pill-group">
-                <button id="historySource-all" type="button" class="filter-pill active" onclick="setHistorySourceFilter('all')">全部来源</button>
-                <button id="historySource-proxy" type="button" class="filter-pill" onclick="setHistorySourceFilter('proxy')">透明代理</button>
-                <button id="historySource-compile" type="button" class="filter-pill" onclick="setHistorySourceFilter('compile')">编译台</button>
+                <button id="historySource-all" type="button" class="filter-pill active" aria-pressed="true" onclick="setHistorySourceFilter('all')">全部来源</button>
+                <button id="historySource-proxy" type="button" class="filter-pill" aria-pressed="false" onclick="setHistorySourceFilter('proxy')">透明代理</button>
+                <button id="historySource-compile" type="button" class="filter-pill" aria-pressed="false" onclick="setHistorySourceFilter('compile')">编译台</button>
             </div>
         </div>
 
