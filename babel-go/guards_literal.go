@@ -12,9 +12,54 @@ import (
 // Code and recognizable technical tokens are hard guards. Ordinary quoted
 // descriptions, unmarked commands and ambiguous paths still need model review.
 var codeDelimiterRegex = regexp.MustCompile("`+|~{3,}")
+// technicalTokenRegex is kept for analyze.go literal composition accounting;
+// technicalTokens uses a single-pass ASCII scanner with identical semantics.
 var technicalTokenRegex = regexp.MustCompile("(?:[A-Za-z][A-Za-z0-9+.-]*://|[A-Za-z]:[\\\\/]|\\.\\.?/|~/|/)[A-Za-z0-9._~!$&*+,;=:@%/?#\\\\-]+|[A-Za-z0-9_.-]+(?:[\\\\/][A-Za-z0-9_.-]+)*[\\\\/][A-Za-z0-9_.-]+\\.[A-Za-z0-9_-]+|[A-Za-z]+\\d+(?:\\.\\d+)+|[A-Za-z_][A-Za-z0-9_]*")
 var technicalHeaderRegex = regexp.MustCompile(`\bX-[A-Z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+\b|\bX-[A-Z][A-Za-z0-9]{2,}\b`)
 var technicalCLIFlagRegex = regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])(--[A-Za-z][A-Za-z0-9_-]+)`)
+
+var techURLBodyChar = [256]bool{
+	'.': true, '_': true, '~': true, '!': true, '$': true, '&': true, '*': true,
+	'+': true, ',': true, ';': true, '=': true, ':': true, '@': true, '%': true,
+	'/': true, '?': true, '#': true, '\\': true, '-': true,
+	'0': true, '1': true, '2': true, '3': true, '4': true, '5': true, '6': true, '7': true, '8': true, '9': true,
+	'A': true, 'B': true, 'C': true, 'D': true, 'E': true, 'F': true, 'G': true, 'H': true, 'I': true, 'J': true,
+	'K': true, 'L': true, 'M': true, 'N': true, 'O': true, 'P': true, 'Q': true, 'R': true, 'S': true, 'T': true,
+	'U': true, 'V': true, 'W': true, 'X': true, 'Y': true, 'Z': true,
+	'a': true, 'b': true, 'c': true, 'd': true, 'e': true, 'f': true, 'g': true, 'h': true, 'i': true, 'j': true,
+	'k': true, 'l': true, 'm': true, 'n': true, 'o': true, 'p': true, 'q': true, 'r': true, 's': true, 't': true,
+	'u': true, 'v': true, 'w': true, 'x': true, 'y': true, 'z': true,
+}
+
+var techPathSegChar = [256]bool{
+	'.': true, '_': true, '-': true,
+	'0': true, '1': true, '2': true, '3': true, '4': true, '5': true, '6': true, '7': true, '8': true, '9': true,
+	'A': true, 'B': true, 'C': true, 'D': true, 'E': true, 'F': true, 'G': true, 'H': true, 'I': true, 'J': true,
+	'K': true, 'L': true, 'M': true, 'N': true, 'O': true, 'P': true, 'Q': true, 'R': true, 'S': true, 'T': true,
+	'U': true, 'V': true, 'W': true, 'X': true, 'Y': true, 'Z': true,
+	'a': true, 'b': true, 'c': true, 'd': true, 'e': true, 'f': true, 'g': true, 'h': true, 'i': true, 'j': true,
+	'k': true, 'l': true, 'm': true, 'n': true, 'o': true, 'p': true, 'q': true, 'r': true, 's': true, 't': true,
+	'u': true, 'v': true, 'w': true, 'x': true, 'y': true, 'z': true,
+}
+
+var techSchemeContChar = [256]bool{
+	'+': true, '.': true, '-': true,
+	'0': true, '1': true, '2': true, '3': true, '4': true, '5': true, '6': true, '7': true, '8': true, '9': true,
+	'A': true, 'B': true, 'C': true, 'D': true, 'E': true, 'F': true, 'G': true, 'H': true, 'I': true, 'J': true,
+	'K': true, 'L': true, 'M': true, 'N': true, 'O': true, 'P': true, 'Q': true, 'R': true, 'S': true, 'T': true,
+	'U': true, 'V': true, 'W': true, 'X': true, 'Y': true, 'Z': true,
+	'a': true, 'b': true, 'c': true, 'd': true, 'e': true, 'f': true, 'g': true, 'h': true, 'i': true, 'j': true,
+	'k': true, 'l': true, 'm': true, 'n': true, 'o': true, 'p': true, 'q': true, 'r': true, 's': true, 't': true,
+	'u': true, 'v': true, 'w': true, 'x': true, 'y': true, 'z': true,
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
+}
 
 type codeLiteral struct {
 	start, end int
@@ -94,21 +139,252 @@ func codeLiterals(s string) []codeLiteral {
 	return result
 }
 
-func technicalTokens(s string) map[string]bool {
-	tokens := make(map[string]bool)
-	for _, loc := range technicalTokenRegex.FindAllStringIndex(s, -1) {
-		start, end := loc[0], loc[1]
-		if start > 0 && isASCIIIdentifier(s[start-1]) {
-			continue // Do not turn the slash in natural "and/or" into a path.
+func scanTechRelPath(s string, i int) (end int, chainEnd int) {
+	n := len(s)
+	p := i
+	for p < n && techPathSegChar[s[p]] {
+		p++
+	}
+	lastValidEnd := -1
+	for p < n && (s[p] == '/' || s[p] == '\\') && p+1 < n && techPathSegChar[s[p+1]] {
+		segStart := p + 1
+		segEnd := segStart + 1
+		for segEnd < n && techPathSegChar[s[segEnd]] {
+			segEnd++
 		}
-		token := s[start:end]
-		isPath := strings.ContainsAny(token, "/\\")
+		t := segEnd
+		for t > segStart && s[t-1] == '.' {
+			t--
+		}
+		for k := t - 1; k > segStart; k-- {
+			if s[k] == '.' {
+				lastValidEnd = t
+				break
+			}
+		}
+		p = segEnd
+	}
+	return lastValidEnd, p
+}
+
+func technicalTokens(s string) map[string]bool {
+	var tokens map[string]bool
+	addToken := func(tok string) {
+		if tok == "" {
+			return
+		}
+		if tokens == nil {
+			tokens = make(map[string]bool)
+		}
+		tokens[tok] = true
+	}
+
+	n := len(s)
+	noSchemeBefore := 0
+	noPathBefore := 0
+	for i := 0; i < n; {
+		b := s[i]
+		if !techPathSegChar[b] && b != '/' && b != '~' {
+			i++
+			continue
+		}
+
+		matched := false
+		isPath := false
+		isVersion := false
+		end := i
+		hasCamel := false
+		hasInnerUnder := false
+
+		switch {
+		case b == '/':
+			if i+1 < n && techURLBodyChar[s[i+1]] {
+				end = i + 2
+				for end < n && techURLBodyChar[s[end]] {
+					end++
+				}
+				matched = true
+				isPath = true
+			}
+		case b == '~':
+			if i+2 < n && s[i+1] == '/' && techURLBodyChar[s[i+2]] {
+				end = i + 3
+				for end < n && techURLBodyChar[s[end]] {
+					end++
+				}
+				matched = true
+				isPath = true
+			}
+		case b == '.':
+			if i+3 < n && s[i+1] == '.' && s[i+2] == '/' && techURLBodyChar[s[i+3]] {
+				end = i + 4
+				for end < n && techURLBodyChar[s[end]] {
+					end++
+				}
+				matched = true
+				isPath = true
+			} else if i+2 < n && s[i+1] == '/' && techURLBodyChar[s[i+2]] {
+				end = i + 3
+				for end < n && techURLBodyChar[s[end]] {
+					end++
+				}
+				matched = true
+				isPath = true
+			} else if i >= noPathBefore {
+				relEnd, chainEnd := scanTechRelPath(s, i)
+				if relEnd > i {
+					end = relEnd
+					matched = true
+					isPath = true
+				} else {
+					noPathBefore = chainEnd
+				}
+			}
+		case isASCIIDigit(b), b == '-':
+			if i >= noPathBefore {
+				relEnd, chainEnd := scanTechRelPath(s, i)
+				if relEnd > i {
+					end = relEnd
+					matched = true
+					isPath = true
+				} else {
+					noPathBefore = chainEnd
+				}
+			}
+		case b == '_':
+			if i >= noPathBefore {
+				relEnd, chainEnd := scanTechRelPath(s, i)
+				if relEnd > i {
+					end = relEnd
+					matched = true
+					isPath = true
+				} else {
+					noPathBefore = chainEnd
+				}
+			}
+			if !matched {
+				end = i + 1
+				seenNonUnder := false
+				seenUnderAfterNon := false
+				for end < n && isASCIIIdentifier(s[end]) {
+					c := s[end]
+					if c == '_' {
+						if seenNonUnder {
+							seenUnderAfterNon = true
+						}
+					} else {
+						seenNonUnder = true
+						if seenUnderAfterNon {
+							hasInnerUnder = true
+						}
+						prev := s[end-1]
+						if prev >= 'a' && prev <= 'z' && c >= 'A' && c <= 'Z' {
+							hasCamel = true
+						}
+					}
+					end++
+				}
+				matched = true
+			}
+		default: // isASCIIAlpha(b)
+			if i >= noSchemeBefore {
+				p := i + 1
+				for p < n && techSchemeContChar[s[p]] {
+					p++
+				}
+				if p+3 < n && s[p] == ':' && s[p+1] == '/' && s[p+2] == '/' && techURLBodyChar[s[p+3]] {
+					end = p + 4
+					for end < n && techURLBodyChar[s[end]] {
+						end++
+					}
+					matched = true
+					isPath = true
+				} else {
+					noSchemeBefore = p + 1
+				}
+			}
+			if !matched && i+3 < n && s[i+1] == ':' && (s[i+2] == '/' || s[i+2] == '\\') && techURLBodyChar[s[i+3]] {
+				end = i + 4
+				for end < n && techURLBodyChar[s[end]] {
+					end++
+				}
+				matched = true
+				isPath = true
+			}
+			if !matched && i >= noPathBefore {
+				relEnd, chainEnd := scanTechRelPath(s, i)
+				if relEnd > i {
+					end = relEnd
+					matched = true
+					isPath = true
+				} else {
+					noPathBefore = chainEnd
+				}
+			}
+			if !matched {
+				p := i + 1
+				for p < n && isASCIIAlpha(s[p]) {
+					p++
+				}
+				if p < n && isASCIIDigit(s[p]) {
+					for p < n && isASCIIDigit(s[p]) {
+						p++
+					}
+					groups := 0
+					for p+1 < n && s[p] == '.' && isASCIIDigit(s[p+1]) {
+						p += 2
+						for p < n && isASCIIDigit(s[p]) {
+							p++
+						}
+						groups++
+					}
+					if groups > 0 {
+						end = p
+						matched = true
+						isVersion = true
+					}
+				}
+			}
+			if !matched {
+				end = i + 1
+				seenNonUnder := true
+				seenUnderAfterNon := false
+				for end < n && isASCIIIdentifier(s[end]) {
+					c := s[end]
+					if c == '_' {
+						if seenNonUnder {
+							seenUnderAfterNon = true
+						}
+					} else {
+						if seenUnderAfterNon {
+							hasInnerUnder = true
+						}
+						prev := s[end-1]
+						if prev >= 'a' && prev <= 'z' && c >= 'A' && c <= 'Z' {
+							hasCamel = true
+						}
+					}
+					end++
+				}
+				matched = true
+			}
+		}
+
+		if !matched {
+			i++
+			continue
+		}
+		if i > 0 && isASCIIIdentifier(s[i-1]) {
+			i = end // Do not turn the slash in natural "and/or" into a path.
+			continue
+		}
 		if isPath {
+			token := s[i:end]
 			// Bare prose may place punctuation immediately after a path. Quoted
 			// strings and code separately preserve any literal trailing punctuation.
 			token = strings.TrimRight(token, ".,;")
 			if strings.HasSuffix(token, ":") {
-				trail := len(s) == end
+				trail := n == end
 				if !trail {
 					r, _ := utf8.DecodeRuneInString(s[end:])
 					trail = unicode.IsSpace(r) || r > unicode.MaxASCII || strings.ContainsRune(".,;", r)
@@ -117,43 +393,36 @@ func technicalTokens(s string) map[string]bool {
 					token = strings.TrimRight(strings.TrimSuffix(token, ":"), ".,;")
 				}
 			}
-			if strings.HasPrefix(token, "/") && strings.Count(token, "/") == 1 && !strings.Contains(token, ".") {
-				continue // Bare /name can also be division; leave it to model review.
+			if !(strings.HasPrefix(token, "/") && strings.Count(token, "/") == 1 && !strings.Contains(token, ".")) {
+				addToken(token)
 			}
-		} else {
-			switch token {
-			case "KiB", "MiB", "GiB", "TiB", "PiB":
-				continue // Binary byte units are validated together with their numeric values.
-			}
-			identifier := strings.Contains(strings.Trim(token, "_"), "_") || strings.ContainsRune(token, '.')
-			for i := 1; i < len(token); i++ {
-				identifier = identifier || token[i-1] >= 'a' && token[i-1] <= 'z' && token[i] >= 'A' && token[i] <= 'Z'
-			}
-			if !identifier {
-				continue
+		} else if isVersion {
+			addToken(s[i:end])
+		} else if hasCamel || hasInnerUnder {
+			if !(end-i == 3 && s[i+1] == 'i' && s[i+2] == 'B' && (s[i] == 'K' || s[i] == 'M' || s[i] == 'G' || s[i] == 'T' || s[i] == 'P')) {
+				addToken(s[i:end])
 			}
 		}
-		if token != "" {
-			tokens[token] = true
-		}
+		i = end
 	}
+
 	if strings.Contains(s, "X-") {
 		for _, loc := range technicalHeaderRegex.FindAllStringIndex(s, -1) {
 			start, end := loc[0], loc[1]
 			if (start > 0 && (isASCIIIdentifier(s[start-1]) || s[start-1] == '-')) ||
-				(end < len(s) && (isASCIIIdentifier(s[end]) || s[end] == '-')) {
+				(end < n && (isASCIIIdentifier(s[end]) || s[end] == '-')) {
 				continue
 			}
-			tokens[s[start:end]] = true
+			addToken(s[start:end])
 		}
 	}
 	if strings.Contains(s, "--") {
 		for _, loc := range technicalCLIFlagRegex.FindAllStringSubmatchIndex(s, -1) {
 			start, end := loc[2], loc[3]
-			if end < len(s) && (isASCIIIdentifier(s[end]) || s[end] == '-') {
+			if end < n && (isASCIIIdentifier(s[end]) || s[end] == '-') {
 				continue
 			}
-			tokens[s[start:end]] = true
+			addToken(s[start:end])
 		}
 	}
 	return tokens
@@ -230,9 +499,11 @@ func containsTechnicalToken(s, token string) bool {
 
 func checkLiteralInvariants(orig, comp string) []string {
 	var failures []string
-	missing := make(map[string]bool)
+	var missing map[string]bool
 	reportMissing := func(literal string) {
-		if missing[literal] {
+		if missing == nil {
+			missing = make(map[string]bool)
+		} else if missing[literal] {
 			return
 		}
 		missing[literal] = true
@@ -247,29 +518,37 @@ func checkLiteralInvariants(orig, comp string) []string {
 			reportMissing(literal)
 		}
 	}
-	candidateCode := make(map[string]bool)
-	outsideCode := []byte(comp)
-	for _, code := range codeLiterals(comp) {
-		candidateCode[code.body] = true
-		for i := code.start; i < code.end; i++ {
-			outsideCode[i] = ' '
+	if origCodes := codeLiterals(orig); len(origCodes) > 0 {
+		var candidateCode map[string]bool
+		plainCandidate := comp
+		if compCodes := codeLiterals(comp); len(compCodes) > 0 {
+			candidateCode = make(map[string]bool, len(compCodes))
+			outsideCode := []byte(comp)
+			for _, code := range compCodes {
+				candidateCode[code.body] = true
+				for i := code.start; i < code.end; i++ {
+					outsideCode[i] = ' '
+				}
+			}
+			plainCandidate = string(outsideCode)
+		}
+		for _, code := range origCodes {
+			if strings.TrimSpace(code.body) != "" && !candidateCode[code.body] && !containsLiteral(plainCandidate, code.body) {
+				reportMissing(code.body)
+			}
 		}
 	}
-	plainCandidate := string(outsideCode)
-	for _, code := range codeLiterals(orig) {
-		if strings.TrimSpace(code.body) != "" && !candidateCode[code.body] && !containsLiteral(plainCandidate, code.body) {
-			reportMissing(code.body)
+	if origTokens := technicalTokens(orig); len(origTokens) > 0 {
+		candidateTokens := technicalTokens(comp)
+		originalTokens := make([]string, 0, len(origTokens))
+		for token := range origTokens {
+			originalTokens = append(originalTokens, token)
 		}
-	}
-	candidateTokens := technicalTokens(comp)
-	var originalTokens []string
-	for token := range technicalTokens(orig) {
-		originalTokens = append(originalTokens, token)
-	}
-	sort.Strings(originalTokens)
-	for _, token := range originalTokens {
-		if !candidateTokens[token] && !containsTechnicalToken(comp, token) {
-			reportMissing(token)
+		sort.Strings(originalTokens)
+		for _, token := range originalTokens {
+			if !candidateTokens[token] && !containsTechnicalToken(comp, token) {
+				reportMissing(token)
+			}
 		}
 	}
 	return failures

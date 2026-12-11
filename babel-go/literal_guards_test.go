@@ -1,12 +1,19 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 )
 
 func TestCodeLiteralsRespectEscapedOpenersOnly(t *testing.T) {
@@ -208,5 +215,152 @@ func TestLiteralGuardsMixedCJKVersionsPathsAndTrailingColons(t *testing.T) {
 				t.Fatalf("mutated bilingual literal escaped guard: %q -> %q", tc.source, tc.mutated)
 			}
 		})
+	}
+}
+
+func technicalTokensRegexRef(s string) map[string]bool {
+	tokens := make(map[string]bool)
+	for _, loc := range technicalTokenRegex.FindAllStringIndex(s, -1) {
+		start, end := loc[0], loc[1]
+		if start > 0 && isASCIIIdentifier(s[start-1]) {
+			continue
+		}
+		token := s[start:end]
+		isPath := strings.ContainsAny(token, "/\\")
+		if isPath {
+			token = strings.TrimRight(token, ".,;")
+			if strings.HasSuffix(token, ":") {
+				trail := len(s) == end
+				if !trail {
+					r, _ := utf8.DecodeRuneInString(s[end:])
+					trail = unicode.IsSpace(r) || r > unicode.MaxASCII || strings.ContainsRune(".,;", r)
+				}
+				if trail {
+					token = strings.TrimRight(strings.TrimSuffix(token, ":"), ".,;")
+				}
+			}
+			if strings.HasPrefix(token, "/") && strings.Count(token, "/") == 1 && !strings.Contains(token, ".") {
+				continue
+			}
+		} else {
+			switch token {
+			case "KiB", "MiB", "GiB", "TiB", "PiB":
+				continue
+			}
+			identifier := strings.Contains(strings.Trim(token, "_"), "_") || strings.ContainsRune(token, '.')
+			for i := 1; i < len(token); i++ {
+				identifier = identifier || token[i-1] >= 'a' && token[i-1] <= 'z' && token[i] >= 'A' && token[i] <= 'Z'
+			}
+			if !identifier {
+				continue
+			}
+		}
+		if token != "" {
+			tokens[token] = true
+		}
+	}
+	if strings.Contains(s, "X-") {
+		for _, loc := range technicalHeaderRegex.FindAllStringIndex(s, -1) {
+			start, end := loc[0], loc[1]
+			if (start > 0 && (isASCIIIdentifier(s[start-1]) || s[start-1] == '-')) ||
+				(end < len(s) && (isASCIIIdentifier(s[end]) || s[end] == '-')) {
+				continue
+			}
+			tokens[s[start:end]] = true
+		}
+	}
+	if strings.Contains(s, "--") {
+		for _, loc := range technicalCLIFlagRegex.FindAllStringSubmatchIndex(s, -1) {
+			start, end := loc[2], loc[3]
+			if end < len(s) && (isASCIIIdentifier(s[end]) || s[end] == '-') {
+				continue
+			}
+			tokens[s[start:end]] = true
+		}
+	}
+	if len(tokens) == 0 {
+		return nil
+	}
+	return tokens
+}
+
+func assertTechnicalTokensParity(t *testing.T, label, s string) {
+	t.Helper()
+	got := technicalTokens(s)
+	want := technicalTokensRegexRef(s)
+	if len(got) == 0 && len(want) == 0 {
+		return
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("technicalTokens parity mismatch (%s) for %q:\n got=%v\nwant=%v", label, s, got, want)
+	}
+}
+
+func TestLiteralTechnicalTokensScannerDifferentialParity(t *testing.T) {
+	edgeInputs := []string{
+		"",
+		"plain English prose with no technical identifiers at all.",
+		"纯中文叙述文本，不包含任何英文技术标识符。",
+		"Validate user_id, userId, UPPER_CASE, _leading, trailing_, _both_, __, _a_b_, a__b.",
+		"Binary units KiB MiB GiB TiB PiB vs KiB_1 MiB2 fooBar.",
+		"Versions v2.1 TLS1.3 HTTP2.0 v2.1.3 v2.1a v2.1_beta v2_1.3 foo_v2.1 a0.1.2.",
+		"URLs https://api.example.test/v1/orders?mode=read&k=1#frag http://foo:8080/x a+b://foo http:// now.",
+		"Drives C:\\app\\config.json C:/app/config.json C:// C://foo C:\\ d:/",
+		"Paths ./config.json ../shared/lib.go ~/bin/tool /srv/app/config.json /name /a.b /a/b/c.",
+		"RelPaths src/main.go src/a.b/c.go a/b.txt. a/b..txt a/.txt a/..txt a/b.txt./baz a/b.txt/baz a/b/c 0foo/bar.go 1/foo 1/foo.txt .config/app.json ..foo/bar.go .../a.",
+		"Boundaries and/or and/or_else 0foo_bar 0https://example.com a+b/c.txt ab:c://foo.",
+		"Trailing punctuation /api/v1/users: 必须鉴权。 /api/v1/users:foo /api/v1/users.,; /api/v1/users:.",
+		"Headers & CLI flags X-Request-ID X-Signature-256 --force-with-lease --hard-reset X-A-B.",
+		"Bilingual 必须使用v2.1版本接口。必须启用TLS1.3协议。请调用/api/v1/users接口获取列表。",
+		strings.Repeat("a-b-c-d-", 200) + " " + strings.Repeat("a/b/c/d/", 200),
+		buildRealCodingAgentSystemPrompt(),
+	}
+	for i, s := range edgeInputs {
+		assertTechnicalTokensParity(t, "edge-"+string(rune('0'+i%10)), s)
+	}
+	for _, h := range buildRealCodingAgentToolHistory() {
+		assertTechnicalTokensParity(t, "history-"+h.ID, h.Output)
+	}
+
+	// Verify exact parity across every eval/cases.jsonl prompt and candidate.
+	f, err := os.Open(filepath.Join("..", "eval", "cases.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 1<<20)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var c evalBenchmarkCase
+		if err := json.Unmarshal([]byte(line), &c); err != nil {
+			t.Fatalf("decode case: %v", err)
+		}
+		assertTechnicalTokensParity(t, c.ID+"/source", c.Source)
+		assertTechnicalTokensParity(t, c.ID+"/valid", c.ValidCandidate)
+		for _, m := range c.InvalidCandidates {
+			assertTechnicalTokensParity(t, c.ID+"/"+m.ID, m.Text)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seeded deterministic fuzzing across tricky token shapes and CJK boundaries.
+	rng := rand.New(rand.NewSource(20261211))
+	alphabet := []string{
+		"a", "B", "0", "9", "_", ".", "-", "/", "\\", ":", "~", "+", "?", "=", "&", "#", ",", ";", " ", "\n",
+		"中", "文", "v2.1", "TLS1.3", "://", "./", "../", "~/", "X-", "--", "KiB", "user_id", "userId",
+	}
+	for iter := 0; iter < 3000; iter++ {
+		var b strings.Builder
+		toks := 4 + rng.Intn(24)
+		for k := 0; k < toks; k++ {
+			b.WriteString(alphabet[rng.Intn(len(alphabet))])
+		}
+		assertTechnicalTokensParity(t, "fuzz", b.String())
 	}
 }

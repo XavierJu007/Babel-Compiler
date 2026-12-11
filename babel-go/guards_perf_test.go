@@ -209,3 +209,66 @@ func TestGuardsModalAndLegendFastPathsPreserveExactSemantics(t *testing.T) {
 		t.Fatalf("expected nil for quote-free braces, got %v", got)
 	}
 }
+
+func BenchmarkTechnicalTokens(b *testing.B) {
+	sys15 := buildRealCodingAgentSystemPrompt()
+	bilingualSpec := strings.Repeat("核心接口 POST /api/v2/transfers 必须校验 X-Idempotency-Key 与 fencing_token；使用 TLS1.3 / v2.1 协议并保持 userId 与 max_retries=3 一致。\n", 40)
+	plainProse := strings.Repeat("Please review the pull request carefully and explain any risk clearly in concise language. 请在确认所有约束后再给出简洁说明。\n", 30)
+
+	inputs := []struct {
+		name string
+		text string
+	}{
+		{"sys15", sys15},
+		{"bilingual_spec", bilingualSpec},
+		{"plain_prose", plainProse},
+	}
+
+	for _, in := range inputs {
+		b.Run(in.name+"/before_regex", func(b *testing.B) {
+			b.SetBytes(int64(len(in.text)))
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_ = technicalTokensRegexRef(in.text)
+			}
+		})
+		b.Run(in.name+"/after_scanner", func(b *testing.B) {
+			b.SetBytes(int64(len(in.text)))
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_ = technicalTokens(in.text)
+			}
+		})
+	}
+}
+
+func BenchmarkGuardsLiteral(b *testing.B) {
+	sys15 := buildRealCodingAgentSystemPrompt()
+	sys15Comp, _, _, _ := localCompressDeterministic(sys15, "o200k_base", nil)
+	if sys15Comp == "" {
+		sys15Comp = sys15
+	}
+	bilingualOrig := "核心接口 `POST /api/v1/settlements` 必须携带 `X-Idempotency-Key` 与 `fencing_token`；请求体 <= 10 MB，限流每秒 <= 200 次，超时 30 秒且最多重试 3 次。"
+	bilingualComp := "`POST /api/v1/settlements`: MUST带`X-Idempotency-Key`+`fencing_token`; 请求体<=10 MB, 限流<=200req/s, 超时30s, 重试<=3次。"
+	plainOrig := strings.Repeat("Please review the request carefully and summarize the behavior without changing meaning. ", 20)
+	plainComp := strings.Repeat("Review request and summarize behavior without changing meaning. ", 20)
+
+	b.Run("checkLiteralInvariants/sys15", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = checkLiteralInvariants(sys15, sys15Comp)
+		}
+	})
+	b.Run("checkLiteralInvariants/plain_prose", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = checkLiteralInvariants(plainOrig, plainComp)
+		}
+	})
+	b.Run("checkDeterministicInvariants/bilingual_spec", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = checkDeterministicInvariants(bilingualOrig, bilingualComp, nil)
+		}
+	})
+}
