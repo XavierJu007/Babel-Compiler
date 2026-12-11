@@ -12,66 +12,125 @@ func looksLikeGitDiff(cleaned string) bool {
 			return false
 		}
 	}
+	if strings.HasPrefix(cleaned, "[Babel 历史工具输出蒸馏：git diff ") {
+		return true
+	}
 	diffHeaders := 0
 	hunkOrMeta := 0
 	minusHdr := 0
 	plusHdr := 0
 	diffBodyLines := 0
 	nonEmpty := 0
-	scanned := 0
+	diffStarted := false
+	inFileHeader := false
+	inHunk := false
+	preDiffNonEmpty := 0
+	postDiffNonEmpty := 0
+	postDiffBodyLines := 0
 	pos := 0
-	for scanned < 150 && pos <= len(cleaned) {
+	for pos <= len(cleaned) {
 		rel := strings.IndexByte(cleaned[pos:], '\n')
 		end := len(cleaned)
 		if rel >= 0 {
 			end = pos + rel
 		}
 		line := strings.TrimSuffix(cleaned[pos:end], "\r")
-		scanned++
-		if strings.TrimSpace(line) != "" {
+		isNonEmpty := strings.TrimSpace(line) != ""
+		if isNonEmpty {
 			nonEmpty++
 		}
+		isDiffLine := false
 		switch {
 		case strings.HasPrefix(line, "diff --git "):
+			diffStarted = true
+			inFileHeader = true
+			inHunk = false
 			diffHeaders++
-			diffBodyLines++
-		case strings.HasPrefix(line, "@@ "):
+			isDiffLine = true
+		case strings.HasPrefix(line, "@@ ") || line == "@@":
+			if diffStarted || !hasDiffGit {
+				diffStarted = true
+				inFileHeader = false
+				inHunk = true
+				hunkOrMeta++
+				isDiffLine = true
+			}
+		case inFileHeader && (strings.HasPrefix(line, "Binary files ") ||
+			strings.HasPrefix(line, "rename from ") ||
+			strings.HasPrefix(line, "rename to ") ||
+			strings.HasPrefix(line, "copy from ") ||
+			strings.HasPrefix(line, "copy to ") ||
+			strings.HasPrefix(line, "similarity index ") ||
+			strings.HasPrefix(line, "dissimilarity index ") ||
+			strings.HasPrefix(line, "new file mode ") ||
+			strings.HasPrefix(line, "deleted file mode ") ||
+			strings.HasPrefix(line, "old mode ") ||
+			strings.HasPrefix(line, "new mode ")):
 			hunkOrMeta++
-			diffBodyLines++
-		case strings.HasPrefix(line, "Binary files "),
-			strings.HasPrefix(line, "rename from "),
-			strings.HasPrefix(line, "rename to "),
-			strings.HasPrefix(line, "copy from "),
-			strings.HasPrefix(line, "copy to "),
-			strings.HasPrefix(line, "similarity index "),
-			strings.HasPrefix(line, "dissimilarity index "),
-			strings.HasPrefix(line, "new file mode "),
-			strings.HasPrefix(line, "deleted file mode "),
-			strings.HasPrefix(line, "old mode "),
-			strings.HasPrefix(line, "new mode "):
-			hunkOrMeta++
-			diffBodyLines++
-		case strings.HasPrefix(line, "index "),
-			strings.HasPrefix(line, `\ No newline at end of file`):
-			diffBodyLines++
+			isDiffLine = true
+		case inFileHeader && strings.HasPrefix(line, "index "):
+			isDiffLine = true
 		case strings.HasPrefix(line, "--- "):
-			minusHdr++
-			diffBodyLines++
+			if !hasDiffGit && !inFileHeader && !strings.HasPrefix(line, "--- PASS:") && !strings.HasPrefix(line, "--- FAIL:") && !strings.HasPrefix(line, "--- SKIP:") {
+				diffStarted = true
+				inFileHeader = true
+				inHunk = false
+			}
+			if inFileHeader {
+				minusHdr++
+				isDiffLine = true
+			} else if inHunk {
+				isDiffLine = true
+			}
 		case strings.HasPrefix(line, "+++ "):
-			plusHdr++
+			if inFileHeader {
+				plusHdr++
+				isDiffLine = true
+			} else if inHunk {
+				isDiffLine = true
+			}
+		case inHunk && (strings.HasPrefix(line, `\ No newline at end of file`) ||
+			(len(line) > 0 && (line[0] == '+' || line[0] == '-' || line[0] == ' '))):
+			isDiffLine = true
+		default:
+			if isNonEmpty {
+				inFileHeader = false
+				inHunk = false
+			}
+		}
+		if isDiffLine {
 			diffBodyLines++
-		case len(line) > 0 && (line[0] == '+' || line[0] == '-' || line[0] == ' '):
-			diffBodyLines++
+		}
+		if diffStarted {
+			if isNonEmpty {
+				postDiffNonEmpty++
+			}
+			if isDiffLine {
+				postDiffBodyLines++
+			}
+		} else if isNonEmpty {
+			preDiffNonEmpty++
 		}
 		if rel < 0 {
 			break
 		}
 		pos = end + 1
 	}
-	if nonEmpty == 0 || diffBodyLines*2 < nonEmpty {
+	validStructure := (diffHeaders >= 1 && hunkOrMeta >= 1) || (diffHeaders == 0 && minusHdr >= 1 && plusHdr >= 1 && hunkOrMeta >= 2)
+	if !validStructure || nonEmpty == 0 {
 		return false
 	}
-	return (diffHeaders >= 1 && hunkOrMeta >= 1) || (diffHeaders == 0 && minusHdr >= 1 && plusHdr >= 1 && hunkOrMeta >= 2)
+	if diffBodyLines*2 >= nonEmpty {
+		return true
+	}
+	// Route build/command logs (~75-150 lines) followed by a genuine multi-file/multi-hunk
+	// git diff to the diff distiller when the diff dominates everything from its first
+	// header onward, while keeping tiny-diff + large-log payloads routed to log compaction.
+	isMultiHunkOrFile := diffHeaders >= 2 || hunkOrMeta >= 2
+	if isMultiHunkOrFile && preDiffNonEmpty <= 180 && postDiffBodyLines >= 20 && postDiffNonEmpty > 0 && postDiffBodyLines*2 >= postDiffNonEmpty {
+		return true
+	}
+	return false
 }
 
 func parseGitDiffMatchingHeaders(rest string) (minusLine, plusLine string, ok bool) {

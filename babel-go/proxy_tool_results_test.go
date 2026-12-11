@@ -1064,3 +1064,154 @@ func TestProxyDuplicateToolResultElisionAcrossProtocols(t *testing.T) {
 		}
 	})
 }
+
+func TestCollectToolsBlocksPolicyParityAndCacheControlAccounting(t *testing.T) {
+	longDesc := strings.Repeat("Detailed operational guidance describing exact tool constraints and validation steps. ", 2)
+	makeSchema := func(propName string) map[string]any {
+		return map[string]any{
+			"type":       "object",
+			"deprecated": false,
+			"properties": map[string]any{
+				propName: map[string]any{
+					"type":        "string",
+					"description": longDesc,
+				},
+			},
+		}
+	}
+
+	// 1. Parity across parametersJsonSchema, parameters_json_schema, functionDeclarations, and function_declarations.
+	tools := []any{
+		map[string]any{
+			"name":                 "flat_camel",
+			"description":          longDesc,
+			"parametersJsonSchema": makeSchema("camel_arg"),
+		},
+		map[string]any{
+			"name":                   "flat_snake",
+			"description":            longDesc,
+			"parameters_json_schema": makeSchema("snake_arg"),
+		},
+		map[string]any{
+			"functionDeclarations": []any{
+				map[string]any{
+					"name":                 "gem_camel",
+					"description":          longDesc,
+					"parametersJsonSchema": makeSchema("decl_camel_arg"),
+				},
+			},
+		},
+		map[string]any{
+			"function_declarations": []any{
+				map[string]any{
+					"name":                   "gem_snake",
+					"description":            longDesc,
+					"parameters_json_schema": makeSchema("decl_snake_arg"),
+				},
+			},
+		},
+	}
+
+	var blocks []proxyTextBlock
+	var estOrig, estComp int
+	protected := collectToolsBlocksWithPolicy(context.Background(), tools, true, true, "o200k_base", &blocks, &estOrig, &estComp)
+	if protected {
+		t.Fatalf("expected protected=false when no cache_control marker is present")
+	}
+	if len(blocks) != 8 {
+		t.Fatalf("expected 8 collected blocks (4 tool/decl descriptions + 4 schema property descriptions), got %d", len(blocks))
+	}
+	wantRoles := []string{
+		"tool:flat_camel",
+		"tool:flat_camel.camel_arg",
+		"tool:flat_snake",
+		"tool:flat_snake.snake_arg",
+		"tool:gem_camel",
+		"tool:gem_camel.decl_camel_arg",
+		"tool:gem_snake",
+		"tool:gem_snake.decl_snake_arg",
+	}
+	for i, wantRole := range wantRoles {
+		if blocks[i].role != wantRole {
+			t.Fatalf("block[%d] role=%q, want %q", i, blocks[i].role, wantRole)
+		}
+	}
+
+	// Compare Gemini declarations sub-slice directly with collectGeminiToolsBlocks.
+	var gemBlocks []proxyTextBlock
+	var gemProt bool
+	var gemOrig, gemComp int
+	collectGeminiToolsBlocks(context.Background(), tools[2:], false, true, "o200k_base", &gemProt, &gemBlocks, &gemOrig, &gemComp)
+	if gemProt || len(gemBlocks) != 4 {
+		t.Fatalf("expected collectGeminiToolsBlocks to collect 4 blocks, got len=%d prot=%v", len(gemBlocks), gemProt)
+	}
+	for i := range gemBlocks {
+		if gemBlocks[i].role != blocks[4+i].role {
+			t.Fatalf("gemini parity mismatch at %d: %q vs %q", i, gemBlocks[i].role, blocks[4+i].role)
+		}
+	}
+
+	// Mutating collected blocks updates the underlying descriptions in place.
+	blocks[1].apply("short camel prop")
+	blocks[5].apply("short decl camel prop")
+	if got := tools[0].(map[string]any)["parametersJsonSchema"].(map[string]any)["properties"].(map[string]any)["camel_arg"].(map[string]any)["description"]; got != "short camel prop" {
+		t.Fatalf("expected flat parametersJsonSchema description updated via apply, got %v", got)
+	}
+	if got := tools[2].(map[string]any)["functionDeclarations"].([]any)[0].(map[string]any)["parametersJsonSchema"].(map[string]any)["properties"].(map[string]any)["decl_camel_arg"].(map[string]any)["description"]; got != "short decl camel prop" {
+		t.Fatalf("expected functionDeclarations parametersJsonSchema description updated via apply, got %v", got)
+	}
+
+	// 2. cache_control on tools[1] protects tools[0..1] while accounting their tokens in estOrig/estComp,
+	//    and still collects tools[2..].
+	cachedTools := []any{
+		map[string]any{
+			"name":                 "cached_0",
+			"description":          longDesc,
+			"parametersJsonSchema": makeSchema("arg0"),
+		},
+		map[string]any{
+			"name":          "cached_1",
+			"cache_control": map[string]any{"type": "ephemeral"},
+			"description":   longDesc,
+			"input_schema":  makeSchema("arg1"),
+		},
+		map[string]any{
+			"functionDeclarations": []any{
+				map[string]any{
+					"name":                   "trailing_uncached",
+					"description":            longDesc,
+					"parameters_json_schema": makeSchema("arg2"),
+				},
+			},
+		},
+	}
+	var cBlocks []proxyTextBlock
+	var cOrig, cComp int
+	cProtected := collectToolsBlocksWithPolicy(context.Background(), cachedTools, true, true, "o200k_base", &cBlocks, &cOrig, &cComp)
+	if !cProtected || len(cBlocks) != 2 {
+		t.Fatalf("expected protected=true and 2 trailing blocks after cache_control, got protected=%v len=%d", cProtected, len(cBlocks))
+	}
+	if cBlocks[0].role != "tool:trailing_uncached" || cBlocks[1].role != "tool:trailing_uncached.arg2" {
+		t.Fatalf("unexpected trailing block roles: %q, %q", cBlocks[0].role, cBlocks[1].role)
+	}
+	var expectedPrefixOrig, expectedPrefixComp int
+	estimateToolsDescriptionsTokensWithContext(context.Background(), cachedTools[:2], "o200k_base", &expectedPrefixOrig, &expectedPrefixComp)
+	if cOrig != expectedPrefixOrig || cComp != expectedPrefixComp || cOrig <= 0 {
+		t.Fatalf("expected cached prefix tools accounted in estOrig/estComp (%d,%d), got (%d,%d)", expectedPrefixOrig, expectedPrefixComp, cOrig, cComp)
+	}
+
+	// 3. maxProxyCollectedBlocks cap stops cleanly mid-functionDeclarations.
+	manyDecls := make([]any, 0, maxProxyCollectedBlocks+20)
+	for i := 0; i < maxProxyCollectedBlocks+20; i++ {
+		manyDecls = append(manyDecls, map[string]any{
+			"name":        fmt.Sprintf("fn_%03d", i),
+			"description": longDesc,
+		})
+	}
+	var capBlocks []proxyTextBlock
+	var capOrig, capComp int
+	_ = collectToolsBlocksWithPolicy(context.Background(), []any{map[string]any{"functionDeclarations": manyDecls}}, false, true, "o200k_base", &capBlocks, &capOrig, &capComp)
+	if len(capBlocks) != maxProxyCollectedBlocks {
+		t.Fatalf("expected collected blocks capped at %d, got %d", maxProxyCollectedBlocks, len(capBlocks))
+	}
+}

@@ -506,9 +506,99 @@ func TestDistillGitDiffPreservesAllFilesHunksAndSpecialHeaders(t *testing.T) {
 	for i := 0; i < 400; i++ {
 		mixedDiffLog.WriteString("2026-12-11T10:00:00Z [INFO] worker synced shard cleanly without errors\n")
 	}
+	if looksLikeGitDiff(mixedDiffLog.String()) {
+		t.Fatalf("expected 1-tiny-hunk diff + 400 INFO log lines NOT to match looksLikeGitDiff")
+	}
 	mixedOut, mOrig, mComp, mChanged := distillToolResultDeterministic(mixedDiffLog.String(), "o200k_base", "aggressive")
 	if !mChanged || mComp*2 >= mOrig || !strings.Contains(mixedOut, "repeated ") {
 		t.Fatalf("expected mixed 1-hunk diff + 400 INFO logs to distill log repeats: changed=%v %d->%d", mChanged, mOrig, mComp)
+	}
+
+	// Reversed N1 guard: 400 INFO log lines followed by a 1-tiny-hunk diff must also route to log compaction.
+	var logThenTinyDiff strings.Builder
+	for i := 0; i < 400; i++ {
+		logThenTinyDiff.WriteString("2026-12-11T10:00:00Z [INFO] worker synced shard cleanly without errors\n")
+	}
+	logThenTinyDiff.WriteString("diff --git a/small.go b/small.go\nindex 1111111..2222222 100644\n--- a/small.go\n+++ b/small.go\n@@ -1,2 +1,2 @@\n-old\n+new\n")
+	if looksLikeGitDiff(logThenTinyDiff.String()) {
+		t.Fatalf("expected 400 INFO log lines + 1-tiny-hunk diff NOT to match looksLikeGitDiff")
+	}
+	revOut, revOrig, revComp, revChanged := distillToolResultDeterministic(logThenTinyDiff.String(), "o200k_base", "aggressive")
+	if !revChanged || revComp*2 >= revOrig || !strings.Contains(revOut, "repeated ") {
+		t.Fatalf("expected 400 INFO logs + 1-hunk diff to distill log repeats: changed=%v %d->%d", revChanged, revOrig, revComp)
+	}
+
+	// Build logs (~75-150 lines, e.g. `cargo build && git diff`) preceding a genuine multi-file/multi-hunk
+	// git diff must route to distillGitDiffLines (never aggressive Pass-4 slicing that drops @@ hunk headers).
+	var cargoBuildPlusDiff strings.Builder
+	cargoBuildPlusDiff.WriteString("$ cargo build && git diff\n")
+	for i := 0; i < 110; i++ {
+		fmt.Fprintf(&cargoBuildPlusDiff, "   Compiling svc_crate_%02d v0.1.%d\n", i, i%10)
+	}
+	cargoBuildPlusDiff.WriteString("    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.42s\n")
+	for f := 0; f < 2; f++ {
+		fmt.Fprintf(&cargoBuildPlusDiff, "diff --git a/src/mod_%d.rs b/src/mod_%d.rs\n", f, f)
+		fmt.Fprintf(&cargoBuildPlusDiff, "index %07x..%07x 100644\n", 0x1111110+f, 0x2222220+f)
+		fmt.Fprintf(&cargoBuildPlusDiff, "--- a/src/mod_%d.rs\n", f)
+		fmt.Fprintf(&cargoBuildPlusDiff, "+++ b/src/mod_%d.rs\n", f)
+		for h := 0; h < 6; h++ {
+			fmt.Fprintf(&cargoBuildPlusDiff, "@@ -%d,12 +%d,12 @@ pub fn handler_%d_%d() {\n", 20+h*20, 20+h*20, f, h)
+			for c := 0; c < 4; c++ {
+				fmt.Fprintf(&cargoBuildPlusDiff, "     let unchanged_before_%d_%d_%d = true;\n", f, h, c)
+			}
+			fmt.Fprintf(&cargoBuildPlusDiff, "-    let old_limit = %d;\n", h+1)
+			fmt.Fprintf(&cargoBuildPlusDiff, "+    let new_limit = %d;\n", h+2)
+			for c := 0; c < 4; c++ {
+				fmt.Fprintf(&cargoBuildPlusDiff, "     let unchanged_after_%d_%d_%d = true;\n", f, h, c)
+			}
+		}
+	}
+	bdRaw := cargoBuildPlusDiff.String()
+	if !looksLikeGitDiff(bdRaw) {
+		t.Fatalf("expected cargo build (~110 lines) + multi-file git diff to match looksLikeGitDiff")
+	}
+	bdOut, bdOrig, bdComp, bdChanged := distillToolResultDeterministic(bdRaw, "o200k_base", "aggressive")
+	if !bdChanged || bdComp >= bdOrig {
+		t.Fatalf("expected build+diff to distill cleanly in aggressive mode: changed=%v %d->%d", bdChanged, bdOrig, bdComp)
+	}
+	if strings.Contains(bdOut, "... [omitted ") {
+		t.Fatalf("expected build+diff NOT to fall back to Pass-4 line omission:\n%s", bdOut)
+	}
+	for f := 0; f < 2; f++ {
+		fileHdr := fmt.Sprintf("diff --git a/src/mod_%d.rs b/src/mod_%d.rs", f, f)
+		if !strings.Contains(bdOut, fileHdr) {
+			t.Fatalf("missing file header %q in build+diff output", fileHdr)
+		}
+		for h := 0; h < 6; h++ {
+			hunkHdr := fmt.Sprintf("@@ -%d,12 +%d,12 @@ pub fn handler_%d_%d() {", 20+h*20, 20+h*20, f, h)
+			if !strings.Contains(bdOut, hunkHdr) {
+				t.Fatalf("missing hunk header %q in build+diff output", hunkHdr)
+			}
+		}
+	}
+	if bdOut2, _, _, bdCh2 := distillToolResultDeterministic(bdOut, "o200k_base", "aggressive"); bdCh2 || bdOut2 != bdOut {
+		t.Fatalf("expected build+diff distillation to remain idempotent on second pass, got ch2=%v", bdCh2)
+	}
+
+	// Build log (~140 lines) slightly longer in line count than a multi-file/multi-hunk diff (~84 lines)
+	// must still route to distillGitDiffLines (never Pass-4 slicing).
+	var longBuildSmallMultiDiff strings.Builder
+	for i := 0; i < 140; i++ {
+		fmt.Fprintf(&longBuildSmallMultiDiff, "   Compiling dep_%03d v0.2.0\n", i)
+	}
+	for f := 0; f < 2; f++ {
+		fmt.Fprintf(&longBuildSmallMultiDiff, "diff --git a/pkg/f%d.go b/pkg/f%d.go\n", f, f)
+		fmt.Fprintf(&longBuildSmallMultiDiff, "index 1234567..89abcde 100644\n--- a/pkg/f%d.go\n+++ b/pkg/f%d.go\n", f, f)
+		for h := 0; h < 2; h++ {
+			fmt.Fprintf(&longBuildSmallMultiDiff, "@@ -%d,4 +%d,4 @@ func f%d_%d() {\n \tctx1()\n-\told%d_%d()\n+\tnew%d_%d()\n \tctx2()\n", 10+h*15, 10+h*15, f, h, f, h, f, h)
+		}
+	}
+	if !looksLikeGitDiff(longBuildSmallMultiDiff.String()) {
+		t.Fatalf("expected ~140-line build log + 2-file/4-hunk git diff to match looksLikeGitDiff")
+	}
+	lbOut, _, _, _ := distillToolResultDeterministic(longBuildSmallMultiDiff.String(), "o200k_base", "aggressive")
+	if strings.Contains(lbOut, "... [omitted ") || !strings.Contains(lbOut, "@@ -25,4 +25,4 @@ func f1_1() {") {
+		t.Fatalf("expected ~140-line build log + multi-hunk diff to preserve all @@ hunk headers without Pass-4 slicing")
 	}
 }
 

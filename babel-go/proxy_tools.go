@@ -646,49 +646,68 @@ func collectSchemaBlocksDepth(ctx context.Context, toolLabel string, node map[st
 	collectSchemaBlocksDepthWithMinRunes(ctx, toolLabel, node, encoding, snapshotProxyPolicy().MinRunes, depth, blocks, estOrig, estComp)
 }
 
-func collectSchemaBlocksDepthWithMinRunes(ctx context.Context, toolLabel string, node map[string]any, encoding string, minRunes, depth int, blocks *[]proxyTextBlock, estOrig, estComp *int) {
-	if node == nil || depth > maxSchemaTraversalDepth || len(*blocks) >= maxProxyCollectedBlocks || (ctx != nil && ctx.Err() != nil) {
+func walkSchemaDescriptionNodes(ctx context.Context, toolLabel string, includeLabel bool, node map[string]any, depth int, shouldStop func() bool, onNode func(label string, m map[string]any)) {
+	if node == nil || depth > maxSchemaTraversalDepth || (ctx != nil && ctx.Err() != nil) || (shouldStop != nil && shouldStop()) {
 		return
 	}
-	toolLabel = capToolLabel(toolLabel)
-	if desc, ok := node["description"].(string); ok {
-		target := node
-		appendProxyTextBlockWithMinRunes(blocks, toolLabel, desc, encoding, minRunes, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+	if includeLabel {
+		toolLabel = capToolLabel(toolLabel)
 	}
+	onNode(toolLabel, node)
 	if props, ok := node["properties"].(map[string]any); ok {
 		for propName, propVal := range props {
-			if len(*blocks) >= maxProxyCollectedBlocks || (ctx != nil && ctx.Err() != nil) {
+			if (ctx != nil && ctx.Err() != nil) || (shouldStop != nil && shouldStop()) {
 				return
 			}
 			if propMap, ok := propVal.(map[string]any); ok {
-				collectSchemaBlocksDepthWithMinRunes(ctx, appendToolLabelSegment(toolLabel, "."+propName), propMap, encoding, minRunes, depth+1, blocks, estOrig, estComp)
+				childLabel := ""
+				if includeLabel {
+					childLabel = appendToolLabelSegment(toolLabel, "."+propName)
+				}
+				walkSchemaDescriptionNodes(ctx, childLabel, includeLabel, propMap, depth+1, shouldStop, onNode)
 			}
 		}
 	}
 	if items, ok := node["items"].(map[string]any); ok {
-		collectSchemaBlocksDepthWithMinRunes(ctx, appendToolLabelSegment(toolLabel, "[]"), items, encoding, minRunes, depth+1, blocks, estOrig, estComp)
+		childLabel := ""
+		if includeLabel {
+			childLabel = appendToolLabelSegment(toolLabel, "[]")
+		}
+		walkSchemaDescriptionNodes(ctx, childLabel, includeLabel, items, depth+1, shouldStop, onNode)
 	}
 	if prefixItems, ok := node["prefixItems"].([]any); ok {
 		for i, item := range prefixItems {
-			if len(*blocks) >= maxProxyCollectedBlocks || (ctx != nil && ctx.Err() != nil) {
+			if (ctx != nil && ctx.Err() != nil) || (shouldStop != nil && shouldStop()) {
 				return
 			}
 			if itemMap, ok := item.(map[string]any); ok {
-				collectSchemaBlocksDepthWithMinRunes(ctx, appendToolLabelSegment(toolLabel, fmt.Sprintf("[%d]", i)), itemMap, encoding, minRunes, depth+1, blocks, estOrig, estComp)
+				childLabel := ""
+				if includeLabel {
+					childLabel = appendToolLabelSegment(toolLabel, fmt.Sprintf("[%d]", i))
+				}
+				walkSchemaDescriptionNodes(ctx, childLabel, includeLabel, itemMap, depth+1, shouldStop, onNode)
 			}
 		}
 	}
 	if addProps, ok := node["additionalProperties"].(map[string]any); ok {
-		collectSchemaBlocksDepthWithMinRunes(ctx, appendToolLabelSegment(toolLabel, ".*"), addProps, encoding, minRunes, depth+1, blocks, estOrig, estComp)
+		childLabel := ""
+		if includeLabel {
+			childLabel = appendToolLabelSegment(toolLabel, ".*")
+		}
+		walkSchemaDescriptionNodes(ctx, childLabel, includeLabel, addProps, depth+1, shouldStop, onNode)
 	}
 	for _, keyword := range []string{"anyOf", "oneOf", "allOf"} {
 		if variants, ok := node[keyword].([]any); ok {
 			for i, v := range variants {
-				if len(*blocks) >= maxProxyCollectedBlocks || (ctx != nil && ctx.Err() != nil) {
+				if (ctx != nil && ctx.Err() != nil) || (shouldStop != nil && shouldStop()) {
 					return
 				}
 				if vMap, ok := v.(map[string]any); ok {
-					collectSchemaBlocksDepthWithMinRunes(ctx, appendToolLabelSegment(toolLabel, fmt.Sprintf(".%s[%d]", keyword, i)), vMap, encoding, minRunes, depth+1, blocks, estOrig, estComp)
+					childLabel := ""
+					if includeLabel {
+						childLabel = appendToolLabelSegment(toolLabel, fmt.Sprintf(".%s[%d]", keyword, i))
+					}
+					walkSchemaDescriptionNodes(ctx, childLabel, includeLabel, vMap, depth+1, shouldStop, onNode)
 				}
 			}
 		}
@@ -696,15 +715,30 @@ func collectSchemaBlocksDepthWithMinRunes(ctx context.Context, toolLabel string,
 	for _, defsKey := range []string{"patternProperties", "dependentSchemas", "$defs", "definitions"} {
 		if defs, ok := node[defsKey].(map[string]any); ok {
 			for defName, defVal := range defs {
-				if len(*blocks) >= maxProxyCollectedBlocks || (ctx != nil && ctx.Err() != nil) {
+				if (ctx != nil && ctx.Err() != nil) || (shouldStop != nil && shouldStop()) {
 					return
 				}
 				if defMap, ok := defVal.(map[string]any); ok {
-					collectSchemaBlocksDepthWithMinRunes(ctx, appendToolLabelSegment(toolLabel, "."+defsKey+"."+defName), defMap, encoding, minRunes, depth+1, blocks, estOrig, estComp)
+					childLabel := ""
+					if includeLabel {
+						childLabel = appendToolLabelSegment(toolLabel, "."+defsKey+"."+defName)
+					}
+					walkSchemaDescriptionNodes(ctx, childLabel, includeLabel, defMap, depth+1, shouldStop, onNode)
 				}
 			}
 		}
 	}
+}
+
+func collectSchemaBlocksDepthWithMinRunes(ctx context.Context, toolLabel string, node map[string]any, encoding string, minRunes, depth int, blocks *[]proxyTextBlock, estOrig, estComp *int) {
+	walkSchemaDescriptionNodes(ctx, toolLabel, true, node, depth, func() bool {
+		return len(*blocks) >= maxProxyCollectedBlocks
+	}, func(label string, m map[string]any) {
+		if desc, ok := m["description"].(string); ok {
+			target := m
+			appendProxyTextBlockWithMinRunes(blocks, label, desc, encoding, minRunes, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+		}
+	})
 }
 
 func hasCacheControl(m map[string]any) bool {
@@ -742,6 +776,90 @@ func messageHasCacheControl(msgMap map[string]any) bool {
 	return false
 }
 
+var (
+	topLevelToolSchemaKeys = []string{"input_schema", "parameters", "parametersJsonSchema", "parameters_json_schema"}
+	functionDeclListKeys   = []string{"functionDeclarations", "function_declarations"}
+	functionDeclSchemaKeys = []string{"parameters", "parametersJsonSchema", "parameters_json_schema"}
+)
+
+func toolLabelForHolder(holder map[string]any) string {
+	name, _ := holder["name"].(string)
+	if name == "" {
+		name = "unknown"
+	}
+	return appendToolLabelSegment("tool:", name)
+}
+
+// walkSingleTool traverses OpenAI Chat (`function`), OpenAI Responses / Anthropic flat tools,
+// and Gemini (`functionDeclarations` / `function_declarations`) uniformly. Returning true from
+// onDesc or onSchema stops traversal early.
+func walkSingleTool(rawTool any, includeLabels bool, onDesc func(label string, holder map[string]any) bool, onSchema func(label string, schema map[string]any) bool) bool {
+	toolMap, ok := rawTool.(map[string]any)
+	if !ok {
+		return false
+	}
+	if fnMap, ok := toolMap["function"].(map[string]any); ok {
+		lbl := ""
+		if includeLabels {
+			lbl = toolLabelForHolder(fnMap)
+		}
+		if onDesc != nil {
+			if _, ok := fnMap["description"].(string); ok && onDesc(lbl, fnMap) {
+				return true
+			}
+		}
+		if onSchema != nil {
+			if params, ok := fnMap["parameters"].(map[string]any); ok && onSchema(lbl, params) {
+				return true
+			}
+		}
+		return false
+	}
+	lbl := ""
+	if includeLabels {
+		lbl = toolLabelForHolder(toolMap)
+	}
+	if onDesc != nil {
+		if _, ok := toolMap["description"].(string); ok && onDesc(lbl, toolMap) {
+			return true
+		}
+	}
+	if onSchema != nil {
+		for _, schemaKey := range topLevelToolSchemaKeys {
+			if schema, ok := toolMap[schemaKey].(map[string]any); ok && onSchema(lbl, schema) {
+				return true
+			}
+		}
+	}
+	for _, declKey := range functionDeclListKeys {
+		if decls, ok := toolMap[declKey].([]any); ok {
+			for _, rawDecl := range decls {
+				declMap, ok := rawDecl.(map[string]any)
+				if !ok {
+					continue
+				}
+				declLbl := ""
+				if includeLabels {
+					declLbl = toolLabelForHolder(declMap)
+				}
+				if onDesc != nil {
+					if _, ok := declMap["description"].(string); ok && onDesc(declLbl, declMap) {
+						return true
+					}
+				}
+				if onSchema != nil {
+					for _, schemaKey := range functionDeclSchemaKeys {
+						if params, ok := declMap[schemaKey].(map[string]any); ok && onSchema(declLbl, params) {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 func estimateSchemaDescriptionTokens(node map[string]any, depth int, estOrig, estComp *int) {
 	estimateSchemaDescriptionTokensWithContext(context.Background(), node, "", depth, estOrig, estComp)
 }
@@ -751,64 +869,33 @@ func estimateSchemaDescriptionTokensWithEncoding(node map[string]any, encoding s
 }
 
 func estimateSchemaDescriptionTokensWithContext(ctx context.Context, node map[string]any, encoding string, depth int, estOrig, estComp *int) {
-	if node == nil || depth > maxSchemaTraversalDepth || (ctx != nil && ctx.Err() != nil) {
-		return
-	}
-	if desc, ok := node["description"].(string); ok {
-		t := countProxyTokens(desc, encoding)
-		*estOrig += t
-		*estComp += t
-	}
-	if props, ok := node["properties"].(map[string]any); ok {
-		for _, propVal := range props {
-			if ctx != nil && ctx.Err() != nil {
-				return
-			}
-			if propMap, ok := propVal.(map[string]any); ok {
-				estimateSchemaDescriptionTokensWithContext(ctx, propMap, encoding, depth+1, estOrig, estComp)
-			}
+	walkSchemaDescriptionNodes(ctx, "", false, node, depth, nil, func(_ string, m map[string]any) {
+		if desc, ok := m["description"].(string); ok {
+			t := countProxyTokens(desc, encoding)
+			*estOrig += t
+			*estComp += t
 		}
-	}
-	if items, ok := node["items"].(map[string]any); ok {
-		estimateSchemaDescriptionTokensWithContext(ctx, items, encoding, depth+1, estOrig, estComp)
-	}
-	if prefixItems, ok := node["prefixItems"].([]any); ok {
-		for _, item := range prefixItems {
-			if ctx != nil && ctx.Err() != nil {
-				return
-			}
-			if itemMap, ok := item.(map[string]any); ok {
-				estimateSchemaDescriptionTokensWithContext(ctx, itemMap, encoding, depth+1, estOrig, estComp)
-			}
+	})
+}
+
+func estimateSingleToolDescriptionsTokens(ctx context.Context, rawTool any, encoding string, estOrig, estComp *int) {
+	walkSingleTool(rawTool, false, func(_ string, holder map[string]any) bool {
+		if ctx != nil && ctx.Err() != nil {
+			return true
 		}
-	}
-	if addProps, ok := node["additionalProperties"].(map[string]any); ok {
-		estimateSchemaDescriptionTokensWithContext(ctx, addProps, encoding, depth+1, estOrig, estComp)
-	}
-	for _, keyword := range []string{"anyOf", "oneOf", "allOf"} {
-		if variants, ok := node[keyword].([]any); ok {
-			for _, v := range variants {
-				if ctx != nil && ctx.Err() != nil {
-					return
-				}
-				if vMap, ok := v.(map[string]any); ok {
-					estimateSchemaDescriptionTokensWithContext(ctx, vMap, encoding, depth+1, estOrig, estComp)
-				}
-			}
+		if desc, ok := holder["description"].(string); ok {
+			t := countProxyTokens(desc, encoding)
+			*estOrig += t
+			*estComp += t
 		}
-	}
-	for _, defsKey := range []string{"patternProperties", "dependentSchemas", "$defs", "definitions"} {
-		if defs, ok := node[defsKey].(map[string]any); ok {
-			for _, defVal := range defs {
-				if ctx != nil && ctx.Err() != nil {
-					return
-				}
-				if defMap, ok := defVal.(map[string]any); ok {
-					estimateSchemaDescriptionTokensWithContext(ctx, defMap, encoding, depth+1, estOrig, estComp)
-				}
-			}
+		return false
+	}, func(_ string, schema map[string]any) bool {
+		if ctx != nil && ctx.Err() != nil {
+			return true
 		}
-	}
+		estimateSchemaDescriptionTokensWithContext(ctx, schema, encoding, 0, estOrig, estComp)
+		return ctx != nil && ctx.Err() != nil
+	})
 }
 
 func estimateToolsDescriptionsTokens(tools []any, estOrig, estComp *int) {
@@ -824,52 +911,7 @@ func estimateToolsDescriptionsTokensWithContext(ctx context.Context, tools []any
 		if ctx != nil && ctx.Err() != nil {
 			return
 		}
-		toolMap, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		if fnMap, ok := toolMap["function"].(map[string]any); ok {
-			if desc, ok := fnMap["description"].(string); ok {
-				t := countProxyTokens(desc, encoding)
-				*estOrig += t
-				*estComp += t
-			}
-			if params, ok := fnMap["parameters"].(map[string]any); ok {
-				estimateSchemaDescriptionTokensWithContext(ctx, params, encoding, 0, estOrig, estComp)
-			}
-			continue
-		}
-		if desc, ok := toolMap["description"].(string); ok {
-			t := countProxyTokens(desc, encoding)
-			*estOrig += t
-			*estComp += t
-		}
-		for _, schemaKey := range []string{"input_schema", "parameters", "parametersJsonSchema", "parameters_json_schema"} {
-			if schema, ok := toolMap[schemaKey].(map[string]any); ok {
-				estimateSchemaDescriptionTokensWithContext(ctx, schema, encoding, 0, estOrig, estComp)
-			}
-		}
-		for _, declKey := range []string{"functionDeclarations", "function_declarations"} {
-			if decls, ok := toolMap[declKey].([]any); ok {
-				for _, rawDecl := range decls {
-					if ctx != nil && ctx.Err() != nil {
-						return
-					}
-					if declMap, ok := rawDecl.(map[string]any); ok {
-						if desc, ok := declMap["description"].(string); ok {
-							t := countProxyTokens(desc, encoding)
-							*estOrig += t
-							*estComp += t
-						}
-						for _, schemaKey := range []string{"parameters", "parametersJsonSchema", "parameters_json_schema"} {
-							if params, ok := declMap[schemaKey].(map[string]any); ok {
-								estimateSchemaDescriptionTokensWithContext(ctx, params, encoding, 0, estOrig, estComp)
-							}
-						}
-					}
-				}
-			}
-		}
+		estimateSingleToolDescriptionsTokens(ctx, item, encoding, estOrig, estComp)
 	}
 }
 
@@ -903,49 +945,33 @@ func collectToolsBlocksWithPolicy(ctx context.Context, tools []any, skipCacheCon
 			}
 		}
 	}
+	stopped := func() bool {
+		return len(*blocks) >= maxProxyCollectedBlocks || (ctx != nil && ctx.Err() != nil)
+	}
 	for i, item := range tools {
-		if len(*blocks) >= maxProxyCollectedBlocks || (ctx != nil && ctx.Err() != nil) {
+		if stopped() {
 			break
 		}
 		if i <= lastCachedIdx {
+			estimateSingleToolDescriptionsTokens(ctx, item, encoding, estOrig, estComp)
 			continue
 		}
-		toolMap, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		if fnMap, ok := toolMap["function"].(map[string]any); ok {
-			fnName, _ := fnMap["name"].(string)
-			if fnName == "" {
-				fnName = "unknown"
+		walkSingleTool(item, true, func(label string, holder map[string]any) bool {
+			if stopped() {
+				return true
 			}
-			label := appendToolLabelSegment("tool:", fnName)
-			if desc, ok := fnMap["description"].(string); ok {
-				target := fnMap
+			if desc, ok := holder["description"].(string); ok {
+				target := holder
 				appendProxyTextBlockWithMinRunes(blocks, label, desc, encoding, minRunes, nil, func(v string) { target["description"] = v }, estOrig, estComp)
 			}
-			if params, ok := fnMap["parameters"].(map[string]any); ok {
-				collectSchemaBlocksDepthWithMinRunes(ctx, label, params, encoding, minRunes, 0, blocks, estOrig, estComp)
+			return stopped()
+		}, func(label string, schema map[string]any) bool {
+			if stopped() {
+				return true
 			}
-			continue
-		}
-
-		toolName, _ := toolMap["name"].(string)
-		if toolName == "" {
-			toolName = "unknown"
-		}
-		label := appendToolLabelSegment("tool:", toolName)
-		if desc, ok := toolMap["description"].(string); ok {
-			target := toolMap
-			appendProxyTextBlockWithMinRunes(blocks, label, desc, encoding, minRunes, nil, func(v string) { target["description"] = v }, estOrig, estComp)
-		}
-		if schema, ok := toolMap["input_schema"].(map[string]any); ok {
 			collectSchemaBlocksDepthWithMinRunes(ctx, label, schema, encoding, minRunes, 0, blocks, estOrig, estComp)
-		}
-		// OpenAI Responses API uses flat function tools with top-level "parameters".
-		if params, ok := toolMap["parameters"].(map[string]any); ok {
-			collectSchemaBlocksDepthWithMinRunes(ctx, label, params, encoding, minRunes, 0, blocks, estOrig, estComp)
-		}
+			return stopped()
+		})
 	}
 	return lastCachedIdx >= 0
 }
@@ -1019,40 +1045,15 @@ func lastCachedToolIndex(tools []any) int {
 }
 
 func visitSingleToolSchemas(rawTool any, stopOnFirst bool, fn func(map[string]any) bool) bool {
-	toolMap, ok := rawTool.(map[string]any)
-	if !ok {
-		return false
-	}
 	matched := false
-	check := func(schema map[string]any) bool {
+	if walkSingleTool(rawTool, false, nil, func(_ string, schema map[string]any) bool {
 		if schema != nil && fn(schema) {
 			matched = true
 			return stopOnFirst
 		}
 		return false
-	}
-	if fnMap, ok := toolMap["function"].(map[string]any); ok {
-		if params, ok := fnMap["parameters"].(map[string]any); ok && check(params) {
-			return true
-		}
-	}
-	for _, schemaKey := range []string{"input_schema", "parameters", "parametersJsonSchema", "parameters_json_schema"} {
-		if schema, ok := toolMap[schemaKey].(map[string]any); ok && check(schema) {
-			return true
-		}
-	}
-	for _, declKey := range []string{"functionDeclarations", "function_declarations"} {
-		if decls, ok := toolMap[declKey].([]any); ok {
-			for _, rawDecl := range decls {
-				if declMap, ok := rawDecl.(map[string]any); ok {
-					for _, schemaKey := range []string{"parameters", "parametersJsonSchema", "parameters_json_schema"} {
-						if params, ok := declMap[schemaKey].(map[string]any); ok && check(params) {
-							return true
-						}
-					}
-				}
-			}
-		}
+	}) {
+		return true
 	}
 	return matched
 }
@@ -1075,12 +1076,8 @@ func visitToolsListSchemas(tools []any, skipCacheControl, stopOnFirst bool, fn f
 }
 
 func visitSingleToolTopLevelDescriptions(rawTool any, stopOnFirst, mutate bool) bool {
-	toolMap, ok := rawTool.(map[string]any)
-	if !ok {
-		return false
-	}
 	matched := false
-	handleDesc := func(holder map[string]any) bool {
+	if walkSingleTool(rawTool, false, func(_ string, holder map[string]any) bool {
 		if desc, ok := holder["description"].(string); ok {
 			if trimmed, changed := localCompactToolDescription(desc); changed {
 				if mutate {
@@ -1091,24 +1088,8 @@ func visitSingleToolTopLevelDescriptions(rawTool any, stopOnFirst, mutate bool) 
 			}
 		}
 		return false
-	}
-	if fnMap, ok := toolMap["function"].(map[string]any); ok {
-		if handleDesc(fnMap) {
-			return true
-		}
-	} else if handleDesc(toolMap) {
+	}, nil) {
 		return true
-	}
-	for _, declKey := range []string{"functionDeclarations", "function_declarations"} {
-		if decls, ok := toolMap[declKey].([]any); ok {
-			for _, rawDecl := range decls {
-				if declMap, ok := rawDecl.(map[string]any); ok {
-					if handleDesc(declMap) {
-						return true
-					}
-				}
-			}
-		}
 	}
 	return matched
 }
