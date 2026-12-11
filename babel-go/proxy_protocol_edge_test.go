@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -549,5 +552,330 @@ func TestProxyDefersSavingsAndMarksErrorOnSSEErrorFrameAndMidStreamAbort(t *test
 	}
 	if strings.Count(logged, "status=upstream_error") != 5 {
 		t.Fatalf("expected 5 upstream_error terminal logs, got:\n%s", logged)
+	}
+}
+
+func TestProxyCompressedNonSSEUsageExtraction(t *testing.T) {
+	compressGzip := func(t *testing.T, raw []byte) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		gw := gzip.NewWriter(&buf)
+		if _, err := gw.Write(raw); err != nil {
+			t.Fatal(err)
+		}
+		if err := gw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	compressZlib := func(t *testing.T, raw []byte) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		zw := zlib.NewWriter(&buf)
+		if _, err := zw.Write(raw); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	compressFlate := func(t *testing.T, raw []byte) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		fw, err := flate.NewWriter(&buf, flate.DefaultCompression)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fw.Write(raw); err != nil {
+			t.Fatal(err)
+		}
+		if err := fw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	cases := []struct {
+		name           string
+		path           string
+		authHdr        string
+		authVal        string
+		reqBody        string
+		acceptEncoding string
+		contentEnc     string
+		plainResp      []byte
+		encodeResp     func(*testing.T, []byte) []byte
+		wantPrompt     uint64
+		wantCached     uint64
+		wantLogTokens  int
+	}{
+		{
+			name:           "openai gzip with Accept-Encoding identity",
+			path:           "/v1/chat/completions",
+			authHdr:        "Authorization",
+			authVal:        "Bearer oa-k",
+			reqBody:        `{"model":"gpt-4o","messages":[{"role":"user","content":"Hello gzip."}]}`,
+			acceptEncoding: "identity",
+			contentEnc:     "gzip",
+			plainResp:      []byte(`{"id":"ok-gz","usage":{"prompt_tokens":120,"prompt_tokens_details":{"cached_tokens":30}}}`),
+			encodeResp:     compressGzip,
+			wantPrompt:     120,
+			wantCached:     30,
+			wantLogTokens:  120,
+		},
+		{
+			name:          "anthropic deflate zlib",
+			path:          "/v1/messages",
+			authHdr:       "x-api-key",
+			authVal:       "anth-k",
+			reqBody:       `{"model":"claude-sonnet","max_tokens":64,"messages":[{"role":"user","content":"Hello deflate."}]}`,
+			contentEnc:    "deflate",
+			plainResp:     []byte(`{"id":"ok-df","usage":{"input_tokens":75,"cache_creation_input_tokens":10,"cache_read_input_tokens":15}}`),
+			encodeResp:    compressZlib,
+			wantPrompt:    100,
+			wantCached:    15,
+			wantLogTokens: 100,
+		},
+		{
+			name:          "gemini raw deflate fallback",
+			path:          "/v1beta/models/gemini-2.5-flash:generateContent",
+			authHdr:       "x-goog-api-key",
+			authVal:       "gem-k",
+			reqBody:       `{"contents":[{"role":"user","parts":[{"text":"Hello gemini."}]}]}`,
+			contentEnc:    "deflate",
+			plainResp:     []byte(`{"usageMetadata":{"promptTokenCount":88,"cachedContentTokenCount":12}}`),
+			encodeResp:    compressFlate,
+			wantPrompt:    88,
+			wantCached:    12,
+			wantLogTokens: 88,
+		},
+		{
+			name:           "gzip bomb exceeding decompressed limit still streams cleanly with 0 usage",
+			path:           "/v1/chat/completions",
+			authHdr:        "Authorization",
+			authVal:        "Bearer oa-k",
+			reqBody:        `{"model":"gpt-4o","messages":[{"role":"user","content":"Hello bomb."}]}`,
+			acceptEncoding: "identity",
+			contentEnc:     "gzip",
+			plainResp:      []byte(`{"pad":"` + strings.Repeat("A", maxProxyUsageCaptureBytes+8192) + `","usage":{"prompt_tokens":999}}`),
+			encodeResp:     compressGzip,
+			wantPrompt:     0,
+			wantCached:     0,
+			wantLogTokens:  0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateDomainIntegration(t)
+			isolateProxyState(t)
+			resetProxySpeedVars(t)
+			proxyLocalFastPath = false
+			proxyAsyncWarmup = false
+
+			compressedBody := tc.encodeResp(t, tc.plainResp)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Encoding", tc.contentEnc)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(compressedBody)
+			}))
+			defer upstream.Close()
+
+			if err := writeConfigFile(Config{ActiveProfile: "fx", Profiles: map[string]Profile{
+				"fx": {
+					Name:              "fx",
+					APIKey:            "k-comp",
+					BaseURL:           upstream.URL + "/v1",
+					UpstreamOpenAI:    upstream.URL + "/v1",
+					UpstreamAnthropic: upstream.URL,
+					UpstreamGemini:    upstream.URL,
+					Model:             "m",
+				},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+
+			proxy := httptest.NewServer(newServerMux())
+			defer proxy.Close()
+
+			before := proxyMetricsSnapshot()
+			req, err := http.NewRequest(http.MethodPost, proxy.URL+tc.path, strings.NewReader(tc.reqBody))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(tc.authHdr, tc.authVal)
+			if tc.acceptEncoding != "" {
+				req.Header.Set("Accept-Encoding", tc.acceptEncoding)
+			}
+			// Disable Transport auto-decompression on the test client so we assert raw bytes match compressedBody.
+			client := &http.Client{
+				Timeout:   5 * time.Second,
+				Transport: &http.Transport{DisableCompression: true},
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotBody, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil || resp.StatusCode != http.StatusOK {
+				t.Fatalf("status=%d err=%v", resp.StatusCode, err)
+			}
+			if resp.Header.Get("Content-Encoding") != tc.contentEnc {
+				t.Fatalf("Content-Encoding=%q; want %q", resp.Header.Get("Content-Encoding"), tc.contentEnc)
+			}
+			if !bytes.Equal(gotBody, compressedBody) {
+				t.Fatalf("forwarded compressed bytes altered: got=%d want=%d", len(gotBody), len(compressedBody))
+			}
+
+			drainAsyncLogRedaction(time.Second)
+			after := proxyMetricsSnapshot()
+			if gotPrompt := after["upstream_prompt_tokens_total"] - before["upstream_prompt_tokens_total"]; gotPrompt != tc.wantPrompt {
+				t.Fatalf("upstream_prompt_tokens_total delta=%d; want %d", gotPrompt, tc.wantPrompt)
+			}
+			if gotCached := after["upstream_cached_tokens_total"] - before["upstream_cached_tokens_total"]; gotCached != tc.wantCached {
+				t.Fatalf("upstream_cached_tokens_total delta=%d; want %d", gotCached, tc.wantCached)
+			}
+			logsMutex.RLock()
+			logCount := len(proxyLogs)
+			gotLogTokens := 0
+			if logCount > 0 {
+				gotLogTokens = proxyLogs[0].RealPromptTokens
+			}
+			logsMutex.RUnlock()
+			if logCount != 1 || gotLogTokens != tc.wantLogTokens {
+				t.Fatalf("proxyLogs count=%d RealPromptTokens=%d; want 1/%d", logCount, gotLogTokens, tc.wantLogTokens)
+			}
+		})
+	}
+}
+
+func TestProxyForwardDirectMidStreamOversizeDoesNotLabelUpstreamError(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	proxyAsyncWarmup = false
+
+	var upstreamReturn413 atomic.Bool
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		if upstreamReturn413.Load() {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_, _ = io.WriteString(w, `{"error":{"message":"upstream payload too large"}}`)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"id":"ok"}`)
+	}))
+	defer upstream.Close()
+
+	if err := writeConfigFile(Config{ActiveProfile: "fx", Profiles: map[string]Profile{
+		"fx": {Name: "fx", APIKey: "k", BaseURL: upstream.URL + "/v1", UpstreamOpenAI: upstream.URL + "/v1", Model: "m"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("BABEL_PROXY_MAX_COMPILE_BYTES", "256")
+	t.Setenv("BABEL_PROXY_MAX_BODY_BYTES", "512")
+
+	var logBuf bytes.Buffer
+	proxyTerminalLogMu.Lock()
+	oldWriter := proxyTerminalLogWriter
+	proxyTerminalLogWriter = &logBuf
+	proxyTerminalLogMu.Unlock()
+	proxyTerminalLogEnabled.Store(true)
+	t.Cleanup(func() {
+		proxyTerminalLogEnabled.Store(false)
+		proxyTerminalLogMu.Lock()
+		proxyTerminalLogWriter = oldWriter
+		proxyTerminalLogMu.Unlock()
+	})
+
+	guard := guardedLocalHandler(t)
+	oversizePayload := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"` + strings.Repeat("Z", 1024) + `"}]}`)
+
+	// 1. Chunked oversize (> compileLimit=256 and > maxBody=512) triggers MaxBytesReader mid-stream in forwardDirect.
+	before := proxyMetricsSnapshot()
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/v1/chat/completions", bytes.NewReader(oversizePayload))
+	req.ContentLength = -1
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer oa-k")
+	rec := httptest.NewRecorder()
+	guard.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("chunked forwardDirect oversize status=%d; want 413 (body=%s)", rec.Code, rec.Body.String())
+	}
+	drainAsyncLogRedaction(time.Second)
+	after := proxyMetricsSnapshot()
+	if after["upstream_error_total"] != before["upstream_error_total"] {
+		t.Fatalf("client MaxBytesReader 413 incremented upstream_error_total: %d -> %d", before["upstream_error_total"], after["upstream_error_total"])
+	}
+	logsMutex.RLock()
+	latest := proxyLogs[0]
+	logsMutex.RUnlock()
+	if latest.Decision != "oversize" || strings.Contains(latest.Reason, "直通上游返回 HTTP 413") {
+		t.Fatalf("client MaxBytesReader 413 mislabeled: decision=%q reason=%q", latest.Decision, latest.Reason)
+	}
+
+	// 2. X-Babel-Bypass chunked body > maxBody=512 also triggers MaxBytesReader mid-stream without upstream_error.
+	before2 := proxyMetricsSnapshot()
+	reqBypass := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/v1/chat/completions", bytes.NewReader(oversizePayload))
+	reqBypass.ContentLength = -1
+	reqBypass.Header.Set("Content-Type", "application/json")
+	reqBypass.Header.Set("Authorization", "Bearer oa-k")
+	reqBypass.Header.Set("X-Babel-Bypass", "true")
+	recBypass := httptest.NewRecorder()
+	guard.ServeHTTP(recBypass, reqBypass)
+	if recBypass.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("bypass chunked oversize status=%d; want 413", recBypass.Code)
+	}
+	drainAsyncLogRedaction(time.Second)
+	after2 := proxyMetricsSnapshot()
+	if after2["upstream_error_total"] != before2["upstream_error_total"] {
+		t.Fatalf("bypass MaxBytesReader 413 incremented upstream_error_total: %d -> %d", before2["upstream_error_total"], after2["upstream_error_total"])
+	}
+	logsMutex.RLock()
+	latest2 := proxyLogs[0]
+	logsMutex.RUnlock()
+	if latest2.Decision != "bypass" || latest2.UpstreamStatus != http.StatusRequestEntityTooLarge || strings.Contains(latest2.Reason, "直通上游返回 HTTP 413") {
+		t.Fatalf("bypass MaxBytesReader 413 mislabeled: decision=%q status=%d reason=%q", latest2.Decision, latest2.UpstreamStatus, latest2.Reason)
+	}
+
+	// 3. Negative control: upstream actually returns HTTP 413 for a body within maxBody (400 bytes <= 512, > compileLimit=256).
+	upstreamReturn413.Store(true)
+	midPayload := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"` + strings.Repeat("M", 300) + `"}]}`)
+	before3 := proxyMetricsSnapshot()
+	reqUp413 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/v1/chat/completions", bytes.NewReader(midPayload))
+	reqUp413.ContentLength = -1
+	reqUp413.Header.Set("Content-Type", "application/json")
+	reqUp413.Header.Set("Authorization", "Bearer oa-k")
+	recUp413 := httptest.NewRecorder()
+	guard.ServeHTTP(recUp413, reqUp413)
+	if recUp413.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("upstream 413 status=%d; want 413", recUp413.Code)
+	}
+	drainAsyncLogRedaction(time.Second)
+	after3 := proxyMetricsSnapshot()
+	if after3["upstream_error_total"]-before3["upstream_error_total"] != 1 {
+		t.Fatalf("actual upstream 413 should increment upstream_error_total by 1: %d -> %d", before3["upstream_error_total"], after3["upstream_error_total"])
+	}
+	logsMutex.RLock()
+	latest3 := proxyLogs[0]
+	logsMutex.RUnlock()
+	if latest3.Decision != "upstream_error" || !strings.Contains(latest3.Reason, "直通上游返回 HTTP 413") {
+		t.Fatalf("actual upstream 413 log mismatch: decision=%q reason=%q", latest3.Decision, latest3.Reason)
+	}
+
+	proxyTerminalLogMu.Lock()
+	logged := logBuf.String()
+	proxyTerminalLogMu.Unlock()
+	if strings.Count(logged, "status=oversize") != 2 || strings.Count(logged, "status=upstream_error") != 1 {
+		t.Fatalf("unexpected terminal log statuses:\n%s", logged)
 	}
 }

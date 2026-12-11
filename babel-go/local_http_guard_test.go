@@ -961,3 +961,115 @@ func TestLocalHTTPGuardDefaultProxyCORSAllowHeaders(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalHTTPGuard413UsesProtocolErrorSchemaOnProxyRoutes(t *testing.T) {
+	t.Setenv("BABEL_PROXY_MAX_BODY_BYTES", "256")
+	guard := guardedLocalHandler(t)
+
+	cases := []struct {
+		name      string
+		path      string
+		length    int64
+		headers   map[string]string
+		checkBody func(t *testing.T, doc map[string]any)
+	}{
+		{
+			name:   "openai chat",
+			path:   "/v1/chat/completions",
+			length: 257,
+			checkBody: func(t *testing.T, doc map[string]any) {
+				errObj, ok := doc["error"].(map[string]any)
+				if !ok || errObj["type"] != "invalid_request_error" || errObj["code"] != "413" {
+					t.Fatalf("unexpected openai 413 body: %#v", doc)
+				}
+			},
+		},
+		{
+			name:   "openai responses",
+			path:   "/v1/responses",
+			length: 257,
+			checkBody: func(t *testing.T, doc map[string]any) {
+				errObj, ok := doc["error"].(map[string]any)
+				if !ok || errObj["type"] != "invalid_request_error" || errObj["code"] != "413" {
+					t.Fatalf("unexpected responses 413 body: %#v", doc)
+				}
+			},
+		},
+		{
+			name:   "anthropic messages",
+			path:   "/v1/messages",
+			length: 257,
+			checkBody: func(t *testing.T, doc map[string]any) {
+				errObj, ok := doc["error"].(map[string]any)
+				if !ok || doc["type"] != "error" || errObj["type"] != "invalid_request_error" {
+					t.Fatalf("unexpected anthropic 413 body: %#v", doc)
+				}
+			},
+		},
+		{
+			name:   "gemini generateContent",
+			path:   "/v1beta/models/gemini-2.5-flash:generateContent",
+			length: 257,
+			checkBody: func(t *testing.T, doc map[string]any) {
+				errObj, ok := doc["error"].(map[string]any)
+				if !ok || errObj["code"] != float64(http.StatusRequestEntityTooLarge) || errObj["status"] != "INVALID_ARGUMENT" {
+					t.Fatalf("unexpected gemini 413 body: %#v", doc)
+				}
+			},
+		},
+		{
+			name:   "openai passthrough embeddings",
+			path:   "/v1/embeddings",
+			length: 65 * 1024 * 1024,
+			checkBody: func(t *testing.T, doc map[string]any) {
+				errObj, ok := doc["error"].(map[string]any)
+				if !ok || errObj["type"] != "invalid_request_error" || errObj["code"] != "413" {
+					t.Fatalf("unexpected passthrough 413 body: %#v", doc)
+				}
+			},
+		},
+		{
+			name:    "anthropic passthrough count_tokens",
+			path:    "/v1/messages/count_tokens",
+			length:  65 * 1024 * 1024,
+			headers: map[string]string{"x-api-key": "anth-k"},
+			checkBody: func(t *testing.T, doc map[string]any) {
+				errObj, ok := doc["error"].(map[string]any)
+				if !ok || doc["type"] != "error" || errObj["type"] != "invalid_request_error" {
+					t.Fatalf("unexpected anthropic passthrough 413 body: %#v", doc)
+				}
+			},
+		},
+		{
+			name:   "non-proxy api route keeps detail schema",
+			path:   "/api/compile",
+			length: maxLocalJSONBodyBytes + 1,
+			checkBody: func(t *testing.T, doc map[string]any) {
+				if _, ok := doc["detail"].(string); !ok || doc["error"] != nil {
+					t.Fatalf("non-proxy /api/compile 413 changed schema: %#v", doc)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080"+tc.path, strings.NewReader(`{}`))
+			req.Header.Set("Content-Type", "application/json")
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			req.ContentLength = tc.length
+			rec := httptest.NewRecorder()
+			guard.ServeHTTP(rec, req)
+			if rec.Code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("status=%d; want 413 (body=%s)", rec.Code, rec.Body.String())
+			}
+			var doc map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+				t.Fatalf("invalid 413 JSON %q: %v", rec.Body.String(), err)
+			}
+			tc.checkBody(t, doc)
+		})
+	}
+}

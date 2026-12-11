@@ -1189,6 +1189,11 @@ func isStreamingProxyRequest(r *http.Request) bool {
 }
 
 func streamPassthroughBodyWithStatus(w http.ResponseWriter, r *http.Request, protocol, targetURL, babelStatus string, body io.Reader, contentLength int64, extraHeaders func(http.Header)) int {
+	status, _ := streamPassthroughBodyWithOutcome(w, r, protocol, targetURL, babelStatus, body, contentLength, extraHeaders)
+	return status
+}
+
+func streamPassthroughBodyWithOutcome(w http.ResponseWriter, r *http.Request, protocol, targetURL, babelStatus string, body io.Reader, contentLength int64, extraHeaders func(http.Header)) (int, int64) {
 	reqBody := body
 	if isBodylessPassthroughRequest(r, body, contentLength) {
 		reqBody = nil
@@ -1196,7 +1201,7 @@ func streamPassthroughBodyWithStatus(w http.ResponseWriter, r *http.Request, pro
 	proxyReq, err := http.NewRequestWithContext(proxyForwardContext(r), r.Method, targetURL, reqBody)
 	if err != nil {
 		writeProxyError(w, protocol, http.StatusInternalServerError, "api_error", err.Error())
-		return http.StatusInternalServerError
+		return http.StatusInternalServerError, 0
 	}
 	if reqBody != nil && contentLength >= 0 {
 		proxyReq.ContentLength = contentLength
@@ -1213,18 +1218,18 @@ func streamPassthroughBodyWithStatus(w http.ResponseWriter, r *http.Request, pro
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			writeProxyError(w, protocol, http.StatusRequestEntityTooLarge, "invalid_request_error", fmt.Sprintf("请求正文超过 %d 字节上限", maxErr.Limit))
-			return http.StatusRequestEntityTooLarge
+			return http.StatusRequestEntityTooLarge, maxErr.Limit
 		}
 		proxyMetrics.upstreamErrorTotal.Add(1)
 		setDiagnosticHeader(w.Header(), "X-Babel-Status", "upstream_error")
 		writeProxyError(w, protocol, http.StatusBadGateway, "api_error", fmt.Sprintf("上游转发失败: %s", sanitizeOutboundError(err).Error()))
-		return http.StatusBadGateway
+		return http.StatusBadGateway, 0
 	}
 	respBody := wrapIdleTimeoutBody(resp.Body, proxyStreamIdleTimeout())
 	defer respBody.Close()
 	if rejectProxyRedirectForProtocol(w, protocol, resp) {
 		proxyMetrics.upstreamErrorTotal.Add(1)
-		return http.StatusBadGateway
+		return http.StatusBadGateway, 0
 	}
 
 	effectiveStatus := babelStatus
@@ -1241,7 +1246,7 @@ func streamPassthroughBodyWithStatus(w http.ResponseWriter, r *http.Request, pro
 		pw := newProxyDeadlineWriter(w, proxyStreamWriteTimeout())
 		defer pw.Clear()
 		if err := pw.WriteAndFlush(nil); err != nil {
-			return resp.StatusCode
+			return resp.StatusCode, 0
 		}
 		bufPtr := proxyStreamBufPool.Get().(*[]byte)
 		defer proxyStreamBufPool.Put(bufPtr)
@@ -1250,14 +1255,14 @@ func streamPassthroughBodyWithStatus(w http.ResponseWriter, r *http.Request, pro
 			n, readErr := respBody.Read(buf)
 			if n > 0 {
 				if writeErr := pw.WriteAndFlush(buf[:n]); writeErr != nil {
-					return resp.StatusCode
+					return resp.StatusCode, 0
 				}
 			}
 			if readErr != nil {
 				if !errors.Is(readErr, io.EOF) && r.Context().Err() == nil {
 					panic(http.ErrAbortHandler)
 				}
-				return resp.StatusCode
+				return resp.StatusCode, 0
 			}
 		}
 	}
@@ -1265,7 +1270,7 @@ func streamPassthroughBodyWithStatus(w http.ResponseWriter, r *http.Request, pro
 	if copyErr := copyProxyBodyWithWriteDeadline(w, respBody, nil, proxyStreamWriteTimeout()); copyErr != nil && r.Context().Err() == nil {
 		panic(http.ErrAbortHandler)
 	}
-	return resp.StatusCode
+	return resp.StatusCode, 0
 }
 
 // v1PassthroughProxyHandler transparently forwards non-compressed /v1/* endpoints
@@ -1360,8 +1365,10 @@ func v1PassthroughProxyHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	reqStartedAt := time.Now()
 	proxyMetrics.passthroughTotal.Add(1)
-	status := streamPassthroughBodyWithStatus(w, r, protocol, targetURL, "passthrough", r.Body, r.ContentLength, extra)
-	if status < 200 || status >= 300 {
+	status, clientOversizeLimit := streamPassthroughBodyWithOutcome(w, r, protocol, targetURL, "passthrough", r.Body, r.ContentLength, extra)
+	if clientOversizeLimit > 0 {
+		emitProxyTerminalLog(protocol, "oversize", 0, 0, 0, 0, status, time.Since(reqStartedAt).Milliseconds())
+	} else if status < 200 || status >= 300 {
 		emitProxyTerminalLog(protocol, "upstream_error", 0, 0, 0, 0, status, time.Since(reqStartedAt).Milliseconds())
 	}
 }

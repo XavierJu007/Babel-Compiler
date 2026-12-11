@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -1439,9 +1442,15 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			ValidationMethod: "none",
 			Strategy:         status,
 		})
-		upstreamStatus := streamPassthroughBodyWithStatus(w, r, adapter.protocol, targetURL, status, body, contentLength, extra)
+		upstreamStatus, clientOversizeLimit := streamPassthroughBodyWithOutcome(w, r, adapter.protocol, targetURL, status, body, contentLength, extra)
 		termStatus := status
-		if upstreamStatus < 200 || upstreamStatus >= 300 {
+		if clientOversizeLimit > 0 {
+			if status != "oversize" {
+				proxyMetrics.oversizeTotal.Add(1)
+			}
+			termStatus = "oversize"
+			markProxyLogsUpstreamOutcomeWithStatus([]string{directLogID}, "", "", upstreamStatus)
+		} else if upstreamStatus < 200 || upstreamStatus >= 300 {
 			termStatus = "upstream_error"
 			markProxyLogsUpstreamOutcomeWithStatus([]string{directLogID}, "upstream_error", fmt.Sprintf("直通上游返回 HTTP %d", upstreamStatus), upstreamStatus)
 		} else {
@@ -1801,11 +1810,13 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	}
 	w.WriteHeader(resp.StatusCode)
 
-	hasEncodedBody := strings.TrimSpace(resp.Header.Get("Content-Encoding")) != ""
+	contentEncoding := normalizeProxyContentEncoding(resp.Header)
+	hasEncodedBody := contentEncoding != "" && contentEncoding != "identity"
 	useSSE := isEventStreamResponse(resp) || (isStream && resp.StatusCode >= 200 && resp.StatusCode < 300)
 	if !useSSE {
 		writeTimeout := proxyStreamWriteTimeout()
-		if hasEncodedBody || resp.ContentLength > maxProxyUsageCaptureBytes {
+		canExtractCompressed := upstreamOK && (contentEncoding == "gzip" || contentEncoding == "x-gzip" || contentEncoding == "deflate")
+		if (hasEncodedBody && !canExtractCompressed) || resp.ContentLength > maxProxyUsageCaptureBytes {
 			if copyErr := copyProxyBodyWithWriteDeadline(w, respBody, nil, writeTimeout); copyErr != nil {
 				if r.Context().Err() == nil {
 					failMidStream("upstream_error", "上游响应正文转发中途中断："+sanitizeOutboundError(copyErr).Error(), true)
@@ -1827,8 +1838,13 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			return
 		}
 		bookSuccess()
-		if realUsage := adapter.extractUsage(respBytes); realUsage.PromptTokens > 0 {
-			applyUpstreamUsageDetails(logIDs, estOrigTotal, estCompTotal, realUsage)
+		if len(respBytes) > 0 && hasEncodedBody {
+			respBytes = decompressBoundedProxyUsageBody(respBytes, contentEncoding)
+		}
+		if len(respBytes) > 0 {
+			if realUsage := adapter.extractUsage(respBytes); realUsage.PromptTokens > 0 {
+				applyUpstreamUsageDetails(logIDs, estOrigTotal, estCompTotal, realUsage)
+			}
 		}
 		return
 	}
@@ -1934,6 +1950,59 @@ func forwardProxyResponseBodyWithWriteDeadline(w http.ResponseWriter, src io.Rea
 		return nil, err
 	}
 	return capture.data, nil
+}
+
+func normalizeProxyContentEncoding(h http.Header) string {
+	vals := h.Values("Content-Encoding")
+	if len(vals) == 0 {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(strings.Join(vals, ",")))
+}
+
+func readBoundedDecompressedUsage(r io.Reader) ([]byte, bool) {
+	decoded, err := io.ReadAll(io.LimitReader(r, maxProxyUsageCaptureBytes+1))
+	if err != nil || len(decoded) > maxProxyUsageCaptureBytes {
+		return nil, false
+	}
+	return decoded, true
+}
+
+// decompressBoundedProxyUsageBody inflates captured gzip/deflate non-SSE usage
+// bodies within maxProxyUsageCaptureBytes so compressed 2xx JSON responses still
+// report accurate upstream token counts without inflating raw streams to clients.
+func decompressBoundedProxyUsageBody(compressed []byte, contentEncoding string) []byte {
+	switch contentEncoding {
+	case "gzip", "x-gzip":
+		gr, err := gzip.NewReader(bytes.NewReader(compressed))
+		if err != nil {
+			return nil
+		}
+		defer gr.Close()
+		decoded, ok := readBoundedDecompressedUsage(gr)
+		if !ok {
+			return nil
+		}
+		return decoded
+	case "deflate":
+		if zr, err := zlib.NewReader(bytes.NewReader(compressed)); err == nil {
+			defer zr.Close()
+			if decoded, ok := readBoundedDecompressedUsage(zr); ok {
+				return decoded
+			}
+			return nil
+		}
+		// Some non-standard servers send raw RFC 1951 deflate without a zlib wrapper.
+		fr := flate.NewReader(bytes.NewReader(compressed))
+		defer fr.Close()
+		decoded, ok := readBoundedDecompressedUsage(fr)
+		if !ok {
+			return nil
+		}
+		return decoded
+	default:
+		return nil
+	}
 }
 
 func rejectProxyRedirect(w http.ResponseWriter, resp *http.Response) bool {

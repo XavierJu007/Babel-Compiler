@@ -52,6 +52,27 @@ func isStructuredProxyJSONPath(path string) bool {
 	return trimmed == "/v1/chat/completions" || trimmed == "/v1/responses" || trimmed == "/v1/messages" || isGeminiGeneratePath(path)
 }
 
+func guardProxyProtocolForRequest(r *http.Request) string {
+	if r == nil || r.URL == nil {
+		return "openai"
+	}
+	path := r.URL.Path
+	if strings.HasPrefix(path, "/v1beta/") {
+		return "gemini"
+	}
+	trimmed := strings.TrimRight(path, "/")
+	if strings.HasPrefix(trimmed, "/v1/messages") {
+		return "anthropic"
+	}
+	if trimmed == "/v1/chat/completions" || trimmed == "/v1/responses" {
+		return "openai"
+	}
+	if hasEffectiveRequestHeader(r.Header, "x-api-key") || hasEffectiveRequestHeader(r.Header, "anthropic-version") {
+		return "anthropic"
+	}
+	return "openai"
+}
+
 func parseStrictPort(port string) (string, error) {
 	if port == "" {
 		return "", fmt.Errorf("服务端口须为 0 至 65535 的整数")
@@ -535,6 +556,10 @@ func (g *localHTTPGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(http.StatusUnauthorized, "缺少或无效的管理接口鉴权凭据（请通过 Authorization: Bearer 或 X-Babel-Auth-Token 提供 BABEL_AUTH_TOKEN）")
 		return
 	}
+	rejectProxyBodyLimit := func(limit int64) {
+		protected.page = false
+		writeProxyError(protected, guardProxyProtocolForRequest(r), http.StatusRequestEntityTooLarge, "invalid_request_error", fmt.Sprintf("请求正文超过 %d 字节上限", limit))
+	}
 	proxyJSONRoute := isStructuredProxyJSONPath(r.URL.Path)
 	if apiRoute || proxyJSONRoute {
 		maxBytes := int64(maxLocalJSONBodyBytes)
@@ -542,7 +567,11 @@ func (g *localHTTPGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			maxBytes = proxyMaxBodyLimit()
 		}
 		if r.ContentLength > maxBytes {
-			reject(http.StatusRequestEntityTooLarge, fmt.Sprintf("请求正文超过 %d 字节上限", maxBytes))
+			if proxyJSONRoute {
+				rejectProxyBodyLimit(maxBytes)
+			} else {
+				reject(http.StatusRequestEntityTooLarge, fmt.Sprintf("请求正文超过 %d 字节上限", maxBytes))
+			}
 			return
 		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
@@ -561,7 +590,7 @@ func (g *localHTTPGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			maxPassthrough = 64 * 1024 * 1024
 		}
 		if r.ContentLength > maxPassthrough {
-			reject(http.StatusRequestEntityTooLarge, fmt.Sprintf("请求正文超过 %d 字节上限", maxPassthrough))
+			rejectProxyBodyLimit(maxPassthrough)
 			return
 		}
 		if r.Body != nil && r.Body != http.NoBody {

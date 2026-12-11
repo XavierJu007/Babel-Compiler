@@ -26,5 +26,4 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
     CMD addr="${BABEL_SERVE_ADDR:-127.0.0.1:8080}"; case "$addr" in :*) addr="127.0.0.1$addr" ;; 0.0.0.0:*) addr="127.0.0.1:${addr#0.0.0.0:}" ;; "[::]:"*) addr="[::1]:${addr#\[::\]:}" ;; esac; wget -qO- "http://${addr}/healthz" >/dev/null || exit 1
 
-ENTRYPOINT ["/usr/local/bin/babel"]
-CMD ["-serve", "0.0.0.0:8080"]
+ENTRYPOINT ["/bin/sh", "-c", "case \"${1:-}\" in doctor|wrap|service|mcp|-h|-help|--help|-version) exec /usr/local/bin/babel \"$@\" ;; *) exec /usr/local/bin/babel -serve \"${BABEL_SERVE_ADDR:-0.0.0.0:8080}\" \"$@\" ;; esac", "babel-entrypoint"]

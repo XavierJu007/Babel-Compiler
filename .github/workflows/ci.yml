@@ -30,11 +30,12 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Verify Go dependencies and build binaries
+      - name: Verify Go dependencies, vet, and build binaries
         shell: bash
         run: |
           go mod download
           go mod verify
+          go vet ./...
           mkdir -p bin
           go build -o bin/babel ./babel-go
           go build -o bin/babel-eval ./cmd/babel-eval
@@ -42,13 +43,14 @@ jobs:
 
       - name: Run full Go test suite
         shell: bash
-        run: BABEL_TEST_BINARY="$PWD/bin/babel" go test ./... -count=1
+        run: BABEL_TEST_BINARY="$PWD/bin/babel" go test -race ./... -count=1
 
       - name: Run offline eval and parity gates
         shell: bash
         run: |
           ./bin/babel-eval
           ./bin/babel-eval parity
+          ./bin/babel-eval proxy-replay
 
       - name: Run Web UI automated tests
         shell: bash

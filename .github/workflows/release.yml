@@ -45,7 +45,8 @@ jobs:
         run: |
           go mod download
           go mod verify
-          go test ./... -count=1
+          go vet ./...
+          go test -race ./... -count=1
           node --test babel-go/ui.test.cjs babel-go/ui-theme.test.cjs
 
       - name: Build Windows and Linux packages
@@ -60,7 +61,7 @@ jobs:
           actual="$("$binary" -version)"
           [[ "$actual" == "Babel $BABEL_RELEASE_VERSION ($GITHUB_SHA, linux/amd64, "* ]]
           printf '%s\n' "$actual"
-          BABEL_TEST_BINARY="$binary" go test ./internal/evalrun -run '^TestReal' -count=1 -v
+          BABEL_TEST_BINARY="$binary" go test -race ./internal/evalrun -run '^TestReal' -count=1 -v
 
       - uses: actions/upload-artifact@v4
         with:
@@ -105,6 +106,7 @@ jobs:
           actual="$("$binary" -version)"
           [[ "$actual" == "Babel $BABEL_RELEASE_VERSION ($GITHUB_SHA, darwin/arm64, "* ]]
           printf '%s\n' "$actual"
+          BABEL_TEST_BINARY="$binary" go test -race ./internal/evalrun -run '^TestReal' -count=1 -v
 
           tar -xzf "dist/babel_${BABEL_RELEASE_VERSION}_macos_amd64.tar.gz" -C "$RUNNER_TEMP/babel-mac-smoke-amd64"
           amd64_binary="$RUNNER_TEMP/babel-mac-smoke-amd64/babel"
