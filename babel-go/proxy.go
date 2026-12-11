@@ -1639,8 +1639,8 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	}
 
 	// Only book realized adopted/protocol/role/tool-compaction savings after upstream
-	// returns a non-redirect 2xx response; failed upstream requests must never inflate ROI
-	// or claim adopted headers/logs.
+	// completes body/SSE transfer cleanly without transport abort or in-band SSE error;
+	// failed or aborted upstream requests must never inflate ROI or claim adopted logs.
 	upstreamOK := resp.StatusCode >= 200 && resp.StatusCode < 300
 	if !upstreamOK {
 		proxyMetrics.upstreamErrorTotal.Add(1)
@@ -1648,8 +1648,6 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		if len(logIDs) > 0 {
 			markProxyLogsUpstreamOutcomeWithStatus(logIDs, "upstream_error", fmt.Sprintf("上游返回 HTTP %d，未计入有效节省", resp.StatusCode), resp.StatusCode)
 		}
-	} else if len(logIDs) > 0 {
-		markProxyLogsUpstreamOutcomeWithStatus(logIDs, "", "", resp.StatusCode)
 	}
 	termOrig, termSaved := origTokens, savedTokens
 	if !upstreamOK {
@@ -1659,42 +1657,67 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		emitProxyTerminalLog(adapter.protocol, babelStatus, compileElapsedMS, termOrig, termSaved, len(blocks), upstreamCode, time.Since(reqStartedAt).Milliseconds())
 	}(resp.StatusCode)
 
-	protoSaved := 0
-	if !dryRun && mutated && upstreamOK && savedTokens > 0 {
-		protoSaved = savedTokens
-	}
-	recordProxyProtocolStats(adapter.protocol, protoSaved)
 	if budgetExceeded {
 		proxyMetrics.budgetTimeoutTotal.Add(1)
 	}
-	switch {
-	case dryRun:
-		proxyMetrics.dryRunTotal.Add(1)
+
+	bookSuccess := func() {
+		protoSaved := 0
+		if !dryRun && mutated && upstreamOK && savedTokens > 0 {
+			protoSaved = savedTokens
+		}
+		recordProxyProtocolStats(adapter.protocol, protoSaved)
+		if upstreamOK && len(logIDs) > 0 {
+			markProxyLogsUpstreamOutcomeWithStatus(logIDs, "", "", resp.StatusCode)
+		}
+		switch {
+		case dryRun:
+			proxyMetrics.dryRunTotal.Add(1)
+			proxyMetrics.passthroughTotal.Add(1)
+			if upstreamOK && savedTokens > 0 {
+				proxyMetrics.dryRunWouldAdoptTotal.Add(1)
+				proxyMetrics.dryRunOrigTokensTotal.Add(uint64(origTokens))
+				proxyMetrics.dryRunPotentialSavedTokensTotal.Add(uint64(savedTokens))
+				recordSavingsEvent("dry_run", origTokens, savedTokens, time.Now())
+			}
+		case mutated && upstreamOK:
+			proxyMetrics.adoptedTotal.Add(1)
+			if savedTokens > 0 {
+				proxyMetrics.adoptedOrigTokensTotal.Add(uint64(origTokens))
+				proxyMetrics.adoptedSavedTokensTotal.Add(uint64(savedTokens))
+				recordSavingsEvent("proxy", origTokens, savedTokens, time.Now())
+			}
+			if pendingToolCompacted > 0 {
+				proxyMetrics.toolResultCompactedTotal.Add(uint64(pendingToolCompacted))
+			}
+			if pendingToolDistilled > 0 {
+				proxyMetrics.toolResultDistilledTotal.Add(uint64(pendingToolDistilled))
+			}
+			for _, rs := range pendingRoleSavings {
+				recordProxyRoleSavings(rs.role, rs.orig, rs.saved)
+			}
+		default:
+			proxyMetrics.passthroughTotal.Add(1)
+		}
+	}
+
+	failMidStream := func(decision, note string, isUpstreamErr bool) {
+		recordProxyProtocolStats(adapter.protocol, 0)
+		if dryRun {
+			proxyMetrics.dryRunTotal.Add(1)
+		}
 		proxyMetrics.passthroughTotal.Add(1)
-		if upstreamOK && savedTokens > 0 {
-			proxyMetrics.dryRunWouldAdoptTotal.Add(1)
-			proxyMetrics.dryRunOrigTokensTotal.Add(uint64(origTokens))
-			proxyMetrics.dryRunPotentialSavedTokensTotal.Add(uint64(savedTokens))
-			recordSavingsEvent("dry_run", origTokens, savedTokens, time.Now())
+		if !upstreamOK {
+			return
 		}
-	case mutated && upstreamOK:
-		proxyMetrics.adoptedTotal.Add(1)
-		if savedTokens > 0 {
-			proxyMetrics.adoptedOrigTokensTotal.Add(uint64(origTokens))
-			proxyMetrics.adoptedSavedTokensTotal.Add(uint64(savedTokens))
-			recordSavingsEvent("proxy", origTokens, savedTokens, time.Now())
+		if isUpstreamErr {
+			proxyMetrics.upstreamErrorTotal.Add(1)
 		}
-		if pendingToolCompacted > 0 {
-			proxyMetrics.toolResultCompactedTotal.Add(uint64(pendingToolCompacted))
+		babelStatus = decision
+		termOrig, termSaved = 0, 0
+		if len(logIDs) > 0 {
+			markProxyLogsUpstreamOutcomeWithStatus(logIDs, decision, note, resp.StatusCode)
 		}
-		if pendingToolDistilled > 0 {
-			proxyMetrics.toolResultDistilledTotal.Add(uint64(pendingToolDistilled))
-		}
-		for _, rs := range pendingRoleSavings {
-			recordProxyRoleSavings(rs.role, rs.orig, rs.saved)
-		}
-	default:
-		proxyMetrics.passthroughTotal.Add(1)
 	}
 
 	copyProxyResponseHeaders(w.Header(), resp.Header)
@@ -1715,22 +1738,27 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	if !useSSE {
 		writeTimeout := proxyStreamWriteTimeout()
 		if hasEncodedBody || resp.ContentLength > maxProxyUsageCaptureBytes {
-			if copyErr := copyProxyBodyWithWriteDeadline(w, respBody, nil, writeTimeout); copyErr != nil && r.Context().Err() == nil {
-				proxyMetrics.upstreamErrorTotal.Add(1)
-				markProxyLogsUpstreamOutcomeWithStatus(logIDs, "upstream_error", "上游响应正文转发中途中断："+sanitizeOutboundError(copyErr).Error(), resp.StatusCode)
-				panic(http.ErrAbortHandler)
+			if copyErr := copyProxyBodyWithWriteDeadline(w, respBody, nil, writeTimeout); copyErr != nil {
+				if r.Context().Err() == nil {
+					failMidStream("upstream_error", "上游响应正文转发中途中断："+sanitizeOutboundError(copyErr).Error(), true)
+					panic(http.ErrAbortHandler)
+				}
+				failMidStream("canceled", "客户端提前断开，响应未完成", false)
+				return
 			}
+			bookSuccess()
 			return
 		}
 		respBytes, copyErr := forwardProxyResponseBodyWithWriteDeadline(w, respBody, writeTimeout)
 		if copyErr != nil {
 			if r.Context().Err() == nil {
-				proxyMetrics.upstreamErrorTotal.Add(1)
-				markProxyLogsUpstreamOutcomeWithStatus(logIDs, "upstream_error", "上游响应正文转发中途中断："+sanitizeOutboundError(copyErr).Error(), resp.StatusCode)
+				failMidStream("upstream_error", "上游响应正文转发中途中断："+sanitizeOutboundError(copyErr).Error(), true)
 				panic(http.ErrAbortHandler)
 			}
+			failMidStream("canceled", "客户端提前断开，响应未完成", false)
 			return
 		}
+		bookSuccess()
 		if realUsage := adapter.extractUsage(respBytes); realUsage.PromptTokens > 0 {
 			applyUpstreamUsageDetails(logIDs, estOrigTotal, estCompTotal, realUsage)
 		}
@@ -1740,6 +1768,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	pw := newProxyDeadlineWriter(w, proxyStreamWriteTimeout())
 	defer pw.Clear()
 	if err := pw.WriteAndFlush(nil); err != nil {
+		failMidStream("canceled", "客户端提前断开，流式响应未完成", false)
 		return
 	}
 	bufPtr := proxyStreamBufPool.Get().(*[]byte)
@@ -1754,6 +1783,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		if n > 0 {
 			chunk := buf[:n]
 			if writeErr := pw.WriteAndFlush(chunk); writeErr != nil {
+				failMidStream("canceled", "客户端提前断开，流式响应未完成", false)
 				return
 			}
 			if sampler != nil {
@@ -1761,15 +1791,23 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			}
 		}
 		if readErr != nil {
-			if !errors.Is(readErr, io.EOF) && r.Context().Err() == nil {
-				proxyMetrics.upstreamErrorTotal.Add(1)
-				markProxyLogsUpstreamOutcomeWithStatus(logIDs, "upstream_error", "上游 SSE 流中途中断："+sanitizeOutboundError(readErr).Error(), resp.StatusCode)
-				panic(http.ErrAbortHandler)
+			if !errors.Is(readErr, io.EOF) {
+				if r.Context().Err() == nil {
+					failMidStream("upstream_error", "上游 SSE 流中途中断："+sanitizeOutboundError(readErr).Error(), true)
+					panic(http.ErrAbortHandler)
+				}
+				failMidStream("canceled", "客户端提前断开，流式响应未完成", false)
+				return
 			}
 			break
 		}
 	}
 
+	if sampler != nil && sampler.HasError() {
+		failMidStream("upstream_error", "上游 SSE 流内返回错误帧，未计入有效节省", true)
+		return
+	}
+	bookSuccess()
 	if sampler != nil {
 		if realUsage := sampler.Usage(); realUsage.PromptTokens > 0 {
 			applyUpstreamUsageDetails(logIDs, estOrigTotal, estCompTotal, realUsage)

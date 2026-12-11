@@ -157,7 +157,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 					lastCachedPartIdx := -1
 					if opts.skipCacheControl {
 						for j, part := range content {
-							if partMap, ok := part.(map[string]any); ok && hasCacheControl(partMap) {
+							if partMap, ok := part.(map[string]any); ok && messageHasCacheControl(partMap) {
 								lastCachedPartIdx = j
 							}
 						}

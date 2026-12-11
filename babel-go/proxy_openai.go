@@ -133,7 +133,7 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 						callID, _ := msgMap["tool_call_id"].(string)
 						toolName := callNames[callID]
 						turnNum := toolTurnNums[i]
-						if opts.compressToolResults && i > lastCachedMsgIdx && !protectedToolTurns[i] {
+						if opts.compressToolResults && !cacheKeyProtected && i > lastCachedMsgIdx && !protectedToolTurns[i] {
 							distillMode := ""
 							if distillableToolTurns[i] {
 								distillMode = opts.toolResultDistill
@@ -189,7 +189,7 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 					lastCachedPartIdx := -1
 					if opts.skipCacheControl {
 						for j, part := range content {
-							if partMap, ok := part.(map[string]any); ok && hasCacheControl(partMap) {
+							if partMap, ok := part.(map[string]any); ok && messageHasCacheControl(partMap) {
 								lastCachedPartIdx = j
 							}
 						}

@@ -412,6 +412,7 @@ type sseUsageSampler struct {
 	lineBuf  []byte
 	overflow bool
 	done     bool
+	hasError bool
 	usage    proxyUpstreamUsage
 	parse    func(line []byte) (proxyUpstreamUsage, bool)
 }
@@ -424,11 +425,38 @@ func (s *sseUsageSampler) resetLineBuf() {
 	}
 }
 
+func isSSEErrorLine(line []byte) bool {
+	trimmed := bytes.TrimSpace(line)
+	if bytes.HasPrefix(trimmed, []byte("event:")) {
+		evName := bytes.TrimSpace(trimmed[len("event:"):])
+		return bytes.EqualFold(evName, []byte("error"))
+	}
+	if !bytes.Contains(trimmed, []byte(`"error"`)) {
+		return false
+	}
+	payload := parseSSEDataPayload(trimmed)
+	if payload == nil {
+		return false
+	}
+	var evt struct {
+		Type  string          `json:"type"`
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(payload, &evt) != nil {
+		return false
+	}
+	if evt.Type == "error" {
+		return true
+	}
+	errVal := bytes.TrimSpace(evt.Error)
+	return len(errVal) > 0 && !bytes.Equal(errVal, []byte("null")) && !bytes.Equal(errVal, []byte("false")) && !bytes.Equal(errVal, []byte(`""`))
+}
+
 func (s *sseUsageSampler) Write(chunk []byte) {
-	if s.done || len(chunk) == 0 {
+	if (s.done && s.hasError) || len(chunk) == 0 {
 		return
 	}
-	for len(chunk) > 0 && !s.done {
+	for len(chunk) > 0 && !(s.done && s.hasError) {
 		nl := bytes.IndexByte(chunk, '\n')
 		if nl < 0 {
 			if !s.overflow {
@@ -460,13 +488,18 @@ func (s *sseUsageSampler) Write(chunk []byte) {
 			line = part
 		}
 		if len(line) > 0 {
-			if u, stop := s.parse(line); u.PromptTokens > 0 {
-				s.usage = u
-				if stop {
+			if !s.hasError && isSSEErrorLine(line) {
+				s.hasError = true
+			}
+			if !s.done {
+				if u, stop := s.parse(line); u.PromptTokens > 0 {
+					s.usage = u
+					if stop {
+						s.done = true
+					}
+				} else if stop {
 					s.done = true
 				}
-			} else if stop {
-				s.done = true
 			}
 		}
 		s.resetLineBuf()
@@ -474,13 +507,23 @@ func (s *sseUsageSampler) Write(chunk []byte) {
 }
 
 func (s *sseUsageSampler) Flush() {
-	if s.done || s.overflow || len(s.lineBuf) == 0 {
+	if s.overflow || len(s.lineBuf) == 0 {
 		return
 	}
-	if u, _ := s.parse(s.lineBuf); u.PromptTokens > 0 {
-		s.usage = u
+	if !s.hasError && isSSEErrorLine(s.lineBuf) {
+		s.hasError = true
+	}
+	if !s.done {
+		if u, _ := s.parse(s.lineBuf); u.PromptTokens > 0 {
+			s.usage = u
+		}
 	}
 	s.resetLineBuf()
+}
+
+func (s *sseUsageSampler) HasError() bool {
+	s.Flush()
+	return s.hasError
 }
 
 func (s *sseUsageSampler) Usage() proxyUpstreamUsage {
@@ -582,7 +625,9 @@ func newOpenAIResponsesSSEUsageSampler() *sseUsageSampler {
 func newAnthropicSSEUsageSampler() *sseUsageSampler {
 	return &sseUsageSampler{
 		parse: func(line []byte) (proxyUpstreamUsage, bool) {
-			if !bytes.Contains(line, []byte("message_start")) {
+			if !bytes.Contains(line, []byte("message_start")) &&
+				!bytes.Contains(line, []byte("message_delta")) &&
+				!bytes.Contains(line, []byte("message_stop")) {
 				return proxyUpstreamUsage{}, false
 			}
 			payload := parseSSEDataPayload(line)
@@ -598,14 +643,36 @@ func newAnthropicSSEUsageSampler() *sseUsageSampler {
 						CacheReadInputTokens     int `json:"cache_read_input_tokens"`
 					} `json:"usage"`
 				} `json:"message"`
+				Usage struct {
+					InputTokens              int `json:"input_tokens"`
+					CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+					CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+				} `json:"usage"`
 			}
-			if json.Unmarshal(payload, &evt) == nil && evt.Type == "message_start" {
+			if json.Unmarshal(payload, &evt) != nil {
+				return proxyUpstreamUsage{}, false
+			}
+			switch evt.Type {
+			case "message_stop":
+				return proxyUpstreamUsage{}, true
+			case "message_start":
 				u := evt.Message.Usage
-				return proxyUpstreamUsage{
+				out := proxyUpstreamUsage{
 					PromptTokens:        u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens,
 					CachedTokens:        u.CacheReadInputTokens,
 					CacheCreationTokens: u.CacheCreationInputTokens,
-				}, true
+				}
+				return out, out.PromptTokens > 0
+			case "message_delta":
+				u := evt.Usage
+				out := proxyUpstreamUsage{
+					PromptTokens:        u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens,
+					CachedTokens:        u.CacheReadInputTokens,
+					CacheCreationTokens: u.CacheCreationInputTokens,
+				}
+				if out.PromptTokens > 0 {
+					return out, true
+				}
 			}
 			return proxyUpstreamUsage{}, false
 		},
