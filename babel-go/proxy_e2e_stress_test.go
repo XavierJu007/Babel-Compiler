@@ -1280,3 +1280,878 @@ func TestProxyE2EStressPersistenceCorruptRecoveryConcurrent(t *testing.T) {
 		}
 	})
 }
+
+func makeWave16GitDiffFixture() string {
+	var diff strings.Builder
+	diff.WriteString("diff --git a/auth/middleware.go b/auth/middleware.go\n")
+	diff.WriteString("index 8a31f21..c94e01b 100644\n")
+	diff.WriteString("--- a/auth/middleware.go\n")
+	diff.WriteString("+++ b/auth/middleware.go\n")
+	for h := 0; h < 10; h++ {
+		fmt.Fprintf(&diff, "@@ -%d,11 +%d,12 @@ func rule%d(ctx context.Context) error {\n", 20+h*20, 20+h*20, h)
+		diff.WriteString(" \t// leading unchanged context line 1 with verbose audit commentary\n")
+		diff.WriteString(" \t// leading unchanged context line 2 checking session state\n")
+		diff.WriteString(" \t// leading unchanged context line 3 validating token claims\n")
+		diff.WriteString("-\tif oldCheck() {\n")
+		diff.WriteString("+\tif newCheck() {\n")
+		diff.WriteString(" \t\treturn nil\n")
+		diff.WriteString(" \t}\n")
+		diff.WriteString(" \t// trailing unchanged context line 4 after branch\n")
+		diff.WriteString(" \t// trailing unchanged context line 5 before return\n")
+	}
+	diff.WriteString("diff --git a/new_file.ts b/new_file.ts\n")
+	diff.WriteString("new file mode 100644\n")
+	diff.WriteString("index 0000000..1234abc\n")
+	diff.WriteString("--- /dev/null\n")
+	diff.WriteString("+++ b/new_file.ts\n")
+	diff.WriteString("@@ -0,0 +1,2 @@\n")
+	diff.WriteString("+export const addedFlag = true;\n")
+	diff.WriteString("+export const maxRetries = 3;\n")
+	diff.WriteString("diff --git a/old_name.go b/renamed_name.go\n")
+	diff.WriteString("similarity index 98%\n")
+	diff.WriteString("rename from old_name.go\n")
+	diff.WriteString("rename to renamed_name.go\n")
+	diff.WriteString("diff --git a/logo.png b/logo.png\n")
+	diff.WriteString("index a1b2c3d..e4f5a6b 100644\n")
+	diff.WriteString("Binary files a/logo.png and b/logo.png differ\n")
+	return diff.String()
+}
+
+func makeWave16LsTreeFixture() string {
+	var ls strings.Builder
+	ls.WriteString("$ ls -la build/\ntotal 960\n")
+	ls.WriteString("drwxr-xr-x  12 dev  staff     384 Dec 11 10:15 .\n")
+	ls.WriteString("drwxr-xr-x  20 dev  staff     640 Dec 11 10:15 ..\n")
+	ls.WriteString("lrwxr-xr-x   1 dev  staff      14 Dec 11 10:15 current -> release_v2\n")
+	ls.WriteString("-rw-r--r--   1 dev  staff   12000 Dec 11 10:27 file  with  spaces 00.txt\n")
+	for i := 0; i < 24; i++ {
+		links := 1
+		if i == 2 {
+			links = 3
+		}
+		fmt.Fprintf(&ls, "-rw-r--r--   %d dev  staff   %5d Dec 11 10:15 artifact_%02d.js.map\n", links, 10000+i*128, i)
+	}
+	ls.WriteString("\nsrc/\n├── auth\n│   ├── middleware.ts\n│   └── session.ts\n└── generated\n")
+	for i := 0; i < 14; i++ {
+		prefix := "    ├── "
+		if i == 13 {
+			prefix = "    └── "
+		}
+		fmt.Fprintf(&ls, "%sgen_file_%02d.ts\n", prefix, i)
+	}
+	return ls.String()
+}
+
+func makeWave16ParallelTestsFixture() string {
+	var sb strings.Builder
+	for i := 0; i < 12; i++ {
+		fmt.Fprintf(&sb, "=== RUN   TestParallelCase_%02d\n=== PAUSE TestParallelCase_%02d\n", i, i)
+	}
+	for i := 0; i < 12; i++ {
+		fmt.Fprintf(&sb, "=== CONT  TestParallelCase_%02d\n--- PASS: TestParallelCase_%02d (0.01s)\n", i, i)
+	}
+	sb.WriteString("=== RUN   TestCriticalFailure\n    auth_test.go:88: expected 401, got 500\n--- FAIL: TestCriticalFailure (0.02s)\n")
+	for i := 0; i < 10; i++ {
+		fmt.Fprintf(&sb, "tests/test_auth.py::test_token_case_%02d PASSED                             [ %2d%%]\n", i, (i+1)*8)
+	}
+	sb.WriteString("tests/test_auth.py::test_expired_rejected FAILED                    [ 90%]\n")
+	return sb.String()
+}
+
+func makeWave16LargeMarkdownTableFixture() string {
+	var tbl strings.Builder
+	tbl.WriteString("| Check ID | Module | Status | Latency |\n")
+	tbl.WriteString("|-|:-:|:-|-:|\n")
+	for i := 0; i < 42; i++ {
+		status := "PASS"
+		if i == 15 {
+			status = "ERROR: timeout_exceeded"
+		}
+		fmt.Fprintf(&tbl, "| check_%02d | service_auth_module_component_v%d | %s | %dms |\n", i, i, status, 10+i)
+	}
+	return tbl.String()
+}
+
+// Scenario 5: Real HTTP + SSE end-to-end regression covering Waves 14-16 across
+// all 4 protocols (/v1/messages, /v1/chat/completions, /v1/responses,
+// /v1beta/models/...:generateContent & :streamGenerateContent):
+// - Multi-turn Wave 16 coding-agent tool outputs (git diff preserving headers/@@
+//   across turns, ls -l/tree preserving link count & multi-space filenames,
+//   parallel go test + pytest preserving failures, >2KB Markdown table).
+// - Nested cache_control + prompt_cache_key + cachedContent prefix-preservation
+//   under real HTTP + SSE requests.
+// - Mid-stream SSE error/abort zero-crediting (event: error, response.failed,
+//   data:{"error":...}, and TCP abort) vs clean SSE completion crediting.
+func TestProxyE2EWaves14To16MultiTurnProtocolsAndSSEErrors(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	proxyPolicyMu.Lock()
+	proxySkipCacheControl = true
+	proxyLocalFastPath = true
+	proxyCompressToolResults = true
+	proxyToolResultDistill = "epoch"
+	proxyToolResultKeepRecent = 1
+	proxyMinRunes = 35
+	proxySkipNonProse = true
+	proxyAsyncWarmup = false
+	proxyPolicyMu.Unlock()
+
+	const (
+		nestedPrefix   = "Prefix user instruction preceding nested tool_result cache_control; must remain completely untouched."
+		nestedTrailing = "In order to carefully verify the trailing operational rule, please note that you should always preserve every diagnostic line."
+		nestedShort    = "Verify trailing rule & keep diagnostics."
+	)
+
+	compilerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "bad compiler req", http.StatusBadRequest)
+			return
+		}
+		if len(body.Messages) > 0 && body.Messages[0].Content == verifyGatePrompt {
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+			return
+		}
+		orig := ""
+		if len(body.Messages) > 1 {
+			orig = decodeCompilerInput(t, body.Messages[1].Content).Original
+		}
+		if orig == nestedPrefix {
+			t.Errorf("compiler received cache_control-protected nested prefix: %q", orig)
+		}
+		if orig == nestedTrailing {
+			writeModelContent(w, nestedShort)
+			return
+		}
+		writeModelContent(w, "Preserve diagnostics & verify rules concisely.")
+	}))
+	defer compilerSrv.Close()
+
+	var (
+		capturedMu  sync.Mutex
+		capturedRaw = make(map[string][]byte)
+		sseMode     atomic.Value
+	)
+	sseMode.Store("ok")
+
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "read error", http.StatusBadRequest)
+			return
+		}
+		if capID := r.Header.Get("X-Test-Capture-ID"); capID != "" {
+			capturedMu.Lock()
+			capturedRaw[capID] = raw
+			capturedMu.Unlock()
+		}
+
+		mode, _ := sseMode.Load().(string)
+		switch mode {
+		case "anth_event_error":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_err\",\"usage\":{\"input_tokens\":45}}}\n\n")
+			_, _ = io.WriteString(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n")
+			return
+		case "resp_failed":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_err\"}}\n\n")
+			_, _ = io.WriteString(w, "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"failed\"}}}\n\n")
+			return
+		case "oa_json_error":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
+			_, _ = io.WriteString(w, "data: {\"error\":{\"message\":\"rate limit\",\"type\":\"rate_limit_error\"}}\n\n")
+			return
+		case "gemini_json_error":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"partial\"}]}}]}\n\n")
+			_, _ = io.WriteString(w, "data: {\"error\":{\"code\":503,\"message\":\"upstream overloaded\"}}\n\n")
+			return
+		case "sse_abort":
+			hj := w.(http.Hijacker)
+			conn, rw, hErr := hj.Hijack()
+			if hErr != nil {
+				return
+			}
+			_, _ = rw.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+			chunk := "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
+			_, _ = fmt.Fprintf(rw, "%x\r\n%s\r\n", len(chunk), chunk)
+			_ = rw.Flush()
+			_ = conn.Close()
+			return
+		}
+
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		isStream, _ := doc["stream"].(bool)
+		if isGeminiStreamGeneratePath(r.URL.Path) {
+			isStream = true
+		}
+
+		switch {
+		case r.URL.Path == "/v1/messages":
+			if isStream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ok\",\"usage\":{\"input_tokens\":50}}}\n\n")
+				_, _ = io.WriteString(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"ok\"}}\n\n")
+				_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"msg_ok","type":"message","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":50}}`)
+
+		case r.URL.Path == "/v1/chat/completions":
+			if isStream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"id\":\"chat_ok\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":40}}\n\n")
+				_, _ = io.WriteString(w, "data: [DONE]\n\n")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"chat_ok","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":40}}`)
+
+		case r.URL.Path == "/v1/responses":
+			if isStream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n")
+				_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"usage\":{\"input_tokens\":45}}}\n\n")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"resp_ok","output_text":"ok","usage":{"input_tokens":45}}`)
+
+		case isGeminiGeneratePath(r.URL.Path):
+			if isStream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]}}],\"usageMetadata\":{\"promptTokenCount\":55}}\n\n")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":55}}`)
+
+		default:
+			http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	defer upstreamSrv.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "w18",
+		Profiles: map[string]Profile{
+			"w18": {
+				Name:              "w18",
+				APIKey:            "comp-key",
+				BaseURL:           compilerSrv.URL,
+				Model:             "w18-compiler",
+				TokenEncoding:     "o200k_base",
+				UpstreamOpenAI:    upstreamSrv.URL + "/v1",
+				UpstreamAnthropic: upstreamSrv.URL,
+				UpstreamGemini:    upstreamSrv.URL,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	proxySrv := httptest.NewServer(newServerMux())
+	defer proxySrv.Close()
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	defer client.CloseIdleConnections()
+
+	doProxy := func(captureID, path string, headers map[string]string, payload map[string]any) (*http.Response, []byte) {
+		t.Helper()
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequest(http.MethodPost, proxySrv.URL+path, bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if captureID != "" {
+			req.Header.Set("X-Test-Capture-ID", captureID)
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s request failed: %v", path, err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			t.Fatalf("%s body read failed: %v", path, readErr)
+		}
+		return resp, body
+	}
+
+	gitDiffOut := makeWave16GitDiffFixture()
+	lsTreeOut := makeWave16LsTreeFixture()
+	testRunnerOut := makeWave16ParallelTestsFixture()
+	mdTableOut := makeWave16LargeMarkdownTableFixture()
+	recentOut := "recent build ok: 12 targets up-to-date"
+
+	if len(mdTableOut) <= 2048 {
+		t.Fatalf("expected markdown table fixture >2KB, got %d bytes", len(mdTableOut))
+	}
+
+	assertWave16DistilledContent := func(t *testing.T, label, got string) {
+		t.Helper()
+		for _, mustKeep := range []string{
+			"diff --git a/auth/middleware.go b/auth/middleware.go",
+			"@@ -200,11 +200,12 @@ func rule9(ctx context.Context) error {",
+			"-\tif oldCheck() {",
+			"+\tif newCheck() {",
+			"diff --git a/new_file.ts b/new_file.ts",
+			"new file mode 100644",
+			"rename from old_name.go",
+			"rename to renamed_name.go",
+			"Binary files a/logo.png and b/logo.png differ",
+			"[ls -l common: -rw-r--r-- 1 dev:staff Dec 11 10:15]",
+			"-rw-r--r-- 3 dev staff",
+			"file  with  spaces 00.txt",
+			"current -> release_v2",
+			"├── auth",
+			"TestCriticalFailure",
+			"auth_test.go:88: expected 401, got 500",
+			"--- FAIL: TestCriticalFailure",
+			"tests/test_auth.py::test_expired_rejected FAILED",
+			"| Check ID | Module | Status | Latency |",
+			"|-|:-:|:-|-:|",
+			"ERROR: timeout_exceeded",
+			recentOut,
+		} {
+			if !strings.Contains(got, mustKeep) {
+				t.Fatalf("%s missing required Wave 16 preserved output %q", label, mustKeep)
+			}
+		}
+		for _, dropped := range []string{"index 8a31f21..c94e01b", "--- a/auth/middleware.go", "+++ b/auth/middleware.go"} {
+			if strings.Contains(got, dropped) {
+				t.Fatalf("%s failed to fold redundant diff header %q", label, dropped)
+			}
+		}
+	}
+
+	// --- Subtest 1: Multi-turn Wave 16 coding-agent tool outputs across ALL 4 protocols ---
+	t.Run("MultiTurnWave16AcrossAll4Protocols", func(t *testing.T) {
+		// 1a) OpenAI Chat (/v1/chat/completions): multi-turn evolution from Turn 2 (before epoch=4)
+		// through Turn 5 (epoch=4 reached, SSE stream=true), verifying git diff preserves headers/@@ across turns.
+		oaMsgs := []any{
+			map[string]any{"role": "system", "content": "Analyze tool outputs accurately."},
+			map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c1", "type": "function"}}},
+			map[string]any{"role": "tool", "tool_call_id": "c1", "content": gitDiffOut},
+		}
+		respT1, _ := doProxy("oa_t1", "/v1/chat/completions", map[string]string{"Authorization": "Bearer oa-k"}, map[string]any{
+			"model": "gpt-4o", "messages": append(append([]any{}, oaMsgs...), map[string]any{"role": "user", "content": "Check diff"}),
+		})
+		if respT1.StatusCode != http.StatusOK {
+			t.Fatalf("oa turn 1 status=%d", respT1.StatusCode)
+		}
+
+		oaMsgs = append(oaMsgs,
+			map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c2", "type": "function"}}},
+			map[string]any{"role": "tool", "tool_call_id": "c2", "content": lsTreeOut},
+			map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c3", "type": "function"}}},
+			map[string]any{"role": "tool", "tool_call_id": "c3", "content": testRunnerOut},
+			map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c4", "type": "function"}}},
+			map[string]any{"role": "tool", "tool_call_id": "c4", "content": mdTableOut},
+			map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c5", "type": "function"}}},
+			map[string]any{"role": "tool", "tool_call_id": "c5", "content": recentOut},
+			map[string]any{"role": "user", "content": "Summarize all checks"},
+		)
+		respT5, bodyT5 := doProxy("oa_t5", "/v1/chat/completions", map[string]string{"Authorization": "Bearer oa-k"}, map[string]any{
+			"model": "gpt-4o", "stream": true, "messages": oaMsgs,
+		})
+		if respT5.StatusCode != http.StatusOK || respT5.Header.Get("X-Babel-Status") != "adopted" || !strings.Contains(string(bodyT5), "data: [DONE]") {
+			t.Fatalf("oa turn 5 SSE failed: code=%d status=%q body=%q", respT5.StatusCode, respT5.Header.Get("X-Babel-Status"), string(bodyT5))
+		}
+
+		// 1b) Anthropic Messages (/v1/messages, SSE stream=true) with system[0] cache_control
+		anthSys := "Stable Anthropic coding policy."
+		respAnth, bodyAnth := doProxy("anth_t5", "/v1/messages", map[string]string{"x-api-key": "anth-k"}, map[string]any{
+			"model":      "claude-sonnet-4",
+			"max_tokens": 128,
+			"stream":     true,
+			"system":     []any{map[string]any{"type": "text", "text": anthSys, "cache_control": map[string]any{"type": "ephemeral"}}},
+			"messages": []any{
+				map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "a1", "name": "bash", "input": map[string]any{}}}},
+				map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "a1", "content": gitDiffOut}}},
+				map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "a2", "name": "bash", "input": map[string]any{}}}},
+				map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "a2", "content": lsTreeOut}}},
+				map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "a3", "name": "bash", "input": map[string]any{}}}},
+				map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "a3", "content": testRunnerOut}}},
+				map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "a4", "name": "bash", "input": map[string]any{}}}},
+				map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "a4", "content": mdTableOut}}},
+				map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "a5", "name": "bash", "input": map[string]any{}}}},
+				map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "a5", "content": recentOut}}},
+				map[string]any{"role": "user", "content": "Report status"},
+			},
+		})
+		if respAnth.StatusCode != http.StatusOK || respAnth.Header.Get("X-Babel-Status") != "adopted" || !strings.Contains(string(bodyAnth), "message_stop") {
+			t.Fatalf("anthropic turn 5 SSE failed: code=%d status=%q", respAnth.StatusCode, respAnth.Header.Get("X-Babel-Status"))
+		}
+
+		// 1c) OpenAI Responses (/v1/responses, SSE stream=true)
+		respResp, bodyResp := doProxy("resp_t5", "/v1/responses", map[string]string{"Authorization": "Bearer oa-k"}, map[string]any{
+			"model":        "gpt-5",
+			"stream":       true,
+			"instructions": "Review repo tool outputs.",
+			"input": []any{
+				map[string]any{"type": "function_call", "call_id": "r1", "name": "bash"},
+				map[string]any{"type": "function_call_output", "call_id": "r1", "output": gitDiffOut},
+				map[string]any{"type": "function_call", "call_id": "r2", "name": "bash"},
+				map[string]any{"type": "function_call_output", "call_id": "r2", "output": lsTreeOut},
+				map[string]any{"type": "function_call", "call_id": "r3", "name": "bash"},
+				map[string]any{"type": "function_call_output", "call_id": "r3", "output": testRunnerOut},
+				map[string]any{"type": "function_call", "call_id": "r4", "name": "bash"},
+				map[string]any{"type": "function_call_output", "call_id": "r4", "output": mdTableOut},
+				map[string]any{"type": "function_call", "call_id": "r5", "name": "bash"},
+				map[string]any{"type": "function_call_output", "call_id": "r5", "output": recentOut},
+				map[string]any{"role": "user", "content": "Summarize"},
+			},
+		})
+		if respResp.StatusCode != http.StatusOK || respResp.Header.Get("X-Babel-Status") != "adopted" || !strings.Contains(string(bodyResp), "response.completed") {
+			t.Fatalf("responses turn 5 SSE failed: code=%d status=%q", respResp.StatusCode, respResp.Header.Get("X-Babel-Status"))
+		}
+
+		// 1d) Gemini (/v1beta/models/gemini-2.5-flash:streamGenerateContent)
+		respGem, bodyGem := doProxy("gem_t5", "/v1beta/models/gemini-2.5-flash:streamGenerateContent", map[string]string{"x-goog-api-key": "gem-k"}, map[string]any{
+			"systemInstruction": map[string]any{"parts": []any{map[string]any{"text": "Audit repository."}}},
+			"contents": []any{
+				map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "bash", "args": map[string]any{}}}}},
+				map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "bash", "response": map[string]any{"output": gitDiffOut}}}}},
+				map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "bash", "args": map[string]any{}}}}},
+				map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "bash", "response": map[string]any{"output": lsTreeOut}}}}},
+				map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "bash", "args": map[string]any{}}}}},
+				map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "bash", "response": map[string]any{"output": testRunnerOut}}}}},
+				map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "bash", "args": map[string]any{}}}}},
+				map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "bash", "response": map[string]any{"output": mdTableOut}}}}},
+				map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "bash", "args": map[string]any{}}}}},
+				map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "bash", "response": map[string]any{"output": recentOut}}}}},
+				map[string]any{"role": "user", "parts": []any{map[string]any{"text": "Summarize"}}},
+			},
+		})
+		if respGem.StatusCode != http.StatusOK || respGem.Header.Get("X-Babel-Status") != "adopted" || !strings.Contains(string(bodyGem), "usageMetadata") {
+			t.Fatalf("gemini turn 5 SSE failed: code=%d status=%q", respGem.StatusCode, respGem.Header.Get("X-Babel-Status"))
+		}
+
+		capturedMu.Lock()
+		defer capturedMu.Unlock()
+		// Verify exact unescaped contents for each protocol's captured payload.
+		var oaT1Doc, oaDoc, anthDoc, respDoc, gemDoc map[string]any
+		for _, pair := range []struct {
+			id  string
+			dst *map[string]any
+		}{
+			{"oa_t1", &oaT1Doc},
+			{"oa_t5", &oaDoc},
+			{"anth_t5", &anthDoc},
+			{"resp_t5", &respDoc},
+			{"gem_t5", &gemDoc},
+		} {
+			if err := json.Unmarshal(capturedRaw[pair.id], pair.dst); err != nil {
+				t.Fatalf("%s invalid upstream JSON: %v", pair.id, err)
+			}
+		}
+
+		// Across turns: Turn 1 (before epoch=4) preserved full git diff headers/@@,
+		// and Turn 5 (after epoch=4) distilled git diff while still preserving every file/@@ header.
+		oaT1Diff, _ := oaT1Doc["messages"].([]any)[2].(map[string]any)["content"].(string)
+		if !strings.Contains(oaT1Diff, "diff --git a/auth/middleware.go b/auth/middleware.go") ||
+			!strings.Contains(oaT1Diff, "@@ -200,11 +200,12 @@ func rule9(ctx context.Context) error {") {
+			t.Fatalf("oa turn 1 git diff unexpectedly altered: %q", oaT1Diff)
+		}
+
+		oaMsgsOut := oaDoc["messages"].([]any)
+		oaJoined := fmt.Sprintf("%s\n%s\n%s\n%s\n%s",
+			oaMsgsOut[2].(map[string]any)["content"],
+			oaMsgsOut[4].(map[string]any)["content"],
+			oaMsgsOut[6].(map[string]any)["content"],
+			oaMsgsOut[8].(map[string]any)["content"],
+			oaMsgsOut[10].(map[string]any)["content"],
+		)
+		assertWave16DistilledContent(t, "openai_chat", oaJoined)
+
+		anthMsgsOut := anthDoc["messages"].([]any)
+		if anthDoc["system"].([]any)[0].(map[string]any)["text"] != anthSys {
+			t.Fatalf("anthropic system[0] cache_control prefix mutated")
+		}
+		anthJoined := fmt.Sprintf("%s\n%s\n%s\n%s\n%s",
+			anthMsgsOut[1].(map[string]any)["content"].([]any)[0].(map[string]any)["content"],
+			anthMsgsOut[3].(map[string]any)["content"].([]any)[0].(map[string]any)["content"],
+			anthMsgsOut[5].(map[string]any)["content"].([]any)[0].(map[string]any)["content"],
+			anthMsgsOut[7].(map[string]any)["content"].([]any)[0].(map[string]any)["content"],
+			anthMsgsOut[9].(map[string]any)["content"].([]any)[0].(map[string]any)["content"],
+		)
+		assertWave16DistilledContent(t, "anthropic_messages", anthJoined)
+
+		respInputOut := respDoc["input"].([]any)
+		respJoined := fmt.Sprintf("%s\n%s\n%s\n%s\n%s",
+			respInputOut[1].(map[string]any)["output"],
+			respInputOut[3].(map[string]any)["output"],
+			respInputOut[5].(map[string]any)["output"],
+			respInputOut[7].(map[string]any)["output"],
+			respInputOut[9].(map[string]any)["output"],
+		)
+		assertWave16DistilledContent(t, "openai_responses", respJoined)
+
+		gemContentsOut := gemDoc["contents"].([]any)
+		gemJoined := fmt.Sprintf("%s\n%s\n%s\n%s\n%s",
+			gemContentsOut[1].(map[string]any)["parts"].([]any)[0].(map[string]any)["functionResponse"].(map[string]any)["response"].(map[string]any)["output"],
+			gemContentsOut[3].(map[string]any)["parts"].([]any)[0].(map[string]any)["functionResponse"].(map[string]any)["response"].(map[string]any)["output"],
+			gemContentsOut[5].(map[string]any)["parts"].([]any)[0].(map[string]any)["functionResponse"].(map[string]any)["response"].(map[string]any)["output"],
+			gemContentsOut[7].(map[string]any)["parts"].([]any)[0].(map[string]any)["functionResponse"].(map[string]any)["response"].(map[string]any)["output"],
+			gemContentsOut[9].(map[string]any)["parts"].([]any)[0].(map[string]any)["functionResponse"].(map[string]any)["response"].(map[string]any)["output"],
+		)
+		assertWave16DistilledContent(t, "gemini", gemJoined)
+	})
+
+	// --- Subtest 2: Nested cache_control + prompt_cache_key + cachedContent under HTTP+SSE ---
+	t.Run("NestedCacheControlAndPromptCacheKeyPrefixPreservationSSE", func(t *testing.T) {
+		rawToolOut := "\u001b[32mExit code: 0\u001b[0m\n{\n  \"status\": \"ok\",\n  \"items\": [\n    {\"id\": \"x-1\", \"note\": \"historical output\"}\n  ]\n}\n"
+
+		// 2a) Anthropic nested tool_result cache_control + SSE
+		respA, _ := doProxy("nested_anth", "/v1/messages", map[string]string{"x-api-key": "anth-k"}, map[string]any{
+			"model":      "claude-sonnet-4",
+			"max_tokens": 64,
+			"stream":     true,
+			"messages": []any{
+				map[string]any{
+					"role": "user",
+					"content": []any{
+						map[string]any{"type": "text", "text": nestedPrefix},
+						map[string]any{
+							"type":        "tool_result",
+							"tool_use_id": "tu_nested",
+							"content": []any{
+								map[string]any{"type": "text", "text": rawToolOut, "cache_control": map[string]any{"type": "ephemeral"}},
+							},
+						},
+						map[string]any{"type": "text", "text": nestedTrailing},
+					},
+				},
+			},
+		})
+		if respA.StatusCode != http.StatusOK || respA.Header.Get("X-Babel-Status") != "adopted" {
+			t.Fatalf("nested anthropic SSE status=%d babel=%q", respA.StatusCode, respA.Header.Get("X-Babel-Status"))
+		}
+
+		// 2b) OpenAI Chat prompt_cache_key protects tool schema + historical tool output + nested cache_control
+		respOAKey, _ := doProxy("oa_key", "/v1/chat/completions", map[string]string{"Authorization": "Bearer oa-k"}, map[string]any{
+			"model":            "gpt-4o",
+			"stream":           true,
+			"prompt_cache_key": "sess-w18-oa",
+			"tools": []any{
+				map[string]any{
+					"type": "function",
+					"function": map[string]any{
+						"name":       "inspect",
+						"parameters": map[string]any{"type": "object", "required": []any{}, "properties": map[string]any{}},
+					},
+				},
+			},
+			"messages": []any{
+				map[string]any{"role": "system", "content": nestedTrailing},
+				map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "k1", "type": "function"}}},
+				map[string]any{"role": "tool", "tool_call_id": "k1", "content": rawToolOut},
+				map[string]any{"role": "user", "content": nestedTrailing},
+			},
+		})
+		if respOAKey.StatusCode != http.StatusOK {
+			t.Fatalf("openai prompt_cache_key SSE status=%d", respOAKey.StatusCode)
+		}
+
+		// 2c) OpenAI Chat nested cache_control inside content parts
+		respOANested, _ := doProxy("nested_oa", "/v1/chat/completions", map[string]string{"Authorization": "Bearer oa-k"}, map[string]any{
+			"model":  "gpt-4o",
+			"stream": true,
+			"messages": []any{
+				map[string]any{
+					"role": "user",
+					"content": []any{
+						map[string]any{"type": "text", "text": nestedPrefix},
+						map[string]any{
+							"type": "tool_result",
+							"content": []any{
+								map[string]any{"type": "text", "text": "cached nested", "cache_control": map[string]any{"type": "ephemeral"}},
+							},
+						},
+						map[string]any{"type": "text", "text": nestedTrailing},
+					},
+				},
+			},
+		})
+		if respOANested.StatusCode != http.StatusOK || respOANested.Header.Get("X-Babel-Status") != "adopted" {
+			t.Fatalf("nested openai SSE status=%d babel=%q", respOANested.StatusCode, respOANested.Header.Get("X-Babel-Status"))
+		}
+
+		// 2d) OpenAI Responses prompt_cache_key + nested cache_control
+		respRKey, _ := doProxy("resp_key", "/v1/responses", map[string]string{"Authorization": "Bearer oa-k"}, map[string]any{
+			"model":            "gpt-5",
+			"stream":           true,
+			"prompt_cache_key": "sess-w18-resp",
+			"instructions":     nestedTrailing,
+			"input": []any{
+				map[string]any{"type": "function_call", "call_id": "rk1", "name": "inspect"},
+				map[string]any{"type": "function_call_output", "call_id": "rk1", "output": rawToolOut},
+				map[string]any{
+					"type": "message",
+					"role": "user",
+					"content": []any{
+						map[string]any{"type": "input_text", "text": nestedPrefix},
+						map[string]any{
+							"type": "tool_result",
+							"content": []any{
+								map[string]any{"type": "input_text", "text": "cached nested", "cache_control": map[string]any{"type": "ephemeral"}},
+							},
+						},
+						map[string]any{"type": "input_text", "text": nestedTrailing},
+					},
+				},
+			},
+		})
+		if respRKey.StatusCode != http.StatusOK {
+			t.Fatalf("responses prompt_cache_key SSE status=%d", respRKey.StatusCode)
+		}
+
+		// 2e) Gemini cachedContent protects systemInstruction + tools + historical functionResponse
+		respGemCache, _ := doProxy("gem_cache", "/v1beta/models/gemini-2.5-flash:streamGenerateContent", map[string]string{"x-goog-api-key": "gem-k"}, map[string]any{
+			"cachedContent":     "cachedContents/w18-gem",
+			"systemInstruction": map[string]any{"parts": []any{map[string]any{"text": nestedTrailing}}},
+			"contents": []any{
+				map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "inspect", "args": map[string]any{}}}}},
+				map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "inspect", "response": map[string]any{"output": rawToolOut}}}}},
+				map[string]any{"role": "user", "parts": []any{map[string]any{"text": nestedTrailing}}},
+			},
+		})
+		if respGemCache.StatusCode != http.StatusOK {
+			t.Fatalf("gemini cachedContent SSE status=%d", respGemCache.StatusCode)
+		}
+
+		// 2f) Anthropic top-level cache_control (automatic caching with ttl) protects everything wholesale under SSE
+		respAnthTop, _ := doProxy("anth_top_cc", "/v1/messages", map[string]string{"x-api-key": "anth-k"}, map[string]any{
+			"model":         "claude-sonnet-4",
+			"max_tokens":    64,
+			"stream":        true,
+			"cache_control": map[string]any{"type": "ephemeral", "ttl": "1h"},
+			"system":        nestedTrailing,
+			"messages":      []any{map[string]any{"role": "user", "content": nestedTrailing}},
+		})
+		if respAnthTop.StatusCode != http.StatusOK {
+			t.Fatalf("anthropic top-level cache_control SSE status=%d", respAnthTop.StatusCode)
+		}
+
+		capturedMu.Lock()
+		defer capturedMu.Unlock()
+
+		var anthDoc, oaKeyDoc, oaNestedDoc, respKeyDoc, gemCacheDoc, anthTopDoc map[string]any
+		_ = json.Unmarshal(capturedRaw["nested_anth"], &anthDoc)
+		_ = json.Unmarshal(capturedRaw["oa_key"], &oaKeyDoc)
+		_ = json.Unmarshal(capturedRaw["nested_oa"], &oaNestedDoc)
+		_ = json.Unmarshal(capturedRaw["resp_key"], &respKeyDoc)
+		_ = json.Unmarshal(capturedRaw["gem_cache"], &gemCacheDoc)
+		_ = json.Unmarshal(capturedRaw["anth_top_cc"], &anthTopDoc)
+
+		anthParts := anthDoc["messages"].([]any)[0].(map[string]any)["content"].([]any)
+		if anthParts[0].(map[string]any)["text"] != nestedPrefix || anthParts[2].(map[string]any)["text"] != nestedShort {
+			t.Fatalf("anthropic nested cache_control failed: %+v", anthParts)
+		}
+		if oaKeyDoc["messages"].([]any)[0].(map[string]any)["content"] != nestedTrailing ||
+			oaKeyDoc["messages"].([]any)[2].(map[string]any)["content"] != rawToolOut ||
+			!strings.Contains(string(capturedRaw["oa_key"]), `"required":[]`) {
+			t.Fatalf("openai prompt_cache_key mutated protected prefix/tool: %s", string(capturedRaw["oa_key"]))
+		}
+		oaNestedParts := oaNestedDoc["messages"].([]any)[0].(map[string]any)["content"].([]any)
+		if oaNestedParts[0].(map[string]any)["text"] != nestedPrefix || oaNestedParts[2].(map[string]any)["text"] != nestedShort {
+			t.Fatalf("openai nested cache_control failed: %+v", oaNestedParts)
+		}
+		if respKeyDoc["instructions"] != nestedTrailing ||
+			respKeyDoc["input"].([]any)[1].(map[string]any)["output"] != rawToolOut {
+			t.Fatalf("responses prompt_cache_key mutated protected prefix/tool")
+		}
+		respParts := respKeyDoc["input"].([]any)[2].(map[string]any)["content"].([]any)
+		if respParts[0].(map[string]any)["text"] != nestedPrefix || respParts[2].(map[string]any)["text"] != nestedShort {
+			t.Fatalf("responses nested cache_control failed: %+v", respParts)
+		}
+		if gemCacheDoc["systemInstruction"].(map[string]any)["parts"].([]any)[0].(map[string]any)["text"] != nestedTrailing ||
+			gemCacheDoc["contents"].([]any)[1].(map[string]any)["parts"].([]any)[0].(map[string]any)["functionResponse"].(map[string]any)["response"].(map[string]any)["output"] != rawToolOut {
+			t.Fatalf("gemini cachedContent mutated protected prefix/tool")
+		}
+		if anthTopDoc["system"] != nestedTrailing || anthTopDoc["messages"].([]any)[0].(map[string]any)["content"] != nestedTrailing {
+			t.Fatalf("anthropic top-level cache_control mutated protected payload: %+v", anthTopDoc)
+		}
+	})
+
+	// --- Subtest 3: Mid-stream SSE errors/aborts yield zero savings crediting across ALL 4 protocols ---
+	t.Run("MidStreamSSEErrorsAndAbortsZeroCreditingAll4Protocols", func(t *testing.T) {
+		prettyJSON := "{\n  \"service\": \"w18-worker\",\n  \"timeout_ms\": 1500,\n  \"retries\": 3,\n  \"strict\": true,\n  \"rules\": [\n    \"never_credit_failed_sse\"\n  ]\n}"
+
+		type sseErrCase struct {
+			name          string
+			mode          string
+			path          string
+			authHdr       string
+			authVal       string
+			payload       map[string]any
+			expectReadErr bool
+		}
+		cases := []sseErrCase{
+			{
+				name:    "anthropic_event_error",
+				mode:    "anth_event_error",
+				path:    "/v1/messages",
+				authHdr: "x-api-key",
+				authVal: "anth-k",
+				payload: map[string]any{
+					"model": "claude-sonnet-4", "max_tokens": 64, "stream": true,
+					"messages": []any{map[string]any{"role": "user", "content": prettyJSON}},
+				},
+			},
+			{
+				name:    "responses_response_failed",
+				mode:    "resp_failed",
+				path:    "/v1/responses",
+				authHdr: "Authorization",
+				authVal: "Bearer oa-k",
+				payload: map[string]any{
+					"model": "gpt-5", "stream": true, "input": prettyJSON,
+				},
+			},
+			{
+				name:    "openai_sse_json_error",
+				mode:    "oa_json_error",
+				path:    "/v1/chat/completions",
+				authHdr: "Authorization",
+				authVal: "Bearer oa-k",
+				payload: map[string]any{
+					"model": "gpt-4o", "stream": true,
+					"messages": []any{map[string]any{"role": "user", "content": prettyJSON}},
+				},
+			},
+			{
+				name:    "gemini_sse_json_error",
+				mode:    "gemini_json_error",
+				path:    "/v1beta/models/gemini-2.5-flash:streamGenerateContent",
+				authHdr: "x-goog-api-key",
+				authVal: "gem-k",
+				payload: map[string]any{
+					"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": prettyJSON}}}},
+				},
+			},
+			{
+				name:    "openai_mid_stream_tcp_abort",
+				mode:    "sse_abort",
+				path:    "/v1/chat/completions",
+				authHdr: "Authorization",
+				authVal: "Bearer oa-k",
+				payload: map[string]any{
+					"model": "gpt-4o", "stream": true,
+					"messages": []any{map[string]any{"role": "user", "content": prettyJSON}},
+				},
+				expectReadErr: true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sseMode.Store(tc.mode)
+				defer sseMode.Store("ok")
+
+				beforeMetrics := proxyMetricsSnapshot()
+				beforeBreakdown := proxyBreakdownSnapshot()
+				beforeSeries, _ := savingsHistory.query("1h", time.Now())
+
+				raw, _ := json.Marshal(tc.payload)
+				req, err := http.NewRequest(http.MethodPost, proxySrv.URL+tc.path, bytes.NewReader(raw))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set(tc.authHdr, tc.authVal)
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatalf("do request: %v", err)
+				}
+				_, readErr := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if tc.expectReadErr && readErr == nil {
+					t.Fatalf("expected mid-stream read error, got nil")
+				}
+				if !tc.expectReadErr && readErr != nil {
+					t.Fatalf("unexpected read error: %v", readErr)
+				}
+
+				drainAsyncLogRedaction(time.Second)
+				afterMetrics := proxyMetricsSnapshot()
+				if afterMetrics["adopted_total"] != beforeMetrics["adopted_total"] ||
+					afterMetrics["adopted_saved_tokens_total"] != beforeMetrics["adopted_saved_tokens_total"] ||
+					afterMetrics["adopted_orig_tokens_total"] != beforeMetrics["adopted_orig_tokens_total"] {
+					t.Fatalf("credited adopted savings on failed SSE (%s): before=%v after=%v", tc.name, beforeMetrics, afterMetrics)
+				}
+				if afterMetrics["upstream_error_total"]-beforeMetrics["upstream_error_total"] != 1 {
+					t.Fatalf("expected upstream_error_total +1, got %d", afterMetrics["upstream_error_total"]-beforeMetrics["upstream_error_total"])
+				}
+				afterBreakdown := proxyBreakdownSnapshot()
+				beforeRoles := beforeBreakdown["by_role"].(map[string]map[string]uint64)
+				afterRoles := afterBreakdown["by_role"].(map[string]map[string]uint64)
+				for role, vals := range afterRoles {
+					if vals["saved_tokens"] != beforeRoles[role]["saved_tokens"] {
+						t.Fatalf("credited role %s saved_tokens on failed SSE: %d -> %d", role, beforeRoles[role]["saved_tokens"], vals["saved_tokens"])
+					}
+				}
+				beforeProto := beforeBreakdown["by_protocol"].(map[string]map[string]uint64)
+				afterProto := afterBreakdown["by_protocol"].(map[string]map[string]uint64)
+				for proto, vals := range afterProto {
+					if vals["saved_tokens"] != beforeProto[proto]["saved_tokens"] {
+						t.Fatalf("credited protocol %s saved_tokens on failed SSE: %d -> %d", proto, beforeProto[proto]["saved_tokens"], vals["saved_tokens"])
+					}
+				}
+				afterSeries, _ := savingsHistory.query("1h", time.Now())
+				if afterSeries.Totals.ProxySaved != beforeSeries.Totals.ProxySaved {
+					t.Fatalf("recorded savingsHistory on failed SSE: %d -> %d", beforeSeries.Totals.ProxySaved, afterSeries.Totals.ProxySaved)
+				}
+				logsMutex.RLock()
+				latest := proxyLogs[0]
+				logsMutex.RUnlock()
+				if latest.Decision != "upstream_error" {
+					t.Fatalf("expected latest log Decision=upstream_error, got %q", latest.Decision)
+				}
+			})
+		}
+
+		// Negative control: clean Responses SSE DOES credit adopted_total +1 and saved_tokens > 0.
+		sseMode.Store("ok")
+		before := proxyMetricsSnapshot()
+		rawOK, _ := json.Marshal(map[string]any{"model": "gpt-5", "stream": true, "input": prettyJSON})
+		reqOK, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/v1/responses", bytes.NewReader(rawOK))
+		reqOK.Header.Set("Content-Type", "application/json")
+		reqOK.Header.Set("Authorization", "Bearer oa-k")
+		respOK, err := client.Do(reqOK)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(respOK.Body)
+		_ = respOK.Body.Close()
+		drainAsyncLogRedaction(time.Second)
+		after := proxyMetricsSnapshot()
+		if after["adopted_total"]-before["adopted_total"] != 1 || after["adopted_saved_tokens_total"] <= before["adopted_saved_tokens_total"] {
+			t.Fatalf("expected clean Responses SSE to credit adopted_total +1 and saved tokens: before=%v after=%v", before, after)
+		}
+	})
+
+	drainAsyncLogRedaction(2 * time.Second)
+	sharedProxyOutboundTransport.CloseIdleConnections()
+}

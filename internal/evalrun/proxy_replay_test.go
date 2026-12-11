@@ -654,3 +654,504 @@ func TestProxyReplayOutputCleanupAndRetry(t *testing.T) {
 		t.Fatalf("expected retried output file to exist: %v", statErr)
 	}
 }
+
+func wave16ReplayGitDiffFixture() string {
+	var diff strings.Builder
+	diff.WriteString("diff --git a/auth/middleware.go b/auth/middleware.go\n")
+	diff.WriteString("index 8a31f21..c94e01b 100644\n")
+	diff.WriteString("--- a/auth/middleware.go\n")
+	diff.WriteString("+++ b/auth/middleware.go\n")
+	for h := 0; h < 10; h++ {
+		fmt.Fprintf(&diff, "@@ -%d,11 +%d,12 @@ func rule%d(ctx context.Context) error {\n", 20+h*20, 20+h*20, h)
+		diff.WriteString(" \t// leading unchanged context line 1 with verbose audit commentary\n")
+		diff.WriteString(" \t// leading unchanged context line 2 checking session state\n")
+		diff.WriteString(" \t// leading unchanged context line 3 validating token claims\n")
+		diff.WriteString("-\tif oldCheck() {\n")
+		diff.WriteString("+\tif newCheck() {\n")
+		diff.WriteString(" \t\treturn nil\n")
+		diff.WriteString(" \t}\n")
+		diff.WriteString(" \t// trailing unchanged context line 4 after branch\n")
+		diff.WriteString(" \t// trailing unchanged context line 5 before return\n")
+	}
+	diff.WriteString("diff --git a/new_file.ts b/new_file.ts\n")
+	diff.WriteString("new file mode 100644\n")
+	diff.WriteString("index 0000000..1234abc\n")
+	diff.WriteString("--- /dev/null\n")
+	diff.WriteString("+++ b/new_file.ts\n")
+	diff.WriteString("@@ -0,0 +1,2 @@\n")
+	diff.WriteString("+export const addedFlag = true;\n")
+	diff.WriteString("+export const maxRetries = 3;\n")
+	diff.WriteString("diff --git a/old_name.go b/renamed_name.go\n")
+	diff.WriteString("similarity index 98%\n")
+	diff.WriteString("rename from old_name.go\n")
+	diff.WriteString("rename to renamed_name.go\n")
+	diff.WriteString("diff --git a/logo.png b/logo.png\n")
+	diff.WriteString("index a1b2c3d..e4f5a6b 100644\n")
+	diff.WriteString("Binary files a/logo.png and b/logo.png differ\n")
+	return diff.String()
+}
+
+func wave16ReplayLsTreeFixture() string {
+	var ls strings.Builder
+	ls.WriteString("$ ls -la build/\ntotal 960\n")
+	ls.WriteString("drwxr-xr-x  12 dev  staff     384 Dec 11 10:15 .\n")
+	ls.WriteString("drwxr-xr-x  20 dev  staff     640 Dec 11 10:15 ..\n")
+	ls.WriteString("lrwxr-xr-x   1 dev  staff      14 Dec 11 10:15 current -> release_v2\n")
+	ls.WriteString("-rw-r--r--   1 dev  staff   12000 Dec 11 10:27 file  with  spaces 00.txt\n")
+	for i := 0; i < 24; i++ {
+		links := 1
+		if i == 2 {
+			links = 3
+		}
+		fmt.Fprintf(&ls, "-rw-r--r--   %d dev  staff   %5d Dec 11 10:15 artifact_%02d.js.map\n", links, 10000+i*128, i)
+	}
+	ls.WriteString("\nsrc/\n├── auth\n│   ├── middleware.ts\n│   └── session.ts\n└── generated\n")
+	for i := 0; i < 14; i++ {
+		prefix := "    ├── "
+		if i == 13 {
+			prefix = "    └── "
+		}
+		fmt.Fprintf(&ls, "%sgen_file_%02d.ts\n", prefix, i)
+	}
+	return ls.String()
+}
+
+func wave16ReplayTestRunnerFixture() string {
+	var sb strings.Builder
+	for i := 0; i < 12; i++ {
+		fmt.Fprintf(&sb, "=== RUN   TestParallelCase_%02d\n=== PAUSE TestParallelCase_%02d\n", i, i)
+	}
+	for i := 0; i < 12; i++ {
+		fmt.Fprintf(&sb, "=== CONT  TestParallelCase_%02d\n--- PASS: TestParallelCase_%02d (0.01s)\n", i, i)
+	}
+	sb.WriteString("=== RUN   TestCriticalFailure\n    auth_test.go:88: expected 401, got 500\n--- FAIL: TestCriticalFailure (0.02s)\n")
+	for i := 0; i < 10; i++ {
+		fmt.Fprintf(&sb, "tests/test_auth.py::test_token_case_%02d PASSED                             [ %2d%%]\n", i, (i+1)*8)
+	}
+	sb.WriteString("tests/test_auth.py::test_expired_rejected FAILED                    [ 90%]\n")
+	return sb.String()
+}
+
+func wave16ReplayMarkdownTableFixture() string {
+	var tbl strings.Builder
+	tbl.WriteString("| Check ID | Module | Status | Latency |\n")
+	tbl.WriteString("|-|:-:|:-|-:|\n")
+	for i := 0; i < 42; i++ {
+		status := "PASS"
+		if i == 15 {
+			status = "ERROR: timeout_exceeded"
+		}
+		fmt.Fprintf(&tbl, "| check_%02d | service_auth_module_component_v%d | %s | %dms |\n", i, i, status, 10+i)
+	}
+	return tbl.String()
+}
+
+func TestRealBinaryWave16CodingAgentReplay(t *testing.T) {
+	root := t.TempDir()
+	compilerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, maxResponseBytes))
+		body, _ := DecodeRecord(raw)
+		msgs := array(body["messages"])
+		answer := "ok"
+		if len(msgs) >= 2 {
+			sysMsg := textValue(object(msgs[0])["content"])
+			if strings.Contains(sysMsg, "语义对照审阅器") {
+				answer = `{"pass":true,"missing":[]}`
+			} else {
+				inRec, err := DecodeRecord([]byte(textValue(object(msgs[1])["content"])))
+				if err == nil {
+					answer = compactMockCompilerText(textValue(inRec["original"]))
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(Record{
+			"choices": []Record{{"finish_reason": "stop", "message": Record{"content": answer}}},
+			"usage":   Record{"prompt_tokens": 90, "completion_tokens": 30},
+		})
+	}))
+	defer compilerSrv.Close()
+
+	profiles := Record{
+		"replay": Record{
+			"base_url":                   compilerSrv.URL,
+			"api_key":                    "sk-replay-mock-compiler",
+			"model":                      "mock-flash",
+			"token_encoding":             "o200k_base",
+			"compiler_input_usd_per_1m":  0.25,
+			"compiler_output_usd_per_1m": 1.0,
+			"consumer_input_usd_per_1m":  3.0,
+			"cache_read_discount":        0.9,
+		},
+	}
+	endpoint := startBabelServerProcess(t, root, profiles, "replay")
+
+	gitDiffOut := wave16ReplayGitDiffFixture()
+	lsTreeOut := wave16ReplayLsTreeFixture()
+	testRunnerOut := wave16ReplayTestRunnerFixture()
+	mdTableOut := wave16ReplayMarkdownTableFixture()
+	recentOut := "recent build ok: 12 targets up-to-date"
+
+	const (
+		anthCachedSys = "Before editing any public function signature, interface, or configuration file, you must carefully inspect all existing callers, related unit tests, and downstream caller contracts across every package."
+		nestedPrefix  = "Prefix user instruction preceding nested tool_result cache_control; must remain completely untouched."
+		trailingText  = "Before editing any public function signature, interface, or configuration file, you must carefully inspect all existing callers, related unit tests, and downstream caller contracts across every package."
+		rawToolOut    = "\u001b[32mExit code: 0\u001b[0m\n{\n  \"status\": \"ok\",\n  \"items\": [\n    {\"id\": \"w18-1\", \"note\": \"historical output\"}\n  ]\n}\n"
+	)
+
+	makeAnthTurn := func(turn int, outputs []string) Record {
+		msgs := make([]any, 0, len(outputs)*2+1)
+		for i, out := range outputs {
+			callID := fmt.Sprintf("tu_%d", i+1)
+			msgs = append(msgs,
+				Record{"role": "assistant", "content": []any{Record{"type": "tool_use", "id": callID, "name": "bash", "input": Record{}}}},
+				Record{"role": "user", "content": []any{Record{"type": "tool_result", "tool_use_id": callID, "content": out}}},
+			)
+		}
+		msgs = append(msgs, Record{"role": "user", "content": fmt.Sprintf("Summarize turn %d", turn)})
+		return Record{
+			"turn":                       turn,
+			"expect_cache_prefix_stable": true,
+			"payload": Record{
+				"model":      "claude-sonnet-4",
+				"max_tokens": 128,
+				"system":     []any{Record{"type": "text", "text": anthCachedSys, "cache_control": Record{"type": "ephemeral"}}},
+				"messages":   msgs,
+			},
+		}
+	}
+
+	sessions := []Record{
+		{
+			"schema_version":      1,
+			"id":                  "wave16-coding-anthropic-5t",
+			"protocol":            "anthropic",
+			"tool_result_distill": "epoch",
+			"description":         "Wave 16 Anthropic multi-turn coding-agent outputs with system cache_control",
+			"annotation_status":   AnnotationStatus,
+			"turns": []any{
+				makeAnthTurn(1, []string{gitDiffOut}),
+				makeAnthTurn(2, []string{gitDiffOut, lsTreeOut}),
+				makeAnthTurn(3, []string{gitDiffOut, lsTreeOut, testRunnerOut}),
+				makeAnthTurn(4, []string{gitDiffOut, lsTreeOut, testRunnerOut, mdTableOut}),
+				makeAnthTurn(5, []string{gitDiffOut, lsTreeOut, testRunnerOut, mdTableOut, recentOut}),
+			},
+		},
+		{
+			"schema_version":      1,
+			"id":                  "wave16-coding-openai-2t",
+			"protocol":            "openai",
+			"tool_result_distill": "aggressive",
+			"description":         "Wave 16 OpenAI aggressive coding-agent outputs",
+			"annotation_status":   AnnotationStatus,
+			"turns": []any{
+				Record{
+					"turn":                       1,
+					"expect_cache_prefix_stable": false,
+					"payload": Record{
+						"model": "gpt-4o",
+						"messages": []any{
+							Record{"role": "system", "content": "Inspect coding tool outputs."},
+							Record{"role": "assistant", "tool_calls": []any{Record{"id": "c1", "type": "function"}}},
+							Record{"role": "tool", "tool_call_id": "c1", "content": gitDiffOut},
+							Record{"role": "user", "content": "Next run ls and tests"},
+						},
+					},
+				},
+				Record{
+					"turn":                       2,
+					"expect_cache_prefix_stable": false,
+					"payload": Record{
+						"model": "gpt-4o",
+						"messages": []any{
+							Record{"role": "system", "content": "Inspect coding tool outputs."},
+							Record{"role": "assistant", "tool_calls": []any{Record{"id": "c1", "type": "function"}}},
+							Record{"role": "tool", "tool_call_id": "c1", "content": gitDiffOut},
+							Record{"role": "assistant", "tool_calls": []any{Record{"id": "c2", "type": "function"}}},
+							Record{"role": "tool", "tool_call_id": "c2", "content": lsTreeOut},
+							Record{"role": "assistant", "tool_calls": []any{Record{"id": "c3", "type": "function"}}},
+							Record{"role": "tool", "tool_call_id": "c3", "content": testRunnerOut},
+							Record{"role": "assistant", "tool_calls": []any{Record{"id": "c4", "type": "function"}}},
+							Record{"role": "tool", "tool_call_id": "c4", "content": mdTableOut},
+							Record{"role": "assistant", "tool_calls": []any{Record{"id": "c5", "type": "function"}}},
+							Record{"role": "tool", "tool_call_id": "c5", "content": recentOut},
+							Record{"role": "user", "content": "Report findings"},
+						},
+					},
+				},
+			},
+		},
+		{
+			"schema_version":    1,
+			"id":                "wave16-cached-responses-2t",
+			"protocol":          "responses",
+			"description":       "Wave 15/16 Responses prompt_cache_key + nested cache_control stability",
+			"annotation_status": AnnotationStatus,
+			"turns": []any{
+				Record{
+					"turn":                       1,
+					"expect_cache_prefix_stable": true,
+					"payload": Record{
+						"model":            "gpt-5",
+						"prompt_cache_key": "w18-resp-key",
+						"instructions":     anthCachedSys,
+						"tools":            []any{Record{"type": "function", "name": "bash", "parameters": Record{"type": "object", "required": []any{}, "properties": Record{}}}},
+						"input": []any{
+							Record{"type": "function_call", "call_id": "r1", "name": "bash"},
+							Record{"type": "function_call_output", "call_id": "r1", "output": rawToolOut},
+							Record{
+								"type": "message",
+								"role": "user",
+								"content": []any{
+									Record{"type": "input_text", "text": nestedPrefix},
+									Record{"type": "tool_result", "content": []any{Record{"type": "input_text", "text": "cached", "cache_control": Record{"type": "ephemeral"}}}},
+									Record{"type": "input_text", "text": trailingText},
+								},
+							},
+						},
+					},
+				},
+				Record{
+					"turn":                       2,
+					"expect_cache_prefix_stable": true,
+					"payload": Record{
+						"model":            "gpt-5",
+						"prompt_cache_key": "w18-resp-key",
+						"instructions":     anthCachedSys,
+						"tools":            []any{Record{"type": "function", "name": "bash", "parameters": Record{"type": "object", "required": []any{}, "properties": Record{}}}},
+						"input": []any{
+							Record{"type": "function_call", "call_id": "r1", "name": "bash"},
+							Record{"type": "function_call_output", "call_id": "r1", "output": rawToolOut},
+							Record{"type": "message", "role": "user", "content": trailingText},
+						},
+					},
+				},
+			},
+		},
+		{
+			"schema_version":    1,
+			"id":                "wave16-cached-gemini-2t",
+			"protocol":          "gemini",
+			"endpoint_path":     "/v1beta/models/gemini-2.5-flash:generateContent",
+			"description":       "Wave 16 Gemini cachedContent prefix stability",
+			"annotation_status": AnnotationStatus,
+			"turns": []any{
+				Record{
+					"turn":                       1,
+					"expect_cache_prefix_stable": true,
+					"payload": Record{
+						"cachedContent":     "cachedContents/w18-gem",
+						"systemInstruction": Record{"parts": []any{Record{"text": anthCachedSys}}},
+						"tools":             []any{Record{"functionDeclarations": []any{Record{"name": "bash", "parametersJsonSchema": Record{"type": "object"}}}}},
+						"contents":          []any{Record{"role": "user", "parts": []any{Record{"text": trailingText}}}},
+					},
+				},
+				Record{
+					"turn":                       2,
+					"expect_cache_prefix_stable": true,
+					"payload": Record{
+						"cachedContent":     "cachedContents/w18-gem",
+						"systemInstruction": Record{"parts": []any{Record{"text": anthCachedSys}}},
+						"tools":             []any{Record{"functionDeclarations": []any{Record{"name": "bash", "parametersJsonSchema": Record{"type": "object"}}}}},
+						"contents": []any{
+							Record{"role": "model", "parts": []any{Record{"functionCall": Record{"name": "bash", "args": Record{}}}}},
+							Record{"role": "user", "parts": []any{Record{"functionResponse": Record{"name": "bash", "response": Record{"output": rawToolOut}}}}},
+							Record{"role": "user", "parts": []any{Record{"text": trailingText}}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	sessionsPath := filepath.Join(root, "wave16_sessions.jsonl")
+	var sessBuf bytes.Buffer
+	for _, s := range sessions {
+		line, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessBuf.Write(line)
+		sessBuf.WriteByte('\n')
+	}
+	if err := os.WriteFile(sessionsPath, sessBuf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) Replay against built-in --mock-upstream: verify cache prefix stability, zero errors,
+	//    adopted turns, and positive /healthz tool_result_distilled_total & tool_result_compacted_total.
+	outPath := filepath.Join(root, "wave16-replay.jsonl")
+	var stdout, stderr bytes.Buffer
+	code := RunCLI([]string{
+		"proxy-replay", "--live", "--mock-upstream",
+		"--sessions", sessionsPath,
+		"--endpoint", endpoint,
+		"--max-requests", "20",
+		"--consumer-input-price", "3.0",
+		"--cache-read-discount", "0.9",
+		"--output", outPath,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("wave16 proxy-replay against real binary failed code=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+
+	summary, err := DecodeRecord(bytes.TrimSpace(stdout.Bytes()))
+	if err != nil {
+		t.Fatalf("decode wave16 summary: %v\n%s", err, stdout.String())
+	}
+	t.Logf("wave16_real_binary_summary: %s", strings.TrimSpace(stdout.String()))
+
+	if errTurns, _ := integer(summary["error_turns"]); errTurns != 0 {
+		t.Fatalf("expected 0 error_turns, got %v", summary["error_turns"])
+	}
+	if totalTurns, _ := integer(summary["total_turns"]); totalTurns != 11 {
+		t.Fatalf("expected 11 executed turns, got %v", summary["total_turns"])
+	}
+	if violations, _ := integer(summary["cache_prefix_violations"]); violations != 0 {
+		t.Fatalf("expected 0 cache_prefix_violations, got %v", summary["cache_prefix_violations"])
+	}
+	if checks, _ := integer(summary["cache_prefix_checks"]); checks != 9 {
+		t.Fatalf("expected 9 cache_prefix_checks (5 anth + 2 resp + 2 gem), got %v", summary["cache_prefix_checks"])
+	}
+	if adopted, _ := integer(summary["adopted_turns"]); adopted < 6 {
+		t.Fatalf("expected >=6 adopted_turns across Wave 16 coding-agent + cached sessions, got %v", summary["adopted_turns"])
+	}
+	if savedTok, _ := integer(summary["total_saved_tokens"]); savedTok <= 0 {
+		t.Fatalf("expected positive total_saved_tokens, got %v", summary["total_saved_tokens"])
+	}
+	delta := object(summary["proxy_healthz_delta"])
+	if delta == nil {
+		t.Fatalf("missing proxy_healthz_delta")
+	}
+	if distilled, _ := integer(delta["tool_result_distilled_total"]); distilled <= 0 {
+		t.Fatalf("expected positive tool_result_distilled_total, got %v", delta["tool_result_distilled_total"])
+	}
+	if compacted, _ := integer(delta["tool_result_compacted_total"]); compacted <= 0 {
+		t.Fatalf("expected positive tool_result_compacted_total, got %v", delta["tool_result_compacted_total"])
+	}
+
+	rawLog, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var anthT5Adopted, oaT2Adopted bool
+	for _, line := range bytes.Split(bytes.TrimSpace(rawLog), []byte("\n")) {
+		rec, decErr := DecodeRecord(line)
+		if decErr != nil {
+			t.Fatal(decErr)
+		}
+		if textValue(rec["record_type"]) != "observation" {
+			continue
+		}
+		sid := textValue(rec["session_id"])
+		turn, _ := integer(rec["turn"])
+		status := textValue(rec["babel_status"])
+		saved, _ := integer(rec["header_saved_tokens"])
+		if sid == "wave16-coding-anthropic-5t" && turn == 5 && status == "adopted" && saved > 0 {
+			anthT5Adopted = true
+		}
+		if sid == "wave16-coding-openai-2t" && turn == 2 && status == "adopted" && saved > 0 {
+			oaT2Adopted = true
+		}
+	}
+	if !anthT5Adopted || !oaT2Adopted {
+		t.Fatalf("expected both Anthropic turn 5 and OpenAI turn 2 Wave 16 sessions to adopt cleanly: anthT5=%v oaT2=%v", anthT5Adopted, oaT2Adopted)
+	}
+
+	// 2) Replay against a capturing upstream to verify the real compiled binary preserved
+	//    Wave 16 git diff headers/@@, ls -l/tree details, test-runner failures, and Markdown tables.
+	var (
+		capMu       sync.Mutex
+		capPayloads = make(map[string][]byte)
+	)
+	captureSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		sid := r.Header.Get("X-Replay-Session")
+		turn := r.Header.Get("X-Replay-Turn")
+		capMu.Lock()
+		capPayloads[sid+"\x00"+turn] = raw
+		capMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/messages") {
+			_, _ = io.WriteString(w, `{"id":"msg_cap","type":"message","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":50}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"id":"chat_cap","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":50}}`)
+	}))
+	defer captureSrv.Close()
+
+	capOutPath := filepath.Join(root, "wave16-capture.jsonl")
+	stdout.Reset()
+	stderr.Reset()
+	code = RunCLI([]string{
+		"proxy-replay", "--live",
+		"--upstream", captureSrv.URL,
+		"--sessions", sessionsPath,
+		"--session-id", "wave16-coding-anthropic-5t",
+		"--session-id", "wave16-coding-openai-2t",
+		"--endpoint", endpoint,
+		"--max-requests", "10",
+		"--output", capOutPath,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("wave16 capture replay failed code=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+
+	capMu.Lock()
+	defer capMu.Unlock()
+	anthDoc, err := DecodeRecord(capPayloads["wave16-coding-anthropic-5t\x005"])
+	if err != nil {
+		t.Fatalf("decode captured anthropic turn 5: %v", err)
+	}
+	oaDoc, err := DecodeRecord(capPayloads["wave16-coding-openai-2t\x002"])
+	if err != nil {
+		t.Fatalf("decode captured openai turn 2: %v", err)
+	}
+
+	anthMsgs := array(anthDoc["messages"])
+	anthJoined := fmt.Sprintf("%s\n%s\n%s\n%s\n%s",
+		textValue(object(array(object(anthMsgs[1])["content"])[0])["content"]),
+		textValue(object(array(object(anthMsgs[3])["content"])[0])["content"]),
+		textValue(object(array(object(anthMsgs[5])["content"])[0])["content"]),
+		textValue(object(array(object(anthMsgs[7])["content"])[0])["content"]),
+		textValue(object(array(object(anthMsgs[9])["content"])[0])["content"]),
+	)
+	oaMsgs := array(oaDoc["messages"])
+	oaJoined := fmt.Sprintf("%s\n%s\n%s\n%s\n%s",
+		textValue(object(oaMsgs[2])["content"]),
+		textValue(object(oaMsgs[4])["content"]),
+		textValue(object(oaMsgs[6])["content"]),
+		textValue(object(oaMsgs[8])["content"]),
+		textValue(object(oaMsgs[10])["content"]),
+	)
+
+	for label, joined := range map[string]string{"anthropic_turn5": anthJoined, "openai_turn2": oaJoined} {
+		for _, want := range []string{
+			"diff --git a/auth/middleware.go b/auth/middleware.go",
+			"@@ -200,11 +200,12 @@ func rule9(ctx context.Context) error {",
+			"new file mode 100644",
+			"rename from old_name.go",
+			"Binary files a/logo.png and b/logo.png differ",
+			"[ls -l common: -rw-r--r-- 1 dev:staff Dec 11 10:15]",
+			"-rw-r--r-- 3 dev staff",
+			"file  with  spaces 00.txt",
+			"├── auth",
+			"TestCriticalFailure",
+			"auth_test.go:88: expected 401, got 500",
+			"tests/test_auth.py::test_expired_rejected FAILED",
+			"| Check ID | Module | Status | Latency |",
+			"|-|:-:|:-|-:|",
+			"ERROR: timeout_exceeded",
+			recentOut,
+		} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("real binary %s missing %q", label, want)
+			}
+		}
+		for _, folded := range []string{"index 8a31f21..c94e01b", "--- a/auth/middleware.go"} {
+			if strings.Contains(joined, folded) {
+				t.Fatalf("real binary %s failed to fold %q", label, folded)
+			}
+		}
+	}
+}
