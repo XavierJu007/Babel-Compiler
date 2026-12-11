@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 )
 
@@ -149,5 +150,67 @@ func TestWrapLoopbackEnvURLAndStaleFallback(t *testing.T) {
 	defer shutdown()
 	if !isBabelWrapLoopbackEnvURL("http://"+liveBabelAddr, "") {
 		t.Fatalf("expected running Babel proxy %s to be detected", liveBabelAddr)
+	}
+}
+
+func TestWrapLocalInterfaceIPProbeAndRemoteLANRejection(t *testing.T) {
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	var trapHits atomic.Int32
+	trapProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		trapHits.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer trapProxy.Close()
+	t.Setenv("HTTP_PROXY", trapProxy.URL)
+	t.Setenv("http_proxy", trapProxy.URL)
+
+	var remoteLAN string
+	for _, candidate := range []string{"10.254.254.254", "172.31.254.254", "192.168.254.254", "100.127.254.254"} {
+		if ip := net.ParseIP(candidate); ip != nil && !isLocalInterfaceNetIP(ip) {
+			remoteLAN = candidate
+			break
+		}
+	}
+	if remoteLAN == "" {
+		t.Fatal("could not find unused private IP")
+	}
+
+	if _, _, ok := checkRunningBabelProxyWithToken(remoteLAN + ":18080"); ok {
+		t.Fatalf("expected checkRunningBabelProxyWithToken(%s:18080) to reject remote LAN IP", remoteLAN)
+	}
+	if _, ok := fetchWrapProxyStatsVerified(remoteLAN+":18080", "dummy-token"); ok {
+		t.Fatalf("expected fetchWrapProxyStatsVerified(%s:18080) to reject remote LAN IP", remoteLAN)
+	}
+	if trapHits.Load() != 0 {
+		t.Fatalf("remote LAN wrap probe hit HTTP_PROXY (%d hits)", trapHits.Load())
+	}
+
+	lanIPs := discoverLANIPv4s()
+	if len(lanIPs) == 0 {
+		t.Skip("no non-loopback local LAN interface IP available in this environment")
+	}
+	liveAddr, shutdown, _, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr: net.JoinHostPort(lanIPs[0], "0"),
+		Quiet:         true,
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer(%s:0): %v", lanIPs[0], err)
+	}
+	defer shutdown()
+
+	gotAddr, gotToken, ok := checkRunningBabelProxyWithToken(liveAddr)
+	if !ok || gotAddr != liveAddr || gotToken == "" {
+		t.Fatalf("checkRunningBabelProxyWithToken(%s) = (%q, len=%d, %v); want match", liveAddr, gotAddr, len(gotToken), ok)
+	}
+	if _, ok := fetchWrapProxyStatsVerified(liveAddr, gotToken); !ok {
+		t.Fatalf("expected fetchWrapProxyStatsVerified(%s) with valid token to succeed", liveAddr)
+	}
+	if _, ok := fetchWrapProxyStatsVerified(liveAddr, "tampered-token-000000000000000000"); ok {
+		t.Fatalf("expected fetchWrapProxyStatsVerified(%s) with tampered token to fail", liveAddr)
+	}
+	if trapHits.Load() != 0 {
+		t.Fatalf("local LAN wrap probe unexpectedly hit HTTP_PROXY (%d hits)", trapHits.Load())
 	}
 }

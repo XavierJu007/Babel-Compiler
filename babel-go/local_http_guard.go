@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const maxLocalJSONBodyBytes = 8 * 1024 * 1024
@@ -237,6 +238,61 @@ func localProbeAddress(rawAddr string) (dialAddr, boundAddr string, err error) {
 	}
 	joined := net.JoinHostPort(host, port)
 	return joined, joined, nil
+}
+
+func isLocalProbeHost(host string) bool {
+	trimmed := strings.TrimSpace(host)
+	if trimmed == "" {
+		return false
+	}
+	if isOutboundLoopback(trimmed) {
+		return true
+	}
+	addr, ok := parseOutboundIP(trimmed)
+	if !ok || isBlockedOutboundAddr(addr) {
+		return false
+	}
+	return isLocalInterfaceNetIP(net.IP(addr.AsSlice()))
+}
+
+func isLocalProbeAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	return isLocalProbeHost(host)
+}
+
+var sharedLocalProbeTransport = &http.Transport{
+	Proxy: nil, // Local-interface probes must never traverse HTTP_PROXY/HTTPS_PROXY.
+	DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		if strings.EqualFold(host, "localhost") {
+			return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+		}
+		addr, ok := parseOutboundIP(host)
+		if !ok || (!addr.IsLoopback() && (isBlockedOutboundAddr(addr) || !isLocalInterfaceIP(addr))) {
+			return nil, fmt.Errorf("本地探针仅允许访问本机环回或本机网卡地址")
+		}
+		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, net.JoinHostPort(addr.String(), port))
+	},
+	DisableKeepAlives:     true,
+	IdleConnTimeout:       5 * time.Second,
+	ExpectContinueTimeout: time.Second,
+}
+
+func newLocalProbeHTTPClient(addr string, timeout time.Duration) *http.Client {
+	if !isLocalProbeAddr(addr) {
+		return newOutboundHTTPClient(timeout)
+	}
+	return &http.Client{
+		Timeout:       timeout,
+		Transport:     sharedLocalProbeTransport,
+		CheckRedirect: noRedirectCheck,
+	}
 }
 
 func isAllowedCustomHost(host string) bool {

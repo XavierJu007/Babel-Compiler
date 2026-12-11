@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -705,5 +707,120 @@ func TestCLIDoctorFallbackProfileValidationAndStateFiles(t *testing.T) {
 				t.Fatalf("expected state_files=warn on unwritable dir, got %+v", c)
 			}
 		}
+	}
+}
+
+func TestCLIDoctorExplicitLANIPProbeAndRemoteLANAuthProtection(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	t.Setenv("BABEL_DOCTOR_LAN_PROBE_KEY", "sk-doctor-lan-probe-key")
+	const adminToken = "babel-admin-lan-secret-token-never-remote"
+	t.Setenv("BABEL_AUTH_TOKEN", adminToken)
+
+	cfg := Config{
+		ActiveProfile: "main",
+		Profiles: map[string]Profile{
+			"main": {
+				Name:            "main",
+				BaseURL:         "https://api.openai.com/v1/chat/completions",
+				Model:           "gpt-4o-mini",
+				APIKey:          "env:BABEL_DOCTOR_LAN_PROBE_KEY",
+				UpstreamOpenAI:  "https://api.openai.com",
+				DisableThinking: true,
+			},
+		},
+	}
+	if err := writeConfigFile(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	var trapHits atomic.Int32
+	var seenAuthToken atomic.Bool
+	trapProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		trapHits.Add(1)
+		if r.Header.Get("X-Babel-Auth-Token") != "" {
+			seenAuthToken.Store(true)
+		}
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer trapProxy.Close()
+	t.Setenv("HTTP_PROXY", trapProxy.URL)
+	t.Setenv("http_proxy", trapProxy.URL)
+
+	var remoteLAN string
+	for _, candidate := range []string{"10.254.254.254", "172.31.254.254", "192.168.254.254", "100.127.254.254"} {
+		if ip := net.ParseIP(candidate); ip != nil && !isLocalInterfaceNetIP(ip) {
+			remoteLAN = candidate
+			break
+		}
+	}
+	if remoteLAN == "" {
+		t.Fatal("could not find unused private IP")
+	}
+
+	if _, err := probeDoctorProxyAPIAuth(remoteLAN + ":18080"); err == nil {
+		t.Fatalf("expected probeDoctorProxyAPIAuth(%s:18080) to reject non-local host", remoteLAN)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"doctor", "-serve", remoteLAN + ":18080", "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("expected doctor -serve %s:18080 to fail with exit 1, got %d out=%s", remoteLAN, code, stdout.String())
+	}
+	var remoteRep doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &remoteRep); err != nil {
+		t.Fatalf("decode remote doctor report: %v\n%s", err, stdout.String())
+	}
+	remoteChecks := map[string]doctorCheck{}
+	for _, c := range remoteRep.Checks {
+		remoteChecks[c.Name] = c
+	}
+	if remoteChecks["proxy"].Status != "fail" {
+		t.Fatalf("expected proxy=fail for remote non-local LAN IP, got %+v", remoteChecks["proxy"])
+	}
+	if trapHits.Load() != 0 || seenAuthToken.Load() {
+		t.Fatalf("remote LAN probe contacted HTTP_PROXY or leaked auth token (hits=%d, token=%v)", trapHits.Load(), seenAuthToken.Load())
+	}
+
+	lanIPs := discoverLANIPv4s()
+	if len(lanIPs) == 0 {
+		t.Skip("no non-loopback local LAN interface IP available in this environment")
+	}
+	proxyAddr, shutdownProxy, _, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr:  net.JoinHostPort(lanIPs[0], "0"),
+		AutoOpen:       false,
+		Quiet:          true,
+		DefaultProfile: "main",
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer(%s:0): %v", lanIPs[0], err)
+	}
+	defer shutdownProxy()
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"doctor", "-serve", proxyAddr, "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("doctor -serve %s failed code=%d out=%s err=%s", proxyAddr, code, stdout.String(), stderr.String())
+	}
+	if strings.Contains(stdout.String(), adminToken) || strings.Contains(stderr.String(), adminToken) {
+		t.Fatal("doctor leaked BABEL_AUTH_TOKEN")
+	}
+	var lanRep doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &lanRep); err != nil {
+		t.Fatalf("decode lan doctor report: %v\n%s", err, stdout.String())
+	}
+	lanChecks := map[string]doctorCheck{}
+	for _, c := range lanRep.Checks {
+		lanChecks[c.Name] = c
+	}
+	if lanChecks["proxy"].Status != "pass" || lanChecks["proxy_auth"].Status != "pass" {
+		t.Fatalf("expected proxy and proxy_auth pass for explicit local LAN IP %s, got proxy=%+v proxy_auth=%+v",
+			proxyAddr, lanChecks["proxy"], lanChecks["proxy_auth"])
+	}
+	if trapHits.Load() != 0 {
+		t.Fatalf("local LAN doctor probe unexpectedly used HTTP_PROXY (%d hits)", trapHits.Load())
 	}
 }

@@ -217,7 +217,7 @@ func checkRunningBabelProxy(rawAddr string) (string, bool) {
 
 func checkRunningBabelProxyWithToken(rawAddr string) (string, string, bool) {
 	addr, boundAddr, err := localProbeAddress(rawAddr)
-	if err != nil {
+	if err != nil || !isLocalProbeAddr(addr) {
 		return "", "", false
 	}
 	token, ok := readInstanceProofToken(addr)
@@ -236,7 +236,7 @@ func checkRunningBabelProxyWithToken(rawAddr string) (string, string, bool) {
 		return "", "", false
 	}
 	req.Header.Set("X-Babel-Instance-Challenge", challenge)
-	client := newOutboundHTTPClient(1500 * time.Millisecond)
+	client := newLocalProbeHTTPClient(addr, 1500*time.Millisecond)
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", "", false
@@ -674,7 +674,7 @@ func fetchWrapProxyStats(addr string) (wrapProxyStats, bool) {
 func fetchWrapProxyStatsVerified(addr, expectedToken string) (wrapProxyStats, bool) {
 	var stats wrapProxyStats
 	addr = strings.TrimSpace(addr)
-	if addr == "" {
+	if addr == "" || !isLocalProbeAddr(addr) {
 		return stats, false
 	}
 	req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/healthz", nil)
@@ -689,7 +689,7 @@ func fetchWrapProxyStatsVerified(addr, expectedToken string) (wrapProxyStats, bo
 		}
 		req.Header.Set("X-Babel-Instance-Challenge", challenge)
 	}
-	client := newOutboundHTTPClient(500 * time.Millisecond)
+	client := newLocalProbeHTTPClient(addr, 500*time.Millisecond)
 	resp, err := client.Do(req)
 	if err != nil {
 		return stats, false

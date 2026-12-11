@@ -952,7 +952,7 @@ func runCLIProxyStatus(serveAddr string, jsonOut bool, stdout, stderr io.Writer)
 		return writeCLIError(stderr, stdout, jsonOut, err.Error())
 	}
 	targetURL := "http://" + dialAddr + "/healthz"
-	client := newOutboundHTTPClient(5 * time.Second)
+	client := newLocalProbeHTTPClient(dialAddr, 5*time.Second)
 	resp, err := client.Get(targetURL)
 	if err != nil {
 		if jsonOut {

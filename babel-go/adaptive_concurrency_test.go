@@ -276,6 +276,81 @@ func TestAdaptiveConcurrencyBurstStressRace(t *testing.T) {
 	}
 }
 
+func TestAdaptiveConcurrency429PacingDoesNotDeadlockQueuedWaiter(t *testing.T) {
+	lim := newAdaptiveConcurrencyLimiter(1, 1, 2)
+
+	rel0, ok := lim.TryAcquire()
+	if !ok {
+		t.Fatal("expected initial TryAcquire to succeed")
+	}
+
+	waitUntilWaiters := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			if lim.Status()["waiters"].(int) == want {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for waiters=%d, got %v", want, lim.Status()["waiters"])
+	}
+
+	// Queue waiters with no context deadline (Waiter 1 blocks on <-w.ch while inFlight==1 and pacingUntil is zero).
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+
+	w1Done := make(chan bool, 1)
+	w2Done := make(chan bool, 1)
+
+	go func() {
+		rel, got := lim.Acquire(ctx1)
+		if rel != nil {
+			rel()
+		}
+		w1Done <- got
+	}()
+	waitUntilWaiters(1)
+
+	go func() {
+		rel, got := lim.Acquire(ctx2)
+		if rel != nil {
+			rel()
+		}
+		w2Done <- got
+	}()
+	waitUntilWaiters(2)
+
+	// Simulate in-flight request hitting HTTP 429, setting pacingUntil (250ms), and releasing slot (inFlight -> 0).
+	lim.RecordBackpressure(compilerErrRateLimit)
+	rel0()
+
+	select {
+	case got := <-w1Done:
+		if !got {
+			t.Fatal("expected waiter 1 to acquire after 429 pacing elapsed")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("deadlock: waiter 1 with no deadline did not wake after 429 pacing + releaseSlot (status=%+v)", lim.Status())
+	}
+
+	select {
+	case got := <-w2Done:
+		if !got {
+			t.Fatal("expected waiter 2 to acquire after waiter 1 released")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("deadlock: waiter 2 did not wake after waiter 1 released (status=%+v)", lim.Status())
+	}
+
+	st := lim.Status()
+	if st["in_flight"].(int) != 0 || st["waiters"].(int) != 0 {
+		t.Fatalf("expected clean drained state, got %+v", st)
+	}
+}
+
 func BenchmarkAdaptiveConcurrencyFastPathAcquireRelease(b *testing.B) {
 	lim := newAdaptiveConcurrencyLimiter(1, 16, 32)
 	ctx := context.Background()

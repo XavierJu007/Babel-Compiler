@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func guardedLocalHandler(t *testing.T) http.Handler {
@@ -770,5 +771,110 @@ func TestLocalHTTPGuardHTTPSReverseProxyBoundary(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestLocalProbeHTTPClientLocalInterfaceVsRemoteLAN(t *testing.T) {
+	var remoteLAN string
+	for _, candidate := range []string{"10.254.254.254", "172.31.254.254", "192.168.254.254", "100.127.254.254"} {
+		if ip := net.ParseIP(candidate); ip != nil && !isLocalInterfaceNetIP(ip) {
+			remoteLAN = candidate
+			break
+		}
+	}
+	if remoteLAN == "" {
+		t.Fatal("could not find an unused private IP for remote LAN rejection check")
+	}
+
+	if !isLocalProbeAddr("127.0.0.1:8080") || !isLocalProbeAddr("[::1]:8080") || !isLocalProbeAddr("localhost:8080") {
+		t.Fatal("expected loopback addresses to satisfy isLocalProbeAddr")
+	}
+	for _, nonLocal := range []string{remoteLAN + ":18080", "169.254.169.254:80", "example.com:8080", "bad-addr"} {
+		if isLocalProbeAddr(nonLocal) {
+			t.Fatalf("expected non-local addr %q to be rejected by isLocalProbeAddr", nonLocal)
+		}
+	}
+	if err := validateOutboundURL("http://" + remoteLAN + ":18080/healthz"); err == nil {
+		t.Fatalf("expected validateOutboundURL to keep rejecting remote plain HTTP %s", remoteLAN)
+	}
+
+	var proxyHits atomic.Int32
+	trapProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer trapProxy.Close()
+	t.Setenv("HTTP_PROXY", trapProxy.URL)
+	t.Setenv("http_proxy", trapProxy.URL)
+
+	// Remote non-local LAN IP must remain rejected cleanly without contacting proxy.
+	remoteClient := newLocalProbeHTTPClient(remoteLAN+":18080", 500*time.Millisecond)
+	if resp, err := remoteClient.Get("http://" + remoteLAN + ":18080/healthz"); err == nil {
+		resp.Body.Close()
+		t.Fatalf("expected remote LAN probe to %s to fail", remoteLAN)
+	}
+	if proxyHits.Load() != 0 {
+		t.Fatalf("remote LAN probe unexpectedly used HTTP_PROXY (%d hits)", proxyHits.Load())
+	}
+
+	// Loopback probe ignores HTTP_PROXY and refuses redirects.
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redir" {
+			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer redirectSrv.Close()
+	redirAddr := strings.TrimPrefix(redirectSrv.URL, "http://")
+	redirClient := newLocalProbeHTTPClient(redirAddr, time.Second)
+	redirResp, err := redirClient.Get("http://" + redirAddr + "/redir")
+	if err != nil {
+		t.Fatalf("expected non-redirecting response, got error: %v", err)
+	}
+	redirResp.Body.Close()
+	if redirResp.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 without following redirect, got %d", redirResp.StatusCode)
+	}
+	if proxyHits.Load() != 0 {
+		t.Fatalf("loopback local probe unexpectedly used HTTP_PROXY (%d hits)", proxyHits.Load())
+	}
+
+	// Explicit local-interface LAN IP probe succeeds while validateOutboundURL stays strict.
+	lanIPs := discoverLANIPv4s()
+	if len(lanIPs) == 0 {
+		t.Skip("no non-loopback local LAN interface IP available in this environment")
+	}
+	lanIP := lanIPs[0]
+	if err := validateOutboundURL("http://" + lanIP + ":18080/healthz"); err == nil {
+		t.Fatalf("expected validateOutboundURL to remain strict for http://%s:18080/healthz", lanIP)
+	}
+	if !isLocalProbeAddr(lanIP + ":18080") {
+		t.Fatalf("expected local interface IP %s to satisfy isLocalProbeAddr", lanIP)
+	}
+
+	ln, err := net.Listen("tcp", net.JoinHostPort(lanIP, "0"))
+	if err != nil {
+		t.Fatalf("listen on local LAN IP %s: %v", lanIP, err)
+	}
+	lanSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	lanSrv.Listener = ln
+	lanSrv.Start()
+	defer lanSrv.Close()
+
+	lanAddr := ln.Addr().String()
+	lanClient := newLocalProbeHTTPClient(lanAddr, time.Second)
+	resp, err := lanClient.Get("http://" + lanAddr + "/healthz")
+	if err != nil {
+		t.Fatalf("local interface probe to %s failed: %v", lanAddr, err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from local interface probe, got %d", resp.StatusCode)
+	}
+	if proxyHits.Load() != 0 {
+		t.Fatalf("local interface probe unexpectedly used HTTP_PROXY (%d hits)", proxyHits.Load())
 	}
 }

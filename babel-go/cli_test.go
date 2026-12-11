@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1027,5 +1028,63 @@ func TestCLICompletionFlagParity(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "bash | zsh | fish | powershell") {
 		t.Fatalf("-completion usage missing fish in help output:\n%s", stderr.String())
+	}
+}
+
+func TestCLIProxyStatusExplicitLANIPAndRemoteLANRejection(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+
+	var trapHits atomic.Int32
+	trapProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		trapHits.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer trapProxy.Close()
+	t.Setenv("HTTP_PROXY", trapProxy.URL)
+	t.Setenv("http_proxy", trapProxy.URL)
+
+	var remoteLAN string
+	for _, candidate := range []string{"10.254.254.254", "172.31.254.254", "192.168.254.254", "100.127.254.254"} {
+		if ip := net.ParseIP(candidate); ip != nil && !isLocalInterfaceNetIP(ip) {
+			remoteLAN = candidate
+			break
+		}
+	}
+	if remoteLAN == "" {
+		t.Fatal("could not find unused private IP")
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"-proxy-status", "-serve", remoteLAN + ":18080"}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("expected -proxy-status -serve %s:18080 to fail with exit 1, got %d out=%s err=%s", remoteLAN, code, stdout.String(), stderr.String())
+	}
+	if trapHits.Load() != 0 {
+		t.Fatalf("remote LAN -proxy-status unexpectedly hit HTTP_PROXY (%d hits)", trapHits.Load())
+	}
+
+	lanIPs := discoverLANIPv4s()
+	if len(lanIPs) == 0 {
+		t.Skip("no non-loopback local LAN interface IP available in this environment")
+	}
+	proxyAddr, shutdown, _, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr: net.JoinHostPort(lanIPs[0], "0"),
+		AutoOpen:      false,
+		Quiet:         true,
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer(%s:0): %v", lanIPs[0], err)
+	}
+	defer shutdown()
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"-proxy-status", "-serve", proxyAddr}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 || !strings.Contains(stdout.String(), "[OK]") {
+		t.Fatalf("-proxy-status -serve %s failed code=%d out=%s err=%s", proxyAddr, code, stdout.String(), stderr.String())
+	}
+	if trapHits.Load() != 0 {
+		t.Fatalf("local LAN -proxy-status unexpectedly hit HTTP_PROXY (%d hits)", trapHits.Load())
 	}
 }

@@ -673,6 +673,9 @@ func checkDoctorCaches() doctorCheck {
 }
 
 func probeDoctorProxyAPIAuth(normAddr string) (int, error) {
+	if !isLocalProbeAddr(normAddr) {
+		return 0, fmt.Errorf("拒绝向非本机地址 %s 发送管理接口鉴权探测", normAddr)
+	}
 	req, err := http.NewRequest(http.MethodGet, "http://"+normAddr+"/api/config", nil)
 	if err != nil {
 		return 0, err
@@ -680,7 +683,7 @@ func probeDoctorProxyAPIAuth(normAddr string) (int, error) {
 	if tok := strings.TrimSpace(os.Getenv("BABEL_AUTH_TOKEN")); tok != "" {
 		req.Header.Set("X-Babel-Auth-Token", tok)
 	}
-	client := newOutboundHTTPClient(500 * time.Millisecond)
+	client := newLocalProbeHTTPClient(normAddr, 500*time.Millisecond)
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, err

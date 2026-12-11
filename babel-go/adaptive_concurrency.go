@@ -247,7 +247,7 @@ func (l *adaptiveConcurrencyLimiter) wakeNextLocked() {
 	if l.waitHead == nil {
 		return
 	}
-	if l.inFlight < l.limitLocked() && !time.Now().Before(l.pacingUntil) {
+	if l.inFlight < l.limitLocked() {
 		l.signalHeadLocked()
 	}
 }
