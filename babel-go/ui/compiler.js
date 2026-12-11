@@ -866,8 +866,13 @@
         updateInputCount();
     }
 
-    async function fetchCompileStream(url, options, callbacks = {}) {
-        const res = await fetch(url, options);
+    async function fetchCompileStream(url, options = {}, callbacks = {}) {
+        const reqOptions = { ...options };
+        if (typeof withBabelAuthHeaders === 'function') {
+            const headers = withBabelAuthHeaders(reqOptions.headers);
+            if (headers !== undefined) reqOptions.headers = headers;
+        }
+        const res = await fetch(url, reqOptions);
         const contentType = res.headers && typeof res.headers.get === 'function'
             ? (res.headers.get('content-type') || '')
             : '';
@@ -882,6 +887,10 @@
                 const preview = rawText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
                 const error = new Error(`HTTP ${res.status}：响应不是有效 JSON。\n响应摘要: ${preview}`);
                 error.status = res.status;
+                if (typeof isAPIAuthFailure === 'function' && isAPIAuthFailure(res.status, null, url)) {
+                    error.authRequired = true;
+                    if (typeof showAuthBanner === 'function') showAuthBanner(error.message);
+                }
                 throw error;
             }
             if (!res.ok) {
@@ -889,6 +898,10 @@
                 error.status = res.status;
                 error.validation = data?.validation;
                 error.data = data;
+                if (typeof isAPIAuthFailure === 'function' && isAPIAuthFailure(res.status, data, url)) {
+                    error.authRequired = true;
+                    if (typeof showAuthBanner === 'function') showAuthBanner(error.message);
+                }
                 throw error;
             }
             return data;

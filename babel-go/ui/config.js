@@ -424,6 +424,7 @@
         if (show) {
             fillFormFromProfile(serverConfig.active_profile);
             renderCacheSummary();
+            if (typeof syncAuthTokenSettingsUI === 'function') syncAuthTokenSettingsUI();
         }
     }
 

@@ -1,6 +1,11 @@
 // ==================== 2. 安全 JSON 请求包装器 ====================
     async function fetchJSON(url, options = {}) {
-        const res = await fetch(url, options);
+        const reqOptions = { ...options };
+        if (typeof withBabelAuthHeaders === 'function') {
+            const headers = withBabelAuthHeaders(reqOptions.headers);
+            if (headers !== undefined) reqOptions.headers = headers;
+        }
+        const res = await fetch(url, reqOptions);
         const rawText = await res.text();
         let data;
         try {
@@ -9,6 +14,10 @@
             const preview = rawText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
             const error = new Error(`HTTP ${res.status}：响应不是有效 JSON。\n响应摘要: ${preview}`);
             error.status = res.status;
+            if (typeof isAPIAuthFailure === 'function' && isAPIAuthFailure(res.status, null, url)) {
+                error.authRequired = true;
+                if (typeof showAuthBanner === 'function') showAuthBanner(error.message);
+            }
             throw error;
         }
         if (!res.ok) {
@@ -16,6 +25,10 @@
             error.status = res.status;
             error.validation = data?.validation;
             error.data = data;
+            if (typeof isAPIAuthFailure === 'function' && isAPIAuthFailure(res.status, data, url)) {
+                error.authRequired = true;
+                if (typeof showAuthBanner === 'function') showAuthBanner(error.message);
+            }
             throw error;
         }
         return data;

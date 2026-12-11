@@ -81,6 +81,19 @@
 
 <div class="main">
 
+<div id="authBanner" class="auth-bar hidden" role="region" aria-label="管理接口鉴权">
+    <div class="auth-bar-text">
+        <strong class="auth-bar-title">需要管理接口凭据</strong>
+        <span id="authBannerMsg">服务已启用 BABEL_AUTH_TOKEN 保护，请输入凭据以继续使用管理面板：</span>
+    </div>
+    <form class="auth-bar-actions" onsubmit="return submitAuthTokenBanner(event)">
+        <input id="authTokenInput" type="password" class="input input-sm mono auth-token-input" aria-label="BABEL_AUTH_TOKEN" placeholder="输入 BABEL_AUTH_TOKEN" autocomplete="off">
+        <button id="authSubmitBtn" type="submit" class="btn btn-sm btn-primary">应用并重试</button>
+        <button id="authClearBtn" type="button" class="btn btn-sm btn-ghost" onclick="clearBabelAuthTokenUI()">清除凭据</button>
+        <button id="authDismissBtn" type="button" class="btn btn-sm btn-ghost" onclick="dismissAuthBanner()">稍后</button>
+    </form>
+</div>
+
 <!-- ==================== 编译 ==================== -->
 <main id="viewCompiler" class="page">
     <header class="page-header">
@@ -509,7 +522,7 @@
                     <option value="upstream_error">上游异常 / 取消</option>
                     <option value="failed">编译失败</option>
                 </select>
-                <input id="historySearchInput" type="search" class="input input-sm log-search-input" aria-label="搜索历史审计记录" placeholder="搜索时间、角色、原因或脱敏正文..." oninput="onHistorySearchInput()">
+                <input id="historySearchInput" type="search" class="input input-sm log-search-input" aria-label="搜索历史审计记录" placeholder="搜索角色 / 原因 / 正文" oninput="onHistorySearchInput()">
                 <button id="toggleAllHistoryBtn" type="button" class="btn btn-xs btn-ghost hidden" onclick="toggleAllVisibleHistory()">展开本页</button>
             </div>
         </div>
@@ -824,6 +837,19 @@
             <span id="cfgCacheInfo" class="domain-note">编译缓存：加载中…</span>
             <span class="pane-footer-spacer"></span>
             <button type="button" id="cfgClearCacheBtn" class="btn btn-sm btn-danger" onclick="clearRuntimeCache()">清空编译缓存</button>
+        </div>
+    </section>
+
+    <section class="card settings-section">
+        <div class="settings-head">
+            <h2 class="card-title">管理接口鉴权</h2>
+            <p class="card-desc">服务端启用 <code>BABEL_AUTH_TOKEN</code> 时附带 <code>X-Babel-Auth-Token</code> 请求头；仅保存在当前浏览器会话（sessionStorage）。</p>
+        </div>
+        <div class="settings-inline">
+            <input id="cfgAdminAuthToken" type="password" class="input input-sm mono auth-token-settings-input" aria-label="会话 BABEL_AUTH_TOKEN" placeholder="输入 BABEL_AUTH_TOKEN（仅当前会话）" autocomplete="off">
+            <button id="cfgApplyAuthTokenBtn" type="button" class="btn btn-sm" onclick="applySettingsAuthToken()">应用到当前会话</button>
+            <button id="cfgClearAuthTokenBtn" type="button" class="btn btn-sm btn-ghost" onclick="clearBabelAuthTokenUI()">清除会话凭据</button>
+            <span id="cfgAuthTokenStatus" class="domain-note">当前会话：未设置</span>
         </div>
     </section>
 

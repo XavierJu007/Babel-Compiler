@@ -391,7 +391,7 @@
             savedTok > 0 || adopted + localCount > 0 ? 'is-ok' : '',
             [
                 { text: `采纳 ${fmtNum(adopted)} · 本地无损 ${fmtNum(localCount)}${dryCount > 0 ? ` · Dry ${fmtNum(dryCount)}` : ''}` },
-                { text: origTok > 0 ? `样本压缩 ${fmtNum(origTok)} -> -${savePct}%` : '含所有已保存历史压缩决策' }
+                { text: origTok > 0 ? `样本 ${fmtNum(origTok)} tok (${savePct > 0 ? `-${savePct}%` : '0%'})` : '含所有已保存历史压缩决策' }
             ]
         ));
 

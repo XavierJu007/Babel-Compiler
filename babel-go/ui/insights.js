@@ -462,15 +462,11 @@
         const emptyEl = document.getElementById('insightsEmpty');
         const chartEl = document.getElementById('insightsChart');
         try {
-            const res = await fetch(`/api/savings?range=${encodeURIComponent(insightsRange)}`);
-            const raw = await res.text();
+            const data = await fetchJSON(`/api/savings?range=${encodeURIComponent(insightsRange)}`);
             if (reqSeq !== insightsRequestSeq) return;
-            const data = raw ? JSON.parse(raw) : {};
-            if (!res.ok) {
-                throw new Error(data.detail || `HTTP ${res.status}`);
-            }
-            renderSavingsKpis(data);
-            renderSavingsChart(data);
+            const safeData = data && typeof data === 'object' ? data : {};
+            renderSavingsKpis(safeData);
+            renderSavingsChart(safeData);
         } catch (err) {
             if (reqSeq !== insightsRequestSeq) return;
             if (chartEl) chartEl.replaceChildren();

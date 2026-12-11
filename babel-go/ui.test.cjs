@@ -59,6 +59,7 @@ function setup(responses = []) {
     };
     const requests = [];
     const storage = new Map();
+    const session = new Map();
     const context = vm.createContext({
         document: {
             getElementById: get, createElement: tagName => new Element(tagName),
@@ -73,6 +74,11 @@ function setup(responses = []) {
             return option;
         },
         localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
+        sessionStorage: {
+            getItem: key => session.get(key) ?? null,
+            setItem: (key, value) => session.set(key, String(value)),
+            removeItem: key => session.delete(key)
+        },
         console: { error: () => {} },
         window: { location: { origin: 'http://127.0.0.1:8080' } },
         fetch: async (url, options) => {
@@ -99,10 +105,10 @@ function setup(responses = []) {
     });
     vm.runInContext(app, context);
     get('rawInput').value = '禁止删除订单；金额 > 50 元时审批。';
-    for (const id of ['candidateBadge', 'statsBadge', 'latencySlaBadge', 'cacheBadge', 'auditBox', 'invariantCapsules', 'logsError', 'dryRunBanner', 'proxyQuickstartPanel', 'stopBtn', 'compileProgressBar', 'operatorBar', 'routePreviewBadge', 'historyPanel', 'forceDeepBtn', 'toggleDiffViewBtn', 'diffCompareView', 'promptInsightBar']) {
+    for (const id of ['authBanner', 'candidateBadge', 'statsBadge', 'latencySlaBadge', 'cacheBadge', 'auditBox', 'invariantCapsules', 'logsError', 'dryRunBanner', 'proxyQuickstartPanel', 'stopBtn', 'compileProgressBar', 'operatorBar', 'routePreviewBadge', 'historyPanel', 'forceDeepBtn', 'toggleDiffViewBtn', 'diffCompareView', 'promptInsightBar']) {
         get(id).className = 'hidden';
     }
-    return { context, get, requests, storage };
+    return { context, get, requests, storage, session };
 }
 
 function validation(status, method = 'llm_compare', issues = []) {
@@ -3217,6 +3223,164 @@ test('accessibility attributes, aria-pressed sync, theme tokens, and post-action
     const domainsJs = fs.readFileSync(path.join(__dirname, 'ui', 'domains.js'), 'utf8');
     assert.doesNotMatch(domainsJs, /#fda4af/i);
     assert.match(domainsJs, /warning\.style\.color\s*=\s*'var\(--danger\)'/);
+});
+
+test('BABEL_AUTH_TOKEN header injection works across fetchJSON, fetchCompileStream and loadSavingsInsights', async () => {
+    const insightsScript = uiModuleSources[uiModuleNames.indexOf('insights.js')];
+    const { context, requests, session } = setup([
+        { data: configFixture() },
+        { data: result() },
+        { data: { range: '24h', totals: { orig_tokens: 0, saved_tokens: 0, events: 0 }, points: [] } },
+        { data: configFixture() },
+        { data: result() },
+        { data: { range: '24h', totals: { orig_tokens: 100, saved_tokens: 40, ratio_pct: 40, events: 1 }, points: [] } },
+        { data: configFixture() }
+    ]);
+    vm.runInContext(insightsScript, context);
+
+    // Without token: localhost requests omit X-Babel-Auth-Token.
+    await context.loadInitConfig();
+    assert.equal(requests[0].options.headers?.['X-Babel-Auth-Token'], undefined);
+    await context.runCompile();
+    assert.equal(requests[1].options.headers['X-Babel-Auth-Token'], undefined);
+    await context.loadSavingsInsights('24h');
+    assert.equal(requests[2].url, '/api/savings?range=24h');
+    assert.equal(requests[2].options.headers?.['X-Babel-Auth-Token'], undefined);
+
+    // With token in sessionStorage: all /api/* paths attach X-Babel-Auth-Token.
+    context.setBabelAuthToken('adm-secret-token');
+    assert.equal(session.get('babel_auth_token'), 'adm-secret-token');
+
+    await context.loadInitConfig();
+    assert.equal(requests[3].options.headers['X-Babel-Auth-Token'], 'adm-secret-token');
+
+    await context.runCompile();
+    assert.equal(requests[4].url, '/api/compile/stream');
+    assert.equal(requests[4].options.headers['Content-Type'], 'application/json');
+    assert.equal(requests[4].options.headers['X-Babel-Auth-Token'], 'adm-secret-token');
+
+    await context.loadSavingsInsights('24h');
+    assert.equal(requests[5].url, '/api/savings?range=24h');
+    assert.equal(requests[5].options.headers['X-Babel-Auth-Token'], 'adm-secret-token');
+
+    // Clearing token removes it from sessionStorage and stops sending header.
+    context.clearBabelAuthTokenUI();
+    assert.equal(session.has('babel_auth_token'), false);
+    await context.loadInitConfig();
+    assert.equal(requests[6].options.headers?.['X-Babel-Auth-Token'], undefined);
+});
+
+test('401 responses surface auth banner, avoid silent proxy swallow, and recover via inline submit and Settings', async () => {
+    const insightsScript = uiModuleSources[uiModuleNames.indexOf('insights.js')];
+    const auth401 = { status: 401, data: { detail: '缺少或无效的管理接口鉴权凭据' } };
+    const { context, get, requests, session } = setup([
+        auth401, // toggleLogRedaction -> 401
+        auth401, // resetCircuitBreaker -> 401
+        auth401, // loadSavingsInsights -> 401
+        // submitAuthTokenBanner retries loadInitConfig, loadDomainPacks, loadLogs (since viewProxy visible)
+        { data: configFixture() },
+        { data: { domains: [{ name: 'common', label: '公共逻辑', version: 1, source: 'builtin', entries: [] }], public_symbols: [] } },
+        { data: { logs: [{ id: 'ok-1', timestamp: '11:00:00', protocol: 'openai', role: 'system', decision: 'adopted', reason: 'recovered', original: 'orig', compiled: 'comp' }], metrics: { requests_total: 1 } } },
+        // applySettingsAuthToken retries loadInitConfig and loadDomainPacks
+        { data: configFixture() },
+        { data: { domains: [{ name: 'common', label: '公共逻辑', version: 1, source: 'builtin', entries: [] }], public_symbols: [] } }
+    ]);
+    vm.runInContext(insightsScript, context);
+    get('viewProxy').classList.remove('hidden');
+    get('viewInsights').classList.add('hidden');
+    get('viewHistory').classList.add('hidden');
+
+    await context.toggleLogRedaction(false);
+    assert.equal(get('authBanner').classList.contains('hidden'), false);
+    assert.equal(get('logsError').classList.contains('hidden'), false);
+    assert.match(get('logsError').textContent, /切换凭据脱敏失败/);
+
+    get('authBanner').classList.add('hidden');
+    get('logsError').classList.add('hidden');
+    await context.resetCircuitBreaker();
+    assert.equal(get('authBanner').classList.contains('hidden'), false);
+    assert.equal(get('logsError').classList.contains('hidden'), false);
+    assert.match(get('logsError').textContent, /重置熔断器失败/);
+
+    get('authBanner').classList.add('hidden');
+    await context.loadSavingsInsights('1h');
+    assert.equal(get('authBanner').classList.contains('hidden'), false);
+    assert.match(get('insightsEmpty').textContent, /加载节省趋势失败/);
+
+    // Enter token in inline banner and submit -> saves to sessionStorage, hides banner, retries views.
+    get('authTokenInput').value = '  token-from-banner  ';
+    const submitted = await context.submitAuthTokenBanner({ preventDefault() {} });
+    assert.equal(submitted, true);
+    assert.equal(session.get('babel_auth_token'), 'token-from-banner');
+    assert.equal(get('authBanner').classList.contains('hidden'), true);
+    assert.equal(get('logsError').classList.contains('hidden'), true);
+    assert.match(get('logsContainer').textContent, /recovered/);
+    assert.equal(requests[3].options.headers['X-Babel-Auth-Token'], 'token-from-banner');
+    assert.equal(requests[4].options.headers['X-Babel-Auth-Token'], 'token-from-banner');
+    assert.equal(requests[5].options.headers['X-Babel-Auth-Token'], 'token-from-banner');
+    assert.match(get('cfgAuthTokenStatus').textContent, /已保存/);
+
+    // Update token via Settings and clear via clearBabelAuthTokenUI.
+    get('viewProxy').classList.add('hidden');
+    get('cfgAdminAuthToken').value = 'token-from-settings';
+    const applied = await context.applySettingsAuthToken();
+    assert.equal(applied, true);
+    assert.equal(session.get('babel_auth_token'), 'token-from-settings');
+    assert.equal(requests[6].options.headers['X-Babel-Auth-Token'], 'token-from-settings');
+    context.clearBabelAuthTokenUI();
+    assert.equal(session.has('babel_auth_token'), false);
+    assert.match(get('cfgAuthTokenStatus').textContent, /未设置/);
+});
+
+test('zero-saving percentages omit negative sign, history subline is clear, and QA CSS/HTML invariants hold', () => {
+    const historyScript = uiModuleSources[uiModuleNames.indexOf('history.js')];
+    const css = fs.readFileSync(path.join(__dirname, 'ui', 'styles.css'), 'utf8');
+    const { context, get } = setup();
+    vm.runInContext(historyScript, context);
+
+    context.renderProxyMetrics({
+        requests_total: 1,
+        adopted_total: 0,
+        dry_run_total: 1,
+        dry_run_orig_tokens_total: 100,
+        dry_run_potential_saved_tokens_total: 0,
+        dry_run_would_adopt_total: 0
+    });
+    const proxyMetricsText = get('proxyMetricsBar').textContent;
+    assert.match(proxyMetricsText, /Dry 0%/);
+    assert.match(proxyMetricsText, /Dry-Run 预计可省: 0 \(0%\)/);
+    assert.doesNotMatch(proxyMetricsText, /-0\.0%/);
+
+    context.renderHistorySummary({
+        total: 1,
+        proxy_count: 1,
+        compile_count: 0,
+        adopted_count: 1,
+        local_count: 0,
+        saved_tokens: 28,
+        orig_tokens: 162
+    }, {});
+    assert.match(get('historySummaryBar').textContent, /样本 162 tok \(-17%\)/);
+    assert.doesNotMatch(get('historySummaryBar').textContent, /样本压缩.*->/);
+
+    context.renderHistorySummary({
+        total: 1,
+        proxy_count: 1,
+        compile_count: 0,
+        adopted_count: 0,
+        local_count: 0,
+        saved_tokens: 0,
+        orig_tokens: 162
+    }, {});
+    assert.match(get('historySummaryBar').textContent, /样本 162 tok \(0%\)/);
+
+    // CSS & HTML QA fixes (sticky bottom, narrow tabs, history header, WCAG contrast)
+    assert.match(css, /\[data-theme="dark"\][\s\S]*?--text-3:\s*#858590;/);
+    assert.match(css, /\[data-theme="light"\][\s\S]*?--text-3:\s*#6c6c76;[\s\S]*?--success:\s*#19784c;[\s\S]*?--warning:\s*#945c04;/);
+    assert.match(css, /\.settings-actions\s*\{[\s\S]*?bottom:\s*calc\(-1 \* var\(--page-pb, 48px\)\);/);
+    assert.match(css, /@media\s*\(max-width:\s*960px\)[\s\S]*?--page-pb:\s*36px;[\s\S]*?\.guide-tabs\s*\{[\s\S]*?flex-wrap:\s*nowrap;[\s\S]*?overflow-x:\s*auto;/);
+    assert.match(css, /#viewHistory\s+\.page-heading\s*\{[^}]*max-width:\s*620px;/);
+    assert.match(html, /id="historySearchInput"[^>]*placeholder="搜索角色 \/ 原因 \/ 正文"/);
 });
 
 

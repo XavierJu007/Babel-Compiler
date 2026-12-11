@@ -39,7 +39,14 @@
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ action: 'toggle_redact', enabled })
             });
-        } catch (e) {}
+            document.getElementById('logsError')?.classList.add('hidden');
+        } catch (e) {
+            const box = document.getElementById('logsError');
+            if (box) {
+                box.textContent = `切换凭据脱敏失败：${e.message || '请求异常'}`;
+                box.classList.remove('hidden');
+            }
+        }
     }
 
     async function resetCircuitBreaker() {
@@ -50,7 +57,14 @@
                 body: JSON.stringify({ action: 'reset_circuit' })
             });
             renderCircuitStatus(res.circuit);
-        } catch (e) {}
+            document.getElementById('logsError')?.classList.add('hidden');
+        } catch (e) {
+            const box = document.getElementById('logsError');
+            if (box) {
+                box.textContent = `重置熔断器失败：${e.message || '请求异常'}`;
+                box.classList.remove('hidden');
+            }
+        }
     }
 
     const PROXY_LOG_DEFAULT_PAGE_SIZE = 20;
@@ -1207,30 +1221,35 @@
         grid.className = 'proxy-kpi-grid';
 
         // Card 1: Compression & Savings
+        const formatSavedPct = (saved, orig) => {
+            if (saved <= 0 || orig <= 0) return '0%';
+            const pct = (saved / orig) * 100;
+            const fixed = pct.toFixed(1);
+            return fixed === '0.0' ? '0%' : `-${fixed}%`;
+        };
         const reqTotal = Number(metrics?.requests_total) || 0;
         const adoptedTotal = Number(metrics?.adopted_total) || 0;
         const origSaved = Number(metrics?.adopted_orig_tokens_total) || 0;
         const savedTok = Number(metrics?.adopted_saved_tokens_total) || 0;
-        const savedPct = origSaved > 0 ? ((savedTok / origSaved) * 100).toFixed(1) : '0.0';
+        const savedPctLabel = formatSavedPct(savedTok, origSaved);
         const c1Sub = [{ text: `请求 ${reqTotal} · 采纳 ${adoptedTotal}` }];
         let c1Val = `${fmtNum(savedTok)} tok`;
         let c1Tone = savedTok > 0 ? 'is-ok' : '';
         if (savedTok > 0) {
-            c1Val = `-${savedPct}%`;
-            c1Sub.push({ text: `实省 Token: ${savedTok} (-${savedPct}%)`, tone: 'is-ok' });
+            c1Val = savedPctLabel;
+            c1Sub.push({ text: `实省 Token: ${savedTok} (${savedPctLabel})`, tone: 'is-ok' });
         } else if ((metrics?.dry_run_total || 0) > 0) {
             const dOrig = Number(metrics.dry_run_orig_tokens_total) || 0;
             const dSaved = Number(metrics.dry_run_potential_saved_tokens_total) || 0;
-            const dPct = dOrig > 0 ? ((dSaved / dOrig) * 100).toFixed(1) : '0.0';
-            c1Val = `Dry -${dPct}%`;
+            c1Val = `Dry ${formatSavedPct(dSaved, dOrig)}`;
             c1Tone = 'is-warn';
         }
         if ((metrics?.dry_run_total || 0) > 0) {
             const dOrig = Number(metrics.dry_run_orig_tokens_total) || 0;
             const dSaved = Number(metrics.dry_run_potential_saved_tokens_total) || 0;
-            const dPct = dOrig > 0 ? ((dSaved / dOrig) * 100).toFixed(1) : '0.0';
+            const dPctLabel = formatSavedPct(dSaved, dOrig);
             c1Sub.push({
-                text: `Dry-Run 预计可省: ${dSaved} (-${dPct}%) · 命中 ${metrics.dry_run_would_adopt_total || 0}/${metrics.dry_run_total}`,
+                text: `Dry-Run 预计可省: ${dSaved} (${dPctLabel}) · 命中 ${metrics.dry_run_would_adopt_total || 0}/${metrics.dry_run_total}`,
                 tone: 'is-warn'
             });
         }
