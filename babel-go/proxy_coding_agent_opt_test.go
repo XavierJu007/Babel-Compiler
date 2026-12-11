@@ -80,14 +80,14 @@ func TestAutoRepairLiteralsRescuesChunkAndRespectsSemanticGate(t *testing.T) {
 
 	// 1. Default conservative (AutoRepairLiterals=false) rejects the broken candidate.
 	respOff, errOff := doCompileContext(context.Background(), CompileReq{
-		Text:               srcText,
-		StrictGate:         true,
-		Verify:             true,
-		NoCache:            true,
-		Strategy:           "deep",
+		Text:                  srcText,
+		StrictGate:            true,
+		Verify:                true,
+		NoCache:               true,
+		Strategy:              "deep",
 		SkipAuditIfNotShorter: true,
-		preparedProfile:    &Profile{Name: "repair-test", APIKey: "k", BaseURL: compilerSrv.URL + "/v1/chat/completions", Model: "qwen-test"},
-		preparedConfig:     &Config{},
+		preparedProfile:       &Profile{Name: "repair-test", APIKey: "k", BaseURL: compilerSrv.URL + "/v1/chat/completions", Model: "qwen-test"},
+		preparedConfig:        &Config{},
 	})
 	if errOff == nil || respOff.Validation.Status != "failed" || respOff.Validation.Method != "local_checks" {
 		t.Fatalf("expected strict local_checks failure without auto-repair, got err=%v validation=%+v", errOff, respOff.Validation)
@@ -324,10 +324,10 @@ func TestToolResultDistillationEpochVsAggressiveAndCacheSafety(t *testing.T) {
 	var blocks3 []proxyTextBlock
 	var orig3, comp3 int
 	openAIProxyAdapter.collectBlocks(makeConvPayload(3, false), proxyCollectOptions{
-		skipCacheControl:    true,
-		compressToolResults: true,
-		toolResultDistill:   "epoch",
-		toolResultKeepRecent: 2,
+		skipCacheControl:        true,
+		compressToolResults:     true,
+		toolResultDistill:       "epoch",
+		toolResultKeepRecent:    2,
 		toolResultKeepRecentSet: true,
 	}, &blocks3, &orig3, &comp3)
 	for i, b := range blocks3 {
@@ -340,10 +340,10 @@ func TestToolResultDistillationEpochVsAggressiveAndCacheSafety(t *testing.T) {
 	var blocks5 []proxyTextBlock
 	var orig5, comp5 int
 	openAIProxyAdapter.collectBlocks(makeConvPayload(5, false), proxyCollectOptions{
-		skipCacheControl:    true,
-		compressToolResults: true,
-		toolResultDistill:   "epoch",
-		toolResultKeepRecent: 2,
+		skipCacheControl:        true,
+		compressToolResults:     true,
+		toolResultDistill:       "epoch",
+		toolResultKeepRecent:    2,
 		toolResultKeepRecentSet: true,
 	}, &blocks5, &orig5, &comp5)
 	if len(blocks5) != 5 {
@@ -362,10 +362,10 @@ func TestToolResultDistillationEpochVsAggressiveAndCacheSafety(t *testing.T) {
 	var blocksAgg []proxyTextBlock
 	var origAgg, compAgg int
 	openAIProxyAdapter.collectBlocks(makeConvPayload(3, false), proxyCollectOptions{
-		skipCacheControl:    true,
-		compressToolResults: true,
-		toolResultDistill:   "aggressive",
-		toolResultKeepRecent: 2,
+		skipCacheControl:        true,
+		compressToolResults:     true,
+		toolResultDistill:       "aggressive",
+		toolResultKeepRecent:    2,
 		toolResultKeepRecentSet: true,
 	}, &blocksAgg, &origAgg, &compAgg)
 	for i, b := range blocksAgg {
@@ -378,10 +378,10 @@ func TestToolResultDistillationEpochVsAggressiveAndCacheSafety(t *testing.T) {
 	var blocksKey []proxyTextBlock
 	var origKey, compKey int
 	openAIProxyAdapter.collectBlocks(makeConvPayload(5, true), proxyCollectOptions{
-		skipCacheControl:    true,
-		compressToolResults: true,
-		toolResultDistill:   "epoch",
-		toolResultKeepRecent: 2,
+		skipCacheControl:        true,
+		compressToolResults:     true,
+		toolResultDistill:       "epoch",
+		toolResultKeepRecent:    2,
 		toolResultKeepRecentSet: true,
 	}, &blocksKey, &origKey, &compKey)
 	for i, b := range blocksKey {
@@ -576,5 +576,193 @@ func TestCompressToolDescriptionsEndToEndCompileWithPolicy(t *testing.T) {
 	forwardedDesc := upstreamBody["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)["description"].(string)
 	if forwardedDesc != toolDescShort {
 		t.Fatalf("expected upstream to receive compressed tool description %q, got %q", toolDescShort, forwardedDesc)
+	}
+}
+
+func TestToolSchemaPruningParityAndTokenInflationGuard(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	// 1. Cross-protocol tool-description & schema pruning parity (OpenAI Chat, OpenAI Responses, Anthropic, Gemini parameters + parametersJsonSchema).
+	longPropDesc := "Please   note   that   in   order   to   resolve   relative   workspace   paths   safely,   always   provide   a   clean   repository-relative   path."
+	makeRichSchema := func() map[string]any {
+		return map[string]any{
+			"$schema":     "https://json-schema.org/draft/2020-12/schema",
+			"type":        "object",
+			"description": "",
+			"examples":    []any{},
+			"required":    []any{},
+			"deprecated":  false,
+			"properties": map[string]any{
+				"path": map[string]any{"type": "string", "title": "", "description": longPropDesc},
+			},
+			"patternProperties": map[string]any{
+				"^x_": map[string]any{"type": "string", "nullable": false, "description": longPropDesc},
+			},
+			"dependentSchemas": map[string]any{
+				"path": map[string]any{"type": "object", "readOnly": false, "description": longPropDesc},
+			},
+		}
+	}
+
+	protoPayloads := []struct {
+		name     string
+		protocol string
+		payload  map[string]any
+		wantBlks int
+	}{
+		{
+			name:     "openai_chat",
+			protocol: "openai",
+			payload: map[string]any{
+				"tools": []any{map[string]any{"type": "function", "function": map[string]any{"name": "read_file", "description": longPropDesc, "parameters": makeRichSchema()}}},
+			},
+			wantBlks: 4,
+		},
+		{
+			name:     "openai_responses",
+			protocol: "openai",
+			payload: map[string]any{
+				"tools": []any{map[string]any{"type": "function", "name": "read_file", "description": longPropDesc, "parameters": makeRichSchema()}},
+			},
+			wantBlks: 4,
+		},
+		{
+			name:     "anthropic",
+			protocol: "anthropic",
+			payload: map[string]any{
+				"tools": []any{map[string]any{"name": "read_file", "description": longPropDesc, "input_schema": makeRichSchema()}},
+			},
+			wantBlks: 4,
+		},
+		{
+			name:     "gemini_parameters_and_parametersJsonSchema",
+			protocol: "gemini",
+			payload: map[string]any{
+				"tools": []any{map[string]any{
+					"functionDeclarations": []any{
+						map[string]any{"name": "read_file", "description": longPropDesc, "parameters": makeRichSchema()},
+						map[string]any{"name": "write_file", "description": longPropDesc, "parametersJsonSchema": makeRichSchema()},
+					},
+				}},
+			},
+			wantBlks: 8,
+		},
+	}
+
+	for _, tc := range protoPayloads {
+		t.Run(tc.name, func(t *testing.T) {
+			tools := tc.payload["tools"].([]any)
+			var blocks []proxyTextBlock
+			var estOrig, estComp int
+			if tc.protocol == "gemini" {
+				var prot bool
+				collectGeminiToolsBlocks(context.Background(), tools, false, true, "o200k_base", &prot, &blocks, &estOrig, &estComp)
+			} else {
+				_ = collectToolsBlocksWithPolicy(context.Background(), tools, true, true, "o200k_base", &blocks, &estOrig, &estComp)
+			}
+			if len(blocks) != tc.wantBlks {
+				t.Fatalf("%s: expected %d collected description blocks (including patternProperties/dependentSchemas), got %d", tc.name, tc.wantBlks, len(blocks))
+			}
+
+			var estOnlyOrig, estOnlyComp int
+			estimateToolsDescriptionsTokensWithContext(context.Background(), tools, "o200k_base", &estOnlyOrig, &estOnlyComp)
+			if estOnlyOrig <= 0 || estOnlyOrig != estOnlyComp {
+				t.Fatalf("%s: unexpected estimateToolsDescriptionsTokensWithContext: %d vs %d", tc.name, estOnlyOrig, estOnlyComp)
+			}
+
+			origTok, savedTok, beforeJSON, afterJSON, ok := compactUnprotectedToolSchemasDetailsWithOptions(tc.protocol, tc.payload, true, true, "o200k_base", true)
+			if !ok || savedTok <= 0 || origTok <= savedTok {
+				t.Fatalf("%s: expected schema+description pruning savings, got ok=%v orig=%d saved=%d", tc.name, ok, origTok, savedTok)
+			}
+			if strings.Contains(afterJSON, `"deprecated":false`) || strings.Contains(afterJSON, `"examples":[]`) || strings.Contains(afterJSON, `"nullable":false`) || strings.Contains(afterJSON, `"readOnly":false`) {
+				t.Fatalf("%s: expected zero-semantics schema boilerplate pruned, got %s", tc.name, afterJSON)
+			}
+			if !strings.Contains(afterJSON, `"$schema"`) || len(afterJSON) >= len(beforeJSON) {
+				t.Fatalf("%s: expected $schema preserved and output shorter", tc.name)
+			}
+		})
+	}
+
+	// 2. Non-inflation guard in compileProxyBlocksWithPolicy / translatePrecompiledToolResultBlock.
+	origText := "short payload that must never be inflated by any candidate"
+	origTok := countProxyTokens(origText, "o200k_base")
+	inflatedCandidate := strings.Repeat("inflated replacement tokens ", 8)
+	inflatedTok := countProxyTokens(inflatedCandidate, "o200k_base")
+	if inflatedTok <= origTok {
+		t.Fatalf("test setup error: expected inflatedTok > origTok")
+	}
+	applied := false
+	current := origText
+	blocks := []proxyTextBlock{
+		{
+			role:                 "tool_result",
+			text:                 origText,
+			localOnly:            true,
+			apply:                func(v string) { applied = true; current = v },
+			precompiled:          inflatedCandidate,
+			precompiledOrigTok:   origTok,
+			precompiledCompTok:   inflatedTok,
+			precompiledDistilled: false,
+		},
+	}
+	var logIDs []string
+	var estOrig, estComp int
+	prof := Profile{Name: "p", Model: "m", TokenEncoding: "o200k_base"}
+	mutated, repOrig, repSaved, compactedCnt, distilledCnt := compileProxyBlocksWithPolicy(
+		context.Background(), "openai", blocks, prof, getDialect(defaultDialectName), nil, nil, &logIDs, &estOrig, &estComp, false, false, nil,
+	)
+	if mutated || applied || current != origText || repOrig != 0 || repSaved != 0 || compactedCnt != 0 || distilledCnt != 0 {
+		t.Fatalf("expected inflated candidate rejected: mutated=%v applied=%v orig=%d saved=%d compacted=%d distilled=%d",
+			mutated, applied, repOrig, repSaved, compactedCnt, distilledCnt)
+	}
+	if estOrig != origTok || estComp != origTok {
+		t.Fatalf("expected estOrig/estComp unchanged (%d), got estOrig=%d estComp=%d", origTok, estOrig, estComp)
+	}
+
+	// 3. Epoch-mode duplicate elision marks toolDistilled=true only for epoch-eligible turns and keeps accurate counters.
+	largeDup := makeNumberedGoSourceToolOutput(180)
+	epochPayload := map[string]any{
+		"model": "gpt-4o-mini",
+		"messages": []any{
+			map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "e1", "type": "function"}}},
+			map[string]any{"role": "tool", "tool_call_id": "e1", "content": largeDup},
+			map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "e2", "type": "function"}}},
+			map[string]any{"role": "tool", "tool_call_id": "e2", "content": makeNumberedGoSourceToolOutput(181)},
+			map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "e3", "type": "function"}}},
+			map[string]any{"role": "tool", "tool_call_id": "e3", "content": makeNumberedGoSourceToolOutput(182)},
+			map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "e4", "type": "function"}}},
+			map[string]any{"role": "tool", "tool_call_id": "e4", "content": largeDup},
+			map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "e_recent", "type": "function"}}},
+			map[string]any{"role": "tool", "tool_call_id": "e_recent", "content": "recent verbatim turn"},
+		},
+	}
+	var eBlocks []proxyTextBlock
+	var eEstOrig, eEstComp int
+	openAIProxyAdapter.collectBlocks(epochPayload, proxyCollectOptions{
+		skipCacheControl:        true,
+		compressToolResults:     true,
+		toolResultDistill:       "epoch",
+		toolResultKeepRecent:    2,
+		toolResultKeepRecentSet: true,
+		tokenEncoding:           "o200k_base",
+	}, &eBlocks, &eEstOrig, &eEstComp)
+	var eLogIDs []string
+	eMut, _, eSaved, eCompCnt, eDistCnt := compileProxyBlocksWithPolicy(
+		context.Background(), "openai", eBlocks, prof, getDialect(defaultDialectName), nil, nil, &eLogIDs, &eEstOrig, &eEstComp, false, false, nil,
+	)
+	if !eMut || eSaved <= 0 || eCompCnt != 4 || eDistCnt != 4 {
+		t.Fatalf("expected all 4 epoch-1 blocks compacted & distilled (with e1 deduped to e4), got mut=%v saved=%d comp=%d dist=%d",
+			eMut, eSaved, eCompCnt, eDistCnt)
+	}
+	eMsgs := epochPayload["messages"].([]any)
+	e1Out := eMsgs[1].(map[string]any)["content"].(string)
+	e4Out := eMsgs[7].(map[string]any)["content"].(string)
+	if !strings.Contains(e1Out, "[Babel 历史工具输出蒸馏：") || !strings.Contains(e1Out, "call_id=e4 turn=4") {
+		t.Fatalf("expected e1 deduped with distill prefix referencing e4 turn=4, got %q", e1Out)
+	}
+	if !strings.Contains(e4Out, "[Babel 历史工具输出蒸馏：保留首尾与结构签名") {
+		t.Fatalf("expected newest copy e4 structurally distilled (not deduped), got %q", e4Out)
 	}
 }

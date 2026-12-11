@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -709,4 +710,357 @@ func TestCollapseUnmaskedInlineSpacesFastPathAndToolResultANSIFastPath(t *testin
 	if chOSC || outOSC != oscURL {
 		t.Fatalf("expected OSC URL invariant to prevent silent URL drop, got ch=%v out=%q", chOSC, outOSC)
 	}
+}
+
+func TestProxyDuplicateToolResultElisionAcrossProtocols(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	proxyPolicyMu.Lock()
+	proxyCompressToolResults = true
+	proxySkipCacheControl = true
+	proxyLocalFastPath = true
+	proxyToolResultKeepRecent = 2
+	proxyValidationCacheTTL = 10 * time.Minute
+	proxyAsyncWarmup = false
+	proxyPolicyMu.Unlock()
+
+	var repeatedFile strings.Builder
+	for i := 1; i <= 40; i++ {
+		fmt.Fprintf(&repeatedFile, "%d: func verifyTokenStep%02d(tok string) bool { return len(tok) > %d }\n", i, i, i%7)
+	}
+	dupPayload := repeatedFile.String()
+	recentDifferent := "latest unique test summary line\n{\n  \"status\": \"ok\",\n  \"passed\": 12\n}"
+	smallDup := "short status line ok" + strings.Repeat(" ok", 28) // ~104 bytes: cannot save >= 80 bytes over ~100B back-ref
+
+	t.Run("all_four_protocols_elide_older_duplicates_and_keep_newest", func(t *testing.T) {
+		var captured map[string]any
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&captured)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "ok"}}},
+				"usage":   map[string]any{"prompt_tokens": 100, "input_tokens": 100},
+			})
+		}))
+		defer upstream.Close()
+		if err := writeConfigFile(Config{
+			ActiveProfile: "default",
+			Profiles: map[string]Profile{
+				"default": {
+					Name:          "default",
+					BaseURL:       upstream.URL + "/v1/chat/completions",
+					UpstreamURL:   upstream.URL,
+					APIKey:        "k",
+					Model:         "gpt-4o-mini",
+					TokenEncoding: "o200k_base",
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. OpenAI Chat: 3 copies of dupPayload (turns 1, 2, 3) + smallDup (turns 4, 5) + recentDifferent (turn 6, keep_recent=2).
+		proxyMetrics.toolResultCompactedTotal.Store(0)
+		chatRaw, _ := json.Marshal(map[string]any{
+			"model": "gpt-4o-mini",
+			"messages": []any{
+				map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": "{}"}}}},
+				map[string]any{"role": "tool", "tool_call_id": "c1", "content": dupPayload},
+				map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c2", "type": "function", "function": map[string]any{"name": "read_file", "arguments": "{}"}}}},
+				map[string]any{"role": "tool", "tool_call_id": "c2", "content": dupPayload},
+				map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c3", "type": "function", "function": map[string]any{"name": "read_file", "arguments": "{}"}}}},
+				map[string]any{"role": "tool", "tool_call_id": "c3", "content": dupPayload},
+				map[string]any{"role": "tool", "tool_call_id": "c4", "content": smallDup},
+				map[string]any{"role": "tool", "tool_call_id": "c5", "content": smallDup},
+				map[string]any{"role": "assistant", "content": "checking"},
+				map[string]any{"role": "tool", "tool_call_id": "c6", "content": recentDifferent},
+			},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(chatRaw)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer user-key")
+		rec := httptest.NewRecorder()
+		openAIProxyHandler(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("chat status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		msgs := captured["messages"].([]any)
+		for _, idx := range []int{1, 3} {
+			got := msgs[idx].(map[string]any)["content"].(string)
+			if !strings.Contains(got, "[Babel duplicate tool_result omitted:") || !strings.Contains(got, "call_id=c3") || !strings.Contains(got, "sha256:") {
+				t.Fatalf("expected older duplicate at msg[%d] elided with back-ref to c3, got %q", idx, got)
+			}
+		}
+		if gotNewest := msgs[5].(map[string]any)["content"].(string); gotNewest != dupPayload {
+			t.Fatalf("expected newest duplicate at msg[5] kept intact even with validation cache enabled, got %q", gotNewest)
+		}
+		if gotSmall := msgs[6].(map[string]any)["content"].(string); gotSmall != smallDup {
+			t.Fatalf("expected small duplicate (<80B net savings) not to be replaced, got %q", gotSmall)
+		}
+		if gotRecent := msgs[9].(map[string]any)["content"].(string); gotRecent != recentDifferent {
+			t.Fatalf("expected keep_recent turn untouched, got %q", gotRecent)
+		}
+		if got := proxyMetrics.toolResultCompactedTotal.Load(); got < 2 {
+			t.Fatalf("expected tool_result_compacted_total >= 2 for 2 elided duplicates, got %d", got)
+		}
+
+		// 2. OpenAI Responses: older copy outside keep_recent, newer copy INSIDE keep_recent stays verbatim!
+		respRaw, _ := json.Marshal(map[string]any{
+			"model": "gpt-5",
+			"input": []any{
+				map[string]any{"type": "function_call", "call_id": "r1", "name": "read_file", "arguments": "{}"},
+				map[string]any{"type": "function_call_output", "call_id": "r1", "output": dupPayload},
+				map[string]any{"type": "message", "role": "assistant", "content": "mid"},
+				map[string]any{"type": "function_call", "call_id": "r2", "name": "read_file", "arguments": "{}"},
+				map[string]any{"type": "function_call_output", "call_id": "r2", "output": dupPayload},
+			},
+		})
+		rReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(respRaw)))
+		rReq.Header.Set("Content-Type", "application/json")
+		rReq.Header.Set("Authorization", "Bearer user-key")
+		rRec := httptest.NewRecorder()
+		openAIResponsesProxyHandler(rRec, rReq)
+		if rRec.Code != http.StatusOK {
+			t.Fatalf("responses status=%d body=%s", rRec.Code, rRec.Body.String())
+		}
+		inputs := captured["input"].([]any)
+		if rOut0 := inputs[1].(map[string]any)["output"].(string); !strings.Contains(rOut0, "call_id=r2") || !strings.Contains(rOut0, "turn=2") {
+			t.Fatalf("expected older responses output elided referencing r2 turn=2, got %q", rOut0)
+		}
+		if rOutNewest := inputs[4].(map[string]any)["output"].(string); rOutNewest != dupPayload {
+			t.Fatalf("expected recent responses output kept byte-identical")
+		}
+
+		// 3. Anthropic Messages: array content & string content across turns.
+		anthRaw, _ := json.Marshal(map[string]any{
+			"model": "claude-sonnet-4",
+			"messages": []any{
+				map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "a1", "name": "read_file", "input": map[string]any{}}}},
+				map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "a1", "content": []any{map[string]any{"type": "text", "text": dupPayload}}}}},
+				map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "a2", "name": "read_file", "input": map[string]any{}}}},
+				map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "a2", "content": dupPayload}}},
+				map[string]any{"role": "assistant", "content": "ok"},
+				map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "a3", "content": recentDifferent}}},
+			},
+		})
+		aReq := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(string(anthRaw)))
+		aReq.Header.Set("Content-Type", "application/json")
+		aReq.Header.Set("x-api-key", "ant-key")
+		aRec := httptest.NewRecorder()
+		anthropicProxyHandler(aRec, aReq)
+		if aRec.Code != http.StatusOK {
+			t.Fatalf("anthropic status=%d body=%s", aRec.Code, aRec.Body.String())
+		}
+		aMsgs := captured["messages"].([]any)
+		aOld := aMsgs[1].(map[string]any)["content"].([]any)[0].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+		aNewest := aMsgs[3].(map[string]any)["content"].([]any)[0].(map[string]any)["content"].(string)
+		if !strings.Contains(aOld, "call_id=a2") || !strings.Contains(aOld, "turn=2") {
+			t.Fatalf("expected older anthropic tool_result elided referencing a2 turn=2, got %q", aOld)
+		}
+		if aNewest != dupPayload {
+			t.Fatalf("expected newest anthropic tool_result kept intact, got %q", aNewest)
+		}
+
+		// 4. Gemini v1beta: functionResponse without id uses tool name + turn index.
+		gemRaw, _ := json.Marshal(map[string]any{
+			"contents": []any{
+				map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "read_file", "args": map[string]any{}}}}},
+				map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "read_file", "response": map[string]any{"output": dupPayload}}}}},
+				map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "read_file", "args": map[string]any{}}}}},
+				map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "read_file", "response": map[string]any{"output": dupPayload}}}}},
+				map[string]any{"role": "model", "parts": []any{map[string]any{"text": "done"}}},
+				map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "run_tests", "response": map[string]any{"output": recentDifferent}}}}},
+			},
+		})
+		gReq := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-2.5-flash:generateContent", strings.NewReader(string(gemRaw)))
+		gReq.Header.Set("Content-Type", "application/json")
+		gReq.Header.Set("x-goog-api-key", "gem-key")
+		gRec := httptest.NewRecorder()
+		geminiRouteHandler(gRec, gReq)
+		if gRec.Code != http.StatusOK {
+			t.Fatalf("gemini status=%d body=%s", gRec.Code, gRec.Body.String())
+		}
+		gContents := captured["contents"].([]any)
+		gOld := gContents[1].(map[string]any)["parts"].([]any)[0].(map[string]any)["functionResponse"].(map[string]any)["response"].(map[string]any)["output"].(string)
+		gNewest := gContents[3].(map[string]any)["parts"].([]any)[0].(map[string]any)["functionResponse"].(map[string]any)["response"].(map[string]any)["output"].(string)
+		if !strings.Contains(gOld, "tool=read_file turn=2") {
+			t.Fatalf("expected older gemini functionResponse elided referencing tool=read_file turn=2, got %q", gOld)
+		}
+		if gNewest != dupPayload {
+			t.Fatalf("expected newest gemini functionResponse kept intact, got %q", gNewest)
+		}
+	})
+
+	t.Run("cache_prefixes_and_keep_recent_and_dryrun_and_error_guards", func(t *testing.T) {
+		var upstreamStatus int = http.StatusOK
+		var rawCaptured string
+		var captured map[string]any
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			rawCaptured = string(b)
+			_ = json.Unmarshal(b, &captured)
+			w.WriteHeader(upstreamStatus)
+			_ = json.NewEncoder(w).Encode(map[string]any{"usage": map[string]any{"prompt_tokens": 50}})
+		}))
+		defer upstream.Close()
+		if err := writeConfigFile(Config{
+			ActiveProfile: "default",
+			Profiles: map[string]Profile{
+				"default": {Name: "default", BaseURL: upstream.URL + "/v1/chat/completions", UpstreamURL: upstream.URL, APIKey: "k", Model: "gpt-4o-mini", TokenEncoding: "o200k_base"},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// a) OpenAI prompt_cache_key protects all historical turns from duplicate elision.
+		rawCacheKey, _ := json.Marshal(map[string]any{
+			"model":            "gpt-4o-mini",
+			"prompt_cache_key": "session-key-1",
+			"messages": []any{
+				map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": "{}"}}}},
+				map[string]any{"role": "tool", "tool_call_id": "c1", "content": dupPayload},
+				map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c2", "type": "function", "function": map[string]any{"name": "read_file", "arguments": "{}"}}}},
+				map[string]any{"role": "tool", "tool_call_id": "c2", "content": dupPayload},
+				map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c3", "type": "function", "function": map[string]any{"name": "run_tests", "arguments": "{}"}}}},
+				map[string]any{"role": "tool", "tool_call_id": "c3", "content": recentDifferent},
+			},
+		})
+		reqKey := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(rawCacheKey)))
+		reqKey.Header.Set("Content-Type", "application/json")
+		reqKey.Header.Set("Authorization", "Bearer k")
+		recKey := httptest.NewRecorder()
+		openAIProxyHandler(recKey, reqKey)
+		if recKey.Code != http.StatusOK || captured["messages"].([]any)[1].(map[string]any)["content"] != dupPayload {
+			t.Fatalf("expected prompt_cache_key to block duplicate elision")
+		}
+
+		// b) Gemini cachedContent protects all functionResponses from duplicate elision.
+		rawGemCached, _ := json.Marshal(map[string]any{
+			"cachedContent": "cachedContents/abc",
+			"contents": []any{
+				map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "read_file", "args": map[string]any{}}}}},
+				map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "read_file", "response": map[string]any{"output": dupPayload}}}}},
+				map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "read_file", "args": map[string]any{}}}}},
+				map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "read_file", "response": map[string]any{"output": dupPayload}}}}},
+				map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "run_tests", "args": map[string]any{}}}}},
+				map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "run_tests", "response": map[string]any{"output": recentDifferent}}}}},
+			},
+		})
+		reqGemC := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-2.5-flash:generateContent", strings.NewReader(string(rawGemCached)))
+		reqGemC.Header.Set("Content-Type", "application/json")
+		reqGemC.Header.Set("x-goog-api-key", "gem-key")
+		recGemC := httptest.NewRecorder()
+		geminiRouteHandler(recGemC, reqGemC)
+		if recGemC.Code != http.StatusOK {
+			t.Fatalf("gemini cachedContent status=%d", recGemC.Code)
+		}
+		gOut0 := captured["contents"].([]any)[1].(map[string]any)["parts"].([]any)[0].(map[string]any)["functionResponse"].(map[string]any)["response"].(map[string]any)["output"]
+		if gOut0 != dupPayload {
+			t.Fatalf("expected cachedContent to protect gemini functionResponse from duplicate elision")
+		}
+
+		// c) Anthropic nested cache_control inside tool_result protects prefix; later uncached duplicates still elide.
+		rawAnthCC, _ := json.Marshal(map[string]any{
+			"model": "claude-sonnet-4",
+			"messages": []any{
+				map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "t0", "name": "read_file", "input": map[string]any{}}}},
+				map[string]any{"role": "user", "content": []any{
+					map[string]any{"type": "tool_result", "tool_use_id": "t0", "content": []any{map[string]any{"type": "text", "text": dupPayload, "cache_control": map[string]any{"type": "ephemeral"}}}},
+				}},
+				map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "t1", "name": "read_file", "input": map[string]any{}}}},
+				map[string]any{"role": "user", "content": []any{
+					map[string]any{"type": "tool_result", "tool_use_id": "t1", "content": dupPayload},
+				}},
+				map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "t2", "name": "read_file", "input": map[string]any{}}}},
+				map[string]any{"role": "user", "content": []any{
+					map[string]any{"type": "tool_result", "tool_use_id": "t2", "content": dupPayload},
+				}},
+				map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "t3", "name": "run_tests", "input": map[string]any{}}}},
+				map[string]any{"role": "user", "content": []any{
+					map[string]any{"type": "tool_result", "tool_use_id": "t3", "content": recentDifferent},
+				}},
+			},
+		})
+		reqAnthCC := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(string(rawAnthCC)))
+		reqAnthCC.Header.Set("Content-Type", "application/json")
+		reqAnthCC.Header.Set("x-api-key", "ant-key")
+		recAnthCC := httptest.NewRecorder()
+		anthropicProxyHandler(recAnthCC, reqAnthCC)
+		if recAnthCC.Code != http.StatusOK {
+			t.Fatalf("anthropic cache_control status=%d", recAnthCC.Code)
+		}
+		aCCMsgs := captured["messages"].([]any)
+		aCC0 := aCCMsgs[1].(map[string]any)["content"].([]any)[0].(map[string]any)["content"].([]any)[0].(map[string]any)["text"]
+		aCC1 := aCCMsgs[3].(map[string]any)["content"].([]any)[0].(map[string]any)["content"].(string)
+		aCC2 := aCCMsgs[5].(map[string]any)["content"].([]any)[0].(map[string]any)["content"].(string)
+		if aCC0 != dupPayload {
+			t.Fatalf("expected nested cache_control tool_result t0 untouched")
+		}
+		if !strings.Contains(aCC1, "call_id=t2") {
+			t.Fatalf("expected uncached duplicate t1 after breakpoint elided to t2, got %q", aCC1)
+		}
+		if aCC2 != dupPayload {
+			t.Fatalf("expected newest uncached copy t2 untouched")
+		}
+
+		// d) Duplicates BOTH inside keep_recent must never elide each other.
+		rawKeepRecent, _ := json.Marshal(map[string]any{
+			"model": "gpt-4o-mini",
+			"messages": []any{
+				map[string]any{"role": "assistant", "content": "go"},
+				map[string]any{"role": "tool", "tool_call_id": "k1", "content": dupPayload},
+				map[string]any{"role": "tool", "tool_call_id": "k2", "content": dupPayload},
+			},
+		})
+		reqKR := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(rawKeepRecent)))
+		reqKR.Header.Set("Content-Type", "application/json")
+		reqKR.Header.Set("Authorization", "Bearer k")
+		recKR := httptest.NewRecorder()
+		openAIProxyHandler(recKR, reqKR)
+		if recKR.Code != http.StatusOK {
+			t.Fatalf("keep_recent status=%d", recKR.Code)
+		}
+		krMsgs := captured["messages"].([]any)
+		if krMsgs[1].(map[string]any)["content"] != dupPayload || krMsgs[2].(map[string]any)["content"] != dupPayload {
+			t.Fatalf("expected duplicates inside keep_recent=2 batch to remain untouched")
+		}
+
+		// e) Dry-run observes potential savings without mutating bytes or incrementing counters; upstream 500 does not book counters.
+		proxyMetrics.toolResultCompactedTotal.Store(0)
+		rawDry, _ := json.Marshal(map[string]any{
+			"model": "gpt-4o-mini",
+			"messages": []any{
+				map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "d1", "type": "function", "function": map[string]any{"name": "read_file", "arguments": "{}"}}}},
+				map[string]any{"role": "tool", "tool_call_id": "d1", "content": dupPayload},
+				map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "d2", "type": "function", "function": map[string]any{"name": "read_file", "arguments": "{}"}}}},
+				map[string]any{"role": "tool", "tool_call_id": "d2", "content": dupPayload},
+				map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "d3", "type": "function", "function": map[string]any{"name": "run_tests", "arguments": "{}"}}}},
+				map[string]any{"role": "tool", "tool_call_id": "d3", "content": recentDifferent},
+			},
+		})
+		reqDry := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(rawDry)))
+		reqDry.Header.Set("Content-Type", "application/json")
+		reqDry.Header.Set("Authorization", "Bearer k")
+		reqDry.Header.Set("X-Babel-Dry-Run", "true")
+		recDry := httptest.NewRecorder()
+		openAIProxyHandler(recDry, reqDry)
+		if recDry.Code != http.StatusOK || rawCaptured != string(rawDry) {
+			t.Fatalf("dry-run mutated body or failed: code=%d", recDry.Code)
+		}
+		if recDry.Header().Get("X-Babel-Dry-Run-Saved-Tokens") == "" || proxyMetrics.toolResultCompactedTotal.Load() != 0 {
+			t.Fatalf("expected dry-run header without incrementing compacted total, header=%q count=%d",
+				recDry.Header().Get("X-Babel-Dry-Run-Saved-Tokens"), proxyMetrics.toolResultCompactedTotal.Load())
+		}
+
+		upstreamStatus = http.StatusInternalServerError
+		reqErr := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(rawDry)))
+		reqErr.Header.Set("Content-Type", "application/json")
+		reqErr.Header.Set("Authorization", "Bearer k")
+		recErr := httptest.NewRecorder()
+		openAIProxyHandler(recErr, reqErr)
+		if recErr.Code != http.StatusInternalServerError || proxyMetrics.toolResultCompactedTotal.Load() != 0 {
+			t.Fatalf("expected failed upstream not to book toolResultCompactedTotal, code=%d count=%d", recErr.Code, proxyMetrics.toolResultCompactedTotal.Load())
+		}
+	})
 }

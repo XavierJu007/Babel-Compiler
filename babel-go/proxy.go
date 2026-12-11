@@ -167,13 +167,15 @@ const (
 )
 
 var (
-	toolResultMemoMu    sync.Mutex
-	toolResultMemoCache = newTTLLRU[string, toolResultMemoEntry](toolResultMemoCapacity)
+	toolResultMemoMu        sync.Mutex
+	toolResultMemoCache     = newTTLLRU[string, toolResultMemoEntry](toolResultMemoCapacity)
+	toolResultDedupLogCache = newTTLLRU[string, struct{}](toolResultMemoCapacity)
 )
 
 func resetToolResultMemoCache() {
 	toolResultMemoMu.Lock()
 	toolResultMemoCache.Reset()
+	toolResultDedupLogCache.Reset()
 	toolResultMemoMu.Unlock()
 }
 
@@ -248,6 +250,9 @@ func translateToolResultBlockWithMode(ctx context.Context, protocol, role, text 
 	}
 
 	if !changed || strings.TrimSpace(localComp) == "" || compTok >= origTok {
+		if origTok <= 0 {
+			origTok = countProxyTokens(text, p.TokenEncoding)
+		}
 		return text, "", origTok, origTok, false, false
 	}
 	compacted := !dryRun
@@ -829,13 +834,17 @@ func proxyCachedAdoptionWithOptions(protocol, role, text string, p Profile, dial
 // proxyTextBlock 是一个待编译文本槽位。apply 在全部并发结果就绪后才执行，
 // 因此所有对请求 payload 的写入都发生在同一 goroutine，不存在并发写 map。
 type proxyTextBlock struct {
-	role        string
-	text        string
-	reqKeywords []string
-	apply       func(string)
-	localOnly   bool
-	distillMode string
-	minRunes    int
+	role                 string
+	text                 string
+	reqKeywords          []string
+	apply                func(string)
+	localOnly            bool
+	distillMode          string
+	minRunes             int
+	precompiled          string
+	precompiledOrigTok   int
+	precompiledCompTok   int
+	precompiledDistilled bool
 }
 
 type proxyBlockResult struct {
@@ -858,7 +867,70 @@ type proxyBlockDedupKey struct {
 	distillMode string
 	minRunes    int
 	kwKey       string
+	precompiled string
 	text        string
+}
+
+func translatePrecompiledToolResultBlock(protocol string, b proxyTextBlock, p Profile, dialect Dialect, domains []string, dryRun bool) proxyBlockResult {
+	origTok := b.precompiledOrigTok
+	if origTok <= 0 {
+		origTok = countProxyTokens(b.text, p.TokenEncoding)
+	}
+	compTok := b.precompiledCompTok
+	if compTok <= 0 {
+		compTok = countProxyTokens(b.precompiled, p.TokenEncoding)
+	}
+	if strings.TrimSpace(b.precompiled) == "" || compTok >= origTok {
+		return proxyBlockResult{compiled: b.text, origTok: origTok, compTok: origTok}
+	}
+	startedAt := time.Now()
+	proxyMetrics.localFastTotal.Add(1)
+
+	logKey := makeToolResultMemoKey(p.TokenEncoding, "dedup:"+protocol+":"+b.precompiled, nil, b.text)
+	toolResultMemoMu.Lock()
+	_, alreadyLogged := toolResultDedupLogCache.Get(logKey)
+	if !alreadyLogged {
+		toolResultDedupLogCache.Put(logKey, struct{}{}, toolResultMemoTTL)
+	}
+	toolResultMemoMu.Unlock()
+
+	logID := ""
+	if !alreadyLogged {
+		ratio, kind, enc := formatLocalFastRatio(origTok, compTok, p.TokenEncoding)
+		logID = fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
+		decision := "local_fast"
+		strategy := "tool_result_dedup"
+		reason := "历史工具输出跨轮去重（<1ms），相同重复输出折叠为较新调用引用"
+		if b.precompiledDistilled {
+			strategy = "tool_result_distill"
+			reason = "历史工具输出结构化蒸馏（<1ms），重复输出折叠为较新调用引用"
+		}
+		if dryRun {
+			decision = "dry_run_would_adopt"
+			reason = "Dry-Run 观察模式：" + reason + "，实际已原样转发原文"
+		}
+		appendProxyLog(ProxyLog{
+			ID: logID, Timestamp: time.Now().Format("15:04:05"),
+			Protocol: protocol, Dialect: dialect.Name, Domains: domains, Role: b.role,
+			Original: b.text, Compiled: b.precompiled,
+			Decision:            decision,
+			Reason:              reason,
+			Ratio:               ratio,
+			MeasurementKind:     kind,
+			MeasurementEncoding: enc,
+			ValidationMethod:    "local_fast",
+			ElapsedMs:           time.Since(startedAt).Milliseconds(),
+			Strategy:            strategy,
+		})
+	}
+	return proxyBlockResult{
+		compiled:      b.precompiled,
+		logID:         logID,
+		origTok:       origTok,
+		compTok:       compTok,
+		toolCompacted: !dryRun,
+		toolDistilled: b.precompiledDistilled && !dryRun,
+	}
 }
 
 func runProxyBlockTranslations(ctx context.Context, protocol string, blocks []proxyTextBlock, p Profile, dialect Dialect, domains []string, preloadedCfg *Config, dryRun bool) ([]proxyBlockResult, bool) {
@@ -873,6 +945,9 @@ func runProxyBlockTranslationsWithPolicy(ctx context.Context, protocol string, b
 	translateOne := func(b proxyTextBlock) proxyBlockResult {
 		if ctx != nil && ctx.Err() != nil {
 			return proxyBlockResult{compiled: b.text}
+		}
+		if b.precompiled != "" {
+			return translatePrecompiledToolResultBlock(protocol, b, p, dialect, domains, dryRun)
 		}
 		if b.localOnly {
 			comp, id, oTok, cTok, compacted, distilled := translateToolResultBlockWithMode(ctx, protocol, b.role, b.text, p, dialect, domains, b.reqKeywords, b.distillMode, dryRun)
@@ -956,30 +1031,27 @@ func compileProxyBlocksWithPolicy(ctx context.Context, protocol string, blocks [
 	toolDistilledCount := 0
 	applyResult := func(b proxyTextBlock, r proxyBlockResult, mutated *bool, origTokens, savedTokens *int) {
 		*estOrig += r.origTok
-		if dryRun {
+		if dryRun || r.compiled == b.text || r.compTok >= r.origTok {
 			*estComp += r.origTok
 		} else {
 			*estComp += r.compTok
 		}
-		if r.compiled != b.text {
-			if saved := r.origTok - r.compTok; saved > 0 {
-				*origTokens += r.origTok
-				*savedTokens += saved
-				if !dryRun {
-					if r.toolCompacted {
-						toolCompactedCount++
-					}
-					if r.toolDistilled {
-						toolDistilledCount++
-					}
-					if pendingRoleSavings != nil {
-						*pendingRoleSavings = append(*pendingRoleSavings, proxyRoleSaving{role: b.role, orig: r.origTok, saved: saved})
-					} else {
-						recordProxyRoleSavings(b.role, r.origTok, saved)
-					}
-				}
-			}
+		if r.compiled != b.text && r.origTok > r.compTok {
+			saved := r.origTok - r.compTok
+			*origTokens += r.origTok
+			*savedTokens += saved
 			if !dryRun {
+				if r.toolCompacted {
+					toolCompactedCount++
+				}
+				if r.toolDistilled {
+					toolDistilledCount++
+				}
+				if pendingRoleSavings != nil {
+					*pendingRoleSavings = append(*pendingRoleSavings, proxyRoleSaving{role: b.role, orig: r.origTok, saved: saved})
+				} else {
+					recordProxyRoleSavings(b.role, r.origTok, saved)
+				}
 				b.apply(r.compiled)
 				*mutated = true
 			}
@@ -1002,7 +1074,7 @@ func compileProxyBlocksWithPolicy(ctx context.Context, protocol string, blocks [
 				sort.Strings(kws)
 				kwKey = strings.Join(kws, "\x00")
 			}
-			key := proxyBlockDedupKey{localOnly: b.localOnly, distillMode: b.distillMode, minRunes: b.minRunes, kwKey: kwKey, text: b.text}
+			key := proxyBlockDedupKey{localOnly: b.localOnly, distillMode: b.distillMode, minRunes: b.minRunes, kwKey: kwKey, precompiled: b.precompiled, text: b.text}
 			if gIdx, exists := groupIdxByKey[key]; exists {
 				if groups[gIdx].rep.role == "user" && b.role != "user" {
 					groups[gIdx].rep.role = b.role

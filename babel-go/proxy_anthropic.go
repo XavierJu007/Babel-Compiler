@@ -111,6 +111,10 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 		if hasMsgs {
 			anthTurns := anthropicLogicalTurns(msgs)
 			protectedToolTurns := protectedIndicesFromLogicalTurns(anthTurns, opts.keepRecentTurns())
+			toolTurnNums := toolTurnNumbersFromLogicalTurns(anthTurns)
+			toolTracker := newProxyToolResultTracker(opts.compressToolResults)
+			callNames := make(map[string]string)
+			slotGroup := 0
 			distillableToolTurns := distillableIndicesFromLogicalTurns(anthTurns, protectedToolTurns, lastCachedMsgIdx, opts.toolResultDistill)
 			for i, m := range msgs {
 				if opts.ctx != nil && opts.ctx.Err() != nil {
@@ -122,6 +126,19 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 				}
 				role, _ := msgMap["role"].(string)
 				if role != "user" {
+					if role == "assistant" {
+						if parts, ok := msgMap["content"].([]any); ok {
+							for _, part := range parts {
+								if pm, ok := part.(map[string]any); ok && pm["type"] == "tool_use" {
+									id, _ := pm["id"].(string)
+									name, _ := pm["name"].(string)
+									if id != "" && name != "" {
+										callNames[id] = name
+									}
+								}
+							}
+						}
+					}
 					accumulateRawContentTokensWithEncoding(msgMap["content"], opts.tokenEncoding, estOrig, estComp)
 					continue
 				}
@@ -163,6 +180,10 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 									appendProxyTextBlockWithEncoding(blocks, "user", txt, opts.tokenEncoding, nil, func(v string) { target["text"] = v }, estOrig, estComp)
 								}
 							case "tool_result":
+								slotGroup++
+								callID, _ := partMap["tool_use_id"].(string)
+								toolName := callNames[callID]
+								turnNum := toolTurnNums[i]
 								if opts.compressToolResults && i > lastCachedMsgIdx && !msgLevelCached && j > lastCachedPartIdx && !protectedToolTurns[i] {
 									distillMode := ""
 									if distillableToolTurns[i] {
@@ -171,25 +192,35 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 									switch tc := partMap["content"].(type) {
 									case string:
 										target := partMap
-										appendProxyToolResultBlockWithOptions(blocks, tc, opts.tokenEncoding, distillMode, func(v string) { target["content"] = v }, estOrig, estComp)
+										appendProxyToolResultBlockWithTracker(blocks, toolTracker, tc, opts.tokenEncoding, distillMode, turnNum, slotGroup, callID, toolName, func(v string) { target["content"] = v }, estOrig, estComp)
 									case []any:
 										for _, sub := range tc {
 											if subMap, ok := sub.(map[string]any); ok && subMap["type"] == "text" {
+												if opts.skipCacheControl && hasCacheControl(subMap) {
+													t, _ := subMap["text"].(string)
+													tok := countProxyTokens(t, opts.tokenEncoding)
+													*estOrig += tok
+													*estComp += tok
+													toolTracker.record(t, turnNum, slotGroup, callID, toolName, "", -1)
+													continue
+												}
 												if txt, ok := subMap["text"].(string); ok {
 													target := subMap
-													appendProxyToolResultBlockWithOptions(blocks, txt, opts.tokenEncoding, distillMode, func(v string) { target["text"] = v }, estOrig, estComp)
+													appendProxyToolResultBlockWithTracker(blocks, toolTracker, txt, opts.tokenEncoding, distillMode, turnNum, slotGroup, callID, toolName, func(v string) { target["text"] = v }, estOrig, estComp)
 												}
 											}
 										}
 									}
 								} else {
 									accumulateRawContentTokensWithEncoding(partMap["content"], opts.tokenEncoding, estOrig, estComp)
+									recordProtectedToolContentToTracker(toolTracker, partMap["content"], turnNum, slotGroup, callID, toolName)
 								}
 							}
 						}
 					}
 				}
 			}
+			toolTracker.resolveDuplicates(blocks, opts.tokenEncoding)
 		}
 
 		if tools, ok := payload["tools"].([]any); ok {

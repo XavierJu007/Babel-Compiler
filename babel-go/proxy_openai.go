@@ -93,6 +93,10 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 			}
 			openAITurns := openAIChatLogicalTurns(msgs)
 			protectedToolTurns := protectedIndicesFromLogicalTurns(openAITurns, opts.keepRecentTurns())
+			toolTurnNums := toolTurnNumbersFromLogicalTurns(openAITurns)
+			toolTracker := newProxyToolResultTracker(opts.compressToolResults && !cacheKeyProtected)
+			callNames := make(map[string]string)
+			slotGroup := 0
 			var distillableToolTurns map[int]bool
 			if !cacheKeyProtected {
 				distillableToolTurns = distillableIndicesFromLogicalTurns(openAITurns, protectedToolTurns, lastCachedMsgIdx, opts.toolResultDistill)
@@ -106,36 +110,60 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 					continue
 				}
 				role, _ := msgMap["role"].(string)
-				// Compile only system/user by default; developer is opt-in via
-				// BABEL_PROXY_COMPRESS_DEVELOPER / X-Babel-Compress-Developer.
-				eligible := role == "system" || role == "user" || (opts.compressDeveloper && role == "developer")
-				if !eligible {
-					if opts.compressToolResults && role == "tool" && i > lastCachedMsgIdx && !protectedToolTurns[i] {
-						distillMode := ""
-						if distillableToolTurns[i] {
-							distillMode = opts.toolResultDistill
-						}
-						switch tc := msgMap["content"].(type) {
-						case string:
-							target := msgMap
-							appendProxyToolResultBlockWithOptions(blocks, tc, opts.tokenEncoding, distillMode, func(v string) { target["content"] = v }, estOrig, estComp)
-						case []any:
-							for _, part := range tc {
-								if partMap, ok := part.(map[string]any); ok && partMap["type"] == "text" {
-									if opts.skipCacheControl && hasCacheControl(partMap) {
-										t, _ := partMap["text"].(string)
-										tok := countProxyTokens(t, opts.tokenEncoding)
-										*estOrig += tok
-										*estComp += tok
-										continue
-									}
-									if txt, ok := partMap["text"].(string); ok {
-										target := partMap
-										appendProxyToolResultBlockWithOptions(blocks, txt, opts.tokenEncoding, distillMode, func(v string) { target["text"] = v }, estOrig, estComp)
+				if role == "assistant" {
+					if toolCalls, ok := msgMap["tool_calls"].([]any); ok {
+						for _, tc := range toolCalls {
+							if tcMap, ok := tc.(map[string]any); ok {
+								id, _ := tcMap["id"].(string)
+								if fnMap, ok := tcMap["function"].(map[string]any); ok {
+									if fnName, _ := fnMap["name"].(string); id != "" && fnName != "" {
+										callNames[id] = fnName
 									}
 								}
 							}
 						}
+					}
+				}
+				// Compile only system/user by default; developer is opt-in via
+				// BABEL_PROXY_COMPRESS_DEVELOPER / X-Babel-Compress-Developer.
+				eligible := role == "system" || role == "user" || (opts.compressDeveloper && role == "developer")
+				if !eligible {
+					if role == "tool" {
+						slotGroup++
+						callID, _ := msgMap["tool_call_id"].(string)
+						toolName := callNames[callID]
+						turnNum := toolTurnNums[i]
+						if opts.compressToolResults && i > lastCachedMsgIdx && !protectedToolTurns[i] {
+							distillMode := ""
+							if distillableToolTurns[i] {
+								distillMode = opts.toolResultDistill
+							}
+							switch tc := msgMap["content"].(type) {
+							case string:
+								target := msgMap
+								appendProxyToolResultBlockWithTracker(blocks, toolTracker, tc, opts.tokenEncoding, distillMode, turnNum, slotGroup, callID, toolName, func(v string) { target["content"] = v }, estOrig, estComp)
+							case []any:
+								for _, part := range tc {
+									if partMap, ok := part.(map[string]any); ok && partMap["type"] == "text" {
+										if opts.skipCacheControl && hasCacheControl(partMap) {
+											t, _ := partMap["text"].(string)
+											tok := countProxyTokens(t, opts.tokenEncoding)
+											*estOrig += tok
+											*estComp += tok
+											toolTracker.record(t, turnNum, slotGroup, callID, toolName, "", -1)
+											continue
+										}
+										if txt, ok := partMap["text"].(string); ok {
+											target := partMap
+											appendProxyToolResultBlockWithTracker(blocks, toolTracker, txt, opts.tokenEncoding, distillMode, turnNum, slotGroup, callID, toolName, func(v string) { target["text"] = v }, estOrig, estComp)
+										}
+									}
+								}
+							}
+							continue
+						}
+						accumulateRawContentTokensWithEncoding(msgMap["content"], opts.tokenEncoding, estOrig, estComp)
+						recordProtectedToolContentToTracker(toolTracker, msgMap["content"], turnNum, slotGroup, callID, toolName)
 						continue
 					}
 					accumulateRawContentTokensWithEncoding(msgMap["content"], opts.tokenEncoding, estOrig, estComp)
@@ -187,6 +215,7 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 					}
 				}
 			}
+			toolTracker.resolveDuplicates(blocks, opts.tokenEncoding)
 		}
 		if tools, ok := payload["tools"].([]any); ok {
 			if cacheKeyProtected || lastCachedMsgIdx >= 0 {

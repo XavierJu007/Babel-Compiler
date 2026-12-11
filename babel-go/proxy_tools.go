@@ -2,17 +2,20 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"unicode/utf8"
 )
 
 const (
-	minToolResultCompressRunes = 80
-	minToolDescriptionRunes    = 60
-	toolResultDistillEpoch     = 4
-	maxProxyCollectedBlocks    = 256
-	maxToolLabelBytes          = 128
+	minToolResultCompressRunes         = 80
+	minToolResultDuplicateSavingsBytes = 80
+	minToolDescriptionRunes            = 60
+	toolResultDistillEpoch             = 4
+	maxProxyCollectedBlocks            = 256
+	maxToolLabelBytes                  = 128
 )
 
 func capToolLabel(label string) string {
@@ -397,6 +400,157 @@ func distillableIndicesFromLogicalTurns(turns []logicalToolTurn, protected map[i
 	return distillable
 }
 
+func toolTurnNumbersFromLogicalTurns(turns []logicalToolTurn) map[int]int {
+	if len(turns) == 0 {
+		return nil
+	}
+	out := make(map[int]int)
+	toolTurn := 0
+	for _, turn := range turns {
+		if !turn.isToolBatch {
+			continue
+		}
+		toolTurn++
+		for _, idx := range turn.indices {
+			out[idx] = toolTurn
+		}
+	}
+	return out
+}
+
+type proxyToolResultOccur struct {
+	hash        [32]byte
+	text        string
+	turnIndex   int
+	slotGroup   int
+	callID      string
+	toolName    string
+	blockIdx    int
+	distillMode string
+}
+
+type proxyToolResultTracker struct {
+	occurs []proxyToolResultOccur
+}
+
+func newProxyToolResultTracker(enabled bool) *proxyToolResultTracker {
+	if !enabled {
+		return nil
+	}
+	return &proxyToolResultTracker{}
+}
+
+func (t *proxyToolResultTracker) record(text string, turnIndex, slotGroup int, callID, toolName, distillMode string, blockIdx int) {
+	if t == nil || len(text) < minToolResultCompressRunes {
+		return
+	}
+	t.occurs = append(t.occurs, proxyToolResultOccur{
+		hash:        sha256.Sum256([]byte(text)),
+		text:        text,
+		turnIndex:   turnIndex,
+		slotGroup:   slotGroup,
+		callID:      callID,
+		toolName:    toolName,
+		blockIdx:    blockIdx,
+		distillMode: distillMode,
+	})
+}
+
+func formatDuplicateToolResultTarget(occ proxyToolResultOccur) string {
+	switch {
+	case occ.callID != "" && occ.turnIndex > 0:
+		return fmt.Sprintf("call_id=%s turn=%d", occ.callID, occ.turnIndex)
+	case occ.toolName != "" && occ.turnIndex > 0:
+		return fmt.Sprintf("tool=%s turn=%d", occ.toolName, occ.turnIndex)
+	case occ.turnIndex > 0:
+		return fmt.Sprintf("turn=%d", occ.turnIndex)
+	case occ.callID != "":
+		return fmt.Sprintf("call_id=%s", occ.callID)
+	case occ.toolName != "":
+		return fmt.Sprintf("tool=%s", occ.toolName)
+	default:
+		return "later_turn"
+	}
+}
+
+func (t *proxyToolResultTracker) resolveDuplicates(blocks *[]proxyTextBlock, encoding string) {
+	if t == nil || len(t.occurs) < 2 || blocks == nil || len(*blocks) == 0 {
+		return
+	}
+	// Walk newest -> oldest so the newest identical copy is always kept intact,
+	// and every older unprotected duplicate outside keep_recent points to it.
+	newestByHash := make(map[[32]byte][]int, len(t.occurs))
+	for k := len(t.occurs) - 1; k >= 0; k-- {
+		occ := t.occurs[k]
+		bucket := newestByHash[occ.hash]
+		matchedNewest := -1
+		for _, candIdx := range bucket {
+			if t.occurs[candIdx].text == occ.text {
+				matchedNewest = candIdx
+				break
+			}
+		}
+		if matchedNewest < 0 {
+			newestByHash[occ.hash] = append(bucket, k)
+			continue
+		}
+		if occ.blockIdx < 0 || occ.blockIdx >= len(*blocks) {
+			continue
+		}
+		newest := t.occurs[matchedNewest]
+		if newest.turnIndex == occ.turnIndex && newest.slotGroup == occ.slotGroup {
+			continue
+		}
+		targetRef := formatDuplicateToolResultTarget(newest)
+		sumHex := hex.EncodeToString(occ.hash[:4])
+		lines := strings.Count(occ.text, "\n") + 1
+		bytesLen := len(occ.text)
+		distilled := occ.distillMode == "epoch" || occ.distillMode == "aggressive"
+		var backRef string
+		if distilled {
+			backRef = fmt.Sprintf("[Babel 历史工具输出蒸馏：与较新 %s 完全重复，已折叠为引用（原 %d 字节 / %d 行，sha256:%s）]",
+				targetRef, bytesLen, lines, sumHex)
+		} else {
+			backRef = fmt.Sprintf("[Babel duplicate tool_result omitted: identical to newer %s (%d bytes, %d lines, sha256:%s)]",
+				targetRef, bytesLen, lines, sumHex)
+		}
+		if len(occ.text)-len(backRef) < minToolResultDuplicateSavingsBytes {
+			continue
+		}
+		origTok := countProxyTokens(occ.text, encoding)
+		compTok := countProxyTokens(backRef, encoding)
+		if origTok <= 0 || compTok >= origTok {
+			continue
+		}
+		b := &(*blocks)[occ.blockIdx]
+		b.precompiled = backRef
+		b.precompiledOrigTok = origTok
+		b.precompiledCompTok = compTok
+		b.precompiledDistilled = distilled
+	}
+}
+
+func recordProtectedToolContentToTracker(tracker *proxyToolResultTracker, content any, turnIndex, slotGroup int, callID, toolName string) {
+	if tracker == nil {
+		return
+	}
+	switch c := content.(type) {
+	case string:
+		tracker.record(c, turnIndex, slotGroup, callID, toolName, "", -1)
+	case []any:
+		for _, part := range c {
+			if partMap, ok := part.(map[string]any); ok {
+				pt, _ := partMap["type"].(string)
+				if pt == "text" || pt == "input_text" {
+					if txt, ok := partMap["text"].(string); ok {
+						tracker.record(txt, turnIndex, slotGroup, callID, toolName, "", -1)
+					}
+				}
+			}
+		}
+	}
+}
+
 func appendProxyToolResultBlock(blocks *[]proxyTextBlock, text string, apply func(string), estOrig, estComp *int) {
 	appendProxyToolResultBlockWithOptions(blocks, text, "", "", apply, estOrig, estComp)
 }
@@ -419,19 +573,26 @@ func hasAtLeastRunes(s string, minRunes int) bool {
 }
 
 func appendProxyToolResultBlockWithOptions(blocks *[]proxyTextBlock, text, encoding, distillMode string, apply func(string), estOrig, estComp *int) {
-	if len(*blocks) >= maxProxyCollectedBlocks || !hasAtLeastRunes(strings.TrimSpace(text), minToolResultCompressRunes) {
+	appendProxyToolResultBlockWithTracker(blocks, nil, text, encoding, distillMode, 0, 0, "", "", apply, estOrig, estComp)
+}
+
+func appendProxyToolResultBlockWithTracker(blocks *[]proxyTextBlock, tracker *proxyToolResultTracker, text, encoding, distillMode string, turnIndex, slotGroup int, callID, toolName string, apply func(string), estOrig, estComp *int) {
+	blockIdx := -1
+	if len(*blocks) < maxProxyCollectedBlocks && hasAtLeastRunes(strings.TrimSpace(text), minToolResultCompressRunes) {
+		blockIdx = len(*blocks)
+		*blocks = append(*blocks, proxyTextBlock{
+			role:        "tool_result",
+			text:        text,
+			apply:       apply,
+			localOnly:   true,
+			distillMode: distillMode,
+		})
+	} else {
 		t := countProxyTokens(text, encoding)
 		*estOrig += t
 		*estComp += t
-		return
 	}
-	*blocks = append(*blocks, proxyTextBlock{
-		role:        "tool_result",
-		text:        text,
-		apply:       apply,
-		localOnly:   true,
-		distillMode: distillMode,
-	})
+	tracker.record(text, turnIndex, slotGroup, callID, toolName, distillMode, blockIdx)
 }
 
 // appendProxyTextBlock 只把够长的文本加入编译队列；短文本按原文计入统计。
@@ -533,7 +694,7 @@ func collectSchemaBlocksDepthWithMinRunes(ctx context.Context, toolLabel string,
 			}
 		}
 	}
-	for _, defsKey := range []string{"$defs", "definitions"} {
+	for _, defsKey := range []string{"patternProperties", "dependentSchemas", "$defs", "definitions"} {
 		if defs, ok := node[defsKey].(map[string]any); ok {
 			for defName, defVal := range defs {
 				if len(*blocks) >= maxProxyCollectedBlocks || (ctx != nil && ctx.Err() != nil) {
@@ -562,8 +723,19 @@ func messageHasCacheControl(msgMap map[string]any) bool {
 	for _, field := range []string{"content", "output"} {
 		if parts, ok := msgMap[field].([]any); ok {
 			for _, part := range parts {
-				if partMap, ok := part.(map[string]any); ok && hasCacheControl(partMap) {
+				partMap, ok := part.(map[string]any)
+				if !ok {
+					continue
+				}
+				if hasCacheControl(partMap) {
 					return true
+				}
+				if subParts, ok := partMap["content"].([]any); ok {
+					for _, sub := range subParts {
+						if subMap, ok := sub.(map[string]any); ok && hasCacheControl(subMap) {
+							return true
+						}
+					}
 				}
 			}
 		}
@@ -626,7 +798,7 @@ func estimateSchemaDescriptionTokensWithContext(ctx context.Context, node map[st
 			}
 		}
 	}
-	for _, defsKey := range []string{"$defs", "definitions"} {
+	for _, defsKey := range []string{"patternProperties", "dependentSchemas", "$defs", "definitions"} {
 		if defs, ok := node[defsKey].(map[string]any); ok {
 			for _, defVal := range defs {
 				if ctx != nil && ctx.Err() != nil {

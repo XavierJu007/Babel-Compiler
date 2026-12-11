@@ -245,6 +245,9 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 		if contents, ok := payload["contents"].([]any); ok {
 			gemTurns := geminiLogicalTurns(contents)
 			protectedToolTurns := protectedIndicesFromLogicalTurns(gemTurns, opts.keepRecentTurns())
+			toolTurnNums := toolTurnNumbersFromLogicalTurns(gemTurns)
+			toolTracker := newProxyToolResultTracker(opts.compressToolResults && !cachedProtected)
+			slotGroup := 0
 			var distillableToolTurns map[int]bool
 			if !cachedProtected {
 				distillableToolTurns = distillableIndicesFromLogicalTurns(gemTurns, protectedToolTurns, -1, opts.toolResultDistill)
@@ -271,29 +274,34 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 					}
 					if hasFnResp {
 						if respObj, ok := fnResp["response"].(map[string]any); ok {
+							slotGroup++
+							callID, _ := fnResp["id"].(string)
+							toolName, _ := fnResp["name"].(string)
+							turnNum := toolTurnNums[idx]
+							keys := make([]string, 0, len(respObj))
+							for k := range respObj {
+								keys = append(keys, k)
+							}
+							sort.Strings(keys)
 							if opts.compressToolResults && !cachedProtected && !protectedToolTurns[idx] {
-								keys := make([]string, 0, len(respObj))
-								for k := range respObj {
-									keys = append(keys, k)
+								distillMode := ""
+								if distillableToolTurns[idx] {
+									distillMode = opts.toolResultDistill
 								}
-								sort.Strings(keys)
 								for _, k := range keys {
 									if strVal, ok := respObj[k].(string); ok {
 										targetObj := respObj
 										fieldKey := k
-										distillMode := ""
-										if distillableToolTurns[idx] {
-											distillMode = opts.toolResultDistill
-										}
-										appendProxyToolResultBlockWithOptions(blocks, strVal, opts.tokenEncoding, distillMode, func(v string) { targetObj[fieldKey] = v }, estOrig, estComp)
+										appendProxyToolResultBlockWithTracker(blocks, toolTracker, strVal, opts.tokenEncoding, distillMode, turnNum, slotGroup, callID, toolName, func(v string) { targetObj[fieldKey] = v }, estOrig, estComp)
 									}
 								}
 							} else {
-								for _, v := range respObj {
-									if strVal, ok := v.(string); ok {
+								for _, k := range keys {
+									if strVal, ok := respObj[k].(string); ok {
 										t := countProxyTokens(strVal, opts.tokenEncoding)
 										*estOrig += t
 										*estComp += t
+										toolTracker.record(strVal, turnNum, slotGroup, callID, toolName, "", -1)
 									}
 								}
 							}
@@ -314,6 +322,7 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 					appendProxyTextBlockWithEncoding(blocks, "user", txt, opts.tokenEncoding, nil, func(v string) { target["text"] = v }, estOrig, estComp)
 				}
 			}
+			toolTracker.resolveDuplicates(blocks, opts.tokenEncoding)
 		}
 
 		if tools, ok := payload["tools"].([]any); ok {
