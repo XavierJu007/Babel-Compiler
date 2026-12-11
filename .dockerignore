@@ -7,4 +7,8 @@ node_modules/
 .DS_Store
 babel.config.json
 .babel_cache.json
+.babel_savings.json
+.babel_audit_history.json
+.babel_validation_cache.json
+.babel_domains/
 eval/results/

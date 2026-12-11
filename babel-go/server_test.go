@@ -112,6 +112,57 @@ func TestServerConfigAndLogsAPIValidationAndMethods(t *testing.T) {
 		t.Fatalf("unsafe POST /api/config mutated stored UpstreamURL to %q", got)
 	}
 
+	for _, badBaseURL := range []string{
+		"http://169.254.169.254/v1",
+		"http://remote.example.invalid/v1",
+		"https://user:pass@api.example.invalid/v1",
+		"file:///etc/passwd",
+	} {
+		body, _ := json.Marshal(map[string]any{
+			"action":       "save",
+			"profile_name": "default",
+			"base_url":     badBaseURL,
+			"api_key":      "k-new",
+		})
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/config", strings.NewReader(string(body)))
+		req.Header.Set("Content-Type", "application/json")
+		mux.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("POST /api/config with unsafe base_url %q returned %d; want 400 body=%s", badBaseURL, w.Code, w.Body.String())
+		}
+	}
+	if got := loadConfig().Profiles["default"]; got.BaseURL != "https://api.example.invalid/v1" || got.APIKey != "k-def" {
+		t.Fatalf("unsafe POST /api/config mutated stored BaseURL/APIKey: %+v", got)
+	}
+
+	// Partial save omitting base_url must keep a pre-existing legacy URL untouched without failing validation.
+	cfgWithLegacy := loadConfig()
+	cfgWithLegacy.Profiles["legacy"] = Profile{
+		Name:    "legacy",
+		APIKey:  "k-legacy",
+		BaseURL: "http://compiler.invalid/v1",
+		Model:   "m-legacy",
+	}
+	if err := writeConfigFile(cfgWithLegacy); err != nil {
+		t.Fatal(err)
+	}
+	partialBody, _ := json.Marshal(map[string]any{
+		"action":         "save",
+		"profile_name":   "legacy",
+		"token_encoding": "o200k_base",
+	})
+	partialW := httptest.NewRecorder()
+	partialReq := httptest.NewRequest(http.MethodPost, "/api/config", strings.NewReader(string(partialBody)))
+	partialReq.Header.Set("Content-Type", "application/json")
+	mux.ServeHTTP(partialW, partialReq)
+	if partialW.Code != http.StatusOK {
+		t.Fatalf("partial save omitting base_url returned %d; want 200 body=%s", partialW.Code, partialW.Body.String())
+	}
+	if got := loadConfig().Profiles["legacy"]; got.BaseURL != "http://compiler.invalid/v1" || got.TokenEncoding != "o200k_base" {
+		t.Fatalf("partial save altered BaseURL or failed to update TokenEncoding: %+v", got)
+	}
+
 	for _, tc := range []struct {
 		path, method, allow string
 	}{

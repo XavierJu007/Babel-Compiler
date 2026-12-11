@@ -117,6 +117,7 @@ func configEnvFingerprint() string {
 		os.Getenv("BABEL_TOKEN_ENCODING"),
 		os.Getenv("BABEL_VALIDATION_MODE"),
 		os.Getenv("BABEL_AUDIT_PROFILE"),
+		os.Getenv("BABEL_FALLBACK_PROFILE"),
 		os.Getenv("BABEL_DISABLE_THINKING"),
 		os.Getenv("BABEL_REASONING_EFFORT"),
 		os.Getenv("BABEL_ALLOW_WORKSPACE_ENV_REFS"),

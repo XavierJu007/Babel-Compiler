@@ -337,16 +337,21 @@ func TestNegativeCacheSkipsUncompressibleAndNeverCachesTransientErrors(t *testin
 	}
 
 	transient := "另一段需要重新尝试的说明文本，长度超过最小阈值，用于确认上游故障不会被写进负缓存而必须下次重试。"
+	keyBefore := negativeCacheKey(dialect, profile, transient)
 	failNext.Store(true)
 	translateMessageBlock("openai", "user", transient, profile, dialect, nil, nil)
+	keyAfter := negativeCacheKey(dialect, profile, transient)
+	if keyAfter != keyBefore {
+		t.Fatalf("negative cache key drifted across transient error: %q -> %q", keyBefore, keyAfter)
+	}
+	if negativeCache.Get(keyAfter) {
+		t.Fatal("transient 502 was written to negative cache")
+	}
 	firstFail := genCalls.Load()
 	failNext.Store(false)
 	translateMessageBlock("openai", "user", transient, profile, dialect, nil, nil)
 	if got := genCalls.Load(); got != firstFail+1 {
 		t.Fatalf("transient 502 was cached: generation calls %d -> %d", firstFail, got)
-	}
-	if strings.Contains(negativeCacheKey(dialect, profile, transient), "502") {
-		t.Fatal("negative cache key must not embed error text")
 	}
 }
 

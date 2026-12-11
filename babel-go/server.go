@@ -220,7 +220,7 @@ func newServerMux() *http.ServeMux {
 				Action                 string   `json:"action"`
 				ProfileName            string   `json:"profile_name"`
 				APIKey                 string   `json:"api_key"`
-				BaseURL                string   `json:"base_url"`
+				BaseURL                *string  `json:"base_url"`
 				Model                  string   `json:"model"`
 				UpstreamURL            *string  `json:"upstream_url"`
 				UpstreamOpenAI         *string  `json:"upstream_openai"`
@@ -324,7 +324,10 @@ func newServerMux() *http.ServeMux {
 			default:
 				existing := cfg.Profiles[name]
 				existing.Name = name
-				effectiveBaseURL := req.BaseURL
+				effectiveBaseURL := ""
+				if req.BaseURL != nil {
+					effectiveBaseURL = *req.BaseURL
+				}
 				if strings.TrimSpace(effectiveBaseURL) != "" &&
 					strings.TrimSpace(effectiveBaseURL) == sanitizeURLCredentialsForDisplay(existing.BaseURL) {
 					effectiveBaseURL = existing.BaseURL
@@ -412,6 +415,11 @@ func newServerMux() *http.ServeMux {
 				if optionErr == nil && existing.FallbackProfile != "" {
 					if _, exists := cfg.Profiles[existing.FallbackProfile]; !exists {
 						optionErr = fmt.Errorf("备用编译方案不存在: %s", existing.FallbackProfile)
+					}
+				}
+				if optionErr == nil && req.BaseURL != nil && strings.TrimSpace(*req.BaseURL) != "" {
+					if err := validateOutboundURL(compilerRequestURL(existing.BaseURL)); err != nil {
+						optionErr = fmt.Errorf("编译服务地址无效: %v", err)
 					}
 				}
 				if optionErr == nil {

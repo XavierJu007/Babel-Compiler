@@ -184,8 +184,14 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 			if readErr == io.EOF {
 				break
 			}
-			return content.String(), finishReason, readErr
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return content.String(), finishReason, ctxErr
+			}
+			return content.String(), finishReason, sanitizeOutboundError(readErr)
 		}
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return content.String(), finishReason, ctxErr
 	}
 	if streamPromptTok <= 0 {
 		streamPromptTok = estimateTokensBPE(sysPrompt + "\n" + userPrompt)
@@ -516,8 +522,8 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 		if genErr == nil && streamCtx.Err() == nil && !req.NoCache && strings.TrimSpace(candidate) != "" {
 			now := time.Now()
 			cacheMutex.Lock()
-			diskCache[cacheKey] = CacheEntry{Compiled: candidate, Model: p.Model, Mode: dialect.Name,
-				CreatedAt: now.Format(time.RFC3339), LastAccess: now.Unix()}
+			setDiskCacheEntryLocked(cacheKey, CacheEntry{Compiled: candidate, Model: p.Model, Mode: dialect.Name,
+				CreatedAt: now.Format(time.RFC3339), LastAccess: now.Unix()})
 			evictCacheIfNeededLocked()
 			cacheMutex.Unlock()
 			scheduleDiskCacheSave()

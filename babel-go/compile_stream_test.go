@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -617,4 +618,127 @@ func TestParallelChunkIncrementalCacheReusesUnchangedSections(t *testing.T) {
 	if llmCalls.Load() != 7 {
 		t.Fatalf("expected NoCache to execute all 3 chunk calls (total 7), got %d", llmCalls.Load())
 	}
+}
+
+func TestCompileStreamUpdatesDiskCacheTrackedBytesOnOverwrite(t *testing.T) {
+	isolateCompilerState(t)
+
+	compiler := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if stream, _ := body["stream"].(bool); !stream {
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"├─审核⇒主管批准\\n└─归档⇒记录审批人与时间\"},\"finish_reason\":\"stop\"}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer compiler.Close()
+
+	prof := Profile{Name: "compiler", APIKey: "gen-key", BaseURL: compiler.URL, Model: "gen"}
+	if err := writeConfigFile(Config{
+		ActiveProfile: "compiler",
+		Profiles:      map[string]Profile{"compiler": prof},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	source := "1. 审核阶段\n订单待审核时须由主管批准。\n\n2. 归档阶段\n审批完成后记录审批人与时间。"
+	dialect, err := composeDialect("", nil, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheKey := makeCacheKey(dialect, prof, source)
+
+	// Seed an oversized entry that fails babelStructureIssues so compileStreamHandler overwrites the same key.
+	staleCandidate := strings.Repeat("普通段落没有树形分支。", 40)
+	cacheMutex.Lock()
+	setDiskCacheEntryLocked(cacheKey, CacheEntry{
+		Compiled:   staleCandidate,
+		Model:      prof.Model,
+		Mode:       dialect.Name,
+		LastAccess: time.Now().Unix(),
+	})
+	beforeBytes := diskCacheTrackedBytes
+	cacheMutex.Unlock()
+
+	body, _ := json.Marshal(map[string]any{"text": source, "strict_gate": true})
+	req := httptest.NewRequest(http.MethodPost, "/api/compile/stream", strings.NewReader(string(body)))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	newServerMux().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stream status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	events := parseStreamEvents(t, rec.Body.String())
+	sawResult := false
+	for _, ev := range events {
+		if ev.Event == "result" {
+			sawResult = true
+		}
+	}
+	if !sawResult {
+		t.Fatalf("expected result event, got %+v", events)
+	}
+
+	cacheMutex.RLock()
+	gotTracked := diskCacheTrackedBytes
+	wantApprox := diskCacheApproxBytesLocked()
+	gotEntry := diskCache[cacheKey]
+	cacheMutex.RUnlock()
+	if gotEntry.Compiled == staleCandidate || gotEntry.Compiled == "" {
+		t.Fatalf("expected diskCache entry to be overwritten, got %q", gotEntry.Compiled)
+	}
+	if gotTracked == beforeBytes {
+		t.Fatalf("diskCacheTrackedBytes stayed stale at %d after overwrite", gotTracked)
+	}
+	if gotTracked != wantApprox {
+		t.Fatalf("diskCacheTrackedBytes=%d; want exact %d", gotTracked, wantApprox)
+	}
+}
+
+func TestCompileStreamCallLLMContextCanceledAndReadErrorSanitized(t *testing.T) {
+	t.Run("canceled context after SSE chunk returns ctx.Err", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		prof := Profile{Name: "c", APIKey: "k", BaseURL: srv.URL, Model: "m"}
+		_, _, err := callLLMStreamContext(ctx, prof, "sys", "usr", 0.1, 0, func(string) {
+			cancel()
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
+
+	t.Run("abrupt SSE close returns read error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Fatal("ResponseWriter does not support Hijacker")
+			}
+			conn, buf, err := hj.Hijack()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 500\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+			_ = buf.Flush()
+			_ = conn.Close()
+		}))
+		defer srv.Close()
+
+		prof := Profile{Name: "c", APIKey: "k", BaseURL: srv.URL, Model: "m"}
+		_, _, err := callLLMStreamContext(context.Background(), prof, "sys", "usr", 0.1, 0, nil)
+		if err == nil {
+			t.Fatal("expected error on truncated SSE stream, got nil")
+		}
+	})
 }
