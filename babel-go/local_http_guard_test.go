@@ -516,3 +516,259 @@ func TestLocalHTTPGuardOptionalAuthTokenBoundary(t *testing.T) {
 		t.Fatalf("proxy route should not require BABEL_AUTH_TOKEN, got %d body=%s", proxyRec.Code, proxyRec.Body.String())
 	}
 }
+
+func TestLocalHTTPGuardHTTPSReverseProxyBoundary(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	t.Setenv("BABEL_ALLOWED_HOSTS", "babel.example, proxy.internal:8443")
+
+	for _, listener := range []struct {
+		name string
+		addr string
+	}{
+		{"loopback", "127.0.0.1:8080"},
+		{"explicit-lan", "192.168.1.50:18080"},
+		{"wildcard-lan", "0.0.0.0:18080"},
+	} {
+		t.Run(listener.name, func(t *testing.T) {
+			handler, err := newServerHandler(listener.addr)
+			if err != nil {
+				t.Fatalf("newServerHandler(%s): %v", listener.addr, err)
+			}
+
+			for _, tc := range []struct {
+				name       string
+				method     string
+				path       string
+				body       string
+				remoteAddr string
+				host       string
+				origin     string
+				fetchSite  string
+				xfp        string
+				forwarded  string
+				want       int
+			}{
+				{
+					name:       "loopback proxy X-Forwarded-Proto https without :443 mutation",
+					method:     http.MethodPost,
+					path:       "/api/config",
+					body:       `{"action":"save","profile_name":"default","model":"proxied-fixture"}`,
+					remoteAddr: "127.0.0.1:54321",
+					host:       "babel.example",
+					origin:     "https://babel.example",
+					fetchSite:  "same-origin",
+					xfp:        "https",
+					want:       http.StatusOK,
+				},
+				{
+					name:       "ipv6 loopback proxy Forwarded proto=https explicit :443 vs implicit origin",
+					method:     http.MethodGet,
+					path:       "/api/config",
+					remoteAddr: "[::1]:54321",
+					host:       "babel.example:443",
+					origin:     "https://babel.example",
+					fetchSite:  "same-origin",
+					forwarded:  `for="[::1]";proto="https";host=babel.example`,
+					want:       http.StatusOK,
+				},
+				{
+					name:       "RFC1918 10/8 peer custom https port",
+					method:     http.MethodGet,
+					path:       "/api/config",
+					remoteAddr: "10.0.0.8:44444",
+					host:       "proxy.internal:8443",
+					origin:     "https://proxy.internal:8443",
+					fetchSite:  "same-origin",
+					xfp:        "HTTPS",
+					want:       http.StatusOK,
+				},
+				{
+					name:       "RFC1918 172.16/12 peer Forwarded proto=https",
+					method:     http.MethodGet,
+					path:       "/api/config",
+					remoteAddr: "172.16.4.2:44444",
+					host:       "babel.example",
+					origin:     "https://babel.example",
+					fetchSite:  "same-origin",
+					forwarded:  "for=192.0.2.99;proto=https",
+					want:       http.StatusOK,
+				},
+				{
+					name:       "IPv6 ULA private peer X-Forwarded-Proto https",
+					method:     http.MethodGet,
+					path:       "/api/config",
+					remoteAddr: "[fd12:3456:789a::1]:44444",
+					host:       "babel.example",
+					origin:     "https://babel.example",
+					fetchSite:  "same-origin",
+					xfp:        "https",
+					want:       http.StatusOK,
+				},
+				{
+					name:       "HTTP reverse proxy default port 80",
+					method:     http.MethodGet,
+					path:       "/api/config",
+					remoteAddr: "192.168.1.10:44444",
+					host:       "babel.example",
+					origin:     "http://babel.example",
+					fetchSite:  "same-origin",
+					want:       http.StatusOK,
+				},
+				{
+					name:       "spoofed X-Forwarded-Proto from public peer rejected",
+					method:     http.MethodGet,
+					path:       "/api/config",
+					remoteAddr: "192.0.2.1:1234",
+					host:       "babel.example",
+					origin:     "https://babel.example",
+					fetchSite:  "same-origin",
+					xfp:        "https",
+					want:       http.StatusForbidden,
+				},
+				{
+					name:       "spoofed Forwarded proto=https from public IPv6 peer rejected",
+					method:     http.MethodGet,
+					path:       "/api/config",
+					remoteAddr: "[2001:db8::1]:1234",
+					host:       "babel.example",
+					origin:     "https://babel.example",
+					fetchSite:  "same-origin",
+					forwarded:  "for=2001:db8::1;proto=https",
+					want:       http.StatusForbidden,
+				},
+				{
+					name:       "spoofed X-Forwarded-Proto from link-local or CGNAT peer rejected",
+					method:     http.MethodGet,
+					path:       "/api/config",
+					remoteAddr: "100.64.0.1:1234",
+					host:       "babel.example",
+					origin:     "https://babel.example",
+					fetchSite:  "same-origin",
+					xfp:        "https",
+					want:       http.StatusForbidden,
+				},
+				{
+					name:       "spoofed X-Forwarded-Proto with empty RemoteAddr rejected",
+					method:     http.MethodGet,
+					path:       "/api/config",
+					remoteAddr: "",
+					host:       "babel.example",
+					origin:     "https://babel.example",
+					fetchSite:  "same-origin",
+					xfp:        "https",
+					want:       http.StatusForbidden,
+				},
+				{
+					name:       "chained X-Forwarded-Proto ending in http rejected",
+					method:     http.MethodGet,
+					path:       "/api/config",
+					remoteAddr: "127.0.0.1:54321",
+					host:       "babel.example",
+					origin:     "https://babel.example",
+					fetchSite:  "same-origin",
+					xfp:        "https, http",
+					want:       http.StatusForbidden,
+				},
+				{
+					name:       "contradictory Forwarded proto=http rejected",
+					method:     http.MethodGet,
+					path:       "/api/config",
+					remoteAddr: "127.0.0.1:54321",
+					host:       "babel.example",
+					origin:     "https://babel.example",
+					fetchSite:  "same-origin",
+					xfp:        "https",
+					forwarded:  "for=127.0.0.1;proto=http",
+					want:       http.StatusForbidden,
+				},
+				{
+					name:       "unlisted host rejected even from trusted proxy peer",
+					method:     http.MethodGet,
+					path:       "/api/config",
+					remoteAddr: "127.0.0.1:54321",
+					host:       "unlisted.example",
+					origin:     "https://unlisted.example",
+					fetchSite:  "same-origin",
+					xfp:        "https",
+					want:       http.StatusForbidden,
+				},
+				{
+					name:       "cross-origin CSRF rejected behind HTTPS reverse proxy",
+					method:     http.MethodPost,
+					path:       "/api/config",
+					body:       `{"action":"save"}`,
+					remoteAddr: "127.0.0.1:54321",
+					host:       "babel.example",
+					origin:     "https://evil.example",
+					fetchSite:  "cross-site",
+					xfp:        "https",
+					want:       http.StatusForbidden,
+				},
+				{
+					name:       "scheme mismatch http origin vs https proxy rejected",
+					method:     http.MethodGet,
+					path:       "/api/config",
+					remoteAddr: "127.0.0.1:54321",
+					host:       "babel.example",
+					origin:     "http://babel.example",
+					fetchSite:  "same-origin",
+					xfp:        "https",
+					want:       http.StatusForbidden,
+				},
+				{
+					name:       "port mismatch explicit origin port vs implicit host 443 rejected",
+					method:     http.MethodGet,
+					path:       "/api/config",
+					remoteAddr: "127.0.0.1:54321",
+					host:       "babel.example",
+					origin:     "https://babel.example:8443",
+					fetchSite:  "same-origin",
+					xfp:        "https",
+					want:       http.StatusForbidden,
+				},
+				{
+					name:       "port mismatch implicit origin 443 vs explicit host port rejected",
+					method:     http.MethodGet,
+					path:       "/api/config",
+					remoteAddr: "127.0.0.1:54321",
+					host:       "proxy.internal:8443",
+					origin:     "https://proxy.internal",
+					fetchSite:  "same-origin",
+					xfp:        "https",
+					want:       http.StatusForbidden,
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var bodyReader io.Reader
+					if tc.body != "" {
+						bodyReader = strings.NewReader(tc.body)
+					}
+					req := httptest.NewRequest(tc.method, "http://127.0.0.1:8080"+tc.path, bodyReader)
+					req.RemoteAddr = tc.remoteAddr
+					req.Host = tc.host
+					if tc.body != "" {
+						req.Header.Set("Content-Type", "application/json")
+					}
+					if tc.origin != "" {
+						req.Header.Set("Origin", tc.origin)
+					}
+					if tc.fetchSite != "" {
+						req.Header.Set("Sec-Fetch-Site", tc.fetchSite)
+					}
+					if tc.xfp != "" {
+						req.Header.Set("X-Forwarded-Proto", tc.xfp)
+					}
+					if tc.forwarded != "" {
+						req.Header.Set("Forwarded", tc.forwarded)
+					}
+					rec := httptest.NewRecorder()
+					handler.ServeHTTP(rec, req)
+					if rec.Code != tc.want {
+						t.Fatalf("status=%d; want %d body=%s", rec.Code, tc.want, rec.Body.String())
+					}
+				})
+			}
+		})
+	}
+}

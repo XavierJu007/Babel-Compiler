@@ -1020,4 +1020,12 @@ func TestCLICompletionFlagParity(t *testing.T) {
 	if _, err := renderCLICompletion("tcsh"); err == nil {
 		t.Fatalf("expected error for unsupported shell")
 	}
+
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"-h"}, strings.NewReader(""), false, &stdout, &stderr); code != 0 {
+		t.Fatalf("runCLI(-h) exit=%d; want 0", code)
+	}
+	if !strings.Contains(stderr.String(), "bash | zsh | fish | powershell") {
+		t.Fatalf("-completion usage missing fish in help output:\n%s", stderr.String())
+	}
 }

@@ -94,7 +94,7 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 	globPattern := fs.String("glob", "", "批量匹配输入文件（支持 ** 递归），需配合 -out-dir 输出到目标目录")
 	outDir := fs.String("out-dir", "", "配合 -glob 使用的批量输出目录（按相对路径写盘）")
 	showDiff := fs.Bool("diff", false, "在 stderr 输出紧凑行级对照 diff（保持 stdout 纯净供管道复用）")
-	completionShell := fs.String("completion", "", "输出指定 Shell 的命令自动补全脚本并退出：bash | zsh | powershell")
+	completionShell := fs.String("completion", "", "输出指定 Shell 的命令自动补全脚本并退出：bash | zsh | fish | powershell")
 	apiKey := fs.String("api-key", "", "指定 API Key")
 	baseURL := fs.String("base-url", "", "指定编译/校验请求 URL（以 /v1 或主机根结尾时自动补全 /chat/completions，其它完整路径按原样发送）")
 	model := fs.String("model", "", "指定编译器模型名称")

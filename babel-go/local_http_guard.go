@@ -315,6 +315,9 @@ type localHTTPGuard struct {
 }
 
 func (g *localHTTPGuard) allowRequestHost(host, port string) bool {
+	if isAllowedCustomHost(host) {
+		return true
+	}
 	if !g.nonLoopback {
 		return port == g.port && (host == "localhost" || host == g.host)
 	}
@@ -324,13 +327,96 @@ func (g *localHTTPGuard) allowRequestHost(host, port string) bool {
 	if port != g.port {
 		return false
 	}
-	if host == g.host || host == "localhost" || isAllowedCustomHost(host) {
+	if host == g.host || host == "localhost" {
 		return true
 	}
 	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
 		return true
 	}
 	return false
+}
+
+func isTrustedReverseProxyPeer(remoteAddr string) bool {
+	trimmed := strings.TrimSpace(remoteAddr)
+	if trimmed == "" {
+		return false
+	}
+	var addr netip.Addr
+	if ap, err := netip.ParseAddrPort(trimmed); err == nil {
+		addr = ap.Addr()
+	} else if host, _, err := net.SplitHostPort(trimmed); err == nil {
+		parsed, parseErr := netip.ParseAddr(strings.Trim(host, "[]"))
+		if parseErr != nil {
+			return false
+		}
+		addr = parsed
+	} else {
+		parsed, parseErr := netip.ParseAddr(strings.Trim(trimmed, "[]"))
+		if parseErr != nil {
+			return false
+		}
+		addr = parsed
+	}
+	addr = addr.WithZone("").Unmap()
+	return addr.IsLoopback() || addr.IsPrivate()
+}
+
+func parseXForwardedProto(values []string) (proto string, present bool) {
+	for _, raw := range values {
+		for _, part := range strings.Split(raw, ",") {
+			val := strings.TrimSpace(part)
+			if val != "" {
+				proto = strings.ToLower(val)
+				present = true
+			}
+		}
+	}
+	return proto, present
+}
+
+func parseForwardedProto(values []string) (proto string, present bool) {
+	for _, raw := range values {
+		for _, elem := range strings.Split(raw, ",") {
+			for _, param := range strings.Split(elem, ";") {
+				k, v, ok := strings.Cut(param, "=")
+				if !ok || !strings.EqualFold(strings.TrimSpace(k), "proto") {
+					continue
+				}
+				val := strings.Trim(strings.TrimSpace(v), `"`)
+				if val != "" {
+					proto = strings.ToLower(val)
+					present = true
+				}
+			}
+		}
+	}
+	return proto, present
+}
+
+// isEffectiveHTTPSRequest treats X-Forwarded-Proto / Forwarded proto=https as
+// TLS only when the immediate network peer is loopback or RFC1918/ULA private.
+func isEffectiveHTTPSRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	if !isTrustedReverseProxyPeer(r.RemoteAddr) {
+		return false
+	}
+	xfp, hasXFP := parseXForwardedProto(r.Header.Values("X-Forwarded-Proto"))
+	fwd, hasFwd := parseForwardedProto(r.Header.Values("Forwarded"))
+	if !hasXFP && !hasFwd {
+		return false
+	}
+	if hasXFP && xfp != "https" {
+		return false
+	}
+	if hasFwd && fwd != "https" {
+		return false
+	}
+	return true
 }
 
 func (g *localHTTPGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -341,7 +427,12 @@ func (g *localHTTPGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		protected.WriteHeader(status)
 		_ = json.NewEncoder(protected).Encode(map[string]string{"detail": detail})
 	}
-	host, port, ok := localRequestAuthority(r.Host)
+	isHTTPS := isEffectiveHTTPSRequest(r)
+	defaultPort := "80"
+	if isHTTPS {
+		defaultPort = "443"
+	}
+	host, port, ok := localRequestAuthorityWithDefaultPort(r.Host, defaultPort)
 	if !ok || !g.allowRequestHost(host, port) {
 		reject(http.StatusForbidden, "拒绝与本机监听地址不匹配的 Host")
 		return
@@ -353,7 +444,7 @@ func (g *localHTTPGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			reject(http.StatusForbidden, "拒绝跨源或不透明来源请求")
 			return
 		}
-		if sameLocalOrigin(origins[0], host, port, r.TLS != nil) {
+		if sameLocalOrigin(origins[0], host, port, isHTTPS) {
 			// Same-origin browser request is always allowed.
 		} else if isProxyRoute && isAllowedProxyCORSOrigin(origins[0]) {
 			allowedProxyOrigin = origins[0]
@@ -454,7 +545,7 @@ func authorizeAPIAuthToken(r *http.Request) bool {
 	return subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
 }
 
-func localRequestAuthority(authority string) (string, string, bool) {
+func localRequestAuthorityWithDefaultPort(authority, defaultPort string) (string, string, bool) {
 	u, err := url.Parse("http://" + authority)
 	if err != nil || u.User != nil || u.Host == "" || u.Host != authority || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return "", "", false
@@ -465,7 +556,7 @@ func localRequestAuthority(authority string) (string, string, bool) {
 	}
 	port := u.Port()
 	if port == "" {
-		port = "80"
+		port = defaultPort
 	}
 	number, err := strconv.Atoi(port)
 	if err != nil || number < 1 || number > 65535 {
@@ -474,19 +565,22 @@ func localRequestAuthority(authority string) (string, string, bool) {
 	return host, strconv.Itoa(number), true
 }
 
+func localRequestAuthority(authority string) (string, string, bool) {
+	return localRequestAuthorityWithDefaultPort(authority, "80")
+}
+
 func sameLocalOrigin(origin, requestHost, requestPort string, tls bool) bool {
 	u, err := url.Parse(origin)
 	wantScheme := "http"
+	defaultPort := "80"
 	if tls {
 		wantScheme = "https"
+		defaultPort = "443"
 	}
 	if err != nil || u.Scheme != wantScheme || u.User != nil || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}
-	host, port, ok := localRequestAuthority(u.Host)
-	if tls && u.Port() == "" {
-		port = "443"
-	}
+	host, port, ok := localRequestAuthorityWithDefaultPort(u.Host, defaultPort)
 	return ok && host == requestHost && port == requestPort
 }
 
