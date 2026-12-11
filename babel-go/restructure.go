@@ -60,13 +60,21 @@ func generateBabelCandidate(ctx context.Context, p Profile, dialect Dialect, ori
 }
 
 func enforceBabelStructureContract(ctx context.Context, p Profile, dialect Dialect, original, candidate, chunkHint string) (string, error) {
-	if len(babelStructureIssues(original, candidate)) == 0 {
-		return candidate, nil
+	candidate = unwrapBareMarkdownFence(original, candidate)
+	issues := babelStructureIssues(original, candidate)
+	if len(issues) == 0 {
+		return postCompactBabelCandidate(original, candidate), nil
+	}
+	if len(issues) == 1 && len(inheritedOutlineTitles(original, candidate)) == 0 {
+		if normalized, ok := normalizeBulletsToBabelTree(original, candidate); ok {
+			return postCompactBabelCandidate(original, normalized), nil
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return candidate, err
 	}
-	data, _ := json.Marshal(babelCompilerInput{Original: original, DomainGuidance: dialect.Guidance, Candidate: candidate, ChunkHint: chunkHint})
+	promptOriginal := preCompactOriginalForCompiler(original)
+	data, _ := json.Marshal(babelCompilerInput{Original: promptOriginal, DomainGuidance: dialect.Guidance, Candidate: candidate, ChunkHint: chunkHint})
 	raw, err := callLLMContext(ctx, p, dialect.Prompt+"\n\n"+rewriteInstructionFor(original), string(data), 0.1)
 	if err != nil {
 		if strings.TrimSpace(raw) != "" {
@@ -74,20 +82,26 @@ func enforceBabelStructureContract(ctx context.Context, p Profile, dialect Diale
 		}
 		return candidate, err
 	}
-	rewritten := compactDSL(raw)
+	rewritten := unwrapBareMarkdownFence(original, compactDSL(raw))
 	if strings.TrimSpace(rewritten) == "" {
 		return candidate, fmt.Errorf("重组服务返回空候选")
 	}
 	candidate = rewritten
 	if issues := babelStructureIssues(original, candidate); len(issues) > 0 {
+		if len(issues) == 1 && len(inheritedOutlineTitles(original, candidate)) == 0 {
+			if normalized, ok := normalizeBulletsToBabelTree(original, candidate); ok {
+				return postCompactBabelCandidate(original, normalized), nil
+			}
+		}
 		return candidate, &ValidationError{Validation: newValidation("failed", "local_checks",
 			"表达结构未达标："+strings.Join(issues, "；")+"；已尝试重组 1 次，未作为巴别语接受。")}
 	}
-	return candidate, nil
+	return postCompactBabelCandidate(original, candidate), nil
 }
 
 func generateBabelCandidateWithHint(ctx context.Context, p Profile, dialect Dialect, original, chunkHint string) (string, error) {
-	data, _ := json.Marshal(babelCompilerInput{Original: original, DomainGuidance: dialect.Guidance, ChunkHint: chunkHint})
+	promptOriginal := preCompactOriginalForCompiler(original)
+	data, _ := json.Marshal(babelCompilerInput{Original: promptOriginal, DomainGuidance: dialect.Guidance, ChunkHint: chunkHint})
 	raw, err := callLLMContext(ctx, p, dialect.Prompt, string(data), 0.1)
 	if err != nil {
 		return compactDSL(raw), err
@@ -108,8 +122,9 @@ func repairLiteralInvariants(ctx context.Context, p Profile, dialect Dialect, or
 		capped = capped[:12]
 	}
 	proxyMetrics.literalRepairAttemptTotal.Add(1)
+	promptOriginal := preCompactOriginalForCompiler(original)
 	data, _ := json.Marshal(babelCompilerInput{
-		Original:       original,
+		Original:       promptOriginal,
 		DomainGuidance: dialect.Guidance,
 		Candidate:      candidate,
 		MissingIssues:  capped,
@@ -121,9 +136,330 @@ func repairLiteralInvariants(ctx context.Context, p Profile, dialect Dialect, or
 		}
 		return candidate, err
 	}
-	repaired := compactDSL(raw)
+	repaired := unwrapBareMarkdownFence(original, compactDSL(raw))
 	if strings.TrimSpace(repaired) == "" {
 		return candidate, fmt.Errorf("字面量修复返回空候选")
 	}
-	return repaired, nil
+	return postCompactBabelCandidate(original, repaired), nil
+}
+
+func preCompactOriginalForCompiler(original string) string {
+	if strings.TrimSpace(original) == "" {
+		return original
+	}
+	work := resolveTerminalCRProgress(original)
+	work = compactInlineJSONSpans(work)
+	work = trimUnmaskedTrailingSpacesAndBlankRuns(work, false)
+	if work == original || len(work) >= len(original) || strings.TrimSpace(work) == "" {
+		return original
+	}
+	if len(checkDeterministicInvariants(original, work, nil)) > 0 {
+		return original
+	}
+	return work
+}
+
+func unwrapBareMarkdownFence(original, candidate string) string {
+	if strings.Contains(original, "```") {
+		return candidate
+	}
+	wrapped := strings.TrimSpace(candidate)
+	firstNL := strings.IndexByte(wrapped, '\n')
+	if firstNL < 0 || strings.TrimSpace(wrapped[:firstNL]) != "```" {
+		return candidate
+	}
+	var suffixLen int
+	switch {
+	case strings.HasSuffix(wrapped, "\r\n```"):
+		suffixLen = len("\r\n```")
+	case strings.HasSuffix(wrapped, "\n```"):
+		suffixLen = len("\n```")
+	default:
+		return candidate
+	}
+	if firstNL+1 >= len(wrapped)-suffixLen {
+		return candidate
+	}
+	body := wrapped[firstNL+1 : len(wrapped)-suffixLen]
+	if strings.Contains(body, "```") || strings.TrimSpace(body) == "" {
+		return candidate
+	}
+	if len(checkDeterministicInvariants(original, body, nil)) > 0 {
+		return candidate
+	}
+	if len(babelStructureIssues(original, body)) > len(babelStructureIssues(original, candidate)) {
+		return candidate
+	}
+	return body
+}
+
+func postCompactBabelCandidate(original, candidate string) string {
+	if strings.TrimSpace(candidate) == "" {
+		return candidate
+	}
+	work := unwrapBareMarkdownFence(original, candidate)
+	work = compactInlineJSONSpans(work)
+	work = trimUnmaskedTrailingSpacesAndBlankRuns(work, true)
+	if work == candidate || len(work) >= len(candidate) || strings.TrimSpace(work) == "" {
+		return candidate
+	}
+	if len(babelStructureIssues(original, work)) > 0 || len(checkDeterministicInvariants(original, work, nil)) > 0 {
+		return candidate
+	}
+	return work
+}
+
+// trimUnmaskedTrailingSpacesAndBlankRuns strips unmasked trailing horizontal whitespace
+// (preserving CommonMark 2-space hard line breaks before non-blank prose lines) and collapses
+// excess unmasked blank lines (>1 consecutive) while keeping frontmatter and indented code intact.
+func trimUnmaskedTrailingSpacesAndBlankRuns(text string, trimBoundaryBlankLines bool) string {
+	if text == "" {
+		return text
+	}
+	mask, _, fmEnd := buildLocalProtectionAndCodeMasks(text, false)
+	if len(mask) != len(text) {
+		return text
+	}
+	type rawLine struct {
+		start int
+		text  string
+		cr    string
+		mask  []bool
+	}
+	lines := make([]rawLine, 0, strings.Count(text, "\n")+1)
+	pos := 0
+	for pos <= len(text) {
+		relNL := strings.IndexByte(text[pos:], '\n')
+		end := len(text)
+		if relNL >= 0 {
+			end = pos + relNL
+		}
+		contentEnd := end
+		cr := ""
+		if contentEnd > pos && text[contentEnd-1] == '\r' && !mask[contentEnd-1] {
+			contentEnd--
+			cr = "\r"
+		}
+		lines = append(lines, rawLine{
+			start: pos,
+			text:  text[pos:contentEnd],
+			cr:    cr,
+			mask:  mask[pos:contentEnd],
+		})
+		if relNL < 0 {
+			break
+		}
+		pos = end + 1
+	}
+
+	outLines := make([]string, 0, len(lines))
+	blankRun := 0
+	inFrontmatter := false
+	inIndentedCode := false
+	prevRawBlank := true
+	prevNonBlankWasList := false
+	for idx, ln := range lines {
+		lineText := ln.text
+		lineMask := ln.mask
+		allUnmasked := isUnmaskedRange(lineMask, 0, len(lineMask))
+		if len(lineText) == 0 && ln.start < len(mask) && mask[ln.start] {
+			allUnmasked = false
+		}
+		trimmedRaw := strings.TrimSpace(lineText)
+
+		if idx == 0 && fmEnd > 0 && allUnmasked && trimmedRaw == "---" {
+			inFrontmatter = true
+			prevRawBlank = false
+			outLines = append(outLines, lineText+ln.cr)
+			continue
+		}
+		if inFrontmatter {
+			trimmedLine := strings.TrimSpace(lineText)
+			if allUnmasked && (trimmedLine == "---" || trimmedLine == "...") {
+				inFrontmatter = false
+			}
+			prevRawBlank = trimmedLine == ""
+			outLines = append(outLines, lineText+ln.cr)
+			continue
+		}
+		if trimmedRaw != "" {
+			if inIndentedCode {
+				if !hasMarkdownIndentedCodePrefix(lineText) {
+					inIndentedCode = false
+				}
+			} else if prevRawBlank && !prevNonBlankWasList && allUnmasked && hasMarkdownIndentedCodePrefix(lineText) {
+				inIndentedCode = true
+			}
+			if inIndentedCode {
+				prevRawBlank = false
+				blankRun = 0
+				outLines = append(outLines, lineText+ln.cr)
+				continue
+			}
+		}
+
+		rawLen := len(lineText)
+		tEnd := rawLen
+		for tEnd > 0 && (lineText[tEnd-1] == ' ' || lineText[tEnd-1] == '\t') && !lineMask[tEnd-1] {
+			tEnd--
+		}
+		hardBreak := tEnd > 0 && rawLen-tEnd >= 2 && strings.HasSuffix(lineText, "  ") &&
+			idx+1 < len(lines) && strings.TrimSpace(lines[idx+1].text) != "" &&
+			!startsWithTreeBranch(lineText) && !startsWithTreeBranch(lines[idx+1].text)
+		lineText = lineText[:tEnd]
+		lineMask = lineMask[:tEnd]
+		allUnmasked = isUnmaskedRange(lineMask, 0, len(lineMask))
+		if len(lineText) == 0 && ln.start < len(mask) && mask[ln.start] {
+			allUnmasked = false
+		}
+		trimmedLine := strings.TrimSpace(lineText)
+		prevRawBlank = trimmedLine == ""
+
+		if trimmedLine == "" && allUnmasked {
+			if !trimBoundaryBlankLines && idx == len(lines)-1 && lineText == "" {
+				outLines = append(outLines, "")
+				continue
+			}
+			if trimBoundaryBlankLines && len(outLines) == 0 {
+				continue
+			}
+			blankRun++
+			if blankRun > 1 {
+				continue
+			}
+			outLines = append(outLines, "")
+			continue
+		}
+		blankRun = 0
+		prevNonBlankWasList = localListPrefixRE.MatchString(strings.TrimLeft(lineText, " \t"))
+		if hardBreak {
+			lineText += "  "
+		}
+		outLines = append(outLines, lineText+ln.cr)
+	}
+	if trimBoundaryBlankLines {
+		for len(outLines) > 0 && outLines[len(outLines)-1] == "" {
+			outLines = outLines[:len(outLines)-1]
+		}
+	}
+	return strings.Join(outLines, "\n")
+}
+
+func startsWithTreeBranch(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	return strings.HasPrefix(trimmed, "├") || strings.HasPrefix(trimmed, "└") || strings.HasPrefix(trimmed, "╰")
+}
+
+func leadingIndentAndCols(line string) (lead int, cols int) {
+	for lead < len(line) {
+		switch line[lead] {
+		case ' ':
+			cols++
+			lead++
+		case '\t':
+			cols += 4 - (cols % 4)
+			lead++
+		default:
+			return lead, cols
+		}
+	}
+	return lead, cols
+}
+
+func normalizeBulletsToBabelTree(original, candidate string) (string, bool) {
+	mask := buildLocalProtectionMask(candidate)
+	if len(mask) != len(candidate) {
+		return "", false
+	}
+	rawLines := strings.Split(candidate, "\n")
+	type lineMeta struct {
+		offset   int
+		text     string
+		cr       string
+		lead     int
+		leadCols int
+		isBullet bool
+		body     string
+		masked   bool
+	}
+	metas := make([]lineMeta, len(rawLines))
+	offset := 0
+	minCols := -1
+	bulletCount := 0
+	for i, raw := range rawLines {
+		line := strings.TrimSuffix(raw, "\r")
+		cr := raw[len(line):]
+		lead, cols := leadingIndentAndCols(line)
+		masked := offset+lead >= len(mask) || (lead < len(line) && mask[offset+lead])
+		m := lineMeta{
+			offset:   offset,
+			text:     line,
+			cr:       cr,
+			lead:     lead,
+			leadCols: cols,
+			masked:   masked,
+		}
+		if !masked && cols < 4 && lead < len(line) && !localHRRuleRE.MatchString(strings.TrimSpace(line)) {
+			rest := line[lead:]
+			var after string
+			var matched bool
+			switch {
+			case len(rest) >= 2 && (rest[0] == '-' || rest[0] == '*') && (rest[1] == ' ' || rest[1] == '\t'):
+				after = rest[2:]
+				matched = true
+			case strings.HasPrefix(rest, "•"):
+				after = rest[len("•"):]
+				matched = true
+			}
+			if matched {
+				body := strings.TrimLeft(after, " \t")
+				if strings.TrimSpace(body) != "" {
+					m.isBullet = true
+					m.body = body
+					bulletCount++
+					if minCols < 0 || cols < minCols {
+						minCols = cols
+					}
+				}
+			}
+		}
+		metas[i] = m
+		offset += len(raw) + 1
+	}
+	if bulletCount < 2 || minCols < 0 {
+		return "", false
+	}
+	var topIndices []int
+	for i, m := range metas {
+		if m.isBullet && m.leadCols == minCols {
+			topIndices = append(topIndices, i)
+		}
+	}
+	if len(topIndices) < 2 {
+		return "", false
+	}
+	for k, lineIdx := range topIndices {
+		branch := "└"
+		if k+1 < len(topIndices) {
+			nextIdx := topIndices[k+1]
+			interrupted := false
+			for j := lineIdx + 1; j < nextIdx; j++ {
+				jm := metas[j]
+				if strings.TrimSpace(jm.text) != "" && !jm.masked && !jm.isBullet && jm.leadCols <= minCols {
+					interrupted = true
+					break
+				}
+			}
+			if !interrupted {
+				branch = "├"
+			}
+		}
+		m := metas[lineIdx]
+		rawLines[lineIdx] = m.text[:m.lead] + branch + m.body + m.cr
+	}
+	converted := strings.Join(rawLines, "\n")
+	if len(babelStructureIssues(original, converted)) != 0 || len(checkDeterministicInvariants(original, converted, nil)) != 0 {
+		return "", false
+	}
+	return converted, true
 }

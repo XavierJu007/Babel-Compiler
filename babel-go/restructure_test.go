@@ -238,3 +238,214 @@ func TestEnglishOutlineRewriteUsesEnglishInstructionWithoutHan(t *testing.T) {
 		t.Fatalf("English rewrite failed: got=%q calls=%d err=%v", got, calls.Load(), err)
 	}
 }
+
+func TestRestructureNormalizesTopLevelBulletsWithoutExtraLLMCall(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		candidate string
+		want      string
+	}{
+		{
+			name: "dash bullets",
+			candidate: "role:值班助理→执行发布\n" +
+				"- 部署仅当备份配置已成功∧负责人已批准\n" +
+				"- 发布失败→须回滚\n" +
+				"- ∀步记录结果,保留180天",
+			want: "role:值班助理→执行发布\n" +
+				"├部署仅当备份配置已成功∧负责人已批准\n" +
+				"├发布失败→须回滚\n" +
+				"└∀步记录结果,保留180天",
+		},
+		{
+			name: "asterisk bullets with nested sub-bullets",
+			candidate: "role:值班助理→执行发布\n" +
+				"* 部署条件:\n" +
+				"  - 备份配置已成功\n" +
+				"  - 负责人已批准\n" +
+				"* 发布失败→须回滚；∀步记录结果,保留180天",
+			want: "role:值班助理→执行发布\n" +
+				"├部署条件:\n" +
+				"  - 备份配置已成功\n" +
+				"  - 负责人已批准\n" +
+				"└发布失败→须回滚；∀步记录结果,保留180天",
+		},
+		{
+			name: "unicode dot bullets",
+			candidate: "role:值班助理→执行发布\n" +
+				"• 部署仅当备份配置已成功∧负责人已批准\n" +
+				"• 发布失败→须回滚；∀步记录结果,保留180天",
+			want: "role:值班助理→执行发布\n" +
+				"├部署仅当备份配置已成功∧负责人已批准\n" +
+				"└发布失败→须回滚；∀步记录结果,保留180天",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateDomainIntegration(t)
+			var calls atomic.Int32
+			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				writeModelContent(w, tc.candidate)
+			}))
+			defer provider.Close()
+
+			dialect, err := composeDialect("", nil, outlineSource)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := generateBabelCandidate(context.Background(), Profile{APIKey: "k", BaseURL: provider.URL, Model: "m"}, dialect, outlineSource)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("expected 1 LLM call (no rewrite round-trip), got %d", calls.Load())
+			}
+			if got != tc.want {
+				t.Fatalf("got:\n%s\nwant:\n%s", got, tc.want)
+			}
+			if issues := babelStructureIssues(outlineSource, got); len(issues) != 0 {
+				t.Fatalf("normalized tree failed structure check: %v", issues)
+			}
+			if issues := checkDeterministicInvariants(outlineSource, got, nil); len(issues) != 0 {
+				t.Fatalf("normalized tree failed deterministic invariants: %v", issues)
+			}
+		})
+	}
+}
+
+func TestRestructureSkipsBulletNormalizationWhenTitlesInheritedOrMaskedOrInvalid(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		draft string
+	}{
+		{
+			name: "inherited outline titles still rewrite",
+			draft: "备份要求:\n" +
+				"- 备份成功后才可部署。\n" +
+				"发布要求:\n" +
+				"- 负责人批准后发布；失败须回滚；每步留痕保留180天。",
+		},
+		{
+			name: "masked bullets inside code block do not count",
+			draft: "role:值班助理→执行发布\n" +
+				"- 部署仅当备份配置已成功∧负责人已批准\n" +
+				"```\n- 发布失败→须回滚\n- ∀步记录结果,保留180天\n```",
+		},
+		{
+			name: "missing numeric invariant forces LLM rewrite",
+			draft: "role:值班助理→执行发布\n" +
+				"- 部署仅当备份配置已成功∧负责人已批准\n" +
+				"- 发布失败→须回滚；∀步记录结果",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateDomainIntegration(t)
+			var calls atomic.Int32
+			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					writeModelContent(w, tc.draft)
+					return
+				}
+				writeModelContent(w, outlineGraph)
+			}))
+			defer provider.Close()
+
+			dialect, err := composeDialect("", nil, outlineSource)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := generateBabelCandidate(context.Background(), Profile{APIKey: "k", BaseURL: provider.URL, Model: "m"}, dialect, outlineSource)
+			if err != nil || got != outlineGraph || calls.Load() != 2 {
+				t.Fatalf("expected rewrite fallback (calls=2, got=outlineGraph), got calls=%d err=%v text=%q", calls.Load(), err, got)
+			}
+		})
+	}
+}
+
+func TestRestructurePreCompactsOriginalAndPostCompactsCandidate(t *testing.T) {
+	t.Run("pre-compacts original JSON and whitespace while keeping fences intact", func(t *testing.T) {
+		isolateDomainIntegration(t)
+		source := "角色: 值班助理   \n\n\n" +
+			"配置示例:\n{\n  \"timeout\": 30,\n  \"retries\": 3\n}\n\n" +
+			"```go\nfunc ok() {\n\n\n}\n```"
+		var seenOriginal string
+		provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body compilerRequestBody
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			seenOriginal = decodeCompilerInput(t, body.Messages[1].Content).Original
+			// Candidate intentionally wrapped in a bare fence while original has ```go fence:
+			// bare fence must NOT be unwrapped because original already contains ```.
+			writeModelContent(w, "```\nrole:值班助理; timeout:30; retries:3\n```")
+		}))
+		defer provider.Close()
+
+		got, err := generateBabelCandidate(context.Background(), Profile{APIKey: "k", BaseURL: provider.URL, Model: "m"}, Dialect{Prompt: commonCompilerRules}, source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(seenOriginal, `{"timeout":30,"retries":3}`) {
+			t.Fatalf("expected embedded JSON pre-compaction in compiler input, got %q", seenOriginal)
+		}
+		if strings.Contains(seenOriginal, "\n\n\n") || strings.Contains(seenOriginal, "   \n") {
+			// Verify only unmasked blank runs/trailing spaces collapsed while fence blank lines stayed intact.
+			if !strings.Contains(seenOriginal, "func ok() {\n\n\n}") {
+				t.Fatalf("pre-compaction altered blank lines inside fenced code block: %q", seenOriginal)
+			}
+			if strings.HasPrefix(seenOriginal, "角色: 值班助理   \n") {
+				t.Fatalf("pre-compaction failed to trim unmasked trailing line spaces: %q", seenOriginal)
+			}
+		}
+		if !strings.HasPrefix(got, "```") {
+			t.Fatalf("post-compaction unwrapped bare fence even though original contained code fences: %q", got)
+		}
+	})
+
+	t.Run("post-compacts bare fence, trailing spaces, blank runs, and embedded JSON", func(t *testing.T) {
+		isolateDomainIntegration(t)
+		var calls atomic.Int32
+		provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			writeModelContent(w, "```\nrole:值班助理→执行发布   \n\n\n- 部署仅当备份配置已成功∧负责人已批准  \n- 发布失败→须回滚；∀步记录结果,保留180天\n\n```")
+		}))
+		defer provider.Close()
+
+		got, err := generateBabelCandidate(context.Background(), Profile{APIKey: "k", BaseURL: provider.URL, Model: "m"}, Dialect{Prompt: commonCompilerRules}, outlineSource)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("expected single LLM call after bare-fence unwrap + bullet normalization, got %d", calls.Load())
+		}
+		want := "role:值班助理→执行发布\n\n├部署仅当备份配置已成功∧负责人已批准\n└发布失败→须回滚；∀步记录结果,保留180天"
+		if got != want {
+			t.Fatalf("post-compaction mismatch:\ngot:\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("post-compacts embedded JSON and repair path preserves invariants", func(t *testing.T) {
+		isolateDomainIntegration(t)
+		source := "请校验规则：\n{\n  \"max_retries\": 3,\n  \"strict\": true\n}\n超时 30 秒。"
+		var repairInput babelCompilerInput
+		provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body compilerRequestBody
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			repairInput = decodeCompilerInput(t, body.Messages[1].Content)
+			writeModelContent(w, "```\n规则: {\"max_retries\": 3, \"strict\": true}  \n\n\n超时 30s\n```")
+		}))
+		defer provider.Close()
+
+		got, err := repairLiteralInvariants(context.Background(), Profile{APIKey: "k", BaseURL: provider.URL, Model: "m"}, Dialect{Prompt: commonCompilerRules}, source, "超时 30s", []string{"max_retries"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(repairInput.Original, `{"max_retries":3,"strict":true}`) {
+			t.Fatalf("repair input original was not pre-compacted: %q", repairInput.Original)
+		}
+		want := "规则: {\"max_retries\":3,\"strict\":true}\n\n超时 30s"
+		if got != want {
+			t.Fatalf("repaired post-compaction mismatch:\ngot:\n%q\nwant:\n%q", got, want)
+		}
+		if issues := checkDeterministicInvariants(source, got, nil); len(issues) != 0 {
+			t.Fatalf("post-compacted output failed invariants against exact original: %v", issues)
+		}
+	})
+}

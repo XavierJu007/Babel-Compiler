@@ -209,3 +209,84 @@ func TestReferencedReaderProfileCannotBeDeleted(t *testing.T) {
 		t.Fatal("explicitly clearing the reader did not allow deletion")
 	}
 }
+
+func TestCompileOptionsThinkingControlsProviderCompatibility(t *testing.T) {
+	t.Run("unset controls leave request body untouched", func(t *testing.T) {
+		body := map[string]any{"model": "gpt-5-mini"}
+		applyThinkingControls(body, Profile{BaseURL: "https://api.openai.com/v1", Model: "gpt-5-mini"})
+		if len(body) != 1 {
+			t.Fatalf("expected untouched request body, got %+v", body)
+		}
+	})
+
+	t.Run("official OpenAI and Gemini OpenAI-compat emit reasoning_effort only", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			baseURL  string
+			model    string
+			disable  bool
+			effort   string
+			wantEff  string
+		}{
+			{"openai default base disable", "", "gpt-5-mini", true, "", "none"},
+			{"openai explicit base low", "https://api.openai.com/v1", "o4-mini", true, "low", "low"},
+			{"gemini openai-compat disable", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash", true, "", "none"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				body := map[string]any{}
+				applyThinkingControls(body, Profile{
+					BaseURL:         tc.baseURL,
+					Model:           tc.model,
+					DisableThinking: tc.disable,
+					ReasoningEffort: tc.effort,
+				})
+				if len(body) != 1 || body["reasoning_effort"] != tc.wantEff {
+					t.Fatalf("expected only reasoning_effort=%q, got %+v", tc.wantEff, body)
+				}
+				for _, forbidden := range []string{"enable_thinking", "chat_template_kwargs", "thinking"} {
+					if _, exists := body[forbidden]; exists {
+						t.Fatalf("strict OpenAI-compat host emitted non-standard field %q: %+v", forbidden, body)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("generic third-party OpenAI gateway keeps compatibility flags", func(t *testing.T) {
+		body := map[string]any{}
+		applyThinkingControls(body, Profile{
+			BaseURL:         "https://gateway.example/v1/chat/completions",
+			Model:           "qwen3-flash",
+			DisableThinking: true,
+		})
+		if body["reasoning_effort"] != "none" || body["enable_thinking"] != false {
+			t.Fatalf("missing generic flags: %+v", body)
+		}
+		if kwargs, _ := body["chat_template_kwargs"].(map[string]any); kwargs["enable_thinking"] != false {
+			t.Fatalf("missing chat_template_kwargs.enable_thinking=false: %+v", body)
+		}
+		if tk, _ := body["thinking"].(map[string]any); tk["type"] != "disabled" {
+			t.Fatalf("missing thinking.type=disabled: %+v", body)
+		}
+	})
+}
+
+func TestCompileOptionsResolveEffectiveServerProfileNormalizesFields(t *testing.T) {
+	isolateDomainIntegration(t)
+	if err := writeConfigFile(Config{
+		ActiveProfile: "srv",
+		Profiles: map[string]Profile{
+			"srv": {
+				Name:            "srv",
+				Model:           "m",
+				ReasoningEffort: "LOW",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := resolveEffectiveServerProfile(loadConfig())
+	if p.ReasoningEffort != "low" || p.ValidationMode != "compare" || p.TokenEncoding != "estimate" {
+		t.Fatalf("unexpected normalized server profile: %+v", p)
+	}
+}

@@ -87,6 +87,16 @@ func isOfficialDeepSeekHost(baseURL string) bool {
 	return host == "deepseek.com" || strings.HasSuffix(host, ".deepseek.com")
 }
 
+func isOfficialOpenAIOnlyHost(baseURL string) bool {
+	u, err := url.Parse(compilerRequestURL(baseURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return host == "openai.com" || strings.HasSuffix(host, ".openai.com") ||
+		host == "generativelanguage.googleapis.com"
+}
+
 func isDeepSeekModel(model string) bool {
 	return strings.Contains(strings.ToLower(strings.TrimSpace(model)), "deepseek")
 }
@@ -94,6 +104,7 @@ func isDeepSeekModel(model string) bool {
 // applyThinkingControls 按目标服务端协议注入无思考/低推理控制字段。
 // 默认未配置时保持请求体零改动；
 // - 官方 DeepSeek 域名（api.deepseek.com）仅发送 `thinking: {"type":"disabled"}`，避免与 reasoning_effort 冲突 400；
+// - 官方 OpenAI / Gemini OpenAI-compat 域名仅发送 `reasoning_effort`，避免非标准扩展字段触发 400；
 // - 本地/第三方兼容网关上的 DeepSeek 模型仅发送 reasoning_effort（关闭思考时为 "none"）与 thinking.type:"disabled"，
 //   不发送 enable_thinking / chat_template_kwargs，防止严格 DeepSeek 上游节点返回 400 触发路由重试；
 // - 其他非 DeepSeek 模型保持全量兼容字段（reasoning_effort + enable_thinking + chat_template_kwargs + thinking）。
@@ -110,21 +121,24 @@ func applyThinkingControls(reqBody map[string]any, p Profile) {
 		reqBody["reasoning_effort"] = effort
 		return
 	}
-	if isDeepSeekModel(p.Model) {
-		if effort != "" {
-			reqBody["reasoning_effort"] = effort
-		} else if p.DisableThinking {
-			reqBody["reasoning_effort"] = "none"
+	effortValue := effort
+	if effortValue == "" && p.DisableThinking {
+		effortValue = "none"
+	}
+	if isOfficialOpenAIOnlyHost(p.BaseURL) {
+		if effortValue != "" {
+			reqBody["reasoning_effort"] = effortValue
 		}
+		return
+	}
+	if effortValue != "" {
+		reqBody["reasoning_effort"] = effortValue
+	}
+	if isDeepSeekModel(p.Model) {
 		if p.DisableThinking && (effort == "" || effort == "none") {
 			reqBody["thinking"] = map[string]any{"type": "disabled"}
 		}
 		return
-	}
-	if effort != "" {
-		reqBody["reasoning_effort"] = effort
-	} else if p.DisableThinking {
-		reqBody["reasoning_effort"] = "none"
 	}
 	if p.DisableThinking {
 		reqBody["enable_thinking"] = false
@@ -350,10 +364,12 @@ func resolveEffectiveServerProfile(cfg Config) (Profile, string) {
 		p.DisableThinking = *ovr.disableThinking
 	}
 	if ovr.reasoningEffort != nil {
-		p.ReasoningEffort = normalizeReasoningEffort(*ovr.reasoningEffort)
+		p.ReasoningEffort = *ovr.reasoningEffort
 	}
 	p = applyRuntimeUpstreamOverrides(p, ovr)
 	p.TokenEncoding = normalizeTokenEncoding(p.TokenEncoding)
+	p.ValidationMode = normalizeValidationMode(p.ValidationMode)
+	p.ReasoningEffort = normalizeReasoningEffort(p.ReasoningEffort)
 	p = effectiveCompilerProfile(p)
 	return p, strings.TrimSpace(p.UpstreamURL)
 }
