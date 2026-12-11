@@ -878,3 +878,61 @@ func TestLocalProbeHTTPClientLocalInterfaceVsRemoteLAN(t *testing.T) {
 		t.Fatalf("local interface probe unexpectedly used HTTP_PROXY (%d hits)", proxyHits.Load())
 	}
 }
+
+func TestLocalHTTPGuardRejectsEmptyHostAndMalformedAuthorities(t *testing.T) {
+	for _, invalid := range []string{
+		"",
+		":",
+		":8080",
+		"[]",
+		"[]:8080",
+		"::",
+		"::1",
+		"::8080",
+		"user@127.0.0.1:8080",
+		"127.0.0.1:0",
+		"127.0.0.1:65536",
+		"127.0.0.1:8080/path",
+		" 127.0.0.1:8080",
+	} {
+		if h, p, ok := localRequestAuthority(invalid); ok {
+			t.Errorf("localRequestAuthority(%q) unexpectedly accepted: host=%q port=%q", invalid, h, p)
+		}
+		if h, p, ok := localRequestAuthorityWithDefaultPort(invalid, "443"); ok {
+			t.Errorf("localRequestAuthorityWithDefaultPort(%q, 443) unexpectedly accepted: host=%q port=%q", invalid, h, p)
+		}
+		if sameLocalOrigin("http://"+invalid, "", "8080", false) {
+			t.Errorf("sameLocalOrigin unexpectedly accepted invalid origin %q", invalid)
+		}
+
+		guard := &localHTTPGuard{host: "127.0.0.1", port: "8080", next: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Fatalf("guard unexpectedly forwarded request with invalid Host %q", invalid)
+		})}
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/config", nil)
+		req.Host = invalid
+		rec := httptest.NewRecorder()
+		guard.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("localHTTPGuard allowed invalid Host %q: status=%d", invalid, rec.Code)
+		}
+	}
+
+	for _, tc := range []struct {
+		authority   string
+		defaultPort string
+		wantHost    string
+		wantPort    string
+	}{
+		{"127.0.0.1", "80", "127.0.0.1", "80"},
+		{"127.0.0.1:8080", "80", "127.0.0.1", "8080"},
+		{"LOCALHOST", "443", "localhost", "443"},
+		{"[::1]", "80", "::1", "80"},
+		{"[::1]:8080", "80", "::1", "8080"},
+		{"[0:0:0:0:0:0:0:1]:443", "80", "::1", "443"},
+	} {
+		h, p, ok := localRequestAuthorityWithDefaultPort(tc.authority, tc.defaultPort)
+		if !ok || h != tc.wantHost || p != tc.wantPort {
+			t.Errorf("localRequestAuthorityWithDefaultPort(%q, %q) = (%q, %q, %v); want (%q, %q, true)", tc.authority, tc.defaultPort, h, p, ok, tc.wantHost, tc.wantPort)
+		}
+	}
+}

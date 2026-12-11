@@ -149,6 +149,12 @@ func FuzzLocalHTTPGuard(f *testing.F) {
 		{"0177.0.0.1:8080", "http://[::ffff:127.0.0.1]:8080", "same-origin", "", "", "[::ffff:127.0.0.1]:9000", false},
 		{"169.254.169.254:80", "https://evil.example:443?x=1#frag", "", "", "", "192.168.1.2:443", false},
 		{"[::1%eth0]:8080", "*", "same-origin", "https", "proto=https", "", false},
+		{":", "http://:", "same-origin", "", "", "127.0.0.1:54321", false},
+		{":8080", "http://:8080", "same-origin", "", "", "127.0.0.1:54321", false},
+		{"[]", "http://[]", "same-origin", "", "", "[::1]:54321", false},
+		{"[]:8080", "http://[]:8080", "same-origin", "", "", "[::1]:54321", false},
+		{"::", "http://[::1]", "same-origin", "", "", "[::1]:54321", false},
+		{"::8080", "http://[::1]:8080", "same-origin", "", "", "[::1]:54321", false},
 	}
 	for _, s := range seeds {
 		f.Add(s.hostOrAddr, s.origin, s.fetchSite, s.xfp, s.fwd, s.remoteAddr, s.tls)

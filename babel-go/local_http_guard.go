@@ -607,8 +607,13 @@ func localRequestAuthorityWithDefaultPort(authority, defaultPort string) (string
 		return "", "", false
 	}
 	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", "", false
+	}
 	if ip := net.ParseIP(host); ip != nil {
 		host = ip.String()
+	} else if strings.Contains(host, ":") {
+		return "", "", false
 	}
 	port := u.Port()
 	if port == "" {
