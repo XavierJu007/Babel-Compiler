@@ -1,7 +1,6 @@
 package main
 
 import (
-	"regexp"
 	"sort"
 	"strings"
 	"unicode"
@@ -10,11 +9,6 @@ import (
 
 // Boundaries are inspected without consuming separators, so adjacent values such
 // as "1,2,3" are all checked. These are lexical guards, not relation proofs.
-var standaloneNumRegex = regexp.MustCompile(`[+-]?\d+(?:\.\d+)*(?:[eE][+-]?\d+)?%?`)
-var numberUnitRegex = regexp.MustCompile(`(?i)^\s*(milliseconds?|seconds?|minutes?|hours?|days?|weeks?|months?|years?|bytes?|reqs/s|req/s|ops/s|reqs/min|req/min|reqs/h|req/h|次/秒|次/s|次/分钟|次/min|次/小时|次/h|次/天|次/d|kbps|mbps|gbps|bps|qps|rps|tps|rpm|fps|khz|mhz|ghz|reqs|req|hz|px|pt|rem|em|ms|min|sec|kib|mib|gib|tib|kb|mb|gb|tb|usd|cny|rmb|eur|gbp|jpy|°c|°f|℃|℉|s|h|d|b|毫秒|分钟|小时|字节|个月|周|年|秒|天|次|(?:千|万|亿)?元)`)
-var perSecondPrefixRE = regexp.MustCompile(`(?i)(?:每秒|per\s+second|/\s*s)$`)
-var numberOperatorRegex = regexp.MustCompile(`(?i)([<>=!≤≥≠+\-]+|大于(?:或)?等于|小于(?:或)?等于|不低于|不少于|不小于|至少|未超过|不得超过|不超过|不高于|不大于|至多|最多|超过|高于|大于|低于|小于|等于|\b(?:at\s+least|at\s+most|no\s+less\s+than|no\s+more\s+than|greater\s+than(?:\s+or\s+equal\s+to)?|less\s+than(?:\s+or\s+equal\s+to)?|more\s+than|fewer\s+than))\s*$`)
-var numberTrailingOperatorRegex = regexp.MustCompile(`^\s*([<>=!≤≥≠+\-]+)`)
 
 type numberOccurrence struct {
 	Value    string
@@ -22,8 +16,6 @@ type numberOccurrence struct {
 	Unit     string
 	Subject  string
 }
-
-var numberSubjectTokenRE = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_.\-]{1,31}|[\p{Han}]{2,8})\s*$`)
 
 func isASCIIOperatorSymbol(b byte) bool {
 	switch b {
@@ -63,6 +55,41 @@ func toLowerASCIIFast(s string) string {
 	return s
 }
 
+// matchEnglishOpWords matches a sequence of lowercased ASCII words separated
+// by one or more RE2 spaces, ending at end, with a left \b word boundary.
+func matchEnglishOpWords(s string, end int, words ...string) (int, bool) {
+	pos := end
+	for i := len(words) - 1; i >= 0; i-- {
+		w := words[i]
+		if pos < len(w) || !hasASCIIFoldAt(s, pos-len(w), w) {
+			return -1, false
+		}
+		pos -= len(w)
+		if i > 0 {
+			if pos == 0 || !isRE2Space(s[pos-1]) {
+				return -1, false
+			}
+			for pos > 0 && isRE2Space(s[pos-1]) {
+				pos--
+			}
+		}
+	}
+	if pos > 0 && isASCIIIdentifier(s[pos-1]) {
+		return -1, false
+	}
+	return pos, true
+}
+
+func isUnicodeOperatorSymbolAt(s string, end int) int {
+	if end >= 3 && s[end-3] == 0xE2 && s[end-2] == 0x89 {
+		b := s[end-1]
+		if b == 0xA4 || b == 0xA5 || b == 0xA0 { // ≤, ≥, ≠
+			return 3
+		}
+	}
+	return 0
+}
+
 func matchNumberOperator(before string) (op string, opStart int, trimEnd int, ok bool) {
 	trimEnd = len(before)
 	for trimEnd > 0 && isRE2Space(before[trimEnd-1]) {
@@ -75,25 +102,127 @@ func matchNumberOperator(before string) (op string, opStart int, trimEnd int, ok
 	if last < 0x80 {
 		if isASCIIOperatorSymbol(last) {
 			start := trimEnd - 1
-			for start > 0 && isASCIIOperatorSymbol(before[start-1]) {
-				start--
+			for start > 0 {
+				if before[start-1] < 0x80 {
+					if isASCIIOperatorSymbol(before[start-1]) {
+						start--
+						continue
+					}
+					break
+				}
+				if w := isUnicodeOperatorSymbolAt(before, start); w > 0 {
+					start -= w
+					continue
+				}
+				break
 			}
-			if start == 0 || before[start-1] < 0x80 {
+			return before[start:trimEnd], start, trimEnd, true
+		}
+		if trimEnd < 2 {
+			return "", -1, trimEnd, false
+		}
+		c1 := before[trimEnd-2] | 0x20
+		c2 := last | 0x20
+		switch {
+		case c1 == 's' && c2 == 't':
+			if start, matched := matchEnglishOpWords(before, trimEnd, "at", "least"); matched {
 				return before[start:trimEnd], start, trimEnd, true
 			}
-		} else {
-			if trimEnd < 2 {
-				return "", -1, trimEnd, false
+			if start, matched := matchEnglishOpWords(before, trimEnd, "at", "most"); matched {
+				return before[start:trimEnd], start, trimEnd, true
 			}
-			c1 := before[trimEnd-2] | 0x20
-			c2 := last | 0x20
-			if !((c1 == 's' && c2 == 't') || (c1 == 'a' && c2 == 'n') || (c1 == 't' && c2 == 'o')) {
-				return "", -1, trimEnd, false
+		case c1 == 'a' && c2 == 'n':
+			if start, matched := matchEnglishOpWords(before, trimEnd, "greater", "than"); matched {
+				return before[start:trimEnd], start, trimEnd, true
+			}
+			if start, matched := matchEnglishOpWords(before, trimEnd, "no", "less", "than"); matched {
+				return before[start:trimEnd], start, trimEnd, true
+			}
+			if start, matched := matchEnglishOpWords(before, trimEnd, "less", "than"); matched {
+				return before[start:trimEnd], start, trimEnd, true
+			}
+			if start, matched := matchEnglishOpWords(before, trimEnd, "no", "more", "than"); matched {
+				return before[start:trimEnd], start, trimEnd, true
+			}
+			if start, matched := matchEnglishOpWords(before, trimEnd, "more", "than"); matched {
+				return before[start:trimEnd], start, trimEnd, true
+			}
+			if start, matched := matchEnglishOpWords(before, trimEnd, "fewer", "than"); matched {
+				return before[start:trimEnd], start, trimEnd, true
+			}
+		case c1 == 't' && c2 == 'o':
+			if start, matched := matchEnglishOpWords(before, trimEnd, "greater", "than", "or", "equal", "to"); matched {
+				return before[start:trimEnd], start, trimEnd, true
+			}
+			if start, matched := matchEnglishOpWords(before, trimEnd, "less", "than", "or", "equal", "to"); matched {
+				return before[start:trimEnd], start, trimEnd, true
 			}
 		}
+		return "", -1, trimEnd, false
 	}
-	if idx := numberOperatorRegex.FindStringSubmatchIndex(before[:trimEnd]); len(idx) >= 4 {
-		return before[idx[2]:idx[3]], idx[2], trimEnd, true
+	if w := isUnicodeOperatorSymbolAt(before, trimEnd); w > 0 {
+		start := trimEnd - w
+		for start > 0 {
+			if before[start-1] < 0x80 {
+				if isASCIIOperatorSymbol(before[start-1]) {
+					start--
+					continue
+				}
+				break
+			}
+			if uw := isUnicodeOperatorSymbolAt(before, start); uw > 0 {
+				start -= uw
+				continue
+			}
+			break
+		}
+		return before[start:trimEnd], start, trimEnd, true
+	}
+	head := before[:trimEnd]
+	switch last {
+	case 0x8E: // 于 = E4 BA 8E
+		if trimEnd >= 15 {
+			if strings.HasSuffix(head, "大于或等于") || strings.HasSuffix(head, "小于或等于") {
+				return head[trimEnd-15:], trimEnd - 15, trimEnd, true
+			}
+		}
+		if trimEnd >= 12 {
+			if strings.HasSuffix(head, "大于等于") || strings.HasSuffix(head, "小于等于") {
+				return head[trimEnd-12:], trimEnd - 12, trimEnd, true
+			}
+		}
+		if trimEnd >= 9 {
+			if strings.HasSuffix(head, "不低于") || strings.HasSuffix(head, "不少于") ||
+				strings.HasSuffix(head, "不小于") || strings.HasSuffix(head, "不高于") ||
+				strings.HasSuffix(head, "不大于") {
+				return head[trimEnd-9:], trimEnd - 9, trimEnd, true
+			}
+		}
+		if trimEnd >= 6 {
+			if strings.HasSuffix(head, "高于") || strings.HasSuffix(head, "大于") ||
+				strings.HasSuffix(head, "低于") || strings.HasSuffix(head, "小于") ||
+				strings.HasSuffix(head, "等于") {
+				return head[trimEnd-6:], trimEnd - 6, trimEnd, true
+			}
+		}
+	case 0x87: // 过 = E8 BF 87
+		if trimEnd >= 12 && strings.HasSuffix(head, "不得超过") {
+			return head[trimEnd-12:], trimEnd - 12, trimEnd, true
+		}
+		if trimEnd >= 9 && (strings.HasSuffix(head, "未超过") || strings.HasSuffix(head, "不超过")) {
+			return head[trimEnd-9:], trimEnd - 9, trimEnd, true
+		}
+		if trimEnd >= 6 && strings.HasSuffix(head, "超过") {
+			return head[trimEnd-6:], trimEnd - 6, trimEnd, true
+		}
+	case 0x91: // 少 = E5 B0 91
+		if trimEnd >= 6 && strings.HasSuffix(head, "至少") {
+			return head[trimEnd-6:], trimEnd - 6, trimEnd, true
+		}
+	case 0x9A: // 多 = E5 A4 9A
+		if trimEnd >= 6 && (strings.HasSuffix(head, "至多") || strings.HasSuffix(head, "最多")) {
+			return head[trimEnd-6:], trimEnd - 6, trimEnd, true
+		}
 	}
 	return "", -1, trimEnd, false
 }
@@ -106,22 +235,25 @@ func matchTrailingNumberOperator(after string) string {
 	if i == len(after) {
 		return ""
 	}
-	if after[i] < 0x80 {
-		if !isASCIIOperatorSymbol(after[i]) {
-			return ""
+	j := i
+	for j < len(after) {
+		if after[j] < 0x80 {
+			if isASCIIOperatorSymbol(after[j]) {
+				j++
+				continue
+			}
+			break
 		}
-		j := i + 1
-		for j < len(after) && isASCIIOperatorSymbol(after[j]) {
-			j++
+		if j+2 < len(after) && after[j] == 0xE2 && after[j+1] == 0x89 {
+			b := after[j+2]
+			if b == 0xA4 || b == 0xA5 || b == 0xA0 { // ≤, ≥, ≠
+				j += 3
+				continue
+			}
 		}
-		if j == len(after) || after[j] < 0x80 {
-			return after[i:j]
-		}
+		break
 	}
-	if m := numberTrailingOperatorRegex.FindStringSubmatch(after); len(m) > 1 {
-		return m[1]
-	}
-	return ""
+	return after[i:j]
 }
 
 func adjacentNumberSubjectWithLoc(prefix, op string, opStart int) string {
@@ -187,25 +319,97 @@ func isASCIIIdentifier(b byte) bool {
 	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_'
 }
 
+func matchOpPhrase(s string, words ...string) bool {
+	i := 0
+	for idx, w := range words {
+		if idx > 0 {
+			if i >= len(s) || !isASCIIWhitespace(s[i]) {
+				return false
+			}
+			for i < len(s) && isASCIIWhitespace(s[i]) {
+				i++
+			}
+		}
+		if !hasASCIIFoldAt(s, i, w) {
+			return false
+		}
+		i += len(w)
+	}
+	return i == len(s)
+}
+
 func normalizeNumberOperator(op string) string {
-	switch strings.ToLower(strings.Join(strings.Fields(op), " ")) {
-	case "≥", "不低于", "不少于", "不小于", "至少", "大于等于", "大于或等于", "at least", "no less than", "greater than or equal to":
+	switch op {
+	case ">=", "<=", "!=", ">", "<", "=":
+		return op
+	case "==":
+		return "="
+	case "≥", "不低于", "不少于", "不小于", "至少", "大于等于", "大于或等于":
 		return ">="
-	case "≤", "未超过", "不得超过", "不超过", "不高于", "不大于", "至多", "最多", "小于等于", "小于或等于", "at most", "no more than", "less than or equal to":
+	case "≤", "未超过", "不得超过", "不超过", "不高于", "不大于", "至多", "最多", "小于等于", "小于或等于":
 		return "<="
 	case "≠":
 		return "!="
-	case "超过", "高于", "大于", "greater than", "more than":
+	case "超过", "高于", "大于":
 		return ">"
-	case "低于", "小于", "less than", "fewer than":
+	case "低于", "小于":
 		return "<"
-	case "等于", "==":
+	case "等于":
 		return "="
-	case ">=", "<=", "!=", ">", "<", "=":
-		return op
-	default:
-		return "" // An arrow or an unsupported operator is not a comparison.
 	}
+	if op == "" || op[0] >= utf8.RuneSelf {
+		return ""
+	}
+	start, end := 0, len(op)
+	for start < end && isASCIIWhitespace(op[start]) {
+		start++
+	}
+	for end > start && isASCIIWhitespace(op[end-1]) {
+		end--
+	}
+	trimmed := op[start:end]
+	if trimmed == "" {
+		return ""
+	}
+	switch trimmed[0] | 0x20 {
+	case 'a':
+		if matchOpPhrase(trimmed, "at", "least") {
+			return ">="
+		}
+		if matchOpPhrase(trimmed, "at", "most") {
+			return "<="
+		}
+	case 'f':
+		if matchOpPhrase(trimmed, "fewer", "than") {
+			return "<"
+		}
+	case 'g':
+		if matchOpPhrase(trimmed, "greater", "than") {
+			return ">"
+		}
+		if matchOpPhrase(trimmed, "greater", "than", "or", "equal", "to") {
+			return ">="
+		}
+	case 'l':
+		if matchOpPhrase(trimmed, "less", "than") {
+			return "<"
+		}
+		if matchOpPhrase(trimmed, "less", "than", "or", "equal", "to") {
+			return "<="
+		}
+	case 'm':
+		if matchOpPhrase(trimmed, "more", "than") {
+			return ">"
+		}
+	case 'n':
+		if matchOpPhrase(trimmed, "no", "less", "than") {
+			return ">="
+		}
+		if matchOpPhrase(trimmed, "no", "more", "than") {
+			return "<="
+		}
+	}
+	return "" // An arrow or an unsupported operator is not a comparison.
 }
 
 func reverseNumberOperator(op string) string {
@@ -301,23 +505,8 @@ func adjacentNumberOperatorWithLoc(before, after string) (op string, opStart int
 		return "", opStart, trimEnd // Do not compare an inner operator as if its negation were absent.
 	}
 	scopePrefix = localClausePrefix(scopePrefix)
-	if scopePrefix != "" {
-		for offset := 0; offset < len(scopePrefix); {
-			loc := constraintMarkerRegex.FindStringIndex(scopePrefix[offset:])
-			if loc == nil {
-				break
-			}
-			marker := scopePrefix[offset+loc[0] : offset+loc[1]]
-			switch constraintKind(marker) {
-			case "prohibition", "factual_negation", "negative_recommendation", "exemption", "ambiguous":
-				return "", opStart, trimEnd
-			}
-			if loc[1] == 0 {
-				offset++
-			} else {
-				offset += loc[1]
-			}
-		}
+	if scopePrefix != "" && hasDisqualifyingConstraintMarker(scopePrefix) {
+		return "", opStart, trimEnd
 	}
 	if left != "" && right != "" && left != right {
 		return "", opStart, trimEnd // Two different relations cannot be represented by one operator.
@@ -334,27 +523,79 @@ func adjacentNumberOperator(before, after string) string {
 }
 
 func normalizeNumberUnit(unit string) string {
+	if unit == "" || unit == "s" || unit == "ms" || unit == "min" || unit == "h" || unit == "d" ||
+		unit == "req/s" || unit == "req/min" || unit == "req/h" || unit == "byte" ||
+		unit == "week" || unit == "month" || unit == "year" {
+		return unit
+	}
 	if unit == "B" {
 		return "byte"
 	}
-	switch strings.ToLower(unit) {
-	case "millisecond", "milliseconds", "ms", "毫秒":
+	if unit[0] >= utf8.RuneSelf {
+		switch unit {
+		case "毫秒":
+			return "ms"
+		case "秒":
+			return "s"
+		case "分钟":
+			return "min"
+		case "小时":
+			return "h"
+		case "天":
+			return "d"
+		case "周":
+			return "week"
+		case "个月":
+			return "month"
+		case "年":
+			return "year"
+		case "字节":
+			return "byte"
+		case "°C", "°c", "℃":
+			return "°C"
+		case "°F", "°f", "℉":
+			return "°F"
+		case "次/秒", "次/s", "次/S":
+			return "req/s"
+		case "次/分钟":
+			return "req/min"
+		case "次/小时":
+			return "req/h"
+		case "次/天", "次/d", "次/D":
+			return "req/d"
+		}
+		if len(unit) > 4 && strings.HasPrefix(unit, "次/") {
+			switch toLowerASCIIFast(unit[len("次/"):]) {
+			case "min":
+				return "req/min"
+			case "h":
+				return "req/h"
+			case "s":
+				return "req/s"
+			case "d":
+				return "req/d"
+			}
+		}
+		return unit
+	}
+	switch toLowerASCIIFast(unit) {
+	case "millisecond", "milliseconds", "ms":
 		return "ms"
-	case "second", "seconds", "sec", "s", "秒":
+	case "second", "seconds", "sec", "s":
 		return "s"
-	case "minute", "minutes", "min", "分钟":
+	case "minute", "minutes", "min":
 		return "min"
-	case "hour", "hours", "h", "小时":
+	case "hour", "hours", "h":
 		return "h"
-	case "day", "days", "d", "天":
+	case "day", "days", "d":
 		return "d"
-	case "week", "weeks", "周":
+	case "week", "weeks":
 		return "week"
-	case "month", "months", "个月":
+	case "month", "months":
 		return "month"
-	case "year", "years", "年":
+	case "year", "years":
 		return "year"
-	case "byte", "bytes", "字节":
+	case "byte", "bytes":
 		return "byte"
 	case "kib":
 		return "KiB"
@@ -364,18 +605,12 @@ func normalizeNumberUnit(unit string) string {
 		return "GiB"
 	case "tib":
 		return "TiB"
-	case "°c", "℃":
-		return "°C"
-	case "°f", "℉":
-		return "°F"
-	case "req/s", "reqs/s", "qps", "rps", "次/秒", "次/s":
+	case "req/s", "reqs/s", "qps", "rps":
 		return "req/s"
-	case "req/min", "reqs/min", "rpm", "次/分钟", "次/min":
+	case "req/min", "reqs/min", "rpm":
 		return "req/min"
-	case "req/h", "reqs/h", "次/小时", "次/h":
+	case "req/h", "reqs/h":
 		return "req/h"
-	case "次/天", "次/d":
-		return "req/d"
 	default:
 		return unit // Case can distinguish bytes from bits; do not fold it.
 	}
@@ -478,11 +713,334 @@ func numberOccurrences(s string) []numberOccurrence {
 	return numberOccurrencesWithMask(s, nil)
 }
 
+func appendStandaloneNumberSpans(dst [][2]int, s string) [][2]int {
+	for i := 0; i < len(s); {
+		start := i
+		b := s[i]
+		if b == '+' || b == '-' {
+			if i+1 >= len(s) || s[i+1] < '0' || s[i+1] > '9' {
+				i++
+				continue
+			}
+			i++
+		} else if b < '0' || b > '9' {
+			i++
+			continue
+		}
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		for i+1 < len(s) && s[i] == '.' && s[i+1] >= '0' && s[i+1] <= '9' {
+			i += 2
+			for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+				i++
+			}
+		}
+		if i+1 < len(s) && (s[i] == 'e' || s[i] == 'E') {
+			exp := i + 1
+			if s[exp] == '+' || s[exp] == '-' {
+				exp++
+			}
+			if exp < len(s) && s[exp] >= '0' && s[exp] <= '9' {
+				i = exp + 1
+				for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+					i++
+				}
+			}
+		}
+		if i < len(s) && s[i] == '%' {
+			i++
+		}
+		dst = append(dst, [2]int{start, i})
+	}
+	return dst
+}
+
+// matchNumberUnit matches numberUnitRegex at the start of s (with optional
+// leading RE2 whitespace) using exact leftmost-first regex precedence.
+func matchNumberUnit(s string) (unit string, unitEnd int, unitAdjacent bool, ok bool) {
+	i := 0
+	for i < len(s) && isRE2Space(s[i]) {
+		i++
+	}
+	if i >= len(s) {
+		return "", 0, false, false
+	}
+	rest := s[i:]
+	b := rest[0]
+	matchLen := 0
+	if b < utf8.RuneSelf {
+		switch b | 0x20 {
+		case 'b':
+			switch {
+			case hasASCIIFoldAt(rest, 0, "bytes"):
+				matchLen = 5
+			case hasASCIIFoldAt(rest, 0, "byte"):
+				matchLen = 4
+			case hasASCIIFoldAt(rest, 0, "bps"):
+				matchLen = 3
+			default:
+				matchLen = 1
+			}
+		case 'c':
+			if hasASCIIFoldAt(rest, 0, "cny") {
+				matchLen = 3
+			}
+		case 'd':
+			switch {
+			case hasASCIIFoldAt(rest, 0, "days"):
+				matchLen = 4
+			case hasASCIIFoldAt(rest, 0, "day"):
+				matchLen = 3
+			default:
+				matchLen = 1
+			}
+		case 'e':
+			switch {
+			case hasASCIIFoldAt(rest, 0, "eur"):
+				matchLen = 3
+			case hasASCIIFoldAt(rest, 0, "em"):
+				matchLen = 2
+			}
+		case 'f':
+			if hasASCIIFoldAt(rest, 0, "fps") {
+				matchLen = 3
+			}
+		case 'g':
+			switch {
+			case hasASCIIFoldAt(rest, 0, "gbps"):
+				matchLen = 4
+			case hasASCIIFoldAt(rest, 0, "ghz"):
+				matchLen = 3
+			case hasASCIIFoldAt(rest, 0, "gib"):
+				matchLen = 3
+			case hasASCIIFoldAt(rest, 0, "gb"):
+				// Note: regex lists "gb" before "gbp", so "gbp" matches "gb" and
+				// is subsequently rejected by the trailing identifier boundary check.
+				matchLen = 2
+			}
+		case 'h':
+			switch {
+			case hasASCIIFoldAt(rest, 0, "hours"):
+				matchLen = 5
+			case hasASCIIFoldAt(rest, 0, "hour"):
+				matchLen = 4
+			case hasASCIIFoldAt(rest, 0, "hz"):
+				matchLen = 2
+			default:
+				matchLen = 1
+			}
+		case 'j':
+			if hasASCIIFoldAt(rest, 0, "jpy") {
+				matchLen = 3
+			}
+		case 'k':
+			switch {
+			case hasASCIIFoldAt(rest, 0, "kbps"):
+				matchLen = 4
+			case hasASCIIFoldAt(rest, 0, "khz"):
+				matchLen = 3
+			case hasASCIIFoldAt(rest, 0, "kib"):
+				matchLen = 3
+			case hasASCIIFoldAt(rest, 0, "kb"):
+				matchLen = 2
+			}
+		case 'm':
+			switch {
+			case hasASCIIFoldAt(rest, 0, "milliseconds"):
+				matchLen = 12
+			case hasASCIIFoldAt(rest, 0, "millisecond"):
+				matchLen = 11
+			case hasASCIIFoldAt(rest, 0, "minutes"):
+				matchLen = 7
+			case hasASCIIFoldAt(rest, 0, "minute"):
+				matchLen = 6
+			case hasASCIIFoldAt(rest, 0, "months"):
+				matchLen = 6
+			case hasASCIIFoldAt(rest, 0, "month"):
+				matchLen = 5
+			case hasASCIIFoldAt(rest, 0, "mbps"):
+				matchLen = 4
+			case hasASCIIFoldAt(rest, 0, "mhz"):
+				matchLen = 3
+			case hasASCIIFoldAt(rest, 0, "mib"):
+				matchLen = 3
+			case hasASCIIFoldAt(rest, 0, "min"):
+				matchLen = 3
+			case hasASCIIFoldAt(rest, 0, "ms"):
+				matchLen = 2
+			case hasASCIIFoldAt(rest, 0, "mb"):
+				matchLen = 2
+			}
+		case 'o':
+			if hasASCIIFoldAt(rest, 0, "ops/s") {
+				matchLen = 5
+			}
+		case 'p':
+			if hasASCIIFoldAt(rest, 0, "px") || hasASCIIFoldAt(rest, 0, "pt") {
+				matchLen = 2
+			}
+		case 'q':
+			if hasASCIIFoldAt(rest, 0, "qps") {
+				matchLen = 3
+			}
+		case 'r':
+			switch {
+			case hasASCIIFoldAt(rest, 0, "reqs/min"):
+				matchLen = 8
+			case hasASCIIFoldAt(rest, 0, "reqs/s"):
+				matchLen = 6
+			case hasASCIIFoldAt(rest, 0, "reqs/h"):
+				matchLen = 6
+			case hasASCIIFoldAt(rest, 0, "reqs"):
+				matchLen = 4
+			case hasASCIIFoldAt(rest, 0, "req/min"):
+				matchLen = 7
+			case hasASCIIFoldAt(rest, 0, "req/s"):
+				matchLen = 5
+			case hasASCIIFoldAt(rest, 0, "req/h"):
+				matchLen = 5
+			case hasASCIIFoldAt(rest, 0, "req"):
+				matchLen = 3
+			case hasASCIIFoldAt(rest, 0, "rps"):
+				matchLen = 3
+			case hasASCIIFoldAt(rest, 0, "rpm"):
+				matchLen = 3
+			case hasASCIIFoldAt(rest, 0, "rem"):
+				matchLen = 3
+			case hasASCIIFoldAt(rest, 0, "rmb"):
+				matchLen = 3
+			}
+		case 's':
+			switch {
+			case hasASCIIFoldAt(rest, 0, "seconds"):
+				matchLen = 7
+			case hasASCIIFoldAt(rest, 0, "second"):
+				matchLen = 6
+			case hasASCIIFoldAt(rest, 0, "sec"):
+				matchLen = 3
+			default:
+				matchLen = 1
+			}
+		case 't':
+			switch {
+			case hasASCIIFoldAt(rest, 0, "tps"):
+				matchLen = 3
+			case hasASCIIFoldAt(rest, 0, "tib"):
+				matchLen = 3
+			case hasASCIIFoldAt(rest, 0, "tb"):
+				matchLen = 2
+			}
+		case 'u':
+			if hasASCIIFoldAt(rest, 0, "usd") {
+				matchLen = 3
+			}
+		case 'w':
+			if hasASCIIFoldAt(rest, 0, "weeks") {
+				matchLen = 5
+			} else if hasASCIIFoldAt(rest, 0, "week") {
+				matchLen = 4
+			}
+		case 'y':
+			if hasASCIIFoldAt(rest, 0, "years") {
+				matchLen = 5
+			} else if hasASCIIFoldAt(rest, 0, "year") {
+				matchLen = 4
+			}
+		}
+	} else {
+		switch b {
+		case 0xC2: // ° = C2 B0
+			if len(rest) >= 3 && rest[1] == 0xB0 {
+				c := rest[2] | 0x20
+				if c == 'c' || c == 'f' {
+					matchLen = 3
+				}
+			}
+		case 0xE2: // ℃ = E2 84 83, ℉ = E2 84 89
+			if strings.HasPrefix(rest, "℃") || strings.HasPrefix(rest, "℉") {
+				matchLen = 3
+			}
+		case 0xE4: // 个月, 万元, 亿元
+			if strings.HasPrefix(rest, "个月") || strings.HasPrefix(rest, "万元") || strings.HasPrefix(rest, "亿元") {
+				matchLen = 6
+			}
+		case 0xE5: // 分钟, 小时, 字节, 周, 年, 天, 千元, 元
+			switch {
+			case strings.HasPrefix(rest, "分钟"), strings.HasPrefix(rest, "小时"),
+				strings.HasPrefix(rest, "字节"), strings.HasPrefix(rest, "千元"):
+				matchLen = 6
+			case strings.HasPrefix(rest, "周"), strings.HasPrefix(rest, "年"),
+				strings.HasPrefix(rest, "天"), strings.HasPrefix(rest, "元"):
+				matchLen = 3
+			}
+		case 0xE6: // 毫秒, 次/...
+			if strings.HasPrefix(rest, "毫秒") {
+				matchLen = 6
+			} else if strings.HasPrefix(rest, "次") {
+				if len(rest) >= 5 && rest[3] == '/' {
+					switch {
+					case strings.HasPrefix(rest[4:], "秒"), strings.HasPrefix(rest[4:], "天"):
+						matchLen = 7
+					case strings.HasPrefix(rest[4:], "分钟"), strings.HasPrefix(rest[4:], "小时"):
+						matchLen = 10
+					case hasASCIIFoldAt(rest, 4, "min"):
+						matchLen = 7
+					case (rest[4]|0x20) == 's' || (rest[4]|0x20) == 'h' || (rest[4]|0x20) == 'd':
+						matchLen = 5
+					default:
+						matchLen = 3
+					}
+				} else {
+					matchLen = 3
+				}
+			}
+		case 0xE7: // 秒
+			if strings.HasPrefix(rest, "秒") {
+				matchLen = 3
+			}
+		}
+	}
+	if matchLen == 0 {
+		return "", 0, false, false
+	}
+	return rest[:matchLen], i + matchLen, i == 0, true
+}
+
+func matchPerSecondSuffix(s string) bool {
+	if s == "" {
+		return false
+	}
+	if strings.HasSuffix(s, "每秒") {
+		return true
+	}
+	last := s[len(s)-1] | 0x20
+	if last == 's' {
+		p := len(s) - 1
+		for p > 0 && isRE2Space(s[p-1]) {
+			p--
+		}
+		return p > 0 && s[p-1] == '/'
+	}
+	if last == 'd' && len(s) >= 10 && hasASCIIFoldAt(s, len(s)-6, "second") {
+		p := len(s) - 6
+		if p == 0 || !isRE2Space(s[p-1]) {
+			return false
+		}
+		for p > 0 && isRE2Space(s[p-1]) {
+			p--
+		}
+		return p >= 3 && hasASCIIFoldAt(s, p-3, "per")
+	}
+	return false
+}
+
 func numberOccurrencesWithMask(s string, maskPtr *[]bool) []numberOccurrence {
 	if !hasASCIIDigit(s) {
 		return nil
 	}
-	locs := standaloneNumRegex.FindAllStringIndex(s, -1)
+	var locBuf [64][2]int
+	locs := appendStandaloneNumberSpans(locBuf[:0], s)
 	if len(locs) == 0 {
 		return nil
 	}
@@ -497,7 +1055,7 @@ func numberOccurrencesWithMask(s string, maskPtr *[]bool) []numberOccurrence {
 			labels = structuralNumberSpans(s)
 		}
 	}
-	var result []numberOccurrence
+	result := make([]numberOccurrence, 0, len(locs))
 	labelIdx := 0
 	for _, loc := range locs {
 		start, end := loc[0], loc[1]
@@ -524,10 +1082,10 @@ func numberOccurrencesWithMask(s string, maskPtr *[]bool) []numberOccurrence {
 			}
 		}
 		unitAdjacent := false
-		if idx := numberUnitRegex.FindStringSubmatchIndex(s[end:unitLimit]); len(idx) >= 4 {
-			unit = s[end+idx[2] : end+idx[3]]
-			unitEnd = end + idx[1]
-			unitAdjacent = idx[2] == 0
+		if u, uEnd, adj, ok := matchNumberUnit(s[end:unitLimit]); ok {
+			unit = u
+			unitEnd = end + uEnd
+			unitAdjacent = adj
 			if unitEnd < len(s) && isASCIIIdentifier(s[unitEnd]) {
 				unit = ""
 				unitEnd = end
@@ -574,14 +1132,19 @@ func numberOccurrencesWithMask(s string, maskPtr *[]bool) []numberOccurrence {
 				}
 			}
 			if trailingNonASCII {
-				prefixTrimmed = strings.TrimSpace(numberOperatorRegex.ReplaceAllString(strings.TrimSpace(prefix), ""))
+				trimmed := strings.TrimSpace(prefix)
+				if _, trimmedOpStart, _, matched := matchNumberOperator(trimmed); matched {
+					prefixTrimmed = strings.TrimSpace(trimmed[:trimmedOpStart])
+				} else {
+					prefixTrimmed = trimmed
+				}
 			} else if opStart >= 0 {
 				prefixTrimmed = strings.TrimSpace(prefix[:opStart])
 			} else {
 				prefixTrimmed = strings.TrimSpace(prefix)
 			}
 			switch {
-			case strings.Contains(localPrefix, "每秒") || strings.Contains(localPrefix, "每s") || perSecondPrefixRE.MatchString(prefixTrimmed):
+			case strings.Contains(localPrefix, "每秒") || strings.Contains(localPrefix, "每s") || matchPerSecondSuffix(prefixTrimmed):
 				normUnit = "req/s"
 			case strings.Contains(localPrefix, "每分钟") || strings.Contains(localPrefix, "每分") || strings.Contains(localPrefix, "每min"):
 				normUnit = "req/min"

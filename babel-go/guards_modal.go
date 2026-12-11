@@ -1,7 +1,6 @@
 package main
 
 import (
-	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -10,46 +9,133 @@ import (
 // Constraint guards reject explicit conflicts for the same lexical action.
 // Unmatched or reordered clauses remain unknown and must be compared by the
 // model; a local non-failure never proves that a constraint was preserved.
-var constraintMarkerRegex = regexp.MustCompile(`(?i)\b(?:must\s+not|shall\s+not|should\s+not|may\s+not|not\s+required\s+to|must|shall|should|may|cannot|never|not|no)\b|不得不|不能不|不允许|不可以|禁止|不得|严禁|绝不|不能|不可|无需|无须|不必|必须|务必|应当|须|建议|允许|可以|仅可|才可|尚未|未经|未曾|未|不`)
 
 type constraintClause struct {
 	Kind, Body, Marker, Scope string
 	ScopeKnown                bool
 }
 
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v'
+}
+
+func matchFoldedWords2(s, w1, w2 string) bool {
+	if !hasASCIIFoldAt(s, 0, w1) {
+		return false
+	}
+	i := len(w1)
+	if i >= len(s) || !isASCIIWhitespace(s[i]) {
+		return false
+	}
+	for i < len(s) && isASCIIWhitespace(s[i]) {
+		i++
+	}
+	return len(s)-i == len(w2) && hasASCIIFoldAt(s, i, w2)
+}
+
+func matchFoldedWords3(s, w1, w2, w3 string) bool {
+	if !hasASCIIFoldAt(s, 0, w1) {
+		return false
+	}
+	i := len(w1)
+	if i >= len(s) || !isASCIIWhitespace(s[i]) {
+		return false
+	}
+	for i < len(s) && isASCIIWhitespace(s[i]) {
+		i++
+	}
+	if !hasASCIIFoldAt(s, i, w2) {
+		return false
+	}
+	i += len(w2)
+	if i >= len(s) || !isASCIIWhitespace(s[i]) {
+		return false
+	}
+	for i < len(s) && isASCIIWhitespace(s[i]) {
+		i++
+	}
+	return len(s)-i == len(w3) && hasASCIIFoldAt(s, i, w3)
+}
+
 func constraintKind(marker string) string {
-	m := marker
-	if len(marker) > 0 && marker[0] < utf8.RuneSelf {
-		needsNorm := false
-		for i := 0; i < len(marker); i++ {
-			b := marker[i]
-			if (b >= 'A' && b <= 'Z') || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' {
-				needsNorm = true
-				break
+	if marker == "" {
+		return "factual_negation"
+	}
+	if marker[0] < utf8.RuneSelf {
+		start, end := 0, len(marker)
+		for start < end && isASCIIWhitespace(marker[start]) {
+			start++
+		}
+		for end > start && isASCIIWhitespace(marker[end-1]) {
+			end--
+		}
+		m := marker[start:end]
+		if m == "" {
+			return "factual_negation"
+		}
+		switch m[0] | 0x20 {
+		case 'c':
+			if len(m) == 6 && hasASCIIFoldAt(m, 0, "cannot") {
+				return "ambiguous"
+			}
+		case 'm':
+			if len(m) == 4 && hasASCIIFoldAt(m, 0, "must") {
+				return "obligation"
+			}
+			if len(m) == 3 && hasASCIIFoldAt(m, 0, "may") {
+				return "permission"
+			}
+			if matchFoldedWords2(m, "must", "not") {
+				return "prohibition"
+			}
+			if matchFoldedWords2(m, "may", "not") {
+				return "ambiguous"
+			}
+		case 'n':
+			if len(m) == 3 && hasASCIIFoldAt(m, 0, "not") {
+				return "ambiguous"
+			}
+			if len(m) == 2 && hasASCIIFoldAt(m, 0, "no") {
+				return "ambiguous"
+			}
+			if len(m) == 5 && hasASCIIFoldAt(m, 0, "never") {
+				return "prohibition"
+			}
+			if matchFoldedWords3(m, "not", "required", "to") {
+				return "exemption"
+			}
+		case 's':
+			if len(m) == 5 && hasASCIIFoldAt(m, 0, "shall") {
+				return "obligation"
+			}
+			if len(m) == 6 && hasASCIIFoldAt(m, 0, "should") {
+				return "recommendation"
+			}
+			if matchFoldedWords2(m, "shall", "not") {
+				return "prohibition"
+			}
+			if matchFoldedWords2(m, "should", "not") {
+				return "negative_recommendation"
 			}
 		}
-		if needsNorm {
-			m = strings.ToLower(strings.Join(strings.Fields(marker), " "))
-		}
+		return "factual_negation"
 	}
-	switch m {
-	case "cannot", "may not", "not", "no", "不", "未", "未经":
+	switch marker {
+	case "不", "未", "未经":
 		// Bare negation can be a statement, an imperative or part of a modal
 		// phrase. Do not call "do not X" -> "MUST NOT X" a factual conflict.
 		// A prerequisite such as 未经审批 is not a standalone action either.
 		// Contextual comparison must still decide scope and modal equivalence.
 		return "ambiguous"
-	case "must not", "shall not", "never", "不允许", "不可以", "禁止", "不得", "严禁", "绝不", "不能", "不可":
+	case "不允许", "不可以", "禁止", "不得", "严禁", "绝不", "不能", "不可":
 		return "prohibition"
-	case "must", "shall", "必须", "务必", "应当", "须", "不得不", "不能不":
+	case "必须", "务必", "应当", "须", "不得不", "不能不":
 		return "obligation"
-	case "may", "允许", "可以", "仅可", "才可":
+	case "允许", "可以", "仅可", "才可":
 		return "permission"
-	case "should", "建议":
+	case "建议":
 		return "recommendation"
-	case "should not":
-		return "negative_recommendation"
-	case "not required to", "无需", "无须", "不必":
+	case "无需", "无须", "不必":
 		return "exemption"
 	default:
 		return "factual_negation"
@@ -60,23 +146,27 @@ func normalizeClause(s string) string {
 	if s == "" {
 		return ""
 	}
-	var out strings.Builder
-	out.Grow(len(s))
-	for _, r := range s {
-		if r < utf8.RuneSelf {
-			if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\v' || r == '\f' {
+	var stack [128]byte
+	buf := stack[:0]
+	if len(s) > len(stack) {
+		buf = make([]byte, 0, len(s))
+	}
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			i++
+			switch b {
+			case ' ', '\t', '\n', '\r', '\v', '\f', '`', '"', '\'', ':', '(', ')', '[', ']':
 				continue
 			}
-			switch r {
-			case '`', '"', '\'', ':', '(', ')', '[', ']':
-				continue
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
 			}
-			if r >= 'A' && r <= 'Z' {
-				r += 'a' - 'A'
-			}
-			out.WriteByte(byte(r))
+			buf = append(buf, b)
 			continue
 		}
+		r, w := utf8.DecodeRuneInString(s[i:])
+		i += w
 		if unicode.IsSpace(r) {
 			continue
 		}
@@ -84,9 +174,42 @@ func normalizeClause(s string) string {
 		case '：', '（', '）', '【', '】':
 			continue
 		}
-		out.WriteRune(unicode.ToLower(r))
+		lr := unicode.ToLower(r)
+		if lr < utf8.RuneSelf {
+			buf = append(buf, byte(lr))
+		} else {
+			buf = utf8.AppendRune(buf, lr)
+		}
 	}
-	return strings.Trim(out.String(), "，,。.;；、&∧ ")
+	// Trim leading/trailing "，,。.;；、&∧ " identically to strings.Trim.
+	start := 0
+	for start < len(buf) {
+		r, w := utf8.DecodeRune(buf[start:])
+		if !isClauseTrimRune(r) {
+			break
+		}
+		start += w
+	}
+	end := len(buf)
+	for end > start {
+		r, w := utf8.DecodeLastRune(buf[start:end])
+		if !isClauseTrimRune(r) {
+			break
+		}
+		end -= w
+	}
+	if start >= end {
+		return ""
+	}
+	return string(buf[start:end])
+}
+
+func isClauseTrimRune(r rune) bool {
+	switch r {
+	case '，', ',', '。', '.', ';', '；', '、', '&', '∧', ' ':
+		return true
+	}
+	return false
 }
 
 func localClausePrefix(s string) string {
@@ -128,8 +251,6 @@ func localModalScope(s string, position int) (string, bool) {
 	return normalizeClause(scopePrefix), scopeKnown
 }
 
-var coordinatedModalSplitRE = regexp.MustCompile(`(?i)[、|/]|以及|[和及或]|\s+(?:and|or)\s+`)
-
 func mightHaveCoordinatedModal(rawBody string) bool {
 	if strings.ContainsAny(rawBody, "、|/和及或") {
 		return true
@@ -147,15 +268,96 @@ func mightHaveCoordinatedModal(rawBody string) bool {
 	return containsASCIIFold(rawBody, "and") || containsASCIIFold(rawBody, "or")
 }
 
-func coordinatedModalItems(rawBody string) []string {
+func appendCoordinatedModalItems(dst []string, rawBody string) []string {
 	if !mightHaveCoordinatedModal(rawBody) {
 		return nil
 	}
-	parts := coordinatedModalSplitRE.Split(rawBody, -1)
-	if len(parts) < 2 {
+	segStart := 0
+	found := false
+	for i := 0; i < len(rawBody); {
+		b := rawBody[i]
+		if b < utf8.RuneSelf {
+			if b == '|' || b == '/' {
+				dst = append(dst, rawBody[segStart:i])
+				i++
+				segStart = i
+				found = true
+				continue
+			}
+			if isRE2Space(b) {
+				j := i + 1
+				for j < len(rawBody) && isRE2Space(rawBody[j]) {
+					j++
+				}
+				wordLen := 0
+				if hasASCIIFoldAt(rawBody, j, "and") {
+					wordLen = 3
+				} else if hasASCIIFoldAt(rawBody, j, "or") {
+					wordLen = 2
+				}
+				if wordLen > 0 && j+wordLen < len(rawBody) && isRE2Space(rawBody[j+wordLen]) {
+					k := j + wordLen + 1
+					for k < len(rawBody) && isRE2Space(rawBody[k]) {
+						k++
+					}
+					dst = append(dst, rawBody[segStart:i])
+					i = k
+					segStart = k
+					found = true
+					continue
+				}
+				i = j
+				continue
+			}
+			i++
+			continue
+		}
+		switch b {
+		case 0xE3: // 、 = E3 80 81
+			if strings.HasPrefix(rawBody[i:], "、") {
+				dst = append(dst, rawBody[segStart:i])
+				i += len("、")
+				segStart = i
+				found = true
+				continue
+			}
+		case 0xE4: // 以 = E4 BB A5
+			if strings.HasPrefix(rawBody[i:], "以及") {
+				dst = append(dst, rawBody[segStart:i])
+				i += len("以及")
+				segStart = i
+				found = true
+				continue
+			}
+		case 0xE5: // 和 = E5 92 8C, 及 = E5 8F 8A
+			if strings.HasPrefix(rawBody[i:], "和") || strings.HasPrefix(rawBody[i:], "及") {
+				dst = append(dst, rawBody[segStart:i])
+				i += 3
+				segStart = i
+				found = true
+				continue
+			}
+		case 0xE6: // 或 = E6 88 96
+			if strings.HasPrefix(rawBody[i:], "或") {
+				dst = append(dst, rawBody[segStart:i])
+				i += len("或")
+				segStart = i
+				found = true
+				continue
+			}
+		}
+		_, w := utf8.DecodeRuneInString(rawBody[i:])
+		i += w
+	}
+	if !found {
 		return nil
 	}
-	return parts
+	dst = append(dst, rawBody[segStart:])
+	return dst
+}
+
+func coordinatedModalItems(rawBody string) []string {
+	return appendCoordinatedModalItems(nil, rawBody)
 }
 
 var shortProhibitCompounds = []string{
@@ -262,7 +464,8 @@ func appendShortModalClausesCore(s string, clauses []constraintClause, includeDi
 		requireCJK2 bool
 	}
 	const markerLen = 3 // len("禁") == len("免") == 3
-	var matches []shortMatch
+	var matchBuf [16]shortMatch
+	matches := matchBuf[:0]
 	for len(matches) < maxShortModalClauses && (nextJin >= 0 || nextMian >= 0) {
 		var pos int
 		var isJin bool
@@ -329,68 +532,266 @@ func appendShortModalClausesCore(s string, clauses []constraintClause, includeDi
 	return clauses
 }
 
-func mightHaveConstraintMarker(s string) bool {
-	if s == "" {
-		return false
-	}
-	hasNonASCII := false
-	prevWord := false
-	for i := 0; i < len(s); i++ {
-		b := s[i]
-		if b >= utf8.RuneSelf {
-			hasNonASCII = true
-			prevWord = false
-			continue
+// scanConstraintMarkerAt returns the end byte offset (> i) if a constraint
+// marker begins at byte i in s, or 0 otherwise. Semantics match
+// constraintMarkerRegex identically (leftmost-first with RE2 \b and \s).
+func scanConstraintMarkerAt(s string, i int) int {
+	b := s[i]
+	if b < utf8.RuneSelf {
+		if !isASCIIIdentifier(b) || (i > 0 && isASCIIIdentifier(s[i-1])) {
+			return 0
 		}
-		curWord := isASCIIIdentifier(b)
-		if !prevWord && curWord && i+1 < len(s) {
-			c2 := s[i+1] | 0x20
-			switch b | 0x20 {
-			case 'm':
-				if c2 == 'a' || c2 == 'u' {
-					return true
+		switch b | 0x20 {
+		case 'c':
+			if hasASCIIFoldAt(s, i, "cannot") && (i+6 == len(s) || !isASCIIIdentifier(s[i+6])) {
+				return i + 6
+			}
+		case 'm':
+			if hasASCIIFoldAt(s, i, "must") {
+				j := i + 4
+				if j == len(s) || !isASCIIIdentifier(s[j]) {
+					if j < len(s) && isRE2Space(s[j]) {
+						k := j + 1
+						for k < len(s) && isRE2Space(s[k]) {
+							k++
+						}
+						if hasASCIIFoldAt(s, k, "not") && (k+3 == len(s) || !isASCIIIdentifier(s[k+3])) {
+							return k + 3
+						}
+					}
+					return j
 				}
-			case 's':
-				if c2 == 'h' {
-					return true
+			}
+			if hasASCIIFoldAt(s, i, "may") {
+				j := i + 3
+				if j == len(s) || !isASCIIIdentifier(s[j]) {
+					if j < len(s) && isRE2Space(s[j]) {
+						k := j + 1
+						for k < len(s) && isRE2Space(s[k]) {
+							k++
+						}
+						if hasASCIIFoldAt(s, k, "not") && (k+3 == len(s) || !isASCIIIdentifier(s[k+3])) {
+							return k + 3
+						}
+					}
+					return j
 				}
-			case 'c':
-				if c2 == 'a' {
-					return true
+			}
+		case 'n':
+			if hasASCIIFoldAt(s, i, "never") && (i+5 == len(s) || !isASCIIIdentifier(s[i+5])) {
+				return i + 5
+			}
+			if hasASCIIFoldAt(s, i, "not") {
+				j := i + 3
+				if j == len(s) || !isASCIIIdentifier(s[j]) {
+					if j < len(s) && isRE2Space(s[j]) {
+						k := j + 1
+						for k < len(s) && isRE2Space(s[k]) {
+							k++
+						}
+						if hasASCIIFoldAt(s, k, "required") && k+8 < len(s) && isRE2Space(s[k+8]) {
+							m := k + 9
+							for m < len(s) && isRE2Space(s[m]) {
+								m++
+							}
+							if hasASCIIFoldAt(s, m, "to") && (m+2 == len(s) || !isASCIIIdentifier(s[m+2])) {
+								return m + 2
+							}
+						}
+					}
+					return j
 				}
-			case 'n':
-				if c2 == 'e' || c2 == 'o' {
-					return true
+			}
+			if hasASCIIFoldAt(s, i, "no") && (i+2 == len(s) || !isASCIIIdentifier(s[i+2])) {
+				return i + 2
+			}
+		case 's':
+			if hasASCIIFoldAt(s, i, "shall") {
+				j := i + 5
+				if j == len(s) || !isASCIIIdentifier(s[j]) {
+					if j < len(s) && isRE2Space(s[j]) {
+						k := j + 1
+						for k < len(s) && isRE2Space(s[k]) {
+							k++
+						}
+						if hasASCIIFoldAt(s, k, "not") && (k+3 == len(s) || !isASCIIIdentifier(s[k+3])) {
+							return k + 3
+						}
+					}
+					return j
+				}
+			}
+			if hasASCIIFoldAt(s, i, "should") {
+				j := i + 6
+				if j == len(s) || !isASCIIIdentifier(s[j]) {
+					if j < len(s) && isRE2Space(s[j]) {
+						k := j + 1
+						for k < len(s) && isRE2Space(s[k]) {
+							k++
+						}
+						if hasASCIIFoldAt(s, k, "not") && (k+3 == len(s) || !isASCIIIdentifier(s[k+3])) {
+							return k + 3
+						}
+					}
+					return j
 				}
 			}
 		}
-		prevWord = curWord
+		return 0
 	}
-	if !hasNonASCII {
-		return false
+
+	switch b {
+	case 0xE4: // 不, 严, 仅
+		rest := s[i:]
+		if strings.HasPrefix(rest, "不") {
+			switch {
+			case strings.HasPrefix(rest, "不得不"), strings.HasPrefix(rest, "不能不"),
+				strings.HasPrefix(rest, "不允许"), strings.HasPrefix(rest, "不可以"):
+				return i + 9
+			case strings.HasPrefix(rest, "不得"), strings.HasPrefix(rest, "不能"),
+				strings.HasPrefix(rest, "不可"), strings.HasPrefix(rest, "不必"):
+				return i + 6
+			default:
+				return i + 3
+			}
+		}
+		if strings.HasPrefix(rest, "严禁") || strings.HasPrefix(rest, "仅可") {
+			return i + 6
+		}
+	case 0xE5: // 允, 务, 可, 尚, 应, 建, 必
+		rest := s[i:]
+		if strings.HasPrefix(rest, "必须") || strings.HasPrefix(rest, "务必") ||
+			strings.HasPrefix(rest, "应当") || strings.HasPrefix(rest, "建议") ||
+			strings.HasPrefix(rest, "允许") || strings.HasPrefix(rest, "可以") ||
+			strings.HasPrefix(rest, "尚未") {
+			return i + 6
+		}
+	case 0xE6: // 才, 无, 未
+		rest := s[i:]
+		if strings.HasPrefix(rest, "未") {
+			if strings.HasPrefix(rest, "未经") || strings.HasPrefix(rest, "未曾") {
+				return i + 6
+			}
+			return i + 3
+		}
+		if strings.HasPrefix(rest, "无需") || strings.HasPrefix(rest, "无须") || strings.HasPrefix(rest, "才可") {
+			return i + 6
+		}
+	case 0xE7: // 禁, 绝
+		rest := s[i:]
+		if strings.HasPrefix(rest, "禁止") || strings.HasPrefix(rest, "绝不") {
+			return i + 6
+		}
+	case 0xE9: // 须
+		if strings.HasPrefix(s[i:], "须") {
+			return i + 3
+		}
 	}
-	return strings.Contains(s, "不") ||
-		strings.Contains(s, "未") ||
-		strings.Contains(s, "须") ||
-		strings.Contains(s, "可") ||
-		strings.Contains(s, "禁止") ||
-		strings.Contains(s, "严禁") ||
-		strings.Contains(s, "务必") ||
-		strings.Contains(s, "应当") ||
-		strings.Contains(s, "建议") ||
-		strings.Contains(s, "允许") ||
-		strings.Contains(s, "无需")
+	return 0
 }
 
-func isEmbeddedModifierMatch(s string, loc []int) bool {
-	marker := s[loc[0]:loc[1]]
+// appendConstraintMarkerMatches appends [start, end] byte offsets for all
+// constraint markers in s up to limit (or unlimited if limit < 0).
+func appendConstraintMarkerMatches(dst [][2]int, s string, limit int) [][2]int {
+	if s == "" || limit == 0 {
+		return dst
+	}
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if isASCIIIdentifier(b) {
+				if end := scanConstraintMarkerAt(s, i); end > 0 {
+					dst = append(dst, [2]int{i, end})
+					if limit > 0 && len(dst) >= limit {
+						return dst
+					}
+					i = end
+					continue
+				}
+				// Word boundary \b cannot match inside an ASCII identifier run.
+				for i < len(s) && s[i] < utf8.RuneSelf && isASCIIIdentifier(s[i]) {
+					i++
+				}
+				continue
+			}
+			i++
+			continue
+		}
+		if end := scanConstraintMarkerAt(s, i); end > 0 {
+			dst = append(dst, [2]int{i, end})
+			if limit > 0 && len(dst) >= limit {
+				return dst
+			}
+			i = end
+			continue
+		}
+		// Advance past non-matching UTF-8 rune without touching continuation bytes.
+		if i+2 < len(s) && b >= 0xE0 && b <= 0xEF && s[i+1]&0xC0 == 0x80 && s[i+2]&0xC0 == 0x80 {
+			i += 3
+		} else if i+1 < len(s) && b >= 0xC2 && b <= 0xDF && s[i+1]&0xC0 == 0x80 {
+			i += 2
+		} else if i+3 < len(s) && b >= 0xF0 && b <= 0xF4 && s[i+1]&0xC0 == 0x80 && s[i+2]&0xC0 == 0x80 && s[i+3]&0xC0 == 0x80 {
+			i += 4
+		} else {
+			i++
+		}
+	}
+	return dst
+}
+
+// hasDisqualifyingConstraintMarker reports whether s contains any constraint
+// marker whose kind negates/qualifies an adjacent numeric comparison.
+func hasDisqualifyingConstraintMarker(s string) bool {
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if isASCIIIdentifier(b) {
+				if end := scanConstraintMarkerAt(s, i); end > 0 {
+					switch constraintKind(s[i:end]) {
+					case "prohibition", "factual_negation", "negative_recommendation", "exemption", "ambiguous":
+						return true
+					}
+					i = end
+					continue
+				}
+				for i < len(s) && s[i] < utf8.RuneSelf && isASCIIIdentifier(s[i]) {
+					i++
+				}
+				continue
+			}
+			i++
+			continue
+		}
+		if end := scanConstraintMarkerAt(s, i); end > 0 {
+			switch constraintKind(s[i:end]) {
+			case "prohibition", "factual_negation", "negative_recommendation", "exemption", "ambiguous":
+				return true
+			}
+			i = end
+			continue
+		}
+		if i+2 < len(s) && b >= 0xE0 && b <= 0xEF && s[i+1]&0xC0 == 0x80 && s[i+2]&0xC0 == 0x80 {
+			i += 3
+		} else if i+1 < len(s) && b >= 0xC2 && b <= 0xDF && s[i+1]&0xC0 == 0x80 {
+			i += 2
+		} else if i+3 < len(s) && b >= 0xF0 && b <= 0xF4 && s[i+1]&0xC0 == 0x80 && s[i+2]&0xC0 == 0x80 && s[i+3]&0xC0 == 0x80 {
+			i += 4
+		} else {
+			i++
+		}
+	}
+	return false
+}
+
+func isEmbeddedModifierMatch(s string, start, end int) bool {
+	marker := s[start:end]
 	if marker != "不" && marker != "未" && marker != "不可" {
 		return false
 	}
-	if loc[0] <= 0 {
+	if start <= 0 {
 		return false
 	}
-	r, _ := utf8.DecodeLastRuneInString(s[:loc[0]])
+	r, _ := utf8.DecodeLastRuneInString(s[:start])
 	if unicode.IsSpace(r) || strings.ContainsRune("，,。.;；!！?？:：→⇒|├└╰─━()（）[]【】、&∧且并但而或及和也仍则就才", r) {
 		return false
 	}
@@ -406,18 +807,20 @@ func constraintClausesInvariant(s string) []constraintClause {
 }
 
 func constraintClausesCore(s string, includeDisable bool) []constraintClause {
-	var matches [][]int
-	if mightHaveConstraintMarker(s) {
-		matches = constraintMarkerRegex.FindAllStringIndex(s, maxConstraintClauses)
+	var matchBuf [64][2]int
+	matches := appendConstraintMarkerMatches(matchBuf[:0], s, maxConstraintClauses)
+	var clauses []constraintClause
+	if len(matches) > 0 {
+		clauses = make([]constraintClause, 0, len(matches))
 	}
-	clauses := make([]constraintClause, 0, len(matches))
+	var coordBuf [8]string
 	for i, loc := range matches {
 		if len(clauses) >= maxConstraintClauses {
 			break
 		}
 		end := len(s)
 		for k := i + 1; k < len(matches); k++ {
-			if !isEmbeddedModifierMatch(s, matches[k]) {
+			if !isEmbeddedModifierMatch(s, matches[k][0], matches[k][1]) {
 				end = matches[k][0]
 				break
 			}
@@ -439,7 +842,7 @@ func constraintClausesCore(s string, includeDisable bool) []constraintClause {
 			scope, known := boundedLocalModalScope(s, loc[0])
 			clauses = append(clauses, constraintClause{Kind: kind,
 				Body: body, Marker: marker, Scope: scope, ScopeKnown: known})
-			for _, part := range coordinatedModalItems(rawBody) {
+			for _, part := range appendCoordinatedModalItems(coordBuf[:0], rawBody) {
 				if len(clauses) >= maxConstraintClauses {
 					break
 				}

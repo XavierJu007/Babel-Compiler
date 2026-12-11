@@ -1,11 +1,20 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 )
 
 func TestModalGuardAmbiguitiesReachComparison(t *testing.T) {
@@ -161,5 +170,222 @@ func TestBilingualModalGuardsWuXuEmbeddedModifiersAndCoordination(t *testing.T) 
 		if issues := checkDeterministicInvariants(benign, benign, nil); len(issues) != 0 {
 			t.Fatalf("compound 禁 triggered self-conflict: %v", issues)
 		}
+	}
+}
+
+var (
+	legacyConstraintMarkerRegex   = regexp.MustCompile(`(?i)\b(?:must\s+not|shall\s+not|should\s+not|may\s+not|not\s+required\s+to|must|shall|should|may|cannot|never|not|no)\b|不得不|不能不|不允许|不可以|禁止|不得|严禁|绝不|不能|不可|无需|无须|不必|必须|务必|应当|须|建议|允许|可以|仅可|才可|尚未|未经|未曾|未|不`)
+	legacyCoordinatedModalSplitRE = regexp.MustCompile(`(?i)[、|/]|以及|[和及或]|\s+(?:and|or)\s+`)
+)
+
+func legacyConstraintKind(marker string) string {
+	m := marker
+	if len(marker) > 0 && marker[0] < utf8.RuneSelf {
+		needsNorm := false
+		for i := 0; i < len(marker); i++ {
+			b := marker[i]
+			if (b >= 'A' && b <= 'Z') || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' {
+				needsNorm = true
+				break
+			}
+		}
+		if needsNorm {
+			m = strings.ToLower(strings.Join(strings.Fields(marker), " "))
+		}
+	}
+	switch m {
+	case "cannot", "may not", "not", "no", "不", "未", "未经":
+		return "ambiguous"
+	case "must not", "shall not", "never", "不允许", "不可以", "禁止", "不得", "严禁", "绝不", "不能", "不可":
+		return "prohibition"
+	case "must", "shall", "必须", "务必", "应当", "须", "不得不", "不能不":
+		return "obligation"
+	case "may", "允许", "可以", "仅可", "才可":
+		return "permission"
+	case "should", "建议":
+		return "recommendation"
+	case "should not":
+		return "negative_recommendation"
+	case "not required to", "无需", "无须", "不必":
+		return "exemption"
+	default:
+		return "factual_negation"
+	}
+}
+
+func legacyNormalizeClause(s string) string {
+	if s == "" {
+		return ""
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	for _, r := range s {
+		if r < utf8.RuneSelf {
+			if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\v' || r == '\f' {
+				continue
+			}
+			switch r {
+			case '`', '"', '\'', ':', '(', ')', '[', ']':
+				continue
+			}
+			if r >= 'A' && r <= 'Z' {
+				r += 'a' - 'A'
+			}
+			out.WriteByte(byte(r))
+			continue
+		}
+		if unicode.IsSpace(r) {
+			continue
+		}
+		switch r {
+		case '：', '（', '）', '【', '】':
+			continue
+		}
+		out.WriteRune(unicode.ToLower(r))
+	}
+	return strings.Trim(out.String(), "，,。.;；、&∧ ")
+}
+
+func legacyConstraintClausesCore(s string, includeDisable bool) []constraintClause {
+	matches := legacyConstraintMarkerRegex.FindAllStringIndex(s, maxConstraintClauses)
+	clauses := make([]constraintClause, 0, len(matches))
+	for i, loc := range matches {
+		if len(clauses) >= maxConstraintClauses {
+			break
+		}
+		end := len(s)
+		for k := i + 1; k < len(matches); k++ {
+			if !isEmbeddedModifierMatch(s, matches[k][0], matches[k][1]) {
+				end = matches[k][0]
+				break
+			}
+		}
+		if loc[1]+maxShortModalSliceBytes < end {
+			end = loc[1] + maxShortModalSliceBytes
+			for end > loc[1] && !utf8.RuneStart(s[end]) {
+				end--
+			}
+		}
+		rawBody := extractModalClauseBody(s[loc[1]:end])
+		marker := s[loc[0]:loc[1]]
+		kind := legacyConstraintKind(marker)
+		body := legacyNormalizeClause(rawBody)
+		if body != "" {
+			scope, known := boundedLocalModalScope(s, loc[0])
+			clauses = append(clauses, constraintClause{Kind: kind,
+				Body: body, Marker: marker, Scope: scope, ScopeKnown: known})
+			if mightHaveCoordinatedModal(rawBody) {
+				parts := legacyCoordinatedModalSplitRE.Split(rawBody, -1)
+				if len(parts) >= 2 {
+					for _, part := range parts {
+						if len(clauses) >= maxConstraintClauses {
+							break
+						}
+						norm := legacyNormalizeClause(part)
+						if norm != "" && norm != body && utf8.RuneCountInString(norm) >= 2 {
+							clauses = append(clauses, constraintClause{Kind: kind,
+								Body: norm, Marker: marker, Scope: scope, ScopeKnown: known})
+						}
+					}
+				}
+			}
+		}
+	}
+	return appendShortModalClausesCore(s, clauses, includeDisable)
+}
+
+func assertModalGuardsParity(t *testing.T, label, s string) {
+	t.Helper()
+	gotSpans := appendConstraintMarkerMatches(nil, s, -1)
+	rawRegexSpans := legacyConstraintMarkerRegex.FindAllStringIndex(s, -1)
+	var wantSpans [][2]int
+	for _, r := range rawRegexSpans {
+		wantSpans = append(wantSpans, [2]int{r[0], r[1]})
+	}
+	if !reflect.DeepEqual(gotSpans, wantSpans) {
+		t.Fatalf("modal marker spans mismatch (%s) for %q:\n got=%v\nwant=%v", label, s, gotSpans, wantSpans)
+	}
+
+	for _, includeDisable := range []bool{false, true} {
+		var got, want []constraintClause
+		if includeDisable {
+			got = constraintClausesInvariant(s)
+		} else {
+			got = constraintClauses(s)
+		}
+		want = legacyConstraintClausesCore(s, includeDisable)
+		if len(got) == 0 && len(want) == 0 {
+			continue
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("constraintClauses parity mismatch (%s includeDisable=%v) for %q:\n got=%+v\nwant=%+v", label, includeDisable, s, got, want)
+		}
+	}
+}
+
+func TestModalGuardsScannerDifferentialParity(t *testing.T) {
+	edgeInputs := []string{
+		"",
+		"plain English prose without constraint keywords.",
+		"纯中文描述文本，不包含任何模态或否定词。",
+		"MUST NOT delete; must\t\n not skip; must notx; must\vnot; shall not; SHALL   NOT; should not; may not; may notx.",
+		"not required to log; NOT\n\tREQUIRED  TO validate; not required today; not required_to; not_required_to.",
+		"cannot1; cannot; never; nevermore; no-op; no1; nomore; must1; amust; may1.",
+		"不得不说不能不允许不可以禁止不得严禁绝不能不能不可无需无须不必必须务必应当须建议允许可以仅可才可尚未未经未曾未不。",
+		"不可变对象；不得超过3次；生产禁直接重置；禁用TLS1.2；禁止修改或删除生产数据；读取、写入、删除。",
+		"普通变更无须审批；必须使用不可变对象；解除封禁后允许修改配置；门禁校验通过后允许进入。",
+		"未must; must未; 未\x0bnot; a and b or c; check band order; A、B以及C和D及E或F|G/H; a  and  or  b.",
+		"   \t\n ",
+		buildRealCodingAgentSystemPrompt(),
+	}
+	for i, s := range edgeInputs {
+		assertModalGuardsParity(t, "edge-"+string(rune('0'+i%10)), s)
+	}
+	for _, h := range buildRealCodingAgentToolHistory() {
+		assertModalGuardsParity(t, "history-"+h.ID, h.Output)
+	}
+
+	f, err := os.Open(filepath.Join("..", "eval", "cases.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 1<<20)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var c evalBenchmarkCase
+		if err := json.Unmarshal([]byte(line), &c); err != nil {
+			t.Fatalf("decode case: %v", err)
+		}
+		assertModalGuardsParity(t, c.ID+"/source", c.Source)
+		assertModalGuardsParity(t, c.ID+"/valid", c.ValidCandidate)
+		for _, m := range c.InvalidCandidates {
+			assertModalGuardsParity(t, c.ID+"/"+m.ID, m.Text)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	rng := rand.New(rand.NewSource(20261212))
+	alphabet := []string{
+		"must", "MUST", "not", "NOT", "required", "to", "shall", "should", "may", "cannot", "never", "no",
+		"and", "OR", "band", "order", "x", "_", "1", " ", "\t", "\n", "\v",
+		"不得", "禁止", "必须", "严禁", "不准", "不可", "无须", "无需", "不必", "务必", "应当", "须", "建议",
+		"允许", "可以", "仅可", "才可", "尚未", "未经", "未曾", "未", "不", "不得不", "不能不", "不允许", "不可以",
+		"超过", "禁用", "禁", "免", "免费", "封禁", "重置", "审批", "或", "和", "及", "以及", "、", "|", "/",
+		"，", "。", "；", "：", "->", "→", "（", "）", "`",
+	}
+	for iter := 0; iter < 3000; iter++ {
+		var b strings.Builder
+		toks := 4 + rng.Intn(28)
+		for k := 0; k < toks; k++ {
+			b.WriteString(alphabet[rng.Intn(len(alphabet))])
+		}
+		assertModalGuardsParity(t, "fuzz", b.String())
 	}
 }

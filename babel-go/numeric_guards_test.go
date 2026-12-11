@@ -1,12 +1,20 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
+	"regexp"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 )
 
 func TestNumericGuardThresholdGraphReordering(t *testing.T) {
@@ -272,6 +280,350 @@ func TestNumericGuardBilingualOperatorsRatesBytes3DAndBackticks(t *testing.T) {
 				t.Fatalf("mutated numeric expression escaped check: %q -> %q", tc.source, tc.mutated)
 			}
 		})
+	}
+}
+
+var (
+	legacyStandaloneNumRegex          = regexp.MustCompile(`[+-]?\d+(?:\.\d+)*(?:[eE][+-]?\d+)?%?`)
+	legacyNumberUnitRegex             = regexp.MustCompile(`(?i)^\s*(milliseconds?|seconds?|minutes?|hours?|days?|weeks?|months?|years?|bytes?|reqs/s|req/s|ops/s|reqs/min|req/min|reqs/h|req/h|次/秒|次/s|次/分钟|次/min|次/小时|次/h|次/天|次/d|kbps|mbps|gbps|bps|qps|rps|tps|rpm|fps|khz|mhz|ghz|reqs|req|hz|px|pt|rem|em|ms|min|sec|kib|mib|gib|tib|kb|mb|gb|tb|usd|cny|rmb|eur|gbp|jpy|°c|°f|℃|℉|s|h|d|b|毫秒|分钟|小时|字节|个月|周|年|秒|天|次|(?:千|万|亿)?元)`)
+	legacyPerSecondPrefixRE           = regexp.MustCompile(`(?i)(?:每秒|per\s+second|/\s*s)$`)
+	legacyNumberOperatorRegex         = regexp.MustCompile(`(?i)([<>=!≤≥≠+\-]+|大于(?:或)?等于|小于(?:或)?等于|不低于|不少于|不小于|至少|未超过|不得超过|不超过|不高于|不大于|至多|最多|超过|高于|大于|低于|小于|等于|\b(?:at\s+least|at\s+most|no\s+less\s+than|no\s+more\s+than|greater\s+than(?:\s+or\s+equal\s+to)?|less\s+than(?:\s+or\s+equal\s+to)?|more\s+than|fewer\s+than))\s*$`)
+	legacyNumberTrailingOperatorRegex = regexp.MustCompile(`^\s*([<>=!≤≥≠+\-]+)`)
+)
+
+func legacyMatchNumberOperator(before string) (op string, opStart int, trimEnd int, ok bool) {
+	trimEnd = len(before)
+	for trimEnd > 0 && isRE2Space(before[trimEnd-1]) {
+		trimEnd--
+	}
+	if trimEnd == 0 {
+		return "", -1, 0, false
+	}
+	if idx := legacyNumberOperatorRegex.FindStringSubmatchIndex(before[:trimEnd]); len(idx) >= 4 {
+		return before[idx[2]:idx[3]], idx[2], trimEnd, true
+	}
+	return "", -1, trimEnd, false
+}
+
+func legacyMatchTrailingNumberOperator(after string) string {
+	if m := legacyNumberTrailingOperatorRegex.FindStringSubmatch(after); len(m) > 1 {
+		return m[1]
+	}
+	return ""
+}
+
+func legacyNormalizeNumberOperator(op string) string {
+	switch strings.ToLower(strings.Join(strings.Fields(op), " ")) {
+	case "≥", "不低于", "不少于", "不小于", "至少", "大于等于", "大于或等于", "at least", "no less than", "greater than or equal to":
+		return ">="
+	case "≤", "未超过", "不得超过", "不超过", "不高于", "不大于", "至多", "最多", "小于等于", "小于或等于", "at most", "no more than", "less than or equal to":
+		return "<="
+	case "≠":
+		return "!="
+	case "超过", "高于", "大于", "greater than", "more than":
+		return ">"
+	case "低于", "小于", "less than", "fewer than":
+		return "<"
+	case "等于", "==":
+		return "="
+	case ">=", "<=", "!=", ">", "<", "=":
+		return op
+	default:
+		return ""
+	}
+}
+
+func legacyAdjacentNumberOperatorWithLoc(before, after string) (op string, opStart int, trimEnd int) {
+	left, right := "", ""
+	scopePrefix := before
+	var rawOp string
+	var hasOp bool
+	rawOp, opStart, trimEnd, hasOp = legacyMatchNumberOperator(before)
+	if hasOp {
+		left = legacyNormalizeNumberOperator(rawOp)
+		scopePrefix = strings.TrimSuffix(strings.TrimSpace(before), rawOp)
+	}
+	if trailing := legacyMatchTrailingNumberOperator(after); trailing != "" {
+		right = reverseNumberOperator(legacyNormalizeNumberOperator(trailing))
+	}
+	if left == "" && right == "" {
+		return "", opStart, trimEnd
+	}
+	if numberNegationUncertain(scopePrefix) {
+		return "", opStart, trimEnd
+	}
+	scopePrefix = localClausePrefix(scopePrefix)
+	if scopePrefix != "" {
+		for offset := 0; offset < len(scopePrefix); {
+			loc := legacyConstraintMarkerRegex.FindStringIndex(scopePrefix[offset:])
+			if loc == nil {
+				break
+			}
+			marker := scopePrefix[offset+loc[0] : offset+loc[1]]
+			switch legacyConstraintKind(marker) {
+			case "prohibition", "factual_negation", "negative_recommendation", "exemption", "ambiguous":
+				return "", opStart, trimEnd
+			}
+			if loc[1] == 0 {
+				offset++
+			} else {
+				offset += loc[1]
+			}
+		}
+	}
+	if left != "" && right != "" && left != right {
+		return "", opStart, trimEnd
+	}
+	if left != "" {
+		return left, opStart, trimEnd
+	}
+	return right, opStart, trimEnd
+}
+
+func legacyNormalizeNumberUnit(unit string) string {
+	if unit == "B" {
+		return "byte"
+	}
+	switch strings.ToLower(unit) {
+	case "millisecond", "milliseconds", "ms", "毫秒":
+		return "ms"
+	case "second", "seconds", "sec", "s", "秒":
+		return "s"
+	case "minute", "minutes", "min", "分钟":
+		return "min"
+	case "hour", "hours", "h", "小时":
+		return "h"
+	case "day", "days", "d", "天":
+		return "d"
+	case "week", "weeks", "周":
+		return "week"
+	case "month", "months", "个月":
+		return "month"
+	case "year", "years", "年":
+		return "year"
+	case "byte", "bytes", "字节":
+		return "byte"
+	case "kib":
+		return "KiB"
+	case "mib":
+		return "MiB"
+	case "gib":
+		return "GiB"
+	case "tib":
+		return "TiB"
+	case "°c", "℃":
+		return "°C"
+	case "°f", "℉":
+		return "°F"
+	case "req/s", "reqs/s", "qps", "rps", "次/秒", "次/s":
+		return "req/s"
+	case "req/min", "reqs/min", "rpm", "次/分钟", "次/min":
+		return "req/min"
+	case "req/h", "reqs/h", "次/小时", "次/h":
+		return "req/h"
+	case "次/天", "次/d":
+		return "req/d"
+	default:
+		return unit
+	}
+}
+
+func legacyNumberOccurrences(s string) []numberOccurrence {
+	if !hasASCIIDigit(s) {
+		return nil
+	}
+	locs := legacyStandaloneNumRegex.FindAllStringIndex(s, -1)
+	if len(locs) == 0 {
+		return nil
+	}
+	var labels [][2]int
+	if hasPotentialNumberedOutline(s) {
+		labels = structuralNumberSpans(s)
+	}
+	var result []numberOccurrence
+	labelIdx := 0
+	for _, loc := range locs {
+		start, end := loc[0], loc[1]
+		for labelIdx < len(labels) && labels[labelIdx][1] <= start {
+			labelIdx++
+		}
+		if labelIdx < len(labels) && start >= labels[labelIdx][0] && end <= labels[labelIdx][1] {
+			continue
+		}
+		if start > 0 && (s[start] == '-' || s[start] == '+') && s[start-1] >= '0' && s[start-1] <= '9' {
+			start++
+		}
+		if start > 0 && isASCIIIdentifier(s[start-1]) {
+			continue
+		}
+		unit, unitEnd := "", end
+		unitLimit := end + 32
+		if unitLimit >= len(s) {
+			unitLimit = len(s)
+		} else {
+			for unitLimit > end && !utf8.RuneStart(s[unitLimit]) {
+				unitLimit--
+			}
+		}
+		unitAdjacent := false
+		if idx := legacyNumberUnitRegex.FindStringSubmatchIndex(s[end:unitLimit]); len(idx) >= 4 {
+			unit = s[end+idx[2] : end+idx[3]]
+			unitEnd = end + idx[1]
+			unitAdjacent = idx[2] == 0
+			if unitEnd < len(s) && isASCIIIdentifier(s[unitEnd]) {
+				unit = ""
+				unitEnd = end
+				unitAdjacent = false
+			}
+		}
+		if end < len(s) && isASCIIIdentifier(s[end]) && unit == "" {
+			continue
+		}
+		prefixStart := 0
+		if start > maxNumericWindowBytes {
+			prefixStart = start - maxNumericWindowBytes
+			for prefixStart < start && !utf8.RuneStart(s[prefixStart]) {
+				prefixStart++
+			}
+		}
+		suffixEnd := len(s)
+		if unitEnd+maxNumericWindowBytes < suffixEnd {
+			suffixEnd = unitEnd + maxNumericWindowBytes
+			for suffixEnd > unitEnd && !utf8.RuneStart(s[suffixEnd]) {
+				suffixEnd--
+			}
+		}
+		prefix := s[prefixStart:start]
+		suffix := s[unitEnd:suffixEnd]
+		op, opStart, trimEnd := legacyAdjacentNumberOperatorWithLoc(prefix, suffix)
+		subject := adjacentNumberSubjectWithLoc(prefix, op, opStart)
+		normUnit := legacyNormalizeNumberUnit(unit)
+		if unitAdjacent && unit == "D" {
+			if unitEnd < len(s) {
+				r, _ := utf8.DecodeRuneInString(s[unitEnd:])
+				if unicode.Is(unicode.Han, r) || (r >= 'A' && r <= 'Z') || unicode.IsSpace(r) {
+					normUnit = "D"
+				}
+			}
+		}
+		if normUnit == "次" {
+			localPrefix := localClausePrefix(prefix)
+			var prefixTrimmed string
+			trailingNonASCII := false
+			if trimEnd > 0 && prefix[trimEnd-1] >= utf8.RuneSelf {
+				if r, _ := utf8.DecodeLastRuneInString(prefix[:trimEnd]); unicode.IsSpace(r) {
+					trailingNonASCII = true
+				}
+			}
+			if trailingNonASCII {
+				prefixTrimmed = strings.TrimSpace(legacyNumberOperatorRegex.ReplaceAllString(strings.TrimSpace(prefix), ""))
+			} else if opStart >= 0 {
+				prefixTrimmed = strings.TrimSpace(prefix[:opStart])
+			} else {
+				prefixTrimmed = strings.TrimSpace(prefix)
+			}
+			switch {
+			case strings.Contains(localPrefix, "每秒") || strings.Contains(localPrefix, "每s") || legacyPerSecondPrefixRE.MatchString(prefixTrimmed):
+				normUnit = "req/s"
+			case strings.Contains(localPrefix, "每分钟") || strings.Contains(localPrefix, "每分") || strings.Contains(localPrefix, "每min"):
+				normUnit = "req/min"
+			case strings.Contains(localPrefix, "每小时") || strings.Contains(localPrefix, "每h"):
+				normUnit = "req/h"
+			}
+		}
+		result = append(result, numberOccurrence{Value: s[start:end], Operator: op, Unit: normUnit, Subject: subject})
+	}
+	return result
+}
+
+func assertNumericGuardsParity(t *testing.T, label, s string) {
+	t.Helper()
+	gotSpans := appendStandaloneNumberSpans(nil, s)
+	rawRegexSpans := legacyStandaloneNumRegex.FindAllStringIndex(s, -1)
+	var wantSpans [][2]int
+	for _, r := range rawRegexSpans {
+		wantSpans = append(wantSpans, [2]int{r[0], r[1]})
+	}
+	if !reflect.DeepEqual(gotSpans, wantSpans) {
+		t.Fatalf("standalone number spans mismatch (%s) for %q:\n got=%v\nwant=%v", label, s, gotSpans, wantSpans)
+	}
+
+	got := numberOccurrences(s)
+	want := legacyNumberOccurrences(s)
+	if len(got) == 0 && len(want) == 0 {
+		return
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("numberOccurrences parity mismatch (%s) for %q:\n got=%+v\nwant=%+v", label, s, got, want)
+	}
+}
+
+func TestNumericGuardsScannerDifferentialParity(t *testing.T) {
+	edgeInputs := []string{
+		"",
+		"plain English text without numbers.",
+		"纯中文文本，没有数字。",
+		"5,5,50 -5,+5,-5 +-5 1..2 1e+2.3 1.5E-3 5%% 5. 127.0.0.1 v2.1",
+		"不大于 100 元; 不小于 100 元; 不得超过 30 秒; 最多 3 次; 至多 5 次; 至少 2 次; 大于或等于 5000 元; 小于或等于 10000 元。",
+		"xno less than 5; xno more than 5; AT\t\nLEAST 5; Greater  Than\nOr\tEqual\nTo 5; Less Than Or Equal To 5; fewer than 3.",
+		"5<=+x; 5≤+x; x+≤5; 5 --- x; 5 <= x; x <= 5; 5 >= x; 5 != x; x == 5; ¬(x >= 5); 金额不能大于5000元。",
+		"每秒允许 50 次请求; per second >= 10 次; per\t\nsecond 20 次; / s 15 次; 每s 30 次; 每分钟 3 次; 每min 4 次; 每小时 5 次; 每h 6 次。",
+		"3 次/min; 3 次/分钟; 3 次/h; 3 次/小时; 3 次/s; 3 次/秒; 3 次/d; 3 次/天; 20 req/min; 20 reqs/min; 20 reqs/s; 20 reqs/h; 20 ops/s。",
+		"10 B; 10 bytes; 10 byte; 10字节; 10 gbp; 10 gb; 10 gbps; 10 GiB; 10 KiB; 10 MiB; 10 TiB; 3D模型; 3D model; 3d; 3天模型。",
+		"-5.0 °C; 40 ℃; 100 °F; 100 ℉; 100 ms; 10 milliseconds; 2 weeks; 6 months; 3 years; 10 万元; 5 亿元; 2 千元; 1 元。",
+		"配置 `connect_timeout` <= 5s 且 `read_timeout` <= 30s；限流每秒 <=\u3000 20 次；x\v<= 5。",
+		buildRealCodingAgentSystemPrompt(),
+	}
+	for i, s := range edgeInputs {
+		assertNumericGuardsParity(t, "edge-"+string(rune('0'+i%10)), s)
+	}
+	for _, h := range buildRealCodingAgentToolHistory() {
+		assertNumericGuardsParity(t, "history-"+h.ID, h.Output)
+	}
+
+	f, err := os.Open(filepath.Join("..", "eval", "cases.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 1<<20)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var c evalBenchmarkCase
+		if err := json.Unmarshal([]byte(line), &c); err != nil {
+			t.Fatalf("decode case: %v", err)
+		}
+		assertNumericGuardsParity(t, c.ID+"/source", c.Source)
+		assertNumericGuardsParity(t, c.ID+"/valid", c.ValidCandidate)
+		for _, m := range c.InvalidCandidates {
+			assertNumericGuardsParity(t, c.ID+"/"+m.ID, m.Text)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	rng := rand.New(rand.NewSource(20261213))
+	alphabet := []string{
+		"0", "1", "5", "20", "100", ".", "+", "-", "e", "E", "%", " ", "\t", "\n", "\u3000", "\v",
+		"<=", ">=", "!=", "==", "<", ">", "=", "≤", "≥", "≠",
+		"不大于", "不小于", "不得超过", "不超过", "未超过", "不低于", "不少于", "不高于", "最多", "至多", "至少", "大于或等于", "小于或等于", "超过", "高于", "低于", "等于",
+		"at", "least", "most", "no", "less", "more", "fewer", "than", "greater", "or", "equal", "to", "xno",
+		"B", "b", "bytes", "byte", "KiB", "MiB", "GiB", "gbp", "gb", "gbps", "D", "d", "3D", "ms", "s", "min", "h", "sec", "seconds",
+		"次/min", "次/分钟", "次/小时", "次/h", "次/s", "次/秒", "次/d", "次/天", "req/min", "reqs/s", "ops/s", "每秒", "每s", "每min", "每分钟", "每h", "每小时", "per", "second", "/", "次",
+		"°C", "°F", "℃", "℉", "万元", "元", "模型", "`connect_timeout`", "`read_timeout`", "退款额", "不", "禁止", "¬", "(", ")", "，", "；",
+	}
+	for iter := 0; iter < 3000; iter++ {
+		var b strings.Builder
+		toks := 4 + rng.Intn(28)
+		for k := 0; k < toks; k++ {
+			b.WriteString(alphabet[rng.Intn(len(alphabet))])
+		}
+		assertNumericGuardsParity(t, "fuzz", b.String())
 	}
 }
 

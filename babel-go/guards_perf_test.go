@@ -272,3 +272,67 @@ func BenchmarkGuardsLiteral(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkGuardsModal(b *testing.B) {
+	sys15 := buildRealCodingAgentSystemPrompt()
+	bilingualSpec := strings.Repeat("核心接口 POST /api/v2/transfers 必须校验 X-Idempotency-Key；不得修改生产数据或跳过审计，普通变更无须审批；MUST NOT delete audit logs.\n", 20)
+	plainProse := strings.Repeat("Please review the pull request carefully and explain any risk clearly in concise language. 请在确认所有约束后再给出简洁说明。\n", 30)
+
+	inputs := []struct {
+		name string
+		text string
+	}{
+		{"sys15", sys15},
+		{"bilingual_spec", bilingualSpec},
+		{"plain_prose", plainProse},
+	}
+
+	for _, in := range inputs {
+		b.Run(in.name+"/before_regex", func(b *testing.B) {
+			b.SetBytes(int64(len(in.text)))
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_ = legacyConstraintClausesCore(in.text, true)
+			}
+		})
+		b.Run(in.name+"/after_scanner", func(b *testing.B) {
+			b.SetBytes(int64(len(in.text)))
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_ = constraintClausesInvariant(in.text)
+			}
+		})
+	}
+}
+
+func BenchmarkGuardsNumeric(b *testing.B) {
+	sys15 := buildRealCodingAgentSystemPrompt()
+	bilingualSpec := strings.Repeat("核心接口请求体 <= 10 MB，不得超过 20 MiB；限流每秒 <= 200 次，超时 30 秒且最多重试 3 次，5次/min 不大于 100 元，配置 `connect_timeout` <= 5s。\n", 20)
+	plainProse := strings.Repeat("Please review the pull request carefully and explain any risk clearly in concise language. 请在确认所有约束后再给出简洁说明。\n", 30)
+
+	inputs := []struct {
+		name string
+		text string
+	}{
+		{"sys15", sys15},
+		{"bilingual_spec", bilingualSpec},
+		{"plain_prose", plainProse},
+	}
+
+	for _, in := range inputs {
+		b.Run(in.name+"/before_regex", func(b *testing.B) {
+			b.SetBytes(int64(len(in.text)))
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_ = legacyNumberOccurrences(in.text)
+			}
+		})
+		b.Run(in.name+"/after_scanner", func(b *testing.B) {
+			b.SetBytes(int64(len(in.text)))
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_ = numberOccurrencesWithMask(in.text, nil)
+			}
+		})
+	}
+}
