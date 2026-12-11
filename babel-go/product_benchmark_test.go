@@ -50,8 +50,8 @@ func TestEvalCorpusGuardsZeroFalsePositivesAndMutantInterception(t *testing.T) {
 	if err := scanner.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if len(cases) != 30 {
-		t.Fatalf("expected 30 eval cases, got %d", len(cases))
+	if len(cases) < 30 {
+		t.Fatalf("expected at least 30 eval cases, got %d", len(cases))
 	}
 
 	var caughtMutants []string

@@ -376,7 +376,7 @@ func TestRealProxyReplayAgainstBabelBinary(t *testing.T) {
 	code := RunCLI([]string{
 		"proxy-replay", "--live", "--mock-upstream",
 		"--endpoint", endpoint,
-		"--max-requests", "30",
+		"--max-requests", "60",
 		"--consumer-input-price", "3.0",
 		"--cache-read-discount", "0.9",
 		"--output", outPath,
@@ -394,8 +394,8 @@ func TestRealProxyReplayAgainstBabelBinary(t *testing.T) {
 	if errTurns, _ := integer(summary["error_turns"]); errTurns != 0 {
 		t.Fatalf("expected 0 error_turns, got %v", summary["error_turns"])
 	}
-	if totalTurns, _ := integer(summary["total_turns"]); totalTurns != 26 {
-		t.Fatalf("expected 26 executed turns, got %v", summary["total_turns"])
+	if totalTurns, _ := integer(summary["total_turns"]); totalTurns != 45 {
+		t.Fatalf("expected 45 executed turns, got %v", summary["total_turns"])
 	}
 	if violations, _ := integer(summary["cache_prefix_violations"]); violations != 0 {
 		t.Fatalf("real Babel proxy violated cache prefix %v time(s)!", summary["cache_prefix_violations"])
@@ -412,5 +412,8 @@ func TestRealProxyReplayAgainstBabelBinary(t *testing.T) {
 	}
 	if compacted, _ := integer(delta["tool_result_compacted_total"]); compacted <= 0 {
 		t.Fatalf("expected positive tool_result_compacted_total in /healthz delta, got %v", delta["tool_result_compacted_total"])
+	}
+	if distilled, _ := integer(delta["tool_result_distilled_total"]); distilled <= 0 {
+		t.Fatalf("expected positive tool_result_distilled_total in /healthz delta, got %v", delta["tool_result_distilled_total"])
 	}
 }

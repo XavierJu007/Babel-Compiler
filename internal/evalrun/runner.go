@@ -495,7 +495,7 @@ func runLive(o options, cases []Record, datasetSHA string, writer io.Writer) (Re
 						record[field] = body[field]
 					}
 				}
-				_, record["validation"] = ValidationObservation(status, body, "compare")
+				_, record["validation"] = ValidationObservation(status, body, "compile")
 			}
 			record["semantic_quality"] = "not_evaluated"
 		} else {

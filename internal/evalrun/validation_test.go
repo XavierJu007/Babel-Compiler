@@ -269,3 +269,48 @@ func TestValidationUnrecognizedObjectsRemainUnknown(t *testing.T) {
 		assertValidationObservation(t, 200, body, "compare", "unknown", "")
 	}
 }
+
+func TestValidationCompileAndLocalFastClassification(t *testing.T) {
+	localFastBody := Record{"validation": Record{
+		"status": "passed", "method": "local_fast", "policy_version": ComparePolicy, "issues": []any{},
+	}}
+	assertValidationObservation(t, 200, localFastBody, "compile", "passed", "recognized_local_fast_receipt")
+	assertValidationObservation(t, 200, localFastBody, "local_fast", "passed", "recognized_local_fast_receipt")
+	// local_fast must never satisfy compare or blind validation gates.
+	assertValidationObservation(t, 200, localFastBody, "compare", "unknown", "compare_method_mismatch")
+	assertValidationObservation(t, 200, localFastBody, "blind", "unknown", "blind_method_or_policy_mismatch")
+
+	localFastBadPolicy := Record{"validation": Record{
+		"status": "passed", "method": "local_fast", "policy_version": "semantic-gate-v1", "issues": []any{},
+	}}
+	assertValidationObservation(t, 200, localFastBadPolicy, "compile", "unknown", "local_fast_policy_mismatch")
+
+	localFastFailed := Record{"validation": Record{
+		"status": "failed", "method": "local_fast", "policy_version": ComparePolicy, "issues": []any{"err"},
+	}}
+	assertValidationObservation(t, 200, localFastFailed, "compile", "unknown", "local_fast_method_mismatch")
+
+	notRunBody := Record{"validation": Record{
+		"status": "not_run", "method": "none", "policy_version": ComparePolicy, "issues": []any{},
+	}}
+	assertValidationObservation(t, 200, notRunBody, "compile", "not_run", "compile_validation_not_run")
+
+	localChecksNotRun := Record{"validation": Record{
+		"status": "not_run", "method": "local_checks", "policy_version": ComparePolicy, "issues": []any{},
+	}}
+	assertValidationObservation(t, 200, localChecksNotRun, "compile", "not_run", "recognized_local_checks_not_run")
+
+	localChecksFailed := Record{"validation": Record{
+		"status": "failed", "method": "local_checks", "policy_version": ComparePolicy, "issues": []any{"missing literal"},
+	}}
+	assertValidationObservation(t, 200, localChecksFailed, "compile", "failed", "recognized_local_checks_receipt")
+
+	localChecksPassed := Record{"validation": Record{
+		"status": "passed", "method": "local_checks", "policy_version": ComparePolicy, "issues": []any{},
+	}}
+	assertValidationObservation(t, 200, localChecksPassed, "compile", "unknown", "local_checks_method_mismatch")
+
+	assertValidationObservation(t, 200, compareReceiptFixture("passed"), "compile", "passed", "recognized_compare_receipt")
+	assertValidationObservation(t, 200, blindReceiptFixture(), "compile", "passed", "recognized_blind_receipt")
+	assertValidationObservation(t, 200, blindRejectionFixture("reader"), "compile", "failed", "recognized_blind_reader_rejection")
+}

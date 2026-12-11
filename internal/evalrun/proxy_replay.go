@@ -30,6 +30,7 @@ type proxyReplayOptions struct {
 	upstream           string
 	profile            string
 	dryRun             bool
+	toolResultDistill  string
 	sessionIDs         []string
 	maxRequests        int
 	timeout            time.Duration
@@ -43,8 +44,17 @@ func validateProxySession(value any) (Record, error) {
 	if row == nil {
 		return nil, fmt.Errorf("proxy session must be an object")
 	}
-	if different := exactFields(row, "schema_version", "id", "protocol", "description", "annotation_status", "turns"); len(different) != 0 {
-		return nil, fmt.Errorf("proxy session fields differ: %v", different)
+	for _, required := range []string{"schema_version", "id", "protocol", "description", "annotation_status", "turns"} {
+		if _, ok := row[required]; !ok {
+			return nil, fmt.Errorf("proxy session missing required field %q", required)
+		}
+	}
+	for field := range row {
+		switch field {
+		case "schema_version", "id", "protocol", "description", "annotation_status", "turns", "tool_result_distill", "endpoint_path":
+		default:
+			return nil, fmt.Errorf("proxy session contains unknown field %q", field)
+		}
 	}
 	if ver, ok := integer(row["schema_version"]); !ok || ver != 1 {
 		return nil, fmt.Errorf("schema_version must be 1")
@@ -53,8 +63,21 @@ func validateProxySession(value any) (Record, error) {
 		return nil, fmt.Errorf("invalid session id")
 	}
 	proto := textValue(row["protocol"])
-	if proto != "openai" && proto != "anthropic" {
-		return nil, fmt.Errorf("unsupported session protocol %q (want openai or anthropic)", proto)
+	if proto != "openai" && proto != "responses" && proto != "anthropic" && proto != "gemini" {
+		return nil, fmt.Errorf("unsupported session protocol %q (want openai, responses, anthropic, or gemini)", proto)
+	}
+	if distillRaw, hasDistill := row["tool_result_distill"]; hasDistill {
+		distillMode := textValue(distillRaw)
+		if distillMode != "off" && distillMode != "epoch" && distillMode != "aggressive" {
+			return nil, fmt.Errorf("unsupported tool_result_distill %q (want off, epoch, or aggressive)", distillMode)
+		}
+	}
+	if pathRaw, hasPath := row["endpoint_path"]; hasPath {
+		ep := textValue(pathRaw)
+		if proto != "gemini" || !strings.HasPrefix(ep, "/v1beta/models/") ||
+			(!strings.HasSuffix(ep, ":generateContent") && !strings.HasSuffix(ep, ":streamGenerateContent")) {
+			return nil, fmt.Errorf("invalid endpoint_path %q for protocol %q", ep, proto)
+		}
 	}
 	if !nonempty(row["description"]) {
 		return nil, fmt.Errorf("description must be nonempty")
@@ -145,6 +168,7 @@ func proxyReplayCLI(args []string, stdout, stderr io.Writer) int {
 	flags.StringVar(&o.upstream, "upstream", "", "explicit upstream base URL (mutually exclusive with --mock-upstream)")
 	flags.StringVar(&o.profile, "profile", "", "optional X-Babel-Profile override header")
 	flags.BoolVar(&o.dryRun, "dry-run", false, "send X-Babel-Dry-Run: true on every replayed turn")
+	flags.StringVar(&o.toolResultDistill, "tool-result-distill", "", "optional X-Babel-Tool-Result-Distill override: off, epoch, or aggressive")
 	flags.Var(&ids, "session-id", "include this session ID; repeatable")
 	flags.IntVar(&o.maxRequests, "max-requests", 0, "explicit hard HTTP proxy request budget (required for --live)")
 	flags.Float64Var(&seconds, "timeout", 30, "timeout per HTTP request in seconds")
@@ -183,6 +207,10 @@ func proxyReplayCLI(args []string, stdout, stderr io.Writer) int {
 		return fail(fmt.Errorf("--cache-read-discount must be within [0, 1]"))
 	}
 	o.cacheReadDiscount = discount
+	o.toolResultDistill = strings.ToLower(strings.TrimSpace(o.toolResultDistill))
+	if o.toolResultDistill != "" && o.toolResultDistill != "off" && o.toolResultDistill != "epoch" && o.toolResultDistill != "aggressive" {
+		return fail(fmt.Errorf("--tool-result-distill must be off, epoch, or aggressive"))
+	}
 
 	sessions, datasetSHA, err := LoadProxySessions(o.sessions)
 	if err != nil {
@@ -190,7 +218,7 @@ func proxyReplayCLI(args []string, stdout, stderr io.Writer) int {
 	}
 	known := map[string]bool{}
 	totalTurns := 0
-	protoCounts := Record{"openai": int64(0), "anthropic": int64(0)}
+	protoCounts := Record{"openai": int64(0), "responses": int64(0), "anthropic": int64(0), "gemini": int64(0)}
 	for _, s := range sessions {
 		known[textValue(s["id"])] = true
 		totalTurns += len(array(s["turns"]))
@@ -205,7 +233,7 @@ func proxyReplayCLI(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if !o.live {
-		for _, k := range []string{"endpoint", "mock-upstream", "upstream", "profile", "dry-run", "max-requests", "consumer-input-price"} {
+		for _, k := range []string{"endpoint", "mock-upstream", "upstream", "profile", "dry-run", "tool-result-distill", "max-requests", "consumer-input-price"} {
 			if provided[k] {
 				return fail(fmt.Errorf("network/proxy options require --live"))
 			}
@@ -308,9 +336,11 @@ func messageRecordHasCacheControl(m Record) bool {
 	if mapHasCacheControl(m) {
 		return true
 	}
-	for _, p := range array(m["content"]) {
-		if pm := object(p); pm != nil && mapHasCacheControl(pm) {
-			return true
+	for _, field := range []string{"content", "output"} {
+		for _, p := range array(m[field]) {
+			if pm := object(p); pm != nil && mapHasCacheControl(pm) {
+				return true
+			}
 		}
 	}
 	return false
@@ -329,7 +359,12 @@ func sliceMessagePrefixAtLastCacheControl(msg Record) any {
 	if msg == nil || mapHasCacheControl(msg) {
 		return msg
 	}
-	parts := array(msg["content"])
+	field := "content"
+	parts := array(msg[field])
+	if len(parts) == 0 {
+		field = "output"
+		parts = array(msg[field])
+	}
 	if len(parts) == 0 {
 		return msg
 	}
@@ -346,7 +381,7 @@ func sliceMessagePrefixAtLastCacheControl(msg Record) any {
 	for k, v := range msg {
 		cloned[k] = v
 	}
-	cloned["content"] = parts[:lastCachedPart+1]
+	cloned[field] = parts[:lastCachedPart+1]
 	return cloned
 }
 
@@ -463,6 +498,71 @@ func computeProtectedPrefixHash(protocol string, payload Record) (string, int, b
 		}
 		return "", 0, false
 
+	case "responses":
+		inputs := array(payload["input"])
+		lastCachedInput := -1
+		for i, item := range inputs {
+			if im := object(item); im != nil && messageRecordHasCacheControl(im) {
+				lastCachedInput = i
+			}
+		}
+		lastCachedTool := -1
+		for i, item := range tools {
+			if tm := object(item); tm != nil && mapHasCacheControl(tm) {
+				lastCachedTool = i
+			}
+		}
+		hasCacheKey := nonempty(payload["prompt_cache_key"]) || nonempty(payload["prompt_cache_retention"])
+		if hasCacheKey || lastCachedInput >= 0 {
+			obj := Record{
+				"instructions": payload["instructions"],
+				"tools":        tools,
+			}
+			if hasCacheKey {
+				var sysItems []any
+				for _, item := range inputs {
+					if im := object(item); im != nil {
+						itemType := textValue(im["type"])
+						role := textValue(im["role"])
+						if (itemType == "" || itemType == "message") && (role == "system" || role == "developer") {
+							sysItems = append(sysItems, im)
+						}
+					}
+				}
+				obj["system_items"] = sysItems
+			}
+			if lastCachedInput >= 0 {
+				obj["input"] = sliceMessagesUpToLastCacheControl(inputs, lastCachedInput)
+			}
+			h, size := canonicalSHA256(obj)
+			return h, size, true
+		}
+		if lastCachedTool >= 0 {
+			h, size := canonicalSHA256(Record{"tools": tools[:lastCachedTool+1]})
+			return h, size, true
+		}
+		return "", 0, false
+
+	case "gemini":
+		cachedContent := textValue(payload["cachedContent"])
+		if cachedContent == "" {
+			cachedContent = textValue(payload["cached_content"])
+		}
+		if strings.TrimSpace(cachedContent) == "" {
+			return "", 0, false
+		}
+		sysObj := payload["systemInstruction"]
+		if sysObj == nil {
+			sysObj = payload["system_instruction"]
+		}
+		obj := Record{
+			"cachedContent":     cachedContent,
+			"systemInstruction": sysObj,
+			"tools":             tools,
+		}
+		h, size := canonicalSHA256(obj)
+		return h, size, true
+
 	default:
 		return "", 0, false
 	}
@@ -496,8 +596,13 @@ func newMockProxyReplayUpstream() *mockProxyReplayUpstream {
 			return
 		}
 		proto := "openai"
-		if strings.HasSuffix(r.URL.Path, "/messages") {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/messages"):
 			proto = "anthropic"
+		case strings.HasSuffix(r.URL.Path, "/responses"):
+			proto = "responses"
+		case strings.HasPrefix(r.URL.Path, "/v1beta/models/"):
+			proto = "gemini"
 		}
 		body, decErr := DecodeRecord(raw)
 		if decErr != nil {
@@ -537,7 +642,8 @@ func newMockProxyReplayUpstream() *mockProxyReplayUpstream {
 		m.mu.Unlock()
 
 		w.Header().Set("Content-Type", "application/json")
-		if proto == "anthropic" {
+		switch proto {
+		case "anthropic":
 			_ = json.NewEncoder(w).Encode(Record{
 				"id":   "msg_replay_mock",
 				"type": "message",
@@ -552,23 +658,55 @@ func newMockProxyReplayUpstream() *mockProxyReplayUpstream {
 					"output_tokens":               12,
 				},
 			})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(Record{
-			"id":     "chatcmpl_replay_mock",
-			"object": "chat.completion",
-			"choices": []Record{
-				{"index": 0, "finish_reason": "stop", "message": Record{"role": "assistant", "content": "ok"}},
-			},
-			"usage": Record{
-				"prompt_tokens":     totalTok,
-				"completion_tokens": 12,
-				"total_tokens":      totalTok + 12,
-				"prompt_tokens_details": Record{
-					"cached_tokens": cachedTok,
+		case "responses":
+			_ = json.NewEncoder(w).Encode(Record{
+				"id":     "resp_replay_mock",
+				"object": "response",
+				"output": []Record{
+					{
+						"type":    "message",
+						"role":    "assistant",
+						"content": []Record{{"type": "output_text", "text": "ok"}},
+					},
 				},
-			},
-		})
+				"usage": Record{
+					"input_tokens": totalTok,
+					"input_tokens_details": Record{
+						"cached_tokens": cachedTok,
+					},
+					"output_tokens": 12,
+					"total_tokens":  totalTok + 12,
+				},
+			})
+		case "gemini":
+			_ = json.NewEncoder(w).Encode(Record{
+				"candidates": []Record{
+					{"content": Record{"role": "model", "parts": []Record{{"text": "ok"}}}},
+				},
+				"usageMetadata": Record{
+					"promptTokenCount":        totalTok,
+					"cachedContentTokenCount": cachedTok,
+					"candidatesTokenCount":    12,
+					"totalTokenCount":         totalTok + 12,
+				},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(Record{
+				"id":     "chatcmpl_replay_mock",
+				"object": "chat.completion",
+				"choices": []Record{
+					{"index": 0, "finish_reason": "stop", "message": Record{"role": "assistant", "content": "ok"}},
+				},
+				"usage": Record{
+					"prompt_tokens":     totalTok,
+					"completion_tokens": 12,
+					"total_tokens":      totalTok + 12,
+					"prompt_tokens_details": Record{
+						"cached_tokens": cachedTok,
+					},
+				},
+			})
+		}
 	}))
 	return m
 }
@@ -589,6 +727,7 @@ type proxyHealthSnapshot struct {
 	AdoptedTotal             int64
 	AdoptedSavedTokensTotal  int64
 	ToolResultCompactedTotal int64
+	ToolResultDistilledTotal int64
 	CacheHitTotal            int64
 	CachePrefixProtected     int64
 	CompilerTotalTokens      int64
@@ -640,6 +779,7 @@ func fetchReplayProxyHealth(client *http.Client, endpoint string) (proxyHealthSn
 	snap.AdoptedTotal, _ = integer(metrics["adopted_total"])
 	snap.AdoptedSavedTokensTotal = adoptedSaved
 	snap.ToolResultCompactedTotal, _ = integer(metrics["tool_result_compacted_total"])
+	snap.ToolResultDistilledTotal, _ = integer(metrics["tool_result_distilled_total"])
 	snap.CacheHitTotal, _ = integer(metrics["cache_hit_total"])
 	snap.CachePrefixProtected, _ = integer(metrics["cache_prefix_protected_total"])
 	snap.CompilerTotalTokens = compTok
@@ -702,6 +842,7 @@ func runLiveProxyReplay(o proxyReplayOptions, sessions []Record, datasetSHA stri
 		"upstream_mode":                 upstreamMode,
 		"profile":                       o.profile,
 		"dry_run":                       o.dryRun,
+		"tool_result_distill":           o.toolResultDistill,
 		"planned_turns":                 plannedTurns,
 		"max_requests":                  o.maxRequests,
 		"consumer_input_price_per_1m":   o.consumerInputPrice,
@@ -745,6 +886,11 @@ func runLiveProxyReplay(o proxyReplayOptions, sessions []Record, datasetSHA stri
 	for _, sess := range sessions {
 		sessionID := textValue(sess["id"])
 		protocol := textValue(sess["protocol"])
+		sessionDistill := o.toolResultDistill
+		if sessionDistill == "" {
+			sessionDistill = textValue(sess["tool_result_distill"])
+		}
+		sessionPath := textValue(sess["endpoint_path"])
 		prevForwardedPrefix := ""
 		hasPrevForwardedPrefix := false
 
@@ -794,8 +940,16 @@ func runLiveProxyReplay(o proxyReplayOptions, sessions []Record, datasetSHA stri
 			totalRawBytes += int64(len(rawBytes))
 
 			targetPath := "/v1/chat/completions"
-			if protocol == "anthropic" {
+			switch protocol {
+			case "anthropic":
 				targetPath = "/v1/messages"
+			case "responses":
+				targetPath = "/v1/responses"
+			case "gemini":
+				targetPath = "/v1beta/models/gemini-2.5-flash:generateContent"
+				if sessionPath != "" {
+					targetPath = sessionPath
+				}
 			}
 			targetURL := strings.TrimRight(o.endpoint, "/") + targetPath
 
@@ -816,10 +970,13 @@ func runLiveProxyReplay(o proxyReplayOptions, sessions []Record, datasetSHA stri
 				continue
 			}
 			req.Header.Set("Content-Type", "application/json")
-			if protocol == "anthropic" {
+			switch protocol {
+			case "anthropic":
 				req.Header.Set("x-api-key", "sk-replay-upstream-placeholder")
 				req.Header.Set("anthropic-version", "2023-06-01")
-			} else {
+			case "gemini":
+				req.Header.Set("x-goog-api-key", "AIza-replay-upstream-placeholder")
+			default:
 				req.Header.Set("Authorization", "Bearer sk-replay-upstream-placeholder")
 			}
 			req.Header.Set("X-Upstream-BaseURL", upstreamBase)
@@ -830,6 +987,9 @@ func runLiveProxyReplay(o proxyReplayOptions, sessions []Record, datasetSHA stri
 			}
 			if o.dryRun {
 				req.Header.Set("X-Babel-Dry-Run", "true")
+			}
+			if sessionDistill != "" {
+				req.Header.Set("X-Babel-Tool-Result-Distill", sessionDistill)
 			}
 
 			reqStart := time.Now()
@@ -1010,6 +1170,9 @@ func runLiveProxyReplay(o proxyReplayOptions, sessions []Record, datasetSHA stri
 				"cumulative_net_tok":       curNetTokensVal,
 				"cumulative_net_usd":       curNetUSDVal,
 			}
+			if sessionDistill != "" {
+				obsRec["tool_result_distill"] = sessionDistill
+			}
 			if prefixReason != "" {
 				obsRec["cache_prefix_issue"] = prefixReason
 			}
@@ -1062,6 +1225,7 @@ func runLiveProxyReplay(o proxyReplayOptions, sessions []Record, datasetSHA stri
 			"adopted_total":                afterHealth.AdoptedTotal - beforeHealth.AdoptedTotal,
 			"adopted_saved_tokens_total":   deltaSavedTok,
 			"tool_result_compacted_total":  afterHealth.ToolResultCompactedTotal - beforeHealth.ToolResultCompactedTotal,
+			"tool_result_distilled_total":  afterHealth.ToolResultDistilledTotal - beforeHealth.ToolResultDistilledTotal,
 			"cache_hit_total":              afterHealth.CacheHitTotal - beforeHealth.CacheHitTotal,
 			"cache_prefix_protected_total": afterHealth.CachePrefixProtected - beforeHealth.CachePrefixProtected,
 			"compiler_total_tokens":        deltaCompilerTok,

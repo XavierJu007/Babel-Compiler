@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -26,11 +27,17 @@ func TestProxyReplayOfflineAndSchemaValidation(t *testing.T) {
 	if summary["operation"] != "offline_proxy_replay_structure_check" {
 		t.Fatalf("unexpected operation: %v", summary["operation"])
 	}
-	if sessions, ok := integer(summary["sessions"]); !ok || sessions != 3 {
-		t.Fatalf("expected 3 sessions, got %v", summary["sessions"])
+	if sessions, ok := integer(summary["sessions"]); !ok || sessions != 7 {
+		t.Fatalf("expected 7 sessions, got %v", summary["sessions"])
 	}
-	if turns, ok := integer(summary["total_turns"]); !ok || turns != 26 {
-		t.Fatalf("expected 26 turns, got %v", summary["total_turns"])
+	if turns, ok := integer(summary["total_turns"]); !ok || turns != 45 {
+		t.Fatalf("expected 45 turns, got %v", summary["total_turns"])
+	}
+	protos := object(summary["protocols"])
+	for proto, want := range map[string]int64{"openai": 3, "responses": 2, "anthropic": 1, "gemini": 1} {
+		if got, ok := integer(protos[proto]); !ok || got != want {
+			t.Fatalf("protocols[%q]=%v; want %d", proto, protos[proto], want)
+		}
 	}
 	if reqs, ok := integer(summary["network_requests"]); !ok || reqs != 0 {
 		t.Fatalf("expected 0 network requests, got %v", summary["network_requests"])
@@ -48,6 +55,8 @@ func TestProxyReplayRejectsInvalidFlags(t *testing.T) {
 		{"proxy-replay", "--live", "--mock-upstream", "--endpoint", "http://127.0.0.1:8080", "--max-requests", "10"},
 		{"proxy-replay", "--live", "--mock-upstream", "--endpoint", "http://127.0.0.1:8080", "--max-requests", "10", "--timeout", "0", "--output", out},
 		{"proxy-replay", "--live", "--mock-upstream", "--endpoint", "http://127.0.0.1:8080", "--max-requests", "10", "--cache-read-discount", "1.5", "--output", out},
+		{"proxy-replay", "--live", "--mock-upstream", "--endpoint", "http://127.0.0.1:8080", "--max-requests", "10", "--tool-result-distill", "invalid", "--output", out},
+		{"proxy-replay", "--tool-result-distill", "epoch"},
 	}
 	for _, args := range cases {
 		var stdout, stderr bytes.Buffer
@@ -412,5 +421,166 @@ func TestReplayHealthzRejectsEmpty200AndTopLevelTTLChange(t *testing.T) {
 	}
 	if sumMissing["break_even_turn"] != nil || sumMissing["cumulative_net_saved_usd"] != nil {
 		t.Fatalf("expected nil break_even_turn & cumulative_net_saved_usd when exact USD fields missing, got be=%v usd=%v", sumMissing["break_even_turn"], sumMissing["cumulative_net_saved_usd"])
+	}
+}
+
+func TestProxyReplayGeminiResponsesAndDistillModes(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		seenPaths      []string
+		seenGoogKeys   []string
+		seenDistillHdr []string
+		healthCalls    atomic.Int32
+	)
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			c := healthCalls.Add(1)
+			distilled := int64(0)
+			if c > 1 {
+				distilled = 5
+			}
+			_ = json.NewEncoder(w).Encode(Record{
+				"status": "ok",
+				"metrics": Record{
+					"requests_total":               int64(c - 1),
+					"adopted_total":                int64(c - 1),
+					"adopted_saved_tokens_total":   int64((c - 1) * 80),
+					"tool_result_compacted_total":  int64(c - 1),
+					"tool_result_distilled_total":  distilled,
+					"cache_prefix_protected_total": int64(2),
+				},
+				"roi": Record{
+					"compiler_total_tokens": int64(0),
+					"net_saved_tokens":      int64((c - 1) * 80),
+				},
+			})
+			return
+		}
+		mu.Lock()
+		seenPaths = append(seenPaths, r.URL.Path)
+		seenGoogKeys = append(seenGoogKeys, r.Header.Get("x-goog-api-key"))
+		seenDistillHdr = append(seenDistillHdr, r.Header.Get("X-Babel-Tool-Result-Distill"))
+		mu.Unlock()
+
+		raw, _ := io.ReadAll(r.Body)
+		upBase := r.Header.Get("X-Upstream-BaseURL")
+		req, _ := http.NewRequest(http.MethodPost, upBase+r.URL.Path, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Replay-Session", r.Header.Get("X-Replay-Session"))
+		req.Header.Set("X-Replay-Turn", r.Header.Get("X-Replay-Turn"))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		w.Header().Set("X-Babel-Status", "adopted")
+		w.Header().Set("X-Babel-Compile-Ms", "4")
+		w.Header().Set("X-Babel-Original-Tokens", "200")
+		w.Header().Set("X-Babel-Saved-Tokens", "80")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(body)
+	}))
+	defer proxySrv.Close()
+
+	outPath := filepath.Join(t.TempDir(), "gemini-responses-distill.jsonl")
+	var stdout, stderr bytes.Buffer
+	code := RunCLI([]string{
+		"proxy-replay", "--live", "--mock-upstream",
+		"--endpoint", proxySrv.URL,
+		"--session-id", "gemini-repo-audit-v1beta-5t",
+		"--session-id", "codex-responses-api-5t",
+		"--session-id", "codex-responses-cached-3t",
+		"--session-id", "agent-epoch-distill-openai-6t",
+		"--max-requests", "25",
+		"--output", outPath,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("replay exited %d: stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+	summary, err := DecodeRecord(bytes.TrimSpace(stdout.Bytes()))
+	if err != nil {
+		t.Fatalf("decode summary: %v", err)
+	}
+	if turns, _ := integer(summary["total_turns"]); turns != 19 {
+		t.Fatalf("expected 19 turns across 4 new sessions, got %v", summary["total_turns"])
+	}
+	if violations, _ := integer(summary["cache_prefix_violations"]); violations != 0 {
+		t.Fatalf("expected 0 cache_prefix_violations, got %v", summary["cache_prefix_violations"])
+	}
+	if checks, _ := integer(summary["cache_prefix_checks"]); checks != 3 {
+		t.Fatalf("expected 3 cache_prefix_checks for codex-responses-cached-3t, got %v", summary["cache_prefix_checks"])
+	}
+	delta := object(summary["proxy_healthz_delta"])
+	if distilled, _ := integer(delta["tool_result_distilled_total"]); distilled != 5 {
+		t.Fatalf("expected tool_result_distilled_total=5 in health delta, got %v", delta["tool_result_distilled_total"])
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	gemCount, respCount, chatCount := 0, 0, 0
+	aggCount, epochCount := 0, 0
+	for i, p := range seenPaths {
+		switch p {
+		case "/v1beta/models/gemini-2.5-flash:generateContent":
+			gemCount++
+			if seenGoogKeys[i] == "" {
+				t.Fatalf("gemini request %d missing x-goog-api-key", i)
+			}
+		case "/v1/responses":
+			respCount++
+		case "/v1/chat/completions":
+			chatCount++
+		default:
+			t.Fatalf("unexpected path %q", p)
+		}
+		switch seenDistillHdr[i] {
+		case "aggressive":
+			aggCount++
+		case "epoch":
+			epochCount++
+		}
+	}
+	if gemCount != 5 || respCount != 8 || chatCount != 6 {
+		t.Fatalf("unexpected path counts: gem=%d resp=%d chat=%d", gemCount, respCount, chatCount)
+	}
+	if aggCount != 10 || epochCount != 6 {
+		t.Fatalf("unexpected distill header counts: aggressive=%d epoch=%d", aggCount, epochCount)
+	}
+
+	// Verify CLI --tool-result-distill override + prefix mutation detection for Gemini cachedContent and Responses prompt_cache_key.
+	gemCached1 := Record{
+		"cachedContent":     "cachedContents/abc123",
+		"systemInstruction": Record{"parts": []any{Record{"text": "Keep policy."}}},
+		"tools":             []any{Record{"functionDeclarations": []any{Record{"name": "read", "parametersJsonSchema": Record{"type": "object"}}}}},
+	}
+	gemCached2 := Record{
+		"cachedContent":     "cachedContents/abc123",
+		"systemInstruction": Record{"parts": []any{Record{"text": "MUTATED policy."}}},
+		"tools":             []any{Record{"functionDeclarations": []any{Record{"name": "read", "parametersJsonSchema": Record{"type": "object"}}}}},
+	}
+	gh1, _, gok1 := computeProtectedPrefixHash("gemini", gemCached1)
+	gh2, _, gok2 := computeProtectedPrefixHash("gemini", gemCached2)
+	if !gok1 || !gok2 || gh1 == gh2 {
+		t.Fatalf("expected Gemini cachedContent prefix hash to detect systemInstruction mutation: ok=(%v,%v) h=(%s,%s)", gok1, gok2, gh1, gh2)
+	}
+
+	respCached1 := Record{
+		"prompt_cache_key": "sess-resp-1",
+		"instructions":     "Original instructions",
+		"tools":            []any{Record{"type": "function", "name": "f", "parameters": Record{"type": "object"}}},
+		"input":            []any{Record{"type": "message", "role": "developer", "content": "Dev rule"}},
+	}
+	respCached2 := Record{
+		"prompt_cache_key": "sess-resp-1",
+		"instructions":     "MUTATED instructions",
+		"tools":            []any{Record{"type": "function", "name": "f", "parameters": Record{"type": "object"}}},
+		"input":            []any{Record{"type": "message", "role": "developer", "content": "Dev rule"}},
+	}
+	rh1, _, rok1 := computeProtectedPrefixHash("responses", respCached1)
+	rh2, _, rok2 := computeProtectedPrefixHash("responses", respCached2)
+	if !rok1 || !rok2 || rh1 == rh2 {
+		t.Fatalf("expected Responses prompt_cache_key prefix hash to detect instructions mutation: ok=(%v,%v) h=(%s,%s)", rok1, rok2, rh1, rh2)
 	}
 }

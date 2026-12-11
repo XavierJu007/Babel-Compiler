@@ -55,29 +55,39 @@ func blindStagePolicy(name string) string {
 	}
 }
 
-func recognizedValidation(validation Record, expectedMode string) (string, string) {
-	status := textValue(validation["status"])
-	if status == "error" {
-		return "error", "service_reported_error"
+func recognizeLocalFastReceipt(validation Record, status string) (string, string) {
+	if textValue(validation["policy_version"]) != ComparePolicy {
+		return "unknown", "local_fast_policy_mismatch"
 	}
+	if status != "passed" || textValue(validation["method"]) != "local_fast" {
+		return "unknown", "local_fast_method_mismatch"
+	}
+	if !receiptIssuesValid(validation["issues"], status) {
+		return "unknown", "inconsistent_issues"
+	}
+	return "passed", "recognized_local_fast_receipt"
+}
+
+func recognizeCompareReceipt(validation Record, status string) (string, string) {
 	if status != "passed" && status != "failed" {
 		return "unknown", "undecided_or_invalid_status"
 	}
-	if expectedMode == "compare" {
-		if textValue(validation["policy_version"]) != ComparePolicy {
-			return "unknown", "compare_policy_mismatch"
-		}
-		method := textValue(validation["method"])
-		if (method != "llm_compare" && method != "local_checks") || (status == "passed" && method != "llm_compare") {
-			return "unknown", "compare_method_mismatch"
-		}
-		if !receiptIssuesValid(validation["issues"], status) {
-			return "unknown", "inconsistent_issues"
-		}
-		return status, "recognized_compare_receipt"
+	if textValue(validation["policy_version"]) != ComparePolicy {
+		return "unknown", "compare_policy_mismatch"
 	}
-	if expectedMode != "blind" {
-		return "unknown", "unsupported_requested_mode"
+	method := textValue(validation["method"])
+	if (method != "llm_compare" && method != "local_checks") || (status == "passed" && method != "llm_compare") {
+		return "unknown", "compare_method_mismatch"
+	}
+	if !receiptIssuesValid(validation["issues"], status) {
+		return "unknown", "inconsistent_issues"
+	}
+	return status, "recognized_compare_receipt"
+}
+
+func recognizeBlindReceipt(validation Record, status string) (string, string) {
+	if status != "passed" && status != "failed" {
+		return "unknown", "undecided_or_invalid_status"
 	}
 	if textValue(validation["method"]) != "blind_read" || textValue(validation["policy_version"]) != BlindPolicy {
 		return "unknown", "blind_method_or_policy_mismatch"
@@ -146,6 +156,63 @@ func recognizedValidation(validation Record, expectedMode string) (string, strin
 		return "unknown", "missing_or_ambiguous_reader_receipt"
 	default:
 		return "unknown", "inconsistent_blind_rejection_stages"
+	}
+}
+
+func recognizeCompileReceipt(validation Record, status string) (string, string) {
+	switch textValue(validation["method"]) {
+	case "local_fast":
+		return recognizeLocalFastReceipt(validation, status)
+	case "local_checks":
+		if textValue(validation["policy_version"]) != ComparePolicy {
+			return "unknown", "local_checks_policy_mismatch"
+		}
+		if status != "failed" && status != "not_run" {
+			return "unknown", "local_checks_method_mismatch"
+		}
+		if !receiptIssuesValid(validation["issues"], status) {
+			return "unknown", "inconsistent_issues"
+		}
+		if status == "not_run" {
+			return "not_run", "recognized_local_checks_not_run"
+		}
+		return "failed", "recognized_local_checks_receipt"
+	case "llm_compare":
+		return recognizeCompareReceipt(validation, status)
+	case "blind_read":
+		return recognizeBlindReceipt(validation, status)
+	case "none":
+		if textValue(validation["policy_version"]) != ComparePolicy {
+			return "unknown", "compile_policy_mismatch"
+		}
+		if status != "not_run" {
+			return "unknown", "undecided_or_invalid_status"
+		}
+		if !receiptIssuesValid(validation["issues"], status) {
+			return "unknown", "inconsistent_issues"
+		}
+		return "not_run", "compile_validation_not_run"
+	default:
+		return "unknown", "compile_method_mismatch"
+	}
+}
+
+func recognizedValidation(validation Record, expectedMode string) (string, string) {
+	status := textValue(validation["status"])
+	if status == "error" {
+		return "error", "service_reported_error"
+	}
+	switch expectedMode {
+	case "compare":
+		return recognizeCompareReceipt(validation, status)
+	case "blind":
+		return recognizeBlindReceipt(validation, status)
+	case "local_fast":
+		return recognizeLocalFastReceipt(validation, status)
+	case "compile":
+		return recognizeCompileReceipt(validation, status)
+	default:
+		return "unknown", "unsupported_requested_mode"
 	}
 }
 

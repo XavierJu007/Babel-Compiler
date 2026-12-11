@@ -105,7 +105,7 @@ func TestRunnerDefaultsToOfflineEmbeddedCases(t *testing.T) {
 	if code != 0 || stderr != "" || summary["operation"] != "offline_structure_check" || calls.Load() != 0 {
 		t.Fatalf("unexpected offline behavior: %d %v %s", code, summary, stderr)
 	}
-	for key, want := range map[string]int64{"cases": 30, "invalid_candidates": 60, "network_requests": 0} {
+	for key, want := range map[string]int64{"cases": 36, "invalid_candidates": 72, "network_requests": 0} {
 		if n, ok := integer(summary[key]); !ok || n != want {
 			t.Fatalf("%s=%v", key, summary[key])
 		}
@@ -461,5 +461,54 @@ func TestEvalStrategyFlagAndLatencySummary(t *testing.T) {
 			p50 <= 0 || p95 < p50 || maxV < p95 || rate != 1.0 {
 			t.Fatalf("invalid %s latency group: %#v", name, group)
 		}
+	}
+}
+
+func TestLiveCompileRecognizesLocalFastAndNotRunReceipts(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := readRunnerRequest(t, r)
+		switch textValue(body["strategy"]) {
+		case "auto":
+			writeRecord(w, Record{
+				"compiled":   "compact output",
+				"strategy":   "local_fast",
+				"stats":      runnerStats(),
+				"validation": Record{"status": "passed", "method": "local_fast", "policy_version": ComparePolicy, "issues": []any{}},
+			})
+		case "deep":
+			writeRecord(w, Record{
+				"compiled":   "deep output",
+				"strategy":   "llm_compile",
+				"stats":      runnerStats(),
+				"validation": Record{"status": "not_run", "method": "none", "policy_version": ComparePolicy, "issues": []any{}},
+			})
+		default:
+			http.Error(w, "unexpected strategy", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	autoPath := filepath.Join(t.TempDir(), "compile-auto.jsonl")
+	code, _, stderr := invokeRunner(t, append(liveArgs(server.URL, "compile", autoPath, 1), "--strategy", "auto")...)
+	if code != 0 || stderr != "" {
+		t.Fatalf("live compile --strategy auto failed: code=%d stderr=%s", code, stderr)
+	}
+	autoRecords := readRunnerRecords(t, autoPath)
+	autoVal := object(autoRecords[1]["validation"])
+	if autoVal["requested_mode"] != "compile" || autoVal["method"] != "local_fast" ||
+		autoVal["status"] != "passed" || autoVal["receipt_check"] != "recognized_local_fast_receipt" {
+		t.Fatalf("unexpected local_fast validation record: %+v", autoVal)
+	}
+
+	deepPath := filepath.Join(t.TempDir(), "compile-deep.jsonl")
+	code, _, stderr = invokeRunner(t, append(liveArgs(server.URL, "compile", deepPath, 1), "--strategy", "deep")...)
+	if code != 0 || stderr != "" {
+		t.Fatalf("live compile --strategy deep failed: code=%d stderr=%s", code, stderr)
+	}
+	deepRecords := readRunnerRecords(t, deepPath)
+	deepVal := object(deepRecords[1]["validation"])
+	if deepVal["requested_mode"] != "compile" || deepVal["method"] != "none" ||
+		deepVal["status"] != "not_run" || deepVal["receipt_check"] != "compile_validation_not_run" {
+		t.Fatalf("unexpected deep not_run validation record: %+v", deepVal)
 	}
 }

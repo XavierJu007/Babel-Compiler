@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	fixtures "github.com/XavierJu007/Babel-Compiler/eval"
 )
@@ -33,18 +34,30 @@ func TestLoadCasesEmbeddedDraftsAndRawFingerprint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 30 {
-		t.Fatalf("embedded cases = %d; want 30", len(rows))
+	if len(rows) != 36 {
+		t.Fatalf("embedded cases = %d; want 36", len(rows))
 	}
 	mutants := 0
+	autoEligible := 0
+	longChunked := 0
 	for _, row := range rows {
 		if row["annotation_status"] != AnnotationStatus {
 			t.Fatal("a draft fixture was relabelled as reviewed")
 		}
 		mutants += len(array(row["invalid_candidates"]))
+		runes := utf8.RuneCountInString(textValue(row["source"]))
+		if runes >= 180 {
+			autoEligible++
+		}
+		if runes >= 2000 {
+			longChunked++
+		}
 	}
-	if mutants != 60 {
-		t.Fatalf("embedded invalid candidates = %d; want 60", mutants)
+	if mutants != 72 {
+		t.Fatalf("embedded invalid candidates = %d; want 72", mutants)
+	}
+	if autoEligible < 6 || longChunked < 2 {
+		t.Fatalf("expected >=6 auto-eligible (>=180 runes) and >=2 long (>=2000 runes) cases, got auto=%d long=%d", autoEligible, longChunked)
 	}
 	hash := sha256.Sum256(fixtures.Cases)
 	if fingerprint != hex.EncodeToString(hash[:]) {
