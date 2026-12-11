@@ -867,6 +867,48 @@ func TestValidateCompileStrategyLocalFast(t *testing.T) {
 	}
 }
 
+func TestLocalCompressBoilerplateCaseFoldAndWrappedContinuation(t *testing.T) {
+	doc := strings.Join([]string{
+		"## 1. Policy Rules ##",
+		"",
+		"- Kindly note that at this point in time, all keys stay secret.",
+		"- In the event that retries fail, abort.",
+		"Kindly note that due to the fact that inputs vary, validate them.",
+		"We added a cache layer to the system",
+		"in order to reduce latency.",
+		"",
+		"## 2. Indented Code Example ##",
+		"",
+		"    # Keep comment inside indented code block",
+		"",
+		"    return true",
+		"",
+		"```json",
+		"{\n  \"keep\": true\n}",
+		"```",
+	}, "\n")
+
+	comp, origTok, compTok, changed := localCompressDeterministic(doc, "o200k_base", nil)
+	if !changed || compTok >= origTok {
+		t.Fatalf("expected caseFold boilerplate compression: changed=%v %d->%d", changed, origTok, compTok)
+	}
+	for _, want := range []string{
+		"## 1. Policy Rules\n\n- now, all keys stay secret.",
+		"- If retries fail, abort.",
+		"Because inputs vary, validate them.",
+		"We added a cache layer to the system\nto reduce latency.",
+		"## 2. Indented Code Example\n\n    # Keep comment inside indented code block\n\n    return true",
+		"```json\n{\n  \"keep\": true\n}\n```",
+	} {
+		if !strings.Contains(comp, want) {
+			t.Fatalf("missing expected %q in:\n%s", want, comp)
+		}
+	}
+	if comp2, _, _, ch2 := localCompressDeterministic(comp, "o200k_base", nil); ch2 || comp2 != comp {
+		t.Fatalf("expected idempotent localCompressDeterministic output, got ch2=%v", ch2)
+	}
+}
+
 
 
 

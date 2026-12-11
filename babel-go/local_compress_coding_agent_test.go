@@ -241,6 +241,10 @@ func TestLocalCompactToolDescriptionCRAndIdempotence(t *testing.T) {
 		"0\n\n\t0",
 		"0\n\t\n\t0",
 		"Usage:\n\n    if x:\n        return 1\n\nExtra   spaces   here.",
+		"\xe3\x80\u3000\x80",
+		"\xc3\u3000\xa9",
+		"\xe3\x80\u3000",
+		"\u3000\x80",
 	}
 	for _, input := range cases {
 		first, changed1 := localCompactToolDescription(input)
@@ -409,5 +413,254 @@ func TestFoldCompilerDiagsAfterTemplateFoldAndLinearBlankRuns(t *testing.T) {
 	}
 	if compCode2, changedCode2 := localCompactToolDescription(compCode); changedCode2 || compCode2 != compCode {
 		t.Fatalf("expected idempotent result for hugeBlankCode, got changed=%v out=%q", changedCode2, compCode2)
+	}
+}
+
+func TestDistillGitDiffPreservesAllFilesHunksAndSpecialHeaders(t *testing.T) {
+	var diff strings.Builder
+	diff.WriteString("diff --git a/auth/middleware.go b/auth/middleware.go\n")
+	diff.WriteString("index 8a31f21..c94e01b 100644\n")
+	diff.WriteString("--- a/auth/middleware.go\n")
+	diff.WriteString("+++ b/auth/middleware.go\n")
+	for h := 0; h < 12; h++ {
+		fmt.Fprintf(&diff, "@@ -%d,9 +%d,10 @@ func rule%d(ctx context.Context) error {\n", 20+h*20, 20+h*20, h)
+		diff.WriteString(" \t// leading unchanged context line 1\n")
+		diff.WriteString(" \t// leading unchanged context line 2\n")
+		diff.WriteString("-\tif oldCheck() {\n")
+		diff.WriteString("+\tif newCheck() {\n")
+		diff.WriteString(" \t\treturn nil\n")
+		diff.WriteString(" \t}\n")
+		diff.WriteString(" \t// trailing unchanged context line 3\n")
+	}
+	diff.WriteString("diff --git a/new_file.ts b/new_file.ts\n")
+	diff.WriteString("new file mode 100644\n")
+	diff.WriteString("index 0000000..1234abc\n")
+	diff.WriteString("--- /dev/null\n")
+	diff.WriteString("+++ b/new_file.ts\n")
+	diff.WriteString("@@ -0,0 +1,2 @@\n")
+	diff.WriteString("+export const addedFlag = true;\n")
+	diff.WriteString("+export const maxRetries = 3;\n")
+	diff.WriteString("diff --git a/old_name.go b/renamed_name.go\n")
+	diff.WriteString("similarity index 98%\n")
+	diff.WriteString("rename from old_name.go\n")
+	diff.WriteString("rename to renamed_name.go\n")
+	diff.WriteString("diff --git a/logo.png b/logo.png\n")
+	diff.WriteString("index a1b2c3d..e4f5a6b 100644\n")
+	diff.WriteString("Binary files a/logo.png and b/logo.png differ\n")
+
+	raw := diff.String()
+	out, origTok, compTok, changed := distillToolResultDeterministic(raw, "o200k_base", "epoch")
+	if !changed || compTok >= origTok {
+		t.Fatalf("expected git diff distillation to save tokens: changed=%v %d->%d", changed, origTok, compTok)
+	}
+	for _, want := range []string{
+		"diff --git a/auth/middleware.go b/auth/middleware.go",
+		"@@ -240,9 +240,10 @@ func rule11(ctx context.Context) error {",
+		"-\tif oldCheck() {",
+		"+\tif newCheck() {",
+		"diff --git a/new_file.ts b/new_file.ts",
+		"new file mode 100644",
+		"--- /dev/null",
+		"+++ b/new_file.ts",
+		"+export const addedFlag = true;",
+		"rename from old_name.go",
+		"rename to renamed_name.go",
+		"Binary files a/logo.png and b/logo.png differ",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("git diff distillation dropped required line %q:\n%s", want, out)
+		}
+	}
+	for _, dropped := range []string{"index 8a31f21..c94e01b", "index a1b2c3d..e4f5a6b", "--- a/auth/middleware.go", "+++ b/auth/middleware.go"} {
+		if strings.Contains(out, dropped) {
+			t.Fatalf("expected redundant header %q to be folded:\n%s", dropped, out)
+		}
+	}
+	// Idempotence: second pass must not change or further mutate.
+	if out2, _, _, ch2 := distillToolResultDeterministic(out, "o200k_base", "epoch"); ch2 || out2 != out {
+		t.Fatalf("expected git diff distillation to be idempotent, got ch2=%v", ch2)
+	}
+
+	// Zero-context multi-file diff must NEVER fall back to destructive Pass-4 line slicing.
+	var u0 strings.Builder
+	u0.WriteString("diff --git a/file1.go b/file1.go\n")
+	for h := 0; h < 20; h++ {
+		fmt.Fprintf(&u0, "@@ -%d,1 +%d,1 @@ func f%d() {\n-old%d\n+new%d\n", h*10+1, h*10+1, h, h, h)
+	}
+	u0.WriteString("diff --git a/file2.go b/file2.go\n")
+	for h := 0; h < 20; h++ {
+		fmt.Fprintf(&u0, "@@ -%d,1 +%d,1 @@ func g%d() {\n-oldg%d\n+newg%d\n", h*10+1, h*10+1, h, h, h)
+	}
+	u0Raw := u0.String()
+	u0Out, _, _, u0Changed := distillToolResultDeterministic(u0Raw, "o200k_base", "epoch")
+	if u0Changed || u0Out != u0Raw {
+		t.Fatalf("expected zero-context multi-file diff without redundant metadata to remain intact (never Pass-4 sliced), got changed=%v", u0Changed)
+	}
+	// Mixed 1-hunk git diff followed by 400 INFO log lines must fall through to log distillation in aggressive mode (N1).
+	var mixedDiffLog strings.Builder
+	mixedDiffLog.WriteString("diff --git a/small.go b/small.go\n")
+	mixedDiffLog.WriteString("index 1111111..2222222 100644\n")
+	mixedDiffLog.WriteString("--- a/small.go\n")
+	mixedDiffLog.WriteString("+++ b/small.go\n")
+	mixedDiffLog.WriteString("@@ -1,2 +1,2 @@\n-old\n+new\n")
+	for i := 0; i < 400; i++ {
+		mixedDiffLog.WriteString("2026-12-11T10:00:00Z [INFO] worker synced shard cleanly without errors\n")
+	}
+	mixedOut, mOrig, mComp, mChanged := distillToolResultDeterministic(mixedDiffLog.String(), "o200k_base", "aggressive")
+	if !mChanged || mComp*2 >= mOrig || !strings.Contains(mixedOut, "repeated ") {
+		t.Fatalf("expected mixed 1-hunk diff + 400 INFO logs to distill log repeats: changed=%v %d->%d", mChanged, mOrig, mComp)
+	}
+}
+
+func TestDistillDirListingsLsTreeFindAndCompactWideSpaces(t *testing.T) {
+	var ls strings.Builder
+	ls.WriteString("$ ls -la build/\ntotal 960\n")
+	ls.WriteString("drwxr-xr-x  12 dev  staff     384 Dec 11 10:15 .\n")
+	ls.WriteString("drwxr-xr-x  20 dev  staff     640 Dec 11 10:15 ..\n")
+	ls.WriteString("lrwxr-xr-x   1 dev  staff      14 Dec 11 10:15 current -> release_v2\n")
+	for i := 0; i < 24; i++ {
+		links := 1
+		if i == 2 {
+			links = 3
+		}
+		fmt.Fprintf(&ls, "-rw-r--r--   %d dev  staff   %5d Dec 11 10:15 artifact_%02d.js.map\n", links, 10000+i*128, i)
+	}
+	ls.WriteString("\nsrc/\n├── auth\n│   ├── middleware.ts\n│   └── session.ts\n└── generated\n")
+	for i := 0; i < 14; i++ {
+		prefix := "    ├── "
+		if i == 13 {
+			prefix = "    └── "
+		}
+		fmt.Fprintf(&ls, "%sgen_file_%02d.ts\n", prefix, i)
+	}
+	for i := 0; i < 14; i++ {
+		fmt.Fprintf(&ls, "pkg/sub/item_%02d.go\n", i)
+	}
+	raw := ls.String()
+	out, origTok, compTok, changed := distillToolResultDeterministic(raw, "o200k_base", "epoch")
+	if !changed || compTok >= origTok {
+		t.Fatalf("expected dir listing distillation to save tokens: changed=%v %d->%d", changed, origTok, compTok)
+	}
+	for _, want := range []string{
+		"[ls -l common: -rw-r--r-- 1 dev:staff Dec 11 10:15]",
+		"-rw-r--r-- 3 dev staff 10256 Dec 11 10:15 artifact_02.js.map",
+		"current -> release_v2",
+		"artifact_00.js.map",
+		"artifact_23.js.map",
+		"├── auth",
+		"│   ├── middleware.ts",
+		"gen_file_00.ts",
+		"gen_file_13.ts",
+		"pkg/sub/item_00.go",
+		"pkg/sub/item_13.go",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("dir listing distillation missing %q:\n%s", want, out)
+		}
+	}
+	if out2, _, _, ch2 := distillToolResultDeterministic(out, "o200k_base", "epoch"); ch2 || out2 != out {
+		t.Fatalf("expected dir listing distillation to be idempotent, got ch2=%v", ch2)
+	}
+
+	// compactWideSpacesInLine compacts ls -l metadata columns to single spaces while preserving multi-space filenames (B1).
+	lsLine := "-rw-r--r--   1 dev  staff    12000 Dec 11 10:27 file  with   spaces 00.txt"
+	if got, ok := compactWideSpacesInLine(lsLine, nil); !ok || got != "-rw-r--r-- 1 dev staff 12000 Dec 11 10:27 file  with   spaces 00.txt" {
+		t.Fatalf("unexpected compactWideSpacesInLine for ls line: ok=%v got=%q", ok, got)
+	}
+	lsCol := compactWideAlignedColumns("-rw-r--r--   1 user  staff      0 Dec 11 10:00 file  with  spaces 00.txt\nnote:   x\n")
+	if !strings.Contains(lsCol, "10:00 file  with  spaces 00.txt") || !strings.Contains(lsCol, "note:  x") {
+		t.Fatalf("expected ls multi-space filename preserved and non-ls wide spaces compacted, got:\n%s", lsCol)
+	}
+}
+
+func TestDistillTestRunnersParallelGoPytestCargoJestAndMarkdownTable(t *testing.T) {
+	// 1) Parallel go test + pytest + cargo test + jest/vitest passing runs with failures preserved.
+	var sb strings.Builder
+	for i := 0; i < 12; i++ {
+		fmt.Fprintf(&sb, "=== RUN   TestParallelCase_%02d\n=== PAUSE TestParallelCase_%02d\n", i, i)
+	}
+	for i := 0; i < 12; i++ {
+		fmt.Fprintf(&sb, "=== CONT  TestParallelCase_%02d\n--- PASS: TestParallelCase_%02d (0.01s)\n", i, i)
+	}
+	sb.WriteString("=== RUN   TestCriticalFailure\n    auth_test.go:88: expected 401, got 500\n--- FAIL: TestCriticalFailure (0.02s)\n")
+	for i := 0; i < 10; i++ {
+		fmt.Fprintf(&sb, "tests/test_auth.py::test_token_case_%02d PASSED                             [ %2d%%]\n", i, (i+1)*8)
+	}
+	sb.WriteString("tests/test_auth.py::test_expired_rejected FAILED                    [ 90%]\n")
+	for i := 0; i < 10; i++ {
+		fmt.Fprintf(&sb, "test auth::tests::case_%02d ... ok\n", i)
+	}
+	sb.WriteString("test auth::tests::rejects_tampered_jwt ... FAILED\n")
+	for i := 0; i < 10; i++ {
+		fmt.Fprintf(&sb, "  ✓ handles distinct scenario alpha_%02d_check (%dms)\n", i, 2+i)
+	}
+	sb.WriteString("  × rejects missing signature header (4ms)\n")
+
+	out, origTok, compTok, changed := distillToolResultDeterministic(sb.String(), "o200k_base", "epoch")
+	if !changed || compTok >= origTok {
+		t.Fatalf("expected multi-runner test log distillation to save tokens: changed=%v %d->%d", changed, origTok, compTok)
+	}
+	for _, want := range []string{
+		"TestCriticalFailure",
+		"auth_test.go:88: expected 401, got 500",
+		"--- FAIL: TestCriticalFailure",
+		"tests/test_auth.py::test_expired_rejected FAILED",
+		"test auth::tests::rejects_tampered_jwt ... FAILED",
+		"× rejects missing signature header (4ms)",
+		"folded ",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("test runner distillation missing %q:\n%s", want, out)
+		}
+	}
+
+	// 2) Large Markdown table (>2KB) including minimal GFM |-| separators preserves header + separator + sample rows + diagnostic rows.
+	var tbl strings.Builder
+	tbl.WriteString("| Check ID | Module | Status | Latency |\n")
+	tbl.WriteString("|-|:-:|:-|-:|\n")
+	for i := 0; i < 36; i++ {
+		status := "PASS"
+		if i == 15 {
+			status = "ERROR: timeout_exceeded"
+		}
+		fmt.Fprintf(&tbl, "| check_%02d | service_auth_module_component_v%d | %s | %dms |\n", i, i, status, 10+i)
+	}
+	tblRaw := tbl.String()
+	tblOut, tblOrig, tblComp, tblChanged := distillToolResultDeterministic(tblRaw, "o200k_base", "epoch")
+	if !tblChanged || tblComp >= tblOrig {
+		t.Fatalf("expected large markdown table distillation to save tokens: changed=%v %d->%d", tblChanged, tblOrig, tblComp)
+	}
+	for _, want := range []string{
+		"| Check ID | Module | Status | Latency |",
+		"|-|:-:|:-|-:|",
+		"| check_00 |",
+		"ERROR: timeout_exceeded",
+		"| check_35 |",
+		"folded ",
+	} {
+		if !strings.Contains(tblOut, want) {
+			t.Fatalf("large markdown table distillation missing %q:\n%s", want, tblOut)
+		}
+	}
+	if isPytestPassLine("INFO root:test_a.py:12 step PASSED") {
+		t.Fatalf("captured log line ending in PASSED must not be classified as a pytest case")
+	}
+}
+
+func TestCollapseRepeatedToolLinesTwoLongRepeats(t *testing.T) {
+	// Long (>=48 chars) 2-line identical diagnostic repeat folds in distill=off, while short 2-line repeat does not.
+	longLine := "2026-12-11T10:24:00Z [WARN] upstream connection reset by peer while flushing SSE frame"
+	in := longLine + "\n" + longLine + "\nstep done\n"
+	out, origTok, compTok, changed := localCompressToolResult(in, "o200k_base", nil)
+	if !changed || compTok >= origTok {
+		t.Fatalf("expected 2-line long diagnostic repeat to fold in distill=off: changed=%v %d->%d", changed, origTok, compTok)
+	}
+	if !strings.Contains(out, "[... repeated 1 more times]") {
+		t.Fatalf("expected repeat marker for 2 long identical log lines, got:\n%s", out)
+	}
+
+	shortRepeat := "ERROR: fail\nERROR: fail\n"
+	if got := collapseRepeatedToolLines(shortRepeat); got != shortRepeat {
+		t.Fatalf("expected short 2-line repeat not to inflate, got:\n%s", got)
 	}
 }

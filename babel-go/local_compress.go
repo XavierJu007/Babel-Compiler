@@ -160,15 +160,15 @@ var localBoilerplateRules = []localBoilerplateRule{
 	{prefix: "Kindly note that ", replacement: "", lineStart: true, caseFold: true},
 	{prefix: "Keep in mind that ", replacement: "", lineStart: true, caseFold: true},
 	{prefix: "As a reminder, ", replacement: "", lineStart: true, caseFold: true},
-	{prefix: "In order to ", replacement: "To ", lineStart: true, caseFold: false},
-	{prefix: "Due to the fact that ", replacement: "Because ", lineStart: true, caseFold: false},
-	{prefix: "With respect to ", replacement: "Regarding ", lineStart: true, caseFold: false},
-	{prefix: "For the purpose of ", replacement: "For ", lineStart: true, caseFold: false},
-	{prefix: "In the event that ", replacement: "If ", lineStart: true, caseFold: false},
+	{prefix: "In order to ", replacement: "To ", lineStart: true, caseFold: true},
+	{prefix: "Due to the fact that ", replacement: "Because ", lineStart: true, caseFold: true},
+	{prefix: "With respect to ", replacement: "Regarding ", lineStart: true, caseFold: true},
+	{prefix: "For the purpose of ", replacement: "For ", lineStart: true, caseFold: true},
+	{prefix: "In the event that ", replacement: "If ", lineStart: true, caseFold: true},
 	{prefix: "Prior to ", replacement: "Before ", lineStart: true, caseFold: true},
-	{prefix: "Subsequent to ", replacement: "After ", lineStart: true, caseFold: false},
-	{prefix: "At this point in time, ", replacement: "Now, ", lineStart: true, caseFold: false},
-	{prefix: "At this point in time ", replacement: "Now ", lineStart: true, caseFold: false},
+	{prefix: "Subsequent to ", replacement: "After ", lineStart: true, caseFold: true},
+	{prefix: "At this point in time, ", replacement: "Now, ", lineStart: true, caseFold: true},
+	{prefix: "At this point in time ", replacement: "Now ", lineStart: true, caseFold: true},
 	{prefix: "需要注意的是，", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "需要注意的是,", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "需要提醒的是，", replacement: "", lineStart: true, caseFold: false},
@@ -554,8 +554,9 @@ func stripUnmaskedBoilerplateCore(line string, lineMask []bool, wantMask bool, m
 	cur := line
 	curMask := lineMask
 	copiedMask := false
+	strippedLeadAt0 := false
 	for pass := 0; pass < 8; pass++ {
-		start, end, rep, changed := stripUnmaskedBoilerplatePassBounds(cur, curMask)
+		start, end, rep, strippedEmptyAtStart, changed := stripUnmaskedBoilerplatePassBounds(cur, curMask, strippedLeadAt0)
 		if !changed {
 			if wantMask {
 				return cur, curMask, nil
@@ -564,6 +565,9 @@ func stripUnmaskedBoilerplateCore(line string, lineMask []bool, wantMask bool, m
 				return cur, nil, curMask
 			}
 			return cur, nil, maskScratch
+		}
+		if strippedEmptyAtStart {
+			strippedLeadAt0 = true
 		}
 		cur = cur[:start] + rep + cur[end:]
 		if !copiedMask {
@@ -614,7 +618,7 @@ func spliceLineWithMask(line string, lineMask []bool, start, end int, replacemen
 }
 
 func stripUnmaskedBoilerplatePass(line string, lineMask []bool) (string, []bool, bool) {
-	start, end, rep, ok := stripUnmaskedBoilerplatePassBounds(line, lineMask)
+	start, end, rep, _, ok := stripUnmaskedBoilerplatePassBounds(line, lineMask, false)
 	if !ok {
 		return line, lineMask, false
 	}
@@ -622,9 +626,9 @@ func stripUnmaskedBoilerplatePass(line string, lineMask []bool) (string, []bool,
 	return updated, updatedMask, true
 }
 
-func stripUnmaskedBoilerplatePassBounds(line string, lineMask []bool) (int, int, string, bool) {
+func stripUnmaskedBoilerplatePassBounds(line string, lineMask []bool, allowCapitalizeAt0 bool) (int, int, string, bool, bool) {
 	if len(lineMask) != len(line) {
-		return 0, 0, "", false
+		return 0, 0, "", false, false
 	}
 	lead := 0
 	for lead < len(line) && (line[lead] == ' ' || line[lead] == '\t') {
@@ -656,10 +660,12 @@ func stripUnmaskedBoilerplatePassBounds(line string, lineMask []bool) (int, int,
 			continue
 		}
 		rep := rule.replacement
-		if rule.caseFold && rep != "" && candStart > 0 && line[candStart] >= 'a' && line[candStart] <= 'z' && rep[0] >= 'A' && rep[0] <= 'Z' {
-			rep = string(rep[0]+('a'-'A')) + rep[1:]
+		if rule.caseFold && rep != "" && line[candStart] >= 'a' && line[candStart] <= 'z' && rep[0] >= 'A' && rep[0] <= 'Z' {
+			if candStart > 0 || !allowCapitalizeAt0 {
+				rep = string(rep[0]+('a'-'A')) + rep[1:]
+			}
 		}
-		return candStart, candEnd, rep, true
+		return candStart, candEnd, rep, candStart == 0 && rep == "", true
 	}
 
 	// Safe mid-sentence literal replacement (" in order to " -> " to ") only when unmasked.
@@ -672,7 +678,7 @@ func stripUnmaskedBoilerplatePassBounds(line string, lineMask []bool) (int, int,
 			absStart := prefixEnd + idx
 			absEnd := absStart + len(rule.prefix)
 			if absEnd <= len(line) && isUnmaskedRange(lineMask, absStart, absEnd) {
-				return absStart, absEnd, rule.replacement, true
+				return absStart, absEnd, rule.replacement, false, true
 			}
 			nextOffset := absEnd
 			if nextOffset >= len(line) {
@@ -685,7 +691,7 @@ func stripUnmaskedBoilerplatePassBounds(line string, lineMask []bool) (int, int,
 			idx = (nextOffset - prefixEnd) + rel
 		}
 	}
-	return 0, 0, "", false
+	return 0, 0, "", false, false
 }
 
 func collapseUnmaskedInlineSpaces(line string, lineMask []bool) string {
@@ -758,7 +764,7 @@ func collapseUnmaskedInlineSpacesCore(line string, lineMask []bool, wantMask boo
 		}
 		if pendingSpace {
 			suppressForCJK := (prevRune != 0 && isCJKPunct(prevRune)) || (unmasked && isCJKPunct(r))
-			if prevRune != 0 && !suppressForCJK && (pendingHasASCII || (isASCIIAlphaNum(prevRune) && isASCIIAlphaNum(r))) {
+			if prevRune != 0 && !suppressForCJK && (pendingHasASCII || (isASCIIAlphaNum(prevRune) && isASCIIAlphaNum(r)) || prevRune == utf8.RuneError || r == utf8.RuneError) {
 				b.WriteByte(' ')
 				if wantMask {
 					outMask = append(outMask, false)
@@ -1700,13 +1706,21 @@ func compactWideSpacesInLine(line string, lineCodeMask []bool) (string, bool) {
 		return line, false
 	}
 	rest := line[lead:]
-	if !strings.Contains(rest, "   ") {
+	var lsNameStart int
+	isLsLine := false
+	if isLsLongEntryPrefix(rest) {
+		if ent, ok := parseLsLongEntry(rest); ok {
+			isLsLine = true
+			lsNameStart = ent.nameStart
+		}
+	}
+	if !isLsLine && !strings.Contains(rest, "   ") {
 		return line, false
 	}
 	// Protect bytes masked by fenced/inline code as well as line-local inline code and balanced quotes.
 	protected := make([]bool, len(rest))
 	for i := 0; i < len(rest); i++ {
-		if lead+i < len(lineCodeMask) && lineCodeMask[lead+i] {
+		if (lead+i < len(lineCodeMask) && lineCodeMask[lead+i]) || (isLsLine && i >= lsNameStart) {
 			protected[i] = true
 		}
 	}
@@ -1757,14 +1771,20 @@ func compactWideSpacesInLine(line string, lineCodeMask []bool) (string, bool) {
 	b.Grow(len(line))
 	b.WriteString(line[:lead])
 	changed := false
+	minRun := 3
+	repSpaces := "  "
+	if isLsLine {
+		minRun = 2
+		repSpaces = " "
+	}
 	for i := 0; i < len(rest); {
 		if rest[i] == ' ' && !protected[i] {
 			j := i
 			for j < len(rest) && rest[j] == ' ' && !protected[j] {
 				j++
 			}
-			if j-i >= 3 {
-				b.WriteString("  ")
+			if j-i >= minRun {
+				b.WriteString(repSpaces)
 				changed = true
 			} else {
 				b.WriteString(rest[i:j])
@@ -1851,7 +1871,7 @@ func hasConsecutiveRepeatedLines(text string) bool {
 		}
 		if trimmedCR == prev {
 			run++
-			if run >= 3 {
+			if run >= 3 || (run == 2 && len(strings.TrimSpace(trimmedCR)) >= 48) {
 				return true
 			}
 		} else {
@@ -1872,8 +1892,9 @@ func isFoldableRepeatedLogLine(trimmed string) bool {
 }
 
 // collapseRepeatedToolLines folds >= 3 consecutive identical non-empty diagnostic/log
-// lines (exact original text and indentation, outside YAML frontmatter, protected masks,
-// and 4-space indented code blocks) into the first line plus an explicit repeat marker.
+// lines (or >= 2 when the trimmed line is >= 48 bytes; exact original text and indentation,
+// outside YAML frontmatter, protected masks, and 4-space indented code blocks) into the
+// first line plus an explicit repeat marker.
 func collapseRepeatedToolLines(text string) string {
 	if !hasConsecutiveRepeatedLines(text) {
 		return text
@@ -1881,7 +1902,7 @@ func collapseRepeatedToolLines(text string) string {
 	mask := buildLocalProtectionMask(text)
 	fmEnd := frontmatterEndOffset(text)
 	rawLines := strings.Split(text, "\n")
-	if len(rawLines) < 3 {
+	if len(rawLines) < 2 {
 		return text
 	}
 	offsets := make([]int, len(rawLines))
@@ -1932,7 +1953,7 @@ func collapseRepeatedToolLines(text string) string {
 			}
 			j++
 		}
-		if runLen := j - i; runLen >= 3 {
+		if runLen := j - i; runLen >= 3 || (runLen == 2 && len(strings.TrimSpace(exactLine)) >= 48) {
 			out = append(out, rawLines[i], fmt.Sprintf("%s[... repeated %d more times]%s", indent, runLen-1, cr))
 			changed = true
 			i = j
@@ -3798,6 +3819,20 @@ func distillLogOutputDeterministic(cleaned string, origRunes int) string {
 	cur, stackFolded = foldStackTracesInLines(cur)
 	totalFolded += stackFolded
 
+	// Pass 2b: Large Markdown table (>2KB) folding outside code fences.
+	if len(cleaned) >= 2048 && strings.Contains(cleaned, "|") {
+		var tableFolded int
+		cur, tableFolded = distillLargeMarkdownTablesLines(cur)
+		totalFolded += tableFolded
+	}
+
+	// Pass 2c: Test-runner passing-run folding (parallel go test, pytest, cargo test, jest/vitest).
+	if strings.Contains(cleaned, "--- PASS:") || strings.Contains(cleaned, "PASSED") || strings.Contains(cleaned, " ... ok") || strings.Contains(cleaned, "✓ ") || strings.Contains(cleaned, "√ ") {
+		var testFolded int
+		cur, testFolded = distillTestRunnerLines(cur)
+		totalFolded += testFolded
+	}
+
 	// Pass 3: Compiler diagnostic deduplication & repeated warning/retry/test folding.
 	var diagFolded int
 	cur, diagFolded = foldCompilerDiagsAndRepeats(cur)
@@ -3937,10 +3972,19 @@ func distillToolResultDeterministic(original, encoding, mode string) (string, in
 		}
 	}
 	if distilled == "" {
-		if looksLikeCodeToolOutput(cleaned) {
-			distilled = distillToolResultCode(strings.Split(cleaned, "\n"), origRunes)
+		if looksLikeGitDiff(cleaned) {
+			distilled = distillGitDiffLines(strings.Split(cleaned, "\n"))
 		} else {
-			distilled = distillToolResultLogOrText(cleaned, origRunes)
+			if looksLikeDirListing(cleaned) {
+				distilled = distillDirListingLines(strings.Split(cleaned, "\n"), origRunes)
+			}
+			if distilled == "" {
+				if looksLikeCodeToolOutput(cleaned) {
+					distilled = distillToolResultCode(strings.Split(cleaned, "\n"), origRunes)
+				} else {
+					distilled = distillToolResultLogOrText(cleaned, origRunes)
+				}
+			}
 		}
 	}
 	if strings.TrimSpace(distilled) == "" || distilled == original {
