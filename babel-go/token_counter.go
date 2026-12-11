@@ -1,12 +1,13 @@
 package main
 
 import (
+	"crypto/sha256"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync"
-	"time"
+	"sync/atomic"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/tiktoken-go/tokenizer"
 )
@@ -26,6 +27,12 @@ type TokenCount struct {
 const tokenCounterVersion = "v0.3.0"
 
 func normalizeTokenEncoding(encoding string) string {
+	switch encoding {
+	case "", "estimate":
+		return "estimate"
+	case "cl100k_base", "o200k_base":
+		return encoding
+	}
 	encoding = strings.ToLower(strings.TrimSpace(encoding))
 	if encoding == "" {
 		return "estimate"
@@ -62,15 +69,34 @@ var tokenCodecs = map[string]*tokenCodecState{
 }
 
 // tokenCountCache 缓存确定性的精确计数：同一段文本在同一编码下重复分词是纯浪费。
-// 键为文本 SHA256 + 编码；只缓存 exact 结果，估算与失败都不入缓存。
-// 采用 16 分片避免高并发代理计数争抢同一把锁。
+// 键为文本 SHA256 摘要 + 编码 ID（无堆分配、无 GC 指针）；采用 64 分片 RWMutex + Clock 淘汰，
+// 并发代理热路径读命中走 RLock 零分配且避免热点键独占锁争抢。
 const (
-	tokenCountCacheShards = 16
-	tokenCountCacheTTL    = 24 * time.Hour
+	tokenCountCacheShards = 64
+	tokenCountCacheCap    = 4096
 )
 
+type tokenCountCacheKey struct {
+	sum [32]byte
+	enc uint8
+}
+
+type tokenCountCacheSlot struct {
+	key    tokenCountCacheKey
+	tokens int
+	ref    atomic.Bool
+	used   bool
+}
+
+type tokenCountCacheShard struct {
+	mu      sync.RWMutex
+	entries map[tokenCountCacheKey]int
+	slots   []tokenCountCacheSlot
+	hand    int
+}
+
 type shardedTokenCountCache struct {
-	shards [tokenCountCacheShards]*ttlLRU[string, TokenCount]
+	shards [tokenCountCacheShards]*tokenCountCacheShard
 }
 
 func newShardedTokenCountCache(capacity int) *shardedTokenCountCache {
@@ -80,86 +106,154 @@ func newShardedTokenCountCache(capacity int) *shardedTokenCountCache {
 		perShard = 16
 	}
 	for i := range cache.shards {
-		cache.shards[i] = newTTLLRU[string, TokenCount](perShard)
+		cache.shards[i] = &tokenCountCacheShard{
+			entries: make(map[tokenCountCacheKey]int, perShard),
+			slots:   make([]tokenCountCacheSlot, perShard),
+		}
 	}
 	return cache
 }
 
-func (c *shardedTokenCountCache) shardFor(key string) *ttlLRU[string, TokenCount] {
-	index := 0
-	if key != "" {
-		if value, err := strconv.ParseUint(string(key[0]), 16, 8); err == nil {
-			index = int(value) % tokenCountCacheShards
+func (c *shardedTokenCountCache) shardFor(key tokenCountCacheKey) *tokenCountCacheShard {
+	return c.shards[key.sum[0]&(tokenCountCacheShards-1)]
+}
+
+func (c *shardedTokenCountCache) Get(key tokenCountCacheKey) (int, bool) {
+	s := c.shardFor(key)
+	s.mu.RLock()
+	idx, ok := s.entries[key]
+	if !ok {
+		s.mu.RUnlock()
+		return 0, false
+	}
+	slot := &s.slots[idx]
+	if !slot.ref.Load() {
+		slot.ref.Store(true)
+	}
+	tokens := slot.tokens
+	s.mu.RUnlock()
+	return tokens, true
+}
+
+func (c *shardedTokenCountCache) Put(key tokenCountCacheKey, tokens int) {
+	s := c.shardFor(key)
+	s.mu.Lock()
+	if idx, ok := s.entries[key]; ok {
+		s.slots[idx].tokens = tokens
+		s.slots[idx].ref.Store(true)
+		s.mu.Unlock()
+		return
+	}
+	for {
+		slot := &s.slots[s.hand]
+		if !slot.used {
+			slot.key = key
+			slot.tokens = tokens
+			slot.used = true
+			slot.ref.Store(true)
+			s.entries[key] = s.hand
+			s.hand = (s.hand + 1) % len(s.slots)
+			s.mu.Unlock()
+			return
 		}
+		if slot.ref.Load() {
+			slot.ref.Store(false)
+			s.hand = (s.hand + 1) % len(s.slots)
+			continue
+		}
+		delete(s.entries, slot.key)
+		slot.key = key
+		slot.tokens = tokens
+		slot.ref.Store(true)
+		s.entries[key] = s.hand
+		s.hand = (s.hand + 1) % len(s.slots)
+		s.mu.Unlock()
+		return
 	}
-	return c.shards[index]
 }
 
-func (c *shardedTokenCountCache) Get(key string) (TokenCount, bool) {
-	return c.shardFor(key).Get(key)
+var tokenCountCache = newShardedTokenCountCache(tokenCountCacheCap)
+
+func sha256SumString(text string) [32]byte {
+	// sha256.Sum256 only reads the slice synchronously without mutating or retaining it.
+	return sha256.Sum256(unsafe.Slice(unsafe.StringData(text), len(text)))
 }
 
-func (c *shardedTokenCountCache) Put(key string, value TokenCount, ttl time.Duration) {
-	c.shardFor(key).Put(key, value, ttl)
-}
-
-var tokenCountCache = newShardedTokenCountCache(4096)
-
-func measureTokens(text, encoding string) (TokenCount, error) {
-	encoding = normalizeTokenEncoding(encoding)
-	if err := validateTokenEncoding(encoding); err != nil {
-		return TokenCount{}, err
-	}
+func countExactTokens(text, encoding string) (int, error) {
 	if !utf8.ValidString(text) {
-		return TokenCount{}, fmt.Errorf("cannot count tokens: text is not valid UTF-8")
-	}
-	if encoding == "estimate" {
-		return TokenCount{
-			Tokens: estimateTokensBPE(text), Kind: "estimated", Source: "heuristic-v2",
-			Scope: "text", Encoding: "estimate", Version: "2",
-		}, nil
-	}
-
-	cacheKey := ""
-	if encoding != "estimate" {
-		cacheKey = sha256Hex(text) + "\x00" + encoding
-		if cached, ok := tokenCountCache.Get(cacheKey); ok {
-			return cached, nil
-		}
+		return 0, fmt.Errorf("cannot count tokens: text is not valid UTF-8")
 	}
 	state := tokenCodecs[encoding]
+	if state == nil {
+		return 0, fmt.Errorf("unsupported token encoding %q; choose estimate, cl100k_base, or o200k_base", encoding)
+	}
 	state.once.Do(func() {
 		state.codec, state.err = tokenizer.Get(tokenizer.Encoding(encoding))
 	})
 	if state.err != nil {
-		return TokenCount{}, fmt.Errorf("cannot initialize token encoding %s: %w", encoding, state.err)
+		return 0, fmt.Errorf("cannot initialize token encoding %s: %w", encoding, state.err)
+	}
+	if text == "" {
+		return 0, nil
+	}
+	encID := uint8(1)
+	if encoding == "o200k_base" {
+		encID = 2
+	}
+	key := tokenCountCacheKey{sum: sha256SumString(text), enc: encID}
+	if cached, ok := tokenCountCache.Get(key); ok {
+		return cached, nil
 	}
 	// This port's Encode treats special-token-looking strings as ordinary text.
 	// User content such as <|endoftext|> is never promoted to a control token.
 	ids, _, err := state.codec.Encode(text)
 	if err != nil {
-		return TokenCount{}, fmt.Errorf("cannot count tokens with %s: %w", encoding, err)
+		return 0, fmt.Errorf("cannot count tokens with %s: %w", encoding, err)
 	}
-	counted := TokenCount{
-		Tokens: len(ids), Kind: "exact", Source: "tiktoken-go/tokenizer",
-		Scope: "text", Encoding: encoding, Version: tokenCounterVersion,
+	tokens := len(ids)
+	tokenCountCache.Put(key, tokens)
+	return tokens, nil
+}
+
+func measureTokens(text, encoding string) (TokenCount, error) {
+	encoding = normalizeTokenEncoding(encoding)
+	switch encoding {
+	case "estimate":
+		if !utf8.ValidString(text) {
+			return TokenCount{}, fmt.Errorf("cannot count tokens: text is not valid UTF-8")
+		}
+		return TokenCount{
+			Tokens: estimateTokensBPE(text), Kind: "estimated", Source: "heuristic-v2",
+			Scope: "text", Encoding: "estimate", Version: "2",
+		}, nil
+	case "cl100k_base", "o200k_base":
+		tokens, err := countExactTokens(text, encoding)
+		if err != nil {
+			return TokenCount{}, err
+		}
+		return TokenCount{
+			Tokens: tokens, Kind: "exact", Source: "tiktoken-go/tokenizer",
+			Scope: "text", Encoding: encoding, Version: tokenCounterVersion,
+		}, nil
+	default:
+		return TokenCount{}, fmt.Errorf("unsupported token encoding %q; choose estimate, cl100k_base, or o200k_base", encoding)
 	}
-	if cacheKey != "" {
-		tokenCountCache.Put(cacheKey, counted, tokenCountCacheTTL)
-	}
-	return counted, nil
 }
 
 // countProxyTokens 使用配置方案的 TokenEncoding 计量（cl100k_base / o200k_base
-// 命中 16 分片 LRU 缓存），仅在未配置或发生极端编码错误时回退估算启发式。
+// 命中 64 分片 Clock 缓存），仅在未配置或发生极端编码错误时回退估算启发式。
 func countProxyTokens(text, encoding string) int {
 	norm := normalizeTokenEncoding(encoding)
-	if norm == "estimate" {
+	switch norm {
+	case "estimate":
+		return estimateTokensBPE(text)
+	case "cl100k_base", "o200k_base":
+		tokens, err := countExactTokens(text, norm)
+		if err != nil {
+			return estimateTokensBPE(text)
+		}
+		return tokens
+	default:
 		return estimateTokensBPE(text)
 	}
-	tc, err := measureTokens(text, norm)
-	if err != nil {
-		return estimateTokensBPE(text)
-	}
-	return tc.Tokens
 }

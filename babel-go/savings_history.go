@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -12,9 +13,11 @@ import (
 )
 
 const (
-	savingsSchemaVersion = "savings-v1"
-	savingsRetention     = 7*24*time.Hour + time.Hour
-	savingsHistoryNote   = "节省为文本 token 计数，口径随各方案目标编码（estimate 或精确编码）；编译台按每次成功编译计，代理按上游 2xx 后实际采用计，Dry-Run 为潜在可省。"
+	savingsSchemaVersion    = "savings-v1"
+	savingsRetention        = 7*24*time.Hour + time.Hour
+	savingsRetentionMinutes = int64(savingsRetention / time.Minute)
+	maxSavingsBuckets       = 10240
+	savingsHistoryNote      = "节省为文本 token 计数，口径随各方案目标编码（estimate 或精确编码）；编译台按每次成功编译计，代理按上游 2xx 后实际采用计，Dry-Run 为潜在可省。"
 )
 
 type savingsBucket struct {
@@ -30,9 +33,12 @@ type savingsBucket struct {
 }
 
 type savingsStore struct {
-	mu      sync.Mutex
-	buckets map[int64]*savingsBucket // key = unix minute (t.Unix()/60)
-	dirty   bool
+	mu              sync.Mutex
+	buckets         map[int64]*savingsBucket // key = unix minute (floorDiv(t.Unix(), 60))
+	dirty           bool
+	seq             uint64
+	maxMinute       int64
+	lastPruneMinute int64
 }
 
 type savingsPoint struct {
@@ -89,6 +95,44 @@ func recordCompileSavings(out CompileResp) {
 	}
 }
 
+func floorDiv(a, b int64) int64 {
+	q := a / b
+	r := a % b
+	if r != 0 && ((r < 0) != (b < 0)) {
+		q--
+	}
+	return q
+}
+
+func validSavingsBucket(b savingsBucket) bool {
+	if b.ProxyOrig < 0 || b.ProxySaved < 0 || b.ProxyEvents < 0 ||
+		b.CompileOrig < 0 || b.CompileSaved < 0 || b.CompileEvents < 0 ||
+		b.DryRunOrig < 0 || b.DryRunSaved < 0 || b.DryRunEvents < 0 {
+		return false
+	}
+	return b != (savingsBucket{})
+}
+
+func (s *savingsStore) pruneLocked(cutoffMinute int64) {
+	for k := range s.buckets {
+		if k < cutoffMinute {
+			delete(s.buckets, k)
+		}
+	}
+	if len(s.buckets) <= maxSavingsBuckets {
+		return
+	}
+	keys := make([]int64, 0, len(s.buckets))
+	for k := range s.buckets {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	excess := len(keys) - maxSavingsBuckets
+	for i := 0; i < excess; i++ {
+		delete(s.buckets, keys[i])
+	}
+}
+
 func (s *savingsStore) record(source string, orig, saved int, at time.Time) {
 	if saved <= 0 || orig <= 0 {
 		return
@@ -96,13 +140,19 @@ func (s *savingsStore) record(source string, orig, saved int, at time.Time) {
 	if source != "proxy" && source != "compile" && source != "dry_run" {
 		return
 	}
-	minute := at.Unix() / 60
-	cutoffMinute := at.Add(-savingsRetention).Unix() / 60
+	minute := floorDiv(at.Unix(), 60)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.buckets == nil {
 		s.buckets = make(map[int64]*savingsBucket)
+	}
+	if len(s.buckets) == 0 || minute > s.maxMinute {
+		s.maxMinute = minute
+	}
+	cutoffMinute := s.maxMinute - savingsRetentionMinutes
+	if minute < cutoffMinute {
+		return
 	}
 	b := s.buckets[minute]
 	if b == nil {
@@ -123,11 +173,11 @@ func (s *savingsStore) record(source string, orig, saved int, at time.Time) {
 		b.DryRunSaved += int64(saved)
 		b.DryRunEvents++
 	}
-	for k := range s.buckets {
-		if k < cutoffMinute {
-			delete(s.buckets, k)
-		}
+	if s.maxMinute > s.lastPruneMinute || len(s.buckets) > maxSavingsBuckets {
+		s.pruneLocked(cutoffMinute)
+		s.lastPruneMinute = s.maxMinute
 	}
+	s.seq++
 	s.dirty = true
 }
 
@@ -135,6 +185,9 @@ func (s *savingsStore) reset() {
 	s.mu.Lock()
 	s.buckets = make(map[int64]*savingsBucket)
 	s.dirty = false
+	s.seq++
+	s.maxMinute = 0
+	s.lastPruneMinute = 0
 	s.mu.Unlock()
 }
 
@@ -156,7 +209,7 @@ func (s *savingsStore) query(rangeKey string, now time.Time) (savingsSeries, err
 	}
 
 	nowSec := now.Unix()
-	end := (nowSec/stepSec)*stepSec + stepSec
+	end := floorDiv(nowSec, stepSec)*stepSec + stepSec
 	start := end - stepSec*int64(count)
 
 	out := savingsSeries{
@@ -220,6 +273,9 @@ func savingsFilePath() string {
 }
 
 func loadSavingsHistory() {
+	savingsPersistMu.Lock()
+	defer savingsPersistMu.Unlock()
+
 	data, err := readBoundedRegularFile(savingsFilePath(), 8<<20)
 	if err != nil {
 		return
@@ -228,7 +284,9 @@ func loadSavingsHistory() {
 	if err := json.Unmarshal(data, &doc); err != nil || doc.SchemaVersion != savingsSchemaVersion {
 		return
 	}
-	cutoffMinute := time.Now().Add(-savingsRetention).Unix() / 60
+	nowMinute := floorDiv(time.Now().Unix(), 60)
+	cutoffMinute := nowMinute - savingsRetentionMinutes
+	maxFutureMinute := nowMinute + 60
 
 	savingsHistory.mu.Lock()
 	if savingsHistory.buckets == nil {
@@ -236,67 +294,87 @@ func loadSavingsHistory() {
 	}
 	for rawKey, b := range doc.Buckets {
 		minute, err := strconv.ParseInt(rawKey, 10, 64)
-		if err != nil || minute < cutoffMinute {
+		if err != nil || minute < cutoffMinute || minute > maxFutureMinute || !validSavingsBucket(b) {
 			continue
 		}
 		bCopy := b
 		savingsHistory.buckets[minute] = &bCopy
+		if len(savingsHistory.buckets) == 1 || minute > savingsHistory.maxMinute {
+			savingsHistory.maxMinute = minute
+		}
 	}
+	savingsHistory.pruneLocked(cutoffMinute)
+	savingsHistory.lastPruneMinute = savingsHistory.maxMinute
 	savingsHistory.dirty = false
+	savingsHistory.seq++
 	savingsHistory.mu.Unlock()
 }
 
 func saveSavingsHistory() {
+	_ = saveSavingsHistoryErr()
+}
+
+func saveSavingsHistoryErr() error {
 	savingsPersistMu.Lock()
 	defer savingsPersistMu.Unlock()
 
-	cutoffMinute := time.Now().Add(-savingsRetention).Unix() / 60
+	cutoffMinute := floorDiv(time.Now().Unix(), 60) - savingsRetentionMinutes
 	savingsHistory.mu.Lock()
 	if !savingsHistory.dirty {
 		savingsHistory.mu.Unlock()
-		return
+		return nil
 	}
+	savingsHistory.pruneLocked(cutoffMinute)
 	doc := persistedSavingsFile{
 		SchemaVersion: savingsSchemaVersion,
 		Buckets:       make(map[string]savingsBucket, len(savingsHistory.buckets)),
 	}
 	for minute, b := range savingsHistory.buckets {
-		if minute < cutoffMinute {
-			delete(savingsHistory.buckets, minute)
-			continue
-		}
 		doc.Buckets[strconv.FormatInt(minute, 10)] = *b
 	}
-	savingsHistory.dirty = false
+	snapSeq := savingsHistory.seq
 	savingsHistory.mu.Unlock()
 
 	data, err := json.Marshal(doc)
 	if err != nil {
-		return
+		return err
 	}
 	path := savingsFilePath()
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
-		return
+		return err
 	}
 	f, err := os.CreateTemp(dir, ".babel-savings-*")
 	if err != nil {
-		return
+		return err
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
-		return
+		return err
 	}
 	if err := f.Chmod(0600); err != nil {
 		_ = f.Close()
-		return
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
 	}
 	if err := f.Close(); err != nil {
-		return
+		return err
 	}
-	_ = os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+
+	savingsHistory.mu.Lock()
+	if savingsHistory.seq == snapSeq {
+		savingsHistory.dirty = false
+	}
+	savingsHistory.mu.Unlock()
+	return nil
 }
 
 func startSavingsFlusher() {
@@ -329,16 +407,16 @@ func startSavingsFlusher() {
 
 func stopSavingsFlusher() {
 	savingsFlusherMu.Lock()
+	defer savingsFlusherMu.Unlock()
+	savingsPersistEnabled.Store(false)
 	stopCh := savingsFlusherStop
 	doneCh := savingsFlusherDone
 	savingsFlusherStop = nil
 	savingsFlusherDone = nil
-	savingsFlusherMu.Unlock()
 
 	if stopCh != nil {
 		close(stopCh)
 		<-doneCh
 	}
 	saveSavingsHistory()
-	savingsPersistEnabled.Store(false)
 }

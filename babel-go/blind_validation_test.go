@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func blindFixtureReading() BlindReading {
@@ -373,5 +375,115 @@ func TestBlindEntityGroundingCaseAndBacktickTolerance(t *testing.T) {
 	reading.Entities = append(reading.Entities, "NonExistentEntity")
 	if issues := checkBlindReadingGrounding(reading, candidate); len(issues) == 0 {
 		t.Fatal("invented entity bypassed grounding")
+	}
+}
+
+func TestBlindValidationTimeoutCancellationAndInvalidUTF8(t *testing.T) {
+	p := Profile{APIKey: "test-key", BaseURL: "http://127.0.0.1:1", Model: "test-model"}
+	invalidUTF8 := string([]byte{'a', 0xff, 'b'})
+	resInvalid := runBlindValidationContext(nil, p, p, "原文", invalidUTF8, nil)
+	if resInvalid.Status != "failed" || resInvalid.Method != "blind_read" || resInvalid.Stages[0].Status != "failed" || resInvalid.Stages[1].Status != "not_run" || resInvalid.Stages[2].Status != "not_run" {
+		t.Fatalf("invalid UTF-8 should fail locally without calling models: %+v", resInvalid)
+	}
+
+	// Stage 1 timeout skips stage 2 comparator.
+	var readerCalls, comparatorCalls atomic.Int32
+	slowServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if len(body.Messages) == 2 && body.Messages[0].Content == blindReaderPrompt {
+			readerCalls.Add(1)
+			select {
+			case <-r.Context().Done():
+			case <-time.After(500 * time.Millisecond):
+			}
+			return
+		}
+		comparatorCalls.Add(1)
+		writeModelContent(w, `{"pass":true,"missing":[]}`)
+	}))
+	defer slowServer.Close()
+
+	sp := Profile{APIKey: "test-key", BaseURL: slowServer.URL, Model: "test-model"}
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel1()
+	res1 := runBlindValidationContext(ctx1, sp, sp, "系统可以删除日志。", "系统允许删除日志。", nil)
+	if res1.Status != "error" || res1.Stages[0].Status != "completed" || res1.Stages[1].Status != "error" || res1.Stages[2].Status != "not_run" || comparatorCalls.Load() != 0 {
+		t.Fatalf("stage 1 timeout did not propagate cleanly: comparator=%d result=%+v", comparatorCalls.Load(), res1)
+	}
+
+	// Stage 2 timeout leaves stage 1 completed and marks stage 2 error.
+	readerCalls.Store(0)
+	comparatorCalls.Store(0)
+	stage2SlowServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if len(body.Messages) == 2 && body.Messages[0].Content == blindReaderPrompt {
+			readerCalls.Add(1)
+			writeModelContent(w, blindReadingJSON(t, blindFixtureReading()))
+			return
+		}
+		comparatorCalls.Add(1)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(500 * time.Millisecond):
+		}
+	}))
+	defer stage2SlowServer.Close()
+
+	sp2 := Profile{APIKey: "test-key", BaseURL: stage2SlowServer.URL, Model: "test-model"}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel2()
+	res2 := runBlindValidationContext(ctx2, sp2, sp2, "系统可以删除日志。", "系统允许删除日志。", nil)
+	if res2.Status != "error" || res2.Stages[0].Status != "completed" || res2.Stages[1].Status != "completed" || res2.Stages[2].Status != "error" || len(res2.Issues) == 0 {
+		t.Fatalf("stage 2 timeout did not propagate cleanly: result=%+v", res2)
+	}
+}
+
+func TestBlindValidationEmptyAndMalformedStageOutputs(t *testing.T) {
+	raw := blindReadingJSON(t, blindFixtureReading())
+	if _, err := parseBlindReading("```json\r\n" + raw + "\r\n```"); err != nil {
+		t.Fatalf("CRLF fenced JSON rejected: %v", err)
+	}
+	if _, err := parseBlindReading("```json\n" + raw + "\n```\n```json\n{}\n```"); err == nil {
+		t.Fatal("multiple fenced JSON blocks were accepted")
+	}
+
+	for _, tc := range []struct {
+		name       string
+		readerRaw  string
+		compRaw    string
+		compReason string
+		wantStage  int
+	}{
+		{name: "empty reader", readerRaw: "", wantStage: 1},
+		{name: "whitespace reader", readerRaw: "   \n\t  ", wantStage: 1},
+		{name: "empty comparator", readerRaw: raw, compRaw: "", wantStage: 2},
+		{name: "whitespace comparator", readerRaw: raw, compRaw: "   \n ", wantStage: 2},
+		{name: "truncated comparator", readerRaw: raw, compRaw: `{"pass":true,"missing":[]}`, compReason: "length", wantStage: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body compilerRequestBody
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if len(body.Messages) == 2 && body.Messages[0].Content == blindReaderPrompt {
+					writeModelContent(w, tc.readerRaw)
+					return
+				}
+				if tc.compReason != "" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"choices": []any{map[string]any{"finish_reason": tc.compReason, "message": map[string]string{"content": tc.compRaw}}},
+					})
+					return
+				}
+				writeModelContent(w, tc.compRaw)
+			}))
+			defer server.Close()
+			p := Profile{APIKey: "test-key", BaseURL: server.URL, Model: "test-model"}
+			res := runBlindValidation(p, p, "系统可以删除日志。", "系统允许删除日志。", nil)
+			if res.Status != "error" || res.Method != "blind_read" || res.Stages[tc.wantStage].Status != "error" || len(res.Issues) == 0 || len(res.Stages[tc.wantStage].Issues) == 0 {
+				t.Fatalf("unexpected result for %s: %+v", tc.name, res)
+			}
+		})
 	}
 }

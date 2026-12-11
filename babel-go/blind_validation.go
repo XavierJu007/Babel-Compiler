@@ -84,6 +84,9 @@ func runBlindValidation(reader, comparator Profile, orig, candidate string, requ
 }
 
 func runBlindValidationContext(ctx context.Context, reader, comparator Profile, orig, candidate string, required []string) ValidationResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	result := newValidation("not_run", "blind_read")
 	result.PolicyVersion = blindValidationPolicyVersion
 	result.Stages = []ValidationStage{
@@ -101,14 +104,17 @@ func runBlindValidationContext(ctx context.Context, reader, comparator Profile, 
 	if err := ctx.Err(); err != nil {
 		return finish(0, "error", err.Error())
 	}
-	if strings.TrimSpace(orig) == "" || strings.TrimSpace(candidate) == "" {
-		return finish(0, "failed", "原文和候选不能为空")
+	if strings.TrimSpace(orig) == "" || strings.TrimSpace(candidate) == "" || !utf8.ValidString(orig) || !utf8.ValidString(candidate) {
+		return finish(0, "failed", "原文和候选必须是非空 UTF-8 文本")
 	}
 	if issues := checkDeterministicInvariants(orig, candidate, required); len(issues) > 0 {
 		return finish(0, "failed", issues...)
 	}
 	result.Stages[0].Status = "completed"
 
+	if err := ctx.Err(); err != nil {
+		return finish(1, "error", "独立阅读服务异常: "+err.Error())
+	}
 	// Keep this input shape deliberately small. The reader must never receive
 	// the original, required-keyword hints, domain packs or compilation prompt.
 	readerInput, _ := json.Marshal(struct {
@@ -130,6 +136,9 @@ func runBlindValidationContext(ctx context.Context, reader, comparator Profile, 
 	}
 	result.Stages[1].Status = "completed"
 
+	if err := ctx.Err(); err != nil {
+		return finish(2, "error", "独立阅读对照服务异常: "+err.Error())
+	}
 	// The comparator receives the reading and its evidence, not another copy of
 	// the candidate which could let it silently repair a failed independent read.
 	comparatorInput, _ := json.Marshal(struct {
@@ -155,6 +164,12 @@ func runBlindValidationContext(ctx context.Context, reader, comparator Profile, 
 	return finish(2, "passed")
 }
 
+var jsonNullBytes = []byte("null")
+
+func isJSONNull(data []byte) bool {
+	return bytes.Equal(bytes.TrimSpace(data), jsonNullBytes)
+}
+
 // Optional omittable wire wrappers distinguish an omitted key (uses safe default)
 // from an explicit JSON null or wrong type (always rejected).
 type optString struct {
@@ -162,7 +177,7 @@ type optString struct {
 }
 
 func (o *optString) UnmarshalJSON(data []byte) error {
-	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+	if isJSONNull(data) {
 		return fmt.Errorf("字符串字段不可为 null")
 	}
 	return json.Unmarshal(data, &o.val)
@@ -173,7 +188,7 @@ type optBool struct {
 }
 
 func (o *optBool) UnmarshalJSON(data []byte) error {
-	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+	if isJSONNull(data) {
 		return fmt.Errorf("布尔字段不可为 null")
 	}
 	return json.Unmarshal(data, &o.val)
@@ -184,7 +199,7 @@ type optStringSlice struct {
 }
 
 func (o *optStringSlice) UnmarshalJSON(data []byte) error {
-	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+	if isJSONNull(data) {
 		return fmt.Errorf("字符串数组字段不可为 null")
 	}
 	var items []*string
@@ -210,7 +225,7 @@ type optQuantitySlice struct {
 }
 
 func (o *optQuantitySlice) UnmarshalJSON(data []byte) error {
-	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+	if isJSONNull(data) {
 		return fmt.Errorf("quantities 不可为 null")
 	}
 	var items []*blindQuantityWire
@@ -271,7 +286,14 @@ func unwrapSingleJSONFence(raw string) string {
 		return trimmed
 	}
 	inner := strings.TrimSuffix(trimmed[nl+1:], "```")
-	for _, line := range strings.Split(inner, "\n") {
+	for rest := inner; rest != ""; {
+		line := rest
+		if next := strings.IndexByte(rest, '\n'); next >= 0 {
+			line = rest[:next]
+			rest = rest[next+1:]
+		} else {
+			rest = ""
+		}
 		if strings.HasPrefix(strings.TrimSpace(line), "```") {
 			return trimmed
 		}
@@ -321,7 +343,7 @@ func parseBlindReading(raw string) (BlindReading, error) {
 	if len(*wire.Relations) > 256 {
 		return result, fmt.Errorf("relations 超过 256 项")
 	}
-	result = BlindReading{1, entities, []BlindRelation{}, ambiguities}
+	result = BlindReading{1, entities, make([]BlindRelation, 0, len(*wire.Relations)), ambiguities}
 	for i, r := range *wire.Relations {
 		if r == nil {
 			return BlindReading{}, fmt.Errorf("relations[%d] 不可为 null", i)
@@ -350,7 +372,7 @@ func parseBlindReading(raw string) (BlindReading, error) {
 		relation := BlindRelation{
 			Subject: r.Subject.val, Relation: *r.Relation, Object: r.Object.val,
 			Conditions: conditions, Scope: r.Scope.val, Modality: *r.Modality,
-			Negated: r.Negated.val, Quantities: []BlindQuantity{}, Evidence: *r.Evidence,
+			Negated: r.Negated.val, Quantities: make([]BlindQuantity, 0, len(r.Quantities.val)), Evidence: *r.Evidence,
 		}
 		for j, q := range r.Quantities.val {
 			if q.Value == nil || q.AppliesTo == nil || strings.TrimSpace(*q.Value) == "" || strings.TrimSpace(*q.AppliesTo) == "" {
@@ -377,6 +399,47 @@ func checkBlindStrings(values []string, limit int) error {
 	return nil
 }
 
+func blindJSONKeyBit(key string) uint32 {
+	switch key {
+	case "schema_version":
+		return 1 << 0
+	case "entities":
+		return 1 << 1
+	case "relations":
+		return 1 << 2
+	case "ambiguities":
+		return 1 << 3
+	case "subject":
+		return 1 << 4
+	case "relation":
+		return 1 << 5
+	case "object":
+		return 1 << 6
+	case "conditions":
+		return 1 << 7
+	case "scope":
+		return 1 << 8
+	case "modality":
+		return 1 << 9
+	case "negated":
+		return 1 << 10
+	case "quantities":
+		return 1 << 11
+	case "evidence":
+		return 1 << 12
+	case "value":
+		return 1 << 13
+	case "unit":
+		return 1 << 14
+	case "comparison":
+		return 1 << 15
+	case "applies_to":
+		return 1 << 16
+	default:
+		return 0
+	}
+}
+
 func checkBlindJSONKeys(decoder *json.Decoder, depth int) error {
 	if depth > 32 {
 		return fmt.Errorf("JSON 嵌套过深")
@@ -387,24 +450,26 @@ func checkBlindJSONKeys(decoder *json.Decoder, depth int) error {
 	}
 	switch token {
 	case json.Delim('{'):
-		seen := map[string]bool{}
+		var seen uint32
 		for decoder.More() {
 			keyToken, err := decoder.Token()
 			if err != nil {
 				return err
 			}
 			key, ok := keyToken.(string)
-			if !ok || seen[key] {
+			if !ok {
 				return fmt.Errorf("JSON 包含重复或无效字段: %v", keyToken)
 			}
 			// DisallowUnknownFields otherwise still accepts case-folded names.
 			// The typed decoder below also checks each field's correct location.
-			switch key {
-			case "schema_version", "entities", "relations", "ambiguities", "subject", "relation", "object", "conditions", "scope", "modality", "negated", "quantities", "evidence", "value", "unit", "comparison", "applies_to":
-			default:
+			bit := blindJSONKeyBit(key)
+			if bit == 0 {
 				return fmt.Errorf("JSON 包含未知字段: %s", key)
 			}
-			seen[key] = true
+			if seen&bit != 0 {
+				return fmt.Errorf("JSON 包含重复或无效字段: %v", keyToken)
+			}
+			seen |= bit
 			if err := checkBlindJSONKeys(decoder, depth+1); err != nil {
 				return err
 			}
@@ -461,9 +526,25 @@ func checkBlindReadingGrounding(reading BlindReading, candidate string) []string
 	for _, ambiguity := range reading.Ambiguities {
 		issues = append(issues, "独立阅读存在未决歧义: "+ambiguity)
 	}
-	lowerCand := strings.ToLower(candidate)
-	noBackticksCand := strings.ReplaceAll(lowerCand, "`", "")
+	var lowerCand, noBackticksCand string
+	var lowerReady bool
 	for _, entity := range reading.Entities {
+		if strings.Contains(candidate, entity) {
+			continue
+		}
+		clean := strings.Trim(strings.TrimSpace(entity), "`\"'")
+		if clean == "" {
+			issues = append(issues, "阅读器列出了候选中不存在的实体名称: "+entity)
+			continue
+		}
+		if strings.Contains(candidate, clean) {
+			continue
+		}
+		if !lowerReady {
+			lowerCand = strings.ToLower(candidate)
+			noBackticksCand = strings.ReplaceAll(lowerCand, "`", "")
+			lowerReady = true
+		}
 		if !candidateContainsEntityNormalized(candidate, lowerCand, noBackticksCand, entity) {
 			issues = append(issues, "阅读器列出了候选中不存在的实体名称: "+entity)
 		}
@@ -481,6 +562,8 @@ func checkBlindReadingGrounding(reading BlindReading, candidate string) []string
 		if kind == "fact" && relation.Negated {
 			kind = "factual_negation"
 		}
+		var normSubject string
+		var normSubjectReady bool
 		compatible, conflict := false, false
 		for _, clause := range constraintClauses(relation.Evidence) {
 			if clause.Body != action || clause.Kind == "ambiguous" || !clause.ScopeKnown || !unambiguousBlindMarker(clause.Marker) {
@@ -490,9 +573,17 @@ func checkBlindReadingGrounding(reading BlindReading, candidate string) []string
 			// This lexer cannot align a clause with the reader's inherited scope;
 			// only an unscoped action (optionally prefixed by its literal subject)
 			// is safe to compare here. The comparator must judge scoped readings.
-			if len(relation.Conditions) > 0 || relation.Scope != "" ||
-				clause.Scope != "" && clause.Scope != normalizeClause(relation.Subject) {
+			if len(relation.Conditions) > 0 || relation.Scope != "" {
 				continue
+			}
+			if clause.Scope != "" {
+				if !normSubjectReady {
+					normSubject = normalizeClause(relation.Subject)
+					normSubjectReady = true
+				}
+				if clause.Scope != normSubject {
+					continue
+				}
 			}
 			// An explicit negative statement supports negation; its surrounding
 			// modal force still requires comparison. Bare negation was skipped

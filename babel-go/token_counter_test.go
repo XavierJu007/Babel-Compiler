@@ -137,3 +137,117 @@ func TestTokenCounterConcurrent(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestTokenCounterCacheEvictionAndFallback(t *testing.T) {
+	if n := countProxyTokens("", "o200k_base"); n != 0 {
+		t.Fatalf("expected 0 tokens for empty string, got %d", n)
+	}
+	if n := countProxyTokens("hello", "unknown-enc"); n != estimateTokensBPE("hello") {
+		t.Fatalf("expected estimate fallback for unknown encoding, got %d", n)
+	}
+	invalid := string([]byte{'a', 0xff, 'b'})
+	if n := countProxyTokens(invalid, "o200k_base"); n != estimateTokensBPE(invalid) {
+		t.Fatalf("expected estimate fallback for invalid UTF-8, got %d", n)
+	}
+
+	// Verify sharded clock cache eviction and concurrent access under capacity pressure.
+	cache := newShardedTokenCountCache(256) // 64 shards * min 16 = 1024 slots
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 400; i++ {
+				text := fmt.Sprintf("worker-%d-msg-%d", id, i)
+				key := tokenCountCacheKey{sum: sha256SumString(text), enc: 2}
+				cache.Put(key, i+1)
+				if got, ok := cache.Get(key); ok && got != i+1 {
+					t.Errorf("cache mismatch for %s: got %d, want %d", text, got, i+1)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	for _, shard := range cache.shards {
+		if len(shard.entries) > len(shard.slots) {
+			t.Fatalf("shard entries %d exceeded slot capacity %d", len(shard.entries), len(shard.slots))
+		}
+	}
+}
+
+func BenchmarkTokenCounter(b *testing.B) {
+	const samplePrompt = `You are a helpful coding assistant. Follow every rule strictly:
+1. All requests must pass authentication and authorization before accessing /api/v1/orders.
+2. Never expose API keys, bearer tokens, or private credentials in logs or error messages.
+3. Enforce timeout <= 30s, retries <= 3, and payload size <= 2 MiB for every outbound call.`
+
+	// Pre-warm codecs outside timed sections.
+	if _, err := measureTokens(samplePrompt, "cl100k_base"); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := measureTokens(samplePrompt, "o200k_base"); err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("estimate", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, err := measureTokens(samplePrompt, "estimate"); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("cl100k_cache_hit", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, err := measureTokens(samplePrompt, "cl100k_base"); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("o200k_cache_hit", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, err := measureTokens(samplePrompt, "o200k_base"); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("count_proxy_tokens_hit", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if n := countProxyTokens(samplePrompt, "o200k_base"); n <= 0 {
+				b.Fatalf("unexpected count %d", n)
+			}
+		}
+	})
+
+	b.Run("o200k_cache_hit_parallel", func(b *testing.B) {
+		b.ReportAllocs()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if n := countProxyTokens(samplePrompt, "o200k_base"); n <= 0 {
+					b.Fatalf("unexpected count %d", n)
+				}
+			}
+		})
+	})
+
+	b.Run("o200k_cache_miss", func(b *testing.B) {
+		inputs := make([]string, b.N)
+		for i := range inputs {
+			inputs[i] = fmt.Sprintf("Request #%d: validate timeout <= %ds and keep audit log intact.", i, (i%60)+1)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := measureTokens(inputs[i], "o200k_base"); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
