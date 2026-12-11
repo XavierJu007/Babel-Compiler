@@ -760,5 +760,75 @@ func TestLocalCompactToolDescriptionPreservesIndentedCodeAndNestedLists(t *testi
 	}
 }
 
+func BenchmarkLocalCompressDeterministic(b *testing.B) {
+	doc := strings.Join([]string{
+		"---",
+		"owner:   platform-ops",
+		"version: 2",
+		"---",
+		"",
+		"## Deployment Rules ##",
+		"",
+		"Please note that   every request must check `verifySig(req)`   in order to   avoid errors.",
+		"Run audit logs on a daily basis",
+		"",
+		"| Field   | Rule   |",
+		"| :------ | :----- |",
+		"| `id`    | >= 1   |",
+		"",
+		"```go",
+		"func check(id string) bool { return id != \"\" }",
+		"```",
+		"",
+		"{\"service\":\"orders\",\"max_retries\":3,\"strict\":true}",
+	}, "\n")
+	doc = doc + "\n" + strings.Repeat("As a reminder,   verify checksum SHA256   prior to   deploying   at this point in time.\n", 8)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _, _, _ = localCompressDeterministic(doc, "o200k_base", nil)
+	}
+}
+
+func TestLocalCompressDeterministicUnclosedLeadingDashAndEOLBoilerplate(t *testing.T) {
+	// 1) Line-0 "---" without a closing frontmatter delimiter must not freeze compression.
+	unclosedHR := strings.Join([]string{
+		"---",
+		"",
+		"Please note that   every request must check   in order to   avoid failures.",
+		"Run audit checks on a daily basis",
+		"Verify active status at this point in time",
+	}, "\n")
+	comp, origTok, compTok, changed := localCompressDeterministic(unclosedHR, "o200k_base", nil)
+	if !changed || compTok >= origTok {
+		t.Fatalf("expected unclosed leading --- doc to compress: changed=%v %d->%d out=%q", changed, origTok, compTok, comp)
+	}
+	if strings.Contains(comp, "Please note that") || strings.Contains(comp, " in order to ") {
+		t.Fatalf("expected boilerplate inside unclosed leading --- doc to be compressed: %q", comp)
+	}
+	if !strings.Contains(comp, "Run audit checks daily") {
+		t.Fatalf("expected EOL ' on a daily basis' without punctuation to compress: %q", comp)
+	}
+	if !strings.Contains(comp, "Verify active status now") {
+		t.Fatalf("expected EOL ' at this point in time' without punctuation to compress: %q", comp)
+	}
+
+	// 2) Direct check on stripUnmaskedBoilerplatePass at exact EOL vs masked backtick span.
+	line := "Sync records on a daily basis"
+	mask := make([]bool, len(line))
+	got, _, stripped := stripUnmaskedBoilerplatePass(line, mask)
+	if !stripped || got != "Sync records daily" {
+		t.Fatalf("expected EOL boilerplate stripped, got (%q, %v)", got, stripped)
+	}
+	quoted := "Keep ` on a daily basis`"
+	qMask := outlineLiteralMask(quoted)
+	qGot, _, qStripped := stripUnmaskedBoilerplatePass(quoted, qMask)
+	if qStripped || qGot != quoted {
+		t.Fatalf("expected masked EOL boilerplate preserved, got (%q, %v)", qGot, qStripped)
+	}
+}
+
+
+
 
 

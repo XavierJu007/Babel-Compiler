@@ -32,16 +32,22 @@ type numberedOutlineLine struct {
 // Multi-section prose has a fixed tree-format contract. This checks visible
 // organization only; semantic validation must still assess the relationships.
 func babelStructureIssues(original, candidate string) []string {
-	if outlineLabelsProtected(original) || outlineHasOnlyRelationBody(original) || len(outlineSourceTitles(original)) < 2 {
+	origMask := outlineLiteralMask(original)
+	if outlineLabelsProtectedWithMask(original, origMask) || outlineHasOnlyRelationBodyWithMask(original, origMask) {
 		return nil
 	}
+	originalTitles := outlineSourceTitlesWithMask(original, origMask)
+	if len(originalTitles) < 2 {
+		return nil
+	}
+	candMask := outlineLiteralMask(candidate)
 	var issues []string
-	if titles := inheritedOutlineTitles(original, candidate); len(titles) > 0 {
+	if titles := inheritedOutlineTitlesFromTitles(originalTitles, candidate, candMask); len(titles) > 0 {
 		issues = append(issues, "候选仍复刻原章节标题: "+strings.Join(titles, "、"))
 	}
-	hasTree := treeBranchCount(candidate) >= 2
-	if isEnglishOnlySource(original) {
-		hasTree = hasTree || bulletBranchCount(candidate) >= 2
+	hasTree := treeBranchCountWithMask(candidate, candMask) >= 2
+	if !hasTree && isEnglishOnlySource(original) {
+		hasTree = bulletBranchCountWithMask(candidate, candMask) >= 2
 	}
 	if !hasTree {
 		issues = append(issues, "多分支正文未组织为树：需至少两个带正文的树分支（├ / └ / ╰）")
@@ -50,7 +56,10 @@ func babelStructureIssues(original, candidate string) []string {
 }
 
 func bulletBranchCount(text string) int {
-	mask := outlineLiteralMask(text)
+	return bulletBranchCountWithMask(text, outlineLiteralMask(text))
+}
+
+func bulletBranchCountWithMask(text string, mask []bool) int {
 	count, offset := 0, 0
 	for _, raw := range strings.Split(text, "\n") {
 		line := strings.TrimLeftFunc(raw, unicode.IsSpace)
@@ -78,13 +87,16 @@ func unnumberedMarkdownHeadingLabel(line string) string {
 }
 
 func outlineSourceTitles(text string) map[string]bool {
+	return outlineSourceTitlesWithMask(text, outlineLiteralMask(text))
+}
+
+func outlineSourceTitlesWithMask(text string, mask []bool) map[string]bool {
 	titles := make(map[string]bool)
-	for _, line := range numberedOutlineLines(text) {
+	for _, line := range numberedOutlineLinesWithMask(text, mask) {
 		if title := standaloneOutlineTitle(outlineHeadingLabel(line.body)); title != "" {
 			titles[title] = true
 		}
 	}
-	mask := outlineLiteralMask(text)
 	offset := 0
 	for _, raw := range strings.Split(text, "\n") {
 		if offset < len(mask) && !mask[offset] {
@@ -100,7 +112,10 @@ func outlineSourceTitles(text string) map[string]bool {
 }
 
 func treeBranchCount(text string) int {
-	mask := outlineLiteralMask(text)
+	return treeBranchCountWithMask(text, outlineLiteralMask(text))
+}
+
+func treeBranchCountWithMask(text string, mask []bool) int {
 	count, offset := 0, 0
 	for _, raw := range strings.Split(text, "\n") {
 		line := strings.TrimLeftFunc(raw, func(r rune) bool {
@@ -109,7 +124,7 @@ func treeBranchCount(text string) int {
 		if line != "" {
 			branch, width := utf8.DecodeRuneInString(line)
 			start := offset + len(raw) - len(line)
-			if (branch == '├' || branch == '└' || branch == '╰') && !mask[start] {
+			if (branch == '├' || branch == '└' || branch == '╰') && start < len(mask) && !mask[start] {
 				body := strings.TrimLeftFunc(line[width:], func(r rune) bool {
 					return unicode.IsSpace(r) || r >= '─' && r <= '╿'
 				})
@@ -126,16 +141,20 @@ func treeBranchCount(text string) int {
 // inheritedOutlineTitles detects reuse of the source's chapter organization.
 // Removing numbering or decorating the same headings does not reorganize it.
 func inheritedOutlineTitles(original, candidate string) []string {
-	if outlineLabelsProtected(original) {
+	origMask := outlineLiteralMask(original)
+	if outlineLabelsProtectedWithMask(original, origMask) || outlineHasOnlyRelationBodyWithMask(original, origMask) {
 		return nil
 	}
-	originalTitles := outlineSourceTitles(original)
-	if len(originalTitles) < 2 || outlineHasOnlyRelationBody(original) {
+	originalTitles := outlineSourceTitlesWithMask(original, origMask)
+	if len(originalTitles) < 2 {
 		return nil
 	}
-	mask := outlineLiteralMask(candidate)
+	return inheritedOutlineTitlesFromTitles(originalTitles, candidate, outlineLiteralMask(candidate))
+}
+
+func inheritedOutlineTitlesFromTitles(originalTitles map[string]bool, candidate string, candMask []bool) []string {
 	plain := []byte(candidate)
-	for i, protected := range mask {
+	for i, protected := range candMask {
 		if protected && plain[i] != '\n' && plain[i] != '\r' {
 			plain[i] = ' '
 		}
@@ -206,7 +225,10 @@ func outlineHeadingLabel(body string) string {
 // body line expresses a relation or a simple label:value. This exemption is
 // for the source, not decoration added to copied candidate chapters.
 func outlineHasOnlyRelationBody(text string) bool {
-	mask := outlineLiteralMask(text)
+	return outlineHasOnlyRelationBodyWithMask(text, outlineLiteralMask(text))
+}
+
+func outlineHasOnlyRelationBodyWithMask(text string, mask []bool) bool {
 	plain := []byte(text)
 	for i, protected := range mask {
 		if protected {
@@ -245,11 +267,12 @@ func outlineHasOnlyRelationBody(text string) bool {
 // untouched. References or explicit layout requirements conservatively disable
 // this exemption for the whole text.
 func structuralNumberSpans(text string) [][2]int {
-	if outlineLabelsProtected(text) {
+	mask := outlineLiteralMask(text)
+	if outlineLabelsProtectedWithMask(text, mask) {
 		return nil
 	}
 	groups := make(map[string][]numberedOutlineLine)
-	for _, line := range numberedOutlineLines(text) {
+	for _, line := range numberedOutlineLinesWithMask(text, mask) {
 		if line.number > 0 {
 			groups[line.family] = append(groups[line.family], line)
 		}
@@ -286,7 +309,10 @@ func structuralNumberSpans(text string) [][2]int {
 }
 
 func numberedOutlineLines(text string) []numberedOutlineLine {
-	protected := outlineLiteralMask(text)
+	return numberedOutlineLinesWithMask(text, outlineLiteralMask(text))
+}
+
+func numberedOutlineLinesWithMask(text string, protected []bool) []numberedOutlineLine {
 	var result []numberedOutlineLine
 	for offset := 0; offset < len(text); {
 		end := strings.IndexByte(text[offset:], '\n')
@@ -348,7 +374,10 @@ func stripStandaloneSectionHeadingLines(unquoted string) string {
 }
 
 func outlineLabelsProtected(text string) bool {
-	mask := outlineLiteralMask(text)
+	return outlineLabelsProtectedWithMask(text, outlineLiteralMask(text))
+}
+
+func outlineLabelsProtectedWithMask(text string, mask []bool) bool {
 	unquoted := []byte(text)
 	for i, protected := range mask {
 		if protected {
@@ -369,6 +398,11 @@ func outlineSpanProtected(mask []bool, start, end int) bool {
 }
 
 func outlineLiteralMask(text string) []bool {
+	mask, _ := outlineLiteralMaskWithCode(text, false)
+	return mask
+}
+
+func outlineLiteralMaskWithCode(text string, wantCodeMask bool) ([]bool, []bool) {
 	mask := make([]bool, len(text))
 	mark := func(start, end int) {
 		for i := start; i < end; i++ {
@@ -383,12 +417,17 @@ func outlineLiteralMask(text string) []bool {
 		for opener < fence[1] && text[opener] == ' ' {
 			opener++
 		}
-		if !mask[opener] {
+		if opener < len(mask) && !mask[opener] {
 			// An unmatched fence is still literal-looking text. Never remove
 			// apparent list numbers from its remaining body.
 			mark(fence[0], len(text))
 			break
 		}
+	}
+	var codeMask []bool
+	if wantCodeMask {
+		codeMask = make([]bool, len(mask))
+		copy(codeMask, mask)
 	}
 	for i := 0; i < len(text); {
 		r, width := utf8.DecodeRuneInString(text[i:])
@@ -433,5 +472,5 @@ func outlineLiteralMask(text string) []bool {
 		mark(i, end)
 		i = end
 	}
-	return mask
+	return mask, codeMask
 }

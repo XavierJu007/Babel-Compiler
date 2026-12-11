@@ -600,9 +600,7 @@ func validateCompileResponseWithRepair(ctx context.Context, req CompileReq, p, a
 			// 只缓存通过的结论；failed 仅写入代理拒绝负缓存；error / not_run 一律不缓存。
 			if cacheable && out.Validation.Status == "passed" {
 				validationCache.Put(cacheKey, cloneValidationResult(out.Validation), proxyValidationCacheTTL)
-				if proxyValidationCachePersist {
-					scheduleDiskCacheSave()
-				}
+				scheduleValidationCacheSave()
 			} else if cacheable && out.Validation.Status == "failed" && proxyNegativeCacheTTL > 0 {
 				negativeCache.Put(validationRejectMemoKey(cacheKey), proxyNegativeCacheTTL)
 			}
@@ -647,9 +645,7 @@ func validateCompileResponseWithRepair(ctx context.Context, req CompileReq, p, a
 								if cacheable {
 									if repV.Status == "passed" {
 										validationCache.Put(repVKey, cloneValidationResult(repV), proxyValidationCacheTTL)
-										if proxyValidationCachePersist {
-											scheduleDiskCacheSave()
-										}
+										scheduleValidationCacheSave()
 									} else if repV.Status == "failed" && proxyNegativeCacheTTL > 0 {
 										negativeCache.Put(validationRejectMemoKey(repVKey), proxyNegativeCacheTTL)
 									}
@@ -667,13 +663,13 @@ func validateCompileResponseWithRepair(ctx context.Context, req CompileReq, p, a
 									}
 									now := time.Now()
 									cacheMutex.Lock()
-									diskCache[targetDiskKey] = CacheEntry{
+									setDiskCacheEntryLocked(targetDiskKey, CacheEntry{
 										Compiled:   repaired,
 										Model:      p.Model,
 										Mode:       repairDialect.Name,
 										CreatedAt:  now.Format(time.RFC3339),
 										LastAccess: now.Unix(),
-									}
+									})
 									evictCacheIfNeededLocked()
 									cacheMutex.Unlock()
 									scheduleDiskCacheSave()
@@ -836,12 +832,13 @@ func doCompileContext(ctx context.Context, req CompileReq) (CompileResp, error) 
 		fastResp.ElapsedMs = time.Since(startedAt).Milliseconds()
 		return fastResp, fastErr
 	}
-	req = enableAutoParallelChunks(req)
+	var chunkPlan compileChunkPlan
+	req, chunkPlan = newCompileChunkPlan(req, true)
 	if cacheKey == "" {
 		cacheKey = makeCacheKey(dialect, p, req.Text)
 	}
-	if useChunkedValidation(req) {
-		if chunks := selectChunksForReq(req); len(chunks) >= 2 {
+	if (req.Verify || req.StrictGate) && chunkPlan.shouldChunk {
+		if chunks := chunkPlan.selectChunks(); len(chunks) >= 2 {
 			return compileChunkedValidated(ctx, req, p, auditor, reader, dialect, cacheKey, chunks, chunkStreamHooks{}, startedAt)
 		}
 	}
@@ -898,9 +895,9 @@ func doCompileContext(ctx context.Context, req CompileReq) (CompileResp, error) 
 		var compiled string
 		var genErr error
 		strategy := "llm_compile"
-		if shouldCompileInChunks(req) {
+		if chunkPlan.shouldChunk {
 			strategy = "llm_parallel"
-			compiled, genErr = generateBabelCandidateParallelForReq(generationContext, req, p, dialect, req.Text)
+			compiled, genErr = runParallelChunkGenerationWithOptions(generationContext, p, dialect, req.Text, chunkPlan.selectChunks(), true, req.NoCache, chunkStreamHooks{})
 			if genErr == nil {
 				compiled, genErr = enforceBabelStructureContract(generationContext, p, dialect, req.Text, compiled, "")
 			}
@@ -917,8 +914,8 @@ func doCompileContext(ctx context.Context, req CompileReq) (CompileResp, error) 
 		if !req.NoCache {
 			now := time.Now()
 			cacheMutex.Lock()
-			diskCache[cacheKey] = CacheEntry{Compiled: compiled, Model: p.Model, Mode: dialect.Name,
-				CreatedAt: now.Format(time.RFC3339), LastAccess: now.Unix()}
+			setDiskCacheEntryLocked(cacheKey, CacheEntry{Compiled: compiled, Model: p.Model, Mode: dialect.Name,
+				CreatedAt: now.Format(time.RFC3339), LastAccess: now.Unix()})
 			evictCacheIfNeededLocked()
 			cacheMutex.Unlock()
 			scheduleDiskCacheSave()

@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -129,3 +131,156 @@ func TestChunkCacheIdentityIncludesHintAndRefreshesLastAccess(t *testing.T) {
 		t.Fatalf("expected chunk hit to refresh LastAccess beyond %d, got a0=%d a1=%d", staleAccess, a0, a1)
 	}
 }
+
+func BenchmarkEvictCacheIfNeededLocked(b *testing.B) {
+	cacheMutex.Lock()
+	prev := diskCache
+	diskCache = make(map[string]CacheEntry, 1500)
+	for i := 0; i < 1500; i++ {
+		k := fmt.Sprintf("bench-cache-key-%04d", i)
+		diskCache[k] = CacheEntry{
+			Compiled:   strings.Repeat("x", 512),
+			Model:      "deepseek-chat",
+			Mode:       "mixed",
+			CreatedAt:  "2026-01-01T00:00:00Z",
+			LastAccess: int64(i),
+		}
+	}
+	cacheMutex.Unlock()
+	defer func() {
+		cacheMutex.Lock()
+		diskCache = prev
+		cacheMutex.Unlock()
+	}()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	cacheMutex.Lock()
+	for i := 0; i < b.N; i++ {
+		evictCacheIfNeededLocked()
+	}
+	cacheMutex.Unlock()
+}
+
+func BenchmarkSetDiskCacheEntryAndEvict(b *testing.B) {
+	cacheMutex.Lock()
+	prev := diskCache
+	diskCache = make(map[string]CacheEntry, 1500)
+	diskCacheTrackedValid = false
+	for i := 0; i < 1500; i++ {
+		k := fmt.Sprintf("bench-init-%04d", i)
+		setDiskCacheEntryLocked(k, CacheEntry{
+			Compiled:   strings.Repeat("x", 512),
+			Model:      "deepseek-chat",
+			Mode:       "mixed",
+			CreatedAt:  "2026-01-01T00:00:00Z",
+			LastAccess: int64(i),
+		})
+	}
+	evictCacheIfNeededLocked()
+	cacheMutex.Unlock()
+	defer func() {
+		cacheMutex.Lock()
+		diskCache = prev
+		diskCacheTrackedValid = false
+		cacheMutex.Unlock()
+	}()
+
+	keys := make([]string, 256)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("bench-hot-%03d", i)
+	}
+	entry := CacheEntry{
+		Compiled:   strings.Repeat("y", 512),
+		Model:      "deepseek-chat",
+		Mode:       "mixed",
+		CreatedAt:  "2026-01-01T00:00:00Z",
+		LastAccess: 99999,
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	cacheMutex.Lock()
+	for i := 0; i < b.N; i++ {
+		setDiskCacheEntryLocked(keys[i&255], entry)
+		evictCacheIfNeededLocked()
+	}
+	cacheMutex.Unlock()
+}
+
+func TestSetDiskCacheEntryIncrementalBytesAndEvictionParity(t *testing.T) {
+	isolateCompilerState(t)
+	t.Setenv("BABEL_CACHE_MAX_BYTES", "900")
+
+	cacheMutex.Lock()
+	diskCache = make(map[string]CacheEntry)
+	diskCacheTrackedValid = false
+
+	setDiskCacheEntryLocked("k1", CacheEntry{Compiled: strings.Repeat("a", 200), LastAccess: 100})
+	setDiskCacheEntryLocked("k2", CacheEntry{Compiled: strings.Repeat("b", 200), LastAccess: 200})
+	// Overwrite existing key with a larger entry, then smaller entry.
+	setDiskCacheEntryLocked("k1", CacheEntry{Compiled: strings.Repeat("a", 300), LastAccess: 250})
+	setDiskCacheEntryLocked("k1", CacheEntry{Compiled: strings.Repeat("a", 150), LastAccess: 260})
+	if got, want := diskCacheTrackedBytes, diskCacheApproxBytesLocked(); got != want {
+		cacheMutex.Unlock()
+		t.Fatalf("tracked bytes mismatch before eviction: tracked=%d approx=%d", got, want)
+	}
+
+	setDiskCacheEntryLocked("k3", CacheEntry{Compiled: strings.Repeat("c", 250), LastAccess: 300})
+	setDiskCacheEntryLocked("k4", CacheEntry{Compiled: strings.Repeat("d", 250), LastAccess: 400})
+	evictCacheIfNeededLocked()
+	if got, want := diskCacheTrackedBytes, diskCacheApproxBytesLocked(); got != want {
+		cacheMutex.Unlock()
+		t.Fatalf("tracked bytes mismatch after eviction: tracked=%d approx=%d", got, want)
+	}
+	if diskCacheTrackedBytes > 900 {
+		cacheMutex.Unlock()
+		t.Fatalf("expected tracked bytes <= 900 after eviction, got %d", diskCacheTrackedBytes)
+	}
+	if _, hasK2 := diskCache["k2"]; hasK2 {
+		cacheMutex.Unlock()
+		t.Fatalf("expected oldest entry k2 (LastAccess=200) to be evicted")
+	}
+	if _, hasK4 := diskCache["k4"]; !hasK4 {
+		cacheMutex.Unlock()
+		t.Fatalf("expected newest entry k4 (LastAccess=400) to be kept")
+	}
+	cacheMutex.Unlock()
+}
+
+func TestValidationCacheSaveDoesNotRewriteDiskCache(t *testing.T) {
+	isolateCompilerState(t)
+	validationCache.Reset()
+	oldPersist := proxyValidationCachePersist
+	proxyValidationCachePersist = true
+	t.Cleanup(func() { proxyValidationCachePersist = oldPersist })
+
+	// Sync mode: scheduleValidationCacheSave writes babel.valcache.json without creating babel.cache.json.
+	vk := validationCacheKey{SourceSHA256: "src-val-only", CandidateSHA256: "cand-val-only", ValidationMode: "compare"}
+	validationCache.Put(vk, newValidation("passed", "llm_compare"), 5*time.Minute)
+	scheduleValidationCacheSave()
+
+	if _, err := os.Stat(validationCacheFilePath()); err != nil {
+		t.Fatalf("expected validation cache file to be written: %v", err)
+	}
+	if _, err := os.Stat(cacheFilePath()); !os.IsNotExist(err) {
+		t.Fatalf("scheduleValidationCacheSave must not write diskCache file, got err=%v", err)
+	}
+
+	// Async flusher mode: validation-only flush still must not touch babel.cache.json.
+	_ = os.Remove(validationCacheFilePath())
+	stopFlush := startAsyncCacheFlusher(10 * time.Millisecond)
+	vk2 := validationCacheKey{SourceSHA256: "src-val-async", CandidateSHA256: "cand-val-async", ValidationMode: "compare"}
+	validationCache.Put(vk2, newValidation("passed", "llm_compare"), 5*time.Minute)
+	scheduleValidationCacheSave()
+	stopFlush()
+
+	if _, err := os.Stat(validationCacheFilePath()); err != nil {
+		t.Fatalf("expected async validation cache file to be written: %v", err)
+	}
+	if _, err := os.Stat(cacheFilePath()); !os.IsNotExist(err) {
+		t.Fatalf("async validation-only flush must not write diskCache file, got err=%v", err)
+	}
+}
+
+

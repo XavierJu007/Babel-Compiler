@@ -32,8 +32,8 @@ const (
 	defaultChunkMaxConcurrency         = 16
 )
 
-func chunkParamsForText(text string) (int, int, int, int, int, int) {
-	if isEnglishOnlySource(text) {
+func chunkParamsForLanguage(englishOnly bool) (int, int, int, int, int, int) {
+	if englishOnly {
 		return parallelChunkThresholdEN, autoSectionChunkThresholdEN, autoSectionTargetRunesEN, autoSectionMinRunesEN, chunkTargetRunesEN, chunkMinRunesEN
 	}
 	return parallelChunkThreshold, autoSectionChunkThreshold, autoSectionTargetRunes, autoSectionMinRunes, chunkTargetRunes, chunkMinRunes
@@ -106,37 +106,109 @@ func (g *chunkFlightGroup) Do(ctx context.Context, key string, fn func(context.C
 
 var chunkFlight chunkFlightGroup
 
-func enableAutoParallelChunks(req CompileReq) CompileReq {
-	switch normalizeCompileStrategy(req.Strategy) {
-	case "auto", "deep":
-		pThresh, secThresh, secTarget, secMin, _, _ := chunkParamsForText(req.Text)
-		runes := utf8.RuneCountInString(req.Text)
-		if runes > pThresh || len(autoEnglishHeadingChunks(req.Text)) >= 2 || (runes > secThresh && len(splitSectionChunks(req.Text, secTarget, secMin)) >= 2) {
-			req.ParallelChunks = true
-		}
+type compileChunkPlan struct {
+	text         string
+	strategy     string
+	runes        int
+	englishOnly  bool
+	pThresh      int
+	secThresh    int
+	secTarget    int
+	secMin       int
+	chunkTarget  int
+	chunkMin     int
+	shouldChunk  bool
+	chunks       []string
+	mask         []bool
+	maskComputed bool
+}
+
+func (p *compileChunkPlan) literalMask() []bool {
+	if !p.maskComputed {
+		p.mask = outlineLiteralMask(p.text)
+		p.maskComputed = true
 	}
-	return req
+	return p.mask
+}
+
+func (p *compileChunkPlan) selectChunks() []string {
+	if len(p.chunks) >= 2 {
+		return p.chunks
+	}
+	if p.strategy == "auto" || p.strategy == "deep" {
+		if p.runes <= p.pThresh {
+			if p.englishOnly && p.runes > autoHeadingSectionChunkThresholdEN {
+				if chunks := splitHeadingSectionChunksWithMask(p.text, autoHeadingSectionTargetRunesEN, autoHeadingSectionMinRunesEN, p.literalMask()); len(chunks) >= 2 {
+					p.chunks = chunks
+					return chunks
+				}
+			}
+			if sec := splitSectionChunksWithMask(p.text, p.secTarget, p.secMin, p.literalMask()); len(sec) >= 2 {
+				p.chunks = sec
+				return sec
+			}
+		}
+		return splitCompileChunksWithMinAndMask(p.text, p.chunkTarget, p.chunkMin, p.literalMask())
+	}
+	return splitCompileChunksWithMinAndMask(p.text, chunkTargetRunes, chunkMinRunes, p.literalMask())
+}
+
+func newCompileChunkPlan(req CompileReq, autoEnable bool) (CompileReq, compileChunkPlan) {
+	s := normalizeCompileStrategy(req.Strategy)
+	plan := compileChunkPlan{text: req.Text, strategy: s}
+	if s == "local" {
+		return req, plan
+	}
+	plan.englishOnly = isEnglishOnlySource(req.Text)
+	plan.pThresh, plan.secThresh, plan.secTarget, plan.secMin, plan.chunkTarget, plan.chunkMin = chunkParamsForLanguage(plan.englishOnly)
+	plan.runes = utf8.RuneCountInString(req.Text)
+	if s == "auto" || s == "deep" {
+		if !autoEnable && !req.ParallelChunks {
+			return req, plan
+		}
+		if plan.runes > plan.pThresh {
+			if autoEnable {
+				req.ParallelChunks = true
+			}
+			plan.shouldChunk = true
+			return req, plan
+		}
+		if plan.englishOnly && plan.runes > autoHeadingSectionChunkThresholdEN {
+			if chunks := splitHeadingSectionChunksWithMask(req.Text, autoHeadingSectionTargetRunesEN, autoHeadingSectionMinRunesEN, plan.literalMask()); len(chunks) >= 2 {
+				if autoEnable {
+					req.ParallelChunks = true
+				}
+				plan.shouldChunk = true
+				plan.chunks = chunks
+				return req, plan
+			}
+		}
+		if plan.runes > plan.secThresh {
+			if chunks := splitSectionChunksWithMask(req.Text, plan.secTarget, plan.secMin, plan.literalMask()); len(chunks) >= 2 {
+				if autoEnable {
+					req.ParallelChunks = true
+				}
+				plan.shouldChunk = true
+				plan.chunks = chunks
+				return req, plan
+			}
+		}
+		return req, plan
+	}
+	plan.shouldChunk = req.ParallelChunks && plan.runes > parallelChunkThreshold
+	return req, plan
+}
+
+func enableAutoParallelChunks(req CompileReq) CompileReq {
+	updated, _ := newCompileChunkPlan(req, true)
+	return updated
 }
 
 // shouldCompileInChunks 只在显式开启或 auto/deep 策略遇到超长文本/可安全分段文本时走分块并行；
 // 传统空策略仍保留显式开关语义，保证既有编译行为与测试完全兼容。
 func shouldCompileInChunks(req CompileReq) bool {
-	s := normalizeCompileStrategy(req.Strategy)
-	if s == "local" {
-		return false
-	}
-	pThresh, secThresh, secTarget, secMin, _, _ := chunkParamsForText(req.Text)
-	runes := utf8.RuneCountInString(req.Text)
-	if s == "auto" || s == "deep" {
-		if !req.ParallelChunks {
-			return false
-		}
-		if runes > pThresh || len(autoEnglishHeadingChunks(req.Text)) >= 2 {
-			return true
-		}
-		return runes > secThresh && len(splitSectionChunks(req.Text, secTarget, secMin)) >= 2
-	}
-	return req.ParallelChunks && runes > parallelChunkThreshold
+	_, plan := newCompileChunkPlan(req, false)
+	return plan.shouldChunk
 }
 
 var topLevelSectionHeadingRE = regexp.MustCompile(`^(?:#{1,3}\s|[一二三四五六七八九十]+、|第[一二三四五六七八九十\d]+[章节部分])`)
@@ -169,13 +241,19 @@ func topLevelHeadingOffsets(text string, mask []bool) []int {
 
 // splitHeadingSectionChunks 仅在顶层标题起始行之前按目标长度切分，保持每块自包含且不破坏围栏/行内字面量。
 func splitHeadingSectionChunks(text string, target, minTail int) []string {
+	return splitHeadingSectionChunksWithMask(text, target, minTail, nil)
+}
+
+func splitHeadingSectionChunksWithMask(text string, target, minTail int, mask []bool) []string {
 	if target <= 0 {
 		target = autoHeadingSectionTargetRunesEN
 	}
 	if minTail <= 0 {
 		minTail = autoHeadingSectionMinRunesEN
 	}
-	mask := outlineLiteralMask(text)
+	if mask == nil {
+		mask = outlineLiteralMask(text)
+	}
 	offsets := topLevelHeadingOffsets(text, mask)
 	if len(offsets) < 2 {
 		return []string{text}
@@ -204,20 +282,13 @@ func splitHeadingSectionChunks(text string, target, minTail int) []string {
 	return chunks
 }
 
-func autoEnglishHeadingChunks(text string) []string {
-	if !isEnglishOnlySource(text) || utf8.RuneCountInString(text) <= autoHeadingSectionChunkThresholdEN {
-		return nil
-	}
-	chunks := splitHeadingSectionChunks(text, autoHeadingSectionTargetRunesEN, autoHeadingSectionMinRunesEN)
-	if len(chunks) < 2 {
-		return nil
-	}
-	return chunks
-}
-
 // splitSectionChunks 仅在代码围栏/引文之外的空行边界(\n\n)或顶层章节标题行处按目标尺寸切分，
 // 用于中等长度多章节文本并行提速且绝不把同一章节或列表从中间劈开。
 func splitSectionChunks(text string, target, minTail int) []string {
+	return splitSectionChunksWithMask(text, target, minTail, nil)
+}
+
+func splitSectionChunksWithMask(text string, target, minTail int, mask []bool) []string {
 	if target <= 0 {
 		target = autoSectionTargetRunes
 	}
@@ -227,7 +298,9 @@ func splitSectionChunks(text string, target, minTail int) []string {
 	if utf8.RuneCountInString(text) <= target {
 		return []string{text}
 	}
-	mask := outlineLiteralMask(text)
+	if mask == nil {
+		mask = outlineLiteralMask(text)
+	}
 	var chunks []string
 	chunkStart := 0
 	runes := 0
@@ -297,6 +370,10 @@ func splitCompileChunks(text string, target int) []string {
 }
 
 func splitCompileChunksWithMin(text string, target, minTail int) []string {
+	return splitCompileChunksWithMinAndMask(text, target, minTail, nil)
+}
+
+func splitCompileChunksWithMinAndMask(text string, target, minTail int, mask []bool) []string {
 	if target <= 0 {
 		target = chunkTargetRunes
 	}
@@ -306,7 +383,9 @@ func splitCompileChunksWithMin(text string, target, minTail int) []string {
 	if utf8.RuneCountInString(text) <= target {
 		return []string{text}
 	}
-	mask := outlineLiteralMask(text)
+	if mask == nil {
+		mask = outlineLiteralMask(text)
+	}
 
 	// 增量累加 rune 数，避免在每个换行上重扫整段前缀（原实现是 O(N²)）。
 	// 优先在空行段落边界切分（runes >= target*3/4），无空行时在 runes >= target 回退切分。
@@ -359,20 +438,8 @@ func generateBabelCandidateParallel(ctx context.Context, p Profile, dialect Dial
 }
 
 func selectChunksForReq(req CompileReq) []string {
-	s := normalizeCompileStrategy(req.Strategy)
-	pThresh, _, secTarget, secMin, chunkTarget, chunkMin := chunkParamsForText(req.Text)
-	if (s == "auto" || s == "deep") && utf8.RuneCountInString(req.Text) <= pThresh {
-		if chunks := autoEnglishHeadingChunks(req.Text); len(chunks) >= 2 {
-			return chunks
-		}
-		if sec := splitSectionChunks(req.Text, secTarget, secMin); len(sec) >= 2 {
-			return sec
-		}
-	}
-	if s == "auto" || s == "deep" {
-		return splitCompileChunksWithMin(req.Text, chunkTarget, chunkMin)
-	}
-	return splitCompileChunks(req.Text, chunkTargetRunes)
+	_, plan := newCompileChunkPlan(req, false)
+	return plan.selectChunks()
 }
 
 func generateBabelCandidateParallelForReq(ctx context.Context, req CompileReq, p Profile, dialect Dialect, original string) (string, error) {
@@ -439,6 +506,13 @@ func generateChunk(ctx context.Context, p Profile, dialect Dialect, chunks []str
 			return cachedEntry.Compiled, true, nil
 		}
 	}
+	var liveMu sync.Mutex
+	callerGone := false
+	defer func() {
+		liveMu.Lock()
+		callerGone = true
+		liveMu.Unlock()
+	}()
 	runChunk := func(workCtx context.Context) (string, error) {
 		// 使用独立的分块信号量，避免与外层 proxyCompileSem 形成嵌套死锁。
 		release, acquired, canceled := chunkCompileSem.Acquire(workCtx, proxyCompileQueueTimeout)
@@ -451,7 +525,39 @@ func generateChunk(ctx context.Context, p Profile, dialect Dialect, chunks []str
 		var out string
 		var genErr error
 		if live != nil {
-			out, genErr = generateBabelCandidateStreamWithHint(workCtx, p, dialect, chunks[idx], chunkHint, *live)
+			guarded := streamHooks{
+				onStage: func(stage string) {
+					if live.onStage == nil {
+						return
+					}
+					liveMu.Lock()
+					if !callerGone && ctx.Err() == nil {
+						live.onStage(stage)
+					}
+					liveMu.Unlock()
+				},
+				onDelta: func(delta string) {
+					if live.onDelta == nil {
+						return
+					}
+					liveMu.Lock()
+					if !callerGone && ctx.Err() == nil {
+						live.onDelta(delta)
+					}
+					liveMu.Unlock()
+				},
+				onReset: func() {
+					if live.onReset == nil {
+						return
+					}
+					liveMu.Lock()
+					if !callerGone && ctx.Err() == nil {
+						live.onReset()
+					}
+					liveMu.Unlock()
+				},
+			}
+			out, genErr = generateBabelCandidateStreamWithHint(workCtx, p, dialect, chunks[idx], chunkHint, guarded)
 		} else {
 			out, genErr = generateBabelCandidateWithHint(workCtx, p, dialect, chunks[idx], chunkHint)
 		}
@@ -462,13 +568,13 @@ func generateChunk(ctx context.Context, p Profile, dialect Dialect, chunks []str
 		if !noCache && strings.TrimSpace(out) != "" {
 			now := time.Now()
 			cacheMutex.Lock()
-			diskCache[chunkKey] = CacheEntry{
+			setDiskCacheEntryLocked(chunkKey, CacheEntry{
 				Compiled:   out,
 				Model:      p.Model,
 				Mode:       dialect.Name,
 				CreatedAt:  now.Format(time.RFC3339),
 				LastAccess: now.Unix(),
-			}
+			})
 			evictCacheIfNeededLocked()
 			cacheMutex.Unlock()
 			scheduleDiskCacheSave()
@@ -476,7 +582,7 @@ func generateChunk(ctx context.Context, p Profile, dialect Dialect, chunks []str
 		return out, nil
 	}
 
-	if !noCache && live == nil && chunkKey != "" {
+	if !noCache && chunkKey != "" {
 		var shared bool
 		result, shared, err = chunkFlight.Do(ctx, chunkKey, runChunk)
 		if shared && err == nil {

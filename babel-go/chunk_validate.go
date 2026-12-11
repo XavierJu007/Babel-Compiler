@@ -181,9 +181,7 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 					if cacheable {
 						if v.Status == "passed" {
 							validationCache.Put(vkey, cloneValidationResult(v), proxyValidationCacheTTL)
-							if proxyValidationCachePersist {
-								scheduleDiskCacheSave()
-							}
+							scheduleValidationCacheSave()
 						} else if v.Status == "failed" && proxyNegativeCacheTTL > 0 {
 							negativeCache.Put(validationRejectMemoKey(vkey), proxyNegativeCacheTTL)
 						}
@@ -238,9 +236,7 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 											if cacheable {
 												if repV.Status == "passed" {
 													validationCache.Put(repVKey, cloneValidationResult(repV), proxyValidationCacheTTL)
-													if proxyValidationCachePersist {
-														scheduleDiskCacheSave()
-													}
+													scheduleValidationCacheSave()
 												} else if repV.Status == "failed" && proxyNegativeCacheTTL > 0 {
 													negativeCache.Put(validationRejectMemoKey(repVKey), proxyNegativeCacheTTL)
 												}
@@ -258,13 +254,13 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 											if chunkKey != "" {
 												now := time.Now()
 												cacheMutex.Lock()
-												diskCache[chunkKey] = CacheEntry{
+												setDiskCacheEntryLocked(chunkKey, CacheEntry{
 													Compiled:   repaired,
 													Model:      p.Model,
 													Mode:       dialect.Name,
 													CreatedAt:  now.Format(time.RFC3339),
 													LastAccess: now.Unix(),
-												}
+												})
 												evictCacheIfNeededLocked()
 												cacheMutex.Unlock()
 												scheduleDiskCacheSave()
@@ -386,13 +382,13 @@ func compileChunkedValidated(ctx context.Context, req CompileReq, p, auditor, re
 			if !req.NoCache && strings.TrimSpace(rewritten) != "" {
 				now := time.Now()
 				cacheMutex.Lock()
-				diskCache[cacheKey] = CacheEntry{
+				setDiskCacheEntryLocked(cacheKey, CacheEntry{
 					Compiled:   rewritten,
 					Model:      p.Model,
 					Mode:       dialect.Name,
 					CreatedAt:  now.Format(time.RFC3339),
 					LastAccess: now.Unix(),
-				}
+				})
 				evictCacheIfNeededLocked()
 				cacheMutex.Unlock()
 				scheduleDiskCacheSave()
@@ -538,26 +534,23 @@ func compileChunkedValidated(ctx context.Context, req CompileReq, p, auditor, re
 	if p.ValidationMode == "blind" {
 		out.Validation.PolicyVersion = blindValidationPolicyVersion
 	}
-	if allGenerated && adopted == len(outcomes) && !req.NoCache && strings.TrimSpace(rawJoined) != "" &&
-		len(babelStructureIssues(req.Text, rawJoined)) == 0 {
+	if allGenerated && adopted == len(outcomes) && !req.NoCache && strings.TrimSpace(rawJoined) != "" {
 		now := time.Now()
 		cacheMutex.Lock()
-		diskCache[cacheKey] = CacheEntry{
+		setDiskCacheEntryLocked(cacheKey, CacheEntry{
 			Compiled:   rawJoined,
 			Model:      p.Model,
 			Mode:       dialect.Name,
 			CreatedAt:  now.Format(time.RFC3339),
 			LastAccess: now.Unix(),
-		}
+		})
 		evictCacheIfNeededLocked()
 		cacheMutex.Unlock()
 		scheduleDiskCacheSave()
 	}
 	if req.proxyPath && proxyValidationCacheTTL > 0 && adopted == len(outcomes) {
 		validationCache.Put(makeValidationCacheKey(req, p.ValidationMode, auditor, reader, rawJoined), cloneValidationResult(out.Validation), proxyValidationCacheTTL)
-		if proxyValidationCachePersist {
-			scheduleDiskCacheSave()
-		}
+		scheduleValidationCacheSave()
 	}
 	if adopted < len(outcomes) {
 		out.Reason = fmt.Sprintf("分块校验：%d 块中 %d 块通过并采用压缩结果，%d 块保留原文（%s）",

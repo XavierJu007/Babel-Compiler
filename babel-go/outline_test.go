@@ -337,3 +337,18 @@ func TestMixedDigitBodyListExemptsAllFiveLabelsWhileKeepingBodyValues(t *testing
 		}
 	}
 }
+
+func BenchmarkBabelStructureIssues(b *testing.B) {
+	src := strings.Join([]string{
+		"1. Eligibility\nAllow cancel only if state is pending and `order_id` != \"\".",
+		"2. Approval Chain\nRequire manager approval when amount >= 500 USD.\n```json\n{\"min\":500}\n```",
+		"3. Audit Trail\nRecord actor, timestamp, and reason for every mutation.",
+	}, "\n\n")
+	cand := "Order rules:\n├cancel only if state=pending & `order_id`!=\"\"\n├amount>=500 USD -> manager approval\n└audit: actor+ts+reason"
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = babelStructureIssues(src, cand)
+	}
+}
+

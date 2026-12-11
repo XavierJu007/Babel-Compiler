@@ -224,8 +224,7 @@ func measureLiteralComposition(text, encoding string) LiteralComposition {
 		return LiteralComposition{}
 	}
 	origTok := origCount.Tokens
-	codeMask, fmEnd := findCodeAndFrontmatterMasks(text)
-	protMask := buildLocalProtectionMask(text)
+	protMask, codeMask, fmEnd := buildLocalProtectionAndCodeMasks(text, true)
 	if len(protMask) != len(text) {
 		protMask = make([]bool, len(text))
 	}

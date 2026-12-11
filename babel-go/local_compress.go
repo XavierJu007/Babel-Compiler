@@ -100,10 +100,13 @@ func firstNonBlankLine(s string) string {
 }
 
 func markIndentedCodeBlocks(text string, mask []bool) {
+	markIndentedCodeBlocksWithFM(text, mask, frontmatterEndOffset(text))
+}
+
+func markIndentedCodeBlocksWithFM(text string, mask []bool, fmEnd int) {
 	if len(mask) != len(text) {
 		return
 	}
-	fmEnd := frontmatterEndOffset(text)
 	pos := 0
 	prevAllowsIndented := true
 	prevWasList := false
@@ -162,7 +165,12 @@ func markIndentedCodeBlocks(text string, mask []bool) {
 }
 
 func buildLocalProtectionMask(text string) []bool {
-	mask := outlineLiteralMask(text)
+	mask, _, _ := buildLocalProtectionAndCodeMasks(text, false)
+	return mask
+}
+
+func buildLocalProtectionAndCodeMasks(text string, wantCodeMask bool) (mask, codeMask []bool, fmEnd int) {
+	mask, codeMask = outlineLiteralMaskWithCode(text, wantCodeMask)
 	for _, span := range localURLRE.FindAllStringIndex(text, -1) {
 		for i := span[0]; i < span[1] && i < len(mask); i++ {
 			mask[i] = true
@@ -189,10 +197,11 @@ func buildLocalProtectionMask(text string) []bool {
 		}
 		pos = end
 	}
+	fmEnd = frontmatterEndOffset(text)
 	// Protect CommonMark 4-space / tab indented code blocks uniformly before
 	// inline JSON, XML wrapper, wide-column, or per-line prose compaction.
-	markIndentedCodeBlocks(text, mask)
-	return mask
+	markIndentedCodeBlocksWithFM(text, mask, fmEnd)
+	return mask, codeMask, fmEnd
 }
 
 func isUnmaskedRange(mask []bool, start, end int) bool {
@@ -473,7 +482,7 @@ func stripUnmaskedBoilerplatePass(line string, lineMask []bool) (string, []bool,
 		for idx >= 0 {
 			absStart := prefixEnd + idx
 			absEnd := absStart + len(rule.prefix)
-			if absEnd < len(line) && isUnmaskedRange(lineMask, absStart, absEnd) {
+			if absEnd <= len(line) && isUnmaskedRange(lineMask, absStart, absEnd) {
 				updated, updatedMask := spliceLineWithMask(line, lineMask, absStart, absEnd, rule.replacement)
 				return updated, updatedMask, true
 			}
@@ -551,8 +560,7 @@ func compactInlineJSONSpansWithMask(text string) (string, []bool, bool) {
 	if !strings.Contains(text, "{") && !strings.Contains(text, "[") {
 		return text, nil, false
 	}
-	codeMask, fmEnd := findCodeAndFrontmatterMasks(text)
-	skipMask := buildLocalProtectionMask(text)
+	skipMask, codeMask, fmEnd := buildLocalProtectionAndCodeMasks(text, true)
 	spans := findValidJSONSpansOutsideFences(text, skipMask, codeMask, fmEnd)
 	if len(spans) == 0 {
 		return text, skipMask, false
@@ -612,8 +620,11 @@ func localCompressDeterministic(original, encoding string, requiredKeywords []st
 	// Never strip HTML comments (`<!-- ... -->`) in local_fast because LLM prompts
 	// routinely embed operational constraints/directives inside comment tags.
 	work, mask, _ := compactInlineJSONSpansWithMask(original)
+	var fmEnd int
 	if mask == nil {
-		mask = buildLocalProtectionMask(work)
+		mask, _, fmEnd = buildLocalProtectionAndCodeMasks(work, false)
+	} else {
+		fmEnd = frontmatterEndOffset(work)
 	}
 	type rawLine struct {
 		start int
@@ -657,8 +668,8 @@ func localCompressDeterministic(original, encoding string, requiredKeywords []st
 		allUnmasked := isUnmaskedRange(lineMask, 0, len(lineMask))
 		trimmedRaw := strings.TrimSpace(lineText)
 
-		// Preserve YAML frontmatter delimiters and contents intact.
-		if idx == 0 && allUnmasked && trimmedRaw == "---" {
+		// Preserve YAML frontmatter delimiters and contents intact only when a closing delimiter exists.
+		if idx == 0 && fmEnd > 0 && allUnmasked && trimmedRaw == "---" {
 			tEnd := len(lineText)
 			for tEnd > 0 && (lineText[tEnd-1] == ' ' || lineText[tEnd-1] == '\t') && !lineMask[tEnd-1] {
 				tEnd--

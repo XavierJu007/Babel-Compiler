@@ -6,14 +6,24 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 var cachePersistMutex sync.Mutex
+
+var (
+	diskCacheTrackedBytes  int64
+	diskCacheTrackedLen    int
+	diskCacheTrackedMapPtr uintptr
+	diskCacheTrackedValid  bool
+	cachedMaxCacheBytes    int64
+)
 
 const (
 	candidateCacheVersion = "candidate-v3"
@@ -43,12 +53,48 @@ func diskCacheApproxBytesLocked() int64 {
 	return total
 }
 
+func diskCacheMapPtrLocked() uintptr {
+	return reflect.ValueOf(diskCache).Pointer()
+}
+
+func syncDiskCacheTrackerLocked() {
+	curPtr := diskCacheMapPtrLocked()
+	if diskCacheTrackedValid && len(diskCache) == diskCacheTrackedLen && curPtr == diskCacheTrackedMapPtr && cachedMaxCacheBytes > 0 {
+		return
+	}
+	if len(diskCache) == 0 {
+		diskCacheTrackedBytes = 0
+	} else {
+		diskCacheTrackedBytes = diskCacheApproxBytesLocked()
+	}
+	diskCacheTrackedLen = len(diskCache)
+	diskCacheTrackedMapPtr = curPtr
+	diskCacheTrackedValid = true
+	cachedMaxCacheBytes = maxCacheBytesLimit()
+}
+
+func setDiskCacheEntryLocked(key string, entry CacheEntry) {
+	syncDiskCacheTrackerLocked()
+	if prev, exists := diskCache[key]; exists {
+		diskCacheTrackedBytes -= cacheEntryApproxBytes(key, prev)
+	} else {
+		diskCacheTrackedLen++
+	}
+	diskCacheTrackedBytes += cacheEntryApproxBytes(key, entry)
+	diskCache[key] = entry
+}
+
 // clearAllRuntimeCaches 清空磁盘/内存候选缓存、校验缓存、负缓存及预热频次记录，
 // 并立即同步落盘空缓存，确保重启后不会回读旧缓存。
 func clearAllRuntimeCaches() int {
 	cacheMutex.Lock()
 	cleared := len(diskCache)
 	diskCache = make(map[string]CacheEntry)
+	diskCacheTrackedBytes = 0
+	diskCacheTrackedLen = 0
+	diskCacheTrackedMapPtr = diskCacheMapPtrLocked()
+	diskCacheTrackedValid = true
+	cachedMaxCacheBytes = maxCacheBytesLimit()
 	cacheMutex.Unlock()
 	validationCache.Reset()
 	negativeCache.Reset()
@@ -93,13 +139,15 @@ func initDiskCache() {
 	}
 	cacheMutex.Lock()
 	diskCache = restored
+	diskCacheTrackedValid = false
 	evictCacheIfNeededLocked()
 	cacheMutex.Unlock()
 }
 
 func evictCacheIfNeededLocked() {
-	byteLimit := maxCacheBytesLimit()
-	totalBytes := diskCacheApproxBytesLocked()
+	syncDiskCacheTrackerLocked()
+	byteLimit := cachedMaxCacheBytes
+	totalBytes := diskCacheTrackedBytes
 	if len(diskCache) <= maxCacheEntries && totalBytes <= byteLimit {
 		return
 	}
@@ -129,9 +177,11 @@ func evictCacheIfNeededLocked() {
 		delete(diskCache, item.key)
 		totalBytes -= item.size
 	}
+	diskCacheTrackedBytes = totalBytes
+	diskCacheTrackedLen = len(diskCache)
 }
 
-func saveDiskCache() {
+func saveDiskCacheOnly() {
 	// Serialize snapshots and atomically replace the file: concurrent compiles must
 	// not truncate each other's JSON or let an older snapshot win a later write.
 	cachePersistMutex.Lock()
@@ -173,17 +223,23 @@ func saveDiskCache() {
 		return
 	}
 	_ = os.Rename(tmp, path)
+}
+
+func saveDiskCache() {
+	saveDiskCacheOnly()
 	if proxyValidationCachePersist {
 		saveValidationCache()
 	}
 }
 
 var (
-	cacheFlushMu      sync.Mutex
-	cacheFlushActive  bool
-	cacheFlushTrigger chan struct{}
-	cacheFlushStop    chan struct{}
-	cacheFlushDone    chan struct{}
+	cacheFlushMu        sync.Mutex
+	cacheFlushActive    bool
+	cacheFlushTrigger   chan struct{}
+	cacheFlushStop      chan struct{}
+	cacheFlushDone      chan struct{}
+	cacheFlushDiskDirty atomic.Bool
+	cacheFlushValDirty  atomic.Bool
 )
 
 // startAsyncCacheFlusher 在服务端模式把突发的缓存写入合并成一次落盘；
@@ -226,6 +282,16 @@ func startAsyncCacheFlusher(debounce time.Duration) func() {
 				timerCh = nil
 			}
 		}
+		flushDirty := func() {
+			saveDisk := cacheFlushDiskDirty.Swap(false)
+			saveVal := cacheFlushValDirty.Swap(false)
+			if saveDisk {
+				saveDiskCacheOnly()
+			}
+			if saveVal && proxyValidationCachePersist {
+				saveValidationCache()
+			}
+		}
 		for {
 			select {
 			case <-trigger:
@@ -239,7 +305,7 @@ func startAsyncCacheFlusher(debounce time.Duration) func() {
 				timerCh = nil
 				if dirty {
 					dirty = false
-					saveDiskCache()
+					flushDirty()
 				}
 			case <-stop:
 				stopTimer()
@@ -249,7 +315,7 @@ func startAsyncCacheFlusher(debounce time.Duration) func() {
 				default:
 				}
 				if dirty {
-					saveDiskCache()
+					flushDirty()
 				}
 				return
 			}
@@ -276,12 +342,36 @@ func startAsyncCacheFlusher(debounce time.Duration) func() {
 }
 
 func scheduleDiskCacheSave() {
+	cacheFlushDiskDirty.Store(true)
 	cacheFlushMu.Lock()
 	active := cacheFlushActive
 	trigger := cacheFlushTrigger
 	cacheFlushMu.Unlock()
 	if !active || trigger == nil {
-		saveDiskCache()
+		if cacheFlushDiskDirty.Swap(false) {
+			saveDiskCacheOnly()
+		}
+		return
+	}
+	select {
+	case trigger <- struct{}{}:
+	default:
+	}
+}
+
+func scheduleValidationCacheSave() {
+	if !proxyValidationCachePersist {
+		return
+	}
+	cacheFlushValDirty.Store(true)
+	cacheFlushMu.Lock()
+	active := cacheFlushActive
+	trigger := cacheFlushTrigger
+	cacheFlushMu.Unlock()
+	if !active || trigger == nil {
+		if cacheFlushValDirty.Swap(false) {
+			saveValidationCache()
+		}
 		return
 	}
 	select {

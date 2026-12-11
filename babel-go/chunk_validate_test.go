@@ -577,3 +577,209 @@ func TestChunkedValidationBlindModeAutoRepairLiterals(t *testing.T) {
 		t.Fatalf("unexpected blind chunked repair result: %+v", out)
 	}
 }
+
+func TestGenerateChunkLiveStreamCoalescesAndIsolatesLeaderCancel(t *testing.T) {
+	isolateCompilerState(t)
+
+	var upstreamCalls atomic.Int32
+	leaderStarted := make(chan struct{})
+	releaseStream := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"├第一段\"}}]}\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-leaderStarted:
+			default:
+				close(leaderStarted)
+			}
+			<-releaseStream
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"汇总\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return
+		}
+		writeModelContent(w, "├第一段汇总")
+	}))
+	defer srv.Close()
+
+	dialect := getDialect(defaultDialectName)
+	p := Profile{Name: "stream-sf", APIKey: "k", BaseURL: srv.URL, Model: "m"}
+	chunks := []string{"分块流式并发单飞测试第一部分文本。", "分块流式并发单飞测试第二部分文本。"}
+
+	beforeSaved := proxyMetrics.chunkSingleflightSavedTotal.Load()
+
+	// 1) Leader with live hooks coalesces with a concurrent streaming follower.
+	var leaderDeltasMu sync.Mutex
+	var leaderDeltas []string
+	var wg sync.WaitGroup
+	var resLeader, resFollower string
+	var hitLeader, hitFollower bool
+	var errLeader, errFollower error
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		resLeader, hitLeader, errLeader = generateChunk(context.Background(), p, dialect, chunks, 0, false, true, false, &streamHooks{
+			onDelta: func(d string) {
+				leaderDeltasMu.Lock()
+				leaderDeltas = append(leaderDeltas, d)
+				leaderDeltasMu.Unlock()
+			},
+		})
+	}()
+
+	<-leaderStarted
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		resFollower, hitFollower, errFollower = generateChunk(context.Background(), p, dialect, chunks, 0, false, true, false, &streamHooks{
+			onDelta: func(string) {},
+		})
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	close(releaseStream)
+	wg.Wait()
+
+	if errLeader != nil || errFollower != nil {
+		t.Fatalf("unexpected errors: leader=%v follower=%v", errLeader, errFollower)
+	}
+	if upstreamCalls.Load() != 1 {
+		t.Fatalf("expected 1 upstream call with live+live singleflight, got %d", upstreamCalls.Load())
+	}
+	if resLeader != "├第一段汇总" || resFollower != "├第一段汇总" {
+		t.Fatalf("unexpected coalesced results: leader=%q follower=%q", resLeader, resFollower)
+	}
+	if hitLeader || !hitFollower {
+		t.Fatalf("expected hitLeader=false hitFollower=true so ordered emission handles follower, got hitLeader=%v hitFollower=%v", hitLeader, hitFollower)
+	}
+	if len(leaderDeltas) == 0 {
+		t.Fatalf("expected leader live.onDelta to receive streaming deltas")
+	}
+	if proxyMetrics.chunkSingleflightSavedTotal.Load()-beforeSaved != 1 {
+		t.Fatalf("expected chunkSingleflightSavedTotal +1, got delta=%d", proxyMetrics.chunkSingleflightSavedTotal.Load()-beforeSaved)
+	}
+
+	// 2) Leader cancellation mid-stream must not fire leader hooks after returning, and follower still succeeds.
+	cacheMutex.Lock()
+	diskCache = make(map[string]CacheEntry)
+	diskCacheTrackedValid = false
+	cacheMutex.Unlock()
+
+	started2 := make(chan struct{})
+	release2 := make(chan struct{})
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"├part1\"}}]}\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		select {
+		case <-started2:
+		default:
+			close(started2)
+		}
+		<-release2
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"-part2\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer srv2.Close()
+
+	p2 := Profile{Name: "stream-sf-cancel", APIKey: "k", BaseURL: srv2.URL, Model: "m"}
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	var leaderReturned atomic.Bool
+	var lateHookAfterReturn atomic.Bool
+	var wg2 sync.WaitGroup
+	var cancelErr error
+	var followerOut string
+	var followerErr error
+
+	wg2.Add(1)
+	go func() {
+		defer wg2.Done()
+		_, _, cancelErr = generateChunk(leaderCtx, p2, dialect, chunks, 0, false, true, false, &streamHooks{
+			onDelta: func(string) {
+				if leaderReturned.Load() {
+					lateHookAfterReturn.Store(true)
+				}
+			},
+		})
+		leaderReturned.Store(true)
+	}()
+
+	<-started2
+	wg2.Add(1)
+	go func() {
+		defer wg2.Done()
+		followerOut, _, followerErr = generateChunk(context.Background(), p2, dialect, chunks, 0, false, true, false, nil)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancelLeader()
+	// Wait briefly until leader exits before releasing upstream stream.
+	deadline := time.Now().Add(time.Second)
+	for !leaderReturned.Load() && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	close(release2)
+	wg2.Wait()
+
+	if !errors.Is(cancelErr, context.Canceled) {
+		t.Fatalf("expected leader context.Canceled, got %v", cancelErr)
+	}
+	if lateHookAfterReturn.Load() {
+		t.Fatalf("leader live.onDelta fired after generateChunk returned")
+	}
+	if followerErr != nil || followerOut != "├part1-part2" {
+		t.Fatalf("expected follower to complete cleanly after leader cancel, got out=%q err=%v", followerOut, followerErr)
+	}
+}
+
+func TestCompileChunkPlanMatchesLegacyHelpers(t *testing.T) {
+	zhDoc, _, _ := twoSectionChunkedDoc()
+	enHeadings := "# Section One\n" + strings.Repeat("Check request signature and timestamp validity before executing business logic.\n", 18) +
+		"\n# Section Two\n" + strings.Repeat("Apply exponential backoff retry and record structured telemetry on rate limits.\n", 18)
+	shortDoc := "Short rule: require approval when amount >= 500."
+
+	cases := []CompileReq{
+		{Text: zhDoc, Strategy: "auto"},
+		{Text: zhDoc, Strategy: "deep"},
+		{Text: enHeadings, Strategy: "auto"},
+		{Text: shortDoc, Strategy: "auto"},
+		{Text: zhDoc, Strategy: "local"},
+		{Text: zhDoc, Strategy: "", ParallelChunks: true},
+	}
+	for i, req := range cases {
+		legacyReq := enableAutoParallelChunks(req)
+		legacyShould := shouldCompileInChunks(legacyReq)
+		legacyChunks := selectChunksForReq(legacyReq)
+
+		planReq, plan := newCompileChunkPlan(req, true)
+		if planReq.ParallelChunks != legacyReq.ParallelChunks {
+			t.Fatalf("case %d ParallelChunks mismatch: got %v want %v", i, planReq.ParallelChunks, legacyReq.ParallelChunks)
+		}
+		if plan.shouldChunk != legacyShould {
+			t.Fatalf("case %d shouldChunk mismatch: got %v want %v", i, plan.shouldChunk, legacyShould)
+		}
+		if planChunks := plan.selectChunks(); len(planChunks) != len(legacyChunks) {
+			t.Fatalf("case %d chunks len mismatch: got %d want %d", i, len(planChunks), len(legacyChunks))
+		} else {
+			for j := range legacyChunks {
+				if planChunks[j] != legacyChunks[j] {
+					t.Fatalf("case %d chunk %d mismatch", i, j)
+				}
+			}
+		}
+	}
+}
+
+
