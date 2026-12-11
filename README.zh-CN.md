@@ -63,7 +63,7 @@ go build -o bin/babel ./babel-go
 
 客户端保留自己的 API Key 或登录方式，Babel 原样转发，绝不借用编译模型的 Key。
 
-1. **固定端口启动**：`./babel -serve 127.0.0.1:8080`（`babel wrap` 与 `babel doctor` 默认都用 8080，亦读取 `BABEL_SERVE_ADDR`）。如需**局域网访问**或在**无桌面 Linux 终端**里方便用其他设备打开控制台，运行 `./babel -lan` 或 `./babel -serve 0.0.0.0:18080`（简写 `-serve :18080`），启动后会自动打印可直接访问的 `http://<局域网IP>:<端口>` 地址（仍保留 DNS Rebinding、跨站拦截与默认禁止 `X-Upstream-BaseURL` 覆盖，并可用 `BABEL_AUTH_TOKEN` 保护 `/api/*`；请勿直接暴露公网）。
+1. **固定端口启动**：`./babel -serve 127.0.0.1:8080`（`babel wrap` 与 `babel doctor` 默认都用 8080，亦读取 `BABEL_SERVE_ADDR`）。如需**局域网访问**或在**无桌面 Linux 终端**里方便用其他设备打开控制台，运行 `./babel -lan` 或 `./babel -serve 0.0.0.0:18080`（简写 `-serve :18080`），启动后会自动打印可直接访问的 `http://<局域网IP>:<端口>` 地址（仍保留 DNS Rebinding、跨站拦截、`BABEL_ALLOWED_HOSTS` 与环回/内网反代 `X-Forwarded-Proto: https` 校验，默认禁止 `X-Upstream-BaseURL` 覆盖，并可用 `BABEL_AUTH_TOKEN` 保护 `/api/*`——Web 端遇 401 会弹出内联解锁条并将 `X-Babel-Auth-Token` 仅存于 `sessionStorage`；请勿直接暴露公网）。
 2. **填写上游**：在「设置」页填客户端原本访问的 Anthropic / OpenAI / Gemini 地址（官方或中转站），保存即生效。OpenAI 协议客户端务必填「OpenAI 上游」，否则请求会被转发到编译模型地址。
 3. **让客户端指向 Babel**：
 
@@ -79,7 +79,7 @@ go build -o bin/babel ./babel-go
 - 想零风险试用就开 **Dry-Run**（`-dry-run` 或「代理策略与调试头」里的开关）：请求原样转发，Babel 只测算能省多少。
 - 用 `babel doctor -json` 一键体检。控制台「透明代理」页有实时请求与接入向导，「历史记录」页（`GET/DELETE /api/history`）跨重启持久化脱敏审计记录，「节省看板」按 1h / 24h / 7d 展示节省的 Token。
 
-首次请求常显示「原文透传」：新文本先在后台编译，再次出现时才会压缩。编译模型远比主力模型便宜、且长 system 提示词与工具定义在多轮 Agent 对话中重复时，最省钱。
+首次请求常显示「原文透传」：新文本先在后台编译，再次出现时才会压缩。编译模型远比主力模型便宜、且长 system 提示词与工具定义在多轮 Agent 对话中重复时最省钱（历史 `tool_result` 还会自动做 `<1ms` 无损瘦身、跨轮次重复消除，并支持 NDJSON/栈帧/构建日志折叠）。
 
 ## 常用命令
 
@@ -88,10 +88,11 @@ go build -o bin/babel ./babel-go
 ./babel -serve 0.0.0.0:18080             # 局域网 / 无桌面 Linux 服务器监听（自动打印局域网 URL）
 ./babel -lan                             # 快捷开启局域网监听（0.0.0.0:8080–8099）
 ./babel wrap -- claude                    # 让命令行客户端经由 Babel 运行
-./babel doctor -json                      # 只读体检
+./babel doctor -json                      # 只读体检（含 BABEL_AUTH_TOKEN 探测与非环回告警）
 ./babel -f prompt.md -gate -o out.txt     # 严格校验编译文件
 ./babel analyze -f prompt.md              # 零 LLM 估算可省空间
-./babel mcp -profile deepseek             # MCP 服务（babel_compile、babel_analyze 等）
+./babel mcp -profile deepseek             # MCP 服务（支持 local_fast、blind、auto_repair_literals 等）
+./babel -completion fish                  # 输出命令补全：bash | zsh | fish | powershell
 ```
 
 全部参数、HTTP API、各协议代理行为、成本回本账、Docker 部署与 `babel-eval` 基准评测见 **[参考手册](docs/usage/reference.zh-CN.md)**。

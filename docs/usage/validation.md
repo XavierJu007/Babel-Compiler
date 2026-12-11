@@ -66,7 +66,7 @@ Babel 提供两种校验方式。**默认方式是 `compare`；`blind` 需要显
 ./bin/babel -profile compiler -validate-candidate candidate.txt -json -f prompt.md
 ```
 
-`-v` 执行校验并报告结果，但校验 `failed` 或 `error` 时仍可输出候选；需要阻止失败候选进入后续流程时使用 `-gate`。`-gate` 本身就会开启校验，无需再加 `-v`。`-q` 隐藏统计与审计说明，不改变门禁行为。`-strategy auto|local|deep` 控制本地无损快路径（`<1ms`，零 LLM）或模型深度编译；`-disable-thinking` 与 `-reasoning-effort none|minimal|low` 控制低思考耗时，其中 DeepSeek 端点与模型仅注入官方 `thinking: {"type":"disabled"}`；`-json` 输出结构化 JSON 供脚本/CI 消费。
+`-v` 执行校验并报告结果，但校验 `failed` 或 `error` 时仍可输出候选；需要阻止失败候选进入后续流程时使用 `-gate`。`-gate` 本身就会开启校验，无需再加 `-v`。`-q` 隐藏统计与审计说明，不改变门禁行为。`-strategy auto|local|deep` 控制本地无损快路径（`<1ms`，零 LLM）或模型深度编译；`-disable-thinking` 与 `-reasoning-effort none|minimal|low` 控制低思考耗时，其中官方 DeepSeek 端点关闭思考时仅注入 `thinking: {"type":"disabled"}`，官方 OpenAI 与 Gemini 兼容端点仅发送 `reasoning_effort`；`-json` 输出结构化 JSON 供脚本/CI 消费。
 
 Web 中，在「本次校验方式」选择 `compare` 或 `blind`，保持「严格校验」勾选。选择 `blind` 后，可在「本次盲读阅读器方案」选择继承方案、与编译方案相同，或另一个已保存方案。失败或异常时，后端已生成的候选仍可查看和复制，但会标为「未通过候选」或「未验收候选」，仅供检查；具体问题及盲读阶段状态同时保留。复制不会改变校验结论，未生成候选时不会展示上一轮结果。
 
@@ -82,7 +82,7 @@ Web 中，在「本次校验方式」选择 `compare` 或 `blind`，保持「严
 ./bin/babel -serve 127.0.0.1:8080
 ```
 
-默认监听环回地址（`127.0.0.1`、`[::1]` 或 `localhost`，其中 `localhost` 固定绑定 `127.0.0.1`）；需要局域网访问或在无桌面 Linux 终端使用时，可通过 `-lan`（自动绑定 `0.0.0.0:8080–8099`）或 `-serve 0.0.0.0:<端口>` / `-serve :<端口>` / `-serve [::]:<端口>` / 本机或局域网私有 IP 开启（也可由 `BABEL_SERVE_ADDR` 设置默认监听地址，不支持域名绑定）。入口校验与监听地址对应的 `Host` 和端口：环回模式仅放行监听地址、`localhost` 与回环 IP；非环回模式允许 `localhost`、字面量 IP、本机主机名及通过 `BABEL_ALLOWED_HOSTS` 显式放行的自定义主机名（逗号分隔，忽略 `*`）。浏览器请求还须同源，拒绝 `Origin: null` 与跨站来源（`/v1/`、`/v1beta/` 代理路由在 `BABEL_PROXY_ALLOWED_ORIGINS` 显式放行时除外）。若配置了环境变量 `BABEL_AUTH_TOKEN`，所有 `/api/*` 管理接口均须在 `Authorization: Bearer <token>` 或 `X-Babel-Auth-Token: <token>` 中携带匹配凭据（恒定时间校验）；未设置时保持本机/可信局域网免密访问，代理路径（`/v1/*`、`/v1beta/*`）仍使用调用方自身的上游认证而不要求 `BABEL_AUTH_TOKEN`。局域网监听模式下默认拒绝 `X-Upstream-BaseURL` 动态覆盖上游地址（返回 `400`），仅在服务端显式设置 `BABEL_ALLOW_LAN_UPSTREAM_HEADER=1` 时放行。API 和代理结构化 JSON 写请求只接受 `application/json`，管理 API 入站正文最多 8 MiB；领域文件另有更小限制。页面禁止嵌入，API/代理响应强制 `nosniff` 和限制脚本执行的 CSP。原生本机客户端无须增加浏览器来源头。
+默认监听环回地址（`127.0.0.1`、`[::1]` 或 `localhost`，其中 `localhost` 固定绑定 `127.0.0.1`）；需要局域网访问或在无桌面 Linux 终端使用时，可通过 `-lan`（自动绑定 `0.0.0.0:8080–8099`）或 `-serve 0.0.0.0:<端口>` / `-serve :<端口>` / `-serve [::]:<端口>` / 本机或局域网私有 IP 开启（也可由 `BABEL_SERVE_ADDR` 设置默认监听地址，不支持域名绑定）。入口校验与监听地址对应的 `Host` 和端口：环回模式仅放行监听地址、`localhost` 与回环 IP；非环回模式允许 `localhost`、字面量 IP、本机主机名及通过 `BABEL_ALLOWED_HOSTS` 显式放行的自定义主机名（逗号分隔，忽略 `*`）。浏览器请求还须同源，拒绝 `Origin: null` 与跨站来源（`/v1/`、`/v1beta/` 代理路由在 `BABEL_PROXY_ALLOWED_ORIGINS` 显式放行时除外）；若 Babel 运行在环回（`127.0.0.1` / `::1`）或 RFC1918/ULA 私网反向代理之后，且转发请求携带 `X-Forwarded-Proto: https`（或 `Forwarded: proto=https`，多跳值须一致为 `https`），Babel 会按 HTTPS 默认端口 `:443` 校验 `Host` 并放行匹配的 `https://` 同源 `Origin`（非受信任公网、CGNAT 或链路本地节点发来的转发头会被忽略）。若配置了环境变量 `BABEL_AUTH_TOKEN`，所有 `/api/*` 管理接口均须在 `Authorization: Bearer <token>` 或 `X-Babel-Auth-Token: <token>` 中携带匹配凭据（恒定时间校验）；Web 端遇 `401` 时会自动弹出顶部 **「需要管理接口凭据」** 解锁条（也可在 **「设置 → 管理接口鉴权」** 输入），凭据仅保存在当前浏览器 `sessionStorage` 并以 `X-Babel-Auth-Token` 发送；未设置时保持本机/可信局域网免密访问，代理路径（`/v1/*`、`/v1beta/*`）仍使用调用方自身的上游认证而不要求 `BABEL_AUTH_TOKEN`。局域网监听模式下默认拒绝 `X-Upstream-BaseURL` 动态覆盖上游地址（返回 `400`），仅在服务端显式设置 `BABEL_ALLOW_LAN_UPSTREAM_HEADER=1` 时放行。API 和代理结构化 JSON 写请求只接受 `application/json`，管理 API 入站正文最多 8 MiB；领域文件另有更小限制。页面禁止嵌入，API/代理响应强制 `nosniff` 和限制脚本执行的 CSP。原生本机客户端无须增加浏览器来源头。
 
 ### 编译并严格校验
 
@@ -149,7 +149,9 @@ X-Babel-Bypass: 1                         # 可选：跳过压缩直接流式透
 X-Babel-Compile-Budget: 3s                # 可选：单次请求编译预算，超时立即回退原文
 X-Babel-Skip-Cache-Control: true          # 可选：保护带 cache_control / cachedContent / prompt_cache_key 的前缀不被改动
 X-Babel-Compress-Developer: true          # 可选：允许压缩 OpenAI developer 角色（默认关闭）
-X-Babel-Compress-Tool-Results: true       # 可选：开启历史工具输出 <1ms 无损瘦身（默认开启）
+X-Babel-Auto-Repair-Literals: true        # 可选：字面量缺失拦截时自动定向修复 1 次并重跑校验
+X-Babel-Compress-Tool-Descriptions: true  # 可选：降低工具描述压缩长度门槛并先行折叠空白（受缓存前缀保护）
+X-Babel-Compress-Tool-Results: true       # 可选：开启历史工具输出 <1ms 无损瘦身与跨轮重复消除（默认开启）
 X-Babel-Tool-Result-Distill: epoch        # 可选：历史工具输出结构化蒸馏模式（off / epoch / aggressive，默认 off）
 ```
 
@@ -165,7 +167,7 @@ X-Babel-Tool-Result-Distill: epoch        # 可选：历史工具输出结构化
 - `BABEL_PROXY_SKIP_CACHE_CONTROL`（默认 `true`）：默认开启，按协议保护缓存前缀（Anthropic 含顶层自动 `cache_control` 与分块断点前缀、Gemini `cachedContent` 前缀、OpenAI 含 `prompt_cache_key` 时的 `system`/`developer`/`tools` 前缀），避免击穿上游 Prompt Caching。
 - `BABEL_PROXY_WARMUP_USER_MIN_HITS`（默认 `2`，`0` 禁用 `user` 预热）：异步预热时 `system`/`tool:*` 首次即预热，`user` 需重复出现达到阈值才入队，避免一次性输入浪费编译配额。
 - `BABEL_PROXY_COMPRESS_DEVELOPER`（默认 `false`）：是否允许压缩 OpenAI `developer` 消息。
-- `BABEL_PROXY_COMPRESS_TOOL_RESULTS` / `BABEL_PROXY_TOOL_RESULT_KEEP_RECENT` / `BABEL_PROXY_TOOL_RESULT_DISTILL`（默认 `true` / `2` / `off`）：控制历史 `tool` / `tool_result` / `functionResponse` 的 `<1ms` 无损压缩、保留最近未压缩轮次（`0..20`）以及结构化蒸馏模式（`off` / `epoch` / `aggressive`）。
+- `BABEL_PROXY_COMPRESS_TOOL_RESULTS` / `BABEL_PROXY_TOOL_RESULT_KEEP_RECENT` / `BABEL_PROXY_TOOL_RESULT_DISTILL`（默认 `true` / `2` / `off`）：控制历史 `tool` / `tool_result` / `function_call_output` / `functionResponse` 的 `<1ms` 无损压缩、跨轮次重复消除（严格在 `keep_recent` 与含嵌套 `tool_result.content[]` `cache_control` / `prompt_cache_key` / `cachedContent` 的缓存保护前缀之外，始终保留最新副本，较早重复副本在净省 `>= 80` 字节且 Token 严格减少时折叠为指向较新轮次的紧凑引用）、保留最近未压缩轮次（`0..20`）以及结构化蒸馏模式（`off` / `epoch` / `aggressive`，其中长日志蒸馏支持逐行 NDJSON/JSONL 折叠、JS/TS 与 Go 栈帧折叠、编译器诊断去重及构建/测试日志折叠）。
 - `BABEL_PROXY_MAX_BODY_BYTES` / `BABEL_PROXY_MAX_COMPILE_BYTES`（默认均为 8 MiB）：提高前者后，超出编译上限的大请求体（含 chunked）直接流式透传原文。
 - `BABEL_PROXY_ALLOWED_ORIGINS`（默认空）：同时对 `/v1/` 与 `/v1beta/` 代理路由开放显式 CORS 来源白名单（逗号分隔，拒绝 `*` 与 `null`），管理接口 `/` 与 `/api/*` 仍严格同源。
 - `BABEL_CACHE_MAX_BYTES`（默认 32 MiB）：磁盘候选缓存总字节上限。

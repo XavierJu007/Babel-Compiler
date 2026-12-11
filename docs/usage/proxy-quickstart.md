@@ -46,9 +46,9 @@ flowchart LR
 
 > **无桌面 Linux / 局域网提示**：
 > - 在没有图形界面的 Linux 终端下启动时，Babel 会自动跳过桌面浏览器拉起，并在终端直接给出可访问地址与操作指引；加上 `-lan` 或 `-serve 0.0.0.0:18080` 后，直接用同局域网电脑/手机浏览器打开终端打印的 `http://<局域网IP>:<端口>` 即可。
-> - 也支持环境变量 `BABEL_SERVE_ADDR=0.0.0.0:18080` 持久化默认监听地址；若通过内网自定义域名访问，可配置 `BABEL_ALLOWED_HOSTS=babel.lan,myserver.local`。
+> - 也支持环境变量 `BABEL_SERVE_ADDR=0.0.0.0:18080` 持久化默认监听地址；若通过内网自定义域名或反向代理访问，可配置 `BABEL_ALLOWED_HOSTS=babel.lan,myserver.local`（当请求来自环回或 RFC1918/ULA 私网反向代理且带有 `X-Forwarded-Proto: https` 或 `Forwarded: proto=https` 时，自动按 HTTPS `:443` 校验 `Host` 与 `https://` 同源 `Origin`）。
 > - 若主机仅允许本机环回监听，也可在本机执行 SSH 端口转发 `ssh -N -L 8080:127.0.0.1:8080 <user>@<host>` 后打开 `http://127.0.0.1:8080`。
-> - **安全提示**：默认 `/api/*` 管理接口不设登录鉴权；在局域网模式下建议设置 `BABEL_AUTH_TOKEN`（要求管理请求通过 `Authorization: Bearer <token>` 或 `X-Babel-Auth-Token: <token>` 鉴权，不影响客户端代理请求），且服务端默认拒绝 `X-Upstream-BaseURL` 动态覆盖上游（除非显式设置 `BABEL_ALLOW_LAN_UPSTREAM_HEADER=1`）。请仅在可信局域网内启用 `0.0.0.0` / `-lan`，切勿直接暴露到公网。
+> - **安全提示**：默认 `/api/*` 管理接口不设登录鉴权；在局域网模式下建议设置 `BABEL_AUTH_TOKEN`（要求管理请求通过 `Authorization: Bearer <token>` 或 `X-Babel-Auth-Token: <token>` 鉴权，不影响客户端代理请求；Web 端遇 401 会弹出顶部 **「需要管理接口凭据」** 解锁条，也可在 **「设置 → 管理接口鉴权」** 管理，凭据仅保存在当前浏览器 `sessionStorage`），且服务端默认拒绝 `X-Upstream-BaseURL` 动态覆盖上游（除非显式设置 `BABEL_ALLOW_LAN_UPSTREAM_HEADER=1`）。请仅在可信局域网内启用 `0.0.0.0` / `-lan`，切勿直接暴露到公网。
 
 ---
 
@@ -174,6 +174,7 @@ flowchart LR
    ```bash
    ./bin/babel doctor -probe
    ```
+   若服务端启用了 `BABEL_AUTH_TOKEN`，先在当前终端 `export BABEL_AUTH_TOKEN=<口令>` 再运行 `babel doctor` 即可通过 `proxy_auth` 探测；非环回监听未启用该令牌时，`doctor` 也会发出安全告警。
 
 ---
 
@@ -184,7 +185,7 @@ flowchart LR
 1. **后台异步预热（`async_warmup=true`）**：首次见到一段新的 `system` 或工具定义文本时，当前请求直接原样转发（不让用户干等），同时在后台完成编译与校验；**从第 2 次请求起**命中内存缓存直接采用。
 2. **`user` 文本频次门槛（默认 ≥ 2 次）**：一次性的短提问只预热 `system` / 工具定义；同样的 `user` 长文本出现至少 2 次才会触发后台预热。
 3. **最小长度门槛（默认 150 字符）**：短于 150 字符的文本块跳过编译，直接保留原文。
-4. **缓存前缀保护（`skip_cache_control=true`）**：默认保护 Anthropic `cache_control` 断点前缀、OpenAI `prompt_cache_key` 前缀和 Gemini `cachedContent` 前缀，避免破坏上游 Prompt Caching 折扣。因此像 Claude Code 这样带缓存断点的客户端，命中省钱主要来自**历史 `tool` / `tool_result` / `functionResponse` `<1ms` 无损瘦身**（或按需在「代理策略与调试头」开启「历史工具结果蒸馏」`epoch`/`aggressive`）和长 `user` 消息；Gemini 也支持 `functionDeclarations` 下 `parametersJsonSchema` / `parameters_json_schema` 的描述与样板剪枝。
+4. **缓存前缀保护（`skip_cache_control=true`）**：默认保护 Anthropic `cache_control` 断点前缀（含嵌套在 `tool_result.content[]` 中的标记）、OpenAI `prompt_cache_key` 前缀和 Gemini `cachedContent` 前缀，避免破坏上游 Prompt Caching 折扣。因此像 Claude Code 这样带缓存断点的客户端，命中省钱主要来自**历史 `tool` / `tool_result` / `function_call_output` / `functionResponse` `<1ms` 无损瘦身与跨轮次重复消除**（严格在 `keep_recent` 与缓存前缀之外保留最新副本、把较早重复副本折叠为紧凑引用；另可按需在「代理策略与调试头」开启「历史工具结果蒸馏」`epoch`/`aggressive`，支持逐行 NDJSON、JS/TS 与 Go 栈帧及编译器/构建日志折叠）和长 `user` 消息；Gemini 也支持 `functionDeclarations` 下 `parametersJsonSchema` / `parameters_json_schema` 的描述与样板剪枝。
 5. **未缩短或校验未通过的块保留原文**：如果候选没有比原文更短，或等义校验未通过，Babel 会安全回退保留原文；长文本按块流水校验，仅回退未通过的块，通过的块照常采用。
 
 ---
