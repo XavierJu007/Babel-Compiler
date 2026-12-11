@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -41,6 +42,24 @@ type reportRun struct {
 	sha256         string
 }
 
+func writeNewReportOutput(outputPath string, fn func(io.Writer) error) error {
+	output, err := createOutput(outputPath)
+	if err != nil {
+		return fmt.Errorf("create report: %w", err)
+	}
+	writeErr := fn(output)
+	closeErr := output.Close()
+	if writeErr != nil {
+		_ = os.Remove(outputPath)
+		return fmt.Errorf("write report: %w", writeErr)
+	}
+	if closeErr != nil {
+		_ = os.Remove(outputPath)
+		return fmt.Errorf("close report: %w", closeErr)
+	}
+	return nil
+}
+
 // WriteReport renders an existing JSONL run without model calls, configuration
 // reads, tokenization or external resources. Existing output is never replaced.
 func WriteReport(inputPath, outputPath string) error {
@@ -49,19 +68,10 @@ func WriteReport(inputPath, outputPath string) error {
 		return err
 	}
 	rendered := buildReportHTML(run, filepath.Base(inputPath))
-	output, err := createOutput(outputPath)
-	if err != nil {
-		return fmt.Errorf("create report: %w", err)
-	}
-	_, writeErr := output.WriteString(rendered)
-	closeErr := output.Close()
-	if writeErr != nil {
-		return fmt.Errorf("write report: %w", writeErr)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("close report: %w", closeErr)
-	}
-	return nil
+	return writeNewReportOutput(outputPath, func(w io.Writer) error {
+		_, err := io.WriteString(w, rendered)
+		return err
+	})
 }
 
 func reportPlain(value any) string {
@@ -200,6 +210,14 @@ func checkReportObservation(row, manifest Record) {
 	}
 }
 
+func paritySidePassed(side Record) (bool, bool) {
+	if side == nil || side["skip_reason"] != nil || textValue(side["error"]) != "" {
+		return false, false
+	}
+	pass, ok := side["passed"].(bool)
+	return pass, ok
+}
+
 func checkedReportSummary(summary Record, observations []Record, operation string) Record {
 	if summary == nil {
 		return nil
@@ -272,10 +290,10 @@ func checkedReportSummary(summary Record, observations []Record, operation strin
 		for _, row := range observations {
 			status := textValue(row["_display_result"])
 			counts[status]++
-			if b := object(row["baseline"]); b != nil && b["passed"] == true {
+			if pass, ok := paritySidePassed(object(row["baseline"])); ok && pass {
 				origPassedAll++
 			}
-			if c := object(row["compiled_run"]); c != nil && c["passed"] == true {
+			if pass, ok := paritySidePassed(object(row["compiled_run"])); ok && pass {
 				compiledPassedAll++
 			}
 			isCompletePair := status == "preserved_pass" || status == "improved_pass" || status == "regressed" || status == "both_failed"
@@ -399,16 +417,8 @@ func loadReport(path string) (*reportRun, error) {
 				case "incomplete":
 					record["_display_result"] = parityStatus
 				case "preserved_pass", "improved_pass", "regressed", "both_failed":
-					base := object(record["baseline"])
-					comp := object(record["compiled_run"])
-					basePass, baseHasPass := false, false
-					compPass, compHasPass := false, false
-					if base != nil && base["skip_reason"] == nil && textValue(base["error"]) == "" {
-						basePass, baseHasPass = base["passed"].(bool)
-					}
-					if comp != nil && comp["skip_reason"] == nil && textValue(comp["error"]) == "" {
-						compPass, compHasPass = comp["passed"].(bool)
-					}
+					basePass, baseHasPass := paritySidePassed(object(record["baseline"]))
+					compPass, compHasPass := paritySidePassed(object(record["compiled_run"]))
 					if !baseHasPass || !compHasPass {
 						record["_display_result"] = "unknown"
 						reportWarn(record, "配对记录缺少完整的 baseline 或 compiled_run 执行证据；已降级为 unknown 并排除配对分母与有效节省统计。")
@@ -1154,7 +1164,11 @@ func buildParityReportHTML(run *reportRun, inputName string) string {
 			savingsDisplay = "无已完成配对"
 		} else if pairedOrigTok > 0 {
 			if pctVal, ok := reportNumber(summary["effective_token_savings_pct"]); ok {
-				savingsDisplay = fmt.Sprintf("%+d tok (-%.2f%% | %d → %d tok)", savedTok, pctVal, pairedOrigTok, pairedCompTok)
+				pctDelta := -pctVal
+				if pctDelta == 0 {
+					pctDelta = 0
+				}
+				savingsDisplay = fmt.Sprintf("%+d tok (%+.2f%% | %d → %d tok)", savedTok, pctDelta, pairedOrigTok, pairedCompTok)
 			}
 		}
 		content.WriteString(reportFields([][2]any{

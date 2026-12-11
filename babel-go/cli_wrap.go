@@ -15,10 +15,12 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -289,6 +291,95 @@ func mergeChildEnv(base []string, overrides map[string]string) []string {
 	return out
 }
 
+func appendLoopbackNoProxy(existing string) string {
+	var parts []string
+	hasLoopbackIP := false
+	hasLocalhost := false
+	for _, raw := range strings.Split(existing, ",") {
+		item := strings.TrimSpace(raw)
+		if item == "" {
+			continue
+		}
+		if item == "*" {
+			return strings.TrimSpace(existing)
+		}
+		if item == "127.0.0.1" {
+			hasLoopbackIP = true
+		} else if strings.EqualFold(item, "localhost") {
+			hasLocalhost = true
+		}
+		parts = append(parts, item)
+	}
+	if !hasLoopbackIP {
+		parts = append(parts, "127.0.0.1")
+	}
+	if !hasLocalhost {
+		parts = append(parts, "localhost")
+	}
+	return strings.Join(parts, ",")
+}
+
+func buildWrapChildEnv(base []string, proxyURL string) []string {
+	overrides := map[string]string{
+		"OPENAI_BASE_URL":        proxyURL + "/v1",
+		"ANTHROPIC_BASE_URL":     proxyURL,
+		"GOOGLE_GEMINI_BASE_URL": proxyURL,
+		"BABEL_PROXY_URL":        proxyURL,
+	}
+	hasHTTPProxy := false
+	var noProxyUpper, noProxyLower string
+	for _, entry := range base {
+		eq := strings.IndexByte(entry, '=')
+		if eq <= 0 {
+			continue
+		}
+		key, val := entry[:eq], entry[eq+1:]
+		if (strings.EqualFold(key, "HTTP_PROXY") || strings.EqualFold(key, "HTTPS_PROXY")) && strings.TrimSpace(val) != "" {
+			hasHTTPProxy = true
+		}
+		if key == "NO_PROXY" || (runtime.GOOS == "windows" && strings.EqualFold(key, "NO_PROXY")) {
+			noProxyUpper = val
+		} else if key == "no_proxy" {
+			noProxyLower = val
+		}
+	}
+	if hasHTTPProxy {
+		overrides["NO_PROXY"] = appendLoopbackNoProxy(firstNonEmpty(noProxyUpper, noProxyLower))
+		if runtime.GOOS != "windows" {
+			overrides["no_proxy"] = appendLoopbackNoProxy(firstNonEmpty(noProxyLower, noProxyUpper))
+		}
+	}
+	return mergeChildEnv(base, overrides)
+}
+
+func runWrappedChild(child *exec.Cmd) error {
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	if err := child.Start(); err != nil {
+		signal.Stop(sigCh)
+		return err
+	}
+	doneCh := make(chan struct{})
+	var forwardWG sync.WaitGroup
+	forwardWG.Add(1)
+	go func() {
+		defer forwardWG.Done()
+		for {
+			select {
+			case sig := <-sigCh:
+				_ = child.Process.Signal(sig)
+			case <-doneCh:
+				return
+			}
+		}
+	}()
+	runErr := child.Wait()
+	signal.Stop(sigCh)
+	close(doneCh)
+	forwardWG.Wait()
+	return runErr
+}
+
 // runCLIWrap runs an external interactive CLI (`claude`, `codex`, `gemini`, etc.)
 // with OPENAI_BASE_URL, ANTHROPIC_BASE_URL, GOOGLE_GEMINI_BASE_URL and BABEL_PROXY_URL
 // wired automatically to a running or ephemeral Babel transparent proxy.
@@ -530,13 +621,8 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	child.Stdin = stdin
 	child.Stdout = stdout
 	child.Stderr = stderr
-	child.Env = mergeChildEnv(os.Environ(), map[string]string{
-		"OPENAI_BASE_URL":        proxyURL + "/v1",
-		"ANTHROPIC_BASE_URL":     proxyURL,
-		"GOOGLE_GEMINI_BASE_URL": proxyURL,
-		"BABEL_PROXY_URL":        proxyURL,
-	})
-	runErr := child.Run()
+	child.Env = buildWrapChildEnv(os.Environ(), proxyURL)
+	runErr := runWrappedChild(child)
 	if !*quiet && hasBeforeStats {
 		if afterStats, hasAfterStats := fetchWrapProxyStatsVerified(proxyAddr, reusedToken); hasAfterStats {
 			printWrapSessionStats(stderr, beforeStats, afterStats, reused)

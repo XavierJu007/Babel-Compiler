@@ -329,3 +329,25 @@ func TestPreparedDomainPackFingerprintMatchesCanonicalJSON(t *testing.T) {
 		t.Fatal("entry normalized terms were not precomputed")
 	}
 }
+
+func TestDomainAutoSuggestionSkipsBrokenOverride(t *testing.T) {
+	globalDir, workspaceDir := isolateCompilerLibraries(t)
+
+	if err := os.WriteFile(filepath.Join(workspaceDir, "coding-agent.json"), []byte("{not-valid-json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reloadDomainsFromDirs(globalDir, workspaceDir); err == nil {
+		t.Fatal("expected reload error for broken coding-agent override")
+	}
+
+	agentPrompt := "You are an autonomous coding agent. Always inspect callers and tests before editing public function signatures, never run git reset --hard without confirmation, and never commit API keys or JWT secrets."
+	for _, s := range suggestDomainsForText(agentPrompt, 5) {
+		if s.Name == "coding-agent" {
+			t.Fatalf("broken override domain coding-agent must not be suggested for auto selection: %+v", s)
+		}
+	}
+
+	if _, err := composeDialect(defaultDialectName, []string{"auto"}, agentPrompt); err != nil {
+		t.Fatalf("composeDialect(auto) failed because broken domain was suggested: %v", err)
+	}
+}

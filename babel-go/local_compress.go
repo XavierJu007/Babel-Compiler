@@ -3334,6 +3334,8 @@ func normalizeCompileStrategy(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "auto", "local", "deep":
 		return strings.ToLower(strings.TrimSpace(raw))
+	case "local_fast":
+		return "local"
 	default:
 		return ""
 	}
@@ -3341,7 +3343,7 @@ func normalizeCompileStrategy(raw string) string {
 
 func validateCompileStrategy(raw string) error {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "auto", "local", "deep":
+	case "", "auto", "local", "local_fast", "deep":
 		return nil
 	default:
 		return fmt.Errorf("未知编译策略 %q；仅支持 auto / local / deep", raw)

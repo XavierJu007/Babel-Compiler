@@ -749,7 +749,7 @@ func suggestDomainsForText(text string, maxDomains int) []DomainSuggestion {
 	domainsMutex.RLock()
 	var suggestions []DomainSuggestion
 	for _, pack := range loadedDomains {
-		if pack.Name == "common" {
+		if pack.Name == "common" || domainFileErrors[pack.Name] != nil {
 			continue
 		}
 		totalScore := 0

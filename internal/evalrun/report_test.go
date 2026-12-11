@@ -633,3 +633,55 @@ func TestReportRendersLatencyStatsAndFlagsTamperedSummary(t *testing.T) {
 		t.Fatalf("expected warning when summary.latency was tampered, got %v", tamperedRun.warnings)
 	}
 }
+
+func TestParityReportNegativeSavingsFormattingAndSkipErrorPassExclusion(t *testing.T) {
+	jsonlPath := filepath.Join(t.TempDir(), "neg-savings-parity.jsonl")
+	lines := []string{
+		`{"record_type":"manifest","format_version":1,"operation":"parity_live","annotation_status":"assistant_drafted_requires_human_review","dataset_sha256":"abc","profile":"demo","consumer_model":"mock"}`,
+		`{"record_type":"observation","operation":"parity_live","case_id":"pair-expanded","parity_status":"preserved_pass","baseline":{"passed":true,"answer":"ok"},"compiled_run":{"passed":true,"answer":"ok"},"stats":{"original_tokens":100,"compiled_tokens":105}}`,
+		`{"record_type":"observation","operation":"parity_live","case_id":"tampered-incomplete","parity_status":"incomplete","baseline":{"passed":true,"error":"consumer_request_failed"},"compiled_run":{"passed":true,"skip_reason":"budget_exhausted"}}`,
+		`{"record_type":"summary","operation":"parity_live","cases":2,"requests":2,"skipped_by_budget":1,"compile_errors":0,"consumer_errors":1}`,
+	}
+	if err := os.WriteFile(jsonlPath, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run, err := loadReport(jsonlPath)
+	if err != nil {
+		t.Fatalf("loadReport: %v", err)
+	}
+	if v, _ := integer(run.checkedSummary["orig_passed_all"]); v != 1 {
+		t.Fatalf("expected orig_passed_all=1 (excluding error baseline), got %v", run.checkedSummary["orig_passed_all"])
+	}
+	if v, _ := integer(run.checkedSummary["compiled_passed_all"]); v != 1 {
+		t.Fatalf("expected compiled_passed_all=1 (excluding skipped compiled_run), got %v", run.checkedSummary["compiled_passed_all"])
+	}
+	markup := buildReportHTML(run, "neg-savings-parity.jsonl")
+	if strings.Contains(markup, "--5.00%") {
+		t.Fatalf("rendered HTML must not contain double-minus --5.00%%")
+	}
+	if !strings.Contains(markup, "-5 tok (+5.00% | 100 → 105 tok)") {
+		t.Fatalf("expected signed expansion formatting \"-5 tok (+5.00%% | 100 → 105 tok)\" in HTML")
+	}
+}
+
+func TestWriteReportOutputCleansUpOnWriteError(t *testing.T) {
+	outPath := filepath.Join(t.TempDir(), "failed-report.html")
+	err := writeNewReportOutput(outPath, func(w io.Writer) error {
+		_, _ = io.WriteString(w, "partial")
+		return io.ErrShortWrite
+	})
+	if err == nil {
+		t.Fatal("expected write error")
+	}
+	if _, statErr := os.Stat(outPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected partial report output %s to be removed on write error, stat err=%v", outPath, statErr)
+	}
+
+	// Retry on the same path succeeds without hitting EEXIST.
+	if retryErr := writeNewReportOutput(outPath, func(w io.Writer) error {
+		_, e := io.WriteString(w, "<html>ok</html>")
+		return e
+	}); retryErr != nil {
+		t.Fatalf("retry after cleanup failed: %v", retryErr)
+	}
+}

@@ -828,6 +828,45 @@ func TestLocalCompressDeterministicUnclosedLeadingDashAndEOLBoilerplate(t *testi
 	}
 }
 
+func TestValidateCompileStrategyLocalFast(t *testing.T) {
+	isolateCompilerState(t)
+
+	for _, raw := range []string{"", "auto", "local", "local_fast", " LOCAL_FAST ", "deep"} {
+		if err := validateCompileStrategy(raw); err != nil {
+			t.Fatalf("validateCompileStrategy(%q) unexpected error: %v", raw, err)
+		}
+	}
+	if err := validateCompileStrategy("bogus"); err == nil {
+		t.Fatal("expected validateCompileStrategy(\"bogus\") to fail")
+	}
+	if got := normalizeCompileStrategy(" LOCAL_FAST "); got != "local" {
+		t.Fatalf("normalizeCompileStrategy(\" LOCAL_FAST \") = %q; want \"local\"", got)
+	}
+
+	var llmCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmCalls.Add(1)
+		http.Error(w, "unexpected remote call", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	p := Profile{Name: "test", BaseURL: srv.URL, APIKey: "k", Model: "m", TokenEncoding: "o200k_base"}
+	dialect, err := composeDialect(defaultDialectName, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, handled, err := tryFastCompileStrategy(CompileReq{
+		Text:     "禁止删除线上订单，金额 >= 500 元必须由财务复核。",
+		Strategy: "local_fast",
+	}, p, dialect)
+	if err != nil || !handled {
+		t.Fatalf("expected local_fast alias to short-circuit locally, handled=%v err=%v", handled, err)
+	}
+	if resp.Strategy != "passthrough" || llmCalls.Load() != 0 {
+		t.Fatalf("unexpected local_fast response: %+v calls=%d", resp, llmCalls.Load())
+	}
+}
+
 
 
 

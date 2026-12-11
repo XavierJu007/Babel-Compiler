@@ -442,8 +442,15 @@ func parityCLI(args []string, stdout, stderr io.Writer) int {
 		return fail(fmt.Errorf("--concurrency must be between 1 and 8"))
 	}
 	o.timeout = time.Duration(*seconds * float64(time.Second))
+	if o.timeout <= 0 {
+		return fail(fmt.Errorf("--timeout must be at least one nanosecond"))
+	}
 	if o.tokenEncoding != "" && o.tokenEncoding != "estimate" && o.tokenEncoding != "cl100k_base" && o.tokenEncoding != "o200k_base" {
 		return fail(fmt.Errorf("unsupported --token-encoding"))
+	}
+	o.strategy = strings.ToLower(strings.TrimSpace(o.strategy))
+	if o.strategy == "local_fast" {
+		o.strategy = "local"
 	}
 	if o.strategy != "" && o.strategy != "auto" && o.strategy != "local" && o.strategy != "deep" {
 		return fail(fmt.Errorf("unsupported --strategy"))
@@ -490,17 +497,10 @@ func parityCLI(args []string, stdout, stderr io.Writer) int {
 			"network_requests":  0,
 		}
 		if o.output != "" {
-			f, createErr := createOutput(o.output)
-			if createErr != nil {
-				return fail(createErr)
-			}
-			wErr := writeRecord(f, summary)
-			cErr := f.Close()
-			if wErr != nil {
-				return fail(wErr)
-			}
-			if cErr != nil {
-				return fail(cErr)
+			if _, err := writeNewJSONLOutput(o.output, func(w io.Writer) (Record, error) {
+				return summary, writeRecord(w, summary)
+			}); err != nil {
+				return fail(err)
 			}
 		}
 		if err := writeRecord(stdout, summary); err != nil {
@@ -544,17 +544,11 @@ func parityCLI(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 	}
-	file, err := createOutput(o.output)
+	summary, err := writeNewJSONLOutput(o.output, func(w io.Writer) (Record, error) {
+		return runLiveParity(o, consumerChatURL, consumerKey, selected, datasetSHA, w)
+	})
 	if err != nil {
 		return fail(err)
-	}
-	summary, runErr := runLiveParity(o, consumerChatURL, consumerKey, selected, datasetSHA, file)
-	closeErr := file.Close()
-	if runErr != nil {
-		return fail(runErr)
-	}
-	if closeErr != nil {
-		return fail(closeErr)
 	}
 	if err := writeRecord(stdout, summary); err != nil {
 		return fail(err)

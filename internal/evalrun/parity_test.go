@@ -613,3 +613,80 @@ func TestParityReportRejectsIncompleteEvidenceClaimingCompletePair(t *testing.T)
 		t.Fatalf("expected effective_savings_tokens=0 when compiled_run evidence is missing, got %v", sav)
 	}
 }
+
+func TestParityStrategyLocalFastSubNanosecondTimeoutAndOutputCleanup(t *testing.T) {
+	// 1) Sub-nanosecond --timeout must fail fast instead of silently becoming infinite (0).
+	var stdout, stderr bytes.Buffer
+	code := RunCLI([]string{"parity", "--timeout", "1e-12"}, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "nanosecond") {
+		t.Fatalf("expected sub-nanosecond timeout rejection, code=%d stderr=%s", code, stderr.String())
+	}
+
+	// 2) Unknown --strategy must be rejected.
+	stdout.Reset()
+	stderr.Reset()
+	code = RunCLI([]string{"parity", "--strategy", "bogus"}, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "--strategy") {
+		t.Fatalf("expected invalid strategy rejection, code=%d stderr=%s", code, stderr.String())
+	}
+
+	// 3) --strategy " LOCAL_FAST " must normalize to "local" in both manifest and /api/compile payload.
+	const testKeyEnv = "BABEL_PARITY_STRATEGY_KEY"
+	t.Setenv(testKeyEnv, "sk-mock")
+
+	var seenStrategy string
+	babelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		seenStrategy, _ = req["strategy"].(string)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"compiled": "COMPACT",
+			"strategy": seenStrategy,
+			"stats":    map[string]any{"original_tokens": 100, "compiled_tokens": 50},
+		})
+	}))
+	defer babelSrv.Close()
+
+	consumerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"content": `{"decision":"SUPERVISOR_REQUIRED","reason_code":"EXCEEDS_AUTO_LIMIT","max_auto_cny":500}`}},
+			},
+		})
+	}))
+	defer consumerSrv.Close()
+
+	outPath := filepath.Join(t.TempDir(), "strategy-local-fast.jsonl")
+	stdout.Reset()
+	stderr.Reset()
+	code = RunCLI([]string{
+		"parity", "--live",
+		"--endpoint", babelSrv.URL,
+		"--profile", "demo",
+		"--consumer-endpoint", consumerSrv.URL,
+		"--consumer-model", "mock-model",
+		"--consumer-key-env", testKeyEnv,
+		"--strategy", " LOCAL_FAST ",
+		"--case-id", "refund-sop-zh",
+		"--max-requests", "3",
+		"--output", outPath,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("parity --strategy LOCAL_FAST failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if seenStrategy != "local" {
+		t.Fatalf("expected /api/compile to receive normalized strategy \"local\", got %q", seenStrategy)
+	}
+	rawOut, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstLine := strings.Split(strings.TrimSpace(string(rawOut)), "\n")[0]
+	manifest, err := DecodeRecord([]byte(firstLine))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifest["strategy"] != "local" {
+		t.Fatalf("expected manifest strategy=\"local\", got %v", manifest["strategy"])
+	}
+}

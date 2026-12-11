@@ -4,8 +4,16 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestDeriveWrapUpstreams(t *testing.T) {
@@ -212,5 +220,214 @@ func TestWrapLocalInterfaceIPProbeAndRemoteLANRejection(t *testing.T) {
 	}
 	if trapHits.Load() != 0 {
 		t.Fatalf("local LAN wrap probe unexpectedly hit HTTP_PROXY (%d hits)", trapHits.Load())
+	}
+}
+
+func envSliceToMap(env []string) map[string]string {
+	out := make(map[string]string, len(env))
+	for _, entry := range env {
+		if eq := strings.IndexByte(entry, '='); eq > 0 {
+			out[entry[:eq]] = entry[eq+1:]
+		}
+	}
+	return out
+}
+
+func TestWrapBuildChildEnvNoProxy(t *testing.T) {
+	proxyURL := "http://127.0.0.1:8080"
+
+	t.Run("no HTTP_PROXY leaves NO_PROXY untouched", func(t *testing.T) {
+		got := envSliceToMap(buildWrapChildEnv([]string{"PATH=/usr/bin"}, proxyURL))
+		if _, exists := got["NO_PROXY"]; exists {
+			t.Fatalf("unexpected NO_PROXY added without proxy env: %+v", got)
+		}
+		if _, exists := got["no_proxy"]; exists {
+			t.Fatalf("unexpected no_proxy added without proxy env: %+v", got)
+		}
+		if got["OPENAI_BASE_URL"] != proxyURL+"/v1" || got["ANTHROPIC_BASE_URL"] != proxyURL {
+			t.Fatalf("expected Babel base URLs set, got %+v", got)
+		}
+	})
+
+	t.Run("HTTP_PROXY without NO_PROXY injects loopback bypass", func(t *testing.T) {
+		got := envSliceToMap(buildWrapChildEnv([]string{"HTTP_PROXY=http://corp:3128"}, proxyURL))
+		if got["NO_PROXY"] != "127.0.0.1,localhost" {
+			t.Fatalf("NO_PROXY=%q; want 127.0.0.1,localhost", got["NO_PROXY"])
+		}
+		if runtime.GOOS != "windows" && got["no_proxy"] != "127.0.0.1,localhost" {
+			t.Fatalf("no_proxy=%q; want 127.0.0.1,localhost", got["no_proxy"])
+		}
+	})
+
+	t.Run("HTTPS_PROXY preserves existing NO_PROXY entries without duplicating loopback", func(t *testing.T) {
+		got := envSliceToMap(buildWrapChildEnv([]string{
+			"https_proxy=https://corp:8443",
+			"NO_PROXY=10.0.0.0/8, localhost ,.corp.internal",
+		}, proxyURL))
+		want := "10.0.0.0/8,localhost,.corp.internal,127.0.0.1"
+		if got["NO_PROXY"] != want {
+			t.Fatalf("NO_PROXY=%q; want %q", got["NO_PROXY"], want)
+		}
+		if runtime.GOOS != "windows" && got["no_proxy"] != want {
+			t.Fatalf("no_proxy=%q; want %q", got["no_proxy"], want)
+		}
+	})
+
+	t.Run("wildcard NO_PROXY preserved as wildcard", func(t *testing.T) {
+		got := envSliceToMap(buildWrapChildEnv([]string{
+			"HTTP_PROXY=http://corp:3128",
+			"NO_PROXY=*",
+		}, proxyURL))
+		if got["NO_PROXY"] != "*" {
+			t.Fatalf("NO_PROXY=%q; want *", got["NO_PROXY"])
+		}
+	})
+}
+
+func TestWrapSignalChildHelper(t *testing.T) {
+	if os.Getenv("BABEL_WRAP_SIGNAL_HELPER") != "1" {
+		return
+	}
+	readyFile := os.Getenv("BABEL_WRAP_READY_FILE")
+	logFile := os.Getenv("BABEL_WRAP_LOG_FILE")
+
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	if err := os.WriteFile(readyFile, []byte("ready"), 0600); err != nil {
+		os.Exit(2)
+	}
+	var got []string
+	deadline := time.After(5 * time.Second)
+	for len(got) < 2 {
+		select {
+		case sig := <-sigCh:
+			switch sig {
+			case os.Interrupt:
+				got = append(got, "sigint")
+			case syscall.SIGTERM:
+				got = append(got, "sigterm")
+			}
+			_ = os.WriteFile(logFile, []byte(strings.Join(got, ",")), 0600)
+			if sig == syscall.SIGTERM {
+				os.Exit(0)
+			}
+		case <-deadline:
+			os.Exit(3)
+		}
+	}
+}
+
+func TestWrapSignalForwardingAndProxyCleanup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX signal delivery test")
+	}
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	t.Setenv("HOME", t.TempDir())
+
+	addr, shutdown, _, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr: "127.0.0.1:0",
+		Quiet:         true,
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer: %v", err)
+	}
+	cleaned := false
+	cleanup := func() {
+		if !cleaned {
+			cleaned = true
+			shutdown()
+		}
+	}
+	defer cleanup()
+
+	proofPath, err := babelInstanceProofPath(addr)
+	if err != nil {
+		t.Fatalf("babelInstanceProofPath: %v", err)
+	}
+	if _, err := os.Stat(proofPath); err != nil {
+		t.Fatalf("expected instance proof file %s during active proxy: %v", proofPath, err)
+	}
+
+	tmpDir := t.TempDir()
+	readyFile := filepath.Join(tmpDir, "ready")
+	logFile := filepath.Join(tmpDir, "signals.log")
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command(exe, "-test.run=^TestWrapSignalChildHelper$")
+	child.Env = buildWrapChildEnv(append(os.Environ(),
+		"BABEL_WRAP_SIGNAL_HELPER=1",
+		"BABEL_WRAP_READY_FILE="+readyFile,
+		"BABEL_WRAP_LOG_FILE="+logFile,
+	), "http://"+addr)
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runWrappedChild(child)
+	}()
+
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, err := os.Stat(readyFile); err != nil {
+		t.Fatalf("child helper did not become ready in time: %v", err)
+	}
+
+	selfProc, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatalf("os.FindProcess: %v", err)
+	}
+
+	// Interactive Ctrl+C (SIGINT): child traps SIGINT and stays running; proxy proof remains active.
+	if err := selfProc.Signal(os.Interrupt); err != nil {
+		t.Fatalf("send SIGINT: %v", err)
+	}
+	sigintDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(sigintDeadline) {
+		b, _ := os.ReadFile(logFile)
+		if strings.Contains(string(b), "sigint") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if b, _ := os.ReadFile(logFile); !strings.Contains(string(b), "sigint") {
+		t.Fatalf("expected child to receive forwarded SIGINT, log=%q", string(b))
+	}
+	if _, err := os.Stat(proofPath); err != nil {
+		t.Fatalf("expected instance proof %s to remain alive after interactive SIGINT: %v", proofPath, err)
+	}
+
+	// SIGTERM forwards to child, child exits 0, and deferred shutdown removes instance proof.
+	if err := selfProc.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM: %v", err)
+	}
+	select {
+	case runErr := <-errCh:
+		if runErr != nil {
+			t.Fatalf("runWrappedChild returned error: %v", runErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for wrapped child to exit after SIGTERM")
+	}
+
+	cleanup()
+	if _, err := os.Stat(proofPath); !os.IsNotExist(err) {
+		t.Fatalf("expected instance proof %s removed on shutdown, stat err=%v", proofPath, err)
+	}
+	logBytes, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read signal log: %v", err)
+	}
+	if string(logBytes) != "sigint,sigterm" {
+		t.Fatalf("expected sigint,sigterm forwarded to child, got %q", string(logBytes))
 	}
 }
