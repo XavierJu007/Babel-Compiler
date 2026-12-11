@@ -18,20 +18,20 @@ import (
 )
 
 type serviceSpecOptions struct {
-	OSName             string
-	HomeDir            string
-	BinPath            string
-	ListenAddr         string
-	Profile            string
-	DryRun             bool
-	ProxyDomains       string
-	ToolResultKeep     int
-	ToolResultKeepSet  bool
-	CompileBudget      string
-	UpstreamURL        string
-	UpstreamOpenAI     string
-	UpstreamAnthropic  string
-	UpstreamGemini     string
+	OSName            string
+	HomeDir           string
+	BinPath           string
+	ListenAddr        string
+	Profile           string
+	DryRun            bool
+	ProxyDomains      string
+	ToolResultKeep    int
+	ToolResultKeepSet bool
+	CompileBudget     string
+	UpstreamURL       string
+	UpstreamOpenAI    string
+	UpstreamAnthropic string
+	UpstreamGemini    string
 }
 
 func runCLIService(args []string, stdout, stderr io.Writer) int {
@@ -82,14 +82,18 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	explicitServe := false
 	toolResultKeepSet := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "tool-result-keep" {
+		switch f.Name {
+		case "serve":
+			explicitServe = true
+		case "tool-result-keep":
 			toolResultKeepSet = true
 		}
 	})
 
-	host, port, _, err := serverListenAddress(strings.TrimSpace(*serveAddr))
+	host, port, nonLoopback, err := serverListenAddress(strings.TrimSpace(*serveAddr))
 	if err != nil {
 		fmt.Fprintf(stderr, "[Error] %v\n", err)
 		return 1
@@ -110,7 +114,7 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 		{"-bin", *binOverride},
 		{"-home", *homeOverride},
 	} {
-		if strings.ContainsAny(field.val, "\r\n\x00") {
+		if containsASCIIControl(field.val) {
 			fmt.Fprintf(stderr, "[Error] %s 包含非法控制字符\n", field.name)
 			return 1
 		}
@@ -206,6 +210,7 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 	case "print":
 		fmt.Fprint(stdout, spec.content)
 		writeServiceEnvVarWarning(stderr, osName, envVars)
+		writeServiceRuntimeEnvGuidance(stderr, osName, listenAddr, nonLoopback, explicitServe)
 		return 0
 	case "install":
 		if spec.extraDir != "" {
@@ -225,6 +230,7 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "[OK] 已写入用户级服务文件: %s\n", spec.unitPath)
 		fmt.Fprintf(stdout, "启用命令:\n  %s\n", spec.enableHint)
 		writeServiceEnvVarWarning(stderr, osName, envVars)
+		writeServiceRuntimeEnvGuidance(stderr, osName, listenAddr, nonLoopback, explicitServe)
 		return 0
 	case "uninstall":
 		removed := false
@@ -285,9 +291,18 @@ func serviceXMLEscape(s string) string {
 	return buf.String()
 }
 
+func containsASCIIControl(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func quoteSystemdArg(s string) string {
 	escaped := strings.ReplaceAll(s, `%`, `%%`)
-	if escaped == "" || strings.ContainsAny(escaped, " \t\"'\\$") {
+	if escaped == "" || strings.ContainsAny(escaped, " \t\"'\\$;") {
 		escaped = strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `$$`).Replace(escaped)
 		return `"` + escaped + `"`
 	}
@@ -531,5 +546,33 @@ func writeServiceEnvVarWarning(w io.Writer, osName string, envVars []string) {
 		for _, v := range envVars {
 			fmt.Fprintf(w, "  请运行 setx %s \"<你的密钥>\" 写入用户级环境变量后重启/触发计划任务。\n", v)
 		}
+	}
+}
+
+func writeServiceRuntimeEnvGuidance(w io.Writer, osName, listenAddr string, nonLoopback, explicitServe bool) {
+	hasAuthToken := strings.TrimSpace(os.Getenv("BABEL_AUTH_TOKEN")) != ""
+	if hasAuthToken {
+		fmt.Fprintf(w, "[Warning] 当前环境已设置 BABEL_AUTH_TOKEN；后台服务不会自动继承 shell export，且 Babel 不会把管理口令明文写入服务文件。\n")
+		switch osName {
+		case "darwin":
+			fmt.Fprintf(w, "  请运行 launchctl setenv BABEL_AUTH_TOKEN \"<你的管理口令>\" 后启动/重启服务。\n")
+		case "linux":
+			fmt.Fprintf(w, "  请将 BABEL_AUTH_TOKEN=\"<你的管理口令>\" 写入 chmod 600 的 ~/.config/babel/service.env，或运行 systemctl --user set-environment BABEL_AUTH_TOKEN=\"<你的管理口令>\"。\n")
+		case "windows":
+			fmt.Fprintf(w, "  请运行 setx BABEL_AUTH_TOKEN \"<你的管理口令>\" 写入用户级环境变量后重启/触发计划任务。\n")
+		}
+	} else if nonLoopback {
+		fmt.Fprintf(w, "[Warning] 当前服务监听非环回地址 (%s) 且未检测到 BABEL_AUTH_TOKEN；建议为后台服务配置 BABEL_AUTH_TOKEN 保护 /api/* 管理接口（不影响 /v1/* 与 /v1beta/* 代理转发）。\n", listenAddr)
+		switch osName {
+		case "darwin":
+			fmt.Fprintf(w, "  例如：launchctl setenv BABEL_AUTH_TOKEN \"<随机高熵口令>\"\n")
+		case "linux":
+			fmt.Fprintf(w, "  例如写入 chmod 600 的 ~/.config/babel/service.env（BABEL_AUTH_TOKEN=...）或运行 systemctl --user set-environment BABEL_AUTH_TOKEN=\"<随机高熵口令>\"\n")
+		case "windows":
+			fmt.Fprintf(w, "  例如：setx BABEL_AUTH_TOKEN \"<随机高熵口令>\"\n")
+		}
+	}
+	if !explicitServe && strings.TrimSpace(os.Getenv("BABEL_SERVE_ADDR")) != "" {
+		fmt.Fprintf(w, "[Info] 当前环境设置了 BABEL_SERVE_ADDR，但服务单元已在启动参数中显式固定 -serve %s；如需更改监听地址请向 babel service 传入 -serve。\n", listenAddr)
 	}
 }

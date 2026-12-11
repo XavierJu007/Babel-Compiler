@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -22,6 +23,13 @@ const (
 	mcpMaxCallTimeout         = 600 * time.Second
 	maxMCPLineBytes           = maxLocalJSONBodyBytes
 	maxMCPDiscardBytes        = 32 * 1024 * 1024
+	maxMCPTextBytes           = 4 * 1024 * 1024
+	maxMCPIdentifierBytes     = 128
+	maxMCPAddrBytes           = 256
+	maxMCPDomainItems         = 16
+	maxMCPKeywordItems        = 128
+	maxMCPKeywordBytes        = 512
+	maxMCPErrorRunes          = 400
 )
 
 func readBoundedMCPLine(r *bufio.Reader, limit int) (line []byte, tooLarge bool, err error) {
@@ -89,12 +97,12 @@ func runCLIMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("babel mcp", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	defaultProfile := fs.String("profile", "", "指定默认模型配置方案名称")
-	defaultStrategy := fs.String("strategy", "auto", "默认编译策略：auto | local | deep")
+	defaultStrategy := fs.String("strategy", "auto", "默认编译策略：auto | local | local_fast | deep")
 	defaultTimeout := fs.Duration("timeout", mcpDefaultCallTimeout, "单次 MCP 编译/校验工具调用默认超时上限（如 60s，最大 10m）")
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "用法: babel mcp [-profile 方案] [-strategy auto|local|deep] [-timeout 60s]\n\n")
+		fmt.Fprintf(stderr, "用法: babel mcp [-profile 方案] [-strategy auto|local|local_fast|deep] [-timeout 60s]\n\n")
 		fmt.Fprintf(stderr, "以标准输入/输出（stdio）JSON-RPC 2.0 MCP Server 模式运行，暴露工具：\n")
-		fmt.Fprintf(stderr, "  babel_compile       语义编译原文（支持 auto/local/deep 与严格门禁）\n")
+		fmt.Fprintf(stderr, "  babel_compile       语义编译原文（支持 auto/local/local_fast/deep 与严格门禁）\n")
 		fmt.Fprintf(stderr, "  babel_analyze       零 LLM 成本诊断 Token 构成、本地无损压缩空间与推荐领域\n")
 		fmt.Fprintf(stderr, "  babel_validate      独立校验原文与候选文本的语义保真度\n")
 		fmt.Fprintf(stderr, "  babel_proxy_status  查询本机环回地址透明代理的 /healthz 状态与 ROI 账本\n\n参数:\n")
@@ -110,9 +118,13 @@ func runCLIMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "[Error] babel mcp 不接受多余位置参数")
 		return 2
 	}
-	normStrategy := normalizeCompileStrategy(*defaultStrategy)
+	if err := validateMCPIdentifier("profile", *defaultProfile, maxMCPIdentifierBytes); err != nil {
+		fmt.Fprintf(stderr, "[Error] %v\n", err)
+		return 2
+	}
+	normStrategy := normalizeMCPCompileStrategy(*defaultStrategy)
 	if normStrategy == "" {
-		fmt.Fprintf(stderr, "[Error] 无效编译策略 %q；仅支持 auto / local / deep\n", *defaultStrategy)
+		fmt.Fprintf(stderr, "[Error] 无效编译策略 %q；仅支持 auto / local / local_fast / deep\n", *defaultStrategy)
 		return 2
 	}
 	if *defaultTimeout <= 0 || *defaultTimeout > mcpMaxCallTimeout {
@@ -167,6 +179,152 @@ func writeMCPJSONLine(w io.Writer, v any) error {
 	return err
 }
 
+func normalizeMCPCompileStrategy(raw string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "local_fast" {
+		return "local"
+	}
+	return normalizeCompileStrategy(trimmed)
+}
+
+func sanitizeMCPText(raw string, maxRunes int) string {
+	cleaned := redactSecrets(redactURLQuerySecret(raw))
+	var b strings.Builder
+	b.Grow(len(cleaned))
+	for _, r := range cleaned {
+		if r < 0x20 || r == 0x7f {
+			if r == '\n' || r == '\t' {
+				b.WriteRune(' ')
+			}
+			continue
+		}
+		b.WriteRune(r)
+	}
+	out := strings.TrimSpace(b.String())
+	if maxRunes > 0 {
+		out = truncateRunes(out, maxRunes)
+	}
+	return out
+}
+
+func sanitizeMCPError(err error) string {
+	if err == nil {
+		return ""
+	}
+	sanitized := sanitizeOutboundError(err)
+	if sanitized == nil {
+		return ""
+	}
+	return sanitizeMCPText(sanitized.Error(), maxMCPErrorRunes)
+}
+
+func isValidMCPRequestID(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return true
+	}
+	if trimmed[0] == '"' {
+		var s string
+		return json.Unmarshal(trimmed, &s) == nil
+	}
+	if trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9') {
+		var n json.Number
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		if err := dec.Decode(&n); err != nil {
+			return false
+		}
+		var trailing any
+		return dec.Decode(&trailing) == io.EOF
+	}
+	return false
+}
+
+func validateMCPIdentifier(field, val string, maxBytes int) error {
+	if !utf8.ValidString(val) {
+		return fmt.Errorf("%s must be valid UTF-8", field)
+	}
+	if len(val) > maxBytes {
+		return fmt.Errorf("%s exceeds %d byte limit", field, maxBytes)
+	}
+	for _, r := range val {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("%s contains invalid control characters", field)
+		}
+	}
+	return nil
+}
+
+func validateMCPDomains(domains []string) error {
+	if len(domains) > maxMCPDomainItems {
+		return fmt.Errorf("domains exceeds %d item limit", maxMCPDomainItems)
+	}
+	for _, raw := range domains {
+		if err := validateMCPIdentifier("domains[]", raw, 64); err != nil {
+			return err
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return fmt.Errorf("domains[] must not contain empty values")
+		}
+		if strings.EqualFold(trimmed, "auto") {
+			continue
+		}
+		if !validDomainName(trimmed) {
+			return fmt.Errorf("invalid domain name %q", truncateRunes(trimmed, 40))
+		}
+	}
+	return nil
+}
+
+func validateMCPKeywords(keywords []string) error {
+	if len(keywords) > maxMCPKeywordItems {
+		return fmt.Errorf("required_keywords exceeds %d item limit", maxMCPKeywordItems)
+	}
+	for _, kw := range keywords {
+		if !utf8.ValidString(kw) {
+			return fmt.Errorf("required_keywords[] must be valid UTF-8")
+		}
+		if len(kw) > maxMCPKeywordBytes {
+			return fmt.Errorf("required_keywords[] item exceeds %d byte limit", maxMCPKeywordBytes)
+		}
+		for _, r := range kw {
+			if r < 0x20 && r != '\t' || r == 0x7f {
+				return fmt.Errorf("required_keywords[] contains invalid control characters")
+			}
+		}
+	}
+	return nil
+}
+
+func validateMCPTextBound(label, text string, emptyMsg string) string {
+	if strings.TrimSpace(text) == "" {
+		return emptyMsg
+	}
+	if !utf8.ValidString(text) {
+		return fmt.Sprintf("%s必须是有效 UTF-8 文本", label)
+	}
+	if len(text) > maxMCPTextBytes {
+		return fmt.Sprintf("%s超过 %d 字节上限", label, maxMCPTextBytes)
+	}
+	return ""
+}
+
+func isValidMCPProtocolVersion(v string) bool {
+	if len(v) == 0 || len(v) > 64 {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < 0x21 || v[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
 func handleMCPLine(rawLine []byte, defaultProfile, defaultStrategy string) *mcpJSONRPCResponse {
 	return handleMCPLineWithTimeout(rawLine, defaultProfile, defaultStrategy, mcpDefaultCallTimeout)
 }
@@ -181,10 +339,24 @@ func handleMCPLineWithTimeout(rawLine []byte, defaultProfile, defaultStrategy st
 		return &mcpJSONRPCResponse{
 			JSONRPC: "2.0",
 			ID:      json.RawMessage("null"),
-			Error:   &mcpRPCError{Code: -32700, Message: fmt.Sprintf("invalid JSON: %v", err)},
+			Error:   &mcpRPCError{Code: -32700, Message: fmt.Sprintf("invalid JSON: %s", sanitizeMCPError(err))},
 		}
 	}
 	isNotification := len(bytes.TrimSpace(req.ID)) == 0
+	if !isNotification && !isValidMCPRequestID(req.ID) {
+		return &mcpJSONRPCResponse{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
+			Error:   &mcpRPCError{Code: -32600, Message: "invalid request: id must be a string, number, or null"},
+		}
+	}
+	if !isNotification && req.JSONRPC != "2.0" {
+		return &mcpJSONRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &mcpRPCError{Code: -32600, Message: `invalid request: jsonrpc must be "2.0"`},
+		}
+	}
 	if strings.TrimSpace(req.Method) == "" {
 		if isNotification {
 			return nil
@@ -207,7 +379,10 @@ func handleMCPLineWithTimeout(rawLine []byte, defaultProfile, defaultStrategy st
 		if len(bytes.TrimSpace(req.Params)) > 0 {
 			_ = json.Unmarshal(req.Params, &p)
 		}
-		protoVer := firstNonEmpty(strings.TrimSpace(p.ProtocolVersion), mcpDefaultProtocolVersion)
+		protoVer := mcpDefaultProtocolVersion
+		if candidate := strings.TrimSpace(p.ProtocolVersion); isValidMCPProtocolVersion(candidate) {
+			protoVer = candidate
+		}
 		return &mcpJSONRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
@@ -254,7 +429,7 @@ func handleMCPLineWithTimeout(rawLine []byte, defaultProfile, defaultStrategy st
 		return &mcpJSONRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Error:   &mcpRPCError{Code: -32601, Message: fmt.Sprintf("method not found: %s", req.Method)},
+			Error:   &mcpRPCError{Code: -32601, Message: fmt.Sprintf("method not found: %s", sanitizeMCPText(req.Method, 80))},
 		}
 	}
 }
@@ -269,16 +444,23 @@ func mcpToolDefinitions() []map[string]any {
 				"additionalProperties": false,
 				"required":             []string{"text"},
 				"properties": map[string]any{
-					"text":            map[string]any{"type": "string", "description": "Source prompt or specification text"},
-					"strategy":        map[string]any{"type": "string", "enum": []string{"auto", "local", "deep"}},
-					"domains":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": `Optional domain dictionaries or ["auto"] for automatic prompt domain matching`},
-					"verify":          map[string]any{"type": "boolean"},
-					"strict_gate":     map[string]any{"type": "boolean"},
-					"parallel_chunks": map[string]any{"type": "boolean"},
-					"no_cache":        map[string]any{"type": "boolean"},
-					"profile":         map[string]any{"type": "string"},
-					"validation_mode": map[string]any{"type": "string", "enum": []string{"compare", "blind"}},
-					"timeout_sec":     map[string]any{"type": "number", "description": "Optional per-call timeout in seconds (default 60, max 600)"},
+					"text":                 map[string]any{"type": "string", "description": "Source prompt or specification text"},
+					"strategy":             map[string]any{"type": "string", "enum": []string{"auto", "local", "local_fast", "deep"}},
+					"domains":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": `Optional domain dictionaries or ["auto"] for automatic prompt domain matching`},
+					"required_keywords":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"verify":               map[string]any{"type": "boolean"},
+					"strict_gate":          map[string]any{"type": "boolean"},
+					"parallel_chunks":      map[string]any{"type": "boolean"},
+					"no_cache":             map[string]any{"type": "boolean"},
+					"auto_repair_literals": map[string]any{"type": "boolean"},
+					"token_encoding":       map[string]any{"type": "string", "enum": []string{"estimate", "cl100k_base", "o200k_base"}},
+					"profile":              map[string]any{"type": "string"},
+					"validation_mode":      map[string]any{"type": "string", "enum": []string{"compare", "blind"}},
+					"reader_profile":       map[string]any{"type": "string"},
+					"audit_profile":        map[string]any{"type": "string"},
+					"disable_thinking":     map[string]any{"type": "boolean"},
+					"reasoning_effort":     map[string]any{"type": "string", "enum": []string{"default", "none", "minimal", "low"}},
+					"timeout_sec":          map[string]any{"type": "number", "description": "Optional per-call timeout in seconds (default 60, max 600)"},
 				},
 			},
 		},
@@ -307,8 +489,13 @@ func mcpToolDefinitions() []map[string]any {
 					"original":          map[string]any{"type": "string"},
 					"candidate":         map[string]any{"type": "string"},
 					"required_keywords": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"token_encoding":    map[string]any{"type": "string", "enum": []string{"estimate", "cl100k_base", "o200k_base"}},
 					"validation_mode":   map[string]any{"type": "string", "enum": []string{"compare", "blind"}},
 					"profile":           map[string]any{"type": "string"},
+					"reader_profile":    map[string]any{"type": "string"},
+					"audit_profile":     map[string]any{"type": "string"},
+					"disable_thinking":  map[string]any{"type": "boolean"},
+					"reasoning_effort":  map[string]any{"type": "string", "enum": []string{"default", "none", "minimal", "low"}},
 					"timeout_sec":       map[string]any{"type": "number", "description": "Optional per-call timeout in seconds (default 60, max 600)"},
 				},
 			},
@@ -332,7 +519,7 @@ func makeMCPToolResult(payload any, isError bool) map[string]any {
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(payload); err != nil {
-		fallback, _ := json.Marshal(map[string]string{"error": err.Error()})
+		fallback, _ := json.Marshal(map[string]string{"error": sanitizeMCPError(err)})
 		buf.Reset()
 		buf.Write(fallback)
 		isError = true
@@ -386,6 +573,31 @@ func resolveMCPCallTimeout(requestedSec float64, defaultTimeout time.Duration) (
 	return dur, nil
 }
 
+func validateOptionalMCPProfileRef(field string, raw *string) (*string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	if err := validateMCPIdentifier(field, *raw, maxMCPIdentifierBytes); err != nil {
+		return nil, err
+	}
+	trimmed := strings.TrimSpace(*raw)
+	return &trimmed, nil
+}
+
+func validateOptionalMCPReasoningEffort(raw *string) (*string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	if err := validateMCPIdentifier("reasoning_effort", *raw, 32); err != nil {
+		return nil, err
+	}
+	trimmed := strings.TrimSpace(*raw)
+	if err := validateReasoningEffort(trimmed); err != nil {
+		return nil, err
+	}
+	return &trimmed, nil
+}
+
 func handleMCPToolsCall(rawParams json.RawMessage, defaultProfile, defaultStrategy string) (map[string]any, *mcpRPCError) {
 	return handleMCPToolsCallWithTimeout(rawParams, defaultProfile, defaultStrategy, mcpDefaultCallTimeout)
 }
@@ -405,46 +617,105 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 	switch params.Name {
 	case "babel_compile":
 		var a struct {
-			Text           string   `json:"text"`
-			Strategy       string   `json:"strategy"`
-			Domains        []string `json:"domains"`
-			Verify         bool     `json:"verify"`
-			StrictGate     bool     `json:"strict_gate"`
-			ParallelChunks bool     `json:"parallel_chunks"`
-			NoCache        bool     `json:"no_cache"`
-			Profile        string   `json:"profile"`
-			ValidationMode string   `json:"validation_mode"`
-			TimeoutSec     float64  `json:"timeout_sec"`
+			Text               string   `json:"text"`
+			Strategy           string   `json:"strategy"`
+			Domains            []string `json:"domains"`
+			RequiredKeywords   []string `json:"required_keywords"`
+			Verify             bool     `json:"verify"`
+			StrictGate         bool     `json:"strict_gate"`
+			ParallelChunks     bool     `json:"parallel_chunks"`
+			NoCache            bool     `json:"no_cache"`
+			AutoRepairLiterals bool     `json:"auto_repair_literals"`
+			TokenEncoding      string   `json:"token_encoding"`
+			Profile            string   `json:"profile"`
+			ValidationMode     string   `json:"validation_mode"`
+			ReaderProfile      *string  `json:"reader_profile"`
+			AuditProfile       *string  `json:"audit_profile"`
+			DisableThinking    *bool    `json:"disable_thinking"`
+			ReasoningEffort    *string  `json:"reasoning_effort"`
+			TimeoutSec         float64  `json:"timeout_sec"`
 		}
 		if err := decodeMCPToolArgs(params.Arguments, &a); err != nil {
-			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_compile: %v", err)}
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_compile: %s", sanitizeMCPError(err))}
 		}
 		callTimeout, timeoutErr := resolveMCPCallTimeout(a.TimeoutSec, defaultTimeout)
 		if timeoutErr != nil {
-			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_compile: %v", timeoutErr)}
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_compile: %s", sanitizeMCPError(timeoutErr))}
 		}
-		if strings.TrimSpace(a.Text) == "" {
-			return makeMCPToolResult(map[string]any{"error": "编译文本不能为空"}, true), nil
+		for _, chk := range []struct {
+			field string
+			val   string
+		}{
+			{"strategy", a.Strategy},
+			{"token_encoding", a.TokenEncoding},
+			{"profile", a.Profile},
+			{"validation_mode", a.ValidationMode},
+		} {
+			if err := validateMCPIdentifier(chk.field, chk.val, maxMCPIdentifierBytes); err != nil {
+				return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_compile: %s", sanitizeMCPError(err))}
+			}
 		}
-		strategy := firstNonEmpty(strings.TrimSpace(a.Strategy), defaultStrategy)
+		if err := validateMCPDomains(a.Domains); err != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_compile: %s", sanitizeMCPError(err))}
+		}
+		if err := validateMCPKeywords(a.RequiredKeywords); err != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_compile: %s", sanitizeMCPError(err))}
+		}
+		readerPtr, readerErr := validateOptionalMCPProfileRef("reader_profile", a.ReaderProfile)
+		if readerErr != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_compile: %s", sanitizeMCPError(readerErr))}
+		}
+		auditPtr, auditErr := validateOptionalMCPProfileRef("audit_profile", a.AuditProfile)
+		if auditErr != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_compile: %s", sanitizeMCPError(auditErr))}
+		}
+		effortPtr, effortErr := validateOptionalMCPReasoningEffort(a.ReasoningEffort)
+		if effortErr != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_compile: %s", sanitizeMCPError(effortErr))}
+		}
+		if strings.TrimSpace(a.TokenEncoding) != "" {
+			if err := validateTokenEncoding(strings.TrimSpace(a.TokenEncoding)); err != nil {
+				return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_compile: %s", sanitizeMCPError(err))}
+			}
+		}
+		if strings.TrimSpace(a.ValidationMode) != "" {
+			if err := validateValidationMode(strings.TrimSpace(a.ValidationMode)); err != nil {
+				return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_compile: %s", sanitizeMCPError(err))}
+			}
+		}
+		rawStrategy := firstNonEmpty(strings.TrimSpace(a.Strategy), defaultStrategy)
+		strategy := normalizeMCPCompileStrategy(rawStrategy)
+		if strategy == "" {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_compile: unsupported strategy %q", sanitizeMCPText(rawStrategy, 40))}
+		}
+		if textErr := validateMCPTextBound("编译文本", a.Text, "编译文本不能为空"); textErr != "" {
+			return makeMCPToolResult(map[string]any{"error": textErr}, true), nil
+		}
 		profile := firstNonEmpty(strings.TrimSpace(a.Profile), defaultProfile)
 		req := CompileReq{
-			Text:           a.Text,
-			Mode:           defaultDialectName,
-			Domains:        a.Domains,
-			Verify:         a.Verify,
-			StrictGate:     a.StrictGate,
-			ParallelChunks: a.ParallelChunks,
-			NoCache:        a.NoCache,
-			Profile:        profile,
-			Strategy:       strategy,
-			ValidationMode: strings.TrimSpace(a.ValidationMode),
+			Text:               a.Text,
+			Mode:               defaultDialectName,
+			Domains:            a.Domains,
+			RequiredKeywords:   a.RequiredKeywords,
+			Verify:             a.Verify,
+			StrictGate:         a.StrictGate,
+			ParallelChunks:     a.ParallelChunks,
+			NoCache:            a.NoCache,
+			AutoRepairLiterals: a.AutoRepairLiterals,
+			TokenEncoding:      strings.TrimSpace(a.TokenEncoding),
+			Profile:            profile,
+			Strategy:           strategy,
+			ValidationMode:     strings.TrimSpace(a.ValidationMode),
+			ReaderProfile:      readerPtr,
+			AuditProfile:       auditPtr,
+			DisableThinking:    a.DisableThinking,
+			ReasoningEffort:    effortPtr,
 		}
 		callCtx, cancel := context.WithTimeout(context.Background(), callTimeout)
 		res, err := doCompileContext(callCtx, req)
 		cancel()
 		if err != nil {
-			payload := map[string]any{"error": err.Error()}
+			payload := map[string]any{"error": sanitizeMCPError(err)}
 			if res.Compiled != "" || res.Validation.Status != "" {
 				payload["compiled"] = res.Compiled
 				payload["dialect"] = res.Dialect
@@ -464,7 +735,21 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 			Profile       string `json:"profile"`
 		}
 		if err := decodeMCPToolArgs(params.Arguments, &a); err != nil {
-			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_analyze: %v", err)}
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_analyze: %s", sanitizeMCPError(err))}
+		}
+		if err := validateMCPIdentifier("token_encoding", a.TokenEncoding, maxMCPIdentifierBytes); err != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_analyze: %s", sanitizeMCPError(err))}
+		}
+		if err := validateMCPIdentifier("profile", a.Profile, maxMCPIdentifierBytes); err != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_analyze: %s", sanitizeMCPError(err))}
+		}
+		if strings.TrimSpace(a.TokenEncoding) != "" {
+			if err := validateTokenEncoding(strings.TrimSpace(a.TokenEncoding)); err != nil {
+				return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_analyze: %s", sanitizeMCPError(err))}
+			}
+		}
+		if textErr := validateMCPTextBound("分析文本", a.Text, "分析文本不能为空"); textErr != "" {
+			return makeMCPToolResult(map[string]any{"error": textErr}, true), nil
 		}
 		var profilePtr *Profile
 		profName := firstNonEmpty(strings.TrimSpace(a.Profile), defaultProfile)
@@ -473,12 +758,12 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 			if prof, profErr := resolveCompileProfile(cfg, CompileReq{Profile: profName}); profErr == nil {
 				profilePtr = &prof
 			} else if strings.TrimSpace(a.Profile) != "" {
-				return makeMCPToolResult(map[string]any{"error": profErr.Error()}, true), nil
+				return makeMCPToolResult(map[string]any{"error": sanitizeMCPError(profErr)}, true), nil
 			}
 		}
-		analysis, err := analyzePrompt(a.Text, a.TokenEncoding, profilePtr)
+		analysis, err := analyzePrompt(a.Text, strings.TrimSpace(a.TokenEncoding), profilePtr)
 		if err != nil {
-			return makeMCPToolResult(map[string]any{"error": err.Error()}, true), nil
+			return makeMCPToolResult(map[string]any{"error": sanitizeMCPError(err)}, true), nil
 		}
 		return makeMCPToolResult(analysis, false), nil
 
@@ -487,30 +772,83 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 			Original         string   `json:"original"`
 			Candidate        string   `json:"candidate"`
 			RequiredKeywords []string `json:"required_keywords"`
+			TokenEncoding    string   `json:"token_encoding"`
 			ValidationMode   string   `json:"validation_mode"`
 			Profile          string   `json:"profile"`
+			ReaderProfile    *string  `json:"reader_profile"`
+			AuditProfile     *string  `json:"audit_profile"`
+			DisableThinking  *bool    `json:"disable_thinking"`
+			ReasoningEffort  *string  `json:"reasoning_effort"`
 			TimeoutSec       float64  `json:"timeout_sec"`
 		}
 		if err := decodeMCPToolArgs(params.Arguments, &a); err != nil {
-			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_validate: %v", err)}
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_validate: %s", sanitizeMCPError(err))}
 		}
 		callTimeout, timeoutErr := resolveMCPCallTimeout(a.TimeoutSec, defaultTimeout)
 		if timeoutErr != nil {
-			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_validate: %v", timeoutErr)}
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_validate: %s", sanitizeMCPError(timeoutErr))}
+		}
+		for _, chk := range []struct {
+			field string
+			val   string
+		}{
+			{"token_encoding", a.TokenEncoding},
+			{"validation_mode", a.ValidationMode},
+			{"profile", a.Profile},
+		} {
+			if err := validateMCPIdentifier(chk.field, chk.val, maxMCPIdentifierBytes); err != nil {
+				return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_validate: %s", sanitizeMCPError(err))}
+			}
+		}
+		if err := validateMCPKeywords(a.RequiredKeywords); err != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_validate: %s", sanitizeMCPError(err))}
+		}
+		readerPtr, readerErr := validateOptionalMCPProfileRef("reader_profile", a.ReaderProfile)
+		if readerErr != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_validate: %s", sanitizeMCPError(readerErr))}
+		}
+		auditPtr, auditErr := validateOptionalMCPProfileRef("audit_profile", a.AuditProfile)
+		if auditErr != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_validate: %s", sanitizeMCPError(auditErr))}
+		}
+		effortPtr, effortErr := validateOptionalMCPReasoningEffort(a.ReasoningEffort)
+		if effortErr != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_validate: %s", sanitizeMCPError(effortErr))}
+		}
+		if strings.TrimSpace(a.TokenEncoding) != "" {
+			if err := validateTokenEncoding(strings.TrimSpace(a.TokenEncoding)); err != nil {
+				return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_validate: %s", sanitizeMCPError(err))}
+			}
+		}
+		if strings.TrimSpace(a.ValidationMode) != "" {
+			if err := validateValidationMode(strings.TrimSpace(a.ValidationMode)); err != nil {
+				return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_validate: %s", sanitizeMCPError(err))}
+			}
+		}
+		if textErr := validateMCPTextBound("原文", a.Original, "原文和候选必须是非空 UTF-8 文本"); textErr != "" {
+			return makeMCPToolResult(map[string]any{"error": textErr}, true), nil
+		}
+		if textErr := validateMCPTextBound("候选文本", a.Candidate, "原文和候选必须是非空 UTF-8 文本"); textErr != "" {
+			return makeMCPToolResult(map[string]any{"error": textErr}, true), nil
 		}
 		profile := firstNonEmpty(strings.TrimSpace(a.Profile), defaultProfile)
 		req := CompileReq{
 			Text:             a.Original,
 			RequiredKeywords: a.RequiredKeywords,
+			TokenEncoding:    strings.TrimSpace(a.TokenEncoding),
 			ValidationMode:   strings.TrimSpace(a.ValidationMode),
 			Profile:          profile,
+			ReaderProfile:    readerPtr,
+			AuditProfile:     auditPtr,
+			DisableThinking:  a.DisableThinking,
+			ReasoningEffort:  effortPtr,
 		}
 		startedAt := time.Now()
 		callCtx, cancel := context.WithTimeout(context.Background(), callTimeout)
 		result, _, err := validateCandidateContext(callCtx, req, a.Candidate)
 		cancel()
 		if err != nil {
-			return makeMCPToolResult(map[string]any{"error": err.Error()}, true), nil
+			return makeMCPToolResult(map[string]any{"error": sanitizeMCPError(err)}, true), nil
 		}
 		encoding := ""
 		cfg := loadConfig()
@@ -531,12 +869,15 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 			Addr string `json:"addr"`
 		}
 		if err := decodeMCPToolArgs(params.Arguments, &a); err != nil {
-			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_proxy_status: %v", err)}
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_proxy_status: %s", sanitizeMCPError(err))}
+		}
+		if err := validateMCPIdentifier("addr", a.Addr, maxMCPAddrBytes); err != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_proxy_status: %s", sanitizeMCPError(err))}
 		}
 		rawAddr := firstNonEmpty(strings.TrimSpace(a.Addr), "127.0.0.1:8080")
 		host, port, err := loopbackListenAddress(rawAddr)
 		if err != nil {
-			return makeMCPToolResult(map[string]any{"error": err.Error()}, true), nil
+			return makeMCPToolResult(map[string]any{"error": sanitizeMCPError(err)}, true), nil
 		}
 		targetURL := "http://" + net.JoinHostPort(host, port) + "/healthz"
 		client := newOutboundHTTPClient(5 * time.Second)
@@ -545,30 +886,30 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 			return makeMCPToolResult(map[string]any{
 				"status": "offline",
 				"target": targetURL,
-				"error":  err.Error(),
+				"error":  sanitizeMCPError(err),
 			}, true), nil
 		}
 		defer resp.Body.Close()
 		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		if readErr != nil {
 			return makeMCPToolResult(map[string]any{
-				"error": fmt.Sprintf("读取 /healthz 响应失败: %v", readErr),
+				"error": fmt.Sprintf("读取 /healthz 响应失败: %s", sanitizeMCPError(readErr)),
 			}, true), nil
 		}
 		if resp.StatusCode != http.StatusOK {
 			return makeMCPToolResult(map[string]any{
-				"error": fmt.Sprintf("健康检查返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes))),
+				"error": fmt.Sprintf("健康检查返回 HTTP %d: %s", resp.StatusCode, sanitizeMCPText(string(bodyBytes), 200)),
 			}, true), nil
 		}
 		var payload map[string]any
 		if err := json.Unmarshal(bodyBytes, &payload); err != nil {
 			return makeMCPToolResult(map[string]any{
-				"error": fmt.Sprintf("解析 /healthz JSON 失败: %v", err),
+				"error": fmt.Sprintf("解析 /healthz JSON 失败: %s", sanitizeMCPError(err)),
 			}, true), nil
 		}
 		return makeMCPToolResult(payload, false), nil
 
 	default:
-		return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("unknown tool: %s", params.Name)}
+		return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("unknown tool: %s", sanitizeMCPText(params.Name, 80))}
 	}
 }

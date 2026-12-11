@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -313,5 +314,88 @@ func TestCLIServiceEnvSecretGuidanceAndNoSecretLeak(t *testing.T) {
 	}
 	if strings.Contains(errBuf.String(), "env:") {
 		t.Fatalf("expected no env: warning for direct-key profile, got:\n%s", errBuf.String())
+	}
+}
+
+func TestCLIServicePermissionsEscapingAndAuthServeAddrGuidance(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	// 1. Installed unit files enforce 0600 permissions on POSIX and systemd quotes ';' / '$' / '%'.
+	var out, errBuf bytes.Buffer
+	code := runCLIService([]string{"install", "-os", "linux", "-home", home, "-bin", "/usr/local/bin/babel", "-profile", "a;b$c%d"}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("install linux failed code=%d stderr=%s", code, errBuf.String())
+	}
+	unitPath := filepath.Join(home, ".config", "systemd", "user", "babel-proxy.service")
+	info, err := os.Stat(unitPath)
+	if err != nil {
+		t.Fatalf("stat unit file: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+		t.Fatalf("expected unit file perm 0600, got %04o", info.Mode().Perm())
+	}
+	unitData, err := os.ReadFile(unitPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(unitData), `"a;b$$c%%d"`) {
+		t.Fatalf("expected systemd quoting for ';' '$' '%%', got:\n%s", string(unitData))
+	}
+
+	// Reject arbitrary ASCII control characters (e.g., tab / ESC).
+	for _, ctrl := range []string{"bad\targ", "bad\x1barg"} {
+		out.Reset()
+		errBuf.Reset()
+		if c := runCLIService([]string{"print", "-os", "linux", "-home", home, "-profile", ctrl}, &out, &errBuf); c == 0 {
+			t.Fatalf("expected control char %q to be rejected", ctrl)
+		}
+	}
+
+	// 2. BABEL_AUTH_TOKEN forwarding guidance without leaking the secret token.
+	const authSecret = "svc-auth-secret-should-never-leak-999"
+	t.Setenv("BABEL_AUTH_TOKEN", authSecret)
+	for _, tc := range []struct {
+		osName    string
+		wantGuide string
+	}{
+		{"darwin", "launchctl setenv BABEL_AUTH_TOKEN"},
+		{"linux", "systemctl --user set-environment BABEL_AUTH_TOKEN"},
+		{"windows", "setx BABEL_AUTH_TOKEN"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if c := runCLIService([]string{"print", "-os", tc.osName, "-home", home, "-bin", "/usr/local/bin/babel"}, &out, &errBuf); c != 0 {
+			t.Fatalf("print %s failed: %d %s", tc.osName, c, errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), tc.wantGuide) {
+			t.Fatalf("%s missing BABEL_AUTH_TOKEN guidance %q:\n%s", tc.osName, tc.wantGuide, errBuf.String())
+		}
+		if strings.Contains(out.String(), authSecret) || strings.Contains(errBuf.String(), authSecret) {
+			t.Fatalf("%s leaked BABEL_AUTH_TOKEN secret!", tc.osName)
+		}
+	}
+
+	// 3. Non-loopback -serve without BABEL_AUTH_TOKEN emits advisory warning.
+	t.Setenv("BABEL_AUTH_TOKEN", "")
+	out.Reset()
+	errBuf.Reset()
+	if c := runCLIService([]string{"print", "-os", "linux", "-home", home, "-bin", "/usr/local/bin/babel", "-serve", "0.0.0.0:18080"}, &out, &errBuf); c != 0 {
+		t.Fatalf("LAN print failed: %d %s", c, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "BABEL_AUTH_TOKEN") {
+		t.Fatalf("expected non-loopback BABEL_AUTH_TOKEN advisory, got:\n%s", errBuf.String())
+	}
+
+	// 4. BABEL_SERVE_ADDR in env when -serve flag is omitted emits clear notice.
+	t.Setenv("BABEL_SERVE_ADDR", "0.0.0.0:18080")
+	out.Reset()
+	errBuf.Reset()
+	if c := runCLIService([]string{"print", "-os", "darwin", "-home", home, "-bin", "/usr/local/bin/babel"}, &out, &errBuf); c != 0 {
+		t.Fatalf("print with BABEL_SERVE_ADDR failed: %d %s", c, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "BABEL_SERVE_ADDR") {
+		t.Fatalf("expected BABEL_SERVE_ADDR notice when -serve omitted, got:\n%s", errBuf.String())
 	}
 }

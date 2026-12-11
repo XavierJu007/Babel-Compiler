@@ -571,6 +571,301 @@ func TestMCPRejectsOversizedLineWithoutOOMAndContinues(t *testing.T) {
 	}
 }
 
+func TestMCPHardeningBoundsSanitizationAndOptionParity(t *testing.T) {
+	isolateProxyState(t)
+
+	const leakSecret = "sk-mcp-query-secret-never-leak-777"
+	var readerHits, auditorHits atomic.Int32
+
+	readerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		readerHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]any{
+					"content": `{"schema_version":1,"entities":["Gateway"],"relations":[{"relation":"listen","object":"port 8443","modality":"obligation","evidence":"Gateway: listen on port 8443."}]}`,
+				},
+			}},
+		})
+	}))
+	defer readerSrv.Close()
+
+	auditorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auditorHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]any{"content": `{"pass":true,"missing":[]}`},
+			}},
+		})
+	}))
+	defer auditorSrv.Close()
+
+	badHealthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("internal error api_key=" + leakSecret + " " + strings.Repeat("Z", 500)))
+	}))
+	defer badHealthSrv.Close()
+
+	cfg := Config{
+		ActiveProfile: "main",
+		Profiles: map[string]Profile{
+			"main": {
+				Name:          "main",
+				APIKey:        leakSecret,
+				BaseURL:       "http://127.0.0.1:1/v1/chat/completions?key=" + leakSecret,
+				Model:         "mock-model",
+				TokenEncoding: "o200k_base",
+			},
+			"reader-p": {
+				Name:          "reader-p",
+				APIKey:        "sk-reader-key",
+				BaseURL:       readerSrv.URL + "/v1/chat/completions",
+				Model:         "reader-model",
+				TokenEncoding: "o200k_base",
+			},
+			"audit-p": {
+				Name:          "audit-p",
+				APIKey:        "sk-audit-key",
+				BaseURL:       auditorSrv.URL + "/v1/chat/completions",
+				Model:         "audit-model",
+				TokenEncoding: "o200k_base",
+			},
+		},
+	}
+	if err := writeConfigFile(cfg); err != nil {
+		t.Fatalf("writeConfigFile: %v", err)
+	}
+
+	prettyJSON := "{\n  \"service\": \"babel\",\n  \"port\": 8443,\n  \"strict\": true,\n  \"tags\": [\n    \"mcp\",\n    \"local-fast\"\n  ]\n}"
+	hugeDomains := make([]string, 17)
+	for i := range hugeDomains {
+		hugeDomains[i] = "common"
+	}
+	hugeKeywords := make([]string, 129)
+	for i := range hugeKeywords {
+		hugeKeywords[i] = "kw"
+	}
+
+	requests := []string{
+		// 0. Wrong jsonrpc version -> -32600
+		`{"jsonrpc":"1.0","id":1,"method":"ping"}`,
+		// 1. Invalid id object -> -32600
+		`{"jsonrpc":"2.0","id":{"bad":1},"method":"ping"}`,
+		// 2. Unknown method with oversized name -> -32601 bounded
+		mustJSONLine(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": strings.Repeat("m", 300)}),
+		// 3. tools/list parity check
+		`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`,
+		// 4. babel_compile with strategy=local_fast (zero LLM calls)
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      4,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "babel_compile",
+				"arguments": map[string]any{
+					"text":           prettyJSON,
+					"strategy":       "local_fast",
+					"token_encoding": "o200k_base",
+				},
+			},
+		}),
+		// 5. babel_compile domain path traversal blocked (-32602)
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      5,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "babel_compile",
+				"arguments": map[string]any{
+					"text":    "hello world",
+					"domains": []string{"../../etc/passwd"},
+				},
+			},
+		}),
+		// 6. babel_compile too many domains blocked (-32602)
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      6,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "babel_compile",
+				"arguments": map[string]any{
+					"text":    "hello world",
+					"domains": hugeDomains,
+				},
+			},
+		}),
+		// 7. babel_validate too many keywords blocked (-32602)
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      7,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "babel_validate",
+				"arguments": map[string]any{
+					"original":          "orig",
+					"candidate":         "cand",
+					"required_keywords": hugeKeywords,
+				},
+			},
+		}),
+		// 8. babel_validate with blind mode + reader_profile + audit_profile parity
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      8,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "babel_validate",
+				"arguments": map[string]any{
+					"original":        "Gateway must listen on port 8443.",
+					"candidate":       "Gateway: listen on port 8443.",
+					"validation_mode": "blind",
+					"reader_profile":  "reader-p",
+					"audit_profile":   "audit-p",
+					"token_encoding":  "o200k_base",
+				},
+			},
+		}),
+		// 9. babel_compile error redacts URL query secret
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      9,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "babel_compile",
+				"arguments": map[string]any{
+					"text":     "Always enforce TLS 1.3 across all edge proxy nodes and preserve immutable audit logs for compliance.",
+					"strategy": "deep",
+					"no_cache": true,
+					"profile":  "main",
+				},
+			},
+		}),
+		// 10. babel_proxy_status redacts & bounds non-200 error body
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      10,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "babel_proxy_status",
+				"arguments": map[string]any{"addr": strings.TrimPrefix(badHealthSrv.URL, "http://")},
+			},
+		}),
+		// 11. babel_proxy_status rejects control characters in addr (-32602)
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      11,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "babel_proxy_status",
+				"arguments": map[string]any{"addr": "127.0.0.1:8080\r\n"},
+			},
+		}),
+	}
+
+	outLines, stderr, code := runMCPConversation(t, []string{"-strategy", "local_fast"}, requests...)
+	if code != 0 {
+		t.Fatalf("runCLIMCP exited %d: stderr=%s", code, stderr)
+	}
+	if len(outLines) != len(requests) {
+		t.Fatalf("expected %d responses, got %d:\n%s", len(requests), len(outLines), strings.Join(outLines, "\n"))
+	}
+	joined := strings.Join(outLines, "\n")
+	if strings.Contains(joined, leakSecret) || strings.Contains(stderr, leakSecret) {
+		t.Fatalf("MCP output leaked secret!\n%s", joined)
+	}
+
+	checkRPCError := func(idx, wantCode int) string {
+		t.Helper()
+		var r mcpJSONRPCResponse
+		if err := json.Unmarshal([]byte(outLines[idx]), &r); err != nil {
+			t.Fatalf("line %d decode err: %v", idx, err)
+		}
+		if r.Error == nil || r.Error.Code != wantCode {
+			t.Fatalf("line %d expected error code %d, got %+v", idx, wantCode, r.Error)
+		}
+		return r.Error.Message
+	}
+	checkRPCError(0, -32600)
+	checkRPCError(1, -32600)
+	if msg := checkRPCError(2, -32601); len(msg) > 120 {
+		t.Fatalf("expected truncated method-not-found error, got len=%d", len(msg))
+	}
+	checkRPCError(5, -32602)
+	checkRPCError(6, -32602)
+	checkRPCError(7, -32602)
+	checkRPCError(11, -32602)
+
+	// Verify tools/list parity options
+	if !strings.Contains(outLines[3], `"local_fast"`) || !strings.Contains(outLines[3], `"reader_profile"`) || !strings.Contains(outLines[3], `"audit_profile"`) || !strings.Contains(outLines[3], `"required_keywords"`) {
+		t.Fatalf("tools/list missing option parity fields: %s", outLines[3])
+	}
+
+	// Verify local_fast strategy succeeded
+	var localFastEnv struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(outLines[4]), &localFastEnv); err != nil || localFastEnv.Result.IsError || len(localFastEnv.Result.Content) == 0 {
+		t.Fatalf("expected local_fast compile success, got %s (err=%v)", outLines[4], err)
+	}
+	var localFastResp CompileResp
+	if err := json.Unmarshal([]byte(localFastEnv.Result.Content[0].Text), &localFastResp); err != nil {
+		t.Fatalf("decode local_fast payload: %v", err)
+	}
+	if localFastResp.Strategy != "local_fast" || localFastResp.Validation.Method != "local_fast" {
+		t.Fatalf("expected strategy=local_fast and validation.method=local_fast, got %+v", localFastResp)
+	}
+
+	// Verify blind validation invoked both reader-p and audit-p
+	if readerHits.Load() != 1 || auditorHits.Load() != 1 {
+		t.Fatalf("expected blind validate to hit reader=1 and auditor=1, got reader=%d auditor=%d (resp=%s)", readerHits.Load(), auditorHits.Load(), outLines[8])
+	}
+	var blindEnv struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(outLines[8]), &blindEnv); err != nil || blindEnv.Result.IsError || len(blindEnv.Result.Content) == 0 {
+		t.Fatalf("expected blind_read tool success, got %s (err=%v)", outLines[8], err)
+	}
+	var blindPayload struct {
+		Validation ValidationResult `json:"validation"`
+	}
+	if err := json.Unmarshal([]byte(blindEnv.Result.Content[0].Text), &blindPayload); err != nil {
+		t.Fatalf("decode blind validation payload: %v", err)
+	}
+	if blindPayload.Validation.Method != "blind_read" || blindPayload.Validation.Status != "passed" {
+		t.Fatalf("expected blind_read passed validation, got %+v", blindPayload.Validation)
+	}
+
+	// Verify babel_proxy_status bounded error body
+	if len(outLines[10]) > 400 {
+		t.Fatalf("expected bounded proxy status error output, got len=%d: %s", len(outLines[10]), outLines[10])
+	}
+
+	// Also verify babel_analyze rejects oversized text and validateMCPTextBound rejects invalid UTF-8.
+	oversizedAnalyzeArgs, _ := json.Marshal(map[string]any{
+		"name":      "babel_analyze",
+		"arguments": map[string]any{"text": strings.Repeat("a", maxMCPTextBytes+1)},
+	})
+	overRes, overErr := handleMCPToolsCall(oversizedAnalyzeArgs, "", "auto")
+	if overErr != nil || overRes["isError"] != true {
+		t.Fatalf("expected oversized babel_analyze to return tool error, got res=%+v err=%+v", overRes, overErr)
+	}
+	if msg := validateMCPTextBound("分析文本", string([]byte{0xff, 0xfe}), "empty"); !strings.Contains(msg, "UTF-8") {
+		t.Fatalf("expected invalid UTF-8 rejection, got %q", msg)
+	}
+}
+
 func mustJSONLine(t *testing.T, v any) string {
 	t.Helper()
 	b, err := json.Marshal(v)

@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -435,5 +437,273 @@ func TestCLIDoctorUsesEnvServeAddrWhenFlagOmitted(t *testing.T) {
 	code = runCLI([]string{"doctor", "-serve", "127.0.0.1:1", "-json"}, strings.NewReader(""), false, &stdout, &stderr)
 	if code == 0 {
 		t.Fatalf("expected explicit offline -serve to override BABEL_SERVE_ADDR and fail")
+	}
+}
+
+func TestCLIDoctorAuthTokenProbing401AndNonLoopbackAdvisory(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	t.Setenv("BABEL_DOCTOR_AUTH_TEST_KEY", "sk-doctor-auth-test-key")
+	cfg := Config{
+		ActiveProfile: "main",
+		Profiles: map[string]Profile{
+			"main": {
+				Name:            "main",
+				BaseURL:         "https://api.openai.com/v1/chat/completions",
+				Model:           "gpt-4o-mini",
+				APIKey:          "env:BABEL_DOCTOR_AUTH_TEST_KEY",
+				UpstreamOpenAI:  "https://api.openai.com",
+				DisableThinking: true,
+			},
+		},
+	}
+	if err := writeConfigFile(cfg); err != nil {
+		t.Fatalf("writeConfigFile: %v", err)
+	}
+
+	// 1. Running proxy with BABEL_AUTH_TOKEN set: doctor passes X-Babel-Auth-Token and succeeds seamlessly.
+	const adminToken = "babel-admin-doctor-secret-42"
+	t.Setenv("BABEL_AUTH_TOKEN", adminToken)
+
+	proxyAddr, shutdownProxy, _, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr:  "0.0.0.0:0",
+		AutoOpen:       false,
+		Quiet:          true,
+		DefaultProfile: "main",
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer: %v", err)
+	}
+	defer shutdownProxy()
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"doctor", "-serve", proxyAddr, "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("doctor with BABEL_AUTH_TOKEN failed code=%d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+	if strings.Contains(stdout.String(), adminToken) || strings.Contains(stderr.String(), adminToken) {
+		t.Fatalf("doctor leaked BABEL_AUTH_TOKEN secret!")
+	}
+	var rep doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("decode report: %v\n%s", err, stdout.String())
+	}
+	checks := map[string]doctorCheck{}
+	for _, c := range rep.Checks {
+		checks[c.Name] = c
+	}
+	if checks["proxy"].Status != "pass" || checks["proxy_auth"].Status != "pass" {
+		t.Fatalf("expected proxy and proxy_auth pass, got proxy=%+v proxy_auth=%+v", checks["proxy"], checks["proxy_auth"])
+	}
+
+	// 2. When /api/* returns 401 (token missing or mismatched in doctor's shell), emit actionable BABEL_AUTH_TOKEN check.
+	t.Setenv("BABEL_AUTH_TOKEN", "")
+	authGateSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Babel-Service", "babel-compiler")
+			_, _ = w.Write([]byte(`{"status":"ok","version":"test","profile":{"name":"main"},"circuit":{"state":"CLOSED"},"proxy_speed":{},"metrics":{},"roi":{}}`))
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"detail":"unauthorized"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer authGateSrv.Close()
+	gateAddr := strings.TrimPrefix(authGateSrv.URL, "http://")
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"doctor", "-serve", gateAddr, "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected warn exit 0 on 401 /api/* probe, got %d out=%s", code, stdout.String())
+	}
+	var rep401 doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep401); err != nil {
+		t.Fatalf("decode 401 report: %v", err)
+	}
+	checks401 := map[string]doctorCheck{}
+	for _, c := range rep401.Checks {
+		checks401[c.Name] = c
+	}
+	pa401 := checks401["proxy_auth"]
+	if pa401.Status != "warn" || !strings.Contains(pa401.Summary, "BABEL_AUTH_TOKEN") || !strings.Contains(pa401.Hint, "BABEL_AUTH_TOKEN") {
+		t.Fatalf("expected actionable BABEL_AUTH_TOKEN warning on 401, got %+v", pa401)
+	}
+
+	// 3. Non-loopback BABEL_SERVE_ADDR / -serve with empty BABEL_AUTH_TOKEN emits advisory warning while keeping ok=true.
+	t.Setenv("BABEL_SERVE_ADDR", "0.0.0.0:18080")
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"doctor", "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected non-loopback offline advisory to keep exit 0, got %d out=%s", code, stdout.String())
+	}
+	var repLAN doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &repLAN); err != nil {
+		t.Fatalf("decode LAN report: %v", err)
+	}
+	if !repLAN.OK {
+		t.Fatalf("expected ok=true for non-loopback advisory, got %+v", repLAN)
+	}
+	var lanAuth doctorCheck
+	for _, c := range repLAN.Checks {
+		if c.Name == "proxy_auth" {
+			lanAuth = c
+		}
+	}
+	if lanAuth.Status != "warn" || !strings.Contains(lanAuth.Summary, "BABEL_AUTH_TOKEN") {
+		t.Fatalf("expected non-loopback BABEL_AUTH_TOKEN advisory warn, got %+v", lanAuth)
+	}
+}
+
+func TestCLIDoctorFallbackProfileValidationAndStateFiles(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer upstream.Close()
+
+	t.Setenv("BABEL_DOCTOR_FB_MAIN_KEY", "sk-doctor-fb-main-key")
+
+	// 1. Non-existent FallbackProfile warns in linked_profiles while active profile checks still pass.
+	cfgMissingFB := Config{
+		ActiveProfile: "main",
+		Profiles: map[string]Profile{
+			"main": {
+				Name:            "main",
+				BaseURL:         upstream.URL + "/v1",
+				Model:           "gpt-4o-mini",
+				APIKey:          "env:BABEL_DOCTOR_FB_MAIN_KEY",
+				FallbackProfile: "nonexistent-fb",
+			},
+		},
+	}
+	if err := writeConfigFile(cfgMissingFB); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"doctor", "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected warn exit 0 for missing fallback_profile, got %d out=%s", code, stdout.String())
+	}
+	var rep1 doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep1); err != nil {
+		t.Fatal(err)
+	}
+	m1 := map[string]doctorCheck{}
+	for _, c := range rep1.Checks {
+		m1[c.Name] = c
+	}
+	if m1["config"].Status != "pass" || m1["credential"].Status != "pass" || m1["compiler_url"].Status != "pass" {
+		t.Fatalf("expected active profile checks to pass despite broken fallback_profile, got %+v", m1)
+	}
+	if m1["linked_profiles"].Status != "warn" || !strings.Contains(m1["linked_profiles"].Detail, "fallback_profile=nonexistent-fb") {
+		t.Fatalf("expected linked_profiles warn for missing fallback_profile, got %+v", m1["linked_profiles"])
+	}
+	if m1["state_files"].Status != "pass" {
+		t.Fatalf("expected clean state_files pass, got %+v", m1["state_files"])
+	}
+	// Verify state_files check created zero files.
+	for _, p := range []string{auditHistoryFilePath(), savingsFilePath()} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("doctor created unexpected state file: %s", p)
+		}
+	}
+
+	// 2. FallbackProfile pointing to existing profile lacking credentials warns cleanly.
+	cfgEmptyCredFB := Config{
+		ActiveProfile: "main",
+		Profiles: map[string]Profile{
+			"main": {
+				Name:            "main",
+				BaseURL:         upstream.URL + "/v1",
+				Model:           "gpt-4o-mini",
+				APIKey:          "env:BABEL_DOCTOR_FB_MAIN_KEY",
+				FallbackProfile: "backup-nokey",
+			},
+			"backup-nokey": {
+				Name:    "backup-nokey",
+				BaseURL: upstream.URL + "/v1",
+				Model:   "gpt-4o-mini",
+				APIKey:  "",
+			},
+		},
+	}
+	if err := writeConfigFile(cfgEmptyCredFB); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"doctor", "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected warn exit 0 for fallback_profile lacking key, got %d out=%s", code, stdout.String())
+	}
+	var rep2 doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep2); err != nil {
+		t.Fatal(err)
+	}
+	m2 := map[string]doctorCheck{}
+	for _, c := range rep2.Checks {
+		m2[c.Name] = c
+	}
+	if m2["linked_profiles"].Status != "warn" || !strings.Contains(m2["linked_profiles"].Detail, "fallback_profile=backup-nokey") {
+		t.Fatalf("expected linked_profiles warn for backup-nokey, got %+v", m2["linked_profiles"])
+	}
+
+	// 3. Corrupt state file triggers state_files warning.
+	if err := os.WriteFile(savingsFilePath(), []byte("{corrupt-savings"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	code = runCLI([]string{"doctor", "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected warn exit 0 on corrupt savings state file, got %d", code)
+	}
+	var rep3 doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep3); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range rep3.Checks {
+		if c.Name == "state_files" {
+			if c.Status != "warn" {
+				t.Fatalf("expected state_files=warn on corrupt savings json, got %+v", c)
+			}
+		}
+	}
+	_ = os.Remove(savingsFilePath())
+
+	// 4. Unwritable home directory triggers state_files warning on POSIX non-root.
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		stateDir := filepath.Dir(auditHistoryFilePath())
+		if err := os.Chmod(stateDir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(stateDir, 0700) })
+
+		stdout.Reset()
+		code = runCLI([]string{"doctor", "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("expected warn exit 0 on unwritable state dir, got %d", code)
+		}
+		var rep4 doctorReport
+		if err := json.Unmarshal(stdout.Bytes(), &rep4); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range rep4.Checks {
+			if c.Name == "state_files" && c.Status != "warn" {
+				t.Fatalf("expected state_files=warn on unwritable dir, got %+v", c)
+			}
+		}
 	}
 }
