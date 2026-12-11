@@ -1,9 +1,7 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -839,14 +837,20 @@ func isToolSchemaCacheProtected(protocol string, payload map[string]any, skipCac
 	return false
 }
 
-func visitToolsListSchemas(tools []any, skipCacheControl, stopOnFirst bool, fn func(map[string]any) bool) bool {
+func lastCachedToolIndex(tools []any) int {
 	lastCachedIdx := -1
-	if skipCacheControl {
-		for i, item := range tools {
-			if toolMap, ok := item.(map[string]any); ok && hasCacheControl(toolMap) {
-				lastCachedIdx = i
-			}
+	for i, item := range tools {
+		if toolMap, ok := item.(map[string]any); ok && hasCacheControl(toolMap) {
+			lastCachedIdx = i
 		}
+	}
+	return lastCachedIdx
+}
+
+func visitSingleToolSchemas(rawTool any, stopOnFirst bool, fn func(map[string]any) bool) bool {
+	toolMap, ok := rawTool.(map[string]any)
+	if !ok {
+		return false
 	}
 	matched := false
 	check := func(schema map[string]any) bool {
@@ -856,32 +860,23 @@ func visitToolsListSchemas(tools []any, skipCacheControl, stopOnFirst bool, fn f
 		}
 		return false
 	}
-	for i, rawTool := range tools {
-		if i <= lastCachedIdx {
-			continue
+	if fnMap, ok := toolMap["function"].(map[string]any); ok {
+		if params, ok := fnMap["parameters"].(map[string]any); ok && check(params) {
+			return true
 		}
-		toolMap, ok := rawTool.(map[string]any)
-		if !ok {
-			continue
+	}
+	for _, schemaKey := range []string{"input_schema", "parameters", "parametersJsonSchema", "parameters_json_schema"} {
+		if schema, ok := toolMap[schemaKey].(map[string]any); ok && check(schema) {
+			return true
 		}
-		if fnMap, ok := toolMap["function"].(map[string]any); ok {
-			if params, ok := fnMap["parameters"].(map[string]any); ok && check(params) {
-				return true
-			}
-		}
-		for _, schemaKey := range []string{"input_schema", "parameters", "parametersJsonSchema", "parameters_json_schema"} {
-			if schema, ok := toolMap[schemaKey].(map[string]any); ok && check(schema) {
-				return true
-			}
-		}
-		for _, declKey := range []string{"functionDeclarations", "function_declarations"} {
-			if decls, ok := toolMap[declKey].([]any); ok {
-				for _, rawDecl := range decls {
-					if declMap, ok := rawDecl.(map[string]any); ok {
-						for _, schemaKey := range []string{"parameters", "parametersJsonSchema", "parameters_json_schema"} {
-							if params, ok := declMap[schemaKey].(map[string]any); ok && check(params) {
-								return true
-							}
+	}
+	for _, declKey := range []string{"functionDeclarations", "function_declarations"} {
+		if decls, ok := toolMap[declKey].([]any); ok {
+			for _, rawDecl := range decls {
+				if declMap, ok := rawDecl.(map[string]any); ok {
+					for _, schemaKey := range []string{"parameters", "parametersJsonSchema", "parameters_json_schema"} {
+						if params, ok := declMap[schemaKey].(map[string]any); ok && check(params) {
+							return true
 						}
 					}
 				}
@@ -891,14 +886,27 @@ func visitToolsListSchemas(tools []any, skipCacheControl, stopOnFirst bool, fn f
 	return matched
 }
 
-func visitToolTopLevelDescriptions(tools []any, skipCacheControl, stopOnFirst, mutate bool) bool {
-	lastCachedIdx := -1
+func visitToolsListSchemas(tools []any, skipCacheControl, stopOnFirst bool, fn func(map[string]any) bool) bool {
+	startIdx := 0
 	if skipCacheControl {
-		for i, item := range tools {
-			if toolMap, ok := item.(map[string]any); ok && hasCacheControl(toolMap) {
-				lastCachedIdx = i
+		startIdx = lastCachedToolIndex(tools) + 1
+	}
+	matched := false
+	for i := startIdx; i < len(tools); i++ {
+		if visitSingleToolSchemas(tools[i], stopOnFirst, fn) {
+			if stopOnFirst {
+				return true
 			}
+			matched = true
 		}
+	}
+	return matched
+}
+
+func visitSingleToolTopLevelDescriptions(rawTool any, stopOnFirst, mutate bool) bool {
+	toolMap, ok := rawTool.(map[string]any)
+	if !ok {
+		return false
 	}
 	matched := false
 	handleDesc := func(holder map[string]any) bool {
@@ -913,34 +921,83 @@ func visitToolTopLevelDescriptions(tools []any, skipCacheControl, stopOnFirst, m
 		}
 		return false
 	}
-	for i, rawTool := range tools {
-		if i <= lastCachedIdx {
-			continue
-		}
-		toolMap, ok := rawTool.(map[string]any)
-		if !ok {
-			continue
-		}
-		if fnMap, ok := toolMap["function"].(map[string]any); ok {
-			if handleDesc(fnMap) {
-				return true
-			}
-		} else if handleDesc(toolMap) {
+	if fnMap, ok := toolMap["function"].(map[string]any); ok {
+		if handleDesc(fnMap) {
 			return true
 		}
-		for _, declKey := range []string{"functionDeclarations", "function_declarations"} {
-			if decls, ok := toolMap[declKey].([]any); ok {
-				for _, rawDecl := range decls {
-					if declMap, ok := rawDecl.(map[string]any); ok {
-						if handleDesc(declMap) {
-							return true
-						}
+	} else if handleDesc(toolMap) {
+		return true
+	}
+	for _, declKey := range []string{"functionDeclarations", "function_declarations"} {
+		if decls, ok := toolMap[declKey].([]any); ok {
+			for _, rawDecl := range decls {
+				if declMap, ok := rawDecl.(map[string]any); ok {
+					if handleDesc(declMap) {
+						return true
 					}
 				}
 			}
 		}
 	}
 	return matched
+}
+
+func visitToolTopLevelDescriptions(tools []any, skipCacheControl, stopOnFirst, mutate bool) bool {
+	startIdx := 0
+	if skipCacheControl {
+		startIdx = lastCachedToolIndex(tools) + 1
+	}
+	matched := false
+	for i := startIdx; i < len(tools); i++ {
+		if visitSingleToolTopLevelDescriptions(tools[i], stopOnFirst, mutate) {
+			if stopOnFirst {
+				return true
+			}
+			matched = true
+		}
+	}
+	return matched
+}
+
+func hasPrunableSingleToolWithOptions(rawTool any, compactDescs bool) bool {
+	if compactDescs && visitSingleToolTopLevelDescriptions(rawTool, true, false) {
+		return true
+	}
+	return visitSingleToolSchemas(rawTool, true, func(schema map[string]any) bool {
+		return hasPrunableJSONSchemaWithOptions(schema, compactDescs)
+	})
+}
+
+func pruneSingleToolWithOptions(rawTool any, compactDescs bool) bool {
+	mutated := false
+	if compactDescs && visitSingleToolTopLevelDescriptions(rawTool, false, true) {
+		mutated = true
+	}
+	if visitSingleToolSchemas(rawTool, false, func(schema map[string]any) bool {
+		return compactJSONSchemaLosslessWithOptions(schema, compactDescs)
+	}) {
+		mutated = true
+	}
+	return mutated
+}
+
+func cloneProxyJSONValue(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, elem := range val {
+			out[k] = cloneProxyJSONValue(elem)
+		}
+		return out
+	case []any:
+		out := make([]any, len(val))
+		for i, elem := range val {
+			out[i] = cloneProxyJSONValue(elem)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func hasPrunableToolsListSchemas(tools []any, skipCacheControl bool) bool {
@@ -993,24 +1050,70 @@ func measurePrunedToolsTotalsWithOptions(tools []any, cloneFirst, skipCacheContr
 }
 
 func measurePrunedToolsDetailsWithOptions(tools []any, cloneFirst, skipCacheControl, compactDescs bool, encoding string, wantJSON bool) (origTokens int, savedTokens int, beforeJSON string, afterJSON string, ok bool) {
-	if len(tools) == 0 || !hasPrunableToolsListSchemasWithOptions(tools, skipCacheControl, compactDescs) {
+	if len(tools) == 0 {
 		return 0, 0, "", "", false
 	}
+	startIdx := 0
+	if skipCacheControl {
+		startIdx = lastCachedToolIndex(tools) + 1
+	}
+	var modifiedIndices []int
+	for i := startIdx; i < len(tools); i++ {
+		if hasPrunableSingleToolWithOptions(tools[i], compactDescs) {
+			modifiedIndices = append(modifiedIndices, i)
+		}
+	}
+	if len(modifiedIndices) == 0 {
+		return 0, 0, "", "", false
+	}
+	// Always prune on cloned tool entries first and commit back to caller's slice only
+	// after verifying positive token savings, so zero-gain or errored measurements
+	// never mutate the outbound request or falsely mark it adopted.
+	if !wantJSON {
+		beforeSubset := make([]any, len(modifiedIndices))
+		afterSubset := make([]any, len(modifiedIndices))
+		for k, idx := range modifiedIndices {
+			beforeSubset[k] = tools[idx]
+			clonedTool := cloneProxyJSONValue(tools[idx])
+			if !pruneSingleToolWithOptions(clonedTool, compactDescs) {
+				return 0, 0, "", "", false
+			}
+			afterSubset[k] = clonedTool
+		}
+		beforeRaw, beforeErr := marshalProxyValue(beforeSubset)
+		if beforeErr != nil {
+			return 0, 0, "", "", false
+		}
+		afterRaw, afterErr := marshalProxyValue(afterSubset)
+		if afterErr != nil {
+			return 0, 0, "", "", false
+		}
+		beforeTok := countProxyTokens(string(beforeRaw), encoding)
+		afterTok := countProxyTokens(string(afterRaw), encoding)
+		savedTok := beforeTok - afterTok
+		if savedTok <= 0 {
+			return 0, 0, "", "", false
+		}
+		if !cloneFirst {
+			for k, idx := range modifiedIndices {
+				tools[idx] = afterSubset[k]
+			}
+		}
+		return beforeTok, savedTok, "", "", true
+	}
+
 	beforeRaw, beforeErr := marshalProxyValue(tools)
 	if beforeErr != nil {
 		return 0, 0, "", "", false
 	}
-	// Always prune on a cloned copy first and commit back to caller's slice only
-	// after verifying positive token savings, so zero-gain or errored measurements
-	// never mutate the outbound request or falsely mark it adopted.
-	dec := json.NewDecoder(bytes.NewReader(beforeRaw))
-	dec.UseNumber()
-	var cloned []any
-	if err := dec.Decode(&cloned); err != nil || len(cloned) != len(tools) {
-		return 0, 0, "", "", false
-	}
-	if !pruneToolsListSchemasWithOptions(cloned, skipCacheControl, compactDescs) {
-		return 0, 0, "", "", false
+	cloned := make([]any, len(tools))
+	copy(cloned, tools)
+	for _, idx := range modifiedIndices {
+		clonedTool := cloneProxyJSONValue(tools[idx])
+		if !pruneSingleToolWithOptions(clonedTool, compactDescs) {
+			return 0, 0, "", "", false
+		}
+		cloned[idx] = clonedTool
 	}
 	afterRaw, afterErr := marshalProxyValue(cloned)
 	if afterErr != nil {
@@ -1027,10 +1130,7 @@ func measurePrunedToolsDetailsWithOptions(tools []any, cloneFirst, skipCacheCont
 	if !cloneFirst {
 		copy(tools, cloned)
 	}
-	if wantJSON {
-		return beforeTok, savedTok, beforeStr, afterStr, true
-	}
-	return beforeTok, savedTok, "", "", true
+	return beforeTok, savedTok, beforeStr, afterStr, true
 }
 
 func compactUnprotectedToolSchemas(protocol string, payload map[string]any, skipCacheControl bool) (int, bool) {

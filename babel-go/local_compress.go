@@ -513,6 +513,31 @@ func collapseUnmaskedInlineSpacesWithMask(line string, lineMask []bool) (string,
 	for lead < len(line) && (line[lead] == ' ' || line[lead] == '\t') {
 		lead++
 	}
+	if lead == len(line) {
+		return line, lineMask
+	}
+	// Fast-path when no unmasked tab, \u3000, consecutive/trailing space, or CJK-adjacent space exists.
+	needsSlow := false
+	for i := lead; i < len(line); i++ {
+		b := line[i]
+		if b == '\t' && !lineMask[i] {
+			needsSlow = true
+			break
+		}
+		if b == 0xE3 && i+2 < len(line) && line[i+1] == 0x80 && line[i+2] == 0x80 && isUnmaskedRange(lineMask, i, i+3) {
+			needsSlow = true
+			break
+		}
+		if b == ' ' && !lineMask[i] {
+			if i == lead || i+1 >= len(line) || line[i+1] == ' ' || line[i+1] == '\t' || line[i-1] >= 0x80 || line[i+1] >= 0x80 {
+				needsSlow = true
+				break
+			}
+		}
+	}
+	if !needsSlow {
+		return line, lineMask
+	}
 	var b strings.Builder
 	b.Grow(len(line))
 	outMask := make([]bool, 0, len(line))
@@ -562,6 +587,10 @@ func compactInlineJSONSpansWithMask(text string) (string, []bool, bool) {
 	}
 	skipMask, codeMask, fmEnd := buildLocalProtectionAndCodeMasks(text, true)
 	spans := findValidJSONSpansOutsideFences(text, skipMask, codeMask, fmEnd)
+	return compactInlineJSONSpansFromPrecomputed(text, skipMask, spans)
+}
+
+func compactInlineJSONSpansFromPrecomputed(text string, skipMask []bool, spans [][2]int) (string, []bool, bool) {
 	if len(spans) == 0 {
 		return text, skipMask, false
 	}
@@ -589,11 +618,19 @@ func compactInlineJSONSpansWithMask(text string) (string, []bool, bool) {
 // localCompressDeterministic 在毫秒内执行零 LLM、严格保真（避开代码围栏/引文/URL/字面量/数字/否定）
 // 的本地确定性压缩；仅当本地不变量全部通过且目标 Token 严格减少时才会采用。
 func localCompressDeterministic(original, encoding string, requiredKeywords []string) (compressed string, origTok, compTok int, changed bool) {
-	origCount, err := measureTokens(original, encoding)
-	if err != nil {
-		return original, 0, 0, false
+	return localCompressDeterministicWithPrecomputed(original, encoding, requiredKeywords, 0, false, nil, 0, nil)
+}
+
+func localCompressDeterministicWithPrecomputed(original, encoding string, requiredKeywords []string, preOrigTok int, hasPrecomputed bool, preSkipMask []bool, preFMEnd int, preJSONSpans [][2]int) (compressed string, origTok, compTok int, changed bool) {
+	if hasPrecomputed {
+		origTok = preOrigTok
+	} else {
+		origCount, err := measureTokens(original, encoding)
+		if err != nil {
+			return original, 0, 0, false
+		}
+		origTok = origCount.Tokens
 	}
-	origTok = origCount.Tokens
 
 	trimmed := strings.TrimSpace(original)
 	if trimmed == "" {
@@ -607,8 +644,8 @@ func localCompressDeterministic(original, encoding string, requiredKeywords []st
 		var buf bytes.Buffer
 		if json.Compact(&buf, []byte(trimmed)) == nil {
 			cand := buf.String()
-			if cand != "" && cand != original && len(checkDeterministicInvariants(original, cand, requiredKeywords)) == 0 {
-				if after, mErr := measureTokens(cand, encoding); mErr == nil && after.Tokens < origTok {
+			if cand != "" && cand != original {
+				if after, mErr := measureTokens(cand, encoding); mErr == nil && after.Tokens < origTok && len(checkDeterministicInvariants(original, cand, requiredKeywords)) == 0 {
 					return cand, origTok, after.Tokens, true
 				}
 			}
@@ -619,10 +656,18 @@ func localCompressDeterministic(original, encoding string, requiredKeywords []st
 	// 2) Prose / Markdown lossless pass with full literal mask protection.
 	// Never strip HTML comments (`<!-- ... -->`) in local_fast because LLM prompts
 	// routinely embed operational constraints/directives inside comment tags.
-	work, mask, _ := compactInlineJSONSpansWithMask(original)
+	var work string
+	var mask []bool
+	if hasPrecomputed {
+		work, mask, _ = compactInlineJSONSpansFromPrecomputed(original, preSkipMask, preJSONSpans)
+	} else {
+		work, mask, _ = compactInlineJSONSpansWithMask(original)
+	}
 	var fmEnd int
 	if mask == nil {
 		mask, _, fmEnd = buildLocalProtectionAndCodeMasks(work, false)
+	} else if hasPrecomputed && len(work) == len(original) {
+		fmEnd = preFMEnd
 	} else {
 		fmEnd = frontmatterEndOffset(work)
 	}
@@ -632,7 +677,7 @@ func localCompressDeterministic(original, encoding string, requiredKeywords []st
 		text  string
 		mask  []bool
 	}
-	var lines []rawLine
+	lines := make([]rawLine, 0, strings.Count(work, "\n")+1)
 	pos := 0
 	for pos <= len(work) {
 		relNL := strings.IndexByte(work[pos:], '\n')
@@ -796,11 +841,11 @@ func localCompressDeterministic(original, encoding string, requiredKeywords []st
 	if strings.TrimSpace(candidate) == "" || candidate == original {
 		return original, origTok, origTok, false
 	}
-	if len(checkDeterministicInvariants(original, candidate, requiredKeywords)) > 0 {
-		return original, origTok, origTok, false
-	}
 	afterCount, err := measureTokens(candidate, encoding)
 	if err != nil || afterCount.Tokens >= origTok {
+		return original, origTok, origTok, false
+	}
+	if len(checkDeterministicInvariants(original, candidate, requiredKeywords)) > 0 {
 		return original, origTok, origTok, false
 	}
 	return candidate, origTok, afterCount.Tokens, true
@@ -948,7 +993,7 @@ func compactEmbeddedJSONBlocks(text string) string {
 				}
 				if i >= fmEnd && !mask[i] && !mask[i+ws] {
 					jsonStart := i + ws
-					jsonEnd, steps, ok := scanBalancedJSONEndBudget(text, jsonStart, budget)
+					jsonEnd, steps, ok, onlyOpenPrefix := scanBalancedJSONEndBudgetDepth(text, jsonStart, budget)
 					budget -= steps
 					if ok {
 						after := jsonEnd
@@ -975,6 +1020,16 @@ func compactEmbeddedJSONBlocks(text string) string {
 								continue
 							}
 						}
+					} else if onlyOpenPrefix && steps > 1 {
+						targetLineStart := jsonStart + steps - 1
+						for targetLineStart > i && text[targetLineStart-1] != '\n' {
+							targetLineStart--
+						}
+						if targetLineStart > i {
+							out.WriteString(text[i:targetLineStart])
+							i = targetLineStart
+							continue
+						}
 					}
 				}
 			}
@@ -999,12 +1054,22 @@ func scanBalancedJSONEndBudget(text string, start, maxSteps int) (int, int, bool
 	return end, steps, ok
 }
 
+func scanBalancedJSONEndBudgetDepth(text string, start, maxSteps int) (int, int, bool, bool) {
+	end, steps, ok, _, onlyOpenPrefix := scanBalancedJSONEndBudgetStatusEx(text, start, maxSteps)
+	return end, steps, ok, onlyOpenPrefix
+}
+
 func scanBalancedJSONEndBudgetStatus(text string, start, maxSteps int) (int, int, bool, bool) {
+	end, steps, ok, limitHit, _ := scanBalancedJSONEndBudgetStatusEx(text, start, maxSteps)
+	return end, steps, ok, limitHit
+}
+
+func scanBalancedJSONEndBudgetStatusEx(text string, start, maxSteps int) (int, int, bool, bool, bool) {
 	if start >= len(text) || (text[start] != '{' && text[start] != '[') {
-		return 0, 0, false, false
+		return 0, 0, false, false, false
 	}
 	if maxSteps <= 0 {
-		return 0, 0, false, true
+		return 0, 0, false, true, false
 	}
 	limit := len(text)
 	truncatedByCap := false
@@ -1016,14 +1081,17 @@ func scanBalancedJSONEndBudgetStatus(text string, start, maxSteps int) (int, int
 		limit = start + maxSteps
 		truncatedByCap = true
 	}
-	stack := make([]byte, 0, 16)
+	var stackBuf [maxJSONScanDepth]byte
+	stack := stackBuf[:0]
 	inString := false
 	escaped := false
+	onlyOpenPrefix := true
 	steps := 0
 	for i := start; i < limit; i++ {
 		steps++
 		b := text[i]
 		if inString {
+			onlyOpenPrefix = false
 			if escaped {
 				escaped = false
 			} else if b == '\\' {
@@ -1035,32 +1103,43 @@ func scanBalancedJSONEndBudgetStatus(text string, start, maxSteps int) (int, int
 		}
 		switch b {
 		case '"':
+			onlyOpenPrefix = false
 			inString = true
 		case '{':
 			if len(stack) >= maxJSONScanDepth {
-				return 0, steps, false, true
+				return 0, steps, false, true, onlyOpenPrefix
 			}
 			stack = append(stack, '}')
 		case '[':
 			if len(stack) >= maxJSONScanDepth {
-				return 0, steps, false, true
+				return 0, steps, false, true, onlyOpenPrefix
 			}
 			stack = append(stack, ']')
 		case '}', ']':
+			onlyOpenPrefix = false
 			if len(stack) == 0 || stack[len(stack)-1] != b {
-				return 0, steps, false, false
+				return 0, steps, false, false, false
 			}
 			stack = stack[:len(stack)-1]
 			if len(stack) == 0 {
-				return i + 1, steps, true, false
+				return i + 1, steps, true, false, false
 			}
+		case ' ', '\t', '\r', '\n':
+		default:
+			onlyOpenPrefix = false
 		}
 	}
-	return 0, steps, false, truncatedByCap
+	return 0, steps, false, truncatedByCap, false
 }
 
 func stripANSIBaselineForToolResult(original string) string {
+	if !strings.Contains(original, "\x1b") {
+		return original
+	}
 	noCSI := localANSIEscapeRE.ReplaceAllString(original, "")
+	if !strings.Contains(noCSI, "\x1b]") {
+		return noCSI
+	}
 	return localANSIOSCRE.ReplaceAllStringFunc(noCSI, func(seq string) string {
 		if urls := localURLRE.FindAllString(seq, -1); len(urls) > 0 {
 			return " " + strings.Join(urls, " ") + " "
@@ -1523,7 +1602,10 @@ func localCompressToolResult(original, encoding string, requiredKeywords []strin
 		return original, 0, 0, false
 	}
 	baseline := stripANSIBaselineForToolResult(original)
-	cleanedANSI := localANSIEscapeRE.ReplaceAllString(localANSIOSCRE.ReplaceAllString(original, ""), "")
+	cleanedANSI := baseline
+	if strings.Contains(original, "\x1b]") {
+		cleanedANSI = localANSIEscapeRE.ReplaceAllString(localANSIOSCRE.ReplaceAllString(original, ""), "")
+	}
 	afterCR := resolveTerminalCRProgress(cleanedANSI)
 	withCR := compactEmbeddedJSONBlocks(afterCR)
 	enhanced := compactWideAlignedColumns(collapseRepeatedToolLines(compactDecorativeBannerLines(withCR)))
@@ -1546,6 +1628,13 @@ func localCompressToolResult(original, encoding string, requiredKeywords []strin
 	return original, origCount.Tokens, origCount.Tokens, false
 }
 
+var (
+	schemaChildMapKeys          = []string{"properties", "patternProperties", "dependentSchemas", "$defs", "definitions"}
+	schemaChildListKeys         = []string{"prefixItems", "anyOf", "oneOf", "allOf"}
+	prunableFalseBoolSchemaKeys = []string{"deprecated", "readOnly", "writeOnly", "uniqueItems", "nullable"}
+	prunableEmptyMapSchemaKeys  = []string{"$defs", "definitions"}
+)
+
 func visitSchemaChildren(node map[string]any, stopOnFirst bool, visit func(child map[string]any, propKey string) bool) bool {
 	matched := false
 	check := func(child map[string]any, key string) bool {
@@ -1555,10 +1644,12 @@ func visitSchemaChildren(node map[string]any, stopOnFirst bool, visit func(child
 		}
 		return false
 	}
-	if props, ok := node["properties"].(map[string]any); ok {
-		for k, rawChild := range props {
-			if child, ok := rawChild.(map[string]any); ok && check(child, k) {
-				return true
+	for _, mapKey := range schemaChildMapKeys {
+		if m, ok := node[mapKey].(map[string]any); ok {
+			for k, rawChild := range m {
+				if child, ok := rawChild.(map[string]any); ok && check(child, k) {
+					return true
+				}
 			}
 		}
 	}
@@ -1568,19 +1659,10 @@ func visitSchemaChildren(node map[string]any, stopOnFirst bool, visit func(child
 	if addl, ok := node["additionalProperties"].(map[string]any); ok && check(addl, "") {
 		return true
 	}
-	for _, combiner := range []string{"anyOf", "oneOf", "allOf"} {
-		if list, ok := node[combiner].([]any); ok {
+	for _, listKey := range schemaChildListKeys {
+		if list, ok := node[listKey].([]any); ok {
 			for _, rawItem := range list {
 				if itemMap, ok := rawItem.(map[string]any); ok && check(itemMap, "") {
-					return true
-				}
-			}
-		}
-	}
-	for _, defsKey := range []string{"$defs", "definitions"} {
-		if defs, ok := node[defsKey].(map[string]any); ok {
-			for k, rawDef := range defs {
-				if defMap, ok := rawDef.(map[string]any); ok && check(defMap, k) {
 					return true
 				}
 			}
@@ -1626,8 +1708,15 @@ func hasPrunableJSONSchemaNodeWithOptions(node map[string]any, propKey string, d
 	if reqs, ok := node["required"].([]any); ok && len(reqs) == 0 {
 		return true
 	}
-	if dep, ok := node["deprecated"].(bool); ok && !dep {
-		return true
+	for _, boolKey := range prunableFalseBoolSchemaKeys {
+		if v, ok := node[boolKey].(bool); ok && !v {
+			return true
+		}
+	}
+	for _, mapKey := range prunableEmptyMapSchemaKeys {
+		if m, ok := node[mapKey].(map[string]any); ok && len(m) == 0 {
+			return true
+		}
 	}
 	if comment, ok := node["$comment"].(string); ok && strings.TrimSpace(comment) == "" {
 		return true
@@ -1638,8 +1727,9 @@ func hasPrunableJSONSchemaNodeWithOptions(node map[string]any, propKey string, d
 }
 
 // compactJSONSchemaLossless prunes strictly zero-semantics schema boilerplate (empty
-// descriptions, empty examples arrays, titles identical to their property key, empty
-// required arrays, deprecated:false, and empty $comment) while preserving $schema
+// descriptions, empty examples arrays, empty titles, empty required arrays,
+// false-default flags like deprecated/readOnly/writeOnly/uniqueItems/nullable,
+// empty $defs/definitions maps, and empty $comment) while preserving $schema
 // dialect URIs and non-empty $comment guidance.
 func compactJSONSchemaLossless(schema map[string]any) bool {
 	return compactJSONSchemaNodeWithOptions(schema, "", 0, false)
@@ -1681,9 +1771,17 @@ func compactJSONSchemaNodeWithOptions(node map[string]any, propKey string, depth
 		delete(node, "required")
 		mutated = true
 	}
-	if dep, ok := node["deprecated"].(bool); ok && !dep {
-		delete(node, "deprecated")
-		mutated = true
+	for _, boolKey := range prunableFalseBoolSchemaKeys {
+		if v, ok := node[boolKey].(bool); ok && !v {
+			delete(node, boolKey)
+			mutated = true
+		}
+	}
+	for _, mapKey := range prunableEmptyMapSchemaKeys {
+		if m, ok := node[mapKey].(map[string]any); ok && len(m) == 0 {
+			delete(node, mapKey)
+			mutated = true
+		}
 	}
 	if comment, ok := node["$comment"].(string); ok && strings.TrimSpace(comment) == "" {
 		delete(node, "$comment")
@@ -1697,91 +1795,75 @@ func compactJSONSchemaNodeWithOptions(node map[string]any, propKey string, depth
 	return mutated
 }
 
-// localCompactToolDescription losslessly trims redundant whitespace and blank lines
-// inside tool schema descriptions while preserving code fences, inline backticks,
+// localCompactToolDescription losslessly trims redundant whitespace, blank lines,
+// inline JSON whitespace, ATX heading suffixes, and safe boilerplate lead-ins/phrases
+// inside tool schema descriptions while preserving code blocks, inline backticks,
 // and all literal invariants.
 func localCompactToolDescription(desc string) (string, bool) {
 	if strings.TrimSpace(desc) == "" || strings.ContainsAny(desc, "├└│") {
 		return desc, false
 	}
-	mask := buildLocalProtectionMask(desc)
-	var b strings.Builder
-	b.Grow(len(desc))
-	atLineStart := true
-	pendingSpace := false
-	newlineRun := 0
-	for i := 0; i < len(desc); {
-		if i < len(mask) && mask[i] {
-			if newlineRun > 0 {
-				b.WriteByte('\n')
-				newlineRun = 0
-			}
-			if pendingSpace && !atLineStart {
-				b.WriteByte(' ')
-			}
-			pendingSpace = false
-			b.WriteByte(desc[i])
-			atLineStart = desc[i] == '\n'
-			i++
-			continue
-		}
-		ch := desc[i]
-		if ch == '\r' {
-			i++
-			continue
-		}
-		if ch == '\n' {
-			pendingSpace = false
-			if b.Len() > 0 {
-				newlineRun++
-			}
-			atLineStart = true
-			i++
-			continue
-		}
-		if ch == ' ' || ch == '\t' {
-			if atLineStart {
-				lead := i
-				for lead < len(desc) && (desc[lead] == ' ' || desc[lead] == '\t') {
-					lead++
-				}
-				lineEnd := lead
-				for lineEnd < len(desc) && desc[lineEnd] != '\n' && desc[lineEnd] != '\r' {
-					lineEnd++
-				}
-				if lead > i && localListPrefixRE.MatchString(desc[lead:lineEnd]) && isUnmaskedRange(mask, i, lead) {
-					if newlineRun > 0 {
-						b.WriteByte('\n')
-						newlineRun = 0
-					}
-					b.WriteString(desc[i:lead])
-					atLineStart = false
-					i = lead
-					continue
-				}
-			} else {
-				pendingSpace = true
-			}
-			i++
-			continue
-		}
-		if newlineRun > 0 {
-			b.WriteByte('\n')
-			newlineRun = 0
-		}
-		if pendingSpace && !atLineStart {
-			b.WriteByte(' ')
-		}
-		pendingSpace = false
-		atLineStart = false
-		_, sz := utf8.DecodeRuneInString(desc[i:])
-		if sz <= 0 {
-			sz = 1
-		}
-		b.WriteString(desc[i : i+sz])
-		i += sz
+	work, mask, _ := compactInlineJSONSpansWithMask(desc)
+	if mask == nil {
+		mask = buildLocalProtectionMask(work)
 	}
-	out := strings.Trim(b.String(), "\r\n")
+	if len(mask) != len(work) {
+		return desc, false
+	}
+	outLines := make([]string, 0, strings.Count(work, "\n")+1)
+	pos := 0
+	for pos <= len(work) {
+		relNL := strings.IndexByte(work[pos:], '\n')
+		end := len(work)
+		if relNL >= 0 {
+			end = pos + relNL
+		}
+		contentEnd := end
+		if contentEnd > pos && work[contentEnd-1] == '\r' && !mask[contentEnd-1] {
+			contentEnd--
+		}
+		lineText := work[pos:contentEnd]
+		lineMask := mask[pos:contentEnd]
+		nlMasked := end < len(work) && mask[end]
+
+		if strings.TrimSpace(lineText) == "" && isUnmaskedRange(lineMask, 0, len(lineMask)) && !nlMasked {
+			if relNL < 0 {
+				break
+			}
+			pos = end + 1
+			continue
+		}
+
+		tEnd := len(lineText)
+		for tEnd > 0 && (lineText[tEnd-1] == ' ' || lineText[tEnd-1] == '\t') && !lineMask[tEnd-1] {
+			tEnd--
+		}
+		lineText = lineText[:tEnd]
+		lineMask = lineMask[:tEnd]
+
+		lead := 0
+		for lead < len(lineText) && (lineText[lead] == ' ' || lineText[lead] == '\t') && !lineMask[lead] {
+			lead++
+		}
+		if lead > 0 && !localListPrefixRE.MatchString(lineText[lead:]) {
+			lineText = lineText[lead:]
+			lineMask = lineMask[lead:]
+		}
+
+		formatted := compactUnmaskedATXHeading(lineText, lineMask)
+		if len(formatted) != len(lineText) {
+			lineMask = lineMask[:len(formatted)]
+		}
+		collapsed, collapsedMask := collapseUnmaskedInlineSpacesWithMask(formatted, lineMask)
+		cleaned := stripUnmaskedBoilerplate(collapsed, collapsedMask)
+		outLines = append(outLines, cleaned)
+
+		if relNL < 0 {
+			break
+		}
+		pos = end + 1
+	}
+	out := strings.Trim(strings.Join(outLines, "\n"), "\r\n")
 	if out == "" || out == desc {
 		return desc, false
 	}

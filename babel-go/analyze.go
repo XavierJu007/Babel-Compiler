@@ -113,6 +113,9 @@ func findCodeAndFrontmatterMasks(text string) (codeMask []bool, fmEnd int) {
 }
 
 func findValidJSONSpansOutsideFences(text string, skipMask, codeMask []bool, fmEnd int) [][2]int {
+	if !strings.Contains(text, "{") && !strings.Contains(text, "[") {
+		return nil
+	}
 	var spans [][2]int
 	budget := jsonDocScanBudget(len(text))
 	for i := 0; i < len(text); {
@@ -132,9 +135,17 @@ func findValidJSONSpansOutsideFences(text string, skipMask, codeMask []bool, fmE
 		if budget <= 0 {
 			break
 		}
-		end, steps, ok := scanBalancedJSONEndBudget(text, i, budget)
+		end, steps, ok, onlyOpenPrefix := scanBalancedJSONEndBudgetDepth(text, i, budget)
 		budget -= steps
-		if !ok || end-i < 4 || maskHasAnyTrue(codeMask, i, end) {
+		if !ok {
+			if onlyOpenPrefix && steps > 1 {
+				i += steps - 1
+			} else {
+				i++
+			}
+			continue
+		}
+		if end-i < 4 || maskHasAnyTrue(codeMask, i, end) {
 			i++
 			continue
 		}
@@ -222,17 +233,36 @@ func measureLiteralComposition(text, encoding string) LiteralComposition {
 	if err != nil || origCount.Tokens <= 0 {
 		return LiteralComposition{}
 	}
-	origTok := origCount.Tokens
-	protMask, codeMask, fmEnd := buildLocalProtectionAndCodeMasks(text, true)
-	if len(protMask) != len(text) {
+	comp, _, _, _ := measureLiteralCompositionWithPrecomputed(text, encoding, origCount.Tokens, false)
+	return comp
+}
+
+func measureLiteralCompositionWithPrecomputed(text, encoding string, origTok int, keepLocalMasks bool) (comp LiteralComposition, localMask []bool, fmEnd int, jsonSpans [][2]int) {
+	if origTok <= 0 {
+		return LiteralComposition{}, nil, 0, nil
+	}
+	baseMask, codeMask, fmEnd := buildLocalProtectionAndCodeMasks(text, true)
+	jsonSpans = findValidJSONSpansOutsideFences(text, baseMask, codeMask, fmEnd)
+
+	var protMask []bool
+	if keepLocalMasks && len(baseMask) == len(text) {
 		protMask = make([]bool, len(text))
+		copy(protMask, baseMask)
+	} else {
+		protMask = baseMask
+		if len(protMask) != len(text) {
+			protMask = make([]bool, len(text))
+		}
 	}
 	markMaskSpan(protMask, 0, fmEnd)
 
-	jsonMask := make([]bool, len(text))
-	for _, span := range findValidJSONSpansOutsideFences(text, protMask, codeMask, fmEnd) {
-		markMaskSpan(jsonMask, span[0], span[1])
-		markMaskSpan(protMask, span[0], span[1])
+	var jsonMask []bool
+	if len(jsonSpans) > 0 {
+		jsonMask = make([]bool, len(text))
+		for _, span := range jsonSpans {
+			markMaskSpan(jsonMask, span[0], span[1])
+			markMaskSpan(protMask, span[0], span[1])
+		}
 	}
 
 	techMask := make([]bool, len(text))
@@ -265,7 +295,10 @@ func measureLiteralComposition(text, encoding string) LiteralComposition {
 	}
 
 	codeTok := measureMaskTokens(text, codeMask, encoding)
-	jsonTok := measureMaskTokens(text, jsonMask, encoding)
+	jsonTok := 0
+	if len(jsonSpans) > 0 {
+		jsonTok = measureMaskTokens(text, jsonMask, encoding)
+	}
 	techTok := measureMaskTokens(text, techMask, encoding)
 	protTok := measureMaskTokens(text, protMask, encoding)
 
@@ -284,7 +317,7 @@ func measureLiteralComposition(text, encoding string) LiteralComposition {
 	proseTok := origTok - protTok
 	protRatio := math.Round(float64(protTok)/float64(origTok)*1000.0) / 1000.0
 	jsonRatio := math.Round(float64(jsonTok)/float64(origTok)*1000.0) / 1000.0
-	return LiteralComposition{
+	comp = LiteralComposition{
 		OriginalTokens:  origTok,
 		ProtectedTokens: protTok,
 		JSONTokens:      jsonTok,
@@ -294,6 +327,10 @@ func measureLiteralComposition(text, encoding string) LiteralComposition {
 		ProtectedRatio:  protRatio,
 		JSONRatio:       jsonRatio,
 	}
+	if keepLocalMasks {
+		return comp, baseMask, fmEnd, jsonSpans
+	}
+	return comp, nil, fmEnd, nil
 }
 
 func isLiteralDominatedForAuto(comp LiteralComposition) bool {
@@ -373,10 +410,10 @@ func analyzePrompt(text, encoding string, p *Profile) (PromptAnalysis, error) {
 	origChars := utf8.RuneCountInString(text)
 	lines := strings.Count(text, "\n") + 1
 
-	comp := measureLiteralComposition(text, enc)
+	comp, localMask, fmEnd, jsonSpans := measureLiteralCompositionWithPrecomputed(text, enc, origTok, true)
 	protTok, protRatio, proseTok := comp.ProtectedTokens, comp.ProtectedRatio, comp.ProseTokens
 
-	_, _, localTok, localChanged := localCompressDeterministic(text, enc, nil)
+	_, _, localTok, localChanged := localCompressDeterministicWithPrecomputed(text, enc, nil, origTok, true, localMask, fmEnd, jsonSpans)
 	if !localChanged || localTok >= origTok {
 		localTok = origTok
 		localChanged = false

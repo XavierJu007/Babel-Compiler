@@ -459,3 +459,254 @@ func BenchmarkProxyLocalDeterministic(b *testing.B) {
 		}
 	})
 }
+
+func TestCompactJSONSchemaNewRulesAndToolDescriptionEnhancements(t *testing.T) {
+	// 1. Traverse prefixItems, patternProperties, dependentSchemas and prune new zero-semantics defaults.
+	schema := map[string]any{
+		"type":        "object",
+		"readOnly":    false,
+		"writeOnly":   false,
+		"nullable":    false,
+		"$defs":       map[string]any{},
+		"definitions": map[string]any{},
+		"prefixItems": []any{
+			map[string]any{"type": "string", "readOnly": false, "title": ""},
+			map[string]any{"type": "integer", "writeOnly": true},
+		},
+		"patternProperties": map[string]any{
+			"^meta_": map[string]any{"type": "array", "uniqueItems": false, "examples": []any{}},
+		},
+		"dependentSchemas": map[string]any{
+			"auth_token": map[string]any{
+				"type":     "object",
+				"nullable": false,
+				"$defs":    map[string]any{"NonEmpty": map[string]any{"type": "string", "readOnly": false}},
+			},
+		},
+		"properties": map[string]any{
+			"tags": map[string]any{"type": "array", "uniqueItems": true, "readOnly": true, "writeOnly": true, "nullable": true},
+		},
+	}
+
+	if !hasPrunableJSONSchema(schema) {
+		t.Fatalf("expected hasPrunableJSONSchema to detect prunable fields in new schema keywords")
+	}
+	if !compactJSONSchemaLossless(schema) {
+		t.Fatalf("expected compactJSONSchemaLossless to mutate schema")
+	}
+	if hasPrunableJSONSchema(schema) {
+		t.Fatalf("expected no remaining prunable fields after compaction, got %#v", schema)
+	}
+
+	for _, deleted := range []string{"readOnly", "writeOnly", "nullable", "$defs", "definitions"} {
+		if _, exists := schema[deleted]; exists {
+			t.Fatalf("expected zero-semantics %q to be pruned from root schema", deleted)
+		}
+	}
+	p0 := schema["prefixItems"].([]any)[0].(map[string]any)
+	if _, exists := p0["readOnly"]; exists {
+		t.Fatalf("expected prefixItems[0].readOnly=false to be pruned")
+	}
+	if _, exists := p0["title"]; exists {
+		t.Fatalf("expected prefixItems[0].title='' to be pruned")
+	}
+	p1 := schema["prefixItems"].([]any)[1].(map[string]any)
+	if wo, _ := p1["writeOnly"].(bool); !wo {
+		t.Fatalf("expected prefixItems[1].writeOnly=true to be preserved")
+	}
+	pp := schema["patternProperties"].(map[string]any)["^meta_"].(map[string]any)
+	if _, exists := pp["uniqueItems"]; exists {
+		t.Fatalf("expected patternProperties uniqueItems=false to be pruned")
+	}
+	ds := schema["dependentSchemas"].(map[string]any)["auth_token"].(map[string]any)
+	if _, exists := ds["nullable"]; exists {
+		t.Fatalf("expected dependentSchemas nullable=false to be pruned")
+	}
+	nonEmptyDefs := ds["$defs"].(map[string]any)
+	if _, exists := nonEmptyDefs["NonEmpty"].(map[string]any)["readOnly"]; exists {
+		t.Fatalf("expected child readOnly=false inside non-empty $defs to be pruned")
+	}
+	tags := schema["properties"].(map[string]any)["tags"].(map[string]any)
+	for _, preserved := range []string{"uniqueItems", "readOnly", "writeOnly", "nullable"} {
+		if v, _ := tags[preserved].(bool); !v {
+			t.Fatalf("expected %q=true to be preserved", preserved)
+		}
+	}
+
+	// Clean schema with only positive flags and non-empty $defs must NOT trigger pruning.
+	cleanOnly := map[string]any{
+		"type":        "object",
+		"readOnly":    true,
+		"writeOnly":   true,
+		"uniqueItems": true,
+		"nullable":    true,
+		"$defs":       map[string]any{"Item": map[string]any{"type": "string"}},
+	}
+	if hasPrunableJSONSchema(cleanOnly) || compactJSONSchemaLossless(cleanOnly) {
+		t.Fatalf("expected clean schema with true flags and non-empty $defs not to be pruned")
+	}
+
+	// 2. localCompactToolDescription applies inline JSON compaction, boilerplate removal, and ATX heading compaction safely.
+	richDesc := strings.Join([]string{
+		"## Usage Guide ##",
+		"",
+		"Please note that   every request must pass `timeout <= 3s`   in order to   avoid retries.",
+		"Example payload:",
+		`{"mode": "fast", "retries": 2, "strict": true}`,
+		"```json",
+		"{",
+		`  "keep_fence": true`,
+		"}",
+		"```",
+		"Keep `\"Please note that  \"` literal and `in order to` code intact.",
+	}, "\n")
+	compDesc, changed := localCompactToolDescription(richDesc)
+	if !changed {
+		t.Fatalf("expected rich tool description to compact")
+	}
+	for _, want := range []string{
+		"## Usage Guide\n",
+		"every request must pass `timeout <= 3s` to avoid retries.",
+		`{"mode":"fast","retries":2,"strict":true}`,
+		"```json\n{\n  \"keep_fence\": true\n}\n```",
+		"Keep `\"Please note that  \"` literal and `in order to` code intact.",
+	} {
+		if !strings.Contains(compDesc, want) {
+			t.Fatalf("missing %q in compacted description:\n%s", want, compDesc)
+		}
+	}
+	if strings.Contains(compDesc, "## Usage Guide ##") || strings.Contains(compDesc, "Please note that   every") {
+		t.Fatalf("expected ATX suffix and unmasked boilerplate to be stripped, got:\n%s", compDesc)
+	}
+
+	// 3. measurePrunedToolsDetailsWithOptions with mixed cached, clean, and dirty tools (wantJSON=false vs true).
+	makeMixedTools := func() []any {
+		return []any{
+			map[string]any{
+				"type":          "function",
+				"cache_control": map[string]any{"type": "ephemeral"},
+				"function": map[string]any{
+					"name": "cached_dirty",
+					"parameters": map[string]any{
+						"type":     "object",
+						"readOnly": false,
+					},
+				},
+			},
+			map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name": "clean_tool",
+					"parameters": map[string]any{
+						"type":       "object",
+						"properties": map[string]any{"id": map[string]any{"type": "string"}},
+					},
+				},
+			},
+			map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name": "dirty_tool",
+					"parameters": map[string]any{
+						"type":        "object",
+						"readOnly":    false,
+						"writeOnly":   false,
+						"nullable":    false,
+						"$defs":       map[string]any{},
+						"definitions": map[string]any{},
+						"properties":  map[string]any{"id": map[string]any{"type": "string"}},
+					},
+				},
+			},
+		}
+	}
+
+	toolsClone := makeMixedTools()
+	origNoJSON, savedNoJSON, bJSON, aJSON, okNoJSON := measurePrunedToolsDetailsWithOptions(toolsClone, true, true, false, "o200k_base", false)
+	if !okNoJSON || savedNoJSON <= 0 || origNoJSON <= savedNoJSON || bJSON != "" || aJSON != "" {
+		t.Fatalf("unexpected wantJSON=false result: ok=%v orig=%d saved=%d bJSON=%q aJSON=%q", okNoJSON, origNoJSON, savedNoJSON, bJSON, aJSON)
+	}
+	// cloneFirst=true must not mutate toolsClone[2].
+	dirtyParamsClone := toolsClone[2].(map[string]any)["function"].(map[string]any)["parameters"].(map[string]any)
+	if _, exists := dirtyParamsClone["readOnly"]; !exists {
+		t.Fatalf("expected cloneFirst=true not to mutate caller's dirty tool")
+	}
+
+	toolsMut := makeMixedTools()
+	origMut, savedMut, _, _, okMut := measurePrunedToolsDetailsWithOptions(toolsMut, false, true, false, "o200k_base", false)
+	if !okMut || origMut != origNoJSON || savedMut != savedNoJSON {
+		t.Fatalf("expected cloneFirst=false to report identical subset counts (%d,%d), got (%d,%d)", origNoJSON, savedNoJSON, origMut, savedMut)
+	}
+	cachedParams := toolsMut[0].(map[string]any)["function"].(map[string]any)["parameters"].(map[string]any)
+	if _, exists := cachedParams["readOnly"]; !exists {
+		t.Fatalf("expected cache_control tool to remain untouched")
+	}
+	mutatedParams := toolsMut[2].(map[string]any)["function"].(map[string]any)["parameters"].(map[string]any)
+	if _, exists := mutatedParams["readOnly"]; exists {
+		t.Fatalf("expected dirty tool to be pruned in-place when cloneFirst=false")
+	}
+
+	toolsJSON := makeMixedTools()
+	origFull, savedFull, fullBefore, fullAfter, okFull := measurePrunedToolsDetailsWithOptions(toolsJSON, false, true, false, "o200k_base", true)
+	if !okFull || savedFull <= 0 || origFull <= origMut || fullBefore == "" || fullAfter == "" || !json.Valid([]byte(fullBefore)) || !json.Valid([]byte(fullAfter)) {
+		t.Fatalf("unexpected wantJSON=true result: ok=%v origFull=%d origSub=%d saved=%d", okFull, origFull, origMut, savedFull)
+	}
+}
+
+func TestCollapseUnmaskedInlineSpacesFastPathAndToolResultANSIFastPath(t *testing.T) {
+	// Fast-path vs slow-path parity across edge cases.
+	cases := []struct {
+		line string
+		mask []bool
+		want string
+	}{
+		{"plain single space words", make([]bool, len("plain single space words")), "plain single space words"},
+		{"  indented single space", make([]bool, len("  indented single space")), "  indented single space"},
+		{"trailing space ", make([]bool, len("trailing space ")), "trailing space"},
+		{"double  space", make([]bool, len("double  space")), "double space"},
+		{"tab\tsep", make([]bool, len("tab\tsep")), "tab sep"},
+		{"ideographic\u3000space", make([]bool, len("ideographic\u3000space")), "ideographic space"},
+		{"中文， 测试", make([]bool, len("中文， 测试")), "中文，测试"},
+		{"测试 ，中文", make([]bool, len("测试 ，中文")), "测试，中文"},
+	}
+	for _, tc := range cases {
+		got, gotMask := collapseUnmaskedInlineSpacesWithMask(tc.line, tc.mask)
+		if got != tc.want {
+			t.Fatalf("line=%q got=%q want=%q", tc.line, got, tc.want)
+		}
+		if len(gotMask) != len(got) {
+			t.Fatalf("mask length mismatch for %q: got=%d len=%d", tc.line, len(gotMask), len(got))
+		}
+	}
+
+	// Masked tab/double-space must stay untouched on fast-path or slow-path.
+	maskedLine := "keep \"a  b\tc\" end"
+	masked := make([]bool, len(maskedLine))
+	for i := strings.Index(maskedLine, `"`); i <= strings.LastIndex(maskedLine, `"`); i++ {
+		masked[i] = true
+	}
+	gotMasked, _ := collapseUnmaskedInlineSpacesWithMask(maskedLine, masked)
+	if gotMasked != maskedLine {
+		t.Fatalf("expected masked spaces/tabs preserved, got %q", gotMasked)
+	}
+
+	// localCompressToolResult without \x1b, with CSI-only, and with OSC URLs.
+	noANSI := "{\n  \"ok\": true,\n  \"count\": 7,\n  \"note\": \"plain json without escape codes\"\n}"
+	outNoANSI, _, _, chNoANSI := localCompressToolResult(noANSI, "o200k_base", nil)
+	if !chNoANSI || outNoANSI != `{"ok":true,"count":7,"note":"plain json without escape codes"}` {
+		t.Fatalf("unexpected no-ANSI result: ch=%v out=%q", chNoANSI, outNoANSI)
+	}
+
+	csiOnly := "\x1b[32m{\n  \"ok\": true,\n  \"count\": 8,\n  \"note\": \"csi color codes only\"\n}\x1b[0m"
+	outCSI, _, _, chCSI := localCompressToolResult(csiOnly, "o200k_base", nil)
+	if !chCSI || outCSI != `{"ok":true,"count":8,"note":"csi color codes only"}` {
+		t.Fatalf("unexpected CSI-only result: ch=%v out=%q", chCSI, outCSI)
+	}
+
+	// OSC hyperlink containing a URL not repeated in visible text must be blocked by baseline invariant.
+	oscURL := "\x1b]8;;https://secret.example.com/run/42\x07{\n  \"ok\": true,\n  \"count\": 9,\n  \"note\": \"osc link\"\n}\x1b]8;;\x07"
+	outOSC, _, _, chOSC := localCompressToolResult(oscURL, "o200k_base", nil)
+	if chOSC || outOSC != oscURL {
+		t.Fatalf("expected OSC URL invariant to prevent silent URL drop, got ch=%v out=%q", chOSC, outOSC)
+	}
+}

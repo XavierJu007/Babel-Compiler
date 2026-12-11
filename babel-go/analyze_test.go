@@ -198,3 +198,86 @@ func TestCLIAnalyzeBoundedRegularFileRejectsSymlinksAndOversizedFiles(t *testing
 		})
 	}
 }
+
+func TestAnalyzePromptPrecomputedAndPathologicalJSONPrefix(t *testing.T) {
+	isolateDomainIntegration(t)
+
+	samples := []string{
+		"Always verify invariants before editing any API route and never commit secrets.",
+		strings.Join([]string{
+			"---",
+			"owner: ops",
+			"---",
+			"## Rules ##",
+			"",
+			"Please note that   every request must check `verifySig(req)`   in order to   avoid errors.",
+			"```go",
+			"func ok() bool { return true }",
+			"```",
+			`{"service": "orders", "max_retries": 3, "strict": true}`,
+		}, "\n"),
+		"\x1b[32m{\n  \"status\": \"ok\",\n  \"count\": 12\n}\x1b[0m",
+	}
+
+	for _, sample := range samples {
+		res, err := analyzePrompt(sample, "o200k_base", nil)
+		if err != nil {
+			t.Fatalf("analyzePrompt failed: %v", err)
+		}
+		comp := measureLiteralComposition(sample, "o200k_base")
+		_, _, localTok, localChanged := localCompressDeterministic(sample, "o200k_base", nil)
+		if res.OriginalTokens != comp.OriginalTokens || res.ProtectedTokens != comp.ProtectedTokens || res.JSONTokens != comp.JSONTokens || res.ProseTokens != comp.ProseTokens {
+			t.Fatalf("composition mismatch: analyze=%+v vs measureLiteralComposition=%+v", res, comp)
+		}
+		if res.LocalFastChanged != localChanged || (localChanged && res.LocalFastTokens != localTok) {
+			t.Fatalf("local_fast mismatch: analyze=(%v,%d) vs localCompressDeterministic=(%v,%d)", res.LocalFastChanged, res.LocalFastTokens, localChanged, localTok)
+		}
+	}
+
+	// Ensure valid JSON immediately following a >=maxJSONScanDepth unclosed prefix is still discovered.
+	exact64 := strings.Repeat("{", maxJSONScanDepth) + `{"ok": true, "n": 1}`
+	spans64 := findValidJSONSpansOutsideFences(exact64, nil, nil, 0)
+	if len(spans64) != 1 || exact64[spans64[0][0]:spans64[0][1]] != `{"ok": true, "n": 1}` {
+		t.Fatalf("expected valid JSON after %d unclosed '{' to be found, got %+v", maxJSONScanDepth, spans64)
+	}
+
+	deepBrackets := strings.Repeat("[\n", maxJSONScanDepth*2+5) + "note\n{\n  \"ok\": true,\n  \"count\": 2\n}\nend"
+	compacted := compactEmbeddedJSONBlocks(deepBrackets)
+	if !strings.Contains(compacted, `{"ok":true,"count":2}`) {
+		t.Fatalf("expected embedded JSON after deep unclosed '[' prefix to compact, got %q", compacted)
+	}
+}
+
+func BenchmarkAnalyzePrompt(b *testing.B) {
+	doc := strings.Join([]string{
+		"---",
+		"owner:   platform-ops",
+		"version: 2",
+		"---",
+		"",
+		"## Deployment Rules ##",
+		"",
+		"Please note that   every request must check `verifySig(req)`   in order to   avoid errors.",
+		"Run audit logs on a daily basis and keep p99 <= 450ms for https://api.example.com/v1/health.",
+		"",
+		"```go",
+		"func check(id string) bool { return id != \"\" }",
+		"```",
+		"",
+		`{"service": "orders", "max_retries": 3, "strict": true}`,
+	}, "\n")
+	doc = doc + "\n" + strings.Repeat("As a reminder,   verify checksum SHA256   prior to   deploying   at this point in time.\n", 4)
+	prof := Profile{
+		TokenEncoding:          "o200k_base",
+		CompilerInputUSDPer1M:  0.14,
+		CompilerOutputUSDPer1M: 0.28,
+		ConsumerInputUSDPer1M:  3.0,
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := analyzePrompt(doc, "o200k_base", &prof); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
