@@ -18,6 +18,8 @@ services:
     environment:
       # Optional: allow custom LAN reverse-proxy / mDNS hostnames (comma-separated, no wildcard *)
       # BABEL_ALLOWED_HOSTS: "babel.lan,myserver.local"
+      # Optional: require Authorization: Bearer / X-Babel-Auth-Token on /api/* management endpoints:
+      # BABEL_AUTH_TOKEN: "${BABEL_AUTH_TOKEN:-}"
       # Start risk-free by forwarding requests unchanged while measuring ROI:
       # BABEL_PROXY_DRY_RUN: "true"
       # Compiler / auditor configuration (or omit and configure via the Web UI):
@@ -25,7 +27,9 @@ services:
       # BABEL_API_KEY: "${BABEL_API_KEY:-}"
       # BABEL_MODEL: "gpt-4o-mini"
       # BABEL_UPSTREAM_URL: "https://api.openai.com"
-      BABEL_PROXY_SKIP_CACHE_CONTROL: "false"
+      # Prompt Cache protection (skip rewriting cache_control / prompt_cache_key / cachedContent)
+      # is enabled by default; uncomment only if you intentionally want to rewrite cached prefixes:
+      # BABEL_PROXY_SKIP_CACHE_CONTROL: "false"
 
 volumes:
   babel-data:

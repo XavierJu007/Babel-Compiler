@@ -817,3 +817,164 @@ func TestCLIStrictGateRecoversFromStaleFailedCache(t *testing.T) {
 		t.Fatalf("expected [Cache: HIT] on healed run, got %q", stderr.String())
 	}
 }
+
+func TestCLISaveConfigRejectsUnsafeUpstreamURL(t *testing.T) {
+	isolateDomainIntegration(t)
+
+	seed := Config{
+		ActiveProfile: "default",
+		Profiles: map[string]Profile{
+			"default": {Name: "default", APIKey: "k-def", BaseURL: "https://api.example.invalid/v1", Model: "m-def", UpstreamURL: "https://safe.example.invalid/v1"},
+		},
+	}
+	if err := writeConfigFile(seed); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(configPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, badURL := range []string{
+		"http://169.254.169.254/latest/meta-data",
+		"http://remote.example.invalid/v1",
+		"file:///etc/passwd",
+	} {
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{
+			"-profile", "default",
+			"-upstream-url", badURL,
+			"-save-config",
+		}, strings.NewReader(""), true, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("expected save-config to reject %q, got code=%d stderr=%s", badURL, code, stderr.String())
+		}
+	}
+	after, err := os.ReadFile(configPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatalf("rejected -upstream-url mutated config file")
+	}
+
+	// Partial save without -upstream-url preserves pre-existing UpstreamURL.
+	legacyCfg := Config{
+		ActiveProfile: "legacy",
+		Profiles: map[string]Profile{
+			"legacy": {Name: "legacy", APIKey: "k-leg", BaseURL: "https://api.example.invalid/v1", Model: "m-old", UpstreamURL: "http://consumer.invalid/v1"},
+		},
+	}
+	if err := writeConfigFile(legacyCfg); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"-profile", "legacy", "-model", "m-new", "-save-config"}, strings.NewReader(""), true, &stdout, &stderr); code != 0 {
+		t.Fatalf("partial save without -upstream-url failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if got := loadConfig().Profiles["legacy"]; got.Model != "m-new" || got.UpstreamURL != "http://consumer.invalid/v1" {
+		t.Fatalf("partial save unexpected profile state: %+v", got)
+	}
+}
+
+func TestCLIListProfilesSanitizesURLCredentials(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	const (
+		userSecret   = "userinfo-secret-999"
+		baseKey      = "AIzaBaseSecretQuery111"
+		upURLKey     = "tok-upstream-url-222"
+		openAIKey    = "sk-openai-query-333"
+		anthropicKey = "ant-query-444"
+		geminiKey    = "AIzaGeminiQuery555"
+	)
+	seed := Config{
+		ActiveProfile: "credprof",
+		Profiles: map[string]Profile{
+			"credprof": {
+				Name:              "credprof",
+				APIKey:            "env:BABEL_UNUSED_KEY",
+				BaseURL:           "https://alice:" + userSecret + "@compiler.example.invalid/openai/v1?api-version=2024-02-01&key=" + baseKey,
+				UpstreamURL:       "https://bob:" + userSecret + "@up.example.invalid/v1?token=" + upURLKey,
+				UpstreamOpenAI:    "https://openai.example.invalid/v1?api_key=" + openAIKey,
+				UpstreamAnthropic: "https://anthropic.example.invalid?x-api-key=" + anthropicKey,
+				UpstreamGemini:    "https://generativelanguage.googleapis.com?key=" + geminiKey,
+				Model:             "gpt-4o-mini",
+			},
+		},
+	}
+	if err := writeConfigFile(seed); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, args := range [][]string{{"-list-profiles"}, {"-list-profiles", "-json"}} {
+		var stdout, stderr bytes.Buffer
+		code := runCLI(args, strings.NewReader(""), true, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("%v exit=%d stderr=%s", args, code, stderr.String())
+		}
+		out := stdout.String()
+		for _, leaked := range []string{userSecret, baseKey, upURLKey, openAIKey, anthropicKey, geminiKey} {
+			if strings.Contains(out, leaked) {
+				t.Fatalf("%v leaked URL credential %q in output:\n%s", args, leaked, out)
+			}
+		}
+		if !strings.Contains(out, "api-version=2024-02-01") {
+			t.Fatalf("%v stripped benign query param api-version:\n%s", args, out)
+		}
+	}
+}
+
+func TestCLILanFlagIgnoresEnvServeAddrFallback(t *testing.T) {
+	t.Setenv("BABEL_SERVE_ADDR", "127.0.0.1:8080")
+	if got := resolveCLIServePreferredAddr("", false, true); got != "" {
+		t.Fatalf("resolveCLIServePreferredAddr with -lan and BABEL_SERVE_ADDR = %q; want empty", got)
+	}
+	if got := resolveCLIServePreferredAddr("", false, false); got != "127.0.0.1:8080" {
+		t.Fatalf("resolveCLIServePreferredAddr without -lan = %q; want 127.0.0.1:8080", got)
+	}
+	if got := resolveCLIServePreferredAddr("0.0.0.0:18080", true, true); got != "0.0.0.0:18080" {
+		t.Fatalf("explicit -serve with -lan = %q; want 0.0.0.0:18080", got)
+	}
+}
+
+func TestCLIFileInputsRejectSymlinksAndOversizedFiles(t *testing.T) {
+	isolateDomainIntegration(t)
+
+	dir := t.TempDir()
+	realFile := filepath.Join(dir, "real.txt")
+	if err := os.WriteFile(realFile, []byte("hello world"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	linkFile := filepath.Join(dir, "link.txt")
+	if err := os.Symlink(realFile, linkFile); err != nil {
+		t.Skipf("symlink unsupported in test environment: %v", err)
+	}
+	bigFile := filepath.Join(dir, "oversized.txt")
+	if err := os.WriteFile(bigFile, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(bigFile, maxCLIGlobFileBytes+1); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"-f symlink", []string{"-f", linkFile, "-strategy", "local"}},
+		{"-f oversized", []string{"-f", bigFile, "-strategy", "local"}},
+		{"-validate-candidate symlink", []string{"-validate-candidate", linkFile, "original prompt text"}},
+		{"-validate-candidate oversized", []string{"-validate-candidate", bigFile, "original prompt text"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := runCLI(tc.args, strings.NewReader(""), true, &stdout, &stderr)
+			if code == 0 {
+				t.Fatalf("expected non-zero exit for %s, got 0 (stdout=%s stderr=%s)", tc.name, stdout.String(), stderr.String())
+			}
+		})
+	}
+}

@@ -372,3 +372,68 @@ func TestCLIDoctorAndProxyStatusSupportWildcardLANListener(t *testing.T) {
 		t.Fatalf("unexpected -proxy-status output:\n%s", statusOut)
 	}
 }
+
+func TestCLIDoctorUsesEnvServeAddrWhenFlagOmitted(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	t.Setenv("BABEL_ENV_SERVE_DOCTOR_KEY", "sk-env-serve-doctor-test")
+	cfg := Config{
+		ActiveProfile: "main",
+		Profiles: map[string]Profile{
+			"main": {
+				Name:            "main",
+				BaseURL:         "https://api.openai.com/v1/chat/completions",
+				Model:           "gpt-4o-mini",
+				APIKey:          "env:BABEL_ENV_SERVE_DOCTOR_KEY",
+				UpstreamOpenAI:  "https://api.openai.com",
+				DisableThinking: true,
+			},
+		},
+	}
+	if err := writeConfigFile(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	proxyAddr, shutdownProxy, _, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr:  "0.0.0.0:0",
+		AutoOpen:       false,
+		Quiet:          true,
+		DefaultProfile: "main",
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer: %v", err)
+	}
+	defer shutdownProxy()
+
+	t.Setenv("BABEL_SERVE_ADDR", proxyAddr)
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"doctor", "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("doctor using BABEL_SERVE_ADDR=%s failed code=%d out=%s err=%s", proxyAddr, code, stdout.String(), stderr.String())
+	}
+	var rep doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("decode doctor report: %v\n%s", err, stdout.String())
+	}
+	var proxyCheck doctorCheck
+	for _, c := range rep.Checks {
+		if c.Name == "proxy" {
+			proxyCheck = c
+			break
+		}
+	}
+	if proxyCheck.Status != "pass" {
+		t.Fatalf("expected proxy=pass via BABEL_SERVE_ADDR=%s, got %+v", proxyAddr, proxyCheck)
+	}
+
+	// Explicit -serve still overrides BABEL_SERVE_ADDR.
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"doctor", "-serve", "127.0.0.1:1", "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected explicit offline -serve to override BABEL_SERVE_ADDR and fail")
+	}
+}

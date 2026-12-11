@@ -361,10 +361,7 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 	}
 
 	buildServerOpts := func(autoOpen bool) serverStartOpts {
-		preferred := strings.TrimSpace(*serveAddr)
-		if !serveProvided && preferred == "" {
-			preferred = strings.TrimSpace(os.Getenv("BABEL_SERVE_ADDR"))
-		}
+		preferred := resolveCLIServePreferredAddr(*serveAddr, serveProvided, *lanMode)
 		return serverStartOpts{
 			PreferredAddr:        preferred,
 			LANMode:              *lanMode,
@@ -587,12 +584,20 @@ func writeCLIError(stderr, stdout io.Writer, jsonOut bool, msg string) int {
 	return 1
 }
 
+func resolveCLIServePreferredAddr(serveFlag string, serveProvided, lanMode bool) string {
+	preferred := strings.TrimSpace(serveFlag)
+	if !serveProvided && !lanMode && preferred == "" {
+		preferred = strings.TrimSpace(os.Getenv("BABEL_SERVE_ADDR"))
+	}
+	return preferred
+}
+
 func readCLIInput(args []string, filePath string, stdin io.Reader, stdinIsTTY bool) (string, bool, error) {
 	if len(args) > 0 {
 		return strings.Join(args, " "), true, nil
 	}
 	if filePath != "" {
-		b, err := os.ReadFile(filePath)
+		b, err := readBoundedRegularFile(filePath, maxCLIGlobFileBytes)
 		if err != nil {
 			return "", true, fmt.Errorf("读取文件失败: %w", err)
 		}
@@ -656,7 +661,11 @@ func saveCLIConfig(opts cliSaveConfigOpts, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	for _, rawUp := range []string{p.UpstreamOpenAI, p.UpstreamAnthropic, p.UpstreamGemini} {
+	upstreamsToValidate := []string{p.UpstreamOpenAI, p.UpstreamAnthropic, p.UpstreamGemini}
+	if opts.upstreamURL != nil {
+		upstreamsToValidate = append(upstreamsToValidate, p.UpstreamURL)
+	}
+	for _, rawUp := range upstreamsToValidate {
 		if rawUp != "" {
 			if err := validateOutboundURL(rawUp); err != nil {
 				fmt.Fprintf(stderr, "[Error] 协议上游地址无效: %v\n", err)
@@ -767,7 +776,7 @@ func runCLIValidateCandidate(orig, candidatePath string, req CompileReq, jsonOut
 	if strings.TrimSpace(orig) == "" || !utf8.ValidString(orig) {
 		return writeCLIError(stderr, stdout, jsonOut, "原文必须是非空 UTF-8 文本")
 	}
-	candBytes, err := os.ReadFile(candidatePath)
+	candBytes, err := readBoundedRegularFile(candidatePath, maxCLIGlobFileBytes)
 	if err != nil {
 		return writeCLIError(stderr, stdout, jsonOut, fmt.Sprintf("读取候选文件失败: %v", err))
 	}
@@ -869,11 +878,11 @@ func runCLIListProfiles(jsonOut bool, stdout io.Writer) int {
 			Name:              name,
 			Active:            name == cfg.ActiveProfile,
 			Model:             firstNonEmpty(strings.TrimSpace(p.Model), "gpt-4o-mini"),
-			BaseURL:           compilerRequestURL(p.BaseURL),
-			UpstreamURL:       strings.TrimSpace(p.UpstreamURL),
-			UpstreamOpenAI:    strings.TrimSpace(p.UpstreamOpenAI),
-			UpstreamAnthropic: strings.TrimSpace(p.UpstreamAnthropic),
-			UpstreamGemini:    strings.TrimSpace(p.UpstreamGemini),
+			BaseURL:           sanitizeURLCredentialsForDisplay(compilerRequestURL(p.BaseURL)),
+			UpstreamURL:       sanitizeURLCredentialsForDisplay(strings.TrimSpace(p.UpstreamURL)),
+			UpstreamOpenAI:    sanitizeURLCredentialsForDisplay(strings.TrimSpace(p.UpstreamOpenAI)),
+			UpstreamAnthropic: sanitizeURLCredentialsForDisplay(strings.TrimSpace(p.UpstreamAnthropic)),
+			UpstreamGemini:    sanitizeURLCredentialsForDisplay(strings.TrimSpace(p.UpstreamGemini)),
 			APIKeyMasked:      maskKey(p.APIKey),
 			HasAPIKey:         p.APIKey != "",
 			TokenEncoding:     normalizeTokenEncoding(p.TokenEncoding),

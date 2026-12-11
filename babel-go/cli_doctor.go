@@ -34,7 +34,7 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 
 	profileName := fs.String("profile", "", "指定要体检的模型配置方案（默认当前激活方案）")
-	serveAddr := fs.String("serve", "127.0.0.1:8080", "探测运行中的本地透明代理 /healthz 地址")
+	serveAddr := fs.String("serve", "", "探测运行中的本地透明代理 /healthz 地址（默认读取 BABEL_SERVE_ADDR 或 127.0.0.1:8080）")
 	probe := fs.Bool("probe", false, "发送最小 1-token 上游请求校验连通性与鉴权")
 	jsonOut := fs.Bool("json", false, "以结构化 JSON 格式输出体检结果")
 	fs.Usage = func() {
@@ -550,6 +550,9 @@ func checkDoctorCaches() doctorCheck {
 
 func checkDoctorProxy(rawAddr string, explicitServe bool) doctorCheck {
 	trimmed := strings.TrimSpace(rawAddr)
+	if trimmed == "" && !explicitServe {
+		trimmed = strings.TrimSpace(os.Getenv("BABEL_SERVE_ADDR"))
+	}
 	if trimmed == "" {
 		trimmed = "127.0.0.1:8080"
 	}

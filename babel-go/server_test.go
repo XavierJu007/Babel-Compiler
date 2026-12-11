@@ -78,3 +78,52 @@ func TestCompileAPIRequiresPOST(t *testing.T) {
 		t.Fatalf("status %d, Allow %q", w.Code, w.Header().Get("Allow"))
 	}
 }
+
+func TestServerConfigAndLogsAPIValidationAndMethods(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+
+	seed := Config{
+		ActiveProfile: "default",
+		Profiles: map[string]Profile{
+			"default": {Name: "default", APIKey: "k-def", BaseURL: "https://api.example.invalid/v1", Model: "m-def", UpstreamURL: "https://safe.example.invalid/v1"},
+		},
+	}
+	if err := writeConfigFile(seed); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := newServerMux()
+	for _, badURL := range []string{"http://169.254.169.254/latest", "http://remote.example.invalid/v1", "file:///etc/passwd"} {
+		body, _ := json.Marshal(map[string]any{
+			"action":       "save",
+			"profile_name": "default",
+			"upstream_url": badURL,
+		})
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/config", strings.NewReader(string(body)))
+		req.Header.Set("Content-Type", "application/json")
+		mux.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("POST /api/config with unsafe upstream_url %q returned %d; want 400 body=%s", badURL, w.Code, w.Body.String())
+		}
+	}
+	if got := loadConfig().Profiles["default"].UpstreamURL; got != "https://safe.example.invalid/v1" {
+		t.Fatalf("unsafe POST /api/config mutated stored UpstreamURL to %q", got)
+	}
+
+	for _, tc := range []struct {
+		path, method, allow string
+	}{
+		{"/api/config", http.MethodPut, "GET, POST"},
+		{"/api/config", http.MethodDelete, "GET, POST"},
+		{"/api/logs", http.MethodPut, "GET, POST, DELETE"},
+		{"/api/logs", http.MethodPatch, "GET, POST, DELETE"},
+	} {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+		if w.Code != http.StatusMethodNotAllowed || w.Header().Get("Allow") != tc.allow {
+			t.Fatalf("%s %s returned status=%d Allow=%q; want 405 Allow=%q body=%s", tc.method, tc.path, w.Code, w.Header().Get("Allow"), tc.allow, w.Body.String())
+		}
+	}
+}

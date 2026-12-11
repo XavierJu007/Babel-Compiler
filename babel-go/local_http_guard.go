@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"mime"
@@ -382,6 +383,11 @@ func (g *localHTTPGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	apiRoute := strings.HasPrefix(r.URL.Path, "/api/")
+	if apiRoute && !authorizeAPIAuthToken(r) {
+		protected.Header().Set("WWW-Authenticate", "Bearer")
+		reject(http.StatusUnauthorized, "缺少或无效的管理接口鉴权凭据（请通过 Authorization: Bearer 或 X-Babel-Auth-Token 提供 BABEL_AUTH_TOKEN）")
+		return
+	}
 	proxyJSONRoute := isStructuredProxyJSONPath(r.URL.Path)
 	if apiRoute || proxyJSONRoute {
 		maxBytes := int64(maxLocalJSONBodyBytes)
@@ -425,6 +431,27 @@ func (g *localHTTPGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !protected.wroteHeader {
 		protected.WriteHeader(http.StatusOK)
 	}
+}
+
+// authorizeAPIAuthToken enforces optional BABEL_AUTH_TOKEN on /api/* management
+// routes using constant-time comparison across Authorization: Bearer and
+// X-Babel-Auth-Token. When BABEL_AUTH_TOKEN is unset, trusted local/LAN access
+// remains open as before.
+func authorizeAPIAuthToken(r *http.Request) bool {
+	expected := strings.TrimSpace(os.Getenv("BABEL_AUTH_TOKEN"))
+	if expected == "" {
+		return true
+	}
+	provided := ""
+	if tok := strings.TrimSpace(r.Header.Get("X-Babel-Auth-Token")); tok != "" {
+		provided = tok
+	} else {
+		auth := strings.TrimSpace(r.Header.Get("Authorization"))
+		if len(auth) > len("Bearer ") && strings.EqualFold(auth[:len("Bearer ")], "Bearer ") {
+			provided = strings.TrimSpace(auth[len("Bearer "):])
+		}
+	}
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
 }
 
 func localRequestAuthority(authority string) (string, string, bool) {

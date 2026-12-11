@@ -428,3 +428,91 @@ func TestProxySelfLoopBlocksWildcardAndLANTargets(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalHTTPGuardOptionalAuthTokenBoundary(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+
+	handler, err := newServerHandler("0.0.0.0:18080")
+	if err != nil {
+		t.Fatalf("newServerHandler(0.0.0.0:18080): %v", err)
+	}
+
+	// 1. Unset BABEL_AUTH_TOKEN keeps trusted-LAN /api/* and browser UI open.
+	t.Setenv("BABEL_AUTH_TOKEN", "")
+	unauthReq := httptest.NewRequest(http.MethodGet, "http://192.168.1.50:18080/api/config", nil)
+	unauthReq.Host = "192.168.1.50:18080"
+	unauthRec := httptest.NewRecorder()
+	handler.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusOK {
+		t.Fatalf("expected unset BABEL_AUTH_TOKEN to allow /api/config on LAN, got %d body=%s", unauthRec.Code, unauthRec.Body.String())
+	}
+
+	// 2. Configured BABEL_AUTH_TOKEN enforces constant-time Bearer / X-Babel-Auth-Token on /api/*.
+	const token = "babel-lan-secret-token-42"
+	t.Setenv("BABEL_AUTH_TOKEN", token)
+
+	for _, tc := range []struct {
+		name, path, host, origin, fetchSite, authHeader, babelHeader string
+		want                                                         int
+	}{
+		{"missing token on /api/config", "/api/config", "192.168.1.50:18080", "", "", "", "", http.StatusUnauthorized},
+		{"wrong bearer token on /api/logs", "/api/logs", "192.168.1.50:18080", "", "", "Bearer wrong-token", "", http.StatusUnauthorized},
+		{"wrong X-Babel-Auth-Token", "/api/config", "192.168.1.50:18080", "", "", "", "wrong-token", http.StatusUnauthorized},
+		{"valid bearer token on /api/config", "/api/config", "192.168.1.50:18080", "", "", "Bearer " + token, "", http.StatusOK},
+		{"valid X-Babel-Auth-Token on /api/logs", "/api/logs", "192.168.1.50:18080", "", "", "", token, http.StatusOK},
+		{"browser root remains open", "/", "192.168.1.50:18080", "http://192.168.1.50:18080", "same-origin", "", "", http.StatusOK},
+		{"healthz remains open for probes", "/healthz", "127.0.0.1:18080", "", "", "", "", http.StatusOK},
+		{"untrusted host still 403 despite valid token", "/api/config", "evil.example:18080", "", "", "Bearer " + token, "", http.StatusForbidden},
+		{"cross-origin still 403 despite valid token", "/api/config", "192.168.1.50:18080", "http://evil.example", "cross-site", "Bearer " + token, "", http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://192.168.1.50:18080"+tc.path, nil)
+			req.Host = tc.host
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.fetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.fetchSite)
+			}
+			if tc.authHeader != "" {
+				req.Header.Set("Authorization", tc.authHeader)
+			}
+			if tc.babelHeader != "" {
+				req.Header.Set("X-Babel-Auth-Token", tc.babelHeader)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("status=%d; want %d body=%s", rec.Code, tc.want, rec.Body.String())
+			}
+			if tc.want == http.StatusUnauthorized && rec.Header().Get("WWW-Authenticate") != "Bearer" {
+				t.Fatalf("expected WWW-Authenticate=Bearer on 401, got %q", rec.Header().Get("WWW-Authenticate"))
+			}
+		})
+	}
+
+	// Proxy routes still accept caller's own upstream Authorization Bearer key without BABEL_AUTH_TOKEN.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"ok","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+	}))
+	defer upstream.Close()
+	if err := writeConfigFile(Config{
+		ActiveProfile: "default",
+		Profiles: map[string]Profile{
+			"default": {Name: "default", APIKey: "compiler-k", BaseURL: upstream.URL + "/v1/chat/completions", UpstreamOpenAI: upstream.URL + "/v1", Model: "gpt-4o-mini"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	proxyReq := httptest.NewRequest(http.MethodPost, "http://192.168.1.50:18080/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`))
+	proxyReq.Host = "192.168.1.50:18080"
+	proxyReq.Header.Set("Content-Type", "application/json")
+	proxyReq.Header.Set("Authorization", "Bearer caller-upstream-key")
+	proxyRec := httptest.NewRecorder()
+	handler.ServeHTTP(proxyRec, proxyReq)
+	if proxyRec.Code != http.StatusOK {
+		t.Fatalf("proxy route should not require BABEL_AUTH_TOKEN, got %d body=%s", proxyRec.Code, proxyRec.Body.String())
+	}
+}

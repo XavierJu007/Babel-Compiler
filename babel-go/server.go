@@ -415,7 +415,11 @@ func newServerMux() *http.ServeMux {
 					}
 				}
 				if optionErr == nil {
-					for _, rawUp := range []string{existing.UpstreamOpenAI, existing.UpstreamAnthropic, existing.UpstreamGemini} {
+					upstreamsToValidate := []string{existing.UpstreamOpenAI, existing.UpstreamAnthropic, existing.UpstreamGemini}
+					if req.UpstreamURL != nil {
+						upstreamsToValidate = append(upstreamsToValidate, existing.UpstreamURL)
+					}
+					for _, rawUp := range upstreamsToValidate {
 						if rawUp != "" {
 							if err := validateOutboundURL(rawUp); err != nil {
 								optionErr = fmt.Errorf("协议上游地址无效: %v", err)
@@ -439,7 +443,12 @@ func newServerMux() *http.ServeMux {
 				return
 			}
 			json.NewEncoder(w).Encode(map[string]string{"status": "ok", "config_path": configPath()})
+			return
 		}
+
+		w.Header().Set("Allow", "GET, POST")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]string{"detail": "仅支持 GET 与 POST"})
 	})
 
 	mux.HandleFunc("/api/config/test", func(w http.ResponseWriter, r *http.Request) {
@@ -680,6 +689,13 @@ func newServerMux() *http.ServeMux {
 				"circuit":        compilerCB.Status(),
 				"proxy_speed":    proxySpeedSummary(),
 			})
+			return
+		}
+
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET, POST, DELETE")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			json.NewEncoder(w).Encode(map[string]string{"detail": "仅支持 GET、POST 与 DELETE"})
 			return
 		}
 
