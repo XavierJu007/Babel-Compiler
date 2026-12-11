@@ -1,0 +1,1282 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+var stressReqTagRE = regexp.MustCompile(`REQTAG_W\d+|REQTAG_CB\d+|REQTAG_LOCALFAST|REQTAG_PROBE`)
+
+func extractStressReqTag(s string) string {
+	return stressReqTagRE.FindString(s)
+}
+
+func assertNoForeignStressReqTag(t *testing.T, body, expectedTag string) {
+	t.Helper()
+	if !strings.Contains(body, expectedTag) {
+		t.Fatalf("response missing expected tag %s; body=%q", expectedTag, body)
+	}
+	for _, found := range stressReqTagRE.FindAllString(body, -1) {
+		if found != expectedTag {
+			t.Fatalf("cross-request bleed detected: expected only %s, also found %s in body=%q", expectedTag, found, body)
+		}
+	}
+}
+
+func makeStressLargeGoToolOutput(tag string, funcs int) string {
+	var b strings.Builder
+	b.WriteString("package stresspkg\n\n// " + tag + "\n")
+	for i := 0; i < funcs; i++ {
+		fmt.Fprintf(&b, "%4d | func processBatch%d(ctx string, item int) error {\n", i*4+1, i)
+		fmt.Fprintf(&b, "%4d | \tif item < 0 { return nil }\n", i*4+2)
+		fmt.Fprintf(&b, "%4d | \t// verbose diagnostic trace line for batch %d in %s\n", i*4+3, i, tag)
+		fmt.Fprintf(&b, "%4d | \treturn nil\n%4d | }\n", i*4+4, i*4+5)
+	}
+	return b.String()
+}
+
+func makeStressRedundantProse(tag string) string {
+	return fmt.Sprintf(
+		"In order to carefully verify the operational configuration for %s, please note that you should always preserve every exact repository policy, validate all schema constraints thoroughly, and check the final output carefully without omitting any required diagnostic details.",
+		tag,
+	)
+}
+
+// Scenario 1: Concurrent multi-protocol burst (N >= 24) across OpenAI Chat,
+// OpenAI Responses, Anthropic Messages, and Gemini generate/streamGenerateContent,
+// mixing SSE streaming + non-streaming JSON + local_fast + tool_result_distill +
+// cache_control/prompt_cache_key/cachedContent.
+func TestProxyE2EStressMultiProtocolConcurrentBurst(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	proxyPolicyMu.Lock()
+	proxySkipCacheControl = true
+	proxyLocalFastPath = true
+	proxyCompressToolResults = true
+	proxyToolResultDistill = "aggressive"
+	proxyToolResultKeepRecent = 1
+	proxyMinRunes = 35
+	proxySkipNonProse = true
+	proxyAsyncWarmup = false
+	proxyPolicyMu.Unlock()
+
+	compilerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "bad compiler request", http.StatusBadRequest)
+			return
+		}
+		if len(body.Messages) > 0 && body.Messages[0].Content == verifyGatePrompt {
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+			return
+		}
+		orig := ""
+		if len(body.Messages) > 1 {
+			orig = decodeCompilerInput(t, body.Messages[1].Content).Original
+		}
+		tag := extractStressReqTag(orig)
+		if tag == "" {
+			tag = "REQTAG_GENERIC"
+		}
+		writeModelContent(w, fmt.Sprintf("Verify %s policy & schema concisely.", tag))
+	}))
+	defer compilerSrv.Close()
+
+	var (
+		capturedMu       sync.Mutex
+		capturedPayloads = make(map[string]map[string]any)
+	)
+
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "read error", http.StatusBadRequest)
+			return
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			http.Error(w, "invalid json forwarded to upstream", http.StatusBadRequest)
+			return
+		}
+		tag := extractStressReqTag(string(raw))
+		if tag == "" {
+			http.Error(w, "missing stress tag", http.StatusBadRequest)
+			return
+		}
+		capturedMu.Lock()
+		capturedPayloads[tag] = doc
+		capturedMu.Unlock()
+
+		isStream, _ := doc["stream"].(bool)
+		if isGeminiStreamGeneratePath(r.URL.Path) {
+			isStream = true
+		}
+
+		switch {
+		case r.URL.Path == "/v1/chat/completions":
+			if isStream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fl, _ := w.(http.Flusher)
+				_, _ = fmt.Fprintf(w, "data: {\"id\":\"chat-%s\",\"choices\":[{\"delta\":{\"content\":\"chunk1 %s \"}}]}\n\n", tag, tag)
+				if fl != nil {
+					fl.Flush()
+				}
+				_, _ = fmt.Fprintf(w, "data: {\"id\":\"chat-%s\",\"choices\":[{\"delta\":{\"content\":\"chunk2 %s\"}}],\"usage\":{\"prompt_tokens\":40}}\n\n", tag, tag)
+				_, _ = io.WriteString(w, "data: [DONE]\n\n")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"id":"chat-%s","choices":[{"message":{"role":"assistant","content":"ok %s"}}],"usage":{"prompt_tokens":40}}`, tag, tag)
+
+		case r.URL.Path == "/v1/responses":
+			if isStream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fl, _ := w.(http.Flusher)
+				_, _ = fmt.Fprintf(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"%s\"}\n\n", tag)
+				if fl != nil {
+					fl.Flush()
+				}
+				_, _ = fmt.Fprintf(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-%s\",\"usage\":{\"input_tokens\":45}}}\n\n", tag)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"id":"resp-%s","output_text":"ok %s","usage":{"input_tokens":45}}`, tag, tag)
+
+		case r.URL.Path == "/v1/messages":
+			if isStream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fl, _ := w.(http.Flusher)
+				_, _ = fmt.Fprintf(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg-%s\",\"usage\":{\"input_tokens\":50}}}\n\n", tag)
+				if fl != nil {
+					fl.Flush()
+				}
+				_, _ = fmt.Fprintf(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"%s\"}}\n\n", tag)
+				_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"id":"msg-%s","type":"message","content":[{"type":"text","text":"ok %s"}],"usage":{"input_tokens":50}}`, tag, tag)
+
+		case isGeminiGeneratePath(r.URL.Path):
+			if isStream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fl, _ := w.(http.Flusher)
+				_, _ = fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"part1 %s\"}]}}]}\n\n", tag)
+				if fl != nil {
+					fl.Flush()
+				}
+				_, _ = fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"part2 %s\"}]}}],\"usageMetadata\":{\"promptTokenCount\":55}}\n\n", tag)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok %s"}]}}],"usageMetadata":{"promptTokenCount":55}}`, tag)
+
+		default:
+			http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	defer upstreamSrv.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "stress",
+		Profiles: map[string]Profile{
+			"stress": {
+				Name:              "stress",
+				APIKey:            "comp-key",
+				BaseURL:           compilerSrv.URL,
+				Model:             "stress-compiler",
+				TokenEncoding:     "estimate",
+				UpstreamOpenAI:    upstreamSrv.URL + "/v1",
+				UpstreamAnthropic: upstreamSrv.URL,
+				UpstreamGemini:    upstreamSrv.URL,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	proxySrv := httptest.NewServer(newServerMux())
+	defer proxySrv.Close()
+
+	type burstCase struct {
+		tag             string
+		methodPath      string
+		headers         map[string]string
+		stream          bool
+		cacheProtected  bool
+		protectedPrefix string
+		hasDistill      bool
+		body            map[string]any
+	}
+
+	const totalWorkers = 32
+	cases := make([]burstCase, 0, totalWorkers)
+	for i := 0; i < totalWorkers; i++ {
+		tag := fmt.Sprintf("REQTAG_W%02d", i)
+		stream := i%2 == 0
+		cacheProt := i%4 == 1
+		proto := i % 4
+		toolCodeOld := makeStressLargeGoToolOutput(tag+"_OLD", 30)
+		toolCodeRecent := makeStressLargeGoToolOutput(tag+"_RECENT", 30)
+		prose := makeStressRedundantProse(tag)
+
+		switch proto {
+		case 0: // OpenAI Chat
+			msgs := []any{
+				map[string]any{"role": "system", "content": prose},
+				map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c_old", "type": "function"}}},
+				map[string]any{"role": "tool", "tool_call_id": "c_old", "content": toolCodeOld},
+				map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c_rec", "type": "function"}}},
+				map[string]any{"role": "tool", "tool_call_id": "c_rec", "content": toolCodeRecent},
+				map[string]any{"role": "user", "content": "Summarize " + tag},
+			}
+			payload := map[string]any{
+				"model":    "gpt-4o",
+				"stream":   stream,
+				"messages": msgs,
+				"tools": []any{
+					map[string]any{
+						"type": "function",
+						"function": map[string]any{
+							"name":        "inspect_batch",
+							"description": "Inspect batch items.",
+							"parameters": map[string]any{
+								"type":  "object",
+								"title": "",
+								"properties": map[string]any{
+									"dry": map[string]any{"type": "boolean", "examples": []any{}},
+								},
+								"required":             []any{},
+								"additionalProperties": false,
+							},
+						},
+					},
+				},
+			}
+			if cacheProt {
+				payload["prompt_cache_key"] = "sticky-" + tag
+			}
+			cases = append(cases, burstCase{
+				tag:             tag,
+				methodPath:      "/v1/chat/completions",
+				headers:         map[string]string{"Authorization": "Bearer oa-" + tag},
+				stream:          stream,
+				cacheProtected:  cacheProt,
+				protectedPrefix: prose,
+				hasDistill:      !cacheProt,
+				body:            payload,
+			})
+
+		case 1: // OpenAI Responses
+			input := []any{
+				map[string]any{"type": "function_call", "call_id": "rc_old", "name": "read_file"},
+				map[string]any{"type": "function_call_output", "call_id": "rc_old", "output": toolCodeOld},
+				map[string]any{"type": "function_call", "call_id": "rc_rec", "name": "read_file"},
+				map[string]any{"type": "function_call_output", "call_id": "rc_rec", "output": toolCodeRecent},
+				map[string]any{"role": "user", "content": "Analyze " + tag},
+			}
+			payload := map[string]any{
+				"model":        "gpt-5",
+				"stream":       stream,
+				"instructions": prose,
+				"input":        input,
+			}
+			if cacheProt {
+				payload["prompt_cache_key"] = "resp-sticky-" + tag
+			}
+			cases = append(cases, burstCase{
+				tag:             tag,
+				methodPath:      "/v1/responses",
+				headers:         map[string]string{"Authorization": "Bearer resp-" + tag},
+				stream:          stream,
+				cacheProtected:  cacheProt,
+				protectedPrefix: prose,
+				hasDistill:      !cacheProt,
+				body:            payload,
+			})
+
+		case 2: // Anthropic Messages
+			sysBlock := map[string]any{"type": "text", "text": prose}
+			if cacheProt {
+				sysBlock["cache_control"] = map[string]any{"type": "ephemeral"}
+			}
+			msgs := []any{
+				map[string]any{
+					"role": "assistant",
+					"content": []any{
+						map[string]any{"type": "tool_use", "id": "tu_old", "name": "read_file", "input": map[string]any{}},
+					},
+				},
+				map[string]any{
+					"role": "user",
+					"content": []any{
+						map[string]any{"type": "tool_result", "tool_use_id": "tu_old", "content": toolCodeOld},
+					},
+				},
+				map[string]any{
+					"role": "assistant",
+					"content": []any{
+						map[string]any{"type": "tool_use", "id": "tu_rec", "name": "read_file", "input": map[string]any{}},
+					},
+				},
+				map[string]any{
+					"role": "user",
+					"content": []any{
+						map[string]any{"type": "tool_result", "tool_use_id": "tu_rec", "content": toolCodeRecent},
+					},
+				},
+				map[string]any{"role": "user", "content": "Report " + tag},
+			}
+			payload := map[string]any{
+				"model":      "claude-sonnet-4",
+				"max_tokens": 128,
+				"stream":     stream,
+				"system":     []any{sysBlock},
+				"messages":   msgs,
+			}
+			cases = append(cases, burstCase{
+				tag:             tag,
+				methodPath:      "/v1/messages",
+				headers:         map[string]string{"x-api-key": "anth-" + tag},
+				stream:          stream,
+				cacheProtected:  cacheProt,
+				protectedPrefix: prose,
+				hasDistill:      true, // system[0] cache_control protects system[0] & tools, later messages still distill
+				body:            payload,
+			})
+
+		case 3: // Gemini generateContent / streamGenerateContent
+			path := "/v1beta/models/gemini-2.5-flash:generateContent"
+			if stream {
+				path = "/v1beta/models/gemini-2.5-flash:streamGenerateContent"
+			}
+			payload := map[string]any{
+				"systemInstruction": map[string]any{
+					"parts": []any{map[string]any{"text": prose}},
+				},
+				"contents": []any{
+					map[string]any{
+						"role": "model",
+						"parts": []any{
+							map[string]any{"functionCall": map[string]any{"name": "read_file", "args": map[string]any{}}},
+						},
+					},
+					map[string]any{
+						"role": "user",
+						"parts": []any{
+							map[string]any{"functionResponse": map[string]any{"name": "read_file", "response": map[string]any{"output": toolCodeOld}}},
+						},
+					},
+					map[string]any{
+						"role": "model",
+						"parts": []any{
+							map[string]any{"functionCall": map[string]any{"name": "read_file", "args": map[string]any{}}},
+						},
+					},
+					map[string]any{
+						"role": "user",
+						"parts": []any{
+							map[string]any{"functionResponse": map[string]any{"name": "read_file", "response": map[string]any{"output": toolCodeRecent}}},
+						},
+					},
+					map[string]any{"role": "user", "parts": []any{map[string]any{"text": "Check " + tag}}},
+				},
+			}
+			if cacheProt {
+				payload["cachedContent"] = "cachedContents/prefix-" + tag
+			}
+			cases = append(cases, burstCase{
+				tag:             tag,
+				methodPath:      path,
+				headers:         map[string]string{"x-goog-api-key": "gem-" + tag},
+				stream:          stream,
+				cacheProtected:  cacheProt,
+				protectedPrefix: prose,
+				hasDistill:      !cacheProt,
+				body:            payload,
+			})
+		}
+	}
+
+	client := &http.Client{
+		Timeout: 15 * time.Second,
+		Transport: &http.Transport{
+			MaxIdleConnsPerHost: 64,
+		},
+	}
+	defer client.CloseIdleConnections()
+
+	startGate := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan string, totalWorkers)
+
+	for _, tc := range cases {
+		wg.Add(1)
+		go func(c burstCase) {
+			defer wg.Done()
+			rawBody, err := json.Marshal(c.body)
+			if err != nil {
+				errs <- fmt.Sprintf("%s marshal: %v", c.tag, err)
+				return
+			}
+			<-startGate
+
+			req, err := http.NewRequest(http.MethodPost, proxySrv.URL+c.methodPath, bytes.NewReader(rawBody))
+			if err != nil {
+				errs <- fmt.Sprintf("%s newreq: %v", c.tag, err)
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			for k, v := range c.headers {
+				req.Header.Set(k, v)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				errs <- fmt.Sprintf("%s do: %v", c.tag, err)
+				return
+			}
+			respBytes, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr != nil {
+				errs <- fmt.Sprintf("%s read: %v", c.tag, readErr)
+				return
+			}
+			if resp.StatusCode != http.StatusOK {
+				errs <- fmt.Sprintf("%s status=%d body=%s", c.tag, resp.StatusCode, string(respBytes))
+				return
+			}
+			bodyStr := string(respBytes)
+			if !strings.Contains(bodyStr, c.tag) {
+				errs <- fmt.Sprintf("%s missing own tag in response: %q", c.tag, bodyStr)
+				return
+			}
+			for _, found := range stressReqTagRE.FindAllString(bodyStr, -1) {
+				if found != c.tag {
+					errs <- fmt.Sprintf("%s cross-request bleed: found %s in %q", c.tag, found, bodyStr)
+					return
+				}
+			}
+			if c.stream {
+				if !strings.Contains(bodyStr, "data:") {
+					errs <- fmt.Sprintf("%s expected SSE data lines, got %q", c.tag, bodyStr)
+					return
+				}
+			} else {
+				var parsed map[string]any
+				if err := json.Unmarshal(respBytes, &parsed); err != nil {
+					errs <- fmt.Sprintf("%s invalid JSON response: %v body=%q", c.tag, err, bodyStr)
+					return
+				}
+			}
+			if c.hasDistill && resp.Header.Get("X-Babel-Status") != "adopted" {
+				errs <- fmt.Sprintf("%s expected X-Babel-Status=adopted, got %q", c.tag, resp.Header.Get("X-Babel-Status"))
+				return
+			}
+		}(tc)
+	}
+
+	close(startGate)
+	wg.Wait()
+	close(errs)
+	for errMsg := range errs {
+		t.Fatal(errMsg)
+	}
+
+	capturedMu.Lock()
+	defer capturedMu.Unlock()
+	if len(capturedPayloads) != totalWorkers {
+		t.Fatalf("expected %d upstream payloads, got %d", totalWorkers, len(capturedPayloads))
+	}
+	for _, tc := range cases {
+		doc, ok := capturedPayloads[tc.tag]
+		if !ok {
+			t.Fatalf("missing upstream payload for %s", tc.tag)
+		}
+		rawDoc, _ := json.Marshal(doc)
+		assertNoForeignStressReqTag(t, string(rawDoc), tc.tag)
+
+		if tc.cacheProtected {
+			if !strings.Contains(string(rawDoc), tc.protectedPrefix) {
+				t.Fatalf("%s cache-protected prefix was mutated before upstream", tc.tag)
+			}
+			if tc.methodPath == "/v1/chat/completions" && !strings.Contains(string(rawDoc), `"required":[]`) {
+				t.Fatalf("%s cache-protected tool schema was unexpectedly mutated", tc.tag)
+			}
+		} else if tc.methodPath == "/v1/chat/completions" {
+			// Verify local_fast schema pruning compacted unprotected empty required/title/examples
+			// while preserving semantic additionalProperties:false.
+			if strings.Contains(string(rawDoc), `"required":[]`) || !strings.Contains(string(rawDoc), `"additionalProperties":false`) {
+				t.Fatalf("%s expected local_fast tool schema pruning on unprotected OpenAI Chat request: %s", tc.tag, string(rawDoc))
+			}
+		}
+		if tc.hasDistill {
+			if !strings.Contains(string(rawDoc), "[omitted ") {
+				t.Fatalf("%s expected old tool_result distilled with [omitted ...]", tc.tag)
+			}
+			if !strings.Contains(string(rawDoc), "func processBatch29(") {
+				t.Fatalf("%s recent tool_result was unexpectedly altered", tc.tag)
+			}
+		}
+	}
+
+	drainAsyncLogRedaction(2 * time.Second)
+	sharedProxyOutboundTransport.CloseIdleConnections()
+}
+
+// Scenario 2: Fault & disconnect chaos (429, 502, mid-stream reset, client
+// context.WithCancel abort mid-stream) + zero double-counted upstream_error_total +
+// no leaked goroutines.
+func TestProxyE2EStressFaultDisconnectChaosAndGoroutineLeak(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	proxyPolicyMu.Lock()
+	proxyAsyncWarmup = false
+	proxyLocalFastPath = false
+	proxyPolicyMu.Unlock()
+
+	var upstreamCtxCanceled atomic.Int32
+
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		switch r.Header.Get("X-Chaos-Mode") {
+		case "429":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"message":"rate limit exceeded"}}`)
+		case "502":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, `{"error":{"message":"bad gateway"}}`)
+		case "mid-stream-reset":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"part1\"}}]}\n\n")
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		case "hang-until-cancel":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"chunk1\"}}]}\n\n")
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+				upstreamCtxCanceled.Add(1)
+			case <-time.After(3 * time.Second):
+			}
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"ok","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10}}`)
+		}
+	}))
+	defer upstreamSrv.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "chaos",
+		Profiles: map[string]Profile{
+			"chaos": {
+				Name:           "chaos",
+				APIKey:         "comp-key",
+				BaseURL:        upstreamSrv.URL,
+				UpstreamOpenAI: upstreamSrv.URL + "/v1",
+				Model:          "m",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	proxySrv := httptest.NewServer(newServerMux())
+	defer proxySrv.Close()
+
+	newChaosClient := func() *http.Client {
+		return &http.Client{
+			Timeout: 5 * time.Second,
+			Transport: &http.Transport{
+				DisableKeepAlives: true,
+			},
+		}
+	}
+
+	sendJSON := func(ctx context.Context, mode string, stream bool) (*http.Response, error) {
+		body, _ := json.Marshal(map[string]any{
+			"model":    "gpt-4o",
+			"stream":   stream,
+			"messages": []any{map[string]any{"role": "user", "content": "hello"}},
+		})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, proxySrv.URL+"/v1/chat/completions", bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer user-key")
+		req.Header.Set("X-Chaos-Mode", mode)
+		return newChaosClient().Do(req)
+	}
+
+	// Warm up once so transport/runtime one-shot state settles before baseline measurement.
+	warmResp, err := sendJSON(context.Background(), "ok", false)
+	if err != nil {
+		t.Fatalf("warmup request failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, warmResp.Body)
+	_ = warmResp.Body.Close()
+	sharedProxyOutboundTransport.CloseIdleConnections()
+	proxySrv.CloseClientConnections()
+	upstreamSrv.CloseClientConnections()
+	time.Sleep(50 * time.Millisecond)
+	runtime.GC()
+	baselineGoroutines := runtime.NumGoroutine()
+
+	// 1. Upstream HTTP 429: clean passthrough, exact +1 upstream_error_total, CB stays CLOSED.
+	beforeErr := proxyMetrics.upstreamErrorTotal.Load()
+	resp429, err := sendJSON(context.Background(), "429", false)
+	if err != nil {
+		t.Fatalf("429 request failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp429.Body)
+	_ = resp429.Body.Close()
+	if resp429.StatusCode != http.StatusTooManyRequests || resp429.Header.Get("X-Babel-Status") != "upstream_error" {
+		t.Fatalf("unexpected 429 response: code=%d status=%q", resp429.StatusCode, resp429.Header.Get("X-Babel-Status"))
+	}
+	if delta := proxyMetrics.upstreamErrorTotal.Load() - beforeErr; delta != 1 {
+		t.Fatalf("429 expected upstream_error_total delta == 1, got %d", delta)
+	}
+	if st := compilerCB.Status(); st["state"] != "CLOSED" {
+		t.Fatalf("upstream 429 must not trip compilerCB, got %+v", st)
+	}
+
+	// 2. Upstream HTTP 502: clean passthrough, exact +1 upstream_error_total.
+	beforeErr = proxyMetrics.upstreamErrorTotal.Load()
+	resp502, err := sendJSON(context.Background(), "502", false)
+	if err != nil {
+		t.Fatalf("502 request failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp502.Body)
+	_ = resp502.Body.Close()
+	if resp502.StatusCode != http.StatusBadGateway || resp502.Header.Get("X-Babel-Status") != "upstream_error" {
+		t.Fatalf("unexpected 502 response: code=%d status=%q", resp502.StatusCode, resp502.Header.Get("X-Babel-Status"))
+	}
+	if delta := proxyMetrics.upstreamErrorTotal.Load() - beforeErr; delta != 1 {
+		t.Fatalf("502 expected upstream_error_total delta == 1, got %d", delta)
+	}
+
+	// 3. Upstream mid-stream abrupt connection reset during SSE:
+	// proxy must abort downstream cleanly and increment upstream_error_total by exactly 1.
+	beforeErr = proxyMetrics.upstreamErrorTotal.Load()
+	respReset, err := sendJSON(context.Background(), "mid-stream-reset", true)
+	if err != nil {
+		t.Fatalf("mid-stream-reset headers failed: %v", err)
+	}
+	resetBytes, resetReadErr := io.ReadAll(respReset.Body)
+	_ = respReset.Body.Close()
+	if resetReadErr == nil {
+		t.Fatalf("expected read error on abrupt mid-stream SSE reset, got nil (body=%q)", string(resetBytes))
+	}
+	if !strings.Contains(string(resetBytes), "part1") {
+		t.Fatalf("expected first SSE chunk before reset, got %q", string(resetBytes))
+	}
+	if delta := proxyMetrics.upstreamErrorTotal.Load() - beforeErr; delta != 1 {
+		t.Fatalf("mid-stream reset expected upstream_error_total delta == 1, got %d", delta)
+	}
+
+	// 4. Client context.WithCancel abort mid-stream:
+	// upstream context must cancel promptly, and upstream_error_total must NOT increment.
+	beforeErr = proxyMetrics.upstreamErrorTotal.Load()
+	beforeCancels := upstreamCtxCanceled.Load()
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	respCancel, err := sendJSON(cancelCtx, "hang-until-cancel", true)
+	if err != nil {
+		cancel()
+		t.Fatalf("hang-until-cancel headers failed: %v", err)
+	}
+	reader := bufio.NewReader(respCancel.Body)
+	line, lineErr := reader.ReadString('\n')
+	if lineErr != nil || !strings.Contains(line, "chunk1") {
+		cancel()
+		_ = respCancel.Body.Close()
+		t.Fatalf("expected first SSE chunk before cancel, got line=%q err=%v", line, lineErr)
+	}
+	cancel()
+	_, tailErr := io.ReadAll(reader)
+	_ = respCancel.Body.Close()
+	if tailErr == nil || !errors.Is(tailErr, context.Canceled) {
+		// Depending on transport timing, closing the body/conn on cancel can surface context.Canceled or unexpected EOF.
+		if tailErr == nil {
+			t.Fatalf("expected error after client context cancel, got nil")
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for upstreamCtxCanceled.Load() == beforeCancels && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if upstreamCtxCanceled.Load() == beforeCancels {
+		t.Fatalf("upstream request context was not canceled after client abort")
+	}
+	if delta := proxyMetrics.upstreamErrorTotal.Load() - beforeErr; delta != 0 {
+		t.Fatalf("client cancel must not increment upstream_error_total, got delta=%d", delta)
+	}
+
+	// 5. Concurrent chaos burst mixing all 4 modes.
+	var burstWG sync.WaitGroup
+	const burstPerMode = 4
+	for i := 0; i < burstPerMode; i++ {
+		burstWG.Add(4)
+		go func() {
+			defer burstWG.Done()
+			if r, err := sendJSON(context.Background(), "429", false); err == nil {
+				_, _ = io.Copy(io.Discard, r.Body)
+				_ = r.Body.Close()
+			}
+		}()
+		go func() {
+			defer burstWG.Done()
+			if r, err := sendJSON(context.Background(), "502", false); err == nil {
+				_, _ = io.Copy(io.Discard, r.Body)
+				_ = r.Body.Close()
+			}
+		}()
+		go func() {
+			defer burstWG.Done()
+			if r, err := sendJSON(context.Background(), "mid-stream-reset", true); err == nil {
+				_, _ = io.Copy(io.Discard, r.Body)
+				_ = r.Body.Close()
+			}
+		}()
+		go func() {
+			defer burstWG.Done()
+			cctx, ccancel := context.WithCancel(context.Background())
+			defer ccancel()
+			r, err := sendJSON(cctx, "hang-until-cancel", true)
+			if err != nil {
+				return
+			}
+			buf := make([]byte, 128)
+			_, _ = r.Body.Read(buf)
+			ccancel()
+			_, _ = io.Copy(io.Discard, r.Body)
+			_ = r.Body.Close()
+		}()
+	}
+	burstWG.Wait()
+
+	// Settle connections & verify zero leaked goroutines.
+	drainAsyncLogRedaction(2 * time.Second)
+	sharedProxyOutboundTransport.CloseIdleConnections()
+	proxySrv.CloseClientConnections()
+	upstreamSrv.CloseClientConnections()
+
+	settleDeadline := time.Now().Add(3 * time.Second)
+	var finalGoroutines int
+	for {
+		runtime.Gosched()
+		runtime.GC()
+		finalGoroutines = runtime.NumGoroutine()
+		if finalGoroutines <= baselineGoroutines+1 || time.Now().After(settleDeadline) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if finalGoroutines > baselineGoroutines+1 {
+		buf := make([]byte, 1<<20)
+		n := runtime.Stack(buf, true)
+		t.Fatalf("goroutine leak detected: baseline=%d final=%d\n%s", baselineGoroutines, finalGoroutines, string(buf[:n]))
+	}
+}
+
+// Scenario 3: Fallback-profile failover + Circuit Breaker CLOSED -> OPEN -> HALF-OPEN -> CLOSED
+// lifecycle while LocalFastPath=true.
+func TestProxyE2EStressFallbackFailoverAndCircuitBreakerLifecycle(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	compilerCB = newCircuitBreaker(2, 120*time.Millisecond)
+	fallbackCompilerCB = newCircuitBreaker(2, 120*time.Millisecond)
+
+	proxyPolicyMu.Lock()
+	proxyLocalFastPath = true
+	proxyAsyncWarmup = false
+	proxyMinRunes = 35
+	proxyPolicyMu.Unlock()
+
+	var (
+		primaryFail  atomic.Bool
+		backupFail   atomic.Bool
+		primaryCalls atomic.Int32
+		backupCalls  atomic.Int32
+	)
+	primaryFail.Store(true)
+
+	primaryCompilerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryCalls.Add(1)
+		if primaryFail.Load() {
+			http.Error(w, "primary unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if len(body.Messages) > 0 && body.Messages[0].Content == verifyGatePrompt {
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+			return
+		}
+		orig := decodeCompilerInput(t, body.Messages[1].Content).Original
+		tag := extractStressReqTag(orig)
+		writeModelContent(w, fmt.Sprintf("Primary compact %s.", tag))
+	}))
+	defer primaryCompilerSrv.Close()
+
+	backupCompilerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backupCalls.Add(1)
+		if backupFail.Load() {
+			http.Error(w, "backup unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if len(body.Messages) > 0 && body.Messages[0].Content == verifyGatePrompt {
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+			return
+		}
+		orig := decodeCompilerInput(t, body.Messages[1].Content).Original
+		tag := extractStressReqTag(orig)
+		writeModelContent(w, fmt.Sprintf("Backup compact %s.", tag))
+	}))
+	defer backupCompilerSrv.Close()
+
+	var lastUpstreamPrompt atomic.Value
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var doc map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&doc); err != nil {
+			http.Error(w, "bad upstream json", http.StatusBadRequest)
+			return
+		}
+		if msgs, ok := doc["messages"].([]any); ok && len(msgs) > 0 {
+			if m0, ok := msgs[0].(map[string]any); ok {
+				if content, ok := m0["content"].(string); ok {
+					lastUpstreamPrompt.Store(content)
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"cb-ok","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":20}}`)
+	}))
+	defer upstreamSrv.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "primary",
+		Profiles: map[string]Profile{
+			"primary": {
+				Name:            "primary",
+				APIKey:          "pk",
+				BaseURL:         primaryCompilerSrv.URL,
+				Model:           "primary-m",
+				UpstreamOpenAI:  upstreamSrv.URL + "/v1",
+				FallbackProfile: "backup",
+				TokenEncoding:   "estimate",
+			},
+			"backup": {
+				Name:          "backup",
+				APIKey:        "bk",
+				BaseURL:       backupCompilerSrv.URL,
+				Model:         "backup-m",
+				TokenEncoding: "estimate",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	proxySrv := httptest.NewServer(newServerMux())
+	defer proxySrv.Close()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	defer client.CloseIdleConnections()
+
+	sendPrompt := func(prompt string) *http.Response {
+		raw, _ := json.Marshal(map[string]any{
+			"model":    "gpt-4o",
+			"messages": []any{map[string]any{"role": "user", "content": prompt}},
+		})
+		req, err := http.NewRequest(http.MethodPost, proxySrv.URL+"/v1/chat/completions", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer user-key")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("proxy request failed: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp
+	}
+
+	// Phase 1: CLOSED -> failover to backup -> primary CB trips to OPEN after 2 failures.
+	if st := compilerCB.Status(); st["state"] != "CLOSED" {
+		t.Fatalf("expected initial compilerCB CLOSED, got %+v", st)
+	}
+	beforeFailovers := proxyMetrics.compilerFailoverTotal.Load()
+
+	r1 := sendPrompt(makeStressRedundantProse("REQTAG_CB1"))
+	if r1.StatusCode != http.StatusOK || r1.Header.Get("X-Babel-Status") != "adopted" {
+		t.Fatalf("request 1 failover failed: code=%d status=%q", r1.StatusCode, r1.Header.Get("X-Babel-Status"))
+	}
+	if got, _ := lastUpstreamPrompt.Load().(string); !strings.Contains(got, "Backup compact REQTAG_CB1") {
+		t.Fatalf("expected backup compiler output on req 1, got %q", got)
+	}
+
+	r2 := sendPrompt(makeStressRedundantProse("REQTAG_CB2"))
+	if r2.StatusCode != http.StatusOK || r2.Header.Get("X-Babel-Status") != "adopted" {
+		t.Fatalf("request 2 failover failed: code=%d status=%q", r2.StatusCode, r2.Header.Get("X-Babel-Status"))
+	}
+	if st := compilerCB.Status(); st["state"] != "OPEN" {
+		t.Fatalf("expected primary compilerCB OPEN after 2 failures, got %+v", st)
+	}
+	if proxyMetrics.compilerFailoverTotal.Load() < beforeFailovers+2 {
+		t.Fatalf("expected at least 2 failovers recorded, got delta=%d", proxyMetrics.compilerFailoverTotal.Load()-beforeFailovers)
+	}
+
+	// Phase 2: Trip backup CB to OPEN as well, then confirm LocalFastPath <1ms deterministic
+	// savings remain active while both CBs are OPEN with ZERO compiler calls.
+	backupFail.Store(true)
+	_ = sendPrompt(makeStressRedundantProse("REQTAG_CB3"))
+	_ = sendPrompt(makeStressRedundantProse("REQTAG_CB4"))
+	if st := fallbackCompilerCB.Status(); st["state"] != "OPEN" {
+		t.Fatalf("expected fallbackCompilerCB OPEN after 2 failures, got %+v", st)
+	}
+	if st := compilerCB.Status(); st["state"] != "OPEN" {
+		t.Fatalf("expected primary compilerCB still OPEN, got %+v", st)
+	}
+
+	primaryCalls.Store(0)
+	backupCalls.Store(0)
+	fillerPrompt := strings.Repeat("Please   note   that   in   order   to   verify   REQTAG_LOCALFAST   correctly,   we   should   always   preserve   every   exact   flag   carefully.   ", 2)
+	localStart := time.Now()
+	rLocal := sendPrompt(fillerPrompt)
+	localElapsed := time.Since(localStart)
+	if rLocal.StatusCode != http.StatusOK || rLocal.Header.Get("X-Babel-Status") != "adopted" {
+		t.Fatalf("expected local_fast adopted while CB OPEN, got code=%d status=%q", rLocal.StatusCode, rLocal.Header.Get("X-Babel-Status"))
+	}
+	if localElapsed > 250*time.Millisecond {
+		t.Fatalf("expected fast deterministic local_fast during CB OPEN, took %v", localElapsed)
+	}
+	if rLocal.Header.Get("X-Babel-Saved-Tokens") == "" {
+		t.Fatalf("expected X-Babel-Saved-Tokens non-empty during CB OPEN local_fast")
+	}
+	if primaryCalls.Load() != 0 || backupCalls.Load() != 0 {
+		t.Fatalf("expected 0 compiler LLM calls during CB OPEN, got primary=%d backup=%d", primaryCalls.Load(), backupCalls.Load())
+	}
+	if got, _ := lastUpstreamPrompt.Load().(string); len(got) >= len(fillerPrompt) {
+		t.Fatalf("expected compacted text sent upstream during CB OPEN, got len=%d >= orig=%d", len(got), len(fillerPrompt))
+	}
+
+	// Phase 3: Wait past cooldown -> HALF-OPEN -> healthy primary probe returns CB to CLOSED.
+	time.Sleep(150 * time.Millisecond)
+	if st := compilerCB.Status(); st["state"] != "HALF-OPEN" {
+		t.Fatalf("expected primary compilerCB HALF-OPEN after cooldown, got %+v", st)
+	}
+
+	primaryFail.Store(false)
+	primaryCalls.Store(0)
+	rProbe := sendPrompt(makeStressRedundantProse("REQTAG_PROBE"))
+	if rProbe.StatusCode != http.StatusOK || rProbe.Header.Get("X-Babel-Status") != "adopted" {
+		t.Fatalf("half-open probe failed: code=%d status=%q", rProbe.StatusCode, rProbe.Header.Get("X-Babel-Status"))
+	}
+	if primaryCalls.Load() < 2 {
+		t.Fatalf("expected primary compiler to handle compile+audit probe, got %d calls", primaryCalls.Load())
+	}
+	if got, _ := lastUpstreamPrompt.Load().(string); !strings.Contains(got, "Primary compact REQTAG_PROBE") {
+		t.Fatalf("expected primary compiled output after recovery, got %q", got)
+	}
+	if st := compilerCB.Status(); st["state"] != "CLOSED" || st["failures"].(int) != 0 {
+		t.Fatalf("expected primary compilerCB CLOSED with 0 failures after probe success, got %+v", st)
+	}
+
+	sharedProxyOutboundTransport.CloseIdleConnections()
+}
+
+// Scenario 4: Persistence resilience for ~/.babel_audit_history.json,
+// ~/.babel_savings.json, and ~/.babel_cache.json against corrupt/truncated disk
+// files and concurrent read/write/clear operations under -race.
+func TestProxyE2EStressPersistenceCorruptRecoveryConcurrent(t *testing.T) {
+	t.Run("AuditHistory", func(t *testing.T) {
+		isolateDomainIntegration(t)
+		homeDir := isolateAuditHistoryState(t)
+
+		histPath := auditHistoryFilePath()
+		if !strings.HasPrefix(histPath, homeDir) {
+			t.Fatalf("expected audit history inside isolated homeDir %s, got %s", homeDir, histPath)
+		}
+
+		corruptPayloads := [][]byte{
+			[]byte(`{"schema_version":"audit-history-v1","entries":[{"id":"trunc"`),
+			[]byte("\x00\xff\xfeCORRUPT_BINARY"),
+			[]byte(`{"schema_version":"wrong-v0","entries":[]}`),
+			[]byte(`{"schema_version":"audit-history-v1","blobs":{},"entries":[{"id":"dangling-1","orig_hash":"missing-hash","comp_hash":"missing-hash"}]}`),
+		}
+		for i, payload := range corruptPayloads {
+			if err := os.WriteFile(histPath, payload, 0600); err != nil {
+				t.Fatalf("write corrupt audit payload %d: %v", i, err)
+			}
+			loadAuditHistory()
+		}
+
+		startAuditHistoryFlusher()
+		defer stopAuditHistoryFlusher()
+
+		mux := newServerMux()
+		var wg sync.WaitGroup
+		const workers = 12
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < 20; i++ {
+					recordProxyAuditHistory(ProxyLog{
+						ID:       fmt.Sprintf("hist-stress-%d-%d", id, i),
+						Protocol: "openai",
+						Role:     "user",
+						Decision: "adopted",
+						Strategy: "local_fast",
+						Ratio:    "100→50 tok",
+						Original: fmt.Sprintf("original text %d-%d", id, i),
+						Compiled: fmt.Sprintf("compiled %d-%d", id, i),
+					})
+					switch i % 4 {
+					case 0:
+						saveAuditHistory()
+					case 1:
+						loadAuditHistory()
+					case 2:
+						rec := httptest.NewRecorder()
+						mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/history?limit=10", nil))
+					case 3:
+						if id == 0 && i == 19 {
+							rec := httptest.NewRecorder()
+							mux.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/history", nil))
+						}
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+
+		// Verify clean persistence & recovery after concurrent chaos.
+		clearAuditHistory()
+		recordProxyAuditHistory(ProxyLog{
+			ID:       "hist-sentinel",
+			Protocol: "anthropic",
+			Role:     "system",
+			Decision: "adopted",
+			Strategy: "deep",
+			Ratio:    "200→80 tok",
+			Original: "sentinel original content",
+			Compiled: "sentinel compiled",
+		})
+		saveAuditHistory()
+
+		auditHistory.mu.Lock()
+		auditHistory.resetLocked()
+		auditHistory.mu.Unlock()
+		loadAuditHistory()
+
+		got, ok := findAuditHistoryByID("hist-sentinel")
+		if !ok || got.Compiled != "sentinel compiled" {
+			t.Fatalf("failed to recover clean audit history entry after reload: ok=%v entry=%+v", ok, got)
+		}
+		raw, err := os.ReadFile(histPath)
+		if err != nil || !json.Valid(raw) {
+			t.Fatalf("persisted audit history is invalid JSON: err=%v", err)
+		}
+	})
+
+	t.Run("SavingsHistory", func(t *testing.T) {
+		isolateDomainIntegration(t)
+		isolateProxyState(t)
+		savingsHistory.reset()
+		t.Cleanup(func() { savingsHistory.reset() })
+
+		savPath := savingsFilePath()
+		homeDir := os.Getenv("HOME")
+		if !strings.HasPrefix(savPath, homeDir) {
+			t.Fatalf("expected savings history inside isolated homeDir %s, got %s", homeDir, savPath)
+		}
+
+		corruptPayloads := [][]byte{
+			[]byte(`{"schema_version":"savings-v1","buckets":{"12345":`),
+			[]byte("\x00\xffCORRUPT_SAVINGS"),
+			[]byte(`{"schema_version":"old-v0","buckets":{}}`),
+			[]byte(`{"schema_version":"savings-v1","buckets":{"not-an-int":{"proxy_orig":10}}}`),
+		}
+		for i, payload := range corruptPayloads {
+			if err := os.WriteFile(savPath, payload, 0600); err != nil {
+				t.Fatalf("write corrupt savings payload %d: %v", i, err)
+			}
+			loadSavingsHistory()
+		}
+
+		startSavingsFlusher()
+		defer stopSavingsFlusher()
+
+		mux := newServerMux()
+		now := time.Now()
+		var wg sync.WaitGroup
+		const workers = 12
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < 20; i++ {
+					recordSavingsEvent("proxy", 100, 40, now.Add(-time.Duration(i%5)*time.Minute))
+					switch i % 3 {
+					case 0:
+						saveSavingsHistory()
+					case 1:
+						loadSavingsHistory()
+					case 2:
+						rec := httptest.NewRecorder()
+						mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/savings?range=1h", nil))
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+
+		savingsHistory.reset()
+		recordSavingsEvent("proxy", 500, 200, now)
+		if err := saveSavingsHistoryErr(); err != nil {
+			t.Fatalf("saveSavingsHistoryErr failed: %v", err)
+		}
+		savingsHistory.reset()
+		loadSavingsHistory()
+
+		series, err := savingsHistory.query("1h", now)
+		if err != nil {
+			t.Fatalf("query savings after reload failed: %v", err)
+		}
+		if series.Totals.SavedTokens != 200 || series.Totals.OrigTokens != 500 {
+			t.Fatalf("unexpected savings totals after recovery: %+v", series.Totals)
+		}
+		raw, err := os.ReadFile(savPath)
+		if err != nil || !json.Valid(raw) {
+			t.Fatalf("persisted savings history is invalid JSON: err=%v", err)
+		}
+	})
+
+	t.Run("DiskCache", func(t *testing.T) {
+		isolateDomainIntegration(t)
+		isolateProxyState(t)
+
+		cPath := cacheFilePath()
+		homeDir := os.Getenv("HOME")
+		if !strings.HasPrefix(cPath, filepath.Clean(homeDir)) {
+			t.Fatalf("expected disk cache inside isolated homeDir %s, got %s", homeDir, cPath)
+		}
+
+		corruptPayloads := [][]byte{
+			[]byte(`{"k1":{"compiled":"truncated`),
+			[]byte("\x00\xffCORRUPT_CACHE"),
+			[]byte(`null`),
+		}
+		for i, payload := range corruptPayloads {
+			if err := os.WriteFile(cPath, payload, 0600); err != nil {
+				t.Fatalf("write corrupt cache payload %d: %v", i, err)
+			}
+			initDiskCache()
+		}
+
+		stopFlush := startAsyncCacheFlusher(15 * time.Millisecond)
+		defer stopFlush()
+
+		var wg sync.WaitGroup
+		const workers = 12
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < 20; i++ {
+					key := fmt.Sprintf("stress-cache-%d-%d", id, i)
+					cacheMutex.Lock()
+					setDiskCacheEntryLocked(key, CacheEntry{
+						Compiled:   fmt.Sprintf("comp-%d-%d", id, i),
+						LastAccess: time.Now().Unix(),
+					})
+					cacheMutex.Unlock()
+					scheduleDiskCacheSave()
+
+					switch i % 4 {
+					case 0:
+						saveDiskCacheOnly()
+					case 1:
+						initDiskCache()
+					case 2:
+						cacheMutex.RLock()
+						_ = len(diskCache)
+						cacheMutex.RUnlock()
+					case 3:
+						if id == 0 && i == 19 {
+							clearAllRuntimeCaches()
+						}
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+
+		clearAllRuntimeCaches()
+		cacheMutex.Lock()
+		setDiskCacheEntryLocked("sentinel-key", CacheEntry{
+			Compiled:   "sentinel-compiled",
+			LastAccess: time.Now().Unix(),
+		})
+		cacheMutex.Unlock()
+		scheduleDiskCacheSave()
+		stopFlush()
+
+		cacheMutex.Lock()
+		diskCache = make(map[string]CacheEntry)
+		cacheMutex.Unlock()
+		initDiskCache()
+
+		cacheMutex.RLock()
+		entry, ok := diskCache["sentinel-key"]
+		cacheMutex.RUnlock()
+		if !ok || entry.Compiled != "sentinel-compiled" {
+			t.Fatalf("failed to recover clean disk cache entry: ok=%v entry=%+v", ok, entry)
+		}
+		raw, err := os.ReadFile(cPath)
+		if err != nil || !json.Valid(raw) {
+			t.Fatalf("persisted disk cache is invalid JSON: err=%v", err)
+		}
+	})
+}
