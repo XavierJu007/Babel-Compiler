@@ -6,11 +6,15 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+const maxRetryAfterBackoff = 60 * time.Second
 
 // upstreamAPIError preserves HTTP status codes from compiler/auditor APIs while
 // keeping the exact legacy error message text expected by callers and UI tests.
@@ -18,6 +22,32 @@ type upstreamAPIError struct {
 	StatusCode int
 	TargetURL  string
 	SafeBody   string
+	RetryAfter time.Duration
+}
+
+func parseRetryAfterHeader(raw string, now time.Time) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	var d time.Duration
+	if secs, err := strconv.Atoi(raw); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		d = time.Duration(secs) * time.Second
+	} else if t, err := http.ParseTime(raw); err == nil {
+		d = t.Sub(now)
+		if d <= 0 {
+			return 0
+		}
+	} else {
+		return 0
+	}
+	if d > maxRetryAfterBackoff {
+		d = maxRetryAfterBackoff
+	}
+	return d
 }
 
 func (e *upstreamAPIError) Error() string {
@@ -106,7 +136,9 @@ func classifyCompilerError(err error, ctxErr error) compilerErrorKind {
 	if strings.Contains(msg, "上游 api 错误 (503)") || strings.Contains(msg, "上游 api 错误 (529)") || strings.Contains(msg, "overloaded") {
 		return compilerErrOverloaded
 	}
-	if strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline exceeded") {
+	if strings.Contains(msg, "上游 api 错误 (408)") || strings.Contains(msg, "上游 api 错误 (504)") ||
+		strings.Contains(msg, "request timeout") || strings.Contains(msg, "gateway timeout") ||
+		strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline exceeded") {
 		return compilerErrTimeout
 	}
 	return compilerErrHardFailure
@@ -465,7 +497,19 @@ func (l *adaptiveConcurrencyLimiter) RecordSuccess(elapsed time.Duration) {
 	}
 }
 
+func extractRetryAfter(err error) time.Duration {
+	var apiErr *upstreamAPIError
+	if errors.As(err, &apiErr) && apiErr.RetryAfter > 0 {
+		return apiErr.RetryAfter
+	}
+	return 0
+}
+
 func (l *adaptiveConcurrencyLimiter) RecordBackpressure(kind compilerErrorKind) {
+	l.RecordBackpressureWithError(kind, nil)
+}
+
+func (l *adaptiveConcurrencyLimiter) RecordBackpressureWithError(kind compilerErrorKind, err error) {
 	if kind == compilerErrNone || kind == compilerErrCanceled {
 		return
 	}
@@ -483,6 +527,12 @@ func (l *adaptiveConcurrencyLimiter) RecordBackpressure(kind compilerErrorKind) 
 		backoff := (250 * time.Millisecond) << shift
 		if backoff > 4*time.Second {
 			backoff = 4 * time.Second
+		}
+		if retryAfter := extractRetryAfter(err); retryAfter > backoff {
+			backoff = retryAfter
+		}
+		if backoff > maxRetryAfterBackoff {
+			backoff = maxRetryAfterBackoff
 		}
 		until := time.Now().Add(backoff)
 		if until.After(l.pacingUntil) {

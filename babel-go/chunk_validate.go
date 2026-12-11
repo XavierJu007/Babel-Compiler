@@ -53,6 +53,8 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 	doneCount := 0
 	nextEmit := 0
 	firstStreamed := false
+	var firstDeltaSent atomic.Bool
+	emittedAny := false
 
 	workers := parallelChunkWorkers
 	if workers > len(chunks) {
@@ -80,7 +82,18 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 
 				var live *streamHooks
 				if idx == 0 && hooks.onFirstDelta != nil {
-					live = &streamHooks{onDelta: hooks.onFirstDelta, onReset: hooks.onFirstReset}
+					live = &streamHooks{
+						onDelta: func(d string) {
+							firstDeltaSent.Store(true)
+							hooks.onFirstDelta(d)
+						},
+						onReset: func() {
+							firstDeltaSent.Store(false)
+							if hooks.onFirstReset != nil {
+								hooks.onFirstReset()
+							}
+						},
+					}
 				}
 				cand, cacheHit, genErr := generateChunk(ctx, p, dialect, chunks, idx, englishOnly, true, req.NoCache, live)
 				if genErr != nil {
@@ -98,6 +111,15 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 				doneCount++
 				if idx == 0 && genErr == nil {
 					firstStreamed = !cacheHit
+					if firstStreamed {
+						emittedAny = true
+					}
+				}
+				if idx == 0 && genErr != nil && firstDeltaSent.Load() {
+					firstDeltaSent.Store(false)
+					if hooks.onFirstReset != nil {
+						hooks.onFirstReset()
+					}
 				}
 				if hooks.onProgress != nil {
 					hooks.onProgress(doneCount, len(chunks))
@@ -107,9 +129,10 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 					for nextEmit < len(chunks) && ready[nextEmit] {
 						if outcomes[nextEmit].GenErr == nil && !(nextEmit == 0 && firstStreamed) {
 							seg := outcomes[nextEmit].Candidate
-							if nextEmit > 0 {
+							if emittedAny {
 								seg = "\n" + seg
 							}
+							emittedAny = true
 							hooks.onOrderedChunk(seg)
 						}
 						nextEmit++
@@ -413,7 +436,12 @@ func compileChunkedValidated(ctx context.Context, req CompileReq, p, auditor, re
 			adopted++
 			parts[i] = o.Candidate
 		} else {
-			parts[i] = strings.TrimRight(o.Source, "\r\n")
+			if i < len(outcomes)-1 {
+				// Preserve blank-line (\n\n) boundaries between blocks when joining with "\n".
+				parts[i] = strings.TrimSuffix(strings.TrimSuffix(o.Source, "\n"), "\r")
+			} else {
+				parts[i] = strings.TrimRight(o.Source, "\r\n")
+			}
 			fallbackNotes = append(fallbackNotes, fmt.Sprintf("第%d块 %s", i+1, o.Note))
 		}
 	}

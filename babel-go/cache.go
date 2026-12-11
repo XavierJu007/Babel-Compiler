@@ -334,6 +334,12 @@ func startAsyncCacheFlusher(debounce time.Duration) func() {
 			close(stop)
 			cacheFlushMu.Unlock()
 			<-done
+			if cacheFlushDiskDirty.Swap(false) {
+				saveDiskCacheOnly()
+			}
+			if cacheFlushValDirty.Swap(false) && proxyValidationCachePersist {
+				saveValidationCache()
+			}
 		})
 	}
 }
@@ -410,9 +416,12 @@ func makeCacheKey(dialect Dialect, p Profile, text string) string {
 		GuidanceSHA256   string
 		CredentialSHA256 string
 		Text             string
+		DisableThinking  bool   `json:",omitempty"`
+		ReasoningEffort  string `json:",omitempty"`
 	}{Version: candidateCacheVersion, Endpoint: compilerRequestURL(p.BaseURL), Model: p.Model,
 		Dialect: dialect.Name, PromptVersion: dialect.PromptHash, PromptSHA256: promptDigest,
-		GuidanceSHA256: guidanceDigest, CredentialSHA256: credentialDigest, Text: text}
+		GuidanceSHA256: guidanceDigest, CredentialSHA256: credentialDigest, Text: text,
+		DisableThinking: p.DisableThinking, ReasoningEffort: normalizeReasoningEffort(p.ReasoningEffort)}
 	raw, _ := json.Marshal(identity)
 	h := sha256.Sum256(raw)
 	return hex.EncodeToString(h[:])
@@ -452,11 +461,14 @@ func makeChunkCacheKey(dialect Dialect, p Profile, chunkText, chunkRole string, 
 		EnglishOnly      bool
 		ChunkHintSHA256  string
 		Text             string
+		DisableThinking  bool   `json:",omitempty"`
+		ReasoningEffort  string `json:",omitempty"`
 	}{
 		Version: chunkCacheVersion, Endpoint: compilerRequestURL(p.BaseURL), Model: p.Model,
 		Dialect: dialect.Name, PromptVersion: dialect.PromptHash, PromptSHA256: promptDigest,
 		GuidanceSHA256: guidanceDigest, CredentialSHA256: credentialDigest,
 		ChunkRole: chunkRole, EnglishOnly: englishOnly, ChunkHintSHA256: hintDigest, Text: chunkText,
+		DisableThinking: p.DisableThinking, ReasoningEffort: normalizeReasoningEffort(p.ReasoningEffort),
 	}
 	raw, _ := json.Marshal(identity)
 	h := sha256.Sum256(raw)

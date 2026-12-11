@@ -234,10 +234,15 @@ func callLLMContextLimit(ctx context.Context, p Profile, sysPrompt, userPrompt s
 	}
 	if resp.StatusCode != 200 {
 		safeErrBody := redactSecrets(redactURLQuerySecret(string(bodyBytes)))
+		var retryAfter time.Duration
+		if resp.StatusCode == http.StatusTooManyRequests {
+			retryAfter = parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now())
+		}
 		return "", &upstreamAPIError{
 			StatusCode: resp.StatusCode,
 			TargetURL:  sanitizeURLForDisplay(targetURL),
 			SafeBody:   safeErrBody,
+			RetryAfter: retryAfter,
 		}
 	}
 

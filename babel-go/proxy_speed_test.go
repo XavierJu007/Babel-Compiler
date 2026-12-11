@@ -1029,3 +1029,101 @@ func TestProxyToolResultTrackerRecordHashParity(t *testing.T) {
 		}
 	}
 }
+
+func TestShadowWarmupShutdownCancelsActiveAndDrainsQueuedWithoutLeaks(t *testing.T) {
+	isolateCompilerState(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	oldWorkers := proxyWarmupWorkers
+	proxyWarmupWorkers = 1
+	t.Cleanup(func() { proxyWarmupWorkers = oldWorkers })
+
+	activeStarted := make(chan struct{})
+	activeCanceled := make(chan struct{})
+	activeExited := make(chan struct{})
+	var allowComplete atomic.Bool
+	var startOnce sync.Once
+	var cancelOnce sync.Once
+
+	compiler := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if len(body.Messages) > 0 && body.Messages[0].Content == verifyGatePrompt {
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+			return
+		}
+		if allowComplete.Load() {
+			writeModelContent(w, "状态=待审 ⇒ 主管批准")
+			return
+		}
+		defer close(activeExited)
+		startOnce.Do(func() { close(activeStarted) })
+		select {
+		case <-r.Context().Done():
+			cancelOnce.Do(func() { close(activeCanceled) })
+		case <-time.After(10 * time.Second):
+		}
+	}))
+	defer compiler.Close()
+
+	prof := Profile{Name: "main", APIKey: "k-test", BaseURL: compiler.URL, Model: "gen"}
+	cfg := Config{ActiveProfile: "main", Profiles: map[string]Profile{"main": prof}}
+	dialect := getDialect(defaultDialectName)
+
+	st1 := enqueueShadowWarmupWithOptions("openai", "system", strings.Repeat("First warmup item to occupy single worker. ", 3), prof, &cfg, dialect, nil, nil, "k-1", false)
+	if st1 != warmupEnqueued {
+		t.Fatalf("first enqueue status=%v; want warmupEnqueued", st1)
+	}
+	select {
+	case <-activeStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for active warmup job")
+	}
+
+	st2 := enqueueShadowWarmupWithOptions("openai", "system", strings.Repeat("Queued warmup item that should be drained on shutdown. ", 3), prof, &cfg, dialect, nil, nil, "k-2", false)
+	if st2 != warmupEnqueued {
+		t.Fatalf("second enqueue status=%v; want warmupEnqueued", st2)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		shutdownShadowWarmup()
+		close(done)
+	}()
+
+	select {
+	case <-activeCanceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdownShadowWarmup did not cancel active warmup job context")
+	}
+	select {
+	case <-activeExited:
+	case <-time.After(3 * time.Second):
+		t.Fatal("active warmup HTTP handler did not exit")
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdownShadowWarmup did not return cleanly")
+	}
+
+	if total, _, _, _, _ := shadowWarmupPQ.Depth(); total != 0 {
+		t.Fatalf("expected empty warmup PQ after shutdown, got total=%d", total)
+	}
+	if _, loaded := shadowWarmupFlight.Load("k-1"); loaded {
+		t.Fatal("expected active flight key k-1 cleared after shutdown")
+	}
+	if _, loaded := shadowWarmupFlight.Load("k-2"); loaded {
+		t.Fatal("expected drained flight key k-2 cleared after shutdown")
+	}
+
+	// Ensure warmup pool can restart cleanly in subsequent runs after shutdown.
+	allowComplete.Store(true)
+	restarted := enqueueShadowWarmupWithOptions("openai", "system", strings.Repeat("Post-shutdown item to verify worker restart. ", 3), prof, &cfg, dialect, nil, nil, "k-3", false)
+	if restarted != warmupEnqueued {
+		t.Fatalf("expected enqueue after shutdown to succeed, got %v", restarted)
+	}
+	drainShadowWarmup(3 * time.Second)
+	shutdownShadowWarmup()
+}

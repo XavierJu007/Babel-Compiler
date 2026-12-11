@@ -376,4 +376,79 @@ func TestCLISingleRequestRecoveryTracksCacheBytes(t *testing.T) {
 	}
 }
 
+func TestCacheKeysIsolateThinkingControls(t *testing.T) {
+	dialect := getDialect(defaultDialectName)
+	base := Profile{Name: "p", APIKey: "k", BaseURL: "https://api.example.com/v1", Model: "gpt-4o-mini"}
+	disabled := base
+	disabled.DisableThinking = true
+	effortNone := base
+	effortNone.ReasoningEffort = "none"
+	effortLow := base
+	effortLow.ReasoningEffort = "low"
+	effortDefault := base
+	effortDefault.ReasoningEffort = "default"
+
+	kBase := makeCacheKey(dialect, base, "prompt text")
+	if makeCacheKey(dialect, effortDefault, "prompt text") != kBase {
+		t.Fatal("ReasoningEffort='default' should normalize to empty in makeCacheKey")
+	}
+	for name, other := range map[string]Profile{
+		"disable_thinking": disabled,
+		"effort_none":      effortNone,
+		"effort_low":       effortLow,
+	} {
+		if makeCacheKey(dialect, other, "prompt text") == kBase {
+			t.Fatalf("makeCacheKey collided when %s changed", name)
+		}
+		if makeChunkCacheKey(dialect, other, "chunk", "first", false, "") == makeChunkCacheKey(dialect, base, "chunk", "first", false, "") {
+			t.Fatalf("makeChunkCacheKey collided when %s changed", name)
+		}
+	}
+	if makeCacheKey(dialect, effortNone, "prompt text") == makeCacheKey(dialect, effortLow, "prompt text") {
+		t.Fatal("makeCacheKey collided between effort=none and effort=low")
+	}
+
+	req := CompileReq{Text: "source text"}
+	vkBase := makeValidationCacheKey(req, "blind", base, base, "candidate")
+	if makeValidationCacheKey(req, "blind", disabled, base, "candidate") == vkBase {
+		t.Fatal("validationCacheKey collided when auditor DisableThinking changed")
+	}
+	if makeValidationCacheKey(req, "blind", base, effortLow, "candidate") == vkBase {
+		t.Fatal("validationCacheKey collided when reader ReasoningEffort changed")
+	}
+	if makeValidationCacheKey(req, "blind", effortDefault, base, "candidate") != vkBase {
+		t.Fatal("validationCacheKey should normalize auditor ReasoningEffort='default' to empty")
+	}
+}
+
+func TestAsyncCacheFlusherStopFlushesDirtyFlagsOnStop(t *testing.T) {
+	isolateCompilerState(t)
+	oldPersist := proxyValidationCachePersist
+	proxyValidationCachePersist = true
+	t.Cleanup(func() { proxyValidationCachePersist = oldPersist })
+
+	stopFlush := startAsyncCacheFlusher(time.Hour)
+	cacheMutex.Lock()
+	setDiskCacheEntryLocked("stop-flush-key", CacheEntry{Compiled: "persisted-on-stop", Model: "m", Mode: defaultDialectName})
+	cacheMutex.Unlock()
+	validationCache.Put(validationCacheKey{SourceSHA256: "s1", CandidateSHA256: "c1", ValidationMode: "compare"}, newValidation("passed", "llm_compare"), 5*time.Minute)
+
+	// Simulate dirty flags set right as stop() runs without trigger consumed.
+	cacheFlushDiskDirty.Store(true)
+	cacheFlushValDirty.Store(true)
+	stopFlush()
+
+	if cacheFlushDiskDirty.Load() || cacheFlushValDirty.Load() {
+		t.Fatal("expected dirty flags cleared by stop()")
+	}
+	rawCache, err := os.ReadFile(cacheFilePath())
+	if err != nil || !strings.Contains(string(rawCache), "persisted-on-stop") {
+		t.Fatalf("expected disk cache flushed on stop(), err=%v body=%s", err, string(rawCache))
+	}
+	rawVal, err := os.ReadFile(validationCacheFilePath())
+	if err != nil || !strings.Contains(string(rawVal), "cand") && !strings.Contains(string(rawVal), "c1") {
+		t.Fatalf("expected validation cache flushed on stop(), err=%v body=%s", err, string(rawVal))
+	}
+}
+
 

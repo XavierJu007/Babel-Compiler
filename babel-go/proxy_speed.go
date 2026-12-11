@@ -515,6 +515,7 @@ type shadowWarmupPriorityQueue struct {
 	totalBytes int64
 	maxItems   int
 	maxBytes   int64
+	closed     bool
 }
 
 func newShadowWarmupPriorityQueue(maxItems int, maxBytes int64) *shadowWarmupPriorityQueue {
@@ -547,6 +548,9 @@ func (q *shadowWarmupPriorityQueue) Enqueue(job shadowWarmupJob) (accepted bool,
 	prio := warmupPriorityForRole(job.role)
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.closed {
+		return false, nil
+	}
 	for q.totalItems >= q.maxItems || q.totalBytes+job.reservedBytes > q.maxBytes {
 		shed := false
 		for tier := 2; tier > prio; tier-- {
@@ -568,17 +572,57 @@ func (q *shadowWarmupPriorityQueue) Enqueue(job shadowWarmupJob) (accepted bool,
 }
 
 func (q *shadowWarmupPriorityQueue) Pop() shadowWarmupJob {
+	job, _ := q.PopOrClose()
+	return job
+}
+
+func (q *shadowWarmupPriorityQueue) PopOrClose() (shadowWarmupJob, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	for q.totalItems == 0 {
+	for q.totalItems == 0 && !q.closed {
 		q.cond.Wait()
+	}
+	if q.closed {
+		return shadowWarmupJob{}, false
 	}
 	for tier := 0; tier < 3; tier++ {
 		if len(q.buckets[tier]) > 0 {
-			return q.popTierHeadLocked(tier)
+			return q.popTierHeadLocked(tier), true
 		}
 	}
-	return shadowWarmupJob{}
+	return shadowWarmupJob{}, false
+}
+
+func (q *shadowWarmupPriorityQueue) Close() {
+	q.mu.Lock()
+	q.closed = true
+	q.cond.Broadcast()
+	q.mu.Unlock()
+}
+
+func (q *shadowWarmupPriorityQueue) Reopen() {
+	q.mu.Lock()
+	q.closed = false
+	q.mu.Unlock()
+}
+
+func (q *shadowWarmupPriorityQueue) Drain() []shadowWarmupJob {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.totalItems == 0 {
+		return nil
+	}
+	drained := make([]shadowWarmupJob, 0, q.totalItems)
+	for tier := 0; tier < 3; tier++ {
+		for i := range q.buckets[tier] {
+			drained = append(drained, q.buckets[tier][i])
+			q.buckets[tier][i] = shadowWarmupJob{}
+		}
+		q.buckets[tier] = nil
+	}
+	q.totalItems = 0
+	q.totalBytes = 0
+	return drained
 }
 
 func (q *shadowWarmupPriorityQueue) Depth() (total, high, med, low int, bytes int64) {
@@ -588,11 +632,16 @@ func (q *shadowWarmupPriorityQueue) Depth() (total, high, med, low int, bytes in
 }
 
 var (
-	shadowWarmupOnce    sync.Once
-	shadowWarmupPQ      = newShadowWarmupPriorityQueue(shadowWarmupQueueSize, maxShadowWarmupQueueBytes)
-	shadowWarmupFlight  sync.Map
-	shadowWarmupPending sync.WaitGroup
-	warmupLimiter       = newAdaptiveConcurrencyLimiter(1, defaultWarmupInitConcurrency, defaultProxyMaxConcurrency)
+	shadowWarmupMu             sync.Mutex
+	shadowWarmupWorkersRunning bool
+	shadowWarmupShuttingDown   bool
+	shadowWarmupWorkersWG      sync.WaitGroup
+	shadowWarmupCtx            context.Context
+	shadowWarmupCancel         context.CancelFunc
+	shadowWarmupPQ             = newShadowWarmupPriorityQueue(shadowWarmupQueueSize, maxShadowWarmupQueueBytes)
+	shadowWarmupFlight         sync.Map
+	shadowWarmupPending        sync.WaitGroup
+	warmupLimiter              = newAdaptiveConcurrencyLimiter(1, defaultWarmupInitConcurrency, defaultProxyMaxConcurrency)
 
 	warmupSeenMu    sync.Mutex
 	warmupSeenCache = newTTLLRU[string, int](proxyWarmupSeenCapacity)
@@ -688,16 +737,28 @@ const (
 	warmupQueueFull
 )
 
-func startShadowWarmupWorkers() {
+func ensureShadowWarmupWorkersLocked() {
+	if shadowWarmupWorkersRunning {
+		return
+	}
+	shadowWarmupPQ.Reopen()
+	shadowWarmupCtx, shadowWarmupCancel = context.WithCancel(context.Background())
+	shadowWarmupWorkersRunning = true
 	workers := proxyWarmupWorkers
 	if workers < 1 {
 		workers = defaultProxyMaxConcurrency
 	}
+	ctx := shadowWarmupCtx
 	for i := 0; i < workers; i++ {
+		shadowWarmupWorkersWG.Add(1)
 		go func() {
+			defer shadowWarmupWorkersWG.Done()
 			for {
-				job := shadowWarmupPQ.Pop()
-				runShadowWarmup(job)
+				job, ok := shadowWarmupPQ.PopOrClose()
+				if !ok {
+					return
+				}
+				runShadowWarmupContext(ctx, job)
 			}
 		}()
 	}
@@ -748,9 +809,16 @@ func enqueueShadowWarmupWithOptions(protocol, role, text string, p Profile, cfg 
 		enqueuedAt:         time.Now(),
 	}
 	job.reservedBytes = approxShadowWarmupJobBytes(job)
-	shadowWarmupOnce.Do(startShadowWarmupWorkers)
+	shadowWarmupMu.Lock()
+	if shadowWarmupShuttingDown {
+		shadowWarmupMu.Unlock()
+		shadowWarmupFlight.Delete(key)
+		return warmupQueueFull
+	}
+	ensureShadowWarmupWorkersLocked()
 	shadowWarmupPending.Add(1)
 	accepted, evicted := shadowWarmupPQ.Enqueue(job)
+	shadowWarmupMu.Unlock()
 	for _, victim := range evicted {
 		shadowWarmupFlight.Delete(victim.cacheKey)
 		shadowWarmupPending.Done()
@@ -778,7 +846,41 @@ func drainShadowWarmup(timeout time.Duration) {
 	}
 }
 
+func shutdownShadowWarmup() {
+	shadowWarmupMu.Lock()
+	shadowWarmupShuttingDown = true
+	cancel := shadowWarmupCancel
+	shadowWarmupPQ.Close()
+	drained := shadowWarmupPQ.Drain()
+	shadowWarmupMu.Unlock()
+
+	for _, victim := range drained {
+		shadowWarmupFlight.Delete(victim.cacheKey)
+		shadowWarmupPending.Done()
+	}
+	if cancel != nil {
+		cancel()
+	}
+	shadowWarmupPending.Wait()
+	shadowWarmupWorkersWG.Wait()
+
+	shadowWarmupMu.Lock()
+	shadowWarmupWorkersRunning = false
+	shadowWarmupCtx = nil
+	shadowWarmupCancel = nil
+	shadowWarmupPQ.Reopen()
+	shadowWarmupShuttingDown = false
+	shadowWarmupMu.Unlock()
+}
+
 func executeWarmupTarget(job shadowWarmupJob, target Profile, cfg *Config, cb *CircuitBreaker, trackLimiter bool) (CompileResp, error, compilerErrorKind, bool) {
+	return executeWarmupTargetContext(context.Background(), job, target, cfg, cb, trackLimiter)
+}
+
+func executeWarmupTargetContext(ctx context.Context, job shadowWarmupJob, target Profile, cfg *Config, cb *CircuitBreaker, trackLimiter bool) (CompileResp, error, compilerErrorKind, bool) {
+	if ctx.Err() != nil {
+		return CompileResp{}, ctx.Err(), compilerErrCanceled, false
+	}
 	if !cb.CanAdmit() {
 		return CompileResp{}, nil, compilerErrNone, false
 	}
@@ -789,7 +891,7 @@ func executeWarmupTarget(job shadowWarmupJob, target Profile, cfg *Config, cb *C
 
 	// Execution timeout starts AFTER queue/limiter admission so queueing time
 	// never eats into the LLM round-trip deadline.
-	execCtx, cancel := context.WithTimeout(context.Background(), shadowWarmupTimeout)
+	execCtx, cancel := context.WithTimeout(ctx, shadowWarmupTimeout)
 	defer cancel()
 
 	targetKey := job.cacheKey
@@ -869,7 +971,7 @@ func executeWarmupTarget(job shadowWarmupJob, target Profile, cfg *Config, cb *C
 		cb.ReleaseProbe(probeID)
 		proxyMetrics.compilerRateLimitTotal.Add(1)
 		if trackLimiter {
-			warmupLimiter.RecordBackpressure(compilerErrRateLimit)
+			warmupLimiter.RecordBackpressureWithError(compilerErrRateLimit, err)
 		}
 	case compilerErrCanceled:
 		cb.ReleaseProbe(probeID)
@@ -881,7 +983,7 @@ func executeWarmupTarget(job shadowWarmupJob, target Profile, cfg *Config, cb *C
 		cb.RecordFailureWithReason(msg)
 	default:
 		if trackLimiter {
-			warmupLimiter.RecordBackpressure(kind)
+			warmupLimiter.RecordBackpressureWithError(kind, err)
 		}
 		detail := sanitizeCircuitError(err.Error())
 		if detail == "" {
@@ -893,12 +995,20 @@ func executeWarmupTarget(job shadowWarmupJob, target Profile, cfg *Config, cb *C
 }
 
 func runShadowWarmup(job shadowWarmupJob) {
+	runShadowWarmupContext(context.Background(), job)
+}
+
+func runShadowWarmupContext(ctx context.Context, job shadowWarmupJob) {
 	defer shadowWarmupPending.Done()
 	key := job.cacheKey
 	if key == "" {
 		key = makeCacheKey(job.dialect, job.profile, job.text)
 	}
 	defer shadowWarmupFlight.Delete(key)
+
+	if ctx.Err() != nil {
+		return
+	}
 
 	// Shed stale low-priority user jobs if backlog has accumulated.
 	if !job.enqueuedAt.IsZero() && warmupPriorityForRole(job.role) >= 2 && time.Since(job.enqueuedAt) > shadowWarmupStaleLowWait {
@@ -915,6 +1025,10 @@ func runShadowWarmup(job shadowWarmupJob) {
 		cfgVal = loadConfig()
 	}
 	fbProfile, hasFallback, _ := resolveFallbackProfile(cfgVal, job.profile)
+	compilerCB.SyncTarget(compilerCBTargetKey(job.profile))
+	if hasFallback {
+		fallbackCompilerCB.SyncTarget(compilerCBTargetKey(fbProfile))
+	}
 
 	logWarmupNote := func(strategy, reason string) {
 		appendProxyLog(ProxyLog{
@@ -930,15 +1044,15 @@ func runShadowWarmup(job shadowWarmupJob) {
 	}
 
 	tryFallback := func(triggerReason string) bool {
-		if !hasFallback || !fallbackCompilerCB.CanAdmit() {
+		if ctx.Err() != nil || !hasFallback || !fallbackCompilerCB.CanAdmit() {
 			return false
 		}
 		proxyMetrics.compilerFailoverTotal.Add(1)
-		_, fbErr, fbKind, ran := executeWarmupTarget(job, fbProfile, &cfgVal, fallbackCompilerCB, false)
+		_, fbErr, fbKind, ran := executeWarmupTargetContext(ctx, job, fbProfile, &cfgVal, fallbackCompilerCB, false)
 		if !ran {
 			return false
 		}
-		if fbKind == compilerErrNone || fbKind == compilerErrMeasurement {
+		if fbKind == compilerErrNone || fbKind == compilerErrMeasurement || fbKind == compilerErrCanceled {
 			return true
 		}
 		if fbKind == compilerErrValidation {
@@ -974,7 +1088,7 @@ func runShadowWarmup(job shadowWarmupJob) {
 				return
 			}
 		}
-		waitCtx, cancelWait := context.WithTimeout(context.Background(), shadowWarmupQueueWaitTimeout)
+		waitCtx, cancelWait := context.WithTimeout(ctx, shadowWarmupQueueWaitTimeout)
 		releaseLimiter, acquired = warmupLimiter.Acquire(waitCtx)
 		cancelWait()
 		if !acquired {
@@ -982,7 +1096,7 @@ func runShadowWarmup(job shadowWarmupJob) {
 		}
 	}
 
-	_, err, kind, ran := executeWarmupTarget(job, job.profile, &cfgVal, compilerCB, true)
+	_, err, kind, ran := executeWarmupTargetContext(ctx, job, job.profile, &cfgVal, compilerCB, true)
 	releaseLimiter()
 	if !ran {
 		_ = tryFallback("主编译半开探针在途")

@@ -450,6 +450,7 @@ func newServerMux() *http.ServeMux {
 				json.NewEncoder(w).Encode(map[string]string{"detail": "写入配置文件失败: " + err.Error()})
 				return
 			}
+			syncServerCircuitBreakers(cfg)
 			json.NewEncoder(w).Encode(map[string]string{"status": "ok", "config_path": configPath()})
 			return
 		}
@@ -718,7 +719,7 @@ func newServerMux() *http.ServeMux {
 			return
 		}
 
-		effProfile, effUpstream := resolveEffectiveServerProfile(loadConfig())
+		effProfile, effUpstream := syncServerCircuitBreakers(loadConfig())
 		q := r.URL.Query()
 		summaryMode := strings.EqualFold(strings.TrimSpace(q.Get("view")), "summary")
 		paginated := summaryMode || q.Get("page") != "" || q.Get("page_size") != ""
@@ -876,7 +877,7 @@ func newServerMux() *http.ServeMux {
 		cacheCount := len(diskCache)
 		cacheBytes := diskCacheApproxBytesLocked()
 		cacheMutex.RUnlock()
-		effProfile, effUpstream := resolveEffectiveServerProfile(loadConfig())
+		effProfile, effUpstream := syncServerCircuitBreakers(loadConfig())
 		healthPayload := map[string]any{
 			"status":               "ok",
 			"version":              version,
@@ -993,6 +994,20 @@ func startServer(preferredAddr string, autoOpen bool) {
 	}
 }
 
+func syncServerCircuitBreakers(cfg Config) (Profile, string) {
+	effProfile, effUpstream := resolveEffectiveServerProfile(cfg)
+	compilerCB.SyncTarget(compilerCBTargetKey(effProfile))
+	if fbProf, hasFB, _ := resolveFallbackProfile(cfg, effProfile); hasFB {
+		fallbackCompilerCB.SyncTarget(compilerCBTargetKey(fbProf))
+	}
+	return effProfile, effUpstream
+}
+
+var (
+	serverShutdownTimeout = 15 * time.Second
+	serverHandlerHook     func(http.Handler) http.Handler
+)
+
 func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan error, error) {
 	if profName := strings.TrimSpace(opts.DefaultProfile); profName != "" {
 		cfg := loadConfig()
@@ -1035,6 +1050,9 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 		_ = ln.Close()
 		return "", nil, nil, err
 	}
+	if serverHandlerHook != nil {
+		handler = serverHandlerHook(handler)
+	}
 
 	// 服务端模式才启用代理提速默认值；显式环境变量与 CLI 会话标志按顺序覆盖这里的默认。
 	configureProxySpeedDefaults()
@@ -1071,8 +1089,14 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 	stopCacheFlusher := startAsyncCacheFlusher(500 * time.Millisecond)
 
 	baseCtx, cancelBase := context.WithCancel(context.Background())
+	var activeReqWG sync.WaitGroup
+	trackedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		activeReqWG.Add(1)
+		defer activeReqWG.Done()
+		handler.ServeHTTP(w, r)
+	})
 	srv := &http.Server{
-		Handler:           handler,
+		Handler:           trackedHandler,
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20, // 1 MiB；WriteTimeout 留空以支持长 SSE 流。
@@ -1092,7 +1116,7 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 		stopOnce.Do(func() {
 			unregisterListenAddr()
 			unregisterProof()
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), serverShutdownTimeout)
 			defer cancel()
 			if err := srv.Shutdown(shutdownCtx); err != nil {
 				cancelBase()
@@ -1101,8 +1125,9 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 				cancelBase()
 			}
 			<-serveDone
-			drainShadowWarmup(3 * time.Second)
-			drainAsyncLogRedaction(2 * time.Second)
+			activeReqWG.Wait()
+			shutdownShadowWarmup()
+			drainAsyncLogRedaction(30 * time.Second)
 			logRedactAsync.Store(prevLogRedactAsync)
 			sharedOutboundTransport.CloseIdleConnections()
 			sharedProxyOutboundTransport.CloseIdleConnections()
@@ -1140,7 +1165,7 @@ func startServerWithOptions(opts serverStartOpts) error {
 		probeAddr = dAddr
 	}
 	if !opts.Quiet {
-		effProfile, effUpstream := resolveEffectiveServerProfile(loadConfig())
+		effProfile, effUpstream := syncServerCircuitBreakers(loadConfig())
 		snap := snapshotProxyPolicy()
 		if nonLoopback {
 			fmt.Printf("[+] Babel-DSL 服务已就绪（局域网监听模式）:\n")

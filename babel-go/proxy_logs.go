@@ -640,6 +640,11 @@ func drainAsyncLogRedaction(timeout time.Duration) {
 		return
 	}
 	done := make(chan struct{})
+	if timeout <= 0 {
+		logRedactQueue <- proxyLogEvent{kind: proxyLogEventBarrier, done: done}
+		<-done
+		return
+	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {

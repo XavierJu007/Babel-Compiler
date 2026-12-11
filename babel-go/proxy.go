@@ -449,13 +449,31 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 	}
 	if hasFallback {
 		if compiled, logID, compTok, hit := proxyCachedAdoptionWithOptions(protocol, role, text, fbProfile, blockDialect, domains, activeKeywords, fbCacheKey, &cfgSnapshot, dryRun); hit {
-			return compiled, logID, origTok, compTok
+			fbOrigTok := origTok
+			if normalizeTokenEncoding(fbProfile.TokenEncoding) != normalizeTokenEncoding(p.TokenEncoding) {
+				if fbOrigCount, fbOrigErr := measureTokens(text, fbProfile.TokenEncoding); fbOrigErr == nil {
+					fbOrigTok = fbOrigCount.Tokens
+				} else {
+					fbOrigTok = countProxyTokens(text, fbProfile.TokenEncoding)
+				}
+			}
+			return compiled, logID, fbOrigTok, compTok
 		}
+	}
+
+	compilerCB.SyncTarget(compilerCBTargetKey(p))
+	primaryAdmit := compilerCB.CanAdmit()
+	fallbackAdmit := false
+	fbNegKey := ""
+	if hasFallback {
+		fallbackCompilerCB.SyncTarget(compilerCBTargetKey(fbProfile))
+		fallbackAdmit = fallbackCompilerCB.CanAdmit()
+		fbNegKey = negativeCacheKeyFromCandidateKey(fbCacheKey, fbProfile.TokenEncoding)
 	}
 
 	// 负缓存命中：这段文本此前确定压不短，直接返回原文，省掉一次模型往返。
 	negKey := negativeCacheKeyFromCandidateKey(cacheKey, p.TokenEncoding)
-	if proxyNegativeCacheTTL > 0 && negativeCache.Get(negKey) {
+	if proxyNegativeCacheTTL > 0 && (negativeCache.Get(negKey) || (!primaryAdmit && fallbackAdmit && negativeCache.Get(fbNegKey))) {
 		logID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
 		appendProxyLog(ProxyLog{
 			ID: logID, Timestamp: time.Now().Format("15:04:05"),
@@ -470,8 +488,6 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 
 	// 主编译不可准入且无健康备用方案时直接短路：既不排队占槽位，也不误刷「已触发后台异步预热」；
 	// 若已开启本地无损快路径（<1ms），仍执行零 LLM 的确定性压缩以保持熔断期间持续省流。
-	primaryAdmit := compilerCB.CanAdmit()
-	fallbackAdmit := hasFallback && fallbackCompilerCB.CanAdmit()
 	if !primaryAdmit && !fallbackAdmit {
 		if policy.LocalFastPath {
 			if compiled, logID, compTok, ok := tryProxyLocalFastCompressWithPrecomputed(
@@ -539,10 +555,35 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 		return text, logID, origTok, origTok
 	}
 
+	activeProfile := p
+	activeKey := cacheKey
+	activeCB := compilerCB
+	usingFallback := false
+	if (!primaryAdmit || (warmupLimiter.IsSaturated() && !cacheKeyHasCandidate(cacheKey))) && fallbackAdmit {
+		if !(proxyNegativeCacheTTL > 0 && fbNegKey != "" && negativeCache.Get(fbNegKey)) {
+			activeProfile = fbProfile
+			activeKey = fbCacheKey
+			activeCB = fallbackCompilerCB
+			usingFallback = true
+			proxyMetrics.compilerFailoverTotal.Add(1)
+		} else if !primaryAdmit {
+			logID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
+			appendProxyLog(ProxyLog{
+				ID: logID, Timestamp: time.Now().Format("15:04:05"),
+				Protocol: protocol, Dialect: dialect.Name, Domains: domains, Role: role,
+				Original: text, Compiled: text,
+				Decision: "kept_original",
+				Strategy: "negative_cache",
+				Reason:   "负缓存命中：该文本此前未产生更短候选，已保留原文",
+			})
+			return text, logID, origTok, origTok
+		}
+	}
+
 	// 若主/备缓存均已存在候选但近期在同一文本上反复出现审计响应格式错误，
 	// 在服务端负缓存启用期间短路 60s，避免每轮重复打爆审计接口。
 	if proxyNegativeCacheTTL > 0 {
-		if failReason, recentlyFailed := getWarmupFailureReason(cacheKey); recentlyFailed && strings.Contains(failReason, "审计响应格式") {
+		if failReason, recentlyFailed := getWarmupFailureReason(activeKey); recentlyFailed && strings.Contains(failReason, "审计响应格式") {
 			logID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
 			appendProxyLog(ProxyLog{
 				ID: logID, Timestamp: time.Now().Format("15:04:05"),
@@ -554,18 +595,6 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 			})
 			return text, logID, origTok, origTok
 		}
-	}
-
-	activeProfile := p
-	activeKey := cacheKey
-	activeCB := compilerCB
-	usingFallback := false
-	if (!primaryAdmit || (warmupLimiter.IsSaturated() && !cacheKeyHasCandidate(cacheKey))) && fallbackAdmit {
-		activeProfile = fbProfile
-		activeKey = fbCacheKey
-		activeCB = fallbackCompilerCB
-		usingFallback = true
-		proxyMetrics.compilerFailoverTotal.Add(1)
 	}
 
 	runSyncCompile := func(target Profile, targetKey string, cb *CircuitBreaker, trackLimiter bool) (CompileResp, error, compilerErrorKind, bool) {
@@ -601,11 +630,11 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 			cb.ReleaseProbe(probeID)
 			proxyMetrics.compilerRateLimitTotal.Add(1)
 			if trackLimiter {
-				warmupLimiter.RecordBackpressure(compilerErrRateLimit)
+				warmupLimiter.RecordBackpressureWithError(compilerErrRateLimit, err)
 			}
 		default:
 			if trackLimiter {
-				warmupLimiter.RecordBackpressure(kind)
+				warmupLimiter.RecordBackpressureWithError(kind, err)
 			}
 			errDetail := sanitizeCircuitError(err.Error())
 			cb.RecordFailureWithReason(errDetail)
@@ -615,7 +644,8 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 
 	res, err, kind, ran := runSyncCompile(activeProfile, activeKey, activeCB, !usingFallback)
 	if !ran {
-		if !usingFallback && hasFallback && fallbackCompilerCB.CanAdmit() {
+		if !usingFallback && hasFallback && fallbackCompilerCB.CanAdmit() &&
+			!(proxyNegativeCacheTTL > 0 && fbNegKey != "" && negativeCache.Get(fbNegKey)) {
 			usingFallback = true
 			activeProfile = fbProfile
 			activeKey = fbCacheKey
@@ -638,6 +668,7 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 		}
 	}
 	if !usingFallback && hasFallback && fallbackCompilerCB.CanAdmit() && ctx.Err() == nil &&
+		!(proxyNegativeCacheTTL > 0 && fbNegKey != "" && negativeCache.Get(fbNegKey)) &&
 		(kind == compilerErrRateLimit || kind == compilerErrOverloaded || kind == compilerErrTimeout || kind == compilerErrHardFailure) {
 		proxyMetrics.compilerFailoverTotal.Add(1)
 		fbRes, fbErr, fbKind, fbRan := runSyncCompile(fbProfile, fbCacheKey, fallbackCompilerCB, false)
@@ -695,7 +726,7 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 		} else if kind == compilerErrModelFormat {
 			errDetail := sanitizeCircuitError(err.Error())
 			if proxyNegativeCacheTTL > 0 {
-				recordWarmupFailure(cacheKey, "审计响应格式异常: "+errDetail)
+				recordWarmupFailure(activeKey, "审计响应格式异常: "+errDetail)
 			}
 			entry.Strategy = "audit_format_error"
 			entry.Reason = "审计模型返回非标准 JSON（未影响熔断与并发窗口），已保留原文：" + errDetail
@@ -1592,7 +1623,11 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	// prefix rules, shorter than min_runes, developer-only, non-prose, or circuit-open.
 	if len(logIDs) == 0 && !hadLogsBeforeBudget && !mutated {
 		snapRole, snapText := extractProxyPromptSnapshot(adapter.protocol, payload)
-		_, hasFallback, _ := resolveFallbackProfile(cfg, p)
+		compilerCB.SyncTarget(compilerCBTargetKey(p))
+		fbProfile, hasFallback, _ := resolveFallbackProfile(cfg, p)
+		if hasFallback {
+			fallbackCompilerCB.SyncTarget(compilerCBTargetKey(fbProfile))
+		}
 		circuitBlocked := !compilerCB.CanAdmit() && (!hasFallback || !fallbackCompilerCB.CanAdmit())
 		fallbackDecision, fallbackStrategy, fallbackReason := detectProxyPassthroughReason(
 			adapter.protocol, payload, blocks, skipCache, compressDev, budgetExceeded, circuitBlocked, policy,

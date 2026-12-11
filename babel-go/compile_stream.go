@@ -68,10 +68,15 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 	if resp.StatusCode != 200 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 		safeErrBody := redactSecrets(redactURLQuerySecret(strings.TrimSpace(string(raw))))
+		var retryAfter time.Duration
+		if resp.StatusCode == http.StatusTooManyRequests {
+			retryAfter = parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now())
+		}
 		return "", "", &upstreamAPIError{
 			StatusCode: resp.StatusCode,
 			TargetURL:  sanitizeURLForDisplay(compilerRequestURL(p.BaseURL)),
 			SafeBody:   safeErrBody,
+			RetryAfter: retryAfter,
 		}
 	}
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
@@ -212,6 +217,27 @@ func generateBabelCandidateStream(ctx context.Context, p Profile, dialect Dialec
 	return generateBabelCandidateStreamWithHint(ctx, p, dialect, original, "", hooks)
 }
 
+func finalizeStreamCandidate(original, raw string, hooks streamHooks) (string, []string) {
+	candidate := unwrapBareMarkdownFence(original, compactDSL(raw))
+	if strings.TrimSpace(candidate) == "" {
+		return "", nil
+	}
+	issues := babelStructureIssues(original, candidate)
+	if len(issues) == 1 && len(inheritedOutlineTitles(original, candidate)) == 0 {
+		if normalized, ok := normalizeBulletsToBabelTree(original, candidate); ok {
+			candidate = normalized
+			issues = nil
+		}
+	}
+	if len(issues) == 0 && candidate != raw && hooks.onDelta != nil {
+		if hooks.onReset != nil {
+			hooks.onReset()
+		}
+		hooks.onDelta(candidate)
+	}
+	return candidate, issues
+}
+
 func generateBabelCandidateStreamWithHint(ctx context.Context, p Profile, dialect Dialect, original, chunkHint string, hooks streamHooks) (string, error) {
 	data, _ := json.Marshal(babelCompilerInput{Original: original, DomainGuidance: dialect.Guidance, ChunkHint: chunkHint})
 	raw, _, err := callLLMStreamContext(ctx, p, dialect.Prompt, string(data), 0.1, 0, func(delta string) {
@@ -222,11 +248,11 @@ func generateBabelCandidateStreamWithHint(ctx context.Context, p Profile, dialec
 	if err != nil {
 		return compactDSL(raw), err
 	}
-	candidate := compactDSL(raw)
-	if strings.TrimSpace(candidate) == "" {
+	candidate, issues := finalizeStreamCandidate(original, raw, hooks)
+	if candidate == "" {
 		return "", fmt.Errorf("编译服务返回空候选")
 	}
-	if len(babelStructureIssues(original, candidate)) == 0 {
+	if len(issues) == 0 {
 		return candidate, nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -251,20 +277,18 @@ func generateBabelCandidateStreamWithHint(ctx context.Context, p Profile, dialec
 		}
 		return candidate, err
 	}
-	rewritten := compactDSL(raw)
-	if strings.TrimSpace(rewritten) == "" {
+	rewritten, issues := finalizeStreamCandidate(original, raw, hooks)
+	if rewritten == "" {
 		return candidate, fmt.Errorf("重组服务返回空候选")
 	}
 	candidate = rewritten
-	// callLLMStreamContext already streamed every delta of raw. Only replace the
-	// displayed text if compactDSL unwrapped an outer fence envelope.
-	if candidate != raw && hooks.onDelta != nil {
-		if hooks.onReset != nil {
-			hooks.onReset()
+	if len(issues) > 0 {
+		if candidate != raw && hooks.onDelta != nil {
+			if hooks.onReset != nil {
+				hooks.onReset()
+			}
+			hooks.onDelta(candidate)
 		}
-		hooks.onDelta(candidate)
-	}
-	if issues := babelStructureIssues(original, candidate); len(issues) > 0 {
 		return candidate, &ValidationError{Validation: newValidation("failed", "local_checks",
 			"表达结构未达标："+strings.Join(issues, "；")+"；已尝试重组 1 次，未作为巴别语接受。")}
 	}

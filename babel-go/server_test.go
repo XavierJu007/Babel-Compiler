@@ -4,8 +4,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestCompileAPIReportsValidationFailures(t *testing.T) {
@@ -176,5 +180,191 @@ func TestServerConfigAndLogsAPIValidationAndMethods(t *testing.T) {
 		if w.Code != http.StatusMethodNotAllowed || w.Header().Get("Allow") != tc.allow {
 			t.Fatalf("%s %s returned status=%d Allow=%q; want 405 Allow=%q body=%s", tc.method, tc.path, w.Code, w.Header().Get("Allow"), tc.allow, w.Body.String())
 		}
+	}
+}
+
+func TestEmbeddedServerShutdownWaitsForActiveHandlersAndDrainsFlushers(t *testing.T) {
+	isolateCompilerState(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	oldShutdownTimeout := serverShutdownTimeout
+	serverShutdownTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { serverShutdownTimeout = oldShutdownTimeout })
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "main",
+		Profiles: map[string]Profile{
+			"main": {Name: "main", APIKey: "k-test", BaseURL: "https://api.example.invalid/v1", Model: "gpt-4o-mini"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reqEntered := make(chan struct{})
+	var handlerDone atomic.Bool
+	var enterOnce sync.Once
+
+	oldHook := serverHandlerHook
+	serverHandlerHook = func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/chat/completions" {
+				enterOnce.Do(func() { close(reqEntered) })
+				<-r.Context().Done()
+				// Simulate post-cancellation handler unwinding (disk cache + proxy log write)
+				// that must complete before shutdown stops flushers.
+				time.Sleep(80 * time.Millisecond)
+				cacheMutex.Lock()
+				setDiskCacheEntryLocked("shutdown-unwind-key", CacheEntry{
+					Compiled:   "shutdown-persisted-value",
+					Model:      "gpt-4o-mini",
+					Mode:       defaultDialectName,
+					CreatedAt:  time.Now().Format(time.RFC3339),
+					LastAccess: time.Now().Unix(),
+				})
+				cacheMutex.Unlock()
+				scheduleDiskCacheSave()
+				appendProxyLog(ProxyLog{
+					ID:        "shutdown-unwind-log",
+					Timestamp: time.Now().Format("15:04:05"),
+					Protocol:  "openai",
+					Role:      "system",
+					Original:  "original prompt text",
+					Compiled:  "compiled prompt text",
+					Decision:  "adopted",
+				})
+				handlerDone.Store(true)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+	t.Cleanup(func() { serverHandlerHook = oldHook })
+
+	addr, shutdown, _, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr: "127.0.0.1:0",
+		Quiet:         true,
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer: %v", err)
+	}
+
+	clientDone := make(chan struct{})
+	go func() {
+		defer close(clientDone)
+		req, reqErr := http.NewRequest(
+			http.MethodPost,
+			"http://"+addr+"/v1/chat/completions",
+			strings.NewReader(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`),
+		)
+		if reqErr != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer consumer-key")
+		resp, doErr := http.DefaultClient.Do(req)
+		if doErr == nil && resp != nil {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	select {
+	case <-reqEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for active handler entry")
+	}
+
+	shutdown()
+
+	if !handlerDone.Load() {
+		t.Fatal("shutdown returned before active unwinding handler finished")
+	}
+	<-clientDone
+
+	rawCache, err := os.ReadFile(cacheFilePath())
+	if err != nil {
+		t.Fatalf("expected cache file flushed on shutdown: %v", err)
+	}
+	if !strings.Contains(string(rawCache), "shutdown-persisted-value") {
+		t.Fatalf("cache file missing entry written during handler unwind: %s", string(rawCache))
+	}
+	rawAudit, err := os.ReadFile(auditHistoryFilePath())
+	if err != nil {
+		t.Fatalf("expected audit history file flushed on shutdown: %v", err)
+	}
+	if !strings.Contains(string(rawAudit), "shutdown-unwind-log") {
+		t.Fatalf("audit history missing log appended during handler unwind: %s", string(rawAudit))
+	}
+}
+
+func TestTargetKeyedCircuitBreakerResetsAcrossConfigHotReload(t *testing.T) {
+	isolateCompilerState(t)
+	isolateProxyState(t)
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "broken",
+		Profiles: map[string]Profile{
+			"broken":  {Name: "broken", APIKey: "k-broken", BaseURL: "https://broken.example.invalid/v1", Model: "model-a", FallbackProfile: "fb-a"},
+			"healthy": {Name: "healthy", APIKey: "k-healthy", BaseURL: "https://healthy.example.invalid/v1", Model: "model-b", FallbackProfile: "fb-b"},
+			"fb-a":    {Name: "fb-a", APIKey: "k-fba", BaseURL: "https://fba.example.invalid/v1", Model: "fb-model-a"},
+			"fb-b":    {Name: "fb-b", APIKey: "k-fbb", BaseURL: "https://fbb.example.invalid/v1", Model: "fb-model-b"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := newServerMux()
+	cfg := loadConfig()
+	brokenProf := cfg.Profiles["broken"]
+	fbA := cfg.Profiles["fb-a"]
+	compilerCB = newCircuitBreaker(2, time.Minute)
+	fallbackCompilerCB = newCircuitBreaker(2, time.Minute)
+	compilerCB.SyncTarget(compilerCBTargetKey(brokenProf))
+	compilerCB.RecordFailureWithReason("broken primary")
+	compilerCB.RecordFailureWithReason("broken primary")
+	fallbackCompilerCB.SyncTarget(compilerCBTargetKey(fbA))
+	fallbackCompilerCB.RecordFailureWithReason("broken fallback")
+	fallbackCompilerCB.RecordFailureWithReason("broken fallback")
+	if compilerCB.Status()["state"] != "OPEN" || fallbackCompilerCB.Status()["state"] != "OPEN" {
+		t.Fatalf("expected both breakers OPEN before hot-reload: p=%+v fb=%+v", compilerCB.Status(), fallbackCompilerCB.Status())
+	}
+
+	// Hot-reload active profile via POST /api/config.
+	switchBody := `{"action":"set_active","profile_name":"healthy"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/config", strings.NewReader(switchBody))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/config set_active failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	if st := compilerCB.Status(); st["state"] != "CLOSED" || st["failures"] != 0 {
+		t.Fatalf("expected primary CB reset to CLOSED after hot-reload, got %+v", st)
+	}
+	if st := fallbackCompilerCB.Status(); st["state"] != "CLOSED" || st["failures"] != 0 {
+		t.Fatalf("expected fallback CB reset to CLOSED after hot-reload, got %+v", st)
+	}
+
+	// Direct disk config edit (external hot-reload) + /healthz must also reset CB for new target.
+	cfg2 := loadConfig()
+	prof := cfg2.Profiles["healthy"]
+	compilerCB.RecordFailureWithReason("healthy-1 outage")
+	compilerCB.RecordFailureWithReason("healthy-1 outage")
+	if compilerCB.Status()["state"] != "OPEN" {
+		t.Fatalf("expected CB OPEN before disk hot-reload, got %+v", compilerCB.Status())
+	}
+	prof.Model = "model-b-v2"
+	cfg2.Profiles["healthy"] = prof
+	if err := writeConfigFile(cfg2); err != nil {
+		t.Fatal(err)
+	}
+	hzRec := httptest.NewRecorder()
+	mux.ServeHTTP(hzRec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if hzRec.Code != http.StatusOK {
+		t.Fatalf("/healthz failed: %d", hzRec.Code)
+	}
+	if st := compilerCB.Status(); st["state"] != "CLOSED" || st["failures"] != 0 {
+		t.Fatalf("expected CB CLOSED after disk config hot-reload on /healthz, got %+v", st)
 	}
 }

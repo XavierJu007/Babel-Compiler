@@ -103,18 +103,22 @@ func (c *ttlLRU[K, V]) Reset() {
 // validationCacheKey 覆盖全部会改变「通过/不通过」判断的因子：
 // 候选内容、原策略版本、审阅提示词摘要、校验端点/模型/凭据、盲读阅读器，以及必含关键词。
 type validationCacheKey struct {
-	SourceSHA256     string `json:"source_sha256"`
-	CandidateSHA256  string `json:"candidate_sha256"`
-	ValidationMode   string `json:"validation_mode"`
-	PolicyVersion    string `json:"policy_version"`
-	PromptHash       string `json:"prompt_hash"`
-	AuditEndpoint    string `json:"audit_endpoint"`
-	AuditModel       string `json:"audit_model"`
-	AuditCredSHA256  string `json:"audit_cred_sha256"`
-	ReaderEndpoint   string `json:"reader_endpoint"`
-	ReaderModel      string `json:"reader_model"`
-	ReaderCredSHA256 string `json:"reader_cred_sha256"`
-	RequiredKeywords string `json:"required_keywords"`
+	SourceSHA256          string `json:"source_sha256"`
+	CandidateSHA256       string `json:"candidate_sha256"`
+	ValidationMode        string `json:"validation_mode"`
+	PolicyVersion         string `json:"policy_version"`
+	PromptHash            string `json:"prompt_hash"`
+	AuditEndpoint         string `json:"audit_endpoint"`
+	AuditModel            string `json:"audit_model"`
+	AuditCredSHA256       string `json:"audit_cred_sha256"`
+	ReaderEndpoint        string `json:"reader_endpoint"`
+	ReaderModel           string `json:"reader_model"`
+	ReaderCredSHA256      string `json:"reader_cred_sha256"`
+	RequiredKeywords      string `json:"required_keywords"`
+	AuditDisableThinking  bool   `json:"audit_disable_thinking,omitempty"`
+	AuditReasoningEffort  string `json:"audit_reasoning_effort,omitempty"`
+	ReaderDisableThinking bool   `json:"reader_disable_thinking,omitempty"`
+	ReaderReasoningEffort string `json:"reader_reasoning_effort,omitempty"`
 }
 
 // 16 分片：校验缓存是高并发下最热的共享结构，分片后跨请求不再抢同一把锁。
@@ -222,18 +226,22 @@ func makeValidationCacheKey(req CompileReq, mode string, auditor, reader Profile
 		}
 	}
 	return validationCacheKey{
-		SourceSHA256:     sha256Hex(req.Text),
-		CandidateSHA256:  sha256Hex(candidate),
-		ValidationMode:   normMode,
-		PolicyVersion:    expectedPolicyVersionForMode(normMode),
-		PromptHash:       expectedPromptHashForMode(normMode),
-		AuditEndpoint:    sanitizeEndpointForCacheKey(compilerRequestURL(auditor.BaseURL)),
-		AuditModel:       auditor.Model,
-		AuditCredSHA256:  auditCredSHA256,
-		ReaderEndpoint:   sanitizeEndpointForCacheKey(compilerRequestURL(reader.BaseURL)),
-		ReaderModel:      reader.Model,
-		ReaderCredSHA256: readerCredSHA256,
-		RequiredKeywords: strings.Join(keywords, "\x00"),
+		SourceSHA256:          sha256Hex(req.Text),
+		CandidateSHA256:       sha256Hex(candidate),
+		ValidationMode:        normMode,
+		PolicyVersion:         expectedPolicyVersionForMode(normMode),
+		PromptHash:            expectedPromptHashForMode(normMode),
+		AuditEndpoint:         sanitizeEndpointForCacheKey(compilerRequestURL(auditor.BaseURL)),
+		AuditModel:            auditor.Model,
+		AuditCredSHA256:       auditCredSHA256,
+		ReaderEndpoint:        sanitizeEndpointForCacheKey(compilerRequestURL(reader.BaseURL)),
+		ReaderModel:           reader.Model,
+		ReaderCredSHA256:      readerCredSHA256,
+		RequiredKeywords:      strings.Join(keywords, "\x00"),
+		AuditDisableThinking:  auditor.DisableThinking,
+		AuditReasoningEffort:  normalizeReasoningEffort(auditor.ReasoningEffort),
+		ReaderDisableThinking: reader.DisableThinking,
+		ReaderReasoningEffort: normalizeReasoningEffort(reader.ReasoningEffort),
 	}
 }
 

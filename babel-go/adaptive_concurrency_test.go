@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -377,6 +380,68 @@ func BenchmarkAdaptiveConcurrencyContendedAcquireRelease(b *testing.B) {
 				b.Fatal("acquire failed")
 			}
 			rel()
+		}
+	})
+}
+
+func Test429RetryAfterAndTimeoutStatusClassification(t *testing.T) {
+	t.Run("parseRetryAfterHeader parses seconds HTTP-date and clamps max", func(t *testing.T) {
+		now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+		if got := parseRetryAfterHeader("7", now); got != 7*time.Second {
+			t.Fatalf("got %v, want 7s", got)
+		}
+		httpDate := now.Add(9 * time.Second).Format(http.TimeFormat)
+		if got := parseRetryAfterHeader(httpDate, now); got != 9*time.Second {
+			t.Fatalf("got %v, want 9s", got)
+		}
+		if got := parseRetryAfterHeader("9999", now); got != maxRetryAfterBackoff {
+			t.Fatalf("got %v, want %v", got, maxRetryAfterBackoff)
+		}
+		if got := parseRetryAfterHeader("-3", now); got != 0 {
+			t.Fatalf("got %v, want 0", got)
+		}
+	})
+
+	t.Run("callLLMContextLimit and callLLMStreamContext propagate Retry-After to limiter", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Retry-After", "6")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte("rate limited"))
+		}))
+		defer srv.Close()
+
+		p := Profile{Name: "p", APIKey: "k", BaseURL: srv.URL, Model: "m"}
+
+		_, err := callLLMContextLimit(context.Background(), p, "sys", "usr", 0, 64)
+		var apiErr *upstreamAPIError
+		if !errors.As(err, &apiErr) || apiErr.RetryAfter != 6*time.Second {
+			t.Fatalf("sync callLLMContextLimit expected RetryAfter=6s, got err=%v apiErr=%+v", err, apiErr)
+		}
+
+		_, _, streamErr := callLLMStreamContext(context.Background(), p, "sys", "usr", 0, 64, nil)
+		var streamAPIErr *upstreamAPIError
+		if !errors.As(streamErr, &streamAPIErr) || streamAPIErr.RetryAfter != 6*time.Second {
+			t.Fatalf("stream callLLMStreamContext expected RetryAfter=6s, got err=%v apiErr=%+v", streamErr, streamAPIErr)
+		}
+
+		lim := newAdaptiveConcurrencyLimiter(1, 2, 4)
+		lim.RecordBackpressureWithError(compilerErrRateLimit, err)
+		pacingMS := lim.Status()["pacing_ms"].(int64)
+		if pacingMS < 4500 || pacingMS > 6100 {
+			t.Fatalf("expected Retry-After=6s honored beyond 4s cap, got pacing_ms=%d", pacingMS)
+		}
+	})
+
+	t.Run("HTTP 408 and 504 classify as compilerErrTimeout even when wrapped in ValidationError", func(t *testing.T) {
+		for _, code := range []int{http.StatusRequestTimeout, http.StatusGatewayTimeout} {
+			apiErr := &upstreamAPIError{StatusCode: code, TargetURL: "https://example.invalid/v1", SafeBody: "timeout"}
+			if got := classifyCompilerError(apiErr, nil); got != compilerErrTimeout {
+				t.Fatalf("direct status %d classified as %v; want compilerErrTimeout", code, got)
+			}
+			valErr := &ValidationError{Validation: newValidation("error", "llm_compare", apiErr.Error())}
+			if got := classifyCompilerError(valErr, nil); got != compilerErrTimeout {
+				t.Fatalf("wrapped ValidationError status %d classified as %v; want compilerErrTimeout", code, got)
+			}
 		}
 	})
 }

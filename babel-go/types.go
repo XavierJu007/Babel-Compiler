@@ -184,6 +184,7 @@ type CircuitBreaker struct {
 	halfOpenBusy bool
 	probeID      uint64
 	lastError    string
+	targetKey    string
 }
 
 func sanitizeCircuitError(reason string) string {
@@ -291,6 +292,38 @@ func (cb *CircuitBreaker) Reset() {
 	cb.halfOpenBusy = false
 	cb.openedAt = time.Time{}
 	cb.lastError = ""
+}
+
+func compilerCBTargetKey(p Profile) string {
+	eff := effectiveCompilerProfile(p)
+	endpoint := compilerRequestURL(eff.BaseURL)
+	credHash := emptyStringSHA256
+	if resolvedKey := resolveAPIKeyBestEffort(eff.APIKey); resolvedKey != "" {
+		credHash = sha256Hex(resolvedKey)
+	}
+	return endpoint + "\x00" + eff.Model + "\x00" + credHash
+}
+
+// SyncTarget scopes circuit-breaker state to a specific (endpoint, model, credHash)
+// target so config hot-reload onto a new profile clears stale outages without
+// disrupting tests that seed a fresh breaker before the first request.
+func (cb *CircuitBreaker) SyncTarget(targetKey string) {
+	if targetKey == "" {
+		return
+	}
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if cb.targetKey == "" {
+		cb.targetKey = targetKey
+		return
+	}
+	if cb.targetKey != targetKey {
+		cb.targetKey = targetKey
+		cb.failures = 0
+		cb.halfOpenBusy = false
+		cb.openedAt = time.Time{}
+		cb.lastError = ""
+	}
 }
 
 func (cb *CircuitBreaker) Status() map[string]any {

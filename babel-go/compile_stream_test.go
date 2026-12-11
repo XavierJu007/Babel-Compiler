@@ -742,3 +742,190 @@ func TestCompileStreamCallLLMContextCanceledAndReadErrorSanitized(t *testing.T) 
 		}
 	})
 }
+
+func TestRunChunkedCompileValidatedPreservesBlankLineAndResetsChunk0OnFail(t *testing.T) {
+	isolateCompilerState(t)
+
+	t.Run("non-final unadopted fallback chunk preserves double-newline boundary", func(t *testing.T) {
+		sec1 := "第一段完整要求：必须记录全部审计事件并保留原始时间戳。\n\n"
+		sec2 := "第二段完整要求：所有异常都必须返回结构化错误码与上下文。"
+		doc := sec1 + sec2
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body compilerRequestBody
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if len(body.Messages) > 0 && body.Messages[0].Content == verifyGatePrompt {
+				var payload map[string]string
+				_ = json.Unmarshal([]byte(body.Messages[1].Content), &payload)
+				if strings.Contains(payload["original"], "第一段完整要求") {
+					writeModelContent(w, `{"pass":false,"missing":["lost audit detail"]}`)
+					return
+				}
+				writeModelContent(w, `{"pass":true,"missing":[]}`)
+				return
+			}
+			if strings.Contains(body.Messages[1].Content, "第一段完整要求") {
+				writeModelContent(w, "├块一: 记录事件")
+				return
+			}
+			writeModelContent(w, "└块二: 返回结构化错误")
+		}))
+		defer srv.Close()
+
+		p := Profile{Name: "p", APIKey: "k", BaseURL: srv.URL, Model: "m", ValidationMode: "compare"}
+		dialect := getDialect(defaultDialectName)
+		out, err := compileChunkedValidated(context.Background(), CompileReq{
+			Text:       doc,
+			Strategy:   "deep",
+			Verify:     true,
+			StrictGate: false,
+			NoCache:    true,
+		}, p, p, p, dialect, "chunk-boundary-key", []string{sec1, sec2}, chunkStreamHooks{}, time.Now())
+		if err != nil {
+			t.Fatalf("compileChunkedValidated error: %v", err)
+		}
+		wantPrefix := "第一段完整要求：必须记录全部审计事件并保留原始时间戳。\n\n└块二: 返回结构化错误"
+		if out.Compiled != wantPrefix {
+			t.Fatalf("collapsed blank-line boundary:\ngot:  %q\nwant: %q", out.Compiled, wantPrefix)
+		}
+	})
+
+	t.Run("chunk 0 live stream error resets before emitting chunk 1", func(t *testing.T) {
+		sec1 := "第一块原文：包含重要前提条件与触发规则。"
+		sec2 := "第二块原文：包含收尾验证步骤与输出格式。"
+		doc := sec1 + "\n\n" + sec2
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body compilerRequestBody
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if len(body.Messages) > 0 && body.Messages[0].Content == verifyGatePrompt {
+				writeModelContent(w, `{"pass":true,"missing":[]}`)
+				return
+			}
+			if strings.Contains(body.Messages[1].Content, "第一块原文") {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"chunk0-partial\"}}]}\n\n"))
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n"))
+				_, _ = w.Write([]byte("data: [DONE]\n\n"))
+				return
+			}
+			writeModelContent(w, "└块二压缩")
+		}))
+		defer srv.Close()
+
+		p := Profile{Name: "p", APIKey: "k", BaseURL: srv.URL, Model: "m", ValidationMode: "compare"}
+		dialect := getDialect(defaultDialectName)
+		var mu sync.Mutex
+		var events []string
+		out, err := compileChunkedValidated(context.Background(), CompileReq{
+			Text:       doc,
+			Strategy:   "deep",
+			Verify:     true,
+			StrictGate: false,
+			NoCache:    true,
+		}, p, p, p, dialect, "chunk0-reset-key", []string{sec1, sec2}, chunkStreamHooks{
+			onFirstDelta: func(d string) {
+				mu.Lock()
+				events = append(events, "delta:"+d)
+				mu.Unlock()
+			},
+			onFirstReset: func() {
+				mu.Lock()
+				events = append(events, "reset")
+				mu.Unlock()
+			},
+			onOrderedChunk: func(chunk string) {
+				mu.Lock()
+				events = append(events, "ordered:"+chunk)
+				mu.Unlock()
+			},
+		}, time.Now())
+		if err != nil {
+			t.Fatalf("compileChunkedValidated error: %v", err)
+		}
+		if !strings.Contains(out.Compiled, "└块二压缩") {
+			t.Fatalf("expected chunk 1 adopted in compiled output, got %q", out.Compiled)
+		}
+		resetIdx, orderedIdx := -1, -1
+		for i, ev := range events {
+			if ev == "reset" && resetIdx < 0 {
+				resetIdx = i
+			}
+			if strings.HasPrefix(ev, "ordered:") && orderedIdx < 0 {
+				orderedIdx = i
+			}
+		}
+		if resetIdx < 0 || orderedIdx < 0 || resetIdx > orderedIdx {
+			t.Fatalf("expected reset before ordered chunk 1 emission, got events=%v", events)
+		}
+		if events[orderedIdx] != "ordered:└块二压缩" {
+			t.Fatalf("expected clean chunk 1 after reset without leading newline, got %q", events[orderedIdx])
+		}
+	})
+}
+
+func TestGenerateBabelCandidateStreamUnwrapsFenceAndNormalizesBullets(t *testing.T) {
+	isolateCompilerState(t)
+
+	t.Run("pass-1 dsl fence triggers reset and emits unwrapped delta", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"```dsl\\n状态=待审 ⇒ 主管批准\\n```\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}))
+		defer srv.Close()
+
+		p := Profile{Name: "p", APIKey: "k", BaseURL: srv.URL, Model: "m"}
+		dialect := getDialect(defaultDialectName)
+		var buf strings.Builder
+		resets := 0
+		cand, err := generateBabelCandidateStreamWithHint(context.Background(), p, dialect, "订单处于待审核状态时，必须由主管批准后才能继续处理。", "", streamHooks{
+			onDelta: func(d string) { buf.WriteString(d) },
+			onReset: func() { resets++; buf.Reset() },
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cand != "状态=待审 ⇒ 主管批准" {
+			t.Fatalf("got candidate %q", cand)
+		}
+		if resets != 1 || buf.String() != cand {
+			t.Fatalf("expected 1 reset replacing fence with %q, got resets=%d buf=%q", cand, resets, buf.String())
+		}
+	})
+
+	t.Run("pass-1 markdown bullets normalize to babel tree without rewrite", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"- 第一项规则：必须校验请求签名\\n- 第二项规则：必须保留审计日志\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}))
+		defer srv.Close()
+
+		p := Profile{Name: "p", APIKey: "k", BaseURL: srv.URL, Model: "m"}
+		dialect := getDialect(defaultDialectName)
+		orig := "## 签名核验\n所有请求必须校验证书与签名完整性。\n\n## 日志留痕\n所有关键操作必须完整保留审计日志以便排查。"
+		var buf strings.Builder
+		resets := 0
+		cand, err := generateBabelCandidateStreamWithHint(context.Background(), p, dialect, orig, "", streamHooks{
+			onDelta: func(d string) { buf.WriteString(d) },
+			onReset: func() { resets++; buf.Reset() },
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("expected 1 pass without rewrite, got %d calls", calls.Load())
+		}
+		if !strings.Contains(cand, "├") || !strings.Contains(cand, "└") {
+			t.Fatalf("expected normalized babel tree, got %q", cand)
+		}
+		if resets != 1 || buf.String() != cand {
+			t.Fatalf("expected reset+delta with normalized tree, got resets=%d buf=%q", resets, buf.String())
+		}
+	})
+}
