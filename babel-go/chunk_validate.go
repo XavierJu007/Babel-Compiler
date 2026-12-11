@@ -534,7 +534,8 @@ func compileChunkedValidated(ctx context.Context, req CompileReq, p, auditor, re
 	if p.ValidationMode == "blind" {
 		out.Validation.PolicyVersion = blindValidationPolicyVersion
 	}
-	if allGenerated && adopted == len(outcomes) && !req.NoCache && strings.TrimSpace(rawJoined) != "" {
+	if allGenerated && adopted == len(outcomes) && !req.NoCache && strings.TrimSpace(rawJoined) != "" &&
+		len(babelStructureIssues(req.Text, rawJoined)) == 0 {
 		now := time.Now()
 		cacheMutex.Lock()
 		setDiskCacheEntryLocked(cacheKey, CacheEntry{

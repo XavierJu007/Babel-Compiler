@@ -246,6 +246,21 @@ func TestSetDiskCacheEntryIncrementalBytesAndEvictionParity(t *testing.T) {
 		t.Fatalf("expected newest entry k4 (LastAccess=400) to be kept")
 	}
 	cacheMutex.Unlock()
+
+	// Env budget change after clearAllRuntimeCaches() must take effect immediately even with setDiskCacheEntryLocked.
+	clearAllRuntimeCaches()
+	t.Setenv("BABEL_CACHE_MAX_BYTES", "600")
+	cacheMutex.Lock()
+	setDiskCacheEntryLocked("e1", CacheEntry{Compiled: strings.Repeat("e", 250), LastAccess: 10})
+	setDiskCacheEntryLocked("e2", CacheEntry{Compiled: strings.Repeat("f", 250), LastAccess: 20})
+	evictCacheIfNeededLocked()
+	_, hasE1 := diskCache["e1"]
+	_, hasE2 := diskCache["e2"]
+	bytesAfter := diskCacheTrackedBytes
+	cacheMutex.Unlock()
+	if hasE1 || !hasE2 || bytesAfter > 600 {
+		t.Fatalf("expected updated BABEL_CACHE_MAX_BYTES=600 to evict e1 and keep e2: hasE1=%v hasE2=%v bytes=%d", hasE1, hasE2, bytesAfter)
+	}
 }
 
 func TestValidationCacheSaveDoesNotRewriteDiskCache(t *testing.T) {

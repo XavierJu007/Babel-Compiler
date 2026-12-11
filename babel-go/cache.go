@@ -22,7 +22,6 @@ var (
 	diskCacheTrackedLen    int
 	diskCacheTrackedMapPtr uintptr
 	diskCacheTrackedValid  bool
-	cachedMaxCacheBytes    int64
 )
 
 const (
@@ -59,7 +58,7 @@ func diskCacheMapPtrLocked() uintptr {
 
 func syncDiskCacheTrackerLocked() {
 	curPtr := diskCacheMapPtrLocked()
-	if diskCacheTrackedValid && len(diskCache) == diskCacheTrackedLen && curPtr == diskCacheTrackedMapPtr && cachedMaxCacheBytes > 0 {
+	if diskCacheTrackedValid && len(diskCache) == diskCacheTrackedLen && curPtr == diskCacheTrackedMapPtr {
 		return
 	}
 	if len(diskCache) == 0 {
@@ -70,7 +69,6 @@ func syncDiskCacheTrackerLocked() {
 	diskCacheTrackedLen = len(diskCache)
 	diskCacheTrackedMapPtr = curPtr
 	diskCacheTrackedValid = true
-	cachedMaxCacheBytes = maxCacheBytesLimit()
 }
 
 func setDiskCacheEntryLocked(key string, entry CacheEntry) {
@@ -94,7 +92,6 @@ func clearAllRuntimeCaches() int {
 	diskCacheTrackedLen = 0
 	diskCacheTrackedMapPtr = diskCacheMapPtrLocked()
 	diskCacheTrackedValid = true
-	cachedMaxCacheBytes = maxCacheBytesLimit()
 	cacheMutex.Unlock()
 	validationCache.Reset()
 	negativeCache.Reset()
@@ -146,7 +143,7 @@ func initDiskCache() {
 
 func evictCacheIfNeededLocked() {
 	syncDiskCacheTrackerLocked()
-	byteLimit := cachedMaxCacheBytes
+	byteLimit := maxCacheBytesLimit()
 	totalBytes := diskCacheTrackedBytes
 	if len(diskCache) <= maxCacheEntries && totalBytes <= byteLimit {
 		return
