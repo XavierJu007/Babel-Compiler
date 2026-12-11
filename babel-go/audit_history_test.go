@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func isolateAuditHistoryState(t *testing.T) string {
@@ -808,5 +809,58 @@ func TestAuditHistorySaveNonBlockingConcurrentReadersAndWriters(t *testing.T) {
 	auditHistory.mu.RUnlock()
 	if dirtyAfter || activeAfter != 1100 {
 		t.Fatalf("expected dirty=false and active=1100 after final save, got dirty=%v active=%d", dirtyAfter, activeAfter)
+	}
+}
+
+func TestAuditHistorySanitizeOversizedSameAsOrigAndNegativeUnixTSLoad(t *testing.T) {
+	isolateAuditHistoryState(t)
+
+	// 1) sanitizeAuditHistoryEntry with bodySanitized=true aliases truncated Original and Compiled.
+	oversized := strings.Repeat("audit-clean-payload-0123456789abcdef\n", maxProxyLogTextBytes/37+120)
+	entry := AuditHistoryEntry{
+		ID:       "ah-oversized-same",
+		Original: oversized,
+		Compiled: oversized,
+	}
+	sanitizeAuditHistoryEntry(&entry, true, true)
+	if entry.Compiled != entry.Original || !strings.HasSuffix(entry.Original, "\n...[truncated]") {
+		t.Fatalf("expected truncated Original==Compiled, got lenOrig=%d lenComp=%d", len(entry.Original), len(entry.Compiled))
+	}
+	if unsafe.StringData(entry.Original) != unsafe.StringData(entry.Compiled) {
+		t.Fatal("expected sanitizeAuditHistoryEntry to alias truncated Original and Compiled")
+	}
+
+	// 2) loadAuditHistory treats negative UnixTS like 0 (outOfOrderTS=true, ignored by minUnixTS).
+	nowUnix := time.Now().Unix()
+	doc := persistedAuditHistoryFile{
+		SchemaVersion: auditHistorySchemaVersion,
+		Entries: []persistedAuditEntry{
+			{ID: "neg-ts", UnixTS: -42, Source: "proxy", Protocol: "openai", Role: "user", Decision: "kept_original"},
+			{ID: "pos-ts", UnixTS: nowUnix, Source: "proxy", Protocol: "openai", Role: "user", Decision: "kept_original"},
+		},
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(auditHistoryFilePath(), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	loadAuditHistory()
+
+	auditHistory.mu.RLock()
+	outOfOrder := auditHistory.outOfOrderTS
+	minTS := auditHistory.minUnixTS
+	active := auditHistory.activeCountLocked()
+	auditHistory.mu.RUnlock()
+
+	if !outOfOrder {
+		t.Fatal("expected loadAuditHistory to mark outOfOrderTS=true for negative UnixTS")
+	}
+	if minTS != nowUnix {
+		t.Fatalf("expected minUnixTS=%d (ignoring negative UnixTS), got %d", nowUnix, minTS)
+	}
+	if active != 2 {
+		t.Fatalf("expected 2 loaded entries, got %d", active)
 	}
 }

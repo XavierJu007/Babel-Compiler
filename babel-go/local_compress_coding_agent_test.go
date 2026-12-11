@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestDistillNDJSONPreservesErrorsSchemasAndNeverInflates(t *testing.T) {
@@ -752,5 +753,83 @@ func TestCollapseRepeatedToolLinesTwoLongRepeats(t *testing.T) {
 	shortRepeat := "ERROR: fail\nERROR: fail\n"
 	if got := collapseRepeatedToolLines(shortRepeat); got != shortRepeat {
 		t.Fatalf("expected short 2-line repeat not to inflate, got:\n%s", got)
+	}
+}
+
+func TestDistillToolResultDeterministicIdempotentAcrossAllTypes(t *testing.T) {
+	// 1) 10 subdirs × 10 files dir listing (~62+ line distilled output with >= 10 lines & >= minToolResultDistillRunes).
+	var dirSB strings.Builder
+	for d := 0; d < 10; d++ {
+		fmt.Fprintf(&dirSB, "services/module_%02d:\n", d)
+		for f := 0; f < 10; f++ {
+			fmt.Fprintf(&dirSB, "-rw-r--r--   1 dev  staff   %5d Dec 11 10:15 handler_component_worker_%02d.go\n", 1024+f*128, f)
+		}
+	}
+
+	// 2) Code tool output (>10 distilled lines & >= minToolResultDistillRunes).
+	var codeSB strings.Builder
+	codeSB.WriteString("package worker\n\n")
+	for i := 0; i < 20; i++ {
+		fmt.Fprintf(&codeSB, "func processTask_%02d(ctx context.Context, payload []byte) error {\n", i)
+		for l := 0; l < 6; l++ {
+			fmt.Fprintf(&codeSB, "\tstepVal_%d := len(payload) + %d\n", l, i*10+l)
+			fmt.Fprintf(&codeSB, "\t_ = stepVal_%d\n", l)
+		}
+		codeSB.WriteString("\treturn nil\n}\n\n")
+	}
+
+	// 3) NDJSON output (>10 distilled lines & >= minToolResultDistillRunes).
+	var ndjsonSB strings.Builder
+	for i := 0; i < 15; i++ {
+		fmt.Fprintf(&ndjsonSB, `{"ts":"2026-12-11T10:00:%02dZ","level":"warn","worker_id":"w_%02d","extra_key_%02d":%d,"msg":"distinct schema diagnostic payload for regression check with extended contextual trace metadata_%02d"}`+"\n", i, i, i, i*17, i)
+	}
+	for i := 0; i < 65; i++ {
+		fmt.Fprintf(&ndjsonSB, `{"ts":"2026-12-11T10:01:%02dZ","level":"info","service":"worker","status":200,"msg":"heartbeat ok"}`+"\n", i%60)
+	}
+
+	// 4) Unstructured log output (>10 distilled lines & >= minToolResultDistillRunes).
+	var logSB strings.Builder
+	for i := 0; i < 90; i++ {
+		if i%10 == 5 {
+			fmt.Fprintf(&logSB, "2026-12-11T10:02:%02dZ ERROR worker subsystem_%02d failed health probe with distinct code ERR_%04d\n", i%60, i, 5000+i)
+		} else {
+			fmt.Fprintf(&logSB, "2026-12-11T10:02:%02dZ INFO worker processing batch item sequence=%04d checksum=abc%04d\n", i%60, i, i*3)
+		}
+	}
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{name: "dir_listing_10x10", raw: dirSB.String()},
+		{name: "code", raw: codeSB.String()},
+		{name: "ndjson", raw: ndjsonSB.String()},
+		{name: "log", raw: logSB.String()},
+	}
+
+	for _, tc := range cases {
+		for _, mode := range []string{"epoch", "aggressive"} {
+			out1, origTok, compTok, changed := distillToolResultDeterministic(tc.raw, "o200k_base", mode)
+			if !changed || compTok >= origTok {
+				t.Fatalf("%s (%s): expected first distillation to reduce tokens: changed=%v %d->%d", tc.name, mode, changed, origTok, compTok)
+			}
+			if !strings.HasPrefix(out1, "[Babel ") {
+				t.Fatalf("%s (%s): expected [Babel header, got:\n%s", tc.name, mode, out1)
+			}
+			if lineCnt := len(strings.Split(out1, "\n")); lineCnt < 10 {
+				t.Fatalf("%s (%s): expected >= 10 distilled lines to exercise Pass-4 guard, got %d", tc.name, mode, lineCnt)
+			}
+			if runeCnt := utf8.RuneCountInString(out1); runeCnt < minToolResultDistillRunes {
+				t.Fatalf("%s (%s): expected >= %d distilled runes to exercise Pass-4 guard, got %d", tc.name, mode, minToolResultDistillRunes, runeCnt)
+			}
+
+			out2, o2, c2, ch2 := distillToolResultDeterministic(out1, "o200k_base", mode)
+			if ch2 || out2 != out1 || o2 != 0 || c2 != 0 {
+				t.Fatalf("%s (%s): expected second distillation to be no-op idempotent, got ch2=%v o2=%d c2=%d\nout2:\n%s", tc.name, mode, ch2, o2, c2, out2)
+			}
+			if hdrCount := strings.Count(out2, "[Babel "); hdrCount != 1 {
+				t.Fatalf("%s (%s): expected exactly 1 [Babel header, got %d:\n%s", tc.name, mode, hdrCount, out2)
+			}
+		}
 	}
 }

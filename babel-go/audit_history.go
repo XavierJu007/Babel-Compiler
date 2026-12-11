@@ -583,8 +583,9 @@ func sanitizeAuditHistoryEntry(entry *AuditHistoryEntry, bodySanitized, reasonSa
 		entry.origHash = ""
 		entry.compHash = ""
 	} else {
+		sameAsOrig := entry.Compiled == entry.Original
 		entry.Original = truncateProxyLogText(entry.Original, maxProxyLogTextBytes)
-		if entry.Compiled == entry.Original {
+		if sameAsOrig {
 			entry.Compiled = entry.Original
 		} else {
 			entry.Compiled = truncateProxyLogText(entry.Compiled, maxProxyLogTextBytes)
@@ -1206,7 +1207,7 @@ func loadAuditHistory() {
 			idx := len(auditHistory.entries)
 			auditHistory.entries = append(auditHistory.entries, entry)
 			auditHistory.idIndex[entry.ID] = idx
-			if entry.UnixTS == 0 {
+			if entry.UnixTS <= 0 {
 				auditHistory.outOfOrderTS = true
 			} else {
 				if auditHistory.minUnixTS == 0 || entry.UnixTS < auditHistory.minUnixTS {

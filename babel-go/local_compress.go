@@ -3934,7 +3934,11 @@ func distillToolResultDeterministic(original, encoding, mode string) (string, in
 	if mode != "epoch" && mode != "aggressive" {
 		return original, 0, 0, false
 	}
-	origRunes := utf8.RuneCountInString(strings.TrimSpace(original))
+	trimmedOrig := strings.TrimSpace(original)
+	if strings.HasPrefix(trimmedOrig, "[Babel ") {
+		return original, 0, 0, false
+	}
+	origRunes := utf8.RuneCountInString(trimmedOrig)
 	if origRunes < minToolResultDistillRunes {
 		return original, 0, 0, false
 	}
@@ -4020,7 +4024,7 @@ func validateCompileStrategy(raw string) error {
 	case "", "auto", "local", "local_fast", "deep":
 		return nil
 	default:
-		return fmt.Errorf("未知编译策略 %q；仅支持 auto / local / deep", raw)
+		return fmt.Errorf("未知编译策略 %q；仅支持 auto / local / local_fast / deep", raw)
 	}
 }
 

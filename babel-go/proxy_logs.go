@@ -655,9 +655,10 @@ func drainAsyncLogRedaction(timeout time.Duration) {
 
 func redactProxyLogChecked(entry ProxyLog) (ProxyLog, bool) {
 	if !isLogRedactEnabled() {
+		sameAsOrig := entry.Compiled == entry.Original
 		entry.Role = truncateProxyLogText(entry.Role, maxProxyLogRoleBytes)
 		entry.Original = truncateProxyLogText(entry.Original, maxProxyLogTextBytes)
-		if entry.Compiled == entry.Original {
+		if sameAsOrig {
 			entry.Compiled = entry.Original
 		} else {
 			entry.Compiled = truncateProxyLogText(entry.Compiled, maxProxyLogTextBytes)
@@ -781,9 +782,10 @@ func insertProxyLog(entry ProxyLog) {
 }
 
 func insertProxyLogWithSanitized(entry ProxyLog, sanitized bool) {
+	sameAsOrig := entry.Compiled == entry.Original
 	entry.Role = truncateProxyLogText(entry.Role, maxProxyLogRoleBytes)
 	entry.Original = truncateProxyLogText(entry.Original, maxProxyLogTextBytes)
-	if entry.Compiled == entry.Original {
+	if sameAsOrig {
 		entry.Compiled = entry.Original
 	} else {
 		entry.Compiled = truncateProxyLogText(entry.Compiled, maxProxyLogTextBytes)

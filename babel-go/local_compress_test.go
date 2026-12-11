@@ -838,6 +838,8 @@ func TestValidateCompileStrategyLocalFast(t *testing.T) {
 	}
 	if err := validateCompileStrategy("bogus"); err == nil {
 		t.Fatal("expected validateCompileStrategy(\"bogus\") to fail")
+	} else if !strings.Contains(err.Error(), "仅支持 auto / local / local_fast / deep") {
+		t.Fatalf("expected validateCompileStrategy error to list local_fast, got %q", err.Error())
 	}
 	if got := normalizeCompileStrategy(" LOCAL_FAST "); got != "local" {
 		t.Fatalf("normalizeCompileStrategy(\" LOCAL_FAST \") = %q; want \"local\"", got)

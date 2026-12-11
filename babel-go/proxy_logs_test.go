@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func isolateProxyLogsBenchState(b *testing.B) {
@@ -347,5 +348,70 @@ func TestProxyLogsOutcomeSyncAndPendingOrder(t *testing.T) {
 	hist, hOK := findAuditHistoryByID(id)
 	if !hOK || hist.Decision != "upstream_error" || hist.UpstreamStatus != 503 || hist.SavedTokens != 0 {
 		t.Fatalf("unexpected audit history after async outcome: ok=%v hist=%+v", hOK, hist)
+	}
+}
+
+func TestProxyLogsOversizedUnchangedSameAsOrigAliasesAndSkipsAlloc(t *testing.T) {
+	isolateAuditHistoryState(t)
+	setLogRedactEnabled(false)
+
+	oversized := strings.Repeat("clean-line-without-secrets-0123456789\n", maxProxyLogTextBytes/38+120)
+	if len(oversized) <= maxProxyLogTextBytes {
+		t.Fatalf("expected oversized > %d bytes, got %d", maxProxyLogTextBytes, len(oversized))
+	}
+
+	// 1) redactProxyLogChecked (redaction disabled) aliases truncated Original to Compiled.
+	out, redactedFlag := redactProxyLogChecked(ProxyLog{
+		ID:       "px-oversized-unredacted",
+		Protocol: "openai",
+		Role:     "user",
+		Decision: "kept_original",
+		Original: oversized,
+		Compiled: oversized,
+	})
+	if redactedFlag {
+		t.Fatal("expected redactedFlag=false when redaction is disabled")
+	}
+	if out.Compiled != out.Original || !strings.HasSuffix(out.Original, "\n...[truncated]") {
+		t.Fatalf("expected truncated Original==Compiled, got lenOrig=%d lenComp=%d", len(out.Original), len(out.Compiled))
+	}
+	if unsafe.StringData(out.Original) != unsafe.StringData(out.Compiled) {
+		t.Fatal("expected redactProxyLogChecked to alias truncated Original and Compiled without extra alloc")
+	}
+
+	// 2) insertProxyLogWithSanitized (sanitized=true) aliases truncated Original to Compiled
+	//    and propagates into auditHistory via sanitizeAuditHistoryEntry.
+	insertProxyLogWithSanitized(ProxyLog{
+		ID:       "px-oversized-sanitized",
+		Protocol: "openai",
+		Role:     "user",
+		Decision: "kept_original",
+		Original: oversized,
+		Compiled: oversized,
+	}, true)
+	stored, ok := findProxyLogByID("px-oversized-sanitized")
+	if !ok || stored.Compiled != stored.Original || !strings.HasSuffix(stored.Original, "\n...[truncated]") {
+		t.Fatalf("unexpected stored ProxyLog: ok=%v lenOrig=%d lenComp=%d", ok, len(stored.Original), len(stored.Compiled))
+	}
+	if unsafe.StringData(stored.Original) != unsafe.StringData(stored.Compiled) {
+		t.Fatal("expected insertProxyLogWithSanitized to alias truncated Original and Compiled")
+	}
+	hist, hOK := findAuditHistoryByID("px-oversized-sanitized")
+	if !hOK || hist.Compiled != hist.Original || unsafe.StringData(hist.Original) != unsafe.StringData(hist.Compiled) {
+		t.Fatalf("expected auditHistory entry to alias truncated Original and Compiled: ok=%v", hOK)
+	}
+
+	// 3) Distinct oversized Original and Compiled remain truncated independently.
+	other := strings.Repeat("different-line-without-secrets-987654\n", maxProxyLogTextBytes/38+120)
+	diffOut, _ := redactProxyLogChecked(ProxyLog{
+		ID:       "px-oversized-diff",
+		Protocol: "openai",
+		Role:     "user",
+		Decision: "adopted",
+		Original: oversized,
+		Compiled: other,
+	})
+	if diffOut.Compiled == diffOut.Original || !strings.HasSuffix(diffOut.Compiled, "\n...[truncated]") {
+		t.Fatalf("expected distinct oversized Compiled to be truncated independently")
 	}
 }
