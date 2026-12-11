@@ -1,0 +1,228 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+)
+
+func TestDistillNDJSONPreservesErrorsSchemasAndNeverInflates(t *testing.T) {
+	// 1) Pure NDJSON with repeated info logs, distinct schemas, and unique error records.
+	var lines []string
+	for i := 0; i < 60; i++ {
+		switch i {
+		case 18:
+			lines = append(lines, `{"ts":"2026-12-11T10:00:18Z","level":"error","service":"auth-proxy","status":401,"msg":"blank bearer token rejected","trace_id":"tr-err-18"}`)
+		case 42:
+			lines = append(lines, `{"ts":"2026-12-11T10:00:42Z","level":"fatal","service":"auth-proxy","status":503,"error":"upstream_timeout","msg":"upstream dial timeout","trace_id":"tr-err-42"}`)
+		case 31:
+			lines = append(lines, `{"ts":"2026-12-11T10:00:31Z","event":"config_reload","version":7,"ok":true}`)
+		default:
+			lines = append(lines, fmt.Sprintf(`{"ts":"2026-12-11T10:00:%02dZ","level":"info","service":"auth-proxy","status":200,"latency_ms":%d,"msg":"upstream proxy request completed"}`, i%60, 10+i%15))
+		}
+	}
+	pureNDJSON := strings.Join(lines, "\n")
+	distilled, origTok, compTok, changed := distillToolResultDeterministic(pureNDJSON, "o200k_base", "epoch")
+	if !changed || compTok >= origTok {
+		t.Fatalf("expected pure NDJSON distillation to reduce tokens: changed=%v %d->%d", changed, origTok, compTok)
+	}
+	for _, mustKeep := range []string{
+		lines[0],
+		lines[len(lines)-1],
+		`"blank bearer token rejected"`,
+		`"upstream_timeout"`,
+		`"config_reload"`,
+		`folded `,
+	} {
+		if !strings.Contains(distilled, mustKeep) {
+			t.Fatalf("expected distilled NDJSON to preserve %q, got:\n%s", mustKeep, distilled)
+		}
+	}
+
+	// 2) Mixed [RETRY] lines + NDJSON warn stream (Turn 11 pattern).
+	var mixed []string
+	for i := 0; i < 20; i++ {
+		mixed = append(mixed, "[RETRY] upstream connection reset by peer while flushing SSE frame; backing off 250ms")
+	}
+	for i := 0; i < 50; i++ {
+		mixed = append(mixed, fmt.Sprintf(`{"ts":"2026-12-11T10:24:%02dZ","level":"warn","component":"sse_sampler","chunk_bytes":%d,"note":"buffered partial data line across chunk split"}`, i%60, 256+i*16))
+	}
+	mixedOut, mOrig, mComp, mChanged := distillToolResultDeterministic(strings.Join(mixed, "\n"), "o200k_base", "epoch")
+	if !mChanged || mComp >= mOrig {
+		t.Fatalf("expected mixed retry+NDJSON distillation to reduce tokens: changed=%v %d->%d", mChanged, mOrig, mComp)
+	}
+	if !strings.Contains(mixedOut, "repeated 19 more times") || !strings.Contains(mixedOut, "NDJSON records") {
+		t.Fatalf("expected both [RETRY] and NDJSON folds, got:\n%s", mixedOut)
+	}
+
+	// 3) Unique error records that cannot meet reduction gate must never inflate tokens.
+	var uniqueErrs []string
+	for i := 0; i < 20; i++ {
+		uniqueErrs = append(uniqueErrs, fmt.Sprintf(`{"id":%d,"level":"error","error":"err_code_%03d_%s"}`, i, i, strings.Repeat("x", 80)))
+	}
+	uniqText := strings.Join(uniqueErrs, "\n")
+	outUniq, uOrig, uComp, uChanged := distillToolResultDeterministic(uniqText, "o200k_base", "epoch")
+	if uChanged || outUniq != uniqText || uComp != uOrig {
+		t.Fatalf("expected non-reducible unique error NDJSON to stay unchanged without inflation: changed=%v %d->%d", uChanged, uOrig, uComp)
+	}
+}
+
+func TestDistillCompilerBuildErrorsAndStackTraces(t *testing.T) {
+	// 1) TypeScript build errors + unique error + node_modules/runtime/recursive stack frames.
+	var ts strings.Builder
+	ts.WriteString("$ npx tsc --noEmit --pretty false\n")
+	for i := 0; i < 30; i++ {
+		fmt.Fprintf(&ts, "src/auth/middleware.ts(%d,12): error TS2345: Argument of type 'Claims | undefined' is not assignable to parameter of type 'Claims'.\n", 20+i*4)
+		ts.WriteString("  Type 'undefined' is not assignable to type 'Claims'.\n")
+	}
+	ts.WriteString("src/proxy/sse_parser.ts(104,7): error TS2322: Type 'string | null' is not assignable to type 'string'.\n")
+	ts.WriteString("TypeError: Cannot read properties of undefined (reading 'subject')\n")
+	for i := 0; i < 10; i++ {
+		fmt.Fprintf(&ts, "    at verifyAuthHeader (/workspace/src/auth/middleware.ts:%d:21)\n", 40+i*3)
+	}
+	for i := 0; i < 6; i++ {
+		fmt.Fprintf(&ts, "    at Layer.handle (/workspace/node_modules/express/lib/router/layer.js:%d:5)\n", 90+i)
+	}
+	ts.WriteString("    at processTicksAndRejections (node:internal/process/task_queues:95:5)\n")
+	ts.WriteString("Found 31 errors in 2 files.\n")
+
+	tsDistilled, tsOrig, tsComp, tsChanged := distillToolResultDeterministic(ts.String(), "o200k_base", "epoch")
+	if !tsChanged || tsComp >= tsOrig {
+		t.Fatalf("expected TS build + stack distillation to save tokens: changed=%v %d->%d", tsChanged, tsOrig, tsComp)
+	}
+	for _, want := range []string{
+		"TS2345",
+		"30 total",
+		"136:12",
+		"src/proxy/sse_parser.ts(104,7): error TS2322",
+		"node_modules/runtime frames",
+		"Found 31 errors in 2 files.",
+	} {
+		if !strings.Contains(tsDistilled, want) {
+			t.Fatalf("TS distillation missing %q:\n%s", want, tsDistilled)
+		}
+	}
+
+	// 2) Go build diagnostics + panic goroutine stack with stdlib and repeated frames.
+	var goOut strings.Builder
+	goOut.WriteString("# github.com/acme/svc/proxy\n")
+	for i := 0; i < 24; i++ {
+		fmt.Fprintf(&goOut, "proxy/router.go:%d:18: cannot use claims (variable of type *auth.SessionClaims) as auth.SessionClaims value in struct literal\n", 40+i*3)
+	}
+	goOut.WriteString("panic: runtime error: invalid memory address or nil pointer dereference\n")
+	goOut.WriteString("goroutine 42 [running]:\n")
+	for i := 0; i < 6; i++ {
+		fmt.Fprintf(&goOut, "runtime.gopanic(0x104a00, 0x104b00)\n\t/usr/local/go/src/runtime/panic.go:%d +0x10\n", 700+i*5)
+	}
+	for i := 0; i < 16; i++ {
+		fmt.Fprintf(&goOut, "github.com/acme/svc/proxy.(*Router).HandleRequest%d(0x140001a2000)\n\t/workspace/proxy/router.go:%d +0x1a4\n", i, 110+i*7)
+	}
+	goOut.WriteString("exit status 2\n")
+
+	goDistilled, goOrig, goComp, goChanged := distillToolResultDeterministic(goOut.String(), "o200k_base", "epoch")
+	if !goChanged || goComp >= goOrig {
+		t.Fatalf("expected Go build + stack distillation to save tokens: changed=%v %d->%d", goChanged, goOrig, goComp)
+	}
+	for _, want := range []string{
+		"proxy/router.go:40:18",
+		"24 total",
+		"panic: runtime error",
+		"runtime/stdlib frames",
+		"16 total",
+		"exit status 2",
+	} {
+		if !strings.Contains(goDistilled, want) {
+			t.Fatalf("Go distillation missing %q:\n%s", want, goDistilled)
+		}
+	}
+}
+
+func TestTableAlignmentBoilerplateAndSchemaZeroDefaults(t *testing.T) {
+	// 1) Markdown table separator dashes & cell padding + internal unmasked spaces + new line-start boilerplate.
+	doc := "Due to the fact that inputs vary, check limits (`max_retries=3`).\n" +
+		"As a reminder, prior to editing files, read them.\n\n" +
+		"| Column One         | Column Two            | Column Three        |\n" +
+		"| :----------------- | :-------------------: | ------------------: |\n" +
+		"| alpha     beta     | `keep   in   code`    |   right   aligned   |\n"
+	comp, origTok, compTok, changed := localCompressDeterministic(doc, "o200k_base", []string{"max_retries=3"})
+	if !changed || compTok >= origTok {
+		t.Fatalf("expected table + boilerplate compression: changed=%v %d->%d", changed, origTok, compTok)
+	}
+	for _, want := range []string{
+		"Because inputs vary, check limits (`max_retries=3`).",
+		"Before editing files, read them.",
+		"|:---|:---:|---:|",
+		"|alpha beta|`keep   in   code`|right aligned|",
+	} {
+		if !strings.Contains(comp, want) {
+			t.Fatalf("missing %q in compressed output:\n%s", want, comp)
+		}
+	}
+
+	// 2) Extended lossless JSON Schema zero-semantics pruning.
+	schema := map[string]any{
+		"$schema":              "https://json-schema.org/draft/2020-12/schema",
+		"type":                 "object",
+		"additionalProperties": false,
+		"patternProperties":    map[string]any{},
+		"dependentSchemas":     map[string]any{},
+		"dependencies":         map[string]any{},
+		"allOf":                []any{},
+		"minProperties":        0,
+		"required":             []any{"name"},
+		"properties": map[string]any{
+			"name": map[string]any{
+				"type":             "string",
+				"format":           "   ",
+				"minLength":        float64(0),
+				"exclusiveMinimum": false,
+			},
+			"tags": map[string]any{
+				"type":             "array",
+				"minItems":         json.Number("0"),
+				"exclusiveMaximum": false,
+				"items":            map[string]any{"type": "string", "minLength": 1},
+			},
+			"allow_extra": map[string]any{
+				"type":                 "object",
+				"additionalProperties": true,
+			},
+		},
+	}
+	if !hasPrunableJSONSchema(schema) {
+		t.Fatalf("expected hasPrunableJSONSchema to detect zero-default schema keys")
+	}
+	if !compactJSONSchemaLossless(schema) {
+		t.Fatalf("expected compactJSONSchemaLossless to prune zero-default keys")
+	}
+	if hasPrunableJSONSchema(schema) || compactJSONSchemaLossless(schema) {
+		t.Fatalf("expected schema pruning to be idempotent on second pass")
+	}
+	for _, dropped := range []string{"patternProperties", "dependentSchemas", "dependencies", "allOf", "minProperties"} {
+		if _, exists := schema[dropped]; exists {
+			t.Fatalf("expected zero-semantics key %q to be pruned", dropped)
+		}
+	}
+	if schema["$schema"] != "https://json-schema.org/draft/2020-12/schema" || schema["additionalProperties"] != false {
+		t.Fatalf("must preserve $schema and additionalProperties:false: %+v", schema)
+	}
+	props := schema["properties"].(map[string]any)
+	nameProp := props["name"].(map[string]any)
+	if _, ok := nameProp["minLength"]; ok {
+		t.Fatalf("expected minLength:0 to be pruned")
+	}
+	if _, ok := nameProp["format"]; ok {
+		t.Fatalf("expected blank format to be pruned")
+	}
+	tagsProp := props["tags"].(map[string]any)
+	if _, ok := tagsProp["minItems"]; ok {
+		t.Fatalf("expected minItems:0 to be pruned")
+	}
+	if tagsProp["items"].(map[string]any)["minLength"] != 1 {
+		t.Fatalf("non-zero minLength:1 must be preserved")
+	}
+	if props["allow_extra"].(map[string]any)["additionalProperties"] != true {
+		t.Fatalf("additionalProperties:true must be preserved")
+	}
+}

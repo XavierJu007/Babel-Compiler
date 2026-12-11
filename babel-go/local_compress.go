@@ -19,14 +19,129 @@ const (
 )
 
 var (
-	localHRRuleRE        = regexp.MustCompile(`^(?:-[ \t]*){3,}$|^(?:=[ \t]*){3,}$|^(?:\*[ \t]*){3,}$|^(?:_[ \t]*){3,}$|^(?:─[ \t]*){3,}$|^(?:═[ \t]*){3,}$|^(?:━[ \t]*){3,}$`)
-	localTableSepCellRE  = regexp.MustCompile(`^(:?)-{3,}(:?)$`)
-	localListPrefixRE    = regexp.MustCompile(`^(?:[-*+]\s+|\d+[.)]\s+)`)
-	localURLRE           = regexp.MustCompile(`https?://[^\s<>()]+`)
-	localANSIEscapeRE    = regexp.MustCompile("\x1b\\[[0-9;?]*[ -/]*[@-~]")
-	localANSIOSCRE       = regexp.MustCompile("\x1b\\][^\x07\x1b]*(?:\x07|\x1b\\\\)")
-	localXMLWrapperTagRE = regexp.MustCompile(`^<(/?)(?:instructions|rules|context|examples|constraints|system)>$`)
+	localHRRuleRE     = regexp.MustCompile(`^(?:-[ \t]*){3,}$|^(?:=[ \t]*){3,}$|^(?:\*[ \t]*){3,}$|^(?:_[ \t]*){3,}$|^(?:─[ \t]*){3,}$|^(?:═[ \t]*){3,}$|^(?:━[ \t]*){3,}$`)
+	localListPrefixRE = regexp.MustCompile(`^(?:[-*+]\s+|\d+[.)]\s+)`)
+	localURLRE        = regexp.MustCompile(`https?://[^\s<>()]+`)
+	localANSIEscapeRE = regexp.MustCompile("\x1b\\[[0-9;?]*[ -/]*[@-~]")
+	localANSIOSCRE    = regexp.MustCompile("\x1b\\][^\x07\x1b]*(?:\x07|\x1b\\\\)")
 )
+
+func isHRRuleLine(trimmed string) bool {
+	if len(trimmed) < 3 {
+		return false
+	}
+	var glyph rune
+	count := 0
+	for i := 0; i < len(trimmed); {
+		r, w := utf8.DecodeRuneInString(trimmed[i:])
+		if r == ' ' || r == '\t' {
+			if count == 0 {
+				return false
+			}
+			i += w
+			continue
+		}
+		switch r {
+		case '-', '=', '*', '_', '─', '═', '━':
+			if count == 0 {
+				glyph = r
+			} else if r != glyph {
+				return false
+			}
+			count++
+		default:
+			return false
+		}
+		i += w
+	}
+	return count >= 3
+}
+
+func isRE2ASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f'
+}
+
+func listPrefixLen(s string) int {
+	if len(s) < 2 {
+		return 0
+	}
+	i := 0
+	switch s[0] {
+	case '-', '*', '+':
+		i = 1
+	default:
+		if s[0] < '0' || s[0] > '9' {
+			return 0
+		}
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i >= len(s) || (s[i] != '.' && s[i] != ')') {
+			return 0
+		}
+		i++
+	}
+	wsStart := i
+	for i < len(s) && isRE2ASCIIWhitespace(s[i]) {
+		i++
+	}
+	if i == wsStart {
+		return 0
+	}
+	return i
+}
+
+func isXMLWrapperTagLine(trimmed string) bool {
+	if len(trimmed) < 8 || trimmed[0] != '<' || trimmed[len(trimmed)-1] != '>' {
+		return false
+	}
+	inner := trimmed[1 : len(trimmed)-1]
+	if strings.HasPrefix(inner, "/") {
+		inner = inner[1:]
+	}
+	switch inner {
+	case "instructions", "rules", "context", "examples", "constraints", "system":
+		return true
+	default:
+		return false
+	}
+}
+
+func compactTableSepCell(cell string) (string, bool) {
+	if len(cell) < 3 {
+		return "", false
+	}
+	start, end := 0, len(cell)
+	hasLeft := cell[0] == ':'
+	if hasLeft {
+		start++
+	}
+	hasRight := end > start && cell[end-1] == ':'
+	if hasRight {
+		end--
+	}
+	if end-start < 3 {
+		return "", false
+	}
+	for i := start; i < end; i++ {
+		if cell[i] != '-' {
+			return "", false
+		}
+	}
+	if end-start == 3 {
+		return cell, true
+	}
+	switch {
+	case hasLeft && hasRight:
+		return ":---:", true
+	case hasLeft:
+		return ":---", true
+	case hasRight:
+		return "---:", true
+	default:
+		return "---", true
+	}
+}
 
 type localBoilerplateRule struct {
 	prefix      string
@@ -45,6 +160,14 @@ var localBoilerplateRules = []localBoilerplateRule{
 	{prefix: "Keep in mind that ", replacement: "", lineStart: true, caseFold: true},
 	{prefix: "As a reminder, ", replacement: "", lineStart: true, caseFold: true},
 	{prefix: "In order to ", replacement: "To ", lineStart: true, caseFold: false},
+	{prefix: "Due to the fact that ", replacement: "Because ", lineStart: true, caseFold: false},
+	{prefix: "With respect to ", replacement: "Regarding ", lineStart: true, caseFold: false},
+	{prefix: "For the purpose of ", replacement: "For ", lineStart: true, caseFold: false},
+	{prefix: "In the event that ", replacement: "If ", lineStart: true, caseFold: false},
+	{prefix: "Prior to ", replacement: "Before ", lineStart: true, caseFold: true},
+	{prefix: "Subsequent to ", replacement: "After ", lineStart: true, caseFold: false},
+	{prefix: "At this point in time, ", replacement: "Now, ", lineStart: true, caseFold: false},
+	{prefix: "At this point in time ", replacement: "Now ", lineStart: true, caseFold: false},
 	{prefix: "需要注意的是，", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "需要注意的是,", replacement: "", lineStart: true, caseFold: false},
 	{prefix: "需要提醒的是，", replacement: "", lineStart: true, caseFold: false},
@@ -150,8 +273,8 @@ func markIndentedCodeBlocksWithFM(text string, mask []bool, fmEnd int) {
 				}
 				prevAllowsIndented = false
 			} else {
-				isHR := localHRRuleRE.MatchString(trimmed)
-				prevWasList = !isHR && localListPrefixRE.MatchString(strings.TrimLeft(line, " \t"))
+				isHR := isHRRuleLine(trimmed)
+				prevWasList = !isHR && listPrefixLen(strings.TrimLeft(line, " \t")) > 0
 				// Per CommonMark §4.4, indented code blocks cannot interrupt a paragraph,
 				// but can immediately follow blank lines, ATX headings, or thematic breaks.
 				prevAllowsIndented = isMarkdownATXHeading(trimmed) || isHR
@@ -171,31 +294,35 @@ func buildLocalProtectionMask(text string) []bool {
 
 func buildLocalProtectionAndCodeMasks(text string, wantCodeMask bool) (mask, codeMask []bool, fmEnd int) {
 	mask, codeMask = outlineLiteralMaskWithCode(text, wantCodeMask)
-	for _, span := range localURLRE.FindAllStringIndex(text, -1) {
-		for i := span[0]; i < span[1] && i < len(mask); i++ {
-			mask[i] = true
+	if strings.Contains(text, "http://") || strings.Contains(text, "https://") {
+		for _, span := range localURLRE.FindAllStringIndex(text, -1) {
+			for i := span[0]; i < span[1] && i < len(mask); i++ {
+				mask[i] = true
+			}
 		}
 	}
 	// Protect HTML comments (including multi-line blocks and unclosed comments)
 	// so directive comments in prompts are never mutated by spacing/boilerplate rules.
-	for pos := 0; pos < len(text); {
-		rel := strings.Index(text[pos:], "<!--")
-		if rel < 0 {
-			break
+	if strings.Contains(text, "<!--") {
+		for pos := 0; pos < len(text); {
+			rel := strings.Index(text[pos:], "<!--")
+			if rel < 0 {
+				break
+			}
+			open := pos + rel
+			if open < len(mask) && mask[open] {
+				pos = open + 4
+				continue
+			}
+			end := len(text)
+			if closeRel := strings.Index(text[open+4:], "-->"); closeRel >= 0 {
+				end = open + 4 + closeRel + 3
+			}
+			for i := open; i < end && i < len(mask); i++ {
+				mask[i] = true
+			}
+			pos = end
 		}
-		open := pos + rel
-		if open < len(mask) && mask[open] {
-			pos = open + 4
-			continue
-		}
-		end := len(text)
-		if closeRel := strings.Index(text[open+4:], "-->"); closeRel >= 0 {
-			end = open + 4 + closeRel + 3
-		}
-		for i := open; i < end && i < len(mask); i++ {
-			mask[i] = true
-		}
-		pos = end
 	}
 	fmEnd = frontmatterEndOffset(text)
 	// Protect CommonMark 4-space / tab indented code blocks uniformly before
@@ -243,6 +370,7 @@ func compactMarkdownTableLine(line string, lineMask []bool) string {
 
 	type cellSlice struct {
 		text     string
+		mask     []bool
 		unmasked bool
 	}
 	var cells []cellSlice
@@ -261,6 +389,7 @@ func compactMarkdownTableLine(line string, lineMask []bool) string {
 			}
 			cells = append(cells, cellSlice{
 				text:     seg[l:r],
+				mask:     segMask[l:r],
 				unmasked: isUnmaskedRange(segMask, l, r),
 			})
 			cellStart = i + 1
@@ -277,7 +406,11 @@ func compactMarkdownTableLine(line string, lineMask []bool) string {
 	inner := cells[1:] // cells[0] before leading '|' is empty.
 	allSep := len(inner) > 0
 	for _, c := range inner {
-		if !c.unmasked || !localTableSepCellRE.MatchString(c.text) {
+		if !c.unmasked {
+			allSep = false
+			break
+		}
+		if _, ok := compactTableSepCell(c.text); !ok {
 			allSep = false
 			break
 		}
@@ -289,7 +422,11 @@ func compactMarkdownTableLine(line string, lineMask []bool) string {
 	for _, c := range inner {
 		cellText := c.text
 		if allSep {
-			cellText = localTableSepCellRE.ReplaceAllString(cellText, "${1}---${2}")
+			if collapsedSep, ok := compactTableSepCell(cellText); ok {
+				cellText = collapsedSep
+			}
+		} else if len(cellText) > 0 {
+			cellText = collapseUnmaskedInlineSpaces(cellText, c.mask)
 		}
 		out.WriteString(cellText)
 		out.WriteByte('|')
@@ -439,10 +576,7 @@ func stripUnmaskedBoilerplatePass(line string, lineMask []bool) (string, []bool,
 	for lead < len(line) && (line[lead] == ' ' || line[lead] == '\t') {
 		lead++
 	}
-	prefixEnd := lead
-	if loc := localListPrefixRE.FindStringIndex(line[lead:]); loc != nil && loc[0] == 0 {
-		prefixEnd = lead + loc[1]
-	}
+	prefixEnd := lead + listPrefixLen(line[lead:])
 
 	// Only rewrite exact leading phrase at content start if that span is unmasked.
 	for _, rule := range localBoilerplateRules {
@@ -467,9 +601,11 @@ func stripUnmaskedBoilerplatePass(line string, lineMask []bool) (string, []bool,
 		if strings.TrimSpace(rest) == "" {
 			continue
 		}
-		// Avoid altering capitalization awkwardly when dropping an uppercase English lead-in
-		// would leave a lowercase letter unless a replacement capitalizes it.
-		updated, updatedMask := spliceLineWithMask(line, lineMask, candStart, candEnd, rule.replacement)
+		rep := rule.replacement
+		if rule.caseFold && rep != "" && candStart > 0 && line[candStart] >= 'a' && line[candStart] <= 'z' && rep[0] >= 'A' && rep[0] <= 'Z' {
+			rep = string(rep[0]+('a'-'A')) + rep[1:]
+		}
+		updated, updatedMask := spliceLineWithMask(line, lineMask, candStart, candEnd, rep)
 		return updated, updatedMask, true
 	}
 
@@ -582,20 +718,35 @@ func compactInlineJSONSpans(text string) string {
 }
 
 func compactInlineJSONSpansWithMask(text string) (string, []bool, bool) {
+	work, mask, changed, _, _ := compactInlineJSONSpansWithMaskDiff(text)
+	return work, mask, changed
+}
+
+func compactInlineJSONSpansWithMaskDiff(text string) (string, []bool, bool, string, string) {
 	if !strings.Contains(text, "{") && !strings.Contains(text, "[") {
-		return text, nil, false
+		return text, nil, false, "", ""
 	}
 	skipMask, codeMask, fmEnd := buildLocalProtectionAndCodeMasks(text, true)
 	spans := findValidJSONSpansOutsideFences(text, skipMask, codeMask, fmEnd)
-	return compactInlineJSONSpansFromPrecomputed(text, skipMask, spans)
+	return compactInlineJSONSpansFromPrecomputedWithDiff(text, skipMask, spans)
 }
 
 func compactInlineJSONSpansFromPrecomputed(text string, skipMask []bool, spans [][2]int) (string, []bool, bool) {
+	work, mask, changed, _, _ := compactInlineJSONSpansFromPrecomputedWithDiff(text, skipMask, spans)
+	return work, mask, changed
+}
+
+func compactInlineJSONSpansFromPrecomputedWithDiff(text string, skipMask []bool, spans [][2]int) (string, []bool, bool, string, string) {
 	if len(spans) == 0 {
-		return text, skipMask, false
+		return text, skipMask, false, "", ""
 	}
-	var out strings.Builder
+	var out, jsonOrig, jsonComp strings.Builder
 	out.Grow(len(text))
+	canSpliceMask := len(skipMask) == len(text)
+	var outMask []bool
+	if canSpliceMask {
+		outMask = make([]bool, 0, len(text))
+	}
 	last := 0
 	changed := false
 	for _, span := range spans {
@@ -603,16 +754,107 @@ func compactInlineJSONSpansFromPrecomputed(text string, skipMask []bool, spans [
 		var compact bytes.Buffer
 		if err := json.Compact(&compact, []byte(cand)); err == nil && compact.Len() < len(cand) {
 			out.WriteString(text[last:span[0]])
-			out.Write(compact.Bytes())
+			cBytes := compact.Bytes()
+			out.Write(cBytes)
+			jsonOrig.WriteString(cand)
+			jsonOrig.WriteByte('\n')
+			jsonComp.Write(cBytes)
+			jsonComp.WriteByte('\n')
+			if canSpliceMask {
+				outMask = append(outMask, skipMask[last:span[0]]...)
+				ci := 0
+				for mi := 0; mi < len(cBytes); mi++ {
+					cb := cBytes[mi]
+					for ci < len(cand) && cand[ci] != cb {
+						if cand[ci] == ' ' || cand[ci] == '\t' || cand[ci] == '\r' || cand[ci] == '\n' {
+							ci++
+							continue
+						}
+						canSpliceMask = false
+						break
+					}
+					if !canSpliceMask || ci >= len(cand) {
+						canSpliceMask = false
+						break
+					}
+					outMask = append(outMask, skipMask[span[0]+ci])
+					ci++
+				}
+			}
 			last = span[1]
 			changed = true
 		}
 	}
 	if !changed {
-		return text, skipMask, false
+		return text, skipMask, false, "", ""
 	}
 	out.WriteString(text[last:])
-	return out.String(), nil, true
+	if canSpliceMask {
+		outMask = append(outMask, skipMask[last:]...)
+		if len(outMask) == out.Len() {
+			return out.String(), outMask, true, jsonOrig.String(), jsonComp.String()
+		}
+	}
+	return out.String(), nil, true, jsonOrig.String(), jsonComp.String()
+}
+
+func hasRequiredKeywordsFold(text string, requiredKeywords []string) bool {
+	if len(requiredKeywords) == 0 {
+		return true
+	}
+	lower := ""
+	for _, kw := range requiredKeywords {
+		trimmed := strings.TrimSpace(kw)
+		if trimmed == "" {
+			continue
+		}
+		if lower == "" {
+			lower = strings.ToLower(text)
+		}
+		if !strings.Contains(lower, strings.ToLower(trimmed)) {
+			return false
+		}
+	}
+	return true
+}
+
+func containsASCIIDigit(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDigitNearBoilerplateEdit(origLine, compLine string) bool {
+	if !containsASCIIDigit(compLine) {
+		return false
+	}
+	minLen := len(origLine)
+	if len(compLine) < minLen {
+		minLen = len(compLine)
+	}
+	firstDiff := 0
+	for firstDiff < minLen && origLine[firstDiff] == compLine[firstDiff] {
+		firstDiff++
+	}
+	// A boilerplate word replacement can only affect a number's adjacent Subject/Operator
+	// if a digit appears within 16 bytes of the edit (before any clause boundary).
+	limit := firstDiff + 16
+	if limit > len(compLine) {
+		limit = len(compLine)
+	}
+	for i := firstDiff; i < limit; i++ {
+		b := compLine[i]
+		if b == ',' || b == '.' || b == ';' || b == ':' || b == '(' || b == ')' {
+			break
+		}
+		if b >= '0' && b <= '9' {
+			return true
+		}
+	}
+	return false
 }
 
 // localCompressDeterministic 在毫秒内执行零 LLM、严格保真（避开代码围栏/引文/URL/字面量/数字/否定）
@@ -656,12 +898,12 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 	// 2) Prose / Markdown lossless pass with full literal mask protection.
 	// Never strip HTML comments (`<!-- ... -->`) in local_fast because LLM prompts
 	// routinely embed operational constraints/directives inside comment tags.
-	var work string
+	var work, jsonOrig, jsonComp string
 	var mask []bool
 	if hasPrecomputed {
-		work, mask, _ = compactInlineJSONSpansFromPrecomputed(original, preSkipMask, preJSONSpans)
+		work, mask, _, jsonOrig, jsonComp = compactInlineJSONSpansFromPrecomputedWithDiff(original, preSkipMask, preJSONSpans)
 	} else {
-		work, mask, _ = compactInlineJSONSpansWithMask(original)
+		work, mask, _, jsonOrig, jsonComp = compactInlineJSONSpansWithMaskDiff(original)
 	}
 	var fmEnd int
 	if mask == nil {
@@ -699,6 +941,15 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 			break
 		}
 		pos = end + 1
+	}
+
+	// Small inputs or EOF-masked inputs use full invariant check;
+	// on >2KB markdown prompts without EOF masks, check changed non-whitespace spans directly.
+	needsFullGuard := len(original) <= 2048 || (len(mask) > 0 && mask[len(mask)-1])
+	var diffOrig, diffComp strings.Builder
+	if jsonOrig != "" {
+		diffOrig.WriteString(jsonOrig)
+		diffComp.WriteString(jsonComp)
 	}
 
 	outLines := make([]string, 0, len(lines))
@@ -740,7 +991,7 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 		}
 
 		// Standalone XML wrapper tags take precedence over 4-space indented code blocks.
-		if allUnmasked && localXMLWrapperTagRE.MatchString(trimmedRaw) {
+		if allUnmasked && isXMLWrapperTagLine(trimmedRaw) {
 			inIndentedCode = false
 			prevRawBlank = false
 			prevNonBlankWasList = false
@@ -786,7 +1037,7 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 
 		// Drop standalone decorative horizontal rules when preceded by a blank line
 		// (preserving Setext H1/H2 underlines like "Heading\n---").
-		if prevRawBlank && allUnmasked && trimmedLine != "" && localHRRuleRE.MatchString(trimmedLine) {
+		if prevRawBlank && allUnmasked && trimmedLine != "" && isHRRuleLine(trimmedLine) {
 			prevRawBlank = true
 			continue
 		}
@@ -800,7 +1051,7 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 				continue
 			}
 			prevLine := outLines[len(outLines)-1]
-			if localXMLWrapperTagRE.MatchString(prevLine) && !strings.HasPrefix(prevLine, "</") {
+			if isXMLWrapperTagLine(prevLine) && !strings.HasPrefix(prevLine, "</") {
 				continue
 			}
 			blankRun++
@@ -811,14 +1062,25 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 			continue
 		}
 		blankRun = 0
-		prevNonBlankWasList = localListPrefixRE.MatchString(strings.TrimLeft(lineText, " \t"))
+		prevNonBlankWasList = listPrefixLen(strings.TrimLeft(lineText, " \t")) > 0
 
 		// Table formatting vs ordinary inline spacing & boilerplate cleanup.
+		beforeContent := lineText
 		if strings.HasPrefix(trimmedLine, "|") && strings.HasSuffix(trimmedLine, "|") && strings.Count(trimmedLine, "|") >= 2 {
 			lineText = compactMarkdownTableLine(lineText, lineMask)
+			if !needsFullGuard && lineText != beforeContent && containsASCIIDigit(lineText) {
+				diffOrig.WriteString(beforeContent)
+				diffOrig.WriteByte('\n')
+				diffComp.WriteString(lineText)
+				diffComp.WriteByte('\n')
+			}
 		} else {
 			if !wasPrevRawBlank {
-				lineText, lineMask = compactOverIndentedListLine(lineText, lineMask)
+				shifted, shiftedMask := compactOverIndentedListLine(lineText, lineMask)
+				if shifted != lineText {
+					needsFullGuard = true
+				}
+				lineText, lineMask = shifted, shiftedMask
 			}
 			formatted := compactUnmaskedATXHeading(lineText, lineMask)
 			if len(formatted) != len(lineText) {
@@ -826,6 +1088,16 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 			}
 			collapsed, collapsedMask := collapseUnmaskedInlineSpacesWithMask(formatted, lineMask)
 			lineText = stripUnmaskedBoilerplate(collapsed, collapsedMask)
+			if !needsFullGuard && lineText != collapsed {
+				if hasDigitNearBoilerplateEdit(collapsed, lineText) {
+					needsFullGuard = true
+				} else if containsASCIIDigit(collapsed) {
+					diffOrig.WriteString(collapsed)
+					diffOrig.WriteByte('\n')
+					diffComp.WriteString(lineText)
+					diffComp.WriteByte('\n')
+				}
+			}
 		}
 		if hardBreak {
 			lineText += "  "
@@ -841,12 +1113,21 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 	if strings.TrimSpace(candidate) == "" || candidate == original {
 		return original, origTok, origTok, false
 	}
+	if !hasRequiredKeywordsFold(candidate, requiredKeywords) {
+		return original, origTok, origTok, false
+	}
 	afterCount, err := measureTokens(candidate, encoding)
 	if err != nil || afterCount.Tokens >= origTok {
 		return original, origTok, origTok, false
 	}
-	if len(checkDeterministicInvariants(original, candidate, requiredKeywords)) > 0 {
-		return original, origTok, origTok, false
+	if needsFullGuard {
+		if len(checkDeterministicInvariants(original, candidate, requiredKeywords)) > 0 {
+			return original, origTok, origTok, false
+		}
+	} else if diffOrig.Len() > 0 {
+		if len(checkDeterministicInvariants(diffOrig.String(), diffComp.String(), nil)) > 0 {
+			return original, origTok, origTok, false
+		}
 	}
 	return candidate, origTok, afterCount.Tokens, true
 }
@@ -880,7 +1161,7 @@ func compactOverIndentedListLine(line string, lineMask []bool) (string, []bool) 
 	if lead < 4 || !isUnmaskedRange(lineMask, 0, lead) {
 		return line, lineMask
 	}
-	if !localListPrefixRE.MatchString(line[lead:]) {
+	if listPrefixLen(line[lead:]) == 0 {
 		return line, lineMask
 	}
 	// Convert 4-space nested list steps cleanly to 2-space steps.
@@ -1631,9 +1912,31 @@ func localCompressToolResult(original, encoding string, requiredKeywords []strin
 var (
 	schemaChildMapKeys          = []string{"properties", "patternProperties", "dependentSchemas", "$defs", "definitions"}
 	schemaChildListKeys         = []string{"prefixItems", "anyOf", "oneOf", "allOf"}
-	prunableFalseBoolSchemaKeys = []string{"deprecated", "readOnly", "writeOnly", "uniqueItems", "nullable"}
-	prunableEmptyMapSchemaKeys  = []string{"$defs", "definitions"}
+	prunableFalseBoolSchemaKeys = []string{"deprecated", "readOnly", "writeOnly", "uniqueItems", "nullable", "exclusiveMinimum", "exclusiveMaximum"}
+	prunableEmptyMapSchemaKeys  = []string{"$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies"}
+	prunableZeroIntSchemaKeys   = []string{"minLength", "minItems", "minProperties"}
 )
+
+func isJSONZeroInt(v any) bool {
+	switch n := v.(type) {
+	case int:
+		return n == 0
+	case int64:
+		return n == 0
+	case float64:
+		return n == 0
+	case json.Number:
+		if iv, err := n.Int64(); err == nil {
+			return iv == 0
+		}
+		if fv, err := n.Float64(); err == nil {
+			return fv == 0
+		}
+		return false
+	default:
+		return false
+	}
+}
 
 func visitSchemaChildren(node map[string]any, stopOnFirst bool, visit func(child map[string]any, propKey string) bool) bool {
 	matched := false
@@ -1705,11 +2008,22 @@ func hasPrunableJSONSchemaNodeWithOptions(node map[string]any, propKey string, d
 	if title, ok := node["title"].(string); ok && strings.TrimSpace(title) == "" {
 		return true
 	}
+	if format, ok := node["format"].(string); ok && strings.TrimSpace(format) == "" {
+		return true
+	}
 	if reqs, ok := node["required"].([]any); ok && len(reqs) == 0 {
+		return true
+	}
+	if allOf, ok := node["allOf"].([]any); ok && len(allOf) == 0 {
 		return true
 	}
 	for _, boolKey := range prunableFalseBoolSchemaKeys {
 		if v, ok := node[boolKey].(bool); ok && !v {
+			return true
+		}
+	}
+	for _, intKey := range prunableZeroIntSchemaKeys {
+		if isJSONZeroInt(node[intKey]) {
 			return true
 		}
 	}
@@ -1727,10 +2041,11 @@ func hasPrunableJSONSchemaNodeWithOptions(node map[string]any, propKey string, d
 }
 
 // compactJSONSchemaLossless prunes strictly zero-semantics schema boilerplate (empty
-// descriptions, empty examples arrays, empty titles, empty required arrays,
-// false-default flags like deprecated/readOnly/writeOnly/uniqueItems/nullable,
-// empty $defs/definitions maps, and empty $comment) while preserving $schema
-// dialect URIs and non-empty $comment guidance.
+// descriptions, empty examples arrays, empty titles/formats, empty required/allOf arrays,
+// false-default flags like deprecated/readOnly/writeOnly/uniqueItems/nullable/exclusive*,
+// zero-default minLength/minItems/minProperties, empty $defs/definitions/patternProperties/
+// dependentSchemas/dependencies maps, and empty $comment) while preserving $schema
+// dialect URIs, additionalProperties booleans, and non-empty $comment guidance.
 func compactJSONSchemaLossless(schema map[string]any) bool {
 	return compactJSONSchemaNodeWithOptions(schema, "", 0, false)
 }
@@ -1767,13 +2082,27 @@ func compactJSONSchemaNodeWithOptions(node map[string]any, propKey string, depth
 		delete(node, "title")
 		mutated = true
 	}
+	if format, ok := node["format"].(string); ok && strings.TrimSpace(format) == "" {
+		delete(node, "format")
+		mutated = true
+	}
 	if reqs, ok := node["required"].([]any); ok && len(reqs) == 0 {
 		delete(node, "required")
+		mutated = true
+	}
+	if allOf, ok := node["allOf"].([]any); ok && len(allOf) == 0 {
+		delete(node, "allOf")
 		mutated = true
 	}
 	for _, boolKey := range prunableFalseBoolSchemaKeys {
 		if v, ok := node[boolKey].(bool); ok && !v {
 			delete(node, boolKey)
+			mutated = true
+		}
+	}
+	for _, intKey := range prunableZeroIntSchemaKeys {
+		if isJSONZeroInt(node[intKey]) {
+			delete(node, intKey)
 			mutated = true
 		}
 	}
@@ -1845,7 +2174,7 @@ func localCompactToolDescription(desc string) (string, bool) {
 		for lead < len(lineText) && (lineText[lead] == ' ' || lineText[lead] == '\t') && !lineMask[lead] {
 			lead++
 		}
-		if lead > 0 && !localListPrefixRE.MatchString(lineText[lead:]) {
+		if lead > 0 && listPrefixLen(lineText[lead:]) == 0 {
 			lineText = lineText[lead:]
 			lineMask = lineMask[lead:]
 		}
@@ -2059,7 +2388,733 @@ func distillToolResultCode(lines []string, origRunes int) string {
 	return strings.Join(out, "\n")
 }
 
-func distillToolResultLogOrText(cleaned string, origRunes int) string {
+func isNDJSONLineCandidate(trimmed string) bool {
+	if len(trimmed) < 2 {
+		return false
+	}
+	return (trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}') ||
+		(trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']')
+}
+
+func normalizeLogSignatureText(s string) string {
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	inDigits := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			if !inDigits {
+				b.WriteByte('#')
+				inDigits = true
+			}
+			continue
+		}
+		inDigits = false
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+var ndjsonClassifierKeys = []string{
+	"level", "severity", "lvl", "type", "event", "kind", "action", "op",
+	"method", "path", "route", "service", "component", "module",
+	"status", "status_code", "code", "ok", "success",
+	"error", "err", "msg", "message", "note", "reason", "state", "stage", "phase",
+}
+
+func isNDJSONErrorRecord(val any) bool {
+	m, ok := val.(map[string]any)
+	if !ok {
+		return false
+	}
+	for _, k := range []string{"level", "severity", "lvl"} {
+		if s, ok := m[k].(string); ok {
+			switch strings.ToLower(strings.TrimSpace(s)) {
+			case "error", "err", "fatal", "panic", "critical", "crit", "alert", "emerg", "fail", "failed":
+				return true
+			}
+		}
+	}
+	for _, k := range []string{"status", "status_code"} {
+		switch v := m[k].(type) {
+		case float64:
+			if v >= 400 {
+				return true
+			}
+		case json.Number:
+			if iv, err := v.Int64(); err == nil && iv >= 400 {
+				return true
+			}
+		}
+	}
+	for _, k := range []string{"ok", "success"} {
+		if b, ok := m[k].(bool); ok && !b {
+			return true
+		}
+	}
+	for _, k := range []string{"error", "err", "exception", "traceback", "stack"} {
+		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+			return true
+		}
+		if sub, ok := m[k].(map[string]any); ok && len(sub) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func ndjsonRecordSignature(val any, isErr bool) (sig string, label string) {
+	switch v := val.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		var sigB, lblB strings.Builder
+		sigB.WriteString("obj:")
+		for i, k := range keys {
+			if i > 0 {
+				sigB.WriteByte(',')
+			}
+			sigB.WriteString(k)
+		}
+		lblCount := 0
+		for _, k := range ndjsonClassifierKeys {
+			raw, exists := v[k]
+			if !exists {
+				continue
+			}
+			var valStr string
+			switch tv := raw.(type) {
+			case string:
+				if !isErr && (k == "msg" || k == "message" || k == "note" || k == "reason") {
+					valStr = normalizeLogSignatureText(tv)
+				} else {
+					valStr = tv
+				}
+			case bool:
+				if tv {
+					valStr = "true"
+				} else {
+					valStr = "false"
+				}
+			case float64:
+				valStr = strconv.FormatFloat(tv, 'f', -1, 64)
+			case json.Number:
+				valStr = tv.String()
+			default:
+				continue
+			}
+			sigB.WriteByte('|')
+			sigB.WriteString(k)
+			sigB.WriteByte('=')
+			sigB.WriteString(valStr)
+			if lblCount < 3 && (k == "level" || k == "severity" || k == "status" || k == "component" || k == "service" || k == "event" || k == "type") {
+				if lblB.Len() > 0 {
+					lblB.WriteByte(' ')
+				}
+				lblB.WriteString(k)
+				lblB.WriteByte('=')
+				lblB.WriteString(valStr)
+				lblCount++
+			}
+		}
+		if lblB.Len() == 0 {
+			lblB.WriteString(fmt.Sprintf("%d keys", len(keys)))
+		}
+		return sigB.String(), lblB.String()
+	case []any:
+		return fmt.Sprintf("arr:%d", len(v)), fmt.Sprintf("array[%d]", len(v))
+	default:
+		return "scalar", "scalar"
+	}
+}
+
+func distillNDJSONRun(lines []string) ([]string, int) {
+	n := len(lines)
+	if n < 6 {
+		return nil, 0
+	}
+	type parsedRec struct {
+		sig   string
+		label string
+		isErr bool
+	}
+	recs := make([]parsedRec, n)
+	for i, raw := range lines {
+		t := strings.TrimSpace(raw)
+		if !isNDJSONLineCandidate(t) {
+			return nil, 0
+		}
+		var val any
+		dec := json.NewDecoder(strings.NewReader(t))
+		dec.UseNumber()
+		if err := dec.Decode(&val); err != nil {
+			return nil, 0
+		}
+		isErr := isNDJSONErrorRecord(val)
+		sig, lbl := ndjsonRecordSignature(val, isErr)
+		recs[i] = parsedRec{
+			sig:   sig,
+			label: lbl,
+			isErr: isErr,
+		}
+	}
+
+	keep := make([]bool, n)
+	keep[0] = true
+	keep[n-1] = true
+	errSigCount := make(map[string]int, 8)
+	normSigCount := make(map[string]int, 8)
+	keptErrUnique := 0
+	keptNormUnique := 0
+	for i := 0; i < n; i++ {
+		r := recs[i]
+		if r.isErr {
+			errSigCount[r.sig]++
+			if errSigCount[r.sig] <= 2 && keptErrUnique < 25 {
+				if errSigCount[r.sig] == 1 {
+					keptErrUnique++
+				}
+				keep[i] = true
+			}
+		} else {
+			normSigCount[r.sig]++
+			if normSigCount[r.sig] == 1 && keptNormUnique < 12 {
+				keptNormUnique++
+				keep[i] = true
+			}
+		}
+	}
+
+	// Avoid emitting a fold marker for a single-line gap.
+	for i := 0; i < n; {
+		if keep[i] {
+			i++
+			continue
+		}
+		j := i
+		for j < n && !keep[j] {
+			j++
+		}
+		if j-i < 2 {
+			keep[i] = true
+		}
+		i = j
+	}
+
+	foldedTotal := 0
+	for i := 0; i < n; i++ {
+		if !keep[i] {
+			foldedTotal++
+		}
+	}
+	if foldedTotal == 0 {
+		return nil, 0
+	}
+
+	out := make([]string, 0, n-foldedTotal+8)
+	for i := 0; i < n; {
+		if keep[i] {
+			out = append(out, lines[i])
+			i++
+			continue
+		}
+		j := i
+		label := recs[i].label
+		for j < n && !keep[j] {
+			j++
+		}
+		out = append(out, fmt.Sprintf("... [folded %d NDJSON records (%s)] ...", j-i, label))
+		i = j
+	}
+	return out, foldedTotal
+}
+
+func formatLocSampleList(locs []string) string {
+	if len(locs) <= 36 {
+		return strings.Join(locs, ", ")
+	}
+	var b strings.Builder
+	for i := 0; i < 15; i++ {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(locs[i])
+	}
+	b.WriteString(", ..., ")
+	for i := len(locs) - 10; i < len(locs); i++ {
+		if i > len(locs)-10 {
+			b.WriteString(", ")
+		}
+		b.WriteString(locs[i])
+	}
+	return b.String()
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseCompilerDiagLine(line string) (file, lineCol, code, msg string, ok bool) {
+	if line == "" || line[0] == ' ' || line[0] == '\t' {
+		return "", "", "", "", false
+	}
+	// TypeScript: path/file.ts(line,col): error TS2345: message
+	for _, marker := range []string{"): error ", "): warning "} {
+		if idx := strings.Index(line, marker); idx > 0 {
+			openParen := strings.LastIndexByte(line[:idx], '(')
+			if openParen > 0 {
+				coords := line[openParen+1 : idx]
+				if comma := strings.IndexByte(coords, ','); comma > 0 {
+					ln := coords[:comma]
+					col := coords[comma+1:]
+					if isAllASCIIDigits(ln) && isAllASCIIDigits(col) {
+						f := line[:openParen]
+						if !strings.ContainsAny(f, " \t") && strings.ContainsAny(f, "./\\") {
+							rest := line[idx+2:]
+							codeVal := ""
+							msgVal := rest
+							if sp := strings.IndexByte(rest, ' '); sp > 0 {
+								afterKind := rest[sp+1:]
+								if colon := strings.Index(afterKind, ": "); colon > 0 && colon <= 16 && !strings.ContainsAny(afterKind[:colon], " \t") {
+									codeVal = afterKind[:colon]
+									msgVal = afterKind[colon+2:]
+								}
+							}
+							return f, ln + ":" + col, codeVal, msgVal, true
+						}
+					}
+				}
+			}
+		}
+	}
+	// Go / GCC / Rust / linter: path/file.go:line:col: message  OR  path/file.go:line: message
+	colon1 := strings.IndexByte(line, ':')
+	if colon1 <= 0 {
+		return "", "", "", "", false
+	}
+	f := line[:colon1]
+	if strings.ContainsAny(f, " \t") || !strings.ContainsAny(f, "./\\") || strings.HasPrefix(f, "http") {
+		return "", "", "", "", false
+	}
+	rest := line[colon1+1:]
+	colon2 := strings.IndexByte(rest, ':')
+	if colon2 <= 0 || colon2 > 8 || !isAllASCIIDigits(rest[:colon2]) {
+		return "", "", "", "", false
+	}
+	ln := rest[:colon2]
+	afterLn := rest[colon2+1:]
+	if len(afterLn) > 0 && afterLn[0] == ' ' {
+		return f, ln, "", strings.TrimSpace(afterLn), true
+	}
+	colon3 := strings.IndexByte(afterLn, ':')
+	if colon3 > 0 && colon3 <= 8 && isAllASCIIDigits(afterLn[:colon3]) {
+		col := afterLn[:colon3]
+		afterCol := afterLn[colon3+1:]
+		if len(afterCol) > 0 && afterCol[0] == ' ' {
+			return f, ln + ":" + col, "", strings.TrimSpace(afterCol), true
+		}
+	}
+	return "", "", "", "", false
+}
+
+func isJSStackFrameLine(line string) bool {
+	if len(line) < 6 || (line[0] != ' ' && line[0] != '\t') {
+		return false
+	}
+	trimmed := strings.TrimSpace(line)
+	return strings.HasPrefix(trimmed, "at ")
+}
+
+func parseJSStackFrame(line string) (isDep bool, normKey string, loc string) {
+	trimmed := strings.TrimSpace(line)
+	isDep = strings.Contains(trimmed, "node_modules/") ||
+		strings.Contains(trimmed, "node_modules\\") ||
+		strings.Contains(trimmed, "(node:") ||
+		strings.Contains(trimmed, "internal/") ||
+		strings.Contains(trimmed, "<anonymous>")
+	// Strip trailing :line:col (with optional closing ')') so recursive/repeated frames share normKey.
+	s := trimmed
+	suffix := ""
+	if strings.HasSuffix(s, ")") {
+		s = s[:len(s)-1]
+		suffix = ")"
+	}
+	lastColon := strings.LastIndexByte(s, ':')
+	if lastColon > 0 && isAllASCIIDigits(s[lastColon+1:]) {
+		prevColon := strings.LastIndexByte(s[:lastColon], ':')
+		if prevColon > 0 && isAllASCIIDigits(s[prevColon+1:lastColon]) {
+			loc = s[prevColon+1:]
+			normKey = s[:prevColon] + suffix
+			return isDep, normKey, loc
+		}
+		loc = s[lastColon+1:]
+		normKey = s[:lastColon] + suffix
+		return isDep, normKey, loc
+	}
+	return isDep, trimmed, ""
+}
+
+func isGoStackFramePair(lines []string, idx int) bool {
+	if idx+1 >= len(lines) {
+		return false
+	}
+	call := lines[idx]
+	fileLine := lines[idx+1]
+	if call == "" || call[0] == ' ' || call[0] == '\t' || call[0] == '#' || call[0] == '[' {
+		return false
+	}
+	if strings.HasPrefix(call, "panic:") || strings.HasPrefix(call, "goroutine ") || strings.HasPrefix(call, "exit status ") {
+		return false
+	}
+	if !strings.Contains(call, "(") || !strings.Contains(call, ".") {
+		return false
+	}
+	if !strings.HasPrefix(fileLine, "\t") {
+		return false
+	}
+	return strings.Contains(fileLine, ".go:")
+}
+
+func parseGoStackFramePair(call, fileLine string) (isStdlib bool, normCall, filePath, lineNo string) {
+	for _, pfx := range []string{"runtime.", "runtime/", "testing.", "net/http.", "sync.", "syscall.", "internal/", "os.", "io.", "reflect."} {
+		if strings.HasPrefix(call, pfx) {
+			isStdlib = true
+			break
+		}
+	}
+	funcPart := call
+	if paren := strings.IndexByte(call, '('); paren >= 0 {
+		// Handle receiver like (*Router).HandleRequest0(0x...)
+		if closeP := strings.Index(call[paren:], ")."); closeP >= 0 {
+			nextParen := strings.IndexByte(call[paren+closeP+2:], '(')
+			if nextParen >= 0 {
+				funcPart = call[:paren+closeP+2+nextParen]
+			}
+		} else {
+			funcPart = call[:paren]
+		}
+	}
+	// Trim trailing digits on symbol name so HandleRequest0..31 fold together.
+	end := len(funcPart)
+	for end > 0 && funcPart[end-1] >= '0' && funcPart[end-1] <= '9' {
+		end--
+	}
+	if end > 0 && end < len(funcPart) {
+		normCall = funcPart[:end] + "*"
+	} else {
+		normCall = funcPart
+	}
+	trimmedFile := strings.TrimSpace(fileLine)
+	if sp := strings.IndexByte(trimmedFile, ' '); sp > 0 {
+		trimmedFile = trimmedFile[:sp]
+	}
+	if colon := strings.LastIndexByte(trimmedFile, ':'); colon > 0 && isAllASCIIDigits(trimmedFile[colon+1:]) {
+		filePath = trimmedFile[:colon]
+		lineNo = trimmedFile[colon+1:]
+	} else {
+		filePath = trimmedFile
+	}
+	return isStdlib, normCall, filePath, lineNo
+}
+
+func foldStackTracesInLines(lines []string) ([]string, int) {
+	out := make([]string, 0, len(lines))
+	folded := 0
+	for i := 0; i < len(lines); {
+		// 1) JS/TS stack frame run (>= 5 consecutive "    at " frames)
+		if isJSStackFrameLine(lines[i]) {
+			j := i + 1
+			for j < len(lines) && isJSStackFrameLine(lines[j]) {
+				j++
+			}
+			if j-i >= 5 {
+				type jsFrame struct {
+					raw   string
+					isDep bool
+					key   string
+					loc   string
+				}
+				frames := make([]jsFrame, j-i)
+				for k := i; k < j; k++ {
+					isDep, key, loc := parseJSStackFrame(lines[k])
+					frames[k-i] = jsFrame{raw: lines[k], isDep: isDep, key: key, loc: loc}
+				}
+				for k := 0; k < len(frames); {
+					if frames[k].isDep {
+						m := k + 1
+						for m < len(frames) && frames[m].isDep {
+							m++
+						}
+						if m-k >= 3 {
+							out = append(out, frames[k].raw, fmt.Sprintf("    ... [folded %d node_modules/runtime frames] ...", m-k-1))
+							folded += m - k - 1
+							k = m
+							continue
+						}
+					}
+					m := k + 1
+					for m < len(frames) && !frames[m].isDep && frames[m].key == frames[k].key {
+						m++
+					}
+					if m-k >= 3 {
+						locs := make([]string, 0, m-k-2)
+						for x := k + 1; x < m-1; x++ {
+							if frames[x].loc != "" {
+								locs = append(locs, frames[x].loc)
+							}
+						}
+						out = append(out, frames[k].raw)
+						if len(locs) > 0 {
+							out = append(out, fmt.Sprintf("    ... [folded %d similar frames (%s) at %s (%d total)] ...", m-k-2, frames[k].key, formatLocSampleList(locs), m-k))
+						} else {
+							out = append(out, fmt.Sprintf("    ... [folded %d repeated frames (%s)] ...", m-k-2, frames[k].key))
+						}
+						out = append(out, frames[m-1].raw)
+						folded += m - k - 2
+						k = m
+						continue
+					}
+					for x := k; x < m; x++ {
+						out = append(out, frames[x].raw)
+					}
+					k = m
+				}
+				i = j
+				continue
+			}
+		}
+
+		// 2) Go panic/goroutine stack frame pairs (>= 4 consecutive pairs)
+		if isGoStackFramePair(lines, i) {
+			j := i + 2
+			for isGoStackFramePair(lines, j) {
+				j += 2
+			}
+			pairCount := (j - i) / 2
+			if pairCount >= 4 {
+				type goFrame struct {
+					call     string
+					fileLine string
+					isStdlib bool
+					normCall string
+					filePath string
+					lineNo   string
+				}
+				frames := make([]goFrame, 0, pairCount)
+				for k := i; k < j; k += 2 {
+					isStd, norm, fp, ln := parseGoStackFramePair(lines[k], lines[k+1])
+					frames = append(frames, goFrame{
+						call: lines[k], fileLine: lines[k+1],
+						isStdlib: isStd, normCall: norm, filePath: fp, lineNo: ln,
+					})
+				}
+				for k := 0; k < len(frames); {
+					if frames[k].isStdlib {
+						m := k + 1
+						for m < len(frames) && frames[m].isStdlib {
+							m++
+						}
+						if m-k >= 3 {
+							out = append(out, frames[k].call, frames[k].fileLine, fmt.Sprintf("... [folded %d runtime/stdlib frames] ...", m-k-1))
+							folded += m - k - 1
+							k = m
+							continue
+						}
+					}
+					m := k + 1
+					for m < len(frames) && !frames[m].isStdlib && frames[m].normCall == frames[k].normCall && frames[m].filePath == frames[k].filePath {
+						m++
+					}
+					if m-k >= 4 {
+						locs := make([]string, 0, m-k-3)
+						for x := k + 2; x < m-1; x++ {
+							if frames[x].lineNo != "" {
+								locs = append(locs, frames[x].lineNo)
+							}
+						}
+						out = append(out,
+							frames[k].call, frames[k].fileLine,
+							frames[k+1].call, frames[k+1].fileLine,
+						)
+						if len(locs) > 0 {
+							out = append(out, fmt.Sprintf("... [folded %d similar %s frames in %s at lines %s (%d total)] ...", m-k-3, frames[k].normCall, frames[k].filePath, formatLocSampleList(locs), m-k))
+						} else {
+							out = append(out, fmt.Sprintf("... [folded %d similar %s frames in %s] ...", m-k-3, frames[k].normCall, frames[k].filePath))
+						}
+						out = append(out, frames[m-1].call, frames[m-1].fileLine)
+						folded += m - k - 3
+						k = m
+						continue
+					}
+					for x := k; x < m; x++ {
+						out = append(out, frames[x].call, frames[x].fileLine)
+					}
+					k = m
+				}
+				i = j
+				continue
+			}
+		}
+
+		out = append(out, lines[i])
+		i++
+	}
+	return out, folded
+}
+
+func foldCompilerDiagsAndRepeats(lines []string) ([]string, int) {
+	type diagEntry struct {
+		startIdx int
+		endIdx   int
+		file     string
+		lineCol  string
+		code     string
+		sig      string
+	}
+	diagsByLine := make(map[int]diagEntry)
+	groups := make(map[string][]diagEntry)
+
+	for i := 0; i < len(lines); {
+		f, lc, code, msg, ok := parseCompilerDiagLine(lines[i])
+		if !ok {
+			i++
+			continue
+		}
+		end := i + 1
+		var contB strings.Builder
+		for end < len(lines) && end < i+3 {
+			nxt := lines[end]
+			if !strings.HasPrefix(nxt, "  ") || isJSStackFrameLine(nxt) {
+				break
+			}
+			if _, _, _, _, isNextDiag := parseCompilerDiagLine(nxt); isNextDiag {
+				break
+			}
+			contB.WriteByte('\n')
+			contB.WriteString(nxt)
+			end++
+		}
+		sig := f + "|" + code + "|" + msg + contB.String()
+		ent := diagEntry{
+			startIdx: i,
+			endIdx:   end,
+			file:     f,
+			lineCol:  lc,
+			code:     code,
+			sig:      sig,
+		}
+		diagsByLine[i] = ent
+		groups[sig] = append(groups[sig], ent)
+		i = end
+	}
+
+	out := make([]string, 0, len(lines))
+	folded := 0
+	for i := 0; i < len(lines); {
+		if ent, isDiag := diagsByLine[i]; isDiag {
+			grp := groups[ent.sig]
+			if len(grp) >= 3 {
+				if grp[0].startIdx == i {
+					for k := ent.startIdx; k < ent.endIdx; k++ {
+						out = append(out, lines[k])
+					}
+					locs := make([]string, 0, len(grp)-1)
+					for _, g := range grp[1:] {
+						locs = append(locs, g.lineCol)
+					}
+					label := ent.code
+					if label == "" {
+						label = "similar diagnostics"
+					}
+					out = append(out, fmt.Sprintf("[... +%d more %s in %s at %s (%d total)]", len(grp)-1, label, ent.file, formatLocSampleList(locs), len(grp)))
+					folded += len(grp) - 1
+				} else {
+					// Already summarized at first occurrence.
+				}
+				i = ent.endIdx
+				continue
+			}
+			for k := ent.startIdx; k < ent.endIdx; k++ {
+				out = append(out, lines[k])
+			}
+			i = ent.endIdx
+			continue
+		}
+
+		// Fold alternating Go test RUN/PASS pairs (>= 4 pairs = 8 lines)
+		if strings.HasPrefix(lines[i], "=== RUN ") && i+1 < len(lines) && strings.HasPrefix(lines[i+1], "--- PASS: ") {
+			j := i + 2
+			for j+1 < len(lines) && strings.HasPrefix(lines[j], "=== RUN ") && strings.HasPrefix(lines[j+1], "--- PASS: ") {
+				j += 2
+			}
+			pairs := (j - i) / 2
+			if pairs >= 4 {
+				out = append(out,
+					lines[i], lines[i+1],
+					fmt.Sprintf("... [folded %d passing test cases (%d total)] ...", pairs-2, pairs),
+					lines[j-2], lines[j-1],
+				)
+				folded += (pairs - 2) * 2
+				i = j
+				continue
+			}
+		}
+
+		// Fold consecutive exact identical non-empty lines (>= 2 in distill mode)
+		if strings.TrimSpace(lines[i]) != "" {
+			j := i + 1
+			for j < len(lines) && lines[j] == lines[i] {
+				j++
+			}
+			if j-i >= 2 {
+				out = append(out, lines[i], fmt.Sprintf("[... repeated %d more times]", j-i-1))
+				folded += j - i - 1
+				i = j
+				continue
+			}
+		}
+
+		// Fold consecutive parameterized passing/info lines (>= 4 consecutive lines sharing normalized template)
+		t := strings.TrimSpace(lines[i])
+		if t != "" && (strings.HasPrefix(t, "✓ ") || strings.HasPrefix(t, "--- PASS: ") || isFoldableRepeatedLogLine(t)) {
+			tmpl := normalizeLogSignatureText(t)
+			j := i + 1
+			for j < len(lines) {
+				nt := strings.TrimSpace(lines[j])
+				if nt == "" || normalizeLogSignatureText(nt) != tmpl {
+					break
+				}
+				j++
+			}
+			if j-i >= 4 {
+				out = append(out, lines[i], fmt.Sprintf("... [folded %d similar lines (%d total)] ...", j-i-2, j-i), lines[j-1])
+				folded += j - i - 2
+				i = j
+				continue
+			}
+		}
+
+		out = append(out, lines[i])
+		i++
+	}
+	return out, folded
+}
+
+func distillLogOutputDeterministic(cleaned string, origRunes int) string {
 	lines := strings.Split(cleaned, "\n")
 	if len(lines) < 10 {
 		runes := []rune(cleaned)
@@ -2069,7 +3124,61 @@ func distillToolResultLogOrText(cleaned string, origRunes int) string {
 		omitted := len(runes) - 1200
 		return fmt.Sprintf("%s\n... [Babel 已折叠中间 %d 字] ...\n%s", string(runes[:800]), omitted, string(runes[len(runes)-400:]))
 	}
-	total := len(lines)
+
+	// Pass 1: Line-wise NDJSON/JSONL folding (both pure NDJSON streams and embedded NDJSON runs).
+	cur := make([]string, 0, len(lines))
+	totalFolded := 0
+	pureNDJSON := false
+	for i := 0; i < len(lines); {
+		if isNDJSONLineCandidate(strings.TrimSpace(lines[i])) {
+			j := i
+			for j < len(lines) && isNDJSONLineCandidate(strings.TrimSpace(lines[j])) {
+				j++
+			}
+			if j-i >= 6 {
+				if foldedRun, count := distillNDJSONRun(lines[i:j]); count > 0 {
+					cur = append(cur, foldedRun...)
+					totalFolded += count
+					if i == 0 && j == len(lines) {
+						pureNDJSON = true
+					}
+					i = j
+					continue
+				}
+			}
+		}
+		cur = append(cur, lines[i])
+		i++
+	}
+	if pureNDJSON && totalFolded > 0 {
+		header := fmt.Sprintf("[Babel NDJSON 蒸馏：原 %d 条记录 / %d 字，保留首尾、唯一结构与异常记录，已折叠 %d 条重复记录]", len(lines), origRunes, totalFolded)
+		return header + "\n" + strings.Join(cur, "\n")
+	}
+
+	// Pass 2: Stack-trace folding (JS/TS node_modules/runtime/recursive & Go stdlib/repeated frames).
+	var stackFolded int
+	cur, stackFolded = foldStackTracesInLines(cur)
+	totalFolded += stackFolded
+
+	// Pass 3: Compiler diagnostic deduplication & repeated warning/retry/test folding.
+	var diagFolded int
+	cur, diagFolded = foldCompilerDiagsAndRepeats(cur)
+	totalFolded += diagFolded
+
+	if totalFolded > 0 && len(cur) < 55 {
+		header := fmt.Sprintf("[Babel 历史工具输出蒸馏：原 %d 行 / %d 字，已结构化折叠 %d 处重复诊断与栈帧]", len(lines), origRunes, totalFolded)
+		return header + "\n" + strings.Join(cur, "\n")
+	}
+
+	// Pass 4: Long unstructured log fallback (preserve head, tail, and diagnostic lines).
+	total := len(cur)
+	if total < 10 {
+		if totalFolded > 0 {
+			header := fmt.Sprintf("[Babel 历史工具输出蒸馏：原 %d 行 / %d 字，已结构化折叠 %d 处重复诊断与栈帧]", len(lines), origRunes, totalFolded)
+			return header + "\n" + strings.Join(cur, "\n")
+		}
+		return ""
+	}
 	keep := make([]bool, total)
 	headEnd := distillLogHeadLines
 	if headEnd > total {
@@ -2087,7 +3196,7 @@ func distillToolResultLogOrText(cleaned string, origRunes int) string {
 	}
 	diagCount := 0
 	for i := headEnd; i < tailStart && diagCount < distillLogMaxDiagLines; i++ {
-		if distillDiagMarkerRE.MatchString(lines[i]) {
+		if distillDiagMarkerRE.MatchString(cur[i]) {
 			keep[i] = true
 			diagCount++
 		}
@@ -2115,13 +3224,17 @@ func distillToolResultLogOrText(cleaned string, origRunes int) string {
 		}
 	}
 	if omittedTotal == 0 {
+		if totalFolded > 0 {
+			header := fmt.Sprintf("[Babel 历史工具输出蒸馏：原 %d 行 / %d 字，已结构化折叠 %d 处重复诊断与栈帧]", len(lines), origRunes, totalFolded)
+			return header + "\n" + strings.Join(cur, "\n")
+		}
 		return ""
 	}
 	var out []string
-	out = append(out, fmt.Sprintf("[Babel 历史工具输出蒸馏：保留首尾与关键诊断行，原 %d 行 / %d 字，已折叠 %d 行]", total, origRunes, omittedTotal))
+	out = append(out, fmt.Sprintf("[Babel 历史工具输出蒸馏：保留首尾与关键诊断行，原 %d 行 / %d 字，已折叠 %d 行]", len(lines), origRunes, omittedTotal+totalFolded))
 	for i := 0; i < total; {
 		if keep[i] {
-			out = append(out, lines[i])
+			out = append(out, cur[i])
 			i++
 			continue
 		}
@@ -2133,6 +3246,10 @@ func distillToolResultLogOrText(cleaned string, origRunes int) string {
 		i = j
 	}
 	return strings.Join(out, "\n")
+}
+
+func distillToolResultLogOrText(cleaned string, origRunes int) string {
+	return distillLogOutputDeterministic(cleaned, origRunes)
 }
 
 // distillToolResultDeterministic performs <1ms structural distillation of oversized
