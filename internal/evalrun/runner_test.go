@@ -519,7 +519,13 @@ func TestRunnerAcceptsLocalFastStrategy(t *testing.T) {
 		body := readRunnerRequest(t, r)
 		switch r.URL.Path {
 		case "/api/compile":
-			seenStrategies = append(seenStrategies, textValue(body["strategy"]))
+			strategy := textValue(body["strategy"])
+			// Enforce the real /api/compile contract: only auto|local|deep are accepted.
+			if strategy != "local" {
+				http.Error(w, fmt.Sprintf(`{"error":"unknown strategy %q"}`, strategy), http.StatusBadRequest)
+				return
+			}
+			seenStrategies = append(seenStrategies, strategy)
 			writeRecord(w, Record{
 				"compiled":   "compact output",
 				"strategy":   "local_fast",
@@ -566,8 +572,8 @@ func TestRunnerAcceptsLocalFastStrategy(t *testing.T) {
 	if code != 0 || stderr != "" {
 		t.Fatalf("live pipeline --strategy LOCAL_FAST failed: code=%d stderr=%s", code, stderr)
 	}
-	if len(seenStrategies) != 2 || seenStrategies[0] != "local_fast" || seenStrategies[1] != "local_fast" {
-		t.Fatalf("unexpected forwarded strategies: %v", seenStrategies)
+	if len(seenStrategies) != 2 || seenStrategies[0] != "local" || seenStrategies[1] != "local" {
+		t.Fatalf("unexpected /api/compile strategies (expected mapped \"local\"): %v", seenStrategies)
 	}
 }
 

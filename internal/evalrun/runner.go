@@ -304,7 +304,12 @@ func compilePayload(o options, c Record) Record {
 	payload := Record{"text": c["source"], "profile": o.profile, "mode": o.mode, "domains": c["domains"],
 		"verify": false, "strict_gate": false, "no_cache": true}
 	if o.strategy != "" {
-		payload["strategy"] = o.strategy
+		strategy := o.strategy
+		if strategy == "local_fast" {
+			// /api/compile accepts auto|local|deep (matching cli_mcp normalizeMCPCompileStrategy).
+			strategy = "local"
+		}
+		payload["strategy"] = strategy
 	}
 	if o.tokenEncoding != "" {
 		payload["token_encoding"] = o.tokenEncoding
