@@ -16,10 +16,12 @@ import {
 import { apiClient, BabelApiError, fetchPaginatedDeduplicated, redactDiagnosticText } from '../../api/client';
 import type { PaginationMeta, ProxyLog, ProxyLogsResponse } from '../../api/types';
 import Button from '../ui/Button';
+import ConfirmDialog from '../ui/ConfirmDialog';
 import DiffViewer from '../ui/DiffViewer';
 import EmptyState from '../ui/EmptyState';
 import Skeleton from '../ui/Skeleton';
 import StatusTag from '../ui/StatusTag';
+import { useToast } from '../ui/ToastProvider';
 import { buildRedactedDiagnosticJSON, copyToClipboard, decisionMeta, triggerBlobDownload } from './formatters';
 
 export type LogFilterKey = 'all' | 'adopted' | 'local_fast' | 'passthrough' | 'dry_run' | 'error';
@@ -44,6 +46,7 @@ const PAGE_SIZE = 20;
 const POLL_INTERVAL_MS = 4000;
 
 export default function ProxyLogStream({ authRevision, refreshSignal = 0, onSnapshot }: ProxyLogStreamProps) {
+  const { pushToast } = useToast();
   const [filterKey, setFilterKey] = useState<LogFilterKey>('all');
   const [protocolKey, setProtocolKey] = useState<LogProtocolKey>('all');
   const [searchInput, setSearchInput] = useState('');
@@ -221,8 +224,12 @@ export default function ProxyLogStream({ authRevision, refreshSignal = 0, onSnap
 
   const handleCopyDiagnostic = async (log: ProxyLog) => {
     const ok = await copyToClipboard(buildRedactedDiagnosticJSON(log));
-    if (!ok) return;
+    if (!ok) {
+      pushToast({ title: '复制诊断信息失败', tone: 'error' });
+      return;
+    }
     setCopiedLogId(log.id);
+    pushToast({ title: `已复制 ${log.id} 脱敏诊断 JSON`, tone: 'ok' });
     window.setTimeout(() => {
       setCopiedLogId((prev) => (prev === log.id ? null : prev));
     }, 1800);
@@ -276,8 +283,14 @@ export default function ProxyLogStream({ authRevision, refreshSignal = 0, onSnap
         ),
         'application/json;charset=utf-8',
       );
+      pushToast({
+        title: `已导出 ${redactedRecords.length} 条脱敏代理日志`,
+        tone: 'ok',
+      });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '导出代理日志失败');
+      const msg = err instanceof Error ? err.message : '导出代理日志失败';
+      setErrorMsg(msg);
+      pushToast({ title: '导出代理日志失败', description: msg, tone: 'error' });
     } finally {
       setExportProgress(null);
     }
@@ -292,8 +305,11 @@ export default function ProxyLogStream({ authRevision, refreshSignal = 0, onSnap
       setDetailsById({});
       setPage(1);
       await loadLogs(false);
+      pushToast({ title: '已清空实时代理日志', tone: 'ok' });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '清空日志失败');
+      const msg = err instanceof Error ? err.message : '清空日志失败';
+      setErrorMsg(msg);
+      pushToast({ title: '清空日志失败', description: msg, tone: 'error' });
     } finally {
       setClearing(false);
     }
@@ -344,22 +360,10 @@ export default function ProxyLogStream({ authRevision, refreshSignal = 0, onSnap
             <Download className="h-3 w-3" aria-hidden="true" />
             <span>{exportProgress !== null ? `导出中 (${exportProgress})` : '导出 JSON'}</span>
           </Button>
-          {confirmClear ? (
-            <div className="inline-flex items-center gap-1 rounded-[4px] border border-[var(--status-error)] bg-[var(--status-error-tint)] px-2 py-0.5">
-              <span className="text-xs text-[var(--status-error)]">确认清空？</span>
-              <Button size="sm" variant="danger" loading={clearing} onClick={() => void handleClearLogs()}>
-                确认
-              </Button>
-              <Button size="sm" variant="ghost" onClick={() => setConfirmClear(false)}>
-                取消
-              </Button>
-            </div>
-          ) : (
-            <Button size="sm" variant="ghost" onClick={() => setConfirmClear(true)}>
-              <Trash2 className="h-3 w-3" aria-hidden="true" />
-              <span>清空</span>
-            </Button>
-          )}
+          <Button size="sm" variant="ghost" onClick={() => setConfirmClear(true)}>
+            <Trash2 className="h-3 w-3" aria-hidden="true" />
+            <span>清空</span>
+          </Button>
         </div>
       </div>
 
@@ -616,6 +620,18 @@ export default function ProxyLogStream({ authRevision, refreshSignal = 0, onSnap
           </Button>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={confirmClear}
+        title="清空实时代理日志"
+        description="将清空当前内存中的实时请求流与日志明细（不影响已落盘的 30 天历史审计记录）。是否确认？"
+        confirmLabel="确认清空"
+        cancelLabel="取消"
+        variant="danger"
+        loading={clearing}
+        onConfirm={handleClearLogs}
+        onCancel={() => setConfirmClear(false)}
+      />
     </section>
   );
 }

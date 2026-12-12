@@ -3,12 +3,15 @@ import { Eye, EyeOff, FlaskConical, Play, RotateCcw } from 'lucide-react';
 import { BabelApiError, apiClient } from '../api/client';
 import type { HealthResponse, ProxyLogsResponse, ToolResultDistillMode } from '../api/types';
 import ClientOnboardingPanel from '../components/proxy/ClientOnboardingPanel';
+import ProxyLatticeShowcase from '../components/proxy/ProxyLatticeShowcase';
 import ProxyLogStream from '../components/proxy/ProxyLogStream';
+import ProxyPipelineStrip from '../components/proxy/ProxyPipelineStrip';
 import CountUp from '../components/react-bits/CountUp';
 import DecryptedText from '../components/react-bits/DecryptedText';
 import SpotlightCard from '../components/react-bits/SpotlightCard';
 import Button from '../components/ui/Button';
 import StatusTag from '../components/ui/StatusTag';
+import { useToast } from '../components/ui/ToastProvider';
 
 export interface ViewProps {
   health: HealthResponse | null;
@@ -30,6 +33,7 @@ function formatSignedUsd(value: number): string {
 }
 
 export default function ProxyView({ health, authRevision }: ViewProps) {
+  const { pushToast } = useToast();
   const [snapshot, setSnapshot] = useState<ProxyLogsResponse | null>(null);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<{ tone: 'ok' | 'warn' | 'error'; text: string } | null>(null);
@@ -70,16 +74,15 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
     try {
       const res = await apiClient.postLogAction({ action: 'update_policy', dry_run: next });
       setDryRunOverride(res.proxy_speed.dry_run);
-      setActionNotice({
-        tone: res.proxy_speed.dry_run ? 'warn' : 'ok',
-        text: res.proxy_speed.dry_run ? '已切换至 Dry-Run 仅测算模式' : '已启用实时压缩编译',
-      });
+      const text = res.proxy_speed.dry_run ? '已切换至 Dry-Run 仅测算模式' : '已启用实时压缩编译';
+      const tone = res.proxy_speed.dry_run ? 'warn' : 'ok';
+      setActionNotice({ tone, text });
+      pushToast({ title: text, tone });
       setRefreshSignal((n) => n + 1);
     } catch (err) {
-      setActionNotice({
-        tone: 'error',
-        text: err instanceof Error ? err.message : '切换 Dry-Run 模式失败',
-      });
+      const text = err instanceof Error ? err.message : '切换 Dry-Run 模式失败';
+      setActionNotice({ tone: 'error', text });
+      pushToast({ title: '切换 Dry-Run 模式失败', description: text, tone: 'error' });
     } finally {
       setActionBusy(null);
     }
@@ -92,13 +95,14 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
     try {
       const res = await apiClient.postLogAction({ action: 'update_policy', tool_result_distill: mode });
       setDistillOverride((res.proxy_speed.tool_result_distill as ToolResultDistillMode) || mode);
-      setActionNotice({ tone: 'ok', text: `历史蒸馏模式已更新为 ${mode}` });
+      const text = `历史蒸馏模式已更新为 ${mode}`;
+      setActionNotice({ tone: 'ok', text });
+      pushToast({ title: text, tone: 'ok' });
       setRefreshSignal((n) => n + 1);
     } catch (err) {
-      setActionNotice({
-        tone: 'error',
-        text: err instanceof Error ? err.message : '更新历史蒸馏模式失败',
-      });
+      const text = err instanceof Error ? err.message : '更新历史蒸馏模式失败';
+      setActionNotice({ tone: 'error', text });
+      pushToast({ title: '更新历史蒸馏模式失败', description: text, tone: 'error' });
     } finally {
       setActionBusy(null);
     }
@@ -110,13 +114,14 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
     try {
       const res = await apiClient.postLogAction({ action: 'reset_circuit' });
       setSnapshot((prev) => (prev ? { ...prev, circuit: res.circuit } : prev));
-      setActionNotice({ tone: 'ok', text: `熔断器已恢复（当前 ${res.circuit.state}）` });
+      const text = `熔断器已恢复（当前 ${res.circuit.state}）`;
+      setActionNotice({ tone: 'ok', text });
+      pushToast({ title: text, tone: 'ok' });
       setRefreshSignal((n) => n + 1);
     } catch (err) {
-      setActionNotice({
-        tone: 'error',
-        text: err instanceof Error ? err.message : '重置熔断器失败',
-      });
+      const text = err instanceof Error ? err.message : '重置熔断器失败';
+      setActionNotice({ tone: 'error', text });
+      pushToast({ title: '重置熔断器失败', description: text, tone: 'error' });
     } finally {
       setActionBusy(null);
     }
@@ -143,22 +148,20 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
         extraHeaders,
       );
       const used = res.usage?.prompt_tokens ?? 0;
-      setActionNotice({
-        tone: 'ok',
-        text: `实测请求完成（模型 ${res.model || model}${used > 0 ? ` · prompt_tokens ${used}` : ''}）`,
-      });
+      const text = `实测请求完成（模型 ${res.model || model}${used > 0 ? ` · prompt_tokens ${used}` : ''}）`;
+      setActionNotice({ tone: 'ok', text });
+      pushToast({ title: '代理实测探针成功', description: text, tone: 'ok' });
       setRefreshSignal((n) => n + 1);
     } catch (err) {
       if (err instanceof BabelApiError && err.status === 401) {
-        setActionNotice({
-          tone: 'warn',
-          text: '上游需要 API Key：可在右侧填入一次性测试 Key，或在客户端用真实 Key 请求；Dry-Run 模式下可先开启「局部直通诊断」',
-        });
+        const text =
+          '上游需要 API Key：可在右侧填入一次性测试 Key，或在客户端用真实 Key 请求；Dry-Run 模式下可先开启「局部直通诊断」';
+        setActionNotice({ tone: 'warn', text });
+        pushToast({ title: '实测请求需要上游 API Key', description: text, tone: 'warn' });
       } else {
-        setActionNotice({
-          tone: 'error',
-          text: err instanceof Error ? err.message : '实测请求失败，请检查上游配置与凭证',
-        });
+        const text = err instanceof Error ? err.message : '实测请求失败，请检查上游配置与凭证';
+        setActionNotice({ tone: 'error', text });
+        pushToast({ title: '实测请求失败', description: text, tone: 'error' });
       }
       setRefreshSignal((n) => n + 1);
     } finally {
@@ -255,6 +258,24 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
           </div>
         </SpotlightCard>
       </div>
+
+      {/* Live 3-Step Proxy Pipeline */}
+      <ProxyPipelineStrip
+        listenAddr={health?.listen?.addr}
+        profileModel={health?.profile?.model}
+        dryRun={dryRun}
+        circuit={circuit}
+        metrics={metrics}
+        proxySpeed={proxySpeed}
+        breakdown={snapshot?.breakdown ?? health?.breakdown}
+        setup={snapshot?.setup}
+        upstreams={{
+          openai: health?.profile?.upstream_openai,
+          anthropic: health?.profile?.upstream_anthropic,
+          gemini: health?.profile?.upstream_gemini,
+          fallbackUrl: health?.profile?.upstream_url,
+        }}
+      />
 
       {/* Live Control Bar */}
       <div className="babel-hairline-panel flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
@@ -361,6 +382,13 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
 
       {/* 60s Client Onboarding Guide */}
       <ClientOnboardingPanel health={health} setup={snapshot?.setup} />
+
+      {/* Interactive 3D Semantic Lattice Showcase */}
+      <ProxyLatticeShowcase
+        requestsTotal={requestsTotal}
+        adoptedTotal={adoptedTotal}
+        fastPathTotal={Number(metrics?.fast_path_hit_total ?? 0)}
+      />
 
       {/* Live Request Log Stream */}
       <ProxyLogStream

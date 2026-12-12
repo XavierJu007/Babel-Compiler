@@ -1,12 +1,13 @@
 import type { ProxyBreakdown } from '../../api/types';
 import EmptyState from '../ui/EmptyState';
-import { formatCompactTokens, formatExactTokens } from './chartUtils';
+import { formatCompactTokens, formatExactTokens, formatSignedUsd } from './chartUtils';
 
 export interface BreakdownTablesProps {
   breakdown?: ProxyBreakdown | null;
+  consumerUsdPer1M?: number;
 }
 
-export default function BreakdownTables({ breakdown }: BreakdownTablesProps) {
+export default function BreakdownTables({ breakdown, consumerUsdPer1M = 0 }: BreakdownTablesProps) {
   const protocolEntries = Object.entries(breakdown?.by_protocol ?? {}).sort(
     (a, b) => (b[1]?.saved_tokens ?? 0) - (a[1]?.saved_tokens ?? 0),
   );
@@ -61,6 +62,11 @@ export default function BreakdownTables({ breakdown }: BreakdownTablesProps) {
                       </td>
                       <td className="px-4 py-2.5 text-right font-mono text-[var(--status-ok)]">
                         {formatExactTokens(saved)} ({formatCompactTokens(saved)})
+                        {consumerUsdPer1M > 0 && saved > 0 && (
+                          <span className="ml-1.5 text-[var(--text-muted)]">
+                            {formatSignedUsd((saved * consumerUsdPer1M) / 1e6)}
+                          </span>
+                        )}
                       </td>
                       <td className="w-28 px-4 py-2.5">
                         <div className="h-2 w-full overflow-hidden rounded-[2px] bg-[var(--bg-inset)]">

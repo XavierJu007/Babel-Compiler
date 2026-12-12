@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { BabelApiError, apiClient } from '../api/client';
 import type { AuditHistoryEntry, AuditHistoryResponse, HealthResponse } from '../api/types';
+import { ToastProvider } from '../components/ui/ToastProvider';
 import HistoryView from './HistoryView';
 
 function makeHealth(): HealthResponse {
@@ -77,18 +78,28 @@ describe('HistoryView', () => {
       compiled: '',
     };
 
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
     const getHistoryMock = vi.spyOn(apiClient, 'getHistory').mockResolvedValue(makeHistoryResponse([summaryEntry]));
     const detailSpy = vi.spyOn(apiClient, 'getHistoryDetail').mockResolvedValueOnce({
       entry: {
         ...summaryEntry,
         text_omitted: false,
         original: 'Original system instructions for testing',
-        compiled: '∀test\n├rule: verify inputs',
+        compiled: 'Original system rules for verify',
       },
     });
     const clearSpy = vi.spyOn(apiClient, 'clearHistory').mockResolvedValueOnce({ status: 'cleared' });
 
-    render(<HistoryView health={makeHealth()} authRevision={0} />);
+    render(
+      <ToastProvider>
+        <HistoryView health={makeHealth()} authRevision={0} />
+      </ToastProvider>,
+    );
 
     // Open lazy detail drawer
     const viewBtn = await screen.findByRole('button', { name: '查看 aud-1 对比详情' });
@@ -99,7 +110,16 @@ describe('HistoryView', () => {
     });
     const dialog = await screen.findByRole('dialog', { name: '历史审计详情' });
     expect(dialog.parentElement?.parentElement).toBe(document.body);
-    expect(within(dialog).getByText(/Original system instructions for testing/)).toBeInTheDocument();
+    expect(dialog.parentElement).toHaveClass('z-50');
+    expect(dialog.querySelectorAll('[data-diff-token="remove"]').length).toBeGreaterThan(0);
+    expect(dialog.querySelectorAll('[data-diff-token="add"]').length).toBeGreaterThan(0);
+
+    // Copy diagnostics triggers ToastProvider
+    fireEvent.click(within(dialog).getByRole('button', { name: /复制脱敏诊断/ }));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledTimes(1);
+    });
+    expect(await screen.findByText('已复制 aud-1 脱敏诊断 JSON')).toBeInTheDocument();
 
     fireEvent.keyDown(window, { key: 'Escape' });
     await waitFor(() => {
@@ -117,13 +137,66 @@ describe('HistoryView', () => {
       );
     });
 
-    // Safe 2-step delete confirmation
+    // Safe ConfirmDialog delete confirmation + toast
     fireEvent.click(screen.getByRole('button', { name: /清空历史/ }));
-    expect(screen.getByText('确认清空持久化历史？')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    const confirmDialog = await screen.findByRole('dialog', { name: '清空持久化历史记录' });
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: '确认清空' }));
     await waitFor(() => {
       expect(clearSpy).toHaveBeenCalledTimes(1);
     });
+    expect(await screen.findByText('已清空持久化历史记录')).toBeInTheDocument();
+  });
+
+  it('supports keyboard row navigation (ArrowUp/ArrowDown/Enter/Esc) on history table', async () => {
+    const row1: AuditHistoryEntry = {
+      id: 'kb-1',
+      created_at: '2026-12-12T00:01:00Z',
+      unix_ts: 1700000060,
+      timestamp: '2026-12-12 00:01:00',
+      source: 'proxy',
+      protocol: 'openai',
+      role: 'system',
+      decision: 'adopted',
+      original: 'Prompt one',
+      compiled: 'Compiled one',
+    };
+    const row2: AuditHistoryEntry = {
+      ...row1,
+      id: 'kb-2',
+      created_at: '2026-12-12T00:02:00Z',
+      original: 'Prompt two',
+      compiled: 'Compiled two',
+    };
+
+    vi.spyOn(apiClient, 'getHistory').mockResolvedValueOnce(makeHistoryResponse([row1, row2]));
+
+    render(
+      <ToastProvider>
+        <HistoryView health={makeHealth()} authRevision={0} />
+      </ToastProvider>,
+    );
+
+    await screen.findByText('2026-12-12T00:01:00Z');
+    const rows = screen.getAllByRole('row').slice(1);
+    expect(rows).toHaveLength(2);
+
+    rows[0].focus();
+    fireEvent.keyDown(rows[0], { key: 'ArrowDown' });
+    expect(rows[1]).toHaveAttribute('aria-selected', 'true');
+
+    fireEvent.keyDown(rows[1], { key: 'Enter' });
+    const dialog = await screen.findByRole('dialog', { name: '历史审计详情' });
+    expect(within(dialog).getByText('kb-2')).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '历史审计详情' })).not.toBeInTheDocument();
+    });
+
+    fireEvent.keyDown(rows[1], { key: 'ArrowUp' });
+    expect(rows[0]).toHaveAttribute('aria-selected', 'true');
+    fireEvent.keyDown(rows[0], { key: 'Escape' });
+    expect(rows[0]).toHaveAttribute('aria-selected', 'false');
   });
 
   it('deduplicates shifted pages during CSV/JSON export and neutralizes CSV formula injection', async () => {

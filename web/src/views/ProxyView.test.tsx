@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BabelApiError, apiClient } from '../api/client';
 import type { HealthResponse, ProxyLog, ProxyLogsResponse } from '../api/types';
+import { ToastProvider } from '../components/ui/ToastProvider';
 import ProxyView from './ProxyView';
 
 function makeHealth(): HealthResponse {
@@ -432,5 +433,81 @@ describe('ProxyView', () => {
     });
     expect(localStorage.length).toBe(0);
     expect(sessionStorage.length).toBe(0);
+  });
+
+  it('renders live 3-step proxy pipeline, interactive 3D lattice showcase, ConfirmDialog clear, word-level diff, and toasts', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const health = makeHealth();
+    health.circuit = { state: 'CLOSED', failures: 0, threshold: 3 };
+    health.breakdown = {
+      by_protocol: {
+        anthropic: { requests: 18, saved_tokens: 4200 },
+        openai: { requests: 14, saved_tokens: 3100 },
+        gemini: { requests: 8, saved_tokens: 1100 },
+      },
+      by_role: {},
+    };
+
+    const wordDiffLog: ProxyLog = {
+      id: 'log-word-1',
+      timestamp: '2026-12-12 00:05:00',
+      protocol: 'anthropic',
+      dialect: 'mixed',
+      decision: 'adopted',
+      role: 'system',
+      original: 'Always validate input parameters strictly before saving',
+      compiled: 'Always validate input params before saving',
+      ratio: '-30.0%',
+      cache_hit: true,
+      redacted: false,
+      text_omitted: false,
+    };
+
+    const logsRes = makeLogsResponse([wordDiffLog]);
+    logsRes.circuit = health.circuit;
+    logsRes.breakdown = health.breakdown;
+    vi.spyOn(apiClient, 'getLogs').mockResolvedValue(logsRes);
+    const clearSpy = vi.spyOn(apiClient, 'clearLogs').mockResolvedValueOnce({ status: 'cleared' });
+
+    render(
+      <ToastProvider>
+        <ProxyView health={health} authRevision={0} />
+      </ToastProvider>,
+    );
+
+    // Live 3-step pipeline strip
+    const pipeline = await screen.findByTestId('proxy-pipeline-strip');
+    expect(within(pipeline).getByText(/Client → Babel Proxy 127\.0\.0\.1:8080 → Upstream/)).toBeInTheDocument();
+    expect(within(pipeline).getByText('18')).toBeInTheDocument();
+    expect(within(pipeline).getByText('14')).toBeInTheDocument();
+    expect(within(pipeline).getByText('2/3 通道就绪')).toBeInTheDocument();
+    expect(within(pipeline).getByText(/缓存命中:/)).toBeInTheDocument();
+
+    // Interactive 3D lattice showcase (static fallback in jsdom preserves interactive=true)
+    const lattice = screen.getByTestId('proxy-lattice-showcase');
+    expect(lattice.querySelector('[data-lattice-interactive="true"]')).not.toBeNull();
+    fireEvent.click(within(lattice).getByRole('button', { name: '放大画布' }));
+    expect(within(lattice).getByRole('button', { name: '紧凑高度' })).toBeInTheDocument();
+
+    // Expand log row and verify word-level DiffViewer tokens
+    fireEvent.click(await screen.findByRole('button', { name: /2026-12-12 00:05:00/ }));
+    await waitFor(() => {
+      expect(document.querySelectorAll('[data-diff-token="remove"]').length).toBeGreaterThan(0);
+      expect(document.querySelectorAll('[data-diff-token="add"]').length).toBeGreaterThan(0);
+    });
+
+    // Clear logs via ConfirmDialog + Toast feedback
+    fireEvent.click(screen.getByRole('button', { name: '清空' }));
+    const confirmDialog = await screen.findByRole('dialog', { name: '清空实时代理日志' });
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: '确认清空' }));
+    await waitFor(() => {
+      expect(clearSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(await screen.findByText('已清空实时代理日志')).toBeInTheDocument();
   });
 });

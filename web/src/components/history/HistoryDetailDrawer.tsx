@@ -8,6 +8,7 @@ import Button from '../ui/Button';
 import DiffViewer from '../ui/DiffViewer';
 import Skeleton from '../ui/Skeleton';
 import StatusTag from '../ui/StatusTag';
+import { useToast } from '../ui/ToastProvider';
 
 export interface HistoryDetailDrawerProps {
   open: boolean;
@@ -26,6 +27,7 @@ export default function HistoryDetailDrawer({
   onClose,
   onRetry,
 }: HistoryDetailDrawerProps) {
+  const { pushToast } = useToast();
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
@@ -77,7 +79,10 @@ export default function HistoryDetailDrawer({
     const ok = await copyToClipboard(payload);
     if (ok) {
       setCopied(true);
+      pushToast({ title: `已复制 ${entry.id} 脱敏诊断 JSON`, tone: 'ok' });
       window.setTimeout(() => setCopied(false), 1800);
+    } else {
+      pushToast({ title: '复制脱敏诊断失败', tone: 'error' });
     }
   };
 

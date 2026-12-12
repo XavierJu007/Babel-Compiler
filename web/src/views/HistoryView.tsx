@@ -23,12 +23,15 @@ import CountUp from '../components/react-bits/CountUp';
 import DecryptedText from '../components/react-bits/DecryptedText';
 import SpotlightCard from '../components/react-bits/SpotlightCard';
 import Button from '../components/ui/Button';
+import ConfirmDialog from '../components/ui/ConfirmDialog';
 import EmptyState from '../components/ui/EmptyState';
 import Skeleton from '../components/ui/Skeleton';
 import StatusTag from '../components/ui/StatusTag';
+import { useToast } from '../components/ui/ToastProvider';
 import type { ViewProps } from './ProxyView';
 
 export default function HistoryView({ authRevision }: ViewProps) {
+  const { pushToast } = useToast();
   const [source, setSource] = useState('all');
   const [decision, setDecision] = useState('all');
   const [protocol, setProtocol] = useState('all');
@@ -61,6 +64,7 @@ export default function HistoryView({ authRevision }: ViewProps) {
   const listSeqRef = useRef(0);
   const listAbortRef = useRef<AbortController | null>(null);
   const detailAbortRef = useRef<AbortController | null>(null);
+  const rowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
 
   const loadHistory = useCallback(async () => {
     listAbortRef.current?.abort();
@@ -195,8 +199,14 @@ export default function HistoryView({ authRevision }: ViewProps) {
           'application/json;charset=utf-8',
         );
       }
+      pushToast({
+        title: `已导出 ${collected.length} 条历史记录 (${format.toUpperCase()})`,
+        tone: 'ok',
+      });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '导出历史记录失败');
+      const msg = err instanceof Error ? err.message : '导出历史记录失败';
+      setErrorMsg(msg);
+      pushToast({ title: '导出历史记录失败', description: msg, tone: 'error' });
     } finally {
       setExportFormat(null);
       setExportProgress(0);
@@ -210,10 +220,14 @@ export default function HistoryView({ authRevision }: ViewProps) {
       setConfirmClear(false);
       setDrawerOpen(false);
       setActiveEntry(null);
+      setSelectedId(null);
       setPage(1);
       await loadHistory();
+      pushToast({ title: '已清空持久化历史记录', tone: 'ok' });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '清空历史记录失败');
+      const msg = err instanceof Error ? err.message : '清空历史记录失败';
+      setErrorMsg(msg);
+      pushToast({ title: '清空历史记录失败', description: msg, tone: 'error' });
     } finally {
       setClearing(false);
     }
@@ -414,8 +428,11 @@ export default function HistoryView({ authRevision }: ViewProps) {
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2.5">
-          <div className="flex items-center gap-2 font-mono text-xs text-[var(--text-muted)] tabular-nums">
+          <div className="flex items-center gap-3 font-mono text-xs text-[var(--text-muted)] tabular-nums">
             <span>匹配 {filteredTotal.toLocaleString()} 条</span>
+            <span className="hidden text-[var(--text-faint)] sm:inline">
+              ↑/↓ 切换行 · Enter 查看详情 · Esc 关闭
+            </span>
             {exportFormat !== null && (
               <span className="text-[var(--accent-cyan)]">
                 正在导出 {exportFormat.toUpperCase()} · 已收集 {exportProgress} 条…
@@ -448,22 +465,10 @@ export default function HistoryView({ authRevision }: ViewProps) {
               <Download className="h-3 w-3" aria-hidden="true" />
               <span>{exportFormat === 'csv' ? `导出中 (${exportProgress})` : '导出 CSV'}</span>
             </Button>
-            {confirmClear ? (
-              <div className="inline-flex items-center gap-1 rounded-[4px] border border-[var(--status-error)] bg-[var(--status-error-tint)] px-2 py-0.5">
-                <span className="text-xs text-[var(--status-error)]">确认清空持久化历史？</span>
-                <Button size="sm" variant="danger" loading={clearing} onClick={() => void handleClearHistory()}>
-                  确认删除
-                </Button>
-                <Button size="sm" variant="ghost" onClick={() => setConfirmClear(false)}>
-                  取消
-                </Button>
-              </div>
-            ) : (
-              <Button size="sm" variant="ghost" onClick={() => setConfirmClear(true)}>
-                <Trash2 className="h-3 w-3" aria-hidden="true" />
-                <span>清空历史</span>
-              </Button>
-            )}
+            <Button size="sm" variant="ghost" onClick={() => setConfirmClear(true)}>
+              <Trash2 className="h-3 w-3" aria-hidden="true" />
+              <span>清空历史</span>
+            </Button>
           </div>
         </div>
       </div>
@@ -508,22 +513,57 @@ export default function HistoryView({ authRevision }: ViewProps) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-subtle)]">
-                {entries.map((entry) => {
+                {entries.map((entry, idx) => {
                   const meta = decisionMeta(entry.decision);
+                  const isSelected = selectedId === entry.id;
                   return (
-                    <tr key={entry.id} className="hover:bg-[var(--bg-surface-2)]">
-                      <td className="whitespace-nowrap px-4 py-2.5 font-mono text-xs text-[var(--text-muted)]">
+                    <tr
+                      key={entry.id}
+                      ref={(el) => {
+                        rowRefs.current[idx] = el;
+                      }}
+                      tabIndex={0}
+                      aria-selected={isSelected}
+                      onClick={() => setSelectedId(entry.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'ArrowDown') {
+                          e.preventDefault();
+                          const nextIdx = Math.min(entries.length - 1, idx + 1);
+                          setSelectedId(entries[nextIdx].id);
+                          rowRefs.current[nextIdx]?.focus();
+                        } else if (e.key === 'ArrowUp') {
+                          e.preventDefault();
+                          const prevIdx = Math.max(0, idx - 1);
+                          setSelectedId(entries[prevIdx].id);
+                          rowRefs.current[prevIdx]?.focus();
+                        } else if (e.key === 'Enter') {
+                          const target = e.target as HTMLElement | null;
+                          if (target && target.closest('button')) return;
+                          e.preventDefault();
+                          void openDetail(entry);
+                        } else if (e.key === 'Escape' && !drawerOpen && !confirmClear) {
+                          setSelectedId(null);
+                        }
+                      }}
+                      className={[
+                        'transition-colors focus:outline-none',
+                        isSelected
+                          ? 'bg-[var(--accent-tint)]/35'
+                          : 'hover:bg-[var(--bg-surface-2)]',
+                      ].join(' ')}
+                    >
+                      <td className="whitespace-nowrap px-4 py-2 font-mono text-xs text-[var(--text-muted)]">
                         {entry.created_at || entry.timestamp || '—'}
                       </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 font-mono">
+                      <td className="whitespace-nowrap px-3 py-2 font-mono">
                         <span className="text-[var(--text-primary)]">{entry.source}</span>
                         <span className="mx-1 text-[var(--text-faint)]">/</span>
                         <span className="text-[var(--text-secondary)]">{entry.protocol || '—'}</span>
                       </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[var(--text-secondary)]">
+                      <td className="whitespace-nowrap px-3 py-2 font-mono text-[var(--text-secondary)]">
                         {entry.role || '—'}
                       </td>
-                      <td className="whitespace-nowrap px-3 py-2.5">
+                      <td className="whitespace-nowrap px-3 py-2">
                         <div className="flex items-center gap-1.5">
                           <StatusTag tone={meta.tone} label={meta.label} />
                           {entry.upstream_status && entry.upstream_status >= 400 && (
@@ -533,7 +573,7 @@ export default function HistoryView({ authRevision }: ViewProps) {
                           )}
                         </div>
                       </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono">
+                      <td className="whitespace-nowrap px-3 py-2 text-right font-mono">
                         <span className="text-[var(--status-ok)]">
                           {typeof entry.saved_tokens === 'number' && entry.saved_tokens > 0
                             ? `-${entry.saved_tokens}`
@@ -543,14 +583,17 @@ export default function HistoryView({ authRevision }: ViewProps) {
                           <span className="ml-1.5 text-[var(--text-muted)]">{entry.ratio}</span>
                         )}
                       </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-[var(--text-muted)]">
+                      <td className="whitespace-nowrap px-3 py-2 text-right font-mono text-[var(--text-muted)]">
                         {typeof entry.elapsed_ms === 'number' ? `${entry.elapsed_ms} ms` : '—'}
                       </td>
-                      <td className="whitespace-nowrap px-4 py-2.5 text-right">
+                      <td className="whitespace-nowrap px-4 py-2 text-right">
                         <Button
                           size="sm"
                           variant="ghost"
-                          onClick={() => void openDetail(entry)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void openDetail(entry);
+                          }}
                           aria-label={`查看 ${entry.id} 对比详情`}
                         >
                           <Eye className="h-3 w-3" aria-hidden="true" />
@@ -599,11 +642,31 @@ export default function HistoryView({ authRevision }: ViewProps) {
         loading={detailLoading}
         error={detailError}
         entry={activeEntry}
-        onClose={() => setDrawerOpen(false)}
+        onClose={() => {
+          setDrawerOpen(false);
+          if (selectedId) {
+            const idx = entries.findIndex((item) => item.id === selectedId);
+            if (idx >= 0) {
+              window.setTimeout(() => rowRefs.current[idx]?.focus(), 0);
+            }
+          }
+        }}
         onRetry={() => {
           const found = entries.find((e) => e.id === selectedId);
           if (found) void openDetail(found);
         }}
+      />
+
+      <ConfirmDialog
+        open={confirmClear}
+        title="清空持久化历史记录"
+        description="此操作将永久删除磁盘与内存中的所有脱敏审计历史记录（不可恢复）。是否继续？"
+        confirmLabel="确认清空"
+        cancelLabel="取消"
+        variant="danger"
+        loading={clearing}
+        onConfirm={handleClearHistory}
+        onCancel={() => setConfirmClear(false)}
       />
     </section>
   );

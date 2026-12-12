@@ -16,6 +16,7 @@ import type { HealthResponse, ProxySetupInfo } from '../../api/types';
 import Button from '../ui/Button';
 import StatusTag from '../ui/StatusTag';
 import Tabs, { type TabItem } from '../ui/Tabs';
+import { useToast } from '../ui/ToastProvider';
 import { copyToClipboard, resolveProxyHost, resolveProxyOrigin } from './formatters';
 
 export type OnboardingTabId =
@@ -53,6 +54,7 @@ const AI_TARGET_OPTIONS: Array<{ id: AiClientTarget; label: string }> = [
 ];
 
 export default function ClientOnboardingPanel({ health, setup }: ClientOnboardingPanelProps) {
+  const { pushToast } = useToast();
   const [activeTab, setActiveTab] = useState<OnboardingTabId>('claude');
   const [collapsed, setCollapsed] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -71,10 +73,14 @@ export default function ClientOnboardingPanel({ health, setup }: ClientOnboardin
     };
   }, []);
 
-  const handleCopy = async (id: string, text: string) => {
+  const handleCopy = async (id: string, label: string, text: string) => {
     const ok = await copyToClipboard(text);
-    if (!ok) return;
+    if (!ok) {
+      pushToast({ title: `复制「${label}」失败`, description: '请检查剪贴板权限或手动选中复制。', tone: 'error' });
+      return;
+    }
     setCopiedId(id);
+    pushToast({ title: `已复制：${label}`, tone: 'ok' });
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
     }
@@ -136,7 +142,7 @@ export default function ClientOnboardingPanel({ health, setup }: ClientOnboardin
           <Button
             size="sm"
             variant="ghost"
-            onClick={() => void handleCopy(id, code)}
+            onClick={() => void handleCopy(id, label, code)}
             aria-label={`复制 ${label}`}
             className="h-6 px-2 text-xs"
           >

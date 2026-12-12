@@ -3,8 +3,13 @@ import { RefreshCw } from 'lucide-react';
 import { apiClient, BabelApiError } from '../api/client';
 import type { SavingsRange, SavingsSeries } from '../api/types';
 import BreakdownTables from '../components/insights/BreakdownTables';
-import SavingsChart from '../components/insights/SavingsChart';
-import { clampNonNegative, formatCompactTokens, formatExactTokens } from '../components/insights/chartUtils';
+import SavingsChart, { type SavingsChartMode } from '../components/insights/SavingsChart';
+import {
+  clampNonNegative,
+  formatCompactTokens,
+  formatExactTokens,
+  formatSignedUsd,
+} from '../components/insights/chartUtils';
 import CountUp from '../components/react-bits/CountUp';
 import DecryptedText from '../components/react-bits/DecryptedText';
 import SpotlightCard from '../components/react-bits/SpotlightCard';
@@ -26,9 +31,9 @@ const RANGE_LABEL: Record<SavingsRange, string> = {
   '7d': '近 7 天',
 };
 
-export default function InsightsView({ health, authRevision }: ViewProps) {
+export default function InsightsView({ health, authRevision, onNavigate }: ViewProps) {
   const [range, setRange] = useState<SavingsRange>('24h');
-  const [chartMode, setChartMode] = useState<'cumulative' | 'detail'>('cumulative');
+  const [chartMode, setChartMode] = useState<SavingsChartMode>('cumulative');
   const [series, setSeries] = useState<SavingsSeries | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -93,6 +98,10 @@ export default function InsightsView({ health, authRevision }: ViewProps) {
   const dryOrig = clampNonNegative(totals?.dry_run_orig);
   const sentWidthPct = origTokens > 0 ? Math.max(0, Math.min(100, (sentTokens / origTokens) * 100)) : 0;
   const savedWidthPct = origTokens > 0 ? Math.max(0, 100 - sentWidthPct) : 0;
+  const roi = health?.roi;
+  const consumerUsdPer1M = clampNonNegative(health?.profile?.consumer_input_usd_per_1m);
+  const windowEstimatedUsd = consumerUsdPer1M > 0 ? (savedTokens * consumerUsdPer1M) / 1e6 : 0;
+  const pricingConfigured = Boolean(roi?.pricing_configured || consumerUsdPer1M > 0);
 
   return (
     <section className="space-y-4">
@@ -138,6 +147,7 @@ export default function InsightsView({ health, authRevision }: ViewProps) {
             [
               { id: 'cumulative', label: '累计趋势' },
               { id: 'detail', label: '分桶明细' },
+              { id: 'ratio', label: '压缩率 %' },
             ] as const
           ).map((opt) => {
             const active = chartMode === opt.id;
@@ -258,6 +268,80 @@ export default function InsightsView({ health, authRevision }: ViewProps) {
         )}
       </div>
 
+      {/* 2025-26 USD ROI Strip */}
+      <div
+        data-testid="insights-usd-roi"
+        className="babel-hairline-panel overflow-hidden"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-4 py-2">
+          <span className="font-mono text-xs font-semibold text-[var(--text-primary)]">
+            2025-26 美元成本节省与 ROI（{RANGE_LABEL[range]} + 会话累计）
+          </span>
+          <div className="flex items-center gap-2">
+            <span className="font-mono text-xs text-[var(--text-muted)]">
+              {roi?.pricing_disclaimer || '估算费用基于方案单价配置（2025-26 主流模型费率可在设置页自定义）'}
+            </span>
+            {!pricingConfigured && onNavigate && (
+              <Button size="sm" variant="ghost" onClick={() => onNavigate('settings')}>
+                配置单价
+              </Button>
+            )}
+          </div>
+        </div>
+        <div className="grid grid-cols-1 divide-y divide-[var(--border-hairline)] sm:grid-cols-2 lg:grid-cols-4 lg:divide-x lg:divide-y-0">
+          <div className="px-4 py-2.5">
+            <div className="text-xs text-[var(--text-muted)]">{RANGE_LABEL[range]}窗口毛节省</div>
+            <div className="mt-1 font-mono text-lg font-semibold text-[var(--status-ok)] tabular-nums">
+              {consumerUsdPer1M > 0 ? formatSignedUsd(windowEstimatedUsd) : '$0.0000'}
+            </div>
+            <div className="mt-0.5 font-mono text-xs text-[var(--text-muted)] tabular-nums">
+              {consumerUsdPer1M > 0
+                ? `消费侧单价 $${consumerUsdPer1M}/1M tok`
+                : '未配置消费侧单价'}
+            </div>
+          </div>
+
+          <div className="px-4 py-2.5">
+            <div className="text-xs text-[var(--text-muted)]">会话净节省 (扣编译成本)</div>
+            <div
+              className={`mt-1 font-mono text-lg font-semibold tabular-nums ${
+                (roi?.net_saved_usd ?? 0) < 0 ? 'text-[var(--status-error)]' : 'text-[var(--status-ok)]'
+              }`}
+            >
+              {pricingConfigured ? formatSignedUsd(roi?.net_saved_usd ?? 0) : '$0.0000'}
+            </div>
+            <div className="mt-0.5 font-mono text-xs text-[var(--text-muted)] tabular-nums">
+              毛省 {formatSignedUsd(roi?.consumer_gross_saved_usd ?? 0)} · 编译费{' '}
+              {formatSignedUsd(roi?.compiler_cost_usd ?? 0)}
+            </div>
+          </div>
+
+          <div className="px-4 py-2.5">
+            <div className="text-xs text-[var(--text-muted)]">含上游缓存综合节省</div>
+            <div className="mt-1 font-mono text-lg font-semibold text-[var(--accent-cyan)] tabular-nums">
+              {pricingConfigured ? formatSignedUsd(roi?.combined_saved_usd ?? 0) : '$0.0000'}
+            </div>
+            <div className="mt-0.5 font-mono text-xs text-[var(--text-muted)] tabular-nums">
+              上游缓存命中省 {formatSignedUsd(roi?.upstream_cache_saved_usd ?? 0)}
+            </div>
+          </div>
+
+          <div className="px-4 py-2.5">
+            <div className="text-xs text-[var(--text-muted)]">ROI 倍数 / 盈亏平衡</div>
+            <div className="mt-1 font-mono text-lg font-semibold text-[var(--text-primary)] tabular-nums">
+              {typeof roi?.roi_multiple === 'number' ? `${roi.roi_multiple.toFixed(2)}x` : '—'}
+            </div>
+            <div className="mt-0.5 font-mono text-xs text-[var(--text-muted)] tabular-nums">
+              {roi?.cost_break_even_reached
+                ? '已达成本盈亏平衡'
+                : roi?.break_even_reached
+                  ? 'Token 已净正收益'
+                  : '等待更多样本'}
+            </div>
+          </div>
+        </div>
+      </div>
+
       {/* Main SVG Chart */}
       <div
         id={`panel-${range}`}
@@ -291,12 +375,13 @@ export default function InsightsView({ health, authRevision }: ViewProps) {
             }
             mode={chartMode}
             range={range}
+            consumerUsdPer1M={consumerUsdPer1M}
           />
         )}
       </div>
 
       {/* Protocol & Role Breakdown Tables */}
-      <BreakdownTables breakdown={health?.breakdown} />
+      <BreakdownTables breakdown={health?.breakdown} consumerUsdPer1M={consumerUsdPer1M} />
     </section>
   );
 }

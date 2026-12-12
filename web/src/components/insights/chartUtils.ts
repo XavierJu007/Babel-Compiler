@@ -19,6 +19,28 @@ export function formatExactTokens(value: number): string {
   return Math.round(clampNonNegative(value)).toLocaleString('en-US');
 }
 
+export function formatSignedUsd(value: number, decimals = 4): string {
+  const num = Number.isFinite(value) ? value : 0;
+  const fixed = Math.abs(num).toFixed(decimals);
+  const zeroPattern = `0.${'0'.repeat(decimals)}`;
+  if (fixed === zeroPattern) return `$${zeroPattern}`;
+  return num < 0 ? `-$${fixed}` : `$${fixed}`;
+}
+
+export function computeBucketSavingsRatioPct(pt: SavingsPoint): number {
+  const saved = clampNonNegative(pt.proxy_saved) + clampNonNegative(pt.compile_saved);
+  const orig = clampNonNegative(pt.proxy_orig) + clampNonNegative(pt.compile_orig);
+  if (orig <= 0) return 0;
+  return Math.max(0, Math.min(100, (saved / orig) * 100));
+}
+
+export function computeDryRunRatioPct(pt: SavingsPoint): number {
+  const saved = clampNonNegative(pt.dry_run_saved);
+  const orig = clampNonNegative(pt.dry_run_orig);
+  if (orig <= 0) return 0;
+  return Math.max(0, Math.min(100, (saved / orig) * 100));
+}
+
 export function niceAxisCeiling(maxVal: number): number {
   if (!Number.isFinite(maxVal) || maxVal <= 4) return 4;
   const exp = Math.floor(Math.log10(maxVal));
@@ -93,6 +115,7 @@ export function describeBucketTooltip(
   cumSaved: number,
   rangeKey: string,
   stepSeconds: number,
+  consumerUsdPer1M = 0,
 ): string[] {
   const t0 = Number(pt.t) || 0;
   const step = Number(stepSeconds) || 60;
@@ -110,15 +133,21 @@ export function describeBucketTooltip(
 
   const lines = [title];
   if (saved > 0) {
-    lines.push(`实际节省 ${formatExactTokens(saved)} tok（代理 ${formatExactTokens(proxySaved)} · 编译台 ${formatExactTokens(compileSaved)}）`);
+    lines.push(
+      `实际节省 ${formatExactTokens(saved)} tok (代理 ${formatExactTokens(proxySaved)} · 编译台 ${formatExactTokens(compileSaved)})`,
+    );
     if (orig > 0) {
       const pct = (saved / orig) * 100;
-      lines.push(`原始 ${formatExactTokens(orig)} → 实发 ${formatExactTokens(Math.max(0, orig - saved))} · 压缩 ${pct.toFixed(1)}%`);
+      const usdSuffix =
+        consumerUsdPer1M > 0 ? ` · 约 ${formatSignedUsd((saved * consumerUsdPer1M) / 1e6)}` : '';
+      lines.push(
+        `原始 ${formatExactTokens(orig)} → 实发 ${formatExactTokens(Math.max(0, orig - saved))} · 压缩 ${pct.toFixed(1)}%${usdSuffix}`,
+      );
     }
   }
   lines.push(`累计节省 ${formatExactTokens(cumSaved)} tok`);
   if (drySaved > 0) {
-    const suffix = dryOrig > 0 ? `（${((drySaved / dryOrig) * 100).toFixed(1)}%）` : '';
+    const suffix = dryOrig > 0 ? ` (${((drySaved / dryOrig) * 100).toFixed(1)}%)` : '';
     lines.push(`Dry-Run 潜在可省 ${formatExactTokens(drySaved)} tok${suffix}`);
   }
   return lines;

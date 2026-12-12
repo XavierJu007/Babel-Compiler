@@ -1,6 +1,34 @@
+import { useEffect, useState } from 'react';
 import { redactDiagnosticText } from '../../api/client';
-import type { ProxyLog } from '../../api/types';
+import type { ProxyLog, ResolvedTheme } from '../../api/types';
 import type { StatusTone } from '../ui/StatusTag';
+
+const VALID_THEMES: readonly ResolvedTheme[] = ['night', 'dark', 'light'];
+
+function readDomTheme(): ResolvedTheme {
+  if (typeof document === 'undefined') return 'night';
+  const raw = document.documentElement.getAttribute('data-theme');
+  return raw && (VALID_THEMES as readonly string[]).includes(raw) ? (raw as ResolvedTheme) : 'night';
+}
+
+export function useResolvedTheme(): ResolvedTheme {
+  const [theme, setTheme] = useState<ResolvedTheme>(readDomTheme);
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return undefined;
+    setTheme(readDomTheme());
+    const observer = new MutationObserver(() => {
+      setTheme(readDomTheme());
+    });
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    });
+    return () => observer.disconnect();
+  }, []);
+
+  return theme;
+}
 
 export function resolveProxyOrigin(): string {
   if (typeof window === 'undefined' || !window.location) {

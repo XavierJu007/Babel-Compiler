@@ -1,20 +1,29 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { Pin, X } from 'lucide-react';
 import type { SavingsRange, SavingsSeries } from '../../api/types';
+import Button from '../ui/Button';
 import EmptyState from '../ui/EmptyState';
 import {
   clampNonNegative,
   clampTooltipLeft,
+  computeBucketSavingsRatioPct,
+  computeDryRunRatioPct,
   computeEndLabelPositions,
   describeBucketTooltip,
   formatBucketTime,
   formatCompactTokens,
+  formatExactTokens,
+  formatSignedUsd,
   niceAxisCeiling,
 } from './chartUtils';
 
+export type SavingsChartMode = 'cumulative' | 'detail' | 'ratio';
+
 export interface SavingsChartProps {
   series: SavingsSeries;
-  mode: 'cumulative' | 'detail';
+  mode: SavingsChartMode;
   range: SavingsRange;
+  consumerUsdPer1M?: number;
 }
 
 const SVG_W = 960;
@@ -23,12 +32,19 @@ const PAD = { left: 64, right: 24, top: 24, bottom: 40 };
 const PLOT_W = SVG_W - PAD.left - PAD.right;
 const PLOT_H = SVG_H - PAD.top - PAD.bottom;
 const BASE_BOTTOM = PAD.top + PLOT_H;
-const TOOLTIP_WIDTH = 264;
+const TOOLTIP_MIN_WIDTH = 296;
+const TOOLTIP_MAX_WIDTH = 380;
 
-export default function SavingsChart({ series, mode, range }: SavingsChartProps) {
+export default function SavingsChart({
+  series,
+  mode,
+  range,
+  consumerUsdPer1M = 0,
+}: SavingsChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [containerWidth, setContainerWidth] = useState<number>(SVG_W);
-  const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  const [hoverIndex, setHoverIndex] = useState<number | null>(null);
+  const [pinnedIndex, setPinnedIndex] = useState<number | null>(null);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -46,7 +62,8 @@ export default function SavingsChart({ series, mode, range }: SavingsChartProps)
   }, []);
 
   useEffect(() => {
-    setActiveIndex(null);
+    setHoverIndex(null);
+    setPinnedIndex(null);
   }, [series, mode, range]);
 
   const points = useMemo(() => (Array.isArray(series?.points) ? series.points : []), [series?.points]);
@@ -54,6 +71,8 @@ export default function SavingsChart({ series, mode, range }: SavingsChartProps)
   const computed = useMemo(() => {
     const cum: number[] = [];
     const dcum: number[] = [];
+    const ratios: number[] = [];
+    const dryRatios: number[] = [];
     let runReal = 0;
     let runDry = 0;
     let maxBucket = 0;
@@ -77,14 +96,18 @@ export default function SavingsChart({ series, mode, range }: SavingsChartProps)
       runDry += drSaved;
       cum.push(runReal);
       dcum.push(runDry);
+      ratios.push(computeBucketSavingsRatioPct(pt));
+      dryRatios.push(computeDryRunRatioPct(pt));
     }
 
     const rawMax =
       mode === 'cumulative'
         ? Math.max(cum[cum.length - 1] || 0, dcum[dcum.length - 1] || 0)
-        : maxBucket;
-    const yMax = niceAxisCeiling(rawMax);
-    return { cum, dcum, hasDryRun, hasAnyData, nonZeroCount, yMax };
+        : mode === 'ratio'
+          ? 100
+          : maxBucket;
+    const yMax = mode === 'ratio' ? 100 : niceAxisCeiling(rawMax);
+    return { cum, dcum, ratios, dryRatios, hasDryRun, hasAnyData, nonZeroCount, yMax };
   }, [mode, points]);
 
   if (points.length === 0 || !computed.hasAnyData) {
@@ -99,7 +122,7 @@ export default function SavingsChart({ series, mode, range }: SavingsChartProps)
   const slotW = PLOT_W / points.length;
   const rangeKey = series.range || range;
   const stepSeconds = Number(series.step_seconds) || 60;
-  const labelStep = rangeKey === '1h' ? Math.max(1, Math.floor(points.length / 6)) : Math.max(1, Math.floor(points.length / 6));
+  const labelStep = Math.max(1, Math.floor(points.length / 6));
   const yFor = (val: number) => BASE_BOTTOM - (clampNonNegative(val) / computed.yMax) * PLOT_H;
 
   const buildStepPoints = (arr: number[]) => {
@@ -114,6 +137,12 @@ export default function SavingsChart({ series, mode, range }: SavingsChartProps)
     return pts;
   };
 
+  const buildCenterPoints = (arr: number[]) =>
+    arr.map((val, idx) => {
+      const cx = PAD.left + (idx + 0.5) * slotW;
+      return `${cx.toFixed(1)},${yFor(val).toFixed(1)}`;
+    });
+
   const realPts = mode === 'cumulative' ? buildStepPoints(computed.cum) : [];
   const dryPts = mode === 'cumulative' && computed.hasDryRun ? buildStepPoints(computed.dcum) : [];
   const areaPts =
@@ -122,6 +151,17 @@ export default function SavingsChart({ series, mode, range }: SavingsChartProps)
           `${PAD.left.toFixed(1)},${BASE_BOTTOM.toFixed(1)}`,
           ...realPts.slice(1),
           `${(SVG_W - PAD.right).toFixed(1)},${BASE_BOTTOM.toFixed(1)}`,
+        ]
+      : [];
+
+  const ratioPts = mode === 'ratio' ? buildCenterPoints(computed.ratios) : [];
+  const dryRatioPts = mode === 'ratio' && computed.hasDryRun ? buildCenterPoints(computed.dryRatios) : [];
+  const ratioAreaPts =
+    mode === 'ratio' && ratioPts.length > 0
+      ? [
+          `${(PAD.left + 0.5 * slotW).toFixed(1)},${BASE_BOTTOM.toFixed(1)}`,
+          ...ratioPts,
+          `${(PAD.left + (points.length - 0.5) * slotW).toFixed(1)},${BASE_BOTTOM.toFixed(1)}`,
         ]
       : [];
 
@@ -135,52 +175,84 @@ export default function SavingsChart({ series, mode, range }: SavingsChartProps)
     16,
   );
 
+  const avgRatioPct = clampNonNegative(series.totals?.ratio_pct);
+  const lastDryRatio = computed.dryRatios[computed.dryRatios.length - 1] || 0;
+  const ratioEndLabels = computeEndLabelPositions(
+    yFor(avgRatioPct) - 8,
+    yFor(lastDryRatio) - 8,
+    PAD.top + 12,
+    BASE_BOTTOM - 6,
+    16,
+  );
+
+  const activeIndex = pinnedIndex ?? hoverIndex;
   const activePoint = activeIndex !== null ? points[activeIndex] : undefined;
   const activeCx = activeIndex !== null ? PAD.left + (activeIndex + 0.5) * slotW : 0;
   const effectiveWidth = containerRef.current?.clientWidth || containerWidth || SVG_W;
-  const effectiveTooltipWidth =
-    effectiveWidth > 0 ? Math.min(TOOLTIP_WIDTH, Math.max(180, effectiveWidth - 16)) : TOOLTIP_WIDTH;
+  const maxTooltipInContainer = Math.max(220, effectiveWidth - 16);
+  const clampWidth = Math.min(TOOLTIP_MAX_WIDTH, Math.max(TOOLTIP_MIN_WIDTH, maxTooltipInContainer));
   const anchorPx = (activeCx / SVG_W) * effectiveWidth;
-  const tooltipLeft = clampTooltipLeft(anchorPx, effectiveWidth, effectiveTooltipWidth, 8);
+  const tooltipLeft = clampTooltipLeft(anchorPx, effectiveWidth, Math.min(clampWidth, maxTooltipInContainer), 8);
   const tooltipLines =
     activePoint && activeIndex !== null
-      ? describeBucketTooltip(activePoint, computed.cum[activeIndex] || 0, rangeKey, stepSeconds)
+      ? describeBucketTooltip(activePoint, computed.cum[activeIndex] || 0, rangeKey, stepSeconds, consumerUsdPer1M)
       : [];
+
+  const pinnedPoint = pinnedIndex !== null ? points[pinnedIndex] : undefined;
+  const pinnedProxySaved = pinnedPoint ? clampNonNegative(pinnedPoint.proxy_saved) : 0;
+  const pinnedCompileSaved = pinnedPoint ? clampNonNegative(pinnedPoint.compile_saved) : 0;
+  const pinnedSaved = pinnedProxySaved + pinnedCompileSaved;
+  const pinnedOrig = pinnedPoint
+    ? clampNonNegative(pinnedPoint.proxy_orig) + clampNonNegative(pinnedPoint.compile_orig)
+    : 0;
+  const pinnedSent = Math.max(0, pinnedOrig - pinnedSaved);
+  const pinnedRatio = pinnedOrig > 0 ? (pinnedSaved / pinnedOrig) * 100 : 0;
+  const pinnedUsd = consumerUsdPer1M > 0 ? (pinnedSaved * consumerUsdPer1M) / 1e6 : 0;
 
   return (
     <div className="space-y-2.5">
-      {/* Legend */}
-      <div className="flex flex-wrap items-center gap-4 text-xs text-[var(--text-muted)]">
-        {mode === 'cumulative' ? (
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-[2px] bg-[var(--accent-primary)]" aria-hidden="true" />
-            <span>实际节省（累计）</span>
-          </span>
-        ) : (
-          <>
+      {/* Legend + Interaction hint */}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
+        <div className="flex flex-wrap items-center gap-4">
+          {mode === 'cumulative' ? (
             <span className="inline-flex items-center gap-1.5">
               <span className="h-2.5 w-2.5 rounded-[2px] bg-[var(--accent-primary)]" aria-hidden="true" />
-              <span>代理实省</span>
+              <span>实际节省（累计）</span>
             </span>
+          ) : mode === 'ratio' ? (
             <span className="inline-flex items-center gap-1.5">
               <span className="h-2.5 w-2.5 rounded-[2px] bg-[var(--accent-cyan)]" aria-hidden="true" />
-              <span>编译台</span>
+              <span>分桶压缩率 (%)</span>
             </span>
-          </>
-        )}
-        {computed.hasDryRun && (
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-[2px] bg-[var(--status-warn)]" aria-hidden="true" />
-            <span>Dry-Run 潜在（仅测算）</span>
-          </span>
-        )}
+          ) : (
+            <>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2.5 w-2.5 rounded-[2px] bg-[var(--accent-primary)]" aria-hidden="true" />
+                <span>代理实省</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2.5 w-2.5 rounded-[2px] bg-[var(--accent-cyan)]" aria-hidden="true" />
+                <span>编译台</span>
+              </span>
+            </>
+          )}
+          {computed.hasDryRun && (
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-2.5 w-2.5 rounded-[2px] bg-[var(--status-warn)]" aria-hidden="true" />
+              <span>{mode === 'ratio' ? 'Dry-Run 潜在压缩率 (%)' : 'Dry-Run 潜在（仅测算）'}</span>
+            </span>
+          )}
+        </div>
+        <span className="font-mono text-[11px] text-[var(--text-faint)]">
+          点击柱/时间槽可固定检查明细 · Esc 取消
+        </span>
       </div>
 
-      {/* Interactive SVG Canvas */}
+      {/* Interactive SVG Canvas (borderless inside parent hairline panel to prevent nested-cards) */}
       <div
         ref={containerRef}
-        className="relative w-full overflow-hidden rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-2"
-        onMouseLeave={() => setActiveIndex(null)}
+        className="relative w-full overflow-hidden bg-[var(--bg-inset)] p-1"
+        onMouseLeave={() => setHoverIndex(null)}
       >
         <svg
           viewBox={`0 0 ${SVG_W} ${SVG_H}`}
@@ -193,13 +265,18 @@ export default function SavingsChart({ series, mode, range }: SavingsChartProps)
               <stop offset="0%" stopColor="var(--accent-primary)" stopOpacity="0.28" />
               <stop offset="100%" stopColor="var(--accent-primary)" stopOpacity="0.02" />
             </linearGradient>
+            <linearGradient id="babel-ratio-fill" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="var(--accent-cyan)" stopOpacity="0.24" />
+              <stop offset="100%" stopColor="var(--accent-cyan)" stopOpacity="0.02" />
+            </linearGradient>
           </defs>
 
           {/* 5 Horizontal Grid Lines & Y-Axis Ticks */}
           {[0, 1, 2, 3, 4].map((step) => {
             const frac = step / 4;
             const y = PAD.top + PLOT_H * (1 - frac);
-            const tickLabel = formatCompactTokens(computed.yMax * frac);
+            const tickLabel =
+              mode === 'ratio' ? `${Math.round(100 * frac)}%` : formatCompactTokens(computed.yMax * frac);
             return (
               <g key={step}>
                 <line
@@ -244,8 +321,8 @@ export default function SavingsChart({ series, mode, range }: SavingsChartProps)
                     key={`dot-${idx}`}
                     cx={cx.toFixed(1)}
                     cy={yFor(computed.cum[idx]).toFixed(1)}
-                    r={3}
-                    fill="var(--accent-cyan)"
+                    r={pinnedIndex === idx ? 4.5 : 3}
+                    fill={pinnedIndex === idx ? 'var(--status-ok)' : 'var(--accent-cyan)'}
                     stroke="var(--bg-inset)"
                     strokeWidth={1}
                   />
@@ -285,6 +362,70 @@ export default function SavingsChart({ series, mode, range }: SavingsChartProps)
                     fontFamily="var(--font-mono)"
                   >
                     {`潜在 ${formatCompactTokens(finalDry)}`}
+                  </text>
+                </>
+              )}
+            </g>
+          ) : mode === 'ratio' ? (
+            <g>
+              {ratioAreaPts.length > 0 && (
+                <polygon points={ratioAreaPts.join(' ')} fill="url(#babel-ratio-fill)" />
+              )}
+              <polyline
+                points={ratioPts.join(' ')}
+                fill="none"
+                stroke="var(--accent-cyan)"
+                strokeWidth={2}
+                strokeLinejoin="round"
+              />
+              {points.map((pt, idx) => {
+                const orig = clampNonNegative(pt.proxy_orig) + clampNonNegative(pt.compile_orig);
+                if (orig <= 0) return null;
+                const cx = PAD.left + (idx + 0.5) * slotW;
+                return (
+                  <circle
+                    key={`ratio-dot-${idx}`}
+                    cx={cx.toFixed(1)}
+                    cy={yFor(computed.ratios[idx]).toFixed(1)}
+                    r={pinnedIndex === idx ? 4.5 : 3}
+                    fill={pinnedIndex === idx ? 'var(--status-ok)' : 'var(--accent-cyan)'}
+                    stroke="var(--bg-inset)"
+                    strokeWidth={1}
+                  />
+                );
+              })}
+              <text
+                data-testid="ratio-end-label-real"
+                x={(SVG_W - PAD.right).toFixed(1)}
+                y={ratioEndLabels.realY.toFixed(1)}
+                textAnchor="end"
+                fill="var(--text-primary)"
+                fontSize="11"
+                fontWeight="600"
+                fontFamily="var(--font-mono)"
+              >
+                {`综合 ${avgRatioPct.toFixed(1)}%`}
+              </text>
+              {computed.hasDryRun && (
+                <>
+                  <polyline
+                    points={dryRatioPts.join(' ')}
+                    fill="none"
+                    stroke="var(--status-warn)"
+                    strokeWidth={1.75}
+                    strokeDasharray="5 3"
+                  />
+                  <text
+                    data-testid="ratio-end-label-dry"
+                    x={(SVG_W - PAD.right).toFixed(1)}
+                    y={ratioEndLabels.dryY.toFixed(1)}
+                    textAnchor="end"
+                    fill="var(--status-warn)"
+                    fontSize="11"
+                    fontWeight="600"
+                    fontFamily="var(--font-mono)"
+                  >
+                    {`潜在 ${lastDryRatio.toFixed(1)}%`}
                   </text>
                 </>
               )}
@@ -381,23 +522,24 @@ export default function SavingsChart({ series, mode, range }: SavingsChartProps)
             );
           })}
 
-          {/* Hover / Focus Guide Line */}
+          {/* Hover / Pinned Guide Line */}
           {activeIndex !== null && (
             <line
               x1={activeCx.toFixed(1)}
               y1={PAD.top}
               x2={activeCx.toFixed(1)}
               y2={BASE_BOTTOM}
-              stroke="var(--accent-cyan)"
-              strokeWidth={1}
-              strokeDasharray="3 3"
+              stroke={pinnedIndex === activeIndex ? 'var(--status-ok)' : 'var(--accent-cyan)'}
+              strokeWidth={pinnedIndex === activeIndex ? 1.5 : 1}
+              strokeDasharray={pinnedIndex === activeIndex ? undefined : '3 3'}
             />
           )}
 
-          {/* Accessible Keyboard-Focusable & Mouse-Interactive Hit Slots */}
+          {/* Accessible Keyboard-Focusable & Click-to-Pin Interactive Hit Slots */}
           {points.map((pt, idx) => {
             const slotX = PAD.left + idx * slotW;
             const timeLabel = formatBucketTime(pt.t, rangeKey, true);
+            const isPinned = pinnedIndex === idx;
             return (
               <rect
                 key={`hit-${idx}`}
@@ -408,16 +550,18 @@ export default function SavingsChart({ series, mode, range }: SavingsChartProps)
                 fill="transparent"
                 tabIndex={0}
                 role="button"
-                aria-label={`时间桶 ${timeLabel}，累计节省 ${formatCompactTokens(computed.cum[idx] || 0)}`}
-                onMouseEnter={() => setActiveIndex(idx)}
-                onFocus={() => setActiveIndex(idx)}
-                onClick={() => setActiveIndex(idx)}
+                aria-pressed={isPinned}
+                aria-label={`时间桶 ${timeLabel}，累计节省 ${formatCompactTokens(computed.cum[idx] || 0)}，压缩率 ${computed.ratios[idx].toFixed(1)}%`}
+                onMouseEnter={() => setHoverIndex(idx)}
+                onFocus={() => setHoverIndex(idx)}
+                onClick={() => setPinnedIndex((prev) => (prev === idx ? null : idx))}
                 onKeyDown={(e) => {
                   if (e.key === 'Escape') {
-                    setActiveIndex(null);
+                    setPinnedIndex(null);
+                    setHoverIndex(null);
                   } else if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
-                    setActiveIndex(idx);
+                    setPinnedIndex((prev) => (prev === idx ? null : idx));
                   }
                 }}
                 className="cursor-crosshair focus:outline-none"
@@ -426,30 +570,77 @@ export default function SavingsChart({ series, mode, range }: SavingsChartProps)
           })}
         </svg>
 
-        {/* Clamped HTML Tooltip */}
+        {/* Widened, Non-Wrapping Clamped HTML Tooltip */}
         {activeIndex !== null && tooltipLines.length > 0 && (
           <div
             role="status"
             data-testid="savings-chart-tooltip"
             style={{
               left: `${tooltipLeft}px`,
-              width: `${effectiveTooltipWidth}px`,
+              minWidth: effectiveWidth >= TOOLTIP_MIN_WIDTH + 16 ? `${TOOLTIP_MIN_WIDTH}px` : undefined,
+              maxWidth: `${Math.min(TOOLTIP_MAX_WIDTH, maxTooltipInContainer)}px`,
               top: '12px',
               boxShadow: 'var(--shadow-popover)',
             }}
-            className="pointer-events-none absolute z-10 rounded-[4px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-2 text-xs leading-relaxed text-[var(--text-secondary)] tabular-nums"
+            className="pointer-events-none absolute z-10 w-max min-w-[296px] max-w-[380px] whitespace-nowrap rounded-[4px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-xs leading-relaxed text-[var(--text-secondary)] tabular-nums"
           >
             {tooltipLines.map((line, i) => (
               <div
                 key={i}
-                className={i === 0 ? 'mb-1 font-mono font-semibold text-[var(--text-primary)]' : ''}
+                className={
+                  i === 0
+                    ? 'mb-1 flex items-center justify-between gap-2 font-mono font-semibold text-[var(--text-primary)]'
+                    : 'whitespace-nowrap'
+                }
               >
-                {line}
+                <span>{line}</span>
+                {i === 0 && pinnedIndex === activeIndex && (
+                  <span className="inline-flex items-center gap-1 font-mono text-[11px] font-medium text-[var(--status-ok)]">
+                    <Pin className="h-3 w-3" aria-hidden="true" />
+                    已固定
+                  </span>
+                )}
               </div>
             ))}
           </div>
         )}
       </div>
+
+      {/* Pinned Bucket Inspector Footer (flat hairline separator, zero nested card borders) */}
+      {pinnedPoint && pinnedIndex !== null && (
+        <div
+          data-testid="pinned-bucket-inspector"
+          className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-2.5 font-mono text-xs tabular-nums"
+        >
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--status-ok)]">
+              <Pin className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>已固定时段 {formatBucketTime(pinnedPoint.t, rangeKey, true)}</span>
+            </span>
+            <span className="text-[var(--text-secondary)]">
+              实省 <strong className="text-[var(--text-primary)]">{formatExactTokens(pinnedSaved)}</strong> tok
+              （代理 {formatExactTokens(pinnedProxySaved)} · 编译台 {formatExactTokens(pinnedCompileSaved)}）
+            </span>
+            <span className="text-[var(--text-muted)]">
+              原始 {formatExactTokens(pinnedOrig)} → 实发 {formatExactTokens(pinnedSent)} · 压缩率{' '}
+              <strong className="text-[var(--accent-cyan)]">{pinnedRatio.toFixed(1)}%</strong>
+            </span>
+            <span className="text-[var(--text-muted)]">
+              事件 {clampNonNegative(pinnedPoint.events)}
+              {consumerUsdPer1M > 0 ? ` · 估算节省 ${formatSignedUsd(pinnedUsd)}` : ''}
+            </span>
+          </div>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setPinnedIndex(null)}
+            aria-label="取消固定时间桶"
+          >
+            <X className="h-3 w-3" aria-hidden="true" />
+            <span>取消固定</span>
+          </Button>
+        </div>
+      )}
     </div>
   );
 }
