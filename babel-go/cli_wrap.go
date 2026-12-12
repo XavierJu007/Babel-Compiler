@@ -291,10 +291,21 @@ func mergeChildEnv(base []string, overrides map[string]string) []string {
 	return out
 }
 
-func appendLoopbackNoProxy(existing string) string {
+func extractProxyURLHostname(proxyURL string) string {
+	u, err := url.Parse(strings.TrimSpace(proxyURL))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(u.Hostname())
+}
+
+func appendLoopbackNoProxy(existing string, extraHosts ...string) string {
 	var parts []string
-	hasLoopbackIP := false
-	hasLocalhost := false
+	seen := make(map[string]bool)
+	hasHost := func(host string) bool {
+		norm := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+		return norm != "" && seen[norm]
+	}
 	for _, raw := range strings.Split(existing, ",") {
 		item := strings.TrimSpace(raw)
 		if item == "" {
@@ -303,18 +314,16 @@ func appendLoopbackNoProxy(existing string) string {
 		if item == "*" {
 			return strings.TrimSpace(existing)
 		}
-		if item == "127.0.0.1" {
-			hasLoopbackIP = true
-		} else if strings.EqualFold(item, "localhost") {
-			hasLocalhost = true
-		}
+		seen[strings.ToLower(strings.Trim(item, "[]"))] = true
 		parts = append(parts, item)
 	}
-	if !hasLoopbackIP {
-		parts = append(parts, "127.0.0.1")
-	}
-	if !hasLocalhost {
-		parts = append(parts, "localhost")
+	for _, candidate := range append([]string{"127.0.0.1", "localhost"}, extraHosts...) {
+		trimmed := strings.TrimSpace(candidate)
+		if trimmed == "" || hasHost(trimmed) {
+			continue
+		}
+		seen[strings.ToLower(strings.Trim(trimmed, "[]"))] = true
+		parts = append(parts, trimmed)
 	}
 	return strings.Join(parts, ",")
 }
@@ -326,7 +335,7 @@ func buildWrapChildEnv(base []string, proxyURL string) []string {
 		"GOOGLE_GEMINI_BASE_URL": proxyURL,
 		"BABEL_PROXY_URL":        proxyURL,
 	}
-	hasHTTPProxy := false
+	hasOutboundProxy := false
 	var noProxyUpper, noProxyLower string
 	for _, entry := range base {
 		eq := strings.IndexByte(entry, '=')
@@ -334,8 +343,8 @@ func buildWrapChildEnv(base []string, proxyURL string) []string {
 			continue
 		}
 		key, val := entry[:eq], entry[eq+1:]
-		if (strings.EqualFold(key, "HTTP_PROXY") || strings.EqualFold(key, "HTTPS_PROXY")) && strings.TrimSpace(val) != "" {
-			hasHTTPProxy = true
+		if (strings.EqualFold(key, "HTTP_PROXY") || strings.EqualFold(key, "HTTPS_PROXY") || strings.EqualFold(key, "ALL_PROXY")) && strings.TrimSpace(val) != "" {
+			hasOutboundProxy = true
 		}
 		if key == "NO_PROXY" || (runtime.GOOS == "windows" && strings.EqualFold(key, "NO_PROXY")) {
 			noProxyUpper = val
@@ -343,13 +352,19 @@ func buildWrapChildEnv(base []string, proxyURL string) []string {
 			noProxyLower = val
 		}
 	}
-	if hasHTTPProxy {
-		overrides["NO_PROXY"] = appendLoopbackNoProxy(firstNonEmpty(noProxyUpper, noProxyLower))
+	if hasOutboundProxy {
+		proxyHost := extractProxyURLHostname(proxyURL)
+		overrides["NO_PROXY"] = appendLoopbackNoProxy(firstNonEmpty(noProxyUpper, noProxyLower), proxyHost)
 		if runtime.GOOS != "windows" {
-			overrides["no_proxy"] = appendLoopbackNoProxy(firstNonEmpty(noProxyLower, noProxyUpper))
+			overrides["no_proxy"] = appendLoopbackNoProxy(firstNonEmpty(noProxyLower, noProxyUpper), proxyHost)
 		}
 	}
 	return mergeChildEnv(base, overrides)
+}
+
+func sharesTerminalForegroundPGID(ttyPGID, selfPGID, childPGID int) bool {
+	return ttyPGID > 0 && selfPGID > 0 && childPGID > 0 &&
+		ttyPGID == selfPGID && ttyPGID == childPGID
 }
 
 func runWrappedChild(child *exec.Cmd) error {
@@ -367,9 +382,9 @@ func runWrappedChild(child *exec.Cmd) error {
 		for {
 			select {
 			case sig := <-sigCh:
-				// Terminal Ctrl+C delivers SIGINT to the whole foreground process group;
-				// forwarding it again would double-signal the child.
-				if sig != os.Interrupt {
+				// Only skip forwarding SIGINT when stdin is a terminal sharing the
+				// child's foreground process group (where kernel Ctrl+C already hits it).
+				if sig != os.Interrupt || shouldForwardChildInterrupt(child) {
 					_ = child.Process.Signal(sig)
 				}
 			case <-doneCh:

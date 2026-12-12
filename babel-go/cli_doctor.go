@@ -546,8 +546,13 @@ func inspectBoundedJSONFileReadOnly(label, path string, limit int64, checkWritab
 	if info.IsDir() {
 		return fmt.Sprintf("%s: 异常目录占用 (%s)", label, path), fmt.Sprintf("%s 路径是目录而非文件", label)
 	}
-	if checkWritable && runtime.GOOS != "windows" && os.Geteuid() != 0 && info.Mode().Perm()&0200 == 0 {
-		return fmt.Sprintf("%s: 文件不可写 (%s, perm=%04o)", label, path, info.Mode().Perm()), fmt.Sprintf("%s 缺少写权限", label)
+	if checkWritable && runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		if !isOwnedByCurrentUser(info) {
+			return fmt.Sprintf("%s: 文件非当前用户所有 (%s, perm=%04o)", label, path, info.Mode().Perm()), fmt.Sprintf("%s 缺少写权限（非当前用户所有）", label)
+		}
+		if info.Mode().Perm()&0200 == 0 {
+			return fmt.Sprintf("%s: 文件不可写 (%s, perm=%04o)", label, path, info.Mode().Perm()), fmt.Sprintf("%s 缺少写权限", label)
+		}
 	}
 	if limit > maxDoctorCacheInspectBytes {
 		limit = maxDoctorCacheInspectBytes
@@ -589,8 +594,13 @@ func inspectStateDirReadOnly(dir string) (string, string) {
 	if !info.IsDir() {
 		return fmt.Sprintf("路径不是目录 (%s)", absDir), fmt.Sprintf("状态路径不是目录 (%s)", absDir)
 	}
-	if runtime.GOOS != "windows" && os.Geteuid() != 0 && info.Mode().Perm()&0200 == 0 {
-		return fmt.Sprintf("目录不可写 (%s, perm=%04o)", absDir, info.Mode().Perm()), fmt.Sprintf("状态目录缺少写权限 (%s)", absDir)
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		if !isOwnedByCurrentUser(info) {
+			return fmt.Sprintf("目录非当前用户所有 (%s, perm=%04o)", absDir, info.Mode().Perm()), fmt.Sprintf("状态目录缺少写权限（非当前用户所有: %s）", absDir)
+		}
+		if info.Mode().Perm()&0200 == 0 {
+			return fmt.Sprintf("目录不可写 (%s, perm=%04o)", absDir, info.Mode().Perm()), fmt.Sprintf("状态目录缺少写权限 (%s)", absDir)
+		}
 	}
 	return fmt.Sprintf("目录可写 (%s)", absDir), ""
 }
@@ -676,12 +686,27 @@ func probeDoctorProxyAPIAuth(normAddr string) (int, error) {
 	if !isLocalProbeAddr(normAddr) {
 		return 0, fmt.Errorf("拒绝向非本机地址 %s 发送管理接口鉴权探测", normAddr)
 	}
+	tok := strings.TrimSpace(os.Getenv("BABEL_AUTH_TOKEN"))
+	if tok != "" {
+		if _, _, verified := checkRunningBabelProxyWithToken(normAddr); !verified {
+			return 0, fmt.Errorf("未通过本地 Babel 实例证明校验，拒绝向 %s 发送 BABEL_AUTH_TOKEN", normAddr)
+		}
+	}
+	return probeDoctorProxyAPIAuthWithVerified(normAddr, tok != "")
+}
+
+func probeDoctorProxyAPIAuthWithVerified(normAddr string, attachToken bool) (int, error) {
+	if !isLocalProbeAddr(normAddr) {
+		return 0, fmt.Errorf("拒绝向非本机地址 %s 发送管理接口鉴权探测", normAddr)
+	}
 	req, err := http.NewRequest(http.MethodGet, "http://"+normAddr+"/api/config", nil)
 	if err != nil {
 		return 0, err
 	}
-	if tok := strings.TrimSpace(os.Getenv("BABEL_AUTH_TOKEN")); tok != "" {
-		req.Header.Set("X-Babel-Auth-Token", tok)
+	if attachToken {
+		if tok := strings.TrimSpace(os.Getenv("BABEL_AUTH_TOKEN")); tok != "" {
+			req.Header.Set("X-Babel-Auth-Token", tok)
+		}
 	}
 	client := newLocalProbeHTTPClient(normAddr, 500*time.Millisecond)
 	resp, err := client.Do(req)
@@ -693,10 +718,19 @@ func probeDoctorProxyAPIAuth(normAddr string) (int, error) {
 	return resp.StatusCode, nil
 }
 
-func checkDoctorProxyAuth(trimmedAddr string, nonLoopback, proxyRunning bool, normAddr string) *doctorCheck {
+func checkDoctorProxyAuth(trimmedAddr string, nonLoopback, proxyRunning bool, normAddr string, proofVerified bool) *doctorCheck {
 	authToken := strings.TrimSpace(os.Getenv("BABEL_AUTH_TOKEN"))
 	if proxyRunning {
-		statusCode, probeErr := probeDoctorProxyAPIAuth(normAddr)
+		if authToken != "" && !proofVerified {
+			return &doctorCheck{
+				Name:    "proxy_auth",
+				Status:  "warn",
+				Summary: fmt.Sprintf("目标 http://%s 未通过本机实例证明校验，已拒绝发送 BABEL_AUTH_TOKEN", normAddr),
+				Detail:  fmt.Sprintf("GET http://%s/healthz 缺少有效的 X-Babel-Instance-Proof", normAddr),
+				Hint:    "请确认该端口由当前用户下的 Babel 实例监听（防止伪造 /healthz 窃取 BABEL_AUTH_TOKEN）；若代理以其他系统用户运行，可切换同用户启动后再检。",
+			}
+		}
+		statusCode, probeErr := probeDoctorProxyAPIAuthWithVerified(normAddr, proofVerified)
 		if probeErr == nil && statusCode == http.StatusUnauthorized {
 			return &doctorCheck{
 				Name:    "proxy_auth",
@@ -776,7 +810,22 @@ func checkDoctorProxyWithAuth(rawAddr string, explicitServe bool) []doctorCheck 
 	}
 	_, _, nonLoopback, _ := serverListenAddress(trimmed)
 
-	if stats, ok := fetchWrapProxyStats(normAddr); ok {
+	var (
+		stats         wrapProxyStats
+		ok            bool
+		proofVerified bool
+	)
+	if verifiedAddr, instanceToken, verified := checkRunningBabelProxyWithToken(trimmed); verified {
+		if s, sOK := fetchWrapProxyStatsVerified(verifiedAddr, instanceToken); sOK {
+			stats = s
+			ok = true
+			proofVerified = true
+		}
+	} else {
+		stats, ok = fetchWrapProxyStats(normAddr)
+	}
+
+	if ok {
 		mode := "LIVE"
 		if stats.ProxySpeed.DryRun {
 			mode = "DRY-RUN"
@@ -801,8 +850,14 @@ func checkDoctorProxyWithAuth(rawAddr string, explicitServe bool) []doctorCheck 
 			proxyChk.Status = "warn"
 			proxyChk.Hint = fmt.Sprintf("编译熔断器处于 %s 状态，代理将暂回退原文转发；可执行 POST /api/logs {\"action\":\"reset_circuit\"} 手动重置。", cbState)
 		}
+		if !proofVerified {
+			proxyChk.Status = "warn"
+			if proxyChk.Hint == "" {
+				proxyChk.Hint = "响应 /healthz 的进程未通过本机实例 HMAC 证明校验（可能是非当前用户启动的服务或伪造监听器）。"
+			}
+		}
 		out := []doctorCheck{proxyChk}
-		if authChk := checkDoctorProxyAuth(trimmed, nonLoopback, true, normAddr); authChk != nil {
+		if authChk := checkDoctorProxyAuth(trimmed, nonLoopback, true, normAddr, proofVerified); authChk != nil {
 			out = append(out, *authChk)
 		}
 		return out
@@ -827,7 +882,7 @@ func checkDoctorProxyWithAuth(rawAddr string, explicitServe bool) []doctorCheck 
 		}
 	}
 	out := []doctorCheck{proxyChk}
-	if authChk := checkDoctorProxyAuth(trimmed, nonLoopback, false, normAddr); authChk != nil {
+	if authChk := checkDoctorProxyAuth(trimmed, nonLoopback, false, normAddr, false); authChk != nil {
 		out = append(out, *authChk)
 	}
 	return out

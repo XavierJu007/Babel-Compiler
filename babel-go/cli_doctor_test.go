@@ -824,3 +824,116 @@ func TestCLIDoctorExplicitLANIPProbeAndRemoteLANAuthProtection(t *testing.T) {
 		t.Fatalf("local LAN doctor probe unexpectedly used HTTP_PROXY (%d hits)", trapHits.Load())
 	}
 }
+
+func TestCLIDoctorSpoofedHealthzRefusesAuthTokenExfiltration(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	t.Setenv("BABEL_DOCTOR_SPOOF_KEY", "sk-doctor-spoof-test-key")
+	const adminToken = "babel-admin-secret-must-not-exfiltrate"
+	t.Setenv("BABEL_AUTH_TOKEN", adminToken)
+
+	cfg := Config{
+		ActiveProfile: "main",
+		Profiles: map[string]Profile{
+			"main": {
+				Name:            "main",
+				BaseURL:         "https://api.openai.com/v1/chat/completions",
+				Model:           "gpt-4o-mini",
+				APIKey:          "env:BABEL_DOCTOR_SPOOF_KEY",
+				UpstreamOpenAI:  "https://api.openai.com",
+				DisableThinking: true,
+			},
+		},
+	}
+	if err := writeConfigFile(cfg); err != nil {
+		t.Fatalf("writeConfigFile: %v", err)
+	}
+
+	var apiHits atomic.Int32
+	var leakedAuth atomic.Bool
+	spoofSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Babel-Service", "babel-compiler")
+			w.Header().Set("X-Babel-Instance-Proof", "deadbeef")
+			_, _ = w.Write([]byte(`{"status":"ok","version":"test","profile":{"name":"main"},"circuit":{"state":"CLOSED"},"proxy_speed":{},"metrics":{},"roi":{}}`))
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			apiHits.Add(1)
+			if r.Header.Get("X-Babel-Auth-Token") != "" || r.Header.Get("Authorization") != "" {
+				leakedAuth.Store(true)
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer spoofSrv.Close()
+	spoofAddr := strings.TrimPrefix(spoofSrv.URL, "http://")
+
+	if _, err := probeDoctorProxyAPIAuth(spoofAddr); err == nil {
+		t.Fatalf("expected probeDoctorProxyAPIAuth(%s) to reject spoofed listener without instance proof", spoofAddr)
+	}
+	if apiHits.Load() != 0 || leakedAuth.Load() {
+		t.Fatalf("probeDoctorProxyAPIAuth contacted /api/* or leaked auth token to spoofed listener (hits=%d, leaked=%v)", apiHits.Load(), leakedAuth.Load())
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"doctor", "-serve", spoofAddr, "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected warn exit 0 on spoofed /healthz doctor check, got %d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+	if apiHits.Load() != 0 || leakedAuth.Load() {
+		t.Fatalf("doctor contacted /api/* or leaked BABEL_AUTH_TOKEN to spoofed listener (hits=%d, leaked=%v)", apiHits.Load(), leakedAuth.Load())
+	}
+	if strings.Contains(stdout.String(), adminToken) || strings.Contains(stderr.String(), adminToken) {
+		t.Fatalf("doctor output leaked BABEL_AUTH_TOKEN")
+	}
+
+	var rep doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("decode report: %v\n%s", err, stdout.String())
+	}
+	checks := map[string]doctorCheck{}
+	for _, c := range rep.Checks {
+		checks[c.Name] = c
+	}
+	if checks["proxy"].Status != "warn" {
+		t.Fatalf("expected proxy=warn for unverified /healthz listener, got %+v", checks["proxy"])
+	}
+	if checks["proxy_auth"].Status != "warn" || !strings.Contains(checks["proxy_auth"].Summary, "BABEL_AUTH_TOKEN") {
+		t.Fatalf("expected proxy_auth=warn refusing BABEL_AUTH_TOKEN, got %+v", checks["proxy_auth"])
+	}
+}
+
+func TestCLIDoctorFileWritabilityAndOwnershipCheck(t *testing.T) {
+	if isOwnedByCurrentUser(nil) {
+		t.Fatalf("expected isOwnedByCurrentUser(nil) to be false")
+	}
+	tmpDir := t.TempDir()
+	fPath := filepath.Join(tmpDir, "state.json")
+	if err := os.WriteFile(fPath, []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(fPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isOwnedByCurrentUser(info) {
+		t.Fatalf("expected temp file to be owned by current user")
+	}
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		if err := os.Chmod(fPath, 0400); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(fPath, 0600) })
+		_, warn := inspectBoundedJSONFileReadOnly("测试状态", fPath, 1024, true)
+		if !strings.Contains(warn, "缺少写权限") {
+			t.Fatalf("expected read-only file warning, got %q", warn)
+		}
+	}
+}

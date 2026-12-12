@@ -282,6 +282,46 @@ func TestWrapBuildChildEnvNoProxy(t *testing.T) {
 			t.Fatalf("NO_PROXY=%q; want *", got["NO_PROXY"])
 		}
 	})
+
+	t.Run("ALL_PROXY and all_proxy inject loopback NO_PROXY", func(t *testing.T) {
+		for _, envKey := range []string{"ALL_PROXY", "all_proxy"} {
+			got := envSliceToMap(buildWrapChildEnv([]string{envKey + "=socks5://corp:1080"}, proxyURL))
+			if got["NO_PROXY"] != "127.0.0.1,localhost" {
+				t.Fatalf("%s: NO_PROXY=%q; want 127.0.0.1,localhost", envKey, got["NO_PROXY"])
+			}
+			if runtime.GOOS != "windows" && got["no_proxy"] != "127.0.0.1,localhost" {
+				t.Fatalf("%s: no_proxy=%q; want 127.0.0.1,localhost", envKey, got["no_proxy"])
+			}
+		}
+	})
+
+	t.Run("custom proxy hostnames ([::1], 127.0.0.2, LAN IP) appended without duplicating loopback", func(t *testing.T) {
+		gotIPv6 := envSliceToMap(buildWrapChildEnv([]string{"ALL_PROXY=socks5://corp:1080"}, "http://[::1]:8080"))
+		if gotIPv6["NO_PROXY"] != "127.0.0.1,localhost,::1" {
+			t.Fatalf("IPv6 NO_PROXY=%q; want 127.0.0.1,localhost,::1", gotIPv6["NO_PROXY"])
+		}
+
+		gotBracketedExisting := envSliceToMap(buildWrapChildEnv([]string{
+			"HTTP_PROXY=http://corp:3128",
+			"NO_PROXY=[::1],10.0.0.0/8",
+		}, "http://[::1]:8080"))
+		if gotBracketedExisting["NO_PROXY"] != "[::1],10.0.0.0/8,127.0.0.1,localhost" {
+			t.Fatalf("existing [::1] NO_PROXY=%q; want [::1],10.0.0.0/8,127.0.0.1,localhost", gotBracketedExisting["NO_PROXY"])
+		}
+
+		gotLoopback2 := envSliceToMap(buildWrapChildEnv([]string{"HTTP_PROXY=http://corp:3128"}, "http://127.0.0.2:8080"))
+		if gotLoopback2["NO_PROXY"] != "127.0.0.1,localhost,127.0.0.2" {
+			t.Fatalf("127.0.0.2 NO_PROXY=%q; want 127.0.0.1,localhost,127.0.0.2", gotLoopback2["NO_PROXY"])
+		}
+
+		gotLAN := envSliceToMap(buildWrapChildEnv([]string{
+			"ALL_PROXY=socks5://corp:1080",
+			"NO_PROXY=192.168.10.25",
+		}, "http://192.168.10.25:18080"))
+		if gotLAN["NO_PROXY"] != "192.168.10.25,127.0.0.1,localhost" {
+			t.Fatalf("LAN NO_PROXY=%q; want 192.168.10.25,127.0.0.1,localhost", gotLAN["NO_PROXY"])
+		}
+	})
 }
 
 func TestWrapSignalChildHelper(t *testing.T) {
@@ -290,6 +330,7 @@ func TestWrapSignalChildHelper(t *testing.T) {
 	}
 	readyFile := os.Getenv("BABEL_WRAP_READY_FILE")
 	logFile := os.Getenv("BABEL_WRAP_LOG_FILE")
+	exitOnSIGINT := os.Getenv("BABEL_WRAP_EXIT_ON_SIGINT") == "1"
 
 	sigCh := make(chan os.Signal, 4)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
@@ -310,7 +351,7 @@ func TestWrapSignalChildHelper(t *testing.T) {
 				got = append(got, "sigterm")
 			}
 			_ = os.WriteFile(logFile, []byte(strings.Join(got, ",")), 0600)
-			if sig == syscall.SIGTERM {
+			if sig == syscall.SIGTERM || (exitOnSIGINT && sig == os.Interrupt) {
 				os.Exit(0)
 			}
 		case <-deadline:
@@ -387,17 +428,22 @@ func TestWrapSignalForwardingAndProxyCleanup(t *testing.T) {
 		t.Fatalf("os.FindProcess: %v", err)
 	}
 
-	// Interactive Ctrl+C (SIGINT): Babel catches SIGINT without killing the proxy
-	// and does not send a duplicate SIGINT to the child process.
+	// Non-TTY SIGINT: Babel forwards SIGINT cleanly to the child while keeping the proxy alive.
 	if err := selfProc.Signal(os.Interrupt); err != nil {
 		t.Fatalf("send SIGINT: %v", err)
 	}
-	time.Sleep(100 * time.Millisecond)
-	if b, _ := os.ReadFile(logFile); strings.Contains(string(b), "sigint") {
-		t.Fatalf("expected wrapped child not to receive a forwarded duplicate SIGINT, log=%q", string(b))
+	sigintDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(sigintDeadline) {
+		if b, _ := os.ReadFile(logFile); strings.Contains(string(b), "sigint") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if b, _ := os.ReadFile(logFile); !strings.Contains(string(b), "sigint") {
+		t.Fatalf("expected non-TTY child to receive forwarded SIGINT, log=%q", string(b))
 	}
 	if _, err := os.Stat(proofPath); err != nil {
-		t.Fatalf("expected instance proof %s to remain alive after interactive SIGINT: %v", proofPath, err)
+		t.Fatalf("expected instance proof %s to remain alive after SIGINT: %v", proofPath, err)
 	}
 
 	// SIGTERM forwards to child, child exits 0, and deferred shutdown removes instance proof.
@@ -421,7 +467,109 @@ func TestWrapSignalForwardingAndProxyCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read signal log: %v", err)
 	}
-	if string(logBytes) != "sigterm" {
-		t.Fatalf("expected only sigterm forwarded to child, got %q", string(logBytes))
+	if string(logBytes) != "sigint,sigterm" {
+		t.Fatalf("expected sigint,sigterm forwarded to non-TTY child, got %q", string(logBytes))
+	}
+}
+
+func TestWrapNonTTYAndSeparatePGIDSIGINTForwarding(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX signal delivery test")
+	}
+
+	if shouldForwardChildInterrupt(nil) {
+		t.Fatalf("expected shouldForwardChildInterrupt(nil) to be false")
+	}
+	if !sharesTerminalForegroundPGID(100, 100, 100) {
+		t.Fatalf("expected matching TTY/self/child pgid to share foreground group")
+	}
+	if sharesTerminalForegroundPGID(100, 100, 200) {
+		t.Fatalf("expected separate child pgid not to share foreground group")
+	}
+	if sharesTerminalForegroundPGID(200, 100, 100) {
+		t.Fatalf("expected backgrounded parent pgid not to share foreground group")
+	}
+	if sharesTerminalForegroundPGID(0, 100, 100) {
+		t.Fatalf("expected non-TTY pgid=0 not to share foreground group")
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	selfProc, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatalf("os.FindProcess: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		setpgid  bool
+		devNull  bool
+	}{
+		{name: "devnull_char_device_non_tty", devNull: true},
+		{name: "separate_pgid_child", setpgid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			readyFile := filepath.Join(tmpDir, "ready")
+			logFile := filepath.Join(tmpDir, "signals.log")
+
+			child := exec.Command(exe, "-test.run=^TestWrapSignalChildHelper$")
+			child.Env = append(os.Environ(),
+				"BABEL_WRAP_SIGNAL_HELPER=1",
+				"BABEL_WRAP_EXIT_ON_SIGINT=1",
+				"BABEL_WRAP_READY_FILE="+readyFile,
+				"BABEL_WRAP_LOG_FILE="+logFile,
+			)
+			if tc.devNull {
+				devNull, err := os.Open(os.DevNull)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer devNull.Close()
+				child.Stdin = devNull
+			}
+			if tc.setpgid {
+				setNewProcessGroup(child)
+			}
+
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- runWrappedChild(child)
+			}()
+
+			waitDeadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(waitDeadline) {
+				if _, err := os.Stat(readyFile); err == nil {
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			if _, err := os.Stat(readyFile); err != nil {
+				t.Fatalf("child helper did not become ready in time: %v", err)
+			}
+
+			if err := selfProc.Signal(os.Interrupt); err != nil {
+				t.Fatalf("send SIGINT: %v", err)
+			}
+
+			select {
+			case runErr := <-errCh:
+				if runErr != nil {
+					t.Fatalf("runWrappedChild returned error: %v", runErr)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for wrapped child to exit on forwarded SIGINT")
+			}
+
+			logBytes, err := os.ReadFile(logFile)
+			if err != nil {
+				t.Fatalf("read signal log: %v", err)
+			}
+			if string(logBytes) != "sigint" {
+				t.Fatalf("expected sigint forwarded, got %q", string(logBytes))
+			}
+		})
 	}
 }
