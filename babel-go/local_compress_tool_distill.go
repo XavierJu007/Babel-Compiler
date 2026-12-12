@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -287,12 +288,22 @@ func distillGitDiffLines(lines []string) string {
 		if inHunk {
 			if len(line) > 0 && (line[0] == '+' || line[0] == '-') {
 				flushCtx(false)
-				out = append(out, rawLine)
+				if foldedLine, b64Cnt, _ := foldOversizedBase64DataURIs(rawLine); b64Cnt > 0 {
+					out = append(out, foldedLine)
+					folded += b64Cnt
+				} else {
+					out = append(out, rawLine)
+				}
 				hunkHasChanges = true
 				continue
 			}
 			if len(line) > 0 && line[0] == ' ' {
-				ctxRun = append(ctxRun, rawLine)
+				if foldedLine, b64Cnt, _ := foldOversizedBase64DataURIs(rawLine); b64Cnt > 0 {
+					ctxRun = append(ctxRun, foldedLine)
+					folded += b64Cnt
+				} else {
+					ctxRun = append(ctxRun, rawLine)
+				}
 				continue
 			}
 			if strings.HasPrefix(line, `\ No newline at end of file`) {
@@ -495,7 +506,7 @@ func parseLsLongEntry(raw string) (lsLongEntry, bool) {
 	}, true
 }
 
-func looksLikeDirListing(cleaned string) bool {
+func looksLikeDirListingOnly(cleaned string) bool {
 	if !strings.Contains(cleaned, "\n") {
 		return false
 	}
@@ -530,6 +541,21 @@ func looksLikeDirListing(cleaned string) bool {
 			break
 		}
 		pos = end + 1
+	}
+	return false
+}
+
+func looksLikeDirListing(cleaned string) bool {
+	if looksLikeDirListingOnly(cleaned) {
+		return true
+	}
+	if hasFoldableBase64DataURI(cleaned) {
+		return true
+	}
+	if !looksLikeGrepOutput(cleaned) && !looksLikeCodeToolOutput(cleaned) {
+		if looksLikeMultiPkgTestSummary(cleaned) || looksLikeBuildKitOrInfraPlan(cleaned) {
+			return true
+		}
 	}
 	return false
 }
@@ -701,8 +727,51 @@ func isTreeLineAtDepthOrMore(line string, minCols int) bool {
 // distillDirListingLines distills ls -la, tree, and find directory outputs
 // by factoring repetitive ls -l columns and folding >8-item sibling runs
 // while preserving directory hierarchy, special entries, and head/tail names.
+// When invoked via distillToolResultDeterministic for oversized base64 data URIs,
+// multi-package test summaries, or BuildKit/Terraform/Pulumi floods, it dispatches
+// cleanly and delegates any remaining structured payloads.
 func distillDirListingLines(lines []string, origRunes int) string {
 	if len(lines) == 0 || strings.HasPrefix(lines[0], "[Babel ") {
+		return ""
+	}
+	if res := distillDirListingOnlyLines(lines, origRunes); res != "" {
+		return res
+	}
+	text := strings.Join(lines, "\n")
+	if hasFoldableBase64DataURI(text) {
+		if foldedText, b64Count, b64Chars := foldOversizedBase64DataURIs(text); b64Count > 0 {
+			foldedLines := strings.Split(foldedText, "\n")
+			if res := distillDirListingOnlyLines(foldedLines, origRunes); res != "" {
+				return res
+			}
+			if looksLikeGrepOutput(foldedText) {
+				if res := distillGrepSearchLines(foldedLines, origRunes); res != "" {
+					return res
+				}
+			}
+			if looksLikeCodeToolOutput(foldedText) {
+				if res := distillToolResultCode(foldedLines, origRunes); res != "" {
+					return res
+				}
+			} else if res := distillSpecializedTestOrInfraLines(foldedLines, origRunes); res != "" {
+				return res
+			}
+			if len(foldedLines) >= 10 && b64Chars*2 < origRunes {
+				if res := distillLogOutputDeterministic(foldedText, origRunes); res != "" {
+					return res
+				}
+			}
+			return fmt.Sprintf("[Babel 历史工具输出蒸馏：folded %d base64 data URI(s) (%d chars)]\n%s", b64Count, b64Chars, foldedText)
+		}
+	}
+	return distillSpecializedTestOrInfraLines(lines, origRunes)
+}
+
+func distillDirListingOnlyLines(lines []string, origRunes int) string {
+	if len(lines) == 0 || strings.HasPrefix(lines[0], "[Babel ") {
+		return ""
+	}
+	if !looksLikeDirListingOnly(strings.Join(lines, "\n")) {
 		return ""
 	}
 	out := make([]string, 0, len(lines))
@@ -923,7 +992,7 @@ func isCargoTestPassLine(line string) bool {
 	return mid != "" && !strings.ContainsAny(mid, " \t")
 }
 
-func parseJestVitestPassLine(line string) (indent string, isFileSummary, ok bool) {
+func parseJestVitestPassLineEx(line string) (indent string, isFileSummary bool, testCases int, ok bool) {
 	lead := 0
 	for lead < len(line) && (line[lead] == ' ' || line[lead] == '\t') {
 		lead++
@@ -936,19 +1005,252 @@ func parseJestVitestPassLine(line string) (indent string, isFileSummary, ok bool
 	case strings.HasPrefix(t, "√ "):
 		rest = t[len("√ "):]
 	default:
-		return "", false, false
+		return "", false, 0, false
 	}
 	if rest == "" || strings.HasPrefix(rest, "Tests ") || strings.HasPrefix(rest, "Test Files ") {
-		return "", false, false
+		return "", false, 0, false
 	}
-	isFileSummary = (strings.Contains(rest, ".test.") || strings.Contains(rest, ".spec.")) &&
-		(strings.Contains(rest, " test)") || strings.Contains(rest, " tests)"))
-	return line[:lead], isFileSummary, true
+	hasTestFile := strings.Contains(rest, ".test.") || strings.Contains(rest, ".spec.") ||
+		strings.Contains(rest, "_test.") || strings.Contains(rest, "/__tests__/")
+	if hasTestFile {
+		if idx := strings.LastIndexByte(rest, '('); idx >= 0 {
+			if closeIdx := strings.IndexByte(rest[idx:], ')'); closeIdx > 1 {
+				inner := strings.TrimSpace(rest[idx+1 : idx+closeIdx])
+				numEnd := 0
+				for numEnd < len(inner) && inner[numEnd] >= '0' && inner[numEnd] <= '9' {
+					numEnd++
+				}
+				if numEnd > 0 {
+					afterNum := strings.TrimSpace(inner[numEnd:])
+					if afterNum == "" || strings.HasPrefix(afterNum, "test") || strings.HasPrefix(afterNum, "|") {
+						if n, err := strconv.Atoi(inner[:numEnd]); err == nil && n > 0 {
+							testCases = n
+						}
+						isFileSummary = true
+					}
+				}
+			}
+		}
+		if !isFileSummary && (strings.HasSuffix(rest, "ms") || strings.HasSuffix(rest, "s")) {
+			// Vitest/Jest file summary without explicit count, e.g. "✓ src/a.test.ts 12ms".
+			if sp := strings.LastIndexByte(rest, ' '); sp > 0 {
+				dur := rest[sp+1:]
+				if len(dur) >= 2 && (strings.HasSuffix(dur, "ms") || strings.HasSuffix(dur, "s")) && dur[0] >= '0' && dur[0] <= '9' {
+					isFileSummary = true
+				}
+			}
+		}
+	}
+	return line[:lead], isFileSummary, testCases, true
+}
+
+func parseJestVitestPassLine(line string) (indent string, isFileSummary, ok bool) {
+	indent, isFileSummary, _, ok = parseJestVitestPassLineEx(line)
+	return indent, isFileSummary, ok
+}
+
+func isLikelyTestFileToken(tok string) bool {
+	if tok == "" || strings.ContainsAny(tok, " \t\r\n") {
+		return false
+	}
+	if strings.Contains(tok, ".test.") || strings.Contains(tok, ".spec.") ||
+		strings.Contains(tok, "_test.") || strings.Contains(tok, "/__tests__/") {
+		return true
+	}
+	if strings.ContainsRune(tok, '/') {
+		for _, ext := range []string{".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"} {
+			if strings.HasSuffix(tok, ext) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseJestSuiteStatusLine(line string) (kind, file string, ok bool) {
+	t := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+	switch {
+	case strings.HasPrefix(t, "PASS "):
+		kind = "PASS"
+		t = strings.TrimSpace(t[len("PASS "):])
+	case strings.HasPrefix(t, "FAIL "):
+		kind = "FAIL"
+		t = strings.TrimSpace(t[len("FAIL "):])
+	case strings.HasPrefix(t, "RUNS "):
+		kind = "RUNS"
+		t = strings.TrimSpace(t[len("RUNS "):])
+	default:
+		return "", "", false
+	}
+	if t == "" {
+		return "", "", false
+	}
+	if kind == "PASS" && (strings.Contains(t, "FAIL") || strings.Contains(t, "ERROR")) {
+		return "", "", false
+	}
+	// Jest may emit "<project> <path/to/file.test.ts> (1.23 s)".
+	pos := 0
+	for i := 0; i < 2; i++ {
+		tok, _, nextPos, hasTok := nextTokenSpan(t, pos)
+		if !hasTok {
+			break
+		}
+		if isLikelyTestFileToken(tok) {
+			return kind, tok, true
+		}
+		pos = nextPos
+	}
+	return "", "", false
+}
+
+func parseGoTestPkgLine(line string) (kind byte, pkg string, ok bool) {
+	t := strings.TrimSuffix(line, "\r")
+	if t == "" || t[0] == ' ' || t[0] == '\t' {
+		return 0, "", false
+	}
+	var rest string
+	switch {
+	case strings.HasPrefix(t, "?\t"), strings.HasPrefix(t, "? "):
+		kind = '?'
+		rest = t[1:]
+	case strings.HasPrefix(t, "ok\t"), strings.HasPrefix(t, "ok "):
+		kind = 'o'
+		rest = t[2:]
+	default:
+		return 0, "", false
+	}
+	if len(rest) == 0 {
+		return 0, "", false
+	}
+	// Go cmd/go separates status from package with spaces + '\t' (or '\t').
+	tabIdx := strings.IndexByte(rest, '\t')
+	if tabIdx < 0 {
+		return 0, "", false
+	}
+	for i := 0; i < tabIdx; i++ {
+		if rest[i] != ' ' {
+			return 0, "", false
+		}
+	}
+	afterStatus := rest[tabIdx+1:]
+	pkgEnd := strings.IndexAny(afterStatus, " \t")
+	if pkgEnd <= 0 {
+		return 0, "", false
+	}
+	pkg = afterStatus[:pkgEnd]
+	tail := strings.TrimSpace(afterStatus[pkgEnd:])
+	if kind == '?' {
+		if tail == "[no test files]" {
+			return '?', pkg, true
+		}
+		return 0, "", false
+	}
+	if strings.Contains(tail, "[no tests to run]") || strings.Contains(tail, "FAIL") || strings.Contains(tail, "ERROR") {
+		return 0, "", false
+	}
+	if strings.HasPrefix(tail, "(cached)") {
+		return 'o', pkg, true
+	}
+	durEnd := strings.IndexAny(tail, " \t")
+	dur := tail
+	if durEnd > 0 {
+		dur = tail[:durEnd]
+	}
+	if len(dur) >= 2 && dur[len(dur)-1] == 's' && dur[0] >= '0' && dur[0] <= '9' {
+		return 'o', pkg, true
+	}
+	return 0, "", false
+}
+
+func isFoldableGoPassPkgEvent(line string) bool {
+	t := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+	return strings.HasPrefix(t, "=== RUN ") ||
+		strings.HasPrefix(t, "=== PAUSE ") ||
+		strings.HasPrefix(t, "=== CONT ") ||
+		strings.HasPrefix(t, "--- PASS: ") ||
+		strings.HasPrefix(t, "... [folded ")
+}
+
+func foldGoTestPassingPkgBlocks(lines []string) ([]string, int) {
+	if len(lines) < 8 {
+		return lines, 0
+	}
+	type pkgBlock struct {
+		start  int
+		end    int
+		okLine string
+	}
+	var blocks []pkgBlock
+	for i := 0; i < len(lines); {
+		if !isFoldableGoPassPkgEvent(lines[i]) {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(lines) && isFoldableGoPassPkgEvent(lines[j]) {
+			j++
+		}
+		if j+1 < len(lines) && strings.TrimSpace(strings.TrimSuffix(lines[j], "\r")) == "PASS" {
+			if k, _, ok := parseGoTestPkgLine(lines[j+1]); ok && k == 'o' {
+				blocks = append(blocks, pkgBlock{start: i, end: j + 2, okLine: lines[j+1]})
+				i = j + 2
+				continue
+			}
+		}
+		i = j
+	}
+	if len(blocks) < 4 {
+		return lines, 0
+	}
+	var out []string
+	folded := 0
+	cursor := 0
+	for bIdx := 0; bIdx < len(blocks); {
+		runEnd := bIdx + 1
+		for runEnd < len(blocks) && blocks[runEnd].start == blocks[runEnd-1].end {
+			runEnd++
+		}
+		runLen := runEnd - bIdx
+		if runLen >= 4 {
+			if out == nil {
+				out = make([]string, 0, len(lines))
+			}
+			out = append(out, lines[cursor:blocks[bIdx].start]...)
+			firstBlk := blocks[bIdx]
+			lastBlk := blocks[runEnd-1]
+			out = append(out, firstBlk.okLine)
+			omittedLines := lastBlk.end - firstBlk.start - 2
+			out = append(out, fmt.Sprintf("... [Babel folded %d passing go test packages (%d lines, %d total)] ...", runLen-2, omittedLines, runLen))
+			out = append(out, lastBlk.okLine)
+			folded += omittedLines
+			cursor = lastBlk.end
+			bIdx = runEnd
+			continue
+		}
+		bIdx = runEnd
+	}
+	if out == nil {
+		return lines, 0
+	}
+	out = append(out, lines[cursor:]...)
+	return out, folded
+}
+
+func formatGoPkgFoldSummary(okCount, noTestCount, total int) string {
+	switch {
+	case okCount > 0 && noTestCount > 0:
+		return fmt.Sprintf("... [Babel folded %d go test packages (%d ok, %d [no test files], %d total)] ...", total-2, okCount, noTestCount, total)
+	case noTestCount > 0:
+		return fmt.Sprintf("... [Babel folded %d [no test files] go packages (%d total)] ...", total-2, total)
+	default:
+		return fmt.Sprintf("... [Babel folded %d passing go test packages (%d total)] ...", total-2, total)
+	}
 }
 
 // distillTestRunnerLines collapses passing test-runner lines across parallel
-// go test (=== RUN / === PAUSE / === CONT / --- PASS:), pytest, cargo test,
-// and jest/vitest outputs while preserving every failure, skip, panic, and log.
+// go test (=== RUN / === PAUSE / === CONT / --- PASS:), multi-package go test
+// summaries (? [no test files] / ok), pytest, cargo test, and jest/vitest outputs
+// while preserving every failure, skip, panic, and log.
 func distillTestRunnerLines(lines []string) ([]string, int) {
 	if len(lines) < 4 {
 		return lines, 0
@@ -1046,9 +1348,72 @@ func distillTestRunnerLines(lines []string) ([]string, int) {
 		cur = nextCur
 	}
 
-	// Pass B: pytest, cargo test, and jest/vitest passing runs.
+	// Pass A2: multi-package go test -v passing blocks (RUN/PASS/ok \tpkg).
+	if goBlkCur, goBlkFolded := foldGoTestPassingPkgBlocks(cur); goBlkFolded > 0 {
+		cur = goBlkCur
+		totalFolded += goBlkFolded
+	}
+
+	// Pre-scan Jest PASS / FAIL suite statuses so RUNS <file> folds only for passing files.
+	var passedJestFiles map[string]bool
+	var failedJestFiles map[string]bool
+	for _, ln := range cur {
+		if k, f, ok := parseJestSuiteStatusLine(ln); ok {
+			switch k {
+			case "PASS":
+				if passedJestFiles == nil {
+					passedJestFiles = make(map[string]bool, 8)
+				}
+				passedJestFiles[f] = true
+			case "FAIL":
+				if failedJestFiles == nil {
+					failedJestFiles = make(map[string]bool, 4)
+				}
+				failedJestFiles[f] = true
+			}
+		}
+	}
+
+	// Pass B: go test pkg summaries, pytest, cargo test, and jest/vitest passing runs.
 	var out []string
 	for i := 0; i < len(cur); {
+		if pkgKind, _, ok := parseGoTestPkgLine(cur[i]); ok {
+			okCnt := 0
+			noTestCnt := 0
+			if pkgKind == 'o' {
+				okCnt = 1
+			} else {
+				noTestCnt = 1
+			}
+			j := i + 1
+			for j < len(cur) {
+				k2, _, ok2 := parseGoTestPkgLine(cur[j])
+				if !ok2 {
+					break
+				}
+				if k2 == 'o' {
+					okCnt++
+				} else {
+					noTestCnt++
+				}
+				j++
+			}
+			if j-i >= 4 {
+				if out == nil {
+					out = make([]string, 0, len(cur))
+					out = append(out, cur[:i]...)
+				}
+				out = append(out, cur[i], formatGoPkgFoldSummary(okCnt, noTestCnt, j-i), cur[j-1])
+				totalFolded += j - i - 2
+				i = j
+				continue
+			}
+			if out != nil {
+				out = append(out, cur[i:j]...)
+			}
+			i = j
+			continue
+		}
 		if isPytestPassLine(cur[i]) {
 			j := i + 1
 			for j < len(cur) && isPytestPassLine(cur[j]) {
@@ -1091,25 +1456,33 @@ func distillTestRunnerLines(lines []string) ([]string, int) {
 			i = j
 			continue
 		}
-		if indent, isSummary, ok := parseJestVitestPassLine(cur[i]); ok {
+		if indent, isSummary, firstCases, ok := parseJestVitestPassLineEx(cur[i]); ok {
+			totalCases := firstCases
 			j := i + 1
 			for j < len(cur) {
-				ind2, sum2, ok2 := parseJestVitestPassLine(cur[j])
+				ind2, sum2, cases2, ok2 := parseJestVitestPassLineEx(cur[j])
 				if !ok2 || ind2 != indent || sum2 != isSummary {
 					break
 				}
+				totalCases += cases2
 				j++
 			}
 			minRun := 4
 			if isSummary {
-				minRun = 8
+				minRun = 6
 			}
 			if j-i >= minRun {
 				if out == nil {
 					out = make([]string, 0, len(cur))
 					out = append(out, cur[:i]...)
 				}
-				out = append(out, cur[i], fmt.Sprintf("%s... [folded %d passing tests (%d total)] ...", indent, j-i-2, j-i), cur[j-1])
+				var summaryLine string
+				if isSummary && totalCases > 0 {
+					summaryLine = fmt.Sprintf("%s... [Babel folded %d passing test files (%d tests, %d files total)] ...", indent, j-i-2, totalCases, j-i)
+				} else {
+					summaryLine = fmt.Sprintf("%s... [folded %d passing tests (%d total)] ...", indent, j-i-2, j-i)
+				}
+				out = append(out, cur[i], summaryLine, cur[j-1])
 				totalFolded += j - i - 2
 				i = j
 				continue
@@ -1119,6 +1492,64 @@ func distillTestRunnerLines(lines []string) ([]string, int) {
 			}
 			i = j
 			continue
+		}
+		if len(passedJestFiles) >= 4 {
+			isFoldableJestLine := func(ln string) (isPass bool, ok bool) {
+				k, f, ok2 := parseJestSuiteStatusLine(ln)
+				if !ok2 {
+					return false, false
+				}
+				if k == "PASS" && !failedJestFiles[f] {
+					return true, true
+				}
+				if k == "RUNS" && passedJestFiles[f] && !failedJestFiles[f] {
+					return false, true
+				}
+				return false, false
+			}
+			if firstPass, ok := isFoldableJestLine(cur[i]); ok {
+				passCount := 0
+				firstPassIdx := -1
+				lastPassIdx := -1
+				if firstPass {
+					passCount = 1
+					firstPassIdx = i
+					lastPassIdx = i
+				}
+				j := i + 1
+				for j < len(cur) {
+					p2, ok2 := isFoldableJestLine(cur[j])
+					if !ok2 {
+						break
+					}
+					if p2 {
+						passCount++
+						if firstPassIdx < 0 {
+							firstPassIdx = j
+						}
+						lastPassIdx = j
+					}
+					j++
+				}
+				if passCount >= 4 && firstPassIdx >= 0 && lastPassIdx > firstPassIdx {
+					if out == nil {
+						out = make([]string, 0, len(cur))
+						out = append(out, cur[:i]...)
+					}
+					omitted := j - i - 2
+					if omitted > 0 {
+						out = append(out, cur[firstPassIdx], fmt.Sprintf("... [Babel folded %d passing jest suites (%d total)] ...", passCount-2, passCount), cur[lastPassIdx])
+						totalFolded += omitted
+						i = j
+						continue
+					}
+				}
+				if out != nil {
+					out = append(out, cur[i:j]...)
+				}
+				i = j
+				continue
+			}
 		}
 		if out != nil {
 			out = append(out, cur[i])
@@ -2269,4 +2700,695 @@ func distillCompilerBlocksLines(lines []string) ([]string, int) {
 		cur = eslintOut
 	}
 	return cur, folded
+}
+
+func looksLikeMultiPkgTestSummary(cleaned string) bool {
+	if !strings.Contains(cleaned, "\n") {
+		return false
+	}
+	// If local_compress.go's Pass 2c will already invoke distillTestRunnerLines,
+	// let distillLogOutputDeterministic handle it unless it is a large Vitest file
+	// matrix alongside a failing trace that Pass 4 would otherwise slice.
+	goPkgLines := 0
+	jestPassLines := 0
+	vitestFileLines := 0
+	pos := 0
+	for pos <= len(cleaned) {
+		rel := strings.IndexByte(cleaned[pos:], '\n')
+		end := len(cleaned)
+		if rel >= 0 {
+			end = pos + rel
+		}
+		line := strings.TrimSuffix(cleaned[pos:end], "\r")
+		if _, _, ok := parseGoTestPkgLine(line); ok {
+			goPkgLines++
+			if goPkgLines >= 6 {
+				return true
+			}
+		} else if k, _, ok := parseJestSuiteStatusLine(line); ok && k == "PASS" {
+			jestPassLines++
+			if jestPassLines >= 6 {
+				return true
+			}
+		} else if _, isSummary, _, ok := parseJestVitestPassLineEx(line); ok && isSummary {
+			vitestFileLines++
+			if vitestFileLines >= 8 {
+				return true
+			}
+		}
+		if rel < 0 {
+			break
+		}
+		pos = end + 1
+	}
+	return false
+}
+
+func parseBuildKitStepLine(line string) (stepID string, kind uint8, ok bool) {
+	t := strings.TrimSuffix(line, "\r")
+	if len(t) < 4 || t[0] != '#' {
+		return "", 0, false
+	}
+	i := 1
+	for i < len(t) && i <= 6 && t[i] >= '0' && t[i] <= '9' {
+		i++
+	}
+	if i == 1 || i >= len(t) || t[i] != ' ' {
+		return "", 0, false
+	}
+	stepID = t[1:i]
+	rest := strings.TrimSpace(t[i+1:])
+	if rest == "" {
+		return "", 0, false
+	}
+	// Classify errors/warnings first so failing steps are never folded.
+	if hasFoldStopPrefixCI(rest) ||
+		strings.Contains(rest, " ERROR:") ||
+		strings.Contains(rest, " did not complete successfully") ||
+		strings.Contains(rest, "exit code:") ||
+		strings.Contains(rest, "failed to ") {
+		return stepID, 2, true
+	}
+	// Preserve final image export, manifest, tag, and digest lines.
+	if strings.HasPrefix(rest, "naming to ") ||
+		strings.HasPrefix(rest, "writing image ") ||
+		strings.HasPrefix(rest, "exporting to ") ||
+		strings.HasPrefix(rest, "exporting layers") ||
+		strings.HasPrefix(rest, "exporting manifest") ||
+		strings.HasPrefix(rest, "unpacking to ") ||
+		strings.HasPrefix(rest, "pushing ") {
+		return stepID, 3, true
+	}
+	// Foldable BuildKit cached / internal / metadata / DONE lines.
+	if rest == "CACHED" ||
+		strings.HasPrefix(rest, "DONE ") ||
+		strings.HasPrefix(rest, "[internal]") ||
+		(rest[0] == '[' && strings.Contains(rest, "] ")) ||
+		strings.HasPrefix(rest, "transferring ") ||
+		strings.HasPrefix(rest, "resolve ") ||
+		strings.HasPrefix(rest, "sha256:") ||
+		strings.HasPrefix(rest, "pulling ") ||
+		strings.HasPrefix(rest, "extracting ") ||
+		strings.HasPrefix(rest, "waiting ") ||
+		strings.HasPrefix(rest, "verifying ") ||
+		strings.HasPrefix(rest, "load ") ||
+		strings.HasPrefix(rest, "FROM ") {
+		return stepID, 1, true
+	}
+	return stepID, 4, true
+}
+
+func isClassicDockerBuildStepHeader(line string) bool {
+	t := strings.TrimSuffix(line, "\r")
+	if !strings.HasPrefix(t, "Step ") {
+		return false
+	}
+	rest := t[len("Step "):]
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 || !isAllASCIIDigits(rest[:slash]) {
+		return false
+	}
+	afterSlash := rest[slash+1:]
+	colon := strings.Index(afterSlash, " : ")
+	if colon <= 0 || !isAllASCIIDigits(afterSlash[:colon]) {
+		return false
+	}
+	return true
+}
+
+func isClassicDockerArrowMetaLine(line string) bool {
+	t := strings.TrimSuffix(line, "\r")
+	if !strings.HasPrefix(t, " ---> ") {
+		return false
+	}
+	rest := strings.TrimSpace(t[len(" ---> "):])
+	if rest == "Using cache" || strings.HasPrefix(rest, "Running in ") {
+		return true
+	}
+	// Hex image/layer ID (12+ hex chars).
+	if len(rest) >= 12 && len(rest) <= 64 {
+		for i := 0; i < len(rest); i++ {
+			c := rest[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isTerraformProgressLine(line string) bool {
+	t := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+	if t == "" || hasFoldStopPrefixCI(t) {
+		return false
+	}
+	if strings.HasPrefix(t, "+") || strings.HasPrefix(t, "-") || strings.HasPrefix(t, "~") || strings.HasPrefix(t, "#") {
+		return false
+	}
+	colon := strings.Index(t, ": ")
+	if colon <= 0 {
+		return false
+	}
+	addr := t[:colon]
+	if strings.ContainsAny(addr, " \t") || !strings.ContainsRune(addr, '.') {
+		return false
+	}
+	after := t[colon+2:]
+	return strings.HasPrefix(after, "Refreshing state...") ||
+		after == "Reading..." ||
+		strings.HasPrefix(after, "Read complete after ") ||
+		strings.HasPrefix(after, "Still reading...") ||
+		strings.HasPrefix(after, "Still creating...") ||
+		strings.HasPrefix(after, "Still modifying...") ||
+		strings.HasPrefix(after, "Still destroying...")
+}
+
+func isPulumiUnchangedLine(line string) bool {
+	t := strings.TrimSuffix(line, "\r")
+	if len(t) < 10 || t[0] != ' ' {
+		return false
+	}
+	trimmed := strings.TrimSpace(t)
+	if trimmed == "" || hasFoldStopPrefixCI(trimmed) {
+		return false
+	}
+	tok1, _, pos, ok1 := nextTokenSpan(trimmed, 0)
+	if !ok1 || strings.Count(tok1, ":") < 2 {
+		return false
+	}
+	_, _, pos, ok2 := nextTokenSpan(trimmed, pos)
+	if !ok2 {
+		return false
+	}
+	tok3, _, pos, ok3 := nextTokenSpan(trimmed, pos)
+	if !ok3 || (tok3 != "unchanged" && tok3 != "refreshing") {
+		return false
+	}
+	_, _, _, hasMore := nextTokenSpan(trimmed, pos)
+	return !hasMore
+}
+
+func looksLikeBuildKitOrInfraPlan(cleaned string) bool {
+	if !strings.Contains(cleaned, "\n") {
+		return false
+	}
+	bkFoldable := 0
+	classicSteps := 0
+	tfProgress := 0
+	pulumiUnchanged := 0
+	pos := 0
+	for pos <= len(cleaned) {
+		rel := strings.IndexByte(cleaned[pos:], '\n')
+		end := len(cleaned)
+		if rel >= 0 {
+			end = pos + rel
+		}
+		line := strings.TrimSuffix(cleaned[pos:end], "\r")
+		if _, kind, ok := parseBuildKitStepLine(line); ok && kind == 1 {
+			bkFoldable++
+			if bkFoldable >= 6 {
+				return true
+			}
+		} else if isClassicDockerBuildStepHeader(line) {
+			classicSteps++
+			if classicSteps >= 6 {
+				return true
+			}
+		} else if isTerraformProgressLine(line) {
+			tfProgress++
+			if tfProgress >= 6 {
+				return true
+			}
+		} else if isPulumiUnchangedLine(line) {
+			pulumiUnchanged++
+			if pulumiUnchanged >= 6 {
+				return true
+			}
+		}
+		if rel < 0 {
+			break
+		}
+		pos = end + 1
+	}
+	return false
+}
+
+func distillBuildKitAndInfraLines(lines []string) (out []string, folded int, label string) {
+	if len(lines) < 6 {
+		return lines, 0, ""
+	}
+	cur := lines
+
+	// Stage 1: Docker BuildKit (#N CACHED / [stage ...] / DONE).
+	stepPreserve := make(map[string]bool, 16)
+	bkLineStep := make([]string, len(cur))
+	bkLineKind := make([]uint8, len(cur))
+	bkCount := 0
+	for i, ln := range cur {
+		if sid, kind, ok := parseBuildKitStepLine(ln); ok {
+			bkLineStep[i] = sid
+			bkLineKind[i] = kind
+			bkCount++
+			if kind != 1 {
+				stepPreserve[sid] = true
+			}
+		}
+	}
+	if bkCount >= 6 {
+		var next []string
+		for i := 0; i < len(cur); {
+			isFoldableBK := bkLineKind[i] == 1 && !stepPreserve[bkLineStep[i]]
+			if !isFoldableBK {
+				if next != nil {
+					next = append(next, cur[i])
+				}
+				i++
+				continue
+			}
+			j := i + 1
+			lastNonEmpty := i
+			nonEmptyCnt := 1
+			cachedSteps := make(map[string]bool, 8)
+			totalSteps := make(map[string]bool, 16)
+			totalSteps[bkLineStep[i]] = true
+			if strings.HasSuffix(strings.TrimSpace(cur[i]), "CACHED") {
+				cachedSteps[bkLineStep[i]] = true
+			}
+			for j < len(cur) {
+				if bkLineKind[j] == 1 && !stepPreserve[bkLineStep[j]] {
+					nonEmptyCnt++
+					lastNonEmpty = j
+					totalSteps[bkLineStep[j]] = true
+					if strings.HasSuffix(strings.TrimSpace(cur[j]), "CACHED") {
+						cachedSteps[bkLineStep[j]] = true
+					}
+					j++
+					continue
+				}
+				if strings.TrimSpace(cur[j]) == "" && j+1 < len(cur) && bkLineKind[j+1] == 1 && !stepPreserve[bkLineStep[j+1]] {
+					j++
+					continue
+				}
+				break
+			}
+			if nonEmptyCnt >= 4 && len(totalSteps) >= 2 && lastNonEmpty > i {
+				if next == nil {
+					next = make([]string, 0, len(cur))
+					next = append(next, cur[:i]...)
+				}
+				omitted := (lastNonEmpty + 1 - i) - 2
+				next = append(next,
+					cur[i],
+					fmt.Sprintf("... [Babel folded %d BuildKit step lines (%d cached, %d steps)] ...", omitted, len(cachedSteps), len(totalSteps)),
+					cur[lastNonEmpty],
+				)
+				folded += omitted
+				label = "Docker BuildKit"
+				i = lastNonEmpty + 1
+				continue
+			}
+			if next != nil {
+				next = append(next, cur[i:j]...)
+			}
+			i = j
+		}
+		if next != nil {
+			cur = next
+		}
+	}
+
+	// Stage 2: Classic `docker build` Step X/Y + ` ---> Using cache` / ` ---> <hash>`.
+	type classicStep struct {
+		start  int
+		end    int
+		cached bool
+	}
+	var cSteps []classicStep
+	for i := 0; i < len(cur); {
+		if !isClassicDockerBuildStepHeader(cur[i]) {
+			i++
+			continue
+		}
+		j := i + 1
+		hasCache := false
+		onlyArrowMeta := true
+		for j < len(cur) && isClassicDockerArrowMetaLine(cur[j]) {
+			if strings.Contains(cur[j], "Using cache") {
+				hasCache = true
+			}
+			j++
+		}
+		if j < len(cur) && !isClassicDockerBuildStepHeader(cur[j]) && strings.TrimSpace(cur[j]) != "" &&
+			!strings.HasPrefix(cur[j], "Successfully ") {
+			onlyArrowMeta = false
+		}
+		if onlyArrowMeta && j > i+1 {
+			cSteps = append(cSteps, classicStep{start: i, end: j, cached: hasCache})
+		}
+		i = j
+	}
+	if len(cSteps) >= 4 {
+		var next []string
+		cursor := 0
+		for b := 0; b < len(cSteps); {
+			runEnd := b + 1
+			for runEnd < len(cSteps) && cSteps[runEnd].start == cSteps[runEnd-1].end {
+				runEnd++
+			}
+			if runEnd-b >= 4 {
+				if next == nil {
+					next = make([]string, 0, len(cur))
+				}
+				next = append(next, cur[cursor:cSteps[b].start]...)
+				cachedCnt := 0
+				for k := b; k < runEnd; k++ {
+					if cSteps[k].cached {
+						cachedCnt++
+					}
+				}
+				first := cSteps[b]
+				last := cSteps[runEnd-1]
+				omitted := (last.end - first.start) - (first.end - first.start) - (last.end - last.start)
+				next = append(next, cur[first.start:first.end]...)
+				next = append(next, fmt.Sprintf("... [Babel folded %d docker build steps (%d cached)] ...", (runEnd-b)-2, cachedCnt))
+				next = append(next, cur[last.start:last.end]...)
+				folded += omitted
+				if label == "" {
+					label = "docker build"
+				}
+				cursor = last.end
+				b = runEnd
+				continue
+			}
+			b = runEnd
+		}
+		if next != nil {
+			next = append(next, cur[cursor:]...)
+			cur = next
+		}
+	}
+
+	// Stage 3: Terraform/OpenTofu refresh/read progress & Pulumi unchanged resource runs.
+	var infraOut []string
+	for i := 0; i < len(cur); {
+		if isTerraformProgressLine(cur[i]) {
+			j := i + 1
+			nonEmpty := 1
+			lastIdx := i
+			for j < len(cur) {
+				if isTerraformProgressLine(cur[j]) {
+					nonEmpty++
+					lastIdx = j
+					j++
+					continue
+				}
+				if strings.TrimSpace(cur[j]) == "" && j+1 < len(cur) && isTerraformProgressLine(cur[j+1]) {
+					j++
+					continue
+				}
+				break
+			}
+			if nonEmpty >= 4 && lastIdx > i {
+				if infraOut == nil {
+					infraOut = make([]string, 0, len(cur))
+					infraOut = append(infraOut, cur[:i]...)
+				}
+				omitted := (lastIdx + 1 - i) - 2
+				infraOut = append(infraOut, cur[i], fmt.Sprintf("... [Babel folded %d Terraform refresh/read steps (%d total)] ...", nonEmpty-2, nonEmpty), cur[lastIdx])
+				folded += omitted
+				if label == "" {
+					label = "Terraform/OpenTofu"
+				}
+				i = lastIdx + 1
+				continue
+			}
+			if infraOut != nil {
+				infraOut = append(infraOut, cur[i:j]...)
+			}
+			i = j
+			continue
+		}
+		if isPulumiUnchangedLine(cur[i]) {
+			j := i + 1
+			for j < len(cur) && isPulumiUnchangedLine(cur[j]) {
+				j++
+			}
+			if j-i >= 4 {
+				if infraOut == nil {
+					infraOut = make([]string, 0, len(cur))
+					infraOut = append(infraOut, cur[:i]...)
+				}
+				infraOut = append(infraOut, cur[i], fmt.Sprintf("... [Babel folded %d unchanged Pulumi resources (%d total)] ...", j-i-2, j-i), cur[j-1])
+				folded += j - i - 2
+				if label == "" {
+					label = "Pulumi"
+				}
+				i = j
+				continue
+			}
+			if infraOut != nil {
+				infraOut = append(infraOut, cur[i:j]...)
+			}
+			i = j
+			continue
+		}
+		if infraOut != nil {
+			infraOut = append(infraOut, cur[i])
+		}
+		i++
+	}
+	if infraOut != nil {
+		cur = infraOut
+	}
+	return cur, folded, label
+}
+
+func distillSpecializedTestOrInfraLines(lines []string, origRunes int) string {
+	text := strings.Join(lines, "\n")
+	if looksLikeGrepOutput(text) || looksLikeCodeToolOutput(text) {
+		return ""
+	}
+	isTest := looksLikeMultiPkgTestSummary(text)
+	isInfra := looksLikeBuildKitOrInfraPlan(text)
+	if !isTest && !isInfra {
+		return ""
+	}
+	cur := lines
+	totalFolded := 0
+	label := "test runner"
+
+	if isInfra {
+		var infraFolded int
+		var infraLabel string
+		cur, infraFolded, infraLabel = distillBuildKitAndInfraLines(cur)
+		totalFolded += infraFolded
+		if infraLabel != "" {
+			label = infraLabel
+		}
+	}
+	var stackFolded int
+	cur, stackFolded = foldStackTracesInLines(cur)
+	totalFolded += stackFolded
+
+	if isTest {
+		var testFolded int
+		cur, testFolded = distillTestRunnerLines(cur)
+		totalFolded += testFolded
+	}
+
+	var blockFolded int
+	cur, blockFolded = distillCompilerBlocksLines(cur)
+	totalFolded += blockFolded
+
+	var diagFolded int
+	cur, diagFolded = foldCompilerDiagsAndRepeats(cur)
+	totalFolded += diagFolded
+
+	if totalFolded == 0 {
+		return ""
+	}
+	return fmt.Sprintf("[Babel 历史工具输出蒸馏：%s 原 %d 行 / %d 字，已折叠 %d 处重复步骤与通过项]\n%s", label, len(lines), origRunes, totalFolded, strings.Join(cur, "\n"))
+}
+
+func looksLikePureNDJSON(cleaned string) bool {
+	if !strings.Contains(cleaned, "\n") {
+		return false
+	}
+	nonEmpty := 0
+	pos := 0
+	for pos <= len(cleaned) {
+		rel := strings.IndexByte(cleaned[pos:], '\n')
+		end := len(cleaned)
+		if rel >= 0 {
+			end = pos + rel
+		}
+		t := strings.TrimSpace(strings.TrimSuffix(cleaned[pos:end], "\r"))
+		if t != "" {
+			if !isNDJSONLineCandidate(t) {
+				return false
+			}
+			nonEmpty++
+		}
+		if rel < 0 {
+			break
+		}
+		pos = end + 1
+	}
+	return nonEmpty >= 2
+}
+
+func isValidDataURIMediaHeaderByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') ||
+		(b >= 'a' && b <= 'z') ||
+		(b >= '0' && b <= '9') ||
+		b == '/' || b == '+' || b == '.' || b == '-' || b == ';' || b == '=' || b == ' '
+}
+
+func isBase64DataPayloadByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') ||
+		(b >= 'a' && b <= 'z') ||
+		(b >= '0' && b <= '9') ||
+		b == '+' || b == '/' || b == '=' || b == '-' || b == '_'
+}
+
+func isASCIIHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isSourceMappingURLPrefix(s string, dataPos int) bool {
+	const key = "sourceMappingURL="
+	i := dataPos
+	for i > 0 && (s[i-1] == ' ' || s[i-1] == '\t') {
+		i--
+	}
+	return i >= len(key) && strings.EqualFold(s[i-len(key):i], key)
+}
+
+func findNextOversizedDataURI(s string, from int) (uriStart, payloadStart, uriEnd int, isBase64, ok bool) {
+	const minDataURIBytes = 1024
+	const maxHeaderBytes = 128
+
+	pos := from
+	for pos < len(s) {
+		rel := strings.Index(s[pos:], "data:")
+		if rel < 0 {
+			return 0, 0, 0, false, false
+		}
+		start := pos + rel
+		if start > 0 {
+			prev := s[start-1]
+			if (prev >= 'A' && prev <= 'Z') || (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') || prev == '_' {
+				pos = start + len("data:")
+				continue
+			}
+		}
+		hdrStart := start + len("data:")
+		hdrLimit := hdrStart + maxHeaderBytes
+		if hdrLimit > len(s) {
+			hdrLimit = len(s)
+		}
+		comma := -1
+		validHdr := true
+		for i := hdrStart; i < hdrLimit; i++ {
+			b := s[i]
+			if b == ',' {
+				comma = i
+				break
+			}
+			if !isValidDataURIMediaHeaderByte(b) {
+				validHdr = false
+				break
+			}
+		}
+		if !validHdr || comma < 0 {
+			pos = hdrStart
+			continue
+		}
+		hdr := s[hdrStart:comma]
+		hasBase64 := strings.HasSuffix(strings.ToLower(hdr), ";base64")
+		isSrcMap := isSourceMappingURLPrefix(s, start)
+		if !hasBase64 && !isSrcMap {
+			pos = comma + 1
+			continue
+		}
+		pStart := comma + 1
+		pEnd := pStart
+		if hasBase64 {
+			for pEnd < len(s) {
+				b := s[pEnd]
+				if isBase64DataPayloadByte(b) {
+					pEnd++
+					continue
+				}
+				if b == '%' && pEnd+2 < len(s) && isASCIIHexByte(s[pEnd+1]) && isASCIIHexByte(s[pEnd+2]) {
+					pEnd += 3
+					continue
+				}
+				break
+			}
+		} else {
+			for pEnd < len(s) {
+				b := s[pEnd]
+				if b <= 0x20 || b >= 0x7f || b == '"' || b == '\'' || b == '`' || b == '<' || b == '>' {
+					break
+				}
+				if b == '*' && pEnd+1 < len(s) && s[pEnd+1] == '/' {
+					break
+				}
+				pEnd++
+			}
+		}
+		if pEnd-start >= minDataURIBytes && pEnd-pStart >= minDataURIBytes-maxHeaderBytes {
+			return start, pStart, pEnd, hasBase64, true
+		}
+		if pEnd > comma+1 {
+			pos = pEnd
+		} else {
+			pos = comma + 1
+		}
+	}
+	return 0, 0, 0, false, false
+}
+
+func hasFoldableBase64DataURI(cleaned string) bool {
+	if !strings.Contains(cleaned, "data:") || looksLikePureNDJSON(cleaned) {
+		return false
+	}
+	_, _, _, _, ok := findNextOversizedDataURI(cleaned, 0)
+	return ok
+}
+
+func foldOversizedBase64DataURIs(text string) (folded string, count int, omittedChars int) {
+	if !strings.Contains(text, "data:") {
+		return text, 0, 0
+	}
+	var b strings.Builder
+	last := 0
+	pos := 0
+	for {
+		_, pStart, pEnd, isB64, ok := findNextOversizedDataURI(text, pos)
+		if !ok {
+			break
+		}
+		if count == 0 {
+			b.Grow(len(text) / 4)
+		}
+		b.WriteString(text[last:pStart])
+		n := pEnd - pStart
+		if isB64 {
+			fmt.Fprintf(&b, "[Babel omitted %d chars base64 data URI]", n)
+		} else {
+			fmt.Fprintf(&b, "[Babel omitted %d chars source-map data URI]", n)
+		}
+		count++
+		omittedChars += n
+		last = pEnd
+		pos = pEnd
+	}
+	if count == 0 {
+		return text, 0, 0
+	}
+	b.WriteString(text[last:])
+	return b.String(), count, omittedChars
 }

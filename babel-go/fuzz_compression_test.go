@@ -253,6 +253,33 @@ func FuzzDistillToolResultDeterministic(f *testing.F) {
 	f.Add(kubectlSeed.String(), uint8(1), uint8(0))
 	f.Add(psqlSeed.String(), uint8(2), uint8(0))
 
+	// Wave 49 seeds: multi-package go test, Vitest file summaries, BuildKit, Terraform, oversized base64/sourceMappingURL.
+	var goMultiSeed strings.Builder
+	for i := 0; i < 16; i++ {
+		fmt.Fprintf(&goMultiSeed, "?   \tgithub.com/acme/svc/internal/m%02d\t[no test files]\n", i)
+		fmt.Fprintf(&goMultiSeed, "ok  \tgithub.com/acme/svc/pkg/p%02d\t0.1%02ds\n", i, i)
+	}
+	goMultiSeed.WriteString("--- FAIL: TestVerify (0.02s)\n    verify_test.go:12: failed\nFAIL\tgithub.com/acme/svc/pkg/auth\t0.21s\nFAIL\n")
+
+	var bkSeed strings.Builder
+	for s := 1; s <= 14; s++ {
+		fmt.Fprintf(&bkSeed, "#%d [builder %d/14] COPY pkg_%02d .\n#%d CACHED\n", s, s, s, s)
+	}
+	bkSeed.WriteString("#15 ERROR: exit code: 1\n#16 naming to docker.io/acme/app:v1 done\n")
+
+	var tfSeed strings.Builder
+	for i := 0; i < 24; i++ {
+		fmt.Fprintf(&tfSeed, "module.net.aws_subnet.priv[%d]: Refreshing state... [id=subnet-%04d]\n", i, i)
+	}
+	tfSeed.WriteString("  ~ resource \"aws_instance\" \"api\" {\n      ~ instance_type = \"t3.small\" -> \"t3.medium\"\n    }\nPlan: 0 to add, 1 to change, 0 to destroy.\n")
+
+	b64Seed := "<img src=\"data:image/png;base64," + strings.Repeat("iVBORw0KGgo=", 200) + "\" alt=\"ok\" />\n//# sourceMappingURL=data:application/json;base64," + strings.Repeat("eyJ2ZXJzaW9uIjozfQ==", 120) + "\n"
+
+	f.Add(goMultiSeed.String(), uint8(1), uint8(0))
+	f.Add(bkSeed.String(), uint8(1), uint8(0))
+	f.Add(tfSeed.String(), uint8(1), uint8(1))
+	f.Add(b64Seed, uint8(1), uint8(0))
+
 	f.Fuzz(func(t *testing.T, original string, encSel, modeSel uint8) {
 		enc := fuzzEncodingFromSelector(encSel)
 		modes := []string{"epoch", "aggressive", "off", ""}

@@ -1348,3 +1348,371 @@ func TestDistillRustCompilerBlocksESLintAndTscColonDiags(t *testing.T) {
 		t.Fatalf("ESLint+tsc distillation not idempotent: ch2=%v", ch2)
 	}
 }
+
+func TestDistillMultiPkgGoTestAndVitestJestSummaries(t *testing.T) {
+	// 1) Multi-package `go test ./...` (non-verbose ? [no test files] + ok + panic/FAIL).
+	var goMulti strings.Builder
+	for i := 0; i < 16; i++ {
+		fmt.Fprintf(&goMulti, "?   \tgithub.com/acme/svc/internal/types_%02d\t[no test files]\n", i)
+	}
+	for i := 0; i < 24; i++ {
+		if i%3 == 0 {
+			fmt.Fprintf(&goMulti, "ok  \tgithub.com/acme/svc/pkg/mod_%02d\t(cached)\n", i)
+		} else {
+			fmt.Fprintf(&goMulti, "ok  \tgithub.com/acme/svc/pkg/mod_%02d\t0.%03ds\n", i, 120+i*7)
+		}
+	}
+	goMulti.WriteString("--- FAIL: TestTokenVerification (0.04s)\n")
+	goMulti.WriteString("    verify_test.go:88: expected err=nil, got ErrInvalidSignature\n")
+	goMulti.WriteString("panic: runtime error: invalid memory address or nil pointer dereference\n")
+	goMulti.WriteString("goroutine 19 [running]:\n")
+	for i := 0; i < 5; i++ {
+		fmt.Fprintf(&goMulti, "runtime.gopanic(0x104a00, 0x104b00)\n\t/usr/local/go/src/runtime/panic.go:%d +0x10\n", 700+i*4)
+	}
+	goMulti.WriteString("github.com/acme/svc/pkg/auth.Verify(0x140001a2000)\n\t/workspace/pkg/auth/verify.go:42 +0x90\n")
+	goMulti.WriteString("FAIL\tgithub.com/acme/svc/pkg/auth\t0.318s\n")
+	for i := 0; i < 10; i++ {
+		fmt.Fprintf(&goMulti, "ok  \tgithub.com/acme/svc/pkg/worker_%02d\t0.145s\n", i)
+	}
+	goMulti.WriteString("FAIL\n")
+
+	goRaw := goMulti.String()
+	goOut, goOrig, goComp, goChanged := distillToolResultDeterministic(goRaw, "o200k_base", "epoch")
+	if !goChanged || goComp >= goOrig {
+		t.Fatalf("expected multi-package go test distillation to save tokens: changed=%v %d->%d", goChanged, goOrig, goComp)
+	}
+	for _, want := range []string{
+		"[Babel ",
+		"[Babel folded 38 go test packages (24 ok, 16 [no test files], 40 total)]",
+		"--- FAIL: TestTokenVerification (0.04s)",
+		"verify_test.go:88: expected err=nil, got ErrInvalidSignature",
+		"panic: runtime error:",
+		"runtime/stdlib frames",
+		"github.com/acme/svc/pkg/auth.Verify",
+		"FAIL\tgithub.com/acme/svc/pkg/auth\t0.318s",
+		"FAIL",
+	} {
+		if !strings.Contains(goOut, want) {
+			t.Fatalf("multi-pkg go test distillation missing %q:\n%s", want, goOut)
+		}
+	}
+	if goOut2, _, _, ch2 := distillToolResultDeterministic(goOut, "o200k_base", "epoch"); ch2 || goOut2 != goOut {
+		t.Fatalf("multi-pkg go test distillation not idempotent: ch2=%v", ch2)
+	}
+
+	// 2) Verbose `go test -v ./...` with multiple single-test passing packages + 1 failing package.
+	var goVerbose strings.Builder
+	for i := 0; i < 24; i++ {
+		fmt.Fprintf(&goVerbose, "=== RUN   TestPkgHandler_%02d\n--- PASS: TestPkgHandler_%02d (0.01s)\nPASS\nok  \tgithub.com/acme/svc/pkg/v_%02d\t0.105s\n", i, i, i)
+	}
+	goVerbose.WriteString("=== RUN   TestBrokenCase\n    broken_test.go:19: assertion failed\n--- FAIL: TestBrokenCase (0.02s)\nFAIL\nFAIL\tgithub.com/acme/svc/pkg/broken\t0.122s\n")
+	gvOut, gvOrig, gvComp, gvChanged := distillToolResultDeterministic(goVerbose.String(), "o200k_base", "epoch")
+	if !gvChanged || gvComp >= gvOrig {
+		t.Fatalf("expected verbose multi-pkg go test distillation to save tokens: changed=%v %d->%d", gvChanged, gvOrig, gvComp)
+	}
+	for _, want := range []string{
+		"TestBrokenCase",
+		"broken_test.go:19: assertion failed",
+		"--- FAIL: TestBrokenCase",
+		"FAIL\tgithub.com/acme/svc/pkg/broken\t0.122s",
+		"passing go test packages",
+	} {
+		if !strings.Contains(gvOut, want) {
+			t.Fatalf("verbose multi-pkg go test distillation missing %q:\n%s", want, gvOut)
+		}
+	}
+	if gvOut2, _, _, ch2 := distillToolResultDeterministic(gvOut, "o200k_base", "epoch"); ch2 || gvOut2 != gvOut {
+		t.Fatalf("verbose multi-pkg go test distillation not idempotent: ch2=%v", ch2)
+	}
+
+	// 3) Vitest file summary matrix + failing test + summary totals.
+	var vitest strings.Builder
+	vitest.WriteString(" RUN  v2.1.4 /workspace\n\n")
+	for i := 0; i < 34; i++ {
+		fmt.Fprintf(&vitest, " ✓ src/services/module_%02d/handler.test.ts (12 tests) %dms\n", i, 15+i)
+	}
+	vitest.WriteString(" ❯ src/auth/jwt.test.ts (5 tests | 1 failed) 88ms\n")
+	vitest.WriteString("   × rejects expired JWT with clock skew 12ms\n")
+	vitest.WriteString("     → AssertionError: expected 200 to be 401\n\n")
+	vitest.WriteString(" Test Files  1 failed | 34 passed (35)\n")
+	vitest.WriteString("      Tests  1 failed | 412 passed (413)\n")
+
+	vtOut, vtOrig, vtComp, vtChanged := distillToolResultDeterministic(vitest.String(), "o200k_base", "epoch")
+	if !vtChanged || vtComp >= vtOrig {
+		t.Fatalf("expected vitest distillation to save tokens: changed=%v %d->%d", vtChanged, vtOrig, vtComp)
+	}
+	for _, want := range []string{
+		"RUN  v2.1.4 /workspace",
+		"[Babel folded 32 passing test files (408 tests, 34 files total)]",
+		"❯ src/auth/jwt.test.ts (5 tests | 1 failed) 88ms",
+		"× rejects expired JWT with clock skew 12ms",
+		"AssertionError: expected 200 to be 401",
+		"Test Files  1 failed | 34 passed (35)",
+		"Tests  1 failed | 412 passed (413)",
+	} {
+		if !strings.Contains(vtOut, want) {
+			t.Fatalf("vitest distillation missing %q:\n%s", want, vtOut)
+		}
+	}
+	if vtOut2, _, _, ch2 := distillToolResultDeterministic(vtOut, "o200k_base", "epoch"); ch2 || vtOut2 != vtOut {
+		t.Fatalf("vitest distillation not idempotent: ch2=%v", ch2)
+	}
+
+	// 4) Jest RUNS/PASS matrix + FAIL suite + totals.
+	var jest strings.Builder
+	for i := 0; i < 24; i++ {
+		fmt.Fprintf(&jest, "RUNS src/components/widget_%02d.test.tsx\n", i)
+		fmt.Fprintf(&jest, "PASS src/components/widget_%02d.test.tsx (1.%02d s)\n", i, 10+i)
+	}
+	jest.WriteString("RUNS src/proxy/sse_client.test.ts\n")
+	jest.WriteString("FAIL src/proxy/sse_client.test.ts\n")
+	jest.WriteString("  ● SSE client › reconnects on 503\n")
+	jest.WriteString("    expect(retries).toBe(3)\n")
+	jest.WriteString("Test Suites: 1 failed, 24 passed, 25 total\n")
+	jest.WriteString("Tests:       1 failed, 168 passed, 169 total\n")
+
+	jOut, jOrig, jComp, jChanged := distillToolResultDeterministic(jest.String(), "o200k_base", "epoch")
+	if !jChanged || jComp >= jOrig {
+		t.Fatalf("expected jest RUNS/PASS distillation to save tokens: changed=%v %d->%d", jChanged, jOrig, jComp)
+	}
+	for _, want := range []string{
+		"[Babel folded 22 passing jest suites (24 total)]",
+		"RUNS src/proxy/sse_client.test.ts",
+		"FAIL src/proxy/sse_client.test.ts",
+		"● SSE client › reconnects on 503",
+		"Test Suites: 1 failed, 24 passed, 25 total",
+		"Tests:       1 failed, 168 passed, 169 total",
+	} {
+		if !strings.Contains(jOut, want) {
+			t.Fatalf("jest distillation missing %q:\n%s", want, jOut)
+		}
+	}
+	if jOut2, _, _, ch2 := distillToolResultDeterministic(jOut, "o200k_base", "epoch"); ch2 || jOut2 != jOut {
+		t.Fatalf("jest distillation not idempotent: ch2=%v", ch2)
+	}
+
+	// 5) Short negative test: < 2000 runes must stay untouched.
+	shortGo := "ok  \tgithub.com/acme/a\t0.01s\nok  \tgithub.com/acme/b\t0.02s\n"
+	if out, _, _, ch := distillToolResultDeterministic(shortGo, "o200k_base", "epoch"); ch || out != shortGo {
+		t.Fatalf("expected short go test output to stay unchanged")
+	}
+}
+
+func TestDistillBuildKitTerraformAndPulumiSteps(t *testing.T) {
+	// 1) Docker BuildKit with interleaved steps, CACHED steps, failing step, and final image export.
+	var bk strings.Builder
+	bk.WriteString("#1 [internal] load build definition from Dockerfile\n")
+	bk.WriteString("#2 [internal] load .dockerignore\n")
+	bk.WriteString("#1 transferring dockerfile: 1.42kB done\n")
+	bk.WriteString("#2 transferring context: 256B done\n")
+	bk.WriteString("#1 DONE 0.0s\n")
+	bk.WriteString("#2 DONE 0.0s\n")
+	for s := 3; s <= 18; s++ {
+		fmt.Fprintf(&bk, "#%d [builder %d/16] COPY pkg/service_module_%02d ./pkg/service_module_%02d\n", s, s-2, s, s)
+		fmt.Fprintf(&bk, "#%d CACHED\n", s)
+	}
+	bk.WriteString("#19 [builder 16/16] RUN go build -o /out/server ./cmd/server\n")
+	bk.WriteString("#19 0.421 cmd/server/main.go:27:9: undefined: startProxy\n")
+	bk.WriteString("#19 ERROR: process \"/bin/sh -c go build -o /out/server ./cmd/server\" did not complete successfully: exit code: 1\n")
+	bk.WriteString("------\n > [builder 16/16] RUN go build -o /out/server ./cmd/server:\n0.421 cmd/server/main.go:27:9: undefined: startProxy\n------\n")
+	bk.WriteString("#20 exporting to image\n")
+	bk.WriteString("#20 exporting layers 0.8s done\n")
+	bk.WriteString("#20 writing image sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 done\n")
+	bk.WriteString("#20 naming to docker.io/acme/babel-proxy:v2.4.0 done\n")
+	bk.WriteString("ERROR: failed to solve: exit code: 1\n")
+
+	bkOut, bkOrig, bkComp, bkChanged := distillToolResultDeterministic(bk.String(), "o200k_base", "epoch")
+	if !bkChanged || bkComp >= bkOrig {
+		t.Fatalf("expected BuildKit distillation to save tokens: changed=%v %d->%d", bkChanged, bkOrig, bkComp)
+	}
+	for _, want := range []string{
+		"[Babel ",
+		"BuildKit step lines",
+		"16 cached",
+		"#19 0.421 cmd/server/main.go:27:9: undefined: startProxy",
+		"#19 ERROR:",
+		"#20 writing image sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 done",
+		"#20 naming to docker.io/acme/babel-proxy:v2.4.0 done",
+		"ERROR: failed to solve: exit code: 1",
+	} {
+		if !strings.Contains(bkOut, want) {
+			t.Fatalf("BuildKit distillation missing %q:\n%s", want, bkOut)
+		}
+	}
+	if bkOut2, _, _, ch2 := distillToolResultDeterministic(bkOut, "o200k_base", "epoch"); ch2 || bkOut2 != bkOut {
+		t.Fatalf("BuildKit distillation not idempotent: ch2=%v", ch2)
+	}
+
+	// 2) Terraform Refreshing state / Read complete flood + changed resource (+/-/ ~) + Error + Plan summary.
+	var tf strings.Builder
+	for i := 0; i < 32; i++ {
+		fmt.Fprintf(&tf, "module.network.aws_subnet.private[%d]: Refreshing state... [id=subnet-0a1b2c3d4e5f%04d]\n", i, i)
+	}
+	for i := 0; i < 12; i++ {
+		fmt.Fprintf(&tf, "data.aws_iam_policy_document.worker_%02d: Reading...\n", i)
+		fmt.Fprintf(&tf, "data.aws_iam_policy_document.worker_%02d: Read complete after 1s [id=pol-%04d]\n", i, i)
+	}
+	tf.WriteString("Warning: Deprecated attribute referenced in module.legacy\n")
+	tf.WriteString("Terraform will perform the following actions:\n\n")
+	tf.WriteString("  # aws_instance.api will be updated in-place\n")
+	tf.WriteString("  ~ resource \"aws_instance\" \"api\" {\n")
+	tf.WriteString("      ~ instance_type = \"t3.small\" -> \"t3.medium\"\n")
+	tf.WriteString("      + ebs_optimized = true\n")
+	tf.WriteString("      - monitoring    = true\n")
+	tf.WriteString("    }\n\n")
+	tf.WriteString("Plan: 0 to add, 1 to change, 0 to destroy.\n")
+
+	tfOut, tfOrig, tfComp, tfChanged := distillToolResultDeterministic(tf.String(), "o200k_base", "epoch")
+	if !tfChanged || tfComp >= tfOrig {
+		t.Fatalf("expected Terraform distillation to save tokens: changed=%v %d->%d", tfChanged, tfOrig, tfComp)
+	}
+	for _, want := range []string{
+		"Terraform refresh/read steps",
+		"Warning: Deprecated attribute referenced in module.legacy",
+		"~ resource \"aws_instance\" \"api\"",
+		"~ instance_type = \"t3.small\" -> \"t3.medium\"",
+		"+ ebs_optimized = true",
+		"- monitoring    = true",
+		"Plan: 0 to add, 1 to change, 0 to destroy.",
+	} {
+		if !strings.Contains(tfOut, want) {
+			t.Fatalf("Terraform distillation missing %q:\n%s", want, tfOut)
+		}
+	}
+	if tfOut2, _, _, ch2 := distillToolResultDeterministic(tfOut, "o200k_base", "epoch"); ch2 || tfOut2 != tfOut {
+		t.Fatalf("Terraform distillation not idempotent: ch2=%v", ch2)
+	}
+
+	// 3) Pulumi unchanged resource flood + create/update + Resources summary.
+	var pul strings.Builder
+	pul.WriteString("Previewing update (prod):\n")
+	pul.WriteString("     Type                              Name                       Plan\n")
+	pul.WriteString(" +   pulumi:pulumi:Stack               infra-prod                 create\n")
+	for i := 0; i < 36; i++ {
+		fmt.Fprintf(&pul, "     aws:ec2:Subnet                    prod-private-subnet-%02d     unchanged\n", i)
+	}
+	pul.WriteString(" ~   aws:ecs:Service                   babel-proxy-svc            update\n")
+	pul.WriteString("Resources:\n    + 1 to create\n    ~ 1 to update\n    36 unchanged\n")
+
+	pOut, pOrig, pComp, pChanged := distillToolResultDeterministic(pul.String(), "o200k_base", "epoch")
+	if !pChanged || pComp >= pOrig {
+		t.Fatalf("expected Pulumi distillation to save tokens: changed=%v %d->%d", pChanged, pOrig, pComp)
+	}
+	for _, want := range []string{
+		"unchanged Pulumi resources",
+		"+   pulumi:pulumi:Stack",
+		"~   aws:ecs:Service                   babel-proxy-svc            update",
+		"36 unchanged",
+	} {
+		if !strings.Contains(pOut, want) {
+			t.Fatalf("Pulumi distillation missing %q:\n%s", want, pOut)
+		}
+	}
+	if pOut2, _, _, ch2 := distillToolResultDeterministic(pOut, "o200k_base", "epoch"); ch2 || pOut2 != pOut {
+		t.Fatalf("Pulumi distillation not idempotent: ch2=%v", ch2)
+	}
+
+	// 4) Negative prose guard: normal comments/prose with #1 or Refreshing state must not falsely match.
+	prose := strings.Repeat("Discussion note #1 says we should review Refreshing state semantics before deploy.\n", 30)
+	if looksLikeBuildKitOrInfraPlan(prose) {
+		t.Fatalf("looksLikeBuildKitOrInfraPlan falsely matched prose")
+	}
+}
+
+func TestDistillOversizedBase64DataURIsAndSourceMaps(t *testing.T) {
+	// 1) Few-line HTML tool output with oversized base64 PNG data URI (>= 1024 chars) preserves all surrounding HTML.
+	b64Img := strings.Repeat("iVBORw0KGgoAAAANSUhEUgAA", 120) // 2880 chars
+	htmlIn := "<section class=\"report\">\n" +
+		"  <h2>Rendered Screenshot</h2>\n" +
+		"  <img src=\"data:image/png;base64," + b64Img + "\" alt=\"dashboard-preview\" />\n" +
+		"  <p>Status: 200 OK; latency=14ms</p>\n" +
+		"</section>\n"
+
+	hOut, hOrig, hComp, hChanged := distillToolResultDeterministic(htmlIn, "o200k_base", "epoch")
+	if !hChanged || hComp >= hOrig {
+		t.Fatalf("expected oversized base64 HTML distillation to save tokens: changed=%v %d->%d", hChanged, hOrig, hComp)
+	}
+	for _, want := range []string{
+		"[Babel ",
+		"<h2>Rendered Screenshot</h2>",
+		"<img src=\"data:image/png;base64,[Babel omitted 2880 chars base64 data URI]\" alt=\"dashboard-preview\" />",
+		"<p>Status: 200 OK; latency=14ms</p>",
+	} {
+		if !strings.Contains(hOut, want) {
+			t.Fatalf("base64 HTML distillation missing %q:\n%s", want, hOut)
+		}
+	}
+	if strings.Contains(hOut, b64Img[:64]) {
+		t.Fatalf("expected raw base64 blob to be omitted:\n%s", hOut)
+	}
+	if hOut2, _, _, ch2 := distillToolResultDeterministic(hOut, "o200k_base", "epoch"); ch2 || hOut2 != hOut {
+		t.Fatalf("base64 HTML distillation not idempotent: ch2=%v", ch2)
+	}
+
+	// 2) Inline sourceMappingURL=data:application/json;charset=utf-8;base64,... inside JS bundle output.
+	b64Map := strings.Repeat("eyJ2ZXJzaW9uIjozLCJzb3VyY2VzIjpb", 90) // 2880 chars
+	jsBundle := "export function verifyAuth(token) {\n" +
+		"  if (!token) throw new Error('missing token');\n" +
+		"  return token.startsWith('Bearer ');\n" +
+		"}\n" +
+		"//# sourceMappingURL=data:application/json;charset=utf-8;base64," + b64Map + "\n"
+
+	jsOut, jsOrig, jsComp, jsChanged := distillToolResultDeterministic(jsBundle, "o200k_base", "epoch")
+	if !jsChanged || jsComp >= jsOrig {
+		t.Fatalf("expected sourceMappingURL base64 distillation to save tokens: changed=%v %d->%d", jsChanged, jsOrig, jsComp)
+	}
+	for _, want := range []string{
+		"export function verifyAuth(token) {",
+		"return token.startsWith('Bearer ');",
+		"//# sourceMappingURL=data:application/json;charset=utf-8;base64,[Babel omitted 2880 chars base64 data URI]",
+	} {
+		if !strings.Contains(jsOut, want) {
+			t.Fatalf("sourceMappingURL distillation missing %q:\n%s", want, jsOut)
+		}
+	}
+	if jsOut2, _, _, ch2 := distillToolResultDeterministic(jsOut, "o200k_base", "epoch"); ch2 || jsOut2 != jsOut {
+		t.Fatalf("sourceMappingURL distillation not idempotent: ch2=%v", ch2)
+	}
+
+	// 3) Multi-line code tool output (>= 35 lines) containing oversized base64 URI still folds the blob while keeping code anchors.
+	var codeWithURI strings.Builder
+	codeWithURI.WriteString("package assets\n\n")
+	codeWithURI.WriteString("const LogoDataURI = \"data:image/svg+xml;base64," + strings.Repeat("PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPg==", 60) + "\"\n\n")
+	for i := 0; i < 36; i++ {
+		fmt.Fprintf(&codeWithURI, "func Helper%02d(x int) int {\n\treturn x + %d\n}\n", i, i)
+	}
+	cOut, cOrig, cComp, cChanged := distillToolResultDeterministic(codeWithURI.String(), "o200k_base", "epoch")
+	if !cChanged || cComp >= cOrig {
+		t.Fatalf("expected code+base64 distillation to save tokens: changed=%v %d->%d", cChanged, cOrig, cComp)
+	}
+	if !strings.Contains(cOut, "base64 data URI]") || !strings.Contains(cOut, "const LogoDataURI = \"data:image/svg+xml;base64,[Babel omitted ") {
+		t.Fatalf("expected LogoDataURI blob folded cleanly inside code output:\n%s", cOut)
+	}
+	if cOut2, _, _, ch2 := distillToolResultDeterministic(cOut, "o200k_base", "epoch"); ch2 || cOut2 != cOut {
+		t.Fatalf("code+base64 distillation not idempotent: ch2=%v", ch2)
+	}
+
+	// 4) Negative tests: short base64 example (< 1024 chars) & normal prose with `data:` must NOT be folded as base64 URIs.
+	shortExample := "const tinyPng = \"data:image/png;base64," + strings.Repeat("AAAA", 100) + "\";\n" +
+		"// metadata:image/png;base64," + strings.Repeat("BBBB", 400) + "\n"
+	if hasFoldableBase64DataURI(shortExample) {
+		t.Fatalf("short <1024 data URI or non-data identifier must not trigger hasFoldableBase64DataURI")
+	}
+	if got, cnt, _ := foldOversizedBase64DataURIs(shortExample); cnt != 0 || got != shortExample {
+		t.Fatalf("short <1024 data URI must remain untouched, got cnt=%d", cnt)
+	}
+
+	// 5) Git diff containing an added oversized base64 data URI line folds the blob cleanly.
+	var diffWithB64 strings.Builder
+	diffWithB64.WriteString("diff --git a/assets/icon.ts b/assets/icon.ts\n")
+	diffWithB64.WriteString("index 1234567..89abcde 100644\n")
+	diffWithB64.WriteString("--- a/assets/icon.ts\n")
+	diffWithB64.WriteString("+++ b/assets/icon.ts\n")
+	diffWithB64.WriteString("@@ -1,2 +1,3 @@\n")
+	diffWithB64.WriteString(" export const name = 'icon';\n")
+	diffWithB64.WriteString("+export const icon = \"data:image/png;base64," + b64Img + "\";\n")
+	dOut, dOrig, dComp, dChanged := distillToolResultDeterministic(diffWithB64.String(), "o200k_base", "epoch")
+	if !dChanged || dComp >= dOrig || !strings.Contains(dOut, "[Babel omitted 2880 chars base64 data URI]") {
+		t.Fatalf("expected git diff with oversized base64 URI to fold blob cleanly: changed=%v %d->%d\n%s", dChanged, dOrig, dComp, dOut)
+	}
+}
