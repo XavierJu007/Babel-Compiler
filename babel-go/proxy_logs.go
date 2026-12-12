@@ -786,10 +786,6 @@ var secretPatterns = []struct {
 	},
 }
 
-func isRE2SpaceOrVert(b byte) bool {
-	return isRE2Space(b) || b == '\v'
-}
-
 func hasURLUserinfoSecretCandidate(s string) bool {
 	if len(s) < 5 {
 		return false
@@ -809,7 +805,7 @@ func hasURLUserinfoSecretCandidate(s string) bool {
 				}
 				break
 			}
-			if b == '/' || b == '"' || b == '\'' || isRE2SpaceOrVert(b) {
+			if b == '/' || b == '"' || b == '\'' || isRE2Space(b) {
 				break
 			}
 			hasUserinfo = true
@@ -864,7 +860,7 @@ func hasGeminiQuerySecretCandidate(s string) bool {
 		eq := off + idx
 		if eq >= 4 && eq+1 < len(s) {
 			next := s[eq+1]
-			if next != '&' && next != '"' && next != '\'' && !isRE2SpaceOrVert(next) {
+			if next != '&' && next != '"' && next != '\'' && !isRE2Space(next) {
 				minStart := eq - 22
 				if minStart < 0 {
 					minStart = 0

@@ -543,6 +543,8 @@ func TestProxyLogsQuerySecretPrecheckParityAndZeroAlloc(t *testing.T) {
 		"https://host.example/path?secret=s1&sig=s2&signature=s3&password=p1&credential=c1",
 		"https://host.example/path?\u212aey=kelvin_val&\u017fecret=longs_val",
 		"https://host.example/path?key=&token=\"\"&sig=''",
+		"https://user\vpass@example.com",
+		"https://host.example/path?key=\vsecret123",
 	}
 	for i, c := range cases {
 		if got, want := redactURLQuerySecretFast(c), redactURLQuerySecret(c); got != want {
