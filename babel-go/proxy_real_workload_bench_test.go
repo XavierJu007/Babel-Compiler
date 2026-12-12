@@ -1160,11 +1160,12 @@ func runRealWorkloadDeterministic(protocol, distillMode string, compressToolDesc
 		tokenEncoding:            encoding,
 	}, &blocks, &estOrig, &estComp)
 
+	handledToolDescs := compressToolDescs && hasCollectedToolDescriptionBlocks(blocks)
 	_, _, _, toolCompacted, toolDistilled := compileProxyBlocksWithPolicy(
 		context.Background(), adapter.protocol, blocks, profile, dialect, nil, &cfg, &logIDs, &estOrig, &estComp, false, false, nil,
 	)
 	_, _, _, _, _ = compactUnprotectedToolSchemasDetailsWithOptions(
-		adapter.protocol, payload, true, compressToolDescs, encoding, false,
+		adapter.protocol, payload, true, compressToolDescs && !handledToolDescs, encoding, false,
 	)
 
 	rawAfter, err := marshalProxyValue(payload)

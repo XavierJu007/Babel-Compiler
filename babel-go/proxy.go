@@ -974,6 +974,7 @@ type proxyTextBlock struct {
 	apply                func(string)
 	localOnly            bool
 	distillMode          string
+	skipLocalCompress    bool
 	minRunes             int
 	precompiled          string
 	precompiledOrigTok   int
@@ -997,12 +998,13 @@ type proxyRoleSaving struct {
 }
 
 type proxyBlockDedupKey struct {
-	localOnly   bool
-	distillMode string
-	minRunes    int
-	kwKey       string
-	precompiled string
-	text        string
+	localOnly         bool
+	distillMode       string
+	skipLocalCompress bool
+	minRunes          int
+	kwKey             string
+	precompiled       string
+	text              string
 }
 
 func translatePrecompiledToolResultBlock(protocol string, b proxyTextBlock, p Profile, dialect Dialect, domains []string, dryRun bool) proxyBlockResult {
@@ -1084,6 +1086,10 @@ func runProxyBlockTranslationsWithPolicy(ctx context.Context, protocol string, b
 			return translatePrecompiledToolResultBlock(protocol, b, p, dialect, domains, dryRun)
 		}
 		if b.localOnly {
+			if b.skipLocalCompress {
+				tok := countProxyTokens(b.text, p.TokenEncoding)
+				return proxyBlockResult{compiled: b.text, origTok: tok, compTok: tok}
+			}
 			comp, id, oTok, cTok, compacted, distilled := translateToolResultBlockWithMode(ctx, protocol, b.role, b.text, p, dialect, domains, b.reqKeywords, b.distillMode, dryRun)
 			return proxyBlockResult{compiled: comp, logID: id, origTok: oTok, compTok: cTok, toolCompacted: compacted, toolDistilled: distilled}
 		}
@@ -1208,7 +1214,7 @@ func compileProxyBlocksWithPolicy(ctx context.Context, protocol string, blocks [
 				sort.Strings(kws)
 				kwKey = strings.Join(kws, "\x00")
 			}
-			key := proxyBlockDedupKey{localOnly: b.localOnly, distillMode: b.distillMode, minRunes: b.minRunes, kwKey: kwKey, precompiled: b.precompiled, text: b.text}
+			key := proxyBlockDedupKey{localOnly: b.localOnly, distillMode: b.distillMode, skipLocalCompress: b.skipLocalCompress, minRunes: b.minRunes, kwKey: kwKey, precompiled: b.precompiled, text: b.text}
 			if gIdx, exists := groupIdxByKey[key]; exists {
 				if groups[gIdx].rep.role == "user" && b.role != "user" {
 					groups[gIdx].rep.role = b.role
@@ -1624,11 +1630,13 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	}, &blocks, &estOrigTotal, &estCompTotal)
 
 	var pendingRoleSavings []proxyRoleSaving
+	handledToolDescs := compressToolDescs && hasCollectedToolDescriptionBlocks(blocks)
 	mutated, origTokens, savedTokens, pendingToolCompacted, pendingToolDistilled := compileProxyBlocksWithPolicy(compileCtx, adapter.protocol, blocks, p, dialect, domains, &cfg, &logIDs, &estOrigTotal, &estCompTotal, dryRun, autoRepairLiterals, &pendingRoleSavings)
 	if policy.LocalFastPath && compileCtx.Err() == nil {
+		compactSchemaDescs := compressToolDescs && !handledToolDescs
 		wantToolsLogJSON := len(logIDs) == 0 && payload["tools"] != nil
 		if !dryRun {
-			if schemaOrig, schemaSaved, origToolsJSON, compToolsJSON, ok := compactUnprotectedToolSchemasDetailsWithOptions(adapter.protocol, payload, skipCache, compressToolDescs, p.TokenEncoding, wantToolsLogJSON); ok && schemaSaved > 0 {
+			if schemaOrig, schemaSaved, origToolsJSON, compToolsJSON, ok := compactUnprotectedToolSchemasDetailsWithOptions(adapter.protocol, payload, skipCache, compactSchemaDescs, p.TokenEncoding, wantToolsLogJSON); ok && schemaSaved > 0 {
 				mutated = true
 				origTokens += schemaOrig
 				savedTokens += schemaSaved
@@ -1654,7 +1662,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 					logIDs = append(logIDs, schemaLogID)
 				}
 			}
-		} else if schemaOrig, schemaSaved, origToolsJSON := estimateUnprotectedToolSchemasDetailsWithOptions(adapter.protocol, payload, skipCache, compressToolDescs, p.TokenEncoding, wantToolsLogJSON); schemaSaved > 0 {
+		} else if schemaOrig, schemaSaved, origToolsJSON := estimateUnprotectedToolSchemasDetailsWithOptions(adapter.protocol, payload, skipCache, compactSchemaDescs, p.TokenEncoding, wantToolsLogJSON); schemaSaved > 0 {
 			origTokens += schemaOrig
 			savedTokens += schemaSaved
 			if wantToolsLogJSON && origToolsJSON != "" {

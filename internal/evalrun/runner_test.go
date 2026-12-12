@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -645,4 +646,51 @@ func TestWriteNewJSONLOutputCleansUpPartialFileOnError(t *testing.T) {
 			t.Fatalf("existing file altered: data=%q err=%v", string(raw), readErr)
 		}
 	})
+}
+
+func TestRunLiveAndPipelineReuseKeepAliveTransport(t *testing.T) {
+	for _, mode := range []string{"compile", "pipeline"} {
+		t.Run(mode, func(t *testing.T) {
+			var newConns atomic.Int64
+			var reqs atomic.Int64
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reqs.Add(1)
+				readRunnerRequest(t, r)
+				switch r.URL.Path {
+				case "/api/compile":
+					writeRecord(w, Record{"compiled": "short", "strategy": "local", "stats": runnerStats()})
+				case "/api/validate":
+					writeRecord(w, runnerReceipt("passed"))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+				if st == http.StateNew {
+					newConns.Add(1)
+				}
+			}
+			srv.Start()
+			defer srv.Close()
+
+			path := filepath.Join(t.TempDir(), mode+".jsonl")
+			code, _, stderr := invokeRunner(t,
+				"--live", mode,
+				"--endpoint", srv.URL,
+				"--profile", "default",
+				"--limit", "3",
+				"--max-requests", "6",
+				"--output", path,
+			)
+			if code != 0 || stderr != "" {
+				t.Fatalf("runner %s failed: code=%d stderr=%s", mode, code, stderr)
+			}
+			if reqs.Load() < 3 {
+				t.Fatalf("expected >= 3 requests, got %d", reqs.Load())
+			}
+			if got := newConns.Load(); got != 1 {
+				t.Fatalf("expected 1 keep-alive connection for %s across %d requests, got %d", mode, reqs.Load(), got)
+			}
+		})
+	}
 }

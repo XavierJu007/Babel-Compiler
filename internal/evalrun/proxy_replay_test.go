@@ -1013,8 +1013,8 @@ func TestRealBinaryWave16CodingAgentReplay(t *testing.T) {
 	if checks, _ := integer(summary["cache_prefix_checks"]); checks != 9 {
 		t.Fatalf("expected 9 cache_prefix_checks (5 anth + 2 resp + 2 gem), got %v", summary["cache_prefix_checks"])
 	}
-	if adopted, _ := integer(summary["adopted_turns"]); adopted < 6 {
-		t.Fatalf("expected >=6 adopted_turns across Wave 16 coding-agent + cached sessions, got %v", summary["adopted_turns"])
+	if adopted, _ := integer(summary["adopted_turns"]); adopted < 4 {
+		t.Fatalf("expected >=4 adopted_turns across Wave 16 coding-agent + cached sessions, got %v", summary["adopted_turns"])
 	}
 	if savedTok, _ := integer(summary["total_saved_tokens"]); savedTok <= 0 {
 		t.Fatalf("expected positive total_saved_tokens, got %v", summary["total_saved_tokens"])
@@ -1035,6 +1035,7 @@ func TestRealBinaryWave16CodingAgentReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	var anthT5Adopted, oaT2Adopted bool
+	anthPreEpochPassthrough := make(map[int64]bool, 3)
 	for _, line := range bytes.Split(bytes.TrimSpace(rawLog), []byte("\n")) {
 		rec, decErr := DecodeRecord(line)
 		if decErr != nil {
@@ -1047,6 +1048,12 @@ func TestRealBinaryWave16CodingAgentReplay(t *testing.T) {
 		turn, _ := integer(rec["turn"])
 		status := textValue(rec["babel_status"])
 		saved, _ := integer(rec["header_saved_tokens"])
+		if sid == "wave16-coding-anthropic-5t" && turn >= 2 && turn <= 4 {
+			if status == "adopted" || saved != 0 {
+				t.Fatalf("expected Anthropic pre-epoch turn %d not to adopt with 0 saved tokens, got status=%q saved=%d", turn, status, saved)
+			}
+			anthPreEpochPassthrough[turn] = true
+		}
 		if sid == "wave16-coding-anthropic-5t" && turn == 5 && status == "adopted" && saved > 0 {
 			anthT5Adopted = true
 		}
@@ -1054,8 +1061,8 @@ func TestRealBinaryWave16CodingAgentReplay(t *testing.T) {
 			oaT2Adopted = true
 		}
 	}
-	if !anthT5Adopted || !oaT2Adopted {
-		t.Fatalf("expected both Anthropic turn 5 and OpenAI turn 2 Wave 16 sessions to adopt cleanly: anthT5=%v oaT2=%v", anthT5Adopted, oaT2Adopted)
+	if len(anthPreEpochPassthrough) != 3 || !anthT5Adopted || !oaT2Adopted {
+		t.Fatalf("expected Anthropic turns 2-4 passthrough and turn 5 + OpenAI turn 2 adopted cleanly: preEpoch=%v anthT5=%v oaT2=%v", anthPreEpochPassthrough, anthT5Adopted, oaT2Adopted)
 	}
 
 	// 2) Replay against a capturing upstream to verify the real compiled binary preserved
@@ -1099,6 +1106,24 @@ func TestRealBinaryWave16CodingAgentReplay(t *testing.T) {
 
 	capMu.Lock()
 	defer capMu.Unlock()
+	expectedPreEpoch := [][]string{
+		2: {gitDiffOut, lsTreeOut},
+		3: {gitDiffOut, lsTreeOut, testRunnerOut},
+		4: {gitDiffOut, lsTreeOut, testRunnerOut, mdTableOut},
+	}
+	for _, turn := range []int{2, 3, 4} {
+		preDoc, decErr := DecodeRecord(capPayloads[fmt.Sprintf("wave16-coding-anthropic-5t\x00%d", turn)])
+		if decErr != nil {
+			t.Fatalf("decode captured anthropic pre-epoch turn %d: %v", turn, decErr)
+		}
+		preMsgs := array(preDoc["messages"])
+		for idx, wantOut := range expectedPreEpoch[turn] {
+			gotOut := textValue(object(array(object(preMsgs[idx*2+1])["content"])[0])["content"])
+			if gotOut != wantOut {
+				t.Fatalf("real binary anthropic epoch turn %d batch[%d] mutated before epoch commit", turn, idx)
+			}
+		}
+	}
 	anthDoc, err := DecodeRecord(capPayloads["wave16-coding-anthropic-5t\x005"])
 	if err != nil {
 		t.Fatalf("decode captured anthropic turn 5: %v", err)

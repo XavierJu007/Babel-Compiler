@@ -112,10 +112,10 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 			anthTurns := anthropicLogicalTurns(msgs)
 			protectedToolTurns := protectedIndicesFromLogicalTurns(anthTurns, opts.keepRecentTurns())
 			toolTurnNums := toolTurnNumbersFromLogicalTurns(anthTurns)
-			toolTracker := newProxyToolResultTracker(opts.compressToolResults)
+			toolTracker := newProxyToolResultTrackerWithMode(opts.compressToolResults, opts.toolResultDistill)
 			callNames := make(map[string]string)
 			slotGroup := 0
-			distillableToolTurns := distillableIndicesFromLogicalTurns(anthTurns, protectedToolTurns, lastCachedMsgIdx, opts.toolResultDistill)
+			distillableToolEpochs := distillableEpochsFromLogicalTurns(anthTurns, protectedToolTurns, lastCachedMsgIdx, opts.toolResultDistill)
 			for i, m := range msgs {
 				if opts.ctx != nil && opts.ctx.Err() != nil {
 					return
@@ -185,14 +185,16 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 								toolName := callNames[callID]
 								turnNum := toolTurnNums[i]
 								if opts.compressToolResults && i > lastCachedMsgIdx && !msgLevelCached && j > lastCachedPartIdx && !protectedToolTurns[i] {
+									epoch := distillableToolEpochs[i]
 									distillMode := ""
-									if distillableToolTurns[i] {
+									if epoch > 0 {
 										distillMode = opts.toolResultDistill
 									}
+									skipLocal := opts.toolResultDistill == "epoch" && epoch == 0
 									switch tc := partMap["content"].(type) {
 									case string:
 										target := partMap
-										appendProxyToolResultBlockWithTracker(blocks, toolTracker, tc, opts.tokenEncoding, distillMode, turnNum, slotGroup, callID, toolName, func(v string) { target["content"] = v }, estOrig, estComp)
+										appendProxyToolResultBlockWithEpoch(blocks, toolTracker, tc, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { target["content"] = v }, estOrig, estComp)
 									case []any:
 										for _, sub := range tc {
 											if subMap, ok := sub.(map[string]any); ok && subMap["type"] == "text" {
@@ -206,7 +208,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 												}
 												if txt, ok := subMap["text"].(string); ok {
 													target := subMap
-													appendProxyToolResultBlockWithTracker(blocks, toolTracker, txt, opts.tokenEncoding, distillMode, turnNum, slotGroup, callID, toolName, func(v string) { target["text"] = v }, estOrig, estComp)
+													appendProxyToolResultBlockWithEpoch(blocks, toolTracker, txt, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { target["text"] = v }, estOrig, estComp)
 												}
 											}
 										}

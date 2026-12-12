@@ -154,14 +154,25 @@ func LoadParityCases(path string) ([]Record, string, error) {
 	return rows, hex.EncodeToString(hash[:]), nil
 }
 
+func containsParityText(haystack, lowerHaystack, needle string, exactCase bool) bool {
+	if exactCase {
+		return strings.Contains(haystack, needle)
+	}
+	return strings.Contains(lowerHaystack, strings.ToLower(needle))
+}
+
 // EvaluateParityChecks validates a consumer LLM answer against deterministic expected checks.
 func EvaluateParityChecks(checks Record, responseText string) []string {
 	var failures []string
-	lower := strings.ToLower(responseText)
+	exactCase, _ := checks["exact_case"].(bool)
+	var lower string
+	if !exactCase {
+		lower = strings.ToLower(responseText)
+	}
 	if req := array(checks["must_contain_all"]); len(req) > 0 {
 		for _, item := range req {
 			needle := textValue(item)
-			if !strings.Contains(lower, strings.ToLower(needle)) {
+			if !containsParityText(responseText, lower, needle, exactCase) {
 				failures = append(failures, "missing_required:"+needle)
 			}
 		}
@@ -169,7 +180,7 @@ func EvaluateParityChecks(checks Record, responseText string) []string {
 	if anyList := array(checks["must_contain_any"]); len(anyList) > 0 {
 		matched := false
 		for _, item := range anyList {
-			if strings.Contains(lower, strings.ToLower(textValue(item))) {
+			if containsParityText(responseText, lower, textValue(item), exactCase) {
 				matched = true
 				break
 			}
@@ -181,7 +192,7 @@ func EvaluateParityChecks(checks Record, responseText string) []string {
 	if forbid := array(checks["must_not_contain"]); len(forbid) > 0 {
 		for _, item := range forbid {
 			needle := textValue(item)
-			if strings.Contains(lower, strings.ToLower(needle)) {
+			if containsParityText(responseText, lower, needle, exactCase) {
 				failures = append(failures, "forbidden_present:"+needle)
 			}
 		}
@@ -189,7 +200,6 @@ func EvaluateParityChecks(checks Record, responseText string) []string {
 	jsonOnly, _ := checks["json_only"].(bool)
 	expectedFields := object(checks["json_fields"])
 	if jsonOnly || len(expectedFields) > 0 {
-		exactCase, _ := checks["exact_case"].(bool)
 		var parsed Record
 		if jsonOnly {
 			trimmed := strings.TrimSpace(responseText)
@@ -324,6 +334,12 @@ func validateConsumerChatEndpoint(raw string) (string, error) {
 }
 
 func requestConsumerChat(chatURL, model, apiKey, systemPrompt, userInput string, timeout time.Duration) (int, Record, string) {
+	client, closeIdle := newDirectHTTPClient(timeout)
+	defer closeIdle()
+	return requestConsumerChatWithClient(client, chatURL, model, apiKey, systemPrompt, userInput)
+}
+
+func requestConsumerChatWithClient(client *http.Client, chatURL, model, apiKey, systemPrompt, userInput string) (int, Record, string) {
 	payload := Record{
 		"model":       model,
 		"temperature": 0,
@@ -343,16 +359,6 @@ func requestConsumerChat(chatURL, model, apiKey, systemPrompt, userInput string,
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	defer transport.CloseIdleConnections()
-	client := &http.Client{
-		Timeout:   timeout,
-		Transport: transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, Record{"response_error": "transport_error"}, ""
@@ -620,6 +626,9 @@ func runLiveParity(o parityOptions, consumerChatURL, consumerKey string, cases [
 		}
 	}
 
+	client, closeIdle := newDirectHTTPClient(o.timeout)
+	defer closeIdle()
+
 	runOneCase := func(c Record) parityCaseOutcome {
 		checks := object(c["expected_checks"])
 		sysPrompt := textValue(c["system_prompt"])
@@ -664,7 +673,7 @@ func runLiveParity(o parityOptions, consumerChatURL, consumerKey string, cases [
 			compilePayload["token_encoding"] = o.tokenEncoding
 		}
 		cStart := time.Now()
-		cStatus, cBody := requestJSON(o.endpoint+"/api/compile", compilePayload, o.timeout)
+		cStatus, cBody := requestJSONWithClient(client, o.endpoint+"/api/compile", compilePayload)
 		cElapsed := elapsed(cStart)
 		out.compileElapsedMS = cElapsed * 1000.0
 		out.hasCompileSample = true
@@ -704,7 +713,7 @@ func runLiveParity(o parityOptions, consumerChatURL, consumerKey string, cases [
 			return out
 		}
 		bStart := time.Now()
-		bStatus, bBody, bText := requestConsumerChat(consumerChatURL, o.consumerModel, consumerKey, sysPrompt, userInput, o.timeout)
+		bStatus, bBody, bText := requestConsumerChatWithClient(client, consumerChatURL, o.consumerModel, consumerKey, sysPrompt, userInput)
 		bElapsed := elapsed(bStart)
 		if bStatus == http.StatusOK && bText != "" {
 			origDone = true
@@ -738,7 +747,7 @@ func runLiveParity(o parityOptions, consumerChatURL, consumerKey string, cases [
 			rec["compiled_run"] = Record{"result": "not_run", "skip_reason": "budget_exhausted"}
 		} else {
 			kStart := time.Now()
-			kStatus, kBody, kText := requestConsumerChat(consumerChatURL, o.consumerModel, consumerKey, compiledText, userInput, o.timeout)
+			kStatus, kBody, kText := requestConsumerChatWithClient(client, consumerChatURL, o.consumerModel, consumerKey, compiledText, userInput)
 			kElapsed := elapsed(kStart)
 			if kStatus == http.StatusOK && kText != "" {
 				compDone = true

@@ -94,12 +94,12 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 			openAITurns := openAIChatLogicalTurns(msgs)
 			protectedToolTurns := protectedIndicesFromLogicalTurns(openAITurns, opts.keepRecentTurns())
 			toolTurnNums := toolTurnNumbersFromLogicalTurns(openAITurns)
-			toolTracker := newProxyToolResultTracker(opts.compressToolResults && !cacheKeyProtected)
+			toolTracker := newProxyToolResultTrackerWithMode(opts.compressToolResults && !cacheKeyProtected, opts.toolResultDistill)
 			callNames := make(map[string]string)
 			slotGroup := 0
-			var distillableToolTurns map[int]bool
+			var distillableToolEpochs map[int]int
 			if !cacheKeyProtected {
-				distillableToolTurns = distillableIndicesFromLogicalTurns(openAITurns, protectedToolTurns, lastCachedMsgIdx, opts.toolResultDistill)
+				distillableToolEpochs = distillableEpochsFromLogicalTurns(openAITurns, protectedToolTurns, lastCachedMsgIdx, opts.toolResultDistill)
 			}
 			for i, m := range msgs {
 				if opts.ctx != nil && opts.ctx.Err() != nil {
@@ -134,14 +134,16 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 						toolName := callNames[callID]
 						turnNum := toolTurnNums[i]
 						if opts.compressToolResults && !cacheKeyProtected && i > lastCachedMsgIdx && !protectedToolTurns[i] {
+							epoch := distillableToolEpochs[i]
 							distillMode := ""
-							if distillableToolTurns[i] {
+							if epoch > 0 {
 								distillMode = opts.toolResultDistill
 							}
+							skipLocal := opts.toolResultDistill == "epoch" && epoch == 0
 							switch tc := msgMap["content"].(type) {
 							case string:
 								target := msgMap
-								appendProxyToolResultBlockWithTracker(blocks, toolTracker, tc, opts.tokenEncoding, distillMode, turnNum, slotGroup, callID, toolName, func(v string) { target["content"] = v }, estOrig, estComp)
+								appendProxyToolResultBlockWithEpoch(blocks, toolTracker, tc, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { target["content"] = v }, estOrig, estComp)
 							case []any:
 								for _, part := range tc {
 									if partMap, ok := part.(map[string]any); ok && partMap["type"] == "text" {
@@ -155,7 +157,7 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 										}
 										if txt, ok := partMap["text"].(string); ok {
 											target := partMap
-											appendProxyToolResultBlockWithTracker(blocks, toolTracker, txt, opts.tokenEncoding, distillMode, turnNum, slotGroup, callID, toolName, func(v string) { target["text"] = v }, estOrig, estComp)
+											appendProxyToolResultBlockWithEpoch(blocks, toolTracker, txt, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { target["text"] = v }, estOrig, estComp)
 										}
 									}
 								}

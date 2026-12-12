@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -356,11 +357,12 @@ func protectedGeminiToolIndices(contents []any, keepRecent int) map[int]bool {
 	return protectedIndicesFromLogicalTurns(geminiLogicalTurns(contents), keepRecent)
 }
 
-// distillableIndicesFromLogicalTurns selects historical tool batches eligible for
-// structural distillation. In "epoch" mode it only freezes batches in completed
-// multiples of toolResultDistillEpoch (4 batches) so the upstream prompt-cache prefix
-// stays byte-stable for several turns between epoch commits.
-func distillableIndicesFromLogicalTurns(turns []logicalToolTurn, protected map[int]bool, lastCachedIdx int, mode string) map[int]bool {
+// distillableEpochsFromLogicalTurns selects historical tool batches eligible for
+// structural distillation and maps each eligible message/input index to its 1-based
+// epoch number. In "epoch" mode it only freezes batches in completed multiples of
+// toolResultDistillEpoch (4 batches) so the upstream prompt-cache prefix stays
+// byte-stable across turns between epoch commits.
+func distillableEpochsFromLogicalTurns(turns []logicalToolTurn, protected map[int]bool, lastCachedIdx int, mode string) map[int]int {
 	if (mode != "epoch" && mode != "aggressive") || len(turns) == 0 {
 		return nil
 	}
@@ -390,11 +392,27 @@ func distillableIndicesFromLogicalTurns(turns []logicalToolTurn, protected map[i
 	if cutoff <= 0 {
 		return nil
 	}
-	distillable := make(map[int]bool, cutoff*2)
-	for _, batch := range oldBatches[:cutoff] {
-		for _, idx := range batch.indices {
-			distillable[idx] = true
+	distillable := make(map[int]int, cutoff*2)
+	for batchIdx, batch := range oldBatches[:cutoff] {
+		epochNum := 1
+		if mode == "epoch" {
+			epochNum = (batchIdx / toolResultDistillEpoch) + 1
 		}
+		for _, idx := range batch.indices {
+			distillable[idx] = epochNum
+		}
+	}
+	return distillable
+}
+
+func distillableIndicesFromLogicalTurns(turns []logicalToolTurn, protected map[int]bool, lastCachedIdx int, mode string) map[int]bool {
+	epochs := distillableEpochsFromLogicalTurns(turns, protected, lastCachedIdx, mode)
+	if len(epochs) == 0 {
+		return nil
+	}
+	distillable := make(map[int]bool, len(epochs))
+	for idx := range epochs {
+		distillable[idx] = true
 	}
 	return distillable
 }
@@ -426,20 +444,30 @@ type proxyToolResultOccur struct {
 	toolName    string
 	blockIdx    int
 	distillMode string
+	epoch       int
 }
 
 type proxyToolResultTracker struct {
-	occurs []proxyToolResultOccur
+	distillMode string
+	occurs      []proxyToolResultOccur
 }
 
 func newProxyToolResultTracker(enabled bool) *proxyToolResultTracker {
+	return newProxyToolResultTrackerWithMode(enabled, "")
+}
+
+func newProxyToolResultTrackerWithMode(enabled bool, distillMode string) *proxyToolResultTracker {
 	if !enabled {
 		return nil
 	}
-	return &proxyToolResultTracker{}
+	return &proxyToolResultTracker{distillMode: distillMode}
 }
 
 func (t *proxyToolResultTracker) record(text string, turnIndex, slotGroup int, callID, toolName, distillMode string, blockIdx int) {
+	t.recordWithEpoch(text, turnIndex, slotGroup, callID, toolName, distillMode, 0, blockIdx)
+}
+
+func (t *proxyToolResultTracker) recordWithEpoch(text string, turnIndex, slotGroup int, callID, toolName, distillMode string, epoch, blockIdx int) {
 	if t == nil || len(text) < minToolResultCompressRunes {
 		return
 	}
@@ -452,6 +480,7 @@ func (t *proxyToolResultTracker) record(text string, turnIndex, slotGroup int, c
 		toolName:    toolName,
 		blockIdx:    blockIdx,
 		distillMode: distillMode,
+		epoch:       epoch,
 	})
 }
 
@@ -472,8 +501,87 @@ func formatDuplicateToolResultTarget(occ proxyToolResultOccur) string {
 	}
 }
 
+func applyDuplicateBackRef(blocks *[]proxyTextBlock, occ, anchor proxyToolResultOccur, anchorIsEarlier bool, encoding string) {
+	if occ.blockIdx < 0 || occ.blockIdx >= len(*blocks) {
+		return
+	}
+	if anchor.turnIndex == occ.turnIndex && anchor.slotGroup == occ.slotGroup {
+		return
+	}
+	targetRef := formatDuplicateToolResultTarget(anchor)
+	sumHex := hex.EncodeToString(occ.hash[:4])
+	lines := strings.Count(occ.text, "\n") + 1
+	bytesLen := len(occ.text)
+	distilled := occ.distillMode == "epoch" || occ.distillMode == "aggressive"
+	dirZH, dirEN := "较新", "newer"
+	if anchorIsEarlier {
+		dirZH, dirEN = "较早", "earlier"
+	}
+	var backRef string
+	if distilled {
+		backRef = fmt.Sprintf("[Babel 历史工具输出蒸馏：与%s %s 完全重复，已折叠为引用（原 %d 字节 / %d 行，sha256:%s）]",
+			dirZH, targetRef, bytesLen, lines, sumHex)
+	} else {
+		backRef = fmt.Sprintf("[Babel duplicate tool_result omitted: identical to %s %s (%d bytes, %d lines, sha256:%s)]",
+			dirEN, targetRef, bytesLen, lines, sumHex)
+	}
+	if len(occ.text)-len(backRef) < minToolResultDuplicateSavingsBytes {
+		return
+	}
+	origTok := countProxyTokens(occ.text, encoding)
+	compTok := countProxyTokens(backRef, encoding)
+	if origTok <= 0 || compTok >= origTok {
+		return
+	}
+	b := &(*blocks)[occ.blockIdx]
+	b.precompiled = backRef
+	b.precompiledOrigTok = origTok
+	b.precompiledCompTok = compTok
+	b.precompiledDistilled = distilled
+}
+
 func (t *proxyToolResultTracker) resolveDuplicates(blocks *[]proxyTextBlock, encoding string) {
 	if t == nil || len(t.occurs) < 2 || blocks == nil || len(*blocks) == 0 {
+		return
+	}
+	if t.distillMode == "epoch" {
+		// In epoch mode, process committed epochs in ascending order (epoch 1, 2, ...)
+		// and newest->oldest within each epoch, ignoring uncommitted/keep_recent turns
+		// (epoch <= 0). Once an epoch establishes a canonical anchor, earlier epochs
+		// remain byte-for-byte immutable even when later turns or epochs repeat it.
+		committed := make([]int, 0, len(t.occurs))
+		for k, occ := range t.occurs {
+			if occ.epoch > 0 {
+				committed = append(committed, k)
+			}
+		}
+		if len(committed) < 2 {
+			return
+		}
+		sort.Slice(committed, func(i, j int) bool {
+			ei, ej := t.occurs[committed[i]].epoch, t.occurs[committed[j]].epoch
+			if ei != ej {
+				return ei < ej
+			}
+			return committed[i] > committed[j]
+		})
+		anchorByHash := make(map[[32]byte][]int, len(committed))
+		for _, k := range committed {
+			occ := t.occurs[k]
+			bucket := anchorByHash[occ.hash]
+			matchedAnchor := -1
+			for _, candIdx := range bucket {
+				if t.occurs[candIdx].text == occ.text {
+					matchedAnchor = candIdx
+					break
+				}
+			}
+			if matchedAnchor < 0 {
+				anchorByHash[occ.hash] = append(bucket, k)
+				continue
+			}
+			applyDuplicateBackRef(blocks, occ, t.occurs[matchedAnchor], matchedAnchor < k, encoding)
+		}
 		return
 	}
 	// Walk newest -> oldest so the newest identical copy is always kept intact,
@@ -493,39 +601,7 @@ func (t *proxyToolResultTracker) resolveDuplicates(blocks *[]proxyTextBlock, enc
 			newestByHash[occ.hash] = append(bucket, k)
 			continue
 		}
-		if occ.blockIdx < 0 || occ.blockIdx >= len(*blocks) {
-			continue
-		}
-		newest := t.occurs[matchedNewest]
-		if newest.turnIndex == occ.turnIndex && newest.slotGroup == occ.slotGroup {
-			continue
-		}
-		targetRef := formatDuplicateToolResultTarget(newest)
-		sumHex := hex.EncodeToString(occ.hash[:4])
-		lines := strings.Count(occ.text, "\n") + 1
-		bytesLen := len(occ.text)
-		distilled := occ.distillMode == "epoch" || occ.distillMode == "aggressive"
-		var backRef string
-		if distilled {
-			backRef = fmt.Sprintf("[Babel 历史工具输出蒸馏：与较新 %s 完全重复，已折叠为引用（原 %d 字节 / %d 行，sha256:%s）]",
-				targetRef, bytesLen, lines, sumHex)
-		} else {
-			backRef = fmt.Sprintf("[Babel duplicate tool_result omitted: identical to newer %s (%d bytes, %d lines, sha256:%s)]",
-				targetRef, bytesLen, lines, sumHex)
-		}
-		if len(occ.text)-len(backRef) < minToolResultDuplicateSavingsBytes {
-			continue
-		}
-		origTok := countProxyTokens(occ.text, encoding)
-		compTok := countProxyTokens(backRef, encoding)
-		if origTok <= 0 || compTok >= origTok {
-			continue
-		}
-		b := &(*blocks)[occ.blockIdx]
-		b.precompiled = backRef
-		b.precompiledOrigTok = origTok
-		b.precompiledCompTok = compTok
-		b.precompiledDistilled = distilled
+		applyDuplicateBackRef(blocks, occ, t.occurs[matchedNewest], false, encoding)
 	}
 }
 
@@ -576,22 +652,27 @@ func appendProxyToolResultBlockWithOptions(blocks *[]proxyTextBlock, text, encod
 }
 
 func appendProxyToolResultBlockWithTracker(blocks *[]proxyTextBlock, tracker *proxyToolResultTracker, text, encoding, distillMode string, turnIndex, slotGroup int, callID, toolName string, apply func(string), estOrig, estComp *int) {
+	appendProxyToolResultBlockWithEpoch(blocks, tracker, text, encoding, distillMode, 0, false, turnIndex, slotGroup, callID, toolName, apply, estOrig, estComp)
+}
+
+func appendProxyToolResultBlockWithEpoch(blocks *[]proxyTextBlock, tracker *proxyToolResultTracker, text, encoding, distillMode string, epoch int, skipLocalCompress bool, turnIndex, slotGroup int, callID, toolName string, apply func(string), estOrig, estComp *int) {
 	blockIdx := -1
 	if len(*blocks) < maxProxyCollectedBlocks && hasAtLeastRunes(strings.TrimSpace(text), minToolResultCompressRunes) {
 		blockIdx = len(*blocks)
 		*blocks = append(*blocks, proxyTextBlock{
-			role:        "tool_result",
-			text:        text,
-			apply:       apply,
-			localOnly:   true,
-			distillMode: distillMode,
+			role:              "tool_result",
+			text:              text,
+			apply:             apply,
+			localOnly:         true,
+			distillMode:       distillMode,
+			skipLocalCompress: skipLocalCompress,
 		})
 	} else {
 		t := countProxyTokens(text, encoding)
 		*estOrig += t
 		*estComp += t
 	}
-	tracker.record(text, turnIndex, slotGroup, callID, toolName, distillMode, blockIdx)
+	tracker.recordWithEpoch(text, turnIndex, slotGroup, callID, toolName, distillMode, epoch, blockIdx)
 }
 
 // appendProxyTextBlock 只把够长的文本加入编译队列；短文本按原文计入统计。
@@ -1111,26 +1192,209 @@ func visitToolTopLevelDescriptions(tools []any, skipCacheControl, stopOnFirst, m
 	return matched
 }
 
-func hasPrunableSingleToolWithOptions(rawTool any, compactDescs bool) bool {
-	if compactDescs && visitSingleToolTopLevelDescriptions(rawTool, true, false) {
-		return true
+func ensureClonedSchemaMap(orig, cloned map[string]any) map[string]any {
+	if cloned != nil {
+		return cloned
 	}
-	return visitSingleToolSchemas(rawTool, true, func(schema map[string]any) bool {
-		return hasPrunableJSONSchemaWithOptions(schema, compactDescs)
-	})
+	out := make(map[string]any, len(orig))
+	for k, v := range orig {
+		out[k] = v
+	}
+	return out
 }
 
-func pruneSingleToolWithOptions(rawTool any, compactDescs bool) bool {
-	mutated := false
-	if compactDescs && visitSingleToolTopLevelDescriptions(rawTool, false, true) {
-		mutated = true
+func pruneJSONSchemaCOW(node map[string]any, depth int, compactDescs bool) (map[string]any, bool) {
+	if node == nil || depth > maxSchemaTraversalDepth {
+		return node, false
 	}
-	if visitSingleToolSchemas(rawTool, false, func(schema map[string]any) bool {
-		return compactJSONSchemaLosslessWithOptions(schema, compactDescs)
-	}) {
-		mutated = true
+	var cloned map[string]any
+	if desc, ok := node["description"].(string); ok {
+		if strings.TrimSpace(desc) == "" {
+			cloned = ensureClonedSchemaMap(node, cloned)
+			delete(cloned, "description")
+		} else if compactDescs {
+			if trimmed, changed := localCompactToolDescription(desc); changed {
+				cloned = ensureClonedSchemaMap(node, cloned)
+				cloned["description"] = trimmed
+			}
+		}
 	}
-	return mutated
+	if ex, ok := node["examples"].([]any); ok && len(ex) == 0 {
+		cloned = ensureClonedSchemaMap(node, cloned)
+		delete(cloned, "examples")
+	}
+	if title, ok := node["title"].(string); ok && strings.TrimSpace(title) == "" {
+		cloned = ensureClonedSchemaMap(node, cloned)
+		delete(cloned, "title")
+	}
+	if format, ok := node["format"].(string); ok && strings.TrimSpace(format) == "" {
+		cloned = ensureClonedSchemaMap(node, cloned)
+		delete(cloned, "format")
+	}
+	if reqs, ok := node["required"].([]any); ok && len(reqs) == 0 {
+		cloned = ensureClonedSchemaMap(node, cloned)
+		delete(cloned, "required")
+	}
+	if allOf, ok := node["allOf"].([]any); ok && len(allOf) == 0 {
+		cloned = ensureClonedSchemaMap(node, cloned)
+		delete(cloned, "allOf")
+	}
+	for _, boolKey := range prunableFalseBoolSchemaKeys {
+		if v, ok := node[boolKey].(bool); ok && !v {
+			cloned = ensureClonedSchemaMap(node, cloned)
+			delete(cloned, boolKey)
+		}
+	}
+	for _, intKey := range prunableZeroIntSchemaKeys {
+		if isJSONZeroInt(node[intKey]) {
+			cloned = ensureClonedSchemaMap(node, cloned)
+			delete(cloned, intKey)
+		}
+	}
+	for _, mapKey := range prunableEmptyMapSchemaKeys {
+		if m, ok := node[mapKey].(map[string]any); ok && len(m) == 0 {
+			cloned = ensureClonedSchemaMap(node, cloned)
+			delete(cloned, mapKey)
+		}
+	}
+	if comment, ok := node["$comment"].(string); ok && strings.TrimSpace(comment) == "" {
+		cloned = ensureClonedSchemaMap(node, cloned)
+		delete(cloned, "$comment")
+	}
+
+	for _, mapKey := range schemaChildMapKeys {
+		if m, ok := node[mapKey].(map[string]any); ok && len(m) > 0 {
+			var clonedM map[string]any
+			for k, rawChild := range m {
+				if child, ok := rawChild.(map[string]any); ok {
+					if nextChild, ch := pruneJSONSchemaCOW(child, depth+1, compactDescs); ch {
+						clonedM = ensureClonedSchemaMap(m, clonedM)
+						clonedM[k] = nextChild
+					}
+				}
+			}
+			if clonedM != nil {
+				cloned = ensureClonedSchemaMap(node, cloned)
+				cloned[mapKey] = clonedM
+			}
+		}
+	}
+	if items, ok := node["items"].(map[string]any); ok {
+		if nextItems, ch := pruneJSONSchemaCOW(items, depth+1, compactDescs); ch {
+			cloned = ensureClonedSchemaMap(node, cloned)
+			cloned["items"] = nextItems
+		}
+	}
+	if addl, ok := node["additionalProperties"].(map[string]any); ok {
+		if nextAddl, ch := pruneJSONSchemaCOW(addl, depth+1, compactDescs); ch {
+			cloned = ensureClonedSchemaMap(node, cloned)
+			cloned["additionalProperties"] = nextAddl
+		}
+	}
+	for _, listKey := range schemaChildListKeys {
+		if list, ok := node[listKey].([]any); ok && len(list) > 0 {
+			var clonedList []any
+			for idx, rawItem := range list {
+				if itemMap, ok := rawItem.(map[string]any); ok {
+					if nextItem, ch := pruneJSONSchemaCOW(itemMap, depth+1, compactDescs); ch {
+						if clonedList == nil {
+							clonedList = make([]any, len(list))
+							copy(clonedList, list)
+						}
+						clonedList[idx] = nextItem
+					}
+				}
+			}
+			if clonedList != nil {
+				cloned = ensureClonedSchemaMap(node, cloned)
+				cloned[listKey] = clonedList
+			}
+		}
+	}
+
+	if cloned != nil {
+		return cloned, true
+	}
+	return node, false
+}
+
+func pruneSingleToolHolderCOW(holder map[string]any, schemaKeys []string, compactDescs bool) (map[string]any, bool) {
+	var cloned map[string]any
+	if compactDescs {
+		if desc, ok := holder["description"].(string); ok {
+			if trimmed, changed := localCompactToolDescription(desc); changed {
+				cloned = ensureClonedSchemaMap(holder, cloned)
+				cloned["description"] = trimmed
+			}
+		}
+	}
+	for _, schemaKey := range schemaKeys {
+		if schema, ok := holder[schemaKey].(map[string]any); ok {
+			if nextSchema, ch := pruneJSONSchemaCOW(schema, 0, compactDescs); ch {
+				cloned = ensureClonedSchemaMap(holder, cloned)
+				cloned[schemaKey] = nextSchema
+			}
+		}
+	}
+	if cloned != nil {
+		return cloned, true
+	}
+	return holder, false
+}
+
+func pruneSingleToolCOW(rawTool any, compactDescs bool) (any, bool) {
+	toolMap, ok := rawTool.(map[string]any)
+	if !ok {
+		return rawTool, false
+	}
+	if fnMap, ok := toolMap["function"].(map[string]any); ok {
+		nextFn, ch := pruneSingleToolHolderCOW(fnMap, []string{"parameters"}, compactDescs)
+		if !ch {
+			return rawTool, false
+		}
+		clonedTool := ensureClonedSchemaMap(toolMap, nil)
+		clonedTool["function"] = nextFn
+		return clonedTool, true
+	}
+	clonedTool, changed := pruneSingleToolHolderCOW(toolMap, topLevelToolSchemaKeys, compactDescs)
+	if !changed {
+		clonedTool = nil
+	}
+	for _, declKey := range functionDeclListKeys {
+		if decls, ok := toolMap[declKey].([]any); ok {
+			var clonedDecls []any
+			for idx, rawDecl := range decls {
+				declMap, ok := rawDecl.(map[string]any)
+				if !ok {
+					continue
+				}
+				if nextDecl, ch := pruneSingleToolHolderCOW(declMap, functionDeclSchemaKeys, compactDescs); ch {
+					if clonedDecls == nil {
+						clonedDecls = make([]any, len(decls))
+						copy(clonedDecls, decls)
+					}
+					clonedDecls[idx] = nextDecl
+				}
+			}
+			if clonedDecls != nil {
+				clonedTool = ensureClonedSchemaMap(toolMap, clonedTool)
+				clonedTool[declKey] = clonedDecls
+			}
+		}
+	}
+	if clonedTool != nil {
+		return clonedTool, true
+	}
+	return rawTool, false
+}
+
+func hasCollectedToolDescriptionBlocks(blocks []proxyTextBlock) bool {
+	for _, b := range blocks {
+		if strings.HasPrefix(b.role, "tool:") {
+			return true
+		}
+	}
+	return false
 }
 
 func cloneProxyJSONValue(v any) any {
@@ -1209,28 +1473,28 @@ func measurePrunedToolsDetailsWithOptions(tools []any, cloneFirst, skipCacheCont
 	if skipCacheControl {
 		startIdx = lastCachedToolIndex(tools) + 1
 	}
-	var modifiedIndices []int
+	type prunedEntry struct {
+		idx    int
+		pruned any
+	}
+	var modified []prunedEntry
 	for i := startIdx; i < len(tools); i++ {
-		if hasPrunableSingleToolWithOptions(tools[i], compactDescs) {
-			modifiedIndices = append(modifiedIndices, i)
+		if prunedTool, changed := pruneSingleToolCOW(tools[i], compactDescs); changed {
+			modified = append(modified, prunedEntry{idx: i, pruned: prunedTool})
 		}
 	}
-	if len(modifiedIndices) == 0 {
+	if len(modified) == 0 {
 		return 0, 0, "", "", false
 	}
-	// Always prune on cloned tool entries first and commit back to caller's slice only
-	// after verifying positive token savings, so zero-gain or errored measurements
-	// never mutate the outbound request or falsely mark it adopted.
+	// Copy-on-write pruning never mutates caller's slice until positive token
+	// savings are confirmed, so zero-gain or errored measurements leave the
+	// outbound request untouched.
 	if !wantJSON {
-		beforeSubset := make([]any, len(modifiedIndices))
-		afterSubset := make([]any, len(modifiedIndices))
-		for k, idx := range modifiedIndices {
-			beforeSubset[k] = tools[idx]
-			clonedTool := cloneProxyJSONValue(tools[idx])
-			if !pruneSingleToolWithOptions(clonedTool, compactDescs) {
-				return 0, 0, "", "", false
-			}
-			afterSubset[k] = clonedTool
+		beforeSubset := make([]any, len(modified))
+		afterSubset := make([]any, len(modified))
+		for k, entry := range modified {
+			beforeSubset[k] = tools[entry.idx]
+			afterSubset[k] = entry.pruned
 		}
 		beforeRaw, beforeErr := marshalProxyValue(beforeSubset)
 		if beforeErr != nil {
@@ -1247,8 +1511,8 @@ func measurePrunedToolsDetailsWithOptions(tools []any, cloneFirst, skipCacheCont
 			return 0, 0, "", "", false
 		}
 		if !cloneFirst {
-			for k, idx := range modifiedIndices {
-				tools[idx] = afterSubset[k]
+			for k, entry := range modified {
+				tools[entry.idx] = afterSubset[k]
 			}
 		}
 		return beforeTok, savedTok, "", "", true
@@ -1260,12 +1524,8 @@ func measurePrunedToolsDetailsWithOptions(tools []any, cloneFirst, skipCacheCont
 	}
 	cloned := make([]any, len(tools))
 	copy(cloned, tools)
-	for _, idx := range modifiedIndices {
-		clonedTool := cloneProxyJSONValue(tools[idx])
-		if !pruneSingleToolWithOptions(clonedTool, compactDescs) {
-			return 0, 0, "", "", false
-		}
-		cloned[idx] = clonedTool
+	for _, entry := range modified {
+		cloned[entry.idx] = entry.pruned
 	}
 	afterRaw, afterErr := marshalProxyValue(cloned)
 	if afterErr != nil {

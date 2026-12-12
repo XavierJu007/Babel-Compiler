@@ -246,11 +246,11 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 			gemTurns := geminiLogicalTurns(contents)
 			protectedToolTurns := protectedIndicesFromLogicalTurns(gemTurns, opts.keepRecentTurns())
 			toolTurnNums := toolTurnNumbersFromLogicalTurns(gemTurns)
-			toolTracker := newProxyToolResultTracker(opts.compressToolResults && !cachedProtected)
+			toolTracker := newProxyToolResultTrackerWithMode(opts.compressToolResults && !cachedProtected, opts.toolResultDistill)
 			slotGroup := 0
-			var distillableToolTurns map[int]bool
+			var distillableToolEpochs map[int]int
 			if !cachedProtected {
-				distillableToolTurns = distillableIndicesFromLogicalTurns(gemTurns, protectedToolTurns, -1, opts.toolResultDistill)
+				distillableToolEpochs = distillableEpochsFromLogicalTurns(gemTurns, protectedToolTurns, -1, opts.toolResultDistill)
 			}
 			for idx, rawItem := range contents {
 				if opts.ctx != nil && opts.ctx.Err() != nil {
@@ -284,15 +284,17 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 							}
 							sort.Strings(keys)
 							if opts.compressToolResults && !cachedProtected && !protectedToolTurns[idx] {
+								epoch := distillableToolEpochs[idx]
 								distillMode := ""
-								if distillableToolTurns[idx] {
+								if epoch > 0 {
 									distillMode = opts.toolResultDistill
 								}
+								skipLocal := opts.toolResultDistill == "epoch" && epoch == 0
 								for _, k := range keys {
 									if strVal, ok := respObj[k].(string); ok {
 										targetObj := respObj
 										fieldKey := k
-										appendProxyToolResultBlockWithTracker(blocks, toolTracker, strVal, opts.tokenEncoding, distillMode, turnNum, slotGroup, callID, toolName, func(v string) { targetObj[fieldKey] = v }, estOrig, estComp)
+										appendProxyToolResultBlockWithEpoch(blocks, toolTracker, strVal, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { targetObj[fieldKey] = v }, estOrig, estComp)
 									}
 								}
 							} else {

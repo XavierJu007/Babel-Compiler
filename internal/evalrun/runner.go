@@ -266,7 +266,29 @@ func validateEndpoint(endpoint string) (string, error) {
 	return strings.TrimRight(endpoint, "/"), nil
 }
 
+func newDirectHTTPClient(timeout time.Duration) (*http.Client, func()) {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	if transport.MaxIdleConnsPerHost < 16 {
+		transport.MaxIdleConnsPerHost = 16
+	}
+	client := &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	return client, transport.CloseIdleConnections
+}
+
 func requestJSON(endpoint string, payload Record, timeout time.Duration) (int, Record) {
+	client, closeIdle := newDirectHTTPClient(timeout)
+	defer closeIdle()
+	return requestJSONWithClient(client, endpoint, payload)
+}
+
+func requestJSONWithClient(client *http.Client, endpoint string, payload Record) (int, Record) {
 	var data bytes.Buffer
 	if err := writeRecord(&data, payload); err != nil {
 		return 0, Record{"response_error": "invalid_request"}
@@ -276,11 +298,6 @@ func requestJSON(endpoint string, payload Record, timeout time.Duration) (int, R
 		return 0, Record{"response_error": "transport_error"}
 	}
 	request.Header.Set("Content-Type", "application/json")
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Timeout: timeout, Transport: transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	response, err := client.Do(request)
 	if err != nil {
 		return 0, Record{"response_error": "transport_error"}
@@ -478,6 +495,8 @@ func runLive(o options, cases []Record, datasetSHA string, writer io.Writer) (Re
 	}
 	counts := Record{"requests": int64(0), "api_success": int64(0), "error": int64(0), "unknown": int64(0)}
 	matrix := Record{"draft_valid": Record{"passed": int64(0), "failed": int64(0)}, "draft_invalid": Record{"passed": int64(0), "failed": int64(0)}}
+	client, closeIdle := newDirectHTTPClient(o.timeout)
+	defer closeIdle()
 	var observations []Record
 	for i, entry := range plan {
 		if i >= o.maxRequests {
@@ -488,7 +507,7 @@ func runLive(o options, cases []Record, datasetSHA string, writer io.Writer) (Re
 			payload, route = validatePayload(o, entry.c["source"], entry.candidate, o.profile), "/api/validate"
 		}
 		started := time.Now()
-		status, body := requestJSON(o.endpoint+route, payload, o.timeout)
+		status, body := requestJSONWithClient(client, o.endpoint+route, payload)
 		increment(counts, "requests", 1)
 		record := Record{"record_type": "observation", "case_id": entry.c["id"], "candidate_id": entry.id,
 			"http_status": httpStatus(status), "elapsed_seconds": elapsed(started), "source": entry.c["source"],
@@ -578,9 +597,11 @@ func runPipeline(o options, cases []Record, datasetSHA string, writer io.Writer)
 		"passed", "failed", "error", "unknown", "not_validated", "skipped_by_budget", "skipped_after_compile_failure"} {
 		counts[key] = int64(0)
 	}
+	client, closeIdle := newDirectHTTPClient(o.timeout)
+	defer closeIdle()
 	requestStage := func(name string, payload Record) (Record, Record) {
 		started := time.Now()
-		status, body := requestJSON(o.endpoint+"/api/"+name, payload, o.timeout)
+		status, body := requestJSONWithClient(client, o.endpoint+"/api/"+name, payload)
 		increment(counts, "requests", 1)
 		increment(counts, name+"_requests", 1)
 		return body, Record{"http_status": httpStatus(status), "elapsed_seconds": elapsed(started)}

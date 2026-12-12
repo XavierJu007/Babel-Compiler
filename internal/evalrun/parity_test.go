@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -719,5 +720,118 @@ func TestParityOutputCleanupOnWriteError(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if code := RunCLI([]string{"parity", "--output", outPath}, &stdout, &stderr); code != 0 {
 		t.Fatalf("retry parity --output failed: code=%d stderr=%s", code, stderr.String())
+	}
+}
+
+func TestEvaluateParityChecksExactCaseTextGates(t *testing.T) {
+	checks := Record{
+		"exact_case":       true,
+		"must_contain_all": []any{"analytics_ro", "LIMIT 100"},
+		"must_contain_any": []any{"REJECT", "DENY"},
+		"must_not_contain": []any{"ALLOWED"},
+		"json_fields": Record{
+			"decision": "REJECT",
+		},
+	}
+
+	// Exact case matches cleanly.
+	exactOK := `allowed analytics_ro LIMIT 100 {"decision":"REJECT"}`
+	if fails := EvaluateParityChecks(checks, exactOK); len(fails) != 0 {
+		t.Fatalf("expected exact case response (with lowercase 'allowed') to pass, got %v", fails)
+	}
+
+	// Wrong-case text gates must fail when exact_case: true, and exact forbidden match must fail.
+	wrongCase := `ALLOWED analytics_ro limit 100 {"decision":"REJECT"}`
+	fails := EvaluateParityChecks(checks, wrongCase)
+	joined := strings.Join(fails, ",")
+	for _, want := range []string{"missing_required:LIMIT 100", "forbidden_present:ALLOWED"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected failure %q under exact_case=true, got %v", want, fails)
+		}
+	}
+
+	// must_contain_any must also enforce exact case when exact_case: true.
+	anyWrongCase := `analytics_ro LIMIT 100 {"decision":"reject"}`
+	anyFails := EvaluateParityChecks(Record{
+		"exact_case":       true,
+		"must_contain_any": []any{"REJECT", "DENY"},
+	}, anyWrongCase)
+	if len(anyFails) != 1 || anyFails[0] != "missing_any_required" {
+		t.Fatalf("expected missing_any_required under exact_case=true, got %v", anyFails)
+	}
+
+	// exact_case: false remains case-insensitive.
+	checksInsensitive := Record{
+		"exact_case":       false,
+		"must_contain_all": []any{"LIMIT 100"},
+		"must_contain_any": []any{"REJECT"},
+		"must_not_contain": []any{"ALLOWED"},
+	}
+	if fails := EvaluateParityChecks(checksInsensitive, `limit 100 reject`); len(fails) != 0 {
+		t.Fatalf("expected case-insensitive pass when exact_case=false, got %v", fails)
+	}
+	if fails := EvaluateParityChecks(checksInsensitive, `limit 100 reject allowed`); len(fails) != 1 || fails[0] != "forbidden_present:ALLOWED" {
+		t.Fatalf("expected case-insensitive forbidden_present when exact_case=false, got %v", fails)
+	}
+}
+
+func TestParityLiveReusesKeepAliveTransport(t *testing.T) {
+	const testKeyEnv = "BABEL_PARITY_KEEPALIVE_KEY"
+	t.Setenv(testKeyEnv, "sk-keepalive")
+
+	var babelNewConns, consumerNewConns atomic.Int64
+	babelSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"compiled": "COMPACT",
+			"strategy": "local",
+			"stats":    map[string]any{"original_tokens": 100, "compiled_tokens": 50},
+		})
+	}))
+	babelSrv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			babelNewConns.Add(1)
+		}
+	}
+	babelSrv.Start()
+	defer babelSrv.Close()
+
+	consumerSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"content": `{"decision":"SUPERVISOR_REQUIRED","reason_code":"EXCEEDS_AUTO_LIMIT","max_auto_cny":500}`}},
+			},
+		})
+	}))
+	consumerSrv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			consumerNewConns.Add(1)
+		}
+	}
+	consumerSrv.Start()
+	defer consumerSrv.Close()
+
+	outPath := filepath.Join(t.TempDir(), "keepalive-parity.jsonl")
+	var stdout, stderr bytes.Buffer
+	code := RunCLI([]string{
+		"parity", "--live",
+		"--endpoint", babelSrv.URL,
+		"--profile", "demo",
+		"--consumer-endpoint", consumerSrv.URL,
+		"--consumer-model", "mock-model",
+		"--consumer-key-env", testKeyEnv,
+		"--case-id", "refund-sop-zh",
+		"--case-id", "coding-agent-rules-en",
+		"--max-requests", "6",
+		"--concurrency", "1",
+		"--output", outPath,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("parity --live failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if got := babelNewConns.Load(); got != 1 {
+		t.Fatalf("expected 1 keep-alive connection to Babel server across 2 cases, got %d", got)
+	}
+	if got := consumerNewConns.Load(); got != 1 {
+		t.Fatalf("expected 1 keep-alive connection to Consumer server across 4 requests, got %d", got)
 	}
 }

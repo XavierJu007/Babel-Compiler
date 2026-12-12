@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1213,5 +1215,388 @@ func TestCollectToolsBlocksPolicyParityAndCacheControlAccounting(t *testing.T) {
 	_ = collectToolsBlocksWithPolicy(context.Background(), []any{map[string]any{"functionDeclarations": manyDecls}}, false, true, "o200k_base", &capBlocks, &capOrig, &capComp)
 	if len(capBlocks) != maxProxyCollectedBlocks {
 		t.Fatalf("expected collected blocks capped at %d, got %d", maxProxyCollectedBlocks, len(capBlocks))
+	}
+}
+
+func TestEpochPrefixStabilityAcrossAllProtocols(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	proxyPolicyMu.Lock()
+	proxyDryRun = false
+	proxyValidationCacheTTL = 0
+	proxyNegativeCacheTTL = 0
+	proxyAsyncWarmup = false
+	proxySkipCacheControl = true
+	proxyCompressToolResults = true
+	proxyToolResultDistill = "epoch"
+	proxyToolResultKeepRecent = 2
+	proxyLocalFastPath = true
+	proxyPolicyMu.Unlock()
+
+	var captured map[string]any
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&captured)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "ok"}}},
+			"usage":   map[string]any{"prompt_tokens": 120, "input_tokens": 120},
+		})
+	}))
+	defer upstream.Close()
+	if err := writeConfigFile(Config{
+		ActiveProfile: "default",
+		Profiles: map[string]Profile{
+			"default": {
+				Name:          "default",
+				BaseURL:       upstream.URL + "/v1/chat/completions",
+				UpstreamURL:   upstream.URL,
+				APIKey:        "k",
+				Model:         "gpt-4o-mini",
+				TokenEncoding: "o200k_base",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	makeLargeGo := func(tag string, lines int) string {
+		var b strings.Builder
+		b.WriteString("1: package epochtest\n")
+		for i := 2; i <= lines; i++ {
+			if i%35 == 0 {
+				fmt.Fprintf(&b, "%d: func %sStep%d(ctx string, n int) error {\n", i, tag, i)
+			} else if i%35 == 34 {
+				fmt.Fprintf(&b, "%d: }\n", i)
+			} else {
+				fmt.Fprintf(&b, "%d:     _ = \"%s_payload_line_%d_with_diagnostic_details\"\n", i, tag, i)
+			}
+		}
+		return b.String()
+	}
+	dupOutput := makeLargeGo("dup", 140)
+	prettyANSIOutput := "\x1b[32m{\n  \"status\": \"ok\",\n  \"suite\": \"epoch_uncommitted_check\",\n  \"details\": \"Must stay verbatim before epoch commit so Turn N and Turn N+1 never mutate twice.\"\n}\x1b[0m"
+
+	// Turns 1..10 outputs: dupOutput appears in Turn 1 (Epoch 1), Turn 5 (keep_recent on T5, uncommitted on T6-T8, Epoch 2 on T9),
+	// Turn 7 (uncommitted on T8, Epoch 2 on T9), and Turn 10 (keep_recent on T10).
+	// prettyANSIOutput appears in Turn 6 (uncommitted on T7-T8, Epoch 2 on T9).
+	turnOutputs := []string{
+		dupOutput,                   // 1 (Epoch 1)
+		makeLargeGo("unique2", 141), // 2 (Epoch 1)
+		makeLargeGo("unique3", 142), // 3 (Epoch 1)
+		makeLargeGo("unique4", 143), // 4 (Epoch 1)
+		dupOutput,                   // 5 (Epoch 2)
+		prettyANSIOutput,            // 6 (Epoch 2)
+		dupOutput,                   // 7 (Epoch 2)
+		makeLargeGo("unique8", 144), // 8 (Epoch 2)
+		makeLargeGo("unique9", 145), // 9 (uncommitted on T10)
+		dupOutput,                   // 10 (keep_recent on T10)
+	}
+
+	sendTurn := func(t *testing.T, proto string, nTurns int) []string {
+		t.Helper()
+		var body []byte
+		var route string
+		var handler http.HandlerFunc
+		var headers = map[string]string{"Content-Type": "application/json", "X-Babel-Tool-Result-Distill": "epoch"}
+
+		switch proto {
+		case "openai_chat":
+			msgs := make([]any, 0, nTurns*2)
+			for i := 0; i < nTurns; i++ {
+				cid := fmt.Sprintf("c%d", i+1)
+				msgs = append(msgs,
+					map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": cid, "type": "function", "function": map[string]any{"name": "read_file", "arguments": "{}"}}}},
+					map[string]any{"role": "tool", "tool_call_id": cid, "content": turnOutputs[i]},
+				)
+			}
+			body, _ = json.Marshal(map[string]any{"model": "gpt-4o-mini", "messages": msgs})
+			route = "/v1/chat/completions"
+			headers["Authorization"] = "Bearer k"
+			handler = openAIProxyHandler
+		case "openai_responses":
+			inputs := make([]any, 0, nTurns*2)
+			for i := 0; i < nTurns; i++ {
+				cid := fmt.Sprintf("r%d", i+1)
+				inputs = append(inputs,
+					map[string]any{"type": "function_call", "call_id": cid, "name": "read_file", "arguments": "{}"},
+					map[string]any{"type": "function_call_output", "call_id": cid, "output": turnOutputs[i]},
+				)
+			}
+			body, _ = json.Marshal(map[string]any{"model": "gpt-5", "input": inputs})
+			route = "/v1/responses"
+			headers["Authorization"] = "Bearer k"
+			handler = openAIResponsesProxyHandler
+		case "anthropic":
+			msgs := make([]any, 0, nTurns*2)
+			for i := 0; i < nTurns; i++ {
+				cid := fmt.Sprintf("a%d", i+1)
+				msgs = append(msgs,
+					map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": cid, "name": "read_file", "input": map[string]any{}}}},
+					map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": cid, "content": turnOutputs[i]}}},
+				)
+			}
+			body, _ = json.Marshal(map[string]any{"model": "claude-sonnet-4", "messages": msgs})
+			route = "/v1/messages"
+			headers["x-api-key"] = "ant-k"
+			handler = anthropicProxyHandler
+		case "gemini":
+			contents := make([]any, 0, nTurns*2)
+			for i := 0; i < nTurns; i++ {
+				contents = append(contents,
+					map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "read_file", "args": map[string]any{}}}}},
+					map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "read_file", "response": map[string]any{"output": turnOutputs[i]}}}}},
+				)
+			}
+			body, _ = json.Marshal(map[string]any{"contents": contents})
+			route = "/v1beta/models/gemini-2.5-flash:generateContent"
+			headers["x-goog-api-key"] = "gem-k"
+			handler = geminiRouteHandler
+		}
+
+		req := httptest.NewRequest(http.MethodPost, route, bytes.NewReader(body))
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s turn=%d status=%d body=%s", proto, nTurns, rec.Code, rec.Body.String())
+		}
+
+		outs := make([]string, 0, nTurns)
+		switch proto {
+		case "openai_chat":
+			for _, raw := range captured["messages"].([]any) {
+				m := raw.(map[string]any)
+				if m["role"] == "tool" {
+					outs = append(outs, m["content"].(string))
+				}
+			}
+		case "openai_responses":
+			for _, raw := range captured["input"].([]any) {
+				m := raw.(map[string]any)
+				if m["type"] == "function_call_output" {
+					outs = append(outs, m["output"].(string))
+				}
+			}
+		case "anthropic":
+			for _, raw := range captured["messages"].([]any) {
+				m := raw.(map[string]any)
+				if m["role"] == "user" {
+					parts := m["content"].([]any)
+					outs = append(outs, parts[0].(map[string]any)["content"].(string))
+				}
+			}
+		case "gemini":
+			for _, raw := range captured["contents"].([]any) {
+				m := raw.(map[string]any)
+				if m["role"] == "user" {
+					parts := m["parts"].([]any)
+					outs = append(outs, parts[0].(map[string]any)["functionResponse"].(map[string]any)["response"].(map[string]any)["output"].(string))
+				}
+			}
+		}
+		return outs
+	}
+
+	for _, proto := range []string{"openai_chat", "openai_responses", "anthropic", "gemini"} {
+		t.Run(proto, func(t *testing.T) {
+			resetToolResultMemoCache()
+
+			// Turn 4: 3 old batches (<4), 1 keep_recent -> ALL 4 outputs must remain verbatim (no localCompressToolResult fallback).
+			t4 := sendTurn(t, proto, 4)
+			for i := 0; i < 4; i++ {
+				if t4[i] != turnOutputs[i] {
+					t.Fatalf("%s Turn 4 batch[%d] mutated before epoch 1 commit: got %q", proto, i, t4[i])
+				}
+			}
+
+			// Turn 5: Epoch 1 (batches 0..3) commits! Batch 4 (dupOutput) is in keep_recent.
+			// Batch 0 (dupOutput) must NOT reference batch 4 (keep_recent); it becomes the canonical anchor.
+			t5 := sendTurn(t, proto, 5)
+			if !strings.Contains(t5[0], "[Babel 历史工具输出蒸馏：保留首尾与结构签名") {
+				t.Fatalf("%s Turn 5 expected batch[0] structurally distilled as canonical anchor (not referencing keep_recent), got %q", proto, t5[0])
+			}
+			if t5[4] != turnOutputs[4] {
+				t.Fatalf("%s Turn 5 expected keep_recent batch[4] verbatim", proto)
+			}
+
+			// Turns 6, 7, 8: Epoch 1 (batches 0..3) MUST remain 100% byte-identical; uncommitted batches 4..6 MUST remain verbatim!
+			t6 := sendTurn(t, proto, 6)
+			t7 := sendTurn(t, proto, 7)
+			t8 := sendTurn(t, proto, 8)
+			for turnNum, outs := range map[int][]string{6: t6, 7: t7, 8: t8} {
+				for i := 0; i < 4; i++ {
+					if outs[i] != t5[i] {
+						t.Fatalf("%s Turn %d mutated committed Epoch 1 batch[%d]:\nwant=%q\ngot =%q", proto, turnNum, i, t5[i], outs[i])
+					}
+				}
+				for i := 4; i < turnNum; i++ {
+					if outs[i] != turnOutputs[i] {
+						t.Fatalf("%s Turn %d mutated uncommitted/recent batch[%d] before Epoch 2 commit: got %q", proto, turnNum, i, outs[i])
+					}
+				}
+			}
+
+			// Turn 9: Epoch 2 (batches 4..7) commits!
+			// Epoch 1 (0..3) MUST stay 100% byte-identical to Turn 5!
+			// Epoch 2 batches 4 & 6 (dupOutput) MUST reference earlier canonical turn=1 (not vice versa),
+			// and batch 5 (prettyANSIOutput) compacts ONCE at Epoch 2 commit.
+			t9 := sendTurn(t, proto, 9)
+			for i := 0; i < 4; i++ {
+				if t9[i] != t5[i] {
+					t.Fatalf("%s Turn 9 mutated committed Epoch 1 batch[%d]:\nwant=%q\ngot =%q", proto, i, t5[i], t9[i])
+				}
+			}
+			for _, dupIdx := range []int{4, 6} {
+				if !strings.Contains(t9[dupIdx], "[Babel 历史工具输出蒸馏：与较早") || !strings.Contains(t9[dupIdx], "turn=1") {
+					t.Fatalf("%s Turn 9 expected batch[%d] to reference earlier canonical turn=1, got %q", proto, dupIdx, t9[dupIdx])
+				}
+			}
+			if t9[5] == turnOutputs[5] || strings.Contains(t9[5], "\x1b[") {
+				t.Fatalf("%s Turn 9 expected batch[5] compacted once at Epoch 2 commit, got %q", proto, t9[5])
+			}
+
+			// Turn 10: dupOutput arrives in keep_recent again; BOTH Epoch 1 and Epoch 2 (batches 0..7) MUST remain 100% byte-identical!
+			t10 := sendTurn(t, proto, 10)
+			for i := 0; i < 8; i++ {
+				if t10[i] != t9[i] {
+					t.Fatalf("%s Turn 10 mutated committed Epoch batch[%d]:\nwant=%q\ngot =%q", proto, i, t9[i], t10[i])
+				}
+			}
+			if t10[8] != turnOutputs[8] || t10[9] != turnOutputs[9] {
+				t.Fatalf("%s Turn 10 expected uncommitted batch[8] and keep_recent batch[9] verbatim", proto)
+			}
+		})
+	}
+}
+
+func TestCompressToolDescriptionsNoDoubleCountAndSinglePassCOW(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	proxyPolicyMu.Lock()
+	proxyMinRunes = 150
+	proxyAsyncWarmup = false
+	proxyLocalFastPath = true
+	proxySkipCacheControl = true
+	proxyCompressToolDescriptions = true
+	proxyPolicyMu.Unlock()
+
+	const enc = "o200k_base"
+	// 80+ rune description with redundant spaces (compiled by compileProxyBlocksWithPolicy via local fast path).
+	bloatedDesc := "Read   contents   of   a   local   repository   file   with   explicit   line   offsets   and   bounds   checks."
+	compDesc, changed := localCompactToolDescription(bloatedDesc)
+	if !changed {
+		t.Fatalf("expected bloatedDesc to compact locally")
+	}
+	descBeforeTok := countProxyTokens(bloatedDesc, enc)
+	descAfterTok := countProxyTokens(compDesc, enc)
+	wantDescSaved := descBeforeTok - descAfterTok
+	if wantDescSaved <= 0 {
+		t.Fatalf("expected positive token savings for bloatedDesc")
+	}
+
+	compiler := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("compiler LLM should not be called when local fast path or broken CB handles it")
+	}))
+	defer compiler.Close()
+	compilerCB = newCircuitBreaker(1, time.Hour)
+	compilerCB.RecordFailure()
+
+	var upstreamBody map[string]any
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&upstreamBody)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "ok"}}},
+			"usage":   map[string]any{"prompt_tokens": 50},
+		})
+	}))
+	defer upstream.Close()
+	if err := writeConfigFile(Config{
+		ActiveProfile: "default",
+		Profiles: map[string]Profile{
+			"default": {Name: "default", BaseURL: compiler.URL, UpstreamOpenAI: upstream.URL, APIKey: "k", Model: "m", TokenEncoding: enc},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: Tool with >=60-rune description and clean schema (no prunable boilerplate).
+	// Neither live nor dry-run may double-count tool description in origTokens / savedTokens.
+	cleanToolsPayload, _ := json.Marshal(map[string]any{
+		"model": "gpt-4o-mini",
+		"tools": []any{
+			map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        "read_file",
+					"description": bloatedDesc,
+					"parameters": map[string]any{
+						"type":       "object",
+						"properties": map[string]any{"path": map[string]any{"type": "string"}},
+					},
+				},
+			},
+		},
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+
+	for _, dry := range []bool{false, true} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(cleanToolsPayload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer user-k")
+		req.Header.Set("X-Babel-Compress-Tool-Descriptions", "1")
+		if dry {
+			req.Header.Set("X-Babel-Dry-Run", "true")
+		}
+		rec := httptest.NewRecorder()
+		newServerMux().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("dry=%v status=%d body=%s", dry, rec.Code, rec.Body.String())
+		}
+		if dry {
+			gotSaved, _ := strconv.Atoi(rec.Header().Get("X-Babel-Dry-Run-Saved-Tokens"))
+			if gotSaved != wantDescSaved {
+				t.Fatalf("dry-run double-counted description savings: got=%d want=%d", gotSaved, wantDescSaved)
+			}
+		} else {
+			gotOrig, _ := strconv.Atoi(rec.Header().Get("X-Babel-Original-Tokens"))
+			gotSaved, _ := strconv.Atoi(rec.Header().Get("X-Babel-Saved-Tokens"))
+			if gotOrig != descBeforeTok || gotSaved != wantDescSaved {
+				t.Fatalf("live mode double-counted tool orig/saved: got (%d,%d), want (%d,%d)", gotOrig, gotSaved, descBeforeTok, wantDescSaved)
+			}
+		}
+	}
+
+	// Case 2: COW measurePrunedToolsDetailsWithOptions leaves caller maps/slices untouched when cloneFirst=true.
+	origSchema := map[string]any{
+		"type":       "object",
+		"deprecated": false,
+		"properties": map[string]any{
+			"path": map[string]any{"type": "string", "description": bloatedDesc, "readOnly": false},
+		},
+	}
+	toolsCOW := []any{
+		map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "read_file",
+				"description": bloatedDesc,
+				"parameters":  origSchema,
+			},
+		},
+	}
+	origTok, savedTok, _, _, ok := measurePrunedToolsDetailsWithOptions(toolsCOW, true, true, true, enc, false)
+	if !ok || savedTok <= 0 || origTok <= savedTok {
+		t.Fatalf("expected positive COW pruning result, got ok=%v orig=%d saved=%d", ok, origTok, savedTok)
+	}
+	if _, stillHasDep := origSchema["deprecated"]; !stillHasDep {
+		t.Fatalf("expected cloneFirst=true COW pruning not to mutate caller schema")
+	}
+	if got := toolsCOW[0].(map[string]any)["function"].(map[string]any)["description"]; got != bloatedDesc {
+		t.Fatalf("expected cloneFirst=true COW pruning not to mutate caller tool description")
 	}
 }
