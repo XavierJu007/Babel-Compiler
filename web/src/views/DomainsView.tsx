@@ -359,8 +359,8 @@ export default function DomainsView({ authRevision }: ViewProps) {
     <section className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] pb-3">
         <div>
-          <h1 className="m-0 text-base font-semibold text-[var(--text-primary)]">领域词典库</h1>
-          <p className="m-0 mt-0.5 text-xs text-[var(--text-muted)]">
+          <h1 className="m-0 text-xl font-semibold text-[var(--text-primary)]">领域词典库</h1>
+          <p className="m-0 mt-0.5 text-[13px] text-[var(--text-muted)]">
             管理内置、全局（~/.babel_domains）与工作区（domains/）专业术语词包
           </p>
         </div>
@@ -442,6 +442,7 @@ export default function DomainsView({ authRevision }: ViewProps) {
         ) : (
           <div className="flex-1">
             <EmptyState
+              variant="panel"
               icon={<BookOpen className="h-6 w-6" aria-hidden="true" />}
               title="未选择领域词包"
               description="从左侧目录选择一个词包查看或覆盖，或点击「新建」创建新的领域词典。"

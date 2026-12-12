@@ -130,15 +130,15 @@ export default function ClientOnboardingPanel({ health, setup }: ClientOnboardin
   const renderCopySnippet = (id: string, label: string, code: string, hint?: string) => {
     const copied = copiedId === id;
     return (
-      <div className="babel-hairline-inset overflow-hidden">
+      <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-inset)]">
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1.5">
-          <span className="font-mono text-[11px] text-[var(--text-muted)]">{label}</span>
+          <span className="font-mono text-xs text-[var(--text-muted)]">{label}</span>
           <Button
             size="sm"
             variant="ghost"
             onClick={() => void handleCopy(id, code)}
             aria-label={`复制 ${label}`}
-            className="h-6 px-2 text-[11px]"
+            className="h-6 px-2 text-xs"
           >
             {copied ? (
               <>
@@ -157,7 +157,7 @@ export default function ClientOnboardingPanel({ health, setup }: ClientOnboardin
           {code}
         </pre>
         {hint && (
-          <div className="border-t border-[var(--border-subtle)] px-3 py-1.5 text-[11px] text-[var(--text-muted)]">
+          <div className="border-t border-[var(--border-subtle)] px-3 py-1.5 text-xs text-[var(--text-muted)]">
             {hint}
           </div>
         )}
@@ -173,8 +173,8 @@ export default function ClientOnboardingPanel({ health, setup }: ClientOnboardin
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-4 py-2.5">
         <div className="flex flex-wrap items-center gap-2.5">
           <Globe className="h-4 w-4 text-[var(--accent-cyan)]" aria-hidden="true" />
-          <h2 className="m-0 text-[13px] font-semibold text-[var(--text-primary)]">60秒接入指南</h2>
-          <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+          <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">60秒接入指南</h2>
+          <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
             当前入口 {origin}
           </span>
         </div>
@@ -221,7 +221,7 @@ export default function ClientOnboardingPanel({ health, setup }: ClientOnboardin
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <p className="m-0 text-[var(--text-secondary)]">
                     保持客户端自带登录态或 API Key 不变，仅将 Anthropic 请求基址指向 Babel；
-                    <code className="mx-1 rounded-[4px] bg-[var(--bg-inset)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
+                    <code className="mx-1 rounded-[4px] bg-[var(--bg-inset)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-primary)]">
                       babel wrap
                     </code>
                     会在检测到 <code className="font-mono">127.0.0.1:8080</code> 健康运行时自动复用现有实例。
@@ -364,7 +364,7 @@ export default function ClientOnboardingPanel({ health, setup }: ClientOnboardin
                           onClick={() => setAiTarget(opt.id)}
                           aria-pressed={active}
                           className={[
-                            'rounded-[4px] px-2 py-1 text-[11px] font-medium transition-colors',
+                            'rounded-[4px] px-2 py-1 text-xs font-medium transition-colors',
                             active
                               ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)] border border-[var(--border-hairline)]'
                               : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] border border-transparent',

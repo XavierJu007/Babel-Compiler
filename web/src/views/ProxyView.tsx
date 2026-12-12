@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import { FlaskConical, Play, RotateCcw } from 'lucide-react';
-import { apiClient } from '../api/client';
+import { Eye, EyeOff, FlaskConical, Play, RotateCcw } from 'lucide-react';
+import { BabelApiError, apiClient } from '../api/client';
 import type { HealthResponse, ProxyLogsResponse, ToolResultDistillMode } from '../api/types';
 import ClientOnboardingPanel from '../components/proxy/ClientOnboardingPanel';
 import ProxyLogStream from '../components/proxy/ProxyLogStream';
@@ -22,11 +22,20 @@ const DISTILL_MODES: Array<{ id: ToolResultDistillMode; label: string }> = [
   { id: 'aggressive', label: '激进蒸馏' },
 ];
 
+function formatSignedUsd(value: number): string {
+  const num = Number.isFinite(value) ? value : 0;
+  const fixed = Math.abs(num).toFixed(4);
+  if (fixed === '0.0000') return '$0.0000';
+  return num < 0 ? `-$${fixed}` : `$${fixed}`;
+}
+
 export default function ProxyView({ health, authRevision }: ViewProps) {
   const [snapshot, setSnapshot] = useState<ProxyLogsResponse | null>(null);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<{ tone: 'ok' | 'warn' | 'error'; text: string } | null>(null);
   const [refreshSignal, setRefreshSignal] = useState(0);
+  const [smokeApiKey, setSmokeApiKey] = useState('');
+  const [showSmokeKey, setShowSmokeKey] = useState(false);
 
   const [dryRunOverride, setDryRunOverride] = useState<boolean | null>(null);
   const [distillOverride, setDistillOverride] = useState<ToolResultDistillMode | null>(null);
@@ -119,15 +128,20 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
     const model = health?.profile?.model || 'gpt-4o-mini';
     const systemPrompt =
       'You are a careful backend reliability reviewer. Always verify input validation, boundary checks, idempotency keys, timeout handling, and structured error propagation before approving any production API change.';
+    const trimmedKey = smokeApiKey.trim();
+    const extraHeaders = trimmedKey ? { Authorization: `Bearer ${trimmedKey}` } : undefined;
     try {
-      const res = await apiClient.chatCompletions({
-        model,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: 'Please reply with OK to confirm proxy smoke test connectivity.' },
-        ],
-        max_tokens: 32,
-      });
+      const res = await apiClient.chatCompletions(
+        {
+          model,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: 'Please reply with OK to confirm proxy smoke test connectivity.' },
+          ],
+          max_tokens: 32,
+        },
+        extraHeaders,
+      );
       const used = res.usage?.prompt_tokens ?? 0;
       setActionNotice({
         tone: 'ok',
@@ -135,10 +149,17 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
       });
       setRefreshSignal((n) => n + 1);
     } catch (err) {
-      setActionNotice({
-        tone: 'error',
-        text: err instanceof Error ? err.message : '实测请求失败，请检查上游配置与凭证',
-      });
+      if (err instanceof BabelApiError && err.status === 401) {
+        setActionNotice({
+          tone: 'warn',
+          text: '上游需要 API Key：可在右侧填入一次性测试 Key，或在客户端用真实 Key 请求；Dry-Run 模式下可先开启「局部直通诊断」',
+        });
+      } else {
+        setActionNotice({
+          tone: 'error',
+          text: err instanceof Error ? err.message : '实测请求失败，请检查上游配置与凭证',
+        });
+      }
       setRefreshSignal((n) => n + 1);
     } finally {
       setActionBusy(null);
@@ -154,10 +175,10 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] pb-3">
         <div>
-          <h1 className="m-0 text-base font-semibold text-[var(--text-primary)]">
+          <h1 className="m-0 text-xl font-semibold text-[var(--text-primary)]">
             <DecryptedText text="透明代理" animateOn="view" />
           </h1>
-          <p className="m-0 mt-0.5 text-xs text-[var(--text-muted)]">
+          <p className="m-0 mt-0.5 text-[13px] text-[var(--text-muted)]">
             多协议代理请求流监控、在线策略控制、熔断恢复与客户端 60 秒接入指南
           </p>
         </div>
@@ -177,7 +198,7 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
           <div className="mt-1 font-mono text-2xl font-semibold text-[var(--text-primary)] tabular-nums">
             <CountUp to={requestsTotal} separator="," />
           </div>
-          <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+          <div className="mt-1 font-mono text-xs text-[var(--text-muted)] tabular-nums">
             采纳 {adoptedTotal.toLocaleString()} · 透传 {passthroughTotal.toLocaleString()}
           </div>
         </SpotlightCard>
@@ -187,7 +208,7 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
           <div className="mt-1 font-mono text-2xl font-semibold text-[var(--accent-cyan)] tabular-nums">
             <CountUp to={Number(adoptionRatePct.toFixed(1))} decimals={1} suffix="%" />
           </div>
-          <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+          <div className="mt-1 font-mono text-xs text-[var(--text-muted)] tabular-nums">
             极速命中 {(metrics?.fast_path_hit_total ?? 0).toLocaleString()} · 缓存 {(metrics?.cache_hit_total ?? 0).toLocaleString()}
           </div>
         </SpotlightCard>
@@ -197,7 +218,7 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
           <div className="mt-1 font-mono text-2xl font-semibold text-[var(--status-ok)] tabular-nums">
             <CountUp to={savedTokensTotal} separator="," />
           </div>
-          <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+          <div className="mt-1 font-mono text-xs text-[var(--text-muted)] tabular-nums">
             净省 {(roi?.net_saved_tokens ?? 0).toLocaleString()} tok
           </div>
         </SpotlightCard>
@@ -211,9 +232,9 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
               <span>待机</span>
             )}
           </div>
-          <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+          <div className="mt-1 font-mono text-xs text-[var(--text-muted)] tabular-nums">
             {roi?.pricing_configured
-              ? `净省 $${(roi.net_saved_usd ?? 0).toFixed(4)} · P95 ${p95Ms}ms`
+              ? `净省 ${formatSignedUsd(roi.net_saved_usd ?? 0)} · P95 ${p95Ms}ms`
               : `P95 ${p95Ms} ms · 样本 ${compileSamples}`}
           </div>
         </SpotlightCard>
@@ -226,7 +247,7 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
               label={circuitState}
             />
           </div>
-          <div className="mt-2 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+          <div className="mt-2 font-mono text-xs text-[var(--text-muted)] tabular-nums">
             失败 {circuit?.failures ?? 0}/{circuit?.threshold ?? 3}
             {typeof circuit?.remaining_seconds === 'number' && circuit.remaining_seconds > 0
               ? ` · 冷却 ${circuit.remaining_seconds}s`
@@ -266,7 +287,7 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
                     disabled={actionBusy === 'distill'}
                     onClick={() => void handleChangeDistill(opt.id)}
                     className={[
-                      'rounded-[4px] border px-2 py-1 text-[11px] font-medium transition-colors',
+                      'rounded-[4px] border px-2 py-1 text-xs font-medium transition-colors',
                       active
                         ? 'border-[var(--border-hairline)] bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
                         : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]',
@@ -290,6 +311,26 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
             <Play className="h-3 w-3" aria-hidden="true" />
             <span>发送实测请求</span>
           </Button>
+          <div className="inline-flex items-center rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)]">
+            <input
+              type={showSmokeKey ? 'text' : 'password'}
+              value={smokeApiKey}
+              onChange={(e) => setSmokeApiKey(e.target.value)}
+              placeholder="可选：一次性测试 Key"
+              aria-label="实测请求一次性 API Key（仅内存）"
+              autoComplete="off"
+              spellCheck={false}
+              className="h-7 w-40 sm:w-44 bg-transparent px-2 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={() => setShowSmokeKey((v) => !v)}
+              aria-label={showSmokeKey ? '隐藏测试 Key' : '显示测试 Key'}
+              className="inline-flex h-7 w-7 items-center justify-center border-l border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            >
+              {showSmokeKey ? <EyeOff className="h-3.5 w-3.5" aria-hidden="true" /> : <Eye className="h-3.5 w-3.5" aria-hidden="true" />}
+            </button>
+          </div>
           <Button
             size="sm"
             variant={circuitState === 'OPEN' ? 'danger' : 'secondary'}

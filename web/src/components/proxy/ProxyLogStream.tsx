@@ -306,8 +306,8 @@ export default function ProxyLogStream({ authRevision, refreshSignal = 0, onSnap
     <section aria-label="实时代理日志流" className="babel-hairline-panel overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-4 py-2.5">
         <div className="flex items-center gap-2.5">
-          <h2 className="m-0 text-[13px] font-semibold text-[var(--text-primary)]">实时代理日志流</h2>
-          <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+          <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">实时代理日志流</h2>
+          <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
             共 {filteredTotal.toLocaleString()} 条
           </span>
         </div>
@@ -346,7 +346,7 @@ export default function ProxyLogStream({ authRevision, refreshSignal = 0, onSnap
           </Button>
           {confirmClear ? (
             <div className="inline-flex items-center gap-1 rounded-[4px] border border-[var(--status-error)] bg-[var(--status-error-tint)] px-2 py-0.5">
-              <span className="text-[11px] text-[var(--status-error)]">确认清空？</span>
+              <span className="text-xs text-[var(--status-error)]">确认清空？</span>
               <Button size="sm" variant="danger" loading={clearing} onClick={() => void handleClearLogs()}>
                 确认
               </Button>
@@ -463,6 +463,7 @@ export default function ProxyLogStream({ authRevision, refreshSignal = 0, onSnap
       ) : visibleLogs.length === 0 ? (
         <div className="p-4">
           <EmptyState
+            headingAs="h3"
             title="暂无符合条件的代理日志"
             description="发送一条客户端请求或点击上方「发送实测请求」，实时请求流与压缩对照将立即显示在这里。"
           />
@@ -490,14 +491,14 @@ export default function ProxyLogStream({ authRevision, refreshSignal = 0, onSnap
                     ) : (
                       <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
                     )}
-                    <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                    <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
                       {log.timestamp || '—'}
                     </span>
                     <StatusTag tone={meta.tone} label={meta.label} />
-                    <span className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                    <span className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-secondary)]">
                       {log.protocol || 'unknown'}
                     </span>
-                    <span className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-muted)]">
+                    <span className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-muted)]">
                       {log.role || 'prompt'}
                     </span>
                     {log.cache_hit && (
@@ -534,7 +535,7 @@ export default function ProxyLogStream({ authRevision, refreshSignal = 0, onSnap
                 {expanded && (
                   <div className="space-y-3 border-t border-[var(--border-subtle)] bg-[var(--bg-inset)] px-4 py-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                      <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-[var(--text-muted)] tabular-nums">
                         <span>ID: {detail.id}</span>
                         {detail.strategy && <span>策略: {detail.strategy}</span>}
                         {detail.validation_method && <span>校验: {detail.validation_method}</span>}

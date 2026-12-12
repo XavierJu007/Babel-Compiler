@@ -105,7 +105,7 @@ export default function DomainPackRail({
                   </span>
                   <StatusTag tone={meta.tone} label={meta.label} />
                 </div>
-                <div className="flex items-center justify-between gap-2 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                <div className="flex items-center justify-between gap-2 font-mono text-xs text-[var(--text-muted)] tabular-nums">
                   <span className="truncate">{pack.name}</span>
                   <span>
                     v{pack.version} · {pack.entries.length} 词条
@@ -117,7 +117,7 @@ export default function DomainPackRail({
         )}
       </div>
 
-      <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-inset)] px-3 py-2 text-[11px] leading-relaxed text-[var(--text-muted)]">
+      <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-inset)] px-3 py-2 text-xs leading-relaxed text-[var(--text-muted)]">
         优先级：工作区覆盖 → 全局覆盖 → 内置。删除覆盖后，下层同名领域自动恢复生效。
       </div>
     </aside>

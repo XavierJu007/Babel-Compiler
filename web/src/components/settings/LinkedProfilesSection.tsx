@@ -65,7 +65,7 @@ export default function LinkedProfilesSection({
   return (
     <section className="babel-hairline-panel space-y-4 p-4" aria-label="关联方案设置">
       <div className="border-b border-[var(--border-hairline)] pb-2.5">
-        <h2 className="m-0 text-sm font-semibold text-[var(--text-primary)]">
+        <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">
           关联方案（备用分流 / 独立审计 / 盲读阅读器）
         </h2>
         <p className="m-0 mt-0.5 text-xs text-[var(--text-muted)]">
@@ -87,7 +87,7 @@ export default function LinkedProfilesSection({
         {/* Fallback profile (self excluded) */}
         <div className="space-y-1.5">
           <label className="block space-y-1">
-            <span className="text-[11px] font-medium text-[var(--text-muted)]">
+            <span className="text-xs font-medium text-[var(--text-muted)]">
               备用溢出方案 (fallback_profile)
             </span>
             <select
@@ -113,7 +113,7 @@ export default function LinkedProfilesSection({
             </select>
           </label>
           {fallbackDiag.message && (
-            <p role="alert" className="m-0 flex items-start gap-1 text-[11px] text-[var(--status-warn)]">
+            <p role="alert" className="m-0 flex items-start gap-1 text-xs text-[var(--status-warn)]">
               <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
               <span>{fallbackDiag.message}</span>
             </p>
@@ -123,7 +123,7 @@ export default function LinkedProfilesSection({
         {/* Audit profile */}
         <div className="space-y-1.5">
           <label className="block space-y-1">
-            <span className="text-[11px] font-medium text-[var(--text-muted)]">
+            <span className="text-xs font-medium text-[var(--text-muted)]">
               独立审计方案 (audit_profile)
             </span>
             <select
@@ -147,7 +147,7 @@ export default function LinkedProfilesSection({
             </select>
           </label>
           {auditDiag.message && (
-            <p role="alert" className="m-0 flex items-start gap-1 text-[11px] text-[var(--status-warn)]">
+            <p role="alert" className="m-0 flex items-start gap-1 text-xs text-[var(--status-warn)]">
               <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
               <span>{auditDiag.message}</span>
             </p>
@@ -157,7 +157,7 @@ export default function LinkedProfilesSection({
         {/* Reader profile */}
         <div className="space-y-1.5">
           <label className="block space-y-1">
-            <span className="text-[11px] font-medium text-[var(--text-muted)]">
+            <span className="text-xs font-medium text-[var(--text-muted)]">
               盲读阅读器 (reader_profile)
             </span>
             <select
@@ -181,13 +181,13 @@ export default function LinkedProfilesSection({
             </select>
           </label>
           {readerDiag.message ? (
-            <p role="alert" className="m-0 flex items-start gap-1 text-[11px] text-[var(--status-warn)]">
+            <p role="alert" className="m-0 flex items-start gap-1 text-xs text-[var(--status-warn)]">
               <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
               <span>{readerDiag.message}</span>
             </p>
           ) : (
             validationMode !== 'blind' && (
-              <p className="m-0 text-[11px] text-[var(--text-faint)]">仅在 blind 校验模式下启用。</p>
+              <p className="m-0 text-xs text-[var(--text-faint)]">仅在 blind 校验模式下启用。</p>
             )
           )}
         </div>

@@ -78,7 +78,7 @@ export default function ProfilePresetsSection({
     <section className="babel-hairline-panel space-y-4 p-4" aria-label="方案管理与服务商预设">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
         <div className="flex items-center gap-2">
-          <h2 className="m-0 text-sm font-semibold text-[var(--text-primary)]">方案切换与服务商预设</h2>
+          <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">方案切换与服务商预设</h2>
           <StatusTag tone="info" label={`当前生效 ${activeProfile || 'default'}`} />
           {dirty && <StatusTag tone="warn" label="有未保存更改" />}
         </div>
@@ -101,7 +101,7 @@ export default function ProfilePresetsSection({
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <label className="block space-y-1">
-          <span className="text-[11px] font-medium text-[var(--text-muted)]">选择并切换已有方案</span>
+          <span className="text-xs font-medium text-[var(--text-muted)]">选择并切换已有方案</span>
           <select
             aria-label="选择已有方案"
             disabled={busy}
@@ -123,7 +123,7 @@ export default function ProfilePresetsSection({
         </label>
 
         <label className="block space-y-1">
-          <span className="text-[11px] font-medium text-[var(--text-muted)]">方案名称（保存或新建）</span>
+          <span className="text-xs font-medium text-[var(--text-muted)]">方案名称（保存或新建）</span>
           <input
             type="text"
             aria-label="方案名称"
@@ -137,7 +137,7 @@ export default function ProfilePresetsSection({
       </div>
 
       <div className="space-y-1.5">
-        <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+        <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-muted)]">
           <Sparkles className="h-3 w-3 text-[var(--accent-cyan)]" aria-hidden="true" />
           <span>一键预设（将同步清空旧密钥占位与关联方案字段）</span>
         </div>

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Check, Copy, X } from 'lucide-react';
 import { redactDiagnosticText } from '../../api/client';
 import type { AuditHistoryEntry } from '../../api/types';
@@ -80,7 +81,7 @@ export default function HistoryDetailDrawer({
     }
   };
 
-  return (
+  const content = (
     <div
       className="fixed inset-0 z-50 flex justify-end bg-black/55 backdrop-blur-[1px]"
       onClick={onClose}
@@ -95,7 +96,7 @@ export default function HistoryDetailDrawer({
       >
         <div className="flex items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-4 py-3">
           <div className="flex min-w-0 items-center gap-2.5">
-            <h2 className="m-0 truncate text-sm font-semibold text-[var(--text-primary)]">
+            <h2 className="m-0 truncate text-[15px] font-semibold text-[var(--text-primary)]">
               审计记录详情
             </h2>
             {entry && <StatusTag tone={meta.tone} label={meta.label} />}
@@ -141,25 +142,25 @@ export default function HistoryDetailDrawer({
             <>
               <div className="grid grid-cols-2 gap-2.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-3 font-mono text-xs tabular-nums sm:grid-cols-4">
                 <div>
-                  <div className="text-[11px] text-[var(--text-muted)]">时间</div>
+                  <div className="text-xs text-[var(--text-muted)]">时间</div>
                   <div className="mt-0.5 text-[var(--text-primary)]">
                     {entry.created_at || entry.timestamp || '—'}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-[var(--text-muted)]">来源 / 协议</div>
+                  <div className="text-xs text-[var(--text-muted)]">来源 / 协议</div>
                   <div className="mt-0.5 text-[var(--text-primary)]">
                     {entry.source} / {entry.protocol || '—'}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-[var(--text-muted)]">角色 / 策略</div>
+                  <div className="text-xs text-[var(--text-muted)]">角色 / 策略</div>
                   <div className="mt-0.5 text-[var(--text-primary)]">
                     {entry.role || '—'} / {entry.strategy || '—'}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-[var(--text-muted)]">节省 / 延迟</div>
+                  <div className="text-xs text-[var(--text-muted)]">节省 / 延迟</div>
                   <div className="mt-0.5 text-[var(--status-ok)]">
                     {typeof entry.saved_tokens === 'number' ? `${entry.saved_tokens} tok` : '—'}
                     {entry.ratio ? ` (${entry.ratio})` : ''}
@@ -167,26 +168,26 @@ export default function HistoryDetailDrawer({
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-[var(--text-muted)]">校验方式</div>
+                  <div className="text-xs text-[var(--text-muted)]">校验方式</div>
                   <div className="mt-0.5 text-[var(--text-secondary)]">
                     {entry.validation_method || '—'}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-[var(--text-muted)]">上游状态 / 实计</div>
+                  <div className="text-xs text-[var(--text-muted)]">上游状态 / 实计</div>
                   <div className="mt-0.5 text-[var(--text-secondary)]">
                     {entry.upstream_status ? `HTTP ${entry.upstream_status}` : '—'}
                     {entry.real_billing_ratio ? ` · ${entry.real_billing_ratio}` : ''}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-[var(--text-muted)]">缓存 / 脱敏</div>
+                  <div className="text-xs text-[var(--text-muted)]">缓存 / 脱敏</div>
                   <div className="mt-0.5 text-[var(--text-secondary)]">
                     {entry.cache_hit ? '命中' : '未命中'} · {entry.redacted ? '已脱敏' : '原文'}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-[var(--text-muted)]">领域包</div>
+                  <div className="text-xs text-[var(--text-muted)]">领域包</div>
                   <div className="mt-0.5 truncate text-[var(--text-secondary)]">
                     {entry.domains && entry.domains.length > 0 ? entry.domains.join(', ') : '—'}
                   </div>
@@ -219,4 +220,6 @@ export default function HistoryDetailDrawer({
       </aside>
     </div>
   );
+
+  return typeof document !== 'undefined' && document.body ? createPortal(content, document.body) : content;
 }

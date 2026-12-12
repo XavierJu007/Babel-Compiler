@@ -39,7 +39,7 @@ export default function DomainPackSelector({
         <div className="flex items-center gap-2">
           <Database className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
           <span className="text-xs font-medium text-[var(--text-secondary)]">领域词包</span>
-          <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+          <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
             已选 {selectedDomains.length} 项（含公共逻辑）
           </span>
         </div>
@@ -47,7 +47,7 @@ export default function DomainPackSelector({
           type="button"
           onClick={onRefresh}
           disabled={loading}
-          className="font-mono text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-50"
+          className="font-mono text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-50"
         >
           {loading ? '加载中…' : '刷新词包'}
         </button>
@@ -82,7 +82,7 @@ export default function DomainPackSelector({
         >
           <Check className="h-3 w-3 text-[var(--accent-cyan)]" aria-hidden="true" />
           <span>公共逻辑</span>
-          <span className="font-mono text-[10px] text-[var(--text-muted)]">始终启用</span>
+          <span className="font-mono text-xs text-[var(--text-muted)]">始终启用</span>
         </button>
 
         {customPacks.map((pack) => {
@@ -102,7 +102,7 @@ export default function DomainPackSelector({
             >
               {active && <Sparkles className="h-3 w-3 text-[var(--accent-cyan)]" aria-hidden="true" />}
               <span>{pack.label || pack.name}</span>
-              <span className="font-mono text-[10px] text-[var(--text-muted)]">{sourceBadge(pack)}</span>
+              <span className="font-mono text-xs text-[var(--text-muted)]">{sourceBadge(pack)}</span>
             </button>
           );
         })}
@@ -122,7 +122,7 @@ export default function DomainPackSelector({
       </div>
 
       {unavailableSelected.length > 0 && (
-        <p className="m-0 text-[11px] text-[var(--status-error)]">
+        <p className="m-0 text-xs text-[var(--status-error)]">
           所选领域当前不可用：{unavailableSelected.join('、')}。请恢复领域文件或取消对应选择。
         </p>
       )}

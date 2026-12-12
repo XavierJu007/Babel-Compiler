@@ -231,10 +231,10 @@ export default function HistoryView({ authRevision }: ViewProps) {
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] pb-3">
         <div>
-          <h1 className="m-0 text-base font-semibold text-[var(--text-primary)]">
+          <h1 className="m-0 text-xl font-semibold text-[var(--text-primary)]">
             <DecryptedText text="历史记录" animateOn="view" />
           </h1>
-          <p className="m-0 mt-0.5 text-xs text-[var(--text-muted)]">
+          <p className="m-0 mt-0.5 text-[13px] text-[var(--text-muted)]">
             {summary?.retention_days ?? 30} 天持久化脱敏审计记录、多维筛选、对比抽屉与去重导出
           </p>
         </div>
@@ -256,7 +256,7 @@ export default function HistoryView({ authRevision }: ViewProps) {
           <div className="mt-1 font-mono text-2xl font-semibold text-[var(--text-primary)] tabular-nums">
             <CountUp to={totalEntries} separator="," />
           </div>
-          <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+          <div className="mt-1 font-mono text-xs text-[var(--text-muted)] tabular-nums">
             代理 {(summary?.proxy_count ?? 0).toLocaleString()} · 编译台 {(summary?.compile_count ?? 0).toLocaleString()}
           </div>
         </SpotlightCard>
@@ -266,7 +266,7 @@ export default function HistoryView({ authRevision }: ViewProps) {
           <div className="mt-1 font-mono text-2xl font-semibold text-[var(--status-ok)] tabular-nums">
             <CountUp to={totalSaved} separator="," />
           </div>
-          <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+          <div className="mt-1 font-mono text-xs text-[var(--text-muted)] tabular-nums">
             原始 {(summary?.orig_tokens ?? 0).toLocaleString()} tok
           </div>
         </SpotlightCard>
@@ -276,7 +276,7 @@ export default function HistoryView({ authRevision }: ViewProps) {
           <div className="mt-1 font-mono text-2xl font-semibold text-[var(--accent-cyan)] tabular-nums">
             <CountUp to={Number(adoptedRatePct.toFixed(1))} decimals={1} suffix="%" />
           </div>
-          <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+          <div className="mt-1 font-mono text-xs text-[var(--text-muted)] tabular-nums">
             采用 {summary?.adopted_count ?? 0} · 极速 {summary?.local_count ?? 0} · 异常{' '}
             {(summary?.error_count ?? 0) + (summary?.failed_count ?? 0)}
           </div>
@@ -287,7 +287,7 @@ export default function HistoryView({ authRevision }: ViewProps) {
           <div className="mt-1 font-mono text-2xl font-semibold text-[var(--text-primary)] tabular-nums">
             {formatBytes(storage?.unique_bytes)}
           </div>
-          <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+          <div className="mt-1 font-mono text-xs text-[var(--text-muted)] tabular-nums">
             条目 {storage?.entries ?? 0} · 去重省 {formatBytes(storage?.dedup_saved_bytes)}
           </div>
         </SpotlightCard>
@@ -414,7 +414,7 @@ export default function HistoryView({ authRevision }: ViewProps) {
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2.5">
-          <div className="flex items-center gap-2 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+          <div className="flex items-center gap-2 font-mono text-xs text-[var(--text-muted)] tabular-nums">
             <span>匹配 {filteredTotal.toLocaleString()} 条</span>
             {exportFormat !== null && (
               <span className="text-[var(--accent-cyan)]">
@@ -450,7 +450,7 @@ export default function HistoryView({ authRevision }: ViewProps) {
             </Button>
             {confirmClear ? (
               <div className="inline-flex items-center gap-1 rounded-[4px] border border-[var(--status-error)] bg-[var(--status-error-tint)] px-2 py-0.5">
-                <span className="text-[11px] text-[var(--status-error)]">确认清空持久化历史？</span>
+                <span className="text-xs text-[var(--status-error)]">确认清空持久化历史？</span>
                 <Button size="sm" variant="danger" loading={clearing} onClick={() => void handleClearHistory()}>
                   确认删除
                 </Button>
@@ -497,7 +497,7 @@ export default function HistoryView({ authRevision }: ViewProps) {
           <div className="overflow-x-auto">
             <table className="w-full border-collapse text-left text-xs tabular-nums">
               <thead>
-                <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-surface-2)] text-[11px] text-[var(--text-muted)]">
+                <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-surface-2)] text-xs text-[var(--text-muted)]">
                   <th className="px-4 py-2.5 font-medium">时间</th>
                   <th className="px-3 py-2.5 font-medium">来源 / 协议</th>
                   <th className="px-3 py-2.5 font-medium">角色</th>
@@ -512,7 +512,7 @@ export default function HistoryView({ authRevision }: ViewProps) {
                   const meta = decisionMeta(entry.decision);
                   return (
                     <tr key={entry.id} className="hover:bg-[var(--bg-surface-2)]">
-                      <td className="whitespace-nowrap px-4 py-2.5 font-mono text-[11px] text-[var(--text-muted)]">
+                      <td className="whitespace-nowrap px-4 py-2.5 font-mono text-xs text-[var(--text-muted)]">
                         {entry.created_at || entry.timestamp || '—'}
                       </td>
                       <td className="whitespace-nowrap px-3 py-2.5 font-mono">
@@ -527,7 +527,7 @@ export default function HistoryView({ authRevision }: ViewProps) {
                         <div className="flex items-center gap-1.5">
                           <StatusTag tone={meta.tone} label={meta.label} />
                           {entry.upstream_status && entry.upstream_status >= 400 && (
-                            <span className="font-mono text-[11px] text-[var(--status-error)]">
+                            <span className="font-mono text-xs text-[var(--status-error)]">
                               HTTP {entry.upstream_status}
                             </span>
                           )}

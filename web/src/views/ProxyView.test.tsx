@@ -386,4 +386,51 @@ describe('ProxyView', () => {
     expect(alert).toHaveTextContent(/管理接口需要鉴权：管理口令无效/);
     expect(within(alert).getByRole('button', { name: '重试' })).toBeInTheDocument();
   });
+
+  it('supports transient in-memory smoke Bearer key, graceful 401 guidance, and signed USD formatting', async () => {
+    vi.spyOn(apiClient, 'getLogs').mockResolvedValue(makeLogsResponse([]));
+    const chatSpy = vi
+      .spyOn(apiClient, 'chatCompletions')
+      .mockRejectedValueOnce(new BabelApiError('Unauthorized', { status: 401, authRequired: false }))
+      .mockResolvedValueOnce({
+        id: 'chatcmpl-2',
+        object: 'chat.completion',
+        created: 1700000001,
+        model: 'gpt-4o-mini',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }],
+      });
+
+    const healthWithNegativeUsd = makeHealth();
+    healthWithNegativeUsd.roi = {
+      ...healthWithNegativeUsd.roi,
+      pricing_configured: true,
+      net_saved_usd: -0.0001,
+    };
+
+    render(<ProxyView health={healthWithNegativeUsd} authRevision={0} />);
+
+    // Negative USD formats as -$0.0001 rather than $-0.0001
+    expect(screen.getByText(/净省 -\$0\.0001/)).toBeInTheDocument();
+
+    // Unauthenticated smoke 401 shows actionable guidance
+    fireEvent.click(screen.getByRole('button', { name: /发送实测请求/ }));
+    expect(await screen.findByText(/上游需要 API Key：可在右侧填入一次性测试 Key/)).toBeInTheDocument();
+
+    // Transient Bearer key is passed only in header, toggleable, and never persisted to storage
+    const keyInput = screen.getByLabelText('实测请求一次性 API Key（仅内存）') as HTMLInputElement;
+    expect(keyInput.type).toBe('password');
+    fireEvent.click(screen.getByRole('button', { name: '显示测试 Key' }));
+    expect(keyInput.type).toBe('text');
+    fireEvent.change(keyInput, { target: { value: 'sk-transient-smoke-123' } });
+
+    fireEvent.click(screen.getByRole('button', { name: /发送实测请求/ }));
+    await waitFor(() => {
+      expect(chatSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ model: 'deepseek-chat' }),
+        { Authorization: 'Bearer sk-transient-smoke-123' },
+      );
+    });
+    expect(localStorage.length).toBe(0);
+    expect(sessionStorage.length).toBe(0);
+  });
 });

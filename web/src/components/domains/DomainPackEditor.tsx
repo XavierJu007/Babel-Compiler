@@ -87,7 +87,7 @@ export default function DomainPackEditor({
     <div className="babel-hairline-panel flex-1 space-y-4 p-4">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-3">
         <div className="flex flex-wrap items-center gap-2">
-          <h2 className="m-0 text-sm font-semibold text-[var(--text-primary)]">
+          <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">
             {draft.label || draft.name || '未命名领域'}
           </h2>
           <StatusTag tone={dirty ? 'warn' : 'neutral'} label={dirty ? '未保存修改' : sourceHint} />
@@ -103,7 +103,7 @@ export default function DomainPackEditor({
       {/* Pack metadata */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <label className="block space-y-1">
-          <span className="text-[11px] font-medium text-[var(--text-muted)]">领域标识 (name)</span>
+          <span className="text-xs font-medium text-[var(--text-muted)]">领域标识 (name)</span>
           <input
             type="text"
             aria-label="领域标识"
@@ -117,7 +117,7 @@ export default function DomainPackEditor({
         </label>
 
         <label className="block space-y-1">
-          <span className="text-[11px] font-medium text-[var(--text-muted)]">显示名称 (label)</span>
+          <span className="text-xs font-medium text-[var(--text-muted)]">显示名称 (label)</span>
           <input
             type="text"
             aria-label="显示名称"
@@ -131,7 +131,7 @@ export default function DomainPackEditor({
         </label>
 
         <label className="block space-y-1">
-          <span className="text-[11px] font-medium text-[var(--text-muted)]">版本 (version)</span>
+          <span className="text-xs font-medium text-[var(--text-muted)]">版本 (version)</span>
           <input
             type="number"
             aria-label="词典版本"
@@ -150,7 +150,7 @@ export default function DomainPackEditor({
         </label>
 
         <label className="block space-y-1">
-          <span className="text-[11px] font-medium text-[var(--text-muted)]">保存作用域</span>
+          <span className="text-xs font-medium text-[var(--text-muted)]">保存作用域</span>
           <select
             aria-label="保存作用域"
             disabled={busy}
@@ -214,10 +214,10 @@ export default function DomainPackEditor({
 
       {/* Entry CRUD form */}
       {currentEntry && (
-        <div className="space-y-3 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-3">
+        <div className="space-y-3 border-t border-[var(--border-hairline)] bg-[var(--bg-inset)] p-3">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <label className="block space-y-1">
-              <span className="text-[11px] font-medium text-[var(--text-muted)]">词条标识 (id)</span>
+              <span className="text-xs font-medium text-[var(--text-muted)]">词条标识 (id)</span>
               <input
                 type="text"
                 aria-label="词条标识"
@@ -229,7 +229,7 @@ export default function DomainPackEditor({
             </label>
 
             <label className="block space-y-1">
-              <span className="text-[11px] font-medium text-[var(--text-muted)]">
+              <span className="text-xs font-medium text-[var(--text-muted)]">
                 标准术语 / 规范表达 (canonical)
               </span>
               <input
@@ -245,7 +245,7 @@ export default function DomainPackEditor({
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <label className="block space-y-1">
-              <span className="text-[11px] font-medium text-[var(--text-muted)]">
+              <span className="text-xs font-medium text-[var(--text-muted)]">
                 同义表达 / 别名 (aliases，每行一项)
               </span>
               <textarea
@@ -259,7 +259,7 @@ export default function DomainPackEditor({
             </label>
 
             <label className="block space-y-1">
-              <span className="text-[11px] font-medium text-[var(--text-muted)]">
+              <span className="text-xs font-medium text-[var(--text-muted)]">
                 触发关键词 (triggers，每行一项)
               </span>
               <textarea
@@ -274,7 +274,7 @@ export default function DomainPackEditor({
           </div>
 
           <label className="block space-y-1">
-            <span className="text-[11px] font-medium text-[var(--text-muted)]">
+            <span className="text-xs font-medium text-[var(--text-muted)]">
               适用条件 / 约束前提 (condition / use_when，必填，每行一项)
             </span>
             <textarea
@@ -290,7 +290,7 @@ export default function DomainPackEditor({
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <label className="block space-y-1">
-              <span className="text-[11px] font-medium text-[var(--text-muted)]">
+              <span className="text-xs font-medium text-[var(--text-muted)]">
                 必须保留原样 (preserve，每行一项)
               </span>
               <textarea
@@ -304,7 +304,7 @@ export default function DomainPackEditor({
             </label>
 
             <label className="block space-y-1">
-              <span className="text-[11px] font-medium text-[var(--text-muted)]">
+              <span className="text-xs font-medium text-[var(--text-muted)]">
                 不可合并概念 (do_not_merge_with，每行一项)
               </span>
               <textarea
@@ -321,7 +321,7 @@ export default function DomainPackEditor({
           {/* Public symbols */}
           <div className="space-y-2 border-t border-[var(--border-subtle)] pt-2">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-medium text-[var(--text-muted)]">公共符号引用</span>
+              <span className="text-xs font-medium text-[var(--text-muted)]">公共符号引用</span>
               <Button
                 size="sm"
                 variant="ghost"
@@ -387,7 +387,7 @@ export default function DomainPackEditor({
           {/* Examples CRUD */}
           <div className="space-y-2 border-t border-[var(--border-subtle)] pt-2">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-medium text-[var(--text-muted)]">输入 → 输出示例</span>
+              <span className="text-xs font-medium text-[var(--text-muted)]">输入 → 输出示例</span>
               <Button
                 size="sm"
                 variant="ghost"
@@ -404,7 +404,7 @@ export default function DomainPackEditor({
             </div>
 
             {(currentEntry.examples ?? []).length === 0 ? (
-              <p className="m-0 text-[11px] text-[var(--text-faint)]">
+              <p className="m-0 text-xs text-[var(--text-faint)]">
                 暂无示例。示例应保持语义等价，不补写原文未出现的约束。
               </p>
             ) : (
@@ -461,7 +461,7 @@ export default function DomainPackEditor({
 
       <details className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-3 py-2">
         <summary className="text-xs font-medium text-[var(--text-secondary)]">高级：预览完整 JSON</summary>
-        <pre className="m-0 mt-2 max-h-56 overflow-auto font-mono text-[11px] text-[var(--text-secondary)] whitespace-pre-wrap break-words">
+        <pre className="m-0 mt-2 max-h-56 overflow-auto font-mono text-xs text-[var(--text-secondary)] whitespace-pre-wrap break-words">
           {JSON.stringify(
             {
               schema_version: draft.schema_version || 1,

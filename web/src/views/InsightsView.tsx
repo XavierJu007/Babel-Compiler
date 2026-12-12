@@ -99,10 +99,10 @@ export default function InsightsView({ health, authRevision }: ViewProps) {
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] pb-3">
         <div>
-          <h1 className="m-0 text-base font-semibold text-[var(--text-primary)]">
+          <h1 className="m-0 text-xl font-semibold text-[var(--text-primary)]">
             <DecryptedText text="节省看板" animateOn="view" />
           </h1>
-          <p className="m-0 mt-0.5 text-xs text-[var(--text-muted)]">
+          <p className="m-0 mt-0.5 text-[13px] text-[var(--text-muted)]">
             1h / 24h / 7d 跨通道 Token 节省趋势、协议与角色分布及 ROI 分析
           </p>
         </div>
@@ -180,7 +180,7 @@ export default function InsightsView({ health, authRevision }: ViewProps) {
           <div className="mt-1 font-mono text-2xl font-semibold text-[var(--status-ok)] tabular-nums">
             <CountUp to={savedTokens} separator="," />
           </div>
-          <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+          <div className="mt-1 font-mono text-xs text-[var(--text-muted)] tabular-nums">
             代理 {formatCompactTokens(clampNonNegative(totals?.proxy_saved))} · 编译台{' '}
             {formatCompactTokens(clampNonNegative(totals?.compile_saved))}
           </div>
@@ -191,7 +191,7 @@ export default function InsightsView({ health, authRevision }: ViewProps) {
           <div className="mt-1 font-mono text-2xl font-semibold text-[var(--text-primary)] tabular-nums">
             <CountUp to={origTokens} separator="," />
           </div>
-          <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+          <div className="mt-1 font-mono text-xs text-[var(--text-muted)] tabular-nums">
             实际发送 {formatCompactTokens(sentTokens)}
           </div>
         </SpotlightCard>
@@ -201,7 +201,7 @@ export default function InsightsView({ health, authRevision }: ViewProps) {
           <div className="mt-1 font-mono text-2xl font-semibold text-[var(--accent-cyan)] tabular-nums">
             <CountUp to={Number(ratioPct.toFixed(1))} decimals={1} suffix="%" />
           </div>
-          <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+          <div className="mt-1 font-mono text-xs text-[var(--text-muted)] tabular-nums">
             {RANGE_LABEL[range]}口径
           </div>
         </SpotlightCard>
@@ -211,7 +211,7 @@ export default function InsightsView({ health, authRevision }: ViewProps) {
           <div className="mt-1 font-mono text-2xl font-semibold text-[var(--text-primary)] tabular-nums">
             <CountUp to={eventsCount} separator="," />
           </div>
-          <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+          <div className="mt-1 font-mono text-xs text-[var(--text-muted)] tabular-nums">
             步长 {series?.step_seconds ? `${series.step_seconds}s` : '—'}
           </div>
         </SpotlightCard>
@@ -221,7 +221,7 @@ export default function InsightsView({ health, authRevision }: ViewProps) {
           <div className="mt-1 font-mono text-2xl font-semibold text-[var(--status-warn)] tabular-nums">
             <CountUp to={drySaved} separator="," />
           </div>
-          <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+          <div className="mt-1 font-mono text-xs text-[var(--text-muted)] tabular-nums">
             {dryOrig > 0 ? `潜在率 ${((drySaved / dryOrig) * 100).toFixed(1)}%` : '仅测算未改写'}
           </div>
         </SpotlightCard>
@@ -236,7 +236,7 @@ export default function InsightsView({ health, authRevision }: ViewProps) {
               : `${RANGE_LABEL[range]}尚无实际节省流量记录`}
           </span>
           {drySaved > 0 && (
-            <span className="font-mono text-[11px] text-[var(--status-warn)] tabular-nums">
+            <span className="font-mono text-xs text-[var(--status-warn)] tabular-nums">
               另有 Dry-Run 测算潜在可省 {formatExactTokens(drySaved)} tokens
             </span>
           )}
@@ -254,7 +254,7 @@ export default function InsightsView({ health, authRevision }: ViewProps) {
           />
         </div>
         {series?.note && (
-          <p className="m-0 text-[11px] text-[var(--text-muted)]">{series.note}</p>
+          <p className="m-0 text-xs text-[var(--text-muted)]">{series.note}</p>
         )}
       </div>
 

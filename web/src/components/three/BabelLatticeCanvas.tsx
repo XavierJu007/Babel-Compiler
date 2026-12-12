@@ -47,7 +47,7 @@ function StaticLatticeFallback({ theme, className = '' }: BabelLatticeCanvasProp
   return (
     <svg
       viewBox="0 0 640 240"
-      className={`h-full w-full select-none ${className}`}
+      className={`pointer-events-none h-full w-full select-none ${className}`.trim()}
       fill="none"
       aria-hidden="true"
       data-lattice-mode="static-fallback"
@@ -95,10 +95,12 @@ export default function BabelLatticeCanvas({ theme, className = '' }: BabelLatti
   }
 
   return (
-    <LatticeErrorBoundary fallback={fallback}>
-      <Suspense fallback={fallback}>
-        <LazyThreeLatticeScene theme={theme} className={className} />
-      </Suspense>
-    </LatticeErrorBoundary>
+    <div className="pointer-events-none h-full w-full" aria-hidden="true">
+      <LatticeErrorBoundary fallback={fallback}>
+        <Suspense fallback={fallback}>
+          <LazyThreeLatticeScene theme={theme} className={className} />
+        </Suspense>
+      </LatticeErrorBoundary>
+    </div>
   );
 }

@@ -34,7 +34,7 @@ export default function StatusTag({ tone = 'neutral', label, className = '', ...
   const styles = TONE_CLASSES[tone];
   return (
     <span
-      className={`inline-flex items-center gap-1.5 rounded-[4px] px-2 py-0.5 text-[11px] font-medium leading-4 tabular-nums ${styles.container} ${className}`.trim()}
+      className={`inline-flex items-center gap-1.5 rounded-[4px] px-2 py-0.5 text-xs font-medium leading-4 tabular-nums ${styles.container} ${className}`.trim()}
       {...rest}
     >
       <span className={`h-1.5 w-1.5 rounded-[1px] shrink-0 ${styles.dot}`} aria-hidden="true" />

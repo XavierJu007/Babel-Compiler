@@ -104,4 +104,19 @@ describe('AppShell & Design Guardrails', () => {
     expect(tokensCss).not.toMatch(/9999px/);
     expect(statusTag).not.toMatch(/rounded-full/);
   });
+
+  it('portals overlays above sticky header and removes stacking/pointer traps on main and canvas', async () => {
+    const { container } = render(<App />);
+
+    const mainEl = container.querySelector('main');
+    expect(mainEl).not.toBeNull();
+    expect(mainEl?.className).not.toContain('z-10');
+
+    const canvasBackdrop = container.querySelector('[aria-hidden="true"].fixed');
+    expect(canvasBackdrop?.className).toContain('pointer-events-none');
+
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    const dialog = await screen.findByRole('dialog', { name: '命令面板' });
+    expect(dialog.parentElement?.parentElement).toBe(document.body);
+  });
 });

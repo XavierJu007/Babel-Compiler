@@ -98,6 +98,7 @@ describe('HistoryView', () => {
       expect(detailSpy).toHaveBeenCalledWith('aud-1', expect.any(AbortSignal));
     });
     const dialog = await screen.findByRole('dialog', { name: '历史审计详情' });
+    expect(dialog.parentElement?.parentElement).toBe(document.body);
     expect(within(dialog).getByText(/Original system instructions for testing/)).toBeInTheDocument();
 
     fireEvent.keyDown(window, { key: 'Escape' });

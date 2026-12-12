@@ -65,7 +65,7 @@ function renderStageRow(stage: ValidationStage) {
             {STAGE_LABELS[stage.name] || stage.name}
           </span>
         </div>
-        <div className="flex items-center gap-2 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+        <div className="flex items-center gap-2 font-mono text-xs text-[var(--text-muted)] tabular-nums">
           {stage.model && <span>{stage.model}</span>}
           {typeof stage.duration_ms === 'number' && Number.isFinite(stage.duration_ms) && (
             <span>{stage.duration_ms} ms</span>
@@ -76,20 +76,20 @@ function renderStageRow(stage: ValidationStage) {
 
       {hasDetails && (
         <details className="mt-2">
-          <summary className="inline-flex items-center gap-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+          <summary className="inline-flex items-center gap-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
             <ChevronDown className="h-3 w-3" aria-hidden="true" />
             <span>查看阶段明细</span>
           </summary>
           <div className="mt-1.5 space-y-1.5">
             {stage.issues?.length > 0 && (
-              <ul className="m-0 list-disc space-y-0.5 pl-4 font-mono text-[11px] text-[var(--status-warn)]">
+              <ul className="m-0 list-disc space-y-0.5 pl-4 font-mono text-xs text-[var(--status-warn)]">
                 {stage.issues.map((issue, idx) => (
                   <li key={idx}>{issue}</li>
                 ))}
               </ul>
             )}
             {stage.reading && (
-              <pre className="m-0 max-h-48 overflow-auto rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 font-mono text-[11px] text-[var(--text-secondary)] whitespace-pre-wrap break-words">
+              <pre className="m-0 max-h-48 overflow-auto rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 font-mono text-xs text-[var(--text-secondary)] whitespace-pre-wrap break-words">
                 {JSON.stringify(stage.reading, null, 2)}
               </pre>
             )}
@@ -155,14 +155,14 @@ export default function ValidationBreakdown({
           <StatusTag tone={tone} label={statusBadgeLabel} />
         </div>
         <div className="flex items-center gap-2">
-          <span className="font-mono text-[11px] text-[var(--text-muted)]">
+          <span className="font-mono text-xs text-[var(--text-muted)]">
             {validation?.policy_version || 'semantic-gate-v2'}
           </span>
           {showSettingsAction && onOpenSettings && (
             <button
               type="button"
               onClick={onOpenSettings}
-              className="rounded-[4px] border border-[var(--accent-primary)] bg-[var(--accent-tint)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--accent-primary)] hover:text-[var(--accent-ink)]"
+              className="rounded-[4px] border border-[var(--accent-primary)] bg-[var(--accent-tint)] px-2 py-0.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--accent-primary)] hover:text-[var(--accent-ink)]"
             >
               前往设置配置 Key
             </button>
@@ -188,7 +188,7 @@ export default function ValidationBreakdown({
 
       {stages.length > 0 && (
         <div className="space-y-1.5 pt-1">
-          <div className="font-mono text-[11px] text-[var(--text-muted)]">校验阶段明细</div>
+          <div className="font-mono text-xs text-[var(--text-muted)]">校验阶段明细</div>
           <div className="space-y-1.5">{stages.map(renderStageRow)}</div>
         </div>
       )}

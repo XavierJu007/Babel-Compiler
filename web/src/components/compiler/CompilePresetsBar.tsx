@@ -85,7 +85,7 @@ export function CompileHistoryDrawer({ records, onSelect, onClear }: CompileHist
         <div className="flex items-center gap-2">
           <History className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
           <span className="text-xs font-semibold text-[var(--text-primary)]">最近编译记录</span>
-          <span className="font-mono text-[11px] text-[var(--text-muted)]">仅保存在当前浏览器</span>
+          <span className="font-mono text-xs text-[var(--text-muted)]">仅保存在当前浏览器</span>
         </div>
         {records.length > 0 && (
           <Button size="sm" variant="ghost" onClick={onClear}>
@@ -109,7 +109,7 @@ export function CompileHistoryDrawer({ records, onSelect, onClear }: CompileHist
               onClick={() => onSelect(entry)}
               className="flex flex-col gap-1 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-2.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-2)]"
             >
-              <div className="flex w-full items-center justify-between gap-2 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+              <div className="flex w-full items-center justify-between gap-2 font-mono text-xs text-[var(--text-muted)] tabular-nums">
                 <span>
                   {entry.ts} · {entry.strategy}
                 </span>

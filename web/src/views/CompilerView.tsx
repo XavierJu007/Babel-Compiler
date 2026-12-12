@@ -572,10 +572,10 @@ export default function CompilerView({ health, authRevision, onOpenSettings }: C
     <section className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] pb-3">
         <div>
-          <h1 className="m-0 text-base font-semibold text-[var(--text-primary)]">
+          <h1 className="m-0 text-xl font-semibold text-[var(--text-primary)]">
             <DecryptedText text="提示词编译台" animateOn="view" sequential speed={25} />
           </h1>
-          <p className="m-0 mt-0.5 text-xs text-[var(--text-muted)]">
+          <p className="m-0 mt-0.5 text-[13px] text-[var(--text-muted)]">
             零 LLM 潜力预分析、SSE 流式巴别语编译与结构/语义等价门禁
           </p>
         </div>
@@ -622,7 +622,7 @@ export default function CompilerView({ health, authRevision, onOpenSettings }: C
 
       {showOperators && (
         <div className="flex flex-wrap items-center gap-1.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2">
-          <span className="mr-1 font-mono text-[11px] text-[var(--text-muted)]">插入算子</span>
+          <span className="mr-1 font-mono text-xs text-[var(--text-muted)]">插入算子</span>
           {LOGIC_OPERATORS.map((op) => (
             <button
               key={op.sym}
@@ -679,7 +679,7 @@ export default function CompilerView({ health, authRevision, onOpenSettings }: C
           {showAdvanced && (
             <div className="mt-2.5 grid grid-cols-1 gap-3 sm:grid-cols-3">
               <label className="block space-y-1">
-                <span className="text-[11px] font-medium text-[var(--text-muted)]">目标 Token 编码</span>
+                <span className="text-xs font-medium text-[var(--text-muted)]">目标 Token 编码</span>
                 <select
                   aria-label="目标 Token 编码"
                   value={tokenEncoding}
@@ -697,7 +697,7 @@ export default function CompilerView({ health, authRevision, onOpenSettings }: C
               </label>
 
               <label className="block space-y-1">
-                <span className="text-[11px] font-medium text-[var(--text-muted)]">校验模式</span>
+                <span className="text-xs font-medium text-[var(--text-muted)]">校验模式</span>
                 <select
                   aria-label="校验模式"
                   value={validationMode}
@@ -714,7 +714,7 @@ export default function CompilerView({ health, authRevision, onOpenSettings }: C
               </label>
 
               <label className="block space-y-1">
-                <span className="text-[11px] font-medium text-[var(--text-muted)]">盲读阅读器覆盖</span>
+                <span className="text-xs font-medium text-[var(--text-muted)]">盲读阅读器覆盖</span>
                 <input
                   type="text"
                   aria-label="盲读阅读器覆盖"
@@ -745,7 +745,7 @@ export default function CompilerView({ health, authRevision, onOpenSettings }: C
               </label>
               <span
                 data-testid="codepoint-counter"
-                className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums"
+                className="font-mono text-xs text-[var(--text-muted)] tabular-nums"
               >
                 {codePointCount} 字 · ~{estimatedInputTokens} tok
               </span>
@@ -817,7 +817,7 @@ export default function CompilerView({ health, authRevision, onOpenSettings }: C
             </div>
 
             <div className="flex items-center gap-2">
-              <span className="hidden sm:inline font-mono text-[11px] text-[var(--text-faint)]">⌘/Ctrl+↵</span>
+              <span className="hidden sm:inline font-mono text-xs text-[var(--text-faint)]">⌘/Ctrl+↵</span>
               {compiling && (
                 <Button size="sm" variant="danger" onClick={handleStopCompile}>
                   <Square className="h-3 w-3" aria-hidden="true" />
@@ -856,7 +856,7 @@ export default function CompilerView({ health, authRevision, onOpenSettings }: C
                 Babel 语义图输出
               </label>
               {completionRevealSeq > 0 && !compiling && outputText && (
-                <span className="font-mono text-[11px] text-[var(--status-ok)]">
+                <span className="font-mono text-xs text-[var(--status-ok)]">
                   <DecryptedText
                     key={completionRevealSeq}
                     text="· 已收敛"
@@ -910,7 +910,7 @@ export default function CompilerView({ health, authRevision, onOpenSettings }: C
                     <span className="h-2 w-2 animate-pulse rounded-[1px] bg-[var(--accent-cyan)]" aria-hidden="true" />
                     <span className="font-medium text-[var(--text-primary)]">{stageLabel || '编译中…'}</span>
                   </div>
-                  <span className="font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
+                  <span className="font-mono text-xs text-[var(--text-secondary)] tabular-nums">
                     {elapsedSeconds.toFixed(1)}s
                   </span>
                 </motion.div>
@@ -922,19 +922,19 @@ export default function CompilerView({ health, authRevision, onOpenSettings }: C
               <SpotlightCard className="!p-2.5">
                 <div className="grid grid-cols-3 gap-2 font-mono text-xs tabular-nums">
                   <div>
-                    <div className="text-[11px] text-[var(--text-muted)]">Token 压缩</div>
+                    <div className="text-xs text-[var(--text-muted)]">Token 压缩</div>
                     <div className="mt-0.5 text-[var(--text-primary)]">
                       <CountUp to={origTok} duration={0.45} /> → <CountUp to={compTok} duration={0.45} />
                     </div>
                   </div>
                   <div>
-                    <div className="text-[11px] text-[var(--text-muted)]">缩减比例</div>
+                    <div className="text-xs text-[var(--text-muted)]">缩减比例</div>
                     <div className="mt-0.5 text-[var(--status-ok)]">
                       {savedPct !== null ? `${savedPct}%` : compileResult.stats.compression_ratio || '—'}
                     </div>
                   </div>
                   <div>
-                    <div className="text-[11px] text-[var(--text-muted)]">耗时 · 编码</div>
+                    <div className="text-xs text-[var(--text-muted)]">耗时 · 编码</div>
                     <div className="mt-0.5 text-[var(--text-secondary)]">
                       {compileResult.elapsed_ms} ms · {compileResult.stats.measurement_encoding || 'estimate'}
                     </div>

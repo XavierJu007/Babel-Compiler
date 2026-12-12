@@ -503,8 +503,8 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
     <section className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] pb-3">
         <div>
-          <h1 className="m-0 text-base font-semibold text-[var(--text-primary)]">方案与上游设置</h1>
-          <p className="m-0 mt-0.5 text-xs text-[var(--text-muted)]">
+          <h1 className="m-0 text-xl font-semibold text-[var(--text-primary)]">方案与上游设置</h1>
+          <p className="m-0 mt-0.5 text-[13px] text-[var(--text-muted)]">
             配置编译模型、协议上游路由、故障转移关联方案与本地会话凭据
           </p>
         </div>
@@ -631,7 +631,7 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
           />
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-3">
-            <span className="font-mono text-[11px] text-[var(--text-muted)]">
+            <span className="font-mono text-xs text-[var(--text-muted)]">
               配置文件：{config?.config_path || '~/.babel_config.json'}
             </span>
             <Button

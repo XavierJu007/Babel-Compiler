@@ -81,8 +81,13 @@ function TowerLattice({ theme }: { theme: ResolvedTheme }) {
 
 export default function BabelLatticeScene({ theme, className = '' }: BabelLatticeSceneProps) {
   return (
-    <div className={`h-full w-full ${className}`} data-lattice-mode="r3f-webgl" aria-hidden="true">
+    <div
+      className={`pointer-events-none h-full w-full ${className}`.trim()}
+      data-lattice-mode="r3f-webgl"
+      aria-hidden="true"
+    >
       <Canvas
+        style={{ pointerEvents: 'none' }}
         dpr={[1, 1.5]}
         camera={{ position: [0, 0.6, 4.4], fov: 40 }}
         gl={{ antialias: true, alpha: true, powerPreference: 'low-power' }}

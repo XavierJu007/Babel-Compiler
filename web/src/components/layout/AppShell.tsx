@@ -194,16 +194,16 @@ export default function AppShell({ activeTab, onTabChange, children }: AppShellP
   return (
     <div className="relative flex min-h-screen flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Subtle architectural 3D lattice backdrop */}
-      <div className="pointer-events-none fixed inset-x-0 top-0 h-56 opacity-45" aria-hidden="true">
+      <div className="pointer-events-none fixed inset-x-0 top-0 z-0 h-56 opacity-45" aria-hidden="true">
         <BabelLatticeCanvas theme={resolvedTheme} />
       </div>
 
       <header className="sticky top-0 z-30 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 backdrop-blur-sm">
-        <div className="mx-auto flex h-12 max-w-[1440px] items-center justify-between gap-3 px-4">
-          <div className="flex min-w-0 items-center gap-3">
-            <img src={logoSrc} alt="Babel Compiler" className="h-6 w-6 rounded-[4px] object-contain" />
+        <div className="mx-auto flex h-12 max-w-[1440px] items-center justify-between gap-2 px-3 sm:gap-3 sm:px-4">
+          <div className="flex min-w-0 items-center gap-2 sm:gap-3">
+            <img src={logoSrc} alt="Babel Compiler" className="h-6 w-6 shrink-0 rounded-[4px] object-contain" />
             <span className="font-mono text-[13px] font-semibold tracking-tight text-[var(--text-primary)] whitespace-nowrap">
-              BABEL COMPILER
+              BABEL<span className="hidden min-[420px]:inline"> COMPILER</span>
             </span>
             <span className="hidden sm:inline-block h-3.5 w-px bg-[var(--border-hairline)]" aria-hidden="true" />
             <div className="hidden lg:block">
@@ -218,7 +218,7 @@ export default function AppShell({ activeTab, onTabChange, children }: AppShellP
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             <div
               role="group"
               aria-label="主题切换"
@@ -226,9 +226,9 @@ export default function AppShell({ activeTab, onTabChange, children }: AppShellP
             >
               {(
                 [
-                  { id: 'night', label: 'Night', icon: <Sparkles className="h-3 w-3" aria-hidden="true" /> },
-                  { id: 'dark', label: 'Dark', icon: <Moon className="h-3 w-3" aria-hidden="true" /> },
-                  { id: 'light', label: 'Light', icon: <Sun className="h-3 w-3" aria-hidden="true" /> },
+                  { id: 'night', label: 'Night', icon: <Sparkles className="hidden sm:block h-3 w-3" aria-hidden="true" /> },
+                  { id: 'dark', label: 'Dark', icon: <Moon className="hidden sm:block h-3 w-3" aria-hidden="true" /> },
+                  { id: 'light', label: 'Light', icon: <Sun className="hidden sm:block h-3 w-3" aria-hidden="true" /> },
                 ] as const
               ).map((opt) => {
                 const active = themePref === opt.id;
@@ -240,7 +240,7 @@ export default function AppShell({ activeTab, onTabChange, children }: AppShellP
                     aria-pressed={active}
                     onClick={() => applyThemePref(opt.id)}
                     className={[
-                      'inline-flex items-center gap-1 rounded-[3px] px-2 py-1 text-[11px] font-medium transition-colors',
+                      'inline-flex items-center gap-1 rounded-[3px] px-1.5 py-1 text-xs font-medium transition-colors sm:px-2',
                       active
                         ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)] border border-[var(--border-hairline)]'
                         : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] border border-transparent',
@@ -257,7 +257,7 @@ export default function AppShell({ activeTab, onTabChange, children }: AppShellP
               type="button"
               onClick={() => setPaletteOpen(true)}
               aria-label="打开命令面板"
-              className="inline-flex h-7 items-center gap-1.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-2 font-mono text-[11px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              className="inline-flex h-7 items-center gap-1 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-2 font-mono text-xs text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
             >
               <Command className="h-3 w-3" aria-hidden="true" />
               <span>K</span>
@@ -275,7 +275,7 @@ export default function AppShell({ activeTab, onTabChange, children }: AppShellP
         </div>
 
         {/* Compact mobile/tablet underline rail */}
-        <div className="border-t border-[var(--border-subtle)] px-4 lg:hidden overflow-x-auto">
+        <div className="border-t border-[var(--border-subtle)] px-3 sm:px-4 lg:hidden overflow-x-auto">
           <Tabs
             items={NAV_TABS}
             activeId={activeTab}
@@ -298,7 +298,7 @@ export default function AppShell({ activeTab, onTabChange, children }: AppShellP
         onDismiss={() => setAuthBannerOpen(false)}
       />
 
-      <main className="relative z-10 mx-auto w-full max-w-[1440px] flex-1 px-4 py-5">
+      <main className="relative mx-auto w-full max-w-[1440px] flex-1 px-4 py-5">
         <div
           id={`panel-${activeTab}`}
           role="tabpanel"
@@ -309,9 +309,9 @@ export default function AppShell({ activeTab, onTabChange, children }: AppShellP
         </div>
       </main>
 
-      <footer className="relative z-10 border-t border-[var(--border-hairline)] bg-[var(--bg-surface)]">
-        <div className="mx-auto flex h-7 max-w-[1440px] items-center justify-between gap-4 px-4 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-          <div className="flex items-center gap-3 overflow-x-auto whitespace-nowrap">
+      <footer className="relative border-t border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+        <div className="mx-auto flex min-h-7 max-w-[1440px] flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-1 font-mono text-xs text-[var(--text-muted)] tabular-nums">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <StatusTag
               tone={serviceOnline === false ? 'error' : 'ok'}
               label={serviceOnline === false ? '服务未响应' : '服务运行中'}

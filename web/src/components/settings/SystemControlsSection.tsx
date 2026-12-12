@@ -53,7 +53,7 @@ export default function SystemControlsSection({
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <HardDrive className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
-              <h2 className="m-0 text-sm font-semibold text-[var(--text-primary)]">磁盘与校验缓存</h2>
+              <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">磁盘与校验缓存</h2>
             </div>
             <Button
               size="sm"
@@ -70,15 +70,15 @@ export default function SystemControlsSection({
             <div>
               编译缓存条目：{cacheCount.toLocaleString()} 条 · 体积 {formatBytes(cacheBytes)}
             </div>
-            {cachePath && <div className="mt-1 truncate text-[11px] text-[var(--text-muted)]">{cachePath}</div>}
+            {cachePath && <div className="mt-1 truncate text-xs text-[var(--text-muted)]">{cachePath}</div>}
           </div>
         </div>
 
         <div className="border-t border-[var(--border-subtle)] pt-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h3 className="m-0 text-xs font-semibold text-[var(--text-primary)]">外观主题</h3>
-              <p className="m-0 mt-0.5 text-[11px] text-[var(--text-muted)]">仅保存在当前浏览器 localStorage</p>
+              <h3 className="m-0 text-sm font-semibold text-[var(--text-primary)]">外观主题</h3>
+              <p className="m-0 mt-0.5 text-xs text-[var(--text-muted)]">仅保存在当前浏览器 localStorage</p>
             </div>
             <div
               role="group"
@@ -122,14 +122,14 @@ export default function SystemControlsSection({
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <KeyRound className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
-              <h2 className="m-0 text-sm font-semibold text-[var(--text-primary)]">管理接口鉴权 (BABEL_AUTH_TOKEN)</h2>
+              <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">管理接口鉴权 (BABEL_AUTH_TOKEN)</h2>
             </div>
             <StatusTag
               tone={hasAuthToken ? 'ok' : 'neutral'}
               label={hasAuthToken ? '当前会话已设置' : '当前会话未设置'}
             />
           </div>
-          <p className="m-0 text-[11px] text-[var(--text-muted)]">
+          <p className="m-0 text-xs text-[var(--text-muted)]">
             凭据仅保存在当前标签页 sessionStorage，随 /api/* 请求自动附带 X-Babel-Auth-Token。
           </p>
           <div className="flex flex-wrap items-center gap-2">
@@ -161,8 +161,8 @@ export default function SystemControlsSection({
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
           <div>
-            <h3 className="m-0 text-xs font-semibold text-[var(--text-primary)]">本地服务生命周期</h3>
-            <p className="m-0 mt-0.5 text-[11px] text-[var(--text-muted)]">安全停止本机 Babel 代理与 Web 控制台</p>
+            <h3 className="m-0 text-sm font-semibold text-[var(--text-primary)]">本地服务生命周期</h3>
+            <p className="m-0 mt-0.5 text-xs text-[var(--text-muted)]">安全停止本机 Babel 代理与 Web 控制台</p>
           </div>
           <Button
             size="sm"

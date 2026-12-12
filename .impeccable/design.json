@@ -1,0 +1,202 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-12T00:38:00Z",
+  "title": "Design System: Babel Compiler Web Console",
+  "extensions": {
+    "colorMeta": {
+      "night-canvas": {
+        "role": "neutral",
+        "displayName": "Night Canvas",
+        "canonical": "#070a18",
+        "tonalRamp": ["#040610", "#070a18", "#0d1228", "#121836", "#182046", "#2c3663", "#64709e", "#eef2ff"]
+      },
+      "night-surface": {
+        "role": "neutral",
+        "displayName": "Night Surface",
+        "canonical": "#0d1228",
+        "tonalRamp": ["#050814", "#090d1f", "#0d1228", "#121836", "#182046", "#2a3562", "#7884ba", "#eef2ff"]
+      },
+      "night-accent-primary": {
+        "role": "primary",
+        "displayName": "Night Indigo Accent",
+        "canonical": "#6c8cff",
+        "tonalRamp": ["#1a234f", "#2b3a80", "#4258b8", "#5772e3", "#6c8cff", "#8ca6ff", "#b5c6ff", "#e8eeff"]
+      },
+      "night-accent-cyan": {
+        "role": "secondary",
+        "displayName": "Telemetry Cyan",
+        "canonical": "#38d9f5",
+        "tonalRamp": ["#0d3540", "#135263", "#1b7891", "#25a5c4", "#38d9f5", "#6be3f8", "#a8effb", "#e6fbfe"]
+      },
+      "status-ok": {
+        "role": "semantic",
+        "displayName": "Adopted Emerald",
+        "canonical": "#34d399",
+        "tonalRamp": ["#0c3626", "#13543b", "#1a7a56", "#23a877", "#34d399", "#64e1b4", "#9ef0d2", "#e3fbf2"]
+      },
+      "status-warn": {
+        "role": "semantic",
+        "displayName": "Dry-Run Amber",
+        "canonical": "#f59e0b",
+        "tonalRamp": ["#452803", "#6e4105", "#9c5e08", "#cc7e09", "#f59e0b", "#f8b848", "#fbd389", "#fef4dc"]
+      },
+      "status-error": {
+        "role": "semantic",
+        "displayName": "Gate Failure Coral",
+        "canonical": "#f87171",
+        "tonalRamp": ["#4a1414", "#781f1f", "#a82d2d", "#d44545", "#f87171", "#fa9999", "#fcc4c4", "#feecec"]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Display Telemetry",
+        "purpose": "Hero KPI numeric counters in monospace tabular format."
+      },
+      "headline": {
+        "displayName": "View Headline",
+        "purpose": "Top-level view h1 headers (20px) establishing clear hierarchy above 15px panel titles."
+      },
+      "title": {
+        "displayName": "Panel Title",
+        "purpose": "Section h2 headings inside hairline panels and modal headers."
+      },
+      "body": {
+        "displayName": "Body Copy",
+        "purpose": "Primary UI copy, descriptions, tab labels, and standard buttons."
+      },
+      "label": {
+        "displayName": "Label & Monospace Meta",
+        "purpose": "12px minimum floor for form labels, tags, table headers, and footer telemetry."
+      }
+    },
+    "shadows": [
+      {
+        "name": "shadow-popover",
+        "value": "0 12px 32px rgba(2, 4, 14, 0.65)",
+        "purpose": "Elevation shadow for portaled overlays (HistoryDetailDrawer, CommandPalette, AboutPosterModal)."
+      },
+      {
+        "name": "focus-ring",
+        "value": "0 0 0 2px var(--bg-canvas), 0 0 0 4px var(--accent-cyan)",
+        "purpose": "Accessible keyboard focus-visible indicator."
+      }
+    ],
+    "motion": [
+      {
+        "name": "ease-tab-underline",
+        "value": "cubic-bezier(0.22, 1, 0.36, 1)",
+        "purpose": "180ms underline transition for workspace and onboarding tab rails."
+      },
+      {
+        "name": "duration-control",
+        "value": "150ms",
+        "purpose": "Color and border transitions on buttons and filter segments."
+      }
+    ],
+    "breakpoints": [
+      { "name": "wordmark", "value": "420px" },
+      { "name": "sm", "value": "640px" },
+      { "name": "md", "value": "768px" },
+      { "name": "lg", "value": "1024px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Main commit action such as saving profile configuration or running compilation.",
+      "html": "<button type=\"button\" class=\"ds-btn-primary\">保存并激活方案</button>",
+      "css": ".ds-btn-primary { display: inline-flex; align-items: center; justify-content: center; height: 32px; padding: 0 14px; border-radius: 4px; border: 1px solid var(--accent-primary, #6c8cff); background: var(--accent-primary, #6c8cff); color: var(--accent-ink, #040714); font-size: 13px; font-weight: 500; cursor: pointer; transition: background-color 150ms, border-color 150ms; } .ds-btn-primary:hover { background: var(--accent-primary-hover, #8ca6ff); border-color: var(--accent-primary-hover, #8ca6ff); } .ds-btn-primary:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--bg-canvas, #070a18), 0 0 0 4px var(--accent-cyan, #38d9f5); } .ds-btn-primary:active { opacity: 0.92; }"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Operational controls like smoke tests, refresh, and export actions.",
+      "html": "<button type=\"button\" class=\"ds-btn-secondary\">发送实测请求</button>",
+      "css": ".ds-btn-secondary { display: inline-flex; align-items: center; justify-content: center; height: 32px; padding: 0 14px; border-radius: 4px; border: 1px solid var(--border-hairline, rgba(185,166,255,0.16)); background: var(--bg-surface-2, #121836); color: var(--text-primary, #eef2ff); font-size: 13px; font-weight: 500; cursor: pointer; transition: background-color 150ms, border-color 150ms; } .ds-btn-secondary:hover { background: var(--bg-surface-3, #182046); border-color: var(--border-strong, rgba(185,166,255,0.30)); } .ds-btn-secondary:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--bg-canvas, #070a18), 0 0 0 4px var(--accent-cyan, #38d9f5); } .ds-btn-secondary:active { opacity: 0.9; }"
+    },
+    {
+      "name": "Danger Button",
+      "kind": "button",
+      "refersTo": "button-danger",
+      "description": "High-impact actions like clearing cache, stopping compilation, or resetting an open circuit.",
+      "html": "<button type=\"button\" class=\"ds-btn-danger\">立即恢复编译</button>",
+      "css": ".ds-btn-danger { display: inline-flex; align-items: center; justify-content: center; height: 28px; padding: 0 10px; border-radius: 4px; border: 1px solid var(--status-error, #f87171); background: var(--status-error-tint, rgba(248,113,113,0.13)); color: var(--status-error, #f87171); font-size: 12px; font-weight: 500; cursor: pointer; transition: background-color 150ms, color 150ms; } .ds-btn-danger:hover { background: var(--status-error, #f87171); color: #ffffff; } .ds-btn-danger:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--bg-canvas, #070a18), 0 0 0 4px var(--accent-cyan, #38d9f5); } .ds-btn-danger:active { opacity: 0.9; }"
+    },
+    {
+      "name": "Status Tag",
+      "kind": "chip",
+      "refersTo": "status-tag",
+      "description": "Orthogonal 4px badge with 6px square dot indicating liveness, circuit, or gate verdicts.",
+      "html": "<span class=\"ds-status-tag\"><span class=\"ds-status-dot\"></span><span>实时编译启用</span></span>",
+      "css": ".ds-status-tag { display: inline-flex; align-items: center; gap: 6px; border-radius: 4px; border: 1px solid var(--border-hairline, rgba(185,166,255,0.16)); background: var(--status-ok-tint, rgba(52,211,153,0.12)); color: var(--status-ok, #34d399); padding: 2px 8px; font-size: 12px; line-height: 16px; font-weight: 500; font-variant-numeric: tabular-nums; } .ds-status-dot { width: 6px; height: 6px; border-radius: 1px; background: currentColor; }"
+    },
+    {
+      "name": "Underline Navigation Tab",
+      "kind": "nav",
+      "refersTo": "nav-tab",
+      "description": "Primary header and mobile-rail workspace tabs with animated 2px bottom accent rule.",
+      "html": "<div role=\"tablist\" class=\"ds-tablist\"><button type=\"button\" role=\"tab\" aria-selected=\"true\" class=\"ds-tab ds-tab-active\">透明代理</button><button type=\"button\" role=\"tab\" aria-selected=\"false\" class=\"ds-tab\">节省看板</button></div>",
+      "css": ".ds-tablist { display: flex; gap: 4px; border-bottom: 1px solid var(--border-hairline, rgba(185,166,255,0.16)); } .ds-tab { position: relative; padding: 10px 12px; background: transparent; border: none; color: var(--text-muted, #8b96c4); font-size: 13px; font-weight: 500; cursor: pointer; } .ds-tab:hover, .ds-tab-active { color: var(--text-primary, #eef2ff); } .ds-tab-active::after { content: ''; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; background: var(--accent-primary, #6c8cff); } .ds-tab:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--bg-canvas, #070a18), 0 0 0 4px var(--accent-cyan, #38d9f5); }"
+    },
+    {
+      "name": "Recessed Search Input",
+      "kind": "input",
+      "refersTo": "input-field",
+      "description": "Recessed 4px input control with high-contrast placeholder text.",
+      "html": "<div class=\"ds-input-wrap\"><svg class=\"ds-input-icon\" viewBox=\"0 0 16 16\" width=\"14\" height=\"14\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\"><circle cx=\"7\" cy=\"7\" r=\"4.5\"/><path d=\"M10.5 10.5L14 14\"/></svg><input type=\"search\" class=\"ds-input\" placeholder=\"搜索内容 / role / 原因…\"/></div>",
+      "css": ".ds-input-wrap { position: relative; display: inline-flex; align-items: center; } .ds-input-icon { position: absolute; left: 8px; color: var(--text-muted, #8b96c4); pointer-events: none; } .ds-input { height: 28px; width: 220px; border-radius: 4px; border: 1px solid var(--border-hairline, rgba(185,166,255,0.16)); background: var(--bg-inset, #050814); color: var(--text-primary, #eef2ff); padding: 0 8px 0 28px; font-size: 12px; } .ds-input::placeholder { color: var(--text-faint, #7884ba); } .ds-input:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--bg-canvas, #070a18), 0 0 0 4px var(--accent-cyan, #38d9f5); }"
+    },
+    {
+      "name": "Hairline Telemetry Card",
+      "kind": "card",
+      "refersTo": "panel-surface",
+      "description": "6px hairline-ruled KPI panel displaying tabular count-up metrics.",
+      "html": "<div class=\"ds-kpi-card\"><div class=\"ds-kpi-label\">已采用节省 Token</div><div class=\"ds-kpi-value\">8,400</div><div class=\"ds-kpi-meta\">净省 5,600 tok</div></div>",
+      "css": ".ds-kpi-card { border-radius: 6px; border: 1px solid var(--border-hairline, rgba(185,166,255,0.16)); background: var(--bg-surface, #0d1228); padding: 16px; } .ds-kpi-label { font-size: 12px; color: var(--text-muted, #8b96c4); } .ds-kpi-value { margin-top: 4px; font-family: var(--font-mono, monospace); font-size: 24px; font-weight: 600; color: var(--status-ok, #34d399); font-variant-numeric: tabular-nums; } .ds-kpi-meta { margin-top: 4px; font-family: var(--font-mono, monospace); font-size: 12px; color: var(--text-muted, #8b96c4); font-variant-numeric: tabular-nums; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Architectural Telemetry Console",
+    "overview": "Babel Compiler Web Console is a local-first operational instrument board for inspecting transparent prompt rewriting, semantic equivalence gates, and token savings across Anthropic, OpenAI, and Gemini traffic. Every surface treats prompt telemetry like precision laboratory hardware: dense 1px hairline partitions, sharp orthogonal geometry, high-contrast tabular numerals, and zero decorative pill clutter.\n\nThree synchronized theme modes anchor the experience: `night` (default cosmic indigo-obsidian harmonized with the brand poster), `dark` (monochrome obsidian), and `light` (warm alabaster paper). All styling ships strictly self-contained with zero external font or CDN dependencies so the embedded Go binary satisfies strict local CSP headers.",
+    "keyCharacteristics": [
+      "Architectural 1px hairline panels (6px outer radius) and crisp 4px controls with zero 9999px pill badges.",
+      "Square 6px x 6px (1.5px radius) status dots and underline tab rails instead of rounded capsules.",
+      "Strict WCAG AA text contrast (>= 4.5:1) across primary, secondary, muted, and faint placeholder roles in all three themes.",
+      "Tabular numerals (font-variant-numeric: tabular-nums) on every token counter, latency readout, and timestamp.",
+      "Top-layer portals (z-50 on document.body) for drawers, modals, and command palette with non-interactive (pointer-events: none) background 3D lattice rendering."
+    ],
+    "rules": [
+      {
+        "name": "The Single-Accent Focus Rule",
+        "body": "Reserve high-chroma indigo and cyan strictly for primary CTAs, active tabs, and focus rings; never wash entire panel backgrounds in saturated gradients.",
+        "section": "colors"
+      },
+      {
+        "name": "The 12px Floor Rule",
+        "body": "Never scale root html below 16px or render interactive labels/metadata smaller than 12px (0.75rem), ensuring crisp legibility on both 1440px desktop monitors and 390px mobile screens.",
+        "section": "typography"
+      },
+      {
+        "name": "The Flat-Container Rule",
+        "body": "Never nest a bordered, rounded card inside another bordered card; use top hairline dividers (border-t) and recessed --bg-inset bands for sub-regions such as onboarding command blocks or empty states inside panels.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do keep html root font-size at 16px and enforce >= 12px (text-xs) on all UI labels, table headers, status tags, and footer telemetry.",
+      "Do render every drawer, modal, and command palette through createPortal(..., document.body) at z-50 and keep <main> free of stacking-context z-index traps.",
+      "Do keep pointer-events: none on both the 3D lattice wrapper and <Canvas> so background visuals never intercept clicks on AuthBanner or workspace controls.",
+      "Do format negative currency deltas with leading sign (-$0.0001), never $-0.0001.",
+      "Do keep transient smoke-test Bearer keys strictly in React component state—never in localStorage, sessionStorage, or URL parameters."
+    ],
+    "donts": [
+      "Don't use 9999px pill radii, floating multi-shadow SaaS cards, or boxed cards nested inside babel-hairline-panel containers.",
+      "Don't apply radial-gradient halos to body or leave unrendered radial-gradient backgrounds on idle cards.",
+      "Don't reference external CDNs, Google Fonts, or remote image URLs in CSS, HTML, or TSX.",
+      "Don't truncate header brand controls or clip footer circuit badges on 390px mobile viewports."
+    ]
+  }
+}

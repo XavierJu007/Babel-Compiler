@@ -23,7 +23,7 @@ const PAD = { left: 64, right: 24, top: 24, bottom: 40 };
 const PLOT_W = SVG_W - PAD.left - PAD.right;
 const PLOT_H = SVG_H - PAD.top - PAD.bottom;
 const BASE_BOTTOM = PAD.top + PLOT_H;
-const TOOLTIP_WIDTH = 228;
+const TOOLTIP_WIDTH = 264;
 
 export default function SavingsChart({ series, mode, range }: SavingsChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -138,8 +138,10 @@ export default function SavingsChart({ series, mode, range }: SavingsChartProps)
   const activePoint = activeIndex !== null ? points[activeIndex] : undefined;
   const activeCx = activeIndex !== null ? PAD.left + (activeIndex + 0.5) * slotW : 0;
   const effectiveWidth = containerRef.current?.clientWidth || containerWidth || SVG_W;
+  const effectiveTooltipWidth =
+    effectiveWidth > 0 ? Math.min(TOOLTIP_WIDTH, Math.max(180, effectiveWidth - 16)) : TOOLTIP_WIDTH;
   const anchorPx = (activeCx / SVG_W) * effectiveWidth;
-  const tooltipLeft = clampTooltipLeft(anchorPx, effectiveWidth, TOOLTIP_WIDTH, 8);
+  const tooltipLeft = clampTooltipLeft(anchorPx, effectiveWidth, effectiveTooltipWidth, 8);
   const tooltipLines =
     activePoint && activeIndex !== null
       ? describeBucketTooltip(activePoint, computed.cum[activeIndex] || 0, rangeKey, stepSeconds)
@@ -431,11 +433,11 @@ export default function SavingsChart({ series, mode, range }: SavingsChartProps)
             data-testid="savings-chart-tooltip"
             style={{
               left: `${tooltipLeft}px`,
-              width: `${TOOLTIP_WIDTH}px`,
+              width: `${effectiveTooltipWidth}px`,
               top: '12px',
               boxShadow: 'var(--shadow-popover)',
             }}
-            className="pointer-events-none absolute z-10 rounded-[4px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-2 text-[11px] leading-relaxed text-[var(--text-secondary)] tabular-nums"
+            className="pointer-events-none absolute z-10 rounded-[4px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-2 text-xs leading-relaxed text-[var(--text-secondary)] tabular-nums"
           >
             {tooltipLines.map((line, i) => (
               <div

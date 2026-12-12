@@ -101,7 +101,7 @@ export default function DiffViewer({
       {mode === 'side-by-side' ? (
         <div className="grid grid-cols-1 divide-y divide-[var(--border-hairline)] md:grid-cols-2 md:divide-x md:divide-y-0">
           <div className="min-w-0">
-            <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-inset)] px-3 py-1 font-mono text-[11px] text-[var(--text-muted)]">
+            <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-inset)] px-3 py-1 font-mono text-xs text-[var(--text-muted)]">
               {originalLabel}
             </div>
             <pre className="m-0 max-h-96 overflow-auto p-3 font-mono text-xs leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap break-words">
@@ -109,7 +109,7 @@ export default function DiffViewer({
             </pre>
           </div>
           <div className="min-w-0">
-            <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-inset)] px-3 py-1 font-mono text-[11px] text-[var(--text-muted)]">
+            <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-inset)] px-3 py-1 font-mono text-xs text-[var(--text-muted)]">
               {compiledLabel}
             </div>
             <pre className="m-0 max-h-96 overflow-auto p-3 font-mono text-xs leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap break-words">

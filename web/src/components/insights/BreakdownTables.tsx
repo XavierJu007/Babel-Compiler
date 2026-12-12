@@ -20,16 +20,17 @@ export default function BreakdownTables({ breakdown }: BreakdownTablesProps) {
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
       {/* Protocol Breakdown */}
-      <section aria-label="按协议分布" className="babel-hairline-panel overflow-hidden">
+      <section aria-label="当前会话实时协议分布" className="babel-hairline-panel overflow-hidden">
         <div className="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-4 py-2.5">
-          <h2 className="m-0 text-[13px] font-semibold text-[var(--text-primary)]">协议节省分布</h2>
-          <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+          <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">当前会话实时协议分布</h2>
+          <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
             {protocolEntries.length} 个协议
           </span>
         </div>
         {protocolEntries.length === 0 ? (
           <div className="p-4">
             <EmptyState
+              headingAs="h3"
               title="暂无协议分布数据"
               description="等待代理流量进入后自动汇总各协议请求数与节省 Token。"
             />
@@ -38,7 +39,7 @@ export default function BreakdownTables({ breakdown }: BreakdownTablesProps) {
           <div className="overflow-x-auto">
             <table className="w-full border-collapse text-left text-xs tabular-nums">
               <thead>
-                <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-inset)] text-[11px] text-[var(--text-muted)]">
+                <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-inset)] text-xs text-[var(--text-muted)]">
                   <th className="px-4 py-2 font-medium">协议</th>
                   <th className="px-4 py-2 text-right font-medium">请求数</th>
                   <th className="px-4 py-2 text-right font-medium">已节省 Token</th>
@@ -79,16 +80,17 @@ export default function BreakdownTables({ breakdown }: BreakdownTablesProps) {
       </section>
 
       {/* Role Breakdown */}
-      <section aria-label="按消息角色分布" className="babel-hairline-panel overflow-hidden">
+      <section aria-label="当前会话实时角色块分布" className="babel-hairline-panel overflow-hidden">
         <div className="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-4 py-2.5">
-          <h2 className="m-0 text-[13px] font-semibold text-[var(--text-primary)]">角色块节省分布</h2>
-          <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+          <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">当前会话实时角色块分布</h2>
+          <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
             {roleEntries.length} 类角色
           </span>
         </div>
         {roleEntries.length === 0 ? (
           <div className="p-4">
             <EmptyState
+              headingAs="h3"
               title="暂无角色分布数据"
               description="当 system、developer、tool 或 user 提示块被压缩采用后，将在此统计节省效率。"
             />
@@ -97,7 +99,7 @@ export default function BreakdownTables({ breakdown }: BreakdownTablesProps) {
           <div className="overflow-x-auto">
             <table className="w-full border-collapse text-left text-xs tabular-nums">
               <thead>
-                <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-inset)] text-[11px] text-[var(--text-muted)]">
+                <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-inset)] text-xs text-[var(--text-muted)]">
                   <th className="px-4 py-2 font-medium">角色</th>
                   <th className="px-4 py-2 text-right font-medium">采纳次数</th>
                   <th className="px-4 py-2 text-right font-medium">节省 / 原始</th>

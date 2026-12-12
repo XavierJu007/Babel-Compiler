@@ -49,7 +49,7 @@ export default function AuthBanner({ visible, detail, onUnlocked, onDismiss }: A
     <div
       role="region"
       aria-label="管理接口鉴权解锁"
-      className="border-b border-[var(--status-warn)] bg-[var(--status-warn-tint)] px-4 py-2"
+      className="relative z-20 border-b border-[var(--status-warn)] bg-[var(--status-warn-tint)] px-4 py-2"
     >
       <form onSubmit={handleSubmit} className="mx-auto flex max-w-[1440px] flex-wrap items-center gap-2.5">
         <div className="flex items-center gap-2 text-xs font-medium text-[var(--text-primary)]">

@@ -35,7 +35,7 @@ export default function UpstreamUrlsSection({
   return (
     <section className="babel-hairline-panel space-y-4 p-4" aria-label="协议上游路由配置">
       <div className="border-b border-[var(--border-hairline)] pb-2.5">
-        <h2 className="m-0 text-sm font-semibold text-[var(--text-primary)]">透明代理上游路由 (Upstream URLs)</h2>
+        <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">透明代理上游路由 (Upstream URLs)</h2>
         <p className="m-0 mt-0.5 text-xs text-[var(--text-muted)]">
           客户端原本访问的官方或中转站地址；客户端自身 API Key 保持原样透传。
         </p>
@@ -43,7 +43,7 @@ export default function UpstreamUrlsSection({
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <label className="block space-y-1">
-          <span className="text-[11px] font-medium text-[var(--text-muted)]">Anthropic (/v1/messages)</span>
+          <span className="text-xs font-medium text-[var(--text-muted)]">Anthropic (/v1/messages)</span>
           <input
             type="text"
             aria-label="Anthropic 上游地址"
@@ -56,7 +56,7 @@ export default function UpstreamUrlsSection({
         </label>
 
         <label className="block space-y-1">
-          <span className="text-[11px] font-medium text-[var(--text-muted)]">OpenAI (/v1/*)</span>
+          <span className="text-xs font-medium text-[var(--text-muted)]">OpenAI (/v1/*)</span>
           <input
             type="text"
             aria-label="OpenAI 上游地址"
@@ -69,7 +69,7 @@ export default function UpstreamUrlsSection({
         </label>
 
         <label className="block space-y-1">
-          <span className="text-[11px] font-medium text-[var(--text-muted)]">Gemini (/v1beta/*)</span>
+          <span className="text-xs font-medium text-[var(--text-muted)]">Gemini (/v1beta/*)</span>
           <input
             type="text"
             aria-label="Gemini 上游地址"
@@ -83,7 +83,7 @@ export default function UpstreamUrlsSection({
       </div>
 
       <label className="block space-y-1">
-        <span className="text-[11px] font-medium text-[var(--text-muted)]">通用回退上游基址 (upstream_url)</span>
+        <span className="text-xs font-medium text-[var(--text-muted)]">通用回退上游基址 (upstream_url)</span>
         <input
           type="text"
           aria-label="通用回退上游基址"
@@ -101,7 +101,7 @@ export default function UpstreamUrlsSection({
         </summary>
         <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <label className="block space-y-1">
-            <span className="text-[11px] text-[var(--text-muted)]">编译输入 USD/1M</span>
+            <span className="text-xs text-[var(--text-muted)]">编译输入 USD/1M</span>
             <input
               type="number"
               min={0}
@@ -115,7 +115,7 @@ export default function UpstreamUrlsSection({
             />
           </label>
           <label className="block space-y-1">
-            <span className="text-[11px] text-[var(--text-muted)]">编译输出 USD/1M</span>
+            <span className="text-xs text-[var(--text-muted)]">编译输出 USD/1M</span>
             <input
               type="number"
               min={0}
@@ -129,7 +129,7 @@ export default function UpstreamUrlsSection({
             />
           </label>
           <label className="block space-y-1">
-            <span className="text-[11px] text-[var(--text-muted)]">消费输入 USD/1M</span>
+            <span className="text-xs text-[var(--text-muted)]">消费输入 USD/1M</span>
             <input
               type="number"
               min={0}
@@ -143,7 +143,7 @@ export default function UpstreamUrlsSection({
             />
           </label>
           <label className="block space-y-1">
-            <span className="text-[11px] text-[var(--text-muted)]">缓存读取折扣 [0..1]</span>
+            <span className="text-xs text-[var(--text-muted)]">缓存读取折扣 [0..1]</span>
             <input
               type="number"
               min={0}

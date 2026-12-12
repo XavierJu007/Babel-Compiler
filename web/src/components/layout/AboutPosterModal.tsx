@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import type { ResolvedTheme } from '../../api/types';
 import Button from '../ui/Button';
@@ -24,7 +25,7 @@ export default function AboutPosterModal({ open, onClose, version, theme }: Abou
 
   const logoSrc = theme === 'light' ? '/assets/babel-logo-light.png' : '/assets/babel-logo-dark.png';
 
-  return (
+  const content = (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
       onClick={onClose}
@@ -40,7 +41,7 @@ export default function AboutPosterModal({ open, onClose, version, theme }: Abou
           <div className="flex items-center gap-2.5">
             <img src={logoSrc} alt="Babel Compiler Logo" className="h-6 w-6 rounded-[4px] object-contain" />
             <div>
-              <h2 className="m-0 text-sm font-semibold text-[var(--text-primary)]">
+              <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">
                 Babel Compiler {version ? `· ${version}` : ''}
               </h2>
               <p className="m-0 text-xs text-[var(--text-muted)]">
@@ -71,7 +72,7 @@ export default function AboutPosterModal({ open, onClose, version, theme }: Abou
               <p className="m-0">
                 支持 Anthropic Messages、OpenAI Chat / Responses 与 Google Gemini 协议，提供 &lt;1ms 无损压缩与语义等价校验门禁。
               </p>
-              <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-primary)]">
+              <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-2.5 font-mono text-xs leading-relaxed text-[var(--text-primary)]">
                 <div>babel wrap -- claude</div>
                 <div>babel doctor -json</div>
                 <div>babel mcp -profile main</div>
@@ -87,7 +88,7 @@ export default function AboutPosterModal({ open, onClose, version, theme }: Abou
                   alt="Light brand emblem"
                   className="h-7 w-7 rounded-[4px] border border-[var(--border-hairline)] bg-[#faf9f5] p-0.5 object-contain"
                 />
-                <span className="text-[11px] text-[var(--text-muted)]">双色主题徽标资产</span>
+                <span className="text-xs text-[var(--text-muted)]">双色主题徽标资产</span>
               </div>
             </div>
 
@@ -101,4 +102,6 @@ export default function AboutPosterModal({ open, onClose, version, theme }: Abou
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' && document.body ? createPortal(content, document.body) : content;
 }

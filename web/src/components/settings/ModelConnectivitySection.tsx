@@ -59,7 +59,7 @@ export default function ModelConnectivitySection({
   return (
     <section className="babel-hairline-panel space-y-4 p-4" aria-label="编译模型与连通性配置">
       <div className="border-b border-[var(--border-hairline)] pb-2.5">
-        <h2 className="m-0 text-sm font-semibold text-[var(--text-primary)]">编译模型与连通性</h2>
+        <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">编译模型与连通性</h2>
         <p className="m-0 mt-0.5 text-xs text-[var(--text-muted)]">
           OpenAI Chat Completions 兼容端点，仅用于提示词语义压缩与校验，不影响上游透传。
         </p>
@@ -67,7 +67,7 @@ export default function ModelConnectivitySection({
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <label className="block space-y-1 sm:col-span-2">
-          <span className="text-[11px] font-medium text-[var(--text-muted)]">编译接口 URL (base_url)</span>
+          <span className="text-xs font-medium text-[var(--text-muted)]">编译接口 URL (base_url)</span>
           <input
             type="text"
             aria-label="编译接口 URL"
@@ -80,7 +80,7 @@ export default function ModelConnectivitySection({
         </label>
 
         <label className="block space-y-1">
-          <span className="text-[11px] font-medium text-[var(--text-muted)]">编译模型名称 (model)</span>
+          <span className="text-xs font-medium text-[var(--text-muted)]">编译模型名称 (model)</span>
           <input
             type="text"
             aria-label="编译模型名称"
@@ -93,7 +93,7 @@ export default function ModelConnectivitySection({
         </label>
 
         <label className="block space-y-1">
-          <span className="text-[11px] font-medium text-[var(--text-muted)]">API Key（仅写入，不回显明文）</span>
+          <span className="text-xs font-medium text-[var(--text-muted)]">API Key（仅写入，不回显明文）</span>
           <input
             type="password"
             aria-label="API Key"
@@ -107,7 +107,7 @@ export default function ModelConnectivitySection({
         </label>
 
         <label className="block space-y-1">
-          <span className="text-[11px] font-medium text-[var(--text-muted)]">推理深度上限 (reasoning_effort)</span>
+          <span className="text-xs font-medium text-[var(--text-muted)]">推理深度上限 (reasoning_effort)</span>
           <select
             aria-label="推理深度上限"
             disabled={busy}
@@ -123,7 +123,7 @@ export default function ModelConnectivitySection({
         </label>
 
         <label className="block space-y-1">
-          <span className="text-[11px] font-medium text-[var(--text-muted)]">目标 Token 编码 (token_encoding)</span>
+          <span className="text-xs font-medium text-[var(--text-muted)]">目标 Token 编码 (token_encoding)</span>
           <select
             aria-label="目标 Token 编码"
             disabled={busy}
@@ -140,7 +140,7 @@ export default function ModelConnectivitySection({
         </label>
 
         <label className="block space-y-1">
-          <span className="text-[11px] font-medium text-[var(--text-muted)]">严格校验模式 (validation_mode)</span>
+          <span className="text-xs font-medium text-[var(--text-muted)]">严格校验模式 (validation_mode)</span>
           <select
             aria-label="严格校验模式"
             disabled={busy}
@@ -180,7 +180,7 @@ export default function ModelConnectivitySection({
             )}
             <span>{testing ? '测试中…' : '测试连通性'}</span>
           </Button>
-          <span className="text-[11px] text-[var(--text-muted)]">
+          <span className="text-xs text-[var(--text-muted)]">
             按当前表单配置发送真实探测请求（无需先保存）。
           </span>
         </div>
@@ -217,14 +217,14 @@ export default function ModelConnectivitySection({
                     {probeResult.ok ? '连接正常' : '连接失败'}：{probeResult.detail}
                   </span>
                 </div>
-                <div className="flex flex-wrap gap-3 font-mono text-[11px] opacity-90 tabular-nums">
+                <div className="flex flex-wrap gap-3 font-mono text-xs opacity-90 tabular-nums">
                   {probeResult.status_code !== undefined && <span>HTTP {probeResult.status_code}</span>}
                   <span>{probeResult.latency_ms} ms</span>
                   {probeResult.model && <span>model={probeResult.model}</span>}
                   {probeResult.provider_model && <span>provider={probeResult.provider_model}</span>}
                   {probeResult.target_url && <span>{probeResult.target_url}</span>}
                 </div>
-                {probeResult.hint && <div className="text-[11px] opacity-95">建议：{probeResult.hint}</div>}
+                {probeResult.hint && <div className="text-xs opacity-95">建议：{probeResult.hint}</div>}
               </div>
             ) : null}
           </div>

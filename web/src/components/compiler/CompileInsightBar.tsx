@@ -115,7 +115,7 @@ export default function CompileInsightBar({
         )}
 
         {analyzing && (
-          <span className="inline-flex items-center gap-1 font-mono text-[11px] text-[var(--text-muted)]">
+          <span className="inline-flex items-center gap-1 font-mono text-xs text-[var(--text-muted)]">
             <Activity className="h-3 w-3 animate-pulse" aria-hidden="true" />
             正在分析潜力…
           </span>
@@ -123,7 +123,7 @@ export default function CompileInsightBar({
 
         {analysis && !analyzing && (
           <>
-            <span className="font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
+            <span className="font-mono text-xs text-[var(--text-secondary)] tabular-nums">
               {analysis.original_tokens} tok [{analysis.measurement_encoding || 'estimate'}] · 语言{' '}
               {analysis.language || 'unknown'} · 保护字面量{' '}
               {Math.round((analysis.protected_ratio || 0) * 100)}% ({analysis.protected_tokens} tok)
@@ -157,7 +157,7 @@ export default function CompileInsightBar({
         <>
           {Array.isArray(analysis.suggested_domains) && analysis.suggested_domains.length > 0 && (
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
-              <span className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)]">
+              <span className="inline-flex items-center gap-1 text-xs text-[var(--text-muted)]">
                 <Zap className="h-3 w-3 text-[var(--accent-cyan)]" aria-hidden="true" />
                 推荐领域：
               </span>
@@ -170,7 +170,7 @@ export default function CompileInsightBar({
                     type="button"
                     disabled={enabled}
                     onClick={() => onApplyDomain(dom.name)}
-                    className="inline-flex items-center gap-1 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-2 py-0.5 text-[11px] text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-55"
+                    className="inline-flex items-center gap-1 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-2 py-0.5 text-xs text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-55"
                   >
                     <Plus className="h-3 w-3" aria-hidden="true" />
                     <span>
@@ -184,7 +184,7 @@ export default function CompileInsightBar({
           )}
 
           {Array.isArray(analysis.reasons) && analysis.reasons.length > 0 && (
-            <p className="m-0 mt-1.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
+            <p className="m-0 mt-1.5 text-xs leading-relaxed text-[var(--text-muted)]">
               {analysis.reasons[0]}
             </p>
           )}
@@ -192,7 +192,7 @@ export default function CompileInsightBar({
       )}
 
       {analyzeError && !analyzing && (
-        <p className="m-0 mt-1 text-[11px] text-[var(--status-warn)]">{analyzeError}</p>
+        <p className="m-0 mt-1 text-xs text-[var(--status-warn)]">{analyzeError}</p>
       )}
     </div>
   );

@@ -78,7 +78,7 @@ export default function Tabs<T extends string = string>({
             {item.icon}
             <span>{item.label}</span>
             {item.badge !== undefined && (
-              <span className="tabular-nums font-mono text-[11px] text-[var(--text-muted)] px-1 py-0.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface-2)]">
+              <span className="tabular-nums font-mono text-xs text-[var(--text-muted)] px-1 py-0.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface-2)]">
                 {item.badge}
               </span>
             )}

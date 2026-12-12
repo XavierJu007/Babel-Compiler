@@ -221,15 +221,20 @@ describe('InsightsView', () => {
     expect(hitButtons).toHaveLength(2);
     expect(hitButtons[1]).toHaveAttribute('tabindex', '0');
 
-    // Simulate narrow viewport container width (260px) so tooltip clamps inside bounds
+    // Clarified live session breakdown table titles
+    expect(screen.getByRole('heading', { name: '当前会话实时协议分布' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '当前会话实时角色块分布' })).toBeInTheDocument();
+
+    // Simulate 360px container width so widened 264px tooltip clamps inside bounds
     const chartBox = container.querySelector('.relative.w-full.overflow-hidden') as HTMLDivElement;
-    Object.defineProperty(chartBox, 'clientWidth', { configurable: true, value: 260 });
+    Object.defineProperty(chartBox, 'clientWidth', { configurable: true, value: 360 });
 
     fireEvent.focus(hitButtons[1]);
     const tip = await screen.findByTestId('savings-chart-tooltip');
     const leftVal = parseFloat(tip.style.left);
     expect(leftVal).toBeGreaterThanOrEqual(8);
-    expect(leftVal + 228).toBeLessThanOrEqual(260);
+    expect(parseFloat(tip.style.width)).toBe(264);
+    expect(leftVal + 264).toBeLessThanOrEqual(360);
 
     // Switch to 分桶明细 mode
     fireEvent.click(screen.getByRole('button', { name: '分桶明细' }));

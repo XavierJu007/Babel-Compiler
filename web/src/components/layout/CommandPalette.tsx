@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { CornerDownLeft, Search } from 'lucide-react';
 
 export interface CommandItem {
@@ -71,7 +72,7 @@ export default function CommandPalette({ open, onClose, commands }: CommandPalet
     }
   };
 
-  return (
+  const content = (
     <div
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 pt-[14vh] px-4"
       onClick={onClose}
@@ -93,9 +94,9 @@ export default function CommandPalette({ open, onClose, commands }: CommandPalet
             onChange={(e) => setQuery(e.target.value)}
             placeholder="跳转视图、切换主题或执行操作..."
             aria-label="搜索命令"
-            className="w-full bg-transparent text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+            className="w-full bg-transparent text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:outline-none"
           />
-          <kbd className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-muted)]">
+          <kbd className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-muted)]">
             ESC
           </kbd>
         </div>
@@ -123,12 +124,12 @@ export default function CommandPalette({ open, onClose, commands }: CommandPalet
                   ].join(' ')}
                 >
                   <div className="flex items-center gap-2.5">
-                    <span className="font-mono text-[11px] text-[var(--text-muted)]">{cmd.group}</span>
+                    <span className="font-mono text-xs text-[var(--text-muted)]">{cmd.group}</span>
                     <span>{cmd.label}</span>
                   </div>
                   <div className="flex items-center gap-1.5">
                     {cmd.shortcut && (
-                      <kbd className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                      <kbd className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-muted)]">
                         {cmd.shortcut}
                       </kbd>
                     )}
@@ -142,4 +143,6 @@ export default function CommandPalette({ open, onClose, commands }: CommandPalet
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' && document.body ? createPortal(content, document.body) : content;
 }
