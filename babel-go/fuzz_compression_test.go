@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -467,4 +468,117 @@ func TestFuzzCompressionWave23Seeds(t *testing.T) {
 			t.Fatalf("CJK Wave 22-23 seed missing %q in %q", want, comp)
 		}
 	}
+}
+
+func FuzzWave38OutlineAndCodingDistillParity(f *testing.F) {
+	var grepSeed strings.Builder
+	grepSeed.WriteString("src/auth/middleware.ts:14:export function verifySession(token: string) {\n")
+	for i := 0; i < 32; i++ {
+		fmt.Fprintf(&grepSeed, "src/generated/api_client.ts:%d:  const res%02d = verifySession(req.headers.authorization);\n", 100+i*6, i)
+	}
+	grepSeed.WriteString("dist/bundle.min.js:1:var a=verifySession(x);" + strings.Repeat("func(a,b);", 35) + "\n")
+
+	var rustSeed strings.Builder
+	rustSeed.WriteString("   Compiling acme-proxy v0.4.0 (/workspace)\n")
+	for i := 0; i < 12; i++ {
+		lineNo := 40 + (i%3)*12
+		fmt.Fprintf(&rustSeed, "error[E0308]: mismatched types\n  --> src/routes/handler_%02d.rs:%d:12\n   |\n%d |     return claims.subject;\n   |            ^^^^^^^^^^^^^^ expected `String`, found `&str`\n", i/3, lineNo, lineNo)
+	}
+	rustSeed.WriteString("error[E0599]: no method named `verify_sig` found for struct `Claims`\n  --> src/auth/token.rs:91:19\n")
+
+	var eslintSeed strings.Builder
+	eslintSeed.WriteString("/workspace/src/auth/middleware.ts\n")
+	for i := 0; i < 18; i++ {
+		fmt.Fprintf(&eslintSeed, "  %d:5   error    Unexpected any. Specify a different type  @typescript-eslint/no-explicit-any\n", 10+i*4)
+	}
+	for i := 0; i < 16; i++ {
+		fmt.Fprintf(&eslintSeed, "src/proxy/stream.ts:%d:11 - error TS2339: Property 'traceId' does not exist on type 'EventFrame'.\n", 20+i*3)
+	}
+	eslintSeed.WriteString("✖ 34 problems (34 errors, 0 warnings)\n")
+
+	arr := make([]map[string]any, 40)
+	for i := 0; i < 40; i++ {
+		arr[i] = map[string]any{"pod": fmt.Sprintf("pod-%02d", i), "status": "Running", "ok": true, "payload": strings.Repeat("x", 40)}
+		if i == 23 {
+			arr[i]["status"] = "CrashLoopBackOff"
+			arr[i]["ok"] = false
+		}
+	}
+	jsonArrBytes, _ := json.MarshalIndent(arr, "", "  ")
+
+	cjkFenceSeed := "中文引号与代码围栏：「保留内容」、『嵌套“双引号”』，don't break `inline` or \\`escaped\\`.\n  ```json\n{\"k\": \"v\", \"n\": 42}\n  ```\n~~~go\nfunc x() { return \"`\" }\n~~~\n1. 一级条款\n2. 二级条款\n"
+	invalidUTF8Seed := "Invalid UTF-8: \"\xff\xfe\" and \xe2\x80“valid” and '\\\xff' and ```unclosed"
+	babelPrefixedSeed := "[Babel 历史工具输出蒸馏：grep 命中 35 行]\nsrc/auth/middleware.ts:14:export function verifySession(token: string) {\n" + strings.Repeat("line\n", 20)
+
+	f.Add(grepSeed.String(), true, uint8(1), uint8(0))
+	f.Add(rustSeed.String(), true, uint8(1), uint8(0))
+	f.Add(eslintSeed.String(), false, uint8(1), uint8(1))
+	f.Add(string(jsonArrBytes), true, uint8(2), uint8(0))
+	f.Add(cjkFenceSeed, true, uint8(0), uint8(0))
+	f.Add(invalidUTF8Seed, true, uint8(1), uint8(1))
+	f.Add(babelPrefixedSeed, false, uint8(1), uint8(0))
+
+	f.Fuzz(func(t *testing.T, raw string, wantCode bool, encSel, modeSel uint8) {
+		// 1. outlineLiteralMaskWithCode parity against reference implementation.
+		if len(raw) <= 32*1024 {
+			gotMask, gotCode := outlineLiteralMaskWithCode(raw, wantCode)
+			wantMask, wantCodeMask := referenceOutlineLiteralMaskWithCode(raw, wantCode)
+			if !reflect.DeepEqual(gotMask, wantMask) {
+				t.Fatalf("outlineLiteralMaskWithCode mask mismatch (wantCode=%v, len=%d)", wantCode, len(raw))
+			}
+			if !reflect.DeepEqual(gotCode, wantCodeMask) {
+				t.Fatalf("outlineLiteralMaskWithCode codeMask mismatch (wantCode=%v, len=%d)", wantCode, len(raw))
+			}
+		}
+
+		// 2. distillToolResultDeterministic bounds, UTF-8 validity, [Babel no-op, and idempotence.
+		enc := fuzzEncodingFromSelector(encSel)
+		mode := "epoch"
+		if modeSel%2 == 1 {
+			mode = "aggressive"
+		}
+		if strings.HasPrefix(strings.TrimSpace(raw), "[Babel ") {
+			d, oTok, cTok, ch := distillToolResultDeterministic(raw, enc, mode)
+			if ch || d != raw || oTok != 0 || cTok != 0 {
+				t.Fatalf("[Babel prefixed input must be a strict no-op: changed=%v oTok=%d cTok=%d", ch, oTok, cTok)
+			}
+			return
+		}
+
+		d1, o1, c1, ch1 := distillToolResultDeterministic(raw, enc, mode)
+		if utf8.ValidString(raw) && !utf8.ValidString(d1) {
+			t.Fatalf("distillToolResultDeterministic broke valid UTF-8")
+		}
+		if !ch1 {
+			if d1 != raw {
+				t.Fatalf("changed=false must return original input unchanged")
+			}
+			return
+		}
+
+		if len(d1) > len(raw)+1024 {
+			t.Fatalf("distilled output length exceeded bound: orig=%d distilled=%d", len(raw), len(d1))
+		}
+		if o1 <= 0 || c1 <= 0 || c1 >= o1 {
+			t.Fatalf("changed=true must strictly reduce tokens: %d -> %d", o1, c1)
+		}
+
+		d2, o2, c2, ch2 := distillToolResultDeterministic(d1, enc, mode)
+		if utf8.ValidString(raw) && !utf8.ValidString(d2) {
+			t.Fatalf("second pass broke valid UTF-8")
+		}
+		if strings.HasPrefix(strings.TrimSpace(d1), "[Babel ") {
+			if ch2 || d2 != d1 || o2 != 0 || c2 != 0 {
+				t.Fatalf("[Babel second pass must be a strict no-op: ch2=%v o2=%d c2=%d", ch2, o2, c2)
+			}
+		} else if ch2 {
+			if c2 >= c1 {
+				t.Fatalf("non-noop second pass failed to reduce tokens: %d -> %d", c1, c2)
+			}
+			d3, _, _, ch3 := distillToolResultDeterministic(d2, enc, mode)
+			if ch3 || d3 != d2 {
+				t.Fatalf("distillToolResultDeterministic failed to stabilize by third pass")
+			}
+		}
+	})
 }

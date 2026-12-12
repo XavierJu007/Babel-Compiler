@@ -3229,3 +3229,714 @@ func flattenJSONStringsForBurstCheck(v any) string {
 	walk(v)
 	return b.String()
 }
+
+// Scenario 8 (Wave 40): 512+ concurrent mixed 4-protocol requests (Anthropic,
+// OpenAI Chat, OpenAI Responses, Gemini) carrying coding-agent tool outputs
+// (grep/rg, Rust/ESLint/tsc diagnostics, git diff, JSON arrays), interleaved
+// with authenticated/unauthenticated GET /api/{logs,history,savings} ETag
+// 200/304/401 polling, live POST /api/config hot-reload, clean shutdown flush,
+// and bounded goroutine + HeapAlloc leak assertions.
+func TestProxyWave40SustainedMixedChaosLeakAndETagSoak(t *testing.T) {
+	isolateDomainIntegration(t)
+	homeDir := isolateAuditHistoryState(t)
+	resetProxySpeedVars(t)
+	savingsHistory.reset()
+	t.Cleanup(func() {
+		savingsHistory.reset()
+		resetToolResultMemoCache()
+	})
+
+	const authToken = "wave40-soak-auth-token"
+	t.Setenv("BABEL_AUTH_TOKEN", authToken)
+
+	oldShutdownTimeout := serverShutdownTimeout
+	serverShutdownTimeout = 5 * time.Second
+	t.Cleanup(func() { serverShutdownTimeout = oldShutdownTimeout })
+
+	makeMockCompiler := func(name string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body compilerRequestBody
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				http.Error(w, "bad compiler json", http.StatusBadRequest)
+				return
+			}
+			if len(body.Messages) > 0 && body.Messages[0].Content == verifyGatePrompt {
+				writeModelContent(w, `{"pass":true,"missing":[]}`)
+				return
+			}
+			orig := ""
+			if len(body.Messages) > 1 {
+				orig = decodeCompilerInput(t, body.Messages[1].Content).Original
+			}
+			tag := extractStressReqTag(orig)
+			if tag == "" {
+				if idx := strings.Index(orig, "SYS_TPL_"); idx >= 0 && idx+10 <= len(orig) {
+					tag = orig[idx : idx+10]
+				} else {
+					tag = "REQTAG_W40_" + name
+				}
+			}
+			writeModelContent(w, fmt.Sprintf("Policy %s: preserve `retry=3`, `TLS1.3`.", tag))
+		}))
+	}
+
+	compilerA := makeMockCompiler("A")
+	defer compilerA.Close()
+	compilerB := makeMockCompiler("B")
+	defer compilerB.Close()
+
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "read err", http.StatusBadRequest)
+			return
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			http.Error(w, "bad upstream json", http.StatusBadRequest)
+			return
+		}
+		tag := extractStressReqTag(string(raw))
+		if tag == "" {
+			http.Error(w, "missing REQTAG", http.StatusBadRequest)
+			return
+		}
+		isStream, _ := doc["stream"].(bool)
+		if isGeminiStreamGeneratePath(r.URL.Path) {
+			isStream = true
+		}
+
+		switch {
+		case r.URL.Path == "/v1/chat/completions":
+			if isStream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fl, _ := w.(http.Flusher)
+				_, _ = fmt.Fprintf(w, "data: {\"id\":\"chat-%s\",\"choices\":[{\"delta\":{\"content\":\"ok %s \"}}]}\n\n", tag, tag)
+				if fl != nil {
+					fl.Flush()
+				}
+				_, _ = fmt.Fprintf(w, "data: {\"id\":\"chat-%s\",\"choices\":[{\"delta\":{\"content\":\"done\"}}],\"usage\":{\"prompt_tokens\":80}}\n\n", tag)
+				_, _ = io.WriteString(w, "data: [DONE]\n\n")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"id":"chat-%s","choices":[{"message":{"role":"assistant","content":"ok %s"}}],"usage":{"prompt_tokens\":80}}`, tag, tag)
+
+		case r.URL.Path == "/v1/responses":
+			if isStream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fl, _ := w.(http.Flusher)
+				_, _ = fmt.Fprintf(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok %s\"}\n\n", tag)
+				if fl != nil {
+					fl.Flush()
+				}
+				_, _ = fmt.Fprintf(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-%s\",\"usage\":{\"input_tokens\":84}}}\n\n", tag)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"id":"resp-%s","output_text":"ok %s","usage":{"input_tokens":84}}`, tag, tag)
+
+		case r.URL.Path == "/v1/messages":
+			if isStream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fl, _ := w.(http.Flusher)
+				_, _ = fmt.Fprintf(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg-%s\",\"usage\":{\"input_tokens\":88}}}\n\n", tag)
+				if fl != nil {
+					fl.Flush()
+				}
+				_, _ = fmt.Fprintf(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"ok %s\"}}\n\n", tag)
+				_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"id":"msg-%s","type":"message","content":[{"type":"text","text":"ok %s"}],"usage":{"input_tokens\":88}}`, tag, tag)
+
+		case isGeminiGeneratePath(r.URL.Path):
+			if isStream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fl, _ := w.(http.Flusher)
+				_, _ = fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"part1 %s\"}]}}]}\n\n", tag)
+				if fl != nil {
+					fl.Flush()
+				}
+				_, _ = fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"part2 %s\"}]}}],\"usageMetadata\":{\"promptTokenCount\":92}}\n\n", tag)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"candidates":[{"content":{"role\":\"model\",\"parts":[{"text":"ok %s"}]}}],"usageMetadata":{"promptTokenCount":92}}`, tag)
+
+		default:
+			http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	defer upstreamSrv.Close()
+
+	cfg := Config{
+		ActiveProfile: "profile-a",
+		Profiles: map[string]Profile{
+			"profile-a": {
+				Name:              "profile-a",
+				APIKey:            "comp-key-a",
+				BaseURL:           compilerA.URL,
+				Model:             "soak-model-a",
+				TokenEncoding:     "o200k_base",
+				UpstreamOpenAI:    upstreamSrv.URL + "/v1",
+				UpstreamAnthropic: upstreamSrv.URL,
+				UpstreamGemini:    upstreamSrv.URL,
+			},
+			"profile-b": {
+				Name:              "profile-b",
+				APIKey:            "comp-key-b",
+				BaseURL:           compilerB.URL,
+				Model:             "soak-model-b",
+				TokenEncoding:     "o200k_base",
+				UpstreamOpenAI:    upstreamSrv.URL + "/v1",
+				UpstreamAnthropic: upstreamSrv.URL,
+				UpstreamGemini:    upstreamSrv.URL,
+			},
+		},
+	}
+	if err := writeConfigFile(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	compilerCB = newCircuitBreaker(3, 30*time.Second)
+	fallbackCompilerCB = newCircuitBreaker(3, 30*time.Second)
+
+	addr, shutdown, errCh, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr: "127.0.0.1:0",
+		Quiet:         true,
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer: %v", err)
+	}
+	t.Cleanup(shutdown)
+
+	proxyPolicyMu.Lock()
+	proxySkipCacheControl = true
+	proxyLocalFastPath = true
+	proxyCompressToolResults = true
+	proxyToolResultDistill = "epoch"
+	proxyToolResultKeepRecent = 1
+	proxyMinRunes = 35
+	proxySkipNonProse = true
+	proxyAsyncWarmup = true
+	proxyPolicyMu.Unlock()
+
+	baseURL := "http://" + addr
+	httpClient := &http.Client{
+		Timeout: 20 * time.Second,
+		Transport: &http.Transport{
+			MaxIdleConns:        128,
+			MaxIdleConnsPerHost: 128,
+			MaxConnsPerHost:     96,
+			IdleConnTimeout:     15 * time.Second,
+		},
+	}
+	defer httpClient.CloseIdleConnections()
+
+	// Build 4 coding-agent tool outputs (grep/rg, Rust+ESLint+tsc, git diff, JSON array).
+	buildGrepToolOutput := func(tag string) string {
+		var b strings.Builder
+		fmt.Fprintf(&b, "src/auth/middleware.ts:14:export function verify_%s(token: string) {\n", tag)
+		for i := 0; i < 34; i++ {
+			fmt.Fprintf(&b, "src/generated/api_client.ts:%d:  const res%02d = verify_%s(req.headers.authorization);\n", 100+i*6, i, tag)
+		}
+		fmt.Fprintf(&b, "src/proxy/router.go:88:return verify_%s(ctx)\n", tag)
+		return b.String()
+	}
+	buildRustESLintTscOutput := func(tag string) string {
+		var b strings.Builder
+		b.WriteString("   Compiling babel-soak v0.1.0 (/workspace)\n")
+		for i := 0; i < 10; i++ {
+			fmt.Fprintf(&b, "error[E0308]: mismatched types\n  --> src/routes/handler_%02d.rs:%d:12\n   |\n%d |     return claims.subject;\n   |            ^^^^^^^^^^^^^^ expected `String`, found `&str`\n", i%3, 40+i*3, 40+i*3)
+		}
+		fmt.Fprintf(&b, "error[E0599]: no method named `verify_%s` found for struct `Claims`\n  --> src/auth/token.rs:91:19\n", tag)
+		b.WriteString("/workspace/src/auth/middleware.ts\n")
+		for i := 0; i < 14; i++ {
+			fmt.Fprintf(&b, "  %d:5   error    Unexpected any. Specify a different type  @typescript-eslint/no-explicit-any\n", 10+i*4)
+		}
+		for i := 0; i < 12; i++ {
+			fmt.Fprintf(&b, "src/proxy/stream.ts:%d:11 - error TS2339: Property 'trace_%s' does not exist on type 'EventFrame'.\n", 20+i*3, tag)
+		}
+		b.WriteString("✖ 26 problems (26 errors, 0 warnings)\n")
+		return b.String()
+	}
+	buildGitDiffOutput := func(tag string) string {
+		var b strings.Builder
+		for fIdx := 0; fIdx < 4; fIdx++ {
+			fmt.Fprintf(&b, "diff --git a/pkg/mod_%d/handler.go b/pkg/mod_%d/handler.go\nindex 1111111..2222222 100644\n--- a/pkg/mod_%d/handler.go\n+++ b/pkg/mod_%d/handler.go\n@@ -10,12 +10,12 @@ func Handle%s_%d() {\n", fIdx, fIdx, fIdx, fIdx, tag, fIdx)
+			for l := 0; l < 18; l++ {
+				fmt.Fprintf(&b, " \tctx.Log(\"unchanged boilerplate line %02d in %s\")\n", l, tag)
+			}
+			fmt.Fprintf(&b, "-\toldCall(%d)\n+\tnewCall_%s(%d)\n", fIdx, tag, fIdx)
+		}
+		return b.String()
+	}
+	buildJSONArrayOutput := func(tag string) string {
+		arr := make([]map[string]any, 40)
+		for i := 0; i < 40; i++ {
+			item := map[string]any{
+				"pod":    fmt.Sprintf("worker-%03d", i),
+				"status": "Running",
+				"code":   200,
+				"tag":    tag,
+				"image":  "ghcr.io/acme/babel-worker:v1.7.0-sha256-0123456789abcdef",
+			}
+			if i == 21 {
+				item["status"] = "CrashLoopBackOff"
+				item["code"] = 503
+				item["error"] = "anomaly_" + tag
+			}
+			arr[i] = item
+		}
+		raw, _ := json.MarshalIndent(arr, "", "  ")
+		return string(raw)
+	}
+
+	// Warm up one request before capturing baseline goroutines & HeapAlloc.
+	warmBody, _ := json.Marshal(map[string]any{
+		"model":  "gpt-4o",
+		"stream": false,
+		"messages": []any{
+			map[string]any{"role": "system", "content": "Warmup system prompt REQTAG_W9999 preserve `retry=3`."},
+			map[string]any{"role": "user", "content": "Warmup REQTAG_W9999"},
+		},
+	})
+	warmReq, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/chat/completions", bytes.NewReader(warmBody))
+	warmReq.Header.Set("Content-Type", "application/json")
+	warmReq.Header.Set("Authorization", "Bearer oa-warm")
+	warmResp, err := httpClient.Do(warmReq)
+	if err != nil {
+		t.Fatalf("warmup request failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, warmResp.Body)
+	_ = warmResp.Body.Close()
+
+	drainAsyncLogRedaction(2 * time.Second)
+	runtime.GC()
+	runtime.GC()
+	var memBefore runtime.MemStats
+	runtime.ReadMemStats(&memBefore)
+	baselineGoroutines := runtime.NumGoroutine()
+
+	const totalRequests = 512
+	var (
+		proxyWG      sync.WaitGroup
+		chaosWG      sync.WaitGroup
+		errMu        sync.Mutex
+		errList      []string
+		proxyOK      atomic.Int64
+		distilledOK  atomic.Int64
+		etag200Count atomic.Int64
+		etag304Count atomic.Int64
+		auth401Count atomic.Int64
+		reloadCount  atomic.Int64
+		stopChaos    atomic.Bool
+	)
+	recordErr := func(msg string) {
+		errMu.Lock()
+		if len(errList) < 30 {
+			errList = append(errList, msg)
+		}
+		errMu.Unlock()
+	}
+
+	// Launch interleaved GET /api/{logs,history,savings} ETag 200/304/auth-401 polling workers.
+	etagPaths := []string{
+		"/api/logs?view=summary&page=1&page_size=20",
+		"/api/history?view=summary&page=1&page_size=20",
+		"/api/savings?range=1h",
+	}
+	for w := 0; w < 3; w++ {
+		chaosWG.Add(1)
+		go func(worker int) {
+			defer chaosWG.Done()
+			lastETag := ""
+			path := etagPaths[worker%len(etagPaths)]
+			for !stopChaos.Load() {
+				// Authenticated poll (either initial 200 or conditional 200/304).
+				req, reqErr := http.NewRequest(http.MethodGet, baseURL+path, nil)
+				if reqErr != nil {
+					recordErr(fmt.Sprintf("etag new req %s: %v", path, reqErr))
+					return
+				}
+				req.Header.Set("X-Babel-Auth-Token", authToken)
+				if lastETag != "" {
+					req.Header.Set("If-None-Match", lastETag)
+				}
+				resp, doErr := httpClient.Do(req)
+				if doErr != nil {
+					recordErr(fmt.Sprintf("etag do %s: %v", path, doErr))
+					return
+				}
+				body, readErr := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if readErr != nil {
+					recordErr(fmt.Sprintf("etag read %s: %v", path, readErr))
+					return
+				}
+				switch resp.StatusCode {
+				case http.StatusOK:
+					etag := resp.Header.Get("ETag")
+					if !strings.HasPrefix(etag, `W/"`) || !strings.HasSuffix(etag, `"`) {
+						recordErr(fmt.Sprintf("%s 200 missing weak ETag, got %q", path, etag))
+						return
+					}
+					if !json.Valid(body) {
+						recordErr(fmt.Sprintf("%s 200 returned invalid JSON", path))
+						return
+					}
+					lastETag = etag
+					etag200Count.Add(1)
+				case http.StatusNotModified:
+					if len(body) != 0 {
+						recordErr(fmt.Sprintf("%s 304 returned non-empty body (%d bytes)", path, len(body)))
+						return
+					}
+					etag304Count.Add(1)
+				default:
+					recordErr(fmt.Sprintf("%s unexpected status %d: %s", path, resp.StatusCode, string(body)))
+					return
+				}
+
+				// Interleaved unauthenticated poll must always fail with 401 and leak no ETag.
+				unauthReq, _ := http.NewRequest(http.MethodGet, baseURL+path, nil)
+				if lastETag != "" {
+					unauthReq.Header.Set("If-None-Match", lastETag)
+				} else {
+					unauthReq.Header.Set("If-None-Match", "*")
+				}
+				unauthResp, unauthErr := httpClient.Do(unauthReq)
+				if unauthErr == nil {
+					_, _ = io.Copy(io.Discard, unauthResp.Body)
+					_ = unauthResp.Body.Close()
+					if unauthResp.StatusCode != http.StatusUnauthorized {
+						recordErr(fmt.Sprintf("%s unauth expected 401, got %d", path, unauthResp.StatusCode))
+						return
+					}
+					if et := unauthResp.Header.Get("ETag"); et != "" {
+						recordErr(fmt.Sprintf("%s unauth 401 leaked ETag %q", path, et))
+						return
+					}
+					auth401Count.Add(1)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}(w)
+	}
+
+	// Launch concurrent authenticated POST /api/config hot-reload worker.
+	chaosWG.Add(1)
+	go func() {
+		defer chaosWG.Done()
+		iter := 0
+		for !stopChaos.Load() {
+			var payload map[string]any
+			switch iter % 3 {
+			case 0:
+				payload = map[string]any{"action": "switch", "profile_name": "profile-b"}
+			case 1:
+				payload = map[string]any{
+					"action":         "save",
+					"profile_name":   "profile-b",
+					"base_url":       compilerB.URL,
+					"model":          fmt.Sprintf("soak-model-b-r%d", iter),
+					"token_encoding": "o200k_base",
+				}
+			default:
+				payload = map[string]any{"action": "switch", "profile_name": "profile-a"}
+			}
+			raw, _ := json.Marshal(payload)
+			req, _ := http.NewRequest(http.MethodPost, baseURL+"/api/config", bytes.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+authToken)
+			resp, doErr := httpClient.Do(req)
+			if doErr == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					reloadCount.Add(1)
+				} else {
+					recordErr(fmt.Sprintf("POST /api/config hot-reload status=%d", resp.StatusCode))
+					return
+				}
+			}
+			iter++
+			time.Sleep(15 * time.Millisecond)
+		}
+	}()
+
+	// Fire 512 concurrent mixed 4-protocol proxy requests with coding-agent tool outputs.
+	for i := 0; i < totalRequests; i++ {
+		proxyWG.Add(1)
+		go func(idx int) {
+			defer proxyWG.Done()
+			tag := fmt.Sprintf("REQTAG_W%04d", idx)
+			sysTag := fmt.Sprintf("SYS_TPL_%02d", idx%16)
+			sysPrompt := fmt.Sprintf(
+				"In order to carefully enforce %s operational policy, please note that you must always preserve `retry=3` and `TLS1.3` across all upstream calls.",
+				sysTag,
+			)
+
+			var oldTool string
+			switch idx % 4 {
+			case 0:
+				oldTool = buildGrepToolOutput(tag)
+			case 1:
+				oldTool = buildRustESLintTscOutput(tag)
+			case 2:
+				oldTool = buildGitDiffOutput(tag)
+			default:
+				oldTool = buildJSONArrayOutput(tag)
+			}
+			recentTool := "recent ok for " + tag
+			stream := idx%2 == 0
+			proto := idx % 4
+
+			var (
+				endpoint string
+				headers  map[string]string
+				payload  map[string]any
+			)
+			switch proto {
+			case 0: // OpenAI Chat
+				endpoint = "/v1/chat/completions"
+				headers = map[string]string{"Authorization": "Bearer oa-soak"}
+				payload = map[string]any{
+					"model":  "gpt-4o",
+					"stream": stream,
+					"messages": []any{
+						map[string]any{"role": "system", "content": sysPrompt},
+						map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c1", "type": "function"}}},
+						map[string]any{"role": "tool", "tool_call_id": "c1", "content": oldTool},
+						map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "c2", "type": "function"}}},
+						map[string]any{"role": "tool", "tool_call_id": "c2", "content": recentTool},
+						map[string]any{"role": "user", "content": "Summarize " + tag},
+					},
+				}
+			case 1: // OpenAI Responses
+				endpoint = "/v1/responses"
+				headers = map[string]string{"Authorization": "Bearer oa-soak"}
+				payload = map[string]any{
+					"model":        "gpt-5",
+					"stream":       stream,
+					"instructions": sysPrompt,
+					"input": []any{
+						map[string]any{"type": "function_call", "call_id": "r1", "name": "bash"},
+						map[string]any{"type": "function_call_output", "call_id": "r1", "output": oldTool},
+						map[string]any{"type": "function_call", "call_id": "r2", "name": "bash"},
+						map[string]any{"type": "function_call_output", "call_id": "r2", "output": recentTool},
+						map[string]any{"role": "user", "content": "Summarize " + tag},
+					},
+				}
+			case 2: // Anthropic Messages
+				endpoint = "/v1/messages"
+				headers = map[string]string{"x-api-key": "anth-soak"}
+				payload = map[string]any{
+					"model":      "claude-sonnet-4",
+					"max_tokens": 64,
+					"stream":     stream,
+					"system":     sysPrompt,
+					"messages": []any{
+						map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "a1", "name": "bash", "input": map[string]any{}}}},
+						map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "a1", "content": oldTool}}},
+						map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "a2", "name": "bash", "input": map[string]any{}}}},
+						map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "a2", "content": recentTool}}},
+						map[string]any{"role": "user", "content": "Summarize " + tag},
+					},
+				}
+			default: // Gemini
+				endpoint = "/v1beta/models/gemini-2.5-flash:generateContent"
+				if stream {
+					endpoint = "/v1beta/models/gemini-2.5-flash:streamGenerateContent"
+				}
+				headers = map[string]string{"x-goog-api-key": "gem-soak"}
+				payload = map[string]any{
+					"systemInstruction": map[string]any{"parts": []any{map[string]any{"text": sysPrompt}}},
+					"contents": []any{
+						map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "bash", "args": map[string]any{}}}}},
+						map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "bash", "response": map[string]any{"output": oldTool}}}}},
+						map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "bash", "args": map[string]any{}}}}},
+						map[string]any{"role": "user", "parts": []any{map[string]any{"functionResponse": map[string]any{"name": "bash", "response": map[string]any{"output": recentTool}}}}},
+						map[string]any{"role": "user", "parts": []any{map[string]any{"text": "Summarize " + tag}}},
+					},
+				}
+			}
+
+			rawReq, mErr := json.Marshal(payload)
+			if mErr != nil {
+				recordErr(fmt.Sprintf("%s marshal: %v", tag, mErr))
+				return
+			}
+			req, rErr := http.NewRequest(http.MethodPost, baseURL+endpoint, bytes.NewReader(rawReq))
+			if rErr != nil {
+				recordErr(fmt.Sprintf("%s new req: %v", tag, rErr))
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			for k, v := range headers {
+				req.Header.Set(k, v)
+			}
+			resp, doErr := httpClient.Do(req)
+			if doErr != nil {
+				recordErr(fmt.Sprintf("%s do: %v", tag, doErr))
+				return
+			}
+			respBody, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr != nil || resp.StatusCode != http.StatusOK {
+				recordErr(fmt.Sprintf("%s bad resp code=%d err=%v body=%s", tag, resp.StatusCode, readErr, string(respBody)))
+				return
+			}
+			if !strings.Contains(string(respBody), tag) {
+				recordErr(fmt.Sprintf("%s response missing own tag: %s", tag, string(respBody)))
+				return
+			}
+			for _, found := range stressReqTagRE.FindAllString(string(respBody), -1) {
+				if found != tag {
+					recordErr(fmt.Sprintf("%s cross-request bleed in response: found %s", tag, found))
+					return
+				}
+			}
+			if resp.Header.Get("X-Babel-Status") == "adopted" {
+				distilledOK.Add(1)
+			}
+			proxyOK.Add(1)
+		}(i)
+	}
+
+	proxyWG.Wait()
+	stopChaos.Store(true)
+	chaosWG.Wait()
+
+	// Deterministic settled ETag 200 -> 304 + auth-401 verification across all 3 endpoints.
+	drainAsyncLogRedaction(3 * time.Second)
+	for _, path := range etagPaths {
+		req200, _ := http.NewRequest(http.MethodGet, baseURL+path, nil)
+		req200.Header.Set("Authorization", "Bearer "+authToken)
+		resp200, err200 := httpClient.Do(req200)
+		if err200 != nil {
+			t.Fatalf("settled GET %s failed: %v", path, err200)
+		}
+		_, _ = io.Copy(io.Discard, resp200.Body)
+		_ = resp200.Body.Close()
+		etag := resp200.Header.Get("ETag")
+		if resp200.StatusCode != http.StatusOK || !strings.HasPrefix(etag, `W/"`) {
+			t.Fatalf("settled GET %s got code=%d etag=%q", path, resp200.StatusCode, etag)
+		}
+		etag200Count.Add(1)
+
+		req304, _ := http.NewRequest(http.MethodGet, baseURL+path, nil)
+		req304.Header.Set("X-Babel-Auth-Token", authToken)
+		req304.Header.Set("If-None-Match", etag)
+		resp304, err304 := httpClient.Do(req304)
+		if err304 != nil {
+			t.Fatalf("settled 304 GET %s failed: %v", path, err304)
+		}
+		b304, _ := io.ReadAll(resp304.Body)
+		_ = resp304.Body.Close()
+		if resp304.StatusCode != http.StatusNotModified || len(b304) != 0 {
+			t.Fatalf("settled 304 GET %s got code=%d bodyLen=%d", path, resp304.StatusCode, len(b304))
+		}
+		etag304Count.Add(1)
+
+		req401, _ := http.NewRequest(http.MethodGet, baseURL+path, nil)
+		req401.Header.Set("If-None-Match", etag)
+		resp401, err401 := httpClient.Do(req401)
+		if err401 != nil {
+			t.Fatalf("settled 401 GET %s failed: %v", path, err401)
+		}
+		_, _ = io.Copy(io.Discard, resp401.Body)
+		_ = resp401.Body.Close()
+		if resp401.StatusCode != http.StatusUnauthorized || resp401.Header.Get("ETag") != "" {
+			t.Fatalf("settled 401 GET %s got code=%d etag=%q", path, resp401.StatusCode, resp401.Header.Get("ETag"))
+		}
+		auth401Count.Add(1)
+	}
+
+	if len(errList) > 0 {
+		t.Fatalf("Wave 40 soak errors (%d+):\n%s", len(errList), strings.Join(errList, "\n"))
+	}
+	if proxyOK.Load() != totalRequests {
+		t.Fatalf("expected all %d concurrent mixed requests to succeed, got %d", totalRequests, proxyOK.Load())
+	}
+	if distilledOK.Load() == 0 {
+		t.Fatalf("expected coding-agent tool outputs + prose to adopt compression, got distilledOK=0")
+	}
+	if etag200Count.Load() == 0 || etag304Count.Load() == 0 || auth401Count.Load() == 0 {
+		t.Fatalf("expected non-zero ETag 200/304/401 counts, got 200=%d 304=%d 401=%d",
+			etag200Count.Load(), etag304Count.Load(), auth401Count.Load())
+	}
+	if reloadCount.Load() == 0 {
+		t.Fatalf("expected at least 1 concurrent config hot-reload, got 0")
+	}
+
+	// Clean shutdown flush.
+	shutdown()
+	select {
+	case serveErr := <-errCh:
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			t.Fatalf("unexpected Serve error on shutdown: %v", serveErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for server Serve exit after shutdown")
+	}
+
+	httpClient.CloseIdleConnections()
+	sharedProxyOutboundTransport.CloseIdleConnections()
+	compilerA.CloseClientConnections()
+	compilerB.CloseClientConnections()
+	upstreamSrv.CloseClientConnections()
+
+	// Verify persisted audit, savings, and config files flushed cleanly inside temp HOME.
+	for label, p := range map[string]string{
+		"config":          configPath(),
+		"audit_history":   auditHistoryFilePath(),
+		"savings_history": savingsFilePath(),
+	} {
+		if !strings.HasPrefix(filepath.Clean(p), filepath.Clean(homeDir)) {
+			t.Fatalf("%s path %q not isolated under %q", label, p, homeDir)
+		}
+		raw, rErr := os.ReadFile(p)
+		if rErr != nil || !json.Valid(raw) {
+			t.Fatalf("persisted %s invalid or missing (%q): err=%v", label, p, rErr)
+		}
+	}
+
+	// Bounded polling for GC + worker goroutine settle (no brittle fixed sleep).
+	settleDeadline := time.Now().Add(4 * time.Second)
+	var finalGoroutines int
+	for {
+		runtime.Gosched()
+		runtime.GC()
+		finalGoroutines = runtime.NumGoroutine()
+		if finalGoroutines <= baselineGoroutines+2 || time.Now().After(settleDeadline) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	goroutineDelta := finalGoroutines - baselineGoroutines
+	if finalGoroutines > baselineGoroutines+2 {
+		buf := make([]byte, 1<<20)
+		n := runtime.Stack(buf, true)
+		t.Fatalf("goroutine leak detected after Wave 40 soak: baseline=%d final=%d delta=%+d\n%s",
+			baselineGoroutines, finalGoroutines, goroutineDelta, string(buf[:n]))
+	}
+
+	runtime.GC()
+	var memAfter runtime.MemStats
+	runtime.ReadMemStats(&memAfter)
+	heapDeltaBytes := int64(memAfter.HeapAlloc) - int64(memBefore.HeapAlloc)
+	const maxHeapDeltaBytes = 64 * 1024 * 1024
+	if heapDeltaBytes > maxHeapDeltaBytes {
+		t.Fatalf("unbounded heap growth after Wave 40 soak: before=%d after=%d delta=%d bytes (> %d)",
+			memBefore.HeapAlloc, memAfter.HeapAlloc, heapDeltaBytes, maxHeapDeltaBytes)
+	}
+
+	t.Logf("Wave 40 soak passed: reqs=%d adopted=%d reloads=%d etag200=%d etag304=%d auth401=%d goroutines=%d->%d (delta=%+d) heapAlloc=%d->%d (delta=%+d bytes)",
+		proxyOK.Load(), distilledOK.Load(), reloadCount.Load(),
+		etag200Count.Load(), etag304Count.Load(), auth401Count.Load(),
+		baselineGoroutines, finalGoroutines, goroutineDelta,
+		memBefore.HeapAlloc, memAfter.HeapAlloc, heapDeltaBytes)
+}
