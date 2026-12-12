@@ -557,27 +557,35 @@ func setDiagnosticHeader(h http.Header, key, val string) {
 
 const maxSSELineBytes = 64 * 1024
 
-func sseLineLimit(buf, next []byte) int {
+func sseIsDataLinePrefix(buf, next []byte) bool {
 	var prefixBuf [32]byte
 	n := copy(prefixBuf[:], buf)
 	if n < len(prefixBuf) {
 		n += copy(prefixBuf[n:], next)
 	}
-	if bytes.HasPrefix(bytes.TrimLeft(prefixBuf[:n], " \t\r"), []byte("data:")) {
+	return bytes.HasPrefix(bytes.TrimLeft(prefixBuf[:n], " \t\r"), []byte("data:"))
+}
+
+func sseLineLimit(buf, next []byte) int {
+	if sseIsDataLinePrefix(buf, next) {
 		return maxProxyUsageCaptureBytes
 	}
 	return maxSSELineBytes
 }
 
-// sseUsageSampler incrementally scans SSE lines without truncating JSON across
-// Read() chunk boundaries and keeps memory strictly bounded to one line.
+// sseUsageSampler incrementally scans SSE event blocks without truncating JSON
+// across Read() chunk boundaries and keeps memory strictly bounded.
 type sseUsageSampler struct {
-	lineBuf  []byte
-	overflow bool
-	done     bool
-	hasError bool
-	usage    proxyUpstreamUsage
-	parse    func(line []byte) (proxyUpstreamUsage, bool)
+	lineBuf       []byte
+	dataBuf       []byte
+	eventName     string
+	hasData       bool
+	eventOverflow bool
+	overflow      bool
+	done          bool
+	hasError      bool
+	usage         proxyUpstreamUsage
+	parse         func(line []byte) (proxyUpstreamUsage, bool)
 }
 
 func (s *sseUsageSampler) resetLineBuf() {
@@ -586,6 +594,24 @@ func (s *sseUsageSampler) resetLineBuf() {
 	} else {
 		s.lineBuf = s.lineBuf[:0]
 	}
+}
+
+func (s *sseUsageSampler) resetEventBuf() {
+	s.eventName = ""
+	s.hasData = false
+	s.eventOverflow = false
+	if cap(s.dataBuf) > maxSSELineBytes {
+		s.dataBuf = nil
+	} else {
+		s.dataBuf = s.dataBuf[:0]
+	}
+}
+
+func isSSEErrorEvent(eventName string, dataLine []byte) bool {
+	if strings.EqualFold(eventName, "error") || strings.EqualFold(eventName, "response.failed") {
+		return true
+	}
+	return isSSEErrorLine(dataLine)
 }
 
 func isSSEErrorLine(line []byte) bool {
@@ -615,6 +641,87 @@ func isSSEErrorLine(line []byte) bool {
 	return len(errVal) > 0 && !bytes.Equal(errVal, []byte("null")) && !bytes.Equal(errVal, []byte("false")) && !bytes.Equal(errVal, []byte(`""`))
 }
 
+func (s *sseUsageSampler) appendDataLine(val []byte) {
+	if s.eventOverflow {
+		return
+	}
+	const prefix = "data: "
+	maxDataBuf := len(prefix) + maxProxyUsageCaptureBytes
+	if !s.hasData {
+		if len(prefix)+len(val) > maxDataBuf {
+			s.resetEventBuf()
+			s.eventOverflow = true
+			return
+		}
+		s.dataBuf = append(s.dataBuf[:0], prefix...)
+		s.dataBuf = append(s.dataBuf, val...)
+		s.hasData = true
+		return
+	}
+	if len(s.dataBuf)+1+len(val) > maxDataBuf {
+		s.resetEventBuf()
+		s.eventOverflow = true
+		return
+	}
+	s.dataBuf = append(s.dataBuf, '\n')
+	s.dataBuf = append(s.dataBuf, val...)
+}
+
+func (s *sseUsageSampler) dispatchEvent() {
+	if s.eventOverflow {
+		s.resetEventBuf()
+		return
+	}
+	if s.eventName == "" && !s.hasData {
+		return
+	}
+	var dataLine []byte
+	if s.hasData {
+		dataLine = s.dataBuf
+	}
+	if !s.hasError && isSSEErrorEvent(s.eventName, dataLine) {
+		s.hasError = true
+	}
+	if !s.done && len(dataLine) > 0 {
+		if u, stop := s.parse(dataLine); u.PromptTokens > 0 {
+			s.usage = u
+			if stop {
+				s.done = true
+			}
+		} else if stop {
+			s.done = true
+		}
+	}
+	s.resetEventBuf()
+}
+
+func (s *sseUsageSampler) processLine(line []byte) {
+	line = bytes.TrimRight(line, "\r")
+	if len(line) == 0 {
+		s.dispatchEvent()
+		return
+	}
+	trimmedLeft := bytes.TrimLeft(line, " \t")
+	if len(trimmedLeft) == 0 || trimmedLeft[0] == ':' {
+		return
+	}
+	if bytes.HasPrefix(trimmedLeft, []byte("event:")) {
+		s.eventName = string(bytes.TrimSpace(trimmedLeft[len("event:"):]))
+		return
+	}
+	if bytes.HasPrefix(trimmedLeft, []byte("data:")) {
+		val := trimmedLeft[len("data:"):]
+		if len(val) > 0 && val[0] == ' ' {
+			val = val[1:]
+		}
+		s.appendDataLine(val)
+		return
+	}
+	if bytes.Equal(trimmedLeft, []byte("data")) {
+		s.appendDataLine(nil)
+	}
+}
+
 func (s *sseUsageSampler) Write(chunk []byte) {
 	if (s.done && s.hasError) || len(chunk) == 0 {
 		return
@@ -625,7 +732,11 @@ func (s *sseUsageSampler) Write(chunk []byte) {
 			if !s.overflow {
 				limit := sseLineLimit(s.lineBuf, chunk)
 				if len(s.lineBuf)+len(chunk) > limit {
+					isDataOverflow := sseIsDataLinePrefix(s.lineBuf, chunk)
 					s.resetLineBuf()
+					if isDataOverflow {
+						s.resetEventBuf()
+					}
 					s.overflow = true
 				} else {
 					s.lineBuf = append(s.lineBuf, chunk...)
@@ -646,42 +757,39 @@ func (s *sseUsageSampler) Write(chunk []byte) {
 			if len(s.lineBuf)+len(part) <= limit {
 				s.lineBuf = append(s.lineBuf, part...)
 				line = s.lineBuf
+			} else if sseIsDataLinePrefix(s.lineBuf, part) {
+				s.resetEventBuf()
 			}
 		} else if len(part) <= limit {
 			line = part
+		} else if sseIsDataLinePrefix(nil, part) {
+			s.resetEventBuf()
 		}
-		if len(line) > 0 {
-			if !s.hasError && isSSEErrorLine(line) {
-				s.hasError = true
-			}
-			if !s.done {
-				if u, stop := s.parse(line); u.PromptTokens > 0 {
-					s.usage = u
-					if stop {
-						s.done = true
-					}
-				} else if stop {
-					s.done = true
-				}
-			}
+		if line != nil {
+			s.processLine(line)
 		}
 		s.resetLineBuf()
 	}
 }
 
 func (s *sseUsageSampler) Flush() {
-	if s.overflow || len(s.lineBuf) == 0 {
+	if s.done && s.hasError {
+		s.overflow = false
+		s.resetLineBuf()
+		s.resetEventBuf()
 		return
 	}
-	if !s.hasError && isSSEErrorLine(s.lineBuf) {
-		s.hasError = true
+	if s.overflow {
+		s.overflow = false
+		s.resetLineBuf()
+		s.resetEventBuf()
+		return
 	}
-	if !s.done {
-		if u, _ := s.parse(s.lineBuf); u.PromptTokens > 0 {
-			s.usage = u
-		}
+	if len(s.lineBuf) > 0 {
+		s.processLine(s.lineBuf)
+		s.resetLineBuf()
 	}
-	s.resetLineBuf()
+	s.dispatchEvent()
 }
 
 func (s *sseUsageSampler) HasError() bool {
@@ -1341,6 +1449,124 @@ func isBodylessPassthroughRequest(r *http.Request, body io.Reader, contentLength
 	}
 }
 
+func isJSONProxyRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	switch r.Method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch:
+	default:
+		return false
+	}
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	return ct == "" || strings.Contains(ct, "json")
+}
+
+func isJSONValueBoundary(b byte) bool {
+	switch b {
+	case ' ', '\t', '\r', '\n', ',', '}', ']':
+		return true
+	default:
+		return false
+	}
+}
+
+// isJSONStreamPrefix scans a JSON object prefix at depth 1 for a top-level
+// `"stream": true` boolean field without requiring a complete JSON document.
+func isJSONStreamPrefix(data []byte) bool {
+	i := 0
+	n := len(data)
+	skipWS := func() {
+		for i < n && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n') {
+			i++
+		}
+	}
+	skipWS()
+	if i >= n || data[i] != '{' {
+		return false
+	}
+	depth := 0
+	expectKey := false
+	for i < n {
+		c := data[i]
+		switch c {
+		case '"':
+			start := i + 1
+			i++
+			escaped := false
+			for i < n {
+				b := data[i]
+				if escaped {
+					escaped = false
+					i++
+					continue
+				}
+				if b == '\\' {
+					escaped = true
+					i++
+					continue
+				}
+				if b == '"' {
+					break
+				}
+				i++
+			}
+			if i >= n {
+				return false
+			}
+			rawKey := data[start:i]
+			i++ // consume closing quote
+			if depth == 1 && expectKey {
+				expectKey = false
+				skipWS()
+				if i < n && data[i] == ':' {
+					i++
+					if bytes.Equal(rawKey, []byte("stream")) {
+						skipWS()
+						if i+4 <= n && bytes.Equal(data[i:i+4], []byte("true")) {
+							if i+4 == n || isJSONValueBoundary(data[i+4]) {
+								return true
+							}
+						}
+						if i+5 <= n && bytes.Equal(data[i:i+5], []byte("false")) {
+							if i+5 == n || isJSONValueBoundary(data[i+5]) {
+								return false
+							}
+						}
+					}
+				}
+			}
+		case '{', '[':
+			depth++
+			expectKey = c == '{' && depth == 1
+			i++
+		case '}', ']':
+			depth--
+			expectKey = false
+			i++
+			if depth <= 0 {
+				return false
+			}
+		case ',':
+			if depth == 1 {
+				expectKey = true
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	return false
+}
+
+type errReader struct {
+	err error
+}
+
+func (e *errReader) Read([]byte) (int, error) {
+	return 0, e.err
+}
+
 func isStreamingProxyRequest(r *http.Request) bool {
 	if r == nil {
 		return false
@@ -1357,9 +1583,34 @@ func streamPassthroughBodyWithStatus(w http.ResponseWriter, r *http.Request, pro
 }
 
 func streamPassthroughBodyWithOutcome(w http.ResponseWriter, r *http.Request, protocol, targetURL, babelStatus string, body io.Reader, contentLength int64, extraHeaders func(http.Header)) (int, int64) {
+	return streamPassthroughBodyWithPrefixAndOutcome(w, r, protocol, targetURL, babelStatus, body, nil, contentLength, extraHeaders)
+}
+
+func streamPassthroughBodyWithPrefixAndOutcome(w http.ResponseWriter, r *http.Request, protocol, targetURL, babelStatus string, body io.Reader, preReadPrefix []byte, contentLength int64, extraHeaders func(http.Header)) (int, int64) {
 	reqBody := body
 	if isBodylessPassthroughRequest(r, body, contentLength) {
 		reqBody = nil
+	}
+	isStream := isStreamingProxyRequest(r)
+	if !isStream && len(preReadPrefix) > 0 && isJSONProxyRequest(r) {
+		isStream = isJSONStreamPrefix(preReadPrefix)
+	}
+	if !isStream && reqBody != nil && len(preReadPrefix) == 0 && isJSONProxyRequest(r) {
+		const maxStreamPeekBytes = 8192
+		peeked, peekErr := io.ReadAll(io.LimitReader(reqBody, maxStreamPeekBytes))
+		if peekErr != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(peekErr, &maxErr) {
+				writeProxyError(w, protocol, http.StatusRequestEntityTooLarge, "invalid_request_error", fmt.Sprintf("请求正文超过 %d 字节上限", maxErr.Limit))
+				return http.StatusRequestEntityTooLarge, maxErr.Limit
+			}
+			reqBody = io.MultiReader(bytes.NewReader(peeked), &errReader{err: peekErr})
+		} else {
+			isStream = isJSONStreamPrefix(peeked)
+			if len(peeked) > 0 {
+				reqBody = io.MultiReader(bytes.NewReader(peeked), reqBody)
+			}
+		}
 	}
 	proxyReq, err := http.NewRequestWithContext(proxyForwardContext(r), r.Method, targetURL, reqBody)
 	if err != nil {
@@ -1369,7 +1620,6 @@ func streamPassthroughBodyWithOutcome(w http.ResponseWriter, r *http.Request, pr
 	if reqBody != nil && contentLength >= 0 {
 		proxyReq.ContentLength = contentLength
 	}
-	isStream := isStreamingProxyRequest(r)
 	copyProxyRequestHeadersForProtocol(proxyReq.Header, r.Header, protocol)
 	configureProxyUpstreamAcceptEncoding(proxyReq.Header, r.Header, isStream)
 	if extraHeaders != nil {
@@ -1423,6 +1673,9 @@ func streamPassthroughBodyWithOutcome(w http.ResponseWriter, r *http.Request, pr
 			}
 			if readErr != nil {
 				if !errors.Is(readErr, io.EOF) && r.Context().Err() == nil {
+					if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+						proxyMetrics.upstreamErrorTotal.Add(1)
+					}
 					panic(http.ErrAbortHandler)
 				}
 				return resp.StatusCode, 0
@@ -1431,6 +1684,9 @@ func streamPassthroughBodyWithOutcome(w http.ResponseWriter, r *http.Request, pr
 	}
 
 	if copyErr := copyProxyBodyWithWriteDeadline(w, respBody, nil, proxyStreamWriteTimeout()); copyErr != nil && r.Context().Err() == nil {
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			proxyMetrics.upstreamErrorTotal.Add(1)
+		}
 		panic(http.ErrAbortHandler)
 	}
 	return resp.StatusCode, 0

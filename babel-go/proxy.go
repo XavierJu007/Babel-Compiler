@@ -1397,7 +1397,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		return
 	}
 
-	forwardDirect := func(status string, body io.Reader, contentLength int64) {
+	forwardDirect := func(status string, body io.Reader, contentLength int64, preReadPrefix []byte) {
 		cfg := loadConfig()
 		p, err := resolveProxyProfile(r, cfg)
 		if err != nil {
@@ -1442,8 +1442,19 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			ValidationMethod: "none",
 			Strategy:         status,
 		})
-		upstreamStatus, clientOversizeLimit := streamPassthroughBodyWithOutcome(w, r, adapter.protocol, targetURL, status, body, contentLength, extra)
 		termStatus := status
+		upstreamStatus := 0
+		reconciled := false
+		defer func() {
+			if !reconciled {
+				termStatus = "upstream_error"
+				upstreamStatus = http.StatusBadGateway
+				markProxyLogsUpstreamOutcomeWithStatus([]string{directLogID}, "upstream_error", "直通上游响应转发中途中断", upstreamStatus)
+			}
+			emitProxyTerminalLog(adapter.protocol, termStatus, 0, 0, 0, 0, upstreamStatus, time.Since(reqStartedAt).Milliseconds())
+		}()
+		var clientOversizeLimit int64
+		upstreamStatus, clientOversizeLimit = streamPassthroughBodyWithPrefixAndOutcome(w, r, adapter.protocol, targetURL, status, body, preReadPrefix, contentLength, extra)
 		if clientOversizeLimit > 0 {
 			if status != "oversize" {
 				proxyMetrics.oversizeTotal.Add(1)
@@ -1456,16 +1467,16 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		} else {
 			markProxyLogsUpstreamOutcomeWithStatus([]string{directLogID}, "", "", upstreamStatus)
 		}
-		emitProxyTerminalLog(adapter.protocol, termStatus, 0, 0, 0, 0, upstreamStatus, time.Since(reqStartedAt).Milliseconds())
+		reconciled = true
 	}
 
 	compileLimit := proxyMaxCompileBodyLimit()
 	if isProxyBypassRequested(r) {
-		forwardDirect("bypass", r.Body, r.ContentLength)
+		forwardDirect("bypass", r.Body, r.ContentLength, nil)
 		return
 	}
 	if r.ContentLength > compileLimit {
-		forwardDirect("oversize", r.Body, r.ContentLength)
+		forwardDirect("oversize", r.Body, r.ContentLength, nil)
 		return
 	}
 
@@ -1482,7 +1493,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	if int64(len(rawBody)) > compileLimit {
 		// Chunked or unknown-length body exceeded compileLimit: stream the already-read
 		// prefix plus the remaining request body directly upstream without buffering all of it.
-		forwardDirect("oversize", io.MultiReader(bytes.NewReader(rawBody), r.Body), -1)
+		forwardDirect("oversize", io.MultiReader(bytes.NewReader(rawBody), r.Body), -1, rawBody)
 		return
 	}
 
