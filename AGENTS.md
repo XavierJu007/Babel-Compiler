@@ -152,7 +152,7 @@ The client keeps its own API key or login. Change **only** the base URL.
 
 ### CLI clients (Claude Code, Codex, Gemini CLI)
 
-Easiest, per session: `babel wrap` sets the variables and launches the client through the Babel instance on `127.0.0.1:8080`.
+Easiest, per session: `babel wrap` sets the variables (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`, `BABEL_PROXY_URL`, plus loopback `NO_PROXY` when an outbound `HTTP_PROXY`/`HTTPS_PROXY` is present) and launches the client through the Babel instance on `127.0.0.1:8080` (automatically reusing a healthy running instance or starting an ephemeral `127.0.0.1:0` proxy, and forwarding `SIGINT` cleanly in non-TTY sessions).
 
 ```bash
 babel wrap -- claude      # or: babel wrap -- codex / babel wrap -- gemini
@@ -194,11 +194,11 @@ client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="<the user's existi
    babel doctor -json
    ```
 
-   - `proxy` must be `pass` (Babel is running on 8080). `proxy_auth` probes `/api/config` (using `BABEL_AUTH_TOKEN` from the shell if set) and warns if `/api/*` returns 401 or if a non-loopback listener runs without `BABEL_AUTH_TOKEN`.
+   - `proxy` must be `pass` (Babel is running on 8080). `proxy_auth` first verifies the local HMAC instance proof (`X-Babel-Instance-Challenge` / `X-Babel-Instance-Proof` against `~/.babel_runtime/instance-*.json`) before probing `/api/config` with `BABEL_AUTH_TOKEN`, warning if `/healthz` fails instance proof, if `/api/*` returns 401, or if a non-loopback listener runs without `BABEL_AUTH_TOKEN`.
    - In `upstreams.detail`, the user's protocol must say `显式配置(<url>)` (explicitly configured). `需覆盖` means the upstream is missing; for OpenAI, `可回退编译地址` means requests would go to the compiler model's address. In both cases go back to step 3. (The overall `ok` can still be `true` in these cases, so check the detail.)
    - `credential` / `compiler_url` failures concern the compiler model only. Each failing item includes a `fix_cmd`.
 2. Ask the user to send one normal message from the client, then run `curl -s http://127.0.0.1:8080/healthz`. `metrics.requests_total` must have increased.
-3. Optionally have the user open `http://127.0.0.1:8080` → 「透明代理」 to see live requests, 「历史记录」 (`GET /api/history`, cleared with `DELETE /api/history`) for persistent redacted audit logs across restarts, and 「节省看板」 for token savings. (If `BABEL_AUTH_TOKEN` is enabled, enter it in the top unlock prompt or 「设置 → 管理接口鉴权」.)
+3. Optionally have the user open `http://127.0.0.1:8080` → 「透明代理」 to see the Live 3-Step Proxy Pipeline and live requests, 「历史记录」 (`GET /api/history`, cleared with `DELETE /api/history`) for persistent redacted audit logs across restarts, and 「节省看板」 for `1h` / `24h` / `7d` savings, Compression Ratio `%`, and 2025-26 USD ROI. (If `BABEL_AUTH_TOKEN` is enabled, enter it in the top unlock prompt or 「设置 → 管理接口鉴权 (BABEL_AUTH_TOKEN)」.)
 
 The first request often shows 「原文透传」 (passed through unchanged). That is expected: new text is compiled in the background and compression applies once the same text repeats (system prompts and tool definitions from the 2nd request; user messages only after they recur). Text shorter than 150 characters is never compressed.
 
@@ -213,10 +213,10 @@ The first request often shows 「原文透传」 (passed through unchanged). Tha
 | `connection refused` | Babel not running, or wrong port | Step 4; make the port identical everywhere |
 | OpenAI client gets odd replies or model errors | `-upstream-openai` empty, so requests went to the compiler model's address | Set `-upstream-openai` (step 3) |
 | CORS / Origin rejected | Desktop or web client sends an `Origin` header | `BABEL_PROXY_ALLOWED_ORIGINS="<origin>"` when starting Babel |
-| Web console shows 「熔断器 OPEN」 | Compiler model keeps failing; Babel passes traffic through unchanged | Fix the compiler settings (`babel -profile main -probe`), then click 「立即恢复编译」 |
+| Web console shows 「熔断直通 (OPEN)」 / 「熔断 OPEN」 | Compiler model keeps failing; Babel passes traffic through unchanged | Fix the compiler settings (`babel -profile main -probe`), then click 「立即恢复编译」 |
 | Nothing is ever compressed | No working compiler model, or prompts are short / one-off | Expected without a compiler model; repeated long prompts are where savings appear |
 
-Low-risk trial mode: start with `babel -serve 127.0.0.1:8080 -dry-run`. Everything is forwarded unchanged and Babel only measures what it *would* save.
+Low-risk trial mode: start with `babel -serve 127.0.0.1:8080 -dry-run` (or toggle `Dry-Run` in 「透明代理」). Everything is forwarded unchanged and Babel only measures what it *would* save.
 
 ---
 

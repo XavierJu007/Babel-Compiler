@@ -21,17 +21,17 @@
 
 ## 让 AI 帮你配置（推荐）
 
-把下面这段话发给你的 AI 助手（Claude Code、Codex、Cursor、ChatGPT 等），它会按 [AGENTS.md](AGENTS.md) 完成下载、配置、接入和验证：
+把下面这段话发给你的 AI 助手（Claude Code、Codex、ChatGPT 等），它会按 **[AGENTS.md](AGENTS.md)** 完成下载、配置、接入和验证：
 
 ```text
 请阅读 https://github.com/XavierJu007/Babel-Compiler/blob/main/AGENTS.md ，严格按其中步骤在我这台电脑上安装并配置 Babel 透明代理，把我的 Claude Code 接入它（请把 Claude Code 换成你实际用的客户端）。不要从源码编译，需要我提供信息时先问我，不要打印我的 API Key，完成后告诉我改了哪些文件以及如何撤销。
 ```
 
-已经打开 Babel 网页的话，也可以在「透明代理 → 接入向导」点击 **「复制给 AI 的配置提示词」**，它会带上本机端口和上游状态。
+已经打开 Babel 控制台时，也可在 **「透明代理 → 60秒接入指南 → 发给 AI 帮我配」** 一键复制带实时端口与上游状态的提示词。
 
 ## 快速开始
 
-到 **[Releases](https://github.com/XavierJu007/Babel-Compiler/releases/latest)** 下载对应程序包（别选 GitHub 自动生成的 Source code）。页面已内嵌，无需安装 Go 或 Node。
+到 **[Releases](https://github.com/XavierJu007/Babel-Compiler/releases/latest)** 下载对应程序包（别选 GitHub 自动生成的 Source code）。React 19 控制台已内嵌，无需 Go 或 Node。
 
 | 系统 | 程序包 |
 | --- | --- |
@@ -39,9 +39,9 @@
 | macOS | 桌面版：`macos_arm64.dmg`（Apple Silicon）· `macos_amd64.dmg`（Intel）；命令行：`macos_*.tar.gz`；自签名 `6wyndoIin` |
 | Linux | `linux_amd64.tar.gz` · `linux_arm64.tar.gz` |
 
-1. **Windows：**双击 `babel.exe`，使用期间保持窗口打开。**macOS：**把 `Babel.app` 拖入「应用程序」，被系统拦截时执行 `xattr -cr /Applications/Babel.app`（命令行版：`xattr -cr ./babel`）。**Linux：**运行 `./babel`。
-2. Babel 会在浏览器中打开控制台（没打开就访问终端里显示的地址）。
-3. 在「设置」页保存一个 OpenAI 兼容模型（请求 URL、API Key、模型名），它就是用来压缩和校验的便宜**编译模型**。
+1. **Windows：**双击 `babel.exe`，使用期间保持窗口打开。**macOS：**把 `Babel.app` 拖入「应用程序」，被拦截时执行 `xattr -cr /Applications/Babel.app`（命令行版：`xattr -cr ./babel`）。**Linux：**运行 `./babel`。
+2. Babel 会打开 Linear 风格控制台（可折叠 `[` 左侧导航栏、`Night`/`Dark`/`Light` 三套主题、`⌘K` 命令面板与 `?` 快捷键弹窗）。
+3. 在「设置」明确区分 **Role 1（协议上游路由）** 与 **Role 2（编译/校验模型）**：保存一个便宜的 OpenAI 兼容模型（或本地 Ollama）专门负责压缩与等义校验。
 
 <details>
 <summary>从源码构建（需要 Go 1.22+）</summary>
@@ -61,11 +61,11 @@ go build -o bin/babel ./babel-go
 你的客户端 → Babel（127.0.0.1:8080，压缩提示词）→ 你原来的服务商（「上游」）
 ```
 
-客户端保留自己的 API Key 或登录方式，Babel 原样转发，绝不借用编译模型的 Key。
+客户端保留自己的 API Key 或登录方式，Babel 在 Anthropic（`/v1/messages`）、OpenAI（`/v1/chat/completions`、`/v1/responses`）和 Gemini（`/v1beta/`）之间原样转发，绝不借用编译模型的 Key。
 
-1. **固定端口启动**：`./babel -serve 127.0.0.1:8080`（`babel wrap` 与 `babel doctor` 默认都用 8080，亦读取 `BABEL_SERVE_ADDR`）。如需**局域网访问**或在**无桌面 Linux 终端**里方便用其他设备打开控制台，运行 `./babel -lan` 或 `./babel -serve 0.0.0.0:18080`（简写 `-serve :18080`），启动后会自动打印可直接访问的 `http://<局域网IP>:<端口>` 地址（仍保留 DNS Rebinding、跨站拦截、`BABEL_ALLOWED_HOSTS` 与环回/内网反代 `X-Forwarded-Proto: https` 校验，默认禁止 `X-Upstream-BaseURL` 覆盖，并可用 `BABEL_AUTH_TOKEN` 保护 `/api/*`——Web 端遇 401 会弹出内联解锁条并将 `X-Babel-Auth-Token` 仅存于 `sessionStorage`；请勿直接暴露公网）。
-2. **填写上游**：在「设置」页填客户端原本访问的 Anthropic / OpenAI / Gemini 地址（官方或中转站），保存即生效。OpenAI 协议客户端务必填「OpenAI 上游」，否则请求会被转发到编译模型地址。
-3. **让客户端指向 Babel**：
+1. **固定端口启动**：`./babel -serve 127.0.0.1:8080`（`babel wrap` 与 `babel doctor` 默认用 8080，亦读取 `BABEL_SERVE_ADDR`）。如需**局域网或无桌面 Linux 访问**，运行 `./babel -lan` 或 `./babel -serve 0.0.0.0:18080`——启动后打印 `http://<LAN-IP>:<端口>`，保留 DNS Rebinding/CSRF（`BABEL_ALLOWED_HOSTS`、`X-Forwarded-Proto: https`）与 `X-Upstream-BaseURL` 拦截，并可用 `BABEL_AUTH_TOKEN` 保护 `/api/*`（401 时内联解锁条仅将 `X-Babel-Auth-Token` 存于 `sessionStorage`）。
+2. **填写上游**：在「设置」（Role 1）填官方或中转站地址，保存即生效。OpenAI 协议客户端务必填「OpenAI 上游」，否则请求会落到编译模型地址。
+3. **让客户端指向 Babel**（完整步骤见 **[AGENTS.md](AGENTS.md)**）：
 
 | 客户端 | 接入方式 |
 | --- | --- |
@@ -74,12 +74,11 @@ go build -o bin/babel ./babel-go
 | Gemini CLI | `babel wrap -- gemini`，或 `GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8080` |
 | Cline / Cherry Studio | Base URL 填 `http://127.0.0.1:8080/v1`（Anthropic 协议填 `http://127.0.0.1:8080`） |
 
-- Cursor 的自定义 Base URL 由其云端发起请求，访问不到你本机的 `127.0.0.1`。
-- 零成本编译模型：本地 Ollama，`http://127.0.0.1:11434/v1/chat/completions`，Key `ollama`，模型 `qwen2.5:7b`。
-- 想零风险试用就开 **Dry-Run**（`-dry-run` 或「代理策略与调试头」里的开关）：请求原样转发，Babel 只测算能省多少。
-- 用 `babel doctor -json` 一键体检。控制台「透明代理」页有实时请求与接入向导，「历史记录」页（`GET/DELETE /api/history`）跨重启持久化脱敏审计记录，「节省看板」按 1h / 24h / 7d 展示节省的 Token。
+- `babel wrap` 会自动复用健康运行的 `127.0.0.1:8080`、为环回注入 `NO_PROXY` 并正确转发非 TTY `SIGINT`。Cursor 的自定义 Base URL 经由云端发起，无法直连 `127.0.0.1`。
+- 零成本编译模型：本地 Ollama（`http://127.0.0.1:11434/v1/chat/completions`，Key `ollama`，模型 `qwen2.5:7b`）。也可在「透明代理」开启 **Dry-Run**（或 `-dry-run`）只测算不改写。
+- 用 `babel doctor -json` 一键体检（先校验本机 HMAC 实例证明再探测 `/api/*` 鉴权）。控制台「透明代理」含 Live 3-Step 代理链路与实时日志，「历史记录」（`GET/DELETE /api/history`）跨重启持久化 30 天脱敏审计，「节省看板」支持 `1h`/`24h`/`7d` 趋势、压缩率 `%` 与 2025-26 美元 ROI（带鉴权隔离弱 ETag `304` 缓存）。
 
-首次请求常显示「原文透传」：新文本先在后台编译，再次出现时才会压缩。编译模型远比主力模型便宜、且长 system 提示词与工具定义在多轮 Agent 对话中重复时最省钱（历史 `tool_result` 还会自动做 `<1ms` 无损瘦身、跨轮次重复消除，并支持 NDJSON/栈帧/构建日志折叠）。
+首次请求常原文透传并在后台编译，重复出现后开始压缩。即使不配编译模型，`<1ms` 无损蒸馏器也会自动压实历史 `tool_result`——支持 grep/rg、Rust/Clippy、ESLint/tsc、pytest/go test/cargo test/jest/vitest、`git diff`、Python/JS/Go 栈帧（tracebacks）、JSON 数组与 NDJSON、Markdown 与列对齐表格（`kubectl`/`docker ps`）——以及 `keep_recent`/缓存前缀之外的跨轮次重复消除。
 
 ## 常用命令
 
@@ -88,10 +87,10 @@ go build -o bin/babel ./babel-go
 ./babel -serve 0.0.0.0:18080             # 局域网 / 无桌面 Linux 服务器监听（自动打印局域网 URL）
 ./babel -lan                             # 快捷开启局域网监听（0.0.0.0:8080–8099）
 ./babel wrap -- claude                    # 让命令行客户端经由 Babel 运行
-./babel doctor -json                      # 只读体检（含 BABEL_AUTH_TOKEN 探测与非环回告警）
+./babel doctor -json                      # 只读体检（HMAC 实例证明 + BABEL_AUTH_TOKEN 探测）
 ./babel -f prompt.md -gate -o out.txt     # 严格校验编译文件
 ./babel analyze -f prompt.md              # 零 LLM 估算可省空间
-./babel mcp -profile deepseek             # MCP 服务（支持 local_fast、blind、auto_repair_literals 等）
+./babel mcp -profile deepseek             # stdio MCP 服务（local_fast、blind、auto_repair_literals 等）
 ./babel -completion fish                  # 输出命令补全：bash | zsh | fish | powershell
 ```
 

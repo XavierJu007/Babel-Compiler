@@ -19,19 +19,20 @@ colors:
   dark-surface: "#0f1011"
   dark-surface-elevated: "#15171a"
   dark-inset: "#050607"
-  dark-accent-primary: "#5e6ad2"
+  dark-accent-primary: "#4c56c8"
   light-canvas: "#faf9f5"
   light-surface: "#ffffff"
   light-surface-elevated: "#f4f2eb"
   light-inset: "#f2f0e8"
   light-text-primary: "#141413"
   light-text-muted: "#5a5851"
-  light-text-faint: "#6a6860"
+  light-text-faint: "#5e5c55"
   light-accent-primary: "#2f45c5"
   status-ok: "#34d399"
   status-warn: "#f59e0b"
   status-error: "#f87171"
   status-info: "#38bdf8"
+  dark-status-info: "#8c96ff"
 typography:
   display:
     fontFamily: "\"JetBrains Mono\", \"SFMono-Regular\", Menlo, monospace"
@@ -142,19 +143,19 @@ Three synchronized theme modes anchor the experience: `night` (default cosmic in
 The palette pairs deep low-glare instrument canvases with high-legibility cool indigo/cyan accents and unambiguous semantic state hues.
 
 ### Primary
-- **Night Indigo Accent** (`#6c8cff` / hover `#8ca6ff`): Primary interactive actions, active underline indicators, and cumulative savings trend strokes in `night` mode (mapped to `#5e6ad2` in `dark` and `#2f45c5` in `light`).
+- **Night Indigo Accent** (`#6c8cff` / hover `#8ca6ff`): Primary interactive actions, active underline indicators, and cumulative savings trend strokes in `night` mode (mapped to `#4c56c8` in `dark` and `#2f45c5` in `light`).
 - **Telemetry Cyan** (`#38d9f5` in `night`, `#7a88ff` in `dark`, `#2f45c5` in `light`): Secondary highlight for adoption rate readouts, active compilation stage pulses, and focus rings.
 
 ### Neutral
 - **Night Canvas & Inset** (`#070a18` canvas / `#050814` inset): Base viewport and recessed input/code wells in `night`, topped by a subtle linear top wash (`linear-gradient(180deg, rgba(108, 140, 255, 0.05) 0%, transparent 240px)`) with zero radial halos.
 - **Night Panels** (`#0d1228` surface / `#121836` elevated / `#182046` hover): Layered tonal surfaces separated by `1px` translucent lilac hairlines (`rgba(185, 166, 255, 0.16)`).
-- **Text Hierarchy** (`#eef2ff` primary / `#b4bce0` secondary / `#8b96c4` muted / `#7884ba` faint): Guarantees `>= 4.8:1` contrast even for placeholder text on recessed `#050814` inputs; `dark` uses `#7c818a` faint (`5.18:1` on `#050607`) and `light` uses `#6a6860` faint (`4.89:1` on `#f2f0e8`).
+- **Text Hierarchy** (`#eef2ff` primary / `#b4bce0` secondary / `#8b96c4` muted / `#7884ba` faint): Guarantees `>= 4.8:1` contrast even for placeholder text on recessed `#050814` inputs; `dark` uses `#7c818a` faint (`5.18:1` on `#050607`) and `light` uses `#5e5c55` faint on `#f2f0e8`.
 
 ### Semantic Status
-- **Adopted Emerald** (`#34d399` night / `#27a644` dark / `#0f6b3d` light): Adopted rewrites, `<1ms` fast-path savings, and healthy `CLOSED` / `pass` states (`#0f6b3d` on light `#ffffff` / `rgba(15, 107, 61, 0.10)` exceeds `4.5:1` AA contrast).
-- **Dry-Run Amber** (`#f59e0b` night / `#e5a00d` dark / `#a85b08` light): Dry-run observation telemetry, budget fallback notices, and `BABEL_AUTH_TOKEN` unlock banners.
-- **Gate Failure Coral** (`#f87171` night / `#e5484d` dark / `#c62828` light): Validation gate rejections, `OPEN` circuit states, and destructive action confirmations.
-- **Info Sky** (`#38bdf8` night / `#5e6ad2` dark / `#2f45c5` light): Active profile indicators and cache-hit tags.
+- **Adopted Emerald** (`#34d399` night / `#2eb44d` dark / `#0f6b3d` light): Adopted rewrites, `<1ms` fast-path savings, and healthy `CLOSED` / `pass` states (exceeding `4.5:1` AA contrast across all three themes).
+- **Dry-Run Amber** (`#f59e0b` night / `#e5a00d` dark / `#8f4b04` light): Dry-run observation telemetry, budget fallback notices, and `BABEL_AUTH_TOKEN` unlock banners.
+- **Gate Failure Coral** (`#f87171` night / `#f46a6e` dark / `#b52020` light): Validation gate rejections, `OPEN` circuit states, and destructive action confirmations.
+- **Info Sky** (`#38bdf8` night / `#8c96ff` dark / `#2f45c5` light): Active profile indicators and cache-hit tags (`dark` `--status-info: #8c96ff` with `--status-info-tint: rgba(94, 106, 210, 0.15)`).
 
 **The Single-Accent Focus Rule.** Reserve high-chroma indigo and cyan strictly for primary CTAs, active tabs, and focus rings; never wash entire panel backgrounds in saturated gradients.
 
@@ -180,7 +181,7 @@ The palette pairs deep low-glare instrument canvases with high-legibility cool i
 ## Elevation & Depth
 Surfaces rely primarily on flat tonal layering (`--bg-inset` < `--bg-canvas` < `--bg-surface` < `--bg-surface-2` < `--bg-surface-3`) separated by `1px` hairlines rather than drop shadows.
 
-- **Layer 0 (Canvas & Lattice):** Fixed `z-0` architectural 3D lattice backdrop (`pointer-events: none` on wrapper and `<Canvas>`) behind the workspace, paired with the interactive `ProxyLatticeShowcase` inside `ProxyView` (`h-36` compact / `h-72` expanded, hover/drag orbit, dual-color lossless vs LLM telemetry pulses, and automatic static SVG fallback under `prefers-reduced-motion`).
+- **Layer 0 (Canvas & Lattice):** Fixed `z-0` architectural 3D lattice backdrop (`pointer-events: none` on wrapper and `<Canvas>`) behind the workspace, paired with the interactive `ProxyLatticeShowcase` inside `ProxyView` (`h-36` compact / `h-72` expanded, hover/drag orbit, dual-color lossless vs LLM telemetry pulses, and automatic static SVG fallback under `prefers-reduced-motion`). In Wave 39, `BabelLatticeScene.tsx` renders lattice edges with raw Three.js `<lineSegments>` (`THREE.BufferGeometry` + `THREE.LineBasicMaterial`) and `@react-three/drei` was removed from the Vite `three` manualChunk (`web/vite.config.ts`) to keep the embedded bundle lean.
 - **Layer 1 (Workspace & Sticky Chrome):** Main content stays un-z-indexed (`position: relative` without `z-10` trap) beneath `z-20` desktop rail / `AuthBanner` and `z-30` mobile sticky header.
 - **Layer 2 (Overlays & Portals):** `HistoryDetailDrawer`, `CommandPalette`, `AboutPosterModal`, `ShortcutsModal`, `ConfirmDialog`, `ToastProvider`, and the mobile navigation drawer mount via `createPortal(..., document.body)` at `z-50` with `--shadow-popover` (`0 12px 32px rgba(2, 4, 14, 0.65)` in `night`) and backdrop scrims.
 
@@ -195,7 +196,7 @@ Surfaces rely primarily on flat tonal layering (`--bg-inset` < `--bg-canvas` < `
 - **Status Tags (`StatusTag.tsx`):** Rectangular `4px` chips (`12px` font, `2px 8px` padding) pairing a `6px x 6px` square dot with semantic tint fills (`ok`, `warn`, `error`, `info`, `neutral`).
 - **Underline Tabs (`Tabs.tsx`):** Horizontal `role="tablist"` (used in Client Onboarding, Insights range/chart modes, and Compiler/Domains sub-tabs) with keyboard arrow navigation and an animated `2px` bottom accent bar (`motion.span` with `layoutId`).
 - **Telemetry KPI Cards (`SpotlightCard.tsx`):** Hairline-bordered `6px` cards with crisp hairline border elevation (`hover:border-[var(--border-strong)]`) and flat tonal hover tint (`hover:bg-[var(--bg-surface-2)]`)—zero `radial-gradient` halos—plus tabular `24px` `CountUp` numerals.
-- **Live Proxy Pipeline & 3D Lattice (`ProxyPipelineStrip.tsx`, `ProxyLatticeShowcase.tsx`):** Three-stage live telemetry strip (`Client → Babel Proxy → Upstream`) and collapsible/expandable interactive 3D semantic lattice showcase.
+- **Live Proxy Pipeline, 3D Lattice & Client Cache (`ProxyPipelineStrip.tsx`, `ProxyLatticeShowcase.tsx`, `web/src/api/client.ts`):** Three-stage live telemetry strip (`Client → Babel Proxy → Upstream`), collapsible/expandable interactive 3D semantic lattice showcase (raw Three.js `<lineSegments>`), and auth-safe weak ETag `304 Not Modified` client polling cache (`If-None-Match` / `Vary: Authorization`, LRU-bounded to 64 entries for `/api/logs`, `/api/history`, `/api/savings`, cleared automatically on `BABEL_AUTH_TOKEN` changes).
 - **Savings Trend & Bucket Inspector (`SavingsChart.tsx`):** Interactive SVG chart supporting `cumulative`, `detail`, and `ratio` (Compression Ratio Trend `%`) modes with click-to-pin bucket inspection and dismissible telemetry popover.
 - **Word-Level Diff (`DiffViewer.tsx`):** `side-by-side` and `unified` prompt diff viewer combining line-level and word-level LCS (`computeTokenDiff`) with safe cell-limit fallbacks.
 - **Dialogs, Toasts & Shortcuts (`ConfirmDialog.tsx`, `ToastProvider.tsx`, `ShortcutsModal.tsx`):** Full-viewport `z-50` body portals replacing native browser `confirm()`/`alert()` dialogs, delivering bottom-right operational status toasts, and presenting `?`-triggered keyboard shortcuts alongside `HistoryDetailDrawer`, `CommandPalette`, and `AboutPosterModal`.

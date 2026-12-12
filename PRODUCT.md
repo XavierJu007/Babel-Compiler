@@ -22,23 +22,23 @@ Babel Compiler is a local prompt compiler and transparent LLM proxy written in G
 
 ## Operating Context
 
-- **Embedded Web Console (`babel-go/ui`)**: Served locally by the Go binary under strict CSP (`script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'`), supporting optional `BABEL_AUTH_TOKEN` session unlock (`X-Babel-Auth-Token` in `sessionStorage`) and zero external network/CDN dependencies.
-- **CLI & Agent Ecosystem**: Paired with `babel wrap -- <client>`, `babel doctor -json`, `babel analyze`, `babel mcp`, `babel service install`, and `AGENTS.md` AI-assisted setup prompts.
-- **Six operational surfaces**:
-  1. **Transparent Proxy (`ProxyView`)**: Live paginated request inspection, Dry-Run & policy controls, circuit breaker status, ROI summary, and onboarding recipes.
-  2. **Savings Insights (`InsightsView`)**: 1h / 24h / 7d token savings time-series telemetry across proxy, compiler IDE, and Dry-Run potential savings.
+- **Embedded Web Console (`babel-go/ui/dist`, built from `web/`)**: Served locally by the Go binary under strict CSP (`script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'`), supporting optional `BABEL_AUTH_TOKEN` session unlock (`X-Babel-Auth-Token` in `sessionStorage`), auth-safe weak ETag `304 Not Modified` polling cache (`apiClient` + Go `writeJSONWithWeakETag` with `Vary: Authorization`, cleared on auth token changes) for `/api/logs`, `/api/history`, and `/api/savings`, and zero external network/CDN dependencies.
+- **CLI & Agent Ecosystem**: Paired with `babel wrap -- <client>` (auto-reuses healthy `127.0.0.1:8080`, injects loopback `NO_PROXY`, forwards non-TTY `SIGINT`), `babel doctor -json` (HMAC instance proof check before `/api/*` auth probe), `babel analyze`, `babel mcp`, `babel service install`, and `AGENTS.md` AI-assisted setup prompts.
+- **Six operational surfaces** (navigated via collapsible `[` left rail: `透明代理`, `节省看板`, `历史记录`, `提示词编译`, `领域库`, `设置`; `Night`/`Dark`/`Light` themes):
+  1. **Transparent Proxy (`ProxyView`)**: Live 3-Step Proxy Pipeline (`Client → Babel Proxy → Upstream`), interactive 3D semantic lattice (raw Three.js `<lineSegments>` without `@react-three/drei` in the `three` Vite chunk), Dry-Run & policy controls, circuit breaker status, ROI summary, and 60-second onboarding (`发给 AI 帮我配`).
+  2. **Savings Insights (`InsightsView`)**: `1h` / `24h` / `7d` token savings & Compression Ratio `%` trend telemetry across proxy, compiler IDE, and Dry-Run potential savings, plus 2025–26 USD ROI breakdown.
   3. **Audit History (`HistoryView`)**: 30-day persistent redacted audit logs (`/api/history`) with protocol/source/decision/range filters and side-by-side diffs.
-  4. **IDE Compiler (`CompilerView`)**: Standalone prompt compiler workbench with zero-LLM pre-flight analysis (`/api/analyze`), SSE streaming compilation (`/api/compile/stream`), domain packs, and structural/semantic validation inspection.
-  5. **Domain Library (`DomainsView`)**: Built-in, global (`~/.babel_domains`), and workspace (`domains/`) domain pack CRUD and hot-reload (`/api/domains`).
-  6. **Settings (`SettingsView`)**: Profile management (`/api/config`, `/api/config/test`), compiler/reader/audit/fallback profile routing, pricing ROI rates, upstream URLs, cache clearing, and session auth token controls.
+  4. **IDE Compiler (`CompilerView`, `<h1>` 「提示词编译台」)**: Standalone prompt compiler workbench with zero-LLM pre-flight analysis (`/api/analyze`), SSE streaming compilation (`/api/compile/stream`), domain packs, and structural/semantic validation inspection.
+  5. **Domain Library (`DomainsView`, `<h1>` 「领域词典库」)**: Built-in, global (`~/.babel_domains`), and workspace (`domains/`) domain pack CRUD and hot-reload (`/api/domains`).
+  6. **Settings (`SettingsView`, `<h1>` 「方案与上游设置」)**: Explicit **Role 1 (Upstream Provider Endpoints)** vs **Role 2 (Compiler / Audit Model)** separation, profile management (`/api/config`, `/api/config/test`), linked `audit_profile`/`reader_profile`/`fallback_profile` routing, pricing ROI rates, cache clearing, and `BABEL_AUTH_TOKEN` session controls.
 
 ## Capabilities and Constraints
 
 - **Protocols**: Anthropic Messages, OpenAI Chat Completions, OpenAI Responses, and Google Gemini `generateContent` / `streamGenerateContent`.
-- **Verification modes**: `compare` (direct原文对照) and `blind` (isolated reader reconstruction + comparator) with strict `semantic-gate-v2` / `semantic-blind-v1` validation contracts.
-- **Strict CSP & Offline Reliability**: Zero external font/script/style CDN requests; all UI assets, styles, and scripts must bundle locally into `babel-go/ui/dist`.
+- **Verification & `<1ms` Lossless Distillers**: `compare` and isolated `blind` verification (`semantic-gate-v2` / `semantic-blind-v1`), plus deterministic `<1ms` `tool_result` distillers (grep/rg, Rust/Clippy, ESLint/tsc, pytest/go test/cargo test/jest/vitest, `git diff`, Python/JS/Go tracebacks, JSON arrays & NDJSON, Markdown & columnar tables).
+- **Strict CSP & Bundle Efficiency**: Zero external font/script/style CDN requests; all UI assets bundle locally into `babel-go/ui/dist`, with `BabelLatticeScene.tsx` using raw Three.js `<lineSegments>` and `@react-three/drei` removed from the `three` Vite chunk (`web/vite.config.ts`).
 - **Redaction & Security**: Never expose plaintext API keys in API responses or diagnostic exports; enforce client-side `redactDiagnosticText` on diagnostic snippets and suppress noisy console errors on expected `401` auth challenges.
-- **UI Architecture Constraint (autonomous `/swarm` directive)**: Sharp architectural geometry (`4px`/`6px` corners, 1px hairlines, square indicator dots, underline tab rails, tabular numerals); zero rounded pill/capsule clutter. Three themes: `night` (default cosmic obsidian-indigo harmonized with `babel-poster.png`), `dark` (monochrome obsidian), and `light` (warm alabaster paper).
+- **UI Architecture Constraint (autonomous `/swarm` directive)**: Sharp architectural geometry (`4px`/`6px` corners, 1px hairlines, square indicator dots, underline tab rails, tabular numerals); zero rounded pill/capsule clutter. Three themes: `night` (default cosmic obsidian-indigo harmonized with `babel-poster.png`), `dark` (monochrome obsidian with `--status-info: #8c96ff` and WCAG AA status contrast), and `light` (warm alabaster paper).
 
 ## Brand Commitments
 

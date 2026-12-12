@@ -21,17 +21,17 @@ Illustrative, not a measured output; savings depend on input, model and encoding
 
 ## Let an AI set it up (recommended)
 
-Send this to your AI assistant (Claude Code, Codex, Cursor, ChatGPT, …). It follows [AGENTS.md](AGENTS.md) to install, configure, connect and verify Babel:
+Send this to your AI assistant (Claude Code, Codex, ChatGPT, …). It follows **[AGENTS.md](AGENTS.md)** to install, configure, connect, and verify Babel:
 
 ```text
 Read https://github.com/XavierJu007/Babel-Compiler/blob/main/AGENTS.md and follow its steps exactly to install and configure the Babel transparent proxy on this computer, then connect my Claude Code to it (replace Claude Code with the client you actually use). Do not build from source, ask me before you need information, never print my API keys, and tell me which files you changed and how to undo it.
 ```
 
-With the web console already open, you can instead click **「复制给 AI 的配置提示词」** in 「透明代理 → 接入向导」; that prompt includes your live port and upstream status.
+With the web console open, open **「透明代理 → 60秒接入指南 → 发给 AI 帮我配」** to copy a prefilled prompt with your live port and upstream status.
 
 ## Quick start
 
-Download your package from **[Releases](https://github.com/XavierJu007/Babel-Compiler/releases/latest)** (not GitHub's "Source code"). The UI is built in; no Go or Node needed.
+Download your package from **[Releases](https://github.com/XavierJu007/Babel-Compiler/releases/latest)** (not GitHub's "Source code"). The React 19 web console is built in; no Go or Node needed.
 
 | System | Package |
 | --- | --- |
@@ -40,8 +40,8 @@ Download your package from **[Releases](https://github.com/XavierJu007/Babel-Com
 | Linux | `linux_amd64.tar.gz` · `linux_arm64.tar.gz` |
 
 1. **Windows:** double-click `babel.exe` and keep the window open. **macOS:** drag `Babel.app` to Applications; if Gatekeeper blocks it, run `xattr -cr /Applications/Babel.app` (CLI: `xattr -cr ./babel`). **Linux:** run `./babel`.
-2. Babel opens the web console in your browser (or open the URL printed in the terminal).
-3. In 「设置」, save an OpenAI-compatible model (request URL, API key, model name). This is the cheap **compiler model** used for compression and checks.
+2. Babel opens the Linear-style web console (collapsible `[` left rail, `Night`/`Dark`/`Light` themes, `⌘K` command palette, `?` shortcuts modal).
+3. In 「设置」, configure **Role 1 (Upstream Provider Endpoints)** and **Role 2 (Compiler / Audit Model)**—an OpenAI-compatible model (or local Ollama) used only for compression and verification.
 
 <details>
 <summary>Build from source (Go 1.22+)</summary>
@@ -61,11 +61,11 @@ go build -o bin/babel ./babel-go
 your client → Babel (127.0.0.1:8080, compresses prompts) → your provider ("upstream")
 ```
 
-Your client keeps its own API key or login; Babel forwards it unchanged and never uses the compiler model's key.
+Your client keeps its own API key or login; Babel forwards it unchanged across Anthropic (`/v1/messages`), OpenAI (`/v1/chat/completions`, `/v1/responses`), and Gemini (`/v1beta/`) and never borrows the compiler key.
 
-1. **Start on a fixed port:** `./babel -serve 127.0.0.1:8080` (`babel wrap` and `babel doctor` default to 8080, or read `BABEL_SERVE_ADDR`). For trusted LAN access or a headless Linux server without a desktop, run `./babel -lan` (or `./babel -serve 0.0.0.0:18080` / `./babel -serve :18080`) — Babel prints ready-to-open `http://<LAN-IP>:<port>` URLs, keeps DNS-rebinding/CSRF guards (`BABEL_ALLOWED_HOSTS`, plus `X-Forwarded-Proto: https` from a loopback/private reverse proxy) and `X-Upstream-BaseURL` blocking active, and optionally guards `/api/*` with `BABEL_AUTH_TOKEN` (the Web UI prompts inline on 401 and stores `X-Babel-Auth-Token` in `sessionStorage`).
-2. **Set the upstream** in 「设置」: the Anthropic / OpenAI / Gemini address your client normally uses (official or relay). Saving takes effect immediately. OpenAI-protocol clients must set the OpenAI upstream, otherwise requests go to the compiler model's address.
-3. **Point your client at Babel:**
+1. **Start on a fixed port:** `./babel -serve 127.0.0.1:8080` (`babel wrap` and `babel doctor` default to 8080, or read `BABEL_SERVE_ADDR`). For trusted LAN or headless Linux access, run `./babel -lan` or `./babel -serve 0.0.0.0:18080` — Babel prints `http://<LAN-IP>:<port>` URLs, keeps DNS-rebinding/CSRF guards (`BABEL_ALLOWED_HOSTS`, `X-Forwarded-Proto: https`) and `X-Upstream-BaseURL` blocking active, and optionally guards `/api/*` with `BABEL_AUTH_TOKEN` (inline unlock banner stores `X-Babel-Auth-Token` in `sessionStorage` only).
+2. **Set the upstream** in 「设置」(Role 1): official or relay URLs take effect immediately. Always set `-upstream-openai` for OpenAI-protocol clients.
+3. **Point your client at Babel** (see **[AGENTS.md](AGENTS.md)** for full walkthrough):
 
 | Client | How |
 | --- | --- |
@@ -74,12 +74,11 @@ Your client keeps its own API key or login; Babel forwards it unchanged and neve
 | Gemini CLI | `babel wrap -- gemini`, or `GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8080` |
 | Cline / Cherry Studio | Base URL `http://127.0.0.1:8080/v1` (Anthropic: `http://127.0.0.1:8080`) |
 
-- Cursor sends custom-base-URL requests from its cloud, so it cannot reach your local `127.0.0.1`.
-- Free compiler model: local Ollama, `http://127.0.0.1:11434/v1/chat/completions`, key `ollama`, model `qwen2.5:7b`.
-- Try it risk-free with **Dry-Run** (`-dry-run` or the toggle in 「代理策略与调试头」): requests are forwarded untouched while Babel measures what it would save.
-- Check everything with `babel doctor -json`. In the web console, 「透明代理」 has the live request log and setup guide, 「历史记录」 (`GET/DELETE /api/history`) persists redacted audit history across restarts, and 「节省看板」 charts token savings over 1h / 24h / 7d.
+- `babel wrap` auto-reuses a healthy `127.0.0.1:8080` proxy, injects loopback `NO_PROXY`, and forwards `SIGINT` cleanly. Cursor routes custom base URLs through its cloud and cannot reach `127.0.0.1`.
+- Free compiler model: local Ollama (`http://127.0.0.1:11434/v1/chat/completions`, key `ollama`, model `qwen2.5:7b`). Try **Dry-Run** (`-dry-run` or the toggle in 「透明代理」) to measure savings untouched.
+- Verify with `babel doctor -json` (verifies local HMAC instance proof before probing `/api/*` auth). In the console: 「透明代理」 shows the Live 3-Step Proxy Pipeline and request stream, 「历史记录」 (`GET/DELETE /api/history`) persists 30-day redacted logs, and 「节省看板」 charts `1h` / `24h` / `7d` savings, Compression Ratio `%`, and 2025-26 USD ROI (polled with auth-safe weak ETag `304`).
 
-The first request is often passed through unchanged: new text is compiled in the background and compression applies once it repeats. Saving pays off when the compiler is much cheaper than your main model and long system prompts / tool schemas repeat across agent turns (historical `tool_result` outputs also get `<1ms` lossless compaction, cross-turn duplicate elision outside `keep_recent`/cache prefixes, and optional NDJSON/stack-trace/log folding).
+The first request often passes through unchanged while compiling in the background; savings accrue once prompts repeat. Even without a compiler model, `<1ms` lossless distillers compact historical `tool_result` outputs—grep/rg, Rust/Clippy, ESLint/tsc, pytest/go test/cargo test/jest/vitest, `git diff`, Python/JS/Go tracebacks, JSON arrays/NDJSON, and Markdown/columnar tables—plus cross-turn duplicate elision outside `keep_recent`/cache prefixes.
 
 ## Common commands
 
@@ -88,14 +87,14 @@ The first request is often passed through unchanged: new text is compiled in the
 ./babel -serve 0.0.0.0:18080             # trusted LAN / headless Linux server (prints LAN URLs)
 ./babel -lan                             # shortcut for LAN listening on 0.0.0.0:8080–8099
 ./babel wrap -- claude                    # run a CLI client through Babel
-./babel doctor -json                      # read-only health check (incl. BABEL_AUTH_TOKEN probe)
+./babel doctor -json                      # read-only check (HMAC instance proof + auth probe)
 ./babel -f prompt.md -gate -o out.txt     # compile a file with strict checking
 ./babel analyze -f prompt.md              # zero-LLM savings estimate
-./babel mcp -profile deepseek             # MCP server (local_fast, blind, auto_repair_literals, …)
+./babel mcp -profile deepseek             # stdio MCP server (local_fast, blind, auto_repair_literals, …)
 ./babel -completion fish                  # shell completions: bash | zsh | fish | powershell
 ```
 
-All flags, the HTTP API, per-protocol proxy behavior, cost economics, Docker and the `babel-eval` benchmarks: **[Reference](docs/usage/reference.md)**.
+Full flags, HTTP API, cost math, Docker, and `babel-eval` benchmarks: **[Reference](docs/usage/reference.md)**.
 
 ## Documentation
 
