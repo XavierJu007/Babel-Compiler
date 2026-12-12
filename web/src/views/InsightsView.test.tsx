@@ -380,4 +380,54 @@ describe('InsightsView', () => {
     const svg = screen.getByRole('img', { name: '节省趋势图表' });
     expect(within(svg).getByText('100%')).toBeInTheDocument();
   });
+
+  it('separates close ratio-end-label-real and ratio-end-label-dry by >= 18px inside plot bounds', async () => {
+    const closeRatioSeries: SavingsSeries = {
+      range: '24h',
+      step_seconds: 3600,
+      start: 1700000000,
+      end: 1700007200,
+      points: [
+        {
+          t: 1700000000,
+          proxy_orig: 1000,
+          proxy_saved: 400,
+          compile_orig: 0,
+          compile_saved: 0,
+          dry_run_orig: 1000,
+          dry_run_saved: 375,
+          events: 2,
+        },
+      ],
+      totals: {
+        orig_tokens: 1000,
+        saved_tokens: 400,
+        ratio_pct: 40.0,
+        proxy_saved: 400,
+        compile_saved: 0,
+        dry_run_orig: 1000,
+        dry_run_saved: 375,
+        events: 2,
+      },
+      note: '',
+    };
+
+    vi.spyOn(apiClient, 'getSavings').mockResolvedValueOnce(closeRatioSeries);
+
+    render(<InsightsView health={makeHealth()} authRevision={0} />);
+
+    fireEvent.click(await screen.findByRole('button', { name: '压缩率 %' }));
+    const realLbl = await screen.findByTestId('ratio-end-label-real');
+    const dryLbl = screen.getByTestId('ratio-end-label-dry');
+    expect(realLbl).toHaveTextContent('综合 40.0%');
+    expect(dryLbl).toHaveTextContent('潜在 37.5%');
+
+    const realY = Number(realLbl.getAttribute('y'));
+    const dryY = Number(dryLbl.getAttribute('y'));
+    expect(Math.abs(dryY - realY)).toBeGreaterThanOrEqual(18);
+    expect(realY).toBeGreaterThanOrEqual(34);
+    expect(realY).toBeLessThanOrEqual(274);
+    expect(dryY).toBeGreaterThanOrEqual(34);
+    expect(dryY).toBeLessThanOrEqual(274);
+  });
 });

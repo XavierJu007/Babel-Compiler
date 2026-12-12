@@ -34,12 +34,23 @@ export default function CommandPalette({ open, onClose, commands }: CommandPalet
   }, [commands, query]);
 
   useEffect(() => {
-    if (open) {
-      setQuery('');
-      setActiveIndex(0);
-      setTimeout(() => inputRef.current?.focus(), 0);
-    }
-  }, [open]);
+    if (!open) return undefined;
+    setQuery('');
+    setActiveIndex(0);
+    const focusTimer = window.setTimeout(() => inputRef.current?.focus(), 0);
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onWindowKeyDown, true);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener('keydown', onWindowKeyDown, true);
+    };
+  }, [open, onClose]);
 
   useEffect(() => {
     if (activeIndex >= filtered.length) {

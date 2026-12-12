@@ -412,7 +412,7 @@ export default function DomainPackEditor({
                 {(currentEntry.examples ?? []).map((ex, exIdx) => (
                   <div
                     key={exIdx}
-                    className="grid grid-cols-1 gap-2 rounded-[4px] border-l-2 border-l-[var(--border-hairline)] bg-[var(--bg-surface)] p-2 sm:grid-cols-[1fr_1fr_auto]"
+                    className="grid grid-cols-1 gap-2 border-t border-[var(--border-subtle)] pt-2 sm:grid-cols-[1fr_1fr_auto]"
                   >
                     <input
                       type="text"

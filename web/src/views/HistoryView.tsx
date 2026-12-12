@@ -217,7 +217,6 @@ export default function HistoryView({ authRevision }: ViewProps) {
     setClearing(true);
     try {
       await apiClient.clearHistory();
-      setConfirmClear(false);
       setDrawerOpen(false);
       setActiveEntry(null);
       setSelectedId(null);
@@ -230,6 +229,7 @@ export default function HistoryView({ authRevision }: ViewProps) {
       pushToast({ title: '清空历史记录失败', description: msg, tone: 'error' });
     } finally {
       setClearing(false);
+      setConfirmClear(false);
     }
   };
 

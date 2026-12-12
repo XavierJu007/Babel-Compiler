@@ -122,12 +122,21 @@ describe('AppShell & Design Guardrails', () => {
     });
   });
 
-  it('opens CommandPalette with Cmd/Ctrl+K and switches workspaces', async () => {
+  it('opens CommandPalette with Cmd/Ctrl+K, closes immediately on Escape before focus settles, and switches workspaces', async () => {
     render(<App />);
 
     fireEvent.keyDown(window, { key: 'k', metaKey: true });
     const dialog = await screen.findByRole('dialog', { name: '命令面板' });
     expect(dialog).toBeInTheDocument();
+
+    // Immediate Escape on window (before setTimeout focus moves into input) must close CommandPalette
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '命令面板' })).not.toBeInTheDocument();
+    });
+
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    await screen.findByRole('dialog', { name: '命令面板' });
 
     fireEvent.click(screen.getByRole('button', { name: /前往 提示词编译/ }));
     await waitFor(() => {

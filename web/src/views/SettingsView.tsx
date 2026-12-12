@@ -578,18 +578,27 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
       return;
     }
     if (current.kind === 'delete_profile') {
-      await executeDeleteProfile(current.targetName);
-      setPendingConfirm(null);
+      try {
+        await executeDeleteProfile(current.targetName);
+      } finally {
+        setPendingConfirm(null);
+      }
       return;
     }
     if (current.kind === 'clear_cache') {
-      await executeClearCache();
-      setPendingConfirm(null);
+      try {
+        await executeClearCache();
+      } finally {
+        setPendingConfirm(null);
+      }
       return;
     }
     if (current.kind === 'shutdown') {
-      await executeShutdown();
-      setPendingConfirm(null);
+      try {
+        await executeShutdown();
+      } finally {
+        setPendingConfirm(null);
+      }
     }
   };
 

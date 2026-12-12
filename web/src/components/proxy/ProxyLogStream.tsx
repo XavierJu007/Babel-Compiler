@@ -300,7 +300,6 @@ export default function ProxyLogStream({ authRevision, refreshSignal = 0, onSnap
     setClearing(true);
     try {
       await apiClient.clearLogs();
-      setConfirmClear(false);
       setExpandedId(null);
       setDetailsById({});
       setPage(1);
@@ -312,6 +311,7 @@ export default function ProxyLogStream({ authRevision, refreshSignal = 0, onSnap
       pushToast({ title: '清空日志失败', description: msg, tone: 'error' });
     } finally {
       setClearing(false);
+      setConfirmClear(false);
     }
   };
 
@@ -584,6 +584,7 @@ export default function ProxyLogStream({ authRevision, refreshSignal = 0, onSnap
                         compiled={detail.compiled || ''}
                         originalLabel={`原文 (${detail.original_chars ?? (detail.original || '').length} 字符)`}
                         compiledLabel={`编译 DSL (${detail.compiled_chars ?? (detail.compiled || '').length} 字符)`}
+                        className="!border-0 !rounded-none !bg-transparent"
                       />
                     )}
                   </div>

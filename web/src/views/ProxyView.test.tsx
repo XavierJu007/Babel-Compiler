@@ -510,4 +510,24 @@ describe('ProxyView', () => {
     });
     expect(await screen.findByText('已清空实时代理日志')).toBeInTheDocument();
   });
+
+  it('closes ConfirmDialog when clearLogs fails so error toast is never trapped behind modal', async () => {
+    vi.spyOn(apiClient, 'getLogs').mockResolvedValue(makeLogsResponse([]));
+    vi.spyOn(apiClient, 'clearLogs').mockRejectedValueOnce(new BabelApiError('HTTP 415', { status: 415 }));
+
+    render(
+      <ToastProvider>
+        <ProxyView health={makeHealth()} authRevision={0} />
+      </ToastProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '清空' }));
+    const confirmDialog = await screen.findByRole('dialog', { name: '清空实时代理日志' });
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: '确认清空' }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '清空实时代理日志' })).not.toBeInTheDocument();
+    });
+    expect(await screen.findByText('清空日志失败')).toBeInTheDocument();
+  });
 });

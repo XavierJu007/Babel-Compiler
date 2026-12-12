@@ -360,7 +360,7 @@ export default function ClientOnboardingPanel({ health, setup }: ClientOnboardin
                   <span className="text-xs text-[var(--text-secondary)]">
                     选择要接入的客户端，生成含精确端点与验证命令的提示词发给 AI 助手：
                   </span>
-                  <div className="inline-flex flex-wrap items-center gap-1 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-0.5">
+                  <div className="inline-flex flex-wrap items-center gap-1">
                     {AI_TARGET_OPTIONS.map((opt) => {
                       const active = aiTarget === opt.id;
                       return (
@@ -370,10 +370,10 @@ export default function ClientOnboardingPanel({ health, setup }: ClientOnboardin
                           onClick={() => setAiTarget(opt.id)}
                           aria-pressed={active}
                           className={[
-                            'rounded-[4px] px-2 py-1 text-xs font-medium transition-colors',
+                            'rounded-[4px] border px-2 py-1 text-xs font-medium transition-colors',
                             active
-                              ? 'bg-[var(--bg-surface-2)] text-[var(--text-primary)] border border-[var(--border-hairline)]'
-                              : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] border border-transparent',
+                              ? 'border-[var(--accent-primary)] bg-[var(--accent-tint)] text-[var(--text-primary)]'
+                              : 'border-[var(--border-hairline)] bg-[var(--bg-inset)] text-[var(--text-muted)] hover:text-[var(--text-primary)]',
                           ].join(' ')}
                         >
                           {opt.label}

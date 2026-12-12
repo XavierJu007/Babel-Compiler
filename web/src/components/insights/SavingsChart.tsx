@@ -170,9 +170,9 @@ export default function SavingsChart({
   const endLabels = computeEndLabelPositions(
     yFor(finalCum) - 8,
     yFor(finalDry) - 8,
-    PAD.top + 12,
+    PAD.top + 10,
     BASE_BOTTOM - 6,
-    16,
+    20,
   );
 
   const avgRatioPct = clampNonNegative(series.totals?.ratio_pct);
@@ -180,9 +180,9 @@ export default function SavingsChart({
   const ratioEndLabels = computeEndLabelPositions(
     yFor(avgRatioPct) - 8,
     yFor(lastDryRatio) - 8,
-    PAD.top + 12,
+    PAD.top + 10,
     BASE_BOTTOM - 6,
-    16,
+    20,
   );
 
   const activeIndex = pinnedIndex ?? hoverIndex;
@@ -243,7 +243,7 @@ export default function SavingsChart({
             </span>
           )}
         </div>
-        <span className="font-mono text-[11px] text-[var(--text-faint)]">
+        <span className="font-mono text-xs text-[var(--text-faint)]">
           点击柱/时间槽可固定检查明细 · Esc 取消
         </span>
       </div>
@@ -293,7 +293,7 @@ export default function SavingsChart({
                   y={(y + 4).toFixed(1)}
                   textAnchor="end"
                   fill="var(--text-muted)"
-                  fontSize="11"
+                  fontSize="12"
                   fontFamily="var(--font-mono)"
                 >
                   {tickLabel}
@@ -335,7 +335,7 @@ export default function SavingsChart({
                 y={endLabels.realY.toFixed(1)}
                 textAnchor="end"
                 fill="var(--text-primary)"
-                fontSize="11"
+                fontSize="12"
                 fontWeight="600"
                 fontFamily="var(--font-mono)"
               >
@@ -357,7 +357,7 @@ export default function SavingsChart({
                     y={endLabels.dryY.toFixed(1)}
                     textAnchor="end"
                     fill="var(--status-warn)"
-                    fontSize="11"
+                    fontSize="12"
                     fontWeight="600"
                     fontFamily="var(--font-mono)"
                   >
@@ -400,7 +400,7 @@ export default function SavingsChart({
                 y={ratioEndLabels.realY.toFixed(1)}
                 textAnchor="end"
                 fill="var(--text-primary)"
-                fontSize="11"
+                fontSize="12"
                 fontWeight="600"
                 fontFamily="var(--font-mono)"
               >
@@ -421,7 +421,7 @@ export default function SavingsChart({
                     y={ratioEndLabels.dryY.toFixed(1)}
                     textAnchor="end"
                     fill="var(--status-warn)"
-                    fontSize="11"
+                    fontSize="12"
                     fontWeight="600"
                     fontFamily="var(--font-mono)"
                   >
@@ -486,7 +486,7 @@ export default function SavingsChart({
                         y={Math.max(PAD.top + 10, BASE_BOTTOM - pH - cH - 5).toFixed(1)}
                         textAnchor="middle"
                         fill="var(--text-secondary)"
-                        fontSize="10"
+                        fontSize="12"
                         fontFamily="var(--font-mono)"
                       >
                         {formatCompactTokens(realTotal)}
@@ -514,7 +514,7 @@ export default function SavingsChart({
                 y={SVG_H - 12}
                 textAnchor="middle"
                 fill="var(--text-muted)"
-                fontSize="11"
+                fontSize="12"
                 fontFamily="var(--font-mono)"
               >
                 {formatBucketTime(pt.t, rangeKey, false)}
@@ -595,7 +595,7 @@ export default function SavingsChart({
               >
                 <span>{line}</span>
                 {i === 0 && pinnedIndex === activeIndex && (
-                  <span className="inline-flex items-center gap-1 font-mono text-[11px] font-medium text-[var(--status-ok)]">
+                  <span className="inline-flex items-center gap-1 font-mono text-xs font-medium text-[var(--status-ok)]">
                     <Pin className="h-3 w-3" aria-hidden="true" />
                     已固定
                   </span>

@@ -421,8 +421,11 @@ export default function DomainsView({ authRevision }: ViewProps) {
       }
       return;
     }
-    await executeDeletePack(current.targetName, current.targetScope);
-    setPendingConfirm(null);
+    try {
+      await executeDeletePack(current.targetName, current.targetScope);
+    } finally {
+      setPendingConfirm(null);
+    }
   };
 
   return (

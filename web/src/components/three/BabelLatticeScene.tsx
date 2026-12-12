@@ -349,7 +349,7 @@ export default function BabelLatticeScene({
       </Canvas>
 
       {interactive && (
-        <div className="pointer-events-none absolute right-2.5 bottom-2 flex items-center gap-3 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)]/85 px-2.5 py-1 font-mono text-xs text-[var(--text-secondary)]">
+        <div className="pointer-events-none absolute left-3 bottom-2 flex items-center gap-3 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)]/85 px-2.5 py-1 font-mono text-xs text-[var(--text-secondary)]">
           <span className="inline-flex items-center gap-1.5">
             <span className="h-1.5 w-1.5 rounded-[1px]" style={{ backgroundColor: palette.lossless }} />
             <span>无损脉冲</span>

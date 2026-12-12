@@ -921,7 +921,7 @@ export default function CompilerView({ health, authRevision, onOpenSettings }: C
                   transition={{ duration: 0.16 }}
                   role="status"
                   aria-live="polite"
-                  className="flex items-center justify-between gap-3 rounded-[4px] border border-[var(--accent-primary)] bg-[var(--accent-tint)] px-3 py-2 text-xs"
+                  className="flex items-center justify-between gap-3 border-t border-b border-[var(--accent-primary)]/40 bg-[var(--accent-tint)] px-3 py-2 text-xs"
                 >
                   <div className="flex items-center gap-2">
                     <span className="h-2 w-2 animate-pulse rounded-[1px] bg-[var(--accent-cyan)]" aria-hidden="true" />
@@ -936,7 +936,7 @@ export default function CompilerView({ health, authRevision, onOpenSettings }: C
 
             {/* Telemetry strip on result */}
             {compileResult && origTok !== null && compTok !== null && (
-              <div className="grid grid-cols-2 gap-3 rounded-[4px] border-t border-[var(--border-subtle)] bg-[var(--bg-inset)] px-3 py-2 font-mono text-xs tabular-nums sm:grid-cols-4">
+              <div className="grid grid-cols-2 gap-3 border-t border-b border-[var(--border-subtle)] bg-[var(--bg-inset)] px-3 py-2 font-mono text-xs tabular-nums sm:grid-cols-4">
                 <div>
                   <div className="text-xs text-[var(--text-muted)]">Token 压缩</div>
                   <div className="mt-0.5 text-[var(--text-primary)]">
@@ -984,7 +984,7 @@ export default function CompilerView({ health, authRevision, onOpenSettings }: C
                 compiled={outputText}
                 originalLabel="原文 Prompt"
                 compiledLabel="Babel 语义图输出"
-                className="!border-0 !rounded-[4px] !bg-[var(--bg-inset)]"
+                className="!border-0 !rounded-none !bg-[var(--bg-inset)]"
               />
             ) : (
               <textarea

@@ -99,15 +99,12 @@ export default function CompileInsightBar({
 
   const isFastRecommendation =
     analysis?.recommended_strategy === 'passthrough' || analysis?.recommended_strategy === 'local_fast';
-  const accentBorder = routePreview?.isFastSkip
-    ? 'border-l-[var(--status-ok)]'
-    : 'border-l-[var(--accent-primary)]';
 
   return (
     <div
       role="status"
       aria-live="polite"
-      className={`rounded-[4px] border-l-2 ${accentBorder} bg-[var(--bg-inset)] px-3 py-2.5 text-xs`}
+      className="border-t border-b border-[var(--border-hairline)] bg-[var(--bg-inset)] px-3 py-2.5 text-xs"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">

@@ -118,7 +118,7 @@ export default function ProxyPipelineStrip({
         <div className="flex flex-col justify-between gap-2 px-4 py-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <span className="inline-flex h-5 w-5 items-center justify-center rounded-[4px] bg-[var(--bg-inset)] font-mono text-[11px] font-semibold text-[var(--accent-cyan)]">
+              <span className="inline-flex h-5 w-5 items-center justify-center rounded-[4px] bg-[var(--bg-inset)] font-mono text-xs font-semibold text-[var(--accent-cyan)]">
                 01
               </span>
               <Globe className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
@@ -153,7 +153,7 @@ export default function ProxyPipelineStrip({
         <div className="flex flex-col justify-between gap-2 px-4 py-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
-              <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] bg-[var(--accent-tint)] font-mono text-[11px] font-semibold text-[var(--accent-primary)]">
+              <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] bg-[var(--accent-tint)] font-mono text-xs font-semibold text-[var(--accent-primary)]">
                 02
               </span>
               <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" aria-hidden="true" />
@@ -203,7 +203,7 @@ export default function ProxyPipelineStrip({
         <div className="flex flex-col justify-between gap-2 px-4 py-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <span className="inline-flex h-5 w-5 items-center justify-center rounded-[4px] bg-[var(--bg-inset)] font-mono text-[11px] font-semibold text-[var(--status-ok)]">
+              <span className="inline-flex h-5 w-5 items-center justify-center rounded-[4px] bg-[var(--bg-inset)] font-mono text-xs font-semibold text-[var(--status-ok)]">
                 03
               </span>
               <Server className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />

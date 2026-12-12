@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AUTH_TOKEN_STORAGE_KEY,
   BabelApiError,
+  apiClient,
   clearBabelAuthToken,
   countCodePoints,
   fetchCompileStream,
@@ -172,5 +173,41 @@ describe('api/client', () => {
 
     // Astral plane emoji counts as 1 code point (not 2 UTF-16 code units).
     expect(countCodePoints('∀A🚀')).toBe(3);
+  });
+
+  it('sends Content-Type: application/json on mutating requests without body (clearLogs, clearHistory, shutdown) and omits on GET', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ status: 'ok' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    await apiClient.clearLogs();
+    await apiClient.clearHistory();
+    await apiClient.shutdown();
+    await apiClient.getConfig();
+
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/logs');
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe('DELETE');
+    expect((fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>)['Content-Type']).toBe(
+      'application/json',
+    );
+
+    expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/history');
+    expect(fetchMock.mock.calls[1]?.[1]?.method).toBe('DELETE');
+    expect((fetchMock.mock.calls[1]?.[1]?.headers as Record<string, string>)['Content-Type']).toBe(
+      'application/json',
+    );
+
+    expect(fetchMock.mock.calls[2]?.[0]).toBe('/api/shutdown');
+    expect(fetchMock.mock.calls[2]?.[1]?.method).toBe('POST');
+    expect((fetchMock.mock.calls[2]?.[1]?.headers as Record<string, string>)['Content-Type']).toBe(
+      'application/json',
+    );
+
+    expect(fetchMock.mock.calls[3]?.[0]).toBe('/api/config');
+    expect(fetchMock.mock.calls[3]?.[1]?.headers).toBeUndefined();
   });
 });

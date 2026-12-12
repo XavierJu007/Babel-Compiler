@@ -187,8 +187,34 @@ async function parseErrorResponse(res: Response, url: string): Promise<BabelApiE
   });
 }
 
+function withDefaultJSONContentType(headers?: HeadersInit): HeadersInit {
+  if (typeof Headers !== 'undefined' && headers instanceof Headers) {
+    const merged = new Headers(headers);
+    if (!merged.has('Content-Type')) {
+      merged.set('Content-Type', 'application/json');
+    }
+    return merged;
+  }
+
+  if (Array.isArray(headers)) {
+    const hasCT = headers.some(([k]) => k.toLowerCase() === 'content-type');
+    return hasCT ? headers : [...headers, ['Content-Type', 'application/json']];
+  }
+
+  const record = (headers ?? {}) as Record<string, string>;
+  if (record['Content-Type'] || record['content-type']) {
+    return headers ?? record;
+  }
+  return { ...record, 'Content-Type': 'application/json' };
+}
+
 export async function fetchJSON<T>(url: string, init: RequestInit = {}): Promise<T> {
-  const headers = withBabelAuthHeaders(init.headers);
+  const method = (init.method || 'GET').toUpperCase();
+  const baseHeaders =
+    method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS'
+      ? withDefaultJSONContentType(init.headers)
+      : init.headers;
+  const headers = withBabelAuthHeaders(baseHeaders);
   const res = await fetch(url, { ...init, headers });
 
   if (!res.ok) {

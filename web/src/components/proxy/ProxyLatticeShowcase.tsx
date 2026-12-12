@@ -95,7 +95,7 @@ export default function ProxyLatticeShowcase({
           }`}
         >
           <BabelLatticeCanvas theme={theme} interactive className="h-full w-full" />
-          <div className="pointer-events-none absolute bottom-2 right-3 font-mono text-[11px] text-[var(--text-muted)]">
+          <div className="pointer-events-none absolute bottom-2 right-3 hidden font-mono text-xs text-[var(--text-muted)] sm:block">
             支持鼠标悬停与拖拽旋转（减弱动画偏好自动切换静态矢量图）
           </div>
         </div>

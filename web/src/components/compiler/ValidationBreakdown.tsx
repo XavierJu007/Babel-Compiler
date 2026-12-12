@@ -111,12 +111,6 @@ export default function ValidationBreakdown({
   const method = validation?.method || 'none';
   const tone: StatusTone =
     status === 'passed' ? 'ok' : status === 'failed' || status === 'error' ? 'error' : 'neutral';
-  const accentBorder =
-    status === 'passed'
-      ? 'border-l-[var(--status-ok)]'
-      : status === 'failed' || status === 'error'
-        ? 'border-l-[var(--status-error)]'
-        : 'border-l-[var(--border-strong)]';
 
   const methodLabel = METHOD_LABELS[method] || method;
   const statusBadgeLabel =
@@ -139,7 +133,7 @@ export default function ValidationBreakdown({
       role="status"
       aria-live="polite"
       data-validation-status={status}
-      className={`space-y-2.5 rounded-[4px] border-t border-[var(--border-hairline)] border-l-2 ${accentBorder} bg-[var(--bg-inset)] p-3`}
+      className="space-y-2.5 border-t border-[var(--border-hairline)] bg-[var(--bg-inset)] p-3"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
@@ -176,7 +170,7 @@ export default function ValidationBreakdown({
       <p className="m-0 text-xs leading-relaxed text-[var(--text-secondary)]">{explanation}</p>
 
       {detailMessage && (
-        <div className="rounded-[4px] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] whitespace-pre-wrap break-words">
+        <div className="border-t border-[var(--border-subtle)] pt-2 font-mono text-xs text-[var(--text-primary)] whitespace-pre-wrap break-words">
           {detailMessage}
         </div>
       )}
@@ -192,7 +186,7 @@ export default function ValidationBreakdown({
       {stages.length > 0 && (
         <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2">
           <div className="font-mono text-xs text-[var(--text-muted)]">校验阶段明细</div>
-          <div className="divide-y divide-[var(--border-subtle)] rounded-[4px] bg-[var(--bg-surface)]/70">
+          <div className="divide-y divide-[var(--border-subtle)] border-t border-[var(--border-subtle)]">
             {stages.map(renderStageRow)}
           </div>
         </div>

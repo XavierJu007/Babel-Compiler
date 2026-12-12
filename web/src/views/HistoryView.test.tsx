@@ -258,4 +258,24 @@ describe('HistoryView', () => {
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent(/管理接口需要鉴权：需要管理员口令/);
   });
+
+  it('closes ConfirmDialog when clearHistory fails so error toast is never trapped behind modal', async () => {
+    vi.spyOn(apiClient, 'getHistory').mockResolvedValue(makeHistoryResponse([]));
+    vi.spyOn(apiClient, 'clearHistory').mockRejectedValueOnce(new BabelApiError('HTTP 415', { status: 415 }));
+
+    render(
+      <ToastProvider>
+        <HistoryView health={makeHealth()} authRevision={0} />
+      </ToastProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: /清空历史/ }));
+    const confirmDialog = await screen.findByRole('dialog', { name: '清空持久化历史记录' });
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: '确认清空' }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '清空持久化历史记录' })).not.toBeInTheDocument();
+    });
+    expect(await screen.findByText('清空历史记录失败')).toBeInTheDocument();
+  });
 });

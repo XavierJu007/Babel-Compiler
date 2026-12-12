@@ -66,7 +66,7 @@ export default function ModelConnectivitySection({
 
   return (
     <section
-      className="babel-hairline-panel border-l-2 border-l-[var(--accent-primary)] space-y-4 p-4"
+      className="babel-hairline-panel space-y-4 p-4"
       aria-label="编译模型与连通性配置"
     >
       <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
@@ -209,12 +209,12 @@ export default function ModelConnectivitySection({
             role="status"
             aria-live="polite"
             className={[
-              'rounded-[4px] border-l-2 px-3 py-2 text-xs',
+              'border-t border-b px-3 py-2 text-xs',
               probeError || (probeResult && !probeResult.ok)
-                ? 'border-l-[var(--status-error)] bg-[var(--status-error-tint)] text-[var(--status-error)]'
+                ? 'border-[var(--status-error)]/40 bg-[var(--status-error-tint)] text-[var(--status-error)]'
                 : probeResult?.ok
-                  ? 'border-l-[var(--status-ok)] bg-[var(--status-ok-tint)] text-[var(--status-ok)]'
-                  : 'border-l-[var(--border-strong)] bg-[var(--bg-inset)] text-[var(--text-secondary)]',
+                  ? 'border-[var(--status-ok)]/40 bg-[var(--status-ok-tint)] text-[var(--status-ok)]'
+                  : 'border-[var(--border-strong)] bg-[var(--bg-inset)] text-[var(--text-secondary)]',
             ].join(' ')}
           >
             {testing ? (

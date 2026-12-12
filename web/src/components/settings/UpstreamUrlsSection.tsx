@@ -74,7 +74,7 @@ export default function UpstreamUrlsSection({
 
   return (
     <section
-      className="babel-hairline-panel border-l-2 border-l-[var(--accent-cyan)] space-y-4 p-4"
+      className="babel-hairline-panel space-y-4 p-4"
       aria-label="协议上游路由配置"
     >
       <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
@@ -185,7 +185,7 @@ export default function UpstreamUrlsSection({
         <summary className="text-xs font-medium text-[var(--text-secondary)]">
           可选：成本费率与缓存折扣率（用于本地 ROI 美元估算）
         </summary>
-        <div className="mt-3 grid grid-cols-1 gap-3 rounded-[4px] bg-[var(--bg-inset)] p-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="mt-3 grid grid-cols-1 gap-3 border-t border-[var(--border-subtle)] bg-[var(--bg-inset)] p-3 sm:grid-cols-2 lg:grid-cols-4">
           <label className="block space-y-1">
             <span className="text-xs text-[var(--text-muted)]">编译输入 USD/1M</span>
             <input

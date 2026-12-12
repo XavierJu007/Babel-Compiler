@@ -296,7 +296,7 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
             <div
               role="group"
               aria-label="历史蒸馏模式"
-              className="inline-flex items-center rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-0.5"
+              className="inline-flex items-center gap-1"
             >
               {DISTILL_MODES.map((opt) => {
                 const active = distillMode === opt.id;
@@ -310,8 +310,8 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
                     className={[
                       'rounded-[4px] border px-2 py-1 text-xs font-medium transition-colors',
                       active
-                        ? 'border-[var(--border-hairline)] bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
-                        : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+                        ? 'border-[var(--accent-primary)] bg-[var(--accent-tint)] text-[var(--text-primary)]'
+                        : 'border-[var(--border-hairline)] bg-[var(--bg-inset)] text-[var(--text-muted)] hover:text-[var(--text-primary)]',
                     ].join(' ')}
                   >
                     {opt.label}
@@ -332,7 +332,7 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
             <Play className="h-3 w-3" aria-hidden="true" />
             <span>发送实测请求</span>
           </Button>
-          <div className="inline-flex items-center rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)]">
+          <div className="inline-flex items-center">
             <input
               type={showSmokeKey ? 'text' : 'password'}
               value={smokeApiKey}
@@ -341,13 +341,13 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
               aria-label="实测请求一次性 API Key（仅内存）"
               autoComplete="off"
               spellCheck={false}
-              className="h-7 w-40 sm:w-44 bg-transparent px-2 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:outline-none"
+              className="h-7 w-40 sm:w-44 rounded-l-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-2 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:outline-none"
             />
             <button
               type="button"
               onClick={() => setShowSmokeKey((v) => !v)}
               aria-label={showSmokeKey ? '隐藏测试 Key' : '显示测试 Key'}
-              className="inline-flex h-7 w-7 items-center justify-center border-l border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-r-[4px] border border-l-0 border-[var(--border-hairline)] bg-[var(--bg-inset)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             >
               {showSmokeKey ? <EyeOff className="h-3.5 w-3.5" aria-hidden="true" /> : <Eye className="h-3.5 w-3.5" aria-hidden="true" />}
             </button>
