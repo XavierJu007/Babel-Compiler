@@ -1,6 +1,5 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, useFrame } from '@react-three/fiber';
-import { Line } from '@react-three/drei';
 import * as THREE from 'three';
 import type { ResolvedTheme } from '../../api/types';
 
@@ -120,6 +119,12 @@ function DualColorPulses({
   );
 }
 
+function buildSegmentsGeometry(coords: number[]): THREE.BufferGeometry {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(coords, 3));
+  return geometry;
+}
+
 function TowerLattice({
   theme,
   interactive,
@@ -137,8 +142,9 @@ function TowerLattice({
   const ringRef = useRef<THREE.Mesh>(null);
   const autoYawRef = useRef(0.3);
   const palette = THEME_PALETTES[theme];
+  const lineOpacity = theme === 'light' ? 0.32 : 0.44;
 
-  const { segments, nodePositions, ringRings, tiers } = useMemo(() => {
+  const { primaryGeometry, secondaryGeometry, nodePositions, ringRings, tiers } = useMemo(() => {
     const tierCount = 5;
     const segs: Array<[number, number, number][]> = [];
     const nodes: Array<[number, number, number]> = [];
@@ -167,8 +173,51 @@ function TowerLattice({
       }
     }
 
-    return { segments: segs, nodePositions: nodes, ringRings: rings, tiers: tierCount };
+    const primaryCoords: number[] = [];
+    const secondaryCoords: number[] = [];
+    segs.forEach(([p0, p1], idx) => {
+      const target = idx % 2 === 0 ? primaryCoords : secondaryCoords;
+      target.push(p0[0], p0[1], p0[2], p1[0], p1[1], p1[2]);
+    });
+
+    return {
+      primaryGeometry: buildSegmentsGeometry(primaryCoords),
+      secondaryGeometry: buildSegmentsGeometry(secondaryCoords),
+      nodePositions: nodes,
+      ringRings: rings,
+      tiers: tierCount,
+    };
   }, []);
+
+  useEffect(() => {
+    return () => {
+      primaryGeometry.dispose();
+      secondaryGeometry.dispose();
+    };
+  }, [primaryGeometry, secondaryGeometry]);
+
+  const { primaryMaterial, secondaryMaterial } = useMemo(
+    () => ({
+      primaryMaterial: new THREE.LineBasicMaterial({
+        color: palette.primary,
+        transparent: true,
+        opacity: lineOpacity,
+      }),
+      secondaryMaterial: new THREE.LineBasicMaterial({
+        color: palette.secondary,
+        transparent: true,
+        opacity: lineOpacity,
+      }),
+    }),
+    [palette.primary, palette.secondary, lineOpacity],
+  );
+
+  useEffect(() => {
+    return () => {
+      primaryMaterial.dispose();
+      secondaryMaterial.dispose();
+    };
+  }, [primaryMaterial, secondaryMaterial]);
 
   useFrame((state, delta) => {
     const group = groupRef.current;
@@ -197,16 +246,8 @@ function TowerLattice({
 
   return (
     <group ref={groupRef} rotation={[0.24, 0.3, 0]}>
-      {segments.map((pts, idx) => (
-        <Line
-          key={idx}
-          points={pts}
-          color={idx % 2 === 0 ? palette.primary : palette.secondary}
-          lineWidth={1}
-          transparent
-          opacity={theme === 'light' ? 0.32 : 0.44}
-        />
-      ))}
+      <lineSegments geometry={primaryGeometry} material={primaryMaterial} />
+      <lineSegments geometry={secondaryGeometry} material={secondaryMaterial} />
 
       <DualColorPulses tiers={tiers} ringRings={ringRings} palette={palette} />
 

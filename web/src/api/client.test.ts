@@ -210,4 +210,210 @@ describe('api/client', () => {
     expect(fetchMock.mock.calls[3]?.[0]).toBe('/api/config');
     expect(fetchMock.mock.calls[3]?.[1]?.headers).toBeUndefined();
   });
+
+  it('captures weak ETag on 200 and reuses cached data on 304 without JSON parse while keeping cache: no-store', async () => {
+    setBabelAuthToken('tok-alpha');
+
+    const firstPayload = { logs: [{ id: 'l1' }], pagination: { page: 1 } };
+    const secondQueryPayload = { logs: [{ id: 'l2' }], pagination: { page: 2 } };
+    const historyPayload = { entries: [{ id: 'h1' }] };
+    const savingsPayload = { range: '24h', buckets: [1, 2] };
+
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(firstPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: 'W/"logs-p1"' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 304,
+          headers: { ETag: 'W/"logs-p1"' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(secondQueryPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: 'W/"logs-p2"' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(historyPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: 'W/"hist-1"' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 304,
+          headers: { ETag: 'W/"hist-1"' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(savingsPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: 'W/"sav-24h"' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 304,
+          headers: { ETag: 'W/"sav-24h"' },
+        }),
+      );
+
+    const parseSpy = vi.spyOn(JSON, 'parse');
+
+    const logs1 = await apiClient.getLogs({ page: 1 });
+    expect(logs1).toEqual(firstPayload);
+    expect(fetchMock.mock.calls[0]?.[1]?.cache).toBe('no-store');
+    expect((fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>)['If-None-Match']).toBeUndefined();
+
+    const callsBefore304 = parseSpy.mock.calls.length;
+    const logs1Cached = await apiClient.getLogs({ page: 1 });
+    expect(logs1Cached).toEqual(firstPayload);
+    expect(parseSpy.mock.calls.length).toBe(callsBefore304);
+    expect(fetchMock.mock.calls[1]?.[1]?.cache).toBe('no-store');
+    expect((fetchMock.mock.calls[1]?.[1]?.headers as Record<string, string>)['If-None-Match']).toBe('W/"logs-p1"');
+
+    // Different query string uses its own cache slot and does not send page 1 ETag.
+    const logs2 = await apiClient.getLogs({ page: 2 });
+    expect(logs2).toEqual(secondQueryPayload);
+    expect((fetchMock.mock.calls[2]?.[1]?.headers as Record<string, string>)['If-None-Match']).toBeUndefined();
+
+    // /api/history and /api/savings also support weak ETag + 304.
+    expect(await apiClient.getHistory({ page: 1 })).toEqual(historyPayload);
+    expect(await apiClient.getHistory({ page: 1 })).toEqual(historyPayload);
+    expect((fetchMock.mock.calls[4]?.[1]?.headers as Record<string, string>)['If-None-Match']).toBe('W/"hist-1"');
+
+    expect(await apiClient.getSavings('24h')).toEqual(savingsPayload);
+    expect(await apiClient.getSavings('24h')).toEqual(savingsPayload);
+    expect((fetchMock.mock.calls[6]?.[1]?.headers as Record<string, string>)['If-None-Match']).toBe('W/"sav-24h"');
+  });
+
+  it('invalidates ETag cache on mutating requests, 401 responses, and auth token changes', async () => {
+    setBabelAuthToken('tok-one');
+
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      // 1. Prime /api/logs
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ logs: [{ id: 'a' }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: 'W/"v1"' },
+        }),
+      )
+      // 2. Mutation: clearLogs
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ status: 'cleared' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      // 3. Read /api/logs after mutation -> must NOT send If-None-Match
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ logs: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: 'W/"v2"' },
+        }),
+      )
+      // 4. 401 on another endpoint clears ETag cache
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: 'unauthorized' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      // 5. Read /api/logs after 401 -> must NOT send If-None-Match
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ logs: [{ id: 'b' }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: 'W/"v3"' },
+        }),
+      )
+      // 6. Read /api/logs after setBabelAuthToken -> must NOT send If-None-Match
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ logs: [{ id: 'c' }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: 'W/"v4"' },
+        }),
+      )
+      // 7. Read /api/logs after direct sessionStorage mutation -> must NOT send If-None-Match
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ logs: [{ id: 'd' }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: 'W/"v5"' },
+        }),
+      );
+
+    await apiClient.getLogs();
+    await apiClient.clearLogs();
+    await apiClient.getLogs();
+    expect((fetchMock.mock.calls[2]?.[1]?.headers as Record<string, string>)['If-None-Match']).toBeUndefined();
+
+    await expect(apiClient.getConfig()).rejects.toBeInstanceOf(BabelApiError);
+    await apiClient.getLogs();
+    expect((fetchMock.mock.calls[4]?.[1]?.headers as Record<string, string>)['If-None-Match']).toBeUndefined();
+
+    setBabelAuthToken('tok-two');
+    await apiClient.getLogs();
+    expect((fetchMock.mock.calls[5]?.[1]?.headers as Record<string, string>)['If-None-Match']).toBeUndefined();
+    expect((fetchMock.mock.calls[5]?.[1]?.headers as Record<string, string>)['X-Babel-Auth-Token']).toBe('tok-two');
+
+    // Even direct external sessionStorage mutation must never leak cached data across tokens.
+    sessionStorage.setItem(AUTH_TOKEN_STORAGE_KEY, 'tok-three');
+    await apiClient.getLogs();
+    expect((fetchMock.mock.calls[6]?.[1]?.headers as Record<string, string>)['If-None-Match']).toBeUndefined();
+    expect((fetchMock.mock.calls[6]?.[1]?.headers as Record<string, string>)['X-Babel-Auth-Token']).toBe('tok-three');
+  });
+
+  it('handles unexpected 304 without cached entry cleanly by retrying once or throwing BabelApiError', async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      // Unexpected 304 on cold cache -> retries once and gets 200
+      .mockResolvedValueOnce(new Response(null, { status: 304 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ logs: [{ id: 'recovered' }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: 'W/"ok"' },
+        }),
+      )
+      // Persistent 304 on retry -> throws BabelApiError rather than returning undefined
+      .mockResolvedValueOnce(new Response(null, { status: 304 }))
+      .mockResolvedValueOnce(new Response(null, { status: 304 }));
+
+    const recovered = await apiClient.getLogs({ page: 1 });
+    expect(recovered).toEqual({ logs: [{ id: 'recovered' }] });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    await expect(apiClient.getLogs({ page: 2 })).rejects.toMatchObject({
+      name: 'BabelApiError',
+      status: 304,
+    });
+  });
+
+  it('evicts oldest ETag cache entries when exceeding max capacity (64)', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      return new Response(JSON.stringify({ url }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', ETag: `W/"${url}"` },
+      });
+    });
+
+    for (let i = 0; i < 65; i++) {
+      await apiClient.getLogDetail(`id-${i}`);
+    }
+
+    // id-0 should have been evicted when id-64 was inserted, while id-64 remains cached.
+    await apiClient.getLogDetail('id-64');
+    await apiClient.getLogDetail('id-0');
+
+    const call64 = fetchMock.mock.calls[65];
+    const call0 = fetchMock.mock.calls[66];
+    expect((call64?.[1]?.headers as Record<string, string> | undefined)?.['If-None-Match']).toBe('W/"/api/logs?id=id-64"');
+    expect((call0?.[1]?.headers as Record<string, string> | undefined)?.['If-None-Match']).toBeUndefined();
+  });
 });

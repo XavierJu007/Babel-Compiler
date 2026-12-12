@@ -60,6 +60,74 @@ function emitAuthRequired(payload: AuthEventPayload): void {
   }
 }
 
+const MAX_ETAG_CACHE_ENTRIES = 64;
+const ETAG_CACHEABLE_PATHS = new Set(['/api/logs', '/api/history', '/api/savings']);
+
+interface EtagCacheEntry {
+  etag: string;
+  authToken: string;
+  data: unknown;
+}
+
+const etagCache = new Map<string, EtagCacheEntry>();
+let etagCacheEpoch = 0;
+
+function clearEtagCache(): void {
+  etagCacheEpoch++;
+  etagCache.clear();
+}
+
+function setEtagCacheEntry(key: string, entry: EtagCacheEntry): void {
+  if (etagCache.has(key)) {
+    etagCache.delete(key);
+  } else if (etagCache.size >= MAX_ETAG_CACHE_ENTRIES) {
+    const oldestKey = etagCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      etagCache.delete(oldestKey);
+    }
+  }
+  etagCache.set(key, entry);
+}
+
+function normalizeEtagCacheUrl(url: string): { key: string; pathname: string } {
+  const hashIdx = url.indexOf('#');
+  const cleanUrl = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
+  if (cleanUrl.startsWith('http://') || cleanUrl.startsWith('https://')) {
+    try {
+      const parsed = new URL(cleanUrl);
+      return { key: `${parsed.pathname}${parsed.search}`, pathname: parsed.pathname };
+    } catch {
+      // Fall back to string slicing when URL parsing fails.
+    }
+  }
+  const qIdx = cleanUrl.indexOf('?');
+  const pathname = qIdx >= 0 ? cleanUrl.slice(0, qIdx) : cleanUrl;
+  return { key: cleanUrl, pathname };
+}
+
+function setHeaderIfMissing(headers: HeadersInit | undefined, name: string, value: string): HeadersInit {
+  const lower = name.toLowerCase();
+  if (typeof Headers !== 'undefined' && headers instanceof Headers) {
+    const merged = new Headers(headers);
+    if (!merged.has(name)) {
+      merged.set(name, value);
+    }
+    return merged;
+  }
+
+  if (Array.isArray(headers)) {
+    const hasHeader = headers.some(([k]) => k.toLowerCase() === lower);
+    return hasHeader ? headers : [...headers, [name, value]];
+  }
+
+  const record = (headers ?? {}) as Record<string, string>;
+  const hasKey = Object.keys(record).some((k) => k.toLowerCase() === lower);
+  if (hasKey) {
+    return headers ?? record;
+  }
+  return { ...record, [name]: value };
+}
+
 export function getBabelAuthToken(): string {
   try {
     if (typeof sessionStorage !== 'undefined' && typeof sessionStorage.getItem === 'function') {
@@ -72,6 +140,7 @@ export function getBabelAuthToken(): string {
 }
 
 export function setBabelAuthToken(token: string): string {
+  clearEtagCache();
   const clean = String(token || '').trim();
   try {
     if (typeof sessionStorage !== 'undefined') {
@@ -94,25 +163,7 @@ export function clearBabelAuthToken(): void {
 export function withBabelAuthHeaders(headers?: HeadersInit): HeadersInit | undefined {
   const token = getBabelAuthToken();
   if (!token) return headers;
-
-  if (typeof Headers !== 'undefined' && headers instanceof Headers) {
-    const merged = new Headers(headers);
-    if (!merged.has('X-Babel-Auth-Token')) {
-      merged.set('X-Babel-Auth-Token', token);
-    }
-    return merged;
-  }
-
-  if (Array.isArray(headers)) {
-    const hasToken = headers.some(([k]) => k.toLowerCase() === 'x-babel-auth-token');
-    return hasToken ? headers : [...headers, ['X-Babel-Auth-Token', token]];
-  }
-
-  const record = (headers ?? {}) as Record<string, string>;
-  if (record['X-Babel-Auth-Token'] || record['x-babel-auth-token']) {
-    return headers;
-  }
-  return { ...record, 'X-Babel-Auth-Token': token };
+  return setHeaderIfMissing(headers, 'X-Babel-Auth-Token', token);
 }
 
 export class BabelApiError extends Error {
@@ -149,6 +200,9 @@ function isAPIAuthFailure(status: number, data: unknown, url = ''): boolean {
 }
 
 async function parseErrorResponse(res: Response, url: string): Promise<BabelApiError> {
+  if (res.status === 401) {
+    clearEtagCache();
+  }
   const rawText = await res.text();
   let parsed: Record<string, unknown> | null = null;
   try {
@@ -188,34 +242,65 @@ async function parseErrorResponse(res: Response, url: string): Promise<BabelApiE
 }
 
 function withDefaultJSONContentType(headers?: HeadersInit): HeadersInit {
-  if (typeof Headers !== 'undefined' && headers instanceof Headers) {
-    const merged = new Headers(headers);
-    if (!merged.has('Content-Type')) {
-      merged.set('Content-Type', 'application/json');
-    }
-    return merged;
-  }
-
-  if (Array.isArray(headers)) {
-    const hasCT = headers.some(([k]) => k.toLowerCase() === 'content-type');
-    return hasCT ? headers : [...headers, ['Content-Type', 'application/json']];
-  }
-
-  const record = (headers ?? {}) as Record<string, string>;
-  if (record['Content-Type'] || record['content-type']) {
-    return headers ?? record;
-  }
-  return { ...record, 'Content-Type': 'application/json' };
+  return setHeaderIfMissing(headers, 'Content-Type', 'application/json');
 }
 
-export async function fetchJSON<T>(url: string, init: RequestInit = {}): Promise<T> {
+async function fetchJSONInternal<T>(
+  url: string,
+  init: RequestInit = {},
+  allow304Retry = true,
+): Promise<T> {
   const method = (init.method || 'GET').toUpperCase();
-  const baseHeaders =
-    method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS'
-      ? withDefaultJSONContentType(init.headers)
-      : init.headers;
+  const isMutating = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+  if (isMutating) {
+    clearEtagCache();
+  }
+
+  const requestToken = getBabelAuthToken();
+  const { key: cacheKey, pathname } = normalizeEtagCacheUrl(url);
+  const isCacheableGet = method === 'GET' && ETAG_CACHEABLE_PATHS.has(pathname);
+
+  let conditionalEntry: EtagCacheEntry | undefined;
+  let baseHeaders = isMutating ? withDefaultJSONContentType(init.headers) : init.headers;
+  const startEpoch = etagCacheEpoch;
+
+  if (isCacheableGet && allow304Retry) {
+    const cached = etagCache.get(cacheKey);
+    if (cached) {
+      if (cached.authToken !== requestToken) {
+        clearEtagCache();
+      } else {
+        conditionalEntry = cached;
+        baseHeaders = setHeaderIfMissing(baseHeaders, 'If-None-Match', cached.etag);
+      }
+    }
+  }
+
   const headers = withBabelAuthHeaders(baseHeaders);
-  const res = await fetch(url, { ...init, headers });
+  const res = await fetch(url, { ...init, cache: 'no-store', headers });
+
+  if (res.status === 304) {
+    const canReuseCached =
+      Boolean(conditionalEntry) &&
+      startEpoch === etagCacheEpoch &&
+      getBabelAuthToken() === requestToken &&
+      etagCache.get(cacheKey) === conditionalEntry;
+
+    if (canReuseCached && conditionalEntry) {
+      const updatedEtag = res.headers?.get?.('ETag')?.trim();
+      if (updatedEtag) {
+        conditionalEntry.etag = updatedEtag;
+      }
+      setEtagCacheEntry(cacheKey, conditionalEntry);
+      return conditionalEntry.data as T;
+    }
+
+    clearEtagCache();
+    if (allow304Retry) {
+      return fetchJSONInternal<T>(url, init, false);
+    }
+    throw new BabelApiError('HTTP 304：缓存未命中且服务端未返回响应体', { status: 304 });
+  }
 
   if (!res.ok) {
     // Expected 401 challenges are surfaced via auth event bus + thrown BabelApiError without noisy console.error.
@@ -227,14 +312,32 @@ export async function fetchJSON<T>(url: string, init: RequestInit = {}): Promise
     return {} as T;
   }
 
+  let parsed: T;
   try {
-    return JSON.parse(rawText) as T;
+    parsed = JSON.parse(rawText) as T;
   } catch {
     const preview = rawText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
     throw new BabelApiError(`HTTP ${res.status}：响应不是有效 JSON。\n响应摘要: ${preview}`, {
       status: res.status,
     });
   }
+
+  if (isCacheableGet && res.status === 200) {
+    const etag = res.headers?.get?.('ETag')?.trim() || '';
+    if (etag && startEpoch === etagCacheEpoch && getBabelAuthToken() === requestToken) {
+      setEtagCacheEntry(cacheKey, {
+        etag,
+        authToken: requestToken,
+        data: parsed,
+      });
+    }
+  }
+
+  return parsed;
+}
+
+export async function fetchJSON<T>(url: string, init: RequestInit = {}): Promise<T> {
+  return fetchJSONInternal<T>(url, init, true);
 }
 
 export async function fetchCompileStream(
@@ -242,10 +345,12 @@ export async function fetchCompileStream(
   callbacks: CompileStreamCallbacks = {},
   signal?: AbortSignal,
 ): Promise<CompileResp> {
+  clearEtagCache();
   const url = '/api/compile/stream';
   const headers = withBabelAuthHeaders({ 'Content-Type': 'application/json' });
   const res = await fetch(url, {
     method: 'POST',
+    cache: 'no-store',
     headers,
     body: JSON.stringify(req),
     signal,
