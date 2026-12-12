@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestAuditJSONRejectsAmbiguousApproval(t *testing.T) {
@@ -569,4 +571,77 @@ func TestAutoRepairLiteralsRejectsStructureContractViolation(t *testing.T) {
 	if ok && len(babelStructureIssues(source, entry.Compiled)) > 0 {
 		t.Fatalf("diskCache poisoned with structure-breaking repair: %q", entry.Compiled)
 	}
+}
+
+func TestCallLLMContextLimitBoundsOversizedErrorAndMalformedResponse(t *testing.T) {
+	isolateCompilerState(t)
+
+	t.Run("non-200 multi-MB error body is capped before redaction", func(t *testing.T) {
+		// Place a 3-byte UTF-8 rune across the 8192-byte cut boundary and a secret near the prefix.
+		prefix := "error key=sk-secret-token-1234567890 "
+		boundaryPad := strings.Repeat("a", maxUpstreamErrorExcerptBytes-len(prefix)-2) + "中"
+		oversized := boundaryPad + strings.Repeat("<html>bad gateway</html>", 32*1024)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(prefix + oversized))
+		}))
+		defer srv.Close()
+
+		p := Profile{Name: "test", APIKey: "k", BaseURL: srv.URL, Model: "m"}
+		start := time.Now()
+		_, err := callLLMContextLimit(context.Background(), p, "sys", "user", 0.1, 0)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected error for HTTP 502")
+		}
+		var apiErr *upstreamAPIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadGateway {
+			t.Fatalf("expected *upstreamAPIError(502), got %T: %v", err, err)
+		}
+		if !utf8.ValidString(apiErr.SafeBody) {
+			t.Fatalf("truncated SafeBody is not valid UTF-8")
+		}
+		if len(apiErr.SafeBody) > maxUpstreamErrorExcerptBytes+64 {
+			t.Fatalf("SafeBody exceeded bounded excerpt size: got %d bytes", len(apiErr.SafeBody))
+		}
+		if strings.Contains(apiErr.SafeBody, "sk-secret-token-1234567890") {
+			t.Fatalf("secret in bounded prefix was not redacted: %q", apiErr.SafeBody[:120])
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("oversized non-200 redaction took too long: %v", elapsed)
+		}
+	})
+
+	t.Run("200 malformed JSON body is capped before redaction", func(t *testing.T) {
+		prefix := `{"choices":[],"debug":"https://example.invalid/v1?key=AIzaSyTestSecret12345","pad":"`
+		boundaryPad := strings.Repeat("b", maxUpstreamErrorExcerptBytes-len(prefix)-1) + "汉"
+		oversized := prefix + boundaryPad + strings.Repeat("x", 512*1024) + `"}`
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(oversized))
+		}))
+		defer srv.Close()
+
+		p := Profile{Name: "test", APIKey: "k", BaseURL: srv.URL, Model: "m"}
+		start := time.Now()
+		_, err := callLLMContextLimit(context.Background(), p, "sys", "user", 0.1, 0)
+		elapsed := time.Since(start)
+		if err == nil || !strings.Contains(err.Error(), "解析响应失败:") {
+			t.Fatalf("expected parse error, got %v", err)
+		}
+		if !utf8.ValidString(err.Error()) {
+			t.Fatalf("truncated error message is not valid UTF-8")
+		}
+		if len(err.Error()) > maxUpstreamErrorExcerptBytes+128 {
+			t.Fatalf("malformed JSON error exceeded bounded size: got %d bytes", len(err.Error()))
+		}
+		if strings.Contains(err.Error(), "AIzaSyTestSecret12345") {
+			t.Fatalf("query secret in malformed JSON prefix was not redacted: %q", err.Error()[:160])
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("oversized malformed JSON redaction took too long: %v", elapsed)
+		}
+	})
 }

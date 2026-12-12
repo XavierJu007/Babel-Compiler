@@ -339,33 +339,11 @@ func saveValidationCache() {
 	if doc.Entries == nil {
 		doc.Entries = []persistedValidationEntry{}
 	}
-	data, err := json.Marshal(doc)
-	if err != nil {
-		return
-	}
 	path := validationCacheFilePath()
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return
+	if err := writeJSONFileAtomic(path, ".babel-valcache-*", doc); err != nil {
+		cacheFlushValDirty.Store(true)
+		warnCachePersistFailure("validation_cache", path, err)
 	}
-	f, err := os.CreateTemp(dir, ".babel-valcache-*")
-	if err != nil {
-		return
-	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return
-	}
-	if err := f.Chmod(0600); err != nil {
-		_ = f.Close()
-		return
-	}
-	if err := f.Close(); err != nil {
-		return
-	}
-	_ = os.Rename(tmp, path)
 }
 
 const maxValCacheFileBytes = 32 * 1024 * 1024

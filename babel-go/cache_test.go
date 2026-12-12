@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -448,6 +449,150 @@ func TestAsyncCacheFlusherStopFlushesDirtyFlagsOnStop(t *testing.T) {
 	rawVal, err := os.ReadFile(validationCacheFilePath())
 	if err != nil || !strings.Contains(string(rawVal), "cand") && !strings.Contains(string(rawVal), "c1") {
 		t.Fatalf("expected validation cache flushed on stop(), err=%v body=%s", err, string(rawVal))
+	}
+}
+
+func TestNegativeCacheShardedConcurrencyAndExpiration(t *testing.T) {
+	store := newNegativeCacheStore(64)
+	store.Put("expiring", 15*time.Millisecond)
+	if !store.Get("expiring") {
+		t.Fatal("expected fresh key to hit")
+	}
+	time.Sleep(30 * time.Millisecond)
+	if store.Get("expiring") {
+		t.Fatal("expected expired key to miss")
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				key := fmt.Sprintf("neg-worker-%d-%d", id, i%32)
+				store.Put(key, time.Minute)
+				_ = store.Get(key)
+				_ = store.Get(fmt.Sprintf("neg-miss-%d-%d", id, i))
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	for idx, shard := range store.shards {
+		shard.mu.RLock()
+		n := len(shard.entries)
+		capShard := shard.capacity
+		shard.mu.RUnlock()
+		if n > capShard {
+			t.Fatalf("shard %d exceeded capacity: len=%d cap=%d", idx, n, capShard)
+		}
+	}
+
+	store.Reset()
+	for idx, shard := range store.shards {
+		shard.mu.RLock()
+		n := len(shard.entries)
+		shard.mu.RUnlock()
+		if n != 0 {
+			t.Fatalf("shard %d not empty after Reset: len=%d", idx, n)
+		}
+	}
+}
+
+func BenchmarkNegativeCacheParallelGetMiss(b *testing.B) {
+	store := newNegativeCacheStore(negativeCacheCapacity)
+	keys := make([]string, 1024)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("miss-key-%04d", i)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			_ = store.Get(keys[i&1023])
+			i++
+		}
+	})
+}
+
+func BenchmarkNegativeCacheParallelGetHotHit(b *testing.B) {
+	store := newNegativeCacheStore(negativeCacheCapacity)
+	keys := make([]string, 64)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("hit-key-%02d", i)
+		store.Put(keys[i], time.Hour)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			_ = store.Get(keys[i&63])
+			i++
+		}
+	})
+}
+
+func TestSaveCacheFailurePreservesDirtyFlagAndThrottlesWarning(t *testing.T) {
+	isolateCompilerState(t)
+	oldPersist := proxyValidationCachePersist
+	proxyValidationCachePersist = true
+	t.Cleanup(func() { proxyValidationCachePersist = oldPersist })
+
+	// Replace target files with directories so os.Rename fails cleanly on all platforms.
+	if err := os.Mkdir(cacheFilePath(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(validationCacheFilePath(), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	var warnBuf bytes.Buffer
+	cachePersistWarnMu.Lock()
+	prevWriter := cachePersistWarnWriter
+	prevLast := cachePersistWarnLastAt
+	prevSuppressed := cachePersistWarnSuppressed
+	cachePersistWarnWriter = &warnBuf
+	cachePersistWarnLastAt = make(map[string]time.Time)
+	cachePersistWarnSuppressed = make(map[string]int64)
+	cachePersistWarnMu.Unlock()
+	t.Cleanup(func() {
+		cachePersistWarnMu.Lock()
+		cachePersistWarnWriter = prevWriter
+		cachePersistWarnLastAt = prevLast
+		cachePersistWarnSuppressed = prevSuppressed
+		cachePersistWarnMu.Unlock()
+		cacheFlushDiskDirty.Store(false)
+		cacheFlushValDirty.Store(false)
+	})
+
+	cacheFlushDiskDirty.Store(false)
+	cacheFlushValDirty.Store(false)
+
+	scheduleDiskCacheSave()
+	if !cacheFlushDiskDirty.Load() {
+		t.Fatal("expected cacheFlushDiskDirty to remain true after disk cache save failure")
+	}
+	scheduleDiskCacheSave()
+
+	scheduleValidationCacheSave()
+	if !cacheFlushValDirty.Load() {
+		t.Fatal("expected cacheFlushValDirty to remain true after validation cache save failure")
+	}
+	scheduleValidationCacheSave()
+
+	cachePersistWarnMu.Lock()
+	out := warnBuf.String()
+	diskSupp := cachePersistWarnSuppressed["disk_cache"]
+	valSupp := cachePersistWarnSuppressed["validation_cache"]
+	cachePersistWarnMu.Unlock()
+
+	if strings.Count(out, "disk_cache") != 1 || strings.Count(out, "validation_cache") != 1 {
+		t.Fatalf("expected exactly 1 throttled warning per kind, got:\n%s", out)
+	}
+	if diskSupp != 1 || valSupp != 1 {
+		t.Fatalf("expected 1 suppressed warning per kind, got disk=%d val=%d", diskSupp, valSupp)
 	}
 }
 

@@ -929,3 +929,83 @@ func TestGenerateBabelCandidateStreamUnwrapsFenceAndNormalizesBullets(t *testing
 		}
 	})
 }
+
+func TestCallLLMStreamContextBoundsOversizedMalformedJSONResponse(t *testing.T) {
+	isolateCompilerState(t)
+
+	prefix := `{"choices":[],"debug":"Authorization: Bearer secret-stream-tok-123456","pad":"`
+	boundaryPad := strings.Repeat("c", maxUpstreamErrorExcerptBytes-len(prefix)-2) + "文"
+	oversized := prefix + boundaryPad + strings.Repeat("y", 512*1024) + `"}`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(oversized))
+	}))
+	defer srv.Close()
+
+	p := Profile{Name: "test", APIKey: "k", BaseURL: srv.URL, Model: "m"}
+	start := time.Now()
+	_, _, err := callLLMStreamContext(context.Background(), p, "sys", "user", 0.1, 0, nil)
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "解析响应失败:") {
+		t.Fatalf("expected parse error, got %v", err)
+	}
+	if !utf8.ValidString(err.Error()) {
+		t.Fatalf("truncated stream error message is not valid UTF-8")
+	}
+	if len(err.Error()) > maxUpstreamErrorExcerptBytes+128 {
+		t.Fatalf("malformed stream JSON error exceeded bounded size: got %d bytes", len(err.Error()))
+	}
+	if strings.Contains(err.Error(), "secret-stream-tok-123456") {
+		t.Fatalf("bearer secret in malformed stream JSON prefix was not redacted")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("oversized stream malformed JSON redaction took too long: %v", elapsed)
+	}
+}
+
+func TestCompileStreamHandlerAutoChunksWithoutVerify(t *testing.T) {
+	isolateCompilerState(t)
+
+	var calls atomic.Int32
+	compiler := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		writeModelContent(w, "├─条款⇒必须遵守\n└─校验⇒留痕")
+	}))
+	defer compiler.Close()
+
+	if err := writeConfigFile(Config{ActiveProfile: "compiler", Profiles: map[string]Profile{
+		"compiler": {Name: "compiler", APIKey: "gen-key", BaseURL: compiler.URL, Model: "gen"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	sec1 := "一、资格\n" + strings.Repeat("已签收未超过七天且未拆封可自助退款。\n", 28)
+	sec2 := "二、审批与限流\n" + strings.Repeat("超过两千元禁止线上直接放款且每秒限流二十次。\n", 28)
+	doc := sec1 + "\n" + sec2
+	body, _ := json.Marshal(map[string]any{"text": doc, "strategy": "auto"})
+	req := httptest.NewRequest(http.MethodPost, "/api/compile/stream", strings.NewReader(string(body)))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	newServerMux().ServeHTTP(rec, req)
+
+	events := parseStreamEvents(t, rec.Body.String())
+	var gotResult map[string]any
+	for _, ev := range events {
+		if ev.Event == "error" {
+			t.Fatalf("unexpected error event: %+v", ev.Data)
+		}
+		if ev.Event == "result" {
+			gotResult = ev.Data
+		}
+	}
+	if gotResult == nil {
+		t.Fatalf("expected result event, got %+v", events)
+	}
+	if gotResult["strategy"] != "llm_parallel" {
+		t.Fatalf("expected strategy=llm_parallel, got %v", gotResult["strategy"])
+	}
+	if calls.Load() < 2 {
+		t.Fatalf("expected >=2 chunk compile calls, got %d", calls.Load())
+	}
+}

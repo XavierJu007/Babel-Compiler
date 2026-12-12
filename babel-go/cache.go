@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -178,6 +180,71 @@ func evictCacheIfNeededLocked() {
 	diskCacheTrackedLen = len(diskCache)
 }
 
+const cachePersistWarnInterval = 60 * time.Second
+
+var (
+	cachePersistWarnMu         sync.Mutex
+	cachePersistWarnWriter     io.Writer = os.Stderr
+	cachePersistWarnLastAt               = make(map[string]time.Time)
+	cachePersistWarnSuppressed           = make(map[string]int64)
+)
+
+func warnCachePersistFailure(kind, path string, err error) {
+	if err == nil {
+		return
+	}
+	now := time.Now()
+	cachePersistWarnMu.Lock()
+	defer cachePersistWarnMu.Unlock()
+	w := cachePersistWarnWriter
+	last := cachePersistWarnLastAt[kind]
+	emit := last.IsZero() || now.Sub(last) >= cachePersistWarnInterval
+	if !emit {
+		cachePersistWarnSuppressed[kind]++
+		return
+	}
+	suppressed := cachePersistWarnSuppressed[kind]
+	cachePersistWarnLastAt[kind] = now
+	cachePersistWarnSuppressed[kind] = 0
+	if w == nil {
+		return
+	}
+	if suppressed > 0 {
+		_, _ = fmt.Fprintf(w, "[babel] warning: failed to save %s (%s): %v (%d similar warnings suppressed)\n", kind, path, err, suppressed)
+		return
+	}
+	_, _ = fmt.Fprintf(w, "[babel] warning: failed to save %s (%s): %v\n", kind, path, err)
+}
+
+func writeJSONFileAtomic(path, tempPattern string, payload any) error {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, tempPattern)
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(0600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
 func saveDiskCacheOnly() {
 	// Serialize snapshots and atomically replace the file: concurrent compiles must
 	// not truncate each other's JSON or let an older snapshot win a later write.
@@ -193,33 +260,11 @@ func saveDiskCacheOnly() {
 	cacheMutex.Unlock()
 
 	// Marshal outside cacheMutex so large snapshots never stall concurrent readers.
-	data, err := json.Marshal(snapshot)
-	if err != nil {
-		return
-	}
 	path := cacheFilePath()
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return
+	if err := writeJSONFileAtomic(path, ".babel-cache-*", snapshot); err != nil {
+		cacheFlushDiskDirty.Store(true)
+		warnCachePersistFailure("disk_cache", path, err)
 	}
-	f, err := os.CreateTemp(dir, ".babel-cache-*")
-	if err != nil {
-		return
-	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return
-	}
-	if err := f.Chmod(0600); err != nil {
-		_ = f.Close()
-		return
-	}
-	if err := f.Close(); err != nil {
-		return
-	}
-	_ = os.Rename(tmp, path)
 }
 
 func saveDiskCache() {

@@ -6,11 +6,20 @@ import (
 	"time"
 )
 
+const (
+	negativeCacheShards   = 16
+	negativeCacheCapacity = 2000
+)
+
 // negativeCache 记录「确定性低收益」的文本指纹，避免同一段长文反复消耗编译配额。
 // 只允许写入可复现的结果：未变短、结构未达标，或同一原文/候选被同一校验配置明确拒绝（failed）。
 // 429、5xx、超时与熔断属于瞬时状态，绝不能进入这里。
 type negativeCacheStore struct {
-	mu       sync.Mutex
+	shards [negativeCacheShards]*negativeCacheShard
+}
+
+type negativeCacheShard struct {
+	mu       sync.RWMutex
 	capacity int
 	entries  map[string]*list.Element
 	order    *list.List
@@ -21,58 +30,111 @@ type negativeEntry struct {
 	expires time.Time
 }
 
-var negativeCache = &negativeCacheStore{
-	capacity: 2000,
-	entries:  make(map[string]*list.Element, 2000),
-	order:    list.New(),
+func newNegativeCacheStore(capacity int) *negativeCacheStore {
+	perShard := capacity / negativeCacheShards
+	if perShard < 1 {
+		perShard = 1
+	}
+	store := &negativeCacheStore{}
+	for i := range store.shards {
+		store.shards[i] = &negativeCacheShard{
+			capacity: perShard,
+			entries:  make(map[string]*list.Element, perShard),
+			order:    list.New(),
+		}
+	}
+	return store
+}
+
+var negativeCache = newNegativeCacheStore(negativeCacheCapacity)
+
+func negativeCacheShardIndex(key string) int {
+	var h uint32 = 2166136261
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= 16777619
+	}
+	return int(h & (negativeCacheShards - 1))
+}
+
+func (c *negativeCacheStore) shardFor(key string) *negativeCacheShard {
+	return c.shards[negativeCacheShardIndex(key)]
 }
 
 func (c *negativeCacheStore) Get(key string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	element, ok := c.entries[key]
-	if !ok {
-		return false
-	}
-	entry := element.Value.(*negativeEntry)
-	if time.Now().After(entry.expires) {
-		c.order.Remove(element)
-		delete(c.entries, key)
-		return false
-	}
-	c.order.MoveToFront(element)
-	return true
+	return c.shardFor(key).Get(key)
 }
 
 func (c *negativeCacheStore) Put(key string, ttl time.Duration) {
-	if ttl <= 0 {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	expires := time.Now().Add(ttl)
-	if element, ok := c.entries[key]; ok {
-		element.Value.(*negativeEntry).expires = expires
-		c.order.MoveToFront(element)
-		return
-	}
-	element := c.order.PushFront(&negativeEntry{key: key, expires: expires})
-	c.entries[key] = element
-	for len(c.entries) > c.capacity {
-		oldest := c.order.Back()
-		if oldest == nil {
-			break
-		}
-		c.order.Remove(oldest)
-		delete(c.entries, oldest.Value.(*negativeEntry).key)
-	}
+	c.shardFor(key).Put(key, ttl)
 }
 
 func (c *negativeCacheStore) Reset() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.entries = make(map[string]*list.Element, c.capacity)
-	c.order.Init()
+	for _, shard := range c.shards {
+		shard.Reset()
+	}
+}
+
+func (s *negativeCacheShard) Get(key string) bool {
+	now := time.Now()
+	s.mu.RLock()
+	element, ok := s.entries[key]
+	if !ok {
+		s.mu.RUnlock()
+		return false
+	}
+	entry := element.Value.(*negativeEntry)
+	if !now.After(entry.expires) && s.order.Front() == element {
+		s.mu.RUnlock()
+		return true
+	}
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	element, ok = s.entries[key]
+	if !ok {
+		return false
+	}
+	entry = element.Value.(*negativeEntry)
+	if time.Now().After(entry.expires) {
+		s.order.Remove(element)
+		delete(s.entries, key)
+		return false
+	}
+	s.order.MoveToFront(element)
+	return true
+}
+
+func (s *negativeCacheShard) Put(key string, ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	expires := time.Now().Add(ttl)
+	if element, ok := s.entries[key]; ok {
+		element.Value.(*negativeEntry).expires = expires
+		s.order.MoveToFront(element)
+		return
+	}
+	element := s.order.PushFront(&negativeEntry{key: key, expires: expires})
+	s.entries[key] = element
+	for len(s.entries) > s.capacity {
+		oldest := s.order.Back()
+		if oldest == nil {
+			break
+		}
+		s.order.Remove(oldest)
+		delete(s.entries, oldest.Value.(*negativeEntry).key)
+	}
+}
+
+func (s *negativeCacheShard) Reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries = make(map[string]*list.Element, s.capacity)
+	s.order.Init()
 }
 
 // negativeCacheKey 绑定表达策略与目标编码：换模型、换词典或换端点后必须重试。

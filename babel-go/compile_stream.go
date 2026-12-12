@@ -66,8 +66,8 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		safeErrBody := redactSecrets(redactURLQuerySecret(strings.TrimSpace(string(raw))))
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorExcerptBytes+1))
+		safeErrBody := redactSecrets(redactURLQuerySecret(strings.TrimSpace(truncateUTF8Bytes(raw, maxUpstreamErrorExcerptBytes))))
 		var retryAfter time.Duration
 		if resp.StatusCode == http.StatusTooManyRequests {
 			retryAfter = parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now())
@@ -106,7 +106,7 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 			} `json:"usage"`
 		}
 		if err := json.Unmarshal(bodyBytes, &result); err != nil || len(result.Choices) == 0 {
-			return "", "", fmt.Errorf("解析响应失败: %s", redactSecrets(redactURLQuerySecret(string(bodyBytes))))
+			return "", "", fmt.Errorf("解析响应失败: %s", redactUpstreamErrorExcerpt(bodyBytes))
 		}
 		msgContent := result.Choices[0].Message.Content
 		promptTok := result.Usage.PromptTokens
@@ -437,9 +437,10 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 		stream.emit("result", fastResp)
 		return
 	}
-	req = enableAutoParallelChunks(req)
-	if useChunkedValidation(req) {
-		if chunks := selectChunksForReq(req); len(chunks) >= 2 {
+	var chunkPlan compileChunkPlan
+	req, chunkPlan = newCompileChunkPlan(req, true)
+	if (req.Verify || req.StrictGate) && chunkPlan.shouldChunk {
+		if chunks := chunkPlan.selectChunks(); len(chunks) >= 2 {
 			stream.emit("stage", map[string]any{"stage": "generating", "chunk_done": 0, "chunk_total": len(chunks)})
 			out, err := compileChunkedValidated(streamCtx, req, p, auditor, reader, dialect, makeCacheKey(dialect, p, req.Text), chunks, chunkStreamHooks{
 				onProgress: func(done, total int) {
@@ -505,9 +506,9 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 		stream.emit("stage", map[string]string{"stage": "validating"})
 	} else {
 		candidate = ""
-		if shouldCompileInChunks(req) {
+		if chunkPlan.shouldChunk {
 			strategy = "llm_parallel"
-			chunks := selectChunksForReq(req)
+			chunks := chunkPlan.selectChunks()
 			if len(chunks) >= 2 {
 				stream.emit("stage", map[string]any{"stage": "generating", "chunk_done": 0, "chunk_total": len(chunks)})
 			} else {
