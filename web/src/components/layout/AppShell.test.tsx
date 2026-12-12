@@ -1,10 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { useState } from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AUTH_TOKEN_STORAGE_KEY, clearBabelAuthToken, fetchJSON } from '../../api/client';
 import App from '../../App';
-import { SIDEBAR_COLLAPSED_KEY } from './AppShell';
+import { ToastProvider } from '../ui/ToastProvider';
+import AppShell, { SIDEBAR_COLLAPSED_KEY, type WorkspaceTabId } from './AppShell';
 
 const MOCK_HEALTHZ = {
   status: 'ok',
@@ -215,5 +217,148 @@ describe('AppShell & Design Guardrails', () => {
     fireEvent.keyDown(window, { key: 'k', metaKey: true });
     const dialog = await screen.findByRole('dialog', { name: '命令面板' });
     expect(dialog.parentElement?.parentElement).toBe(document.body);
+  });
+
+  it('catches view render crashes in WorkspaceErrorBoundary and recovers via retry or return to proxy', async () => {
+    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let shouldThrow = true;
+
+    function CrashableView({ tab }: { tab: WorkspaceTabId }) {
+      if (tab === 'insights' && shouldThrow) {
+        throw new Error('chart boom');
+      }
+      return <div>normal-view-{tab}</div>;
+    }
+
+    function Harness() {
+      const [tab, setTab] = useState<WorkspaceTabId>('insights');
+      return (
+        <AppShell activeTab={tab} onTabChange={setTab}>
+          {() => <CrashableView tab={tab} />}
+        </AppShell>
+      );
+    }
+
+    render(<Harness />);
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('视图渲染异常');
+    expect(alert).toHaveTextContent('chart boom');
+
+    // Retry while fixed recovers current view
+    shouldThrow = false;
+    fireEvent.click(screen.getByRole('button', { name: '重试当前视图' }));
+    expect(await screen.findByText('normal-view-insights')).toBeInTheDocument();
+
+    // Crash again on insights tab switch and recover via "返回透明代理"
+    shouldThrow = true;
+    fireEvent.click(screen.getByRole('tab', { name: '透明代理' }));
+    expect(await screen.findByText('normal-view-proxy')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('tab', { name: '节省看板' }));
+    expect(await screen.findByText('视图渲染异常')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '返回透明代理' }));
+    expect(await screen.findByText('normal-view-proxy')).toBeInTheDocument();
+    consoleErrSpy.mockRestore();
+  });
+
+  it('syncs theme and auth state bidirectionally between SettingsView and AppShell', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/healthz')) {
+        return new Response(JSON.stringify(MOCK_HEALTHZ), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/config')) {
+        return new Response(
+          JSON.stringify({
+            active_profile: 'main',
+            profiles: { main: { name: 'main', has_api_key: true } },
+            token_encodings: ['estimate'],
+            validation_modes: ['compare'],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+
+    render(<App initialTab="settings" />);
+
+    const lightSettingsBtn = await screen.findByRole('button', { name: '浅色 light' });
+    fireEvent.click(lightSettingsBtn);
+
+    // AppShell sidebar button, logo PNG, and html data-theme must update immediately
+    const sidebarLightBtn = screen.getByRole('button', { name: 'Light' });
+    expect(sidebarLightBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+    const logos = screen.getAllByAltText('Babel Compiler');
+    expect(logos.some((img) => img.getAttribute('src') === '/assets/babel-logo-light.png')).toBe(true);
+
+    // Sidebar Dark switch syncs SettingsView button aria-pressed
+    fireEvent.click(screen.getByRole('button', { name: 'Dark' }));
+    expect(screen.getByRole('button', { name: '暗黑 dark' })).toHaveAttribute('aria-pressed', 'true');
+    expect(logos.some((img) => img.getAttribute('src') === '/assets/babel-logo-dark.png')).toBe(true);
+
+    // Open AuthBanner via 401, then unlock via SettingsView -> AuthBanner closes immediately
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ detail: '需要令牌' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await act(async () => {
+      await expect(fetchJSON('/api/config')).rejects.toThrow('需要令牌');
+    });
+    expect(await screen.findByLabelText('BABEL_AUTH_TOKEN')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('会话 BABEL_AUTH_TOKEN'), { target: { value: 'settings-secret' } });
+    fireEvent.click(screen.getByRole('button', { name: '应用凭据' }));
+    await waitFor(() => {
+      expect(screen.queryByLabelText('BABEL_AUTH_TOKEN')).not.toBeInTheDocument();
+      expect(sessionStorage.getItem(AUTH_TOKEN_STORAGE_KEY)).toBe('settings-secret');
+    });
+  });
+
+  it('skips background refreshHealth ticks when document.hidden is true and aborts on unmount', async () => {
+    vi.useFakeTimers();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify(MOCK_HEALTHZ), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    const { unmount } = render(
+      <ToastProvider>
+        <AppShell activeTab="proxy" onTabChange={vi.fn()}>
+          {() => <div>body</div>}
+        </AppShell>
+      </ToastProvider>,
+    );
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const firstSignal = fetchSpy.mock.calls[0]?.[1]?.signal as AbortSignal;
+    expect(firstSignal).toBeDefined();
+
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    await act(async () => {
+      vi.advanceTimersByTime(15000);
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    await act(async () => {
+      vi.advanceTimersByTime(15000);
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    const secondSignal = fetchSpy.mock.calls[1]?.[1]?.signal as AbortSignal;
+
+    unmount();
+    expect(secondSignal.aborted).toBe(true);
+    vi.useRealTimers();
   });
 });

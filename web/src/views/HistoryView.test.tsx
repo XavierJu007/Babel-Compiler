@@ -278,4 +278,42 @@ describe('HistoryView', () => {
     });
     expect(await screen.findByText('清空历史记录失败')).toBeInTheDocument();
   });
+
+  it('aborts in-flight paginated export on unmount without triggering download', async () => {
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const e1: AuditHistoryEntry = {
+      id: 'exp-1',
+      created_at: '2026-12-12T00:01:00Z',
+      unix_ts: 1700000060,
+      timestamp: '2026-12-12 00:01:00',
+      source: 'proxy',
+      protocol: 'openai',
+      role: 'user',
+      decision: 'adopted',
+      original: 'orig',
+      compiled: 'comp',
+    };
+
+    let capturedExportSignal: AbortSignal | undefined;
+    const getHistoryMock = vi.spyOn(apiClient, 'getHistory');
+    getHistoryMock.mockResolvedValueOnce(makeHistoryResponse([e1], 1, 1));
+    getHistoryMock.mockImplementationOnce(async (_params, signal) => {
+      capturedExportSignal = signal;
+      return new Promise<AuditHistoryResponse>(() => {
+        // Keep page 1 in-flight until unmount aborts exportAbortRef
+      });
+    });
+
+    const { unmount } = render(<HistoryView health={makeHealth()} authRevision={0} />);
+    await screen.findByText('2026-12-12T00:01:00Z');
+
+    fireEvent.click(screen.getByRole('button', { name: /导出 JSON/ }));
+    await waitFor(() => {
+      expect(capturedExportSignal).toBeDefined();
+    });
+
+    unmount();
+    expect(capturedExportSignal?.aborted).toBe(true);
+    expect(clickSpy).not.toHaveBeenCalled();
+  });
 });

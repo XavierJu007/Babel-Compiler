@@ -463,24 +463,51 @@ export async function fetchCompileStream(
 export interface PaginatedFetchOptions<TPage, TItem> {
   pageSize?: number;
   maxRecords?: number;
-  fetchPage: (page: number, pageSize: number) => Promise<TPage>;
+  signal?: AbortSignal;
+  fetchPage: (page: number, pageSize: number, signal?: AbortSignal) => Promise<TPage>;
   extractItems: (pageData: TPage) => TItem[];
   extractTotalPages: (pageData: TPage) => number;
   getId: (item: TItem) => string | undefined;
   onProgress?: (collected: number) => void;
 }
 
-const yieldMainThread = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+function createAbortError(): DOMException {
+  return new DOMException('Aborted', 'AbortError');
+}
+
+const yieldMainThread = (signal?: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createAbortError());
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, 0);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 
 export async function fetchPaginatedDeduplicated<TPage, TItem>(
   options: PaginatedFetchOptions<TPage, TItem>,
 ): Promise<TItem[]> {
+  const { signal } = options;
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
   const pageSize = Math.max(1, options.pageSize ?? 50);
   const maxRecords = Math.max(1, options.maxRecords ?? 2000);
   const seenIds = new Set<string>();
   const collected: TItem[] = [];
 
-  const firstPage = await options.fetchPage(1, pageSize);
+  const firstPage = await options.fetchPage(1, pageSize, signal);
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
   const totalPages = Math.max(1, options.extractTotalPages(firstPage) || 1);
 
   const appendUnique = (items: TItem[]) => {
@@ -499,8 +526,11 @@ export async function fetchPaginatedDeduplicated<TPage, TItem>(
   appendUnique(options.extractItems(firstPage));
 
   for (let page = 2; page <= totalPages && collected.length < maxRecords; page++) {
-    await yieldMainThread();
-    const pageData = await options.fetchPage(page, pageSize);
+    await yieldMainThread(signal);
+    const pageData = await options.fetchPage(page, pageSize, signal);
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
     const items = options.extractItems(pageData);
     if (!items.length) break;
     appendUnique(items);

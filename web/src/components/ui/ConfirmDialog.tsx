@@ -1,7 +1,8 @@
-import React, { useEffect, useId, useRef } from 'react';
+import React, { useId, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertTriangle, Info, X } from 'lucide-react';
 import Button from './Button';
+import { useDialogA11y } from './useDialogA11y';
 
 export interface ConfirmDialogProps {
   open: boolean;
@@ -33,24 +34,14 @@ export default function ConfirmDialog({
   const descId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (!open) return undefined;
-    const timer = window.setTimeout(() => {
-      const cancelBtn = dialogRef.current?.querySelector<HTMLButtonElement>('button[data-dialog-cancel="true"]');
-      cancelBtn?.focus();
-    }, 0);
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !loading) {
-        event.preventDefault();
-        onCancel();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.clearTimeout(timer);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [open, loading, onCancel]);
+  useDialogA11y({
+    open,
+    containerRef: dialogRef,
+    onClose: () => {
+      if (!loading) onCancel();
+    },
+    initialFocusSelector: 'button[data-dialog-cancel="true"]',
+  });
 
   if (!open) return null;
 

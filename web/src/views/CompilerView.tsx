@@ -150,6 +150,7 @@ export default function CompilerView({ health, authRevision, onOpenSettings }: C
   const draftBufferRef = useRef('');
   const rafIdRef = useRef<number | null>(null);
   const compileStartRef = useRef(0);
+  const copyTimerRef = useRef<number | null>(null);
 
   const profileName = health?.profile?.name || '';
 
@@ -244,6 +245,10 @@ export default function CompilerView({ health, authRevision, onOpenSettings }: C
       analyzeSeqRef.current += 1;
       analyzeAbortRef.current?.abort();
       cancelPendingRaf();
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
     };
   }, [cancelPendingRaf]);
 
@@ -567,8 +572,18 @@ export default function CompilerView({ health, authRevision, onOpenSettings }: C
         title: '已复制编译结果',
         description: `${countCodePoints(outputText)} 字 · ${tokCount} tok`,
       });
-      window.setTimeout(() => setCopied(false), 1500);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1500);
     } catch {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
       setCopied(false);
       pushToast({
         tone: 'error',

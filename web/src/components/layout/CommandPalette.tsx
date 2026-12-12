@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { CornerDownLeft, Search } from 'lucide-react';
+import { useDialogA11y } from '../ui/useDialogA11y';
 
 export interface CommandItem {
   id: string;
@@ -20,6 +21,7 @@ export interface CommandPaletteProps {
 export default function CommandPalette({ open, onClose, commands }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const filtered = useMemo(() => {
@@ -33,24 +35,18 @@ export default function CommandPalette({ open, onClose, commands }: CommandPalet
     );
   }, [commands, query]);
 
+  useDialogA11y({
+    open,
+    containerRef: dialogRef,
+    onClose,
+    initialFocusRef: inputRef,
+  });
+
   useEffect(() => {
-    if (!open) return undefined;
+    if (!open) return;
     setQuery('');
     setActiveIndex(0);
-    const focusTimer = window.setTimeout(() => inputRef.current?.focus(), 0);
-    const onWindowKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onWindowKeyDown, true);
-    return () => {
-      window.clearTimeout(focusTimer);
-      window.removeEventListener('keydown', onWindowKeyDown, true);
-    };
-  }, [open, onClose]);
+  }, [open]);
 
   useEffect(() => {
     if (activeIndex >= filtered.length) {
@@ -89,6 +85,7 @@ export default function CommandPalette({ open, onClose, commands }: CommandPalet
       onClick={onClose}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="命令面板"

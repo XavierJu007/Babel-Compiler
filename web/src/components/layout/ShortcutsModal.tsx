@@ -1,7 +1,8 @@
-import { useEffect } from 'react';
+import { useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Keyboard, X } from 'lucide-react';
 import Button from '../ui/Button';
+import { useDialogA11y } from '../ui/useDialogA11y';
 
 export interface ShortcutsModalProps {
   open: boolean;
@@ -48,23 +49,20 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
  * Portaled keyboard shortcut reference modal triggered by `?`, rail button, or CommandPalette.
  */
 export default function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
-  useEffect(() => {
-    if (!open) return undefined;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useDialogA11y({
+    open,
+    containerRef: dialogRef,
+    onClose,
+  });
 
   if (!open) return null;
 
   const content = (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={onClose}>
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="快捷键参考"

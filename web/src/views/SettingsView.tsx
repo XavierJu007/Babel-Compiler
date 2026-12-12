@@ -151,6 +151,8 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
   const configLoadSeqRef = useRef(0);
   const dirtyRef = useRef(false);
   dirtyRef.current = dirty;
+  const selectedProfileRef = useRef('');
+  selectedProfileRef.current = selectedProfile;
 
   const hydrateFromConfig = useCallback((data: ConfigResponse, preferredProfile?: string, forceHydrate = false) => {
     setConfig(data);
@@ -199,8 +201,29 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
   );
 
   useEffect(() => {
-    void loadConfig();
+    setHasAuthToken(Boolean(getBabelAuthToken()));
+    void loadConfig(selectedProfileRef.current || undefined);
   }, [loadConfig, authRevision]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onThemeChange = (event: Event) => {
+      const detail = (event as CustomEvent<{ preference?: unknown; resolved?: unknown }>).detail;
+      const candidate = detail?.resolved ?? detail?.preference;
+      if (candidate === 'night' || candidate === 'dark' || candidate === 'light') {
+        setTheme((prev) => (prev === candidate ? prev : candidate));
+      }
+    };
+    const onAuthChange = () => {
+      setHasAuthToken(Boolean(getBabelAuthToken()));
+    };
+    window.addEventListener('babel:theme-change', onThemeChange);
+    window.addEventListener('babel:auth-change', onAuthChange);
+    return () => {
+      window.removeEventListener('babel:theme-change', onThemeChange);
+      window.removeEventListener('babel:auth-change', onAuthChange);
+    };
+  }, []);
 
   const updateDraft = (patch: Partial<ProfileDraft>) => {
     setDraft((prev) => {
@@ -519,6 +542,11 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
   const handleApplyAuthToken = (token: string) => {
     const cleaned = setBabelAuthToken(token);
     setHasAuthToken(Boolean(cleaned));
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('babel:auth-change', { detail: { hasToken: Boolean(cleaned) } }),
+      );
+    }
     setStatusBanner({ tone: 'ok', text: '已将 BABEL_AUTH_TOKEN 写入当前会话并刷新配置。' });
     pushToast({ tone: 'ok', title: '已应用会话管理令牌' });
     void loadConfig(selectedProfile || undefined, !dirty);
@@ -527,6 +555,9 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
   const handleClearAuthToken = () => {
     clearBabelAuthToken();
     setHasAuthToken(false);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('babel:auth-change', { detail: { hasToken: false } }));
+    }
     setStatusBanner({ tone: 'warn', text: '已清除当前会话 BABEL_AUTH_TOKEN。' });
     pushToast({ tone: 'warn', title: '已清除会话管理令牌' });
     void loadConfig(selectedProfile || undefined, !dirty);
@@ -541,6 +572,13 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
     }
     if (typeof document !== 'undefined') {
       document.documentElement.setAttribute('data-theme', nextTheme);
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('babel:theme-change', {
+          detail: { preference: nextTheme, resolved: nextTheme },
+        }),
+      );
     }
   };
 

@@ -416,4 +416,28 @@ describe('api/client', () => {
     expect((call64?.[1]?.headers as Record<string, string> | undefined)?.['If-None-Match']).toBe('W/"/api/logs?id=id-64"');
     expect((call0?.[1]?.headers as Record<string, string> | undefined)?.['If-None-Match']).toBeUndefined();
   });
+
+  it('aborts fetchPaginatedDeduplicated cleanly via AbortSignal without fetching remaining pages', async () => {
+    const controller = new AbortController();
+    const fetchPage = vi.fn(async (page: number) => {
+      if (page === 1) {
+        controller.abort();
+      }
+      return { items: [{ id: `id-${page}` }], total_pages: 5 };
+    });
+
+    await expect(
+      fetchPaginatedDeduplicated({
+        pageSize: 1,
+        signal: controller.signal,
+        fetchPage,
+        extractItems: (p) => p.items,
+        extractTotalPages: (p) => p.total_pages,
+        getId: (item) => item.id,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+
+    expect(fetchPage).toHaveBeenCalledTimes(1);
+    expect(fetchPage).toHaveBeenCalledWith(1, 1, controller.signal);
+  });
 });

@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Component, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Activity,
+  AlertTriangle,
   BarChart3,
   BookOpen,
   Command,
@@ -21,7 +22,9 @@ import {
 import { apiClient, subscribeAuthRequired } from '../../api/client';
 import type { HealthResponse, ResolvedTheme, ThemePreference } from '../../api/types';
 import BabelLatticeCanvas from '../three/BabelLatticeCanvas';
+import Button from '../ui/Button';
 import StatusTag from '../ui/StatusTag';
+import { isAnyDialogOpen, useDialogA11y } from '../ui/useDialogA11y';
 import AboutPosterModal from './AboutPosterModal';
 import AuthBanner from './AuthBanner';
 import CommandPalette, { type CommandItem } from './CommandPalette';
@@ -102,6 +105,83 @@ const THEME_BUTTONS = [
   { id: 'light', label: 'Light', icon: <Sun className="h-3 w-3 shrink-0" aria-hidden="true" /> },
 ] as const;
 
+interface WorkspaceErrorBoundaryProps {
+  activeTab: WorkspaceTabId;
+  onReturnToProxy: () => void;
+  children: React.ReactNode;
+}
+
+interface WorkspaceErrorBoundaryState {
+  hasError: boolean;
+  errorMessage: string;
+  retryKey: number;
+}
+
+class WorkspaceErrorBoundary extends Component<WorkspaceErrorBoundaryProps, WorkspaceErrorBoundaryState> {
+  state: WorkspaceErrorBoundaryState = { hasError: false, errorMessage: '', retryKey: 0 };
+
+  static getDerivedStateFromError(error: Error): Partial<WorkspaceErrorBoundaryState> {
+    return {
+      hasError: true,
+      errorMessage: error?.message || '未知渲染错误',
+    };
+  }
+
+  private handleRetry = () => {
+    this.setState((prev) => ({
+      hasError: false,
+      errorMessage: '',
+      retryKey: prev.retryKey + 1,
+    }));
+  };
+
+  private handleReturnToProxy = () => {
+    this.setState((prev) => ({
+      hasError: false,
+      errorMessage: '',
+      retryKey: prev.retryKey + 1,
+    }));
+    if (this.props.activeTab !== 'proxy') {
+      this.props.onReturnToProxy();
+    }
+  };
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div role="alert" className="babel-hairline-panel mx-auto my-6 max-w-xl space-y-3 p-5">
+          <div className="flex items-start gap-2.5">
+            <span className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[4px] border border-[var(--status-error)] bg-[var(--status-error-tint)] text-[var(--status-error)]">
+              <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+            </span>
+            <div className="min-w-0 space-y-1">
+              <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">视图渲染异常</h2>
+              <p className="m-0 text-xs leading-relaxed text-[var(--text-secondary)]">
+                当前工作区渲染遇到意外错误，侧边栏导航与后台代理服务不受影响。
+              </p>
+              {this.state.errorMessage && (
+                <pre className="m-0 mt-2 overflow-x-auto rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-2.5 py-2 font-mono text-xs text-[var(--status-error)]">
+                  {this.state.errorMessage}
+                </pre>
+              )}
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--border-subtle)] pt-3">
+            <Button size="sm" variant="secondary" onClick={this.handleRetry}>
+              重试当前视图
+            </Button>
+            <Button size="sm" variant="primary" onClick={this.handleReturnToProxy}>
+              返回透明代理
+            </Button>
+          </div>
+        </div>
+      );
+    }
+
+    return <React.Fragment key={this.state.retryKey}>{this.props.children}</React.Fragment>;
+  }
+}
+
 export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, children }: AppShellProps) {
   const [themePref, setThemePref] = useState<ThemePreference>(readInitialThemePreference);
   const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() => resolveTheme(readInitialThemePreference()));
@@ -116,6 +196,8 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
   const [aboutOpen, setAboutOpen] = useState(false);
   const [localShortcutsOpen, setLocalShortcutsOpen] = useState(false);
   const navTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const mobileDrawerRef = useRef<HTMLElement>(null);
+  const healthAbortRef = useRef<AbortController | null>(null);
 
   const openShortcuts = useCallback(() => {
     if (onOpenShortcuts) {
@@ -147,6 +229,13 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
     const nextResolved = resolveTheme(next);
     setResolvedTheme(nextResolved);
     document.documentElement.setAttribute('data-theme', nextResolved);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('babel:theme-change', {
+          detail: { preference: next, resolved: nextResolved },
+        }),
+      );
+    }
   }, []);
 
   useEffect(() => {
@@ -168,11 +257,18 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
   }, [themePref]);
 
   const refreshHealth = useCallback(async () => {
+    healthAbortRef.current?.abort();
+    const controller = new AbortController();
+    healthAbortRef.current = controller;
     try {
-      const data = await apiClient.healthz();
+      const data = await apiClient.healthz(controller.signal);
+      if (controller.signal.aborted) return;
       setHealth(data);
       setServiceOnline(true);
-    } catch {
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return;
+      }
       setServiceOnline(false);
     }
   }, []);
@@ -180,9 +276,57 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
   useEffect(() => {
     void refreshHealth();
     const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       void refreshHealth();
     }, 15000);
-    return () => window.clearInterval(timer);
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        void refreshHealth();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    return () => {
+      window.clearInterval(timer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+      healthAbortRef.current?.abort();
+    };
+  }, [refreshHealth]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onThemeChange = (event: Event) => {
+      const detail = (event as CustomEvent<{ preference?: unknown; resolved?: unknown }>).detail;
+      const rawPref = detail?.preference;
+      if (typeof rawPref === 'string' && (THEME_OPTIONS as string[]).includes(rawPref)) {
+        const nextPref = rawPref as ThemePreference;
+        const nextResolved =
+          detail?.resolved === 'night' || detail?.resolved === 'dark' || detail?.resolved === 'light'
+            ? detail.resolved
+            : resolveTheme(nextPref);
+        setThemePref((prev) => (prev === nextPref ? prev : nextPref));
+        setResolvedTheme((prev) => (prev === nextResolved ? prev : nextResolved));
+        document.documentElement.setAttribute('data-theme', nextResolved);
+      }
+    };
+    const onAuthChange = (event: Event) => {
+      const detail = (event as CustomEvent<{ hasToken?: unknown }>).detail;
+      if (detail?.hasToken) {
+        setAuthBannerOpen(false);
+        setAuthBannerDetail('');
+      }
+      setAuthRevision((r) => r + 1);
+      void refreshHealth();
+    };
+    window.addEventListener('babel:theme-change', onThemeChange);
+    window.addEventListener('babel:auth-change', onAuthChange);
+    return () => {
+      window.removeEventListener('babel:theme-change', onThemeChange);
+      window.removeEventListener('babel:auth-change', onAuthChange);
+    };
   }, [refreshHealth]);
 
   useEffect(() => {
@@ -194,6 +338,7 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isAnyDialogOpen()) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
         setPaletteOpen((prev) => !prev);
@@ -208,16 +353,15 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [toggleCollapsed]);
 
-  useEffect(() => {
-    if (!mobileDrawerOpen) return undefined;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setMobileDrawerOpen(false);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mobileDrawerOpen]);
+  const closeMobileDrawer = useCallback(() => {
+    setMobileDrawerOpen(false);
+  }, []);
+
+  useDialogA11y({
+    open: mobileDrawerOpen,
+    containerRef: mobileDrawerRef,
+    onClose: closeMobileDrawer,
+  });
 
   const handleNavKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
     let nextIndex: number | null = null;
@@ -505,6 +649,7 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
       <div className="fixed inset-0 z-50 flex md:hidden" onClick={() => setMobileDrawerOpen(false)}>
         <div className="fixed inset-0 bg-black/60" aria-hidden="true" />
         <aside
+          ref={mobileDrawerRef}
           role="dialog"
           aria-modal="true"
           aria-label="移动端工作区导航"
@@ -648,7 +793,13 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
             aria-labelledby={`tab-${activeTab}`}
             className="min-w-0"
           >
-            {children({ theme: resolvedTheme, health, refreshHealth, authRevision })}
+            <WorkspaceErrorBoundary
+              key={activeTab}
+              activeTab={activeTab}
+              onReturnToProxy={() => onTabChange('proxy')}
+            >
+              {children({ theme: resolvedTheme, health, refreshHealth, authRevision })}
+            </WorkspaceErrorBoundary>
           </div>
         </main>
 

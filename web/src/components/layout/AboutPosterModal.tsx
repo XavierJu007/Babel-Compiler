@@ -1,8 +1,9 @@
-import { useEffect } from 'react';
+import { useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import type { ResolvedTheme } from '../../api/types';
 import Button from '../ui/Button';
+import { useDialogA11y } from '../ui/useDialogA11y';
 
 export interface AboutPosterModalProps {
   open: boolean;
@@ -12,14 +13,13 @@ export interface AboutPosterModalProps {
 }
 
 export default function AboutPosterModal({ open, onClose, version, theme }: AboutPosterModalProps) {
-  useEffect(() => {
-    if (!open) return undefined;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useDialogA11y({
+    open,
+    containerRef: dialogRef,
+    onClose,
+  });
 
   if (!open) return null;
 
@@ -31,6 +31,7 @@ export default function AboutPosterModal({ open, onClose, version, theme }: Abou
       onClick={onClose}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="关于 Babel Compiler"

@@ -74,6 +74,8 @@ export default function ProxyLogStream({ authRevision, refreshSignal = 0, onSnap
   const inFlightRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const detailAbortRef = useRef<AbortController | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const onSnapshotRef = useRef(onSnapshot);
   onSnapshotRef.current = onSnapshot;
 
@@ -171,6 +173,11 @@ export default function ProxyLogStream({ authRevision, refreshSignal = 0, onSnap
   useEffect(() => {
     return () => {
       detailAbortRef.current?.abort();
+      exportAbortRef.current?.abort();
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -230,25 +237,36 @@ export default function ProxyLogStream({ authRevision, refreshSignal = 0, onSnap
     }
     setCopiedLogId(log.id);
     pushToast({ title: `已复制 ${log.id} 脱敏诊断 JSON`, tone: 'ok' });
-    window.setTimeout(() => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
       setCopiedLogId((prev) => (prev === log.id ? null : prev));
     }, 1800);
   };
 
   const handleExportJSON = async () => {
     if (exportProgress !== null) return;
+    exportAbortRef.current?.abort();
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
     setExportProgress(0);
     try {
       const records = await fetchPaginatedDeduplicated<ProxyLogsResponse, ProxyLog>({
         pageSize: 100,
         maxRecords: 2000,
-        fetchPage: (p, size) =>
-          apiClient.getLogs({
-            page: p,
-            page_size: size,
-            filter: activeApiFilter,
-            q: effectiveQuery || undefined,
-          }),
+        signal: controller.signal,
+        fetchPage: (p, size, sig) =>
+          apiClient.getLogs(
+            {
+              page: p,
+              page_size: size,
+              filter: activeApiFilter,
+              q: effectiveQuery || undefined,
+            },
+            sig,
+          ),
         extractItems: (res) => {
           const items = Array.isArray(res.logs) ? res.logs : [];
           return protocolKey === 'all'
@@ -259,6 +277,8 @@ export default function ProxyLogStream({ authRevision, refreshSignal = 0, onSnap
         getId: (item) => item.id,
         onProgress: (count) => setExportProgress(count),
       });
+
+      if (controller.signal.aborted) return;
 
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
       const redactedRecords = records.map((item) => ({
@@ -288,11 +308,19 @@ export default function ProxyLogStream({ authRevision, refreshSignal = 0, onSnap
         tone: 'ok',
       });
     } catch (err) {
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : '导出代理日志失败';
       setErrorMsg(msg);
       pushToast({ title: '导出代理日志失败', description: msg, tone: 'error' });
     } finally {
-      setExportProgress(null);
+      if (exportAbortRef.current === controller) {
+        exportAbortRef.current = null;
+        if (!controller.signal.aborted) {
+          setExportProgress(null);
+        }
+      }
     }
   };
 

@@ -3,6 +3,7 @@ import { MotionConfig } from 'motion/react';
 import AppShell, { type WorkspaceTabId } from './components/layout/AppShell';
 import ShortcutsModal from './components/layout/ShortcutsModal';
 import { ToastProvider } from './components/ui/ToastProvider';
+import { isAnyDialogOpen } from './components/ui/useDialogA11y';
 import CompilerView from './views/CompilerView';
 import DomainsView from './views/DomainsView';
 import HistoryView from './views/HistoryView';
@@ -96,6 +97,7 @@ export default function App({ initialTab }: AppProps) {
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isAnyDialogOpen()) return;
       if (event.key !== '?' || event.metaKey || event.ctrlKey || event.altKey) return;
       if (isEditableEventTarget(event.target)) return;
       event.preventDefault();

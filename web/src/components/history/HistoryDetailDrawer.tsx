@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Copy, X } from 'lucide-react';
 import { redactDiagnosticText } from '../../api/client';
@@ -9,6 +9,7 @@ import DiffViewer from '../ui/DiffViewer';
 import Skeleton from '../ui/Skeleton';
 import StatusTag from '../ui/StatusTag';
 import { useToast } from '../ui/ToastProvider';
+import { useDialogA11y } from '../ui/useDialogA11y';
 
 export interface HistoryDetailDrawerProps {
   open: boolean;
@@ -29,21 +30,31 @@ export default function HistoryDetailDrawer({
 }: HistoryDetailDrawerProps) {
   const { pushToast } = useToast();
   const [copied, setCopied] = useState(false);
+  const drawerRef = useRef<HTMLElement>(null);
+  const copyTimerRef = useRef<number | null>(null);
 
-  useEffect(() => {
-    if (!open) return undefined;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose, open]);
+  useDialogA11y({
+    open,
+    containerRef: drawerRef,
+    onClose,
+  });
 
   useEffect(() => {
     setCopied(false);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
   }, [entry?.id, open]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   if (!open) return null;
 
@@ -80,7 +91,13 @@ export default function HistoryDetailDrawer({
     if (ok) {
       setCopied(true);
       pushToast({ title: `已复制 ${entry.id} 脱敏诊断 JSON`, tone: 'ok' });
-      window.setTimeout(() => setCopied(false), 1800);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1800);
     } else {
       pushToast({ title: '复制脱敏诊断失败', tone: 'error' });
     }
@@ -92,6 +109,7 @@ export default function HistoryDetailDrawer({
       onClick={onClose}
     >
       <aside
+        ref={drawerRef}
         role="dialog"
         aria-modal="true"
         aria-label="历史审计详情"

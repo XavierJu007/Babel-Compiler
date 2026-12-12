@@ -64,6 +64,7 @@ export default function HistoryView({ authRevision }: ViewProps) {
   const listSeqRef = useRef(0);
   const listAbortRef = useRef<AbortController | null>(null);
   const detailAbortRef = useRef<AbortController | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
   const rowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
 
   const loadHistory = useCallback(async () => {
@@ -119,6 +120,7 @@ export default function HistoryView({ authRevision }: ViewProps) {
   useEffect(() => {
     return () => {
       detailAbortRef.current?.abort();
+      exportAbortRef.current?.abort();
     };
   }, []);
 
@@ -157,6 +159,9 @@ export default function HistoryView({ authRevision }: ViewProps) {
 
   const handleExport = async (format: 'json' | 'csv') => {
     if (exportFormat !== null) return;
+    exportAbortRef.current?.abort();
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
     setExportFormat(format);
     setExportProgress(0);
 
@@ -164,21 +169,27 @@ export default function HistoryView({ authRevision }: ViewProps) {
       const collected = await fetchPaginatedDeduplicated<AuditHistoryResponse, AuditHistoryEntry>({
         pageSize: 100,
         maxRecords: 2000,
-        fetchPage: (p, size) =>
-          apiClient.getHistory({
-            page: p,
-            page_size: size,
-            source: source !== 'all' ? source : undefined,
-            decision: decision !== 'all' ? decision : undefined,
-            protocol: protocol !== 'all' ? protocol : undefined,
-            range: range !== 'all' ? range : undefined,
-            q: searchQuery.trim() || undefined,
-          }),
+        signal: controller.signal,
+        fetchPage: (p, size, sig) =>
+          apiClient.getHistory(
+            {
+              page: p,
+              page_size: size,
+              source: source !== 'all' ? source : undefined,
+              decision: decision !== 'all' ? decision : undefined,
+              protocol: protocol !== 'all' ? protocol : undefined,
+              range: range !== 'all' ? range : undefined,
+              q: searchQuery.trim() || undefined,
+            },
+            sig,
+          ),
         extractItems: (res) => (Array.isArray(res.entries) ? res.entries : []),
         extractTotalPages: (res) => res.pagination?.total_pages ?? 1,
         getId: (item) => item.id,
         onProgress: (count) => setExportProgress(count),
       });
+
+      if (controller.signal.aborted) return;
 
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
       if (format === 'csv') {
@@ -204,12 +215,20 @@ export default function HistoryView({ authRevision }: ViewProps) {
         tone: 'ok',
       });
     } catch (err) {
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : '导出历史记录失败';
       setErrorMsg(msg);
       pushToast({ title: '导出历史记录失败', description: msg, tone: 'error' });
     } finally {
-      setExportFormat(null);
-      setExportProgress(0);
+      if (exportAbortRef.current === controller) {
+        exportAbortRef.current = null;
+        if (!controller.signal.aborted) {
+          setExportFormat(null);
+          setExportProgress(0);
+        }
+      }
     }
   };
 
@@ -642,15 +661,7 @@ export default function HistoryView({ authRevision }: ViewProps) {
         loading={detailLoading}
         error={detailError}
         entry={activeEntry}
-        onClose={() => {
-          setDrawerOpen(false);
-          if (selectedId) {
-            const idx = entries.findIndex((item) => item.id === selectedId);
-            if (idx >= 0) {
-              window.setTimeout(() => rowRefs.current[idx]?.focus(), 0);
-            }
-          }
-        }}
+        onClose={() => setDrawerOpen(false)}
         onRetry={() => {
           const found = entries.find((e) => e.id === selectedId);
           if (found) void openDetail(found);
