@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { MotionConfig } from 'motion/react';
 import AppShell, { type WorkspaceTabId } from './components/layout/AppShell';
+import ShortcutsModal from './components/layout/ShortcutsModal';
+import { ToastProvider } from './components/ui/ToastProvider';
 import CompilerView from './views/CompilerView';
 import DomainsView from './views/DomainsView';
 import HistoryView from './views/HistoryView';
@@ -27,7 +29,15 @@ function parseTabId(raw: unknown): WorkspaceTabId | null {
   return (VALID_TABS as readonly string[]).includes(cleaned) ? (cleaned as WorkspaceTabId) : null;
 }
 
+function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  return target.isContentEditable;
+}
+
 export default function App({ initialTab }: AppProps) {
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<WorkspaceTabId>(() => {
     if (initialTab) return initialTab;
     if (typeof window !== 'undefined') {
@@ -83,33 +93,52 @@ export default function App({ initialTab }: AppProps) {
     };
   }, [navigateToTab]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== '?' || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (isEditableEventTarget(event.target)) return;
+      event.preventDefault();
+      setShortcutsOpen((prev) => !prev);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   return (
     <MotionConfig reducedMotion="user">
-      <AppShell activeTab={activeTab} onTabChange={navigateToTab}>
-        {({ health, authRevision }) => {
-          switch (activeTab) {
-            case 'proxy':
-              return <ProxyView health={health} authRevision={authRevision} onNavigate={navigateToTab} />;
-            case 'insights':
-              return <InsightsView health={health} authRevision={authRevision} onNavigate={navigateToTab} />;
-            case 'history':
-              return <HistoryView health={health} authRevision={authRevision} onNavigate={navigateToTab} />;
-            case 'compiler':
-              return (
-                <CompilerView
-                  health={health}
-                  authRevision={authRevision}
-                  onNavigate={navigateToTab}
-                  onOpenSettings={() => navigateToTab('settings')}
-                />
-              );
-            case 'domains':
-              return <DomainsView health={health} authRevision={authRevision} onNavigate={navigateToTab} />;
-            case 'settings':
-              return <SettingsView health={health} authRevision={authRevision} onNavigate={navigateToTab} />;
-          }
-        }}
-      </AppShell>
+      <ToastProvider>
+        <AppShell
+          activeTab={activeTab}
+          onTabChange={navigateToTab}
+          onOpenShortcuts={() => setShortcutsOpen((prev) => !prev)}
+        >
+          {({ health, authRevision }) => {
+            switch (activeTab) {
+              case 'proxy':
+                return <ProxyView health={health} authRevision={authRevision} onNavigate={navigateToTab} />;
+              case 'insights':
+                return <InsightsView health={health} authRevision={authRevision} onNavigate={navigateToTab} />;
+              case 'history':
+                return <HistoryView health={health} authRevision={authRevision} onNavigate={navigateToTab} />;
+              case 'compiler':
+                return (
+                  <CompilerView
+                    health={health}
+                    authRevision={authRevision}
+                    onNavigate={navigateToTab}
+                    onOpenSettings={() => navigateToTab('settings')}
+                  />
+                );
+              case 'domains':
+                return <DomainsView health={health} authRevision={authRevision} onNavigate={navigateToTab} />;
+              case 'settings':
+                return <SettingsView health={health} authRevision={authRevision} onNavigate={navigateToTab} />;
+            }
+          }}
+        </AppShell>
+        <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      </ToastProvider>
     </MotionConfig>
   );
 }

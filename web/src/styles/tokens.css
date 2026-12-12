@@ -24,6 +24,7 @@
 
   --status-ok: #34d399;
   --status-ok-tint: rgba(52, 211, 153, 0.12);
+  --status-ok-border: rgba(52, 211, 153, 0.28);
   --status-warn: #f59e0b;
   --status-warn-tint: rgba(245, 158, 11, 0.13);
   --status-error: #f87171;
@@ -71,6 +72,7 @@
 
   --status-ok: #27a644;
   --status-ok-tint: rgba(39, 166, 68, 0.13);
+  --status-ok-border: rgba(39, 166, 68, 0.30);
   --status-warn: #e5a00d;
   --status-warn-tint: rgba(229, 160, 13, 0.13);
   --status-error: #e5484d;
@@ -109,8 +111,9 @@
   --accent-ink: #ffffff;
   --accent-tint: rgba(47, 69, 197, 0.10);
 
-  --status-ok: #157f4b;
-  --status-ok-tint: rgba(21, 127, 75, 0.10);
+  --status-ok: #0f6b3d;
+  --status-ok-tint: rgba(15, 107, 61, 0.10);
+  --status-ok-border: rgba(15, 107, 61, 0.28);
   --status-warn: #a85b08;
   --status-warn-tint: rgba(168, 91, 8, 0.10);
   --status-error: #c62828;

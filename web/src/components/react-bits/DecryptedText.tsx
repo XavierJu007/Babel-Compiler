@@ -63,6 +63,9 @@ const isSpace = (char: string) => /\s/.test(char);
 const prefersReducedMotion = () =>
   typeof window !== 'undefined' && (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false);
 
+/**
+ * Displays crisp text immediately on view/headings while preserving optional hover/click reveal on non-heading spans.
+ */
 export default function DecryptedText({
   text,
   speed = 40,
@@ -82,7 +85,11 @@ export default function DecryptedText({
   loopDelay = 2000,
   ...props
 }: DecryptedTextProps) {
-  const chars = useMemo(() => Array.from(String(text ?? '')), [text]);
+  const plainText = String(text ?? '');
+  const chars = useMemo(() => Array.from(plainText), [plainText]);
+
+  // Never scramble on initial view mount (prevents mid-scramble gibberish on headings during fast view switches).
+  const scrambleDisabled = animateOn === 'view';
 
   const pool = useMemo(() => {
     const letters = chars.filter((char) => !isSpace(char));
@@ -90,8 +97,8 @@ export default function DecryptedText({
     return source.length ? source : letters;
   }, [useOriginalCharsOnly, chars, characters]);
 
-  const startsHidden = animateOn === 'click' || animateOn === 'view' || animateOn === 'inViewHover';
-  const hoverable = animateOn === 'hover' || animateOn === 'inViewHover';
+  const startsHidden = !scrambleDisabled && animateOn === 'click';
+  const hoverable = !scrambleDisabled && (animateOn === 'hover' || animateOn === 'inViewHover');
   const step = Math.max(16, speed);
 
   const [frame, setFrame] = useState<Frame>(() => {
@@ -113,8 +120,9 @@ export default function DecryptedText({
   const holdRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const visibleRef = useRef(true);
   const targetRef = useRef(!startsHidden);
-  const playedRef = useRef(false);
   const engineRef = useRef<Engine | null>(null);
+
+  const isInsideHeading = () => Boolean(containerRef.current?.closest('h1, h2, h3, h4, h5, h6'));
 
   const revealOrder = () => {
     const order: number[] = [];
@@ -178,13 +186,16 @@ export default function DecryptedText({
     holdRef.current = undefined;
   };
 
-  const startRun = (forward: boolean, { from, cycle = false, lead = 0 }: { from?: boolean[]; cycle?: boolean; lead?: number } = {}) => {
+  const startRun = (
+    forward: boolean,
+    { from, cycle = false, lead = 0 }: { from?: boolean[]; cycle?: boolean; lead?: number } = {},
+  ) => {
     stopRun();
     targetRef.current = forward;
     if (from) maskRef.current = from;
 
-    if (prefersReducedMotion()) {
-      maskRef.current = chars.map((char) => forward || isSpace(char));
+    if (scrambleDisabled || prefersReducedMotion() || isInsideHeading()) {
+      maskRef.current = chars.map(() => true);
       paint();
       return;
     }
@@ -246,13 +257,11 @@ export default function DecryptedText({
     const engine = engineRef.current;
     if (!engine) return;
     engine.stopRun();
-    playedRef.current = false;
-    const hidden =
-      animateOn === 'click' || ((animateOn === 'view' || animateOn === 'inViewHover') && !prefersReducedMotion());
+    const hidden = !scrambleDisabled && animateOn === 'click' && !isInsideHeading();
     targetRef.current = !hidden;
     maskRef.current = chars.map((char) => !hidden || isSpace(char));
     engine.paint();
-  }, [animateOn, chars]);
+  }, [animateOn, chars, scrambleDisabled]);
 
   useEffect(
     () => () => {
@@ -262,37 +271,13 @@ export default function DecryptedText({
     [],
   );
 
-  useEffect(() => {
-    const viewTrigger = animateOn === 'view' || animateOn === 'inViewHover';
-    if (!viewTrigger && !loop) return;
-    const node = containerRef.current;
-    if (!node || typeof IntersectionObserver === 'undefined') return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        const visible = entries.some((entry) => entry.isIntersecting);
-        visibleRef.current = visible;
-        if (!visible) return;
-        if (viewTrigger && !playedRef.current) {
-          playedRef.current = true;
-          engineRef.current?.startRun(true);
-        }
-        if (!loop) observer.disconnect();
-      },
-      { threshold: 0.1 },
-    );
-    observer.observe(node);
-    return () => {
-      observer.disconnect();
-      visibleRef.current = true;
-    };
-  }, [animateOn, loop, chars]);
-
   const handleMouseEnter = (_event: ReactMouseEvent<HTMLSpanElement>) => {
-    if (runRef.current) return;
+    if (scrambleDisabled || isInsideHeading() || runRef.current) return;
     startRun(true, { from: chars.map((char) => isSpace(char)) });
   };
 
   const handleMouseLeave = () => {
+    if (scrambleDisabled) return;
     stopRun();
     targetRef.current = true;
     maskRef.current = chars.map(() => true);
@@ -300,6 +285,7 @@ export default function DecryptedText({
   };
 
   const handleClick = () => {
+    if (scrambleDisabled || isInsideHeading()) return;
     if (clickMode === 'toggle') {
       startRun(!targetRef.current);
       return;
@@ -324,6 +310,18 @@ export default function DecryptedText({
     });
     return result;
   }, [chars]);
+
+  if (scrambleDisabled) {
+    return (
+      <motion.span
+        ref={containerRef}
+        className={`inline-block whitespace-pre-wrap ${parentClassName} ${className}`.trim()}
+        {...props}
+      >
+        {plainText}
+      </motion.span>
+    );
+  }
 
   const tinted = Boolean(scrambleColor);
   const fading = effect === 'fade';
@@ -354,7 +352,7 @@ export default function DecryptedText({
       {...animateProps}
       {...props}
     >
-      <span className="sr-only">{chars.join('')}</span>
+      <span className="sr-only">{plainText}</span>
       <span aria-hidden="true">
         {groups.map((group) =>
           typeof group === 'string' ? (

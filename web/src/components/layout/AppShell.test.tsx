@@ -1,9 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AUTH_TOKEN_STORAGE_KEY, clearBabelAuthToken, fetchJSON } from '../../api/client';
 import App from '../../App';
+import { SIDEBAR_COLLAPSED_KEY } from './AppShell';
 
 const MOCK_HEALTHZ = {
   status: 'ok',
@@ -55,6 +56,48 @@ describe('AppShell & Design Guardrails', () => {
     expect(localStorage.getItem('babel_theme')).toBe('light');
   });
 
+  it('persists collapsible left rail state and supports vertical keyboard navigation', async () => {
+    render(<App />);
+
+    const aside = screen.getByLabelText('工作区侧边栏');
+    expect(aside).toHaveAttribute('data-sidebar-collapsed', 'false');
+
+    fireEvent.click(screen.getByRole('button', { name: '收起侧边栏' }));
+    expect(aside).toHaveAttribute('data-sidebar-collapsed', 'true');
+    expect(localStorage.getItem(SIDEBAR_COLLAPSED_KEY)).toBe('1');
+
+    fireEvent.keyDown(window, { key: '[' });
+    expect(aside).toHaveAttribute('data-sidebar-collapsed', 'false');
+    expect(localStorage.getItem(SIDEBAR_COLLAPSED_KEY)).toBe('0');
+
+    const proxyTab = screen.getByRole('tab', { name: '透明代理' });
+    proxyTab.focus();
+    fireEvent.keyDown(proxyTab, { key: 'ArrowDown' });
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: '节省看板' })).toHaveAttribute('aria-selected', 'true');
+    });
+  });
+
+  it('opens and closes the mobile navigation drawer', async () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: '打开导航菜单' }));
+    const drawer = await screen.findByRole('dialog', { name: '移动端工作区导航' });
+    expect(drawer.parentElement?.parentElement).toBe(document.body);
+
+    fireEvent.click(within(drawer).getByRole('tab', { name: '领域库' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '移动端工作区导航' })).not.toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '打开导航菜单' }));
+    await screen.findByRole('dialog', { name: '移动端工作区导航' });
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '移动端工作区导航' })).not.toBeInTheDocument();
+    });
+  });
+
   it('opens inline AuthBanner on 401 and unlocks sessionStorage BABEL_AUTH_TOKEN', async () => {
     render(<App />);
 
@@ -92,20 +135,65 @@ describe('AppShell & Design Guardrails', () => {
     });
   });
 
-  it('enforces zero-pill architectural geometry and strict CSP (zero external CDNs)', () => {
+  it('toggles ShortcutsModal via ?, AppShell button, and CommandPalette while ignoring editable inputs', async () => {
+    render(<App />);
+
+    // Typing ? inside an input must NOT open ShortcutsModal
+    const inputEl = document.createElement('input');
+    document.body.appendChild(inputEl);
+    inputEl.focus();
+    fireEvent.keyDown(inputEl, { key: '?' });
+    expect(screen.queryByRole('dialog', { name: '快捷键参考' })).not.toBeInTheDocument();
+    inputEl.remove();
+
+    // Global ? opens ShortcutsModal portaled to body
+    fireEvent.keyDown(window, { key: '?' });
+    const shortcutsDialog = await screen.findByRole('dialog', { name: '快捷键参考' });
+    expect(shortcutsDialog.parentElement?.parentElement).toBe(document.body);
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '快捷键参考' })).not.toBeInTheDocument();
+    });
+
+    // Trigger via rail button
+    fireEvent.click(screen.getByRole('button', { name: '快捷键参考' }));
+    await screen.findByRole('dialog', { name: '快捷键参考' });
+    fireEvent.click(screen.getByRole('button', { name: '完成' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '快捷键参考' })).not.toBeInTheDocument();
+    });
+
+    // Trigger via CommandPalette
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    await screen.findByRole('dialog', { name: '命令面板' });
+    fireEvent.click(screen.getByRole('button', { name: /查看键盘快捷键指南/ }));
+    await screen.findByRole('dialog', { name: '快捷键参考' });
+  });
+
+  it('enforces zero-pill architectural geometry, light ok contrast, zero radial halos, and strict CSP', () => {
     const html = readFileSync(resolve(process.cwd(), 'index.html'), 'utf-8');
     const tokensCss = readFileSync(resolve(process.cwd(), 'src/styles/tokens.css'), 'utf-8');
     const globalsCss = readFileSync(resolve(process.cwd(), 'src/styles/globals.css'), 'utf-8');
     const statusTag = readFileSync(resolve(process.cwd(), 'src/components/ui/StatusTag.tsx'), 'utf-8');
+    const spotlightCard = readFileSync(resolve(process.cwd(), 'src/components/react-bits/SpotlightCard.tsx'), 'utf-8');
+    const confirmDialog = readFileSync(resolve(process.cwd(), 'src/components/ui/ConfirmDialog.tsx'), 'utf-8');
+    const toastProvider = readFileSync(resolve(process.cwd(), 'src/components/ui/ToastProvider.tsx'), 'utf-8');
+    const shortcutsModal = readFileSync(resolve(process.cwd(), 'src/components/layout/ShortcutsModal.tsx'), 'utf-8');
 
     expect(html).not.toMatch(/https?:\/\//i);
     expect(tokensCss).not.toMatch(/https?:\/\//i);
     expect(globalsCss).not.toMatch(/https?:\/\//i);
     expect(tokensCss).not.toMatch(/9999px/);
+    expect(tokensCss).toContain('--status-ok: #0f6b3d');
+    expect(spotlightCard).not.toMatch(/radial-gradient/);
     expect(statusTag).not.toMatch(/rounded-full/);
+    expect(confirmDialog).not.toMatch(/rounded-full|window\.confirm/);
+    expect(toastProvider).not.toMatch(/rounded-full/);
+    expect(shortcutsModal).not.toMatch(/rounded-full/);
   });
 
-  it('portals overlays above sticky header and removes stacking/pointer traps on main and canvas', async () => {
+  it('portals overlays above sticky chrome and removes stacking/pointer traps on main and canvas', async () => {
     const { container } = render(<App />);
 
     const mainEl = container.querySelector('main');
