@@ -1,8 +1,11 @@
+import StatusTag, { type StatusTone } from '../ui/StatusTag';
+
 export interface UpstreamUrlsSectionProps {
   upstreamAnthropic: string;
   upstreamOpenAI: string;
   upstreamGemini: string;
   upstreamUrl: string;
+  compilerBaseUrl?: string;
   compilerInputPrice: string;
   compilerOutputPrice: string;
   consumerInputPrice: string;
@@ -20,11 +23,40 @@ export interface UpstreamUrlsSectionProps {
   }) => void;
 }
 
+interface EndpointStatus {
+  label: 'Configured' | 'Missing' | 'Fallback risk';
+  tone: StatusTone;
+  note?: string;
+}
+
+function getUpstreamStatus(
+  specificUrl: string,
+  genericFallbackUrl: string,
+  compilerBaseUrl: string,
+  isOpenAI: boolean,
+): EndpointStatus {
+  if (specificUrl.trim()) {
+    return { label: 'Configured', tone: 'ok' };
+  }
+  if (genericFallbackUrl.trim()) {
+    return { label: 'Configured', tone: 'info', note: 'via upstream_url' };
+  }
+  if (isOpenAI && compilerBaseUrl.trim()) {
+    return {
+      label: 'Fallback risk',
+      tone: 'warn',
+      note: 'OpenAI 留空将回退到编译模型地址',
+    };
+  }
+  return { label: 'Missing', tone: isOpenAI ? 'warn' : 'neutral' };
+}
+
 export default function UpstreamUrlsSection({
   upstreamAnthropic,
   upstreamOpenAI,
   upstreamGemini,
   upstreamUrl,
+  compilerBaseUrl = '',
   compilerInputPrice,
   compilerOutputPrice,
   consumerInputPrice,
@@ -32,18 +64,51 @@ export default function UpstreamUrlsSection({
   busy,
   onChange,
 }: UpstreamUrlsSectionProps) {
+  const anthropicStatus = getUpstreamStatus(upstreamAnthropic, upstreamUrl, compilerBaseUrl, false);
+  const openAIStatus = getUpstreamStatus(upstreamOpenAI, upstreamUrl, compilerBaseUrl, true);
+  const geminiStatus = getUpstreamStatus(upstreamGemini, upstreamUrl, compilerBaseUrl, false);
+
+  const configuredCount = [anthropicStatus, openAIStatus, geminiStatus].filter(
+    (s) => s.label === 'Configured',
+  ).length;
+
   return (
-    <section className="babel-hairline-panel space-y-4 p-4" aria-label="协议上游路由配置">
-      <div className="border-b border-[var(--border-hairline)] pb-2.5">
-        <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">透明代理上游路由 (Upstream URLs)</h2>
-        <p className="m-0 mt-0.5 text-xs text-[var(--text-muted)]">
-          客户端原本访问的官方或中转站地址；客户端自身 API Key 保持原样透传。
-        </p>
+    <section
+      className="babel-hairline-panel border-l-2 border-l-[var(--accent-cyan)] space-y-4 p-4"
+      aria-label="协议上游路由配置"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-mono text-xs font-medium text-[var(--accent-cyan)]">
+              ROLE 1 · UPSTREAM ENDPOINTS
+            </span>
+            <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">
+              透明代理上游路由 (Upstream Provider Endpoints)
+            </h2>
+          </div>
+          <p className="m-0 mt-0.5 text-xs text-[var(--text-muted)]">
+            客户端流量原本访问的官方或中转站地址；客户端自身 API Key 保持原样透传，与下方编译模型完全独立。
+          </p>
+        </div>
+        <StatusTag
+          tone={openAIStatus.label === 'Fallback risk' ? 'warn' : configuredCount > 0 ? 'ok' : 'warn'}
+          label={
+            openAIStatus.label === 'Fallback risk'
+              ? 'Fallback risk'
+              : configuredCount > 0
+                ? `Configured (${configuredCount}/3)`
+                : 'Missing'
+          }
+        />
       </div>
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <label className="block space-y-1">
-          <span className="text-xs font-medium text-[var(--text-muted)]">Anthropic (/v1/messages)</span>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-[var(--text-muted)]">Anthropic (/v1/messages)</span>
+            <StatusTag tone={anthropicStatus.tone} label={anthropicStatus.label} />
+          </div>
           <input
             type="text"
             aria-label="Anthropic 上游地址"
@@ -53,10 +118,16 @@ export default function UpstreamUrlsSection({
             placeholder="https://api.anthropic.com"
             className="h-8 w-full rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-2.5 font-mono text-xs text-[var(--text-primary)]"
           />
+          {anthropicStatus.note && (
+            <span className="block font-mono text-xs text-[var(--text-muted)]">{anthropicStatus.note}</span>
+          )}
         </label>
 
         <label className="block space-y-1">
-          <span className="text-xs font-medium text-[var(--text-muted)]">OpenAI (/v1/*)</span>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-[var(--text-muted)]">OpenAI (/v1/*)</span>
+            <StatusTag tone={openAIStatus.tone} label={openAIStatus.label} />
+          </div>
           <input
             type="text"
             aria-label="OpenAI 上游地址"
@@ -66,10 +137,22 @@ export default function UpstreamUrlsSection({
             placeholder="https://api.openai.com/v1"
             className="h-8 w-full rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-2.5 font-mono text-xs text-[var(--text-primary)]"
           />
+          {openAIStatus.note && (
+            <span
+              className={`block font-mono text-xs ${
+                openAIStatus.label === 'Fallback risk' ? 'text-[var(--status-warn)]' : 'text-[var(--text-muted)]'
+              }`}
+            >
+              {openAIStatus.note}
+            </span>
+          )}
         </label>
 
         <label className="block space-y-1">
-          <span className="text-xs font-medium text-[var(--text-muted)]">Gemini (/v1beta/*)</span>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-[var(--text-muted)]">Gemini (/v1beta/*)</span>
+            <StatusTag tone={geminiStatus.tone} label={geminiStatus.label} />
+          </div>
           <input
             type="text"
             aria-label="Gemini 上游地址"
@@ -79,6 +162,9 @@ export default function UpstreamUrlsSection({
             placeholder="https://generativelanguage.googleapis.com"
             className="h-8 w-full rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-2.5 font-mono text-xs text-[var(--text-primary)]"
           />
+          {geminiStatus.note && (
+            <span className="block font-mono text-xs text-[var(--text-muted)]">{geminiStatus.note}</span>
+          )}
         </label>
       </div>
 
@@ -95,11 +181,11 @@ export default function UpstreamUrlsSection({
         />
       </label>
 
-      <details className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-3 py-2">
+      <details className="border-t border-[var(--border-subtle)] pt-3">
         <summary className="text-xs font-medium text-[var(--text-secondary)]">
           可选：成本费率与缓存折扣率（用于本地 ROI 美元估算）
         </summary>
-        <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="mt-3 grid grid-cols-1 gap-3 rounded-[4px] bg-[var(--bg-inset)] p-3 sm:grid-cols-2 lg:grid-cols-4">
           <label className="block space-y-1">
             <span className="text-xs text-[var(--text-muted)]">编译输入 USD/1M</span>
             <input

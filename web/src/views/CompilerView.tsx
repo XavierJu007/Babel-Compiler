@@ -36,10 +36,10 @@ import DomainPackSelector from '../components/compiler/DomainPackSelector';
 import ValidationBreakdown from '../components/compiler/ValidationBreakdown';
 import CountUp from '../components/react-bits/CountUp';
 import DecryptedText from '../components/react-bits/DecryptedText';
-import SpotlightCard from '../components/react-bits/SpotlightCard';
 import Button from '../components/ui/Button';
 import DiffViewer from '../components/ui/DiffViewer';
 import StatusTag from '../components/ui/StatusTag';
+import { useToast } from '../components/ui/ToastProvider';
 import type { ViewProps } from './ProxyView';
 
 export type CompilerStrategyOption = CompileStrategy | 'local_fast';
@@ -104,6 +104,7 @@ function dispatchOpenSettingsEvent(onOpenSettings?: () => void): void {
 }
 
 export default function CompilerView({ health, authRevision, onOpenSettings }: CompilerViewProps) {
+  const { pushToast } = useToast();
   const [rawInput, setRawInput] = useState('');
   const [outputText, setOutputText] = useState('');
   const [strategy, setStrategy] = useState<CompilerStrategyOption>('auto');
@@ -555,16 +556,31 @@ export default function CompilerView({ health, authRevision, onOpenSettings }: C
   const handleCopyOutput = async () => {
     if (!outputText) return;
     try {
-      await navigator.clipboard?.writeText(outputText);
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('clipboard_unavailable');
+      }
+      await navigator.clipboard.writeText(outputText);
       setCopied(true);
+      const tokCount = compileResult?.stats?.compiled_tokens ?? estimateTokensQuick(outputText);
+      pushToast({
+        tone: 'ok',
+        title: '已复制编译结果',
+        description: `${countCodePoints(outputText)} 字 · ${tokCount} tok`,
+      });
       window.setTimeout(() => setCopied(false), 1500);
     } catch {
       setCopied(false);
+      pushToast({
+        tone: 'error',
+        title: '复制失败',
+        description: '当前环境不支持剪贴板写入，请手动选中文本复制。',
+      });
     }
   };
 
   const origTok = compileResult?.stats?.original_tokens ?? null;
   const compTok = compileResult?.stats?.compiled_tokens ?? null;
+  const deltaTok = origTok !== null && compTok !== null ? origTok - compTok : null;
   const savedPct =
     origTok !== null && compTok !== null && origTok > 0 ? ((1 - compTok / origTok) * 100).toFixed(1) : null;
 
@@ -650,6 +666,7 @@ export default function CompilerView({ health, authRevision, onOpenSettings }: C
           onClear={() => {
             writeLocalCompileHistory([]);
             setHistoryRecords([]);
+            pushToast({ tone: 'info', title: '已清空本地编译历史' });
           }}
         />
       )}
@@ -919,28 +936,46 @@ export default function CompilerView({ health, authRevision, onOpenSettings }: C
 
             {/* Telemetry strip on result */}
             {compileResult && origTok !== null && compTok !== null && (
-              <SpotlightCard className="!p-2.5">
-                <div className="grid grid-cols-3 gap-2 font-mono text-xs tabular-nums">
-                  <div>
-                    <div className="text-xs text-[var(--text-muted)]">Token 压缩</div>
-                    <div className="mt-0.5 text-[var(--text-primary)]">
-                      <CountUp to={origTok} duration={0.45} /> → <CountUp to={compTok} duration={0.45} />
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-xs text-[var(--text-muted)]">缩减比例</div>
-                    <div className="mt-0.5 text-[var(--status-ok)]">
-                      {savedPct !== null ? `${savedPct}%` : compileResult.stats.compression_ratio || '—'}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-xs text-[var(--text-muted)]">耗时 · 编码</div>
-                    <div className="mt-0.5 text-[var(--text-secondary)]">
-                      {compileResult.elapsed_ms} ms · {compileResult.stats.measurement_encoding || 'estimate'}
-                    </div>
+              <div className="grid grid-cols-2 gap-3 rounded-[4px] border-t border-[var(--border-subtle)] bg-[var(--bg-inset)] px-3 py-2 font-mono text-xs tabular-nums sm:grid-cols-4">
+                <div>
+                  <div className="text-xs text-[var(--text-muted)]">Token 压缩</div>
+                  <div className="mt-0.5 text-[var(--text-primary)]">
+                    <CountUp to={origTok} duration={0.45} /> → <CountUp to={compTok} duration={0.45} />
                   </div>
                 </div>
-              </SpotlightCard>
+                <div>
+                  <div className="text-xs text-[var(--text-muted)]">Token 净变化</div>
+                  <div
+                    className={`mt-0.5 ${
+                      deltaTok !== null && deltaTok > 0
+                        ? 'text-[var(--status-ok)]'
+                        : deltaTok !== null && deltaTok < 0
+                          ? 'text-[var(--status-warn)]'
+                          : 'text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    {deltaTok !== null
+                      ? deltaTok > 0
+                        ? `-${deltaTok} tok`
+                        : deltaTok < 0
+                          ? `+${Math.abs(deltaTok)} tok`
+                          : '0 tok'
+                      : '—'}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-[var(--text-muted)]">缩减比例</div>
+                  <div className="mt-0.5 text-[var(--status-ok)]">
+                    {savedPct !== null ? `${savedPct}%` : compileResult.stats.compression_ratio || '—'}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-[var(--text-muted)]">耗时 · 编码</div>
+                  <div className="mt-0.5 text-[var(--text-secondary)]">
+                    {compileResult.elapsed_ms} ms · {compileResult.stats.measurement_encoding || 'estimate'}
+                  </div>
+                </div>
+              </div>
             )}
 
             {showDiff && outputText ? (
@@ -949,6 +984,7 @@ export default function CompilerView({ health, authRevision, onOpenSettings }: C
                 compiled={outputText}
                 originalLabel="原文 Prompt"
                 compiledLabel="Babel 语义图输出"
+                className="!border-0 !rounded-[4px] !bg-[var(--bg-inset)]"
               />
             ) : (
               <textarea

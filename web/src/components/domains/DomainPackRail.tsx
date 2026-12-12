@@ -93,10 +93,10 @@ export default function DomainPackRail({
                 disabled={busy}
                 onClick={() => onSelectPack(pack.name)}
                 className={[
-                  'flex w-full flex-col gap-1 rounded-[4px] border px-2.5 py-2 text-left transition-colors',
+                  'flex w-full flex-col gap-1 rounded-[4px] border-l-2 px-2.5 py-2 text-left transition-colors',
                   active
-                    ? 'border-[var(--accent-primary)] bg-[var(--accent-tint)] text-[var(--text-primary)]'
-                    : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:border-[var(--border-hairline)] hover:bg-[var(--bg-surface-2)]',
+                    ? 'border-l-[var(--accent-primary)] bg-[var(--accent-tint)] text-[var(--text-primary)]'
+                    : 'border-l-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)]',
                 ].join(' ')}
               >
                 <div className="flex w-full items-center justify-between gap-2">

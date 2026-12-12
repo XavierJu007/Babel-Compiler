@@ -13,9 +13,18 @@ import ProfilePresetsSection, { type ProviderPreset } from '../components/settin
 import SystemControlsSection from '../components/settings/SystemControlsSection';
 import UpstreamUrlsSection from '../components/settings/UpstreamUrlsSection';
 import Button from '../components/ui/Button';
+import ConfirmDialog from '../components/ui/ConfirmDialog';
 import Skeleton from '../components/ui/Skeleton';
 import StatusTag from '../components/ui/StatusTag';
+import { useToast } from '../components/ui/ToastProvider';
 import type { ViewProps } from './ProxyView';
+
+type PendingSettingsConfirm =
+  | { kind: 'switch_profile'; targetName: string }
+  | { kind: 'create_profile' }
+  | { kind: 'delete_profile'; targetName: string }
+  | { kind: 'clear_cache'; cacheCount: number }
+  | { kind: 'shutdown' };
 
 const THEME_STORAGE_KEY = 'babel_theme';
 
@@ -119,6 +128,7 @@ function readThemeFromDocumentOrStorage(): ResolvedTheme {
 }
 
 export default function SettingsView({ health, authRevision }: ViewProps) {
+  const { pushToast } = useToast();
   const [config, setConfig] = useState<ConfigResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [selectedProfile, setSelectedProfile] = useState('');
@@ -136,6 +146,7 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
   const [statusBanner, setStatusBanner] = useState<{ tone: 'ok' | 'warn' | 'error'; text: string } | null>(null);
   const [hasAuthToken, setHasAuthToken] = useState(() => Boolean(getBabelAuthToken()));
   const [theme, setTheme] = useState<ResolvedTheme>(readThemeFromDocumentOrStorage);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingSettingsConfirm | null>(null);
 
   const configLoadSeqRef = useRef(0);
   const dirtyRef = useRef(false);
@@ -200,31 +211,47 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
       }
       return next;
     });
+    if (
+      patch.baseUrl !== undefined ||
+      patch.model !== undefined ||
+      patch.apiKey !== undefined ||
+      patch.disableThinking !== undefined ||
+      patch.reasoningEffort !== undefined
+    ) {
+      setProbeResult(null);
+      setProbeError('');
+    }
     setDirty(true);
   };
 
+  const executeSelectProfile = useCallback(
+    (name: string) => {
+      if (!config) return;
+      const prof = config.profiles[name];
+      if (!prof) return;
+      const { draft: hydrated, hadSelfLoop } = profileToDraft(name, prof);
+      setSelectedProfile(name);
+      setDraft(hydrated);
+      setSelfLoopWarning(hadSelfLoop);
+      setDirty(false);
+      setProbeResult(null);
+      setProbeError('');
+      setStatusBanner(null);
+      pushToast({ tone: 'info', title: `已切换到方案 [${name}]` });
+    },
+    [config, pushToast],
+  );
+
   const handleSelectProfile = (name: string) => {
     if (!config || isSubmitting) return;
-    if (dirtyRef.current && !window.confirm('当前方案有未保存更改，确定放弃并切换方案吗？')) {
+    if (dirtyRef.current) {
+      setPendingConfirm({ kind: 'switch_profile', targetName: name });
       return;
     }
-    const prof = config.profiles[name];
-    if (!prof) return;
-    const { draft: hydrated, hadSelfLoop } = profileToDraft(name, prof);
-    setSelectedProfile(name);
-    setDraft(hydrated);
-    setSelfLoopWarning(hadSelfLoop);
-    setDirty(false);
-    setProbeResult(null);
-    setProbeError('');
-    setStatusBanner(null);
+    executeSelectProfile(name);
   };
 
-  const handleCreateProfile = () => {
-    if (isSubmitting) return;
-    if (dirtyRef.current && !window.confirm('当前方案有未保存更改，确定放弃并新建方案吗？')) {
-      return;
-    }
+  const executeCreateProfile = useCallback(() => {
     const profiles = config?.profiles || {};
     let idx = 1;
     let candidate = 'custom';
@@ -238,6 +265,16 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
     setProbeResult(null);
     setProbeError('');
     setStatusBanner(null);
+    pushToast({ tone: 'info', title: `已创建新方案草稿 [${candidate}]` });
+  }, [config, pushToast]);
+
+  const handleCreateProfile = () => {
+    if (isSubmitting) return;
+    if (dirtyRef.current) {
+      setPendingConfirm({ kind: 'create_profile' });
+      return;
+    }
+    executeCreateProfile();
   };
 
   const handleDuplicateProfile = () => {
@@ -261,36 +298,44 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
     setDirty(true);
     setProbeResult(null);
     setProbeError('');
-    setStatusBanner({ tone: 'warn', text: `已复制为新草稿 [${candidate}]，请填好凭据后保存。` });
+    const msg = `已复制为新草稿 [${candidate}]，请填好凭据后保存。`;
+    setStatusBanner({ tone: 'warn', text: msg });
+    pushToast({ tone: 'info', title: `已复制方案 [${candidate}]`, description: '请填写 API Key 后保存。' });
   };
 
-  const handleDeleteProfile = async () => {
+  const executeDeleteProfile = useCallback(
+    async (target: string) => {
+      setIsSubmitting(true);
+      setStatusBanner(null);
+      try {
+        await apiClient.saveConfig({ action: 'delete', profile_name: target });
+        const refreshed = await apiClient.getConfig();
+        hydrateFromConfig(refreshed, refreshed.active_profile, true);
+        const msg = `已删除配置方案 [${target}]。`;
+        setStatusBanner({ tone: 'ok', text: msg });
+        pushToast({ tone: 'ok', title: `已删除方案 [${target}]` });
+      } catch (err) {
+        const msg = err instanceof Error ? `删除失败：${err.message}` : '删除失败';
+        setStatusBanner({ tone: 'error', text: msg });
+        pushToast({ tone: 'error', title: '删除方案失败', description: msg });
+      } finally {
+        setIsSubmitting(false);
+      }
+    },
+    [hydrateFromConfig, pushToast],
+  );
+
+  const handleDeleteProfile = () => {
     if (!config || isSubmitting) return;
     const target = selectedProfile;
     if (!target || !config.profiles[target]) return;
     if (Object.keys(config.profiles).length <= 1) {
-      setStatusBanner({ tone: 'error', text: '至少需要保留一个配置方案。' });
+      const msg = '至少需要保留一个配置方案。';
+      setStatusBanner({ tone: 'error', text: msg });
+      pushToast({ tone: 'error', title: '无法删除方案', description: msg });
       return;
     }
-    if (!window.confirm(`确定删除配置方案 [${target}] 吗？`)) {
-      return;
-    }
-
-    setIsSubmitting(true);
-    setStatusBanner(null);
-    try {
-      await apiClient.saveConfig({ action: 'delete', profile_name: target });
-      const refreshed = await apiClient.getConfig();
-      hydrateFromConfig(refreshed, refreshed.active_profile, true);
-      setStatusBanner({ tone: 'ok', text: `已删除配置方案 [${target}]。` });
-    } catch (err) {
-      setStatusBanner({
-        tone: 'error',
-        text: err instanceof Error ? `删除失败：${err.message}` : '删除失败',
-      });
-    } finally {
-      setIsSubmitting(false);
-    }
+    setPendingConfirm({ kind: 'delete_profile', targetName: target });
   };
 
   const handleApplyPreset = (preset: ProviderPreset) => {
@@ -333,8 +378,23 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
         reasoning_effort: draft.reasoningEffort,
       });
       setProbeResult(res);
+      if (res.ok) {
+        pushToast({
+          tone: 'ok',
+          title: '编译模型连通性正常',
+          description: `${res.detail} · ${res.latency_ms} ms`,
+        });
+      } else {
+        pushToast({
+          tone: 'error',
+          title: '编译模型连接失败',
+          description: res.detail || `HTTP ${res.status_code ?? 'error'}`,
+        });
+      }
     } catch (err) {
-      setProbeError(err instanceof Error ? err.message : '连接探测失败');
+      const msg = err instanceof Error ? err.message : '连接探测失败';
+      setProbeError(msg);
+      pushToast({ tone: 'error', title: '连接探测失败', description: msg });
     } finally {
       setTesting(false);
     }
@@ -357,10 +417,9 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
     const cacheDisc = parsePrice(draft.cacheReadDiscount);
 
     if ([compIn, compOut, consIn, cacheDisc].some(Number.isNaN) || cacheDisc > 1) {
-      setStatusBanner({
-        tone: 'error',
-        text: '费率参数必须为非负数字，且缓存读取折扣率须在 0 到 1 之间。',
-      });
+      const msg = '费率参数必须为非负数字，且缓存读取折扣率须在 0 到 1 之间。';
+      setStatusBanner({ tone: 'error', text: msg });
+      pushToast({ tone: 'error', title: '配置参数校验失败', description: msg });
       return;
     }
 
@@ -401,31 +460,28 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
       try {
         const refreshed = await apiClient.getConfig();
         hydrateFromConfig(refreshed, profileName, true);
-        setStatusBanner({ tone: 'ok', text: `方案 [${profileName}] 已保存并激活，回读校验一致。` });
+        const okMsg = `方案 [${profileName}] 已保存并激活，回读校验一致。`;
+        setStatusBanner({ tone: 'ok', text: okMsg });
+        pushToast({ tone: 'ok', title: `方案 [${profileName}] 已保存并激活`, description: '配置回读校验一致。' });
       } catch (verifyErr) {
         setDirty(true);
+        const verifyMsg = verifyErr instanceof Error ? verifyErr.message : '未知错误';
         setStatusBanner({
           tone: 'warn',
-          text: `配置已提交保存，但回读验证失败：${
-            verifyErr instanceof Error ? verifyErr.message : '未知错误'
-          }。已保留未保存标记，请刷新确认。`,
+          text: `配置已提交保存，但回读验证失败：${verifyMsg}。已保留未保存标记，请刷新确认。`,
         });
+        pushToast({ tone: 'warn', title: '保存后回读验证失败', description: verifyMsg });
       }
     } catch (err) {
-      setStatusBanner({
-        tone: 'error',
-        text: err instanceof Error ? `保存失败：${err.message}` : '保存失败',
-      });
+      const msg = err instanceof Error ? err.message : '未知错误';
+      setStatusBanner({ tone: 'error', text: `保存失败：${msg}` });
+      pushToast({ tone: 'error', title: '保存配置失败', description: msg });
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const handleClearCache = async () => {
-    if (clearingCache || isSubmitting) return;
-    if (!window.confirm('确定清空本地编译缓存、校验缓存与负缓存吗？不会影响已保存的密钥与方案。')) {
-      return;
-    }
+  const executeClearCache = useCallback(async () => {
     setClearingCache(true);
     try {
       const res = await apiClient.saveConfig({ action: 'clear_cache' });
@@ -439,24 +495,32 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
             }
           : prev,
       );
-      setStatusBanner({
-        tone: 'ok',
-        text: `已清空 ${res.cleared_entries ?? 0} 条磁盘编译缓存及内存校验缓存。`,
-      });
+      const cleared = res.cleared_entries ?? 0;
+      const msg = `已清空 ${cleared} 条磁盘编译缓存及内存校验缓存。`;
+      setStatusBanner({ tone: 'ok', text: msg });
+      pushToast({ tone: 'ok', title: '已清空本地缓存', description: msg });
     } catch (err) {
-      setStatusBanner({
-        tone: 'error',
-        text: err instanceof Error ? `清空缓存失败：${err.message}` : '清空缓存失败',
-      });
+      const msg = err instanceof Error ? err.message : '未知错误';
+      setStatusBanner({ tone: 'error', text: `清空缓存失败：${msg}` });
+      pushToast({ tone: 'error', title: '清空缓存失败', description: msg });
     } finally {
       setClearingCache(false);
     }
+  }, [pushToast]);
+
+  const handleClearCache = () => {
+    if (clearingCache || isSubmitting) return;
+    setPendingConfirm({
+      kind: 'clear_cache',
+      cacheCount: config?.cache_count ?? health?.cache?.entries ?? 0,
+    });
   };
 
   const handleApplyAuthToken = (token: string) => {
     const cleaned = setBabelAuthToken(token);
     setHasAuthToken(Boolean(cleaned));
     setStatusBanner({ tone: 'ok', text: '已将 BABEL_AUTH_TOKEN 写入当前会话并刷新配置。' });
+    pushToast({ tone: 'ok', title: '已应用会话管理令牌' });
     void loadConfig(selectedProfile || undefined, !dirty);
   };
 
@@ -464,6 +528,7 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
     clearBabelAuthToken();
     setHasAuthToken(false);
     setStatusBanner({ tone: 'warn', text: '已清除当前会话 BABEL_AUTH_TOKEN。' });
+    pushToast({ tone: 'warn', title: '已清除会话管理令牌' });
     void loadConfig(selectedProfile || undefined, !dirty);
   };
 
@@ -479,21 +544,52 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
     }
   };
 
-  const handleShutdown = async () => {
-    if (shuttingDown) return;
-    if (!window.confirm('确定安全停止当前本机 Babel 服务与透明代理吗？')) {
-      return;
-    }
+  const executeShutdown = useCallback(async () => {
     setShuttingDown(true);
     try {
       await apiClient.shutdown();
-      setStatusBanner({ tone: 'warn', text: '已向本地服务发送停止指令，连接即将断开。' });
+      const msg = '已向本地服务发送停止指令，连接即将断开。';
+      setStatusBanner({ tone: 'warn', text: msg });
+      pushToast({ tone: 'warn', title: '已发送停止服务指令', description: '本地代理与 Web 控制台即将退出。' });
     } catch (err) {
       setShuttingDown(false);
-      setStatusBanner({
-        tone: 'error',
-        text: err instanceof Error ? `关闭服务失败：${err.message}` : '关闭服务失败',
-      });
+      const msg = err instanceof Error ? err.message : '未知错误';
+      setStatusBanner({ tone: 'error', text: `关闭服务失败：${msg}` });
+      pushToast({ tone: 'error', title: '停止服务失败', description: msg });
+    }
+  }, [pushToast]);
+
+  const handleShutdown = () => {
+    if (shuttingDown) return;
+    setPendingConfirm({ kind: 'shutdown' });
+  };
+
+  const handleConfirmDialog = async () => {
+    const current = pendingConfirm;
+    if (!current) return;
+    if (current.kind === 'switch_profile') {
+      setPendingConfirm(null);
+      executeSelectProfile(current.targetName);
+      return;
+    }
+    if (current.kind === 'create_profile') {
+      setPendingConfirm(null);
+      executeCreateProfile();
+      return;
+    }
+    if (current.kind === 'delete_profile') {
+      await executeDeleteProfile(current.targetName);
+      setPendingConfirm(null);
+      return;
+    }
+    if (current.kind === 'clear_cache') {
+      await executeClearCache();
+      setPendingConfirm(null);
+      return;
+    }
+    if (current.kind === 'shutdown') {
+      await executeShutdown();
+      setPendingConfirm(null);
     }
   };
 
@@ -565,8 +661,45 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
             onProfileNameChange={(name) => updateDraft({ profileName: name })}
             onCreateProfile={handleCreateProfile}
             onDuplicateProfile={handleDuplicateProfile}
-            onDeleteProfile={() => void handleDeleteProfile()}
+            onDeleteProfile={handleDeleteProfile}
             onApplyPreset={handleApplyPreset}
+          />
+
+          {/* Role Separation Architectural Boundary */}
+          <div
+            className="babel-hairline-panel grid grid-cols-1 divide-y divide-[var(--border-hairline)] overflow-hidden md:grid-cols-2 md:divide-x md:divide-y-0"
+            aria-label="双角色架构边界说明"
+          >
+            <div className="space-y-1 bg-[var(--bg-surface)] px-4 py-3">
+              <div className="font-mono text-xs font-medium text-[var(--accent-cyan)]">
+                ROLE 1 · UPSTREAM PROVIDER ENDPOINTS
+              </div>
+              <div className="text-xs text-[var(--text-secondary)]">
+                客户端流量原本访问的官方或中转站地址（Anthropic / OpenAI / Gemini）；客户端自有 API Key 原样透传，计费渠道不变。
+              </div>
+            </div>
+            <div className="space-y-1 bg-[var(--bg-surface)] px-4 py-3">
+              <div className="font-mono text-xs font-medium text-[var(--accent-primary)]">
+                ROLE 2 · COMPILER / AUDIT MODEL
+              </div>
+              <div className="text-xs text-[var(--text-secondary)]">
+                可选的廉价 OpenAI 兼容模型，仅在后台执行提示词语义重写与对照校验（独立 Key；留空仍支持 &lt;1ms 本地无损压实）。
+              </div>
+            </div>
+          </div>
+
+          <UpstreamUrlsSection
+            upstreamAnthropic={draft.upstreamAnthropic}
+            upstreamOpenAI={draft.upstreamOpenAI}
+            upstreamGemini={draft.upstreamGemini}
+            upstreamUrl={draft.upstreamUrl}
+            compilerBaseUrl={draft.baseUrl}
+            compilerInputPrice={draft.compilerInputPrice}
+            compilerOutputPrice={draft.compilerOutputPrice}
+            consumerInputPrice={draft.consumerInputPrice}
+            cacheReadDiscount={draft.cacheReadDiscount}
+            busy={isSubmitting}
+            onChange={(patch) => updateDraft(patch)}
           />
 
           <ModelConnectivitySection
@@ -601,19 +734,6 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
             onChange={(patch) => updateDraft(patch)}
           />
 
-          <UpstreamUrlsSection
-            upstreamAnthropic={draft.upstreamAnthropic}
-            upstreamOpenAI={draft.upstreamOpenAI}
-            upstreamGemini={draft.upstreamGemini}
-            upstreamUrl={draft.upstreamUrl}
-            compilerInputPrice={draft.compilerInputPrice}
-            compilerOutputPrice={draft.compilerOutputPrice}
-            consumerInputPrice={draft.consumerInputPrice}
-            cacheReadDiscount={draft.cacheReadDiscount}
-            busy={isSubmitting}
-            onChange={(patch) => updateDraft(patch)}
-          />
-
           <SystemControlsSection
             cacheCount={config?.cache_count ?? health?.cache?.entries ?? 0}
             cacheBytes={config?.cache_bytes ?? health?.cache?.bytes ?? 0}
@@ -623,11 +743,11 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
             theme={theme}
             shuttingDown={shuttingDown}
             busy={isSubmitting}
-            onClearCache={() => void handleClearCache()}
+            onClearCache={handleClearCache}
             onApplyAuthToken={handleApplyAuthToken}
             onClearAuthToken={handleClearAuthToken}
             onThemeChange={handleThemeChange}
-            onShutdown={() => void handleShutdown()}
+            onShutdown={handleShutdown}
           />
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-3">
@@ -647,6 +767,60 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
           </div>
         </>
       )}
+
+      <ConfirmDialog
+        open={pendingConfirm !== null}
+        title={
+          pendingConfirm?.kind === 'switch_profile'
+            ? `放弃修改并切换到方案 [${pendingConfirm.targetName}]？`
+            : pendingConfirm?.kind === 'create_profile'
+              ? '放弃修改并新建方案？'
+              : pendingConfirm?.kind === 'delete_profile'
+                ? `删除配置方案 [${pendingConfirm.targetName}]？`
+                : pendingConfirm?.kind === 'clear_cache'
+                  ? '清空本地编译与校验缓存？'
+                  : '停止本机 Babel 服务与透明代理？'
+        }
+        description={
+          pendingConfirm?.kind === 'switch_profile' || pendingConfirm?.kind === 'create_profile'
+            ? '当前方案存在未保存的更改。继续操作将丢失这些未保存编辑。'
+            : pendingConfirm?.kind === 'delete_profile'
+              ? '删除后将从配置文件中移除该方案，操作不可撤销。'
+              : pendingConfirm?.kind === 'clear_cache'
+                ? `将清空当前 ${pendingConfirm.cacheCount.toLocaleString()} 条磁盘编译缓存、内存校验缓存与负缓存。已保存的密钥与方案不受影响。`
+                : '将向本地 Babel 进程发送安全停止指令，代理端口与 Web 控制台连接将立即断开。'
+        }
+        confirmLabel={
+          pendingConfirm?.kind === 'delete_profile'
+            ? '确认删除'
+            : pendingConfirm?.kind === 'clear_cache'
+              ? '确认清空'
+              : pendingConfirm?.kind === 'shutdown'
+                ? '确认停止服务'
+                : '放弃并继续'
+        }
+        cancelLabel={
+          pendingConfirm?.kind === 'switch_profile' || pendingConfirm?.kind === 'create_profile'
+            ? '保留编辑'
+            : '取消'
+        }
+        variant="danger"
+        loading={
+          pendingConfirm?.kind === 'delete_profile'
+            ? isSubmitting
+            : pendingConfirm?.kind === 'clear_cache'
+              ? clearingCache
+              : pendingConfirm?.kind === 'shutdown'
+                ? shuttingDown
+                : false
+        }
+        onConfirm={() => void handleConfirmDialog()}
+        onCancel={() => {
+          if (!isSubmitting && !clearingCache && !shuttingDown) {
+            setPendingConfirm(null);
+          }
+        }}
+      />
     </section>
   );
 }

@@ -54,28 +54,25 @@ function renderStageRow(stage: ValidationStage) {
   const hasDetails = (stage.issues && stage.issues.length > 0) || Boolean(stage.reading);
 
   return (
-    <div
-      key={stage.name}
-      className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-2.5 py-2"
-    >
+    <div key={stage.name} className="px-2.5 py-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 min-w-0">
           <StatusTag tone={statusMeta.tone} label={statusMeta.label} />
-          <span className="text-xs font-medium text-[var(--text-primary)]">
+          <span className="truncate text-xs font-medium text-[var(--text-primary)]">
             {STAGE_LABELS[stage.name] || stage.name}
           </span>
         </div>
-        <div className="flex items-center gap-2 font-mono text-xs text-[var(--text-muted)] tabular-nums">
+        <div className="flex items-center gap-3 font-mono text-xs text-[var(--text-muted)] tabular-nums">
           {stage.model && <span>{stage.model}</span>}
           {typeof stage.duration_ms === 'number' && Number.isFinite(stage.duration_ms) && (
-            <span>{stage.duration_ms} ms</span>
+            <span className="text-[var(--text-secondary)]">{stage.duration_ms} ms</span>
           )}
           <span>{stage.policy_version}</span>
         </div>
       </div>
 
       {hasDetails && (
-        <details className="mt-2">
+        <details className="mt-1.5">
           <summary className="inline-flex items-center gap-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
             <ChevronDown className="h-3 w-3" aria-hidden="true" />
             <span>查看阶段明细</span>
@@ -89,7 +86,7 @@ function renderStageRow(stage: ValidationStage) {
               </ul>
             )}
             {stage.reading && (
-              <pre className="m-0 max-h-48 overflow-auto rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 font-mono text-xs text-[var(--text-secondary)] whitespace-pre-wrap break-words">
+              <pre className="m-0 max-h-48 overflow-auto rounded-[4px] bg-[var(--bg-surface)] p-2 font-mono text-xs text-[var(--text-secondary)] whitespace-pre-wrap break-words">
                 {JSON.stringify(stage.reading, null, 2)}
               </pre>
             )}
@@ -114,6 +111,12 @@ export default function ValidationBreakdown({
   const method = validation?.method || 'none';
   const tone: StatusTone =
     status === 'passed' ? 'ok' : status === 'failed' || status === 'error' ? 'error' : 'neutral';
+  const accentBorder =
+    status === 'passed'
+      ? 'border-l-[var(--status-ok)]'
+      : status === 'failed' || status === 'error'
+        ? 'border-l-[var(--status-error)]'
+        : 'border-l-[var(--border-strong)]';
 
   const methodLabel = METHOD_LABELS[method] || method;
   const statusBadgeLabel =
@@ -136,7 +139,7 @@ export default function ValidationBreakdown({
       role="status"
       aria-live="polite"
       data-validation-status={status}
-      className="babel-hairline-panel space-y-2.5 p-3"
+      className={`space-y-2.5 rounded-[4px] border-t border-[var(--border-hairline)] border-l-2 ${accentBorder} bg-[var(--bg-inset)] p-3`}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
@@ -155,7 +158,7 @@ export default function ValidationBreakdown({
           <StatusTag tone={tone} label={statusBadgeLabel} />
         </div>
         <div className="flex items-center gap-2">
-          <span className="font-mono text-xs text-[var(--text-muted)]">
+          <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
             {validation?.policy_version || 'semantic-gate-v2'}
           </span>
           {showSettingsAction && onOpenSettings && (
@@ -173,7 +176,7 @@ export default function ValidationBreakdown({
       <p className="m-0 text-xs leading-relaxed text-[var(--text-secondary)]">{explanation}</p>
 
       {detailMessage && (
-        <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] whitespace-pre-wrap break-words">
+        <div className="rounded-[4px] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] whitespace-pre-wrap break-words">
           {detailMessage}
         </div>
       )}
@@ -187,9 +190,11 @@ export default function ValidationBreakdown({
       )}
 
       {stages.length > 0 && (
-        <div className="space-y-1.5 pt-1">
+        <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2">
           <div className="font-mono text-xs text-[var(--text-muted)]">校验阶段明细</div>
-          <div className="space-y-1.5">{stages.map(renderStageRow)}</div>
+          <div className="divide-y divide-[var(--border-subtle)] rounded-[4px] bg-[var(--bg-surface)]/70">
+            {stages.map(renderStageRow)}
+          </div>
         </div>
       )}
     </div>

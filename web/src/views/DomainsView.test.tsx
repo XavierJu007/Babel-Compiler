@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiClient } from '../api/client';
 import type { DomainsResponse, HealthResponse } from '../api/types';
+import { ToastProvider } from '../components/ui/ToastProvider';
 import DomainsView from './DomainsView';
 
 const MOCK_HEALTH = null as HealthResponse | null;
@@ -159,11 +160,15 @@ describe('DomainsView', () => {
     expect(getSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('guards unsaved edits with dirty confirmation before switching/reloading and supports entry CRUD', async () => {
+  it('guards unsaved edits with ConfirmDialog before switching/reloading and supports entry CRUD', async () => {
     vi.spyOn(apiClient, 'getDomains').mockResolvedValue(INITIAL_DOMAINS);
-    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const windowConfirmSpy = vi.spyOn(window, 'confirm');
 
-    render(<DomainsView health={MOCK_HEALTH} authRevision={0} />);
+    render(
+      <ToastProvider>
+        <DomainsView health={MOCK_HEALTH} authRevision={0} />
+      </ToastProvider>,
+    );
     await waitFor(() => {
       expect((screen.getByLabelText('标准术语') as HTMLInputElement).value).toBe('验证测试不变量');
     });
@@ -172,9 +177,14 @@ describe('DomainsView', () => {
     fireEvent.change(screen.getByLabelText('标准术语'), { target: { value: '已修改但未保存的术语' } });
     expect(screen.getByText('未保存修改')).toBeInTheDocument();
 
-    // Try switching pack -> confirm returns false -> keeps current dirty draft!
+    // Try switching pack -> opens ConfirmDialog -> clicking 保留编辑 keeps current dirty draft!
     fireEvent.click(screen.getByRole('button', { name: /应用安全/ }));
-    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(windowConfirmSpy).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(screen.getByText('放弃未保存的领域修改？')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '保留编辑' }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect((screen.getByLabelText('领域标识') as HTMLInputElement).value).toBe('coding-agent');
     expect((screen.getByLabelText('标准术语') as HTMLInputElement).value).toBe('已修改但未保存的术语');
 
@@ -184,10 +194,65 @@ describe('DomainsView', () => {
     fireEvent.click(screen.getByRole('button', { name: '删除当前词条' }));
     expect(screen.getByText('词条工作区 (1)')).toBeInTheDocument();
 
-    // Confirm true allows switching cleanly
-    confirmSpy.mockReturnValue(true);
+    // Confirming 放弃并继续 switches cleanly
     fireEvent.click(screen.getByRole('button', { name: /应用安全/ }));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '放弃并继续' }));
     expect((screen.getByLabelText('领域标识') as HTMLInputElement).value).toBe('security');
+  });
+
+  it('supports ConfirmDialog for delete overlay, Cmd/Ctrl+S save, and ToastProvider feedback', async () => {
+    vi.spyOn(apiClient, 'getDomains').mockResolvedValue(INITIAL_DOMAINS);
+    const mutateSpy = vi.spyOn(apiClient, 'mutateDomain').mockResolvedValue(INITIAL_DOMAINS);
+
+    render(
+      <ToastProvider>
+        <DomainsView health={MOCK_HEALTH} authRevision={0} />
+      </ToastProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /应用安全/ })).toBeInTheDocument();
+    });
+
+    // Validation error toast on blank name
+    fireEvent.click(screen.getByRole('button', { name: '新建' }));
+    await waitFor(() => {
+      expect(screen.getByText('已创建新领域草稿')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: '保存并加载领域' }));
+    await waitFor(() => {
+      expect(screen.getByText('词典校验未通过')).toBeInTheDocument();
+    });
+
+    // Switch back cleanly (discard via ConfirmDialog)
+    fireEvent.click(screen.getByRole('button', { name: /应用安全/ }));
+    fireEvent.click(screen.getByRole('button', { name: '放弃并继续' }));
+    expect((screen.getByLabelText('领域标识') as HTMLInputElement).value).toBe('security');
+
+    // Keyboard Ctrl+S saves pack and triggers toast
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    await waitFor(() => {
+      expect(mutateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'save',
+          scope: 'workspace',
+        }),
+      );
+      expect(screen.getByText('领域 [security] 已保存')).toBeInTheDocument();
+    });
+
+    // Delete overlay opens ConfirmDialog and shows toast on confirm
+    fireEvent.click(screen.getByRole('button', { name: '删除工作区覆盖' }));
+    expect(screen.getByText('删除 [security] 的工作区覆盖？')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await waitFor(() => {
+      expect(mutateSpy).toHaveBeenCalledWith({
+        action: 'delete',
+        scope: 'workspace',
+        name: 'security',
+      });
+      expect(screen.getByText('已删除 [security] 的工作区覆盖')).toBeInTheDocument();
+    });
   });
 
   it('hides editor cleanly when no draft exists', async () => {

@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiClient, clearBabelAuthToken } from '../api/client';
 import type { ConfigResponse, HealthResponse } from '../api/types';
+import { ToastProvider } from '../components/ui/ToastProvider';
 import SettingsView from './SettingsView';
 
 const MOCK_HEALTH = null as HealthResponse | null;
@@ -219,5 +220,125 @@ describe('SettingsView', () => {
       expect(sessionStorage.getItem('babel_auth_token')).toBe('tok-xyz');
       expect(screen.getByText(/已将 BABEL_AUTH_TOKEN 写入当前会话/)).toBeInTheDocument();
     });
+  });
+
+  it('visually separates Upstream Provider Endpoints vs Compiler Model with status badges', async () => {
+    vi.spyOn(apiClient, 'getConfig').mockResolvedValue(BASE_CONFIG);
+    vi.spyOn(apiClient, 'testConfig').mockResolvedValue({
+      ok: true,
+      detail: '200 OK',
+      latency_ms: 42,
+      status_code: 200,
+      target_url: 'https://api.openai.com/v1/chat/completions',
+      model: 'gpt-4o-mini',
+    });
+
+    render(
+      <ToastProvider>
+        <SettingsView health={MOCK_HEALTH} authRevision={0} />
+      </ToastProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByText('ROLE 1 · UPSTREAM PROVIDER ENDPOINTS').length).toBeGreaterThanOrEqual(1);
+      expect(screen.getAllByText('ROLE 2 · COMPILER / AUDIT MODEL').length).toBeGreaterThanOrEqual(1);
+    });
+
+    // Main profile has all 3 upstreams configured and compiler untested initially
+    expect(screen.getByText('Configured (3/3)')).toBeInTheDocument();
+    expect(screen.getByText('Untested')).toBeInTheDocument();
+
+    // Running probe upgrades compiler badge to Configured + shows toast
+    fireEvent.click(screen.getByRole('button', { name: '测试连通性' }));
+    await waitFor(() => {
+      expect(screen.getByText('编译模型连通性正常')).toBeInTheDocument();
+    });
+
+    // Clearing OpenAI upstream while compiler baseUrl is set triggers Fallback risk
+    fireEvent.change(screen.getByLabelText('OpenAI 上游地址'), { target: { value: '' } });
+    expect(screen.getAllByText('Fallback risk').length).toBeGreaterThanOrEqual(1);
+
+    // Switching to unkeyed-reader (after confirming discard) shows Missing badges
+    fireEvent.change(screen.getByLabelText('选择已有方案'), { target: { value: 'unkeyed-reader' } });
+    fireEvent.click(screen.getByRole('button', { name: '放弃并继续' }));
+    await waitFor(() => {
+      expect(screen.getByText('已切换到方案 [unkeyed-reader]')).toBeInTheDocument();
+      expect(screen.getAllByText('Missing').length).toBeGreaterThanOrEqual(2);
+    });
+  });
+
+  it('replaces all 5 window.confirm prompts with ConfirmDialog and dispatches ToastProvider notifications', async () => {
+    const windowConfirmSpy = vi.spyOn(window, 'confirm');
+    vi.spyOn(apiClient, 'getConfig').mockResolvedValue(BASE_CONFIG);
+    const saveSpy = vi.spyOn(apiClient, 'saveConfig').mockResolvedValue({
+      status: 'ok',
+      cleared_entries: 14,
+      cache_count: 0,
+      cache_bytes: 0,
+    });
+    const shutdownSpy = vi.spyOn(apiClient, 'shutdown').mockResolvedValue({ status: 'shutting_down' });
+
+    render(
+      <ToastProvider>
+        <SettingsView health={MOCK_HEALTH} authRevision={0} />
+      </ToastProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByLabelText('编译模型名称')).toBeInTheDocument();
+    });
+
+    // Make draft dirty
+    fireEvent.change(screen.getByLabelText('编译模型名称'), { target: { value: 'dirty-model' } });
+
+    // 1) Switch dirty profile -> ConfirmDialog -> cancel keeps dirty draft
+    fireEvent.change(screen.getByLabelText('选择已有方案'), { target: { value: 'healthy-backup' } });
+    expect(screen.getByText('放弃修改并切换到方案 [healthy-backup]？')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '保留编辑' }));
+    expect((screen.getByLabelText('编译模型名称') as HTMLInputElement).value).toBe('dirty-model');
+
+    // 2) Create new dirty profile -> ConfirmDialog -> confirm creates draft & toast
+    fireEvent.click(screen.getByRole('button', { name: '新建方案' }));
+    expect(screen.getByText('放弃修改并新建方案？')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '放弃并继续' }));
+    await waitFor(() => {
+      expect(screen.getByText(/已创建新方案草稿/)).toBeInTheDocument();
+    });
+
+    // Switch cleanly to healthy-backup (discard new dirty draft)
+    fireEvent.change(screen.getByLabelText('选择已有方案'), { target: { value: 'healthy-backup' } });
+    fireEvent.click(screen.getByRole('button', { name: '放弃并继续' }));
+    await waitFor(() => {
+      expect(screen.getByText('已切换到方案 [healthy-backup]')).toBeInTheDocument();
+    });
+
+    // 3) Delete profile -> ConfirmDialog -> confirm calls delete & toast
+    fireEvent.click(screen.getByRole('button', { name: '删除方案' }));
+    expect(screen.getByText('删除配置方案 [healthy-backup]？')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    await waitFor(() => {
+      expect(saveSpy).toHaveBeenCalledWith({ action: 'delete', profile_name: 'healthy-backup' });
+      expect(screen.getByText('已删除方案 [healthy-backup]')).toBeInTheDocument();
+    });
+
+    // 4) Clear cache -> ConfirmDialog -> confirm calls clear_cache & toast
+    fireEvent.click(screen.getByRole('button', { name: '清空缓存' }));
+    expect(screen.getByText('清空本地编译与校验缓存？')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '确认清空' }));
+    await waitFor(() => {
+      expect(saveSpy).toHaveBeenCalledWith({ action: 'clear_cache' });
+      expect(screen.getByText('已清空本地缓存')).toBeInTheDocument();
+    });
+
+    // 5) Shutdown service -> ConfirmDialog -> confirm calls shutdown & toast
+    fireEvent.click(screen.getByRole('button', { name: '关闭服务' }));
+    expect(screen.getByText('停止本机 Babel 服务与透明代理？')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '确认停止服务' }));
+    await waitFor(() => {
+      expect(shutdownSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByText('已发送停止服务指令')).toBeInTheDocument();
+    });
+
+    expect(windowConfirmSpy).not.toHaveBeenCalled();
   });
 });

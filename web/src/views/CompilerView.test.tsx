@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiClient, BabelApiError } from '../api/client';
 import type { CompileResp, DomainsResponse, HealthResponse, PromptAnalysis } from '../api/types';
+import { ToastProvider } from '../components/ui/ToastProvider';
 import CompilerView from './CompilerView';
 
 const MOCK_HEALTH: HealthResponse = {
@@ -319,5 +320,46 @@ describe('CompilerView', () => {
     expect(screen.getByText(/777 tok/)).toBeInTheDocument();
     expect(screen.queryByText(/111 tok/)).not.toBeInTheDocument();
     expect(screen.queryByText('STALE_ANALYSIS_REASON')).not.toBeInTheDocument();
+  });
+
+  it('shows copy-to-clipboard toast via ToastProvider and toggles DiffViewer side-by-side / unified modes', async () => {
+    vi.spyOn(apiClient, 'compileStream').mockResolvedValue(makeCompileResp('compiled short graph'));
+    const writeTextSpy = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: writeTextSpy },
+    });
+
+    render(
+      <ToastProvider>
+        <CompilerView health={MOCK_HEALTH} authRevision={0} />
+      </ToastProvider>,
+    );
+
+    const input = screen.getByLabelText('原文 Prompt');
+    fireEvent.change(input, { target: { value: 'Original line one\nOriginal line two' } });
+    fireEvent.click(screen.getByRole('button', { name: '编译' }));
+
+    await waitFor(() => {
+      expect((screen.getByLabelText('Babel 语义图输出') as HTMLTextAreaElement).value).toBe('compiled short graph');
+    });
+
+    // Token delta & validation breakdown visible
+    expect(screen.getByText('-55 tok')).toBeInTheDocument();
+    expect(screen.getByText(/420 ms/)).toBeInTheDocument();
+    expect(screen.getByText('语义门禁校验')).toBeInTheDocument();
+
+    // Copy triggers toast
+    fireEvent.click(screen.getByRole('button', { name: '复制' }));
+    await waitFor(() => {
+      expect(writeTextSpy).toHaveBeenCalledWith('compiled short graph');
+      expect(screen.getByText('已复制编译结果')).toBeInTheDocument();
+    });
+
+    // DiffViewer toggles side-by-side / unified
+    fireEvent.click(screen.getByRole('button', { name: /Diff 对比/ }));
+    expect(screen.getByText(/对比视图 · 并排对照/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '统一' }));
+    expect(screen.getByText(/对比视图 · 统一差异/)).toBeInTheDocument();
   });
 });

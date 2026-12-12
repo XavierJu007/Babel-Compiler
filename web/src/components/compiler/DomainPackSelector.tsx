@@ -56,7 +56,7 @@ export default function DomainPackSelector({
       {warning && (
         <div
           role="status"
-          className="flex items-start gap-2 rounded-[4px] border border-[var(--status-warn)] bg-[var(--status-warn-tint)] px-2.5 py-2 text-xs text-[var(--status-warn)]"
+          className="flex items-start gap-2 rounded-[4px] border-l-2 border-l-[var(--status-warn)] bg-[var(--status-warn-tint)] px-2.5 py-2 text-xs text-[var(--status-warn)]"
         >
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <div className="min-w-0 whitespace-pre-wrap break-words">{warning}</div>
@@ -66,7 +66,7 @@ export default function DomainPackSelector({
       {error && (
         <div
           role="alert"
-          className="flex items-start gap-2 rounded-[4px] border border-[var(--status-error)] bg-[var(--status-error-tint)] px-2.5 py-2 text-xs text-[var(--status-error)]"
+          className="flex items-start gap-2 rounded-[4px] border-l-2 border-l-[var(--status-error)] bg-[var(--status-error-tint)] px-2.5 py-2 text-xs text-[var(--status-error)]"
         >
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span>{error}</span>

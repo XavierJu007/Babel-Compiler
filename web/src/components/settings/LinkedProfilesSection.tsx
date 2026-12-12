@@ -76,7 +76,7 @@ export default function LinkedProfilesSection({
       {selfLoopWarning && (
         <div
           role="alert"
-          className="flex items-start gap-2 rounded-[4px] border border-[var(--status-warn)] bg-[var(--status-warn-tint)] px-3 py-2 text-xs text-[var(--status-warn)]"
+          className="flex items-start gap-2 rounded-[4px] border-l-2 border-l-[var(--status-warn)] bg-[var(--status-warn-tint)] px-3 py-2 text-xs text-[var(--status-warn)]"
         >
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span>检测到已保存配置存在自循环 fallback_profile，已自动清除以防止死循环故障转移。</span>

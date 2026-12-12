@@ -5,9 +5,15 @@ import type { DomainEntry, DomainPack, DomainSymbol, DomainsResponse } from '../
 import DomainPackEditor, { type DomainScope } from '../components/domains/DomainPackEditor';
 import DomainPackRail from '../components/domains/DomainPackRail';
 import Button from '../components/ui/Button';
+import ConfirmDialog from '../components/ui/ConfirmDialog';
 import EmptyState from '../components/ui/EmptyState';
 import StatusTag from '../components/ui/StatusTag';
+import { useToast } from '../components/ui/ToastProvider';
 import type { ViewProps } from './ProxyView';
+
+type PendingDomainConfirm =
+  | { kind: 'discard'; action: { type: 'select'; name: string } | { type: 'new' } | { type: 'reload' } }
+  | { kind: 'delete'; targetName: string; targetScope: DomainScope };
 
 function clonePack(pack: DomainPack): DomainPack {
   return JSON.parse(JSON.stringify(pack)) as DomainPack;
@@ -72,6 +78,7 @@ function validateDraft(pack: DomainPack, publicSymbols: DomainSymbol[]): string 
 }
 
 export default function DomainsView({ authRevision }: ViewProps) {
+  const { pushToast } = useToast();
   const [packs, setPacks] = useState<DomainPack[]>([]);
   const [publicSymbols, setPublicSymbols] = useState<DomainSymbol[]>([]);
   const [backendWarning, setBackendWarning] = useState('');
@@ -88,14 +95,19 @@ export default function DomainsView({ authRevision }: ViewProps) {
   const [entryIndex, setEntryIndex] = useState(0);
   const [dirty, setDirty] = useState(false);
   const [isCopyDraft, setIsCopyDraft] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingDomainConfirm | null>(null);
 
   const domainLoadSeqRef = useRef(0);
   const draftRef = useRef<DomainPack | null>(null);
   const dirtyRef = useRef(false);
+  const mutatingRef = useRef(false);
+  const pendingConfirmRef = useRef<PendingDomainConfirm | null>(null);
   const editingOriginNameRef = useRef('');
 
   draftRef.current = draft;
   dirtyRef.current = dirty;
+  mutatingRef.current = mutating;
+  pendingConfirmRef.current = pendingConfirm;
   editingOriginNameRef.current = editingOriginName;
 
   const selectPackIntoEditor = useCallback((pack: DomainPack, originName = pack.name) => {
@@ -147,41 +159,33 @@ export default function DomainsView({ authRevision }: ViewProps) {
         applyDomainsResponse(resp, preferredName, !draftRef.current);
       } catch (err) {
         if (seq !== domainLoadSeqRef.current) return;
-        setStatusMessage({
-          tone: 'error',
-          text: err instanceof Error ? err.message : '加载领域词典失败',
-        });
+        const msg = err instanceof Error ? err.message : '加载领域词典失败';
+        setStatusMessage({ tone: 'error', text: msg });
+        pushToast({ tone: 'error', title: '加载领域词典失败', description: msg });
       } finally {
         if (seq === domainLoadSeqRef.current) {
           setLoading(false);
         }
       }
     },
-    [applyDomainsResponse],
+    [applyDomainsResponse, pushToast],
   );
 
   useEffect(() => {
     void loadDomains();
   }, [loadDomains, authRevision]);
 
-  const confirmDiscardIfDirty = useCallback((): boolean => {
-    if (!dirtyRef.current) return true;
-    return window.confirm('当前领域有未保存的修改。确定放弃这些修改并继续吗？');
-  }, []);
+  const executeSelectPack = useCallback(
+    (name: string) => {
+      const pack = packs.find((item) => item.name === name);
+      if (!pack) return;
+      setStatusMessage(null);
+      selectPackIntoEditor(pack, pack.name);
+    },
+    [packs, selectPackIntoEditor],
+  );
 
-  const handleSelectPack = (name: string) => {
-    if (mutating) return;
-    if (name === editingOriginName && !dirty) return;
-    if (!confirmDiscardIfDirty()) return;
-    const pack = packs.find((item) => item.name === name);
-    if (!pack) return;
-    setStatusMessage(null);
-    selectPackIntoEditor(pack, pack.name);
-  };
-
-  const handleNewPack = () => {
-    if (mutating) return;
-    if (!confirmDiscardIfDirty()) return;
+  const executeNewPack = useCallback(() => {
     setStatusMessage(null);
     setDraft({
       schema_version: 1,
@@ -196,6 +200,46 @@ export default function DomainsView({ authRevision }: ViewProps) {
     setEntryIndex(0);
     setDirty(true);
     setIsCopyDraft(false);
+    pushToast({ tone: 'info', title: '已创建新领域草稿', description: '请填写领域标识、名称与至少一个词条。' });
+  }, [pushToast]);
+
+  const executeReloadFromDisk = useCallback(async () => {
+    const seq = ++domainLoadSeqRef.current;
+    setMutating(true);
+    setStatusMessage({ tone: 'info', text: '正在从磁盘重载领域库…' });
+    try {
+      const resp = await apiClient.mutateDomain({ action: 'reload' });
+      if (seq !== domainLoadSeqRef.current) return;
+      applyDomainsResponse(resp, editingOriginNameRef.current, true);
+      setStatusMessage({ tone: 'ok', text: '领域库已从磁盘重载。' });
+      pushToast({ tone: 'ok', title: '领域库已从磁盘重载', description: `共加载 ${resp.domains?.length ?? 0} 个词包` });
+    } catch (err) {
+      if (seq !== domainLoadSeqRef.current) return;
+      const msg = err instanceof Error ? err.message : '未知错误';
+      setStatusMessage({ tone: 'error', text: `重载失败：${msg}` });
+      pushToast({ tone: 'error', title: '磁盘重载失败', description: msg });
+    } finally {
+      setMutating(false);
+    }
+  }, [applyDomainsResponse, pushToast]);
+
+  const handleSelectPack = (name: string) => {
+    if (mutating) return;
+    if (name === editingOriginName && !dirty) return;
+    if (dirtyRef.current) {
+      setPendingConfirm({ kind: 'discard', action: { type: 'select', name } });
+      return;
+    }
+    executeSelectPack(name);
+  };
+
+  const handleNewPack = () => {
+    if (mutating) return;
+    if (dirtyRef.current) {
+      setPendingConfirm({ kind: 'discard', action: { type: 'new' } });
+      return;
+    }
+    executeNewPack();
   };
 
   const handleCopyPack = () => {
@@ -219,41 +263,32 @@ export default function DomainsView({ authRevision }: ViewProps) {
     setEntryIndex(0);
     setDirty(true);
     setIsCopyDraft(true);
-    setStatusMessage({ tone: 'info', text: '已生成新副本草稿，请确认领域标识与保存位置后保存。' });
+    const msg = '已生成新副本草稿，请确认领域标识与保存位置后保存。';
+    setStatusMessage({ tone: 'info', text: msg });
+    pushToast({ tone: 'info', title: `已生成副本草稿 [${copied.name}]`, description: msg });
   };
 
-  const handleReloadFromDisk = async () => {
+  const handleReloadFromDisk = () => {
     if (mutating) return;
-    if (!confirmDiscardIfDirty()) return;
-
-    const seq = ++domainLoadSeqRef.current;
-    setMutating(true);
-    setStatusMessage({ tone: 'info', text: '正在从磁盘重载领域库…' });
-    try {
-      const resp = await apiClient.mutateDomain({ action: 'reload' });
-      if (seq !== domainLoadSeqRef.current) return;
-      applyDomainsResponse(resp, editingOriginName, true);
-      setStatusMessage({ tone: 'ok', text: '领域库已从磁盘重载。' });
-    } catch (err) {
-      if (seq !== domainLoadSeqRef.current) return;
-      setStatusMessage({
-        tone: 'error',
-        text: err instanceof Error ? `重载失败：${err.message}` : '重载失败',
-      });
-    } finally {
-      setMutating(false);
+    if (dirtyRef.current) {
+      setPendingConfirm({ kind: 'discard', action: { type: 'reload' } });
+      return;
     }
+    void executeReloadFromDisk();
   };
 
-  const handleSavePack = async () => {
+  const handleSavePack = useCallback(async () => {
     if (!draft || mutating) return;
     const validationErr = validateDraft(draft, publicSymbols);
     if (validationErr) {
       setStatusMessage({ tone: 'error', text: validationErr });
+      pushToast({ tone: 'error', title: '词典校验未通过', description: validationErr });
       return;
     }
     if (isCopyDraft && packs.some((p) => p.name === draft.name.trim())) {
-      setStatusMessage({ tone: 'error', text: '复制的新词典须使用未占用的领域标识。' });
+      const dupMsg = '复制的新词典须使用未占用的领域标识。';
+      setStatusMessage({ tone: 'error', text: dupMsg });
+      pushToast({ tone: 'error', title: '领域标识冲突', description: dupMsg });
       return;
     }
 
@@ -277,16 +312,20 @@ export default function DomainsView({ authRevision }: ViewProps) {
       if (seq !== domainLoadSeqRef.current) return;
       applyDomainsResponse(resp, payloadPack.name, true);
       setStatusMessage({ tone: 'ok', text: `领域 [${payloadPack.name}] 已保存并加载。` });
+      pushToast({
+        tone: 'ok',
+        title: `领域 [${payloadPack.name}] 已保存`,
+        description: `作用域：${scope === 'workspace' ? '工作区 (domains/)' : '全局 (~/.babel_domains)'}`,
+      });
     } catch (err) {
       if (seq !== domainLoadSeqRef.current) return;
-      setStatusMessage({
-        tone: 'error',
-        text: err instanceof Error ? `保存失败：${err.message}` : '保存失败',
-      });
+      const msg = err instanceof Error ? err.message : '未知错误';
+      setStatusMessage({ tone: 'error', text: `保存失败：${msg}` });
+      pushToast({ tone: 'error', title: '保存领域词典失败', description: msg });
     } finally {
       setMutating(false);
     }
-  };
+  }, [applyDomainsResponse, draft, isCopyDraft, mutating, packs, publicSymbols, pushToast, scope]);
 
   const canDeleteOverlay = Boolean(
     draft &&
@@ -295,38 +334,49 @@ export default function DomainsView({ authRevision }: ViewProps) {
       packs.some((p) => p.name === editingOriginName && p.source === scope),
   );
 
-  const handleDeletePack = async () => {
-    if (!canDeleteOverlay || mutating) return;
-    const targetName = editingOriginName;
-    if (
-      !window.confirm(
-        `确定删除 [${targetName}] 的${scope === 'workspace' ? '工作区' : '全局'}覆盖吗？未保存修改将一并放弃。`,
-      )
-    ) {
-      return;
-    }
+  const executeDeletePack = useCallback(
+    async (targetName: string, targetScope: DomainScope) => {
+      const seq = ++domainLoadSeqRef.current;
+      setMutating(true);
+      try {
+        const resp = await apiClient.mutateDomain({
+          action: 'delete',
+          scope: targetScope,
+          name: targetName,
+        });
+        if (seq !== domainLoadSeqRef.current) return;
+        applyDomainsResponse(resp, targetName, true);
+        const scopeLabel = targetScope === 'workspace' ? '工作区' : '全局';
+        setStatusMessage({ tone: 'ok', text: `已删除 [${targetName}] 的${scopeLabel}覆盖。` });
+        pushToast({ tone: 'ok', title: `已删除 [${targetName}] 的${scopeLabel}覆盖` });
+      } catch (err) {
+        if (seq !== domainLoadSeqRef.current) return;
+        const msg = err instanceof Error ? err.message : '未知错误';
+        setStatusMessage({ tone: 'error', text: `删除失败：${msg}` });
+        pushToast({ tone: 'error', title: '删除领域覆盖失败', description: msg });
+      } finally {
+        setMutating(false);
+      }
+    },
+    [applyDomainsResponse, pushToast],
+  );
 
-    const seq = ++domainLoadSeqRef.current;
-    setMutating(true);
-    try {
-      const resp = await apiClient.mutateDomain({
-        action: 'delete',
-        scope,
-        name: targetName,
-      });
-      if (seq !== domainLoadSeqRef.current) return;
-      applyDomainsResponse(resp, targetName, true);
-      setStatusMessage({ tone: 'ok', text: `已删除 [${targetName}] 的${scope === 'workspace' ? '工作区' : '全局'}覆盖。` });
-    } catch (err) {
-      if (seq !== domainLoadSeqRef.current) return;
-      setStatusMessage({
-        tone: 'error',
-        text: err instanceof Error ? `删除失败：${err.message}` : '删除失败',
-      });
-    } finally {
-      setMutating(false);
-    }
+  const handleDeletePack = () => {
+    if (!canDeleteOverlay || mutating) return;
+    setPendingConfirm({ kind: 'delete', targetName: editingOriginName, targetScope: scope });
   };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 's') return;
+      if (!draftRef.current || mutatingRef.current || pendingConfirmRef.current) return;
+      event.preventDefault();
+      void handleSavePack();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleSavePack]);
 
   const handleUpdateDraft = (updater: (prev: DomainPack) => DomainPack) => {
     setDraft((prev) => (prev ? updater(prev) : prev));
@@ -336,7 +386,9 @@ export default function DomainsView({ authRevision }: ViewProps) {
   const handleAddEntry = () => {
     if (!draft || mutating) return;
     if (draft.entries.length >= 128) {
-      setStatusMessage({ tone: 'error', text: '单个领域最多包含 128 个词条。' });
+      const limitMsg = '单个领域最多包含 128 个词条。';
+      setStatusMessage({ tone: 'error', text: limitMsg });
+      pushToast({ tone: 'error', title: '词条数量已达上限', description: limitMsg });
       return;
     }
     let idx = draft.entries.length + 1;
@@ -353,6 +405,24 @@ export default function DomainsView({ authRevision }: ViewProps) {
     setDraft((prev) => (prev ? { ...prev, entries: nextEntries } : prev));
     setEntryIndex((prev) => Math.min(prev, nextEntries.length - 1));
     setDirty(true);
+  };
+
+  const handleConfirmDialog = async () => {
+    const current = pendingConfirm;
+    if (!current) return;
+    if (current.kind === 'discard') {
+      setPendingConfirm(null);
+      if (current.action.type === 'select') {
+        executeSelectPack(current.action.name);
+      } else if (current.action.type === 'new') {
+        executeNewPack();
+      } else if (current.action.type === 'reload') {
+        await executeReloadFromDisk();
+      }
+      return;
+    }
+    await executeDeletePack(current.targetName, current.targetScope);
+    setPendingConfirm(null);
   };
 
   return (
@@ -437,7 +507,7 @@ export default function DomainsView({ authRevision }: ViewProps) {
             onDeleteEntry={handleDeleteEntry}
             onCopyPack={handleCopyPack}
             onSavePack={() => void handleSavePack()}
-            onDeletePack={() => void handleDeletePack()}
+            onDeletePack={handleDeletePack}
           />
         ) : (
           <div className="flex-1">
@@ -455,6 +525,28 @@ export default function DomainsView({ authRevision }: ViewProps) {
           </div>
         )}
       </div>
+
+      <ConfirmDialog
+        open={pendingConfirm !== null}
+        title={
+          pendingConfirm?.kind === 'delete'
+            ? `删除 [${pendingConfirm.targetName}] 的${pendingConfirm.targetScope === 'workspace' ? '工作区' : '全局'}覆盖？`
+            : '放弃未保存的领域修改？'
+        }
+        description={
+          pendingConfirm?.kind === 'delete'
+            ? '删除该作用域覆盖文件后，下层同名领域将自动恢复生效；未保存的草稿修改将一并放弃。'
+            : '当前领域词典存在未保存的修改。继续操作将丢失这些修改。'
+        }
+        confirmLabel={pendingConfirm?.kind === 'delete' ? '确认删除' : '放弃并继续'}
+        cancelLabel={pendingConfirm?.kind === 'delete' ? '取消' : '保留编辑'}
+        variant="danger"
+        loading={pendingConfirm?.kind === 'delete' ? mutating : false}
+        onConfirm={() => void handleConfirmDialog()}
+        onCancel={() => {
+          if (!mutating) setPendingConfirm(null);
+        }}
+      />
     </section>
   );
 }

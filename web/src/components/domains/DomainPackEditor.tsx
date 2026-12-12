@@ -167,7 +167,7 @@ export default function DomainPackEditor({
       {/* Entry tabs */}
       <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-xs font-semibold text-[var(--text-secondary)]">
+          <span className="text-xs font-semibold text-[var(--text-secondary)] tabular-nums">
             词条工作区 ({draft.entries.length})
           </span>
           <div className="flex items-center gap-2">
@@ -412,7 +412,7 @@ export default function DomainPackEditor({
                 {(currentEntry.examples ?? []).map((ex, exIdx) => (
                   <div
                     key={exIdx}
-                    className="grid grid-cols-1 gap-2 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 sm:grid-cols-[1fr_1fr_auto]"
+                    className="grid grid-cols-1 gap-2 rounded-[4px] border-l-2 border-l-[var(--border-hairline)] bg-[var(--bg-surface)] p-2 sm:grid-cols-[1fr_1fr_auto]"
                   >
                     <input
                       type="text"
@@ -459,9 +459,9 @@ export default function DomainPackEditor({
         </div>
       )}
 
-      <details className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-3 py-2">
+      <details className="border-t border-[var(--border-subtle)] pt-3">
         <summary className="text-xs font-medium text-[var(--text-secondary)]">高级：预览完整 JSON</summary>
-        <pre className="m-0 mt-2 max-h-56 overflow-auto font-mono text-xs text-[var(--text-secondary)] whitespace-pre-wrap break-words">
+        <pre className="m-0 mt-2 max-h-56 overflow-auto rounded-[4px] bg-[var(--bg-inset)] p-2.5 font-mono text-xs text-[var(--text-secondary)] whitespace-pre-wrap break-words">
           {JSON.stringify(
             {
               schema_version: draft.schema_version || 1,
@@ -482,10 +482,13 @@ export default function DomainPackEditor({
           <span>{deleteBtnLabel}</span>
         </Button>
 
-        <Button size="sm" variant="primary" loading={busy} disabled={busy} onClick={onSavePack}>
-          <Save className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>保存并加载领域</span>
-        </Button>
+        <div className="flex items-center gap-2">
+          <span className="hidden sm:inline font-mono text-xs text-[var(--text-faint)]">⌘/Ctrl+S</span>
+          <Button size="sm" variant="primary" loading={busy} disabled={busy} onClick={onSavePack}>
+            <Save className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>保存并加载领域</span>
+          </Button>
+        </div>
       </div>
     </div>
   );

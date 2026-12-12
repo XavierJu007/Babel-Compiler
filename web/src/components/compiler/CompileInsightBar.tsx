@@ -99,64 +99,98 @@ export default function CompileInsightBar({
 
   const isFastRecommendation =
     analysis?.recommended_strategy === 'passthrough' || analysis?.recommended_strategy === 'local_fast';
+  const accentBorder = routePreview?.isFastSkip
+    ? 'border-l-[var(--status-ok)]'
+    : 'border-l-[var(--accent-primary)]';
 
   return (
     <div
       role="status"
       aria-live="polite"
-      className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-3 py-2 text-xs"
+      className={`rounded-[4px] border-l-2 ${accentBorder} bg-[var(--bg-inset)] px-3 py-2.5 text-xs`}
     >
-      <div className="flex flex-wrap items-center gap-2">
-        {routePreview && (
-          <StatusTag
-            tone={routePreview.isFastSkip ? 'ok' : 'info'}
-            label={routePreview.label}
-          />
-        )}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {routePreview && (
+            <StatusTag
+              tone={routePreview.isFastSkip ? 'ok' : 'info'}
+              label={routePreview.label}
+            />
+          )}
 
-        {analyzing && (
-          <span className="inline-flex items-center gap-1 font-mono text-xs text-[var(--text-muted)]">
-            <Activity className="h-3 w-3 animate-pulse" aria-hidden="true" />
-            正在分析潜力…
-          </span>
-        )}
+          {analyzing && (
+            <span className="inline-flex items-center gap-1.5 font-mono text-xs text-[var(--text-muted)]">
+              <Activity className="h-3 w-3 animate-pulse" aria-hidden="true" />
+              <span>正在分析潜力…</span>
+            </span>
+          )}
+        </div>
 
         {analysis && !analyzing && (
-          <>
-            <span className="font-mono text-xs text-[var(--text-secondary)] tabular-nums">
-              {analysis.original_tokens} tok [{analysis.measurement_encoding || 'estimate'}] · 语言{' '}
-              {analysis.language || 'unknown'} · 保护字面量{' '}
-              {Math.round((analysis.protected_ratio || 0) * 100)}% ({analysis.protected_tokens} tok)
-              {(analysis.json_tokens || 0) > 0
-                ? ` · JSON ${analysis.json_tokens} tok (${Math.round((analysis.json_ratio || 0) * 100)}%)`
-                : ''}
-            </span>
-
-            {analysis.local_fast_changed && analysis.local_fast_saved_tokens > 0 && (
-              <StatusTag
-                tone="ok"
-                label={`<1ms 本地无损可省 ${analysis.local_fast_saved_tokens} tok (-${Number(
-                  analysis.local_fast_saved_pct || 0,
-                ).toFixed(1)}%)`}
-              />
-            )}
-
-            <StatusTag
-              tone={isFastRecommendation ? 'ok' : 'info'}
-              label={`建议：${STRATEGY_LABELS[analysis.recommended_strategy] || analysis.recommended_strategy}${
-                analysis.estimated_break_even_turns > 0
-                  ? ` · 约 ${analysis.estimated_break_even_turns} 轮回本`
-                  : ' · 零额外成本'
-              }`}
-            />
-          </>
+          <StatusTag
+            tone={isFastRecommendation ? 'ok' : 'info'}
+            label={`建议：${STRATEGY_LABELS[analysis.recommended_strategy] || analysis.recommended_strategy}${
+              analysis.estimated_break_even_turns > 0
+                ? ` · 约 ${analysis.estimated_break_even_turns} 轮回本`
+                : ' · 零额外成本'
+            }`}
+          />
         )}
       </div>
 
       {analysis && !analyzing && (
-        <>
+        <div className="mt-2 space-y-2 border-t border-[var(--border-subtle)] pt-2">
+          <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 font-mono text-xs tabular-nums sm:grid-cols-4">
+            <div>
+              <span className="text-[var(--text-muted)]">输入规模 </span>
+              <span className="text-[var(--text-primary)]">
+                {analysis.original_tokens} tok
+              </span>
+              <span className="ml-1 text-[var(--text-faint)]">[{analysis.measurement_encoding || 'estimate'}]</span>
+            </div>
+            <div>
+              <span className="text-[var(--text-muted)]">语言 </span>
+              <span className="text-[var(--text-primary)]">{analysis.language || 'unknown'}</span>
+            </div>
+            <div>
+              <span className="text-[var(--text-muted)]">保护字面量 </span>
+              <span className="text-[var(--text-primary)]">
+                {Math.round((analysis.protected_ratio || 0) * 100)}% ({analysis.protected_tokens} tok)
+              </span>
+            </div>
+            <div>
+              {(analysis.json_tokens || 0) > 0 ? (
+                <>
+                  <span className="text-[var(--text-muted)]">JSON </span>
+                  <span className="text-[var(--text-primary)]">
+                    {analysis.json_tokens} tok ({Math.round((analysis.json_ratio || 0) * 100)}%)
+                  </span>
+                </>
+              ) : analysis.local_fast_changed && analysis.local_fast_saved_tokens > 0 ? (
+                <>
+                  <span className="text-[var(--text-muted)]">本地快路径 </span>
+                  <span className="text-[var(--status-ok)]">
+                    -{analysis.local_fast_saved_tokens} tok (-{Number(analysis.local_fast_saved_pct || 0).toFixed(1)}%)
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="text-[var(--text-muted)]">散文占比 </span>
+                  <span className="text-[var(--text-primary)]">{analysis.prose_tokens} tok</span>
+                </>
+              )}
+            </div>
+          </div>
+
+          {analysis.local_fast_changed && analysis.local_fast_saved_tokens > 0 && (analysis.json_tokens || 0) > 0 && (
+            <div className="font-mono text-xs text-[var(--status-ok)] tabular-nums">
+              &lt;1ms 本地无损可省 {analysis.local_fast_saved_tokens} tok (-
+              {Number(analysis.local_fast_saved_pct || 0).toFixed(1)}%)
+            </div>
+          )}
+
           {Array.isArray(analysis.suggested_domains) && analysis.suggested_domains.length > 0 && (
-            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <span className="inline-flex items-center gap-1 text-xs text-[var(--text-muted)]">
                 <Zap className="h-3 w-3 text-[var(--accent-cyan)]" aria-hidden="true" />
                 推荐领域：
@@ -184,15 +218,15 @@ export default function CompileInsightBar({
           )}
 
           {Array.isArray(analysis.reasons) && analysis.reasons.length > 0 && (
-            <p className="m-0 mt-1.5 text-xs leading-relaxed text-[var(--text-muted)]">
+            <p className="m-0 text-xs leading-relaxed text-[var(--text-muted)]">
               {analysis.reasons[0]}
             </p>
           )}
-        </>
+        </div>
       )}
 
       {analyzeError && !analyzing && (
-        <p className="m-0 mt-1 text-xs text-[var(--status-warn)]">{analyzeError}</p>
+        <p className="m-0 mt-1.5 text-xs text-[var(--status-warn)]">{analyzeError}</p>
       )}
     </div>
   );

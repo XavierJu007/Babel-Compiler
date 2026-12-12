@@ -1,6 +1,7 @@
 import { CheckCircle2, Loader2, PlugZap, XCircle } from 'lucide-react';
 import type { ProbeResult } from '../../api/types';
 import Button from '../ui/Button';
+import StatusTag from '../ui/StatusTag';
 
 export interface ModelConnectivitySectionProps {
   baseUrl: string;
@@ -56,13 +57,31 @@ export default function ModelConnectivitySection({
   const encodingOptions = supportedEncodings.length > 0 ? supportedEncodings : ['estimate', 'cl100k_base', 'o200k_base'];
   const validationOptions = supportedValidationModes.length > 0 ? supportedValidationModes : ['compare', 'blind'];
 
+  const hasCompilerCreds = Boolean(baseUrl.trim() && model.trim() && (apiKey.trim() || hasSavedKey));
+  const compilerStatus = !hasCompilerCreds
+    ? { label: 'Missing', tone: 'warn' as const }
+    : probeResult?.ok
+      ? { label: 'Configured', tone: 'ok' as const }
+      : { label: 'Untested', tone: 'info' as const };
+
   return (
-    <section className="babel-hairline-panel space-y-4 p-4" aria-label="编译模型与连通性配置">
-      <div className="border-b border-[var(--border-hairline)] pb-2.5">
-        <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">编译模型与连通性</h2>
-        <p className="m-0 mt-0.5 text-xs text-[var(--text-muted)]">
-          OpenAI Chat Completions 兼容端点，仅用于提示词语义压缩与校验，不影响上游透传。
-        </p>
+    <section
+      className="babel-hairline-panel border-l-2 border-l-[var(--accent-primary)] space-y-4 p-4"
+      aria-label="编译模型与连通性配置"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-mono text-xs font-medium text-[var(--accent-primary)]">
+              ROLE 2 · COMPILER / AUDIT MODEL
+            </span>
+            <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">编译模型与连通性</h2>
+          </div>
+          <p className="m-0 mt-0.5 text-xs text-[var(--text-muted)]">
+            可选廉价 OpenAI Chat Completions 助手，需单独配置 API Key，仅用于语义压缩与校验；留空仍支持 &lt;1ms 本地无损压实。
+          </p>
+        </div>
+        <StatusTag tone={compilerStatus.tone} label={compilerStatus.label} />
       </div>
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -190,12 +209,12 @@ export default function ModelConnectivitySection({
             role="status"
             aria-live="polite"
             className={[
-              'rounded-[4px] border px-3 py-2 text-xs',
+              'rounded-[4px] border-l-2 px-3 py-2 text-xs',
               probeError || (probeResult && !probeResult.ok)
-                ? 'border-[var(--status-error)] bg-[var(--status-error-tint)] text-[var(--status-error)]'
+                ? 'border-l-[var(--status-error)] bg-[var(--status-error-tint)] text-[var(--status-error)]'
                 : probeResult?.ok
-                  ? 'border-[var(--status-ok)] bg-[var(--status-ok-tint)] text-[var(--status-ok)]'
-                  : 'border-[var(--border-hairline)] bg-[var(--bg-inset)] text-[var(--text-secondary)]',
+                  ? 'border-l-[var(--status-ok)] bg-[var(--status-ok-tint)] text-[var(--status-ok)]'
+                  : 'border-l-[var(--border-strong)] bg-[var(--bg-inset)] text-[var(--text-secondary)]',
             ].join(' ')}
           >
             {testing ? (

@@ -66,7 +66,7 @@ export default function SystemControlsSection({
               <span>清空缓存</span>
             </Button>
           </div>
-          <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-3 py-2 font-mono text-xs text-[var(--text-secondary)] tabular-nums">
+          <div className="rounded-[4px] bg-[var(--bg-inset)] px-3 py-2 font-mono text-xs text-[var(--text-secondary)] tabular-nums">
             <div>
               编译缓存条目：{cacheCount.toLocaleString()} 条 · 体积 {formatBytes(cacheBytes)}
             </div>
