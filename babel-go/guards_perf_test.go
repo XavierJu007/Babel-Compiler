@@ -214,6 +214,7 @@ func BenchmarkTechnicalTokens(b *testing.B) {
 	sys15 := buildRealCodingAgentSystemPrompt()
 	bilingualSpec := strings.Repeat("核心接口 POST /api/v2/transfers 必须校验 X-Idempotency-Key 与 fencing_token；使用 TLS1.3 / v2.1 协议并保持 userId 与 max_retries=3 一致。\n", 40)
 	plainProse := strings.Repeat("Please review the pull request carefully and explain any risk clearly in concise language. 请在确认所有约束后再给出简洁说明。\n", 30)
+	headersAndFlags := strings.Repeat("Require X-Request-ID, X-Signature-256, and X-Idempotency-Key; invoke git reset --hard or push --force-with-lease with --no-pager and --count=1.\n", 40)
 
 	inputs := []struct {
 		name string
@@ -222,6 +223,7 @@ func BenchmarkTechnicalTokens(b *testing.B) {
 		{"sys15", sys15},
 		{"bilingual_spec", bilingualSpec},
 		{"plain_prose", plainProse},
+		{"headers_flags", headersAndFlags},
 	}
 
 	for _, in := range inputs {

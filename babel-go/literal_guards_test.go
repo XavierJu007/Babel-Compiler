@@ -311,6 +311,8 @@ func TestLiteralTechnicalTokensScannerDifferentialParity(t *testing.T) {
 		"Boundaries and/or and/or_else 0foo_bar 0https://example.com a+b/c.txt ab:c://foo.",
 		"Trailing punctuation /api/v1/users: 必须鉴权。 /api/v1/users:foo /api/v1/users.,; /api/v1/users:.",
 		"Headers & CLI flags X-Request-ID X-Signature-256 --force-with-lease --hard-reset X-A-B.",
+		"Header edges X-A X-AB X-ABC X-ABC- X-A-B- X-A--B X-ABC--D X-ABC_D X-A-B_C X-AB-X-CD X-AB-x-CD aX-ABC -X-ABC X-123 X-aBC X-ABC.def 中X-Req-1.",
+		"CLI flag edges --a --ab ---flag ----flag --foo--bar --foo---bar a--flag _--flag --a --bar --123 --x-y_z --foo- 中--bar --v_1.",
 		"Bilingual 必须使用v2.1版本接口。必须启用TLS1.3协议。请调用/api/v1/users接口获取列表。",
 		strings.Repeat("a-b-c-d-", 200) + " " + strings.Repeat("a/b/c/d/", 200),
 		buildRealCodingAgentSystemPrompt(),
@@ -362,5 +364,16 @@ func TestLiteralTechnicalTokensScannerDifferentialParity(t *testing.T) {
 			b.WriteString(alphabet[rng.Intn(len(alphabet))])
 		}
 		assertTechnicalTokensParity(t, "fuzz", b.String())
+	}
+
+	// Targeted header & CLI flag boundary parity fuzzing.
+	hfAlphabet := []string{"X-", "--", "A", "b", "1", "_", "-", " ", ".", "/", "中"}
+	for iter := 0; iter < 2000; iter++ {
+		var b strings.Builder
+		toks := 2 + rng.Intn(18)
+		for k := 0; k < toks; k++ {
+			b.WriteString(hfAlphabet[rng.Intn(len(hfAlphabet))])
+		}
+		assertTechnicalTokensParity(t, "header-flag-fuzz", b.String())
 	}
 }

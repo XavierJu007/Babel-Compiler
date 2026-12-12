@@ -11,9 +11,9 @@ import (
 
 // Code and recognizable technical tokens are hard guards. Ordinary quoted
 // descriptions, unmarked commands and ambiguous paths still need model review.
-var codeDelimiterRegex = regexp.MustCompile("`+|~{3,}")
-// technicalTokenRegex is kept for analyze.go literal composition accounting;
-// technicalTokens uses a single-pass ASCII scanner with identical semantics.
+// technicalTokenRegex, technicalHeaderRegex, and technicalCLIFlagRegex are kept
+// for analyze.go literal composition accounting; technicalTokens uses single-pass
+// ASCII scanners with identical semantics.
 var technicalTokenRegex = regexp.MustCompile("(?:[A-Za-z][A-Za-z0-9+.-]*://|[A-Za-z]:[\\\\/]|\\.\\.?/|~/|/)[A-Za-z0-9._~!$&*+,;=:@%/?#\\\\-]+|[A-Za-z0-9_.-]+(?:[\\\\/][A-Za-z0-9_.-]+)*[\\\\/][A-Za-z0-9_.-]+\\.[A-Za-z0-9_-]+|[A-Za-z]+\\d+(?:\\.\\d+)+|[A-Za-z_][A-Za-z0-9_]*")
 var technicalHeaderRegex = regexp.MustCompile(`\bX-[A-Z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+\b|\bX-[A-Z][A-Za-z0-9]{2,}\b`)
 var technicalCLIFlagRegex = regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])(--[A-Za-z][A-Za-z0-9_-]+)`)
@@ -61,16 +61,135 @@ func isASCIIDigit(b byte) bool {
 	return b >= '0' && b <= '9'
 }
 
+func isASCIIAlnum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+// scanTechnicalHeaders scans s for HTTP-style X-* headers matching technicalHeaderRegex
+// and its boundary guards without regexp backtracking.
+func scanTechnicalHeaders(s string, add func(string)) {
+	n := len(s)
+	for pos := 0; pos+5 <= n; {
+		rel := strings.Index(s[pos:], "X-")
+		if rel < 0 {
+			return
+		}
+		start := pos + rel
+		if start+5 > n {
+			return
+		}
+		if start > 0 && (isASCIIIdentifier(s[start-1]) || s[start-1] == '-') {
+			pos = start + 2
+			continue
+		}
+		c := s[start+2]
+		if c < 'A' || c > 'Z' {
+			pos = start + 2
+			continue
+		}
+		p := start + 3
+		for p < n && isASCIIAlnum(s[p]) {
+			p++
+		}
+		firstSegLen := p - (start + 2)
+		segs := 0
+		for p+1 < n && s[p] == '-' && isASCIIAlnum(s[p+1]) {
+			p += 2
+			for p < n && isASCIIAlnum(s[p]) {
+				p++
+			}
+			segs++
+		}
+		if (segs > 0 || firstSegLen >= 3) && (p == n || (!isASCIIIdentifier(s[p]) && s[p] != '-')) {
+			add(s[start:p])
+		}
+		pos = p
+	}
+}
+
+// scanTechnicalCLIFlags scans s for --flag CLI tokens matching technicalCLIFlagRegex
+// and its boundary guards without regexp backtracking.
+func scanTechnicalCLIFlags(s string, add func(string)) {
+	n := len(s)
+	for pos := 0; pos+4 <= n; {
+		rel := strings.Index(s[pos:], "--")
+		if rel < 0 {
+			return
+		}
+		start := pos + rel
+		if start+4 > n {
+			return
+		}
+		if start > 0 && (isASCIIIdentifier(s[start-1]) || s[start-1] == '-') {
+			pos = start + 2
+			continue
+		}
+		if !isASCIIAlpha(s[start+2]) {
+			pos = start + 2
+			continue
+		}
+		end := start + 3
+		if !isASCIIIdentifier(s[end]) && s[end] != '-' {
+			pos = end
+			continue
+		}
+		end++
+		for end < n && (isASCIIIdentifier(s[end]) || s[end] == '-') {
+			end++
+		}
+		add(s[start:end])
+		pos = end
+	}
+}
+
 type codeLiteral struct {
 	start, end int
 	body       string
 }
 
 func codeLiterals(s string) []codeLiteral {
-	if !strings.Contains(s, "`") && !strings.Contains(s, "~~~") {
+	hasBT := strings.IndexByte(s, '`') >= 0
+	hasTilde := strings.Contains(s, "~~~")
+	if !hasBT && !hasTilde {
 		return nil
 	}
-	marks := codeDelimiterRegex.FindAllStringIndex(s, -1)
+	var markBuf [64][2]int
+	marks := markBuf[:0]
+	for p := 0; p < len(s); {
+		btRel := -1
+		if hasBT {
+			btRel = strings.IndexByte(s[p:], '`')
+			if btRel < 0 {
+				hasBT = false
+			}
+		}
+		tildeRel := -1
+		if hasTilde {
+			tildeRel = strings.Index(s[p:], "~~~")
+			if tildeRel < 0 {
+				hasTilde = false
+			}
+		}
+		if btRel >= 0 && (tildeRel < 0 || btRel < tildeRel) {
+			start := p + btRel
+			end := start + 1
+			for end < len(s) && s[end] == '`' {
+				end++
+			}
+			marks = append(marks, [2]int{start, end})
+			p = end
+		} else if tildeRel >= 0 {
+			start := p + tildeRel
+			end := start + 3
+			for end < len(s) && s[end] == '~' {
+				end++
+			}
+			marks = append(marks, [2]int{start, end})
+			p = end
+		} else {
+			break
+		}
+	}
 	var result []codeLiteral
 	for i := 0; i < len(marks); i++ {
 		start, end := marks[i][0], marks[i][1]
@@ -406,25 +525,8 @@ func technicalTokens(s string) map[string]bool {
 		i = end
 	}
 
-	if strings.Contains(s, "X-") {
-		for _, loc := range technicalHeaderRegex.FindAllStringIndex(s, -1) {
-			start, end := loc[0], loc[1]
-			if (start > 0 && (isASCIIIdentifier(s[start-1]) || s[start-1] == '-')) ||
-				(end < n && (isASCIIIdentifier(s[end]) || s[end] == '-')) {
-				continue
-			}
-			addToken(s[start:end])
-		}
-	}
-	if strings.Contains(s, "--") {
-		for _, loc := range technicalCLIFlagRegex.FindAllStringSubmatchIndex(s, -1) {
-			start, end := loc[2], loc[3]
-			if end < n && (isASCIIIdentifier(s[end]) || s[end] == '-') {
-				continue
-			}
-			addToken(s[start:end])
-		}
-	}
+	scanTechnicalHeaders(s, addToken)
+	scanTechnicalCLIFlags(s, addToken)
 	return tokens
 }
 

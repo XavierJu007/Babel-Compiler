@@ -986,6 +986,59 @@ func TestLocalCompressBilingualMixedPromptAndJSONFastPathRequiredKeyword(t *test
 	}
 }
 
+func TestLocalCompressHotpathOptimizationParity(t *testing.T) {
+	// 1) Boilerplate priority, multi-pass lineStart-after-midSentence, and mask respect.
+	lines := []struct {
+		line string
+		mask []bool
+		want string
+	}{
+		{"Prior in order to run tests", make([]bool, len("Prior in order to run tests")), "Before run tests"},
+		{"Use cache prior to DB in order to cut load.", make([]bool, len("Use cache prior to DB in order to cut load.")), "Use cache before DB to cut load."},
+		{"Run `in order to` now in order to save tokens.", func() []bool {
+			s := "Run `in order to` now in order to save tokens."
+			m := make([]bool, len(s))
+			for i := 4; i < 17; i++ {
+				m[i] = true
+			}
+			return m
+		}(), "Run `in order to` now to save tokens."},
+		{"in order to save tokens", make([]bool, len("in order to save tokens")), "to save tokens"},
+		{"- in order to save tokens", make([]bool, len("- in order to save tokens")), "- to save tokens"},
+	}
+	for _, tc := range lines {
+		got, gotMask := stripUnmaskedBoilerplateWithMask(tc.line, tc.mask)
+		if got != tc.want {
+			t.Fatalf("stripUnmaskedBoilerplateWithMask(%q) = %q, want %q", tc.line, got, tc.want)
+		}
+		if len(gotMask) != len(got) {
+			t.Fatalf("mask length mismatch for %q: %d vs %d", tc.line, len(gotMask), len(got))
+		}
+	}
+
+	// 2) Inline JSON mask-splicing parity between in-place and precomputed non-mutating paths.
+	jsonDoc := "Intro `\"keep\"` here.\nPayload: {\"a\": 1, \"b\": [ 2, 3 ]}\nTail `\"x\"` end {\"c\": 4, \"d\": 5}!\n"
+	skipMask, codeMask, fmEnd := buildLocalProtectionAndCodeMasks(jsonDoc, true)
+	origSkipCopy := append([]bool(nil), skipMask...)
+	spans := findValidJSONSpansOutsideFences(jsonDoc, skipMask, codeMask, fmEnd)
+
+	w1, m1, ch1 := compactInlineJSONSpansWithMask(jsonDoc)
+	w2, m2, ch2 := compactInlineJSONSpansFromPrecomputed(jsonDoc, origSkipCopy, spans)
+	w3 := compactInlineJSONSpans(jsonDoc)
+	if !ch1 || !ch2 || w1 != w2 || w1 != w3 {
+		t.Fatalf("compactInlineJSONSpans parity mismatch: ch=(%v,%v) w1=%q w2=%q w3=%q", ch1, ch2, w1, w2, w3)
+	}
+	if len(m1) != len(w1) || len(m1) != len(m2) {
+		t.Fatalf("compactInlineJSONSpans mask len mismatch: len(w1)=%d len(m1)=%d len(m2)=%d", len(w1), len(m1), len(m2))
+	}
+	for i := range m1 {
+		if m1[i] != m2[i] {
+			t.Fatalf("compactInlineJSONSpans mask diff at %d: %v vs %v", i, m1[i], m2[i])
+		}
+	}
+}
+
+
 
 
 

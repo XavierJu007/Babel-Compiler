@@ -169,6 +169,7 @@ func compactTableSepCell(cell string) (string, bool) {
 type localBoilerplateRule struct {
 	prefix      string
 	replacement string
+	lowerRep    string
 	lineStart   bool
 	caseFold    bool
 }
@@ -228,6 +229,34 @@ var localBoilerplateRules = []localBoilerplateRule{
 	{prefix: " subsequent to ", replacement: " after ", lineStart: false, caseFold: false},
 	{prefix: " in the event that ", replacement: " if ", lineStart: false, caseFold: false},
 	{prefix: " with respect to ", replacement: " regarding ", lineStart: false, caseFold: false},
+}
+
+var lineStartBoilerplateByByte [256][]localBoilerplateRule
+
+func init() {
+	for i := range localBoilerplateRules {
+		r := localBoilerplateRules[i]
+		if !r.lineStart || r.prefix == "" {
+			continue
+		}
+		if r.caseFold && r.replacement != "" && r.replacement[0] >= 'A' && r.replacement[0] <= 'Z' {
+			r.lowerRep = string(r.replacement[0]+('a'-'A')) + r.replacement[1:]
+		} else {
+			r.lowerRep = r.replacement
+		}
+		localBoilerplateRules[i] = r
+		first := r.prefix[0]
+		lineStartBoilerplateByByte[first] = append(lineStartBoilerplateByByte[first], r)
+		if r.caseFold {
+			if first >= 'A' && first <= 'Z' {
+				alt := first + ('a' - 'A')
+				lineStartBoilerplateByByte[alt] = append(lineStartBoilerplateByByte[alt], r)
+			} else if first >= 'a' && first <= 'z' {
+				alt := first - ('a' - 'A')
+				lineStartBoilerplateByByte[alt] = append(lineStartBoilerplateByByte[alt], r)
+			}
+		}
+	}
 }
 
 func isMarkdownATXHeading(trimmed string) bool {
@@ -331,15 +360,45 @@ func buildLocalProtectionMask(text string) []bool {
 	return mask
 }
 
+func markURLSpans(text string, mask []bool) {
+	n := len(text)
+	for pos := 0; pos+8 <= n; {
+		rel := strings.Index(text[pos:], "http")
+		if rel < 0 {
+			return
+		}
+		start := pos + rel
+		p := start + 4
+		if p < n && text[p] == 's' {
+			p++
+		}
+		if p+3 >= n || text[p] != ':' || text[p+1] != '/' || text[p+2] != '/' {
+			pos = start + 4
+			continue
+		}
+		p += 3
+		if isRE2ASCIIWhitespace(text[p]) || text[p] == '<' || text[p] == '>' || text[p] == '(' || text[p] == ')' {
+			pos = p
+			continue
+		}
+		end := p + 1
+		for end < n {
+			b := text[end]
+			if isRE2ASCIIWhitespace(b) || b == '<' || b == '>' || b == '(' || b == ')' {
+				break
+			}
+			end++
+		}
+		for i := start; i < end && i < len(mask); i++ {
+			mask[i] = true
+		}
+		pos = end
+	}
+}
+
 func buildLocalProtectionAndCodeMasks(text string, wantCodeMask bool) (mask, codeMask []bool, fmEnd int) {
 	mask, codeMask = outlineLiteralMaskWithCode(text, wantCodeMask)
-	if strings.Contains(text, "http://") || strings.Contains(text, "https://") {
-		for _, span := range localURLRE.FindAllStringIndex(text, -1) {
-			for i := span[0]; i < span[1] && i < len(mask); i++ {
-				mask[i] = true
-			}
-		}
-	}
+	markURLSpans(text, mask)
 	// Protect HTML comments (including multi-line blocks and unclosed comments)
 	// so directive comments in prompts are never mutated by spacing/boilerplate rules.
 	if strings.Contains(text, "<!--") {
@@ -669,6 +728,42 @@ func stripUnmaskedBoilerplatePass(line string, lineMask []bool) (string, []bool,
 	return updated, updatedMask, true
 }
 
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca != cb {
+			if ca >= 'A' && ca <= 'Z' {
+				ca += 'a' - 'A'
+			}
+			if cb >= 'A' && cb <= 'Z' {
+				cb += 'a' - 'A'
+			}
+			if ca != cb {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isBlankText(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b >= utf8.RuneSelf {
+			return strings.TrimSpace(s[i:]) == ""
+		}
+		switch b {
+		case ' ', '\t', '\n', '\r', '\v', '\f':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func stripUnmaskedBoilerplatePassBounds(line string, lineMask []bool, allowCapitalizeAt0 bool) (int, int, string, bool, bool) {
 	if len(lineMask) != len(line) {
 		return 0, 0, "", false, false
@@ -680,63 +775,89 @@ func stripUnmaskedBoilerplatePassBounds(line string, lineMask []bool, allowCapit
 	prefixEnd := lead + listPrefixLen(line[lead:])
 
 	// Only rewrite exact leading phrase at content start if that span is unmasked.
-	for _, rule := range localBoilerplateRules {
-		if !rule.lineStart {
-			continue
-		}
-		candStart := prefixEnd
-		candEnd := candStart + len(rule.prefix)
-		if candEnd >= len(line) || !isUnmaskedRange(lineMask, candStart, candEnd) {
-			continue
-		}
-		matched := false
-		if rule.caseFold {
-			matched = strings.EqualFold(line[candStart:candEnd], rule.prefix)
-		} else {
-			matched = line[candStart:candEnd] == rule.prefix
-		}
-		if !matched {
-			continue
-		}
-		rest := line[candEnd:]
-		if strings.TrimSpace(rest) == "" {
-			continue
-		}
-		rep := rule.replacement
-		if rep == "" {
-			for candEnd < len(line) && (line[candEnd] == ' ' || line[candEnd] == '\t') && !lineMask[candEnd] {
-				candEnd++
+	if prefixEnd < len(line) {
+		for _, rule := range lineStartBoilerplateByByte[line[prefixEnd]] {
+			candStart := prefixEnd
+			candEnd := candStart + len(rule.prefix)
+			if candEnd >= len(line) {
+				continue
 			}
-		}
-		if rule.caseFold && rep != "" && line[candStart] >= 'a' && line[candStart] <= 'z' && rep[0] >= 'A' && rep[0] <= 'Z' {
-			if candStart > 0 || !allowCapitalizeAt0 {
-				rep = string(rep[0]+('a'-'A')) + rep[1:]
+			var matched bool
+			if rule.caseFold {
+				matched = asciiEqualFold(line[candStart:candEnd], rule.prefix)
+			} else {
+				matched = line[candStart:candEnd] == rule.prefix
 			}
+			if !matched || !isUnmaskedRange(lineMask, candStart, candEnd) {
+				continue
+			}
+			if isBlankText(line[candEnd:]) {
+				continue
+			}
+			rep := rule.replacement
+			if rep == "" {
+				for candEnd < len(line) && (line[candEnd] == ' ' || line[candEnd] == '\t') && !lineMask[candEnd] {
+					candEnd++
+				}
+			} else if rule.caseFold && line[candStart] >= 'a' && line[candStart] <= 'z' && (candStart > 0 || !allowCapitalizeAt0) {
+				rep = rule.lowerRep
+			}
+			return candStart, candEnd, rep, candStart == 0 && rep == "", true
 		}
-		return candStart, candEnd, rep, candStart == 0 && rep == "", true
 	}
 
 	// Safe mid-sentence literal replacement (" in order to " -> " to ") only when unmasked.
-	for _, rule := range localBoilerplateRules {
-		if rule.lineStart {
-			continue
+	sub := line[prefixEnd:]
+	if len(sub) >= 10 {
+		bestRule := 9
+		bestStart := 0
+		bestEnd := 0
+		bestRep := ""
+		limit := len(sub) - 10
+		for i := 0; i <= limit; i++ {
+			if sub[i] != ' ' {
+				continue
+			}
+			switch sub[i+1] {
+			case 'i':
+				if bestRule > 0 && i+13 <= len(sub) && sub[i:i+13] == " in order to " && isUnmaskedRange(lineMask, prefixEnd+i, prefixEnd+i+13) {
+					return prefixEnd + i, prefixEnd + i + 13, " to ", false, true
+				}
+				if bestRule > 7 && i+19 <= len(sub) && sub[i:i+19] == " in the event that " && isUnmaskedRange(lineMask, prefixEnd+i, prefixEnd+i+19) {
+					bestRule, bestStart, bestEnd, bestRep = 7, prefixEnd+i, prefixEnd+i+19, " if "
+				}
+			case 'd':
+				if bestRule > 1 && i+22 <= len(sub) && sub[i:i+22] == " due to the fact that " && isUnmaskedRange(lineMask, prefixEnd+i, prefixEnd+i+22) {
+					bestRule, bestStart, bestEnd, bestRep = 1, prefixEnd+i, prefixEnd+i+22, " because "
+				}
+			case 'f':
+				if bestRule > 2 && i+20 <= len(sub) && sub[i:i+20] == " for the purpose of " && isUnmaskedRange(lineMask, prefixEnd+i, prefixEnd+i+20) {
+					bestRule, bestStart, bestEnd, bestRep = 2, prefixEnd+i, prefixEnd+i+20, " for "
+				}
+			case 'a':
+				if bestRule > 3 && i+22 <= len(sub) && sub[i:i+22] == " at this point in time" && isUnmaskedRange(lineMask, prefixEnd+i, prefixEnd+i+22) {
+					bestRule, bestStart, bestEnd, bestRep = 3, prefixEnd+i, prefixEnd+i+22, " now"
+				}
+			case 'o':
+				if bestRule > 4 && i+17 <= len(sub) && sub[i:i+17] == " on a daily basis" && isUnmaskedRange(lineMask, prefixEnd+i, prefixEnd+i+17) {
+					bestRule, bestStart, bestEnd, bestRep = 4, prefixEnd+i, prefixEnd+i+17, " daily"
+				}
+			case 'p':
+				if bestRule > 5 && i+10 <= len(sub) && sub[i:i+10] == " prior to " && isUnmaskedRange(lineMask, prefixEnd+i, prefixEnd+i+10) {
+					bestRule, bestStart, bestEnd, bestRep = 5, prefixEnd+i, prefixEnd+i+10, " before "
+				}
+			case 's':
+				if bestRule > 6 && i+15 <= len(sub) && sub[i:i+15] == " subsequent to " && isUnmaskedRange(lineMask, prefixEnd+i, prefixEnd+i+15) {
+					bestRule, bestStart, bestEnd, bestRep = 6, prefixEnd+i, prefixEnd+i+15, " after "
+				}
+			case 'w':
+				if bestRule > 8 && i+17 <= len(sub) && sub[i:i+17] == " with respect to " && isUnmaskedRange(lineMask, prefixEnd+i, prefixEnd+i+17) {
+					bestRule, bestStart, bestEnd, bestRep = 8, prefixEnd+i, prefixEnd+i+17, " regarding "
+				}
+			}
 		}
-		idx := strings.Index(line[prefixEnd:], rule.prefix)
-		for idx >= 0 {
-			absStart := prefixEnd + idx
-			absEnd := absStart + len(rule.prefix)
-			if absEnd <= len(line) && isUnmaskedRange(lineMask, absStart, absEnd) {
-				return absStart, absEnd, rule.replacement, false, true
-			}
-			nextOffset := absEnd
-			if nextOffset >= len(line) {
-				break
-			}
-			rel := strings.Index(line[nextOffset:], rule.prefix)
-			if rel < 0 {
-				break
-			}
-			idx = (nextOffset - prefixEnd) + rel
+		if bestRule < 9 {
+			return bestStart, bestEnd, bestRep, false, true
 		}
 	}
 	return 0, 0, "", false, false
@@ -766,6 +887,9 @@ func collapseUnmaskedInlineSpacesCore(line string, lineMask []bool, wantMask boo
 	needsSlow := false
 	for i := lead; i < len(line); i++ {
 		b := line[i]
+		if b > ' ' && b != 0xE3 {
+			continue
+		}
 		if b == '\t' && !lineMask[i] {
 			needsSlow = true
 			break
@@ -814,13 +938,38 @@ func collapseUnmaskedInlineSpacesCore(line string, lineMask []bool, wantMask boo
 	pendingSpace := false
 	pendingHasASCII := false
 	for i := lead; i < len(line); {
+		bByte := line[i]
+		if bByte < utf8.RuneSelf {
+			unmasked := !lineMask[i]
+			if unmasked && (bByte == ' ' || bByte == '\t') {
+				pendingSpace = true
+				pendingHasASCII = true
+				i++
+				continue
+			}
+			if pendingSpace {
+				suppressForCJK := prevRune != 0 && isCJKPunct(prevRune)
+				if prevRune != 0 && !suppressForCJK && (pendingHasASCII || (isASCIIAlphaNum(prevRune) && isASCIIAlphaNum(rune(bByte))) || prevRune == utf8.RuneError) {
+					b.WriteByte(' ')
+					if wantMask {
+						outMask = append(outMask, false)
+					}
+				}
+				pendingSpace = false
+				pendingHasASCII = false
+			}
+			b.WriteByte(bByte)
+			if wantMask {
+				outMask = append(outMask, lineMask[i])
+			}
+			prevRune = rune(bByte)
+			i++
+			continue
+		}
 		r, w := utf8.DecodeRuneInString(line[i:])
 		unmasked := isUnmaskedRange(lineMask, i, i+w)
-		if unmasked && (r == ' ' || r == '\t' || r == '\u3000') {
+		if unmasked && r == '\u3000' {
 			pendingSpace = true
-			if r != '\u3000' {
-				pendingHasASCII = true
-			}
 			i += w
 			continue
 		}
@@ -848,38 +997,57 @@ func collapseUnmaskedInlineSpacesCore(line string, lineMask []bool, wantMask boo
 // compactInlineJSONSpans minifies valid JSON objects/arrays embedded inline or on their own lines
 // outside YAML frontmatter, quotes, and Markdown code fences, preserving exact key order and numbers.
 func compactInlineJSONSpans(text string) string {
-	out, _, _ := compactInlineJSONSpansWithMask(text)
+	out, _, _, _, _ := compactInlineJSONSpansWithMaskDiffCore(text, false, false)
 	return out
 }
 
 func compactInlineJSONSpansWithMask(text string) (string, []bool, bool) {
-	work, mask, changed, _, _ := compactInlineJSONSpansWithMaskDiff(text)
+	work, mask, changed, _, _ := compactInlineJSONSpansWithMaskDiffCore(text, true, false)
 	return work, mask, changed
 }
 
 func compactInlineJSONSpansWithMaskDiff(text string) (string, []bool, bool, string, string) {
+	return compactInlineJSONSpansWithMaskDiffCore(text, true, true)
+}
+
+func compactInlineJSONSpansWithMaskDiffCore(text string, wantMask, wantDiff bool) (string, []bool, bool, string, string) {
 	if !strings.Contains(text, "{") && !strings.Contains(text, "[") {
 		return text, nil, false, "", ""
 	}
 	skipMask, codeMask, fmEnd := buildLocalProtectionAndCodeMasks(text, true)
 	spans := findValidJSONSpansOutsideFences(text, skipMask, codeMask, fmEnd)
-	return compactInlineJSONSpansFromPrecomputedWithDiff(text, skipMask, spans)
+	return compactInlineJSONSpansFromPrecomputedCore(text, skipMask, spans, wantMask, wantDiff, true)
 }
 
 func compactInlineJSONSpansFromPrecomputed(text string, skipMask []bool, spans [][2]int) (string, []bool, bool) {
-	work, mask, changed, _, _ := compactInlineJSONSpansFromPrecomputedWithDiff(text, skipMask, spans)
+	work, mask, changed, _, _ := compactInlineJSONSpansFromPrecomputedCore(text, skipMask, spans, true, false, false)
 	return work, mask, changed
 }
 
 func compactInlineJSONSpansFromPrecomputedWithDiff(text string, skipMask []bool, spans [][2]int) (string, []bool, bool, string, string) {
+	return compactInlineJSONSpansFromPrecomputedCore(text, skipMask, spans, true, true, false)
+}
+
+func compactInlineJSONSpansFromPrecomputedCore(text string, skipMask []bool, spans [][2]int, wantMask, wantDiff, mutateMask bool) (string, []bool, bool, string, string) {
 	if len(spans) == 0 {
+		if !wantMask {
+			return text, nil, false, "", ""
+		}
 		return text, skipMask, false, "", ""
+	}
+	maxSpanLen := 0
+	for _, span := range spans {
+		if l := span[1] - span[0]; l > maxSpanLen {
+			maxSpanLen = l
+		}
 	}
 	var out, jsonOrig, jsonComp strings.Builder
 	var compact bytes.Buffer
-	var candBuf []byte
-	canSpliceMask := len(skipMask) == len(text)
+	compact.Grow(maxSpanLen)
+	candBuf := make([]byte, 0, maxSpanLen)
+	canSpliceMask := wantMask && len(skipMask) == len(text)
 	var outMask []bool
+	maskWritePos := 0
 	last := 0
 	changed := false
 	for _, span := range spans {
@@ -890,35 +1058,70 @@ func compactInlineJSONSpansFromPrecomputedWithDiff(text string, skipMask []bool,
 			if !changed {
 				out.Grow(len(text))
 				if canSpliceMask {
-					outMask = make([]bool, 0, len(text))
+					if mutateMask {
+						outMask = skipMask
+					} else {
+						outMask = make([]bool, 0, len(text))
+					}
 				}
 			}
 			out.WriteString(text[last:span[0]])
 			cBytes := compact.Bytes()
 			out.Write(cBytes)
-			jsonOrig.WriteString(cand)
-			jsonOrig.WriteByte('\n')
-			jsonComp.Write(cBytes)
-			jsonComp.WriteByte('\n')
+			if wantDiff {
+				jsonOrig.WriteString(cand)
+				jsonOrig.WriteByte('\n')
+				jsonComp.Write(cBytes)
+				jsonComp.WriteByte('\n')
+			}
 			if canSpliceMask {
-				outMask = append(outMask, skipMask[last:span[0]]...)
-				ci := 0
-				for mi := 0; mi < len(cBytes); mi++ {
-					cb := cBytes[mi]
-					for ci < len(cand) && cand[ci] != cb {
-						if cand[ci] == ' ' || cand[ci] == '\t' || cand[ci] == '\r' || cand[ci] == '\n' {
-							ci++
-							continue
+				if mutateMask {
+					prefixLen := span[0] - last
+					if prefixLen > 0 {
+						if maskWritePos != last {
+							copy(outMask[maskWritePos:maskWritePos+prefixLen], skipMask[last:span[0]])
 						}
-						canSpliceMask = false
-						break
+						maskWritePos += prefixLen
 					}
-					if !canSpliceMask || ci >= len(cand) {
-						canSpliceMask = false
-						break
+					ci := 0
+					for mi := 0; mi < len(cBytes); mi++ {
+						cb := cBytes[mi]
+						for ci < len(cand) && cand[ci] != cb {
+							if cand[ci] == ' ' || cand[ci] == '\t' || cand[ci] == '\r' || cand[ci] == '\n' {
+								ci++
+								continue
+							}
+							canSpliceMask = false
+							break
+						}
+						if !canSpliceMask || ci >= len(cand) {
+							canSpliceMask = false
+							break
+						}
+						outMask[maskWritePos] = skipMask[span[0]+ci]
+						maskWritePos++
+						ci++
 					}
-					outMask = append(outMask, skipMask[span[0]+ci])
-					ci++
+				} else {
+					outMask = append(outMask, skipMask[last:span[0]]...)
+					ci := 0
+					for mi := 0; mi < len(cBytes); mi++ {
+						cb := cBytes[mi]
+						for ci < len(cand) && cand[ci] != cb {
+							if cand[ci] == ' ' || cand[ci] == '\t' || cand[ci] == '\r' || cand[ci] == '\n' {
+								ci++
+								continue
+							}
+							canSpliceMask = false
+							break
+						}
+						if !canSpliceMask || ci >= len(cand) {
+							canSpliceMask = false
+							break
+						}
+						outMask = append(outMask, skipMask[span[0]+ci])
+						ci++
+					}
 				}
 			}
 			last = span[1]
@@ -926,16 +1129,34 @@ func compactInlineJSONSpansFromPrecomputedWithDiff(text string, skipMask []bool,
 		}
 	}
 	if !changed {
+		if !wantMask {
+			return text, nil, false, "", ""
+		}
 		return text, skipMask, false, "", ""
 	}
 	out.WriteString(text[last:])
+	res := out.String()
+	var origStr, compStr string
+	if wantDiff {
+		origStr = jsonOrig.String()
+		compStr = jsonComp.String()
+	}
 	if canSpliceMask {
-		outMask = append(outMask, skipMask[last:]...)
-		if len(outMask) == out.Len() {
-			return out.String(), outMask, true, jsonOrig.String(), jsonComp.String()
+		if mutateMask {
+			tailLen := len(text) - last
+			if tailLen > 0 {
+				copy(outMask[maskWritePos:maskWritePos+tailLen], skipMask[last:])
+				maskWritePos += tailLen
+			}
+			outMask = outMask[:maskWritePos]
+		} else {
+			outMask = append(outMask, skipMask[last:]...)
+		}
+		if len(outMask) == len(res) {
+			return res, outMask, true, origStr, compStr
 		}
 	}
-	return out.String(), nil, true, jsonOrig.String(), jsonComp.String()
+	return res, nil, true, origStr, compStr
 }
 
 func hasRequiredKeywordsFold(text string, requiredKeywords []string) bool {
@@ -1053,15 +1274,43 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 	} else {
 		fmEnd = frontmatterEndOffset(work)
 	}
-	type rawLine struct {
-		start int
-		end   int
-		text  string
-		mask  []bool
+	// Small inputs or EOF-masked inputs use full invariant check;
+	// on >2KB markdown prompts without EOF masks, check changed non-whitespace spans directly.
+	needsFullGuard := len(original) <= 2048 || (len(mask) > 0 && mask[len(mask)-1])
+	var diffOrig, diffComp strings.Builder
+
+	outBuf := make([]byte, 0, len(work))
+	lineCount := 0
+	lastLineBlank := false
+	lastLineOpeningXML := false
+	nonBlankEnd := 0
+	appendLine := func(s string, hardBreak, isOpeningXML bool) {
+		if lineCount > 0 {
+			outBuf = append(outBuf, '\n')
+		}
+		outBuf = append(outBuf, s...)
+		if hardBreak {
+			outBuf = append(outBuf, ' ', ' ')
+		}
+		lineCount++
+		if s == "" && !hardBreak {
+			lastLineBlank = true
+			lastLineOpeningXML = false
+		} else {
+			lastLineBlank = false
+			lastLineOpeningXML = isOpeningXML
+			nonBlankEnd = len(outBuf)
+		}
 	}
-	lines := make([]rawLine, 0, strings.Count(work, "\n")+1)
+
+	var collapseMaskBuf, stripMaskBuf []bool
+	blankRun := 0
+	inFrontmatter := false
+	inIndentedCode := false
+	prevRawBlank := true
+	prevNonBlankWasList := false
 	pos := 0
-	for pos <= len(work) {
+	for idx := 0; pos <= len(work); idx++ {
 		relNL := strings.IndexByte(work[pos:], '\n')
 		end := len(work)
 		if relNL >= 0 {
@@ -1071,33 +1320,8 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 		if contentEnd > pos && work[contentEnd-1] == '\r' && !mask[contentEnd-1] {
 			contentEnd--
 		}
-		lines = append(lines, rawLine{
-			start: pos,
-			end:   contentEnd,
-			text:  work[pos:contentEnd],
-			mask:  mask[pos:contentEnd],
-		})
-		if relNL < 0 {
-			break
-		}
-		pos = end + 1
-	}
-
-	// Small inputs or EOF-masked inputs use full invariant check;
-	// on >2KB markdown prompts without EOF masks, check changed non-whitespace spans directly.
-	needsFullGuard := len(original) <= 2048 || (len(mask) > 0 && mask[len(mask)-1])
-	var diffOrig, diffComp strings.Builder
-
-	outLines := make([]string, 0, len(lines))
-	var collapseMaskBuf, stripMaskBuf []bool
-	blankRun := 0
-	inFrontmatter := false
-	inIndentedCode := false
-	prevRawBlank := true
-	prevNonBlankWasList := false
-	for idx, ln := range lines {
-		lineText := ln.text
-		lineMask := ln.mask
+		lineText := work[pos:contentEnd]
+		lineMask := mask[pos:contentEnd]
 		allUnmasked := isUnmaskedRange(lineMask, 0, len(lineMask))
 		trimmedRaw := strings.TrimSpace(lineText)
 
@@ -1109,7 +1333,11 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 			}
 			inFrontmatter = true
 			prevRawBlank = false
-			outLines = append(outLines, lineText[:tEnd])
+			appendLine(lineText[:tEnd], false, false)
+			if relNL < 0 {
+				break
+			}
+			pos = end + 1
 			continue
 		}
 		if inFrontmatter {
@@ -1123,7 +1351,11 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 				inFrontmatter = false
 			}
 			prevRawBlank = trimmedLine == ""
-			outLines = append(outLines, lineText)
+			appendLine(lineText, false, false)
+			if relNL < 0 {
+				break
+			}
+			pos = end + 1
 			continue
 		}
 
@@ -1133,10 +1365,17 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 			prevRawBlank = false
 			prevNonBlankWasList = false
 			blankRun = 0
-			if strings.HasPrefix(trimmedRaw, "</") && len(outLines) > 0 && outLines[len(outLines)-1] == "" {
-				outLines = outLines[:len(outLines)-1]
+			isClosing := strings.HasPrefix(trimmedRaw, "</")
+			if isClosing && lastLineBlank {
+				outBuf = outBuf[:nonBlankEnd]
+				lineCount--
+				lastLineBlank = false
 			}
-			outLines = append(outLines, trimmedRaw)
+			appendLine(trimmedRaw, false, !isClosing)
+			if relNL < 0 {
+				break
+			}
+			pos = end + 1
 			continue
 		}
 
@@ -1152,7 +1391,11 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 			if inIndentedCode {
 				prevRawBlank = false
 				blankRun = 0
-				outLines = append(outLines, lineText)
+				appendLine(lineText, false, false)
+				if relNL < 0 {
+					break
+				}
+				pos = end + 1
 				continue
 			}
 		}
@@ -1164,18 +1407,36 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 		for tEnd > 0 && (lineText[tEnd-1] == ' ' || lineText[tEnd-1] == '\t') && !lineMask[tEnd-1] {
 			tEnd--
 		}
-		hardBreak := tEnd > 0 && rawLen-tEnd >= 2 && strings.HasSuffix(lineText, "  ") &&
-			idx+1 < len(lines) && strings.TrimSpace(lines[idx+1].text) != ""
+		hardBreak := false
+		if tEnd > 0 && rawLen-tEnd >= 2 && strings.HasSuffix(lineText, "  ") && relNL >= 0 {
+			nextPos := end + 1
+			nextRelNL := strings.IndexByte(work[nextPos:], '\n')
+			nextEnd := len(work)
+			if nextRelNL >= 0 {
+				nextEnd = nextPos + nextRelNL
+			}
+			nextContentEnd := nextEnd
+			if nextContentEnd > nextPos && work[nextContentEnd-1] == '\r' && !mask[nextContentEnd-1] {
+				nextContentEnd--
+			}
+			hardBreak = !isBlankText(work[nextPos:nextContentEnd])
+		}
 		lineText = lineText[:tEnd]
 		lineMask = lineMask[:tEnd]
 
-		allUnmasked = isUnmaskedRange(lineMask, 0, len(lineMask))
+		if !allUnmasked && tEnd < rawLen {
+			allUnmasked = isUnmaskedRange(lineMask, 0, len(lineMask))
+		}
 		trimmedLine := strings.TrimSpace(lineText)
 
 		// Drop standalone decorative horizontal rules when preceded by a blank line
 		// (preserving Setext H1/H2 underlines like "Heading\n---").
 		if prevRawBlank && allUnmasked && trimmedLine != "" && isHRRuleLine(trimmedLine) {
 			prevRawBlank = true
+			if relNL < 0 {
+				break
+			}
+			pos = end + 1
 			continue
 		}
 		wasPrevRawBlank := prevRawBlank
@@ -1184,25 +1445,37 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 		// Collapse excess unmasked blank lines (keep at most 1 blank line between blocks,
 		// and omit blank lines immediately inside standalone opening XML wrapper tags).
 		if trimmedLine == "" && allUnmasked {
-			if len(outLines) == 0 {
-				continue
-			}
-			prevLine := outLines[len(outLines)-1]
-			if isXMLWrapperTagLine(prevLine) && !strings.HasPrefix(prevLine, "</") {
+			if lineCount == 0 || lastLineOpeningXML {
+				if relNL < 0 {
+					break
+				}
+				pos = end + 1
 				continue
 			}
 			blankRun++
 			if blankRun > 1 {
+				if relNL < 0 {
+					break
+				}
+				pos = end + 1
 				continue
 			}
-			outLines = append(outLines, "")
+			appendLine("", false, false)
+			if relNL < 0 {
+				break
+			}
+			pos = end + 1
 			continue
 		}
 		blankRun = 0
-		prevNonBlankWasList = listPrefixLen(strings.TrimLeft(lineText, " \t")) > 0
+		lTrim := 0
+		for lTrim < len(lineText) && (lineText[lTrim] == ' ' || lineText[lTrim] == '\t') {
+			lTrim++
+		}
+		prevNonBlankWasList = listPrefixLen(lineText[lTrim:]) > 0
 
 		// Table formatting vs ordinary inline spacing & boilerplate cleanup.
-		if strings.HasPrefix(trimmedLine, "|") && strings.HasSuffix(trimmedLine, "|") && strings.Count(trimmedLine, "|") >= 2 {
+		if len(trimmedLine) >= 2 && trimmedLine[0] == '|' && trimmedLine[len(trimmedLine)-1] == '|' {
 			lineText = compactMarkdownTableLine(lineText, lineMask)
 		} else {
 			if !wasPrevRawBlank {
@@ -1232,17 +1505,15 @@ func localCompressDeterministicWithPrecomputed(original, encoding string, requir
 				}
 			}
 		}
-		if hardBreak {
-			lineText += "  "
+		appendLine(lineText, hardBreak, false)
+		if relNL < 0 {
+			break
 		}
-		outLines = append(outLines, lineText)
+		pos = end + 1
 	}
 
-	for len(outLines) > 0 && outLines[len(outLines)-1] == "" {
-		outLines = outLines[:len(outLines)-1]
-	}
-
-	candidate := strings.Join(outLines, "\n")
+	outBuf = outBuf[:nonBlankEnd]
+	candidate := string(outBuf)
 	if strings.TrimSpace(candidate) == "" || candidate == original {
 		return original, origTok, origTok, false
 	}
