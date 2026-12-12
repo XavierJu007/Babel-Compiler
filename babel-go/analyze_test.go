@@ -421,6 +421,32 @@ func TestAnalyzeMeasureLiteralCompositionDifferentialParity(t *testing.T) {
 			t.Fatalf("span parity mismatch (%s) for %q:\n got=%v\nwant=%v", label, text, gotSpans, wantSpans)
 		}
 
+		checkSpans := func(name string, scan func(string, func(int, int)), want [][2]int) {
+			t.Helper()
+			var got [][2]int
+			scan(text, func(s, e int) { got = append(got, [2]int{s, e}) })
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s span parity mismatch (%s) for %q:\n got=%v\nwant=%v", name, label, text, got, want)
+			}
+		}
+		var wantHeaders, wantFlags, wantCaps, wantNums [][2]int
+		for _, loc := range technicalHeaderRegex.FindAllStringIndex(text, -1) {
+			wantHeaders = append(wantHeaders, [2]int{loc[0], loc[1]})
+		}
+		for _, loc := range technicalCLIFlagRegex.FindAllStringSubmatchIndex(text, -1) {
+			wantFlags = append(wantFlags, [2]int{loc[2], loc[3]})
+		}
+		for _, loc := range analyzeAllCapsConstRE.FindAllStringIndex(text, -1) {
+			wantCaps = append(wantCaps, [2]int{loc[0], loc[1]})
+		}
+		for _, loc := range analyzeNumThresholdRE.FindAllStringIndex(text, -1) {
+			wantNums = append(wantNums, [2]int{loc[0], loc[1]})
+		}
+		checkSpans("header", scanTechnicalHeaderSpans, wantHeaders)
+		checkSpans("cliflag", scanTechnicalCLIFlagSpans, wantFlags)
+		checkSpans("allcaps", scanAnalyzeAllCapsConstSpans, wantCaps)
+		checkSpans("numthreshold", scanAnalyzeNumThresholdSpans, wantNums)
+
 		cnt, err := measureTokens(text, "o200k_base")
 		if err != nil {
 			t.Fatalf("measureTokens(%s): %v", label, err)
@@ -450,19 +476,24 @@ func TestAnalyzeMeasureLiteralCompositionDifferentialParity(t *testing.T) {
 		"RelPaths src/main.go a/b.txt. a/b.txt./foo a/b.txt/foo C:\\app\\config.json c://foo and/or and/or_else",
 		"Headers & flags X-Request-ID X-Goog-Api-Key --force-with-lease --count=1 p99 <= 450ms 5xx >= 0.5%",
 		"Bilingual: 请调用/api/v1/users接口验证user_id和authToken，确保p99<=200ms且UPPER_CONST不变。",
+		"Thresholds: <=-5ms >=10.5KiB != 100 req/s == 50元 < 3天 > 24小时 <= 60分钟 >= 30秒 != 5次 == 99USD <= 88CNY",
+		"Numeric edges: 50% 50%a -50% -50%a 1.2a 100.5.6 <<=5 <>5 !=-1.2ms 4xx 4XX p95 P99 p1 p1000 foo100ms 1-2ms",
+		"Consts & flags: AB ABC AB_1 _ABC ABC_ A1B X-A X-AB X-A-B --a --ab - --no-pager X-1-2",
 	}
 	for i, s := range edges {
 		assertParity("edge-"+string(rune('0'+i%10)), s)
 	}
 
-	// 3. 1,200+ fuzzed/bilingual strings
+	// 3. 2,000+ fuzzed/bilingual strings
 	rng := rand.New(rand.NewSource(20261212))
 	tokens := []string{
 		"a", "B", "0", "9", "_", ".", "-", "/", "\\", ":", "~", "+", "?", "=", "&", "#", ",", ";", " ", "\n",
-		"中", "文", "接口", "验证", "v2.1", "fooBar2.1", "TLS1.3", "://", "./", "../", "~/", "X-", "--",
-		"KiB", "user_id", "userId", "UPPER_CASE", "p99<=450ms", "`code`", `{"k":1}`,
+		"<", ">", "!", "%", "p", "P", "x", "X",
+		"中", "文", "接口", "验证", "元", "天", "小时", "分钟", "秒", "次", "req/s",
+		"v2.1", "fooBar2.1", "TLS1.3", "://", "./", "../", "~/", "X-", "--",
+		"KiB", "MiB", "GiB", "USD", "CNY", "user_id", "userId", "UPPER_CASE", "p99<=450ms", "`code`", `{"k":1}`,
 	}
-	for iter := 0; iter < 1200; iter++ {
+	for iter := 0; iter < 2000; iter++ {
 		var b strings.Builder
 		parts := 3 + rng.Intn(28)
 		for k := 0; k < parts; k++ {

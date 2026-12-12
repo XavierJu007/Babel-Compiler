@@ -3,7 +3,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"math/rand"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -173,6 +175,87 @@ func TestTokenCounterCacheEvictionAndFallback(t *testing.T) {
 		if len(shard.entries) > len(shard.slots) {
 			t.Fatalf("shard entries %d exceeded slot capacity %d", len(shard.entries), len(shard.slots))
 		}
+	}
+}
+
+func TestTokenCounterPieceDifferentialParity(t *testing.T) {
+	encodings := []struct {
+		name  string
+		encID uint8
+	}{
+		{"cl100k_base", 1},
+		{"o200k_base", 2},
+	}
+
+	assertExact := func(label, s string) {
+		t.Helper()
+		for _, enc := range encodings {
+			state := tokenCodecs[enc.name]
+			if _, err := countExactTokens(s, enc.name); err != nil {
+				t.Fatalf("%s (%s): countExactTokens error: %v", label, enc.name, err)
+			}
+			got, err := countExactTokensViaPieces(s, enc.encID, state.codec)
+			if err != nil {
+				t.Fatalf("%s (%s): countExactTokensViaPieces error: %v", label, enc.name, err)
+			}
+			ids, _, err := state.codec.Encode(s)
+			if err != nil {
+				t.Fatalf("%s (%s): codec.Encode error: %v", label, enc.name, err)
+			}
+			if got != len(ids) {
+				t.Fatalf("piece parity mismatch (%s / %s) for %q: got=%d want=%d", label, enc.name, s, got, len(ids))
+			}
+		}
+	}
+
+	// 1. Official reference vectors + realistic 15KB system prompt & tool outputs
+	for _, tc := range tokenCountReferenceCases(t) {
+		assertExact("ref-"+tc.Name, tc.Text)
+	}
+	assertExact("sys15", buildRealCodingAgentSystemPrompt())
+	for _, h := range buildRealCodingAgentToolHistory() {
+		assertExact("hist-"+h.ID, h.Output)
+	}
+
+	// 2. Targeted edge cases across contractions, case runs, combining marks, spaces, CRLF, slashes, emojis
+	edges := []string{
+		"",
+		" ",
+		"  ",
+		"   ",
+		"  a",
+		"   a",
+		"  123",
+		" \n",
+		"\n\n  \n\n",
+		"  \n  a",
+		"\r\n/\n/",
+		" .\n/ .\r\n \n",
+		"don't don't's DON'T I'm I'M A's A'S A'she A'the a're a'reX a'll a'lly a'l 's 'S 'a 'A '1 ' 's ' 'a",
+		"camelCase XMLHttp XML A中B A中文 中文A 中文abc ʰA ʰAa",
+		"a\u0301 A\u0301 A\u0301b A\u0301B !\u0301 \u0301! \u0301",
+		"1 12 123 1234 12345 007 42ms <=-5ms",
+		"<|endoftext|> <|fim_prefix|> <|fim_middle|> <|endofprompt|>",
+		"😀 👍🏽 🏳️‍🌈 \u00a0\u3000\t\v\f\r\n",
+	}
+	for i, s := range edges {
+		assertExact(fmt.Sprintf("edge-%d", i), s)
+	}
+
+	// 3. 3,000 fuzzed multilingual & boundary strings
+	rng := rand.New(rand.NewSource(20261212))
+	frags := []string{
+		"a", "A", "b", "Z", "0", "9", " ", "  ", "\t", "\n", "\r", "\r\n", "/", "\\", ".", ",", "!", "'",
+		"'s", "'S", "'t", "'re", "'VE", "'m", "'LL", "'d",
+		"中", "文", "ʰ", "\u0301", "\u00a0", "😀", "foo", "Bar", "UPPER", "123", "4567", "<|endoftext|>",
+	}
+	for iter := 0; iter < 3000; iter++ {
+		var b strings.Builder
+		n := 1 + rng.Intn(24)
+		for k := 0; k < n; k++ {
+			b.WriteString(frags[rng.Intn(len(frags))])
+		}
+		assertExact(fmt.Sprintf("fuzz-%d", iter), b.String())
 	}
 }
 

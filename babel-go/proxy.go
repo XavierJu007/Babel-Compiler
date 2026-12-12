@@ -180,9 +180,16 @@ const (
 	toolResultMemoTTL      = 30 * time.Minute
 )
 
+type toolResultMemoKey struct {
+	sum    [32]byte
+	kwHash [32]byte
+	enc    uint8
+	mode   uint8
+}
+
 var (
 	toolResultMemoMu        sync.Mutex
-	toolResultMemoCache     = newTTLLRU[string, toolResultMemoEntry](toolResultMemoCapacity)
+	toolResultMemoCache     = newTTLLRU[toolResultMemoKey, toolResultMemoEntry](toolResultMemoCapacity)
 	toolResultDedupLogCache = newTTLLRU[string, struct{}](toolResultMemoCapacity)
 )
 
@@ -191,6 +198,48 @@ func resetToolResultMemoCache() {
 	toolResultMemoCache.Reset()
 	toolResultDedupLogCache.Reset()
 	toolResultMemoMu.Unlock()
+}
+
+func makeToolResultMemoCacheKey(encoding, distillMode string, keywords []string, text string) toolResultMemoKey {
+	normEnc := normalizeTokenEncoding(encoding)
+	var encID uint8
+	switch normEnc {
+	case "cl100k_base":
+		encID = 1
+	case "o200k_base":
+		encID = 2
+	}
+	var modeID uint8
+	customMode := false
+	switch distillMode {
+	case "":
+		modeID = 0
+	case "epoch":
+		modeID = 'e'
+	case "aggressive":
+		modeID = 'a'
+	default:
+		customMode = true
+	}
+	key := toolResultMemoKey{
+		sum:  sha256SumString(text),
+		enc:  encID,
+		mode: modeID,
+	}
+	if customMode || len(keywords) > 0 || encID == 0 && normEnc != "estimate" {
+		h := sha256.New()
+		var sep [1]byte
+		_, _ = io.WriteString(h, normEnc)
+		_, _ = h.Write(sep[:])
+		_, _ = io.WriteString(h, distillMode)
+		_, _ = h.Write(sep[:])
+		for _, kw := range keywords {
+			_, _ = io.WriteString(h, kw)
+			_, _ = h.Write(sep[:])
+		}
+		h.Sum(key.kwHash[:0])
+	}
+	return key
 }
 
 func makeToolResultMemoKey(encoding, distillMode string, keywords []string, text string) string {
@@ -230,7 +279,7 @@ func translateToolResultBlockWithMode(ctx context.Context, protocol, role, text 
 		return text, "", 0, 0, false, false
 	}
 	startedAt := time.Now()
-	memoKey := makeToolResultMemoKey(p.TokenEncoding, distillMode, activeKeywords, text)
+	memoKey := makeToolResultMemoCacheKey(p.TokenEncoding, distillMode, activeKeywords, text)
 	toolResultMemoMu.Lock()
 	memo, memoHit := toolResultMemoCache.Get(memoKey)
 	toolResultMemoMu.Unlock()
@@ -447,13 +496,21 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 	}
 
 	// 纯内存快路径：主方案缓存优先；主方案未命中时若配置了备用方案则检查备用方案缓存。
-	if compiled, logID, compTok, hit := proxyCachedAdoptionWithOptions(protocol, role, text, p, blockDialect, domains, activeKeywords, cacheKey, &cfgSnapshot, dryRun); hit {
+	var preOrigPtr *TokenCount
+	if origMeasureOK {
+		preOrigPtr = &origCount
+	}
+	if compiled, logID, compTok, hit := proxyCachedAdoptionWithPrecomputed(protocol, role, text, p, blockDialect, domains, activeKeywords, cacheKey, &cfgSnapshot, dryRun, preOrigPtr); hit {
 		return compiled, logID, origTok, compTok
 	}
 	if hasFallback {
-		if compiled, logID, compTok, hit := proxyCachedAdoptionWithOptions(protocol, role, text, fbProfile, blockDialect, domains, activeKeywords, fbCacheKey, &cfgSnapshot, dryRun); hit {
+		var fbPreOrigPtr *TokenCount
+		if origMeasureOK && normalizeTokenEncoding(fbProfile.TokenEncoding) == normalizeTokenEncoding(p.TokenEncoding) {
+			fbPreOrigPtr = &origCount
+		}
+		if compiled, logID, compTok, hit := proxyCachedAdoptionWithPrecomputed(protocol, role, text, fbProfile, blockDialect, domains, activeKeywords, fbCacheKey, &cfgSnapshot, dryRun, fbPreOrigPtr); hit {
 			fbOrigTok := origTok
-			if normalizeTokenEncoding(fbProfile.TokenEncoding) != normalizeTokenEncoding(p.TokenEncoding) {
+			if fbPreOrigPtr == nil && normalizeTokenEncoding(fbProfile.TokenEncoding) != normalizeTokenEncoding(p.TokenEncoding) {
 				if fbOrigCount, fbOrigErr := measureTokens(text, fbProfile.TokenEncoding); fbOrigErr == nil {
 					fbOrigTok = fbOrigCount.Tokens
 				} else {
@@ -805,6 +862,10 @@ func proxyCachedAdoptionWithConfig(protocol, role, text string, p Profile, diale
 }
 
 func proxyCachedAdoptionWithOptions(protocol, role, text string, p Profile, dialect Dialect, domains, keywords []string, cacheKey string, preloadedCfg *Config, dryRun bool) (string, string, int, bool) {
+	return proxyCachedAdoptionWithPrecomputed(protocol, role, text, p, dialect, domains, keywords, cacheKey, preloadedCfg, dryRun, nil)
+}
+
+func proxyCachedAdoptionWithPrecomputed(protocol, role, text string, p Profile, dialect Dialect, domains, keywords []string, cacheKey string, preloadedCfg *Config, dryRun bool, preOrig *TokenCount) (string, string, int, bool) {
 	startedAt := time.Now()
 	if proxyValidationCacheTTL <= 0 {
 		return "", "", 0, false
@@ -842,9 +903,15 @@ func proxyCachedAdoptionWithOptions(protocol, role, text string, p Profile, dial
 		return "", "", 0, false
 	}
 
-	before, err := measureTokens(text, p.TokenEncoding)
-	if err != nil {
-		return "", "", 0, false
+	var before TokenCount
+	if preOrig != nil {
+		before = *preOrig
+	} else {
+		var err error
+		before, err = measureTokens(text, p.TokenEncoding)
+		if err != nil {
+			return "", "", 0, false
+		}
 	}
 	after, err := measureTokens(entry.Compiled, p.TokenEncoding)
 	if err != nil || after.Tokens >= before.Tokens {

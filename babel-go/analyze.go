@@ -166,20 +166,32 @@ func measureMaskTokens(text string, mask []bool, encoding string) int {
 	if len(mask) != len(text) {
 		return 0
 	}
-	var b strings.Builder
-	segStart := -1
-	prevEnd := -1
+	var (
+		b        strings.Builder
+		firstSeg string
+		firstEnd = -1
+		prevEnd  = -1
+		segStart = -1
+	)
 	appendSeg := func(start, end int) {
 		seg := strings.TrimSpace(text[start:end])
 		if seg == "" {
 			return
 		}
-		if prevEnd >= 0 {
-			if strings.ContainsRune(text[prevEnd:start], '\n') {
-				b.WriteByte('\n')
-			} else {
-				b.WriteByte(' ')
-			}
+		if firstEnd < 0 {
+			firstSeg = seg
+			firstEnd = end
+			prevEnd = end
+			return
+		}
+		if b.Len() == 0 {
+			b.Grow(len(firstSeg) + len(seg) + 64)
+			b.WriteString(firstSeg)
+		}
+		if strings.ContainsRune(text[prevEnd:start], '\n') {
+			b.WriteByte('\n')
+		} else {
+			b.WriteByte(' ')
 		}
 		b.WriteString(seg)
 		prevEnd = end
@@ -195,10 +207,14 @@ func measureMaskTokens(text string, mask []bool, encoding string) int {
 	if segStart >= 0 {
 		appendSeg(segStart, len(text))
 	}
-	if b.Len() == 0 {
+	if firstEnd < 0 {
 		return 0
 	}
-	c, err := measureTokens(b.String(), encoding)
+	target := firstSeg
+	if b.Len() > 0 {
+		target = b.String()
+	}
+	c, err := measureTokens(target, encoding)
 	if err != nil {
 		return 0
 	}
@@ -427,6 +443,352 @@ func scanTechnicalProtectedSpans(s string, mark func(start, end int)) {
 	}
 }
 
+// scanTechnicalHeaderSpans scans s in O(N) without allocations, emitting exact
+// byte spans matching technicalHeaderRegex.FindAllStringIndex(s, -1).
+func scanTechnicalHeaderSpans(s string, mark func(start, end int)) {
+	n := len(s)
+	for pos := 0; pos+5 <= n; {
+		rel := strings.Index(s[pos:], "X-")
+		if rel < 0 {
+			return
+		}
+		start := pos + rel
+		if start+5 > n {
+			return
+		}
+		if start > 0 && isASCIIIdentifier(s[start-1]) {
+			pos = start + 2
+			continue
+		}
+		c := s[start+2]
+		if c < 'A' || c > 'Z' {
+			pos = start + 2
+			continue
+		}
+		p := start + 3
+		for p < n && isASCIIAlnum(s[p]) {
+			p++
+		}
+		firstSegLen := p - (start + 2)
+		lastValidEnd := 0
+		if firstSegLen >= 3 && (p == n || !isASCIIIdentifier(s[p])) {
+			lastValidEnd = p
+		}
+		for p+1 < n && s[p] == '-' && isASCIIAlnum(s[p+1]) {
+			p += 2
+			for p < n && isASCIIAlnum(s[p]) {
+				p++
+			}
+			if p == n || !isASCIIIdentifier(s[p]) {
+				lastValidEnd = p
+			}
+		}
+		if lastValidEnd > 0 {
+			mark(start, lastValidEnd)
+			pos = lastValidEnd
+		} else {
+			pos = start + 2
+		}
+	}
+}
+
+// scanTechnicalCLIFlagSpans scans s in O(N) without allocations, emitting exact
+// capture group spans matching technicalCLIFlagRegex.FindAllStringSubmatchIndex(s, -1).
+func scanTechnicalCLIFlagSpans(s string, mark func(start, end int)) {
+	n := len(s)
+	for pos := 0; pos+4 <= n; {
+		rel := strings.Index(s[pos:], "--")
+		if rel < 0 {
+			return
+		}
+		start := pos + rel
+		if start+4 > n {
+			return
+		}
+		if start > 0 && (isASCIIIdentifier(s[start-1]) || s[start-1] == '-') {
+			pos = start + 2
+			continue
+		}
+		if !isASCIIAlpha(s[start+2]) {
+			pos = start + 2
+			continue
+		}
+		end := start + 3
+		if !isASCIIIdentifier(s[end]) && s[end] != '-' {
+			pos = end
+			continue
+		}
+		end++
+		for end < n && (isASCIIIdentifier(s[end]) || s[end] == '-') {
+			end++
+		}
+		mark(start, end)
+		pos = end
+	}
+}
+
+// scanAnalyzeAllCapsConstSpans scans s in O(N) without allocations, emitting exact
+// byte spans matching analyzeAllCapsConstRE (`\b[A-Z][A-Z0-9_]{2,}\b`).
+func scanAnalyzeAllCapsConstSpans(s string, mark func(start, end int)) {
+	n := len(s)
+	for i := 0; i < n; {
+		b := s[i]
+		if !isASCIIIdentifier(b) {
+			i++
+			continue
+		}
+		if b < 'A' || b > 'Z' {
+			for i < n && isASCIIIdentifier(s[i]) {
+				i++
+			}
+			continue
+		}
+		end := i + 1
+		allValid := true
+		for end < n && isASCIIIdentifier(s[end]) {
+			c := s[end]
+			if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+				allValid = false
+			}
+			end++
+		}
+		if allValid && end-i >= 3 {
+			mark(i, end)
+		}
+		i = end
+	}
+}
+
+func isRE2Whitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\f' || b == '\r'
+}
+
+func scanAnalyzeFloatDigits(s string, pos int) (end int, dotPos int) {
+	n := len(s)
+	end = pos
+	for end < n && isASCIIDigit(s[end]) {
+		end++
+	}
+	dotPos = -1
+	if end+1 < n && s[end] == '.' && isASCIIDigit(s[end+1]) {
+		dotPos = end
+		end += 2
+		for end < n && isASCIIDigit(s[end]) {
+			end++
+		}
+	}
+	return end, dotPos
+}
+
+func matchAnalyzeThresholdUnit(s string, pos int, includeCurrencyAndCJK bool) (unitLen int, lastIsWord bool) {
+	rem := s[pos:]
+	switch rem[0] {
+	case '%':
+		return 1, false
+	case 'm':
+		if strings.HasPrefix(rem, "ms") {
+			return 2, true
+		}
+		if strings.HasPrefix(rem, "min") {
+			return 3, true
+		}
+	case 's', 'h', 'd':
+		return 1, true
+	case 'p':
+		if strings.HasPrefix(rem, "px") {
+			return 2, true
+		}
+	case 'K':
+		if strings.HasPrefix(rem, "KB") {
+			return 2, true
+		}
+		if strings.HasPrefix(rem, "KiB") {
+			return 3, true
+		}
+	case 'M':
+		if strings.HasPrefix(rem, "MB") {
+			return 2, true
+		}
+		if strings.HasPrefix(rem, "MiB") {
+			return 3, true
+		}
+	case 'G':
+		if strings.HasPrefix(rem, "GB") {
+			return 2, true
+		}
+		if strings.HasPrefix(rem, "GiB") {
+			return 3, true
+		}
+	case 'T':
+		if strings.HasPrefix(rem, "TB") {
+			return 2, true
+		}
+	case 'r':
+		if strings.HasPrefix(rem, "req/s") {
+			return 5, true
+		}
+	}
+	if !includeCurrencyAndCJK {
+		return 0, false
+	}
+	switch rem[0] {
+	case 'U':
+		if strings.HasPrefix(rem, "USD") {
+			return 3, true
+		}
+	case 'C':
+		if strings.HasPrefix(rem, "CNY") {
+			return 3, true
+		}
+	case 0xE5: // 元, 天, 小时, 分钟
+		switch {
+		case strings.HasPrefix(rem, "元"), strings.HasPrefix(rem, "天"):
+			return 3, false
+		case strings.HasPrefix(rem, "小时"), strings.HasPrefix(rem, "分钟"):
+			return 6, false
+		}
+	case 0xE6: // 次
+		if strings.HasPrefix(rem, "次") {
+			return 3, false
+		}
+	case 0xE7: // 秒
+		if strings.HasPrefix(rem, "秒") {
+			return 3, false
+		}
+	}
+	return 0, false
+}
+
+// scanAnalyzeNumThresholdSpans scans s in O(N) without allocations, emitting exact
+// byte spans matching analyzeNumThresholdRE.FindAllStringIndex(s, -1).
+func scanAnalyzeNumThresholdSpans(s string, mark func(start, end int)) {
+	n := len(s)
+	for i := 0; i < n; {
+		b := s[i]
+		// Alt 1: (?:<=|>=|!=|==|<|>)\s*-?\d+(?:\.\d+)?(?:\s*(?:unit))?
+		if b == '<' || b == '>' || b == '!' || b == '=' {
+			opLen := 0
+			if (b == '<' || b == '>') && i+1 < n && s[i+1] == '=' {
+				opLen = 2
+			} else if (b == '!' || b == '=') && i+1 < n && s[i+1] == '=' {
+				opLen = 2
+			} else if b == '<' || b == '>' {
+				opLen = 1
+			}
+			if opLen > 0 {
+				p := i + opLen
+				for p < n && isRE2Whitespace(s[p]) {
+					p++
+				}
+				if p < n && s[p] == '-' {
+					p++
+				}
+				if p < n && isASCIIDigit(s[p]) {
+					end, _ := scanAnalyzeFloatDigits(s, p)
+					u := end
+					for u < n && isRE2Whitespace(s[u]) {
+						u++
+					}
+					if u < n {
+						if uLen, _ := matchAnalyzeThresholdUnit(s, u, true); uLen > 0 {
+							end = u + uLen
+						}
+					}
+					mark(i, end)
+					i = end
+					continue
+				}
+			}
+			i++
+			continue
+		}
+
+		// Alt 2 (leading '-'): -\d+(?:\.\d+)?(?:unit)\b
+		if b == '-' {
+			if i+1 < n && isASCIIDigit(s[i+1]) {
+				numEnd, _ := scanAnalyzeFloatDigits(s, i+1)
+				if numEnd < n {
+					if uLen, lastIsWord := matchAnalyzeThresholdUnit(s, numEnd, false); uLen > 0 {
+						uEnd := numEnd + uLen
+						var boundaryOK bool
+						if lastIsWord {
+							boundaryOK = uEnd == n || !isASCIIIdentifier(s[uEnd])
+						} else {
+							boundaryOK = uEnd < n && isASCIIIdentifier(s[uEnd])
+						}
+						if boundaryOK {
+							mark(i, uEnd)
+							i = uEnd
+							continue
+						}
+					}
+				}
+			}
+			i++
+			continue
+		}
+
+		// Alt 3: (?i)\bp\d{2,3}\b
+		if (b == 'p' || b == 'P') && (i == 0 || !isASCIIIdentifier(s[i-1])) {
+			p := i + 1
+			for p < n && p < i+4 && isASCIIDigit(s[p]) {
+				p++
+			}
+			if p >= i+3 && (p == n || !isASCIIIdentifier(s[p])) {
+				mark(i, p)
+				i = p
+				continue
+			}
+		}
+
+		// Alt 2 (digit), Alt 4 (\b\d+xx\b, case-insensitive after (?i)), Alt 5 (\b\d+(?:\.\d+)?\b)
+		if isASCIIDigit(b) {
+			numEnd, dotPos := scanAnalyzeFloatDigits(s, i)
+			if numEnd < n {
+				if uLen, lastIsWord := matchAnalyzeThresholdUnit(s, numEnd, false); uLen > 0 {
+					uEnd := numEnd + uLen
+					var boundaryOK bool
+					if lastIsWord {
+						boundaryOK = uEnd == n || !isASCIIIdentifier(s[uEnd])
+					} else {
+						boundaryOK = uEnd < n && isASCIIIdentifier(s[uEnd])
+					}
+					if boundaryOK {
+						mark(i, uEnd)
+						i = uEnd
+						continue
+					}
+				}
+			}
+			if i == 0 || !isASCIIIdentifier(s[i-1]) {
+				// Alt 4: \b\d+xx\b (note: (?i) precedes this branch in analyzeNumThresholdRE)
+				dEnd := numEnd
+				if dotPos >= 0 {
+					dEnd = dotPos
+				}
+				if dEnd+2 <= n && (s[dEnd] == 'x' || s[dEnd] == 'X') && (s[dEnd+1] == 'x' || s[dEnd+1] == 'X') &&
+					(dEnd+2 == n || !isASCIIIdentifier(s[dEnd+2])) {
+					mark(i, dEnd+2)
+					i = dEnd + 2
+					continue
+				}
+				// Alt 5: \b\d+(?:\.\d+)?\b (backtracks (?:\.\d+)? if trailing word char blocks \b)
+				if numEnd == n || !isASCIIIdentifier(s[numEnd]) {
+					mark(i, numEnd)
+					i = numEnd
+					continue
+				}
+				if dotPos >= 0 {
+					mark(i, dotPos)
+					i = dotPos
+					continue
+				}
+			}
+		}
+		i++
+	}
+}
+
 // measureLiteralComposition computes token counts and ratios of non-rewritable structural regions
 // (inline & embedded JSON, code spans/fences, quoted literals, URLs, technical tokens, numeric bounds).
 func measureLiteralComposition(text, encoding string) LiteralComposition {
@@ -475,22 +837,14 @@ func measureLiteralCompositionWithPrecomputed(text, encoding string, origTok int
 		markMaskSpan(protMask, start, end)
 	}
 	if strings.Contains(text, "X-") {
-		for _, loc := range technicalHeaderRegex.FindAllStringIndex(text, -1) {
-			markTech(loc[0], loc[1])
-		}
+		scanTechnicalHeaderSpans(text, markTech)
 	}
 	if strings.Contains(text, "--") {
-		for _, loc := range technicalCLIFlagRegex.FindAllStringSubmatchIndex(text, -1) {
-			markTech(loc[2], loc[3])
-		}
+		scanTechnicalCLIFlagSpans(text, markTech)
 	}
 	scanTechnicalProtectedSpans(text, markTech)
-	for _, loc := range analyzeAllCapsConstRE.FindAllStringIndex(text, -1) {
-		markTech(loc[0], loc[1])
-	}
-	for _, loc := range analyzeNumThresholdRE.FindAllStringIndex(text, -1) {
-		markTech(loc[0], loc[1])
-	}
+	scanAnalyzeAllCapsConstSpans(text, markTech)
+	scanAnalyzeNumThresholdSpans(text, markTech)
 
 	codeTok := measureMaskTokens(text, codeMask, encoding)
 	jsonTok := 0
