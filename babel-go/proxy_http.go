@@ -379,6 +379,169 @@ func proxyROISummaryForProfile(p Profile) map[string]any {
 	}
 }
 
+type modelPricing struct {
+	InputUSDPer1M     float64
+	OutputUSDPer1M    float64
+	CacheReadDiscount float64
+}
+
+type modelPricingRule struct {
+	prefix  string
+	pricing modelPricing
+}
+
+// Reference USD per 1M token pricing (2025–2026) sorted longest-prefix first at init.
+var modelPricingTable = []modelPricingRule{
+	// Anthropic Claude 4.x & 3.x
+	{"claude-opus-4-6", modelPricing{InputUSDPer1M: 5.00, OutputUSDPer1M: 25.00, CacheReadDiscount: 0.90}},
+	{"claude-opus-4.6", modelPricing{InputUSDPer1M: 5.00, OutputUSDPer1M: 25.00, CacheReadDiscount: 0.90}},
+	{"claude-opus-4-5", modelPricing{InputUSDPer1M: 5.00, OutputUSDPer1M: 25.00, CacheReadDiscount: 0.90}},
+	{"claude-opus-4.5", modelPricing{InputUSDPer1M: 5.00, OutputUSDPer1M: 25.00, CacheReadDiscount: 0.90}},
+	{"claude-opus-4-1", modelPricing{InputUSDPer1M: 15.00, OutputUSDPer1M: 75.00, CacheReadDiscount: 0.90}},
+	{"claude-opus-4.1", modelPricing{InputUSDPer1M: 15.00, OutputUSDPer1M: 75.00, CacheReadDiscount: 0.90}},
+	{"claude-opus-4", modelPricing{InputUSDPer1M: 15.00, OutputUSDPer1M: 75.00, CacheReadDiscount: 0.90}},
+	{"claude-sonnet-4-6", modelPricing{InputUSDPer1M: 3.00, OutputUSDPer1M: 15.00, CacheReadDiscount: 0.90}},
+	{"claude-sonnet-4.6", modelPricing{InputUSDPer1M: 3.00, OutputUSDPer1M: 15.00, CacheReadDiscount: 0.90}},
+	{"claude-sonnet-4-5", modelPricing{InputUSDPer1M: 3.00, OutputUSDPer1M: 15.00, CacheReadDiscount: 0.90}},
+	{"claude-sonnet-4.5", modelPricing{InputUSDPer1M: 3.00, OutputUSDPer1M: 15.00, CacheReadDiscount: 0.90}},
+	{"claude-sonnet-4", modelPricing{InputUSDPer1M: 3.00, OutputUSDPer1M: 15.00, CacheReadDiscount: 0.90}},
+	{"claude-haiku-4-5", modelPricing{InputUSDPer1M: 1.00, OutputUSDPer1M: 5.00, CacheReadDiscount: 0.90}},
+	{"claude-haiku-4.5", modelPricing{InputUSDPer1M: 1.00, OutputUSDPer1M: 5.00, CacheReadDiscount: 0.90}},
+	{"claude-3-7-sonnet", modelPricing{InputUSDPer1M: 3.00, OutputUSDPer1M: 15.00, CacheReadDiscount: 0.90}},
+	{"claude-3.7-sonnet", modelPricing{InputUSDPer1M: 3.00, OutputUSDPer1M: 15.00, CacheReadDiscount: 0.90}},
+	{"claude-3-5-sonnet", modelPricing{InputUSDPer1M: 3.00, OutputUSDPer1M: 15.00, CacheReadDiscount: 0.90}},
+	{"claude-3.5-sonnet", modelPricing{InputUSDPer1M: 3.00, OutputUSDPer1M: 15.00, CacheReadDiscount: 0.90}},
+	{"claude-3-5-haiku", modelPricing{InputUSDPer1M: 0.80, OutputUSDPer1M: 4.00, CacheReadDiscount: 0.90}},
+	{"claude-3.5-haiku", modelPricing{InputUSDPer1M: 0.80, OutputUSDPer1M: 4.00, CacheReadDiscount: 0.90}},
+	{"claude-3-opus", modelPricing{InputUSDPer1M: 15.00, OutputUSDPer1M: 75.00, CacheReadDiscount: 0.90}},
+	{"claude-3-sonnet", modelPricing{InputUSDPer1M: 3.00, OutputUSDPer1M: 15.00, CacheReadDiscount: 0.90}},
+	{"claude-3-haiku", modelPricing{InputUSDPer1M: 0.25, OutputUSDPer1M: 1.25, CacheReadDiscount: 0.90}},
+
+	// OpenAI GPT-5, GPT-4.1, GPT-4o, and o-series
+	{"gpt-5-mini", modelPricing{InputUSDPer1M: 0.25, OutputUSDPer1M: 2.00, CacheReadDiscount: 0.90}},
+	{"gpt-5-nano", modelPricing{InputUSDPer1M: 0.05, OutputUSDPer1M: 0.40, CacheReadDiscount: 0.90}},
+	{"gpt-5", modelPricing{InputUSDPer1M: 1.25, OutputUSDPer1M: 10.00, CacheReadDiscount: 0.90}},
+	{"gpt-4.1-mini", modelPricing{InputUSDPer1M: 0.40, OutputUSDPer1M: 1.60, CacheReadDiscount: 0.75}},
+	{"gpt-4.1-nano", modelPricing{InputUSDPer1M: 0.10, OutputUSDPer1M: 0.40, CacheReadDiscount: 0.75}},
+	{"gpt-4.1", modelPricing{InputUSDPer1M: 2.00, OutputUSDPer1M: 8.00, CacheReadDiscount: 0.75}},
+	{"gpt-4o-mini", modelPricing{InputUSDPer1M: 0.15, OutputUSDPer1M: 0.60, CacheReadDiscount: 0.50}},
+	{"gpt-4o", modelPricing{InputUSDPer1M: 2.50, OutputUSDPer1M: 10.00, CacheReadDiscount: 0.50}},
+	{"o4-mini", modelPricing{InputUSDPer1M: 1.10, OutputUSDPer1M: 4.40, CacheReadDiscount: 0.75}},
+	{"o3-mini", modelPricing{InputUSDPer1M: 1.10, OutputUSDPer1M: 4.40, CacheReadDiscount: 0.50}},
+	{"o3-pro", modelPricing{InputUSDPer1M: 20.00, OutputUSDPer1M: 80.00, CacheReadDiscount: 0.0}},
+	{"o3", modelPricing{InputUSDPer1M: 2.00, OutputUSDPer1M: 8.00, CacheReadDiscount: 0.75}},
+	{"o1-mini", modelPricing{InputUSDPer1M: 1.10, OutputUSDPer1M: 4.40, CacheReadDiscount: 0.50}},
+	{"o1", modelPricing{InputUSDPer1M: 15.00, OutputUSDPer1M: 60.00, CacheReadDiscount: 0.50}},
+
+	// Google Gemini 3, 2.5, and 2.0
+	{"gemini-3-pro", modelPricing{InputUSDPer1M: 2.00, OutputUSDPer1M: 12.00, CacheReadDiscount: 0.90}},
+	{"gemini-3-flash", modelPricing{InputUSDPer1M: 0.50, OutputUSDPer1M: 3.00, CacheReadDiscount: 0.90}},
+	{"gemini-2.5-pro", modelPricing{InputUSDPer1M: 1.25, OutputUSDPer1M: 10.00, CacheReadDiscount: 0.90}},
+	{"gemini-2.5-flash-lite", modelPricing{InputUSDPer1M: 0.10, OutputUSDPer1M: 0.40, CacheReadDiscount: 0.90}},
+	{"gemini-2.5-flash", modelPricing{InputUSDPer1M: 0.30, OutputUSDPer1M: 2.50, CacheReadDiscount: 0.90}},
+	{"gemini-2.0-flash-lite", modelPricing{InputUSDPer1M: 0.075, OutputUSDPer1M: 0.30, CacheReadDiscount: 0.75}},
+	{"gemini-2.0-flash", modelPricing{InputUSDPer1M: 0.10, OutputUSDPer1M: 0.40, CacheReadDiscount: 0.75}},
+
+	// DeepSeek
+	{"deepseek-reasoner", modelPricing{InputUSDPer1M: 0.55, OutputUSDPer1M: 2.19, CacheReadDiscount: 0.75}},
+	{"deepseek-r1", modelPricing{InputUSDPer1M: 0.55, OutputUSDPer1M: 2.19, CacheReadDiscount: 0.75}},
+	{"deepseek-chat", modelPricing{InputUSDPer1M: 0.28, OutputUSDPer1M: 0.42, CacheReadDiscount: 0.90}},
+	{"deepseek-v3", modelPricing{InputUSDPer1M: 0.28, OutputUSDPer1M: 0.42, CacheReadDiscount: 0.90}},
+
+	// Qwen3 API tiers and local $0 default
+	{"qwen3-max", modelPricing{InputUSDPer1M: 1.20, OutputUSDPer1M: 6.00, CacheReadDiscount: 0.80}},
+	{"qwen3-coder-plus", modelPricing{InputUSDPer1M: 1.00, OutputUSDPer1M: 5.00, CacheReadDiscount: 0.80}},
+	{"qwen3-coder", modelPricing{InputUSDPer1M: 1.00, OutputUSDPer1M: 5.00, CacheReadDiscount: 0.80}},
+	{"qwen3-plus", modelPricing{InputUSDPer1M: 0.40, OutputUSDPer1M: 1.20, CacheReadDiscount: 0.80}},
+	{"qwen3-flash", modelPricing{InputUSDPer1M: 0.05, OutputUSDPer1M: 0.40, CacheReadDiscount: 0.80}},
+	{"qwen3-turbo", modelPricing{InputUSDPer1M: 0.05, OutputUSDPer1M: 0.40, CacheReadDiscount: 0.80}},
+	{"qwen3-235b", modelPricing{InputUSDPer1M: 0.22, OutputUSDPer1M: 0.88, CacheReadDiscount: 0.80}},
+	{"qwen3-32b", modelPricing{InputUSDPer1M: 0.10, OutputUSDPer1M: 0.30, CacheReadDiscount: 0.0}},
+	{"qwen3-30b", modelPricing{InputUSDPer1M: 0.10, OutputUSDPer1M: 0.30, CacheReadDiscount: 0.0}},
+	{"qwen3", modelPricing{InputUSDPer1M: 0.0, OutputUSDPer1M: 0.0, CacheReadDiscount: 0.0}},
+}
+
+func init() {
+	slices.SortFunc(modelPricingTable, func(a, b modelPricingRule) int {
+		if len(a.prefix) != len(b.prefix) {
+			if len(a.prefix) > len(b.prefix) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.prefix, b.prefix)
+	})
+}
+
+func stripModelDateSuffix(s string) string {
+	for {
+		n := len(s)
+		switch {
+		case n > 11 && s[n-11] == '-' && s[n-6] == '-' && s[n-3] == '-' &&
+			isAllASCIIDigits(s[n-10:n-6]) && isAllASCIIDigits(s[n-5:n-3]) && isAllASCIIDigits(s[n-2:]):
+			s = s[:n-11]
+		case n > 9 && s[n-9] == '-' && isAllASCIIDigits(s[n-8:]):
+			s = s[:n-9]
+		default:
+			return s
+		}
+	}
+}
+
+func isModelPrefixBoundary(b byte) bool {
+	return b == '-' || b == '_' || b == ':'
+}
+
+func hasLocalQuantSuffix(s string) bool {
+	for _, suf := range []string{"-gguf", "-awq", "-gptq", "-fp16", "-q4_k_m", "-q4_k_s", "-q5_k_m", "-q8_0"} {
+		if strings.HasSuffix(s, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+// estimateModelPricing returns reference USD/1M token pricing for a model ID
+// using deterministic longest-prefix matching after normalizing provider
+// prefixes, :tag suffixes, and trailing date stamps.
+func estimateModelPricing(model string) (modelPricing, bool) {
+	norm := strings.ToLower(strings.TrimSpace(model))
+	if norm == "" {
+		return modelPricing{}, false
+	}
+	if strings.HasPrefix(norm, "ollama/") || strings.HasPrefix(norm, "local/") || strings.HasPrefix(norm, "lmstudio/") {
+		return modelPricing{}, true
+	}
+	if slash := strings.LastIndexByte(norm, '/'); slash >= 0 {
+		norm = norm[slash+1:]
+		if norm == "" {
+			return modelPricing{}, false
+		}
+	}
+	if colon := strings.IndexByte(norm, ':'); colon >= 0 {
+		tag := norm[colon:]
+		if tag == ":free" || strings.HasPrefix(norm, "qwen3") {
+			return modelPricing{}, true
+		}
+		norm = norm[:colon]
+		if norm == "" {
+			return modelPricing{}, false
+		}
+	}
+	norm = stripModelDateSuffix(norm)
+	if strings.HasPrefix(norm, "qwen3") && hasLocalQuantSuffix(norm) {
+		return modelPricing{}, true
+	}
+	for _, rule := range modelPricingTable {
+		if strings.HasPrefix(norm, rule.prefix) {
+			if len(norm) == len(rule.prefix) || isModelPrefixBoundary(norm[len(rule.prefix)]) {
+				return rule.pricing, true
+			}
+		}
+	}
+	return modelPricing{}, false
+}
+
 type proxyUpstreamUsage struct {
 	PromptTokens        int
 	CachedTokens        int

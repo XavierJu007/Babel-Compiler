@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -131,6 +132,101 @@ func describeListenEndpoints(actualAddr string) (localURL string, lanURLs []stri
 		return directURL, []string{directURL}, true, port
 	}
 	return directURL, nil, false, port
+}
+
+func writeUnauthorizedAPI(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	w.WriteHeader(http.StatusUnauthorized)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"detail": "缺少或无效的管理接口鉴权凭据（请通过 Authorization: Bearer 或 X-Babel-Auth-Token 提供 BABEL_AUTH_TOKEN）",
+	})
+}
+
+func parseETagList(raw string) []string {
+	var out []string
+	inQuotes := false
+	escaped := false
+	start := 0
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' && inQuotes {
+			escaped = true
+			continue
+		}
+		if c == '"' {
+			inQuotes = !inQuotes
+			continue
+		}
+		if c == ',' && !inQuotes {
+			if tok := strings.TrimSpace(raw[start:i]); tok != "" {
+				out = append(out, tok)
+			}
+			start = i + 1
+		}
+	}
+	if tok := strings.TrimSpace(raw[start:]); tok != "" {
+		out = append(out, tok)
+	}
+	return out
+}
+
+func normalizeWeakETag(tag string) (string, bool) {
+	tag = strings.TrimSpace(tag)
+	tag = strings.TrimPrefix(tag, "W/")
+	if len(tag) >= 2 && tag[0] == '"' && tag[len(tag)-1] == '"' {
+		return tag, true
+	}
+	return "", false
+}
+
+func ifNoneMatchMatches(headers []string, currentETag string) bool {
+	targetOpaque, ok := normalizeWeakETag(currentETag)
+	if !ok {
+		return false
+	}
+	for _, raw := range headers {
+		for _, tok := range parseETagList(raw) {
+			if tok == "*" {
+				return true
+			}
+			if candOpaque, valid := normalizeWeakETag(tok); valid && candOpaque == targetOpaque {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// writeJSONWithWeakETag serializes payload deterministically, emits a weak ETag
+// and Vary: Authorization, and short-circuits with 304 Not Modified (zero body)
+// when If-None-Match matches. Callers must enforce auth and method checks first.
+func writeJSONWithWeakETag(w http.ResponseWriter, r *http.Request, payload any) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"detail": "响应序列化失败"})
+		return
+	}
+	data = append(data, '\n')
+	sum := sha256.Sum256(data)
+	etag := fmt.Sprintf(`W/"%x"`, sum[:])
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("ETag", etag)
+	if !headerContainsToken(w.Header().Values("Vary"), "Authorization") {
+		w.Header().Add("Vary", "Authorization")
+	}
+	if ifNoneMatchMatches(r.Header.Values("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 func newServerMux() *http.ServeMux {
@@ -616,6 +712,10 @@ func newServerMux() *http.ServeMux {
 	})
 
 	mux.HandleFunc("/api/logs", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeAPIAuthToken(r) {
+			writeUnauthorizedAPI(w)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == "DELETE" {
 			clearProxyLogs()
@@ -715,7 +815,7 @@ func newServerMux() *http.ServeMux {
 				json.NewEncoder(w).Encode(map[string]string{"detail": "该拦截记录已过期或不存在"})
 				return
 			}
-			json.NewEncoder(w).Encode(map[string]any{"log": entry})
+			writeJSONWithWeakETag(w, r, map[string]any{"log": entry})
 			return
 		}
 
@@ -775,10 +875,14 @@ func newServerMux() *http.ServeMux {
 		if pagination != nil {
 			resp["pagination"] = pagination
 		}
-		json.NewEncoder(w).Encode(resp)
+		writeJSONWithWeakETag(w, r, resp)
 	})
 
 	mux.HandleFunc("/api/history", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeAPIAuthToken(r) {
+			writeUnauthorizedAPI(w)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodDelete {
 			clearAuditHistory()
@@ -798,7 +902,7 @@ func newServerMux() *http.ServeMux {
 				json.NewEncoder(w).Encode(map[string]string{"detail": "该历史审计记录已过期或不存在"})
 				return
 			}
-			json.NewEncoder(w).Encode(map[string]any{"entry": entry})
+			writeJSONWithWeakETag(w, r, map[string]any{"entry": entry})
 			return
 		}
 		q := r.URL.Query()
@@ -821,7 +925,7 @@ func newServerMux() *http.ServeMux {
 			pageSize,
 			summaryMode,
 		)
-		json.NewEncoder(w).Encode(map[string]any{
+		writeJSONWithWeakETag(w, r, map[string]any{
 			"entries":    entries,
 			"pagination": pagination,
 			"summary":    summaryStats,
@@ -830,6 +934,10 @@ func newServerMux() *http.ServeMux {
 	})
 
 	mux.HandleFunc("/api/savings", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeAPIAuthToken(r) {
+			writeUnauthorizedAPI(w)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
@@ -847,7 +955,7 @@ func newServerMux() *http.ServeMux {
 			json.NewEncoder(w).Encode(map[string]string{"detail": "range 仅支持 1h / 24h / 7d"})
 			return
 		}
-		json.NewEncoder(w).Encode(series)
+		writeJSONWithWeakETag(w, r, series)
 	})
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
