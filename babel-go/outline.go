@@ -397,6 +397,32 @@ func outlineSpanProtected(mask []bool, start, end int) bool {
 	return false
 }
 
+type outlineCodeDelim struct {
+	start, end int
+}
+
+func isAllASCIISpaces(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != ' ' {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllTrimSpaceEmpty(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b >= utf8.RuneSelf {
+			return strings.TrimSpace(s[i:]) == ""
+		}
+		if b != ' ' && b != '\t' && b != '\r' && b != '\n' && b != '\v' && b != '\f' {
+			return false
+		}
+	}
+	return true
+}
+
 func outlineLiteralMask(text string) []bool {
 	mask, _ := outlineLiteralMaskWithCode(text, false)
 	return mask
@@ -404,24 +430,121 @@ func outlineLiteralMask(text string) []bool {
 
 func outlineLiteralMaskWithCode(text string, wantCodeMask bool) ([]bool, []bool) {
 	mask := make([]bool, len(text))
-	mark := func(start, end int) {
-		for i := start; i < end; i++ {
-			mask[i] = true
+	hasBT := strings.IndexByte(text, '`') >= 0
+	hasTilde := strings.Contains(text, "~~~")
+	if hasBT || hasTilde {
+		var delimBuf [64]outlineCodeDelim
+		delims := delimBuf[:0]
+		for p := 0; p < len(text); {
+			btRel := -1
+			if hasBT {
+				btRel = strings.IndexByte(text[p:], '`')
+				if btRel < 0 {
+					hasBT = false
+				}
+			}
+			tildeRel := -1
+			if hasTilde {
+				tildeRel = strings.Index(text[p:], "~~~")
+				if tildeRel < 0 {
+					hasTilde = false
+				}
+			}
+			if btRel >= 0 && (tildeRel < 0 || btRel < tildeRel) {
+				start := p + btRel
+				end := start + 1
+				for end < len(text) && text[end] == '`' {
+					end++
+				}
+				delims = append(delims, outlineCodeDelim{start: start, end: end})
+				p = end
+			} else if tildeRel >= 0 {
+				start := p + tildeRel
+				end := start + 3
+				for end < len(text) && text[end] == '~' {
+					end++
+				}
+				delims = append(delims, outlineCodeDelim{start: start, end: end})
+				p = end
+			} else {
+				break
+			}
 		}
-	}
-	for _, code := range codeLiterals(text) {
-		mark(code.start, code.end)
-	}
-	for _, fence := range outlineFenceRE.FindAllStringIndex(text, -1) {
-		opener := fence[0]
-		for opener < fence[1] && text[opener] == ' ' {
-			opener++
+		for i := 0; i < len(delims); i++ {
+			start, end := delims[i].start, delims[i].end
+			markerCh := text[start]
+			markerLen := end - start
+			if markerCh == '`' {
+				backslashes := 0
+				for at := start - 1; at >= 0 && text[at] == '\\'; at-- {
+					backslashes++
+				}
+				if backslashes%2 != 0 {
+					continue // Markdown escaping applies to openers, not code contents.
+				}
+			}
+			lineStart := strings.LastIndexByte(text[:start], '\n') + 1
+			isFence := markerLen >= 3 && start-lineStart <= 3 && isAllASCIISpaces(text[lineStart:start])
+			newline := strings.IndexByte(text[end:], '\n')
+			if markerCh == '`' && isFence {
+				lineEnd := len(text)
+				if newline >= 0 {
+					lineEnd = end + newline
+				}
+				if strings.IndexByte(text[end:lineEnd], '`') >= 0 {
+					isFence = false // A same-line closing run denotes inline code.
+				}
+			}
+			if markerCh == '~' && !isFence {
+				continue
+			}
+			bodyStart := end
+			if isFence {
+				if newline < 0 {
+					continue
+				}
+				bodyStart = end + newline + 1
+			}
+			for j := i + 1; j < len(delims); j++ {
+				closeStart, closeEnd := delims[j].start, delims[j].end
+				if closeStart < bodyStart || text[closeStart] != markerCh {
+					continue
+				}
+				if isFence {
+					closeLine := strings.LastIndexByte(text[:closeStart], '\n') + 1
+					if closeEnd-closeStart < markerLen || closeStart-closeLine > 3 || !isAllASCIISpaces(text[closeLine:closeStart]) {
+						continue
+					}
+					restLineEnd := strings.IndexByte(text[closeEnd:], '\n')
+					if restLineEnd < 0 {
+						restLineEnd = len(text) - closeEnd
+					}
+					if !isAllTrimSpaceEmpty(text[closeEnd : closeEnd+restLineEnd]) {
+						continue
+					}
+				} else if closeEnd-closeStart != markerLen {
+					continue
+				}
+				for k := start; k < closeEnd; k++ {
+					mask[k] = true
+				}
+				i = j
+				break
+			}
 		}
-		if opener < len(mask) && !mask[opener] {
-			// An unmatched fence is still literal-looking text. Never remove
-			// apparent list numbers from its remaining body.
-			mark(fence[0], len(text))
-			break
+		for _, d := range delims {
+			if d.end-d.start < 3 || mask[d.start] {
+				continue
+			}
+			lineStart := strings.LastIndexByte(text[:d.start], '\n') + 1
+			if d.start-lineStart <= 3 && isAllASCIISpaces(text[lineStart:d.start]) {
+				// An unmatched fence is still literal-looking text. Never remove
+				// apparent list numbers from its remaining body.
+				for k := lineStart; k < len(text); k++ {
+					mask[k] = true
+				}
+				break
+			}
 		}
 	}
 	var codeMask []bool
@@ -430,46 +553,74 @@ func outlineLiteralMaskWithCode(text string, wantCodeMask bool) ([]bool, []bool)
 		copy(codeMask, mask)
 	}
 	for i := 0; i < len(text); {
+		b := text[i]
+		if b < utf8.RuneSelf {
+			if mask[i] || (b != '"' && (b != '\'' || (i > 0 && isASCIIIdentifier(text[i-1])))) {
+				i++
+				continue
+			}
+			end := len(text)
+			if closeIdx := strings.IndexByte(text[i+1:], b); closeIdx >= 0 {
+				if strings.IndexByte(text[i+1:i+1+closeIdx], '\\') < 0 {
+					end = i + 1 + closeIdx + 1
+				} else {
+					for j := i + 1; j < len(text); {
+						c := text[j]
+						if c == '\\' && j+1 < len(text) {
+							if text[j+1] < utf8.RuneSelf {
+								j += 2
+							} else {
+								_, escapedWidth := utf8.DecodeRuneInString(text[j+1:])
+								j += 1 + escapedWidth
+							}
+							continue
+						}
+						if c < utf8.RuneSelf {
+							j++
+							if c == b {
+								end = j
+								break
+							}
+						} else {
+							_, w := utf8.DecodeRuneInString(text[j:])
+							j += w
+						}
+					}
+				}
+			}
+			for k := i; k < end; k++ {
+				mask[k] = true
+			}
+			i = end
+			continue
+		}
 		r, width := utf8.DecodeRuneInString(text[i:])
 		if mask[i] {
 			i += width
 			continue
 		}
-		close := rune(0)
+		var closeStr string
 		switch r {
-		case '"', '\'':
-			if r == '\'' && i > 0 && isASCIIIdentifier(text[i-1]) {
-				break // Apostrophe inside an English word.
-			}
-			close = r
 		case '“':
-			close = '”'
+			closeStr = "”"
 		case '‘':
-			close = '’'
+			closeStr = "’"
 		case '「':
-			close = '」'
+			closeStr = "」"
 		case '『':
-			close = '』'
+			closeStr = "』"
 		}
-		if close == 0 {
+		if closeStr == "" {
 			i += width
 			continue
 		}
 		end := len(text)
-		for j := i + width; j < len(text); {
-			next, nextWidth := utf8.DecodeRuneInString(text[j:])
-			if next == '\\' && (close == '"' || close == '\'') && j+nextWidth < len(text) {
-				_, escapedWidth := utf8.DecodeRuneInString(text[j+nextWidth:])
-				j += nextWidth + escapedWidth
-				continue
-			}
-			j += nextWidth
-			if next == close {
-				end = j
-				break
-			}
+		if idx := strings.Index(text[i+width:], closeStr); idx >= 0 {
+			end = i + width + idx + len(closeStr)
 		}
-		mark(i, end)
+		for k := i; k < end; k++ {
+			mask[k] = true
+		}
 		i = end
 	}
 	return mask, codeMask

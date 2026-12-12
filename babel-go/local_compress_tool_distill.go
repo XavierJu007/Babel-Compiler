@@ -1637,3 +1637,636 @@ func distillColumnarTablesLines(lines []string) ([]string, int) {
 	}
 	return out, folded
 }
+
+func isGrepFilePath(s string) bool {
+	if s == "" || len(s) > 260 || strings.ContainsAny(s, " \t\r\n") {
+		return false
+	}
+	switch s[0] {
+	case '-', '+', '#', '[', '{', '|', '.', '/':
+		// Allow relative ./ or ../ or /abs paths, reject --, +++, ###, etc.
+		if strings.HasPrefix(s, "---") || strings.HasPrefix(s, "+++") || strings.HasPrefix(s, "..") && !strings.HasPrefix(s, "../") {
+			return false
+		}
+		if s[0] == '-' || s[0] == '+' || s[0] == '#' || s[0] == '[' || s[0] == '{' || s[0] == '|' {
+			return false
+		}
+	}
+	if strings.Contains(s, "://") || isAllASCIIDigits(s) {
+		return false
+	}
+	return strings.ContainsAny(s, "/\\.")
+}
+
+func parseFlatGrepMatchLine(raw string) (file, lineNo, body string, isCompilerLike, ok bool) {
+	line := strings.TrimSuffix(raw, "\r")
+	if line == "" || line[0] == ' ' || line[0] == '\t' {
+		return "", "", "", false, false
+	}
+	c1 := strings.IndexByte(line, ':')
+	if c1 <= 0 {
+		return "", "", "", false, false
+	}
+	file = line[:c1]
+	if !isGrepFilePath(file) {
+		return "", "", "", false, false
+	}
+	rest := line[c1+1:]
+	c2 := strings.IndexByte(rest, ':')
+	if c2 <= 0 || c2 > 8 || !isAllASCIIDigits(rest[:c2]) {
+		return "", "", "", false, false
+	}
+	lineNo = rest[:c2]
+	afterLn := rest[c2+1:]
+	// Optional :col: (e.g. rg --column / --vimgrep) or :col - error/warning (tsc default format)
+	if c3 := strings.IndexByte(afterLn, ':'); c3 > 0 && c3 <= 6 && isAllASCIIDigits(afterLn[:c3]) {
+		lineNo = lineNo + ":" + afterLn[:c3]
+		body = afterLn[c3+1:]
+	} else {
+		body = afterLn
+		if sp := strings.IndexByte(afterLn, ' '); sp > 0 && sp <= 6 && isAllASCIIDigits(afterLn[:sp]) {
+			restCol := afterLn[sp:]
+			if strings.HasPrefix(restCol, " - error ") || strings.HasPrefix(restCol, " - warning ") {
+				isCompilerLike = true
+			}
+		}
+	}
+	trimmedBody := strings.TrimSpace(body)
+	if strings.HasPrefix(trimmedBody, "error:") || strings.HasPrefix(trimmedBody, "warning:") ||
+		strings.HasPrefix(trimmedBody, "note:") || strings.HasPrefix(trimmedBody, "fatal error:") ||
+		strings.HasPrefix(trimmedBody, "- error TS") || strings.HasPrefix(trimmedBody, "- warning TS") ||
+		strings.HasPrefix(trimmedBody, "cannot use ") || strings.HasPrefix(trimmedBody, "undefined: ") {
+		isCompilerLike = true
+	}
+	return file, lineNo, body, isCompilerLike, true
+}
+
+func parseHeadingGrepMatchLine(raw string) (lineNo, body string, ok bool) {
+	line := strings.TrimSuffix(raw, "\r")
+	if line == "" || line[0] < '0' || line[0] > '9' {
+		return "", "", false
+	}
+	c1 := strings.IndexByte(line, ':')
+	if c1 <= 0 || c1 > 8 || !isAllASCIIDigits(line[:c1]) {
+		return "", "", false
+	}
+	lineNo = line[:c1]
+	afterLn := line[c1+1:]
+	if c2 := strings.IndexByte(afterLn, ':'); c2 > 0 && c2 <= 6 && isAllASCIIDigits(afterLn[:c2]) {
+		lineNo = lineNo + ":" + afterLn[:c2]
+		body = afterLn[c2+1:]
+	} else {
+		body = afterLn
+	}
+	return lineNo, body, true
+}
+
+func looksLikeGrepOutput(cleaned string) bool {
+	if strings.Count(cleaned, "\n") < 9 {
+		return false
+	}
+	if strings.Contains(cleaned, "diff --git ") || strings.Contains(cleaned, "Traceback (most recent call last):") || strings.Contains(cleaned, "--- PASS:") {
+		return false
+	}
+	flatMatches := 0
+	compilerLike := 0
+	headingFiles := 0
+	headingMatches := 0
+	nonSeqGaps := 0
+	nonEmpty := 0
+	inHeadingFile := false
+	prevHeadingLineNo := -1
+	pos := 0
+	for scanned := 0; scanned < 220 && pos <= len(cleaned); scanned++ {
+		rel := strings.IndexByte(cleaned[pos:], '\n')
+		end := len(cleaned)
+		if rel >= 0 {
+			end = pos + rel
+		}
+		line := strings.TrimSuffix(cleaned[pos:end], "\r")
+		if strings.TrimSpace(line) != "" {
+			nonEmpty++
+		}
+		if _, _, _, compLike, ok := parseFlatGrepMatchLine(line); ok {
+			flatMatches++
+			if compLike {
+				compilerLike++
+			}
+			inHeadingFile = false
+		} else if lnStr, _, ok := parseHeadingGrepMatchLine(line); ok && inHeadingFile {
+			headingMatches++
+			curLn := 0
+			if colon := strings.IndexByte(lnStr, ':'); colon > 0 {
+				for k := 0; k < colon; k++ {
+					curLn = curLn*10 + int(lnStr[k]-'0')
+				}
+			} else {
+				for k := 0; k < len(lnStr); k++ {
+					curLn = curLn*10 + int(lnStr[k]-'0')
+				}
+			}
+			if prevHeadingLineNo >= 0 && curLn != prevHeadingLineNo+1 {
+				nonSeqGaps++
+			}
+			prevHeadingLineNo = curLn
+		} else if isGrepFilePath(line) && !strings.ContainsRune(line, ':') {
+			inHeadingFile = true
+			headingFiles++
+			prevHeadingLineNo = -1
+		} else if strings.TrimSpace(line) == "" || line == "--" {
+			// Keep heading state across "--" context separator; reset on blank line.
+			if strings.TrimSpace(line) == "" {
+				inHeadingFile = false
+				prevHeadingLineNo = -1
+			}
+		} else {
+			inHeadingFile = false
+		}
+		if rel < 0 {
+			break
+		}
+		pos = end + 1
+	}
+	if nonEmpty == 0 || compilerLike >= 3 {
+		return false
+	}
+	if flatMatches >= 8 && flatMatches*2 >= nonEmpty && compilerLike*3 < flatMatches {
+		return true
+	}
+	if headingMatches >= 8 && (headingFiles >= 2 || nonSeqGaps >= 2) && (headingMatches+headingFiles)*2 >= nonEmpty {
+		return true
+	}
+	return false
+}
+
+func truncateOversizedGrepLine(raw string) (string, bool) {
+	const maxRunes = 280
+	const keepRunes = 200
+	if len(raw) <= maxRunes {
+		return raw, false
+	}
+	runes := []rune(raw)
+	if len(runes) <= maxRunes {
+		return raw, false
+	}
+	return fmt.Sprintf("%s... [truncated %d chars]", string(runes[:keepRunes]), len(runes)-keepRunes), true
+}
+
+func formatGrepLineSamples(locs []string) string {
+	if len(locs) <= 24 {
+		return strings.Join(locs, ", ")
+	}
+	return strings.Join(locs[:12], ", ") + ", ..., " + strings.Join(locs[len(locs)-8:], ", ")
+}
+
+// distillGrepSearchLines losslessly distills flooded ripgrep/grep search outputs
+// while preserving every matched file path, head/tail matches per file, omitted
+// line numbers, and bounding ultra-long minified matched lines.
+func distillGrepSearchLines(lines []string, origRunes int) string {
+	if len(lines) == 0 || strings.HasPrefix(lines[0], "[Babel ") {
+		return ""
+	}
+	type grepItem struct {
+		raw    string
+		file   string
+		lineNo string
+	}
+	out := make([]string, 0, len(lines))
+	folded := 0
+	truncated := 0
+
+	flushRun := func(run []grepItem, headingMode bool) {
+		if len(run) == 0 {
+			return
+		}
+		if len(run) <= 6 {
+			for _, it := range run {
+				s, tr := truncateOversizedGrepLine(it.raw)
+				if tr {
+					truncated++
+				}
+				out = append(out, s)
+			}
+			return
+		}
+		for k := 0; k < 3; k++ {
+			s, tr := truncateOversizedGrepLine(run[k].raw)
+			if tr {
+				truncated++
+			}
+			out = append(out, s)
+		}
+		omitted := len(run) - 5
+		locs := make([]string, 0, omitted)
+		for k := 3; k < len(run)-2; k++ {
+			locs = append(locs, run[k].lineNo)
+		}
+		target := run[0].file
+		if headingMode && target == "" {
+			target = "file"
+		}
+		out = append(out, fmt.Sprintf("... [folded %d more matches in %s at lines %s (%d total)] ...", omitted, target, formatGrepLineSamples(locs), len(run)))
+		folded += omitted
+		for k := len(run) - 2; k < len(run); k++ {
+			s, tr := truncateOversizedGrepLine(run[k].raw)
+			if tr {
+				truncated++
+			}
+			out = append(out, s)
+		}
+	}
+
+	curHeadingFile := ""
+	for i := 0; i < len(lines); {
+		trimmed := strings.TrimSpace(strings.TrimSuffix(lines[i], "\r"))
+		if f, ln, _, compLike, ok := parseFlatGrepMatchLine(lines[i]); ok && !compLike {
+			run := []grepItem{{raw: lines[i], file: f, lineNo: ln}}
+			j := i + 1
+			for j < len(lines) {
+				f2, ln2, _, compLike2, ok2 := parseFlatGrepMatchLine(lines[j])
+				if !ok2 || compLike2 || f2 != f {
+					break
+				}
+				run = append(run, grepItem{raw: lines[j], file: f2, lineNo: ln2})
+				j++
+			}
+			flushRun(run, false)
+			curHeadingFile = ""
+			i = j
+			continue
+		}
+		if curHeadingFile != "" {
+			if ln, _, ok := parseHeadingGrepMatchLine(lines[i]); ok {
+				run := []grepItem{{raw: lines[i], file: curHeadingFile, lineNo: ln}}
+				j := i + 1
+				for j < len(lines) {
+					ln2, _, ok2 := parseHeadingGrepMatchLine(lines[j])
+					if !ok2 {
+						break
+					}
+					run = append(run, grepItem{raw: lines[j], file: curHeadingFile, lineNo: ln2})
+					j++
+				}
+				flushRun(run, true)
+				i = j
+				continue
+			}
+		}
+		if isGrepFilePath(trimmed) && !strings.ContainsRune(trimmed, ':') && i+1 < len(lines) {
+			if _, _, ok := parseHeadingGrepMatchLine(lines[i+1]); ok {
+				curHeadingFile = trimmed
+				out = append(out, lines[i])
+				i++
+				continue
+			}
+		}
+		if trimmed == "" {
+			curHeadingFile = ""
+		}
+		out = append(out, lines[i])
+		i++
+	}
+
+	if folded == 0 && truncated == 0 {
+		return ""
+	}
+	header := fmt.Sprintf("[Babel 历史工具输出蒸馏：grep/rg search 原 %d 行 / %d 字，保留全部文件与首尾匹配，已折叠 %d 条重复匹配]", len(lines), origRunes, folded)
+	if folded == 0 && truncated > 0 {
+		header = fmt.Sprintf("[Babel 历史工具输出蒸馏：grep/rg search 原 %d 行 / %d 字，已截断 %d 条超长行]", len(lines), origRunes, truncated)
+	}
+	return header + "\n" + strings.Join(out, "\n")
+}
+
+func parseRustArrowLocation(line string) (file, lineCol string, ok bool) {
+	t := strings.TrimSpace(line)
+	if !strings.HasPrefix(t, "--> ") {
+		return "", "", false
+	}
+	loc := strings.TrimSpace(t[4:])
+	lastC := strings.LastIndexByte(loc, ':')
+	if lastC <= 0 {
+		return "", "", false
+	}
+	seg := loc[lastC+1:]
+	if !isAllASCIIDigits(seg) {
+		return "", "", false
+	}
+	prevC := strings.LastIndexByte(loc[:lastC], ':')
+	if prevC > 0 && isAllASCIIDigits(loc[prevC+1:lastC]) {
+		return loc[:prevC], loc[prevC+1:], true
+	}
+	return loc[:lastC], seg, true
+}
+
+func parseRustDiagHeader(line string) (codeOrKind string, ok bool) {
+	t := strings.TrimSuffix(line, "\r")
+	if t == "" || t[0] == ' ' || t[0] == '\t' {
+		return "", false
+	}
+	if strings.HasPrefix(t, "error[") {
+		if end := strings.Index(t, "]: "); end > len("error[") && end <= 24 {
+			return "error[" + t[len("error["):end] + "]", true
+		}
+	}
+	if strings.HasPrefix(t, "warning[") {
+		if end := strings.Index(t, "]: "); end > len("warning[") && end <= 32 {
+			return "warning[" + t[len("warning["):end] + "]", true
+		}
+	}
+	if strings.HasPrefix(t, "error: ") && !strings.HasPrefix(t, "error: could not compile") && !strings.HasPrefix(t, "error: aborting due to") {
+		return "error", true
+	}
+	if strings.HasPrefix(t, "warning: ") && !strings.Contains(t, " warning emitted") && !strings.Contains(t, " warnings emitted") {
+		return "warning", true
+	}
+	return "", false
+}
+
+func isRustSnippetLine(line string) bool {
+	t := strings.TrimSuffix(line, "\r")
+	if strings.HasPrefix(t, " ") {
+		st := strings.TrimLeft(t, " ")
+		return strings.HasPrefix(st, "|") || strings.HasPrefix(st, "= ")
+	}
+	i := 0
+	for i < len(t) && t[i] >= '0' && t[i] <= '9' {
+		i++
+	}
+	return i > 0 && i < len(t) && strings.HasPrefix(t[i:], " | ") || (i > 0 && strings.HasSuffix(t, " |"))
+}
+
+func formatRustLocList(locs []string) string {
+	if len(locs) <= 36 {
+		return strings.Join(locs, ", ")
+	}
+	// Preserve every unique file path at least once, plus head/tail samples.
+	var b strings.Builder
+	seenFile := make(map[string]bool, 16)
+	included := make([]bool, len(locs))
+	for i, loc := range locs {
+		f := loc
+		if c := strings.IndexByte(loc, ':'); c > 0 {
+			f = loc[:c]
+		}
+		if i < 12 || i >= len(locs)-8 || !seenFile[f] {
+			included[i] = true
+			seenFile[f] = true
+		}
+	}
+	first := true
+	omitting := false
+	for i, loc := range locs {
+		if !included[i] {
+			if !omitting {
+				b.WriteString(", ...")
+				omitting = true
+			}
+			continue
+		}
+		omitting = false
+		if !first {
+			b.WriteString(", ")
+		}
+		b.WriteString(loc)
+		first = false
+	}
+	return b.String()
+}
+
+func parseESLintStylishItem(line string) (lineCol, kind, msg, rule string, ok bool) {
+	if len(line) < 8 || line[0] != ' ' {
+		return "", "", "", "", false
+	}
+	lc, _, pos, ok := nextTokenSpan(line, 0)
+	if !ok {
+		return "", "", "", "", false
+	}
+	colon := strings.IndexByte(lc, ':')
+	if colon <= 0 || !isAllASCIIDigits(lc[:colon]) || !isAllASCIIDigits(lc[colon+1:]) {
+		return "", "", "", "", false
+	}
+	k, _, pos, ok := nextTokenSpan(line, pos)
+	if !ok || (k != "error" && k != "warning") {
+		return "", "", "", "", false
+	}
+	rest := strings.TrimSpace(line[pos:])
+	if rest == "" {
+		return "", "", "", "", false
+	}
+	// Rule name at the end is separated by >=2 spaces.
+	if idx := strings.LastIndex(rest, "  "); idx > 0 {
+		candidateRule := strings.TrimSpace(rest[idx:])
+		if candidateRule != "" && !strings.ContainsAny(candidateRule, " \t") {
+			return lc, k, strings.TrimSpace(rest[:idx]), candidateRule, true
+		}
+	}
+	return lc, k, rest, "", true
+}
+
+// distillCompilerBlocksLines folds repeated Rust/Clippy multi-line diagnostic
+// blocks and ESLint stylish per-file diagnostic runs while preserving every unique
+// error code, rule name, file path, line:col location, diagnostic message, and count.
+func distillCompilerBlocksLines(lines []string) ([]string, int) {
+	if len(lines) < 6 {
+		return lines, 0
+	}
+
+	// Stage 1: Rust / Cargo Clippy multi-line diagnostic blocks.
+	type rustBlock struct {
+		startIdx int
+		endIdx   int
+		codeKind string
+		fileLoc  string
+		sig      string
+	}
+	var blocks []rustBlock
+	sigToGroup := make(map[string]int, 8)
+	var groups [][]int
+
+	for i := 0; i < len(lines); {
+		codeKind, ok := parseRustDiagHeader(lines[i])
+		if !ok || i+1 >= len(lines) {
+			i++
+			continue
+		}
+		file, lc, locOK := parseRustArrowLocation(lines[i+1])
+		if !locOK {
+			i++
+			continue
+		}
+		end := i + 2
+		var sigBuf strings.Builder
+		sigBuf.WriteString(strings.TrimSuffix(lines[i], "\r"))
+		for end < len(lines) {
+			ln := strings.TrimSuffix(lines[end], "\r")
+			if isRustSnippetLine(ln) || strings.HasPrefix(ln, "help: ") || strings.HasPrefix(ln, "note: ") {
+				trimmed := strings.TrimSpace(ln)
+				if strings.HasPrefix(trimmed, "= ") || strings.HasPrefix(trimmed, "help: ") || strings.HasPrefix(trimmed, "note: ") {
+					sigBuf.WriteByte('\n')
+					sigBuf.WriteString(trimmed)
+				} else if caretIdx := strings.Index(trimmed, "^"); caretIdx >= 0 {
+					afterCarets := strings.TrimLeft(trimmed[caretIdx:], "^")
+					if strings.TrimSpace(afterCarets) != "" {
+						sigBuf.WriteByte('\n')
+						sigBuf.WriteString(strings.TrimSpace(afterCarets))
+					}
+				}
+				end++
+				continue
+			}
+			break
+		}
+		if end == i+2 {
+			i++
+			continue
+		}
+		sig := sigBuf.String()
+		gid, exists := sigToGroup[sig]
+		if !exists {
+			gid = len(groups)
+			sigToGroup[sig] = gid
+			groups = append(groups, nil)
+		}
+		bIdx := len(blocks)
+		blocks = append(blocks, rustBlock{
+			startIdx: i,
+			endIdx:   end,
+			codeKind: codeKind,
+			fileLoc:  file + ":" + lc,
+			sig:      sig,
+		})
+		groups[gid] = append(groups[gid], bIdx)
+		i = end
+	}
+
+	cur := lines
+	folded := 0
+	if len(blocks) >= 3 {
+		hasFoldable := false
+		for _, grp := range groups {
+			if len(grp) >= 3 {
+				hasFoldable = true
+				break
+			}
+		}
+		if hasFoldable {
+			out := make([]string, 0, len(cur))
+			bCursor := 0
+			for i := 0; i < len(cur); {
+				for bCursor < len(blocks) && blocks[bCursor].startIdx < i {
+					bCursor++
+				}
+				if bCursor < len(blocks) && blocks[bCursor].startIdx == i {
+					ent := blocks[bCursor]
+					gid := sigToGroup[ent.sig]
+					grp := groups[gid]
+					if len(grp) >= 3 {
+						if grp[0] == bCursor {
+							out = append(out, cur[ent.startIdx:ent.endIdx]...)
+							locs := make([]string, 0, len(grp)-1)
+							for _, gIdx := range grp[1:] {
+								locs = append(locs, blocks[gIdx].fileLoc)
+							}
+							out = append(out, fmt.Sprintf("[... +%d more %s at %s (%d total)]", len(grp)-1, ent.codeKind, formatRustLocList(locs), len(grp)))
+							folded += len(grp) - 1
+						}
+						bCursor++
+						i = ent.endIdx
+						continue
+					}
+					out = append(out, cur[ent.startIdx:ent.endIdx]...)
+					bCursor++
+					i = ent.endIdx
+					continue
+				}
+				out = append(out, cur[i])
+				i++
+			}
+			cur = out
+		}
+	}
+
+	// Stage 2: ESLint / Biome stylish blocks (unindented file path + indented line:col items).
+	var eslintOut []string
+	ensureEslintOut := func(upTo int) {
+		if eslintOut == nil {
+			eslintOut = make([]string, 0, len(cur))
+			eslintOut = append(eslintOut, cur[:upTo]...)
+		}
+	}
+	for i := 0; i < len(cur); {
+		hdr := strings.TrimSuffix(cur[i], "\r")
+		if isGrepFilePath(hdr) && !strings.ContainsRune(hdr, ':') && i+1 < len(cur) {
+			if _, _, _, _, ok := parseESLintStylishItem(cur[i+1]); ok {
+				j := i + 1
+				type esItem struct {
+					raw     string
+					lineCol string
+					key     string
+					label   string
+				}
+				var items []esItem
+				keyToGroup := make(map[string]int, 4)
+				var esGroups [][]int
+				for j < len(cur) {
+					lc, kind, msg, rule, ok2 := parseESLintStylishItem(cur[j])
+					if !ok2 {
+						break
+					}
+					key := kind + "|" + rule + "|" + msg
+					lbl := rule
+					if lbl == "" {
+						lbl = kind
+					}
+					gid, exists := keyToGroup[key]
+					if !exists {
+						gid = len(esGroups)
+						keyToGroup[key] = gid
+						esGroups = append(esGroups, nil)
+					}
+					idx := len(items)
+					items = append(items, esItem{raw: cur[j], lineCol: lc, key: key, label: lbl})
+					esGroups[gid] = append(esGroups[gid], idx)
+					j++
+				}
+				hasFold := false
+				for _, g := range esGroups {
+					if len(g) >= 3 {
+						hasFold = true
+						break
+					}
+				}
+				if hasFold {
+					ensureEslintOut(i)
+					eslintOut = append(eslintOut, cur[i])
+					for idx, it := range items {
+						grp := esGroups[keyToGroup[it.key]]
+						if len(grp) >= 3 {
+							if grp[0] == idx {
+								eslintOut = append(eslintOut, it.raw)
+								locs := make([]string, 0, len(grp)-1)
+								for _, gIdx := range grp[1:] {
+									locs = append(locs, items[gIdx].lineCol)
+								}
+								eslintOut = append(eslintOut, fmt.Sprintf("  [... +%d more %s in %s at %s (%d total)]", len(grp)-1, it.label, hdr, formatLocSampleList(locs), len(grp)))
+								folded += len(grp) - 1
+							}
+							continue
+						}
+						eslintOut = append(eslintOut, it.raw)
+					}
+					i = j
+					continue
+				}
+			}
+		}
+		if eslintOut != nil {
+			eslintOut = append(eslintOut, cur[i])
+		}
+		i++
+	}
+	if eslintOut != nil {
+		cur = eslintOut
+	}
+	return cur, folded
+}

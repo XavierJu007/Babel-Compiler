@@ -1169,3 +1169,182 @@ func TestDistillPackageManagersAndCargoBuildLogs(t *testing.T) {
 		t.Fatalf("pnpm distillation not idempotent: ch2=%v", ch2)
 	}
 }
+
+func TestDistillGrepSearchOutputsAndRejectsReadFile(t *testing.T) {
+	// 1) Flat grep/rg output with flooded generated file, ultra-long minified line, and small relevant files.
+	var flat strings.Builder
+	flat.WriteString("src/auth/middleware.ts:14:export function verifySession(token: string) {\n")
+	flat.WriteString("src/auth/middleware.ts:29:  return verifySession(header.slice(7));\n")
+	for i := 0; i < 32; i++ {
+		fmt.Fprintf(&flat, "src/generated/api_client.ts:%d:  const res%02d = verifySession(req.headers.authorization);\n", 100+i*6, i)
+	}
+	flat.WriteString("dist/bundle.min.js:1:var a=verifySession(x);" + strings.Repeat("func(a,b);", 45) + "\n")
+	flat.WriteString("src/proxy/router.go:88:func dispatchAuth(ctx context.Context) error {\n")
+	flat.WriteString("src/proxy/router.go:92:  return verifySession(ctx)\n")
+
+	flatRaw := flat.String()
+	if !looksLikeGrepOutput(flatRaw) {
+		t.Fatalf("expected flat rg/grep output to be detected by looksLikeGrepOutput")
+	}
+	flatOut, origTok, compTok, changed := distillToolResultDeterministic(flatRaw, "o200k_base", "epoch")
+	if !changed || compTok >= origTok {
+		t.Fatalf("expected flat grep distillation to save tokens: changed=%v %d->%d", changed, origTok, compTok)
+	}
+	for _, want := range []string{
+		"src/auth/middleware.ts:14:",
+		"src/auth/middleware.ts:29:",
+		"src/generated/api_client.ts:100:",
+		"folded 27 more matches in src/generated/api_client.ts at lines",
+		"32 total",
+		"dist/bundle.min.js:1:var a=verifySession(x);",
+		"[truncated ",
+		"src/proxy/router.go:88:",
+		"src/proxy/router.go:92:",
+	} {
+		if !strings.Contains(flatOut, want) {
+			t.Fatalf("flat grep distillation missing %q:\n%s", want, flatOut)
+		}
+	}
+	if flatOut2, _, _, ch2 := distillToolResultDeterministic(flatOut, "o200k_base", "epoch"); ch2 || flatOut2 != flatOut {
+		t.Fatalf("flat grep distillation not idempotent: ch2=%v", ch2)
+	}
+
+	// 2) Grouped rg --heading output across multiple files.
+	var heading strings.Builder
+	heading.WriteString("pkg/auth/session.go\n")
+	heading.WriteString("12:func CheckAuth(tok string) bool {\n")
+	heading.WriteString("44:    return CheckAuth(raw)\n\n")
+	heading.WriteString("pkg/generated/routes_gen.go\n")
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&heading, "%d:    if !CheckAuth(req%02d.Token) { return ErrUnauthorized }\n", 200+i*11, i)
+	}
+	heading.WriteString("\npkg/proxy/handler.go\n")
+	heading.WriteString("77:    if ok := CheckAuth(hdr); !ok {\n")
+
+	headingRaw := heading.String()
+	if !looksLikeGrepOutput(headingRaw) {
+		t.Fatalf("expected grouped rg --heading output to be detected")
+	}
+	hOut, hOrig, hComp, hChanged := distillToolResultDeterministic(headingRaw, "o200k_base", "epoch")
+	if !hChanged || hComp >= hOrig {
+		t.Fatalf("expected grouped rg distillation to save tokens: changed=%v %d->%d", hChanged, hOrig, hComp)
+	}
+	for _, want := range []string{
+		"pkg/auth/session.go",
+		"pkg/generated/routes_gen.go",
+		"folded 35 more matches in pkg/generated/routes_gen.go at lines",
+		"40 total",
+		"pkg/proxy/handler.go",
+		"77:    if ok := CheckAuth(hdr); !ok {",
+	} {
+		if !strings.Contains(hOut, want) {
+			t.Fatalf("grouped rg distillation missing %q:\n%s", want, hOut)
+		}
+	}
+	if hOut2, _, _, ch2 := distillToolResultDeterministic(hOut, "o200k_base", "epoch"); ch2 || hOut2 != hOut {
+		t.Fatalf("grouped rg distillation not idempotent: ch2=%v", ch2)
+	}
+
+	// 3) Numbered source file (read_file) must NEVER trigger looksLikeGrepOutput, and short grep stays unchanged.
+	var srcFile strings.Builder
+	for i := 1; i <= 40; i++ {
+		fmt.Fprintf(&srcFile, "%d: func helper%02d() int { return %d }\n", i, i, i)
+	}
+	if looksLikeGrepOutput(srcFile.String()) {
+		t.Fatalf("looksLikeGrepOutput falsely matched sequential read_file numbered lines")
+	}
+	shortGrep := "a/b.go:1:foo\na/b.go:2:bar\n"
+	if out, _, _, ch := distillToolResultDeterministic(shortGrep, "o200k_base", "epoch"); ch || out != shortGrep {
+		t.Fatalf("expected short grep output to remain unchanged")
+	}
+}
+
+func TestDistillRustCompilerBlocksESLintAndTscColonDiags(t *testing.T) {
+	// 1) Rust / cargo check multi-line diagnostic blocks (repeated E0308 + unique E0599 + warning).
+	var rust strings.Builder
+	rust.WriteString("   Compiling acme-proxy v0.4.0 (/workspace)\n")
+	for i := 0; i < 12; i++ {
+		file := fmt.Sprintf("src/routes/handler_%02d.rs", i/3)
+		lineNo := 40 + (i%3)*12
+		fmt.Fprintf(&rust, "error[E0308]: mismatched types\n")
+		fmt.Fprintf(&rust, "  --> %s:%d:12\n", file, lineNo)
+		rust.WriteString("   |\n")
+		fmt.Fprintf(&rust, "%d |     return claims.subject;\n", lineNo)
+		rust.WriteString("   |            ^^^^^^^^^^^^^^ expected `String`, found `&str`\n")
+		rust.WriteString("   |\n")
+		rust.WriteString("help: try using a conversion method: `.to_string()`\n")
+	}
+	rust.WriteString("error[E0599]: no method named `verify_sig` found for struct `Claims` in the current scope\n")
+	rust.WriteString("  --> src/auth/token.rs:91:19\n")
+	rust.WriteString("   |\n")
+	rust.WriteString("91 |     claims.verify_sig()\n")
+	rust.WriteString("   |            ^^^^^^^^^^ method not found in `Claims`\n")
+	rust.WriteString("warning: unused variable: `legacy_hdr`\n")
+	rust.WriteString("  --> src/auth/token.rs:18:9\n")
+	rust.WriteString("   |\n")
+	rust.WriteString("18 |     let legacy_hdr = req.header();\n")
+	rust.WriteString("   |         ^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_legacy_hdr`\n")
+	rust.WriteString("error: could not compile `acme-proxy` (bin \"acme-proxy\") due to 13 previous errors; 1 warning emitted\n")
+
+	rustRaw := rust.String()
+	if looksLikeCodeToolOutput(rustRaw) {
+		t.Fatalf("looksLikeCodeToolOutput must reject Rust compiler diagnostic output")
+	}
+	rustOut, rOrig, rComp, rChanged := distillToolResultDeterministic(rustRaw, "o200k_base", "epoch")
+	if !rChanged || rComp >= rOrig {
+		t.Fatalf("expected Rust compiler diagnostic distillation to save tokens: changed=%v %d->%d", rChanged, rOrig, rComp)
+	}
+	for _, want := range []string{
+		"error[E0308]: mismatched types",
+		"src/routes/handler_00.rs:40:12",
+		"src/routes/handler_01.rs:40:12",
+		"src/routes/handler_02.rs:40:12",
+		"src/routes/handler_03.rs:64:12",
+		"+11 more error[E0308]",
+		"12 total",
+		"error[E0599]: no method named `verify_sig`",
+		"src/auth/token.rs:91:19",
+		"warning: unused variable: `legacy_hdr`",
+		"src/auth/token.rs:18:9",
+	} {
+		if !strings.Contains(rustOut, want) {
+			t.Fatalf("Rust diagnostic distillation missing %q:\n%s", want, rustOut)
+		}
+	}
+	if rustOut2, _, _, ch2 := distillToolResultDeterministic(rustOut, "o200k_base", "epoch"); ch2 || rustOut2 != rustOut {
+		t.Fatalf("Rust diagnostic distillation not idempotent: ch2=%v", ch2)
+	}
+
+	// 2) ESLint stylish output + tsc default colon format (`file.ts:line:col - error TS2339:`).
+	var lint strings.Builder
+	lint.WriteString("/workspace/src/auth/middleware.ts\n")
+	for i := 0; i < 18; i++ {
+		fmt.Fprintf(&lint, "  %d:5   error    Unexpected any. Specify a different type  @typescript-eslint/no-explicit-any\n", 10+i*4)
+	}
+	lint.WriteString("  99:9   warning  'debugFlag' is assigned a value but never used  @typescript-eslint/no-unused-vars\n\n")
+	for i := 0; i < 16; i++ {
+		fmt.Fprintf(&lint, "src/proxy/stream.ts:%d:11 - error TS2339: Property 'traceId' does not exist on type 'EventFrame'.\n", 20+i*3)
+	}
+	lint.WriteString("✖ 35 problems (34 errors, 1 warning)\n")
+
+	lintOut, lOrig, lComp, lChanged := distillToolResultDeterministic(lint.String(), "o200k_base", "epoch")
+	if !lChanged || lComp >= lOrig {
+		t.Fatalf("expected ESLint+tsc distillation to save tokens: changed=%v %d->%d", lChanged, lOrig, lComp)
+	}
+	for _, want := range []string{
+		"/workspace/src/auth/middleware.ts",
+		"+17 more @typescript-eslint/no-explicit-any in /workspace/src/auth/middleware.ts",
+		"18 total",
+		"99:9   warning  'debugFlag' is assigned a value but never used  @typescript-eslint/no-unused-vars",
+		"+15 more TS2339 in src/proxy/stream.ts",
+		"16 total",
+		"✖ 35 problems (34 errors, 1 warning)",
+	} {
+		if !strings.Contains(lintOut, want) {
+			t.Fatalf("ESLint+tsc distillation missing %q:\n%s", want, lintOut)
+		}
+	}
+	if lintOut2, _, _, ch2 := distillToolResultDeterministic(lintOut, "o200k_base", "epoch"); ch2 || lintOut2 != lintOut {
+		t.Fatalf("ESLint+tsc distillation not idempotent: ch2=%v", ch2)
+	}
+}

@@ -2507,6 +2507,8 @@ func looksLikeCodeToolOutput(cleaned string) bool {
 		}
 		if _, _, _, _, ok := parseCompilerDiagLine(line); ok {
 			compilerDiagCount++
+		} else if _, _, ok := parseRustArrowLocation(line); ok {
+			compilerDiagCount++
 		}
 		if lineNo < 120 && numberedCount < 8 && codeSyntaxCount < 3 {
 			if _, ok := parseNumberedLineNo(line); ok {
@@ -3741,6 +3743,22 @@ func parseCompilerDiagLine(line string) (file, lineCol, code, msg string, ok boo
 			return f, ln + ":" + col, "", strings.TrimSpace(afterCol), true
 		}
 	}
+	if sp := strings.IndexByte(afterLn, ' '); sp > 0 && sp <= 8 && isAllASCIIDigits(afterLn[:sp]) {
+		col := afterLn[:sp]
+		afterCol := afterLn[sp:]
+		if strings.HasPrefix(afterCol, " - error ") || strings.HasPrefix(afterCol, " - warning ") {
+			msgVal := strings.TrimSpace(afterCol)
+			codeVal := ""
+			if sp2 := strings.IndexByte(msgVal[2:], ' '); sp2 > 0 {
+				afterKind := msgVal[2+sp2+1:]
+				if colon := strings.Index(afterKind, ": "); colon > 0 && colon <= 16 && !strings.ContainsAny(afterKind[:colon], " \t") {
+					codeVal = afterKind[:colon]
+					msgVal = afterKind[colon+2:]
+				}
+			}
+			return f, ln + ":" + col, codeVal, msgVal, true
+		}
+	}
 	return "", "", "", "", false
 }
 
@@ -4449,6 +4467,13 @@ func distillLogOutputDeterministic(cleaned string, origRunes int) string {
 		totalFolded += colFolded
 	}
 
+	// Pass 2e: Multi-line Rust/Clippy diagnostic blocks and ESLint stylish runs.
+	if len(cur) >= 6 && (strings.Contains(cleaned, "--> ") || strings.Contains(cleaned, " error ") || strings.Contains(cleaned, " warning ")) {
+		var blockFolded int
+		cur, blockFolded = distillCompilerBlocksLines(cur)
+		totalFolded += blockFolded
+	}
+
 	// Pass 3: Compiler diagnostic deduplication & repeated warning/retry/test folding.
 	var diagFolded int
 	cur, diagFolded = foldCompilerDiagsAndRepeats(cur)
@@ -4599,10 +4624,16 @@ func distillToolResultDeterministic(original, encoding, mode string) (string, in
 				distilled = distillDirListingLines(strings.Split(cleaned, "\n"), origRunes)
 			}
 			if distilled == "" {
-				if looksLikeCodeToolOutput(cleaned) {
-					distilled = distillToolResultCode(strings.Split(cleaned, "\n"), origRunes)
-				} else {
-					distilled = distillToolResultLogOrText(cleaned, origRunes)
+				isGrep := looksLikeGrepOutput(cleaned)
+				if isGrep {
+					distilled = distillGrepSearchLines(strings.Split(cleaned, "\n"), origRunes)
+				}
+				if distilled == "" && !isGrep {
+					if looksLikeCodeToolOutput(cleaned) {
+						distilled = distillToolResultCode(strings.Split(cleaned, "\n"), origRunes)
+					} else {
+						distilled = distillToolResultLogOrText(cleaned, origRunes)
+					}
 				}
 			}
 		}

@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestInheritedOutlineTitlesRecognizesCopiedHeadings(t *testing.T) {
@@ -336,6 +337,126 @@ func TestMixedDigitBodyListExemptsAllFiveLabelsWhileKeepingBodyValues(t *testing
 			t.Fatalf("sequential list label leaked into numeric invariant failure: %q", issue)
 		}
 	}
+}
+
+func referenceOutlineLiteralMaskWithCode(text string, wantCodeMask bool) ([]bool, []bool) {
+	mask := make([]bool, len(text))
+	mark := func(start, end int) {
+		for i := start; i < end; i++ {
+			mask[i] = true
+		}
+	}
+	for _, code := range codeLiterals(text) {
+		mark(code.start, code.end)
+	}
+	for _, fence := range outlineFenceRE.FindAllStringIndex(text, -1) {
+		opener := fence[0]
+		for opener < fence[1] && text[opener] == ' ' {
+			opener++
+		}
+		if opener < len(mask) && !mask[opener] {
+			mark(fence[0], len(text))
+			break
+		}
+	}
+	var codeMask []bool
+	if wantCodeMask {
+		codeMask = make([]bool, len(mask))
+		copy(codeMask, mask)
+	}
+	for i := 0; i < len(text); {
+		r, width := utf8.DecodeRuneInString(text[i:])
+		if mask[i] {
+			i += width
+			continue
+		}
+		close := rune(0)
+		switch r {
+		case '"', '\'':
+			if r == '\'' && i > 0 && isASCIIIdentifier(text[i-1]) {
+				break
+			}
+			close = r
+		case '“':
+			close = '”'
+		case '‘':
+			close = '’'
+		case '「':
+			close = '」'
+		case '『':
+			close = '』'
+		}
+		if close == 0 {
+			i += width
+			continue
+		}
+		end := len(text)
+		for j := i + width; j < len(text); {
+			next, nextWidth := utf8.DecodeRuneInString(text[j:])
+			if next == '\\' && (close == '"' || close == '\'') && j+nextWidth < len(text) {
+				_, escapedWidth := utf8.DecodeRuneInString(text[j+nextWidth:])
+				j += nextWidth + escapedWidth
+				continue
+			}
+			j += nextWidth
+			if next == close {
+				end = j
+				break
+			}
+		}
+		mark(i, end)
+		i = end
+	}
+	return mask, codeMask
+}
+
+func TestOutlineLiteralMaskWithCodeParity(t *testing.T) {
+	samples := []string{
+		"",
+		"plain ASCII without any delimiters 123.45",
+		"English with apostrophes: don't, it's, user's, `inline_code`, and \"escaped \\\"quote\\\" here\".",
+		"中文引号与书名：「保留内容」、『嵌套“双引号”』、“全角双引号”、‘单引号’，以及未闭合「测试",
+		"Escaped backticks: \\`not code\\` and \\\\`is code` and ``double ` backtick``.",
+		"Code fence closed:\n  ```json\n{\"a\": 1, \"b\": \"don't\"}\n  ```\nAfter fence 1. item\n",
+		"Tilde fence:\n ~~~go\nfunc x() { return \"`\" }\n ~~~\nAfter tilde",
+		"Unclosed fence:\n  ```ts\nconst x = 1;\n\"quoted\"\n",
+		"Unclosed tilde:\n~~~bash\necho hi\n",
+		"Inline triple backtick ```foo ``` not a fence, then unclosed ```bar `",
+		"Mixed URLs https://example.com/a?q=1&b=\"x\" and 'single \\'quoted\\' \\中\\文' and `code`.",
+		"Invalid UTF-8 around quotes: \"\xff\xfe\" and \xe2\x80“valid” and '\\\xff'",
+		buildRealCodingAgentSystemPrompt(),
+	}
+	for idx, s := range samples {
+		for _, wantCode := range []bool{false, true} {
+			gotMask, gotCode := outlineLiteralMaskWithCode(s, wantCode)
+			wantMask, wantCodeMask := referenceOutlineLiteralMaskWithCode(s, wantCode)
+			if !reflect.DeepEqual(gotMask, wantMask) {
+				t.Fatalf("sample[%d] wantCode=%v mask mismatch (len %d vs %d)", idx, wantCode, len(gotMask), len(wantMask))
+			}
+			if !reflect.DeepEqual(gotCode, wantCodeMask) {
+				t.Fatalf("sample[%d] wantCode=%v codeMask mismatch", idx, wantCode)
+			}
+		}
+	}
+}
+
+func BenchmarkOutlineLiteralMaskWithCode(b *testing.B) {
+	sys15k := buildRealCodingAgentSystemPrompt()
+	cjk := strings.Repeat("一、受理资格判定：「仅当状态∈可受理集合时受理」，“金额≤500元”→直办；`order_id` != \"\"。\n", 120)
+	b.Run("sys_15kb_code_mask", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_, _ = outlineLiteralMaskWithCode(sys15k, true)
+		}
+	})
+	b.Run("cjk_quotes_code_mask", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_, _ = outlineLiteralMaskWithCode(cjk, true)
+		}
+	})
 }
 
 func BenchmarkBabelStructureIssues(b *testing.B) {
