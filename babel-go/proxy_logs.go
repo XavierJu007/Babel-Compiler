@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -77,11 +78,21 @@ func rebuildProxyLogPoolLocked() {
 	}
 }
 
-func internProxyLogTextLocked(s string) (string, string) {
+func proxyLogTextHash(s string) string {
+	if s == "" {
+		return ""
+	}
+	sum := sha256SumString(s)
+	return hex.EncodeToString(sum[:])
+}
+
+func internProxyLogTextWithHashLocked(s, hash string) (string, string) {
 	if s == "" {
 		return "", ""
 	}
-	hash := sha256Hex(s)
+	if hash == "" {
+		hash = proxyLogTextHash(s)
+	}
 	if ref, ok := proxyLogTextPool[hash]; ok && ref.text == s {
 		ref.refs++
 		return ref.text, hash
@@ -93,6 +104,10 @@ func internProxyLogTextLocked(s string) (string, string) {
 	proxyLogTextPool[hash] = &proxyLogTextRef{text: s, refs: 1}
 	proxyLogUniqueBytes += int64(len(s))
 	return s, hash
+}
+
+func internProxyLogTextLocked(s string) (string, string) {
+	return internProxyLogTextWithHashLocked(s, "")
 }
 
 func releaseProxyLogTextLocked(hash string) {
@@ -771,12 +786,122 @@ var secretPatterns = []struct {
 	},
 }
 
+func isRE2SpaceOrVert(b byte) bool {
+	return isRE2Space(b) || b == '\v'
+}
+
+func hasURLUserinfoSecretCandidate(s string) bool {
+	if len(s) < 5 {
+		return false
+	}
+	for off := 0; off+5 <= len(s); {
+		idx := strings.Index(s[off:], "://")
+		if idx < 0 {
+			return false
+		}
+		p := off + idx + 3
+		hasUserinfo := false
+		for p < len(s) {
+			b := s[p]
+			if b == '@' {
+				if hasUserinfo {
+					return true
+				}
+				break
+			}
+			if b == '/' || b == '"' || b == '\'' || isRE2SpaceOrVert(b) {
+				break
+			}
+			hasUserinfo = true
+			p++
+		}
+		off = off + idx + 3
+	}
+	return false
+}
+
+func isGeminiQueryParamChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '-'
+}
+
+func matchesGeminiQueryParamASCII(p string) bool {
+	switch len(p) {
+	case 3:
+		return strings.EqualFold(p, "key") || strings.EqualFold(p, "sig")
+	case 4:
+		return strings.EqualFold(p, "auth")
+	case 5:
+		return strings.EqualFold(p, "token")
+	case 6:
+		return strings.EqualFold(p, "apikey") || strings.EqualFold(p, "secret")
+	case 7:
+		return strings.EqualFold(p, "api_key") || strings.EqualFold(p, "api-key")
+	case 8:
+		return strings.EqualFold(p, "password")
+	case 9:
+		return strings.EqualFold(p, "signature") || strings.EqualFold(p, "x-api-key")
+	case 10:
+		return strings.EqualFold(p, "credential")
+	case 12:
+		return strings.EqualFold(p, "access_token")
+	case 13:
+		return strings.EqualFold(p, "authorization")
+	case 14:
+		return strings.EqualFold(p, "x-goog-api-key")
+	}
+	return false
+}
+
+func hasGeminiQuerySecretCandidate(s string) bool {
+	if len(s) < 6 {
+		return false
+	}
+	for off := 0; off < len(s); {
+		idx := strings.IndexByte(s[off:], '=')
+		if idx < 0 {
+			return false
+		}
+		eq := off + idx
+		if eq >= 4 && eq+1 < len(s) {
+			next := s[eq+1]
+			if next != '&' && next != '"' && next != '\'' && !isRE2SpaceOrVert(next) {
+				minStart := eq - 22
+				if minStart < 0 {
+					minStart = 0
+				}
+				sawNonASCII := false
+				for q := eq - 1; q >= minStart; q-- {
+					b := s[q]
+					if b == '?' || b == '&' {
+						if sawNonASCII {
+							return true
+						}
+						if matchesGeminiQueryParamASCII(s[q+1 : eq]) {
+							return true
+						}
+						break
+					}
+					if b >= 0x80 {
+						sawNonASCII = true
+						continue
+					}
+					if !isGeminiQueryParamChar(b) {
+						break
+					}
+				}
+			}
+		}
+		off = eq + 1
+	}
+	return false
+}
+
 func redactURLQuerySecretFast(raw string) string {
 	res := raw
-	if strings.Contains(res, "://") && strings.Contains(res, "@") {
+	if hasURLUserinfoSecretCandidate(res) {
 		res = urlUserinfoSecretRE.ReplaceAllString(res, `${1}***[REDACTED]@`)
 	}
-	if strings.Contains(res, "=") && (strings.Contains(res, "?") || strings.Contains(res, "&")) {
+	if hasGeminiQuerySecretCandidate(res) {
 		res = geminiQuerySecretRE.ReplaceAllString(res, `${1}***[REDACTED]`)
 	}
 	return res
@@ -1068,11 +1193,20 @@ func insertProxyLogWithSanitized(entry ProxyLog, sanitized bool) {
 		entry.OriginalChars = utf8.RuneCountInString(entry.Original)
 	}
 	if entry.CompiledChars == 0 && entry.Compiled != "" {
-		entry.CompiledChars = utf8.RuneCountInString(entry.Compiled)
+		if sameAsOrig {
+			entry.CompiledChars = entry.OriginalChars
+		} else {
+			entry.CompiledChars = utf8.RuneCountInString(entry.Compiled)
+		}
 	}
 
-	// Build and sanitize the audit history entry outside logsMutex / auditHistory.mu so
-	// regex scans and parseRatioTokenPair never run under lock.
+	// Compute SHA-256 text hashes and build audit history entry outside logsMutex so
+	// hashing, regex scans, and parseRatioTokenPair never hold locks.
+	origHash := proxyLogTextHash(entry.Original)
+	compHash := origHash
+	if !sameAsOrig {
+		compHash = proxyLogTextHash(entry.Compiled)
+	}
 	now := time.Now()
 	histEntry := buildProxyAuditHistoryEntry(entry, now, sanitized, sanitized)
 
@@ -1096,8 +1230,8 @@ func insertProxyLogWithSanitized(entry ProxyLog, sanitized bool) {
 		histEntry.EstOrigTokens = entry.EstOrigTokens
 		histEntry.RealBillingRatio = entry.RealBillingRatio
 	}
-	entry.Original, entry.origHash = internProxyLogTextLocked(entry.Original)
-	if entry.Compiled == entry.Original {
+	entry.Original, entry.origHash = internProxyLogTextWithHashLocked(entry.Original, origHash)
+	if sameAsOrig {
 		entry.Compiled = entry.Original
 		entry.compHash = ""
 		if entry.origHash != "" {
@@ -1107,7 +1241,7 @@ func insertProxyLogWithSanitized(entry ProxyLog, sanitized bool) {
 			}
 		}
 	} else {
-		entry.Compiled, entry.compHash = internProxyLogTextLocked(entry.Compiled)
+		entry.Compiled, entry.compHash = internProxyLogTextWithHashLocked(entry.Compiled, compHash)
 	}
 	limitEntries := proxyLogsMaxEntries
 	if limitEntries <= 0 {

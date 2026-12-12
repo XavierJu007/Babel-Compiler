@@ -520,3 +520,33 @@ func TestRedactSecretsPositiveNegativeAndDifferentialParity(t *testing.T) {
 		}
 	}
 }
+
+func TestProxyLogsQuerySecretPrecheckParityAndZeroAlloc(t *testing.T) {
+	// Clean text containing '?', '&', and '=' without secret query params must allocate 0 B/op.
+	cleanQuery15KB := strings.Repeat("Search https://docs.example.com/path?q=golang&page=2 and check flag = a && b ? 1 : 0.\n", 170)
+	if allocs := testing.AllocsPerRun(20, func() {
+		if got := redactURLQuerySecretFast(cleanQuery15KB); got != cleanQuery15KB {
+			t.Fatal("unexpected modification on clean query/code text")
+		}
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs for redactURLQuerySecretFast on clean query/code 15KB text, got %.1f", allocs)
+	}
+
+	// Differential parity across all 15 query param names, userinfo variants, and Unicode fold chars.
+	cases := []string{
+		"https://user:pass@host.example/v1/chat?foo=1",
+		"https://@host.example/v1/chat",
+		"https://host.example/path?key=abc123&x=1",
+		"https://host.example/path?api_key=abc&api-key=def&apikey=ghi",
+		"https://host.example/path?x-api-key=abc&x-goog-api-key=def",
+		"https://host.example/path?authorization=Bearer123&token=t1&access_token=at1&auth=a1",
+		"https://host.example/path?secret=s1&sig=s2&signature=s3&password=p1&credential=c1",
+		"https://host.example/path?\u212aey=kelvin_val&\u017fecret=longs_val",
+		"https://host.example/path?key=&token=\"\"&sig=''",
+	}
+	for i, c := range cases {
+		if got, want := redactURLQuerySecretFast(c), redactURLQuerySecret(c); got != want {
+			t.Fatalf("case[%d] parity mismatch for %q:\n got:  %q\n want: %q", i, c, got, want)
+		}
+	}
+}

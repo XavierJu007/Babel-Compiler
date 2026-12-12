@@ -2,12 +2,15 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -210,5 +213,94 @@ func TestAsyncCacheFlusherAndConcurrentConfigSafety(t *testing.T) {
 	var restored map[string]CacheEntry
 	if err := json.Unmarshal(raw, &restored); err != nil || len(restored) != 16 {
 		t.Fatalf("flushed cache incomplete: count=%d err=%v", len(restored), err)
+	}
+}
+
+func TestDecodeProxyPayloadParityAndEdgeCases(t *testing.T) {
+	refDecode := func(raw []byte) (map[string]any, error) {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		var payload map[string]any
+		if err := dec.Decode(&payload); err != nil {
+			return nil, err
+		}
+		if payload == nil {
+			return nil, fmt.Errorf("request must be a JSON object")
+		}
+		var trailing any
+		if err := dec.Decode(&trailing); err != io.EOF {
+			return nil, fmt.Errorf("request must contain exactly one JSON object")
+		}
+		return payload, nil
+	}
+
+	valid := [][]byte{
+		[]byte(`{}`),
+		[]byte(" \n\t{\"a\":1,\"b\":[true,false,null,[],{}]} \r\n"),
+		[]byte(`{"big_id":9007199254740993,"neg":-0,"flt":1.23e-4,"exp":1E+2}`),
+		[]byte(`{"esc":"a\"b\\c\/d\b\f\n\r\t\u0041","surr":"\uD83D\uDE00","lone":"\uD800x\uDC00"}`),
+		[]byte(`{"utf8":"中文🚀","dup":1,"dup":2}`),
+		[]byte("{\"bad_utf8\":\"hi\xffthere\"}"),
+	}
+	for i, raw := range valid {
+		got, err := decodeProxyPayload(raw)
+		if err != nil {
+			t.Fatalf("valid[%d] decodeProxyPayload failed: %v", i, err)
+		}
+		want, wErr := refDecode(raw)
+		if wErr != nil {
+			t.Fatalf("valid[%d] refDecode failed: %v", i, wErr)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("valid[%d] mismatch:\n got:  %#v\n want: %#v", i, got, want)
+		}
+	}
+
+	invalid := [][]byte{
+		[]byte(``),
+		[]byte("   \n\t "),
+		[]byte(`null`),
+		[]byte(`[1,2,3]`),
+		[]byte(`"hello"`),
+		[]byte(`123`),
+		[]byte(`{}{}`),
+		[]byte(`{"a":1} trailing`),
+		[]byte(`{"a":01}`),
+		[]byte(`{"a":1.}`),
+		[]byte(`{"a":1e}`),
+		[]byte("{\"a\":\"\x01\"}"),
+		[]byte(`{"a":"\x41"}`),
+		[]byte(`{"a":"\u123"}`),
+		[]byte(`{"a":`),
+		[]byte(`[1,`),
+	}
+	for i, raw := range invalid {
+		if got, err := decodeProxyPayload(raw); err == nil {
+			t.Fatalf("invalid[%d] (%q) unexpectedly succeeded: %#v", i, string(raw), got)
+		}
+	}
+	// Exceeding max JSON nesting depth must fail cleanly without stack overflow.
+	deep := append(bytes.Repeat([]byte(`{"a":`), maxProxyJSONDepth+5), []byte(`1`)...)
+	deep = append(deep, bytes.Repeat([]byte(`}`), maxProxyJSONDepth+5)...)
+	if _, err := decodeProxyPayload(deep); err == nil {
+		t.Fatal("expected max depth error")
+	}
+}
+
+func TestRunProxyBlockTranslationsInlineAndCanceled(t *testing.T) {
+	isolateProxyState(t)
+
+	blocks := []proxyTextBlock{
+		{role: "tool:t1", text: "short", localOnly: true, skipLocalCompress: true},
+		{role: "user", text: "tiny"},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	res, ok := runProxyBlockTranslationsWithPolicy(ctx, "openai", blocks, Profile{TokenEncoding: "estimate"}, getDialect(defaultDialectName), nil, nil, false, false)
+	if ok {
+		t.Fatal("expected completed=false on canceled context")
+	}
+	if len(res) != len(blocks) {
+		t.Fatalf("expected %d results, got %d", len(blocks), len(res))
 	}
 }

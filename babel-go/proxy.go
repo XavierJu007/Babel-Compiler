@@ -19,22 +19,521 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 )
+
+const maxProxyJSONDepth = 10000
+
+type proxyJSONParser struct {
+	raw   []byte
+	pos   int
+	depth int
+	buf   []byte
+}
+
+func (p *proxyJSONParser) skipWS() {
+	for p.pos < len(p.raw) {
+		switch p.raw[p.pos] {
+		case ' ', '\t', '\n', '\r':
+			p.pos++
+		default:
+			return
+		}
+	}
+}
+
+func parseHex4(b []byte) (rune, bool) {
+	if len(b) < 4 {
+		return 0, false
+	}
+	var v rune
+	for i := 0; i < 4; i++ {
+		c := b[i]
+		var d rune
+		switch {
+		case c >= '0' && c <= '9':
+			d = rune(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = rune(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			d = rune(c-'A') + 10
+		default:
+			return 0, false
+		}
+		v = (v << 4) | d
+	}
+	return v, true
+}
+
+func internCommonJSONString(b []byte) (string, bool) {
+	switch len(b) {
+	case 0:
+		return "", true
+	case 2:
+		if string(b) == "id" {
+			return "id", true
+		}
+	case 3:
+		if string(b) == "any" {
+			return "any", true
+		}
+	case 4:
+		switch string(b) {
+		case "type":
+			return "type", true
+		case "role":
+			return "role", true
+		case "text":
+			return "text", true
+		case "name":
+			return "name", true
+		case "tool":
+			return "tool", true
+		case "user":
+			return "user", true
+		case "enum":
+			return "enum", true
+		case "args":
+			return "args", true
+		}
+	case 5:
+		switch string(b) {
+		case "items":
+			return "items", true
+		case "tools":
+			return "tools", true
+		case "model":
+			return "model", true
+		case "input":
+			return "input", true
+		case "parts":
+			return "parts", true
+		case "array":
+			return "array", true
+		}
+	case 6:
+		switch string(b) {
+		case "string":
+			return "string", true
+		case "object":
+			return "object", true
+		case "system":
+			return "system", true
+		case "output":
+			return "output", true
+		case "number":
+			return "number", true
+		}
+	case 7:
+		switch string(b) {
+		case "content":
+			return "content", true
+		case "boolean":
+			return "boolean", true
+		case "integer":
+			return "integer", true
+		case "default":
+			return "default", true
+		case "call_id":
+			return "call_id", true
+		case "thought":
+			return "thought", true
+		}
+	case 8:
+		switch string(b) {
+		case "function":
+			return "function", true
+		case "messages":
+			return "messages", true
+		case "required":
+			return "required", true
+		case "response":
+			return "response", true
+		case "contents":
+			return "contents", true
+		}
+	case 9:
+		switch string(b) {
+		case "assistant":
+			return "assistant", true
+		case "arguments":
+			return "arguments", true
+		}
+	case 10:
+		switch string(b) {
+		case "properties":
+			return "properties", true
+		case "parameters":
+			return "parameters", true
+		case "tool_calls":
+			return "tool_calls", true
+		case "input_text":
+			return "input_text", true
+		}
+	case 11:
+		switch string(b) {
+		case "description":
+			return "description", true
+		case "tool_result":
+			return "tool_result", true
+		case "tool_use_id":
+			return "tool_use_id", true
+		}
+	case 12:
+		switch string(b) {
+		case "tool_call_id":
+			return "tool_call_id", true
+		case "input_schema":
+			return "input_schema", true
+		case "instructions":
+			return "instructions", true
+		case "functionCall":
+			return "functionCall", true
+		}
+	case 13:
+		switch string(b) {
+		case "cache_control":
+			return "cache_control", true
+		case "function_call":
+			return "function_call", true
+		}
+	case 16:
+		switch string(b) {
+		case "functionResponse":
+			return "functionResponse", true
+		}
+	case 17:
+		switch string(b) {
+		case "systemInstruction":
+			return "systemInstruction", true
+		}
+	case 20:
+		switch string(b) {
+		case "additionalProperties":
+			return "additionalProperties", true
+		}
+	}
+	return "", false
+}
+
+func (p *proxyJSONParser) parseString() (string, error) {
+	p.pos++ // skip opening '"'
+	start := p.pos
+	i := start
+	raw := p.raw
+	n := len(raw)
+	for i < n {
+		b := raw[i]
+		if b == '"' {
+			p.pos = i + 1
+			seg := raw[start:i]
+			if s, ok := internCommonJSONString(seg); ok {
+				return s, nil
+			}
+			return string(seg), nil
+		}
+		if b == '\\' {
+			return p.parseStringSlow(start, i)
+		}
+		if b < 0x20 {
+			return "", fmt.Errorf("invalid unescaped control byte 0x%02x in JSON string", b)
+		}
+		if b >= 0x80 {
+			r, size := utf8.DecodeRune(raw[i:])
+			if r == utf8.RuneError && size == 1 {
+				return p.parseStringSlow(start, i)
+			}
+			i += size
+			continue
+		}
+		i++
+	}
+	return "", fmt.Errorf("unterminated JSON string")
+}
+
+func (p *proxyJSONParser) parseStringSlow(start, i int) (string, error) {
+	raw := p.raw
+	n := len(raw)
+	buf := append(p.buf[:0], raw[start:i]...)
+	for i < n {
+		segStart := i
+		for i < n {
+			b := raw[i]
+			if b == '"' || b == '\\' || b < 0x20 || b >= 0x80 {
+				break
+			}
+			i++
+		}
+		if i > segStart {
+			buf = append(buf, raw[segStart:i]...)
+		}
+		if i >= n {
+			break
+		}
+		b := raw[i]
+		if b == '"' {
+			p.pos = i + 1
+			p.buf = buf
+			return string(buf), nil
+		}
+		if b < 0x20 {
+			return "", fmt.Errorf("invalid unescaped control byte 0x%02x in JSON string", b)
+		}
+		if b == '\\' {
+			i++
+			if i >= n {
+				return "", fmt.Errorf("unterminated escape in JSON string")
+			}
+			switch raw[i] {
+			case '"', '\\', '/':
+				buf = append(buf, raw[i])
+				i++
+			case 'b':
+				buf = append(buf, '\b')
+				i++
+			case 'f':
+				buf = append(buf, '\f')
+				i++
+			case 'n':
+				buf = append(buf, '\n')
+				i++
+			case 'r':
+				buf = append(buf, '\r')
+				i++
+			case 't':
+				buf = append(buf, '\t')
+				i++
+			case 'u':
+				i++
+				if i+4 > n {
+					return "", fmt.Errorf("short \\u escape in JSON string")
+				}
+				u1, ok := parseHex4(raw[i : i+4])
+				if !ok {
+					return "", fmt.Errorf("invalid \\u escape in JSON string")
+				}
+				i += 4
+				if utf16.IsSurrogate(u1) {
+					if u1 <= 0xDBFF && i+6 <= n && raw[i] == '\\' && raw[i+1] == 'u' {
+						u2, ok2 := parseHex4(raw[i+2 : i+6])
+						if !ok2 {
+							return "", fmt.Errorf("invalid \\u escape in JSON string")
+						}
+						if u2 >= 0xDC00 && u2 <= 0xDFFF {
+							buf = utf8.AppendRune(buf, utf16.DecodeRune(u1, u2))
+							i += 6
+							continue
+						}
+					}
+					buf = utf8.AppendRune(buf, utf8.RuneError)
+				} else {
+					buf = utf8.AppendRune(buf, u1)
+				}
+			default:
+				return "", fmt.Errorf("invalid escape \\%c in JSON string", raw[i])
+			}
+			continue
+		}
+		// b >= 0x80
+		r, size := utf8.DecodeRune(raw[i:])
+		if r == utf8.RuneError && size == 1 {
+			buf = append(buf, 0xef, 0xbf, 0xbd)
+			i++
+		} else {
+			buf = append(buf, raw[i:i+size]...)
+			i += size
+		}
+	}
+	return "", fmt.Errorf("unterminated JSON string")
+}
+
+func (p *proxyJSONParser) parseNumber() (json.Number, error) {
+	raw := p.raw
+	n := len(raw)
+	start := p.pos
+	i := start
+	if i < n && raw[i] == '-' {
+		i++
+	}
+	if i >= n {
+		return "", fmt.Errorf("invalid JSON number at offset %d", start)
+	}
+	if raw[i] == '0' {
+		i++
+	} else if raw[i] >= '1' && raw[i] <= '9' {
+		i++
+		for i < n && raw[i] >= '0' && raw[i] <= '9' {
+			i++
+		}
+	} else {
+		return "", fmt.Errorf("invalid JSON number at offset %d", start)
+	}
+	if i < n && raw[i] == '.' {
+		i++
+		if i >= n || raw[i] < '0' || raw[i] > '9' {
+			return "", fmt.Errorf("invalid JSON number fraction at offset %d", start)
+		}
+		for i < n && raw[i] >= '0' && raw[i] <= '9' {
+			i++
+		}
+	}
+	if i < n && (raw[i] == 'e' || raw[i] == 'E') {
+		i++
+		if i < n && (raw[i] == '+' || raw[i] == '-') {
+			i++
+		}
+		if i >= n || raw[i] < '0' || raw[i] > '9' {
+			return "", fmt.Errorf("invalid JSON number exponent at offset %d", start)
+		}
+		for i < n && raw[i] >= '0' && raw[i] <= '9' {
+			i++
+		}
+	}
+	p.pos = i
+	return json.Number(string(raw[start:i])), nil
+}
+
+func (p *proxyJSONParser) parseObject() (map[string]any, error) {
+	p.pos++ // skip '{'
+	p.depth++
+	if p.depth > maxProxyJSONDepth {
+		return nil, fmt.Errorf("exceeded max JSON nesting depth")
+	}
+	p.skipWS()
+	m := make(map[string]any)
+	if p.pos < len(p.raw) && p.raw[p.pos] == '}' {
+		p.pos++
+		p.depth--
+		return m, nil
+	}
+	for {
+		p.skipWS()
+		if p.pos >= len(p.raw) || p.raw[p.pos] != '"' {
+			return nil, fmt.Errorf("expected string key in JSON object at offset %d", p.pos)
+		}
+		key, err := p.parseString()
+		if err != nil {
+			return nil, err
+		}
+		p.skipWS()
+		if p.pos >= len(p.raw) || p.raw[p.pos] != ':' {
+			return nil, fmt.Errorf("expected ':' in JSON object at offset %d", p.pos)
+		}
+		p.pos++
+		val, err := p.parseValue()
+		if err != nil {
+			return nil, err
+		}
+		m[key] = val
+		p.skipWS()
+		if p.pos >= len(p.raw) {
+			return nil, fmt.Errorf("unexpected end of JSON object")
+		}
+		switch p.raw[p.pos] {
+		case ',':
+			p.pos++
+		case '}':
+			p.pos++
+			p.depth--
+			return m, nil
+		default:
+			return nil, fmt.Errorf("expected ',' or '}' in JSON object at offset %d", p.pos)
+		}
+	}
+}
+
+func (p *proxyJSONParser) parseArray() ([]any, error) {
+	p.pos++ // skip '['
+	p.depth++
+	if p.depth > maxProxyJSONDepth {
+		return nil, fmt.Errorf("exceeded max JSON nesting depth")
+	}
+	p.skipWS()
+	if p.pos < len(p.raw) && p.raw[p.pos] == ']' {
+		p.pos++
+		p.depth--
+		return []any{}, nil
+	}
+	arr := make([]any, 0, 4)
+	for {
+		val, err := p.parseValue()
+		if err != nil {
+			return nil, err
+		}
+		arr = append(arr, val)
+		p.skipWS()
+		if p.pos >= len(p.raw) {
+			return nil, fmt.Errorf("unexpected end of JSON array")
+		}
+		switch p.raw[p.pos] {
+		case ',':
+			p.pos++
+		case ']':
+			p.pos++
+			p.depth--
+			return arr, nil
+		default:
+			return nil, fmt.Errorf("expected ',' or ']' in JSON array at offset %d", p.pos)
+		}
+	}
+}
+
+func (p *proxyJSONParser) parseValue() (any, error) {
+	p.skipWS()
+	if p.pos >= len(p.raw) {
+		return nil, fmt.Errorf("unexpected end of JSON input")
+	}
+	switch p.raw[p.pos] {
+	case '{':
+		return p.parseObject()
+	case '[':
+		return p.parseArray()
+	case '"':
+		return p.parseString()
+	case 't':
+		if p.pos+4 <= len(p.raw) && string(p.raw[p.pos:p.pos+4]) == "true" {
+			p.pos += 4
+			return true, nil
+		}
+		return nil, fmt.Errorf("invalid JSON literal at offset %d", p.pos)
+	case 'f':
+		if p.pos+5 <= len(p.raw) && string(p.raw[p.pos:p.pos+5]) == "false" {
+			p.pos += 5
+			return false, nil
+		}
+		return nil, fmt.Errorf("invalid JSON literal at offset %d", p.pos)
+	case 'n':
+		if p.pos+4 <= len(p.raw) && string(p.raw[p.pos:p.pos+4]) == "null" {
+			p.pos += 4
+			return nil, nil
+		}
+		return nil, fmt.Errorf("invalid JSON literal at offset %d", p.pos)
+	default:
+		if p.raw[p.pos] == '-' || (p.raw[p.pos] >= '0' && p.raw[p.pos] <= '9') {
+			return p.parseNumber()
+		}
+		return nil, fmt.Errorf("unexpected character %q at offset %d", p.raw[p.pos], p.pos)
+	}
+}
 
 // Keep every JSON number's original spelling. Passing unrelated fields such as
 // tool enum values or integer IDs through float64 can silently change them.
 func decodeProxyPayload(raw []byte) (map[string]any, error) {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	var payload map[string]any
-	if err := decoder.Decode(&payload); err != nil {
-		return nil, err
+	p := proxyJSONParser{raw: raw}
+	p.skipWS()
+	if p.pos >= len(raw) {
+		return nil, io.EOF
 	}
-	if payload == nil {
+	if raw[p.pos] != '{' {
 		return nil, fmt.Errorf("request must be a JSON object")
 	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
+	payload, err := p.parseObject()
+	if err != nil {
+		return nil, err
+	}
+	p.skipWS()
+	if p.pos != len(raw) {
 		return nil, fmt.Errorf("request must contain exactly one JSON object")
 	}
 	return payload, nil
@@ -367,9 +866,45 @@ func translateMessageBlockWithOptions(ctx context.Context, protocol, role, text 
 	return translateMessageBlockWithPolicy(ctx, protocol, role, text, p, dialect, reqKeywords, domains, preloadedCfg, dryRun, snapshotProxyPolicy().AutoRepairLiterals, 0)
 }
 
+type proxySyncCompileState struct {
+	protocol           string
+	role               string
+	text               string
+	p                  Profile
+	dialect            Dialect
+	domains            []string
+	activeKeywords     []string
+	cfgSnapshot        Config
+	blockDialect       Dialect
+	dryRun             bool
+	autoRepairLiterals bool
+	policy             proxyPolicySnapshot
+	origTok            int
+	hasPrecomputed     bool
+	preSkipMask        []bool
+	preFMEnd           int
+	preJSONSpans       [][2]int
+	activeProfile      Profile
+	activeKey          string
+	activeCB           *CircuitBreaker
+	usingFallback      bool
+	hasFallback        bool
+	fbProfile          Profile
+	fbCacheKey         string
+	fbNegKey           string
+}
+
 func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text string, p Profile, dialect Dialect, reqKeywords, domains []string, preloadedCfg *Config, dryRun, autoRepairLiterals bool, minRunes int) (string, string, int, int) {
-	if ctx.Err() != nil {
-		return text, "", 0, 0
+	res, syncState, done := prepareAndFastTranslateMessageBlock(ctx, protocol, role, text, p, dialect, reqKeywords, domains, preloadedCfg, dryRun, autoRepairLiterals, minRunes)
+	if !done {
+		res = finishSyncTranslateMessageBlock(ctx, syncState)
+	}
+	return res.compiled, res.logID, res.origTok, res.compTok
+}
+
+func prepareAndFastTranslateMessageBlock(ctx context.Context, protocol, role, text string, p Profile, dialect Dialect, reqKeywords, domains []string, preloadedCfg *Config, dryRun, autoRepairLiterals bool, minRunes int) (proxyBlockResult, *proxySyncCompileState, bool) {
+	if ctx != nil && ctx.Err() != nil {
+		return proxyBlockResult{compiled: text}, nil, true
 	}
 	origCount, origErr := measureTokens(text, p.TokenEncoding)
 	origTok := origCount.Tokens
@@ -383,7 +918,7 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 		effectiveMinRunes = minRunes
 	}
 	if !hasAtLeastRunes(strings.TrimSpace(text), effectiveMinRunes) {
-		return text, "", origTok, origTok
+		return proxyBlockResult{compiled: text, origTok: origTok, compTok: origTok}, nil, true
 	}
 
 	var activeKeywords []string
@@ -405,10 +940,10 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 				"Dry-Run 观察模式：非散文/JSON 本地无损压缩可省 Token，实际已原样转发原文",
 				dryRun,
 			); ok {
-				return compiled, logID, origTok, compTok
+				return proxyBlockResult{compiled: compiled, logID: logID, origTok: origTok, compTok: compTok}, nil, true
 			}
 		}
-		return text, "", origTok, origTok
+		return proxyBlockResult{compiled: text, origTok: origTok, compTok: origTok}, nil, true
 	}
 	var (
 		hasPrecomputed bool
@@ -429,7 +964,7 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 					dryRun,
 					origTok, hasPrecomputed, preSkipMask, preFMEnd, preJSONSpans,
 				); ok {
-					return compiled, logID, origTok, compTok
+					return proxyBlockResult{compiled: compiled, logID: logID, origTok: origTok, compTok: compTok}, nil, true
 				}
 			}
 			logID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
@@ -441,14 +976,14 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 				Strategy: "literal_skip",
 				Reason:   "受保护字面量/JSON 占比偏高，本地跳过 LLM 避免低收益往返",
 			})
-			return text, logID, origTok, origTok
+			return proxyBlockResult{compiled: text, logID: logID, origTok: origTok, compTok: origTok}, nil, true
 		}
 	}
 
 	// 单块只组合一次 dialect 与缓存键，供快路径、预热判断和 doCompileContext 复用。
 	blockDialect, dialectErr := composeDialect(dialect.Name, domains, text)
 	if dialectErr != nil {
-		return text, "", origTok, origTok
+		return proxyBlockResult{compiled: text, origTok: origTok, compTok: origTok}, nil, true
 	}
 	cacheKey := makeCacheKey(blockDialect, p, text)
 	var cfgSnapshot Config
@@ -463,45 +998,13 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 		fbCacheKey = makeCacheKey(blockDialect, fbProfile, text)
 	}
 
-	buildCompileReq := func(target Profile, targetKey string) CompileReq {
-		dt := target.DisableThinking
-		re := target.ReasoningEffort
-		cp := target
-		return CompileReq{
-			Profile:               target.Name,
-			Text:                  text,
-			Mode:                  dialect.Name,
-			Domains:               domains,
-			StrictGate:            true,
-			Strategy:              "deep",
-			RequiredKeywords:      activeKeywords,
-			APIKey:                target.APIKey,
-			BaseURL:               target.BaseURL,
-			Model:                 target.Model,
-			ParallelChunks:        true,
-			DisableThinking:       &dt,
-			ReasoningEffort:       &re,
-			TokenEncoding:         target.TokenEncoding,
-			ValidationMode:        target.ValidationMode,
-			ReaderProfile:         &target.ReaderProfile,
-			AuditProfile:          &target.AuditProfile,
-			SkipAuditIfNotShorter: true,
-			AutoRepairLiterals:    autoRepairLiterals,
-			proxyPath:             true,
-			preparedDialect:       &blockDialect,
-			preparedCacheKey:      targetKey,
-			preparedConfig:        &cfgSnapshot,
-			preparedProfile:       &cp,
-		}
-	}
-
 	// 纯内存快路径：主方案缓存优先；主方案未命中时若配置了备用方案则检查备用方案缓存。
 	var preOrigPtr *TokenCount
 	if origMeasureOK {
 		preOrigPtr = &origCount
 	}
 	if compiled, logID, compTok, hit := proxyCachedAdoptionWithPrecomputed(protocol, role, text, p, blockDialect, domains, activeKeywords, cacheKey, &cfgSnapshot, dryRun, preOrigPtr); hit {
-		return compiled, logID, origTok, compTok
+		return proxyBlockResult{compiled: compiled, logID: logID, origTok: origTok, compTok: compTok}, nil, true
 	}
 	if hasFallback {
 		var fbPreOrigPtr *TokenCount
@@ -517,7 +1020,7 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 					fbOrigTok = countProxyTokens(text, fbProfile.TokenEncoding)
 				}
 			}
-			return compiled, logID, fbOrigTok, compTok
+			return proxyBlockResult{compiled: compiled, logID: logID, origTok: fbOrigTok, compTok: compTok}, nil, true
 		}
 	}
 
@@ -543,7 +1046,7 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 			Strategy: "negative_cache",
 			Reason:   "负缓存命中：该文本此前未产生更短候选，已保留原文",
 		})
-		return text, logID, origTok, origTok
+		return proxyBlockResult{compiled: text, logID: logID, origTok: origTok, compTok: origTok}, nil, true
 	}
 
 	// 主编译不可准入且无健康备用方案时直接短路：既不排队占槽位，也不误刷「已触发后台异步预热」；
@@ -557,10 +1060,10 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 				dryRun,
 				origTok, hasPrecomputed, preSkipMask, preFMEnd, preJSONSpans,
 			); ok {
-				return compiled, logID, origTok, compTok
+				return proxyBlockResult{compiled: compiled, logID: logID, origTok: origTok, compTok: compTok}, nil, true
 			}
 		}
-		return text, "", origTok, origTok
+		return proxyBlockResult{compiled: text, origTok: origTok, compTok: origTok}, nil, true
 	}
 
 	// 预热只覆盖「本地没有候选」的冷启动；已有缓存时走正常路径直接采用。
@@ -600,7 +1103,7 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 				dryRun,
 				origTok, hasPrecomputed, preSkipMask, preFMEnd, preJSONSpans,
 			); ok {
-				return compiled, logID, origTok, compTok
+				return proxyBlockResult{compiled: compiled, logID: logID, origTok: origTok, compTok: compTok}, nil, true
 			}
 		}
 		logID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
@@ -612,7 +1115,7 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 			Strategy: strategy,
 			Reason:   reason,
 		})
-		return text, logID, origTok, origTok
+		return proxyBlockResult{compiled: text, logID: logID, origTok: origTok, compTok: origTok}, nil, true
 	}
 
 	activeProfile := p
@@ -636,7 +1139,7 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 				Strategy: "negative_cache",
 				Reason:   "负缓存命中：该文本此前未产生更短候选，已保留原文",
 			})
-			return text, logID, origTok, origTok
+			return proxyBlockResult{compiled: text, logID: logID, origTok: origTok, compTok: origTok}, nil, true
 		}
 	}
 
@@ -653,7 +1156,95 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 				Strategy: "audit_format_cooldown",
 				Reason:   "该文本近期审计返回非标准 JSON，冷却期暂保留原文：" + failReason,
 			})
-			return text, logID, origTok, origTok
+			return proxyBlockResult{compiled: text, logID: logID, origTok: origTok, compTok: origTok}, nil, true
+		}
+	}
+
+	return proxyBlockResult{}, &proxySyncCompileState{
+		protocol:           protocol,
+		role:               role,
+		text:               text,
+		p:                  p,
+		dialect:            dialect,
+		domains:            domains,
+		activeKeywords:     activeKeywords,
+		cfgSnapshot:        cfgSnapshot,
+		blockDialect:       blockDialect,
+		dryRun:             dryRun,
+		autoRepairLiterals: autoRepairLiterals,
+		policy:             policy,
+		origTok:            origTok,
+		hasPrecomputed:     hasPrecomputed,
+		preSkipMask:        preSkipMask,
+		preFMEnd:           preFMEnd,
+		preJSONSpans:       preJSONSpans,
+		activeProfile:      activeProfile,
+		activeKey:          activeKey,
+		activeCB:           activeCB,
+		usingFallback:      usingFallback,
+		hasFallback:        hasFallback,
+		fbProfile:          fbProfile,
+		fbCacheKey:         fbCacheKey,
+		fbNegKey:           fbNegKey,
+	}, false
+}
+
+func finishSyncTranslateMessageBlock(ctx context.Context, s *proxySyncCompileState) proxyBlockResult {
+	protocol := s.protocol
+	role := s.role
+	text := s.text
+	p := s.p
+	dialect := s.dialect
+	domains := s.domains
+	activeKeywords := s.activeKeywords
+	cfgSnapshot := s.cfgSnapshot
+	blockDialect := s.blockDialect
+	dryRun := s.dryRun
+	autoRepairLiterals := s.autoRepairLiterals
+	policy := s.policy
+	origTok := s.origTok
+	hasPrecomputed := s.hasPrecomputed
+	preSkipMask := s.preSkipMask
+	preFMEnd := s.preFMEnd
+	preJSONSpans := s.preJSONSpans
+	activeProfile := s.activeProfile
+	activeKey := s.activeKey
+	activeCB := s.activeCB
+	usingFallback := s.usingFallback
+	hasFallback := s.hasFallback
+	fbProfile := s.fbProfile
+	fbCacheKey := s.fbCacheKey
+	fbNegKey := s.fbNegKey
+
+	buildCompileReq := func(target Profile, targetKey string) CompileReq {
+		dt := target.DisableThinking
+		re := target.ReasoningEffort
+		cp := target
+		return CompileReq{
+			Profile:               target.Name,
+			Text:                  text,
+			Mode:                  dialect.Name,
+			Domains:               domains,
+			StrictGate:            true,
+			Strategy:              "deep",
+			RequiredKeywords:      activeKeywords,
+			APIKey:                target.APIKey,
+			BaseURL:               target.BaseURL,
+			Model:                 target.Model,
+			ParallelChunks:        true,
+			DisableThinking:       &dt,
+			ReasoningEffort:       &re,
+			TokenEncoding:         target.TokenEncoding,
+			ValidationMode:        target.ValidationMode,
+			ReaderProfile:         &target.ReaderProfile,
+			AuditProfile:          &target.AuditProfile,
+			SkipAuditIfNotShorter: true,
+			AutoRepairLiterals:    autoRepairLiterals,
+			proxyPath:             true,
+			preparedDialect:       &blockDialect,
+			preparedCacheKey:      targetKey,
+			preparedConfig:        &cfgSnapshot,
+			preparedProfile:       &cp,
 		}
 	}
 
@@ -672,7 +1263,7 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 			}
 			return res, err, compilerErrTimeout, true
 		}
-		if ctx.Err() != nil {
+		if ctx != nil && ctx.Err() != nil {
 			cb.ReleaseProbe(probeID)
 			return res, err, compilerErrCanceled, true
 		}
@@ -721,13 +1312,13 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 					dryRun,
 					origTok, hasPrecomputed, preSkipMask, preFMEnd, preJSONSpans,
 				); ok {
-					return compiled, logID, origTok, compTok
+					return proxyBlockResult{compiled: compiled, logID: logID, origTok: origTok, compTok: compTok}
 				}
 			}
-			return text, "", origTok, origTok
+			return proxyBlockResult{compiled: text, origTok: origTok, compTok: origTok}
 		}
 	}
-	if !usingFallback && hasFallback && fallbackCompilerCB.CanAdmit() && ctx.Err() == nil &&
+	if !usingFallback && hasFallback && fallbackCompilerCB.CanAdmit() && (ctx == nil || ctx.Err() == nil) &&
 		!(proxyNegativeCacheTTL > 0 && fbNegKey != "" && negativeCache.Get(fbNegKey)) &&
 		(kind == compilerErrRateLimit || kind == compilerErrOverloaded || kind == compilerErrTimeout || kind == compilerErrHardFailure) {
 		proxyMetrics.compilerFailoverTotal.Add(1)
@@ -750,10 +1341,10 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 			Strategy: "queue_timeout",
 			Reason:   "编译并发队列繁忙，已保留原文",
 		})
-		return text, logID, origTok, origTok
+		return proxyBlockResult{compiled: text, logID: logID, origTok: origTok, compTok: origTok}
 	}
-	if ctx.Err() != nil {
-		return text, "", origTok, origTok
+	if ctx != nil && ctx.Err() != nil {
+		return proxyBlockResult{compiled: text, origTok: origTok, compTok: origTok}
 	}
 	if res.CacheHit {
 		proxyMetrics.cacheHitTotal.Add(1)
@@ -803,7 +1394,7 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 			}
 		}
 		appendProxyLog(entry)
-		return text, logID, origTok, origTok
+		return proxyBlockResult{compiled: text, logID: logID, origTok: origTok, compTok: origTok}
 	}
 
 	if res.Stats.OriginalTokens > 0 {
@@ -823,7 +1414,7 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 		}
 		entry.Reason = "候选未减少" + countLabel + "，已保留原文"
 		appendProxyLog(entry)
-		return text, logID, origTok, origTok
+		return proxyBlockResult{compiled: text, logID: logID, origTok: origTok, compTok: origTok}
 	}
 	entry.Compiled = res.Compiled
 	entry.Ratio = res.Stats.CompressionRatio
@@ -841,7 +1432,7 @@ func translateMessageBlockWithPolicy(ctx context.Context, protocol, role, text s
 		entry.Reason += "；" + res.Reason
 	}
 	appendProxyLog(entry)
-	return res.Compiled, logID, origTok, compTok
+	return proxyBlockResult{compiled: res.Compiled, logID: logID, origTok: origTok, compTok: compTok}
 }
 
 func cacheKeyHasCandidate(cacheKey string) bool {
@@ -1078,56 +1669,101 @@ func runProxyBlockTranslationsWithPolicy(ctx context.Context, protocol string, b
 	if ctx != nil && ctx.Err() != nil {
 		return results, false
 	}
-	translateOne := func(b proxyTextBlock) proxyBlockResult {
+	if len(blocks) == 0 {
+		return results, true
+	}
+	if len(blocks) == 1 {
+		b := blocks[0]
+		if b.precompiled != "" {
+			results[0] = translatePrecompiledToolResultBlock(protocol, b, p, dialect, domains, dryRun)
+		} else if b.localOnly {
+			if b.skipLocalCompress {
+				tok := countProxyTokens(b.text, p.TokenEncoding)
+				results[0] = proxyBlockResult{compiled: b.text, origTok: tok, compTok: tok}
+			} else {
+				comp, id, oTok, cTok, compacted, distilled := translateToolResultBlockWithMode(ctx, protocol, b.role, b.text, p, dialect, domains, b.reqKeywords, b.distillMode, dryRun)
+				results[0] = proxyBlockResult{compiled: comp, logID: id, origTok: oTok, compTok: cTok, toolCompacted: compacted, toolDistilled: distilled}
+			}
+		} else {
+			comp, id, oTok, cTok := translateMessageBlockWithPolicy(ctx, protocol, b.role, b.text, p, dialect, b.reqKeywords, domains, preloadedCfg, dryRun, autoRepairLiterals, b.minRunes)
+			results[0] = proxyBlockResult{compiled: comp, logID: id, origTok: oTok, compTok: cTok}
+		}
+		return results, ctx == nil || ctx.Err() == nil
+	}
+
+	// Execute all local, precompiled, cached, and async-warmup fast-path blocks inline first
+	// so worker goroutines are spawned only when 2+ blocks require synchronous LLM compilation.
+	type syncTask struct {
+		idx   int
+		state *proxySyncCompileState
+	}
+	var stackSync [16]syncTask
+	syncTasks := stackSync[:0]
+	for i, b := range blocks {
 		if ctx != nil && ctx.Err() != nil {
-			return proxyBlockResult{compiled: b.text}
+			return results, false
 		}
 		if b.precompiled != "" {
-			return translatePrecompiledToolResultBlock(protocol, b, p, dialect, domains, dryRun)
+			results[i] = translatePrecompiledToolResultBlock(protocol, b, p, dialect, domains, dryRun)
+			continue
 		}
 		if b.localOnly {
 			if b.skipLocalCompress {
 				tok := countProxyTokens(b.text, p.TokenEncoding)
-				return proxyBlockResult{compiled: b.text, origTok: tok, compTok: tok}
+				results[i] = proxyBlockResult{compiled: b.text, origTok: tok, compTok: tok}
+			} else {
+				comp, id, oTok, cTok, compacted, distilled := translateToolResultBlockWithMode(ctx, protocol, b.role, b.text, p, dialect, domains, b.reqKeywords, b.distillMode, dryRun)
+				results[i] = proxyBlockResult{compiled: comp, logID: id, origTok: oTok, compTok: cTok, toolCompacted: compacted, toolDistilled: distilled}
 			}
-			comp, id, oTok, cTok, compacted, distilled := translateToolResultBlockWithMode(ctx, protocol, b.role, b.text, p, dialect, domains, b.reqKeywords, b.distillMode, dryRun)
-			return proxyBlockResult{compiled: comp, logID: id, origTok: oTok, compTok: cTok, toolCompacted: compacted, toolDistilled: distilled}
+			continue
 		}
-		comp, id, oTok, cTok := translateMessageBlockWithPolicy(ctx, protocol, b.role, b.text, p, dialect, b.reqKeywords, domains, preloadedCfg, dryRun, autoRepairLiterals, b.minRunes)
-		return proxyBlockResult{compiled: comp, logID: id, origTok: oTok, compTok: cTok}
+		res, syncState, done := prepareAndFastTranslateMessageBlock(ctx, protocol, b.role, b.text, p, dialect, b.reqKeywords, domains, preloadedCfg, dryRun, autoRepairLiterals, b.minRunes)
+		if done {
+			results[i] = res
+		} else {
+			syncTasks = append(syncTasks, syncTask{idx: i, state: syncState})
+		}
 	}
-	if len(blocks) == 1 {
-		results[0] = translateOne(blocks[0])
-		return results, ctx == nil || ctx.Err() == nil
-	}
-	workers := proxyBlockConcurrency
-	if workers <= 0 {
-		workers = 1
-	}
-	if workers > len(blocks) {
-		workers = len(blocks)
-	}
-	var nextIdx atomic.Int64
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for w := 0; w < workers; w++ {
-		go func() {
-			defer wg.Done()
-			for {
-				if ctx != nil && ctx.Err() != nil {
-					return
-				}
-				idx := int(nextIdx.Add(1) - 1)
-				if idx >= len(blocks) {
-					return
-				}
-				results[idx] = translateOne(blocks[idx])
-			}
-		}()
-	}
-	wg.Wait()
 	if ctx != nil && ctx.Err() != nil {
 		return results, false
+	}
+	if len(syncTasks) == 1 {
+		t := syncTasks[0]
+		results[t.idx] = finishSyncTranslateMessageBlock(ctx, t.state)
+		if ctx != nil && ctx.Err() != nil {
+			return results, false
+		}
+	} else if len(syncTasks) > 1 {
+		workers := proxyBlockConcurrency
+		if workers <= 0 {
+			workers = 1
+		}
+		if workers > len(syncTasks) {
+			workers = len(syncTasks)
+		}
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					if ctx != nil && ctx.Err() != nil {
+						return
+					}
+					pos := int(nextIdx.Add(1) - 1)
+					if pos >= len(syncTasks) {
+						return
+					}
+					t := syncTasks[pos]
+					results[t.idx] = finishSyncTranslateMessageBlock(ctx, t.state)
+				}
+			}()
+		}
+		wg.Wait()
+		if ctx != nil && ctx.Err() != nil {
+			return results, false
+		}
 	}
 	// Ensure any unclaimed blocks preserve original text cleanly.
 	for i := range blocks {
