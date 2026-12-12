@@ -456,6 +456,274 @@ func containsASCIIFold(s, lowerNeedle string) bool {
 	return false
 }
 
+func hasASCIIFoldSuffix(s, lowerSuffix string) bool {
+	if len(s) < len(lowerSuffix) {
+		return false
+	}
+	off := len(s) - len(lowerSuffix)
+	for i := 0; i < len(lowerSuffix); i++ {
+		c := s[off+i]
+		if c >= 'A' && c <= 'Z' {
+			c |= 0x20
+		}
+		if c != lowerSuffix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isSKTokenChar(b byte) bool {
+	return isASCIIIdentifier(b) || b == '-'
+}
+
+func isBearerTokenChar(b byte) bool {
+	return isASCIIIdentifier(b) || b == '.' || b == '-' || b == '+' || b == '/' || b == '='
+}
+
+func isAssignSecretValueChar(b byte) bool {
+	if isASCIIIdentifier(b) {
+		return true
+	}
+	switch b {
+	case '.', '-', '+', '/', '=', '!', '@', '#', '$', '%', '^', '&', '*':
+		return true
+	}
+	return false
+}
+
+func hasSKSecretCandidate(s string) bool {
+	if len(s) < 19 {
+		return false
+	}
+	for off := 0; off+19 <= len(s); {
+		idx := strings.Index(s[off:], "sk-")
+		if idx < 0 {
+			return false
+		}
+		pos := off + idx
+		if (pos == 0 || !isASCIIIdentifier(s[pos-1])) && pos+19 <= len(s) {
+			ok := true
+			for k := pos + 3; k < pos+19; k++ {
+				if !isSKTokenChar(s[k]) {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return true
+			}
+		}
+		off = pos + 3
+	}
+	return false
+}
+
+func hasGitHubSecretCandidate(s string) bool {
+	if len(s) < 24 {
+		return false
+	}
+	for off := 0; off+24 <= len(s); {
+		idx := strings.Index(s[off:], "gh")
+		if idx < 0 {
+			return false
+		}
+		pos := off + idx
+		if pos+24 <= len(s) && (pos == 0 || !isASCIIIdentifier(s[pos-1])) && s[pos+3] == '_' {
+			switch s[pos+2] {
+			case 'p', 'o', 'u', 's', 'r':
+				return true
+			}
+		}
+		off = pos + 2
+	}
+	return false
+}
+
+func hasQueryKeySecretCandidate(s string) bool {
+	if len(s) < 6 {
+		return false
+	}
+	for off := 0; off < len(s); {
+		idx := strings.IndexByte(s[off:], '=')
+		if idx < 0 {
+			return false
+		}
+		eq := off + idx
+		if eq+1 < len(s) && s[eq+1] != '&' && s[eq+1] != '"' && s[eq+1] != '\'' && !isRE2Space(s[eq+1]) {
+			if eq >= 4 && (s[eq-4] == '?' || s[eq-4] == '&') &&
+				(s[eq-3]|0x20) == 'k' && (s[eq-2]|0x20) == 'e' && (s[eq-1]|0x20) == 'y' {
+				return true
+			}
+			if eq >= 6 && (s[eq-6] == '?' || s[eq-6] == '&') &&
+				s[eq-5] == 0xe2 && s[eq-4] == 0x84 && s[eq-3] == 0xaa &&
+				(s[eq-2]|0x20) == 'e' && (s[eq-1]|0x20) == 'y' {
+				return true
+			}
+		}
+		off = eq + 1
+	}
+	return false
+}
+
+func hasBearerSecretCandidate(s string) bool {
+	const minLen = 6 + 1 + 12
+	if len(s) < minLen {
+		return false
+	}
+	limit := len(s) - minLen
+	for i := 0; i <= limit; {
+		last := s[i+5] | 0x20
+		if last != 'r' {
+			switch last {
+			case 'b':
+				i += 5
+			case 'e':
+				i += 1
+			case 'a':
+				i += 3
+			default:
+				i += 6
+			}
+			continue
+		}
+		if (s[i]|0x20) == 'b' && (s[i+1]|0x20) == 'e' && (s[i+2]|0x20) == 'a' &&
+			(s[i+3]|0x20) == 'r' && (s[i+4]|0x20) == 'e' &&
+			(i == 0 || !isASCIIIdentifier(s[i-1])) {
+			p := i + 6
+			if isRE2Space(s[p]) {
+				for p < len(s) && isRE2Space(s[p]) {
+					p++
+				}
+				valCount := 0
+				for p < len(s) && isBearerTokenChar(s[p]) {
+					valCount++
+					if valCount >= 12 {
+						return true
+					}
+					p++
+				}
+			}
+		}
+		i += 2
+	}
+	return false
+}
+
+func hasAssignKeywordSuffix(s string) bool {
+	n := len(s)
+	if n < 3 {
+		return false
+	}
+	switch s[n-1] | 0x20 {
+	case 'y':
+		if n >= 6 && (s[n-3]|0x20) == 'k' && (s[n-2]|0x20) == 'e' {
+			base := n - 3
+			if base > 0 && (s[base-1] == '_' || s[base-1] == '-') {
+				base--
+			}
+			if hasASCIIFoldSuffix(s[:base], "api") || hasASCIIFoldSuffix(s[:base], "secret") {
+				return true
+			}
+		}
+	case 't':
+		if n >= 12 && hasASCIIFoldSuffix(s, "secret") {
+			base := n - 6
+			if base > 0 && (s[base-1] == '_' || s[base-1] == '-') {
+				base--
+			}
+			if hasASCIIFoldSuffix(s[:base], "client") {
+				return true
+			}
+		}
+	case 'd':
+		if hasASCIIFoldSuffix(s, "pwd") || hasASCIIFoldSuffix(s, "passwd") || hasASCIIFoldSuffix(s, "password") {
+			return true
+		}
+	case 'n':
+		if n >= 9 && hasASCIIFoldSuffix(s, "token") {
+			base := n - 5
+			if base > 0 && (s[base-1] == '_' || s[base-1] == '-') {
+				base--
+			}
+			if hasASCIIFoldSuffix(s[:base], "access") || hasASCIIFoldSuffix(s[:base], "auth") || hasASCIIFoldSuffix(s[:base], "refresh") {
+				return true
+			}
+		}
+	default:
+		return false
+	}
+	winStart := n - 18
+	if winStart < 0 {
+		winStart = 0
+	}
+	win := s[winStart:n]
+	return strings.Contains(win, "\u212a") || strings.Contains(win, "\u017f")
+}
+
+func hasAssignSecretCandidate(s string) bool {
+	if len(s) < 10 {
+		return false
+	}
+	nextColon := strings.IndexByte(s, ':')
+	nextEq := strings.IndexByte(s, '=')
+	if nextColon < 0 && nextEq < 0 {
+		return false
+	}
+	prevSep := -1
+	for nextColon >= 0 || nextEq >= 0 {
+		var sep int
+		if nextColon >= 0 && (nextEq < 0 || nextColon < nextEq) {
+			sep = nextColon
+			if idx := strings.IndexByte(s[sep+1:], ':'); idx >= 0 {
+				nextColon = sep + 1 + idx
+			} else {
+				nextColon = -1
+			}
+		} else {
+			sep = nextEq
+			if idx := strings.IndexByte(s[sep+1:], '='); idx >= 0 {
+				nextEq = sep + 1 + idx
+			} else {
+				nextEq = -1
+			}
+		}
+
+		p := sep + 1
+		for p < len(s) && isRE2Space(s[p]) {
+			p++
+		}
+		if p < len(s) && (s[p] == '"' || s[p] == '\'') {
+			p++
+		}
+		valLen := 0
+		for p < len(s) && isAssignSecretValueChar(s[p]) {
+			valLen++
+			if valLen >= 6 {
+				break
+			}
+			p++
+		}
+		if valLen >= 6 {
+			kwEnd := sep
+			for kwEnd > prevSep+1 && isRE2Space(s[kwEnd-1]) {
+				kwEnd--
+			}
+			if kwEnd > prevSep+1 && (s[kwEnd-1] == '"' || s[kwEnd-1] == '\'') {
+				kwEnd--
+				for kwEnd > prevSep+1 && isRE2Space(s[kwEnd-1]) {
+					kwEnd--
+				}
+			}
+			if kwEnd >= 3 && hasAssignKeywordSuffix(s[:kwEnd]) {
+				return true
+			}
+		}
+		prevSep = sep
+	}
+	return false
+}
+
 var secretPatterns = []struct {
 	re         *regexp.Regexp
 	repl       string
@@ -464,45 +732,42 @@ var secretPatterns = []struct {
 	{
 		re:         regexp.MustCompile(`\bsk-(?:ant-|proj-)?[a-zA-Z0-9_-]{16,}\b`),
 		repl:       `sk-***[REDACTED]`,
-		maybeMatch: func(s string) bool { return strings.Contains(s, "sk-") },
+		maybeMatch: hasSKSecretCandidate,
 	},
 	{
 		re:         regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`),
 		repl:       `AKIA***[REDACTED]`,
-		maybeMatch: func(s string) bool { return strings.Contains(s, "AKIA") },
+		maybeMatch: func(s string) bool { return len(s) >= 20 && strings.Contains(s, "AKIA") },
 	},
 	{
 		re:         regexp.MustCompile(`\bgh[pousr]_[a-zA-Z0-9]{20,}\b`),
 		repl:       `gh*_***[REDACTED]`,
-		maybeMatch: func(s string) bool { return strings.Contains(s, "gh") && strings.Contains(s, "_") },
+		maybeMatch: hasGitHubSecretCandidate,
 	},
 	{
 		re:         regexp.MustCompile(`\beyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\b`),
 		repl:       `eyJ***[JWT_REDACTED]`,
-		maybeMatch: func(s string) bool { return strings.Contains(s, "eyJ") && strings.Contains(s, ".") },
+		maybeMatch: func(s string) bool { return len(s) >= 35 && strings.Contains(s, "eyJ") && strings.Contains(s, ".") },
 	},
 	{
 		re:         regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{20,}\b`),
 		repl:       `AIza***[REDACTED]`,
-		maybeMatch: func(s string) bool { return strings.Contains(s, "AIza") },
+		maybeMatch: func(s string) bool { return len(s) >= 24 && strings.Contains(s, "AIza") },
 	},
 	{
 		re:         regexp.MustCompile(`(?i)([?&]key=)[^&\s"']+`),
 		repl:       `${1}***[REDACTED]`,
-		maybeMatch: func(s string) bool { return containsASCIIFold(s, "key=") },
+		maybeMatch: hasQueryKeySecretCandidate,
 	},
 	{
 		re:         regexp.MustCompile(`(?i)(\bBearer\s+)[a-zA-Z0-9._\-+/=]{12,}`),
 		repl:       `${1}***[REDACTED]`,
-		maybeMatch: func(s string) bool { return containsASCIIFold(s, "bearer") },
+		maybeMatch: hasBearerSecretCandidate,
 	},
 	{
-		re:   regexp.MustCompile(`(?i)((?:api[_-]?key|secret[_-]?key|client[_-]?secret|password|passwd|pwd|access[_-]?token|auth[_-]?token|refresh[_-]?token)\s*["']?\s*[:=]\s*["']?)[a-zA-Z0-9._\-+/=!@#$%^&*]{6,}(["']?)`),
-		repl: `${1}***[REDACTED]${2}`,
-		maybeMatch: func(s string) bool {
-			return strings.IndexAny(s, ":=") >= 0 &&
-				(containsASCIIFold(s, "key") || containsASCIIFold(s, "secret") || containsASCIIFold(s, "pass") || containsASCIIFold(s, "pwd") || containsASCIIFold(s, "token"))
-		},
+		re:         regexp.MustCompile(`(?i)((?:api[_-]?key|secret[_-]?key|client[_-]?secret|password|passwd|pwd|access[_-]?token|auth[_-]?token|refresh[_-]?token)\s*["']?\s*[:=]\s*["']?)[a-zA-Z0-9._\-+/=!@#$%^&*]{6,}(["']?)`),
+		repl:       `${1}***[REDACTED]${2}`,
+		maybeMatch: hasAssignSecretCandidate,
 	},
 }
 
@@ -518,6 +783,9 @@ func redactURLQuerySecretFast(raw string) string {
 }
 
 func redactSecrets(text string) string {
+	if len(text) < 6 {
+		return text
+	}
 	res := text
 	for _, p := range secretPatterns {
 		if p.maybeMatch != nil && !p.maybeMatch(res) {

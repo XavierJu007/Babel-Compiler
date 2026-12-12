@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math/rand"
 	"strings"
 	"testing"
 	"time"
@@ -413,5 +414,109 @@ func TestProxyLogsOversizedUnchangedSameAsOrigAliasesAndSkipsAlloc(t *testing.T)
 	})
 	if diffOut.Compiled == diffOut.Original || !strings.HasSuffix(diffOut.Compiled, "\n...[truncated]") {
 		t.Fatalf("expected distinct oversized Compiled to be truncated independently")
+	}
+}
+
+func TestRedactSecretsPositiveNegativeAndDifferentialParity(t *testing.T) {
+	rawRedact := func(s string) string {
+		res := s
+		for _, p := range secretPatterns {
+			res = p.re.ReplaceAllString(res, p.repl)
+		}
+		return res
+	}
+
+	type tc struct {
+		name         string
+		input        string
+		wantRedacted bool
+		leaks        []string
+	}
+	cases := []tc{
+		// Negative cases (must NOT redact, must allocate 0 B/op)
+		{name: "clean_sys15", input: buildRealCodingAgentSystemPrompt(), wantRedacted: false},
+		{name: "clean_urls_and_math", input: "Rule: verify https://docs.example.com/guide and check x = 1 + 2 before reply.", wantRedacted: false},
+		{name: "near_miss_sk_word_boundary", input: "Use disk-1234567890abcdef and task-ant-1234567890abcdef in cache.", wantRedacted: false},
+		{name: "near_miss_gh_snake", input: "Check high_priority_threshold and github_repo_id in config.", wantRedacted: false},
+		{name: "near_miss_bearer_short", input: "Authorization: Bearer short123 or Bearer token must be valid.", wantRedacted: false},
+		{name: "near_miss_key_backtick", input: "Redact query params like `key=` and `token=` before logging.", wantRedacted: false},
+		{name: "near_miss_assign_short_or_empty", input: `{"api_key": "", "client_secret": "12345", "refresh_token": "abc", "password": "   "}`, wantRedacted: false},
+		{name: "near_miss_assign_unrelated_words", input: `summary: "abcdef123456" format = "json_v2" token: short`, wantRedacted: false},
+
+		// Positive cases (must redact all secret shapes cleanly)
+		{name: "x_api_key_header", input: `x-api-key: hdr_secret_value_12345`, wantRedacted: true, leaks: []string{"hdr_secret_value_12345"}},
+		{name: "x_goog_api_key_header_and_json", input: `{"x-goog-api-key": "AIzaSyGoogHeaderSecret1234567"}`, wantRedacted: true, leaks: []string{"AIzaSyGoogHeaderSecret1234567"}},
+		{name: "bearer_mixed_case", input: `Authorization: bEaReR AbCdEf1234567890+=/`, wantRedacted: true, leaks: []string{"AbCdEf1234567890+=/"}},
+		{name: "sk_variants", input: `keys sk-1234567890abcdef sk-ant-1234567890abcdef sk-proj-1234567890abcdef`, wantRedacted: true, leaks: []string{"1234567890abcdef"}},
+		{name: "aiza_key", input: `AIzaSyTest1234567890abcdefg`, wantRedacted: true, leaks: []string{"AIzaSyTest1234567890abcdefg"}},
+		{name: "query_key_param", input: `GET /v1/models?alt=json&KEY=query_key_secret_99&foo=bar`, wantRedacted: true, leaks: []string{"query_key_secret_99"}},
+		{name: "client_secret_and_refresh_token", input: `client_secret="cs_val_987654" & refresh_token = 'rt_val_123456'`, wantRedacted: true, leaks: []string{"cs_val_987654", "rt_val_123456"}},
+		{name: "assign_multiline_quotes_and_eq", input: "ACCESS-TOKEN\n  : 'tok_multi_123456' pwd==hunter22!", wantRedacted: true, leaks: []string{"tok_multi_123456", "hunter22!"}},
+		{name: "unicode_fold_kelvin_and_long_s", input: "api_\u212aey=kelvin_secret_123 \u017fecret_key: long_s_secret_456 ?\u212aey=q_kelvin_789", wantRedacted: true, leaks: []string{"kelvin_secret_123", "long_s_secret_456", "q_kelvin_789"}},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := redactSecrets(c.input)
+			want := rawRedact(c.input)
+			if got != want {
+				t.Fatalf("parity mismatch:\n got:  %q\n want: %q", got, want)
+			}
+			if c.wantRedacted && got == c.input {
+				t.Fatalf("expected redaction on %q", c.input)
+			}
+			if !c.wantRedacted && got != c.input {
+				t.Fatalf("unexpected redaction on %q -> %q", c.input, got)
+			}
+			for _, leak := range c.leaks {
+				if strings.Contains(got, leak) {
+					t.Fatalf("secret %q leaked in %q", leak, got)
+				}
+			}
+		})
+	}
+
+	// Verify 0 allocs on sys15 and clean query/assign near-misses.
+	for _, clean := range []string{
+		buildRealCodingAgentSystemPrompt(),
+		strings.Repeat("Rule: verify https://docs.example.com/guide and check x = 1 + 2 before reply.\n", 190),
+	} {
+		if allocs := testing.AllocsPerRun(20, func() {
+			if got := redactSecrets(clean); got != clean {
+				t.Fatal("unexpected modification")
+			}
+		}); allocs != 0 {
+			t.Fatalf("expected 0 allocs for redactSecrets on clean prompt, got %.1f", allocs)
+		}
+	}
+
+	// Query params parity via redactURLQuerySecretFast + redactSecrets across coding-agent tool outputs & fuzzed mix.
+	for _, h := range buildRealCodingAgentToolHistory() {
+		if got, want := redactSecrets(h.Output), rawRedact(h.Output); got != want {
+			t.Fatalf("tool history %s parity mismatch", h.ID)
+		}
+	}
+
+	rng := rand.New(rand.NewSource(20261212))
+	frags := []string{
+		"plain ", "https://u:p@ex.com/v1?key=AIzaSy1234567890abcdefghij&token=tok_123456 ",
+		"x-api-key: ", "x-goog-api-key=", "client_secret=", "refresh_token:", "password = ", "pwd=",
+		"Bearer ", "sk-ant-1234567890abcdef ", "ghp_0123456789abcdefghij ", "AKIA1234567890ABCDEF ",
+		"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig1234567890 ",
+		"secret123 ", "\"abc\" ", "'xyz_987654' ", ":= ", "中文 ", "short ", "\n",
+	}
+	for iter := 0; iter < 500; iter++ {
+		var b strings.Builder
+		parts := 2 + rng.Intn(14)
+		for k := 0; k < parts; k++ {
+			b.WriteString(frags[rng.Intn(len(frags))])
+		}
+		s := b.String()
+		if got, want := redactSecrets(s), rawRedact(s); got != want {
+			t.Fatalf("fuzz parity mismatch on %q:\n got:  %q\n want: %q", s, got, want)
+		}
+		if gotURL, wantURL := redactURLQuerySecretFast(s), redactURLQuerySecret(s); gotURL != wantURL {
+			t.Fatalf("url parity mismatch on %q:\n got:  %q\n want: %q", s, gotURL, wantURL)
+		}
 	}
 }

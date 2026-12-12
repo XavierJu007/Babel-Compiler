@@ -3,10 +3,13 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"math"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -279,5 +282,192 @@ func BenchmarkAnalyzePrompt(b *testing.B) {
 		if _, err := analyzePrompt(doc, "o200k_base", &prof); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func isTechnicalProtectedTokenRef(token string) bool {
+	if token == "" {
+		return false
+	}
+	if strings.ContainsAny(token, "/\\") {
+		if strings.HasPrefix(token, "/") && strings.Count(token, "/") == 1 && !strings.Contains(token, ".") {
+			return false
+		}
+		return true
+	}
+	if strings.Contains(strings.Trim(token, "_"), "_") {
+		return true
+	}
+	for i := 1; i < len(token); i++ {
+		if token[i-1] >= 'a' && token[i-1] <= 'z' && token[i] >= 'A' && token[i] <= 'Z' {
+			return true
+		}
+	}
+	return false
+}
+
+func measureLiteralCompositionWithPrecomputedRegexRef(text, encoding string, origTok int, keepLocalMasks bool) (comp LiteralComposition, localMask []bool, fmEnd int, jsonSpans [][2]int) {
+	if origTok <= 0 {
+		return LiteralComposition{}, nil, 0, nil
+	}
+	baseMask, codeMask, fmEnd := buildLocalProtectionAndCodeMasks(text, true)
+	jsonSpans = findValidJSONSpansOutsideFences(text, baseMask, codeMask, fmEnd)
+
+	var protMask []bool
+	if keepLocalMasks && len(baseMask) == len(text) {
+		protMask = make([]bool, len(text))
+		copy(protMask, baseMask)
+	} else {
+		protMask = baseMask
+		if len(protMask) != len(text) {
+			protMask = make([]bool, len(text))
+		}
+	}
+	markMaskSpan(protMask, 0, fmEnd)
+
+	var jsonMask []bool
+	if len(jsonSpans) > 0 {
+		jsonMask = make([]bool, len(text))
+		for _, span := range jsonSpans {
+			markMaskSpan(jsonMask, span[0], span[1])
+			markMaskSpan(protMask, span[0], span[1])
+		}
+	}
+
+	techMask := make([]bool, len(text))
+	markTech := func(start, end int) {
+		if maskHasAnyTrue(protMask, start, end) {
+			return
+		}
+		markMaskSpan(techMask, start, end)
+		markMaskSpan(protMask, start, end)
+	}
+	for _, loc := range technicalHeaderRegex.FindAllStringIndex(text, -1) {
+		markTech(loc[0], loc[1])
+	}
+	for _, loc := range technicalCLIFlagRegex.FindAllStringSubmatchIndex(text, -1) {
+		markTech(loc[2], loc[3])
+	}
+	for _, loc := range technicalTokenRegex.FindAllStringIndex(text, -1) {
+		if loc[0] > 0 && isASCIIIdentifier(text[loc[0]-1]) {
+			continue
+		}
+		if isTechnicalProtectedTokenRef(text[loc[0]:loc[1]]) {
+			markTech(loc[0], loc[1])
+		}
+	}
+	for _, loc := range analyzeAllCapsConstRE.FindAllStringIndex(text, -1) {
+		markTech(loc[0], loc[1])
+	}
+	for _, loc := range analyzeNumThresholdRE.FindAllStringIndex(text, -1) {
+		markTech(loc[0], loc[1])
+	}
+
+	codeTok := measureMaskTokens(text, codeMask, encoding)
+	jsonTok := 0
+	if len(jsonSpans) > 0 {
+		jsonTok = measureMaskTokens(text, jsonMask, encoding)
+	}
+	techTok := measureMaskTokens(text, techMask, encoding)
+	protTok := measureMaskTokens(text, protMask, encoding)
+
+	if jsonTok > origTok {
+		jsonTok = origTok
+	}
+	if codeTok > origTok {
+		codeTok = origTok
+	}
+	if protTok > origTok {
+		protTok = origTok
+	}
+	if techTok > protTok {
+		techTok = protTok
+	}
+	proseTok := origTok - protTok
+	protRatio := math.Round(float64(protTok)/float64(origTok)*1000.0) / 1000.0
+	jsonRatio := math.Round(float64(jsonTok)/float64(origTok)*1000.0) / 1000.0
+	comp = LiteralComposition{
+		OriginalTokens:  origTok,
+		ProtectedTokens: protTok,
+		JSONTokens:      jsonTok,
+		CodeTokens:      codeTok,
+		TechnicalTokens: techTok,
+		ProseTokens:     proseTok,
+		ProtectedRatio:  protRatio,
+		JSONRatio:       jsonRatio,
+	}
+	if keepLocalMasks {
+		return comp, baseMask, fmEnd, jsonSpans
+	}
+	return comp, nil, fmEnd, nil
+}
+
+func TestAnalyzeMeasureLiteralCompositionDifferentialParity(t *testing.T) {
+	assertParity := func(label, text string) {
+		t.Helper()
+		var gotSpans, wantSpans [][2]int
+		scanTechnicalProtectedSpans(text, func(start, end int) {
+			gotSpans = append(gotSpans, [2]int{start, end})
+		})
+		for _, loc := range technicalTokenRegex.FindAllStringIndex(text, -1) {
+			if loc[0] > 0 && isASCIIIdentifier(text[loc[0]-1]) {
+				continue
+			}
+			if isTechnicalProtectedTokenRef(text[loc[0]:loc[1]]) {
+				wantSpans = append(wantSpans, [2]int{loc[0], loc[1]})
+			}
+		}
+		if !reflect.DeepEqual(gotSpans, wantSpans) {
+			t.Fatalf("span parity mismatch (%s) for %q:\n got=%v\nwant=%v", label, text, gotSpans, wantSpans)
+		}
+
+		cnt, err := measureTokens(text, "o200k_base")
+		if err != nil {
+			t.Fatalf("measureTokens(%s): %v", label, err)
+		}
+		gotComp, gotMask, gotFM, gotJSON := measureLiteralCompositionWithPrecomputed(text, "o200k_base", cnt.Tokens, true)
+		wantComp, wantMask, wantFM, wantJSON := measureLiteralCompositionWithPrecomputedRegexRef(text, "o200k_base", cnt.Tokens, true)
+		if gotComp != wantComp || gotFM != wantFM || !reflect.DeepEqual(gotMask, wantMask) || !reflect.DeepEqual(gotJSON, wantJSON) {
+			t.Fatalf("composition parity mismatch (%s):\n got=%+v fm=%d json=%v\nwant=%+v fm=%d json=%v",
+				label, gotComp, gotFM, gotJSON, wantComp, wantFM, wantJSON)
+		}
+	}
+
+	// 1. sys15 & coding-agent tool outputs
+	assertParity("sys15", buildRealCodingAgentSystemPrompt())
+	for _, h := range buildRealCodingAgentToolHistory() {
+		assertParity("history-"+h.ID, h.Output)
+	}
+
+	// 2. Targeted edge cases (camelCase, snake_case, UPPER, versions, symbol/path spans, bilingual prose)
+	edges := []string{
+		"",
+		"plain English prose with no technical identifiers.",
+		"纯中文叙述，不包含任何英文标识符或路径。",
+		"Validate user_id, userId, UPPER_CASE, _leading, trailing_, _both_, __, _a_b_, a__b.",
+		"Binary units KiB MiB GiB TiB PiB vs KiB_1 MiB2 fooBar fooBar2.1 v2.1 TLS1.3.",
+		"Paths /foo /foo. /a\\b /api/v1/users.,; /api/v1/users: 必须鉴权。 ./config.json ../shared/lib.go ~/bin/tool",
+		"RelPaths src/main.go a/b.txt. a/b.txt./foo a/b.txt/foo C:\\app\\config.json c://foo and/or and/or_else",
+		"Headers & flags X-Request-ID X-Goog-Api-Key --force-with-lease --count=1 p99 <= 450ms 5xx >= 0.5%",
+		"Bilingual: 请调用/api/v1/users接口验证user_id和authToken，确保p99<=200ms且UPPER_CONST不变。",
+	}
+	for i, s := range edges {
+		assertParity("edge-"+string(rune('0'+i%10)), s)
+	}
+
+	// 3. 1,200+ fuzzed/bilingual strings
+	rng := rand.New(rand.NewSource(20261212))
+	tokens := []string{
+		"a", "B", "0", "9", "_", ".", "-", "/", "\\", ":", "~", "+", "?", "=", "&", "#", ",", ";", " ", "\n",
+		"中", "文", "接口", "验证", "v2.1", "fooBar2.1", "TLS1.3", "://", "./", "../", "~/", "X-", "--",
+		"KiB", "user_id", "userId", "UPPER_CASE", "p99<=450ms", "`code`", `{"k":1}`,
+	}
+	for iter := 0; iter < 1200; iter++ {
+		var b strings.Builder
+		parts := 3 + rng.Intn(28)
+		for k := 0; k < parts; k++ {
+			b.WriteString(tokens[rng.Intn(len(tokens))])
+		}
+		assertParity("fuzz", b.String())
 	}
 }
