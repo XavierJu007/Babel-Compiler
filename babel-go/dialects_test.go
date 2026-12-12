@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -190,4 +191,69 @@ func TestComposeDialectSelectsEnglishPromptForPureEnglish(t *testing.T) {
 	if zh.Prompt != composedCompilerPrompt {
 		t.Fatal("expected Chinese/mixed source to keep composedCompilerPrompt")
 	}
+}
+
+func TestDomainAutoScoringConcurrentReloadRaceFreeAndConsistent(t *testing.T) {
+	globalDir, workspaceDir := isolateCompilerLibraries(t)
+
+	prompts := []string{
+		"You are an autonomous coding agent. Always inspect callers and tests before editing public function signatures, never run git reset --hard without confirmation, and never commit API keys or JWT secrets. " + strings.Repeat("Verify authorization and caller_id == order.owner_id. ", 8),
+		"登录成功后仍需校验权限，POST /orders 必须携带 Idempotency-Key；修改函数签名前先检查调用方与测试，严禁未确认执行 git reset --hard。" + strings.Repeat("保留条件边界与禁止约束。", 8),
+	}
+
+	type expected struct {
+		suggestions []DomainSuggestion
+		dialect     Dialect
+	}
+	wants := make([]expected, len(prompts))
+	for i, prompt := range prompts {
+		d, err := composeDialect(defaultDialectName, []string{"auto"}, prompt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wants[i] = expected{
+			suggestions: suggestDomainsForText(prompt, 2),
+			dialect:     d,
+		}
+		if len(wants[i].suggestions) == 0 || wants[i].dialect.Guidance == "" {
+			t.Fatalf("expected non-empty auto suggestions and guidance for prompt %d", i)
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			if _, err := reloadDomainsFromDirs(globalDir, workspaceDir); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 30; i++ {
+				idx := (worker + i) % len(prompts)
+				prompt := prompts[idx]
+				gotSug := suggestDomainsForText(prompt, 2)
+				if !reflect.DeepEqual(gotSug, wants[idx].suggestions) {
+					t.Errorf("concurrent suggestDomainsForText drift: got=%+v want=%+v", gotSug, wants[idx].suggestions)
+					return
+				}
+				gotDialect, err := composeDialect(defaultDialectName, []string{"auto"}, prompt)
+				if err != nil {
+					t.Errorf("concurrent composeDialect(auto) failed: %v", err)
+					return
+				}
+				if !reflect.DeepEqual(gotDialect, wants[idx].dialect) {
+					t.Errorf("concurrent composeDialect(auto) drift: got=%+v want=%+v", gotDialect, wants[idx].dialect)
+					return
+				}
+			}
+		}(r)
+	}
+	wg.Wait()
 }

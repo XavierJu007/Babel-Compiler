@@ -204,20 +204,35 @@ func composeDialect(mode string, domainNames []string, text string) (Dialect, er
 	if err != nil {
 		return Dialect{}, err
 	}
-	resolvedNames := expandAutoDomainNames(domainNames, text)
+	filteredNames, hasAuto := filterAndHasAutoDomainNames(domainNames)
+	hasNonBlankText := strings.TrimSpace(text) != ""
+	var lower string
+	resolvedNames := domainNames
+	if hasAuto {
+		if hasNonBlankText {
+			lower = toLowerDomainText(text)
+		}
+		resolvedNames = expandFilteredAutoDomainNames(filteredNames, text, lower)
+	}
 	packs, err := resolveDomainPacks(clean, resolvedNames)
 	if err != nil {
 		return Dialect{}, err
 	}
+	englishOnly := isEnglishOnlySource(text)
 	d := Dialect{
 		Name:   defaultDialectName,
 		Label:  defaultDialect.Label,
 		Source: "builtin",
 	}
-	d.Guidance = selectDomainGuidance(packs, text)
+	if hasNonBlankText {
+		if !hasAuto {
+			lower = toLowerDomainText(text)
+		}
+		d.Guidance = selectDomainGuidanceWithState(packs, text, lower, englishOnly)
+	}
 	// 固定提示词是常量：初始化时拼一次，请求期直接复用；纯英文输入自动切换纯英文提示词。
 	var promptBytes []byte
-	if isEnglishOnlySource(text) {
+	if englishOnly {
 		d.Prompt = composedEnglishCompilerPrompt
 		promptBytes = composedEnglishCompilerPromptBytes
 	} else {

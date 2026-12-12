@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -256,5 +257,45 @@ func TestProxySelectedProfileNeverBorrowsActiveAPIKey(t *testing.T) {
 	got, _, _, _ := translateMessageBlock("openai", "user", source, p, getDialect("token"), nil, nil)
 	if got != source || calls.Load() != 0 {
 		t.Fatalf("empty selected key fell back to active credentials: calls=%d output=%q", calls.Load(), got)
+	}
+}
+
+func TestCandidateValidationAPIRejectsInvalidUTF8(t *testing.T) {
+	for _, field := range []string{"text", "candidate"} {
+		t.Run(field, func(t *testing.T) {
+			isolateDomainIntegration(t)
+			var calls atomic.Int32
+			service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				writeModelContent(w, `{"pass":true,"missing":[]}`)
+			}))
+			defer service.Close()
+
+			payloadMap := map[string]any{
+				"text":      "系统允许删除日志。",
+				"candidate": "系统允许删除日志。",
+				"api_key":   "test-key",
+				"base_url":  service.URL,
+				"model":     "test",
+			}
+			payloadMap[field] = "invalid-utf8-marker"
+			raw, err := json.Marshal(payloadMap)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw = bytes.Replace(raw, []byte("invalid-utf8-marker"), []byte{0xff}, 1)
+
+			w := httptest.NewRecorder()
+			newServerMux().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/validate", bytes.NewReader(raw)))
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("invalid UTF-8 in %s returned %d; want 400: %s", field, w.Code, w.Body.String())
+			}
+			if !strings.Contains(w.Body.String(), "UTF-8") {
+				t.Fatalf("expected UTF-8 error detail, got %s", w.Body.String())
+			}
+			if calls.Load() != 0 {
+				t.Fatalf("upstream model was called %d times on invalid UTF-8 payload", calls.Load())
+			}
+		})
 	}
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -76,6 +77,11 @@ func domainAPIHandler(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if err := saveDomain(req.Domain, req.Scope); err != nil {
+				var valErr domainValidationError
+				if errors.As(err, &valErr) {
+					respondError(http.StatusBadRequest, err)
+					return
+				}
 				respondError(http.StatusInternalServerError, fmt.Errorf("保存领域失败: %w", err))
 				return
 			}

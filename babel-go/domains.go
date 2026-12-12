@@ -108,68 +108,102 @@ func validDomainName(name string) bool {
 	return true
 }
 
+type domainValidationError struct {
+	msg string
+}
+
+func (e domainValidationError) Error() string {
+	return e.msg
+}
+
+func validateDomainDirLeaf(dir string, allowMissing bool) error {
+	clean := filepath.Clean(dir)
+	info, err := os.Lstat(clean)
+	if err != nil {
+		if allowMissing && os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("领域目录不能为符号链接或非目录: %s", clean)
+	}
+	return nil
+}
+
 func validateDomainPack(p DomainPack) error {
+	_, err := validateAndMarshalDomainPack(p)
+	return err
+}
+
+func validateAndMarshalDomainPack(p DomainPack) ([]byte, error) {
 	if p.SchemaVersion != domainSchemaVersion {
-		return fmt.Errorf("schema_version 必须为 %d", domainSchemaVersion)
+		return nil, domainValidationError{fmt.Sprintf("schema_version 必须为 %d", domainSchemaVersion)}
 	}
 	if !validDomainName(p.Name) {
-		return fmt.Errorf("领域名称须以小写字母开头，仅含小写字母、数字、下划线或连字符，最长64字节")
+		return nil, domainValidationError{"领域名称须以小写字母开头，仅含小写字母、数字、下划线或连字符，最长64字节"}
 	}
 	if strings.TrimSpace(p.Label) == "" || utf8.RuneCountInString(p.Label) > 120 {
-		return fmt.Errorf("领域 label 不能为空且最长120字符")
+		return nil, domainValidationError{"领域 label 不能为空且最长120字符"}
 	}
 	if p.Version < 1 {
-		return fmt.Errorf("领域 version 必须为正整数")
+		return nil, domainValidationError{"领域 version 必须为正整数"}
 	}
 	if len(p.Entries) == 0 || len(p.Entries) > 128 {
-		return fmt.Errorf("领域须包含1至128个词条")
+		return nil, domainValidationError{"领域须包含1至128个词条"}
 	}
 	seen := make(map[string]bool)
 	for _, e := range p.Entries {
 		if strings.TrimSpace(e.ID) == "" || len(e.ID) > 128 || seen[e.ID] {
-			return fmt.Errorf("词条 id 不能为空、重复或超过128字节: %q", e.ID)
+			return nil, domainValidationError{fmt.Sprintf("词条 id 不能为空、重复或超过128字节: %q", e.ID)}
 		}
 		seen[e.ID] = true
 		if strings.TrimSpace(e.Canonical) == "" || utf8.RuneCountInString(e.Canonical) > 240 {
-			return fmt.Errorf("词条 %s 的 canonical 不能为空且最长240字符", e.ID)
+			return nil, domainValidationError{fmt.Sprintf("词条 %s 的 canonical 不能为空且最长240字符", e.ID)}
 		}
 		if len(e.UseWhen) == 0 {
-			return fmt.Errorf("词条 %s 必须提供 use_when 适用条件", e.ID)
+			return nil, domainValidationError{fmt.Sprintf("词条 %s 必须提供 use_when 适用条件", e.ID)}
 		}
 		for _, group := range [][]string{e.Aliases, e.Triggers, e.UseWhen, e.Preserve, e.DoNotMergeWith} {
 			if len(group) > 32 {
-				return fmt.Errorf("词条 %s 的单个列表最多32项", e.ID)
+				return nil, domainValidationError{fmt.Sprintf("词条 %s 的单个列表最多32项", e.ID)}
 			}
 			for _, item := range group {
 				if strings.TrimSpace(item) == "" || utf8.RuneCountInString(item) > 600 {
-					return fmt.Errorf("词条 %s 的列表项不能为空且最长600字符", e.ID)
+					return nil, domainValidationError{fmt.Sprintf("词条 %s 的列表项不能为空且最长600字符", e.ID)}
 				}
 			}
 		}
 		if len(e.Symbols) > 16 || len(e.Examples) > 4 {
-			return fmt.Errorf("词条 %s 最多16个符号和4个示例", e.ID)
+			return nil, domainValidationError{fmt.Sprintf("词条 %s 最多16个符号和4个示例", e.ID)}
 		}
 		for _, symbol := range e.Symbols {
 			if strings.TrimSpace(symbol.Symbol) == "" || utf8.RuneCountInString(symbol.Symbol) > 24 ||
 				strings.TrimSpace(symbol.Meaning) == "" || utf8.RuneCountInString(symbol.Meaning) > 600 {
-				return fmt.Errorf("词条 %s 的符号及含义无效", e.ID)
+				return nil, domainValidationError{fmt.Sprintf("词条 %s 的符号及含义无效", e.ID)}
 			}
 			if _, err := canonicalPublicSymbol(symbol); err != nil {
-				return fmt.Errorf("词条 %s: %w", e.ID, err)
+				return nil, domainValidationError{fmt.Sprintf("词条 %s: %v", e.ID, err)}
 			}
 		}
 		for _, example := range e.Examples {
 			if strings.TrimSpace(example.Input) == "" || strings.TrimSpace(example.Output) == "" ||
 				utf8.RuneCountInString(example.Input) > 1600 || utf8.RuneCountInString(example.Output) > 1600 {
-				return fmt.Errorf("词条 %s 的示例输入/输出不能为空且最长1600字符", e.ID)
+				return nil, domainValidationError{fmt.Sprintf("词条 %s 的示例输入/输出不能为空且最长1600字符", e.ID)}
 			}
 		}
 	}
-	b, _ := json.Marshal(p)
-	if len(b) > maxDomainFileBytes {
-		return fmt.Errorf("领域文件超过 %d 字节", maxDomainFileBytes)
+	p.Source, p.FilePath = "", ""
+	p = normalizeDomainSymbols(p)
+	b, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	b = append(b, '\n')
+	if len(b) > maxDomainFileBytes {
+		return nil, domainValidationError{fmt.Sprintf("领域文件超过 %d 字节", maxDomainFileBytes)}
+	}
+	return b, nil
 }
 
 func mustLoadBuiltinDomains() map[string]DomainPack {
@@ -414,6 +448,9 @@ func parseDomainJSON(b []byte) (DomainPack, error) {
 }
 
 func scanDomainDir(dir, source string, target map[string]DomainPack, invalid map[string]error) []error {
+	if err := validateDomainDirLeaf(dir, true); err != nil {
+		return []error{fmt.Errorf("读取领域目录 %s: %w", dir, err)}
+	}
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
 		return nil
@@ -541,26 +578,21 @@ func domainScopeDir(scope string) (string, error) {
 }
 
 func saveDomain(p DomainPack, scope string) error {
-	p.Source, p.FilePath = "", ""
-	if err := validateDomainPack(p); err != nil {
-		return err
-	}
-	p = normalizeDomainSymbols(p)
-	dir, err := domainScopeDir(scope)
+	b, err := validateAndMarshalDomainPack(p)
 	if err != nil {
 		return err
+	}
+	dir, err := domainScopeDir(scope)
+	if err != nil {
+		return domainValidationError{err.Error()}
 	}
 	domainsLifecycleMutex.Lock()
 	defer domainsLifecycleMutex.Unlock()
+	if err := validateDomainDirLeaf(dir, true); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
-	}
-	b, err := json.MarshalIndent(p, "", "  ")
-	if err != nil {
-		return err
-	}
-	if len(b)+1 > maxDomainFileBytes {
-		return fmt.Errorf("领域文件超过 %d 字节", maxDomainFileBytes)
 	}
 	f, err := os.CreateTemp(dir, ".domain-*.tmp")
 	if err != nil {
@@ -572,7 +604,7 @@ func saveDomain(p DomainPack, scope string) error {
 		_ = f.Close()
 		return err
 	}
-	if _, err := f.Write(append(b, '\n')); err != nil {
+	if _, err := f.Write(b); err != nil {
 		_ = f.Close()
 		return err
 	}
@@ -598,6 +630,9 @@ func deleteDomain(name, scope string) error {
 	}
 	domainsLifecycleMutex.Lock()
 	defer domainsLifecycleMutex.Unlock()
+	if err := validateDomainDirLeaf(dir, true); err != nil {
+		return err
+	}
 	err = os.Remove(filepath.Join(dir, name+".json"))
 	if err != nil && !os.IsNotExist(err) {
 		return err
@@ -845,14 +880,19 @@ func selectDomainGuidance(packs []DomainPack, text string) string {
 	if strings.TrimSpace(text) == "" {
 		return ""
 	}
+	return selectDomainGuidanceWithState(packs, text, toLowerDomainText(text), isEnglishOnlySource(text))
+}
+
+func selectDomainGuidanceWithState(packs []DomainPack, text, lower string, englishOnly bool) string {
+	if strings.TrimSpace(text) == "" {
+		return ""
+	}
 	type candidate struct {
 		domain string
 		entry  DomainEntry
 		score  int
 	}
 	includeExamples := estimateTokensBPE(text) >= 500
-	englishOnly := isEnglishOnlySource(text)
-	lower := toLowerDomainText(text)
 	var otherCandidates, commonCandidates []candidate
 	for _, p := range packs {
 		for _, entry := range p.Entries {
@@ -946,17 +986,29 @@ func suggestDomainsForText(text string, maxDomains int) []DomainSuggestion {
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
+	return suggestDomainsForTextLower(text, toLowerDomainText(text), maxDomains)
+}
+
+func suggestDomainsForTextLower(text, lower string, maxDomains int) []DomainSuggestion {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
 	if maxDomains <= 0 {
 		maxDomains = 2
 	}
 	ensureDomainsLoaded()
-	lower := toLowerDomainText(text)
 	domainsMutex.RLock()
-	var suggestions []DomainSuggestion
+	packs := make([]DomainPack, 0, len(loadedDomains))
 	for _, pack := range loadedDomains {
 		if pack.Name == "common" || domainFileErrors[pack.Name] != nil {
 			continue
 		}
+		packs = append(packs, pack)
+	}
+	domainsMutex.RUnlock()
+
+	var suggestions []DomainSuggestion
+	for _, pack := range packs {
 		totalScore := 0
 		var matched []string
 		for _, entry := range pack.Entries {
@@ -975,7 +1027,6 @@ func suggestDomainsForText(text string, maxDomains int) []DomainSuggestion {
 			MatchedEntries: matched,
 		})
 	}
-	domainsMutex.RUnlock()
 	sort.Slice(suggestions, func(i, j int) bool {
 		if suggestions[i].Score != suggestions[j].Score {
 			return suggestions[i].Score > suggestions[j].Score
@@ -1014,6 +1065,14 @@ func expandAutoDomainNames(names []string, text string) []string {
 	if !hasAuto {
 		return names
 	}
+	var lower string
+	if strings.TrimSpace(text) != "" {
+		lower = toLowerDomainText(text)
+	}
+	return expandFilteredAutoDomainNames(filtered, text, lower)
+}
+
+func expandFilteredAutoDomainNames(filtered []string, text, lower string) []string {
 	seen := make(map[string]bool, len(filtered)+2)
 	out := make([]string, 0, len(filtered)+2)
 	for _, n := range filtered {
@@ -1026,7 +1085,7 @@ func expandAutoDomainNames(names []string, text string) []string {
 	if strings.TrimSpace(text) == "" {
 		return out
 	}
-	for _, s := range suggestDomainsForText(text, 2) {
+	for _, s := range suggestDomainsForTextLower(text, lower, 2) {
 		if !seen[s.Name] {
 			seen[s.Name] = true
 			out = append(out, s.Name)

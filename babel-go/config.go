@@ -47,7 +47,7 @@ func resolveAPIKeyBestEffort(raw string) string {
 
 func configPath() string {
 	localCfg := "babel.config.json"
-	if _, err := os.Stat(localCfg); err == nil {
+	if info, err := os.Lstat(localCfg); err == nil && info.Mode().IsRegular() {
 		return localCfg
 	}
 	home, err := os.UserHomeDir()
@@ -234,7 +234,7 @@ func loadConfig() Config {
 		absPath = path
 	}
 	envKey := configEnvFingerprint()
-	fi, statErr := os.Stat(absPath)
+	fi, statErr := os.Lstat(absPath)
 
 	configMutex.RLock()
 	if configCacheFreshLocked(absPath, envKey, fi, statErr) {
@@ -247,7 +247,7 @@ func loadConfig() Config {
 	configMutex.Lock()
 	defer configMutex.Unlock()
 
-	fi, statErr = os.Stat(absPath)
+	fi, statErr = os.Lstat(absPath)
 	if configCacheFreshLocked(absPath, envKey, fi, statErr) {
 		return cloneConfig(configCache.cfg)
 	}

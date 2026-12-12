@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -55,11 +56,20 @@ func candidateValidationHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 2*1024*1024)
 	defer r.Body.Close()
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeError(http.StatusBadRequest, fmt.Errorf("无效验证请求: %w", err))
+		return
+	}
+	if !utf8.Valid(raw) {
+		writeError(http.StatusBadRequest, fmt.Errorf("验证请求必须为有效 UTF-8，未替换非法字节"))
+		return
+	}
 	var req struct {
 		CompileReq
 		Candidate string `json:"candidate"`
 	}
-	decoder := json.NewDecoder(r.Body)
+	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&req); err != nil {
 		writeError(http.StatusBadRequest, fmt.Errorf("无效验证请求: %w", err))
