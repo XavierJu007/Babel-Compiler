@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-12-12T00:38:00Z",
+  "generatedAt": "2026-12-12T01:12:00Z",
   "title": "Design System: Babel Compiler Web Console",
   "extensions": {
     "colorMeta": {
@@ -73,7 +73,7 @@
       {
         "name": "shadow-popover",
         "value": "0 12px 32px rgba(2, 4, 14, 0.65)",
-        "purpose": "Elevation shadow for portaled overlays (HistoryDetailDrawer, CommandPalette, AboutPosterModal)."
+        "purpose": "Elevation shadow for portaled overlays (HistoryDetailDrawer, CommandPalette, AboutPosterModal, ShortcutsModal, ConfirmDialog, ToastProvider, and mobile drawer)."
       },
       {
         "name": "focus-ring",
@@ -137,8 +137,8 @@
       "name": "Underline Navigation Tab",
       "kind": "nav",
       "refersTo": "nav-tab",
-      "description": "Primary header and mobile-rail workspace tabs with animated 2px bottom accent rule.",
-      "html": "<div role=\"tablist\" class=\"ds-tablist\"><button type=\"button\" role=\"tab\" aria-selected=\"true\" class=\"ds-tab ds-tab-active\">透明代理</button><button type=\"button\" role=\"tab\" aria-selected=\"false\" class=\"ds-tab\">节省看板</button></div>",
+      "description": "Horizontal underline sub-tabs (onboarding clients, Insights range/ratio modes, Compiler/Domains tabs) with animated 2px bottom accent rule; primary workspace navigation uses the collapsible 220px/56px left rail.",
+      "html": "<div role=\"tablist\" class=\"ds-tablist\"><button type=\"button\" role=\"tab\" aria-selected=\"true\" class=\"ds-tab ds-tab-active\">累计节省趋势</button><button type=\"button\" role=\"tab\" aria-selected=\"false\" class=\"ds-tab\">压缩率趋势 %</button></div>",
       "css": ".ds-tablist { display: flex; gap: 4px; border-bottom: 1px solid var(--border-hairline, rgba(185,166,255,0.16)); } .ds-tab { position: relative; padding: 10px 12px; background: transparent; border: none; color: var(--text-muted, #8b96c4); font-size: 13px; font-weight: 500; cursor: pointer; } .ds-tab:hover, .ds-tab-active { color: var(--text-primary, #eef2ff); } .ds-tab-active::after { content: ''; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; background: var(--accent-primary, #6c8cff); } .ds-tab:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--bg-canvas, #070a18), 0 0 0 4px var(--accent-cyan, #38d9f5); }"
     },
     {
@@ -153,20 +153,21 @@
       "name": "Hairline Telemetry Card",
       "kind": "card",
       "refersTo": "panel-surface",
-      "description": "6px hairline-ruled KPI panel displaying tabular count-up metrics.",
+      "description": "6px hairline-ruled KPI panel with flat tonal hover tint (zero radial-gradient halo) displaying tabular count-up metrics.",
       "html": "<div class=\"ds-kpi-card\"><div class=\"ds-kpi-label\">已采用节省 Token</div><div class=\"ds-kpi-value\">8,400</div><div class=\"ds-kpi-meta\">净省 5,600 tok</div></div>",
-      "css": ".ds-kpi-card { border-radius: 6px; border: 1px solid var(--border-hairline, rgba(185,166,255,0.16)); background: var(--bg-surface, #0d1228); padding: 16px; } .ds-kpi-label { font-size: 12px; color: var(--text-muted, #8b96c4); } .ds-kpi-value { margin-top: 4px; font-family: var(--font-mono, monospace); font-size: 24px; font-weight: 600; color: var(--status-ok, #34d399); font-variant-numeric: tabular-nums; } .ds-kpi-meta { margin-top: 4px; font-family: var(--font-mono, monospace); font-size: 12px; color: var(--text-muted, #8b96c4); font-variant-numeric: tabular-nums; }"
+      "css": ".ds-kpi-card { border-radius: 6px; border: 1px solid var(--border-hairline, rgba(185,166,255,0.16)); background: var(--bg-surface, #0d1228); padding: 16px; transition: border-color 150ms, background-color 150ms; } .ds-kpi-card:hover { border-color: var(--border-strong, rgba(185,166,255,0.30)); background: var(--bg-surface-2, #121836); } .ds-kpi-label { font-size: 12px; color: var(--text-muted, #8b96c4); } .ds-kpi-value { margin-top: 4px; font-family: var(--font-mono, monospace); font-size: 24px; font-weight: 600; color: var(--status-ok, #34d399); font-variant-numeric: tabular-nums; } .ds-kpi-meta { margin-top: 4px; font-family: var(--font-mono, monospace); font-size: 12px; color: var(--text-muted, #8b96c4); font-variant-numeric: tabular-nums; }"
     }
   ],
   "narrative": {
     "northStar": "The Architectural Telemetry Console",
     "overview": "Babel Compiler Web Console is a local-first operational instrument board for inspecting transparent prompt rewriting, semantic equivalence gates, and token savings across Anthropic, OpenAI, and Gemini traffic. Every surface treats prompt telemetry like precision laboratory hardware: dense 1px hairline partitions, sharp orthogonal geometry, high-contrast tabular numerals, and zero decorative pill clutter.\n\nThree synchronized theme modes anchor the experience: `night` (default cosmic indigo-obsidian harmonized with the brand poster), `dark` (monochrome obsidian), and `light` (warm alabaster paper). All styling ships strictly self-contained with zero external font or CDN dependencies so the embedded Go binary satisfies strict local CSP headers.",
     "keyCharacteristics": [
-      "Architectural 1px hairline panels (6px outer radius) and crisp 4px controls with zero 9999px pill badges.",
-      "Square 6px x 6px (1.5px radius) status dots and underline tab rails instead of rounded capsules.",
-      "Strict WCAG AA text contrast (>= 4.5:1) across primary, secondary, muted, and faint placeholder roles in all three themes.",
-      "Tabular numerals (font-variant-numeric: tabular-nums) on every token counter, latency readout, and timestamp.",
-      "Top-layer portals (z-50 on document.body) for drawers, modals, and command palette with non-interactive (pointer-events: none) background 3D lattice rendering."
+      "Architectural 1px hairline panels (6px outer radius) and crisp 4px controls with zero 9999px pill badges and zero radial-gradient halos.",
+      "Collapsible desktop workspace rail (220px / 56px) paired with a < 768px mobile header and portaled drawer.",
+      "Square 6px x 6px (1.5px radius) status dots and underline tab rails (Tabs.tsx) instead of rounded capsules.",
+      "Strict WCAG AA text contrast (>= 4.5:1) across primary, secondary, muted, and faint placeholder roles in all three themes (light --status-ok: #0f6b3d).",
+      "Tabular numerals (font-variant-numeric: tabular-nums) on every token counter, latency readout, ratio readout, and timestamp.",
+      "Top-layer portals (z-50 on document.body) for drawers, ConfirmDialog, ToastProvider, ShortcutsModal, and CommandPalette, with non-interactive (pointer-events: none) background 3D lattice rendering."
     ],
     "rules": [
       {
@@ -187,14 +188,15 @@
     ],
     "dos": [
       "Do keep html root font-size at 16px and enforce >= 12px (text-xs) on all UI labels, table headers, status tags, and footer telemetry.",
-      "Do render every drawer, modal, and command palette through createPortal(..., document.body) at z-50 and keep <main> free of stacking-context z-index traps.",
-      "Do keep pointer-events: none on both the 3D lattice wrapper and <Canvas> so background visuals never intercept clicks on AuthBanner or workspace controls.",
+      "Do render every drawer, modal, confirm dialog, toast container, and command palette through createPortal(..., document.body) at z-50 and keep <main> free of stacking-context z-index traps.",
+      "Do keep pointer-events: none on both the background 3D lattice wrapper and <Canvas> so background visuals never intercept clicks on AuthBanner or workspace controls.",
+      "Do keep <h1> page titles immediately readable without scrambling DecryptedText animations.",
       "Do format negative currency deltas with leading sign (-$0.0001), never $-0.0001.",
       "Do keep transient smoke-test Bearer keys strictly in React component state—never in localStorage, sessionStorage, or URL parameters."
     ],
     "donts": [
-      "Don't use 9999px pill radii, floating multi-shadow SaaS cards, or boxed cards nested inside babel-hairline-panel containers.",
-      "Don't apply radial-gradient halos to body or leave unrendered radial-gradient backgrounds on idle cards.",
+      "Don't use 9999px pill radii, floating multi-shadow SaaS cards, native window.confirm()/window.alert() dialogs, or boxed cards nested inside babel-hairline-panel containers.",
+      "Don't apply radial-gradient halos to body or SpotlightCard hover states.",
       "Don't reference external CDNs, Google Fonts, or remote image URLs in CSS, HTML, or TSX.",
       "Don't truncate header brand controls or clip footer circuit badges on 390px mobile viewports."
     ]
