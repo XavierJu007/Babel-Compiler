@@ -69,11 +69,15 @@ func TestPrivateAndRedefinedSymbolsAreRejected(t *testing.T) {
 }
 
 func TestQuickInsertSymbolsAreAvailableToDomainEditor(t *testing.T) {
-	html, err := os.ReadFile(filepath.Join("ui", "index.html"))
+	src, err := os.ReadFile(filepath.Join("..", "web", "src", "components", "compiler", "CompilePresetsBar.tsx"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	matches := regexp.MustCompile(`insertOperator\('([^']+)'\)`).FindAllStringSubmatch(string(html), -1)
+	blockMatch := regexp.MustCompile(`(?s)export const LOGIC_OPERATORS = \[(.*?)\]`).FindSubmatch(src)
+	if len(blockMatch) < 2 {
+		t.Fatal("LOGIC_OPERATORS definition not found")
+	}
+	matches := regexp.MustCompile(`sym:\s*'([^']+)'`).FindAllStringSubmatch(string(blockMatch[1]), -1)
 	if len(matches) == 0 {
 		t.Fatal("no quick-insert symbol controls found")
 	}

@@ -47,7 +47,7 @@ jobs:
           go mod verify
           go vet ./...
           go test -race ./... -count=1
-          node --test babel-go/ui.test.cjs babel-go/ui-theme.test.cjs
+          cd web && npm ci --no-audit --no-fund && npm run typecheck && npm test && npm run build
 
       - name: Build Windows and Linux packages
         run: go run ./cmd/babel-release -commit "$GITHUB_SHA" -targets windows,linux -skip-checksums

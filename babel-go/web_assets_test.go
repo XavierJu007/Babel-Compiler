@@ -132,44 +132,72 @@ func TestPosterAssetKeepsLocalRequestBoundary(t *testing.T) {
 
 func TestUIAssetsEmbeddedAndAllowlisted(t *testing.T) {
 	handler := guardedLocalHandler(t)
-	expected := map[string]string{
-		"/ui/styles.css":   "text/css; charset=utf-8",
-		"/ui/shell.js":     "application/javascript; charset=utf-8",
-		"/ui/domains.js":   "application/javascript; charset=utf-8",
-		"/ui/config.js":    "application/javascript; charset=utf-8",
-		"/ui/compiler.js":  "application/javascript; charset=utf-8",
-		"/ui/proxy.js":     "application/javascript; charset=utf-8",
-		"/ui/insights.js":  "application/javascript; charset=utf-8",
-		"/ui/history.js":   "application/javascript; charset=utf-8",
-		"/ui/bootstrap.js": "application/javascript; charset=utf-8",
+	paths := uiAssetPaths()
+	if len(paths) == 0 {
+		t.Fatal("uiAssetPaths() returned empty list")
 	}
-	if len(uiAssetPaths()) != len(expected) {
-		t.Fatalf("unexpected uiAssetPaths count: %v", uiAssetPaths())
-	}
-	for path, wantType := range expected {
+
+	var hasMainJS, hasMainCSS, hasThreeChunk, hasLatticeSceneChunk bool
+	for _, p := range paths {
+		if !strings.HasPrefix(p, "/ui/assets/") {
+			t.Fatalf("unexpected non-bundle ui asset path exposed: %s", p)
+		}
+		if strings.HasSuffix(strings.ToLower(p), ".html") {
+			t.Fatalf("HTML file must not be exposed on /ui/*: %s", p)
+		}
+		switch {
+		case strings.HasPrefix(p, "/ui/assets/index-") && strings.HasSuffix(p, ".js"):
+			hasMainJS = true
+		case strings.HasPrefix(p, "/ui/assets/index-") && strings.HasSuffix(p, ".css"):
+			hasMainCSS = true
+		case strings.HasPrefix(p, "/ui/assets/three-") && strings.HasSuffix(p, ".js"):
+			hasThreeChunk = true
+		case strings.HasPrefix(p, "/ui/assets/BabelLatticeScene-") && strings.HasSuffix(p, ".js"):
+			hasLatticeSceneChunk = true
+		}
+
+		wantType := uiAssetContentType(p)
 		for _, method := range []string{http.MethodGet, http.MethodHead} {
-			req := httptest.NewRequest(method, "http://127.0.0.1:8080"+path, nil)
+			req := httptest.NewRequest(method, "http://127.0.0.1:8080"+p, nil)
 			req.Header.Set("Sec-Fetch-Site", "same-origin")
 			res := httptest.NewRecorder()
 			handler.ServeHTTP(res, req)
 			if res.Code != http.StatusOK || res.Header().Get("Content-Type") != wantType {
-				t.Fatalf("%s %s: status=%d type=%q", method, path, res.Code, res.Header().Get("Content-Type"))
+				t.Fatalf("%s %s: status=%d type=%q (want %q)", method, p, res.Code, res.Header().Get("Content-Type"), wantType)
 			}
 			if res.Header().Get("Content-Security-Policy") != localDataCSP ||
 				res.Header().Get("X-Content-Type-Options") != "nosniff" ||
 				res.Header().Get("X-Frame-Options") != "DENY" ||
 				res.Header().Get("Cache-Control") != "no-store" {
-				t.Fatalf("%s %s missing security headers: %v", method, path, res.Header())
+				t.Fatalf("%s %s missing security headers: %v", method, p, res.Header())
 			}
 			if method == http.MethodGet && res.Body.Len() == 0 {
-				t.Fatalf("%s %s returned empty body", method, path)
+				t.Fatalf("%s %s returned empty body", method, p)
+			}
+			if method == http.MethodHead && res.Body.Len() != 0 {
+				t.Fatalf("HEAD %s returned %d body bytes", p, res.Body.Len())
 			}
 		}
 	}
-	if !strings.Contains(indexHTML, `/ui/styles.css`) || !strings.Contains(indexHTML, `/ui/bootstrap.js`) {
-		t.Fatalf("embedded ui/index.html missing modular stylesheet/script links")
+	if !hasMainJS || !hasMainCSS || !hasThreeChunk || !hasLatticeSceneChunk {
+		t.Fatalf("missing expected bundle chunks in uiAssetPaths(): %v", paths)
 	}
-	for _, blocked := range []string{"/ui/", "/ui/index.html", "/ui/missing.js", "/ui/styles.css/extra", "/config.go"} {
+
+	if !strings.Contains(indexHTML, "/ui/assets/") || !strings.Contains(indexHTML, `<script type="module"`) || !strings.Contains(indexHTML, ".css") {
+		t.Fatalf("embedded ui/dist/index.html missing modular React/Vite asset links: %s", indexHTML)
+	}
+	if strings.Contains(indexHTML, "http://") || strings.Contains(indexHTML, "https://") {
+		t.Fatalf("embedded ui/dist/index.html unexpectedly references external URLs")
+	}
+
+	postReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080"+paths[0], nil)
+	postRes := httptest.NewRecorder()
+	handler.ServeHTTP(postRes, postReq)
+	if postRes.Code != http.StatusMethodNotAllowed || postRes.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatalf("UI asset accepted unsupported method: status=%d headers=%v", postRes.Code, postRes.Header())
+	}
+
+	for _, blocked := range []string{"/ui/", "/ui/index.html", "/ui/missing.js", "/ui/assets/", paths[0] + "/extra", "/config.go"} {
 		res := httptest.NewRecorder()
 		handler.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080"+blocked, nil))
 		if res.Code != http.StatusNotFound {

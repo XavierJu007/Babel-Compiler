@@ -1,57 +1,86 @@
 package main
 
 import (
-	_ "embed"
+	"embed"
+	"fmt"
+	"io/fs"
 	"net/http"
+	"path"
 	"sort"
 	"strconv"
+	"strings"
 )
 
-//go:embed ui/index.html
+//go:embed all:ui/dist
+var uiDistFS embed.FS
+
 var indexHTML string
-
-//go:embed ui/styles.css
-var uiStylesCSS []byte
-
-//go:embed ui/shell.js
-var uiShellJS []byte
-
-//go:embed ui/domains.js
-var uiDomainsJS []byte
-
-//go:embed ui/config.js
-var uiConfigJS []byte
-
-//go:embed ui/compiler.js
-var uiCompilerJS []byte
-
-//go:embed ui/proxy.js
-var uiProxyJS []byte
-
-//go:embed ui/insights.js
-var uiInsightsJS []byte
-
-//go:embed ui/history.js
-var uiHistoryJS []byte
-
-//go:embed ui/bootstrap.js
-var uiBootstrapJS []byte
 
 type embeddedUIAsset struct {
 	contentType string
 	data        []byte
 }
 
-var uiAssets = map[string]embeddedUIAsset{
-	"/ui/styles.css":   {contentType: "text/css; charset=utf-8", data: uiStylesCSS},
-	"/ui/shell.js":     {contentType: "application/javascript; charset=utf-8", data: uiShellJS},
-	"/ui/domains.js":   {contentType: "application/javascript; charset=utf-8", data: uiDomainsJS},
-	"/ui/config.js":    {contentType: "application/javascript; charset=utf-8", data: uiConfigJS},
-	"/ui/compiler.js":  {contentType: "application/javascript; charset=utf-8", data: uiCompilerJS},
-	"/ui/proxy.js":     {contentType: "application/javascript; charset=utf-8", data: uiProxyJS},
-	"/ui/insights.js":  {contentType: "application/javascript; charset=utf-8", data: uiInsightsJS},
-	"/ui/history.js":   {contentType: "application/javascript; charset=utf-8", data: uiHistoryJS},
-	"/ui/bootstrap.js": {contentType: "application/javascript; charset=utf-8", data: uiBootstrapJS},
+var uiAssets = map[string]embeddedUIAsset{}
+
+func init() {
+	rawIndex, err := fs.ReadFile(uiDistFS, "ui/dist/index.html")
+	if err != nil {
+		panic(fmt.Sprintf("failed to read embedded ui/dist/index.html: %v", err))
+	}
+	indexHTML = string(rawIndex)
+
+	if err := fs.WalkDir(uiDistFS, "ui/dist", func(fpath string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel := strings.TrimPrefix(fpath, "ui/dist/")
+		rel = path.Clean(rel)
+		if rel == "" || rel == "." || strings.HasPrefix(rel, "../") || path.IsAbs(rel) {
+			return fmt.Errorf("invalid embedded ui asset path %q", fpath)
+		}
+		// index.html is served exclusively at "/" under localPageCSP, never as a /ui/* data asset.
+		if rel == "index.html" {
+			return nil
+		}
+		data, err := fs.ReadFile(uiDistFS, fpath)
+		if err != nil {
+			return err
+		}
+		uiAssets["/ui/"+rel] = embeddedUIAsset{
+			contentType: uiAssetContentType(rel),
+			data:        data,
+		}
+		return nil
+	}); err != nil {
+		panic(fmt.Sprintf("failed to load embedded ui/dist assets: %v", err))
+	}
+}
+
+func uiAssetContentType(rel string) string {
+	switch strings.ToLower(path.Ext(rel)) {
+	case ".js", ".mjs":
+		return "application/javascript; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml"
+	case ".png":
+		return "image/png"
+	case ".json":
+		return "application/json; charset=utf-8"
+	case ".woff2":
+		return "font/woff2"
+	case ".txt":
+		return "text/plain; charset=utf-8"
+	case ".html":
+		return "text/html; charset=utf-8"
+	default:
+		return "application/octet-stream"
+	}
 }
 
 func uiAssetPaths() []string {

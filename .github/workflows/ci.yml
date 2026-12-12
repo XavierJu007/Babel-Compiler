@@ -52,6 +52,6 @@ jobs:
           ./bin/babel-eval parity
           ./bin/babel-eval proxy-replay
 
-      - name: Run Web UI automated tests
+      - name: Run Web UI automated tests and build
         shell: bash
-        run: node --test babel-go/ui.test.cjs babel-go/ui-theme.test.cjs
+        run: cd web && npm ci --no-audit --no-fund && npm run typecheck && npm test && npm run build
