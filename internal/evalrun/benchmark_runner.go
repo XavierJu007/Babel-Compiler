@@ -530,8 +530,14 @@ func RunBenchmarkOffline(cases []BenchmarkCase, datasetSHA string, arms []string
 			ReviewStatus: c.ReviewStatus,
 			Arms:         make(map[string]BenchmarkArmObservation, len(arms)),
 		}
+		promptInput := EffectivePrompt{
+			SystemPrompt: c.SystemPrompt,
+			Messages:     cloneMessages(c.Messages),
+			Tools:        cloneTools(c.Tools),
+		}
+		baselineTokens := tc.MeasurePromptBaseline(promptInput)
 		for _, arm := range arms {
-			tr := RunOfflineArm(arm, c, armCounters[arm], cache)
+			tr := runOfflineArmWithBaseline(arm, promptInput, baselineTokens, armCounters[arm], cache)
 			grade := GradeBenchmarkPromptOffline(c, tr.Prompt)
 			armObs := BenchmarkArmObservation{
 				Arm:                   arm,
@@ -713,12 +719,10 @@ func RunBenchmarkLive(o benchmarkOptions, consumerChatURL, consumerKey string, c
 				} else {
 					candPrompt := origPrompt.Clone()
 					candPrompt.SystemPrompt = textValue(body["compiled"])
-					// Also apply deterministic tool output distillation locally on tool messages.
-					protected := append([]string{}, c.Rubric.RequiredLiterals...)
-					protected = append(protected, c.Rubric.RequiredNumbers...)
+					// Also apply rubric-blind deterministic tool output distillation locally on tool messages.
 					for i := range candPrompt.Messages {
 						if candPrompt.Messages[i].Role == "tool" {
-							candPrompt.Messages[i].Content = LocalDistillToolOutput(candPrompt.Messages[i].Content, protected)
+							candPrompt.Messages[i].Content = LocalDistillToolOutput(candPrompt.Messages[i].Content)
 						}
 					}
 					candTok := tc.Count(candPrompt.FullText())
@@ -842,8 +846,9 @@ func RunBenchmarkLive(o benchmarkOptions, consumerChatURL, consumerKey string, c
 					cIn, cOut := extractUsageTokens(cBody, tc.Count(c.SystemPrompt), tc.Count(candText))
 					armObs.CompilerInputTokens = cIn
 					armObs.CompilerOutputTokens = cOut
-					armObs.ValidatorInputTokens = tc.Count(c.SystemPrompt) + tc.Count(candText)
-					armObs.ValidatorOutputTokens = 36
+					vIn, vOut := extractArmDValidatorTokens(cBody, tc.Count(c.SystemPrompt), tc.Count(candText))
+					armObs.ValidatorInputTokens = vIn
+					armObs.ValidatorOutputTokens = vOut
 				}
 				if cStatus == http.StatusUnprocessableEntity {
 					// Babel strict_gate rejected candidate via validation guard: clean fallback to raw, not a transport error!
@@ -859,11 +864,9 @@ func RunBenchmarkLive(o benchmarkOptions, consumerChatURL, consumerKey string, c
 				} else {
 					candPrompt := origPrompt.Clone()
 					candPrompt.SystemPrompt = textValue(cBody["compiled"])
-					protected := append([]string{}, c.Rubric.RequiredLiterals...)
-					protected = append(protected, c.Rubric.RequiredNumbers...)
 					for i := range candPrompt.Messages {
 						if candPrompt.Messages[i].Role == "tool" {
-							candPrompt.Messages[i].Content = LocalDistillToolOutput(candPrompt.Messages[i].Content, protected)
+							candPrompt.Messages[i].Content = LocalDistillToolOutput(candPrompt.Messages[i].Content)
 						}
 					}
 					candTok := tc.Count(candPrompt.FullText())
@@ -1026,6 +1029,34 @@ func extractUsageTokens(body Record, fallbackIn, fallbackOut int) (int, int) {
 		}
 	}
 	return fallbackIn, fallbackOut
+}
+
+// extractArmDValidatorTokens inspects /api/compile's validation receipt so zero LLM
+// validator tokens are charged for local-only checks (`local_checks`, `local_fast`, `none`),
+// while real LLM validation (`llm_compare`, `blind_read`) uses reported validation usage
+// when present and falls back to a BPE estimate otherwise.
+func extractArmDValidatorTokens(body Record, origSysTok, candSysTok int) (int, int) {
+	valObj := object(body["validation"])
+	if valObj == nil {
+		return 0, 0
+	}
+	method := strings.ToLower(strings.TrimSpace(textValue(valObj["method"])))
+	switch method {
+	case "", "none", "local_checks", "local_fast":
+		return 0, 0
+	}
+	// Prefer explicit validation usage if reported by the service.
+	if valUsage := object(valObj["usage"]); valUsage != nil {
+		return extractUsageTokens(Record{"usage": valUsage}, origSysTok+candSysTok, 36)
+	}
+	if valUsage := object(body["validation_usage"]); valUsage != nil {
+		return extractUsageTokens(Record{"usage": valUsage}, origSysTok+candSysTok, 36)
+	}
+	if method == "blind_read" {
+		// Blind mode executes reader(candidate) + comparator(original, reading).
+		return origSysTok + 2*candSysTok, 160
+	}
+	return origSysTok + candSysTok, 36
 }
 
 func requestBenchmarkConsumerChat(client *http.Client, chatURL, model, apiKey string, prompt EffectivePrompt) (int, Record, string, []ParsedToolCall) {

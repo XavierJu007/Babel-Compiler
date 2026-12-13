@@ -257,45 +257,50 @@ func TestBenchmarkGuardsRejectMutationsAndFallback(t *testing.T) {
 	}
 
 	t.Run("numeric_guard_catches_flipped_comparator", func(t *testing.T) {
-		origFull := numCase.FullPromptText()
+		orig := EffectivePrompt{
+			SystemPrompt: numCase.SystemPrompt,
+			Messages:     cloneMessages(numCase.Messages),
+		}
 		mutated := EffectivePrompt{
 			SystemPrompt: strings.ReplaceAll(numCase.SystemPrompt, "<=", "<"),
 			Messages:     cloneMessages(numCase.Messages),
 		}
-		ok, reason, issues := VerifyCandidateGuards(numCase, origFull, mutated, 500, 300)
+		ok, reason, issues := VerifyCandidateGuards(orig, mutated, 500, 300)
 		if ok || reason != "validation_failed_fallback" || len(issues) == 0 {
 			t.Fatalf("expected numeric guard rejection, got ok=%v reason=%q issues=%v", ok, reason, issues)
 		}
 	})
 
-	t.Run("ambiguity_guard_catches_dropped_interpretation", func(t *testing.T) {
-		origFull := ambCase.FullPromptText()
-		dropped := ambCase.Rubric.AmbiguityCheck.PreservedInterpretations[1]
-		mutated := EffectivePrompt{
-			SystemPrompt: strings.ReplaceAll(ambCase.SystemPrompt, dropped, "REMOVED"),
+	t.Run("ambiguity_guard_catches_dropped_interpretation_and_cue", func(t *testing.T) {
+		orig := EffectivePrompt{
+			SystemPrompt: ambCase.SystemPrompt,
 			Messages:     cloneMessages(ambCase.Messages),
 		}
-		ok, reason, issues := VerifyCandidateGuards(ambCase, origFull, mutated, 500, 300)
+		// Drop explicit ambiguity cue ("CLARIFICATION_REQUIRED") and verify prompt-driven guard catches it.
+		mutated := EffectivePrompt{
+			SystemPrompt: strings.ReplaceAll(ambCase.SystemPrompt, "CLARIFICATION_REQUIRED", "CONFIRMED"),
+			Messages:     cloneMessages(ambCase.Messages),
+		}
+		ok, reason, issues := VerifyCandidateGuards(orig, mutated, 500, 300)
 		if ok || reason != "ambiguity_guard_fallback" || len(issues) == 0 {
 			t.Fatalf("expected ambiguity guard rejection, got ok=%v reason=%q issues=%v", ok, reason, issues)
 		}
 	})
 
 	t.Run("token_expansion_rejected", func(t *testing.T) {
-		origFull := numCase.FullPromptText()
-		same := EffectivePrompt{
+		orig := EffectivePrompt{
 			SystemPrompt: numCase.SystemPrompt,
 			Messages:     cloneMessages(numCase.Messages),
 		}
-		ok, reason, _ := VerifyCandidateGuards(numCase, origFull, same, 400, 405)
+		ok, reason, _ := VerifyCandidateGuards(orig, orig.Clone(), 400, 405)
 		if ok || reason != "candidate_not_smaller" {
 			t.Fatalf("expected candidate_not_smaller, got ok=%v reason=%q", ok, reason)
 		}
 	})
 
-	t.Run("tool_distiller_preserves_failure_and_shrinks_passing_logs", func(t *testing.T) {
+	t.Run("tool_distiller_rubric_blind_preserves_failure_and_shrinks_passing_logs", func(t *testing.T) {
 		raw := genPassingTestLog("go", "ledger", 20, "TestCriticalLockGuard", "ledger/lock.go", 92, "fencing token stale")
-		distilled := LocalDistillToolOutput(raw, []string{"TestCriticalLockGuard", "ledger/lock.go:92"})
+		distilled := LocalDistillToolOutput(raw)
 		if len(distilled) >= len(raw) {
 			t.Fatalf("expected distilled log shorter than raw (%d >= %d)", len(distilled), len(raw))
 		}
@@ -303,6 +308,26 @@ func TestBenchmarkGuardsRejectMutationsAndFallback(t *testing.T) {
 			if !strings.Contains(distilled, must) {
 				t.Fatalf("distilled tool log dropped critical token %q:\n%s", must, distilled)
 			}
+		}
+	})
+
+	t.Run("arm_d_validator_token_accounting_respects_method", func(t *testing.T) {
+		if in, out := extractArmDValidatorTokens(Record{"validation": Record{"method": "local_checks"}}, 300, 200); in != 0 || out != 0 {
+			t.Fatalf("local_checks must charge 0 LLM validator tokens, got (%d, %d)", in, out)
+		}
+		if in, out := extractArmDValidatorTokens(Record{"validation": Record{"method": "local_fast"}}, 300, 200); in != 0 || out != 0 {
+			t.Fatalf("local_fast must charge 0 LLM validator tokens, got (%d, %d)", in, out)
+		}
+		if in, out := extractArmDValidatorTokens(Record{
+			"validation": Record{
+				"method": "llm_compare",
+				"usage":  Record{"prompt_tokens": 412, "completion_tokens": 19},
+			},
+		}, 300, 200); in != 412 || out != 19 {
+			t.Fatalf("expected exact reported validation usage (412, 19), got (%d, %d)", in, out)
+		}
+		if in, out := extractArmDValidatorTokens(Record{"validation": Record{"method": "llm_compare"}}, 300, 200); in != 500 || out != 36 {
+			t.Fatalf("expected fallback estimate (500, 36) for llm_compare without usage, got (%d, %d)", in, out)
 		}
 	})
 }
@@ -476,7 +501,7 @@ func TestBenchmarkLiveABCDWithMockBabelAndUpstream(t *testing.T) {
 				}
 				mu.Unlock()
 			}
-			_ = json.NewEncoder(w).Encode(Record{
+			respBody := Record{
 				"compiled":  comp,
 				"strategy":  strategy,
 				"cache_hit": cacheHit,
@@ -484,7 +509,18 @@ func TestBenchmarkLiveABCDWithMockBabelAndUpstream(t *testing.T) {
 					"prompt_tokens":     180,
 					"completion_tokens": 90,
 				},
-			})
+			}
+			if strategy == "auto" {
+				// Return local_checks validation method on adopted auto responses so we verify
+				// zero LLM validator tokens are charged for local_checks while llm_compare 422 is charged!
+				respBody["validation"] = Record{
+					"status":         "passed",
+					"method":         "local_checks",
+					"policy_version": ComparePolicy,
+					"issues":         []string{},
+				}
+			}
+			_ = json.NewEncoder(w).Encode(respBody)
 
 		case "/api/validate":
 			babelValidateCalls.Add(1)
@@ -655,6 +691,10 @@ func TestBenchmarkLiveABCDWithMockBabelAndUpstream(t *testing.T) {
 	}
 	if summary.Arms["D"].FallbackCases < 1 || summary.Arms["D"].FallbackReasons["validation_failed_fallback"] != 1 {
 		t.Fatalf("expected Arm D HTTP 422 strict_gate fallback on high_ambiguity, got %+v", summary.Arms["D"])
+	}
+	// Only the 1 HTTP 422 llm_compare case should charge validator output tokens (36), NOT the 3 local_checks cases!
+	if summary.Arms["D"].ValidatorOutputTokens != 36 {
+		t.Fatalf("expected Arm D validator_output_tokens=36 (only the 1 llm_compare case, 0 for 3 local_checks cases), got %d", summary.Arms["D"].ValidatorOutputTokens)
 	}
 	if summary.Arms["B"].TokenSavingsRate <= 0 {
 		t.Fatalf("expected positive Arm B live token savings, got %.4f", summary.Arms["B"].TokenSavingsRate)

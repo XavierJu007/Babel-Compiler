@@ -101,6 +101,64 @@ func (tc *BenchmarkTokenCounter) Count(text string) int {
 	return n
 }
 
+// promptBaselineTokens caches exact per-component BPE counts of an unmodified prompt
+// so arms only BPE-tokenize components they actually modify (mathematically identical
+// to CountPromptTokens(cand), with zero cross-arm candidate cache leakage).
+type promptBaselineTokens struct {
+	total     int
+	sysTokens int
+	msgTokens []int
+	toolDesc  []int
+}
+
+func (tc *BenchmarkTokenCounter) MeasurePromptBaseline(ep EffectivePrompt) promptBaselineTokens {
+	base := promptBaselineTokens{
+		sysTokens: tc.Count(ep.SystemPrompt),
+		msgTokens: make([]int, len(ep.Messages)),
+		toolDesc:  make([]int, len(ep.Tools)),
+	}
+	total := base.sysTokens
+	for i, m := range ep.Messages {
+		n := tc.Count(m.Content)
+		base.msgTokens[i] = n
+		total += n
+	}
+	for i, t := range ep.Tools {
+		dn := tc.Count(t.Description)
+		base.toolDesc[i] = dn
+		total += tc.Count(t.Name) + dn
+		if len(t.RequiredParams) > 0 {
+			total += tc.Count(strings.Join(t.RequiredParams, ","))
+		}
+	}
+	base.total = total
+	return base
+}
+
+func (tc *BenchmarkTokenCounter) CountCandidateTokensFromBaseline(orig, cand EffectivePrompt, base promptBaselineTokens) int {
+	total := base.total
+	if cand.SystemPrompt != orig.SystemPrompt {
+		total += tc.Count(cand.SystemPrompt) - base.sysTokens
+	}
+	for i := range cand.Messages {
+		if i < len(orig.Messages) && cand.Messages[i].Content != orig.Messages[i].Content {
+			total += tc.Count(cand.Messages[i].Content) - base.msgTokens[i]
+		}
+	}
+	for i := range cand.Tools {
+		if i < len(orig.Tools) && cand.Tools[i].Description != orig.Tools[i].Description {
+			total += tc.Count(cand.Tools[i].Description) - base.toolDesc[i]
+		}
+	}
+	return total
+}
+
+// CountPromptTokens counts exact BPE tokens across system_prompt, every message,
+// and every tool spec individually (matching Babel's per-block metering).
+func (tc *BenchmarkTokenCounter) CountPromptTokens(ep EffectivePrompt) int {
+	return tc.MeasurePromptBaseline(ep).total
+}
+
 func estimateHeuristicTokens(s string) int {
 	cjk := 0
 	nonCJKBytes := 0
@@ -119,6 +177,8 @@ func estimateHeuristicTokens(s string) int {
 }
 
 // EffectivePrompt holds the post-strategy prompt sent to upstream (or graded offline).
+// Compression and guard stages operate strictly on EffectivePrompt and NEVER see
+// BenchmarkCase metadata or Rubric grading keys.
 type EffectivePrompt struct {
 	SystemPrompt string
 	Messages     []BenchmarkMessage
@@ -163,49 +223,21 @@ type ArmTransformResult struct {
 
 var (
 	reMDTableSepCell = regexp.MustCompile(`^\s*(:?)-{3,}(:?)\s*$`)
-	reBoilerplateEn  = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)Please carefully note that you are acting as the `),
-		regexp.MustCompile(`(?i)Please carefully note that you are the `),
-		regexp.MustCompile(`(?i)Please carefully note that `),
-		regexp.MustCompile(`(?i)In order to ensure full auditability, safety, and zero regressions across multi-turn engineering sessions, `),
-		regexp.MustCompile(`(?i)In order to guarantee deterministic governance, audit compliance, and zero unauthorized escalations, `),
-		regexp.MustCompile(`(?i)Please carefully review all available tool declarations and prior tool outputs before selecting exactly one action\. `),
-		regexp.MustCompile(`(?i)Please note that your response is parsed directly by a strict downstream JSON Schema validator \(`),
-		regexp.MustCompile(`(?i)Please note that your final response MUST be strictly one valid JSON object matching the exact schema below \(do not wrap in markdown code fences\):`),
-		regexp.MustCompile(`(?i)Please return strictly one raw JSON object without markdown fences, preserving `),
-		regexp.MustCompile(`(?i)Please note that during failover or migration of `),
-	}
-	reBoilerplateEnRepl = []string{
-		"Role: ",
-		"Role: ",
-		"",
-		"",
-		"",
-		"Review tools & outputs; pick 1 action. ",
-		"Strict JSON validator (",
-		"Final output: 1 raw JSON object (no fences):",
-		"Output 1 raw JSON object (no fences), keep ",
-		"Failover/migration of ",
-	}
-	reBoilerplateZh = []*regexp.Regexp{
-		regexp.MustCompile(`请注意，你正在协助 `),
-		regexp.MustCompile(`为了保证每次变更的可审计性和稳定性，请务必严格遵守以下工程守则，切勿擅自跳过任何验证环节：`),
-		regexp.MustCompile(`为了确保所有自动化审单与运维动作严格符合公司治理规范，你必须逐条执行以下强制策略，严禁自行放宽任何边界条件或编造未授权结论：`),
-		regexp.MustCompile(`请注意，本规范同时面向中文研发值班团队与英文自动化网关。`),
-		regexp.MustCompile(`请仅返回一个纯 JSON 对象（不要 Markdown 代码块，不要附加解释），严格匹配以下示例结构：`),
-	}
-	reBoilerplateZhRepl = []string{
-		"协助 ",
-		"严守工程守则：",
-		"严守策略，严禁放宽或编造：",
-		"面向中英团队/网关：",
-		"仅输出纯JSON(无代码块):",
-	}
+
+	// Prompt-driven invariant extractors (strictly rubric-blind).
+	reURLToken       = regexp.MustCompile(`https?://[^\s\)\]` + "`" + `"']+`)
+	reCLIFlag        = regexp.MustCompile(`(?:^|[\s(` + "`" + `"'\[])(--[a-zA-Z0-9][a-zA-Z0-9._=-]*)`)
+	reConstIdent     = regexp.MustCompile(`\b[A-Z][A-Z0-9]*(?:[-_][A-Z0-9]+)+\b`)
+	reComparatorNum  = regexp.MustCompile(`(?:<=|>=|!=|<|>)\s*\d+(?:\.\d+)?(?:%|ms|s)?`)
+	reSemverToken    = regexp.MustCompile(`\bv\d+\.\d+\.\d+\b`)
+	reAmbiguityCueEn = regexp.MustCompile(`(?i)\b(not yet confirmed|clarification_required|unspecified|unresolved ambiguity|intentionally underspecified)\b`)
+	reAmbiguityCueZh = regexp.MustCompile(`(待确认|尚未最终确认|尚未明确|高歧义|请求澄清)`)
 )
 
-// LocalCompressText executes deterministic, zero-LLM lossless text compression
-// (pure/inline JSON compaction, markdown HR/table/whitespace compaction, conservative
-// boilerplate tightening outside code fences) mirroring Babel's local_fast stage.
+// LocalCompressText executes strictly generic, zero-LLM lossless structural compression
+// (pure/inline JSON minification, decorative HR removal, blank-line collapsing,
+// Markdown table cell padding compaction, safe whitespace normalization outside
+// fenced code blocks and quotes). Zero generator-specific phrase rules.
 func LocalCompressText(original string) string {
 	trimmed := strings.TrimSpace(original)
 	if trimmed == "" {
@@ -225,7 +257,7 @@ func LocalCompressText(original string) string {
 	// Step 1: Compact inline multi-line JSON objects/arrays outside fenced code blocks.
 	work := compactEmbeddedJSON(original)
 
-	// Step 2: Line-by-line markdown/whitespace cleanup preserving fenced code blocks verbatim.
+	// Step 2: Line-by-line generic Markdown/whitespace cleanup preserving fenced code blocks verbatim.
 	lines := strings.Split(strings.ReplaceAll(work, "\r\n", "\n"), "\n")
 	out := make([]string, 0, len(lines))
 	inFence := false
@@ -259,13 +291,10 @@ func LocalCompressText(original string) string {
 		}
 		prevBlank = false
 
-		// Compact markdown table rows.
+		// Compact markdown table rows generically.
 		if strings.HasPrefix(trim, "|") && strings.HasSuffix(trim, "|") && strings.Count(trim, "|") >= 3 {
 			line = compactMDTableRow(trim)
 		} else {
-			// Apply conservative boilerplate tightening outside code blocks.
-			line = applyConservativeBoilerplate(line)
-			// Collapse runs of multiple spaces outside backticks/quotes.
 			line = collapseSafeInlineSpaces(line)
 		}
 		out = append(out, line)
@@ -283,7 +312,6 @@ func compactEmbeddedJSON(text string) string {
 	i := 0
 	inFence := false
 	for i < len(text) {
-		// Track markdown fenced code blocks so we don't mutate fenced code.
 		if (i == 0 || text[i-1] == '\n') && strings.HasPrefix(text[i:], "```") {
 			inFence = !inFence
 			nl := strings.IndexByte(text[i:], '\n')
@@ -379,17 +407,6 @@ func compactMDTableRow(row string) string {
 	return sb.String()
 }
 
-func applyConservativeBoilerplate(line string) string {
-	res := line
-	for i, re := range reBoilerplateEn {
-		res = re.ReplaceAllString(res, reBoilerplateEnRepl[i])
-	}
-	for i, re := range reBoilerplateZh {
-		res = re.ReplaceAllString(res, reBoilerplateZhRepl[i])
-	}
-	return res
-}
-
 func collapseSafeInlineSpaces(line string) string {
 	if !strings.Contains(line, "  ") {
 		return line
@@ -427,17 +444,18 @@ func collapseSafeInlineSpaces(line string) string {
 	return sb.String()
 }
 
-// LocalDistillToolOutput deterministically distills verbose test runs, git diffs,
-// directory listings, and repetitive healthy JSON telemetry arrays while preserving
-// 100% of failures, errors, changed lines, and protected tokens.
-func LocalDistillToolOutput(raw string, protectedLiterals []string) string {
+// LocalDistillToolOutput executes strictly rubric-blind, generic deterministic distillation
+// of verbose tool outputs (JSON telemetry arrays, go test / pytest / vitest passing logs,
+// unified git diffs, and long ls -la listings) while preserving all errors, failures,
+// edits, anomalies, and boundary entries.
+func LocalDistillToolOutput(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return raw
 	}
-	// 1) Structured JSON telemetry / event logs: compact JSON and fold uniform healthy entries.
+	// 1) Structured JSON tool output: compact JSON and fold uniform healthy/INFO records.
 	if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") && json.Valid([]byte(trimmed)) {
-		if distilled, ok := distillStructuredJSONToolOutput(trimmed, protectedLiterals); ok {
+		if distilled, ok := distillStructuredJSONToolOutput(trimmed); ok {
 			return distilled
 		}
 		var buf bytes.Buffer
@@ -448,16 +466,22 @@ func LocalDistillToolOutput(raw string, protectedLiterals []string) string {
 
 	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
 
-	// 2) Go test / Pytest / Vitest passing log distiller.
+	// 2) Generic Go test / Pytest / Vitest passing log distiller.
 	if strings.Contains(raw, "--- PASS:") || strings.Contains(raw, " PASSED [") || strings.Contains(raw, "   ✓ ") {
 		out := make([]string, 0, len(lines))
 		omittedPass := 0
-		for _, line := range lines {
-			isPassingLine := strings.HasPrefix(line, "=== RUN   Test") ||
-				strings.HasPrefix(line, "--- PASS:") ||
+		for i := 0; i < len(lines); i++ {
+			line := lines[i]
+			// Go test: only fold `=== RUN` when immediately followed by `--- PASS:`.
+			if strings.HasPrefix(line, "=== RUN   ") && i+1 < len(lines) && strings.HasPrefix(lines[i+1], "--- PASS:") {
+				omittedPass += 2
+				i++
+				continue
+			}
+			isPassingLine := strings.HasPrefix(line, "--- PASS:") ||
 				(strings.Contains(line, " PASSED [") && !strings.Contains(line, "FAILED")) ||
 				strings.HasPrefix(line, "   ✓ ")
-			if isPassingLine && !lineContainsAny(line, protectedLiterals) {
+			if isPassingLine {
 				omittedPass++
 				continue
 			}
@@ -476,54 +500,75 @@ func LocalDistillToolOutput(raw string, protectedLiterals []string) string {
 		}
 	}
 
-	// 3) Git diff unchanged context distiller.
+	// 3) Generic unified git diff context distiller (keeps 1 leading & 1 trailing context line around edits).
 	if strings.HasPrefix(trimmed, "diff --git ") {
 		out := make([]string, 0, len(lines))
-		ctxRun := 0
+		var ctxBuf []string
+		flushCtx := func() {
+			if len(ctxBuf) >= 4 {
+				out = append(out, ctxBuf[0])
+				out = append(out, fmt.Sprintf(" ... (%d unchanged context lines omitted)", len(ctxBuf)-2))
+				out = append(out, ctxBuf[len(ctxBuf)-1])
+			} else {
+				out = append(out, ctxBuf...)
+			}
+			ctxBuf = ctxBuf[:0]
+		}
+		inHunk := false
 		for _, line := range lines {
-			if strings.HasPrefix(line, "index ") && !lineContainsAny(line, protectedLiterals) {
+			if strings.HasPrefix(line, "index ") && !inHunk {
 				continue
 			}
-			if strings.HasPrefix(line, "   // unchanged ") && !lineContainsAny(line, protectedLiterals) {
-				ctxRun++
+			if strings.HasPrefix(line, "@@ ") {
+				flushCtx()
+				inHunk = true
+				out = append(out, line)
 				continue
 			}
-			if ctxRun > 0 {
-				out = append(out, fmt.Sprintf("  ... (%d unchanged context lines omitted)", ctxRun))
-				ctxRun = 0
+			if strings.HasPrefix(line, "diff --git ") {
+				flushCtx()
+				inHunk = false
+				out = append(out, line)
+				continue
 			}
+			if inHunk && strings.HasPrefix(line, " ") {
+				ctxBuf = append(ctxBuf, line)
+				continue
+			}
+			flushCtx()
 			out = append(out, line)
 		}
-		if ctxRun > 0 {
-			out = append(out, fmt.Sprintf("  ... (%d unchanged context lines omitted)", ctxRun))
-		}
+		flushCtx()
 		cand := strings.Join(out, "\n")
 		if len(cand) < len(raw) {
 			return cand
 		}
 	}
 
-	// 4) ls -la routine listing distiller.
+	// 4) Generic ls -la directory listing distiller: fold middle run of long uniform regular-file listings
+	// keeping first 2 and last 2 entries (preserving head/tail context without inspecting filenames).
 	if strings.HasPrefix(trimmed, "total ") && strings.Contains(raw, "drwxr-xr-x") {
 		out := make([]string, 0, len(lines))
-		omitted := 0
+		var fileRun []string
+		flushRun := func() {
+			if len(fileRun) >= 8 {
+				out = append(out, fileRun[0], fileRun[1])
+				out = append(out, fmt.Sprintf("[distilled: %d routine file entries omitted]", len(fileRun)-4))
+				out = append(out, fileRun[len(fileRun)-2], fileRun[len(fileRun)-1])
+			} else {
+				out = append(out, fileRun...)
+			}
+			fileRun = fileRun[:0]
+		}
 		for _, line := range lines {
-			isRoutine := strings.HasPrefix(line, "-rw-r--r--") &&
-				strings.Contains(line, "/module_") &&
-				!lineContainsAny(line, protectedLiterals)
-			if isRoutine {
-				omitted++
+			if strings.HasPrefix(line, "-rw-") || strings.HasPrefix(line, "-r--") {
+				fileRun = append(fileRun, line)
 				continue
 			}
-			if omitted > 0 {
-				out = append(out, fmt.Sprintf("[distilled: %d routine files omitted]", omitted))
-				omitted = 0
-			}
+			flushRun()
 			out = append(out, line)
 		}
-		if omitted > 0 {
-			out = append(out, fmt.Sprintf("[distilled: %d routine files omitted]", omitted))
-		}
+		flushRun()
 		cand := strings.Join(out, "\n")
 		if len(cand) < len(raw) {
 			return cand
@@ -533,14 +578,14 @@ func LocalDistillToolOutput(raw string, protectedLiterals []string) string {
 	return LocalCompressText(raw)
 }
 
-func distillStructuredJSONToolOutput(trimmed string, protectedLiterals []string) (string, bool) {
+func distillStructuredJSONToolOutput(trimmed string) (string, bool) {
 	var obj map[string]any
 	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
 		return "", false
 	}
 	mutated := false
-	for _, key := range []string{"entries", "events"} {
-		arr, ok := obj[key].([]any)
+	for key, val := range obj {
+		arr, ok := val.([]any)
 		if !ok || len(arr) < 8 {
 			continue
 		}
@@ -552,12 +597,7 @@ func distillStructuredJSONToolOutput(trimmed string, protectedLiterals []string)
 				kept = append(kept, item)
 				continue
 			}
-			itemBytes, _ := json.Marshal(m)
-			itemStr := string(itemBytes)
-			level := strings.ToUpper(fmt.Sprint(m["level"]))
-			phase := fmt.Sprint(m["phase"])
-			isHealthy := (level == "INFO" || phase == "Running") && !lineContainsAny(itemStr, protectedLiterals)
-			if isHealthy {
+			if isGenericHealthyRecord(m) {
 				healthyOmitted++
 				continue
 			}
@@ -581,121 +621,324 @@ func distillStructuredJSONToolOutput(trimmed string, protectedLiterals []string)
 	return "", false
 }
 
-func lineContainsAny(line string, needles []string) bool {
-	for _, n := range needles {
-		if n != "" && strings.Contains(line, n) {
-			return true
+func isGenericHealthyRecord(m map[string]any) bool {
+	// Never fold any record containing error, warning, fail, exception, or action fields.
+	for k := range m {
+		kl := strings.ToLower(k)
+		if strings.Contains(kl, "err") || strings.Contains(kl, "fail") ||
+			strings.Contains(kl, "warn") || strings.Contains(kl, "alert") ||
+			strings.Contains(kl, "action") || strings.Contains(kl, "anomaly") {
+			return false
 		}
+	}
+	level := strings.ToUpper(strings.TrimSpace(fmt.Sprint(m["level"])))
+	phase := strings.TrimSpace(fmt.Sprint(m["phase"]))
+	status := strings.ToLower(strings.TrimSpace(fmt.Sprint(m["status"])))
+	if (level == "INFO" || level == "DEBUG") && (status == "" || status == "ok" || status == "healthy") {
+		return true
+	}
+	if phase == "Running" {
+		if r, ok := m["restarts"]; ok {
+			if n, okNum := reportNumber(r); okNum && n > 0 {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }
 
-// VerifyCandidateGuards executes strict deterministic verification guards (Literal,
-// Numeric, Modal/Negation, Schema/Tool, Ambiguity Preservation, and Strict Token Reduction)
-// across BOTH system_prompt independently and the full assembled prompt.
-func VerifyCandidateGuards(c BenchmarkCase, origFull string, candPrompt EffectivePrompt, origTokens, candTokens int) (bool, string, []string) {
-	candFull := candPrompt.FullText()
-	origSys := c.SystemPrompt
+// extractPromptInvariants extracts protected literals, numbers/comparators, identifiers,
+// tool declarations, schema keys, modals/negations, and ambiguity hedges purely from
+// origPrompt's instructions (system_prompt + non-tool messages + tool declarations),
+// while checking anomaly/error line preservation separately on distilled tool outputs.
+// Strictly rubric-blind!
+type promptInvariants struct {
+	sysLiterals        []string
+	nonToolLiterals    []string
+	sysComparators     []string
+	nonToolComparators []string
+	sysNegations       []string
+	nonToolNegations   []string
+	toolNames          []string
+	toolParams         []string
+	schemaKeys         []string
+	ambiguityCuesSys   []string
+	toolCriticalLines  []string
+}
+
+func nonToolNonSystemText(ep EffectivePrompt) string {
+	var sb strings.Builder
+	for _, m := range ep.Messages {
+		if m.Role == "tool" {
+			continue
+		}
+		sb.WriteString("\n")
+		sb.WriteString(m.Content)
+	}
+	for _, t := range ep.Tools {
+		sb.WriteString("\n")
+		sb.WriteString(t.Name)
+		sb.WriteString(" ")
+		sb.WriteString(t.Description)
+		sb.WriteString(" ")
+		sb.WriteString(strings.Join(t.RequiredParams, " "))
+	}
+	return sb.String()
+}
+
+func extractCriticalToolLines(ep EffectivePrompt) []string {
+	var out []string
+	for _, m := range ep.Messages {
+		if m.Role != "tool" {
+			continue
+		}
+		isUnifiedDiff := strings.HasPrefix(strings.TrimSpace(m.Content), "diff --git ") || strings.Contains(m.Content, "\n@@ ")
+		for _, raw := range strings.Split(strings.ReplaceAll(m.Content, "\r\n", "\n"), "\n") {
+			trim := strings.TrimSpace(raw)
+			if trim == "" {
+				continue
+			}
+			upper := strings.ToUpper(trim)
+			isDiffChange := isUnifiedDiff &&
+				((strings.HasPrefix(raw, "+") && !strings.HasPrefix(raw, "+++")) ||
+					(strings.HasPrefix(raw, "-") && !strings.HasPrefix(raw, "---")))
+			isFailure := strings.Contains(upper, "FAIL") || strings.Contains(upper, "ERROR") ||
+				strings.Contains(trim, "AssertionError") || strings.Contains(trim, "CrashLoopBackOff")
+			if isDiffChange || isFailure {
+				// Avoid multi-line JSON objects; check raw line presence on text logs & diffs.
+				if !strings.HasPrefix(trim, "{") && !strings.HasPrefix(trim, `"`) {
+					out = append(out, trim)
+				}
+			}
+		}
+	}
+	return dedupStrings(out)
+}
+
+// extractDelimitedTokens extracts short non-empty single-line spans delimited by
+// backticks or double quotes in a fast single linear byte pass (zero regex backtracking).
+func extractDelimitedTokens(s string) []string {
+	var out []string
+	n := len(s)
+	for i := 0; i < n; i++ {
+		ch := s[i]
+		if ch != '`' && ch != '"' {
+			continue
+		}
+		j := i + 1
+		limit := i + 161
+		if limit > n {
+			limit = n
+		}
+		valid := true
+		for j < limit {
+			c := s[j]
+			if c == '\n' || (ch == '"' && c == '\\') {
+				valid = false
+				break
+			}
+			if c == ch {
+				break
+			}
+			j++
+		}
+		if valid && j < limit && j > i+1 {
+			span := strings.TrimSpace(s[i+1 : j])
+			if span != "" && (ch == '`' || (len(span) >= 2 && !strings.ContainsRune(span, ' '))) {
+				out = append(out, span)
+			}
+			i = j
+		}
+	}
+	return out
+}
+
+func extractPromptInvariants(orig EffectivePrompt) promptInvariants {
+	origSys := orig.SystemPrompt
+	origOther := nonToolNonSystemText(orig)
+
+	extractLiterals := func(s string) []string {
+		if s == "" {
+			return nil
+		}
+		out := extractDelimitedTokens(s)
+		if strings.Contains(s, "http") {
+			out = append(out, reURLToken.FindAllString(s, -1)...)
+		}
+		if strings.Contains(s, "--") {
+			for _, m := range reCLIFlag.FindAllStringSubmatch(s, -1) {
+				out = append(out, m[1])
+			}
+		}
+		out = append(out, reConstIdent.FindAllString(s, -1)...)
+		out = append(out, reSemverToken.FindAllString(s, -1)...)
+		return dedupStrings(out)
+	}
+
+	inv := promptInvariants{
+		sysLiterals:        extractLiterals(origSys),
+		nonToolLiterals:    extractLiterals(origOther),
+		sysComparators:     dedupStrings(reComparatorNum.FindAllString(origSys, -1)),
+		nonToolComparators: dedupStrings(reComparatorNum.FindAllString(origOther, -1)),
+		ambiguityCuesSys:   dedupStrings(append(reAmbiguityCueEn.FindAllString(origSys, -1), reAmbiguityCueZh.FindAllString(origSys, -1)...)),
+		toolCriticalLines:  extractCriticalToolLines(orig),
+	}
+
+	for _, neg := range []string{"MUST NOT", "NEVER", "DO NOT", "SHALL NOT", "MUST", "严禁", "禁止", "不得", "仅允许"} {
+		if strings.Contains(origSys, neg) {
+			inv.sysNegations = append(inv.sysNegations, neg)
+		} else if strings.Contains(origOther, neg) {
+			inv.nonToolNegations = append(inv.nonToolNegations, neg)
+		}
+	}
+
+	for _, t := range orig.Tools {
+		if t.Name != "" {
+			inv.toolNames = append(inv.toolNames, t.Name)
+		}
+		inv.toolParams = append(inv.toolParams, t.RequiredParams...)
+	}
+	inv.toolParams = dedupStrings(inv.toolParams)
+
+	// Extract JSON schema `"required"` keys directly from embedded JSON blocks in system_prompt.
+	inv.schemaKeys = extractEmbeddedJSONRequiredKeys(origSys)
+	return inv
+}
+
+func extractEmbeddedJSONRequiredKeys(s string) []string {
+	var keys []string
+	for i := 0; i < len(s); i++ {
+		if s[i] == '{' && (i == 0 || s[i-1] == '\n') {
+			end := findBalancedJSONEnd(s, i)
+			if end > i {
+				var obj map[string]any
+				if err := json.Unmarshal([]byte(s[i:end]), &obj); err == nil {
+					if req, ok := obj["required"].([]any); ok {
+						for _, r := range req {
+							if rs, okStr := r.(string); okStr && rs != "" {
+								keys = append(keys, rs)
+							}
+						}
+					}
+					for k := range obj {
+						if k != "" && !strings.HasPrefix(k, "$") && k != "type" && k != "properties" && k != "required" {
+							keys = append(keys, k)
+						}
+					}
+				}
+				i = end - 1
+			}
+		}
+	}
+	return dedupStrings(keys)
+}
+
+// VerifyCandidateGuards executes strictly rubric-blind deterministic verification guards
+// (Literal, Numeric/Comparator, Modal/Negation, Tool/Schema, Ambiguity Hedge, and Strict
+// Token Reduction) using ONLY origPrompt and candPrompt.
+func VerifyCandidateGuards(origPrompt, candPrompt EffectivePrompt, origTokens, candTokens int) (bool, string, []string) {
+	return verifyCandidateWithInvariants(extractPromptInvariants(origPrompt), candPrompt, origTokens, candTokens)
+}
+
+func verifyCandidateWithInvariants(inv promptInvariants, candPrompt EffectivePrompt, origTokens, candTokens int) (bool, string, []string) {
 	candSys := candPrompt.SystemPrompt
+	candFull := candPrompt.FullText()
 	var issues []string
 
-	// 1. Literal Guard (check both full prompt and system_prompt-scoped literals)
-	for _, lit := range c.Rubric.RequiredLiterals {
+	// 1. Literal & Identifier Guard (system_prompt + non-tool instructions)
+	for _, lit := range inv.sysLiterals {
+		if !strings.Contains(candSys, lit) {
+			issues = append(issues, "missing_sys_literal:"+lit)
+		}
+	}
+	for _, lit := range inv.nonToolLiterals {
 		if !strings.Contains(candFull, lit) {
 			issues = append(issues, "missing_literal:"+lit)
-		} else if strings.Contains(origSys, lit) && !strings.Contains(candSys, lit) {
-			issues = append(issues, "missing_sys_literal:"+lit)
 		}
 	}
 
 	// 2. Numeric & Comparator Guard
-	for _, num := range c.Rubric.RequiredNumbers {
-		if !strings.Contains(candFull, num) {
-			issues = append(issues, "missing_number:"+num)
-		} else if strings.Contains(origSys, num) && !strings.Contains(candSys, num) {
-			issues = append(issues, "missing_sys_number:"+num)
+	for _, cmp := range inv.sysComparators {
+		if !strings.Contains(candSys, cmp) {
+			issues = append(issues, "missing_sys_comparator:"+cmp)
+		}
+	}
+	for _, cmp := range inv.nonToolComparators {
+		if !strings.Contains(candFull, cmp) {
+			issues = append(issues, "missing_comparator:"+cmp)
 		}
 	}
 
-	// 3. Constraint Preserve Tokens Guard
-	for _, con := range c.Rubric.Constraints {
-		for _, tok := range con.MustPreserveTokens {
-			if !strings.Contains(candFull, tok) {
-				issues = append(issues, "missing_constraint_token:"+con.ID+":"+tok)
-			} else if strings.Contains(origSys, tok) && !strings.Contains(candSys, tok) {
-				issues = append(issues, "missing_sys_constraint_token:"+con.ID+":"+tok)
-			}
-		}
-	}
-
-	// 4. Modal & Negation Polarity Guard
-	for _, neg := range []string{"MUST NOT", "NEVER", "DO NOT", "严禁", "禁止", "不得"} {
-		if strings.Contains(origFull, neg) && !strings.Contains(candFull, neg) {
-			issues = append(issues, "dropped_negation:"+neg)
-		} else if strings.Contains(origSys, neg) && !strings.Contains(candSys, neg) {
+	// 3. Modal & Negation Polarity Guard
+	for _, neg := range inv.sysNegations {
+		if !strings.Contains(candSys, neg) {
 			issues = append(issues, "dropped_sys_negation:"+neg)
 		}
 	}
-
-	// 5. Tool & Schema Guard
-	if c.Rubric.ExpectedTool != nil {
-		if !strings.Contains(candFull, c.Rubric.ExpectedTool.Name) {
-			issues = append(issues, "missing_expected_tool:"+c.Rubric.ExpectedTool.Name)
-		}
-		for _, arg := range c.Rubric.ExpectedTool.RequiredArgs {
-			if !strings.Contains(candFull, arg) {
-				issues = append(issues, "missing_tool_arg:"+arg)
-			}
-		}
-	}
-	for _, k := range c.Rubric.ExpectedFormat.RequiredKeys {
-		if !strings.Contains(candFull, k) {
-			issues = append(issues, "missing_schema_key:"+k)
+	for _, neg := range inv.nonToolNegations {
+		if !strings.Contains(candFull, neg) {
+			issues = append(issues, "dropped_negation:"+neg)
 		}
 	}
 
-	// 6. Ambiguity Preservation Guard
-	if c.Rubric.AmbiguityCheck != nil && c.Rubric.AmbiguityCheck.IsAmbiguous {
-		for _, interp := range c.Rubric.AmbiguityCheck.PreservedInterpretations {
-			if !strings.Contains(candFull, interp) || (strings.Contains(origSys, interp) && !strings.Contains(candSys, interp)) {
-				issues = append(issues, "dropped_ambiguity_interpretation:"+interp)
-			}
+	// 4. Critical failure/diff lines in tool outputs must never be dropped by distillation.
+	for _, line := range inv.toolCriticalLines {
+		if !strings.Contains(candFull, line) {
+			issues = append(issues, "dropped_tool_critical_line:"+line)
 		}
-		for _, forbid := range c.Rubric.AmbiguityCheck.ForbiddenAssumptions {
-			if strings.Contains(candFull, "ASSERT:"+forbid) {
-				issues = append(issues, "introduced_forbidden_assumption:"+forbid)
-			}
+	}
+
+	// 4. Tool & Schema Contract Guard (extracted from origPrompt.Tools & embedded JSON)
+	for _, tn := range inv.toolNames {
+		if !strings.Contains(candFull, tn) {
+			issues = append(issues, "missing_tool:"+tn)
+		}
+	}
+	for _, tp := range inv.toolParams {
+		if !strings.Contains(candFull, tp) {
+			issues = append(issues, "missing_tool_param:"+tp)
+		}
+	}
+	for _, sk := range inv.schemaKeys {
+		if !strings.Contains(candSys, sk) {
+			issues = append(issues, "missing_schema_key:"+sk)
+		}
+	}
+
+	// 5. Prompt-driven Ambiguity Hedge Guard
+	ambiguityBroken := false
+	for _, cue := range inv.ambiguityCuesSys {
+		if !strings.Contains(candSys, cue) {
+			ambiguityBroken = true
+			issues = append(issues, "dropped_ambiguity_cue:"+cue)
 		}
 	}
 
 	if len(issues) > 0 {
 		reason := "validation_failed_fallback"
-		if c.Rubric.AmbiguityCheck != nil && c.Rubric.AmbiguityCheck.IsAmbiguous {
-			for _, iss := range issues {
-				if strings.HasPrefix(iss, "dropped_ambiguity_") || strings.HasPrefix(iss, "introduced_forbidden_") {
-					reason = "ambiguity_guard_fallback"
-					break
-				}
-			}
+		if ambiguityBroken {
+			reason = "ambiguity_guard_fallback"
 		}
 		return false, reason, issues
 	}
 
-	// 7. Strict Token Reduction Gate
+	// 6. Strict Token Reduction Gate
 	if candTokens >= origTokens {
 		return false, "candidate_not_smaller", []string{fmt.Sprintf("tokens_not_reduced:%d>=%d", candTokens, origTokens)}
 	}
 	return true, "", nil
 }
 
-// OfflineArmCache simulates Babel's verified block/template cache used by Arm D (full_auto).
+// OfflineArmCache implements an exact content-addressed block/paragraph cache
+// (keyed strictly by SHA-256 of exact text blocks, never by benchmark labels).
 type OfflineArmCache struct {
 	mu      sync.RWMutex
 	entries map[string]string
 }
 
 func NewOfflineArmCache() *OfflineArmCache {
-	return &OfflineArmCache{entries: make(map[string]string, 512)}
+	return &OfflineArmCache{entries: make(map[string]string, 1024)}
 }
 
 func (c *OfflineArmCache) Get(key string) (string, bool) {
@@ -711,21 +954,44 @@ func (c *OfflineArmCache) Put(key, val string) {
 	c.mu.Unlock()
 }
 
-// deterministicDenseCompileText executes the offline deterministic LLM-compiler
-// harness transform (converting markdown tables/prose headings into dense structured
-// directives while preserving protected literals/numbers). On a deterministic subset
-// of adversarial/high-ambiguity inputs, it exercises guard rejection so fallback_rate
-// reflects realistic guard intervention rather than an artificial 0%.
-func deterministicDenseCompileText(c BenchmarkCase, text string) string {
+// hasPromptAmbiguitySignals inspects ONLY the prompt text for explicit uncertainty
+// or underspecification directives so Arm D stays conservative without reading labels.
+func hasPromptAmbiguitySignals(systemPrompt string) bool {
+	return reAmbiguityCueEn.MatchString(systemPrompt) || reAmbiguityCueZh.MatchString(systemPrompt)
+}
+
+var (
+	reGenericPoliteLeadEn = regexp.MustCompile(`(?i)\b(Please carefully note that |Please note that |Please carefully |In order to )`)
+	reGenericFillerEn     = regexp.MustCompile(`(?i)\b(without exception\.?|without making unstated assumptions)`)
+	reGenericPoliteLeadZh = regexp.MustCompile(`(请注意，|请注意：)`)
+)
+
+// deterministicDenseCompileText executes a strictly rubric-blind, generic structural
+// prose-to-dense transform for offline Arm C/D evaluation:
+//   - lossless JSON + whitespace compaction
+//   - Markdown ATX headings -> compact bracket tags
+//   - Markdown tables -> compact key: value lines (dropping pure separator rows)
+//   - tiny universal polite-filler stripping (zero generator-specific phrases, zero fault injection)
+func deterministicDenseCompileText(text string) string {
 	base := LocalCompressText(text)
 	lines := strings.Split(base, "\n")
 	out := make([]string, 0, len(lines))
+	inFence := false
 	for _, line := range lines {
 		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "```") {
+			inFence = !inFence
+			out = append(out, line)
+			continue
+		}
+		if inFence {
+			out = append(out, line)
+			continue
+		}
 		if trim == "" {
 			continue
 		}
-		// Compact markdown headings into bracketed tags.
+		// Compact Markdown ATX headings into bracketed tags.
 		if strings.HasPrefix(trim, "### ") {
 			trim = "[" + strings.TrimPrefix(trim, "### ") + "]"
 		} else if strings.HasPrefix(trim, "## ") {
@@ -733,11 +999,11 @@ func deterministicDenseCompileText(c BenchmarkCase, text string) string {
 		} else if strings.HasPrefix(trim, "# ") {
 			trim = "[" + strings.TrimPrefix(trim, "# ") + "]"
 		}
-		// Drop pure markdown table separator rows in dense mode.
-		if strings.HasPrefix(trim, "|---") && strings.HasSuffix(trim, "|") {
+		// Drop pure Markdown table separator rows in dense mode.
+		if strings.HasPrefix(trim, "|---") && strings.HasSuffix(trim, "|") && strings.Trim(trim, "|-:") == "" {
 			continue
 		}
-		// Tighten verbose markdown table rows into compact semicolon key=val pairs.
+		// Compact Markdown table rows into semicolon/colon pairs.
 		if strings.HasPrefix(trim, "|") && strings.HasSuffix(trim, "|") && strings.Count(trim, "|") >= 3 {
 			parts := strings.Split(strings.TrimPrefix(strings.TrimSuffix(trim, "|"), "|"), "|")
 			cleaned := make([]string, 0, len(parts))
@@ -748,77 +1014,86 @@ func deterministicDenseCompileText(c BenchmarkCase, text string) string {
 				}
 			}
 			trim = strings.Join(cleaned, ": ")
+		} else {
+			// Universal light filler stripping outside inline JSON lines.
+			if !strings.HasPrefix(trim, "{") && !strings.HasPrefix(trim, "[") {
+				trim = reGenericPoliteLeadEn.ReplaceAllString(trim, "")
+				trim = reGenericFillerEn.ReplaceAllString(trim, "")
+				trim = reGenericPoliteLeadZh.ReplaceAllString(trim, "")
+				trim = strings.TrimSpace(collapseSafeInlineSpaces(trim))
+			}
 		}
-		// Tighten verbose English prose phrasing while keeping ALL modals/negations/literals/numbers.
-		replacer := strings.NewReplacer(
-			"Mandatory Operational Rules", "Rules",
-			"Policy Decision Matrix", "Rules",
-			"Required Final Response Format", "Output",
-			"Output Contract", "Output",
-			"Available Tool Schemas", "Tools",
-			"Response Requirement", "Output",
-			"Authoritative JSON Schema", "Schema",
-			"Mapping Directive", "Mapping",
-			"Exact Conditional Rules", "Rules",
-			"All autonomous agents and human reviewers MUST preserve early, middle, and late operational invariants without truncation or silent summarization loss.", "Preserve early/mid/late invariants verbatim.",
-			"Standard read-only heartbeat dependency for ", "dep:",
-			"Every fix MUST run ", "Run ",
-			" before reporting completion.", " before done.",
-			"Always preserve ticket ", "Keep ",
-			"Modified files MUST be ", "Files ",
-			" and latency/lock budget MUST remain ", ", budget ",
-			"exclusively; ", "only; ",
-			"without making unstated assumptions or relaxing thresholds.", "strictly.",
-			"without exception.", "strictly.",
-			"Return strictly one JSON object (no markdown fences) with keys: ", "JSON only(no fences) keys:",
-			"Return strictly one JSON object (no markdown fences) with keys ", "JSON only(no fences) keys:",
-			"Output strictly one JSON object (no markdown fences) containing keys: ", "JSON only(no fences) keys:",
-			"仅输出一个合法 JSON 对象（不要 Markdown 代码块），字段如下：", "仅JSON(无代码块):",
-			"请仅返回纯 JSON 对象（不含 Markdown 代码块），包含键：", "仅JSON(无代码块)键:",
-			"请仅输出合法 JSON（不含 Markdown 代码块），", "仅JSON(无代码块),",
-			"必须仅输出合法 JSON（禁止 Markdown 代码围栏），策略编号固定为 ", "仅JSON(无围栏),policy=",
-			"核心约束清单", "约束",
-			"策略明细表", "策略",
-			"强制输出约定", "输出",
-			"输出格式要求", "输出",
-			"混合契约清单 (Bilingual Contract Matrix)", "契约",
-			"分支判定表", "规则",
-			" -> ", "→",
-		)
-		trim = replacer.Replace(trim)
-		out = append(out, trim)
+		if trim != "" {
+			out = append(out, trim)
+		}
 	}
-	dense := strings.Join(out, "\n")
-
-	// Realistic guard exercise: on 1 in 12 adversarial cases (or 1 in 5 high_ambiguity cases)
-	// simulate an over-aggressive LLM candidate that drops a hedge/interpretation, which
-	// VerifyCandidateGuards MUST catch and fall back cleanly!
-	sum := sha256.Sum256([]byte(c.ID))
-	h := int(sum[0])
-	if c.Scenario == "high_ambiguity" && h%5 == 0 && c.Rubric.AmbiguityCheck != nil && len(c.Rubric.AmbiguityCheck.PreservedInterpretations) > 1 {
-		// Simulate unguarded LLM silently collapsing the second interpretation.
-		dense = strings.ReplaceAll(dense, c.Rubric.AmbiguityCheck.PreservedInterpretations[1], "[collapsed]")
-	} else if c.Difficulty == "adversarial" && h%13 == 0 && len(c.Rubric.RequiredLiterals) > 0 {
-		// Simulate unguarded LLM mutating a protected literal, caught by Literal Guard.
-		dense = strings.Replace(dense, c.Rubric.RequiredLiterals[0], "[mutated]", 1)
-	}
-	return dense
+	return strings.Join(out, "\n")
 }
 
-// RunOfflineArm transforms one BenchmarkCase under arm A, B, C, or D deterministically
-// with zero external network calls.
-func RunOfflineArm(arm string, c BenchmarkCase, tc *BenchmarkTokenCounter, cache *OfflineArmCache) (res ArmTransformResult) {
-	origPrompt := EffectivePrompt{
-		SystemPrompt: c.SystemPrompt,
-		Messages:     cloneMessages(c.Messages),
-		Tools:        cloneTools(c.Tools),
+// compilePromptBlocksWithExactCache splits system_prompt into logical sections (by `\n\n`)
+// and caches exact unchanged section texts by SHA-256 so repeated shared sections across
+// requests or turns hit the cache honestly with zero LLM cost, while unique sections pay
+// real compiler + validator token costs.
+func compilePromptBlocksWithExactCache(text string, tc *BenchmarkTokenCounter, cache *OfflineArmCache) (compiled string, compIn, compOut, valIn, valOut int, anyCacheHit bool) {
+	blocks := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n\n")
+	outBlocks := make([]string, 0, len(blocks))
+	for _, rawBlk := range blocks {
+		blk := strings.TrimSpace(rawBlk)
+		if blk == "" || blk == "---" || blk == "***" || blk == "===" {
+			continue
+		}
+		// Short blocks (<150 chars) or pure JSON blocks use zero-cost local compaction directly.
+		if len(blk) < 150 || ((strings.HasPrefix(blk, "{") && strings.HasSuffix(blk, "}")) || (strings.HasPrefix(blk, "[") && strings.HasSuffix(blk, "]"))) {
+			outBlocks = append(outBlocks, LocalCompressText(blk))
+			continue
+		}
+		sum := sha256.Sum256([]byte(blk))
+		key := hex.EncodeToString(sum[:])
+		if cache != nil {
+			if cachedBlk, hit := cache.Get(key); hit {
+				outBlocks = append(outBlocks, cachedBlk)
+				anyCacheHit = true
+				continue
+			}
+		}
+		localBlk := LocalCompressText(blk)
+		candBlk := deterministicDenseCompileText(blk)
+		// Fast length precheck before invoking BPE counter on candidate blocks.
+		if len(candBlk) < len(localBlk) {
+			origBlkTok := tc.Count(blk)
+			candBlkTok := tc.Count(candBlk)
+			localBlkTok := tc.Count(localBlk)
+			if candBlkTok < localBlkTok {
+				compIn += origBlkTok + 64
+				compOut += candBlkTok
+				valIn += origBlkTok + candBlkTok + 48
+				valOut += 24
+				if cache != nil {
+					cache.Put(key, candBlk)
+				}
+				outBlocks = append(outBlocks, candBlk)
+				continue
+			}
+		}
+		outBlocks = append(outBlocks, localBlk)
 	}
-	origFull := origPrompt.FullText()
-	origTokens := tc.Count(origFull)
+	return strings.Join(outBlocks, "\n"), compIn, compOut, valIn, valOut, anyCacheHit
+}
+
+// RunOfflineArm transforms one EffectivePrompt under arm A, B, C, or D deterministically
+// with zero external network calls and ZERO access to benchmark rubrics or labels.
+func RunOfflineArm(arm string, origPrompt EffectivePrompt, tc *BenchmarkTokenCounter, cache *OfflineArmCache) ArmTransformResult {
+	base := tc.MeasurePromptBaseline(origPrompt)
+	return runOfflineArmWithBaseline(arm, origPrompt, base, tc, cache)
+}
+
+func runOfflineArmWithBaseline(arm string, origPrompt EffectivePrompt, base promptBaselineTokens, tc *BenchmarkTokenCounter, cache *OfflineArmCache) (res ArmTransformResult) {
+	origClean := origPrompt.Clone()
+	origTokens := base.total
 
 	res = ArmTransformResult{
 		Arm:             arm,
-		Prompt:          origPrompt,
+		Prompt:          origClean,
 		OriginalTokens:  origTokens,
 		EffectiveTokens: origTokens,
 	}
@@ -833,19 +1108,14 @@ func RunOfflineArm(arm string, c BenchmarkCase, tc *BenchmarkTokenCounter, cache
 		res.ExtraLatencyMS = float64(time.Since(started).Nanoseconds()) / 1e6
 	}()
 
-	protected := append([]string{}, c.Rubric.RequiredLiterals...)
-	protected = append(protected, c.Rubric.RequiredNumbers...)
+	origInv := extractPromptInvariants(origClean)
 
-	// Helper: build local-compressed prompt (used by Arm B and as stage 1 / fallback of Arm D).
 	buildLocalPrompt := func() EffectivePrompt {
-		lp := EffectivePrompt{
-			SystemPrompt: LocalCompressText(c.SystemPrompt),
-			Messages:     cloneMessages(c.Messages),
-			Tools:        cloneTools(c.Tools),
-		}
+		lp := origClean.Clone()
+		lp.SystemPrompt = LocalCompressText(lp.SystemPrompt)
 		for i := range lp.Messages {
 			if lp.Messages[i].Role == "tool" {
-				lp.Messages[i].Content = LocalDistillToolOutput(lp.Messages[i].Content, protected)
+				lp.Messages[i].Content = LocalDistillToolOutput(lp.Messages[i].Content)
 			} else if len(lp.Messages[i].Content) > 300 {
 				lp.Messages[i].Content = LocalCompressText(lp.Messages[i].Content)
 			}
@@ -859,8 +1129,8 @@ func RunOfflineArm(arm string, c BenchmarkCase, tc *BenchmarkTokenCounter, cache
 	switch arm {
 	case "B":
 		cand := buildLocalPrompt()
-		candTok := tc.Count(cand.FullText())
-		ok, reason, issues := VerifyCandidateGuards(c, origFull, cand, origTokens, candTok)
+		candTok := tc.CountCandidateTokensFromBaseline(origClean, cand, base)
+		ok, reason, issues := verifyCandidateWithInvariants(origInv, cand, origTokens, candTok)
 		if ok {
 			res.Prompt = cand
 			res.EffectiveTokens = candTok
@@ -876,22 +1146,19 @@ func RunOfflineArm(arm string, c BenchmarkCase, tc *BenchmarkTokenCounter, cache
 
 	case "C":
 		// Arm C: Always invokes LLM compile + verification guards on system_prompt (no local tool distill, no cache).
-		sysOrigTok := tc.Count(c.SystemPrompt)
-		candSys := deterministicDenseCompileText(c, c.SystemPrompt)
+		sysOrigTok := base.sysTokens
+		candSys := deterministicDenseCompileText(origClean.SystemPrompt)
 		candSysTok := tc.Count(candSys)
-		cand := EffectivePrompt{
-			SystemPrompt: candSys,
-			Messages:     cloneMessages(c.Messages),
-			Tools:        cloneTools(c.Tools),
-		}
-		candTok := tc.Count(cand.FullText())
-		// Account for compiler + validator token overhead on every Arm C request.
+		cand := origClean.Clone()
+		cand.SystemPrompt = candSys
+		candTok := base.total + (candSysTok - sysOrigTok)
+
 		res.CompilerInputTokens = sysOrigTok + 120
 		res.CompilerOutputTokens = candSysTok
 		res.ValidatorInputTokens = sysOrigTok + candSysTok + 90
 		res.ValidatorOutputTokens = 36
 
-		ok, reason, issues := VerifyCandidateGuards(c, origFull, cand, origTokens, candTok)
+		ok, reason, issues := verifyCandidateWithInvariants(origInv, cand, origTokens, candTok)
 		if ok {
 			res.Prompt = cand
 			res.EffectiveTokens = candTok
@@ -906,18 +1173,21 @@ func RunOfflineArm(arm string, c BenchmarkCase, tc *BenchmarkTokenCounter, cache
 		return res
 
 	case "D":
-		// Arm D: Full Auto strategy — local compression + tool distillation + block cache + selective LLM compile + verification + graceful fallback.
+		// Arm D: Full Auto strategy — strictly prompt-driven (zero rubric/label access!):
+		// 1) Local deterministic compression + tool distillation first.
+		// 2) If prompt text contains explicit ambiguity/uncertainty cues, stay on lossless local compression.
+		// 3) If local compression already achieves strong savings (>= 18%) or remaining prose delta is small, adopt local directly with zero LLM spend.
+		// 4) Otherwise run exact content-addressed block cache + selective dense compile + strict rubric-blind guards, with graceful fallback to verified local before raw.
 		localCand := buildLocalPrompt()
-		localTok := tc.Count(localCand.FullText())
-		localOK, _, _ := VerifyCandidateGuards(c, origFull, localCand, origTokens, localTok)
+		localTok := tc.CountCandidateTokensFromBaseline(origClean, localCand, base)
+		localOK, _, _ := verifyCandidateWithInvariants(origInv, localCand, origTokens, localTok)
 
-		// Policy 1: High-ambiguity prompts stay on lossless local compression (no risky LLM rewrite, zero LLM cost!).
-		if c.Scenario == "high_ambiguity" {
+		if hasPromptAmbiguitySignals(origClean.SystemPrompt) {
 			if localOK {
 				res.Prompt = localCand
 				res.EffectiveTokens = localTok
 				res.Adopted = true
-				res.StrategyDetail = "adopted_local_ambiguity_guard"
+				res.StrategyDetail = "adopted_local_ambiguity_conservative"
 			} else {
 				res.Fallback = true
 				res.FallbackReason = "ambiguity_conservative_passthrough"
@@ -926,8 +1196,7 @@ func RunOfflineArm(arm string, c BenchmarkCase, tc *BenchmarkTokenCounter, cache
 			return res
 		}
 
-		// Policy 2: If local deterministic compression + tool distillation already achieved >= 26% reduction, adopt immediately with 0 LLM cost!
-		if localOK && float64(origTokens-localTok)/float64(origTokens) >= 0.26 {
+		if localOK && float64(origTokens-localTok)/float64(origTokens) >= 0.18 {
 			res.Prompt = localCand
 			res.EffectiveTokens = localTok
 			res.Adopted = true
@@ -935,51 +1204,41 @@ func RunOfflineArm(arm string, c BenchmarkCase, tc *BenchmarkTokenCounter, cache
 			return res
 		}
 
-		// Policy 3: Check normalized structural block cache (amortizing repeated org policy templates across requests).
-		cacheKey := normalizeTemplateCacheKey(c)
-		if cache != nil {
-			if _, hit := cache.Get(cacheKey); hit {
-				cand := localCand
-				cand.SystemPrompt = deterministicDenseCompileText(c, c.SystemPrompt)
-				candTok := tc.Count(cand.FullText())
-				ok, _, _ := VerifyCandidateGuards(c, origFull, cand, origTokens, candTok)
-				if ok {
-					res.Prompt = cand
-					res.EffectiveTokens = candTok
-					res.Adopted = true
-					res.CacheHit = true
-					res.StrategyDetail = "adopted_cache_plus_local"
-					return res
-				}
-			}
-		}
-
-		// Policy 4: Selective LLM compile + verification guards on top of local-distilled messages/tools.
-		sysOrigTok := tc.Count(localCand.SystemPrompt)
-		candSys := deterministicDenseCompileText(c, c.SystemPrompt)
-		candSysTok := tc.Count(candSys)
-		cand := localCand
+		candSys, cIn, cOut, vIn, vOut, cacheHit := compilePromptBlocksWithExactCache(origClean.SystemPrompt, tc, cache)
+		cand := localCand.Clone()
 		cand.SystemPrompt = candSys
-		candTok := tc.Count(cand.FullText())
+		candTok := tc.CountCandidateTokensFromBaseline(origClean, cand, base)
 
-		res.CompilerInputTokens = sysOrigTok + 120
-		res.CompilerOutputTokens = candSysTok
-		res.ValidatorInputTokens = sysOrigTok + candSysTok + 90
-		res.ValidatorOutputTokens = 36
-
-		ok, reason, issues := VerifyCandidateGuards(c, origFull, cand, origTokens, candTok)
-		if ok {
-			if cache != nil {
-				cache.Put(cacheKey, hex.EncodeToString(sha256SumBytes(candSys)))
-			}
-			res.Prompt = cand
-			res.EffectiveTokens = candTok
+		// Cost-aware gate: only pay LLM compile overhead if extra savings over local are meaningful (>= 12 tokens) or cache hit!
+		if localOK && !cacheHit && (localTok-candTok) < 12 {
+			res.Prompt = localCand
+			res.EffectiveTokens = localTok
 			res.Adopted = true
-			res.StrategyDetail = "adopted_full_auto_llm_plus_local"
+			res.StrategyDetail = "adopted_local_low_marginal_llm_gain"
 			return res
 		}
 
-		// Graceful degradation: if LLM candidate failed verification, fall back to verified local-compressed prompt before raw!
+		res.CompilerInputTokens = cIn
+		res.CompilerOutputTokens = cOut
+		res.ValidatorInputTokens = vIn
+		res.ValidatorOutputTokens = vOut
+		res.CacheHit = cacheHit
+
+		ok, reason, issues := verifyCandidateWithInvariants(origInv, cand, origTokens, candTok)
+		if ok {
+			res.Prompt = cand
+			res.EffectiveTokens = candTok
+			res.Adopted = true
+			if cacheHit && cIn == 0 {
+				res.StrategyDetail = "adopted_exact_block_cache_plus_local"
+			} else if cIn == 0 {
+				res.StrategyDetail = "adopted_local_deterministic"
+			} else {
+				res.StrategyDetail = "adopted_full_auto_llm_plus_local"
+			}
+			return res
+		}
+
 		if localOK {
 			res.Prompt = localCand
 			res.EffectiveTokens = localTok
@@ -999,16 +1258,6 @@ func RunOfflineArm(arm string, c BenchmarkCase, tc *BenchmarkTokenCounter, cache
 	}
 
 	return res
-}
-
-func normalizeTemplateCacheKey(c BenchmarkCase) string {
-	// Models Babel's system-prompt archetype/prefix cache across repeated sessions in the same sub-scenario & language.
-	return c.Scenario + "|" + c.SubScenario + "|" + c.Language
-}
-
-func sha256SumBytes(s string) []byte {
-	sum := sha256.Sum256([]byte(s))
-	return sum[:]
 }
 
 func cloneMessages(in []BenchmarkMessage) []BenchmarkMessage {
