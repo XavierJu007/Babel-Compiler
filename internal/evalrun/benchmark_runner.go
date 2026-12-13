@@ -685,12 +685,22 @@ func parseArmsFlag(raw string) ([]string, error) {
 
 // RunBenchmarkOffline executes zero-network deterministic A/B/C/D evaluation over cases.
 func RunBenchmarkOffline(cases []BenchmarkCase, datasetSHA string, arms []string, encoding string, pricing BenchmarkPricing, streamWriter io.Writer) (BenchmarkRunSummary, error) {
+	return runBenchmarkOfflineInternal(cases, datasetSHA, arms, encoding, pricing, "benchmark_offline_abcd", false, streamWriter, true)
+}
+
+func runBenchmarkOfflineInternal(cases []BenchmarkCase, datasetSHA string, arms []string, encoding string, pricing BenchmarkPricing, operation string, goldenOnly bool, streamWriter io.Writer, writeSummary bool) (BenchmarkRunSummary, error) {
+	if operation == "" {
+		operation = "benchmark_offline_abcd"
+	}
 	started := time.Now()
 	tc, err := NewBenchmarkTokenCounter(encoding)
 	if err != nil {
 		return BenchmarkRunSummary{}, err
 	}
 	reviewSummary := ComputeReviewStatus(cases, datasetSHA)
+	if goldenOnly {
+		reviewSummary.GoldenOnly = true
+	}
 	cache := NewOfflineArmCache()
 
 	if streamWriter != nil {
@@ -698,7 +708,7 @@ func RunBenchmarkOffline(cases []BenchmarkCase, datasetSHA string, arms []string
 			"record_type":             "manifest",
 			"format_version":          1,
 			"started_at_utc":          time.Now().UTC().Format(time.RFC3339Nano),
-			"operation":               "benchmark_offline_abcd",
+			"operation":               operation,
 			"dataset_version":         reviewSummary.DatasetVersion,
 			"dataset_sha256":          datasetSHA,
 			"semantic_fidelity_mode":  SemanticModeOfflineRubricOnly,
@@ -734,7 +744,7 @@ func RunBenchmarkOffline(cases []BenchmarkCase, datasetSHA string, arms []string
 		}
 		obs := BenchmarkCaseObservation{
 			RecordType:   "observation",
-			Operation:    "benchmark_offline_abcd",
+			Operation:    operation,
 			CaseID:       c.ID,
 			Scenario:     c.Scenario,
 			SubScenario:  c.SubScenario,
@@ -786,7 +796,7 @@ func RunBenchmarkOffline(cases []BenchmarkCase, datasetSHA string, arms []string
 	}
 
 	summary := buildBenchmarkSummary(
-		"benchmark_offline_abcd",
+		operation,
 		BenchmarkModeCompiler,
 		SemanticModeOfflineRubricOnly,
 		false,
@@ -805,7 +815,7 @@ func RunBenchmarkOffline(cases []BenchmarkCase, datasetSHA string, arms []string
 		scenarioCounts,
 	)
 
-	if streamWriter != nil {
+	if streamWriter != nil && writeSummary {
 		enc := json.NewEncoder(streamWriter)
 		enc.SetEscapeHTML(false)
 		if err := enc.Encode(summary); err != nil {
@@ -818,12 +828,19 @@ func RunBenchmarkOffline(cases []BenchmarkCase, datasetSHA string, arms []string
 // RunBenchmarkLive executes live HTTP A/B/C/D evaluation against a real Babel service
 // (for Arms B/C/D compile + validate) and a real OpenAI-compatible upstream model endpoint.
 func RunBenchmarkLive(o benchmarkOptions, consumerChatURL, consumerKey string, cases []BenchmarkCase, datasetSHA string, arms []string, writer io.Writer) (BenchmarkRunSummary, error) {
+	return runBenchmarkLiveInternal(o, consumerChatURL, consumerKey, cases, datasetSHA, arms, writer, true)
+}
+
+func runBenchmarkLiveInternal(o benchmarkOptions, consumerChatURL, consumerKey string, cases []BenchmarkCase, datasetSHA string, arms []string, writer io.Writer, writeSummary bool) (BenchmarkRunSummary, error) {
 	started := time.Now()
 	tc, err := NewBenchmarkTokenCounter(o.tokenEncoding)
 	if err != nil {
 		return BenchmarkRunSummary{}, err
 	}
 	reviewSummary := ComputeReviewStatus(cases, datasetSHA)
+	if o.goldenOnly {
+		reviewSummary.GoldenOnly = true
+	}
 
 	manifest := Record{
 		"record_type":             "manifest",
@@ -1227,8 +1244,10 @@ func RunBenchmarkLive(o benchmarkOptions, consumerChatURL, consumerKey string, c
 		scenarioCounts,
 	)
 
-	if err := enc.Encode(summary); err != nil {
-		return BenchmarkRunSummary{}, err
+	if writer != nil && writeSummary {
+		if err := enc.Encode(summary); err != nil {
+			return BenchmarkRunSummary{}, err
+		}
 	}
 	return summary, nil
 }
@@ -2263,41 +2282,39 @@ func benchmarkMainCLI(args []string, stdout, stderr io.Writer) int {
 	}
 
 	var summary BenchmarkRunSummary
+	var outFile *os.File
+	cleanupOutFile := func() {
+		if outFile != nil {
+			_ = outFile.Close()
+			outFile = nil
+		}
+		if o.output != "" {
+			_ = os.Remove(o.output)
+		}
+	}
 	if !o.live {
 		for _, k := range []string{"endpoint", "profile", "local-profile", "validation-profile", "reader-profile", "consumer-endpoint", "consumer-model", "consumer-key-env", "max-requests", "allow-runtime-policy-mutation", "isolate-arm-cache"} {
 			if provided[k] {
 				return fail(fmt.Errorf("network/model option --%s requires explicit --live", k))
 			}
 		}
-		runOffline := func(w io.Writer) (BenchmarkRunSummary, error) {
-			if o.mode == BenchmarkModeProxyE2E {
-				return RunBenchmarkProxyE2EOffline(selected, datasetSHA, arms, o.tokenEncoding, o.pricing, o.proxyProtocol, o.stream, w)
-			}
-			return RunBenchmarkOffline(selected, datasetSHA, arms, o.tokenEncoding, o.pricing, w)
-		}
+		var outWriter io.Writer
 		if o.output != "" {
 			file, err := createOutput(o.output)
 			if err != nil {
 				return fail(err)
 			}
-			summary, err = runOffline(file)
-			closeErr := file.Close()
-			if err != nil || closeErr != nil {
-				_ = os.Remove(o.output)
-				if err != nil {
-					return fail(err)
-				}
-				return fail(closeErr)
-			}
-		} else {
-			summary, err = runOffline(nil)
-			if err != nil {
-				return fail(err)
-			}
+			outFile = file
+			outWriter = file
 		}
-		if o.goldenOnly {
-			summary.GoldenOnly = true
-			summary.HumanReviewCoverage.GoldenOnly = true
+		if o.mode == BenchmarkModeProxyE2E {
+			summary, err = runBenchmarkProxyE2EOfflineInternal(selected, datasetSHA, arms, o.tokenEncoding, o.pricing, o.proxyProtocol, o.stream, o.goldenOnly, outWriter, false)
+		} else {
+			summary, err = runBenchmarkOfflineInternal(selected, datasetSHA, arms, o.tokenEncoding, o.pricing, "benchmark_offline_abcd", o.goldenOnly, outWriter, false)
+		}
+		if err != nil {
+			cleanupOutFile()
+			return fail(err)
 		}
 	} else {
 		if strings.TrimSpace(o.endpoint) == "" {
@@ -2344,41 +2361,54 @@ func benchmarkMainCLI(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return fail(err)
 		}
+		outFile = file
 		if o.mode == BenchmarkModeProxyE2E {
 			upstreamBase, upErr := validateEndpoint(o.consumerEndpoint)
 			if upErr != nil {
-				_ = file.Close()
-				_ = os.Remove(o.output)
+				cleanupOutFile()
 				return fail(fmt.Errorf("--consumer-endpoint invalid: %w", upErr))
 			}
 			upstreamBase = normalizeUpstreamBaseForProxy(upstreamBase)
-			summary, err = RunBenchmarkProxyE2E(o, upstreamBase, consumerKey, selected, datasetSHA, arms, file)
+			summary, err = runBenchmarkProxyE2EInternal(o, upstreamBase, consumerKey, selected, datasetSHA, arms, outFile, false)
 		} else {
 			consumerChatURL, chatErr := validateConsumerChatEndpoint(o.consumerEndpoint)
 			if chatErr != nil {
-				_ = file.Close()
-				_ = os.Remove(o.output)
+				cleanupOutFile()
 				return fail(chatErr)
 			}
-			summary, err = RunBenchmarkLive(o, consumerChatURL, consumerKey, selected, datasetSHA, arms, file)
+			summary, err = runBenchmarkLiveInternal(o, consumerChatURL, consumerKey, selected, datasetSHA, arms, outFile, false)
 		}
-		closeErr := file.Close()
-		if err != nil || closeErr != nil {
-			_ = os.Remove(o.output)
-			if err != nil {
-				return fail(err)
-			}
-			return fail(closeErr)
+		if err != nil {
+			cleanupOutFile()
+			return fail(err)
 		}
-		if o.goldenOnly {
-			summary.GoldenOnly = true
-			summary.HumanReviewCoverage.GoldenOnly = true
-		}
+	}
+
+	if o.goldenOnly {
+		summary.GoldenOnly = true
+		summary.HumanReviewCoverage.GoldenOnly = true
 	}
 
 	if o.enforceGates {
 		gateReport := EvaluateBenchmarkGates(summary, DefaultOfflineGateThresholds())
 		summary.RegressionGates = &gateReport
+	}
+
+	// R5-P2-09: Emit the single canonical finalized summary to JSONL AFTER mode-specific
+	// enrichment, golden-subset classification, and gate evaluation so JSONL and CLI match 100%.
+	if outFile != nil {
+		enc := json.NewEncoder(outFile)
+		enc.SetEscapeHTML(false)
+		wErr := enc.Encode(summary)
+		cErr := outFile.Close()
+		outFile = nil
+		if wErr != nil || cErr != nil {
+			_ = os.Remove(o.output)
+			if wErr != nil {
+				return fail(wErr)
+			}
+			return fail(cErr)
+		}
 	}
 
 	if o.markdownOut != "" {
