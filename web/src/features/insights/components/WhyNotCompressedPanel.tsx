@@ -1,8 +1,24 @@
 import { HelpCircle } from 'lucide-react';
 import type { WhyNotCompressedItem } from '../../../api/types';
 import EmptyState from '../../../components/ui/EmptyState';
+import StatusTag, { type StatusTone } from '../../../components/ui/StatusTag';
 import { explainReason } from '../../../shared/formatting/reasons';
 import { formatCompactTokens } from '../../../shared/formatting/tokens';
+
+function barToneClass(tone: StatusTone): string {
+  switch (tone) {
+    case 'error':
+      return 'bg-[var(--status-error)]';
+    case 'warn':
+      return 'bg-[var(--status-warn)]';
+    case 'degraded':
+      return 'bg-[var(--status-degraded)]';
+    case 'cache':
+      return 'bg-[var(--status-cache)]';
+    default:
+      return 'bg-[var(--accent-primary)]';
+  }
+}
 
 export interface WhyNotCompressedPanelProps {
   items?: WhyNotCompressedItem[];
@@ -39,10 +55,10 @@ export default function WhyNotCompressedPanel({ items = [] }: WhyNotCompressedPa
               const info = explainReason({ reason_code: item.code, reason_label: item.label });
               const widthPct = maxShare > 0 ? Math.max(4, (item.share_pct / maxShare) * 100) : 0;
               return (
-                <div key={item.code} className="space-y-1">
+                <div key={item.code} data-reason-code={info.code} className="space-y-1">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div className="flex min-w-0 items-center gap-2">
-                      <span className="font-medium text-[var(--text-primary)]">{info.label}</span>
+                      <StatusTag tone={info.tone} label={info.label} />
                       <span className="hidden truncate text-[var(--text-muted)] sm:inline">
                         {info.explanation}
                       </span>
@@ -59,7 +75,7 @@ export default function WhyNotCompressedPanel({ items = [] }: WhyNotCompressedPa
                   </div>
                   <div className="h-2 w-full overflow-hidden rounded-[2px] bg-[var(--bg-inset)]">
                     <div
-                      className="h-full rounded-[2px] bg-[var(--accent-primary)] transition-[width] duration-200"
+                      className={`h-full rounded-[2px] transition-[width] duration-200 ${barToneClass(info.tone)}`}
                       style={{ width: `${widthPct.toFixed(1)}%` }}
                     />
                   </div>

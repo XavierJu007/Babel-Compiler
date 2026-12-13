@@ -58,13 +58,27 @@ export interface DataCoverage {
   contains_legacy_v1_data: boolean;
 }
 
+export interface PersistenceStoreHealth {
+  status: 'ok' | 'degraded' | 'error' | string;
+  load_error?: string;
+  write_error?: string;
+  last_load_at?: string;
+  last_write_at?: string;
+  failed_reads: number;
+  failed_writes: number;
+}
+
 export interface PersistenceHealth {
   status: 'ok' | 'degraded' | 'error' | string;
   last_success_at?: string;
   last_attempt_at?: string;
+  failed_reads?: number;
   failed_writes: number;
+  load_error?: string;
+  write_error?: string;
   last_error?: string;
   pending_events: number;
+  stores?: Record<string, PersistenceStoreHealth>;
 }
 
 export interface BlockReason {
@@ -238,6 +252,15 @@ export interface TestProxyRequest {
   dry_run?: boolean;
 }
 
+export interface ValidationAttempt {
+  attempt: number;
+  method: string;
+  status: 'passed' | 'failed' | 'repaired' | string;
+  duration_ms?: number;
+  detail?: string;
+  issues?: string[];
+}
+
 export interface StageTiming {
   name: string;
   label: string;
@@ -247,6 +270,15 @@ export interface StageTiming {
   method?: string;
   detail?: string;
   evidence?: string[];
+  attempts?: ValidationAttempt[];
+  final_disposition?:
+    | 'adopted'
+    | 'adopted_after_repair'
+    | 'fallback_original'
+    | 'dry_run_would_adopt'
+    | 'reused_validation'
+    | 'not_applicable'
+    | string;
 }
 
 export interface ProbeStage {
@@ -531,6 +563,8 @@ export interface ProxySpeedSummary {
   skip_non_prose: boolean;
   local_fast_path: boolean;
   warmup_workers: number;
+  warmup_in_flight?: number;
+  warmup_queue_depth?: number;
   default_domains: string[];
   tool_result_keep_recent: number;
 }
@@ -623,8 +657,14 @@ export interface ProxyROISummary {
   // v2.2 honest scope, breakdown & metering quality additions
   scope?: 'session' | 'ledger' | string;
   requests?: number;
+  received_requests?: number;
+  completed_requests?: number;
+  successful_requests?: number;
+  metered_requests?: number;
   adopted_requests?: number;
   passthrough_requests?: number;
+  dry_run_requests?: number;
+  failed_requests?: number;
   cost_breakdown?: OperatingCostBreakdown;
   metering_quality?: MeteringQuality;
 }
@@ -654,11 +694,14 @@ export interface RequestMetering {
   precision: 'exact' | 'mixed' | 'estimated' | string;
   metering_quality?: MeteringQuality;
   pricing_basis?: string;
+  pricing_available?: boolean;
   pricing_snapshot?: PricingSnapshot;
   gross_saved_usd: number;
   compiler_cost_usd: number;
   validator_cost_usd: number;
   net_saved_usd: number;
+  potential_gross_saved_usd?: number | null;
+  potential_net_saved_usd?: number | null;
 }
 
 export interface ProxyLog {
@@ -805,6 +848,7 @@ export interface ProxyLogsResponse {
   effective_policy?: ProxySpeedSummary;
   override_sources?: Record<string, string>;
   policy_revision?: number;
+  persistence_health?: PersistenceHealth;
   dry_run_lab?: DryRunLabSummary;
   redact_enabled: boolean;
   circuit: CircuitStatus;
@@ -1081,6 +1125,7 @@ export interface SavingsBreakdowns {
     exact_requests: number;
     estimated_requests: number;
   };
+  unattributed_operating_cost_usd?: number;
 }
 
 export interface WhyNotCompressedItem {
@@ -1134,6 +1179,9 @@ export interface LedgerEntry {
   validator_cost_usd: number;
   upstream_cache_saved_usd?: number;
   net_saved_usd: number;
+  pricing_available?: boolean;
+  potential_gross_saved_usd?: number | null;
+  potential_net_saved_usd?: number | null;
   precision?: 'exact' | 'estimated' | string;
 }
 

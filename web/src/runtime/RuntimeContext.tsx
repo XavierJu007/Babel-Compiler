@@ -12,6 +12,22 @@ import {
   type RuntimeState,
 } from './types';
 
+export type RuntimePolicyOptimisticPatch = Partial<
+  Pick<
+    ProxyLogsResponse,
+    | 'proxy_speed'
+    | 'proxy_mode'
+    | 'policy_mode'
+    | 'experiment_state'
+    | 'strategy_preset'
+    | 'configured_preset'
+    | 'effective_policy'
+    | 'override_sources'
+    | 'policy_revision'
+    | 'circuit'
+  >
+>;
+
 export interface RuntimeContextValue extends RuntimeState {
   isProvided: boolean;
   isOffline: boolean;
@@ -19,9 +35,20 @@ export interface RuntimeContextValue extends RuntimeState {
   authRevision: number;
   refreshHealth: () => Promise<boolean>;
   reconnect: () => Promise<boolean>;
-  syncFromLogsSnapshot: (snapshot: ProxyLogsResponse, fetchedAt?: number) => void;
+  syncFromLogsSnapshot: (snapshot: ProxyLogsResponse, fetchedAt?: number) => boolean;
+  patchRuntimePolicy: (patch: RuntimePolicyOptimisticPatch) => void;
   reportConnectivityFailure: (reason?: string) => void;
   bumpAuthRevision: () => void;
+}
+
+export function isServerTimestampOlder(candidateUnix?: number, currentUnix?: number | null): boolean {
+  return (
+    typeof candidateUnix === 'number' &&
+    candidateUnix > 0 &&
+    typeof currentUnix === 'number' &&
+    currentUnix > 0 &&
+    candidateUnix < currentUnix
+  );
 }
 
 const DEFAULT_RUNTIME: RuntimeContextValue = {
@@ -38,12 +65,14 @@ const DEFAULT_RUNTIME: RuntimeContextValue = {
   staleSeconds: 0,
   error: null,
   health: null,
+  logsSnapshot: null,
   isOffline: false,
   reconnecting: false,
   authRevision: 0,
   refreshHealth: async () => true,
   reconnect: async () => true,
-  syncFromLogsSnapshot: () => {},
+  syncFromLogsSnapshot: () => true,
+  patchRuntimePolicy: () => {},
   reportConnectivityFailure: () => {},
   bumpAuthRevision: () => {},
 };
@@ -88,6 +117,7 @@ export function RuntimeProvider({
 }: RuntimeProviderProps) {
   const { lowPower } = useLowPower();
   const [health, setHealth] = useState<HealthResponse | null>(initialHealth);
+  const [logsSnapshot, setLogsSnapshot] = useState<ProxyLogsResponse | null>(null);
   const [connection, setConnection] = useState<ConnectionState>(
     initialHealth ? deriveConnectionFromHealth(initialHealth) : 'connecting',
   );
@@ -107,8 +137,17 @@ export function RuntimeProvider({
   lastUpdatedAtRef.current = lastUpdatedAt;
   const healthFetchedAtRef = useRef<number | null>(healthFetchedAt);
   healthFetchedAtRef.current = healthFetchedAt;
+  const logsSnapshotFetchedAtRef = useRef<number | null>(logsSnapshotFetchedAt);
+  logsSnapshotFetchedAtRef.current = logsSnapshotFetchedAt;
+  const lastAcceptedServerTimeRef = useRef<number | null>(
+    typeof initialHealth?.server_time_unix === 'number' && initialHealth.server_time_unix > 0
+      ? initialHealth.server_time_unix
+      : null,
+  );
   const healthRef = useRef<HealthResponse | null>(health);
   healthRef.current = health;
+  const logsSnapshotRef = useRef<ProxyLogsResponse | null>(logsSnapshot);
+  logsSnapshotRef.current = logsSnapshot;
   const connectionRef = useRef<ConnectionState>(connection);
   connectionRef.current = connection;
 
@@ -121,11 +160,22 @@ export function RuntimeProvider({
     try {
       const data = await apiClient.healthz(controller.signal);
       if (controller.signal.aborted || seq !== seqRef.current) return false;
+      const wasOffline = connectionRef.current === 'offline';
+      // A-P2-07: Single acceptance authority — reject out-of-order older /healthz while online.
+      if (!wasOffline && isServerTimestampOlder(data.server_time_unix, lastAcceptedServerTimeRef.current)) {
+        return false;
+      }
       const now = Date.now();
       const nextConn = deriveConnectionFromHealth(data);
+      if (typeof data.server_time_unix === 'number' && data.server_time_unix > 0) {
+        lastAcceptedServerTimeRef.current = wasOffline
+          ? data.server_time_unix
+          : Math.max(lastAcceptedServerTimeRef.current ?? 0, data.server_time_unix);
+      }
       healthRef.current = data;
       connectionRef.current = nextConn;
       healthFetchedAtRef.current = now;
+      lastUpdatedAtRef.current = now;
       setHealth(data);
       setConnection(nextConn);
       setHealthFetchedAt(now);
@@ -158,26 +208,37 @@ export function RuntimeProvider({
     }
   }, [refreshHealth]);
 
-  const syncFromLogsSnapshot = useCallback((snapshot: ProxyLogsResponse, fetchedAt?: number) => {
-    // Authoritative P1-02 guard: once /healthz or a network failure marks the server offline,
+  const syncFromLogsSnapshot = useCallback((snapshot: ProxyLogsResponse, fetchedAt?: number): boolean => {
+    // Authoritative P1-02 / A-P2-07 guard: once /healthz or a network failure marks the server offline,
     // an older in-flight /api/logs response resolving slightly later must NEVER flip the UI
     // back to "online". Only a fresh /healthz check (refreshHealth / reconnect) recovers from offline.
     if (connectionRef.current === 'offline') {
-      return;
+      return false;
     }
     const now = typeof fetchedAt === 'number' && Number.isFinite(fetchedAt) ? fetchedAt : Date.now();
     const prev = healthRef.current;
 
-    // P1-02 online freshness guard: never let an older /api/logs snapshot clobber a newer /healthz response.
-    if (
-      prev?.server_time_unix &&
-      snapshot.server_time_unix &&
-      snapshot.server_time_unix < prev.server_time_unix
-    ) {
-      return;
+    const currentServerTime =
+      lastAcceptedServerTimeRef.current ??
+      (typeof prev?.server_time_unix === 'number' && prev.server_time_unix > 0 ? prev.server_time_unix : null);
+    const snapServerTime =
+      typeof snapshot.server_time_unix === 'number' && snapshot.server_time_unix > 0
+        ? snapshot.server_time_unix
+        : null;
+
+    // A-P2-07 single snapshot acceptance authority:
+    // 1. Strictly older server_time_unix is ALWAYS rejected (even if received later locally).
+    if (isServerTimestampOlder(snapServerTime ?? undefined, currentServerTime)) {
+      return false;
     }
-    if (healthFetchedAtRef.current !== null && now < healthFetchedAtRef.current) {
-      return;
+    // 2. When server timestamps are equal or absent, never accept a snapshot fetched earlier than the latest accepted source.
+    if (snapServerTime === null || currentServerTime === null || snapServerTime === currentServerTime) {
+      if (healthFetchedAtRef.current !== null && now < healthFetchedAtRef.current) {
+        return false;
+      }
+      if (logsSnapshotFetchedAtRef.current !== null && now < logsSnapshotFetchedAtRef.current) {
+        return false;
+      }
     }
 
     const next: HealthResponse = prev
@@ -193,6 +254,7 @@ export function RuntimeProvider({
           effective_policy: snapshot.effective_policy ?? prev.effective_policy,
           override_sources: snapshot.override_sources ?? prev.override_sources,
           policy_revision: snapshot.policy_revision ?? prev.policy_revision,
+          persistence_health: snapshot.persistence_health ?? prev.persistence_health,
           circuit: snapshot.circuit ?? prev.circuit,
           concurrency: snapshot.concurrency ?? prev.concurrency,
           adaptive_concurrency: snapshot.adaptive_concurrency ?? prev.adaptive_concurrency,
@@ -219,6 +281,7 @@ export function RuntimeProvider({
           effective_policy: snapshot.effective_policy,
           override_sources: snapshot.override_sources,
           policy_revision: snapshot.policy_revision,
+          persistence_health: snapshot.persistence_health,
           circuit: snapshot.circuit,
           concurrency: snapshot.concurrency,
           adaptive_concurrency: snapshot.adaptive_concurrency,
@@ -250,14 +313,45 @@ export function RuntimeProvider({
           cache: { entries: 0, bytes: 0 },
         };
 
+    if (snapServerTime !== null) {
+      lastAcceptedServerTimeRef.current = Math.max(lastAcceptedServerTimeRef.current ?? 0, snapServerTime);
+    }
+    const nextConn = deriveConnectionFromHealth(next);
     healthRef.current = next;
+    logsSnapshotRef.current = snapshot;
+    logsSnapshotFetchedAtRef.current = now;
+    lastUpdatedAtRef.current = now;
+    connectionRef.current = nextConn;
+    setLogsSnapshot(snapshot);
     setLogsSnapshotFetchedAt(now);
     setActiveDataSource('logs');
     setLastUpdatedAt(now);
     setStaleSeconds(0);
     setError(null);
     setHealth(next);
-    setConnection((curr) => (curr === 'offline' ? curr : deriveConnectionFromHealth(next)));
+    setConnection((curr) => (curr === 'offline' ? curr : nextConn));
+    return true;
+  }, []);
+
+  const patchRuntimePolicy = useCallback((patch: RuntimePolicyOptimisticPatch) => {
+    const prevHealth = healthRef.current;
+    if (prevHealth) {
+      const nextHealth: HealthResponse = {
+        ...prevHealth,
+        ...patch,
+      };
+      healthRef.current = nextHealth;
+      setHealth(nextHealth);
+    }
+    const prevSnap = logsSnapshotRef.current;
+    if (prevSnap) {
+      const nextSnap: ProxyLogsResponse = {
+        ...prevSnap,
+        ...patch,
+      };
+      logsSnapshotRef.current = nextSnap;
+      setLogsSnapshot(nextSnap);
+    }
   }, []);
 
   const reportConnectivityFailure = useCallback((reason?: string) => {
@@ -351,12 +445,14 @@ export function RuntimeProvider({
       staleSeconds,
       error,
       health,
+      logsSnapshot,
       isOffline,
       reconnecting,
       authRevision,
       refreshHealth,
       reconnect,
       syncFromLogsSnapshot,
+      patchRuntimePolicy,
       reportConnectivityFailure,
       bumpAuthRevision,
     }),
@@ -371,7 +467,9 @@ export function RuntimeProvider({
       healthFetchedAt,
       isOffline,
       lastUpdatedAt,
+      logsSnapshot,
       logsSnapshotFetchedAt,
+      patchRuntimePolicy,
       policy,
       reconnect,
       reconnecting,

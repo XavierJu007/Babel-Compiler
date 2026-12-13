@@ -1,4 +1,10 @@
-import type { CompilerRuntimeStatus, HealthResponse, PolicyMode, StrategyPresetId } from '../api/types';
+import type {
+  CompilerRuntimeStatus,
+  HealthResponse,
+  PolicyMode,
+  ProxyLogsResponse,
+  StrategyPresetId,
+} from '../api/types';
 
 export type ConnectionState = 'connecting' | 'online' | 'degraded' | 'offline';
 export type RuntimeDataSource = 'health' | 'logs' | null;
@@ -16,6 +22,7 @@ export interface RuntimeState {
   staleSeconds: number;
   error: string | null;
   health: HealthResponse | null;
+  logsSnapshot: ProxyLogsResponse | null;
 }
 
 export function deriveCompilerStatus(health: HealthResponse | null): CompilerRuntimeStatus {

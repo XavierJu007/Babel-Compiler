@@ -97,10 +97,17 @@ export default function StorageSettings({
             </div>
             {cachePath && <div className="mt-1 truncate text-[var(--text-muted)]">{cachePath}</div>}
             {persistenceHealth && persistenceHealth.status !== 'ok' && (
-              <div className="mt-1 text-[var(--status-warn)]">
-                账本落盘失败 {persistenceHealth.failed_writes} 次 · 上次成功：
-                {persistenceHealth.last_success_at || '尚无记录'}
-                {persistenceHealth.last_error ? ` · ${persistenceHealth.last_error}` : ''}
+              <div className="mt-1 space-y-0.5 text-[var(--status-warn)]">
+                <div>
+                  {(persistenceHealth.failed_reads ?? 0) > 0 && `读取失败 ${persistenceHealth.failed_reads} 次 · `}
+                  {persistenceHealth.failed_writes > 0 && `写入失败 ${persistenceHealth.failed_writes} 次 · `}
+                  上次成功：{persistenceHealth.last_success_at || '尚无记录'}
+                </div>
+                {persistenceHealth.load_error && <div>读取错误：{persistenceHealth.load_error}</div>}
+                {persistenceHealth.write_error && <div>写入错误：{persistenceHealth.write_error}</div>}
+                {!persistenceHealth.load_error && !persistenceHealth.write_error && persistenceHealth.last_error && (
+                  <div>原因：{persistenceHealth.last_error}</div>
+                )}
               </div>
             )}
           </div>

@@ -33,7 +33,7 @@ export interface LiveRequestListProps {
   authRevision: number;
   refreshSignal?: number;
   compactMobileLimit?: number;
-  onSnapshot?: (snapshot: ProxyLogsResponse) => void;
+  onSnapshot?: (snapshot: ProxyLogsResponse) => boolean | void;
   onOpenHistory?: () => void;
 }
 
@@ -57,7 +57,7 @@ export default function LiveRequestList({
   onOpenHistory,
 }: LiveRequestListProps) {
   const { pushToast } = useToast();
-  const { isOffline, stale } = useRuntime();
+  const { isOffline, stale, isProvided, syncFromLogsSnapshot } = useRuntime();
 
   const [filterKey, setFilterKey] = useState<LogFilterKey>('all');
   const [protocolKey, setProtocolKey] = useState<LogProtocolKey>('all');
@@ -87,6 +87,21 @@ export default function LiveRequestList({
     [filterKey],
   );
 
+  // A-P2-07: Single snapshot acceptance authority — reject stale out-of-order /api/logs responses
+  // BEFORE updating LiveRequestList state so older responses never overwrite newer logs or metrics.
+  const acceptLogsSnapshot = useCallback(
+    (data: ProxyLogsResponse): boolean => {
+      if (onSnapshot) {
+        return onSnapshot(data) !== false;
+      }
+      if (isProvided) {
+        return syncFromLogsSnapshot(data, Date.now());
+      }
+      return true;
+    },
+    [isProvided, onSnapshot, syncFromLogsSnapshot],
+  );
+
   // P2-01: Pass `protocol` as an independent server-side query param!
   // Never post-filter paginated slices on the client.
   const logsQuery = useServerQuery<ProxyLogsResponse>({
@@ -105,7 +120,7 @@ export default function LiveRequestList({
     deps: [activeApiFilter, protocolKey, searchQuery, page, authRevision, refreshSignal],
     pollIntervalMs: POLL_INTERVAL_MS,
     paused: pollingPaused || isOffline,
-    onSuccess: onSnapshot,
+    acceptResult: acceptLogsSnapshot,
   });
 
   useEffect(() => {
@@ -503,11 +518,14 @@ export default function LiveRequestList({
                     {log.client_name || log.protocol || 'unknown'}
                   </span>
                   <StatusTag tone={meta.tone} label={meta.label} />
-                  {!reasonInfo.adopted && (
-                    <span className="truncate text-xs text-[var(--text-muted)]" title={reasonInfo.detail}>
-                      {reasonInfo.shortLabel}
-                    </span>
-                  )}
+                  {!reasonInfo.adopted &&
+                    (reasonInfo.tone !== 'neutral' && reasonInfo.shortLabel !== meta.label ? (
+                      <StatusTag tone={reasonInfo.tone} label={reasonInfo.shortLabel} title={reasonInfo.detail} />
+                    ) : (
+                      <span className="truncate text-xs text-[var(--text-muted)]" title={reasonInfo.detail}>
+                        {reasonInfo.shortLabel}
+                      </span>
+                    ))}
                   {log.upstream_model && (
                     <span className="hidden font-mono text-xs text-[var(--text-faint)] lg:inline">
                       {log.upstream_model}
