@@ -558,7 +558,19 @@ func handleTestProxy(w http.ResponseWriter, r *http.Request) {
 	upstreamForwarded := false
 	upstreamStatus := 0
 	callerKey := strings.TrimSpace(req.UpstreamAPIKey)
-	if upstreamConfigured && callerKey != "" && !isEnvSecretRef(callerKey) {
+	if isEnvSecretRef(callerKey) {
+		_ = json.NewEncoder(w).Encode(proxyChainTestResponse{
+			OK:                 false,
+			TestKind:           "proxy",
+			Protocol:           string(kind),
+			UpstreamConfigured: upstreamConfigured,
+			TargetURL:          sanitizeURLCredentialsForDisplay(targetURL),
+			Model:              model,
+			Detail:             "代理测试不允许传入 env:VAR 引用，请直接提供临时明文 Key 或留空仅测本地压缩与路由",
+		})
+		return
+	}
+	if upstreamConfigured && callerKey != "" {
 		tFwd := time.Now()
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()

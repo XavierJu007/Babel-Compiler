@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"strings"
 )
 
@@ -81,25 +82,25 @@ func supportedStrategyPresets() []StrategyPresetSpec {
 	}
 }
 
-func applyStrategyPresetToRuntime(preset string) error {
+func buildStrategyPresetPatch(preset string) (proxyPolicyPatch, bool, error) {
 	norm := normalizeStrategyPreset(preset)
 	if err := validateStrategyPreset(norm); err != nil {
-		return err
+		return proxyPolicyPatch{}, false, err
 	}
 	boolPtr := func(v bool) *bool { return &v }
 	strPtr := func(v string) *string { return &v }
 	switch norm {
 	case StrategyPresetLocalOnly:
-		return updateProxyPolicy(proxyPolicyPatch{
+		return proxyPolicyPatch{
 			LocalFastPath:            boolPtr(true),
 			AsyncWarmup:              boolPtr(false),
 			SkipCacheControl:         boolPtr(true),
 			CompressToolResults:      boolPtr(true),
 			CompressToolDescriptions: boolPtr(false),
 			ToolResultDistill:        strPtr("off"),
-		})
+		}, true, nil
 	case StrategyPresetBalanced:
-		return updateProxyPolicy(proxyPolicyPatch{
+		return proxyPolicyPatch{
 			LocalFastPath:            boolPtr(true),
 			AsyncWarmup:              boolPtr(true),
 			SkipCacheControl:         boolPtr(true),
@@ -108,8 +109,50 @@ func applyStrategyPresetToRuntime(preset string) error {
 			CompressToolDescriptions: boolPtr(false),
 			ToolResultDistill:        strPtr("epoch"),
 			CompileBudget:            strPtr("5s"),
-		})
+		}, true, nil
 	default:
-		return nil
+		return proxyPolicyPatch{}, false, nil
 	}
+}
+
+func applyStrategyPresetToRuntime(preset string) error {
+	patch, ok, err := buildStrategyPresetPatch(preset)
+	if err != nil || !ok {
+		return err
+	}
+	return updateProxyPolicy(patch)
+}
+
+// applyStrategyPresetOnStartup applies a saved profile strategy preset while honoring
+// explicit BABEL_PROXY_* environment variable overrides.
+func applyStrategyPresetOnStartup(preset string) error {
+	patch, ok, err := buildStrategyPresetPatch(preset)
+	if err != nil || !ok {
+		return err
+	}
+	if _, set := os.LookupEnv("BABEL_PROXY_LOCAL_FAST"); set {
+		patch.LocalFastPath = nil
+	}
+	if _, set := os.LookupEnv("BABEL_PROXY_ASYNC_WARMUP"); set {
+		patch.AsyncWarmup = nil
+	}
+	if _, set := os.LookupEnv("BABEL_PROXY_SKIP_CACHE_CONTROL"); set {
+		patch.SkipCacheControl = nil
+	}
+	if _, set := os.LookupEnv("BABEL_PROXY_COMPRESS_TOOL_RESULTS"); set {
+		patch.CompressToolResults = nil
+	}
+	if _, set := os.LookupEnv("BABEL_PROXY_AUTO_REPAIR_LITERALS"); set {
+		patch.AutoRepairLiterals = nil
+	}
+	if _, set := os.LookupEnv("BABEL_PROXY_COMPRESS_TOOL_DESCRIPTIONS"); set {
+		patch.CompressToolDescriptions = nil
+	}
+	if _, set := os.LookupEnv("BABEL_PROXY_TOOL_RESULT_DISTILL"); set {
+		patch.ToolResultDistill = nil
+	}
+	if _, set := os.LookupEnv("BABEL_PROXY_COMPILE_BUDGET"); set {
+		patch.CompileBudget = nil
+	}
+	return updateProxyPolicy(patch)
 }

@@ -363,30 +363,43 @@ func proxyROISummaryForProfile(p Profile) map[string]any {
 		return math.Round(v*1e6) / 1e6
 	}
 
-	// Pull request-time ledger totals when populated so historical USD is never
-	// retroactively distorted by later profile pricing edits.
+	// Pull request-time ledger totals as ONE consistent set (numerator, denominator, and USD)
+	// so persisted ledger data across restarts never mixes ledger denominators with zeroed session numerators,
+	// while unit tests poking proxyMetrics directly without ledger entries stay unaffected.
 	lFullOrig, lFullSent, lAdoptedOrig, lAdoptedSaved,
 		lReqs, lPassReqs,
-		_, _, _, _,
+		lCompIn, lCompOut, lValIn, lValOut,
 		lGrossUSD, lCompUSD, lValUSD, lCacheUSD,
 		lExact, lEst, lAnyPricing := costLedger.TotalsSnapshot()
 
-	if lFullOrig > int64(fullOrig) {
+	useLedgerTotals := lReqs > 0 && lFullOrig >= int64(fullOrig) && lAdoptedSaved >= int64(adoptedSaved)
+	if useLedgerTotals {
 		fullOrig = uint64(lFullOrig)
 		fullSent = uint64(lFullSent)
-	}
-	if lAdoptedOrig > int64(adoptedOrig) {
 		adoptedOrig = uint64(lAdoptedOrig)
+		adoptedSaved = uint64(lAdoptedSaved)
+		if totalLedgerIn := uint64(lCompIn + lValIn); totalLedgerIn > compIn {
+			compIn = totalLedgerIn
+			pureCompIn = uint64(lCompIn)
+			valIn = uint64(lValIn)
+		}
+		if totalLedgerOut := uint64(lCompOut + lValOut); totalLedgerOut > compOut {
+			compOut = totalLedgerOut
+			pureCompOut = uint64(lCompOut)
+			valOut = uint64(lValOut)
+		}
+		compTotal = compIn + compOut
+		netSaved = int64(adoptedSaved) - int64(compTotal)
 	}
 
-	pricingConfigured := p.CompilerInputUSDPer1M > 0 || p.CompilerOutputUSDPer1M > 0 || p.ConsumerInputUSDPer1M > 0 || lAnyPricing
+	pricingConfigured := p.CompilerInputUSDPer1M > 0 || p.CompilerOutputUSDPer1M > 0 || p.ConsumerInputUSDPer1M > 0 || (useLedgerTotals && lAnyPricing)
 	rawCompilerCostUSD := (float64(pureCompIn)*p.CompilerInputUSDPer1M + float64(pureCompOut)*p.CompilerOutputUSDPer1M) / 1e6
 	rawValidatorCostUSD := (float64(valIn)*p.CompilerInputUSDPer1M + float64(valOut)*p.CompilerOutputUSDPer1M) / 1e6
 	rawGrossSavedUSD := float64(adoptedSaved) * p.ConsumerInputUSDPer1M / 1e6
 	rawUpstreamCacheSavedUSD := float64(upstreamCached) * p.ConsumerInputUSDPer1M * p.CacheReadDiscount / 1e6
 
 	pricingBasis := "profile_estimate"
-	if lAnyPricing && (lReqs > 0 || lCompUSD > 0 || lValUSD > 0) && lAdoptedSaved == int64(adoptedSaved) {
+	if useLedgerTotals && lAnyPricing {
 		rawGrossSavedUSD = lGrossUSD
 		rawCompilerCostUSD = lCompUSD
 		rawValidatorCostUSD = lValUSD
@@ -421,7 +434,7 @@ func proxyROISummaryForProfile(p Profile) map[string]any {
 		hitOnlyRate = telemetry.RoundPct(float64(adoptedSaved) / float64(adoptedOrig) * 100)
 	}
 	passthroughRatio := 0.0
-	if lReqs > 0 {
+	if useLedgerTotals {
 		passthroughRatio = telemetry.RoundPct(float64(lPassReqs) / float64(lReqs) * 100)
 	} else {
 		adoptedCnt := proxyMetrics.adoptedTotal.Load()
@@ -440,12 +453,14 @@ func proxyROISummaryForProfile(p Profile) map[string]any {
 		measurementKind = "estimated"
 	}
 	meteringPrecision := measurementKind
-	if lExact > 0 && lEst > 0 {
-		meteringPrecision = "mixed"
-	} else if lExact > 0 {
-		meteringPrecision = "exact"
-	} else if lEst > 0 {
-		meteringPrecision = "estimated"
+	if useLedgerTotals {
+		if lExact > 0 && lEst > 0 {
+			meteringPrecision = "mixed"
+		} else if lExact > 0 {
+			meteringPrecision = "exact"
+		} else if lEst > 0 {
+			meteringPrecision = "estimated"
+		}
 	}
 
 	return map[string]any{

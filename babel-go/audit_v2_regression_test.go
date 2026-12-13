@@ -505,3 +505,267 @@ func TestAuditV2_DryRunLabInspectorAndStrategyPresets(t *testing.T) {
 		t.Fatalf("enable_compression did not turn off dry_run: code=%d dryRun=%v", enRec.Code, snapshotProxyPolicy().DryRun)
 	}
 }
+
+func TestAuditV2_Verifier15_PersistedLedgerRestartConsistency(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+
+	now := time.Now()
+	pricing := telemetry.PricingSnapshot{
+		ConsumerInputUSDPer1M:  10.0,
+		CompilerInputUSDPer1M:  1.0,
+		CompilerOutputUSDPer1M: 2.0,
+		CacheReadDiscount:      0.9,
+		Configured:             true,
+	}
+	telemetryBus.EmitRequestCompleted(telemetry.RequestCompleted{
+		RequestID:             "req-restart-1",
+		Timestamp:             now,
+		Protocol:              "openai",
+		ClientName:            "Codex CLI",
+		UpstreamModel:         "gpt-4o",
+		UpstreamStatus:        200,
+		UpstreamOK:            true,
+		Outcome:               "adopted",
+		Mode:                  "live",
+		OriginalTokens:        1000,
+		SentTokens:            600,
+		SavedTokens:           400,
+		CompilerInputTokens:   50,
+		CompilerOutputTokens:  20,
+		ValidatorInputTokens:  30,
+		ValidatorOutputTokens: 10,
+		PricingSnapshot:       pricing,
+		ExactMetering:         true,
+	})
+	telemetryBus.EmitRequestCompleted(telemetry.RequestCompleted{
+		RequestID:       "req-restart-2",
+		Timestamp:       now.Add(time.Second),
+		Protocol:        "openai",
+		ClientName:      "Codex CLI",
+		UpstreamModel:   "gpt-4o",
+		UpstreamStatus:  200,
+		UpstreamOK:      true,
+		Outcome:         "passthrough",
+		Mode:            "live",
+		OriginalTokens:  500,
+		SentTokens:      500,
+		SavedTokens:     0,
+		PricingSnapshot: pricing,
+		ExactMetering:   true,
+	})
+	saveCostLedger()
+
+	// Simulate process restart: zero in-memory proxyMetrics and reload persisted ledger from disk.
+	proxyMetrics.adoptedSavedTokensTotal.Store(0)
+	proxyMetrics.adoptedOrigTokensTotal.Store(0)
+	proxyMetrics.totalOrigTokensTotal.Store(0)
+	proxyMetrics.totalSentTokensTotal.Store(0)
+	proxyMetrics.compilerPromptTokensTotal.Store(0)
+	proxyMetrics.compilerCompletionTokensTotal.Store(0)
+	proxyMetrics.validatorPromptTokensTotal.Store(0)
+	proxyMetrics.validatorCompletionTokensTotal.Store(0)
+	proxyMetrics.adoptedTotal.Store(0)
+	proxyMetrics.passthroughTotal.Store(0)
+	_ = costLedger.Reset()
+	loadCostLedger()
+
+	// Query ROI with mutated profile pricing ($500/1M) to verify ledger numerator/denominator/USD stay consistent.
+	roi := proxyROISummaryForProfile(Profile{
+		Name:                  "restart",
+		TokenEncoding:         "o200k_base",
+		ConsumerInputUSDPer1M: 500.0,
+	})
+
+	if got := roi["adopted_saved_tokens"]; got != uint64(400) {
+		t.Fatalf("adopted_saved_tokens=%v, want 400", got)
+	}
+	if got := roi["proxy_full_orig_tokens"]; got != uint64(1500) {
+		t.Fatalf("proxy_full_orig_tokens=%v, want 1500", got)
+	}
+	if got := roi["proxy_full_sent_tokens"]; got != uint64(1100) {
+		t.Fatalf("proxy_full_sent_tokens=%v, want 1100", got)
+	}
+	if got := roi["proxy_adopted_orig_tokens"]; got != uint64(1000) {
+		t.Fatalf("proxy_adopted_orig_tokens=%v, want 1000", got)
+	}
+	if got, _ := roi["full_traffic_savings_rate_pct"].(float64); math.Abs(got-26.67) > 0.02 {
+		t.Fatalf("full_traffic_savings_rate_pct=%v, want ~26.67", got)
+	}
+	if got, _ := roi["hit_only_compression_rate_pct"].(float64); math.Abs(got-40.0) > 0.01 {
+		t.Fatalf("hit_only_compression_rate_pct=%v, want 40.0", got)
+	}
+	if got, _ := roi["passthrough_ratio_pct"].(float64); math.Abs(got-50.0) > 0.01 {
+		t.Fatalf("passthrough_ratio_pct=%v, want 50.0", got)
+	}
+	if got := roi["compiler_input_tokens"]; got != uint64(80) {
+		t.Fatalf("compiler_input_tokens=%v, want 80", got)
+	}
+	if got := roi["validator_input_tokens"]; got != uint64(30) {
+		t.Fatalf("validator_input_tokens=%v, want 30", got)
+	}
+	if got := roi["pricing_snapshot_basis"]; got != "request_time_ledger" {
+		t.Fatalf("pricing_snapshot_basis=%v, want request_time_ledger", got)
+	}
+	if got, _ := roi["consumer_gross_saved_usd"].(float64); math.Abs(got-0.004) > 1e-6 {
+		t.Fatalf("consumer_gross_saved_usd=%v, want 0.004 (request-time $10/1M)", got)
+	}
+}
+
+func TestAuditV2_Verifier15_StartupStrategyPresetSyncAndPrecedence(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "preset-boot",
+		Profiles: map[string]Profile{
+			"preset-boot": {
+				Name:           "preset-boot",
+				StrategyPreset: StrategyPresetLocalOnly,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Saved local_only preset must apply on server startup.
+	_, shutdown1, _, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr: "127.0.0.1:0",
+		Quiet:         true,
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer(1): %v", err)
+	}
+	pol1 := snapshotProxyPolicy()
+	shutdown1()
+	if pol1.AsyncWarmup || pol1.ToolResultDistill != "off" {
+		t.Fatalf("saved local_only preset not synced at startup: async_warmup=%v tool_result_distill=%q", pol1.AsyncWarmup, pol1.ToolResultDistill)
+	}
+
+	// 2. Explicit env var must override saved strategy preset.
+	t.Setenv("BABEL_PROXY_ASYNC_WARMUP", "1")
+	_, shutdown2, _, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr: "127.0.0.1:0",
+		Quiet:         true,
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer(2): %v", err)
+	}
+	pol2 := snapshotProxyPolicy()
+	shutdown2()
+	if !pol2.AsyncWarmup {
+		t.Fatalf("expected BABEL_PROXY_ASYNC_WARMUP=1 to override saved local_only preset")
+	}
+
+	// 3. Explicit CLI option must override both env var and saved preset.
+	falseVal := false
+	_, shutdown3, _, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr: "127.0.0.1:0",
+		Quiet:         true,
+		AsyncWarmup:   &falseVal,
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer(3): %v", err)
+	}
+	pol3 := snapshotProxyPolicy()
+	shutdown3()
+	if pol3.AsyncWarmup {
+		t.Fatalf("expected explicit CLI AsyncWarmup=false to override env var and saved preset")
+	}
+}
+
+func TestAuditV2_Verifier15_HistoryDryRunFilterMatchesBothDecisions(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	clearAuditHistory()
+
+	appendProxyLog(ProxyLog{
+		ID:       "dr-1",
+		Protocol: "openai",
+		Role:     "system",
+		Decision: "dry_run",
+		Reason:   "Dry-Run 观察",
+		Original: "dry run sample 1",
+		Compiled: "dry run sample 1",
+	})
+	appendProxyLog(ProxyLog{
+		ID:       "dr-2",
+		Protocol: "anthropic",
+		Role:     "system",
+		Decision: "dry_run_would_adopt",
+		Reason:   "Dry-Run 预计节省",
+		Original: "dry run sample 2",
+		Compiled: "dry run sample 2",
+	})
+	appendProxyLog(ProxyLog{
+		ID:       "ad-3",
+		Protocol: "openai",
+		Role:     "system",
+		Decision: "adopted",
+		Reason:   "已采纳",
+		Original: "adopted sample",
+		Compiled: "adopted",
+	})
+
+	mux := newServerMux()
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/history?decision=dry_run", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/history?decision=dry_run failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Entries    []AuditHistoryEntry `json:"entries"`
+		Pagination struct {
+			FilteredTotal int `json:"filtered_total"`
+		} `json:"pagination"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode /api/history: %v", err)
+	}
+	if out.Pagination.FilteredTotal != 2 || len(out.Entries) != 2 {
+		t.Fatalf("expected 2 dry_run entries (dry_run + dry_run_would_adopt), got filtered_total=%d len=%d entries=%+v",
+			out.Pagination.FilteredTotal, len(out.Entries), out.Entries)
+	}
+}
+
+func TestAuditV2_Verifier15_TestProxyRejectsEnvSecretRef(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+
+	var upstreamHits atomic.Int32
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstreamSrv.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "envref",
+		Profiles: map[string]Profile{
+			"envref": {
+				Name:              "envref",
+				UpstreamAnthropic: upstreamSrv.URL,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := newServerMux()
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/test/proxy", strings.NewReader(`{"protocol":"anthropic","upstream_api_key":"env:SOME_SECRET"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/test/proxy unexpected HTTP code: %d %s", rec.Code, rec.Body.String())
+	}
+	var resp proxyChainTestResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode /api/test/proxy: %v", err)
+	}
+	if resp.OK || !strings.Contains(resp.Detail, "env:VAR") {
+		t.Fatalf("expected ok=false rejecting env:VAR reference, got %+v", resp)
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("expected zero upstream calls when env:VAR is rejected, got %d", upstreamHits.Load())
+	}
+}

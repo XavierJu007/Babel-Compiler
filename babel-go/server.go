@@ -1303,8 +1303,13 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 		handler = serverHandlerHook(handler)
 	}
 
-	// 服务端模式才启用代理提速默认值；显式环境变量与 CLI 会话标志按顺序覆盖这里的默认。
+	// 服务端模式才启用代理提速默认值；已保存的策略预设与显式环境变量、CLI 会话标志按顺序覆盖这里的默认。
 	configureProxySpeedDefaults()
+	savedCfg := loadConfig()
+	activeProf := getActiveProfile(savedCfg, strings.TrimSpace(opts.DefaultProfile))
+	if savedPreset := strings.TrimSpace(activeProf.StrategyPreset); savedPreset != "" && normalizeStrategyPreset(savedPreset) != StrategyPresetCustom {
+		_ = applyStrategyPresetOnStartup(savedPreset)
+	}
 	if proxyValidationCachePersist {
 		initValidationCacheFromDisk()
 	}
@@ -1439,7 +1444,7 @@ func startServerWithOptions(opts serverStartOpts) error {
 			firstNonEmpty(effProfile.Name, "default"), effProfile.Model, effProfile.DisableThinking, normalizeTokenEncoding(effProfile.TokenEncoding))
 		openAIUp := firstNonEmpty(sanitizeURLForDisplay(effProfile.UpstreamOpenAI), sanitizeURLForDisplay(effUpstream))
 		if openAIUp == "" {
-			openAIUp = fmt.Sprintf("未配置：回退到编译器 base_url %s（通常应改为真实服务，如 https://api.openai.com/v1）", sanitizeURLForDisplay(effProfile.BaseURL))
+			openAIUp = "[!] 未配置：OpenAI / Codex 等请求会被拒绝（400，请配置 -upstream-openai）"
 		}
 		anthropicUp := firstNonEmpty(sanitizeURLForDisplay(effProfile.UpstreamAnthropic), sanitizeURLForDisplay(effUpstream))
 		if anthropicUp == "" {

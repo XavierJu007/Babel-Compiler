@@ -926,7 +926,7 @@ func matchesAuditHistoryFilter(item *AuditHistoryEntry, source, decision, protoc
 			return false
 		}
 	case "dry_run":
-		if item.Decision != "dry_run_would_adopt" {
+		if item.Decision != "dry_run_would_adopt" && item.Decision != "dry_run" {
 			return false
 		}
 	case "kept_original":
