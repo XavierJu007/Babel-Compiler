@@ -1,4 +1,4 @@
-## v1.7.0 — 持久化历史审计面板、透明代理 UI/UX 重构与高并发弹性调度 / Persistent History Audit Tab, Proxy UI/UX Redesign & High-Concurrency Resilience
+## v1.8.0 — React 19 控制台全面重构、6x 编译引擎提速与全链路稳定性加固 / React 19 UI Overhaul, 6x Engine Speedup & Full-Stack Hardening
 
 ### 更新亮点 / Highlights
 
@@ -18,7 +18,7 @@
 
 - `CGO_ENABLED=0 go vet ./...` 与 `CGO_ENABLED=0 BABEL_TEST_BINARY="$PWD/bin/babel" go test -race ./... -count=1`（`babel-go`、`cmd/babel-release`、`internal/evalrun`）全量通过，包含 `audit_history_test.go`、`proxy_coding_agent_opt_test.go`、`proxy_reliability_test.go` 与内嵌资源/CSP 校验 `web_assets_test.go`。
 - `./bin/babel-eval`、`./bin/babel-eval parity` 与 `./bin/babel-eval proxy-replay` 离线结构与回放门禁通过。
-- `cd web && npm run typecheck && npm test && npm run build` 全部通过（TypeScript 严格校验、**11 个 Vitest 测试文件 / 68 项测试 PASS**，以及 `babel-go/ui/dist` 零外链 CSP 产物构建）。
+- `cd web && npm run typecheck && npm test && npm run build` 全部通过（TypeScript 严格校验、**12 个 Vitest 测试文件 / 70 项测试 PASS**，以及 `babel-go/ui/dist` 零外链 CSP 产物构建；移除 `@react-three/drei` 依赖并实现条件 ETag `304` 缓存与无障碍焦点管理）。
 
 ---
 
@@ -28,12 +28,12 @@ Windows、macOS 和 Linux 均提供 `amd64` / `arm64` 独立便携安装包。�
 
 | 系统 / System | 安装包 / Package | 说明 / Notes |
 | :--- | :--- | :--- |
-| **macOS Apple Silicon (桌面安装)** | `babel_v1.7.0_macos_arm64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
-| **macOS Intel (桌面安装)** | `babel_v1.7.0_macos_amd64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
-| **macOS Apple Silicon (CLI)** | `babel_v1.7.0_macos_arm64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
-| **macOS Intel (CLI)** | `babel_v1.7.0_macos_amd64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
-| **Windows x64 / ARM64** | `babel_v1.7.0_windows_amd64.zip` / `babel_v1.7.0_windows_arm64.zip` | 解压后双击带图标的 `babel.exe` 运行或命令行调用 |
-| **Linux x86-64 / ARM64** | `babel_v1.7.0_linux_amd64.tar.gz` / `babel_v1.7.0_linux_arm64.tar.gz` | 解压后在终端运行 `./babel`（无桌面可用 `./babel -lan` 或 `./babel -serve 0.0.0.0:18080`） |
+| **macOS Apple Silicon (桌面安装)** | `babel_v1.8.0_macos_arm64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
+| **macOS Intel (桌面安装)** | `babel_v1.8.0_macos_amd64.dmg` | 拖入 Applications 双击打开（ad-hoc 自签名 `6wyndoIin`） |
+| **macOS Apple Silicon (CLI)** | `babel_v1.8.0_macos_arm64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
+| **macOS Intel (CLI)** | `babel_v1.8.0_macos_amd64.tar.gz` | 终端运行 `./babel`（ad-hoc 自签名 `6wyndoIin`） |
+| **Windows x64 / ARM64** | `babel_v1.8.0_windows_amd64.zip` / `babel_v1.8.0_windows_arm64.zip` | 解压后双击带图标的 `babel.exe` 运行或命令行调用 |
+| **Linux x86-64 / ARM64** | `babel_v1.8.0_linux_amd64.tar.gz` / `babel_v1.8.0_linux_arm64.tar.gz` | 解压后在终端运行 `./babel`（无桌面可用 `./babel -lan` 或 `./babel -serve 0.0.0.0:18080`） |
 
 ### macOS 自签名与首次启动说明 / macOS Self-Signing (`6wyndoIin`)
 
