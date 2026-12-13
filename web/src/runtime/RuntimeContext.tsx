@@ -35,10 +35,23 @@ export interface RuntimeContextValue extends RuntimeState {
   authRevision: number;
   refreshHealth: () => Promise<boolean>;
   reconnect: () => Promise<boolean>;
-  syncFromLogsSnapshot: (snapshot: ProxyLogsResponse, fetchedAt?: number) => boolean;
+  syncFromLogsSnapshot: (snapshot: ProxyLogsResponse, startedAt?: number) => boolean;
   patchRuntimePolicy: (patch: RuntimePolicyOptimisticPatch) => void;
   reportConnectivityFailure: (reason?: string) => void;
   bumpAuthRevision: () => void;
+}
+
+export interface SnapshotOrderMetadata {
+  instance_id?: string;
+  snapshot_seq?: number;
+  server_time_unix?: number;
+}
+
+export interface SnapshotOrderCursor {
+  instanceId: string | null;
+  snapshotSeq: number | null;
+  serverTimeUnix: number | null;
+  startedAt: number | null;
 }
 
 export function isServerTimestampOlder(candidateUnix?: number, currentUnix?: number | null): boolean {
@@ -49,6 +62,127 @@ export function isServerTimestampOlder(candidateUnix?: number, currentUnix?: num
     currentUnix > 0 &&
     candidateUnix < currentUnix
   );
+}
+
+export function extractSnapshotCursor(
+  snapshot: SnapshotOrderMetadata | null | undefined,
+  startedAt?: number | null,
+): SnapshotOrderCursor {
+  const instanceId =
+    typeof snapshot?.instance_id === 'string' && snapshot.instance_id.trim() !== ''
+      ? snapshot.instance_id.trim()
+      : null;
+  const snapshotSeq =
+    typeof snapshot?.snapshot_seq === 'number' &&
+    Number.isFinite(snapshot.snapshot_seq) &&
+    snapshot.snapshot_seq > 0
+      ? snapshot.snapshot_seq
+      : null;
+  const serverTimeUnix =
+    typeof snapshot?.server_time_unix === 'number' &&
+    Number.isFinite(snapshot.server_time_unix) &&
+    snapshot.server_time_unix > 0
+      ? snapshot.server_time_unix
+      : null;
+  const validStartedAt =
+    typeof startedAt === 'number' && Number.isFinite(startedAt) ? startedAt : null;
+
+  return {
+    instanceId,
+    snapshotSeq,
+    serverTimeUnix,
+    startedAt: validStartedAt,
+  };
+}
+
+export function shouldAcceptSnapshot(
+  candidate: SnapshotOrderCursor,
+  current: SnapshotOrderCursor | null,
+): { accept: boolean; instanceChanged: boolean } {
+  if (!current) {
+    return { accept: true, instanceChanged: false };
+  }
+
+  // R4-P2-06: Server restart (instance_id changed) resets snapshot_seq; accept immediately.
+  if (
+    candidate.instanceId !== null &&
+    current.instanceId !== null &&
+    candidate.instanceId !== current.instanceId
+  ) {
+    return { accept: true, instanceChanged: true };
+  }
+
+  // R4-P2-06: Within the same instance, monotonic snapshot_seq is strictly authoritative,
+  // ignoring equal-second server_time_unix ties and local wall-clock receipt time.
+  if (candidate.snapshotSeq !== null && current.snapshotSeq !== null) {
+    if (candidate.snapshotSeq < current.snapshotSeq) {
+      return { accept: false, instanceChanged: false };
+    }
+    if (candidate.snapshotSeq > current.snapshotSeq) {
+      return { accept: true, instanceChanged: false };
+    }
+    if (
+      candidate.startedAt !== null &&
+      current.startedAt !== null &&
+      candidate.startedAt < current.startedAt
+    ) {
+      return { accept: false, instanceChanged: false };
+    }
+    return { accept: true, instanceChanged: false };
+  }
+
+  // Fallback when snapshot_seq is absent on either side (legacy server compatibility):
+  // 1. Strictly older server_time_unix is always rejected.
+  if (isServerTimestampOlder(candidate.serverTimeUnix ?? undefined, current.serverTimeUnix)) {
+    return { accept: false, instanceChanged: false };
+  }
+  // 2. Strictly newer server_time_unix is always accepted.
+  if (
+    candidate.serverTimeUnix !== null &&
+    current.serverTimeUnix !== null &&
+    candidate.serverTimeUnix > current.serverTimeUnix
+  ) {
+    return { accept: true, instanceChanged: false };
+  }
+  // 3. Equal or absent server_time_unix -> order by request-start timestamp (startedAt).
+  if (
+    candidate.startedAt !== null &&
+    current.startedAt !== null &&
+    candidate.startedAt < current.startedAt
+  ) {
+    return { accept: false, instanceChanged: false };
+  }
+  return { accept: true, instanceChanged: false };
+}
+
+export function advanceSnapshotCursor(
+  current: SnapshotOrderCursor | null,
+  candidate: SnapshotOrderCursor,
+  resetOnReplace = false,
+): SnapshotOrderCursor {
+  const instanceChanged =
+    current !== null &&
+    current.instanceId !== null &&
+    candidate.instanceId !== null &&
+    candidate.instanceId !== current.instanceId;
+  if (!current || resetOnReplace || instanceChanged) {
+    return { ...candidate };
+  }
+  return {
+    instanceId: candidate.instanceId ?? current.instanceId,
+    snapshotSeq:
+      candidate.snapshotSeq !== null
+        ? Math.max(current.snapshotSeq ?? 0, candidate.snapshotSeq)
+        : current.snapshotSeq,
+    serverTimeUnix:
+      candidate.serverTimeUnix !== null
+        ? Math.max(current.serverTimeUnix ?? 0, candidate.serverTimeUnix)
+        : current.serverTimeUnix,
+    startedAt:
+      candidate.startedAt !== null
+        ? Math.max(current.startedAt ?? -Infinity, candidate.startedAt)
+        : current.startedAt,
+  };
 }
 
 const DEFAULT_RUNTIME: RuntimeContextValue = {
@@ -135,14 +269,8 @@ export function RuntimeProvider({
   const seqRef = useRef(0);
   const lastUpdatedAtRef = useRef<number | null>(lastUpdatedAt);
   lastUpdatedAtRef.current = lastUpdatedAt;
-  const healthFetchedAtRef = useRef<number | null>(healthFetchedAt);
-  healthFetchedAtRef.current = healthFetchedAt;
-  const logsSnapshotFetchedAtRef = useRef<number | null>(logsSnapshotFetchedAt);
-  logsSnapshotFetchedAtRef.current = logsSnapshotFetchedAt;
-  const lastAcceptedServerTimeRef = useRef<number | null>(
-    typeof initialHealth?.server_time_unix === 'number' && initialHealth.server_time_unix > 0
-      ? initialHealth.server_time_unix
-      : null,
+  const lastAcceptedCursorRef = useRef<SnapshotOrderCursor | null>(
+    initialHealth ? extractSnapshotCursor(initialHealth, initialNow) : null,
   );
   const healthRef = useRef<HealthResponse | null>(health);
   healthRef.current = health;
@@ -156,31 +284,36 @@ export function RuntimeProvider({
     const controller = new AbortController();
     healthAbortRef.current = controller;
     const seq = ++seqRef.current;
+    const startedAt = Date.now();
 
     try {
       const data = await apiClient.healthz(controller.signal);
       if (controller.signal.aborted || seq !== seqRef.current) return false;
       const wasOffline = connectionRef.current === 'offline';
-      // A-P2-07: Single acceptance authority — reject out-of-order older /healthz while online.
-      if (!wasOffline && isServerTimestampOlder(data.server_time_unix, lastAcceptedServerTimeRef.current)) {
+      const candidate = extractSnapshotCursor(data, startedAt);
+      // A-P2-07 / R4-P2-06: Single acceptance authority — order by instance_id + snapshot_seq,
+      // falling back to server_time_unix and request-start startedAt when snapshot_seq is absent.
+      const decision = wasOffline
+        ? { accept: true, instanceChanged: false }
+        : shouldAcceptSnapshot(candidate, lastAcceptedCursorRef.current);
+      if (!decision.accept) {
         return false;
       }
-      const now = Date.now();
+      const receivedAt = Date.now();
       const nextConn = deriveConnectionFromHealth(data);
-      if (typeof data.server_time_unix === 'number' && data.server_time_unix > 0) {
-        lastAcceptedServerTimeRef.current = wasOffline
-          ? data.server_time_unix
-          : Math.max(lastAcceptedServerTimeRef.current ?? 0, data.server_time_unix);
-      }
+      lastAcceptedCursorRef.current = advanceSnapshotCursor(
+        lastAcceptedCursorRef.current,
+        candidate,
+        wasOffline || decision.instanceChanged,
+      );
       healthRef.current = data;
       connectionRef.current = nextConn;
-      healthFetchedAtRef.current = now;
-      lastUpdatedAtRef.current = now;
+      lastUpdatedAtRef.current = receivedAt;
       setHealth(data);
       setConnection(nextConn);
-      setHealthFetchedAt(now);
+      setHealthFetchedAt(startedAt);
       setActiveDataSource('health');
-      setLastUpdatedAt(now);
+      setLastUpdatedAt(receivedAt);
       setStaleSeconds(0);
       setError(null);
       return true;
@@ -208,42 +341,30 @@ export function RuntimeProvider({
     }
   }, [refreshHealth]);
 
-  const syncFromLogsSnapshot = useCallback((snapshot: ProxyLogsResponse, fetchedAt?: number): boolean => {
+  const syncFromLogsSnapshot = useCallback((snapshot: ProxyLogsResponse, startedAt?: number): boolean => {
     // Authoritative P1-02 / A-P2-07 guard: once /healthz or a network failure marks the server offline,
     // an older in-flight /api/logs response resolving slightly later must NEVER flip the UI
     // back to "online". Only a fresh /healthz check (refreshHealth / reconnect) recovers from offline.
     if (connectionRef.current === 'offline') {
       return false;
     }
-    const now = typeof fetchedAt === 'number' && Number.isFinite(fetchedAt) ? fetchedAt : Date.now();
-    const prev = healthRef.current;
-
-    const currentServerTime =
-      lastAcceptedServerTimeRef.current ??
-      (typeof prev?.server_time_unix === 'number' && prev.server_time_unix > 0 ? prev.server_time_unix : null);
-    const snapServerTime =
-      typeof snapshot.server_time_unix === 'number' && snapshot.server_time_unix > 0
-        ? snapshot.server_time_unix
-        : null;
-
-    // A-P2-07 single snapshot acceptance authority:
-    // 1. Strictly older server_time_unix is ALWAYS rejected (even if received later locally).
-    if (isServerTimestampOlder(snapServerTime ?? undefined, currentServerTime)) {
+    const effectiveStartedAt =
+      typeof startedAt === 'number' && Number.isFinite(startedAt) ? startedAt : Date.now();
+    const candidate = extractSnapshotCursor(snapshot, effectiveStartedAt);
+    const decision = shouldAcceptSnapshot(candidate, lastAcceptedCursorRef.current);
+    if (!decision.accept) {
       return false;
     }
-    // 2. When server timestamps are equal or absent, never accept a snapshot fetched earlier than the latest accepted source.
-    if (snapServerTime === null || currentServerTime === null || snapServerTime === currentServerTime) {
-      if (healthFetchedAtRef.current !== null && now < healthFetchedAtRef.current) {
-        return false;
-      }
-      if (logsSnapshotFetchedAtRef.current !== null && now < logsSnapshotFetchedAtRef.current) {
-        return false;
-      }
-    }
+
+    const prev = healthRef.current;
 
     const next: HealthResponse = prev
       ? {
           ...prev,
+          instance_id: snapshot.instance_id ?? prev.instance_id,
+          snapshot_seq: decision.instanceChanged
+            ? snapshot.snapshot_seq
+            : (snapshot.snapshot_seq ?? prev.snapshot_seq),
           server_time_unix: snapshot.server_time_unix ?? prev.server_time_unix,
           compiler_status: snapshot.compiler_status ?? prev.compiler_status,
           proxy_mode: snapshot.proxy_mode ?? snapshot.proxy_speed?.proxy_mode ?? prev.proxy_mode,
@@ -271,6 +392,8 @@ export function RuntimeProvider({
       : {
           status: 'ok',
           version: '',
+          instance_id: snapshot.instance_id,
+          snapshot_seq: snapshot.snapshot_seq,
           server_time_unix: snapshot.server_time_unix,
           compiler_status: snapshot.compiler_status,
           proxy_mode: snapshot.proxy_mode ?? snapshot.proxy_speed?.proxy_mode,
@@ -313,19 +436,21 @@ export function RuntimeProvider({
           cache: { entries: 0, bytes: 0 },
         };
 
-    if (snapServerTime !== null) {
-      lastAcceptedServerTimeRef.current = Math.max(lastAcceptedServerTimeRef.current ?? 0, snapServerTime);
-    }
+    const receivedAt = Date.now();
+    lastAcceptedCursorRef.current = advanceSnapshotCursor(
+      lastAcceptedCursorRef.current,
+      candidate,
+      decision.instanceChanged,
+    );
     const nextConn = deriveConnectionFromHealth(next);
     healthRef.current = next;
     logsSnapshotRef.current = snapshot;
-    logsSnapshotFetchedAtRef.current = now;
-    lastUpdatedAtRef.current = now;
+    lastUpdatedAtRef.current = receivedAt;
     connectionRef.current = nextConn;
     setLogsSnapshot(snapshot);
-    setLogsSnapshotFetchedAt(now);
+    setLogsSnapshotFetchedAt(effectiveStartedAt);
     setActiveDataSource('logs');
-    setLastUpdatedAt(now);
+    setLastUpdatedAt(receivedAt);
     setStaleSeconds(0);
     setError(null);
     setHealth(next);

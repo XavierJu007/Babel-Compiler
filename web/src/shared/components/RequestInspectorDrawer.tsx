@@ -9,6 +9,7 @@ import {
   HelpCircle,
   MinusCircle,
   RotateCcw,
+  ShieldAlert,
   ShieldCheck,
   X,
 } from 'lucide-react';
@@ -90,7 +91,15 @@ function resolveStageMeta(st: StageTiming): StageVisualMeta {
       normalizedStatus: 'reused_validation',
       label: '复用缓存校验',
       tone: 'cache',
-      executed: explicitExecuted ?? true,
+      executed: explicitExecuted ?? false,
+    };
+  }
+  if (raw === 'reused_rejection') {
+    return {
+      normalizedStatus: 'reused_rejection',
+      label: '复用缓存拒绝',
+      tone: 'warn',
+      executed: explicitExecuted ?? false,
     };
   }
   if (raw === 'not_applicable') {
@@ -171,6 +180,10 @@ function formatStageMethodLabel(method?: string): string {
     case 'blind_read':
     case 'blind_validation':
       return '独立盲读审计';
+    case 'reused_validation':
+      return '复用缓存校验';
+    case 'reused_rejection':
+      return '复用缓存拒绝';
     default:
       return method || '—';
   }
@@ -188,6 +201,8 @@ function formatFinalDisposition(disposition?: string): { label: string; tone: St
       return { label: 'Dry-Run 预计采用', tone: 'warn' };
     case 'reused_validation':
       return { label: '复用缓存校验', tone: 'cache' };
+    case 'reused_rejection':
+      return { label: '复用缓存拒绝', tone: 'warn' };
     case 'not_applicable':
       return { label: '不适用', tone: 'neutral' };
     default:
@@ -202,6 +217,12 @@ function formatAttemptStep(att: ValidationAttempt): { label: string; tone: Statu
     return {
       label: method === 'literal_repair' ? '自动字面量修复' : formatStageMethodLabel(att.method),
       tone: 'info',
+    };
+  }
+  if (status === 'reused_rejection') {
+    return {
+      label: att.attempt > 0 ? `尝试 #${att.attempt} 复用缓存拒绝` : '复用缓存拒绝',
+      tone: 'warn',
     };
   }
   if (status === 'failed') {
@@ -521,6 +542,8 @@ export default function RequestInspectorDrawer({
         return <AlertCircle className="h-3.5 w-3.5 shrink-0 text-[var(--status-error)]" aria-hidden="true" />;
       case 'reused_validation':
         return <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[var(--status-cache)]" aria-hidden="true" />;
+      case 'reused_rejection':
+        return <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-[var(--status-warn)]" aria-hidden="true" />;
       case 'not_applicable':
         return <Ban className="h-3.5 w-3.5 shrink-0 text-[var(--text-faint)]" aria-hidden="true" />;
       case 'fallback':

@@ -24,9 +24,12 @@ import StatusTag, { type StatusTone } from '../../components/ui/StatusTag';
 import { useToast } from '../../components/ui/ToastProvider';
 import { useDialogA11y } from '../../components/ui/useDialogA11y';
 import {
-  isServerTimestampOlder,
+  advanceSnapshotCursor,
+  extractSnapshotCursor,
+  shouldAcceptSnapshot,
   useRuntime,
   type RuntimePolicyOptimisticPatch,
+  type SnapshotOrderCursor,
 } from '../../runtime/RuntimeContext';
 import { useServerQuery } from '../../runtime/useServerQuery';
 import EffectivePolicySummary from '../../shared/components/EffectivePolicySummary';
@@ -82,18 +85,23 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
   // When <RuntimeProvider> is mounted (all production runs), RuntimeContext is the SINGLE
   // acceptance authority holding canonical `health` and `logsSnapshot` (A-P2-07).
   const [standaloneSnapshot, setStandaloneSnapshot] = useState<ProxyLogsResponse | null>(null);
-  const standaloneServerTimeRef = useRef<number | null>(
-    typeof propHealth?.server_time_unix === 'number' && propHealth.server_time_unix > 0
-      ? propHealth.server_time_unix
-      : null,
+  const standalonePropHealthRef = useRef<HealthResponse | null>(propHealth);
+  const standaloneCursorRef = useRef<SnapshotOrderCursor | null>(
+    propHealth ? extractSnapshotCursor(propHealth, Date.now()) : null,
   );
-  if (
-    !runtime.isProvided &&
-    typeof propHealth?.server_time_unix === 'number' &&
-    propHealth.server_time_unix > 0 &&
-    (standaloneServerTimeRef.current === null || propHealth.server_time_unix > standaloneServerTimeRef.current)
-  ) {
-    standaloneServerTimeRef.current = propHealth.server_time_unix;
+  if (!runtime.isProvided && propHealth !== standalonePropHealthRef.current) {
+    standalonePropHealthRef.current = propHealth;
+    if (propHealth) {
+      const propCursor = extractSnapshotCursor(propHealth);
+      const decision = shouldAcceptSnapshot(propCursor, standaloneCursorRef.current);
+      if (decision.accept) {
+        standaloneCursorRef.current = advanceSnapshotCursor(
+          standaloneCursorRef.current,
+          propCursor,
+          decision.instanceChanged,
+        );
+      }
+    }
   }
 
   const [kpiScope, setKpiScope] = useState<KpiScope>('session');
@@ -246,16 +254,20 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
 
   const { isProvided, syncFromLogsSnapshot, patchRuntimePolicy } = runtime;
   const handleSnapshot = useCallback(
-    (data: ProxyLogsResponse): boolean => {
+    (data: ProxyLogsResponse, startedAt?: number): boolean => {
       if (isProvided) {
-        return syncFromLogsSnapshot(data, Date.now());
+        return syncFromLogsSnapshot(data, startedAt);
       }
-      if (isServerTimestampOlder(data.server_time_unix, standaloneServerTimeRef.current)) {
+      const candidate = extractSnapshotCursor(data, startedAt ?? Date.now());
+      const decision = shouldAcceptSnapshot(candidate, standaloneCursorRef.current);
+      if (!decision.accept) {
         return false;
       }
-      if (typeof data.server_time_unix === 'number' && data.server_time_unix > 0) {
-        standaloneServerTimeRef.current = Math.max(standaloneServerTimeRef.current ?? 0, data.server_time_unix);
-      }
+      standaloneCursorRef.current = advanceSnapshotCursor(
+        standaloneCursorRef.current,
+        candidate,
+        decision.instanceChanged,
+      );
       setStandaloneSnapshot(data);
       return true;
     },
@@ -269,7 +281,7 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
     deps: [authRevision, refreshSignal],
     enabled: !hasTraffic,
     pollIntervalMs: 5000,
-    acceptResult: handleSnapshot,
+    acceptResult: (data, meta) => handleSnapshot(data, meta.startedAt),
   });
 
   // Single authoritative runtime badge (never shows "实时编译启用" when offline!)
