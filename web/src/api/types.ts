@@ -25,9 +25,9 @@ export type StageStatus =
   | 'ok'
   | 'fallback';
 
-export type MeteringTokenSource = 'provider' | 'tokenizer' | 'heuristic' | 'unknown';
+export type MeteringTokenSource = 'provider' | 'tokenizer' | 'heuristic' | 'mixed' | 'unknown';
 export type MeteringSavingsSource = 'derived' | 'estimated';
-export type MeteringPricingSource = 'model_snapshot' | 'profile_estimate' | 'mixed' | 'unknown';
+export type MeteringPricingSource = 'model_snapshot' | 'profile_estimate' | 'mixed' | 'partial_unknown' | 'unknown';
 
 export interface MeteringQuality {
   original: MeteringTokenSource | string;
@@ -637,6 +637,10 @@ export interface ProxyROISummary {
   upstream_cache_creation_tokens: number;
   break_even_reached: boolean;
   pricing_configured: boolean;
+  consumer_pricing_configured?: boolean;
+  compiler_pricing_configured?: boolean;
+  operating_cost_complete?: boolean;
+  unknown_operating_cost_calls?: number;
   compiler_cost_usd: number;
   compiler_cost_usd_exact: number;
   consumer_gross_saved_usd: number;
@@ -1083,6 +1087,10 @@ export interface NetSavingsLedgerSummary {
   pricing_basis?: string;
   pricing_snapshot_applied: boolean;
   pricing_configured: boolean;
+  consumer_pricing_configured?: boolean;
+  compiler_pricing_configured?: boolean;
+  operating_cost_complete?: boolean;
+  unknown_operating_cost_calls?: number;
   currency: string;
 }
 
@@ -1139,6 +1147,8 @@ export interface SavingsBreakdowns {
   by_metering?: {
     exact_requests: number;
     estimated_requests: number;
+    sent_provider_requests?: number;
+    sent_estimated_requests?: number;
   };
   unattributed_operating_cost_usd?: number;
 }
