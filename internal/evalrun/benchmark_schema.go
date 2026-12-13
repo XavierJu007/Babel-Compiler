@@ -53,6 +53,46 @@ var BenchmarkTargetCounts = map[string]int{
 
 const BenchmarkTargetTotal = 1000
 
+// Golden200TargetCounts defines the exact stratified 200-case Golden Set distribution from Audit Section 13.4.
+var Golden200TargetCounts = map[string]int{
+	"coding_agent_multiturn":          40,
+	"tool_calls_and_outputs":          40,
+	"json_schema_constraints":         25,
+	"system_prompts":                  25,
+	"bilingual_zh_en":                 20,
+	"numeric_conditional_constraints": 20,
+	"long_context":                    20,
+	"high_ambiguity":                  10,
+}
+
+const (
+	Golden200TargetTotal    = 200
+	Golden200ManifestVer    = "babel-benchmark-golden-200-v1.0.0"
+)
+
+// Golden200Manifest describes the deterministic stratified 200-case Golden Set in eval/golden_200_ids.json.
+type Golden200Manifest struct {
+	SchemaVersion   int            `json:"schema_version"`
+	ManifestVersion string         `json:"manifest_version"`
+	DatasetVersion  string         `json:"dataset_version"`
+	SelectionMethod string         `json:"selection_method"`
+	TargetTotal     int            `json:"target_total"`
+	ScenarioTargets map[string]int `json:"scenario_targets"`
+	CaseIDs         []string       `json:"case_ids"`
+}
+
+// BenchmarkGoldenReviewSummary reports human review coverage specifically for the 200-case Golden Set.
+type BenchmarkGoldenReviewSummary struct {
+	ManifestVersion      string                    `json:"manifest_version"`
+	TotalCases           int                       `json:"total_cases"`
+	HumanReviewed        int                       `json:"human_reviewed"`
+	PendingHumanReview   int                       `json:"pending_human_review"`
+	NeedsRevision        int                       `json:"needs_revision"`
+	HumanCoverageRate    float64                   `json:"human_coverage_rate"`
+	HumanSignoffComplete bool                      `json:"human_signoff_complete"`
+	ByScenario           []BenchmarkScenarioReview `json:"by_scenario"`
+}
+
 // BenchmarkCase is one versioned, rubric-verified benchmark item in eval/benchmark_v1.jsonl.
 type BenchmarkCase struct {
 	SchemaVersion  int    `json:"schema_version"`
@@ -156,22 +196,26 @@ type BenchmarkScenarioReview struct {
 
 // BenchmarkReviewSummary is the output of `babel-eval benchmark review-status`.
 type BenchmarkReviewSummary struct {
-	Operation             string                    `json:"operation"`
-	DatasetVersion        string                    `json:"dataset_version"`
-	DatasetSHA256         string                    `json:"dataset_sha256"`
-	TotalCases            int                       `json:"total_cases"`
-	HumanReviewed         int                       `json:"human_reviewed"`
-	PendingHumanReview    int                       `json:"pending_human_review"`
-	NeedsRevision         int                       `json:"needs_revision"`
-	HumanCoverageRate     float64                   `json:"human_coverage_rate"`
-	HumanSignoffComplete  bool                      `json:"human_signoff_complete"`
-	Reviewers             []string                  `json:"reviewers"`
-	LatestReviewedAt      *string                   `json:"latest_reviewed_at"`
-	RubricSources         map[string]int            `json:"rubric_sources"`
-	ByScenario            []BenchmarkScenarioReview `json:"by_scenario"`
-	NextReviewBatchIDs    []string                  `json:"next_review_batch_ids"`
-	HonestyDisclosure     string                    `json:"honesty_disclosure"`
-	NetworkRequests       int                       `json:"network_requests"`
+	Operation             string                        `json:"operation"`
+	DatasetVersion        string                        `json:"dataset_version"`
+	DatasetSHA256         string                        `json:"dataset_sha256"`
+	GoldenOnly            bool                          `json:"golden_only,omitempty"`
+	TotalCases            int                           `json:"total_cases"`
+	HumanReviewed         int                           `json:"human_reviewed"`
+	PendingHumanReview    int                           `json:"pending_human_review"`
+	NeedsRevision         int                           `json:"needs_revision"`
+	HumanCoverageRate     float64                       `json:"human_coverage_rate"`
+	HumanSignoffComplete  bool                          `json:"human_signoff_complete"`
+	Reviewers             []string                      `json:"reviewers"`
+	LatestReviewedAt      *string                       `json:"latest_reviewed_at"`
+	RubricSources         map[string]int                `json:"rubric_sources"`
+	ByScenario            []BenchmarkScenarioReview     `json:"by_scenario"`
+	Golden200             *BenchmarkGoldenReviewSummary `json:"golden_200,omitempty"`
+	MinGoldenReviewed     int                           `json:"min_golden_reviewed,omitempty"`
+	GoldenGatePassed      *bool                         `json:"golden_gate_passed,omitempty"`
+	NextReviewBatchIDs    []string                      `json:"next_review_batch_ids"`
+	HonestyDisclosure     string                        `json:"honesty_disclosure"`
+	NetworkRequests       int                           `json:"network_requests"`
 }
 
 var validBenchmarkScenarios = func() map[string]bool {
@@ -554,6 +598,143 @@ func LoadBenchmarkCases(path string) ([]BenchmarkCase, string, error) {
 	return cases, hex.EncodeToString(sum[:]), nil
 }
 
+// LoadGolden200Manifest decodes and structurally validates eval/golden_200_ids.json.
+func LoadGolden200Manifest() (Golden200Manifest, error) {
+	dec := json.NewDecoder(strings.NewReader(string(fixtures.Golden200IDs)))
+	dec.DisallowUnknownFields()
+	var m Golden200Manifest
+	if err := dec.Decode(&m); err != nil {
+		return Golden200Manifest{}, fmt.Errorf("decode golden_200_ids.json: %w", err)
+	}
+	if m.SchemaVersion != BenchmarkSchemaVersion {
+		return Golden200Manifest{}, fmt.Errorf("golden manifest schema_version=%d, want %d", m.SchemaVersion, BenchmarkSchemaVersion)
+	}
+	if strings.TrimSpace(m.ManifestVersion) == "" {
+		return Golden200Manifest{}, fmt.Errorf("golden manifest manifest_version must be nonempty")
+	}
+	if m.TargetTotal != Golden200TargetTotal || len(m.CaseIDs) != Golden200TargetTotal {
+		return Golden200Manifest{}, fmt.Errorf("golden manifest must contain exactly %d case_ids, got %d (target_total=%d)", Golden200TargetTotal, len(m.CaseIDs), m.TargetTotal)
+	}
+	seen := make(map[string]bool, len(m.CaseIDs))
+	for _, id := range m.CaseIDs {
+		if strings.TrimSpace(id) == "" || seen[id] {
+			return Golden200Manifest{}, fmt.Errorf("golden manifest contains blank or duplicate case id %q", id)
+		}
+		seen[id] = true
+	}
+	for _, sc := range BenchmarkScenarios {
+		if m.ScenarioTargets[sc] != Golden200TargetCounts[sc] {
+			return Golden200Manifest{}, fmt.Errorf("golden manifest scenario_targets[%q]=%d, want %d", sc, m.ScenarioTargets[sc], Golden200TargetCounts[sc])
+		}
+	}
+	return m, nil
+}
+
+// VerifyGolden200Manifest verifies that every Golden 200 ID exists in cases and matches the exact Section 13.4 stratification.
+func VerifyGolden200Manifest(m Golden200Manifest, cases []BenchmarkCase) error {
+	byID := make(map[string]BenchmarkCase, len(cases))
+	for _, c := range cases {
+		byID[c.ID] = c
+	}
+	counts := make(map[string]int, len(BenchmarkScenarios))
+	for _, id := range m.CaseIDs {
+		c, ok := byID[id]
+		if !ok {
+			return fmt.Errorf("golden manifest references unknown case id %q", id)
+		}
+		counts[c.Scenario]++
+	}
+	for _, sc := range BenchmarkScenarios {
+		want := Golden200TargetCounts[sc]
+		if counts[sc] != want {
+			return fmt.Errorf("golden set scenario %q count=%d, want %d", sc, counts[sc], want)
+		}
+	}
+	return nil
+}
+
+// FilterGolden200Cases returns the exact Golden 200 subset from cases in canonical order.
+func FilterGolden200Cases(cases []BenchmarkCase) ([]BenchmarkCase, Golden200Manifest, error) {
+	m, err := LoadGolden200Manifest()
+	if err != nil {
+		return nil, Golden200Manifest{}, err
+	}
+	if err := VerifyGolden200Manifest(m, cases); err != nil {
+		return nil, Golden200Manifest{}, err
+	}
+	idSet := make(map[string]bool, len(m.CaseIDs))
+	for _, id := range m.CaseIDs {
+		idSet[id] = true
+	}
+	out := make([]BenchmarkCase, 0, len(m.CaseIDs))
+	for _, c := range cases {
+		if idSet[c.ID] {
+			out = append(out, c)
+		}
+	}
+	return out, m, nil
+}
+
+func computeGoldenReviewSummary(cases []BenchmarkCase) *BenchmarkGoldenReviewSummary {
+	m, err := LoadGolden200Manifest()
+	if err != nil {
+		return nil
+	}
+	idSet := make(map[string]bool, len(m.CaseIDs))
+	for _, id := range m.CaseIDs {
+		idSet[id] = true
+	}
+	byScenarioMap := make(map[string]*BenchmarkScenarioReview, len(BenchmarkScenarios))
+	for _, sc := range BenchmarkScenarios {
+		byScenarioMap[sc] = &BenchmarkScenarioReview{Scenario: sc}
+	}
+	total, human, pending, needsRev := 0, 0, 0, 0
+	for _, c := range cases {
+		if !idSet[c.ID] {
+			continue
+		}
+		total++
+		sc := byScenarioMap[c.Scenario]
+		if sc == nil {
+			sc = &BenchmarkScenarioReview{Scenario: c.Scenario}
+			byScenarioMap[c.Scenario] = sc
+		}
+		sc.Total++
+		switch c.ReviewStatus {
+		case ReviewStatusHumanReviewed:
+			human++
+			sc.HumanReviewed++
+		case ReviewStatusNeedsRevision:
+			needsRev++
+			sc.NeedsRevision++
+		default:
+			pending++
+			sc.PendingReview++
+		}
+	}
+	if total == 0 {
+		return nil
+	}
+	byScenario := make([]BenchmarkScenarioReview, 0, len(BenchmarkScenarios))
+	for _, name := range BenchmarkScenarios {
+		sc := byScenarioMap[name]
+		if sc.Total > 0 {
+			sc.CoverageRate = float64(sc.HumanReviewed) / float64(sc.Total)
+		}
+		byScenario = append(byScenario, *sc)
+	}
+	return &BenchmarkGoldenReviewSummary{
+		ManifestVersion:      m.ManifestVersion,
+		TotalCases:           total,
+		HumanReviewed:        human,
+		PendingHumanReview:   pending,
+		NeedsRevision:        needsRev,
+		HumanCoverageRate:    float64(human) / float64(total),
+		HumanSignoffComplete: total == Golden200TargetTotal && human == total,
+		ByScenario:           byScenario,
+	}
+}
+
 // ComputeReviewStatus audits human-review sign-off across loaded benchmark cases.
 func ComputeReviewStatus(cases []BenchmarkCase, datasetSHA string) BenchmarkReviewSummary {
 	byScenarioMap := make(map[string]*BenchmarkScenarioReview, len(BenchmarkScenarios))
@@ -643,6 +824,8 @@ func ComputeReviewStatus(cases []BenchmarkCase, datasetSHA string) BenchmarkRevi
 		nextBatch = []string{}
 	}
 
+	goldenSummary := computeGoldenReviewSummary(cases)
+
 	return BenchmarkReviewSummary{
 		Operation:            "benchmark_review_status",
 		DatasetVersion:       datasetVersion,
@@ -657,6 +840,7 @@ func ComputeReviewStatus(cases []BenchmarkCase, datasetSHA string) BenchmarkRevi
 		LatestReviewedAt:     latestReviewed,
 		RubricSources:        rubricSources,
 		ByScenario:           byScenario,
+		Golden200:            goldenSummary,
 		NextReviewBatchIDs:   nextBatch,
 		HonestyDisclosure:    disclosure,
 		NetworkRequests:      0,

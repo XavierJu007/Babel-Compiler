@@ -1,0 +1,3394 @@
+package compression
+
+import (
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+func looksLikeGitDiff(cleaned string) bool {
+	hasDiffGit := strings.Contains(cleaned, "diff --git ")
+	if !hasDiffGit {
+		if !strings.Contains(cleaned, "--- ") || !strings.Contains(cleaned, "+++ ") || !strings.Contains(cleaned, "@@ ") {
+			return false
+		}
+	}
+	if strings.HasPrefix(cleaned, "[Babel 历史工具输出蒸馏：git diff ") {
+		return true
+	}
+	diffHeaders := 0
+	hunkOrMeta := 0
+	minusHdr := 0
+	plusHdr := 0
+	diffBodyLines := 0
+	nonEmpty := 0
+	diffStarted := false
+	inFileHeader := false
+	inHunk := false
+	preDiffNonEmpty := 0
+	postDiffNonEmpty := 0
+	postDiffBodyLines := 0
+	pos := 0
+	for pos <= len(cleaned) {
+		rel := strings.IndexByte(cleaned[pos:], '\n')
+		end := len(cleaned)
+		if rel >= 0 {
+			end = pos + rel
+		}
+		line := strings.TrimSuffix(cleaned[pos:end], "\r")
+		isNonEmpty := strings.TrimSpace(line) != ""
+		if isNonEmpty {
+			nonEmpty++
+		}
+		isDiffLine := false
+		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			diffStarted = true
+			inFileHeader = true
+			inHunk = false
+			diffHeaders++
+			isDiffLine = true
+		case strings.HasPrefix(line, "@@ ") || line == "@@":
+			if diffStarted || !hasDiffGit {
+				diffStarted = true
+				inFileHeader = false
+				inHunk = true
+				hunkOrMeta++
+				isDiffLine = true
+			}
+		case inFileHeader && (strings.HasPrefix(line, "Binary files ") ||
+			strings.HasPrefix(line, "rename from ") ||
+			strings.HasPrefix(line, "rename to ") ||
+			strings.HasPrefix(line, "copy from ") ||
+			strings.HasPrefix(line, "copy to ") ||
+			strings.HasPrefix(line, "similarity index ") ||
+			strings.HasPrefix(line, "dissimilarity index ") ||
+			strings.HasPrefix(line, "new file mode ") ||
+			strings.HasPrefix(line, "deleted file mode ") ||
+			strings.HasPrefix(line, "old mode ") ||
+			strings.HasPrefix(line, "new mode ")):
+			hunkOrMeta++
+			isDiffLine = true
+		case inFileHeader && strings.HasPrefix(line, "index "):
+			isDiffLine = true
+		case strings.HasPrefix(line, "--- "):
+			if !hasDiffGit && !inFileHeader && !strings.HasPrefix(line, "--- PASS:") && !strings.HasPrefix(line, "--- FAIL:") && !strings.HasPrefix(line, "--- SKIP:") {
+				diffStarted = true
+				inFileHeader = true
+				inHunk = false
+			}
+			if inFileHeader {
+				minusHdr++
+				isDiffLine = true
+			} else if inHunk {
+				isDiffLine = true
+			}
+		case strings.HasPrefix(line, "+++ "):
+			if inFileHeader {
+				plusHdr++
+				isDiffLine = true
+			} else if inHunk {
+				isDiffLine = true
+			}
+		case inHunk && (strings.HasPrefix(line, `\ No newline at end of file`) ||
+			(len(line) > 0 && (line[0] == '+' || line[0] == '-' || line[0] == ' '))):
+			isDiffLine = true
+		default:
+			if isNonEmpty {
+				inFileHeader = false
+				inHunk = false
+			}
+		}
+		if isDiffLine {
+			diffBodyLines++
+		}
+		if diffStarted {
+			if isNonEmpty {
+				postDiffNonEmpty++
+			}
+			if isDiffLine {
+				postDiffBodyLines++
+			}
+		} else if isNonEmpty {
+			preDiffNonEmpty++
+		}
+		if rel < 0 {
+			break
+		}
+		pos = end + 1
+	}
+	validStructure := (diffHeaders >= 1 && hunkOrMeta >= 1) || (diffHeaders == 0 && minusHdr >= 1 && plusHdr >= 1 && hunkOrMeta >= 2)
+	if !validStructure || nonEmpty == 0 {
+		return false
+	}
+	if diffBodyLines*2 >= nonEmpty {
+		return true
+	}
+	// Route build/command logs (~75-150 lines) followed by a genuine multi-file/multi-hunk
+	// git diff to the diff distiller when the diff dominates everything from its first
+	// header onward, while keeping tiny-diff + large-log payloads routed to log compaction.
+	isMultiHunkOrFile := diffHeaders >= 2 || hunkOrMeta >= 2
+	if isMultiHunkOrFile && preDiffNonEmpty <= 180 && postDiffBodyLines >= 20 && postDiffNonEmpty > 0 && postDiffBodyLines*2 >= postDiffNonEmpty {
+		return true
+	}
+	return false
+}
+
+func parseGitDiffMatchingHeaders(rest string) (minusLine, plusLine string, ok bool) {
+	if strings.HasPrefix(rest, "a/") && (len(rest)-1)%2 == 0 {
+		mid := (len(rest) - 1) / 2
+		if mid >= 2 && rest[mid] == ' ' && strings.HasPrefix(rest[mid+1:], "b/") && rest[2:mid] == rest[mid+3:] {
+			p := rest[2:mid]
+			return "--- a/" + p, "+++ b/" + p, true
+		}
+	}
+	if strings.HasPrefix(rest, `"a/`) && (len(rest)-1)%2 == 0 {
+		mid := (len(rest) - 1) / 2
+		if mid >= 3 && rest[mid] == ' ' && strings.HasPrefix(rest[mid+1:], `"b/`) && rest[3:mid] == rest[mid+4:] {
+			p := rest[3:mid]
+			return `--- "a/` + p, `+++ "b/` + p, true
+		}
+	}
+	return "", "", false
+}
+
+func isGitDiffIndexLine(line string) bool {
+	if !strings.HasPrefix(line, "index ") {
+		return false
+	}
+	rest := line[len("index "):]
+	dots := strings.Index(rest, "..")
+	if dots <= 0 {
+		return false
+	}
+	left := rest[:dots]
+	right := rest[dots+2:]
+	if sp := strings.IndexByte(right, ' '); sp >= 0 {
+		right = right[:sp]
+	}
+	if len(left) < 4 || len(right) < 4 {
+		return false
+	}
+	for _, s := range []string{left, right} {
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// distillGitDiffLines losslessly distills unified git diff outputs by folding
+// redundant index hashes, matching --- a/P / +++ b/P headers, and unchanged ' '
+// hunk context lines while preserving every file header, @@ hunk header, +/-
+// change line, /dev/null marker, rename, mode change, and binary notice.
+func distillGitDiffLines(lines []string) string {
+	if len(lines) == 0 || strings.HasPrefix(lines[0], "[Babel ") {
+		return ""
+	}
+	out := make([]string, 0, len(lines))
+	folded := 0
+	inFileHeader := false
+	inHunk := false
+	hunkHasChanges := false
+	expectedMinus := ""
+	expectedPlus := ""
+	heldMinusRaw := ""
+	hasHeldMinus := false
+	var ctxRun []string
+
+	flushHeldMinus := func() {
+		if hasHeldMinus {
+			out = append(out, heldMinusRaw)
+			heldMinusRaw = ""
+			hasHeldMinus = false
+		}
+	}
+
+	flushCtx := func(atEnd bool) {
+		if len(ctxRun) == 0 {
+			return
+		}
+		if !hunkHasChanges {
+			if atEnd {
+				// Hunk had no +/- changes at all; keep context so nothing disappears.
+				out = append(out, ctxRun...)
+			} else {
+				// Leading context lines before the first +/- edit in a hunk.
+				folded += len(ctxRun)
+			}
+		} else if atEnd {
+			// Trailing context lines after the last +/- edit in a hunk.
+			folded += len(ctxRun)
+		} else if len(ctxRun) == 1 {
+			out = append(out, ctxRun[0])
+		} else {
+			out = append(out, fmt.Sprintf("... [folded %d context lines]", len(ctxRun)))
+			folded += len(ctxRun) - 1
+		}
+		ctxRun = ctxRun[:0]
+	}
+
+	for _, rawLine := range lines {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if strings.HasPrefix(line, "diff --git ") {
+			flushHeldMinus()
+			flushCtx(true)
+			inFileHeader = true
+			inHunk = false
+			hunkHasChanges = false
+			expectedMinus, expectedPlus, _ = parseGitDiffMatchingHeaders(line[len("diff --git "):])
+			out = append(out, rawLine)
+			continue
+		}
+		if strings.HasPrefix(line, "@@ ") || line == "@@" {
+			flushHeldMinus()
+			flushCtx(true)
+			inFileHeader = false
+			inHunk = true
+			hunkHasChanges = false
+			out = append(out, rawLine)
+			continue
+		}
+		if inFileHeader {
+			if isGitDiffIndexLine(line) {
+				folded++
+				continue
+			}
+			if expectedMinus != "" && line == expectedMinus {
+				heldMinusRaw = rawLine
+				hasHeldMinus = true
+				continue
+			}
+			if line == "--- /dev/null" {
+				flushHeldMinus()
+				expectedPlus = ""
+				out = append(out, rawLine)
+				continue
+			}
+			if hasHeldMinus {
+				if expectedPlus != "" && line == expectedPlus {
+					// Both --- a/P and +++ b/P matched diff --git a/P b/P; fold the pair.
+					heldMinusRaw = ""
+					hasHeldMinus = false
+					folded += 2
+					continue
+				}
+				// E.g. +++ /dev/null: preserve both --- a/P and +++ /dev/null.
+				flushHeldMinus()
+				out = append(out, rawLine)
+				continue
+			}
+			out = append(out, rawLine)
+			continue
+		}
+		if inHunk {
+			if len(line) > 0 && (line[0] == '+' || line[0] == '-') {
+				flushCtx(false)
+				if foldedLine, b64Cnt, _ := foldOversizedBase64DataURIs(rawLine); b64Cnt > 0 {
+					out = append(out, foldedLine)
+					folded += b64Cnt
+				} else {
+					out = append(out, rawLine)
+				}
+				hunkHasChanges = true
+				continue
+			}
+			if len(line) > 0 && line[0] == ' ' {
+				if foldedLine, b64Cnt, _ := foldOversizedBase64DataURIs(rawLine); b64Cnt > 0 {
+					ctxRun = append(ctxRun, foldedLine)
+					folded += b64Cnt
+				} else {
+					ctxRun = append(ctxRun, rawLine)
+				}
+				continue
+			}
+			if strings.HasPrefix(line, `\ No newline at end of file`) {
+				flushCtx(false)
+				out = append(out, rawLine)
+				continue
+			}
+			flushCtx(true)
+			inHunk = false
+		}
+		out = append(out, rawLine)
+	}
+	flushHeldMinus()
+	flushCtx(true)
+
+	if folded == 0 {
+		return ""
+	}
+	header := fmt.Sprintf("[Babel 历史工具输出蒸馏：git diff folded %d ctx/meta lines]", folded)
+	return header + "\n" + strings.Join(out, "\n")
+}
+
+func isLsPermByte(b byte) bool {
+	switch b {
+	case '-', 'd', 'l', 'c', 'b', 'p', 's':
+		return true
+	default:
+		return false
+	}
+}
+
+func isLsModeTriad(s string) bool {
+	if len(s) != 9 {
+		return false
+	}
+	for i, c := range []byte(s) {
+		switch i % 3 {
+		case 0:
+			if c != 'r' && c != '-' {
+				return false
+			}
+		case 1:
+			if c != 'w' && c != '-' {
+				return false
+			}
+		case 2:
+			if c != 'x' && c != 's' && c != 'S' && c != 't' && c != 'T' && c != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isLsLongEntryPrefix(s string) bool {
+	if len(s) < 12 || !isLsPermByte(s[0]) || !isLsModeTriad(s[1:10]) {
+		return false
+	}
+	i := 10
+	if i < len(s) && (s[i] == '@' || s[i] == '+' || s[i] == '.') {
+		i++
+	}
+	if i >= len(s) || (s[i] != ' ' && s[i] != '\t') {
+		return false
+	}
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	digits := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+		digits++
+	}
+	return digits > 0 && i < len(s) && (s[i] == ' ' || s[i] == '\t')
+}
+
+type lsLongEntry struct {
+	raw        string
+	perms      string
+	links      string
+	owner      string
+	group      string
+	size       string
+	mtime      string
+	name       string
+	nameStart  int
+	isSpecial  bool
+	isDotEntry bool
+}
+
+func nextTokenSpan(s string, pos int) (tok string, start, end int, ok bool) {
+	for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
+		pos++
+	}
+	if pos >= len(s) {
+		return "", 0, 0, false
+	}
+	start = pos
+	for pos < len(s) && s[pos] != ' ' && s[pos] != '\t' {
+		pos++
+	}
+	return s[start:pos], start, pos, true
+}
+
+func isISODatePrefix(s string) bool {
+	return len(s) == 10 && isAllASCIIDigits(s[0:4]) && s[4] == '-' && isAllASCIIDigits(s[5:7]) && s[7] == '-' && isAllASCIIDigits(s[8:10])
+}
+
+func isMonthAbbrev(s string) bool {
+	switch s {
+	case "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseLsLongEntry(raw string) (lsLongEntry, bool) {
+	line := strings.TrimSuffix(raw, "\r")
+	if !isLsLongEntryPrefix(line) {
+		return lsLongEntry{}, false
+	}
+	perms, _, pEnd, ok := nextTokenSpan(line, 0)
+	if !ok {
+		return lsLongEntry{}, false
+	}
+	links, _, pEnd, ok := nextTokenSpan(line, pEnd)
+	if !ok || !isAllASCIIDigits(links) {
+		return lsLongEntry{}, false
+	}
+	owner, _, pEnd, ok := nextTokenSpan(line, pEnd)
+	if !ok {
+		return lsLongEntry{}, false
+	}
+	group, _, pEnd, ok := nextTokenSpan(line, pEnd)
+	if !ok {
+		return lsLongEntry{}, false
+	}
+	size, _, pEnd, ok := nextTokenSpan(line, pEnd)
+	if !ok {
+		return lsLongEntry{}, false
+	}
+	// Handle device major, minor numbers safely as special entries.
+	if strings.HasSuffix(size, ",") {
+		minor, _, mEnd, ok2 := nextTokenSpan(line, pEnd)
+		if !ok2 {
+			return lsLongEntry{}, false
+		}
+		size = size + " " + minor
+		pEnd = mEnd
+	}
+	t1, _, pEnd, ok := nextTokenSpan(line, pEnd)
+	if !ok {
+		return lsLongEntry{}, false
+	}
+	var mtime string
+	switch {
+	case isISODatePrefix(t1):
+		t2, _, p2, ok2 := nextTokenSpan(line, pEnd)
+		if !ok2 {
+			return lsLongEntry{}, false
+		}
+		pEnd = p2
+		mtime = t1 + " " + t2
+	case isMonthAbbrev(t1):
+		t2, _, p2, ok2 := nextTokenSpan(line, pEnd)
+		if !ok2 {
+			return lsLongEntry{}, false
+		}
+		t3, _, p3, ok3 := nextTokenSpan(line, p2)
+		if !ok3 {
+			return lsLongEntry{}, false
+		}
+		pEnd = p3
+		mtime = t1 + " " + t2 + " " + t3
+	default:
+		return lsLongEntry{}, false
+	}
+	for pEnd < len(line) && (line[pEnd] == ' ' || line[pEnd] == '\t') {
+		pEnd++
+	}
+	if pEnd >= len(line) {
+		return lsLongEntry{}, false
+	}
+	name := line[pEnd:]
+	isDot := name == "." || name == ".."
+	isSpecial := perms[0] != '-' || strings.Contains(name, " -> ") || strings.Contains(size, ",")
+	return lsLongEntry{
+		raw:        raw,
+		perms:      perms,
+		links:      links,
+		owner:      owner,
+		group:      group,
+		size:       size,
+		mtime:      mtime,
+		name:       name,
+		nameStart:  pEnd,
+		isSpecial:  isSpecial,
+		isDotEntry: isDot,
+	}, true
+}
+
+func looksLikeDirListingOnly(cleaned string) bool {
+	if !strings.Contains(cleaned, "\n") {
+		return false
+	}
+	hasTreeGlyph := strings.Contains(cleaned, "├── ") || strings.Contains(cleaned, "└── ")
+	if hasTreeGlyph {
+		return true
+	}
+	lsEntries := 0
+	pathLines := 0
+	scanned := 0
+	pos := 0
+	for scanned < 120 && pos <= len(cleaned) {
+		rel := strings.IndexByte(cleaned[pos:], '\n')
+		end := len(cleaned)
+		if rel >= 0 {
+			end = pos + rel
+		}
+		line := strings.TrimSuffix(cleaned[pos:end], "\r")
+		scanned++
+		if isLsLongEntryPrefix(line) {
+			lsEntries++
+			if lsEntries >= 4 {
+				return true
+			}
+		} else if isFindLikePathLine(line) {
+			pathLines++
+			if pathLines >= 12 {
+				return true
+			}
+		}
+		if rel < 0 {
+			break
+		}
+		pos = end + 1
+	}
+	return false
+}
+
+func looksLikeDirListing(cleaned string) bool {
+	if looksLikeDirListingOnly(cleaned) {
+		return true
+	}
+	if hasFoldableBase64DataURI(cleaned) {
+		return true
+	}
+	if !looksLikeGrepOutput(cleaned) && !looksLikeCodeToolOutput(cleaned) {
+		if looksLikeMultiPkgTestSummary(cleaned) || looksLikeBuildKitOrInfraPlan(cleaned) {
+			return true
+		}
+	}
+	return false
+}
+
+func isFindLikePathLine(line string) bool {
+	if line == "" || line[0] == ' ' || line[0] == '\t' || strings.ContainsAny(line, " \t") {
+		return false
+	}
+	if !strings.Contains(line, "/") || strings.Contains(line, "://") || strings.Contains(line, ":") {
+		return false
+	}
+	if strings.HasPrefix(line, "---") || strings.HasPrefix(line, "+++") || strings.HasPrefix(line, "diff ") {
+		return false
+	}
+	return true
+}
+
+func distillLsLongRun(entries []lsLongEntry) ([]string, int) {
+	if len(entries) < 4 {
+		out := make([]string, len(entries))
+		for i, e := range entries {
+			out[i] = e.raw
+		}
+		return out, 0
+	}
+
+	type metaKey struct {
+		perms string
+		links string
+		owner string
+		group string
+	}
+	metaCounts := make(map[metaKey]int, 4)
+	timeCounts := make(map[string]int, 8)
+	var bestMeta metaKey
+	bestMetaCount := 0
+	bestTime := ""
+	bestTimeCount := 0
+	for _, e := range entries {
+		if e.isDotEntry {
+			continue
+		}
+		mk := metaKey{perms: e.perms, links: e.links, owner: e.owner, group: e.group}
+		metaCounts[mk]++
+		if metaCounts[mk] > bestMetaCount {
+			bestMetaCount = metaCounts[mk]
+			bestMeta = mk
+		}
+		timeCounts[e.mtime]++
+		if timeCounts[e.mtime] > bestTimeCount {
+			bestTimeCount = timeCounts[e.mtime]
+			bestTime = e.mtime
+		}
+	}
+
+	useCommonMeta := bestMetaCount >= 4 && bestMetaCount*2 >= len(entries)
+	useCommonTime := useCommonMeta && bestTimeCount >= 4 && bestTimeCount*4 >= len(entries)*3
+
+	out := make([]string, 0, len(entries)+2)
+	folded := 0
+	if useCommonMeta {
+		if useCommonTime {
+			out = append(out, fmt.Sprintf("[ls -l common: %s %s %s:%s %s]", bestMeta.perms, bestMeta.links, bestMeta.owner, bestMeta.group, bestTime))
+		} else {
+			out = append(out, fmt.Sprintf("[ls -l common: %s %s %s:%s]", bestMeta.perms, bestMeta.links, bestMeta.owner, bestMeta.group))
+		}
+	}
+
+	formatEntry := func(e lsLongEntry) string {
+		if useCommonMeta && e.perms == bestMeta.perms && e.links == bestMeta.links && e.owner == bestMeta.owner && e.group == bestMeta.group {
+			if useCommonTime && e.mtime == bestTime {
+				return e.size + " " + e.name
+			}
+			return e.size + " " + e.mtime + " " + e.name
+		}
+		return e.perms + " " + e.links + " " + e.owner + " " + e.group + " " + e.size + " " + e.mtime + " " + e.name
+	}
+
+	// Fold long contiguous runs (>8) of non-special sibling entries while keeping
+	// ., .., directories, symlinks, and differing metadata entries intact.
+	for i := 0; i < len(entries); {
+		e := entries[i]
+		if e.isDotEntry || e.isSpecial {
+			out = append(out, formatEntry(e))
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(entries) && !entries[j].isDotEntry && !entries[j].isSpecial {
+			j++
+		}
+		runLen := j - i
+		if runLen > 8 {
+			for k := i; k < i+4; k++ {
+				out = append(out, formatEntry(entries[k]))
+			}
+			omitted := runLen - 6
+			out = append(out, fmt.Sprintf("... [folded %d entries (%s .. %s)] ...", omitted, entries[i+4].name, entries[j-3].name))
+			folded += omitted
+			for k := j - 2; k < j; k++ {
+				out = append(out, formatEntry(entries[k]))
+			}
+		} else {
+			for k := i; k < j; k++ {
+				out = append(out, formatEntry(entries[k]))
+			}
+		}
+		i = j
+	}
+	if useCommonMeta {
+		folded += bestMetaCount
+	}
+	return out, folded
+}
+
+func parseTreeLinePrefix(line string) (indentPart, branchGlyph, name string, ok bool) {
+	for _, marker := range []string{"├── ", "└── "} {
+		if idx := strings.Index(line, marker); idx >= 0 {
+			prefix := line[:idx]
+			// Ensure prefix consists only of tree indentation tokens.
+			valid := true
+			for pos := 0; pos < len(prefix); {
+				switch {
+				case strings.HasPrefix(prefix[pos:], "│"):
+					pos += len("│")
+				case prefix[pos] == ' ' || prefix[pos] == '\t':
+					pos++
+				default:
+					valid = false
+					pos = len(prefix)
+				}
+			}
+			if !valid {
+				return "", "", "", false
+			}
+			return prefix, marker, line[idx+len(marker):], true
+		}
+	}
+	return "", "", "", false
+}
+
+func treeIndentCols(prefix string) int {
+	cols := 0
+	for i := 0; i < len(prefix); {
+		if strings.HasPrefix(prefix[i:], "│") {
+			cols++
+			i += len("│")
+			continue
+		}
+		if prefix[i] == ' ' {
+			cols++
+			i++
+			continue
+		}
+		if prefix[i] == '\t' {
+			cols += 4 - (cols % 4)
+			i++
+			continue
+		}
+		break
+	}
+	return cols
+}
+
+func isTreeLineAtDepthOrMore(line string, minCols int) bool {
+	return treeIndentCols(line) > minCols
+}
+
+// distillDirListingLines distills ls -la, tree, and find directory outputs
+// by factoring repetitive ls -l columns and folding >8-item sibling runs
+// while preserving directory hierarchy, special entries, and head/tail names.
+// When invoked via distillToolResultDeterministic for oversized base64 data URIs,
+// multi-package test summaries, or BuildKit/Terraform/Pulumi floods, it dispatches
+// cleanly and delegates any remaining structured payloads.
+func distillDirListingLines(lines []string, origRunes int) string {
+	if len(lines) == 0 || strings.HasPrefix(lines[0], "[Babel ") {
+		return ""
+	}
+	if res := distillDirListingOnlyLines(lines, origRunes); res != "" {
+		return res
+	}
+	text := strings.Join(lines, "\n")
+	if hasFoldableBase64DataURI(text) {
+		if foldedText, b64Count, b64Chars := foldOversizedBase64DataURIs(text); b64Count > 0 {
+			foldedLines := strings.Split(foldedText, "\n")
+			if res := distillDirListingOnlyLines(foldedLines, origRunes); res != "" {
+				return res
+			}
+			if looksLikeGrepOutput(foldedText) {
+				if res := distillGrepSearchLines(foldedLines, origRunes); res != "" {
+					return res
+				}
+			}
+			if looksLikeCodeToolOutput(foldedText) {
+				if res := distillToolResultCode(foldedLines, origRunes); res != "" {
+					return res
+				}
+			} else if res := distillSpecializedTestOrInfraLines(foldedLines, origRunes); res != "" {
+				return res
+			}
+			if len(foldedLines) >= 10 && b64Chars*2 < origRunes {
+				if res := distillLogOutputDeterministic(foldedText, origRunes); res != "" {
+					return res
+				}
+			}
+			return fmt.Sprintf("[Babel 历史工具输出蒸馏：folded %d base64 data URI(s) (%d chars)]\n%s", b64Count, b64Chars, foldedText)
+		}
+	}
+	return distillSpecializedTestOrInfraLines(lines, origRunes)
+}
+
+func distillDirListingOnlyLines(lines []string, origRunes int) string {
+	if len(lines) == 0 || strings.HasPrefix(lines[0], "[Babel ") {
+		return ""
+	}
+	if !looksLikeDirListingOnly(strings.Join(lines, "\n")) {
+		return ""
+	}
+	out := make([]string, 0, len(lines))
+	folded := 0
+
+	// Stage 1: ls -l entry blocks.
+	for i := 0; i < len(lines); {
+		if firstEntry, ok := parseLsLongEntry(lines[i]); ok {
+			run := []lsLongEntry{firstEntry}
+			j := i + 1
+			for j < len(lines) {
+				e, ok2 := parseLsLongEntry(lines[j])
+				if !ok2 {
+					break
+				}
+				run = append(run, e)
+				j++
+			}
+			compacted, f := distillLsLongRun(run)
+			out = append(out, compacted...)
+			folded += f
+			i = j
+			continue
+		}
+		out = append(out, lines[i])
+		i++
+	}
+
+	// Stage 2: tree leaf sibling runs (>8 consecutive leaves at identical indent).
+	hasTree := false
+	for _, ln := range out {
+		if strings.Contains(ln, "├── ") || strings.Contains(ln, "└── ") {
+			hasTree = true
+			break
+		}
+	}
+	if hasTree && len(out) > 8 {
+		stage2 := make([]string, 0, len(out))
+		for i := 0; i < len(out); {
+			indent, _, name, ok := parseTreeLinePrefix(out[i])
+			if !ok {
+				stage2 = append(stage2, out[i])
+				i++
+				continue
+			}
+			indentCols := treeIndentCols(indent)
+			isLeaf := func(idx int) bool {
+				if idx+1 >= len(out) {
+					return true
+				}
+				return !isTreeLineAtDepthOrMore(out[idx+1], indentCols)
+			}
+			if !isLeaf(i) {
+				stage2 = append(stage2, out[i])
+				i++
+				continue
+			}
+			type treeLeaf struct {
+				raw  string
+				name string
+			}
+			leaves := []treeLeaf{{raw: out[i], name: name}}
+			j := i + 1
+			for j < len(out) {
+				ind2, _, name2, ok2 := parseTreeLinePrefix(out[j])
+				if !ok2 || ind2 != indent || !isLeaf(j) {
+					break
+				}
+				leaves = append(leaves, treeLeaf{raw: out[j], name: name2})
+				j++
+			}
+			if len(leaves) > 8 {
+				for k := 0; k < 4; k++ {
+					stage2 = append(stage2, leaves[k].raw)
+				}
+				omitted := len(leaves) - 6
+				stage2 = append(stage2, fmt.Sprintf("%s... [folded %d tree entries (%s .. %s)] ...", indent, omitted, leaves[4].name, leaves[len(leaves)-3].name))
+				folded += omitted
+				for k := len(leaves) - 2; k < len(leaves); k++ {
+					stage2 = append(stage2, leaves[k].raw)
+				}
+			} else {
+				for _, lf := range leaves {
+					stage2 = append(stage2, lf.raw)
+				}
+			}
+			i = j
+		}
+		out = stage2
+	}
+
+	// Stage 3: find-style sibling path runs (>8 consecutive paths in same parent dir).
+	hasFindPaths := false
+	if len(out) > 8 {
+		pathCnt := 0
+		for _, ln := range out {
+			if isFindLikePathLine(strings.TrimSuffix(ln, "\r")) {
+				pathCnt++
+				if pathCnt > 8 {
+					hasFindPaths = true
+					break
+				}
+			}
+		}
+	}
+	if hasFindPaths {
+		stage3 := make([]string, 0, len(out))
+		for i := 0; i < len(out); {
+			line := strings.TrimSuffix(out[i], "\r")
+			if !isFindLikePathLine(line) {
+				stage3 = append(stage3, out[i])
+				i++
+				continue
+			}
+			slash := strings.LastIndexByte(line, '/')
+			dir := line[:slash]
+			j := i + 1
+			for j < len(out) {
+				nxt := strings.TrimSuffix(out[j], "\r")
+				if !isFindLikePathLine(nxt) {
+					break
+				}
+				s2 := strings.LastIndexByte(nxt, '/')
+				if s2 != slash || nxt[:s2] != dir {
+					break
+				}
+				j++
+			}
+			runLen := j - i
+			if runLen > 8 {
+				for k := i; k < i+4; k++ {
+					stage3 = append(stage3, out[k])
+				}
+				omitted := runLen - 6
+				firstBase := strings.TrimSuffix(out[i+4], "\r")[slash+1:]
+				lastBase := strings.TrimSuffix(out[j-3], "\r")[slash+1:]
+				stage3 = append(stage3, fmt.Sprintf("... [folded %d paths in %s/ (%s .. %s)] ...", omitted, dir, firstBase, lastBase))
+				folded += omitted
+				for k := j - 2; k < j; k++ {
+					stage3 = append(stage3, out[k])
+				}
+			} else {
+				stage3 = append(stage3, out[i:j]...)
+			}
+			i = j
+		}
+		out = stage3
+	}
+
+	if folded == 0 {
+		return ""
+	}
+	header := fmt.Sprintf("[Babel 历史工具输出蒸馏：dir listing %d lines / %d chars, folded %d items]", len(lines), origRunes, folded)
+	return header + "\n" + strings.Join(out, "\n")
+}
+
+func extractGoTestNameAfterPrefix(trimmed, prefix string) (string, bool) {
+	if !strings.HasPrefix(trimmed, prefix) {
+		return "", false
+	}
+	rest := strings.TrimSpace(trimmed[len(prefix):])
+	if rest == "" {
+		return "", false
+	}
+	if sp := strings.IndexAny(rest, " \t("); sp > 0 {
+		return rest[:sp], true
+	}
+	return rest, true
+}
+
+func markGoTestAncestors(set map[string]bool, name string) {
+	set[name] = true
+	for idx := strings.LastIndexByte(name, '/'); idx > 0; idx = strings.LastIndexByte(name[:idx], '/') {
+		set[name[:idx]] = true
+	}
+}
+
+func isPytestPassLine(line string) bool {
+	t := strings.TrimSpace(line)
+	if t == "" {
+		return false
+	}
+	colonIdx := strings.Index(t, "::")
+	if colonIdx <= 0 {
+		return false
+	}
+	modPart := t[:colonIdx]
+	if !strings.HasSuffix(modPart, ".py") || strings.ContainsAny(modPart, " \t") {
+		return false
+	}
+	if strings.Contains(t, "FAILED") || strings.Contains(t, "ERROR") || strings.Contains(t, "XFAIL") || strings.Contains(t, "SKIPPED") {
+		return false
+	}
+	if strings.HasSuffix(t, " PASSED") {
+		return true
+	}
+	if !strings.HasSuffix(t, "%]") {
+		return false
+	}
+	idx := strings.LastIndex(t, " PASSED ")
+	if idx < 0 {
+		return false
+	}
+	pct := strings.TrimSpace(t[idx+len(" PASSED "):])
+	if len(pct) < 4 || pct[0] != '[' || pct[len(pct)-2] != '%' || pct[len(pct)-1] != ']' {
+		return false
+	}
+	inner := strings.TrimSpace(pct[1 : len(pct)-2])
+	return isAllASCIIDigits(inner)
+}
+
+func isCargoTestPassLine(line string) bool {
+	t := strings.TrimSpace(line)
+	if !strings.HasPrefix(t, "test ") || !strings.HasSuffix(t, " ... ok") {
+		return false
+	}
+	mid := t[len("test ") : len(t)-len(" ... ok")]
+	return mid != "" && !strings.ContainsAny(mid, " \t")
+}
+
+func parseJestVitestPassLineEx(line string) (indent string, isFileSummary bool, testCases int, ok bool) {
+	lead := 0
+	for lead < len(line) && (line[lead] == ' ' || line[lead] == '\t') {
+		lead++
+	}
+	t := strings.TrimSpace(line[lead:])
+	var rest string
+	switch {
+	case strings.HasPrefix(t, "✓ "):
+		rest = t[len("✓ "):]
+	case strings.HasPrefix(t, "√ "):
+		rest = t[len("√ "):]
+	default:
+		return "", false, 0, false
+	}
+	if rest == "" || strings.HasPrefix(rest, "Tests ") || strings.HasPrefix(rest, "Test Files ") {
+		return "", false, 0, false
+	}
+	hasTestFile := strings.Contains(rest, ".test.") || strings.Contains(rest, ".spec.") ||
+		strings.Contains(rest, "_test.") || strings.Contains(rest, "/__tests__/")
+	if hasTestFile {
+		if idx := strings.LastIndexByte(rest, '('); idx >= 0 {
+			if closeIdx := strings.IndexByte(rest[idx:], ')'); closeIdx > 1 {
+				inner := strings.TrimSpace(rest[idx+1 : idx+closeIdx])
+				numEnd := 0
+				for numEnd < len(inner) && inner[numEnd] >= '0' && inner[numEnd] <= '9' {
+					numEnd++
+				}
+				if numEnd > 0 {
+					afterNum := strings.TrimSpace(inner[numEnd:])
+					if afterNum == "" || strings.HasPrefix(afterNum, "test") || strings.HasPrefix(afterNum, "|") {
+						if n, err := strconv.Atoi(inner[:numEnd]); err == nil && n > 0 {
+							testCases = n
+						}
+						isFileSummary = true
+					}
+				}
+			}
+		}
+		if !isFileSummary && (strings.HasSuffix(rest, "ms") || strings.HasSuffix(rest, "s")) {
+			// Vitest/Jest file summary without explicit count, e.g. "✓ src/a.test.ts 12ms".
+			if sp := strings.LastIndexByte(rest, ' '); sp > 0 {
+				dur := rest[sp+1:]
+				if len(dur) >= 2 && (strings.HasSuffix(dur, "ms") || strings.HasSuffix(dur, "s")) && dur[0] >= '0' && dur[0] <= '9' {
+					isFileSummary = true
+				}
+			}
+		}
+	}
+	return line[:lead], isFileSummary, testCases, true
+}
+
+func parseJestVitestPassLine(line string) (indent string, isFileSummary, ok bool) {
+	indent, isFileSummary, _, ok = parseJestVitestPassLineEx(line)
+	return indent, isFileSummary, ok
+}
+
+func isLikelyTestFileToken(tok string) bool {
+	if tok == "" || strings.ContainsAny(tok, " \t\r\n") {
+		return false
+	}
+	if strings.Contains(tok, ".test.") || strings.Contains(tok, ".spec.") ||
+		strings.Contains(tok, "_test.") || strings.Contains(tok, "/__tests__/") {
+		return true
+	}
+	if strings.ContainsRune(tok, '/') {
+		for _, ext := range []string{".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"} {
+			if strings.HasSuffix(tok, ext) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseJestSuiteStatusLine(line string) (kind, file string, ok bool) {
+	t := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+	switch {
+	case strings.HasPrefix(t, "PASS "):
+		kind = "PASS"
+		t = strings.TrimSpace(t[len("PASS "):])
+	case strings.HasPrefix(t, "FAIL "):
+		kind = "FAIL"
+		t = strings.TrimSpace(t[len("FAIL "):])
+	case strings.HasPrefix(t, "RUNS "):
+		kind = "RUNS"
+		t = strings.TrimSpace(t[len("RUNS "):])
+	default:
+		return "", "", false
+	}
+	if t == "" {
+		return "", "", false
+	}
+	if kind == "PASS" && (strings.Contains(t, "FAIL") || strings.Contains(t, "ERROR")) {
+		return "", "", false
+	}
+	// Jest may emit "<project> <path/to/file.test.ts> (1.23 s)".
+	pos := 0
+	for i := 0; i < 2; i++ {
+		tok, _, nextPos, hasTok := nextTokenSpan(t, pos)
+		if !hasTok {
+			break
+		}
+		if isLikelyTestFileToken(tok) {
+			return kind, tok, true
+		}
+		pos = nextPos
+	}
+	return "", "", false
+}
+
+func parseGoTestPkgLine(line string) (kind byte, pkg string, ok bool) {
+	t := strings.TrimSuffix(line, "\r")
+	if t == "" || t[0] == ' ' || t[0] == '\t' {
+		return 0, "", false
+	}
+	var rest string
+	switch {
+	case strings.HasPrefix(t, "?\t"), strings.HasPrefix(t, "? "):
+		kind = '?'
+		rest = t[1:]
+	case strings.HasPrefix(t, "ok\t"), strings.HasPrefix(t, "ok "):
+		kind = 'o'
+		rest = t[2:]
+	default:
+		return 0, "", false
+	}
+	if len(rest) == 0 {
+		return 0, "", false
+	}
+	// Go cmd/go separates status from package with spaces + '\t' (or '\t').
+	tabIdx := strings.IndexByte(rest, '\t')
+	if tabIdx < 0 {
+		return 0, "", false
+	}
+	for i := 0; i < tabIdx; i++ {
+		if rest[i] != ' ' {
+			return 0, "", false
+		}
+	}
+	afterStatus := rest[tabIdx+1:]
+	pkgEnd := strings.IndexAny(afterStatus, " \t")
+	if pkgEnd <= 0 {
+		return 0, "", false
+	}
+	pkg = afterStatus[:pkgEnd]
+	tail := strings.TrimSpace(afterStatus[pkgEnd:])
+	if kind == '?' {
+		if tail == "[no test files]" {
+			return '?', pkg, true
+		}
+		return 0, "", false
+	}
+	if strings.Contains(tail, "[no tests to run]") || strings.Contains(tail, "FAIL") || strings.Contains(tail, "ERROR") {
+		return 0, "", false
+	}
+	if strings.HasPrefix(tail, "(cached)") {
+		return 'o', pkg, true
+	}
+	durEnd := strings.IndexAny(tail, " \t")
+	dur := tail
+	if durEnd > 0 {
+		dur = tail[:durEnd]
+	}
+	if len(dur) >= 2 && dur[len(dur)-1] == 's' && dur[0] >= '0' && dur[0] <= '9' {
+		return 'o', pkg, true
+	}
+	return 0, "", false
+}
+
+func isFoldableGoPassPkgEvent(line string) bool {
+	t := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+	return strings.HasPrefix(t, "=== RUN ") ||
+		strings.HasPrefix(t, "=== PAUSE ") ||
+		strings.HasPrefix(t, "=== CONT ") ||
+		strings.HasPrefix(t, "--- PASS: ") ||
+		strings.HasPrefix(t, "... [folded ")
+}
+
+func foldGoTestPassingPkgBlocks(lines []string) ([]string, int) {
+	if len(lines) < 8 {
+		return lines, 0
+	}
+	type pkgBlock struct {
+		start  int
+		end    int
+		okLine string
+	}
+	var blocks []pkgBlock
+	for i := 0; i < len(lines); {
+		if !isFoldableGoPassPkgEvent(lines[i]) {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(lines) && isFoldableGoPassPkgEvent(lines[j]) {
+			j++
+		}
+		if j+1 < len(lines) && strings.TrimSpace(strings.TrimSuffix(lines[j], "\r")) == "PASS" {
+			if k, _, ok := parseGoTestPkgLine(lines[j+1]); ok && k == 'o' {
+				blocks = append(blocks, pkgBlock{start: i, end: j + 2, okLine: lines[j+1]})
+				i = j + 2
+				continue
+			}
+		}
+		i = j
+	}
+	if len(blocks) < 4 {
+		return lines, 0
+	}
+	var out []string
+	folded := 0
+	cursor := 0
+	for bIdx := 0; bIdx < len(blocks); {
+		runEnd := bIdx + 1
+		for runEnd < len(blocks) && blocks[runEnd].start == blocks[runEnd-1].end {
+			runEnd++
+		}
+		runLen := runEnd - bIdx
+		if runLen >= 4 {
+			if out == nil {
+				out = make([]string, 0, len(lines))
+			}
+			out = append(out, lines[cursor:blocks[bIdx].start]...)
+			firstBlk := blocks[bIdx]
+			lastBlk := blocks[runEnd-1]
+			out = append(out, firstBlk.okLine)
+			omittedLines := lastBlk.end - firstBlk.start - 2
+			out = append(out, fmt.Sprintf("... [Babel folded %d passing go test packages (%d lines, %d total)] ...", runLen-2, omittedLines, runLen))
+			out = append(out, lastBlk.okLine)
+			folded += omittedLines
+			cursor = lastBlk.end
+			bIdx = runEnd
+			continue
+		}
+		bIdx = runEnd
+	}
+	if out == nil {
+		return lines, 0
+	}
+	out = append(out, lines[cursor:]...)
+	return out, folded
+}
+
+func formatGoPkgFoldSummary(okCount, noTestCount, total int) string {
+	switch {
+	case okCount > 0 && noTestCount > 0:
+		return fmt.Sprintf("... [Babel folded %d go test packages (%d ok, %d [no test files], %d total)] ...", total-2, okCount, noTestCount, total)
+	case noTestCount > 0:
+		return fmt.Sprintf("... [Babel folded %d [no test files] go packages (%d total)] ...", total-2, total)
+	default:
+		return fmt.Sprintf("... [Babel folded %d passing go test packages (%d total)] ...", total-2, total)
+	}
+}
+
+// distillTestRunnerLines collapses passing test-runner lines across parallel
+// go test (=== RUN / === PAUSE / === CONT / --- PASS:), multi-package go test
+// summaries (? [no test files] / ok), pytest, cargo test, and jest/vitest outputs
+// while preserving every failure, skip, panic, and log.
+func distillTestRunnerLines(lines []string) ([]string, int) {
+	if len(lines) < 4 {
+		return lines, 0
+	}
+
+	// Pass A: parallel/sequential go test passing protocol lines.
+	cur := lines
+	totalFolded := 0
+
+	goPassCount := 0
+	for _, ln := range cur {
+		if strings.HasPrefix(strings.TrimSpace(ln), "--- PASS: ") {
+			goPassCount++
+		}
+	}
+	if goPassCount >= 4 {
+		passedTests := make(map[string]bool, goPassCount)
+		failedTests := make(map[string]bool, 4)
+		for _, ln := range cur {
+			t := strings.TrimSpace(ln)
+			if name, ok := extractGoTestNameAfterPrefix(t, "--- FAIL:"); ok {
+				markGoTestAncestors(failedTests, name)
+			} else if name, ok := extractGoTestNameAfterPrefix(t, "--- SKIP:"); ok {
+				markGoTestAncestors(failedTests, name)
+			} else if name, ok := extractGoTestNameAfterPrefix(t, "--- PASS:"); ok {
+				passedTests[name] = true
+			}
+		}
+		isGoPassProto := make([]bool, len(cur))
+		isGoPassResult := make([]bool, len(cur))
+		for i, ln := range cur {
+			t := strings.TrimSpace(ln)
+			var name string
+			var ok bool
+			switch {
+			case strings.HasPrefix(t, "=== RUN "):
+				name, ok = extractGoTestNameAfterPrefix(t, "=== RUN")
+			case strings.HasPrefix(t, "=== PAUSE "):
+				name, ok = extractGoTestNameAfterPrefix(t, "=== PAUSE")
+			case strings.HasPrefix(t, "=== CONT "):
+				name, ok = extractGoTestNameAfterPrefix(t, "=== CONT")
+			case strings.HasPrefix(t, "--- PASS:"):
+				name, ok = extractGoTestNameAfterPrefix(t, "--- PASS:")
+				if ok {
+					isGoPassResult[i] = true
+				}
+			}
+			if ok && passedTests[name] && !failedTests[name] {
+				isGoPassProto[i] = true
+			}
+		}
+		nextCur := make([]string, 0, len(cur))
+		for i := 0; i < len(cur); {
+			if !isGoPassProto[i] {
+				nextCur = append(nextCur, cur[i])
+				i++
+				continue
+			}
+			j := i + 1
+			for j < len(cur) && isGoPassProto[j] {
+				j++
+			}
+			if j-i >= 4 {
+				firstKeep := i
+				lastKeep := j - 1
+				passResultsInRun := 0
+				for k := i; k < j; k++ {
+					if isGoPassResult[k] {
+						if passResultsInRun == 0 {
+							firstKeep = k
+						}
+						lastKeep = k
+						passResultsInRun++
+					}
+				}
+				if firstKeep == lastKeep {
+					nextCur = append(nextCur, cur[firstKeep])
+					nextCur = append(nextCur, fmt.Sprintf("... [folded %d passing go test events] ...", j-i-1))
+					totalFolded += j - i - 1
+				} else {
+					nextCur = append(nextCur, cur[firstKeep])
+					if passResultsInRun > 0 {
+						nextCur = append(nextCur, fmt.Sprintf("... [folded %d passing go test events (%d passed)] ...", j-i-2, passResultsInRun))
+					} else {
+						nextCur = append(nextCur, fmt.Sprintf("... [folded %d passing go test events] ...", j-i-2))
+					}
+					nextCur = append(nextCur, cur[lastKeep])
+					totalFolded += j - i - 2
+				}
+			} else {
+				nextCur = append(nextCur, cur[i:j]...)
+			}
+			i = j
+		}
+		cur = nextCur
+	}
+
+	// Pass A2: multi-package go test -v passing blocks (RUN/PASS/ok \tpkg).
+	if goBlkCur, goBlkFolded := foldGoTestPassingPkgBlocks(cur); goBlkFolded > 0 {
+		cur = goBlkCur
+		totalFolded += goBlkFolded
+	}
+
+	// Pre-scan Jest PASS / FAIL suite statuses so RUNS <file> folds only for passing files.
+	var passedJestFiles map[string]bool
+	var failedJestFiles map[string]bool
+	for _, ln := range cur {
+		if k, f, ok := parseJestSuiteStatusLine(ln); ok {
+			switch k {
+			case "PASS":
+				if passedJestFiles == nil {
+					passedJestFiles = make(map[string]bool, 8)
+				}
+				passedJestFiles[f] = true
+			case "FAIL":
+				if failedJestFiles == nil {
+					failedJestFiles = make(map[string]bool, 4)
+				}
+				failedJestFiles[f] = true
+			}
+		}
+	}
+
+	// Pass B: go test pkg summaries, pytest, cargo test, and jest/vitest passing runs.
+	var out []string
+	for i := 0; i < len(cur); {
+		if pkgKind, _, ok := parseGoTestPkgLine(cur[i]); ok {
+			okCnt := 0
+			noTestCnt := 0
+			if pkgKind == 'o' {
+				okCnt = 1
+			} else {
+				noTestCnt = 1
+			}
+			j := i + 1
+			for j < len(cur) {
+				k2, _, ok2 := parseGoTestPkgLine(cur[j])
+				if !ok2 {
+					break
+				}
+				if k2 == 'o' {
+					okCnt++
+				} else {
+					noTestCnt++
+				}
+				j++
+			}
+			if j-i >= 4 {
+				if out == nil {
+					out = make([]string, 0, len(cur))
+					out = append(out, cur[:i]...)
+				}
+				out = append(out, cur[i], formatGoPkgFoldSummary(okCnt, noTestCnt, j-i), cur[j-1])
+				totalFolded += j - i - 2
+				i = j
+				continue
+			}
+			if out != nil {
+				out = append(out, cur[i:j]...)
+			}
+			i = j
+			continue
+		}
+		if isPytestPassLine(cur[i]) {
+			j := i + 1
+			for j < len(cur) && isPytestPassLine(cur[j]) {
+				j++
+			}
+			if j-i >= 4 {
+				if out == nil {
+					out = make([]string, 0, len(cur))
+					out = append(out, cur[:i]...)
+				}
+				out = append(out, cur[i], fmt.Sprintf("... [folded %d passing pytest cases (%d total)] ...", j-i-2, j-i), cur[j-1])
+				totalFolded += j - i - 2
+				i = j
+				continue
+			}
+			if out != nil {
+				out = append(out, cur[i:j]...)
+			}
+			i = j
+			continue
+		}
+		if isCargoTestPassLine(cur[i]) {
+			j := i + 1
+			for j < len(cur) && isCargoTestPassLine(cur[j]) {
+				j++
+			}
+			if j-i >= 4 {
+				if out == nil {
+					out = make([]string, 0, len(cur))
+					out = append(out, cur[:i]...)
+				}
+				out = append(out, cur[i], fmt.Sprintf("... [folded %d passing cargo tests (%d total)] ...", j-i-2, j-i), cur[j-1])
+				totalFolded += j - i - 2
+				i = j
+				continue
+			}
+			if out != nil {
+				out = append(out, cur[i:j]...)
+			}
+			i = j
+			continue
+		}
+		if indent, isSummary, firstCases, ok := parseJestVitestPassLineEx(cur[i]); ok {
+			totalCases := firstCases
+			j := i + 1
+			for j < len(cur) {
+				ind2, sum2, cases2, ok2 := parseJestVitestPassLineEx(cur[j])
+				if !ok2 || ind2 != indent || sum2 != isSummary {
+					break
+				}
+				totalCases += cases2
+				j++
+			}
+			minRun := 4
+			if isSummary {
+				minRun = 6
+			}
+			if j-i >= minRun {
+				if out == nil {
+					out = make([]string, 0, len(cur))
+					out = append(out, cur[:i]...)
+				}
+				var summaryLine string
+				if isSummary && totalCases > 0 {
+					summaryLine = fmt.Sprintf("%s... [Babel folded %d passing test files (%d tests, %d files total)] ...", indent, j-i-2, totalCases, j-i)
+				} else {
+					summaryLine = fmt.Sprintf("%s... [folded %d passing tests (%d total)] ...", indent, j-i-2, j-i)
+				}
+				out = append(out, cur[i], summaryLine, cur[j-1])
+				totalFolded += j - i - 2
+				i = j
+				continue
+			}
+			if out != nil {
+				out = append(out, cur[i:j]...)
+			}
+			i = j
+			continue
+		}
+		if len(passedJestFiles) >= 4 {
+			isFoldableJestLine := func(ln string) (isPass bool, ok bool) {
+				k, f, ok2 := parseJestSuiteStatusLine(ln)
+				if !ok2 {
+					return false, false
+				}
+				if k == "PASS" && !failedJestFiles[f] {
+					return true, true
+				}
+				if k == "RUNS" && passedJestFiles[f] && !failedJestFiles[f] {
+					return false, true
+				}
+				return false, false
+			}
+			if firstPass, ok := isFoldableJestLine(cur[i]); ok {
+				passCount := 0
+				firstPassIdx := -1
+				lastPassIdx := -1
+				if firstPass {
+					passCount = 1
+					firstPassIdx = i
+					lastPassIdx = i
+				}
+				j := i + 1
+				for j < len(cur) {
+					p2, ok2 := isFoldableJestLine(cur[j])
+					if !ok2 {
+						break
+					}
+					if p2 {
+						passCount++
+						if firstPassIdx < 0 {
+							firstPassIdx = j
+						}
+						lastPassIdx = j
+					}
+					j++
+				}
+				if passCount >= 4 && firstPassIdx >= 0 && lastPassIdx > firstPassIdx {
+					if out == nil {
+						out = make([]string, 0, len(cur))
+						out = append(out, cur[:i]...)
+					}
+					omitted := j - i - 2
+					if omitted > 0 {
+						out = append(out, cur[firstPassIdx], fmt.Sprintf("... [Babel folded %d passing jest suites (%d total)] ...", passCount-2, passCount), cur[lastPassIdx])
+						totalFolded += omitted
+						i = j
+						continue
+					}
+				}
+				if out != nil {
+					out = append(out, cur[i:j]...)
+				}
+				i = j
+				continue
+			}
+		}
+		if out != nil {
+			out = append(out, cur[i])
+		}
+		i++
+	}
+	if out == nil {
+		return cur, totalFolded
+	}
+	return out, totalFolded
+}
+
+func isMarkdownTablePipeRow(line string) bool {
+	t := strings.TrimSpace(line)
+	return strings.HasPrefix(t, "|") && strings.HasSuffix(t, "|") && strings.Count(t, "|") >= 2
+}
+
+func isGFMTableSepCell(cell string) bool {
+	if len(cell) == 0 {
+		return false
+	}
+	start, end := 0, len(cell)
+	if cell[0] == ':' {
+		start++
+	}
+	if end > start && cell[end-1] == ':' {
+		end--
+	}
+	if end-start < 1 {
+		return false
+	}
+	for i := start; i < end; i++ {
+		if cell[i] != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isMarkdownTableSepRow(line string) bool {
+	t := strings.TrimSpace(line)
+	if !isMarkdownTablePipeRow(t) {
+		return false
+	}
+	inner := t[1 : len(t)-1]
+	cells := strings.Split(inner, "|")
+	if len(cells) == 0 {
+		return false
+	}
+	for _, c := range cells {
+		if !isGFMTableSepCell(strings.TrimSpace(c)) {
+			return false
+		}
+	}
+	return true
+}
+
+func fenceDelimiterRun(trimmed string) (byte, int, bool) {
+	if len(trimmed) < 3 {
+		return 0, 0, false
+	}
+	ch := trimmed[0]
+	if ch != '`' && ch != '~' {
+		return 0, 0, false
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0, false
+	}
+	if ch == '`' && strings.IndexByte(trimmed[n:], '`') >= 0 {
+		return 0, 0, false
+	}
+	return ch, n, true
+}
+
+// distillLargeMarkdownTablesLines folds oversized (>2KB) Markdown tables
+// outside code fences while keeping the header row, separator row, first/last
+// sample rows, and any middle rows containing diagnostic markers.
+func distillLargeMarkdownTablesLines(lines []string) ([]string, int) {
+	if len(lines) < 10 {
+		return lines, 0
+	}
+	out := make([]string, 0, len(lines))
+	folded := 0
+	var fenceChar byte
+	fenceLen := 0
+
+	for i := 0; i < len(lines); {
+		trimmed := strings.TrimSpace(lines[i])
+		if fenceChar == 0 {
+			if ch, n, ok := fenceDelimiterRun(trimmed); ok {
+				fenceChar, fenceLen = ch, n
+				out = append(out, lines[i])
+				i++
+				continue
+			}
+		} else {
+			if len(trimmed) >= fenceLen && trimmed[0] == fenceChar {
+				allSame := true
+				for k := 0; k < len(trimmed); k++ {
+					if trimmed[k] != fenceChar && trimmed[k] != ' ' && trimmed[k] != '\t' {
+						allSame = false
+						break
+					}
+				}
+				cnt := 0
+				for cnt < len(trimmed) && trimmed[cnt] == fenceChar {
+					cnt++
+				}
+				if allSame && cnt >= fenceLen {
+					fenceChar, fenceLen = 0, 0
+				}
+			}
+			out = append(out, lines[i])
+			i++
+			continue
+		}
+
+		if i+2 < len(lines) && isMarkdownTablePipeRow(lines[i]) && isMarkdownTableSepRow(lines[i+1]) {
+			end := i + 2
+			tableBytes := len(lines[i]) + len(lines[i+1]) + 2
+			for end < len(lines) && isMarkdownTablePipeRow(lines[end]) && !isMarkdownTableSepRow(lines[end]) {
+				tableBytes += len(lines[end]) + 1
+				end++
+			}
+			dataRows := end - (i + 2)
+			if tableBytes >= 2048 && dataRows >= 8 {
+				out = append(out, lines[i], lines[i+1])
+				data := lines[i+2 : end]
+				keep := make([]bool, dataRows)
+				for k := 0; k < 3 && k < dataRows; k++ {
+					keep[k] = true
+				}
+				for k := dataRows - 2; k < dataRows; k++ {
+					if k >= 0 {
+						keep[k] = true
+					}
+				}
+				diagKept := 0
+				for k := 3; k < dataRows-2 && diagKept < 10; k++ {
+					if distillDiagMarkerRE.MatchString(data[k]) {
+						keep[k] = true
+						diagKept++
+					}
+				}
+				for k := 0; k < dataRows; {
+					if keep[k] {
+						k++
+						continue
+					}
+					m := k
+					for m < dataRows && !keep[m] {
+						m++
+					}
+					if m-k < 2 {
+						keep[k] = true
+					}
+					k = m
+				}
+				for k := 0; k < dataRows; {
+					if keep[k] {
+						out = append(out, data[k])
+						k++
+						continue
+					}
+					m := k
+					for m < dataRows && !keep[m] {
+						m++
+					}
+					out = append(out, fmt.Sprintf("... [folded %d table rows (%d total data rows)] ...", m-k, dataRows))
+					folded += m - k
+					k = m
+				}
+				i = end
+				continue
+			}
+		}
+
+		out = append(out, lines[i])
+		i++
+	}
+	return out, folded
+}
+
+var (
+	columnarAnomalyRE      = regexp.MustCompile(`(?i)(?:CrashLoopBackOff|ImagePullBackOff|ErrImagePull|CreateContainerConfigError|InvalidImageName|RunContainerError|OOMKilled|Evicted|NotReady|NodeLost|Unhealthy|Init:Error|Init:CrashLoopBackOff|Exited\s*\(|ERR_PNPM_|panic|fatal|exception|traceback|assertion|corrupt|timed?\s*out|timeout|--- fail|✖|(?:^|[^a-z])(?:error|fail(?:ed|ure)?|warn(?:ing)?|dead|degraded)(?:[^a-z]|$))`)
+	columnarReadyPartialRE = regexp.MustCompile(`(?:^|\s)0/[1-9]\d*(?:\s|$)`)
+)
+
+func isAnomalousColumnarRow(row string) bool {
+	if columnarAnomalyRE.MatchString(row) {
+		return true
+	}
+	if columnarReadyPartialRE.MatchString(row) && !strings.Contains(row, "Completed") && !strings.Contains(row, "Succeeded") {
+		return true
+	}
+	return false
+}
+
+func isPsqlBorderLine(line string) bool {
+	t := strings.TrimSpace(line)
+	if len(t) < 5 || t[0] != '+' || t[len(t)-1] != '+' {
+		return false
+	}
+	plusCount := 0
+	dashCount := 0
+	for i := 0; i < len(t); i++ {
+		switch t[i] {
+		case '+':
+			plusCount++
+		case '-':
+			dashCount++
+		default:
+			return false
+		}
+	}
+	return plusCount >= 2 && dashCount >= 3
+}
+
+func isPsqlAlignedSepLine(line string, expectedPipes int) bool {
+	t := strings.TrimSpace(line)
+	if len(t) < 5 || !strings.ContainsRune(t, '+') || !strings.ContainsRune(t, '-') {
+		return false
+	}
+	if t[0] == '|' || t[0] == '+' {
+		return false
+	}
+	plusCount := 0
+	dashCount := 0
+	for i := 0; i < len(t); i++ {
+		switch t[i] {
+		case '+':
+			plusCount++
+		case '-':
+			dashCount++
+		default:
+			return false
+		}
+	}
+	return plusCount == expectedPipes && dashCount >= 3
+}
+
+func isPsqlAlignedDataRow(line string, expectedPipes int) bool {
+	if !strings.ContainsRune(line, '|') {
+		return false
+	}
+	t := strings.TrimSpace(line)
+	if t == "" || strings.HasPrefix(t, "... [") || isPsqlAlignedSepLine(line, expectedPipes) {
+		return false
+	}
+	return strings.Count(line, "|") == expectedPipes
+}
+
+func countMultiSpaceColsValid(line string, validateHeader bool) int {
+	t := strings.TrimSpace(line)
+	if t == "" || !strings.Contains(t, "  ") {
+		return 0
+	}
+	cols := 0
+	start := 0
+	for i := 0; i < len(t); {
+		if t[i] == ' ' && i+1 < len(t) && t[i+1] == ' ' {
+			if validateHeader && !isColumnarHeaderCol(t[start:i]) {
+				return 0
+			}
+			cols++
+			for i < len(t) && t[i] == ' ' {
+				i++
+			}
+			start = i
+			continue
+		}
+		i++
+	}
+	if start < len(t) {
+		if validateHeader && !isColumnarHeaderCol(t[start:]) {
+			return 0
+		}
+		cols++
+	}
+	return cols
+}
+
+func isColumnarHeaderCol(col string) bool {
+	if col == "" || len(col) > 28 {
+		return false
+	}
+	hasUpper := false
+	inParens := false
+	for i := 0; i < len(col); i++ {
+		c := col[i]
+		if c == '(' {
+			inParens = true
+			continue
+		}
+		if c == ')' {
+			inParens = false
+			continue
+		}
+		if inParens {
+			continue
+		}
+		switch {
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c >= '0' && c <= '9', c == ' ', c == '-', c == '_', c == '/', c == '.', c == '%':
+		default:
+			return false
+		}
+	}
+	return hasUpper && !inParens
+}
+
+func isColumnarSpaceHeader(line string) bool {
+	if line == "" || line[0] == ' ' || line[0] == '\t' {
+		return false
+	}
+	switch line[0] {
+	case '|', '+', '-', '#', '[', '$', '{', '/':
+		return false
+	}
+	if !strings.Contains(line, "  ") || strings.Contains(line, "://") {
+		return false
+	}
+	return countMultiSpaceColsValid(line, true) >= 3
+}
+
+func isColumnarSpaceDataRow(line string) bool {
+	t := strings.TrimSpace(line)
+	if t == "" || strings.HasPrefix(t, "... [") || strings.HasPrefix(t, "===") || strings.HasPrefix(t, "---") {
+		return false
+	}
+	if t[0] == '{' || t[0] == '[' || t[0] == '|' {
+		return false
+	}
+	if isColumnarSpaceHeader(line) {
+		return false
+	}
+	return countMultiSpaceColsValid(line, false) >= 2
+}
+
+func foldColumnarRows(data []string, out []string) ([]string, int) {
+	dataRows := len(data)
+	keep := make([]bool, dataRows)
+	for k := 0; k < 2 && k < dataRows; k++ {
+		keep[k] = true
+	}
+	for k := dataRows - 2; k < dataRows; k++ {
+		if k >= 0 {
+			keep[k] = true
+		}
+	}
+	diagKept := 0
+	for k := 2; k < dataRows-2 && diagKept < 15; k++ {
+		if isAnomalousColumnarRow(data[k]) {
+			keep[k] = true
+			diagKept++
+		}
+	}
+	for k := 0; k < dataRows; {
+		if keep[k] {
+			k++
+			continue
+		}
+		m := k
+		for m < dataRows && !keep[m] {
+			m++
+		}
+		if m-k < 2 {
+			keep[k] = true
+		}
+		k = m
+	}
+	folded := 0
+	for k := 0; k < dataRows; {
+		if keep[k] {
+			out = append(out, data[k])
+			k++
+			continue
+		}
+		m := k
+		for m < dataRows && !keep[m] {
+			m++
+		}
+		out = append(out, fmt.Sprintf("... [folded %d table rows (%d total)] ...", m-k, dataRows))
+		folded += m - k
+		k = m
+	}
+	return out, folded
+}
+
+// distillColumnarTablesLines folds large space-aligned CLI tables (kubectl, docker ps)
+// and psql/mysql aligned or bordered tables while preserving headers, separators,
+// head/tail sample rows, and all middle anomalous rows.
+func distillColumnarTablesLines(lines []string) ([]string, int) {
+	if len(lines) < 10 {
+		return lines, 0
+	}
+	var out []string
+	ensureOut := func(upTo int) {
+		if out == nil {
+			out = make([]string, 0, len(lines))
+			out = append(out, lines[:upTo]...)
+		}
+	}
+	folded := 0
+	var fenceChar byte
+	fenceLen := 0
+
+	for i := 0; i < len(lines); {
+		trimmed := strings.TrimSpace(lines[i])
+		if fenceChar == 0 {
+			if ch, n, ok := fenceDelimiterRun(trimmed); ok {
+				fenceChar, fenceLen = ch, n
+				if out != nil {
+					out = append(out, lines[i])
+				}
+				i++
+				continue
+			}
+		} else {
+			if len(trimmed) >= fenceLen && trimmed[0] == fenceChar {
+				allSame := true
+				for k := 0; k < len(trimmed); k++ {
+					if trimmed[k] != fenceChar && trimmed[k] != ' ' && trimmed[k] != '\t' {
+						allSame = false
+						break
+					}
+				}
+				cnt := 0
+				for cnt < len(trimmed) && trimmed[cnt] == fenceChar {
+					cnt++
+				}
+				if allSame && cnt >= fenceLen {
+					fenceChar, fenceLen = 0, 0
+				}
+			}
+			if out != nil {
+				out = append(out, lines[i])
+			}
+			i++
+			continue
+		}
+
+		// 1) psql/mysql bordered tables (+---+ header +---+ rows +---+)
+		if i+3 < len(lines) && isPsqlBorderLine(lines[i]) && isMarkdownTablePipeRow(lines[i+1]) && isPsqlBorderLine(lines[i+2]) {
+			end := i + 3
+			for end < len(lines) && isMarkdownTablePipeRow(lines[end]) {
+				end++
+			}
+			dataRows := end - (i + 3)
+			if dataRows >= 8 {
+				ensureOut(i)
+				out = append(out, lines[i], lines[i+1], lines[i+2])
+				var f int
+				out, f = foldColumnarRows(lines[i+3:end], out)
+				folded += f
+				if end < len(lines) && isPsqlBorderLine(lines[end]) {
+					out = append(out, lines[end])
+					end++
+				}
+				i = end
+				continue
+			}
+		}
+
+		// 2) psql aligned tables (col | col \n ---+--- \n rows)
+		if i+2 < len(lines) && strings.ContainsRune(lines[i], '|') && !isMarkdownTablePipeRow(lines[i]) {
+			pipes := strings.Count(lines[i], "|")
+			if pipes >= 1 && isPsqlAlignedSepLine(lines[i+1], pipes) {
+				end := i + 2
+				for end < len(lines) && isPsqlAlignedDataRow(lines[end], pipes) {
+					end++
+				}
+				dataRows := end - (i + 2)
+				if dataRows >= 8 {
+					ensureOut(i)
+					out = append(out, lines[i], lines[i+1])
+					var f int
+					out, f = foldColumnarRows(lines[i+2:end], out)
+					folded += f
+					i = end
+					continue
+				}
+			}
+		}
+
+		// 3) Space-aligned CLI tables (kubectl, docker ps)
+		if i+8 < len(lines) && isColumnarSpaceHeader(lines[i]) {
+			end := i + 1
+			for end < len(lines) && isColumnarSpaceDataRow(lines[end]) {
+				end++
+			}
+			dataRows := end - (i + 1)
+			if dataRows >= 8 {
+				ensureOut(i)
+				out = append(out, lines[i])
+				var f int
+				out, f = foldColumnarRows(lines[i+1:end], out)
+				folded += f
+				i = end
+				continue
+			}
+		}
+
+		if out != nil {
+			out = append(out, lines[i])
+		}
+		i++
+	}
+	if out == nil {
+		return lines, 0
+	}
+	return out, folded
+}
+
+func isGrepFilePath(s string) bool {
+	if s == "" || len(s) > 260 || strings.ContainsAny(s, " \t\r\n") {
+		return false
+	}
+	switch s[0] {
+	case '-', '+', '#', '[', '{', '|', '.', '/':
+		// Allow relative ./ or ../ or /abs paths, reject --, +++, ###, etc.
+		if strings.HasPrefix(s, "---") || strings.HasPrefix(s, "+++") || strings.HasPrefix(s, "..") && !strings.HasPrefix(s, "../") {
+			return false
+		}
+		if s[0] == '-' || s[0] == '+' || s[0] == '#' || s[0] == '[' || s[0] == '{' || s[0] == '|' {
+			return false
+		}
+	}
+	if strings.Contains(s, "://") || isAllASCIIDigits(s) {
+		return false
+	}
+	return strings.ContainsAny(s, "/\\.")
+}
+
+func parseFlatGrepMatchLine(raw string) (file, lineNo, body string, isCompilerLike, ok bool) {
+	line := strings.TrimSuffix(raw, "\r")
+	if line == "" || line[0] == ' ' || line[0] == '\t' {
+		return "", "", "", false, false
+	}
+	c1 := strings.IndexByte(line, ':')
+	if c1 <= 0 {
+		return "", "", "", false, false
+	}
+	file = line[:c1]
+	if !isGrepFilePath(file) {
+		return "", "", "", false, false
+	}
+	rest := line[c1+1:]
+	c2 := strings.IndexByte(rest, ':')
+	if c2 <= 0 || c2 > 8 || !isAllASCIIDigits(rest[:c2]) {
+		return "", "", "", false, false
+	}
+	lineNo = rest[:c2]
+	afterLn := rest[c2+1:]
+	// Optional :col: (e.g. rg --column / --vimgrep) or :col - error/warning (tsc default format)
+	if c3 := strings.IndexByte(afterLn, ':'); c3 > 0 && c3 <= 6 && isAllASCIIDigits(afterLn[:c3]) {
+		lineNo = lineNo + ":" + afterLn[:c3]
+		body = afterLn[c3+1:]
+	} else {
+		body = afterLn
+		if sp := strings.IndexByte(afterLn, ' '); sp > 0 && sp <= 6 && isAllASCIIDigits(afterLn[:sp]) {
+			restCol := afterLn[sp:]
+			if strings.HasPrefix(restCol, " - error ") || strings.HasPrefix(restCol, " - warning ") {
+				isCompilerLike = true
+			}
+		}
+	}
+	trimmedBody := strings.TrimSpace(body)
+	if strings.HasPrefix(trimmedBody, "error:") || strings.HasPrefix(trimmedBody, "warning:") ||
+		strings.HasPrefix(trimmedBody, "note:") || strings.HasPrefix(trimmedBody, "fatal error:") ||
+		strings.HasPrefix(trimmedBody, "- error TS") || strings.HasPrefix(trimmedBody, "- warning TS") ||
+		strings.HasPrefix(trimmedBody, "cannot use ") || strings.HasPrefix(trimmedBody, "undefined: ") {
+		isCompilerLike = true
+	}
+	return file, lineNo, body, isCompilerLike, true
+}
+
+func parseHeadingGrepMatchLine(raw string) (lineNo, body string, ok bool) {
+	line := strings.TrimSuffix(raw, "\r")
+	if line == "" || line[0] < '0' || line[0] > '9' {
+		return "", "", false
+	}
+	c1 := strings.IndexByte(line, ':')
+	if c1 <= 0 || c1 > 8 || !isAllASCIIDigits(line[:c1]) {
+		return "", "", false
+	}
+	lineNo = line[:c1]
+	afterLn := line[c1+1:]
+	if c2 := strings.IndexByte(afterLn, ':'); c2 > 0 && c2 <= 6 && isAllASCIIDigits(afterLn[:c2]) {
+		lineNo = lineNo + ":" + afterLn[:c2]
+		body = afterLn[c2+1:]
+	} else {
+		body = afterLn
+	}
+	return lineNo, body, true
+}
+
+func looksLikeGrepOutput(cleaned string) bool {
+	if strings.Count(cleaned, "\n") < 9 {
+		return false
+	}
+	if strings.Contains(cleaned, "diff --git ") || strings.Contains(cleaned, "Traceback (most recent call last):") || strings.Contains(cleaned, "--- PASS:") {
+		return false
+	}
+	flatMatches := 0
+	compilerLike := 0
+	headingFiles := 0
+	headingMatches := 0
+	nonSeqGaps := 0
+	nonEmpty := 0
+	inHeadingFile := false
+	prevHeadingLineNo := -1
+	pos := 0
+	for scanned := 0; scanned < 220 && pos <= len(cleaned); scanned++ {
+		rel := strings.IndexByte(cleaned[pos:], '\n')
+		end := len(cleaned)
+		if rel >= 0 {
+			end = pos + rel
+		}
+		line := strings.TrimSuffix(cleaned[pos:end], "\r")
+		if strings.TrimSpace(line) != "" {
+			nonEmpty++
+		}
+		if _, _, _, compLike, ok := parseFlatGrepMatchLine(line); ok {
+			flatMatches++
+			if compLike {
+				compilerLike++
+			}
+			inHeadingFile = false
+		} else if lnStr, _, ok := parseHeadingGrepMatchLine(line); ok && inHeadingFile {
+			headingMatches++
+			curLn := 0
+			if colon := strings.IndexByte(lnStr, ':'); colon > 0 {
+				for k := 0; k < colon; k++ {
+					curLn = curLn*10 + int(lnStr[k]-'0')
+				}
+			} else {
+				for k := 0; k < len(lnStr); k++ {
+					curLn = curLn*10 + int(lnStr[k]-'0')
+				}
+			}
+			if prevHeadingLineNo >= 0 && curLn != prevHeadingLineNo+1 {
+				nonSeqGaps++
+			}
+			prevHeadingLineNo = curLn
+		} else if isGrepFilePath(line) && !strings.ContainsRune(line, ':') {
+			inHeadingFile = true
+			headingFiles++
+			prevHeadingLineNo = -1
+		} else if strings.TrimSpace(line) == "" || line == "--" {
+			// Keep heading state across "--" context separator; reset on blank line.
+			if strings.TrimSpace(line) == "" {
+				inHeadingFile = false
+				prevHeadingLineNo = -1
+			}
+		} else {
+			inHeadingFile = false
+		}
+		if rel < 0 {
+			break
+		}
+		pos = end + 1
+	}
+	if nonEmpty == 0 || compilerLike >= 3 {
+		return false
+	}
+	if flatMatches >= 8 && flatMatches*2 >= nonEmpty && compilerLike*3 < flatMatches {
+		return true
+	}
+	if headingMatches >= 8 && (headingFiles >= 2 || nonSeqGaps >= 2) && (headingMatches+headingFiles)*2 >= nonEmpty {
+		return true
+	}
+	return false
+}
+
+func truncateOversizedGrepLine(raw string) (string, bool) {
+	const maxRunes = 280
+	const keepRunes = 200
+	if len(raw) <= maxRunes {
+		return raw, false
+	}
+	runes := []rune(raw)
+	if len(runes) <= maxRunes {
+		return raw, false
+	}
+	return fmt.Sprintf("%s... [truncated %d chars]", string(runes[:keepRunes]), len(runes)-keepRunes), true
+}
+
+func formatGrepLineSamples(locs []string) string {
+	if len(locs) <= 24 {
+		return strings.Join(locs, ", ")
+	}
+	return strings.Join(locs[:12], ", ") + ", ..., " + strings.Join(locs[len(locs)-8:], ", ")
+}
+
+// distillGrepSearchLines losslessly distills flooded ripgrep/grep search outputs
+// while preserving every matched file path, head/tail matches per file, omitted
+// line numbers, and bounding ultra-long minified matched lines.
+func distillGrepSearchLines(lines []string, origRunes int) string {
+	if len(lines) == 0 || strings.HasPrefix(lines[0], "[Babel ") {
+		return ""
+	}
+	type grepItem struct {
+		raw    string
+		file   string
+		lineNo string
+	}
+	out := make([]string, 0, len(lines))
+	folded := 0
+	truncated := 0
+
+	flushRun := func(run []grepItem, headingMode bool) {
+		if len(run) == 0 {
+			return
+		}
+		if len(run) <= 6 {
+			for _, it := range run {
+				s, tr := truncateOversizedGrepLine(it.raw)
+				if tr {
+					truncated++
+				}
+				out = append(out, s)
+			}
+			return
+		}
+		for k := 0; k < 3; k++ {
+			s, tr := truncateOversizedGrepLine(run[k].raw)
+			if tr {
+				truncated++
+			}
+			out = append(out, s)
+		}
+		omitted := len(run) - 5
+		locs := make([]string, 0, omitted)
+		for k := 3; k < len(run)-2; k++ {
+			locs = append(locs, run[k].lineNo)
+		}
+		target := run[0].file
+		if headingMode && target == "" {
+			target = "file"
+		}
+		out = append(out, fmt.Sprintf("... [folded %d more matches in %s at lines %s (%d total)] ...", omitted, target, formatGrepLineSamples(locs), len(run)))
+		folded += omitted
+		for k := len(run) - 2; k < len(run); k++ {
+			s, tr := truncateOversizedGrepLine(run[k].raw)
+			if tr {
+				truncated++
+			}
+			out = append(out, s)
+		}
+	}
+
+	curHeadingFile := ""
+	for i := 0; i < len(lines); {
+		trimmed := strings.TrimSpace(strings.TrimSuffix(lines[i], "\r"))
+		if f, ln, _, compLike, ok := parseFlatGrepMatchLine(lines[i]); ok && !compLike {
+			run := []grepItem{{raw: lines[i], file: f, lineNo: ln}}
+			j := i + 1
+			for j < len(lines) {
+				f2, ln2, _, compLike2, ok2 := parseFlatGrepMatchLine(lines[j])
+				if !ok2 || compLike2 || f2 != f {
+					break
+				}
+				run = append(run, grepItem{raw: lines[j], file: f2, lineNo: ln2})
+				j++
+			}
+			flushRun(run, false)
+			curHeadingFile = ""
+			i = j
+			continue
+		}
+		if curHeadingFile != "" {
+			if ln, _, ok := parseHeadingGrepMatchLine(lines[i]); ok {
+				run := []grepItem{{raw: lines[i], file: curHeadingFile, lineNo: ln}}
+				j := i + 1
+				for j < len(lines) {
+					ln2, _, ok2 := parseHeadingGrepMatchLine(lines[j])
+					if !ok2 {
+						break
+					}
+					run = append(run, grepItem{raw: lines[j], file: curHeadingFile, lineNo: ln2})
+					j++
+				}
+				flushRun(run, true)
+				i = j
+				continue
+			}
+		}
+		if isGrepFilePath(trimmed) && !strings.ContainsRune(trimmed, ':') && i+1 < len(lines) {
+			if _, _, ok := parseHeadingGrepMatchLine(lines[i+1]); ok {
+				curHeadingFile = trimmed
+				out = append(out, lines[i])
+				i++
+				continue
+			}
+		}
+		if trimmed == "" {
+			curHeadingFile = ""
+		}
+		out = append(out, lines[i])
+		i++
+	}
+
+	if folded == 0 && truncated == 0 {
+		return ""
+	}
+	header := fmt.Sprintf("[Babel 历史工具输出蒸馏：grep/rg search 原 %d 行 / %d 字，保留全部文件与首尾匹配，已折叠 %d 条重复匹配]", len(lines), origRunes, folded)
+	if folded == 0 && truncated > 0 {
+		header = fmt.Sprintf("[Babel 历史工具输出蒸馏：grep/rg search 原 %d 行 / %d 字，已截断 %d 条超长行]", len(lines), origRunes, truncated)
+	}
+	return header + "\n" + strings.Join(out, "\n")
+}
+
+func parseRustArrowLocation(line string) (file, lineCol string, ok bool) {
+	t := strings.TrimSpace(line)
+	if !strings.HasPrefix(t, "--> ") {
+		return "", "", false
+	}
+	loc := strings.TrimSpace(t[4:])
+	lastC := strings.LastIndexByte(loc, ':')
+	if lastC <= 0 {
+		return "", "", false
+	}
+	seg := loc[lastC+1:]
+	if !isAllASCIIDigits(seg) {
+		return "", "", false
+	}
+	prevC := strings.LastIndexByte(loc[:lastC], ':')
+	if prevC > 0 && isAllASCIIDigits(loc[prevC+1:lastC]) {
+		return loc[:prevC], loc[prevC+1:], true
+	}
+	return loc[:lastC], seg, true
+}
+
+func parseRustDiagHeader(line string) (codeOrKind string, ok bool) {
+	t := strings.TrimSuffix(line, "\r")
+	if t == "" || t[0] == ' ' || t[0] == '\t' {
+		return "", false
+	}
+	if strings.HasPrefix(t, "error[") {
+		if end := strings.Index(t, "]: "); end > len("error[") && end <= 24 {
+			return "error[" + t[len("error["):end] + "]", true
+		}
+	}
+	if strings.HasPrefix(t, "warning[") {
+		if end := strings.Index(t, "]: "); end > len("warning[") && end <= 32 {
+			return "warning[" + t[len("warning["):end] + "]", true
+		}
+	}
+	if strings.HasPrefix(t, "error: ") && !strings.HasPrefix(t, "error: could not compile") && !strings.HasPrefix(t, "error: aborting due to") {
+		return "error", true
+	}
+	if strings.HasPrefix(t, "warning: ") && !strings.Contains(t, " warning emitted") && !strings.Contains(t, " warnings emitted") {
+		return "warning", true
+	}
+	return "", false
+}
+
+func isRustSnippetLine(line string) bool {
+	t := strings.TrimSuffix(line, "\r")
+	if strings.HasPrefix(t, " ") {
+		st := strings.TrimLeft(t, " ")
+		return strings.HasPrefix(st, "|") || strings.HasPrefix(st, "= ")
+	}
+	i := 0
+	for i < len(t) && t[i] >= '0' && t[i] <= '9' {
+		i++
+	}
+	return i > 0 && i < len(t) && strings.HasPrefix(t[i:], " | ") || (i > 0 && strings.HasSuffix(t, " |"))
+}
+
+func formatRustLocList(locs []string) string {
+	if len(locs) <= 36 {
+		return strings.Join(locs, ", ")
+	}
+	// Preserve every unique file path at least once, plus head/tail samples.
+	var b strings.Builder
+	seenFile := make(map[string]bool, 16)
+	included := make([]bool, len(locs))
+	for i, loc := range locs {
+		f := loc
+		if c := strings.IndexByte(loc, ':'); c > 0 {
+			f = loc[:c]
+		}
+		if i < 12 || i >= len(locs)-8 || !seenFile[f] {
+			included[i] = true
+			seenFile[f] = true
+		}
+	}
+	first := true
+	omitting := false
+	for i, loc := range locs {
+		if !included[i] {
+			if !omitting {
+				b.WriteString(", ...")
+				omitting = true
+			}
+			continue
+		}
+		omitting = false
+		if !first {
+			b.WriteString(", ")
+		}
+		b.WriteString(loc)
+		first = false
+	}
+	return b.String()
+}
+
+func parseESLintStylishItem(line string) (lineCol, kind, msg, rule string, ok bool) {
+	if len(line) < 8 || line[0] != ' ' {
+		return "", "", "", "", false
+	}
+	lc, _, pos, ok := nextTokenSpan(line, 0)
+	if !ok {
+		return "", "", "", "", false
+	}
+	colon := strings.IndexByte(lc, ':')
+	if colon <= 0 || !isAllASCIIDigits(lc[:colon]) || !isAllASCIIDigits(lc[colon+1:]) {
+		return "", "", "", "", false
+	}
+	k, _, pos, ok := nextTokenSpan(line, pos)
+	if !ok || (k != "error" && k != "warning") {
+		return "", "", "", "", false
+	}
+	rest := strings.TrimSpace(line[pos:])
+	if rest == "" {
+		return "", "", "", "", false
+	}
+	// Rule name at the end is separated by >=2 spaces.
+	if idx := strings.LastIndex(rest, "  "); idx > 0 {
+		candidateRule := strings.TrimSpace(rest[idx:])
+		if candidateRule != "" && !strings.ContainsAny(candidateRule, " \t") {
+			return lc, k, strings.TrimSpace(rest[:idx]), candidateRule, true
+		}
+	}
+	return lc, k, rest, "", true
+}
+
+// distillCompilerBlocksLines folds repeated Rust/Clippy multi-line diagnostic
+// blocks and ESLint stylish per-file diagnostic runs while preserving every unique
+// error code, rule name, file path, line:col location, diagnostic message, and count.
+func distillCompilerBlocksLines(lines []string) ([]string, int) {
+	if len(lines) < 6 {
+		return lines, 0
+	}
+
+	// Stage 1: Rust / Cargo Clippy multi-line diagnostic blocks.
+	type rustBlock struct {
+		startIdx int
+		endIdx   int
+		codeKind string
+		fileLoc  string
+		sig      string
+	}
+	var blocks []rustBlock
+	sigToGroup := make(map[string]int, 8)
+	var groups [][]int
+
+	for i := 0; i < len(lines); {
+		codeKind, ok := parseRustDiagHeader(lines[i])
+		if !ok || i+1 >= len(lines) {
+			i++
+			continue
+		}
+		file, lc, locOK := parseRustArrowLocation(lines[i+1])
+		if !locOK {
+			i++
+			continue
+		}
+		end := i + 2
+		var sigBuf strings.Builder
+		sigBuf.WriteString(strings.TrimSuffix(lines[i], "\r"))
+		for end < len(lines) {
+			ln := strings.TrimSuffix(lines[end], "\r")
+			if isRustSnippetLine(ln) || strings.HasPrefix(ln, "help: ") || strings.HasPrefix(ln, "note: ") {
+				trimmed := strings.TrimSpace(ln)
+				if strings.HasPrefix(trimmed, "= ") || strings.HasPrefix(trimmed, "help: ") || strings.HasPrefix(trimmed, "note: ") {
+					sigBuf.WriteByte('\n')
+					sigBuf.WriteString(trimmed)
+				} else if caretIdx := strings.Index(trimmed, "^"); caretIdx >= 0 {
+					afterCarets := strings.TrimLeft(trimmed[caretIdx:], "^")
+					if strings.TrimSpace(afterCarets) != "" {
+						sigBuf.WriteByte('\n')
+						sigBuf.WriteString(strings.TrimSpace(afterCarets))
+					}
+				}
+				end++
+				continue
+			}
+			break
+		}
+		if end == i+2 {
+			i++
+			continue
+		}
+		sig := sigBuf.String()
+		gid, exists := sigToGroup[sig]
+		if !exists {
+			gid = len(groups)
+			sigToGroup[sig] = gid
+			groups = append(groups, nil)
+		}
+		bIdx := len(blocks)
+		blocks = append(blocks, rustBlock{
+			startIdx: i,
+			endIdx:   end,
+			codeKind: codeKind,
+			fileLoc:  file + ":" + lc,
+			sig:      sig,
+		})
+		groups[gid] = append(groups[gid], bIdx)
+		i = end
+	}
+
+	cur := lines
+	folded := 0
+	if len(blocks) >= 3 {
+		hasFoldable := false
+		for _, grp := range groups {
+			if len(grp) >= 3 {
+				hasFoldable = true
+				break
+			}
+		}
+		if hasFoldable {
+			out := make([]string, 0, len(cur))
+			bCursor := 0
+			for i := 0; i < len(cur); {
+				for bCursor < len(blocks) && blocks[bCursor].startIdx < i {
+					bCursor++
+				}
+				if bCursor < len(blocks) && blocks[bCursor].startIdx == i {
+					ent := blocks[bCursor]
+					gid := sigToGroup[ent.sig]
+					grp := groups[gid]
+					if len(grp) >= 3 {
+						if grp[0] == bCursor {
+							out = append(out, cur[ent.startIdx:ent.endIdx]...)
+							locs := make([]string, 0, len(grp)-1)
+							for _, gIdx := range grp[1:] {
+								locs = append(locs, blocks[gIdx].fileLoc)
+							}
+							out = append(out, fmt.Sprintf("[... +%d more %s at %s (%d total)]", len(grp)-1, ent.codeKind, formatRustLocList(locs), len(grp)))
+							folded += len(grp) - 1
+						}
+						bCursor++
+						i = ent.endIdx
+						continue
+					}
+					out = append(out, cur[ent.startIdx:ent.endIdx]...)
+					bCursor++
+					i = ent.endIdx
+					continue
+				}
+				out = append(out, cur[i])
+				i++
+			}
+			cur = out
+		}
+	}
+
+	// Stage 2: ESLint / Biome stylish blocks (unindented file path + indented line:col items).
+	var eslintOut []string
+	ensureEslintOut := func(upTo int) {
+		if eslintOut == nil {
+			eslintOut = make([]string, 0, len(cur))
+			eslintOut = append(eslintOut, cur[:upTo]...)
+		}
+	}
+	for i := 0; i < len(cur); {
+		hdr := strings.TrimSuffix(cur[i], "\r")
+		if isGrepFilePath(hdr) && !strings.ContainsRune(hdr, ':') && i+1 < len(cur) {
+			if _, _, _, _, ok := parseESLintStylishItem(cur[i+1]); ok {
+				j := i + 1
+				type esItem struct {
+					raw     string
+					lineCol string
+					key     string
+					label   string
+				}
+				var items []esItem
+				keyToGroup := make(map[string]int, 4)
+				var esGroups [][]int
+				for j < len(cur) {
+					lc, kind, msg, rule, ok2 := parseESLintStylishItem(cur[j])
+					if !ok2 {
+						break
+					}
+					key := kind + "|" + rule + "|" + msg
+					lbl := rule
+					if lbl == "" {
+						lbl = kind
+					}
+					gid, exists := keyToGroup[key]
+					if !exists {
+						gid = len(esGroups)
+						keyToGroup[key] = gid
+						esGroups = append(esGroups, nil)
+					}
+					idx := len(items)
+					items = append(items, esItem{raw: cur[j], lineCol: lc, key: key, label: lbl})
+					esGroups[gid] = append(esGroups[gid], idx)
+					j++
+				}
+				hasFold := false
+				for _, g := range esGroups {
+					if len(g) >= 3 {
+						hasFold = true
+						break
+					}
+				}
+				if hasFold {
+					ensureEslintOut(i)
+					eslintOut = append(eslintOut, cur[i])
+					for idx, it := range items {
+						grp := esGroups[keyToGroup[it.key]]
+						if len(grp) >= 3 {
+							if grp[0] == idx {
+								eslintOut = append(eslintOut, it.raw)
+								locs := make([]string, 0, len(grp)-1)
+								for _, gIdx := range grp[1:] {
+									locs = append(locs, items[gIdx].lineCol)
+								}
+								eslintOut = append(eslintOut, fmt.Sprintf("  [... +%d more %s in %s at %s (%d total)]", len(grp)-1, it.label, hdr, formatLocSampleList(locs), len(grp)))
+								folded += len(grp) - 1
+							}
+							continue
+						}
+						eslintOut = append(eslintOut, it.raw)
+					}
+					i = j
+					continue
+				}
+			}
+		}
+		if eslintOut != nil {
+			eslintOut = append(eslintOut, cur[i])
+		}
+		i++
+	}
+	if eslintOut != nil {
+		cur = eslintOut
+	}
+	return cur, folded
+}
+
+func looksLikeMultiPkgTestSummary(cleaned string) bool {
+	if !strings.Contains(cleaned, "\n") {
+		return false
+	}
+	// If local_compress.go's Pass 2c will already invoke distillTestRunnerLines,
+	// let distillLogOutputDeterministic handle it unless it is a large Vitest file
+	// matrix alongside a failing trace that Pass 4 would otherwise slice.
+	goPkgLines := 0
+	jestPassLines := 0
+	vitestFileLines := 0
+	pos := 0
+	for pos <= len(cleaned) {
+		rel := strings.IndexByte(cleaned[pos:], '\n')
+		end := len(cleaned)
+		if rel >= 0 {
+			end = pos + rel
+		}
+		line := strings.TrimSuffix(cleaned[pos:end], "\r")
+		if _, _, ok := parseGoTestPkgLine(line); ok {
+			goPkgLines++
+			if goPkgLines >= 6 {
+				return true
+			}
+		} else if k, _, ok := parseJestSuiteStatusLine(line); ok && k == "PASS" {
+			jestPassLines++
+			if jestPassLines >= 6 {
+				return true
+			}
+		} else if _, isSummary, _, ok := parseJestVitestPassLineEx(line); ok && isSummary {
+			vitestFileLines++
+			if vitestFileLines >= 8 {
+				return true
+			}
+		}
+		if rel < 0 {
+			break
+		}
+		pos = end + 1
+	}
+	return false
+}
+
+func parseBuildKitStepLine(line string) (stepID string, kind uint8, ok bool) {
+	t := strings.TrimSuffix(line, "\r")
+	if len(t) < 4 || t[0] != '#' {
+		return "", 0, false
+	}
+	i := 1
+	for i < len(t) && i <= 6 && t[i] >= '0' && t[i] <= '9' {
+		i++
+	}
+	if i == 1 || i >= len(t) || t[i] != ' ' {
+		return "", 0, false
+	}
+	stepID = t[1:i]
+	rest := strings.TrimSpace(t[i+1:])
+	if rest == "" {
+		return "", 0, false
+	}
+	// Classify errors/warnings first so failing steps are never folded.
+	if hasFoldStopPrefixCI(rest) ||
+		strings.Contains(rest, " ERROR:") ||
+		strings.Contains(rest, " did not complete successfully") ||
+		strings.Contains(rest, "exit code:") ||
+		strings.Contains(rest, "failed to ") {
+		return stepID, 2, true
+	}
+	// Preserve final image export, manifest, tag, and digest lines.
+	if strings.HasPrefix(rest, "naming to ") ||
+		strings.HasPrefix(rest, "writing image ") ||
+		strings.HasPrefix(rest, "exporting to ") ||
+		strings.HasPrefix(rest, "exporting layers") ||
+		strings.HasPrefix(rest, "exporting manifest") ||
+		strings.HasPrefix(rest, "unpacking to ") ||
+		strings.HasPrefix(rest, "pushing ") {
+		return stepID, 3, true
+	}
+	// Foldable BuildKit cached / internal / metadata / DONE lines.
+	if rest == "CACHED" ||
+		strings.HasPrefix(rest, "DONE ") ||
+		strings.HasPrefix(rest, "[internal]") ||
+		(rest[0] == '[' && strings.Contains(rest, "] ")) ||
+		strings.HasPrefix(rest, "transferring ") ||
+		strings.HasPrefix(rest, "resolve ") ||
+		strings.HasPrefix(rest, "sha256:") ||
+		strings.HasPrefix(rest, "pulling ") ||
+		strings.HasPrefix(rest, "extracting ") ||
+		strings.HasPrefix(rest, "waiting ") ||
+		strings.HasPrefix(rest, "verifying ") ||
+		strings.HasPrefix(rest, "load ") ||
+		strings.HasPrefix(rest, "FROM ") {
+		return stepID, 1, true
+	}
+	return stepID, 4, true
+}
+
+func isClassicDockerBuildStepHeader(line string) bool {
+	t := strings.TrimSuffix(line, "\r")
+	if !strings.HasPrefix(t, "Step ") {
+		return false
+	}
+	rest := t[len("Step "):]
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 || !isAllASCIIDigits(rest[:slash]) {
+		return false
+	}
+	afterSlash := rest[slash+1:]
+	colon := strings.Index(afterSlash, " : ")
+	if colon <= 0 || !isAllASCIIDigits(afterSlash[:colon]) {
+		return false
+	}
+	return true
+}
+
+func isClassicDockerArrowMetaLine(line string) bool {
+	t := strings.TrimSuffix(line, "\r")
+	if !strings.HasPrefix(t, " ---> ") {
+		return false
+	}
+	rest := strings.TrimSpace(t[len(" ---> "):])
+	if rest == "Using cache" || strings.HasPrefix(rest, "Running in ") {
+		return true
+	}
+	// Hex image/layer ID (12+ hex chars).
+	if len(rest) >= 12 && len(rest) <= 64 {
+		for i := 0; i < len(rest); i++ {
+			c := rest[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isTerraformProgressLine(line string) bool {
+	t := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+	if t == "" || hasFoldStopPrefixCI(t) {
+		return false
+	}
+	if strings.HasPrefix(t, "+") || strings.HasPrefix(t, "-") || strings.HasPrefix(t, "~") || strings.HasPrefix(t, "#") {
+		return false
+	}
+	colon := strings.Index(t, ": ")
+	if colon <= 0 {
+		return false
+	}
+	addr := t[:colon]
+	if strings.ContainsAny(addr, " \t") || !strings.ContainsRune(addr, '.') {
+		return false
+	}
+	after := t[colon+2:]
+	return strings.HasPrefix(after, "Refreshing state...") ||
+		after == "Reading..." ||
+		strings.HasPrefix(after, "Read complete after ") ||
+		strings.HasPrefix(after, "Still reading...") ||
+		strings.HasPrefix(after, "Still creating...") ||
+		strings.HasPrefix(after, "Still modifying...") ||
+		strings.HasPrefix(after, "Still destroying...")
+}
+
+func isPulumiUnchangedLine(line string) bool {
+	t := strings.TrimSuffix(line, "\r")
+	if len(t) < 10 || t[0] != ' ' {
+		return false
+	}
+	trimmed := strings.TrimSpace(t)
+	if trimmed == "" || hasFoldStopPrefixCI(trimmed) {
+		return false
+	}
+	tok1, _, pos, ok1 := nextTokenSpan(trimmed, 0)
+	if !ok1 || strings.Count(tok1, ":") < 2 {
+		return false
+	}
+	_, _, pos, ok2 := nextTokenSpan(trimmed, pos)
+	if !ok2 {
+		return false
+	}
+	tok3, _, pos, ok3 := nextTokenSpan(trimmed, pos)
+	if !ok3 || (tok3 != "unchanged" && tok3 != "refreshing") {
+		return false
+	}
+	_, _, _, hasMore := nextTokenSpan(trimmed, pos)
+	return !hasMore
+}
+
+func looksLikeBuildKitOrInfraPlan(cleaned string) bool {
+	if !strings.Contains(cleaned, "\n") {
+		return false
+	}
+	bkFoldable := 0
+	classicSteps := 0
+	tfProgress := 0
+	pulumiUnchanged := 0
+	pos := 0
+	for pos <= len(cleaned) {
+		rel := strings.IndexByte(cleaned[pos:], '\n')
+		end := len(cleaned)
+		if rel >= 0 {
+			end = pos + rel
+		}
+		line := strings.TrimSuffix(cleaned[pos:end], "\r")
+		if _, kind, ok := parseBuildKitStepLine(line); ok && kind == 1 {
+			bkFoldable++
+			if bkFoldable >= 6 {
+				return true
+			}
+		} else if isClassicDockerBuildStepHeader(line) {
+			classicSteps++
+			if classicSteps >= 6 {
+				return true
+			}
+		} else if isTerraformProgressLine(line) {
+			tfProgress++
+			if tfProgress >= 6 {
+				return true
+			}
+		} else if isPulumiUnchangedLine(line) {
+			pulumiUnchanged++
+			if pulumiUnchanged >= 6 {
+				return true
+			}
+		}
+		if rel < 0 {
+			break
+		}
+		pos = end + 1
+	}
+	return false
+}
+
+func distillBuildKitAndInfraLines(lines []string) (out []string, folded int, label string) {
+	if len(lines) < 6 {
+		return lines, 0, ""
+	}
+	cur := lines
+
+	// Stage 1: Docker BuildKit (#N CACHED / [stage ...] / DONE).
+	stepPreserve := make(map[string]bool, 16)
+	bkLineStep := make([]string, len(cur))
+	bkLineKind := make([]uint8, len(cur))
+	bkCount := 0
+	for i, ln := range cur {
+		if sid, kind, ok := parseBuildKitStepLine(ln); ok {
+			bkLineStep[i] = sid
+			bkLineKind[i] = kind
+			bkCount++
+			if kind != 1 {
+				stepPreserve[sid] = true
+			}
+		}
+	}
+	if bkCount >= 6 {
+		var next []string
+		for i := 0; i < len(cur); {
+			isFoldableBK := bkLineKind[i] == 1 && !stepPreserve[bkLineStep[i]]
+			if !isFoldableBK {
+				if next != nil {
+					next = append(next, cur[i])
+				}
+				i++
+				continue
+			}
+			j := i + 1
+			lastNonEmpty := i
+			nonEmptyCnt := 1
+			cachedSteps := make(map[string]bool, 8)
+			totalSteps := make(map[string]bool, 16)
+			totalSteps[bkLineStep[i]] = true
+			if strings.HasSuffix(strings.TrimSpace(cur[i]), "CACHED") {
+				cachedSteps[bkLineStep[i]] = true
+			}
+			for j < len(cur) {
+				if bkLineKind[j] == 1 && !stepPreserve[bkLineStep[j]] {
+					nonEmptyCnt++
+					lastNonEmpty = j
+					totalSteps[bkLineStep[j]] = true
+					if strings.HasSuffix(strings.TrimSpace(cur[j]), "CACHED") {
+						cachedSteps[bkLineStep[j]] = true
+					}
+					j++
+					continue
+				}
+				if strings.TrimSpace(cur[j]) == "" && j+1 < len(cur) && bkLineKind[j+1] == 1 && !stepPreserve[bkLineStep[j+1]] {
+					j++
+					continue
+				}
+				break
+			}
+			if nonEmptyCnt >= 4 && len(totalSteps) >= 2 && lastNonEmpty > i {
+				if next == nil {
+					next = make([]string, 0, len(cur))
+					next = append(next, cur[:i]...)
+				}
+				omitted := (lastNonEmpty + 1 - i) - 2
+				next = append(next,
+					cur[i],
+					fmt.Sprintf("... [Babel folded %d BuildKit step lines (%d cached, %d steps)] ...", omitted, len(cachedSteps), len(totalSteps)),
+					cur[lastNonEmpty],
+				)
+				folded += omitted
+				label = "Docker BuildKit"
+				i = lastNonEmpty + 1
+				continue
+			}
+			if next != nil {
+				next = append(next, cur[i:j]...)
+			}
+			i = j
+		}
+		if next != nil {
+			cur = next
+		}
+	}
+
+	// Stage 2: Classic `docker build` Step X/Y + ` ---> Using cache` / ` ---> <hash>`.
+	type classicStep struct {
+		start  int
+		end    int
+		cached bool
+	}
+	var cSteps []classicStep
+	for i := 0; i < len(cur); {
+		if !isClassicDockerBuildStepHeader(cur[i]) {
+			i++
+			continue
+		}
+		j := i + 1
+		hasCache := false
+		onlyArrowMeta := true
+		for j < len(cur) && isClassicDockerArrowMetaLine(cur[j]) {
+			if strings.Contains(cur[j], "Using cache") {
+				hasCache = true
+			}
+			j++
+		}
+		if j < len(cur) && !isClassicDockerBuildStepHeader(cur[j]) && strings.TrimSpace(cur[j]) != "" &&
+			!strings.HasPrefix(cur[j], "Successfully ") {
+			onlyArrowMeta = false
+		}
+		if onlyArrowMeta && j > i+1 {
+			cSteps = append(cSteps, classicStep{start: i, end: j, cached: hasCache})
+		}
+		i = j
+	}
+	if len(cSteps) >= 4 {
+		var next []string
+		cursor := 0
+		for b := 0; b < len(cSteps); {
+			runEnd := b + 1
+			for runEnd < len(cSteps) && cSteps[runEnd].start == cSteps[runEnd-1].end {
+				runEnd++
+			}
+			if runEnd-b >= 4 {
+				if next == nil {
+					next = make([]string, 0, len(cur))
+				}
+				next = append(next, cur[cursor:cSteps[b].start]...)
+				cachedCnt := 0
+				for k := b; k < runEnd; k++ {
+					if cSteps[k].cached {
+						cachedCnt++
+					}
+				}
+				first := cSteps[b]
+				last := cSteps[runEnd-1]
+				omitted := (last.end - first.start) - (first.end - first.start) - (last.end - last.start)
+				next = append(next, cur[first.start:first.end]...)
+				next = append(next, fmt.Sprintf("... [Babel folded %d docker build steps (%d cached)] ...", (runEnd-b)-2, cachedCnt))
+				next = append(next, cur[last.start:last.end]...)
+				folded += omitted
+				if label == "" {
+					label = "docker build"
+				}
+				cursor = last.end
+				b = runEnd
+				continue
+			}
+			b = runEnd
+		}
+		if next != nil {
+			next = append(next, cur[cursor:]...)
+			cur = next
+		}
+	}
+
+	// Stage 3: Terraform/OpenTofu refresh/read progress & Pulumi unchanged resource runs.
+	var infraOut []string
+	for i := 0; i < len(cur); {
+		if isTerraformProgressLine(cur[i]) {
+			j := i + 1
+			nonEmpty := 1
+			lastIdx := i
+			for j < len(cur) {
+				if isTerraformProgressLine(cur[j]) {
+					nonEmpty++
+					lastIdx = j
+					j++
+					continue
+				}
+				if strings.TrimSpace(cur[j]) == "" && j+1 < len(cur) && isTerraformProgressLine(cur[j+1]) {
+					j++
+					continue
+				}
+				break
+			}
+			if nonEmpty >= 4 && lastIdx > i {
+				if infraOut == nil {
+					infraOut = make([]string, 0, len(cur))
+					infraOut = append(infraOut, cur[:i]...)
+				}
+				omitted := (lastIdx + 1 - i) - 2
+				infraOut = append(infraOut, cur[i], fmt.Sprintf("... [Babel folded %d Terraform refresh/read steps (%d total)] ...", nonEmpty-2, nonEmpty), cur[lastIdx])
+				folded += omitted
+				if label == "" {
+					label = "Terraform/OpenTofu"
+				}
+				i = lastIdx + 1
+				continue
+			}
+			if infraOut != nil {
+				infraOut = append(infraOut, cur[i:j]...)
+			}
+			i = j
+			continue
+		}
+		if isPulumiUnchangedLine(cur[i]) {
+			j := i + 1
+			for j < len(cur) && isPulumiUnchangedLine(cur[j]) {
+				j++
+			}
+			if j-i >= 4 {
+				if infraOut == nil {
+					infraOut = make([]string, 0, len(cur))
+					infraOut = append(infraOut, cur[:i]...)
+				}
+				infraOut = append(infraOut, cur[i], fmt.Sprintf("... [Babel folded %d unchanged Pulumi resources (%d total)] ...", j-i-2, j-i), cur[j-1])
+				folded += j - i - 2
+				if label == "" {
+					label = "Pulumi"
+				}
+				i = j
+				continue
+			}
+			if infraOut != nil {
+				infraOut = append(infraOut, cur[i:j]...)
+			}
+			i = j
+			continue
+		}
+		if infraOut != nil {
+			infraOut = append(infraOut, cur[i])
+		}
+		i++
+	}
+	if infraOut != nil {
+		cur = infraOut
+	}
+	return cur, folded, label
+}
+
+func distillSpecializedTestOrInfraLines(lines []string, origRunes int) string {
+	text := strings.Join(lines, "\n")
+	if looksLikeGrepOutput(text) || looksLikeCodeToolOutput(text) {
+		return ""
+	}
+	isTest := looksLikeMultiPkgTestSummary(text)
+	isInfra := looksLikeBuildKitOrInfraPlan(text)
+	if !isTest && !isInfra {
+		return ""
+	}
+	cur := lines
+	totalFolded := 0
+	label := "test runner"
+
+	if isInfra {
+		var infraFolded int
+		var infraLabel string
+		cur, infraFolded, infraLabel = distillBuildKitAndInfraLines(cur)
+		totalFolded += infraFolded
+		if infraLabel != "" {
+			label = infraLabel
+		}
+	}
+	var stackFolded int
+	cur, stackFolded = foldStackTracesInLines(cur)
+	totalFolded += stackFolded
+
+	if isTest {
+		var testFolded int
+		cur, testFolded = distillTestRunnerLines(cur)
+		totalFolded += testFolded
+	}
+
+	var blockFolded int
+	cur, blockFolded = distillCompilerBlocksLines(cur)
+	totalFolded += blockFolded
+
+	var diagFolded int
+	cur, diagFolded = foldCompilerDiagsAndRepeats(cur)
+	totalFolded += diagFolded
+
+	if totalFolded == 0 {
+		return ""
+	}
+	return fmt.Sprintf("[Babel 历史工具输出蒸馏：%s 原 %d 行 / %d 字，已折叠 %d 处重复步骤与通过项]\n%s", label, len(lines), origRunes, totalFolded, strings.Join(cur, "\n"))
+}
+
+func looksLikePureNDJSON(cleaned string) bool {
+	if !strings.Contains(cleaned, "\n") {
+		return false
+	}
+	nonEmpty := 0
+	pos := 0
+	for pos <= len(cleaned) {
+		rel := strings.IndexByte(cleaned[pos:], '\n')
+		end := len(cleaned)
+		if rel >= 0 {
+			end = pos + rel
+		}
+		t := strings.TrimSpace(strings.TrimSuffix(cleaned[pos:end], "\r"))
+		if t != "" {
+			if !isNDJSONLineCandidate(t) {
+				return false
+			}
+			nonEmpty++
+		}
+		if rel < 0 {
+			break
+		}
+		pos = end + 1
+	}
+	return nonEmpty >= 2
+}
+
+func isValidDataURIMediaHeaderByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') ||
+		(b >= 'a' && b <= 'z') ||
+		(b >= '0' && b <= '9') ||
+		b == '/' || b == '+' || b == '.' || b == '-' || b == ';' || b == '=' || b == ' '
+}
+
+func isBase64DataPayloadByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') ||
+		(b >= 'a' && b <= 'z') ||
+		(b >= '0' && b <= '9') ||
+		b == '+' || b == '/' || b == '=' || b == '-' || b == '_'
+}
+
+func isASCIIHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isSourceMappingURLPrefix(s string, dataPos int) bool {
+	const key = "sourceMappingURL="
+	i := dataPos
+	for i > 0 && (s[i-1] == ' ' || s[i-1] == '\t') {
+		i--
+	}
+	return i >= len(key) && strings.EqualFold(s[i-len(key):i], key)
+}
+
+func findNextOversizedDataURI(s string, from int) (uriStart, payloadStart, uriEnd int, isBase64, ok bool) {
+	const minDataURIBytes = 1024
+	const maxHeaderBytes = 128
+
+	pos := from
+	for pos < len(s) {
+		rel := strings.Index(s[pos:], "data:")
+		if rel < 0 {
+			return 0, 0, 0, false, false
+		}
+		start := pos + rel
+		if start > 0 {
+			prev := s[start-1]
+			if (prev >= 'A' && prev <= 'Z') || (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') || prev == '_' {
+				pos = start + len("data:")
+				continue
+			}
+		}
+		hdrStart := start + len("data:")
+		hdrLimit := hdrStart + maxHeaderBytes
+		if hdrLimit > len(s) {
+			hdrLimit = len(s)
+		}
+		comma := -1
+		validHdr := true
+		for i := hdrStart; i < hdrLimit; i++ {
+			b := s[i]
+			if b == ',' {
+				comma = i
+				break
+			}
+			if !isValidDataURIMediaHeaderByte(b) {
+				validHdr = false
+				break
+			}
+		}
+		if !validHdr || comma < 0 {
+			pos = hdrStart
+			continue
+		}
+		hdr := s[hdrStart:comma]
+		hasBase64 := strings.HasSuffix(strings.ToLower(hdr), ";base64")
+		isSrcMap := isSourceMappingURLPrefix(s, start)
+		if !hasBase64 && !isSrcMap {
+			pos = comma + 1
+			continue
+		}
+		pStart := comma + 1
+		pEnd := pStart
+		if hasBase64 {
+			for pEnd < len(s) {
+				b := s[pEnd]
+				if isBase64DataPayloadByte(b) {
+					pEnd++
+					continue
+				}
+				if b == '%' && pEnd+2 < len(s) && isASCIIHexByte(s[pEnd+1]) && isASCIIHexByte(s[pEnd+2]) {
+					pEnd += 3
+					continue
+				}
+				break
+			}
+		} else {
+			for pEnd < len(s) {
+				b := s[pEnd]
+				if b <= 0x20 || b >= 0x7f || b == '"' || b == '\'' || b == '`' || b == '<' || b == '>' {
+					break
+				}
+				if b == '*' && pEnd+1 < len(s) && s[pEnd+1] == '/' {
+					break
+				}
+				pEnd++
+			}
+		}
+		if pEnd-start >= minDataURIBytes && pEnd-pStart >= minDataURIBytes-maxHeaderBytes {
+			return start, pStart, pEnd, hasBase64, true
+		}
+		if pEnd > comma+1 {
+			pos = pEnd
+		} else {
+			pos = comma + 1
+		}
+	}
+	return 0, 0, 0, false, false
+}
+
+func hasFoldableBase64DataURI(cleaned string) bool {
+	if !strings.Contains(cleaned, "data:") || looksLikePureNDJSON(cleaned) {
+		return false
+	}
+	_, _, _, _, ok := findNextOversizedDataURI(cleaned, 0)
+	return ok
+}
+
+func foldOversizedBase64DataURIs(text string) (folded string, count int, omittedChars int) {
+	if !strings.Contains(text, "data:") {
+		return text, 0, 0
+	}
+	var b strings.Builder
+	last := 0
+	pos := 0
+	for {
+		_, pStart, pEnd, isB64, ok := findNextOversizedDataURI(text, pos)
+		if !ok {
+			break
+		}
+		if count == 0 {
+			b.Grow(len(text) / 4)
+		}
+		b.WriteString(text[last:pStart])
+		n := pEnd - pStart
+		if isB64 {
+			fmt.Fprintf(&b, "[Babel omitted %d chars base64 data URI]", n)
+		} else {
+			fmt.Fprintf(&b, "[Babel omitted %d chars source-map data URI]", n)
+		}
+		count++
+		omittedChars += n
+		last = pEnd
+		pos = pEnd
+	}
+	if count == 0 {
+		return text, 0, 0
+	}
+	b.WriteString(text[last:])
+	return b.String(), count, omittedChars
+}

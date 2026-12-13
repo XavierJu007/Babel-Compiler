@@ -15,23 +15,57 @@ type ParsedToolCall struct {
 	Arguments map[string]any
 }
 
-// CaseArmGrade holds the per-case grading dimensions that roll up into the 9 benchmark metrics.
+// CaseArmGrade holds the per-case grading dimensions that roll up into the benchmark metrics.
+// Prompt-level retention (measured directly on candidate prompt vs original rubric literals/numbers)
+// is kept strictly separate from live output constraint compliance, and constraints that cannot be
+// verified from model output/tool calls are counted in ConstraintsUnobservable rather than inflated.
 type CaseArmGrade struct {
-	TaskSuccess          bool     `json:"task_success"`
-	ConstraintsTotal     int      `json:"constraints_total"`
-	ConstraintsPassed    int      `json:"constraints_passed"`
-	HasToolCheck         bool     `json:"has_tool_check"`
-	ToolSelectionCorrect bool     `json:"tool_selection_correct"`
-	ParamsTotal          int      `json:"params_total"`
-	ParamsCorrect        int      `json:"params_correct"`
-	FormatAccurate       bool     `json:"format_accurate"`
-	LiteralsTotal        int      `json:"literals_total"`
-	LiteralsPreserved    int      `json:"literals_preserved"`
-	NumbersTotal         int      `json:"numbers_total"`
-	NumbersPreserved     int      `json:"numbers_preserved"`
-	AmbiguityChecked     bool     `json:"ambiguity_checked"`
-	AmbiguityPreserved   bool     `json:"ambiguity_preserved"`
-	FailureReasons       []string `json:"failure_reasons,omitempty"`
+	TaskSuccess                bool     `json:"task_success"`
+	ConstraintsTotal           int      `json:"constraints_total"`
+	ConstraintsObservable      int      `json:"constraints_observable"`
+	ConstraintsUnobservable    int      `json:"constraints_unobservable"`
+	ConstraintsPassed          int      `json:"constraints_passed"`
+	OutputConstraintCompliance *float64 `json:"output_constraint_compliance"`
+	HasToolCheck               bool     `json:"has_tool_check"`
+	ToolSelectionCorrect       bool     `json:"tool_selection_correct"`
+	ParamsTotal                int      `json:"params_total"`
+	ParamsCorrect              int      `json:"params_correct"`
+	FormatAccurate             bool     `json:"format_accurate"`
+	PromptRetentionMeasured    bool     `json:"prompt_retention_measured"`
+	PromptLiteralsTotal        int      `json:"prompt_literals_total"`
+	PromptLiteralsPreserved    int      `json:"prompt_literals_preserved"`
+	PromptNumbersTotal         int      `json:"prompt_numbers_total"`
+	PromptNumbersPreserved     int      `json:"prompt_numbers_preserved"`
+	LiteralsTotal              int      `json:"literals_total"`
+	LiteralsPreserved          int      `json:"literals_preserved"`
+	NumbersTotal               int      `json:"numbers_total"`
+	NumbersPreserved           int      `json:"numbers_preserved"`
+	AmbiguityChecked           bool     `json:"ambiguity_checked"`
+	AmbiguityPreserved         bool     `json:"ambiguity_preserved"`
+	FailureReasons             []string `json:"failure_reasons,omitempty"`
+}
+
+// MeasurePromptRetention directly inspects the candidate EffectivePrompt against the
+// rubric's required literals and numbers (never inferred from task output).
+func MeasurePromptRetention(c BenchmarkCase, prompt EffectivePrompt) (litPreserved, litTotal, numPreserved, numTotal int, missing []string) {
+	full := prompt.FullText()
+	litTotal = len(c.Rubric.RequiredLiterals)
+	for _, lit := range c.Rubric.RequiredLiterals {
+		if strings.Contains(full, lit) {
+			litPreserved++
+		} else {
+			missing = append(missing, "missing_literal:"+lit)
+		}
+	}
+	numTotal = len(c.Rubric.RequiredNumbers)
+	for _, num := range c.Rubric.RequiredNumbers {
+		if strings.Contains(full, num) {
+			numPreserved++
+		} else {
+			missing = append(missing, "missing_number:"+num)
+		}
+	}
+	return litPreserved, litTotal, numPreserved, numTotal, missing
 }
 
 // GradeBenchmarkPromptOffline deterministically grades an arm's effective prompt
@@ -39,32 +73,27 @@ type CaseArmGrade struct {
 // Callers MUST pair this with semantic_fidelity_mode="offline_rubric_only".
 func GradeBenchmarkPromptOffline(c BenchmarkCase, prompt EffectivePrompt) CaseArmGrade {
 	full := prompt.FullText()
+	litPreserved, litTotal, numPreserved, numTotal, retentionMissing := MeasurePromptRetention(c, prompt)
 	g := CaseArmGrade{
-		ConstraintsTotal: len(c.Rubric.Constraints),
-		LiteralsTotal:    len(c.Rubric.RequiredLiterals),
-		NumbersTotal:     len(c.Rubric.RequiredNumbers),
-		FormatAccurate:   true,
+		ConstraintsTotal:        len(c.Rubric.Constraints),
+		ConstraintsObservable:   len(c.Rubric.Constraints),
+		ConstraintsUnobservable: 0,
+		PromptRetentionMeasured: true,
+		PromptLiteralsTotal:     litTotal,
+		PromptLiteralsPreserved: litPreserved,
+		PromptNumbersTotal:      numTotal,
+		PromptNumbersPreserved:  numPreserved,
+		LiteralsTotal:           litTotal,
+		LiteralsPreserved:       litPreserved,
+		NumbersTotal:            numTotal,
+		NumbersPreserved:        numPreserved,
+		FormatAccurate:          true,
+		FailureReasons:          append([]string(nil), retentionMissing...),
+		// Offline mode has no model output, so OutputConstraintCompliance stays nil (N/A).
+		OutputConstraintCompliance: nil,
 	}
 
-	// 1. Required literals
-	for _, lit := range c.Rubric.RequiredLiterals {
-		if strings.Contains(full, lit) {
-			g.LiteralsPreserved++
-		} else {
-			g.FailureReasons = append(g.FailureReasons, "missing_literal:"+lit)
-		}
-	}
-
-	// 2. Required numbers / comparators
-	for _, num := range c.Rubric.RequiredNumbers {
-		if strings.Contains(full, num) {
-			g.NumbersPreserved++
-		} else {
-			g.FailureReasons = append(g.FailureReasons, "missing_number:"+num)
-		}
-	}
-
-	// 3. Individual constraints
+	// 3. Individual constraints (directly prompt-observable in offline prompt grading)
 	for _, con := range c.Rubric.Constraints {
 		ok := true
 		for _, tok := range con.MustPreserveTokens {
@@ -144,13 +173,42 @@ func GradeBenchmarkPromptOffline(c BenchmarkCase, prompt EffectivePrompt) CaseAr
 }
 
 // GradeBenchmarkResponseLive grades an actual upstream model's text response and/or
-// tool_calls against the case's full verification rubric.
+// tool_calls against the case's verification rubric without fabricating prompt-level
+// literal or numeric preservation from task output success.
 func GradeBenchmarkResponseLive(c BenchmarkCase, responseText string, toolCalls []ParsedToolCall) CaseArmGrade {
+	return gradeBenchmarkResponseLiveCore(c, nil, responseText, toolCalls)
+}
+
+// GradeBenchmarkResponseLiveWithPrompt grades an actual upstream model's response AND
+// directly measures PromptLiteralRetention & PromptNumericRetention against the exact
+// effectivePrompt sent to the upstream model (never inferring retention from output pass).
+func GradeBenchmarkResponseLiveWithPrompt(c BenchmarkCase, effectivePrompt EffectivePrompt, responseText string, toolCalls []ParsedToolCall) CaseArmGrade {
+	return gradeBenchmarkResponseLiveCore(c, &effectivePrompt, responseText, toolCalls)
+}
+
+func gradeBenchmarkResponseLiveCore(c BenchmarkCase, effectivePrompt *EffectivePrompt, responseText string, toolCalls []ParsedToolCall) CaseArmGrade {
 	g := CaseArmGrade{
-		ConstraintsTotal: len(c.Rubric.Constraints),
-		LiteralsTotal:    len(c.Rubric.RequiredLiterals),
-		NumbersTotal:     len(c.Rubric.RequiredNumbers),
-		FormatAccurate:   true,
+		ConstraintsTotal:    len(c.Rubric.Constraints),
+		PromptLiteralsTotal: len(c.Rubric.RequiredLiterals),
+		PromptNumbersTotal:  len(c.Rubric.RequiredNumbers),
+		LiteralsTotal:       len(c.Rubric.RequiredLiterals),
+		NumbersTotal:        len(c.Rubric.RequiredNumbers),
+		FormatAccurate:      true,
+	}
+
+	// Directly measure prompt-level literal & numeric retention whenever candidate prompt is available.
+	// NEVER auto-award LiteralsPreserved=LiteralsTotal or NumbersPreserved=NumbersTotal from output checks.
+	if effectivePrompt != nil {
+		litP, litT, numP, numT, _ := MeasurePromptRetention(c, *effectivePrompt)
+		g.PromptRetentionMeasured = true
+		g.PromptLiteralsTotal = litT
+		g.PromptLiteralsPreserved = litP
+		g.PromptNumbersTotal = numT
+		g.PromptNumbersPreserved = numP
+		g.LiteralsTotal = litT
+		g.LiteralsPreserved = litP
+		g.NumbersTotal = numT
+		g.NumbersPreserved = numP
 	}
 
 	// Parse JSON body if present.
@@ -231,10 +289,10 @@ func GradeBenchmarkResponseLive(c BenchmarkCase, responseText string, toolCalls 
 	}
 
 	// 2. Expected tool & parameter accuracy
+	var matchedCall *ParsedToolCall
 	if c.Rubric.ExpectedTool != nil {
 		g.HasToolCheck = true
 		g.ParamsTotal = len(c.Rubric.ExpectedTool.RequiredArgs)
-		var matchedCall *ParsedToolCall
 		for i := range effectiveToolCalls {
 			if effectiveToolCalls[i].Name == c.Rubric.ExpectedTool.Name {
 				matchedCall = &effectiveToolCalls[i]
@@ -263,6 +321,7 @@ func GradeBenchmarkResponseLive(c BenchmarkCase, responseText string, toolCalls 
 	}
 
 	// 3. Expected answer checks (reuses EvaluateParityChecks for JSON & substring semantics)
+	effectiveText := canonicalLiveResponseText(responseText, effectiveToolCalls)
 	answerFailures := evaluateBenchmarkAnswerChecks(c.Rubric.ExpectedAnswerCheck, responseText, effectiveToolCalls)
 	g.FailureReasons = append(g.FailureReasons, answerFailures...)
 
@@ -284,50 +343,333 @@ func GradeBenchmarkResponseLive(c BenchmarkCase, responseText string, toolCalls 
 		}
 	}
 
-	// 5. Roll up constraint & literal/number adherence from live response results.
-	// In live grading, a response that passes all answer/tool/format/ambiguity checks
-	// has adhered to the case constraints; specific failures reduce passed count cleanly.
-	if len(g.FailureReasons) == 0 {
-		g.ConstraintsPassed = g.ConstraintsTotal
-		g.LiteralsPreserved = g.LiteralsTotal
-		g.NumbersPreserved = g.NumbersTotal
-	} else {
-		// Partial credit: count non-violated constraints proportionally by exact key/value presence.
-		for _, con := range c.Rubric.Constraints {
-			if responseRespectsConstraint(con, responseText, parsedAny, effectiveToolCalls) {
-				g.ConstraintsPassed++
-			}
+	// 5. Evaluate each rubric constraint strictly on observable output/tool-call assertions.
+	// Constraints with no observable output assertion are recorded as ConstraintsUnobservable (N/A)
+	// rather than being auto-awarded when TaskSuccess is true.
+	for _, con := range c.Rubric.Constraints {
+		observable, passed := evaluateObservableOutputConstraint(
+			c, con, effectiveText, parsedPure, parsedAny, matchedCall,
+			g.FormatAccurate, g.ToolSelectionCorrect, g.AmbiguityPreserved,
+		)
+		if !observable {
+			g.ConstraintsUnobservable++
+			continue
 		}
-		for _, lit := range c.Rubric.RequiredLiterals {
-			if strings.Contains(responseText, lit) {
-				g.LiteralsPreserved++
-			}
+		g.ConstraintsObservable++
+		if passed {
+			g.ConstraintsPassed++
 		}
-		for _, num := range c.Rubric.RequiredNumbers {
-			clean := strings.TrimSpace(strings.TrimLeft(num, "<>=! "))
-			if clean != "" && strings.Contains(responseText, clean) {
-				g.NumbersPreserved++
-			}
-		}
+	}
+	if g.ConstraintsObservable > 0 {
+		rate := roundRate(float64(g.ConstraintsPassed) / float64(g.ConstraintsObservable))
+		g.OutputConstraintCompliance = &rate
 	}
 
 	g.TaskSuccess = len(g.FailureReasons) == 0
 	return g
 }
 
-func evaluateBenchmarkAnswerChecks(checks BenchmarkAnswerChecks, responseText string, toolCalls []ParsedToolCall) []string {
-	// If OpenAI native tool_calls were returned with empty text content, serialize the
-	// first tool call into canonical {"tool":...,"arguments":...} so JSON checks still work cleanly.
-	effectiveText := responseText
-	if strings.TrimSpace(effectiveText) == "" && len(toolCalls) > 0 {
-		raw, err := json.Marshal(map[string]any{
-			"tool":      toolCalls[0].Name,
-			"arguments": toolCalls[0].Arguments,
-		})
-		if err == nil {
-			effectiveText = string(raw)
+func canonicalLiveResponseText(responseText string, toolCalls []ParsedToolCall) string {
+	if strings.TrimSpace(responseText) != "" || len(toolCalls) == 0 {
+		return responseText
+	}
+	raw, err := json.Marshal(map[string]any{
+		"tool":      toolCalls[0].Name,
+		"arguments": toolCalls[0].Arguments,
+	})
+	if err != nil {
+		return responseText
+	}
+	return string(raw)
+}
+
+func containsRespectingCase(haystack, needle string, exactCase bool) bool {
+	if needle == "" {
+		return false
+	}
+	if exactCase {
+		return strings.Contains(haystack, needle)
+	}
+	return strings.Contains(strings.ToLower(haystack), strings.ToLower(needle))
+}
+
+func equalRespectingCase(a, b string, exactCase bool) bool {
+	if exactCase {
+		return a == b
+	}
+	return strings.EqualFold(a, b)
+}
+
+func cleanConstraintToken(tok string) string {
+	return strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(tok), "<>=! "))
+}
+
+// evaluateObservableOutputConstraint determines whether a rubric constraint has an
+// independently observable assertion in the model's output or tool calls, and if so,
+// whether the actual output complied with that assertion.
+func evaluateObservableOutputConstraint(
+	c BenchmarkCase,
+	con BenchmarkConstraint,
+	effectiveText string,
+	parsedPure Record,
+	parsedAny Record,
+	matchedCall *ParsedToolCall,
+	formatAccurate bool,
+	toolCorrect bool,
+	ambiguityPreserved bool,
+) (observable bool, passed bool) {
+	checks := c.Rubric.ExpectedAnswerCheck
+	ef := c.Rubric.ExpectedFormat
+	et := c.Rubric.ExpectedTool
+	amb := c.Rubric.AmbiguityCheck
+
+	// Category A: Direct structural/tool/ambiguity kinds whose rubric defines an explicit output contract.
+	switch con.Kind {
+	case "tool":
+		if et != nil {
+			if !toolCorrect || matchedCall == nil {
+				return true, false
+			}
+			checkedSpecific := false
+			for _, arg := range et.RequiredArgs {
+				if constraintMentionsToken(con.MustPreserveTokens, arg) ||
+					(et.ArgValues != nil && et.ArgValues[arg] != nil && constraintMentionsToken(con.MustPreserveTokens, fmt.Sprint(et.ArgValues[arg]))) {
+					checkedSpecific = true
+					actual, exists := matchedCall.Arguments[arg]
+					if !exists {
+						return true, false
+					}
+					if expectedVal, hasExpected := et.ArgValues[arg]; hasExpected {
+						if !jsonFieldMatchesWithCase(expectedVal, actual, false) {
+							return true, false
+						}
+					}
+				}
+			}
+			if !checkedSpecific {
+				for _, arg := range et.RequiredArgs {
+					actual, exists := matchedCall.Arguments[arg]
+					if !exists {
+						return true, false
+					}
+					if expectedVal, hasExpected := et.ArgValues[arg]; hasExpected {
+						if !jsonFieldMatchesWithCase(expectedVal, actual, false) {
+							return true, false
+						}
+					}
+				}
+			}
+			return true, true
+		}
+	case "schema":
+		if ef.JSONOnly || len(ef.RequiredKeys) > 0 || len(ef.EnumConstraints) > 0 || len(ef.RegexPatterns) > 0 {
+			return true, formatAccurate
+		}
+	case "ambiguity":
+		if amb != nil && amb.IsAmbiguous {
+			return true, ambiguityPreserved
 		}
 	}
+
+	// Category B: Match constraint tokens against explicit observable output assertions in the rubric.
+	assertionsMatched := 0
+	assertionsPassed := 0
+
+	// 1) ExpectedAnswerCheck.MustContainAll
+	for _, req := range checks.MustContainAll {
+		if constraintMentionsToken(con.MustPreserveTokens, req) {
+			assertionsMatched++
+			if containsRespectingCase(effectiveText, req, checks.ExactCase) {
+				assertionsPassed++
+			}
+		}
+	}
+
+	// 2) ExpectedAnswerCheck.MustContainAny
+	if len(checks.MustContainAny) > 0 {
+		anyReferenced := false
+		for _, opt := range checks.MustContainAny {
+			if constraintMentionsToken(con.MustPreserveTokens, opt) {
+				anyReferenced = true
+				break
+			}
+		}
+		if anyReferenced {
+			assertionsMatched++
+			hit := false
+			for _, opt := range checks.MustContainAny {
+				if containsRespectingCase(effectiveText, opt, checks.ExactCase) {
+					hit = true
+					break
+				}
+			}
+			if hit {
+				assertionsPassed++
+			}
+		}
+	}
+
+	// 3) ExpectedAnswerCheck.MustNotContain (forbidden output tokens are directly observable!)
+	for _, forbid := range checks.MustNotContain {
+		if constraintMentionsToken(con.MustPreserveTokens, forbid) {
+			assertionsMatched++
+			if !containsRespectingCase(effectiveText, forbid, checks.ExactCase) {
+				assertionsPassed++
+			}
+		}
+	}
+
+	// 4) ExpectedAnswerCheck.JSONFields
+	for k, expectedVal := range checks.JSONFields {
+		valStr := fmt.Sprint(expectedVal)
+		if constraintMentionsToken(con.MustPreserveTokens, k) || (valStr != "" && constraintMentionsToken(con.MustPreserveTokens, valStr)) {
+			assertionsMatched++
+			if parsedAny != nil {
+				if actual, exists := parsedAny[k]; exists && jsonFieldMatchesWithCase(expectedVal, actual, checks.ExactCase) {
+					assertionsPassed++
+				}
+			}
+		}
+	}
+
+	// 5) ExpectedFormat.RequiredKeys / ExactFields / EnumConstraints
+	for _, k := range ef.RequiredKeys {
+		if constraintMentionsToken(con.MustPreserveTokens, k) {
+			assertionsMatched++
+			if parsedAny != nil {
+				if _, exists := parsedAny[k]; exists {
+					assertionsPassed++
+				}
+			}
+		}
+	}
+	for k, expectedVal := range ef.ExactFields {
+		valStr := fmt.Sprint(expectedVal)
+		if constraintMentionsToken(con.MustPreserveTokens, k) || (valStr != "" && constraintMentionsToken(con.MustPreserveTokens, valStr)) {
+			assertionsMatched++
+			if parsedAny != nil {
+				if actual, exists := parsedAny[k]; exists && jsonFieldMatchesWithCase(expectedVal, actual, false) {
+					assertionsPassed++
+				}
+			}
+		}
+	}
+	for k, allowed := range ef.EnumConstraints {
+		matchedEnum := constraintMentionsToken(con.MustPreserveTokens, k)
+		if !matchedEnum {
+			for _, opt := range allowed {
+				if constraintMentionsToken(con.MustPreserveTokens, opt) {
+					matchedEnum = true
+					break
+				}
+			}
+		}
+		if matchedEnum {
+			assertionsMatched++
+			if parsedAny != nil {
+				actual := textValue(parsedAny[k])
+				ok := false
+				for _, opt := range allowed {
+					if actual == opt {
+						ok = true
+						break
+					}
+				}
+				if ok {
+					assertionsPassed++
+				}
+			}
+		}
+	}
+
+	// 6) ExpectedTool name / args / arg values
+	if et != nil {
+		if constraintMentionsToken(con.MustPreserveTokens, et.Name) {
+			assertionsMatched++
+			if toolCorrect {
+				assertionsPassed++
+			}
+		}
+		for _, arg := range et.RequiredArgs {
+			valStr := ""
+			if et.ArgValues != nil && et.ArgValues[arg] != nil {
+				valStr = fmt.Sprint(et.ArgValues[arg])
+			}
+			if constraintMentionsToken(con.MustPreserveTokens, arg) || (valStr != "" && constraintMentionsToken(con.MustPreserveTokens, valStr)) {
+				assertionsMatched++
+				if matchedCall != nil {
+					if actual, exists := matchedCall.Arguments[arg]; exists {
+						if expectedVal, hasExpected := et.ArgValues[arg]; !hasExpected || jsonFieldMatchesWithCase(expectedVal, actual, false) {
+							assertionsPassed++
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 7) AmbiguityCheck interpretations / forbidden assumptions
+	if amb != nil && amb.IsAmbiguous {
+		for _, interp := range amb.PreservedInterpretations {
+			if constraintMentionsToken(con.MustPreserveTokens, interp) {
+				assertionsMatched++
+				if strings.Contains(effectiveText, interp) {
+					assertionsPassed++
+				}
+			}
+		}
+		for _, forbid := range amb.ForbiddenAssumptions {
+			if constraintMentionsToken(con.MustPreserveTokens, forbid) {
+				assertionsMatched++
+				if !strings.Contains(effectiveText, forbid) {
+					assertionsPassed++
+				}
+			}
+		}
+	}
+
+	// 8) JSONOnly format constraints mentioning JSON explicitly
+	if ef.JSONOnly && assertionsMatched == 0 {
+		for _, tok := range con.MustPreserveTokens {
+			if strings.EqualFold(strings.TrimSpace(tok), "JSON") || strings.EqualFold(strings.TrimSpace(tok), "json") {
+				assertionsMatched++
+				if parsedPure != nil {
+					assertionsPassed++
+				}
+				break
+			}
+		}
+	}
+
+	if assertionsMatched == 0 {
+		return false, false
+	}
+	return true, assertionsPassed == assertionsMatched
+}
+
+func constraintMentionsToken(preserveTokens []string, assertionVal string) bool {
+	needle := strings.TrimSpace(assertionVal)
+	if needle == "" {
+		return false
+	}
+	for _, raw := range preserveTokens {
+		tok := strings.TrimSpace(raw)
+		if tok == "" {
+			continue
+		}
+		if equalRespectingCase(tok, needle, false) {
+			return true
+		}
+		clean := cleanConstraintToken(tok)
+		if clean != "" && equalRespectingCase(clean, needle, false) {
+			return true
+		}
+	}
+	return false
+}
+
+func evaluateBenchmarkAnswerChecks(checks BenchmarkAnswerChecks, responseText string, toolCalls []ParsedToolCall) []string {
+	effectiveText := canonicalLiveResponseText(responseText, toolCalls)
 
 	rec := Record{}
 	if len(checks.MustContainAll) > 0 {
@@ -352,28 +694,6 @@ func evaluateBenchmarkAnswerChecks(checks BenchmarkAnswerChecks, responseText st
 		return nil
 	}
 	return EvaluateParityChecks(rec, effectiveText)
-}
-
-func responseRespectsConstraint(con BenchmarkConstraint, responseText string, parsed Record, toolCalls []ParsedToolCall) bool {
-	haystack := responseText
-	if haystack == "" && len(toolCalls) > 0 {
-		b, _ := json.Marshal(toolCalls)
-		haystack = string(b)
-	}
-	if haystack == "" {
-		return false
-	}
-	matched := 0
-	for _, tok := range con.MustPreserveTokens {
-		clean := strings.TrimSpace(strings.TrimLeft(tok, "<>=! "))
-		if clean == "" {
-			continue
-		}
-		if strings.Contains(haystack, clean) {
-			matched++
-		}
-	}
-	return matched > 0
 }
 
 // ExtractConsumerToolCalls parses OpenAI `choices[0].message.tool_calls` from a live response body.

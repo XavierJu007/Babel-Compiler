@@ -54,12 +54,16 @@ Before signing off any batch as `human_reviewed`, inspect each case against thes
 
 ## 4. CLI Review Workflow
 
-### Check current review coverage
+### Check current review coverage (Full 1,000 & Golden 200)
 
 ```bash
 go run ./cmd/babel-eval benchmark review-status
 go run ./cmd/babel-eval benchmark review-status --format markdown
+go run ./cmd/babel-eval benchmark review-status --golden-only
+go run ./cmd/babel-eval benchmark review-status --min-golden-reviewed 0
 ```
+
+Priority first-wave human review targets the deterministic stratified **200-case Golden Set** pinned in [`eval/golden_200_ids.json`](golden_200_ids.json) (`coding_agent_multiturn`: 40, `tool_calls_and_outputs`: 40, `json_schema_constraints`: 25, `system_prompts`: 25, `bilingual_zh_en`: 20, `numeric_conditional_constraints`: 20, `long_context`: 20, `high_ambiguity`: 10). Run `babel-eval benchmark --golden-only --enforce-gates` (or `--mode proxy-e2e` for transparent proxy end-to-end evaluation) to evaluate strictly against this 200-case manifest.
 
 ### Record human sign-off for a reviewed batch
 
