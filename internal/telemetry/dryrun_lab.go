@@ -85,7 +85,7 @@ type DryRunLab struct {
 	estimatedCompilerCostUSD float64
 	estimatedGrossSavedUSD   float64
 	samples                  []DryRunSample
-	seenDryRunCallIDs        map[string]struct{}
+	seenDryRunCallIDs        *boundedCallIDSet
 }
 
 // NewDryRunLab initializes a DryRunLab instance.
@@ -95,7 +95,7 @@ func NewDryRunLab() *DryRunLab {
 		experimentState:   ExperimentIdle,
 		activePreset:      "balanced",
 		samples:           make([]DryRunSample, 0, maxDryRunLabSamples),
-		seenDryRunCallIDs: make(map[string]struct{}),
+		seenDryRunCallIDs: newBoundedCallIDSet(DefaultLedgerRetention, DefaultMaxModelCalls),
 	}
 }
 
@@ -126,10 +126,25 @@ func (l *DryRunLab) SyncMode(mode ProxyMode, now time.Time) {
 	dryRun := mode == ProxyModeDryRun
 	if dryRun && !l.active {
 		l.active = true
+		wasCompleted := l.experimentState == ExperimentCompleted
 		l.experimentState = ExperimentRunning
-		if l.sessionID == "" {
+		if l.sessionID == "" || wasCompleted {
 			l.sessionID = fmt.Sprintf("dr-%d-%d", now.Unix(), l.seq.Add(1))
 			l.startedAt = now
+			if wasCompleted {
+				l.observedRequests = 0
+				l.wouldAdoptRequests = 0
+				l.totalOrigTokens = 0
+				l.potentialSavedTokens = 0
+				l.localSavedTokens = 0
+				l.deepSavedTokens = 0
+				l.estimatedCompilerCostUSD = 0
+				l.estimatedGrossSavedUSD = 0
+				l.samples = l.samples[:0]
+				if l.seenDryRunCallIDs != nil {
+					l.seenDryRunCallIDs.Reset()
+				}
+			}
 		} else if l.startedAt.IsZero() {
 			l.startedAt = now
 		}
@@ -172,7 +187,9 @@ func (l *DryRunLab) Start(now time.Time) {
 	l.estimatedCompilerCostUSD = 0
 	l.estimatedGrossSavedUSD = 0
 	l.samples = l.samples[:0]
-	clear(l.seenDryRunCallIDs)
+	if l.seenDryRunCallIDs != nil {
+		l.seenDryRunCallIDs.Reset()
+	}
 	l.mu.Unlock()
 }
 
@@ -196,7 +213,9 @@ func (l *DryRunLab) Reset(now time.Time) {
 	l.estimatedCompilerCostUSD = 0
 	l.estimatedGrossSavedUSD = 0
 	l.samples = l.samples[:0]
-	clear(l.seenDryRunCallIDs)
+	if l.seenDryRunCallIDs != nil {
+		l.seenDryRunCallIDs.Reset()
+	}
 	l.mu.Unlock()
 }
 
@@ -229,7 +248,7 @@ func (l *DryRunLab) Stop(now time.Time) {
 func (l *DryRunLab) OnCompileCompleted(_ CompileCompleted) {}
 
 // OnModelCallCompleted captures Dry-Run compiler/validator spend directly from actual model calls,
-// strictly isolating active experiments from late async spend belonging to previous or completed runs.
+// strictly isolating active experiments from standalone or late async spend (R4-P2-05, R4-P2-02).
 func (l *DryRunLab) OnModelCallCompleted(evt ModelCallCompleted) {
 	if evt.Purpose != PurposeDryRunCompile {
 		return
@@ -240,26 +259,25 @@ func (l *DryRunLab) OnModelCallCompleted(evt ModelCallCompleted) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if !l.active || l.experimentState != ExperimentRunning {
+	if !l.active || l.experimentState != ExperimentRunning || l.sessionID == "" {
 		return
 	}
-	if evt.DryRunExperimentID != "" && evt.DryRunExperimentID != l.sessionID {
+	if evt.DryRunExperimentID == "" || evt.DryRunExperimentID != l.sessionID {
 		return
 	}
 	if evt.CallID != "" {
 		if l.seenDryRunCallIDs == nil {
-			l.seenDryRunCallIDs = make(map[string]struct{})
+			l.seenDryRunCallIDs = newBoundedCallIDSet(DefaultLedgerRetention, DefaultMaxModelCalls)
 		}
-		if _, dup := l.seenDryRunCallIDs[evt.CallID]; dup {
+		if !l.seenDryRunCallIDs.Accept(evt.CallID, evt.Timestamp.Unix()) {
 			return
 		}
-		l.seenDryRunCallIDs[evt.CallID] = struct{}{}
 	}
 	l.estimatedCompilerCostUSD += evt.CostUSD
 }
 
 // OnRequestCompleted records dry-run observations into the active experiment session,
-// rejecting events that belong to another experiment or arrive after an experiment completed.
+// rejecting untagged, standalone, mismatched, or post-completion events (R4-P2-05).
 func (l *DryRunLab) OnRequestCompleted(evt RequestCompleted) {
 	if evt.Mode != "dry_run" {
 		return
@@ -272,25 +290,11 @@ func (l *DryRunLab) OnRequestCompleted(evt RequestCompleted) {
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.experimentState == ExperimentCompleted {
+	if !l.active || l.experimentState != ExperimentRunning || l.sessionID == "" {
 		return
 	}
-	if evt.DryRunExperimentID != "" {
-		if !l.active || l.experimentState != ExperimentRunning || evt.DryRunExperimentID != l.sessionID {
-			return
-		}
-	} else {
-		if l.sessionID == "" && l.stoppedAt.IsZero() {
-			l.sessionID = fmt.Sprintf("dr-%d-%d", now.Unix(), l.seq.Add(1))
-			l.startedAt = now
-			l.active = true
-			l.experimentState = ExperimentRunning
-			if l.proxyMode == "" {
-				l.proxyMode = ProxyModeDryRun
-			}
-		} else if !l.active || l.experimentState != ExperimentRunning {
-			return
-		}
+	if evt.DryRunExperimentID == "" || evt.DryRunExperimentID != l.sessionID {
+		return
 	}
 
 	l.observedRequests++

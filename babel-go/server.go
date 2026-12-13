@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -16,9 +17,25 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
+
+var (
+	serverInstanceID  = generateServerInstanceID()
+	serverSnapshotSeq atomic.Uint64
+)
+
+func generateServerInstanceID() string {
+	var buf [6]byte
+	_, _ = rand.Read(buf[:])
+	return fmt.Sprintf("babel-%d-%x", time.Now().UnixNano(), buf)
+}
+
+func nextServerSnapshotSeq() uint64 {
+	return serverSnapshotSeq.Add(1)
+}
 
 func buildListenContext(r *http.Request, listenAddrStr string) map[string]any {
 	if listenAddrStr == "" {
@@ -288,6 +305,41 @@ func writeJSONWithWeakETag(w http.ResponseWriter, r *http.Request, payload any) 
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
+}
+
+// writeJSONWithWeakETagAndSnapshotSeq computes the weak ETag from the semantic payload
+// (excluding the per-capture monotonic snapshot_seq so unchanged polls still hit HTTP 304)
+// and includes snapshot_seq in every 200 OK body for deterministic frontend ordering (R4-P2-06).
+func writeJSONWithWeakETagAndSnapshotSeq(w http.ResponseWriter, r *http.Request, payload map[string]any, snapSeq uint64) {
+	etagData, err := json.Marshal(payload)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"detail": "响应序列化失败"})
+		return
+	}
+	etagData = append(etagData, '\n')
+	sum := sha256.Sum256(etagData)
+	etag := fmt.Sprintf(`W/"%x"`, sum[:])
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("ETag", etag)
+	if !headerContainsToken(w.Header().Values("Vary"), "Authorization") {
+		w.Header().Add("Vary", "Authorization")
+	}
+	if ifNoneMatchMatches(r.Header.Values("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	payload["snapshot_seq"] = snapSeq
+	body, err := json.Marshal(payload)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"detail": "响应序列化失败"})
+		return
+	}
+	body = append(body, '\n')
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
 }
 
 func newServerMux() *http.ServeMux {
@@ -799,6 +851,7 @@ func newServerMux() *http.ServeMux {
 				DefaultDomains           *string         `json:"default_domains"`
 				ToolResultKeepRecent     *int            `json:"tool_result_keep_recent"`
 				StrategyPreset           *string         `json:"strategy_preset"`
+				ExpectedPolicyRevision   *uint64         `json:"expected_policy_revision"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
@@ -861,9 +914,23 @@ func newServerMux() *http.ServeMux {
 						return
 					}
 				}
-				// A-P2-04: hold configMutationMutex through resolve -> persist -> single atomic runtime publication
+				// A-P2-04: hold configMutationMutex through CAS check -> resolve -> persist -> single atomic runtime publication
 				// so concurrent policy updates can never interleave between persist and publish.
 				configMutationMutex.Lock()
+				if req.ExpectedPolicyRevision != nil {
+					currentRev := snapshotProxyPolicy().Revision
+					if currentRev != *req.ExpectedPolicyRevision {
+						configMutationMutex.Unlock()
+						w.WriteHeader(http.StatusConflict)
+						json.NewEncoder(w).Encode(map[string]any{
+							"detail":                   fmt.Sprintf("策略版本冲突：期望 policy_revision=%d，当前为 %d", *req.ExpectedPolicyRevision, currentRev),
+							"error":                    "policy_revision_conflict",
+							"expected_policy_revision": *req.ExpectedPolicyRevision,
+							"policy_revision":          currentRev,
+						})
+						return
+					}
+				}
 				var (
 					normPreset string
 					patches    []sourcedValidatedPatch
@@ -903,6 +970,7 @@ func newServerMux() *http.ServeMux {
 				configMutationMutex.Unlock()
 			}
 			now := time.Now()
+			snapSeq := nextServerSnapshotSeq()
 			effProfile, _ := syncServerCircuitBreakers(loadConfig())
 			polSnap := snapshotProxyPolicy()
 			dryRunLab.SyncMode(polSnap.ProxyMode, now)
@@ -911,6 +979,9 @@ func newServerMux() *http.ServeMux {
 			cfgPreset, effPolicy, overrideSrcs, policyRev := proxyPolicyTransparency(effProfile)
 			json.NewEncoder(w).Encode(map[string]any{
 				"status":            "ok",
+				"instance_id":       serverInstanceID,
+				"snapshot_seq":      snapSeq,
+				"server_time_unix":  now.Unix(),
 				"redact_enabled":    isLogRedactEnabled(),
 				"circuit":           compilerCB.Status(),
 				"proxy_speed":       proxySpeedSummary(),
@@ -977,12 +1048,14 @@ func newServerMux() *http.ServeMux {
 		}
 
 		now := time.Now()
+		snapSeq := nextServerSnapshotSeq()
 		polSnap := snapshotProxyPolicy()
 		dryRunLab.SyncMode(polSnap.ProxyMode, now)
 		dryRunLab.SyncPreset(normalizeStrategyPreset(effProfile.StrategyPreset))
 		labSum := dryRunLab.Summary(now)
 		cfgPreset, effPolicy, overrideSrcs, policyRev := proxyPolicyTransparency(effProfile)
 		resp := map[string]any{
+			"instance_id":          serverInstanceID,
 			"server_time_unix":     now.Unix(),
 			"compiler_status":      deriveCompilerStatus(effProfile),
 			"policy_mode":          string(polSnap.ProxyMode),
@@ -1026,7 +1099,7 @@ func newServerMux() *http.ServeMux {
 		if pagination != nil {
 			resp["pagination"] = pagination
 		}
-		writeJSONWithWeakETag(w, r, resp)
+		writeJSONWithWeakETagAndSnapshotSeq(w, r, resp, snapSeq)
 	})
 
 	mux.HandleFunc("/api/history", func(w http.ResponseWriter, r *http.Request) {
@@ -1253,6 +1326,7 @@ func newServerMux() *http.ServeMux {
 		cacheMutex.RUnlock()
 		effProfile, effUpstream := syncServerCircuitBreakers(loadConfig())
 		now := time.Now()
+		snapSeq := nextServerSnapshotSeq()
 		polSnap := snapshotProxyPolicy()
 		dryRunLab.SyncMode(polSnap.ProxyMode, now)
 		dryRunLab.SyncPreset(normalizeStrategyPreset(effProfile.StrategyPreset))
@@ -1261,6 +1335,8 @@ func newServerMux() *http.ServeMux {
 		healthPayload := map[string]any{
 			"status":               "ok",
 			"version":              version,
+			"instance_id":          serverInstanceID,
+			"snapshot_seq":         snapSeq,
 			"server_time_unix":     now.Unix(),
 			"compiler_status":      deriveCompilerStatus(effProfile),
 			"policy_mode":          string(polSnap.ProxyMode),

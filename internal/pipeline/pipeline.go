@@ -61,6 +61,7 @@ const (
 	StageStatusSkipped          = "skipped"
 	StageStatusNotApplicable    = "not_applicable"
 	StageStatusReusedValidation = "reused_validation"
+	StageStatusReusedRejection  = "reused_rejection"
 	StageStatusUnknown          = "unknown"
 )
 
@@ -68,7 +69,7 @@ const (
 type StageObservation struct {
 	Stage            string
 	Executed         bool
-	Status           string // passed | failed | skipped | not_applicable | reused_validation | unknown
+	Status           string // passed | failed | skipped | not_applicable | reused_validation | reused_rejection | unknown
 	Duration         time.Duration
 	Method           string
 	Detail           string
@@ -92,6 +93,8 @@ func normalizeStageStatus(status string, executed bool) string {
 		return StageStatusNotApplicable
 	case "reused_validation":
 		return StageStatusReusedValidation
+	case "reused_rejection":
+		return StageStatusReusedRejection
 	case "unknown":
 		return StageStatusUnknown
 	default:

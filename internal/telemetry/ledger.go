@@ -71,6 +71,8 @@ type ModelCallEntry struct {
 	RequestID          string           `json:"request_id,omitempty"`
 	JobID              string           `json:"job_id,omitempty"`
 	DryRunExperimentID string           `json:"dry_run_experiment_id,omitempty"`
+	ClientName         string           `json:"client_name,omitempty"`
+	UpstreamModel      string           `json:"upstream_model,omitempty"`
 	UnixTS             int64            `json:"unix_ts"`
 	Purpose            ModelCallPurpose `json:"purpose"`
 	Profile            string           `json:"profile,omitempty"`
@@ -93,16 +95,20 @@ type CompileLedgerEntry struct {
 
 // LedgerCoverage exposes explicit completeness and metering coverage metadata for a window.
 type LedgerCoverage struct {
-	RequestedStart       int64   `json:"requested_start"`
-	EffectiveStart       int64   `json:"effective_start"`
-	EffectiveEnd         int64   `json:"effective_end"`
-	Complete             bool    `json:"complete"`
-	DroppedEntries       int64   `json:"dropped_entries"`
-	TotalProxyRequests   int64   `json:"total_proxy_requests"`
-	MeteredRequests      int64   `json:"metered_requests"`
-	UnmeteredRequests    int64   `json:"unmetered_requests"`
-	MeteringCoveragePct  float64 `json:"metering_coverage_pct"`
-	ContainsLegacyV1Data bool    `json:"contains_legacy_v1_data"`
+	RequestedStart         int64   `json:"requested_start"`
+	EffectiveStart         int64   `json:"effective_start"`
+	EffectiveEnd           int64   `json:"effective_end"`
+	Complete               bool    `json:"complete"`
+	AggregateComplete      bool    `json:"aggregate_complete"`
+	DroppedEntries         int64   `json:"dropped_entries"`
+	RequestDetailDropped   int64   `json:"request_detail_dropped"`
+	ModelCallDetailDropped int64   `json:"model_call_detail_dropped"`
+	WorkbenchDetailDropped int64   `json:"workbench_detail_dropped"`
+	TotalProxyRequests     int64   `json:"total_proxy_requests"`
+	MeteredRequests        int64   `json:"metered_requests"`
+	UnmeteredRequests      int64   `json:"unmetered_requests"`
+	MeteringCoveragePct    float64 `json:"metering_coverage_pct"`
+	ContainsLegacyV1Data   bool    `json:"contains_legacy_v1_data"`
 }
 
 // ProxyActualMetrics represents strictly realized proxy savings across ALL metered completed requests.
@@ -312,6 +318,8 @@ type LedgerTotals struct {
 // when raw ledger capacity is exceeded, so 7d tokens, USD, and breakdowns never diverge.
 type LedgerRollupBucket struct {
 	DroppedEntries              int64                                `json:"dropped_entries,omitempty"`
+	DroppedModelCalls           int64                                `json:"dropped_model_calls,omitempty"`
+	DroppedCompiles             int64                                `json:"dropped_compiles,omitempty"`
 	ProxyRequests               int64                                `json:"proxy_requests,omitempty"`
 	AdoptedRequests             int64                                `json:"adopted_requests,omitempty"`
 	PassthroughRequests         int64                                `json:"passthrough_requests,omitempty"`
@@ -385,6 +393,8 @@ type RequestOperatingCostSummary struct {
 	CompilerCostUSD       float64                `json:"compiler_cost_usd"`
 	ValidatorCostUSD      float64                `json:"validator_cost_usd"`
 	TotalOperatingCostUSD float64                `json:"total_operating_cost_usd"`
+	CompilerCostKnown     bool                   `json:"compiler_cost_known"`
+	ValidatorCostKnown    bool                   `json:"validator_cost_known"`
 	CostBreakdown         OperatingCostBreakdown `json:"cost_breakdown"`
 }
 
@@ -398,11 +408,12 @@ type RequestLedgerLookup struct {
 }
 
 type persistedLedgerDoc struct {
-	SchemaVersion string                        `json:"schema_version"`
-	Entries       []LedgerEntry                 `json:"entries"`
-	ModelCalls    []ModelCallEntry              `json:"model_calls,omitempty"`
-	Compiles      []CompileLedgerEntry          `json:"compiles,omitempty"`
-	Rollups       map[string]LedgerRollupBucket `json:"rollups,omitempty"`
+	SchemaVersion   string                        `json:"schema_version"`
+	Entries         []LedgerEntry                 `json:"entries"`
+	ModelCalls      []ModelCallEntry              `json:"model_calls,omitempty"`
+	Compiles        []CompileLedgerEntry          `json:"compiles,omitempty"`
+	Rollups         map[string]LedgerRollupBucket `json:"rollups,omitempty"`
+	AcceptedCallIDs []AcceptedCallID              `json:"accepted_call_ids,omitempty"`
 }
 
 // MemoryLedgerStore is the default zero-daemon in-memory + compact JSON LedgerStore.
@@ -415,6 +426,7 @@ type MemoryLedgerStore struct {
 	rollups          map[int64]*LedgerRollupBucket // minute -> rolled-up evicted entries
 	maxEntries       int
 	maxModelCalls    int
+	maxDedupCallIDs  int
 	maxCompiles      int
 	retentionSeconds int64
 	dirty            bool
@@ -439,9 +451,31 @@ func NewMemoryLedgerStore(maxEntries int) *MemoryLedgerStore {
 		rollups:          make(map[int64]*LedgerRollupBucket),
 		maxEntries:       maxEntries,
 		maxModelCalls:    maxCalls,
+		maxDedupCallIDs:  maxCalls,
 		maxCompiles:      DefaultMaxCompileEntries,
 		retentionSeconds: int64(DefaultLedgerRetention / time.Second),
 	}
+}
+
+// SetMaxModelCalls adjusts raw model-call retention before rollup without shrinking durable CallID dedup capacity.
+func (s *MemoryLedgerStore) SetMaxModelCalls(maxCalls int) {
+	if maxCalls <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.maxModelCalls = maxCalls
+	s.mu.Unlock()
+}
+
+// AcceptedCallIDs returns a snapshot of bounded accepted CallIDs for initializing EventBus dedup on load (R4-P2-02).
+func (s *MemoryLedgerStore) AcceptedCallIDs() []AcceptedCallID {
+	s.mu.RLock()
+	cd := s.callDedup
+	s.mu.RUnlock()
+	if cd == nil {
+		return nil
+	}
+	return cd.Snapshot()
 }
 
 // SetMaxCompiles adjusts the raw manual-compile entry retention cap before rollup (primarily for testing).
@@ -501,6 +535,7 @@ func recordRollupNotCompressedReason(b *LedgerRollupBucket, code ReasonCode, lab
 }
 
 func rollupCompileIntoBucket(b *LedgerRollupBucket, c *CompileLedgerEntry) {
+	b.DroppedCompiles++
 	b.CompileEvents++
 	b.CompileOrigTokens += c.OriginalTokens
 	b.CompileCompiledTokens += c.CompiledTokens
@@ -602,7 +637,10 @@ func rollupEntryIntoBucket(b *LedgerRollupBucket, e *LedgerEntry) {
 	}
 	cRow.OrigTokens += e.OriginalTokens
 	cRow.SavedTokens += e.SavedTokens
-	cRow.NetSavedUSD += e.NetSavedUSD
+	cRow.NetSavedUSD += e.GrossSavedUSD
+	if !e.ModelCallsAccounted {
+		cRow.NetSavedUSD -= e.CompilerCostUSD + e.ValidatorCostUSD
+	}
 	b.ByClient[cKey] = cRow
 
 	mKey := e.UpstreamModel
@@ -621,9 +659,12 @@ func rollupEntryIntoBucket(b *LedgerRollupBucket, e *LedgerEntry) {
 	mRow.OrigTokens += e.OriginalTokens
 	mRow.SavedTokens += e.SavedTokens
 	mRow.GrossSavedUSD += e.GrossSavedUSD
-	mRow.CompilerCostUSD += e.CompilerCostUSD
-	mRow.ValidatorCostUSD += e.ValidatorCostUSD
-	mRow.NetSavedUSD += e.NetSavedUSD
+	mRow.NetSavedUSD += e.GrossSavedUSD
+	if !e.ModelCallsAccounted {
+		mRow.CompilerCostUSD += e.CompilerCostUSD
+		mRow.ValidatorCostUSD += e.ValidatorCostUSD
+		mRow.NetSavedUSD -= e.CompilerCostUSD + e.ValidatorCostUSD
+	}
 	b.ByUpstreamModel[mKey] = mRow
 
 	sKey := e.Strategy
@@ -700,6 +741,7 @@ func applyModelCallCost(bd *OperatingCostBreakdown, purpose ModelCallPurpose, co
 }
 
 func rollupModelCallIntoBucket(b *LedgerRollupBucket, mc *ModelCallEntry) {
+	b.DroppedModelCalls++
 	if mc.Pricing.HasPricing() || mc.CostUSD > 0 {
 		b.AnyPricing = true
 	}
@@ -712,6 +754,33 @@ func rollupModelCallIntoBucket(b *LedgerRollupBucket, mc *ModelCallEntry) {
 	b.CompilerCostUSD += compDelta
 	b.ValidatorCostUSD += valDelta
 	b.DryRunCostUSD += dryDelta
+	if (compDelta > 0 || valDelta > 0) && (mc.ClientName != "" || mc.UpstreamModel != "") {
+		cKey := mc.ClientName
+		if cKey == "" {
+			cKey = "Unknown"
+		}
+		if b.ByClient == nil {
+			b.ByClient = make(map[string]ClientBreakdownRow)
+		}
+		cRow := b.ByClient[cKey]
+		cRow.Key = cKey
+		cRow.NetSavedUSD -= compDelta + valDelta
+		b.ByClient[cKey] = cRow
+
+		mKey := mc.UpstreamModel
+		if mKey == "" {
+			mKey = "unknown"
+		}
+		if b.ByUpstreamModel == nil {
+			b.ByUpstreamModel = make(map[string]ModelBreakdownRow)
+		}
+		mRow := b.ByUpstreamModel[mKey]
+		mRow.Key = mKey
+		mRow.CompilerCostUSD += compDelta
+		mRow.ValidatorCostUSD += valDelta
+		mRow.NetSavedUSD -= compDelta + valDelta
+		b.ByUpstreamModel[mKey] = mRow
+	}
 	if mc.Purpose.IsLiveOperatingCost() {
 		if mc.Purpose == PurposeValidator || mc.Purpose == PurposeReader {
 			b.ValidatorCalls++
@@ -807,6 +876,8 @@ func (s *MemoryLedgerStore) AppendModelCall(evt ModelCallCompleted) error {
 		RequestID:          evt.RequestID,
 		JobID:              evt.JobID,
 		DryRunExperimentID: evt.DryRunExperimentID,
+		ClientName:         evt.ClientName,
+		UpstreamModel:      evt.UpstreamModel,
 		UnixTS:             evt.Timestamp.Unix(),
 		Purpose:            evt.Purpose,
 		Profile:            evt.Profile,
@@ -821,7 +892,11 @@ func (s *MemoryLedgerStore) AppendModelCall(evt ModelCallCompleted) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.callDedup == nil {
-		s.callDedup = newBoundedCallIDSet(time.Duration(s.retentionSeconds)*time.Second, s.maxModelCalls)
+		dedupCap := s.maxDedupCallIDs
+		if dedupCap <= 0 {
+			dedupCap = max(DefaultMaxModelCalls, s.maxModelCalls)
+		}
+		s.callDedup = newBoundedCallIDSet(time.Duration(s.retentionSeconds)*time.Second, dedupCap)
 	}
 	if entry.CallID != "" && !s.callDedup.Accept(entry.CallID, entry.UnixTS) {
 		return nil
@@ -955,6 +1030,10 @@ func (s *MemoryLedgerStore) QueryByRequestID(requestID string) RequestLedgerLook
 	var compIn, compOut, valIn, valOut int64
 	var compUSD, valUSD float64
 	var bd OperatingCostBreakdown
+	compKnown, valKnown := true, true
+	callPricingKnown := func(mc ModelCallEntry) bool {
+		return mc.Pricing.Configured || (mc.PricingBasis != "" && mc.PricingBasis != PricingBasisUnknown) || mc.Pricing.HasPricing()
+	}
 	for i := range s.modelCalls {
 		mc := s.modelCalls[i]
 		if mc.RequestID != id {
@@ -968,9 +1047,15 @@ func (s *MemoryLedgerStore) QueryByRequestID(requestID string) RequestLedgerLook
 		if mc.Purpose == PurposeValidator || mc.Purpose == PurposeReader {
 			valIn += mc.InputTokens
 			valOut += mc.OutputTokens
+			if !callPricingKnown(mc) {
+				valKnown = false
+			}
 		} else if mc.Purpose.IsLiveOperatingCost() || mc.Purpose == PurposeDryRunCompile {
 			compIn += mc.InputTokens
 			compOut += mc.OutputTokens
+			if !callPricingKnown(mc) {
+				compKnown = false
+			}
 		}
 	}
 	if len(out.ModelCalls) == 0 && out.Entry != nil {
@@ -982,6 +1067,14 @@ func (s *MemoryLedgerStore) QueryByRequestID(requestID string) RequestLedgerLook
 		valUSD = out.Entry.ValidatorCostUSD
 		bd.SyncCompileUSD = compUSD
 		bd.ValidatorUSD = valUSD
+		entryPriced := out.Entry.PricingAvailable || out.Entry.PricingSnapshot.Configured ||
+			(out.Entry.PricingBasis != "" && out.Entry.PricingBasis != PricingBasisUnknown)
+		if (compIn > 0 || compOut > 0) && !entryPriced {
+			compKnown = false
+		}
+		if (valIn > 0 || valOut > 0) && !entryPriced {
+			valKnown = false
+		}
 	}
 	out.OperatingCost = RequestOperatingCostSummary{
 		CompilerInputTokens:   compIn,
@@ -991,6 +1084,8 @@ func (s *MemoryLedgerStore) QueryByRequestID(requestID string) RequestLedgerLook
 		CompilerCostUSD:       RoundUSD(compUSD),
 		ValidatorCostUSD:      RoundUSD(valUSD),
 		TotalOperatingCostUSD: RoundUSD(compUSD + valUSD),
+		CompilerCostKnown:     compKnown,
+		ValidatorCostKnown:    valKnown,
 		CostBreakdown:         bd.Rounded(),
 	}
 	return out
@@ -1112,6 +1207,7 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 			EffectiveStart:      start,
 			EffectiveEnd:        end,
 			Complete:            true,
+			AggregateComplete:   true,
 			MeteringCoveragePct: 100,
 		},
 		Points: make([]SeriesPoint, count),
@@ -1145,11 +1241,13 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 		rawCacheSavedUSD     float64
 		rawDryRunCompUSD     float64
 		costBreakdown        OperatingCostBreakdown
-		anyPricing           bool
-		notCompressedTot     int64
-		droppedInWindow      int64
-		unmeteredRequests    int64
-		earliestRawInWindow  int64
+		anyPricing                bool
+		notCompressedTot          int64
+		droppedInWindow           int64
+		droppedModelCallsInWindow int64
+		droppedWorkbenchInWindow  int64
+		unmeteredRequests         int64
+		earliestRawInWindow       int64
 		origProv, origTok, origHeur int64
 		sentProv, sentTok, sentHeur int64
 		modelSnapPricing, profEstPricing int64
@@ -1169,6 +1267,8 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 		}
 		pt := &report.Points[idx]
 		droppedInWindow += rb.DroppedEntries
+		droppedModelCallsInWindow += rb.DroppedModelCalls
+		droppedWorkbenchInWindow += rb.DroppedCompiles
 		if rb.AnyPricing {
 			anyPricing = true
 		}
@@ -1467,7 +1567,10 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 		}
 		cRow.OrigTokens += e.OriginalTokens
 		cRow.SavedTokens += e.SavedTokens
-		cRow.NetSavedUSD += e.NetSavedUSD
+		cRow.NetSavedUSD += e.GrossSavedUSD
+		if !e.ModelCallsAccounted {
+			cRow.NetSavedUSD -= e.CompilerCostUSD + e.ValidatorCostUSD
+		}
 
 		// ByUpstreamModel
 		mKey := e.UpstreamModel
@@ -1486,9 +1589,12 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 		mRow.OrigTokens += e.OriginalTokens
 		mRow.SavedTokens += e.SavedTokens
 		mRow.GrossSavedUSD += e.GrossSavedUSD
-		mRow.CompilerCostUSD += e.CompilerCostUSD
-		mRow.ValidatorCostUSD += e.ValidatorCostUSD
-		mRow.NetSavedUSD += e.NetSavedUSD
+		mRow.NetSavedUSD += e.GrossSavedUSD
+		if !e.ModelCallsAccounted {
+			mRow.CompilerCostUSD += e.CompilerCostUSD
+			mRow.ValidatorCostUSD += e.ValidatorCostUSD
+			mRow.NetSavedUSD -= e.CompilerCostUSD + e.ValidatorCostUSD
+		}
 
 		// ByStrategy
 		sKey := e.Strategy
@@ -1579,6 +1685,33 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 			pt.CompilerCostUSD += compDelta
 			pt.ValidatorCostUSD += valDelta
 			pt.NetSavedUSD -= compDelta + valDelta
+			// R4-P2-03: attribute operating expenditure by call timestamp & recorded group identity
+			// so grouped net breakdowns always reconcile exactly with window net across boundaries.
+			if mc.ClientName != "" || mc.UpstreamModel != "" {
+				cKey := mc.ClientName
+				if cKey == "" {
+					cKey = "Unknown"
+				}
+				cRow := clientMap[cKey]
+				if cRow == nil {
+					cRow = &ClientBreakdownRow{Key: cKey}
+					clientMap[cKey] = cRow
+				}
+				cRow.NetSavedUSD -= compDelta + valDelta
+
+				mKey := mc.UpstreamModel
+				if mKey == "" {
+					mKey = "unknown"
+				}
+				mRow := modelMap[mKey]
+				if mRow == nil {
+					mRow = &ModelBreakdownRow{Key: mKey}
+					modelMap[mKey] = mRow
+				}
+				mRow.CompilerCostUSD += compDelta
+				mRow.ValidatorCostUSD += valDelta
+				mRow.NetSavedUSD -= compDelta + valDelta
+			}
 		}
 	}
 
@@ -1615,9 +1748,13 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 	report.Coverage.MeteredRequests = report.ProxyActual.Requests
 	report.Coverage.UnmeteredRequests = unmeteredRequests
 	report.Coverage.DroppedEntries = droppedInWindow
-	if droppedInWindow > 0 {
+	report.Coverage.RequestDetailDropped = droppedInWindow
+	report.Coverage.ModelCallDetailDropped = droppedModelCallsInWindow
+	report.Coverage.WorkbenchDetailDropped = droppedWorkbenchInWindow
+	report.Coverage.AggregateComplete = true
+	if droppedInWindow > 0 || droppedModelCallsInWindow > 0 || droppedWorkbenchInWindow > 0 {
 		report.Coverage.Complete = false
-		if earliestRawInWindow > 0 {
+		if droppedInWindow > 0 && earliestRawInWindow > 0 {
 			report.Coverage.EffectiveStart = earliestRawInWindow
 		}
 	}
@@ -1988,12 +2125,17 @@ func (s *MemoryLedgerStore) SaveWithStatus(path string) (wrote bool, err error) 
 			rollupsOut[strconv.FormatInt(m, 10)] = cloneRollupBucket(rb)
 		}
 	}
+	var acceptedIDs []AcceptedCallID
+	if s.callDedup != nil {
+		acceptedIDs = s.callDedup.Snapshot()
+	}
 	doc := persistedLedgerDoc{
-		SchemaVersion: LedgerSchemaVersion,
-		Entries:       append([]LedgerEntry(nil), s.entries...),
-		ModelCalls:    append([]ModelCallEntry(nil), s.modelCalls...),
-		Compiles:      append([]CompileLedgerEntry(nil), s.compiles...),
-		Rollups:       rollupsOut,
+		SchemaVersion:   LedgerSchemaVersion,
+		Entries:         append([]LedgerEntry(nil), s.entries...),
+		ModelCalls:      append([]ModelCallEntry(nil), s.modelCalls...),
+		Compiles:        append([]CompileLedgerEntry(nil), s.compiles...),
+		Rollups:         rollupsOut,
+		AcceptedCallIDs: acceptedIDs,
 	}
 	snapSeq := s.seq
 	s.mu.Unlock()
@@ -2091,7 +2233,11 @@ func (s *MemoryLedgerStore) Load(path string) error {
 		s.entries = s.entries[drop:]
 	}
 	s.modelCalls = s.modelCalls[:0]
-	s.callDedup = newBoundedCallIDSet(time.Duration(s.retentionSeconds)*time.Second, s.maxModelCalls)
+	dedupCap := s.maxDedupCallIDs
+	if dedupCap <= 0 {
+		dedupCap = max(DefaultMaxModelCalls, s.maxModelCalls)
+	}
+	s.callDedup = newBoundedCallIDSet(time.Duration(s.retentionSeconds)*time.Second, dedupCap)
 	for _, mc := range doc.ModelCalls {
 		if mc.UnixTS < cutoff || mc.UnixTS > maxFuture || mc.InputTokens < 0 || mc.OutputTokens < 0 || mc.CostUSD < 0 {
 			continue
@@ -2108,6 +2254,17 @@ func (s *MemoryLedgerStore) Load(path string) error {
 			rollupModelCallIntoBucket(b, &s.modelCalls[i])
 		}
 		s.modelCalls = s.modelCalls[drop:]
+	}
+	// R4-P2-02: restore durable bounded CallID metadata AFTER raw modelCalls so rolled-up CallIDs survive restart.
+	if len(doc.AcceptedCallIDs) > 0 {
+		validAccepted := make([]AcceptedCallID, 0, len(doc.AcceptedCallIDs))
+		for _, ac := range doc.AcceptedCallIDs {
+			if ac.CallID == "" || ac.UnixTS < cutoff || ac.UnixTS > maxFuture {
+				continue
+			}
+			validAccepted = append(validAccepted, ac)
+		}
+		s.callDedup.Seed(validAccepted, nowUnix)
 	}
 	s.compiles = s.compiles[:0]
 	for _, c := range doc.Compiles {

@@ -30,6 +30,8 @@ import (
 
 const maxProxyJSONDepth = 10000
 
+var standaloneDryRunSeq atomic.Uint64
+
 type proxyJSONParser struct {
 	raw   []byte
 	pos   int
@@ -827,7 +829,13 @@ func translateToolResultBlockWithMode(ctx context.Context, protocol, role, text 
 	if distilled {
 		toolMethod = "tool_result_distill"
 	}
-	recordRequestLocalCompressObservation(ctx, time.Since(startedAt), toolMethod, origTok-compTok, true, 0)
+	if memoHit {
+		// R4-P2-07: memoized tool-result compaction reuses prior guard validation instead of claiming fresh local_guards execution.
+		recordRequestLocalCompressObservationWithGuard(ctx, time.Since(startedAt), toolMethod, origTok-compTok, "", 0)
+		recordRequestValidationReused(ctx, "local_guards")
+	} else {
+		recordRequestLocalCompressObservation(ctx, time.Since(startedAt), toolMethod, origTok-compTok, true, 0)
+	}
 	compacted := !dryRun
 	proxyMetrics.localFastTotal.Add(1)
 	// Repeated historical tool outputs already compacted and logged on an earlier
@@ -1221,8 +1229,8 @@ func prepareAndFastTranslateMessageBlock(ctx context.Context, protocol, role, te
 			warmed = false
 			reason = "一次性 user 文本未达预热频次阈值，本次保留原文直通"
 		} else {
-			expID := modelCallMetaFromContext(ctx).dryRunExperimentID
-			status := enqueueShadowWarmupWithExperiment(protocol, role, text, p, &cfgSnapshot, blockDialect, activeKeywords, domains, cacheKey, autoRepairLiterals, dryRun, expID)
+			callMeta := modelCallMetaFromContext(ctx)
+			status := enqueueShadowWarmupWithMeta(protocol, role, text, p, &cfgSnapshot, blockDialect, activeKeywords, domains, cacheKey, autoRepairLiterals, dryRun, callMeta.dryRunExperimentID, callMeta.requestID, callMeta.clientName, callMeta.upstreamModel)
 			switch status {
 			case warmupInFlight:
 				reason = "该文本已在后台预热，本次保留原文直通"
@@ -2597,8 +2605,14 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	if dryRun {
 		callOrigin = modelCallOriginDryRun
 		dryRunExperimentID = dryRunLab.ActiveExperimentID()
+		if dryRunExperimentID == "" {
+			// R4-P2-05: assign an immutable non-empty identity to standalone Dry-Run operations
+			// so late async work can never attach to a subsequently started managed experiment.
+			dryRunExperimentID = fmt.Sprintf("standalone-%d", standaloneDryRunSeq.Add(1))
+		}
 	}
 	compileCtx = withModelCallOrigin(compileCtx, callOrigin, requestID, "")
+	compileCtx = withModelCallGroup(compileCtx, clientName, upstreamModel)
 	if dryRunExperimentID != "" {
 		compileCtx = withDryRunExperimentID(compileCtx, dryRunExperimentID)
 	}
@@ -2650,6 +2664,10 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			estOrigTotal += t
 			estCompTotal += t
 		}
+		if toolsOrig := measureRawToolsTokens(payload, p.TokenEncoding); toolsOrig > 0 {
+			estOrigTotal += toolsOrig
+			estCompTotal += toolsOrig
+		}
 		stageTrace.RecordObservation(pipeline.StageObservation{
 			Stage:    pipeline.StageLocalCompress,
 			Executed: false,
@@ -2680,12 +2698,14 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		handledToolDescs := compressToolDescs && hasCollectedToolDescriptionBlocks(blocks)
 		mutated, origTokens, savedTokens, pendingToolCompacted, pendingToolDistilled = compileProxyBlocksWithPolicy(compileCtx, adapter.protocol, blocks, p, dialect, domains, &cfg, &logIDs, &estOrigTotal, &estCompTotal, dryRun, autoRepairLiterals, &pendingRoleSavings)
 		localFastSavedEst = int(usageTracker.localSaved.Load())
+		toolsMeasured := false
 		if policy.LocalFastPath && compileCtx.Err() == nil {
 			compactSchemaDescs := compressToolDescs && !handledToolDescs
 			wantToolsLogJSON := len(logIDs) == 0 && payload["tools"] != nil
 			if !dryRun {
 				schemaStart := time.Now()
 				if schemaOrig, schemaSaved, origToolsJSON, compToolsJSON, ok := compactUnprotectedToolSchemasDetailsWithOptions(adapter.protocol, payload, skipCache, compactSchemaDescs, p.TokenEncoding, wantToolsLogJSON); ok && schemaSaved > 0 {
+					toolsMeasured = true
 					schemaDur := time.Since(schemaStart)
 					recordRequestLocalCompressObservationWithGuard(compileCtx, schemaDur, "local_tool_schema", schemaSaved, "schema_structural_guards", schemaDur)
 					recordRequestBlockReason(compileCtx, "tools", "local_tool_schema", telemetry.ReasonAdoptedLocal, "工具定义 Schema 本地无损瘦身", "schema_structural_guards")
@@ -2720,6 +2740,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			} else {
 				schemaStart := time.Now()
 				if schemaOrig, schemaSaved, origToolsJSON := estimateUnprotectedToolSchemasDetailsWithOptions(adapter.protocol, payload, skipCache, compactSchemaDescs, p.TokenEncoding, wantToolsLogJSON); schemaSaved > 0 {
+					toolsMeasured = true
 					schemaDur := time.Since(schemaStart)
 					recordRequestLocalCompressObservationWithGuard(compileCtx, schemaDur, "local_tool_schema", schemaSaved, "schema_structural_guards", schemaDur)
 					recordRequestBlockReason(compileCtx, "tools", "local_tool_schema", telemetry.ReasonDryRun, "Dry-Run 工具定义 Schema 可省测算", "schema_structural_guards")
@@ -2751,6 +2772,13 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 						logIDs = append(logIDs, schemaLogID)
 					}
 				}
+			}
+		}
+		if !toolsMeasured && payload["tools"] != nil {
+			// R4-P2-14: include full unmodified tools schema in estOrigTotal even when no tool schema was pruned.
+			if toolsOrig := measureRawToolsTokens(payload, p.TokenEncoding); toolsOrig > 0 {
+				estOrigTotal += toolsOrig
+				estCompTotal += toolsOrig
 			}
 		}
 
@@ -2969,6 +2997,31 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				Evidence:         vEvidence,
 				Attempts:         obs.validationAttempts,
 				FinalDisposition: finalDisp,
+			})
+		} else if obs.validationRejectionReused {
+			rejMethod := obs.validationRejectionMethod
+			if rejMethod == "" {
+				rejMethod = "negative_cache"
+			}
+			ev := []string{
+				"命中负校验缓存（原校验方式: " + rejMethod + "）",
+				"本次请求未重复执行验证调用，沿用近期拒绝结论并回退原文",
+			}
+			if obs.validationReused && obs.cacheValidationMethod != "" {
+				ev = append(ev, "同请求另复用已通过缓存校验: "+obs.cacheValidationMethod)
+			}
+			if len(obs.validationRejectionIssues) > 0 {
+				ev = append(ev, obs.validationRejectionIssues...)
+			}
+			stageTrace.RecordObservation(pipeline.StageObservation{
+				Stage:            pipeline.StageValidate,
+				Executed:         false,
+				Status:           pipeline.StageStatusReusedRejection,
+				Method:           "reused_rejection",
+				Detail:           "复用近期负校验缓存拒绝结论，本次未重复执行验证",
+				FinalDisposition: "reused_rejection",
+				Evidence:         ev,
+				Attempts:         obs.validationAttempts,
 			})
 		} else if obs.validationReused {
 			cachedMethod := obs.cacheValidationMethod

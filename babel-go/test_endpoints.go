@@ -741,7 +741,7 @@ func handleTestProxy(w http.ResponseWriter, r *http.Request) {
 			switch st.Status {
 			case "passed", "ok", "reused_validation":
 				return "passed"
-			case "failed", "fallback":
+			case "failed", "fallback", "reused_rejection":
 				return "failed"
 			case "skipped", "not_applicable":
 				return "skipped"

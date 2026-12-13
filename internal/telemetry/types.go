@@ -343,6 +343,8 @@ type ModelCallCompleted struct {
 	RequestID          string           `json:"request_id,omitempty"`
 	JobID              string           `json:"job_id,omitempty"`
 	DryRunExperimentID string           `json:"dry_run_experiment_id,omitempty"`
+	ClientName         string           `json:"client_name,omitempty"`
+	UpstreamModel      string           `json:"upstream_model,omitempty"`
 	Purpose            ModelCallPurpose `json:"purpose"`
 	Profile            string           `json:"profile,omitempty"`
 	Model              string           `json:"model,omitempty"`

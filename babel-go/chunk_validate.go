@@ -190,7 +190,7 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 					} else if proxyNegativeCacheTTL > 0 && negativeCache.Get(validationRejectMemoKey(vkey)) {
 						v = newValidation("failed", validationMethodForMode(p.ValidationMode), "近期同一候选已被同一校验配置拒绝")
 						fromCache = true
-						recordRequestValidationObservation(ctx, validationStageMethodName(p.ValidationMode), "failed", 0, v.Issues)
+						recordRequestValidationRejectionReused(ctx, validationStageMethodName(p.ValidationMode), v.Issues)
 					}
 				}
 				if !fromCache {
