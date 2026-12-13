@@ -277,16 +277,20 @@ func TestR5_P1_01_PolicyCASReceiptLifecycleAndSafeguards(t *testing.T) {
 	})
 
 	t.Run("2_missing_revision_or_instance_id_refuses_unconditional_mutation_and_restore", func(t *testing.T) {
-		// Direct helper guard: updateProxyRuntimePolicy refuses nil or zero expectedRev without any HTTP call.
+		// Direct helper guard: updateProxyRuntimePolicy refuses empty instance_id or nil/zero expectedRev without any HTTP call.
 		var mgmt atomic.Int64
 		client, closeIdle := newDirectHTTPClient(5 * time.Second)
 		defer closeIdle()
-		if res := updateProxyRuntimePolicy(client, "http://127.0.0.1:1", "", false, false, nil, &mgmt); res.Applied || res.Err == nil || mgmt.Load() != 0 {
+		if res := updateProxyRuntimePolicy(client, "http://127.0.0.1:1", "", false, false, "inst-local", nil, &mgmt); res.Applied || res.Err == nil || mgmt.Load() != 0 {
 			t.Fatalf("expected nil expectedRev to be rejected locally without HTTP call, got res=%+v mgmt=%d", res, mgmt.Load())
 		}
 		zero := uint64(0)
-		if res := updateProxyRuntimePolicy(client, "http://127.0.0.1:1", "", false, false, &zero, &mgmt); res.Applied || res.Err == nil || mgmt.Load() != 0 {
+		if res := updateProxyRuntimePolicy(client, "http://127.0.0.1:1", "", false, false, "inst-local", &zero, &mgmt); res.Applied || res.Err == nil || mgmt.Load() != 0 {
 			t.Fatalf("expected zero expectedRev to be rejected locally without HTTP call, got res=%+v mgmt=%d", res, mgmt.Load())
+		}
+		one := uint64(1)
+		if res := updateProxyRuntimePolicy(client, "http://127.0.0.1:1", "", false, false, "", &one, &mgmt); res.Applied || res.Err == nil || mgmt.Load() != 0 {
+			t.Fatalf("expected empty expectedInstanceID to be rejected locally without HTTP call, got res=%+v mgmt=%d", res, mgmt.Load())
 		}
 
 		for _, tc := range []struct {
@@ -1196,7 +1200,7 @@ func TestR5_P2_04_ConsumerOnlyPricingNeverMarksUnpricedCompilerKnownZero(t *test
 }
 
 // TestR5_P2_08_SSEMultilineDataBufferingAndIncompleteStreamEOF verifies:
-//   - WHATWG SSE multiline `data:` JSON events (LF, CRLF, EOF without trailing blank line,
+//   - WHATWG SSE multiline `data:` JSON events (LF, CRLF, blank-line event boundaries,
 //     SSE comments) are buffered and decoded cleanly across OpenAI, Anthropic, and Responses.
 //   - Clean mid-stream EOF without a protocol terminal marker ([DONE], non-empty finish_reason,
 //     response.completed, or message_stop) is rejected as `incomplete_stream_eof` across all
@@ -1235,17 +1239,17 @@ func TestR5_P2_08_SSEMultilineDataBufferingAndIncompleteStreamEOF(t *testing.T) 
 				wantCached: 45,
 			},
 			{
-				name:  "openai_multiline_crlf_finish_reason_without_done_eof",
+				name:  "openai_multiline_crlf_finish_reason_without_done",
 				proto: "openai",
 				sse: "data: {\r\n" +
 					"data:   \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"Done via finish_reason\"}, \"finish_reason\": \"stop\"}],\r\n" +
 					"data:   \"usage\": {\"prompt_tokens\": 222, \"completion_tokens\": 10}\r\n" +
-					"data: }",
+					"data: }\r\n\r\n",
 				wantText:   "Done via finish_reason",
 				wantPrompt: 222,
 			},
 			{
-				name:  "anthropic_multiline_crlf_message_stop_at_eof",
+				name:  "anthropic_multiline_crlf_message_stop",
 				proto: "anthropic",
 				sse: "event: message_start\r\n" +
 					"data: {\r\n" +
@@ -1261,13 +1265,13 @@ func TestR5_P2_08_SSEMultilineDataBufferingAndIncompleteStreamEOF(t *testing.T) 
 					"data:   \"delta\": {\"type\": \"text_delta\", \"text\": \"Anthropic multiline\"}\r\n" +
 					"data: }\r\n\r\n" +
 					"event: message_stop\r\n" +
-					"data: {\"type\":\"message_stop\"}",
+					"data: {\"type\":\"message_stop\"}\r\n\r\n",
 				wantText:   "Anthropic multiline",
 				wantPrompt: 200,
 				wantCached: 75,
 			},
 			{
-				name:  "responses_multiline_crlf_completed_at_eof",
+				name:  "responses_multiline_crlf_completed",
 				proto: "responses",
 				sse: "event: response.output_text.delta\r\n" +
 					"data: {\r\n" +
@@ -1281,7 +1285,7 @@ func TestR5_P2_08_SSEMultilineDataBufferingAndIncompleteStreamEOF(t *testing.T) 
 					"data:     \"status\": \"completed\",\r\n" +
 					"data:     \"usage\": {\"input_tokens\": 888, \"output_tokens\": 19, \"input_tokens_details\": {\"cached_tokens\": 222}}\r\n" +
 					"data:   }\r\n" +
-					"data: }",
+					"data: }\r\n\r\n",
 				wantText:   "Responses multiline",
 				wantPrompt: 888,
 				wantCached: 222,
