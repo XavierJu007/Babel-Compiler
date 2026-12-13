@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   FlaskConical,
@@ -21,7 +21,9 @@ import SpotlightCard from '../../components/react-bits/SpotlightCard';
 import Button from '../../components/ui/Button';
 import StatusTag, { type StatusTone } from '../../components/ui/StatusTag';
 import { useToast } from '../../components/ui/ToastProvider';
+import { useDialogA11y } from '../../components/ui/useDialogA11y';
 import { useRuntime } from '../../runtime/RuntimeContext';
+import { useServerQuery } from '../../runtime/useServerQuery';
 import { resolveInstanceContext } from '../../shared/formatting/instance';
 import {
   formatCompactTokens,
@@ -74,6 +76,13 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
   const [onboardingDrawerOpen, setOnboardingDrawerOpen] = useState(false);
   const [showDryRunLab, setShowDryRunLab] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const onboardingModalRef = useRef<HTMLElement>(null);
+
+  useDialogA11y({
+    open: onboardingDrawerOpen,
+    containerRef: onboardingModalRef,
+    onClose: () => setOnboardingDrawerOpen(false),
+  });
 
   // Use RuntimeContext health when available, fallback to propHealth for isolated unit tests
   const health = runtime.health ?? propHealth;
@@ -126,6 +135,16 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
     },
     [syncFromLogsSnapshot],
   );
+
+  // Silent State-A polling (no hidden DOM / aria-hidden focus trap): fetches setup metadata and
+  // auto-transitions to State B as soon as the first proxied request arrives.
+  useServerQuery<ProxyLogsResponse>({
+    queryFn: (signal) => apiClient.getLogs({ page: 1, page_size: 5, view: 'summary' }, signal),
+    deps: [authRevision, refreshSignal],
+    enabled: !hasTraffic,
+    pollIntervalMs: 5000,
+    onSuccess: handleSnapshot,
+  });
 
   // Single authoritative runtime badge (never shows "实时编译启用" when offline!)
   const runtimeStatusBadge: { tone: StatusTone; label: string } = isOffline
@@ -217,9 +236,11 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
         onClick={() => setOnboardingDrawerOpen(false)}
       >
         <aside
+          ref={onboardingModalRef}
           role="dialog"
           aria-modal="true"
           aria-label="客户端接入指南抽屉"
+          tabIndex={-1}
           onClick={(e) => e.stopPropagation()}
           className="flex h-full w-full max-w-3xl flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-surface)]"
           style={{ boxShadow: 'var(--shadow-popover)' }}
@@ -327,14 +348,6 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
             onNavigate={onNavigate}
             onTrafficProbeDone={() => setRefreshSignal((n) => n + 1)}
           />
-          {/* Keep live polling mounted silently so State A auto-transitions to State B on first request */}
-          <div className="sr-only" aria-hidden="true">
-            <LiveRequestList
-              authRevision={authRevision}
-              refreshSignal={refreshSignal}
-              onSnapshot={handleSnapshot}
-            />
-          </div>
         </div>
       ) : (
         /* STATE B: Active Traffic -> Compact Live Console (Desktop: KPI -> Topology -> Live Requests above the fold; Mobile 390px: Status -> Core Savings -> Quick Task/Onboarding -> Recent 5 Requests -> Advanced) */

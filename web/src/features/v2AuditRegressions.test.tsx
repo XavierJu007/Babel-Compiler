@@ -1,11 +1,14 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiClient, clearBabelAuthToken } from '../api/client';
-import type { CompileResp, DryRunLabResponse, HealthResponse } from '../api/types';
+import type { CompileResp, DryRunLabResponse, HealthResponse, SavingsSeries } from '../api/types';
 import App from '../App';
+import SavingsChart from '../components/insights/SavingsChart';
 import { resolveInstanceContext, buildAiSetupPrompt } from '../shared/formatting/instance';
 import { ToastProvider } from '../components/ui/ToastProvider';
 import DryRunLabPanel from './proxy/components/DryRunLabPanel';
+import ProxyPage from './proxy/ProxyPage';
+import SettingsPage from './settings/SettingsPage';
 
 const ONLINE_HEALTH: HealthResponse = {
   status: 'ok',
@@ -542,5 +545,250 @@ describe('v1.8.1 / v1.9.0 / v2.0.0 Audit Regression Suite', () => {
     await waitFor(() => {
       expect(mutateSpy).toHaveBeenCalledWith({ action: 'enable_compression' });
     });
+  });
+
+  it('coerces string listen.port ("8080" / "57306") to numeric port without false custom-port classification', () => {
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { protocol: 'http:', host: '127.0.0.1:8080', origin: 'http://127.0.0.1:8080' },
+    });
+    const strDefault = resolveInstanceContext({
+      ...ONLINE_HEALTH,
+      listen: { addr: '127.0.0.1:8080', mode: 'loopback', port: '8080' },
+    });
+    expect(strDefault.port).toBe(8080);
+    expect(typeof strDefault.port).toBe('number');
+    expect(strDefault.isCustomPort).toBe(false);
+    expect(strDefault.topology).toBe('local_default');
+    expect(strDefault.claudeWrapCmd).toBe('babel wrap -- claude');
+    expect(strDefault.doctorCmd).toBe('babel doctor');
+
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { protocol: 'http:', host: '127.0.0.1:57306', origin: 'http://127.0.0.1:57306' },
+    });
+    const strCustom = resolveInstanceContext({
+      ...ONLINE_HEALTH,
+      listen: { addr: '127.0.0.1:57306', mode: 'loopback', port: '57306' },
+    });
+    expect(strCustom.port).toBe(57306);
+    expect(typeof strCustom.port).toBe('number');
+    expect(strCustom.isCustomPort).toBe(true);
+    expect(strCustom.topology).toBe('local_custom_port');
+    expect(strCustom.claudeWrapCmd).toBe('babel wrap -serve 127.0.0.1:57306 -- claude');
+    expect(strCustom.doctorCmd).toBe('babel doctor -serve 127.0.0.1:57306');
+  });
+
+  it('SavingsChart detail mode renders side-by-side unstacked bars without SVG overflow or proxy+compile sum', () => {
+    const series: SavingsSeries = {
+      range: '1h',
+      step_seconds: 60,
+      start: 1700000000,
+      end: 1700000120,
+      points: [
+        {
+          t: 1700000000,
+          proxy_orig: 12000,
+          proxy_saved: 8000,
+          compile_orig: 9000,
+          compile_saved: 7000,
+          dry_run_orig: 5000,
+          dry_run_saved: 3000,
+          events: 4,
+        },
+      ],
+      totals: {
+        orig_tokens: 12000,
+        saved_tokens: 8000,
+        ratio_pct: 66.7,
+        proxy_saved: 8000,
+        compile_saved: 7000,
+        dry_run_orig: 5000,
+        dry_run_saved: 3000,
+        events: 4,
+      },
+      note: '',
+    };
+
+    const { container } = render(
+      <SavingsChart series={series} range="1h" mode="detail" consumerUsdPer1M={3} />,
+    );
+
+    const proxyRect = container.querySelector('rect[data-series="proxy"]');
+    const compileRect = container.querySelector('rect[data-series="compile"]');
+    const dryRect = container.querySelector('rect[data-series="dry-run"]');
+    expect(proxyRect).not.toBeNull();
+    expect(compileRect).not.toBeNull();
+    expect(dryRect).not.toBeNull();
+
+    const pX = Number(proxyRect?.getAttribute('x'));
+    const cX = Number(compileRect?.getAttribute('x'));
+    const dX = Number(dryRect?.getAttribute('x'));
+    const pY = Number(proxyRect?.getAttribute('y'));
+    const cY = Number(compileRect?.getAttribute('y'));
+    const pH = Number(proxyRect?.getAttribute('height'));
+    const cH = Number(compileRect?.getAttribute('height'));
+
+    // Side-by-side (distinct x positions), grounded on the same baseline (y + height), and zero overflow above PAD.top (20)
+    expect(pX).toBeLessThan(cX);
+    expect(cX).toBeLessThan(dX);
+    expect(pY).toBeGreaterThanOrEqual(20);
+    expect(cY).toBeGreaterThanOrEqual(20);
+    expect(Math.abs(pY + pH - (cY + cH))).toBeLessThan(0.5);
+
+    // Must show proxy bar value (8K) and NEVER sum proxy + compile (15K)
+    const proxyLabel = container.querySelector('text[data-series-label="proxy"]');
+    expect(proxyLabel?.textContent).toBe('8K');
+    expect(container.textContent).not.toMatch(/15(\.0)?k/i);
+  });
+
+  it('State A has zero focusable controls inside aria-hidden, and State B onboarding modal closes on Escape', async () => {
+    const getLogsSpy = vi.spyOn(apiClient, 'getLogs').mockResolvedValue({
+      redact_enabled: true,
+      circuit: ONLINE_HEALTH.circuit,
+      concurrency: ONLINE_HEALTH.concurrency,
+      adaptive_concurrency: {},
+      proxy_speed: ONLINE_HEALTH.proxy_speed,
+      metrics: { ...ONLINE_HEALTH.metrics, requests_total: 0, adopted_total: 0, adopted_saved_tokens_total: 0 },
+      roi: ONLINE_HEALTH.roi,
+      breakdown: { by_role: {}, by_protocol: {} },
+      storage: { entries: 0, max_entries: 500, unique_bytes: 0, logical_bytes: 0, dedup_saved_bytes: 0, max_bytes: 1024, evicted_bodies: 0 },
+      setup: {
+        upstream_anthropic: 'https://api.anthropic.com',
+        upstream_openai: '',
+        upstream_gemini: '',
+        upstream_url: '',
+        compiler_url: 'https://api.deepseek.com/chat/completions',
+        fallback_profile: '',
+      },
+      logs: [],
+      pagination: { page: 1, page_size: 20, total_logs: 0, filtered_total: 0, total_pages: 1 },
+    });
+
+    const zeroHealth: HealthResponse = {
+      ...ONLINE_HEALTH,
+      metrics: { ...ONLINE_HEALTH.metrics, requests_total: 0, adopted_total: 0, adopted_saved_tokens_total: 0 },
+    };
+
+    const { container, unmount } = render(
+      <ToastProvider>
+        <ProxyPage health={zeroHealth} authRevision={0} />
+      </ToastProvider>,
+    );
+
+    expect(await screen.findByTestId('first-run-onboarding')).toBeInTheDocument();
+    // WCAG aria-hidden-focus: zero interactive controls inside aria-hidden="true"
+    const hiddenInteractive = container.querySelectorAll(
+      '[aria-hidden="true"] button, [aria-hidden="true"] input, [aria-hidden="true"] select, [aria-hidden="true"] a[href], [aria-hidden="true"] [tabindex]:not([tabindex="-1"])',
+    );
+    expect(hiddenInteractive).toHaveLength(0);
+    unmount();
+
+    // State B: onboarding modal opens and closes via Escape (useDialogA11y)
+    getLogsSpy.mockResolvedValue({
+      redact_enabled: true,
+      circuit: ONLINE_HEALTH.circuit,
+      concurrency: ONLINE_HEALTH.concurrency,
+      adaptive_concurrency: {},
+      proxy_speed: ONLINE_HEALTH.proxy_speed,
+      metrics: ONLINE_HEALTH.metrics,
+      roi: ONLINE_HEALTH.roi,
+      breakdown: ONLINE_HEALTH.breakdown,
+      storage: { entries: 0, max_entries: 500, unique_bytes: 0, logical_bytes: 0, dedup_saved_bytes: 0, max_bytes: 1024, evicted_bodies: 0 },
+      setup: {
+        upstream_anthropic: 'https://api.anthropic.com',
+        upstream_openai: '',
+        upstream_gemini: '',
+        upstream_url: '',
+        compiler_url: 'https://api.deepseek.com/chat/completions',
+        fallback_profile: '',
+      },
+      logs: [],
+      pagination: { page: 1, page_size: 20, total_logs: 0, filtered_total: 0, total_pages: 1 },
+    });
+    render(
+      <ToastProvider>
+        <ProxyPage health={ONLINE_HEALTH} authRevision={0} />
+      </ToastProvider>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: '接入指南' }));
+    expect(await screen.findByRole('dialog', { name: '客户端接入指南抽屉' })).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '客户端接入指南抽屉' })).not.toBeInTheDocument();
+    });
+  });
+
+  it('SettingsPage exposes 3rd decoupled proxy-chain test (POST /api/test/proxy) and renders LinkedProfilesSection without double panel border', async () => {
+    vi.spyOn(apiClient, 'getConfig').mockResolvedValue({
+      active_profile: 'main',
+      config_path: '~/.babel_config.json',
+      cache_path: '~/.babel_cache.json',
+      cache_count: 0,
+      cache_bytes: 0,
+      profiles: {
+        main: {
+          name: 'main',
+          api_key_masked: 'sk-***',
+          has_api_key: true,
+          base_url: 'https://api.deepseek.com/chat/completions',
+          model: 'deepseek-chat',
+          upstream_url: '',
+          upstream_openai: 'https://api.openai.com/v1',
+          upstream_anthropic: 'https://api.anthropic.com',
+          upstream_gemini: '',
+          token_encoding: 'o200k_base',
+          validation_mode: 'compare',
+          reader_profile: '',
+          audit_profile: '',
+          fallback_profile: '',
+          disable_thinking: true,
+          reasoning_effort: '',
+          compiler_input_usd_per_1m: 0.14,
+          compiler_output_usd_per_1m: 0.28,
+          consumer_input_usd_per_1m: 3,
+          cache_read_discount: 0.9,
+          strategy_preset: 'balanced',
+        },
+      },
+      token_encodings: ['o200k_base', 'estimate'],
+      validation_modes: ['compare', 'blind'],
+    });
+    const testProxySpy = vi.spyOn(apiClient, 'testProxy').mockResolvedValue({
+      test_kind: 'proxy',
+      ok: true,
+      protocol: 'anthropic',
+      upstream_configured: true,
+      target_url: 'https://api.anthropic.com',
+      decision: 'adopted',
+      reason_code: 'adopted_cache_hit',
+      reason_label: '代理链路验证通过',
+      original_tokens: 420,
+      compiled_tokens: 240,
+      saved_tokens: 180,
+      savings_pct: 42.9,
+      upstream_forwarded: false,
+      latency_ms: 88,
+      detail: '本地+编译链路正常',
+    });
+
+    render(
+      <ToastProvider>
+        <SettingsPage health={ONLINE_HEALTH} authRevision={0} />
+      </ToastProvider>,
+    );
+
+    // LinkedProfilesSection inside Section 4 must NOT have double babel-hairline-panel border
+    const linkedSection = await screen.findByRole('region', { name: '关联方案设置' });
+    expect(linkedSection.className).not.toContain('babel-hairline-panel');
+
+    // Expand full proxy-chain test panel in Section 1 and invoke POST /api/test/proxy
+    fireEvent.click(screen.getByRole('button', { name: '完整代理链路测试' }));
+    const diagPanel = await screen.findByTestId('decoupled-test-panel');
+    fireEvent.click(within(diagPanel).getByRole('button', { name: '测试完整代理链路' }));
+    await waitFor(() => {
+      expect(testProxySpy).toHaveBeenCalledTimes(1);
+    });
+    expect(await within(diagPanel).findByText(/本地\+编译链路正常/)).toBeInTheDocument();
   });
 });

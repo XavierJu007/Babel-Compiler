@@ -34,6 +34,19 @@ function isLoopbackHostname(hostname: string): boolean {
   return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
 }
 
+function parsePortNumber(raw: number | string | null | undefined): number | null {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : null;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : null;
+  }
+  return null;
+}
+
 function extractHostPort(hostStr: string): { hostname: string; port: number | null } {
   const trimmed = hostStr.trim();
   if (!trimmed) return { hostname: '127.0.0.1', port: 8080 };
@@ -112,16 +125,18 @@ export function resolveInstanceContext(health?: HealthResponse | null): Instance
 
   const isLanRemote = !browserLoopback && !browserLooksReverseProxy;
 
+  const listenPort = parsePortNumber(listen?.port);
+
   // Determine the exact local bind address for `-serve`
   const effectiveLocalServeAddr =
     listen?.addr && !listen.addr.startsWith('0.0.0.0:') && !listen.addr.startsWith('[::]:')
       ? listen.addr
       : browserLoopback
         ? browser.host
-        : `127.0.0.1:${listen?.port || listenParsed.port || 8080}`;
+        : `127.0.0.1:${listenPort ?? listenParsed.port ?? 8080}`;
 
   const effectivePort =
-    listen?.port ??
+    listenPort ??
     (browserLoopback ? browser.port : listenParsed.port) ??
     8080;
 

@@ -40,6 +40,7 @@ export interface StrategyPresetOption {
   id: StrategyPresetId;
   label: string;
   description: string;
+  recommended?: boolean;
   policy?: Partial<ProxySpeedSummary>;
 }
 
@@ -651,6 +652,7 @@ export interface DryRunStrategyComparison {
   potential_savings_rate_pct: number;
   estimated_overhead: 'low' | 'medium' | 'high' | string;
   estimated_compiler_cost_usd: number;
+  basis?: string;
 }
 
 export interface DryRunSample {
@@ -978,26 +980,38 @@ export interface SavingsSeries {
 
 export interface LedgerEntry {
   id: string;
+  request_id?: string;
+  unix_ts?: number;
   timestamp: string;
   protocol: string;
   client_name?: string;
   upstream_model?: string;
   strategy?: string;
   decision: string;
+  outcome?: string;
+  mode?: string;
+  compression_source?: string;
+  upstream_ok?: boolean;
+  exact_metering?: boolean;
   reason_code?: string;
   original_tokens: number;
   sent_tokens: number;
   saved_tokens: number;
+  original_cost_usd?: number;
   gross_saved_usd: number;
   compiler_cost_usd: number;
   validator_cost_usd: number;
+  upstream_cache_saved_usd?: number;
   net_saved_usd: number;
-  precision: 'exact' | 'estimated' | string;
+  precision?: 'exact' | 'estimated' | string;
 }
 
 export interface LedgerResponse {
   range: SavingsRange | string;
   summary: NetSavingsLedgerSummary;
+  proxy_actual?: ProxyActualMetrics;
+  compiler_workbench?: CompilerWorkbenchMetrics;
+  dry_run_potential?: DryRunPotentialMetrics;
   breakdowns: SavingsBreakdowns;
   why_not_compressed: WhyNotCompressedItem[];
   recent_entries: LedgerEntry[];
@@ -1006,7 +1020,7 @@ export interface LedgerResponse {
 export interface ListenContext {
   addr: string;
   mode: 'loopback' | 'lan' | string;
-  port?: number;
+  port?: number | string;
   public_url?: string;
   is_custom_port?: boolean;
   lan_urls?: string[];

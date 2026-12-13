@@ -77,6 +77,7 @@ export default function SavingsChart({
     let runDry = 0;
     let maxBucket = 0;
     let nonZeroCount = 0;
+    let hasCompile = false;
     let hasDryRun = false;
     let hasAnyData = false;
 
@@ -85,6 +86,7 @@ export default function SavingsChart({
       const pOrig = clampNonNegative(pt.proxy_total_orig ?? pt.proxy_orig);
       const cSaved = clampNonNegative(pt.compile_saved);
       const drSaved = clampNonNegative(pt.dry_run_saved);
+      if (cSaved > 0) hasCompile = true;
       if (drSaved > 0) hasDryRun = true;
       if (pSaved > 0 || pOrig > 0 || cSaved > 0 || drSaved > 0) {
         nonZeroCount += 1;
@@ -108,7 +110,7 @@ export default function SavingsChart({
           ? 100
           : maxBucket;
     const yMax = mode === 'ratio' ? 100 : niceAxisCeiling(rawMax);
-    return { cum, dcum, ratios, dryRatios, hasDryRun, hasAnyData, nonZeroCount, yMax };
+    return { cum, dcum, ratios, dryRatios, hasCompile, hasDryRun, hasAnyData, nonZeroCount, yMax };
   }, [mode, points]);
 
   if (points.length === 0 || !computed.hasAnyData) {
@@ -441,64 +443,69 @@ export default function SavingsChart({
             <g>
               {points.map((pt, idx) => {
                 const cx = PAD.left + (idx + 0.5) * slotW;
-                const realW = computed.hasDryRun ? Math.max(2, slotW * 0.42) : Math.max(2, slotW * 0.62);
-                const dryW = Math.max(2, slotW * 0.42);
-                const bx = computed.hasDryRun ? cx - slotW * 0.44 : cx - realW / 2;
-
                 const pSaved = clampNonNegative(pt.proxy_saved);
                 const cSaved = clampNonNegative(pt.compile_saved);
                 const drSaved = clampNonNegative(pt.dry_run_saved);
 
-                const pH = (pSaved / computed.yMax) * PLOT_H;
-                const cH = (cSaved / computed.yMax) * PLOT_H;
-                const drH = (drSaved / computed.yMax) * PLOT_H;
-                const realTotal = pSaved + cSaved;
+                // Strictly separate side-by-side grouped bars (P1-01):
+                // NEVER stack compile_saved on proxy_saved and NEVER sum pSaved + cSaved.
+                const activeSeries: Array<{
+                  key: 'proxy' | 'compile' | 'dry-run';
+                  value: number;
+                  fill: string;
+                  opacity?: number;
+                }> = [
+                  { key: 'proxy', value: pSaved, fill: 'var(--accent-primary)' },
+                  ...(computed.hasCompile
+                    ? [{ key: 'compile' as const, value: cSaved, fill: 'var(--accent-cyan)' }]
+                    : []),
+                  ...(computed.hasDryRun
+                    ? [{ key: 'dry-run' as const, value: drSaved, fill: 'var(--status-warn)', opacity: 0.85 }]
+                    : []),
+                ];
+
+                const seriesCount = activeSeries.length;
+                const groupW = Math.min(slotW * 0.78, seriesCount * 28);
+                const gap = seriesCount > 1 ? Math.min(3, groupW * 0.08) : 0;
+                const barW = Math.max(2, (groupW - gap * (seriesCount - 1)) / seriesCount);
+                const groupStart = cx - groupW / 2;
 
                 return (
                   <g key={`bar-${idx}`}>
-                    {pH > 0 && (
-                      <rect
-                        x={bx.toFixed(1)}
-                        y={(BASE_BOTTOM - pH).toFixed(1)}
-                        width={realW.toFixed(1)}
-                        height={pH.toFixed(1)}
-                        rx={2}
-                        fill="var(--accent-primary)"
-                      />
-                    )}
-                    {cH > 0 && (
-                      <rect
-                        x={bx.toFixed(1)}
-                        y={(BASE_BOTTOM - pH - cH).toFixed(1)}
-                        width={realW.toFixed(1)}
-                        height={cH.toFixed(1)}
-                        rx={2}
-                        fill="var(--accent-cyan)"
-                      />
-                    )}
-                    {computed.hasDryRun && drH > 0 && (
-                      <rect
-                        x={(cx + slotW * 0.02).toFixed(1)}
-                        y={(BASE_BOTTOM - drH).toFixed(1)}
-                        width={dryW.toFixed(1)}
-                        height={drH.toFixed(1)}
-                        rx={2}
-                        fill="var(--status-warn)"
-                        opacity={0.85}
-                      />
-                    )}
-                    {computed.nonZeroCount <= 12 && realTotal > 0 && (
-                      <text
-                        x={(bx + realW / 2).toFixed(1)}
-                        y={Math.max(PAD.top + 10, BASE_BOTTOM - pH - cH - 5).toFixed(1)}
-                        textAnchor="middle"
-                        fill="var(--text-secondary)"
-                        fontSize="12"
-                        fontFamily="var(--font-mono)"
-                      >
-                        {formatCompactTokens(realTotal)}
-                      </text>
-                    )}
+                    {activeSeries.map((s, sIdx) => {
+                      const rawH = (s.value / computed.yMax) * PLOT_H;
+                      const barH = Math.min(PLOT_H, Math.max(0, rawH));
+                      if (barH <= 0) return null;
+                      const x = groupStart + sIdx * (barW + gap);
+                      const y = BASE_BOTTOM - barH;
+                      return (
+                        <g key={`${s.key}-${idx}`}>
+                          <rect
+                            data-series={s.key}
+                            x={x.toFixed(1)}
+                            y={y.toFixed(1)}
+                            width={barW.toFixed(1)}
+                            height={barH.toFixed(1)}
+                            rx={2}
+                            fill={s.fill}
+                            opacity={s.opacity}
+                          />
+                          {computed.nonZeroCount <= 12 && s.key === 'proxy' && s.value > 0 && (
+                            <text
+                              data-series-label="proxy"
+                              x={(x + barW / 2).toFixed(1)}
+                              y={Math.max(PAD.top + 10, y - 5).toFixed(1)}
+                              textAnchor="middle"
+                              fill="var(--text-secondary)"
+                              fontSize="12"
+                              fontFamily="var(--font-mono)"
+                            >
+                              {formatCompactTokens(s.value)}
+                            </text>
+                          )}
+                        </g>
+                      );
+                    })}
                   </g>
                 );
               })}

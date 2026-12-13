@@ -17,6 +17,7 @@ import {
   Save,
   SlidersHorizontal,
   Sparkles,
+  Stethoscope,
   Sun,
   Trash2,
   XCircle,
@@ -37,6 +38,7 @@ import type {
 } from '../../api/types';
 import LinkedProfilesSection from '../../components/settings/LinkedProfilesSection';
 import { PROVIDER_PRESETS, type ProviderPreset } from '../../components/settings/ProfilePresetsSection';
+import ProxyDiagnosticsPanel from '../proxy/components/ProxyDiagnosticsPanel';
 import Button from '../../components/ui/Button';
 import ConfirmDialog from '../../components/ui/ConfirmDialog';
 import Skeleton from '../../components/ui/Skeleton';
@@ -103,6 +105,7 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
   const [compilerProbeErr, setCompilerProbeErr] = useState('');
   const [upstreamProbe, setUpstreamProbe] = useState<TestUpstreamResponse | null>(null);
   const [upstreamProbeErr, setUpstreamProbeErr] = useState('');
+  const [proxyChainTestOpen, setProxyChainTestOpen] = useState(false);
 
   const [statusBanner, setStatusBanner] = useState<{ tone: 'ok' | 'warn' | 'error'; text: string } | null>(null);
   const [hasAuthToken, setHasAuthToken] = useState(() => Boolean(getBabelAuthToken()));
@@ -727,10 +730,22 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
                   客户端原本访问的官方或中转站地址（客户端 API Key 原样透传）；未配置 OpenAI 上游时不会静默回退到编译器地址。
                 </p>
               </div>
-              <StatusTag
-                tone={configuredUpstreams > 0 ? 'ok' : 'warn'}
-                label={configuredUpstreams > 0 ? `已配置 ${configuredUpstreams}/3 协议` : '尚未配置上游'}
-              />
+              <div className="flex flex-wrap items-center gap-2">
+                <StatusTag
+                  tone={configuredUpstreams > 0 ? 'ok' : 'warn'}
+                  label={configuredUpstreams > 0 ? `已配置 ${configuredUpstreams}/3 协议` : '尚未配置上游'}
+                />
+                <Button
+                  size="sm"
+                  variant={proxyChainTestOpen ? 'primary' : 'secondary'}
+                  disabled={isOffline}
+                  aria-expanded={proxyChainTestOpen}
+                  onClick={() => setProxyChainTestOpen((v) => !v)}
+                >
+                  <Stethoscope className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{proxyChainTestOpen ? '收起完整代理链路测试' : '完整代理链路测试'}</span>
+                </Button>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
@@ -816,6 +831,21 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
                     ? `${upstreamProbe.protocol} 上游${upstreamProbe.ok ? '连通正常' : '连接异常'}：${upstreamProbe.detail} (${upstreamProbe.latency_ms} ms)`
                     : null}
               </div>
+            )}
+
+            {proxyChainTestOpen && (
+              <ProxyDiagnosticsPanel
+                defaultProtocol={
+                  draft.upstreamAnthropic.trim()
+                    ? 'anthropic'
+                    : draft.upstreamOpenAI.trim()
+                      ? 'openai'
+                      : 'gemini'
+                }
+                onCompleted={() => {
+                  if (onRefreshHealth) void onRefreshHealth();
+                }}
+              />
             )}
           </section>
 
@@ -1061,6 +1091,7 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
               validationMode={draft.validationMode}
               selfLoopWarning={selfLoopWarning}
               busy={isSubmitting}
+              embedded
               onChange={(patch) => updateDraft(patch)}
             />
           </section>
