@@ -5,6 +5,10 @@ export interface BabelLatticeCanvasProps {
   theme: ResolvedTheme;
   className?: string;
   interactive?: boolean;
+  enable3D?: boolean;
+  compressionRatioPct?: number;
+  origTokens?: number;
+  sentTokens?: number;
 }
 
 interface ErrorBoundaryState {
@@ -31,58 +35,115 @@ class LatticeErrorBoundary extends Component<
 
 const LazyThreeLatticeScene = lazy(() => import('./BabelLatticeScene'));
 
-function StaticLatticeFallback({
+/**
+ * Low-power, data-driven static SVG visualization of prompt compression:
+ * Dense left nodes (original tokens) -> Contracted center -> Sparse right nodes (actual sent tokens)
+ */
+function StaticCompressionLattice({
   theme,
   className = '',
   interactive = false,
+  compressionRatioPct = 0,
+  origTokens = 0,
+  sentTokens = 0,
 }: BabelLatticeCanvasProps) {
   const strokePrimary =
     theme === 'light'
-      ? 'rgba(47, 69, 197, 0.24)'
+      ? 'rgba(47, 69, 197, 0.28)'
       : theme === 'dark'
-        ? 'rgba(94, 106, 210, 0.26)'
-        : 'rgba(108, 140, 255, 0.25)';
+        ? 'rgba(94, 106, 210, 0.34)'
+        : 'rgba(108, 140, 255, 0.32)';
   const strokeSecondary =
     theme === 'light'
-      ? 'rgba(15, 107, 61, 0.28)'
+      ? 'rgba(11, 107, 122, 0.32)'
       : theme === 'dark'
-        ? 'rgba(39, 166, 68, 0.30)'
-        : 'rgba(56, 217, 245, 0.24)';
-  const losslessColor = theme === 'light' ? '#0f6b3d' : theme === 'dark' ? '#27a644' : '#38d9f5';
-  const llmColor = theme === 'light' ? '#2f45c5' : theme === 'dark' ? '#5e6ad2' : '#6c8cff';
+        ? 'rgba(56, 189, 248, 0.32)'
+        : 'rgba(56, 217, 245, 0.32)';
+  const sentColor = theme === 'light' ? '#0f6b3d' : theme === 'dark' ? '#2eb44d' : '#34d399';
+  const origColor = theme === 'light' ? '#2f45c5' : theme === 'dark' ? '#8c96ff' : '#6c8cff';
+  const coreColor = theme === 'light' ? '#0b6b7a' : theme === 'dark' ? '#38bdf8' : '#38d9f5';
+
+  const ratio = Math.max(0, Math.min(85, Number.isFinite(compressionRatioPct) ? compressionRatioPct : 0));
+  const retained = origTokens > 0 ? Math.max(0.15, Math.min(1, sentTokens / origTokens)) : 1 - ratio / 100;
+  const rightNodeCount = Math.max(3, Math.min(9, Math.round(9 * retained)));
+
+  const leftYs = [34, 56, 78, 100, 122, 144, 166, 188, 210];
+  const centerYs = [92, 112, 132, 152];
+  const rightStep = rightNodeCount > 1 ? 150 / (rightNodeCount - 1) : 0;
+  const rightYs = Array.from({ length: rightNodeCount }, (_, i) =>
+    rightNodeCount === 1 ? 122 : 47 + i * rightStep,
+  );
 
   return (
     <svg
-      viewBox="0 0 640 240"
-      className={`pointer-events-none h-full w-full select-none transition-opacity duration-300 ${className}`.trim()}
+      viewBox="0 0 640 244"
+      className={`pointer-events-none h-full w-full select-none ${className}`.trim()}
       fill="none"
-      aria-hidden={interactive ? undefined : true}
-      aria-label={interactive ? 'Babel 语义晶格静态视图' : undefined}
+      role="img"
+      aria-label="Babel 语义晶格静态视图"
       data-lattice-mode="static-fallback"
       data-lattice-interactive={interactive ? 'true' : 'false'}
     >
-      <g stroke={strokeSecondary} strokeWidth="1">
-        <line x1="80" y1="210" x2="560" y2="210" />
-        <line x1="130" y1="168" x2="510" y2="168" />
-        <line x1="185" y1="126" x2="455" y2="126" />
-        <line x1="235" y1="84" x2="405" y2="84" />
-        <line x1="280" y1="42" x2="360" y2="42" />
-      </g>
+      {/* Left dense original edges converging into compression waist */}
       <g stroke={strokePrimary} strokeWidth="1">
-        <polygon points="100,210 540,210 490,168 150,168" />
-        <polygon points="150,168 490,168 440,126 200,126" />
-        <polygon points="200,126 440,126 390,84 250,84" />
-        <polygon points="250,84 390,84 350,42 290,42" />
-        <line x1="320" y1="18" x2="320" y2="210" strokeDasharray="3 3" />
+        {leftYs.map((ly, i) => {
+          const cy = centerYs[i % centerYs.length];
+          return <line key={`l-${i}`} x1="92" y1={ly} x2="320" y2={cy} />;
+        })}
+        {leftYs.map((ly, i) => {
+          const cy = centerYs[(i + 1) % centerYs.length];
+          return <line key={`l2-${i}`} x1="152" y1={ly} x2="320" y2={cy} opacity="0.6" />;
+        })}
       </g>
-      {/* Dual-color lossless vs LLM node markers + inspection ring */}
+
+      {/* Center waist expanding out to sparse actual sent nodes */}
+      <g stroke={strokeSecondary} strokeWidth="1.2">
+        {rightYs.map((ry, i) => {
+          const cy = centerYs[i % centerYs.length];
+          return <line key={`r-${i}`} x1="320" y1={cy} x2="528" y2={ry} />;
+        })}
+      </g>
+
+      {/* Zone dividers */}
+      <line x1="320" y1="24" x2="320" y2="218" stroke={coreColor} strokeWidth="1" strokeDasharray="3 3" opacity="0.55" />
+
+      {/* Left dense nodes (original tokens) */}
       <g>
-        <circle cx="200" cy="126" r="9" stroke={losslessColor} strokeWidth="1" strokeDasharray="2 2" opacity="0.7" />
-        <rect x="197.5" y="123.5" width="5" height="5" fill={losslessColor} />
-        <rect x="437.5" y="123.5" width="5" height="5" fill={llmColor} />
-        <rect x="287.5" y="39.5" width="5" height="5" fill={llmColor} />
-        <rect x="347.5" y="39.5" width="5" height="5" fill={losslessColor} />
+        {leftYs.map((ly, i) => (
+          <g key={`ln-${i}`}>
+            <rect x="89" y={ly - 3} width="6" height="6" rx="1" fill={origColor} opacity="0.88" />
+            {i % 2 === 0 && (
+              <rect x="149" y={ly - 2.5} width="5" height="5" rx="1" fill={origColor} opacity="0.6" />
+            )}
+          </g>
+        ))}
       </g>
+
+      {/* Center compression core */}
+      <g>
+        <rect x="302" y="76" width="36" height="92" rx="4" stroke={coreColor} strokeWidth="1.2" opacity="0.7" />
+        {centerYs.map((cy, i) => (
+          <rect key={`cn-${i}`} x="317" y={cy - 3} width="6" height="6" rx="1" fill={coreColor} />
+        ))}
+      </g>
+
+      {/* Right sparse nodes (actual sent tokens) */}
+      <g>
+        {rightYs.map((ry, i) => (
+          <rect key={`rn-${i}`} x="525" y={ry - 3.5} width="7" height="7" rx="1" fill={sentColor} />
+        ))}
+      </g>
+
+      {/* Zone labels */}
+      <text x="92" y="234" fill="var(--text-muted)" fontSize="12" fontFamily="var(--font-mono)">
+        原始文本 Token（密集）
+      </text>
+      <text x="320" y="234" textAnchor="middle" fill="var(--text-secondary)" fontSize="12" fontFamily="var(--font-mono)">
+        压缩收敛 {ratio > 0 ? `-${ratio.toFixed(1)}%` : '待机'}
+      </text>
+      <text x="540" y="234" textAnchor="end" fill="var(--text-muted)" fontSize="12" fontFamily="var(--font-mono)">
+        实际发送 Token（稀疏）
+      </text>
     </svg>
   );
 }
@@ -102,21 +163,39 @@ export default function BabelLatticeCanvas({
   theme,
   className = '',
   interactive = false,
+  enable3D = false,
+  compressionRatioPct = 0,
+  origTokens = 0,
+  sentTokens = 0,
 }: BabelLatticeCanvasProps) {
   const [webglSupported, setWebglSupported] = useState(false);
 
   useEffect(() => {
+    if (!enable3D) {
+      setWebglSupported(false);
+      return undefined;
+    }
     setWebglSupported(canUseWebGL());
     if (typeof window === 'undefined' || !window.matchMedia) return undefined;
     const mql = window.matchMedia('(prefers-reduced-motion: reduce)');
     const onChange = () => setWebglSupported(canUseWebGL());
     mql.addEventListener?.('change', onChange);
     return () => mql.removeEventListener?.('change', onChange);
-  }, []);
+  }, [enable3D]);
 
-  const fallback = <StaticLatticeFallback theme={theme} className={className} interactive={interactive} />;
+  const fallback = (
+    <StaticCompressionLattice
+      theme={theme}
+      className={className}
+      interactive={interactive}
+      compressionRatioPct={compressionRatioPct}
+      origTokens={origTokens}
+      sentTokens={sentTokens}
+    />
+  );
 
-  if (!webglSupported) {
+  // Never eagerly mount Three.js unless user explicitly opted into 3D mode.
+  if (!enable3D || !webglSupported) {
     return fallback;
   }
 
@@ -127,7 +206,12 @@ export default function BabelLatticeCanvas({
     >
       <LatticeErrorBoundary fallback={fallback}>
         <Suspense fallback={fallback}>
-          <LazyThreeLatticeScene theme={theme} className={className} interactive={interactive} />
+          <LazyThreeLatticeScene
+            theme={theme}
+            className={className}
+            interactive={interactive}
+            compressionRatioPct={compressionRatioPct}
+          />
         </Suspense>
       </LatticeErrorBoundary>
     </div>

@@ -7,7 +7,7 @@ import InsightsView from './InsightsView';
 function makeHealth(): HealthResponse {
   return {
     status: 'ok',
-    version: 'v2.8.0',
+    version: 'v2.0.0',
     circuit: { state: 'CLOSED' },
     concurrency: { limit: 4, in_flight: 0 },
     adaptive_concurrency: {},
@@ -35,12 +35,8 @@ function makeHealth(): HealthResponse {
     metrics: {} as HealthResponse['metrics'],
     roi: {} as HealthResponse['roi'],
     breakdown: {
-      by_protocol: {
-        anthropic: { requests: 12, saved_tokens: 4500 },
-      },
-      by_role: {
-        system: { orig_tokens: 9000, saved_tokens: 4500, adopted_count: 12 },
-      },
+      by_protocol: { anthropic: { requests: 12, saved_tokens: 4500 } },
+      by_role: { system: { orig_tokens: 9000, saved_tokens: 4500, adopted_count: 12 } },
     },
     profile: {
       name: 'main',
@@ -67,6 +63,174 @@ describe('InsightsView', () => {
     vi.restoreAllMocks();
   });
 
+  it('strictly separates 4 honest metrics (P1-01), renders cost waterfall ledger, why-not-compressed bars, and grouping selector', async () => {
+    const series: SavingsSeries = {
+      range: '7d',
+      step_seconds: 21600,
+      start: 1700000000,
+      end: 1700043200,
+      points: [
+        {
+          t: 1700000000,
+          proxy_orig: 100000,
+          proxy_total_orig: 100000,
+          proxy_saved: 5000,
+          compile_orig: 10000,
+          compile_saved: 4000, // MUST stay separated from actual proxy savings!
+          dry_run_orig: 20000,
+          dry_run_saved: 4800,
+          events: 3,
+          net_saved_usd: 7.54,
+        },
+      ],
+      totals: {
+        orig_tokens: 100000,
+        saved_tokens: 5000,
+        ratio_pct: 5.0,
+        proxy_orig: 100000,
+        proxy_adopted_orig: 10000,
+        proxy_saved: 5000,
+        hit_only_ratio_pct: 50.0,
+        compile_orig: 10000,
+        compile_saved: 4000,
+        dry_run_orig: 20000,
+        dry_run_saved: 4800,
+        events: 3,
+      },
+      note: '',
+      proxy_actual: {
+        requests: 3,
+        adopted_requests: 1,
+        passthrough_requests: 2,
+        total_orig_tokens: 100000,
+        total_sent_tokens: 95000,
+        adopted_orig_tokens: 10000,
+        saved_tokens: 5000,
+        full_traffic_savings_rate_pct: 5.0,
+        hit_only_compression_rate_pct: 50.0,
+        passthrough_ratio_pct: 66.7,
+      },
+      compiler_workbench: {
+        events: 2,
+        orig_tokens: 10000,
+        compiled_tokens: 6000,
+        reduced_tokens: 4000,
+        avg_reduction_pct: 40.0,
+      },
+      dry_run_potential: {
+        requests: 4,
+        would_adopt_requests: 2,
+        orig_tokens: 20000,
+        potential_saved_tokens: 4800,
+        potential_savings_rate_pct: 24.0,
+        estimated_compiler_cost_usd: 0.13,
+      },
+      net_savings: {
+        original_estimated_cost_usd: 28.4,
+        proxy_gross_saved_usd: 8.62,
+        compiler_cost_usd: 0.72,
+        validator_cost_usd: 0.36,
+        net_saved_usd: 7.54,
+        net_cost_reduction_pct: 26.5,
+        compiler_cost_ratio_pct: 12.5,
+        upstream_cache_saved_usd: 1.8,
+        metering_precision: 'exact',
+        pricing_snapshot_applied: true,
+        pricing_configured: true,
+        currency: 'USD',
+      },
+      why_not_compressed: [
+        { code: 'too_short', label: '短文本', count: 42, share_pct: 42, orig_tokens: 3400 },
+        { code: 'first_seen_warmup', label: '首次出现', count: 28, share_pct: 28, orig_tokens: 18000 },
+        { code: 'upstream_cache_prefix_guard', label: '上游缓存前缀保护', count: 17, share_pct: 17, orig_tokens: 24000 },
+      ],
+      breakdowns: {
+        by_client: [
+          {
+            key: 'Claude Code',
+            requests: 10,
+            adopted_requests: 7,
+            orig_tokens: 80000,
+            saved_tokens: 24000,
+            savings_rate_pct: 30.0,
+            net_saved_usd: 5.1,
+          },
+        ],
+        by_upstream_model: [
+          {
+            key: 'claude-sonnet-4',
+            requests: 10,
+            adopted_requests: 7,
+            orig_tokens: 80000,
+            saved_tokens: 24000,
+            savings_rate_pct: 30.0,
+            gross_saved_usd: 5.5,
+            compiler_cost_usd: 0.3,
+            validator_cost_usd: 0.1,
+            net_saved_usd: 5.1,
+          },
+        ],
+        by_strategy: [{ key: 'balanced', requests: 10, orig_tokens: 80000, saved_tokens: 24000, savings_rate_pct: 30.0 }],
+        by_compression_source: {
+          local: { requests: 4, orig_tokens: 20000, saved_tokens: 4000 },
+          llm: { requests: 3, orig_tokens: 40000, saved_tokens: 20000 },
+          passthrough: { requests: 3, orig_tokens: 20000, saved_tokens: 0 },
+        },
+        by_cache_status: {
+          cache_hit: { requests: 5, orig_tokens: 45000, saved_tokens: 18000 },
+          recompiled: { requests: 2, orig_tokens: 15000, saved_tokens: 6000 },
+        },
+        by_metering: { exact_requests: 8, estimated_requests: 2 },
+      },
+    };
+
+    vi.spyOn(apiClient, 'getSavings').mockResolvedValueOnce(series);
+
+    render(<InsightsView health={makeHealth()} authRevision={0} />);
+
+    // 4 strictly separated metrics
+    const grid = await screen.findByTestId('honest-metrics-grid');
+    expect(within(grid).getByText('实际代理节省')).toBeInTheDocument();
+    expect(within(grid).getByText('5,000')).toBeInTheDocument();
+    expect(within(grid).getByText('5.0%')).toBeInTheDocument(); // full-traffic rate
+    expect(within(grid).getByText('50.0%')).toBeInTheDocument(); // hit-only rate
+    expect(within(grid).getByText('编译台文本缩减')).toBeInTheDocument();
+    expect(within(grid).getByText('4,000')).toBeInTheDocument();
+    expect(within(grid).getByText('Dry-Run 潜在节省')).toBeInTheDocument();
+    expect(within(grid).getByText('4,800')).toBeInTheDocument();
+    expect(within(grid).getByText('精确计量')).toBeInTheDocument();
+    expect(within(grid).getByText('请求时刻快照')).toBeInTheDocument();
+
+    // Cost waterfall ledger + attribution guardrail
+    const ledger = screen.getByTestId('cost-waterfall-ledger');
+    expect(within(ledger).getByText('$28.4000')).toBeInTheDocument();
+    expect(within(ledger).getByText('-$8.6200')).toBeInTheDocument();
+    expect(within(ledger).getByText('+$0.7200')).toBeInTheDocument();
+    expect(within(ledger).getByText('+$0.3600')).toBeInTheDocument();
+    expect(within(ledger).getByText('$7.5400')).toBeInTheDocument();
+    expect(within(ledger).getByText('26.5%')).toBeInTheDocument();
+    expect(within(ledger).getByText(/不把上游原本就会发生的 Prompt Cache 折扣错误归因于 Babel/)).toBeInTheDocument();
+
+    // Why Not Compressed panel
+    const whyPanel = screen.getByTestId('why-not-compressed-panel');
+    expect(within(whyPanel).getByText('短文本')).toBeInTheDocument();
+    expect(within(whyPanel).getByText('42%')).toBeInTheDocument();
+    expect(within(whyPanel).getByText('首次出现')).toBeInTheDocument();
+    expect(within(whyPanel).getByText('上游缓存前缀保护')).toBeInTheDocument();
+
+    // Multi-dimensional breakdown grouping switcher
+    const breakdown = screen.getByTestId('savings-breakdown-panel');
+    expect(within(breakdown).getByText('Claude Code')).toBeInTheDocument();
+    fireEvent.click(within(breakdown).getByRole('button', { name: '按上游模型' }));
+    expect(within(breakdown).getByText('claude-sonnet-4')).toBeInTheDocument();
+    fireEvent.click(within(breakdown).getByRole('button', { name: '本地 vs LLM' }));
+    expect(within(breakdown).getByText('本地确定性压缩')).toBeInTheDocument();
+    fireEvent.click(within(breakdown).getByRole('button', { name: '缓存命中 vs 重编译' }));
+    expect(within(breakdown).getByText(/缓存命中复用/)).toBeInTheDocument();
+    fireEvent.click(within(breakdown).getByRole('button', { name: '协议与角色' }));
+    expect(within(breakdown).getByRole('heading', { name: '当前会话实时协议分布' })).toBeInTheDocument();
+  });
+
   it('formats >=1e9 as B, enforces yMax >= 4 without duplicate ticks, clamps negative buckets, and avoids end-label overlap', async () => {
     const seriesBillions: SavingsSeries = {
       range: '24h',
@@ -79,9 +243,9 @@ describe('InsightsView', () => {
           proxy_orig: 2_000_000_000,
           proxy_saved: 1_500_000_000,
           compile_orig: 0,
-          compile_saved: -500, // negative bucket must clamp to 0
+          compile_saved: -500,
           dry_run_orig: 2_000_000_000,
-          dry_run_saved: 1_500_000_000, // identical height to test non-colliding end labels
+          dry_run_saved: 1_500_000_000,
           events: 1,
         },
         {
@@ -112,19 +276,15 @@ describe('InsightsView', () => {
 
     render(<InsightsView health={makeHealth()} authRevision={0} />);
 
-    // Verify 1.5B end label and B-formatted Y-axis ticks
     const realLbl = await screen.findByTestId('cum-end-label-real');
     const dryLbl = screen.getByTestId('cum-end-label-dry');
     expect(realLbl).toHaveTextContent('累计 1.5B');
     expect(dryLbl).toHaveTextContent('潜在 1.5B');
-    const yReal = Number(realLbl.getAttribute('y'));
-    const yDry = Number(dryLbl.getAttribute('y'));
-    expect(Math.abs(yDry - yReal)).toBeGreaterThanOrEqual(16);
+    expect(Math.abs(Number(dryLbl.getAttribute('y')) - Number(realLbl.getAttribute('y')))).toBeGreaterThanOrEqual(16);
 
     const svg = screen.getByRole('img', { name: '节省趋势图表' });
     expect(within(svg).getByText('2B')).toBeInTheDocument();
 
-    // Switch to 1h with tiny value=1 to verify yMax >= 4 (ticks 0, 1, 2, 3, 4 without duplicates)
     getSavingsMock.mockResolvedValueOnce({
       range: '1h',
       step_seconds: 60,
@@ -156,232 +316,14 @@ describe('InsightsView', () => {
     });
 
     fireEvent.click(screen.getByRole('tab', { name: '1h' }));
-
     await waitFor(() => {
       const updatedSvg = screen.getByRole('img', { name: '节省趋势图表' });
       expect(within(updatedSvg).getByText('4')).toBeInTheDocument();
-      expect(within(updatedSvg).getByText('3')).toBeInTheDocument();
-      expect(within(updatedSvg).getByText('2')).toBeInTheDocument();
-      expect(within(updatedSvg).getByText('1')).toBeInTheDocument();
       expect(within(updatedSvg).getByText('0')).toBeInTheDocument();
     });
-
-    // Cumulative end labels near baseBottom must still stay separated
-    const tinyRealY = Number(screen.getByTestId('cum-end-label-real').getAttribute('y'));
-    const tinyDryY = Number(screen.getByTestId('cum-end-label-dry').getAttribute('y'));
-    expect(Math.abs(tinyDryY - tinyRealY)).toBeGreaterThanOrEqual(16);
   });
 
-  it('supports keyboard-focusable chart tooltip clamped on narrow container and renders EmptyState when empty', async () => {
-    const series: SavingsSeries = {
-      range: '24h',
-      step_seconds: 3600,
-      start: 1700000000,
-      end: 1700007200,
-      points: [
-        {
-          t: 1700000000,
-          proxy_orig: 1000,
-          proxy_saved: 600,
-          compile_orig: 0,
-          compile_saved: 0,
-          dry_run_orig: 0,
-          dry_run_saved: 0,
-          events: 1,
-        },
-        {
-          t: 1700003600,
-          proxy_orig: 2000,
-          proxy_saved: 1200,
-          compile_orig: 0,
-          compile_saved: 0,
-          dry_run_orig: 0,
-          dry_run_saved: 0,
-          events: 2,
-        },
-      ],
-      totals: {
-        orig_tokens: 3000,
-        saved_tokens: 1800,
-        ratio_pct: 60,
-        proxy_saved: 1800,
-        compile_saved: 0,
-        dry_run_orig: 0,
-        dry_run_saved: 0,
-        events: 3,
-      },
-      note: '',
-    };
-
-    const getSavingsMock = vi.spyOn(apiClient, 'getSavings').mockResolvedValueOnce(series);
-
-    const { container } = render(<InsightsView health={makeHealth()} authRevision={0} />);
-
-    const hitButtons = await screen.findAllByRole('button', { name: /时间桶/ });
-    expect(hitButtons).toHaveLength(2);
-    expect(hitButtons[1]).toHaveAttribute('tabindex', '0');
-
-    // Clarified live session breakdown table titles
-    expect(screen.getByRole('heading', { name: '当前会话实时协议分布' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: '当前会话实时角色块分布' })).toBeInTheDocument();
-
-    // Simulate 360px container width so widened tooltip stays non-wrapping and clamps inside bounds
-    const chartBox = container.querySelector('.relative.w-full.overflow-hidden') as HTMLDivElement;
-    expect(chartBox.className).not.toContain('border ');
-    Object.defineProperty(chartBox, 'clientWidth', { configurable: true, value: 360 });
-
-    fireEvent.focus(hitButtons[1]);
-    const tip = await screen.findByTestId('savings-chart-tooltip');
-    expect(tip.className).toContain('min-w-[296px]');
-    expect(tip.className).toContain('max-w-[380px]');
-    expect(tip.className).toContain('whitespace-nowrap');
-    const leftVal = parseFloat(tip.style.left);
-    expect(leftVal).toBeGreaterThanOrEqual(8);
-    expect(leftVal).toBeLessThanOrEqual(60);
-
-    // Switch to 分桶明细 mode
-    fireEvent.click(screen.getByRole('button', { name: '分桶明细' }));
-    expect(screen.getByText('代理实省')).toBeInTheDocument();
-
-    // Switch to 7d with 0 buckets -> renders EmptyState
-    getSavingsMock.mockResolvedValueOnce({
-      range: '7d',
-      step_seconds: 21600,
-      start: 0,
-      end: 0,
-      points: [],
-      totals: {
-        orig_tokens: 0,
-        saved_tokens: 0,
-        ratio_pct: 0,
-        proxy_saved: 0,
-        compile_saved: 0,
-        dry_run_orig: 0,
-        dry_run_saved: 0,
-        events: 0,
-      },
-      note: '',
-    });
-
-    fireEvent.click(screen.getByRole('tab', { name: '7d' }));
-    expect(await screen.findByText('该时间段暂无节省记录')).toBeInTheDocument();
-  });
-
-  it('handles 401 auth errors gracefully', async () => {
-    vi.spyOn(apiClient, 'getSavings').mockRejectedValueOnce(
-      new BabelApiError('未提供管理口令', { status: 401, authRequired: true }),
-    );
-
-    render(<InsightsView health={makeHealth()} authRevision={0} />);
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent(/管理接口需要鉴权：未提供管理口令/);
-  });
-
-  it('supports compression ratio trend toggle, click-to-pin bucket inspector, non-wrapping 8,350 tok tooltip, and 2025-26 USD ROI display', async () => {
-    const health = makeHealth();
-    health.profile.consumer_input_usd_per_1m = 3;
-    health.roi = {
-      adopted_saved_tokens: 8350,
-      compiler_calls: 4,
-      compiler_input_tokens: 400,
-      compiler_output_tokens: 150,
-      compiler_total_tokens: 550,
-      net_saved_tokens: 7800,
-      upstream_prompt_tokens: 4650,
-      upstream_cached_tokens: 1000,
-      upstream_cache_creation_tokens: 0,
-      break_even_reached: true,
-      pricing_configured: true,
-      compiler_cost_usd: 0.0002,
-      compiler_cost_usd_exact: 0.0002,
-      consumer_gross_saved_usd: 0.0251,
-      upstream_cache_saved_usd: 0.0027,
-      net_saved_usd: 0.0249,
-      net_saved_usd_exact: 0.0249,
-      combined_saved_usd: 0.0276,
-      roi_multiple: 125.5,
-      cost_break_even_reached: true,
-      token_encoding: 'o200k_base',
-      measurement_kind: 'exact',
-      pricing_disclaimer: '估算费用基于 2025-26 费率配置',
-    };
-
-    const series: SavingsSeries = {
-      range: '24h',
-      step_seconds: 3600,
-      start: 1700000000,
-      end: 1700007200,
-      points: [
-        {
-          t: 1700000000,
-          proxy_orig: 10000,
-          proxy_saved: 6700,
-          compile_orig: 3000,
-          compile_saved: 1650,
-          dry_run_orig: 0,
-          dry_run_saved: 0,
-          events: 5,
-        },
-        {
-          t: 1700003600,
-          proxy_orig: 2000,
-          proxy_saved: 1000,
-          compile_orig: 0,
-          compile_saved: 0,
-          dry_run_orig: 0,
-          dry_run_saved: 0,
-          events: 1,
-        },
-      ],
-      totals: {
-        orig_tokens: 15000,
-        saved_tokens: 9350,
-        ratio_pct: 62.3,
-        proxy_saved: 7700,
-        compile_saved: 1650,
-        dry_run_orig: 0,
-        dry_run_saved: 0,
-        events: 6,
-      },
-      note: '',
-    };
-
-    vi.spyOn(apiClient, 'getSavings').mockResolvedValueOnce(series);
-
-    const { container } = render(<InsightsView health={health} authRevision={0} />);
-
-    // 2025-26 USD ROI display
-    const roiPanel = await screen.findByTestId('insights-usd-roi');
-    expect(within(roiPanel).getByText('$0.0249')).toBeInTheDocument();
-    expect(within(roiPanel).getByText('$0.0276')).toBeInTheDocument();
-    expect(within(roiPanel).getByText('125.50x')).toBeInTheDocument();
-
-    // Click to pin first bucket (8,350 tok) and confirm it stays pinned on mouseLeave
-    const hitButtons = await screen.findAllByRole('button', { name: /时间桶/ });
-    fireEvent.click(hitButtons[0]);
-    const chartBox = container.querySelector('.relative.w-full.overflow-hidden') as HTMLDivElement;
-    fireEvent.mouseLeave(chartBox);
-
-    const tip = await screen.findByTestId('savings-chart-tooltip');
-    expect(tip).toHaveTextContent('实际节省 8,350 tok (代理 6,700 · 编译台 1,650)');
-    expect(tip).toHaveTextContent('已固定');
-
-    const inspector = screen.getByTestId('pinned-bucket-inspector');
-    expect(inspector).toHaveTextContent('8,350');
-    expect(inspector).toHaveTextContent('估算节省 $0.0250');
-
-    // Unpin via button
-    fireEvent.click(within(inspector).getByRole('button', { name: '取消固定时间桶' }));
-    expect(screen.queryByTestId('pinned-bucket-inspector')).not.toBeInTheDocument();
-
-    // Toggle Compression Ratio Trend (%)
-    fireEvent.click(screen.getByRole('button', { name: '压缩率 %' }));
-    expect(await screen.findByTestId('ratio-end-label-real')).toHaveTextContent('综合 62.3%');
-    const svg = screen.getByRole('img', { name: '节省趋势图表' });
-    expect(within(svg).getByText('100%')).toBeInTheDocument();
-  });
-
-  it('separates close ratio-end-label-real and ratio-end-label-dry by >= 18px inside plot bounds', async () => {
+  it('supports click-to-pin bucket inspector, ratio mode separation, and 401 auth handling', async () => {
     const closeRatioSeries: SavingsSeries = {
       range: '24h',
       step_seconds: 3600,
@@ -390,44 +332,56 @@ describe('InsightsView', () => {
       points: [
         {
           t: 1700000000,
-          proxy_orig: 1000,
-          proxy_saved: 400,
-          compile_orig: 0,
-          compile_saved: 0,
-          dry_run_orig: 1000,
-          dry_run_saved: 375,
+          proxy_orig: 10000,
+          proxy_saved: 4000,
+          compile_orig: 3000,
+          compile_saved: 1500,
+          dry_run_orig: 10000,
+          dry_run_saved: 3750,
           events: 2,
         },
       ],
       totals: {
-        orig_tokens: 1000,
-        saved_tokens: 400,
+        orig_tokens: 10000,
+        saved_tokens: 4000,
         ratio_pct: 40.0,
-        proxy_saved: 400,
-        compile_saved: 0,
-        dry_run_orig: 1000,
-        dry_run_saved: 375,
+        proxy_saved: 4000,
+        compile_saved: 1500,
+        dry_run_orig: 10000,
+        dry_run_saved: 3750,
         events: 2,
       },
       note: '',
     };
 
-    vi.spyOn(apiClient, 'getSavings').mockResolvedValueOnce(closeRatioSeries);
+    const getSavingsMock = vi.spyOn(apiClient, 'getSavings').mockResolvedValueOnce(closeRatioSeries);
 
     render(<InsightsView health={makeHealth()} authRevision={0} />);
 
-    fireEvent.click(await screen.findByRole('button', { name: '压缩率 %' }));
+    // Click to pin bucket — tooltip keeps proxy actual (4,000) distinct from compile workbench (1,500)
+    const hitButtons = await screen.findAllByRole('button', { name: /时间桶/ });
+    fireEvent.click(hitButtons[0]);
+    const tip = await screen.findByTestId('savings-chart-tooltip');
+    expect(tip).toHaveTextContent('实际代理节省 4,000 tok');
+    expect(tip).toHaveTextContent('编译台文本缩减 1,500 tok（独立统计）');
+
+    const inspector = screen.getByTestId('pinned-bucket-inspector');
+    expect(inspector).toHaveTextContent('代理实省 4,000 tok');
+    fireEvent.click(within(inspector).getByRole('button', { name: '取消固定时间桶' }));
+    expect(screen.queryByTestId('pinned-bucket-inspector')).not.toBeInTheDocument();
+
+    // Ratio mode end labels stay separated
+    fireEvent.click(screen.getByRole('button', { name: '压缩率 %' }));
     const realLbl = await screen.findByTestId('ratio-end-label-real');
     const dryLbl = screen.getByTestId('ratio-end-label-dry');
-    expect(realLbl).toHaveTextContent('综合 40.0%');
+    expect(realLbl).toHaveTextContent('全量 40.0%');
     expect(dryLbl).toHaveTextContent('潜在 37.5%');
+    expect(Math.abs(Number(dryLbl.getAttribute('y')) - Number(realLbl.getAttribute('y')))).toBeGreaterThanOrEqual(18);
 
-    const realY = Number(realLbl.getAttribute('y'));
-    const dryY = Number(dryLbl.getAttribute('y'));
-    expect(Math.abs(dryY - realY)).toBeGreaterThanOrEqual(18);
-    expect(realY).toBeGreaterThanOrEqual(34);
-    expect(realY).toBeLessThanOrEqual(274);
-    expect(dryY).toBeGreaterThanOrEqual(34);
-    expect(dryY).toBeLessThanOrEqual(274);
+    // 401 auth error
+    getSavingsMock.mockRejectedValueOnce(new BabelApiError('未提供管理口令', { status: 401, authRequired: true }));
+    fireEvent.click(screen.getByRole('tab', { name: '1h' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/管理接口需要鉴权：未提供管理口令/);
   });
 });

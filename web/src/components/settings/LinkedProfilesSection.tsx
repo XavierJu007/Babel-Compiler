@@ -10,6 +10,7 @@ export interface LinkedProfilesSectionProps {
   validationMode: string;
   selfLoopWarning: boolean;
   busy: boolean;
+  embedded?: boolean;
   onChange: (patch: { fallbackProfile?: string; auditProfile?: string; readerProfile?: string }) => void;
 }
 
@@ -53,6 +54,7 @@ export default function LinkedProfilesSection({
   validationMode,
   selfLoopWarning,
   busy,
+  embedded = false,
   onChange,
 }: LinkedProfilesSectionProps) {
   const allNames = Object.keys(profiles);
@@ -63,7 +65,14 @@ export default function LinkedProfilesSection({
   const readerDiag = diagnoseLinkedProfile('盲读阅读器方案', readerProfile, profiles);
 
   return (
-    <section className="babel-hairline-panel space-y-4 p-4" aria-label="关联方案设置">
+    <section
+      className={
+        embedded
+          ? 'space-y-4 border-t border-[var(--border-subtle)] pt-4'
+          : 'babel-hairline-panel space-y-4 p-4'
+      }
+      aria-label="关联方案设置"
+    >
       <div className="border-b border-[var(--border-hairline)] pb-2.5">
         <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">
           关联方案（备用分流 / 独立审计 / 盲读阅读器）

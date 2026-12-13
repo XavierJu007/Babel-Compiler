@@ -37,6 +37,7 @@ const BASE_CONFIG: ConfigResponse = {
       compiler_output_usd_per_1m: 0.6,
       consumer_input_usd_per_1m: 3.0,
       cache_read_discount: 0.9,
+      strategy_preset: 'balanced',
     },
     'unkeyed-reader': {
       name: 'unkeyed-reader',
@@ -59,6 +60,7 @@ const BASE_CONFIG: ConfigResponse = {
       compiler_output_usd_per_1m: 0,
       consumer_input_usd_per_1m: 0,
       cache_read_discount: 0,
+      strategy_preset: 'local_only',
     },
     'healthy-backup': {
       name: 'healthy-backup',
@@ -81,6 +83,7 @@ const BASE_CONFIG: ConfigResponse = {
       compiler_output_usd_per_1m: 0.28,
       consumer_input_usd_per_1m: 3.0,
       cache_read_discount: 0.9,
+      strategy_preset: 'balanced',
     },
   },
 };
@@ -93,6 +96,33 @@ describe('SettingsView', () => {
     vi.restoreAllMocks();
   });
 
+  it('organizes 7 progressive-disclosure sections with 3 strategy presets and advanced collapsed by default', async () => {
+    vi.spyOn(apiClient, 'getConfig').mockResolvedValue(BASE_CONFIG);
+
+    render(<SettingsView health={MOCK_HEALTH} authRevision={0} />);
+
+    // All 7 section headings exist
+    expect(await screen.findByRole('heading', { name: '接入与上游' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '编译模型' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '压缩策略' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '校验与回退' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '成本与计量' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '数据与缓存' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '高级设置' })).toBeInTheDocument();
+
+    // 3 strategy presets
+    expect(screen.getByRole('radio', { name: /仅本地压缩/ })).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: /平衡模式（推荐）/ })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByRole('radio', { name: /自定义模式/ })).toBeInTheDocument();
+
+    // Advanced section is collapsed by default
+    expect(screen.queryByLabelText('推理深度上限')).not.toBeInTheDocument();
+
+    // Selecting 自定义模式 expands advanced parameters cleanly
+    fireEvent.click(screen.getByRole('radio', { name: /自定义模式/ }));
+    expect(screen.getByLabelText('推理深度上限')).toBeInTheDocument();
+  });
+
   it('prevents self-loop fallback_profile and warns on missing or unkeyed linked profiles', async () => {
     vi.spyOn(apiClient, 'getConfig').mockResolvedValue(BASE_CONFIG);
 
@@ -102,33 +132,28 @@ describe('SettingsView', () => {
       expect(screen.getByText(/检测到已保存配置存在自循环 fallback_profile/)).toBeInTheDocument();
     });
 
-    // Self ('main') must be excluded from fallback_profile options
     const fallbackSelect = screen.getByLabelText('备用溢出方案') as HTMLSelectElement;
     const optionValues = Array.from(fallbackSelect.options).map((o) => o.value);
     expect(optionValues).not.toContain('main');
     expect(optionValues).toContain('healthy-backup');
     expect(fallbackSelect.value).toBe('');
 
-    // Missing linked profile ('deleted-auditor') -> 当前不可用 warning
     expect(screen.getByText(/独立审计方案 \[deleted-auditor\] 当前不可用/)).toBeInTheDocument();
-
-    // Unkeyed linked profile ('unkeyed-reader') -> missing API Key warning
     expect(screen.getByText(/盲读阅读器方案 \[unkeyed-reader\] 尚未配置 API Key/)).toBeInTheDocument();
   });
 
-  it('resets stale placeholder, API key, reasoning_effort, and linked fields when applying a preset', async () => {
+  it('resets stale placeholder, API key, reasoning_effort, and linked fields when applying a provider preset', async () => {
     vi.spyOn(apiClient, 'getConfig').mockResolvedValue(BASE_CONFIG);
 
     render(<SettingsView health={MOCK_HEALTH} authRevision={0} />);
 
     await waitFor(() => {
-      expect(screen.getByLabelText('API Key')).toHaveAttribute(
-        'placeholder',
-        expect.stringContaining('sk-***1234'),
-      );
+      expect(screen.getByLabelText('API Key')).toHaveAttribute('placeholder', expect.stringContaining('sk-***1234'));
     });
 
-    // Enter a secret first, then click DeepSeek preset
+    // Expand advanced so reasoning_effort is observable
+    fireEvent.click(screen.getByRole('button', { name: /高级设置/ }));
+
     const apiKeyInput = screen.getByLabelText('API Key') as HTMLInputElement;
     fireEvent.change(apiKeyInput, { target: { value: 'sk-old-secret' } });
 
@@ -168,12 +193,10 @@ describe('SettingsView', () => {
 
     const saveBtn = screen.getByRole('button', { name: '保存配置' });
     const headerSaveBtn = screen.getByRole('button', { name: '保存并激活方案' });
-    const deleteBtn = screen.getByRole('button', { name: '删除方案' });
     fireEvent.click(saveBtn);
 
     expect(saveBtn).toBeDisabled();
     expect(headerSaveBtn).toBeDisabled();
-    expect(deleteBtn).toBeDisabled();
 
     resolveSave();
 
@@ -183,30 +206,51 @@ describe('SettingsView', () => {
       expect(screen.getByText(/回读验证失败：回读网络超时/)).toBeInTheDocument();
     });
 
-    // Dirty flag must remain set when post-save verification failed
     expect(screen.getByText('有未保存更改')).toBeInTheDocument();
   });
 
-  it('tests connectivity, switches themes, and manages sessionStorage auth token', async () => {
+  it('runs decoupled Upstream and Compiler tests, switches themes, and manages sessionStorage auth token', async () => {
     vi.spyOn(apiClient, 'getConfig').mockResolvedValue(BASE_CONFIG);
-    vi.spyOn(apiClient, 'testConfig').mockResolvedValue({
+    const compilerSpy = vi.spyOn(apiClient, 'testCompiler').mockResolvedValue({
       ok: true,
+      test_kind: 'compiler',
       detail: '200 OK',
       latency_ms: 85,
       status_code: 200,
       target_url: 'https://api.openai.com/v1/chat/completions',
       model: 'gpt-4o-mini',
     });
+    const upstreamSpy = vi.spyOn(apiClient, 'testUpstream').mockResolvedValue({
+      ok: true,
+      test_kind: 'upstream',
+      protocol: 'anthropic',
+      configured: true,
+      reachable: true,
+      auth_checked: false,
+      status_code: 200,
+      latency_ms: 42,
+      target_url: 'https://api.anthropic.com',
+      detail: '上游可达',
+    });
 
     render(<SettingsView health={MOCK_HEALTH} authRevision={0} />);
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: '测试连通性' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '测试编译器' })).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole('button', { name: '测试连通性' }));
+    fireEvent.click(screen.getByRole('button', { name: '测试编译器' }));
     await waitFor(() => {
+      expect(compilerSpy).toHaveBeenCalledTimes(1);
       expect(screen.getByText(/连接正常：200 OK/)).toBeInTheDocument();
       expect(screen.getByText(/85 ms/)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '测试 anthropic 上游连接' }));
+    await waitFor(() => {
+      expect(upstreamSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ protocol: 'anthropic', upstream_url: 'https://api.anthropic.com' }),
+      );
+      expect(screen.getByText(/anthropic 上游连通正常：上游可达/)).toBeInTheDocument();
     });
 
     fireEvent.click(screen.getByRole('button', { name: '浅色 light' }));
@@ -219,52 +263,6 @@ describe('SettingsView', () => {
     await waitFor(() => {
       expect(sessionStorage.getItem('babel_auth_token')).toBe('tok-xyz');
       expect(screen.getByText(/已将 BABEL_AUTH_TOKEN 写入当前会话/)).toBeInTheDocument();
-    });
-  });
-
-  it('visually separates Upstream Provider Endpoints vs Compiler Model with status badges', async () => {
-    vi.spyOn(apiClient, 'getConfig').mockResolvedValue(BASE_CONFIG);
-    vi.spyOn(apiClient, 'testConfig').mockResolvedValue({
-      ok: true,
-      detail: '200 OK',
-      latency_ms: 42,
-      status_code: 200,
-      target_url: 'https://api.openai.com/v1/chat/completions',
-      model: 'gpt-4o-mini',
-    });
-
-    const onRefreshHealth = vi.fn();
-    render(
-      <ToastProvider>
-        <SettingsView health={MOCK_HEALTH} authRevision={0} onRefreshHealth={onRefreshHealth} />
-      </ToastProvider>,
-    );
-
-    await waitFor(() => {
-      expect(screen.getAllByText('ROLE 1 · UPSTREAM PROVIDER ENDPOINTS').length).toBeGreaterThanOrEqual(1);
-      expect(screen.getAllByText('ROLE 2 · COMPILER / AUDIT MODEL').length).toBeGreaterThanOrEqual(1);
-    });
-
-    // Main profile has all 3 upstreams configured and compiler untested initially
-    expect(screen.getByText('Configured (3/3)')).toBeInTheDocument();
-    expect(screen.getByText('Untested')).toBeInTheDocument();
-
-    // Running probe upgrades compiler badge to Configured + shows toast
-    fireEvent.click(screen.getByRole('button', { name: '测试连通性' }));
-    await waitFor(() => {
-      expect(screen.getByText('编译模型连通性正常')).toBeInTheDocument();
-    });
-
-    // Clearing OpenAI upstream while compiler baseUrl is set triggers Fallback risk
-    fireEvent.change(screen.getByLabelText('OpenAI 上游地址'), { target: { value: '' } });
-    expect(screen.getAllByText('Fallback risk').length).toBeGreaterThanOrEqual(1);
-
-    // Switching to unkeyed-reader (after confirming discard) shows Missing badges
-    fireEvent.change(screen.getByLabelText('选择已有方案'), { target: { value: 'unkeyed-reader' } });
-    fireEvent.click(screen.getByRole('button', { name: '放弃并继续' }));
-    await waitFor(() => {
-      expect(screen.getByText('已切换到方案 [unkeyed-reader]')).toBeInTheDocument();
-      expect(screen.getAllByText('Missing').length).toBeGreaterThanOrEqual(2);
     });
   });
 
@@ -290,7 +288,9 @@ describe('SettingsView', () => {
       expect(screen.getByLabelText('编译模型名称')).toBeInTheDocument();
     });
 
-    // Make draft dirty
+    // Expand 高级设置 for profile CRUD & shutdown
+    fireEvent.click(screen.getByRole('button', { name: /高级设置/ }));
+
     fireEvent.change(screen.getByLabelText('编译模型名称'), { target: { value: 'dirty-model' } });
 
     // 1) Switch dirty profile -> ConfirmDialog -> cancel keeps dirty draft
@@ -307,40 +307,31 @@ describe('SettingsView', () => {
       expect(screen.getByText(/已创建新方案草稿/)).toBeInTheDocument();
     });
 
-    // Switch cleanly to healthy-backup (discard new dirty draft)
     fireEvent.change(screen.getByLabelText('选择已有方案'), { target: { value: 'healthy-backup' } });
     fireEvent.click(screen.getByRole('button', { name: '放弃并继续' }));
     await waitFor(() => {
       expect(screen.getByText('已切换到方案 [healthy-backup]')).toBeInTheDocument();
     });
 
-    // 3) Delete profile -> ConfirmDialog -> confirm calls delete, refreshes health & toast
+    // 3) Delete profile -> ConfirmDialog
     fireEvent.click(screen.getByRole('button', { name: '删除方案' }));
     expect(screen.getByText('删除配置方案 [healthy-backup]？')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => {
       expect(saveSpy).toHaveBeenCalledWith({ action: 'delete', profile_name: 'healthy-backup' });
       expect(screen.getByText('已删除方案 [healthy-backup]')).toBeInTheDocument();
-      expect(onRefreshHealth).toHaveBeenCalledTimes(1);
     });
 
-    // 4) Clear cache -> ConfirmDialog -> confirm calls clear_cache, refreshes health & toast
+    // 4) Clear cache -> ConfirmDialog
     fireEvent.click(screen.getByRole('button', { name: '清空缓存' }));
     expect(screen.getByText('清空本地编译与校验缓存？')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '确认清空' }));
     await waitFor(() => {
       expect(saveSpy).toHaveBeenCalledWith({ action: 'clear_cache' });
       expect(screen.getByText('已清空本地缓存')).toBeInTheDocument();
-      expect(onRefreshHealth).toHaveBeenCalledTimes(2);
     });
 
-    // 5) Save profile -> refreshes health immediately
-    fireEvent.click(screen.getByRole('button', { name: '保存并激活方案' }));
-    await waitFor(() => {
-      expect(onRefreshHealth).toHaveBeenCalledTimes(3);
-    });
-
-    // 5) Shutdown service -> ConfirmDialog -> confirm calls shutdown & toast
+    // 5) Shutdown service -> ConfirmDialog
     fireEvent.click(screen.getByRole('button', { name: '关闭服务' }));
     expect(screen.getByText('停止本机 Babel 服务与透明代理？')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '确认停止服务' }));

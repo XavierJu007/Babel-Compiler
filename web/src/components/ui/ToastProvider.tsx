@@ -32,7 +32,10 @@ const DEFAULT_DURATION_MS = 4000;
 
 const TONE_STYLES: Record<ToastTone, { border: string; dot: string }> = {
   ok: { border: 'border-[var(--status-ok-border,var(--border-strong))]', dot: 'bg-[var(--status-ok)]' },
+  local: { border: 'border-[var(--status-local)]', dot: 'bg-[var(--status-local)]' },
+  cache: { border: 'border-[var(--status-cache)]', dot: 'bg-[var(--status-cache)]' },
   warn: { border: 'border-[var(--status-warn)]', dot: 'bg-[var(--status-warn)]' },
+  degraded: { border: 'border-[var(--status-degraded)]', dot: 'bg-[var(--status-degraded)]' },
   error: { border: 'border-[var(--status-error)]', dot: 'bg-[var(--status-error)]' },
   info: { border: 'border-[var(--accent-primary)]', dot: 'bg-[var(--status-info)]' },
   neutral: { border: 'border-[var(--border-strong)]', dot: 'bg-[var(--text-muted)]' },

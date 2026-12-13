@@ -77,22 +77,25 @@ export default function SavingsChart({
     let runDry = 0;
     let maxBucket = 0;
     let nonZeroCount = 0;
+    let hasCompile = false;
     let hasDryRun = false;
     let hasAnyData = false;
 
     for (const pt of points) {
       const pSaved = clampNonNegative(pt.proxy_saved);
+      const pOrig = clampNonNegative(pt.proxy_total_orig ?? pt.proxy_orig);
       const cSaved = clampNonNegative(pt.compile_saved);
       const drSaved = clampNonNegative(pt.dry_run_saved);
-      const realSaved = pSaved + cSaved;
+      if (cSaved > 0) hasCompile = true;
       if (drSaved > 0) hasDryRun = true;
-      if (realSaved > 0 || drSaved > 0) {
+      if (pSaved > 0 || pOrig > 0 || cSaved > 0 || drSaved > 0) {
         nonZeroCount += 1;
         hasAnyData = true;
       }
-      if (realSaved > maxBucket) maxBucket = realSaved;
+      if (pSaved > maxBucket) maxBucket = pSaved;
+      if (cSaved > maxBucket) maxBucket = cSaved;
       if (drSaved > maxBucket) maxBucket = drSaved;
-      runReal += realSaved;
+      runReal += pSaved;
       runDry += drSaved;
       cum.push(runReal);
       dcum.push(runDry);
@@ -107,7 +110,7 @@ export default function SavingsChart({
           ? 100
           : maxBucket;
     const yMax = mode === 'ratio' ? 100 : niceAxisCeiling(rawMax);
-    return { cum, dcum, ratios, dryRatios, hasDryRun, hasAnyData, nonZeroCount, yMax };
+    return { cum, dcum, ratios, dryRatios, hasCompile, hasDryRun, hasAnyData, nonZeroCount, yMax };
   }, [mode, points]);
 
   if (points.length === 0 || !computed.hasAnyData) {
@@ -175,7 +178,9 @@ export default function SavingsChart({
     20,
   );
 
-  const avgRatioPct = clampNonNegative(series.totals?.ratio_pct);
+  const avgRatioPct = clampNonNegative(
+    series.proxy_actual?.full_traffic_savings_rate_pct ?? series.totals?.ratio_pct,
+  );
   const lastDryRatio = computed.dryRatios[computed.dryRatios.length - 1] || 0;
   const ratioEndLabels = computeEndLabelPositions(
     yFor(avgRatioPct) - 8,
@@ -201,13 +206,17 @@ export default function SavingsChart({
   const pinnedPoint = pinnedIndex !== null ? points[pinnedIndex] : undefined;
   const pinnedProxySaved = pinnedPoint ? clampNonNegative(pinnedPoint.proxy_saved) : 0;
   const pinnedCompileSaved = pinnedPoint ? clampNonNegative(pinnedPoint.compile_saved) : 0;
-  const pinnedSaved = pinnedProxySaved + pinnedCompileSaved;
   const pinnedOrig = pinnedPoint
-    ? clampNonNegative(pinnedPoint.proxy_orig) + clampNonNegative(pinnedPoint.compile_orig)
+    ? clampNonNegative(pinnedPoint.proxy_total_orig ?? pinnedPoint.proxy_orig)
     : 0;
-  const pinnedSent = Math.max(0, pinnedOrig - pinnedSaved);
-  const pinnedRatio = pinnedOrig > 0 ? (pinnedSaved / pinnedOrig) * 100 : 0;
-  const pinnedUsd = consumerUsdPer1M > 0 ? (pinnedSaved * consumerUsdPer1M) / 1e6 : 0;
+  const pinnedSent = Math.max(0, pinnedOrig - pinnedProxySaved);
+  const pinnedRatio = pinnedOrig > 0 ? (pinnedProxySaved / pinnedOrig) * 100 : 0;
+  const pinnedUsd =
+    typeof pinnedPoint?.net_saved_usd === 'number'
+      ? pinnedPoint.net_saved_usd
+      : consumerUsdPer1M > 0
+        ? (pinnedProxySaved * consumerUsdPer1M) / 1e6
+        : 0;
 
   return (
     <div className="space-y-2.5">
@@ -217,12 +226,12 @@ export default function SavingsChart({
           {mode === 'cumulative' ? (
             <span className="inline-flex items-center gap-1.5">
               <span className="h-2.5 w-2.5 rounded-[2px] bg-[var(--accent-primary)]" aria-hidden="true" />
-              <span>实际节省（累计）</span>
+              <span>实际代理节省（累计）</span>
             </span>
           ) : mode === 'ratio' ? (
             <span className="inline-flex items-center gap-1.5">
               <span className="h-2.5 w-2.5 rounded-[2px] bg-[var(--accent-cyan)]" aria-hidden="true" />
-              <span>分桶压缩率 (%)</span>
+              <span>代理全量节省率 (%)</span>
             </span>
           ) : (
             <>
@@ -232,7 +241,7 @@ export default function SavingsChart({
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <span className="h-2.5 w-2.5 rounded-[2px] bg-[var(--accent-cyan)]" aria-hidden="true" />
-                <span>编译台</span>
+                <span>编译台缩减（独立）</span>
               </span>
             </>
           )}
@@ -313,7 +322,7 @@ export default function SavingsChart({
                 strokeLinejoin="round"
               />
               {points.map((pt, idx) => {
-                const realSaved = clampNonNegative(pt.proxy_saved) + clampNonNegative(pt.compile_saved);
+                const realSaved = clampNonNegative(pt.proxy_saved);
                 if (realSaved <= 0) return null;
                 const cx = PAD.left + (idx + 0.5) * slotW;
                 return (
@@ -379,7 +388,7 @@ export default function SavingsChart({
                 strokeLinejoin="round"
               />
               {points.map((pt, idx) => {
-                const orig = clampNonNegative(pt.proxy_orig) + clampNonNegative(pt.compile_orig);
+                const orig = clampNonNegative(pt.proxy_total_orig ?? pt.proxy_orig);
                 if (orig <= 0) return null;
                 const cx = PAD.left + (idx + 0.5) * slotW;
                 return (
@@ -404,7 +413,7 @@ export default function SavingsChart({
                 fontWeight="600"
                 fontFamily="var(--font-mono)"
               >
-                {`综合 ${avgRatioPct.toFixed(1)}%`}
+                {`全量 ${avgRatioPct.toFixed(1)}%`}
               </text>
               {computed.hasDryRun && (
                 <>
@@ -434,64 +443,69 @@ export default function SavingsChart({
             <g>
               {points.map((pt, idx) => {
                 const cx = PAD.left + (idx + 0.5) * slotW;
-                const realW = computed.hasDryRun ? Math.max(2, slotW * 0.42) : Math.max(2, slotW * 0.62);
-                const dryW = Math.max(2, slotW * 0.42);
-                const bx = computed.hasDryRun ? cx - slotW * 0.44 : cx - realW / 2;
-
                 const pSaved = clampNonNegative(pt.proxy_saved);
                 const cSaved = clampNonNegative(pt.compile_saved);
                 const drSaved = clampNonNegative(pt.dry_run_saved);
 
-                const pH = (pSaved / computed.yMax) * PLOT_H;
-                const cH = (cSaved / computed.yMax) * PLOT_H;
-                const drH = (drSaved / computed.yMax) * PLOT_H;
-                const realTotal = pSaved + cSaved;
+                // Strictly separate side-by-side grouped bars (P1-01):
+                // NEVER stack compile_saved on proxy_saved and NEVER sum pSaved + cSaved.
+                const activeSeries: Array<{
+                  key: 'proxy' | 'compile' | 'dry-run';
+                  value: number;
+                  fill: string;
+                  opacity?: number;
+                }> = [
+                  { key: 'proxy', value: pSaved, fill: 'var(--accent-primary)' },
+                  ...(computed.hasCompile
+                    ? [{ key: 'compile' as const, value: cSaved, fill: 'var(--accent-cyan)' }]
+                    : []),
+                  ...(computed.hasDryRun
+                    ? [{ key: 'dry-run' as const, value: drSaved, fill: 'var(--status-warn)', opacity: 0.85 }]
+                    : []),
+                ];
+
+                const seriesCount = activeSeries.length;
+                const groupW = Math.min(slotW * 0.78, seriesCount * 28);
+                const gap = seriesCount > 1 ? Math.min(3, groupW * 0.08) : 0;
+                const barW = Math.max(2, (groupW - gap * (seriesCount - 1)) / seriesCount);
+                const groupStart = cx - groupW / 2;
 
                 return (
                   <g key={`bar-${idx}`}>
-                    {pH > 0 && (
-                      <rect
-                        x={bx.toFixed(1)}
-                        y={(BASE_BOTTOM - pH).toFixed(1)}
-                        width={realW.toFixed(1)}
-                        height={pH.toFixed(1)}
-                        rx={2}
-                        fill="var(--accent-primary)"
-                      />
-                    )}
-                    {cH > 0 && (
-                      <rect
-                        x={bx.toFixed(1)}
-                        y={(BASE_BOTTOM - pH - cH).toFixed(1)}
-                        width={realW.toFixed(1)}
-                        height={cH.toFixed(1)}
-                        rx={2}
-                        fill="var(--accent-cyan)"
-                      />
-                    )}
-                    {computed.hasDryRun && drH > 0 && (
-                      <rect
-                        x={(cx + slotW * 0.02).toFixed(1)}
-                        y={(BASE_BOTTOM - drH).toFixed(1)}
-                        width={dryW.toFixed(1)}
-                        height={drH.toFixed(1)}
-                        rx={2}
-                        fill="var(--status-warn)"
-                        opacity={0.85}
-                      />
-                    )}
-                    {computed.nonZeroCount <= 12 && realTotal > 0 && (
-                      <text
-                        x={(bx + realW / 2).toFixed(1)}
-                        y={Math.max(PAD.top + 10, BASE_BOTTOM - pH - cH - 5).toFixed(1)}
-                        textAnchor="middle"
-                        fill="var(--text-secondary)"
-                        fontSize="12"
-                        fontFamily="var(--font-mono)"
-                      >
-                        {formatCompactTokens(realTotal)}
-                      </text>
-                    )}
+                    {activeSeries.map((s, sIdx) => {
+                      const rawH = (s.value / computed.yMax) * PLOT_H;
+                      const barH = Math.min(PLOT_H, Math.max(0, rawH));
+                      if (barH <= 0) return null;
+                      const x = groupStart + sIdx * (barW + gap);
+                      const y = BASE_BOTTOM - barH;
+                      return (
+                        <g key={`${s.key}-${idx}`}>
+                          <rect
+                            data-series={s.key}
+                            x={x.toFixed(1)}
+                            y={y.toFixed(1)}
+                            width={barW.toFixed(1)}
+                            height={barH.toFixed(1)}
+                            rx={2}
+                            fill={s.fill}
+                            opacity={s.opacity}
+                          />
+                          {computed.nonZeroCount <= 12 && s.key === 'proxy' && s.value > 0 && (
+                            <text
+                              data-series-label="proxy"
+                              x={(x + barW / 2).toFixed(1)}
+                              y={Math.max(PAD.top + 10, y - 5).toFixed(1)}
+                              textAnchor="middle"
+                              fill="var(--text-secondary)"
+                              fontSize="12"
+                              fontFamily="var(--font-mono)"
+                            >
+                              {formatCompactTokens(s.value)}
+                            </text>
+                          )}
+                        </g>
+                      );
+                    })}
                   </g>
                 );
               })}
@@ -618,11 +632,11 @@ export default function SavingsChart({
               <span>已固定时段 {formatBucketTime(pinnedPoint.t, rangeKey, true)}</span>
             </span>
             <span className="text-[var(--text-secondary)]">
-              实省 <strong className="text-[var(--text-primary)]">{formatExactTokens(pinnedSaved)}</strong> tok
-              （代理 {formatExactTokens(pinnedProxySaved)} · 编译台 {formatExactTokens(pinnedCompileSaved)}）
+              代理实省 <strong className="text-[var(--text-primary)]">{formatExactTokens(pinnedProxySaved)}</strong> tok
+              {pinnedCompileSaved > 0 ? `（另：编译台缩减 ${formatExactTokens(pinnedCompileSaved)}）` : ''}
             </span>
             <span className="text-[var(--text-muted)]">
-              原始 {formatExactTokens(pinnedOrig)} → 实发 {formatExactTokens(pinnedSent)} · 压缩率{' '}
+              原始 {formatExactTokens(pinnedOrig)} → 实发 {formatExactTokens(pinnedSent)} · 全量节省{' '}
               <strong className="text-[var(--accent-cyan)]">{pinnedRatio.toFixed(1)}%</strong>
             </span>
             <span className="text-[var(--text-muted)]">

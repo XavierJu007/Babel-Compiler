@@ -27,9 +27,12 @@ export function formatSignedUsd(value: number, decimals = 4): string {
   return num < 0 ? `-$${fixed}` : `$${fixed}`;
 }
 
+/**
+ * Full-traffic proxy savings ratio for a single bucket (strictly proxy actual — never mixes compile workbench).
+ */
 export function computeBucketSavingsRatioPct(pt: SavingsPoint): number {
-  const saved = clampNonNegative(pt.proxy_saved) + clampNonNegative(pt.compile_saved);
-  const orig = clampNonNegative(pt.proxy_orig) + clampNonNegative(pt.compile_orig);
+  const saved = clampNonNegative(pt.proxy_saved);
+  const orig = clampNonNegative(pt.proxy_total_orig ?? pt.proxy_orig);
   if (orig <= 0) return 0;
   return Math.max(0, Math.min(100, (saved / orig) * 100));
 }
@@ -65,10 +68,6 @@ export function formatBucketTime(unixSec: number, rangeKey: string, forTooltip: 
   return forTooltip ? `${md} ${h0}` : md;
 }
 
-/**
- * Guarantees cumulative real vs dry-run end labels remain inside [minY, maxY]
- * and never collide with one another even when both hug baseBottom.
- */
 export function computeEndLabelPositions(
   rawRealY: number,
   rawDryY: number,
@@ -82,7 +81,6 @@ export function computeEndLabelPositions(
 
   if (Math.abs(dryY - realY) < minGap) {
     if (realY - minGap >= minY && realY >= maxY - minGap) {
-      // Near baseBottom: push realY up or dryY up so neither clips below maxY.
       if (dryY <= realY) {
         dryY = realY - minGap;
       } else {
@@ -112,7 +110,7 @@ export function clampTooltipLeft(
 
 export function describeBucketTooltip(
   pt: SavingsPoint,
-  cumSaved: number,
+  cumProxySaved: number,
   rangeKey: string,
   stepSeconds: number,
   consumerUsdPer1M = 0,
@@ -121,31 +119,36 @@ export function describeBucketTooltip(
   const step = Number(stepSeconds) || 60;
   const title = `${formatBucketTime(t0, rangeKey, true)} – ${formatBucketTime(t0 + step, rangeKey, rangeKey === '1h')}`;
   const proxySaved = clampNonNegative(pt.proxy_saved);
+  const proxyOrig = clampNonNegative(pt.proxy_total_orig ?? pt.proxy_orig);
   const compileSaved = clampNonNegative(pt.compile_saved);
-  const saved = proxySaved + compileSaved;
-  const orig = clampNonNegative(pt.proxy_orig) + clampNonNegative(pt.compile_orig);
   const drySaved = clampNonNegative(pt.dry_run_saved);
   const dryOrig = clampNonNegative(pt.dry_run_orig);
 
-  if (saved === 0 && drySaved === 0) {
-    return [title, '该时段无节省记录', `累计节省 ${formatExactTokens(cumSaved)} tok`];
+  if (proxySaved === 0 && proxyOrig === 0 && compileSaved === 0 && drySaved === 0) {
+    return [title, '该时段无代理流量记录', `累计代理实省 ${formatExactTokens(cumProxySaved)} tok`];
   }
 
   const lines = [title];
-  if (saved > 0) {
-    lines.push(
-      `实际节省 ${formatExactTokens(saved)} tok (代理 ${formatExactTokens(proxySaved)} · 编译台 ${formatExactTokens(compileSaved)})`,
-    );
-    if (orig > 0) {
-      const pct = (saved / orig) * 100;
-      const usdSuffix =
-        consumerUsdPer1M > 0 ? ` · 约 ${formatSignedUsd((saved * consumerUsdPer1M) / 1e6)}` : '';
+  if (proxyOrig > 0 || proxySaved > 0) {
+    const pct = proxyOrig > 0 ? (proxySaved / proxyOrig) * 100 : 0;
+    const usdVal =
+      typeof pt.net_saved_usd === 'number'
+        ? pt.net_saved_usd
+        : consumerUsdPer1M > 0
+          ? (proxySaved * consumerUsdPer1M) / 1e6
+          : 0;
+    const usdSuffix = usdVal !== 0 ? ` · 净省 ${formatSignedUsd(usdVal)}` : '';
+    lines.push(`实际代理节省 ${formatExactTokens(proxySaved)} tok（全量 ${pct.toFixed(1)}%${usdSuffix}）`);
+    if (proxyOrig > 0) {
       lines.push(
-        `原始 ${formatExactTokens(orig)} → 实发 ${formatExactTokens(Math.max(0, orig - saved))} · 压缩 ${pct.toFixed(1)}%${usdSuffix}`,
+        `代理原始 ${formatExactTokens(proxyOrig)} → 实发 ${formatExactTokens(Math.max(0, proxyOrig - proxySaved))}`,
       );
     }
   }
-  lines.push(`累计节省 ${formatExactTokens(cumSaved)} tok`);
+  lines.push(`累计代理实省 ${formatExactTokens(cumProxySaved)} tok`);
+  if (compileSaved > 0) {
+    lines.push(`编译台文本缩减 ${formatExactTokens(compileSaved)} tok（独立统计）`);
+  }
   if (drySaved > 0) {
     const suffix = dryOrig > 0 ? ` (${((drySaved / dryOrig) * 100).toFixed(1)}%)` : '';
     lines.push(`Dry-Run 潜在可省 ${formatExactTokens(drySaved)} tok${suffix}`);

@@ -5,12 +5,16 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AUTH_TOKEN_STORAGE_KEY, clearBabelAuthToken, fetchJSON } from '../../api/client';
 import App from '../../App';
+import { LOW_POWER_STORAGE_KEY } from '../../runtime/LowPowerContext';
 import { ToastProvider } from '../ui/ToastProvider';
 import AppShell, { SIDEBAR_COLLAPSED_KEY, type WorkspaceTabId } from './AppShell';
 
 const MOCK_HEALTHZ = {
   status: 'ok',
-  version: 'v0.99.0',
+  version: 'v2.0.0',
+  compiler_status: 'ready',
+  policy_mode: 'active',
+  strategy_preset: 'balanced',
   circuit: { state: 'CLOSED' },
   concurrency: { limit: 4, in_flight: 0 },
   adaptive_concurrency: {},
@@ -27,6 +31,7 @@ describe('AppShell & Design Guardrails', () => {
     localStorage.clear();
     clearBabelAuthToken();
     document.documentElement.removeAttribute('data-theme');
+    document.documentElement.removeAttribute('data-low-power');
     vi.restoreAllMocks();
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -40,22 +45,28 @@ describe('AppShell & Design Guardrails', () => {
     });
   });
 
-  it('defaults to night theme and switches between night, dark, and light themes', async () => {
+  it('defaults to night theme, switches themes, and toggles Low-Power Mode', async () => {
     render(<App />);
 
     await waitFor(() => {
       expect(document.documentElement.getAttribute('data-theme')).toBe('night');
     });
 
-    const darkBtn = screen.getByRole('button', { name: 'Dark' });
-    fireEvent.click(darkBtn);
+    fireEvent.click(screen.getByRole('button', { name: 'Dark' }));
     expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
     expect(localStorage.getItem('babel_theme')).toBe('dark');
 
-    const lightBtn = screen.getByRole('button', { name: 'Light' });
-    fireEvent.click(lightBtn);
+    fireEvent.click(screen.getByRole('button', { name: 'Light' }));
     expect(document.documentElement.getAttribute('data-theme')).toBe('light');
     expect(localStorage.getItem('babel_theme')).toBe('light');
+
+    // Low-Power Mode toggle persists and marks documentElement
+    const lowPowerBtn = screen.getByRole('button', { name: '切换低功耗模式' });
+    expect(lowPowerBtn).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(lowPowerBtn);
+    expect(lowPowerBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(document.documentElement.getAttribute('data-low-power')).toBe('true');
+    expect(localStorage.getItem(LOW_POWER_STORAGE_KEY)).toBe('1');
   });
 
   it('persists collapsible left rail state and supports vertical keyboard navigation', async () => {
@@ -124,14 +135,13 @@ describe('AppShell & Design Guardrails', () => {
     });
   });
 
-  it('opens CommandPalette with Cmd/Ctrl+K, closes immediately on Escape before focus settles, and switches workspaces', async () => {
+  it('opens CommandPalette with Cmd/Ctrl+K, closes immediately on Escape, and switches workspaces', async () => {
     render(<App />);
 
     fireEvent.keyDown(window, { key: 'k', metaKey: true });
     const dialog = await screen.findByRole('dialog', { name: '命令面板' });
     expect(dialog).toBeInTheDocument();
 
-    // Immediate Escape on window (before setTimeout focus moves into input) must close CommandPalette
     fireEvent.keyDown(window, { key: 'Escape' });
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: '命令面板' })).not.toBeInTheDocument();
@@ -142,14 +152,13 @@ describe('AppShell & Design Guardrails', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /前往 提示词编译/ }));
     await waitFor(() => {
-      expect(screen.getByRole('heading', { name: /提示词编译台/ })).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: '提示词编译台' })).toBeInTheDocument();
     });
   });
 
   it('toggles ShortcutsModal via ?, AppShell button, and CommandPalette while ignoring editable inputs', async () => {
     render(<App />);
 
-    // Typing ? inside an input must NOT open ShortcutsModal
     const inputEl = document.createElement('input');
     document.body.appendChild(inputEl);
     inputEl.focus();
@@ -157,7 +166,6 @@ describe('AppShell & Design Guardrails', () => {
     expect(screen.queryByRole('dialog', { name: '快捷键参考' })).not.toBeInTheDocument();
     inputEl.remove();
 
-    // Global ? opens ShortcutsModal portaled to body
     fireEvent.keyDown(window, { key: '?' });
     const shortcutsDialog = await screen.findByRole('dialog', { name: '快捷键参考' });
     expect(shortcutsDialog.parentElement?.parentElement).toBe(document.body);
@@ -167,7 +175,6 @@ describe('AppShell & Design Guardrails', () => {
       expect(screen.queryByRole('dialog', { name: '快捷键参考' })).not.toBeInTheDocument();
     });
 
-    // Trigger via rail button
     fireEvent.click(screen.getByRole('button', { name: '快捷键参考' }));
     await screen.findByRole('dialog', { name: '快捷键参考' });
     fireEvent.click(screen.getByRole('button', { name: '完成' }));
@@ -175,15 +182,15 @@ describe('AppShell & Design Guardrails', () => {
       expect(screen.queryByRole('dialog', { name: '快捷键参考' })).not.toBeInTheDocument();
     });
 
-    // Trigger via CommandPalette
     fireEvent.keyDown(window, { key: 'k', metaKey: true });
     await screen.findByRole('dialog', { name: '命令面板' });
     fireEvent.click(screen.getByRole('button', { name: /查看键盘快捷键指南/ }));
     await screen.findByRole('dialog', { name: '快捷键参考' });
   });
 
-  it('enforces zero-pill architectural geometry, light ok contrast, zero radial halos, and strict CSP', () => {
+  it('enforces zero-pill architectural geometry, light ok contrast, zero radial halos, strict CSP, and non-preloaded 3D config', () => {
     const html = readFileSync(resolve(process.cwd(), 'index.html'), 'utf-8');
+    const viteCfg = readFileSync(resolve(process.cwd(), 'vite.config.ts'), 'utf-8');
     const tokensCss = readFileSync(resolve(process.cwd(), 'src/styles/tokens.css'), 'utf-8');
     const globalsCss = readFileSync(resolve(process.cwd(), 'src/styles/globals.css'), 'utf-8');
     const statusTag = readFileSync(resolve(process.cwd(), 'src/components/ui/StatusTag.tsx'), 'utf-8');
@@ -197,6 +204,8 @@ describe('AppShell & Design Guardrails', () => {
     expect(globalsCss).not.toMatch(/https?:\/\//i);
     expect(tokensCss).not.toMatch(/9999px/);
     expect(tokensCss).toContain('--status-ok: #0f6b3d');
+    expect(viteCfg).toContain('modulePreload');
+    expect(viteCfg).toContain('resolveDependencies');
     expect(spotlightCard).not.toMatch(/radial-gradient/);
     expect(statusTag).not.toMatch(/rounded-full/);
     expect(confirmDialog).not.toMatch(/rounded-full|window\.confirm/);
@@ -204,15 +213,16 @@ describe('AppShell & Design Guardrails', () => {
     expect(shortcutsModal).not.toMatch(/rounded-full/);
   });
 
-  it('portals overlays above sticky chrome and removes stacking/pointer traps on main and canvas', async () => {
+  it('portals overlays above sticky chrome, keeps main free of z-10 trap, and omits background decorative 3D canvas', async () => {
     const { container } = render(<App />);
 
     const mainEl = container.querySelector('main');
     expect(mainEl).not.toBeNull();
     expect(mainEl?.className).not.toContain('z-10');
 
-    const canvasBackdrop = container.querySelector('[aria-hidden="true"].fixed');
-    expect(canvasBackdrop?.className).toContain('pointer-events-none');
+    // No decorative background 3D lattice canvas running inside AppShell
+    expect(container.querySelector('[data-lattice-mode="r3f-webgl"]')).toBeNull();
+    expect(container.querySelector('canvas')).toBeNull();
 
     fireEvent.keyDown(window, { key: 'k', metaKey: true });
     const dialog = await screen.findByRole('dialog', { name: '命令面板' });
@@ -245,12 +255,10 @@ describe('AppShell & Design Guardrails', () => {
     expect(alert).toHaveTextContent('视图渲染异常');
     expect(alert).toHaveTextContent('chart boom');
 
-    // Retry while fixed recovers current view
     shouldThrow = false;
     fireEvent.click(screen.getByRole('button', { name: '重试当前视图' }));
     expect(await screen.findByText('normal-view-insights')).toBeInTheDocument();
 
-    // Crash again on insights tab switch and recover via "返回透明代理"
     shouldThrow = true;
     fireEvent.click(screen.getByRole('tab', { name: '透明代理' }));
     expect(await screen.findByText('normal-view-proxy')).toBeInTheDocument();
@@ -291,19 +299,16 @@ describe('AppShell & Design Guardrails', () => {
     const lightSettingsBtn = await screen.findByRole('button', { name: '浅色 light' });
     fireEvent.click(lightSettingsBtn);
 
-    // AppShell sidebar button, logo PNG, and html data-theme must update immediately
     const sidebarLightBtn = screen.getByRole('button', { name: 'Light' });
     expect(sidebarLightBtn).toHaveAttribute('aria-pressed', 'true');
     expect(document.documentElement.getAttribute('data-theme')).toBe('light');
     const logos = screen.getAllByAltText('Babel Compiler');
     expect(logos.some((img) => img.getAttribute('src') === '/assets/babel-logo-light.png')).toBe(true);
 
-    // Sidebar Dark switch syncs SettingsView button aria-pressed
     fireEvent.click(screen.getByRole('button', { name: 'Dark' }));
     expect(screen.getByRole('button', { name: '暗黑 dark' })).toHaveAttribute('aria-pressed', 'true');
     expect(logos.some((img) => img.getAttribute('src') === '/assets/babel-logo-dark.png')).toBe(true);
 
-    // Open AuthBanner via 401, then unlock via SettingsView -> AuthBanner closes immediately
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(JSON.stringify({ detail: '需要令牌' }), {
         status: 401,
@@ -444,7 +449,8 @@ describe('AppShell & Design Guardrails', () => {
     expect((await screen.findAllByText('方案 main')).length).toBeGreaterThanOrEqual(2);
     expect(screen.getAllByText('熔断 OPEN').length).toBeGreaterThanOrEqual(2);
 
-    // Switch to backup in Settings and save -> AppShell rail & footer immediately show 方案 backup
+    // Expand 高级设置 to switch to backup profile and save
+    fireEvent.click(await screen.findByRole('button', { name: /高级设置/ }));
     fireEvent.change(await screen.findByLabelText('选择已有方案'), { target: { value: 'backup' } });
     fireEvent.click(screen.getByRole('button', { name: '保存并激活方案' }));
 
@@ -460,7 +466,6 @@ describe('AppShell & Design Guardrails', () => {
       expect(screen.getAllByText('熔断 CLOSED').length).toBeGreaterThanOrEqual(2);
     });
 
-    // External babel:health-refresh event also refreshes AppShell health immediately
     currentProfile = 'external';
     await act(async () => {
       window.dispatchEvent(new CustomEvent('babel:health-refresh'));

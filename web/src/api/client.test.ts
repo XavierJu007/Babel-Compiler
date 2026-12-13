@@ -440,4 +440,40 @@ describe('api/client', () => {
     expect(fetchPage).toHaveBeenCalledTimes(1);
     expect(fetchPage).toHaveBeenCalledWith(1, 1, controller.signal);
   });
+
+  it('sends v2 contract endpoints: protocol query param, decoupled 3 test endpoints, dry-run lab, and ledger', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      return new Response(JSON.stringify({ ok: true, status: 'ok' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    await apiClient.getLogs({ page: 2, page_size: 25, protocol: 'anthropic', filter: 'adopted' });
+    await apiClient.testUpstream({ protocol: 'openai', api_key: 'sk-temp' });
+    await apiClient.testCompiler({ profile_name: 'main' });
+    await apiClient.testProxy({ protocol: 'anthropic', dry_run: true });
+    await apiClient.getDryRunLab();
+    await apiClient.mutateDryRunLab({ action: 'enable_compression' });
+    await apiClient.getLedger('7d');
+
+    const urls = fetchMock.mock.calls.map((c) => String(c[0]));
+    expect(urls[0]).toContain('/api/logs?');
+    expect(urls[0]).toContain('protocol=anthropic');
+    expect(urls[0]).toContain('filter=adopted');
+    expect(urls[1]).toBe('/api/test/upstream');
+    expect(urls[2]).toBe('/api/test/compiler');
+    expect(urls[3]).toBe('/api/test/proxy');
+    expect(urls[4]).toBe('/api/dry-run/lab');
+    expect(urls[5]).toBe('/api/dry-run/lab');
+    expect(urls[6]).toBe('/api/ledger?range=7d');
+
+    const upstreamInit = fetchMock.mock.calls[1]?.[1];
+    expect(upstreamInit?.method).toBe('POST');
+    expect(JSON.parse(String(upstreamInit?.body))).toEqual({ protocol: 'openai', api_key: 'sk-temp' });
+
+    const labMutInit = fetchMock.mock.calls[5]?.[1];
+    expect(labMutInit?.method).toBe('POST');
+    expect(JSON.parse(String(labMutInit?.body))).toEqual({ action: 'enable_compression' });
+  });
 });

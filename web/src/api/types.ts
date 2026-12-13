@@ -5,6 +5,44 @@ export type ValidationMode = 'compare' | 'blind';
 export type CompileStrategy = 'auto' | 'local' | 'deep';
 export type ToolResultDistillMode = 'off' | 'epoch' | 'aggressive';
 export type SavingsRange = '1h' | '24h' | '7d';
+export type StrategyPresetId = 'local_only' | 'balanced' | 'custom';
+export type CompilerRuntimeStatus = 'ready' | 'local_only' | 'unconfigured' | 'circuit_open';
+export type PolicyMode = 'active' | 'dry_run';
+export type MeteringPrecision = 'exact' | 'estimated' | 'mixed';
+export type ProxyProtocolId = 'openai' | 'anthropic' | 'gemini';
+
+export interface UpstreamProfileSummary {
+  openai_url: string;
+  anthropic_url: string;
+  gemini_url: string;
+  fallback_url: string;
+  configured_protocols: string[];
+  consumer_input_usd_per_1m: number;
+  cache_read_discount: number;
+}
+
+export interface CompilerProfileSummary {
+  name: string;
+  base_url: string;
+  model: string;
+  configured: boolean;
+  validation_mode: ValidationMode | string;
+  reader_profile: string;
+  audit_profile: string;
+  fallback_profile: string;
+  disable_thinking: boolean;
+  reasoning_effort: string;
+  compiler_input_usd_per_1m: number;
+  compiler_output_usd_per_1m: number;
+}
+
+export interface StrategyPresetOption {
+  id: StrategyPresetId;
+  label: string;
+  description: string;
+  recommended?: boolean;
+  policy?: Partial<ProxySpeedSummary>;
+}
 
 export interface SafeProfile {
   name: string;
@@ -27,6 +65,9 @@ export interface SafeProfile {
   compiler_output_usd_per_1m: number;
   consumer_input_usd_per_1m: number;
   cache_read_discount: number;
+  strategy_preset?: StrategyPresetId | string;
+  upstream_profile?: UpstreamProfileSummary;
+  compiler_profile?: CompilerProfileSummary;
 }
 
 export interface ConfigResponse {
@@ -38,6 +79,7 @@ export interface ConfigResponse {
   profiles: Record<string, SafeProfile>;
   token_encodings: string[];
   validation_modes: string[];
+  strategy_presets?: StrategyPresetOption[];
 }
 
 export interface ConfigSaveRequest {
@@ -62,6 +104,7 @@ export interface ConfigSaveRequest {
   consumer_input_usd_per_1m?: number;
   cache_read_discount?: number;
   proxy_history_distill?: boolean | string;
+  strategy_preset?: StrategyPresetId;
 }
 
 export interface ConfigMutationResponse {
@@ -84,6 +127,7 @@ export interface ConfigTestRequest {
 
 export interface ProbeResult {
   ok: boolean;
+  test_kind?: 'compiler' | string;
   detail: string;
   hint?: string;
   latency_ms: number;
@@ -91,6 +135,69 @@ export interface ProbeResult {
   target_url: string;
   model: string;
   provider_model?: string;
+}
+
+export interface TestUpstreamRequest {
+  protocol: ProxyProtocolId;
+  upstream_url?: string;
+  api_key?: string;
+  model?: string;
+  profile_name?: string;
+}
+
+export interface TestUpstreamResponse {
+  ok: boolean;
+  test_kind: 'upstream' | string;
+  protocol: ProxyProtocolId | string;
+  configured: boolean;
+  reachable: boolean;
+  auth_checked: boolean;
+  status_code?: number;
+  latency_ms: number;
+  target_url: string;
+  model?: string;
+  detail: string;
+  hint?: string;
+}
+
+export interface TestProxyRequest {
+  protocol: ProxyProtocolId;
+  upstream_url?: string;
+  upstream_api_key?: string;
+  model?: string;
+  profile_name?: string;
+  sample_text?: string;
+  dry_run?: boolean;
+}
+
+export interface StageTiming {
+  name: string;
+  label: string;
+  status: 'ok' | 'skipped' | 'failed' | 'fallback' | string;
+  duration_ms: number;
+  detail?: string;
+}
+
+export interface TestProxyResponse {
+  ok: boolean;
+  test_kind: 'proxy' | string;
+  protocol: ProxyProtocolId | string;
+  upstream_configured: boolean;
+  upstream_forwarded: boolean;
+  upstream_status?: number;
+  target_url: string;
+  model?: string;
+  decision: string;
+  reason_code?: string;
+  reason_label?: string;
+  original_tokens: number;
+  compiled_tokens: number;
+  saved_tokens: number;
+  savings_pct: number;
+  latency_ms: number;
+  stages?: StageTiming[];
+  detail: string;
+  hint?: string;
 }
 
 export interface DomainSuggestion {
@@ -410,6 +517,20 @@ export interface ProxyROISummary {
   token_encoding: string;
   measurement_kind: 'estimated' | 'exact' | string;
   pricing_disclaimer: string;
+  // v1.8.1 / v1.9.0 honest telemetry additions
+  proxy_full_orig_tokens?: number;
+  proxy_full_sent_tokens?: number;
+  proxy_adopted_orig_tokens?: number;
+  full_traffic_savings_rate_pct?: number;
+  hit_only_compression_rate_pct?: number;
+  passthrough_ratio_pct?: number;
+  compiler_cost_ratio_pct?: number;
+  validator_input_tokens?: number;
+  validator_output_tokens?: number;
+  validator_cost_usd?: number;
+  total_overhead_cost_usd?: number;
+  metering_precision?: MeteringPrecision | string;
+  pricing_snapshot_basis?: string;
 }
 
 export interface ProxyBreakdown {
@@ -417,14 +538,46 @@ export interface ProxyBreakdown {
   by_protocol: Record<string, { requests: number; saved_tokens: number }>;
 }
 
+export interface PricingSnapshot {
+  consumer_input_usd_per_1m: number;
+  compiler_input_usd_per_1m: number;
+  compiler_output_usd_per_1m: number;
+  cache_read_discount: number;
+}
+
+export interface RequestMetering {
+  original_tokens: number;
+  sent_tokens: number;
+  saved_tokens: number;
+  compiler_input_tokens: number;
+  compiler_output_tokens: number;
+  validator_input_tokens: number;
+  validator_output_tokens: number;
+  precision: 'exact' | 'estimated' | string;
+  pricing_snapshot?: PricingSnapshot;
+  gross_saved_usd: number;
+  compiler_cost_usd: number;
+  validator_cost_usd: number;
+  net_saved_usd: number;
+}
+
 export interface ProxyLog {
   id: string;
+  request_id?: string;
   timestamp: string;
   protocol: string;
+  client_name?: string;
+  upstream_model?: string;
   dialect: string;
   domains?: string[];
   decision?: string;
   reason?: string;
+  reason_code?: string;
+  reason_label?: string;
+  reason_detail?: string;
+  why_adopted?: string[];
+  stages?: StageTiming[];
+  metering?: RequestMetering;
   role: string;
   original: string;
   compiled: string;
@@ -474,9 +627,71 @@ export interface ProxySetupInfo {
   upstream_url: string;
   compiler_url: string;
   fallback_profile: string;
+  upstream_profile?: UpstreamProfileSummary;
+  compiler_profile?: CompilerProfileSummary;
+}
+
+export interface DryRunLabSummary {
+  active: boolean;
+  session_id: string;
+  started_at?: string;
+  elapsed_sec: number;
+  observed_requests: number;
+  would_adopt_requests: number;
+  total_orig_tokens: number;
+  potential_saved_tokens: number;
+  potential_savings_rate_pct: number;
+  estimated_compiler_cost_usd: number;
+  estimated_net_saved_usd: number;
+}
+
+export interface DryRunStrategyComparison {
+  strategy: 'local_only' | 'balanced' | 'deep' | string;
+  label: string;
+  potential_saved_tokens: number;
+  potential_savings_rate_pct: number;
+  estimated_overhead: 'low' | 'medium' | 'high' | string;
+  estimated_compiler_cost_usd: number;
+  basis?: string;
+}
+
+export interface DryRunSample {
+  id: string;
+  timestamp: string;
+  protocol: string;
+  client_name?: string;
+  model?: string;
+  orig_tokens: number;
+  candidate_tokens: number;
+  potential_saved_tokens: number;
+  savings_pct: number;
+  local_saved_tokens: number;
+  reason_code: string;
+  reason_label: string;
+}
+
+export interface DryRunLabResponse extends DryRunLabSummary {
+  note?: string;
+  strategy_comparison: DryRunStrategyComparison[];
+  recent_samples: DryRunSample[];
+}
+
+export interface DryRunLabActionRequest {
+  action: 'start' | 'reset' | 'stop' | 'enable_compression';
+}
+
+export interface DryRunLabActionResponse {
+  status: string;
+  lab: DryRunLabResponse;
+  proxy_speed: ProxySpeedSummary;
 }
 
 export interface ProxyLogsResponse {
+  server_time_unix?: number;
+  compiler_status?: CompilerRuntimeStatus | string;
+  policy_mode?: PolicyMode | string;
+  strategy_preset?: StrategyPresetId | string;
+  dry_run_lab?: DryRunLabSummary;
   redact_enabled: boolean;
   circuit: CircuitStatus;
   fallback_circuit?: CircuitStatus;
@@ -494,6 +709,7 @@ export interface ProxyLogsResponse {
 
 export interface ProxyPolicyPatch {
   dry_run?: boolean;
+  strategy_preset?: StrategyPresetId;
   skip_cache_control?: boolean;
   compress_developer?: boolean;
   compress_tool_results?: boolean;
@@ -522,11 +738,14 @@ export interface ProxyLogActionResponse {
 
 export interface AuditHistoryEntry {
   id: string;
+  request_id?: string;
   created_at: string;
   unix_ts: number;
   timestamp: string;
   source: 'proxy' | 'compile' | string;
   protocol: string;
+  client_name?: string;
+  upstream_model?: string;
   role: string;
   decision: string;
   strategy?: string;
@@ -539,6 +758,12 @@ export interface AuditHistoryEntry {
   domains?: string[];
   ratio?: string;
   reason?: string;
+  reason_code?: string;
+  reason_label?: string;
+  reason_detail?: string;
+  why_adopted?: string[];
+  stages?: StageTiming[];
+  metering?: RequestMetering;
   original_tokens?: number;
   compiled_tokens?: number;
   saved_tokens?: number;
@@ -599,17 +824,141 @@ export interface SavingsPoint {
   dry_run_orig: number;
   dry_run_saved: number;
   events: number;
+  // v1.8.1 / v1.9.0 full-traffic & ledger fields
+  proxy_total_orig?: number;
+  proxy_total_sent?: number;
+  proxy_adopted_orig?: number;
+  proxy_requests?: number;
+  proxy_adopted_requests?: number;
+  proxy_passthrough_requests?: number;
+  gross_saved_usd?: number;
+  compiler_cost_usd?: number;
+  validator_cost_usd?: number;
+  net_saved_usd?: number;
 }
 
 export interface SavingsTotals {
   orig_tokens: number;
   saved_tokens: number;
   ratio_pct: number;
+  proxy_orig?: number;
+  proxy_adopted_orig?: number;
   proxy_saved: number;
+  hit_only_ratio_pct?: number;
+  compile_orig?: number;
   compile_saved: number;
   dry_run_orig: number;
   dry_run_saved: number;
   events: number;
+}
+
+export interface ProxyActualMetrics {
+  requests: number;
+  adopted_requests: number;
+  passthrough_requests: number;
+  total_orig_tokens: number;
+  total_sent_tokens: number;
+  adopted_orig_tokens: number;
+  saved_tokens: number;
+  full_traffic_savings_rate_pct: number;
+  hit_only_compression_rate_pct: number;
+  passthrough_ratio_pct: number;
+}
+
+export interface CompilerWorkbenchMetrics {
+  events: number;
+  orig_tokens: number;
+  compiled_tokens: number;
+  reduced_tokens: number;
+  avg_reduction_pct: number;
+}
+
+export interface DryRunPotentialMetrics {
+  requests: number;
+  would_adopt_requests: number;
+  orig_tokens: number;
+  potential_saved_tokens: number;
+  potential_savings_rate_pct: number;
+  estimated_compiler_cost_usd: number;
+}
+
+export interface NetSavingsLedgerSummary {
+  original_estimated_cost_usd: number;
+  proxy_gross_saved_usd: number;
+  compiler_cost_usd: number;
+  validator_cost_usd: number;
+  net_saved_usd: number;
+  net_cost_reduction_pct: number;
+  compiler_cost_ratio_pct: number;
+  upstream_cache_saved_usd: number;
+  metering_precision: MeteringPrecision | string;
+  pricing_snapshot_applied: boolean;
+  pricing_configured: boolean;
+  currency: string;
+}
+
+export interface SavingsClientBreakdownRow {
+  key: string;
+  requests: number;
+  adopted_requests: number;
+  orig_tokens: number;
+  saved_tokens: number;
+  savings_rate_pct: number;
+  net_saved_usd: number;
+}
+
+export interface SavingsModelBreakdownRow {
+  key: string;
+  requests: number;
+  adopted_requests: number;
+  orig_tokens: number;
+  saved_tokens: number;
+  savings_rate_pct: number;
+  gross_saved_usd: number;
+  compiler_cost_usd: number;
+  validator_cost_usd: number;
+  net_saved_usd: number;
+}
+
+export interface SavingsStrategyBreakdownRow {
+  key: string;
+  requests: number;
+  orig_tokens: number;
+  saved_tokens: number;
+  savings_rate_pct: number;
+}
+
+export interface SavingsBucketStat {
+  requests: number;
+  orig_tokens: number;
+  saved_tokens: number;
+}
+
+export interface SavingsBreakdowns {
+  by_client?: SavingsClientBreakdownRow[];
+  by_upstream_model?: SavingsModelBreakdownRow[];
+  by_strategy?: SavingsStrategyBreakdownRow[];
+  by_compression_source?: {
+    local: SavingsBucketStat;
+    llm: SavingsBucketStat;
+    passthrough: SavingsBucketStat;
+  };
+  by_cache_status?: {
+    cache_hit: SavingsBucketStat;
+    recompiled: SavingsBucketStat;
+  };
+  by_metering?: {
+    exact_requests: number;
+    estimated_requests: number;
+  };
+}
+
+export interface WhyNotCompressedItem {
+  code: string;
+  label: string;
+  count: number;
+  share_pct: number;
+  orig_tokens: number;
 }
 
 export interface SavingsSeries {
@@ -620,11 +969,72 @@ export interface SavingsSeries {
   points: SavingsPoint[];
   totals: SavingsTotals;
   note: string;
+  // v1.8.1 / v1.9.0 honest separated metrics
+  proxy_actual?: ProxyActualMetrics;
+  compiler_workbench?: CompilerWorkbenchMetrics;
+  dry_run_potential?: DryRunPotentialMetrics;
+  net_savings?: NetSavingsLedgerSummary;
+  breakdowns?: SavingsBreakdowns;
+  why_not_compressed?: WhyNotCompressedItem[];
+}
+
+export interface LedgerEntry {
+  id: string;
+  request_id?: string;
+  unix_ts?: number;
+  timestamp: string;
+  protocol: string;
+  client_name?: string;
+  upstream_model?: string;
+  strategy?: string;
+  decision: string;
+  outcome?: string;
+  mode?: string;
+  compression_source?: string;
+  upstream_ok?: boolean;
+  exact_metering?: boolean;
+  reason_code?: string;
+  original_tokens: number;
+  sent_tokens: number;
+  saved_tokens: number;
+  original_cost_usd?: number;
+  gross_saved_usd: number;
+  compiler_cost_usd: number;
+  validator_cost_usd: number;
+  upstream_cache_saved_usd?: number;
+  net_saved_usd: number;
+  precision?: 'exact' | 'estimated' | string;
+}
+
+export interface LedgerResponse {
+  range: SavingsRange | string;
+  summary: NetSavingsLedgerSummary;
+  proxy_actual?: ProxyActualMetrics;
+  compiler_workbench?: CompilerWorkbenchMetrics;
+  dry_run_potential?: DryRunPotentialMetrics;
+  breakdowns: SavingsBreakdowns;
+  why_not_compressed: WhyNotCompressedItem[];
+  recent_entries: LedgerEntry[];
+}
+
+export interface ListenContext {
+  addr: string;
+  mode: 'loopback' | 'lan' | string;
+  port?: number | string;
+  public_url?: string;
+  is_custom_port?: boolean;
+  lan_urls?: string[];
+  recommended_wrap_prefix?: string;
+  recommended_doctor_cmd?: string;
 }
 
 export interface HealthResponse {
   status: string;
   version: string;
+  server_time_unix?: number;
+  compiler_status?: CompilerRuntimeStatus | string;
+  policy_mode?: PolicyMode | string;
+  strategy_preset?: StrategyPresetId | string;
   circuit: CircuitStatus;
   concurrency: ConcurrencyStatus;
   adaptive_concurrency: AdaptiveConcurrencyStatus;
@@ -632,6 +1042,9 @@ export interface HealthResponse {
   metrics: ProxyMetrics;
   roi: ProxyROISummary;
   breakdown: ProxyBreakdown;
+  upstream_profile?: UpstreamProfileSummary;
+  compiler_profile?: CompilerProfileSummary;
+  dry_run_lab?: DryRunLabSummary;
   profile: {
     name: string;
     model: string;
@@ -652,11 +1065,7 @@ export interface HealthResponse {
     entries: number;
     bytes: number;
   };
-  listen?: {
-    addr: string;
-    mode: 'loopback' | 'lan' | string;
-    lan_urls?: string[];
-  };
+  listen?: ListenContext;
 }
 
 export interface ShutdownResponse {
