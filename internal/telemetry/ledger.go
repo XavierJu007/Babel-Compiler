@@ -6,50 +6,74 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	LedgerSchemaVersion      = "ledger-v1"
+	LedgerSchemaVersion      = "ledger-v2"
+	LedgerSchemaVersionV1    = "ledger-v1"
 	DefaultLedgerRetention   = 7*24*time.Hour + time.Hour
 	DefaultMaxLedgerEntries  = 100000
+	DefaultMaxModelCalls     = 200000
 	DefaultMaxCompileEntries = 20000
+	maxRollupMinutes         = 10240
 )
 
 // LedgerEntry is a single immutable cost-accounting record with request-time pricing snapshot.
 type LedgerEntry struct {
-	RequestID                   string          `json:"request_id"`
-	UnixTS                      int64           `json:"unix_ts"`
-	Protocol                    string          `json:"protocol"`
-	ClientName                  string          `json:"client_name"`
-	Profile                     string          `json:"profile,omitempty"`
-	UpstreamModel               string          `json:"upstream_model"`
-	Outcome                     string          `json:"outcome"`
-	Mode                        string          `json:"mode"` // live | dry_run
-	Strategy                    string          `json:"strategy"`
-	CompressionSource           string          `json:"compression_source"` // local | llm | passthrough
-	CacheHit                    bool            `json:"cache_hit,omitempty"`
-	UpstreamOK                  bool            `json:"upstream_ok"`
-	ReasonCode                  ReasonCode      `json:"reason_code"`
-	ReasonLabel                 string          `json:"reason_label"`
-	OriginalTokens              int64           `json:"original_tokens"`
-	SentTokens                  int64           `json:"sent_tokens"`
-	SavedTokens                 int64           `json:"saved_tokens"`
-	UpstreamCachedTokens        int64           `json:"upstream_cached_tokens,omitempty"`
-	CompilerInputTokens         int64           `json:"compiler_input_tokens,omitempty"`
-	CompilerOutputTokens        int64           `json:"compiler_output_tokens,omitempty"`
-	ValidatorInputTokens        int64           `json:"validator_input_tokens,omitempty"`
-	ValidatorOutputTokens       int64           `json:"validator_output_tokens,omitempty"`
-	ExactMetering               bool            `json:"exact_metering"`
-	PricingSnapshot             PricingSnapshot `json:"pricing_snapshot"`
-	OriginalCostUSD             float64         `json:"original_cost_usd"`
-	GrossSavedUSD               float64         `json:"gross_saved_usd"`
-	CompilerCostUSD             float64         `json:"compiler_cost_usd"`
-	ValidatorCostUSD            float64         `json:"validator_cost_usd"`
-	UpstreamCacheSavedUSD       float64         `json:"upstream_cache_saved_usd"`
-	NetSavedUSD                 float64         `json:"net_saved_usd"`
+	RequestID             string          `json:"request_id"`
+	UnixTS                int64           `json:"unix_ts"`
+	Protocol              string          `json:"protocol"`
+	ClientName            string          `json:"client_name"`
+	Profile               string          `json:"profile,omitempty"`
+	UpstreamModel         string          `json:"upstream_model"`
+	Outcome               string          `json:"outcome"`
+	Mode                  string          `json:"mode"` // live | dry_run
+	Strategy              string          `json:"strategy"`
+	CompressionSource     string          `json:"compression_source"` // local | llm | passthrough
+	CacheHit              bool            `json:"cache_hit,omitempty"`
+	Unmetered             bool            `json:"unmetered,omitempty"`
+	UpstreamOK            bool            `json:"upstream_ok"`
+	ReasonCode            ReasonCode      `json:"reason_code"`
+	ReasonLabel           string          `json:"reason_label,omitempty"`
+	OriginalTokens        int64           `json:"original_tokens"`
+	SentTokens            int64           `json:"sent_tokens"`
+	SavedTokens           int64           `json:"saved_tokens"`
+	UpstreamCachedTokens  int64           `json:"upstream_cached_tokens,omitempty"`
+	CompilerInputTokens   int64           `json:"compiler_input_tokens,omitempty"`
+	CompilerOutputTokens  int64           `json:"compiler_output_tokens,omitempty"`
+	ValidatorInputTokens  int64           `json:"validator_input_tokens,omitempty"`
+	ValidatorOutputTokens int64           `json:"validator_output_tokens,omitempty"`
+	ModelCallsAccounted   bool            `json:"model_calls_accounted,omitempty"`
+	ExactMetering         bool            `json:"exact_metering,omitempty"`
+	MeteringQuality       MeteringQuality `json:"metering_quality,omitempty"`
+	PricingBasis          string          `json:"pricing_basis,omitempty"`
+	PricingSnapshot       PricingSnapshot `json:"pricing_snapshot"`
+	OriginalCostUSD       float64         `json:"original_cost_usd,omitempty"`
+	GrossSavedUSD         float64         `json:"gross_saved_usd,omitempty"`
+	CompilerCostUSD       float64         `json:"compiler_cost_usd,omitempty"`
+	ValidatorCostUSD      float64         `json:"validator_cost_usd,omitempty"`
+	UpstreamCacheSavedUSD float64         `json:"upstream_cache_saved_usd,omitempty"`
+	NetSavedUSD           float64         `json:"net_saved_usd,omitempty"`
+}
+
+// ModelCallEntry persists an independent Babel-side model invocation cost record.
+type ModelCallEntry struct {
+	CallID       string           `json:"call_id"`
+	RequestID    string           `json:"request_id,omitempty"`
+	JobID        string           `json:"job_id,omitempty"`
+	UnixTS       int64            `json:"unix_ts"`
+	Purpose      ModelCallPurpose `json:"purpose"`
+	Profile      string           `json:"profile,omitempty"`
+	Model        string           `json:"model,omitempty"`
+	InputTokens  int64            `json:"input_tokens"`
+	OutputTokens int64            `json:"output_tokens"`
+	Pricing      PricingSnapshot  `json:"pricing"`
+	CostUSD      float64          `json:"cost_usd"`
+	PricingBasis string           `json:"pricing_basis,omitempty"`
 }
 
 // CompileLedgerEntry stores manual workbench runs separately from proxy traffic.
@@ -61,7 +85,21 @@ type CompileLedgerEntry struct {
 	ExactMetering  bool  `json:"exact_metering,omitempty"`
 }
 
-// ProxyActualMetrics represents strictly realized proxy savings across ALL completed requests.
+// LedgerCoverage exposes explicit completeness and metering coverage metadata for a window.
+type LedgerCoverage struct {
+	RequestedStart       int64   `json:"requested_start"`
+	EffectiveStart       int64   `json:"effective_start"`
+	EffectiveEnd         int64   `json:"effective_end"`
+	Complete             bool    `json:"complete"`
+	DroppedEntries       int64   `json:"dropped_entries"`
+	TotalProxyRequests   int64   `json:"total_proxy_requests"`
+	MeteredRequests      int64   `json:"metered_requests"`
+	UnmeteredRequests    int64   `json:"unmetered_requests"`
+	MeteringCoveragePct  float64 `json:"metering_coverage_pct"`
+	ContainsLegacyV1Data bool    `json:"contains_legacy_v1_data"`
+}
+
+// ProxyActualMetrics represents strictly realized proxy savings across ALL metered completed requests.
 type ProxyActualMetrics struct {
 	Requests                  int64   `json:"requests"`
 	AdoptedRequests           int64   `json:"adopted_requests"`
@@ -94,20 +132,24 @@ type DryRunPotentialMetrics struct {
 	EstimatedCompilerCostUSD float64 `json:"estimated_compiler_cost_usd"`
 }
 
-// NetSavingsMetrics is the USD cost waterfall built strictly from request-time pricing snapshots.
+// NetSavingsMetrics is the USD cost waterfall built strictly from request-time & model-call snapshots.
 type NetSavingsMetrics struct {
-	OriginalEstimatedCostUSD float64 `json:"original_estimated_cost_usd"`
-	ProxyGrossSavedUSD       float64 `json:"proxy_gross_saved_usd"`
-	CompilerCostUSD          float64 `json:"compiler_cost_usd"`
-	ValidatorCostUSD         float64 `json:"validator_cost_usd"`
-	NetSavedUSD              float64 `json:"net_saved_usd"`
-	NetCostReductionPct      float64 `json:"net_cost_reduction_pct"`
-	CompilerCostRatioPct     float64 `json:"compiler_cost_ratio_pct"`
-	UpstreamCacheSavedUSD    float64 `json:"upstream_cache_saved_usd"`
-	MeteringPrecision        string  `json:"metering_precision"` // exact | estimated | mixed
-	PricingSnapshotApplied   bool    `json:"pricing_snapshot_applied"`
-	PricingConfigured        bool    `json:"pricing_configured"`
-	Currency                 string  `json:"currency"`
+	OriginalEstimatedCostUSD float64                `json:"original_estimated_cost_usd"`
+	ProxyGrossSavedUSD       float64                `json:"proxy_gross_saved_usd"`
+	CompilerCostUSD          float64                `json:"compiler_cost_usd"`
+	ValidatorCostUSD         float64                `json:"validator_cost_usd"`
+	TotalOperatingCostUSD    float64                `json:"total_operating_cost_usd"`
+	CostBreakdown            OperatingCostBreakdown `json:"cost_breakdown"`
+	NetSavedUSD              float64                `json:"net_saved_usd"`
+	NetCostReductionPct      float64                `json:"net_cost_reduction_pct"`
+	CompilerCostRatioPct     float64                `json:"compiler_cost_ratio_pct"`
+	UpstreamCacheSavedUSD    float64                `json:"upstream_cache_saved_usd"`
+	MeteringPrecision        string                 `json:"metering_precision"` // exact | estimated | mixed
+	MeteringQuality          MeteringQuality        `json:"metering_quality"`
+	PricingBasis             string                 `json:"pricing_basis"` // model_snapshot | profile_estimate | mixed | unknown
+	PricingSnapshotApplied   bool                   `json:"pricing_snapshot_applied"`
+	PricingConfigured        bool                   `json:"pricing_configured"`
+	Currency                 string                 `json:"currency"`
 }
 
 // ClientBreakdownRow summarizes savings per detected client.
@@ -211,12 +253,13 @@ type SeriesPoint struct {
 	NetSavedUSD              float64 `json:"net_saved_usd"`
 }
 
-// LedgerReport aggregates the 4 independent metrics, time series, breakdowns, and reason distribution.
+// LedgerReport aggregates the 4 independent metrics, time series, breakdowns, coverage, and reason distribution.
 type LedgerReport struct {
 	Range             string                   `json:"range"`
 	StepSeconds       int64                    `json:"step_seconds"`
 	Start             int64                    `json:"start"`
 	End               int64                    `json:"end"`
+	Coverage          LedgerCoverage           `json:"coverage"`
 	Points            []SeriesPoint            `json:"points"`
 	ProxyActual       ProxyActualMetrics       `json:"proxy_actual"`
 	CompilerWorkbench CompilerWorkbenchMetrics `json:"compiler_workbench"`
@@ -227,21 +270,106 @@ type LedgerReport struct {
 	RecentEntries     []LedgerEntry            `json:"recent_entries,omitempty"`
 }
 
+// LedgerTotals holds reconciled all-time ledger totals (including rolled-up buckets & ModelCallCompleted).
+type LedgerTotals struct {
+	FullOrigTokens        int64
+	FullSentTokens        int64
+	AdoptedOrigTokens     int64
+	AdoptedSavedTokens    int64
+	ProxyRequests         int64
+	AdoptedRequests       int64
+	PassthroughRequests   int64
+	UnmeteredRequests     int64
+	CompilerCalls         int64
+	ValidatorCalls        int64
+	CompilerIn            int64
+	CompilerOut           int64
+	ValidatorIn           int64
+	ValidatorOut          int64
+	GrossSavedUSD         float64
+	CompilerCostUSD       float64
+	ValidatorCostUSD      float64
+	UpstreamCacheSavedUSD float64
+	CostBreakdown         OperatingCostBreakdown
+	ExactCount            int64
+	EstimatedCount        int64
+	MeteringQuality       MeteringQuality
+	PricingBasis          string
+	AnyPricing            bool
+	HasData               bool
+}
+
+// LedgerRollupBucket preserves full reconciled totals and breakdowns for evicted raw entries
+// when raw ledger capacity is exceeded, so 7d tokens, USD, and breakdowns never diverge.
+type LedgerRollupBucket struct {
+	DroppedEntries              int64                         `json:"dropped_entries,omitempty"`
+	ProxyRequests               int64                         `json:"proxy_requests,omitempty"`
+	AdoptedRequests             int64                         `json:"adopted_requests,omitempty"`
+	PassthroughRequests         int64                         `json:"passthrough_requests,omitempty"`
+	UnmeteredRequests           int64                         `json:"unmetered_requests,omitempty"`
+	TotalOrigTokens             int64                         `json:"total_orig_tokens,omitempty"`
+	TotalSentTokens             int64                         `json:"total_sent_tokens,omitempty"`
+	AdoptedOrigTokens           int64                         `json:"adopted_orig_tokens,omitempty"`
+	SavedTokens                 int64                         `json:"saved_tokens,omitempty"`
+	DryRunRequests              int64                         `json:"dry_run_requests,omitempty"`
+	DryRunWouldAdopt            int64                         `json:"dry_run_would_adopt,omitempty"`
+	DryRunOrigTokens            int64                         `json:"dry_run_orig_tokens,omitempty"`
+	DryRunSavedTokens           int64                         `json:"dry_run_saved_tokens,omitempty"`
+	DryRunCostUSD               float64                       `json:"dry_run_cost_usd,omitempty"`
+	CompilerCalls               int64                         `json:"compiler_calls,omitempty"`
+	ValidatorCalls              int64                         `json:"validator_calls,omitempty"`
+	CompilerIn                  int64                         `json:"compiler_in,omitempty"`
+	CompilerOut                 int64                         `json:"compiler_out,omitempty"`
+	ValidatorIn                 int64                         `json:"validator_in,omitempty"`
+	ValidatorOut                int64                         `json:"validator_out,omitempty"`
+	OrigCostUSD                 float64                       `json:"orig_cost_usd,omitempty"`
+	GrossSavedUSD               float64                       `json:"gross_saved_usd,omitempty"`
+	CompilerCostUSD             float64                       `json:"compiler_cost_usd,omitempty"`
+	ValidatorCostUSD            float64                       `json:"validator_cost_usd,omitempty"`
+	UpstreamCacheSavedUSD       float64                       `json:"upstream_cache_saved_usd,omitempty"`
+	CostBreakdown               OperatingCostBreakdown        `json:"cost_breakdown,omitempty"`
+	AnyPricing                  bool                          `json:"any_pricing,omitempty"`
+	ExactRequests               int64                         `json:"exact_requests,omitempty"`
+	EstimatedRequests           int64                         `json:"estimated_requests,omitempty"`
+	OrigProviderCount           int64                         `json:"orig_provider_count,omitempty"`
+	OrigTokenizerCount          int64                         `json:"orig_tokenizer_count,omitempty"`
+	OrigHeuristicCount          int64                         `json:"orig_heuristic_count,omitempty"`
+	SentProviderCount           int64                         `json:"sent_provider_count,omitempty"`
+	SentTokenizerCount          int64                         `json:"sent_tokenizer_count,omitempty"`
+	SentHeuristicCount          int64                         `json:"sent_heuristic_count,omitempty"`
+	PricingModelSnapshotCount   int64                         `json:"pricing_model_snapshot_count,omitempty"`
+	PricingProfileEstimateCount int64                         `json:"pricing_profile_estimate_count,omitempty"`
+	ByClient                    map[string]ClientBreakdownRow `json:"by_client,omitempty"`
+	ByUpstreamModel             map[string]ModelBreakdownRow  `json:"by_upstream_model,omitempty"`
+	ByStrategy                  map[string]StrategyBreakdownRow `json:"by_strategy,omitempty"`
+	ByCompressionSource         CompressionSourceBreakdown    `json:"by_compression_source,omitempty"`
+	ByCacheStatus               CacheStatusBreakdown          `json:"by_cache_status,omitempty"`
+	WhyNotCompressed            map[ReasonCode]ReasonDistributionRow `json:"why_not_compressed,omitempty"`
+	NotCompressedTotal          int64                         `json:"not_compressed_total,omitempty"`
+}
+
 type persistedLedgerDoc struct {
-	SchemaVersion string               `json:"schema_version"`
-	Entries       []LedgerEntry        `json:"entries"`
-	Compiles      []CompileLedgerEntry `json:"compiles,omitempty"`
+	SchemaVersion string                        `json:"schema_version"`
+	Entries       []LedgerEntry                 `json:"entries"`
+	ModelCalls    []ModelCallEntry              `json:"model_calls,omitempty"`
+	Compiles      []CompileLedgerEntry          `json:"compiles,omitempty"`
+	Rollups       map[string]LedgerRollupBucket `json:"rollups,omitempty"`
 }
 
 // MemoryLedgerStore is the default zero-daemon in-memory + compact JSON LedgerStore.
 type MemoryLedgerStore struct {
 	mu               sync.RWMutex
 	entries          []LedgerEntry
+	modelCalls       []ModelCallEntry
+	seenCallIDs      map[string]struct{}
 	compiles         []CompileLedgerEntry
+	rollups          map[int64]*LedgerRollupBucket // minute -> rolled-up evicted entries
 	maxEntries       int
+	maxModelCalls    int
 	maxCompiles      int
 	retentionSeconds int64
 	dirty            bool
+	pendingEvents    int
 	seq              uint64
 }
 
@@ -250,10 +378,18 @@ func NewMemoryLedgerStore(maxEntries int) *MemoryLedgerStore {
 	if maxEntries <= 0 {
 		maxEntries = DefaultMaxLedgerEntries
 	}
+	maxCalls := DefaultMaxModelCalls
+	if maxEntries*2 > maxCalls {
+		maxCalls = maxEntries * 2
+	}
 	return &MemoryLedgerStore{
 		entries:          make([]LedgerEntry, 0, min(maxEntries, 1024)),
+		modelCalls:       make([]ModelCallEntry, 0, 256),
+		seenCallIDs:      make(map[string]struct{}),
 		compiles:         make([]CompileLedgerEntry, 0, 128),
+		rollups:          make(map[int64]*LedgerRollupBucket),
 		maxEntries:       maxEntries,
+		maxModelCalls:    maxCalls,
 		maxCompiles:      DefaultMaxCompileEntries,
 		retentionSeconds: int64(DefaultLedgerRetention / time.Second),
 	}
@@ -265,6 +401,269 @@ func (s *MemoryLedgerStore) OnRequestCompleted(evt RequestCompleted) {
 
 func (s *MemoryLedgerStore) OnCompileCompleted(evt CompileCompleted) {
 	_ = s.AppendCompile(evt)
+}
+
+func (s *MemoryLedgerStore) OnModelCallCompleted(evt ModelCallCompleted) {
+	_ = s.AppendModelCall(evt)
+}
+
+func (s *MemoryLedgerStore) ensureRollupLocked(unixTS int64) *LedgerRollupBucket {
+	minute := floorDiv64(unixTS, 60)
+	if s.rollups == nil {
+		s.rollups = make(map[int64]*LedgerRollupBucket)
+	}
+	b := s.rollups[minute]
+	if b == nil {
+		b = &LedgerRollupBucket{}
+		s.rollups[minute] = b
+	}
+	return b
+}
+
+func rollupEntryIntoBucket(b *LedgerRollupBucket, e *LedgerEntry) {
+	b.DroppedEntries++
+	if e.PricingSnapshot.HasPricing() || e.CompilerCostUSD > 0 || e.ValidatorCostUSD > 0 || e.GrossSavedUSD > 0 {
+		b.AnyPricing = true
+	}
+	if e.PricingBasis == PricingBasisModelSnapshot {
+		b.PricingModelSnapshotCount++
+	} else if e.PricingBasis == PricingBasisProfileEstimate {
+		b.PricingProfileEstimateCount++
+	}
+	if e.Mode == "dry_run" {
+		b.DryRunRequests++
+		b.DryRunOrigTokens += e.OriginalTokens
+		if !e.ModelCallsAccounted {
+			b.DryRunCostUSD += e.CompilerCostUSD + e.ValidatorCostUSD
+			b.CostBreakdown.DryRunUSD += e.CompilerCostUSD + e.ValidatorCostUSD
+		}
+		if e.SavedTokens > 0 {
+			b.DryRunWouldAdopt++
+			b.DryRunSavedTokens += e.SavedTokens
+		}
+		return
+	}
+	if !e.ModelCallsAccounted {
+		b.CompilerIn += e.CompilerInputTokens
+		b.CompilerOut += e.CompilerOutputTokens
+		b.ValidatorIn += e.ValidatorInputTokens
+		b.ValidatorOut += e.ValidatorOutputTokens
+		b.CompilerCostUSD += e.CompilerCostUSD
+		b.ValidatorCostUSD += e.ValidatorCostUSD
+		b.CostBreakdown.SyncCompileUSD += e.CompilerCostUSD
+		b.CostBreakdown.ValidatorUSD += e.ValidatorCostUSD
+	}
+	if !e.UpstreamOK {
+		if IsNotCompressedReason(e.ReasonCode) {
+			b.NotCompressedTotal++
+			if b.WhyNotCompressed == nil {
+				b.WhyNotCompressed = make(map[ReasonCode]ReasonDistributionRow)
+			}
+			row := b.WhyNotCompressed[e.ReasonCode]
+			row.Code = e.ReasonCode
+			if row.Label == "" {
+				row.Label = e.ReasonLabel
+				if row.Label == "" {
+					row.Label, _ = ReasonMeta(e.ReasonCode)
+				}
+			}
+			row.Count++
+			row.OrigTokens += e.OriginalTokens
+			b.WhyNotCompressed[e.ReasonCode] = row
+		}
+		return
+	}
+	if e.Unmetered || (e.OriginalTokens <= 0 && (e.Outcome == "bypass" || e.Outcome == "oversize")) {
+		b.UnmeteredRequests++
+		return
+	}
+
+	b.ProxyRequests++
+	b.TotalOrigTokens += e.OriginalTokens
+	b.TotalSentTokens += e.SentTokens
+	adopted := e.SavedTokens > 0
+	if adopted {
+		b.AdoptedRequests++
+		b.AdoptedOrigTokens += e.OriginalTokens
+		b.SavedTokens += e.SavedTokens
+	} else {
+		b.PassthroughRequests++
+	}
+	b.OrigCostUSD += e.OriginalCostUSD
+	b.GrossSavedUSD += e.GrossSavedUSD
+	b.UpstreamCacheSavedUSD += e.UpstreamCacheSavedUSD
+	if e.ExactMetering {
+		b.ExactRequests++
+	} else {
+		b.EstimatedRequests++
+	}
+	switch e.MeteringQuality.Original {
+	case "provider":
+		b.OrigProviderCount++
+	case "tokenizer":
+		b.OrigTokenizerCount++
+	case "heuristic":
+		b.OrigHeuristicCount++
+	}
+	switch e.MeteringQuality.Sent {
+	case "provider":
+		b.SentProviderCount++
+	case "tokenizer":
+		b.SentTokenizerCount++
+	case "heuristic":
+		b.SentHeuristicCount++
+	}
+
+	cKey := e.ClientName
+	if cKey == "" {
+		cKey = "Unknown"
+	}
+	if b.ByClient == nil {
+		b.ByClient = make(map[string]ClientBreakdownRow)
+	}
+	cRow := b.ByClient[cKey]
+	cRow.Key = cKey
+	cRow.Requests++
+	if adopted {
+		cRow.AdoptedRequests++
+	}
+	cRow.OrigTokens += e.OriginalTokens
+	cRow.SavedTokens += e.SavedTokens
+	cRow.NetSavedUSD += e.NetSavedUSD
+	b.ByClient[cKey] = cRow
+
+	mKey := e.UpstreamModel
+	if mKey == "" {
+		mKey = "unknown"
+	}
+	if b.ByUpstreamModel == nil {
+		b.ByUpstreamModel = make(map[string]ModelBreakdownRow)
+	}
+	mRow := b.ByUpstreamModel[mKey]
+	mRow.Key = mKey
+	mRow.Requests++
+	if adopted {
+		mRow.AdoptedRequests++
+	}
+	mRow.OrigTokens += e.OriginalTokens
+	mRow.SavedTokens += e.SavedTokens
+	mRow.GrossSavedUSD += e.GrossSavedUSD
+	mRow.CompilerCostUSD += e.CompilerCostUSD
+	mRow.ValidatorCostUSD += e.ValidatorCostUSD
+	mRow.NetSavedUSD += e.NetSavedUSD
+	b.ByUpstreamModel[mKey] = mRow
+
+	sKey := e.Strategy
+	if sKey == "" {
+		sKey = "passthrough"
+	}
+	if b.ByStrategy == nil {
+		b.ByStrategy = make(map[string]StrategyBreakdownRow)
+	}
+	sRow := b.ByStrategy[sKey]
+	sRow.Key = sKey
+	sRow.Requests++
+	sRow.OrigTokens += e.OriginalTokens
+	sRow.SavedTokens += e.SavedTokens
+	b.ByStrategy[sKey] = sRow
+
+	switch e.CompressionSource {
+	case "local":
+		b.ByCompressionSource.Local.Requests++
+		b.ByCompressionSource.Local.OrigTokens += e.OriginalTokens
+		b.ByCompressionSource.Local.SavedTokens += e.SavedTokens
+	case "llm":
+		b.ByCompressionSource.LLM.Requests++
+		b.ByCompressionSource.LLM.OrigTokens += e.OriginalTokens
+		b.ByCompressionSource.LLM.SavedTokens += e.SavedTokens
+	default:
+		b.ByCompressionSource.Passthrough.Requests++
+		b.ByCompressionSource.Passthrough.OrigTokens += e.OriginalTokens
+		b.ByCompressionSource.Passthrough.SavedTokens += e.SavedTokens
+	}
+	if adopted {
+		if e.CacheHit {
+			b.ByCacheStatus.CacheHit.Requests++
+			b.ByCacheStatus.CacheHit.OrigTokens += e.OriginalTokens
+			b.ByCacheStatus.CacheHit.SavedTokens += e.SavedTokens
+		} else {
+			b.ByCacheStatus.Recompiled.Requests++
+			b.ByCacheStatus.Recompiled.OrigTokens += e.OriginalTokens
+			b.ByCacheStatus.Recompiled.SavedTokens += e.SavedTokens
+		}
+	}
+	if !adopted && IsNotCompressedReason(e.ReasonCode) {
+		b.NotCompressedTotal++
+		if b.WhyNotCompressed == nil {
+			b.WhyNotCompressed = make(map[ReasonCode]ReasonDistributionRow)
+		}
+		row := b.WhyNotCompressed[e.ReasonCode]
+		row.Code = e.ReasonCode
+		if row.Label == "" {
+			row.Label = e.ReasonLabel
+			if row.Label == "" {
+				row.Label, _ = ReasonMeta(e.ReasonCode)
+			}
+		}
+		row.Count++
+		row.OrigTokens += e.OriginalTokens
+		b.WhyNotCompressed[e.ReasonCode] = row
+	}
+}
+
+func applyModelCallCost(bd *OperatingCostBreakdown, purpose ModelCallPurpose, costUSD float64) (compDelta, valDelta, dryRunDelta float64) {
+	switch purpose {
+	case PurposeProxySyncCompile:
+		bd.SyncCompileUSD += costUSD
+		return costUSD, 0, 0
+	case PurposeProxyAsyncWarmup:
+		bd.AsyncWarmupUSD += costUSD
+		return costUSD, 0, 0
+	case PurposeFallbackCompile:
+		bd.FallbackCompileUSD += costUSD
+		return costUSD, 0, 0
+	case PurposeValidator:
+		bd.ValidatorUSD += costUSD
+		return 0, costUSD, 0
+	case PurposeReader:
+		bd.ReaderUSD += costUSD
+		return 0, costUSD, 0
+	case PurposeManualWorkbench:
+		bd.ManualWorkbenchUSD += costUSD
+		return 0, 0, 0
+	case PurposeDryRunCompile:
+		bd.DryRunUSD += costUSD
+		return 0, 0, costUSD
+	default:
+		bd.SyncCompileUSD += costUSD
+		return costUSD, 0, 0
+	}
+}
+
+func rollupModelCallIntoBucket(b *LedgerRollupBucket, mc *ModelCallEntry) {
+	if mc.Pricing.HasPricing() || mc.CostUSD > 0 {
+		b.AnyPricing = true
+	}
+	if mc.PricingBasis == PricingBasisModelSnapshot {
+		b.PricingModelSnapshotCount++
+	} else if mc.PricingBasis == PricingBasisProfileEstimate {
+		b.PricingProfileEstimateCount++
+	}
+	compDelta, valDelta, dryDelta := applyModelCallCost(&b.CostBreakdown, mc.Purpose, mc.CostUSD)
+	b.CompilerCostUSD += compDelta
+	b.ValidatorCostUSD += valDelta
+	b.DryRunCostUSD += dryDelta
+	if mc.Purpose.IsLiveOperatingCost() {
+		if mc.Purpose == PurposeValidator || mc.Purpose == PurposeReader {
+			b.ValidatorCalls++
+			b.ValidatorIn += mc.InputTokens
+			b.ValidatorOut += mc.OutputTokens
+		} else {
+			b.CompilerCalls++
+			b.CompilerIn += mc.InputTokens
+			b.CompilerOut += mc.OutputTokens
+		}
+	}
 }
 
 func (s *MemoryLedgerStore) AppendRequest(evt RequestCompleted) error {
@@ -282,6 +681,7 @@ func (s *MemoryLedgerStore) AppendRequest(evt RequestCompleted) error {
 		Strategy:              evt.Strategy,
 		CompressionSource:     evt.CompressionSource,
 		CacheHit:              evt.CacheHit,
+		Unmetered:             evt.Unmetered,
 		UpstreamOK:            evt.UpstreamOK,
 		ReasonCode:            evt.ReasonCode,
 		ReasonLabel:           evt.ReasonLabel,
@@ -293,7 +693,10 @@ func (s *MemoryLedgerStore) AppendRequest(evt RequestCompleted) error {
 		CompilerOutputTokens:  evt.CompilerOutputTokens,
 		ValidatorInputTokens:  evt.ValidatorInputTokens,
 		ValidatorOutputTokens: evt.ValidatorOutputTokens,
+		ModelCallsAccounted:   evt.ModelCallsAccounted,
 		ExactMetering:         evt.ExactMetering,
+		MeteringQuality:       evt.MeteringQuality,
+		PricingBasis:          evt.PricingBasis,
 		PricingSnapshot:       evt.PricingSnapshot,
 		OriginalCostUSD:       origCost,
 		GrossSavedUSD:         grossSaved,
@@ -306,17 +709,70 @@ func (s *MemoryLedgerStore) AppendRequest(evt RequestCompleted) error {
 	s.mu.Lock()
 	s.entries = append(s.entries, entry)
 	if s.maxEntries > 0 && len(s.entries) > s.maxEntries {
-		// Drop oldest 10% in one shift to amortize slice compaction to O(1).
+		// Roll up evicted raw entries into persistent minute rollups so 7d totals & breakdowns never diverge.
 		drop := len(s.entries) - s.maxEntries
 		if extra := s.maxEntries / 10; extra > drop && len(s.entries)-extra > 0 {
 			drop = extra
+		}
+		for i := 0; i < drop; i++ {
+			b := s.ensureRollupLocked(s.entries[i].UnixTS)
+			rollupEntryIntoBucket(b, &s.entries[i])
 		}
 		copy(s.entries, s.entries[drop:])
 		s.entries = s.entries[:len(s.entries)-drop]
 	}
 	s.dirty = true
+	s.pendingEvents++
 	s.seq++
 	s.mu.Unlock()
+	return nil
+}
+
+// AppendModelCall appends an independent Babel-side model call cost event, strictly deduplicated by CallID (ACC-01).
+func (s *MemoryLedgerStore) AppendModelCall(evt ModelCallCompleted) error {
+	evt.Normalize()
+	entry := ModelCallEntry{
+		CallID:       strings.TrimSpace(evt.CallID),
+		RequestID:    evt.RequestID,
+		JobID:        evt.JobID,
+		UnixTS:       evt.Timestamp.Unix(),
+		Purpose:      evt.Purpose,
+		Profile:      evt.Profile,
+		Model:        evt.Model,
+		InputTokens:  evt.InputTokens,
+		OutputTokens: evt.OutputTokens,
+		Pricing:      evt.Pricing,
+		CostUSD:      evt.CostUSD,
+		PricingBasis: evt.PricingBasis,
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if entry.CallID != "" {
+		if s.seenCallIDs == nil {
+			s.seenCallIDs = make(map[string]struct{})
+		}
+		if _, exists := s.seenCallIDs[entry.CallID]; exists {
+			return nil
+		}
+		s.seenCallIDs[entry.CallID] = struct{}{}
+	}
+	s.modelCalls = append(s.modelCalls, entry)
+	if s.maxModelCalls > 0 && len(s.modelCalls) > s.maxModelCalls {
+		drop := len(s.modelCalls) - s.maxModelCalls
+		if extra := s.maxModelCalls / 10; extra > drop && len(s.modelCalls)-extra > 0 {
+			drop = extra
+		}
+		for i := 0; i < drop; i++ {
+			b := s.ensureRollupLocked(s.modelCalls[i].UnixTS)
+			rollupModelCallIntoBucket(b, &s.modelCalls[i])
+		}
+		copy(s.modelCalls, s.modelCalls[drop:])
+		s.modelCalls = s.modelCalls[:len(s.modelCalls)-drop]
+	}
+	s.dirty = true
+	s.pendingEvents++
+	s.seq++
 	return nil
 }
 
@@ -349,6 +805,7 @@ func (s *MemoryLedgerStore) AppendCompile(evt CompileCompleted) error {
 		s.compiles = s.compiles[:len(s.compiles)-drop]
 	}
 	s.dirty = true
+	s.pendingEvents++
 	s.seq++
 	s.mu.Unlock()
 	return nil
@@ -360,11 +817,27 @@ func (s *MemoryLedgerStore) Count() int {
 	return len(s.entries)
 }
 
+func (s *MemoryLedgerStore) ModelCallCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.modelCalls)
+}
+
+func (s *MemoryLedgerStore) PendingEvents() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.pendingEvents
+}
+
 func (s *MemoryLedgerStore) Reset() error {
 	s.mu.Lock()
 	s.entries = s.entries[:0]
+	s.modelCalls = s.modelCalls[:0]
+	clear(s.seenCallIDs)
 	s.compiles = s.compiles[:0]
+	clear(s.rollups)
 	s.dirty = false
+	s.pendingEvents = 0
 	s.seq++
 	s.mu.Unlock()
 	return nil
@@ -421,7 +894,52 @@ func ResolveRangeWindow(rangeKey string, now time.Time) (stepSec int64, count in
 	return stepSec, count, start, end, nil
 }
 
-// QueryReport aggregates the full 4-metric truth, breakdowns, time series, and why-not-compressed distribution.
+func aggregateMeteringQuality(origProv, origTok, origHeur, sentProv, sentTok, sentHeur, modelSnap, profEst int64) (MeteringQuality, string) {
+	pickSource := func(prov, tok, heur int64) string {
+		if prov > 0 && tok == 0 && heur == 0 {
+			return "provider"
+		}
+		if tok > 0 && prov == 0 && heur == 0 {
+			return "tokenizer"
+		}
+		if heur > 0 && prov == 0 && tok == 0 {
+			return "heuristic"
+		}
+		if prov > 0 {
+			return "tokenizer" // mixed with provider -> conservative
+		}
+		if tok > 0 {
+			return "tokenizer"
+		}
+		if heur > 0 {
+			return "heuristic"
+		}
+		return "unknown"
+	}
+	origSrc := pickSource(origProv, origTok, origHeur)
+	sentSrc := pickSource(sentProv, sentTok, sentHeur)
+	savingsSrc := "estimated"
+	if origSrc == "provider" && sentSrc == "provider" {
+		savingsSrc = "derived"
+	}
+	pricingBasis := PricingBasisUnknown
+	switch {
+	case modelSnap > 0 && profEst > 0:
+		pricingBasis = PricingBasisMixed
+	case modelSnap > 0:
+		pricingBasis = PricingBasisModelSnapshot
+	case profEst > 0:
+		pricingBasis = PricingBasisProfileEstimate
+	}
+	return MeteringQuality{
+		Original: origSrc,
+		Sent:     sentSrc,
+		Savings:  savingsSrc,
+		Pricing:  pricingBasis,
+	}, pricingBasis
+}
+
+// QueryReport aggregates the full 4-metric truth, breakdowns, coverage, time series, and why-not-compressed distribution.
 func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerReport, error) {
 	if rangeKey == "" {
 		rangeKey = "24h"
@@ -436,10 +954,18 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 		StepSeconds: stepSec,
 		Start:       start,
 		End:         end,
-		Points:      make([]SeriesPoint, count),
+		Coverage: LedgerCoverage{
+			RequestedStart:      start,
+			EffectiveStart:      start,
+			EffectiveEnd:        end,
+			Complete:            true,
+			MeteringCoveragePct: 100,
+		},
+		Points: make([]SeriesPoint, count),
 		NetSavings: NetSavingsMetrics{
 			Currency:               "USD",
 			MeteringPrecision:      "estimated",
+			PricingBasis:           PricingBasisUnknown,
 			PricingSnapshotApplied: true,
 		},
 		Breakdowns: LedgerBreakdowns{
@@ -459,17 +985,163 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 	reasonMap := make(map[ReasonCode]*ReasonDistributionRow)
 
 	var (
-		rawOrigCostUSD   float64
-		rawGrossSavedUSD float64
-		rawCompilerUSD   float64
-		rawValidatorUSD  float64
-		rawCacheSavedUSD float64
-		rawDryRunCompUSD float64
-		anyPricing       bool
-		notCompressedTot int64
+		rawOrigCostUSD       float64
+		rawGrossSavedUSD     float64
+		rawCompilerUSD       float64
+		rawValidatorUSD      float64
+		rawCacheSavedUSD     float64
+		rawDryRunCompUSD     float64
+		costBreakdown        OperatingCostBreakdown
+		anyPricing           bool
+		notCompressedTot     int64
+		droppedInWindow      int64
+		unmeteredRequests    int64
+		earliestRawInWindow  int64
+		origProv, origTok, origHeur int64
+		sentProv, sentTok, sentHeur int64
+		modelSnapPricing, profEstPricing int64
 	)
 
 	s.mu.RLock()
+
+	// 1. Fold rolled-up evicted buckets in [start, end) so 7d totals, USD, and breakdowns never silently diverge.
+	for minute, rb := range s.rollups {
+		sec := minute * 60
+		if sec < start || sec >= end {
+			continue
+		}
+		idx := int((sec - start) / stepSec)
+		if idx < 0 || idx >= count {
+			continue
+		}
+		pt := &report.Points[idx]
+		droppedInWindow += rb.DroppedEntries
+		if rb.AnyPricing {
+			anyPricing = true
+		}
+		origProv += rb.OrigProviderCount
+		origTok += rb.OrigTokenizerCount
+		origHeur += rb.OrigHeuristicCount
+		sentProv += rb.SentProviderCount
+		sentTok += rb.SentTokenizerCount
+		sentHeur += rb.SentHeuristicCount
+		modelSnapPricing += rb.PricingModelSnapshotCount
+		profEstPricing += rb.PricingProfileEstimateCount
+
+		report.DryRunPotential.Requests += rb.DryRunRequests
+		report.DryRunPotential.WouldAdoptRequests += rb.DryRunWouldAdopt
+		report.DryRunPotential.OrigTokens += rb.DryRunOrigTokens
+		report.DryRunPotential.PotentialSavedTokens += rb.DryRunSavedTokens
+		rawDryRunCompUSD += rb.DryRunCostUSD
+		pt.DryRunOrig += rb.DryRunOrigTokens
+		pt.DryRunSaved += rb.DryRunSavedTokens
+
+		unmeteredRequests += rb.UnmeteredRequests
+		report.ProxyActual.Requests += rb.ProxyRequests
+		report.ProxyActual.AdoptedRequests += rb.AdoptedRequests
+		report.ProxyActual.PassthroughRequests += rb.PassthroughRequests
+		report.ProxyActual.TotalOrigTokens += rb.TotalOrigTokens
+		report.ProxyActual.TotalSentTokens += rb.TotalSentTokens
+		report.ProxyActual.AdoptedOrigTokens += rb.AdoptedOrigTokens
+		report.ProxyActual.SavedTokens += rb.SavedTokens
+
+		pt.ProxyOrig += rb.TotalOrigTokens
+		pt.ProxyTotalOrig += rb.TotalOrigTokens
+		pt.ProxyTotalSent += rb.TotalSentTokens
+		pt.ProxyAdoptedOrig += rb.AdoptedOrigTokens
+		pt.ProxySaved += rb.SavedTokens
+		pt.ProxyRequests += rb.ProxyRequests
+		pt.ProxyAdoptedRequests += rb.AdoptedRequests
+		pt.ProxyPassthroughRequests += rb.PassthroughRequests
+		pt.Events += rb.ProxyRequests
+
+		rawOrigCostUSD += rb.OrigCostUSD
+		rawGrossSavedUSD += rb.GrossSavedUSD
+		rawCompilerUSD += rb.CompilerCostUSD
+		rawValidatorUSD += rb.ValidatorCostUSD
+		rawCacheSavedUSD += rb.UpstreamCacheSavedUSD
+		costBreakdown.SyncCompileUSD += rb.CostBreakdown.SyncCompileUSD
+		costBreakdown.AsyncWarmupUSD += rb.CostBreakdown.AsyncWarmupUSD
+		costBreakdown.FallbackCompileUSD += rb.CostBreakdown.FallbackCompileUSD
+		costBreakdown.ValidatorUSD += rb.CostBreakdown.ValidatorUSD
+		costBreakdown.ReaderUSD += rb.CostBreakdown.ReaderUSD
+		costBreakdown.ManualWorkbenchUSD += rb.CostBreakdown.ManualWorkbenchUSD
+		costBreakdown.DryRunUSD += rb.CostBreakdown.DryRunUSD
+
+		pt.GrossSavedUSD += rb.GrossSavedUSD
+		pt.CompilerCostUSD += rb.CompilerCostUSD
+		pt.ValidatorCostUSD += rb.ValidatorCostUSD
+		pt.NetSavedUSD += rb.GrossSavedUSD - rb.CompilerCostUSD - rb.ValidatorCostUSD
+
+		report.Breakdowns.ByMetering.ExactRequests += rb.ExactRequests
+		report.Breakdowns.ByMetering.EstimatedRequests += rb.EstimatedRequests
+
+		for k, row := range rb.ByClient {
+			cRow := clientMap[k]
+			if cRow == nil {
+				cRow = &ClientBreakdownRow{Key: k}
+				clientMap[k] = cRow
+			}
+			cRow.Requests += row.Requests
+			cRow.AdoptedRequests += row.AdoptedRequests
+			cRow.OrigTokens += row.OrigTokens
+			cRow.SavedTokens += row.SavedTokens
+			cRow.NetSavedUSD += row.NetSavedUSD
+		}
+		for k, row := range rb.ByUpstreamModel {
+			mRow := modelMap[k]
+			if mRow == nil {
+				mRow = &ModelBreakdownRow{Key: k}
+				modelMap[k] = mRow
+			}
+			mRow.Requests += row.Requests
+			mRow.AdoptedRequests += row.AdoptedRequests
+			mRow.OrigTokens += row.OrigTokens
+			mRow.SavedTokens += row.SavedTokens
+			mRow.GrossSavedUSD += row.GrossSavedUSD
+			mRow.CompilerCostUSD += row.CompilerCostUSD
+			mRow.ValidatorCostUSD += row.ValidatorCostUSD
+			mRow.NetSavedUSD += row.NetSavedUSD
+		}
+		for k, row := range rb.ByStrategy {
+			sRow := strategyMap[k]
+			if sRow == nil {
+				sRow = &StrategyBreakdownRow{Key: k}
+				strategyMap[k] = sRow
+			}
+			sRow.Requests += row.Requests
+			sRow.OrigTokens += row.OrigTokens
+			sRow.SavedTokens += row.SavedTokens
+		}
+		report.Breakdowns.ByCompressionSource.Local.Requests += rb.ByCompressionSource.Local.Requests
+		report.Breakdowns.ByCompressionSource.Local.OrigTokens += rb.ByCompressionSource.Local.OrigTokens
+		report.Breakdowns.ByCompressionSource.Local.SavedTokens += rb.ByCompressionSource.Local.SavedTokens
+		report.Breakdowns.ByCompressionSource.LLM.Requests += rb.ByCompressionSource.LLM.Requests
+		report.Breakdowns.ByCompressionSource.LLM.OrigTokens += rb.ByCompressionSource.LLM.OrigTokens
+		report.Breakdowns.ByCompressionSource.LLM.SavedTokens += rb.ByCompressionSource.LLM.SavedTokens
+		report.Breakdowns.ByCompressionSource.Passthrough.Requests += rb.ByCompressionSource.Passthrough.Requests
+		report.Breakdowns.ByCompressionSource.Passthrough.OrigTokens += rb.ByCompressionSource.Passthrough.OrigTokens
+		report.Breakdowns.ByCompressionSource.Passthrough.SavedTokens += rb.ByCompressionSource.Passthrough.SavedTokens
+		report.Breakdowns.ByCacheStatus.CacheHit.Requests += rb.ByCacheStatus.CacheHit.Requests
+		report.Breakdowns.ByCacheStatus.CacheHit.OrigTokens += rb.ByCacheStatus.CacheHit.OrigTokens
+		report.Breakdowns.ByCacheStatus.CacheHit.SavedTokens += rb.ByCacheStatus.CacheHit.SavedTokens
+		report.Breakdowns.ByCacheStatus.Recompiled.Requests += rb.ByCacheStatus.Recompiled.Requests
+		report.Breakdowns.ByCacheStatus.Recompiled.OrigTokens += rb.ByCacheStatus.Recompiled.OrigTokens
+		report.Breakdowns.ByCacheStatus.Recompiled.SavedTokens += rb.ByCacheStatus.Recompiled.SavedTokens
+
+		notCompressedTot += rb.NotCompressedTotal
+		for code, row := range rb.WhyNotCompressed {
+			rRow := reasonMap[code]
+			if rRow == nil {
+				rRow = &ReasonDistributionRow{Code: code, Label: row.Label}
+				reasonMap[code] = rRow
+			}
+			rRow.Count += row.Count
+			rRow.OrigTokens += row.OrigTokens
+		}
+	}
+
+	// 2. Fold raw request entries in [start, end).
 	for i := range s.entries {
 		e := &s.entries[i]
 		if e.UnixTS < start || e.UnixTS >= end {
@@ -479,17 +1151,28 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 		if idx < 0 || idx >= count {
 			continue
 		}
+		if earliestRawInWindow == 0 || e.UnixTS < earliestRawInWindow {
+			earliestRawInWindow = e.UnixTS
+		}
 		pt := &report.Points[idx]
 
-		if e.PricingSnapshot.HasPricing() {
+		if e.PricingSnapshot.HasPricing() || e.GrossSavedUSD > 0 || e.CompilerCostUSD > 0 || e.ValidatorCostUSD > 0 {
 			anyPricing = true
+		}
+		if e.PricingBasis == PricingBasisModelSnapshot {
+			modelSnapPricing++
+		} else if e.PricingBasis == PricingBasisProfileEstimate {
+			profEstPricing++
 		}
 
 		// Dry-Run requests are accounted strictly in DryRunPotential, NEVER in ProxyActual.
 		if e.Mode == "dry_run" {
 			report.DryRunPotential.Requests++
 			report.DryRunPotential.OrigTokens += e.OriginalTokens
-			rawDryRunCompUSD += e.CompilerCostUSD + e.ValidatorCostUSD
+			if !e.ModelCallsAccounted {
+				rawDryRunCompUSD += e.CompilerCostUSD + e.ValidatorCostUSD
+				costBreakdown.DryRunUSD += e.CompilerCostUSD + e.ValidatorCostUSD
+			}
 			pt.DryRunOrig += e.OriginalTokens
 			if e.SavedTokens > 0 {
 				report.DryRunPotential.WouldAdoptRequests++
@@ -499,13 +1182,18 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 			continue
 		}
 
-		// Failed upstream requests NEVER enter realized proxy savings, but still record
-		// overhead cost and appear in WhyNotCompressed if applicable.
+		// Failed upstream requests NEVER enter realized proxy savings, but still preserve
+		// any legacy non-ModelCall-accounted overhead and appear in WhyNotCompressed.
 		if !e.UpstreamOK {
-			rawCompilerUSD += e.CompilerCostUSD
-			rawValidatorUSD += e.ValidatorCostUSD
-			pt.CompilerCostUSD += e.CompilerCostUSD
-			pt.ValidatorCostUSD += e.ValidatorCostUSD
+			if !e.ModelCallsAccounted {
+				rawCompilerUSD += e.CompilerCostUSD
+				rawValidatorUSD += e.ValidatorCostUSD
+				costBreakdown.SyncCompileUSD += e.CompilerCostUSD
+				costBreakdown.ValidatorUSD += e.ValidatorCostUSD
+				pt.CompilerCostUSD += e.CompilerCostUSD
+				pt.ValidatorCostUSD += e.ValidatorCostUSD
+				pt.NetSavedUSD -= e.CompilerCostUSD + e.ValidatorCostUSD
+			}
 			if IsNotCompressedReason(e.ReasonCode) {
 				notCompressedTot++
 				row := reasonMap[e.ReasonCode]
@@ -523,7 +1211,26 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 			continue
 		}
 
-		// Succeeded live proxy request (including zero-saving passthrough!).
+		// Bypass / oversize streaming passthrough without body tokens -> track honestly in coverage.
+		if e.Unmetered || (e.OriginalTokens <= 0 && (e.Outcome == "bypass" || e.Outcome == "oversize")) {
+			unmeteredRequests++
+			if IsNotCompressedReason(e.ReasonCode) {
+				notCompressedTot++
+				row := reasonMap[e.ReasonCode]
+				if row == nil {
+					label := e.ReasonLabel
+					if label == "" {
+						label, _ = ReasonMeta(e.ReasonCode)
+					}
+					row = &ReasonDistributionRow{Code: e.ReasonCode, Label: label}
+					reasonMap[e.ReasonCode] = row
+				}
+				row.Count++
+			}
+			continue
+		}
+
+		// Succeeded metered live proxy request (including zero-saving passthrough!).
 		report.ProxyActual.Requests++
 		report.ProxyActual.TotalOrigTokens += e.OriginalTokens
 		report.ProxyActual.TotalSentTokens += e.SentTokens
@@ -548,18 +1255,40 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 
 		rawOrigCostUSD += e.OriginalCostUSD
 		rawGrossSavedUSD += e.GrossSavedUSD
-		rawCompilerUSD += e.CompilerCostUSD
-		rawValidatorUSD += e.ValidatorCostUSD
 		rawCacheSavedUSD += e.UpstreamCacheSavedUSD
 		pt.GrossSavedUSD += e.GrossSavedUSD
-		pt.CompilerCostUSD += e.CompilerCostUSD
-		pt.ValidatorCostUSD += e.ValidatorCostUSD
-		pt.NetSavedUSD += e.NetSavedUSD
+		if !e.ModelCallsAccounted {
+			rawCompilerUSD += e.CompilerCostUSD
+			rawValidatorUSD += e.ValidatorCostUSD
+			costBreakdown.SyncCompileUSD += e.CompilerCostUSD
+			costBreakdown.ValidatorUSD += e.ValidatorCostUSD
+			pt.CompilerCostUSD += e.CompilerCostUSD
+			pt.ValidatorCostUSD += e.ValidatorCostUSD
+			pt.NetSavedUSD += e.NetSavedUSD
+		} else {
+			pt.NetSavedUSD += e.GrossSavedUSD
+		}
 
 		if e.ExactMetering {
 			report.Breakdowns.ByMetering.ExactRequests++
 		} else {
 			report.Breakdowns.ByMetering.EstimatedRequests++
+		}
+		switch e.MeteringQuality.Original {
+		case "provider":
+			origProv++
+		case "tokenizer":
+			origTok++
+		case "heuristic":
+			origHeur++
+		}
+		switch e.MeteringQuality.Sent {
+		case "provider":
+			sentProv++
+		case "tokenizer":
+			sentTok++
+		case "heuristic":
+			sentHeur++
 		}
 
 		// ByClient
@@ -631,7 +1360,7 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 			report.Breakdowns.ByCompressionSource.Passthrough.SavedTokens += e.SavedTokens
 		}
 
-		// ByCacheStatus (only meaningful when compression was attempted or adopted)
+		// ByCacheStatus
 		if adopted {
 			if e.CacheHit {
 				report.Breakdowns.ByCacheStatus.CacheHit.Requests++
@@ -661,7 +1390,39 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 		}
 	}
 
-	// Manual compiler workbench events (strictly isolated from ProxyActual).
+	// 3. Fold independent ModelCallCompleted events in [start, end).
+	// Live proxy operating purposes (sync compile, async warmup, fallback, validator, reader)
+	// directly debit NetSavings & series points; manual workbench & dry-run stay strictly separate!
+	for i := range s.modelCalls {
+		mc := &s.modelCalls[i]
+		if mc.UnixTS < start || mc.UnixTS >= end {
+			continue
+		}
+		idx := int((mc.UnixTS - start) / stepSec)
+		if idx < 0 || idx >= count {
+			continue
+		}
+		if mc.Pricing.HasPricing() || mc.CostUSD > 0 {
+			anyPricing = true
+		}
+		if mc.PricingBasis == PricingBasisModelSnapshot {
+			modelSnapPricing++
+		} else if mc.PricingBasis == PricingBasisProfileEstimate {
+			profEstPricing++
+		}
+		compDelta, valDelta, dryDelta := applyModelCallCost(&costBreakdown, mc.Purpose, mc.CostUSD)
+		rawCompilerUSD += compDelta
+		rawValidatorUSD += valDelta
+		rawDryRunCompUSD += dryDelta
+		if compDelta > 0 || valDelta > 0 {
+			pt := &report.Points[idx]
+			pt.CompilerCostUSD += compDelta
+			pt.ValidatorCostUSD += valDelta
+			pt.NetSavedUSD -= compDelta + valDelta
+		}
+	}
+
+	// 4. Manual compiler workbench events (strictly isolated from ProxyActual).
 	for i := range s.compiles {
 		c := &s.compiles[i]
 		if c.UnixTS < start || c.UnixTS >= end {
@@ -681,12 +1442,29 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 	}
 	s.mu.RUnlock()
 
-	// Finalize ratios and rounding.
+	// Finalize ratios, coverage, and rounding.
 	for i := range report.Points {
 		report.Points[i].GrossSavedUSD = RoundUSD(report.Points[i].GrossSavedUSD)
 		report.Points[i].CompilerCostUSD = RoundUSD(report.Points[i].CompilerCostUSD)
 		report.Points[i].ValidatorCostUSD = RoundUSD(report.Points[i].ValidatorCostUSD)
 		report.Points[i].NetSavedUSD = RoundUSD(report.Points[i].NetSavedUSD)
+	}
+
+	totalProxyReqs := report.ProxyActual.Requests + unmeteredRequests
+	report.Coverage.TotalProxyRequests = totalProxyReqs
+	report.Coverage.MeteredRequests = report.ProxyActual.Requests
+	report.Coverage.UnmeteredRequests = unmeteredRequests
+	report.Coverage.DroppedEntries = droppedInWindow
+	if droppedInWindow > 0 {
+		report.Coverage.Complete = false
+		if earliestRawInWindow > 0 {
+			report.Coverage.EffectiveStart = earliestRawInWindow
+		}
+	}
+	if totalProxyReqs > 0 {
+		report.Coverage.MeteringCoveragePct = RoundPct(float64(report.ProxyActual.Requests) / float64(totalProxyReqs) * 100)
+	} else {
+		report.Coverage.MeteringCoveragePct = 100
 	}
 
 	if report.ProxyActual.TotalOrigTokens > 0 {
@@ -708,24 +1486,33 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 	}
 	report.DryRunPotential.EstimatedCompilerCostUSD = RoundUSD(rawDryRunCompUSD)
 
-	rawNetUSD := rawGrossSavedUSD - rawCompilerUSD - rawValidatorUSD
+	rawOperatingUSD := rawCompilerUSD + rawValidatorUSD
+	rawNetUSD := rawGrossSavedUSD - rawOperatingUSD
+	mq, pricingBasis := aggregateMeteringQuality(origProv, origTok, origHeur, sentProv, sentTok, sentHeur, modelSnapPricing, profEstPricing)
+
 	report.NetSavings.PricingConfigured = anyPricing
 	report.NetSavings.OriginalEstimatedCostUSD = RoundUSD(rawOrigCostUSD)
 	report.NetSavings.ProxyGrossSavedUSD = RoundUSD(rawGrossSavedUSD)
 	report.NetSavings.CompilerCostUSD = RoundUSD(rawCompilerUSD)
 	report.NetSavings.ValidatorCostUSD = RoundUSD(rawValidatorUSD)
+	report.NetSavings.TotalOperatingCostUSD = RoundUSD(rawOperatingUSD)
+	report.NetSavings.CostBreakdown = costBreakdown.Rounded()
 	report.NetSavings.UpstreamCacheSavedUSD = RoundUSD(rawCacheSavedUSD)
 	report.NetSavings.NetSavedUSD = RoundUSD(rawNetUSD)
+	report.NetSavings.MeteringQuality = mq
+	report.NetSavings.PricingBasis = pricingBasis
 	if rawOrigCostUSD > 0 {
 		report.NetSavings.NetCostReductionPct = RoundPct(rawNetUSD / rawOrigCostUSD * 100)
 	}
 	if rawGrossSavedUSD > 0 {
-		report.NetSavings.CompilerCostRatioPct = RoundPct((rawCompilerUSD + rawValidatorUSD) / rawGrossSavedUSD * 100)
+		report.NetSavings.CompilerCostRatioPct = RoundPct(rawOperatingUSD / rawGrossSavedUSD * 100)
 	}
 	switch {
 	case report.Breakdowns.ByMetering.ExactRequests > 0 && report.Breakdowns.ByMetering.EstimatedRequests == 0:
 		report.NetSavings.MeteringPrecision = "exact"
 	case report.Breakdowns.ByMetering.ExactRequests > 0 && report.Breakdowns.ByMetering.EstimatedRequests > 0:
+		report.NetSavings.MeteringPrecision = "mixed"
+	case sentProv > 0 || origTok > 0 || sentTok > 0:
 		report.NetSavings.MeteringPrecision = "mixed"
 	default:
 		report.NetSavings.MeteringPrecision = "estimated"
@@ -791,7 +1578,154 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 	return report, nil
 }
 
-// TotalsSnapshot returns all-time in-memory ledger totals (for /healthz and /api/logs ROI fields).
+// TotalsStructSnapshot returns all-time reconciled ledger totals (rollups + raw entries + independent model calls).
+func (s *MemoryLedgerStore) TotalsStructSnapshot() LedgerTotals {
+	var out LedgerTotals
+	var origProv, origTok, origHeur, sentProv, sentTok, sentHeur, modelSnap, profEst int64
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	for _, rb := range s.rollups {
+		out.HasData = true
+		if rb.AnyPricing {
+			out.AnyPricing = true
+		}
+		out.ProxyRequests += rb.ProxyRequests
+		out.AdoptedRequests += rb.AdoptedRequests
+		out.PassthroughRequests += rb.PassthroughRequests
+		out.UnmeteredRequests += rb.UnmeteredRequests
+		out.FullOrigTokens += rb.TotalOrigTokens
+		out.FullSentTokens += rb.TotalSentTokens
+		out.AdoptedOrigTokens += rb.AdoptedOrigTokens
+		out.AdoptedSavedTokens += rb.SavedTokens
+		out.CompilerCalls += rb.CompilerCalls
+		out.ValidatorCalls += rb.ValidatorCalls
+		out.CompilerIn += rb.CompilerIn
+		out.CompilerOut += rb.CompilerOut
+		out.ValidatorIn += rb.ValidatorIn
+		out.ValidatorOut += rb.ValidatorOut
+		out.GrossSavedUSD += rb.GrossSavedUSD
+		out.CompilerCostUSD += rb.CompilerCostUSD
+		out.ValidatorCostUSD += rb.ValidatorCostUSD
+		out.UpstreamCacheSavedUSD += rb.UpstreamCacheSavedUSD
+		out.CostBreakdown.SyncCompileUSD += rb.CostBreakdown.SyncCompileUSD
+		out.CostBreakdown.AsyncWarmupUSD += rb.CostBreakdown.AsyncWarmupUSD
+		out.CostBreakdown.FallbackCompileUSD += rb.CostBreakdown.FallbackCompileUSD
+		out.CostBreakdown.ValidatorUSD += rb.CostBreakdown.ValidatorUSD
+		out.CostBreakdown.ReaderUSD += rb.CostBreakdown.ReaderUSD
+		out.CostBreakdown.ManualWorkbenchUSD += rb.CostBreakdown.ManualWorkbenchUSD
+		out.CostBreakdown.DryRunUSD += rb.CostBreakdown.DryRunUSD
+		out.ExactCount += rb.ExactRequests
+		out.EstimatedCount += rb.EstimatedRequests
+		origProv += rb.OrigProviderCount
+		origTok += rb.OrigTokenizerCount
+		origHeur += rb.OrigHeuristicCount
+		sentProv += rb.SentProviderCount
+		sentTok += rb.SentTokenizerCount
+		sentHeur += rb.SentHeuristicCount
+		modelSnap += rb.PricingModelSnapshotCount
+		profEst += rb.PricingProfileEstimateCount
+	}
+
+	for i := range s.entries {
+		e := &s.entries[i]
+		if e.PricingSnapshot.HasPricing() || e.GrossSavedUSD > 0 || e.CompilerCostUSD > 0 || e.ValidatorCostUSD > 0 {
+			out.AnyPricing = true
+		}
+		if e.Mode == "dry_run" {
+			continue
+		}
+		out.HasData = true
+		if e.PricingBasis == PricingBasisModelSnapshot {
+			modelSnap++
+		} else if e.PricingBasis == PricingBasisProfileEstimate {
+			profEst++
+		}
+		if !e.ModelCallsAccounted {
+			out.CompilerIn += e.CompilerInputTokens
+			out.CompilerOut += e.CompilerOutputTokens
+			out.ValidatorIn += e.ValidatorInputTokens
+			out.ValidatorOut += e.ValidatorOutputTokens
+			out.CompilerCostUSD += e.CompilerCostUSD
+			out.ValidatorCostUSD += e.ValidatorCostUSD
+			out.CostBreakdown.SyncCompileUSD += e.CompilerCostUSD
+			out.CostBreakdown.ValidatorUSD += e.ValidatorCostUSD
+		}
+		if !e.UpstreamOK {
+			continue
+		}
+		if e.Unmetered || (e.OriginalTokens <= 0 && (e.Outcome == "bypass" || e.Outcome == "oversize")) {
+			out.UnmeteredRequests++
+			continue
+		}
+		out.ProxyRequests++
+		out.FullOrigTokens += e.OriginalTokens
+		out.FullSentTokens += e.SentTokens
+		if e.SavedTokens > 0 {
+			out.AdoptedRequests++
+			out.AdoptedOrigTokens += e.OriginalTokens
+			out.AdoptedSavedTokens += e.SavedTokens
+		} else {
+			out.PassthroughRequests++
+		}
+		out.GrossSavedUSD += e.GrossSavedUSD
+		out.UpstreamCacheSavedUSD += e.UpstreamCacheSavedUSD
+		if e.ExactMetering {
+			out.ExactCount++
+		} else {
+			out.EstimatedCount++
+		}
+		switch e.MeteringQuality.Original {
+		case "provider":
+			origProv++
+		case "tokenizer":
+			origTok++
+		case "heuristic":
+			origHeur++
+		}
+		switch e.MeteringQuality.Sent {
+		case "provider":
+			sentProv++
+		case "tokenizer":
+			sentTok++
+		case "heuristic":
+			sentHeur++
+		}
+	}
+
+	for i := range s.modelCalls {
+		mc := &s.modelCalls[i]
+		if mc.Pricing.HasPricing() || mc.CostUSD > 0 {
+			out.AnyPricing = true
+		}
+		if mc.PricingBasis == PricingBasisModelSnapshot {
+			modelSnap++
+		} else if mc.PricingBasis == PricingBasisProfileEstimate {
+			profEst++
+		}
+		compDelta, valDelta, _ := applyModelCallCost(&out.CostBreakdown, mc.Purpose, mc.CostUSD)
+		out.CompilerCostUSD += compDelta
+		out.ValidatorCostUSD += valDelta
+		if mc.Purpose.IsLiveOperatingCost() {
+			out.HasData = true
+			if mc.Purpose == PurposeValidator || mc.Purpose == PurposeReader {
+				out.ValidatorCalls++
+				out.ValidatorIn += mc.InputTokens
+				out.ValidatorOut += mc.OutputTokens
+			} else {
+				out.CompilerCalls++
+				out.CompilerIn += mc.InputTokens
+				out.CompilerOut += mc.OutputTokens
+			}
+		}
+	}
+
+	out.MeteringQuality, out.PricingBasis = aggregateMeteringQuality(origProv, origTok, origHeur, sentProv, sentTok, sentHeur, modelSnap, profEst)
+	return out
+}
+
+// TotalsSnapshot returns all-time in-memory ledger totals (backwards-compatible positional helper).
 func (s *MemoryLedgerStore) TotalsSnapshot() (
 	fullOrigTokens, fullSentTokens, adoptedOrigTokens, adoptedSavedTokens int64,
 	proxyRequests, passthroughRequests int64,
@@ -800,43 +1734,12 @@ func (s *MemoryLedgerStore) TotalsSnapshot() (
 	exactCount, estimatedCount int64,
 	anyPricing bool,
 ) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for i := range s.entries {
-		e := &s.entries[i]
-		if e.PricingSnapshot.HasPricing() {
-			anyPricing = true
-		}
-		if e.Mode == "dry_run" {
-			continue
-		}
-		compilerIn += e.CompilerInputTokens
-		compilerOut += e.CompilerOutputTokens
-		validatorIn += e.ValidatorInputTokens
-		validatorOut += e.ValidatorOutputTokens
-		compilerCostUSD += e.CompilerCostUSD
-		validatorCostUSD += e.ValidatorCostUSD
-		if !e.UpstreamOK {
-			continue
-		}
-		proxyRequests++
-		fullOrigTokens += e.OriginalTokens
-		fullSentTokens += e.SentTokens
-		if e.SavedTokens > 0 {
-			adoptedOrigTokens += e.OriginalTokens
-			adoptedSavedTokens += e.SavedTokens
-		} else {
-			passthroughRequests++
-		}
-		grossSavedUSD += e.GrossSavedUSD
-		cacheSavedUSD += e.UpstreamCacheSavedUSD
-		if e.ExactMetering {
-			exactCount++
-		} else {
-			estimatedCount++
-		}
-	}
-	return
+	t := s.TotalsStructSnapshot()
+	return t.FullOrigTokens, t.FullSentTokens, t.AdoptedOrigTokens, t.AdoptedSavedTokens,
+		t.ProxyRequests, t.PassthroughRequests,
+		t.CompilerIn, t.CompilerOut, t.ValidatorIn, t.ValidatorOut,
+		t.GrossSavedUSD, t.CompilerCostUSD, t.ValidatorCostUSD, t.UpstreamCacheSavedUSD,
+		t.ExactCount, t.EstimatedCount, t.AnyPricing
 }
 
 // Save atomically persists the compact JSON ledger file.
@@ -845,6 +1748,7 @@ func (s *MemoryLedgerStore) Save(path string) error {
 		return nil
 	}
 	cutoff := time.Now().Unix() - s.retentionSeconds
+	cutoffMinute := floorDiv64(cutoff, 60)
 
 	s.mu.Lock()
 	if !s.dirty {
@@ -858,6 +1762,15 @@ func (s *MemoryLedgerStore) Save(path string) error {
 		}
 	}
 	s.entries = pruned
+
+	prunedCalls := make([]ModelCallEntry, 0, len(s.modelCalls))
+	for _, mc := range s.modelCalls {
+		if mc.UnixTS >= cutoff {
+			prunedCalls = append(prunedCalls, mc)
+		}
+	}
+	s.modelCalls = prunedCalls
+
 	prunedCompiles := make([]CompileLedgerEntry, 0, len(s.compiles))
 	for _, c := range s.compiles {
 		if c.UnixTS >= cutoff {
@@ -865,10 +1778,36 @@ func (s *MemoryLedgerStore) Save(path string) error {
 		}
 	}
 	s.compiles = prunedCompiles
+
+	for m := range s.rollups {
+		if m < cutoffMinute {
+			delete(s.rollups, m)
+		}
+	}
+	if len(s.rollups) > maxRollupMinutes {
+		keys := make([]int64, 0, len(s.rollups))
+		for k := range s.rollups {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+		for i := 0; i < len(keys)-maxRollupMinutes; i++ {
+			delete(s.rollups, keys[i])
+		}
+	}
+
+	var rollupsOut map[string]LedgerRollupBucket
+	if len(s.rollups) > 0 {
+		rollupsOut = make(map[string]LedgerRollupBucket, len(s.rollups))
+		for m, rb := range s.rollups {
+			rollupsOut[strconv.FormatInt(m, 10)] = *rb
+		}
+	}
 	doc := persistedLedgerDoc{
 		SchemaVersion: LedgerSchemaVersion,
 		Entries:       append([]LedgerEntry(nil), s.entries...),
+		ModelCalls:    append([]ModelCallEntry(nil), s.modelCalls...),
 		Compiles:      append([]CompileLedgerEntry(nil), s.compiles...),
+		Rollups:       rollupsOut,
 	}
 	snapSeq := s.seq
 	s.mu.Unlock()
@@ -908,12 +1847,14 @@ func (s *MemoryLedgerStore) Save(path string) error {
 	s.mu.Lock()
 	if s.seq == snapSeq {
 		s.dirty = false
+		s.pendingEvents = 0
 	}
 	s.mu.Unlock()
 	return nil
 }
 
 // Load reads a compact JSON ledger file into memory, pruning expired entries.
+// Supports both ledger-v2 and legacy ledger-v1 schemas.
 func (s *MemoryLedgerStore) Load(path string) error {
 	if strings.TrimSpace(path) == "" {
 		return nil
@@ -929,12 +1870,14 @@ func (s *MemoryLedgerStore) Load(path string) error {
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return err
 	}
-	if doc.SchemaVersion != LedgerSchemaVersion {
+	if doc.SchemaVersion != LedgerSchemaVersion && doc.SchemaVersion != LedgerSchemaVersionV1 {
 		return fmt.Errorf("unsupported ledger schema: %s", doc.SchemaVersion)
 	}
 	nowUnix := time.Now().Unix()
 	cutoff := nowUnix - s.retentionSeconds
+	cutoffMinute := floorDiv64(cutoff, 60)
 	maxFuture := nowUnix + 3600
+	maxFutureMinute := floorDiv64(maxFuture, 60)
 
 	s.mu.Lock()
 	s.entries = s.entries[:0]
@@ -944,8 +1887,44 @@ func (s *MemoryLedgerStore) Load(path string) error {
 		}
 		s.entries = append(s.entries, e)
 	}
+	s.rollups = make(map[int64]*LedgerRollupBucket, len(doc.Rollups))
+	for rawKey, rb := range doc.Rollups {
+		minute, parseErr := strconv.ParseInt(rawKey, 10, 64)
+		if parseErr != nil || minute < cutoffMinute || minute > maxFutureMinute {
+			continue
+		}
+		rbCopy := rb
+		s.rollups[minute] = &rbCopy
+	}
 	if s.maxEntries > 0 && len(s.entries) > s.maxEntries {
-		s.entries = s.entries[len(s.entries)-s.maxEntries:]
+		drop := len(s.entries) - s.maxEntries
+		for i := 0; i < drop; i++ {
+			b := s.ensureRollupLocked(s.entries[i].UnixTS)
+			rollupEntryIntoBucket(b, &s.entries[i])
+		}
+		s.entries = s.entries[drop:]
+	}
+	s.modelCalls = s.modelCalls[:0]
+	s.seenCallIDs = make(map[string]struct{}, len(doc.ModelCalls))
+	for _, mc := range doc.ModelCalls {
+		if mc.UnixTS < cutoff || mc.UnixTS > maxFuture || mc.InputTokens < 0 || mc.OutputTokens < 0 || mc.CostUSD < 0 {
+			continue
+		}
+		if mc.CallID != "" {
+			if _, dup := s.seenCallIDs[mc.CallID]; dup {
+				continue
+			}
+			s.seenCallIDs[mc.CallID] = struct{}{}
+		}
+		s.modelCalls = append(s.modelCalls, mc)
+	}
+	if s.maxModelCalls > 0 && len(s.modelCalls) > s.maxModelCalls {
+		drop := len(s.modelCalls) - s.maxModelCalls
+		for i := 0; i < drop; i++ {
+			b := s.ensureRollupLocked(s.modelCalls[i].UnixTS)
+			rollupModelCallIntoBucket(b, &s.modelCalls[i])
+		}
+		s.modelCalls = s.modelCalls[drop:]
 	}
 	s.compiles = s.compiles[:0]
 	for _, c := range doc.Compiles {
@@ -955,6 +1934,7 @@ func (s *MemoryLedgerStore) Load(path string) error {
 		s.compiles = append(s.compiles, c)
 	}
 	s.dirty = false
+	s.pendingEvents = 0
 	s.seq++
 	s.mu.Unlock()
 	return nil

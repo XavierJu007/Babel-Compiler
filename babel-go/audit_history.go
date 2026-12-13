@@ -68,9 +68,11 @@ type AuditHistoryEntry struct {
 	RequestID                   string                    `json:"request_id,omitempty"`
 	ClientName                  string                    `json:"client_name,omitempty"`
 	UpstreamModel               string                    `json:"upstream_model,omitempty"`
+	Mode                        string                    `json:"mode,omitempty"`
 	ReasonCode                  telemetry.ReasonCode      `json:"reason_code,omitempty"`
 	ReasonLabel                 string                    `json:"reason_label,omitempty"`
 	ReasonDetail                string                    `json:"reason_detail,omitempty"`
+	BlockReasons                []telemetry.BlockReason   `json:"block_reasons,omitempty"`
 	WhyAdopted                  []string                  `json:"why_adopted,omitempty"`
 	Stages                      []telemetry.StageTiming   `json:"stages,omitempty"`
 	Metering                    *telemetry.MeteringDetail `json:"metering,omitempty"`
@@ -123,9 +125,11 @@ type persistedAuditEntry struct {
 	RequestID                   string                    `json:"request_id,omitempty"`
 	ClientName                  string                    `json:"client_name,omitempty"`
 	UpstreamModel               string                    `json:"upstream_model,omitempty"`
+	Mode                        string                    `json:"mode,omitempty"`
 	ReasonCode                  telemetry.ReasonCode      `json:"reason_code,omitempty"`
 	ReasonLabel                 string                    `json:"reason_label,omitempty"`
 	ReasonDetail                string                    `json:"reason_detail,omitempty"`
+	BlockReasons                []telemetry.BlockReason   `json:"block_reasons,omitempty"`
 	WhyAdopted                  []string                  `json:"why_adopted,omitempty"`
 	Stages                      []telemetry.StageTiming   `json:"stages,omitempty"`
 	Metering                    *telemetry.MeteringDetail `json:"metering,omitempty"`
@@ -661,9 +665,11 @@ func buildProxyAuditHistoryEntry(entry ProxyLog, now time.Time, bodySanitized, r
 		RequestID:                   entry.RequestID,
 		ClientName:                  entry.ClientName,
 		UpstreamModel:               entry.UpstreamModel,
+		Mode:                        entry.Mode,
 		ReasonCode:                  entry.ReasonCode,
 		ReasonLabel:                 entry.ReasonLabel,
 		ReasonDetail:                entry.ReasonDetail,
+		BlockReasons:                append([]telemetry.BlockReason(nil), entry.BlockReasons...),
 		WhyAdopted:                  append([]string(nil), entry.WhyAdopted...),
 		Stages:                      append([]telemetry.StageTiming(nil), entry.Stages...),
 		Metering:                    entry.Metering,
@@ -872,12 +878,18 @@ func applyInspectorToAuditHistoryEntry(e *AuditHistoryEntry, upd inspectorUpdate
 	if upd.UpstreamModel != "" {
 		e.UpstreamModel = upd.UpstreamModel
 	}
+	if upd.Mode != "" {
+		e.Mode = upd.Mode
+	}
 	if upd.ReasonCode != "" && (e.ReasonCode == "" || e.ReasonCode == telemetry.ReasonPassthroughPolicy || upd.ReasonCode == telemetry.ReasonUpstreamError) {
 		e.ReasonCode = upd.ReasonCode
 		e.ReasonLabel = upd.ReasonLabel
 		if upd.ReasonDetail != "" {
 			e.ReasonDetail = upd.ReasonDetail
 		}
+	}
+	if len(upd.BlockReasons) > 0 {
+		e.BlockReasons = append([]telemetry.BlockReason(nil), upd.BlockReasons...)
 	}
 	if len(upd.WhyAdopted) > 0 {
 		e.WhyAdopted = append([]string(nil), upd.WhyAdopted...)
@@ -1254,9 +1266,11 @@ func loadAuditHistory() {
 			RequestID:                   pe.RequestID,
 			ClientName:                  pe.ClientName,
 			UpstreamModel:               pe.UpstreamModel,
+			Mode:                        pe.Mode,
 			ReasonCode:                  pe.ReasonCode,
 			ReasonLabel:                 pe.ReasonLabel,
 			ReasonDetail:                pe.ReasonDetail,
+			BlockReasons:                pe.BlockReasons,
 			WhyAdopted:                  pe.WhyAdopted,
 			Stages:                      pe.Stages,
 			Metering:                    pe.Metering,
@@ -1403,9 +1417,11 @@ func saveAuditHistory() {
 			RequestID:                   e.RequestID,
 			ClientName:                  e.ClientName,
 			UpstreamModel:               e.UpstreamModel,
+			Mode:                        e.Mode,
 			ReasonCode:                  e.ReasonCode,
 			ReasonLabel:                 e.ReasonLabel,
 			ReasonDetail:                e.ReasonDetail,
+			BlockReasons:                append([]telemetry.BlockReason(nil), e.BlockReasons...),
 			WhyAdopted:                  append([]string(nil), e.WhyAdopted...),
 			Stages:                      append([]telemetry.StageTiming(nil), e.Stages...),
 			Metering:                    e.Metering,
@@ -1418,31 +1434,38 @@ func saveAuditHistory() {
 
 	data, err := json.Marshal(doc)
 	if err != nil {
+		recordPersistenceAttempt("audit_history_save", err)
 		return
 	}
 	path := auditHistoryFilePath()
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
+		recordPersistenceAttempt("audit_history_save", err)
 		return
 	}
 	f, err := os.CreateTemp(dir, ".babel-audit-history-*")
 	if err != nil {
+		recordPersistenceAttempt("audit_history_save", err)
 		return
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
+		recordPersistenceAttempt("audit_history_save", err)
 		return
 	}
 	if err := f.Chmod(0600); err != nil {
 		_ = f.Close()
+		recordPersistenceAttempt("audit_history_save", err)
 		return
 	}
 	if err := f.Close(); err != nil {
+		recordPersistenceAttempt("audit_history_save", err)
 		return
 	}
 	if err := os.Rename(tmp, path); err != nil {
+		recordPersistenceAttempt("audit_history_save", err)
 		return
 	}
 	auditHistory.mu.Lock()
@@ -1450,6 +1473,7 @@ func saveAuditHistory() {
 		auditHistory.dirty = false
 	}
 	auditHistory.mu.Unlock()
+	recordPersistenceAttempt("audit_history_save", nil)
 }
 
 func startAuditHistoryFlusher() {

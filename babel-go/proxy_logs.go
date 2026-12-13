@@ -1487,17 +1487,19 @@ type inspectorUpdatePayload struct {
 	RequestID     string
 	ClientName    string
 	UpstreamModel string
+	Mode          string
 	ReasonCode    telemetry.ReasonCode
 	ReasonLabel   string
 	ReasonDetail  string
+	BlockReasons  []telemetry.BlockReason
 	WhyAdopted    []string
 	Stages        []telemetry.StageTiming
 	Metering      *telemetry.MeteringDetail
 }
 
 var (
-	pendingLogInspectors      = make(map[string]inspectorUpdatePayload)
-	pendingLogInspectorOrder  []string
+	pendingLogInspectors     = make(map[string]inspectorUpdatePayload)
+	pendingLogInspectorOrder []string
 )
 
 func applyInspectorToProxyLog(entry *ProxyLog, upd inspectorUpdatePayload) {
@@ -1513,12 +1515,18 @@ func applyInspectorToProxyLog(entry *ProxyLog, upd inspectorUpdatePayload) {
 	if upd.UpstreamModel != "" {
 		entry.UpstreamModel = upd.UpstreamModel
 	}
+	if upd.Mode != "" {
+		entry.Mode = upd.Mode
+	}
 	if upd.ReasonCode != "" && (entry.ReasonCode == "" || entry.ReasonCode == telemetry.ReasonPassthroughPolicy || upd.ReasonCode == telemetry.ReasonUpstreamError) {
 		entry.ReasonCode = upd.ReasonCode
 		entry.ReasonLabel = upd.ReasonLabel
 		if upd.ReasonDetail != "" {
 			entry.ReasonDetail = upd.ReasonDetail
 		}
+	}
+	if len(upd.BlockReasons) > 0 {
+		entry.BlockReasons = append([]telemetry.BlockReason(nil), upd.BlockReasons...)
 	}
 	if len(upd.WhyAdopted) > 0 {
 		entry.WhyAdopted = append([]string(nil), upd.WhyAdopted...)

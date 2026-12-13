@@ -9,29 +9,35 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/XavierJu007/Babel-Compiler/internal/telemetry"
 )
 
 // 包级默认保持保守：全部关闭，保证既有单测与 CLI 行为零变化。
 // 生产默认值只在 startServer() 中按环境变量补齐。
 var (
-	proxyPolicyMu           sync.RWMutex
-	proxyDryRun             bool
-	proxyValidationCacheTTL time.Duration
-	proxyNegativeCacheTTL   time.Duration
-	proxyCompileBudget          time.Duration
-	proxyAsyncWarmup            bool
-	proxySkipCacheControl       bool
+	proxyPolicyMu                 sync.RWMutex
+	proxyDryRun                   bool
+	proxyMode                     = telemetry.ProxyModeActive
+	proxyPolicyRevision           uint64 = 1
+	proxyPolicyOverrideSources           = map[string]string{}
+	proxyValidationCacheTTL       time.Duration
+	proxyNegativeCacheTTL         time.Duration
+	proxyCompileBudget            time.Duration
+	proxyAsyncWarmup              bool
+	proxySkipCacheControl         bool
 	proxyCompressDeveloper        bool
 	proxyCompressToolResults      bool
 	proxyValidationCachePersist   bool
 	proxyAutoRepairLiterals       bool
 	proxyCompressToolDescriptions bool
 	proxyToolResultDistill        = "off"
-	proxyMinRunes               = 35
-	proxySkipNonProse       bool
-	proxyLocalFastPath      bool
-	proxyWarmupWorkers      = defaultProxyMaxConcurrency
+	proxyMinRunes                 = 35
+	proxySkipNonProse             bool
+	proxyLocalFastPath            bool
+	proxyWarmupWorkers            = defaultProxyMaxConcurrency
 	// proxyDefaultDomains 与 proxyToolResultKeepRecent 为包级保守默认（nil / 2），
 	// 仅在 startServer / configureProxySpeedDefaults() 启动服务端默认值后默认激活 ["auto"] / 2。
 	proxyDefaultDomains       []string
@@ -41,6 +47,19 @@ var (
 	// system 与 tool:* 属于高复用前缀，始终在首次命中即预热；0 表示禁用 user 预热。
 	proxyWarmupUserMinHits = 1
 )
+
+func normalizeProxyMode(raw string) (telemetry.ProxyMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "active":
+		return telemetry.ProxyModeActive, nil
+	case "dry_run", "dry-run":
+		return telemetry.ProxyModeDryRun, nil
+	case "passthrough":
+		return telemetry.ProxyModePassthrough, nil
+	default:
+		return "", fmt.Errorf("无效的代理运行模式: %q（仅支持 active / dry_run / passthrough）", raw)
+	}
+}
 
 const (
 	proxyValidationCacheCapacity = 4096
@@ -150,22 +169,41 @@ func configureProxySpeedDefaults() {
 
 	proxyPolicyMu.Lock()
 	defer proxyPolicyMu.Unlock()
+	proxyPolicyOverrideSources = map[string]string{}
+	recordSrc := func(field, envName string, fromEnv bool) {
+		if fromEnv {
+			proxyPolicyOverrideSources[field] = "env:" + envName
+		} else {
+			proxyPolicyOverrideSources[field] = "default"
+		}
+	}
 
+	_, domainsFromEnv := os.LookupEnv("BABEL_PROXY_DOMAINS")
 	proxyDefaultDomains = parsedDefaultDomains
+	recordSrc("default_domains", "BABEL_PROXY_DOMAINS", domainsFromEnv)
 	if raw, ok := os.LookupEnv("BABEL_PROXY_TOOL_RESULT_KEEP_RECENT"); ok {
 		if value, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && value >= 0 && value <= 20 {
 			proxyToolResultKeepRecent = value
 		} else {
 			proxyToolResultKeepRecent = 2
 		}
+		recordSrc("tool_result_keep_recent", "BABEL_PROXY_TOOL_RESULT_KEEP_RECENT", true)
 	} else {
 		proxyToolResultKeepRecent = 2
+		recordSrc("tool_result_keep_recent", "", false)
 	}
 
 	if raw, ok := os.LookupEnv("BABEL_PROXY_DRY_RUN"); ok {
 		proxyDryRun = parseProxyBool(raw, false)
+		recordSrc("proxy_mode", "BABEL_PROXY_DRY_RUN", true)
 	} else {
 		proxyDryRun = false
+		recordSrc("proxy_mode", "", false)
+	}
+	if proxyDryRun {
+		proxyMode = telemetry.ProxyModeDryRun
+	} else {
+		proxyMode = telemetry.ProxyModeActive
 	}
 	if raw, ok := os.LookupEnv("BABEL_PROXY_VALIDATION_CACHE_TTL"); ok {
 		proxyValidationCacheTTL = parseProxyDuration(raw)
@@ -179,8 +217,10 @@ func configureProxySpeedDefaults() {
 	}
 	if raw, ok := os.LookupEnv("BABEL_PROXY_ASYNC_WARMUP"); ok {
 		proxyAsyncWarmup = parseProxyBool(raw, false)
+		recordSrc("async_warmup", "BABEL_PROXY_ASYNC_WARMUP", true)
 	} else {
 		proxyAsyncWarmup = true
+		recordSrc("async_warmup", "", false)
 	}
 	if raw, ok := os.LookupEnv("BABEL_PROXY_MIN_RUNES"); ok {
 		if value, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && value > 0 {
@@ -188,28 +228,38 @@ func configureProxySpeedDefaults() {
 		} else {
 			proxyMinRunes = 35
 		}
+		recordSrc("min_runes", "BABEL_PROXY_MIN_RUNES", true)
 	} else {
 		proxyMinRunes = 150
+		recordSrc("min_runes", "", false)
 	}
 	if raw, ok := os.LookupEnv("BABEL_PROXY_SKIP_NON_PROSE"); ok {
 		proxySkipNonProse = parseProxyBool(raw, false)
+		recordSrc("skip_non_prose", "BABEL_PROXY_SKIP_NON_PROSE", true)
 	} else {
 		proxySkipNonProse = true
+		recordSrc("skip_non_prose", "", false)
 	}
 	if raw, ok := os.LookupEnv("BABEL_PROXY_LOCAL_FAST"); ok {
 		proxyLocalFastPath = parseProxyBool(raw, false)
+		recordSrc("local_fast_path", "BABEL_PROXY_LOCAL_FAST", true)
 	} else {
 		proxyLocalFastPath = true
+		recordSrc("local_fast_path", "", false)
 	}
 	if raw, ok := os.LookupEnv("BABEL_PROXY_COMPILE_BUDGET"); ok {
 		proxyCompileBudget = parseProxyDuration(raw)
+		recordSrc("compile_budget", "BABEL_PROXY_COMPILE_BUDGET", true)
 	} else {
 		proxyCompileBudget = 5 * time.Second
+		recordSrc("compile_budget", "", false)
 	}
 	if raw, ok := os.LookupEnv("BABEL_PROXY_SKIP_CACHE_CONTROL"); ok {
 		proxySkipCacheControl = parseProxyBool(raw, true)
+		recordSrc("skip_cache_control", "BABEL_PROXY_SKIP_CACHE_CONTROL", true)
 	} else {
 		proxySkipCacheControl = true
+		recordSrc("skip_cache_control", "", false)
 	}
 	if raw, ok := os.LookupEnv("BABEL_PROXY_VALIDATION_CACHE_PERSIST"); ok {
 		proxyValidationCachePersist = parseProxyBool(raw, true)
@@ -218,23 +268,31 @@ func configureProxySpeedDefaults() {
 	}
 	if raw, ok := os.LookupEnv("BABEL_PROXY_COMPRESS_DEVELOPER"); ok {
 		proxyCompressDeveloper = parseProxyBool(raw, false)
+		recordSrc("compress_developer", "BABEL_PROXY_COMPRESS_DEVELOPER", true)
 	} else {
 		proxyCompressDeveloper = false
+		recordSrc("compress_developer", "", false)
 	}
 	if raw, ok := os.LookupEnv("BABEL_PROXY_COMPRESS_TOOL_RESULTS"); ok {
 		proxyCompressToolResults = parseProxyBool(raw, true)
+		recordSrc("compress_tool_results", "BABEL_PROXY_COMPRESS_TOOL_RESULTS", true)
 	} else {
 		proxyCompressToolResults = true
+		recordSrc("compress_tool_results", "", false)
 	}
 	if raw, ok := os.LookupEnv("BABEL_PROXY_AUTO_REPAIR_LITERALS"); ok {
 		proxyAutoRepairLiterals = parseProxyBool(raw, false)
+		recordSrc("auto_repair_literals", "BABEL_PROXY_AUTO_REPAIR_LITERALS", true)
 	} else {
 		proxyAutoRepairLiterals = false
+		recordSrc("auto_repair_literals", "", false)
 	}
 	if raw, ok := os.LookupEnv("BABEL_PROXY_COMPRESS_TOOL_DESCRIPTIONS"); ok {
 		proxyCompressToolDescriptions = parseProxyBool(raw, false)
+		recordSrc("compress_tool_descriptions", "BABEL_PROXY_COMPRESS_TOOL_DESCRIPTIONS", true)
 	} else {
 		proxyCompressToolDescriptions = false
+		recordSrc("compress_tool_descriptions", "", false)
 	}
 	if raw, ok := os.LookupEnv("BABEL_PROXY_TOOL_RESULT_DISTILL"); ok {
 		if mode, err := normalizeToolResultDistillMode(raw); err == nil {
@@ -242,8 +300,10 @@ func configureProxySpeedDefaults() {
 		} else {
 			proxyToolResultDistill = "off"
 		}
+		recordSrc("tool_result_distill", "BABEL_PROXY_TOOL_RESULT_DISTILL", true)
 	} else {
 		proxyToolResultDistill = "off"
+		recordSrc("tool_result_distill", "", false)
 	}
 	if raw, ok := os.LookupEnv("BABEL_PROXY_WARMUP_USER_MIN_HITS"); ok {
 		if value, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && value >= 0 {
@@ -251,9 +311,12 @@ func configureProxySpeedDefaults() {
 		} else {
 			proxyWarmupUserMinHits = 2
 		}
+		recordSrc("warmup_user_min_hits", "BABEL_PROXY_WARMUP_USER_MIN_HITS", true)
 	} else {
 		proxyWarmupUserMinHits = 2
+		recordSrc("warmup_user_min_hits", "", false)
 	}
+	proxyPolicyRevision++
 	// 预热 worker 池上限与全局编译并发上限对齐（默认 16），实际并发度由 AIMD 自适应控制器
 	// 在 [1, maxLimit] 之间按延迟/背压动态扩缩，高并发云端或 vLLM 集群可自动跑满，拥塞时平滑收缩。
 	maxWarmup := defaultProxyMaxConcurrency
@@ -271,6 +334,7 @@ func configureProxySpeedDefaults() {
 
 type proxyPolicySnapshot struct {
 	DryRun                   bool
+	ProxyMode                telemetry.ProxyMode
 	SkipCacheControl         bool
 	CompressDeveloper        bool
 	CompressToolResults      bool
@@ -285,6 +349,7 @@ type proxyPolicySnapshot struct {
 	MinRunes                 int
 	DefaultDomains           []string
 	ToolResultKeepRecent     int
+	Revision                 uint64
 }
 
 func snapshotProxyPolicy() proxyPolicySnapshot {
@@ -294,8 +359,18 @@ func snapshotProxyPolicy() proxyPolicySnapshot {
 	if distillMode == "" {
 		distillMode = "off"
 	}
+	mode := proxyMode
+	if proxyDryRun && mode != telemetry.ProxyModeDryRun {
+		mode = telemetry.ProxyModeDryRun
+	} else if !proxyDryRun && mode == telemetry.ProxyModeDryRun {
+		mode = telemetry.ProxyModeActive
+	}
+	if mode == "" {
+		mode = telemetry.ProxyModeActive
+	}
 	return proxyPolicySnapshot{
-		DryRun:                   proxyDryRun,
+		DryRun:                   mode == telemetry.ProxyModeDryRun,
+		ProxyMode:                mode,
 		SkipCacheControl:         proxySkipCacheControl,
 		CompressDeveloper:        proxyCompressDeveloper,
 		CompressToolResults:      proxyCompressToolResults,
@@ -310,11 +385,13 @@ func snapshotProxyPolicy() proxyPolicySnapshot {
 		MinRunes:                 proxyMinRunes,
 		DefaultDomains:           append([]string(nil), proxyDefaultDomains...),
 		ToolResultKeepRecent:     proxyToolResultKeepRecent,
+		Revision:                 proxyPolicyRevision,
 	}
 }
 
 type proxyPolicyPatch struct {
 	DryRun                   *bool
+	ProxyMode                *string
 	SkipCacheControl         *bool
 	CompressDeveloper        *bool
 	CompressToolResults      *bool
@@ -327,6 +404,15 @@ type proxyPolicyPatch struct {
 	WarmupUserMinHits        *int
 	DefaultDomains           *string
 	ToolResultKeepRecent     *int
+}
+
+type validatedProxyPolicyPatch struct {
+	raw           proxyPolicyPatch
+	parsedMode    telemetry.ProxyMode
+	hasMode       bool
+	parsedBudget  time.Duration
+	parsedDomains []string
+	parsedDistill string
 }
 
 func parseStrictProxyDuration(raw string) (time.Duration, error) {
@@ -342,80 +428,143 @@ func parseStrictProxyDuration(raw string) (time.Duration, error) {
 	return value, nil
 }
 
-func updateProxyPolicy(patch proxyPolicyPatch) error {
-	var parsedBudget time.Duration
+func validateProxyPolicyPatch(patch proxyPolicyPatch) (validatedProxyPolicyPatch, error) {
+	v := validatedProxyPolicyPatch{raw: patch}
+	if patch.ProxyMode != nil {
+		m, err := normalizeProxyMode(*patch.ProxyMode)
+		if err != nil {
+			return v, err
+		}
+		v.parsedMode = m
+		v.hasMode = true
+	} else if patch.DryRun != nil {
+		if *patch.DryRun {
+			v.parsedMode = telemetry.ProxyModeDryRun
+		} else {
+			v.parsedMode = telemetry.ProxyModeActive
+		}
+		v.hasMode = true
+	}
 	if patch.CompileBudget != nil {
 		var err error
-		parsedBudget, err = parseStrictProxyDuration(*patch.CompileBudget)
+		v.parsedBudget, err = parseStrictProxyDuration(*patch.CompileBudget)
 		if err != nil {
-			return err
+			return v, err
 		}
 	}
 	if patch.WarmupUserMinHits != nil && *patch.WarmupUserMinHits < 0 {
-		return fmt.Errorf("user 预热频次阈值不能为负数")
+		return v, fmt.Errorf("user 预热频次阈值不能为负数")
 	}
 	if patch.ToolResultKeepRecent != nil && (*patch.ToolResultKeepRecent < 0 || *patch.ToolResultKeepRecent > 20) {
-		return fmt.Errorf("历史工具输出保留轮次须在 0 至 20 之间")
+		return v, fmt.Errorf("历史工具输出保留轮次须在 0 至 20 之间")
 	}
-	var parsedDomains []string
 	if patch.DefaultDomains != nil {
 		var err error
-		parsedDomains, err = parseProxyDefaultDomains(*patch.DefaultDomains)
+		v.parsedDomains, err = parseProxyDefaultDomains(*patch.DefaultDomains)
 		if err != nil {
-			return err
+			return v, err
 		}
 	}
-	var parsedDistill string
 	if patch.ToolResultDistill != nil {
 		var err error
-		parsedDistill, err = normalizeToolResultDistillMode(*patch.ToolResultDistill)
+		v.parsedDistill, err = normalizeToolResultDistillMode(*patch.ToolResultDistill)
 		if err != nil {
-			return err
+			return v, err
 		}
 	}
+	return v, nil
+}
+
+func applyValidatedProxyPolicyPatch(v validatedProxyPolicyPatch, source string) {
+	patch := v.raw
 	proxyPolicyMu.Lock()
 	defer proxyPolicyMu.Unlock()
-	if patch.DryRun != nil {
-		proxyDryRun = *patch.DryRun
-		dryRunLab.SyncActive(*patch.DryRun, time.Now())
+	if proxyPolicyOverrideSources == nil {
+		proxyPolicyOverrideSources = map[string]string{}
+	}
+	markSrc := func(field string) {
+		if source != "" {
+			proxyPolicyOverrideSources[field] = source
+		}
+	}
+	if v.hasMode {
+		proxyMode = v.parsedMode
+		proxyDryRun = v.parsedMode == telemetry.ProxyModeDryRun
+		dryRunLab.SyncMode(v.parsedMode, time.Now())
+		markSrc("proxy_mode")
 	}
 	if patch.SkipCacheControl != nil {
 		proxySkipCacheControl = *patch.SkipCacheControl
+		markSrc("skip_cache_control")
 	}
 	if patch.CompressDeveloper != nil {
 		proxyCompressDeveloper = *patch.CompressDeveloper
+		markSrc("compress_developer")
 	}
 	if patch.CompressToolResults != nil {
 		proxyCompressToolResults = *patch.CompressToolResults
+		markSrc("compress_tool_results")
 	}
 	if patch.AutoRepairLiterals != nil {
 		proxyAutoRepairLiterals = *patch.AutoRepairLiterals
+		markSrc("auto_repair_literals")
 	}
 	if patch.CompressToolDescriptions != nil {
 		proxyCompressToolDescriptions = *patch.CompressToolDescriptions
+		markSrc("compress_tool_descriptions")
 	}
 	if patch.ToolResultDistill != nil {
-		proxyToolResultDistill = parsedDistill
+		proxyToolResultDistill = v.parsedDistill
+		markSrc("tool_result_distill")
 	}
 	if patch.AsyncWarmup != nil {
 		proxyAsyncWarmup = *patch.AsyncWarmup
+		markSrc("async_warmup")
 	}
 	if patch.LocalFastPath != nil {
 		proxyLocalFastPath = *patch.LocalFastPath
+		markSrc("local_fast_path")
 	}
 	if patch.CompileBudget != nil {
-		proxyCompileBudget = parsedBudget
+		proxyCompileBudget = v.parsedBudget
+		markSrc("compile_budget")
 	}
 	if patch.WarmupUserMinHits != nil {
 		proxyWarmupUserMinHits = *patch.WarmupUserMinHits
+		markSrc("warmup_user_min_hits")
 	}
 	if patch.DefaultDomains != nil {
-		proxyDefaultDomains = parsedDomains
+		proxyDefaultDomains = v.parsedDomains
+		markSrc("default_domains")
 	}
 	if patch.ToolResultKeepRecent != nil {
 		proxyToolResultKeepRecent = *patch.ToolResultKeepRecent
+		markSrc("tool_result_keep_recent")
 	}
+	proxyPolicyRevision++
+}
+
+func updateProxyPolicyWithSource(patch proxyPolicyPatch, source string) error {
+	v, err := validateProxyPolicyPatch(patch)
+	if err != nil {
+		return err
+	}
+	applyValidatedProxyPolicyPatch(v, source)
 	return nil
+}
+
+func updateProxyPolicy(patch proxyPolicyPatch) error {
+	return updateProxyPolicyWithSource(patch, "runtime_api")
+}
+
+func proxyPolicyOverrideSourcesSnapshot() (map[string]string, uint64) {
+	proxyPolicyMu.RLock()
+	defer proxyPolicyMu.RUnlock()
+	out := make(map[string]string, len(proxyPolicyOverrideSources))
+	for k, v := range proxyPolicyOverrideSources {
+		out[k] = v
+	}
+	return out, proxyPolicyRevision
 }
 
 // proxySpeedDurationLabel 让关掉的缓存显示为 off，而不是 0s。
@@ -433,25 +582,26 @@ func proxySpeedSummary() map[string]any {
 		defaultDomains = []string{}
 	}
 	return map[string]any{
-		"dry_run":                  snap.DryRun,
-		"validation_cache_ttl":     proxyValidationCacheTTL.String(),
-		"negative_cache_ttl":       proxyNegativeCacheTTL.String(),
-		"compile_budget":           proxySpeedDurationLabel(snap.CompileBudget),
-		"async_warmup":             snap.AsyncWarmup,
-		"skip_cache_control":       snap.SkipCacheControl,
-		"validation_cache_persist": proxyValidationCachePersist,
+		"dry_run":                    snap.DryRun,
+		"proxy_mode":                 string(snap.ProxyMode),
+		"validation_cache_ttl":       proxyValidationCacheTTL.String(),
+		"negative_cache_ttl":         proxyNegativeCacheTTL.String(),
+		"compile_budget":             proxySpeedDurationLabel(snap.CompileBudget),
+		"async_warmup":               snap.AsyncWarmup,
+		"skip_cache_control":         snap.SkipCacheControl,
+		"validation_cache_persist":   proxyValidationCachePersist,
 		"compress_developer":         snap.CompressDeveloper,
 		"compress_tool_results":      snap.CompressToolResults,
 		"auto_repair_literals":       snap.AutoRepairLiterals,
 		"compress_tool_descriptions": snap.CompressToolDescriptions,
 		"tool_result_distill":        snap.ToolResultDistill,
 		"warmup_user_min_hits":       snap.WarmupUserMinHits,
-		"min_runes":                snap.MinRunes,
-		"skip_non_prose":           snap.SkipNonProse,
-		"local_fast_path":          snap.LocalFastPath,
-		"warmup_workers":           proxyWarmupWorkers,
-		"default_domains":          defaultDomains,
-		"tool_result_keep_recent":  snap.ToolResultKeepRecent,
+		"min_runes":                  snap.MinRunes,
+		"skip_non_prose":             snap.SkipNonProse,
+		"local_fast_path":            snap.LocalFastPath,
+		"warmup_workers":             proxyWarmupWorkers,
+		"default_domains":            defaultDomains,
+		"tool_result_keep_recent":    snap.ToolResultKeepRecent,
 	}
 }
 
@@ -480,6 +630,7 @@ func isNonProsePayload(text string) bool {
 const maxShadowWarmupQueueBytes = 32 * 1024 * 1024
 
 type shadowWarmupJob struct {
+	jobID              string
 	protocol           string
 	role               string
 	text               string
@@ -490,9 +641,12 @@ type shadowWarmupJob struct {
 	domains            []string
 	cacheKey           string
 	autoRepairLiterals bool
+	dryRun             bool
 	reservedBytes      int64
 	enqueuedAt         time.Time
 }
+
+var warmupJobSeq atomic.Uint64
 
 // warmupPriorityForRole orders high-reuse prefixes ahead of one-off user turns:
 // 0 = system/developer (highest), 1 = tool schemas, 2 = user/other.
@@ -795,6 +949,10 @@ func enqueueShadowWarmupWithKeyAndConfig(protocol, role, text string, p Profile,
 }
 
 func enqueueShadowWarmupWithOptions(protocol, role, text string, p Profile, cfg *Config, dialect Dialect, keywords, domains []string, precomputedKey string, autoRepairLiterals bool) warmupStatus {
+	return enqueueShadowWarmupWithMode(protocol, role, text, p, cfg, dialect, keywords, domains, precomputedKey, autoRepairLiterals, false)
+}
+
+func enqueueShadowWarmupWithMode(protocol, role, text string, p Profile, cfg *Config, dialect Dialect, keywords, domains []string, precomputedKey string, autoRepairLiterals, dryRun bool) warmupStatus {
 	key := precomputedKey
 	if key == "" {
 		key = makeCacheKey(dialect, p, text)
@@ -803,11 +961,14 @@ func enqueueShadowWarmupWithOptions(protocol, role, text string, p Profile, cfg 
 		// 同一文本已在预热：调用方必须继续直通，绝不能跌穿到同步编译。
 		return warmupInFlight
 	}
+	now := time.Now()
 	job := shadowWarmupJob{
+		jobID:    fmt.Sprintf("warmup-%d-%d", now.UnixNano(), warmupJobSeq.Add(1)),
 		protocol: protocol, role: role, text: text, profile: p, cfg: cfg,
 		dialect: dialect, keywords: keywords, domains: domains, cacheKey: key,
 		autoRepairLiterals: autoRepairLiterals,
-		enqueuedAt:         time.Now(),
+		dryRun:             dryRun,
+		enqueuedAt:         now,
 	}
 	job.reservedBytes = approxShadowWarmupJobBytes(job)
 	shadowWarmupMu.Lock()
@@ -894,6 +1055,26 @@ func executeWarmupTargetContext(ctx context.Context, job shadowWarmupJob, target
 	// never eats into the LLM round-trip deadline.
 	execCtx, cancel := context.WithTimeout(ctx, shadowWarmupTimeout)
 	defer cancel()
+
+	// Tag background async warmup context with explicit origin, job ID, purpose, and primary profile
+	// so every LLM call (compiler, fallback, reader, validator) emits an independent ModelCallCompleted
+	// event with its actual profile/model pricing snapshot even if the cache entry is never hit later.
+	jobID := job.jobID
+	if jobID == "" {
+		jobID = fmt.Sprintf("warmup-%d-%d", time.Now().UnixNano(), warmupJobSeq.Add(1))
+	}
+	origin := modelCallOriginLiveProxy
+	if job.dryRun {
+		origin = modelCallOriginDryRun
+	}
+	isFallbackTarget := target.Name != "" && job.profile.Name != "" && target.Name != job.profile.Name
+	purpose := telemetry.PurposeProxyAsyncWarmup
+	if isFallbackTarget {
+		purpose = telemetry.PurposeFallbackCompile
+	}
+	execCtx = withModelCallOrigin(execCtx, origin, "", jobID)
+	execCtx = withModelCallPurpose(execCtx, purpose)
+	execCtx = withPrimaryProfile(execCtx, job.profile)
 
 	targetKey := job.cacheKey
 	if target.Name != job.profile.Name || target.Model != job.profile.Model || target.BaseURL != job.profile.BaseURL {

@@ -54,17 +54,90 @@ func roundMs(d time.Duration) float64 {
 	return math.Round(ms*100) / 100
 }
 
-// Record appends a completed/skipped/failed/fallback stage timing.
+// StageStatus constants for real stage observations.
+const (
+	StageStatusPassed           = "passed"
+	StageStatusFailed           = "failed"
+	StageStatusSkipped          = "skipped"
+	StageStatusNotApplicable    = "not_applicable"
+	StageStatusReusedValidation = "reused_validation"
+	StageStatusUnknown          = "unknown"
+)
+
+// StageObservation captures a real measured pipeline stage execution and its evidence.
+type StageObservation struct {
+	Stage    string
+	Executed bool
+	Status   string // passed | failed | skipped | not_applicable | reused_validation | unknown
+	Duration time.Duration
+	Method   string
+	Detail   string
+	Evidence []string
+}
+
+func normalizeStageStatus(status string, executed bool) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "ok", "passed":
+		if !executed {
+			return StageStatusNotApplicable
+		}
+		return StageStatusPassed
+	case "failed", "fallback", "error":
+		return StageStatusFailed
+	case "skipped":
+		return StageStatusSkipped
+	case "not_applicable", "n/a":
+		return StageStatusNotApplicable
+	case "reused_validation":
+		return StageStatusReusedValidation
+	case "unknown":
+		return StageStatusUnknown
+	default:
+		if !executed {
+			return StageStatusNotApplicable
+		}
+		return StageStatusUnknown
+	}
+}
+
+// RecordObservation appends a real stage execution observation with measured timing and evidence.
+func (t *StageTrace) RecordObservation(obs StageObservation) {
+	if t == nil {
+		return
+	}
+	durMs := 0.0
+	if obs.Executed && obs.Duration > 0 {
+		durMs = roundMs(obs.Duration)
+	}
+	var ev []string
+	if len(obs.Evidence) > 0 {
+		ev = append([]string(nil), obs.Evidence...)
+	}
+	t.stages = append(t.stages, telemetry.StageTiming{
+		Name:       obs.Stage,
+		Label:      StageLabel(obs.Stage),
+		Executed:   obs.Executed,
+		Status:     normalizeStageStatus(obs.Status, obs.Executed),
+		DurationMs: durMs,
+		Method:     obs.Method,
+		Detail:     obs.Detail,
+		Evidence:   ev,
+	})
+}
+
+// Record appends a completed/skipped/failed stage timing (maps legacy "ok" to "passed").
 func (t *StageTrace) Record(name, status string, d time.Duration, detail string) {
 	if t == nil {
 		return
 	}
-	t.stages = append(t.stages, telemetry.StageTiming{
-		Name:       name,
-		Label:      StageLabel(name),
-		Status:     status,
-		DurationMs: roundMs(d),
-		Detail:     detail,
+	low := strings.ToLower(strings.TrimSpace(status))
+	executed := low == "ok" || low == "passed" || low == "failed" || low == "fallback" || low == "error"
+	t.RecordObservation(StageObservation{
+		Stage:    name,
+		Executed: executed,
+		Status:   status,
+		Duration: d,
+		Detail:   detail,
 	})
 }
 

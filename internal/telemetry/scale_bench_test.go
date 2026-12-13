@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -95,12 +96,16 @@ func benchmarkLedgerPersistScale(b *testing.B, records int) {
 	store := seedLedgerStore(records, now)
 	path := filepath.Join(b.TempDir(), fmt.Sprintf("ledger_%d.json", records))
 	b.ResetTimer()
+	var fileBytes int64
 	for i := 0; i < b.N; i++ {
 		store.mu.Lock()
 		store.dirty = true
 		store.mu.Unlock()
 		if err := store.Save(path); err != nil {
 			b.Fatalf("Save failed: %v", err)
+		}
+		if fi, err := os.Stat(path); err == nil {
+			fileBytes = fi.Size()
 		}
 		loaded := NewMemoryLedgerStore(records + 16)
 		if err := loaded.Load(path); err != nil {
@@ -110,10 +115,14 @@ func benchmarkLedgerPersistScale(b *testing.B, records int) {
 			b.Fatalf("count mismatch: got %d want %d", loaded.Count(), records)
 		}
 	}
+	if fileBytes > 0 {
+		b.ReportMetric(float64(fileBytes)/(1024*1024), "file_MB")
+	}
 }
 
 func BenchmarkLedgerPersistAndLoad_10k(b *testing.B)  { benchmarkLedgerPersistScale(b, 10_000) }
 func BenchmarkLedgerPersistAndLoad_100k(b *testing.B) { benchmarkLedgerPersistScale(b, 100_000) }
+func BenchmarkLedgerPersistAndLoad_1M(b *testing.B)   { benchmarkLedgerPersistScale(b, 1_000_000) }
 
 func benchmarkHistoryStoreQueryScale(b *testing.B, records int) {
 	now := time.Now()

@@ -25,11 +25,14 @@ type DryRunSample struct {
 	ReasonLabel          string     `json:"reason_label"`
 }
 
-// DryRunStrategyComparison compares local_only vs balanced vs deep on observed traffic.
+// DryRunStrategyComparison compares local_only vs active/balanced vs projected deep on observed traffic.
 type DryRunStrategyComparison struct {
 	Strategy                 string  `json:"strategy"` // local_only | balanced | deep
 	Label                    string  `json:"label"`
-	Basis                    string  `json:"basis,omitempty"` // measured_local | measured_dry_run | projected_deep_estimate
+	Basis                    string  `json:"basis,omitempty"`            // measured_local | measured_dry_run | projected_deep_estimate
+	Comparability            string  `json:"comparability,omitempty"`    // partial_measured | measured | projected
+	SourceLabel              string  `json:"source_label,omitempty"`     // human-readable provenance label
+	EffectivePreset          string  `json:"effective_preset,omitempty"` // actual configured preset for the observed Dry-Run row
 	PotentialSavedTokens     int64   `json:"potential_saved_tokens"`
 	PotentialSavingsRatePct  float64 `json:"potential_savings_rate_pct"`
 	EstimatedOverhead        string  `json:"estimated_overhead"` // low | medium | high
@@ -38,20 +41,23 @@ type DryRunStrategyComparison struct {
 
 // DryRunLabSummary is the compact status embedded in /healthz and /api/logs.
 type DryRunLabSummary struct {
-	Active                   bool    `json:"active"`
-	SessionID                string  `json:"session_id,omitempty"`
-	StartedAt                string  `json:"started_at,omitempty"`
-	ElapsedSec               int64   `json:"elapsed_sec"`
-	ObservedRequests         int64   `json:"observed_requests"`
-	WouldAdoptRequests       int64   `json:"would_adopt_requests"`
-	TotalOrigTokens          int64   `json:"total_orig_tokens"`
-	PotentialSavedTokens     int64   `json:"potential_saved_tokens"`
-	PotentialSavingsRatePct  float64 `json:"potential_savings_rate_pct"`
-	EstimatedCompilerCostUSD float64 `json:"estimated_compiler_cost_usd"`
-	EstimatedNetSavedUSD     float64 `json:"estimated_net_saved_usd"`
+	Active                   bool            `json:"active"`
+	ProxyMode                ProxyMode       `json:"proxy_mode"`
+	ExperimentState          ExperimentState `json:"experiment_state"`
+	ActivePreset             string          `json:"active_preset,omitempty"`
+	SessionID                string          `json:"session_id,omitempty"`
+	StartedAt                string          `json:"started_at,omitempty"`
+	ElapsedSec               int64           `json:"elapsed_sec"`
+	ObservedRequests         int64           `json:"observed_requests"`
+	WouldAdoptRequests       int64           `json:"would_adopt_requests"`
+	TotalOrigTokens          int64           `json:"total_orig_tokens"`
+	PotentialSavedTokens     int64           `json:"potential_saved_tokens"`
+	PotentialSavingsRatePct  float64         `json:"potential_savings_rate_pct"`
+	EstimatedCompilerCostUSD float64         `json:"estimated_compiler_cost_usd"`
+	EstimatedNetSavedUSD     float64         `json:"estimated_net_saved_usd"`
 }
 
-// DryRunLabState is the full payload returned by GET/POST /api/dry-run/lab.
+// DryRunLabState is the full payload returned by GET/POST /api/dry-run/lab (and /api/dry-run/session).
 type DryRunLabState struct {
 	DryRunLabSummary
 	Note               string                     `json:"note"`
@@ -64,6 +70,9 @@ type DryRunLab struct {
 	mu                       sync.RWMutex
 	seq                      atomic.Uint64
 	active                   bool
+	proxyMode                ProxyMode
+	experimentState          ExperimentState
+	activePreset             string
 	sessionID                string
 	startedAt                time.Time
 	stoppedAt                time.Time
@@ -76,24 +85,48 @@ type DryRunLab struct {
 	estimatedCompilerCostUSD float64
 	estimatedGrossSavedUSD   float64
 	samples                  []DryRunSample
+	seenDryRunCallIDs        map[string]struct{}
 }
 
 // NewDryRunLab initializes a DryRunLab instance.
 func NewDryRunLab() *DryRunLab {
 	return &DryRunLab{
-		samples: make([]DryRunSample, 0, maxDryRunLabSamples),
+		proxyMode:         ProxyModeActive,
+		experimentState:   ExperimentIdle,
+		activePreset:      "balanced",
+		samples:           make([]DryRunSample, 0, maxDryRunLabSamples),
+		seenDryRunCallIDs: make(map[string]struct{}),
 	}
 }
 
-// SyncActive aligns the lab session state with the runtime dry_run policy toggle.
+// SyncActive aligns the lab session state with a boolean dry_run toggle (backwards-compatible wrapper).
 func (l *DryRunLab) SyncActive(dryRun bool, now time.Time) {
+	mode := ProxyModeActive
+	if dryRun {
+		mode = ProxyModeDryRun
+	}
+	l.SyncMode(mode, now)
+}
+
+// SyncMode aligns the lab session with an explicit ProxyMode while preserving independent ExperimentState.
+func (l *DryRunLab) SyncMode(mode ProxyMode, now time.Time) {
 	if now.IsZero() {
 		now = time.Now()
 	}
+	if mode == "" {
+		mode = ProxyModeActive
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	prevMode := l.proxyMode
+	l.proxyMode = mode
+	if prevMode == mode {
+		return
+	}
+	dryRun := mode == ProxyModeDryRun
 	if dryRun && !l.active {
 		l.active = true
+		l.experimentState = ExperimentRunning
 		if l.sessionID == "" {
 			l.sessionID = fmt.Sprintf("dr-%d-%d", now.Unix(), l.seq.Add(1))
 			l.startedAt = now
@@ -103,8 +136,19 @@ func (l *DryRunLab) SyncActive(dryRun bool, now time.Time) {
 		l.stoppedAt = time.Time{}
 	} else if !dryRun && l.active {
 		l.active = false
+		l.experimentState = ExperimentCompleted
 		l.stoppedAt = now
 	}
+}
+
+// SyncPreset records the currently active strategy preset so Dry-Run comparison labels stay truthful.
+func (l *DryRunLab) SyncPreset(preset string) {
+	if preset == "" {
+		preset = "balanced"
+	}
+	l.mu.Lock()
+	l.activePreset = preset
+	l.mu.Unlock()
 }
 
 // Start begins a fresh active Dry-Run experiment session.
@@ -114,6 +158,8 @@ func (l *DryRunLab) Start(now time.Time) {
 	}
 	l.mu.Lock()
 	l.active = true
+	l.proxyMode = ProxyModeDryRun
+	l.experimentState = ExperimentRunning
 	l.sessionID = fmt.Sprintf("dr-%d-%d", now.Unix(), l.seq.Add(1))
 	l.startedAt = now
 	l.stoppedAt = time.Time{}
@@ -126,23 +172,21 @@ func (l *DryRunLab) Start(now time.Time) {
 	l.estimatedCompilerCostUSD = 0
 	l.estimatedGrossSavedUSD = 0
 	l.samples = l.samples[:0]
+	clear(l.seenDryRunCallIDs)
 	l.mu.Unlock()
 }
 
-// Reset clears collected samples/counters while preserving whether dry-run is active.
+// Reset clears collected samples/counters while preserving current ProxyMode and setting ExperimentState to idle.
 func (l *DryRunLab) Reset(now time.Time) {
 	if now.IsZero() {
 		now = time.Now()
 	}
 	l.mu.Lock()
 	l.sessionID = fmt.Sprintf("dr-%d-%d", now.Unix(), l.seq.Add(1))
-	if l.active {
-		l.startedAt = now
-		l.stoppedAt = time.Time{}
-	} else {
-		l.startedAt = time.Time{}
-		l.stoppedAt = time.Time{}
-	}
+	l.experimentState = ExperimentIdle
+	l.active = false
+	l.startedAt = time.Time{}
+	l.stoppedAt = time.Time{}
 	l.observedRequests = 0
 	l.wouldAdoptRequests = 0
 	l.totalOrigTokens = 0
@@ -152,10 +196,12 @@ func (l *DryRunLab) Reset(now time.Time) {
 	l.estimatedCompilerCostUSD = 0
 	l.estimatedGrossSavedUSD = 0
 	l.samples = l.samples[:0]
+	clear(l.seenDryRunCallIDs)
 	l.mu.Unlock()
 }
 
-// Stop ends the active Dry-Run experiment while keeping the final snapshot inspectable.
+// Stop ends the active Dry-Run experiment while keeping the final snapshot inspectable
+// and transitions experiment_state to completed (caller sets ProxyMode to passthrough or active).
 func (l *DryRunLab) Stop(now time.Time) {
 	if now.IsZero() {
 		now = time.Now()
@@ -165,10 +211,34 @@ func (l *DryRunLab) Stop(now time.Time) {
 		l.active = false
 		l.stoppedAt = now
 	}
+	l.experimentState = ExperimentCompleted
 	l.mu.Unlock()
 }
 
 func (l *DryRunLab) OnCompileCompleted(_ CompileCompleted) {}
+
+// OnModelCallCompleted captures Dry-Run compiler/validator spend directly from actual model calls.
+func (l *DryRunLab) OnModelCallCompleted(evt ModelCallCompleted) {
+	if evt.Purpose != PurposeDryRunCompile {
+		return
+	}
+	evt.Normalize()
+	if evt.CostUSD <= 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if evt.CallID != "" {
+		if l.seenDryRunCallIDs == nil {
+			l.seenDryRunCallIDs = make(map[string]struct{})
+		}
+		if _, dup := l.seenDryRunCallIDs[evt.CallID]; dup {
+			return
+		}
+		l.seenDryRunCallIDs[evt.CallID] = struct{}{}
+	}
+	l.estimatedCompilerCostUSD += evt.CostUSD
+}
 
 // OnRequestCompleted records dry-run observations into the experiment session.
 func (l *DryRunLab) OnRequestCompleted(evt RequestCompleted) {
@@ -189,6 +259,10 @@ func (l *DryRunLab) OnRequestCompleted(evt RequestCompleted) {
 	}
 	if !l.active && l.stoppedAt.IsZero() {
 		l.active = true
+		l.experimentState = ExperimentRunning
+		if l.proxyMode == "" {
+			l.proxyMode = ProxyModeDryRun
+		}
 	}
 
 	l.observedRequests++
@@ -231,6 +305,9 @@ func (l *DryRunLab) OnRequestCompleted(evt RequestCompleted) {
 	_, _, compCost, valCost, _, _ := evt.ComputeCosts()
 	if evt.PricingSnapshot.HasPricing() {
 		l.estimatedGrossSavedUSD += float64(evt.SavedTokens) * evt.PricingSnapshot.ConsumerInputUSDPer1M / 1e6
+	}
+	// Avoid double-counting when individual ModelCallCompleted events already booked dry-run spend.
+	if !evt.ModelCallsAccounted {
 		l.estimatedCompilerCostUSD += compCost + valCost
 	}
 
@@ -285,8 +362,31 @@ func (l *DryRunLab) summaryLocked(now time.Time) DryRunLabSummary {
 	if !l.startedAt.IsZero() {
 		startedStr = l.startedAt.UTC().Format(time.RFC3339)
 	}
+	mode := l.proxyMode
+	if mode == "" {
+		if l.active {
+			mode = ProxyModeDryRun
+		} else {
+			mode = ProxyModeActive
+		}
+	}
+	expState := l.experimentState
+	if expState == "" {
+		if l.active {
+			expState = ExperimentRunning
+		} else {
+			expState = ExperimentIdle
+		}
+	}
+	preset := l.activePreset
+	if preset == "" {
+		preset = "balanced"
+	}
 	return DryRunLabSummary{
 		Active:                   l.active,
+		ProxyMode:                mode,
+		ExperimentState:          expState,
+		ActivePreset:             preset,
 		SessionID:                l.sessionID,
 		StartedAt:                startedStr,
 		ElapsedSec:               elapsed,
@@ -305,6 +405,17 @@ func (l *DryRunLab) Summary(now time.Time) DryRunLabSummary {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	return l.summaryLocked(now)
+}
+
+func currentPresetRowLabel(preset string) string {
+	switch preset {
+	case "local_only":
+		return "当前策略（仅本地压缩）"
+	case "custom":
+		return "当前策略（自定义）"
+	default:
+		return "平衡模式"
+	}
 }
 
 // Snapshot returns the complete Dry-Run Lab view including strategy comparisons and recent samples.
@@ -326,6 +437,8 @@ func (l *DryRunLab) Snapshot(now time.Time) DryRunLabState {
 			Strategy:                 "local_only",
 			Label:                    "本地压缩",
 			Basis:                    "measured_local",
+			Comparability:            "partial_measured",
+			SourceLabel:              "观察到的本地缩减",
 			PotentialSavedTokens:     l.localSavedTokens,
 			PotentialSavingsRatePct:  localRate,
 			EstimatedOverhead:        "low",
@@ -333,8 +446,11 @@ func (l *DryRunLab) Snapshot(now time.Time) DryRunLabState {
 		},
 		{
 			Strategy:                 "balanced",
-			Label:                    "平衡模式",
+			Label:                    currentPresetRowLabel(sum.ActivePreset),
 			Basis:                    "measured_dry_run",
+			Comparability:            "measured",
+			SourceLabel:              "Dry-Run 实测",
+			EffectivePreset:          sum.ActivePreset,
 			PotentialSavedTokens:     l.potentialSavedTokens,
 			PotentialSavingsRatePct:  sum.PotentialSavingsRatePct,
 			EstimatedOverhead:        "medium",
@@ -344,6 +460,8 @@ func (l *DryRunLab) Snapshot(now time.Time) DryRunLabState {
 			Strategy:                 "deep",
 			Label:                    "深度压缩",
 			Basis:                    "projected_deep_estimate",
+			Comparability:            "projected",
+			SourceLabel:              "启发式外推",
 			PotentialSavedTokens:     l.deepSavedTokens,
 			PotentialSavingsRatePct:  deepRate,
 			EstimatedOverhead:        "high",
@@ -356,7 +474,7 @@ func (l *DryRunLab) Snapshot(now time.Time) DryRunLabState {
 
 	return DryRunLabState{
 		DryRunLabSummary:   sum,
-		Note:               "实验测算数据，仅用于评估不同压缩策略的潜在收益与成本，不计入已实现节省。",
+		Note:               "实验测算数据，仅用于评估不同压缩策略的潜在收益与成本，不计入已实现节省；深度压缩行为启发式外推预测，不等同于独立重放实测。",
 		StrategyComparison: comparison,
 		RecentSamples:      samplesCopy,
 	}

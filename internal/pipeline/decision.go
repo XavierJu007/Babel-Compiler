@@ -102,14 +102,15 @@ func (d CompressionDecision) BabelStatusHeader() string {
 }
 
 // BuildWhyAdopted produces concise, human-readable bullets for the Request Inspector
-// explaining why the candidate was adopted or why the original was preserved.
+// explaining why the candidate was adopted or why the original was preserved,
+// strictly grounded in real execution and validation facts.
 func BuildWhyAdopted(d CompressionDecision) []string {
 	var bullets []string
 	if d.SavedTokens > 0 && (d.Outcome == OutcomeAdopted || d.Outcome == OutcomeLocalFast || d.Outcome == OutcomeDryRunHit) {
 		pct := d.SavingsPct()
 		switch d.Reason {
 		case telemetry.ReasonAdoptedLocal:
-			bullets = append(bullets, "命中确定性本地无损压缩（<1ms），零编译模型调用开销")
+			bullets = append(bullets, "命中确定性本地无损压缩，零编译模型调用开销")
 		case telemetry.ReasonAdoptedCache:
 			bullets = append(bullets, "命中已校验的编译缓存，避免重复调用编译模型")
 		case telemetry.ReasonAdoptedDistill:
@@ -118,15 +119,28 @@ func BuildWhyAdopted(d CompressionDecision) []string {
 			bullets = append(bullets, "编译模型完成高密度语义压缩并缩短有效 Token")
 		case telemetry.ReasonDryRun:
 			if d.CompressionSource == "local" || d.Strategy == StrategyLocalFast || d.Strategy == StrategyLocalToolSchema || d.Strategy == StrategyDistill {
-				bullets = append(bullets, "Dry-Run 实验测算：本地确定性无损压缩（<1ms）有效，实际仍原样转发原文至上游")
+				bullets = append(bullets, "Dry-Run 实验测算：本地确定性无损压缩有效，实际仍原样转发原文至上游")
 			} else {
 				bullets = append(bullets, "Dry-Run 实验测算有效，实际仍原样转发原文至上游")
 			}
 		}
-		if d.Validation.Status == "passed" || d.Validation.Method == "local_fast" || d.Validation.Method == "local_checks" {
-			bullets = append(bullets, "技术字面量、数值约束与模态极性校验一致")
+		if d.Validation.Status == "passed" {
+			switch d.Validation.Method {
+			case "blind_read", "blind_validation":
+				bullets = append(bullets, "独立盲读与语义对照校验已通过")
+			case "llm_compare", "compare_llm":
+				bullets = append(bullets, "LLM 语义对照与字面量/数值校验已通过")
+			case "reused_validation", "cached":
+				bullets = append(bullets, "复用历史已通过的缓存校验结论，本次未重复调用验证模型")
+			case "local_fast", "local_checks", "local_guards":
+				bullets = append(bullets, "本地确定性字面量/数值/模态不变量校验通过（未调用语义审计模型）")
+			}
 		}
-		bullets = append(bullets, fmt.Sprintf("Token 数量减少 %d（%.1f%%）", d.SavedTokens, pct))
+		if d.DryRun {
+			bullets = append(bullets, fmt.Sprintf("潜在可省 %d Token（%.1f%%），实际未改写请求体", d.SavedTokens, pct))
+		} else {
+			bullets = append(bullets, fmt.Sprintf("Token 数量减少 %d（%.1f%%）", d.SavedTokens, pct))
+		}
 		return bullets
 	}
 

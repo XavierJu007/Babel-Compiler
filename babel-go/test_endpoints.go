@@ -53,8 +53,17 @@ type proxyChainTestRequest struct {
 	DryRun         *bool  `json:"dry_run"`
 }
 
+type proxyProbeStage struct {
+	Name       string  `json:"name"`
+	Label      string  `json:"label"`
+	Status     string  `json:"status"` // passed | failed | skipped | not_tested
+	DurationMs float64 `json:"duration_ms"`
+	Detail     string  `json:"detail,omitempty"`
+}
+
 type proxyChainTestResponse struct {
 	OK                 bool                    `json:"ok"`
+	Status             string                  `json:"status"` // passed | partial | failed | not_tested
 	TestKind           string                  `json:"test_kind"`
 	Protocol           string                  `json:"protocol"`
 	UpstreamConfigured bool                    `json:"upstream_configured"`
@@ -71,9 +80,41 @@ type proxyChainTestResponse struct {
 	SavingsPct         float64                 `json:"savings_pct"`
 	LatencyMS          int64                   `json:"latency_ms"`
 	Stages             []telemetry.StageTiming `json:"stages"`
+	ProbeStages        []proxyProbeStage       `json:"probe_stages,omitempty"`
 	Detail             string                  `json:"detail"`
 	Hint               string                  `json:"hint,omitempty"`
 }
+
+type probeResponseRecorder struct {
+	header     http.Header
+	statusCode int
+	body       bytes.Buffer
+}
+
+func newProbeResponseRecorder() *probeResponseRecorder {
+	return &probeResponseRecorder{
+		header:     make(http.Header),
+		statusCode: http.StatusOK,
+	}
+}
+
+func (p *probeResponseRecorder) Header() http.Header { return p.header }
+
+func (p *probeResponseRecorder) WriteHeader(code int) { p.statusCode = code }
+
+func (p *probeResponseRecorder) Write(b []byte) (int, error) {
+	const maxCapture = 64 * 1024
+	if p.body.Len() < maxCapture {
+		rem := maxCapture - p.body.Len()
+		if len(b) < rem {
+			rem = len(b)
+		}
+		p.body.Write(b[:rem])
+	}
+	return len(b), nil
+}
+
+func (p *probeResponseRecorder) Flush() {}
 
 // handleTestCompiler handles POST /api/test/compiler (and /api/config/test).
 func handleTestCompiler(w http.ResponseWriter, r *http.Request) {
@@ -469,7 +510,23 @@ func handleTestProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	baseURL := resolveProfileUpstreamBaseForTest(prof, kind, req.UpstreamURL)
+	upstreamOverride := strings.TrimSpace(req.UpstreamURL)
+	switch kind {
+	case protocol.KindOpenAI, protocol.KindResponses:
+		if upstreamOverride != "" && upstreamOverride == sanitizeURLCredentialsForDisplay(prof.UpstreamOpenAI) {
+			upstreamOverride = prof.UpstreamOpenAI
+		}
+	case protocol.KindAnthropic:
+		if upstreamOverride != "" && upstreamOverride == sanitizeURLCredentialsForDisplay(prof.UpstreamAnthropic) {
+			upstreamOverride = prof.UpstreamAnthropic
+		}
+	case protocol.KindGemini:
+		if upstreamOverride != "" && upstreamOverride == sanitizeURLCredentialsForDisplay(prof.UpstreamGemini) {
+			upstreamOverride = prof.UpstreamGemini
+		}
+	}
+
+	baseURL := resolveProfileUpstreamBaseForTest(prof, kind, upstreamOverride)
 	upstreamConfigured := baseURL != ""
 	targetURL := ""
 	model := strings.TrimSpace(req.Model)
@@ -479,35 +536,84 @@ func handleTestProxy(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			_ = json.NewEncoder(w).Encode(proxyChainTestResponse{
 				OK:                 false,
+				Status:             "failed",
 				TestKind:           "proxy",
 				Protocol:           string(kind),
 				UpstreamConfigured: false,
-				Detail:             err.Error(),
+				ProbeStages: []proxyProbeStage{
+					{Name: "upstream_config", Label: "上游配置格式", Status: "failed", Detail: err.Error()},
+					{Name: "local_compression", Label: "本地压缩策略", Status: "not_tested"},
+					{Name: "local_validation", Label: "本地验证", Status: "not_tested"},
+					{Name: "compiler_call", Label: "编译模型调用", Status: "not_tested"},
+					{Name: "live_upstream_request", Label: "实际上游请求", Status: "not_tested"},
+				},
+				Detail: err.Error(),
 			})
 			return
 		}
 		if err := validateOutboundURL(targetURL); err != nil {
+			detail := "上游地址未通过出站安全校验: " + err.Error()
 			_ = json.NewEncoder(w).Encode(proxyChainTestResponse{
 				OK:                 false,
+				Status:             "failed",
 				TestKind:           "proxy",
 				Protocol:           string(kind),
 				UpstreamConfigured: false,
 				TargetURL:          sanitizeURLCredentialsForDisplay(targetURL),
-				Detail:             "上游地址未通过出站安全校验: " + err.Error(),
+				ProbeStages: []proxyProbeStage{
+					{Name: "upstream_config", Label: "上游配置格式", Status: "failed", Detail: detail},
+					{Name: "local_compression", Label: "本地压缩策略", Status: "not_tested"},
+					{Name: "local_validation", Label: "本地验证", Status: "not_tested"},
+					{Name: "compiler_call", Label: "编译模型调用", Status: "not_tested"},
+					{Name: "live_upstream_request", Label: "实际上游请求", Status: "not_tested"},
+				},
+				Detail: detail,
 			})
 			return
 		}
 		if isProxySelfTarget(r, targetURL) {
+			detail := "上游地址指向当前 Babel 自身监听地址，已拒绝循环测试"
 			_ = json.NewEncoder(w).Encode(proxyChainTestResponse{
 				OK:                 false,
+				Status:             "failed",
 				TestKind:           "proxy",
 				Protocol:           string(kind),
 				UpstreamConfigured: false,
 				TargetURL:          sanitizeURLCredentialsForDisplay(targetURL),
-				Detail:             "上游地址指向当前 Babel 自身监听地址，已拒绝循环测试",
+				ProbeStages: []proxyProbeStage{
+					{Name: "upstream_config", Label: "上游配置格式", Status: "failed", Detail: detail},
+					{Name: "local_compression", Label: "本地压缩策略", Status: "not_tested"},
+					{Name: "local_validation", Label: "本地验证", Status: "not_tested"},
+					{Name: "compiler_call", Label: "编译模型调用", Status: "not_tested"},
+					{Name: "live_upstream_request", Label: "实际上游请求", Status: "not_tested"},
+				},
+				Detail: detail,
 			})
 			return
 		}
+	}
+
+	callerKey := strings.TrimSpace(req.UpstreamAPIKey)
+	if isEnvSecretRef(callerKey) {
+		detail := "代理测试不允许传入 env:VAR 引用，请直接提供临时明文 Key 或留空仅测本地压缩与路由"
+		_ = json.NewEncoder(w).Encode(proxyChainTestResponse{
+			OK:                 false,
+			Status:             "failed",
+			TestKind:           "proxy",
+			Protocol:           string(kind),
+			UpstreamConfigured: upstreamConfigured,
+			TargetURL:          sanitizeURLCredentialsForDisplay(targetURL),
+			Model:              model,
+			ProbeStages: []proxyProbeStage{
+				{Name: "upstream_config", Label: "上游配置格式", Status: "failed", Detail: detail},
+				{Name: "local_compression", Label: "本地压缩策略", Status: "not_tested"},
+				{Name: "local_validation", Label: "本地验证", Status: "not_tested"},
+				{Name: "compiler_call", Label: "编译模型调用", Status: "not_tested"},
+				{Name: "live_upstream_request", Label: "实际上游请求", Status: "not_tested"},
+			},
+			Detail: detail,
+		})
+		return
 	}
 
 	sample := strings.TrimSpace(req.SampleText)
@@ -516,130 +622,323 @@ func handleTestProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	started := time.Now()
-	trace := pipeline.NewStageTrace()
-
-	// Stage 1: Extract blocks using protocol shape.
-	tExtract := time.Now()
-	origTokens := countProxyTokens(sample, prof.TokenEncoding)
-	trace.Record(pipeline.StageExtractBlocks, "ok", time.Since(tExtract), fmt.Sprintf("协议 %s 提取 1 个系统提示词块（%d tok）", kind, origTokens))
-
-	// Stage 2: Local deterministic compression.
-	tLocal := time.Now()
-	localComp, _, localTok, localChanged := localCompressDeterministic(sample, prof.TokenEncoding, nil)
-	localSaved := 0
-	if localChanged && localTok > 0 && localTok < origTokens {
-		localSaved = origTokens - localTok
-		trace.Record(pipeline.StageLocalCompress, "ok", time.Since(tLocal), fmt.Sprintf("本地压缩节省 %d Token", localSaved))
-	} else {
-		localComp = sample
-		localTok = origTokens
-		trace.Record(pipeline.StageLocalCompress, "skipped", time.Since(tLocal), "本地压缩无进一步缩减")
-	}
-
-	// Stage 3/4/5: Check cache / validate.
-	tVal := time.Now()
-	issues := checkDeterministicInvariants(sample, localComp, nil)
-	valStatus := "ok"
-	valDetail := "本地字面量、数值与模态不变量校验通过"
-	if len(issues) > 0 {
-		valStatus = "fallback"
-		valDetail = "不变量校验未通过，回退原文"
-		localComp = sample
-		localTok = origTokens
-		localSaved = 0
-	}
-	trace.Record(pipeline.StageValidate, valStatus, time.Since(tVal), valDetail)
-
 	isDryRun := snapshotProxyPolicy().DryRun
 	if req.DryRun != nil {
 		isDryRun = *req.DryRun
 	}
 
-	upstreamForwarded := false
-	upstreamStatus := 0
-	callerKey := strings.TrimSpace(req.UpstreamAPIKey)
-	if isEnvSecretRef(callerKey) {
-		_ = json.NewEncoder(w).Encode(proxyChainTestResponse{
-			OK:                 false,
-			TestKind:           "proxy",
-			Protocol:           string(kind),
-			UpstreamConfigured: upstreamConfigured,
-			TargetURL:          sanitizeURLCredentialsForDisplay(targetURL),
-			Model:              model,
-			Detail:             "代理测试不允许传入 env:VAR 引用，请直接提供临时明文 Key 或留空仅测本地压缩与路由",
-		})
-		return
-	}
+	// R2-P1-06: When caller supplies an upstream_api_key AND upstream is configured,
+	// route the synthetic protocol request through the REAL local proxy pipeline end-to-end
+	// (never bypassing handleStructuredProxy and never leaking Babel's compiler API key).
 	if upstreamConfigured && callerKey != "" {
-		tFwd := time.Now()
-		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-		defer cancel()
-		forwardedPrompt := localComp
-		if isDryRun {
-			forwardedPrompt = sample
-		}
-		var body []byte
+		var (
+			proxyPath string
+			body      []byte
+			handlerFn http.HandlerFunc
+		)
 		switch kind {
 		case protocol.KindAnthropic:
+			proxyPath = "/v1/messages"
 			body, _ = json.Marshal(map[string]any{
 				"model":      model,
 				"max_tokens": 8,
-				"system":     forwardedPrompt,
+				"system":     sample,
 				"messages":   []map[string]any{{"role": "user", "content": "reply OK"}},
 			})
+			handlerFn = anthropicProxyHandler
 		case protocol.KindGemini:
+			proxyPath = "/v1beta/models/" + model + ":generateContent"
 			body, _ = json.Marshal(map[string]any{
-				"systemInstruction": map[string]any{"parts": []map[string]any{{"text": forwardedPrompt}}},
+				"systemInstruction": map[string]any{"parts": []map[string]any{{"text": sample}}},
 				"contents":          []map[string]any{{"role": "user", "parts": []map[string]any{{"text": "reply OK"}}}},
 				"generationConfig":  map[string]any{"maxOutputTokens": 8},
 			})
+			handlerFn = geminiRouteHandler
 		case protocol.KindResponses:
+			proxyPath = "/v1/responses"
 			body, _ = json.Marshal(map[string]any{
 				"model":             model,
-				"instructions":      forwardedPrompt,
+				"instructions":      sample,
 				"input":             "reply OK",
 				"max_output_tokens": 16,
 			})
+			handlerFn = openAIResponsesProxyHandler
 		default:
+			proxyPath = "/v1/chat/completions"
 			body, _ = json.Marshal(map[string]any{
 				"model":      model,
 				"max_tokens": 8,
 				"messages": []map[string]any{
-					{"role": "system", "content": forwardedPrompt},
+					{"role": "system", "content": sample},
 					{"role": "user", "content": "reply OK"},
 				},
 			})
+			handlerFn = openAIProxyHandler
 		}
-		fwdReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
-		if err == nil {
-			fwdReq.Header.Set("Content-Type", "application/json")
-			switch kind {
-			case protocol.KindAnthropic:
-				fwdReq.Header.Set("anthropic-version", "2023-06-01")
-				fwdReq.Header.Set("x-api-key", callerKey)
-			case protocol.KindGemini:
-				fwdReq.Header.Set("x-goog-api-key", callerKey)
-			default:
-				fwdReq.Header.Set("Authorization", "Bearer "+callerKey)
-			}
-			if resp, doErr := newOutboundHTTPClient(15 * time.Second).Do(fwdReq); doErr == nil {
-				upstreamStatus = resp.StatusCode
-				upstreamForwarded = resp.StatusCode >= 200 && resp.StatusCode < 300
-				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-				_ = resp.Body.Close()
-				if upstreamForwarded {
-					trace.Record(pipeline.StageUpstreamForward, "ok", time.Since(tFwd), fmt.Sprintf("上游转发完成 HTTP %d", resp.StatusCode))
-				} else {
-					trace.Record(pipeline.StageUpstreamForward, "failed", time.Since(tFwd), fmt.Sprintf("上游返回 HTTP %d", resp.StatusCode))
-				}
+
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+		probeCap := &proxyProbeCapture{upstreamURL: baseURL}
+		ctx = withProxyProbeCapture(ctx, probeCap)
+
+		internalReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1"+proxyPath, bytes.NewReader(body))
+		if err != nil {
+			_ = json.NewEncoder(w).Encode(proxyChainTestResponse{
+				OK:                 false,
+				Status:             "failed",
+				TestKind:           "proxy",
+				Protocol:           string(kind),
+				UpstreamConfigured: true,
+				TargetURL:          sanitizeURLCredentialsForDisplay(targetURL),
+				Model:              model,
+				Detail:             err.Error(),
+			})
+			return
+		}
+		internalReq.Host = r.Host
+		internalReq.Header.Set("Content-Type", "application/json")
+		if profName := strings.TrimSpace(req.ProfileName); profName != "" {
+			internalReq.Header.Set("X-Babel-Profile", profName)
+		}
+		if req.DryRun != nil {
+			if *req.DryRun {
+				internalReq.Header.Set("X-Babel-Dry-Run", "true")
 			} else {
-				trace.Record(pipeline.StageUpstreamForward, "failed", time.Since(tFwd), sanitizeOutboundError(doErr).Error())
+				internalReq.Header.Set("X-Babel-Dry-Run", "false")
 			}
 		}
-	} else if !upstreamConfigured {
-		trace.Record(pipeline.StageUpstreamForward, "failed", 0, fmt.Sprintf("未配置 %s 上游地址", kind))
+		switch kind {
+		case protocol.KindAnthropic:
+			internalReq.Header.Set("anthropic-version", "2023-06-01")
+			internalReq.Header.Set("x-api-key", callerKey)
+		case protocol.KindGemini:
+			internalReq.Header.Set("x-goog-api-key", callerKey)
+		default:
+			internalReq.Header.Set("Authorization", "Bearer "+callerKey)
+		}
+
+		rec := newProbeResponseRecorder()
+		handlerFn(rec, internalReq)
+
+		probeCap.mu.Lock()
+		completed := probeCap.completed
+		evt := probeCap.event
+		decision := probeCap.decision
+		probeCap.mu.Unlock()
+
+		findStage := func(name string) (telemetry.StageTiming, bool) {
+			for _, st := range evt.Stages {
+				if st.Name == name {
+					return st, true
+				}
+			}
+			return telemetry.StageTiming{}, false
+		}
+		mapStageStatus := func(st telemetry.StageTiming, found bool) string {
+			if !found {
+				return "not_tested"
+			}
+			switch st.Status {
+			case "passed", "ok", "reused_validation":
+				return "passed"
+			case "failed", "fallback":
+				return "failed"
+			case "skipped", "not_applicable":
+				return "skipped"
+			default:
+				return "not_tested"
+			}
+		}
+
+		localSt, hasLocal := findStage(pipeline.StageLocalCompress)
+		valSt, hasVal := findStage(pipeline.StageValidate)
+		llmSt, hasLLM := findStage(pipeline.StageLLMCompile)
+		upSt, _ := findStage(pipeline.StageUpstreamForward)
+
+		upstreamStatus := evt.UpstreamStatus
+		if upstreamStatus == 0 {
+			upstreamStatus = rec.statusCode
+		}
+		upstreamForwarded := completed && evt.UpstreamOK
+		if !completed {
+			upstreamForwarded = rec.statusCode >= 200 && rec.statusCode < 300
+		}
+
+		localProbeStatus := mapStageStatus(localSt, hasLocal)
+		valProbeStatus := mapStageStatus(valSt, hasVal)
+		llmProbeStatus := mapStageStatus(llmSt, hasLLM)
+		if hasLLM && !llmSt.Executed && llmProbeStatus == "skipped" {
+			llmProbeStatus = "not_tested"
+		}
+		upProbeStatus := "failed"
+		upProbeDetail := upSt.Detail
+		if upstreamForwarded {
+			upProbeStatus = "passed"
+			if upProbeDetail == "" {
+				upProbeDetail = fmt.Sprintf("上游端到端转发完成 HTTP %d", upstreamStatus)
+			}
+		} else if upProbeDetail == "" {
+			upProbeDetail = fmt.Sprintf("上游转发失败 HTTP %d", upstreamStatus)
+		}
+
+		probeStages := []proxyProbeStage{
+			{Name: "upstream_config", Label: "上游配置格式", Status: "passed", Detail: fmt.Sprintf("已解析目标上游 %s", sanitizeURLCredentialsForDisplay(targetURL))},
+			{Name: "local_compression", Label: "本地压缩策略", Status: localProbeStatus, DurationMs: localSt.DurationMs, Detail: localSt.Detail},
+			{Name: "local_validation", Label: "本地验证", Status: valProbeStatus, DurationMs: valSt.DurationMs, Detail: valSt.Detail},
+			{Name: "compiler_call", Label: "编译模型调用", Status: llmProbeStatus, DurationMs: llmSt.DurationMs, Detail: llmSt.Detail},
+			{Name: "live_upstream_request", Label: "实际上游请求", Status: upProbeStatus, DurationMs: upSt.DurationMs, Detail: upProbeDetail},
+		}
+
+		anyExecutedFailed := !upstreamForwarded
+		for _, ps := range probeStages {
+			if ps.Status == "failed" {
+				anyExecutedFailed = true
+				break
+			}
+		}
+
+		status := "passed"
+		ok := true
+		if anyExecutedFailed {
+			status = "failed"
+			ok = false
+		}
+
+		origTok := int(evt.OriginalTokens)
+		savedTok := int(evt.SavedTokens)
+		compTok := origTok - savedTok
+		if compTok < 0 {
+			compTok = 0
+		}
+		savingsPct := 0.0
+		if origTok > 0 && savedTok > 0 {
+			savingsPct = telemetry.RoundPct(float64(savedTok) * 100 / float64(origTok))
+		}
+		if decision == "" {
+			decision = evt.Outcome
+		}
+
+		detail := fmt.Sprintf("端到端代理链路验证通过：%s（%d → %d tok，节省 %.1f%%，上游 HTTP %d）", evt.ReasonLabel, origTok, compTok, savingsPct, upstreamStatus)
+		hint := ""
+		if !ok {
+			if !upstreamForwarded {
+				detail = fmt.Sprintf("本地代理流水线已执行，但上游转发失败（HTTP %d）", upstreamStatus)
+				hint = "请检查上游 API Key、模型名称与上游服务状态。"
+			} else {
+				detail = fmt.Sprintf("上游已响应 HTTP %d，但代理流水线内存在未通过的校验/编译阶段", upstreamStatus)
+			}
+		}
+
+		_ = json.NewEncoder(w).Encode(proxyChainTestResponse{
+			OK:                 ok,
+			Status:             status,
+			TestKind:           "proxy",
+			Protocol:           string(kind),
+			UpstreamConfigured: true,
+			UpstreamForwarded:  upstreamForwarded,
+			UpstreamStatus:     upstreamStatus,
+			TargetURL:          sanitizeURLCredentialsForDisplay(targetURL),
+			Model:              model,
+			Decision:           decision,
+			ReasonCode:         evt.ReasonCode,
+			ReasonLabel:        evt.ReasonLabel,
+			OriginalTokens:     origTok,
+			CompiledTokens:     compTok,
+			SavedTokens:        savedTok,
+			SavingsPct:         savingsPct,
+			LatencyMS:          time.Since(started).Milliseconds(),
+			Stages:             evt.Stages,
+			ProbeStages:        probeStages,
+			Detail:             detail,
+			Hint:               hint,
+		})
+		return
+	}
+
+	// Local-only policy & pipeline probe (no upstream API key supplied, or upstream unconfigured).
+	trace := pipeline.NewStageTrace()
+
+	// Stage 1: Extract blocks using protocol shape.
+	tExtract := time.Now()
+	origTokens := countProxyTokens(sample, prof.TokenEncoding)
+	trace.RecordObservation(pipeline.StageObservation{
+		Stage:    pipeline.StageExtractBlocks,
+		Executed: true,
+		Status:   pipeline.StageStatusPassed,
+		Duration: time.Since(tExtract),
+		Detail:   fmt.Sprintf("协议 %s 提取 1 个系统提示词块（%d tok）", kind, origTokens),
+	})
+
+	// Stage 2: Local deterministic compression.
+	tLocal := time.Now()
+	localComp, _, localTok, localChanged := localCompressDeterministic(sample, prof.TokenEncoding, nil)
+	localDur := time.Since(tLocal)
+	localSaved := 0
+	localStageStatus := pipeline.StageStatusSkipped
+	localDetail := "本地压缩无进一步缩减"
+	if localChanged && localTok > 0 && localTok < origTokens {
+		localSaved = origTokens - localTok
+		localStageStatus = pipeline.StageStatusPassed
+		localDetail = fmt.Sprintf("本地压缩节省 %d Token", localSaved)
 	} else {
-		trace.Record(pipeline.StageUpstreamForward, "skipped", 0, "未提供临时上游密钥，仅验证本地压缩流水线与上游路由配置")
+		localComp = sample
+		localTok = origTokens
+	}
+	trace.RecordObservation(pipeline.StageObservation{
+		Stage:    pipeline.StageLocalCompress,
+		Executed: true,
+		Status:   localStageStatus,
+		Duration: localDur,
+		Method:   "local_fast",
+		Detail:   localDetail,
+	})
+
+	// Stage 3: Local deterministic invariant validation.
+	tVal := time.Now()
+	issues := checkDeterministicInvariants(sample, localComp, nil)
+	valDur := time.Since(tVal)
+	valStageStatus := pipeline.StageStatusPassed
+	valDetail := "本地保护器校验通过（字面量/数值/模态不变量，未调用语义审计模型）"
+	valEvidence := []string{"本地确定性保护器校验通过", "未调用语义审计模型"}
+	if len(issues) > 0 {
+		valStageStatus = pipeline.StageStatusFailed
+		valDetail = "不变量校验未通过，已回退原文"
+		valEvidence = issues
+		localComp = sample
+		localTok = origTokens
+		localSaved = 0
+	}
+	trace.RecordObservation(pipeline.StageObservation{
+		Stage:    pipeline.StageValidate,
+		Executed: true,
+		Status:   valStageStatus,
+		Duration: valDur,
+		Method:   "local_guards",
+		Detail:   valDetail,
+		Evidence: valEvidence,
+	})
+
+	// Stage 4: Compiler & Upstream (explicitly NOT executed without upstream key).
+	trace.RecordObservation(pipeline.StageObservation{
+		Stage:    pipeline.StageLLMCompile,
+		Executed: false,
+		Status:   pipeline.StageStatusNotApplicable,
+		Detail:   "本地策略检查未触发编译模型调用",
+	})
+	if !upstreamConfigured {
+		trace.RecordObservation(pipeline.StageObservation{
+			Stage:    pipeline.StageUpstreamForward,
+			Executed: false,
+			Status:   pipeline.StageStatusFailed,
+			Detail:   fmt.Sprintf("未配置 %s 上游地址", kind),
+		})
+	} else {
+		trace.RecordObservation(pipeline.StageObservation{
+			Stage:    pipeline.StageUpstreamForward,
+			Executed: false,
+			Status:   pipeline.StageStatusSkipped,
+			Detail:   "未提供上游 API Key，尚未完成上游端到端实测",
+		})
 	}
 
 	dec := pipeline.ResolveDecision(pipeline.RequestSummaryInput{
@@ -656,23 +955,63 @@ func handleTestProxy(w http.ResponseWriter, r *http.Request) {
 		Trace:              trace,
 	})
 
-	ok := upstreamConfigured && (callerKey == "" || upstreamForwarded)
-	detail := fmt.Sprintf("代理链路检查完成：%s（%d → %d tok，节省 %.1f%%）", dec.ReasonLabel, origTokens, localTok, dec.SavingsPct())
-	hint := ""
+	upCfgStage := proxyProbeStage{
+		Name:   "upstream_config",
+		Label:  "上游配置格式",
+		Status: "passed",
+		Detail: fmt.Sprintf("上游目标配置有效：%s", sanitizeURLCredentialsForDisplay(targetURL)),
+	}
+	liveUpStage := proxyProbeStage{
+		Name:   "live_upstream_request",
+		Label:  "实际上游请求",
+		Status: "not_tested",
+		Detail: "未提供上游 API Key，未向真实上游发送请求",
+	}
 	if !upstreamConfigured {
+		upCfgStage.Status = "failed"
+		upCfgStage.Detail = fmt.Sprintf("未配置 %s 上游地址", kind)
+		liveUpStage.Status = "failed"
+		liveUpStage.Detail = fmt.Sprintf("未配置 %s 上游地址，实际客户端请求将被 HTTP 400 拒绝", kind)
+	}
+
+	localProbeSt := "skipped"
+	if localSaved > 0 {
+		localProbeSt = "passed"
+	}
+	valProbeSt := "passed"
+	if len(issues) > 0 {
+		valProbeSt = "failed"
+	}
+
+	probeStages := []proxyProbeStage{
+		upCfgStage,
+		{Name: "local_compression", Label: "本地压缩策略", Status: localProbeSt, DurationMs: float64(localDur) / float64(time.Millisecond), Detail: localDetail},
+		{Name: "local_validation", Label: "本地验证", Status: valProbeSt, DurationMs: float64(valDur) / float64(time.Millisecond), Detail: valDetail},
+		{Name: "compiler_call", Label: "编译模型调用", Status: "not_tested", Detail: "本次本地链路检查未触发编译模型调用"},
+		liveUpStage,
+	}
+
+	status := "partial"
+	detail := "本地策略检查通过，尚未完成上游端到端验证"
+	hint := "如需完成真实上游端到端实测，可在测试表单中临时填入该上游的 API Key，或直接从客户端发送一条消息。"
+	if !upstreamConfigured {
+		status = "failed"
 		detail = fmt.Sprintf("压缩流水线已执行，但未配置 %s 上游地址，实际客户端请求将被 400 拒绝", kind)
 		hint = fmt.Sprintf("请先配置 %s 上游地址后再通过客户端接入 Babel。", kind)
-	} else if callerKey == "" {
-		hint = "如需连同上游模型一起端到端实测，可在测试表单中临时填入该上游的 API Key，或直接从客户端发一条消息。"
+	} else if len(issues) > 0 {
+		status = "failed"
+		detail = "本地保护器不变量校验未通过，未完成代理链路验证"
+		hint = "请检查输入文本中的受保护字面量与本地压缩规则。"
 	}
 
 	_ = json.NewEncoder(w).Encode(proxyChainTestResponse{
-		OK:                 ok,
+		OK:                 false,
+		Status:             status,
 		TestKind:           "proxy",
 		Protocol:           string(kind),
 		UpstreamConfigured: upstreamConfigured,
-		UpstreamForwarded:  upstreamForwarded,
-		UpstreamStatus:     upstreamStatus,
+		UpstreamForwarded:  false,
+		UpstreamStatus:     0,
 		TargetURL:          sanitizeURLCredentialsForDisplay(targetURL),
 		Model:              model,
 		Decision:           string(dec.Outcome),
@@ -684,6 +1023,7 @@ func handleTestProxy(w http.ResponseWriter, r *http.Request) {
 		SavingsPct:         dec.SavingsPct(),
 		LatencyMS:          time.Since(started).Milliseconds(),
 		Stages:             trace.Stages(),
+		ProbeStages:        probeStages,
 		Detail:             detail,
 		Hint:               hint,
 	})

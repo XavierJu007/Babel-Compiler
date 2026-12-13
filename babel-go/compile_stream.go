@@ -117,7 +117,7 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 		if compTok <= 0 {
 			compTok = estimateTokensBPE(msgContent)
 		}
-		recordCompilerUsage(promptTok, compTok)
+		recordModelCallUsageContextWithProfile(ctx, p, promptTok, compTok)
 		if msgContent != "" && onDelta != nil {
 			onDelta(msgContent)
 		}
@@ -204,7 +204,7 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 	if streamCompletionTok <= 0 {
 		streamCompletionTok = estimateTokensBPE(content.String())
 	}
-	recordCompilerUsage(streamPromptTok, streamCompletionTok)
+	recordModelCallUsageContextWithProfile(ctx, p, streamPromptTok, streamCompletionTok)
 	if finishReason != "" && finishReason != "stop" {
 		return content.String(), finishReason, fmt.Errorf("模型响应未完整结束: finish_reason=%s", finishReason)
 	}
@@ -367,7 +367,7 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	streamCtx, cancelStream := context.WithCancel(r.Context())
+	streamCtx, cancelStream := context.WithCancel(withModelCallOrigin(r.Context(), modelCallOriginManualWorkbench, "", ""))
 	defer cancelStream()
 	stream := newCompileStreamWriter(w, cancelStream)
 	startedAt := time.Now()

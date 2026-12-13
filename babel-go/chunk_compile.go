@@ -70,7 +70,7 @@ func (g *chunkFlightGroup) Do(ctx context.Context, key string, fn func(context.C
 	if shared {
 		c.active++
 	} else {
-		workCtx, cancel := context.WithCancel(context.Background())
+		workCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		c = &chunkFlightCall{done: make(chan struct{}), active: 1, cancel: cancel}
 		g.calls[key] = c
 		go func() {
