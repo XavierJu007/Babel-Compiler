@@ -1,0 +1,1847 @@
+package evalrun
+
+import (
+	"bytes"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	SemanticModeOfflineRubricOnly = "offline_rubric_only"
+	SemanticModeLiveUpstreamModel = "live_upstream_model_evaluated"
+)
+
+// BenchmarkArmNames maps arm letters to canonical arm identifiers.
+var BenchmarkArmNames = map[string]string{
+	"A": "raw_prompt",
+	"B": "local_only",
+	"C": "llm_compile_verify",
+	"D": "full_auto",
+}
+
+// BenchmarkPricing defines explicit USD per 1M token rates snapshotted for a run.
+type BenchmarkPricing struct {
+	ConsumerInputUSDPer1M  float64 `json:"consumer_input_usd_per_1m"`
+	CompilerInputUSDPer1M  float64 `json:"compiler_input_usd_per_1m"`
+	CompilerOutputUSDPer1M float64 `json:"compiler_output_usd_per_1m"`
+	ValidatorInputUSDPer1M float64 `json:"validator_input_usd_per_1m"`
+	ValidatorOutputUSDPer1M float64 `json:"validator_output_usd_per_1m"`
+	Currency               string  `json:"currency"`
+}
+
+func DefaultBenchmarkPricing() BenchmarkPricing {
+	return BenchmarkPricing{
+		ConsumerInputUSDPer1M:   3.00,
+		CompilerInputUSDPer1M:   0.15,
+		CompilerOutputUSDPer1M:  0.60,
+		ValidatorInputUSDPer1M:  0.15,
+		ValidatorOutputUSDPer1M: 0.60,
+		Currency:                "USD",
+	}
+}
+
+// BenchmarkLatencySummary reports mean / p50 / p95 / max extra compression latency in milliseconds.
+type BenchmarkLatencySummary struct {
+	Samples int     `json:"samples"`
+	MeanMS  float64 `json:"mean_ms"`
+	P50MS   float64 `json:"p50_ms"`
+	P95MS   float64 `json:"p95_ms"`
+	MaxMS   float64 `json:"max_ms"`
+}
+
+// BenchmarkArmMetrics aggregates all 9 Section 5.2 metrics for one arm.
+type BenchmarkArmMetrics struct {
+	Arm                       string                  `json:"arm"`
+	ArmName                   string                  `json:"arm_name"`
+	CasesEvaluated            int                     `json:"cases_evaluated"`
+	AdoptedCases              int                     `json:"adopted_cases"`
+	FallbackCases             int                     `json:"fallback_cases"`
+	CacheHits                 int                     `json:"cache_hits"`
+	Errors                    int                     `json:"errors"`
+
+	// All 9 core metrics from Audit Section 5.2:
+	TaskSuccessRate           float64                 `json:"task_success_rate"`
+	ConstraintAdherenceRate   float64                 `json:"constraint_adherence_rate"`
+	ToolSelectionAccuracy     *float64                `json:"tool_selection_accuracy"`
+	ParameterAccuracy         *float64                `json:"parameter_accuracy"`
+	OutputFormatAccuracy      float64                 `json:"output_format_accuracy"`
+	TokenSavingsRate          float64                 `json:"token_savings_rate"`
+	ExtraLatencyMS            BenchmarkLatencySummary `json:"extra_latency_ms"`
+	NetCostUSD                float64                 `json:"net_cost_usd"`
+	NetCostDeltaUSD           float64                 `json:"net_cost_delta_usd"`
+	FallbackRate              float64                 `json:"fallback_rate"`
+
+	// Supporting transparent breakdown fields:
+	HitOnlyCompressionRate    float64                 `json:"hit_only_compression_rate"`
+	PassthroughRate           float64                 `json:"passthrough_rate"`
+	LiteralPreservationRate   float64                 `json:"literal_preservation_rate"`
+	NumericPreservationRate   float64                 `json:"numeric_preservation_rate"`
+	AmbiguityPreservationRate *float64                `json:"ambiguity_preservation_rate"`
+
+	OriginalTokens            int64                   `json:"original_tokens"`
+	EffectiveTokens           int64                   `json:"effective_tokens"`
+	SavedTokens               int64                   `json:"saved_tokens"`
+	CompilerInputTokens       int64                   `json:"compiler_input_tokens"`
+	CompilerOutputTokens      int64                   `json:"compiler_output_tokens"`
+	ValidatorInputTokens      int64                   `json:"validator_input_tokens"`
+	ValidatorOutputTokens     int64                   `json:"validator_output_tokens"`
+
+	UpstreamInputCostUSD      float64                 `json:"upstream_input_cost_usd"`
+	CompilerCostUSD           float64                 `json:"compiler_cost_usd"`
+	ValidatorCostUSD          float64                 `json:"validator_cost_usd"`
+	NetSavingsUSD             float64                 `json:"net_savings_usd"`
+	NetSavingsRate            float64                 `json:"net_savings_rate"`
+
+	ToolCases                 int                     `json:"tool_cases"`
+	ParamChecks               int                     `json:"param_checks"`
+	AmbiguityCases            int                     `json:"ambiguity_cases"`
+	FallbackReasons           map[string]int          `json:"fallback_reasons,omitempty"`
+}
+
+// BenchmarkScenarioBreakdown groups arm metrics for a single scenario slice.
+type BenchmarkScenarioBreakdown struct {
+	Scenario string                         `json:"scenario"`
+	Cases    int                            `json:"cases"`
+	Arms     map[string]BenchmarkArmMetrics `json:"arms"`
+}
+
+// BenchmarkGateCheck records one automated regression gate check.
+type BenchmarkGateCheck struct {
+	Name      string  `json:"name"`
+	Arm       string  `json:"arm"`
+	Passed    bool    `json:"passed"`
+	Actual    float64 `json:"actual"`
+	Threshold float64 `json:"threshold"`
+	Op        string  `json:"op"`
+	Detail    string  `json:"detail"`
+}
+
+// BenchmarkGateReport summarizes regression thresholds for CI / long-term tracking.
+type BenchmarkGateReport struct {
+	Enforced bool                 `json:"enforced"`
+	AllPass  bool                 `json:"all_pass"`
+	Checks   []BenchmarkGateCheck `json:"checks"`
+}
+
+// BenchmarkGateThresholds defines configurable regression floors & ceilings.
+type BenchmarkGateThresholds struct {
+	ArmBMinTokenSavingsRate float64
+	ArmDMinTokenSavingsRate float64
+	ArmBMaxFallbackRate     float64
+	ArmCMaxFallbackRate     float64
+	ArmDMaxFallbackRate     float64
+	ArmBMaxMeanLatencyMS    float64
+	ArmBMaxP95LatencyMS     float64
+	ArmDMaxMeanLatencyMS    float64
+	ArmDMaxP95LatencyMS     float64
+	RequireZeroLitNumReg    bool
+	RequireNetCostPositive  bool
+}
+
+func DefaultOfflineGateThresholds() BenchmarkGateThresholds {
+	return BenchmarkGateThresholds{
+		ArmBMinTokenSavingsRate: 0.12,
+		ArmDMinTokenSavingsRate: 0.20,
+		ArmBMaxFallbackRate:     0.10,
+		ArmCMaxFallbackRate:     0.25,
+		ArmDMaxFallbackRate:     0.10,
+		ArmBMaxMeanLatencyMS:    15.0,
+		ArmBMaxP95LatencyMS:     50.0,
+		ArmDMaxMeanLatencyMS:    30.0,
+		ArmDMaxP95LatencyMS:     100.0,
+		RequireZeroLitNumReg:    true,
+		RequireNetCostPositive:  true,
+	}
+}
+
+// BenchmarkRunSummary is the complete machine-readable output of `babel-eval benchmark`.
+type BenchmarkRunSummary struct {
+	RecordType            string                         `json:"record_type"`
+	Operation             string                         `json:"operation"`
+	DatasetVersion        string                         `json:"dataset_version"`
+	DatasetSHA256         string                         `json:"dataset_sha256"`
+	SemanticFidelityMode  string                         `json:"semantic_fidelity_mode"`
+	LiveSemanticEvaluated bool                           `json:"live_semantic_evaluated"`
+	ExecutionDisclaimer   string                         `json:"execution_disclaimer"`
+	TokenEncoding         string                         `json:"token_encoding"`
+	PricingSnapshot       BenchmarkPricing               `json:"pricing_snapshot"`
+	HumanReviewCoverage   BenchmarkReviewSummary         `json:"human_review_coverage"`
+	CasesTotal            int                            `json:"cases_total"`
+	ArmsRequested         []string                       `json:"arms_requested"`
+	NetworkRequests       int64                          `json:"network_requests"`
+	SkippedByBudget       int64                          `json:"skipped_by_budget"`
+	ElapsedSeconds        float64                        `json:"elapsed_seconds"`
+	Arms                  map[string]BenchmarkArmMetrics `json:"arms"`
+	ByScenario            []BenchmarkScenarioBreakdown   `json:"by_scenario"`
+	RegressionGates       *BenchmarkGateReport           `json:"regression_gates,omitempty"`
+}
+
+// BenchmarkCaseObservation is one streamed JSONL row recording all arms for one case.
+type BenchmarkCaseObservation struct {
+	RecordType string                             `json:"record_type"`
+	Operation  string                             `json:"operation"`
+	CaseID     string                             `json:"case_id"`
+	Scenario   string                             `json:"scenario"`
+	SubScenario string                            `json:"sub_scenario"`
+	Language   string                             `json:"language"`
+	Protocol   string                             `json:"protocol"`
+	ReviewStatus string                           `json:"review_status"`
+	Arms       map[string]BenchmarkArmObservation `json:"arms"`
+}
+
+type BenchmarkArmObservation struct {
+	Arm                   string       `json:"arm"`
+	ArmName               string       `json:"arm_name"`
+	OriginalTokens        int          `json:"original_tokens"`
+	EffectiveTokens       int          `json:"effective_tokens"`
+	SavedTokens           int          `json:"saved_tokens"`
+	CompilerInputTokens   int          `json:"compiler_input_tokens"`
+	CompilerOutputTokens  int          `json:"compiler_output_tokens"`
+	ValidatorInputTokens  int          `json:"validator_input_tokens"`
+	ValidatorOutputTokens int          `json:"validator_output_tokens"`
+	ExtraLatencyMS        float64      `json:"extra_latency_ms"`
+	Adopted               bool         `json:"adopted"`
+	Fallback              bool         `json:"fallback"`
+	FallbackReason        string       `json:"fallback_reason,omitempty"`
+	StrategyDetail        string       `json:"strategy_detail,omitempty"`
+	CacheHit              bool         `json:"cache_hit,omitempty"`
+	Error                 string       `json:"error,omitempty"`
+	SkippedByBudget       bool         `json:"skipped_by_budget,omitempty"`
+	Grade                 CaseArmGrade `json:"grade"`
+}
+
+type benchmarkOptions struct {
+	dataset           string
+	armsRaw           string
+	scenarios         repeatedIDs
+	caseIDs           repeatedIDs
+	limit             int
+	tokenEncoding     string
+	format            string
+	output            string
+	markdownOut       string
+	verifyOnly        bool
+	enforceGates      bool
+	pricing           BenchmarkPricing
+	live              bool
+	endpoint          string
+	profile           string
+	validationProfile string
+	readerProfile     string
+	validationMode    string
+	consumerEndpoint  string
+	consumerModel     string
+	consumerKeyEnv    string
+	concurrency       int
+	maxRequests       int
+	timeout           time.Duration
+}
+
+type armAccumulator struct {
+	arm                 string
+	cases               int
+	adopted             int
+	fallback            int
+	cacheHits           int
+	errors              int
+	taskSuccess         int
+	constraintsTotal    int
+	constraintsPassed   int
+	toolCases           int
+	toolCorrect         int
+	paramsTotal         int
+	paramsCorrect       int
+	formatAccurate      int
+	literalsTotal       int
+	literalsPreserved   int
+	numbersTotal        int
+	numbersPreserved    int
+	ambiguityCases      int
+	ambiguityPreserved  int
+	origTokens          int64
+	effectiveTokens     int64
+	adoptedOrigTokens   int64
+	adoptedSavedTokens  int64
+	compilerInTokens    int64
+	compilerOutTokens   int64
+	validatorInTokens   int64
+	validatorOutTokens  int64
+	latenciesMS         []float64
+	fallbackReasons     map[string]int
+}
+
+func newArmAccumulator(arm string) *armAccumulator {
+	return &armAccumulator{
+		arm:             arm,
+		fallbackReasons: make(map[string]int),
+	}
+}
+
+func (a *armAccumulator) add(obs BenchmarkArmObservation) {
+	if obs.SkippedByBudget {
+		return
+	}
+	a.cases++
+	if obs.Error != "" {
+		a.errors++
+	}
+	if obs.Adopted {
+		a.adopted++
+		a.adoptedOrigTokens += int64(obs.OriginalTokens)
+		a.adoptedSavedTokens += int64(obs.OriginalTokens - obs.EffectiveTokens)
+	}
+	if obs.Fallback {
+		a.fallback++
+		reason := obs.FallbackReason
+		if reason == "" {
+			reason = "fallback_unspecified"
+		}
+		a.fallbackReasons[reason]++
+	}
+	if obs.CacheHit {
+		a.cacheHits++
+	}
+	a.origTokens += int64(obs.OriginalTokens)
+	a.effectiveTokens += int64(obs.EffectiveTokens)
+	a.compilerInTokens += int64(obs.CompilerInputTokens)
+	a.compilerOutTokens += int64(obs.CompilerOutputTokens)
+	a.validatorInTokens += int64(obs.ValidatorInputTokens)
+	a.validatorOutTokens += int64(obs.ValidatorOutputTokens)
+	a.latenciesMS = append(a.latenciesMS, obs.ExtraLatencyMS)
+
+	g := obs.Grade
+	if g.TaskSuccess {
+		a.taskSuccess++
+	}
+	a.constraintsTotal += g.ConstraintsTotal
+	a.constraintsPassed += g.ConstraintsPassed
+	if g.HasToolCheck {
+		a.toolCases++
+		if g.ToolSelectionCorrect {
+			a.toolCorrect++
+		}
+		a.paramsTotal += g.ParamsTotal
+		a.paramsCorrect += g.ParamsCorrect
+	}
+	if g.FormatAccurate {
+		a.formatAccurate++
+	}
+	a.literalsTotal += g.LiteralsTotal
+	a.literalsPreserved += g.LiteralsPreserved
+	a.numbersTotal += g.NumbersTotal
+	a.numbersPreserved += g.NumbersPreserved
+	if g.AmbiguityChecked {
+		a.ambiguityCases++
+		if g.AmbiguityPreserved {
+			a.ambiguityPreserved++
+		}
+	}
+}
+
+func (a *armAccumulator) finalize(pricing BenchmarkPricing, baselineCostUSD *float64) BenchmarkArmMetrics {
+	m := BenchmarkArmMetrics{
+		Arm:                   a.arm,
+		ArmName:               BenchmarkArmNames[a.arm],
+		CasesEvaluated:        a.cases,
+		AdoptedCases:          a.adopted,
+		FallbackCases:         a.fallback,
+		CacheHits:             a.cacheHits,
+		Errors:                a.errors,
+		OriginalTokens:        a.origTokens,
+		EffectiveTokens:       a.effectiveTokens,
+		SavedTokens:           a.origTokens - a.effectiveTokens,
+		CompilerInputTokens:   a.compilerInTokens,
+		CompilerOutputTokens:  a.compilerOutTokens,
+		ValidatorInputTokens:  a.validatorInTokens,
+		ValidatorOutputTokens: a.validatorOutTokens,
+		ExtraLatencyMS:        computeBenchmarkLatency(a.latenciesMS),
+		ToolCases:             a.toolCases,
+		ParamChecks:           a.paramsTotal,
+		AmbiguityCases:        a.ambiguityCases,
+	}
+	if len(a.fallbackReasons) > 0 {
+		m.FallbackReasons = a.fallbackReasons
+	}
+	if a.cases > 0 {
+		m.TaskSuccessRate = roundRate(float64(a.taskSuccess) / float64(a.cases))
+		m.OutputFormatAccuracy = roundRate(float64(a.formatAccurate) / float64(a.cases))
+		m.FallbackRate = roundRate(float64(a.fallback) / float64(a.cases))
+		m.PassthroughRate = roundRate(float64(a.cases-a.adopted) / float64(a.cases))
+	}
+	if a.constraintsTotal > 0 {
+		m.ConstraintAdherenceRate = roundRate(float64(a.constraintsPassed) / float64(a.constraintsTotal))
+	}
+	if a.toolCases > 0 {
+		v := roundRate(float64(a.toolCorrect) / float64(a.toolCases))
+		m.ToolSelectionAccuracy = &v
+	}
+	if a.paramsTotal > 0 {
+		v := roundRate(float64(a.paramsCorrect) / float64(a.paramsTotal))
+		m.ParameterAccuracy = &v
+	}
+	if a.origTokens > 0 {
+		m.TokenSavingsRate = roundRate(float64(a.origTokens-a.effectiveTokens) / float64(a.origTokens))
+	}
+	if a.adoptedOrigTokens > 0 {
+		m.HitOnlyCompressionRate = roundRate(float64(a.adoptedSavedTokens) / float64(a.adoptedOrigTokens))
+	}
+	if a.literalsTotal > 0 {
+		m.LiteralPreservationRate = roundRate(float64(a.literalsPreserved) / float64(a.literalsTotal))
+	}
+	if a.numbersTotal > 0 {
+		m.NumericPreservationRate = roundRate(float64(a.numbersPreserved) / float64(a.numbersTotal))
+	}
+	if a.ambiguityCases > 0 {
+		v := roundRate(float64(a.ambiguityPreserved) / float64(a.ambiguityCases))
+		m.AmbiguityPreservationRate = &v
+	}
+
+	m.UpstreamInputCostUSD = roundUSD(float64(a.effectiveTokens) * pricing.ConsumerInputUSDPer1M / 1e6)
+	m.CompilerCostUSD = roundUSD((float64(a.compilerInTokens)*pricing.CompilerInputUSDPer1M + float64(a.compilerOutTokens)*pricing.CompilerOutputUSDPer1M) / 1e6)
+	m.ValidatorCostUSD = roundUSD((float64(a.validatorInTokens)*pricing.ValidatorInputUSDPer1M + float64(a.validatorOutTokens)*pricing.ValidatorOutputUSDPer1M) / 1e6)
+	m.NetCostUSD = roundUSD(m.UpstreamInputCostUSD + m.CompilerCostUSD + m.ValidatorCostUSD)
+
+	if baselineCostUSD != nil {
+		base := *baselineCostUSD
+		m.NetCostDeltaUSD = roundUSD(m.NetCostUSD - base)
+		m.NetSavingsUSD = roundUSD(base - m.NetCostUSD)
+		if base > 0 {
+			m.NetSavingsRate = roundRate((base - m.NetCostUSD) / base)
+		}
+	}
+	return m
+}
+
+func computeBenchmarkLatency(samples []float64) BenchmarkLatencySummary {
+	if len(samples) == 0 {
+		return BenchmarkLatencySummary{}
+	}
+	sorted := append([]float64(nil), samples...)
+	sort.Float64s(sorted)
+	sum := 0.0
+	for _, s := range sorted {
+		sum += s
+	}
+	round3 := func(v float64) float64 { return math.Round(v*1000) / 1000 }
+	return BenchmarkLatencySummary{
+		Samples: len(sorted),
+		MeanMS:  round3(sum / float64(len(sorted))),
+		P50MS:   round3(sorted[latencyPercentileIdx(len(sorted), 50)]),
+		P95MS:   round3(sorted[latencyPercentileIdx(len(sorted), 95)]),
+		MaxMS:   round3(sorted[len(sorted)-1]),
+	}
+}
+
+func roundRate(v float64) float64 { return math.Round(v*1e6) / 1e6 }
+func roundUSD(v float64) float64  { return math.Round(v*1e6) / 1e6 }
+
+func parseArmsFlag(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return []string{"A", "B", "C", "D"}, nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		arm := strings.ToUpper(strings.TrimSpace(part))
+		if arm == "" {
+			continue
+		}
+		if _, ok := BenchmarkArmNames[arm]; !ok {
+			return nil, fmt.Errorf("unsupported arm %q (valid: A, B, C, D)", arm)
+		}
+		if !seen[arm] {
+			seen[arm] = true
+			out = append(out, arm)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("--arms must select at least one of A, B, C, D")
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// RunBenchmarkOffline executes zero-network deterministic A/B/C/D evaluation over cases.
+func RunBenchmarkOffline(cases []BenchmarkCase, datasetSHA string, arms []string, encoding string, pricing BenchmarkPricing, streamWriter io.Writer) (BenchmarkRunSummary, error) {
+	started := time.Now()
+	tc, err := NewBenchmarkTokenCounter(encoding)
+	if err != nil {
+		return BenchmarkRunSummary{}, err
+	}
+	reviewSummary := ComputeReviewStatus(cases, datasetSHA)
+	cache := NewOfflineArmCache()
+
+	if streamWriter != nil {
+		manifest := Record{
+			"record_type":             "manifest",
+			"format_version":          1,
+			"started_at_utc":          time.Now().UTC().Format(time.RFC3339Nano),
+			"operation":               "benchmark_offline_abcd",
+			"dataset_version":         reviewSummary.DatasetVersion,
+			"dataset_sha256":          datasetSHA,
+			"semantic_fidelity_mode":  SemanticModeOfflineRubricOnly,
+			"live_semantic_evaluated": false,
+			"token_encoding":          tc.Encoding(),
+			"arms_requested":          arms,
+			"cases_total":             len(cases),
+			"pricing_snapshot":        pricing,
+			"human_review_coverage":   reviewSummary,
+		}
+		if err := writeRecord(streamWriter, manifest); err != nil {
+			return BenchmarkRunSummary{}, err
+		}
+	}
+
+	globalAcc := make(map[string]*armAccumulator, len(arms))
+	armCounters := make(map[string]*BenchmarkTokenCounter, len(arms))
+	for _, arm := range arms {
+		globalAcc[arm] = newArmAccumulator(arm)
+		armCounters[arm] = tc.CloneFreshCache()
+	}
+	scenarioAcc := make(map[string]map[string]*armAccumulator)
+	scenarioCounts := make(map[string]int)
+
+	for _, c := range cases {
+		scenarioCounts[c.Scenario]++
+		if _, ok := scenarioAcc[c.Scenario]; !ok {
+			scenarioAcc[c.Scenario] = make(map[string]*armAccumulator, len(arms))
+			for _, arm := range arms {
+				scenarioAcc[c.Scenario][arm] = newArmAccumulator(arm)
+			}
+		}
+		obs := BenchmarkCaseObservation{
+			RecordType:   "observation",
+			Operation:    "benchmark_offline_abcd",
+			CaseID:       c.ID,
+			Scenario:     c.Scenario,
+			SubScenario:  c.SubScenario,
+			Language:     c.Language,
+			Protocol:     c.Protocol,
+			ReviewStatus: c.ReviewStatus,
+			Arms:         make(map[string]BenchmarkArmObservation, len(arms)),
+		}
+		promptInput := EffectivePrompt{
+			SystemPrompt: c.SystemPrompt,
+			Messages:     cloneMessages(c.Messages),
+			Tools:        cloneTools(c.Tools),
+		}
+		baselineTokens := tc.MeasurePromptBaseline(promptInput)
+		for _, arm := range arms {
+			tr := runOfflineArmWithBaseline(arm, promptInput, baselineTokens, armCounters[arm], cache)
+			grade := GradeBenchmarkPromptOffline(c, tr.Prompt)
+			armObs := BenchmarkArmObservation{
+				Arm:                   arm,
+				ArmName:               BenchmarkArmNames[arm],
+				OriginalTokens:        tr.OriginalTokens,
+				EffectiveTokens:       tr.EffectiveTokens,
+				SavedTokens:           tr.OriginalTokens - tr.EffectiveTokens,
+				CompilerInputTokens:   tr.CompilerInputTokens,
+				CompilerOutputTokens:  tr.CompilerOutputTokens,
+				ValidatorInputTokens:  tr.ValidatorInputTokens,
+				ValidatorOutputTokens: tr.ValidatorOutputTokens,
+				ExtraLatencyMS:        tr.ExtraLatencyMS,
+				Adopted:               tr.Adopted,
+				Fallback:              tr.Fallback,
+				FallbackReason:        tr.FallbackReason,
+				StrategyDetail:        tr.StrategyDetail,
+				CacheHit:              tr.CacheHit,
+				Grade:                 grade,
+			}
+			obs.Arms[arm] = armObs
+			globalAcc[arm].add(armObs)
+			scenarioAcc[c.Scenario][arm].add(armObs)
+		}
+		if streamWriter != nil {
+			enc := json.NewEncoder(streamWriter)
+			enc.SetEscapeHTML(false)
+			if err := enc.Encode(obs); err != nil {
+				return BenchmarkRunSummary{}, err
+			}
+		}
+	}
+
+	summary := buildBenchmarkSummary(
+		"benchmark_offline_abcd",
+		SemanticModeOfflineRubricOnly,
+		false,
+		"Offline deterministic rubric & compression benchmark (0 network requests). Arm C/D use a deterministic local compiler+guard harness. Does NOT substitute for live upstream LLM semantic accuracy; run with --live to measure real model outputs.",
+		reviewSummary,
+		tc.Encoding(),
+		pricing,
+		arms,
+		len(cases),
+		0,
+		0,
+		elapsed(started),
+		globalAcc,
+		scenarioAcc,
+		scenarioCounts,
+	)
+
+	if streamWriter != nil {
+		enc := json.NewEncoder(streamWriter)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(summary); err != nil {
+			return BenchmarkRunSummary{}, err
+		}
+	}
+	return summary, nil
+}
+
+// RunBenchmarkLive executes live HTTP A/B/C/D evaluation against a real Babel service
+// (for Arms B/C/D compile + validate) and a real OpenAI-compatible upstream model endpoint.
+func RunBenchmarkLive(o benchmarkOptions, consumerChatURL, consumerKey string, cases []BenchmarkCase, datasetSHA string, arms []string, writer io.Writer) (BenchmarkRunSummary, error) {
+	started := time.Now()
+	tc, err := NewBenchmarkTokenCounter(o.tokenEncoding)
+	if err != nil {
+		return BenchmarkRunSummary{}, err
+	}
+	reviewSummary := ComputeReviewStatus(cases, datasetSHA)
+
+	manifest := Record{
+		"record_type":             "manifest",
+		"format_version":          1,
+		"started_at_utc":          time.Now().UTC().Format(time.RFC3339Nano),
+		"operation":               "benchmark_live_abcd",
+		"dataset_version":         reviewSummary.DatasetVersion,
+		"dataset_sha256":          datasetSHA,
+		"semantic_fidelity_mode":  SemanticModeLiveUpstreamModel,
+		"live_semantic_evaluated": true,
+		"endpoint":                o.endpoint,
+		"profile":                 o.profile,
+		"validation_profile":      o.validationProfile,
+		"validation_mode":         o.validationMode,
+		"consumer_endpoint":       consumerChatURL,
+		"consumer_model":          o.consumerModel,
+		"consumer_key_env":        o.consumerKeyEnv,
+		"token_encoding":          tc.Encoding(),
+		"arms_requested":          arms,
+		"cases_total":             len(cases),
+		"concurrency":             o.concurrency,
+		"max_requests":            o.maxRequests,
+		"pricing_snapshot":        o.pricing,
+		"human_review_coverage":   reviewSummary,
+	}
+	if err := writeRecord(writer, manifest); err != nil {
+		return BenchmarkRunSummary{}, err
+	}
+
+	var requestsUsed atomic.Int64
+	var skippedBudget atomic.Int64
+	reserveRequest := func() bool {
+		for {
+			cur := requestsUsed.Load()
+			if cur >= int64(o.maxRequests) {
+				return false
+			}
+			if requestsUsed.CompareAndSwap(cur, cur+1) {
+				return true
+			}
+		}
+	}
+
+	client, closeIdle := newDirectHTTPClient(o.timeout)
+	defer closeIdle()
+
+	valProfile := o.validationProfile
+	if valProfile == "" {
+		valProfile = o.profile
+	}
+
+	evalOneCase := func(c BenchmarkCase) BenchmarkCaseObservation {
+		origPrompt := EffectivePrompt{
+			SystemPrompt: c.SystemPrompt,
+			Messages:     cloneMessages(c.Messages),
+			Tools:        cloneTools(c.Tools),
+		}
+		origTokens := tc.Count(origPrompt.FullText())
+		obs := BenchmarkCaseObservation{
+			RecordType:   "observation",
+			Operation:    "benchmark_live_abcd",
+			CaseID:       c.ID,
+			Scenario:     c.Scenario,
+			SubScenario:  c.SubScenario,
+			Language:     c.Language,
+			Protocol:     c.Protocol,
+			ReviewStatus: c.ReviewStatus,
+			Arms:         make(map[string]BenchmarkArmObservation, len(arms)),
+		}
+
+		for _, arm := range arms {
+			armObs := BenchmarkArmObservation{
+				Arm:             arm,
+				ArmName:         BenchmarkArmNames[arm],
+				OriginalTokens:  origTokens,
+				EffectiveTokens: origTokens,
+			}
+
+			effectivePrompt := origPrompt.Clone()
+			compStart := time.Now()
+
+			// Stage 1: Babel prompt preparation for Arms B, C, D.
+			switch arm {
+			case "A":
+				armObs.StrategyDetail = "raw_prompt_passthrough"
+			case "B":
+				if !reserveRequest() {
+					skippedBudget.Add(1)
+					armObs.SkippedByBudget = true
+					obs.Arms[arm] = armObs
+					continue
+				}
+				payload := Record{
+					"text":           c.SystemPrompt,
+					"profile":        o.profile,
+					"mode":           "mixed",
+					"domains":        c.Domains,
+					"strategy":       "local",
+					"verify":         false,
+					"strict_gate":    false,
+					"no_cache":       true,
+					"token_encoding": tc.Encoding(),
+				}
+				status, body := requestJSONWithClient(client, o.endpoint+"/api/compile", payload)
+				armObs.ExtraLatencyMS = float64(time.Since(compStart).Microseconds()) / 1000.0
+				if status != http.StatusOK || !nonempty(body["compiled"]) {
+					armObs.Fallback = true
+					armObs.FallbackReason = "compile_error_fallback"
+					armObs.Error = fmt.Sprintf("babel_local_compile_http_%d", status)
+				} else {
+					candPrompt := origPrompt.Clone()
+					candPrompt.SystemPrompt = textValue(body["compiled"])
+					// Also apply rubric-blind deterministic tool output distillation locally on tool messages.
+					for i := range candPrompt.Messages {
+						if candPrompt.Messages[i].Role == "tool" {
+							candPrompt.Messages[i].Content = LocalDistillToolOutput(candPrompt.Messages[i].Content)
+						}
+					}
+					candTok := tc.Count(candPrompt.FullText())
+					if candTok < origTokens {
+						effectivePrompt = candPrompt
+						armObs.EffectiveTokens = candTok
+						armObs.Adopted = true
+						armObs.StrategyDetail = "adopted_live_babel_local"
+					} else {
+						armObs.Fallback = true
+						armObs.FallbackReason = "candidate_not_smaller"
+					}
+				}
+
+			case "C":
+				if !reserveRequest() {
+					skippedBudget.Add(1)
+					armObs.SkippedByBudget = true
+					obs.Arms[arm] = armObs
+					continue
+				}
+				compileReq := Record{
+					"text":           c.SystemPrompt,
+					"profile":        o.profile,
+					"mode":           "mixed",
+					"domains":        c.Domains,
+					"strategy":       "deep",
+					"verify":         false,
+					"strict_gate":    false,
+					"no_cache":       true,
+					"token_encoding": tc.Encoding(),
+				}
+				cStatus, cBody := requestJSONWithClient(client, o.endpoint+"/api/compile", compileReq)
+				cIn, cOut := extractUsageTokens(cBody, tc.Count(c.SystemPrompt), tc.Count(textValue(cBody["compiled"])))
+				armObs.CompilerInputTokens = cIn
+				armObs.CompilerOutputTokens = cOut
+
+				if cStatus != http.StatusOK || !nonempty(cBody["compiled"]) {
+					armObs.ExtraLatencyMS = float64(time.Since(compStart).Microseconds()) / 1000.0
+					armObs.Fallback = true
+					armObs.FallbackReason = "compile_error_fallback"
+					armObs.Error = fmt.Sprintf("babel_compile_http_%d", cStatus)
+				} else {
+					candSys := textValue(cBody["compiled"])
+					if !reserveRequest() {
+						armObs.ExtraLatencyMS = float64(time.Since(compStart).Microseconds()) / 1000.0
+						skippedBudget.Add(1)
+						armObs.SkippedByBudget = true
+						obs.Arms[arm] = armObs
+						continue
+					}
+					valReq := Record{
+						"text":            c.SystemPrompt,
+						"candidate":       candSys,
+						"profile":         valProfile,
+						"validation_mode": o.validationMode,
+					}
+					if o.readerProfile != "" {
+						valReq["reader_profile"] = o.readerProfile
+					}
+					vStatus, vBody := requestJSONWithClient(client, o.endpoint+"/api/validate", valReq)
+					armObs.ExtraLatencyMS = float64(time.Since(compStart).Microseconds()) / 1000.0
+					vIn, vOut := extractUsageTokens(vBody, tc.Count(c.SystemPrompt)+tc.Count(candSys), 36)
+					armObs.ValidatorInputTokens = vIn
+					armObs.ValidatorOutputTokens = vOut
+					valCat, _ := ValidationObservation(vStatus, vBody, o.validationMode)
+					candPrompt := origPrompt.Clone()
+					candPrompt.SystemPrompt = candSys
+					candTok := tc.Count(candPrompt.FullText())
+					if valCat == "passed" && candTok < origTokens {
+						effectivePrompt = candPrompt
+						armObs.EffectiveTokens = candTok
+						armObs.Adopted = true
+						armObs.StrategyDetail = "adopted_live_llm_compile_verify"
+					} else {
+						armObs.Fallback = true
+						if valCat == "failed" {
+							armObs.FallbackReason = "validation_failed_fallback"
+						} else if valCat != "passed" {
+							armObs.FallbackReason = "validation_error_fallback"
+							armObs.Error = fmt.Sprintf("babel_validate_%s_http_%d", valCat, vStatus)
+						} else {
+							armObs.FallbackReason = "candidate_not_smaller"
+						}
+					}
+				}
+
+			case "D":
+				if !reserveRequest() {
+					skippedBudget.Add(1)
+					armObs.SkippedByBudget = true
+					obs.Arms[arm] = armObs
+					continue
+				}
+				compileReq := Record{
+					"text":            c.SystemPrompt,
+					"profile":         o.profile,
+					"mode":            "mixed",
+					"domains":         c.Domains,
+					"strategy":        "auto",
+					"verify":          true,
+					"strict_gate":     true,
+					"no_cache":        false,
+					"token_encoding":  tc.Encoding(),
+					"validation_mode": o.validationMode,
+				}
+				if o.validationProfile != "" {
+					compileReq["audit_profile"] = o.validationProfile
+				}
+				if o.readerProfile != "" {
+					compileReq["reader_profile"] = o.readerProfile
+				}
+				cStatus, cBody := requestJSONWithClient(client, o.endpoint+"/api/compile", compileReq)
+				armObs.ExtraLatencyMS = float64(time.Since(compStart).Microseconds()) / 1000.0
+				cachedFlag, _ := cBody["cache_hit"].(bool)
+				armObs.CacheHit = cachedFlag
+				strategyReturned := strings.ToLower(strings.TrimSpace(textValue(cBody["strategy"])))
+				isLocalStrategy := strings.HasPrefix(strategyReturned, "local")
+				if !cachedFlag && !isLocalStrategy && (cStatus == http.StatusOK || cStatus == http.StatusUnprocessableEntity) {
+					candText := textValue(cBody["compiled"])
+					cIn, cOut := extractUsageTokens(cBody, tc.Count(c.SystemPrompt), tc.Count(candText))
+					armObs.CompilerInputTokens = cIn
+					armObs.CompilerOutputTokens = cOut
+					vIn, vOut := extractArmDValidatorTokens(cBody, tc.Count(c.SystemPrompt), tc.Count(candText))
+					armObs.ValidatorInputTokens = vIn
+					armObs.ValidatorOutputTokens = vOut
+				}
+				if cStatus == http.StatusUnprocessableEntity {
+					// Babel strict_gate rejected candidate via validation guard: clean fallback to raw, not a transport error!
+					armObs.Fallback = true
+					armObs.FallbackReason = "validation_failed_fallback"
+					armObs.StrategyDetail = "fallback_raw_after_strict_gate_422"
+				} else if cStatus != http.StatusOK || !nonempty(cBody["compiled"]) {
+					armObs.Fallback = true
+					armObs.FallbackReason = "full_auto_error_fallback"
+					if cStatus != http.StatusOK {
+						armObs.Error = fmt.Sprintf("babel_auto_http_%d", cStatus)
+					}
+				} else {
+					candPrompt := origPrompt.Clone()
+					candPrompt.SystemPrompt = textValue(cBody["compiled"])
+					for i := range candPrompt.Messages {
+						if candPrompt.Messages[i].Role == "tool" {
+							candPrompt.Messages[i].Content = LocalDistillToolOutput(candPrompt.Messages[i].Content)
+						}
+					}
+					candTok := tc.Count(candPrompt.FullText())
+					if candTok < origTokens {
+						effectivePrompt = candPrompt
+						armObs.EffectiveTokens = candTok
+						armObs.Adopted = true
+						if cachedFlag {
+							armObs.StrategyDetail = "adopted_live_cache_hit"
+						} else if isLocalStrategy {
+							armObs.StrategyDetail = "adopted_live_local_auto"
+						} else {
+							armObs.StrategyDetail = "adopted_live_full_auto"
+						}
+					} else {
+						armObs.Fallback = true
+						armObs.FallbackReason = "candidate_not_smaller"
+					}
+				}
+			}
+
+			armObs.SavedTokens = armObs.OriginalTokens - armObs.EffectiveTokens
+
+			// Stage 2: Send effective arm prompt to real upstream consumer model & grade response!
+			if !reserveRequest() {
+				skippedBudget.Add(1)
+				armObs.SkippedByBudget = true
+				obs.Arms[arm] = armObs
+				continue
+			}
+			uStatus, uBody, uText, uToolCalls := requestBenchmarkConsumerChat(client, consumerChatURL, o.consumerModel, consumerKey, effectivePrompt)
+			if uStatus != http.StatusOK || (strings.TrimSpace(uText) == "" && len(uToolCalls) == 0) {
+				if armObs.Error == "" {
+					armObs.Error = fmt.Sprintf("consumer_http_%d", uStatus)
+				}
+				armObs.Grade = CaseArmGrade{
+					ConstraintsTotal: len(c.Rubric.Constraints),
+					LiteralsTotal:    len(c.Rubric.RequiredLiterals),
+					NumbersTotal:     len(c.Rubric.RequiredNumbers),
+					HasToolCheck:     c.Rubric.ExpectedTool != nil,
+					FailureReasons:   []string{fmt.Sprintf("consumer_error_http_%d", uStatus)},
+				}
+			} else {
+				// Keep OriginalTokens and EffectiveTokens on the exact same measurement basis:
+				// if Arm A succeeded with upstream-reported prompt_tokens, use upstream billing basis
+				// across arms that also report prompt_tokens; otherwise retain exact BPE counts.
+				if usage := object(uBody["usage"]); usage != nil {
+					if pt, ok := integer(usage["prompt_tokens"]); ok && pt > 0 {
+						if arm == "A" {
+							armObs.OriginalTokens = int(pt)
+							armObs.EffectiveTokens = int(pt)
+							armObs.SavedTokens = 0
+						} else if armA, hasA := obs.Arms["A"]; hasA && armA.Error == "" && !armA.SkippedByBudget && armA.OriginalTokens > 0 {
+							armObs.OriginalTokens = armA.OriginalTokens
+							armObs.EffectiveTokens = int(pt)
+							armObs.SavedTokens = armObs.OriginalTokens - armObs.EffectiveTokens
+						}
+					}
+				}
+				armObs.Grade = GradeBenchmarkResponseLive(c, uText, uToolCalls)
+			}
+
+			obs.Arms[arm] = armObs
+		}
+		return obs
+	}
+
+	results := make([]BenchmarkCaseObservation, len(cases))
+	if o.concurrency <= 1 || len(cases) <= 1 {
+		for i, c := range cases {
+			results[i] = evalOneCase(c)
+		}
+	} else {
+		workers := o.concurrency
+		if workers > len(cases) {
+			workers = len(cases)
+		}
+		jobs := make(chan int, len(cases))
+		for i := range cases {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					results[idx] = evalOneCase(cases[idx])
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	globalAcc := make(map[string]*armAccumulator, len(arms))
+	for _, arm := range arms {
+		globalAcc[arm] = newArmAccumulator(arm)
+	}
+	scenarioAcc := make(map[string]map[string]*armAccumulator)
+	scenarioCounts := make(map[string]int)
+
+	enc := json.NewEncoder(writer)
+	enc.SetEscapeHTML(false)
+	for _, obs := range results {
+		scenarioCounts[obs.Scenario]++
+		if _, ok := scenarioAcc[obs.Scenario]; !ok {
+			scenarioAcc[obs.Scenario] = make(map[string]*armAccumulator, len(arms))
+			for _, arm := range arms {
+				scenarioAcc[obs.Scenario][arm] = newArmAccumulator(arm)
+			}
+		}
+		for _, arm := range arms {
+			if ao, ok := obs.Arms[arm]; ok {
+				globalAcc[arm].add(ao)
+				scenarioAcc[obs.Scenario][arm].add(ao)
+			}
+		}
+		if err := enc.Encode(obs); err != nil {
+			return BenchmarkRunSummary{}, err
+		}
+	}
+
+	summary := buildBenchmarkSummary(
+		"benchmark_live_abcd",
+		SemanticModeLiveUpstreamModel,
+		true,
+		"Live A/B/C/D evaluation against real Babel HTTP service and consumer model endpoint. Upstream model identity is self-reported by endpoint; review human_review_coverage alongside scores.",
+		reviewSummary,
+		tc.Encoding(),
+		o.pricing,
+		arms,
+		len(cases),
+		requestsUsed.Load(),
+		skippedBudget.Load(),
+		elapsed(started),
+		globalAcc,
+		scenarioAcc,
+		scenarioCounts,
+	)
+
+	if err := enc.Encode(summary); err != nil {
+		return BenchmarkRunSummary{}, err
+	}
+	return summary, nil
+}
+
+func extractUsageTokens(body Record, fallbackIn, fallbackOut int) (int, int) {
+	if usage := object(body["usage"]); usage != nil {
+		inTok, ok1 := integer(usage["prompt_tokens"])
+		outTok, ok2 := integer(usage["completion_tokens"])
+		if !ok1 {
+			inTok, ok1 = integer(usage["input_tokens"])
+		}
+		if !ok2 {
+			outTok, ok2 = integer(usage["output_tokens"])
+		}
+		if ok1 && ok2 && inTok >= 0 && outTok >= 0 {
+			return int(inTok), int(outTok)
+		}
+	}
+	return fallbackIn, fallbackOut
+}
+
+// extractArmDValidatorTokens inspects /api/compile's validation receipt so zero LLM
+// validator tokens are charged for local-only checks (`local_checks`, `local_fast`, `none`),
+// while real LLM validation (`llm_compare`, `blind_read`) uses reported validation usage
+// when present and falls back to a BPE estimate otherwise.
+func extractArmDValidatorTokens(body Record, origSysTok, candSysTok int) (int, int) {
+	valObj := object(body["validation"])
+	if valObj == nil {
+		return 0, 0
+	}
+	method := strings.ToLower(strings.TrimSpace(textValue(valObj["method"])))
+	switch method {
+	case "", "none", "local_checks", "local_fast":
+		return 0, 0
+	}
+	// Prefer explicit validation usage if reported by the service.
+	if valUsage := object(valObj["usage"]); valUsage != nil {
+		return extractUsageTokens(Record{"usage": valUsage}, origSysTok+candSysTok, 36)
+	}
+	if valUsage := object(body["validation_usage"]); valUsage != nil {
+		return extractUsageTokens(Record{"usage": valUsage}, origSysTok+candSysTok, 36)
+	}
+	if method == "blind_read" {
+		// Blind mode executes reader(candidate) + comparator(original, reading).
+		return origSysTok + 2*candSysTok, 160
+	}
+	return origSysTok + candSysTok, 36
+}
+
+func requestBenchmarkConsumerChat(client *http.Client, chatURL, model, apiKey string, prompt EffectivePrompt) (int, Record, string, []ParsedToolCall) {
+	msgs := make([]Record, 0, 1+len(prompt.Messages))
+	msgs = append(msgs, Record{"role": "system", "content": prompt.SystemPrompt})
+	for _, m := range prompt.Messages {
+		rec := Record{"role": m.Role, "content": m.Content}
+		if m.Role == "tool" && m.ToolCallID != "" {
+			rec["tool_call_id"] = m.ToolCallID
+		}
+		msgs = append(msgs, rec)
+	}
+	payload := Record{
+		"model":       model,
+		"temperature": 0,
+		"max_tokens":  512,
+		"messages":    msgs,
+	}
+	if len(prompt.Tools) > 0 {
+		openAITools := make([]Record, 0, len(prompt.Tools))
+		for _, t := range prompt.Tools {
+			props := Record{}
+			for pname, ptype := range t.ParamTypes {
+				props[pname] = Record{"type": ptype}
+			}
+			openAITools = append(openAITools, Record{
+				"type": "function",
+				"function": Record{
+					"name":        t.Name,
+					"description": t.Description,
+					"parameters": Record{
+						"type":       "object",
+						"properties": props,
+						"required":   t.RequiredParams,
+					},
+				},
+			})
+		}
+		payload["tools"] = openAITools
+	}
+
+	var data bytes.Buffer
+	if err := writeRecord(&data, payload); err != nil {
+		return 0, Record{"response_error": "invalid_request"}, "", nil
+	}
+	req, err := http.NewRequest(http.MethodPost, chatURL, &data)
+	if err != nil {
+		return 0, Record{"response_error": "transport_error"}, "", nil
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, Record{"response_error": "transport_error"}, "", nil
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return resp.StatusCode, Record{"response_error": "transport_error"}, "", nil
+	}
+	if len(raw) > maxResponseBytes {
+		return resp.StatusCode, Record{"response_error": "response_too_large"}, "", nil
+	}
+	body, err := DecodeRecord(raw)
+	if err != nil {
+		return resp.StatusCode, Record{"response_error": "invalid_json"}, "", nil
+	}
+	return resp.StatusCode, body, extractConsumerMessageText(body), ExtractConsumerToolCalls(body)
+}
+
+func buildBenchmarkSummary(
+	operation, semanticMode string,
+	liveEvaluated bool,
+	disclaimer string,
+	review BenchmarkReviewSummary,
+	encoding string,
+	pricing BenchmarkPricing,
+	arms []string,
+	casesTotal int,
+	netReqs, skipped int64,
+	elapsedSec float64,
+	globalAcc map[string]*armAccumulator,
+	scenarioAcc map[string]map[string]*armAccumulator,
+	scenarioCounts map[string]int,
+) BenchmarkRunSummary {
+	var baselineCost *float64
+	if accA, ok := globalAcc["A"]; ok {
+		mA := accA.finalize(pricing, nil)
+		c := mA.NetCostUSD
+		baselineCost = &c
+	}
+	armMetrics := make(map[string]BenchmarkArmMetrics, len(arms))
+	for _, arm := range arms {
+		armMetrics[arm] = globalAcc[arm].finalize(pricing, baselineCost)
+	}
+
+	byScenario := make([]BenchmarkScenarioBreakdown, 0, len(BenchmarkScenarios))
+	for _, sc := range BenchmarkScenarios {
+		cnt := scenarioCounts[sc]
+		if cnt == 0 {
+			continue
+		}
+		var scBase *float64
+		if accA, ok := scenarioAcc[sc]["A"]; ok {
+			mA := accA.finalize(pricing, nil)
+			c := mA.NetCostUSD
+			scBase = &c
+		}
+		scArms := make(map[string]BenchmarkArmMetrics, len(arms))
+		for _, arm := range arms {
+			scArms[arm] = scenarioAcc[sc][arm].finalize(pricing, scBase)
+		}
+		byScenario = append(byScenario, BenchmarkScenarioBreakdown{
+			Scenario: sc,
+			Cases:    cnt,
+			Arms:     scArms,
+		})
+	}
+
+	return BenchmarkRunSummary{
+		RecordType:            "summary",
+		Operation:             operation,
+		DatasetVersion:        review.DatasetVersion,
+		DatasetSHA256:         review.DatasetSHA256,
+		SemanticFidelityMode:  semanticMode,
+		LiveSemanticEvaluated: liveEvaluated,
+		ExecutionDisclaimer:   disclaimer,
+		TokenEncoding:         encoding,
+		PricingSnapshot:       pricing,
+		HumanReviewCoverage:   review,
+		CasesTotal:            casesTotal,
+		ArmsRequested:         arms,
+		NetworkRequests:       netReqs,
+		SkippedByBudget:       skipped,
+		ElapsedSeconds:        elapsedSec,
+		Arms:                  armMetrics,
+		ByScenario:            byScenario,
+	}
+}
+
+// EvaluateBenchmarkGates verifies latency budgets, compression efficiency floor,
+// fallback ceiling, zero literal/numeric/ambiguity regression, and net-cost positivity.
+func EvaluateBenchmarkGates(summary BenchmarkRunSummary, t BenchmarkGateThresholds) BenchmarkGateReport {
+	var checks []BenchmarkGateCheck
+	add := func(name, arm, op string, actual, threshold float64, passed bool, detail string) {
+		checks = append(checks, BenchmarkGateCheck{
+			Name: name, Arm: arm, Op: op, Actual: actual, Threshold: threshold, Passed: passed, Detail: detail,
+		})
+	}
+
+	if t.RequireZeroLitNumReg {
+		for _, arm := range summary.ArmsRequested {
+			m, ok := summary.Arms[arm]
+			if !ok {
+				continue
+			}
+			add("zero_literal_regression", arm, "==", m.LiteralPreservationRate, 1.0,
+				m.LiteralPreservationRate == 1.0,
+				fmt.Sprintf("literal preservation %.4f (must be 1.0)", m.LiteralPreservationRate))
+			add("zero_numeric_regression", arm, "==", m.NumericPreservationRate, 1.0,
+				m.NumericPreservationRate == 1.0,
+				fmt.Sprintf("numeric preservation %.4f (must be 1.0)", m.NumericPreservationRate))
+			if m.AmbiguityPreservationRate != nil {
+				add("zero_ambiguity_regression", arm, "==", *m.AmbiguityPreservationRate, 1.0,
+					*m.AmbiguityPreservationRate == 1.0,
+					fmt.Sprintf("ambiguity preservation %.4f (must be 1.0)", *m.AmbiguityPreservationRate))
+			}
+		}
+	}
+
+	if mB, ok := summary.Arms["B"]; ok {
+		add("compression_floor_local", "B", ">=", mB.TokenSavingsRate, t.ArmBMinTokenSavingsRate,
+			mB.TokenSavingsRate >= t.ArmBMinTokenSavingsRate,
+			fmt.Sprintf("Arm B token savings %.2f%% >= %.2f%%", mB.TokenSavingsRate*100, t.ArmBMinTokenSavingsRate*100))
+		add("fallback_ceiling_local", "B", "<=", mB.FallbackRate, t.ArmBMaxFallbackRate,
+			mB.FallbackRate <= t.ArmBMaxFallbackRate,
+			fmt.Sprintf("Arm B fallback rate %.2f%% <= %.2f%%", mB.FallbackRate*100, t.ArmBMaxFallbackRate*100))
+		add("latency_mean_budget_local", "B", "<=", mB.ExtraLatencyMS.MeanMS, t.ArmBMaxMeanLatencyMS,
+			mB.ExtraLatencyMS.MeanMS <= t.ArmBMaxMeanLatencyMS,
+			fmt.Sprintf("Arm B mean latency %.3fms <= %.1fms", mB.ExtraLatencyMS.MeanMS, t.ArmBMaxMeanLatencyMS))
+		add("latency_p95_budget_local", "B", "<=", mB.ExtraLatencyMS.P95MS, t.ArmBMaxP95LatencyMS,
+			mB.ExtraLatencyMS.P95MS <= t.ArmBMaxP95LatencyMS,
+			fmt.Sprintf("Arm B p95 latency %.3fms <= %.1fms", mB.ExtraLatencyMS.P95MS, t.ArmBMaxP95LatencyMS))
+		if t.RequireNetCostPositive {
+			if _, hasA := summary.Arms["A"]; hasA {
+				add("net_cost_positive_local", "B", "<", mB.NetCostDeltaUSD, 0.0,
+					mB.NetCostDeltaUSD < 0.0,
+					fmt.Sprintf("Arm B net cost delta $%.6f < $0 (net saved $%.6f)", mB.NetCostDeltaUSD, mB.NetSavingsUSD))
+			}
+		}
+	}
+
+	if mC, ok := summary.Arms["C"]; ok {
+		add("fallback_ceiling_llm_verify", "C", "<=", mC.FallbackRate, t.ArmCMaxFallbackRate,
+			mC.FallbackRate <= t.ArmCMaxFallbackRate,
+			fmt.Sprintf("Arm C fallback rate %.2f%% <= %.2f%%", mC.FallbackRate*100, t.ArmCMaxFallbackRate*100))
+	}
+
+	if mD, ok := summary.Arms["D"]; ok {
+		add("compression_floor_full_auto", "D", ">=", mD.TokenSavingsRate, t.ArmDMinTokenSavingsRate,
+			mD.TokenSavingsRate >= t.ArmDMinTokenSavingsRate,
+			fmt.Sprintf("Arm D token savings %.2f%% >= %.2f%%", mD.TokenSavingsRate*100, t.ArmDMinTokenSavingsRate*100))
+		add("fallback_ceiling_full_auto", "D", "<=", mD.FallbackRate, t.ArmDMaxFallbackRate,
+			mD.FallbackRate <= t.ArmDMaxFallbackRate,
+			fmt.Sprintf("Arm D fallback rate %.2f%% <= %.2f%%", mD.FallbackRate*100, t.ArmDMaxFallbackRate*100))
+		add("latency_mean_budget_full_auto", "D", "<=", mD.ExtraLatencyMS.MeanMS, t.ArmDMaxMeanLatencyMS,
+			mD.ExtraLatencyMS.MeanMS <= t.ArmDMaxMeanLatencyMS,
+			fmt.Sprintf("Arm D mean latency %.3fms <= %.1fms", mD.ExtraLatencyMS.MeanMS, t.ArmDMaxMeanLatencyMS))
+		add("latency_p95_budget_full_auto", "D", "<=", mD.ExtraLatencyMS.P95MS, t.ArmDMaxP95LatencyMS,
+			mD.ExtraLatencyMS.P95MS <= t.ArmDMaxP95LatencyMS,
+			fmt.Sprintf("Arm D p95 latency %.3fms <= %.1fms", mD.ExtraLatencyMS.P95MS, t.ArmDMaxP95LatencyMS))
+		if t.RequireNetCostPositive {
+			if _, hasA := summary.Arms["A"]; hasA {
+				add("net_cost_positive_full_auto", "D", "<", mD.NetCostDeltaUSD, 0.0,
+					mD.NetCostDeltaUSD < 0.0,
+					fmt.Sprintf("Arm D net cost delta $%.6f < $0 (net saved $%.6f)", mD.NetCostDeltaUSD, mD.NetSavingsUSD))
+			}
+		}
+	}
+
+	allPass := true
+	for _, ch := range checks {
+		if !ch.Passed {
+			allPass = false
+			break
+		}
+	}
+	return BenchmarkGateReport{
+		Enforced: true,
+		AllPass:  allPass,
+		Checks:   checks,
+	}
+}
+
+// FormatBenchmarkMarkdown renders a human-readable GitHub-Flavored Markdown report
+// with honest fidelity/review banners, 4-arm 9-metric comparison, cost waterfall,
+// per-scenario breakdown, and regression gates.
+func FormatBenchmarkMarkdown(s BenchmarkRunSummary) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "# Babel Benchmark Report (`%s`)\n\n", s.DatasetVersion)
+	fmt.Fprintf(&sb, "- **Operation**: `%s`\n", s.Operation)
+	fmt.Fprintf(&sb, "- **Semantic Fidelity Mode**: `%s` (`live_semantic_evaluated=%t`)\n", s.SemanticFidelityMode, s.LiveSemanticEvaluated)
+	fmt.Fprintf(&sb, "- **Human Review Coverage**: `%d / %d` (`%.1f%%`) — %s\n",
+		s.HumanReviewCoverage.HumanReviewed, s.HumanReviewCoverage.TotalCases,
+		s.HumanReviewCoverage.HumanCoverageRate*100, s.HumanReviewCoverage.HonestyDisclosure)
+	fmt.Fprintf(&sb, "- **Dataset SHA-256**: `%s`\n", s.DatasetSHA256)
+	fmt.Fprintf(&sb, "- **Token Encoding**: `%s` | **Cases Evaluated**: `%d` | **Network Requests**: `%d`\n",
+		s.TokenEncoding, s.CasesTotal, s.NetworkRequests)
+	fmt.Fprintf(&sb, "- **Disclaimer**: %s\n\n", s.ExecutionDisclaimer)
+
+	sb.WriteString("## 1. Four-Arm Comparison (All 9 Section 5.2 Metrics)\n\n")
+	sb.WriteString("| Arm | Strategy | Task Success | Constraint Adherence | Tool Acc | Param Acc | Format Acc | Token Savings | Extra Latency (mean / p50 / p95) | Net Cost (USD) | Net Delta vs A | Fallback Rate |\n")
+	sb.WriteString("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	for _, arm := range s.ArmsRequested {
+		m := s.Arms[arm]
+		toolStr := "N/A"
+		if m.ToolSelectionAccuracy != nil {
+			toolStr = fmt.Sprintf("%.2f%%", *m.ToolSelectionAccuracy*100)
+		}
+		paramStr := "N/A"
+		if m.ParameterAccuracy != nil {
+			paramStr = fmt.Sprintf("%.2f%%", *m.ParameterAccuracy*100)
+		}
+		fmt.Fprintf(&sb, "| **%s** | `%s` | %.2f%% | %.2f%% | %s | %s | %.2f%% | %.2f%% | %.2f / %.2f / %.2f ms | $%.4f | %+.4f | %.2f%% |\n",
+			m.Arm, m.ArmName,
+			m.TaskSuccessRate*100,
+			m.ConstraintAdherenceRate*100,
+			toolStr, paramStr,
+			m.OutputFormatAccuracy*100,
+			m.TokenSavingsRate*100,
+			m.ExtraLatencyMS.MeanMS, m.ExtraLatencyMS.P50MS, m.ExtraLatencyMS.P95MS,
+			m.NetCostUSD, m.NetCostDeltaUSD,
+			m.FallbackRate*100,
+		)
+	}
+
+	sb.WriteString("\n## 2. Token & Net Cost Breakdown\n\n")
+	fmt.Fprintf(&sb, "_Pricing snapshot (USD / 1M tokens): consumer_in=$%.2f, compiler_in=$%.2f, compiler_out=$%.2f, validator_in=$%.2f, validator_out=$%.2f_\n\n",
+		s.PricingSnapshot.ConsumerInputUSDPer1M, s.PricingSnapshot.CompilerInputUSDPer1M,
+		s.PricingSnapshot.CompilerOutputUSDPer1M, s.PricingSnapshot.ValidatorInputUSDPer1M,
+		s.PricingSnapshot.ValidatorOutputUSDPer1M)
+	sb.WriteString("| Arm | Orig Tokens | Effective Tokens | Saved Tokens | Upstream USD | Compiler USD | Validator USD | Net Cost USD | Net Savings % | Cache Hits |\n")
+	sb.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	for _, arm := range s.ArmsRequested {
+		m := s.Arms[arm]
+		fmt.Fprintf(&sb, "| **%s** (`%s`) | %d | %d | %d | $%.4f | $%.4f | $%.4f | $%.4f | %.2f%% | %d |\n",
+			m.Arm, m.ArmName, m.OriginalTokens, m.EffectiveTokens, m.SavedTokens,
+			m.UpstreamInputCostUSD, m.CompilerCostUSD, m.ValidatorCostUSD, m.NetCostUSD,
+			m.NetSavingsRate*100, m.CacheHits)
+	}
+
+	sb.WriteString("\n## 3. Per-Scenario Token Savings & Net Savings Breakdown\n\n")
+	sb.WriteString("| Scenario | Cases |")
+	for _, arm := range s.ArmsRequested {
+		fmt.Fprintf(&sb, " Arm %s Savings / Net Δ |", arm)
+	}
+	sb.WriteString("\n| --- | ---: |")
+	for range s.ArmsRequested {
+		sb.WriteString(" ---: |")
+	}
+	sb.WriteString("\n")
+	for _, sc := range s.ByScenario {
+		fmt.Fprintf(&sb, "| `%s` | %d |", sc.Scenario, sc.Cases)
+		for _, arm := range s.ArmsRequested {
+			m := sc.Arms[arm]
+			fmt.Fprintf(&sb, " %.1f%% / %+.4f |", m.TokenSavingsRate*100, m.NetCostDeltaUSD)
+		}
+		sb.WriteString("\n")
+	}
+
+	if s.RegressionGates != nil {
+		status := "PASS"
+		if !s.RegressionGates.AllPass {
+			status = "FAIL"
+		}
+		fmt.Fprintf(&sb, "\n## 4. Regression Gates (%s)\n\n", status)
+		sb.WriteString("| Gate | Arm | Result | Detail |\n")
+		sb.WriteString("| --- | --- | --- | --- |\n")
+		for _, ch := range s.RegressionGates.Checks {
+			res := "PASS"
+			if !ch.Passed {
+				res = "FAIL"
+			}
+			fmt.Fprintf(&sb, "| `%s` | %s | %s | %s |\n", ch.Name, ch.Arm, res, ch.Detail)
+		}
+	}
+	return sb.String()
+}
+
+// FormatReviewStatusMarkdown renders a Markdown audit table for `benchmark review-status`.
+func FormatReviewStatusMarkdown(r BenchmarkReviewSummary) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "# Babel Benchmark Human Review Audit (`%s`)\n\n", r.DatasetVersion)
+	fmt.Fprintf(&sb, "- **Dataset SHA-256**: `%s`\n", r.DatasetSHA256)
+	fmt.Fprintf(&sb, "- **Coverage**: `%d / %d` (`%.1f%%`) | **Sign-off Complete**: `%t`\n",
+		r.HumanReviewed, r.TotalCases, r.HumanCoverageRate*100, r.HumanSignoffComplete)
+	fmt.Fprintf(&sb, "- **Disclosure**: %s\n\n", r.HonestyDisclosure)
+	sb.WriteString("| Scenario | Total | Human Reviewed | Pending Human Review | Needs Revision | Coverage |\n")
+	sb.WriteString("| --- | ---: | ---: | ---: | ---: | ---: |\n")
+	for _, sc := range r.ByScenario {
+		fmt.Fprintf(&sb, "| `%s` | %d | %d | %d | %d | %.1f%% |\n",
+			sc.Scenario, sc.Total, sc.HumanReviewed, sc.PendingReview, sc.NeedsRevision, sc.CoverageRate*100)
+	}
+	return sb.String()
+}
+
+func benchmarkCLI(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "review-status":
+			return benchmarkReviewStatusCLI(args[1:], stdout, stderr)
+		case "review-update":
+			return benchmarkReviewUpdateCLI(args[1:], stdout, stderr)
+		case "validate":
+			return benchmarkMainCLI(append([]string{"--verify-only"}, args[1:]...), stdout, stderr)
+		case "generate":
+			return benchmarkGenerateCLI(args[1:], stdout, stderr)
+		}
+	}
+	return benchmarkMainCLI(args, stdout, stderr)
+}
+
+func benchmarkGenerateCLI(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("babel-eval benchmark generate", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	output := fs.String("output", "", "destination JSONL file path (required)")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 1
+	}
+	fail := func(err error) int {
+		fmt.Fprintln(stderr, "benchmark generate error:", err)
+		return 1
+	}
+	if fs.NArg() != 0 || strings.TrimSpace(*output) == "" {
+		return fail(fmt.Errorf("requires --output <path>"))
+	}
+	cases := GenerateBenchmarkV1()
+	if err := WriteBenchmarkDatasetJSONL(*output, cases); err != nil {
+		return fail(err)
+	}
+	_, sha, err := LoadBenchmarkCases(*output)
+	if err != nil {
+		return fail(err)
+	}
+	resp := Record{
+		"operation":       "benchmark_generate",
+		"dataset_version": BenchmarkDatasetVersion,
+		"cases_total":     len(cases),
+		"dataset_sha256":  sha,
+		"output":          *output,
+	}
+	if err := writeRecord(stdout, resp); err != nil {
+		return fail(err)
+	}
+	return 0
+}
+
+func benchmarkReviewStatusCLI(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("babel-eval benchmark review-status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dataset := fs.String("dataset", "", "optional benchmark JSONL path; default uses embedded benchmark_v1.jsonl")
+	format := fs.String("format", "json", "output format: json or markdown")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 1
+	}
+	fail := func(err error) int {
+		fmt.Fprintln(stderr, "benchmark review-status error:", err)
+		return 1
+	}
+	if fs.NArg() != 0 {
+		return fail(fmt.Errorf("unexpected positional arguments"))
+	}
+	if *format != "json" && *format != "markdown" {
+		return fail(fmt.Errorf("--format must be json or markdown"))
+	}
+	cases, sha, err := LoadBenchmarkCases(*dataset)
+	if err != nil {
+		return fail(err)
+	}
+	summary := ComputeReviewStatus(cases, sha)
+	if *format == "markdown" {
+		_, err = io.WriteString(stdout, FormatReviewStatusMarkdown(summary))
+		if err != nil {
+			return fail(err)
+		}
+		return 0
+	}
+	enc := json.NewEncoder(stdout)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(summary); err != nil {
+		return fail(err)
+	}
+	return 0
+}
+
+func benchmarkReviewUpdateCLI(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("babel-eval benchmark review-update", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dataset := fs.String("dataset", "", "input benchmark JSONL path; default uses embedded benchmark_v1.jsonl")
+	output := fs.String("output", "", "new JSONL output file (required; never overwrites)")
+	reviewer := fs.String("reviewer", "", "human reviewer handle (required)")
+	status := fs.String("status", ReviewStatusHumanReviewed, "review status: human_reviewed or needs_revision")
+	scenario := fs.String("scenario", "", "optional scenario to update in batch")
+	var ids repeatedIDs
+	fs.Var(&ids, "case-id", "case ID to update (repeatable)")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 1
+	}
+	fail := func(err error) int {
+		fmt.Fprintln(stderr, "benchmark review-update error:", err)
+		return 1
+	}
+	if fs.NArg() != 0 {
+		return fail(fmt.Errorf("unexpected positional arguments"))
+	}
+	if strings.TrimSpace(*output) == "" {
+		return fail(fmt.Errorf("--output is required"))
+	}
+	cases, _, err := LoadBenchmarkCases(*dataset)
+	if err != nil {
+		return fail(err)
+	}
+	idSet := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		idSet[id] = true
+	}
+	updated, err := UpdateBenchmarkReviewStatus(cases, idSet, *scenario, *reviewer, *status, time.Now().UTC(), *output)
+	if err != nil {
+		return fail(err)
+	}
+	resp := Record{
+		"operation":     "benchmark_review_update",
+		"updated_cases": updated,
+		"reviewer":      strings.TrimSpace(*reviewer),
+		"status":        *status,
+		"output":        *output,
+	}
+	if err := writeRecord(stdout, resp); err != nil {
+		return fail(err)
+	}
+	return 0
+}
+
+func benchmarkMainCLI(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("babel-eval benchmark", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	o := benchmarkOptions{
+		pricing: DefaultBenchmarkPricing(),
+	}
+	fs.StringVar(&o.dataset, "dataset", "", "optional benchmark JSONL file; default uses embedded benchmark_v1.jsonl (1,000 cases)")
+	fs.StringVar(&o.armsRaw, "arms", "A,B,C,D", "comma-separated arms to evaluate: A,B,C,D")
+	fs.Var(&o.scenarios, "scenario", "filter by scenario name (repeatable)")
+	fs.Var(&o.caseIDs, "case-id", "filter by case ID (repeatable)")
+	fs.IntVar(&o.limit, "limit", 0, "optional max cases (0 = all matching in offline mode; default 10 in --live mode)")
+	fs.StringVar(&o.tokenEncoding, "token-encoding", "o200k_base", "token encoding: o200k_base, cl100k_base, or estimate")
+	fs.StringVar(&o.format, "format", "json", "stdout format: json, markdown, or both")
+	fs.StringVar(&o.output, "output", "", "optional fresh JSONL output file (required for --live)")
+	fs.StringVar(&o.markdownOut, "markdown-out", "", "optional fresh Markdown report file")
+	fs.BoolVar(&o.verifyOnly, "verify-only", false, "only validate benchmark schema, distribution, and rubric integrity (0 compression runs)")
+	fs.BoolVar(&o.enforceGates, "enforce-gates", false, "enforce latency, compression, fallback, zero-regression, and net-cost gates (exit 2 on failure)")
+	fs.Float64Var(&o.pricing.ConsumerInputUSDPer1M, "consumer-input-price", o.pricing.ConsumerInputUSDPer1M, "consumer input USD / 1M tokens")
+	fs.Float64Var(&o.pricing.CompilerInputUSDPer1M, "compiler-input-price", o.pricing.CompilerInputUSDPer1M, "compiler input USD / 1M tokens")
+	fs.Float64Var(&o.pricing.CompilerOutputUSDPer1M, "compiler-output-price", o.pricing.CompilerOutputUSDPer1M, "compiler output USD / 1M tokens")
+	fs.Float64Var(&o.pricing.ValidatorInputUSDPer1M, "validator-input-price", o.pricing.ValidatorInputUSDPer1M, "validator input USD / 1M tokens")
+	fs.Float64Var(&o.pricing.ValidatorOutputUSDPer1M, "validator-output-price", o.pricing.ValidatorOutputUSDPer1M, "validator output USD / 1M tokens")
+
+	// Live evaluation flags (strictly gated behind --live).
+	fs.BoolVar(&o.live, "live", false, "enable live HTTP A/B/C/D evaluation against Babel + upstream consumer model")
+	fs.StringVar(&o.endpoint, "endpoint", "", "Babel base URL (required for --live)")
+	fs.StringVar(&o.profile, "profile", "", "saved Babel compiler profile (required for --live)")
+	fs.StringVar(&o.validationProfile, "validation-profile", "", "optional Babel comparator profile for Arm C (defaults to --profile)")
+	fs.StringVar(&o.readerProfile, "reader-profile", "", "optional Babel blind reader profile for Arm C")
+	fs.StringVar(&o.validationMode, "validation-mode", "compare", "Arm C validation mode: compare or blind")
+	fs.StringVar(&o.consumerEndpoint, "consumer-endpoint", "", "upstream OpenAI-compatible Chat Completions URL (required for --live)")
+	fs.StringVar(&o.consumerModel, "consumer-model", "", "upstream target model name (required for --live)")
+	fs.StringVar(&o.consumerKeyEnv, "consumer-key-env", "", "env var name holding upstream API key (required for --live)")
+	fs.IntVar(&o.concurrency, "concurrency", 1, "concurrent case workers for --live (1..8)")
+	fs.IntVar(&o.maxRequests, "max-requests", 0, "explicit hard HTTP request budget (required for --live)")
+	seconds := fs.Float64("timeout", 60, "HTTP request timeout in seconds")
+
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 1
+	}
+	fail := func(err error) int {
+		fmt.Fprintln(stderr, "benchmark error:", err)
+		return 1
+	}
+	if fs.NArg() != 0 {
+		return fail(fmt.Errorf("unexpected positional arguments"))
+	}
+	provided := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { provided[f.Name] = true })
+
+	if o.format != "json" && o.format != "markdown" && o.format != "both" {
+		return fail(fmt.Errorf("--format must be json, markdown, or both"))
+	}
+	if o.limit < 0 {
+		return fail(fmt.Errorf("--limit must be >= 0"))
+	}
+	if *seconds <= 0 || math.IsNaN(*seconds) || math.IsInf(*seconds, 0) {
+		return fail(fmt.Errorf("--timeout must be positive and finite"))
+	}
+	o.timeout = time.Duration(*seconds * float64(time.Second))
+	if o.concurrency < 1 || o.concurrency > 8 {
+		return fail(fmt.Errorf("--concurrency must be between 1 and 8"))
+	}
+	if o.validationMode != "compare" && o.validationMode != "blind" {
+		return fail(fmt.Errorf("--validation-mode must be compare or blind"))
+	}
+	for _, p := range []float64{
+		o.pricing.ConsumerInputUSDPer1M, o.pricing.CompilerInputUSDPer1M,
+		o.pricing.CompilerOutputUSDPer1M, o.pricing.ValidatorInputUSDPer1M,
+		o.pricing.ValidatorOutputUSDPer1M,
+	} {
+		if math.IsNaN(p) || math.IsInf(p, 0) || p < 0 {
+			return fail(fmt.Errorf("pricing values must be finite and >= 0"))
+		}
+	}
+
+	arms, err := parseArmsFlag(o.armsRaw)
+	if err != nil {
+		return fail(err)
+	}
+
+	cases, datasetSHA, err := LoadBenchmarkCases(o.dataset)
+	if err != nil {
+		return fail(err)
+	}
+
+	// Enforce exact 1,000-case distribution when using the bundled dataset (or full verify-only).
+	if o.dataset == "" {
+		if err := VerifyBenchmarkDistribution(cases); err != nil {
+			return fail(err)
+		}
+	}
+
+	// Validate scenario & case-id filters.
+	scenarioFilter := make(map[string]bool, len(o.scenarios))
+	for _, sc := range o.scenarios {
+		if !validBenchmarkScenarios[sc] {
+			return fail(fmt.Errorf("unknown --scenario %q", sc))
+		}
+		scenarioFilter[sc] = true
+	}
+	knownIDs := make(map[string]bool, len(cases))
+	for _, c := range cases {
+		knownIDs[c.ID] = true
+	}
+	idFilter := make(map[string]bool, len(o.caseIDs))
+	for _, id := range o.caseIDs {
+		if !knownIDs[id] {
+			return fail(fmt.Errorf("unknown --case-id %q", id))
+		}
+		idFilter[id] = true
+	}
+
+	if o.verifyOnly {
+		if o.live {
+			return fail(fmt.Errorf("--verify-only cannot be combined with --live"))
+		}
+		dist := make(map[string]int, len(BenchmarkScenarios))
+		refPass := 0
+		for _, c := range cases {
+			dist[c.Scenario]++
+			if GradeBenchmarkResponseLive(c, c.Rubric.ReferenceResponse, nil).TaskSuccess {
+				refPass++
+			}
+		}
+		if refPass != len(cases) {
+			return fail(fmt.Errorf("reference response self-check failed on %d/%d cases", len(cases)-refPass, len(cases)))
+		}
+		review := ComputeReviewStatus(cases, datasetSHA)
+		summary := Record{
+			"operation":               "benchmark_verify_only",
+			"structure_checks":        "passed",
+			"reference_rubric_checks": "passed",
+			"dataset_version":         review.DatasetVersion,
+			"dataset_sha256":          datasetSHA,
+			"cases_total":             len(cases),
+			"scenario_distribution":   dist,
+			"human_review_coverage":   review,
+			"semantic_fidelity_mode":  SemanticModeOfflineRubricOnly,
+			"network_requests":        0,
+		}
+		if err := writeRecord(stdout, summary); err != nil {
+			return fail(err)
+		}
+		return 0
+	}
+
+	// Select cases according to filters & limit.
+	effectiveLimit := o.limit
+	if o.live && !provided["limit"] {
+		effectiveLimit = 10
+	}
+	selected := make([]BenchmarkCase, 0, len(cases))
+	for _, c := range cases {
+		if len(scenarioFilter) > 0 && !scenarioFilter[c.Scenario] {
+			continue
+		}
+		if len(idFilter) > 0 && !idFilter[c.ID] {
+			continue
+		}
+		selected = append(selected, c)
+		if effectiveLimit > 0 && len(selected) >= effectiveLimit {
+			break
+		}
+	}
+	if len(selected) == 0 {
+		return fail(fmt.Errorf("no benchmark cases matched the provided filters"))
+	}
+
+	var summary BenchmarkRunSummary
+	if !o.live {
+		for _, k := range []string{"endpoint", "profile", "validation-profile", "reader-profile", "consumer-endpoint", "consumer-model", "consumer-key-env", "max-requests"} {
+			if provided[k] {
+				return fail(fmt.Errorf("network/model option --%s requires explicit --live", k))
+			}
+		}
+		if o.output != "" {
+			file, err := createOutput(o.output)
+			if err != nil {
+				return fail(err)
+			}
+			summary, err = RunBenchmarkOffline(selected, datasetSHA, arms, o.tokenEncoding, o.pricing, file)
+			closeErr := file.Close()
+			if err != nil || closeErr != nil {
+				_ = os.Remove(o.output)
+				if err != nil {
+					return fail(err)
+				}
+				return fail(closeErr)
+			}
+		} else {
+			summary, err = RunBenchmarkOffline(selected, datasetSHA, arms, o.tokenEncoding, o.pricing, nil)
+			if err != nil {
+				return fail(err)
+			}
+		}
+	} else {
+		if strings.TrimSpace(o.endpoint) == "" || strings.TrimSpace(o.profile) == "" {
+			return fail(fmt.Errorf("--live requires --endpoint and --profile"))
+		}
+		if strings.TrimSpace(o.consumerEndpoint) == "" || strings.TrimSpace(o.consumerModel) == "" || strings.TrimSpace(o.consumerKeyEnv) == "" {
+			return fail(fmt.Errorf("--live requires --consumer-endpoint, --consumer-model, and --consumer-key-env"))
+		}
+		if o.maxRequests <= 0 {
+			return fail(fmt.Errorf("--live requires positive --max-requests"))
+		}
+		if strings.TrimSpace(o.output) == "" {
+			return fail(fmt.Errorf("--live requires --output"))
+		}
+		o.endpoint, err = validateEndpoint(o.endpoint)
+		if err != nil {
+			return fail(err)
+		}
+		consumerChatURL, err := validateConsumerChatEndpoint(o.consumerEndpoint)
+		if err != nil {
+			return fail(err)
+		}
+		consumerKey := strings.TrimSpace(os.Getenv(o.consumerKeyEnv))
+		if consumerKey == "" {
+			return fail(fmt.Errorf("environment variable %s is unset or empty", o.consumerKeyEnv))
+		}
+		file, err := createOutput(o.output)
+		if err != nil {
+			return fail(err)
+		}
+		summary, err = RunBenchmarkLive(o, consumerChatURL, consumerKey, selected, datasetSHA, arms, file)
+		closeErr := file.Close()
+		if err != nil || closeErr != nil {
+			_ = os.Remove(o.output)
+			if err != nil {
+				return fail(err)
+			}
+			return fail(closeErr)
+		}
+	}
+
+	if o.enforceGates {
+		gateReport := EvaluateBenchmarkGates(summary, DefaultOfflineGateThresholds())
+		summary.RegressionGates = &gateReport
+	}
+
+	if o.markdownOut != "" {
+		md := FormatBenchmarkMarkdown(summary)
+		f, err := createOutput(o.markdownOut)
+		if err != nil {
+			return fail(err)
+		}
+		_, wErr := io.WriteString(f, md)
+		cErr := f.Close()
+		if wErr != nil || cErr != nil {
+			_ = os.Remove(o.markdownOut)
+			if wErr != nil {
+				return fail(wErr)
+			}
+			return fail(cErr)
+		}
+	}
+
+	switch o.format {
+	case "json":
+		enc := json.NewEncoder(stdout)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(summary); err != nil {
+			return fail(err)
+		}
+	case "markdown":
+		if _, err := io.WriteString(stdout, FormatBenchmarkMarkdown(summary)); err != nil {
+			return fail(err)
+		}
+	case "both":
+		enc := json.NewEncoder(stdout)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(summary); err != nil {
+			return fail(err)
+		}
+		if _, err := io.WriteString(stdout, "\n"+FormatBenchmarkMarkdown(summary)); err != nil {
+			return fail(err)
+		}
+	}
+
+	// Exit code 2 if enforced regression gates fail or live run encountered HTTP errors.
+	if summary.RegressionGates != nil && !summary.RegressionGates.AllPass {
+		return 2
+	}
+	if o.live {
+		for _, arm := range arms {
+			if summary.Arms[arm].Errors > 0 {
+				return 2
+			}
+		}
+	}
+	return 0
+}
