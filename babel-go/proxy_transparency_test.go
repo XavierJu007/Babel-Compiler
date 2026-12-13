@@ -2264,11 +2264,9 @@ func TestProxyExactTokenAccountingMatchesProfileEncoding(t *testing.T) {
 	gotOrig, _ := strconv.Atoi(rec.Header().Get("X-Babel-Original-Tokens"))
 	gotSaved, _ := strconv.Atoi(rec.Header().Get("X-Babel-Saved-Tokens"))
 
-	// Compute exact expected savings under o200k_base across all 4 mutated targets.
+	// Compute exact expected savings under o200k_base across all mutated targets (R5-P2-01: tools counted holistically ONCE).
 	sysBefore, _ := measureTokens(origSys, enc)
 	sysAfter, _ := measureTokens(compSys, enc)
-	descBefore, _ := measureTokens(origToolDesc, enc)
-	descAfter, _ := measureTokens(compToolDesc, enc)
 	compactedTool, _, _, changed := localCompressToolResult(noisyToolOut, enc, nil)
 	if !changed {
 		t.Fatal("expected noisyToolOut to compact locally")
@@ -2276,6 +2274,7 @@ func TestProxyExactTokenAccountingMatchesProfileEncoding(t *testing.T) {
 	trBefore, _ := measureTokens(noisyToolOut, enc)
 	trAfter, _ := measureTokens(compactedTool, enc)
 
+	origToolsExact := measureRawToolsTokens(map[string]any{"tools": rawTools}, enc)
 	// Tools with compiled description, measured before and after lossless schema pruning.
 	schemaCheckTools := []any{
 		map[string]any{
@@ -2291,9 +2290,10 @@ func TestProxyExactTokenAccountingMatchesProfileEncoding(t *testing.T) {
 	if !schemaOk || schemaSavedExact <= 0 || schemaOrigExact <= schemaSavedExact {
 		t.Fatalf("expected positive exact schema savings with orig > saved, got ok=%v orig=%d saved=%d", schemaOk, schemaOrigExact, schemaSavedExact)
 	}
+	finalToolsExact := schemaOrigExact - schemaSavedExact
 
-	wantOrig := sysBefore.Tokens + descBefore.Tokens + trBefore.Tokens + schemaOrigExact
-	wantSaved := (sysBefore.Tokens - sysAfter.Tokens) + (descBefore.Tokens - descAfter.Tokens) + (trBefore.Tokens - trAfter.Tokens) + schemaSavedExact
+	wantOrig := sysBefore.Tokens + trBefore.Tokens + origToolsExact
+	wantSaved := (sysBefore.Tokens - sysAfter.Tokens) + (trBefore.Tokens - trAfter.Tokens) + (origToolsExact - finalToolsExact)
 	if gotOrig != wantOrig || gotSaved != wantSaved {
 		t.Fatalf("exact proxy accounting mismatch under %s: got orig=%d saved=%d, want orig=%d saved=%d",
 			enc, gotOrig, gotSaved, wantOrig, wantSaved)

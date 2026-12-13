@@ -290,6 +290,10 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 												}
 											}
 										}
+									} else if repV.Status == "passed" {
+										recordRequestValidationReused(ctx, repV.Method)
+									} else if repV.Status == "failed" {
+										recordRequestValidationRejectionReused(ctx, validationStageMethodName(p.ValidationMode), repV.Issues)
 									}
 									if repV.Status == "passed" {
 										recordRequestValidationRepaired(ctx, validationStageMethodForResult(repV.Method, p.ValidationMode), repFromCache, "复用已校验缓存（修复后）")

@@ -220,10 +220,15 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 			toolTracker.resolveDuplicates(blocks, opts.tokenEncoding)
 		}
 		if tools, ok := payload["tools"].([]any); ok {
+			toolOrig, toolComp := estOrig, estComp
+			if opts.excludeToolsFromTotals {
+				var ignoredOrig, ignoredComp int
+				toolOrig, toolComp = &ignoredOrig, &ignoredComp
+			}
 			if cacheKeyProtected || lastCachedMsgIdx >= 0 {
 				protected = true
-				estimateToolsDescriptionsTokensWithContext(opts.ctx, tools, opts.tokenEncoding, estOrig, estComp)
-			} else if collectToolsBlocksWithPolicy(opts.ctx, tools, opts.skipCacheControl, opts.compressToolDescriptions, opts.tokenEncoding, blocks, estOrig, estComp) {
+				estimateToolsDescriptionsTokensWithContext(opts.ctx, tools, opts.tokenEncoding, toolOrig, toolComp)
+			} else if collectToolsBlocksWithPolicy(opts.ctx, tools, opts.skipCacheControl, opts.compressToolDescriptions, opts.tokenEncoding, blocks, toolOrig, toolComp) {
 				protected = true
 			}
 		}

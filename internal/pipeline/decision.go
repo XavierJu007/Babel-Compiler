@@ -132,6 +132,10 @@ func BuildWhyAdopted(d CompressionDecision) []string {
 				bullets = append(bullets, "LLM 语义对照与字面量/数值校验已通过")
 			case "reused_validation", "cached":
 				bullets = append(bullets, "复用历史已通过的缓存校验结论，本次未重复调用验证模型")
+			case "duplicate_backref":
+				bullets = append(bullets, "重复内容引用去重（内容哈希一致，未运行语义审计）")
+			case "schema_structural_guards":
+				bullets = append(bullets, "工具 Schema 裁剪结构保护通过（未运行文本字面量/语义审计）")
 			case "local_fast", "local_checks", "local_guards":
 				bullets = append(bullets, "本地确定性字面量/数值/模态不变量校验通过（未调用语义审计模型）")
 			}

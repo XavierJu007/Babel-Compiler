@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/XavierJu007/Babel-Compiler/internal/telemetry"
 )
 
 var (
@@ -858,6 +860,13 @@ func newServerMux() *http.ServeMux {
 				json.NewEncoder(w).Encode(map[string]string{"detail": "无效请求"})
 				return
 			}
+			var (
+				hasPublishedPolicy bool
+				publishedSnap      proxyPolicySnapshot
+				publishedOverrides map[string]string
+				publishedPreset    string
+				publishedLabSum    telemetry.DryRunLabSummary
+			)
 			switch req.Action {
 			case "toggle_redact":
 				setLogRedactEnabled(req.Enabled)
@@ -914,8 +923,8 @@ func newServerMux() *http.ServeMux {
 						return
 					}
 				}
-				// A-P2-04: hold configMutationMutex through CAS check -> resolve -> persist -> single atomic runtime publication
-				// so concurrent policy updates can never interleave between persist and publish.
+				// A-P2-04 / R5-P1-01: hold configMutationMutex through CAS check -> resolve -> persist -> single atomic runtime publication
+				// and capture the exact published snapshot + revision receipt before unlocking.
 				configMutationMutex.Lock()
 				if req.ExpectedPolicyRevision != nil {
 					currentRev := snapshotProxyPolicy().Revision
@@ -925,6 +934,7 @@ func newServerMux() *http.ServeMux {
 						json.NewEncoder(w).Encode(map[string]any{
 							"detail":                   fmt.Sprintf("策略版本冲突：期望 policy_revision=%d，当前为 %d", *req.ExpectedPolicyRevision, currentRev),
 							"error":                    "policy_revision_conflict",
+							"instance_id":              serverInstanceID,
 							"expected_policy_revision": *req.ExpectedPolicyRevision,
 							"policy_revision":          currentRev,
 						})
@@ -966,17 +976,45 @@ func newServerMux() *http.ServeMux {
 					}
 				}
 				patches = append(patches, sourcedValidatedPatch{patch: validatedReq, source: "runtime_api"})
-				publishProxyPolicyAtomically(normPreset, patches...)
+				publishedSnap, publishedOverrides = publishProxyPolicyAtomicallyWithSnapshot(normPreset, patches...)
+				if normPreset != "" {
+					publishedPreset = normPreset
+				} else {
+					effProfile, _ := resolveEffectiveServerProfile(loadConfig())
+					publishedPreset = normalizeStrategyPreset(effProfile.StrategyPreset)
+				}
+				publishNow := time.Now()
+				dryRunLab.SyncMode(publishedSnap.ProxyMode, publishNow)
+				dryRunLab.SyncPreset(publishedPreset)
+				publishedLabSum = dryRunLab.Summary(publishNow)
+				hasPublishedPolicy = true
 				configMutationMutex.Unlock()
 			}
 			now := time.Now()
 			snapSeq := nextServerSnapshotSeq()
-			effProfile, _ := syncServerCircuitBreakers(loadConfig())
-			polSnap := snapshotProxyPolicy()
-			dryRunLab.SyncMode(polSnap.ProxyMode, now)
-			dryRunLab.SyncPreset(normalizeStrategyPreset(effProfile.StrategyPreset))
-			labSum := dryRunLab.Summary(now)
-			cfgPreset, effPolicy, overrideSrcs, policyRev := proxyPolicyTransparency(effProfile)
+			var (
+				polSnap      proxyPolicySnapshot
+				cfgPreset    string
+				effPolicy    map[string]any
+				overrideSrcs map[string]string
+				policyRev    uint64
+				labSum       telemetry.DryRunLabSummary
+			)
+			if hasPublishedPolicy {
+				polSnap = publishedSnap
+				cfgPreset = publishedPreset
+				effPolicy = proxySpeedSummaryFromSnapshot(publishedSnap)
+				overrideSrcs = publishedOverrides
+				policyRev = publishedSnap.Revision
+				labSum = publishedLabSum
+			} else {
+				effProfile, _ := syncServerCircuitBreakers(loadConfig())
+				polSnap = snapshotProxyPolicy()
+				cfgPreset, effPolicy, overrideSrcs, policyRev = proxyPolicyTransparency(effProfile)
+				dryRunLab.SyncMode(polSnap.ProxyMode, now)
+				dryRunLab.SyncPreset(cfgPreset)
+				labSum = dryRunLab.Summary(now)
+			}
 			json.NewEncoder(w).Encode(map[string]any{
 				"status":            "ok",
 				"instance_id":       serverInstanceID,
@@ -984,7 +1022,7 @@ func newServerMux() *http.ServeMux {
 				"server_time_unix":  now.Unix(),
 				"redact_enabled":    isLogRedactEnabled(),
 				"circuit":           compilerCB.Status(),
-				"proxy_speed":       proxySpeedSummary(),
+				"proxy_speed":       effPolicy,
 				"proxy_mode":        string(polSnap.ProxyMode),
 				"policy_mode":       string(polSnap.ProxyMode),
 				"experiment_state":  string(labSum.ExperimentState),
@@ -1256,37 +1294,70 @@ func newServerMux() *http.ServeMux {
 				return
 			}
 			now := time.Now()
-			strPtr := func(v string) *string { return &v }
-			switch strings.ToLower(strings.TrimSpace(req.Action)) {
+			action := strings.ToLower(strings.TrimSpace(req.Action))
+			var (
+				targetMode string
+				isStart    bool
+				isStop     bool
+			)
+			switch action {
 			case "start":
-				_ = updateProxyPolicyWithSource(proxyPolicyPatch{ProxyMode: strPtr("dry_run")}, "dry_run_lab")
-				dryRunLab.Start(now)
+				targetMode = "dry_run"
+				isStart = true
 			case "reset":
 				// Reset clears experiment counters & sets experiment_state="idle", preserving current proxy_mode.
-				dryRunLab.Reset(now)
 			case "stop":
 				// R2-P1-03: "stop" ends Dry-Run experiment and enters explicit passthrough mode (zero rewrites!).
-				_ = updateProxyPolicyWithSource(proxyPolicyPatch{ProxyMode: strPtr("passthrough")}, "dry_run_lab")
-				dryRunLab.Stop(now)
+				targetMode = "passthrough"
+				isStop = true
 			case "enable_compression":
 				// R2-P1-03: explicit user confirmation to activate live compression.
-				_ = updateProxyPolicyWithSource(proxyPolicyPatch{ProxyMode: strPtr("active")}, "dry_run_lab")
-				dryRunLab.Stop(now)
+				targetMode = "active"
+				isStop = true
 			default:
 				w.WriteHeader(http.StatusBadRequest)
 				json.NewEncoder(w).Encode(map[string]string{"detail": "action 仅支持 start / reset / stop / enable_compression"})
 				return
 			}
-			polSnap := snapshotProxyPolicy()
-			dryRunLab.SyncMode(polSnap.ProxyMode, now)
-			dryRunLab.SyncPreset(normalizeStrategyPreset(effProfile.StrategyPreset))
-			snap := dryRunLab.Snapshot(now)
+			var (
+				polSnap proxyPolicySnapshot
+				snap    telemetry.DryRunLabState
+			)
+			if targetMode != "" {
+				validated, err := validateProxyPolicyPatch(proxyPolicyPatch{ProxyMode: &targetMode})
+				if err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					json.NewEncoder(w).Encode(map[string]string{"detail": err.Error()})
+					return
+				}
+				// R5-P1-01: serialize Dry-Run Lab policy transitions under configMutationMutex with
+				// atomic publication so concurrent update_policy CAS calls can never race.
+				configMutationMutex.Lock()
+				polSnap, _ = publishProxyPolicyAtomicallyWithSnapshot("", sourcedValidatedPatch{patch: validated, source: "dry_run_lab"})
+				if isStart {
+					dryRunLab.Start(now)
+				} else if isStop {
+					dryRunLab.Stop(now)
+				}
+				dryRunLab.SyncMode(polSnap.ProxyMode, now)
+				dryRunLab.SyncPreset(normalizeStrategyPreset(effProfile.StrategyPreset))
+				snap = dryRunLab.Snapshot(now)
+				configMutationMutex.Unlock()
+			} else {
+				dryRunLab.Reset(now)
+				polSnap = snapshotProxyPolicy()
+				dryRunLab.SyncMode(polSnap.ProxyMode, now)
+				dryRunLab.SyncPreset(normalizeStrategyPreset(effProfile.StrategyPreset))
+				snap = dryRunLab.Snapshot(now)
+			}
 			json.NewEncoder(w).Encode(map[string]any{
 				"status":           "ok",
+				"instance_id":      serverInstanceID,
+				"policy_revision":  polSnap.Revision,
 				"proxy_mode":       string(polSnap.ProxyMode),
 				"experiment_state": string(snap.ExperimentState),
 				"lab":              snap,
-				"proxy_speed":      proxySpeedSummary(),
+				"proxy_speed":      proxySpeedSummaryFromSnapshot(polSnap),
 			})
 			return
 		}

@@ -141,6 +141,7 @@ type requestUsageTracker struct {
 	validationRejectionMethod string
 	validationRejectionIssues []string
 	validationRepaired        bool
+	validationRepairedReused  bool
 	validationDur             time.Duration
 	validationMethod          string
 	validationStatus          string
@@ -172,6 +173,7 @@ type stageObservationsSnapshot struct {
 	validationRejectionMethod string
 	validationRejectionIssues []string
 	validationRepaired        bool
+	validationRepairedReused  bool
 	validationDur             time.Duration
 	validationMethod          string
 	validationStatus          string
@@ -234,7 +236,8 @@ func (tr *requestUsageTracker) snapshotObservations() stageObservationsSnapshot 
 		validationRejectionMethod: tr.validationRejectionMethod,
 		validationRejectionIssues: append([]string(nil), tr.validationRejectionIssues...),
 		validationRepaired:        tr.validationRepaired,
-		validationDur:         tr.validationDur,
+		validationRepairedReused:  tr.validationRepairedReused,
+		validationDur:             tr.validationDur,
 		validationMethod:      tr.validationMethod,
 		validationStatus:      tr.validationStatus,
 		validationIssues:      append([]string(nil), tr.validationIssues...),
@@ -358,7 +361,7 @@ func validationMethodRank(method string) int {
 		return 3
 	case "local_guards":
 		return 2
-	case "schema_structural_guards":
+	case "schema_structural_guards", "duplicate_backref":
 		return 1
 	default:
 		return 0
@@ -404,8 +407,11 @@ func recordRequestLocalCompressObservationWithGuard(ctx context.Context, d time.
 			tr.validationStatus = "passed"
 		}
 		detail := "本地保护器校验通过"
-		if guardMethod == "schema_structural_guards" {
+		switch guardMethod {
+		case "schema_structural_guards":
 			detail = "工具 Schema 裁剪结构保护通过（未运行文本字面量/语义审计）"
+		case "duplicate_backref":
+			detail = "重复内容引用去重（内容哈希一致，未运行语义审计）"
 		}
 		tr.validationAttempts = append(tr.validationAttempts, telemetry.ValidationAttempt{
 			Attempt:    len(tr.validationAttempts) + 1,
@@ -471,7 +477,6 @@ func recordRequestLiteralRepairObservation(ctx context.Context, d time.Duration,
 		status = "repaired"
 	}
 	tr.mu.Lock()
-	tr.validationExecuted = true
 	tr.validationDur += d
 	tr.validationAttempts = append(tr.validationAttempts, telemetry.ValidationAttempt{
 		Attempt:    len(tr.validationAttempts) + 1,
@@ -520,20 +525,30 @@ func recordRequestValidationRepaired(ctx context.Context, method string, reused 
 		return
 	}
 	tr.mu.Lock()
-	tr.validationExecuted = true
 	tr.validationRepaired = true
-	tr.validationStatus = "passed"
 	tr.validationIssues = nil
-	if validationMethodRank(method) > validationMethodRank(tr.validationMethod) || tr.validationMethod == "" {
-		tr.validationMethod = method
-	}
 	if reused {
+		// R5-P2-07: Cached post-repair validation MUST NOT claim fresh validation execution or "passed".
+		tr.validationReused = true
+		tr.validationRepairedReused = true
+		if method != "" && tr.cacheValidationMethod == "" {
+			tr.cacheValidationMethod = method
+		}
+		if tr.validationStatus != "passed" {
+			tr.validationStatus = "reused_validation"
+		}
 		tr.validationAttempts = append(tr.validationAttempts, telemetry.ValidationAttempt{
 			Attempt: len(tr.validationAttempts) + 1,
 			Method:  method,
-			Status:  "passed",
+			Status:  "reused_validation",
 			Detail:  detail,
 		})
+	} else {
+		tr.validationExecuted = true
+		tr.validationStatus = "passed"
+		if validationMethodRank(method) > validationMethodRank(tr.validationMethod) || tr.validationMethod == "" {
+			tr.validationMethod = method
+		}
 	}
 	tr.mu.Unlock()
 }
@@ -632,19 +647,39 @@ func lookupProfileModelRate(rates *ModelRateMap, proto, model string) (ModelRate
 	return ModelRate{}, false
 }
 
+func profileHasCompilerPricing(p Profile) bool {
+	if p.CompilerInputUSDPer1M > 0 || p.CompilerOutputUSDPer1M > 0 {
+		return true
+	}
+	eff := effectiveCompilerProfile(p)
+	model := strings.TrimSpace(eff.Model)
+	if model != "" {
+		if _, ok := lookupProfileModelRate(p.ModelRates, "", model); ok {
+			return true
+		}
+		if mp, ok := estimateModelPricing(model); ok && mp.InputUSDPer1M == 0 && mp.OutputUSDPer1M == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // resolveModelCallPricing resolves the exact USD pricing snapshot for an actual called profile & model
-// (primary, fallback, reader, or auditor independently), falling back to model table or primary profile estimate.
+// (primary, fallback, reader, or auditor independently), distinguishing consumer-only pricing from
+// explicitly configured (including explicit $0.00 local) compiler pricing (R5-P2-04).
 func resolveModelCallPricing(called Profile, primary *Profile) (telemetry.PricingSnapshot, string) {
 	eff := effectiveCompilerProfile(called)
 	model := strings.TrimSpace(eff.Model)
 
-	// 1. Explicit per-model rate map on the called profile (or primary profile if linked).
+	// 1. Explicit per-model rate map on the called profile (or primary profile if linked),
+	//    including explicit $0.00 local model entries.
 	if r, ok := lookupProfileModelRate(called.ModelRates, "", model); ok {
 		return telemetry.PricingSnapshot{
 			CompilerInputUSDPer1M:  r.InputUSDPer1M,
 			CompilerOutputUSDPer1M: r.OutputUSDPer1M,
 			CacheReadDiscount:      r.CacheReadDiscount,
 			Configured:             true,
+			CompilerConfigured:     true,
 		}, telemetry.PricingBasisModelSnapshot
 	}
 	if primary != nil {
@@ -654,11 +689,12 @@ func resolveModelCallPricing(called Profile, primary *Profile) (telemetry.Pricin
 				CompilerOutputUSDPer1M: r.OutputUSDPer1M,
 				CacheReadDiscount:      r.CacheReadDiscount,
 				Configured:             true,
+				CompilerConfigured:     true,
 			}, telemetry.PricingBasisModelSnapshot
 		}
 	}
 
-	// 2. Explicit compiler pricing configured directly on the called profile.
+	// 2. Explicit positive compiler pricing configured directly on the called profile.
 	if called.CompilerInputUSDPer1M > 0 || called.CompilerOutputUSDPer1M > 0 {
 		return telemetry.PricingSnapshot{
 			ConsumerInputUSDPer1M:  called.ConsumerInputUSDPer1M,
@@ -666,6 +702,8 @@ func resolveModelCallPricing(called Profile, primary *Profile) (telemetry.Pricin
 			CompilerOutputUSDPer1M: called.CompilerOutputUSDPer1M,
 			CacheReadDiscount:      called.CacheReadDiscount,
 			Configured:             true,
+			ConsumerConfigured:     called.ConsumerInputUSDPer1M > 0,
+			CompilerConfigured:     true,
 		}, telemetry.PricingBasisModelSnapshot
 	}
 
@@ -679,6 +717,7 @@ func resolveModelCallPricing(called Profile, primary *Profile) (telemetry.Pricin
 				CompilerOutputUSDPer1M: mp.OutputUSDPer1M,
 				CacheReadDiscount:      mp.CacheReadDiscount,
 				Configured:             true,
+				CompilerConfigured:     true,
 			}, telemetry.PricingBasisModelSnapshot
 		}
 		if primary.CompilerInputUSDPer1M > 0 || primary.CompilerOutputUSDPer1M > 0 {
@@ -687,22 +726,31 @@ func resolveModelCallPricing(called Profile, primary *Profile) (telemetry.Pricin
 				CompilerOutputUSDPer1M: primary.CompilerOutputUSDPer1M,
 				CacheReadDiscount:      primary.CacheReadDiscount,
 				Configured:             true,
+				CompilerConfigured:     true,
 			}, telemetry.PricingBasisProfileEstimate
 		}
 		return telemetry.PricingSnapshot{}, telemetry.PricingBasisUnknown
 	}
 
-	// 4. Primary profile explicitly priced consumer ($>0) with $0 compiler (e.g. local Ollama).
-	if called.ConsumerInputUSDPer1M > 0 {
-		basis := telemetry.PricingBasisProfileEstimate
-		if mp, ok := estimateModelPricing(model); ok && mp.InputUSDPer1M == 0 && mp.OutputUSDPer1M == 0 {
-			basis = telemetry.PricingBasisModelSnapshot
-		}
+	// 4. Primary profile without explicit compiler rate: ONLY recognize known $0.00 local/free models
+	// (e.g. ollama/*, local/*, lmstudio/*, *:free, qwen3 local tags) as known-$0 compiler pricing.
+	// Consumer-only pricing MUST NEVER establish compiler pricing availability (R5-P2-04).
+	if mp, ok := estimateModelPricing(model); ok && mp.InputUSDPer1M == 0 && mp.OutputUSDPer1M == 0 {
 		return telemetry.PricingSnapshot{
 			ConsumerInputUSDPer1M: called.ConsumerInputUSDPer1M,
 			CacheReadDiscount:     called.CacheReadDiscount,
 			Configured:            true,
-		}, basis
+			ConsumerConfigured:    called.ConsumerInputUSDPer1M > 0,
+			CompilerConfigured:    true,
+		}, telemetry.PricingBasisModelSnapshot
+	}
+	if called.ConsumerInputUSDPer1M > 0 {
+		return telemetry.PricingSnapshot{
+			ConsumerInputUSDPer1M: called.ConsumerInputUSDPer1M,
+			CacheReadDiscount:     called.CacheReadDiscount,
+			ConsumerConfigured:    true,
+			CompilerConfigured:    false,
+		}, telemetry.PricingBasisUnknown
 	}
 
 	return telemetry.PricingSnapshot{}, telemetry.PricingBasisUnknown
@@ -711,6 +759,7 @@ func resolveModelCallPricing(called Profile, primary *Profile) (telemetry.Pricin
 // resolveConsumerPricingSnapshot resolves upstream consumer input rate for a proxy request,
 // checking protocol+model / model rate maps before falling back to profile default rate estimate.
 func resolveConsumerPricingSnapshot(p Profile, proto, upstreamModel string) (telemetry.PricingSnapshot, string) {
+	compConfigured := profileHasCompilerPricing(p)
 	if r, ok := lookupProfileModelRate(p.ModelRates, proto, upstreamModel); ok {
 		disc := r.CacheReadDiscount
 		if disc == 0 {
@@ -722,6 +771,8 @@ func resolveConsumerPricingSnapshot(p Profile, proto, upstreamModel string) (tel
 			CompilerOutputUSDPer1M: p.CompilerOutputUSDPer1M,
 			CacheReadDiscount:      disc,
 			Configured:             true,
+			ConsumerConfigured:     true,
+			CompilerConfigured:     compConfigured,
 		}, telemetry.PricingBasisModelSnapshot
 	}
 	if p.ConsumerInputUSDPer1M > 0 {
@@ -731,9 +782,11 @@ func resolveConsumerPricingSnapshot(p Profile, proto, upstreamModel string) (tel
 			CompilerOutputUSDPer1M: p.CompilerOutputUSDPer1M,
 			CacheReadDiscount:      p.CacheReadDiscount,
 			Configured:             true,
+			ConsumerConfigured:     true,
+			CompilerConfigured:     compConfigured,
 		}, telemetry.PricingBasisProfileEstimate
 	}
-	if p.CompilerInputUSDPer1M > 0 || p.CompilerOutputUSDPer1M > 0 {
+	if compConfigured {
 		if mp, ok := estimateModelPricing(upstreamModel); ok && mp.InputUSDPer1M > 0 {
 			disc := p.CacheReadDiscount
 			if disc == 0 {
@@ -745,6 +798,8 @@ func resolveConsumerPricingSnapshot(p Profile, proto, upstreamModel string) (tel
 				CompilerOutputUSDPer1M: p.CompilerOutputUSDPer1M,
 				CacheReadDiscount:      disc,
 				Configured:             true,
+				ConsumerConfigured:     true,
+				CompilerConfigured:     true,
 			}, telemetry.PricingBasisModelSnapshot
 		}
 		return telemetry.PricingSnapshot{
@@ -752,6 +807,8 @@ func resolveConsumerPricingSnapshot(p Profile, proto, upstreamModel string) (tel
 			CompilerOutputUSDPer1M: p.CompilerOutputUSDPer1M,
 			CacheReadDiscount:      p.CacheReadDiscount,
 			Configured:             true,
+			ConsumerConfigured:     false,
+			CompilerConfigured:     true,
 		}, telemetry.PricingBasisProfileEstimate
 	}
 	return telemetry.PricingSnapshot{}, telemetry.PricingBasisUnknown
@@ -795,7 +852,7 @@ func recordModelCallUsageContextWithProfile(ctx context.Context, called Profile,
 	effCalled := effectiveCompilerProfile(called)
 	pricingSnap, pricingBasis := resolveModelCallPricing(called, meta.primaryProfile)
 	costUSD := 0.0
-	if pricingSnap.HasPricing() {
+	if pricingSnap.HasCompilerPricing() {
 		costUSD = (float64(max(0, promptTok))*pricingSnap.CompilerInputUSDPer1M + float64(max(0, completionTok))*pricingSnap.CompilerOutputUSDPer1M) / 1e6
 	}
 
@@ -892,13 +949,16 @@ func initTelemetryBus() *telemetry.EventBus {
 }
 
 func pricingSnapshotForProfile(p Profile) telemetry.PricingSnapshot {
-	configured := p.ConsumerInputUSDPer1M > 0 || p.CompilerInputUSDPer1M > 0 || p.CompilerOutputUSDPer1M > 0
+	consumerConfigured := p.ConsumerInputUSDPer1M > 0
+	compilerConfigured := profileHasCompilerPricing(p)
 	return telemetry.PricingSnapshot{
 		ConsumerInputUSDPer1M:  p.ConsumerInputUSDPer1M,
 		CompilerInputUSDPer1M:  p.CompilerInputUSDPer1M,
 		CompilerOutputUSDPer1M: p.CompilerOutputUSDPer1M,
 		CacheReadDiscount:      p.CacheReadDiscount,
-		Configured:             configured,
+		Configured:             consumerConfigured || compilerConfigured,
+		ConsumerConfigured:     consumerConfigured,
+		CompilerConfigured:     compilerConfigured,
 	}
 }
 

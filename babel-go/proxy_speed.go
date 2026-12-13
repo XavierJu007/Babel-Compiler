@@ -354,9 +354,7 @@ type proxyPolicySnapshot struct {
 	Revision                 uint64
 }
 
-func snapshotProxyPolicy() proxyPolicySnapshot {
-	proxyPolicyMu.RLock()
-	defer proxyPolicyMu.RUnlock()
+func snapshotProxyPolicyLocked() proxyPolicySnapshot {
 	distillMode := proxyToolResultDistill
 	if distillMode == "" {
 		distillMode = "off"
@@ -389,6 +387,12 @@ func snapshotProxyPolicy() proxyPolicySnapshot {
 		ToolResultKeepRecent:     proxyToolResultKeepRecent,
 		Revision:                 proxyPolicyRevision,
 	}
+}
+
+func snapshotProxyPolicy() proxyPolicySnapshot {
+	proxyPolicyMu.RLock()
+	defer proxyPolicyMu.RUnlock()
+	return snapshotProxyPolicyLocked()
 }
 
 type proxyPolicyPatch struct {
@@ -574,13 +578,15 @@ func applyValidatedPatchLocked(v validatedProxyPolicyPatch, source string) (mode
 	return modeUpdated, newMode
 }
 
-// publishProxyPolicyAtomically resolves and publishes one or more validated patches
-// into runtime policy state in a single atomic critical section with a single revision bump (A-P2-04).
-func publishProxyPolicyAtomically(preset string, patches ...sourcedValidatedPatch) uint64 {
+// publishProxyPolicyAtomicallyWithSnapshot resolves and publishes one or more validated patches
+// into runtime policy state in a single atomic critical section with a single revision bump (A-P2-04 / R5-P1-01),
+// returning the exact published snapshot and override sources for that revision.
+func publishProxyPolicyAtomicallyWithSnapshot(preset string, patches ...sourcedValidatedPatch) (proxyPolicySnapshot, map[string]string) {
 	var (
 		anyModeUpdate bool
 		finalMode     telemetry.ProxyMode
-		rev           uint64
+		snap          proxyPolicySnapshot
+		overrides     map[string]string
 	)
 	proxyPolicyMu.Lock()
 	for _, sp := range patches {
@@ -590,7 +596,11 @@ func publishProxyPolicyAtomically(preset string, patches ...sourcedValidatedPatc
 		}
 	}
 	proxyPolicyRevision++
-	rev = proxyPolicyRevision
+	snap = snapshotProxyPolicyLocked()
+	overrides = make(map[string]string, len(proxyPolicyOverrideSources))
+	for k, v := range proxyPolicyOverrideSources {
+		overrides[k] = v
+	}
 	proxyPolicyMu.Unlock()
 
 	if anyModeUpdate {
@@ -599,7 +609,14 @@ func publishProxyPolicyAtomically(preset string, patches ...sourcedValidatedPatc
 	if preset != "" {
 		dryRunLab.SyncPreset(normalizeStrategyPreset(preset))
 	}
-	return rev
+	return snap, overrides
+}
+
+// publishProxyPolicyAtomically resolves and publishes one or more validated patches
+// into runtime policy state in a single atomic critical section with a single revision bump (A-P2-04).
+func publishProxyPolicyAtomically(preset string, patches ...sourcedValidatedPatch) uint64 {
+	snap, _ := publishProxyPolicyAtomicallyWithSnapshot(preset, patches...)
+	return snap.Revision
 }
 
 func applyValidatedProxyPolicyPatch(v validatedProxyPolicyPatch, source string) {
@@ -638,7 +655,10 @@ func proxySpeedDurationLabel(value time.Duration) string {
 }
 
 func proxySpeedSummary() map[string]any {
-	snap := snapshotProxyPolicy()
+	return proxySpeedSummaryFromSnapshot(snapshotProxyPolicy())
+}
+
+func proxySpeedSummaryFromSnapshot(snap proxyPolicySnapshot) map[string]any {
 	defaultDomains := snap.DefaultDomains
 	if defaultDomains == nil {
 		defaultDomains = []string{}

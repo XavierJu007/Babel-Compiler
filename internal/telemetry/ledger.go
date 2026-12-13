@@ -308,10 +308,13 @@ type LedgerTotals struct {
 	CostBreakdown         OperatingCostBreakdown
 	ExactCount            int64
 	EstimatedCount        int64
-	MeteringQuality       MeteringQuality
-	PricingBasis          string
-	AnyPricing            bool
-	HasData               bool
+	MeteringQuality           MeteringQuality
+	PricingBasis              string
+	AnyPricing                bool
+	AnyConsumerPricing        bool
+	AnyCompilerPricing        bool
+	AnyUnknownCompilerPricing bool
+	HasData                   bool
 }
 
 // LedgerRollupBucket preserves full reconciled totals and breakdowns for evicted raw entries
@@ -742,7 +745,7 @@ func applyModelCallCost(bd *OperatingCostBreakdown, purpose ModelCallPurpose, co
 
 func rollupModelCallIntoBucket(b *LedgerRollupBucket, mc *ModelCallEntry) {
 	b.DroppedModelCalls++
-	if mc.Pricing.HasPricing() || mc.CostUSD > 0 {
+	if mc.Pricing.HasCompilerPricing() || mc.CostUSD > 0 {
 		b.AnyPricing = true
 	}
 	if mc.PricingBasis == PricingBasisModelSnapshot {
@@ -1032,7 +1035,14 @@ func (s *MemoryLedgerStore) QueryByRequestID(requestID string) RequestLedgerLook
 	var bd OperatingCostBreakdown
 	compKnown, valKnown := true, true
 	callPricingKnown := func(mc ModelCallEntry) bool {
-		return mc.Pricing.Configured || (mc.PricingBasis != "" && mc.PricingBasis != PricingBasisUnknown) || mc.Pricing.HasPricing()
+		if mc.PricingBasis == PricingBasisUnknown {
+			return false
+		}
+		if mc.Pricing.HasCompilerPricing() {
+			return true
+		}
+		// Only treat a non-unknown PricingBasis as compiler pricing when not contaminated by consumer-only pricing.
+		return mc.PricingBasis != "" && !mc.Pricing.ConsumerConfigured && mc.Pricing.ConsumerInputUSDPer1M <= 0
 	}
 	for i := range s.modelCalls {
 		mc := s.modelCalls[i]
@@ -1067,12 +1077,12 @@ func (s *MemoryLedgerStore) QueryByRequestID(requestID string) RequestLedgerLook
 		valUSD = out.Entry.ValidatorCostUSD
 		bd.SyncCompileUSD = compUSD
 		bd.ValidatorUSD = valUSD
-		entryPriced := out.Entry.PricingAvailable || out.Entry.PricingSnapshot.Configured ||
-			(out.Entry.PricingBasis != "" && out.Entry.PricingBasis != PricingBasisUnknown)
-		if (compIn > 0 || compOut > 0) && !entryPriced {
+		compEntryPriced := out.Entry.PricingSnapshot.HasCompilerPricing() || out.Entry.CompilerCostUSD > 0
+		valEntryPriced := out.Entry.PricingSnapshot.HasCompilerPricing() || out.Entry.ValidatorCostUSD > 0
+		if (compIn > 0 || compOut > 0) && !compEntryPriced {
 			compKnown = false
 		}
-		if (valIn > 0 || valOut > 0) && !entryPriced {
+		if (valIn > 0 || valOut > 0) && !valEntryPriced {
 			valKnown = false
 		}
 	}
@@ -1668,7 +1678,7 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 		if idx < 0 || idx >= count {
 			continue
 		}
-		if mc.Pricing.HasPricing() || mc.CostUSD > 0 {
+		if mc.Pricing.HasCompilerPricing() || mc.CostUSD > 0 {
 			anyPricing = true
 		}
 		if mc.PricingBasis == PricingBasisModelSnapshot {
@@ -1938,6 +1948,12 @@ func (s *MemoryLedgerStore) TotalsStructSnapshot() LedgerTotals {
 
 	for i := range s.entries {
 		e := &s.entries[i]
+		if e.PricingSnapshot.HasConsumerPricing() || e.GrossSavedUSD > 0 {
+			out.AnyConsumerPricing = true
+		}
+		if e.PricingSnapshot.HasCompilerPricing() || e.CompilerCostUSD > 0 || e.ValidatorCostUSD > 0 {
+			out.AnyCompilerPricing = true
+		}
 		if e.PricingSnapshot.HasPricing() || e.GrossSavedUSD > 0 || e.CompilerCostUSD > 0 || e.ValidatorCostUSD > 0 {
 			out.AnyPricing = true
 		}
@@ -2006,8 +2022,12 @@ func (s *MemoryLedgerStore) TotalsStructSnapshot() LedgerTotals {
 
 	for i := range s.modelCalls {
 		mc := &s.modelCalls[i]
-		if mc.Pricing.HasPricing() || mc.CostUSD > 0 {
+		callPriced := mc.PricingBasis != PricingBasisUnknown && (mc.Pricing.HasCompilerPricing() || mc.CostUSD > 0)
+		if callPriced {
 			out.AnyPricing = true
+			out.AnyCompilerPricing = true
+		} else if mc.Purpose.IsLiveOperatingCost() {
+			out.AnyUnknownCompilerPricing = true
 		}
 		if mc.PricingBasis == PricingBasisModelSnapshot {
 			modelSnap++
@@ -2320,6 +2340,12 @@ func (s *SessionLedgerStore) OnRequestCompleted(evt RequestCompleted) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if evt.PricingSnapshot.HasConsumerPricing() || grossSaved > 0 {
+		s.totals.AnyConsumerPricing = true
+	}
+	if evt.PricingSnapshot.HasCompilerPricing() || compCost > 0 || valCost > 0 {
+		s.totals.AnyCompilerPricing = true
+	}
 	if evt.PricingSnapshot.HasPricing() || grossSaved > 0 || compCost > 0 || valCost > 0 {
 		s.totals.AnyPricing = true
 	}
@@ -2396,8 +2422,12 @@ func (s *SessionLedgerStore) OnModelCallCompleted(evt ModelCallCompleted) {
 	if evt.CallID != "" && !s.callDedup.Accept(evt.CallID, evt.Timestamp.Unix()) {
 		return
 	}
-	if evt.Pricing.HasPricing() || evt.CostUSD > 0 {
+	callPriced := evt.PricingBasis != PricingBasisUnknown && (evt.Pricing.HasCompilerPricing() || evt.CostUSD > 0)
+	if callPriced {
 		s.totals.AnyPricing = true
+		s.totals.AnyCompilerPricing = true
+	} else if evt.Purpose.IsLiveOperatingCost() {
+		s.totals.AnyUnknownCompilerPricing = true
 	}
 	if evt.PricingBasis == PricingBasisModelSnapshot {
 		s.modelSnapPricing++

@@ -1874,7 +1874,7 @@ func translatePrecompiledToolResultBlock(protocol string, b proxyTextBlock, p Pr
 			Ratio:               ratio,
 			MeasurementKind:     kind,
 			MeasurementEncoding: enc,
-			ValidationMethod:    "local_fast",
+			ValidationMethod:    "duplicate_backref",
 			ElapsedMs:           time.Since(startedAt).Milliseconds(),
 			Strategy:            strategy,
 		})
@@ -1895,7 +1895,7 @@ func translatePrecompiledToolResultBlock(protocol string, b proxyTextBlock, p Pr
 		toolDistilled:    b.precompiledDistilled && !dryRun,
 		reasonCode:       blockCode,
 		strategy:         blockStrategy,
-		validationMethod: "local_guards",
+		validationMethod: "duplicate_backref",
 	}
 }
 
@@ -1917,7 +1917,7 @@ func runProxyBlockTranslationsWithPolicy(ctx context.Context, protocol string, b
 			tPre := time.Now()
 			results[0] = translatePrecompiledToolResultBlock(protocol, b, p, dialect, domains, dryRun)
 			if results[0].localFast {
-				recordRequestLocalCompressObservation(ctx, time.Since(tPre), results[0].strategy, results[0].origTok-results[0].compTok, true, 0)
+				recordRequestLocalCompressObservationWithGuard(ctx, time.Since(tPre), results[0].strategy, results[0].origTok-results[0].compTok, "duplicate_backref", 0)
 			}
 		} else if b.localOnly {
 			if b.skipLocalCompress {
@@ -1964,7 +1964,7 @@ func runProxyBlockTranslationsWithPolicy(ctx context.Context, protocol string, b
 			tPre := time.Now()
 			results[i] = translatePrecompiledToolResultBlock(protocol, b, p, dialect, domains, dryRun)
 			if results[i].localFast {
-				recordRequestLocalCompressObservation(ctx, time.Since(tPre), results[i].strategy, results[i].origTok-results[i].compTok, true, 0)
+				recordRequestLocalCompressObservationWithGuard(ctx, time.Since(tPre), results[i].strategy, results[i].origTok-results[i].compTok, "duplicate_backref", 0)
 			}
 			continue
 		}
@@ -2070,36 +2070,61 @@ func compileProxyBlocksWithDeferredStats(ctx context.Context, protocol string, b
 	return mutated, origTokens, savedTokens, toolCompacted
 }
 
+type proxyBlocksCompileStats struct {
+	mutated         bool
+	origTokens      int
+	savedTokens     int
+	toolDescOrig    int
+	toolDescSaved   int
+	toolDescMutated bool
+	toolCompacted   int
+	toolDistilled   int
+}
+
 func compileProxyBlocksWithPolicy(ctx context.Context, protocol string, blocks []proxyTextBlock, p Profile, dialect Dialect, domains []string, preloadedCfg *Config, logIDs *[]string, estOrig, estComp *int, dryRun, autoRepairLiterals bool, pendingRoleSavings *[]proxyRoleSaving) (bool, int, int, int, int) {
+	st := compileProxyBlocksCore(ctx, protocol, blocks, p, dialect, domains, preloadedCfg, logIDs, estOrig, estComp, dryRun, autoRepairLiterals, pendingRoleSavings, false)
+	return st.mutated, st.origTokens, st.savedTokens, st.toolCompacted, st.toolDistilled
+}
+
+func compileProxyBlocksCore(ctx context.Context, protocol string, blocks []proxyTextBlock, p Profile, dialect Dialect, domains []string, preloadedCfg *Config, logIDs *[]string, estOrig, estComp *int, dryRun, autoRepairLiterals bool, pendingRoleSavings *[]proxyRoleSaving, excludeToolsFromTotals bool) proxyBlocksCompileStats {
+	var stats proxyBlocksCompileStats
 	if len(blocks) == 0 || (ctx != nil && ctx.Err() != nil) {
-		return false, 0, 0, 0, 0
+		return stats
 	}
 	policy := snapshotProxyPolicy()
-	toolCompactedCount := 0
-	toolDistilledCount := 0
-	applyResult := func(b proxyTextBlock, r proxyBlockResult, mutated *bool, origTokens, savedTokens *int) {
-		*estOrig += r.origTok
+	applyResult := func(b proxyTextBlock, r proxyBlockResult) {
+		isToolDesc := excludeToolsFromTotals && strings.HasPrefix(b.role, "tool:")
+		if !isToolDesc {
+			*estOrig += r.origTok
+		}
 		if r.reasonCode != "" {
 			recordRequestBlockReason(ctx, b.role, r.strategy, r.reasonCode, r.reason, r.validationMethod)
 		}
-		if dryRun || r.compiled == b.text || r.compTok >= r.origTok {
-			*estComp += r.origTok
-		} else {
-			*estComp += r.compTok
+		if !isToolDesc {
+			if dryRun || r.compiled == b.text || r.compTok >= r.origTok {
+				*estComp += r.origTok
+			} else {
+				*estComp += r.compTok
+			}
 		}
 		if r.compiled != b.text && r.origTok > r.compTok {
 			saved := r.origTok - r.compTok
-			*origTokens += r.origTok
-			*savedTokens += saved
+			if isToolDesc {
+				stats.toolDescOrig += r.origTok
+				stats.toolDescSaved += saved
+			} else {
+				stats.origTokens += r.origTok
+				stats.savedTokens += saved
+			}
 			if r.localFast {
 				recordRequestLocalFast(ctx, saved)
 			}
 			if !dryRun {
 				if r.toolCompacted {
-					toolCompactedCount++
+					stats.toolCompacted++
 				}
 				if r.toolDistilled {
-					toolDistilledCount++
+					stats.toolDistilled++
 				}
 				if pendingRoleSavings != nil {
 					*pendingRoleSavings = append(*pendingRoleSavings, proxyRoleSaving{role: b.role, orig: r.origTok, saved: saved})
@@ -2107,7 +2132,10 @@ func compileProxyBlocksWithPolicy(ctx context.Context, protocol string, blocks [
 					recordProxyRoleSavings(b.role, r.origTok, saved)
 				}
 				b.apply(r.compiled)
-				*mutated = true
+				stats.mutated = true
+				if isToolDesc {
+					stats.toolDescMutated = true
+				}
 			}
 		}
 	}
@@ -2120,7 +2148,7 @@ func compileProxyBlocksWithPolicy(ctx context.Context, protocol string, blocks [
 		groupIdxByKey := make(map[proxyBlockDedupKey]int, len(blocks))
 		for i, b := range blocks {
 			if ctx != nil && ctx.Err() != nil {
-				return false, 0, 0, 0, 0
+				return stats
 			}
 			var kwKey string
 			if len(b.reqKeywords) > 0 {
@@ -2151,21 +2179,18 @@ func compileProxyBlocksWithPolicy(ctx context.Context, protocol string, blocks [
 						*logIDs = append(*logIDs, r.logID)
 					}
 				}
-				return false, 0, 0, 0, 0
+				return stats
 			}
-			mutated := false
-			origTokens := 0
-			savedTokens := 0
 			for gIdx, g := range groups {
 				r := repResults[gIdx]
 				for _, idx := range g.indices {
-					applyResult(blocks[idx], r, &mutated, &origTokens, &savedTokens)
+					applyResult(blocks[idx], r)
 				}
 				if r.logID != "" {
 					*logIDs = append(*logIDs, r.logID)
 				}
 			}
-			return mutated, origTokens, savedTokens, toolCompactedCount, toolDistilledCount
+			return stats
 		}
 	}
 	results, completed := runProxyBlockTranslationsWithPolicy(ctx, protocol, blocks, p, dialect, domains, preloadedCfg, dryRun, autoRepairLiterals)
@@ -2175,19 +2200,16 @@ func compileProxyBlocksWithPolicy(ctx context.Context, protocol string, blocks [
 				*logIDs = append(*logIDs, r.logID)
 			}
 		}
-		return false, 0, 0, 0, 0
+		return stats
 	}
-	mutated := false
-	origTokens := 0
-	savedTokens := 0
 	for i, b := range blocks {
 		r := results[i]
-		applyResult(b, r, &mutated, &origTokens, &savedTokens)
+		applyResult(b, r)
 		if r.logID != "" {
 			*logIDs = append(*logIDs, r.logID)
 		}
 	}
-	return mutated, origTokens, savedTokens, toolCompactedCount, toolDistilledCount
+	return stats
 }
 
 func extractUsageFromOpenAISSETail(tail string) int {
@@ -2254,6 +2276,7 @@ type proxyCollectOptions struct {
 	toolResultKeepRecent     int
 	toolResultKeepRecentSet  bool
 	tokenEncoding            string
+	excludeToolsFromTotals   bool
 }
 
 func (o proxyCollectOptions) keepRecentTurns() int {
@@ -2621,6 +2644,9 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		compileCtx, cancelCompile = context.WithTimeout(compileCtx, budget)
 	}
 	extractStart := time.Now()
+	// R5-P2-01: Measure the full serialized tools section ONCE before any description mutation or
+	// schema pruning so tool descriptions are never double-counted alongside serialized tool schemas.
+	initialToolsOrig := measureRawToolsTokens(payload, p.TokenEncoding)
 	adapter.collectBlocks(payload, proxyCollectOptions{
 		ctx:                      compileCtx,
 		skipCacheControl:         skipCache,
@@ -2631,6 +2657,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		toolResultKeepRecent:     policy.ToolResultKeepRecent,
 		toolResultKeepRecentSet:  true,
 		tokenEncoding:            p.TokenEncoding,
+		excludeToolsFromTotals:   initialToolsOrig > 0,
 	}, &blocks, &estOrigTotal, &estCompTotal)
 	stageTrace.RecordObservation(pipeline.StageObservation{
 		Stage:    pipeline.StageExtractBlocks,
@@ -2657,16 +2684,19 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	)
 
 	if passthroughMode {
-		// A-P1-02: collectBlocks only pre-counts short/excluded blocks into estOrigTotal;
-		// add every collected eligible block so explicit passthrough retains the full request denominator.
+		// A-P1-02 / R5-P2-01: collectBlocks only pre-counts non-tool short/excluded blocks into estOrigTotal;
+		// add every collected non-tool block and add holistic initialToolsOrig ONCE.
 		for _, b := range blocks {
+			if initialToolsOrig > 0 && strings.HasPrefix(b.role, "tool:") {
+				continue
+			}
 			t := countProxyTokens(b.text, p.TokenEncoding)
 			estOrigTotal += t
 			estCompTotal += t
 		}
-		if toolsOrig := measureRawToolsTokens(payload, p.TokenEncoding); toolsOrig > 0 {
-			estOrigTotal += toolsOrig
-			estCompTotal += toolsOrig
+		if initialToolsOrig > 0 {
+			estOrigTotal += initialToolsOrig
+			estCompTotal += initialToolsOrig
 		}
 		stageTrace.RecordObservation(pipeline.StageObservation{
 			Stage:    pipeline.StageLocalCompress,
@@ -2696,26 +2726,29 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		})
 	} else {
 		handledToolDescs := compressToolDescs && hasCollectedToolDescriptionBlocks(blocks)
-		mutated, origTokens, savedTokens, pendingToolCompacted, pendingToolDistilled = compileProxyBlocksWithPolicy(compileCtx, adapter.protocol, blocks, p, dialect, domains, &cfg, &logIDs, &estOrigTotal, &estCompTotal, dryRun, autoRepairLiterals, &pendingRoleSavings)
+		blockStats := compileProxyBlocksCore(compileCtx, adapter.protocol, blocks, p, dialect, domains, &cfg, &logIDs, &estOrigTotal, &estCompTotal, dryRun, autoRepairLiterals, &pendingRoleSavings, initialToolsOrig > 0)
+		mutated = blockStats.mutated
+		origTokens = blockStats.origTokens
+		savedTokens = blockStats.savedTokens
+		pendingToolCompacted = blockStats.toolCompacted
+		pendingToolDistilled = blockStats.toolDistilled
 		localFastSavedEst = int(usageTracker.localSaved.Load())
-		toolsMeasured := false
+		toolsAfterMeasured := false
+		schemaAfterTok := 0
 		if policy.LocalFastPath && compileCtx.Err() == nil {
 			compactSchemaDescs := compressToolDescs && !handledToolDescs
 			wantToolsLogJSON := len(logIDs) == 0 && payload["tools"] != nil
 			if !dryRun {
 				schemaStart := time.Now()
 				if schemaOrig, schemaSaved, origToolsJSON, compToolsJSON, ok := compactUnprotectedToolSchemasDetailsWithOptions(adapter.protocol, payload, skipCache, compactSchemaDescs, p.TokenEncoding, wantToolsLogJSON); ok && schemaSaved > 0 {
-					toolsMeasured = true
+					toolsAfterMeasured = true
+					schemaAfterTok = schemaOrig - schemaSaved
 					schemaDur := time.Since(schemaStart)
 					recordRequestLocalCompressObservationWithGuard(compileCtx, schemaDur, "local_tool_schema", schemaSaved, "schema_structural_guards", schemaDur)
 					recordRequestBlockReason(compileCtx, "tools", "local_tool_schema", telemetry.ReasonAdoptedLocal, "工具定义 Schema 本地无损瘦身", "schema_structural_guards")
 					mutated = true
-					origTokens += schemaOrig
-					savedTokens += schemaSaved
 					schemaSavedDelta = schemaSaved
 					localFastSavedEst += schemaSaved
-					estOrigTotal += schemaOrig
-					estCompTotal += schemaOrig - schemaSaved
 					pendingRoleSavings = append(pendingRoleSavings, proxyRoleSaving{role: "tools", orig: schemaOrig, saved: schemaSaved})
 					if wantToolsLogJSON && origToolsJSON != "" && compToolsJSON != "" {
 						ratio, kind, enc := formatLocalFastRatio(schemaOrig, schemaOrig-schemaSaved, p.TokenEncoding)
@@ -2740,18 +2773,11 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			} else {
 				schemaStart := time.Now()
 				if schemaOrig, schemaSaved, origToolsJSON := estimateUnprotectedToolSchemasDetailsWithOptions(adapter.protocol, payload, skipCache, compactSchemaDescs, p.TokenEncoding, wantToolsLogJSON); schemaSaved > 0 {
-					toolsMeasured = true
 					schemaDur := time.Since(schemaStart)
 					recordRequestLocalCompressObservationWithGuard(compileCtx, schemaDur, "local_tool_schema", schemaSaved, "schema_structural_guards", schemaDur)
 					recordRequestBlockReason(compileCtx, "tools", "local_tool_schema", telemetry.ReasonDryRun, "Dry-Run 工具定义 Schema 可省测算", "schema_structural_guards")
-					origTokens += schemaOrig
-					savedTokens += schemaSaved
 					schemaSavedDelta = schemaSaved
 					localFastSavedEst += schemaSaved
-					// R2-P2-02: accumulate schemaOrig into estOrigTotal/estCompTotal identically to live mode
-					// so Dry-Run and live savings denominators are symmetric.
-					estOrigTotal += schemaOrig
-					estCompTotal += schemaOrig
 					if wantToolsLogJSON && origToolsJSON != "" {
 						ratio, kind, enc := formatLocalFastRatio(schemaOrig, schemaOrig-schemaSaved, p.TokenEncoding)
 						schemaLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
@@ -2774,12 +2800,49 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				}
 			}
 		}
-		if !toolsMeasured && payload["tools"] != nil {
-			// R4-P2-14: include full unmodified tools schema in estOrigTotal even when no tool schema was pruned.
-			if toolsOrig := measureRawToolsTokens(payload, p.TokenEncoding); toolsOrig > 0 {
-				estOrigTotal += toolsOrig
-				estCompTotal += toolsOrig
+		// R5-P2-01: Account the full tools section holistically ONCE (before any description mutation vs
+		// final tools state), strictly invariant to wantToolsLogJSON and symmetric across live & dry-run.
+		if initialToolsOrig > 0 {
+			if !dryRun {
+				finalToolsTok := initialToolsOrig
+				if toolsAfterMeasured {
+					finalToolsTok = schemaAfterTok
+				} else if blockStats.toolDescMutated {
+					finalToolsTok = measureRawToolsTokens(payload, p.TokenEncoding)
+				}
+				if finalToolsTok > initialToolsOrig {
+					finalToolsTok = initialToolsOrig
+				}
+				toolsSaved := initialToolsOrig - finalToolsTok
+				estOrigTotal += initialToolsOrig
+				estCompTotal += finalToolsTok
+				if toolsSaved > 0 {
+					if schemaSavedDelta > 0 {
+						origTokens += initialToolsOrig
+					} else {
+						origTokens += min(initialToolsOrig, blockStats.toolDescOrig)
+					}
+					savedTokens += toolsSaved
+				}
+			} else {
+				toolsSaved := blockStats.toolDescSaved + schemaSavedDelta
+				if toolsSaved > initialToolsOrig {
+					toolsSaved = initialToolsOrig
+				}
+				estOrigTotal += initialToolsOrig
+				estCompTotal += initialToolsOrig
+				if toolsSaved > 0 {
+					if schemaSavedDelta > 0 {
+						origTokens += initialToolsOrig
+					} else {
+						origTokens += min(initialToolsOrig, blockStats.toolDescOrig)
+					}
+					savedTokens += toolsSaved
+				}
 			}
+		}
+		if localFastSavedEst > savedTokens {
+			localFastSavedEst = savedTokens
 		}
 
 		obs = usageTracker.snapshotObservations()
@@ -2912,13 +2975,15 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			vStatus := pipeline.StageStatusPassed
 			if valRejected || obs.validationStatus == "failed" {
 				vStatus = pipeline.StageStatusFailed
+			} else if obs.validationStatus == "reused_validation" {
+				vStatus = pipeline.StageStatusReusedValidation
 			}
 			vMethod := obs.validationMethod
 			if vMethod == "" {
 				vMethod = "local_guards"
 			}
 			finalDisp := "fallback_original"
-			if vStatus == pipeline.StageStatusPassed {
+			if vStatus == pipeline.StageStatusPassed || vStatus == pipeline.StageStatusReusedValidation {
 				switch {
 				case obs.validationRepaired && !dryRun && mutated:
 					finalDisp = "adopted_after_repair"
@@ -2939,6 +3004,14 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 					vEvidence = []string{"工具 Schema 结构裁剪与字段保护通过", "未运行文本字面量/代码/数字语义审计"}
 				} else {
 					vDetail = "工具 Schema 裁剪结构保护未通过，已保留原定义"
+					vEvidence = append([]string(nil), obs.validationIssues...)
+				}
+			case "duplicate_backref":
+				if vStatus == pipeline.StageStatusPassed {
+					vDetail = "重复内容引用去重（内容哈希一致，未运行语义审计）"
+					vEvidence = []string{"重复工具输出内容哈希完全一致，已折叠为引用", "未运行文本字面量/代码/数字不变量或语义审计"}
+				} else {
+					vDetail = "重复内容引用去重未通过，已保留原文"
 					vEvidence = append([]string(nil), obs.validationIssues...)
 				}
 			case "local_guards":
@@ -2983,7 +3056,17 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 					vEvidence = append([]string(nil), obs.validationIssues...)
 				}
 			}
-			if obs.validationRepaired && vStatus == pipeline.StageStatusPassed {
+			if obs.validationRepaired && vStatus == pipeline.StageStatusReusedValidation {
+				cachedMethod := obs.cacheValidationMethod
+				if cachedMethod == "" {
+					cachedMethod = vMethod
+				}
+				vDetail = "初次校验未通过，自动字面量修复后复用已校验缓存（未重复执行二次校验）"
+				vEvidence = []string{
+					"初次校验未通过 → 自动字面量修复已应用 → 修复候选复用已校验缓存（未重复执行二次校验）",
+					"复用缓存原校验方式: " + cachedMethod,
+				}
+			} else if obs.validationRepaired && vStatus == pipeline.StageStatusPassed {
 				vDetail = "初次校验未通过，自动字面量修复后二次校验通过"
 				vEvidence = append([]string{"初次校验未通过 → 自动字面量修复已应用 → 二次校验通过"}, vEvidence...)
 			}
@@ -2997,6 +3080,30 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				Evidence:         vEvidence,
 				Attempts:         obs.validationAttempts,
 				FinalDisposition: finalDisp,
+			})
+		} else if obs.validationReused && obs.validationRepairedReused {
+			cachedMethod := obs.cacheValidationMethod
+			if cachedMethod == "" {
+				cachedMethod = "cached"
+			}
+			finalDisp := "adopted_after_repair"
+			if dryRun && savedTokens > 0 {
+				finalDisp = "dry_run_would_adopt"
+			}
+			stageTrace.RecordObservation(pipeline.StageObservation{
+				Stage:            pipeline.StageValidate,
+				Executed:         false,
+				Status:           pipeline.StageStatusReusedValidation,
+				Duration:         obs.validationDur,
+				Method:           "reused_validation",
+				Detail:           "自动字面量修复后复用已校验缓存，本次未重复调用校验模型",
+				FinalDisposition: finalDisp,
+				Evidence: []string{
+					"自动字面量修复已应用 → 修复候选复用已校验缓存",
+					"缓存条目原校验方式: " + cachedMethod,
+					"本次请求未重复执行验证调用",
+				},
+				Attempts: obs.validationAttempts,
 			})
 		} else if obs.validationRejectionReused {
 			rejMethod := obs.validationRejectionMethod
@@ -3039,6 +3146,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 					"缓存条目原校验方式: " + cachedMethod,
 					"本次请求未重复执行验证调用",
 				},
+				Attempts: obs.validationAttempts,
 			})
 		} else {
 			stageTrace.RecordObservation(pipeline.StageObservation{
@@ -3177,7 +3285,9 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		if vMethod == "" {
 			vMethod = "local_guards"
 		}
-		if obs.validationStatus == "failed" || valRejected {
+		if obs.validationStatus == "reused_validation" {
+			valResult = verification.NewResult("passed", "reused_validation")
+		} else if obs.validationStatus == "failed" || valRejected {
 			valResult = verification.NewResult("failed", vMethod, strings.Join(obs.validationIssues, "; "))
 		} else {
 			valResult = verification.NewResult("passed", vMethod)
