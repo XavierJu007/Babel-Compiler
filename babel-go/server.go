@@ -853,6 +853,7 @@ func newServerMux() *http.ServeMux {
 				DefaultDomains           *string         `json:"default_domains"`
 				ToolResultKeepRecent     *int            `json:"tool_result_keep_recent"`
 				StrategyPreset           *string         `json:"strategy_preset"`
+				ExpectedInstanceID       *string         `json:"expected_instance_id"`
 				ExpectedPolicyRevision   *uint64         `json:"expected_policy_revision"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -923,12 +924,27 @@ func newServerMux() *http.ServeMux {
 						return
 					}
 				}
-				// A-P2-04 / R5-P1-01: hold configMutationMutex through CAS check -> resolve -> persist -> single atomic runtime publication
-				// and capture the exact published snapshot + revision receipt before unlocking.
+				// A-P2-04 / R5-P1-01 / R6-P1-01: hold configMutationMutex through atomic (instance_id + policy_revision)
+				// CAS check -> resolve -> persist -> single atomic runtime publication and capture exact receipt before unlocking.
 				configMutationMutex.Lock()
-				if req.ExpectedPolicyRevision != nil {
+				if req.ExpectedInstanceID != nil || req.ExpectedPolicyRevision != nil {
 					currentRev := snapshotProxyPolicy().Revision
-					if currentRev != *req.ExpectedPolicyRevision {
+					if req.ExpectedInstanceID != nil {
+						wantInstanceID := strings.TrimSpace(*req.ExpectedInstanceID)
+						if wantInstanceID != serverInstanceID {
+							configMutationMutex.Unlock()
+							w.WriteHeader(http.StatusConflict)
+							json.NewEncoder(w).Encode(map[string]any{
+								"error":                "instance_id_mismatch",
+								"detail":               fmt.Sprintf("实例标识冲突：期望 instance_id=%q，当前为 %q", wantInstanceID, serverInstanceID),
+								"expected_instance_id": wantInstanceID,
+								"instance_id":          serverInstanceID,
+								"policy_revision":      currentRev,
+							})
+							return
+						}
+					}
+					if req.ExpectedPolicyRevision != nil && currentRev != *req.ExpectedPolicyRevision {
 						configMutationMutex.Unlock()
 						w.WriteHeader(http.StatusConflict)
 						json.NewEncoder(w).Encode(map[string]any{
@@ -1009,8 +1025,12 @@ func newServerMux() *http.ServeMux {
 				labSum = publishedLabSum
 			} else {
 				effProfile, _ := syncServerCircuitBreakers(loadConfig())
-				polSnap = snapshotProxyPolicy()
-				cfgPreset, effPolicy, overrideSrcs, policyRev = proxyPolicyTransparency(effProfile)
+				polView := snapshotRuntimePolicyTransparency(effProfile)
+				polSnap = polView.Policy
+				cfgPreset = polView.ConfiguredPreset
+				effPolicy = polView.EffectivePolicy
+				overrideSrcs = polView.OverrideSources
+				policyRev = polView.Revision
 				dryRunLab.SyncMode(polSnap.ProxyMode, now)
 				dryRunLab.SyncPreset(cfgPreset)
 				labSum = dryRunLab.Summary(now)
@@ -1087,29 +1107,29 @@ func newServerMux() *http.ServeMux {
 
 		now := time.Now()
 		snapSeq := nextServerSnapshotSeq()
-		polSnap := snapshotProxyPolicy()
+		polView := snapshotRuntimePolicyTransparency(effProfile)
+		polSnap := polView.Policy
 		dryRunLab.SyncMode(polSnap.ProxyMode, now)
-		dryRunLab.SyncPreset(normalizeStrategyPreset(effProfile.StrategyPreset))
+		dryRunLab.SyncPreset(polView.ConfiguredPreset)
 		labSum := dryRunLab.Summary(now)
-		cfgPreset, effPolicy, overrideSrcs, policyRev := proxyPolicyTransparency(effProfile)
 		resp := map[string]any{
-			"instance_id":          serverInstanceID,
+			"instance_id":          polView.InstanceID,
 			"server_time_unix":     now.Unix(),
 			"compiler_status":      deriveCompilerStatus(effProfile),
 			"policy_mode":          string(polSnap.ProxyMode),
 			"proxy_mode":           string(polSnap.ProxyMode),
 			"experiment_state":     string(labSum.ExperimentState),
-			"strategy_preset":      cfgPreset,
-			"configured_preset":    cfgPreset,
-			"effective_policy":     effPolicy,
-			"override_sources":     overrideSrcs,
-			"policy_revision":      policyRev,
+			"strategy_preset":      polView.ConfiguredPreset,
+			"configured_preset":    polView.ConfiguredPreset,
+			"effective_policy":     polView.EffectivePolicy,
+			"override_sources":     polView.OverrideSources,
+			"policy_revision":      polView.Revision,
 			"dry_run_lab":          labSum,
 			"redact_enabled":       isLogRedactEnabled(),
 			"circuit":              compilerCB.Status(),
 			"concurrency":          proxyCompileSem.Status(),
 			"adaptive_concurrency": proxyAdaptiveConcurrencyStatus(),
-			"proxy_speed":          proxySpeedSummary(),
+			"proxy_speed":          polView.EffectivePolicy,
 			"metrics":              proxyMetricsSnapshot(),
 			"roi":                  proxyROISummaryForProfile(effProfile),
 			"session_roi":          proxySessionROISummaryForProfile(effProfile),
@@ -1398,33 +1418,33 @@ func newServerMux() *http.ServeMux {
 		effProfile, effUpstream := syncServerCircuitBreakers(loadConfig())
 		now := time.Now()
 		snapSeq := nextServerSnapshotSeq()
-		polSnap := snapshotProxyPolicy()
+		polView := snapshotRuntimePolicyTransparency(effProfile)
+		polSnap := polView.Policy
 		dryRunLab.SyncMode(polSnap.ProxyMode, now)
-		dryRunLab.SyncPreset(normalizeStrategyPreset(effProfile.StrategyPreset))
+		dryRunLab.SyncPreset(polView.ConfiguredPreset)
 		labSum := dryRunLab.Summary(now)
-		cfgPreset, effPolicy, overrideSrcs, policyRev := proxyPolicyTransparency(effProfile)
 		healthPayload := map[string]any{
 			"status":               "ok",
 			"version":              version,
-			"instance_id":          serverInstanceID,
+			"instance_id":          polView.InstanceID,
 			"snapshot_seq":         snapSeq,
 			"server_time_unix":     now.Unix(),
 			"compiler_status":      deriveCompilerStatus(effProfile),
 			"policy_mode":          string(polSnap.ProxyMode),
 			"proxy_mode":           string(polSnap.ProxyMode),
 			"experiment_state":     string(labSum.ExperimentState),
-			"strategy_preset":      cfgPreset,
-			"configured_preset":    cfgPreset,
-			"effective_policy":     effPolicy,
-			"override_sources":     overrideSrcs,
-			"policy_revision":      policyRev,
+			"strategy_preset":      polView.ConfiguredPreset,
+			"configured_preset":    polView.ConfiguredPreset,
+			"effective_policy":     polView.EffectivePolicy,
+			"override_sources":     polView.OverrideSources,
+			"policy_revision":      polView.Revision,
 			"upstream_profile":     buildUpstreamProfileView(effProfile, effUpstream),
 			"compiler_profile":     buildCompilerProfileView(effProfile),
 			"dry_run_lab":          labSum,
 			"circuit":              compilerCB.Status(),
 			"concurrency":          proxyCompileSem.Status(),
 			"adaptive_concurrency": proxyAdaptiveConcurrencyStatus(),
-			"proxy_speed":          proxySpeedSummary(),
+			"proxy_speed":          polView.EffectivePolicy,
 			"metrics":              proxyMetricsSnapshot(),
 			"roi":                  proxyROISummaryForProfile(effProfile),
 			"session_roi":          proxySessionROISummaryForProfile(effProfile),

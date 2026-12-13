@@ -348,8 +348,13 @@ func buildROIMapFromLedgerTotals(scope string, t telemetry.LedgerTotals, p Profi
 	compTotal := compIn + compOut
 	netSavedTokens := int64(adoptedSaved) - int64(compTotal)
 
+	unknownOpCalls := max(int64(0), t.UnknownOperatingCostCalls)
+	if t.AnyUnknownCompilerPricing && unknownOpCalls == 0 {
+		unknownOpCalls = max(int64(1), t.CompilerCalls+t.ValidatorCalls)
+	}
+	operatingCostComplete := unknownOpCalls == 0 && !t.AnyUnknownCompilerPricing
 	consumerPricingConfigured := t.AnyConsumerPricing || p.ConsumerInputUSDPer1M > 0
-	compilerPricingConfigured := !t.AnyUnknownCompilerPricing && (t.AnyCompilerPricing || profileHasCompilerPricing(p))
+	compilerPricingConfigured := operatingCostComplete && (t.AnyCompilerPricing || profileHasCompilerPricing(p))
 	pricingConfigured := t.AnyPricing || consumerPricingConfigured || compilerPricingConfigured
 	rawGrossSavedUSD := t.GrossSavedUSD
 	rawCompilerCostUSD := t.CompilerCostUSD
@@ -375,10 +380,10 @@ func buildROIMapFromLedgerTotals(scope string, t telemetry.LedgerTotals, p Profi
 	combinedSavedUSD := roundUSD(rawNetSavedUSD + rawUpstreamCacheSavedUSD)
 
 	var roiMultiple any
-	if pricingConfigured && rawOverheadUSD > 0 {
+	if pricingConfigured && operatingCostComplete && rawOverheadUSD > 0 {
 		roiMultiple = math.Round((rawGrossSavedUSD/rawOverheadUSD)*100) / 100
 	}
-	costBreakEven := pricingConfigured && adoptedSaved > 0 && rawNetSavedUSD >= 0
+	costBreakEven := pricingConfigured && operatingCostComplete && adoptedSaved > 0 && rawNetSavedUSD >= 0
 
 	fullTrafficRate := 0.0
 	if fullOrig > 0 {
@@ -430,6 +435,18 @@ func buildROIMapFromLedgerTotals(scope string, t telemetry.LedgerTotals, p Profi
 		upstreamCacheCreateTok = proxyMetrics.upstreamCacheCreationTokensTotal.Load()
 	}
 
+	effectivePricingBasis := t.PricingBasis
+	effectiveMQ := t.MeteringQuality
+	if !operatingCostComplete {
+		if pricingConfigured {
+			effectivePricingBasis = telemetry.PricingBasisPartialUnknown
+			effectiveMQ.Pricing = telemetry.PricingBasisPartialUnknown
+		} else {
+			effectivePricingBasis = telemetry.PricingBasisUnknown
+			effectiveMQ.Pricing = telemetry.PricingBasisUnknown
+		}
+	}
+
 	return map[string]any{
 		"scope":                          scope,
 		"requests":                       successfulReqs,
@@ -465,6 +482,8 @@ func buildROIMapFromLedgerTotals(scope string, t telemetry.LedgerTotals, p Profi
 		"pricing_configured":             pricingConfigured,
 		"consumer_pricing_configured":    consumerPricingConfigured,
 		"compiler_pricing_configured":    compilerPricingConfigured,
+		"operating_cost_complete":        operatingCostComplete,
+		"unknown_operating_cost_calls":   unknownOpCalls,
 		"compiler_cost_usd":              compilerCostUSD,
 		"compiler_cost_usd_exact":        rawCompilerCostUSD,
 		"validator_cost_usd":             validatorCostUSD,
@@ -481,8 +500,8 @@ func buildROIMapFromLedgerTotals(scope string, t telemetry.LedgerTotals, p Profi
 		"token_encoding":                 normalizeTokenEncoding(p.TokenEncoding),
 		"measurement_kind":               measurementKind,
 		"metering_precision":             meteringPrecision,
-		"metering_quality":               t.MeteringQuality,
-		"pricing_basis":                  t.PricingBasis,
+		"metering_quality":               effectiveMQ,
+		"pricing_basis":                  effectivePricingBasis,
 		"pricing_snapshot_basis":         pricingBasis,
 		"pricing_disclaimer":             "成本账本按请求及每次模型调用发生时的单价快照计量，不含手动编译台文本缩减，不代表实际账单",
 	}
@@ -520,6 +539,12 @@ func buildSessionMetricsFallbackROI(p Profile) map[string]any {
 	}
 	consumerPricingConfigured := p.ConsumerInputUSDPer1M > 0
 	compilerPricingConfigured := profileHasCompilerPricing(p)
+	totalOpCalls := proxyMetrics.compilerCallsTotal.Load() + proxyMetrics.validatorCallsTotal.Load()
+	var unknownOpCalls int64
+	if !compilerPricingConfigured && totalOpCalls > 0 {
+		unknownOpCalls = int64(totalOpCalls)
+	}
+	operatingCostComplete := unknownOpCalls == 0
 	pricingConfigured := consumerPricingConfigured || compilerPricingConfigured
 	rawCompilerCostUSD := (float64(pureCompIn)*p.CompilerInputUSDPer1M + float64(pureCompOut)*p.CompilerOutputUSDPer1M) / 1e6
 	rawValidatorCostUSD := (float64(valIn)*p.CompilerInputUSDPer1M + float64(valOut)*p.CompilerOutputUSDPer1M) / 1e6
@@ -530,10 +555,10 @@ func buildSessionMetricsFallbackROI(p Profile) map[string]any {
 	rawNetSavedUSD := rawGrossSavedUSD - rawOverheadUSD
 
 	var roiMultiple any
-	if pricingConfigured && rawOverheadUSD > 0 {
+	if pricingConfigured && operatingCostComplete && rawOverheadUSD > 0 {
 		roiMultiple = math.Round((rawGrossSavedUSD/rawOverheadUSD)*100) / 100
 	}
-	costBreakEven := pricingConfigured && adoptedSaved > 0 && rawNetSavedUSD >= 0
+	costBreakEven := pricingConfigured && operatingCostComplete && adoptedSaved > 0 && rawNetSavedUSD >= 0
 
 	fullTrafficRate := 0.0
 	if fullOrig > 0 {
@@ -561,7 +586,11 @@ func buildSessionMetricsFallbackROI(p Profile) map[string]any {
 	}
 	pricingBasis := telemetry.PricingBasisUnknown
 	if pricingConfigured {
-		pricingBasis = telemetry.PricingBasisProfileEstimate
+		if !operatingCostComplete {
+			pricingBasis = telemetry.PricingBasisPartialUnknown
+		} else {
+			pricingBasis = telemetry.PricingBasisProfileEstimate
+		}
 	}
 	bd := telemetry.OperatingCostBreakdown{
 		SyncCompileUSD: rawCompilerCostUSD,
@@ -608,6 +637,8 @@ func buildSessionMetricsFallbackROI(p Profile) map[string]any {
 		"pricing_configured":             pricingConfigured,
 		"consumer_pricing_configured":    consumerPricingConfigured,
 		"compiler_pricing_configured":    compilerPricingConfigured,
+		"operating_cost_complete":        operatingCostComplete,
+		"unknown_operating_cost_calls":   unknownOpCalls,
 		"compiler_cost_usd":              roundUSD(rawCompilerCostUSD),
 		"compiler_cost_usd_exact":        rawCompilerCostUSD,
 		"validator_cost_usd":             roundUSD(rawValidatorCostUSD),
@@ -866,8 +897,11 @@ type sseUsageSampler struct {
 	overflow      bool
 	done          bool
 	hasError      bool
+	sawEvents     bool
+	sawTerminal   bool
 	usage         proxyUpstreamUsage
 	parse         func(line []byte) (proxyUpstreamUsage, bool)
+	checkEvent    func(eventName string, dataLine []byte) (terminal bool, isError bool)
 }
 
 func (s *sseUsageSampler) resetLineBuf() {
@@ -879,8 +913,18 @@ func (s *sseUsageSampler) resetLineBuf() {
 }
 
 func (s *sseUsageSampler) preserveEventError() {
+	if s.eventName != "" || s.hasData {
+		s.sawEvents = true
+	}
 	if !s.hasError && isSSEErrorEvent(s.eventName, nil) {
 		s.hasError = true
+	}
+	if s.checkEvent != nil && s.eventName != "" {
+		if term, errEv := s.checkEvent(s.eventName, nil); errEv {
+			s.hasError = true
+		} else if term {
+			s.sawTerminal = true
+		}
 	}
 }
 
@@ -896,7 +940,9 @@ func (s *sseUsageSampler) resetEventBuf() {
 }
 
 func isSSEErrorEvent(eventName string, dataLine []byte) bool {
-	if strings.EqualFold(eventName, "error") || strings.EqualFold(eventName, "response.failed") {
+	if strings.EqualFold(eventName, "error") ||
+		strings.EqualFold(eventName, "response.failed") ||
+		strings.EqualFold(eventName, "response.incomplete") {
 		return true
 	}
 	return isSSEErrorLine(dataLine)
@@ -906,9 +952,13 @@ func isSSEErrorLine(line []byte) bool {
 	trimmed := bytes.TrimSpace(line)
 	if bytes.HasPrefix(trimmed, []byte("event:")) {
 		evName := bytes.TrimSpace(trimmed[len("event:"):])
-		return bytes.EqualFold(evName, []byte("error")) || bytes.EqualFold(evName, []byte("response.failed"))
+		return bytes.EqualFold(evName, []byte("error")) ||
+			bytes.EqualFold(evName, []byte("response.failed")) ||
+			bytes.EqualFold(evName, []byte("response.incomplete"))
 	}
-	if !bytes.Contains(trimmed, []byte(`"error"`)) && !bytes.Contains(trimmed, []byte(`"response.failed"`)) {
+	if !bytes.Contains(trimmed, []byte(`"error"`)) &&
+		!bytes.Contains(trimmed, []byte(`"response.failed"`)) &&
+		!bytes.Contains(trimmed, []byte(`"response.incomplete"`)) {
 		return false
 	}
 	payload := parseSSEDataPayload(trimmed)
@@ -922,7 +972,7 @@ func isSSEErrorLine(line []byte) bool {
 	if json.Unmarshal(payload, &evt) != nil {
 		return false
 	}
-	if evt.Type == "error" || evt.Type == "response.failed" {
+	if evt.Type == "error" || evt.Type == "response.failed" || evt.Type == "response.incomplete" {
 		return true
 	}
 	errVal := bytes.TrimSpace(evt.Error)
@@ -959,18 +1009,28 @@ func (s *sseUsageSampler) appendDataLine(val []byte) {
 
 func (s *sseUsageSampler) dispatchEvent() {
 	if s.eventOverflow {
+		s.preserveEventError()
 		s.resetEventBuf()
 		return
 	}
 	if s.eventName == "" && !s.hasData {
 		return
 	}
+	s.sawEvents = true
 	var dataLine []byte
 	if s.hasData {
 		dataLine = s.dataBuf
 	}
 	if !s.hasError && isSSEErrorEvent(s.eventName, dataLine) {
 		s.hasError = true
+	}
+	if s.checkEvent != nil {
+		term, errEv := s.checkEvent(s.eventName, dataLine)
+		if errEv {
+			s.hasError = true
+		} else if term {
+			s.sawTerminal = true
+		}
 	}
 	if !s.done && len(dataLine) > 0 {
 		if u, stop := s.parse(dataLine); u.PromptTokens > 0 {
@@ -1091,6 +1151,16 @@ func (s *sseUsageSampler) HasError() bool {
 	return s.hasError
 }
 
+func (s *sseUsageSampler) IsComplete() bool {
+	s.Flush()
+	return s.sawTerminal
+}
+
+func (s *sseUsageSampler) SawEvents() bool {
+	s.Flush()
+	return s.sawEvents
+}
+
 func (s *sseUsageSampler) Usage() proxyUpstreamUsage {
 	s.Flush()
 	return s.usage
@@ -1114,6 +1184,43 @@ func parseSSEDataPayload(line []byte) []byte {
 
 func newOpenAISSEUsageSampler() *sseUsageSampler {
 	return &sseUsageSampler{
+		checkEvent: func(_ string, dataLine []byte) (terminal bool, isError bool) {
+			if len(dataLine) == 0 {
+				return false, false
+			}
+			trimmed := bytes.TrimSpace(dataLine)
+			if bytes.HasPrefix(trimmed, []byte("data:")) {
+				val := bytes.TrimSpace(trimmed[len("data:"):])
+				if bytes.Equal(val, []byte("[DONE]")) {
+					return true, false
+				}
+			}
+			if !bytes.Contains(dataLine, []byte("finish_reason")) {
+				return false, false
+			}
+			payload := parseSSEDataPayload(dataLine)
+			if payload == nil {
+				return false, false
+			}
+			var chunk struct {
+				Choices []struct {
+					FinishReason string `json:"finish_reason"`
+				} `json:"choices"`
+			}
+			if json.Unmarshal(payload, &chunk) != nil {
+				return false, false
+			}
+			for _, ch := range chunk.Choices {
+				fr := strings.TrimSpace(ch.FinishReason)
+				if strings.EqualFold(fr, "error") {
+					return false, true
+				}
+				if fr != "" {
+					terminal = true
+				}
+			}
+			return terminal, false
+		},
 		parse: func(line []byte) (proxyUpstreamUsage, bool) {
 			if !bytes.Contains(line, []byte("prompt_tokens")) {
 				return proxyUpstreamUsage{}, false
@@ -1143,6 +1250,50 @@ func newOpenAISSEUsageSampler() *sseUsageSampler {
 
 func newOpenAIResponsesSSEUsageSampler() *sseUsageSampler {
 	return &sseUsageSampler{
+		checkEvent: func(eventName string, dataLine []byte) (terminal bool, isError bool) {
+			evLower := strings.ToLower(strings.TrimSpace(eventName))
+			if evLower == "response.failed" || evLower == "response.incomplete" {
+				return false, true
+			}
+			if len(dataLine) == 0 {
+				return evLower == "response.completed" || evLower == "response.done", false
+			}
+			if evLower != "response.completed" && evLower != "response.done" &&
+				!bytes.Contains(dataLine, []byte("response.completed")) &&
+				!bytes.Contains(dataLine, []byte("response.done")) &&
+				!bytes.Contains(dataLine, []byte("response.failed")) &&
+				!bytes.Contains(dataLine, []byte("response.incomplete")) {
+				return false, false
+			}
+			payload := parseSSEDataPayload(dataLine)
+			if payload == nil {
+				return evLower == "response.completed" || evLower == "response.done", false
+			}
+			var evt struct {
+				Type     string `json:"type"`
+				Response struct {
+					Status string `json:"status"`
+				} `json:"response"`
+			}
+			if json.Unmarshal(payload, &evt) != nil {
+				return evLower == "response.completed" || evLower == "response.done", false
+			}
+			tLower := strings.ToLower(strings.TrimSpace(evt.Type))
+			if tLower == "" {
+				tLower = evLower
+			}
+			switch tLower {
+			case "response.failed", "response.incomplete":
+				return false, true
+			case "response.completed", "response.done":
+				status := strings.ToLower(strings.TrimSpace(evt.Response.Status))
+				if status == "failed" || status == "incomplete" {
+					return false, true
+				}
+				return true, false
+			}
+			return false, false
+		},
 		parse: func(line []byte) (proxyUpstreamUsage, bool) {
 			if !bytes.Contains(line, []byte("input_tokens")) {
 				return proxyUpstreamUsage{}, false
@@ -1173,13 +1324,13 @@ func newOpenAIResponsesSSEUsageSampler() *sseUsageSampler {
 					return proxyUpstreamUsage{
 						PromptTokens: evt.Response.Usage.InputTokens,
 						CachedTokens: evt.Response.Usage.InputTokensDetails.CachedTokens,
-					}, evt.Type == "response.completed"
+					}, evt.Type == "response.completed" || evt.Type == "response.done"
 				}
 				if evt.Usage.InputTokens > 0 {
 					return proxyUpstreamUsage{
 						PromptTokens: evt.Usage.InputTokens,
 						CachedTokens: evt.Usage.InputTokensDetails.CachedTokens,
-					}, evt.Type == "response.completed"
+					}, evt.Type == "response.completed" || evt.Type == "response.done"
 				}
 			}
 			return proxyUpstreamUsage{}, false
@@ -1189,6 +1340,43 @@ func newOpenAIResponsesSSEUsageSampler() *sseUsageSampler {
 
 func newAnthropicSSEUsageSampler() *sseUsageSampler {
 	return &sseUsageSampler{
+		checkEvent: func(eventName string, dataLine []byte) (terminal bool, isError bool) {
+			evLower := strings.ToLower(strings.TrimSpace(eventName))
+			if evLower == "message_stop" {
+				return true, false
+			}
+			if len(dataLine) == 0 {
+				return false, false
+			}
+			if !bytes.Contains(dataLine, []byte("message_stop")) &&
+				!bytes.Contains(dataLine, []byte("stop_reason")) {
+				return false, false
+			}
+			payload := parseSSEDataPayload(dataLine)
+			if payload == nil {
+				return false, false
+			}
+			var evt struct {
+				Type  string `json:"type"`
+				Delta struct {
+					StopReason string `json:"stop_reason"`
+				} `json:"delta"`
+			}
+			if json.Unmarshal(payload, &evt) != nil {
+				return false, false
+			}
+			tLower := strings.ToLower(strings.TrimSpace(evt.Type))
+			if tLower == "" {
+				tLower = evLower
+			}
+			if tLower == "message_stop" {
+				return true, false
+			}
+			if tLower == "message_delta" && strings.TrimSpace(evt.Delta.StopReason) != "" {
+				return true, false
+			}
+			return false, false
+		},
 		parse: func(line []byte) (proxyUpstreamUsage, bool) {
 			if !bytes.Contains(line, []byte("message_start")) &&
 				!bytes.Contains(line, []byte("message_delta")) &&

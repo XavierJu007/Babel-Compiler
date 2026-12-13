@@ -2136,6 +2136,11 @@ func compileProxyBlocksCore(ctx context.Context, protocol string, blocks []proxy
 				if isToolDesc {
 					stats.toolDescMutated = true
 				}
+			} else if isToolDesc {
+				// R6-P2-05: apply tool description candidates strictly onto the COW dry-run tools clone
+				// so holistic serialized tools measurement matches live mode 1:1 without mutating payload.
+				b.apply(r.compiled)
+				stats.toolDescMutated = true
 			}
 		}
 	}
@@ -2644,10 +2649,21 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		compileCtx, cancelCompile = context.WithTimeout(compileCtx, budget)
 	}
 	extractStart := time.Now()
-	// R5-P2-01: Measure the full serialized tools section ONCE before any description mutation or
-	// schema pruning so tool descriptions are never double-counted alongside serialized tool schemas.
+	// R5-P2-01 / R6-P2-05: Measure the full serialized tools section ONCE before any description mutation or
+	// schema pruning. In Dry-Run mode, evaluate tool description & schema candidates against a copy-on-write
+	// tools clone so holistic serialized savings match live mode 1:1 while leaving payload & rawBody untouched.
 	initialToolsOrig := measureRawToolsTokens(payload, p.TokenEncoding)
-	adapter.collectBlocks(payload, proxyCollectOptions{
+	collectPayload := payload
+	var dryRunCandidatePayload map[string]any
+	if dryRun && initialToolsOrig > 0 {
+		dryRunCandidatePayload = make(map[string]any, len(payload))
+		for k, v := range payload {
+			dryRunCandidatePayload[k] = v
+		}
+		dryRunCandidatePayload["tools"] = cloneProxyJSONValue(payload["tools"])
+		collectPayload = dryRunCandidatePayload
+	}
+	adapter.collectBlocks(collectPayload, proxyCollectOptions{
 		ctx:                      compileCtx,
 		skipCacheControl:         skipCache,
 		compressDeveloper:        compressDev,
@@ -2770,75 +2786,71 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 						logIDs = append(logIDs, schemaLogID)
 					}
 				}
-			} else {
+			} else if dryRunCandidatePayload != nil {
 				schemaStart := time.Now()
-				if schemaOrig, schemaSaved, origToolsJSON := estimateUnprotectedToolSchemasDetailsWithOptions(adapter.protocol, payload, skipCache, compactSchemaDescs, p.TokenEncoding, wantToolsLogJSON); schemaSaved > 0 {
+				if schemaOrig, schemaSaved, _, _, ok := compactUnprotectedToolSchemasDetailsWithOptions(adapter.protocol, dryRunCandidatePayload, skipCache, compactSchemaDescs, p.TokenEncoding, false); ok && schemaSaved > 0 {
+					toolsAfterMeasured = true
+					schemaAfterTok = schemaOrig - schemaSaved
 					schemaDur := time.Since(schemaStart)
 					recordRequestLocalCompressObservationWithGuard(compileCtx, schemaDur, "local_tool_schema", schemaSaved, "schema_structural_guards", schemaDur)
 					recordRequestBlockReason(compileCtx, "tools", "local_tool_schema", telemetry.ReasonDryRun, "Dry-Run 工具定义 Schema 可省测算", "schema_structural_guards")
 					schemaSavedDelta = schemaSaved
 					localFastSavedEst += schemaSaved
-					if wantToolsLogJSON && origToolsJSON != "" {
-						ratio, kind, enc := formatLocalFastRatio(schemaOrig, schemaOrig-schemaSaved, p.TokenEncoding)
-						schemaLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
-						appendProxyLog(ProxyLog{
-							ID: schemaLogID, Timestamp: time.Now().Format("15:04:05"),
-							Protocol: adapter.protocol, Dialect: dialect.Name, Domains: domains, Role: "tools",
-							Mode:     "dry_run",
-							Original: origToolsJSON, Compiled: origToolsJSON,
-							Decision:            "dry_run_would_adopt",
-							Reason:              "Dry-Run 观察模式：工具定义 Schema 本地无损瘦身可省 Token，实际已原样转发原文",
-							Ratio:               ratio,
-							MeasurementKind:     kind,
-							MeasurementEncoding: enc,
-							ValidationMethod:    "schema_structural_guards",
-							ElapsedMs:           time.Since(compileStart).Milliseconds(),
-							Strategy:            "local_tool_schema",
-						})
-						logIDs = append(logIDs, schemaLogID)
+					if wantToolsLogJSON {
+						if rawOrigTools, err := marshalProxyValue(payload["tools"]); err == nil && len(rawOrigTools) > 0 {
+							origToolsJSON := string(rawOrigTools)
+							ratio, kind, enc := formatLocalFastRatio(initialToolsOrig, schemaAfterTok, p.TokenEncoding)
+							schemaLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
+							appendProxyLog(ProxyLog{
+								ID: schemaLogID, Timestamp: time.Now().Format("15:04:05"),
+								Protocol: adapter.protocol, Dialect: dialect.Name, Domains: domains, Role: "tools",
+								Mode:     "dry_run",
+								Original: origToolsJSON, Compiled: origToolsJSON,
+								Decision:            "dry_run_would_adopt",
+								Reason:              "Dry-Run 观察模式：工具定义 Schema 本地无损瘦身可省 Token，实际已原样转发原文",
+								Ratio:               ratio,
+								MeasurementKind:     kind,
+								MeasurementEncoding: enc,
+								ValidationMethod:    "schema_structural_guards",
+								ElapsedMs:           time.Since(compileStart).Milliseconds(),
+								Strategy:            "local_tool_schema",
+							})
+							logIDs = append(logIDs, schemaLogID)
+						}
 					}
 				}
 			}
 		}
-		// R5-P2-01: Account the full tools section holistically ONCE (before any description mutation vs
-		// final tools state), strictly invariant to wantToolsLogJSON and symmetric across live & dry-run.
+		// R5-P2-01 / R6-P2-05: Account the full tools section holistically ONCE (before any description mutation vs
+		// final tools state), strictly invariant to wantToolsLogJSON and symmetric 1:1 across live & dry-run.
 		if initialToolsOrig > 0 {
-			if !dryRun {
-				finalToolsTok := initialToolsOrig
-				if toolsAfterMeasured {
-					finalToolsTok = schemaAfterTok
-				} else if blockStats.toolDescMutated {
-					finalToolsTok = measureRawToolsTokens(payload, p.TokenEncoding)
-				}
-				if finalToolsTok > initialToolsOrig {
-					finalToolsTok = initialToolsOrig
-				}
-				toolsSaved := initialToolsOrig - finalToolsTok
-				estOrigTotal += initialToolsOrig
-				estCompTotal += finalToolsTok
-				if toolsSaved > 0 {
-					if schemaSavedDelta > 0 {
-						origTokens += initialToolsOrig
-					} else {
-						origTokens += min(initialToolsOrig, blockStats.toolDescOrig)
-					}
-					savedTokens += toolsSaved
-				}
-			} else {
-				toolsSaved := blockStats.toolDescSaved + schemaSavedDelta
-				if toolsSaved > initialToolsOrig {
-					toolsSaved = initialToolsOrig
-				}
-				estOrigTotal += initialToolsOrig
+			toolsTarget := payload
+			if dryRun && dryRunCandidatePayload != nil {
+				toolsTarget = dryRunCandidatePayload
+			}
+			finalToolsTok := initialToolsOrig
+			if toolsAfterMeasured {
+				finalToolsTok = schemaAfterTok
+			} else if blockStats.toolDescMutated {
+				finalToolsTok = measureRawToolsTokens(toolsTarget, p.TokenEncoding)
+			}
+			if finalToolsTok > initialToolsOrig {
+				finalToolsTok = initialToolsOrig
+			}
+			toolsSaved := initialToolsOrig - finalToolsTok
+			estOrigTotal += initialToolsOrig
+			if dryRun {
 				estCompTotal += initialToolsOrig
-				if toolsSaved > 0 {
-					if schemaSavedDelta > 0 {
-						origTokens += initialToolsOrig
-					} else {
-						origTokens += min(initialToolsOrig, blockStats.toolDescOrig)
-					}
-					savedTokens += toolsSaved
+			} else {
+				estCompTotal += finalToolsTok
+			}
+			if toolsSaved > 0 {
+				if schemaSavedDelta > 0 {
+					origTokens += initialToolsOrig
+				} else {
+					origTokens += min(initialToolsOrig, blockStats.toolDescOrig)
 				}
+				savedTokens += toolsSaved
 			}
 		}
 		if localFastSavedEst > savedTokens {
@@ -3716,6 +3728,10 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 
 	if sampler != nil && sampler.HasError() {
 		failMidStream("upstream_error", "上游 SSE 流内返回错误帧，未计入有效节省", true)
+		return
+	}
+	if sampler != nil && upstreamOK && (isEventStreamResponse(resp) || sampler.SawEvents()) && !sampler.IsComplete() {
+		failMidStream("upstream_error", "上游 SSE 流未收到协议结束标记即提前结束，未计入有效节省", true)
 		return
 	}
 	var realUsage proxyUpstreamUsage

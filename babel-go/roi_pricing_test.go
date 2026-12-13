@@ -58,11 +58,12 @@ func TestCostWeightedROICalculationAndConfigRoundTrip(t *testing.T) {
 	proxyMetrics.upstreamCachedTokensTotal.Store(500)
 
 	freeCompProf := Profile{
-		Name:                  "ollama-vs-opus",
-		CompilerInputUSDPer1M: 0,
+		Name:                   "ollama-vs-opus",
+		Model:                  "ollama/qwen2.5:7b",
+		CompilerInputUSDPer1M:  0,
 		CompilerOutputUSDPer1M: 0,
-		ConsumerInputUSDPer1M: 15.0,
-		CacheReadDiscount:     0.9,
+		ConsumerInputUSDPer1M:  15.0,
+		CacheReadDiscount:      0.9,
 	}
 	freeROI := proxyROISummaryForProfile(freeCompProf)
 	if freeROI["pricing_configured"] != true || freeROI["break_even_reached"] != false || freeROI["cost_break_even_reached"] != true {
