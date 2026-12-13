@@ -1,5 +1,6 @@
 name: CI
-# Verifies Go build, unit/integration suites, offline eval parity, and modular Web UI checks.
+# Verifies Go build, unit/integration suites, offline eval/parity/replay/benchmark gates,
+# and modular Web UI tests + byte-level embedded UI parity.
 
 on:
   push:
@@ -33,6 +34,7 @@ jobs:
       - name: Verify Go dependencies, vet, and build binaries
         shell: bash
         run: |
+          set -euo pipefail
           go mod download
           go mod verify
           go vet ./...
@@ -45,13 +47,55 @@ jobs:
         shell: bash
         run: BABEL_TEST_BINARY="$PWD/bin/babel" go test -race ./... -count=1
 
-      - name: Run offline eval and parity gates
+      - name: Run offline eval, parity, proxy replay, and benchmark regression gates
         shell: bash
         run: |
+          set -euo pipefail
           ./bin/babel-eval
           ./bin/babel-eval parity
           ./bin/babel-eval proxy-replay
+          ./bin/babel-eval benchmark --enforce-gates
+          ./bin/babel-eval benchmark review-status
 
-      - name: Run Web UI automated tests and build
+      - name: Snapshot checked-in embedded Web UI digest manifest
         shell: bash
-        run: cd web && npm ci --no-audit --no-fund && npm run typecheck && npm test && npm run build
+        run: |
+          set -euo pipefail
+          test -s babel-go/ui/dist/index.html
+          (
+            cd babel-go/ui/dist
+            LC_ALL=C find . -type f | sed 's|^\./||' | LC_ALL=C sort | while IFS= read -r rel; do
+              sha256sum "$rel"
+            done > "$RUNNER_TEMP/web-ui-checked-in.sha256"
+          )
+
+      - name: Run Web UI typecheck, tests, and production build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd web
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: Verify embedded babel-go/ui/dist matches fresh Web UI build
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s babel-go/ui/dist/index.html
+          (
+            cd babel-go/ui/dist
+            LC_ALL=C find . -type f | sed 's|^\./||' | LC_ALL=C sort | while IFS= read -r rel; do
+              sha256sum "$rel"
+            done > "$RUNNER_TEMP/web-ui-fresh.sha256"
+          )
+          if ! diff -u "$RUNNER_TEMP/web-ui-checked-in.sha256" "$RUNNER_TEMP/web-ui-fresh.sha256"; then
+            echo "::error::Checked-in babel-go/ui/dist does not match fresh web build; run 'cd web && npm run build' and commit updated babel-go/ui/dist."
+            exit 1
+          fi
+          if [[ -n "$(git status --porcelain -- babel-go/ui/dist)" ]]; then
+            echo "::error::Fresh web build modified tracked files under babel-go/ui/dist; rebuild and commit babel-go/ui/dist."
+            git status --short -- babel-go/ui/dist
+            exit 1
+          fi

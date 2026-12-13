@@ -1,5 +1,6 @@
 name: Release
-# Builds cross-platform binaries, self-signed macOS DMGs, and publishes GitHub Releases.
+# Builds one unified Web UI artifact, verifies its SHA256 manifest on every platform,
+# builds cross-platform binaries and self-signed macOS DMGs, and publishes GitHub Releases.
 
 on:
   push:
@@ -15,8 +16,77 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  build-web:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      web_ui_sha256: ${{ steps.web-manifest.outputs.bundle_sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Build and test unified Web UI
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd web
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: Verify built Web UI and compute WEB_UI_SHA256SUMS
+        id: web-manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/web-dist"
+          rm -rf "$stage"
+          mkdir -p "$stage/dist"
+          cp -R babel-go/ui/dist/. "$stage/dist/"
+
+          test -s "$stage/dist/index.html"
+          grep -q '/ui/assets/' "$stage/dist/index.html"
+          grep -q '<script type="module"' "$stage/dist/index.html"
+          grep -q '\.css' "$stage/dist/index.html"
+          if grep -qE 'https?://' "$stage/dist/index.html"; then
+            echo "::error::Built dist/index.html unexpectedly references external URLs"
+            exit 1
+          fi
+          js_count="$(find "$stage/dist/assets" -type f -name '*.js' | wc -l | tr -d ' ')"
+          css_count="$(find "$stage/dist/assets" -type f -name '*.css' | wc -l | tr -d ' ')"
+          if [[ "$js_count" -lt 1 || "$css_count" -lt 1 ]]; then
+            echo "::error::Built web assets missing JS/CSS bundles (js=$js_count, css=$css_count)"
+            exit 1
+          fi
+
+          (
+            cd "$stage/dist"
+            LC_ALL=C find . -type f | sed 's|^\./||' | LC_ALL=C sort | while IFS= read -r rel; do
+              sha256sum "$rel"
+            done > "$stage/WEB_UI_SHA256SUMS"
+            sha256sum --check "$stage/WEB_UI_SHA256SUMS"
+          )
+          test -s "$stage/WEB_UI_SHA256SUMS"
+          bundle_sha256="$(sha256sum "$stage/WEB_UI_SHA256SUMS" | awk '{print $1}')"
+          echo "bundle_sha256=$bundle_sha256" >> "$GITHUB_OUTPUT"
+          echo "WEB_UI_SHA256SUMS digest: $bundle_sha256"
+          cat "$stage/WEB_UI_SHA256SUMS"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: ${{ runner.temp }}/web-dist
+          if-no-files-found: error
+
   build-linux-windows:
     if: github.ref == 'refs/heads/main'
+    needs: [build-web]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -27,9 +97,6 @@ jobs:
         with:
           go-version: stable
           cache: true
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '22'
 
       - name: Read release version
         shell: bash
@@ -41,16 +108,53 @@ jobs:
           fi
           echo "BABEL_RELEASE_VERSION=$version" >> "$GITHUB_ENV"
 
-      - name: Test source and UI
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: ${{ runner.temp }}/web-dist
+
+      - name: Install and verify unified Web UI artifact
+        env:
+          EXPECTED_WEB_UI_SHA256: ${{ needs.build-web.outputs.web_ui_sha256 }}
+        shell: bash
         run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/web-dist"
+          manifest="$stage/WEB_UI_SHA256SUMS"
+          test -s "$manifest"
+          actual_manifest_sha="$(sha256sum "$manifest" | awk '{print $1}')"
+          if [[ "$actual_manifest_sha" != "$EXPECTED_WEB_UI_SHA256" ]]; then
+            echo "::error::WEB_UI_SHA256SUMS digest mismatch: got $actual_manifest_sha, want $EXPECTED_WEB_UI_SHA256"
+            exit 1
+          fi
+          rm -rf babel-go/ui/dist
+          mkdir -p babel-go/ui/dist
+          cp -R "$stage/dist/." babel-go/ui/dist/
+          (
+            cd babel-go/ui/dist
+            LC_ALL=C find . -type f | sed 's|^\./||' | LC_ALL=C sort | while IFS= read -r rel; do
+              sha256sum "$rel"
+            done > "$RUNNER_TEMP/installed-web-ui.sha256"
+          )
+          diff -u "$manifest" "$RUNNER_TEMP/installed-web-ui.sha256"
+
+      - name: Test Go source with embedded unified Web UI
+        shell: bash
+        run: |
+          set -euo pipefail
           go mod download
           go mod verify
           go vet ./...
           go test -race ./... -count=1
-          cd web && npm ci --no-audit --no-fund && npm run typecheck && npm test && npm run build
 
       - name: Build Windows and Linux packages
-        run: go run ./cmd/babel-release -commit "$GITHUB_SHA" -targets windows,linux -skip-checksums
+        shell: bash
+        run: |
+          go run ./cmd/babel-release \
+            -commit "$GITHUB_SHA" \
+            -targets windows,linux \
+            -skip-checksums \
+            -verify-ui-manifest "$RUNNER_TEMP/web-dist/WEB_UI_SHA256SUMS"
 
       - name: Verify packaged Linux executable
         shell: bash
@@ -71,6 +175,7 @@ jobs:
 
   build-macos:
     if: github.ref == 'refs/heads/main'
+    needs: [build-web]
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -92,8 +197,50 @@ jobs:
           fi
           echo "BABEL_RELEASE_VERSION=$version" >> "$GITHUB_ENV"
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: ${{ runner.temp }}/web-dist
+
+      - name: Install and verify unified Web UI artifact
+        env:
+          EXPECTED_WEB_UI_SHA256: ${{ needs.build-web.outputs.web_ui_sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/web-dist"
+          manifest="$stage/WEB_UI_SHA256SUMS"
+          test -s "$manifest"
+          actual_manifest_sha="$(shasum -a 256 "$manifest" | awk '{print $1}')"
+          if [[ "$actual_manifest_sha" != "$EXPECTED_WEB_UI_SHA256" ]]; then
+            echo "::error::WEB_UI_SHA256SUMS digest mismatch: got $actual_manifest_sha, want $EXPECTED_WEB_UI_SHA256"
+            exit 1
+          fi
+          rm -rf babel-go/ui/dist
+          mkdir -p babel-go/ui/dist
+          cp -R "$stage/dist/." babel-go/ui/dist/
+          (
+            cd babel-go/ui/dist
+            LC_ALL=C find . -type f | sed 's|^\./||' | LC_ALL=C sort | while IFS= read -r rel; do
+              shasum -a 256 "$rel"
+            done > "$RUNNER_TEMP/installed-web-ui.sha256"
+          )
+          diff -u "$manifest" "$RUNNER_TEMP/installed-web-ui.sha256"
+
+      - name: Verify embedded Web UI integrity on macOS
+        shell: bash
+        run: go test -race ./babel-go -run '^TestUI' -count=1
+
       - name: Build self-signed macOS CLI packages and DMG installers
-        run: go run ./cmd/babel-release -commit "$GITHUB_SHA" -targets macos -macos-sign-id 6wyndoIin -dmg -skip-checksums
+        shell: bash
+        run: |
+          go run ./cmd/babel-release \
+            -commit "$GITHUB_SHA" \
+            -targets macos \
+            -macos-sign-id 6wyndoIin \
+            -dmg \
+            -skip-checksums \
+            -verify-ui-manifest "$RUNNER_TEMP/web-dist/WEB_UI_SHA256SUMS"
 
       - name: Verify macOS CLI & DMG signatures and version
         shell: bash
@@ -137,7 +284,7 @@ jobs:
 
   publish:
     if: github.ref == 'refs/heads/main'
-    needs: [build-linux-windows, build-macos]
+    needs: [build-web, build-linux-windows, build-macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -158,6 +305,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          pattern: dist-*
           path: dist
           merge-multiple: true
 
