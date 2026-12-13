@@ -188,7 +188,7 @@ X-Babel-Tool-Result-Distill: epoch        # 可选：历史工具输出结构化
 
 流式请求保留客户端提供的 `stream_options`，不为了统计而自动添加 `include_usage`；实际用量只在上游返回时记录。回退同样保留图像等非文本消息块、客户端协议选项及流式响应，不重发最终请求。非流式响应为 usage 统计最多保留 1 MiB 副本，超过后放弃统计，不截断实际转发的正文；SSE 使用有界的首部或尾部采样。生成与校验模型的 8 MiB 响应上限不套用到最终上游响应。
 
-这些请求头不改变最终消费模型。方案中的请求 URL、API Key 和模型用于编译及对照，阅读器可另用自己的方案；请求体中的 `model` 和客户端认证信息属于最终上游。OpenAI 代理必须收到调用方的 `Authorization` 或 `api-key`；Anthropic 必须收到调用方的 `x-api-key` 或 `Authorization`；Gemini 必须收到调用方的 `x-goog-api-key`、`Authorization` 或 `?key=`。缺失时返回 HTTP 401，不借用编译密钥。代理的 `upstream_url` / `X-Upstream-BaseURL` 表示最终服务基址，按相应协议构造转发路径（局域网监听模式下 `X-Upstream-BaseURL` 需显式配置 `BABEL_ALLOW_LAN_UPSTREAM_HEADER=1` 才放行）。OpenAI 代理未指定基址时原样使用编译请求 URL；Anthropic 与 Gemini 代理须显式指定基址。所有最终转发也拒绝重定向。具体接入见 [README](../../README.md#transparent-proxy) 或 [简体中文 README](../../README.zh-CN.md#透明代理)。
+这些请求头不改变最终消费模型。方案中的请求 URL、API Key 和模型用于编译及对照，阅读器可另用自己的方案；请求体中的 `model` 和客户端认证信息属于最终上游。OpenAI 代理必须收到调用方的 `Authorization` 或 `api-key`；Anthropic 必须收到调用方的 `x-api-key` 或 `Authorization`；Gemini 必须收到调用方的 `x-goog-api-key`、`Authorization` 或 `?key=`。缺失时返回 HTTP 401，不借用编译密钥。代理的 `upstream_openai` / `upstream_anthropic` / `upstream_gemini`、`upstream_url` 或 `X-Upstream-BaseURL` 表示最终服务基址，按相应协议构造转发路径（局域网监听模式下 `X-Upstream-BaseURL` 需显式配置 `BABEL_ALLOW_LAN_UPSTREAM_HEADER=1` 才放行）。OpenAI、Anthropic 与 Gemini 代理均须显式指定最终上游基址；缺失时直接返回 HTTP 400，绝不回退到编译模型地址。所有最终转发也拒绝重定向。具体接入见 [README](../../README.md#transparent-proxy) 或 [简体中文 README](../../README.zh-CN.md#透明代理)。
 
 ## 5. 调用次数、缓存与成本
 

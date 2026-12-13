@@ -1,5 +1,7 @@
 name: CI
+# Unified verification workflow (reused by Release via workflow_call).
 # Verifies Go build, unit/integration suites, offline eval/parity/replay/benchmark gates,
+# informational benchmark human-review status (with optional Golden-200 gate),
 # and modular Web UI tests + byte-level embedded UI parity.
 
 on:
@@ -7,13 +9,20 @@ on:
     branches: [main, dev]
   pull_request:
     branches: [main, dev]
+  workflow_call:
+    inputs:
+      min_golden_reviewed:
+        description: 'Optional minimum Golden-200 human-reviewed case count gate (0 = informational audit only, not enforced)'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: babel-ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: babel-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify:
@@ -55,7 +64,26 @@ jobs:
           ./bin/babel-eval parity
           ./bin/babel-eval proxy-replay
           ./bin/babel-eval benchmark --enforce-gates
-          ./bin/babel-eval benchmark review-status
+          ./bin/babel-eval benchmark --golden-only --enforce-gates
+
+      - name: Report benchmark human-review status (informational audit metadata)
+        env:
+          INPUT_MIN_GOLDEN_REVIEWED: ${{ inputs.min_golden_reviewed }}
+          VAR_MIN_GOLDEN_REVIEWED: ${{ vars.BABEL_MIN_GOLDEN_REVIEWED }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          min_golden="${INPUT_MIN_GOLDEN_REVIEWED:-${VAR_MIN_GOLDEN_REVIEWED:-0}}"
+          if [[ ! "$min_golden" =~ ^[0-9]+$ ]]; then
+            echo "::error::min_golden_reviewed / BABEL_MIN_GOLDEN_REVIEWED must be a non-negative integer, got '$min_golden'"
+            exit 1
+          fi
+          if [[ "$min_golden" -eq 0 ]]; then
+            echo "::notice title=Benchmark Human Review Status (Informational Only)::Reporting human-review coverage as audit metadata only (--min-golden-reviewed=0; human sign-off is NOT enforced as a pass gate on this run)."
+          else
+            echo "::notice title=Benchmark Golden-200 Human Review Gate::Enforcing --min-golden-reviewed=$min_golden against Golden-200 human-reviewed cases."
+          fi
+          ./bin/babel-eval benchmark review-status --min-golden-reviewed "$min_golden"
 
       - name: Snapshot checked-in embedded Web UI digest manifest
         shell: bash

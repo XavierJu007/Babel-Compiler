@@ -1,6 +1,7 @@
 name: Release
-# Builds one unified Web UI artifact, verifies its SHA256 manifest on every platform,
-# builds cross-platform binaries and self-signed macOS DMGs, and publishes GitHub Releases.
+# Runs the unified CI verify pre-gate on the exact release commit SHA before building
+# one unified Web UI artifact, verifying its SHA256 manifest on every platform,
+# building cross-platform binaries and self-signed macOS DMGs, and publishing GitHub Releases.
 
 on:
   push:
@@ -16,8 +17,17 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+    with:
+      min_golden_reviewed: ${{ vars.BABEL_RELEASE_MIN_GOLDEN_REVIEWED || '' }}
+
   build-web:
     if: github.ref == 'refs/heads/main'
+    needs: [verify]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -86,7 +96,7 @@ jobs:
 
   build-linux-windows:
     if: github.ref == 'refs/heads/main'
-    needs: [build-web]
+    needs: [verify, build-web]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -175,7 +185,7 @@ jobs:
 
   build-macos:
     if: github.ref == 'refs/heads/main'
-    needs: [build-web]
+    needs: [verify, build-web]
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -284,7 +294,7 @@ jobs:
 
   publish:
     if: github.ref == 'refs/heads/main'
-    needs: [build-web, build-linux-windows, build-macos]
+    needs: [verify, build-web, build-linux-windows, build-macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

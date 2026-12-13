@@ -1,0 +1,84 @@
+# Babel-Compiler Release Notes & Upgrade Guide (Unreleased Draft)
+
+> **Release status**: `VERSION` remains **`v1.8.0`** (the latest published GitHub release and synchronized Homebrew/Scoop manifest version). The current `main` branch contains post-`v1.8.0` development milestones (v1.8.1–v2.2.0 planned improvements) that have **not** been tagged or published as a new release yet. Do not treat this draft as an already-published tag until an explicit `VERSION` bump and gated release run complete.
+
+---
+
+## 1. Breaking & Notable Behavior Changes / 重大行为与兼容性变化
+
+### 1.1 OpenAI Upstream No Longer Falls Back to Compiler Model URL
+- **What changed**: OpenAI Chat (`/v1/chat/completions`) and OpenAI Responses (`/v1/responses`) now enforce the same explicit-upstream rule as Anthropic and Gemini. Babel **never** falls back to the Role-2 compiler model's address when `-upstream-openai` (or shared `upstream_url` / `X-Upstream-BaseURL`) is empty.
+- **Runtime behavior**: Requests without a configured OpenAI upstream explicitly return **HTTP 400** (`未配置 OpenAI 上游`), and `babel doctor -json` reports `openai-chat=需覆盖(-upstream-openai 或 X-Upstream-BaseURL)` instead of the removed `可回退编译地址`.
+- **Upgrade action**: If you previously left `upstream_openai` empty while using the same endpoint for both compilation and forwarding, explicitly save it before upgrading:
+  ```bash
+  cd ~
+  babel -profile main -upstream-openai https://api.openai.com/v1 -save-config
+  ```
+
+### 1.2 Dry-Run Lab Explicit Mode Separation (`active` / `dry_run` / `passthrough`)
+- **What changed**: `POST /api/dry-run/lab` (and `/api/dry-run/session`) now distinguishes ending an experiment from activating live compression:
+  - `action: "start"` → `proxy_mode: "dry_run"`, `experiment_state: "running"` (forwards prompts unchanged while measuring potential savings).
+  - `action: "stop"` → `proxy_mode: "passthrough"`, `experiment_state: "completed"` (true transparent pass-through, zero prompt rewrites).
+  - `action: "enable_compression"` → `proxy_mode: "active"`, `experiment_state: "completed"` (activates live prompt compression).
+  - `action: "reset"` → preserves `proxy_mode`, sets `experiment_state: "idle"`.
+
+### 1.3 Graded Proxy Chain Diagnostics (`POST /api/test/proxy`)
+- **What changed**: Diagnostic probes are decoupled into three explicit endpoints:
+  - `POST /api/test/upstream` — verifies protocol upstream configuration & reachability (auth checked only when an in-memory upstream key is supplied; never borrows the compiler key).
+  - `POST /api/test/compiler` — verifies Role-2 compiler/validator connectivity and credentials.
+  - `POST /api/test/proxy` — returns a graded status (`passed` | `partial` | `failed` | `not_tested`) with per-stage `probe_stages`. When `upstream_api_key` is omitted, `live_upstream_request` is marked `not_tested` and the overall status is `partial` (`本地策略检查通过，尚未完成上游端到端验证`) rather than full pass.
+
+### 1.4 Deterministic `local_only` Strategy Preset
+- Selecting the `local_only` strategy preset disables async LLM warmup and bypasses LLM-generated compile cache entries so traffic strictly executes `<1ms` deterministic local compaction and historical tool-result compaction.
+
+---
+
+## 2. Configuration Compatibility & Policy Precedence / 配置兼容性说明
+
+- Existing `~/.babel_config.json` (and workspace `./babel.config.json`) files remain compatible with no manual migration required. Profiles without a `strategy_preset` field default to `balanced`.
+- Supported presets (`strategy_preset`):
+  - `local_only` (仅本地压缩): `<1ms` deterministic local + tool-result compaction, zero extra compiler LLM spend.
+  - `balanced` (平衡模式, recommended default): local fast path + async warmup + cache reuse + prompt-cache prefix protection (`skip_cache_control=true`) + `auto_repair_literals=true` + `tool_result_distill=epoch`.
+  - `custom` (自定义模式): retains manual fine-grained policy overrides.
+- Effective policy precedence: **CLI flags > `BABEL_PROXY_*` env vars > saved `strategy_preset` > defaults**. `/healthz`, `/api/logs`, and `/api/config` expose `configured_preset`, `effective_policy`, `override_sources`, and `policy_revision`.
+- Custom-port CLI usage: pass `-serve <host:port>` consistently to `babel -serve`, `babel wrap -serve <host:port> -- <client>`, and `babel doctor -serve <host:port> -json` (or set `BABEL_SERVE_ADDR`).
+
+---
+
+## 3. Data Migration, Accounting & Retention Boundaries / 数据结构迁移与生命周期
+
+### 3.1 Upgrading from `savings-v1`
+- Historical `savings-v1` data is loaded compatibly on upgrade without failing startup or discarding prior records.
+- **Important accounting disclosure**: Legacy `v1.8.0` `savings-v1` buckets did not record zero-saving passthrough request denominators, and those historical denominators cannot be reconstructed retroactively. Upgraded windows therefore set `coverage.contains_legacy_v1_data = true` and surface an explicit notice (`包含旧版统计数据，部分历史流量分母不可恢复`) so legacy windows are not misinterpreted as full-denominator post-upgrade metrics.
+
+### 3.2 Reconciled Cost Ledger & Scope Separation
+- **Session vs Ledger scope**: `/healthz` and `/api/logs` expose explicit `session_roi` (`scope: "session"`, strictly matching current-process `metrics.requests_total`) alongside `ledger_roi` (`scope: "ledger"`, persisted cross-restart history).
+- **Complete operating spend**: Independent `ModelCallCompleted` events capture sync compile, async warmup, fallback compile, validator, and reader spend using actual per-model/profile pricing snapshots, separate from manual workbench and Dry-Run spend.
+- **Coverage & persistence health**: `/api/savings` and `/api/ledger` report metering coverage (`total_proxy_requests`, `metered_requests`, `unmetered_requests` including bypass/oversize passthrough, `metering_coverage_pct`, `complete`, `dropped_entries`), and `/healthz` exposes `persistence_health` (`ok` | `degraded` | `error`).
+
+### 3.3 Storage Retention & Deletion Semantics
+| Store | Location / API | Retention / Cap | Deletion Semantics |
+| --- | --- | --- | --- |
+| Live proxy ring buffer | In-memory (`GET /api/logs`) | Current process only | `DELETE /api/logs` clears in-memory live feed only; does not delete audit history or cost ledger |
+| Persistent audit history | `~/.babel_audit_history.json` (`GET /api/history`) | 30 days, 2,000 entries, 16 MiB, always redacted | `DELETE /api/history` clears redacted audit records only; does not erase cost ledger totals |
+| Persistent cost ledger & savings | Local state files (`GET /api/ledger`, `GET /api/savings`) | Raw entries + persistent bucket rollups (`1h` / `24h` / `7d`) | Independent from live log / audit history clears |
+| Disk compile & validation caches | Local cache files | Bounded by `BABEL_CACHE_MAX_BYTES` (default 32 MiB) | Cleared via `babel -clear-cache` or Settings cache clear |
+
+---
+
+## 4. Evaluation, CI & Release Governance / 评测与发布门禁说明
+
+- **Unified Release Pre-Gate**: `.github/workflows/release.yml` now invokes `.github/workflows/ci.yml` (`verify` job) on the exact release commit SHA before `build-web`, `build-linux-windows`, `build-macos`, or `publish` can execute.
+- **Honest Benchmark Human-Review Status**: CI enforces offline regression gates (`babel-eval`, `parity`, `proxy-replay`, `benchmark --enforce-gates`, `benchmark --golden-only --enforce-gates`) and reports `babel-eval benchmark review-status --min-golden-reviewed <N>` explicitly as **informational audit metadata** (`0` by default). Human semantic review sign-off is **not** claimed complete until reviewers complete Golden-200 sign-off and set `BABEL_MIN_GOLDEN_REVIEWED` / `BABEL_RELEASE_MIN_GOLDEN_REVIEWED`.
+
+---
+
+## 5. Release Cutover Checklist / 正式发布核对清单
+
+When cutting the next official release from `main`, apply all steps together in one synchronized release commit:
+
+1. Update `VERSION` from `v1.8.0` to the target semantic version (e.g. `v2.2.0` or `v2.2.0-rc.1`).
+2. Update version fields and archive URLs in `packaging/homebrew/babel-compiler.rb` and `packaging/scoop/babel-compiler.json` (placeholder hashes are replaced automatically in release artifacts by `babel-release -sync-manifests-from`).
+3. Finalize release notes into `.github/RELEASE_NOTES.md` (updating package table filenames to match `VERSION`).
+4. Rebuild embedded UI (`cd web && npm run build`) and verify `go vet ./...`, `go test -race -count=1 ./...` (including `cmd/babel-release` version/manifest/docs alignment tests), and full `babel-eval` gates.
+5. Push to `main` to trigger `.github/workflows/release.yml`, which runs the unified `verify` pre-gate before building, signing, generating `SHA256SUMS`, syncing manifests, and publishing the tag.
