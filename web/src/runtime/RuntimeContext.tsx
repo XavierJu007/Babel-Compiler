@@ -95,20 +95,64 @@ export function extractSnapshotCursor(
   };
 }
 
+export const MAX_RETIRED_INSTANCES = 32;
+
+export function recordRetiredInstance(
+  retired: Set<string>,
+  instanceId: string | null | undefined,
+  maxEntries = MAX_RETIRED_INSTANCES,
+): void {
+  if (!instanceId) return;
+  if (retired.has(instanceId)) {
+    retired.delete(instanceId);
+  }
+  retired.add(instanceId);
+  while (retired.size > maxEntries) {
+    const oldest = retired.values().next().value;
+    if (oldest === undefined) break;
+    retired.delete(oldest);
+  }
+}
+
 export function shouldAcceptSnapshot(
   candidate: SnapshotOrderCursor,
   current: SnapshotOrderCursor | null,
+  retiredInstances?: ReadonlySet<string>,
 ): { accept: boolean; instanceChanged: boolean } {
+  // R5-P2-05: A delayed response from a retired backend instance must NEVER
+  // replace the currently active instance.
+  if (candidate.instanceId !== null && retiredInstances?.has(candidate.instanceId)) {
+    return { accept: false, instanceChanged: false };
+  }
+
   if (!current) {
     return { accept: true, instanceChanged: false };
   }
 
-  // R4-P2-06: Server restart (instance_id changed) resets snapshot_seq; accept immediately.
+  // R4-P2-06 / R5-P2-05: Server restart (instance_id changed to a non-retired instance).
   if (
     candidate.instanceId !== null &&
     current.instanceId !== null &&
     candidate.instanceId !== current.instanceId
   ) {
+    // Reject cross-instance swap if the candidate is strictly older by server clock,
+    // or was started earlier than the active instance's request without a strictly newer
+    // server_time_unix (blocks unseen pre-restart in-flight responses from overwriting B).
+    if (isServerTimestampOlder(candidate.serverTimeUnix ?? undefined, current.serverTimeUnix)) {
+      return { accept: false, instanceChanged: false };
+    }
+    const strictlyNewerServerTime =
+      candidate.serverTimeUnix !== null &&
+      current.serverTimeUnix !== null &&
+      candidate.serverTimeUnix > current.serverTimeUnix;
+    if (
+      !strictlyNewerServerTime &&
+      candidate.startedAt !== null &&
+      current.startedAt !== null &&
+      candidate.startedAt < current.startedAt
+    ) {
+      return { accept: false, instanceChanged: false };
+    }
     return { accept: true, instanceChanged: true };
   }
 
@@ -272,6 +316,7 @@ export function RuntimeProvider({
   const lastAcceptedCursorRef = useRef<SnapshotOrderCursor | null>(
     initialHealth ? extractSnapshotCursor(initialHealth, initialNow) : null,
   );
+  const retiredInstancesRef = useRef<Set<string>>(new Set());
   const healthRef = useRef<HealthResponse | null>(health);
   healthRef.current = health;
   const logsSnapshotRef = useRef<ProxyLogsResponse | null>(logsSnapshot);
@@ -291,18 +336,31 @@ export function RuntimeProvider({
       if (controller.signal.aborted || seq !== seqRef.current) return false;
       const wasOffline = connectionRef.current === 'offline';
       const candidate = extractSnapshotCursor(data, startedAt);
-      // A-P2-07 / R4-P2-06: Single acceptance authority — order by instance_id + snapshot_seq,
-      // falling back to server_time_unix and request-start startedAt when snapshot_seq is absent.
+      const prevCursor = lastAcceptedCursorRef.current;
+      // A-P2-07 / R4-P2-06 / R5-P2-05: Single acceptance authority — reject retired instances,
+      // order within an instance by snapshot_seq, and prevent retired-instance swap-back.
       const decision = wasOffline
-        ? { accept: true, instanceChanged: false }
-        : shouldAcceptSnapshot(candidate, lastAcceptedCursorRef.current);
+        ? candidate.instanceId !== null && retiredInstancesRef.current.has(candidate.instanceId)
+          ? { accept: false, instanceChanged: false }
+          : {
+              accept: true,
+              instanceChanged:
+                prevCursor !== null &&
+                prevCursor.instanceId !== null &&
+                candidate.instanceId !== null &&
+                candidate.instanceId !== prevCursor.instanceId,
+            }
+        : shouldAcceptSnapshot(candidate, prevCursor, retiredInstancesRef.current);
       if (!decision.accept) {
         return false;
+      }
+      if (decision.instanceChanged && prevCursor?.instanceId) {
+        recordRetiredInstance(retiredInstancesRef.current, prevCursor.instanceId);
       }
       const receivedAt = Date.now();
       const nextConn = deriveConnectionFromHealth(data);
       lastAcceptedCursorRef.current = advanceSnapshotCursor(
-        lastAcceptedCursorRef.current,
+        prevCursor,
         candidate,
         wasOffline || decision.instanceChanged,
       );
@@ -351,7 +409,8 @@ export function RuntimeProvider({
     const effectiveStartedAt =
       typeof startedAt === 'number' && Number.isFinite(startedAt) ? startedAt : Date.now();
     const candidate = extractSnapshotCursor(snapshot, effectiveStartedAt);
-    const decision = shouldAcceptSnapshot(candidate, lastAcceptedCursorRef.current);
+    const prevCursor = lastAcceptedCursorRef.current;
+    const decision = shouldAcceptSnapshot(candidate, prevCursor, retiredInstancesRef.current);
     if (!decision.accept) {
       return false;
     }
@@ -436,9 +495,12 @@ export function RuntimeProvider({
           cache: { entries: 0, bytes: 0 },
         };
 
+    if (decision.instanceChanged && prevCursor?.instanceId) {
+      recordRetiredInstance(retiredInstancesRef.current, prevCursor.instanceId);
+    }
     const receivedAt = Date.now();
     lastAcceptedCursorRef.current = advanceSnapshotCursor(
-      lastAcceptedCursorRef.current,
+      prevCursor,
       candidate,
       decision.instanceChanged,
     );

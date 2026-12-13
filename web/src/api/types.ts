@@ -262,7 +262,7 @@ export interface TestProxyRequest {
 export interface ValidationAttempt {
   attempt: number;
   method: string;
-  status: 'passed' | 'failed' | 'repaired' | 'reused_rejection' | string;
+  status: 'passed' | 'failed' | 'repaired' | 'reused_validation' | 'reused_rejection' | string;
   duration_ms?: number;
   detail?: string;
   issues?: string[];

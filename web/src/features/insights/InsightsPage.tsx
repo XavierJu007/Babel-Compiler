@@ -144,15 +144,16 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
       compiler_cost_ratio_pct: grossSaved > 0 ? ((compCost + valCost) / grossSaved) * 100 : 0,
       upstream_cache_saved_usd: clampNonNegative(roi?.upstream_cache_saved_usd),
       metering_precision: roi?.metering_precision || roi?.measurement_kind || 'estimated',
+      metering_quality: roi?.metering_quality,
       pricing_snapshot_applied: Boolean(roi?.pricing_snapshot_basis === 'request_time_ledger'),
       pricing_configured: pricingConfigured,
       currency: 'USD',
     };
   }, [consumerUsdPer1M, proxyActual.saved_tokens, proxyActual.total_orig_tokens, roi, series?.net_savings]);
 
-  // R4-P2-13: Render the flow bar on ONE consistent counterfactual basis (local original vs
-  // local estimated-after / saved tokens) so provider-reported total_sent_tokens never
-  // collapses positive estimated savings to a 0% green bar.
+  // R4-P2-13 / R5-P2-06: Render the flow bar on ONE consistent counterfactual basis (local original vs
+  // local estimated-after / saved tokens) so aggregate total_sent_tokens never collapses positive
+  // estimated savings to a 0% green bar, while labeling total_sent_tokens truthfully by provenance.
   const estimatedOrigTokens = clampNonNegative(proxyActual.total_orig_tokens);
   const estimatedSavedTokens = Math.min(estimatedOrigTokens, clampNonNegative(proxyActual.saved_tokens));
   const estimatedAfterTokens = Math.max(0, estimatedOrigTokens - estimatedSavedTokens);
@@ -161,9 +162,24 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
       ? Math.max(0, Math.min(100, (estimatedSavedTokens / estimatedOrigTokens) * 100))
       : 0;
   const remainingWidthPct = estimatedOrigTokens > 0 ? Math.max(0, 100 - savedWidthPct) : 0;
-  const providerReportedSentTokens = clampNonNegative(proxyActual.total_sent_tokens);
-  const hasSeparateProviderSent =
-    estimatedOrigTokens > 0 && providerReportedSentTokens !== estimatedAfterTokens;
+  const totalSentTokens = clampNonNegative(proxyActual.total_sent_tokens);
+  const hasSeparateSentSummary =
+    estimatedOrigTokens > 0 && totalSentTokens !== estimatedAfterTokens;
+  const sentMeteringSource = String(netSavings.metering_quality?.sent || '').toLowerCase();
+  const exactMeteredRequests = series?.breakdowns?.by_metering?.exact_requests ?? 0;
+  const estimatedMeteredRequests = series?.breakdowns?.by_metering?.estimated_requests ?? 0;
+  const isPureProviderSent =
+    sentMeteringSource === 'provider' && estimatedMeteredRequests === 0;
+  const isMixedSentSources =
+    !isPureProviderSent &&
+    (sentMeteringSource === 'provider' ||
+      exactMeteredRequests > 0 ||
+      String(netSavings.metering_precision || '').toLowerCase() === 'mixed');
+  const sentTokensSourceKind = isPureProviderSent
+    ? 'provider'
+    : isMixedSentSources
+      ? 'mixed'
+      : 'estimated';
 
   // R4-P2-04: Surface dropped detail counts across requests, model calls, and workbench records.
   const reqDetailDropped = Math.max(
@@ -391,12 +407,17 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
             title={`估算口径节省 ${formatExactTokens(proxyActual.saved_tokens)} tokens (${savedWidthPct.toFixed(1)}%)`}
           />
         </div>
-        {hasSeparateProviderSent && (
+        {hasSeparateSentSummary && (
           <div
             data-testid="insights-provider-sent-tokens"
+            data-sent-source={sentTokensSourceKind}
             className="font-mono text-xs text-[var(--text-muted)] tabular-nums"
           >
-            上游实报发送：{formatExactTokens(providerReportedSentTokens)} tokens（上游计费口径，与本地估算口径独立展示）
+            {isPureProviderSent
+              ? `上游实报发送：${formatExactTokens(totalSentTokens)} tokens（上游实报计费口径，与本地估算口径独立展示）`
+              : isMixedSentSources
+                ? `实发 Token（含本地估算）：${formatExactTokens(totalSentTokens)} tokens（窗口内混合计量来源汇总，与上方纯估算口径独立展示）`
+                : `实发 Token（本地估算）：${formatExactTokens(totalSentTokens)} tokens（窗口内本地计量汇总，与上方反事实估算口径独立展示）`}
           </div>
         )}
         {series?.note && <p className="m-0 text-xs text-[var(--text-muted)]">{series.note}</p>}
