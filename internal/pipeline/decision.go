@@ -117,7 +117,11 @@ func BuildWhyAdopted(d CompressionDecision) []string {
 		case telemetry.ReasonAdoptedLLM:
 			bullets = append(bullets, "编译模型完成高密度语义压缩并缩短有效 Token")
 		case telemetry.ReasonDryRun:
-			bullets = append(bullets, "Dry-Run 实验测算有效，实际仍原样转发原文至上游")
+			if d.CompressionSource == "local" || d.Strategy == StrategyLocalFast || d.Strategy == StrategyLocalToolSchema || d.Strategy == StrategyDistill {
+				bullets = append(bullets, "Dry-Run 实验测算：本地确定性无损压缩（<1ms）有效，实际仍原样转发原文至上游")
+			} else {
+				bullets = append(bullets, "Dry-Run 实验测算有效，实际仍原样转发原文至上游")
+			}
 		}
 		if d.Validation.Status == "passed" || d.Validation.Method == "local_fast" || d.Validation.Method == "local_checks" {
 			bullets = append(bullets, "技术字面量、数值约束与模态极性校验一致")

@@ -295,8 +295,8 @@ func (e *RequestCompleted) Normalize() {
 		case ReasonAdoptedLLM, ReasonAdoptedCache:
 			e.CompressionSource = "llm"
 		default:
-			if e.SavedTokens > 0 && e.Mode == "live" {
-				if strings.Contains(strings.ToLower(e.Strategy), "local") || e.Outcome == "local_fast" {
+			if e.SavedTokens > 0 && (e.Mode == "live" || e.Mode == "dry_run") {
+				if strings.Contains(strings.ToLower(e.Strategy), "local") || e.Outcome == "local_fast" || e.LocalFastSavedTokens > 0 {
 					e.CompressionSource = "local"
 				} else {
 					e.CompressionSource = "llm"

@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -65,5 +66,56 @@ func TestResolveDecisionAndStageTrace(t *testing.T) {
 	})
 	if timeout.Mutated || timeout.SavedTokens != 0 || timeout.Reason != telemetry.ReasonBudgetTimeout {
 		t.Fatalf("budget timeout failed to clear savings: %+v", timeout)
+	}
+
+	// Local-fast live adoption must use deterministic local rationale, never LLM rationale.
+	localDec := ResolveDecision(RequestSummaryInput{
+		Mutated:        true,
+		HasBlocks:      true,
+		OriginalTokens: 1000,
+		SentTokens:     700,
+		SavedTokens:    300,
+		LocalFastSaved: 300,
+		UsedLocal:      true,
+		Validation:     verification.NewResult("passed", "local_fast"),
+	})
+	if localDec.Outcome != OutcomeLocalFast || localDec.Reason != telemetry.ReasonAdoptedLocal || localDec.CompressionSource != "local" {
+		t.Fatalf("unexpected local_fast decision: %+v", localDec)
+	}
+	if len(localDec.WhyAdopted) == 0 || !strings.Contains(localDec.WhyAdopted[0], "本地无损压缩") || strings.Contains(localDec.WhyAdopted[0], "编译模型完成高密度语义压缩") {
+		t.Fatalf("unexpected local_fast WhyAdopted: %+v", localDec.WhyAdopted)
+	}
+
+	// LLM adoption retains LLM semantic compression rationale.
+	llmDec := ResolveDecision(RequestSummaryInput{
+		Mutated:            true,
+		HasBlocks:          true,
+		OriginalTokens:     1000,
+		SentTokens:         600,
+		SavedTokens:        400,
+		UsedLLM:            true,
+		CompilerConfigured: true,
+		Validation:         verification.NewResult("passed", "local_checks"),
+	})
+	if llmDec.Outcome != OutcomeAdopted || llmDec.Reason != telemetry.ReasonAdoptedLLM || len(llmDec.WhyAdopted) == 0 || !strings.Contains(llmDec.WhyAdopted[0], "编译模型完成高密度语义压缩") {
+		t.Fatalf("unexpected llm_compile decision/WhyAdopted: %+v", llmDec)
+	}
+
+	// Dry-run local_fast preserves local CompressionSource and local dry-run rationale.
+	dryLocal := ResolveDecision(RequestSummaryInput{
+		DryRun:         true,
+		HasBlocks:      true,
+		OriginalTokens: 1000,
+		SentTokens:     1000,
+		SavedTokens:    300,
+		LocalFastSaved: 300,
+		UsedLocal:      true,
+		Validation:     verification.NewResult("passed", "local_fast"),
+	})
+	if dryLocal.Outcome != OutcomeDryRunHit || dryLocal.Strategy != StrategyLocalFast || dryLocal.CompressionSource != "local" || dryLocal.LocalFastSaved != 300 {
+		t.Fatalf("unexpected dry-run local_fast decision: %+v", dryLocal)
+	}
+	if len(dryLocal.WhyAdopted) == 0 || !strings.Contains(dryLocal.WhyAdopted[0], "Dry-Run") || !strings.Contains(dryLocal.WhyAdopted[0], "本地") {
+		t.Fatalf("unexpected dry-run local_fast WhyAdopted: %+v", dryLocal.WhyAdopted)
 	}
 }

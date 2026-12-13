@@ -769,3 +769,163 @@ func TestAuditV2_Verifier15_TestProxyRejectsEnvSecretRef(t *testing.T) {
 		t.Fatalf("expected zero upstream calls when env:VAR is rejected, got %d", upstreamHits.Load())
 	}
 }
+
+func TestAuditV2_LiveQA_LocalFastWhyAdoptedAndDryRunLabComparison(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	proxyPolicyMu.Lock()
+	proxyLocalFastPath = true
+	proxySkipNonProse = true
+	proxyPolicyMu.Unlock()
+
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"msg_qa","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":120,"output_tokens":4}}`))
+	}))
+	defer upstreamSrv.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "qa",
+		Profiles: map[string]Profile{
+			"qa": {
+				Name:                  "qa",
+				UpstreamAnthropic:     upstreamSrv.URL,
+				TokenEncoding:         "cl100k_base",
+				ConsumerInputUSDPer1M: 3.0,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pretty-printed pure JSON triggers the isNonProsePayload -> tryProxyLocalFastCompress path.
+	var jb strings.Builder
+	jb.WriteString("{\n")
+	for i := 0; i < 8; i++ {
+		jb.WriteString("    \"endpoint_configuration_item_")
+		jb.WriteByte(byte('0' + i))
+		jb.WriteString("\": {\n        \"status\": \"active\",\n        \"region\": \"us-west-2\",\n        \"retries\": 3\n    },\n")
+	}
+	jb.WriteString("    \"version\": \"2.1.0\"\n}")
+	prettyJSON := jb.String()
+
+	mux := newServerMux()
+
+	// 1. Live local_fast request: WhyAdopted must truthfully describe deterministic local compression (NOT LLM).
+	liveBody, _ := json.Marshal(map[string]any{
+		"model":      "claude-sonnet-4-5",
+		"max_tokens": 32,
+		"system":     prettyJSON,
+		"messages":   []map[string]string{{"role": "user", "content": "summarize"}},
+	})
+	liveReq := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(liveBody))
+	liveReq.Header.Set("Content-Type", "application/json")
+	liveReq.Header.Set("x-api-key", "anth-key")
+	liveReq.Header.Set("User-Agent", "claude-cli/1.0.24")
+	liveRec := httptest.NewRecorder()
+	mux.ServeHTTP(liveRec, liveReq)
+	if liveRec.Code != http.StatusOK {
+		t.Fatalf("live local_fast request failed: %d %s", liveRec.Code, liveRec.Body.String())
+	}
+	if got := liveRec.Header().Get("X-Babel-Status"); got != "adopted" {
+		t.Fatalf("expected X-Babel-Status=adopted, got %q", got)
+	}
+
+	logsRec := httptest.NewRecorder()
+	mux.ServeHTTP(logsRec, httptest.NewRequest(http.MethodGet, "/api/logs?protocol=anthropic", nil))
+	var logsOut struct {
+		Logs []ProxyLog `json:"logs"`
+	}
+	if err := json.Unmarshal(logsRec.Body.Bytes(), &logsOut); err != nil || len(logsOut.Logs) == 0 {
+		t.Fatalf("decode live /api/logs failed: len=%d err=%v", len(logsOut.Logs), err)
+	}
+	liveLog := logsOut.Logs[0]
+	if liveLog.Decision != "local_fast" {
+		t.Fatalf("expected live log Decision=local_fast, got %q", liveLog.Decision)
+	}
+	if liveLog.ReasonCode != telemetry.ReasonAdoptedLocal {
+		t.Fatalf("expected live local_fast ReasonCode=%q, got %q", telemetry.ReasonAdoptedLocal, liveLog.ReasonCode)
+	}
+	if len(liveLog.WhyAdopted) == 0 || !strings.Contains(liveLog.WhyAdopted[0], "本地无损压缩") || strings.Contains(liveLog.WhyAdopted[0], "编译模型完成高密度语义压缩") {
+		t.Fatalf("live local_fast WhyAdopted[0] inaccurate: %+v", liveLog.WhyAdopted)
+	}
+	foundLocalStageOK := false
+	for _, st := range liveLog.Stages {
+		if st.Name == "local_compress" && st.Status == "ok" {
+			foundLocalStageOK = true
+			break
+		}
+	}
+	if !foundLocalStageOK {
+		t.Fatalf("expected local_compress stage status=ok for live local_fast, got %+v", liveLog.Stages)
+	}
+
+	// Capture live realized savings before Dry-Run to prove Dry-Run never contaminates realized totals.
+	beforeBreakRec := httptest.NewRecorder()
+	mux.ServeHTTP(beforeBreakRec, httptest.NewRequest(http.MethodGet, "/api/savings?range=1h", nil))
+	if beforeBreakRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/savings failed: %d %s", beforeBreakRec.Code, beforeBreakRec.Body.String())
+	}
+	var beforeBreak telemetry.LedgerReport
+	if err := json.Unmarshal(beforeBreakRec.Body.Bytes(), &beforeBreak); err != nil {
+		t.Fatalf("decode pre-dry-run breakdown: %v", err)
+	}
+	if beforeBreak.ProxyActual.SavedTokens <= 0 {
+		t.Fatalf("expected positive live local_fast realized savings, got %+v", beforeBreak.ProxyActual)
+	}
+
+	// 2. Dry-Run Lab with local_fast request: local_only strategy row must report accurate >0% savings,
+	// while realized ProxyActual savings stay strictly unchanged.
+	startRec := httptest.NewRecorder()
+	mux.ServeHTTP(startRec, httptest.NewRequest(http.MethodPost, "/api/dry-run/lab", strings.NewReader(`{"action":"start"}`)))
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("start dry-run lab failed: %d %s", startRec.Code, startRec.Body.String())
+	}
+
+	dryReq := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(liveBody))
+	dryReq.Header.Set("Content-Type", "application/json")
+	dryReq.Header.Set("x-api-key", "anth-key")
+	dryReq.Header.Set("User-Agent", "claude-cli/1.0.24")
+	dryRec := httptest.NewRecorder()
+	mux.ServeHTTP(dryRec, dryReq)
+	if dryRec.Code != http.StatusOK {
+		t.Fatalf("dry-run local_fast request failed: %d %s", dryRec.Code, dryRec.Body.String())
+	}
+
+	labRec := httptest.NewRecorder()
+	mux.ServeHTTP(labRec, httptest.NewRequest(http.MethodGet, "/api/dry-run/lab", nil))
+	var labState telemetry.DryRunLabState
+	if err := json.Unmarshal(labRec.Body.Bytes(), &labState); err != nil {
+		t.Fatalf("decode /api/dry-run/lab: %v", err)
+	}
+	if labState.ObservedRequests != 1 || labState.PotentialSavedTokens <= 0 || len(labState.StrategyComparison) < 1 {
+		t.Fatalf("unexpected DryRunLabState: %+v", labState)
+	}
+	localRow := labState.StrategyComparison[0]
+	if localRow.Strategy != "local_only" || localRow.PotentialSavedTokens != labState.PotentialSavedTokens || localRow.PotentialSavingsRatePct <= 0 {
+		t.Fatalf("expected Dry-Run Lab local_only row to reflect local_fast dry-run savings (want=%d, >0%%), got %+v",
+			labState.PotentialSavedTokens, localRow)
+	}
+	if len(labState.RecentSamples) != 1 || labState.RecentSamples[0].LocalSavedTokens != labState.PotentialSavedTokens {
+		t.Fatalf("expected Dry-Run Lab sample LocalSavedTokens=%d, got %+v", labState.PotentialSavedTokens, labState.RecentSamples)
+	}
+
+	afterBreakRec := httptest.NewRecorder()
+	mux.ServeHTTP(afterBreakRec, httptest.NewRequest(http.MethodGet, "/api/savings?range=1h", nil))
+	if afterBreakRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/savings post-dry-run failed: %d %s", afterBreakRec.Code, afterBreakRec.Body.String())
+	}
+	var afterBreak telemetry.LedgerReport
+	if err := json.Unmarshal(afterBreakRec.Body.Bytes(), &afterBreak); err != nil {
+		t.Fatalf("decode post-dry-run breakdown: %v", err)
+	}
+	if afterBreak.ProxyActual.SavedTokens != beforeBreak.ProxyActual.SavedTokens {
+		t.Fatalf("dry-run local_fast contaminated realized ProxyActual savings: before=%d after=%d",
+			beforeBreak.ProxyActual.SavedTokens, afterBreak.ProxyActual.SavedTokens)
+	}
+	if afterBreak.DryRunPotential.PotentialSavedTokens != labState.PotentialSavedTokens {
+		t.Fatalf("expected DryRunPotential.PotentialSavedTokens=%d, got %d",
+			labState.PotentialSavedTokens, afterBreak.DryRunPotential.PotentialSavedTokens)
+	}
+}

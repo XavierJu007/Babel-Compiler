@@ -824,7 +824,6 @@ func translateToolResultBlockWithMode(ctx context.Context, protocol, role, text 
 	}
 	compacted := !dryRun
 	proxyMetrics.localFastTotal.Add(1)
-	recordRequestLocalFast(ctx, origTok-compTok)
 	// Repeated historical tool outputs already compacted and logged on an earlier
 	// turn reuse the memoized result in <1ms without re-flooding proxyLogs.
 	if memoHit {
@@ -946,7 +945,7 @@ func prepareAndFastTranslateMessageBlock(ctx context.Context, protocol, role, te
 				"Dry-Run 观察模式：非散文/JSON 本地无损压缩可省 Token，实际已原样转发原文",
 				dryRun,
 			); ok {
-				return proxyBlockResult{compiled: compiled, logID: logID, origTok: origTok, compTok: compTok}, nil, true
+				return proxyBlockResult{compiled: compiled, logID: logID, origTok: origTok, compTok: compTok, localFast: true}, nil, true
 			}
 		}
 		return proxyBlockResult{compiled: text, origTok: origTok, compTok: origTok}, nil, true
@@ -970,7 +969,7 @@ func prepareAndFastTranslateMessageBlock(ctx context.Context, protocol, role, te
 					dryRun,
 					origTok, hasPrecomputed, preSkipMask, preFMEnd, preJSONSpans,
 				); ok {
-					return proxyBlockResult{compiled: compiled, logID: logID, origTok: origTok, compTok: compTok}, nil, true
+					return proxyBlockResult{compiled: compiled, logID: logID, origTok: origTok, compTok: compTok, localFast: true}, nil, true
 				}
 			}
 			logID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
@@ -1068,8 +1067,7 @@ func prepareAndFastTranslateMessageBlock(ctx context.Context, protocol, role, te
 				dryRun,
 				origTok, hasPrecomputed, preSkipMask, preFMEnd, preJSONSpans,
 			); ok {
-				recordRequestLocalFast(ctx, origTok-compTok)
-				return proxyBlockResult{compiled: compiled, logID: logID, origTok: origTok, compTok: compTok}, nil, true
+				return proxyBlockResult{compiled: compiled, logID: logID, origTok: origTok, compTok: compTok, localFast: true}, nil, true
 			}
 		}
 		return proxyBlockResult{compiled: text, origTok: origTok, compTok: origTok}, nil, true
@@ -1092,8 +1090,7 @@ func prepareAndFastTranslateMessageBlock(ctx context.Context, protocol, role, te
 				dryRun,
 				origTok, hasPrecomputed, preSkipMask, preFMEnd, preJSONSpans,
 			); ok {
-				recordRequestLocalFast(ctx, origTok-compTok)
-				return proxyBlockResult{compiled: compiled, logID: logID, origTok: origTok, compTok: compTok}, nil, true
+				return proxyBlockResult{compiled: compiled, logID: logID, origTok: origTok, compTok: compTok, localFast: true}, nil, true
 			}
 		}
 		logID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
@@ -1154,8 +1151,7 @@ func prepareAndFastTranslateMessageBlock(ctx context.Context, protocol, role, te
 				dryRun,
 				origTok, hasPrecomputed, preSkipMask, preFMEnd, preJSONSpans,
 			); ok {
-				recordRequestLocalFast(ctx, origTok-compTok)
-				return proxyBlockResult{compiled: compiled, logID: logID, origTok: origTok, compTok: compTok}, nil, true
+				return proxyBlockResult{compiled: compiled, logID: logID, origTok: origTok, compTok: compTok, localFast: true}, nil, true
 			}
 		}
 		logID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
@@ -1364,7 +1360,7 @@ func finishSyncTranslateMessageBlock(ctx context.Context, s *proxySyncCompileSta
 					dryRun,
 					origTok, hasPrecomputed, preSkipMask, preFMEnd, preJSONSpans,
 				); ok {
-					return proxyBlockResult{compiled: compiled, logID: logID, origTok: origTok, compTok: compTok}
+					return proxyBlockResult{compiled: compiled, logID: logID, origTok: origTok, compTok: compTok, localFast: true}
 				}
 			}
 			return proxyBlockResult{compiled: text, origTok: origTok, compTok: origTok}
@@ -1632,6 +1628,7 @@ type proxyBlockResult struct {
 	logID         string
 	origTok       int
 	compTok       int
+	localFast     bool
 	toolCompacted bool
 	toolDistilled bool
 }
@@ -1709,6 +1706,7 @@ func translatePrecompiledToolResultBlock(protocol string, b proxyTextBlock, p Pr
 		logID:         logID,
 		origTok:       origTok,
 		compTok:       compTok,
+		localFast:     true,
 		toolCompacted: !dryRun,
 		toolDistilled: b.precompiledDistilled && !dryRun,
 	}
@@ -1736,11 +1734,14 @@ func runProxyBlockTranslationsWithPolicy(ctx context.Context, protocol string, b
 				results[0] = proxyBlockResult{compiled: b.text, origTok: tok, compTok: tok}
 			} else {
 				comp, id, oTok, cTok, compacted, distilled := translateToolResultBlockWithMode(ctx, protocol, b.role, b.text, p, dialect, domains, b.reqKeywords, b.distillMode, dryRun)
-				results[0] = proxyBlockResult{compiled: comp, logID: id, origTok: oTok, compTok: cTok, toolCompacted: compacted, toolDistilled: distilled}
+				results[0] = proxyBlockResult{compiled: comp, logID: id, origTok: oTok, compTok: cTok, localFast: comp != b.text && cTok < oTok, toolCompacted: compacted, toolDistilled: distilled}
 			}
 		} else {
-			comp, id, oTok, cTok := translateMessageBlockWithPolicy(ctx, protocol, b.role, b.text, p, dialect, b.reqKeywords, domains, preloadedCfg, dryRun, autoRepairLiterals, b.minRunes)
-			results[0] = proxyBlockResult{compiled: comp, logID: id, origTok: oTok, compTok: cTok}
+			res, syncState, done := prepareAndFastTranslateMessageBlock(ctx, protocol, b.role, b.text, p, dialect, b.reqKeywords, domains, preloadedCfg, dryRun, autoRepairLiterals, b.minRunes)
+			if !done {
+				res = finishSyncTranslateMessageBlock(ctx, syncState)
+			}
+			results[0] = res
 		}
 		return results, ctx == nil || ctx.Err() == nil
 	}
@@ -1767,7 +1768,7 @@ func runProxyBlockTranslationsWithPolicy(ctx context.Context, protocol string, b
 				results[i] = proxyBlockResult{compiled: b.text, origTok: tok, compTok: tok}
 			} else {
 				comp, id, oTok, cTok, compacted, distilled := translateToolResultBlockWithMode(ctx, protocol, b.role, b.text, p, dialect, domains, b.reqKeywords, b.distillMode, dryRun)
-				results[i] = proxyBlockResult{compiled: comp, logID: id, origTok: oTok, compTok: cTok, toolCompacted: compacted, toolDistilled: distilled}
+				results[i] = proxyBlockResult{compiled: comp, logID: id, origTok: oTok, compTok: cTok, localFast: comp != b.text && cTok < oTok, toolCompacted: compacted, toolDistilled: distilled}
 			}
 			continue
 		}
@@ -1870,6 +1871,9 @@ func compileProxyBlocksWithPolicy(ctx context.Context, protocol string, blocks [
 			saved := r.origTok - r.compTok
 			*origTokens += r.origTok
 			*savedTokens += saved
+			if r.localFast {
+				recordRequestLocalFast(ctx, saved)
+			}
 			if !dryRun {
 				if r.toolCompacted {
 					toolCompactedCount++
@@ -2478,6 +2482,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		mutated = false
 		origTokens = 0
 		savedTokens = 0
+		localFastSavedEst = 0
 		pendingToolCompacted = 0
 		pendingToolDistilled = 0
 		pendingRoleSavings = nil
@@ -2620,6 +2625,10 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			} else if !dryRun && mutated && upOK && savedTokens > 0 {
 				evtSaved = int64(savedTokens)
 			}
+			evtLocalFastSaved := int64(0)
+			if upOK && localFastSavedEst > 0 {
+				evtLocalFastSaved = int64(localFastSavedEst)
+			}
 			evtSent := int64(reqOrigTokens)
 			if !dryRun && upOK && evtSaved > 0 && int64(reqOrigTokens) >= evtSaved {
 				evtSent = int64(reqOrigTokens) - evtSaved
@@ -2651,7 +2660,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				OriginalTokens:              int64(reqOrigTokens),
 				SentTokens:                  evtSent,
 				SavedTokens:                 evtSaved,
-				LocalFastSavedTokens:        int64(localFastSavedEst),
+				LocalFastSavedTokens:        evtLocalFastSaved,
 				UpstreamPromptTokens:        int64(realUsage.PromptTokens),
 				UpstreamCachedTokens:        int64(realUsage.CachedTokens),
 				UpstreamCacheCreationTokens: int64(realUsage.CacheCreationTokens),
