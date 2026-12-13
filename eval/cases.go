@@ -14,3 +14,6 @@ var ProxySessions []byte
 
 //go:embed benchmark_v1.jsonl
 var BenchmarkV1 []byte
+
+//go:embed golden_200_ids.json
+var Golden200IDs []byte

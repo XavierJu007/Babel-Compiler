@@ -77,7 +77,9 @@ func TestBabelEvalCLIDispatchAndHelp(t *testing.T) {
 		{name: "parity_offline", args: []string{"parity"}, operation: "parity_offline_check"},
 		{name: "benchmark_verify_only", args: []string{"benchmark", "--verify-only"}, operation: "benchmark_verify_only"},
 		{name: "benchmark_review_status", args: []string{"benchmark", "review-status"}, operation: "benchmark_review_status"},
+		{name: "benchmark_review_status_golden", args: []string{"benchmark", "review-status", "--golden-only"}, operation: "benchmark_review_status"},
 		{name: "benchmark_offline_slice", args: []string{"benchmark", "--limit", "16"}, operation: "benchmark_offline_abcd"},
+		{name: "benchmark_proxy_e2e_offline", args: []string{"benchmark", "--mode", "proxy-e2e", "--limit", "8"}, operation: "benchmark_proxy_e2e_offline"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			code, stdout, stderr := runBabelEvalCLI(t, tc.args...)
@@ -117,6 +119,7 @@ func TestBabelEvalCLIFlagValidationAndErrorPaths(t *testing.T) {
 		{name: "report_missing_output_flag", args: []string{"report", "run.jsonl"}, wantStderr: "report requires one input file and -output"},
 		{name: "report_missing_input_file", args: []string{"report", filepath.Join(outDir, "missing.jsonl"), "-output", filepath.Join(outDir, "report.html")}, wantStderr: "report error:"},
 		{name: "benchmark_invalid_arm", args: []string{"benchmark", "--arms", "Z"}, wantStderr: "unsupported arm"},
+		{name: "benchmark_invalid_mode", args: []string{"benchmark", "--mode", "invalid"}, wantStderr: "--mode must be"},
 		{name: "benchmark_unknown_scenario", args: []string{"benchmark", "--scenario", "nonexistent"}, wantStderr: "unknown --scenario"},
 		{name: "benchmark_offline_rejects_endpoint", args: []string{"benchmark", "--endpoint", "http://127.0.0.1:8080"}, wantStderr: "requires explicit --live"},
 	}
@@ -165,7 +168,9 @@ func TestBabelEvalBenchmarkEnforceGatesAndMarkdown(t *testing.T) {
 	for _, want := range []string{
 		"babel-benchmark-v1.0.0",
 		"offline_rubric_only",
-		"0 / 1000",
+		"Human Review Coverage",
+		"/ 1000",
+		"Paired A vs D Confusion Matrix",
 		"Regression Gates (PASS)",
 	} {
 		if !strings.Contains(stdout, want) {
