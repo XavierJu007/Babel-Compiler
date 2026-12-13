@@ -200,6 +200,17 @@ func (l *DryRunLab) Reset(now time.Time) {
 	l.mu.Unlock()
 }
 
+// ActiveExperimentID returns the current running Dry-Run experiment session ID,
+// or empty string when no experiment is actively running.
+func (l *DryRunLab) ActiveExperimentID() string {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if !l.active || l.experimentState != ExperimentRunning {
+		return ""
+	}
+	return l.sessionID
+}
+
 // Stop ends the active Dry-Run experiment while keeping the final snapshot inspectable
 // and transitions experiment_state to completed (caller sets ProxyMode to passthrough or active).
 func (l *DryRunLab) Stop(now time.Time) {
@@ -217,7 +228,8 @@ func (l *DryRunLab) Stop(now time.Time) {
 
 func (l *DryRunLab) OnCompileCompleted(_ CompileCompleted) {}
 
-// OnModelCallCompleted captures Dry-Run compiler/validator spend directly from actual model calls.
+// OnModelCallCompleted captures Dry-Run compiler/validator spend directly from actual model calls,
+// strictly isolating active experiments from late async spend belonging to previous or completed runs.
 func (l *DryRunLab) OnModelCallCompleted(evt ModelCallCompleted) {
 	if evt.Purpose != PurposeDryRunCompile {
 		return
@@ -228,6 +240,12 @@ func (l *DryRunLab) OnModelCallCompleted(evt ModelCallCompleted) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if !l.active || l.experimentState != ExperimentRunning {
+		return
+	}
+	if evt.DryRunExperimentID != "" && evt.DryRunExperimentID != l.sessionID {
+		return
+	}
 	if evt.CallID != "" {
 		if l.seenDryRunCallIDs == nil {
 			l.seenDryRunCallIDs = make(map[string]struct{})
@@ -240,7 +258,8 @@ func (l *DryRunLab) OnModelCallCompleted(evt ModelCallCompleted) {
 	l.estimatedCompilerCostUSD += evt.CostUSD
 }
 
-// OnRequestCompleted records dry-run observations into the experiment session.
+// OnRequestCompleted records dry-run observations into the active experiment session,
+// rejecting events that belong to another experiment or arrive after an experiment completed.
 func (l *DryRunLab) OnRequestCompleted(evt RequestCompleted) {
 	if evt.Mode != "dry_run" {
 		return
@@ -253,15 +272,24 @@ func (l *DryRunLab) OnRequestCompleted(evt RequestCompleted) {
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.sessionID == "" {
-		l.sessionID = fmt.Sprintf("dr-%d-%d", now.Unix(), l.seq.Add(1))
-		l.startedAt = now
+	if l.experimentState == ExperimentCompleted {
+		return
 	}
-	if !l.active && l.stoppedAt.IsZero() {
-		l.active = true
-		l.experimentState = ExperimentRunning
-		if l.proxyMode == "" {
-			l.proxyMode = ProxyModeDryRun
+	if evt.DryRunExperimentID != "" {
+		if !l.active || l.experimentState != ExperimentRunning || evt.DryRunExperimentID != l.sessionID {
+			return
+		}
+	} else {
+		if l.sessionID == "" && l.stoppedAt.IsZero() {
+			l.sessionID = fmt.Sprintf("dr-%d-%d", now.Unix(), l.seq.Add(1))
+			l.startedAt = now
+			l.active = true
+			l.experimentState = ExperimentRunning
+			if l.proxyMode == "" {
+				l.proxyMode = ProxyModeDryRun
+			}
+		} else if !l.active || l.experimentState != ExperimentRunning {
+			return
 		}
 	}
 

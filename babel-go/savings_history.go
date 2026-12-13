@@ -39,6 +39,7 @@ type savingsBucket struct {
 	CompilerCostUSD       float64 `json:"compiler_cost_usd,omitempty"`
 	ValidatorCostUSD      float64 `json:"validator_cost_usd,omitempty"`
 	NetSavedUSD           float64 `json:"net_saved_usd,omitempty"`
+	LegacyV1              bool    `json:"legacy_v1,omitempty"`
 }
 
 type savingsStore struct {
@@ -169,18 +170,25 @@ func (s *savingsStore) pruneLocked(cutoffMinute int64) {
 			delete(s.buckets, k)
 		}
 	}
-	if len(s.buckets) <= maxSavingsBuckets {
-		return
+	if len(s.buckets) > maxSavingsBuckets {
+		keys := make([]int64, 0, len(s.buckets))
+		for k := range s.buckets {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+		excess := len(keys) - maxSavingsBuckets
+		for i := 0; i < excess; i++ {
+			delete(s.buckets, keys[i])
+		}
 	}
-	keys := make([]int64, 0, len(s.buckets))
-	for k := range s.buckets {
-		keys = append(keys, k)
+	hasLegacy := false
+	for _, b := range s.buckets {
+		if b != nil && b.LegacyV1 {
+			hasLegacy = true
+			break
+		}
 	}
-	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
-	excess := len(keys) - maxSavingsBuckets
-	for i := 0; i < excess; i++ {
-		delete(s.buckets, keys[i])
-	}
+	s.containsLegacyV1 = hasLegacy
 }
 
 func (s *savingsStore) ensureBucketLocked(minute int64) *savingsBucket {
@@ -420,6 +428,7 @@ func (s *savingsStore) queryWithLedger(rangeKey string, now time.Time, ledger *t
 
 	var totalGrossUSD, totalCompUSD, totalValUSD, totalNetUSD float64
 	var totalCompileEvents, totalDryRunEvents int64
+	windowHasLegacyV1 := false
 
 	s.mu.Lock()
 	for minute, b := range s.buckets {
@@ -430,6 +439,9 @@ func (s *savingsStore) queryWithLedger(rangeKey string, now time.Time, ledger *t
 		idx := int((sec - start) / stepSec)
 		if idx < 0 || idx >= count {
 			continue
+		}
+		if b.LegacyV1 {
+			windowHasLegacyV1 = true
 		}
 		pt := &out.Points[idx]
 		pt.ProxyOrig += b.ProxyOrig
@@ -549,7 +561,7 @@ func (s *savingsStore) queryWithLedger(rangeKey string, now time.Time, ledger *t
 	out.NetSavings.PricingConfigured = totalGrossUSD > 0 || totalCompUSD > 0 || totalValUSD > 0
 	out.NetSavings.TotalOperatingCostUSD = telemetry.RoundUSD(totalCompUSD + totalValUSD)
 
-	hasLegacyV1 := s.hasLegacyV1()
+	hasLegacyV1 := windowHasLegacyV1
 	out.Coverage = telemetry.LedgerCoverage{
 		RequestedStart:       start,
 		EffectiveStart:       start,
@@ -664,17 +676,17 @@ func loadSavingsHistory() {
 	data, err := readBoundedRegularFile(savingsFilePath(), 8<<20)
 	if err != nil {
 		if !os.IsNotExist(err) {
-			recordPersistenceAttempt("savings_load", err)
+			recordPersistenceRead("savings_load", err)
 		}
 		return
 	}
 	var doc persistedSavingsFile
 	if err := json.Unmarshal(data, &doc); err != nil {
-		recordPersistenceAttempt("savings_load", err)
+		recordPersistenceRead("savings_load", err)
 		return
 	}
 	if doc.SchemaVersion != savingsSchemaVersion && doc.SchemaVersion != savingsSchemaVersionV1 {
-		recordPersistenceAttempt("savings_load", os.ErrInvalid)
+		recordPersistenceRead("savings_load", os.ErrInvalid)
 		return
 	}
 	nowMinute := floorDiv(time.Now().Unix(), 60)
@@ -685,14 +697,15 @@ func loadSavingsHistory() {
 	if savingsHistory.buckets == nil {
 		savingsHistory.buckets = make(map[int64]*savingsBucket)
 	}
-	loadedLegacyV1 := false
+	migratedFromV1 := false
 	for rawKey, b := range doc.Buckets {
 		minute, err := strconv.ParseInt(rawKey, 10, 64)
 		if err != nil || minute < cutoffMinute || minute > maxFutureMinute || !validSavingsBucket(b) {
 			continue
 		}
 		if doc.SchemaVersion == savingsSchemaVersionV1 {
-			loadedLegacyV1 = true
+			migratedFromV1 = true
+			b.LegacyV1 = true
 			if b.ProxySaved > 0 && b.ProxyAdoptedOrig == 0 {
 				b.ProxyAdoptedOrig = b.ProxyOrig
 				b.ProxyAdoptedEvents = b.ProxyEvents
@@ -706,14 +719,11 @@ func loadSavingsHistory() {
 	}
 	savingsHistory.pruneLocked(cutoffMinute)
 	savingsHistory.lastPruneMinute = savingsHistory.maxMinute
-	savingsHistory.dirty = false
+	savingsHistory.dirty = migratedFromV1
 	savingsHistory.pendingEvents = 0
-	if loadedLegacyV1 {
-		savingsHistory.containsLegacyV1 = true
-	}
 	savingsHistory.seq++
 	savingsHistory.mu.Unlock()
-	recordPersistenceAttempt("savings_load", nil)
+	recordPersistenceRead("savings_load", nil)
 }
 
 func saveSavingsHistory() {
@@ -722,12 +732,12 @@ func saveSavingsHistory() {
 }
 
 func saveSavingsHistoryErr() error {
-	err := saveSavingsHistoryFileErr()
-	recordPersistenceAttempt("savings_save", err)
+	wrote, err := saveSavingsHistoryFileErr()
+	recordPersistenceWrite("savings_save", wrote, err)
 	return err
 }
 
-func saveSavingsHistoryFileErr() error {
+func saveSavingsHistoryFileErr() (bool, error) {
 	savingsPersistMu.Lock()
 	defer savingsPersistMu.Unlock()
 
@@ -735,7 +745,7 @@ func saveSavingsHistoryFileErr() error {
 	savingsHistory.mu.Lock()
 	if !savingsHistory.dirty {
 		savingsHistory.mu.Unlock()
-		return nil
+		return false, nil
 	}
 	savingsHistory.pruneLocked(cutoffMinute)
 	doc := persistedSavingsFile{
@@ -750,36 +760,36 @@ func saveSavingsHistoryFileErr() error {
 
 	data, err := json.Marshal(doc)
 	if err != nil {
-		return err
+		return false, err
 	}
 	path := savingsFilePath()
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
+		return false, err
 	}
 	f, err := os.CreateTemp(dir, ".babel-savings-*")
 	if err != nil {
-		return err
+		return false, err
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
-		return err
+		return false, err
 	}
 	if err := f.Chmod(0600); err != nil {
 		_ = f.Close()
-		return err
+		return false, err
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
-		return err
+		return false, err
 	}
 	if err := f.Close(); err != nil {
-		return err
+		return false, err
 	}
 	if err := os.Rename(tmp, path); err != nil {
-		return err
+		return false, err
 	}
 
 	savingsHistory.mu.Lock()
@@ -788,7 +798,7 @@ func saveSavingsHistoryFileErr() error {
 		savingsHistory.pendingEvents = 0
 	}
 	savingsHistory.mu.Unlock()
-	return nil
+	return true, nil
 }
 
 func startSavingsFlusher() {

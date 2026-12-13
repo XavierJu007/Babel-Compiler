@@ -99,7 +99,11 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 				cand, cacheHit, genErr := generateChunk(ctx, p, dialect, chunks, idx, englishOnly, true, req.NoCache, live)
 				if !cacheHit {
 					isFallbackCall := modelCallMetaFromContext(ctx).purpose == "fallback_compile"
-					recordRequestLLMCompileObservation(ctx, time.Since(tChunkGen), isFallbackCall, effectiveCompilerProfile(p).Model)
+					chunkErrDetail := ""
+					if genErr != nil {
+						chunkErrDetail = genErr.Error()
+					}
+					recordRequestLLMCompileObservation(ctx, time.Since(tChunkGen), isFallbackCall, effectiveCompilerProfile(p).Model, genErr == nil && strings.TrimSpace(cand) != "", chunkErrDetail)
 				}
 				if genErr != nil {
 					if ctx.Err() != nil {
@@ -233,9 +237,11 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 							return
 						}
 						if acqGen {
+							tChunkRepair := time.Now()
 							repaired, repErr := repairLiteralInvariants(ctx, p, dialect, src, cand, repairIssues)
 							relGen()
 							if repErr == nil && strings.TrimSpace(repaired) != "" && ctx.Err() == nil {
+								recordRequestLiteralRepairObservation(ctx, time.Since(tChunkRepair), true, "自动字面量修复已应用")
 								srcMeasure, sErr := measureTokens(src, p.TokenEncoding)
 								repMeasure, rErr := measureTokens(repaired, p.TokenEncoding)
 								if sErr == nil && rErr == nil && repMeasure.Tokens < srcMeasure.Tokens &&
@@ -286,6 +292,7 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 										}
 									}
 									if repV.Status == "passed" {
+										recordRequestValidationRepaired(ctx, validationStageMethodForResult(repV.Method, p.ValidationMode), repFromCache, "复用已校验缓存（修复后）")
 										proxyMetrics.literalRepairSuccessTotal.Add(1)
 										cand = repaired
 										outcomes[idx].Candidate = repaired

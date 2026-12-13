@@ -191,8 +191,9 @@ func TestR2_ACC02_ACC04_ACC05_ACC06_IndependentModelCallCostAccounting(t *testin
 
 func TestR2_ACC07_ACC08_CapacityOverflowRollupsAndUnmeteredCoverage(t *testing.T) {
 	now := time.Now().Truncate(time.Minute)
-	// Small capacity store (maxEntries = 10) vs unbounded reference store.
+	// Small capacity store (maxEntries = 10, maxCompiles = 5) vs unbounded reference store.
 	bounded := NewMemoryLedgerStore(10)
+	bounded.SetMaxCompiles(5)
 	ref := NewMemoryLedgerStore(1000)
 
 	pricing := PricingSnapshot{
@@ -202,7 +203,51 @@ func TestR2_ACC07_ACC08_CapacityOverflowRollupsAndUnmeteredCoverage(t *testing.T
 		Configured:             true,
 	}
 
-	// Insert 30 metered live requests + 5 unmetered bypass requests + 30 model calls across 30 minutes.
+	// Insert 5 unmetered bypass requests FIRST so they are evicted into rollups (A-P2-01),
+	// followed by 30 metered live requests, 15 manual workbench compiles, and 1 standalone async warmup call.
+	for i := 0; i < 5; i++ {
+		ts := now.Add(-time.Duration(45-i) * time.Minute)
+		bypassEvt := RequestCompleted{
+			RequestID:      "bypass-" + time.Duration(i).String(),
+			Timestamp:      ts,
+			Protocol:       "anthropic",
+			ClientName:     "Claude Code",
+			Outcome:        "bypass",
+			Mode:           "live",
+			Strategy:       "bypass",
+			Unmetered:      true,
+			UpstreamOK:     true,
+			UpstreamStatus: 200,
+			ReasonCode:     ReasonPassthroughPolicy,
+		}
+		_ = bounded.AppendRequest(bypassEvt)
+		_ = ref.AppendRequest(bypassEvt)
+	}
+	for i := 0; i < 15; i++ {
+		ts := now.Add(-time.Duration(40-i) * time.Minute)
+		compEvt := CompileCompleted{
+			Timestamp:      ts,
+			OriginalTokens: 1000,
+			CompiledTokens: 700,
+			ReducedTokens:  300,
+		}
+		_ = bounded.AppendCompile(compEvt)
+		_ = ref.AppendCompile(compEvt)
+	}
+	warmupEvt := ModelCallCompleted{
+		CallID:       "call-roll-unattributed-warmup",
+		JobID:        "warmup-unattributed",
+		Purpose:      PurposeProxyAsyncWarmup,
+		Profile:      "main",
+		Model:        "deepseek-chat",
+		InputTokens:  100_000, // $0.05 unattributed async spend
+		Pricing:      pricing,
+		PricingBasis: PricingBasisModelSnapshot,
+		Timestamp:    now.Add(-36 * time.Minute),
+	}
+	_ = bounded.AppendModelCall(warmupEvt)
+	_ = ref.AppendModelCall(warmupEvt)
+
 	for i := 0; i < 30; i++ {
 		ts := now.Add(-time.Duration(35-i) * time.Minute)
 		reqEvt := RequestCompleted{
@@ -242,24 +287,6 @@ func TestR2_ACC07_ACC08_CapacityOverflowRollupsAndUnmeteredCoverage(t *testing.T
 		_ = bounded.AppendRequest(reqEvt)
 		_ = ref.AppendRequest(reqEvt)
 	}
-	for i := 0; i < 5; i++ {
-		ts := now.Add(-time.Duration(4-i) * time.Minute)
-		bypassEvt := RequestCompleted{
-			RequestID:      "bypass-" + time.Duration(i).String(),
-			Timestamp:      ts,
-			Protocol:       "anthropic",
-			ClientName:     "Claude Code",
-			Outcome:        "bypass",
-			Mode:           "live",
-			Strategy:       "bypass",
-			Unmetered:      true,
-			UpstreamOK:     true,
-			UpstreamStatus: 200,
-			ReasonCode:     ReasonPassthroughPolicy,
-		}
-		_ = bounded.AppendRequest(bypassEvt)
-		_ = ref.AppendRequest(bypassEvt)
-	}
 
 	// Persist and reload bounded store (verifying ledger-v2 rollup serialization!).
 	path := filepath.Join(t.TempDir(), "ledger-v2.json")
@@ -280,16 +307,18 @@ func TestR2_ACC07_ACC08_CapacityOverflowRollupsAndUnmeteredCoverage(t *testing.T
 		t.Fatal(err)
 	}
 
-	// Reconciled rollup totals MUST match the full un-evicted reference store 100%!
-	if repRel.ProxyActual.Requests != repRef.ProxyActual.Requests ||
-		repRel.ProxyActual.TotalOrigTokens != repRef.ProxyActual.TotalOrigTokens ||
-		repRel.ProxyActual.SavedTokens != repRef.ProxyActual.SavedTokens {
-		t.Fatalf("rollup token reconciliation mismatch: got=%+v want=%+v", repRel.ProxyActual, repRef.ProxyActual)
+	// Reconciled rollup totals AND ALL breakdowns (ByClient, ByUpstreamModel, ByStrategy,
+	// ByCompressionSource, ByCacheStatus, CompilerWorkbench, WhyNotCompressed, UnattributedOperatingCostUSD)
+	// MUST match the full un-evicted reference store 100% (A-P2-01)!
+	assertReportsReconcile(t, repRel, repRef)
+	if math.Abs(repRel.Breakdowns.UnattributedOperatingCostUSD-0.05) > 1e-6 {
+		t.Fatalf("UnattributedOperatingCostUSD = %.6f, want 0.05", repRel.Breakdowns.UnattributedOperatingCostUSD)
 	}
-	if math.Abs(repRel.NetSavings.ProxyGrossSavedUSD-repRef.NetSavings.ProxyGrossSavedUSD) > 1e-6 ||
-		math.Abs(repRel.NetSavings.CompilerCostUSD-repRef.NetSavings.CompilerCostUSD) > 1e-6 ||
-		math.Abs(repRel.NetSavings.NetSavedUSD-repRef.NetSavings.NetSavedUSD) > 1e-6 {
-		t.Fatalf("rollup USD reconciliation mismatch: got=%+v want=%+v", repRel.NetSavings, repRef.NetSavings)
+	if repRel.CompilerWorkbench.Events != 15 || repRel.CompilerWorkbench.ReducedTokens != 4500 {
+		t.Fatalf("evicted workbench rollups lost entries: %+v", repRel.CompilerWorkbench)
+	}
+	if len(repRel.WhyNotCompressed) != 1 || repRel.WhyNotCompressed[0].Code != ReasonPassthroughPolicy || repRel.WhyNotCompressed[0].Count != 5 {
+		t.Fatalf("evicted unmetered reasons lost in WhyNotCompressed: %+v", repRel.WhyNotCompressed)
 	}
 
 	// Coverage MUST disclose dropped raw entries AND honest unmetered bypass requests!

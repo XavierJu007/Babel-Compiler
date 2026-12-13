@@ -23,6 +23,7 @@ var (
 	proxyMode                     = telemetry.ProxyModeActive
 	proxyPolicyRevision           uint64 = 1
 	proxyPolicyOverrideSources           = map[string]string{}
+	proxyCLIPolicyOverrides              = map[string]bool{}
 	proxyValidationCacheTTL       time.Duration
 	proxyNegativeCacheTTL         time.Duration
 	proxyCompileBudget            time.Duration
@@ -170,6 +171,7 @@ func configureProxySpeedDefaults() {
 	proxyPolicyMu.Lock()
 	defer proxyPolicyMu.Unlock()
 	proxyPolicyOverrideSources = map[string]string{}
+	proxyCLIPolicyOverrides = map[string]bool{}
 	recordSrc := func(field, envName string, fromEnv bool) {
 		if fromEnv {
 			proxyPolicyOverrideSources[field] = "env:" + envName
@@ -475,23 +477,51 @@ func validateProxyPolicyPatch(patch proxyPolicyPatch) (validatedProxyPolicyPatch
 	return v, nil
 }
 
-func applyValidatedProxyPolicyPatch(v validatedProxyPolicyPatch, source string) {
-	patch := v.raw
+type sourcedValidatedPatch struct {
+	patch  validatedProxyPolicyPatch
+	source string
+}
+
+func clearCLIPolicyOverrides() {
 	proxyPolicyMu.Lock()
-	defer proxyPolicyMu.Unlock()
+	clear(proxyCLIPolicyOverrides)
+	proxyPolicyMu.Unlock()
+}
+
+func snapshotCLIPolicyOverrides() map[string]bool {
+	proxyPolicyMu.RLock()
+	defer proxyPolicyMu.RUnlock()
+	out := make(map[string]bool, len(proxyCLIPolicyOverrides))
+	for k, v := range proxyCLIPolicyOverrides {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func applyValidatedPatchLocked(v validatedProxyPolicyPatch, source string) (modeUpdated bool, newMode telemetry.ProxyMode) {
+	patch := v.raw
 	if proxyPolicyOverrideSources == nil {
 		proxyPolicyOverrideSources = map[string]string{}
+	}
+	if proxyCLIPolicyOverrides == nil {
+		proxyCLIPolicyOverrides = map[string]bool{}
 	}
 	markSrc := func(field string) {
 		if source != "" {
 			proxyPolicyOverrideSources[field] = source
+			if source == "cli_flag" {
+				proxyCLIPolicyOverrides[field] = true
+			}
 		}
 	}
 	if v.hasMode {
 		proxyMode = v.parsedMode
 		proxyDryRun = v.parsedMode == telemetry.ProxyModeDryRun
-		dryRunLab.SyncMode(v.parsedMode, time.Now())
 		markSrc("proxy_mode")
+		modeUpdated = true
+		newMode = v.parsedMode
 	}
 	if patch.SkipCacheControl != nil {
 		proxySkipCacheControl = *patch.SkipCacheControl
@@ -541,7 +571,39 @@ func applyValidatedProxyPolicyPatch(v validatedProxyPolicyPatch, source string) 
 		proxyToolResultKeepRecent = *patch.ToolResultKeepRecent
 		markSrc("tool_result_keep_recent")
 	}
+	return modeUpdated, newMode
+}
+
+// publishProxyPolicyAtomically resolves and publishes one or more validated patches
+// into runtime policy state in a single atomic critical section with a single revision bump (A-P2-04).
+func publishProxyPolicyAtomically(preset string, patches ...sourcedValidatedPatch) uint64 {
+	var (
+		anyModeUpdate bool
+		finalMode     telemetry.ProxyMode
+		rev           uint64
+	)
+	proxyPolicyMu.Lock()
+	for _, sp := range patches {
+		if mUpd, mVal := applyValidatedPatchLocked(sp.patch, sp.source); mUpd {
+			anyModeUpdate = true
+			finalMode = mVal
+		}
+	}
 	proxyPolicyRevision++
+	rev = proxyPolicyRevision
+	proxyPolicyMu.Unlock()
+
+	if anyModeUpdate {
+		dryRunLab.SyncMode(finalMode, time.Now())
+	}
+	if preset != "" {
+		dryRunLab.SyncPreset(normalizeStrategyPreset(preset))
+	}
+	return rev
+}
+
+func applyValidatedProxyPolicyPatch(v validatedProxyPolicyPatch, source string) {
+	publishProxyPolicyAtomically("", sourcedValidatedPatch{patch: v, source: source})
 }
 
 func updateProxyPolicyWithSource(patch proxyPolicyPatch, source string) error {
@@ -581,6 +643,7 @@ func proxySpeedSummary() map[string]any {
 	if defaultDomains == nil {
 		defaultDomains = []string{}
 	}
+	qDepth, _, _, _, _ := shadowWarmupPQ.Depth()
 	return map[string]any{
 		"dry_run":                    snap.DryRun,
 		"proxy_mode":                 string(snap.ProxyMode),
@@ -600,6 +663,8 @@ func proxySpeedSummary() map[string]any {
 		"skip_non_prose":             snap.SkipNonProse,
 		"local_fast_path":            snap.LocalFastPath,
 		"warmup_workers":             proxyWarmupWorkers,
+		"warmup_in_flight":           shadowWarmupInFlight.Load(),
+		"warmup_queue_depth":         qDepth,
 		"default_domains":            defaultDomains,
 		"tool_result_keep_recent":    snap.ToolResultKeepRecent,
 	}
@@ -642,6 +707,7 @@ type shadowWarmupJob struct {
 	cacheKey           string
 	autoRepairLiterals bool
 	dryRun             bool
+	dryRunExperimentID string
 	reservedBytes      int64
 	enqueuedAt         time.Time
 }
@@ -796,6 +862,7 @@ var (
 	shadowWarmupPQ             = newShadowWarmupPriorityQueue(shadowWarmupQueueSize, maxShadowWarmupQueueBytes)
 	shadowWarmupFlight         sync.Map
 	shadowWarmupPending        sync.WaitGroup
+	shadowWarmupInFlight       atomic.Int64
 	warmupLimiter              = newAdaptiveConcurrencyLimiter(1, defaultWarmupInitConcurrency, defaultProxyMaxConcurrency)
 
 	warmupSeenMu    sync.Mutex
@@ -913,7 +980,9 @@ func ensureShadowWarmupWorkersLocked() {
 				if !ok {
 					return
 				}
+				shadowWarmupInFlight.Add(1)
 				runShadowWarmupContext(ctx, job)
+				shadowWarmupInFlight.Add(-1)
 			}
 		}()
 	}
@@ -953,6 +1022,10 @@ func enqueueShadowWarmupWithOptions(protocol, role, text string, p Profile, cfg 
 }
 
 func enqueueShadowWarmupWithMode(protocol, role, text string, p Profile, cfg *Config, dialect Dialect, keywords, domains []string, precomputedKey string, autoRepairLiterals, dryRun bool) warmupStatus {
+	return enqueueShadowWarmupWithExperiment(protocol, role, text, p, cfg, dialect, keywords, domains, precomputedKey, autoRepairLiterals, dryRun, "")
+}
+
+func enqueueShadowWarmupWithExperiment(protocol, role, text string, p Profile, cfg *Config, dialect Dialect, keywords, domains []string, precomputedKey string, autoRepairLiterals, dryRun bool, dryRunExperimentID string) warmupStatus {
 	key := precomputedKey
 	if key == "" {
 		key = makeCacheKey(dialect, p, text)
@@ -968,6 +1041,7 @@ func enqueueShadowWarmupWithMode(protocol, role, text string, p Profile, cfg *Co
 		dialect: dialect, keywords: keywords, domains: domains, cacheKey: key,
 		autoRepairLiterals: autoRepairLiterals,
 		dryRun:             dryRun,
+		dryRunExperimentID: strings.TrimSpace(dryRunExperimentID),
 		enqueuedAt:         now,
 	}
 	job.reservedBytes = approxShadowWarmupJobBytes(job)
@@ -1073,6 +1147,9 @@ func executeWarmupTargetContext(ctx context.Context, job shadowWarmupJob, target
 		purpose = telemetry.PurposeFallbackCompile
 	}
 	execCtx = withModelCallOrigin(execCtx, origin, "", jobID)
+	if job.dryRunExperimentID != "" {
+		execCtx = withDryRunExperimentID(execCtx, job.dryRunExperimentID)
+	}
 	execCtx = withModelCallPurpose(execCtx, purpose)
 	execCtx = withPrimaryProfile(execCtx, job.profile)
 

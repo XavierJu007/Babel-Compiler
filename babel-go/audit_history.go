@@ -1185,10 +1185,18 @@ func clearAuditHistory() {
 func loadAuditHistory() {
 	data, err := readBoundedRegularFile(auditHistoryFilePath(), maxAuditHistoryMaxBytesCap*2)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			recordPersistenceRead("audit_history_load", err)
+		}
 		return
 	}
 	var doc persistedAuditHistoryFile
-	if err := json.Unmarshal(data, &doc); err != nil || doc.SchemaVersion != auditHistorySchemaVersion {
+	if err := json.Unmarshal(data, &doc); err != nil {
+		recordPersistenceRead("audit_history_load", err)
+		return
+	}
+	if doc.SchemaVersion != auditHistorySchemaVersion {
+		recordPersistenceRead("audit_history_load", fmt.Errorf("unsupported audit history schema: %s", doc.SchemaVersion))
 		return
 	}
 	now := time.Now()
@@ -1321,6 +1329,7 @@ func loadAuditHistory() {
 	}
 	auditHistory.dirty = false
 	auditHistory.pruneAndBoundLocked(now)
+	recordPersistenceRead("audit_history_load", nil)
 }
 
 func saveAuditHistory() {

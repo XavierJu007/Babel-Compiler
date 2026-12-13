@@ -1007,6 +1007,9 @@ func TestAuditR2NS11UnnumberedHeadingsAndCodebookDetected(t *testing.T) {
 
 func TestAuditR2NS12SubMicrodollarDeficitNotBreakEven(t *testing.T) {
 	isolateProxyState(t)
+	origSessionLedger := sessionLedger
+	sessionLedger = nil
+	t.Cleanup(func() { sessionLedger = origSessionLedger })
 	proxyMetrics.adoptedSavedTokensTotal.Store(1)
 	proxyMetrics.compilerPromptTokensTotal.Store(1)
 	proxyMetrics.compilerCompletionTokensTotal.Store(0)

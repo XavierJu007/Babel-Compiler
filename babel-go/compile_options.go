@@ -325,6 +325,7 @@ func resetServerRuntimeOverrides() {
 	serverRuntimeMu.Lock()
 	serverRuntimeOverrides = serverRuntimeOverridesState{}
 	serverRuntimeMu.Unlock()
+	clearCLIPolicyOverrides()
 }
 
 func snapshotServerRuntimeOverrides() serverRuntimeOverridesState {

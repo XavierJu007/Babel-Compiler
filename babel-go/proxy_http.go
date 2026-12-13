@@ -416,13 +416,13 @@ func buildROIMapFromLedgerTotals(scope string, t telemetry.LedgerTotals, p Profi
 	upstreamPromptTok := uint64(0)
 	upstreamCachedTok := uint64(0)
 	upstreamCacheCreateTok := uint64(0)
+	successfulReqs := uint64(max(int64(0), t.ProxyRequests+t.UnmeteredRequests))
+	failedReqs := uint64(max(int64(0), t.FailedRequests))
+	dryRunReqs := uint64(max(int64(0), t.DryRunRequests))
+	completedReqs := successfulReqs + failedReqs + dryRunReqs
+	receivedReqs := completedReqs
 	if scope == "session" {
-		if pmCalls := proxyMetrics.compilerCallsTotal.Load(); pmCalls > compilerCalls {
-			compilerCalls = pmCalls
-		}
-		if pmValCalls := proxyMetrics.validatorCallsTotal.Load(); pmValCalls > validatorCalls {
-			validatorCalls = pmValCalls
-		}
+		receivedReqs = proxyMetrics.requestsTotal.Load()
 		upstreamPromptTok = proxyMetrics.upstreamPromptTokensTotal.Load()
 		upstreamCachedTok = proxyMetrics.upstreamCachedTokensTotal.Load()
 		upstreamCacheCreateTok = proxyMetrics.upstreamCacheCreationTokensTotal.Load()
@@ -430,11 +430,16 @@ func buildROIMapFromLedgerTotals(scope string, t telemetry.LedgerTotals, p Profi
 
 	return map[string]any{
 		"scope":                          scope,
-		"requests":                       uint64(max(int64(0), t.ProxyRequests+t.UnmeteredRequests)),
+		"requests":                       successfulReqs,
+		"received_requests":              receivedReqs,
+		"completed_requests":             completedReqs,
+		"successful_requests":            successfulReqs,
 		"metered_requests":               uint64(max(int64(0), t.ProxyRequests)),
 		"adopted_requests":               uint64(max(int64(0), t.AdoptedRequests)),
 		"passthrough_requests":           uint64(max(int64(0), t.PassthroughRequests)),
 		"unmetered_requests":             uint64(max(int64(0), t.UnmeteredRequests)),
+		"failed_requests":                failedReqs,
+		"dry_run_requests":               dryRunReqs,
 		"adopted_saved_tokens":           adoptedSaved,
 		"proxy_full_orig_tokens":         fullOrig,
 		"proxy_full_sent_tokens":         fullSent,
@@ -557,13 +562,23 @@ func buildSessionMetricsFallbackROI(p Profile) map[string]any {
 		ValidatorUSD:   rawValidatorCostUSD,
 	}.Rounded()
 
+	unmeteredCnt := proxyMetrics.bypassTotal.Load() + proxyMetrics.oversizeTotal.Load()
+	successfulCnt := adoptedCnt + passCnt + unmeteredCnt
+	failedCnt := proxyMetrics.upstreamErrorTotal.Load()
+	dryRunCnt := proxyMetrics.dryRunTotal.Load()
+	receivedCnt := proxyMetrics.requestsTotal.Load()
 	return map[string]any{
 		"scope":                          "session",
-		"requests":                       proxyMetrics.requestsTotal.Load(),
+		"requests":                       successfulCnt,
+		"received_requests":              receivedCnt,
+		"completed_requests":             successfulCnt + failedCnt + dryRunCnt,
+		"successful_requests":            successfulCnt,
 		"metered_requests":               adoptedCnt + passCnt,
 		"adopted_requests":               adoptedCnt,
 		"passthrough_requests":           passCnt,
-		"unmetered_requests":             proxyMetrics.bypassTotal.Load() + proxyMetrics.oversizeTotal.Load(),
+		"unmetered_requests":             unmeteredCnt,
+		"failed_requests":                failedCnt,
+		"dry_run_requests":               dryRunCnt,
 		"adopted_saved_tokens":           adoptedSaved,
 		"proxy_full_orig_tokens":         fullOrig,
 		"proxy_full_sent_tokens":         fullSent,
@@ -613,11 +628,12 @@ func buildSessionMetricsFallbackROI(p Profile) map[string]any {
 	}
 }
 
-// proxySessionROISummaryForProfile returns strictly process-lifetime ROI matching current session metrics (ACC-09).
+// proxySessionROISummaryForProfile returns strictly process-lifetime ROI from sessionLedger (A-P1-03).
+// When sessionLedger is initialized, it is authoritative even when live activity is zero —
+// legacy metrics fallback is used ONLY when sessionLedger is nil (unavailable).
 func proxySessionROISummaryForProfile(p Profile) map[string]any {
-	sess := sessionLedger.TotalsStructSnapshot()
-	if sess.HasData {
-		return buildROIMapFromLedgerTotals("session", sess, p)
+	if sessionLedger != nil {
+		return buildROIMapFromLedgerTotals("session", sessionLedger.TotalsStructSnapshot(), p)
 	}
 	return buildSessionMetricsFallbackROI(p)
 }

@@ -520,8 +520,10 @@ func validateCompileResponseWithRepair(ctx context.Context, req CompileReq, p, a
 					repairDialect, dialectErr = composeDialect(req.Mode, req.Domains, req.Text)
 				}
 				if dialectErr == nil {
+					tRepair := time.Now()
 					repaired, repErr := repairLiteralInvariants(ctx, p, repairDialect, req.Text, out.Compiled, repairIssues)
 					if repErr == nil && strings.TrimSpace(repaired) != "" && ctx.Err() == nil {
+						recordRequestLiteralRepairObservation(ctx, time.Since(tRepair), true, "自动字面量修复已应用")
 						origCount, oErr := measureTokens(req.Text, p.TokenEncoding)
 						repCount, rErr := measureTokens(repaired, p.TokenEncoding)
 						if oErr == nil && rErr == nil && repCount.Tokens < origCount.Tokens &&
@@ -564,6 +566,7 @@ func validateCompileResponseWithRepair(ctx context.Context, req CompileReq, p, a
 								recordRequestValidationReused(ctx, repV.Method)
 							}
 							if repV.Status == "passed" {
+								recordRequestValidationRepaired(ctx, validationStageMethodForResult(repV.Method, p.ValidationMode), repFromCache, "复用已校验缓存（修复后）")
 								proxyMetrics.literalRepairSuccessTotal.Add(1)
 								out.Compiled = repaired
 								out.Validation = repV
@@ -818,7 +821,11 @@ func doCompileContext(ctx context.Context, req CompileReq) (CompileResp, error) 
 			compiled, genErr = generateBabelCandidate(generationContext, p, dialect, req.Text)
 		}
 		isFallbackCall := modelCallMetaFromContext(generationContext).purpose == "fallback_compile"
-		recordRequestLLMCompileObservation(generationContext, time.Since(tGen), isFallbackCall, effectiveCompilerProfile(p).Model)
+		llmErrDetail := ""
+		if genErr != nil {
+			llmErrDetail = genErr.Error()
+		}
+		recordRequestLLMCompileObservation(generationContext, time.Since(tGen), isFallbackCall, effectiveCompilerProfile(p).Model, genErr == nil && strings.TrimSpace(compiled) != "", llmErrDetail)
 		out := CompileResp{Compiled: compiled, Dialect: dialect.Name, Strategy: strategy}
 		if genErr != nil {
 			return out, genErr
