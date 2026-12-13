@@ -11,10 +11,12 @@ import StatusTag from '../../../components/ui/StatusTag';
 import {
   formatCompactTokens,
   formatExactTokens,
+  formatIncompleteNetLabel,
   formatMeteringPricingSource,
   formatMeteringTokenSource,
   formatPrecisionLabel,
   formatSignedUsd,
+  getOperatingCostCompleteness,
 } from '../../../shared/formatting/tokens';
 
 export interface HonestMetricsGridProps {
@@ -39,6 +41,8 @@ export default function HonestMetricsGrid({
 }: HonestMetricsGridProps) {
   const precision = formatPrecisionLabel(netSavings.metering_precision);
   const mq = netSavings.metering_quality;
+  const { incomplete: operatingCostIncomplete, unknownCalls: unknownOperatingCalls } =
+    getOperatingCostCompleteness(netSavings);
 
   return (
     <div
@@ -92,11 +96,23 @@ export default function HonestMetricsGrid({
         </div>
         <div
           className={`babel-kpi-hero mt-2 ${
-            netSavings.net_saved_usd < 0 ? 'text-[var(--status-error)]' : 'text-[var(--status-ok)]'
+            netSavings.net_saved_usd < 0
+              ? 'text-[var(--status-error)]'
+              : operatingCostIncomplete
+                ? 'text-[var(--status-warn)]'
+                : 'text-[var(--status-ok)]'
           }`}
         >
           {netSavings.pricing_configured ? formatSignedUsd(netSavings.net_saved_usd) : '未设单价'}
         </div>
+        {operatingCostIncomplete && (
+          <div data-testid="honest-net-incomplete-warning" className="mt-1.5 space-y-1">
+            <StatusTag tone="warn" label="上限估算 · 运营成本不完整" />
+            <div className="text-[11px] leading-snug text-[var(--status-warn)]">
+              {formatIncompleteNetLabel(unknownOperatingCalls)}
+            </div>
+          </div>
+        )}
         <div className="mt-2 space-y-1 font-mono text-xs text-[var(--text-muted)] tabular-nums">
           <div className="flex items-center justify-between gap-2">
             <span>净成本降低</span>
@@ -112,12 +128,14 @@ export default function HonestMetricsGrid({
           </div>
           <div className="flex items-center justify-between gap-2">
             <span>价格口径</span>
-            <span className="text-[var(--text-secondary)]">
+            <span className={operatingCostIncomplete ? 'text-[var(--status-warn)]' : 'text-[var(--text-secondary)]'}>
               {mq
                 ? formatMeteringPricingSource(mq.pricing)
-                : netSavings.pricing_snapshot_applied
-                  ? '请求时刻快照'
-                  : '当前配置单价'}
+                : netSavings.pricing_basis
+                  ? formatMeteringPricingSource(netSavings.pricing_basis)
+                  : netSavings.pricing_snapshot_applied
+                    ? '请求时刻快照'
+                    : '当前配置单价'}
             </span>
           </div>
           {mq && (

@@ -147,13 +147,18 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
       metering_quality: roi?.metering_quality,
       pricing_snapshot_applied: Boolean(roi?.pricing_snapshot_basis === 'request_time_ledger'),
       pricing_configured: pricingConfigured,
+      consumer_pricing_configured: roi?.consumer_pricing_configured,
+      compiler_pricing_configured: roi?.compiler_pricing_configured,
+      operating_cost_complete: roi?.operating_cost_complete,
+      unknown_operating_cost_calls: roi?.unknown_operating_cost_calls,
       currency: 'USD',
     };
   }, [consumerUsdPer1M, proxyActual.saved_tokens, proxyActual.total_orig_tokens, roi, series?.net_savings]);
 
-  // R4-P2-13 / R5-P2-06: Render the flow bar on ONE consistent counterfactual basis (local original vs
-  // local estimated-after / saved tokens) so aggregate total_sent_tokens never collapses positive
-  // estimated savings to a 0% green bar, while labeling total_sent_tokens truthfully by provenance.
+  // R4-P2-13 / R5-P2-06 / R6-P2-02: Render the flow bar on ONE consistent counterfactual basis
+  // (local original vs local estimated-after / saved tokens) so aggregate total_sent_tokens never
+  // collapses positive estimated savings to a 0% green bar, while deriving total_sent_tokens'
+  // provenance label strictly from sent-dimension counts rather than whole-request precision.
   const estimatedOrigTokens = clampNonNegative(proxyActual.total_orig_tokens);
   const estimatedSavedTokens = Math.min(estimatedOrigTokens, clampNonNegative(proxyActual.saved_tokens));
   const estimatedAfterTokens = Math.max(0, estimatedOrigTokens - estimatedSavedTokens);
@@ -165,21 +170,30 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
   const totalSentTokens = clampNonNegative(proxyActual.total_sent_tokens);
   const hasSeparateSentSummary =
     estimatedOrigTokens > 0 && totalSentTokens !== estimatedAfterTokens;
+  const byMetering = series?.breakdowns?.by_metering;
   const sentMeteringSource = String(netSavings.metering_quality?.sent || '').toLowerCase();
-  const exactMeteredRequests = series?.breakdowns?.by_metering?.exact_requests ?? 0;
-  const estimatedMeteredRequests = series?.breakdowns?.by_metering?.estimated_requests ?? 0;
-  const isPureProviderSent =
-    sentMeteringSource === 'provider' && estimatedMeteredRequests === 0;
-  const isMixedSentSources =
-    !isPureProviderSent &&
-    (sentMeteringSource === 'provider' ||
-      exactMeteredRequests > 0 ||
-      String(netSavings.metering_precision || '').toLowerCase() === 'mixed');
-  const sentTokensSourceKind = isPureProviderSent
-    ? 'provider'
-    : isMixedSentSources
-      ? 'mixed'
-      : 'estimated';
+  const hasSentDimensionCounts =
+    typeof byMetering?.sent_provider_requests === 'number' ||
+    typeof byMetering?.sent_estimated_requests === 'number';
+  const sentProviderRequests = Math.max(0, Number(byMetering?.sent_provider_requests ?? 0));
+  const sentEstimatedRequests = Math.max(0, Number(byMetering?.sent_estimated_requests ?? 0));
+  const sentTokensSourceKind: 'provider' | 'mixed' | 'estimated' = hasSentDimensionCounts
+    ? sentProviderRequests > 0 && sentEstimatedRequests === 0
+      ? 'provider'
+      : sentProviderRequests > 0 && sentEstimatedRequests > 0
+        ? 'mixed'
+        : 'estimated'
+    : sentMeteringSource === 'provider'
+      ? (byMetering?.estimated_requests ?? 0) === 0
+        ? 'provider'
+        : 'mixed'
+      : sentMeteringSource === 'mixed' ||
+          (byMetering?.exact_requests ?? 0) > 0 ||
+          String(netSavings.metering_precision || '').toLowerCase() === 'mixed'
+        ? 'mixed'
+        : 'estimated';
+  const isPureProviderSent = sentTokensSourceKind === 'provider';
+  const isMixedSentSources = sentTokensSourceKind === 'mixed';
 
   // R4-P2-04: Surface dropped detail counts across requests, model calls, and workbench records.
   const reqDetailDropped = Math.max(
@@ -479,6 +493,8 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
         liveBreakdown={health?.breakdown}
         consumerUsdPer1M={consumerUsdPer1M}
         totalNetSavedUsd={series?.net_savings?.net_saved_usd}
+        operatingCostComplete={netSavings.operating_cost_complete}
+        unknownOperatingCostCalls={netSavings.unknown_operating_cost_calls}
       />
     </section>
   );

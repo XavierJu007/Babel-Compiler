@@ -1,13 +1,15 @@
-import { ShieldCheck } from 'lucide-react';
+import { AlertTriangle, ShieldCheck } from 'lucide-react';
 import type { NetSavingsLedgerSummary, ProxyROISummary } from '../../../api/types';
 import Button from '../../../components/ui/Button';
 import StatusTag from '../../../components/ui/StatusTag';
 import {
+  formatIncompleteNetLabel,
   formatMeteringPricingSource,
   formatMeteringSavingsSource,
   formatMeteringTokenSource,
   formatPrecisionLabel,
   formatSignedUsd,
+  getOperatingCostCompleteness,
 } from '../../../shared/formatting/tokens';
 
 export interface CostWaterfallLedgerProps {
@@ -50,17 +52,24 @@ export default function CostWaterfallLedger({
         : compilerCost + validatorCost;
 
   const mq = ledger.metering_quality;
+  const { incomplete: operatingCostIncomplete, unknownCalls: unknownOperatingCalls } =
+    getOperatingCostCompleteness(ledger);
+  const { incomplete: sessionOperatingIncomplete } = getOperatingCostCompleteness(sessionRoi);
   const pricingTagLabel = mq
     ? formatMeteringPricingSource(mq.pricing)
-    : ledger.pricing_snapshot_applied
-      ? '请求时刻价格快照'
-      : '当前方案费率估算';
+    : ledger.pricing_basis
+      ? formatMeteringPricingSource(ledger.pricing_basis)
+      : ledger.pricing_snapshot_applied
+        ? '请求时刻价格快照'
+        : '当前方案费率估算';
   const pricingTagTone =
-    mq?.pricing === 'model_snapshot' || (!mq && ledger.pricing_snapshot_applied)
-      ? 'info'
-      : mq?.pricing === 'mixed'
-        ? 'warn'
-        : 'neutral';
+    mq?.pricing === 'partial_unknown' || ledger.pricing_basis === 'partial_unknown' || operatingCostIncomplete
+      ? 'warn'
+      : mq?.pricing === 'model_snapshot' || (!mq && ledger.pricing_snapshot_applied)
+        ? 'info'
+        : mq?.pricing === 'mixed'
+          ? 'warn'
+          : 'neutral';
 
   return (
     <section
@@ -70,14 +79,29 @@ export default function CostWaterfallLedger({
     >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-4 py-2.5">
         <div className="flex flex-wrap items-center gap-2">
-          <ShieldCheck className="h-4 w-4 text-[var(--status-ok)]" aria-hidden="true" />
+          {operatingCostIncomplete ? (
+            <AlertTriangle className="h-4 w-4 text-[var(--status-warn)]" aria-hidden="true" />
+          ) : (
+            <ShieldCheck className="h-4 w-4 text-[var(--status-ok)]" aria-hidden="true" />
+          )}
           <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">
             真实成本账本（{rangeLabel}）
           </h2>
           <StatusTag tone={precision.tone} label={precision.label} />
           <StatusTag tone={pricingTagTone} label={pricingTagLabel} />
+          {operatingCostIncomplete && (
+            <StatusTag
+              data-testid="ledger-incomplete-operating-cost-badge"
+              tone="warn"
+              label={
+                unknownOperatingCalls > 0
+                  ? `上限估算 · 不含 ${unknownOperatingCalls.toLocaleString()} 次未定价编译调用`
+                  : '上限估算 · 运营成本不完整'
+              }
+            />
+          )}
         </div>
-        {!ledger.pricing_configured && onOpenSettings && (
+        {(!ledger.pricing_configured || operatingCostIncomplete) && onOpenSettings && (
           <Button size="sm" variant="secondary" onClick={onOpenSettings}>
             配置模型单价
           </Button>
@@ -131,14 +155,20 @@ export default function CostWaterfallLedger({
                 </div>
               )}
               <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-1 text-[var(--text-muted)]">
-                <span>代理运营成本合计</span>
+                <span>
+                  代理运营成本合计
+                  {operatingCostIncomplete ? '（部分未定价）' : ''}
+                </span>
                 <span>{totalOperatingCost > 0 ? `+${formatSignedUsd(totalOperatingCost)}` : '$0.0000'}</span>
               </div>
             </div>
           ) : (
             <>
               <div className="flex items-center justify-between py-1">
-                <span className="text-[var(--text-secondary)]">编译模型成本</span>
+                <span className="text-[var(--text-secondary)]">
+                  编译模型成本
+                  {operatingCostIncomplete ? '（部分未定价）' : ''}
+                </span>
                 <span className="text-[var(--text-secondary)]">
                   {compilerCost > 0 ? `+${formatSignedUsd(compilerCost)}` : '$0.0000'}
                 </span>
@@ -153,16 +183,47 @@ export default function CostWaterfallLedger({
           )}
 
           <div className="space-y-1.5 border-t border-[var(--border-strong)] pt-2.5">
-            <div className="flex items-center justify-between text-sm font-semibold">
-              <span className="text-[var(--text-primary)]">净节省</span>
-              <span className={netSaved < 0 ? 'text-[var(--status-error)]' : 'text-[var(--status-ok)]'}>
+            <div className="flex items-center justify-between gap-2 text-sm font-semibold">
+              <span className={operatingCostIncomplete ? 'text-[var(--status-warn)]' : 'text-[var(--text-primary)]'}>
+                {operatingCostIncomplete ? formatIncompleteNetLabel(unknownOperatingCalls) : '净节省'}
+              </span>
+              <span
+                className={
+                  netSaved < 0
+                    ? 'text-[var(--status-error)]'
+                    : operatingCostIncomplete
+                      ? 'text-[var(--status-warn)]'
+                      : 'text-[var(--status-ok)]'
+                }
+              >
                 {formatSignedUsd(netSaved)}
               </span>
             </div>
             <div className="flex items-center justify-between text-xs">
-              <span className="text-[var(--text-muted)]">净成本降低</span>
-              <span className="font-semibold text-[var(--accent-cyan)]">{netReductionPct.toFixed(1)}%</span>
+              <span className="text-[var(--text-muted)]">
+                {operatingCostIncomplete ? '净成本降低（上限估算）' : '净成本降低'}
+              </span>
+              <span
+                className={`font-semibold ${
+                  operatingCostIncomplete ? 'text-[var(--status-warn)]' : 'text-[var(--accent-cyan)]'
+                }`}
+              >
+                {netReductionPct.toFixed(1)}%
+              </span>
             </div>
+            {operatingCostIncomplete && (
+              <div
+                data-testid="ledger-incomplete-operating-cost-warning"
+                className="flex items-start gap-1.5 rounded-[4px] border border-[var(--status-warn)]/40 bg-[var(--status-warn-tint)] px-2.5 py-1.5 font-sans text-[11px] leading-relaxed text-[var(--status-warn)]"
+              >
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  {unknownOperatingCalls > 0
+                    ? `当前窗口存在 ${unknownOperatingCalls.toLocaleString()} 次未定价编译/校验调用，上方净节省仅为上限估算，不可视为完整已验证净收益。`
+                    : '当前窗口存在未定价编译/校验调用，上方净节省仅为上限估算，不可视为完整已验证净收益。'}
+                </span>
+              </div>
+            )}
           </div>
         </div>
 
@@ -224,12 +285,18 @@ export default function CostWaterfallLedger({
                 </div>
                 <div>
                   <div className="text-[var(--text-muted)]">盈亏平衡状态</div>
-                  <div className="mt-0.5 text-[var(--text-secondary)]">
-                    {sessionRoi.cost_break_even_reached
-                      ? '已达成本正收益'
-                      : sessionRoi.break_even_reached
-                        ? 'Token 净正收益'
-                        : '观察积累中'}
+                  <div
+                    className={`mt-0.5 ${
+                      sessionOperatingIncomplete ? 'text-[var(--status-warn)]' : 'text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    {sessionOperatingIncomplete
+                      ? '运营成本未完整定价'
+                      : sessionRoi.cost_break_even_reached
+                        ? '已达成本正收益'
+                        : sessionRoi.break_even_reached
+                          ? 'Token 净正收益'
+                          : '观察积累中'}
                   </div>
                 </div>
               </>

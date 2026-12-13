@@ -95,6 +95,8 @@ export function formatMeteringTokenSource(source?: string): string {
       return 'Tokenizer 分词';
     case 'heuristic':
       return '启发式估算';
+    case 'mixed':
+      return '混合来源';
     default:
       return '未知';
   }
@@ -119,9 +121,26 @@ export function formatMeteringPricingSource(source?: string): string {
       return '方案默认费率估算';
     case 'mixed':
       return '混合费率';
+    case 'partial_unknown':
+      return '部分费率缺失';
     default:
       return '未配置费率';
   }
+}
+
+export function getOperatingCostCompleteness(source?: {
+  operating_cost_complete?: boolean;
+  unknown_operating_cost_calls?: number;
+} | null): { incomplete: boolean; unknownCalls: number } {
+  const unknownCalls = Math.max(0, Math.floor(Number(source?.unknown_operating_cost_calls) || 0));
+  const incomplete = source?.operating_cost_complete === false || unknownCalls > 0;
+  return { incomplete, unknownCalls };
+}
+
+export function formatIncompleteNetLabel(unknownCalls: number): string {
+  return unknownCalls > 0
+    ? `净节省（不含 ${unknownCalls.toLocaleString()} 次未定价编译调用）`
+    : '净节省（不含未定价编译调用·上限估算）';
 }
 
 export function formatProxyModeMeta(mode?: string): {

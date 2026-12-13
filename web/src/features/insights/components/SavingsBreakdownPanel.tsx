@@ -7,6 +7,7 @@ import {
   formatCompactTokens,
   formatExactTokens,
   formatSignedUsd,
+  getOperatingCostCompleteness,
 } from '../../../shared/formatting/tokens';
 
 export type BreakdownGroupKey =
@@ -22,6 +23,8 @@ export interface SavingsBreakdownPanelProps {
   liveBreakdown?: ProxyBreakdown | null;
   consumerUsdPer1M?: number;
   totalNetSavedUsd?: number;
+  operatingCostComplete?: boolean;
+  unknownOperatingCostCalls?: number;
 }
 
 const GROUP_OPTIONS: Array<{ id: BreakdownGroupKey; label: string }> = [
@@ -38,9 +41,16 @@ export default function SavingsBreakdownPanel({
   liveBreakdown,
   consumerUsdPer1M = 0,
   totalNetSavedUsd,
+  operatingCostComplete,
+  unknownOperatingCostCalls,
 }: SavingsBreakdownPanelProps) {
   const [groupBy, setGroupBy] = useState<BreakdownGroupKey>('client');
 
+  const { incomplete: operatingCostIncomplete, unknownCalls: unknownOperatingCalls } =
+    getOperatingCostCompleteness({
+      operating_cost_complete: operatingCostComplete,
+      unknown_operating_cost_calls: unknownOperatingCostCalls,
+    });
   const exactReq = breakdowns?.by_metering?.exact_requests ?? 0;
   const estReq = breakdowns?.by_metering?.estimated_requests ?? 0;
   const unattributedCost = Math.max(0, Number(breakdowns?.unattributed_operating_cost_usd) || 0);
@@ -71,6 +81,17 @@ export default function SavingsBreakdownPanel({
               <StatusTag tone="ok" label={`精确 ${exactReq}`} />
               <StatusTag tone="neutral" label={`估算 ${estReq}`} />
             </div>
+          )}
+          {operatingCostIncomplete && (
+            <StatusTag
+              data-testid="breakdown-incomplete-operating-cost-badge"
+              tone="warn"
+              label={
+                unknownOperatingCalls > 0
+                  ? `净节省上限 · 不含 ${unknownOperatingCalls.toLocaleString()} 次未定价调用`
+                  : '净节省上限 · 运营成本不完整'
+              }
+            />
           )}
         </div>
 

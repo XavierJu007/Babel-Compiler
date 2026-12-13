@@ -39,7 +39,9 @@ import {
   formatCompactTokens,
   formatDisplayUsd,
   formatExactTokens,
+  formatIncompleteNetLabel,
   formatProxyModeMeta,
+  getOperatingCostCompleteness,
 } from '../../shared/formatting/tokens';
 import CompactTopologyBar from './components/CompactTopologyBar';
 import DryRunLabPanel from './components/DryRunLabPanel';
@@ -189,6 +191,8 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
   const hasLedgerScope = Boolean(effectiveLedgerRoi);
   const activeScope: KpiScope = kpiScope === 'ledger' && hasLedgerScope ? 'ledger' : 'session';
   const scopedRoi = activeScope === 'ledger' ? effectiveLedgerRoi : effectiveSessionRoi;
+  const { incomplete: scopedOperatingIncomplete, unknownCalls: scopedUnknownOperatingCalls } =
+    getOperatingCostCompleteness(scopedRoi);
 
   const processRequestsTotal = Number(metrics?.requests_total ?? 0);
   const hasLifecycleCounts =
@@ -631,20 +635,40 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
               <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
                 <span>{activeScope === 'ledger' ? '历史账本净节省' : '会话净节省'}</span>
                 {scopedRoi?.pricing_configured ? (
-                  <span className="font-mono text-[var(--text-faint)]">已扣编译开销</span>
+                  scopedOperatingIncomplete ? (
+                    <StatusTag
+                      data-testid="proxy-kpi-incomplete-operating-cost-badge"
+                      tone="warn"
+                      label="上限估算"
+                    />
+                  ) : (
+                    <span className="font-mono text-[var(--text-faint)]">已扣编译开销</span>
+                  )
                 ) : (
                   <span className="font-mono text-[var(--text-faint)]">未配置单价</span>
                 )}
               </div>
               <div
                 className={`babel-kpi-hero mt-1.5 ${
-                  (scopedRoi?.net_saved_usd ?? 0) < 0 ? 'text-[var(--status-error)]' : 'text-[var(--status-ok)]'
+                  (scopedRoi?.net_saved_usd ?? 0) < 0
+                    ? 'text-[var(--status-error)]'
+                    : scopedRoi?.pricing_configured && scopedOperatingIncomplete
+                      ? 'text-[var(--status-warn)]'
+                      : 'text-[var(--status-ok)]'
                 }`}
               >
                 {scopedRoi?.pricing_configured
                   ? formatDisplayUsd(scopedRoi.net_saved_usd ?? 0)
                   : `${formatCompactTokens(scopedRoi?.net_saved_tokens ?? savedTokensTotal)} tok`}
               </div>
+              {scopedRoi?.pricing_configured && scopedOperatingIncomplete && (
+                <div
+                  data-testid="proxy-kpi-incomplete-operating-cost-warning"
+                  className="mt-1 text-[11px] font-medium text-[var(--status-warn)]"
+                >
+                  {formatIncompleteNetLabel(scopedUnknownOperatingCalls)}
+                </div>
+              )}
               <div className="mt-1.5 font-mono text-xs text-[var(--text-muted)] tabular-nums">
                 {hasLifecycleCounts ? `完成请求 ${requestsTotal.toLocaleString()}` : `请求 ${requestsTotal.toLocaleString()}`}{' '}
                 · 透传 {passthroughTotal.toLocaleString()}
