@@ -138,16 +138,138 @@ func ClassifyReason(decision, strategy, reason string, cacheHit bool) ReasonCode
 	}
 }
 
-// StageTiming records the outcome and duration of a single compression pipeline stage.
-type StageTiming struct {
-	Name       string  `json:"name"`
-	Label      string  `json:"label"`
-	Status     string  `json:"status"` // ok | skipped | failed | fallback
-	DurationMs float64 `json:"duration_ms"`
-	Detail     string  `json:"detail,omitempty"`
+// ProxyMode defines the explicit transparent proxy operating mode.
+type ProxyMode string
+
+const (
+	ProxyModeActive      ProxyMode = "active"
+	ProxyModeDryRun      ProxyMode = "dry_run"
+	ProxyModePassthrough ProxyMode = "passthrough"
+)
+
+// ExperimentState defines the Dry-Run Lab experiment lifecycle independently from ProxyMode.
+type ExperimentState string
+
+const (
+	ExperimentIdle      ExperimentState = "idle"
+	ExperimentRunning   ExperimentState = "running"
+	ExperimentCompleted ExperimentState = "completed"
+)
+
+// ModelCallPurpose classifies why a Babel-side model invocation was made.
+type ModelCallPurpose string
+
+const (
+	PurposeProxySyncCompile  ModelCallPurpose = "proxy_sync_compile"
+	PurposeProxyAsyncWarmup  ModelCallPurpose = "proxy_async_warmup"
+	PurposeValidator         ModelCallPurpose = "validator"
+	PurposeReader            ModelCallPurpose = "reader"
+	PurposeFallbackCompile   ModelCallPurpose = "fallback_compile"
+	PurposeManualWorkbench   ModelCallPurpose = "manual_workbench"
+	PurposeDryRunCompile     ModelCallPurpose = "dry_run_compile"
+)
+
+// IsLiveOperatingCost reports whether this model call purpose is a live proxy operating cost
+// (and therefore deducted from live proxy gross savings).
+func (p ModelCallPurpose) IsLiveOperatingCost() bool {
+	switch p {
+	case PurposeProxySyncCompile, PurposeProxyAsyncWarmup, PurposeFallbackCompile, PurposeValidator, PurposeReader:
+		return true
+	default:
+		return false
+	}
 }
 
-// PricingSnapshot captures per-1M USD pricing at the exact moment a request completes.
+// PricingBasis indicates how a USD rate snapshot was determined.
+const (
+	PricingBasisModelSnapshot   = "model_snapshot"
+	PricingBasisProfileEstimate = "profile_estimate"
+	PricingBasisMixed           = "mixed"
+	PricingBasisUnknown         = "unknown"
+)
+
+// MeteringQuality describes the provenance of each metering component rather than
+// collapsing counterfactual tokenizer counts into a single optimistic boolean.
+type MeteringQuality struct {
+	Original string `json:"original"` // provider | tokenizer | heuristic | unknown
+	Sent     string `json:"sent"`     // provider | tokenizer | heuristic | unknown
+	Savings  string `json:"savings"`  // derived | estimated
+	Pricing  string `json:"pricing"`  // model_snapshot | profile_estimate | mixed | unknown
+}
+
+// OperatingCostBreakdown exposes non-overlapping USD cost slices across all Babel model roles.
+// Live proxy operating cost = SyncCompileUSD + AsyncWarmupUSD + FallbackCompileUSD + ValidatorUSD + ReaderUSD.
+// ManualWorkbenchUSD and DryRunUSD are tracked independently and never deducted from live proxy net savings.
+type OperatingCostBreakdown struct {
+	SyncCompileUSD     float64 `json:"sync_compile_usd"`
+	AsyncWarmupUSD     float64 `json:"async_warmup_usd"`
+	FallbackCompileUSD float64 `json:"fallback_compile_usd"`
+	ValidatorUSD       float64 `json:"validator_usd"`
+	ReaderUSD          float64 `json:"reader_usd"`
+	ManualWorkbenchUSD float64 `json:"manual_workbench_usd"`
+	DryRunUSD          float64 `json:"dry_run_usd"`
+}
+
+// LiveTotal returns the sum of all live proxy operating cost components.
+func (b OperatingCostBreakdown) LiveTotal() float64 {
+	return b.SyncCompileUSD + b.AsyncWarmupUSD + b.FallbackCompileUSD + b.ValidatorUSD + b.ReaderUSD
+}
+
+// CompilerLiveTotal returns live proxy compiler spend (sync + async warmup + fallback).
+func (b OperatingCostBreakdown) CompilerLiveTotal() float64 {
+	return b.SyncCompileUSD + b.AsyncWarmupUSD + b.FallbackCompileUSD
+}
+
+// ValidatorLiveTotal returns live proxy validation spend (auditor/comparator + reader).
+func (b OperatingCostBreakdown) ValidatorLiveTotal() float64 {
+	return b.ValidatorUSD + b.ReaderUSD
+}
+
+// Rounded returns a copy with microdollar rounding for stable JSON display.
+func (b OperatingCostBreakdown) Rounded() OperatingCostBreakdown {
+	return OperatingCostBreakdown{
+		SyncCompileUSD:     RoundUSD(b.SyncCompileUSD),
+		AsyncWarmupUSD:     RoundUSD(b.AsyncWarmupUSD),
+		FallbackCompileUSD: RoundUSD(b.FallbackCompileUSD),
+		ValidatorUSD:       RoundUSD(b.ValidatorUSD),
+		ReaderUSD:          RoundUSD(b.ReaderUSD),
+		ManualWorkbenchUSD: RoundUSD(b.ManualWorkbenchUSD),
+		DryRunUSD:          RoundUSD(b.DryRunUSD),
+	}
+}
+
+// PersistenceHealth exposes real disk persistence status for cost ledger and savings history.
+type PersistenceHealth struct {
+	Status        string `json:"status"` // ok | degraded | error
+	LastSuccessAt string `json:"last_success_at,omitempty"`
+	LastAttemptAt string `json:"last_attempt_at,omitempty"`
+	FailedWrites  uint64 `json:"failed_writes"`
+	LastError     string `json:"last_error,omitempty"`
+	PendingEvents int    `json:"pending_events"`
+}
+
+// BlockReason records a structured per-block compression decision without parsing prose.
+type BlockReason struct {
+	Role             string     `json:"role"`
+	Strategy         string     `json:"strategy"`
+	ReasonCode       ReasonCode `json:"reason_code"`
+	ReasonLabel      string     `json:"reason_label"`
+	ValidationMethod string     `json:"validation_method,omitempty"`
+}
+
+// StageTiming records the real execution observation and duration of a single pipeline stage.
+type StageTiming struct {
+	Name       string   `json:"name"`
+	Label      string   `json:"label"`
+	Executed   bool     `json:"executed"`
+	Status     string   `json:"status"` // passed | failed | skipped | not_applicable | reused_validation | unknown
+	DurationMs float64  `json:"duration_ms"`
+	Method     string   `json:"method,omitempty"`
+	Detail     string   `json:"detail,omitempty"`
+	Evidence   []string `json:"evidence,omitempty"`
+}
+
+// PricingSnapshot captures per-1M USD pricing at the exact moment a request or model call completes.
 // Cost calculations MUST always use the recorded snapshot rather than current config.
 type PricingSnapshot struct {
 	ConsumerInputUSDPer1M  float64 `json:"consumer_input_usd_per_1m"`
@@ -162,21 +284,74 @@ func (p PricingSnapshot) HasPricing() bool {
 	return p.Configured || p.ConsumerInputUSDPer1M > 0 || p.CompilerInputUSDPer1M > 0 || p.CompilerOutputUSDPer1M > 0
 }
 
+// ModelCallCompleted is an independent cost event emitted directly at each actual Babel-side
+// LLM invocation site (sync compile, async warmup, fallback, validator, reader, workbench, dry-run).
+type ModelCallCompleted struct {
+	CallID       string           `json:"call_id"`
+	RequestID    string           `json:"request_id,omitempty"`
+	JobID        string           `json:"job_id,omitempty"`
+	Purpose      ModelCallPurpose `json:"purpose"`
+	Profile      string           `json:"profile,omitempty"`
+	Model        string           `json:"model,omitempty"`
+	InputTokens  int64            `json:"input_tokens"`
+	OutputTokens int64            `json:"output_tokens"`
+	Pricing      PricingSnapshot  `json:"pricing"`
+	CostUSD      float64          `json:"cost_usd"`
+	PricingBasis string           `json:"pricing_basis"` // model_snapshot | profile_estimate | unknown
+	Timestamp    time.Time        `json:"timestamp"`
+}
+
+// Normalize enforces accounting invariants and computes CostUSD from the call's own pricing snapshot.
+func (m *ModelCallCompleted) Normalize() {
+	if m.Timestamp.IsZero() {
+		m.Timestamp = time.Now()
+	}
+	if m.InputTokens < 0 {
+		m.InputTokens = 0
+	}
+	if m.OutputTokens < 0 {
+		m.OutputTokens = 0
+	}
+	if m.Purpose == "" {
+		m.Purpose = PurposeProxySyncCompile
+	}
+	if m.Pricing.HasPricing() {
+		m.Pricing.Configured = true
+	}
+	if m.PricingBasis == "" {
+		if m.Pricing.HasPricing() {
+			m.PricingBasis = PricingBasisProfileEstimate
+		} else {
+			m.PricingBasis = PricingBasisUnknown
+		}
+	}
+	if m.CostUSD <= 0 && m.Pricing.HasPricing() {
+		m.CostUSD = (float64(m.InputTokens)*m.Pricing.CompilerInputUSDPer1M + float64(m.OutputTokens)*m.Pricing.CompilerOutputUSDPer1M) / 1e6
+	}
+	if m.CostUSD < 0 {
+		m.CostUSD = 0
+	}
+}
+
 // MeteringDetail carries per-request token and USD accounting for the Request Inspector.
 type MeteringDetail struct {
-	OriginalTokens       int64            `json:"original_tokens"`
-	SentTokens           int64            `json:"sent_tokens"`
-	SavedTokens          int64            `json:"saved_tokens"`
-	CompilerInputTokens  int64            `json:"compiler_input_tokens"`
-	CompilerOutputTokens int64            `json:"compiler_output_tokens"`
-	ValidatorInputTokens int64            `json:"validator_input_tokens"`
-	ValidatorOutputTokens int64           `json:"validator_output_tokens"`
-	Precision            string           `json:"precision"` // exact | estimated
-	PricingSnapshot      *PricingSnapshot `json:"pricing_snapshot,omitempty"`
-	GrossSavedUSD        float64          `json:"gross_saved_usd"`
-	CompilerCostUSD      float64          `json:"compiler_cost_usd"`
-	ValidatorCostUSD     float64          `json:"validator_cost_usd"`
-	NetSavedUSD          float64          `json:"net_saved_usd"`
+	OriginalTokens        int64            `json:"original_tokens"`
+	SentTokens            int64            `json:"sent_tokens"`
+	CandidateTokens       int64            `json:"candidate_tokens,omitempty"`
+	SavedTokens           int64            `json:"saved_tokens"`
+	UpstreamPromptTokens  int64            `json:"upstream_prompt_tokens,omitempty"`
+	CompilerInputTokens   int64            `json:"compiler_input_tokens"`
+	CompilerOutputTokens  int64            `json:"compiler_output_tokens"`
+	ValidatorInputTokens  int64            `json:"validator_input_tokens"`
+	ValidatorOutputTokens int64            `json:"validator_output_tokens"`
+	Precision             string           `json:"precision"` // exact | mixed | estimated
+	MeteringQuality       *MeteringQuality `json:"metering_quality,omitempty"`
+	PricingBasis          string           `json:"pricing_basis,omitempty"`
+	PricingSnapshot       *PricingSnapshot `json:"pricing_snapshot,omitempty"`
+	GrossSavedUSD         float64          `json:"gross_saved_usd"`
+	CompilerCostUSD       float64          `json:"compiler_cost_usd"`
+	ValidatorCostUSD      float64          `json:"validator_cost_usd"`
+	NetSavedUSD           float64          `json:"net_saved_usd"`
 }
 
 // RequestCompleted is the single source of truth event emitted ONCE per proxy request
@@ -195,13 +370,15 @@ type RequestCompleted struct {
 	Strategy          string `json:"strategy"`           // local_fast | cache | llm | distill | passthrough | ...
 	CompressionSource string `json:"compression_source"` // local | llm | passthrough
 	CacheHit          bool   `json:"cache_hit"`
+	Unmetered         bool   `json:"unmetered,omitempty"`
 
 	UpstreamStatus int  `json:"upstream_status"`
 	UpstreamOK     bool `json:"upstream_ok"`
 
-	ReasonCode   ReasonCode `json:"reason_code"`
-	ReasonLabel  string     `json:"reason_label"`
-	ReasonDetail string     `json:"reason_detail,omitempty"`
+	ReasonCode   ReasonCode    `json:"reason_code"`
+	ReasonLabel  string        `json:"reason_label"`
+	ReasonDetail string        `json:"reason_detail,omitempty"`
+	BlockReasons []BlockReason `json:"block_reasons,omitempty"`
 
 	// Request-level token accounting (never mixed with block-level sub-counts).
 	OriginalTokens int64 `json:"original_tokens"`
@@ -219,8 +396,17 @@ type RequestCompleted struct {
 	ValidatorInputTokens  int64 `json:"validator_input_tokens"`
 	ValidatorOutputTokens int64 `json:"validator_output_tokens"`
 
+	// ModelCallsAccounted marks that individual ModelCallCompleted events already booked
+	// this request's compiler/validator spend into the cost ledger, preventing double-counting.
+	// CompilerCostUSD / ValidatorCostUSD carry the exact per-request summed USD for display & model attribution.
+	ModelCallsAccounted bool    `json:"model_calls_accounted,omitempty"`
+	CompilerCostUSD     float64 `json:"compiler_cost_usd,omitempty"`
+	ValidatorCostUSD    float64 `json:"validator_cost_usd,omitempty"`
+
 	ExactMetering   bool            `json:"exact_metering"`
+	MeteringQuality MeteringQuality `json:"metering_quality,omitempty"`
 	TokenEncoding   string          `json:"token_encoding,omitempty"`
+	PricingBasis    string          `json:"pricing_basis,omitempty"`
 	PricingSnapshot PricingSnapshot `json:"pricing_snapshot"`
 
 	LatencyMs        int64         `json:"latency_ms"`
@@ -319,46 +505,114 @@ func (e *RequestCompleted) Normalize() {
 	if e.PricingSnapshot.HasPricing() {
 		e.PricingSnapshot.Configured = true
 	}
+	if e.PricingBasis == "" {
+		if e.PricingSnapshot.HasPricing() {
+			e.PricingBasis = PricingBasisProfileEstimate
+		} else {
+			e.PricingBasis = PricingBasisUnknown
+		}
+	}
+	if e.OriginalTokens == 0 && (e.Outcome == "bypass" || e.Outcome == "oversize") {
+		e.Unmetered = true
+	}
+	if e.MeteringQuality == (MeteringQuality{}) {
+		origSrc := "heuristic"
+		sentSrc := "heuristic"
+		savingsSrc := "estimated"
+		if e.Unmetered || e.OriginalTokens == 0 {
+			origSrc = "unknown"
+			sentSrc = "unknown"
+		} else if e.ExactMetering {
+			// Legacy callers/tests that explicitly set ExactMetering without MeteringQuality.
+			origSrc = "provider"
+			sentSrc = "provider"
+			savingsSrc = "derived"
+		} else {
+			if e.TokenEncoding != "" && e.TokenEncoding != "estimate" {
+				origSrc = "tokenizer"
+				sentSrc = "tokenizer"
+			}
+			if e.UpstreamPromptTokens > 0 {
+				sentSrc = "provider"
+				if e.SavedTokens == 0 {
+					origSrc = "provider"
+					savingsSrc = "derived"
+				}
+			}
+		}
+		e.MeteringQuality = MeteringQuality{
+			Original: origSrc,
+			Sent:     sentSrc,
+			Savings:  savingsSrc,
+			Pricing:  e.PricingBasis,
+		}
+	} else {
+		if e.MeteringQuality.Pricing == "" {
+			e.MeteringQuality.Pricing = e.PricingBasis
+		}
+		e.ExactMetering = e.MeteringQuality.Original == "provider" && e.MeteringQuality.Sent == "provider"
+	}
 }
 
-// ComputeCosts calculates request-time USD costs strictly from the event's PricingSnapshot.
+// ComputeCosts calculates request-time USD costs strictly from the event's PricingSnapshot
+// (or exact per-model ModelCallCompleted totals when ModelCallsAccounted is true).
 func (e RequestCompleted) ComputeCosts() (origCostUSD, grossSavedUSD, compilerCostUSD, validatorCostUSD, upstreamCacheSavedUSD, netSavedUSD float64) {
 	p := e.PricingSnapshot
-	if !p.HasPricing() {
-		return 0, 0, 0, 0, 0, 0
+	if e.ModelCallsAccounted {
+		compilerCostUSD = e.CompilerCostUSD
+		validatorCostUSD = e.ValidatorCostUSD
+	} else if p.HasPricing() {
+		compilerCostUSD = (float64(e.CompilerInputTokens)*p.CompilerInputUSDPer1M + float64(e.CompilerOutputTokens)*p.CompilerOutputUSDPer1M) / 1e6
+		validatorCostUSD = (float64(e.ValidatorInputTokens)*p.CompilerInputUSDPer1M + float64(e.ValidatorOutputTokens)*p.CompilerOutputUSDPer1M) / 1e6
 	}
-	origCostUSD = float64(e.OriginalTokens) * p.ConsumerInputUSDPer1M / 1e6
-	compilerCostUSD = (float64(e.CompilerInputTokens)*p.CompilerInputUSDPer1M + float64(e.CompilerOutputTokens)*p.CompilerOutputUSDPer1M) / 1e6
-	validatorCostUSD = (float64(e.ValidatorInputTokens)*p.CompilerInputUSDPer1M + float64(e.ValidatorOutputTokens)*p.CompilerOutputUSDPer1M) / 1e6
+	if p.HasPricing() {
+		origCostUSD = float64(e.OriginalTokens) * p.ConsumerInputUSDPer1M / 1e6
+		if e.Mode == "live" && e.UpstreamOK {
+			grossSavedUSD = float64(e.SavedTokens) * p.ConsumerInputUSDPer1M / 1e6
+			upstreamCacheSavedUSD = float64(e.UpstreamCachedTokens) * p.ConsumerInputUSDPer1M * p.CacheReadDiscount / 1e6
+		}
+	}
 	if e.Mode == "live" && e.UpstreamOK {
-		grossSavedUSD = float64(e.SavedTokens) * p.ConsumerInputUSDPer1M / 1e6
-		upstreamCacheSavedUSD = float64(e.UpstreamCachedTokens) * p.ConsumerInputUSDPer1M * p.CacheReadDiscount / 1e6
 		netSavedUSD = grossSavedUSD - compilerCostUSD - validatorCostUSD
+	} else if e.Mode == "live" && !e.UpstreamOK {
+		netSavedUSD = -(compilerCostUSD + validatorCostUSD)
 	}
 	return origCostUSD, grossSavedUSD, compilerCostUSD, validatorCostUSD, upstreamCacheSavedUSD, netSavedUSD
 }
 
 // BuildMetering constructs the Inspector MeteringDetail from a normalized event.
 func (e RequestCompleted) BuildMetering() MeteringDetail {
+	e.Normalize()
 	_, grossSavedUSD, compilerCostUSD, validatorCostUSD, _, netSavedUSD := e.ComputeCosts()
 	precision := "estimated"
-	if e.ExactMetering {
+	if e.ExactMetering || (e.MeteringQuality.Original == "provider" && e.MeteringQuality.Sent == "provider") {
 		precision = "exact"
+	} else if e.MeteringQuality.Sent == "provider" || e.MeteringQuality.Original == "tokenizer" || e.MeteringQuality.Sent == "tokenizer" {
+		precision = "mixed"
 	}
 	var snapCopy *PricingSnapshot
 	if e.PricingSnapshot.HasPricing() {
 		s := e.PricingSnapshot
 		snapCopy = &s
 	}
+	mq := e.MeteringQuality
+	candidateTokens := e.OriginalTokens - e.SavedTokens
+	if candidateTokens < 0 {
+		candidateTokens = 0
+	}
 	return MeteringDetail{
 		OriginalTokens:        e.OriginalTokens,
 		SentTokens:            e.SentTokens,
+		CandidateTokens:       candidateTokens,
 		SavedTokens:           e.SavedTokens,
+		UpstreamPromptTokens:  e.UpstreamPromptTokens,
 		CompilerInputTokens:   e.CompilerInputTokens,
 		CompilerOutputTokens:  e.CompilerOutputTokens,
 		ValidatorInputTokens:  e.ValidatorInputTokens,
 		ValidatorOutputTokens: e.ValidatorOutputTokens,
 		Precision:             precision,
+		MeteringQuality:       &mq,
+		PricingBasis:          e.PricingBasis,
 		PricingSnapshot:       snapCopy,
 		GrossSavedUSD:         RoundUSD(grossSavedUSD),
 		CompilerCostUSD:       RoundUSD(compilerCostUSD),

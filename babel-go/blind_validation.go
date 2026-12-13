@@ -43,6 +43,7 @@ const blindComparatorPrompt = `你是独立阅读结果的语义对照审阅器�
 
 type profileValidationCaller struct {
 	profile Profile
+	role    string // usageRoleValidator (default) | usageRoleReader
 }
 
 func (c profileValidationCaller) ModelName() string {
@@ -50,7 +51,11 @@ func (c profileValidationCaller) ModelName() string {
 }
 
 func (c profileValidationCaller) Call(ctx context.Context, sysPrompt, userPrompt string, temp float64, maxTokens int) (string, error) {
-	ctx = withUsageRole(ctx, usageRoleValidator)
+	role := c.role
+	if role == "" {
+		role = usageRoleValidator
+	}
+	ctx = withUsageRole(ctx, role)
 	return callLLMContextLimit(ctx, c.profile, sysPrompt, userPrompt, temp, maxTokens)
 }
 
@@ -61,8 +66,8 @@ func runBlindValidation(reader, comparator Profile, orig, candidate string, requ
 func runBlindValidationContext(ctx context.Context, reader, comparator Profile, orig, candidate string, required []string) ValidationResult {
 	return verification.RunBlind(
 		ctx,
-		profileValidationCaller{profile: reader},
-		profileValidationCaller{profile: comparator},
+		profileValidationCaller{profile: reader, role: usageRoleReader},
+		profileValidationCaller{profile: comparator, role: usageRoleValidator},
 		blindReaderPrompt,
 		blindComparatorPrompt,
 		orig,

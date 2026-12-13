@@ -240,7 +240,7 @@ func callLLMContextLimit(ctx context.Context, p Profile, sysPrompt, userPrompt s
 	if compTok <= 0 {
 		compTok = estimateTokensBPE(result.Choices[0].Message.Content)
 	}
-	recordModelCallUsageContext(ctx, promptTok, compTok)
+	recordModelCallUsageContextWithProfile(ctx, p, promptTok, compTok)
 	if reason := result.Choices[0].FinishReason; reason != "" && reason != "stop" {
 		// Preserve the returned text for inspection, while keeping the error
 		// authoritative. Readers and comparators must never accept partial JSON.
@@ -344,8 +344,28 @@ func runValidation(p Profile, orig, comp string, requiredKeywords []string) Vali
 	return runValidationContext(context.Background(), p, orig, comp, requiredKeywords)
 }
 
+func validationStageMethodName(mode string) string {
+	if normalizeValidationMode(mode) == "blind" {
+		return "blind_validation"
+	}
+	return "compare_llm"
+}
+
+func validationStageMethodForResult(valMethod, configuredMode string) string {
+	switch strings.ToLower(strings.TrimSpace(valMethod)) {
+	case "local_checks", "local_fast", "local_guards":
+		return "local_guards"
+	case "blind_read", "blind_validation", "blind":
+		return "blind_validation"
+	case "llm_compare", "compare_llm", "compare":
+		return "compare_llm"
+	default:
+		return validationStageMethodName(configuredMode)
+	}
+}
+
 func runValidationContext(ctx context.Context, p Profile, orig, comp string, requiredKeywords []string) ValidationResult {
-	return verification.RunCompare(ctx, profileValidationCaller{profile: p}, verifyGatePrompt, orig, comp, requiredKeywords)
+	return verification.RunCompare(ctx, profileValidationCaller{profile: p, role: usageRoleValidator}, verifyGatePrompt, orig, comp, requiredKeywords)
 }
 
 func validationSummary(result ValidationResult) string {
@@ -432,6 +452,7 @@ func validateCompileResponseWithRepair(ctx context.Context, req CompileReq, p, a
 			if cached, ok := validationCache.Get(cacheKey); ok {
 				out.Validation = cloneValidationResult(cached)
 				out.Audit = validationSummary(out.Validation)
+				recordRequestValidationReused(ctx, out.Validation.Method)
 				return out, nil
 			}
 			if proxyNegativeCacheTTL > 0 && negativeCache.Get(validationRejectMemoKey(cacheKey)) {
@@ -439,6 +460,7 @@ func validateCompileResponseWithRepair(ctx context.Context, req CompileReq, p, a
 				negativeHit = true
 				if !req.AutoRepairLiterals || len(checkDeterministicInvariants(req.Text, out.Compiled, req.RequiredKeywords)) == 0 {
 					out.Audit = validationSummary(out.Validation)
+					recordRequestValidationObservation(ctx, validationStageMethodName(p.ValidationMode), "failed", 0, out.Validation.Issues)
 					if req.StrictGate {
 						return out, &ValidationError{Validation: out.Validation}
 					}
@@ -461,16 +483,24 @@ func validateCompileResponseWithRepair(ctx context.Context, req CompileReq, p, a
 				if cached, ok := validationCache.Get(cacheKey); ok {
 					out.Validation = cloneValidationResult(cached)
 					out.Audit = validationSummary(out.Validation)
+					recordRequestValidationReused(ctx, out.Validation.Method)
 					return out, nil
 				}
 			}
 		}
 		if !negativeHit {
+			tVal := time.Now()
 			if p.ValidationMode == "blind" {
 				out.Validation = runBlindValidationContext(ctx, reader, auditor, req.Text, out.Compiled, req.RequiredKeywords)
 			} else {
 				out.Validation = runValidationContext(ctx, auditor, req.Text, out.Compiled, req.RequiredKeywords)
 			}
+			valDur := time.Since(tVal)
+			valObsStatus := "failed"
+			if out.Validation.Status == "passed" {
+				valObsStatus = "passed"
+			}
+			recordRequestValidationObservation(ctx, validationStageMethodForResult(out.Validation.Method, p.ValidationMode), valObsStatus, valDur, out.Validation.Issues)
 			// 只缓存通过的结论；failed 仅写入代理拒绝负缓存；error / not_run 一律不缓存。
 			if cacheable && out.Validation.Status == "passed" {
 				validationCache.Put(cacheKey, cloneValidationResult(out.Validation), proxyValidationCacheTTL)
@@ -511,11 +541,17 @@ func validateCompileResponseWithRepair(ctx context.Context, req CompileReq, p, a
 								}
 							}
 							if !repFromCache {
+								tRepVal := time.Now()
 								if p.ValidationMode == "blind" {
 									repV = runBlindValidationContext(ctx, reader, auditor, req.Text, repaired, req.RequiredKeywords)
 								} else {
 									repV = runValidationContext(ctx, auditor, req.Text, repaired, req.RequiredKeywords)
 								}
+								repObsStatus := "failed"
+								if repV.Status == "passed" {
+									repObsStatus = "passed"
+								}
+								recordRequestValidationObservation(ctx, validationStageMethodForResult(repV.Method, p.ValidationMode), repObsStatus, time.Since(tRepVal), repV.Issues)
 								if cacheable {
 									if repV.Status == "passed" {
 										validationCache.Put(repVKey, cloneValidationResult(repV), proxyValidationCacheTTL)
@@ -524,6 +560,8 @@ func validateCompileResponseWithRepair(ctx context.Context, req CompileReq, p, a
 										negativeCache.Put(validationRejectMemoKey(repVKey), proxyNegativeCacheTTL)
 									}
 								}
+							} else if repV.Status == "passed" {
+								recordRequestValidationReused(ctx, repV.Method)
 							}
 							if repV.Status == "passed" {
 								proxyMetrics.literalRepairSuccessTotal.Add(1)
@@ -769,6 +807,7 @@ func doCompileContext(ctx context.Context, req CompileReq) (CompileResp, error) 
 		var compiled string
 		var genErr error
 		strategy := "llm_compile"
+		tGen := time.Now()
 		if chunkPlan.shouldChunk {
 			strategy = "llm_parallel"
 			compiled, genErr = runParallelChunkGenerationWithOptions(generationContext, p, dialect, req.Text, chunkPlan.selectChunks(), true, req.NoCache, chunkStreamHooks{})
@@ -778,6 +817,8 @@ func doCompileContext(ctx context.Context, req CompileReq) (CompileResp, error) 
 		} else {
 			compiled, genErr = generateBabelCandidate(generationContext, p, dialect, req.Text)
 		}
+		isFallbackCall := modelCallMetaFromContext(generationContext).purpose == "fallback_compile"
+		recordRequestLLMCompileObservation(generationContext, time.Since(tGen), isFallbackCall, effectiveCompilerProfile(p).Model)
 		out := CompileResp{Compiled: compiled, Dialect: dialect.Name, Strategy: strategy}
 		if genErr != nil {
 			return out, genErr

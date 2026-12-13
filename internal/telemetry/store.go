@@ -5,13 +5,14 @@ import (
 	"time"
 )
 
-// EventSink consumes structured telemetry events emitted once final request outcomes are known.
+// EventSink consumes structured telemetry events emitted once final request outcomes or model calls complete.
 type EventSink interface {
 	OnRequestCompleted(evt RequestCompleted)
 	OnCompileCompleted(evt CompileCompleted)
+	OnModelCallCompleted(evt ModelCallCompleted)
 }
 
-// EventBus dispatches RequestCompleted and CompileCompleted events synchronously
+// EventBus dispatches RequestCompleted, CompileCompleted, and ModelCallCompleted events synchronously
 // to registered consumers (metrics, ledger, savings series, dry-run lab, history).
 type EventBus struct {
 	mu    sync.RWMutex
@@ -71,12 +72,25 @@ func (b *EventBus) EmitCompileCompleted(evt CompileCompleted) CompileCompleted {
 	return evt
 }
 
+// EmitModelCallCompleted normalizes and fans out an independent Babel-side model call cost event.
+func (b *EventBus) EmitModelCallCompleted(evt ModelCallCompleted) ModelCallCompleted {
+	evt.Normalize()
+	b.mu.RLock()
+	sinks := append([]EventSink(nil), b.sinks...)
+	b.mu.RUnlock()
+	for _, s := range sinks {
+		s.OnModelCallCompleted(evt)
+	}
+	return evt
+}
+
 // LedgerStore abstracts cost-ledger & telemetry event storage so default compact JSON
 // persistence can be cleanly swapped for SQLite or another backend without changing callers.
 type LedgerStore interface {
 	EventSink
 	AppendRequest(evt RequestCompleted) error
 	AppendCompile(evt CompileCompleted) error
+	AppendModelCall(evt ModelCallCompleted) error
 	QueryReport(rangeKey string, now time.Time) (LedgerReport, error)
 	QueryRecent(limit int) []LedgerEntry
 	Count() int

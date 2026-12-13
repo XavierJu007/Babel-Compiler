@@ -12,6 +12,17 @@ import (
 	"github.com/XavierJu007/Babel-Compiler/internal/verification"
 )
 
+// ModelRate configures optional per-model USD pricing per 1M tokens on a Profile.
+type ModelRate struct {
+	InputUSDPer1M     float64 `json:"input_usd_per_1m"`
+	OutputUSDPer1M    float64 `json:"output_usd_per_1m,omitempty"`
+	CacheReadDiscount float64 `json:"cache_read_discount,omitempty"`
+}
+
+// ModelRateMap maps model (or protocol:model) keys to per-model USD rates.
+// Stored by pointer on Profile so Profile stays comparable with == / !=.
+type ModelRateMap map[string]ModelRate
+
 type Profile struct {
 	Name              string `json:"name"`
 	APIKey            string `json:"api_key"`
@@ -35,10 +46,11 @@ type Profile struct {
 	DisableThinking bool   `json:"disable_thinking,omitempty"`
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 	// 可选费率配置（美元/百万 Token 与上游缓存读取折扣率 [0..1]），仅用于本地估算 ROI。
-	CompilerInputUSDPer1M  float64 `json:"compiler_input_usd_per_1m,omitempty"`
-	CompilerOutputUSDPer1M float64 `json:"compiler_output_usd_per_1m,omitempty"`
-	ConsumerInputUSDPer1M  float64 `json:"consumer_input_usd_per_1m,omitempty"`
-	CacheReadDiscount      float64 `json:"cache_read_discount,omitempty"`
+	CompilerInputUSDPer1M  float64       `json:"compiler_input_usd_per_1m,omitempty"`
+	CompilerOutputUSDPer1M float64       `json:"compiler_output_usd_per_1m,omitempty"`
+	ConsumerInputUSDPer1M  float64       `json:"consumer_input_usd_per_1m,omitempty"`
+	CacheReadDiscount      float64       `json:"cache_read_discount,omitempty"`
+	ModelRates             *ModelRateMap `json:"model_rates,omitempty"`
 }
 
 // UpstreamProfile is the decoupled product view of the user's target model provider.
@@ -198,9 +210,11 @@ type ProxyLog struct {
 	RequestID           string                   `json:"request_id,omitempty"`
 	ClientName          string                   `json:"client_name,omitempty"`
 	UpstreamModel       string                   `json:"upstream_model,omitempty"`
+	Mode                string                   `json:"mode,omitempty"` // live | dry_run | passthrough
 	ReasonCode          telemetry.ReasonCode     `json:"reason_code,omitempty"`
 	ReasonLabel         string                   `json:"reason_label,omitempty"`
 	ReasonDetail        string                   `json:"reason_detail,omitempty"`
+	BlockReasons        []telemetry.BlockReason  `json:"block_reasons,omitempty"`
 	WhyAdopted          []string                 `json:"why_adopted,omitempty"`
 	Stages              []telemetry.StageTiming  `json:"stages,omitempty"`
 	Metering            *telemetry.MeteringDetail `json:"metering,omitempty"`
@@ -420,7 +434,7 @@ func (g *flightGroup) Do(ctx context.Context, key string, fn func(context.Contex
 		c.waiters++
 		c.active++
 	} else {
-		generationCtx, cancel := context.WithCancel(context.Background())
+		generationCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		c = &flightCall{done: make(chan struct{}), active: 1, cancel: cancel}
 		g.calls[key] = c
 		go func() {

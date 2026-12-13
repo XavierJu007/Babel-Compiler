@@ -194,8 +194,29 @@ func TestAuditV2_P103_DecoupledTestEndpointsNeverLeakCompilerKey(t *testing.T) {
 	defer upstreamSrv.Close()
 
 	compilerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		reply := "ok"
+		if len(req.Messages) > 0 && req.Messages[0].Content == verifyGatePrompt {
+			reply = `{"pass":true,"missing":[]}`
+		} else if len(req.Messages) > 1 && strings.Contains(req.Messages[1].Content, "--json") {
+			reply = "Senior dev assistant: carefully review changes; always preserve `--json`, `/api/config`, timeout <= 30s, retries >= 3; never drop error handling."
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"c1","model":"deepseek-chat","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1}}`))
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "c1",
+			"model": "deepseek-chat",
+			"choices": []map[string]any{{
+				"index":         0,
+				"message":       map[string]string{"role": "assistant", "content": reply},
+				"finish_reason": "stop",
+			}},
+			"usage": map[string]int{"prompt_tokens": 50, "completion_tokens": 20},
+		})
 	}))
 	defer compilerSrv.Close()
 
@@ -852,13 +873,13 @@ func TestAuditV2_LiveQA_LocalFastWhyAdoptedAndDryRunLabComparison(t *testing.T) 
 	}
 	foundLocalStageOK := false
 	for _, st := range liveLog.Stages {
-		if st.Name == "local_compress" && st.Status == "ok" {
+		if st.Name == "local_compress" && st.Status == "passed" {
 			foundLocalStageOK = true
 			break
 		}
 	}
 	if !foundLocalStageOK {
-		t.Fatalf("expected local_compress stage status=ok for live local_fast, got %+v", liveLog.Stages)
+		t.Fatalf("expected local_compress stage status=passed for live local_fast, got %+v", liveLog.Stages)
 	}
 
 	// Capture live realized savings before Dry-Run to prove Dry-Run never contaminates realized totals.

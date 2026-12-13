@@ -42,13 +42,21 @@ func isolateProxyState(t *testing.T) {
 	fallbackCompilerCB = newCircuitBreaker(3, time.Minute)
 	proxyPolicyMu.Lock()
 	oldDryRun := proxyDryRun
+	oldProxyMode := proxyMode
 	oldSkipCache := proxySkipCacheControl
 	oldValPersist := proxyValidationCachePersist
 	oldCompressDev := proxyCompressDeveloper
 	oldCompressTools := proxyCompressToolResults
+	oldLocalFast := proxyLocalFastPath
+	oldDistill := proxyToolResultDistill
 	oldBudget := proxyCompileBudget
 	oldWarmup := proxyAsyncWarmup
 	oldMinHits := proxyWarmupUserMinHits
+	oldOverrideSources := proxyPolicyOverrideSources
+	oldRevision := proxyPolicyRevision
+	proxyMode = ""
+	proxyDryRun = false
+	proxyPolicyOverrideSources = make(map[string]string)
 	proxyPolicyMu.Unlock()
 	t.Cleanup(func() {
 		drainShadowWarmup(2 * time.Second)
@@ -65,13 +73,18 @@ func isolateProxyState(t *testing.T) {
 		fallbackCompilerCB = oldFallbackBreaker
 		proxyPolicyMu.Lock()
 		proxyDryRun = oldDryRun
+		proxyMode = oldProxyMode
 		proxySkipCacheControl = oldSkipCache
 		proxyValidationCachePersist = oldValPersist
 		proxyCompressDeveloper = oldCompressDev
 		proxyCompressToolResults = oldCompressTools
+		proxyLocalFastPath = oldLocalFast
+		proxyToolResultDistill = oldDistill
 		proxyCompileBudget = oldBudget
 		proxyAsyncWarmup = oldWarmup
 		proxyWarmupUserMinHits = oldMinHits
+		proxyPolicyOverrideSources = oldOverrideSources
+		proxyPolicyRevision = oldRevision
 		proxyPolicyMu.Unlock()
 		resetServerRuntimeOverrides()
 		resetProxyBreakdownMetrics()

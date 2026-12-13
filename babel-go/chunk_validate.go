@@ -95,7 +95,12 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 						},
 					}
 				}
+				tChunkGen := time.Now()
 				cand, cacheHit, genErr := generateChunk(ctx, p, dialect, chunks, idx, englishOnly, true, req.NoCache, live)
+				if !cacheHit {
+					isFallbackCall := modelCallMetaFromContext(ctx).purpose == "fallback_compile"
+					recordRequestLLMCompileObservation(ctx, time.Since(tChunkGen), isFallbackCall, effectiveCompilerProfile(p).Model)
+				}
 				if genErr != nil {
 					if ctx.Err() != nil {
 						return
@@ -177,9 +182,11 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 					if cached, ok := validationCache.Get(vkey); ok {
 						v = cloneValidationResult(cached)
 						fromCache = true
+						recordRequestValidationReused(ctx, v.Method)
 					} else if proxyNegativeCacheTTL > 0 && negativeCache.Get(validationRejectMemoKey(vkey)) {
 						v = newValidation("failed", validationMethodForMode(p.ValidationMode), "近期同一候选已被同一校验配置拒绝")
 						fromCache = true
+						recordRequestValidationObservation(ctx, validationStageMethodName(p.ValidationMode), "failed", 0, v.Issues)
 					}
 				}
 				if !fromCache {
@@ -192,11 +199,17 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 						outcomes[idx].Note = "校验error: 编译并发队列繁忙"
 						continue
 					}
+					tChunkVal := time.Now()
 					if p.ValidationMode == "blind" {
 						v = runBlindValidationContext(ctx, reader, auditor, src, cand, kw)
 					} else {
 						v = runValidationContext(ctx, auditor, src, cand, kw)
 					}
+					chunkValObs := "failed"
+					if v.Status == "passed" {
+						chunkValObs = "passed"
+					}
+					recordRequestValidationObservation(ctx, validationStageMethodForResult(v.Method, p.ValidationMode), chunkValObs, time.Since(tChunkVal), v.Issues)
 					release()
 					if ctx.Err() != nil {
 						return
@@ -247,11 +260,17 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 											return
 										}
 										if acqAud {
+											tRepChunkVal := time.Now()
 											if p.ValidationMode == "blind" {
 												repV = runBlindValidationContext(ctx, reader, auditor, src, repaired, kw)
 											} else {
 												repV = runValidationContext(ctx, auditor, src, repaired, kw)
 											}
+											repChunkValObs := "failed"
+											if repV.Status == "passed" {
+												repChunkValObs = "passed"
+											}
+											recordRequestValidationObservation(ctx, validationStageMethodForResult(repV.Method, p.ValidationMode), repChunkValObs, time.Since(tRepChunkVal), repV.Issues)
 											relAud()
 											if ctx.Err() != nil {
 												return

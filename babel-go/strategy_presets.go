@@ -116,19 +116,29 @@ func buildStrategyPresetPatch(preset string) (proxyPolicyPatch, bool, error) {
 }
 
 func applyStrategyPresetToRuntime(preset string) error {
-	patch, ok, err := buildStrategyPresetPatch(preset)
-	if err != nil || !ok {
+	norm := normalizeStrategyPreset(preset)
+	patch, ok, err := buildStrategyPresetPatch(norm)
+	if err != nil {
 		return err
 	}
-	return updateProxyPolicy(patch)
+	dryRunLab.SyncPreset(norm)
+	if !ok {
+		return nil
+	}
+	return updateProxyPolicyWithSource(patch, "preset:"+norm)
 }
 
 // applyStrategyPresetOnStartup applies a saved profile strategy preset while honoring
 // explicit BABEL_PROXY_* environment variable overrides.
 func applyStrategyPresetOnStartup(preset string) error {
-	patch, ok, err := buildStrategyPresetPatch(preset)
-	if err != nil || !ok {
+	norm := normalizeStrategyPreset(preset)
+	patch, ok, err := buildStrategyPresetPatch(norm)
+	if err != nil {
 		return err
+	}
+	dryRunLab.SyncPreset(norm)
+	if !ok {
+		return nil
 	}
 	if _, set := os.LookupEnv("BABEL_PROXY_LOCAL_FAST"); set {
 		patch.LocalFastPath = nil
@@ -154,5 +164,12 @@ func applyStrategyPresetOnStartup(preset string) error {
 	if _, set := os.LookupEnv("BABEL_PROXY_COMPILE_BUDGET"); set {
 		patch.CompileBudget = nil
 	}
-	return updateProxyPolicy(patch)
+	return updateProxyPolicyWithSource(patch, "preset:"+norm)
+}
+
+func proxyPolicyTransparency(effProfile Profile) (configuredPreset string, effectivePolicy map[string]any, overrideSources map[string]string, revision uint64) {
+	configuredPreset = normalizeStrategyPreset(effProfile.StrategyPreset)
+	effectivePolicy = proxySpeedSummary()
+	overrideSources, revision = proxyPolicyOverrideSourcesSnapshot()
+	return configuredPreset, effectivePolicy, overrideSources, revision
 }

@@ -330,87 +330,40 @@ func proxyROISummary() map[string]any {
 	return proxyROISummaryForProfile(effProfile)
 }
 
-func proxyROISummaryForProfile(p Profile) map[string]any {
-	adoptedSaved := proxyMetrics.adoptedSavedTokensTotal.Load()
-	adoptedOrig := proxyMetrics.adoptedOrigTokensTotal.Load()
-	fullOrig := proxyMetrics.totalOrigTokensTotal.Load()
-	fullSent := proxyMetrics.totalSentTokensTotal.Load()
-	if fullOrig < adoptedOrig {
-		fullOrig = adoptedOrig
-	}
-	if fullSent == 0 && fullOrig > 0 {
-		if fullOrig >= adoptedSaved {
-			fullSent = fullOrig - adoptedSaved
-		}
-	}
-	compIn := proxyMetrics.compilerPromptTokensTotal.Load()
-	compOut := proxyMetrics.compilerCompletionTokensTotal.Load()
-	valIn := proxyMetrics.validatorPromptTokensTotal.Load()
-	valOut := proxyMetrics.validatorCompletionTokensTotal.Load()
-	pureCompIn := uint64(0)
-	if compIn > valIn {
-		pureCompIn = compIn - valIn
-	}
-	pureCompOut := uint64(0)
-	if compOut > valOut {
-		pureCompOut = compOut - valOut
-	}
-	compTotal := compIn + compOut
-	netSaved := int64(adoptedSaved) - int64(compTotal)
-	upstreamCached := proxyMetrics.upstreamCachedTokensTotal.Load()
-
+func buildROIMapFromLedgerTotals(scope string, t telemetry.LedgerTotals, p Profile) map[string]any {
 	roundUSD := func(v float64) float64 {
 		return math.Round(v*1e6) / 1e6
 	}
+	fullOrig := uint64(max(int64(0), t.FullOrigTokens))
+	fullSent := uint64(max(int64(0), t.FullSentTokens))
+	adoptedOrig := uint64(max(int64(0), t.AdoptedOrigTokens))
+	adoptedSaved := uint64(max(int64(0), t.AdoptedSavedTokens))
 
-	// Pull request-time ledger totals as ONE consistent set (numerator, denominator, and USD)
-	// so persisted ledger data across restarts never mixes ledger denominators with zeroed session numerators,
-	// while unit tests poking proxyMetrics directly without ledger entries stay unaffected.
-	lFullOrig, lFullSent, lAdoptedOrig, lAdoptedSaved,
-		lReqs, lPassReqs,
-		lCompIn, lCompOut, lValIn, lValOut,
-		lGrossUSD, lCompUSD, lValUSD, lCacheUSD,
-		lExact, lEst, lAnyPricing := costLedger.TotalsSnapshot()
+	pureCompIn := uint64(max(int64(0), t.CompilerIn))
+	pureCompOut := uint64(max(int64(0), t.CompilerOut))
+	valIn := uint64(max(int64(0), t.ValidatorIn))
+	valOut := uint64(max(int64(0), t.ValidatorOut))
+	compIn := pureCompIn + valIn
+	compOut := pureCompOut + valOut
+	compTotal := compIn + compOut
+	netSavedTokens := int64(adoptedSaved) - int64(compTotal)
 
-	useLedgerTotals := lReqs > 0 && lFullOrig >= int64(fullOrig) && lAdoptedSaved >= int64(adoptedSaved)
-	if useLedgerTotals {
-		fullOrig = uint64(lFullOrig)
-		fullSent = uint64(lFullSent)
-		adoptedOrig = uint64(lAdoptedOrig)
-		adoptedSaved = uint64(lAdoptedSaved)
-		if totalLedgerIn := uint64(lCompIn + lValIn); totalLedgerIn > compIn {
-			compIn = totalLedgerIn
-			pureCompIn = uint64(lCompIn)
-			valIn = uint64(lValIn)
-		}
-		if totalLedgerOut := uint64(lCompOut + lValOut); totalLedgerOut > compOut {
-			compOut = totalLedgerOut
-			pureCompOut = uint64(lCompOut)
-			valOut = uint64(lValOut)
-		}
-		compTotal = compIn + compOut
-		netSaved = int64(adoptedSaved) - int64(compTotal)
-	}
-
-	pricingConfigured := p.CompilerInputUSDPer1M > 0 || p.CompilerOutputUSDPer1M > 0 || p.ConsumerInputUSDPer1M > 0 || (useLedgerTotals && lAnyPricing)
-	rawCompilerCostUSD := (float64(pureCompIn)*p.CompilerInputUSDPer1M + float64(pureCompOut)*p.CompilerOutputUSDPer1M) / 1e6
-	rawValidatorCostUSD := (float64(valIn)*p.CompilerInputUSDPer1M + float64(valOut)*p.CompilerOutputUSDPer1M) / 1e6
-	rawGrossSavedUSD := float64(adoptedSaved) * p.ConsumerInputUSDPer1M / 1e6
-	rawUpstreamCacheSavedUSD := float64(upstreamCached) * p.ConsumerInputUSDPer1M * p.CacheReadDiscount / 1e6
-
-	pricingBasis := "profile_estimate"
-	if useLedgerTotals && lAnyPricing {
-		rawGrossSavedUSD = lGrossUSD
-		rawCompilerCostUSD = lCompUSD
-		rawValidatorCostUSD = lValUSD
-		rawUpstreamCacheSavedUSD = lCacheUSD
-		pricingBasis = "request_time_ledger"
+	pricingConfigured := t.AnyPricing || p.CompilerInputUSDPer1M > 0 || p.CompilerOutputUSDPer1M > 0 || p.ConsumerInputUSDPer1M > 0
+	rawGrossSavedUSD := t.GrossSavedUSD
+	rawCompilerCostUSD := t.CompilerCostUSD
+	rawValidatorCostUSD := t.ValidatorCostUSD
+	rawUpstreamCacheSavedUSD := t.UpstreamCacheSavedUSD
+	pricingBasis := "request_time_ledger"
+	if !t.AnyPricing && pricingConfigured {
+		rawGrossSavedUSD = float64(adoptedSaved) * p.ConsumerInputUSDPer1M / 1e6
+		rawCompilerCostUSD = (float64(pureCompIn)*p.CompilerInputUSDPer1M + float64(pureCompOut)*p.CompilerOutputUSDPer1M) / 1e6
+		rawValidatorCostUSD = (float64(valIn)*p.CompilerInputUSDPer1M + float64(valOut)*p.CompilerOutputUSDPer1M) / 1e6
+		pricingBasis = "profile_estimate"
 	}
 
 	rawOverheadUSD := rawCompilerCostUSD + rawValidatorCostUSD
-	// Compute net USD, ROI multiple, and break-even from unrounded values so
-	// sub-microdollar deficits never round to 0 and falsely claim break-even.
 	rawNetSavedUSD := rawGrossSavedUSD - rawOverheadUSD
+
 	compilerCostUSD := roundUSD(rawCompilerCostUSD)
 	validatorCostUSD := roundUSD(rawValidatorCostUSD)
 	totalOverheadCostUSD := roundUSD(rawOverheadUSD)
@@ -434,14 +387,8 @@ func proxyROISummaryForProfile(p Profile) map[string]any {
 		hitOnlyRate = telemetry.RoundPct(float64(adoptedSaved) / float64(adoptedOrig) * 100)
 	}
 	passthroughRatio := 0.0
-	if useLedgerTotals {
-		passthroughRatio = telemetry.RoundPct(float64(lPassReqs) / float64(lReqs) * 100)
-	} else {
-		adoptedCnt := proxyMetrics.adoptedTotal.Load()
-		passCnt := proxyMetrics.passthroughTotal.Load()
-		if adoptedCnt+passCnt > 0 {
-			passthroughRatio = telemetry.RoundPct(float64(passCnt) / float64(adoptedCnt+passCnt) * 100)
-		}
+	if t.ProxyRequests > 0 {
+		passthroughRatio = telemetry.RoundPct(float64(t.PassthroughRequests) / float64(t.ProxyRequests) * 100)
 	}
 	compilerCostRatio := 0.0
 	if rawGrossSavedUSD > 0 {
@@ -452,18 +399,171 @@ func proxyROISummaryForProfile(p Profile) map[string]any {
 	if normalizeTokenEncoding(p.TokenEncoding) == "estimate" {
 		measurementKind = "estimated"
 	}
-	meteringPrecision := measurementKind
-	if useLedgerTotals {
-		if lExact > 0 && lEst > 0 {
-			meteringPrecision = "mixed"
-		} else if lExact > 0 {
-			meteringPrecision = "exact"
-		} else if lEst > 0 {
-			meteringPrecision = "estimated"
+	meteringPrecision := "estimated"
+	switch {
+	case t.ExactCount > 0 && t.EstimatedCount == 0:
+		meteringPrecision = "exact"
+	case t.ExactCount > 0 && t.EstimatedCount > 0:
+		meteringPrecision = "mixed"
+	case t.MeteringQuality.Sent == "provider" || t.MeteringQuality.Original == "tokenizer" || t.MeteringQuality.Sent == "tokenizer":
+		meteringPrecision = "mixed"
+	case !t.HasData:
+		meteringPrecision = measurementKind
+	}
+
+	compilerCalls := uint64(max(int64(0), t.CompilerCalls+t.ValidatorCalls))
+	validatorCalls := uint64(max(int64(0), t.ValidatorCalls))
+	upstreamPromptTok := uint64(0)
+	upstreamCachedTok := uint64(0)
+	upstreamCacheCreateTok := uint64(0)
+	if scope == "session" {
+		if pmCalls := proxyMetrics.compilerCallsTotal.Load(); pmCalls > compilerCalls {
+			compilerCalls = pmCalls
 		}
+		if pmValCalls := proxyMetrics.validatorCallsTotal.Load(); pmValCalls > validatorCalls {
+			validatorCalls = pmValCalls
+		}
+		upstreamPromptTok = proxyMetrics.upstreamPromptTokensTotal.Load()
+		upstreamCachedTok = proxyMetrics.upstreamCachedTokensTotal.Load()
+		upstreamCacheCreateTok = proxyMetrics.upstreamCacheCreationTokensTotal.Load()
 	}
 
 	return map[string]any{
+		"scope":                          scope,
+		"requests":                       uint64(max(int64(0), t.ProxyRequests+t.UnmeteredRequests)),
+		"metered_requests":               uint64(max(int64(0), t.ProxyRequests)),
+		"adopted_requests":               uint64(max(int64(0), t.AdoptedRequests)),
+		"passthrough_requests":           uint64(max(int64(0), t.PassthroughRequests)),
+		"unmetered_requests":             uint64(max(int64(0), t.UnmeteredRequests)),
+		"adopted_saved_tokens":           adoptedSaved,
+		"proxy_full_orig_tokens":         fullOrig,
+		"proxy_full_sent_tokens":         fullSent,
+		"proxy_adopted_orig_tokens":      adoptedOrig,
+		"full_traffic_savings_rate_pct":  fullTrafficRate,
+		"hit_only_compression_rate_pct":  hitOnlyRate,
+		"passthrough_ratio_pct":          passthroughRatio,
+		"compiler_cost_ratio_pct":        compilerCostRatio,
+		"compiler_calls":                 compilerCalls,
+		"compiler_input_tokens":          compIn,
+		"compiler_output_tokens":         compOut,
+		"validator_calls":                validatorCalls,
+		"validator_input_tokens":         valIn,
+		"validator_output_tokens":        valOut,
+		"compiler_total_tokens":          compTotal,
+		"net_saved_tokens":               netSavedTokens,
+		"upstream_prompt_tokens":         upstreamPromptTok,
+		"upstream_cached_tokens":         upstreamCachedTok,
+		"upstream_cache_creation_tokens": upstreamCacheCreateTok,
+		"break_even_reached":             adoptedSaved > 0 && netSavedTokens >= 0,
+		"pricing_configured":             pricingConfigured,
+		"compiler_cost_usd":              compilerCostUSD,
+		"compiler_cost_usd_exact":        rawCompilerCostUSD,
+		"validator_cost_usd":             validatorCostUSD,
+		"total_overhead_cost_usd":        totalOverheadCostUSD,
+		"total_operating_cost_usd":       totalOverheadCostUSD,
+		"cost_breakdown":                 t.CostBreakdown.Rounded(),
+		"consumer_gross_saved_usd":       consumerGrossSavedUSD,
+		"upstream_cache_saved_usd":       upstreamCacheSavedUSD,
+		"net_saved_usd":                  netSavedUSD,
+		"net_saved_usd_exact":            rawNetSavedUSD,
+		"combined_saved_usd":             combinedSavedUSD,
+		"roi_multiple":                   roiMultiple,
+		"cost_break_even_reached":        costBreakEven,
+		"token_encoding":                 normalizeTokenEncoding(p.TokenEncoding),
+		"measurement_kind":               measurementKind,
+		"metering_precision":             meteringPrecision,
+		"metering_quality":               t.MeteringQuality,
+		"pricing_basis":                  t.PricingBasis,
+		"pricing_snapshot_basis":         pricingBasis,
+		"pricing_disclaimer":             "成本账本按请求及每次模型调用发生时的单价快照计量，不含手动编译台文本缩减，不代表实际账单",
+	}
+}
+
+func buildSessionMetricsFallbackROI(p Profile) map[string]any {
+	adoptedSaved := proxyMetrics.adoptedSavedTokensTotal.Load()
+	adoptedOrig := proxyMetrics.adoptedOrigTokensTotal.Load()
+	fullOrig := proxyMetrics.totalOrigTokensTotal.Load()
+	fullSent := proxyMetrics.totalSentTokensTotal.Load()
+	if fullOrig < adoptedOrig {
+		fullOrig = adoptedOrig
+	}
+	if fullSent == 0 && fullOrig > 0 && fullOrig >= adoptedSaved {
+		fullSent = fullOrig - adoptedSaved
+	}
+	compIn := proxyMetrics.compilerPromptTokensTotal.Load()
+	compOut := proxyMetrics.compilerCompletionTokensTotal.Load()
+	valIn := proxyMetrics.validatorPromptTokensTotal.Load()
+	valOut := proxyMetrics.validatorCompletionTokensTotal.Load()
+	pureCompIn := uint64(0)
+	if compIn > valIn {
+		pureCompIn = compIn - valIn
+	}
+	pureCompOut := uint64(0)
+	if compOut > valOut {
+		pureCompOut = compOut - valOut
+	}
+	compTotal := compIn + compOut
+	netSaved := int64(adoptedSaved) - int64(compTotal)
+	upstreamCached := proxyMetrics.upstreamCachedTokensTotal.Load()
+
+	roundUSD := func(v float64) float64 {
+		return math.Round(v*1e6) / 1e6
+	}
+	pricingConfigured := p.CompilerInputUSDPer1M > 0 || p.CompilerOutputUSDPer1M > 0 || p.ConsumerInputUSDPer1M > 0
+	rawCompilerCostUSD := (float64(pureCompIn)*p.CompilerInputUSDPer1M + float64(pureCompOut)*p.CompilerOutputUSDPer1M) / 1e6
+	rawValidatorCostUSD := (float64(valIn)*p.CompilerInputUSDPer1M + float64(valOut)*p.CompilerOutputUSDPer1M) / 1e6
+	rawGrossSavedUSD := float64(adoptedSaved) * p.ConsumerInputUSDPer1M / 1e6
+	rawUpstreamCacheSavedUSD := float64(upstreamCached) * p.ConsumerInputUSDPer1M * p.CacheReadDiscount / 1e6
+
+	rawOverheadUSD := rawCompilerCostUSD + rawValidatorCostUSD
+	rawNetSavedUSD := rawGrossSavedUSD - rawOverheadUSD
+
+	var roiMultiple any
+	if pricingConfigured && rawOverheadUSD > 0 {
+		roiMultiple = math.Round((rawGrossSavedUSD/rawOverheadUSD)*100) / 100
+	}
+	costBreakEven := pricingConfigured && adoptedSaved > 0 && rawNetSavedUSD >= 0
+
+	fullTrafficRate := 0.0
+	if fullOrig > 0 {
+		fullTrafficRate = telemetry.RoundPct(float64(adoptedSaved) / float64(fullOrig) * 100)
+	}
+	hitOnlyRate := 0.0
+	if adoptedOrig > 0 {
+		hitOnlyRate = telemetry.RoundPct(float64(adoptedSaved) / float64(adoptedOrig) * 100)
+	}
+	adoptedCnt := proxyMetrics.adoptedTotal.Load()
+	passCnt := proxyMetrics.passthroughTotal.Load()
+	passthroughRatio := 0.0
+	if adoptedCnt+passCnt > 0 {
+		passthroughRatio = telemetry.RoundPct(float64(passCnt) / float64(adoptedCnt+passCnt) * 100)
+	}
+	compilerCostRatio := 0.0
+	if rawGrossSavedUSD > 0 {
+		compilerCostRatio = telemetry.RoundPct(rawOverheadUSD / rawGrossSavedUSD * 100)
+	}
+	measurementKind := "exact"
+	origSrc := "tokenizer"
+	if normalizeTokenEncoding(p.TokenEncoding) == "estimate" {
+		measurementKind = "estimated"
+		origSrc = "heuristic"
+	}
+	pricingBasis := telemetry.PricingBasisUnknown
+	if pricingConfigured {
+		pricingBasis = telemetry.PricingBasisProfileEstimate
+	}
+	bd := telemetry.OperatingCostBreakdown{
+		SyncCompileUSD: rawCompilerCostUSD,
+		ValidatorUSD:   rawValidatorCostUSD,
+	}.Rounded()
+
+	return map[string]any{
+		"scope":                          "session",
+		"requests":                       proxyMetrics.requestsTotal.Load(),
+		"metered_requests":               adoptedCnt + passCnt,
+		"adopted_requests":               adoptedCnt,
+		"passthrough_requests":           passCnt,
+		"unmetered_requests":             proxyMetrics.bypassTotal.Load() + proxyMetrics.oversizeTotal.Load(),
 		"adopted_saved_tokens":           adoptedSaved,
 		"proxy_full_orig_tokens":         fullOrig,
 		"proxy_full_sent_tokens":         fullSent,
@@ -485,23 +585,56 @@ func proxyROISummaryForProfile(p Profile) map[string]any {
 		"upstream_cache_creation_tokens": proxyMetrics.upstreamCacheCreationTokensTotal.Load(),
 		"break_even_reached":             adoptedSaved > 0 && netSaved >= 0,
 		"pricing_configured":             pricingConfigured,
-		"compiler_cost_usd":              compilerCostUSD,
+		"compiler_cost_usd":              roundUSD(rawCompilerCostUSD),
 		"compiler_cost_usd_exact":        rawCompilerCostUSD,
-		"validator_cost_usd":             validatorCostUSD,
-		"total_overhead_cost_usd":        totalOverheadCostUSD,
-		"consumer_gross_saved_usd":       consumerGrossSavedUSD,
-		"upstream_cache_saved_usd":       upstreamCacheSavedUSD,
-		"net_saved_usd":                  netSavedUSD,
+		"validator_cost_usd":             roundUSD(rawValidatorCostUSD),
+		"total_overhead_cost_usd":        roundUSD(rawOverheadUSD),
+		"total_operating_cost_usd":       roundUSD(rawOverheadUSD),
+		"cost_breakdown":                 bd,
+		"consumer_gross_saved_usd":       roundUSD(rawGrossSavedUSD),
+		"upstream_cache_saved_usd":       roundUSD(rawUpstreamCacheSavedUSD),
+		"net_saved_usd":                  roundUSD(rawNetSavedUSD),
 		"net_saved_usd_exact":            rawNetSavedUSD,
-		"combined_saved_usd":             combinedSavedUSD,
+		"combined_saved_usd":             roundUSD(rawNetSavedUSD + rawUpstreamCacheSavedUSD),
 		"roi_multiple":                   roiMultiple,
 		"cost_break_even_reached":        costBreakEven,
 		"token_encoding":                 normalizeTokenEncoding(p.TokenEncoding),
 		"measurement_kind":               measurementKind,
-		"metering_precision":             meteringPrecision,
-		"pricing_snapshot_basis":         pricingBasis,
-		"pricing_disclaimer":             "成本账本按请求发生时的单价快照计量，不含手动编译台文本缩减，不代表实际账单",
+		"metering_precision":             measurementKind,
+		"metering_quality": telemetry.MeteringQuality{
+			Original: origSrc,
+			Sent:     origSrc,
+			Savings:  "estimated",
+			Pricing:  pricingBasis,
+		},
+		"pricing_basis":          pricingBasis,
+		"pricing_snapshot_basis": "profile_estimate",
+		"pricing_disclaimer":     "成本账本按请求及每次模型调用发生时的单价快照计量，不含手动编译台文本缩减，不代表实际账单",
 	}
+}
+
+// proxySessionROISummaryForProfile returns strictly process-lifetime ROI matching current session metrics (ACC-09).
+func proxySessionROISummaryForProfile(p Profile) map[string]any {
+	sess := sessionLedger.TotalsStructSnapshot()
+	if sess.HasData {
+		return buildROIMapFromLedgerTotals("session", sess, p)
+	}
+	return buildSessionMetricsFallbackROI(p)
+}
+
+// proxyLedgerROISummaryForProfile returns strictly persisted historical cost ledger ROI (ACC-09).
+func proxyLedgerROISummaryForProfile(p Profile) map[string]any {
+	lt := costLedger.TotalsStructSnapshot()
+	return buildROIMapFromLedgerTotals("ledger", lt, p)
+}
+
+// proxyROISummaryForProfile returns the backwards-compatible roi summary with explicit scope tagging.
+func proxyROISummaryForProfile(p Profile) map[string]any {
+	lt := costLedger.TotalsStructSnapshot()
+	if lt.HasData {
+		return buildROIMapFromLedgerTotals("ledger", lt, p)
+	}
+	return proxySessionROISummaryForProfile(p)
 }
 
 type modelPricing struct {

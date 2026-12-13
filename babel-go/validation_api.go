@@ -80,7 +80,8 @@ func candidateValidationHandler(w http.ResponseWriter, r *http.Request) {
 		writeError(http.StatusBadRequest, fmt.Errorf("请求必须只有一个 JSON 对象"))
 		return
 	}
-	result, status, err := validateCandidateContext(r.Context(), req.CompileReq, req.Candidate)
+	valCtx := withModelCallOrigin(r.Context(), modelCallOriginManualWorkbench, "", "")
+	result, status, err := validateCandidateContext(valCtx, req.CompileReq, req.Candidate)
 	if err != nil {
 		writeError(status, err)
 		return
