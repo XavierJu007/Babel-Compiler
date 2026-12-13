@@ -944,6 +944,7 @@ func TestR4_P2_09_10_OperatingCostBasisAndObservedZeroPrice(t *testing.T) {
 					case "/healthz":
 						_ = json.NewEncoder(w).Encode(Record{
 							"status":          "ok",
+							"instance_id":     "mock-inst-r4-p210",
 							"policy_revision": 1,
 							"proxy_mode":      "active",
 							"metrics":         Record{"requests_total": 2},
@@ -1106,6 +1107,7 @@ func TestR4_P2_11_AtomicWarmupOutstandingAndArmLevelResidualNoSmearing(t *testin
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(Record{
 				"status":          "ok",
+				"instance_id":     "mock-inst-r4-p211",
 				"policy_revision": 1,
 				"proxy_mode":      "active",
 				"metrics":         Record{"requests_total": 8},
@@ -1285,9 +1287,10 @@ func TestR4_P2_11_AtomicWarmupOutstandingAndArmLevelResidualNoSmearing(t *testin
 func TestR4_P2_12_PartialSSEErrorsAndFailedLedgerOutcomes(t *testing.T) {
 	t.Run("unit_partial_delta_followed_by_error_across_all_3_protocols", func(t *testing.T) {
 		tests := []struct {
-			name  string
-			proto string
-			sse   string
+			name    string
+			proto   string
+			sse     string
+			wantErr string
 		}{
 			{
 				name:  "openai_chat_partial_then_error",
@@ -1297,7 +1300,9 @@ func TestR4_P2_12_PartialSSEErrorsAndFailedLedgerOutcomes(t *testing.T) {
 					``,
 					`data: {"error":{"message":"upstream mid-stream reset","type":"server_error"}}`,
 					``,
+					``,
 				}, "\n"),
+				wantErr: "sse_openai_error",
 			},
 			{
 				name:  "openai_responses_partial_then_response_failed",
@@ -1309,7 +1314,9 @@ func TestR4_P2_12_PartialSSEErrorsAndFailedLedgerOutcomes(t *testing.T) {
 					`event: response.failed`,
 					`data: {"type":"response.failed","response":{"id":"resp-1","status":"failed","error":{"code":"server_error"}}}`,
 					``,
+					``,
 				}, "\n"),
+				wantErr: "sse_response_failed",
 			},
 			{
 				name:  "openai_responses_partial_then_response_incomplete",
@@ -1321,7 +1328,9 @@ func TestR4_P2_12_PartialSSEErrorsAndFailedLedgerOutcomes(t *testing.T) {
 					`event: response.incomplete`,
 					`data: {"type":"response.incomplete","response":{"id":"resp-2","status":"incomplete"}}`,
 					``,
+					``,
 				}, "\n"),
+				wantErr: "sse_response_incomplete",
 			},
 			{
 				name:  "anthropic_partial_then_error_event",
@@ -1336,7 +1345,9 @@ func TestR4_P2_12_PartialSSEErrorsAndFailedLedgerOutcomes(t *testing.T) {
 					`event: error`,
 					`data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`,
 					``,
+					``,
 				}, "\n"),
+				wantErr: "sse_anthropic_error",
 			},
 			{
 				name:  "openai_partial_then_corrupt_json_frame",
@@ -1346,14 +1357,16 @@ func TestR4_P2_12_PartialSSEErrorsAndFailedLedgerOutcomes(t *testing.T) {
 					``,
 					`data: {"choices":[broken_json`,
 					``,
+					``,
 				}, "\n"),
+				wantErr: "sse_invalid_json",
 			},
 		}
 		for _, tc := range tests {
 			t.Run(tc.name, func(t *testing.T) {
 				parsed := parseProxyE2ESSE(tc.proto, []byte(tc.sse))
-				if parsed.parseErr == "" {
-					t.Fatalf("%s: expected non-empty parseErr despite partial text %q", tc.name, parsed.text)
+				if parsed.parseErr != tc.wantErr {
+					t.Fatalf("%s: expected parseErr=%q despite partial text %q, got %q", tc.name, tc.wantErr, parsed.text, parsed.parseErr)
 				}
 			})
 		}

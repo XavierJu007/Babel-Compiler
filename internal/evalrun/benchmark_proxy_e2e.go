@@ -49,6 +49,7 @@ type ProxyE2EArmContract struct {
 	OperatingCostObserved        bool           `json:"operating_cost_observed"`
 	OperatingCostBasis           string         `json:"operating_cost_basis,omitempty"`
 	OperatingCostSource          string         `json:"operating_cost_source,omitempty"`
+	OperatingCostNote            string         `json:"operating_cost_note,omitempty"`
 	ArmResidualCompilerCostUSD   float64        `json:"arm_residual_compiler_cost_usd,omitempty"`
 	ArmResidualValidatorCostUSD  float64        `json:"arm_residual_validator_cost_usd,omitempty"`
 	ObservedStrategyDistribution map[string]int `json:"observed_strategy_distribution,omitempty"`
@@ -766,12 +767,13 @@ func parseProxyE2ESSE(proto string, raw []byte) parsedProxyE2EResponse {
 			hasDataField = true
 		}
 	}
-	// Dispatch any trailing event ended by EOF without a final blank line.
-	flushEvent()
 	if err := scanner.Err(); err != nil {
 		setParseErr("sse_scanner_error")
 	}
-	if out.parseErr == "" && !sawTerminal {
+	// R6-P2-06: Strict WHATWG SSE event dispatch — events dispatch ONLY on blank-line boundaries.
+	// Never silently dispatch a trailing unterminated event/data block at EOF; treat pending
+	// unterminated event/data buffers or missing protocol terminal markers as incomplete_stream_eof.
+	if out.parseErr == "" && (hasDataField || currentEvent != "" || !sawTerminal) {
 		setParseErr("incomplete_stream_eof")
 	}
 
@@ -1025,17 +1027,19 @@ type policyMutationReceipt struct {
 }
 
 type policyUpdateResult struct {
-	Applied        bool
-	Conflict       bool
-	Ambiguous      bool
-	StatusCode     int
-	InstanceID     string
-	PolicyRevision uint64
-	HasRevision    bool
-	AsyncWarmup    bool
-	LocalFastPath  bool
-	HasProxySpeed  bool
-	Err            error
+	Applied            bool
+	Conflict           bool
+	InstanceIDMismatch bool
+	Ambiguous          bool
+	StatusCode         int
+	ErrorCode          string
+	InstanceID         string
+	PolicyRevision     uint64
+	HasRevision        bool
+	AsyncWarmup        bool
+	LocalFastPath      bool
+	HasProxySpeed      bool
+	Err                error
 }
 
 func countMgmtHTTP(counter *atomic.Int64) {
@@ -1050,7 +1054,7 @@ func isKnownPricingBasis(basis string) bool {
 		return false
 	}
 	switch b {
-	case "unknown", "unconfigured", "unavailable", "none", "missing":
+	case "unknown", "partial_unknown", "unconfigured", "unavailable", "none", "missing":
 		return false
 	default:
 		return true
@@ -1166,6 +1170,12 @@ func fetchProxyE2EHealthCounted(client *http.Client, endpoint string, mgmtCounte
 				snap.HasValidatorCostKnown = true
 				snap.ValidatorCostKnown = v
 			}
+			if complete, ok := roi["operating_cost_complete"].(bool); ok && !complete {
+				snap.HasCompilerCostKnown = true
+				snap.CompilerCostKnown = false
+				snap.HasValidatorCostKnown = true
+				snap.ValidatorCostKnown = false
+			}
 			if v, ok := reportNumber(roi["compiler_cost_usd_exact"]); ok {
 				snap.CompilerCostUSD = v
 			} else if v, ok := reportNumber(roi["compiler_cost_usd"]); ok {
@@ -1182,9 +1192,13 @@ func fetchProxyE2EHealthCounted(client *http.Client, endpoint string, mgmtCounte
 		}
 	}
 	if ps := object(rec["proxy_speed"]); ps != nil {
-		snap.HasProxySpeed = true
-		snap.AsyncWarmup, _ = ps["async_warmup"].(bool)
-		snap.LocalFastPath, _ = ps["local_fast_path"].(bool)
+		asyncVal, okAsync := ps["async_warmup"].(bool)
+		localVal, okLocal := ps["local_fast_path"].(bool)
+		if okAsync && okLocal {
+			snap.HasProxySpeed = true
+			snap.AsyncWarmup = asyncVal
+			snap.LocalFastPath = localVal
+		}
 		snap.ProxyMode = strings.TrimSpace(textValue(ps["proxy_mode"]))
 		if outstanding, okOut := integer(ps["warmup_outstanding"]); okOut {
 			snap.HasWarmupOutstanding = true
@@ -1292,9 +1306,13 @@ func fetchProxyServerConfig(client *http.Client, endpoint, authToken string, fal
 						}
 					}
 					if ep := object(rec["effective_policy"]); ep != nil {
-						snap.HasPolicy = true
-						snap.AsyncWarmup, _ = ep["async_warmup"].(bool)
-						snap.LocalFastPath, _ = ep["local_fast_path"].(bool)
+						asyncVal, okAsync := ep["async_warmup"].(bool)
+						localVal, okLocal := ep["local_fast_path"].(bool)
+						if okAsync && okLocal {
+							snap.HasPolicy = true
+							snap.AsyncWarmup = asyncVal
+							snap.LocalFastPath = localVal
+						}
 						snap.ProxyMode = strings.TrimSpace(textValue(ep["proxy_mode"]))
 					}
 					if snap.ProxyMode == "" {
@@ -1344,8 +1362,13 @@ func fetchProxyServerConfig(client *http.Client, endpoint, authToken string, fal
 	return snap
 }
 
-func updateProxyRuntimePolicy(client *http.Client, endpoint, authToken string, asyncWarmup, localFastPath bool, expectedRev *uint64, mgmtCounter *atomic.Int64) policyUpdateResult {
-	// R5-P1-01: Never transmit an unconditional policy mutation or restoration.
+func updateProxyRuntimePolicy(client *http.Client, endpoint, authToken string, asyncWarmup, localFastPath bool, expectedInstanceID string, expectedRev *uint64, mgmtCounter *atomic.Int64) policyUpdateResult {
+	// R5-P1-01 / R6-P1-01: Never transmit an unconditional policy mutation or restoration;
+	// always bind CAS to BOTH expected_instance_id and positive expected_policy_revision.
+	expectedInstanceID = strings.TrimSpace(expectedInstanceID)
+	if expectedInstanceID == "" {
+		return policyUpdateResult{Err: fmt.Errorf("refusing unconditional update_policy without nonempty expected_instance_id")}
+	}
 	if expectedRev == nil || *expectedRev == 0 {
 		return policyUpdateResult{Err: fmt.Errorf("refusing unconditional update_policy without positive expected_policy_revision")}
 	}
@@ -1353,6 +1376,7 @@ func updateProxyRuntimePolicy(client *http.Client, endpoint, authToken string, a
 		"action":                   "update_policy",
 		"async_warmup":             asyncWarmup,
 		"local_fast_path":          localFastPath,
+		"expected_instance_id":     expectedInstanceID,
 		"expected_policy_revision": *expectedRev,
 	}
 	var buf bytes.Buffer
@@ -1378,6 +1402,7 @@ func updateProxyRuntimePolicy(client *http.Client, endpoint, authToken string, a
 	rec, decErr := DecodeRecord(raw)
 	res := policyUpdateResult{StatusCode: resp.StatusCode}
 	if decErr == nil {
+		res.ErrorCode = strings.TrimSpace(textValue(rec["error"]))
 		res.InstanceID = strings.TrimSpace(textValue(rec["instance_id"]))
 		if rev, okRev := integer(rec["policy_revision"]); okRev && rev > 0 {
 			res.HasRevision = true
@@ -1390,6 +1415,11 @@ func updateProxyRuntimePolicy(client *http.Client, endpoint, authToken string, a
 		curStr := "?"
 		if res.HasRevision {
 			curStr = strconv.FormatUint(res.PolicyRevision, 10)
+		}
+		if res.ErrorCode == "instance_id_mismatch" || (res.InstanceID != "" && res.InstanceID != expectedInstanceID) {
+			res.InstanceIDMismatch = true
+			res.Err = fmt.Errorf("instance_id_mismatch (expected=%q, current=%q, policy_revision=%s): backend restarted before CAS update_policy; refusing cross-instance mutation", expectedInstanceID, res.InstanceID, curStr)
+			return res
 		}
 		res.Err = fmt.Errorf("policy_revision_conflict (expected=%s, current=%s): another actor modified runtime policy", expStr, curStr)
 		return res
@@ -1448,11 +1478,22 @@ func updateProxyRuntimePolicy(client *http.Client, endpoint, authToken string, a
 		res.Err = fmt.Errorf("update_policy did not confirm ok status")
 		return res
 	}
-	// R5-P1-01: Require the server's atomic publication revision in the 200 receipt so
-	// restoration is strictly bound to this exact mutation rather than a separate poll.
+	// R5-P1-01 / R6-P1-01: Require BOTH atomic publication revision AND matching non-empty
+	// instance_id in every HTTP 200 receipt so restoration is bound to this exact instance & commit.
 	if !res.HasRevision {
 		res.Ambiguous = true
 		res.Err = fmt.Errorf("update_policy 200 response missing positive policy_revision")
+		return res
+	}
+	if res.InstanceID == "" {
+		res.Ambiguous = true
+		res.Err = fmt.Errorf("update_policy 200 response missing nonempty instance_id (expected=%q)", expectedInstanceID)
+		return res
+	}
+	if res.InstanceID != expectedInstanceID {
+		res.Ambiguous = true
+		res.InstanceIDMismatch = true
+		res.Err = fmt.Errorf("update_policy 200 response instance_id mismatch (expected=%q, got=%q)", expectedInstanceID, res.InstanceID)
 		return res
 	}
 	res.Applied = true
@@ -2034,11 +2075,7 @@ func runBenchmarkProxyE2EInternal(o benchmarkOptions, upstreamBase, consumerKey 
 			return fmt.Errorf("runtime policy restoration aborted (%s): policy_revision_conflict (expected=%d, current=%d); preserved newer operator policy", reason, receipt.AppliedRevision, revSnap.PolicyRevision)
 		}
 		expectedRev := receipt.AppliedRevision
-		res := updateProxyRuntimePolicy(client, o.endpoint, authToken, receipt.BeforePolicy.AsyncWarmup, receipt.BeforePolicy.LocalFastPath, &expectedRev, &mgmtRequests)
-		if res.InstanceID != "" && res.InstanceID != receipt.InstanceID {
-			activeReceipt = nil
-			return fmt.Errorf("runtime policy restoration aborted (%s): response instance_id mismatch (mutated=%q, got=%q)", reason, receipt.InstanceID, res.InstanceID)
-		}
+		res := updateProxyRuntimePolicy(client, o.endpoint, authToken, receipt.BeforePolicy.AsyncWarmup, receipt.BeforePolicy.LocalFastPath, receipt.InstanceID, &expectedRev, &mgmtRequests)
 		if res.Conflict {
 			activeReceipt = nil
 			return fmt.Errorf("runtime policy restoration aborted (%s): %w", reason, res.Err)
@@ -2322,12 +2359,7 @@ func runBenchmarkProxyE2EInternal(o benchmarkOptions, upstreamBase, consumerKey 
 				LocalFastPath: curPolicyLocalFast,
 			}
 			expectedRev := curPolicyRev
-			res := updateProxyRuntimePolicy(client, o.endpoint, authToken, wantAsync, wantLocal, &expectedRev, &mgmtRequests)
-			if res.Applied && res.InstanceID != "" && res.InstanceID != curInstanceID {
-				res.Applied = false
-				res.Ambiguous = true
-				res.Err = fmt.Errorf("update_policy response instance_id mismatch (expected=%q, got=%q)", curInstanceID, res.InstanceID)
-			}
+			res := updateProxyRuntimePolicy(client, o.endpoint, authToken, wantAsync, wantLocal, curInstanceID, &expectedRev, &mgmtRequests)
 			if res.Conflict {
 				return fmt.Errorf("arm %s runtime policy update aborted: %w", arm, res.Err)
 			}
@@ -2848,7 +2880,32 @@ func runBenchmarkProxyE2EInternal(o benchmarkOptions, upstreamBase, consumerKey 
 			}
 		}
 
-		hasArmHealthDelta := hasBeforeArmHealth && hasAfterArmHealth && beforeArmHealth.HasROI && afterArmHealth.HasROI && preDrained && postDrained
+		// R6-P2-04: Require non-empty matching backend instance_id across before/after /healthz snapshots
+		// and monotonic session counters before accepting any session-delta operating cost calculation.
+		preInstanceID := strings.TrimSpace(beforeArmHealth.InstanceID)
+		postInstanceID := strings.TrimSpace(afterArmHealth.InstanceID)
+		sameArmInstance := hasBeforeArmHealth && hasAfterArmHealth && preInstanceID != "" && postInstanceID != "" && preInstanceID == postInstanceID
+		armInstanceRestarted := hasBeforeArmHealth && hasAfterArmHealth && preInstanceID != "" && postInstanceID != "" && preInstanceID != postInstanceID
+		armInstanceMissing := hasBeforeArmHealth && hasAfterArmHealth && beforeArmHealth.HasROI && afterArmHealth.HasROI && (preInstanceID == "" || postInstanceID == "")
+		const sessionCounterEps = 1e-6
+		sessionCounterRegressed := sameArmInstance && beforeArmHealth.HasROI && afterArmHealth.HasROI &&
+			(afterArmHealth.PureCompilerInTokens < beforeArmHealth.PureCompilerInTokens ||
+				afterArmHealth.PureCompilerOutTokens < beforeArmHealth.PureCompilerOutTokens ||
+				afterArmHealth.ValidatorInTokens < beforeArmHealth.ValidatorInTokens ||
+				afterArmHealth.ValidatorOutTokens < beforeArmHealth.ValidatorOutTokens ||
+				afterArmHealth.CompilerCostUSD+sessionCounterEps < beforeArmHealth.CompilerCostUSD ||
+				afterArmHealth.ValidatorCostUSD+sessionCounterEps < beforeArmHealth.ValidatorCostUSD)
+		var sessionDeltaRejectNote string
+		switch {
+		case armInstanceRestarted:
+			sessionDeltaRejectNote = fmt.Sprintf("session-delta operating cost rejected: backend restarted mid-arm (before instance_id=%q, after instance_id=%q)", preInstanceID, postInstanceID)
+		case armInstanceMissing:
+			sessionDeltaRejectNote = fmt.Sprintf("session-delta operating cost rejected: missing backend instance_id (before=%q, after=%q)", preInstanceID, postInstanceID)
+		case sessionCounterRegressed:
+			sessionDeltaRejectNote = "session-delta operating cost rejected: cumulative session ROI counters regressed mid-arm"
+		}
+
+		hasArmHealthDelta := sameArmInstance && !sessionCounterRegressed && beforeArmHealth.HasROI && afterArmHealth.HasROI && preDrained && postDrained
 		var deltaCompIn, deltaCompOut, deltaValIn, deltaValOut int64
 		var deltaCompUSD, deltaValUSD float64
 		if hasArmHealthDelta {
@@ -2951,6 +3008,9 @@ func runBenchmarkProxyE2EInternal(o benchmarkOptions, upstreamBase, consumerKey 
 			}
 
 		case len(completedIdx) > 0 && correlatedLedgerCount == len(completedIdx) && !armAsyncActive:
+			if sessionDeltaRejectNote != "" {
+				contract.OperatingCostNote = sessionDeltaRejectNote
+			}
 			if correlatedCostKnownCount == len(completedIdx) {
 				contract.OperatingCostObserved = true
 				contract.OperatingCostSource = "request_ledger"
@@ -2964,14 +3024,28 @@ func runBenchmarkProxyE2EInternal(o benchmarkOptions, upstreamBase, consumerKey 
 		default:
 			contract.OperatingCostObserved = false
 			contract.OperatingCostBasis = OperatingCostBasisUnavailable
-			if correlatedLedgerCount == len(completedIdx) && len(completedIdx) > 0 && armAsyncActive {
+			if sessionDeltaRejectNote != "" {
+				contract.OperatingCostNote = sessionDeltaRejectNote
+			}
+			switch {
+			case armInstanceRestarted:
+				contract.OperatingCostSource = "session_delta_instance_restarted"
+			case armInstanceMissing:
+				contract.OperatingCostSource = "session_delta_missing_instance_id"
+			case sessionCounterRegressed:
+				contract.OperatingCostSource = "session_delta_counter_regressed"
+			case correlatedLedgerCount == len(completedIdx) && len(completedIdx) > 0 && armAsyncActive:
 				contract.OperatingCostSource = "request_ledger_without_warmup_drain"
-			} else {
+			default:
 				contract.OperatingCostSource = "unavailable"
 			}
 			for _, idx := range completedIdx {
-				armObsList[idx].OperatingCostObserved = false
-				armObsList[idx].OperatingCostBasis = OperatingCostBasisUnavailable
+				// Preserve independently correlated request_ledger costs on non-async arms when usable;
+				// mark uncorrelated or undrained async-arm observations unavailable.
+				if armObsList[idx].OperatingCostBasis != OperatingCostBasisRequestLedger || armAsyncActive {
+					armObsList[idx].OperatingCostObserved = false
+					armObsList[idx].OperatingCostBasis = OperatingCostBasisUnavailable
+				}
 			}
 		}
 
@@ -3004,8 +3078,16 @@ func runBenchmarkProxyE2EInternal(o benchmarkOptions, upstreamBase, consumerKey 
 			contract.ObservedStrategyDistribution = obsDist
 		}
 
-		// Evaluate arm execution contract rigorously (A-P2-08, R4-P1-01, R4-P2-08, R4-P2-11).
+		// Evaluate arm execution contract rigorously (A-P2-08, R4-P1-01, R4-P2-08, R4-P2-11, R6-P2-04).
 		var violations []string
+		switch {
+		case armInstanceRestarted:
+			violations = append(violations, fmt.Sprintf("backend instance_id changed mid-arm (%q -> %q); service continuity broken", preInstanceID, postInstanceID))
+		case sessionCounterRegressed:
+			violations = append(violations, "session ROI cumulative counters regressed mid-arm; service continuity broken")
+		case armInstanceMissing && contract.OperatingCostSource == "session_delta_missing_instance_id":
+			violations = append(violations, "missing backend instance_id in /healthz; session-delta service continuity could not be verified")
+		}
 		checkActiveProxyAndDrain := func() {
 			if !strings.EqualFold(curProxyMode, "active") {
 				violations = append(violations, fmt.Sprintf("proxy_mode=%q, require active", curProxyMode))
@@ -3165,7 +3247,9 @@ func runBenchmarkProxyE2EInternal(o benchmarkOptions, upstreamBase, consumerKey 
 
 	afterAllHealth, hasAfterAllHealth := fetchProxyE2EHealthCounted(client, o.endpoint, &mgmtRequests)
 	var healthDelta Record
-	if hasBeforeAllHealth && hasAfterAllHealth {
+	beforeAllID := strings.TrimSpace(beforeAllHealth.InstanceID)
+	afterAllID := strings.TrimSpace(afterAllHealth.InstanceID)
+	if hasBeforeAllHealth && hasAfterAllHealth && beforeAllID != "" && beforeAllID == afterAllID {
 		healthDelta = Record{
 			"requests_total":               afterAllHealth.RequestsTotal - beforeAllHealth.RequestsTotal,
 			"adopted_total":                afterAllHealth.AdoptedTotal - beforeAllHealth.AdoptedTotal,
