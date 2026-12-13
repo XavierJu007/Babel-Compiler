@@ -1,4 +1,4 @@
-import React, { useId, useRef } from 'react';
+import React, { useEffect, useId, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertTriangle, Info, X } from 'lucide-react';
 import Button from './Button';
@@ -42,6 +42,12 @@ export default function ConfirmDialog({
     },
     initialFocusSelector: 'button[data-dialog-cancel="true"]',
   });
+
+  useEffect(() => {
+    if (open && loading) {
+      dialogRef.current?.focus();
+    }
+  }, [open, loading]);
 
   if (!open) return null;
 
