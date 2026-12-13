@@ -406,11 +406,12 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
       {/* Why Not Compressed Distribution (Audit Section 8.2) */}
       <WhyNotCompressedPanel items={series?.why_not_compressed} />
 
-      {/* Multi-Dimensional Breakdown Panel (Audit Section 8.3) */}
+      {/* Multi-Dimensional Breakdown Panel (Audit Section 8.3 & A-P2-01 Reconciliation) */}
       <SavingsBreakdownPanel
         breakdowns={series?.breakdowns}
         liveBreakdown={health?.breakdown}
         consumerUsdPer1M={consumerUsdPer1M}
+        totalNetSavedUsd={series?.net_savings?.net_saved_usd}
       />
     </section>
   );

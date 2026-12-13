@@ -555,11 +555,14 @@ export default function HistoryPage({ authRevision }: ViewProps) {
                       <td className="whitespace-nowrap px-3 py-2">
                         <div className="flex items-center gap-1.5">
                           <StatusTag tone={meta.tone} label={meta.label} />
-                          {!reasonInfo.adopted && (
-                            <span className="max-w-[180px] truncate text-xs text-[var(--text-muted)]">
-                              {reasonInfo.shortLabel}
-                            </span>
-                          )}
+                          {!reasonInfo.adopted &&
+                            (reasonInfo.tone !== 'neutral' && reasonInfo.shortLabel !== meta.label ? (
+                              <StatusTag tone={reasonInfo.tone} label={reasonInfo.shortLabel} title={reasonInfo.detail} />
+                            ) : (
+                              <span className="max-w-[180px] truncate text-xs text-[var(--text-muted)]">
+                                {reasonInfo.shortLabel}
+                              </span>
+                            ))}
                           {entry.upstream_status && entry.upstream_status >= 400 && (
                             <span className="font-mono text-xs text-[var(--status-error)]">
                               HTTP {entry.upstream_status}

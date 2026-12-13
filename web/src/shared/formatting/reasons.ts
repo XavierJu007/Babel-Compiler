@@ -114,6 +114,46 @@ export const REASON_CATALOG: Record<string, ReasonCatalogEntry> = {
     tone: 'degraded',
     adopted: false,
   },
+  rate_limited: {
+    code: 'rate_limited',
+    label: '编译触发限流',
+    shortLabel: '触发限流',
+    explanation: '编译模型返回 429 限流，AIMD 已降并发退避并保留原文转发（未触发熔断）。',
+    tone: 'warn',
+    adopted: false,
+  },
+  compiler_error: {
+    code: 'compiler_error',
+    label: '编译请求失败',
+    shortLabel: '编译失败',
+    explanation: '编译模型调用出现网络或服务端异常，已安全回退原文转发（未触发熔断）。',
+    tone: 'error',
+    adopted: false,
+  },
+  warmup_cooldown: {
+    code: 'warmup_cooldown',
+    label: '预热冷却中',
+    shortLabel: '预热冷却',
+    explanation: '相同文本处于后台预热冷却期，本次保留原文并跳过重复预热。',
+    tone: 'neutral',
+    adopted: false,
+  },
+  warmup_queue_full: {
+    code: 'warmup_queue_full',
+    label: '预热队列已满',
+    shortLabel: '队列已满',
+    explanation: '后台异步预热队列已满，已跳过本次预热入队并直接透传原文。',
+    tone: 'warn',
+    adopted: false,
+  },
+  audit_format_error: {
+    code: 'audit_format_error',
+    label: '审计格式异常',
+    shortLabel: '审计异常',
+    explanation: '语义审计模型返回了无法解析的响应格式，按保守原则安全回退原文。',
+    tone: 'degraded',
+    adopted: false,
+  },
   non_prose_skipped: {
     code: 'non_prose_skipped',
     label: '代码/结构化内容跳过',
@@ -170,6 +210,18 @@ export function inferReasonCode(input: {
   if (decision === 'upstream_error') return 'upstream_error';
   if (decision === 'failed') return 'validation_failed_fallback';
 
+  if (reason.includes('429') || reason.includes('限流') || reason.includes('rate limit') || reason.includes('rate_limit')) {
+    return 'rate_limited';
+  }
+  if (reason.includes('预热冷却') || reason.includes('warmup cooldown') || reason.includes('warmup_cooldown')) {
+    return 'warmup_cooldown';
+  }
+  if (reason.includes('预热队列') || reason.includes('队列已满') || reason.includes('queue full') || reason.includes('warmup_queue_full')) {
+    return 'warmup_queue_full';
+  }
+  if (reason.includes('审计格式') || reason.includes('audit format') || reason.includes('audit_format')) {
+    return 'audit_format_error';
+  }
   if (reason.includes('150') || reason.includes('短') || reason.includes('short')) return 'too_short';
   if (reason.includes('warmup') || reason.includes('预热') || reason.includes('首次')) return 'first_seen_warmup';
   if (reason.includes('cache_control') || reason.includes('前缀') || reason.includes('prefix')) {
@@ -184,7 +236,7 @@ export function inferReasonCode(input: {
   if (reason.includes('budget') || reason.includes('超时') || reason.includes('timeout')) {
     return 'budget_timeout';
   }
-  if (reason.includes('circuit') || reason.includes('熔断')) return 'circuit_open';
+  if (reason.includes('circuit') || (reason.includes('熔断') && !reason.includes('未熔断'))) return 'circuit_open';
   if (reason.includes('api key') || reason.includes('未配置') || reason.includes('unconfigured')) {
     return 'compiler_unconfigured';
   }

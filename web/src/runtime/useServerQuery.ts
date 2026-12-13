@@ -19,6 +19,7 @@ export interface UseServerQueryOptions<T, K extends QueryKey = QueryKey> {
   enabled?: boolean;
   pollIntervalMs?: number;
   paused?: boolean;
+  acceptResult?: (data: T) => boolean;
   onSuccess?: (data: T) => void;
   reportOfflineOnNetworkError?: boolean;
 }
@@ -50,6 +51,7 @@ export function useServerQuery<T, K extends QueryKey = QueryKey>({
   enabled = true,
   pollIntervalMs = 0,
   paused = false,
+  acceptResult,
   onSuccess,
   reportOfflineOnNetworkError = true,
 }: UseServerQueryOptions<T, K>): UseServerQueryResult<T, K> {
@@ -70,6 +72,8 @@ export function useServerQuery<T, K extends QueryKey = QueryKey>({
 
   const queryFnRef = useRef(queryFn);
   queryFnRef.current = queryFn;
+  const acceptResultRef = useRef(acceptResult);
+  acceptResultRef.current = acceptResult;
   const onSuccessRef = useRef(onSuccess);
   onSuccessRef.current = onSuccess;
   const requestedKeyRef = useRef<K | null>(requestedKey);
@@ -102,6 +106,9 @@ export function useServerQuery<T, K extends QueryKey = QueryKey>({
       try {
         const res = await queryFnRef.current(controller.signal);
         if (seq !== seqRef.current || controller.signal.aborted) return null;
+        if (acceptResultRef.current && !acceptResultRef.current(res)) {
+          return null;
+        }
         setData(res);
         setDataKey(targetKey);
         setDataSerializedKey(targetSerializedKey);

@@ -21,6 +21,7 @@ export interface SavingsBreakdownPanelProps {
   breakdowns?: SavingsBreakdowns | null;
   liveBreakdown?: ProxyBreakdown | null;
   consumerUsdPer1M?: number;
+  totalNetSavedUsd?: number;
 }
 
 const GROUP_OPTIONS: Array<{ id: BreakdownGroupKey; label: string }> = [
@@ -36,11 +37,25 @@ export default function SavingsBreakdownPanel({
   breakdowns,
   liveBreakdown,
   consumerUsdPer1M = 0,
+  totalNetSavedUsd,
 }: SavingsBreakdownPanelProps) {
   const [groupBy, setGroupBy] = useState<BreakdownGroupKey>('client');
 
   const exactReq = breakdowns?.by_metering?.exact_requests ?? 0;
   const estReq = breakdowns?.by_metering?.estimated_requests ?? 0;
+  const unattributedCost = Math.max(0, Number(breakdowns?.unattributed_operating_cost_usd) || 0);
+  const clientRows = breakdowns?.by_client ?? [];
+  const modelRows = breakdowns?.by_upstream_model ?? [];
+  const clientNetSum = clientRows.reduce((acc, row) => acc + (Number(row.net_saved_usd) || 0), 0);
+  const modelNetSum = modelRows.reduce((acc, row) => acc + (Number(row.net_saved_usd) || 0), 0);
+  const clientReconciledNet =
+    typeof totalNetSavedUsd === 'number' && Number.isFinite(totalNetSavedUsd)
+      ? totalNetSavedUsd
+      : clientNetSum - unattributedCost;
+  const modelReconciledNet =
+    typeof totalNetSavedUsd === 'number' && Number.isFinite(totalNetSavedUsd)
+      ? totalNetSavedUsd
+      : modelNetSum - unattributedCost;
 
   return (
     <section
@@ -84,7 +99,7 @@ export default function SavingsBreakdownPanel({
 
       <div className="p-4">
         {groupBy === 'client' && (
-          !breakdowns?.by_client || breakdowns.by_client.length === 0 ? (
+          clientRows.length === 0 && unattributedCost <= 0 ? (
             <EmptyState headingAs="h3" title="暂无按客户端分组数据" description="收到代理请求后将按客户端来源自动聚合。" />
           ) : (
             <div className="overflow-x-auto">
@@ -100,7 +115,7 @@ export default function SavingsBreakdownPanel({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-subtle)]">
-                  {breakdowns.by_client.map((row) => (
+                  {clientRows.map((row) => (
                     <tr key={row.key} className="hover:bg-[var(--bg-surface-2)]">
                       <td className="px-3 py-2 font-medium text-[var(--text-primary)]">{row.key}</td>
                       <td className="px-3 py-2 text-right text-[var(--text-secondary)]">
@@ -115,19 +130,56 @@ export default function SavingsBreakdownPanel({
                       <td className="px-3 py-2 text-right text-[var(--accent-cyan)]">
                         {row.savings_rate_pct.toFixed(1)}%
                       </td>
-                      <td className="px-3 py-2 text-right text-[var(--status-ok)]">
+                      <td
+                        className={`px-3 py-2 text-right ${
+                          row.net_saved_usd < 0 ? 'text-[var(--status-error)]' : 'text-[var(--status-ok)]'
+                        }`}
+                      >
                         {formatSignedUsd(row.net_saved_usd)}
                       </td>
                     </tr>
                   ))}
                 </tbody>
+                {unattributedCost > 0 && (
+                  <tfoot
+                    data-testid="unattributed-cost-reconciliation"
+                    className="border-t border-[var(--border-hairline)] bg-[var(--bg-inset)]"
+                  >
+                    <tr>
+                      <td colSpan={5} className="px-3 py-2 font-sans text-[var(--status-warn)]">
+                        未归属异步/失败开销
+                        <span className="ml-2 text-[11px] text-[var(--text-muted)]">
+                          后台预热、备用或失败上游等未归属至已完成请求的独立编译/校验费用
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 text-right font-medium text-[var(--status-error)]">
+                        {formatSignedUsd(-unattributedCost)}
+                      </td>
+                    </tr>
+                    <tr className="border-t border-[var(--border-subtle)] text-[var(--text-primary)]">
+                      <td colSpan={5} className="px-3 py-2">
+                        <span className="font-sans font-medium">对账合计</span>
+                        <span className="ml-2 text-[11px] text-[var(--text-muted)]">
+                          分组净节省之和 ({formatSignedUsd(clientNetSum)}) − 未归属开销 ({formatSignedUsd(unattributedCost)}) = 总净节省
+                        </span>
+                      </td>
+                      <td
+                        className={`px-3 py-2 text-right font-semibold ${
+                          clientReconciledNet < 0 ? 'text-[var(--status-error)]' : 'text-[var(--status-ok)]'
+                        }`}
+                      >
+                        {formatSignedUsd(clientReconciledNet)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                )}
               </table>
             </div>
           )
         )}
 
         {groupBy === 'model' && (
-          !breakdowns?.by_upstream_model || breakdowns.by_upstream_model.length === 0 ? (
+          modelRows.length === 0 && unattributedCost <= 0 ? (
             <EmptyState headingAs="h3" title="暂无按上游模型分组数据" description="收到上游模型请求后将在此汇总各模型毛省与净省。" />
           ) : (
             <div className="overflow-x-auto">
@@ -143,7 +195,7 @@ export default function SavingsBreakdownPanel({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-subtle)]">
-                  {breakdowns.by_upstream_model.map((row) => (
+                  {modelRows.map((row) => (
                     <tr key={row.key} className="hover:bg-[var(--bg-surface-2)]">
                       <td className="px-3 py-2 font-medium text-[var(--text-primary)]">{row.key}</td>
                       <td className="px-3 py-2 text-right text-[var(--text-secondary)]">{row.requests}</td>
@@ -156,12 +208,52 @@ export default function SavingsBreakdownPanel({
                       <td className="px-3 py-2 text-right text-[var(--text-muted)]">
                         {formatSignedUsd(row.gross_saved_usd)} / {formatSignedUsd(row.compiler_cost_usd + row.validator_cost_usd)}
                       </td>
-                      <td className="px-3 py-2 text-right text-[var(--status-ok)]">
+                      <td
+                        className={`px-3 py-2 text-right ${
+                          row.net_saved_usd < 0 ? 'text-[var(--status-error)]' : 'text-[var(--status-ok)]'
+                        }`}
+                      >
                         {formatSignedUsd(row.net_saved_usd)}
                       </td>
                     </tr>
                   ))}
                 </tbody>
+                {unattributedCost > 0 && (
+                  <tfoot
+                    data-testid="unattributed-cost-reconciliation"
+                    className="border-t border-[var(--border-hairline)] bg-[var(--bg-inset)]"
+                  >
+                    <tr>
+                      <td colSpan={4} className="px-3 py-2 font-sans text-[var(--status-warn)]">
+                        未归属异步/失败开销
+                        <span className="ml-2 text-[11px] text-[var(--text-muted)]">
+                          独立预热 / 备用 / 失败上游调用开销
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 text-right text-[var(--text-muted)]">
+                        $0.0000 / {formatSignedUsd(unattributedCost)}
+                      </td>
+                      <td className="px-3 py-2 text-right font-medium text-[var(--status-error)]">
+                        {formatSignedUsd(-unattributedCost)}
+                      </td>
+                    </tr>
+                    <tr className="border-t border-[var(--border-subtle)] text-[var(--text-primary)]">
+                      <td colSpan={5} className="px-3 py-2">
+                        <span className="font-sans font-medium">对账合计</span>
+                        <span className="ml-2 text-[11px] text-[var(--text-muted)]">
+                          分组净节省之和 ({formatSignedUsd(modelNetSum)}) − 未归属开销 ({formatSignedUsd(unattributedCost)}) = 总净节省
+                        </span>
+                      </td>
+                      <td
+                        className={`px-3 py-2 text-right font-semibold ${
+                          modelReconciledNet < 0 ? 'text-[var(--status-error)]' : 'text-[var(--status-ok)]'
+                        }`}
+                      >
+                        {formatSignedUsd(modelReconciledNet)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                )}
               </table>
             </div>
           )

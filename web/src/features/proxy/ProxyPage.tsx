@@ -23,7 +23,11 @@ import Button from '../../components/ui/Button';
 import StatusTag, { type StatusTone } from '../../components/ui/StatusTag';
 import { useToast } from '../../components/ui/ToastProvider';
 import { useDialogA11y } from '../../components/ui/useDialogA11y';
-import { useRuntime } from '../../runtime/RuntimeContext';
+import {
+  isServerTimestampOlder,
+  useRuntime,
+  type RuntimePolicyOptimisticPatch,
+} from '../../runtime/RuntimeContext';
 import { useServerQuery } from '../../runtime/useServerQuery';
 import EffectivePolicySummary from '../../shared/components/EffectivePolicySummary';
 import { resolveInstanceContext } from '../../shared/formatting/instance';
@@ -68,33 +72,30 @@ const STRATEGY_LABELS: Record<string, string> = {
   custom: '自定义模式',
 };
 
-interface TimedSnapshot {
-  data: ProxyLogsResponse;
-  fetchedAt: number;
-  seq: number;
-}
-
 type KpiScope = 'session' | 'ledger';
 
 export default function ProxyPage({ health: propHealth, authRevision, onNavigate, onRefreshHealth }: ViewProps) {
   const { pushToast } = useToast();
   const runtime = useRuntime();
 
-  const freshnessSeqRef = useRef(0);
-  const propHealthMetaRef = useRef<{ ref: HealthResponse | null; fetchedAt: number; seq: number }>({
-    ref: propHealth,
-    fetchedAt: propHealth ? Date.now() : 0,
-    seq: propHealth ? ++freshnessSeqRef.current : 0,
-  });
-  if (propHealthMetaRef.current.ref !== propHealth) {
-    propHealthMetaRef.current = {
-      ref: propHealth,
-      fetchedAt: propHealth ? Date.now() : 0,
-      seq: propHealth ? ++freshnessSeqRef.current : 0,
-    };
+  // Standalone fallback state ONLY used in isolated unit tests rendered without <RuntimeProvider>.
+  // When <RuntimeProvider> is mounted (all production runs), RuntimeContext is the SINGLE
+  // acceptance authority holding canonical `health` and `logsSnapshot` (A-P2-07).
+  const [standaloneSnapshot, setStandaloneSnapshot] = useState<ProxyLogsResponse | null>(null);
+  const standaloneServerTimeRef = useRef<number | null>(
+    typeof propHealth?.server_time_unix === 'number' && propHealth.server_time_unix > 0
+      ? propHealth.server_time_unix
+      : null,
+  );
+  if (
+    !runtime.isProvided &&
+    typeof propHealth?.server_time_unix === 'number' &&
+    propHealth.server_time_unix > 0 &&
+    (standaloneServerTimeRef.current === null || propHealth.server_time_unix > standaloneServerTimeRef.current)
+  ) {
+    standaloneServerTimeRef.current = propHealth.server_time_unix;
   }
 
-  const [snapshotState, setSnapshotState] = useState<TimedSnapshot | null>(null);
   const [kpiScope, setKpiScope] = useState<KpiScope>('session');
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [refreshSignal, setRefreshSignal] = useState(0);
@@ -110,59 +111,32 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
     onClose: () => setOnboardingDrawerOpen(false),
   });
 
-  // Use RuntimeContext health when available, fallback to propHealth for isolated unit tests
-  const health = runtime.health ?? propHealth;
-  const snapshot = snapshotState?.data ?? null;
+  // A-P2-07: Single canonical source of truth.
+  // When RuntimeProvider is active, runtime.health already merges /healthz and accepted /api/logs
+  // under a single freshness authority, and runtime.logsSnapshot holds the latest accepted snapshot.
+  const health = runtime.isProvided ? (runtime.health ?? propHealth) : propHealth;
+  const snapshot = runtime.isProvided ? runtime.logsSnapshot : standaloneSnapshot;
   const isOffline = runtime.isOffline;
   const stale = runtime.stale;
 
-  // P1-02 online freshness priority: pick whichever online data source (healthz vs logs snapshot)
-  // was fetched more recently, so pausing log polling never freezes live KPI metrics.
-  const preferSnapshot = useMemo(() => {
-    if (!snapshotState) return false;
-    if (!health) return true;
-    if (runtime.isProvided) {
-      if (runtime.healthFetchedAt === null) return true;
-      if (snapshotState.fetchedAt !== runtime.healthFetchedAt) {
-        return snapshotState.fetchedAt > runtime.healthFetchedAt;
-      }
-      return runtime.activeDataSource === 'logs';
-    }
-    if (snapshotState.fetchedAt !== propHealthMetaRef.current.fetchedAt) {
-      return snapshotState.fetchedAt > propHealthMetaRef.current.fetchedAt;
-    }
-    return snapshotState.seq > propHealthMetaRef.current.seq;
-  }, [health, runtime.activeDataSource, runtime.healthFetchedAt, runtime.isProvided, snapshotState]);
+  // Only standalone mode (no RuntimeProvider) needs a direct merge from standaloneSnapshot.
+  const useStandaloneSnap = !runtime.isProvided && standaloneSnapshot !== null;
+  const metrics = useStandaloneSnap ? (standaloneSnapshot.metrics ?? health?.metrics) : health?.metrics;
+  const rawRoi = useStandaloneSnap ? (standaloneSnapshot.roi ?? health?.roi) : health?.roi;
+  const sessionRoi = useStandaloneSnap ? (standaloneSnapshot.session_roi ?? health?.session_roi) : health?.session_roi;
+  const ledgerRoi = useStandaloneSnap ? (standaloneSnapshot.ledger_roi ?? health?.ledger_roi) : health?.ledger_roi;
+  const circuit = useStandaloneSnap ? (standaloneSnapshot.circuit ?? health?.circuit) : health?.circuit;
+  const proxySpeed = useStandaloneSnap ? (standaloneSnapshot.proxy_speed ?? health?.proxy_speed) : health?.proxy_speed;
+  const breakdown = useStandaloneSnap ? (standaloneSnapshot.breakdown ?? health?.breakdown) : health?.breakdown;
 
-  const metrics = preferSnapshot ? (snapshot?.metrics ?? health?.metrics) : (health?.metrics ?? snapshot?.metrics);
-  const rawRoi = preferSnapshot ? (snapshot?.roi ?? health?.roi) : (health?.roi ?? snapshot?.roi);
-  const sessionRoi = preferSnapshot
-    ? (snapshot?.session_roi ?? health?.session_roi)
-    : (health?.session_roi ?? snapshot?.session_roi);
-  const ledgerRoi = preferSnapshot
-    ? (snapshot?.ledger_roi ?? health?.ledger_roi)
-    : (health?.ledger_roi ?? snapshot?.ledger_roi);
-  const circuit = preferSnapshot ? (snapshot?.circuit ?? health?.circuit) : (health?.circuit ?? snapshot?.circuit);
-  const proxySpeed = preferSnapshot
-    ? (snapshot?.proxy_speed ?? health?.proxy_speed)
-    : (health?.proxy_speed ?? snapshot?.proxy_speed);
-  const breakdown = preferSnapshot
-    ? (snapshot?.breakdown ?? health?.breakdown)
-    : (health?.breakdown ?? snapshot?.breakdown);
-
-  const rawProxyMode = preferSnapshot
-    ? (snapshot?.proxy_mode ??
-        snapshot?.proxy_speed?.proxy_mode ??
-        snapshot?.policy_mode ??
+  const rawProxyMode = useStandaloneSnap
+    ? (standaloneSnapshot.proxy_mode ??
+        standaloneSnapshot.proxy_speed?.proxy_mode ??
+        standaloneSnapshot.policy_mode ??
         health?.proxy_mode ??
         health?.proxy_speed?.proxy_mode ??
         health?.policy_mode)
-    : (health?.proxy_mode ??
-        health?.proxy_speed?.proxy_mode ??
-        health?.policy_mode ??
-        snapshot?.proxy_mode ??
-        snapshot?.proxy_speed?.proxy_mode ??
-        snapshot?.policy_mode);
+    : (health?.proxy_mode ?? health?.proxy_speed?.proxy_mode ?? health?.policy_mode);
 
   const proxyMode: ProxyMode =
     rawProxyMode === 'dry_run' || rawProxyMode === 'passthrough' || rawProxyMode === 'active'
@@ -177,24 +151,25 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
   const passthroughOnly = proxyMode === 'passthrough';
   const distillMode = (proxySpeed?.tool_result_distill ?? 'off') as ToolResultDistillMode;
   const strategyPreset = (
-    preferSnapshot
-      ? (snapshot?.strategy_preset ?? health?.strategy_preset ?? runtime.strategyPreset)
-      : (health?.strategy_preset ?? snapshot?.strategy_preset ?? runtime.strategyPreset)
+    useStandaloneSnap
+      ? (standaloneSnapshot.strategy_preset ?? health?.strategy_preset ?? runtime.strategyPreset)
+      : (health?.strategy_preset ?? runtime.strategyPreset)
   ) as StrategyPresetId;
-  const configuredPreset = preferSnapshot
-    ? (snapshot?.configured_preset ?? health?.configured_preset ?? strategyPreset)
-    : (health?.configured_preset ?? snapshot?.configured_preset ?? strategyPreset);
-  const effectivePolicy = preferSnapshot
-    ? (snapshot?.effective_policy ?? health?.effective_policy ?? proxySpeed)
-    : (health?.effective_policy ?? snapshot?.effective_policy ?? proxySpeed);
-  const overrideSources = preferSnapshot
-    ? (snapshot?.override_sources ?? health?.override_sources)
-    : (health?.override_sources ?? snapshot?.override_sources);
-  const policyRevision = preferSnapshot
-    ? (snapshot?.policy_revision ?? health?.policy_revision)
-    : (health?.policy_revision ?? snapshot?.policy_revision);
+  const configuredPreset = useStandaloneSnap
+    ? (standaloneSnapshot.configured_preset ?? health?.configured_preset ?? strategyPreset)
+    : (health?.configured_preset ?? strategyPreset);
+  const effectivePolicy = useStandaloneSnap
+    ? (standaloneSnapshot.effective_policy ?? health?.effective_policy ?? proxySpeed)
+    : (health?.effective_policy ?? proxySpeed);
+  const overrideSources = useStandaloneSnap
+    ? (standaloneSnapshot.override_sources ?? health?.override_sources)
+    : health?.override_sources;
+  const policyRevision = useStandaloneSnap
+    ? (standaloneSnapshot.policy_revision ?? health?.policy_revision)
+    : health?.policy_revision;
 
-  // R2-P2-04: Bind request count, saved tokens, savings rate, and net USD strictly to the SAME scope.
+  // R2-P2-04 & A-P2-12: Bind request counts, saved tokens, savings rate, and net USD strictly to
+  // the SAME scope, while keeping entry received_requests distinct from completed/successful/adopted counts.
   const effectiveSessionRoi = sessionRoi ?? (rawRoi?.scope !== 'ledger' ? rawRoi : undefined);
   const effectiveLedgerRoi = ledgerRoi ?? (rawRoi?.scope === 'ledger' ? rawRoi : undefined);
   const hasLedgerScope = Boolean(effectiveLedgerRoi);
@@ -202,10 +177,24 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
   const scopedRoi = activeScope === 'ledger' ? effectiveLedgerRoi : effectiveSessionRoi;
 
   const processRequestsTotal = Number(metrics?.requests_total ?? 0);
+  const hasLifecycleCounts =
+    typeof scopedRoi?.completed_requests === 'number' ||
+    typeof scopedRoi?.received_requests === 'number' ||
+    typeof scopedRoi?.successful_requests === 'number';
   const requestsTotal =
     activeScope === 'ledger'
-      ? Number(scopedRoi?.requests ?? 0)
-      : Number(scopedRoi?.requests ?? metrics?.requests_total ?? 0);
+      ? Number(scopedRoi?.completed_requests ?? scopedRoi?.requests ?? 0)
+      : Number(scopedRoi?.completed_requests ?? scopedRoi?.requests ?? metrics?.requests_total ?? 0);
+  const receivedRequests =
+    typeof scopedRoi?.received_requests === 'number'
+      ? scopedRoi.received_requests
+      : activeScope === 'session'
+        ? processRequestsTotal
+        : requestsTotal;
+  const successfulRequests =
+    typeof scopedRoi?.successful_requests === 'number' ? scopedRoi.successful_requests : null;
+  const dryRunRequests = Number(scopedRoi?.dry_run_requests ?? 0);
+  const failedRequests = Number(scopedRoi?.failed_requests ?? 0);
   const adoptedTotal =
     activeScope === 'ledger'
       ? Number(scopedRoi?.adopted_requests ?? 0)
@@ -249,19 +238,28 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
   const circuitState = circuit?.state || 'CLOSED';
   const hasTraffic =
     processRequestsTotal > 0 ||
-    Number(effectiveLedgerRoi?.requests ?? 0) > 0 ||
+    Number(effectiveSessionRoi?.received_requests ?? 0) > 0 ||
+    Number(effectiveSessionRoi?.completed_requests ?? 0) > 0 ||
+    Number(effectiveLedgerRoi?.completed_requests ?? effectiveLedgerRoi?.requests ?? 0) > 0 ||
     (snapshot?.logs?.length ?? 0) > 0;
   const instanceCtx = useMemo(() => resolveInstanceContext(health), [health]);
 
-  const { syncFromLogsSnapshot } = runtime;
+  const { isProvided, syncFromLogsSnapshot, patchRuntimePolicy } = runtime;
   const handleSnapshot = useCallback(
-    (data: ProxyLogsResponse) => {
-      const fetchedAt = Date.now();
-      const seq = ++freshnessSeqRef.current;
-      setSnapshotState({ data, fetchedAt, seq });
-      syncFromLogsSnapshot(data, fetchedAt);
+    (data: ProxyLogsResponse): boolean => {
+      if (isProvided) {
+        return syncFromLogsSnapshot(data, Date.now());
+      }
+      if (isServerTimestampOlder(data.server_time_unix, standaloneServerTimeRef.current)) {
+        return false;
+      }
+      if (typeof data.server_time_unix === 'number' && data.server_time_unix > 0) {
+        standaloneServerTimeRef.current = Math.max(standaloneServerTimeRef.current ?? 0, data.server_time_unix);
+      }
+      setStandaloneSnapshot(data);
+      return true;
     },
-    [syncFromLogsSnapshot],
+    [isProvided, syncFromLogsSnapshot],
   );
 
   // Silent State-A polling (no hidden DOM / aria-hidden focus trap): fetches setup metadata and
@@ -271,7 +269,7 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
     deps: [authRevision, refreshSignal],
     enabled: !hasTraffic,
     pollIntervalMs: 5000,
-    onSuccess: handleSnapshot,
+    acceptResult: handleSnapshot,
   });
 
   // Single authoritative runtime badge (never shows "实时编译启用" when offline!)
@@ -289,16 +287,12 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
               ? { tone: 'local', label: '本地无损压缩' }
               : { tone: 'ok', label: '编译正常' };
 
-  const patchSnapshotOptimistic = (updater: (prev: ProxyLogsResponse) => ProxyLogsResponse) => {
-    setSnapshotState((prev) =>
-      prev
-        ? {
-            data: updater(prev.data),
-            fetchedAt: Date.now(),
-            seq: ++freshnessSeqRef.current,
-          }
-        : prev,
-    );
+  const patchSnapshotOptimistic = (patch: RuntimePolicyOptimisticPatch) => {
+    if (isProvided) {
+      patchRuntimePolicy(patch);
+      return;
+    }
+    setStandaloneSnapshot((prev) => (prev ? { ...prev, ...patch } : prev));
   };
 
   const handleToggleDryRun = async () => {
@@ -306,15 +300,14 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
     setActionBusy('dry_run');
     try {
       const res = await apiClient.postLogAction({ action: 'update_policy', dry_run: next });
-      patchSnapshotOptimistic((prev) => ({
-        ...prev,
+      patchSnapshotOptimistic({
         proxy_speed: res.proxy_speed,
         proxy_mode: res.proxy_mode ?? res.proxy_speed.proxy_mode ?? (res.proxy_speed.dry_run ? 'dry_run' : 'active'),
         policy_mode: res.policy_mode ?? res.proxy_mode ?? (res.proxy_speed.dry_run ? 'dry_run' : 'active'),
         effective_policy: res.effective_policy ?? res.proxy_speed,
-        override_sources: res.override_sources ?? prev.override_sources,
-        policy_revision: res.policy_revision ?? prev.policy_revision,
-      }));
+        ...(res.override_sources ? { override_sources: res.override_sources } : {}),
+        ...(typeof res.policy_revision === 'number' ? { policy_revision: res.policy_revision } : {}),
+      });
       const text = res.proxy_speed.dry_run ? '已切换至 Dry-Run 仅测算模式' : '已启用实时压缩编译';
       pushToast({ title: text, tone: res.proxy_speed.dry_run ? 'warn' : 'ok' });
       if (res.proxy_speed.dry_run) setShowDryRunLab(true);
@@ -336,15 +329,14 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
         proxy_mode: mode,
         dry_run: mode === 'dry_run',
       });
-      patchSnapshotOptimistic((prev) => ({
-        ...prev,
+      patchSnapshotOptimistic({
         proxy_speed: res.proxy_speed,
         proxy_mode: res.proxy_mode ?? mode,
         policy_mode: res.policy_mode ?? mode,
         effective_policy: res.effective_policy ?? res.proxy_speed,
-        override_sources: res.override_sources ?? prev.override_sources,
-        policy_revision: res.policy_revision ?? prev.policy_revision,
-      }));
+        ...(res.override_sources ? { override_sources: res.override_sources } : {}),
+        ...(typeof res.policy_revision === 'number' ? { policy_revision: res.policy_revision } : {}),
+      });
       const meta = formatProxyModeMeta(res.proxy_mode ?? mode);
       pushToast({ title: `代理运行模式已切换为「${meta.label}」`, tone: meta.tone === 'warn' ? 'warn' : 'ok' });
       if (mode === 'dry_run') setShowDryRunLab(true);
@@ -363,13 +355,12 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
     setActionBusy('distill');
     try {
       const res = await apiClient.postLogAction({ action: 'update_policy', tool_result_distill: mode });
-      patchSnapshotOptimistic((prev) => ({
-        ...prev,
+      patchSnapshotOptimistic({
         proxy_speed: res.proxy_speed,
         effective_policy: res.effective_policy ?? res.proxy_speed,
-        override_sources: res.override_sources ?? prev.override_sources,
-        policy_revision: res.policy_revision ?? prev.policy_revision,
-      }));
+        ...(res.override_sources ? { override_sources: res.override_sources } : {}),
+        ...(typeof res.policy_revision === 'number' ? { policy_revision: res.policy_revision } : {}),
+      });
       pushToast({ title: `历史蒸馏模式已更新为 ${mode}`, tone: 'ok' });
       setRefreshSignal((n) => n + 1);
       notifyHealthRefresh(onRefreshHealth);
@@ -385,15 +376,14 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
     setActionBusy('preset');
     try {
       const res = await apiClient.postLogAction({ action: 'update_policy', strategy_preset: preset });
-      patchSnapshotOptimistic((prev) => ({
-        ...prev,
+      patchSnapshotOptimistic({
         proxy_speed: res.proxy_speed,
         strategy_preset: preset,
         configured_preset: res.configured_preset ?? preset,
         effective_policy: res.effective_policy ?? res.proxy_speed,
-        override_sources: res.override_sources ?? prev.override_sources,
-        policy_revision: res.policy_revision ?? prev.policy_revision,
-      }));
+        ...(res.override_sources ? { override_sources: res.override_sources } : {}),
+        ...(typeof res.policy_revision === 'number' ? { policy_revision: res.policy_revision } : {}),
+      });
       pushToast({ title: `压缩策略已切换为「${STRATEGY_LABELS[preset] || preset}」`, tone: 'ok' });
       setRefreshSignal((n) => n + 1);
       notifyHealthRefresh(onRefreshHealth);
@@ -409,7 +399,7 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
     setActionBusy('reset_circuit');
     try {
       const res = await apiClient.postLogAction({ action: 'reset_circuit' });
-      patchSnapshotOptimistic((prev) => ({ ...prev, circuit: res.circuit }));
+      patchSnapshotOptimistic({ circuit: res.circuit });
       pushToast({ title: `熔断器已恢复（当前 ${res.circuit.state}）`, tone: 'ok' });
       setRefreshSignal((n) => n + 1);
       notifyHealthRefresh(onRefreshHealth);
@@ -604,8 +594,8 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
             </div>
             <span className="font-mono text-xs text-[var(--text-faint)]">
               {activeScope === 'ledger'
-                ? '全部卡片同源：持久化历史账本累计'
-                : '全部卡片同源：当前进程本次运行'}
+                ? '全部卡片同源：持久化历史账本累计（按已完成实流量核算）'
+                : '全部卡片同源：当前进程本次运行（按已完成实流量核算，与入口接收计数独立）'}
             </span>
           </div>
 
@@ -634,8 +624,31 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
                   : `${formatCompactTokens(scopedRoi?.net_saved_tokens ?? savedTokensTotal)} tok`}
               </div>
               <div className="mt-1.5 font-mono text-xs text-[var(--text-muted)] tabular-nums">
-                请求 {requestsTotal.toLocaleString()} · 透传 {passthroughTotal.toLocaleString()}
+                {hasLifecycleCounts ? `完成请求 ${requestsTotal.toLocaleString()}` : `请求 ${requestsTotal.toLocaleString()}`}{' '}
+                · 透传 {passthroughTotal.toLocaleString()}
               </div>
+              {hasLifecycleCounts && (
+                <div
+                  data-testid="session-lifecycle-counts"
+                  className="mt-0.5 font-mono text-[11px] text-[var(--text-faint)] tabular-nums"
+                >
+                  {activeScope === 'session' ? (
+                    <>
+                      入口接收 {receivedRequests.toLocaleString()} · 完成 {requestsTotal.toLocaleString()}
+                      {successfulRequests !== null ? ` · 成功 ${successfulRequests.toLocaleString()}` : ''} · 采用{' '}
+                      {adoptedTotal.toLocaleString()}
+                      {dryRunRequests > 0 ? ` · Dry-Run ${dryRunRequests.toLocaleString()}` : ''}
+                      {failedRequests > 0 ? ` · 异常 ${failedRequests.toLocaleString()}` : ''}
+                    </>
+                  ) : (
+                    <>
+                      账本完成 {requestsTotal.toLocaleString()}
+                      {successfulRequests !== null ? ` · 成功 ${successfulRequests.toLocaleString()}` : ''} · 采用{' '}
+                      {adoptedTotal.toLocaleString()}
+                    </>
+                  )}
+                </div>
+              )}
             </SpotlightCard>
 
             <SpotlightCard>
@@ -648,7 +661,7 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
               <div className="mt-1.5 font-mono text-xs text-[var(--text-muted)] tabular-nums">
                 {activeScope === 'ledger' ? (
                   <>
-                    采用 {adoptedTotal.toLocaleString()} 次 · 总请求 {requestsTotal.toLocaleString()}
+                    采用 {adoptedTotal.toLocaleString()} 次 · 完成请求 {requestsTotal.toLocaleString()}
                   </>
                 ) : (
                   <>

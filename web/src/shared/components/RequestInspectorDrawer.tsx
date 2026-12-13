@@ -13,7 +13,13 @@ import {
   X,
 } from 'lucide-react';
 import { redactDiagnosticText } from '../../api/client';
-import type { AuditHistoryEntry, ProxyLog, RequestMetering, StageTiming } from '../../api/types';
+import type {
+  AuditHistoryEntry,
+  ProxyLog,
+  RequestMetering,
+  StageTiming,
+  ValidationAttempt,
+} from '../../api/types';
 import { copyToClipboard } from '../../components/proxy/formatters';
 import Button from '../../components/ui/Button';
 import DiffViewer from '../../components/ui/DiffViewer';
@@ -152,17 +158,84 @@ function resolveStageMeta(st: StageTiming): StageVisualMeta {
   };
 }
 
-function formatStageDuration(st: StageTiming, meta: StageVisualMeta): string {
-  if (!meta.executed || !(typeof st.duration_ms === 'number' && st.duration_ms > 0)) {
+function formatStageMethodLabel(method?: string): string {
+  switch (String(method || '').toLowerCase()) {
+    case 'schema_structural_guards':
+      return '工具 Schema 结构保护';
+    case 'local_guards':
+      return '本地保护器';
+    case 'literal_repair':
+      return '自动字面量修复';
+    case 'llm_compare':
+      return 'LLM 对比审计';
+    case 'blind_read':
+    case 'blind_validation':
+      return '独立盲读审计';
+    default:
+      return method || '—';
+  }
+}
+
+function formatFinalDisposition(disposition?: string): { label: string; tone: StatusTone } | null {
+  switch (String(disposition || '').toLowerCase()) {
+    case 'adopted_after_repair':
+      return { label: '修复后采用', tone: 'ok' };
+    case 'adopted':
+      return { label: '已采用', tone: 'ok' };
+    case 'fallback_original':
+      return { label: '回退原文', tone: 'degraded' };
+    case 'dry_run_would_adopt':
+      return { label: 'Dry-Run 预计采用', tone: 'warn' };
+    case 'reused_validation':
+      return { label: '复用缓存校验', tone: 'cache' };
+    case 'not_applicable':
+      return { label: '不适用', tone: 'neutral' };
+    default:
+      return disposition ? { label: disposition, tone: 'neutral' } : null;
+  }
+}
+
+function formatAttemptStep(att: ValidationAttempt): { label: string; tone: StatusTone } {
+  const status = String(att.status || '').toLowerCase();
+  const method = String(att.method || '').toLowerCase();
+  if (status === 'repaired' || method === 'literal_repair') {
+    return {
+      label: method === 'literal_repair' ? '自动字面量修复' : formatStageMethodLabel(att.method),
+      tone: 'info',
+    };
+  }
+  if (status === 'failed') {
+    return { label: `尝试 #${att.attempt} 未通过`, tone: 'error' };
+  }
+  if (status === 'passed') {
+    return { label: `尝试 #${att.attempt} 通过`, tone: 'ok' };
+  }
+  return { label: `尝试 #${att.attempt} (${att.status})`, tone: 'neutral' };
+}
+
+function formatAttemptTrail(attempts?: ValidationAttempt[]): string | null {
+  if (!Array.isArray(attempts) || attempts.length === 0) return null;
+  return attempts.map((att) => formatAttemptStep(att).label).join(' → ');
+}
+
+function formatDurationMs(durationMs?: number): string {
+  if (!(typeof durationMs === 'number' && durationMs > 0)) {
     return '—';
   }
-  if (st.duration_ms < 10) {
-    return `${st.duration_ms.toFixed(2)} ms`;
+  if (durationMs < 10) {
+    return `${durationMs.toFixed(2)} ms`;
   }
-  if (st.duration_ms < 100) {
-    return `${st.duration_ms.toFixed(1)} ms`;
+  if (durationMs < 100) {
+    return `${durationMs.toFixed(1)} ms`;
   }
-  return `${Math.round(st.duration_ms)} ms`;
+  return `${Math.round(durationMs)} ms`;
+}
+
+function formatStageDuration(st: StageTiming, meta: StageVisualMeta): string {
+  if (!meta.executed) {
+    return '—';
+  }
+  return formatDurationMs(st.duration_ms);
 }
 
 function deriveStages(record: InspectorRecord): StageTiming[] {
@@ -253,10 +326,13 @@ function deriveMetering(record: InspectorRecord): RequestMetering {
     validator_input_tokens: 0,
     validator_output_tokens: 0,
     precision: record.measurement_kind === 'exact' ? 'exact' : 'estimated',
+    pricing_available: false,
     gross_saved_usd: 0,
     compiler_cost_usd: 0,
     validator_cost_usd: 0,
     net_saved_usd: 0,
+    potential_gross_saved_usd: null,
+    potential_net_saved_usd: null,
   };
 }
 
@@ -279,7 +355,11 @@ function deriveWhyBullets(
       bullets.push('原文包含可压实指令或重复上下文，语义编译结果通过门禁校验');
     }
     if (record.validation_method) {
-      bullets.push(`校验方式：${record.validation_method}（字面量与数值约束完整）`);
+      bullets.push(
+        record.validation_method === 'schema_structural_guards'
+          ? '校验方式：工具 Schema 结构保护（仅验证工具 Schema 结构完整性，未运行文本字面量/语义审计）'
+          : `校验方式：${formatStageMethodLabel(record.validation_method)}（字面量与数值约束完整）`,
+      );
     }
     if (metering.original_tokens > 0 && metering.saved_tokens > 0) {
       const pct = ((metering.saved_tokens / metering.original_tokens) * 100).toFixed(1);
@@ -370,6 +450,21 @@ export default function RequestInspectorDrawer({
   const savedPct =
     metering && metering.original_tokens > 0 && metering.saved_tokens > 0
       ? ((metering.saved_tokens / metering.original_tokens) * 100).toFixed(1)
+      : null;
+
+  // A-P2-05: On Dry-Run requests, read dedicated potential USD fields and show N/A when pricing is unavailable.
+  const hasDryRunPotentialPricing =
+    dryRun &&
+    metering !== null &&
+    metering.pricing_available !== false &&
+    typeof metering.potential_gross_saved_usd === 'number' &&
+    Number.isFinite(metering.potential_gross_saved_usd);
+  const potentialGrossUsd = hasDryRunPotentialPricing ? metering!.potential_gross_saved_usd! : null;
+  const potentialNetUsd =
+    hasDryRunPotentialPricing &&
+    typeof metering!.potential_net_saved_usd === 'number' &&
+    Number.isFinite(metering!.potential_net_saved_usd)
+      ? metering!.potential_net_saved_usd!
       : null;
 
   const handleCopyDiag = async () => {
@@ -616,32 +711,56 @@ export default function RequestInspectorDrawer({
                   {stages.map((st, idx) => {
                     const stMeta = resolveStageMeta(st);
                     const durationText = formatStageDuration(st, stMeta);
+                    const attemptTrail = formatAttemptTrail(st.attempts);
+                    const disposition = formatFinalDisposition(st.final_disposition);
+                    const isFailed = stMeta.normalizedStatus === 'failed';
                     return (
                       <div
                         key={`${st.name}-${idx}`}
                         data-stage-name={st.name}
                         data-stage-status={stMeta.normalizedStatus}
-                        className="flex items-center justify-between gap-2 rounded-[4px] bg-[var(--bg-inset)] px-2.5 py-1.5 text-xs"
+                        data-stage-method={st.method || ''}
+                        className={[
+                          'rounded-[4px] px-2.5 py-1.5 text-xs',
+                          isFailed
+                            ? 'border border-[var(--status-error)]/40 bg-[var(--status-error-tint)]'
+                            : 'bg-[var(--bg-inset)]',
+                        ].join(' ')}
                       >
-                        <span className="flex min-w-0 items-center gap-2">
-                          {renderStageIcon(stMeta)}
-                          <span
-                            className={`truncate ${
-                              stMeta.executed ? 'text-[var(--text-secondary)]' : 'text-[var(--text-muted)]'
-                            }`}
-                          >
-                            {st.label}
-                          </span>
-                          {st.method && (
-                            <span className="shrink-0 rounded-[3px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 font-mono text-[11px] text-[var(--text-muted)]">
-                              {st.method}
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="flex min-w-0 items-center gap-2">
+                            {renderStageIcon(stMeta)}
+                            <span
+                              className={`truncate ${
+                                isFailed
+                                  ? 'font-medium text-[var(--status-error)]'
+                                  : stMeta.executed
+                                    ? 'text-[var(--text-secondary)]'
+                                    : 'text-[var(--text-muted)]'
+                              }`}
+                            >
+                              {st.label}
                             </span>
-                          )}
-                        </span>
-                        <span className="flex shrink-0 items-center gap-1.5 font-mono text-xs tabular-nums">
-                          <StatusTag tone={stMeta.tone} label={stMeta.label} />
-                          <span className="text-[var(--text-muted)]">{durationText}</span>
-                        </span>
+                            {st.method && (
+                              <span className="shrink-0 rounded-[3px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 font-mono text-[11px] text-[var(--text-muted)]">
+                                {formatStageMethodLabel(st.method)}
+                              </span>
+                            )}
+                          </span>
+                          <span className="flex shrink-0 items-center gap-1.5 font-mono text-xs tabular-nums">
+                            <StatusTag tone={stMeta.tone} label={stMeta.label} />
+                            <span className="text-[var(--text-muted)]">{durationText}</span>
+                          </span>
+                        </div>
+                        {(attemptTrail || disposition) && (
+                          <div
+                            data-testid="stage-attempt-trail"
+                            className="mt-1 flex flex-wrap items-center gap-1.5 pl-5 font-mono text-[11px] text-[var(--text-secondary)]"
+                          >
+                            {attemptTrail && <span>{attemptTrail}</span>}
+                            {disposition && <StatusTag tone={disposition.tone} label={disposition.label} />}
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -690,7 +809,9 @@ export default function RequestInspectorDrawer({
                           <strong className="text-[var(--text-primary)]">{br.role || 'block'}</strong>
                           <span>{br.reason_label || br.reason_code}</span>
                           {br.validation_method && (
-                            <span className="text-[var(--text-muted)]">({br.validation_method})</span>
+                            <span className="text-[var(--text-muted)]">
+                              ({formatStageMethodLabel(br.validation_method)})
+                            </span>
                           )}
                         </span>
                       ))}
@@ -744,20 +865,72 @@ export default function RequestInspectorDrawer({
                         {stages.map((st, idx) => {
                           const stMeta = resolveStageMeta(st);
                           const durationText = formatStageDuration(st, stMeta);
+                          const disposition = formatFinalDisposition(st.final_disposition);
+                          const isFailed = stMeta.normalizedStatus === 'failed';
                           return (
-                            <tr key={`${st.name}-row-${idx}`}>
-                              <td className="px-3 py-2 font-medium text-[var(--text-primary)]">{st.label}</td>
+                            <tr
+                              key={`${st.name}-row-${idx}`}
+                              className={isFailed ? 'bg-[var(--status-error-tint)]/60' : undefined}
+                            >
+                              <td
+                                className={`px-3 py-2 font-medium ${
+                                  isFailed ? 'text-[var(--status-error)]' : 'text-[var(--text-primary)]'
+                                }`}
+                              >
+                                {st.label}
+                              </td>
                               <td className="px-3 py-2">
-                                <StatusTag tone={stMeta.tone} label={stMeta.label} />
+                                <div className="flex flex-wrap items-center gap-1">
+                                  <StatusTag tone={stMeta.tone} label={stMeta.label} />
+                                  {disposition && <StatusTag tone={disposition.tone} label={disposition.label} />}
+                                </div>
                               </td>
                               <td className="px-3 py-2 font-mono text-[var(--text-secondary)]">
-                                {st.method || '—'}
+                                {st.method ? formatStageMethodLabel(st.method) : '—'}
                               </td>
                               <td className="px-3 py-2 text-right font-mono text-[var(--text-secondary)]">
                                 {durationText}
                               </td>
                               <td className="px-3 py-2 text-[var(--text-muted)]">
                                 <div>{st.detail || '—'}</div>
+                                {Array.isArray(st.attempts) && st.attempts.length > 0 && (
+                                  <ol
+                                    data-testid="stage-attempts-list"
+                                    className="m-0 mt-1.5 space-y-1 pl-0 list-none"
+                                  >
+                                    {st.attempts.map((att, aIdx) => {
+                                      const step = formatAttemptStep(att);
+                                      return (
+                                        <li
+                                          key={`${att.attempt}-${att.method}-${aIdx}`}
+                                          className="rounded-[3px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px]"
+                                        >
+                                          <div className="flex flex-wrap items-center gap-1.5 font-mono">
+                                            <StatusTag tone={step.tone} label={step.label} />
+                                            <span className="text-[var(--text-secondary)]">
+                                              {formatStageMethodLabel(att.method)}
+                                            </span>
+                                            {typeof att.duration_ms === 'number' && att.duration_ms > 0 && (
+                                              <span className="text-[var(--text-faint)]">
+                                                {formatDurationMs(att.duration_ms)}
+                                              </span>
+                                            )}
+                                          </div>
+                                          {att.detail && (
+                                            <div className="mt-0.5 text-[var(--text-secondary)]">{att.detail}</div>
+                                          )}
+                                          {Array.isArray(att.issues) && att.issues.length > 0 && (
+                                            <ul className="m-0 mt-0.5 list-disc space-y-0.5 pl-4 text-[var(--status-error)]">
+                                              {att.issues.map((issue, iIdx) => (
+                                                <li key={iIdx}>{issue}</li>
+                                              ))}
+                                            </ul>
+                                          )}
+                                        </li>
+                                      );
+                                    })}
+                                  </ol>
+                                )}
                                 {Array.isArray(st.evidence) && st.evidence.length > 0 && (
                                   <ul className="m-0 mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-[var(--text-secondary)]">
                                     {st.evidence.map((ev, eIdx) => (
@@ -780,7 +953,9 @@ export default function RequestInspectorDrawer({
                     </div>
                     <div>
                       <div className="text-[var(--text-muted)]">校验方法</div>
-                      <div className="mt-0.5 text-[var(--text-secondary)]">{record.validation_method || '—'}</div>
+                      <div className="mt-0.5 text-[var(--text-secondary)]">
+                        {record.validation_method ? formatStageMethodLabel(record.validation_method) : '—'}
+                      </div>
                     </div>
                     <div>
                       <div className="text-[var(--text-muted)]">方言 / 领域</div>
@@ -909,8 +1084,11 @@ export default function RequestInspectorDrawer({
                     </div>
                   )}
 
-                  {/* Request-time Cost & Pricing Snapshot */}
-                  <div className="space-y-2 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] p-3 font-mono text-xs tabular-nums">
+                  {/* Request-time Cost & Pricing Snapshot (A-P2-05 separates Dry-Run potential vs realized USD) */}
+                  <div
+                    data-testid="inspector-cost-snapshot"
+                    className="space-y-2 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] p-3 font-mono text-xs tabular-nums"
+                  >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-semibold text-[var(--text-primary)]">请求时刻价格快照与净成本</span>
                       <span className="text-[var(--text-muted)]">{precisionInfo.description}</span>
@@ -920,8 +1098,21 @@ export default function RequestInspectorDrawer({
                         <div className="text-[var(--text-muted)]">
                           {dryRun ? '潜在毛节省' : '代理毛节省'}
                         </div>
-                        <div className={`mt-0.5 ${dryRun ? 'text-[var(--status-warn)]' : 'text-[var(--status-ok)]'}`}>
-                          {formatSignedUsd(metering.gross_saved_usd)}
+                        <div
+                          data-testid="inspector-gross-saved-usd"
+                          className={`mt-0.5 ${
+                            dryRun
+                              ? potentialGrossUsd !== null
+                                ? 'text-[var(--status-warn)]'
+                                : 'text-[var(--text-muted)]'
+                              : 'text-[var(--status-ok)]'
+                          }`}
+                        >
+                          {dryRun
+                            ? potentialGrossUsd !== null
+                              ? formatSignedUsd(potentialGrossUsd)
+                              : 'N/A'
+                            : formatSignedUsd(metering.gross_saved_usd)}
                         </div>
                       </div>
                       <div>
@@ -941,18 +1132,38 @@ export default function RequestInspectorDrawer({
                           {dryRun ? '潜在净节省' : '本请求净节省'}
                         </div>
                         <div
+                          data-testid="inspector-net-saved-usd"
                           className={`mt-0.5 font-semibold ${
                             dryRun
-                              ? 'text-[var(--status-warn)]'
+                              ? potentialNetUsd === null
+                                ? 'text-[var(--text-muted)]'
+                                : potentialNetUsd < 0
+                                  ? 'text-[var(--status-error)]'
+                                  : 'text-[var(--status-warn)]'
                               : metering.net_saved_usd < 0
                                 ? 'text-[var(--status-error)]'
                                 : 'text-[var(--status-ok)]'
                           }`}
                         >
-                          {formatSignedUsd(metering.net_saved_usd)}
+                          {dryRun
+                            ? potentialNetUsd !== null
+                              ? formatSignedUsd(potentialNetUsd)
+                              : 'N/A'
+                            : formatSignedUsd(metering.net_saved_usd)}
                         </div>
                       </div>
                     </div>
+                    {dryRun && (
+                      <div
+                        data-testid="inspector-dry-run-realized-cost"
+                        className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2 text-[var(--text-secondary)]"
+                      >
+                        <span>实际已实现节省：$0.00（Dry-Run 未改写）</span>
+                        {!hasDryRunPotentialPricing && (
+                          <span className="text-[var(--text-muted)]">未配置上游单价，潜在金额显示 N/A</span>
+                        )}
+                      </div>
+                    )}
                     {metering.pricing_snapshot && (
                       <div className="border-t border-[var(--border-subtle)] pt-2 text-[var(--text-muted)]">
                         价格快照：消费输入 ${metering.pricing_snapshot.consumer_input_usd_per_1m}/1M · 编译入 $
