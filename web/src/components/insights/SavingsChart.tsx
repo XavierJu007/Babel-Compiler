@@ -82,17 +82,18 @@ export default function SavingsChart({
 
     for (const pt of points) {
       const pSaved = clampNonNegative(pt.proxy_saved);
+      const pOrig = clampNonNegative(pt.proxy_total_orig ?? pt.proxy_orig);
       const cSaved = clampNonNegative(pt.compile_saved);
       const drSaved = clampNonNegative(pt.dry_run_saved);
-      const realSaved = pSaved + cSaved;
       if (drSaved > 0) hasDryRun = true;
-      if (realSaved > 0 || drSaved > 0) {
+      if (pSaved > 0 || pOrig > 0 || cSaved > 0 || drSaved > 0) {
         nonZeroCount += 1;
         hasAnyData = true;
       }
-      if (realSaved > maxBucket) maxBucket = realSaved;
+      if (pSaved > maxBucket) maxBucket = pSaved;
+      if (cSaved > maxBucket) maxBucket = cSaved;
       if (drSaved > maxBucket) maxBucket = drSaved;
-      runReal += realSaved;
+      runReal += pSaved;
       runDry += drSaved;
       cum.push(runReal);
       dcum.push(runDry);
@@ -175,7 +176,9 @@ export default function SavingsChart({
     20,
   );
 
-  const avgRatioPct = clampNonNegative(series.totals?.ratio_pct);
+  const avgRatioPct = clampNonNegative(
+    series.proxy_actual?.full_traffic_savings_rate_pct ?? series.totals?.ratio_pct,
+  );
   const lastDryRatio = computed.dryRatios[computed.dryRatios.length - 1] || 0;
   const ratioEndLabels = computeEndLabelPositions(
     yFor(avgRatioPct) - 8,
@@ -201,13 +204,17 @@ export default function SavingsChart({
   const pinnedPoint = pinnedIndex !== null ? points[pinnedIndex] : undefined;
   const pinnedProxySaved = pinnedPoint ? clampNonNegative(pinnedPoint.proxy_saved) : 0;
   const pinnedCompileSaved = pinnedPoint ? clampNonNegative(pinnedPoint.compile_saved) : 0;
-  const pinnedSaved = pinnedProxySaved + pinnedCompileSaved;
   const pinnedOrig = pinnedPoint
-    ? clampNonNegative(pinnedPoint.proxy_orig) + clampNonNegative(pinnedPoint.compile_orig)
+    ? clampNonNegative(pinnedPoint.proxy_total_orig ?? pinnedPoint.proxy_orig)
     : 0;
-  const pinnedSent = Math.max(0, pinnedOrig - pinnedSaved);
-  const pinnedRatio = pinnedOrig > 0 ? (pinnedSaved / pinnedOrig) * 100 : 0;
-  const pinnedUsd = consumerUsdPer1M > 0 ? (pinnedSaved * consumerUsdPer1M) / 1e6 : 0;
+  const pinnedSent = Math.max(0, pinnedOrig - pinnedProxySaved);
+  const pinnedRatio = pinnedOrig > 0 ? (pinnedProxySaved / pinnedOrig) * 100 : 0;
+  const pinnedUsd =
+    typeof pinnedPoint?.net_saved_usd === 'number'
+      ? pinnedPoint.net_saved_usd
+      : consumerUsdPer1M > 0
+        ? (pinnedProxySaved * consumerUsdPer1M) / 1e6
+        : 0;
 
   return (
     <div className="space-y-2.5">
@@ -217,12 +224,12 @@ export default function SavingsChart({
           {mode === 'cumulative' ? (
             <span className="inline-flex items-center gap-1.5">
               <span className="h-2.5 w-2.5 rounded-[2px] bg-[var(--accent-primary)]" aria-hidden="true" />
-              <span>实际节省（累计）</span>
+              <span>实际代理节省（累计）</span>
             </span>
           ) : mode === 'ratio' ? (
             <span className="inline-flex items-center gap-1.5">
               <span className="h-2.5 w-2.5 rounded-[2px] bg-[var(--accent-cyan)]" aria-hidden="true" />
-              <span>分桶压缩率 (%)</span>
+              <span>代理全量节省率 (%)</span>
             </span>
           ) : (
             <>
@@ -232,7 +239,7 @@ export default function SavingsChart({
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <span className="h-2.5 w-2.5 rounded-[2px] bg-[var(--accent-cyan)]" aria-hidden="true" />
-                <span>编译台</span>
+                <span>编译台缩减（独立）</span>
               </span>
             </>
           )}
@@ -313,7 +320,7 @@ export default function SavingsChart({
                 strokeLinejoin="round"
               />
               {points.map((pt, idx) => {
-                const realSaved = clampNonNegative(pt.proxy_saved) + clampNonNegative(pt.compile_saved);
+                const realSaved = clampNonNegative(pt.proxy_saved);
                 if (realSaved <= 0) return null;
                 const cx = PAD.left + (idx + 0.5) * slotW;
                 return (
@@ -379,7 +386,7 @@ export default function SavingsChart({
                 strokeLinejoin="round"
               />
               {points.map((pt, idx) => {
-                const orig = clampNonNegative(pt.proxy_orig) + clampNonNegative(pt.compile_orig);
+                const orig = clampNonNegative(pt.proxy_total_orig ?? pt.proxy_orig);
                 if (orig <= 0) return null;
                 const cx = PAD.left + (idx + 0.5) * slotW;
                 return (
@@ -404,7 +411,7 @@ export default function SavingsChart({
                 fontWeight="600"
                 fontFamily="var(--font-mono)"
               >
-                {`综合 ${avgRatioPct.toFixed(1)}%`}
+                {`全量 ${avgRatioPct.toFixed(1)}%`}
               </text>
               {computed.hasDryRun && (
                 <>
@@ -618,11 +625,11 @@ export default function SavingsChart({
               <span>已固定时段 {formatBucketTime(pinnedPoint.t, rangeKey, true)}</span>
             </span>
             <span className="text-[var(--text-secondary)]">
-              实省 <strong className="text-[var(--text-primary)]">{formatExactTokens(pinnedSaved)}</strong> tok
-              （代理 {formatExactTokens(pinnedProxySaved)} · 编译台 {formatExactTokens(pinnedCompileSaved)}）
+              代理实省 <strong className="text-[var(--text-primary)]">{formatExactTokens(pinnedProxySaved)}</strong> tok
+              {pinnedCompileSaved > 0 ? `（另：编译台缩减 ${formatExactTokens(pinnedCompileSaved)}）` : ''}
             </span>
             <span className="text-[var(--text-muted)]">
-              原始 {formatExactTokens(pinnedOrig)} → 实发 {formatExactTokens(pinnedSent)} · 压缩率{' '}
+              原始 {formatExactTokens(pinnedOrig)} → 实发 {formatExactTokens(pinnedSent)} · 全量节省{' '}
               <strong className="text-[var(--accent-cyan)]">{pinnedRatio.toFixed(1)}%</strong>
             </span>
             <span className="text-[var(--text-muted)]">

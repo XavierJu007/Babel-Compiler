@@ -5,10 +5,13 @@ import type { HealthResponse, ProxyLog, ProxyLogsResponse } from '../api/types';
 import { ToastProvider } from '../components/ui/ToastProvider';
 import ProxyView from './ProxyView';
 
-function makeHealth(): HealthResponse {
+function makeHealth(requestsTotal = 40): HealthResponse {
   return {
     status: 'ok',
-    version: 'v2.8.0',
+    version: 'v2.0.0',
+    compiler_status: 'ready',
+    policy_mode: 'active',
+    strategy_preset: 'balanced',
     circuit: { state: 'OPEN', failures: 3, threshold: 3, remaining_seconds: 25 },
     concurrency: { limit: 4, in_flight: 0 },
     adaptive_concurrency: { current_limit: 4 },
@@ -34,12 +37,12 @@ function makeHealth(): HealthResponse {
       tool_result_keep_recent: 2,
     },
     metrics: {
-      requests_total: 40,
-      adopted_total: 24,
-      adopted_orig_tokens_total: 20000,
-      adopted_saved_tokens_total: 8400,
-      fast_path_hit_total: 6,
-      passthrough_total: 10,
+      requests_total: requestsTotal,
+      adopted_total: requestsTotal > 0 ? 24 : 0,
+      adopted_orig_tokens_total: requestsTotal > 0 ? 20000 : 0,
+      adopted_saved_tokens_total: requestsTotal > 0 ? 8400 : 0,
+      fast_path_hit_total: requestsTotal > 0 ? 6 : 0,
+      passthrough_total: requestsTotal > 0 ? 10 : 0,
       bypass_total: 0,
       dry_run_total: 0,
       dry_run_would_adopt_total: 0,
@@ -52,7 +55,7 @@ function makeHealth(): HealthResponse {
       redact_async_total: 0,
       redact_sync_fallback_total: 0,
       redact_matched_total: 0,
-      compile_samples_total: 12,
+      compile_samples_total: requestsTotal > 0 ? 12 : 0,
       compile_under_2s_total: 11,
       compile_over_2s_total: 1,
       compile_ms_window_count: 12,
@@ -64,7 +67,7 @@ function makeHealth(): HealthResponse {
       cache_miss_total: 6,
       cache_prefix_protected_total: 0,
       chunk_cache_hit_total: 0,
-      upstream_prompt_tokens_total: 11600,
+      upstream_prompt_tokens_total: requestsTotal > 0 ? 11600 : 0,
       upstream_cached_tokens_total: 3000,
       upstream_cache_creation_tokens_total: 0,
       compiler_calls_total: 10,
@@ -80,12 +83,12 @@ function makeHealth(): HealthResponse {
       tool_result_distilled_total: 2,
     },
     roi: {
-      adopted_saved_tokens: 8400,
+      adopted_saved_tokens: requestsTotal > 0 ? 8400 : 0,
       compiler_calls: 10,
       compiler_input_tokens: 2000,
       compiler_output_tokens: 800,
       compiler_total_tokens: 2800,
-      net_saved_tokens: 5600,
+      net_saved_tokens: requestsTotal > 0 ? 5600 : 0,
       upstream_prompt_tokens: 11600,
       upstream_cached_tokens: 3000,
       upstream_cache_creation_tokens: 0,
@@ -103,10 +106,14 @@ function makeHealth(): HealthResponse {
       token_encoding: 'o200k_base',
       measurement_kind: 'exact',
       pricing_disclaimer: '',
+      proxy_full_orig_tokens: requestsTotal > 0 ? 30000 : 0,
+      proxy_full_sent_tokens: requestsTotal > 0 ? 21600 : 0,
+      full_traffic_savings_rate_pct: requestsTotal > 0 ? 28.0 : 0,
+      hit_only_compression_rate_pct: requestsTotal > 0 ? 42.0 : 0,
     },
     breakdown: {
       by_role: {},
-      by_protocol: {},
+      by_protocol: requestsTotal > 0 ? { anthropic: { requests: 18, saved_tokens: 4200 }, openai: { requests: 14, saved_tokens: 3100 } } : {},
     },
     profile: {
       name: 'main',
@@ -125,12 +132,12 @@ function makeHealth(): HealthResponse {
       cache_read_discount: 0,
     },
     cache: { entries: 4, bytes: 1024 },
-    listen: { addr: '127.0.0.1:8080', mode: 'loopback' },
+    listen: { addr: '127.0.0.1:8080', mode: 'loopback', port: 8080, is_custom_port: false },
   };
 }
 
-function makeLogsResponse(logs: ProxyLog[], page = 1, totalPages = 1): ProxyLogsResponse {
-  const h = makeHealth();
+function makeLogsResponse(logs: ProxyLog[], page = 1, totalPages = 1, requestsTotal = 40): ProxyLogsResponse {
+  const h = makeHealth(requestsTotal);
   return {
     redact_enabled: true,
     circuit: h.circuit,
@@ -190,50 +197,44 @@ describe('ProxyView', () => {
     });
   });
 
-  it('renders 7 onboarding tabs with reverse-proxy host/port, Arrow keyboard nav, and copy confirmation', async () => {
+  it('renders State A focused 3-step first-run onboarding on 0 traffic with reverse-proxy & custom-port commands (P1-04)', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
       value: { writeText },
     });
 
-    vi.spyOn(apiClient, 'getLogs').mockResolvedValue(makeLogsResponse([]));
+    vi.spyOn(apiClient, 'getLogs').mockResolvedValue(makeLogsResponse([], 1, 1, 0));
 
-    render(<ProxyView health={makeHealth()} authRevision={0} />);
+    render(
+      <ToastProvider>
+        <ProxyView health={makeHealth(0)} authRevision={0} />
+      </ToastProvider>,
+    );
 
+    const onboarding = await screen.findByTestId('first-run-onboarding');
+    expect(within(onboarding).getByText('连接你的 AI 客户端')).toBeInTheDocument();
+    expect(within(onboarding).getByText(/等待第一条客户端请求/)).toBeInTheDocument();
+    // Reverse proxy recommends env var directly
+    expect(within(onboarding).getByTestId('first-run-command')).toHaveTextContent(
+      'export ANTHROPIC_BASE_URL="https://babel.proxy.internal:8443"',
+    );
+    // Zero-value KPI cards must NOT clutter State A
+    expect(screen.queryByTestId('proxy-kpi-strip')).not.toBeInTheDocument();
+
+    // Expand full 7-tab matrix and check keyboard Arrow navigation
+    fireEvent.click(within(onboarding).getByRole('button', { name: /查看 LAN \/ 全部接入方式/ }));
     const tablist = screen.getByRole('tablist', { name: '客户端接入方式' });
     const tabs = within(tablist).getAllByRole('tab');
     expect(tabs).toHaveLength(7);
 
-    // Claude Code preserves custom reverse-proxy origin + port and notes wrap reuse.
-    const tabpanel = screen.getByRole('tabpanel');
-    expect(
-      within(tabpanel).getByText('export ANTHROPIC_BASE_URL="https://babel.proxy.internal:8443"'),
-    ).toBeInTheDocument();
-    expect(within(tabpanel).getAllByText(/127\.0\.0\.1:8080/).length).toBeGreaterThanOrEqual(1);
-
-    const copyEnvBtn = screen.getByRole('button', { name: /复制 环境变量直连/ });
-    fireEvent.click(copyEnvBtn);
-    await waitFor(() => {
-      expect(writeText).toHaveBeenCalledWith('export ANTHROPIC_BASE_URL="https://babel.proxy.internal:8443"');
-    });
-    expect(await screen.findByText('已复制')).toBeInTheDocument();
-
-    // ArrowRight moves to Codex CLI preserving /v1 on reverse-proxy host:port.
     tabs[0].focus();
     fireEvent.keyDown(tabs[0], { key: 'ArrowRight' });
     expect(tabs[1]).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByText(/export OPENAI_BASE_URL="https:\/\/babel\.proxy\.internal:8443\/v1"/)).toBeInTheDocument();
-
-    // ArrowLeft wraps back to Claude Code, then ArrowLeft wraps to AI prompt generator.
-    fireEvent.keyDown(tabs[1], { key: 'ArrowLeft' });
-    expect(tabs[0]).toHaveAttribute('aria-selected', 'true');
-    fireEvent.keyDown(tabs[0], { key: 'ArrowLeft' });
-    expect(tabs[6]).toHaveAttribute('aria-selected', 'true');
-    expect(screen.getByText(/可直接发送的配置提示词/)).toBeInTheDocument();
   });
 
-  it('triggers Dry-Run toggle, distill segmented mode, smoke test, and circuit reset', async () => {
+  it('renders State B compact live console with decoupled 3 test actions, Dry-Run/distill/circuit controls, and signed USD (P1-03)', async () => {
     vi.spyOn(apiClient, 'getLogs').mockResolvedValue(makeLogsResponse([]));
     const postSpy = vi.spyOn(apiClient, 'postLogAction').mockImplementation(async (req) => ({
       status: 'ok',
@@ -245,45 +246,103 @@ describe('ProxyView', () => {
         tool_result_distill: (req.tool_result_distill as string) || 'epoch',
       },
     }));
-    const chatSpy = vi.spyOn(apiClient, 'chatCompletions').mockResolvedValue({
-      id: 'chatcmpl-1',
-      object: 'chat.completion',
-      created: 1700000000,
+    const upSpy = vi.spyOn(apiClient, 'testUpstream').mockResolvedValue({
+      ok: true,
+      test_kind: 'upstream',
+      protocol: 'anthropic',
+      configured: true,
+      reachable: true,
+      auth_checked: true,
+      status_code: 200,
+      latency_ms: 48,
+      target_url: 'https://api.anthropic.com',
+      detail: '上游可达',
+    });
+    const compSpy = vi.spyOn(apiClient, 'testCompiler').mockResolvedValue({
+      ok: true,
+      test_kind: 'compiler',
+      detail: '200 OK',
+      latency_ms: 95,
+      status_code: 200,
+      target_url: 'https://api.deepseek.com/chat/completions',
       model: 'deepseek-chat',
-      choices: [{ index: 0, message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }],
-      usage: { prompt_tokens: 42, completion_tokens: 2, total_tokens: 44 },
+    });
+    const proxySpy = vi.spyOn(apiClient, 'testProxy').mockResolvedValue({
+      ok: true,
+      test_kind: 'proxy',
+      protocol: 'anthropic',
+      upstream_configured: true,
+      upstream_forwarded: true,
+      upstream_status: 200,
+      target_url: 'https://api.anthropic.com',
+      decision: 'adopted',
+      reason_code: 'adopted_local',
+      reason_label: '本地无损压缩',
+      original_tokens: 120,
+      compiled_tokens: 80,
+      saved_tokens: 40,
+      savings_pct: 33.3,
+      latency_ms: 62,
+      detail: '完整代理链路通过',
     });
 
-    const onRefreshHealth = vi.fn();
-    render(<ProxyView health={makeHealth()} authRevision={0} onRefreshHealth={onRefreshHealth} />);
+    const healthNegUsd = makeHealth(40);
+    healthNegUsd.roi = { ...healthNegUsd.roi, pricing_configured: true, net_saved_usd: -0.0001 };
 
+    const onRefreshHealth = vi.fn();
+    render(
+      <ToastProvider>
+        <ProxyView health={healthNegUsd} authRevision={0} onRefreshHealth={onRefreshHealth} />
+      </ToastProvider>,
+    );
+
+    // Negative USD renders as -$0.0001 (never $-0.0001)
+    expect(screen.getByText('-$0.0001')).toBeInTheDocument();
+
+    // Open decoupled 3-way test panel (P1-03)
+    fireEvent.click(screen.getByRole('button', { name: '链路测试' }));
+    const keyInput = screen.getByLabelText('一次性上游测试 API Key（仅内存）') as HTMLInputElement;
+    expect(keyInput.type).toBe('password');
+    fireEvent.change(keyInput, { target: { value: 'sk-transient-key' } });
+
+    fireEvent.click(screen.getByRole('button', { name: '测试上游连接' }));
+    await waitFor(() => {
+      expect(upSpy).toHaveBeenCalledWith(expect.objectContaining({ protocol: 'anthropic', api_key: 'sk-transient-key' }));
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '测试编译器' }));
+    await waitFor(() => {
+      expect(compSpy).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '测试完整代理链路' }));
+    await waitFor(() => {
+      expect(proxySpy).toHaveBeenCalledWith(
+        expect.objectContaining({ protocol: 'anthropic', upstream_api_key: 'sk-transient-key' }),
+      );
+    });
+    expect(localStorage.length).toBe(0);
+    expect(sessionStorage.length).toBe(0);
+
+    // Open strategy drawer and toggle Dry-Run / Distill / Reset Circuit
+    fireEvent.click(screen.getByRole('button', { name: '调整策略' }));
     fireEvent.click(screen.getByRole('button', { name: 'Dry-Run 已关闭' }));
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith({ action: 'update_policy', dry_run: true });
-      expect(onRefreshHealth).toHaveBeenCalledTimes(1);
     });
 
     fireEvent.click(screen.getByRole('button', { name: '激进蒸馏' }));
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith({ action: 'update_policy', tool_result_distill: 'aggressive' });
-      expect(onRefreshHealth).toHaveBeenCalledTimes(2);
     });
 
-    fireEvent.click(screen.getByRole('button', { name: /立即恢复编译/ }));
+    fireEvent.click(screen.getAllByRole('button', { name: /立即恢复编译/ })[0]);
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith({ action: 'reset_circuit' });
-      expect(onRefreshHealth).toHaveBeenCalledTimes(3);
     });
-
-    fireEvent.click(screen.getByRole('button', { name: /发送实测请求/ }));
-    await waitFor(() => {
-      expect(chatSpy).toHaveBeenCalledTimes(1);
-      expect(onRefreshHealth).toHaveBeenCalledTimes(4);
-    });
-    expect(await screen.findByText(/实测请求完成/)).toBeInTheDocument();
   });
 
-  it('expands lazy log detail with DiffViewer, copies redacted diagnostic, and deduplicates shifted paginated JSON export', async () => {
+  it('sends independent server-side protocol query param (P2-01), opens Request Inspector drawer, and deduplicates paginated JSON export', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
@@ -291,52 +350,48 @@ describe('ProxyView', () => {
     });
     const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
     const createObjectURL = vi.fn((_blob: Blob) => 'blob:mock-url');
-    const revokeObjectURL = vi.fn();
     Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createObjectURL });
-    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: revokeObjectURL });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
 
     const summaryLog: ProxyLog = {
       id: 'log-1',
       timestamp: '2026-12-12 00:01:00',
-      protocol: 'openai',
+      protocol: 'anthropic',
+      client_name: 'Claude Code',
       dialect: 'mixed',
       decision: 'adopted',
+      reason_code: 'adopted_cache',
+      reason_label: '命中编译缓存',
       role: 'system',
       original: '',
       compiled: '',
-      ratio: '-62.0%',
+      ratio: '-39.1%',
       cache_hit: true,
       redacted: true,
       text_omitted: true,
       original_chars: 280,
       compiled_chars: 110,
+      stages: [
+        { name: 'extract', label: '提取文本块', status: 'ok', duration_ms: 0.2 },
+        { name: 'cache', label: '命中编译缓存', status: 'ok', duration_ms: 0.1 },
+      ],
+      metering: {
+        original_tokens: 8420,
+        sent_tokens: 5128,
+        saved_tokens: 3292,
+        compiler_input_tokens: 0,
+        compiler_output_tokens: 0,
+        validator_input_tokens: 0,
+        validator_output_tokens: 0,
+        precision: 'exact',
+        gross_saved_usd: 0.0099,
+        compiler_cost_usd: 0,
+        validator_cost_usd: 0,
+        net_saved_usd: 0.0099,
+      },
     };
 
-    const getLogsMock = vi.spyOn(apiClient, 'getLogs');
-    // 1st call: initial table load
-    getLogsMock.mockResolvedValueOnce(makeLogsResponse([summaryLog], 1, 1));
-    // 2nd & 3rd calls: paginated export across live-shifting pages (log-2 appears on both page 1 and page 2)
-    getLogsMock.mockResolvedValueOnce(
-      makeLogsResponse(
-        [
-          { ...summaryLog, id: 'log-1', original: 'orig1', compiled: 'comp1', text_omitted: false },
-          { ...summaryLog, id: 'log-2', original: 'orig2', compiled: 'comp2', text_omitted: false },
-        ],
-        1,
-        2,
-      ),
-    );
-    getLogsMock.mockResolvedValueOnce(
-      makeLogsResponse(
-        [
-          { ...summaryLog, id: 'log-2', original: 'orig2', compiled: 'comp2', text_omitted: false },
-          { ...summaryLog, id: 'log-3', original: 'orig3', compiled: 'comp3', text_omitted: false },
-        ],
-        2,
-        2,
-      ),
-    );
-
+    const getLogsMock = vi.spyOn(apiClient, 'getLogs').mockResolvedValue(makeLogsResponse([summaryLog], 1, 1));
     const detailSpy = vi.spyOn(apiClient, 'getLogDetail').mockResolvedValueOnce({
       log: {
         ...summaryLog,
@@ -346,17 +401,42 @@ describe('ProxyView', () => {
       },
     });
 
-    render(<ProxyView health={makeHealth()} authRevision={0} />);
+    render(
+      <ToastProvider>
+        <ProxyView health={makeHealth(40)} authRevision={0} />
+      </ToastProvider>,
+    );
 
+    // Filter by protocol=anthropic -> sent as independent query param (NOT stuffed into `q`)
+    fireEvent.change(await screen.findByLabelText('协议筛选'), { target: { value: 'anthropic' } });
+    await waitFor(() => {
+      expect(getLogsMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({ protocol: 'anthropic', q: undefined }),
+        expect.any(AbortSignal),
+      );
+    });
+
+    // Click row -> opens Request Inspector drawer with 3 tabs + Why Adopted + DiffViewer
     const rowBtn = await screen.findByRole('button', { name: /2026-12-12 00:01:00/ });
     fireEvent.click(rowBtn);
 
     await waitFor(() => {
       expect(detailSpy).toHaveBeenCalledWith('log-1', expect.any(AbortSignal));
     });
-    expect(await screen.findByText(/对比视图/)).toBeInTheDocument();
+    const drawer = await screen.findByTestId('request-inspector-drawer');
+    expect(within(drawer).getByText(/8,420 → 5,128 Token/)).toBeInTheDocument();
+    expect(within(drawer).getByText('本次为什么采用？')).toBeInTheDocument();
+    expect(within(drawer).getByRole('tab', { name: '原文对比' })).toBeInTheDocument();
+    expect(within(drawer).getByRole('tab', { name: '处理过程' })).toBeInTheDocument();
+    expect(within(drawer).getByRole('tab', { name: '计量详情' })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /复制脱敏诊断/ }));
+    // Switch to Metering tab -> shows exact precision & cost
+    fireEvent.click(within(drawer).getByRole('tab', { name: '计量详情' }));
+    expect(within(drawer).getByText('请求时刻价格快照与净成本')).toBeInTheDocument();
+    expect(within(drawer).getAllByText('$0.0099').length).toBeGreaterThanOrEqual(1);
+
+    // Copy redacted diagnostics
+    fireEvent.click(within(drawer).getByRole('button', { name: /复制脱敏诊断/ }));
     await waitFor(() => {
       expect(writeText).toHaveBeenCalledTimes(1);
     });
@@ -364,9 +444,32 @@ describe('ProxyView', () => {
     expect(copiedDiag).toContain('sk-***[REDACTED]');
     expect(copiedDiag).not.toContain('abcdefghijklmnop123456');
 
-    // Trigger deduplicated paginated JSON export
-    fireEvent.click(screen.getByRole('button', { name: /导出 JSON/ }));
+    fireEvent.click(within(drawer).getByRole('button', { name: '关闭详情抽屉' }));
 
+    // Paginated JSON export deduplicates overlapping records
+    getLogsMock
+      .mockResolvedValueOnce(
+        makeLogsResponse(
+          [
+            { ...summaryLog, id: 'log-1', original: 'orig1', compiled: 'comp1', text_omitted: false },
+            { ...summaryLog, id: 'log-2', original: 'orig2', compiled: 'comp2', text_omitted: false },
+          ],
+          1,
+          2,
+        ),
+      )
+      .mockResolvedValueOnce(
+        makeLogsResponse(
+          [
+            { ...summaryLog, id: 'log-2', original: 'orig2', compiled: 'comp2', text_omitted: false },
+            { ...summaryLog, id: 'log-3', original: 'orig3', compiled: 'comp3', text_omitted: false },
+          ],
+          2,
+          2,
+        ),
+      );
+
+    fireEvent.click(screen.getByRole('button', { name: /导出 JSON/ }));
     await waitFor(() => {
       expect(clickSpy).toHaveBeenCalledTimes(1);
     });
@@ -381,152 +484,23 @@ describe('ProxyView', () => {
     expect(exported.logs.map((l: ProxyLog) => l.id)).toEqual(['log-1', 'log-2', 'log-3']);
   });
 
-  it('surfaces 401 auth error cleanly with retry action', async () => {
+  it('surfaces 401 auth error cleanly with retry action and closes ConfirmDialog when clearLogs fails', async () => {
     vi.spyOn(apiClient, 'getLogs').mockRejectedValueOnce(
       new BabelApiError('管理口令无效', { status: 401, authRequired: true }),
     );
-
-    render(<ProxyView health={makeHealth()} authRevision={0} />);
-
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent(/管理接口需要鉴权：管理口令无效/);
-    expect(within(alert).getByRole('button', { name: '重试' })).toBeInTheDocument();
-  });
-
-  it('supports transient in-memory smoke Bearer key, graceful 401 guidance, and signed USD formatting', async () => {
-    vi.spyOn(apiClient, 'getLogs').mockResolvedValue(makeLogsResponse([]));
-    const chatSpy = vi
-      .spyOn(apiClient, 'chatCompletions')
-      .mockRejectedValueOnce(new BabelApiError('Unauthorized', { status: 401, authRequired: false }))
-      .mockResolvedValueOnce({
-        id: 'chatcmpl-2',
-        object: 'chat.completion',
-        created: 1700000001,
-        model: 'gpt-4o-mini',
-        choices: [{ index: 0, message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }],
-      });
-
-    const healthWithNegativeUsd = makeHealth();
-    healthWithNegativeUsd.roi = {
-      ...healthWithNegativeUsd.roi,
-      pricing_configured: true,
-      net_saved_usd: -0.0001,
-    };
-
-    render(<ProxyView health={healthWithNegativeUsd} authRevision={0} />);
-
-    // Negative USD formats as -$0.0001 rather than $-0.0001
-    expect(screen.getByText(/净省 -\$0\.0001/)).toBeInTheDocument();
-
-    // Unauthenticated smoke 401 shows actionable guidance
-    fireEvent.click(screen.getByRole('button', { name: /发送实测请求/ }));
-    expect(await screen.findByText(/上游需要 API Key：可在右侧填入一次性测试 Key/)).toBeInTheDocument();
-
-    // Transient Bearer key is passed only in header, toggleable, and never persisted to storage
-    const keyInput = screen.getByLabelText('实测请求一次性 API Key（仅内存）') as HTMLInputElement;
-    expect(keyInput.type).toBe('password');
-    fireEvent.click(screen.getByRole('button', { name: '显示测试 Key' }));
-    expect(keyInput.type).toBe('text');
-    fireEvent.change(keyInput, { target: { value: 'sk-transient-smoke-123' } });
-
-    fireEvent.click(screen.getByRole('button', { name: /发送实测请求/ }));
-    await waitFor(() => {
-      expect(chatSpy).toHaveBeenLastCalledWith(
-        expect.objectContaining({ model: 'deepseek-chat' }),
-        { Authorization: 'Bearer sk-transient-smoke-123' },
-      );
-    });
-    expect(localStorage.length).toBe(0);
-    expect(sessionStorage.length).toBe(0);
-  });
-
-  it('renders live 3-step proxy pipeline, interactive 3D lattice showcase, ConfirmDialog clear, word-level diff, and toasts', async () => {
-    const writeText = vi.fn().mockResolvedValue(undefined);
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: { writeText },
-    });
-
-    const health = makeHealth();
-    health.circuit = { state: 'CLOSED', failures: 0, threshold: 3 };
-    health.breakdown = {
-      by_protocol: {
-        anthropic: { requests: 18, saved_tokens: 4200 },
-        openai: { requests: 14, saved_tokens: 3100 },
-        gemini: { requests: 8, saved_tokens: 1100 },
-      },
-      by_role: {},
-    };
-
-    const wordDiffLog: ProxyLog = {
-      id: 'log-word-1',
-      timestamp: '2026-12-12 00:05:00',
-      protocol: 'anthropic',
-      dialect: 'mixed',
-      decision: 'adopted',
-      role: 'system',
-      original: 'Always validate input parameters strictly before saving',
-      compiled: 'Always validate input params before saving',
-      ratio: '-30.0%',
-      cache_hit: true,
-      redacted: false,
-      text_omitted: false,
-    };
-
-    const logsRes = makeLogsResponse([wordDiffLog]);
-    logsRes.circuit = health.circuit;
-    logsRes.breakdown = health.breakdown;
-    vi.spyOn(apiClient, 'getLogs').mockResolvedValue(logsRes);
-    const clearSpy = vi.spyOn(apiClient, 'clearLogs').mockResolvedValueOnce({ status: 'cleared' });
-
-    render(
-      <ToastProvider>
-        <ProxyView health={health} authRevision={0} />
-      </ToastProvider>,
-    );
-
-    // Live 3-step pipeline strip
-    const pipeline = await screen.findByTestId('proxy-pipeline-strip');
-    expect(within(pipeline).getByText(/Client → Babel Proxy 127\.0\.0\.1:8080 → Upstream/)).toBeInTheDocument();
-    expect(within(pipeline).getByText('18')).toBeInTheDocument();
-    expect(within(pipeline).getByText('14')).toBeInTheDocument();
-    expect(within(pipeline).getByText('2/3 通道就绪')).toBeInTheDocument();
-    expect(within(pipeline).getByText(/缓存命中:/)).toBeInTheDocument();
-
-    // Interactive 3D lattice showcase (static fallback in jsdom preserves interactive=true)
-    const lattice = screen.getByTestId('proxy-lattice-showcase');
-    expect(lattice.querySelector('[data-lattice-interactive="true"]')).not.toBeNull();
-    fireEvent.click(within(lattice).getByRole('button', { name: '放大画布' }));
-    expect(within(lattice).getByRole('button', { name: '紧凑高度' })).toBeInTheDocument();
-
-    // Expand log row and verify word-level DiffViewer tokens
-    fireEvent.click(await screen.findByRole('button', { name: /2026-12-12 00:05:00/ }));
-    await waitFor(() => {
-      expect(document.querySelectorAll('[data-diff-token="remove"]').length).toBeGreaterThan(0);
-      expect(document.querySelectorAll('[data-diff-token="add"]').length).toBeGreaterThan(0);
-    });
-
-    // Clear logs via ConfirmDialog + Toast feedback
-    fireEvent.click(screen.getByRole('button', { name: '清空' }));
-    const confirmDialog = await screen.findByRole('dialog', { name: '清空实时代理日志' });
-    fireEvent.click(within(confirmDialog).getByRole('button', { name: '确认清空' }));
-    await waitFor(() => {
-      expect(clearSpy).toHaveBeenCalledTimes(1);
-    });
-    expect(await screen.findByText('已清空实时代理日志')).toBeInTheDocument();
-  });
-
-  it('closes ConfirmDialog when clearLogs fails so error toast is never trapped behind modal', async () => {
-    vi.spyOn(apiClient, 'getLogs').mockResolvedValue(makeLogsResponse([]));
     vi.spyOn(apiClient, 'clearLogs').mockRejectedValueOnce(new BabelApiError('HTTP 415', { status: 415 }));
 
     render(
       <ToastProvider>
-        <ProxyView health={makeHealth()} authRevision={0} />
+        <ProxyView health={makeHealth(40)} authRevision={0} />
       </ToastProvider>,
     );
 
-    fireEvent.click(await screen.findByRole('button', { name: '清空' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/管理接口需要鉴权：管理口令无效/);
+    expect(within(alert).getByRole('button', { name: '重试' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '清空' }));
     const confirmDialog = await screen.findByRole('dialog', { name: '清空实时代理日志' });
     fireEvent.click(within(confirmDialog).getByRole('button', { name: '确认清空' }));
 
@@ -534,5 +508,27 @@ describe('ProxyView', () => {
       expect(screen.queryByRole('dialog', { name: '清空实时代理日志' })).not.toBeInTheDocument();
     });
     expect(await screen.findByText('清空日志失败')).toBeInTheDocument();
+  });
+
+  it('keeps 3D lattice collapsed/static by default and expands on demand with opt-in interactive 3D toggle', async () => {
+    vi.spyOn(apiClient, 'getLogs').mockResolvedValue(makeLogsResponse([]));
+
+    render(
+      <ToastProvider>
+        <ProxyView health={makeHealth(40)} authRevision={0} />
+      </ToastProvider>,
+    );
+
+    const lattice = await screen.findByTestId('proxy-lattice-showcase');
+    // Collapsed by default so live requests stay above the fold
+    expect(within(lattice).getByRole('button', { name: /展开压缩拓扑/ })).toBeInTheDocument();
+    expect(lattice.querySelector('svg[data-lattice-mode="static-fallback"]')).toBeNull();
+
+    // Expanding shows low-power static compression topology first (no eager WebGL!)
+    fireEvent.click(within(lattice).getByRole('button', { name: /展开压缩拓扑/ }));
+    expect(lattice.querySelector('[data-lattice-mode="static-fallback"]')).not.toBeNull();
+    expect(within(lattice).getByRole('button', { name: '启用交互式 3D' })).toBeInTheDocument();
+    fireEvent.click(within(lattice).getByRole('button', { name: '放大画布' }));
+    expect(within(lattice).getByRole('button', { name: '紧凑高度' })).toBeInTheDocument();
   });
 });

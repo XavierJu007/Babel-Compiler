@@ -19,11 +19,31 @@ export default defineConfig({
   build: {
     outDir: '../babel-go/ui/dist',
     emptyOutDir: true,
+    // Keep Three.js and on-demand 3D lattice chunks out of initial HTML modulepreload links!
+    modulePreload: {
+      resolveDependencies: (_filename, deps) =>
+        deps.filter((dep) => !/(^|\/)(three|BabelLatticeScene)[^/]*\.js$/i.test(dep)),
+    },
     rollupOptions: {
       output: {
-        manualChunks: {
-          three: ['three', '@react-three/fiber'],
-          motion: ['motion'],
+        manualChunks(id) {
+          if (id.includes('node_modules/three/') || id.includes('node_modules/@react-three/')) {
+            return 'three';
+          }
+          if (id.includes('node_modules/motion/') || id.includes('node_modules/framer-motion/')) {
+            return 'motion';
+          }
+          if (
+            id.includes('node_modules/react/') ||
+            id.includes('node_modules/react-dom/') ||
+            id.includes('node_modules/scheduler/')
+          ) {
+            return 'vendor-react';
+          }
+          if (id.includes('node_modules/lucide-react/')) {
+            return 'vendor-icons';
+          }
+          return undefined;
         },
       },
     },

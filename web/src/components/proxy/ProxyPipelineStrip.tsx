@@ -13,6 +13,7 @@ export interface ProxyPipelineStripProps {
   listenAddr?: string;
   profileModel?: string;
   dryRun: boolean;
+  offline?: boolean;
   circuit?: CircuitStatus;
   metrics?: ProxyMetrics;
   proxySpeed?: ProxySpeedSummary;
@@ -35,6 +36,7 @@ export default function ProxyPipelineStrip({
   listenAddr,
   profileModel,
   dryRun,
+  offline = false,
   circuit,
   metrics,
   proxySpeed,
@@ -80,15 +82,23 @@ export default function ProxyPipelineStrip({
   ];
   const configuredCount = upstreamEntries.filter((u) => Boolean(u.url)).length;
 
-  const compilerActive = !dryRun && circuitState !== 'OPEN';
-  const proxyStateTone =
-    circuitState === 'OPEN' ? 'error' : dryRun ? 'warn' : compilerActive ? 'ok' : 'neutral';
-  const proxyStateLabel =
-    circuitState === 'OPEN'
+  const compilerActive = !offline && !dryRun && circuitState !== 'OPEN';
+  const proxyStateTone = offline
+    ? 'error'
+    : circuitState === 'OPEN'
+      ? 'degraded'
+      : dryRun
+        ? 'warn'
+        : compilerActive
+          ? 'ok'
+          : 'neutral';
+  const proxyStateLabel = offline
+    ? '服务已断开（数据已过期）'
+    : circuitState === 'OPEN'
       ? '熔断直通 (OPEN)'
       : dryRun
         ? 'Dry-Run 测算旁路'
-        : '实时编译启用';
+        : '编译正常';
 
   return (
     <section

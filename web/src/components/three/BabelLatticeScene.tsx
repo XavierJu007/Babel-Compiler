@@ -3,10 +3,12 @@ import { Canvas, useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import type { ResolvedTheme } from '../../api/types';
 
-interface BabelLatticeSceneProps {
+export interface BabelLatticeSceneProps {
   theme: ResolvedTheme;
   className?: string;
   interactive?: boolean;
+  compressionRatioPct?: number;
+  paused?: boolean;
 }
 
 interface Palette {
@@ -37,7 +39,7 @@ const THEME_PALETTES: Record<ResolvedTheme, Palette> = {
   },
   light: {
     primary: '#2f45c5',
-    secondary: '#4c63e6',
+    secondary: '#0b6b7a',
     node: '#141413',
     lossless: '#0f6b3d',
     llm: '#2f45c5',
@@ -53,141 +55,119 @@ interface OrbitState {
   dragging: boolean;
 }
 
-const PULSE_COUNT = 12;
-
-function DualColorPulses({
-  tiers,
-  ringRings,
-  palette,
-}: {
-  tiers: number;
-  ringRings: Array<Array<[number, number, number]>>;
-  palette: Palette;
-}) {
-  const pulseRefs = useRef<Array<THREE.Mesh | null>>([]);
-  const seeds = useMemo(
-    () =>
-      Array.from({ length: PULSE_COUNT }, (_, idx) => ({
-        lane: idx % 6,
-        offset: idx / PULSE_COUNT,
-        speed: idx % 2 === 0 ? 0.24 : 0.17,
-        isLossless: idx % 2 === 0,
-      })),
-    [],
-  );
-
-  useFrame((state) => {
-    const t = state.clock.getElapsedTime();
-    seeds.forEach((seed, idx) => {
-      const mesh = pulseRefs.current[idx];
-      if (!mesh) return;
-      const progress = (t * seed.speed + seed.offset) % 1;
-      const maxTier = tiers - 1;
-      const exactTier = progress * maxTier;
-      const lo = Math.floor(exactTier);
-      const hi = Math.min(maxTier, lo + 1);
-      const frac = exactTier - lo;
-      const p0 = ringRings[lo][seed.lane];
-      const p1 = ringRings[hi][seed.lane];
-      mesh.position.set(
-        p0[0] + (p1[0] - p0[0]) * frac,
-        p0[1] + (p1[1] - p0[1]) * frac,
-        p0[2] + (p1[2] - p0[2]) * frac,
-      );
-      mesh.rotation.y = t * 1.4 + idx;
-    });
-  });
-
-  return (
-    <group>
-      {seeds.map((seed, idx) => (
-        <mesh
-          key={idx}
-          ref={(el) => {
-            pulseRefs.current[idx] = el;
-          }}
-        >
-          <octahedronGeometry args={[0.04, 0]} />
-          <meshBasicMaterial
-            color={seed.isLossless ? palette.lossless : palette.llm}
-            transparent
-            opacity={0.88}
-          />
-        </mesh>
-      ))}
-    </group>
-  );
-}
-
 function buildSegmentsGeometry(coords: number[]): THREE.BufferGeometry {
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.Float32BufferAttribute(coords, 3));
   return geometry;
 }
 
-function TowerLattice({
+/**
+ * Data-driven 3-zone compression lattice:
+ * Left dense nodes (original tokens) -> Contracted center waist (compression) -> Right sparse nodes (sent tokens)
+ */
+function CompressionFlowLattice({
   theme,
   interactive,
+  compressionRatioPct,
+  paused,
   orbitRef,
   inspectedIdx,
   onInspectNode,
 }: {
   theme: ResolvedTheme;
   interactive: boolean;
+  compressionRatioPct: number;
+  paused: boolean;
   orbitRef: React.MutableRefObject<OrbitState>;
   inspectedIdx: number | null;
   onInspectNode: (idx: number | null) => void;
 }) {
   const groupRef = useRef<THREE.Group>(null);
   const ringRef = useRef<THREE.Mesh>(null);
-  const autoYawRef = useRef(0.3);
+  const pulseRefs = useRef<Array<THREE.Mesh | null>>([]);
+  const autoYawRef = useRef(0.18);
   const palette = THEME_PALETTES[theme];
-  const lineOpacity = theme === 'light' ? 0.32 : 0.44;
+  const lineOpacity = theme === 'light' ? 0.34 : 0.46;
 
-  const { primaryGeometry, secondaryGeometry, nodePositions, ringRings, tiers } = useMemo(() => {
-    const tierCount = 5;
-    const segs: Array<[number, number, number][]> = [];
-    const nodes: Array<[number, number, number]> = [];
-    const rings: Array<Array<[number, number, number]>> = [];
+  const clampedRatio = Math.max(5, Math.min(85, Number.isFinite(compressionRatioPct) ? compressionRatioPct : 32));
+  const retainedFactor = 1 - clampedRatio / 100;
 
-    for (let t = 0; t < tierCount; t++) {
-      const y = -1.1 + t * 0.56;
-      const radius = 1.55 - t * 0.25;
-      const sides = 6;
-      const ring: Array<[number, number, number]> = [];
-      for (let s = 0; s < sides; s++) {
-        const angle = (s / sides) * Math.PI * 2 + t * 0.14;
-        const pt: [number, number, number] = [Math.cos(angle) * radius, y, Math.sin(angle) * radius];
-        ring.push(pt);
-        nodes.push(pt);
-      }
-      rings.push(ring);
-      for (let s = 0; s < sides; s++) {
-        segs.push([ring[s], ring[(s + 1) % sides]]);
+  const { primaryGeometry, secondaryGeometry, nodeData, lanes } = useMemo(() => {
+    const leftNodes: Array<[number, number, number]> = [];
+    const centerNodes: Array<[number, number, number]> = [];
+    const rightNodes: Array<[number, number, number]> = [];
+
+    // Left dense cloud (18 nodes representing original prompt tokens)
+    for (let ring = 0; ring < 2; ring++) {
+      const x = -2.1 + ring * 0.55;
+      const count = 9;
+      const radius = ring === 0 ? 1.15 : 0.92;
+      for (let i = 0; i < count; i++) {
+        const a = (i / count) * Math.PI * 2 + ring * 0.35;
+        leftNodes.push([x, Math.sin(a) * radius, Math.cos(a) * radius]);
       }
     }
 
-    for (let t = 0; t < tierCount - 1; t++) {
-      for (let s = 0; s < 6; s++) {
-        segs.push([rings[t][s], rings[t + 1][s]]);
-      }
+    // Center contraction waist (6 core semantic-gate nodes)
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * Math.PI * 2;
+      const waistRadius = 0.36;
+      centerNodes.push([0, Math.sin(a) * waistRadius, Math.cos(a) * waistRadius]);
+    }
+
+    // Right sparse output cluster scaled by retained token ratio (4..12 nodes)
+    const rightCount = Math.max(4, Math.min(12, Math.round(14 * retainedFactor)));
+    const rightRadius = 0.45 + 0.5 * retainedFactor;
+    for (let i = 0; i < rightCount; i++) {
+      const a = (i / rightCount) * Math.PI * 2 + 0.2;
+      const x = 1.45 + (i % 2) * 0.55;
+      rightNodes.push([x, Math.sin(a) * rightRadius, Math.cos(a) * rightRadius]);
     }
 
     const primaryCoords: number[] = [];
     const secondaryCoords: number[] = [];
-    segs.forEach(([p0, p1], idx) => {
+    const flowLanes: Array<{ start: [number, number, number]; mid: [number, number, number]; end: [number, number, number]; isLossless: boolean }> = [];
+
+    // Connect dense left nodes into center contraction waist
+    leftNodes.forEach((ln, idx) => {
+      const cn = centerNodes[idx % centerNodes.length];
       const target = idx % 2 === 0 ? primaryCoords : secondaryCoords;
-      target.push(p0[0], p0[1], p0[2], p1[0], p1[1], p1[2]);
+      target.push(ln[0], ln[1], ln[2], cn[0], cn[1], cn[2]);
+      // Ring adjacency on left
+      const nextLeft = leftNodes[(idx + 1) % leftNodes.length];
+      if (Math.abs(ln[0] - nextLeft[0]) < 0.1) {
+        primaryCoords.push(ln[0], ln[1], ln[2], nextLeft[0], nextLeft[1], nextLeft[2]);
+      }
     });
+
+    // Center contraction hexagon
+    for (let i = 0; i < centerNodes.length; i++) {
+      const a = centerNodes[i];
+      const b = centerNodes[(i + 1) % centerNodes.length];
+      secondaryCoords.push(a[0], a[1], a[2], b[0], b[1], b[2]);
+    }
+
+    // Connect center waist out to sparse right nodes
+    rightNodes.forEach((rn, idx) => {
+      const cn = centerNodes[idx % centerNodes.length];
+      secondaryCoords.push(cn[0], cn[1], cn[2], rn[0], rn[1], rn[2]);
+      const ln = leftNodes[(idx * 2) % leftNodes.length];
+      flowLanes.push({ start: ln, mid: cn, end: rn, isLossless: idx % 2 === 0 });
+    });
+
+    const allNodes: Array<{ pos: [number, number, number]; zone: 'original' | 'compress' | 'sent' }> = [
+      ...leftNodes.map((pos) => ({ pos, zone: 'original' as const })),
+      ...centerNodes.map((pos) => ({ pos, zone: 'compress' as const })),
+      ...rightNodes.map((pos) => ({ pos, zone: 'sent' as const })),
+    ];
 
     return {
       primaryGeometry: buildSegmentsGeometry(primaryCoords),
       secondaryGeometry: buildSegmentsGeometry(secondaryCoords),
-      nodePositions: nodes,
-      ringRings: rings,
-      tiers: tierCount,
+      nodeData: allNodes,
+      lanes: flowLanes,
     };
-  }, []);
+  }, [retainedFactor]);
 
   useEffect(() => {
     return () => {
@@ -220,44 +200,77 @@ function TowerLattice({
   }, [primaryMaterial, secondaryMaterial]);
 
   useFrame((state, delta) => {
+    if (paused || (typeof document !== 'undefined' && document.hidden)) return;
     const group = groupRef.current;
     if (!group) return;
 
     const orbit = orbitRef.current;
     const clampedDelta = Math.min(0.05, delta);
     if (!orbit.dragging) {
-      autoYawRef.current += clampedDelta * (interactive ? 0.06 : 0.08);
+      autoYawRef.current += clampedDelta * 0.05;
     }
 
-    const desiredYaw = autoYawRef.current + (interactive ? orbit.targetYaw + orbit.hoverX * 0.28 : 0);
-    const desiredPitch = 0.24 + (interactive ? orbit.targetPitch + orbit.hoverY * 0.18 : 0);
-
+    const desiredYaw = autoYawRef.current + (interactive ? orbit.targetYaw + orbit.hoverX * 0.25 : 0);
+    const desiredPitch = 0.14 + (interactive ? orbit.targetPitch + orbit.hoverY * 0.15 : 0);
     group.rotation.y = THREE.MathUtils.damp(group.rotation.y, desiredYaw, 6, clampedDelta);
     group.rotation.x = THREE.MathUtils.damp(group.rotation.x, desiredPitch, 6, clampedDelta);
 
+    const t = state.clock.getElapsedTime();
+    lanes.forEach((lane, idx) => {
+      const mesh = pulseRefs.current[idx];
+      if (!mesh) return;
+      const progress = (t * (lane.isLossless ? 0.28 : 0.2) + idx / Math.max(1, lanes.length)) % 1;
+      const p0 = progress < 0.5 ? lane.start : lane.mid;
+      const p1 = progress < 0.5 ? lane.mid : lane.end;
+      const localF = progress < 0.5 ? progress * 2 : (progress - 0.5) * 2;
+      mesh.position.set(
+        p0[0] + (p1[0] - p0[0]) * localF,
+        p0[1] + (p1[1] - p0[1]) * localF,
+        p0[2] + (p1[2] - p0[2]) * localF,
+      );
+      mesh.rotation.y = t * 1.2 + idx;
+    });
+
     if (ringRef.current && inspectedIdx !== null) {
-      const pulse = 1 + 0.12 * Math.sin(state.clock.getElapsedTime() * 4);
+      const pulse = 1 + 0.1 * Math.sin(t * 4);
       ringRef.current.scale.set(pulse, pulse, pulse);
-      ringRef.current.rotation.z += clampedDelta * 1.1;
+      ringRef.current.rotation.z += clampedDelta;
     }
   });
 
-  const activeNodePos = inspectedIdx !== null ? nodePositions[inspectedIdx] : null;
+  const activeNode = inspectedIdx !== null ? nodeData[inspectedIdx] : null;
 
   return (
-    <group ref={groupRef} rotation={[0.24, 0.3, 0]}>
+    <group ref={groupRef} rotation={[0.14, 0.18, 0]}>
       <lineSegments geometry={primaryGeometry} material={primaryMaterial} />
       <lineSegments geometry={secondaryGeometry} material={secondaryMaterial} />
 
-      <DualColorPulses tiers={tiers} ringRings={ringRings} palette={palette} />
+      {lanes.map((lane, idx) => (
+        <mesh
+          key={`pulse-${idx}`}
+          ref={(el) => {
+            pulseRefs.current[idx] = el;
+          }}
+        >
+          <octahedronGeometry args={[0.045, 0]} />
+          <meshBasicMaterial color={lane.isLossless ? palette.lossless : palette.llm} transparent opacity={0.9} />
+        </mesh>
+      ))}
 
-      {nodePositions.map((pos, idx) => {
+      {nodeData.map((node, idx) => {
         const isInspected = interactive && inspectedIdx === idx;
+        const color = isInspected
+          ? palette.ring
+          : node.zone === 'compress'
+            ? palette.secondary
+            : node.zone === 'sent'
+              ? palette.lossless
+              : palette.node;
         return (
           <mesh
             key={idx}
-            position={pos}
-            scale={isInspected ? 1.6 : 1}
+            position={node.pos}
+            scale={isInspected ? 1.55 : node.zone === 'compress' ? 1.15 : 1}
             onPointerOver={
               interactive
                 ? (e) => {
@@ -266,26 +279,16 @@ function TowerLattice({
                   }
                 : undefined
             }
-            onPointerOut={
-              interactive
-                ? () => {
-                    onInspectNode(null);
-                  }
-                : undefined
-            }
+            onPointerOut={interactive ? () => onInspectNode(null) : undefined}
           >
-            <boxGeometry args={[0.048, 0.048, 0.048]} />
-            <meshBasicMaterial
-              color={isInspected ? palette.ring : palette.node}
-              transparent
-              opacity={isInspected ? 1 : theme === 'light' ? 0.58 : 0.74}
-            />
+            <boxGeometry args={[0.055, 0.055, 0.055]} />
+            <meshBasicMaterial color={color} transparent opacity={isInspected ? 1 : 0.78} />
           </mesh>
         );
       })}
 
-      {interactive && activeNodePos && (
-        <mesh ref={ringRef} position={activeNodePos} rotation={[Math.PI / 2, 0, 0]}>
+      {interactive && activeNode && (
+        <mesh ref={ringRef} position={activeNode.pos} rotation={[Math.PI / 2, 0, 0]}>
           <ringGeometry args={[0.09, 0.125, 16]} />
           <meshBasicMaterial color={palette.ring} side={THREE.DoubleSide} transparent opacity={0.92} />
         </mesh>
@@ -297,7 +300,9 @@ function TowerLattice({
 export default function BabelLatticeScene({
   theme,
   className = '',
-  interactive = false,
+  interactive = true,
+  compressionRatioPct = 32,
+  paused = false,
 }: BabelLatticeSceneProps) {
   const [inspectedIdx, setInspectedIdx] = useState<number | null>(null);
   const lastDragRef = useRef<{ x: number; y: number } | null>(null);
@@ -322,8 +327,7 @@ export default function BabelLatticeScene({
         .join(' ')}
       data-lattice-mode="r3f-webgl"
       data-lattice-interactive={interactive ? 'true' : 'false'}
-      aria-hidden={interactive ? undefined : true}
-      aria-label={interactive ? 'Babel 语义晶格 3D 交互展示' : undefined}
+      aria-label="Babel 3D 压缩晶格拓扑"
       onPointerDown={
         interactive
           ? (e) => {
@@ -377,35 +381,34 @@ export default function BabelLatticeScene({
       <Canvas
         style={{ pointerEvents: interactive ? 'auto' : 'none' }}
         dpr={[1, 1.5]}
-        camera={{ position: [0, 0.6, 4.4], fov: 40 }}
+        camera={{ position: [0, 0.35, 4.6], fov: 38 }}
         gl={{ antialias: true, alpha: true, powerPreference: 'low-power' }}
       >
-        <TowerLattice
+        <CompressionFlowLattice
           theme={theme}
           interactive={interactive}
+          compressionRatioPct={compressionRatioPct}
+          paused={paused}
           orbitRef={orbitRef}
           inspectedIdx={inspectedIdx}
           onInspectNode={setInspectedIdx}
         />
       </Canvas>
 
-      {interactive && (
-        <div className="pointer-events-none absolute left-3 bottom-2 flex items-center gap-3 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)]/85 px-2.5 py-1 font-mono text-xs text-[var(--text-secondary)]">
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-1.5 w-1.5 rounded-[1px]" style={{ backgroundColor: palette.lossless }} />
-            <span>无损脉冲</span>
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-1.5 w-1.5 rounded-[1px]" style={{ backgroundColor: palette.llm }} />
-            <span>LLM 编译</span>
-          </span>
-          {inspectedIdx !== null && (
-            <span className="text-[var(--accent-cyan)] tabular-nums">
-              节点 #{inspectedIdx + 1} · Tier {Math.floor(inspectedIdx / 6) + 1}
-            </span>
-          )}
-        </div>
-      )}
+      <div className="pointer-events-none absolute left-3 bottom-2 flex flex-wrap items-center gap-3 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)]/85 px-2.5 py-1 font-mono text-xs text-[var(--text-secondary)]">
+        <span className="inline-flex items-center gap-1.5">
+          <span className="h-1.5 w-1.5 rounded-[1px]" style={{ backgroundColor: palette.node }} />
+          <span>原始输入节点</span>
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="h-1.5 w-1.5 rounded-[1px]" style={{ backgroundColor: palette.secondary }} />
+          <span>压缩收敛核心</span>
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="h-1.5 w-1.5 rounded-[1px]" style={{ backgroundColor: palette.lossless }} />
+          <span>实际发送节点</span>
+        </span>
+      </div>
     </div>
   );
 }

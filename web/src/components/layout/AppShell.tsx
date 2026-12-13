@@ -4,6 +4,7 @@ import {
   Activity,
   AlertTriangle,
   BarChart3,
+  BatteryCharging,
   BookOpen,
   Command,
   History,
@@ -19,9 +20,14 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { apiClient, subscribeAuthRequired } from '../../api/client';
+import { subscribeAuthRequired } from '../../api/client';
 import type { HealthResponse, ResolvedTheme, ThemePreference } from '../../api/types';
-import BabelLatticeCanvas from '../three/BabelLatticeCanvas';
+import type { WorkspaceTabId } from '../../app/navigation';
+import { useOptionalDrafts } from '../../runtime/DraftsContext';
+import { useLowPower } from '../../runtime/LowPowerContext';
+import { RuntimeProvider, useRuntime } from '../../runtime/RuntimeContext';
+import OfflineBanner from '../../shared/components/OfflineBanner';
+import { formatClockTime } from '../../shared/formatting/tokens';
 import Button from '../ui/Button';
 import StatusTag from '../ui/StatusTag';
 import { isAnyDialogOpen, useDialogA11y } from '../ui/useDialogA11y';
@@ -30,7 +36,7 @@ import AuthBanner from './AuthBanner';
 import CommandPalette, { type CommandItem } from './CommandPalette';
 import ShortcutsModal from './ShortcutsModal';
 
-export type WorkspaceTabId = 'proxy' | 'insights' | 'history' | 'compiler' | 'domains' | 'settings';
+export type { WorkspaceTabId };
 
 export const THEME_STORAGE_KEY = 'babel_theme';
 export const SIDEBAR_COLLAPSED_KEY = 'babel_sidebar_collapsed';
@@ -182,22 +188,22 @@ class WorkspaceErrorBoundary extends Component<WorkspaceErrorBoundaryProps, Work
   }
 }
 
-export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, children }: AppShellProps) {
+function AppShellInner({ activeTab, onTabChange, onOpenShortcuts, children }: AppShellProps) {
+  const runtime = useRuntime();
+  const { lowPower, toggleLowPower } = useLowPower();
+  const drafts = useOptionalDrafts();
+
   const [themePref, setThemePref] = useState<ThemePreference>(readInitialThemePreference);
   const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() => resolveTheme(readInitialThemePreference()));
   const [collapsed, setCollapsed] = useState<boolean>(readInitialSidebarCollapsed);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
-  const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [serviceOnline, setServiceOnline] = useState<boolean | null>(null);
   const [authBannerOpen, setAuthBannerOpen] = useState(false);
   const [authBannerDetail, setAuthBannerDetail] = useState('');
-  const [authRevision, setAuthRevision] = useState(0);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [localShortcutsOpen, setLocalShortcutsOpen] = useState(false);
   const navTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const mobileDrawerRef = useRef<HTMLElement>(null);
-  const healthAbortRef = useRef<AbortController | null>(null);
 
   const openShortcuts = useCallback(() => {
     if (onOpenShortcuts) {
@@ -256,46 +262,6 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
     return () => mql.removeEventListener?.('change', onChange);
   }, [themePref]);
 
-  const refreshHealth = useCallback(async () => {
-    healthAbortRef.current?.abort();
-    const controller = new AbortController();
-    healthAbortRef.current = controller;
-    try {
-      const data = await apiClient.healthz(controller.signal);
-      if (controller.signal.aborted) return;
-      setHealth(data);
-      setServiceOnline(true);
-    } catch (err) {
-      if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
-        return;
-      }
-      setServiceOnline(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void refreshHealth();
-    const timer = window.setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
-      void refreshHealth();
-    }, 15000);
-    const onVisibilityChange = () => {
-      if (typeof document !== 'undefined' && !document.hidden) {
-        void refreshHealth();
-      }
-    };
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisibilityChange);
-    }
-    return () => {
-      window.clearInterval(timer);
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', onVisibilityChange);
-      }
-      healthAbortRef.current?.abort();
-    };
-  }, [refreshHealth]);
-
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
     const onThemeChange = (event: Event) => {
@@ -318,21 +284,14 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
         setAuthBannerOpen(false);
         setAuthBannerDetail('');
       }
-      setAuthRevision((r) => r + 1);
-      void refreshHealth();
-    };
-    const onHealthRefresh = () => {
-      void refreshHealth();
     };
     window.addEventListener('babel:theme-change', onThemeChange);
     window.addEventListener('babel:auth-change', onAuthChange);
-    window.addEventListener('babel:health-refresh', onHealthRefresh);
     return () => {
       window.removeEventListener('babel:theme-change', onThemeChange);
       window.removeEventListener('babel:auth-change', onAuthChange);
-      window.removeEventListener('babel:health-refresh', onHealthRefresh);
     };
-  }, [refreshHealth]);
+  }, []);
 
   useEffect(() => {
     return subscribeAuthRequired((payload) => {
@@ -412,6 +371,13 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
         onSelect: () => applyThemePref('light'),
       },
       {
+        id: 'toggle-low-power',
+        group: '性能',
+        label: lowPower ? '关闭低功耗模式' : '开启低功耗模式',
+        keywords: 'low power performance 3d animation',
+        onSelect: toggleLowPower,
+      },
+      {
         id: 'toggle-sidebar',
         group: '视图',
         label: collapsed ? '展开左侧导航栏' : '收起左侧导航栏',
@@ -435,14 +401,21 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
         onSelect: () => setAboutOpen(true),
       },
     ],
-    [onTabChange, applyThemePref, collapsed, toggleCollapsed, openShortcuts],
+    [onTabChange, applyThemePref, lowPower, toggleLowPower, collapsed, toggleCollapsed, openShortcuts],
   );
 
+  const health = runtime.health;
+  const isOffline = runtime.isOffline;
   const logoSrc = resolvedTheme === 'light' ? '/assets/babel-logo-light.png' : '/assets/babel-logo-dark.png';
   const circuitState = health?.circuit?.state || 'CLOSED';
   const requestsTotal = Number(health?.metrics?.requests_total ?? 0);
   const savedTotal = Number(health?.metrics?.adopted_saved_tokens_total ?? 0);
   const activeProfileName = health?.profile?.name || '—';
+
+  const { refreshHealth: runtimeRefreshHealth } = runtime;
+  const refreshHealthVoid = useCallback(async () => {
+    await runtimeRefreshHealth();
+  }, [runtimeRefreshHealth]);
 
   const renderNavList = (isCollapsed: boolean, onAfterSelect?: () => void) => (
     <div
@@ -453,6 +426,9 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
     >
       {NAV_ITEMS.map((item, idx) => {
         const selected = item.id === activeTab;
+        const showCompileActiveDot = item.id === 'compiler' && Boolean(drafts?.compiler.compiling);
+        const showSettingsDirtyDot = item.id === 'settings' && Boolean(drafts?.settingsDirty);
+
         return (
           <button
             key={item.id}
@@ -486,7 +462,22 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
               />
             )}
             <span className={selected ? 'text-[var(--accent-primary)]' : ''}>{item.icon}</span>
-            <span className={isCollapsed ? 'sr-only' : 'truncate'}>{item.label}</span>
+            <span className={isCollapsed ? 'sr-only' : 'flex-1 truncate text-left'}>{item.label}</span>
+            {!isCollapsed && showCompileActiveDot && (
+              <span
+                className="font-mono text-xs text-[var(--accent-cyan)] tabular-nums"
+                title="后台正在编译"
+              >
+                {drafts?.compiler.elapsedSeconds.toFixed(0)}s
+              </span>
+            )}
+            {!isCollapsed && showSettingsDirtyDot && (
+              <span
+                className="h-1.5 w-1.5 shrink-0 rounded-[1.5px] bg-[var(--status-warn)]"
+                title="存在未保存更改"
+                aria-label="存在未保存更改"
+              />
+            )}
           </button>
         );
       })}
@@ -530,7 +521,7 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
   );
 
   const renderRailFooter = (isCollapsed: boolean, onAfterAction?: () => void) => (
-    <div className="mt-auto border-t border-[var(--border-hairline)] p-2 space-y-2">
+    <div className="mt-auto space-y-2 border-t border-[var(--border-hairline)] p-2">
       <div className={isCollapsed ? 'flex flex-col gap-1' : 'space-y-1'}>
         <button
           type="button"
@@ -550,6 +541,28 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
             {!isCollapsed && <span>命令面板</span>}
           </span>
           {!isCollapsed && <kbd className="font-mono text-xs text-[var(--text-muted)]">⌘K</kbd>}
+        </button>
+
+        {/* Explicit Low-Power Mode toggle */}
+        <button
+          type="button"
+          onClick={toggleLowPower}
+          aria-pressed={lowPower}
+          aria-label="切换低功耗模式"
+          title={isCollapsed ? (lowPower ? '低功耗模式已开启' : '开启低功耗模式') : undefined}
+          className={[
+            'flex w-full items-center rounded-[4px] border text-xs transition-colors',
+            isCollapsed ? 'h-7 justify-center px-0' : 'h-7 justify-between px-2',
+            lowPower
+              ? 'border-[var(--status-ok-border,var(--border-hairline))] bg-[var(--status-ok-tint)] text-[var(--status-ok)]'
+              : 'border-[var(--border-hairline)] bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]',
+          ].join(' ')}
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <BatteryCharging className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            {!isCollapsed && <span>低功耗模式</span>}
+          </span>
+          {!isCollapsed && <span className="font-mono text-xs">{lowPower ? '开' : '关'}</span>}
         </button>
 
         <div className={isCollapsed ? 'flex flex-col gap-1' : 'grid grid-cols-2 gap-1'}>
@@ -594,7 +607,7 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
 
       {renderThemeGroup(isCollapsed)}
 
-      {/* Compact status strip (runtime / breaker / profile) */}
+      {/* Compact status strip (unified RuntimeState — NEVER shows stale CLOSED when offline!) */}
       <div
         className={[
           'border-t border-[var(--border-subtle)] pt-2 font-mono text-xs text-[var(--text-muted)] tabular-nums',
@@ -602,41 +615,42 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
         ].join(' ')}
       >
         {isCollapsed ? (
-          <>
-            <span
-              className={`h-2 w-2 rounded-[1px] ${
-                serviceOnline === false ? 'bg-[var(--status-error)]' : 'bg-[var(--status-ok)]'
-              }`}
-              title={serviceOnline === false ? '服务未响应' : '服务运行中'}
-              aria-label={serviceOnline === false ? '服务未响应' : '服务运行中'}
-            />
-            <span
-              className={`h-2 w-2 rounded-[1px] ${
-                circuitState === 'CLOSED' ? 'bg-[var(--text-muted)]' : 'bg-[var(--status-warn)]'
-              }`}
-              title={`熔断 ${circuitState} · 方案 ${activeProfileName}`}
-              aria-label={`熔断 ${circuitState}`}
-            />
-          </>
+          <span
+            className={`h-2 w-2 rounded-[1px] ${
+              isOffline
+                ? 'bg-[var(--status-error)]'
+                : runtime.connection === 'degraded'
+                  ? 'bg-[var(--status-degraded)]'
+                  : 'bg-[var(--status-ok)]'
+            }`}
+            title={isOffline ? '服务已断开' : `运行中 · 方案 ${activeProfileName}`}
+            aria-label={isOffline ? '服务已断开' : '服务运行中'}
+          />
         ) : (
           <>
             <div className="flex items-center justify-between gap-1.5">
               <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
                 <span
                   className={`h-1.5 w-1.5 rounded-[1px] ${
-                    serviceOnline === false ? 'bg-[var(--status-error)]' : 'bg-[var(--status-ok)]'
+                    isOffline
+                      ? 'bg-[var(--status-error)]'
+                      : runtime.connection === 'degraded'
+                        ? 'bg-[var(--status-degraded)]'
+                        : 'bg-[var(--status-ok)]'
                   }`}
                   aria-hidden="true"
                 />
-                <span>{serviceOnline === false ? '未响应' : '运行中'}</span>
+                <span>{isOffline ? '已断开' : runtime.connection === 'degraded' ? '降级' : '运行中'}</span>
               </span>
-              <span
-                className={
-                  circuitState === 'CLOSED' ? 'text-[var(--text-muted)]' : 'text-[var(--status-warn)]'
-                }
-              >
-                熔断 {circuitState}
-              </span>
+              {!isOffline && (
+                <span
+                  className={
+                    circuitState === 'CLOSED' ? 'text-[var(--text-muted)]' : 'text-[var(--status-degraded)]'
+                  }
+                >
+                  熔断 {circuitState}
+                </span>
+              )}
             </div>
             <div className="truncate text-[var(--text-muted)]" title={`当前方案 ${activeProfileName}`}>
               方案 {activeProfileName}
@@ -688,17 +702,14 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
 
   return (
     <div className="relative flex min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      {/* Subtle architectural 3D lattice backdrop */}
-      <div className="pointer-events-none fixed inset-x-0 top-0 z-0 h-56 opacity-45" aria-hidden="true">
-        <BabelLatticeCanvas theme={resolvedTheme} />
-      </div>
+      {/* Zero background decorative 3D canvas — Three.js is strictly on-demand inside ProxyLatticeShowcase */}
 
-      {/* Desktop Collapsible Linear-Grade Left Rail (>=768px) */}
+      {/* Desktop Collapsible Left Rail (>=768px) */}
       <aside
         aria-label="工作区侧边栏"
         data-sidebar-collapsed={collapsed ? 'true' : 'false'}
         className={[
-          'relative z-20 hidden shrink-0 flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 backdrop-blur-sm md:sticky md:top-0 md:flex md:h-screen transition-[width] duration-150 ease-out',
+          'relative z-20 hidden shrink-0 flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 backdrop-blur-sm transition-[width] duration-150 ease-out md:sticky md:top-0 md:flex md:h-screen',
           collapsed ? 'md:w-[56px]' : 'md:w-[220px]',
         ].join(' ')}
       >
@@ -741,7 +752,7 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
 
       {/* Main Column */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Mobile Header (<768px) */}
+        {/* Mobile Header (<768px) with inline connection status dot */}
         <header className="sticky top-0 z-30 flex h-12 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 px-3 backdrop-blur-sm md:hidden">
           <div className="flex min-w-0 items-center gap-2">
             <button
@@ -754,12 +765,16 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
               <Menu className="h-4 w-4" aria-hidden="true" />
             </button>
             <img src={logoSrc} alt="Babel Compiler" className="h-6 w-6 shrink-0 rounded-[4px] object-contain" />
-            <span className="font-mono text-[13px] font-semibold tracking-tight text-[var(--text-primary)] whitespace-nowrap">
+            <span className="whitespace-nowrap font-mono text-[13px] font-semibold tracking-tight text-[var(--text-primary)]">
               BABEL<span className="hidden min-[420px]:inline"> COMPILER</span>
             </span>
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            <StatusTag
+              tone={isOffline ? 'error' : runtime.connection === 'degraded' ? 'degraded' : 'ok'}
+              label={isOffline ? '已断开' : runtime.connection === 'degraded' ? '降级' : '在线'}
+            />
             <button
               type="button"
               onClick={() => setPaletteOpen(true)}
@@ -785,13 +800,16 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
           detail={authBannerDetail}
           onUnlocked={() => {
             setAuthBannerOpen(false);
-            setAuthRevision((r) => r + 1);
-            void refreshHealth();
+            runtime.bumpAuthRevision();
+            void runtime.refreshHealth();
           }}
           onDismiss={() => setAuthBannerOpen(false)}
         />
 
-        <main className="relative mx-auto w-full max-w-[1440px] flex-1 px-4 py-5">
+        {/* P1-02 Authoritative Offline Banner */}
+        <OfflineBanner />
+
+        <main className="relative mx-auto w-full max-w-[1440px] flex-1 px-4 py-4">
           <div
             id={`panel-${activeTab}`}
             role="tabpanel"
@@ -803,7 +821,12 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
               activeTab={activeTab}
               onReturnToProxy={() => onTabChange('proxy')}
             >
-              {children({ theme: resolvedTheme, health, refreshHealth, authRevision })}
+              {children({
+                theme: resolvedTheme,
+                health,
+                refreshHealth: refreshHealthVoid,
+                authRevision: runtime.authRevision,
+              })}
             </WorkspaceErrorBoundary>
           </div>
         </main>
@@ -812,18 +835,26 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
           <div className="mx-auto flex min-h-7 max-w-[1440px] flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-1 font-mono text-xs text-[var(--text-muted)] tabular-nums">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
               <StatusTag
-                tone={serviceOnline === false ? 'error' : 'ok'}
-                label={serviceOnline === false ? '服务未响应' : '服务运行中'}
+                tone={isOffline ? 'error' : runtime.connection === 'degraded' ? 'degraded' : 'ok'}
+                label={isOffline ? '服务已断开' : runtime.connection === 'degraded' ? '服务降级' : '服务运行中'}
               />
               <span>方案 {activeProfileName}</span>
-              <span>代理请求 {requestsTotal.toLocaleString()}</span>
-              <span>累计节省 {savedTotal.toLocaleString()} tok</span>
-              <StatusTag
-                tone={circuitState === 'CLOSED' ? 'neutral' : 'warn'}
-                label={`熔断 ${circuitState}`}
-              />
+              {isOffline ? (
+                <span>
+                  数据已过期（最后同步 {formatClockTime(runtime.lastUpdatedAt)}）
+                </span>
+              ) : (
+                <>
+                  <span>代理请求 {requestsTotal.toLocaleString()}</span>
+                  <span>累计节省 {savedTotal.toLocaleString()} tok</span>
+                  <StatusTag
+                    tone={circuitState === 'CLOSED' ? 'neutral' : 'degraded'}
+                    label={`熔断 ${circuitState}`}
+                  />
+                </>
+              )}
             </div>
-            <div className="hidden sm:flex items-center gap-3 whitespace-nowrap">
+            <div className="hidden items-center gap-3 whitespace-nowrap sm:flex">
               <span>{typeof window !== 'undefined' ? window.location.host : '127.0.0.1:8080'}</span>
               {health?.version && <span>Babel {health.version}</span>}
             </div>
@@ -843,5 +874,17 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
         <ShortcutsModal open={localShortcutsOpen} onClose={() => setLocalShortcutsOpen(false)} />
       )}
     </div>
+  );
+}
+
+export default function AppShell(props: AppShellProps) {
+  const runtime = useRuntime();
+  if (runtime.isProvided) {
+    return <AppShellInner {...props} />;
+  }
+  return (
+    <RuntimeProvider>
+      <AppShellInner {...props} />
+    </RuntimeProvider>
   );
 }

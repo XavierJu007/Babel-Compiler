@@ -13,11 +13,16 @@ import {
   Terminal,
 } from 'lucide-react';
 import type { HealthResponse, ProxySetupInfo } from '../../api/types';
+import {
+  buildAiSetupPrompt,
+  resolveInstanceContext,
+  type AiClientTarget,
+} from '../../shared/formatting/instance';
 import Button from '../ui/Button';
 import StatusTag from '../ui/StatusTag';
 import Tabs, { type TabItem } from '../ui/Tabs';
 import { useToast } from '../ui/ToastProvider';
-import { copyToClipboard, resolveProxyHost, resolveProxyOrigin } from './formatters';
+import { copyToClipboard } from './formatters';
 
 export type OnboardingTabId =
   | 'claude'
@@ -31,6 +36,8 @@ export type OnboardingTabId =
 export interface ClientOnboardingPanelProps {
   health: HealthResponse | null;
   setup?: ProxySetupInfo | null;
+  defaultCollapsed?: boolean;
+  initialTab?: OnboardingTabId;
 }
 
 const ONBOARDING_TABS: TabItem<OnboardingTabId>[] = [
@@ -43,8 +50,6 @@ const ONBOARDING_TABS: TabItem<OnboardingTabId>[] = [
   { id: 'ai-prompt', label: '发给 AI 帮我配', icon: <Bot className="h-3.5 w-3.5" aria-hidden="true" /> },
 ];
 
-type AiClientTarget = 'claude' | 'codex' | 'gemini' | 'desktop' | 'sdk';
-
 const AI_TARGET_OPTIONS: Array<{ id: AiClientTarget; label: string }> = [
   { id: 'claude', label: 'Claude Code' },
   { id: 'codex', label: 'Codex CLI' },
@@ -53,17 +58,20 @@ const AI_TARGET_OPTIONS: Array<{ id: AiClientTarget; label: string }> = [
   { id: 'sdk', label: 'OpenAI SDK' },
 ];
 
-export default function ClientOnboardingPanel({ health, setup }: ClientOnboardingPanelProps) {
+export default function ClientOnboardingPanel({
+  health,
+  setup,
+  defaultCollapsed = false,
+  initialTab = 'claude',
+}: ClientOnboardingPanelProps) {
   const { pushToast } = useToast();
-  const [activeTab, setActiveTab] = useState<OnboardingTabId>('claude');
-  const [collapsed, setCollapsed] = useState(false);
+  const [activeTab, setActiveTab] = useState<OnboardingTabId>(initialTab);
+  const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [aiTarget, setAiTarget] = useState<AiClientTarget>('claude');
   const copyTimerRef = useRef<number | null>(null);
 
-  const origin = resolveProxyOrigin();
-  const host = resolveProxyHost();
-  const openaiBase = `${origin}/v1`;
+  const ctx = useMemo(() => resolveInstanceContext(health), [health]);
 
   useEffect(() => {
     return () => {
@@ -89,49 +97,52 @@ export default function ClientOnboardingPanel({ health, setup }: ClientOnboardin
     }, 1800);
   };
 
-  const upstreamAnthropic = setup?.upstream_anthropic || health?.profile?.upstream_anthropic || '';
-  const upstreamOpenAI = setup?.upstream_openai || health?.profile?.upstream_openai || '';
-  const upstreamGemini = setup?.upstream_gemini || health?.profile?.upstream_gemini || '';
-  const lanUrls = health?.listen?.lan_urls ?? [];
+  const upstreamAnthropic =
+    setup?.upstream_profile?.anthropic_url ||
+    setup?.upstream_anthropic ||
+    health?.upstream_profile?.anthropic_url ||
+    health?.profile?.upstream_anthropic ||
+    '';
+  const upstreamOpenAI =
+    setup?.upstream_profile?.openai_url ||
+    setup?.upstream_openai ||
+    health?.upstream_profile?.openai_url ||
+    health?.profile?.upstream_openai ||
+    '';
+  const upstreamGemini =
+    setup?.upstream_profile?.gemini_url ||
+    setup?.upstream_gemini ||
+    health?.upstream_profile?.gemini_url ||
+    health?.profile?.upstream_gemini ||
+    '';
 
   const snippets = useMemo(() => {
     return {
-      claudeWrap: 'babel wrap -- claude',
-      claudeEnv: `export ANTHROPIC_BASE_URL="${origin}"`,
-      codexWrap: 'babel wrap -- codex',
-      codexEnv: `export OPENAI_BASE_URL="${openaiBase}"`,
-      geminiWrap: 'babel wrap -- gemini',
-      geminiEnv: `export GOOGLE_GEMINI_BASE_URL="${origin}"`,
-      desktopOpenAI: openaiBase,
-      desktopAnthropic: origin,
-      desktopCors: `BABEL_PROXY_ALLOWED_ORIGINS="${origin}" babel -serve ${host}`,
-      sdkPython: `from openai import OpenAI\n\nclient = OpenAI(\n    base_url="${openaiBase}",\n    api_key="<你的上游 API Key>",\n)`,
-      sdkNode: `import OpenAI from "openai";\n\nconst client = new OpenAI({\n  baseURL: "${openaiBase}",\n  apiKey: process.env.OPENAI_API_KEY,\n});`,
+      claudeWrap: ctx.claudeWrapCmd,
+      claudeEnv: ctx.claudeEnvCmd,
+      codexWrap: ctx.codexWrapCmd,
+      codexEnv: ctx.codexEnvCmd,
+      geminiWrap: ctx.geminiWrapCmd,
+      geminiEnv: ctx.geminiEnvCmd,
+      doctor: `${ctx.doctorCmd} -json`,
+      desktopOpenAI: ctx.openaiBase,
+      desktopAnthropic: ctx.origin,
+      desktopCors: ctx.corsRestartCmd,
+      sdkPython: `from openai import OpenAI\n\nclient = OpenAI(\n    base_url="${ctx.openaiBase}",\n    api_key="<你的上游 API Key>",\n)`,
+      sdkNode: `import OpenAI from "openai";\n\nconst client = new OpenAI({\n  baseURL: "${ctx.openaiBase}",\n  apiKey: process.env.OPENAI_API_KEY,\n});`,
       lanStart: `babel -lan -serve 0.0.0.0:18080`,
-      lanAuth: `export BABEL_ALLOWED_HOSTS="${host}"\nexport BABEL_AUTH_TOKEN="<管理接口口令>"\nbabel -serve 0.0.0.0:18080`,
+      lanAuth: `export BABEL_ALLOWED_HOSTS="${ctx.host}"\nexport BABEL_AUTH_TOKEN="<管理接口口令>"\nbabel -serve 0.0.0.0:18080`,
     };
-  }, [host, openaiBase, origin]);
+  }, [ctx]);
 
-  const aiPromptText = useMemo(() => {
-    const clientLineMap: Record<AiClientTarget, string> = {
-      claude: `目标客户端：Claude Code。请设置环境变量 ANTHROPIC_BASE_URL="${origin}"，或直接通过 \`babel wrap -- claude\` 启动（wrap 会在检测到 ${origin} 健康运行时自动复用该实例）。若尚未配置 Anthropic 上游，请执行 \`cd ~ && babel -profile main -upstream-anthropic https://api.anthropic.com -save-config\`（中转站请替换为对应地址）。`,
-      codex: `目标客户端：Codex CLI。请设置环境变量 OPENAI_BASE_URL="${openaiBase}"，或直接通过 \`babel wrap -- codex\` 启动。务必确保已设置 \`-upstream-openai\`（官方为 https://api.openai.com/v1，或你的中转站地址）。`,
-      gemini: `目标客户端：Gemini CLI。请设置环境变量 GOOGLE_GEMINI_BASE_URL="${origin}"，或通过 \`babel wrap -- gemini\` 启动。若尚未配置 Gemini 上游，请执行 \`cd ~ && babel -profile main -upstream-gemini https://generativelanguage.googleapis.com -save-config\`。`,
-      desktop: `目标客户端：Cline / Cherry Studio。请在客户端配置中保持原 API Key 与模型名不变，将 Base URL 设为 ${openaiBase}（OpenAI 协议）或 ${origin}（Anthropic 协议）。若客户端携带 Origin 触发 CORS 拦截，请携带 BABEL_PROXY_ALLOWED_ORIGINS="<客户端Origin>" 启动 Babel。`,
-      sdk: `目标客户端：OpenAI SDK（Python / Node.js）。保持原有 api_key 与 model 不变，将 base_url / baseURL 改为 "${openaiBase}"，并确认 Babel 已配置 -upstream-openai。`,
-    };
+  const aiPromptText = useMemo(() => buildAiSetupPrompt(aiTarget, ctx), [aiTarget, ctx]);
 
-    return [
-      '请帮我把本地/远端客户端接入已运行的 Babel Compiler 透明代理，不要改动 API Key 或模型名，也不要手改 ~/.babel_config.json。',
-      '',
-      `1. 当前代理入口：${origin}（OpenAI 兼容路径：${openaiBase}）`,
-      `2. ${clientLineMap[aiTarget]}`,
-      '3. 验证步骤：',
-      '   a) 运行 `babel doctor -json`，确认 proxy=pass 且对应协议的 upstreams.detail 显示「显式配置」。',
-      `   b) 在客户端发送一条测试消息后运行 \`curl -s ${origin}/healthz\`，确认 metrics.requests_total 增长。`,
-      `   c) 打开 ${origin} →「透明代理」核对日志与决策状态。`,
-    ].join('\n');
-  }, [aiTarget, openaiBase, origin]);
+  const wrapHint =
+    ctx.topology === 'reverse_proxy'
+      ? `反向代理远端客户端请使用右侧环境变量直连；仅在 Babel 所在主机运行时使用 ${ctx.wrapPrefix}。`
+      : ctx.isCustomPort
+        ? `当前实例运行在自定义端口 ${ctx.listenAddr}，已自动附加 -serve 以确保直连当前实例。`
+        : `自动注入环境变量；检测到 ${ctx.listenAddr} 健康运行时直接复用，不重复拉起服务。`;
 
   const renderCopySnippet = (id: string, label: string, code: string, hint?: string) => {
     const copied = copiedId === id;
@@ -172,17 +183,15 @@ export default function ClientOnboardingPanel({ health, setup }: ClientOnboardin
   };
 
   return (
-    <section
-      aria-label="60秒接入指南"
-      className="babel-hairline-panel overflow-hidden"
-    >
+    <section aria-label="60秒接入指南" className="babel-hairline-panel overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-4 py-2.5">
         <div className="flex flex-wrap items-center gap-2.5">
           <Globe className="h-4 w-4 text-[var(--accent-cyan)]" aria-hidden="true" />
           <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">60秒接入指南</h2>
           <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
-            当前入口 {origin}
+            当前入口 {ctx.origin}
           </span>
+          <StatusTag tone={ctx.isCustomPort ? 'info' : 'neutral'} label={ctx.topologyLabel} />
         </div>
         <Button
           size="sm"
@@ -226,11 +235,11 @@ export default function ClientOnboardingPanel({ health, setup }: ClientOnboardin
               <>
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <p className="m-0 text-[var(--text-secondary)]">
-                    保持客户端自带登录态或 API Key 不变，仅将 Anthropic 请求基址指向 Babel；
-                    <code className="mx-1 rounded-[4px] bg-[var(--bg-inset)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-primary)]">
-                      babel wrap
+                    保持客户端自带登录态或 API Key 不变，仅将 Anthropic 请求基址指向当前实例{' '}
+                    <code className="rounded-[4px] bg-[var(--bg-inset)] px-1.5 py-0.5 font-mono text-[var(--text-primary)]">
+                      {ctx.origin}
                     </code>
-                    会在检测到 <code className="font-mono">127.0.0.1:8080</code> 健康运行时自动复用现有实例。
+                    。
                   </p>
                   <StatusTag
                     tone={upstreamAnthropic ? 'ok' : 'warn'}
@@ -240,15 +249,15 @@ export default function ClientOnboardingPanel({ health, setup }: ClientOnboardin
                 <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
                   {renderCopySnippet(
                     'claude-wrap',
-                    '单次会话启动（推荐）',
+                    ctx.topology === 'reverse_proxy' ? '本机启动（在 Babel 主机执行）' : '单次会话启动（推荐）',
                     snippets.claudeWrap,
-                    '自动注入环境变量；若 127.0.0.1:8080 已健康运行则直接复用，不会重复拉起服务。',
+                    wrapHint,
                   )}
                   {renderCopySnippet(
                     'claude-env',
                     '环境变量直连（反代/自定义端口保持一致）',
                     snippets.claudeEnv,
-                    'Windows PowerShell：$env:ANTHROPIC_BASE_URL="' + origin + '"',
+                    `Windows PowerShell：${ctx.claudePowerShellCmd} · 诊断：${snippets.doctor}`,
                   )}
                 </div>
               </>
@@ -258,8 +267,8 @@ export default function ClientOnboardingPanel({ health, setup }: ClientOnboardin
               <>
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <p className="m-0 text-[var(--text-secondary)]">
-                    Codex CLI 使用 OpenAI 协议（需带 <code className="font-mono">/v1</code> 后缀）。务必通过
-                    <code className="mx-1 font-mono">-upstream-openai</code> 显式指定上游，避免回退到编译器地址。
+                    Codex CLI 使用 OpenAI 协议（需带 <code className="font-mono">/v1</code> 后缀）。务必通过{' '}
+                    <code className="font-mono">-upstream-openai</code> 显式指定上游，Babel 不会把未配置的上游静默转发给编译模型。
                   </p>
                   <StatusTag
                     tone={upstreamOpenAI ? 'ok' : 'warn'}
@@ -267,13 +276,13 @@ export default function ClientOnboardingPanel({ health, setup }: ClientOnboardin
                   />
                 </div>
                 <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                  {renderCopySnippet('codex-wrap', '单次会话启动', snippets.codexWrap, wrapHint)}
                   {renderCopySnippet(
-                    'codex-wrap',
-                    '单次会话启动（自动复用运行中实例）',
-                    snippets.codexWrap,
-                    '当 127.0.0.1:8080 处于健康状态时，wrap 自动复用当前守护代理。',
+                    'codex-env',
+                    '环境变量直连',
+                    snippets.codexEnv,
+                    `Windows PowerShell：${ctx.codexPowerShellCmd} · 诊断：${snippets.doctor}`,
                   )}
-                  {renderCopySnippet('codex-env', '环境变量直连', snippets.codexEnv)}
                 </div>
               </>
             )}
@@ -291,8 +300,13 @@ export default function ClientOnboardingPanel({ health, setup }: ClientOnboardin
                   />
                 </div>
                 <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-                  {renderCopySnippet('gemini-wrap', '单次会话启动', snippets.geminiWrap)}
-                  {renderCopySnippet('gemini-env', '环境变量直连', snippets.geminiEnv)}
+                  {renderCopySnippet('gemini-wrap', '单次会话启动', snippets.geminiWrap, wrapHint)}
+                  {renderCopySnippet(
+                    'gemini-env',
+                    '环境变量直连',
+                    snippets.geminiEnv,
+                    `Windows PowerShell：${ctx.geminiPowerShellCmd} · 诊断：${snippets.doctor}`,
+                  )}
                 </div>
               </>
             )}
@@ -333,11 +347,9 @@ export default function ClientOnboardingPanel({ health, setup }: ClientOnboardin
                     <code className="font-mono">/api/*</code> 管理接口，<strong>不影响</strong>{' '}
                     <code className="font-mono">/v1/*</code> 与 <code className="font-mono">/v1beta/*</code> 代理转发流量。
                   </p>
-                  {lanUrls.length > 0 && (
-                    <StatusTag tone="info" label={`LAN ${lanUrls[0]}`} />
-                  )}
+                  {ctx.lanUrls.length > 0 && <StatusTag tone="info" label={`LAN ${ctx.lanUrls[0]}`} />}
                 </div>
-                <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
                   {renderCopySnippet(
                     'lan-start',
                     '局域网 / 无桌面终端监听',
@@ -350,6 +362,12 @@ export default function ClientOnboardingPanel({ health, setup }: ClientOnboardin
                     snippets.lanAuth,
                     '支持 Authorization: Bearer 或 X-Babel-Auth-Token 头部；代理流量 /v1/* 免此口令。',
                   )}
+                  {renderCopySnippet(
+                    'lan-doctor',
+                    '当前实例健康诊断命令',
+                    snippets.doctor,
+                    '确保诊断指向当前监听端口，检查 proxy 与 upstreams.detail。',
+                  )}
                 </div>
               </>
             )}
@@ -358,7 +376,7 @@ export default function ClientOnboardingPanel({ health, setup }: ClientOnboardin
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs text-[var(--text-secondary)]">
-                    选择要接入的客户端，生成含精确端点与验证命令的提示词发给 AI 助手：
+                    选择要接入的客户端，生成含精确实例地址与诊断命令的提示词发给 AI 助手：
                   </span>
                   <div className="inline-flex flex-wrap items-center gap-1">
                     {AI_TARGET_OPTIONS.map((opt) => {

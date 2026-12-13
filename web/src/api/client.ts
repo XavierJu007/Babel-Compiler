@@ -13,7 +13,11 @@ import type {
   DialectsResponse,
   DomainMutationRequest,
   DomainsResponse,
+  DryRunLabActionRequest,
+  DryRunLabActionResponse,
+  DryRunLabResponse,
   HealthResponse,
+  LedgerResponse,
   OpenAIChatCompletionRequest,
   OpenAIChatCompletionResponse,
   ProbeResult,
@@ -25,6 +29,10 @@ import type {
   SavingsRange,
   SavingsSeries,
   ShutdownResponse,
+  TestProxyRequest,
+  TestProxyResponse,
+  TestUpstreamRequest,
+  TestUpstreamResponse,
   ValidateRequest,
   ValidateResponse,
   ValidationResult,
@@ -590,6 +598,33 @@ export const apiClient = {
     });
   },
 
+  testCompiler(payload: ConfigTestRequest, signal?: AbortSignal): Promise<ProbeResult> {
+    return fetchJSON<ProbeResult>('/api/test/compiler', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  testUpstream(payload: TestUpstreamRequest, signal?: AbortSignal): Promise<TestUpstreamResponse> {
+    return fetchJSON<TestUpstreamResponse>('/api/test/upstream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  testProxy(payload: TestProxyRequest, signal?: AbortSignal): Promise<TestProxyResponse> {
+    return fetchJSON<TestProxyResponse>('/api/test/proxy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
   analyze(payload: AnalyzeRequest, signal?: AbortSignal): Promise<PromptAnalysis> {
     return fetchJSON<PromptAnalysis>('/api/analyze', {
       method: 'POST',
@@ -646,6 +681,7 @@ export const apiClient = {
       page?: number;
       page_size?: number;
       filter?: string;
+      protocol?: string;
       q?: string;
       view?: 'summary' | 'full';
     } = {},
@@ -655,6 +691,7 @@ export const apiClient = {
     if (params.page !== undefined) search.set('page', String(params.page));
     if (params.page_size !== undefined) search.set('page_size', String(params.page_size));
     if (params.filter) search.set('filter', params.filter);
+    if (params.protocol && params.protocol !== 'all') search.set('protocol', params.protocol);
     if (params.q) search.set('q', params.q);
     if (params.view) search.set('view', params.view);
     const qs = search.toString();
@@ -713,6 +750,23 @@ export const apiClient = {
 
   getSavings(range: SavingsRange = '24h', signal?: AbortSignal): Promise<SavingsSeries> {
     return fetchJSON<SavingsSeries>(`/api/savings?range=${encodeURIComponent(range)}`, { signal });
+  },
+
+  getLedger(range: SavingsRange = '24h', signal?: AbortSignal): Promise<LedgerResponse> {
+    return fetchJSON<LedgerResponse>(`/api/ledger?range=${encodeURIComponent(range)}`, { signal });
+  },
+
+  getDryRunLab(signal?: AbortSignal): Promise<DryRunLabResponse> {
+    return fetchJSON<DryRunLabResponse>('/api/dry-run/lab', { signal });
+  },
+
+  mutateDryRunLab(payload: DryRunLabActionRequest, signal?: AbortSignal): Promise<DryRunLabActionResponse> {
+    return fetchJSON<DryRunLabActionResponse>('/api/dry-run/lab', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
   },
 
   shutdown(): Promise<ShutdownResponse> {

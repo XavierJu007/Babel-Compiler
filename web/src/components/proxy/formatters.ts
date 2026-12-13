@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
 import { redactDiagnosticText } from '../../api/client';
 import type { ProxyLog, ResolvedTheme } from '../../api/types';
-import type { StatusTone } from '../ui/StatusTag';
+import { decisionMeta as sharedDecisionMeta } from '../../shared/formatting/reasons';
+
+export const decisionMeta = sharedDecisionMeta;
 
 const VALID_THEMES: readonly ResolvedTheme[] = ['night', 'dark', 'light'];
 
@@ -75,33 +77,6 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     return ok;
   } catch {
     return false;
-  }
-}
-
-export function decisionMeta(decision?: string): { label: string; tone: StatusTone } {
-  switch (decision) {
-    case 'adopted':
-      return { label: '已采用', tone: 'ok' };
-    case 'local_fast':
-      return { label: '本地极速', tone: 'info' };
-    case 'dry_run_would_adopt':
-      return { label: 'Dry-Run 命中', tone: 'warn' };
-    case 'kept_original':
-      return { label: '原文透传', tone: 'neutral' };
-    case 'budget_timeout':
-      return { label: '预算回退', tone: 'warn' };
-    case 'bypass':
-      return { label: '旁路直通', tone: 'neutral' };
-    case 'oversize':
-      return { label: '超限直通', tone: 'neutral' };
-    case 'upstream_error':
-      return { label: '上游异常', tone: 'error' };
-    case 'canceled':
-      return { label: '请求取消', tone: 'warn' };
-    case 'failed':
-      return { label: '校验未过', tone: 'error' };
-    default:
-      return { label: decision || '已记录', tone: 'neutral' };
   }
 }
 
