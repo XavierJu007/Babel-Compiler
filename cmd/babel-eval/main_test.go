@@ -75,6 +75,9 @@ func TestBabelEvalCLIDispatchAndHelp(t *testing.T) {
 		{name: "default_offline", args: nil, operation: "offline_structure_check"},
 		{name: "proxy_replay_offline", args: []string{"proxy-replay"}, operation: "offline_proxy_replay_structure_check"},
 		{name: "parity_offline", args: []string{"parity"}, operation: "parity_offline_check"},
+		{name: "benchmark_verify_only", args: []string{"benchmark", "--verify-only"}, operation: "benchmark_verify_only"},
+		{name: "benchmark_review_status", args: []string{"benchmark", "review-status"}, operation: "benchmark_review_status"},
+		{name: "benchmark_offline_slice", args: []string{"benchmark", "--limit", "16"}, operation: "benchmark_offline_abcd"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			code, stdout, stderr := runBabelEvalCLI(t, tc.args...)
@@ -113,6 +116,9 @@ func TestBabelEvalCLIFlagValidationAndErrorPaths(t *testing.T) {
 		{name: "report_missing_args", args: []string{"report"}, wantStderr: "usage: babel-eval report"},
 		{name: "report_missing_output_flag", args: []string{"report", "run.jsonl"}, wantStderr: "report requires one input file and -output"},
 		{name: "report_missing_input_file", args: []string{"report", filepath.Join(outDir, "missing.jsonl"), "-output", filepath.Join(outDir, "report.html")}, wantStderr: "report error:"},
+		{name: "benchmark_invalid_arm", args: []string{"benchmark", "--arms", "Z"}, wantStderr: "unsupported arm"},
+		{name: "benchmark_unknown_scenario", args: []string{"benchmark", "--scenario", "nonexistent"}, wantStderr: "unknown --scenario"},
+		{name: "benchmark_offline_rejects_endpoint", args: []string{"benchmark", "--endpoint", "http://127.0.0.1:8080"}, wantStderr: "requires explicit --live"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -148,5 +154,22 @@ func TestBabelEvalCLIExitCode2Propagation(t *testing.T) {
 	doc := decodeJSONObject(t, stdout)
 	if errs, ok := doc["error"].(float64); !ok || errs != 1 {
 		t.Fatalf("expected error=1 in summary, got %v", doc["error"])
+	}
+}
+
+func TestBabelEvalBenchmarkEnforceGatesAndMarkdown(t *testing.T) {
+	code, stdout, stderr := runBabelEvalCLI(t, "benchmark", "--enforce-gates", "--format", "markdown")
+	if code != 0 || stderr != "" {
+		t.Fatalf("benchmark --enforce-gates exit=%d stderr=%q stdout=%q", code, stderr, stdout)
+	}
+	for _, want := range []string{
+		"babel-benchmark-v1.0.0",
+		"offline_rubric_only",
+		"0 / 1000",
+		"Regression Gates (PASS)",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("expected %q in benchmark markdown output", want)
+		}
 	}
 }

@@ -11,3 +11,6 @@ var ParityCases []byte
 
 //go:embed proxy_sessions.jsonl
 var ProxySessions []byte
+
+//go:embed benchmark_v1.jsonl
+var BenchmarkV1 []byte

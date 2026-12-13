@@ -236,4 +236,62 @@ go run ./cmd/babel-eval proxy-replay --live --mock-upstream \
 
 回放汇总直接核验并报告 `cache_prefix_checks` / `cache_prefix_violations`（受 `cache_control` 保护的字节前缀零篡改）、`total_saved_tokens`、字节级 `total_saved_ratio`、代理 `/healthz` 增量（含 `tool_result_compacted_total` 与 `compiler_total_tokens`）、编译 P50/P95 延迟以及按轮次累计的 `break_even_turn` 回本拐点。
 
+## 9. Babel Benchmark v1 与 A/B/C/D 四臂评测回归（`babel-eval benchmark`）
+
+固定版本基准集 [eval/benchmark_v1.jsonl](benchmark_v1.jsonl)（`babel-benchmark-v1.0.0`，共 **1,000** 条案例）覆盖 8 个真实场景：
+
+| 场景 | 样本量 |
+| --- | ---: |
+| `coding_agent_multiturn` | 200 |
+| `system_prompts` | 150 |
+| `tool_calls_and_outputs` | 200 |
+| `json_schema_constraints` | 100 |
+| `bilingual_zh_en` | 100 |
+| `numeric_conditional_constraints` | 100 |
+| `long_context` | 100 |
+| `high_ambiguity` | 50 |
+| **合计** | **1,000** |
+
+> **人工复核诚实声明**：当前全部 1,000 条案例均如实标记为 `review_status: "rubric_verified_pending_human_review"`（`reviewer: null`、`reviewed_at: null`），尚未完成人工语义签核。详见 [eval/BENCHMARK_REVIEW.md](BENCHMARK_REVIEW.md)。离线评测始终显式标记 `semantic_fidelity_mode: "offline_rubric_only"`，绝不伪装成真实消费模型语义评测。
+
+### 四臂对照（A / B / C / D）与 9 项核心指标
+
+- **Arm A (`raw_prompt`)**：原始未改写 Prompt 基线
+- **Arm B (`local_only`)**：仅本地确定性压缩与工具输出蒸馏（零编译模型开销）
+- **Arm C (`llm_compile_verify`)**：LLM 编译 + 严格校验守卫
+- **Arm D (`full_auto`)**：完整自动策略（本地压缩 + 缓存复用 + 选择性 LLM 编译 + 校验 + 自动回退）
+
+汇总与分场景输出全部 9 项指标：`task_success_rate`、`constraint_adherence_rate`、`tool_selection_accuracy`、`parameter_accuracy`、`output_format_accuracy`、`token_savings_rate`、`extra_latency_ms`（mean / p50 / p95 / max）、`net_cost_usd`（含编译器/校验器费用及相对 Arm A 的 `net_cost_delta_usd`）与 `fallback_rate`。
+
+### 常用命令
+
+```bash
+# 1) 仅校验 1,000 条基准集 schema、分布、字面量/数值完整性及参考答案自检（0 网络）
+go run ./cmd/babel-eval benchmark --verify-only
+
+# 2) 查看人工复核覆盖率与待审批次
+go run ./cmd/babel-eval benchmark review-status
+go run ./cmd/babel-eval benchmark review-status --format markdown
+
+# 3) 运行离线 1,000 例 A/B/C/D 回归评测并强制检查延迟/压缩率/回退率/零字面量数值退化/净成本门禁
+go run ./cmd/babel-eval benchmark --enforce-gates
+go run ./cmd/babel-eval benchmark --enforce-gates --format markdown
+
+# 4) 在线真实模型 A/B/C/D 评测（通过真实 Babel 服务与目标消费模型，密钥仅来自环境变量）
+go run ./cmd/babel-eval benchmark --live \
+  --endpoint http://127.0.0.1:8080 \
+  --profile main \
+  --consumer-endpoint https://api.openai.com \
+  --consumer-model gpt-4o-mini \
+  --consumer-key-env OPENAI_API_KEY \
+  --arms A,B,C,D \
+  --limit 20 --concurrency 4 --max-requests 160 \
+  --output eval-runs/benchmark-live.jsonl \
+  --markdown-out eval-runs/benchmark-live.md
+
+# 5) 性能与成本回归 Go Benchmarks
+go test -bench=Benchmark -benchmem ./internal/evalrun
+```
+
+
 
