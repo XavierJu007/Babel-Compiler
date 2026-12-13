@@ -68,7 +68,7 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 	flags.StringVar(&o.tokenEncoding, "token-encoding", "", "estimate, cl100k_base or o200k_base")
 	flags.Var(&ids, "case-id", "include this case ID; repeatable")
 	flags.IntVar(&o.limit, "limit", 2, "maximum cases for live mode, in file order")
-	flags.IntVar(&o.maxRequests, "max-requests", 0, "explicit hard HTTP request budget; no retries")
+	flags.IntVar(&o.maxRequests, "max-requests", 0, "explicit workload HTTP request budget; no retries (does not cap downstream model calls)")
 	seconds := flags.Float64("timeout", 60, "timeout for each HTTP request, in seconds")
 	flags.StringVar(&o.output, "output", "", "new JSONL output file; required for live mode")
 	if err := flags.Parse(args); err != nil {

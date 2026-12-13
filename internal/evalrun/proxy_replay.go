@@ -170,7 +170,7 @@ func proxyReplayCLI(args []string, stdout, stderr io.Writer) int {
 	flags.BoolVar(&o.dryRun, "dry-run", false, "send X-Babel-Dry-Run: true on every replayed turn")
 	flags.StringVar(&o.toolResultDistill, "tool-result-distill", "", "optional X-Babel-Tool-Result-Distill override: off, epoch, or aggressive")
 	flags.Var(&ids, "session-id", "include this session ID; repeatable")
-	flags.IntVar(&o.maxRequests, "max-requests", 0, "explicit hard HTTP proxy request budget (required for --live)")
+	flags.IntVar(&o.maxRequests, "max-requests", 0, "explicit workload HTTP proxy request budget (required for --live; excludes management /healthz checks and downstream model calls)")
 	flags.Float64Var(&seconds, "timeout", 30, "timeout per HTTP request in seconds")
 	flags.Float64Var(&o.consumerInputPrice, "consumer-input-price", 0, "optional consumer input USD / 1M tokens for ROI calculation")
 	flags.Float64Var(&discount, "cache-read-discount", 0.9, "prompt cache read discount [0..1]")

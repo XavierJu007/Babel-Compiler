@@ -424,7 +424,7 @@ func parityCLI(args []string, stdout, stderr io.Writer) int {
 	flags.Var(&ids, "case-id", "include this case ID; repeatable")
 	flags.IntVar(&o.limit, "limit", 16, "maximum cases for --live, in file order")
 	flags.IntVar(&o.concurrency, "concurrency", 1, "concurrent case workers for --live parity (1..8)")
-	flags.IntVar(&o.maxRequests, "max-requests", 0, "explicit hard HTTP request budget for --live; no retries")
+	flags.IntVar(&o.maxRequests, "max-requests", 0, "explicit workload HTTP request budget for --live; no retries (does not cap downstream model calls)")
 	seconds := flags.Float64("timeout", 60, "timeout for each HTTP request, in seconds")
 	flags.StringVar(&o.output, "output", "", "new JSONL output file; required for --live")
 	if err := flags.Parse(args); err != nil {

@@ -1293,8 +1293,19 @@ func TestBenchmarkProxyE2EOfflineEnvelopeAndCLI(t *testing.T) {
 	if summary.BenchmarkMode != BenchmarkModeProxyE2E || summary.Operation != "benchmark_proxy_e2e_offline" || summary.NetworkRequests != 0 {
 		t.Fatalf("unexpected proxy-e2e offline summary: mode=%q op=%q net=%d", summary.BenchmarkMode, summary.Operation, summary.NetworkRequests)
 	}
-	if summary.ProxyE2E == nil || summary.ProxyE2E.CachePrefixGuardChecked != 200 || summary.ProxyE2E.ToolHistoryCases == 0 {
+	// R4-P2-09: Offline deterministic runs MUST report operating_cost_observed=false and operating_cost_basis=offline_simulated.
+	if summary.OperatingCostObserved || summary.OperatingCostBasis != OperatingCostBasisOfflineSimulated {
+		t.Fatalf("offline proxy-e2e must set operating_cost_observed=false basis=offline_simulated, got observed=%t basis=%q", summary.OperatingCostObserved, summary.OperatingCostBasis)
+	}
+	if summary.ProxyE2E == nil || summary.ProxyE2E.CachePrefixGuardChecked != 200 || summary.ProxyE2E.ToolHistoryCases == 0 ||
+		summary.ProxyE2E.OperatingCostObserved || summary.ProxyE2E.OperatingCostBasis != OperatingCostBasisOfflineSimulated {
 		t.Fatalf("unexpected ProxyE2E metadata: %+v", summary.ProxyE2E)
+	}
+	if summary.PairedAD == nil || summary.PairedAD.OperatingCostObserved || summary.PairedAD.OperatingCostBasis != OperatingCostBasisOfflineSimulated {
+		t.Fatalf("offline PairedAD must set operating_cost_observed=false basis=offline_simulated, got %+v", summary.PairedAD)
+	}
+	if summary.RegressionGates == nil || !summary.RegressionGates.AllPass {
+		t.Fatalf("offline deterministic gates must still pass: %+v", summary.RegressionGates)
 	}
 	for _, proto := range []string{"openai", "anthropic", "responses"} {
 		if summary.ProxyE2E.ProtocolsRouted[proto] == 0 {
@@ -1652,6 +1663,7 @@ func TestRealServiceBenchmarkProxyE2E(t *testing.T) {
 		"benchmark", "--live",
 		"--mode", "proxy-e2e",
 		"--stream",
+		"--allow-runtime-policy-mutation",
 		"--endpoint", babelEndpoint,
 		"--local-profile", "proxy_local",
 		"--profile", "proxy_balanced",
@@ -1681,8 +1693,15 @@ func TestRealServiceBenchmarkProxyE2E(t *testing.T) {
 	if summary.ProxyE2E == nil || !summary.ProxyE2E.StreamRequested || summary.ProxyE2E.StreamResponses != 12 {
 		t.Fatalf("expected 12 SSE stream responses (3 cases x 4 arms), got %+v", summary.ProxyE2E)
 	}
-	if !summary.ProxyE2E.OperatingCostObserved || summary.ProxyE2E.GrossUpstreamSavingsOnly {
-		t.Fatalf("expected observable Babel operating cost on real proxy-e2e, got %+v", summary.ProxyE2E)
+	if summary.ProxyE2E.ExperimentalCondition != ExperimentalConditionWarmSharedCache || summary.ProxyE2E.CacheIsolatedBetweenArms {
+		t.Fatalf("expected warm_shared_cache disclosure without --isolate-arm-cache, got %+v", summary.ProxyE2E)
+	}
+	if summary.WorkloadHTTPRequests != 12 || summary.ManagementHTTPRequests <= 0 || summary.TotalHTTPRequests != summary.WorkloadHTTPRequests+summary.ManagementHTTPRequests {
+		t.Fatalf("expected separated workload (12) + management (>0) HTTP accounting, got workload=%d mgmt=%d total=%d",
+			summary.WorkloadHTTPRequests, summary.ManagementHTTPRequests, summary.TotalHTTPRequests)
+	}
+	if !summary.ProxyE2E.OperatingCostObserved || summary.ProxyE2E.GrossUpstreamSavingsOnly || summary.OperatingCostBasis == "" {
+		t.Fatalf("expected observable Babel operating cost on real proxy-e2e, got %+v (basis=%q)", summary.ProxyE2E, summary.OperatingCostBasis)
 	}
 	if summary.PairedAD == nil || summary.PairedAD.PairedCases != 3 || !summary.PairedAD.Complete || summary.PairedAD.RegressionCount != 0 {
 		t.Fatalf("unexpected PairedAD on real proxy-e2e: %+v", summary.PairedAD)
@@ -1770,6 +1789,48 @@ func TestRealServiceBenchmarkProxyE2E(t *testing.T) {
 	afterPolicySnap, okPolicy := fetchProxyE2EHealth(client, babelEndpoint)
 	if !okPolicy || !afterPolicySnap.AsyncWarmup || !afterPolicySnap.LocalFastPath {
 		t.Fatalf("expected Babel balanced runtime policy (async_warmup=true, local_fast_path=true) to be cleanly restored after Arm C, got %+v", afterPolicySnap)
+	}
+
+	// Verify real-binary cold_isolated run with --isolate-arm-cache clears Babel caches between Arm C and Arm D (R4-P2-08).
+	coldOutJSONL := filepath.Join(t.TempDir(), "proxy_e2e_cold.jsonl")
+	coldArgs := []string{
+		"benchmark", "--live",
+		"--mode", "proxy-e2e",
+		"--stream",
+		"--allow-runtime-policy-mutation",
+		"--isolate-arm-cache",
+		"--endpoint", babelEndpoint,
+		"--local-profile", "proxy_local",
+		"--profile", "proxy_balanced",
+		"--consumer-endpoint", mockUpstream.URL,
+		"--consumer-model", "mock-consumer",
+		"--consumer-key-env", "TEST_PROXY_E2E_KEY",
+		"--arms", "A,B,C,D",
+		"--max-requests", "30",
+		"--output", coldOutJSONL,
+	}
+	for _, c := range picked {
+		coldArgs = append(coldArgs, "--case-id", c.ID)
+	}
+	var coldStdout, coldStderr bytes.Buffer
+	if code := RunCLI(coldArgs, &coldStdout, &coldStderr); code != 0 {
+		t.Fatalf("real-binary cold_isolated proxy-e2e failed exit=%d stderr=%q stdout=%q", code, coldStderr.String(), coldStdout.String())
+	}
+	var coldSummary BenchmarkRunSummary
+	if err := json.Unmarshal(coldStdout.Bytes(), &coldSummary); err != nil {
+		t.Fatalf("decode cold proxy-e2e summary: %v", err)
+	}
+	if coldSummary.ProxyE2E == nil || coldSummary.ProxyE2E.ExperimentalCondition != ExperimentalConditionColdIsolated || !coldSummary.ProxyE2E.CacheIsolatedBetweenArms {
+		t.Fatalf("expected cold_isolated experimental condition with --isolate-arm-cache, got %+v", coldSummary.ProxyE2E)
+	}
+	for _, arm := range []string{"B", "C", "D"} {
+		if !coldSummary.ProxyE2E.ArmContracts[arm].CacheClearedBeforeArm || !coldSummary.Arms[arm].Comparable {
+			t.Fatalf("expected cold_isolated arm %s cache cleared and comparable, got contract=%+v metrics=%+v", arm, coldSummary.ProxyE2E.ArmContracts[arm], coldSummary.Arms[arm])
+		}
+	}
+	afterColdPolicy, okColdPolicy := fetchProxyE2EHealth(client, babelEndpoint)
+	if !okColdPolicy || !afterColdPolicy.AsyncWarmup || !afterColdPolicy.LocalFastPath {
+		t.Fatalf("expected balanced runtime policy cleanly restored after cold_isolated run, got %+v", afterColdPolicy)
 	}
 
 	// Verify real cache-prefix guard directly against the same running Babel binary!
@@ -2166,6 +2227,7 @@ func TestBenchmarkProxyE2ELedgerCorrelationFullRequestBasisAndUnobservedCost(t *
 		code := RunCLI([]string{
 			"benchmark", "--live",
 			"--mode", "proxy-e2e",
+			"--allow-runtime-policy-mutation",
 			"--endpoint", mockProxy.URL,
 			"--profile", "balanced_main",
 			"--consumer-endpoint", "http://127.0.0.1:9999",
@@ -2216,6 +2278,13 @@ func TestBenchmarkProxyE2ELedgerCorrelationFullRequestBasisAndUnobservedCost(t *
 		// Gross upstream savings = 300 * $3/1M = $0.000900; Net savings = $0.000900 - $0.000078 = $0.000822!
 		if mD.GrossUpstreamSavingsUSD != 0.0009 || mD.NetSavingsUSD != 0.000822 {
 			t.Fatalf("Arm D gross=$%.6f net=$%.6f; want gross=$0.000900 net=$0.000822", mD.GrossUpstreamSavingsUSD, mD.NetSavingsUSD)
+		}
+		// R4-P2-11: Unattributed residual must be accounted at arm level ONLY (never smeared onto per-case observation!).
+		if mD.ArmResidualCompilerCostUSD != 0.000078 || mD.ArmResidualCostDisclosure == "" {
+			t.Fatalf("Arm D expected explicit arm-level residual disclosure, got %+v", mD)
+		}
+		if summary.PairedAD == nil || summary.PairedAD.NetSavingsUSD != 0.000822 || summary.PairedAD.ArmResidualOperatingCostUSD != 0.000078 {
+			t.Fatalf("PairedAD must include arm-level residual cost transparently, got %+v", summary.PairedAD)
 		}
 	})
 

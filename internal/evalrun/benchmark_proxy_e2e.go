@@ -20,23 +20,35 @@ import (
 const (
 	BenchmarkModeCompiler = "compiler"
 	BenchmarkModeProxyE2E = "proxy-e2e"
+
+	// ExperimentalCondition discloses cache isolation state across proxy-e2e arms (R4-P2-08).
+	ExperimentalConditionColdIsolated            = "cold_isolated"
+	ExperimentalConditionWarmIndependentlyPrimed = "warm_independently_primed"
+	ExperimentalConditionWarmSharedCache         = "warm_shared_cache"
 )
 
 // ProxyE2EArmContract records the pre-flight policy/profile verification, warmup-drain
 // boundary, operating-cost observability, observed strategies, and comparability verdict
-// for a single arm in live proxy-e2e mode (A-P2-08 & A-P2-09).
+// for a single arm in live proxy-e2e mode (A-P2-08, A-P2-09, R4-P1-01, R4-P2-08..11).
 type ProxyE2EArmContract struct {
 	Arm                          string         `json:"arm"`
 	RequiredContract             string         `json:"required_contract"`
 	ProfileRequested             string         `json:"profile_requested,omitempty"`
 	ProfileStrategyPreset        string         `json:"profile_strategy_preset,omitempty"`
 	CompilerConfigured           *bool          `json:"compiler_configured,omitempty"`
+	ProxyMode                    string         `json:"proxy_mode,omitempty"`
 	PolicyAsyncWarmup            *bool          `json:"policy_async_warmup,omitempty"`
 	PolicyLocalFastPath          *bool          `json:"policy_local_fast_path,omitempty"`
+	CacheClearedBeforeArm        bool           `json:"cache_cleared_before_arm,omitempty"`
+	PreArmWarmupDrained          bool           `json:"pre_arm_warmup_drained"`
+	PreArmWarmupDrainMethod      string         `json:"pre_arm_warmup_drain_method,omitempty"`
 	WarmupDrained                bool           `json:"warmup_drained"`
 	WarmupDrainMethod            string         `json:"warmup_drain_method,omitempty"`
 	OperatingCostObserved        bool           `json:"operating_cost_observed"`
+	OperatingCostBasis           string         `json:"operating_cost_basis,omitempty"`
 	OperatingCostSource          string         `json:"operating_cost_source,omitempty"`
+	ArmResidualCompilerCostUSD   float64        `json:"arm_residual_compiler_cost_usd,omitempty"`
+	ArmResidualValidatorCostUSD  float64        `json:"arm_residual_validator_cost_usd,omitempty"`
 	ObservedStrategyDistribution map[string]int `json:"observed_strategy_distribution,omitempty"`
 	ContractSatisfied            bool           `json:"contract_satisfied"`
 	Comparable                   bool           `json:"comparable"`
@@ -44,19 +56,27 @@ type ProxyE2EArmContract struct {
 	NonComparableReason          string         `json:"non_comparable_reason,omitempty"`
 }
 
-// BenchmarkProxyE2ESummary summarizes proxy-e2e protocol coverage, streaming,
-// cache-prefix checks, arm execution contracts, operating-cost observability,
-// and /healthz deltas observed during a proxy-e2e benchmark run.
+// BenchmarkProxyE2ESummary summarizes proxy-e2e protocol coverage, experimental
+// condition, streaming, cache-prefix checks, arm execution contracts, operating-cost
+// observability, HTTP workload vs management request accounting, and /healthz deltas.
 type BenchmarkProxyE2ESummary struct {
-	ProtocolsRouted          map[string]int                 `json:"protocols_routed"`
-	StreamRequested          bool                           `json:"stream_requested"`
-	StreamResponses          int                            `json:"stream_responses"`
-	ToolHistoryCases         int                            `json:"tool_history_cases"`
-	CachePrefixGuardChecked  int                            `json:"cache_prefix_guard_checked"`
-	OperatingCostObserved    bool                           `json:"operating_cost_observed"`
-	GrossUpstreamSavingsOnly bool                           `json:"gross_upstream_savings_only,omitempty"`
-	ArmContracts             map[string]ProxyE2EArmContract `json:"arm_contracts,omitempty"`
-	HealthzDelta             Record                         `json:"healthz_delta,omitempty"`
+	ExperimentalCondition        string                         `json:"experimental_condition,omitempty"`
+	CacheIsolatedBetweenArms     bool                           `json:"cache_isolated_between_arms,omitempty"`
+	RuntimePolicyMutationAllowed bool                           `json:"runtime_policy_mutation_allowed,omitempty"`
+	PolicyMutationRefused        bool                           `json:"policy_mutation_refused,omitempty"`
+	ProtocolsRouted              map[string]int                 `json:"protocols_routed"`
+	StreamRequested              bool                           `json:"stream_requested"`
+	StreamResponses              int                            `json:"stream_responses"`
+	ToolHistoryCases             int                            `json:"tool_history_cases"`
+	CachePrefixGuardChecked      int                            `json:"cache_prefix_guard_checked"`
+	OperatingCostObserved        bool                           `json:"operating_cost_observed"`
+	OperatingCostBasis           string                         `json:"operating_cost_basis,omitempty"`
+	GrossUpstreamSavingsOnly     bool                           `json:"gross_upstream_savings_only,omitempty"`
+	WorkloadHTTPRequests         int64                          `json:"workload_http_requests"`
+	ManagementHTTPRequests       int64                          `json:"management_http_requests"`
+	TotalHTTPRequests            int64                          `json:"total_http_requests"`
+	ArmContracts                 map[string]ProxyE2EArmContract `json:"arm_contracts,omitempty"`
+	HealthzDelta                 Record                         `json:"healthz_delta,omitempty"`
 }
 
 func resolveProxyE2EProtocol(caseProtocol, override string) (proto, path string) {
@@ -364,8 +384,29 @@ func parseProxyE2EResponse(proto, contentType string, raw []byte) parsedProxyE2E
 	return parseProxyE2EJSON(proto, body)
 }
 
+func hasNonEmptyErrorField(rec Record) bool {
+	raw, ok := rec["error"]
+	if !ok || raw == nil {
+		return false
+	}
+	switch v := raw.(type) {
+	case bool:
+		return v
+	case string:
+		return strings.TrimSpace(v) != ""
+	case map[string]any:
+		return len(v) > 0
+	default:
+		return true
+	}
+}
+
 func parseProxyE2EJSON(proto string, body Record) parsedProxyE2EResponse {
 	var out parsedProxyE2EResponse
+	if hasNonEmptyErrorField(body) || strings.EqualFold(strings.TrimSpace(textValue(body["type"])), "error") {
+		out.parseErr = "upstream_json_error"
+		return out
+	}
 	switch proto {
 	case "anthropic":
 		var texts []string
@@ -401,6 +442,10 @@ func parseProxyE2EJSON(proto string, body Record) parsedProxyE2EResponse {
 			out.completionTokens = int(outTok)
 		}
 	case "responses":
+		if st := strings.ToLower(strings.TrimSpace(textValue(body["status"]))); st == "failed" || st == "incomplete" || st == "cancelled" || st == "canceled" {
+			out.parseErr = "upstream_response_" + st
+			return out
+		}
 		var texts []string
 		for _, item := range array(body["output"]) {
 			im := object(item)
@@ -476,6 +521,11 @@ func parseProxyE2ESSE(proto string, raw []byte) parsedProxyE2EResponse {
 	}
 	callsByIdx := make(map[int]*partialCall)
 	var currentEvent string
+	setParseErr := func(code string) {
+		if out.parseErr == "" && code != "" {
+			out.parseErr = code
+		}
+	}
 
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	scanner.Buffer(make([]byte, 0, 64*1024), maxResponseBytes)
@@ -487,6 +537,14 @@ func parseProxyE2ESSE(proto string, raw []byte) parsedProxyE2EResponse {
 		}
 		if strings.HasPrefix(line, "event:") {
 			currentEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			switch strings.ToLower(currentEvent) {
+			case "error":
+				setParseErr("sse_" + proto + "_error")
+			case "response.failed":
+				setParseErr("sse_response_failed")
+			case "response.incomplete":
+				setParseErr("sse_response_incomplete")
+			}
 			continue
 		}
 		if !strings.HasPrefix(line, "data:") {
@@ -498,16 +556,23 @@ func parseProxyE2ESSE(proto string, raw []byte) parsedProxyE2EResponse {
 		}
 		ev, err := DecodeRecord([]byte(data))
 		if err != nil {
+			setParseErr("sse_invalid_json")
+			continue
+		}
+
+		// R4-P2-12: Detect provider-specific SSE error/failure frames even after partial text deltas.
+		evTypeLower := strings.ToLower(strings.TrimSpace(textValue(ev["type"])))
+		if evTypeLower == "" {
+			evTypeLower = strings.ToLower(currentEvent)
+		}
+		if evTypeLower == "error" || hasNonEmptyErrorField(ev) {
+			setParseErr("sse_" + proto + "_error")
 			continue
 		}
 
 		switch proto {
 		case "anthropic":
-			evType := textValue(ev["type"])
-			if evType == "" {
-				evType = currentEvent
-			}
-			switch evType {
+			switch evTypeLower {
 			case "message_start":
 				if msg := object(ev["message"]); msg != nil {
 					if usage := object(msg["usage"]); usage != nil {
@@ -544,16 +609,19 @@ func parseProxyE2ESSE(proto string, raw []byte) parsedProxyE2EResponse {
 			}
 
 		case "responses":
-			evType := textValue(ev["type"])
-			if evType == "" {
-				evType = currentEvent
-			}
-			switch evType {
+			switch evTypeLower {
+			case "response.failed":
+				setParseErr("sse_response_failed")
+			case "response.incomplete":
+				setParseErr("sse_response_incomplete")
 			case "response.output_text.delta":
 				textBuf.WriteString(textValue(ev["delta"]))
 			case "response.completed":
 				if respObj := object(ev["response"]); respObj != nil {
 					parsed := parseProxyE2EJSON("responses", respObj)
+					if parsed.parseErr != "" {
+						setParseErr(parsed.parseErr)
+					}
 					if parsed.text != "" && textBuf.Len() == 0 {
 						textBuf.WriteString(parsed.text)
 					}
@@ -573,6 +641,9 @@ func parseProxyE2ESSE(proto string, raw []byte) parsedProxyE2EResponse {
 				cm := object(ch)
 				if cm == nil {
 					continue
+				}
+				if strings.EqualFold(strings.TrimSpace(textValue(cm["finish_reason"])), "error") {
+					setParseErr("sse_openai_choice_error")
 				}
 				if delta := object(cm["delta"]); delta != nil {
 					if c := textValue(delta["content"]); c != "" {
@@ -614,6 +685,9 @@ func parseProxyE2ESSE(proto string, raw []byte) parsedProxyE2EResponse {
 				}
 			}
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		setParseErr("sse_scanner_error")
 	}
 
 	out.text = textBuf.String()
@@ -692,13 +766,21 @@ func RunBenchmarkProxyE2EOffline(cases []BenchmarkCase, datasetSHA string, arms 
 	}
 	summary.Operation = "benchmark_proxy_e2e_offline"
 	summary.BenchmarkMode = BenchmarkModeProxyE2E
-	summary.ExecutionDisclaimer = "Offline proxy-e2e envelope check + deterministic A/B/C/D benchmark (0 network requests). Validated native /v1/chat/completions, /v1/messages, and /v1/responses payloads, tool history turns, and cache-prefix hashes; pass --live with --endpoint to route traffic through a running Babel proxy."
+	summary.OperatingCostObserved = false
+	summary.OperatingCostBasis = OperatingCostBasisOfflineSimulated
+	summary.ExecutionDisclaimer = "Offline proxy-e2e envelope check + deterministic A/B/C/D benchmark (0 network requests; operating_cost_observed=false, operating_cost_basis=offline_simulated). Validated native /v1/chat/completions, /v1/messages, and /v1/responses payloads, tool history turns, and cache-prefix hashes; pass --live with --endpoint to route traffic through a running Babel proxy."
 	summary.ProxyE2E = &BenchmarkProxyE2ESummary{
-		ProtocolsRouted:         protocols,
-		StreamRequested:         stream,
-		ToolHistoryCases:        toolHistoryCases,
-		CachePrefixGuardChecked: cachePrefixChecked,
-		OperatingCostObserved:   true,
+		ExperimentalCondition:    ExperimentalConditionColdIsolated,
+		CacheIsolatedBetweenArms: true,
+		ProtocolsRouted:          protocols,
+		StreamRequested:          stream,
+		ToolHistoryCases:         toolHistoryCases,
+		CachePrefixGuardChecked:  cachePrefixChecked,
+		OperatingCostObserved:    false,
+		OperatingCostBasis:       OperatingCostBasisOfflineSimulated,
+		WorkloadHTTPRequests:     0,
+		ManagementHTTPRequests:   0,
+		TotalHTTPRequests:        0,
 	}
 	return summary, nil
 }
@@ -712,13 +794,15 @@ type proxyServerProfileInfo struct {
 }
 
 type proxyServerConfigSnapshot struct {
-	Loaded        bool
-	ActiveProfile string
-	Profiles      map[string]proxyServerProfileInfo
-	HasPolicy     bool
-	AsyncWarmup   bool
-	LocalFastPath bool
-	ProxyMode     string
+	Loaded            bool
+	ActiveProfile     string
+	Profiles          map[string]proxyServerProfileInfo
+	HasPolicy         bool
+	AsyncWarmup       bool
+	LocalFastPath     bool
+	ProxyMode         string
+	HasPolicyRevision bool
+	PolicyRevision    uint64
 }
 
 type proxyE2EHealthSnapshot struct {
@@ -746,6 +830,10 @@ type proxyE2EHealthSnapshot struct {
 	AsyncWarmup          bool
 	LocalFastPath        bool
 	ProxyMode            string
+	HasPolicyRevision    bool
+	PolicyRevision       uint64
+	HasWarmupOutstanding bool
+	WarmupOutstanding    int64
 	HasWarmupQueueFields bool
 	WarmupInFlight       int64
 	WarmupQueueDepth     int64
@@ -773,19 +861,59 @@ type proxyLedgerEntrySnapshot struct {
 	ValidatorOutputTokens int64
 	CompilerCostUSD       float64
 	ValidatorCostUSD      float64
+	PricingAvailable      bool
+	PricingConfigured     bool
+	PricingBasis          string
 }
 
 type proxyRequestLedgerLookup struct {
-	RequestID             string
-	Found                 bool
-	Entry                 *proxyLedgerEntrySnapshot
-	CompilerInputTokens   int64
-	CompilerOutputTokens  int64
-	ValidatorInputTokens  int64
-	ValidatorOutputTokens int64
-	CompilerCostUSD       float64
-	ValidatorCostUSD      float64
-	TotalOperatingCostUSD float64
+	RequestID                    string
+	Found                        bool
+	Entry                        *proxyLedgerEntrySnapshot
+	CompilerInputTokens          int64
+	CompilerOutputTokens         int64
+	ValidatorInputTokens         int64
+	ValidatorOutputTokens        int64
+	CompilerCostUSD              float64
+	ValidatorCostUSD             float64
+	TotalOperatingCostUSD        float64
+	CompilerCostKnown            bool
+	ValidatorCostKnown           bool
+	HasExplicitCostKnownFlags    bool
+	AsyncWarmupCompilerInTokens  int64
+	AsyncWarmupCompilerOutTokens int64
+	AsyncWarmupOperatingCostUSD  float64
+}
+
+type policyUpdateResult struct {
+	Applied        bool
+	Conflict       bool
+	StatusCode     int
+	PolicyRevision uint64
+	HasRevision    bool
+	AsyncWarmup    bool
+	LocalFastPath  bool
+	HasProxySpeed  bool
+	Err            error
+}
+
+func countMgmtHTTP(counter *atomic.Int64) {
+	if counter != nil {
+		counter.Add(1)
+	}
+}
+
+func isKnownPricingBasis(basis string) bool {
+	b := strings.ToLower(strings.TrimSpace(basis))
+	if b == "" {
+		return false
+	}
+	switch b {
+	case "unknown", "unconfigured", "unavailable", "none", "missing":
+		return false
+	default:
+		return true
+	}
 }
 
 func attachBabelAuthHeader(req *http.Request, authToken string) {
@@ -795,11 +923,16 @@ func attachBabelAuthHeader(req *http.Request, authToken string) {
 }
 
 func fetchProxyE2EHealth(client *http.Client, endpoint string) (proxyE2EHealthSnapshot, bool) {
+	return fetchProxyE2EHealthCounted(client, endpoint, nil)
+}
+
+func fetchProxyE2EHealthCounted(client *http.Client, endpoint string, mgmtCounter *atomic.Int64) (proxyE2EHealthSnapshot, bool) {
 	var snap proxyE2EHealthSnapshot
 	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(endpoint, "/")+"/healthz", nil)
 	if err != nil {
 		return snap, false
 	}
+	countMgmtHTTP(mgmtCounter)
 	resp, err := client.Do(req)
 	if err != nil {
 		return snap, false
@@ -815,6 +948,10 @@ func fetchProxyE2EHealth(client *http.Client, endpoint string) (proxyE2EHealthSn
 	rec, err := DecodeRecord(raw)
 	if err != nil || textValue(rec["status"]) != "ok" {
 		return snap, false
+	}
+	if rev, okRev := integer(rec["policy_revision"]); okRev && rev >= 0 {
+		snap.HasPolicyRevision = true
+		snap.PolicyRevision = uint64(rev)
 	}
 	if metrics := object(rec["metrics"]); metrics != nil {
 		snap.RequestsTotal, _ = integer(metrics["requests_total"])
@@ -880,12 +1017,24 @@ func fetchProxyE2EHealth(client *http.Client, endpoint string) (proxyE2EHealthSn
 		snap.AsyncWarmup, _ = ps["async_warmup"].(bool)
 		snap.LocalFastPath, _ = ps["local_fast_path"].(bool)
 		snap.ProxyMode = strings.TrimSpace(textValue(ps["proxy_mode"]))
+		if outstanding, okOut := integer(ps["warmup_outstanding"]); okOut {
+			snap.HasWarmupOutstanding = true
+			snap.WarmupOutstanding = outstanding
+		}
 		inFlight, okIn := integer(ps["warmup_in_flight"])
 		queueDepth, okQ := integer(ps["warmup_queue_depth"])
 		if okIn && okQ {
 			snap.HasWarmupQueueFields = true
 			snap.WarmupInFlight = inFlight
 			snap.WarmupQueueDepth = queueDepth
+		}
+	}
+	if snap.ProxyMode == "" {
+		snap.ProxyMode = strings.TrimSpace(textValue(rec["proxy_mode"]))
+	}
+	if snap.ProxyMode == "" {
+		if ep := object(rec["effective_policy"]); ep != nil {
+			snap.ProxyMode = strings.TrimSpace(textValue(ep["proxy_mode"]))
 		}
 	}
 	if prof := object(rec["profile"]); prof != nil {
@@ -907,13 +1056,14 @@ func fetchProxyE2EHealth(client *http.Client, endpoint string) (proxyE2EHealthSn
 	return snap, true
 }
 
-func fetchProxyServerConfig(client *http.Client, endpoint, authToken string, fallbackHealth *proxyE2EHealthSnapshot) proxyServerConfigSnapshot {
+func fetchProxyServerConfig(client *http.Client, endpoint, authToken string, fallbackHealth *proxyE2EHealthSnapshot, mgmtCounter *atomic.Int64) proxyServerConfigSnapshot {
 	snap := proxyServerConfigSnapshot{
 		Profiles: make(map[string]proxyServerProfileInfo),
 	}
 	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(endpoint, "/")+"/api/config", nil)
 	if err == nil {
 		attachBabelAuthHeader(req, authToken)
+		countMgmtHTTP(mgmtCounter)
 		if resp, doErr := client.Do(req); doErr == nil {
 			raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 			_ = resp.Body.Close()
@@ -921,6 +1071,10 @@ func fetchProxyServerConfig(client *http.Client, endpoint, authToken string, fal
 				if rec, decErr := DecodeRecord(raw); decErr == nil {
 					snap.Loaded = true
 					snap.ActiveProfile = strings.TrimSpace(textValue(rec["active_profile"]))
+					if rev, okRev := integer(rec["policy_revision"]); okRev && rev >= 0 {
+						snap.HasPolicyRevision = true
+						snap.PolicyRevision = uint64(rev)
+					}
 					if profiles := object(rec["profiles"]); profiles != nil {
 						for name, rawProf := range profiles {
 							pm := object(rawProf)
@@ -953,6 +1107,9 @@ func fetchProxyServerConfig(client *http.Client, endpoint, authToken string, fal
 						snap.LocalFastPath, _ = ep["local_fast_path"].(bool)
 						snap.ProxyMode = strings.TrimSpace(textValue(ep["proxy_mode"]))
 					}
+					if snap.ProxyMode == "" {
+						snap.ProxyMode = strings.TrimSpace(textValue(rec["proxy_mode"]))
+					}
 				}
 			}
 		}
@@ -963,6 +1120,13 @@ func fetchProxyServerConfig(client *http.Client, endpoint, authToken string, fal
 			snap.AsyncWarmup = fallbackHealth.AsyncWarmup
 			snap.LocalFastPath = fallbackHealth.LocalFastPath
 			snap.ProxyMode = fallbackHealth.ProxyMode
+		}
+		if snap.ProxyMode == "" && fallbackHealth.ProxyMode != "" {
+			snap.ProxyMode = fallbackHealth.ProxyMode
+		}
+		if !snap.HasPolicyRevision && fallbackHealth.HasPolicyRevision {
+			snap.HasPolicyRevision = true
+			snap.PolicyRevision = fallbackHealth.PolicyRevision
 		}
 		if fallbackHealth.ActiveProfileName != "" {
 			if snap.ActiveProfile == "" {
@@ -984,47 +1148,141 @@ func fetchProxyServerConfig(client *http.Client, endpoint, authToken string, fal
 	return snap
 }
 
-func updateProxyRuntimePolicy(client *http.Client, endpoint, authToken string, asyncWarmup, localFastPath bool) bool {
+func updateProxyRuntimePolicy(client *http.Client, endpoint, authToken string, asyncWarmup, localFastPath bool, expectedRev *uint64, mgmtCounter *atomic.Int64) policyUpdateResult {
 	payload := Record{
 		"action":          "update_policy",
 		"async_warmup":    asyncWarmup,
 		"local_fast_path": localFastPath,
 	}
+	if expectedRev != nil {
+		payload["expected_policy_revision"] = *expectedRev
+	}
 	var buf bytes.Buffer
 	if err := writeRecord(&buf, payload); err != nil {
-		return false
+		return policyUpdateResult{Err: fmt.Errorf("encode update_policy payload: %w", err)}
 	}
 	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(endpoint, "/")+"/api/logs", &buf)
 	if err != nil {
-		return false
+		return policyUpdateResult{Err: fmt.Errorf("build update_policy request: %w", err)}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	attachBabelAuthHeader(req, authToken)
+	countMgmtHTTP(mgmtCounter)
 	resp, err := client.Do(req)
 	if err != nil {
-		return false
+		return policyUpdateResult{Err: fmt.Errorf("update_policy transport error: %w", err)}
 	}
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	_ = resp.Body.Close()
-	if readErr != nil || resp.StatusCode != http.StatusOK {
-		return false
+	if readErr != nil {
+		return policyUpdateResult{StatusCode: resp.StatusCode, Err: fmt.Errorf("read update_policy response: %w", readErr)}
 	}
-	rec, err := DecodeRecord(raw)
-	if err != nil {
-		return false
+	rec, decErr := DecodeRecord(raw)
+	res := policyUpdateResult{StatusCode: resp.StatusCode}
+	if decErr == nil {
+		if rev, okRev := integer(rec["policy_revision"]); okRev && rev >= 0 {
+			res.HasRevision = true
+			res.PolicyRevision = uint64(rev)
+		}
+	}
+	if resp.StatusCode == http.StatusConflict {
+		res.Conflict = true
+		expStr := "?"
+		if expectedRev != nil {
+			expStr = strconv.FormatUint(*expectedRev, 10)
+		}
+		curStr := "?"
+		if res.HasRevision {
+			curStr = strconv.FormatUint(res.PolicyRevision, 10)
+		}
+		res.Err = fmt.Errorf("policy_revision_conflict (expected=%s, current=%s): another actor modified runtime policy", expStr, curStr)
+		return res
+	}
+	if resp.StatusCode != http.StatusOK {
+		res.Err = fmt.Errorf("update_policy HTTP %d", resp.StatusCode)
+		return res
+	}
+	if decErr != nil {
+		res.Err = fmt.Errorf("decode update_policy response: %w", decErr)
+		return res
 	}
 	if ps := object(rec["proxy_speed"]); ps != nil {
 		gotAsync, okA := ps["async_warmup"].(bool)
 		gotLocal, okL := ps["local_fast_path"].(bool)
 		if okA && okL {
-			return gotAsync == asyncWarmup && gotLocal == localFastPath
+			res.HasProxySpeed = true
+			res.AsyncWarmup = gotAsync
+			res.LocalFastPath = gotLocal
+			if gotAsync != asyncWarmup || gotLocal != localFastPath {
+				res.Err = fmt.Errorf("update_policy mismatch: server returned async_warmup=%t local_fast_path=%t, want %t/%t", gotAsync, gotLocal, asyncWarmup, localFastPath)
+				return res
+			}
+			res.Applied = true
+			return res
 		}
 	}
-	return textValue(rec["status"]) == "ok"
+	if ep := object(rec["effective_policy"]); ep != nil {
+		gotAsync, okA := ep["async_warmup"].(bool)
+		gotLocal, okL := ep["local_fast_path"].(bool)
+		if okA && okL {
+			res.HasProxySpeed = true
+			res.AsyncWarmup = gotAsync
+			res.LocalFastPath = gotLocal
+			if gotAsync != asyncWarmup || gotLocal != localFastPath {
+				res.Err = fmt.Errorf("update_policy mismatch: effective_policy async_warmup=%t local_fast_path=%t, want %t/%t", gotAsync, gotLocal, asyncWarmup, localFastPath)
+				return res
+			}
+			res.Applied = true
+			return res
+		}
+	}
+	if textValue(rec["status"]) == "ok" {
+		res.Applied = true
+		return res
+	}
+	res.Err = fmt.Errorf("update_policy did not confirm ok status")
+	return res
 }
 
-func drainProxyWarmupQueue(client *http.Client, endpoint string, asyncWarmupActive bool, maxWait time.Duration) (bool, string, proxyE2EHealthSnapshot, bool) {
-	snap, ok := fetchProxyE2EHealth(client, endpoint)
+// clearProxyRuntimeCache invokes Babel's canonical POST /api/config {"action":"clear_cache"}
+// endpoint to isolate runtime caches across benchmark arms without modifying config on disk (R4-P2-08).
+func clearProxyRuntimeCache(client *http.Client, endpoint, authToken string, mgmtCounter *atomic.Int64) (bool, int, error) {
+	var buf bytes.Buffer
+	if err := writeRecord(&buf, Record{"action": "clear_cache"}); err != nil {
+		return false, 0, fmt.Errorf("encode clear_cache payload: %w", err)
+	}
+	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(endpoint, "/")+"/api/config", &buf)
+	if err != nil {
+		return false, 0, fmt.Errorf("build clear_cache request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	attachBabelAuthHeader(req, authToken)
+	countMgmtHTTP(mgmtCounter)
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, 0, fmt.Errorf("clear_cache transport error: %w", err)
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return false, 0, fmt.Errorf("read clear_cache response: %w", readErr)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return false, 0, fmt.Errorf("clear_cache HTTP %d", resp.StatusCode)
+	}
+	rec, decErr := DecodeRecord(raw)
+	if decErr != nil {
+		return false, 0, fmt.Errorf("decode clear_cache response: %w", decErr)
+	}
+	if textValue(rec["status"]) != "ok" {
+		return false, 0, fmt.Errorf("clear_cache status=%q, want ok", textValue(rec["status"]))
+	}
+	cleared, _ := integer(rec["cleared_entries"])
+	return true, int(cleared), nil
+}
+
+func drainProxyWarmupQueue(client *http.Client, endpoint string, asyncWarmupActive bool, maxWait time.Duration, mgmtCounter *atomic.Int64) (bool, string, proxyE2EHealthSnapshot, bool) {
+	snap, ok := fetchProxyE2EHealthCounted(client, endpoint, mgmtCounter)
 	if !ok {
 		return false, "healthz_unavailable", snap, false
 	}
@@ -1032,6 +1290,24 @@ func drainProxyWarmupQueue(client *http.Client, endpoint string, asyncWarmupActi
 		maxWait = 10 * time.Second
 	}
 	deadline := time.Now().Add(maxWait)
+	// R4-P2-11: Prefer single atomic warmup_outstanding counter (never transiently zero during dequeue->start).
+	if snap.HasWarmupOutstanding {
+		for {
+			if snap.WarmupOutstanding <= 0 {
+				return true, "warmup_outstanding_atomic", snap, true
+			}
+			if time.Now().After(deadline) {
+				return false, "warmup_outstanding_timeout", snap, true
+			}
+			time.Sleep(50 * time.Millisecond)
+			next, okNext := fetchProxyE2EHealthCounted(client, endpoint, mgmtCounter)
+			if !okNext {
+				return false, "healthz_unavailable", snap, false
+			}
+			snap = next
+		}
+	}
+	// Fallback for pre-R4 servers exposing separate warmup_in_flight / warmup_queue_depth counters.
 	if snap.HasWarmupQueueFields {
 		for {
 			if snap.WarmupInFlight <= 0 && snap.WarmupQueueDepth <= 0 {
@@ -1041,7 +1317,7 @@ func drainProxyWarmupQueue(client *http.Client, endpoint string, asyncWarmupActi
 				return false, "warmup_queue_timeout", snap, true
 			}
 			time.Sleep(50 * time.Millisecond)
-			next, okNext := fetchProxyE2EHealth(client, endpoint)
+			next, okNext := fetchProxyE2EHealthCounted(client, endpoint, mgmtCounter)
 			if !okNext {
 				return false, "healthz_unavailable", snap, false
 			}
@@ -1051,14 +1327,13 @@ func drainProxyWarmupQueue(client *http.Client, endpoint string, asyncWarmupActi
 	if !asyncWarmupActive {
 		return true, "sync_no_async_warmup", snap, true
 	}
-	// Pre-R3 server without explicit warmup_in_flight/warmup_queue_depth fields:
-	// wait briefly for compiler token totals to stabilize across consecutive snapshots.
+	// Pre-R3 server without explicit warmup counters: wait briefly for compiler token totals to stabilize.
 	quiesceDeadline := time.Now().Add(minDuration(3*time.Second, maxWait))
 	prevTokens := snap.CompilerTotalTokens
 	stableSince := time.Now()
 	for {
 		time.Sleep(100 * time.Millisecond)
-		next, okNext := fetchProxyE2EHealth(client, endpoint)
+		next, okNext := fetchProxyE2EHealthCounted(client, endpoint, mgmtCounter)
 		if !okNext {
 			return false, "healthz_unavailable", snap, false
 		}
@@ -1095,8 +1370,13 @@ func parseLedgerEntryRecord(em Record) *proxyLedgerEntrySnapshot {
 		Strategy:          strings.TrimSpace(textValue(em["strategy"])),
 		CompressionSource: strings.TrimSpace(textValue(em["compression_source"])),
 		ReasonCode:        strings.TrimSpace(textValue(em["reason_code"])),
+		PricingBasis:      strings.TrimSpace(textValue(em["pricing_basis"])),
 	}
 	e.CacheHit, _ = em["cache_hit"].(bool)
+	e.PricingAvailable, _ = em["pricing_available"].(bool)
+	if ps := object(em["pricing_snapshot"]); ps != nil {
+		e.PricingConfigured, _ = ps["configured"].(bool)
+	}
 	e.OriginalTokens, _ = integer(em["original_tokens"])
 	e.SentTokens, _ = integer(em["sent_tokens"])
 	e.SavedTokens, _ = integer(em["saved_tokens"])
@@ -1109,7 +1389,7 @@ func parseLedgerEntryRecord(em Record) *proxyLedgerEntrySnapshot {
 	return e
 }
 
-func fetchProxyRequestLedger(client *http.Client, endpoint, authToken, requestID string) (proxyRequestLedgerLookup, bool) {
+func fetchProxyRequestLedger(client *http.Client, endpoint, authToken, requestID string, mgmtCounter *atomic.Int64) (proxyRequestLedgerLookup, bool) {
 	var out proxyRequestLedgerLookup
 	requestID = strings.TrimSpace(requestID)
 	if requestID == "" {
@@ -1123,6 +1403,7 @@ func fetchProxyRequestLedger(client *http.Client, endpoint, authToken, requestID
 			return out, false
 		}
 		attachBabelAuthHeader(req, authToken)
+		countMgmtHTTP(mgmtCounter)
 		resp, err := client.Do(req)
 		if err != nil {
 			return out, false
@@ -1157,6 +1438,7 @@ func fetchProxyRequestLedger(client *http.Client, endpoint, authToken, requestID
 		}
 		out.Found = true
 		out.Entry = parseLedgerEntryRecord(object(rec["entry"]))
+		var hasExplicitCompKnown, hasExplicitValKnown bool
 		if op := object(rec["operating_cost"]); op != nil {
 			out.CompilerInputTokens, _ = integer(op["compiler_input_tokens"])
 			out.CompilerOutputTokens, _ = integer(op["compiler_output_tokens"])
@@ -1165,6 +1447,19 @@ func fetchProxyRequestLedger(client *http.Client, endpoint, authToken, requestID
 			out.CompilerCostUSD, _ = reportNumber(op["compiler_cost_usd"])
 			out.ValidatorCostUSD, _ = reportNumber(op["validator_cost_usd"])
 			out.TotalOperatingCostUSD, _ = reportNumber(op["total_operating_cost_usd"])
+			if v, ok := op["compiler_cost_known"].(bool); ok {
+				out.CompilerCostKnown = v
+				hasExplicitCompKnown = true
+			}
+			if v, ok := op["validator_cost_known"].(bool); ok {
+				out.ValidatorCostKnown = v
+				hasExplicitValKnown = true
+			}
+			if cb := object(op["cost_breakdown"]); cb != nil {
+				if v, ok := reportNumber(cb["async_warmup_usd"]); ok && v > 0 {
+					out.AsyncWarmupOperatingCostUSD = v
+				}
+			}
 		} else if out.Entry != nil {
 			out.CompilerInputTokens = out.Entry.CompilerInputTokens
 			out.CompilerOutputTokens = out.Entry.CompilerOutputTokens
@@ -1174,30 +1469,85 @@ func fetchProxyRequestLedger(client *http.Client, endpoint, authToken, requestID
 			out.ValidatorCostUSD = out.Entry.ValidatorCostUSD
 			out.TotalOperatingCostUSD = out.CompilerCostUSD + out.ValidatorCostUSD
 		}
-		// If operating_cost tokens were zero, fall back to summing model_calls if populated.
-		if out.CompilerInputTokens == 0 && out.CompilerOutputTokens == 0 && out.ValidatorInputTokens == 0 && out.ValidatorOutputTokens == 0 {
-			for _, rawCall := range array(rec["model_calls"]) {
-				cm := object(rawCall)
-				if cm == nil {
-					continue
+		out.HasExplicitCostKnownFlags = hasExplicitCompKnown && hasExplicitValKnown
+
+		modelCalls := array(rec["model_calls"])
+		sumFromCalls := out.CompilerInputTokens == 0 && out.CompilerOutputTokens == 0 && out.ValidatorInputTokens == 0 && out.ValidatorOutputTokens == 0
+		compCallsCount, valCallsCount := 0, 0
+		allCompCallsKnown, allValCallsKnown := true, true
+		for _, rawCall := range modelCalls {
+			cm := object(rawCall)
+			if cm == nil {
+				continue
+			}
+			purpose := strings.ToLower(strings.TrimSpace(textValue(cm["purpose"])))
+			inTok, _ := integer(cm["input_tokens"])
+			outTok, _ := integer(cm["output_tokens"])
+			costUSD, _ := reportNumber(cm["cost_usd"])
+			pricingObj := object(cm["pricing"])
+			pricingCfgd := false
+			if pricingObj != nil {
+				pricingCfgd, _ = pricingObj["configured"].(bool)
+			}
+			callKnown := costUSD > 0 || pricingCfgd || isKnownPricingBasis(textValue(cm["pricing_basis"]))
+			if purpose == "async_warmup" {
+				out.AsyncWarmupCompilerInTokens += inTok
+				out.AsyncWarmupCompilerOutTokens += outTok
+				if out.AsyncWarmupOperatingCostUSD == 0 && costUSD > 0 {
+					out.AsyncWarmupOperatingCostUSD += costUSD
 				}
-				purpose := strings.ToLower(strings.TrimSpace(textValue(cm["purpose"])))
-				inTok, _ := integer(cm["input_tokens"])
-				outTok, _ := integer(cm["output_tokens"])
-				costUSD, _ := reportNumber(cm["cost_usd"])
-				switch purpose {
-				case "validator", "reader":
+			}
+			switch purpose {
+			case "validator", "reader":
+				valCallsCount++
+				if !callKnown {
+					allValCallsKnown = false
+				}
+				if sumFromCalls {
 					out.ValidatorInputTokens += inTok
 					out.ValidatorOutputTokens += outTok
 					out.ValidatorCostUSD += costUSD
-				default:
+				}
+			default:
+				compCallsCount++
+				if !callKnown {
+					allCompCallsKnown = false
+				}
+				if sumFromCalls {
 					out.CompilerInputTokens += inTok
 					out.CompilerOutputTokens += outTok
 					out.CompilerCostUSD += costUSD
 				}
 			}
-			if out.TotalOperatingCostUSD == 0 {
-				out.TotalOperatingCostUSD = out.CompilerCostUSD + out.ValidatorCostUSD
+		}
+		if sumFromCalls && out.TotalOperatingCostUSD == 0 {
+			out.TotalOperatingCostUSD = out.CompilerCostUSD + out.ValidatorCostUSD
+		}
+
+		// R4-P2-10: Distinguish observed $0.00 (known pricing or zero calls) from unpriced calls.
+		entryKnown := out.Entry != nil && (out.Entry.PricingAvailable || out.Entry.PricingConfigured || isKnownPricingBasis(out.Entry.PricingBasis))
+		if !hasExplicitCompKnown {
+			switch {
+			case out.CompilerInputTokens == 0 && out.CompilerOutputTokens == 0:
+				out.CompilerCostKnown = true
+			case compCallsCount > 0:
+				out.CompilerCostKnown = allCompCallsKnown
+			case out.CompilerCostUSD > 0 || entryKnown:
+				out.CompilerCostKnown = true
+			default:
+				out.CompilerCostKnown = false
+			}
+		}
+		if !hasExplicitValKnown {
+			switch {
+			case out.ValidatorInputTokens == 0 && out.ValidatorOutputTokens == 0:
+				out.ValidatorCostKnown = true
+			case valCallsCount > 0:
+				out.ValidatorCostKnown = allValCallsKnown
+			case out.ValidatorCostUSD > 0 || entryKnown:
+				out.ValidatorCostKnown = true
+			default:
+				out.ValidatorCostKnown = false
 			}
 		}
 		return out, true
@@ -1205,12 +1555,13 @@ func fetchProxyRequestLedger(client *http.Client, endpoint, authToken, requestID
 	return out, false
 }
 
-func fetchProxyRecentLedgerEntries(client *http.Client, endpoint, authToken string) (map[string]*proxyLedgerEntrySnapshot, bool) {
+func fetchProxyRecentLedgerEntries(client *http.Client, endpoint, authToken string, mgmtCounter *atomic.Int64) (map[string]*proxyLedgerEntrySnapshot, bool) {
 	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(endpoint, "/")+"/api/ledger?range=1h&limit=200", nil)
 	if err != nil {
 		return nil, false
 	}
 	attachBabelAuthHeader(req, authToken)
+	countMgmtHTTP(mgmtCounter)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, false
@@ -1233,18 +1584,6 @@ func fetchProxyRecentLedgerEntries(client *http.Client, endpoint, authToken stri
 		}
 	}
 	return out, true
-}
-
-func distributeInt64(total int64, count, idx int) int {
-	if total <= 0 || count <= 0 || idx < 0 || idx >= count {
-		return 0
-	}
-	base := total / int64(count)
-	rem := total % int64(count)
-	if int64(idx) < rem {
-		return int(base + 1)
-	}
-	return int(base)
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -1278,10 +1617,10 @@ func isLLMStrategyName(s string) bool {
 
 // RunBenchmarkProxyE2E routes benchmark cases directly through real Babel transparent
 // proxy endpoints (/v1/chat/completions, /v1/messages, /v1/responses), running arms in
-// isolated phases (A -> B -> C -> D) with explicit warmup-drain boundaries, per-request
-// & per-arm operating-cost correlation, full-request token accounting, and per-arm
-// execution-contract verification (A-P2-08, A-P2-09, A-P2-10).
-func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, cases []BenchmarkCase, datasetSHA string, arms []string, writer io.Writer) (BenchmarkRunSummary, error) {
+// isolated phases (A -> B -> C -> D) with safe CAS runtime-policy handling, explicit
+// warmup-drain boundaries, optional cache isolation, per-request & arm-level operating-cost
+// attribution, full-request token accounting, and strict per-arm contract verification.
+func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, cases []BenchmarkCase, datasetSHA string, arms []string, writer io.Writer) (summary BenchmarkRunSummary, retErr error) {
 	started := time.Now()
 	tc, err := NewBenchmarkTokenCounter(o.tokenEncoding)
 	if err != nil {
@@ -1293,36 +1632,40 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 	}
 
 	manifest := Record{
-		"record_type":             "manifest",
-		"format_version":          1,
-		"started_at_utc":          time.Now().UTC().Format(time.RFC3339Nano),
-		"operation":               "benchmark_live_proxy_e2e",
-		"benchmark_mode":          BenchmarkModeProxyE2E,
-		"dataset_version":         reviewSummary.DatasetVersion,
-		"dataset_sha256":          datasetSHA,
-		"semantic_fidelity_mode":  SemanticModeLiveUpstreamModel,
-		"live_semantic_evaluated": true,
-		"endpoint":                o.endpoint,
-		"profile":                 o.profile,
-		"local_profile":           o.localProfile,
-		"consumer_endpoint":       upstreamBase,
-		"consumer_model":          o.consumerModel,
-		"consumer_key_env":        o.consumerKeyEnv,
-		"proxy_protocol":          o.proxyProtocol,
-		"stream":                  o.stream,
-		"token_encoding":          tc.Encoding(),
-		"arms_requested":          arms,
-		"cases_total":             len(cases),
-		"concurrency":             o.concurrency,
-		"max_requests":            o.maxRequests,
-		"pricing_snapshot":        o.pricing,
-		"human_review_coverage":   reviewSummary,
+		"record_type":                   "manifest",
+		"format_version":                1,
+		"started_at_utc":                time.Now().UTC().Format(time.RFC3339Nano),
+		"operation":                     "benchmark_live_proxy_e2e",
+		"benchmark_mode":                BenchmarkModeProxyE2E,
+		"dataset_version":               reviewSummary.DatasetVersion,
+		"dataset_sha256":                datasetSHA,
+		"semantic_fidelity_mode":        SemanticModeLiveUpstreamModel,
+		"live_semantic_evaluated":       true,
+		"endpoint":                      o.endpoint,
+		"profile":                       o.profile,
+		"local_profile":                 o.localProfile,
+		"consumer_endpoint":             upstreamBase,
+		"consumer_model":                o.consumerModel,
+		"consumer_key_env":              o.consumerKeyEnv,
+		"proxy_protocol":                o.proxyProtocol,
+		"stream":                        o.stream,
+		"allow_runtime_policy_mutation": o.allowRuntimePolicyMutation,
+		"isolate_arm_cache":             o.isolateArmCache,
+		"token_encoding":                tc.Encoding(),
+		"arms_requested":                arms,
+		"cases_total":                   len(cases),
+		"concurrency":                   o.concurrency,
+		"max_requests":                  o.maxRequests,
+		"max_requests_scope":            "workload_http_requests",
+		"pricing_snapshot":              o.pricing,
+		"human_review_coverage":         reviewSummary,
 	}
 	if err := writeRecord(writer, manifest); err != nil {
 		return BenchmarkRunSummary{}, err
 	}
 
 	var requestsUsed atomic.Int64
+	var mgmtRequests atomic.Int64
 	var skippedBudget atomic.Int64
 	reserveRequest := func() bool {
 		for {
@@ -1341,20 +1684,89 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 
 	authToken := strings.TrimSpace(os.Getenv("BABEL_AUTH_TOKEN"))
 
-	beforeAllHealth, hasBeforeAllHealth := fetchProxyE2EHealth(client, o.endpoint)
+	beforeAllHealth, hasBeforeAllHealth := fetchProxyE2EHealthCounted(client, o.endpoint, &mgmtRequests)
 	var fallbackHealthPtr *proxyE2EHealthSnapshot
 	if hasBeforeAllHealth {
 		fallbackHealthPtr = &beforeAllHealth
 	}
-	cfgSnap := fetchProxyServerConfig(client, o.endpoint, authToken, fallbackHealthPtr)
+	cfgSnap := fetchProxyServerConfig(client, o.endpoint, authToken, fallbackHealthPtr, &mgmtRequests)
 
 	hasOrigPolicy := cfgSnap.HasPolicy
 	origAsyncWarmup := cfgSnap.AsyncWarmup
 	origLocalFastPath := cfgSnap.LocalFastPath
+	hasOrigPolicyRev := cfgSnap.HasPolicyRevision
+	origPolicyRev := cfgSnap.PolicyRevision
+
 	policyMutated := false
+	policyMutationRefused := false
+	hasMutatedPolicyRev := false
+	mutatedPolicyRev := uint64(0)
+
+	// R4-P1-01: Safe CAS restoration helper. Never overwrites a concurrent operator's
+	// newer policy_revision, verifies restoration succeeded, and always propagates errors.
+	restoreRuntimePolicy := func(reason string, observedHealth *proxyE2EHealthSnapshot) error {
+		if !policyMutated {
+			return nil
+		}
+		if !hasOrigPolicy {
+			return fmt.Errorf("cannot restore proxy runtime policy (%s): original policy was never observed", reason)
+		}
+		if hasMutatedPolicyRev {
+			var revSnap proxyE2EHealthSnapshot
+			var okRevSnap bool
+			if observedHealth != nil && observedHealth.HasPolicyRevision {
+				revSnap = *observedHealth
+				okRevSnap = true
+			} else {
+				revSnap, okRevSnap = fetchProxyE2EHealthCounted(client, o.endpoint, &mgmtRequests)
+			}
+			if okRevSnap && revSnap.HasPolicyRevision && revSnap.PolicyRevision != mutatedPolicyRev {
+				policyMutated = false
+				return fmt.Errorf("runtime policy restoration aborted (%s): policy_revision_conflict (expected=%d, current=%d); preserved newer operator policy", reason, mutatedPolicyRev, revSnap.PolicyRevision)
+			}
+		}
+		var expectedRevPtr *uint64
+		if hasMutatedPolicyRev {
+			rev := mutatedPolicyRev
+			expectedRevPtr = &rev
+		}
+		res := updateProxyRuntimePolicy(client, o.endpoint, authToken, origAsyncWarmup, origLocalFastPath, expectedRevPtr, &mgmtRequests)
+		if res.Conflict {
+			policyMutated = false
+			return fmt.Errorf("runtime policy restoration aborted (%s): %w", reason, res.Err)
+		}
+		if !res.Applied {
+			return fmt.Errorf("runtime policy restoration failed (%s): %w", reason, res.Err)
+		}
+		// Confirm restored state matches original when POST /api/logs didn't echo proxy_speed.
+		if !res.HasProxySpeed {
+			verifySnap, okVerify := fetchProxyE2EHealthCounted(client, o.endpoint, &mgmtRequests)
+			if !okVerify || !verifySnap.HasProxySpeed || verifySnap.AsyncWarmup != origAsyncWarmup || verifySnap.LocalFastPath != origLocalFastPath {
+				return fmt.Errorf("runtime policy restoration unconfirmed (%s): failed to confirm original async_warmup=%t local_fast_path=%t", reason, origAsyncWarmup, origLocalFastPath)
+			}
+			if verifySnap.HasPolicyRevision {
+				origPolicyRev = verifySnap.PolicyRevision
+				hasOrigPolicyRev = true
+			}
+		}
+		policyMutated = false
+		hasMutatedPolicyRev = false
+		if res.HasRevision {
+			origPolicyRev = res.PolicyRevision
+			hasOrigPolicyRev = true
+		}
+		return nil
+	}
+
 	defer func() {
-		if policyMutated && hasOrigPolicy {
-			_ = updateProxyRuntimePolicy(client, o.endpoint, authToken, origAsyncWarmup, origLocalFastPath)
+		if policyMutated {
+			if rErr := restoreRuntimePolicy("deferred_cleanup", nil); rErr != nil {
+				if retErr == nil {
+					retErr = rErr
+				} else {
+					retErr = fmt.Errorf("%w; %v", retErr, rErr)
+				}
+			}
 		}
 	}()
 
@@ -1430,33 +1842,56 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 		armCDProfile = cfgSnap.ActiveProfile
 	}
 
-	type armAsyncWarmupMeta struct {
+	type armResidualMeta struct {
+		compIn     int64
+		compOut    int64
+		valIn      int64
+		valOut     int64
+		compUSD    float64
+		valUSD     float64
+		disclosure string
+	}
+	type armReqAsyncMeta struct {
 		compIn  int64
 		compOut int64
-		valIn   int64
-		valOut  int64
 		costUSD float64
 	}
 	armContracts := make(map[string]ProxyE2EArmContract, len(arms))
-	armAsyncMeta := make(map[string]armAsyncWarmupMeta, len(arms))
+	armResiduals := make(map[string]armResidualMeta, len(arms))
+	armReqAsync := make(map[string]armReqAsyncMeta, len(arms))
+
+	cacheIsolationRequested := o.isolateArmCache
+	cacheIsolationAllSucceeded := cacheIsolationRequested
 
 	compileBudgetStr := "30s"
 	if o.timeout > 0 && o.timeout < 30*time.Second {
 		compileBudgetStr = o.timeout.String()
 	}
 
+	type armCaseHTTPMeta struct {
+		babelStatus string
+		hdrReqOrig  int
+		hdrReqSent  int
+		hdrSaved    int
+		parsed      parsedProxyE2EResponse
+	}
+
 	for _, arm := range execOrder {
 		contract := ProxyE2EArmContract{Arm: arm}
 		var (
-			armProfileName       string
-			armProfileInfo       proxyServerProfileInfo
-			armProfileFound      bool
-			curPolicyVerified    bool
-			curPolicyAsyncWarmup bool
-			curPolicyLocalFast   bool
-			restorePolicyAfter   bool
-			prevAsyncForRestore  bool
-			prevLocalForRestore  bool
+			armProfileName              string
+			armProfileInfo              proxyServerProfileInfo
+			armProfileFound             bool
+			curPolicyVerified           bool
+			curPolicyAsyncWarmup        bool
+			curPolicyLocalFast          bool
+			curProxyMode                string
+			curPolicyRev                uint64
+			hasCurPolicyRev             bool
+			restorePolicyAfter          bool
+			policyMutationRefusedReason string
+			policyMutationErrReason     string
+			armCacheClearErr            error
 		)
 
 		switch arm {
@@ -1501,45 +1936,110 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 			}
 		}
 
-		// Drain any prior background warmup before establishing arm policy & baseline snapshot.
-		_, _, preHealth, hasPreHealth := drainProxyWarmupQueue(client, o.endpoint, origAsyncWarmup, minDuration(15*time.Second, o.timeout))
+		// R4-P2-11: Check pre-arm warmup drain boundary explicitly (never discard drain result).
+		preDrained, preDrainMethod, preHealth, hasPreHealth := drainProxyWarmupQueue(client, o.endpoint, origAsyncWarmup, minDuration(15*time.Second, o.timeout), &mgmtRequests)
+		contract.PreArmWarmupDrained = preDrained
+		contract.PreArmWarmupDrainMethod = preDrainMethod
+
 		if hasPreHealth && preHealth.HasProxySpeed {
 			curPolicyVerified = true
 			curPolicyAsyncWarmup = preHealth.AsyncWarmup
 			curPolicyLocalFast = preHealth.LocalFastPath
+			curProxyMode = preHealth.ProxyMode
 		} else if cfgSnap.HasPolicy {
 			curPolicyVerified = true
 			curPolicyAsyncWarmup = cfgSnap.AsyncWarmup
 			curPolicyLocalFast = cfgSnap.LocalFastPath
+			curProxyMode = cfgSnap.ProxyMode
+		}
+		if curProxyMode == "" {
+			curProxyMode = cfgSnap.ProxyMode
+		}
+		contract.ProxyMode = curProxyMode
+
+		if hasPreHealth && preHealth.HasPolicyRevision {
+			curPolicyRev = preHealth.PolicyRevision
+			hasCurPolicyRev = true
+		} else if hasOrigPolicyRev {
+			curPolicyRev = origPolicyRev
+			hasCurPolicyRev = true
 		}
 
-		// Establish distinct per-arm runtime policies without touching babel.config.json on disk.
-		if arm == "C" {
-			if curPolicyVerified && (curPolicyAsyncWarmup || curPolicyLocalFast) {
-				prevAsyncForRestore = curPolicyAsyncWarmup
-				prevLocalForRestore = curPolicyLocalFast
-				if updateProxyRuntimePolicy(client, o.endpoint, authToken, false, false) {
-					policyMutated = true
-					restorePolicyAfter = true
-					curPolicyAsyncWarmup = false
-					curPolicyLocalFast = false
+		// R4-P2-08: Optional explicit cache isolation between arms via canonical clear_cache action.
+		if cacheIsolationRequested && arm != "A" {
+			cleared, _, clearErr := clearProxyRuntimeCache(client, o.endpoint, authToken, &mgmtRequests)
+			contract.CacheClearedBeforeArm = cleared
+			if !cleared {
+				cacheIsolationAllSucceeded = false
+				armCacheClearErr = clearErr
+			}
+		}
+
+		// R4-P1-01: Safely adjust global runtime policy ONLY when original policy was observed
+		// AND the operator explicitly opted in via --allow-runtime-policy-mutation.
+		tryMutatePolicy := func(wantAsync, wantLocal bool) error {
+			if !hasOrigPolicy {
+				policyMutationRefused = true
+				policyMutationRefusedReason = "cannot mutate global proxy runtime policy: original runtime policy could not be observed"
+				return nil
+			}
+			if !o.allowRuntimePolicyMutation {
+				policyMutationRefused = true
+				policyMutationRefusedReason = "refused global runtime policy mutation on shared instance without explicit --allow-runtime-policy-mutation"
+				return nil
+			}
+			var expectedRevPtr *uint64
+			if hasCurPolicyRev {
+				rev := curPolicyRev
+				expectedRevPtr = &rev
+			}
+			res := updateProxyRuntimePolicy(client, o.endpoint, authToken, wantAsync, wantLocal, expectedRevPtr, &mgmtRequests)
+			if res.Conflict {
+				return fmt.Errorf("arm %s runtime policy update aborted: %w", arm, res.Err)
+			}
+			if !res.Applied {
+				if res.Err != nil {
+					policyMutationErrReason = res.Err.Error()
+				} else {
+					policyMutationErrReason = "update_policy failed"
 				}
-			} else if !curPolicyVerified {
-				if updateProxyRuntimePolicy(client, o.endpoint, authToken, false, false) {
-					policyMutated = true
-					curPolicyVerified = true
-					curPolicyAsyncWarmup = false
-					curPolicyLocalFast = false
+				return nil
+			}
+			policyMutated = true
+			restorePolicyAfter = true
+			curPolicyVerified = true
+			curPolicyAsyncWarmup = wantAsync
+			curPolicyLocalFast = wantLocal
+			if res.HasRevision {
+				hasMutatedPolicyRev = true
+				mutatedPolicyRev = res.PolicyRevision
+				curPolicyRev = res.PolicyRevision
+				hasCurPolicyRev = true
+			} else {
+				if hAfter, okH := fetchProxyE2EHealthCounted(client, o.endpoint, &mgmtRequests); okH && hAfter.HasPolicyRevision {
+					hasMutatedPolicyRev = true
+					mutatedPolicyRev = hAfter.PolicyRevision
+					curPolicyRev = hAfter.PolicyRevision
+					hasCurPolicyRev = true
 				}
 			}
-		} else if arm == "D" && curPolicyVerified && !curPolicyLocalFast {
-			prevAsyncForRestore = curPolicyAsyncWarmup
-			prevLocalForRestore = curPolicyLocalFast
-			if updateProxyRuntimePolicy(client, o.endpoint, authToken, true, true) {
-				policyMutated = true
-				restorePolicyAfter = true
-				curPolicyAsyncWarmup = true
-				curPolicyLocalFast = true
+			return nil
+		}
+
+		if arm == "C" {
+			if !hasOrigPolicy {
+				policyMutationRefused = true
+				policyMutationRefusedReason = "cannot mutate global proxy runtime policy: original runtime policy could not be observed"
+			} else if curPolicyVerified && (curPolicyAsyncWarmup || curPolicyLocalFast) {
+				if mutErr := tryMutatePolicy(false, false); mutErr != nil {
+					return BenchmarkRunSummary{}, mutErr
+				}
+			}
+		} else if arm == "D" {
+			if curPolicyVerified && (!curPolicyAsyncWarmup || !curPolicyLocalFast) {
+				if mutErr := tryMutatePolicy(true, true); mutErr != nil {
+					return BenchmarkRunSummary{}, mutErr
+				}
 			}
 		}
 		if curPolicyVerified {
@@ -1547,10 +2047,11 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 			contract.PolicyLocalFastPath = boolPtr(curPolicyLocalFast)
 		}
 
-		beforeArmHealth, hasBeforeArmHealth := fetchProxyE2EHealth(client, o.endpoint)
-		beforeLedgerEntries, hasBeforeLedger := fetchProxyRecentLedgerEntries(client, o.endpoint, authToken)
+		beforeArmHealth, hasBeforeArmHealth := fetchProxyE2EHealthCounted(client, o.endpoint, &mgmtRequests)
+		beforeLedgerEntries, hasBeforeLedger := fetchProxyRecentLedgerEntries(client, o.endpoint, authToken, &mgmtRequests)
 
 		armObsList := make([]BenchmarkArmObservation, len(cases))
+		armCaseMeta := make([]armCaseHTTPMeta, len(cases))
 		evalCaseForArm := func(idx int) {
 			pc := prepared[idx]
 			c := pc.c
@@ -1699,20 +2200,123 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 				return
 			}
 
-			// Correlate per-request ledger record & model-call expenditure when X-Babel-Request-Id is present.
+			armCaseMeta[idx] = armCaseHTTPMeta{
+				babelStatus: babelStatus,
+				hdrReqOrig:  hdrReqOrig,
+				hdrReqSent:  hdrReqSent,
+				hdrSaved:    hdrSaved,
+				parsed:      parsed,
+			}
+			armObsList[idx] = armObs
+		}
+
+		if o.concurrency <= 1 || len(cases) <= 1 {
+			for i := range cases {
+				evalCaseForArm(i)
+			}
+		} else {
+			workers := o.concurrency
+			if workers > len(cases) {
+				workers = len(cases)
+			}
+			jobs := make(chan int, len(cases))
+			for i := range cases {
+				jobs <- i
+			}
+			close(jobs)
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for w := 0; w < workers; w++ {
+				go func() {
+					defer wg.Done()
+					for idx := range jobs {
+						evalCaseForArm(idx)
+					}
+				}()
+			}
+			wg.Wait()
+		}
+
+		// Establish explicit post-arm warmup-drain boundary before restoring policy and reading ledger deltas.
+		armAsyncActive := curPolicyAsyncWarmup && arm != "A" && arm != "B"
+		postDrained, postDrainMethod, afterArmHealth, hasAfterArmHealth := drainProxyWarmupQueue(client, o.endpoint, armAsyncActive, minDuration(30*time.Second, o.timeout), &mgmtRequests)
+		contract.WarmupDrained = preDrained && postDrained
+		contract.WarmupDrainMethod = postDrainMethod
+
+		// R4-P1-01: Restore runtime policy immediately after completing a temporarily adjusted arm,
+		// verifying restoration and failing the benchmark if restoration fails or hits a CAS conflict.
+		if restorePolicyAfter {
+			var healthForRev *proxyE2EHealthSnapshot
+			if hasAfterArmHealth {
+				healthForRev = &afterArmHealth
+			}
+			if rErr := restoreRuntimePolicy("post_arm_"+arm, healthForRev); rErr != nil {
+				return BenchmarkRunSummary{}, rErr
+			}
+		}
+
+		// Correlate per-request ledger records AFTER post-arm warmup drain so originating-RequestID
+		// async warmup calls (R4-P2-11) are directly attributed to their triggering case.
+		var reqAsyncMeta armReqAsyncMeta
+		correlatedLedgerCount := 0
+		correlatedCostKnownCount := 0
+		for idx := range cases {
+			armObs := armObsList[idx]
+			if armObs.SkippedByBudget || strings.TrimSpace(armObs.Error) != "" {
+				continue
+			}
+			pc := prepared[idx]
+			c := pc.c
+			meta := armCaseMeta[idx]
+			hdrReqOrig := meta.hdrReqOrig
+			hdrReqSent := meta.hdrReqSent
+			hdrSaved := meta.hdrSaved
+			babelStatus := meta.babelStatus
+			parsed := meta.parsed
+
 			var reqLedger proxyRequestLedgerLookup
 			hasReqLedger := false
 			if armObs.ProxyRequestID != "" {
-				reqLedger, hasReqLedger = fetchProxyRequestLedger(client, o.endpoint, authToken, armObs.ProxyRequestID)
+				reqLedger, hasReqLedger = fetchProxyRequestLedger(client, o.endpoint, authToken, armObs.ProxyRequestID, &mgmtRequests)
 			}
 			if hasReqLedger {
+				// R4-P2-12: Reject any correlated request ledger entry whose final outcome is failed/canceled.
+				if reqLedger.Entry != nil {
+					outcomeLower := strings.ToLower(strings.TrimSpace(reqLedger.Entry.Outcome))
+					if outcomeLower == "upstream_error" || outcomeLower == "canceled" || outcomeLower == "cancelled" {
+						errCode := "proxy_ledger_" + outcomeLower
+						armObs.Error = errCode
+						armObs.Grade = CaseArmGrade{
+							ConstraintsTotal: len(c.Rubric.Constraints),
+							LiteralsTotal:    len(c.Rubric.RequiredLiterals),
+							NumbersTotal:     len(c.Rubric.RequiredNumbers),
+							HasToolCheck:     c.Rubric.ExpectedTool != nil,
+							FailureReasons:   []string{errCode},
+						}
+						armObsList[idx] = armObs
+						continue
+					}
+				}
+				correlatedLedgerCount++
 				armObs.CompilerInputTokens = int(reqLedger.CompilerInputTokens)
 				armObs.CompilerOutputTokens = int(reqLedger.CompilerOutputTokens)
 				armObs.ValidatorInputTokens = int(reqLedger.ValidatorInputTokens)
 				armObs.ValidatorOutputTokens = int(reqLedger.ValidatorOutputTokens)
 				armObs.ObservedCompilerCostUSD = reqLedger.CompilerCostUSD
+				armObs.ObservedCompilerCostKnown = reqLedger.CompilerCostKnown
 				armObs.ObservedValidatorCostUSD = reqLedger.ValidatorCostUSD
-				armObs.OperatingCostObserved = true
+				armObs.ObservedValidatorCostKnown = reqLedger.ValidatorCostKnown
+				// R4-P2-10: Mark operating cost observed ONLY when pricing metadata was actually observed.
+				armObs.OperatingCostObserved = reqLedger.CompilerCostKnown && reqLedger.ValidatorCostKnown
+				if armObs.OperatingCostObserved {
+					correlatedCostKnownCount++
+					armObs.OperatingCostBasis = OperatingCostBasisRequestLedger
+				} else {
+					armObs.OperatingCostBasis = OperatingCostBasisMixedEstimate
+				}
+				reqAsyncMeta.compIn += reqLedger.AsyncWarmupCompilerInTokens
+				reqAsyncMeta.compOut += reqLedger.AsyncWarmupCompilerOutTokens
+				reqAsyncMeta.costUSD += reqLedger.AsyncWarmupOperatingCostUSD
 				if reqLedger.Entry != nil {
 					if reqLedger.Entry.Strategy != "" {
 						armObs.ObservedStrategy = reqLedger.Entry.Strategy
@@ -1846,55 +2450,20 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 
 			armObsList[idx] = armObs
 		}
-
-		if o.concurrency <= 1 || len(cases) <= 1 {
-			for i := range cases {
-				evalCaseForArm(i)
-			}
-		} else {
-			workers := o.concurrency
-			if workers > len(cases) {
-				workers = len(cases)
-			}
-			jobs := make(chan int, len(cases))
-			for i := range cases {
-				jobs <- i
-			}
-			close(jobs)
-			var wg sync.WaitGroup
-			wg.Add(workers)
-			for w := 0; w < workers; w++ {
-				go func() {
-					defer wg.Done()
-					for idx := range jobs {
-						evalCaseForArm(idx)
-					}
-				}()
-			}
-			wg.Wait()
-		}
-
-		// Establish explicit warmup-drain boundary at end of arm before capturing telemetry deltas.
-		armAsyncActive := curPolicyAsyncWarmup && arm != "A" && arm != "B"
-		drained, drainMethod, afterArmHealth, hasAfterArmHealth := drainProxyWarmupQueue(client, o.endpoint, armAsyncActive, minDuration(30*time.Second, o.timeout))
-		contract.WarmupDrained = drained
-		contract.WarmupDrainMethod = drainMethod
-
-		// Restore server runtime policy immediately after completing a temporarily adjusted arm.
-		if restorePolicyAfter {
-			_ = updateProxyRuntimePolicy(client, o.endpoint, authToken, prevAsyncForRestore, prevLocalForRestore)
+		if reqAsyncMeta.compIn > 0 || reqAsyncMeta.compOut > 0 || reqAsyncMeta.costUSD > 0 {
+			armReqAsync[arm] = reqAsyncMeta
 		}
 
 		// Pre-R3 fallback: if X-Babel-Request-Id header was absent, diff new /api/ledger recent_entries
 		// to recover exact production strategy names (local_fast / tool_distill / llm_compile / cache_hit).
 		var newLedgerStrategies []string
 		if hasBeforeLedger {
-			if afterLedgerEntries, okAfterLedger := fetchProxyRecentLedgerEntries(client, o.endpoint, authToken); okAfterLedger {
+			if afterLedgerEntries, okAfterLedger := fetchProxyRecentLedgerEntries(client, o.endpoint, authToken, &mgmtRequests); okAfterLedger {
 				for reqID, entry := range afterLedgerEntries {
 					if _, existed := beforeLedgerEntries[reqID]; existed {
 						continue
 					}
-					if entry != nil && entry.Strategy != "" && entry.Outcome != "upstream_error" && entry.Outcome != "canceled" {
+					if entry != nil && entry.Strategy != "" && entry.Outcome != "upstream_error" && entry.Outcome != "canceled" && entry.Outcome != "cancelled" {
 						newLedgerStrategies = append(newLedgerStrategies, entry.Strategy)
 					}
 				}
@@ -1903,27 +2472,23 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 		}
 
 		completedIdx := make([]int, 0, len(cases))
-		correlatedCount := 0
 		var sumReqCompIn, sumReqCompOut, sumReqValIn, sumReqValOut int64
 		var sumReqCompUSD, sumReqValUSD float64
 		for i := range armObsList {
 			if isCompletedArmObservation(armObsList[i], true) {
 				completedIdx = append(completedIdx, i)
-				if armObsList[i].OperatingCostObserved {
-					correlatedCount++
-					sumReqCompIn += int64(armObsList[i].CompilerInputTokens)
-					sumReqCompOut += int64(armObsList[i].CompilerOutputTokens)
-					sumReqValIn += int64(armObsList[i].ValidatorInputTokens)
-					sumReqValOut += int64(armObsList[i].ValidatorOutputTokens)
-					sumReqCompUSD += armObsList[i].ObservedCompilerCostUSD
-					sumReqValUSD += armObsList[i].ObservedValidatorCostUSD
-				}
+				sumReqCompIn += int64(armObsList[i].CompilerInputTokens)
+				sumReqCompOut += int64(armObsList[i].CompilerOutputTokens)
+				sumReqValIn += int64(armObsList[i].ValidatorInputTokens)
+				sumReqValOut += int64(armObsList[i].ValidatorOutputTokens)
+				sumReqCompUSD += armObsList[i].ObservedCompilerCostUSD
+				sumReqValUSD += armObsList[i].ObservedValidatorCostUSD
 			}
 		}
 
 		// If per-request ledger correlation wasn't available (pre-R3 server without X-Babel-Request-Id),
 		// attach observed strategy names from new ledger entries when counts match cleanly.
-		if correlatedCount == 0 && len(newLedgerStrategies) > 0 && len(newLedgerStrategies) == len(completedIdx) {
+		if correlatedLedgerCount == 0 && len(newLedgerStrategies) > 0 && len(newLedgerStrategies) == len(completedIdx) {
 			for k, idx := range completedIdx {
 				armObsList[idx].ObservedStrategy = newLedgerStrategies[k]
 				if newLedgerStrategies[k] == "cache_hit" {
@@ -1932,7 +2497,7 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 			}
 		}
 
-		hasArmHealthDelta := hasBeforeArmHealth && hasAfterArmHealth && beforeArmHealth.HasROI && afterArmHealth.HasROI && drained
+		hasArmHealthDelta := hasBeforeArmHealth && hasAfterArmHealth && beforeArmHealth.HasROI && afterArmHealth.HasROI && preDrained && postDrained
 		var deltaCompIn, deltaCompOut, deltaValIn, deltaValOut int64
 		var deltaCompUSD, deltaValUSD float64
 		if hasArmHealthDelta {
@@ -1945,87 +2510,103 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 				deltaValUSD = maxFloat64(0, afterArmHealth.ValidatorCostUSD-beforeArmHealth.ValidatorCostUSD)
 			}
 		}
+		healthDeltaTokens := deltaCompIn + deltaCompOut + deltaValIn + deltaValOut
+		healthDeltaPricingKnown := afterArmHealth.PricingConfigured || healthDeltaTokens == 0
 
-		// Reconcile per-request and per-arm Babel operating expenditure (A-P2-09).
+		// Reconcile per-request and arm-level Babel operating expenditure (R4-P2-09, R4-P2-10, R4-P2-11).
+		// Unassignable session-delta residuals remain strictly at ARM LEVEL (NEVER smeared across individual cases!).
 		switch {
-		case len(completedIdx) > 0 && correlatedCount == len(completedIdx) && hasArmHealthDelta:
-			contract.OperatingCostObserved = true
-			contract.OperatingCostSource = "request_ledger+healthz_delta"
-			// Capture residual async warmup / background expenditure incurred by this arm
-			// and include it in arm & paired totals so no operating cost is dropped.
+		case len(completedIdx) > 0 && correlatedLedgerCount == len(completedIdx) && hasArmHealthDelta:
 			resCompIn := maxInt64(0, deltaCompIn-sumReqCompIn)
 			resCompOut := maxInt64(0, deltaCompOut-sumReqCompOut)
 			resValIn := maxInt64(0, deltaValIn-sumReqValIn)
 			resValOut := maxInt64(0, deltaValOut-sumReqValOut)
 			resCompUSD := maxFloat64(0, deltaCompUSD-sumReqCompUSD)
 			resValUSD := maxFloat64(0, deltaValUSD-sumReqValUSD)
-			if resCompIn > 0 || resCompOut > 0 || resValIn > 0 || resValOut > 0 || resCompUSD > 0 || resValUSD > 0 {
-				var asyncUSD float64
-				if resCompUSD > 0 || resValUSD > 0 {
-					asyncUSD = resCompUSD + resValUSD
-				} else {
-					asyncUSD = (float64(resCompIn)*o.pricing.CompilerInputUSDPer1M + float64(resCompOut)*o.pricing.CompilerOutputUSDPer1M +
-						float64(resValIn)*o.pricing.ValidatorInputUSDPer1M + float64(resValOut)*o.pricing.ValidatorOutputUSDPer1M) / 1e6
+			hasResTokens := resCompIn > 0 || resCompOut > 0 || resValIn > 0 || resValOut > 0
+			hasResUSD := resCompUSD > 0 || resValUSD > 0
+			resPricingKnown := !hasResTokens || healthDeltaPricingKnown || hasResUSD
+			allReqKnown := correlatedCostKnownCount == len(completedIdx)
+
+			if hasResTokens || hasResUSD {
+				armResiduals[arm] = armResidualMeta{
+					compIn:     resCompIn,
+					compOut:    resCompOut,
+					valIn:      resValIn,
+					valOut:     resValOut,
+					compUSD:    roundUSD(resCompUSD),
+					valUSD:     roundUSD(resValUSD),
+					disclosure: "unattributed session-delta operating spend accounted at arm level only (never smeared across individual cases)",
 				}
-				armAsyncMeta[arm] = armAsyncWarmupMeta{
-					compIn:  resCompIn,
-					compOut: resCompOut,
-					valIn:   resValIn,
-					valOut:  resValOut,
-					costUSD: roundUSD(asyncUSD),
-				}
-				n := len(completedIdx)
-				for k, idx := range completedIdx {
-					armObsList[idx].CompilerInputTokens += distributeInt64(resCompIn, n, k)
-					armObsList[idx].CompilerOutputTokens += distributeInt64(resCompOut, n, k)
-					armObsList[idx].ValidatorInputTokens += distributeInt64(resValIn, n, k)
-					armObsList[idx].ValidatorOutputTokens += distributeInt64(resValOut, n, k)
-					if resCompUSD > 0 {
-						armObsList[idx].ObservedCompilerCostUSD += resCompUSD / float64(n)
-					}
-					if resValUSD > 0 {
-						armObsList[idx].ObservedValidatorCostUSD += resValUSD / float64(n)
-					}
-				}
+				contract.ArmResidualCompilerCostUSD = roundUSD(resCompUSD)
+				contract.ArmResidualValidatorCostUSD = roundUSD(resValUSD)
 			}
 
-		case len(completedIdx) > 0 && correlatedCount == len(completedIdx) && !armAsyncActive:
-			contract.OperatingCostObserved = true
-			contract.OperatingCostSource = "request_ledger"
+			if allReqKnown && resPricingKnown {
+				contract.OperatingCostObserved = true
+				if hasResTokens || hasResUSD {
+					contract.OperatingCostSource = "request_ledger+arm_session_delta"
+					contract.OperatingCostBasis = OperatingCostBasisSessionDelta
+				} else {
+					contract.OperatingCostSource = "request_ledger"
+					contract.OperatingCostBasis = OperatingCostBasisRequestLedger
+				}
+			} else {
+				contract.OperatingCostObserved = false
+				contract.OperatingCostSource = "request_ledger_unpriced"
+				contract.OperatingCostBasis = OperatingCostBasisMixedEstimate
+			}
+
+		case len(completedIdx) > 0 && correlatedLedgerCount == len(completedIdx) && !armAsyncActive:
+			if correlatedCostKnownCount == len(completedIdx) {
+				contract.OperatingCostObserved = true
+				contract.OperatingCostSource = "request_ledger"
+				contract.OperatingCostBasis = OperatingCostBasisRequestLedger
+			} else {
+				contract.OperatingCostObserved = false
+				contract.OperatingCostSource = "request_ledger_unpriced"
+				contract.OperatingCostBasis = OperatingCostBasisMixedEstimate
+			}
 
 		case hasArmHealthDelta:
-			contract.OperatingCostObserved = true
-			contract.OperatingCostSource = "healthz_delta"
-			n := len(completedIdx)
-			if n > 0 {
-				for k, idx := range completedIdx {
-					armObsList[idx].CompilerInputTokens = distributeInt64(deltaCompIn, n, k)
-					armObsList[idx].CompilerOutputTokens = distributeInt64(deltaCompOut, n, k)
-					armObsList[idx].ValidatorInputTokens = distributeInt64(deltaValIn, n, k)
-					armObsList[idx].ValidatorOutputTokens = distributeInt64(deltaValOut, n, k)
-					if deltaCompUSD > 0 {
-						armObsList[idx].ObservedCompilerCostUSD = deltaCompUSD / float64(n)
-					}
-					if deltaValUSD > 0 {
-						armObsList[idx].ObservedValidatorCostUSD = deltaValUSD / float64(n)
-					}
-					armObsList[idx].OperatingCostObserved = true
+			if healthDeltaTokens > 0 || deltaCompUSD > 0 || deltaValUSD > 0 {
+				armResiduals[arm] = armResidualMeta{
+					compIn:     deltaCompIn,
+					compOut:    deltaCompOut,
+					valIn:      deltaValIn,
+					valOut:     deltaValOut,
+					compUSD:    roundUSD(deltaCompUSD),
+					valUSD:     roundUSD(deltaValUSD),
+					disclosure: "session-delta operating spend accounted at arm level only (per-request ledger unavailable; never smeared across individual cases)",
 				}
+				contract.ArmResidualCompilerCostUSD = roundUSD(deltaCompUSD)
+				contract.ArmResidualValidatorCostUSD = roundUSD(deltaValUSD)
+			}
+			if healthDeltaPricingKnown {
+				contract.OperatingCostObserved = true
+				contract.OperatingCostSource = "healthz_delta"
+				contract.OperatingCostBasis = OperatingCostBasisSessionDelta
+			} else {
+				contract.OperatingCostObserved = false
+				contract.OperatingCostSource = "healthz_delta_unpriced"
+				contract.OperatingCostBasis = OperatingCostBasisMixedEstimate
 			}
 
 		default:
 			contract.OperatingCostObserved = false
-			if correlatedCount == len(completedIdx) && len(completedIdx) > 0 && armAsyncActive {
+			contract.OperatingCostBasis = OperatingCostBasisUnavailable
+			if correlatedLedgerCount == len(completedIdx) && len(completedIdx) > 0 && armAsyncActive {
 				contract.OperatingCostSource = "request_ledger_without_warmup_drain"
 			} else {
 				contract.OperatingCostSource = "unavailable"
 			}
 			for _, idx := range completedIdx {
 				armObsList[idx].OperatingCostObserved = false
+				armObsList[idx].OperatingCostBasis = OperatingCostBasisUnavailable
 			}
 		}
 
-		// Collect arm strategy distribution & totals for contract verification (A-P2-08).
+		// Collect arm strategy distribution & totals (including arm-level residual tokens) for contract checks.
 		obsDist := make(map[string]int)
 		var armTotalCompTok, armTotalValTok int64
 		for _, idx := range completedIdx {
@@ -2040,6 +2621,10 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 				obsDist[strat]++
 			}
 		}
+		if rm, hasRes := armResiduals[arm]; hasRes {
+			armTotalCompTok += rm.compIn + rm.compOut
+			armTotalValTok += rm.valIn + rm.valOut
+		}
 		// Fallback strategy evidence when ledger recent_entries had entries not mapped 1:1.
 		if len(obsDist) == 0 && len(newLedgerStrategies) > 0 {
 			for _, st := range newLedgerStrategies {
@@ -2050,8 +2635,22 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 			contract.ObservedStrategyDistribution = obsDist
 		}
 
-		// Evaluate arm execution contract rigorously (A-P2-08).
+		// Evaluate arm execution contract rigorously (A-P2-08, R4-P1-01, R4-P2-08, R4-P2-11).
 		var violations []string
+		checkActiveProxyAndDrain := func() {
+			if !strings.EqualFold(curProxyMode, "active") {
+				violations = append(violations, fmt.Sprintf("proxy_mode=%q, require active", curProxyMode))
+			}
+			if !preDrained {
+				violations = append(violations, fmt.Sprintf("pre-arm warmup drain failed (%s)", preDrainMethod))
+			}
+			if !postDrained {
+				violations = append(violations, fmt.Sprintf("post-arm warmup drain failed (%s)", postDrainMethod))
+			}
+			if armCacheClearErr != nil {
+				violations = append(violations, fmt.Sprintf("requested --isolate-arm-cache failed: %v", armCacheClearErr))
+			}
+		}
 		switch arm {
 		case "A":
 			if len(completedIdx) == 0 {
@@ -2069,6 +2668,7 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 			}
 
 		case "B":
+			checkActiveProxyAndDrain()
 			if armProfileName == "" {
 				violations = append(violations, "missing dedicated --local-profile (Arm B never reuses Arm C/D profile)")
 			} else {
@@ -2097,6 +2697,13 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 			}
 
 		case "C":
+			checkActiveProxyAndDrain()
+			if policyMutationRefusedReason != "" {
+				violations = append(violations, policyMutationRefusedReason)
+			}
+			if policyMutationErrReason != "" {
+				violations = append(violations, policyMutationErrReason)
+			}
 			if armProfileName == "" {
 				violations = append(violations, "missing compiler-configured --profile for Arm C llm_compile_verify")
 			} else {
@@ -2137,6 +2744,13 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 			}
 
 		case "D":
+			checkActiveProxyAndDrain()
+			if policyMutationRefusedReason != "" {
+				violations = append(violations, policyMutationRefusedReason)
+			}
+			if policyMutationErrReason != "" {
+				violations = append(violations, policyMutationErrReason)
+			}
 			if armProfileName == "" {
 				violations = append(violations, "missing compiler-configured --profile for Arm D balanced/full_auto")
 			} else {
@@ -2154,8 +2768,9 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 					}
 				}
 			}
-			if !curPolicyVerified || !curPolicyLocalFast {
-				violations = append(violations, fmt.Sprintf("balanced/full_auto runtime policy not established (verified=%t local_fast_path=%t)", curPolicyVerified, curPolicyLocalFast))
+			// R4-P2-08: Arm D comparability requires active proxy mode, verified balanced async policy, and drained boundaries.
+			if !curPolicyVerified || !curPolicyAsyncWarmup || !curPolicyLocalFast {
+				violations = append(violations, fmt.Sprintf("balanced/full_auto runtime policy not established (verified=%t async_warmup=%t local_fast_path=%t)", curPolicyVerified, curPolicyAsyncWarmup, curPolicyLocalFast))
 			}
 			if len(completedIdx) == 0 {
 				violations = append(violations, "no completed observations in Arm D")
@@ -2179,7 +2794,7 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 		}
 	}
 
-	afterAllHealth, hasAfterAllHealth := fetchProxyE2EHealth(client, o.endpoint)
+	afterAllHealth, hasAfterAllHealth := fetchProxyE2EHealthCounted(client, o.endpoint, &mgmtRequests)
 	var healthDelta Record
 	if hasBeforeAllHealth && hasAfterAllHealth {
 		healthDelta = Record{
@@ -2223,18 +2838,21 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 		}
 	}
 
-	summary := buildBenchmarkSummary(
+	workloadReqs := requestsUsed.Load()
+	mgmtReqs := mgmtRequests.Load()
+
+	summary = buildBenchmarkSummary(
 		"benchmark_live_proxy_e2e",
 		BenchmarkModeProxyE2E,
 		SemanticModeLiveUpstreamModel,
 		true,
-		"Live proxy-e2e A/B/C/D evaluation routed directly through Babel transparent proxy endpoints (/v1/chat/completions, /v1/messages, /v1/responses) in isolated arm phases with explicit warmup-drain boundaries, per-request/per-arm Babel model expenditure correlation, full-request token accounting, and per-arm execution contract verification.",
+		"Live proxy-e2e A/B/C/D evaluation routed directly through Babel transparent proxy endpoints (/v1/chat/completions, /v1/messages, /v1/responses) in isolated arm phases with safe CAS policy management, atomic warmup-drain boundaries, per-request/arm-level Babel model expenditure attribution, full-request token accounting, and per-arm execution contract verification.",
 		reviewSummary,
 		tc.Encoding(),
 		o.pricing,
 		arms,
 		len(cases),
-		requestsUsed.Load(),
+		workloadReqs,
 		skippedBudget.Load(),
 		elapsed(started),
 		results,
@@ -2242,11 +2860,24 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 		scenarioAcc,
 		scenarioCounts,
 	)
+	summary.WorkloadHTTPRequests = workloadReqs
+	summary.ManagementHTTPRequests = mgmtReqs
+	summary.TotalHTTPRequests = workloadReqs + mgmtReqs
 
-	// Apply per-arm contract verification, async warmup breakdown, and operating-cost
-	// observability onto arm metrics, scenario breakdowns, and PairedAD (A-P2-08 & A-P2-09).
-	allOperatingObserved := true
-	applyArmContractToMetrics := func(m *BenchmarkArmMetrics, c ProxyE2EArmContract, applyAsync bool) {
+	hasA := armSet["A"]
+	pairedBaseCostByArm := make(map[string]float64, len(arms))
+	if hasA {
+		for _, arm := range arms {
+			pairedBaseCostByArm[arm] = computePairedIntersectionForArm(results, arm, o.pricing).pairedCostBase
+		}
+	}
+
+	// Apply per-arm contract verification, arm-level residual spend (NEVER smeared per case or
+	// per scenario!), and honest operating-cost provenance onto arm metrics and PairedAD.
+	allOperatingObserved := len(arms) > 0
+	anySessionDeltaBasis := false
+	anyMixedEstimateBasis := false
+	applyArmContractToMetrics := func(m *BenchmarkArmMetrics, c ProxyE2EArmContract, applyArmLevelResidual bool) {
 		m.ContractSatisfied = c.ContractSatisfied
 		m.Comparable = c.Comparable
 		m.ComparabilityStatus = c.ComparabilityStatus
@@ -2258,16 +2889,48 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 			}
 			m.ObservedStrategyDistribution = dist
 		}
-		if applyAsync {
-			if am, ok := armAsyncMeta[c.Arm]; ok {
-				m.AsyncWarmupCompilerInputTokens = am.compIn
-				m.AsyncWarmupCompilerOutputTokens = am.compOut
-				m.AsyncWarmupValidatorInputTokens = am.valIn
-				m.AsyncWarmupValidatorOutputTokens = am.valOut
-				m.AsyncWarmupOperatingCostUSD = am.costUSD
+		m.OperatingCostObserved = c.OperatingCostObserved
+		m.OperatingCostBasis = c.OperatingCostBasis
+		if applyArmLevelResidual {
+			reqAsync := armReqAsync[c.Arm]
+			rm, hasRes := armResiduals[c.Arm]
+			if reqAsync.compIn > 0 || reqAsync.compOut > 0 || reqAsync.costUSD > 0 || hasRes {
+				m.AsyncWarmupCompilerInputTokens = reqAsync.compIn + rm.compIn
+				m.AsyncWarmupCompilerOutputTokens = reqAsync.compOut + rm.compOut
+				m.AsyncWarmupValidatorInputTokens = rm.valIn
+				m.AsyncWarmupValidatorOutputTokens = rm.valOut
+				m.AsyncWarmupOperatingCostUSD = roundUSD(reqAsync.costUSD + rm.compUSD + rm.valUSD)
+			}
+			if hasRes {
+				m.ArmResidualCompilerInputTokens = rm.compIn
+				m.ArmResidualCompilerOutputTokens = rm.compOut
+				m.ArmResidualValidatorInputTokens = rm.valIn
+				m.ArmResidualValidatorOutputTokens = rm.valOut
+				m.ArmResidualCompilerCostUSD = rm.compUSD
+				m.ArmResidualValidatorCostUSD = rm.valUSD
+				m.ArmResidualCostDisclosure = rm.disclosure
+				m.CompilerInputTokens += rm.compIn
+				m.CompilerOutputTokens += rm.compOut
+				m.ValidatorInputTokens += rm.valIn
+				m.ValidatorOutputTokens += rm.valOut
+				if c.OperatingCostObserved {
+					resTotalUSD := rm.compUSD + rm.valUSD
+					m.CompilerCostUSD = roundUSD(m.CompilerCostUSD + rm.compUSD)
+					m.ValidatorCostUSD = roundUSD(m.ValidatorCostUSD + rm.valUSD)
+					m.NetCostUSD = roundUSD(m.UpstreamInputCostUSD + m.CompilerCostUSD + m.ValidatorCostUSD)
+					if hasA && m.PairedCases > 0 {
+						baseResA := armResiduals["A"]
+						netResDelta := resTotalUSD - (baseResA.compUSD + baseResA.valUSD)
+						m.NetCostDeltaUSD = roundUSD(m.NetCostDeltaUSD + netResDelta)
+						m.NetSavingsUSD = roundUSD(m.NetSavingsUSD - netResDelta)
+						pairedBase := pairedBaseCostByArm[c.Arm] + baseResA.compUSD + baseResA.valUSD
+						if pairedBase > 0 {
+							m.NetSavingsRate = roundRate(m.NetSavingsUSD / pairedBase)
+						}
+					}
+				}
 			}
 		}
-		m.OperatingCostObserved = c.OperatingCostObserved
 		if !c.OperatingCostObserved {
 			m.GrossUpstreamSavingsOnly = true
 			// Never present upstream-only reduction as net savings when operating spend is unobserved (ACC-19).
@@ -2283,6 +2946,12 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 		if !c.OperatingCostObserved {
 			allOperatingObserved = false
 		}
+		if c.OperatingCostBasis == OperatingCostBasisSessionDelta {
+			anySessionDeltaBasis = true
+		}
+		if c.OperatingCostBasis == OperatingCostBasisMixedEstimate {
+			anyMixedEstimateBasis = true
+		}
 		if m, ok := summary.Arms[arm]; ok {
 			applyArmContractToMetrics(&m, c, true)
 			summary.Arms[arm] = m
@@ -2295,25 +2964,68 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 		}
 	}
 
+	overallOpBasis := OperatingCostBasisUnavailable
+	if allOperatingObserved {
+		if anySessionDeltaBasis {
+			overallOpBasis = OperatingCostBasisSessionDelta
+		} else {
+			overallOpBasis = OperatingCostBasisRequestLedger
+		}
+	} else if anyMixedEstimateBasis {
+		overallOpBasis = OperatingCostBasisMixedEstimate
+	}
+	summary.OperatingCostObserved = allOperatingObserved
+	summary.OperatingCostBasis = overallOpBasis
+
 	if summary.PairedAD != nil {
 		cD, hasD := armContracts["D"]
-		if hasD && !cD.OperatingCostObserved {
-			summary.PairedAD.OperatingCostObserved = false
-			summary.PairedAD.GrossUpstreamSavingsOnly = true
-			summary.PairedAD.NetCostDeltaUSD = 0
-			summary.PairedAD.NetSavingsUSD = 0
+		if hasD {
+			summary.PairedAD.OperatingCostObserved = cD.OperatingCostObserved
+			summary.PairedAD.OperatingCostBasis = cD.OperatingCostBasis
+			if !cD.OperatingCostObserved {
+				summary.PairedAD.GrossUpstreamSavingsOnly = true
+				summary.PairedAD.NetCostDeltaUSD = 0
+				summary.PairedAD.NetSavingsUSD = 0
+			} else if summary.PairedAD.PairedCases > 0 {
+				rmD := armResiduals["D"]
+				rmA := armResiduals["A"]
+				resDTotal := rmD.compUSD + rmD.valUSD
+				if resDTotal > 0 {
+					summary.PairedAD.ArmResidualOperatingCostUSD = roundUSD(resDTotal)
+				}
+				netResDelta := resDTotal - (rmA.compUSD + rmA.valUSD)
+				if netResDelta != 0 {
+					summary.PairedAD.NetCostDeltaUSD = roundUSD(summary.PairedAD.NetCostDeltaUSD + netResDelta)
+					summary.PairedAD.NetSavingsUSD = roundUSD(summary.PairedAD.NetSavingsUSD - netResDelta)
+				}
+			}
 		}
 	}
 
+	expCondition := ExperimentalConditionWarmSharedCache
+	cacheIsolated := false
+	if cacheIsolationRequested && cacheIsolationAllSucceeded {
+		expCondition = ExperimentalConditionColdIsolated
+		cacheIsolated = true
+	}
+
 	summary.ProxyE2E = &BenchmarkProxyE2ESummary{
-		ProtocolsRouted:          protocolsRouted,
-		StreamRequested:          o.stream,
-		StreamResponses:          int(streamResponses.Load()),
-		ToolHistoryCases:         toolHistoryCases,
-		OperatingCostObserved:    allOperatingObserved,
-		GrossUpstreamSavingsOnly: !allOperatingObserved,
-		ArmContracts:             armContracts,
-		HealthzDelta:             healthDelta,
+		ExperimentalCondition:        expCondition,
+		CacheIsolatedBetweenArms:     cacheIsolated,
+		RuntimePolicyMutationAllowed: o.allowRuntimePolicyMutation,
+		PolicyMutationRefused:        policyMutationRefused,
+		ProtocolsRouted:              protocolsRouted,
+		StreamRequested:              o.stream,
+		StreamResponses:              int(streamResponses.Load()),
+		ToolHistoryCases:             toolHistoryCases,
+		OperatingCostObserved:        allOperatingObserved,
+		OperatingCostBasis:           overallOpBasis,
+		GrossUpstreamSavingsOnly:     !allOperatingObserved,
+		WorkloadHTTPRequests:         workloadReqs,
+		ManagementHTTPRequests:       mgmtReqs,
+		TotalHTTPRequests:            workloadReqs + mgmtReqs,
+		ArmContracts:                 armContracts,
+		HealthzDelta:                 healthDelta,
 	}
 
 	if err := enc.Encode(summary); err != nil {
