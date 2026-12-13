@@ -15,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/XavierJu007/Babel-Compiler/internal/telemetry"
 )
 
 const (
@@ -511,6 +513,34 @@ func parseProxyE2EJSON(proto string, body Record) parsedProxyE2EResponse {
 	return out
 }
 
+// scanSSELines splits an SSE stream on CRLF, LF, or CR line endings per WHATWG SSE.
+func scanSSELines(data []byte, atEOF bool) (advance int, token []byte, err error) {
+	if atEOF && len(data) == 0 {
+		return 0, nil, nil
+	}
+	for i := 0; i < len(data); i++ {
+		if data[i] == '\n' {
+			return i + 1, data[:i], nil
+		}
+		if data[i] == '\r' {
+			if i+1 < len(data) {
+				if data[i+1] == '\n' {
+					return i + 2, data[:i], nil
+				}
+				return i + 1, data[:i], nil
+			}
+			if atEOF {
+				return i + 1, data[:i], nil
+			}
+			return 0, nil, nil
+		}
+	}
+	if atEOF {
+		return len(data), data, nil
+	}
+	return 0, nil, nil
+}
+
 func parseProxyE2ESSE(proto string, raw []byte) parsedProxyE2EResponse {
 	out := parsedProxyE2EResponse{streamed: true}
 	var textBuf strings.Builder
@@ -520,54 +550,65 @@ func parseProxyE2ESSE(proto string, raw []byte) parsedProxyE2EResponse {
 		args strings.Builder
 	}
 	callsByIdx := make(map[int]*partialCall)
-	var currentEvent string
+	var (
+		currentEvent string
+		dataLines    []string
+		hasDataField bool
+		sawTerminal  bool
+	)
 	setParseErr := func(code string) {
 		if out.parseErr == "" && code != "" {
 			out.parseErr = code
 		}
 	}
 
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	scanner.Buffer(make([]byte, 0, 64*1024), maxResponseBytes)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			currentEvent = ""
-			continue
+	// R5-P2-08: Dispatch logical WHATWG SSE events (joining consecutive data: lines with "\n")
+	// and require protocol-appropriate terminal completion evidence before accepting EOF.
+	flushEvent := func() {
+		evName := strings.ToLower(strings.TrimSpace(currentEvent))
+		hadData := hasDataField
+		data := strings.TrimSpace(strings.Join(dataLines, "\n"))
+		currentEvent = ""
+		dataLines = dataLines[:0]
+		hasDataField = false
+
+		switch evName {
+		case "error":
+			setParseErr("sse_" + proto + "_error")
+			return
+		case "response.failed":
+			setParseErr("sse_response_failed")
+			return
+		case "response.incomplete":
+			setParseErr("sse_response_incomplete")
+			return
 		}
-		if strings.HasPrefix(line, "event:") {
-			currentEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-			switch strings.ToLower(currentEvent) {
-			case "error":
-				setParseErr("sse_" + proto + "_error")
-			case "response.failed":
-				setParseErr("sse_response_failed")
-			case "response.incomplete":
-				setParseErr("sse_response_incomplete")
+		if !hadData || data == "" {
+			if proto == "anthropic" && evName == "message_stop" {
+				sawTerminal = true
 			}
-			continue
+			return
 		}
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "" || data == "[DONE]" {
-			continue
+		if data == "[DONE]" {
+			if proto != "anthropic" && proto != "responses" {
+				sawTerminal = true
+			}
+			return
 		}
 		ev, err := DecodeRecord([]byte(data))
 		if err != nil {
 			setParseErr("sse_invalid_json")
-			continue
+			return
 		}
 
 		// R4-P2-12: Detect provider-specific SSE error/failure frames even after partial text deltas.
 		evTypeLower := strings.ToLower(strings.TrimSpace(textValue(ev["type"])))
 		if evTypeLower == "" {
-			evTypeLower = strings.ToLower(currentEvent)
+			evTypeLower = evName
 		}
 		if evTypeLower == "error" || hasNonEmptyErrorField(ev) {
 			setParseErr("sse_" + proto + "_error")
-			continue
+			return
 		}
 
 		switch proto {
@@ -606,6 +647,8 @@ func parseProxyE2ESSE(proto string, raw []byte) parsedProxyE2EResponse {
 						out.completionTokens = int(ot)
 					}
 				}
+			case "message_stop":
+				sawTerminal = true
 			}
 
 		case "responses":
@@ -621,6 +664,8 @@ func parseProxyE2ESSE(proto string, raw []byte) parsedProxyE2EResponse {
 					parsed := parseProxyE2EJSON("responses", respObj)
 					if parsed.parseErr != "" {
 						setParseErr(parsed.parseErr)
+					} else {
+						sawTerminal = true
 					}
 					if parsed.text != "" && textBuf.Len() == 0 {
 						textBuf.WriteString(parsed.text)
@@ -633,6 +678,8 @@ func parseProxyE2ESSE(proto string, raw []byte) parsedProxyE2EResponse {
 						out.cachedTokens = parsed.cachedTokens
 						out.completionTokens = parsed.completionTokens
 					}
+				} else {
+					sawTerminal = true
 				}
 			}
 
@@ -642,8 +689,11 @@ func parseProxyE2ESSE(proto string, raw []byte) parsedProxyE2EResponse {
 				if cm == nil {
 					continue
 				}
-				if strings.EqualFold(strings.TrimSpace(textValue(cm["finish_reason"])), "error") {
+				fr := strings.TrimSpace(textValue(cm["finish_reason"]))
+				if strings.EqualFold(fr, "error") {
 					setParseErr("sse_openai_choice_error")
+				} else if fr != "" {
+					sawTerminal = true
 				}
 				if delta := object(cm["delta"]); delta != nil {
 					if c := textValue(delta["content"]); c != "" {
@@ -686,8 +736,43 @@ func parseProxyE2ESSE(proto string, raw []byte) parsedProxyE2EResponse {
 			}
 		}
 	}
+
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	scanner.Buffer(make([]byte, 0, 64*1024), maxResponseBytes)
+	scanner.Split(scanSSELines)
+	for scanner.Scan() {
+		rawLine := scanner.Text()
+		if rawLine == "" {
+			flushEvent()
+			continue
+		}
+		if strings.HasPrefix(rawLine, ":") {
+			continue
+		}
+		field := rawLine
+		value := ""
+		if idx := strings.IndexByte(rawLine, ':'); idx >= 0 {
+			field = rawLine[:idx]
+			value = rawLine[idx+1:]
+			if strings.HasPrefix(value, " ") {
+				value = value[1:]
+			}
+		}
+		switch field {
+		case "event":
+			currentEvent = strings.TrimSpace(value)
+		case "data":
+			dataLines = append(dataLines, value)
+			hasDataField = true
+		}
+	}
+	// Dispatch any trailing event ended by EOF without a final blank line.
+	flushEvent()
 	if err := scanner.Err(); err != nil {
 		setParseErr("sse_scanner_error")
+	}
+	if out.parseErr == "" && !sawTerminal {
+		setParseErr("incomplete_stream_eof")
 	}
 
 	out.text = textBuf.String()
@@ -718,6 +803,10 @@ func parseProxyE2ESSE(proto string, raw []byte) parsedProxyE2EResponse {
 // (/v1/chat/completions, /v1/messages, /v1/responses), cache prefix hashing, tool
 // history envelopes, and runs offline A/B/C/D evaluation with 0 network requests.
 func RunBenchmarkProxyE2EOffline(cases []BenchmarkCase, datasetSHA string, arms []string, encoding string, pricing BenchmarkPricing, proxyProtocolOverride string, stream bool, streamWriter io.Writer) (BenchmarkRunSummary, error) {
+	return runBenchmarkProxyE2EOfflineInternal(cases, datasetSHA, arms, encoding, pricing, proxyProtocolOverride, stream, false, streamWriter, true)
+}
+
+func runBenchmarkProxyE2EOfflineInternal(cases []BenchmarkCase, datasetSHA string, arms []string, encoding string, pricing BenchmarkPricing, proxyProtocolOverride string, stream bool, goldenOnly bool, streamWriter io.Writer, writeSummary bool) (BenchmarkRunSummary, error) {
 	protocols := map[string]int{"openai": 0, "anthropic": 0, "responses": 0}
 	toolHistoryCases := 0
 	cachePrefixChecked := 0
@@ -760,7 +849,9 @@ func RunBenchmarkProxyE2EOffline(cases []BenchmarkCase, datasetSHA string, arms 
 		cachePrefixChecked++
 	}
 
-	summary, err := RunBenchmarkOffline(cases, datasetSHA, arms, encoding, pricing, streamWriter)
+	// R5-P2-09: Suppress premature summary emission inside RunBenchmarkOffline so the
+	// JSONL stream receives exactly one canonical, proxy-e2e-enriched summary record.
+	summary, err := runBenchmarkOfflineInternal(cases, datasetSHA, arms, encoding, pricing, "benchmark_proxy_e2e_offline", goldenOnly, streamWriter, false)
 	if err != nil {
 		return BenchmarkRunSummary{}, err
 	}
@@ -782,19 +873,33 @@ func RunBenchmarkProxyE2EOffline(cases []BenchmarkCase, datasetSHA string, arms 
 		ManagementHTTPRequests:   0,
 		TotalHTTPRequests:        0,
 	}
+	if streamWriter != nil && writeSummary {
+		enc := json.NewEncoder(streamWriter)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(summary); err != nil {
+			return BenchmarkRunSummary{}, err
+		}
+	}
 	return summary, nil
 }
 
 type proxyServerProfileInfo struct {
-	Name               string
-	StrategyPreset     string
-	CompilerConfigured bool
-	Model              string
-	ValidationMode     string
+	Name                         string
+	StrategyPreset               string
+	CompilerConfigured           bool
+	Model                        string
+	ValidationMode               string
+	ConsumerInputUSDPer1M        float64
+	CompilerInputUSDPer1M        float64
+	CompilerOutputUSDPer1M       float64
+	HasModelRates                bool
+	HasCompilerPricingConfigured bool
+	CompilerPricingConfigured    bool
 }
 
 type proxyServerConfigSnapshot struct {
 	Loaded            bool
+	InstanceID        string
 	ActiveProfile     string
 	Profiles          map[string]proxyServerProfileInfo
 	HasPolicy         bool
@@ -806,6 +911,7 @@ type proxyServerConfigSnapshot struct {
 }
 
 type proxyE2EHealthSnapshot struct {
+	InstanceID               string
 	RequestsTotal            int64
 	AdoptedTotal             int64
 	AdoptedSavedTokensTotal  int64
@@ -821,10 +927,17 @@ type proxyE2EHealthSnapshot struct {
 	ValidatorOutTokens    int64
 	CompilerTotalTokens   int64
 	NetSavedTokens        int64
-	PricingConfigured     bool
-	CompilerCostUSD       float64
-	ValidatorCostUSD      float64
-	TotalOperatingCostUSD float64
+	PricingConfigured            bool
+	PricingBasis                 string
+	HasConsumerPricingConfigured bool
+	ConsumerPricingConfigured    bool
+	HasCompilerCostKnown         bool
+	CompilerCostKnown            bool
+	HasValidatorCostKnown        bool
+	ValidatorCostKnown           bool
+	CompilerCostUSD              float64
+	ValidatorCostUSD             float64
+	TotalOperatingCostUSD        float64
 
 	HasProxySpeed        bool
 	AsyncWarmup          bool
@@ -838,32 +951,43 @@ type proxyE2EHealthSnapshot struct {
 	WarmupInFlight       int64
 	WarmupQueueDepth     int64
 
-	ActiveProfileName   string
-	ActiveProfilePreset string
-	CompilerConfigured  bool
-	HasCompilerInfo     bool
+	ActiveProfileName      string
+	ActiveProfilePreset    string
+	HasProfilePricing      bool
+	ProfileConsumerPrice   float64
+	ProfileCompilerInPrice float64
+	ProfileCompilerOutPrice float64
+	CompilerConfigured     bool
+	HasCompilerInfo        bool
 }
 
 type proxyLedgerEntrySnapshot struct {
-	RequestID             string
-	Profile               string
-	Outcome               string
-	Strategy              string
-	CompressionSource     string
-	CacheHit              bool
-	ReasonCode            string
-	OriginalTokens        int64
-	SentTokens            int64
-	SavedTokens           int64
-	CompilerInputTokens   int64
-	CompilerOutputTokens  int64
-	ValidatorInputTokens  int64
-	ValidatorOutputTokens int64
-	CompilerCostUSD       float64
-	ValidatorCostUSD      float64
-	PricingAvailable      bool
-	PricingConfigured     bool
-	PricingBasis          string
+	RequestID                    string
+	Profile                      string
+	Outcome                      string
+	Strategy                     string
+	CompressionSource            string
+	CacheHit                     bool
+	ReasonCode                   string
+	OriginalTokens               int64
+	SentTokens                   int64
+	SavedTokens                  int64
+	CompilerInputTokens          int64
+	CompilerOutputTokens         int64
+	ValidatorInputTokens         int64
+	ValidatorOutputTokens        int64
+	CompilerCostUSD              float64
+	ValidatorCostUSD             float64
+	PricingAvailable             bool
+	PricingConfigured            bool
+	PricingBasis                 string
+	ConsumerInputUSDPer1M        float64
+	CompilerInputUSDPer1M        float64
+	CompilerOutputUSDPer1M       float64
+	HasConsumerPricingConfigured bool
+	ConsumerPricingConfigured    bool
+	HasCompilerPricingConfigured bool
+	CompilerPricingConfigured    bool
 }
 
 type proxyRequestLedgerLookup struct {
@@ -885,10 +1009,27 @@ type proxyRequestLedgerLookup struct {
 	AsyncWarmupOperatingCostUSD  float64
 }
 
+type runtimePolicyState struct {
+	AsyncWarmup   bool
+	LocalFastPath bool
+}
+
+// policyMutationReceipt binds an opt-in benchmark runtime policy mutation strictly to
+// the exact backend instance, pre-arm policy state, and atomic publication revision (R5-P1-01).
+type policyMutationReceipt struct {
+	InstanceID      string
+	BeforeRevision  uint64
+	AppliedRevision uint64
+	BeforePolicy    runtimePolicyState
+	AppliedPolicy   runtimePolicyState
+}
+
 type policyUpdateResult struct {
 	Applied        bool
 	Conflict       bool
+	Ambiguous      bool
 	StatusCode     int
+	InstanceID     string
 	PolicyRevision uint64
 	HasRevision    bool
 	AsyncWarmup    bool
@@ -949,7 +1090,8 @@ func fetchProxyE2EHealthCounted(client *http.Client, endpoint string, mgmtCounte
 	if err != nil || textValue(rec["status"]) != "ok" {
 		return snap, false
 	}
-	if rev, okRev := integer(rec["policy_revision"]); okRev && rev >= 0 {
+	snap.InstanceID = strings.TrimSpace(textValue(rec["instance_id"]))
+	if rev, okRev := integer(rec["policy_revision"]); okRev && rev > 0 {
 		snap.HasPolicyRevision = true
 		snap.PolicyRevision = uint64(rev)
 	}
@@ -997,6 +1139,33 @@ func fetchProxyE2EHealthCounted(client *http.Client, endpoint string, mgmtCounte
 			}
 			snap.NetSavedTokens, _ = integer(roi["net_saved_tokens"])
 			snap.PricingConfigured, _ = roi["pricing_configured"].(bool)
+			snap.PricingBasis = strings.TrimSpace(textValue(roi["pricing_basis"]))
+			if snap.PricingBasis == "" {
+				if mq := object(roi["metering_quality"]); mq != nil {
+					snap.PricingBasis = strings.TrimSpace(textValue(mq["pricing"]))
+				}
+			}
+			if v, ok := roi["consumer_pricing_configured"].(bool); ok {
+				snap.HasConsumerPricingConfigured = true
+				snap.ConsumerPricingConfigured = v
+			}
+			if v, ok := roi["compiler_cost_known"].(bool); ok {
+				snap.HasCompilerCostKnown = true
+				snap.CompilerCostKnown = v
+			} else if v, ok := roi["compiler_pricing_configured"].(bool); ok {
+				snap.HasCompilerCostKnown = true
+				snap.CompilerCostKnown = v
+			}
+			if v, ok := roi["validator_cost_known"].(bool); ok {
+				snap.HasValidatorCostKnown = true
+				snap.ValidatorCostKnown = v
+			} else if v, ok := roi["validator_pricing_configured"].(bool); ok {
+				snap.HasValidatorCostKnown = true
+				snap.ValidatorCostKnown = v
+			} else if v, ok := roi["compiler_pricing_configured"].(bool); ok {
+				snap.HasValidatorCostKnown = true
+				snap.ValidatorCostKnown = v
+			}
 			if v, ok := reportNumber(roi["compiler_cost_usd_exact"]); ok {
 				snap.CompilerCostUSD = v
 			} else if v, ok := reportNumber(roi["compiler_cost_usd"]); ok {
@@ -1040,6 +1209,15 @@ func fetchProxyE2EHealthCounted(client *http.Client, endpoint string, mgmtCounte
 	if prof := object(rec["profile"]); prof != nil {
 		snap.ActiveProfileName = strings.TrimSpace(textValue(prof["name"]))
 		snap.ActiveProfilePreset = strings.ToLower(strings.TrimSpace(textValue(prof["strategy_preset"])))
+		consP, okCons := reportNumber(prof["consumer_input_usd_per_1m"])
+		compInP, okCompIn := reportNumber(prof["compiler_input_usd_per_1m"])
+		compOutP, okCompOut := reportNumber(prof["compiler_output_usd_per_1m"])
+		if okCons || okCompIn || okCompOut {
+			snap.HasProfilePricing = true
+			snap.ProfileConsumerPrice = consP
+			snap.ProfileCompilerInPrice = compInP
+			snap.ProfileCompilerOutPrice = compOutP
+		}
 	}
 	if cp := object(rec["compiler_profile"]); cp != nil {
 		if cfgd, ok := cp["configured"].(bool); ok {
@@ -1070,8 +1248,9 @@ func fetchProxyServerConfig(client *http.Client, endpoint, authToken string, fal
 			if readErr == nil && resp.StatusCode == http.StatusOK {
 				if rec, decErr := DecodeRecord(raw); decErr == nil {
 					snap.Loaded = true
+					snap.InstanceID = strings.TrimSpace(textValue(rec["instance_id"]))
 					snap.ActiveProfile = strings.TrimSpace(textValue(rec["active_profile"]))
-					if rev, okRev := integer(rec["policy_revision"]); okRev && rev >= 0 {
+					if rev, okRev := integer(rec["policy_revision"]); okRev && rev > 0 {
 						snap.HasPolicyRevision = true
 						snap.PolicyRevision = uint64(rev)
 					}
@@ -1092,12 +1271,23 @@ func fetchProxyServerConfig(client *http.Client, endpoint, authToken string, fal
 									compConfigured = cfgd
 								}
 							}
+							consP, _ := reportNumber(pm["consumer_input_usd_per_1m"])
+							compInP, _ := reportNumber(pm["compiler_input_usd_per_1m"])
+							compOutP, _ := reportNumber(pm["compiler_output_usd_per_1m"])
+							hasRates := len(object(pm["model_rates"])) > 0
+							compPricingCfgd, hasCompPricingCfgd := pm["compiler_pricing_configured"].(bool)
 							snap.Profiles[name] = proxyServerProfileInfo{
-								Name:               name,
-								StrategyPreset:     preset,
-								CompilerConfigured: compConfigured,
-								Model:              strings.TrimSpace(textValue(pm["model"])),
-								ValidationMode:     strings.TrimSpace(textValue(pm["validation_mode"])),
+								Name:                         name,
+								StrategyPreset:               preset,
+								CompilerConfigured:           compConfigured,
+								Model:                        strings.TrimSpace(textValue(pm["model"])),
+								ValidationMode:               strings.TrimSpace(textValue(pm["validation_mode"])),
+								ConsumerInputUSDPer1M:        consP,
+								CompilerInputUSDPer1M:        compInP,
+								CompilerOutputUSDPer1M:       compOutP,
+								HasModelRates:                hasRates,
+								HasCompilerPricingConfigured: hasCompPricingCfgd,
+								CompilerPricingConfigured:    compPricingCfgd,
 							}
 						}
 					}
@@ -1115,6 +1305,9 @@ func fetchProxyServerConfig(client *http.Client, endpoint, authToken string, fal
 		}
 	}
 	if fallbackHealth != nil {
+		if snap.InstanceID == "" && fallbackHealth.InstanceID != "" {
+			snap.InstanceID = fallbackHealth.InstanceID
+		}
 		if !snap.HasPolicy && fallbackHealth.HasProxySpeed {
 			snap.HasPolicy = true
 			snap.AsyncWarmup = fallbackHealth.AsyncWarmup
@@ -1138,9 +1331,12 @@ func fetchProxyServerConfig(client *http.Client, endpoint, authToken string, fal
 					preset = "balanced"
 				}
 				snap.Profiles[fallbackHealth.ActiveProfileName] = proxyServerProfileInfo{
-					Name:               fallbackHealth.ActiveProfileName,
-					StrategyPreset:     preset,
-					CompilerConfigured: fallbackHealth.HasCompilerInfo && fallbackHealth.CompilerConfigured,
+					Name:                   fallbackHealth.ActiveProfileName,
+					StrategyPreset:         preset,
+					CompilerConfigured:     fallbackHealth.HasCompilerInfo && fallbackHealth.CompilerConfigured,
+					ConsumerInputUSDPer1M:  fallbackHealth.ProfileConsumerPrice,
+					CompilerInputUSDPer1M:  fallbackHealth.ProfileCompilerInPrice,
+					CompilerOutputUSDPer1M: fallbackHealth.ProfileCompilerOutPrice,
 				}
 			}
 		}
@@ -1149,13 +1345,15 @@ func fetchProxyServerConfig(client *http.Client, endpoint, authToken string, fal
 }
 
 func updateProxyRuntimePolicy(client *http.Client, endpoint, authToken string, asyncWarmup, localFastPath bool, expectedRev *uint64, mgmtCounter *atomic.Int64) policyUpdateResult {
-	payload := Record{
-		"action":          "update_policy",
-		"async_warmup":    asyncWarmup,
-		"local_fast_path": localFastPath,
+	// R5-P1-01: Never transmit an unconditional policy mutation or restoration.
+	if expectedRev == nil || *expectedRev == 0 {
+		return policyUpdateResult{Err: fmt.Errorf("refusing unconditional update_policy without positive expected_policy_revision")}
 	}
-	if expectedRev != nil {
-		payload["expected_policy_revision"] = *expectedRev
+	payload := Record{
+		"action":                   "update_policy",
+		"async_warmup":             asyncWarmup,
+		"local_fast_path":          localFastPath,
+		"expected_policy_revision": *expectedRev,
 	}
 	var buf bytes.Buffer
 	if err := writeRecord(&buf, payload); err != nil {
@@ -1170,27 +1368,25 @@ func updateProxyRuntimePolicy(client *http.Client, endpoint, authToken string, a
 	countMgmtHTTP(mgmtCounter)
 	resp, err := client.Do(req)
 	if err != nil {
-		return policyUpdateResult{Err: fmt.Errorf("update_policy transport error: %w", err)}
+		return policyUpdateResult{Ambiguous: true, Err: fmt.Errorf("update_policy transport error: %w", err)}
 	}
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	_ = resp.Body.Close()
 	if readErr != nil {
-		return policyUpdateResult{StatusCode: resp.StatusCode, Err: fmt.Errorf("read update_policy response: %w", readErr)}
+		return policyUpdateResult{Ambiguous: true, StatusCode: resp.StatusCode, Err: fmt.Errorf("read update_policy response: %w", readErr)}
 	}
 	rec, decErr := DecodeRecord(raw)
 	res := policyUpdateResult{StatusCode: resp.StatusCode}
 	if decErr == nil {
-		if rev, okRev := integer(rec["policy_revision"]); okRev && rev >= 0 {
+		res.InstanceID = strings.TrimSpace(textValue(rec["instance_id"]))
+		if rev, okRev := integer(rec["policy_revision"]); okRev && rev > 0 {
 			res.HasRevision = true
 			res.PolicyRevision = uint64(rev)
 		}
 	}
 	if resp.StatusCode == http.StatusConflict {
 		res.Conflict = true
-		expStr := "?"
-		if expectedRev != nil {
-			expStr = strconv.FormatUint(*expectedRev, 10)
-		}
+		expStr := strconv.FormatUint(*expectedRev, 10)
 		curStr := "?"
 		if res.HasRevision {
 			curStr = strconv.FormatUint(res.PolicyRevision, 10)
@@ -1199,13 +1395,19 @@ func updateProxyRuntimePolicy(client *http.Client, endpoint, authToken string, a
 		return res
 	}
 	if resp.StatusCode != http.StatusOK {
+		// 5xx responses may occur after server commit; 4xx rejections are deterministic non-commits.
+		if resp.StatusCode >= 500 {
+			res.Ambiguous = true
+		}
 		res.Err = fmt.Errorf("update_policy HTTP %d", resp.StatusCode)
 		return res
 	}
 	if decErr != nil {
+		res.Ambiguous = true
 		res.Err = fmt.Errorf("decode update_policy response: %w", decErr)
 		return res
 	}
+	confirmed := false
 	if ps := object(rec["proxy_speed"]); ps != nil {
 		gotAsync, okA := ps["async_warmup"].(bool)
 		gotLocal, okL := ps["local_fast_path"].(bool)
@@ -1214,33 +1416,46 @@ func updateProxyRuntimePolicy(client *http.Client, endpoint, authToken string, a
 			res.AsyncWarmup = gotAsync
 			res.LocalFastPath = gotLocal
 			if gotAsync != asyncWarmup || gotLocal != localFastPath {
+				res.Ambiguous = true
 				res.Err = fmt.Errorf("update_policy mismatch: server returned async_warmup=%t local_fast_path=%t, want %t/%t", gotAsync, gotLocal, asyncWarmup, localFastPath)
 				return res
 			}
-			res.Applied = true
-			return res
+			confirmed = true
 		}
 	}
-	if ep := object(rec["effective_policy"]); ep != nil {
-		gotAsync, okA := ep["async_warmup"].(bool)
-		gotLocal, okL := ep["local_fast_path"].(bool)
-		if okA && okL {
-			res.HasProxySpeed = true
-			res.AsyncWarmup = gotAsync
-			res.LocalFastPath = gotLocal
-			if gotAsync != asyncWarmup || gotLocal != localFastPath {
-				res.Err = fmt.Errorf("update_policy mismatch: effective_policy async_warmup=%t local_fast_path=%t, want %t/%t", gotAsync, gotLocal, asyncWarmup, localFastPath)
-				return res
+	if !confirmed {
+		if ep := object(rec["effective_policy"]); ep != nil {
+			gotAsync, okA := ep["async_warmup"].(bool)
+			gotLocal, okL := ep["local_fast_path"].(bool)
+			if okA && okL {
+				res.HasProxySpeed = true
+				res.AsyncWarmup = gotAsync
+				res.LocalFastPath = gotLocal
+				if gotAsync != asyncWarmup || gotLocal != localFastPath {
+					res.Ambiguous = true
+					res.Err = fmt.Errorf("update_policy mismatch: effective_policy async_warmup=%t local_fast_path=%t, want %t/%t", gotAsync, gotLocal, asyncWarmup, localFastPath)
+					return res
+				}
+				confirmed = true
 			}
-			res.Applied = true
-			return res
 		}
 	}
-	if textValue(rec["status"]) == "ok" {
-		res.Applied = true
+	if !confirmed && textValue(rec["status"]) == "ok" {
+		confirmed = true
+	}
+	if !confirmed {
+		res.Ambiguous = true
+		res.Err = fmt.Errorf("update_policy did not confirm ok status")
 		return res
 	}
-	res.Err = fmt.Errorf("update_policy did not confirm ok status")
+	// R5-P1-01: Require the server's atomic publication revision in the 200 receipt so
+	// restoration is strictly bound to this exact mutation rather than a separate poll.
+	if !res.HasRevision {
+		res.Ambiguous = true
+		res.Err = fmt.Errorf("update_policy 200 response missing positive policy_revision")
+		return res
+	}
+	res.Applied = true
 	return res
 }
 
@@ -1359,6 +1574,72 @@ func minDuration(a, b time.Duration) time.Duration {
 	return b
 }
 
+func isAsyncWarmupPurpose(purpose string) bool {
+	switch strings.ToLower(strings.TrimSpace(purpose)) {
+	case string(telemetry.PurposeProxyAsyncWarmup), "async_warmup":
+		return true
+	default:
+		return false
+	}
+}
+
+// isModelCallPricingKnown determines whether a single Babel model_calls record has
+// verified compiler/validator pricing rather than an unpriced or consumer-only snapshot (R5-P2-04).
+func isModelCallPricingKnown(cm Record, costUSD float64) bool {
+	basis := strings.ToLower(strings.TrimSpace(textValue(cm["pricing_basis"])))
+	if basis != "" && !isKnownPricingBasis(basis) {
+		return false
+	}
+	if pricingObj := object(cm["pricing"]); pricingObj != nil {
+		if v, ok := pricingObj["compiler_pricing_configured"].(bool); ok {
+			return v
+		}
+		if v, ok := pricingObj["compiler_configured"].(bool); ok {
+			return v
+		}
+		compIn, _ := reportNumber(pricingObj["compiler_input_usd_per_1m"])
+		compOut, _ := reportNumber(pricingObj["compiler_output_usd_per_1m"])
+		if compIn > 0 || compOut > 0 {
+			return true
+		}
+		consIn, _ := reportNumber(pricingObj["consumer_input_usd_per_1m"])
+		consCfgd, hasConsCfgd := pricingObj["consumer_pricing_configured"].(bool)
+		if !hasConsCfgd {
+			consCfgd, hasConsCfgd = pricingObj["consumer_configured"].(bool)
+		}
+		if consIn > 0 || (hasConsCfgd && consCfgd) {
+			return costUSD > 0 || basis == telemetry.PricingBasisModelSnapshot
+		}
+		if cfgd, ok := pricingObj["configured"].(bool); ok && cfgd {
+			return true
+		}
+	}
+	if costUSD > 0 {
+		return true
+	}
+	return isKnownPricingBasis(basis)
+}
+
+func entryHasCompilerPricing(e *proxyLedgerEntrySnapshot) bool {
+	if e == nil {
+		return false
+	}
+	if e.PricingBasis != "" && !isKnownPricingBasis(e.PricingBasis) {
+		return false
+	}
+	if e.HasCompilerPricingConfigured {
+		return e.CompilerPricingConfigured
+	}
+	if e.CompilerInputUSDPer1M > 0 || e.CompilerOutputUSDPer1M > 0 {
+		return true
+	}
+	if e.ConsumerInputUSDPer1M > 0 || (e.HasConsumerPricingConfigured && e.ConsumerPricingConfigured) {
+		// Consumer-only pricing snapshot without explicit compiler rate never implies known $0 compiler cost.
+		return false
+	}
+	return e.PricingAvailable || e.PricingConfigured || isKnownPricingBasis(e.PricingBasis)
+}
+
 func parseLedgerEntryRecord(em Record) *proxyLedgerEntrySnapshot {
 	if em == nil {
 		return nil
@@ -1374,8 +1655,29 @@ func parseLedgerEntryRecord(em Record) *proxyLedgerEntrySnapshot {
 	}
 	e.CacheHit, _ = em["cache_hit"].(bool)
 	e.PricingAvailable, _ = em["pricing_available"].(bool)
+	if v, ok := em["compiler_pricing_configured"].(bool); ok {
+		e.HasCompilerPricingConfigured = true
+		e.CompilerPricingConfigured = v
+	}
 	if ps := object(em["pricing_snapshot"]); ps != nil {
 		e.PricingConfigured, _ = ps["configured"].(bool)
+		e.ConsumerInputUSDPer1M, _ = reportNumber(ps["consumer_input_usd_per_1m"])
+		e.CompilerInputUSDPer1M, _ = reportNumber(ps["compiler_input_usd_per_1m"])
+		e.CompilerOutputUSDPer1M, _ = reportNumber(ps["compiler_output_usd_per_1m"])
+		if v, ok := ps["consumer_pricing_configured"].(bool); ok {
+			e.HasConsumerPricingConfigured = true
+			e.ConsumerPricingConfigured = v
+		} else if v, ok := ps["consumer_configured"].(bool); ok {
+			e.HasConsumerPricingConfigured = true
+			e.ConsumerPricingConfigured = v
+		}
+		if v, ok := ps["compiler_pricing_configured"].(bool); ok {
+			e.HasCompilerPricingConfigured = true
+			e.CompilerPricingConfigured = v
+		} else if v, ok := ps["compiler_configured"].(bool); ok {
+			e.HasCompilerPricingConfigured = true
+			e.CompilerPricingConfigured = v
+		}
 	}
 	e.OriginalTokens, _ = integer(em["original_tokens"])
 	e.SentTokens, _ = integer(em["sent_tokens"])
@@ -1484,13 +1786,8 @@ func fetchProxyRequestLedger(client *http.Client, endpoint, authToken, requestID
 			inTok, _ := integer(cm["input_tokens"])
 			outTok, _ := integer(cm["output_tokens"])
 			costUSD, _ := reportNumber(cm["cost_usd"])
-			pricingObj := object(cm["pricing"])
-			pricingCfgd := false
-			if pricingObj != nil {
-				pricingCfgd, _ = pricingObj["configured"].(bool)
-			}
-			callKnown := costUSD > 0 || pricingCfgd || isKnownPricingBasis(textValue(cm["pricing_basis"]))
-			if purpose == "async_warmup" {
+			callKnown := isModelCallPricingKnown(cm, costUSD)
+			if isAsyncWarmupPurpose(purpose) {
 				out.AsyncWarmupCompilerInTokens += inTok
 				out.AsyncWarmupCompilerOutTokens += outTok
 				if out.AsyncWarmupOperatingCostUSD == 0 && costUSD > 0 {
@@ -1498,7 +1795,7 @@ func fetchProxyRequestLedger(client *http.Client, endpoint, authToken, requestID
 				}
 			}
 			switch purpose {
-			case "validator", "reader":
+			case string(telemetry.PurposeValidator), string(telemetry.PurposeReader):
 				valCallsCount++
 				if !callKnown {
 					allValCallsKnown = false
@@ -1524,8 +1821,9 @@ func fetchProxyRequestLedger(client *http.Client, endpoint, authToken, requestID
 			out.TotalOperatingCostUSD = out.CompilerCostUSD + out.ValidatorCostUSD
 		}
 
-		// R4-P2-10: Distinguish observed $0.00 (known pricing or zero calls) from unpriced calls.
-		entryKnown := out.Entry != nil && (out.Entry.PricingAvailable || out.Entry.PricingConfigured || isKnownPricingBasis(out.Entry.PricingBasis))
+		// R4-P2-10 / R5-P2-04: Distinguish observed $0.00 (known compiler pricing or zero calls)
+		// from unpriced or consumer-only calls.
+		entryKnown := entryHasCompilerPricing(out.Entry)
 		if !hasExplicitCompKnown {
 			switch {
 			case out.CompilerInputTokens == 0 && out.CompilerOutputTokens == 0:
@@ -1537,6 +1835,8 @@ func fetchProxyRequestLedger(client *http.Client, endpoint, authToken, requestID
 			default:
 				out.CompilerCostKnown = false
 			}
+		} else if compCallsCount > 0 && !allCompCallsKnown {
+			out.CompilerCostKnown = false
 		}
 		if !hasExplicitValKnown {
 			switch {
@@ -1549,6 +1849,8 @@ func fetchProxyRequestLedger(client *http.Client, endpoint, authToken, requestID
 			default:
 				out.ValidatorCostKnown = false
 			}
+		} else if valCallsCount > 0 && !allValCallsKnown {
+			out.ValidatorCostKnown = false
 		}
 		return out, true
 	}
@@ -1621,6 +1923,10 @@ func isLLMStrategyName(s string) bool {
 // warmup-drain boundaries, optional cache isolation, per-request & arm-level operating-cost
 // attribution, full-request token accounting, and strict per-arm contract verification.
 func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, cases []BenchmarkCase, datasetSHA string, arms []string, writer io.Writer) (summary BenchmarkRunSummary, retErr error) {
+	return runBenchmarkProxyE2EInternal(o, upstreamBase, consumerKey, cases, datasetSHA, arms, writer, true)
+}
+
+func runBenchmarkProxyE2EInternal(o benchmarkOptions, upstreamBase, consumerKey string, cases []BenchmarkCase, datasetSHA string, arms []string, writer io.Writer, writeSummary bool) (summary BenchmarkRunSummary, retErr error) {
 	started := time.Now()
 	tc, err := NewBenchmarkTokenCounter(o.tokenEncoding)
 	if err != nil {
@@ -1691,75 +1997,78 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 	}
 	cfgSnap := fetchProxyServerConfig(client, o.endpoint, authToken, fallbackHealthPtr, &mgmtRequests)
 
-	hasOrigPolicy := cfgSnap.HasPolicy
 	origAsyncWarmup := cfgSnap.AsyncWarmup
-	origLocalFastPath := cfgSnap.LocalFastPath
-	hasOrigPolicyRev := cfgSnap.HasPolicyRevision
-	origPolicyRev := cfgSnap.PolicyRevision
-
-	policyMutated := false
+	var activeReceipt *policyMutationReceipt
 	policyMutationRefused := false
-	hasMutatedPolicyRev := false
-	mutatedPolicyRev := uint64(0)
 
-	// R4-P1-01: Safe CAS restoration helper. Never overwrites a concurrent operator's
-	// newer policy_revision, verifies restoration succeeded, and always propagates errors.
+	// R5-P1-01: Strict receipt-bound CAS restoration helper.
+	// Always restores the exact pre-arm policy replaced on the exact mutated instance and
+	// atomic policy_revision; refuses unconditional or cross-instance restoration.
 	restoreRuntimePolicy := func(reason string, observedHealth *proxyE2EHealthSnapshot) error {
-		if !policyMutated {
+		if activeReceipt == nil {
 			return nil
 		}
-		if !hasOrigPolicy {
-			return fmt.Errorf("cannot restore proxy runtime policy (%s): original policy was never observed", reason)
+		receipt := *activeReceipt
+		if receipt.InstanceID == "" || receipt.AppliedRevision == 0 {
+			activeReceipt = nil
+			return fmt.Errorf("cannot restore proxy runtime policy (%s): incomplete mutation receipt (instance_id=%q applied_revision=%d); refusing unconditional restore", reason, receipt.InstanceID, receipt.AppliedRevision)
 		}
-		if hasMutatedPolicyRev {
-			var revSnap proxyE2EHealthSnapshot
-			var okRevSnap bool
-			if observedHealth != nil && observedHealth.HasPolicyRevision {
-				revSnap = *observedHealth
-				okRevSnap = true
-			} else {
-				revSnap, okRevSnap = fetchProxyE2EHealthCounted(client, o.endpoint, &mgmtRequests)
-			}
-			if okRevSnap && revSnap.HasPolicyRevision && revSnap.PolicyRevision != mutatedPolicyRev {
-				policyMutated = false
-				return fmt.Errorf("runtime policy restoration aborted (%s): policy_revision_conflict (expected=%d, current=%d); preserved newer operator policy", reason, mutatedPolicyRev, revSnap.PolicyRevision)
-			}
+		var revSnap proxyE2EHealthSnapshot
+		var okRevSnap bool
+		if observedHealth != nil && observedHealth.HasPolicyRevision && observedHealth.InstanceID != "" {
+			revSnap = *observedHealth
+			okRevSnap = true
+		} else {
+			revSnap, okRevSnap = fetchProxyE2EHealthCounted(client, o.endpoint, &mgmtRequests)
 		}
-		var expectedRevPtr *uint64
-		if hasMutatedPolicyRev {
-			rev := mutatedPolicyRev
-			expectedRevPtr = &rev
+		if !okRevSnap || revSnap.InstanceID == "" || !revSnap.HasPolicyRevision {
+			activeReceipt = nil
+			return fmt.Errorf("runtime policy restoration aborted (%s): unable to confirm current instance_id and policy_revision before CAS restore (ok=%t instance_id=%q has_rev=%t)", reason, okRevSnap, revSnap.InstanceID, revSnap.HasPolicyRevision)
 		}
-		res := updateProxyRuntimePolicy(client, o.endpoint, authToken, origAsyncWarmup, origLocalFastPath, expectedRevPtr, &mgmtRequests)
+		if revSnap.InstanceID != receipt.InstanceID {
+			activeReceipt = nil
+			return fmt.Errorf("runtime policy restoration aborted (%s): instance_id changed (mutated=%q, current=%q); refusing cross-instance restore", reason, receipt.InstanceID, revSnap.InstanceID)
+		}
+		if revSnap.PolicyRevision != receipt.AppliedRevision {
+			activeReceipt = nil
+			return fmt.Errorf("runtime policy restoration aborted (%s): policy_revision_conflict (expected=%d, current=%d); preserved newer operator policy", reason, receipt.AppliedRevision, revSnap.PolicyRevision)
+		}
+		expectedRev := receipt.AppliedRevision
+		res := updateProxyRuntimePolicy(client, o.endpoint, authToken, receipt.BeforePolicy.AsyncWarmup, receipt.BeforePolicy.LocalFastPath, &expectedRev, &mgmtRequests)
+		if res.InstanceID != "" && res.InstanceID != receipt.InstanceID {
+			activeReceipt = nil
+			return fmt.Errorf("runtime policy restoration aborted (%s): response instance_id mismatch (mutated=%q, got=%q)", reason, receipt.InstanceID, res.InstanceID)
+		}
 		if res.Conflict {
-			policyMutated = false
+			activeReceipt = nil
 			return fmt.Errorf("runtime policy restoration aborted (%s): %w", reason, res.Err)
 		}
 		if !res.Applied {
+			activeReceipt = nil
+			if res.Ambiguous {
+				probe, okProbe := fetchProxyE2EHealthCounted(client, o.endpoint, &mgmtRequests)
+				if okProbe {
+					return fmt.Errorf("runtime policy restoration failed (indeterminate state, %s): %w (follow-up /healthz instance_id=%q policy_revision=%d async_warmup=%t local_fast_path=%t)", reason, res.Err, probe.InstanceID, probe.PolicyRevision, probe.AsyncWarmup, probe.LocalFastPath)
+				}
+				return fmt.Errorf("runtime policy restoration failed (indeterminate state, %s): %w (follow-up /healthz unavailable)", reason, res.Err)
+			}
 			return fmt.Errorf("runtime policy restoration failed (%s): %w", reason, res.Err)
 		}
-		// Confirm restored state matches original when POST /api/logs didn't echo proxy_speed.
+		// Confirm restored state matches BeforePolicy when POST /api/logs didn't echo proxy_speed.
 		if !res.HasProxySpeed {
 			verifySnap, okVerify := fetchProxyE2EHealthCounted(client, o.endpoint, &mgmtRequests)
-			if !okVerify || !verifySnap.HasProxySpeed || verifySnap.AsyncWarmup != origAsyncWarmup || verifySnap.LocalFastPath != origLocalFastPath {
-				return fmt.Errorf("runtime policy restoration unconfirmed (%s): failed to confirm original async_warmup=%t local_fast_path=%t", reason, origAsyncWarmup, origLocalFastPath)
-			}
-			if verifySnap.HasPolicyRevision {
-				origPolicyRev = verifySnap.PolicyRevision
-				hasOrigPolicyRev = true
+			if !okVerify || verifySnap.InstanceID != receipt.InstanceID || !verifySnap.HasProxySpeed ||
+				verifySnap.AsyncWarmup != receipt.BeforePolicy.AsyncWarmup || verifySnap.LocalFastPath != receipt.BeforePolicy.LocalFastPath {
+				activeReceipt = nil
+				return fmt.Errorf("runtime policy restoration unconfirmed (%s): failed to confirm original async_warmup=%t local_fast_path=%t on instance %q", reason, receipt.BeforePolicy.AsyncWarmup, receipt.BeforePolicy.LocalFastPath, receipt.InstanceID)
 			}
 		}
-		policyMutated = false
-		hasMutatedPolicyRev = false
-		if res.HasRevision {
-			origPolicyRev = res.PolicyRevision
-			hasOrigPolicyRev = true
-		}
+		activeReceipt = nil
 		return nil
 	}
 
 	defer func() {
-		if policyMutated {
+		if activeReceipt != nil {
 			if rErr := restoreRuntimePolicy("deferred_cleanup", nil); rErr != nil {
 				if retErr == nil {
 					retErr = rErr
@@ -1941,7 +2250,8 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 		contract.PreArmWarmupDrained = preDrained
 		contract.PreArmWarmupDrainMethod = preDrainMethod
 
-		if hasPreHealth && preHealth.HasProxySpeed {
+		hasFreshPreArmPolicy := hasPreHealth && preHealth.HasProxySpeed
+		if hasFreshPreArmPolicy {
 			curPolicyVerified = true
 			curPolicyAsyncWarmup = preHealth.AsyncWarmup
 			curPolicyLocalFast = preHealth.LocalFastPath
@@ -1957,12 +2267,15 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 		}
 		contract.ProxyMode = curProxyMode
 
-		if hasPreHealth && preHealth.HasPolicyRevision {
-			curPolicyRev = preHealth.PolicyRevision
-			hasCurPolicyRev = true
-		} else if hasOrigPolicyRev {
-			curPolicyRev = origPolicyRev
-			hasCurPolicyRev = true
+		// R5-P1-01: Bind CAS mutation strictly to the fresh pre-arm /healthz snapshot
+		// (policy values + positive policy_revision + instance_id) rather than stale run-start state.
+		curInstanceID := ""
+		if hasPreHealth {
+			curInstanceID = preHealth.InstanceID
+			if preHealth.HasPolicyRevision {
+				curPolicyRev = preHealth.PolicyRevision
+				hasCurPolicyRev = true
+			}
 		}
 
 		// R4-P2-08: Optional explicit cache isolation between arms via canonical clear_cache action.
@@ -1975,10 +2288,11 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 			}
 		}
 
-		// R4-P1-01: Safely adjust global runtime policy ONLY when original policy was observed
-		// AND the operator explicitly opted in via --allow-runtime-policy-mutation.
+		// R5-P1-01: Safely adjust global runtime policy ONLY when explicitly opted in via
+		// --allow-runtime-policy-mutation AND a fresh pre-arm policy snapshot with positive
+		// policy_revision and instance_id was observed.
 		tryMutatePolicy := func(wantAsync, wantLocal bool) error {
-			if !hasOrigPolicy {
+			if !curPolicyVerified {
 				policyMutationRefused = true
 				policyMutationRefusedReason = "cannot mutate global proxy runtime policy: original runtime policy could not be observed"
 				return nil
@@ -1988,14 +2302,53 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 				policyMutationRefusedReason = "refused global runtime policy mutation on shared instance without explicit --allow-runtime-policy-mutation"
 				return nil
 			}
-			var expectedRevPtr *uint64
-			if hasCurPolicyRev {
-				rev := curPolicyRev
-				expectedRevPtr = &rev
+			if !hasFreshPreArmPolicy {
+				policyMutationRefused = true
+				policyMutationRefusedReason = "cannot mutate global proxy runtime policy: fresh pre-arm runtime policy snapshot could not be observed from /healthz"
+				return nil
 			}
-			res := updateProxyRuntimePolicy(client, o.endpoint, authToken, wantAsync, wantLocal, expectedRevPtr, &mgmtRequests)
+			if !hasCurPolicyRev || curPolicyRev == 0 {
+				policyMutationRefused = true
+				policyMutationRefusedReason = "cannot mutate global proxy runtime policy: server did not report a positive policy_revision required for CAS"
+				return nil
+			}
+			if curInstanceID == "" {
+				policyMutationRefused = true
+				policyMutationRefusedReason = "cannot mutate global proxy runtime policy: server did not report instance_id required for cross-instance restore safety"
+				return nil
+			}
+			beforePolicy := runtimePolicyState{
+				AsyncWarmup:   curPolicyAsyncWarmup,
+				LocalFastPath: curPolicyLocalFast,
+			}
+			expectedRev := curPolicyRev
+			res := updateProxyRuntimePolicy(client, o.endpoint, authToken, wantAsync, wantLocal, &expectedRev, &mgmtRequests)
+			if res.Applied && res.InstanceID != "" && res.InstanceID != curInstanceID {
+				res.Applied = false
+				res.Ambiguous = true
+				res.Err = fmt.Errorf("update_policy response instance_id mismatch (expected=%q, got=%q)", curInstanceID, res.InstanceID)
+			}
 			if res.Conflict {
 				return fmt.Errorf("arm %s runtime policy update aborted: %w", arm, res.Err)
+			}
+			if res.Ambiguous {
+				probe, okProbe := fetchProxyE2EHealthCounted(client, o.endpoint, &mgmtRequests)
+				if okProbe {
+					stateHint := "revision_unchanged"
+					if probe.InstanceID != curInstanceID {
+						stateHint = "instance_changed"
+					} else if probe.HasPolicyRevision && probe.PolicyRevision != expectedRev {
+						stateHint = "revision_advanced_mutation_may_have_applied"
+					}
+					return fmt.Errorf(
+						"arm %s runtime policy mutation indeterminate (%v): follow-up /healthz [%s] instance_id=%q (before=%q) policy_revision=%d (before=%d) async_warmup=%t local_fast_path=%t (target=%t/%t); refusing silent continuation or blind restore",
+						arm, res.Err, stateHint, probe.InstanceID, curInstanceID, probe.PolicyRevision, expectedRev, probe.AsyncWarmup, probe.LocalFastPath, wantAsync, wantLocal,
+					)
+				}
+				return fmt.Errorf(
+					"arm %s runtime policy mutation indeterminate (%v): follow-up /healthz unavailable (before instance_id=%q policy_revision=%d); refusing silent continuation or blind restore",
+					arm, res.Err, curInstanceID, expectedRev,
+				)
 			}
 			if !res.Applied {
 				if res.Err != nil {
@@ -2005,32 +2358,30 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 				}
 				return nil
 			}
-			policyMutated = true
+			activeReceipt = &policyMutationReceipt{
+				InstanceID:      curInstanceID,
+				BeforeRevision:  expectedRev,
+				AppliedRevision: res.PolicyRevision,
+				BeforePolicy:    beforePolicy,
+				AppliedPolicy: runtimePolicyState{
+					AsyncWarmup:   wantAsync,
+					LocalFastPath: wantLocal,
+				},
+			}
 			restorePolicyAfter = true
 			curPolicyVerified = true
 			curPolicyAsyncWarmup = wantAsync
 			curPolicyLocalFast = wantLocal
-			if res.HasRevision {
-				hasMutatedPolicyRev = true
-				mutatedPolicyRev = res.PolicyRevision
-				curPolicyRev = res.PolicyRevision
-				hasCurPolicyRev = true
-			} else {
-				if hAfter, okH := fetchProxyE2EHealthCounted(client, o.endpoint, &mgmtRequests); okH && hAfter.HasPolicyRevision {
-					hasMutatedPolicyRev = true
-					mutatedPolicyRev = hAfter.PolicyRevision
-					curPolicyRev = hAfter.PolicyRevision
-					hasCurPolicyRev = true
-				}
-			}
+			curPolicyRev = res.PolicyRevision
+			hasCurPolicyRev = true
 			return nil
 		}
 
 		if arm == "C" {
-			if !hasOrigPolicy {
+			if !curPolicyVerified {
 				policyMutationRefused = true
 				policyMutationRefusedReason = "cannot mutate global proxy runtime policy: original runtime policy could not be observed"
-			} else if curPolicyVerified && (curPolicyAsyncWarmup || curPolicyLocalFast) {
+			} else if curPolicyAsyncWarmup || curPolicyLocalFast {
 				if mutErr := tryMutatePolicy(false, false); mutErr != nil {
 					return BenchmarkRunSummary{}, mutErr
 				}
@@ -2505,18 +2856,18 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 			deltaCompOut = maxInt64(0, afterArmHealth.PureCompilerOutTokens-beforeArmHealth.PureCompilerOutTokens)
 			deltaValIn = maxInt64(0, afterArmHealth.ValidatorInTokens-beforeArmHealth.ValidatorInTokens)
 			deltaValOut = maxInt64(0, afterArmHealth.ValidatorOutTokens-beforeArmHealth.ValidatorOutTokens)
-			if afterArmHealth.PricingConfigured {
+			if afterArmHealth.PricingConfigured || afterArmHealth.CompilerCostUSD > beforeArmHealth.CompilerCostUSD || afterArmHealth.ValidatorCostUSD > beforeArmHealth.ValidatorCostUSD {
 				deltaCompUSD = maxFloat64(0, afterArmHealth.CompilerCostUSD-beforeArmHealth.CompilerCostUSD)
 				deltaValUSD = maxFloat64(0, afterArmHealth.ValidatorCostUSD-beforeArmHealth.ValidatorCostUSD)
 			}
 		}
-		healthDeltaTokens := deltaCompIn + deltaCompOut + deltaValIn + deltaValOut
-		healthDeltaPricingKnown := afterArmHealth.PricingConfigured || healthDeltaTokens == 0
+		hasUnpricedCorrelated := correlatedLedgerCount > 0 && correlatedCostKnownCount < correlatedLedgerCount
 
-		// Reconcile per-request and arm-level Babel operating expenditure (R4-P2-09, R4-P2-10, R4-P2-11).
-		// Unassignable session-delta residuals remain strictly at ARM LEVEL (NEVER smeared across individual cases!).
+		// Reconcile per-request and arm-level Babel operating expenditure (R4-P2-09..11, R5-P2-02, R5-P2-04).
+		// Unassignable session-delta residuals are ALWAYS computed as max(0, sessionDelta - correlatedSum)
+		// across full, partial, and zero correlation, and remain strictly at ARM LEVEL (NEVER smeared!).
 		switch {
-		case len(completedIdx) > 0 && correlatedLedgerCount == len(completedIdx) && hasArmHealthDelta:
+		case hasArmHealthDelta:
 			resCompIn := maxInt64(0, deltaCompIn-sumReqCompIn)
 			resCompOut := maxInt64(0, deltaCompOut-sumReqCompOut)
 			resValIn := maxInt64(0, deltaValIn-sumReqValIn)
@@ -2525,10 +2876,39 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 			resValUSD := maxFloat64(0, deltaValUSD-sumReqValUSD)
 			hasResTokens := resCompIn > 0 || resCompOut > 0 || resValIn > 0 || resValOut > 0
 			hasResUSD := resCompUSD > 0 || resValUSD > 0
-			resPricingKnown := !hasResTokens || healthDeltaPricingKnown || hasResUSD
-			allReqKnown := correlatedCostKnownCount == len(completedIdx)
+
+			resCompPricingKnown := isHealthDeltaCostKnown(
+				resCompIn+resCompOut, resCompUSD,
+				afterArmHealth.HasCompilerCostKnown, afterArmHealth.CompilerCostKnown,
+				afterArmHealth, armProfileInfo, armProfileFound, hasUnpricedCorrelated,
+			)
+			resValPricingKnown := isHealthDeltaCostKnown(
+				resValIn+resValOut, resValUSD,
+				afterArmHealth.HasValidatorCostKnown, afterArmHealth.ValidatorCostKnown,
+				afterArmHealth, armProfileInfo, armProfileFound, hasUnpricedCorrelated,
+			)
+			resPricingKnown := resCompPricingKnown && resValPricingKnown
+
+			fullCorrelated := len(completedIdx) > 0 && correlatedLedgerCount == len(completedIdx)
+			partialCorrelated := correlatedLedgerCount > 0 && correlatedLedgerCount < len(completedIdx)
+			allCorrelatedKnown := correlatedCostKnownCount == correlatedLedgerCount
+			partialConsistent := true
+			if partialCorrelated {
+				const usdEps = 1e-6
+				if deltaCompIn < sumReqCompIn || deltaCompOut < sumReqCompOut ||
+					deltaValIn < sumReqValIn || deltaValOut < sumReqValOut ||
+					deltaCompUSD+usdEps < sumReqCompUSD || deltaValUSD+usdEps < sumReqValUSD {
+					partialConsistent = false
+				}
+			}
 
 			if hasResTokens || hasResUSD {
+				disclosure := "unattributed session-delta operating spend accounted at arm level only (never smeared across individual cases)"
+				if partialCorrelated {
+					disclosure = "partial per-request ledger coverage: residual session-delta operating spend (session_delta - correlated_requests) accounted at arm level only (never smeared across individual cases)"
+				} else if correlatedLedgerCount == 0 {
+					disclosure = "session-delta operating spend accounted at arm level only (per-request ledger unavailable; never smeared across individual cases)"
+				}
 				armResiduals[arm] = armResidualMeta{
 					compIn:     resCompIn,
 					compOut:    resCompOut,
@@ -2536,24 +2916,37 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 					valOut:     resValOut,
 					compUSD:    roundUSD(resCompUSD),
 					valUSD:     roundUSD(resValUSD),
-					disclosure: "unattributed session-delta operating spend accounted at arm level only (never smeared across individual cases)",
+					disclosure: disclosure,
 				}
 				contract.ArmResidualCompilerCostUSD = roundUSD(resCompUSD)
 				contract.ArmResidualValidatorCostUSD = roundUSD(resValUSD)
 			}
 
-			if allReqKnown && resPricingKnown {
+			switch {
+			case !partialConsistent:
+				contract.OperatingCostObserved = false
+				contract.OperatingCostSource = "partial_ledger_inconsistent_delta"
+				contract.OperatingCostBasis = OperatingCostBasisMixedEstimate
+			case allCorrelatedKnown && resPricingKnown:
 				contract.OperatingCostObserved = true
-				if hasResTokens || hasResUSD {
-					contract.OperatingCostSource = "request_ledger+arm_session_delta"
-					contract.OperatingCostBasis = OperatingCostBasisSessionDelta
-				} else {
+				switch {
+				case fullCorrelated && !(hasResTokens || hasResUSD):
 					contract.OperatingCostSource = "request_ledger"
 					contract.OperatingCostBasis = OperatingCostBasisRequestLedger
+				case correlatedLedgerCount > 0:
+					contract.OperatingCostSource = "request_ledger+arm_session_delta"
+					contract.OperatingCostBasis = OperatingCostBasisSessionDelta
+				default:
+					contract.OperatingCostSource = "healthz_delta"
+					contract.OperatingCostBasis = OperatingCostBasisSessionDelta
 				}
-			} else {
+			default:
 				contract.OperatingCostObserved = false
-				contract.OperatingCostSource = "request_ledger_unpriced"
+				if correlatedLedgerCount > 0 {
+					contract.OperatingCostSource = "request_ledger_unpriced"
+				} else {
+					contract.OperatingCostSource = "healthz_delta_unpriced"
+				}
 				contract.OperatingCostBasis = OperatingCostBasisMixedEstimate
 			}
 
@@ -2565,30 +2958,6 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 			} else {
 				contract.OperatingCostObserved = false
 				contract.OperatingCostSource = "request_ledger_unpriced"
-				contract.OperatingCostBasis = OperatingCostBasisMixedEstimate
-			}
-
-		case hasArmHealthDelta:
-			if healthDeltaTokens > 0 || deltaCompUSD > 0 || deltaValUSD > 0 {
-				armResiduals[arm] = armResidualMeta{
-					compIn:     deltaCompIn,
-					compOut:    deltaCompOut,
-					valIn:      deltaValIn,
-					valOut:     deltaValOut,
-					compUSD:    roundUSD(deltaCompUSD),
-					valUSD:     roundUSD(deltaValUSD),
-					disclosure: "session-delta operating spend accounted at arm level only (per-request ledger unavailable; never smeared across individual cases)",
-				}
-				contract.ArmResidualCompilerCostUSD = roundUSD(deltaCompUSD)
-				contract.ArmResidualValidatorCostUSD = roundUSD(deltaValUSD)
-			}
-			if healthDeltaPricingKnown {
-				contract.OperatingCostObserved = true
-				contract.OperatingCostSource = "healthz_delta"
-				contract.OperatingCostBasis = OperatingCostBasisSessionDelta
-			} else {
-				contract.OperatingCostObserved = false
-				contract.OperatingCostSource = "healthz_delta_unpriced"
 				contract.OperatingCostBasis = OperatingCostBasisMixedEstimate
 			}
 
@@ -2889,11 +3258,11 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 			}
 			m.ObservedStrategyDistribution = dist
 		}
-		m.OperatingCostObserved = c.OperatingCostObserved
-		m.OperatingCostBasis = c.OperatingCostBasis
+		rm, hasRes := armResiduals[c.Arm]
 		if applyArmLevelResidual {
+			m.OperatingCostObserved = c.OperatingCostObserved
+			m.OperatingCostBasis = c.OperatingCostBasis
 			reqAsync := armReqAsync[c.Arm]
-			rm, hasRes := armResiduals[c.Arm]
 			if reqAsync.compIn > 0 || reqAsync.compOut > 0 || reqAsync.costUSD > 0 || hasRes {
 				m.AsyncWarmupCompilerInputTokens = reqAsync.compIn + rm.compIn
 				m.AsyncWarmupCompilerOutputTokens = reqAsync.compOut + rm.compOut
@@ -2930,8 +3299,23 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 					}
 				}
 			}
+		} else {
+			// R5-P2-02: Never assign arm-level fully observed status to scenario-level metrics
+			// when arm-level residual spend exists that cannot be attributed to scenarios.
+			if hasRes || !c.OperatingCostObserved || !m.OperatingCostObserved {
+				m.OperatingCostObserved = false
+				if !c.OperatingCostObserved {
+					m.OperatingCostBasis = c.OperatingCostBasis
+				} else if hasRes {
+					m.OperatingCostBasis = OperatingCostBasisSessionDelta
+					m.ArmResidualCostDisclosure = rm.disclosure
+				}
+			} else {
+				m.OperatingCostObserved = true
+				m.OperatingCostBasis = c.OperatingCostBasis
+			}
 		}
-		if !c.OperatingCostObserved {
+		if !m.OperatingCostObserved {
 			m.GrossUpstreamSavingsOnly = true
 			// Never present upstream-only reduction as net savings when operating spend is unobserved (ACC-19).
 			m.NetCostUSD = 0
@@ -3028,10 +3412,62 @@ func RunBenchmarkProxyE2E(o benchmarkOptions, upstreamBase, consumerKey string, 
 		HealthzDelta:                 healthDelta,
 	}
 
-	if err := enc.Encode(summary); err != nil {
-		return BenchmarkRunSummary{}, err
+	if writer != nil && writeSummary {
+		if err := enc.Encode(summary); err != nil {
+			return BenchmarkRunSummary{}, err
+		}
 	}
 	return summary, nil
+}
+
+// isHealthDeltaCostKnown strictly checks whether non-zero arm session-delta operating tokens
+// have verified compiler/validator pricing rather than consumer-only or unknown rates (R5-P2-04).
+func isHealthDeltaCostKnown(
+	tokens int64,
+	deltaUSD float64,
+	hasExplicitKnown bool,
+	explicitKnown bool,
+	afterHealth proxyE2EHealthSnapshot,
+	armProfile proxyServerProfileInfo,
+	armProfileFound bool,
+	hasUnpricedCorrelated bool,
+) bool {
+	if tokens <= 0 {
+		return true
+	}
+	if hasExplicitKnown {
+		if !explicitKnown {
+			return false
+		}
+		if deltaUSD == 0 && afterHealth.PricingBasis != "" && !isKnownPricingBasis(afterHealth.PricingBasis) {
+			return false
+		}
+		return true
+	}
+	if deltaUSD > 0 {
+		return true
+	}
+	if afterHealth.PricingBasis != "" && !isKnownPricingBasis(afterHealth.PricingBasis) {
+		return false
+	}
+	if hasUnpricedCorrelated {
+		return false
+	}
+	if armProfileFound {
+		if armProfile.HasCompilerPricingConfigured {
+			return armProfile.CompilerPricingConfigured
+		}
+		if armProfile.ConsumerInputUSDPer1M > 0 && armProfile.CompilerInputUSDPer1M <= 0 && armProfile.CompilerOutputUSDPer1M <= 0 && !armProfile.HasModelRates {
+			return false
+		}
+	}
+	if afterHealth.HasProfilePricing && afterHealth.ProfileConsumerPrice > 0 && afterHealth.ProfileCompilerInPrice <= 0 && afterHealth.ProfileCompilerOutPrice <= 0 {
+		return false
+	}
+	if afterHealth.HasConsumerPricingConfigured && afterHealth.ConsumerPricingConfigured && !afterHealth.HasCompilerCostKnown {
+		return false
+	}
+	return afterHealth.PricingConfigured
 }
 
 func maxInt64(a, b int64) int64 {

@@ -14,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/XavierJu007/Babel-Compiler/internal/telemetry"
 )
 
 // TestR4_P1_01_SafeRuntimePolicyMutationAndRestoration covers ALL 5 required
@@ -128,6 +130,7 @@ func TestR4_P1_01_SafeRuntimePolicyMutationAndRestoration(t *testing.T) {
 				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(Record{
 					"status":          "ok",
+					"instance_id":     "mock-inst-sub2",
 					"policy_revision": rev,
 					"proxy_mode":      "active",
 					"metrics":         Record{"requests_total": 1},
@@ -143,7 +146,7 @@ func TestR4_P1_01_SafeRuntimePolicyMutationAndRestoration(t *testing.T) {
 						cur := policyRev
 						mu.Unlock()
 						w.WriteHeader(http.StatusConflict)
-						_ = json.NewEncoder(w).Encode(Record{"error": "policy_revision_conflict", "policy_revision": cur})
+						_ = json.NewEncoder(w).Encode(Record{"error": "policy_revision_conflict", "instance_id": "mock-inst-sub2", "policy_revision": cur})
 						return
 					}
 				}
@@ -158,6 +161,7 @@ func TestR4_P1_01_SafeRuntimePolicyMutationAndRestoration(t *testing.T) {
 				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(Record{
 					"status":          "ok",
+					"instance_id":     "mock-inst-sub2",
 					"policy_revision": rev,
 					"proxy_speed":     Record{"async_warmup": a, "local_fast_path": l},
 				})
@@ -227,6 +231,7 @@ func TestR4_P1_01_SafeRuntimePolicyMutationAndRestoration(t *testing.T) {
 				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(Record{
 					"status":          "ok",
+					"instance_id":     "mock-inst-sub3",
 					"policy_revision": rev,
 					"proxy_mode":      "active",
 					"metrics":         Record{"requests_total": 1},
@@ -255,6 +260,7 @@ func TestR4_P1_01_SafeRuntimePolicyMutationAndRestoration(t *testing.T) {
 				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(Record{
 					"status":          "ok",
+					"instance_id":     "mock-inst-sub3",
 					"policy_revision": rev,
 					"proxy_speed":     Record{"async_warmup": a, "local_fast_path": l},
 				})
@@ -322,6 +328,7 @@ func TestR4_P1_01_SafeRuntimePolicyMutationAndRestoration(t *testing.T) {
 				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(Record{
 					"status":          "ok",
+					"instance_id":     "mock-inst-sub4a",
 					"policy_revision": rev,
 					"proxy_mode":      "active",
 					"metrics":         Record{"requests_total": 1},
@@ -353,6 +360,7 @@ func TestR4_P1_01_SafeRuntimePolicyMutationAndRestoration(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(Record{
 						"detail":                   "policy revision mismatch",
 						"error":                    "policy_revision_conflict",
+						"instance_id":              "mock-inst-sub4a",
 						"expected_policy_revision": expRev,
 						"policy_revision":          cur,
 					})
@@ -369,6 +377,7 @@ func TestR4_P1_01_SafeRuntimePolicyMutationAndRestoration(t *testing.T) {
 				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(Record{
 					"status":          "ok",
+					"instance_id":     "mock-inst-sub4a",
 					"policy_revision": rev,
 					"proxy_speed":     Record{"async_warmup": a, "local_fast_path": l},
 				})
@@ -441,6 +450,7 @@ func TestR4_P1_01_SafeRuntimePolicyMutationAndRestoration(t *testing.T) {
 				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(Record{
 					"status":          "ok",
+					"instance_id":     "mock-inst-sub4b",
 					"policy_revision": rev,
 					"proxy_mode":      "active",
 					"metrics":         Record{"requests_total": 1},
@@ -462,6 +472,7 @@ func TestR4_P1_01_SafeRuntimePolicyMutationAndRestoration(t *testing.T) {
 				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(Record{
 					"status":          "ok",
+					"instance_id":     "mock-inst-sub4b",
 					"policy_revision": rev,
 					"proxy_speed":     Record{"async_warmup": a, "local_fast_path": l},
 				})
@@ -642,13 +653,14 @@ func TestR4_P2_08_ExperimentalConditionCacheIsolationAndStrictArmDComparability(
 				policyRev++
 				a, l, rev := policyAsync, policyLocal, policyRev
 				mu.Unlock()
-				_ = json.NewEncoder(w).Encode(Record{"status": "ok", "policy_revision": rev, "proxy_speed": Record{"async_warmup": a, "local_fast_path": l}})
+				_ = json.NewEncoder(w).Encode(Record{"status": "ok", "instance_id": "mock-inst-cold", "policy_revision": rev, "proxy_speed": Record{"async_warmup": a, "local_fast_path": l}})
 			case "/healthz":
 				mu.Lock()
 				a, l, rev := policyAsync, policyLocal, policyRev
 				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(Record{
 					"status":          "ok",
+					"instance_id":     "mock-inst-cold",
 					"policy_revision": rev,
 					"proxy_mode":      "active",
 					"metrics":         Record{"requests_total": 3},
@@ -1085,7 +1097,7 @@ func TestR4_P2_11_AtomicWarmupOutstandingAndArmLevelResidualNoSmearing(t *testin
 							"cost_breakdown": Record{"async_warmup_usd": 0.10},
 						},
 						"model_calls": []Record{
-							{"purpose": "async_warmup", "input_tokens": 100000, "output_tokens": 0, "cost_usd": 0.10, "pricing": Record{"configured": true}},
+							{"purpose": string(telemetry.PurposeProxyAsyncWarmup), "input_tokens": 100000, "output_tokens": 0, "cost_usd": 0.10, "pricing": Record{"configured": true, "compiler_pricing_configured": true}},
 						},
 					}
 				}

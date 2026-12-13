@@ -2043,6 +2043,7 @@ func TestBenchmarkProxyE2ELedgerCorrelationFullRequestBasisAndUnobservedCost(t *
 		var mu sync.Mutex
 		policyAsync := true
 		policyLocal := true
+		policyRev := uint64(1)
 		var compInTot, compOutTot, valInTot, valOutTot int64
 		var compCostTot, valCostTot float64
 		var warmupPolls atomic.Int64
@@ -2054,10 +2055,11 @@ func TestBenchmarkProxyE2ELedgerCorrelationFullRequestBasisAndUnobservedCost(t *
 			switch r.URL.Path {
 			case "/api/config":
 				mu.Lock()
-				a, l := policyAsync, policyLocal
+				a, l, rev := policyAsync, policyLocal, policyRev
 				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(Record{
-					"active_profile": "balanced_main",
+					"active_profile":  "balanced_main",
+					"policy_revision": rev,
 					"profiles": Record{
 						"local_prof":    Record{"name": "local_prof", "strategy_preset": "local_only", "has_api_key": false},
 						"balanced_main": Record{"name": "balanced_main", "strategy_preset": "balanced", "has_api_key": true},
@@ -2074,11 +2076,14 @@ func TestBenchmarkProxyE2ELedgerCorrelationFullRequestBasisAndUnobservedCost(t *
 				if v, ok := patch["local_fast_path"].(bool); ok {
 					policyLocal = v
 				}
-				a, l := policyAsync, policyLocal
+				policyRev++
+				a, l, rev := policyAsync, policyLocal, policyRev
 				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(Record{
-					"status":      "ok",
-					"proxy_speed": Record{"async_warmup": a, "local_fast_path": l},
+					"status":          "ok",
+					"instance_id":     "mock-inst-r3",
+					"policy_revision": rev,
+					"proxy_speed":     Record{"async_warmup": a, "local_fast_path": l},
 				})
 			case "/healthz":
 				mu.Lock()
@@ -2095,13 +2100,15 @@ func TestBenchmarkProxyE2ELedgerCorrelationFullRequestBasisAndUnobservedCost(t *
 					}
 				}
 				// /healthz ROI reports combined compiler+validator tokens in compiler_input_tokens / compiler_output_tokens.
-				a, l := policyAsync, policyLocal
+				a, l, rev := policyAsync, policyLocal, policyRev
 				cIn, cOut := compInTot+valInTot, compOutTot+valOutTot
 				vIn, vOut := valInTot, valOutTot
 				cUSD, vUSD := compCostTot, valCostTot
 				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(Record{
-					"status": "ok",
+					"status":          "ok",
+					"instance_id":     "mock-inst-r3",
+					"policy_revision": rev,
 					"metrics": Record{
 						"requests_total":             10,
 						"adopted_total":              3,
