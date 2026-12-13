@@ -1,6 +1,6 @@
 # 透明代理接入指南（60 秒上手）
 
-Babel 透明代理像一个本地中间人：你的客户端（Claude Code、Codex CLI、Gemini CLI、Cursor、Python/Node SDK 等）把请求发给本机 Babel，Babel 压缩掉可压缩的冗余自然语言后，原样用**你客户端自己的 API Key** 转发给**真实上游服务**，并把上游响应直接流式返回给你。
+Babel 透明代理像一个本地中间人：你的客户端（Claude Code、Codex CLI、Gemini CLI、Cline / Cherry Studio、Python/Node SDK 等）把请求发给本机 Babel，Babel 压缩掉可压缩的冗余自然语言后，原样用**你客户端自己的 API Key** 转发给**真实上游服务**，并把上游响应直接流式返回给你。
 
 ```mermaid
 flowchart LR
@@ -79,7 +79,7 @@ flowchart LR
 
 ### 方式 A：Web 控制台
 在同一页的「透明代理上游」中，按你要代理的客户端协议填写对应字段：
-- **OpenAI 上游 (`/v1/*`)**：如 `https://api.openai.com/v1`（留空时会尝试从编译请求 URL 推导）
+- **OpenAI 上游 (`/v1/*`)**：如 `https://api.openai.com/v1`（**不可留空**，留空会返回 400，绝不回退到编译模型地址）
 - **Anthropic 上游 (`/v1/messages`)**：如 `https://api.anthropic.com`（**不可留空**，留空会返回 400）
 - **Gemini 上游 (`/v1beta/*`)**：如 `https://generativelanguage.googleapis.com`（**不可留空**，留空会返回 400）
 - 或者填写通用的 **上游服务基址（透明代理转发）**（`upstream_url`）作为默认上游；如果你使用第三方中转站，直接填中转站基址即可。
@@ -113,7 +113,7 @@ flowchart LR
 ./babel wrap -- gemini
 ```
 
-`babel wrap` 会自动注入 `OPENAI_BASE_URL`、`ANTHROPIC_BASE_URL`、`GOOGLE_GEMINI_BASE_URL`；如果你的方案没有显式配置上游，启动临时代理时会自动沿用当前终端里原本的中转地址环境变量，否则默认采用官方 Anthropic / Gemini 地址（OpenAI 若未设 `OPENAI_BASE_URL` 则沿用现有回退规则）。若当前终端设置了 `HTTP_PROXY` / `HTTPS_PROXY`，`babel wrap` 会自动向子进程 `NO_PROXY`（非 Windows 同时设置 `no_proxy`）补全 `127.0.0.1,localhost`（保留已有 `*`），确保环回代理流量不误走外层代理；收到 `SIGTERM` 时会转发给子进程以便干净退出，终端 Ctrl+C 的 `SIGINT` 则由前台进程组直接投递而不重复转发。如需复用特定端口，可运行 `./babel wrap -serve 127.0.0.1:15678 -- claude`（复用已有服务时请确保该服务已配置好对应上游）。
+`babel wrap` 会自动注入 `OPENAI_BASE_URL`、`ANTHROPIC_BASE_URL`、`GOOGLE_GEMINI_BASE_URL`；如果你的方案没有显式配置上游，启动临时代理时会自动沿用当前终端里原本的中转地址环境变量，否则默认采用官方 Anthropic / Gemini 地址（OpenAI 若方案与终端 `OPENAI_BASE_URL` 均未配置，则会保持未配置并在请求时返回 HTTP 400，绝不回退到编译模型地址）。若当前终端设置了 `HTTP_PROXY` / `HTTPS_PROXY`，`babel wrap` 会自动向子进程 `NO_PROXY`（非 Windows 同时设置 `no_proxy`）补全 `127.0.0.1,localhost`（保留已有 `*`），确保环回代理流量不误走外层代理；收到 `SIGTERM` 时会转发给子进程以便干净退出，终端 Ctrl+C 的 `SIGINT` 则由前台进程组直接投递而不重复转发。如需复用特定端口，可运行 `./babel wrap -serve 127.0.0.1:15678 -- claude`（复用已有服务时请确保该服务已配置好对应上游）。
 
 ### 手动方式：各客户端配置示例
 
@@ -160,7 +160,7 @@ flowchart LR
 
 ## 第 5 步：验证是否接通
 
-1. **Web 控制台一键探测**：切到侧栏「透明代理」页，点击页面右上方 **「测试链路」**（或「接入向导」里的 **「发送一条测试请求 (Dry-Run)」**），查看上方状态提示和下方日志列表；如需跨重启追溯所有脱敏审计记录，可切到侧栏 **「历史记录」** 页（对应 `GET`/`DELETE /api/history`）。
+1. **Web 控制台三项解耦探测**：在「透明代理」或「设置」页分别执行 **测试上游（`POST /api/test/upstream`）**、**测试编译器（`POST /api/test/compiler`）** 与 **测试代理链路（`POST /api/test/proxy`）**——未填写上游 Key 时代理链路返回分级状态 `partial`（本地策略检查通过，上游实发标记为 `not_tested`），仅在提供临时内存上游 Key 且完成端到端实发通过时才返回 `passed`。也可在 **Dry-Run 实验**（`POST /api/dry-run/lab`）中零风险试跑：`stop` 结束实验并进入 `passthrough` 纯透传，`enable_compression` 才切换为 `active` 实时压缩。如需跨重启追溯所有脱敏审计记录，可切到侧栏 **「历史记录」** 页（`GET`/`DELETE /api/history`，独立于成本账本 `GET /api/ledger`）。
 2. **检查 `curl` 响应头**：发送带 `X-Babel-Dry-Run: true` 的请求，观察返回头：
    - `X-Babel-Status`：`adopted`（正式采用压缩）、`dry-run-hit`（Dry-Run 测算命中）或 `passthrough`（透传原文）
    - `X-Babel-Compile-Ms`：编译/校验耗时（缓存双命中时接近 0 ms）
@@ -170,9 +170,10 @@ flowchart LR
    curl -s http://127.0.0.1:15678/healthz
    ./bin/babel -proxy-status -serve 127.0.0.1:15678
    ```
-4. **只读体检与最小上游探测**：
+4. **只读体检与最小上游探测（自定义端口请传 `-serve`）**：
    ```bash
-   ./bin/babel doctor -probe
+   ./bin/babel doctor -serve 127.0.0.1:15678 -json
+   ./bin/babel doctor -serve 127.0.0.1:15678 -probe
    ```
    若服务端启用了 `BABEL_AUTH_TOKEN`，先在当前终端 `export BABEL_AUTH_TOKEN=<口令>` 再运行 `babel doctor` 即可通过 `proxy_auth` 探测；非环回监听未启用该令牌时，`doctor` 也会发出安全告警。
 

@@ -116,9 +116,10 @@ babel -profile main \
 ```
 
 - Upstream flags: `-upstream-anthropic` (Claude Code), `-upstream-openai` (Codex / SDK / desktop apps), `-upstream-gemini` (Gemini CLI). Use the relay URL instead of the official one if the user has a relay.
-- **Always set `-upstream-openai` for OpenAI-protocol clients.** If it is empty, Babel forwards OpenAI requests to the *compiler model's* address, which is wrong unless both are the same service.
+- **Always set `-upstream-openai` for OpenAI-protocol clients** (or `-upstream-url` as a shared default). Babel **never** falls back to the compiler model's address; if no OpenAI upstream is configured (and no `X-Upstream-BaseURL` override is sent), OpenAI requests explicitly fail with HTTP 400.
 - API key: `env:VAR_NAME` keeps the key out of the config file, but that variable must also be set wherever Babel runs. A plain key also works and is stored in `~/.babel_config.json`. Let the user choose. Never print or echo the key.
 - `-save-config` only updates the flags you pass; other saved fields are kept. Saved changes apply to a running Babel immediately, no restart needed.
+- Strategy presets (in 「设置」 or `POST /api/config` `strategy_preset`): `local_only` (`<1ms` deterministic local + tool-result compaction, zero compiler LLM calls and bypasses LLM compile cache), `balanced` (recommended default: local fast path + async warmup + cache reuse + prompt-cache prefix protection + `auto_repair_literals` + `tool_result_distill=epoch`), or `custom` (retains manual fine-grained policy). Explicit `BABEL_PROXY_*` env vars and CLI flags override saved presets; Settings displays `configured_preset`, `effective_policy`, and `override_sources`.
 - Optional failover: `-fallback-profile <name>` specifies a saved profile to use automatically when the primary compiler overflows, hits 429, or trips its circuit breaker.
 - Optional connectivity test for the compiler model: `babel -profile main -probe`.
 
@@ -134,7 +135,7 @@ babel -serve 127.0.0.1:8080
 
 Keep it running (a separate terminal window or a background process). The web console is then at `http://127.0.0.1:8080`.
 
-- If port 8080 is taken by another program, use another port (e.g. `127.0.0.1:8081`) and pass the same `-serve 127.0.0.1:8081` to `wrap` and `doctor` below.
+- If port 8080 is taken by another program, start Babel on a custom port (e.g. `babel -serve 127.0.0.1:8081`) and pass the same `-serve 127.0.0.1:8081` to both `babel wrap -serve 127.0.0.1:8081 -- <client>` and `babel doctor -serve 127.0.0.1:8081 -json` (or export `BABEL_SERVE_ADDR=127.0.0.1:8081`).
 - If the user wants **LAN access** (e.g. port `18080`) or is developing on a **headless Linux terminal** without a desktop browser, ask first and start with `babel -serve 0.0.0.0:18080` (or `babel -lan`). Babel will print ready-to-open `http://<LAN-IP>:<port>` URLs and skip launching a local desktop browser. (`BABEL_SERVE_ADDR` sets the default listen address, `BABEL_ALLOWED_HOSTS` allows custom LAN/reverse-proxy hostnames and honors `X-Forwarded-Proto: https` from loopback/private reverse proxies, `BABEL_AUTH_TOKEN` protects `/api/*` management endpoints with `Authorization: Bearer` or `X-Babel-Auth-Token` without affecting `/v1/*` or `/v1beta/*` proxy traffic — the Web UI shows an inline unlock banner on 401 and stores the token in browser `sessionStorage` only — and LAN mode blocks `X-Upstream-BaseURL` overrides unless `BABEL_ALLOW_LAN_UPSTREAM_HEADER=1`.)
 - To run Babel in the background at login (ask the user first): `babel service install -serve 127.0.0.1:8080 -profile main` (or `-serve 0.0.0.0:18080` for trusted LAN; if `env:VAR` or `BABEL_AUTH_TOKEN` is used, follow the printed `launchctl setenv` / `~/.config/babel/service.env` / `setx` instructions), then run the enable command it prints. Remove later with `babel service uninstall`.
 
@@ -152,10 +153,11 @@ The client keeps its own API key or login. Change **only** the base URL.
 
 ### CLI clients (Claude Code, Codex, Gemini CLI)
 
-Easiest, per session: `babel wrap` sets the variables (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`, `BABEL_PROXY_URL`, plus loopback `NO_PROXY` when an outbound `HTTP_PROXY`/`HTTPS_PROXY` is present) and launches the client through the Babel instance on `127.0.0.1:8080` (automatically reusing a healthy running instance or starting an ephemeral `127.0.0.1:0` proxy, and forwarding `SIGINT` cleanly in non-TTY sessions).
+Easiest, per session: `babel wrap` sets the variables (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`, `BABEL_PROXY_URL`, plus loopback `NO_PROXY` when an outbound `HTTP_PROXY`/`HTTPS_PROXY` is present) and launches the client through the Babel instance on `127.0.0.1:8080` (automatically reusing a healthy running instance or starting an ephemeral `127.0.0.1:0` proxy, and forwarding `SIGINT` cleanly in non-TTY sessions). On custom ports, pass `-serve <host:port>` so `wrap` targets the right instance.
 
 ```bash
-babel wrap -- claude      # or: babel wrap -- codex / babel wrap -- gemini
+babel wrap -- claude                           # default 127.0.0.1:8080 (or: codex / gemini)
+babel wrap -serve 127.0.0.1:8081 -- claude     # custom port
 ```
 
 Permanent alternative (ask the user before writing any shell profile, and tell them which file you changed):
@@ -188,17 +190,25 @@ client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="<the user's existi
 
 ## 6. Verify
 
-1. Run the read-only health check and read every item, not just `ok`:
+1. Run the read-only health check (pass `-serve <host:port>` if Babel runs on a custom port) and read every item, not just `ok`:
 
    ```bash
    babel doctor -json
+   # Custom port: babel doctor -serve 127.0.0.1:8081 -json
    ```
 
-   - `proxy` must be `pass` (Babel is running on 8080). `proxy_auth` first verifies the local HMAC instance proof (`X-Babel-Instance-Challenge` / `X-Babel-Instance-Proof` against `~/.babel_runtime/instance-*.json`) before probing `/api/config` with `BABEL_AUTH_TOKEN`, warning if `/healthz` fails instance proof, if `/api/*` returns 401, or if a non-loopback listener runs without `BABEL_AUTH_TOKEN`.
-   - In `upstreams.detail`, the user's protocol must say `显式配置(<url>)` (explicitly configured). `需覆盖` means the upstream is missing; for OpenAI, `可回退编译地址` means requests would go to the compiler model's address. In both cases go back to step 3. (The overall `ok` can still be `true` in these cases, so check the detail.)
+   - `proxy` must be `pass` (Babel is running on the target port). `proxy_auth` first verifies the local HMAC instance proof (`X-Babel-Instance-Challenge` / `X-Babel-Instance-Proof` against `~/.babel_runtime/instance-*.json`) before probing `/api/config` with `BABEL_AUTH_TOKEN`, warning if `/healthz` fails instance proof, if `/api/*` returns 401, or if a non-loopback listener runs without `BABEL_AUTH_TOKEN`.
+   - In `upstreams.detail`, the user's protocol must say `显式配置(<url>)` (explicitly configured). `需覆盖` means that protocol's upstream is missing—all protocols (OpenAI, Anthropic, and Gemini) require an explicit upstream and return HTTP 400 when missing (OpenAI never falls back to the compiler model's address). If it says `需覆盖`, go back to step 3. (The overall `ok` can still be `true` in this case, so always check `upstreams.detail`.)
    - `credential` / `compiler_url` failures concern the compiler model only. Each failing item includes a `fix_cmd`.
-2. Ask the user to send one normal message from the client, then run `curl -s http://127.0.0.1:8080/healthz`. `metrics.requests_total` must have increased.
-3. Optionally have the user open `http://127.0.0.1:8080` → 「透明代理」 to see the Live 3-Step Proxy Pipeline and live requests, 「历史记录」 (`GET /api/history`, cleared with `DELETE /api/history`) for persistent redacted audit logs across restarts, and 「节省看板」 for `1h` / `24h` / `7d` savings, Compression Ratio `%`, and 2025-26 USD ROI. (If `BABEL_AUTH_TOKEN` is enabled, enter it in the top unlock prompt or 「设置 → 管理接口鉴权 (BABEL_AUTH_TOKEN)」.)
+2. Ask the user to send one normal message from the client, then run `curl -s http://127.0.0.1:8080/healthz` (replace port if customized). `metrics.requests_total` must have increased.
+3. Optionally use the web console (`http://127.0.0.1:8080`; unlock with `BABEL_AUTH_TOKEN` if enabled) to verify diagnostics and accounting:
+   - **Three decoupled test actions** (「透明代理」 / 「设置」):
+     - **Test Upstream (`POST /api/test/upstream`)**: verifies the selected protocol's upstream URL configuration and reachability (and auth only when an in-memory upstream key is supplied; never borrows the compiler key).
+     - **Test Compiler (`POST /api/test/compiler` / `babel -profile main -probe`)**: tests the Role-2 compiler/validator endpoint and key only.
+     - **Test Proxy Chain (`POST /api/test/proxy`)**: executes Babel's local compression and validation pipeline and returns a graded status — `partial` (local strategy check passed, live upstream request `not_tested`) when no upstream key is provided, or `passed` only when a caller-supplied upstream key completes a live end-to-end upstream request.
+   - **「透明代理」**: shows live requests, Request Inspector with per-stage observations, Dry-Run Lab, and explicit **Session** (`session_roi` matching current-process `metrics.requests_total`) vs **Ledger** (`ledger_roi`) scope.
+   - **「历史记录」** (`GET /api/history`, cleared with `DELETE /api/history`): 30-day persistent redacted audit logs across restarts (clearing live logs or history does not erase the cost ledger).
+   - **「节省看板」 & Cost Ledger** (`GET /api/ledger?range=1h|24h|7d`): separates **actual proxy savings**, **compiler workbench text reduction**, **Dry-Run potential savings**, and **net USD ROI** (including compiler, validator, async warmup, and fallback spend priced from actual model/profile snapshots, plus metering coverage and legacy `savings-v1` notices).
 
 The first request often shows 「原文透传」 (passed through unchanged). That is expected: new text is compiled in the background and compression applies once the same text repeats (system prompts and tool definitions from the 2nd request; user messages only after they recur). Text shorter than 150 characters is never compressed.
 
@@ -208,15 +218,19 @@ The first request often shows 「原文透传」 (passed through unchanged). Tha
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| HTTP 400 "未配置 … 上游" | Upstream for that protocol is empty | Step 3 with the right `-upstream-*` flag |
+| HTTP 400 "未配置 … 上游" | Upstream for OpenAI / Anthropic / Gemini is empty (Babel never falls back to the compiler address) | Step 3 with `-upstream-openai` / `-upstream-anthropic` / `-upstream-gemini` (or `-upstream-url`) |
 | HTTP 401 | The client sent no upstream key | Check the client's own login / key; Babel never uses the compiler key for upstream calls |
 | `connection refused` | Babel not running, or wrong port | Step 4; make the port identical everywhere |
-| OpenAI client gets odd replies or model errors | `-upstream-openai` empty, so requests went to the compiler model's address | Set `-upstream-openai` (step 3) |
+| `babel wrap` / `doctor` targets wrong port or spawns a duplicate proxy | Babel is running on a custom port (not `127.0.0.1:8080`) | Pass `-serve <host:port>` to both `babel wrap -serve <host:port> -- <client>` and `babel doctor -serve <host:port> -json` |
 | CORS / Origin rejected | Desktop or web client sends an `Origin` header | `BABEL_PROXY_ALLOWED_ORIGINS="<origin>"` when starting Babel |
 | Web console shows 「熔断直通 (OPEN)」 / 「熔断 OPEN」 | Compiler model keeps failing; Babel passes traffic through unchanged | Fix the compiler settings (`babel -profile main -probe`), then click 「立即恢复编译」 |
-| Nothing is ever compressed | No working compiler model, or prompts are short / one-off | Expected without a compiler model; repeated long prompts are where savings appear |
+| Nothing is ever compressed | No working compiler model, `passthrough` / `dry_run` mode, or prompts are short / one-off | Check proxy mode (`active` vs `dry_run` vs `passthrough`); without a compiler model only `<1ms` local compaction runs, and LLM savings appear on repeated long prompts |
 
-Low-risk trial mode: start with `babel -serve 127.0.0.1:8080 -dry-run` (or toggle `Dry-Run` in 「透明代理」). Everything is forwarded unchanged and Babel only measures what it *would* save.
+**Low-risk trial — Dry-Run Lab** (`babel -serve 127.0.0.1:8080 -dry-run`, 「透明代理 → Dry-Run 实验」, or `POST /api/dry-run/lab`):
+- `start`: enters `dry_run` observation mode — requests are forwarded unchanged while Babel measures potential savings (`X-Babel-Status: dry-run-hit` / `X-Babel-Dry-Run-Saved-Tokens`).
+- `stop` (结束实验 / 保持透传): ends the experiment and switches to `passthrough` mode (true transparent pass-through, zero prompt rewrites).
+- `enable_compression` (启用实时压缩): ends the experiment and switches to `active` live compression mode.
+- `reset`: clears experiment counters while preserving the current proxy mode.
 
 ---
 

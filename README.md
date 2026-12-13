@@ -63,8 +63,8 @@ your client → Babel (127.0.0.1:8080, compresses prompts) → your provider ("u
 
 Your client keeps its own API key or login; Babel forwards it unchanged across Anthropic (`/v1/messages`), OpenAI (`/v1/chat/completions`, `/v1/responses`), and Gemini (`/v1beta/`) and never borrows the compiler key.
 
-1. **Start on a fixed port:** `./babel -serve 127.0.0.1:8080` (`babel wrap` and `babel doctor` default to 8080, or read `BABEL_SERVE_ADDR`). For trusted LAN or headless Linux access, run `./babel -lan` or `./babel -serve 0.0.0.0:18080` — Babel prints `http://<LAN-IP>:<port>` URLs, keeps DNS-rebinding/CSRF guards (`BABEL_ALLOWED_HOSTS`, `X-Forwarded-Proto: https`) and `X-Upstream-BaseURL` blocking active, and optionally guards `/api/*` with `BABEL_AUTH_TOKEN` (inline unlock banner stores `X-Babel-Auth-Token` in `sessionStorage` only).
-2. **Set the upstream** in 「设置」(Role 1): official or relay URLs take effect immediately. Always set `-upstream-openai` for OpenAI-protocol clients.
+1. **Start on a fixed port:** `./babel -serve 127.0.0.1:8080` (`babel wrap` and `babel doctor` default to 8080, read `BABEL_SERVE_ADDR`, or accept `-serve <host:port>` for custom ports). For trusted LAN or headless Linux access, run `./babel -lan` or `./babel -serve 0.0.0.0:18080` — Babel prints `http://<LAN-IP>:<port>` URLs, keeps DNS-rebinding/CSRF guards (`BABEL_ALLOWED_HOSTS`, `X-Forwarded-Proto: https`) and `X-Upstream-BaseURL` blocking active, and optionally guards `/api/*` with `BABEL_AUTH_TOKEN` (inline unlock banner stores `X-Babel-Auth-Token` in `sessionStorage` only).
+2. **Set the upstream** in 「设置」(Role 1): official or relay URLs take effect immediately. All protocols (including OpenAI) require an explicit upstream—missing upstreams return HTTP 400 and never fall back to the compiler model's address.
 3. **Point your client at Babel** (see **[AGENTS.md](AGENTS.md)** for full walkthrough):
 
 | Client | How |
@@ -74,9 +74,9 @@ Your client keeps its own API key or login; Babel forwards it unchanged across A
 | Gemini CLI | `babel wrap -- gemini`, or `GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8080` |
 | Cline / Cherry Studio | Base URL `http://127.0.0.1:8080/v1` (Anthropic: `http://127.0.0.1:8080`) |
 
-- `babel wrap` auto-reuses a healthy `127.0.0.1:8080` proxy, injects loopback `NO_PROXY`, and forwards `SIGINT` cleanly. Cursor routes custom base URLs through its cloud and cannot reach `127.0.0.1`.
-- Free compiler model: local Ollama (`http://127.0.0.1:11434/v1/chat/completions`, key `ollama`, model `qwen2.5:7b`). Try **Dry-Run** (`-dry-run` or the toggle in 「透明代理」) to measure savings untouched.
-- Verify with `babel doctor -json` (verifies local HMAC instance proof before probing `/api/*` auth). In the console: 「透明代理」 shows the Live 3-Step Proxy Pipeline and request stream, 「历史记录」 (`GET/DELETE /api/history`) persists 30-day redacted logs, and 「节省看板」 charts `1h` / `24h` / `7d` savings, Compression Ratio `%`, and 2025-26 USD ROI (polled with auth-safe weak ETag `304`).
+- `babel wrap` auto-reuses a healthy `127.0.0.1:8080` proxy (pass `-serve <host:port>` for custom ports), injects loopback `NO_PROXY`, and forwards `SIGINT` cleanly. Cursor routes custom base URLs through its cloud and cannot reach `127.0.0.1`.
+- Free compiler model: local Ollama (`http://127.0.0.1:11434/v1/chat/completions`, key `ollama`, model `qwen2.5:7b`), or choose the `local_only` strategy preset (`local_only` / `balanced` / `custom`) for zero-LLM deterministic compaction. Use **Dry-Run Lab** (`-dry-run` or `POST /api/dry-run/lab`) to measure potential savings safely—`stop` ends the experiment into `passthrough` mode, while `enable_compression` switches to `active` live compression.
+- Verify with `babel doctor -json` (or `babel doctor -serve <host:port> -json`, checking local HMAC instance proof before probing `/api/*` auth) and the console's 3 decoupled test actions (`/api/test/upstream`, `/api/test/compiler`, `/api/test/proxy`). In the console: 「透明代理」 shows live requests, per-stage Request Inspector observations, and separate Session vs Ledger scope; 「历史记录」 (`GET/DELETE /api/history`) persists 30-day redacted logs; and 「节省看板」 + Cost Ledger (`GET /api/ledger`) separate actual proxy savings, compiler workbench reduction, Dry-Run potential, and net USD ROI (polled with auth-safe weak ETag `304`).
 
 The first request often passes through unchanged while compiling in the background; savings accrue once prompts repeat. Even without a compiler model, `<1ms` lossless distillers compact historical `tool_result` outputs—grep/rg, Rust/Clippy, ESLint/tsc, pytest/go test/cargo test/jest/vitest, `git diff`, Python/JS/Go tracebacks, JSON arrays/NDJSON, and Markdown/columnar tables—plus cross-turn duplicate elision outside `keep_recent`/cache prefixes.
 
@@ -98,4 +98,4 @@ Full flags, HTTP API, cost math, Docker, and `babel-eval` benchmarks: **[Referen
 
 ## Documentation
 
-[Reference](docs/usage/reference.md) · [AGENTS.md (AI setup)](AGENTS.md) · Chinese guides: [Proxy quickstart](docs/usage/proxy-quickstart.md) · [Validation](docs/usage/validation.md) · [Domain library](docs/usage/domain-library.md) · [Token counting](docs/usage/token-counting.md) · [Design](docs/design/semantic-compression.md) · [Transport security](docs/security/transparent-proxy-review.md) · [Roadmap](docs/plans/ROADMAP.md) · License: [MIT](LICENSE)
+[Reference](docs/usage/reference.md) · [AGENTS.md (AI setup)](AGENTS.md) · [Release Notes & Upgrade Draft](docs/RELEASE_NOTES.md) · Chinese guides: [Proxy quickstart](docs/usage/proxy-quickstart.md) · [Validation](docs/usage/validation.md) · [Domain library](docs/usage/domain-library.md) · [Token counting](docs/usage/token-counting.md) · [Design](docs/design/semantic-compression.md) · [Transport security](docs/security/transparent-proxy-review.md) · [Roadmap](docs/plans/ROADMAP.md) · License: [MIT](LICENSE)

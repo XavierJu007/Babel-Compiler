@@ -63,8 +63,8 @@ go build -o bin/babel ./babel-go
 
 客户端保留自己的 API Key 或登录方式，Babel 在 Anthropic（`/v1/messages`）、OpenAI（`/v1/chat/completions`、`/v1/responses`）和 Gemini（`/v1beta/`）之间原样转发，绝不借用编译模型的 Key。
 
-1. **固定端口启动**：`./babel -serve 127.0.0.1:8080`（`babel wrap` 与 `babel doctor` 默认用 8080，亦读取 `BABEL_SERVE_ADDR`）。如需**局域网或无桌面 Linux 访问**，运行 `./babel -lan` 或 `./babel -serve 0.0.0.0:18080`——启动后打印 `http://<LAN-IP>:<端口>`，保留 DNS Rebinding/CSRF（`BABEL_ALLOWED_HOSTS`、`X-Forwarded-Proto: https`）与 `X-Upstream-BaseURL` 拦截，并可用 `BABEL_AUTH_TOKEN` 保护 `/api/*`（401 时内联解锁条仅将 `X-Babel-Auth-Token` 存于 `sessionStorage`）。
-2. **填写上游**：在「设置」（Role 1）填官方或中转站地址，保存即生效。OpenAI 协议客户端务必填「OpenAI 上游」，否则请求会落到编译模型地址。
+1. **固定端口启动**：`./babel -serve 127.0.0.1:8080`（`babel wrap` 与 `babel doctor` 默认用 8080，读取 `BABEL_SERVE_ADDR`，自定义端口请显式传 `-serve <host:port>`）。如需**局域网或无桌面 Linux 访问**，运行 `./babel -lan` 或 `./babel -serve 0.0.0.0:18080`——启动后打印 `http://<LAN-IP>:<端口>`，保留 DNS Rebinding/CSRF（`BABEL_ALLOWED_HOSTS`、`X-Forwarded-Proto: https`）与 `X-Upstream-BaseURL` 拦截，并可用 `BABEL_AUTH_TOKEN` 保护 `/api/*`（401 时内联解锁条仅将 `X-Babel-Auth-Token` 存于 `sessionStorage`）。
+2. **填写上游**：在「设置」（Role 1）填官方或中转站地址，保存即生效。所有协议（含 OpenAI）均须显式配置上游，缺失时直接返回 HTTP 400，绝不回退到编译模型地址。
 3. **让客户端指向 Babel**（完整步骤见 **[AGENTS.md](AGENTS.md)**）：
 
 | 客户端 | 接入方式 |
@@ -74,9 +74,9 @@ go build -o bin/babel ./babel-go
 | Gemini CLI | `babel wrap -- gemini`，或 `GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8080` |
 | Cline / Cherry Studio | Base URL 填 `http://127.0.0.1:8080/v1`（Anthropic 协议填 `http://127.0.0.1:8080`） |
 
-- `babel wrap` 会自动复用健康运行的 `127.0.0.1:8080`、为环回注入 `NO_PROXY` 并正确转发非 TTY `SIGINT`。Cursor 的自定义 Base URL 经由云端发起，无法直连 `127.0.0.1`。
-- 零成本编译模型：本地 Ollama（`http://127.0.0.1:11434/v1/chat/completions`，Key `ollama`，模型 `qwen2.5:7b`）。也可在「透明代理」开启 **Dry-Run**（或 `-dry-run`）只测算不改写。
-- 用 `babel doctor -json` 一键体检（先校验本机 HMAC 实例证明再探测 `/api/*` 鉴权）。控制台「透明代理」含 Live 3-Step 代理链路与实时日志，「历史记录」（`GET/DELETE /api/history`）跨重启持久化 30 天脱敏审计，「节省看板」支持 `1h`/`24h`/`7d` 趋势、压缩率 `%` 与 2025-26 美元 ROI（带鉴权隔离弱 ETag `304` 缓存）。
+- `babel wrap` 会自动复用健康运行的 `127.0.0.1:8080`（自定义端口加 `-serve <host:port>`）、为环回注入 `NO_PROXY` 并正确转发非 TTY `SIGINT`。Cursor 的自定义 Base URL 经由云端发起，无法直连 `127.0.0.1`。
+- 零成本编译模型：本地 Ollama（`http://127.0.0.1:11434/v1/chat/completions`，Key `ollama`，模型 `qwen2.5:7b`），或选择 `local_only` 策略预设（`local_only` / `balanced` / `custom`）仅启用零 LLM 本地压缩。可在「透明代理」使用 **Dry-Run 实验**（`-dry-run` 或 `POST /api/dry-run/lab`）只测算不改写——`stop` 结束实验并进入 `passthrough` 纯透传，`enable_compression` 才切换为 `active` 实时压缩。
+- 用 `babel doctor -json`（自定义端口加 `-serve <host:port>`）一键体检（先校验本机 HMAC 实例证明再探测 `/api/*` 鉴权），或使用控制台 3 项解耦测试（`/api/test/upstream`、`/api/test/compiler`、`/api/test/proxy`）。控制台「透明代理」含实时日志、分阶段 Request Inspector 与独立的 Session/Ledger 统计口径，「历史记录」（`GET/DELETE /api/history`）跨重启持久化 30 天脱敏审计，「节省看板」与成本账本（`GET /api/ledger`）分别呈现实际代理节省、编译台文本缩减、Dry-Run 潜在节省与净美元 ROI（带鉴权隔离弱 ETag `304` 缓存）。
 
 首次请求常原文透传并在后台编译，重复出现后开始压缩。即使不配编译模型，`<1ms` 无损蒸馏器也会自动压实历史 `tool_result`——支持 grep/rg、Rust/Clippy、ESLint/tsc、pytest/go test/cargo test/jest/vitest、`git diff`、Python/JS/Go 栈帧（tracebacks）、JSON 数组与 NDJSON、Markdown 与列对齐表格（`kubectl`/`docker ps`）——以及 `keep_recent`/缓存前缀之外的跨轮次重复消除。
 
@@ -98,4 +98,4 @@ go build -o bin/babel ./babel-go
 
 ## 文档
 
-[参考手册](docs/usage/reference.zh-CN.md) · [透明代理接入](docs/usage/proxy-quickstart.md) · [AGENTS.md（AI 接入手册）](AGENTS.md) · [地址与校验](docs/usage/validation.md) · [领域表达库](docs/usage/domain-library.md) · [Token 计数](docs/usage/token-counting.md) · [设计说明](docs/design/semantic-compression.md) · [传输安全](docs/security/transparent-proxy-review.md) · [路线图](docs/plans/ROADMAP.md) · [MIT License](LICENSE)
+[参考手册](docs/usage/reference.zh-CN.md) · [透明代理接入](docs/usage/proxy-quickstart.md) · [AGENTS.md（AI 接入手册）](AGENTS.md) · [发布与升级说明草稿](docs/RELEASE_NOTES.md) · [地址与校验](docs/usage/validation.md) · [领域表达库](docs/usage/domain-library.md) · [Token 计数](docs/usage/token-counting.md) · [设计说明](docs/design/semantic-compression.md) · [传输安全](docs/security/transparent-proxy-review.md) · [路线图](docs/plans/ROADMAP.md) · [MIT License](LICENSE)
