@@ -1520,8 +1520,108 @@ func TestRealServiceBenchmarkProxyE2E(t *testing.T) {
 	}))
 	defer mockUpstream.Close()
 
-	// Start real Babel binary with a local_only profile so Arm B/D exercise real production
-	// proxy block extraction, tool-result distillation, and schema compaction with zero external LLM calls.
+	// Mock compiler + compare-validator LLM backing Arm C (sync llm_compile_verify)
+	// and Arm D (balanced/full_auto), while Arm B uses a dedicated strategy_preset=local_only
+	// profile with zero compiler credentials.
+	tcMock, err := NewBenchmarkTokenCounter("o200k_base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var compilerLLMCalls, validatorLLMCalls atomic.Int64
+	mockCompilerModel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		msgs := array(req["messages"])
+		userInput := ""
+		if len(msgs) >= 2 {
+			userInput = textValue(object(msgs[1])["content"])
+		}
+		reply := ""
+		promptTok := 220
+		compTok := 90
+		if payload, decErr := DecodeRecord([]byte(userInput)); decErr == nil && len(payload) == 2 && payload["original"] != nil && payload["candidate"] != nil {
+			validatorLLMCalls.Add(1)
+			reply = `{"pass":true,"missing":[]}`
+			promptTok = 180
+			compTok = 24
+		} else {
+			compilerLLMCalls.Add(1)
+			srcText := userInput
+			if payload, decErr := DecodeRecord([]byte(userInput)); decErr == nil && payload["original"] != nil {
+				if origStr := textValue(payload["original"]); origStr != "" {
+					srcText = origStr
+				}
+			}
+			// Build a compact tree-structured candidate preserving all code/literal/numeric invariants
+			// while replacing original markdown section headings with short non-matching tree labels
+			// (retaining any parenthesized or backticked identifiers on heading lines) so Babel's
+			// outline & literal guards pass across all picked cases.
+			dense := simulatedOfflineDenseCompileText(srcText, tcMock.Count(srcText), tcMock)
+			rawLines := strings.Split(dense, "\n")
+			var contentLines []string
+			inFence := false
+			secNum := 0
+			for _, l := range rawLines {
+				trim := strings.TrimSpace(l)
+				if strings.HasPrefix(trim, "```") {
+					inFence = !inFence
+					contentLines = append(contentLines, l)
+					continue
+				}
+				if inFence {
+					contentLines = append(contentLines, l)
+					continue
+				}
+				if strings.HasPrefix(trim, "[") && strings.HasSuffix(trim, "]") && !strings.Contains(trim, "{") && !strings.Contains(trim, "\"") {
+					inner := strings.TrimSuffix(strings.TrimPrefix(trim, "["), "]")
+					if idx := strings.Index(inner, "("); idx >= 0 {
+						secNum++
+						contentLines = append(contentLines, fmt.Sprintf("s%d %s", secNum, strings.TrimSpace(inner[idx:])))
+					}
+					continue
+				}
+				contentLines = append(contentLines, l)
+			}
+			if len(contentLines) >= 2 {
+				var tree []string
+				tree = append(tree, "Spec:")
+				inFence = false
+				for i, l := range contentLines {
+					trim := strings.TrimSpace(l)
+					if strings.HasPrefix(trim, "```") {
+						inFence = !inFence
+						tree = append(tree, l)
+						continue
+					}
+					if inFence || strings.HasPrefix(trim, "├") || strings.HasPrefix(trim, "└") {
+						tree = append(tree, l)
+						continue
+					}
+					if i == len(contentLines)-1 {
+						tree = append(tree, "└ "+trim)
+					} else {
+						tree = append(tree, "├ "+trim)
+					}
+				}
+				reply = strings.Join(tree, "\n")
+			} else {
+				reply = dense
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(Record{
+			"id": "cmpl-proxy-e2e",
+			"choices": []Record{
+				{"index": 0, "message": Record{"role": "assistant", "content": reply}},
+			},
+			"usage": Record{"prompt_tokens": promptTok, "completion_tokens": compTok},
+		})
+	}))
+	defer mockCompilerModel.Close()
+
+	// Start real Babel binary with two distinct profiles:
+	// - proxy_local: strategy_preset=local_only (Arm B, zero LLM compiler calls)
+	// - proxy_balanced: strategy_preset=balanced + mock compiler/validator (Arm C sync compile+verify, Arm D balanced full-auto)
 	profiles := Record{
 		"proxy_local": Record{
 			"name":               "proxy_local",
@@ -1530,8 +1630,22 @@ func TestRealServiceBenchmarkProxyE2E(t *testing.T) {
 			"upstream_openai":    mockUpstream.URL,
 			"upstream_anthropic": mockUpstream.URL,
 		},
+		"proxy_balanced": Record{
+			"name":                       "proxy_balanced",
+			"strategy_preset":            "balanced",
+			"api_key":                    "local-compiler-test-key",
+			"base_url":                   mockCompilerModel.URL + "/v1/chat/completions",
+			"model":                      "mock-compiler",
+			"validation_mode":            "compare",
+			"token_encoding":             "o200k_base",
+			"upstream_openai":            mockUpstream.URL,
+			"upstream_anthropic":         mockUpstream.URL,
+			"compiler_input_usd_per_1m":  0.15,
+			"compiler_output_usd_per_1m": 0.60,
+			"consumer_input_usd_per_1m":  3.00,
+		},
 	}
-	babelEndpoint := startBabelServerProcess(t, t.TempDir(), profiles, "proxy_local")
+	babelEndpoint := startBabelServerProcess(t, t.TempDir(), profiles, "proxy_balanced")
 
 	outJSONL := filepath.Join(t.TempDir(), "proxy_e2e_stream.jsonl")
 	args := []string{
@@ -1539,12 +1653,13 @@ func TestRealServiceBenchmarkProxyE2E(t *testing.T) {
 		"--mode", "proxy-e2e",
 		"--stream",
 		"--endpoint", babelEndpoint,
-		"--profile", "proxy_local",
+		"--local-profile", "proxy_local",
+		"--profile", "proxy_balanced",
 		"--consumer-endpoint", mockUpstream.URL,
 		"--consumer-model", "mock-consumer",
 		"--consumer-key-env", "TEST_PROXY_E2E_KEY",
-		"--arms", "A,B,D",
-		"--max-requests", "20",
+		"--arms", "A,B,C,D",
+		"--max-requests", "30",
 		"--output", outJSONL,
 	}
 	for _, c := range picked {
@@ -1563,46 +1678,101 @@ func TestRealServiceBenchmarkProxyE2E(t *testing.T) {
 	if summary.BenchmarkMode != BenchmarkModeProxyE2E || summary.Operation != "benchmark_live_proxy_e2e" || !summary.LiveSemanticEvaluated {
 		t.Fatalf("unexpected proxy-e2e summary header: %+v", summary)
 	}
-	if summary.ProxyE2E == nil || !summary.ProxyE2E.StreamRequested || summary.ProxyE2E.StreamResponses != 9 {
-		t.Fatalf("expected 9 SSE stream responses (3 cases x 3 arms), got %+v", summary.ProxyE2E)
+	if summary.ProxyE2E == nil || !summary.ProxyE2E.StreamRequested || summary.ProxyE2E.StreamResponses != 12 {
+		t.Fatalf("expected 12 SSE stream responses (3 cases x 4 arms), got %+v", summary.ProxyE2E)
+	}
+	if !summary.ProxyE2E.OperatingCostObserved || summary.ProxyE2E.GrossUpstreamSavingsOnly {
+		t.Fatalf("expected observable Babel operating cost on real proxy-e2e, got %+v", summary.ProxyE2E)
 	}
 	if summary.PairedAD == nil || summary.PairedAD.PairedCases != 3 || !summary.PairedAD.Complete || summary.PairedAD.RegressionCount != 0 {
 		t.Fatalf("unexpected PairedAD on real proxy-e2e: %+v", summary.PairedAD)
 	}
 
-	// Confirm all 3 real Babel proxy protocol endpoints were routed end-to-end!
+	// Confirm all 3 real Babel proxy protocol endpoints were routed across all 4 arms!
 	mu.Lock()
 	for _, wantPath := range []string{"/v1/chat/completions", "/v1/messages", "/v1/responses"} {
-		if pathsHit[wantPath] < 3 {
-			t.Fatalf("expected >= 3 requests routed to %s, got %v", wantPath, pathsHit)
+		if pathsHit[wantPath] < 4 {
+			t.Fatalf("expected >= 4 requests routed to %s, got %v", wantPath, pathsHit)
 		}
 	}
 	mu.Unlock()
 
-	for _, arm := range []string{"A", "B", "D"} {
+	for _, arm := range []string{"A", "B", "C", "D"} {
 		m := summary.Arms[arm]
-		if m.Errors != 0 || m.Incomplete || m.CompletedCases != 3 || m.PairedCases != 3 || m.TaskSuccessRate != 1.0 {
+		if m.Errors != 0 || m.InfrastructureErrorCases != 0 || m.Incomplete || m.CompletedOKCases != 3 || m.CompletedCases != 3 || m.PairedCases != 3 || m.TaskSuccessRate != 1.0 {
 			t.Fatalf("real proxy-e2e arm %s unexpected metrics: %+v", arm, m)
 		}
+		if !m.ContractSatisfied || !m.Comparable || m.ComparabilityStatus != "comparable" {
+			t.Fatalf("real proxy-e2e arm %s contract not satisfied: status=%q reason=%q dist=%v", arm, m.ComparabilityStatus, m.NonComparableReason, m.ObservedStrategyDistribution)
+		}
+		if !m.OperatingCostObserved || m.GrossUpstreamSavingsOnly {
+			t.Fatalf("real proxy-e2e arm %s expected operating_cost_observed=true: %+v", arm, m)
+		}
+		if len(m.ObservedStrategyDistribution) == 0 {
+			t.Fatalf("real proxy-e2e arm %s missing observed_strategy_distribution", arm)
+		}
 		if arm != "A" && m.TokenSavingsRate <= 0 {
-			t.Fatalf("expected positive real proxy token savings on arm %s, got %.4f", arm, m.TokenSavingsRate)
+			t.Fatalf("expected positive real proxy token savings on arm %s, got %.4f (metrics=%+v contract=%+v compCalls=%d valCalls=%d)",
+				arm, m.TokenSavingsRate, m, summary.ProxyE2E.ArmContracts[arm], compilerLLMCalls.Load(), validatorLLMCalls.Load())
 		}
 	}
 
-	// Verify real Babel /healthz recorded requests and adopted savings!
+	// Verify distinct B (local_only, 0 LLM calls) vs C (sync llm_compile_verify, >0 compiler & validator calls)
+	// vs D (balanced/full_auto) contracts (A-P2-08 & A-P2-09).
+	mB := summary.Arms["B"]
+	if mB.CompilerInputTokens != 0 || mB.CompilerOutputTokens != 0 || mB.ValidatorInputTokens != 0 || mB.ValidatorOutputTokens != 0 || mB.CompilerCostUSD != 0 || mB.ValidatorCostUSD != 0 {
+		t.Fatalf("Arm B local_only must incur zero LLM compiler/validator cost, got %+v", mB)
+	}
+	if mB.ObservedStrategyDistribution["llm_compile"] != 0 || mB.ObservedStrategyDistribution["cache_hit"] != 0 {
+		t.Fatalf("Arm B local_only must never observe llm_compile or cache_hit, got %v", mB.ObservedStrategyDistribution)
+	}
+	if summary.ProxyE2E.ArmContracts["B"].ProfileRequested != "proxy_local" || summary.ProxyE2E.ArmContracts["B"].ProfileStrategyPreset != "local_only" {
+		t.Fatalf("unexpected Arm B contract metadata: %+v", summary.ProxyE2E.ArmContracts["B"])
+	}
+
+	mC := summary.Arms["C"]
+	if mC.CompilerInputTokens <= 0 || mC.CompilerOutputTokens <= 0 || mC.CompilerCostUSD <= 0 ||
+		mC.ValidatorInputTokens <= 0 || mC.ValidatorOutputTokens <= 0 || mC.ValidatorCostUSD <= 0 {
+		t.Fatalf("Arm C llm_compile_verify must attribute real Babel compiler + validator expenditure, got %+v", mC)
+	}
+	if mC.ObservedStrategyDistribution["llm_compile"] == 0 {
+		t.Fatalf("Arm C llm_compile_verify expected observed llm_compile strategy, got %v", mC.ObservedStrategyDistribution)
+	}
+	if compilerLLMCalls.Load() == 0 || validatorLLMCalls.Load() == 0 {
+		t.Fatalf("expected real compiler (%d) and validator (%d) LLM calls during Arm C", compilerLLMCalls.Load(), validatorLLMCalls.Load())
+	}
+	if summary.ProxyE2E.ArmContracts["C"].ProfileRequested != "proxy_balanced" {
+		t.Fatalf("unexpected Arm C contract metadata: %+v", summary.ProxyE2E.ArmContracts["C"])
+	}
+
+	mD := summary.Arms["D"]
+	if mD.ObservedStrategyDistribution["cache_hit"] == 0 && mD.ObservedStrategyDistribution["llm_compile"] == 0 {
+		t.Fatalf("Arm D balanced/full_auto expected cache_hit or llm_compile participation distinct from local_only, got D=%v (cacheHits=%d adopted=%d savings=%.4f) C=%v B=%v",
+			mD.ObservedStrategyDistribution, mD.CacheHits, mD.AdoptedCases, mD.TokenSavingsRate, mC.ObservedStrategyDistribution, mB.ObservedStrategyDistribution)
+	}
+	if summary.ProxyE2E.ArmContracts["D"].ProfileRequested != "proxy_balanced" || summary.ProxyE2E.ArmContracts["D"].ProfileStrategyPreset != "balanced" {
+		t.Fatalf("unexpected Arm D contract metadata: %+v", summary.ProxyE2E.ArmContracts["D"])
+	}
+
+	// Verify real Babel /healthz recorded requests, adopted savings, and restored balanced runtime policy!
 	if summary.ProxyE2E.HealthzDelta == nil {
 		t.Fatalf("missing proxy /healthz delta")
 	}
-	if reqDelta, ok := reportNumber(summary.ProxyE2E.HealthzDelta["requests_total"]); !ok || reqDelta < 9 {
-		t.Fatalf("expected /healthz requests_total delta >= 9, got %v", summary.ProxyE2E.HealthzDelta["requests_total"])
+	if reqDelta, ok := reportNumber(summary.ProxyE2E.HealthzDelta["requests_total"]); !ok || reqDelta < 12 {
+		t.Fatalf("expected /healthz requests_total delta >= 12, got %v", summary.ProxyE2E.HealthzDelta["requests_total"])
 	}
 	if savedDelta, ok := reportNumber(summary.ProxyE2E.HealthzDelta["adopted_saved_tokens_total"]); !ok || savedDelta <= 0 {
 		t.Fatalf("expected /healthz adopted_saved_tokens_total delta > 0, got %v", summary.ProxyE2E.HealthzDelta["adopted_saved_tokens_total"])
 	}
 
-	// Verify real cache-prefix guard directly against the same running Babel binary!
 	client, closeIdle := newDirectHTTPClient(10 * time.Second)
 	defer closeIdle()
+	afterPolicySnap, okPolicy := fetchProxyE2EHealth(client, babelEndpoint)
+	if !okPolicy || !afterPolicySnap.AsyncWarmup || !afterPolicySnap.LocalFastPath {
+		t.Fatalf("expected Babel balanced runtime policy (async_warmup=true, local_fast_path=true) to be cleanly restored after Arm C, got %+v", afterPolicySnap)
+	}
+
+	// Verify real cache-prefix guard directly against the same running Babel binary!
 	beforeGuard, okBefore := fetchReplayProxyHealth(client, babelEndpoint)
 	if !okBefore {
 		t.Fatalf("failed to read /healthz before cache-prefix check")
@@ -1651,6 +1821,670 @@ func TestRealServiceBenchmarkProxyE2E(t *testing.T) {
 	}
 	if strings.Contains(stdout.String(), secretVal) || strings.Contains(string(jsonlRaw), secretVal) {
 		t.Fatalf("SECURITY VIOLATION: consumer secret leaked in proxy-e2e output")
+	}
+}
+
+// --- Round 3 Remediation Regression Tests (A-P2-08, A-P2-09, A-P2-10, ACC-19, ACC-20) ---
+
+// TestBenchmarkProxyE2EArmContractIsolationAndNonComparable verifies A-P2-08:
+//   - CLI rejects Arm B without dedicated --local-profile (never silently reuses --profile).
+//   - CLI rejects --local-profile == --profile when comparing B against C/D.
+//   - When server profiles violate arm contracts (e.g., B profile is balanced instead of local_only,
+//     or D profile is local_only instead of balanced), arms are marked non_comparable with explicit reasons
+//     and formal gates fail arm_contract_comparable.
+func TestBenchmarkProxyE2EArmContractIsolationAndNonComparable(t *testing.T) {
+	cases, _, err := LoadBenchmarkCases("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	caseOne := cases[0]
+	t.Setenv("TEST_R3_ISO_KEY", "sk-r3-iso-key")
+
+	// 1. CLI must refuse Arm B without --local-profile in live proxy-e2e mode.
+	var stdout, stderr bytes.Buffer
+	code := RunCLI([]string{
+		"benchmark", "--live",
+		"--mode", "proxy-e2e",
+		"--endpoint", "http://127.0.0.1:8080",
+		"--profile", "balanced_main",
+		"--consumer-endpoint", "http://127.0.0.1:9999",
+		"--consumer-model", "mock-m",
+		"--consumer-key-env", "TEST_R3_ISO_KEY",
+		"--arms", "A,B,D",
+		"--case-id", caseOne.ID,
+		"--max-requests", "10",
+		"--output", filepath.Join(t.TempDir(), "reject_no_local.jsonl"),
+	}, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "--local-profile") {
+		t.Fatalf("expected CLI exit 1 requiring --local-profile for Arm B, got exit=%d stderr=%q", code, stderr.String())
+	}
+
+	// 2. CLI must refuse identical --local-profile and --profile when comparing B against D.
+	stdout.Reset()
+	stderr.Reset()
+	code = RunCLI([]string{
+		"benchmark", "--live",
+		"--mode", "proxy-e2e",
+		"--endpoint", "http://127.0.0.1:8080",
+		"--local-profile", "shared_prof",
+		"--profile", "shared_prof",
+		"--consumer-endpoint", "http://127.0.0.1:9999",
+		"--consumer-model", "mock-m",
+		"--consumer-key-env", "TEST_R3_ISO_KEY",
+		"--arms", "A,B,D",
+		"--case-id", caseOne.ID,
+		"--max-requests", "10",
+		"--output", filepath.Join(t.TempDir(), "reject_same_prof.jsonl"),
+	}, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "distinct --local-profile") {
+		t.Fatalf("expected CLI exit 1 rejecting shared profile, got exit=%d stderr=%q", code, stderr.String())
+	}
+
+	// 3. Misconfigured server profiles (B's local profile actually balanced; D's profile actually local_only)
+	//    must mark BOTH Arm B and Arm D as non_comparable with explicit reasons.
+	mockProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/config":
+			_ = json.NewEncoder(w).Encode(Record{
+				"active_profile": "wrong_d",
+				"profiles": Record{
+					"wrong_b": Record{"name": "wrong_b", "strategy_preset": "balanced", "has_api_key": true},
+					"wrong_d": Record{"name": "wrong_d", "strategy_preset": "local_only", "has_api_key": false},
+				},
+				"effective_policy": Record{"async_warmup": true, "local_fast_path": true, "proxy_mode": "active"},
+			})
+		case "/healthz":
+			_ = json.NewEncoder(w).Encode(Record{
+				"status":  "ok",
+				"metrics": Record{"requests_total": 3, "adopted_total": 2, "adopted_saved_tokens_total": 100},
+				"session_roi": Record{
+					"compiler_input_tokens": 0, "compiler_output_tokens": 0,
+					"validator_input_tokens": 0, "validator_output_tokens": 0,
+					"compiler_total_tokens": 0, "net_saved_tokens": 100,
+				},
+				"proxy_speed": Record{"async_warmup": true, "local_fast_path": true, "warmup_in_flight": 0, "warmup_queue_depth": 0},
+			})
+		case "/api/ledger":
+			_ = json.NewEncoder(w).Encode(Record{"recent_entries": []Record{}})
+		default:
+			if r.Header.Get("X-Babel-Bypass") == "true" {
+				w.Header().Set("X-Babel-Status", "bypass")
+			} else {
+				w.Header().Set("X-Babel-Status", "adopted")
+				w.Header().Set("X-Babel-Request-Original-Tokens", "500")
+				w.Header().Set("X-Babel-Request-Sent-Tokens", "400")
+				w.Header().Set("X-Babel-Saved-Tokens", "100")
+			}
+			_ = json.NewEncoder(w).Encode(Record{
+				"id":      "chatcmpl-misconf",
+				"choices": []Record{{"index": 0, "message": Record{"role": "assistant", "content": caseOne.Rubric.ReferenceResponse}}},
+				"usage":   Record{"prompt_tokens": 400, "completion_tokens": 20},
+			})
+		}
+	}))
+	defer mockProxy.Close()
+
+	stdout.Reset()
+	stderr.Reset()
+	outPath := filepath.Join(t.TempDir(), "non_comparable.jsonl")
+	code = RunCLI([]string{
+		"benchmark", "--live",
+		"--mode", "proxy-e2e",
+		"--endpoint", mockProxy.URL,
+		"--local-profile", "wrong_b",
+		"--profile", "wrong_d",
+		"--consumer-endpoint", "http://127.0.0.1:9999",
+		"--consumer-model", "mock-m",
+		"--consumer-key-env", "TEST_R3_ISO_KEY",
+		"--arms", "A,B,D",
+		"--case-id", caseOne.ID,
+		"--max-requests", "10",
+		"--output", outPath,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected non-gated misconfigured run to complete and report non_comparable, got exit=%d stderr=%q", code, stderr.String())
+	}
+	var summary BenchmarkRunSummary
+	if err := json.Unmarshal(stdout.Bytes(), &summary); err != nil {
+		t.Fatalf("decode summary: %v", err)
+	}
+	if summary.Arms["B"].Comparable || summary.Arms["B"].ContractSatisfied || summary.Arms["B"].ComparabilityStatus != "non_comparable" ||
+		!strings.Contains(summary.Arms["B"].NonComparableReason, "local_only") {
+		t.Fatalf("expected Arm B non_comparable due to balanced preset, got %+v", summary.Arms["B"])
+	}
+	if summary.Arms["D"].Comparable || summary.Arms["D"].ContractSatisfied || summary.Arms["D"].ComparabilityStatus != "non_comparable" ||
+		!strings.Contains(summary.Arms["D"].NonComparableReason, "local_only") {
+		t.Fatalf("expected Arm D non_comparable due to local_only preset, got %+v", summary.Arms["D"])
+	}
+	gates := EvaluateBenchmarkGates(summary, DefaultOfflineGateThresholds())
+	if gates.AllPass {
+		t.Fatalf("enforced gates must reject non_comparable arms: %+v", gates)
+	}
+}
+
+// TestBenchmarkProxyE2ELedgerCorrelationFullRequestBasisAndUnobservedCost verifies A-P2-09 & ACC-19:
+// 1. Per-request X-Babel-Request-Id + GET /api/ledger?request_id=<id> correlation + warmup drain
+//   - async warmup residual reconciliation + full-request X-Babel-Request-Original-Tokens basis
+//     (never mixing adopted-block-subset X-Babel-Original-Tokens!).
+//  2. When Babel operating costs are unobserved, flags operating_cost_observed=false,
+//     gross_upstream_savings_only=true, reports gross upstream savings only (no false positive net savings),
+//     and disables the live net-cost regression gate.
+func TestBenchmarkProxyE2ELedgerCorrelationFullRequestBasisAndUnobservedCost(t *testing.T) {
+	cases, _, err := LoadBenchmarkCases("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	caseOne := cases[0]
+	t.Setenv("TEST_R3_COST_KEY", "sk-r3-cost-key")
+
+	t.Run("per_request_ledger_full_request_basis_and_warmup_drain", func(t *testing.T) {
+		var mu sync.Mutex
+		policyAsync := true
+		policyLocal := true
+		var compInTot, compOutTot, valInTot, valOutTot int64
+		var compCostTot, valCostTot float64
+		var warmupPolls atomic.Int64
+		warmupPending := false
+		ledgerByReq := make(map[string]Record)
+
+		mockProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/config":
+				mu.Lock()
+				a, l := policyAsync, policyLocal
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(Record{
+					"active_profile": "balanced_main",
+					"profiles": Record{
+						"local_prof":    Record{"name": "local_prof", "strategy_preset": "local_only", "has_api_key": false},
+						"balanced_main": Record{"name": "balanced_main", "strategy_preset": "balanced", "has_api_key": true},
+					},
+					"effective_policy": Record{"async_warmup": a, "local_fast_path": l, "proxy_mode": "active"},
+				})
+			case "/api/logs":
+				var patch map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&patch)
+				mu.Lock()
+				if v, ok := patch["async_warmup"].(bool); ok {
+					policyAsync = v
+				}
+				if v, ok := patch["local_fast_path"].(bool); ok {
+					policyLocal = v
+				}
+				a, l := policyAsync, policyLocal
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(Record{
+					"status":      "ok",
+					"proxy_speed": Record{"async_warmup": a, "local_fast_path": l},
+				})
+			case "/healthz":
+				mu.Lock()
+				inFlight := int64(0)
+				if warmupPending {
+					if warmupPolls.Add(1) == 1 {
+						inFlight = 1
+					} else {
+						// Async warmup finishes on drain poll and books 200 in / 80 out compiler tokens!
+						warmupPending = false
+						compInTot += 200
+						compOutTot += 80
+						compCostTot += 0.000078
+					}
+				}
+				// /healthz ROI reports combined compiler+validator tokens in compiler_input_tokens / compiler_output_tokens.
+				a, l := policyAsync, policyLocal
+				cIn, cOut := compInTot+valInTot, compOutTot+valOutTot
+				vIn, vOut := valInTot, valOutTot
+				cUSD, vUSD := compCostTot, valCostTot
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(Record{
+					"status": "ok",
+					"metrics": Record{
+						"requests_total":             10,
+						"adopted_total":              3,
+						"adopted_saved_tokens_total": 750,
+					},
+					"session_roi": Record{
+						"compiler_input_tokens":    cIn,
+						"compiler_output_tokens":   cOut,
+						"validator_input_tokens":   vIn,
+						"validator_output_tokens":  vOut,
+						"compiler_total_tokens":    cIn + cOut,
+						"net_saved_tokens":         750 - (cIn + cOut),
+						"pricing_configured":       true,
+						"compiler_cost_usd_exact":  cUSD,
+						"validator_cost_usd":       vUSD,
+						"total_operating_cost_usd": cUSD + vUSD,
+					},
+					"proxy_speed": Record{
+						"async_warmup":       a,
+						"local_fast_path":    l,
+						"warmup_in_flight":   inFlight,
+						"warmup_queue_depth": 0,
+					},
+				})
+			case "/api/ledger":
+				reqID := r.URL.Query().Get("request_id")
+				if reqID != "" {
+					mu.Lock()
+					rec, ok := ledgerByReq[reqID]
+					mu.Unlock()
+					if !ok {
+						http.Error(w, `{"found":false}`, http.StatusNotFound)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(rec)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(Record{"recent_entries": []Record{}})
+			default:
+				prof := r.Header.Get("X-Babel-Profile")
+				bypass := r.Header.Get("X-Babel-Bypass") == "true"
+				mu.Lock()
+				isArmC := !bypass && prof == "balanced_main" && !policyAsync && !policyLocal
+				isArmD := !bypass && prof == "balanced_main" && policyLocal
+				mu.Unlock()
+
+				// Intentionally omit `usage` in upstream response body so proxy-e2e must use
+				// full-request X-Babel-Request-Original-Tokens (1000) rather than adopted-block
+				// subset X-Babel-Original-Tokens (120)!
+				switch {
+				case bypass:
+					w.Header().Set("X-Babel-Status", "bypass")
+					w.Header().Set("X-Babel-Request-Id", "req-arm-a-1")
+					w.Header().Set("X-Babel-Request-Original-Tokens", "1000")
+					w.Header().Set("X-Babel-Request-Sent-Tokens", "1000")
+					mu.Lock()
+					ledgerByReq["req-arm-a-1"] = Record{
+						"request_id": "req-arm-a-1", "found": true,
+						"entry": Record{"request_id": "req-arm-a-1", "strategy": "bypass", "original_tokens": 1000, "sent_tokens": 1000},
+						"operating_cost": Record{
+							"compiler_input_tokens": 0, "compiler_output_tokens": 0,
+							"validator_input_tokens": 0, "validator_output_tokens": 0,
+							"compiler_cost_usd": 0.0, "validator_cost_usd": 0.0, "total_operating_cost_usd": 0.0,
+						},
+					}
+					mu.Unlock()
+				case isArmC:
+					w.Header().Set("X-Babel-Status", "adopted")
+					w.Header().Set("X-Babel-Request-Id", "req-arm-c-1")
+					w.Header().Set("X-Babel-Original-Tokens", "120") // smaller adopted-block subset: MUST BE IGNORED
+					w.Header().Set("X-Babel-Request-Original-Tokens", "1000")
+					w.Header().Set("X-Babel-Request-Sent-Tokens", "750")
+					w.Header().Set("X-Babel-Saved-Tokens", "250")
+					mu.Lock()
+					compInTot += 400
+					compOutTot += 150
+					valInTot += 550
+					valOutTot += 40
+					compCostTot += 0.000150
+					valCostTot += 0.000107
+					ledgerByReq["req-arm-c-1"] = Record{
+						"request_id": "req-arm-c-1", "found": true,
+						"entry": Record{"request_id": "req-arm-c-1", "strategy": "llm_compile", "compression_source": "llm", "original_tokens": 1000, "sent_tokens": 750, "saved_tokens": 250},
+						"operating_cost": Record{
+							"compiler_input_tokens": 400, "compiler_output_tokens": 150,
+							"validator_input_tokens": 550, "validator_output_tokens": 40,
+							"compiler_cost_usd": 0.000150, "validator_cost_usd": 0.000107, "total_operating_cost_usd": 0.000257,
+						},
+					}
+					mu.Unlock()
+				case isArmD:
+					w.Header().Set("X-Babel-Status", "adopted")
+					w.Header().Set("X-Babel-Request-Id", "req-arm-d-1")
+					w.Header().Set("X-Babel-Original-Tokens", "180") // subset: MUST BE IGNORED
+					w.Header().Set("X-Babel-Request-Original-Tokens", "1000")
+					w.Header().Set("X-Babel-Request-Sent-Tokens", "700")
+					w.Header().Set("X-Babel-Saved-Tokens", "300")
+					mu.Lock()
+					warmupPending = true // triggers async warmup booked during drain boundary!
+					ledgerByReq["req-arm-d-1"] = Record{
+						"request_id": "req-arm-d-1", "found": true,
+						"entry": Record{"request_id": "req-arm-d-1", "strategy": "local_fast", "compression_source": "local", "original_tokens": 1000, "sent_tokens": 700, "saved_tokens": 300},
+						"operating_cost": Record{
+							"compiler_input_tokens": 0, "compiler_output_tokens": 0,
+							"validator_input_tokens": 0, "validator_output_tokens": 0,
+							"compiler_cost_usd": 0.0, "validator_cost_usd": 0.0, "total_operating_cost_usd": 0.0,
+						},
+					}
+					mu.Unlock()
+				default:
+					t.Errorf("unexpected proxy request profile=%q", prof)
+				}
+				_ = json.NewEncoder(w).Encode(Record{
+					"id":      "chatcmpl-no-usage",
+					"choices": []Record{{"index": 0, "message": Record{"role": "assistant", "content": caseOne.Rubric.ReferenceResponse}}},
+				})
+			}
+		}))
+		defer mockProxy.Close()
+
+		var stdout, stderr bytes.Buffer
+		outPath := filepath.Join(t.TempDir(), "r3_ledger_corr.jsonl")
+		code := RunCLI([]string{
+			"benchmark", "--live",
+			"--mode", "proxy-e2e",
+			"--endpoint", mockProxy.URL,
+			"--profile", "balanced_main",
+			"--consumer-endpoint", "http://127.0.0.1:9999",
+			"--consumer-model", "mock-m",
+			"--consumer-key-env", "TEST_R3_COST_KEY",
+			"--arms", "A,C,D",
+			"--case-id", caseOne.ID,
+			"--max-requests", "10",
+			"--output", outPath,
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("ledger correlation run failed exit=%d stderr=%q stdout=%q", code, stderr.String(), stdout.String())
+		}
+		var summary BenchmarkRunSummary
+		if err := json.Unmarshal(stdout.Bytes(), &summary); err != nil {
+			t.Fatalf("decode summary: %v", err)
+		}
+
+		// Verify Arm C used full-request 1000/750 (NOT subset 120) and correlated exact compiler+validator expenditure!
+		mC := summary.Arms["C"]
+		if mC.OriginalTokens != 1000 || mC.EffectiveTokens != 750 || mC.SavedTokens != 250 {
+			t.Fatalf("Arm C must use full-request X-Babel-Request-Original-Tokens=1000/750 (not subset 120), got %+v", mC)
+		}
+		if mC.CompilerInputTokens != 400 || mC.CompilerOutputTokens != 150 || mC.ValidatorInputTokens != 550 || mC.ValidatorOutputTokens != 40 {
+			t.Fatalf("Arm C per-request operating tokens mismatch: %+v", mC)
+		}
+		if mC.CompilerCostUSD != 0.000150 || mC.ValidatorCostUSD != 0.000107 || !mC.OperatingCostObserved {
+			t.Fatalf("Arm C per-request operating USD mismatch: %+v", mC)
+		}
+		if !mC.ContractSatisfied || !mC.Comparable {
+			t.Fatalf("Arm C should satisfy llm_compile_verify contract: %+v", mC)
+		}
+
+		// Verify Arm D drained warmup_in_flight (1 -> 0) and reconciled residual async warmup spend (200 in / 80 out / $0.000078)!
+		mD := summary.Arms["D"]
+		if warmupPolls.Load() < 2 {
+			t.Fatalf("expected warmup drain loop to poll until warmup_in_flight==0, polls=%d", warmupPolls.Load())
+		}
+		if mD.OriginalTokens != 1000 || mD.EffectiveTokens != 700 || mD.SavedTokens != 300 {
+			t.Fatalf("Arm D must use full-request 1000/700, got %+v", mD)
+		}
+		if mD.AsyncWarmupCompilerInputTokens != 200 || mD.AsyncWarmupCompilerOutputTokens != 80 || mD.AsyncWarmupOperatingCostUSD != 0.000078 {
+			t.Fatalf("Arm D must capture drained async warmup expenditure, got %+v", mD)
+		}
+		if mD.CompilerInputTokens != 200 || mD.CompilerOutputTokens != 80 || mD.CompilerCostUSD != 0.000078 {
+			t.Fatalf("Arm D total compiler tokens/cost must include async warmup spend, got %+v", mD)
+		}
+		// Gross upstream savings = 300 * $3/1M = $0.000900; Net savings = $0.000900 - $0.000078 = $0.000822!
+		if mD.GrossUpstreamSavingsUSD != 0.0009 || mD.NetSavingsUSD != 0.000822 {
+			t.Fatalf("Arm D gross=$%.6f net=$%.6f; want gross=$0.000900 net=$0.000822", mD.GrossUpstreamSavingsUSD, mD.NetSavingsUSD)
+		}
+	})
+
+	t.Run("unobserved_operating_cost_reports_gross_only_and_disables_live_net_cost_gate", func(t *testing.T) {
+		// Proxy with NO /healthz ROI and NO /api/ledger: operating costs cannot be observed!
+		mockProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/healthz", "/api/ledger", "/api/config":
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			promptTok := 1000
+			if r.Header.Get("X-Babel-Bypass") == "true" {
+				w.Header().Set("X-Babel-Status", "bypass")
+			} else {
+				w.Header().Set("X-Babel-Status", "adopted")
+				promptTok = 700
+			}
+			_ = json.NewEncoder(w).Encode(Record{
+				"id":      "chatcmpl-opaque",
+				"choices": []Record{{"index": 0, "message": Record{"role": "assistant", "content": caseOne.Rubric.ReferenceResponse}}},
+				"usage":   Record{"prompt_tokens": promptTok, "completion_tokens": 20},
+			})
+		}))
+		defer mockProxy.Close()
+
+		var stdout, stderr bytes.Buffer
+		outPath := filepath.Join(t.TempDir(), "unobserved_cost.jsonl")
+		code := RunCLI([]string{
+			"benchmark", "--live",
+			"--mode", "proxy-e2e",
+			"--endpoint", mockProxy.URL,
+			"--profile", "opaque_prof",
+			"--consumer-endpoint", "http://127.0.0.1:9999",
+			"--consumer-model", "mock-m",
+			"--consumer-key-env", "TEST_R3_COST_KEY",
+			"--arms", "A,D",
+			"--case-id", caseOne.ID,
+			"--max-requests", "10",
+			"--output", outPath,
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("unobserved-cost run failed exit=%d stderr=%q", code, stderr.String())
+		}
+		var summary BenchmarkRunSummary
+		if err := json.Unmarshal(stdout.Bytes(), &summary); err != nil {
+			t.Fatalf("decode summary: %v", err)
+		}
+		if summary.ProxyE2E == nil || summary.ProxyE2E.OperatingCostObserved || !summary.ProxyE2E.GrossUpstreamSavingsOnly {
+			t.Fatalf("expected proxy_e2e operating_cost_observed=false & gross_upstream_savings_only=true, got %+v", summary.ProxyE2E)
+		}
+		mD := summary.Arms["D"]
+		if mD.OperatingCostObserved || !mD.GrossUpstreamSavingsOnly {
+			t.Fatalf("expected Arm D operating_cost_observed=false & gross_upstream_savings_only=true, got %+v", mD)
+		}
+		if mD.GrossUpstreamSavingsUSD != 0.0009 {
+			t.Fatalf("expected gross upstream savings $0.000900, got $%.6f", mD.GrossUpstreamSavingsUSD)
+		}
+		if mD.NetSavingsUSD != 0 || mD.NetCostDeltaUSD != 0 {
+			t.Fatalf("must NOT report false positive net savings when operating cost is unobserved: net_saved=$%.6f delta=$%.6f", mD.NetSavingsUSD, mD.NetCostDeltaUSD)
+		}
+		if summary.PairedAD == nil || summary.PairedAD.OperatingCostObserved || !summary.PairedAD.GrossUpstreamSavingsOnly || summary.PairedAD.NetSavingsUSD != 0 || summary.PairedAD.GrossUpstreamSavingsUSD != 0.0009 {
+			t.Fatalf("PairedAD must report gross-only when operating cost is unobserved: %+v", summary.PairedAD)
+		}
+
+		// Live net-cost gate MUST be disabled/skipped rather than passing a false positive!
+		gates := EvaluateBenchmarkGates(summary, DefaultOfflineGateThresholds())
+		for _, ch := range gates.Checks {
+			if ch.Name == "net_cost_positive_full_auto" {
+				t.Fatalf("live net_cost_positive_full_auto gate must be disabled when operating_cost_observed=false, got %+v", ch)
+			}
+		}
+		if len(gates.DisabledChecks) == 0 || !strings.Contains(gates.DisabledChecks[0], "net_cost_positive_full_auto") {
+			t.Fatalf("expected disabled live net-cost gate notice, got %+v", gates.DisabledChecks)
+		}
+		summary.RegressionGates = &gates
+		md := FormatBenchmarkMarkdown(summary)
+		if !strings.Contains(md, "N/A (gross only)") || !strings.Contains(md, "Disabled Gates") {
+			t.Fatalf("markdown report must disclose gross-only mode and disabled gates:\n%s", md)
+		}
+	})
+}
+
+// TestBenchmarkPairedExcludesInfrastructureErrors verifies A-P2-10 & ACC-20:
+//   - Distinguishes attempted_cases, completed_ok_cases, model_task_failed_cases,
+//     infrastructure_error_cases, and skipped_by_budget_cases.
+//   - Excludes infrastructure/transport errors (obs.Error != "") from paired semantic
+//     confusion matrix and paired cost deltas while returning CLI exit code 2.
+func TestBenchmarkPairedExcludesInfrastructureErrors(t *testing.T) {
+	pricing := DefaultBenchmarkPricing() // $3 / 1M -> 1000 tok = $0.003, 800 tok = $0.0024
+	arms := []string{"A", "D"}
+
+	// 5 cases:
+	// - case-1: A pass (1000 tok), D pass (800 tok)           -> completed_ok, paired BothPass
+	// - case-2: A pass (1000 tok), D model fail (800 tok)     -> completed_ok, model_task_failed, paired APassDFail
+	// - case-3: A pass (1000 tok), D transport error (0 tok!) -> infrastructure_error, EXCLUDED from PairedAD & paired cost!
+	// - case-4: A pass (1000 tok), D pass (800 tok)           -> completed_ok, paired BothPass
+	// - case-5: A pass (1000 tok), D skipped by budget        -> skipped_by_budget, EXCLUDED from PairedAD & paired cost!
+	var observations []BenchmarkCaseObservation
+	globalAcc := map[string]*armAccumulator{"A": newArmAccumulator("A"), "D": newArmAccumulator("D")}
+	scenarioAcc := map[string]map[string]*armAccumulator{
+		"coding_agent_multiturn": {"A": newArmAccumulator("A"), "D": newArmAccumulator("D")},
+	}
+	scenarioCounts := map[string]int{"coding_agent_multiturn": 5}
+
+	for i := 1; i <= 5; i++ {
+		obsA := BenchmarkArmObservation{
+			Arm: "A", ArmName: "raw_prompt",
+			OriginalTokens: 1000, EffectiveTokens: 1000, SavedTokens: 0,
+			Grade: CaseArmGrade{TaskSuccess: true, FormatAccurate: true},
+		}
+		var obsD BenchmarkArmObservation
+		switch i {
+		case 1, 4:
+			obsD = BenchmarkArmObservation{
+				Arm: "D", ArmName: "full_auto",
+				OriginalTokens: 1000, EffectiveTokens: 800, SavedTokens: 200, Adopted: true,
+				Grade: CaseArmGrade{TaskSuccess: true, FormatAccurate: true},
+			}
+		case 2:
+			obsD = BenchmarkArmObservation{
+				Arm: "D", ArmName: "full_auto",
+				OriginalTokens: 1000, EffectiveTokens: 800, SavedTokens: 200, Adopted: true,
+				Grade: CaseArmGrade{TaskSuccess: false, FormatAccurate: false},
+			}
+		case 3:
+			// Transport error with 0 effective tokens: if erroneously included in paired cost,
+			// delta would be inflated from -$0.0018 to -$0.0048 and APassDFail from 1 to 2!
+			obsD = BenchmarkArmObservation{
+				Arm: "D", ArmName: "full_auto",
+				OriginalTokens: 1000, EffectiveTokens: 0,
+				Error: "proxy_transport_error",
+				Grade: CaseArmGrade{TaskSuccess: false, FailureReasons: []string{"proxy_transport_error"}},
+			}
+		case 5:
+			obsD = BenchmarkArmObservation{
+				Arm: "D", ArmName: "full_auto",
+				SkippedByBudget: true,
+			}
+		}
+		row := BenchmarkCaseObservation{
+			CaseID:   fmt.Sprintf("case-err-%02d", i),
+			Scenario: "coding_agent_multiturn",
+			Arms:     map[string]BenchmarkArmObservation{"A": obsA, "D": obsD},
+		}
+		observations = append(observations, row)
+		globalAcc["A"].add(obsA)
+		globalAcc["D"].add(obsD)
+		scenarioAcc["coding_agent_multiturn"]["A"].add(obsA)
+		scenarioAcc["coding_agent_multiturn"]["D"].add(obsD)
+	}
+
+	summary := buildBenchmarkSummary(
+		"benchmark_live_proxy_e2e", BenchmarkModeProxyE2E, SemanticModeLiveUpstreamModel, true,
+		"test", BenchmarkReviewSummary{DatasetVersion: BenchmarkDatasetVersion}, "o200k_base",
+		pricing, arms, 5, 9, 1, 1.0, observations, globalAcc, scenarioAcc, scenarioCounts,
+	)
+
+	mD := summary.Arms["D"]
+	if mD.AttemptedCases != 4 || mD.CompletedOKCases != 3 || mD.CompletedCases != 3 ||
+		mD.ModelTaskFailedCases != 1 || mD.InfrastructureErrorCases != 1 || mD.Errors != 1 ||
+		mD.SkippedByBudgetCases != 1 || mD.SkippedByBudget != 1 || !mD.Incomplete {
+		t.Fatalf("Arm D 5-category outcome breakdown mismatch: %+v", mD)
+	}
+	// TaskSuccessRate denominator MUST be CompletedOKCases (3), NOT AttemptedCases (4): 2/3 = 0.666667!
+	if mD.TaskSuccessRate != roundRate(2.0/3.0) {
+		t.Fatalf("Arm D TaskSuccessRate=%.6f, want %.6f (2/3 completed_ok cases)", mD.TaskSuccessRate, roundRate(2.0/3.0))
+	}
+	// Paired cost delta strictly over the 3 completed pairs: 3 * ($0.0024 - $0.0030) = -$0.0018 (NEVER -$0.0048!).
+	if mD.PairedCases != 3 || mD.NetCostDeltaUSD != -0.0018 || mD.NetSavingsUSD != 0.0018 {
+		t.Fatalf("Arm D paired cost must exclude transport error case-3: paired=%d delta=$%.6f saved=$%.6f", mD.PairedCases, mD.NetCostDeltaUSD, mD.NetSavingsUSD)
+	}
+	if summary.PairedAD == nil || summary.PairedAD.PairedCases != 3 || summary.PairedAD.BothPass != 2 ||
+		summary.PairedAD.APassDFail != 1 || summary.PairedAD.AFailDPass != 0 || summary.PairedAD.BothFail != 0 ||
+		summary.PairedAD.InfrastructureErrorCases != 1 || summary.PairedAD.Complete {
+		t.Fatalf("PairedAD must exclude transport error from A/D confusion matrix: %+v", summary.PairedAD)
+	}
+	if summary.PairedAD.NetCostDeltaUSD != -0.0018 {
+		t.Fatalf("PairedAD NetCostDeltaUSD=$%.6f, want -$0.001800", summary.PairedAD.NetCostDeltaUSD)
+	}
+
+	gates := EvaluateBenchmarkGates(summary, DefaultOfflineGateThresholds())
+	if gates.AllPass {
+		t.Fatalf("enforced gates must fail when infrastructure_error_cases > 0: %+v", gates)
+	}
+
+	// Verify live CLI still returns nonzero exit code (2) when a transport/HTTP error occurs in proxy-e2e!
+	cases, _, err := LoadBenchmarkCases("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, c2 := cases[0], cases[1]
+	t.Setenv("TEST_R3_ERR_KEY", "sk-r3-err-key")
+	var armDCalls atomic.Int64
+	errProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/config":
+			_ = json.NewEncoder(w).Encode(Record{
+				"active_profile":   "main_prof",
+				"profiles":         Record{"main_prof": Record{"name": "main_prof", "strategy_preset": "balanced", "has_api_key": true}},
+				"effective_policy": Record{"async_warmup": true, "local_fast_path": true, "proxy_mode": "active"},
+			})
+		case "/healthz":
+			_ = json.NewEncoder(w).Encode(Record{
+				"status":  "ok",
+				"metrics": Record{"requests_total": 4},
+				"session_roi": Record{
+					"compiler_input_tokens": 0, "compiler_output_tokens": 0,
+					"validator_input_tokens": 0, "validator_output_tokens": 0,
+					"compiler_total_tokens": 0, "net_saved_tokens": 0,
+				},
+				"proxy_speed": Record{"async_warmup": true, "local_fast_path": true, "warmup_in_flight": 0, "warmup_queue_depth": 0},
+			})
+		case "/api/ledger":
+			_ = json.NewEncoder(w).Encode(Record{"recent_entries": []Record{}})
+		default:
+			if r.Header.Get("X-Babel-Bypass") == "true" {
+				w.Header().Set("X-Babel-Status", "bypass")
+			} else {
+				if armDCalls.Add(1) == 2 {
+					http.Error(w, `{"error":"upstream_502"}`, http.StatusBadGateway)
+					return
+				}
+				w.Header().Set("X-Babel-Status", "adopted")
+			}
+			bodyBytes, _ := io.ReadAll(r.Body)
+			ref := c1.Rubric.ReferenceResponse
+			if strings.Contains(string(bodyBytes), c2.Rubric.RequiredLiterals[0]) {
+				ref = c2.Rubric.ReferenceResponse
+			}
+			_ = json.NewEncoder(w).Encode(Record{
+				"id":      "chatcmpl-errtest",
+				"choices": []Record{{"index": 0, "message": Record{"role": "assistant", "content": ref}}},
+				"usage":   Record{"prompt_tokens": 500, "completion_tokens": 20},
+			})
+		}
+	}))
+	defer errProxy.Close()
+
+	var stdout, stderr bytes.Buffer
+	outPath := filepath.Join(t.TempDir(), "live_infra_err.jsonl")
+	code := RunCLI([]string{
+		"benchmark", "--live",
+		"--mode", "proxy-e2e",
+		"--endpoint", errProxy.URL,
+		"--profile", "main_prof",
+		"--consumer-endpoint", "http://127.0.0.1:9999",
+		"--consumer-model", "mock-m",
+		"--consumer-key-env", "TEST_R3_ERR_KEY",
+		"--arms", "A,D",
+		"--case-id", c1.ID,
+		"--case-id", c2.ID,
+		"--max-requests", "10",
+		"--output", outPath,
+	}, &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("expected live CLI exit code 2 on infrastructure error, got %d (stderr=%q)", code, stderr.String())
+	}
+	var liveSummary BenchmarkRunSummary
+	if err := json.Unmarshal(stdout.Bytes(), &liveSummary); err != nil {
+		t.Fatalf("decode live error summary: %v", err)
+	}
+	if liveSummary.Arms["D"].AttemptedCases != 2 || liveSummary.Arms["D"].CompletedOKCases != 1 || liveSummary.Arms["D"].InfrastructureErrorCases != 1 {
+		t.Fatalf("unexpected live Arm D error breakdown: %+v", liveSummary.Arms["D"])
+	}
+	if liveSummary.PairedAD == nil || liveSummary.PairedAD.PairedCases != 1 || liveSummary.PairedAD.InfrastructureErrorCases != 1 || liveSummary.PairedAD.APassDFail != 0 {
+		t.Fatalf("live PairedAD must exclude failed HTTP 502 case from A/D confusion matrix: %+v", liveSummary.PairedAD)
 	}
 }
 

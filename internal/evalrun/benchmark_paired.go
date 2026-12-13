@@ -1,6 +1,9 @@
 package evalrun
 
-import "math"
+import (
+	"math"
+	"strings"
+)
 
 const wilsonZ95 = 1.959963984540054
 
@@ -28,51 +31,99 @@ type PairedScenarioComparison struct {
 // PairedArmComparison captures Section 13.4 paired A vs D confusion matrix,
 // per-scenario regression counts, paired deltas, and 95% Wilson/Newcombe confidence intervals.
 type PairedArmComparison struct {
-	BaselineArm          string                     `json:"baseline_arm"`
-	CandidateArm         string                     `json:"candidate_arm"`
-	TotalCases           int                        `json:"total_cases"`
-	PairedCases          int                        `json:"paired_cases"`
-	PairedCoverageRate   float64                    `json:"paired_coverage_rate"`
-	Complete             bool                       `json:"complete"`
-	BothPass             int                        `json:"both_pass"`
-	APassDFail           int                        `json:"a_pass_d_fail"`
-	AFailDPass           int                        `json:"a_fail_d_pass"`
-	BothFail             int                        `json:"both_fail"`
-	RegressionCount      int                        `json:"regression_count"`
-	RegressionRate       float64                    `json:"regression_rate"`
-	BaselineSuccessRate  float64                    `json:"baseline_success_rate"`
-	CandidateSuccessRate float64                    `json:"candidate_success_rate"`
-	TaskSuccessDelta     float64                    `json:"task_success_delta"`
-	BaselineWilsonCI95   *ConfidenceInterval95      `json:"baseline_wilson_ci_95,omitempty"`
-	CandidateWilsonCI95  *ConfidenceInterval95      `json:"candidate_wilson_ci_95,omitempty"`
-	SuccessDeltaCI95     *ConfidenceInterval95      `json:"success_delta_ci_95,omitempty"`
-	RegressionRateCI95   *ConfidenceInterval95      `json:"regression_rate_ci_95,omitempty"`
-	NetCostDeltaUSD      float64                    `json:"net_cost_delta_usd"`
-	NetSavingsUSD        float64                    `json:"net_savings_usd"`
-	TokenSavingsRate     float64                    `json:"token_savings_rate"`
-	UnobservableCases    int                        `json:"unobservable_cases"`
-	ByScenario           []PairedScenarioComparison `json:"by_scenario"`
+	BaselineArm              string                     `json:"baseline_arm"`
+	CandidateArm             string                     `json:"candidate_arm"`
+	TotalCases               int                        `json:"total_cases"`
+	PairedCases              int                        `json:"paired_cases"`
+	PairedCoverageRate       float64                    `json:"paired_coverage_rate"`
+	Complete                 bool                       `json:"complete"`
+	BothPass                 int                        `json:"both_pass"`
+	APassDFail               int                        `json:"a_pass_d_fail"`
+	AFailDPass               int                        `json:"a_fail_d_pass"`
+	BothFail                 int                        `json:"both_fail"`
+	RegressionCount          int                        `json:"regression_count"`
+	RegressionRate           float64                    `json:"regression_rate"`
+	BaselineSuccessRate      float64                    `json:"baseline_success_rate"`
+	CandidateSuccessRate     float64                    `json:"candidate_success_rate"`
+	TaskSuccessDelta         float64                    `json:"task_success_delta"`
+	BaselineWilsonCI95       *ConfidenceInterval95      `json:"baseline_wilson_ci_95,omitempty"`
+	CandidateWilsonCI95      *ConfidenceInterval95      `json:"candidate_wilson_ci_95,omitempty"`
+	SuccessDeltaCI95         *ConfidenceInterval95      `json:"success_delta_ci_95,omitempty"`
+	RegressionRateCI95       *ConfidenceInterval95      `json:"regression_rate_ci_95,omitempty"`
+	NetCostDeltaUSD          float64                    `json:"net_cost_delta_usd"`
+	NetSavingsUSD            float64                    `json:"net_savings_usd"`
+	GrossUpstreamSavingsUSD  float64                    `json:"gross_upstream_savings_usd"`
+	OperatingCostObserved    bool                       `json:"operating_cost_observed"`
+	GrossUpstreamSavingsOnly bool                       `json:"gross_upstream_savings_only,omitempty"`
+	InfrastructureErrorCases int                        `json:"infrastructure_error_cases"`
+	TokenSavingsRate         float64                    `json:"token_savings_rate"`
+	UnobservableCases        int                        `json:"unobservable_cases"`
+	ByScenario               []PairedScenarioComparison `json:"by_scenario"`
 }
 
 type pairedArmIntersection struct {
-	pairedCases      int
-	pairedCostBase   float64
-	pairedCostCand   float64
-	pairedOrigTokens int64
-	pairedEffTokens  int64
-	pairedSuccessA   int
-	pairedSuccessX   int
+	pairedCases        int
+	infraErrorCases    int
+	pairedCostBase     float64
+	pairedCostCand     float64
+	pairedUpstreamBase float64
+	pairedUpstreamCand float64
+	pairedOrigTokens   int64
+	pairedEffTokens    int64
+	pairedSuccessA     int
+	pairedSuccessX     int
+}
+
+func obsUpstreamCostUSD(obs BenchmarkArmObservation, pricing BenchmarkPricing) float64 {
+	return float64(obs.EffectiveTokens) * pricing.ConsumerInputUSDPer1M / 1e6
+}
+
+func obsOperatingCostUSD(obs BenchmarkArmObservation, pricing BenchmarkPricing) (compUSD, valUSD float64) {
+	if obs.ObservedCompilerCostUSD > 0 {
+		compUSD = obs.ObservedCompilerCostUSD
+	} else {
+		compUSD = (float64(obs.CompilerInputTokens)*pricing.CompilerInputUSDPer1M + float64(obs.CompilerOutputTokens)*pricing.CompilerOutputUSDPer1M) / 1e6
+	}
+	if obs.ObservedValidatorCostUSD > 0 {
+		valUSD = obs.ObservedValidatorCostUSD
+	} else {
+		valUSD = (float64(obs.ValidatorInputTokens)*pricing.ValidatorInputUSDPer1M + float64(obs.ValidatorOutputTokens)*pricing.ValidatorOutputUSDPer1M) / 1e6
+	}
+	return compUSD, valUSD
 }
 
 func obsNetCostUSD(obs BenchmarkArmObservation, pricing BenchmarkPricing) float64 {
-	up := float64(obs.EffectiveTokens) * pricing.ConsumerInputUSDPer1M / 1e6
-	comp := (float64(obs.CompilerInputTokens)*pricing.CompilerInputUSDPer1M + float64(obs.CompilerOutputTokens)*pricing.CompilerOutputUSDPer1M) / 1e6
-	val := (float64(obs.ValidatorInputTokens)*pricing.ValidatorInputUSDPer1M + float64(obs.ValidatorOutputTokens)*pricing.ValidatorOutputUSDPer1M) / 1e6
+	up := obsUpstreamCostUSD(obs, pricing)
+	comp, val := obsOperatingCostUSD(obs, pricing)
 	return up + comp + val
 }
 
+func isInfrastructureErrorObservation(obs BenchmarkArmObservation, ok bool) bool {
+	return ok && !obs.SkippedByBudget && strings.TrimSpace(obs.Error) != ""
+}
+
 func isCompletedArmObservation(obs BenchmarkArmObservation, ok bool) bool {
-	return ok && !obs.SkippedByBudget
+	return ok && !obs.SkippedByBudget && strings.TrimSpace(obs.Error) == ""
+}
+
+// pairedBaselineOrigTokens aligns the baseline token denominator strictly on the same
+// full-request measurement basis as obsCand when baseline bypass lacked provider usage
+// while candidate received full-request proxy token headers.
+func pairedBaselineOrigTokens(obsBase, obsCand BenchmarkArmObservation) int {
+	if obsCand.TokenBasis != "" && obsBase.TokenBasis != "" && obsCand.TokenBasis != obsBase.TokenBasis && obsCand.OriginalTokens > 0 {
+		return obsCand.OriginalTokens
+	}
+	if obsCand.OriginalTokens > 0 {
+		return obsCand.OriginalTokens
+	}
+	return obsBase.OriginalTokens
+}
+
+func pairedBaselineUpstreamCostUSD(obsBase, obsCand BenchmarkArmObservation, pricing BenchmarkPricing) float64 {
+	if obsCand.TokenBasis != "" && obsBase.TokenBasis != "" && obsCand.TokenBasis != obsBase.TokenBasis && obsCand.OriginalTokens > 0 {
+		return float64(obsCand.OriginalTokens) * pricing.ConsumerInputUSDPer1M / 1e6
+	}
+	return obsUpstreamCostUSD(obsBase, pricing)
 }
 
 func computePairedIntersectionForArm(observations []BenchmarkCaseObservation, arm string, pricing BenchmarkPricing) pairedArmIntersection {
@@ -87,16 +138,23 @@ func computePairedIntersectionForArm(observations []BenchmarkCaseObservation, ar
 		}
 		obsA, okA := row.Arms["A"]
 		obsX, okX := row.Arms[arm]
+		if isInfrastructureErrorObservation(obsA, okA) || isInfrastructureErrorObservation(obsX, okX) {
+			out.infraErrorCases++
+			continue
+		}
 		if !isCompletedArmObservation(obsA, okA) || !isCompletedArmObservation(obsX, okX) {
 			continue
 		}
 		out.pairedCases++
-		out.pairedCostBase += obsNetCostUSD(obsA, pricing)
-		out.pairedCostCand += obsNetCostUSD(obsX, pricing)
-		origTok := obsX.OriginalTokens
-		if origTok <= 0 {
-			origTok = obsA.OriginalTokens
-		}
+		baseUp := pairedBaselineUpstreamCostUSD(obsA, obsX, pricing)
+		baseComp, baseVal := obsOperatingCostUSD(obsA, pricing)
+		candUp := obsUpstreamCostUSD(obsX, pricing)
+		candComp, candVal := obsOperatingCostUSD(obsX, pricing)
+		out.pairedUpstreamBase += baseUp
+		out.pairedUpstreamCand += candUp
+		out.pairedCostBase += baseUp + baseComp + baseVal
+		out.pairedCostCand += candUp + candComp + candVal
+		origTok := pairedBaselineOrigTokens(obsA, obsX)
 		out.pairedOrigTokens += int64(origTok)
 		out.pairedEffTokens += int64(obsX.EffectiveTokens)
 		if obsA.Grade.TaskSuccess {
@@ -182,7 +240,9 @@ func ComputePairedArmComparison(observations []BenchmarkCaseObservation, baselin
 	var (
 		bothPass, aPassDFail, aFailDPass, bothFail int
 		unobservableCases                          int
+		infraErrorCases                            int
 		pairedCostBase, pairedCostCand             float64
+		pairedUpBase, pairedUpCand                 float64
 		pairedOrigTok, pairedEffTok                int64
 	)
 
@@ -199,6 +259,10 @@ func ComputePairedArmComparison(observations []BenchmarkCaseObservation, baselin
 
 		obsBase, okBase := row.Arms[baselineArm]
 		obsCand, okCand := row.Arms[candidateArm]
+		if isInfrastructureErrorObservation(obsBase, okBase) || isInfrastructureErrorObservation(obsCand, okCand) {
+			infraErrorCases++
+			continue
+		}
 		if !isCompletedArmObservation(obsBase, okBase) || !isCompletedArmObservation(obsCand, okCand) {
 			continue
 		}
@@ -231,29 +295,34 @@ func ComputePairedArmComparison(observations []BenchmarkCaseObservation, baselin
 		if obsCand.Grade.ConstraintsUnobservable > 0 {
 			unobservableCases++
 		}
-		pairedCostBase += obsNetCostUSD(obsBase, pricing)
-		pairedCostCand += obsNetCostUSD(obsCand, pricing)
-		origTok := obsCand.OriginalTokens
-		if origTok <= 0 {
-			origTok = obsBase.OriginalTokens
-		}
+		baseUp := pairedBaselineUpstreamCostUSD(obsBase, obsCand, pricing)
+		baseComp, baseVal := obsOperatingCostUSD(obsBase, pricing)
+		candUp := obsUpstreamCostUSD(obsCand, pricing)
+		candComp, candVal := obsOperatingCostUSD(obsCand, pricing)
+		pairedUpBase += baseUp
+		pairedUpCand += candUp
+		pairedCostBase += baseUp + baseComp + baseVal
+		pairedCostCand += candUp + candComp + candVal
+		origTok := pairedBaselineOrigTokens(obsBase, obsCand)
 		pairedOrigTok += int64(origTok)
 		pairedEffTok += int64(obsCand.EffectiveTokens)
 	}
 
 	pairedCases := bothPass + aPassDFail + aFailDPass + bothFail
 	comp := &PairedArmComparison{
-		BaselineArm:       baselineArm,
-		CandidateArm:      candidateArm,
-		TotalCases:        totalCases,
-		PairedCases:       pairedCases,
-		Complete:          totalCases > 0 && pairedCases == totalCases,
-		BothPass:          bothPass,
-		APassDFail:        aPassDFail,
-		AFailDPass:        aFailDPass,
-		BothFail:          bothFail,
-		RegressionCount:   aPassDFail,
-		UnobservableCases: unobservableCases,
+		BaselineArm:              baselineArm,
+		CandidateArm:             candidateArm,
+		TotalCases:               totalCases,
+		PairedCases:              pairedCases,
+		Complete:                 totalCases > 0 && pairedCases == totalCases && infraErrorCases == 0,
+		BothPass:                 bothPass,
+		APassDFail:               aPassDFail,
+		AFailDPass:               aFailDPass,
+		BothFail:                 bothFail,
+		RegressionCount:          aPassDFail,
+		OperatingCostObserved:    true,
+		InfrastructureErrorCases: infraErrorCases,
+		UnobservableCases:        unobservableCases,
 	}
 	if totalCases > 0 {
 		comp.PairedCoverageRate = roundRate(float64(pairedCases) / float64(totalCases))
@@ -267,6 +336,7 @@ func ComputePairedArmComparison(observations []BenchmarkCaseObservation, baselin
 		comp.CandidateWilsonCI95 = wilsonCI95(bothPass+aFailDPass, pairedCases)
 		comp.SuccessDeltaCI95 = pairedDiffCI95(bothPass, aPassDFail, aFailDPass, bothFail)
 		comp.RegressionRateCI95 = wilsonCI95(aPassDFail, pairedCases)
+		comp.GrossUpstreamSavingsUSD = roundUSD(pairedUpBase - pairedUpCand)
 		comp.NetCostDeltaUSD = roundUSD(pairedCostCand - pairedCostBase)
 		comp.NetSavingsUSD = roundUSD(pairedCostBase - pairedCostCand)
 		if pairedOrigTok > 0 {
