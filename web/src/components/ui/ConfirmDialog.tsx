@@ -60,8 +60,9 @@ export default function ConfirmDialog({
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={description ? descId : undefined}
+        tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md overflow-hidden rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-[var(--shadow-popover)]"
+        className="w-full max-w-md overflow-hidden rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-[var(--shadow-popover)] focus:outline-none"
       >
         <div className="flex items-start justify-between gap-3 border-b border-[var(--border-hairline)] px-4 py-3">
           <div className="flex items-start gap-2.5 min-w-0">

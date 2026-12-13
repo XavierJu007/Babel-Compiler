@@ -10,7 +10,12 @@ const FOCUSABLE_SELECTOR = [
   '[contenteditable="true"]',
 ].join(', ');
 
-const activeDialogStack: symbol[] = [];
+interface DialogStackEntry {
+  id: symbol;
+  containerRef: RefObject<HTMLElement | null>;
+}
+
+const activeDialogStack: DialogStackEntry[] = [];
 
 /**
  * Returns true when at least one modal/drawer using `useDialogA11y` is open.
@@ -19,15 +24,23 @@ export function isAnyDialogOpen(): boolean {
   return activeDialogStack.length > 0;
 }
 
+function isElementFocusable(el: HTMLElement): boolean {
+  if (el.hasAttribute('disabled') || (el as HTMLButtonElement).disabled === true) {
+    return false;
+  }
+  if (el.hasAttribute('hidden')) {
+    return false;
+  }
+  if (el.closest('[hidden], [aria-hidden="true"], [inert]')) {
+    return false;
+  }
+  return true;
+}
+
 export function getFocusableElements(container: HTMLElement | null): HTMLElement[] {
   if (!container) return [];
   const candidates = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
-  return candidates.filter(
-    (el) =>
-      !el.hasAttribute('disabled') &&
-      !el.hasAttribute('hidden') &&
-      !el.closest('[hidden], [aria-hidden="true"]'),
-  );
+  return candidates.filter(isElementFocusable);
 }
 
 export interface UseDialogA11yOptions {
@@ -61,27 +74,33 @@ export function useDialogA11y({
     }
 
     const dialogId = Symbol('dialog');
-    activeDialogStack.push(dialogId);
+    activeDialogStack.push({ id: dialogId, containerRef });
 
     const previousActive =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
     const container = containerRef.current;
     if (container) {
-      const preferred =
-        (initialFocusRef?.current && container.contains(initialFocusRef.current)
+      const refCandidate =
+        initialFocusRef?.current &&
+        container.contains(initialFocusRef.current) &&
+        isElementFocusable(initialFocusRef.current)
           ? initialFocusRef.current
-          : null) ||
-        (initialFocusSelector
+          : null;
+      const selectorCandidate =
+        !refCandidate && initialFocusSelector
           ? container.querySelector<HTMLElement>(initialFocusSelector)
-          : null);
+          : null;
+      const preferred =
+        refCandidate ||
+        (selectorCandidate && isElementFocusable(selectorCandidate) ? selectorCandidate : null);
       const focusables = getFocusableElements(container);
       const target = preferred || focusables[0] || (container.hasAttribute('tabindex') ? container : null);
       target?.focus();
     }
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (activeDialogStack[activeDialogStack.length - 1] !== dialogId) {
+      if (activeDialogStack[activeDialogStack.length - 1]?.id !== dialogId) {
         return;
       }
 
@@ -125,13 +144,27 @@ export function useDialogA11y({
     window.addEventListener('keydown', onKeyDown, true);
 
     return () => {
-      const idx = activeDialogStack.lastIndexOf(dialogId);
+      const idx = activeDialogStack.findIndex((entry) => entry.id === dialogId);
+      const wasTop = idx >= 0 && idx === activeDialogStack.length - 1;
       if (idx >= 0) {
         activeDialogStack.splice(idx, 1);
       }
       window.removeEventListener('keydown', onKeyDown, true);
-      if (previousActive && previousActive.isConnected && typeof previousActive.focus === 'function') {
+      if (!wasTop) return;
+
+      const remainingTop = activeDialogStack[activeDialogStack.length - 1]?.containerRef.current ?? null;
+      if (
+        previousActive &&
+        previousActive.isConnected &&
+        typeof previousActive.focus === 'function' &&
+        (!remainingTop || remainingTop.contains(previousActive))
+      ) {
         previousActive.focus();
+      } else if (remainingTop) {
+        const fallback =
+          getFocusableElements(remainingTop)[0] ||
+          (remainingTop.hasAttribute('tabindex') ? remainingTop : null);
+        fallback?.focus();
       }
     };
   }, [open, containerRef, initialFocusRef, initialFocusSelector]);

@@ -48,7 +48,7 @@ Babel Compiler is a local prompt compiler and transparent LLM proxy written in G
 ## Evidence on Hand
 
 - Go backend & HTTP server: `babel-go/server.go`, `domain_api.go`, `validation_api.go`, `compile_stream.go`, `audit_history.go`, `proxy_logs.go`, `savings_history.go`, `local_http_guard.go`, `analyze.go`, `proxy_http.go`, `proxy_speed.go`.
-- Existing vanilla UI baseline: `babel-go/ui/*` and `babel-go/ui.test.cjs`.
+- Embedded React 19 Web Console & test suite: `web/src/**`, `web/package.json` (`npm run typecheck && npm test && npm run build`, Vitest + Testing Library), and embedded build output `babel-go/ui/dist/**` (verified by `babel-go/web_assets_test.go`).
 - Brand visual assets: `babel-go/assets/babel-poster.png`, `babel-logo-dark.png`, `babel-logo-light.png`.
 
 ## Product Principles

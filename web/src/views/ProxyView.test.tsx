@@ -254,26 +254,31 @@ describe('ProxyView', () => {
       usage: { prompt_tokens: 42, completion_tokens: 2, total_tokens: 44 },
     });
 
-    render(<ProxyView health={makeHealth()} authRevision={0} />);
+    const onRefreshHealth = vi.fn();
+    render(<ProxyView health={makeHealth()} authRevision={0} onRefreshHealth={onRefreshHealth} />);
 
     fireEvent.click(screen.getByRole('button', { name: 'Dry-Run 已关闭' }));
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith({ action: 'update_policy', dry_run: true });
+      expect(onRefreshHealth).toHaveBeenCalledTimes(1);
     });
 
     fireEvent.click(screen.getByRole('button', { name: '激进蒸馏' }));
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith({ action: 'update_policy', tool_result_distill: 'aggressive' });
+      expect(onRefreshHealth).toHaveBeenCalledTimes(2);
     });
 
     fireEvent.click(screen.getByRole('button', { name: /立即恢复编译/ }));
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith({ action: 'reset_circuit' });
+      expect(onRefreshHealth).toHaveBeenCalledTimes(3);
     });
 
     fireEvent.click(screen.getByRole('button', { name: /发送实测请求/ }));
     await waitFor(() => {
       expect(chatSpy).toHaveBeenCalledTimes(1);
+      expect(onRefreshHealth).toHaveBeenCalledTimes(4);
     });
     expect(await screen.findByText(/实测请求完成/)).toBeInTheDocument();
   });

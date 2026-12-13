@@ -361,4 +361,113 @@ describe('AppShell & Design Guardrails', () => {
     expect(secondSignal.aborted).toBe(true);
     vi.useRealTimers();
   });
+
+  it('refreshes AppShell rail and footer health immediately on Settings save, Proxy reset, and babel:health-refresh', async () => {
+    let currentProfile = 'main';
+    let currentCircuit = 'OPEN';
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/healthz')) {
+        return new Response(
+          JSON.stringify({
+            ...MOCK_HEALTHZ,
+            circuit: { state: currentCircuit, failures: currentCircuit === 'OPEN' ? 3 : 0, threshold: 3 },
+            profile: { ...MOCK_HEALTHZ.profile, name: currentProfile },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/config') && (!init?.method || init.method === 'GET')) {
+        return new Response(
+          JSON.stringify({
+            active_profile: currentProfile,
+            profiles: {
+              main: { name: 'main', has_api_key: true },
+              backup: { name: 'backup', has_api_key: true },
+            },
+            token_encodings: ['estimate'],
+            validation_modes: ['compare'],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/config') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body || '{}')) as { action?: string; profile_name?: string };
+        if (body.action === 'save' && body.profile_name) {
+          currentProfile = body.profile_name;
+        }
+        return new Response(JSON.stringify({ status: 'ok' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/logs') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body || '{}')) as { action?: string };
+        if (body.action === 'reset_circuit') {
+          currentCircuit = 'CLOSED';
+        }
+        return new Response(
+          JSON.stringify({
+            status: 'ok',
+            redact_enabled: true,
+            circuit: { state: currentCircuit },
+            proxy_speed: { dry_run: false },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/logs')) {
+        return new Response(
+          JSON.stringify({
+            redact_enabled: true,
+            circuit: { state: currentCircuit },
+            concurrency: { limit: 4, in_flight: 0 },
+            adaptive_concurrency: {},
+            proxy_speed: { dry_run: false },
+            metrics: MOCK_HEALTHZ.metrics,
+            roi: {},
+            breakdown: { by_role: {}, by_protocol: {} },
+            storage: { entries: 0, max_entries: 500, unique_bytes: 0, logical_bytes: 0, dedup_saved_bytes: 0, max_bytes: 1024, evicted_bodies: 0 },
+            setup: {},
+            logs: [],
+            pagination: { page: 1, page_size: 20, total_logs: 0, filtered_total: 0, total_pages: 1 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+
+    render(<App initialTab="settings" />);
+
+    expect((await screen.findAllByText('方案 main')).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText('熔断 OPEN').length).toBeGreaterThanOrEqual(2);
+
+    // Switch to backup in Settings and save -> AppShell rail & footer immediately show 方案 backup
+    fireEvent.change(await screen.findByLabelText('选择已有方案'), { target: { value: 'backup' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存并激活方案' }));
+
+    await waitFor(() => {
+      expect(screen.getAllByText('方案 backup').length).toBeGreaterThanOrEqual(2);
+    });
+
+    // Switch to ProxyView and reset circuit -> AppShell rail & footer immediately show 熔断 CLOSED
+    fireEvent.click(screen.getByRole('tab', { name: '透明代理' }));
+    fireEvent.click(await screen.findByRole('button', { name: /立即恢复编译/ }));
+
+    await waitFor(() => {
+      expect(screen.getAllByText('熔断 CLOSED').length).toBeGreaterThanOrEqual(2);
+    });
+
+    // External babel:health-refresh event also refreshes AppShell health immediately
+    currentProfile = 'external';
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('babel:health-refresh'));
+    });
+
+    await waitFor(() => {
+      expect(screen.getAllByText('方案 external').length).toBeGreaterThanOrEqual(2);
+    });
+  });
 });

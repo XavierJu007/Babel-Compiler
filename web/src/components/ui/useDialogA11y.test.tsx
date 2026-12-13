@@ -158,4 +158,107 @@ describe('useDialogA11y', () => {
       expect(screen.getByRole('dialog', { name: '快捷键参考' })).toBeInTheDocument();
     });
   });
+
+  it('does not steal focus from the top stacked dialog when an underlying dialog closes', () => {
+    function StackedOutOfOrderHarness() {
+      const [baseOpen, setBaseOpen] = useState(false);
+      const [topOpen, setTopOpen] = useState(false);
+      const baseRef = useRef<HTMLDivElement>(null);
+      const topRef = useRef<HTMLDivElement>(null);
+
+      useDialogA11y({ open: baseOpen, containerRef: baseRef, onClose: () => setBaseOpen(false) });
+      useDialogA11y({ open: topOpen, containerRef: topRef, onClose: () => setTopOpen(false) });
+
+      return (
+        <div>
+          <button type="button" onClick={() => setBaseOpen(true)}>
+            打开底层弹窗
+          </button>
+          <button type="button" onClick={() => setBaseOpen(false)}>
+            外部关闭底层弹窗
+          </button>
+          {baseOpen && (
+            <div ref={baseRef} role="dialog" aria-modal="true" aria-label="底层弹窗">
+              <button type="button" onClick={() => setTopOpen(true)}>
+                打开顶层弹窗
+              </button>
+            </div>
+          )}
+          {topOpen && (
+            <div ref={topRef} role="dialog" aria-modal="true" aria-label="顶层弹窗">
+              <button type="button" onClick={() => setTopOpen(false)}>
+                关闭顶层弹窗
+              </button>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    render(<StackedOutOfOrderHarness />);
+
+    const openBaseBtn = screen.getByRole('button', { name: '打开底层弹窗' });
+    openBaseBtn.focus();
+    fireEvent.click(openBaseBtn);
+
+    const openTopBtn = screen.getByRole('button', { name: '打开顶层弹窗' });
+    expect(document.activeElement).toBe(openTopBtn);
+    fireEvent.click(openTopBtn);
+
+    const closeTopBtn = screen.getByRole('button', { name: '关闭顶层弹窗' });
+    expect(document.activeElement).toBe(closeTopBtn);
+
+    // Close the underlying dialog while the top dialog stays open
+    fireEvent.click(screen.getByRole('button', { name: '外部关闭底层弹窗' }));
+    expect(screen.queryByRole('dialog', { name: '底层弹窗' })).not.toBeInTheDocument();
+    expect(screen.getByRole('dialog', { name: '顶层弹窗' })).toBeInTheDocument();
+    expect(document.activeElement).toBe(closeTopBtn);
+  });
+
+  it('skips disabled or hidden initialFocus* targets and falls back to focusables[0] or ConfirmDialog container when loading', () => {
+    function DisabledPreferredHarness() {
+      const containerRef = useRef<HTMLDivElement>(null);
+      const disabledRef = useRef<HTMLButtonElement>(null);
+      useDialogA11y({
+        open: true,
+        containerRef,
+        onClose: vi.fn(),
+        initialFocusRef: disabledRef,
+      });
+      return (
+        <div ref={containerRef} role="dialog" aria-modal="true" aria-label="首选禁用回退弹窗">
+          <button ref={disabledRef} type="button" disabled>
+            禁用首选按钮
+          </button>
+          <div hidden>
+            <button type="button">隐藏按钮</button>
+          </div>
+          <div aria-hidden="true">
+            <button type="button">无障碍隐藏按钮</button>
+          </div>
+          <button type="button">首个可用按钮</button>
+        </div>
+      );
+    }
+
+    const { unmount } = render(<DisabledPreferredHarness />);
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '首个可用按钮' }));
+    unmount();
+
+    render(
+      <div>
+        <button type="button">外部触发器</button>
+        <ConfirmDialog
+          open
+          loading
+          title="加载中的确认弹窗"
+          onConfirm={vi.fn()}
+          onCancel={vi.fn()}
+        />
+      </div>,
+    );
+
+    const loadingDialog = screen.getByRole('dialog', { name: '加载中的确认弹窗' });
+    expect(document.activeElement).toBe(loadingDialog);
+  });
 });

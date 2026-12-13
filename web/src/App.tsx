@@ -115,10 +115,17 @@ export default function App({ initialTab }: AppProps) {
           onTabChange={navigateToTab}
           onOpenShortcuts={() => setShortcutsOpen((prev) => !prev)}
         >
-          {({ health, authRevision }) => {
+          {({ health, refreshHealth, authRevision }) => {
             switch (activeTab) {
               case 'proxy':
-                return <ProxyView health={health} authRevision={authRevision} onNavigate={navigateToTab} />;
+                return (
+                  <ProxyView
+                    health={health}
+                    authRevision={authRevision}
+                    onNavigate={navigateToTab}
+                    onRefreshHealth={refreshHealth}
+                  />
+                );
               case 'insights':
                 return <InsightsView health={health} authRevision={authRevision} onNavigate={navigateToTab} />;
               case 'history':
@@ -135,7 +142,14 @@ export default function App({ initialTab }: AppProps) {
               case 'domains':
                 return <DomainsView health={health} authRevision={authRevision} onNavigate={navigateToTab} />;
               case 'settings':
-                return <SettingsView health={health} authRevision={authRevision} onNavigate={navigateToTab} />;
+                return (
+                  <SettingsView
+                    health={health}
+                    authRevision={authRevision}
+                    onNavigate={navigateToTab}
+                    onRefreshHealth={refreshHealth}
+                  />
+                );
             }
           }}
         </AppShell>

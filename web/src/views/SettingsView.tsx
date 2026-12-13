@@ -17,7 +17,7 @@ import ConfirmDialog from '../components/ui/ConfirmDialog';
 import Skeleton from '../components/ui/Skeleton';
 import StatusTag from '../components/ui/StatusTag';
 import { useToast } from '../components/ui/ToastProvider';
-import type { ViewProps } from './ProxyView';
+import { notifyHealthRefresh, type ViewProps } from './ProxyView';
 
 type PendingSettingsConfirm =
   | { kind: 'switch_profile'; targetName: string }
@@ -127,7 +127,7 @@ function readThemeFromDocumentOrStorage(): ResolvedTheme {
   return 'night';
 }
 
-export default function SettingsView({ health, authRevision }: ViewProps) {
+export default function SettingsView({ health, authRevision, onRefreshHealth }: ViewProps) {
   const { pushToast } = useToast();
   const [config, setConfig] = useState<ConfigResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -332,6 +332,7 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
       setStatusBanner(null);
       try {
         await apiClient.saveConfig({ action: 'delete', profile_name: target });
+        notifyHealthRefresh(onRefreshHealth);
         const refreshed = await apiClient.getConfig();
         hydrateFromConfig(refreshed, refreshed.active_profile, true);
         const msg = `已删除配置方案 [${target}]。`;
@@ -345,7 +346,7 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
         setIsSubmitting(false);
       }
     },
-    [hydrateFromConfig, pushToast],
+    [hydrateFromConfig, onRefreshHealth, pushToast],
   );
 
   const handleDeleteProfile = () => {
@@ -479,6 +480,8 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
         cache_read_discount: cacheDisc,
       });
 
+      notifyHealthRefresh(onRefreshHealth);
+
       // Post-save verification: keep dirty state & warn if re-read fails.
       try {
         const refreshed = await apiClient.getConfig();
@@ -508,6 +511,7 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
     setClearingCache(true);
     try {
       const res = await apiClient.saveConfig({ action: 'clear_cache' });
+      notifyHealthRefresh(onRefreshHealth);
       setConfig((prev) =>
         prev
           ? {
@@ -529,7 +533,7 @@ export default function SettingsView({ health, authRevision }: ViewProps) {
     } finally {
       setClearingCache(false);
     }
-  }, [pushToast]);
+  }, [onRefreshHealth, pushToast]);
 
   const handleClearCache = () => {
     if (clearingCache || isSubmitting) return;

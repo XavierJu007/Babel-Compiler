@@ -233,9 +233,10 @@ describe('SettingsView', () => {
       model: 'gpt-4o-mini',
     });
 
+    const onRefreshHealth = vi.fn();
     render(
       <ToastProvider>
-        <SettingsView health={MOCK_HEALTH} authRevision={0} />
+        <SettingsView health={MOCK_HEALTH} authRevision={0} onRefreshHealth={onRefreshHealth} />
       </ToastProvider>,
     );
 
@@ -278,9 +279,10 @@ describe('SettingsView', () => {
     });
     const shutdownSpy = vi.spyOn(apiClient, 'shutdown').mockResolvedValue({ status: 'shutting_down' });
 
+    const onRefreshHealth = vi.fn();
     render(
       <ToastProvider>
-        <SettingsView health={MOCK_HEALTH} authRevision={0} />
+        <SettingsView health={MOCK_HEALTH} authRevision={0} onRefreshHealth={onRefreshHealth} />
       </ToastProvider>,
     );
 
@@ -312,22 +314,30 @@ describe('SettingsView', () => {
       expect(screen.getByText('已切换到方案 [healthy-backup]')).toBeInTheDocument();
     });
 
-    // 3) Delete profile -> ConfirmDialog -> confirm calls delete & toast
+    // 3) Delete profile -> ConfirmDialog -> confirm calls delete, refreshes health & toast
     fireEvent.click(screen.getByRole('button', { name: '删除方案' }));
     expect(screen.getByText('删除配置方案 [healthy-backup]？')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '确认删除' }));
     await waitFor(() => {
       expect(saveSpy).toHaveBeenCalledWith({ action: 'delete', profile_name: 'healthy-backup' });
       expect(screen.getByText('已删除方案 [healthy-backup]')).toBeInTheDocument();
+      expect(onRefreshHealth).toHaveBeenCalledTimes(1);
     });
 
-    // 4) Clear cache -> ConfirmDialog -> confirm calls clear_cache & toast
+    // 4) Clear cache -> ConfirmDialog -> confirm calls clear_cache, refreshes health & toast
     fireEvent.click(screen.getByRole('button', { name: '清空缓存' }));
     expect(screen.getByText('清空本地编译与校验缓存？')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '确认清空' }));
     await waitFor(() => {
       expect(saveSpy).toHaveBeenCalledWith({ action: 'clear_cache' });
       expect(screen.getByText('已清空本地缓存')).toBeInTheDocument();
+      expect(onRefreshHealth).toHaveBeenCalledTimes(2);
+    });
+
+    // 5) Save profile -> refreshes health immediately
+    fireEvent.click(screen.getByRole('button', { name: '保存并激活方案' }));
+    await waitFor(() => {
+      expect(onRefreshHealth).toHaveBeenCalledTimes(3);
     });
 
     // 5) Shutdown service -> ConfirmDialog -> confirm calls shutdown & toast

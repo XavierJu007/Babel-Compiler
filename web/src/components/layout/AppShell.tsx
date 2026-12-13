@@ -321,11 +321,16 @@ export default function AppShell({ activeTab, onTabChange, onOpenShortcuts, chil
       setAuthRevision((r) => r + 1);
       void refreshHealth();
     };
+    const onHealthRefresh = () => {
+      void refreshHealth();
+    };
     window.addEventListener('babel:theme-change', onThemeChange);
     window.addEventListener('babel:auth-change', onAuthChange);
+    window.addEventListener('babel:health-refresh', onHealthRefresh);
     return () => {
       window.removeEventListener('babel:theme-change', onThemeChange);
       window.removeEventListener('babel:auth-change', onAuthChange);
+      window.removeEventListener('babel:health-refresh', onHealthRefresh);
     };
   }, [refreshHealth]);
 

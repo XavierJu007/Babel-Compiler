@@ -17,6 +17,20 @@ export interface ViewProps {
   health: HealthResponse | null;
   authRevision: number;
   onNavigate?: (tab: string) => void;
+  onRefreshHealth?: () => void | Promise<void>;
+}
+
+/**
+ * Triggers an immediate AppShell `/healthz` refresh via callback or `babel:health-refresh`.
+ */
+export function notifyHealthRefresh(onRefreshHealth?: () => void | Promise<void>): void {
+  if (onRefreshHealth) {
+    void onRefreshHealth();
+    return;
+  }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('babel:health-refresh'));
+  }
 }
 
 const DISTILL_MODES: Array<{ id: ToolResultDistillMode; label: string }> = [
@@ -32,7 +46,7 @@ function formatSignedUsd(value: number): string {
   return num < 0 ? `-$${fixed}` : `$${fixed}`;
 }
 
-export default function ProxyView({ health, authRevision }: ViewProps) {
+export default function ProxyView({ health, authRevision, onRefreshHealth }: ViewProps) {
   const { pushToast } = useToast();
   const [snapshot, setSnapshot] = useState<ProxyLogsResponse | null>(null);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
@@ -79,6 +93,7 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
       setActionNotice({ tone, text });
       pushToast({ title: text, tone });
       setRefreshSignal((n) => n + 1);
+      notifyHealthRefresh(onRefreshHealth);
     } catch (err) {
       const text = err instanceof Error ? err.message : '切换 Dry-Run 模式失败';
       setActionNotice({ tone: 'error', text });
@@ -99,6 +114,7 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
       setActionNotice({ tone: 'ok', text });
       pushToast({ title: text, tone: 'ok' });
       setRefreshSignal((n) => n + 1);
+      notifyHealthRefresh(onRefreshHealth);
     } catch (err) {
       const text = err instanceof Error ? err.message : '更新历史蒸馏模式失败';
       setActionNotice({ tone: 'error', text });
@@ -118,6 +134,7 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
       setActionNotice({ tone: 'ok', text });
       pushToast({ title: text, tone: 'ok' });
       setRefreshSignal((n) => n + 1);
+      notifyHealthRefresh(onRefreshHealth);
     } catch (err) {
       const text = err instanceof Error ? err.message : '重置熔断器失败';
       setActionNotice({ tone: 'error', text });
@@ -152,6 +169,7 @@ export default function ProxyView({ health, authRevision }: ViewProps) {
       setActionNotice({ tone: 'ok', text });
       pushToast({ title: '代理实测探针成功', description: text, tone: 'ok' });
       setRefreshSignal((n) => n + 1);
+      notifyHealthRefresh(onRefreshHealth);
     } catch (err) {
       if (err instanceof BabelApiError && err.status === 401) {
         const text =

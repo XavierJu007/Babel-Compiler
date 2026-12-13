@@ -5,20 +5,20 @@
 - **持久化历史审计面板 / Persistent History Audit Tab (`/api/history`)**:
   - **跨重启 30 天脱敏审计库 / Cross-Restart 30-Day Redacted Audit Store**: 新增 `~/.babel_audit_history.json`（工作区模式 `./babel.audit_history.json`），以 `0600` 原子写入保存透明代理与编译台记录；默认上限 2000 条 / 16 MiB、30 天过期自动清理，采用 SHA-256 内容寻址去重池与最旧超限正文可控回收，并在入库与加载前强制执行凭据脱敏（不受实时日志脱敏开关影响）。
   - **独立时间线与审计导出 / Dedicated Timeline, Filters & Safe Export**: 新增「历史记录」侧边栏视图，支持按时间范围（`1h`/`24h`/`7d`/`30d`）、来源（透明代理 / 编译台）、协议、决策状态与关键词检索分页浏览、按需加载原文/输出对照 Diff，以及带公式注入中和的 JSON / CSV 脱敏导出；清空实时「拦截记录」（`DELETE /api/logs`）不会误删持久化审计库。
-- **透明代理 UI/UX 重构与纵向滚动修复 / Proxy Workbench UI/UX Redesign & Scroll Fix**:
-  - **4 卡 KPI + 两行折叠列表 + 分页与内存预算 / 4-Card KPI, Two-Line Rows & Bounded Log Pool**: 收敛主卡片指标为 4 张核心 KPI（节省概览、编译采纳、延迟与缓存、并发与健康），次要计数器收纳进策略抽屉，拦截记录默认两行摘要折叠并支持按需加载超长对比正文与分页控制，修复 `.page` / `.log-workbench` Flexbox 纵向溢出裁剪导致的无法下拉问题。
+- **React 19 模块化 Web 控制台重构 / Modular React 19 Web Console**:
+  - **六大工作区 + 5 卡遥测条与 3 步实时管线 / Six Workspaces, 5-Card Telemetry & Live 3-Step Pipeline**: 基于 React 19 + TypeScript + Vite 构建并内嵌于 `babel-go/ui/dist`，提供可折叠侧边栏（`[` 切换、`⌘K` 命令面板、`?` 快捷键参考、`Night`/`Dark`/`Light` 三主题）与 6 个工作区（透明代理、节省看板、历史记录、提示词编译、领域库、设置）；「透明代理」集成 5 张核心遥测卡（累计请求、采纳率、已采用节省 Token、预估节流 / 编译延迟、熔断器状态）、3 步代理管线可视化、7 种客户端 60 秒接入引导、Three.js 语义晶格与分页按需详情 Diff 流。
 - **高并发自适应调度与三层优先级队列 / Adaptive Concurrency, 3-Tier Warmup Queue & Failover**:
   - **AIMD 自适应并发 + 单飞合并 + 备用编译分流 / AIMD Pacing, Chunk Singleflight & Fallback Profile**: 引入基于信号量与延迟/429 背压信号的动态并发调窗、3 级优先级异步预热队列与可观测低优卸载（`queue_depth` / `shed_total`）、高优先分块并发去重（`singleflight`），以及编译服务熔断时的 `fallback_profile` 自动备用分流与可视化状态展示。
 - **可选 Coding Agent 深度优化与代理可靠性增强 / Opt-In Coding Agent Optimizations & Reliability Fixes**:
-  - **默认保守 + 一键策略开关 / Conservative Defaults + Policy Toggles**: 在代理策略抽屉与 `X-Babel-*` 请求头中新增可选开关（`compress_developer`、`auto_repair_literals`、`compress_tool_descriptions`、`tool_result_distill` `off`/`epoch`/`aggressive`），默认全部关闭以保护 90%+ 上游 Prompt Cache 前缀命中，支持按需启用与一键套用方案；同步完善 CORS 允许头、代理日志指标口径与 SSE/上游异常记录完整性。
+  - **默认保守 + 策略开关 / Conservative Defaults + Policy Toggles**: 在代理配置（`proxy_speed`）、实时控制栏与 `X-Babel-*` 请求头中新增可选开关（`compress_developer`、`auto_repair_literals`、`compress_tool_descriptions`、`tool_result_distill` `off`/`epoch`/`aggressive`），默认全部保守关闭以保护 90%+ 上游 Prompt Cache 前缀命中，支持按需启用；同步完善 CORS 允许头、代理日志指标口径与 SSE/上游异常记录完整性。
 
 ---
 
 ### 回归验证 / Regression Verification
 
-- `CGO_ENABLED=0 go vet ./...` 与 `CGO_ENABLED=0 BABEL_TEST_BINARY="$PWD/bin/babel" go test ./... -count=1`（`babel-go`、`cmd/babel-release`、`internal/evalrun`）全量通过，新增 `audit_history_test.go`、`proxy_coding_agent_opt_test.go`、`proxy_reliability_test.go`。
-- `./bin/babel-eval` 与 `./bin/babel-eval parity` 离线结构检查通过。
-- `node --test babel-go/ui.test.cjs babel-go/ui-theme.test.cjs` 全部通过（**94 / 94 PASS**），并通过实机浏览器完成透明代理纵向滚动与历史记录面板交互验证。
+- `CGO_ENABLED=0 go vet ./...` 与 `CGO_ENABLED=0 BABEL_TEST_BINARY="$PWD/bin/babel" go test -race ./... -count=1`（`babel-go`、`cmd/babel-release`、`internal/evalrun`）全量通过，包含 `audit_history_test.go`、`proxy_coding_agent_opt_test.go`、`proxy_reliability_test.go` 与内嵌资源/CSP 校验 `web_assets_test.go`。
+- `./bin/babel-eval`、`./bin/babel-eval parity` 与 `./bin/babel-eval proxy-replay` 离线结构与回放门禁通过。
+- `cd web && npm run typecheck && npm test && npm run build` 全部通过（TypeScript 严格校验、**11 个 Vitest 测试文件 / 68 项测试 PASS**，以及 `babel-go/ui/dist` 零外链 CSP 产物构建）。
 
 ---
 
