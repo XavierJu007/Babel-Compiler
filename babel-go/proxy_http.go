@@ -596,6 +596,12 @@ func (s *sseUsageSampler) resetLineBuf() {
 	}
 }
 
+func (s *sseUsageSampler) preserveEventError() {
+	if !s.hasError && isSSEErrorEvent(s.eventName, nil) {
+		s.hasError = true
+	}
+}
+
 func (s *sseUsageSampler) resetEventBuf() {
 	s.eventName = ""
 	s.hasData = false
@@ -649,6 +655,7 @@ func (s *sseUsageSampler) appendDataLine(val []byte) {
 	maxDataBuf := len(prefix) + maxProxyUsageCaptureBytes
 	if !s.hasData {
 		if len(prefix)+len(val) > maxDataBuf {
+			s.preserveEventError()
 			s.resetEventBuf()
 			s.eventOverflow = true
 			return
@@ -659,6 +666,7 @@ func (s *sseUsageSampler) appendDataLine(val []byte) {
 		return
 	}
 	if len(s.dataBuf)+1+len(val) > maxDataBuf {
+		s.preserveEventError()
 		s.resetEventBuf()
 		s.eventOverflow = true
 		return
@@ -735,6 +743,7 @@ func (s *sseUsageSampler) Write(chunk []byte) {
 					isDataOverflow := sseIsDataLinePrefix(s.lineBuf, chunk)
 					s.resetLineBuf()
 					if isDataOverflow {
+						s.preserveEventError()
 						s.resetEventBuf()
 					}
 					s.overflow = true
@@ -758,11 +767,13 @@ func (s *sseUsageSampler) Write(chunk []byte) {
 				s.lineBuf = append(s.lineBuf, part...)
 				line = s.lineBuf
 			} else if sseIsDataLinePrefix(s.lineBuf, part) {
+				s.preserveEventError()
 				s.resetEventBuf()
 			}
 		} else if len(part) <= limit {
 			line = part
 		} else if sseIsDataLinePrefix(nil, part) {
+			s.preserveEventError()
 			s.resetEventBuf()
 		}
 		if line != nil {
@@ -780,6 +791,7 @@ func (s *sseUsageSampler) Flush() {
 		return
 	}
 	if s.overflow {
+		s.preserveEventError()
 		s.overflow = false
 		s.resetLineBuf()
 		s.resetEventBuf()

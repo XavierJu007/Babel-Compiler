@@ -301,6 +301,158 @@ func TestProxyStructuredStreamMultilineSSEErrorAndUsageE2E(t *testing.T) {
 	}
 }
 
+func TestSSEUsageSamplerOversizedErrorEventPreservesError(t *testing.T) {
+	oversizedPayload := strings.Repeat("x", maxProxyUsageCaptureBytes+1024)
+	halfPayload := strings.Repeat("y", maxProxyUsageCaptureBytes/2+1024)
+
+	cases := []struct {
+		name      string
+		chunks    []string
+		wantError bool
+	}{
+		{
+			name: "event_error_single_line_oversized_data",
+			chunks: []string{
+				"event: error\n" +
+					"data: {\"message\":\"" + oversizedPayload + "\"}\n\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "event_error_single_line_oversized_data_split_across_chunks_eof",
+			chunks: []string{
+				"event: error\ndata: ",
+				oversizedPayload,
+			},
+			wantError: true,
+		},
+		{
+			name: "event_error_single_line_oversized_data_split_with_newline",
+			chunks: []string{
+				"event: error\ndata: ",
+				oversizedPayload + "\n\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "event_response_failed_oversized_multiline_data",
+			chunks: []string{
+				"event: response.failed\n" +
+					"data: {\"part1\":\"" + halfPayload + "\"\n" +
+					"data: ,\"part2\":\"" + halfPayload + "\"}\n\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "event_error_oversized_comment_before_eof",
+			chunks: []string{
+				"event: error\n: " + strings.Repeat("c", maxSSELineBytes+128),
+			},
+			wantError: true,
+		},
+		{
+			name: "negative_control_non_error_oversized_data",
+			chunks: []string{
+				"event: content_block_delta\n" +
+					"data: {\"text\":\"" + oversizedPayload + "\"}\n\n",
+			},
+			wantError: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newAnthropicSSEUsageSampler()
+			for _, c := range tc.chunks {
+				s.Write([]byte(c))
+			}
+			if got := s.HasError(); got != tc.wantError {
+				t.Fatalf("HasError()=%v; want %v", got, tc.wantError)
+			}
+		})
+	}
+}
+
+func TestProxySSEOversizedErrorEventPreservesErrorAndSkipsBookSuccess(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	proxyLocalFastPath = true
+	proxyAsyncWarmup = false
+
+	oversized := strings.Repeat("e", maxProxyUsageCaptureBytes+2048)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":120}}}\n\n")
+		_, _ = io.WriteString(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\""+oversized+"\"}}\n\n")
+	}))
+	defer upstream.Close()
+
+	compilerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if len(body.Messages) > 0 && body.Messages[0].Content == verifyGatePrompt {
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+			return
+		}
+		writeModelContent(w, "Verify config carefully, preserve exact flags and check output.")
+	}))
+	defer compilerSrv.Close()
+
+	if err := writeConfigFile(Config{ActiveProfile: "fx", Profiles: map[string]Profile{
+		"fx": {Name: "fx", APIKey: "k", BaseURL: compilerSrv.URL, UpstreamAnthropic: upstream.URL, Model: "m", TokenEncoding: "o200k_base"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	proxy := httptest.NewServer(newServerMux())
+	defer proxy.Close()
+
+	redundantPrompt := strings.Repeat("Please   note   that   in   order   to   verify   this   configuration   correctly,   we   should   always   preserve   every   exact   flag   and   check   the   output   carefully.   ", 2)
+	bodyBytes, _ := json.Marshal(map[string]any{
+		"model":      "claude-sonnet-4-5",
+		"max_tokens": 64,
+		"stream":     true,
+		"system":     redundantPrompt,
+		"messages":   []map[string]string{{"role": "user", "content": "hi"}},
+	})
+
+	before := proxyMetricsSnapshot()
+	req, err := http.NewRequest(http.MethodPost, proxy.URL+"/v1/messages", bytes.NewReader(bodyBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-api-key", "anth-k")
+	resp, err := proxy.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	drainAsyncLogRedaction(time.Second)
+
+	after := proxyMetricsSnapshot()
+	if after["adopted_total"] != before["adopted_total"] {
+		t.Fatalf("adopted_total incremented on oversized SSE error (false bookSuccess): %d -> %d", before["adopted_total"], after["adopted_total"])
+	}
+	if after["upstream_error_total"]-before["upstream_error_total"] != 1 {
+		t.Fatalf("upstream_error_total delta=%d; want 1", after["upstream_error_total"]-before["upstream_error_total"])
+	}
+	logsMutex.RLock()
+	if len(proxyLogs) == 0 {
+		logsMutex.RUnlock()
+		t.Fatal("expected proxyLogs entry")
+	}
+	errLog := proxyLogs[0]
+	logsMutex.RUnlock()
+	if errLog.Decision != "upstream_error" {
+		t.Fatalf("log Decision=%q; want upstream_error", errLog.Decision)
+	}
+}
+
 func TestProxyForwardDirectMidStreamAbortReconcilesErrorAndTerminalLog(t *testing.T) {
 	isolateDomainIntegration(t)
 	isolateProxyState(t)
