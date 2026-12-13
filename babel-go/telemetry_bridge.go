@@ -33,6 +33,8 @@ type modelCallContextMeta struct {
 	requestID          string
 	jobID              string
 	dryRunExperimentID string
+	clientName         string
+	upstreamModel      string
 	purpose            telemetry.ModelCallPurpose
 	primaryProfile     *Profile
 }
@@ -58,6 +60,20 @@ func withModelCallOrigin(ctx context.Context, origin, requestID, jobID string) c
 	}
 	if jobID != "" {
 		m.jobID = jobID
+	}
+	return context.WithValue(ctx, modelCallMetaKey{}, m)
+}
+
+func withModelCallGroup(ctx context.Context, clientName, upstreamModel string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m := modelCallMetaFromContext(ctx)
+	if c := strings.TrimSpace(clientName); c != "" {
+		m.clientName = c
+	}
+	if u := strings.TrimSpace(upstreamModel); u != "" {
+		m.upstreamModel = u
 	}
 	return context.WithValue(ctx, modelCallMetaKey{}, m)
 }
@@ -119,48 +135,54 @@ type requestUsageTracker struct {
 	llmCompileDur         time.Duration
 	llmFallbackUsed       bool
 	llmModels             []string
-	validationExecuted    bool
-	validationReused      bool
-	validationRepaired    bool
-	validationDur         time.Duration
-	validationMethod      string
-	validationStatus      string
-	validationIssues      []string
-	validationAttempts    []telemetry.ValidationAttempt
-	blockReasons          []telemetry.BlockReason
-	primaryFallbackCode   telemetry.ReasonCode
-	primaryFallbackStrat  string
-	primaryFallbackReason string
+	validationExecuted        bool
+	validationReused          bool
+	validationRejectionReused bool
+	validationRejectionMethod string
+	validationRejectionIssues []string
+	validationRepaired        bool
+	validationDur             time.Duration
+	validationMethod          string
+	validationStatus          string
+	validationIssues          []string
+	validationAttempts        []telemetry.ValidationAttempt
+	blockReasons              []telemetry.BlockReason
+	primaryFallbackCode       telemetry.ReasonCode
+	primaryFallbackStrat      string
+	primaryFallbackReason     string
 }
 
 type stageObservationsSnapshot struct {
-	localCompressExecuted bool
-	localCompressDur      time.Duration
-	localCompressMethods  []string
-	cacheLookupExecuted   bool
-	cacheLookupDur        time.Duration
-	cacheValidationMethod string
-	llmCompileExecuted    bool
-	llmCompileSucceeded   bool
-	llmCompileFailed      bool
-	llmErrorDetail        string
-	llmCompileDur         time.Duration
-	llmFallbackUsed       bool
-	llmModels             []string
-	validationExecuted    bool
-	validationReused      bool
-	validationRepaired    bool
-	validationDur         time.Duration
-	validationMethod      string
-	validationStatus      string
-	validationIssues      []string
-	validationAttempts    []telemetry.ValidationAttempt
-	compilerCostUSD       float64
-	validatorCostUSD      float64
-	blockReasons          []telemetry.BlockReason
-	primaryFallbackCode   telemetry.ReasonCode
-	primaryFallbackStrat  string
-	primaryFallbackReason string
+	localCompressExecuted     bool
+	localCompressDur          time.Duration
+	localCompressMethods      []string
+	cacheLookupExecuted       bool
+	cacheLookupDur            time.Duration
+	cacheValidationMethod     string
+	llmCompileExecuted        bool
+	llmCompileSucceeded       bool
+	llmCompileFailed          bool
+	llmErrorDetail            string
+	llmCompileDur             time.Duration
+	llmFallbackUsed           bool
+	llmModels                 []string
+	validationExecuted        bool
+	validationReused          bool
+	validationRejectionReused bool
+	validationRejectionMethod string
+	validationRejectionIssues []string
+	validationRepaired        bool
+	validationDur             time.Duration
+	validationMethod          string
+	validationStatus          string
+	validationIssues          []string
+	validationAttempts        []telemetry.ValidationAttempt
+	compilerCostUSD           float64
+	validatorCostUSD          float64
+	blockReasons              []telemetry.BlockReason
+	primaryFallbackCode       telemetry.ReasonCode
+	primaryFallbackStrat      string
+	primaryFallbackReason     string
 }
 
 func appendUniqueStr(dst []string, v string) []string {
@@ -206,9 +228,12 @@ func (tr *requestUsageTracker) snapshotObservations() stageObservationsSnapshot 
 		llmCompileDur:         tr.llmCompileDur,
 		llmFallbackUsed:       tr.llmFallbackUsed,
 		llmModels:             append([]string(nil), tr.llmModels...),
-		validationExecuted:    tr.validationExecuted,
-		validationReused:      tr.validationReused,
-		validationRepaired:    tr.validationRepaired,
+		validationExecuted:        tr.validationExecuted,
+		validationReused:          tr.validationReused,
+		validationRejectionReused: tr.validationRejectionReused,
+		validationRejectionMethod: tr.validationRejectionMethod,
+		validationRejectionIssues: append([]string(nil), tr.validationRejectionIssues...),
+		validationRepaired:        tr.validationRepaired,
 		validationDur:         tr.validationDur,
 		validationMethod:      tr.validationMethod,
 		validationStatus:      tr.validationStatus,
@@ -526,6 +551,34 @@ func recordRequestValidationReused(ctx context.Context, cachedMethod string) {
 	tr.mu.Unlock()
 }
 
+// recordRequestValidationRejectionReused records a negative validation cache hit without claiming fresh validation execution (R4-P2-07).
+func recordRequestValidationRejectionReused(ctx context.Context, cachedMethod string, issues []string) {
+	tr := requestTrackerFromContext(ctx)
+	if tr == nil {
+		return
+	}
+	var issuesCopy []string
+	if len(issues) > 0 {
+		issuesCopy = append([]string(nil), issues...)
+	}
+	tr.mu.Lock()
+	tr.validationRejectionReused = true
+	if cachedMethod != "" && tr.validationRejectionMethod == "" {
+		tr.validationRejectionMethod = cachedMethod
+	}
+	if len(issuesCopy) > 0 {
+		tr.validationRejectionIssues = append(tr.validationRejectionIssues, issuesCopy...)
+	}
+	tr.validationAttempts = append(tr.validationAttempts, telemetry.ValidationAttempt{
+		Attempt: len(tr.validationAttempts) + 1,
+		Method:  cachedMethod,
+		Status:  "reused_rejection",
+		Detail:  "复用近期负校验缓存拒绝结论，未重复执行校验",
+		Issues:  issuesCopy,
+	})
+	tr.mu.Unlock()
+}
+
 func recordRequestCacheHit(ctx context.Context) {
 	if tr := requestTrackerFromContext(ctx); tr != nil {
 		tr.usedCache.Store(true)
@@ -751,6 +804,8 @@ func recordModelCallUsageContextWithProfile(ctx context.Context, called Profile,
 		RequestID:          meta.requestID,
 		JobID:              meta.jobID,
 		DryRunExperimentID: meta.dryRunExperimentID,
+		ClientName:         meta.clientName,
+		UpstreamModel:      meta.upstreamModel,
 		Purpose:            purpose,
 		Profile:            called.Name,
 		Model:              effCalled.Model,
@@ -1127,6 +1182,9 @@ func loadCostLedgerErr() error {
 	ledgerPersistMu.Lock()
 	defer ledgerPersistMu.Unlock()
 	err := costLedger.Load(ledgerFilePath())
+	if err == nil {
+		telemetryBus.SeedCallIDs(costLedger.AcceptedCallIDs())
+	}
 	recordPersistenceRead("ledger_load", err)
 	return err
 }

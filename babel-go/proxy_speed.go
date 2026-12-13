@@ -665,6 +665,7 @@ func proxySpeedSummary() map[string]any {
 		"warmup_workers":             proxyWarmupWorkers,
 		"warmup_in_flight":           shadowWarmupInFlight.Load(),
 		"warmup_queue_depth":         qDepth,
+		"warmup_outstanding":         shadowWarmupOutstanding.Load(),
 		"default_domains":            defaultDomains,
 		"tool_result_keep_recent":    snap.ToolResultKeepRecent,
 	}
@@ -696,6 +697,9 @@ const maxShadowWarmupQueueBytes = 32 * 1024 * 1024
 
 type shadowWarmupJob struct {
 	jobID              string
+	requestID          string
+	clientName         string
+	upstreamModel      string
 	protocol           string
 	role               string
 	text               string
@@ -708,6 +712,7 @@ type shadowWarmupJob struct {
 	autoRepairLiterals bool
 	dryRun             bool
 	dryRunExperimentID string
+	countedOutstanding bool
 	reservedBytes      int64
 	enqueuedAt         time.Time
 }
@@ -863,6 +868,7 @@ var (
 	shadowWarmupFlight         sync.Map
 	shadowWarmupPending        sync.WaitGroup
 	shadowWarmupInFlight       atomic.Int64
+	shadowWarmupOutstanding    atomic.Int64
 	warmupLimiter              = newAdaptiveConcurrencyLimiter(1, defaultWarmupInitConcurrency, defaultProxyMaxConcurrency)
 
 	warmupSeenMu    sync.Mutex
@@ -1026,6 +1032,10 @@ func enqueueShadowWarmupWithMode(protocol, role, text string, p Profile, cfg *Co
 }
 
 func enqueueShadowWarmupWithExperiment(protocol, role, text string, p Profile, cfg *Config, dialect Dialect, keywords, domains []string, precomputedKey string, autoRepairLiterals, dryRun bool, dryRunExperimentID string) warmupStatus {
+	return enqueueShadowWarmupWithMeta(protocol, role, text, p, cfg, dialect, keywords, domains, precomputedKey, autoRepairLiterals, dryRun, dryRunExperimentID, "", "", "")
+}
+
+func enqueueShadowWarmupWithMeta(protocol, role, text string, p Profile, cfg *Config, dialect Dialect, keywords, domains []string, precomputedKey string, autoRepairLiterals, dryRun bool, dryRunExperimentID, requestID, clientName, upstreamModel string) warmupStatus {
 	key := precomputedKey
 	if key == "" {
 		key = makeCacheKey(dialect, p, text)
@@ -1036,12 +1046,23 @@ func enqueueShadowWarmupWithExperiment(protocol, role, text string, p Profile, c
 	}
 	now := time.Now()
 	job := shadowWarmupJob{
-		jobID:    fmt.Sprintf("warmup-%d-%d", now.UnixNano(), warmupJobSeq.Add(1)),
-		protocol: protocol, role: role, text: text, profile: p, cfg: cfg,
-		dialect: dialect, keywords: keywords, domains: domains, cacheKey: key,
+		jobID:              fmt.Sprintf("warmup-%d-%d", now.UnixNano(), warmupJobSeq.Add(1)),
+		requestID:          strings.TrimSpace(requestID),
+		clientName:         strings.TrimSpace(clientName),
+		upstreamModel:      strings.TrimSpace(upstreamModel),
+		protocol:           protocol,
+		role:               role,
+		text:               text,
+		profile:            p,
+		cfg:                cfg,
+		dialect:            dialect,
+		keywords:           keywords,
+		domains:            domains,
+		cacheKey:           key,
 		autoRepairLiterals: autoRepairLiterals,
 		dryRun:             dryRun,
 		dryRunExperimentID: strings.TrimSpace(dryRunExperimentID),
+		countedOutstanding: true,
 		enqueuedAt:         now,
 	}
 	job.reservedBytes = approxShadowWarmupJobBytes(job)
@@ -1053,14 +1074,20 @@ func enqueueShadowWarmupWithExperiment(protocol, role, text string, p Profile, c
 	}
 	ensureShadowWarmupWorkersLocked()
 	shadowWarmupPending.Add(1)
+	// R4-P2-11: increment atomic outstanding counter BEFORE enqueue so dequeue->start can never appear transiently 0.
+	shadowWarmupOutstanding.Add(1)
 	accepted, evicted := shadowWarmupPQ.Enqueue(job)
 	shadowWarmupMu.Unlock()
 	for _, victim := range evicted {
 		shadowWarmupFlight.Delete(victim.cacheKey)
+		if victim.countedOutstanding {
+			shadowWarmupOutstanding.Add(-1)
+		}
 		shadowWarmupPending.Done()
 		proxyMetrics.warmupShedTotal.Add(1)
 	}
 	if !accepted {
+		shadowWarmupOutstanding.Add(-1)
 		shadowWarmupPending.Done()
 		shadowWarmupFlight.Delete(key)
 		return warmupQueueFull
@@ -1092,6 +1119,9 @@ func shutdownShadowWarmup() {
 
 	for _, victim := range drained {
 		shadowWarmupFlight.Delete(victim.cacheKey)
+		if victim.countedOutstanding {
+			shadowWarmupOutstanding.Add(-1)
+		}
 		shadowWarmupPending.Done()
 	}
 	if cancel != nil {
@@ -1146,7 +1176,10 @@ func executeWarmupTargetContext(ctx context.Context, job shadowWarmupJob, target
 	if isFallbackTarget {
 		purpose = telemetry.PurposeFallbackCompile
 	}
-	execCtx = withModelCallOrigin(execCtx, origin, "", jobID)
+	execCtx = withModelCallOrigin(execCtx, origin, job.requestID, jobID)
+	if job.clientName != "" || job.upstreamModel != "" {
+		execCtx = withModelCallGroup(execCtx, job.clientName, job.upstreamModel)
+	}
 	if job.dryRunExperimentID != "" {
 		execCtx = withDryRunExperimentID(execCtx, job.dryRunExperimentID)
 	}
@@ -1258,7 +1291,12 @@ func runShadowWarmup(job shadowWarmupJob) {
 }
 
 func runShadowWarmupContext(ctx context.Context, job shadowWarmupJob) {
-	defer shadowWarmupPending.Done()
+	defer func() {
+		if job.countedOutstanding {
+			shadowWarmupOutstanding.Add(-1)
+		}
+		shadowWarmupPending.Done()
+	}()
 	key := job.cacheKey
 	if key == "" {
 		key = makeCacheKey(job.dialect, job.profile, job.text)

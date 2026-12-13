@@ -118,8 +118,10 @@ func TestLedgerP101FullTrafficTruthAndMetricSeparation(t *testing.T) {
 	})
 
 	// Dry-run observation must stay strictly isolated in DryRunPotential + DryRunLab!
+	lab.Start(now.Add(-3 * time.Minute))
 	bus.EmitRequestCompleted(RequestCompleted{
 		RequestID:            "req-dry",
+		DryRunExperimentID:   lab.ActiveExperimentID(),
 		Timestamp:            now.Add(-2 * time.Minute),
 		Protocol:             "anthropic",
 		ClientName:           "Claude Code",

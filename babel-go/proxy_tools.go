@@ -1465,6 +1465,21 @@ func measurePrunedToolsTotalsWithOptions(tools []any, cloneFirst, skipCacheContr
 	return origTokens, savedTokens, ok
 }
 
+func measureRawToolsTokens(payload map[string]any, encoding string) int {
+	if payload == nil {
+		return 0
+	}
+	tools, ok := payload["tools"].([]any)
+	if !ok || len(tools) == 0 {
+		return 0
+	}
+	raw, err := marshalProxyValue(tools)
+	if err != nil {
+		return 0
+	}
+	return countProxyTokens(string(raw), encoding)
+}
+
 func measurePrunedToolsDetailsWithOptions(tools []any, cloneFirst, skipCacheControl, compactDescs bool, encoding string, wantJSON bool) (origTokens int, savedTokens int, beforeJSON string, afterJSON string, ok bool) {
 	if len(tools) == 0 {
 		return 0, 0, "", "", false
@@ -1486,38 +1501,9 @@ func measurePrunedToolsDetailsWithOptions(tools []any, cloneFirst, skipCacheCont
 	if len(modified) == 0 {
 		return 0, 0, "", "", false
 	}
-	// Copy-on-write pruning never mutates caller's slice until positive token
-	// savings are confirmed, so zero-gain or errored measurements leave the
-	// outbound request untouched.
-	if !wantJSON {
-		beforeSubset := make([]any, len(modified))
-		afterSubset := make([]any, len(modified))
-		for k, entry := range modified {
-			beforeSubset[k] = tools[entry.idx]
-			afterSubset[k] = entry.pruned
-		}
-		beforeRaw, beforeErr := marshalProxyValue(beforeSubset)
-		if beforeErr != nil {
-			return 0, 0, "", "", false
-		}
-		afterRaw, afterErr := marshalProxyValue(afterSubset)
-		if afterErr != nil {
-			return 0, 0, "", "", false
-		}
-		beforeTok := countProxyTokens(string(beforeRaw), encoding)
-		afterTok := countProxyTokens(string(afterRaw), encoding)
-		savedTok := beforeTok - afterTok
-		if savedTok <= 0 {
-			return 0, 0, "", "", false
-		}
-		if !cloneFirst {
-			for k, entry := range modified {
-				tools[entry.idx] = afterSubset[k]
-			}
-		}
-		return beforeTok, savedTok, "", "", true
-	}
-
+	// R4-P2-14: Always measure original & candidate token counts over the FULL tools slice,
+	// strictly independent of wantJSON, so enabling/suppressing diagnostic logging never shifts
+	// the request denominator (estOrigTotal / X-Babel-Request-Original-Tokens).
 	beforeRaw, beforeErr := marshalProxyValue(tools)
 	if beforeErr != nil {
 		return 0, 0, "", "", false
@@ -1541,6 +1527,9 @@ func measurePrunedToolsDetailsWithOptions(tools []any, cloneFirst, skipCacheCont
 	}
 	if !cloneFirst {
 		copy(tools, cloned)
+	}
+	if !wantJSON {
+		return beforeTok, savedTok, "", "", true
 	}
 	return beforeTok, savedTok, beforeStr, afterStr, true
 }

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -162,3 +163,35 @@ func benchmarkHistoryStoreQueryScale(b *testing.B, records int) {
 func BenchmarkHistoryQuery_10k(b *testing.B)  { benchmarkHistoryStoreQueryScale(b, 10_000) }
 func BenchmarkHistoryQuery_100k(b *testing.B) { benchmarkHistoryStoreQueryScale(b, 100_000) }
 func BenchmarkHistoryQuery_1M(b *testing.B)   { benchmarkHistoryStoreQueryScale(b, 1_000_000) }
+
+// BenchmarkBoundedCallIDSet_SustainedPostCap verifies O(1) amortized steady-state insertion
+// and eviction after reaching DefaultMaxModelCalls (200k) capacity (R4-P2-01).
+func BenchmarkBoundedCallIDSet_SustainedPostCap(b *testing.B) {
+	const capSize = DefaultMaxModelCalls
+	set := newBoundedCallIDSet(DefaultLedgerRetention, capSize)
+	baseTS := time.Now().Unix() - 3600
+	for i := 0; i < capSize; i++ {
+		if !set.Accept("seed-"+strconv.Itoa(i), baseTS+int64(i/1000)) {
+			b.Fatalf("unexpected duplicate during seed at %d", i)
+		}
+	}
+	if got := set.Len(); got != capSize {
+		b.Fatalf("seeded len=%d, want %d", got, capSize)
+	}
+	// Pre-generate unique post-cap keys so benchmark measures boundedCallIDSet.Accept itself.
+	keys := make([]string, b.N)
+	for i := 0; i < b.N; i++ {
+		keys[i] = "post-" + strconv.Itoa(i)
+	}
+	postTS := baseTS + 1000
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if !set.Accept(keys[i], postTS+int64(i/1000)) {
+			b.Fatalf("unexpected duplicate on unique post-cap key %s", keys[i])
+		}
+	}
+	b.StopTimer()
+	if got := set.Len(); got != capSize {
+		b.Fatalf("post-cap len=%d, want %d", got, capSize)
+	}
+}

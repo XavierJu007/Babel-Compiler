@@ -651,8 +651,8 @@ func TestCompactJSONSchemaNewRulesAndToolDescriptionEnhancements(t *testing.T) {
 
 	toolsJSON := makeMixedTools()
 	origFull, savedFull, fullBefore, fullAfter, okFull := measurePrunedToolsDetailsWithOptions(toolsJSON, false, true, false, "o200k_base", true)
-	if !okFull || savedFull <= 0 || origFull <= origMut || fullBefore == "" || fullAfter == "" || !json.Valid([]byte(fullBefore)) || !json.Valid([]byte(fullAfter)) {
-		t.Fatalf("unexpected wantJSON=true result: ok=%v origFull=%d origSub=%d saved=%d", okFull, origFull, origMut, savedFull)
+	if !okFull || savedFull <= 0 || origFull != origMut || savedFull != savedMut || fullBefore == "" || fullAfter == "" || !json.Valid([]byte(fullBefore)) || !json.Valid([]byte(fullAfter)) {
+		t.Fatalf("unexpected wantJSON=true result (R4-P2-14 expects invariant orig/saved across wantJSON): ok=%v origFull=%d origNoJSON=%d savedFull=%d savedNoJSON=%d", okFull, origFull, origMut, savedFull, savedMut)
 	}
 }
 

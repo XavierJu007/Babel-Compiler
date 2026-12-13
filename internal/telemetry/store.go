@@ -7,14 +7,36 @@ import (
 	"time"
 )
 
-// boundedCallIDSet provides a lifecycle-bounded, thread-safe CallID deduplication table
-// that prunes expired IDs alongside the retention window and caps maximum retained keys.
+// AcceptedCallID stores a bounded, durable CallID deduplication record.
+type AcceptedCallID struct {
+	CallID string `json:"call_id"`
+	UnixTS int64  `json:"unix_ts"`
+}
+
+type callIDMeta struct {
+	ts  int64
+	gen uint64
+}
+
+type callIDRingEntry struct {
+	id  string
+	ts  int64
+	gen uint64
+}
+
+// boundedCallIDSet provides an O(1)-amortized, lifecycle-bounded, thread-safe CallID deduplication table
+// backed by a membership map and a circular ring queue with generation markers (R4-P2-01).
 type boundedCallIDSet struct {
 	mu           sync.Mutex
-	seen         map[string]int64 // callID -> unixTS
+	seen         map[string]callIDMeta
+	ring         []callIDRingEntry
+	head         int
+	count        int
+	nextGen      uint64
+	lastPushTS   int64
+	outOfOrder   bool
 	retentionSec int64
 	maxEntries   int
-	lastPruneTS  int64
 }
 
 func newBoundedCallIDSet(retention time.Duration, maxEntries int) *boundedCallIDSet {
@@ -26,7 +48,7 @@ func newBoundedCallIDSet(retention time.Duration, maxEntries int) *boundedCallID
 		maxEntries = DefaultMaxModelCalls
 	}
 	return &boundedCallIDSet{
-		seen:         make(map[string]int64),
+		seen:         make(map[string]callIDMeta),
 		retentionSec: retSec,
 		maxEntries:   maxEntries,
 	}
@@ -47,6 +69,151 @@ func (c *boundedCallIDSet) Configure(retention time.Duration, maxEntries int) {
 	c.pruneLocked(time.Now().Unix())
 }
 
+func (c *boundedCallIDSet) popRingLocked() (callIDRingEntry, bool) {
+	if c.count == 0 {
+		return callIDRingEntry{}, false
+	}
+	e := c.ring[c.head]
+	c.ring[c.head] = callIDRingEntry{} // release string reference for GC
+	c.head++
+	if c.head == len(c.ring) {
+		c.head = 0
+	}
+	c.count--
+	return e, true
+}
+
+func (c *boundedCallIDSet) dropStaleHeadLocked() {
+	for c.count > 0 {
+		e := c.ring[c.head]
+		if cur, ok := c.seen[e.id]; ok && cur.gen == e.gen {
+			return
+		}
+		c.popRingLocked()
+	}
+}
+
+func (c *boundedCallIDSet) evictHeadExpiredLocked(cutoff int64) {
+	for c.count > 0 {
+		e := c.ring[c.head]
+		cur, ok := c.seen[e.id]
+		if !ok || cur.gen != e.gen {
+			c.popRingLocked()
+			continue
+		}
+		if e.ts < cutoff {
+			c.popRingLocked()
+			delete(c.seen, e.id)
+			continue
+		}
+		return
+	}
+}
+
+func (c *boundedCallIDSet) evictToCapLocked(target int) {
+	if target < 0 {
+		target = 0
+	}
+	for len(c.seen) > target && c.count > 0 {
+		e, ok := c.popRingLocked()
+		if !ok {
+			break
+		}
+		if cur, exists := c.seen[e.id]; exists && cur.gen == e.gen {
+			delete(c.seen, e.id)
+		}
+	}
+}
+
+func (c *boundedCallIDSet) compactRingLocked(sortByTS bool) {
+	if len(c.seen) == 0 {
+		c.head = 0
+		c.count = 0
+		clear(c.ring)
+		c.lastPushTS = 0
+		c.outOfOrder = false
+		return
+	}
+	live := make([]callIDRingEntry, 0, len(c.seen))
+	n := len(c.ring)
+	for i := 0; i < c.count; i++ {
+		e := c.ring[(c.head+i)%n]
+		if cur, ok := c.seen[e.id]; ok && cur.gen == e.gen {
+			live = append(live, e)
+		}
+	}
+	if sortByTS {
+		sort.Slice(live, func(i, j int) bool {
+			if live[i].ts != live[j].ts {
+				return live[i].ts < live[j].ts
+			}
+			return live[i].gen < live[j].gen
+		})
+		c.outOfOrder = false
+	}
+	capNeeded := len(live)
+	if c.maxEntries > capNeeded {
+		capNeeded = min(c.maxEntries, max(len(live)*2, 64))
+	} else if capNeeded < 16 {
+		capNeeded = 16
+	}
+	if len(c.ring) < len(live) || len(c.ring) > max(capNeeded*2, 256) {
+		c.ring = make([]callIDRingEntry, capNeeded)
+	} else {
+		clear(c.ring)
+	}
+	copy(c.ring, live)
+	c.head = 0
+	c.count = len(live)
+	if c.count > 0 {
+		c.lastPushTS = live[c.count-1].ts
+	} else {
+		c.lastPushTS = 0
+	}
+}
+
+func (c *boundedCallIDSet) pushRingLocked(e callIDRingEntry) {
+	if len(c.ring) == 0 {
+		initCap := min(max(c.maxEntries, 16), 256)
+		c.ring = make([]callIDRingEntry, initCap)
+	}
+	if c.count == len(c.ring) {
+		c.dropStaleHeadLocked()
+	}
+	if c.count == len(c.ring) {
+		if len(c.seen)*2 <= len(c.ring) {
+			c.compactRingLocked(false)
+		}
+		if c.count == len(c.ring) {
+			newCap := len(c.ring) * 2
+			if c.maxEntries > 0 && len(c.ring) < c.maxEntries && newCap > c.maxEntries {
+				newCap = c.maxEntries
+			}
+			if newCap <= c.count {
+				newCap = c.count + 1
+			}
+			next := make([]callIDRingEntry, newCap)
+			n := len(c.ring)
+			first := min(c.count, n-c.head)
+			copy(next, c.ring[c.head:c.head+first])
+			if first < c.count {
+				copy(next[first:], c.ring[:c.count-first])
+			}
+			c.ring = next
+			c.head = 0
+		}
+	}
+	tail := (c.head + c.count) % len(c.ring)
+	c.ring[tail] = e
+	c.count++
+	if c.count > 1 && e.ts < c.lastPushTS {
+		c.outOfOrder = true
+	}
+	if e.ts > c.lastPushTS {
+		c.lastPushTS = e.ts
+	}
+}
+
 // Accept returns true if callID has not been accepted within the active retention window.
 func (c *boundedCallIDSet) Accept(callID string, unixTS int64) bool {
 	id := strings.TrimSpace(callID)
@@ -59,16 +226,27 @@ func (c *boundedCallIDSet) Accept(callID string, unixTS int64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.seen == nil {
-		c.seen = make(map[string]int64)
+		c.seen = make(map[string]callIDMeta)
 	}
 	cutoff := unixTS - c.retentionSec
-	if prevTS, ok := c.seen[id]; ok && prevTS >= cutoff {
+	prev, exists := c.seen[id]
+	if exists && prev.ts >= cutoff {
 		return false
 	}
-	c.seen[id] = unixTS
-	if len(c.seen) > c.maxEntries || (unixTS-c.lastPruneTS >= 60 && len(c.seen) > 0) {
-		c.pruneLocked(unixTS)
+	c.evictHeadExpiredLocked(cutoff)
+	if c.maxEntries > 0 {
+		target := c.maxEntries
+		if _, stillExists := c.seen[id]; !stillExists {
+			target = c.maxEntries - 1
+		}
+		if len(c.seen) > target {
+			c.evictToCapLocked(target)
+		}
 	}
+	c.nextGen++
+	gen := c.nextGen
+	c.seen[id] = callIDMeta{ts: unixTS, gen: gen}
+	c.pushRingLocked(callIDRingEntry{id: id, ts: unixTS, gen: gen})
 	return true
 }
 
@@ -82,39 +260,77 @@ func (c *boundedCallIDSet) Prune(nowUnix int64) {
 }
 
 func (c *boundedCallIDSet) pruneLocked(nowUnix int64) {
-	c.lastPruneTS = nowUnix
 	cutoff := nowUnix - c.retentionSec
-	for k, ts := range c.seen {
-		if ts < cutoff {
-			delete(c.seen, k)
+	c.evictHeadExpiredLocked(cutoff)
+	if c.outOfOrder {
+		for k, meta := range c.seen {
+			if meta.ts < cutoff {
+				delete(c.seen, k)
+			}
 		}
+		c.compactRingLocked(true)
 	}
 	if c.maxEntries > 0 && len(c.seen) > c.maxEntries {
-		type kv struct {
-			k  string
-			ts int64
-		}
-		items := make([]kv, 0, len(c.seen))
-		for k, ts := range c.seen {
-			items = append(items, kv{k: k, ts: ts})
-		}
-		sort.Slice(items, func(i, j int) bool {
-			if items[i].ts != items[j].ts {
-				return items[i].ts < items[j].ts
-			}
-			return items[i].k < items[j].k
-		})
-		drop := len(items) - c.maxEntries
-		for i := 0; i < drop; i++ {
-			delete(c.seen, items[i].k)
+		c.evictToCapLocked(c.maxEntries)
+	}
+}
+
+// Snapshot returns all currently retained accepted CallIDs in chronological order.
+func (c *boundedCallIDSet) Snapshot() []AcceptedCallID {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.seen) == 0 || c.count == 0 {
+		return nil
+	}
+	out := make([]AcceptedCallID, 0, len(c.seen))
+	n := len(c.ring)
+	for i := 0; i < c.count; i++ {
+		e := c.ring[(c.head+i)%n]
+		if cur, ok := c.seen[e.id]; ok && cur.gen == e.gen {
+			out = append(out, AcceptedCallID{CallID: e.id, UnixTS: e.ts})
 		}
 	}
+	return out
+}
+
+// Seed populates the dedup table from persisted AcceptedCallID metadata (ignoring expired entries).
+func (c *boundedCallIDSet) Seed(items []AcceptedCallID, nowUnix int64) {
+	if len(items) == 0 {
+		return
+	}
+	if nowUnix <= 0 {
+		nowUnix = time.Now().Unix()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.seen == nil {
+		c.seen = make(map[string]callIDMeta, min(len(items), c.maxEntries))
+	}
+	cutoff := nowUnix - c.retentionSec
+	for _, it := range items {
+		id := strings.TrimSpace(it.CallID)
+		if id == "" || it.UnixTS < cutoff {
+			continue
+		}
+		if prev, ok := c.seen[id]; ok && prev.ts >= it.UnixTS {
+			continue
+		}
+		c.nextGen++
+		gen := c.nextGen
+		c.seen[id] = callIDMeta{ts: it.UnixTS, gen: gen}
+		c.pushRingLocked(callIDRingEntry{id: id, ts: it.UnixTS, gen: gen})
+	}
+	c.pruneLocked(nowUnix)
 }
 
 func (c *boundedCallIDSet) Reset() {
 	c.mu.Lock()
 	clear(c.seen)
-	c.lastPruneTS = 0
+	c.ring = nil
+	c.head = 0
+	c.count = 0
+	c.lastPushTS = 0
+	c.outOfOrder = false
 	c.mu.Unlock()
 }
 
@@ -168,6 +384,13 @@ func (b *EventBus) PruneCallIDs(now time.Time) {
 func (b *EventBus) ResetDedup() {
 	if b.callDedup != nil {
 		b.callDedup.Reset()
+	}
+}
+
+// SeedCallIDs initializes the universal EventBus dedup boundary from persisted ledger metadata (R4-P2-02).
+func (b *EventBus) SeedCallIDs(items []AcceptedCallID) {
+	if b.callDedup != nil && len(items) > 0 {
+		b.callDedup.Seed(items, time.Now().Unix())
 	}
 }
 

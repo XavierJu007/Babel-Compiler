@@ -458,9 +458,9 @@ func validateCompileResponseWithRepair(ctx context.Context, req CompileReq, p, a
 			if proxyNegativeCacheTTL > 0 && negativeCache.Get(validationRejectMemoKey(cacheKey)) {
 				out.Validation = newValidation("failed", validationMethodForMode(p.ValidationMode), "近期同一候选已被同一校验配置拒绝，已跳过重复校验")
 				negativeHit = true
+				recordRequestValidationRejectionReused(ctx, validationStageMethodName(p.ValidationMode), out.Validation.Issues)
 				if !req.AutoRepairLiterals || len(checkDeterministicInvariants(req.Text, out.Compiled, req.RequiredKeywords)) == 0 {
 					out.Audit = validationSummary(out.Validation)
-					recordRequestValidationObservation(ctx, validationStageMethodName(p.ValidationMode), "failed", 0, out.Validation.Issues)
 					if req.StrictGate {
 						return out, &ValidationError{Validation: out.Validation}
 					}
@@ -564,6 +564,8 @@ func validateCompileResponseWithRepair(ctx context.Context, req CompileReq, p, a
 								}
 							} else if repV.Status == "passed" {
 								recordRequestValidationReused(ctx, repV.Method)
+							} else if repV.Status == "failed" {
+								recordRequestValidationRejectionReused(ctx, validationStageMethodName(p.ValidationMode), repV.Issues)
 							}
 							if repV.Status == "passed" {
 								recordRequestValidationRepaired(ctx, validationStageMethodForResult(repV.Method, p.ValidationMode), repFromCache, "复用已校验缓存（修复后）")

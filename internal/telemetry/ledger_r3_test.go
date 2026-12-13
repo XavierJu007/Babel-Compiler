@@ -94,15 +94,17 @@ func TestR3_AP101_ConcurrentAppendEvictSaveReloadReconciliation(t *testing.T) {
 						PricingBasis:        PricingBasisModelSnapshot,
 					}
 					mc := ModelCallCompleted{
-						CallID:       "call-sync-" + reqID,
-						RequestID:    reqID,
-						Purpose:      PurposeProxySyncCompile,
-						Profile:      "main",
-						Model:        "deepseek-chat",
-						InputTokens:  4000,
-						Pricing:      pricing,
-						PricingBasis: PricingBasisModelSnapshot,
-						Timestamp:    sameMinuteTS,
+						CallID:        "call-sync-" + reqID,
+						RequestID:     reqID,
+						ClientName:    client,
+						UpstreamModel: model,
+						Purpose:       PurposeProxySyncCompile,
+						Profile:       "main",
+						Model:         "deepseek-chat",
+						InputTokens:   4000,
+						Pricing:       pricing,
+						PricingBasis:  PricingBasisModelSnapshot,
+						Timestamp:     sameMinuteTS,
 					}
 					callEvt = &mc
 				case 2: // Passthrough metered live

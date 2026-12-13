@@ -50,6 +50,7 @@ func TestR2_ACC01_ModelCallDeduplicationByCallID(t *testing.T) {
 	lab.Start(now)
 	drEvt := evt
 	drEvt.CallID = "call-dr-dup"
+	drEvt.DryRunExperimentID = lab.ActiveExperimentID()
 	drEvt.Purpose = PurposeDryRunCompile
 	lab.OnModelCallCompleted(drEvt)
 	lab.OnModelCallCompleted(drEvt)
@@ -271,16 +272,18 @@ func TestR2_ACC07_ACC08_CapacityOverflowRollupsAndUnmeteredCoverage(t *testing.T
 			PricingBasis:        PricingBasisModelSnapshot,
 		}
 		callEvt := ModelCallCompleted{
-			CallID:       "call-roll-" + time.Duration(i).String(),
-			RequestID:    reqEvt.RequestID,
-			Purpose:      PurposeProxySyncCompile,
-			Profile:      "main",
-			Model:        "deepseek-chat",
-			InputTokens:  10_000,
-			OutputTokens: 0,
-			Pricing:      pricing,
-			PricingBasis: PricingBasisModelSnapshot,
-			Timestamp:    ts,
+			CallID:        "call-roll-" + time.Duration(i).String(),
+			RequestID:     reqEvt.RequestID,
+			ClientName:    reqEvt.ClientName,
+			UpstreamModel: reqEvt.UpstreamModel,
+			Purpose:       PurposeProxySyncCompile,
+			Profile:       "main",
+			Model:         "deepseek-chat",
+			InputTokens:   10_000,
+			OutputTokens:  0,
+			Pricing:       pricing,
+			PricingBasis:  PricingBasisModelSnapshot,
+			Timestamp:     ts,
 		}
 		_ = bounded.AppendModelCall(callEvt)
 		_ = ref.AppendModelCall(callEvt)
@@ -347,6 +350,7 @@ func TestR2_DryRunLab_StateMachineAndStrategyComparisonTruthfulness(t *testing.T
 
 	lab.OnRequestCompleted(RequestCompleted{
 		RequestID:            "dr-1",
+		DryRunExperimentID:   lab.ActiveExperimentID(),
 		Timestamp:            now,
 		Protocol:             "anthropic",
 		Mode:                 "dry_run",
