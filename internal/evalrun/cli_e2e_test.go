@@ -732,7 +732,7 @@ func TestRealCLIE2EDoctorWrapMCPAndGracefulShutdown(t *testing.T) {
 		if err := json.Unmarshal(savingsBytes, &savingsDoc); err != nil {
 			t.Fatalf("decode persisted savings history JSON: %v", err)
 		}
-		if savingsDoc.SchemaVersion != "savings-v1" || len(savingsDoc.Buckets) == 0 {
+		if savingsDoc.SchemaVersion != "savings-v2" || len(savingsDoc.Buckets) == 0 {
 			t.Fatalf("unexpected persisted savings file: schema=%q buckets=%d", savingsDoc.SchemaVersion, len(savingsDoc.Buckets))
 		}
 		var totalProxySaved, totalProxyEvents int64
