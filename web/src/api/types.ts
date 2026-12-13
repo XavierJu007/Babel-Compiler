@@ -20,6 +20,7 @@ export type StageStatus =
   | 'skipped'
   | 'not_applicable'
   | 'reused_validation'
+  | 'reused_rejection'
   | 'unknown'
   | 'ok'
   | 'fallback';
@@ -50,13 +51,19 @@ export interface DataCoverage {
   effective_start: number;
   effective_end: number;
   complete: boolean;
+  aggregate_complete?: boolean;
   dropped_entries: number;
+  request_detail_dropped?: number;
+  model_call_detail_dropped?: number;
+  workbench_detail_dropped?: number;
   total_proxy_requests: number;
   metered_requests: number;
   unmetered_requests: number;
   metering_coverage_pct: number;
   contains_legacy_v1_data: boolean;
 }
+
+export type LedgerCoverage = DataCoverage;
 
 export interface PersistenceStoreHealth {
   status: 'ok' | 'degraded' | 'error' | string;
@@ -255,7 +262,7 @@ export interface TestProxyRequest {
 export interface ValidationAttempt {
   attempt: number;
   method: string;
-  status: 'passed' | 'failed' | 'repaired' | string;
+  status: 'passed' | 'failed' | 'repaired' | 'reused_rejection' | string;
   duration_ms?: number;
   detail?: string;
   issues?: string[];
@@ -277,6 +284,7 @@ export interface StageTiming {
     | 'fallback_original'
     | 'dry_run_would_adopt'
     | 'reused_validation'
+    | 'reused_rejection'
     | 'not_applicable'
     | string;
 }
@@ -563,6 +571,7 @@ export interface ProxySpeedSummary {
   skip_non_prose: boolean;
   local_fast_path: boolean;
   warmup_workers: number;
+  warmup_outstanding?: number;
   warmup_in_flight?: number;
   warmup_queue_depth?: number;
   default_domains: string[];
@@ -838,6 +847,8 @@ export interface DryRunLabActionResponse {
 }
 
 export interface ProxyLogsResponse {
+  instance_id?: string;
+  snapshot_seq?: number;
   server_time_unix?: number;
   compiler_status?: CompilerRuntimeStatus | string;
   proxy_mode?: ProxyMode | string;
@@ -888,10 +899,14 @@ export interface ProxyPolicyPatch {
 export interface ProxyLogActionRequest extends ProxyPolicyPatch {
   action: 'toggle_redact' | 'reset_circuit' | 'update_policy';
   enabled?: boolean;
+  expected_policy_revision?: number;
 }
 
 export interface ProxyLogActionResponse {
   status: string;
+  instance_id?: string;
+  snapshot_seq?: number;
+  server_time_unix?: number;
   redact_enabled: boolean;
   circuit: CircuitStatus;
   proxy_speed: ProxySpeedSummary;
@@ -1211,6 +1226,8 @@ export interface ListenContext {
 export interface HealthResponse {
   status: string;
   version: string;
+  instance_id?: string;
+  snapshot_seq?: number;
   server_time_unix?: number;
   compiler_status?: CompilerRuntimeStatus | string;
   proxy_mode?: ProxyMode | string;

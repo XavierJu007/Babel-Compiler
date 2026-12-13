@@ -12,6 +12,10 @@ export function serializeQueryKey(key: QueryKey | undefined): string {
   return JSON.stringify(key);
 }
 
+export interface QueryResultMeta {
+  startedAt: number;
+}
+
 export interface UseServerQueryOptions<T, K extends QueryKey = QueryKey> {
   queryFn: (signal: AbortSignal) => Promise<T>;
   queryKey?: K;
@@ -19,7 +23,7 @@ export interface UseServerQueryOptions<T, K extends QueryKey = QueryKey> {
   enabled?: boolean;
   pollIntervalMs?: number;
   paused?: boolean;
-  acceptResult?: (data: T) => boolean;
+  acceptResult?: (data: T, meta: QueryResultMeta) => boolean;
   onSuccess?: (data: T) => void;
   reportOfflineOnNetworkError?: boolean;
 }
@@ -103,10 +107,11 @@ export function useServerQuery<T, K extends QueryKey = QueryKey>({
         else setRefreshing(true);
       }
 
+      const startedAt = Date.now();
       try {
         const res = await queryFnRef.current(controller.signal);
         if (seq !== seqRef.current || controller.signal.aborted) return null;
-        if (acceptResultRef.current && !acceptResultRef.current(res)) {
+        if (acceptResultRef.current && !acceptResultRef.current(res, { startedAt })) {
           return null;
         }
         setData(res);

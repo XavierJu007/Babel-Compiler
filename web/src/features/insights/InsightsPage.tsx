@@ -150,11 +150,39 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
     };
   }, [consumerUsdPer1M, proxyActual.saved_tokens, proxyActual.total_orig_tokens, roi, series?.net_savings]);
 
-  const sentWidthPct =
-    proxyActual.total_orig_tokens > 0
-      ? Math.max(0, Math.min(100, (proxyActual.total_sent_tokens / proxyActual.total_orig_tokens) * 100))
+  // R4-P2-13: Render the flow bar on ONE consistent counterfactual basis (local original vs
+  // local estimated-after / saved tokens) so provider-reported total_sent_tokens never
+  // collapses positive estimated savings to a 0% green bar.
+  const estimatedOrigTokens = clampNonNegative(proxyActual.total_orig_tokens);
+  const estimatedSavedTokens = Math.min(estimatedOrigTokens, clampNonNegative(proxyActual.saved_tokens));
+  const estimatedAfterTokens = Math.max(0, estimatedOrigTokens - estimatedSavedTokens);
+  const savedWidthPct =
+    estimatedOrigTokens > 0
+      ? Math.max(0, Math.min(100, (estimatedSavedTokens / estimatedOrigTokens) * 100))
       : 0;
-  const savedWidthPct = proxyActual.total_orig_tokens > 0 ? Math.max(0, 100 - sentWidthPct) : 0;
+  const remainingWidthPct = estimatedOrigTokens > 0 ? Math.max(0, 100 - savedWidthPct) : 0;
+  const providerReportedSentTokens = clampNonNegative(proxyActual.total_sent_tokens);
+  const hasSeparateProviderSent =
+    estimatedOrigTokens > 0 && providerReportedSentTokens !== estimatedAfterTokens;
+
+  // R4-P2-04: Surface dropped detail counts across requests, model calls, and workbench records.
+  const reqDetailDropped = Math.max(
+    0,
+    Number(coverage?.request_detail_dropped ?? coverage?.dropped_entries ?? 0),
+  );
+  const modelCallDetailDropped = Math.max(0, Number(coverage?.model_call_detail_dropped ?? 0));
+  const workbenchDetailDropped = Math.max(0, Number(coverage?.workbench_detail_dropped ?? 0));
+  const totalDetailDropped = reqDetailDropped + modelCallDetailDropped + workbenchDetailDropped;
+  const droppedDetailParts: string[] = [];
+  if (reqDetailDropped > 0) {
+    droppedDetailParts.push(`请求明细 ${reqDetailDropped.toLocaleString()} 条`);
+  }
+  if (modelCallDetailDropped > 0) {
+    droppedDetailParts.push(`模型调用明细 ${modelCallDetailDropped.toLocaleString()} 条`);
+  }
+  if (workbenchDetailDropped > 0) {
+    droppedDetailParts.push(`编译台明细 ${workbenchDetailDropped.toLocaleString()} 条`);
+  }
 
   return (
     <section className="space-y-4">
@@ -287,12 +315,12 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
               )}
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
-              {!coverage.complete && (
+              {(!coverage.complete || totalDetailDropped > 0) && (
                 <StatusTag
                   tone="warn"
                   label={
-                    coverage.dropped_entries > 0
-                      ? `部分明细已裁剪 (${coverage.dropped_entries.toLocaleString()} 条)`
+                    totalDetailDropped > 0
+                      ? `部分明细已裁剪 (${totalDetailDropped.toLocaleString()} 条)`
                       : '窗口明细不完整'
                   }
                 />
@@ -307,9 +335,17 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
               包含旧版 (v1) 统计数据，部分历史零节省透传分母不可恢复；升级后的新请求已完整计入分母。
             </div>
           )}
-          {!coverage.complete && coverage.dropped_entries > 0 && (
-            <div className="text-[var(--text-muted)]">
-              因单条明细容量上限已裁剪早期 {coverage.dropped_entries.toLocaleString()} 条逐请求明细，窗口总计与趋势已由持久化桶汇总对齐。
+          {totalDetailDropped > 0 && (
+            <div data-testid="insights-coverage-dropped-caption" className="text-[var(--text-muted)]">
+              因单条明细容量上限已裁剪早期 {droppedDetailParts.join('、')}
+              {coverage.aggregate_complete === false
+                ? '；窗口聚合汇总可能不完整。'
+                : '；窗口聚合总计仍完整（由持久化桶汇总对齐）。'}
+            </div>
+          )}
+          {totalDetailDropped === 0 && coverage.aggregate_complete === false && (
+            <div data-testid="insights-coverage-dropped-caption" className="text-[var(--text-muted)]">
+              窗口聚合汇总数据不完整。
             </div>
           )}
         </div>
@@ -327,12 +363,12 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
         stale={savingsQuery.stale || isPreviousData}
       />
 
-      {/* Full-Traffic Proxy Token Flow Bar */}
-      <div className="babel-hairline-panel space-y-2 px-4 py-3">
+      {/* Full-Traffic Proxy Token Flow Bar (R4-P2-13: single consistent counterfactual basis) */}
+      <div data-testid="insights-token-flow-bar" className="babel-hairline-panel space-y-2 px-4 py-3">
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <span className="text-[var(--text-primary)]">
-            {proxyActual.total_orig_tokens > 0
-              ? `${displayedRangeLabel}已计量代理流量：原始 ${formatExactTokens(proxyActual.total_orig_tokens)} tokens，实际发送 ${formatExactTokens(proxyActual.total_sent_tokens)}，实际代理节省 ${formatExactTokens(proxyActual.saved_tokens)}（全量节省率 ${proxyActual.full_traffic_savings_rate_pct.toFixed(1)}% · 命中均压 ${proxyActual.hit_only_compression_rate_pct.toFixed(1)}%）`
+            {estimatedOrigTokens > 0
+              ? `${displayedRangeLabel}已计量代理流量（估算口径对比）：原始估算 ${formatExactTokens(estimatedOrigTokens)} tokens → 压缩后估算 ${formatExactTokens(estimatedAfterTokens)} tokens，实际代理节省 ${formatExactTokens(proxyActual.saved_tokens)}（全量节省率 ${proxyActual.full_traffic_savings_rate_pct.toFixed(1)}% · 命中均压 ${proxyActual.hit_only_compression_rate_pct.toFixed(1)}%）`
               : `${displayedRangeLabel}尚无代理流量记录`}
           </span>
           {dryRunPotential.potential_saved_tokens > 0 && (
@@ -343,16 +379,26 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
         </div>
         <div className="flex h-2.5 w-full overflow-hidden rounded-[2px] border border-[var(--border-hairline)] bg-[var(--bg-inset)]">
           <div
+            data-testid="insights-flow-remaining-bar"
             className="h-full bg-[var(--accent-primary)] transition-[width] duration-300"
-            style={{ width: `${sentWidthPct.toFixed(2)}%` }}
-            title={`实际发送 ${formatExactTokens(proxyActual.total_sent_tokens)}`}
+            style={{ width: `${Number(remainingWidthPct.toFixed(2))}%` }}
+            title={`压缩后估算 ${formatExactTokens(estimatedAfterTokens)} tokens`}
           />
           <div
+            data-testid="insights-flow-saved-bar"
             className="h-full bg-[var(--status-ok)] transition-[width] duration-300"
-            style={{ width: `${savedWidthPct.toFixed(2)}%` }}
-            title={`实际代理节省 ${formatExactTokens(proxyActual.saved_tokens)}`}
+            style={{ width: `${Number(savedWidthPct.toFixed(2))}%` }}
+            title={`估算口径节省 ${formatExactTokens(proxyActual.saved_tokens)} tokens (${savedWidthPct.toFixed(1)}%)`}
           />
         </div>
+        {hasSeparateProviderSent && (
+          <div
+            data-testid="insights-provider-sent-tokens"
+            className="font-mono text-xs text-[var(--text-muted)] tabular-nums"
+          >
+            上游实报发送：{formatExactTokens(providerReportedSentTokens)} tokens（上游计费口径，与本地估算口径独立展示）
+          </div>
+        )}
         {series?.note && <p className="m-0 text-xs text-[var(--text-muted)]">{series.note}</p>}
       </div>
 

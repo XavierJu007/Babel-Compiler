@@ -33,7 +33,7 @@ export interface LiveRequestListProps {
   authRevision: number;
   refreshSignal?: number;
   compactMobileLimit?: number;
-  onSnapshot?: (snapshot: ProxyLogsResponse) => boolean | void;
+  onSnapshot?: (snapshot: ProxyLogsResponse, startedAt?: number) => boolean | void;
   onOpenHistory?: () => void;
 }
 
@@ -87,15 +87,16 @@ export default function LiveRequestList({
     [filterKey],
   );
 
-  // A-P2-07: Single snapshot acceptance authority — reject stale out-of-order /api/logs responses
-  // BEFORE updating LiveRequestList state so older responses never overwrite newer logs or metrics.
+  // A-P2-07 / R4-P2-06: Single snapshot acceptance authority — pass request-start timestamp (startedAt)
+  // captured BEFORE awaiting fetch and reject stale out-of-order /api/logs responses BEFORE updating state.
   const acceptLogsSnapshot = useCallback(
-    (data: ProxyLogsResponse): boolean => {
+    (data: ProxyLogsResponse, meta?: { startedAt: number }): boolean => {
+      const startedAt = meta?.startedAt;
       if (onSnapshot) {
-        return onSnapshot(data) !== false;
+        return onSnapshot(data, startedAt) !== false;
       }
       if (isProvided) {
-        return syncFromLogsSnapshot(data, Date.now());
+        return syncFromLogsSnapshot(data, startedAt);
       }
       return true;
     },

@@ -679,7 +679,7 @@ describe('Round 3 Stabilization Regressions (A-P1-04, A-P2-01, A-P2-03, A-P2-05,
     render(<InsightsPage health={makeR3Health()} authRevision={0} />);
 
     const panel = await screen.findByTestId('savings-breakdown-panel');
-    const clientReconcile = within(panel).getByTestId('unattributed-cost-reconciliation');
+    const clientReconcile = await within(panel).findByTestId('unattributed-cost-reconciliation');
     expect(clientReconcile).toHaveTextContent('未归属异步/失败开销');
     expect(clientReconcile).toHaveTextContent('-$2.0000');
     expect(clientReconcile).toHaveTextContent('分组净节省之和 ($10.0000) − 未归属开销 ($2.0000) = 总净节省');
