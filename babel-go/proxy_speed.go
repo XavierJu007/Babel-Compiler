@@ -377,6 +377,7 @@ func updateProxyPolicy(patch proxyPolicyPatch) error {
 	defer proxyPolicyMu.Unlock()
 	if patch.DryRun != nil {
 		proxyDryRun = *patch.DryRun
+		dryRunLab.SyncActive(*patch.DryRun, time.Now())
 	}
 	if patch.SkipCacheControl != nil {
 		proxySkipCacheControl = *patch.SkipCacheControl

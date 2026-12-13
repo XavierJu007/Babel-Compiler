@@ -3,14 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/url"
 	"regexp"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/XavierJu007/Babel-Compiler/internal/protocol"
 )
 
 var (
@@ -26,60 +26,25 @@ func redactURLQuerySecret(raw string) string {
 
 // isGeminiGeneratePath 匹配 /v1beta/models/<model>:generateContent 与 :streamGenerateContent。
 func isGeminiGeneratePath(reqPath string) bool {
-	if !strings.HasPrefix(reqPath, "/v1beta/models/") || strings.Contains(reqPath, "..") {
-		return false
-	}
-	rest := strings.TrimPrefix(reqPath, "/v1beta/models/")
-	colon := strings.IndexByte(rest, ':')
-	if colon <= 0 {
-		return false
-	}
-	model := rest[:colon]
-	if strings.Contains(model, "/") || strings.TrimSpace(model) == "" {
-		return false
-	}
-	action := rest[colon+1:]
-	return action == "generateContent" || action == "streamGenerateContent"
+	return protocol.IsGeminiGeneratePath(reqPath)
 }
 
 func isGeminiStreamGeneratePath(reqPath string) bool {
-	return isGeminiGeneratePath(reqPath) && strings.HasSuffix(reqPath, ":streamGenerateContent")
+	return protocol.IsGeminiStreamGeneratePath(reqPath)
 }
 
 // buildGeminiProxyURL 将 /v1beta/... 请求路径映射到 Gemini 上游基址，避免重复 /v1beta。
 func buildGeminiProxyURL(upstreamBase, reqPath, rawQuery string) (string, error) {
-	u, err := url.Parse(strings.TrimSpace(upstreamBase))
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return "", fmt.Errorf("Gemini 上游地址不是有效的 HTTP(S) URL")
-	}
-	basePath := strings.TrimRight(u.Path, "/")
-	relPath := reqPath
-	if strings.HasSuffix(strings.ToLower(basePath), "/v1beta") &&
-		(strings.HasPrefix(strings.ToLower(relPath), "/v1beta/") || strings.EqualFold(relPath, "/v1beta")) {
-		relPath = relPath[len("/v1beta"):]
-	}
-	if !strings.HasPrefix(relPath, "/") && relPath != "" {
-		relPath = "/" + relPath
-	}
-	u.Path = basePath + relPath
-	u.RawPath = ""
-	return mergeRequestQuery(u.String(), rawQuery), nil
+	return protocol.BuildGeminiProxyURL(upstreamBase, reqPath, rawQuery)
 }
 
 func extractGeminiUsage(data []byte) proxyUpstreamUsage {
-	var resp struct {
-		UsageMetadata struct {
-			PromptTokenCount        int `json:"promptTokenCount"`
-			CachedContentTokenCount int `json:"cachedContentTokenCount"`
-		} `json:"usageMetadata"`
+	u := protocol.ExtractGeminiUsage(data)
+	return proxyUpstreamUsage{
+		PromptTokens:        u.PromptTokens,
+		CachedTokens:        u.CachedTokens,
+		CacheCreationTokens: u.CacheCreationTokens,
 	}
-	if json.Unmarshal(data, &resp) == nil && resp.UsageMetadata.PromptTokenCount > 0 {
-		return proxyUpstreamUsage{
-			PromptTokens: resp.UsageMetadata.PromptTokenCount,
-			CachedTokens: resp.UsageMetadata.CachedContentTokenCount,
-		}
-	}
-	return proxyUpstreamUsage{}
 }
 
 func newGeminiSSEUsageSampler() *sseUsageSampler {

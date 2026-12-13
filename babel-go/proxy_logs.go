@@ -12,6 +12,9 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"github.com/XavierJu007/Babel-Compiler/internal/protocol"
+	"github.com/XavierJu007/Babel-Compiler/internal/telemetry"
 )
 
 const (
@@ -249,6 +252,13 @@ func proxyLogStorageSnapshot() map[string]any {
 }
 
 func matchesProxyLogFilter(item *ProxyLog, filter, queryLower string) bool {
+	return matchesProxyLogFilterWithProtocol(item, filter, "", queryLower)
+}
+
+func matchesProxyLogFilterWithProtocol(item *ProxyLog, filter, protocolFilter, queryLower string) bool {
+	if !protocol.MatchesFilter(item.Protocol, protocolFilter) {
+		return false
+	}
 	switch filter {
 	case "", "all":
 	case "adopted":
@@ -260,7 +270,7 @@ func matchesProxyLogFilter(item *ProxyLog, filter, queryLower string) bool {
 			return false
 		}
 	case "dry_run":
-		if item.Decision != "dry_run_would_adopt" {
+		if item.Decision != "dry_run_would_adopt" && item.Decision != "dry_run" {
 			return false
 		}
 	case "kept_original":
@@ -283,7 +293,10 @@ func matchesProxyLogFilter(item *ProxyLog, filter, queryLower string) bool {
 		if !containsASCIIFold(item.Role, queryLower) &&
 			!containsASCIIFold(item.Decision, queryLower) &&
 			!containsASCIIFold(item.Reason, queryLower) &&
+			!containsASCIIFold(item.ReasonLabel, queryLower) &&
 			!containsASCIIFold(item.Protocol, queryLower) &&
+			!containsASCIIFold(item.ClientName, queryLower) &&
+			!containsASCIIFold(item.UpstreamModel, queryLower) &&
 			!containsASCIIFold(item.Original, queryLower) &&
 			!(compDifferent && containsASCIIFold(item.Compiled, queryLower)) {
 			// Fallback for non-ASCII case folding (e.g. CJK or accented chars).
@@ -291,7 +304,10 @@ func matchesProxyLogFilter(item *ProxyLog, filter, queryLower string) bool {
 				(!strings.Contains(strings.ToLower(item.Role), queryLower) &&
 					!strings.Contains(strings.ToLower(item.Decision), queryLower) &&
 					!strings.Contains(strings.ToLower(item.Reason), queryLower) &&
+					!strings.Contains(strings.ToLower(item.ReasonLabel), queryLower) &&
 					!strings.Contains(strings.ToLower(item.Protocol), queryLower) &&
+					!strings.Contains(strings.ToLower(item.ClientName), queryLower) &&
+					!strings.Contains(strings.ToLower(item.UpstreamModel), queryLower) &&
 					!strings.Contains(strings.ToLower(item.Original), queryLower) &&
 					!(compDifferent && strings.Contains(strings.ToLower(item.Compiled), queryLower))) {
 				return false
@@ -317,9 +333,14 @@ func summarizeProxyLog(item ProxyLog) ProxyLog {
 }
 
 func queryProxyLogs(filter, query string, page, pageSize int, summary bool) ([]ProxyLog, map[string]any, map[string]any) {
+	return queryProxyLogsWithProtocol(filter, "", query, page, pageSize, summary)
+}
+
+func queryProxyLogsWithProtocol(filter, protocolFilter, query string, page, pageSize int, summary bool) ([]ProxyLog, map[string]any, map[string]any) {
 	pageSize = clampInt(pageSize, 1, 100)
 	queryLower := strings.ToLower(strings.TrimSpace(query))
 	filter = strings.TrimSpace(filter)
+	protocolFilter = strings.TrimSpace(protocolFilter)
 
 	logsMutex.RLock()
 	defer logsMutex.RUnlock()
@@ -328,7 +349,7 @@ func queryProxyLogs(filter, query string, page, pageSize int, summary bool) ([]P
 	var stackIdx [64]int
 	matchedIdx := stackIdx[:0]
 	for i := range proxyLogs {
-		if matchesProxyLogFilter(&proxyLogs[i], filter, queryLower) {
+		if matchesProxyLogFilterWithProtocol(&proxyLogs[i], filter, protocolFilter, queryLower) {
 			matchedIdx = append(matchedIdx, i)
 		}
 	}
@@ -1145,6 +1166,28 @@ func applyUsageToProxyLog(entry *ProxyLog, u pendingLogUsageUpdate) {
 	entry.RealBillingRatio = u.usageTag
 }
 
+func ensureProxyLogReasonMeta(entry *ProxyLog) {
+	if entry == nil {
+		return
+	}
+	if entry.ReasonCode == "" {
+		entry.ReasonCode = telemetry.ClassifyReason(entry.Decision, entry.Strategy, entry.Reason, entry.CacheHit)
+	}
+	if entry.ReasonLabel == "" || entry.ReasonDetail == "" {
+		label, defDetail := telemetry.ReasonMeta(entry.ReasonCode)
+		if entry.ReasonLabel == "" {
+			entry.ReasonLabel = label
+		}
+		if entry.ReasonDetail == "" {
+			if strings.TrimSpace(entry.Reason) != "" {
+				entry.ReasonDetail = entry.Reason
+			} else {
+				entry.ReasonDetail = defDetail
+			}
+		}
+	}
+}
+
 func applyOutcomeToProxyLog(entry *ProxyLog, decision, note string, upstreamStatus int) {
 	if entry == nil {
 		return
@@ -1168,6 +1211,14 @@ func applyOutcomeToProxyLog(entry *ProxyLog, decision, note string, upstreamStat
 				entry.Reason = truncateProxyLogText(note, maxProxyLogTextBytes)
 			}
 		}
+		entry.ReasonCode = telemetry.ClassifyReason(entry.Decision, entry.Strategy, entry.Reason, entry.CacheHit)
+		label, defDetail := telemetry.ReasonMeta(entry.ReasonCode)
+		entry.ReasonLabel = label
+		if note != "" {
+			entry.ReasonDetail = note
+		} else {
+			entry.ReasonDetail = defDetail
+		}
 	}
 }
 
@@ -1176,6 +1227,7 @@ func insertProxyLog(entry ProxyLog) {
 }
 
 func insertProxyLogWithSanitized(entry ProxyLog, sanitized bool) {
+	ensureProxyLogReasonMeta(&entry)
 	sameAsOrig := entry.Compiled == entry.Original
 	entry.Role = truncateProxyLogText(entry.Role, maxProxyLogRoleBytes)
 	entry.Original = truncateProxyLogText(entry.Original, maxProxyLogTextBytes)
@@ -1225,6 +1277,11 @@ func insertProxyLogWithSanitized(entry ProxyLog, sanitized bool) {
 		histEntry.UpstreamCacheCreationTokens = entry.UpstreamCacheCreationTokens
 		histEntry.EstOrigTokens = entry.EstOrigTokens
 		histEntry.RealBillingRatio = entry.RealBillingRatio
+	}
+	if pendingInsp, ok := pendingLogInspectors[entry.ID]; ok {
+		delete(pendingLogInspectors, entry.ID)
+		applyInspectorToProxyLog(&entry, pendingInsp)
+		applyInspectorToAuditHistoryEntry(&histEntry, pendingInsp)
 	}
 	entry.Original, entry.origHash = internProxyLogTextWithHashLocked(entry.Original, origHash)
 	if sameAsOrig {
@@ -1423,6 +1480,88 @@ func markProxyLogsUpstreamOutcomeWithStatusSync(logIDs []string, decision, note 
 	}
 	compactPendingLogOrder(pendingLogOutcomes, &pendingLogOutcomeOrder)
 	updateProxyAuditHistoryOutcome(logIDs, decision, note, upstreamStatus)
+	logsMutex.Unlock()
+}
+
+type inspectorUpdatePayload struct {
+	RequestID     string
+	ClientName    string
+	UpstreamModel string
+	ReasonCode    telemetry.ReasonCode
+	ReasonLabel   string
+	ReasonDetail  string
+	WhyAdopted    []string
+	Stages        []telemetry.StageTiming
+	Metering      *telemetry.MeteringDetail
+}
+
+var (
+	pendingLogInspectors      = make(map[string]inspectorUpdatePayload)
+	pendingLogInspectorOrder  []string
+)
+
+func applyInspectorToProxyLog(entry *ProxyLog, upd inspectorUpdatePayload) {
+	if entry == nil {
+		return
+	}
+	if upd.RequestID != "" {
+		entry.RequestID = upd.RequestID
+	}
+	if upd.ClientName != "" {
+		entry.ClientName = upd.ClientName
+	}
+	if upd.UpstreamModel != "" {
+		entry.UpstreamModel = upd.UpstreamModel
+	}
+	if upd.ReasonCode != "" && (entry.ReasonCode == "" || entry.ReasonCode == telemetry.ReasonPassthroughPolicy || upd.ReasonCode == telemetry.ReasonUpstreamError) {
+		entry.ReasonCode = upd.ReasonCode
+		entry.ReasonLabel = upd.ReasonLabel
+		if upd.ReasonDetail != "" {
+			entry.ReasonDetail = upd.ReasonDetail
+		}
+	}
+	if len(upd.WhyAdopted) > 0 {
+		entry.WhyAdopted = append([]string(nil), upd.WhyAdopted...)
+	}
+	if len(upd.Stages) > 0 {
+		entry.Stages = append([]telemetry.StageTiming(nil), upd.Stages...)
+	}
+	if upd.Metering != nil {
+		mCopy := *upd.Metering
+		entry.Metering = &mCopy
+	}
+}
+
+func enrichProxyLogsInspector(logIDs []string, upd inspectorUpdatePayload) {
+	if len(logIDs) == 0 {
+		return
+	}
+	idSet := make(map[string]bool, len(logIDs))
+	for _, id := range logIDs {
+		if id != "" {
+			idSet[id] = true
+		}
+	}
+	if len(idSet) == 0 {
+		return
+	}
+	logsMutex.Lock()
+	matched := make(map[string]bool, len(idSet))
+	for i := range proxyLogs {
+		id := proxyLogs[i].ID
+		if !idSet[id] {
+			continue
+		}
+		matched[id] = true
+		applyInspectorToProxyLog(&proxyLogs[i], upd)
+	}
+	for id := range idSet {
+		if !matched[id] {
+			stashPendingLogUpdate(pendingLogInspectors, &pendingLogInspectorOrder, id, upd)
+		}
+	}
+	compactPendingLogOrder(pendingLogInspectors, &pendingLogInspectorOrder)
+	updateProxyAuditHistoryInspector(logIDs, upd)
 	logsMutex.Unlock()
 }
 

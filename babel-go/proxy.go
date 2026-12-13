@@ -21,6 +21,11 @@ import (
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/XavierJu007/Babel-Compiler/internal/pipeline"
+	"github.com/XavierJu007/Babel-Compiler/internal/protocol"
+	"github.com/XavierJu007/Babel-Compiler/internal/telemetry"
+	"github.com/XavierJu007/Babel-Compiler/internal/verification"
 )
 
 const maxProxyJSONDepth = 10000
@@ -819,6 +824,7 @@ func translateToolResultBlockWithMode(ctx context.Context, protocol, role, text 
 	}
 	compacted := !dryRun
 	proxyMetrics.localFastTotal.Add(1)
+	recordRequestLocalFast(ctx, origTok-compTok)
 	// Repeated historical tool outputs already compacted and logged on an earlier
 	// turn reuse the memoized result in <1ms without re-flooding proxyLogs.
 	if memoHit {
@@ -1004,6 +1010,7 @@ func prepareAndFastTranslateMessageBlock(ctx context.Context, protocol, role, te
 		preOrigPtr = &origCount
 	}
 	if compiled, logID, compTok, hit := proxyCachedAdoptionWithPrecomputed(protocol, role, text, p, blockDialect, domains, activeKeywords, cacheKey, &cfgSnapshot, dryRun, preOrigPtr); hit {
+		recordRequestCacheHit(ctx)
 		return proxyBlockResult{compiled: compiled, logID: logID, origTok: origTok, compTok: compTok}, nil, true
 	}
 	if hasFallback {
@@ -1020,6 +1027,7 @@ func prepareAndFastTranslateMessageBlock(ctx context.Context, protocol, role, te
 					fbOrigTok = countProxyTokens(text, fbProfile.TokenEncoding)
 				}
 			}
+			recordRequestCacheHit(ctx)
 			return proxyBlockResult{compiled: compiled, logID: logID, origTok: fbOrigTok, compTok: compTok}, nil, true
 		}
 	}
@@ -1060,10 +1068,53 @@ func prepareAndFastTranslateMessageBlock(ctx context.Context, protocol, role, te
 				dryRun,
 				origTok, hasPrecomputed, preSkipMask, preFMEnd, preJSONSpans,
 			); ok {
+				recordRequestLocalFast(ctx, origTok-compTok)
 				return proxyBlockResult{compiled: compiled, logID: logID, origTok: origTok, compTok: compTok}, nil, true
 			}
 		}
 		return proxyBlockResult{compiled: text, origTok: origTok, compTok: origTok}, nil, true
+	}
+
+	// 仅本地压缩预设或未配置编译模型凭据时，直接走 prose 本地快路径（不误走工具蒸馏，不误触发熔断器）。
+	isLocalOnlyPreset := normalizeStrategyPreset(p.StrategyPreset) == StrategyPresetLocalOnly
+	if isLocalOnlyPreset || (!isCompilerConfigured(p) && (!hasFallback || !isCompilerConfigured(fbProfile))) {
+		if policy.LocalFastPath || isLocalOnlyPreset {
+			reasonLive := "未配置编译模型：本地无损压缩（<1ms）即时生效"
+			reasonDry := "Dry-Run 观察模式：未配置编译模型，本地无损压缩（<1ms）已测算可省 Token，实际已原样转发原文"
+			if isLocalOnlyPreset {
+				reasonLive = "仅本地压缩预设：本地无损压缩（<1ms）即时生效"
+				reasonDry = "Dry-Run 观察模式（仅本地压缩预设）：本地无损压缩（<1ms）已测算可省 Token，实际已原样转发原文"
+			}
+			if compiled, logID, compTok, ok := tryProxyLocalFastCompressWithPrecomputed(
+				protocol, role, text, p, dialect, domains, activeKeywords,
+				reasonLive,
+				reasonDry,
+				dryRun,
+				origTok, hasPrecomputed, preSkipMask, preFMEnd, preJSONSpans,
+			); ok {
+				recordRequestLocalFast(ctx, origTok-compTok)
+				return proxyBlockResult{compiled: compiled, logID: logID, origTok: origTok, compTok: compTok}, nil, true
+			}
+		}
+		logID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
+		st := "compiler_unconfigured"
+		rs := "未配置编译模型凭据，当前仅启用本地确定性压缩"
+		rc := telemetry.ReasonCompilerUnconfigured
+		if isLocalOnlyPreset {
+			st = "local_only"
+			rs = "当前为「仅本地压缩」预设，未调用编译模型且本地无可进一步缩减空间，已保留原文"
+			rc = telemetry.ReasonPassthroughPolicy
+		}
+		appendProxyLog(ProxyLog{
+			ID: logID, Timestamp: time.Now().Format("15:04:05"),
+			Protocol: protocol, Dialect: dialect.Name, Domains: domains, Role: role,
+			Original: text, Compiled: text,
+			Decision:   "kept_original",
+			Strategy:   st,
+			Reason:     rs,
+			ReasonCode: rc,
+		})
+		return proxyBlockResult{compiled: text, logID: logID, origTok: origTok, compTok: origTok}, nil, true
 	}
 
 	// 预热只覆盖「本地没有候选」的冷启动；已有缓存时走正常路径直接采用。
@@ -1103,6 +1154,7 @@ func prepareAndFastTranslateMessageBlock(ctx context.Context, protocol, role, te
 				dryRun,
 				origTok, hasPrecomputed, preSkipMask, preFMEnd, preJSONSpans,
 			); ok {
+				recordRequestLocalFast(ctx, origTok-compTok)
 				return proxyBlockResult{compiled: compiled, logID: logID, origTok: origTok, compTok: compTok}, nil, true
 			}
 		}
@@ -1348,6 +1400,7 @@ func finishSyncTranslateMessageBlock(ctx context.Context, s *proxySyncCompileSta
 	}
 	if res.CacheHit {
 		proxyMetrics.cacheHitTotal.Add(1)
+		recordRequestCacheHit(ctx)
 	} else {
 		proxyMetrics.cacheMissTotal.Add(1)
 	}
@@ -1372,6 +1425,7 @@ func finishSyncTranslateMessageBlock(ctx context.Context, s *proxySyncCompileSta
 			entry.Reason = "目标文本计数不可用，已保留原文"
 		} else if errors.As(err, &validationErr) && validationErr.Validation.Status == "failed" {
 			proxyMetrics.validationRejectedTotal.Add(1)
+			recordRequestValRejected(ctx)
 			entry.ValidationMethod = validationErr.Validation.Method
 			entry.Reason = "候选未通过编译检查，已保留原文"
 		} else if kind == compilerErrModelFormat {
@@ -2091,6 +2145,12 @@ func isProxyBypassRequested(r *http.Request) bool {
 
 func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxyProtocolAdapter) {
 	reqStartedAt := time.Now()
+	requestID := fmt.Sprintf("req-%d-%d", reqStartedAt.UnixNano(), proxyLogSequence.Add(1))
+	protoKind := protocol.NormalizeKind(adapter.protocol)
+	if strings.TrimRight(r.URL.Path, "/") == "/v1/responses" {
+		protoKind = protocol.KindResponses
+	}
+	clientName := protocol.DetectClient(r, protoKind)
 	proxyMetrics.requestsTotal.Add(1)
 	if r.Method != http.MethodPost {
 		writeProxyError(w, adapter.protocol, http.StatusMethodNotAllowed, "invalid_request_error", "Method Not Allowed")
@@ -2138,16 +2198,23 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		directLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
 		directPlaceholder := "(请求体超过编译缓冲上限，已直接流式透传至上游)"
 		directReason := "请求体超过编译缓冲上限，已流式直通未解析正文"
+		directReasonCode := telemetry.ReasonOversize
 		if status == "bypass" {
 			directPlaceholder = "(请求携带 X-Babel-Bypass，已跳过编译直接流式透传至上游)"
 			directReason = "请求头开启 X-Babel-Bypass，已旁路直通上游"
+			directReasonCode = telemetry.ReasonPassthroughPolicy
 		}
+		directLabel, _ := telemetry.ReasonMeta(directReasonCode)
 		appendProxyLog(ProxyLog{
 			ID: directLogID, Timestamp: time.Now().Format("15:04:05"),
 			Protocol: adapter.protocol, Role: "request",
+			RequestID: requestID, ClientName: clientName,
 			Original: directPlaceholder, Compiled: directPlaceholder,
 			Decision:         status,
 			Reason:           directReason,
+			ReasonCode:       directReasonCode,
+			ReasonLabel:      directLabel,
+			ReasonDetail:     directReason,
 			ValidationMethod: "none",
 			Strategy:         status,
 		})
@@ -2160,6 +2227,29 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				upstreamStatus = http.StatusBadGateway
 				markProxyLogsUpstreamOutcomeWithStatus([]string{directLogID}, "upstream_error", "直通上游响应转发中途中断", upstreamStatus)
 			}
+			evt := telemetry.RequestCompleted{
+				RequestID:       requestID,
+				Timestamp:       time.Now(),
+				Protocol:        adapter.protocol,
+				ClientName:      clientName,
+				Profile:         p.Name,
+				Outcome:         termStatus,
+				Mode:            "live",
+				Strategy:        status,
+				UpstreamStatus:  upstreamStatus,
+				UpstreamOK:      upstreamStatus >= 200 && upstreamStatus < 300,
+				ReasonCode:      directReasonCode,
+				ReasonLabel:     directLabel,
+				ReasonDetail:    directReason,
+				ExactMetering:   normalizeTokenEncoding(p.TokenEncoding) != "estimate",
+				TokenEncoding:   normalizeTokenEncoding(p.TokenEncoding),
+				PricingSnapshot: pricingSnapshotForProfile(p),
+				LatencyMs:       time.Since(reqStartedAt).Milliseconds(),
+			}
+			if !evt.UpstreamOK {
+				evt.ReasonCode = telemetry.ReasonUpstreamError
+			}
+			telemetryBus.EmitRequestCompleted(evt)
 			emitProxyTerminalLog(adapter.protocol, termStatus, 0, 0, 0, 0, upstreamStatus, time.Since(reqStartedAt).Milliseconds())
 		}()
 		var clientOversizeLimit int64
@@ -2234,6 +2324,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		return
 	}
 
+	upstreamModel := protocol.For(protoKind).ExtractModel(payload, r.URL.Path)
 	var (
 		logIDs       []string
 		estOrigTotal int
@@ -2248,11 +2339,14 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	policy := snapshotProxyPolicy()
 	dryRun := resolveRequestDryRun(r)
 	compileStart := time.Now()
-	compileCtx := r.Context()
+	usageTracker := &requestUsageTracker{}
+	stageTrace := pipeline.NewStageTrace()
+	compileCtx := withRequestUsageTracker(r.Context(), usageTracker)
 	var cancelCompile context.CancelFunc
 	if budget := resolveRequestCompileBudget(r); budget > 0 {
-		compileCtx, cancelCompile = context.WithTimeout(r.Context(), budget)
+		compileCtx, cancelCompile = context.WithTimeout(compileCtx, budget)
 	}
+	extractStart := time.Now()
 	adapter.collectBlocks(payload, proxyCollectOptions{
 		ctx:                      compileCtx,
 		skipCacheControl:         skipCache,
@@ -2264,10 +2358,15 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		toolResultKeepRecentSet:  true,
 		tokenEncoding:            p.TokenEncoding,
 	}, &blocks, &estOrigTotal, &estCompTotal)
+	stageTrace.Record(pipeline.StageExtractBlocks, "ok", time.Since(extractStart), fmt.Sprintf("提取 %d 个候选文本块", len(blocks)))
+
+	compressStart := time.Now()
 
 	var pendingRoleSavings []proxyRoleSaving
 	handledToolDescs := compressToolDescs && hasCollectedToolDescriptionBlocks(blocks)
 	mutated, origTokens, savedTokens, pendingToolCompacted, pendingToolDistilled := compileProxyBlocksWithPolicy(compileCtx, adapter.protocol, blocks, p, dialect, domains, &cfg, &logIDs, &estOrigTotal, &estCompTotal, dryRun, autoRepairLiterals, &pendingRoleSavings)
+	localFastSavedEst := int(usageTracker.localSaved.Load())
+	schemaSavedDelta := 0
 	if policy.LocalFastPath && compileCtx.Err() == nil {
 		compactSchemaDescs := compressToolDescs && !handledToolDescs
 		wantToolsLogJSON := len(logIDs) == 0 && payload["tools"] != nil
@@ -2276,6 +2375,8 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				mutated = true
 				origTokens += schemaOrig
 				savedTokens += schemaSaved
+				schemaSavedDelta = schemaSaved
+				localFastSavedEst += schemaSaved
 				estOrigTotal += schemaOrig
 				estCompTotal += schemaOrig - schemaSaved
 				pendingRoleSavings = append(pendingRoleSavings, proxyRoleSaving{role: "tools", orig: schemaOrig, saved: schemaSaved})
@@ -2301,6 +2402,8 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		} else if schemaOrig, schemaSaved, origToolsJSON := estimateUnprotectedToolSchemasDetailsWithOptions(adapter.protocol, payload, skipCache, compactSchemaDescs, p.TokenEncoding, wantToolsLogJSON); schemaSaved > 0 {
 			origTokens += schemaOrig
 			savedTokens += schemaSaved
+			schemaSavedDelta = schemaSaved
+			localFastSavedEst += schemaSaved
 			if wantToolsLogJSON && origToolsJSON != "" {
 				ratio, kind, enc := formatLocalFastRatio(schemaOrig, schemaOrig-schemaSaved, p.TokenEncoding)
 				schemaLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
@@ -2321,6 +2424,37 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			}
 		}
 	}
+	compressDuration := time.Since(compressStart)
+	usedLocal := usageTracker.usedLocal.Load() || schemaSavedDelta > 0 || pendingToolCompacted > 0
+	usedCache := usageTracker.usedCache.Load()
+	usedLLM := usageTracker.compilerIn.Load() > 0 || usageTracker.compilerOut.Load() > 0
+	valRejected := usageTracker.valRejected.Load()
+
+	if usedLocal || pendingToolDistilled > 0 {
+		stageTrace.Record(pipeline.StageLocalCompress, "ok", min(compressDuration, time.Millisecond), fmt.Sprintf("本地压缩/蒸馏命中（节省约 %d tok）", localFastSavedEst))
+	} else {
+		stageTrace.Record(pipeline.StageLocalCompress, "skipped", 0, "未触发本地缩减")
+	}
+	if usedCache {
+		stageTrace.Record(pipeline.StageCacheLookup, "ok", 0, "命中已校验的编译缓存")
+	} else {
+		stageTrace.Record(pipeline.StageCacheLookup, "skipped", 0, "未命中缓存")
+	}
+	if usedLLM {
+		stageTrace.Record(pipeline.StageLLMCompile, "ok", compressDuration, fmt.Sprintf("编译模型输入 %d / 输出 %d tok", usageTracker.compilerIn.Load(), usageTracker.compilerOut.Load()))
+	} else if !isCompilerConfigured(p) {
+		stageTrace.Record(pipeline.StageLLMCompile, "skipped", 0, "未配置编译模型凭据")
+	} else {
+		stageTrace.Record(pipeline.StageLLMCompile, "skipped", 0, "跳过同步 LLM 编译")
+	}
+	if valRejected {
+		stageTrace.Record(pipeline.StageValidate, "fallback", 0, "校验未通过，已回退原文")
+	} else if mutated || (dryRun && savedTokens > 0) {
+		stageTrace.Record(pipeline.StageValidate, "ok", 0, "字面量/数值/模态及语义校验通过")
+	} else {
+		stageTrace.Record(pipeline.StageValidate, "skipped", 0, "无需校验")
+	}
+
 	budgetExceeded := cancelCompile != nil && compileCtx.Err() != nil && r.Context().Err() == nil
 	if cancelCompile != nil {
 		cancelCompile()
@@ -2352,6 +2486,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	// Ensure every structured proxy request that proceeds to upstream leaves a visible
 	// original-vs-forwarded prompt record even when all blocks were protected by cache
 	// prefix rules, shorter than min_runes, developer-only, non-prose, or circuit-open.
+	var fallbackDecision, fallbackStrategy, fallbackReason string
 	if len(logIDs) == 0 && !hadLogsBeforeBudget && !mutated {
 		snapRole, snapText := extractProxyPromptSnapshot(adapter.protocol, payload)
 		compilerCB.SyncTarget(compilerCBTargetKey(p))
@@ -2360,7 +2495,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			fallbackCompilerCB.SyncTarget(compilerCBTargetKey(fbProfile))
 		}
 		circuitBlocked := !compilerCB.CanAdmit() && (!hasFallback || !fallbackCompilerCB.CanAdmit())
-		fallbackDecision, fallbackStrategy, fallbackReason := detectProxyPassthroughReason(
+		fallbackDecision, fallbackStrategy, fallbackReason = detectProxyPassthroughReason(
 			adapter.protocol, payload, blocks, skipCache, compressDev, budgetExceeded, circuitBlocked, policy,
 		)
 		fallbackLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
@@ -2377,19 +2512,63 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		logIDs = append(logIDs, fallbackLogID)
 	}
 
-	babelStatus := "passthrough"
-	switch {
-	case dryRun:
-		if savedTokens > 0 {
-			babelStatus = "dry-run-hit"
-		} else {
-			babelStatus = "dry-run"
+	// Derive request-level original token total across ALL prompt blocks (including uncompressed passthrough!).
+	reqOrigTokens := estOrigTotal
+	if reqOrigTokens < origTokens {
+		reqOrigTokens = origTokens
+	}
+	if reqOrigTokens == 0 {
+		if _, snapText := extractProxyPromptSnapshot(adapter.protocol, payload); snapText != "" {
+			reqOrigTokens = countProxyTokens(snapText, p.TokenEncoding)
 		}
-	case budgetExceeded:
-		babelStatus = "budget_timeout"
-	case mutated:
-		babelStatus = "adopted"
-	case len(blocks) > 0:
+	}
+	reqSentTokens := estCompTotal
+	if dryRun || !mutated {
+		reqSentTokens = reqOrigTokens
+	} else if reqSentTokens == 0 && reqOrigTokens > savedTokens {
+		reqSentTokens = reqOrigTokens - savedTokens
+	}
+
+	var fallbackReasonCode telemetry.ReasonCode
+	if valRejected && !mutated {
+		fallbackReasonCode = telemetry.ReasonValidationFailedFallback
+	}
+	valResult := verification.NewResult("not_run", "none")
+	if valRejected {
+		valResult = verification.NewResult("failed", "local_checks", "部分约束未通过验证")
+	} else if mutated || (dryRun && savedTokens > 0) {
+		valMethod := "local_fast"
+		if usedLLM || usedCache {
+			valMethod = normalizeValidationMode(p.ValidationMode)
+		}
+		valResult = verification.NewResult("passed", valMethod)
+	}
+
+	compDecision := pipeline.ResolveDecision(pipeline.RequestSummaryInput{
+		DryRun:             dryRun,
+		BudgetExceeded:     budgetExceeded,
+		Mutated:            mutated,
+		HasBlocks:          len(blocks) > 0,
+		OriginalTokens:     reqOrigTokens,
+		SentTokens:         reqSentTokens,
+		SavedTokens:        savedTokens,
+		LocalFastSaved:     localFastSavedEst,
+		UsedLocal:          usedLocal,
+		UsedCache:          usedCache,
+		UsedLLM:            usedLLM,
+		UsedDistill:        pendingToolDistilled > 0,
+		CompilerConfigured: isCompilerConfigured(p),
+		FallbackDecision:   fallbackDecision,
+		FallbackStrategy:   fallbackStrategy,
+		FallbackReason:     fallbackReason,
+		FallbackReasonCode: fallbackReasonCode,
+		Validation:         valResult,
+		CompileLatency:     time.Since(compileStart),
+		Trace:              stageTrace,
+	})
+
+	babelStatus := compDecision.BabelStatusHeader()
+	if !dryRun && !budgetExceeded && !mutated && len(blocks) > 0 {
 		babelStatus = "fallback"
 	}
 
@@ -2407,6 +2586,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		}
 	}
 
+	upstreamStart := time.Now()
 	proxyReq, err := http.NewRequestWithContext(proxyForwardContext(r), http.MethodPost, targetURL, bytes.NewBuffer(modifiedBody))
 	if err != nil {
 		writeProxyError(w, adapter.protocol, http.StatusInternalServerError, "api_error", err.Error())
@@ -2415,12 +2595,104 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	adapter.prepareHeaders(proxyReq.Header, r.Header)
 	configureProxyUpstreamAcceptEncoding(proxyReq.Header, r.Header, isStream)
 
+	var finalizeOnce sync.Once
+	finalizeTelemetry := func(upOK bool, upStatus int, finalOutcome string, realUsage proxyUpstreamUsage) {
+		finalizeOnce.Do(func() {
+			upStageStatus := "ok"
+			upStageDetail := fmt.Sprintf("上游响应 HTTP %d", upStatus)
+			if !upOK {
+				upStageStatus = "failed"
+				if upStatus > 0 {
+					upStageDetail = fmt.Sprintf("上游错误 HTTP %d，未计入有效节省", upStatus)
+				} else {
+					upStageDetail = "上游连接中断，未计入有效节省"
+				}
+			}
+			stageTrace.Record(pipeline.StageUpstreamForward, upStageStatus, time.Since(upstreamStart), upStageDetail)
+
+			mode := "live"
+			if dryRun {
+				mode = "dry_run"
+			}
+			evtSaved := int64(0)
+			if dryRun && upOK && savedTokens > 0 {
+				evtSaved = int64(savedTokens)
+			} else if !dryRun && mutated && upOK && savedTokens > 0 {
+				evtSaved = int64(savedTokens)
+			}
+			evtSent := int64(reqOrigTokens)
+			if !dryRun && upOK && evtSaved > 0 && int64(reqOrigTokens) >= evtSaved {
+				evtSent = int64(reqOrigTokens) - evtSaved
+			}
+			reasonCode := compDecision.Reason
+			reasonLabel := compDecision.ReasonLabel
+			reasonDetail := compDecision.ReasonDetail
+			if !upOK {
+				reasonCode = telemetry.ReasonUpstreamError
+				reasonLabel, reasonDetail = telemetry.ReasonMeta(reasonCode)
+			}
+			evt := telemetry.RequestCompleted{
+				RequestID:                   requestID,
+				Timestamp:                   time.Now(),
+				Protocol:                    adapter.protocol,
+				ClientName:                  clientName,
+				Profile:                     p.Name,
+				UpstreamModel:               upstreamModel,
+				Outcome:                     finalOutcome,
+				Mode:                        mode,
+				Strategy:                    string(compDecision.Strategy),
+				CompressionSource:           compDecision.CompressionSource,
+				CacheHit:                    usedCache,
+				UpstreamStatus:              upStatus,
+				UpstreamOK:                  upOK,
+				ReasonCode:                  reasonCode,
+				ReasonLabel:                 reasonLabel,
+				ReasonDetail:                reasonDetail,
+				OriginalTokens:              int64(reqOrigTokens),
+				SentTokens:                  evtSent,
+				SavedTokens:                 evtSaved,
+				LocalFastSavedTokens:        int64(localFastSavedEst),
+				UpstreamPromptTokens:        int64(realUsage.PromptTokens),
+				UpstreamCachedTokens:        int64(realUsage.CachedTokens),
+				UpstreamCacheCreationTokens: int64(realUsage.CacheCreationTokens),
+				CompilerInputTokens:         usageTracker.compilerIn.Load(),
+				CompilerOutputTokens:        usageTracker.compilerOut.Load(),
+				ValidatorInputTokens:        usageTracker.validatorIn.Load(),
+				ValidatorOutputTokens:       usageTracker.validatorOut.Load(),
+				ExactMetering:               normalizeTokenEncoding(p.TokenEncoding) != "estimate" || realUsage.PromptTokens > 0,
+				TokenEncoding:               normalizeTokenEncoding(p.TokenEncoding),
+				PricingSnapshot:             pricingSnapshotForProfile(p),
+				LatencyMs:                   time.Since(reqStartedAt).Milliseconds(),
+				CompileLatencyMs:            compileElapsedMS,
+				Stages:                      stageTrace.Stages(),
+			}
+			evt = telemetryBus.EmitRequestCompleted(evt)
+			if mode == "live" && upOK && evt.OriginalTokens > 0 {
+				proxyMetrics.totalOrigTokensTotal.Add(uint64(evt.OriginalTokens))
+				proxyMetrics.totalSentTokensTotal.Add(uint64(evt.SentTokens))
+			}
+			metering := evt.BuildMetering()
+			enrichProxyLogsInspector(logIDs, inspectorUpdatePayload{
+				RequestID:     requestID,
+				ClientName:    clientName,
+				UpstreamModel: upstreamModel,
+				ReasonCode:    evt.ReasonCode,
+				ReasonLabel:   evt.ReasonLabel,
+				ReasonDetail:  evt.ReasonDetail,
+				WhyAdopted:    compDecision.WhyAdopted,
+				Stages:        evt.Stages,
+				Metering:      &metering,
+			})
+		})
+	}
+
 	resp, err := newProxyForwardHTTPClient().Do(proxyReq)
 	if err != nil {
 		proxyMetrics.upstreamErrorTotal.Add(1)
 		if len(logIDs) > 0 {
 			markProxyLogsUpstreamOutcomeWithStatus(logIDs, "upstream_error", "上游转发失败，未计入有效节省", http.StatusBadGateway)
 		}
+		finalizeTelemetry(false, http.StatusBadGateway, "upstream_error", proxyUpstreamUsage{})
 		setDiagnosticHeader(w.Header(), "X-Babel-Status", "upstream_error")
 		writeProxyError(w, adapter.protocol, http.StatusBadGateway, "api_error", fmt.Sprintf("上游转发失败: %s", sanitizeOutboundError(err).Error()))
 		emitProxyTerminalLog(adapter.protocol, "upstream_error", compileElapsedMS, 0, 0, len(blocks), http.StatusBadGateway, time.Since(reqStartedAt).Milliseconds())
@@ -2433,6 +2705,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		if len(logIDs) > 0 {
 			markProxyLogsUpstreamOutcomeWithStatus(logIDs, "upstream_error", fmt.Sprintf("上游重定向 (HTTP %d) 已拒绝，未计入有效节省", resp.StatusCode), resp.StatusCode)
 		}
+		finalizeTelemetry(false, resp.StatusCode, "upstream_error", proxyUpstreamUsage{})
 		emitProxyTerminalLog(adapter.protocol, "upstream_error", compileElapsedMS, 0, 0, len(blocks), http.StatusBadGateway, time.Since(reqStartedAt).Milliseconds())
 		return
 	}
@@ -2460,7 +2733,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		proxyMetrics.budgetTimeoutTotal.Add(1)
 	}
 
-	bookSuccess := func() {
+	bookSuccess := func(realUsage proxyUpstreamUsage) {
 		protoSaved := 0
 		if !dryRun && mutated && upstreamOK && savedTokens > 0 {
 			protoSaved = savedTokens
@@ -2468,6 +2741,10 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		recordProxyProtocolStats(adapter.protocol, protoSaved)
 		if upstreamOK && len(logIDs) > 0 {
 			markProxyLogsUpstreamOutcomeWithStatus(logIDs, "", "", resp.StatusCode)
+		}
+		finalOutcome := string(compDecision.Outcome)
+		if !upstreamOK {
+			finalOutcome = "upstream_error"
 		}
 		switch {
 		case dryRun:
@@ -2477,14 +2754,12 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				proxyMetrics.dryRunWouldAdoptTotal.Add(1)
 				proxyMetrics.dryRunOrigTokensTotal.Add(uint64(origTokens))
 				proxyMetrics.dryRunPotentialSavedTokensTotal.Add(uint64(savedTokens))
-				recordSavingsEvent("dry_run", origTokens, savedTokens, time.Now())
 			}
 		case mutated && upstreamOK:
 			proxyMetrics.adoptedTotal.Add(1)
 			if savedTokens > 0 {
 				proxyMetrics.adoptedOrigTokensTotal.Add(uint64(origTokens))
 				proxyMetrics.adoptedSavedTokensTotal.Add(uint64(savedTokens))
-				recordSavingsEvent("proxy", origTokens, savedTokens, time.Now())
 			}
 			if pendingToolCompacted > 0 {
 				proxyMetrics.toolResultCompactedTotal.Add(uint64(pendingToolCompacted))
@@ -2498,6 +2773,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		default:
 			proxyMetrics.passthroughTotal.Add(1)
 		}
+		finalizeTelemetry(upstreamOK, resp.StatusCode, finalOutcome, realUsage)
 	}
 
 	failMidStream := func(decision, note string, isUpstreamErr bool) {
@@ -2507,6 +2783,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		}
 		proxyMetrics.passthroughTotal.Add(1)
 		if !upstreamOK {
+			finalizeTelemetry(false, resp.StatusCode, "upstream_error", proxyUpstreamUsage{})
 			return
 		}
 		if isUpstreamErr {
@@ -2517,6 +2794,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		if len(logIDs) > 0 {
 			markProxyLogsUpstreamOutcomeWithStatus(logIDs, decision, note, resp.StatusCode)
 		}
+		finalizeTelemetry(false, resp.StatusCode, decision, proxyUpstreamUsage{})
 	}
 
 	copyProxyResponseHeaders(w.Header(), resp.Header)
@@ -2547,7 +2825,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				failMidStream("canceled", "客户端提前断开，响应未完成", false)
 				return
 			}
-			bookSuccess()
+			bookSuccess(proxyUpstreamUsage{})
 			return
 		}
 		respBytes, copyErr := forwardProxyResponseBodyWithWriteDeadline(w, respBody, writeTimeout)
@@ -2559,15 +2837,17 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			failMidStream("canceled", "客户端提前断开，响应未完成", false)
 			return
 		}
-		bookSuccess()
 		if len(respBytes) > 0 && hasEncodedBody {
 			respBytes = decompressBoundedProxyUsageBody(respBytes, contentEncoding)
 		}
+		var realUsage proxyUpstreamUsage
 		if len(respBytes) > 0 {
-			if realUsage := adapter.extractUsage(respBytes); realUsage.PromptTokens > 0 {
+			realUsage = adapter.extractUsage(respBytes)
+			if realUsage.PromptTokens > 0 {
 				applyUpstreamUsageDetails(logIDs, estOrigTotal, estCompTotal, realUsage)
 			}
 		}
+		bookSuccess(realUsage)
 		return
 	}
 
@@ -2613,12 +2893,14 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		failMidStream("upstream_error", "上游 SSE 流内返回错误帧，未计入有效节省", true)
 		return
 	}
-	bookSuccess()
+	var realUsage proxyUpstreamUsage
 	if sampler != nil {
-		if realUsage := sampler.Usage(); realUsage.PromptTokens > 0 {
+		realUsage = sampler.Usage()
+		if realUsage.PromptTokens > 0 {
 			applyUpstreamUsageDetails(logIDs, estOrigTotal, estCompTotal, realUsage)
 		}
 	}
+	bookSuccess(realUsage)
 }
 
 const maxProxyUsageCaptureBytes = 1 << 20

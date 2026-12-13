@@ -1,9 +1,10 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
+
+	"github.com/XavierJu007/Babel-Compiler/internal/protocol"
 )
 
 var anthropicProxyAdapter = proxyProtocolAdapter{
@@ -245,22 +246,12 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 		}
 	},
 	extractUsage: func(respBytes []byte) proxyUpstreamUsage {
-		var nonStreamResp struct {
-			Usage struct {
-				InputTokens              int `json:"input_tokens"`
-				CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-				CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-			} `json:"usage"`
+		u := protocol.ExtractAnthropicUsage(respBytes)
+		return proxyUpstreamUsage{
+			PromptTokens:        u.PromptTokens,
+			CachedTokens:        u.CachedTokens,
+			CacheCreationTokens: u.CacheCreationTokens,
 		}
-		if json.Unmarshal(respBytes, &nonStreamResp) == nil {
-			u := nonStreamResp.Usage
-			return proxyUpstreamUsage{
-				PromptTokens:        u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens,
-				CachedTokens:        u.CacheReadInputTokens,
-				CacheCreationTokens: u.CacheCreationInputTokens,
-			}
-		}
-		return proxyUpstreamUsage{}
 	},
 	newSSESampler: newAnthropicSSEUsageSampler,
 }

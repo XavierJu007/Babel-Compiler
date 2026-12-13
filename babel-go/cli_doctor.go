@@ -380,13 +380,8 @@ func checkDoctorUpstreams(prof Profile, resolveErr error) doctorCheck {
 		routeStates = append(routeStates, fmt.Sprintf("openai-chat=显式配置(%s)", sanitizeURLForDisplay(openaiUp)))
 		routeStates = append(routeStates, fmt.Sprintf("openai-responses=显式配置(%s)", sanitizeURLForDisplay(openaiUp)))
 	} else {
-		chatFallback := sanitizeURLForDisplay(stripAuthQueryParams(compilerRequestURL(prof.BaseURL)))
-		routeStates = append(routeStates, fmt.Sprintf("openai-chat=可回退编译地址(%s)", chatFallback))
-		if inferred := inferOpenAIBaseFromCompilerURL(prof.BaseURL); inferred != "" {
-			routeStates = append(routeStates, fmt.Sprintf("openai-responses=可推导(%s)", sanitizeURLForDisplay(inferred)))
-		} else {
-			routeStates = append(routeStates, "openai-responses=需覆盖(-upstream-openai 或 X-Upstream-BaseURL)")
-		}
+		routeStates = append(routeStates, "openai-chat=需覆盖(-upstream-openai 或 X-Upstream-BaseURL)")
+		routeStates = append(routeStates, "openai-responses=需覆盖(-upstream-openai 或 X-Upstream-BaseURL)")
 	}
 	anthUp := strings.TrimSpace(prof.UpstreamAnthropic)
 	if anthUp == "" {
@@ -629,14 +624,18 @@ func checkDoctorStateFiles() doctorCheck {
 	}
 
 	histDesc, histWarn := inspectBoundedJSONFileReadOnly("历史记录", histPath, maxAuditHistoryMaxBytesCap*2, true)
-	savDesc, savWarn := inspectBoundedJSONFileReadOnly("节省账本", savPath, 8<<20, true)
+	savDesc, savWarn := inspectBoundedJSONFileReadOnly("节省趋势", savPath, 8<<20, true)
+	ledgerDesc, ledgerWarn := inspectBoundedJSONFileReadOnly("成本账本", ledgerFilePath(), 32<<20, true)
 	if histWarn != "" {
 		warns = append(warns, histWarn)
 	}
 	if savWarn != "" {
 		warns = append(warns, savWarn)
 	}
-	detail := strings.Join(append(dirDescs, histDesc, savDesc), " | ")
+	if ledgerWarn != "" {
+		warns = append(warns, ledgerWarn)
+	}
+	detail := strings.Join(append(dirDescs, histDesc, savDesc, ledgerDesc), " | ")
 	if len(warns) > 0 {
 		return doctorCheck{
 			Name:    "state_files",

@@ -2629,8 +2629,8 @@ func TestProxyChaosConfigHotReloadGracefulShutdownPersistence(t *testing.T) {
 	if savErr != nil {
 		t.Fatalf("savingsHistory.query after reload failed: %v", savErr)
 	}
-	if savSeries.Totals.Events == 0 || savSeries.Totals.SavedTokens == 0 {
-		t.Fatalf("expected non-zero preserved savings_history totals after reload, got %+v", savSeries.Totals)
+	if savSeries.Totals.ProxyEvents == 0 || savSeries.Totals.CompileSaved == 0 {
+		t.Fatalf("expected non-zero preserved savings_history proxy events and compile workbench savings after reload, got %+v", savSeries.Totals)
 	}
 	t.Logf("chaos reload & shutdown passed: sse=%d compile=%d reloads=%d compilerHits=%d+%d cache=%d audit=%d savedTok=%d",
 		sseSuccess.Load(), compileOK.Load(), configReloads.Load(),

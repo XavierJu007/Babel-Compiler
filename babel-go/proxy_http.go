@@ -19,6 +19,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/XavierJu007/Babel-Compiler/internal/protocol"
+	"github.com/XavierJu007/Babel-Compiler/internal/telemetry"
 )
 
 var proxyStreamBufPool = sync.Pool{
@@ -122,6 +125,11 @@ type proxyRuntimeMetrics struct {
 	compilerCallsTotal               atomic.Uint64
 	compilerPromptTokensTotal        atomic.Uint64
 	compilerCompletionTokensTotal    atomic.Uint64
+	validatorCallsTotal              atomic.Uint64
+	validatorPromptTokensTotal       atomic.Uint64
+	validatorCompletionTokensTotal   atomic.Uint64
+	totalOrigTokensTotal             atomic.Uint64
+	totalSentTokensTotal             atomic.Uint64
 	toolResultCompactedTotal         atomic.Uint64
 	compilerFailoverTotal            atomic.Uint64
 	compilerRateLimitTotal           atomic.Uint64
@@ -301,6 +309,11 @@ func proxyMetricsSnapshot() map[string]uint64 {
 		"compiler_calls_total":                 proxyMetrics.compilerCallsTotal.Load(),
 		"compiler_prompt_tokens_total":         proxyMetrics.compilerPromptTokensTotal.Load(),
 		"compiler_completion_tokens_total":     proxyMetrics.compilerCompletionTokensTotal.Load(),
+		"validator_calls_total":                proxyMetrics.validatorCallsTotal.Load(),
+		"validator_prompt_tokens_total":        proxyMetrics.validatorPromptTokensTotal.Load(),
+		"validator_completion_tokens_total":    proxyMetrics.validatorCompletionTokensTotal.Load(),
+		"total_orig_tokens_total":              proxyMetrics.totalOrigTokensTotal.Load(),
+		"total_sent_tokens_total":              proxyMetrics.totalSentTokensTotal.Load(),
 		"tool_result_compacted_total":          proxyMetrics.toolResultCompactedTotal.Load(),
 		"compiler_failover_total":              proxyMetrics.compilerFailoverTotal.Load(),
 		"compiler_rate_limit_total":            proxyMetrics.compilerRateLimitTotal.Load(),
@@ -319,8 +332,29 @@ func proxyROISummary() map[string]any {
 
 func proxyROISummaryForProfile(p Profile) map[string]any {
 	adoptedSaved := proxyMetrics.adoptedSavedTokensTotal.Load()
+	adoptedOrig := proxyMetrics.adoptedOrigTokensTotal.Load()
+	fullOrig := proxyMetrics.totalOrigTokensTotal.Load()
+	fullSent := proxyMetrics.totalSentTokensTotal.Load()
+	if fullOrig < adoptedOrig {
+		fullOrig = adoptedOrig
+	}
+	if fullSent == 0 && fullOrig > 0 {
+		if fullOrig >= adoptedSaved {
+			fullSent = fullOrig - adoptedSaved
+		}
+	}
 	compIn := proxyMetrics.compilerPromptTokensTotal.Load()
 	compOut := proxyMetrics.compilerCompletionTokensTotal.Load()
+	valIn := proxyMetrics.validatorPromptTokensTotal.Load()
+	valOut := proxyMetrics.validatorCompletionTokensTotal.Load()
+	pureCompIn := uint64(0)
+	if compIn > valIn {
+		pureCompIn = compIn - valIn
+	}
+	pureCompOut := uint64(0)
+	if compOut > valOut {
+		pureCompOut = compOut - valOut
+	}
 	compTotal := compIn + compOut
 	netSaved := int64(adoptedSaved) - int64(compTotal)
 	upstreamCached := proxyMetrics.upstreamCachedTokensTotal.Load()
@@ -328,30 +362,107 @@ func proxyROISummaryForProfile(p Profile) map[string]any {
 	roundUSD := func(v float64) float64 {
 		return math.Round(v*1e6) / 1e6
 	}
-	pricingConfigured := p.CompilerInputUSDPer1M > 0 || p.CompilerOutputUSDPer1M > 0 || p.ConsumerInputUSDPer1M > 0
-	rawCompilerCostUSD := (float64(compIn)*p.CompilerInputUSDPer1M + float64(compOut)*p.CompilerOutputUSDPer1M) / 1e6
+
+	// Pull request-time ledger totals when populated so historical USD is never
+	// retroactively distorted by later profile pricing edits.
+	lFullOrig, lFullSent, lAdoptedOrig, lAdoptedSaved,
+		lReqs, lPassReqs,
+		_, _, _, _,
+		lGrossUSD, lCompUSD, lValUSD, lCacheUSD,
+		lExact, lEst, lAnyPricing := costLedger.TotalsSnapshot()
+
+	if lFullOrig > int64(fullOrig) {
+		fullOrig = uint64(lFullOrig)
+		fullSent = uint64(lFullSent)
+	}
+	if lAdoptedOrig > int64(adoptedOrig) {
+		adoptedOrig = uint64(lAdoptedOrig)
+	}
+
+	pricingConfigured := p.CompilerInputUSDPer1M > 0 || p.CompilerOutputUSDPer1M > 0 || p.ConsumerInputUSDPer1M > 0 || lAnyPricing
+	rawCompilerCostUSD := (float64(pureCompIn)*p.CompilerInputUSDPer1M + float64(pureCompOut)*p.CompilerOutputUSDPer1M) / 1e6
+	rawValidatorCostUSD := (float64(valIn)*p.CompilerInputUSDPer1M + float64(valOut)*p.CompilerOutputUSDPer1M) / 1e6
 	rawGrossSavedUSD := float64(adoptedSaved) * p.ConsumerInputUSDPer1M / 1e6
 	rawUpstreamCacheSavedUSD := float64(upstreamCached) * p.ConsumerInputUSDPer1M * p.CacheReadDiscount / 1e6
+
+	pricingBasis := "profile_estimate"
+	if lAnyPricing && (lReqs > 0 || lCompUSD > 0 || lValUSD > 0) && lAdoptedSaved == int64(adoptedSaved) {
+		rawGrossSavedUSD = lGrossUSD
+		rawCompilerCostUSD = lCompUSD
+		rawValidatorCostUSD = lValUSD
+		rawUpstreamCacheSavedUSD = lCacheUSD
+		pricingBasis = "request_time_ledger"
+	}
+
+	rawOverheadUSD := rawCompilerCostUSD + rawValidatorCostUSD
 	// Compute net USD, ROI multiple, and break-even from unrounded values so
 	// sub-microdollar deficits never round to 0 and falsely claim break-even.
-	rawNetSavedUSD := rawGrossSavedUSD - rawCompilerCostUSD
+	rawNetSavedUSD := rawGrossSavedUSD - rawOverheadUSD
 	compilerCostUSD := roundUSD(rawCompilerCostUSD)
+	validatorCostUSD := roundUSD(rawValidatorCostUSD)
+	totalOverheadCostUSD := roundUSD(rawOverheadUSD)
 	consumerGrossSavedUSD := roundUSD(rawGrossSavedUSD)
 	upstreamCacheSavedUSD := roundUSD(rawUpstreamCacheSavedUSD)
 	netSavedUSD := roundUSD(rawNetSavedUSD)
 	combinedSavedUSD := roundUSD(rawNetSavedUSD + rawUpstreamCacheSavedUSD)
 
 	var roiMultiple any
-	if pricingConfigured && rawCompilerCostUSD > 0 {
-		roiMultiple = math.Round((rawGrossSavedUSD/rawCompilerCostUSD)*100) / 100
+	if pricingConfigured && rawOverheadUSD > 0 {
+		roiMultiple = math.Round((rawGrossSavedUSD/rawOverheadUSD)*100) / 100
 	}
 	costBreakEven := pricingConfigured && adoptedSaved > 0 && rawNetSavedUSD >= 0
 
+	fullTrafficRate := 0.0
+	if fullOrig > 0 {
+		fullTrafficRate = telemetry.RoundPct(float64(adoptedSaved) / float64(fullOrig) * 100)
+	}
+	hitOnlyRate := 0.0
+	if adoptedOrig > 0 {
+		hitOnlyRate = telemetry.RoundPct(float64(adoptedSaved) / float64(adoptedOrig) * 100)
+	}
+	passthroughRatio := 0.0
+	if lReqs > 0 {
+		passthroughRatio = telemetry.RoundPct(float64(lPassReqs) / float64(lReqs) * 100)
+	} else {
+		adoptedCnt := proxyMetrics.adoptedTotal.Load()
+		passCnt := proxyMetrics.passthroughTotal.Load()
+		if adoptedCnt+passCnt > 0 {
+			passthroughRatio = telemetry.RoundPct(float64(passCnt) / float64(adoptedCnt+passCnt) * 100)
+		}
+	}
+	compilerCostRatio := 0.0
+	if rawGrossSavedUSD > 0 {
+		compilerCostRatio = telemetry.RoundPct(rawOverheadUSD / rawGrossSavedUSD * 100)
+	}
+
+	measurementKind := "exact"
+	if normalizeTokenEncoding(p.TokenEncoding) == "estimate" {
+		measurementKind = "estimated"
+	}
+	meteringPrecision := measurementKind
+	if lExact > 0 && lEst > 0 {
+		meteringPrecision = "mixed"
+	} else if lExact > 0 {
+		meteringPrecision = "exact"
+	} else if lEst > 0 {
+		meteringPrecision = "estimated"
+	}
+
 	return map[string]any{
 		"adopted_saved_tokens":           adoptedSaved,
+		"proxy_full_orig_tokens":         fullOrig,
+		"proxy_full_sent_tokens":         fullSent,
+		"proxy_adopted_orig_tokens":      adoptedOrig,
+		"full_traffic_savings_rate_pct":  fullTrafficRate,
+		"hit_only_compression_rate_pct":  hitOnlyRate,
+		"passthrough_ratio_pct":          passthroughRatio,
+		"compiler_cost_ratio_pct":        compilerCostRatio,
 		"compiler_calls":                 proxyMetrics.compilerCallsTotal.Load(),
 		"compiler_input_tokens":          compIn,
 		"compiler_output_tokens":         compOut,
+		"validator_calls":                proxyMetrics.validatorCallsTotal.Load(),
+		"validator_input_tokens":         valIn,
+		"validator_output_tokens":        valOut,
 		"compiler_total_tokens":          compTotal,
 		"net_saved_tokens":               netSaved,
 		"upstream_prompt_tokens":         proxyMetrics.upstreamPromptTokensTotal.Load(),
@@ -361,6 +472,8 @@ func proxyROISummaryForProfile(p Profile) map[string]any {
 		"pricing_configured":             pricingConfigured,
 		"compiler_cost_usd":              compilerCostUSD,
 		"compiler_cost_usd_exact":        rawCompilerCostUSD,
+		"validator_cost_usd":             validatorCostUSD,
+		"total_overhead_cost_usd":        totalOverheadCostUSD,
 		"consumer_gross_saved_usd":       consumerGrossSavedUSD,
 		"upstream_cache_saved_usd":       upstreamCacheSavedUSD,
 		"net_saved_usd":                  netSavedUSD,
@@ -369,13 +482,10 @@ func proxyROISummaryForProfile(p Profile) map[string]any {
 		"roi_multiple":                   roiMultiple,
 		"cost_break_even_reached":        costBreakEven,
 		"token_encoding":                 normalizeTokenEncoding(p.TokenEncoding),
-		"measurement_kind": func() string {
-			if normalizeTokenEncoding(p.TokenEncoding) == "estimate" {
-				return "estimated"
-			}
-			return "exact"
-		}(),
-		"pricing_disclaimer": "估算费用基于方案单价配置，不代表实际账单",
+		"measurement_kind":               measurementKind,
+		"metering_precision":             meteringPrecision,
+		"pricing_snapshot_basis":         pricingBasis,
+		"pricing_disclaimer":             "成本账本按请求发生时的单价快照计量，不含手动编译台文本缩减，不代表实际账单",
 	}
 }
 
@@ -1240,28 +1350,7 @@ func isProxySelfTarget(r *http.Request, targetURL string) bool {
 // buildV1PassthroughURL maps an arbitrary /v1/... request path onto upstreamBase
 // without duplicating /v1 or appending onto a configured chat/messages endpoint.
 func buildV1PassthroughURL(upstreamBase, reqPath, rawQuery string) (string, error) {
-	u, err := url.Parse(strings.TrimSpace(upstreamBase))
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return "", fmt.Errorf("上游地址不是有效的 HTTP(S) URL")
-	}
-	basePath := strings.TrimRight(u.Path, "/")
-	lowerBase := strings.ToLower(basePath)
-	for _, suffix := range []string{"/chat/completions", "/responses", "/messages"} {
-		if strings.HasSuffix(lowerBase, suffix) {
-			basePath = basePath[:len(basePath)-len(suffix)]
-			break
-		}
-	}
-	relPath := reqPath
-	if isAPIBasePath(basePath) && (strings.HasPrefix(strings.ToLower(relPath), "/v1/") || strings.EqualFold(relPath, "/v1")) {
-		relPath = relPath[3:]
-	}
-	if !strings.HasPrefix(relPath, "/") && relPath != "" {
-		relPath = "/" + relPath
-	}
-	u.Path = basePath + relPath
-	u.RawPath = ""
-	return mergeRequestQuery(u.String(), rawQuery), nil
+	return protocol.BuildV1PassthroughURL(upstreamBase, reqPath, rawQuery)
 }
 
 // hasEffectiveRequestHeader returns true when name is non-empty AND will not be
@@ -1760,9 +1849,6 @@ func v1PassthroughProxyHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	upstreamBase := resolveUpstreamBase(r, protocol, p)
-	if upstreamBase == "" && protocol == "openai" {
-		upstreamBase = inferOpenAIBaseFromCompilerURL(p.BaseURL)
-	}
 	if upstreamBase == "" {
 		msg := missingOpenAIUpstreamMessage(p.Name)
 		if protocol == "anthropic" {

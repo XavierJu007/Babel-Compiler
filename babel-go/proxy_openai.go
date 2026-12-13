@@ -1,10 +1,11 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
+
+	"github.com/XavierJu007/Babel-Compiler/internal/protocol"
 )
 
 func isJSONResponseFormat(payload map[string]any) bool {
@@ -62,11 +63,10 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 	},
 	resolveTargetURL: func(r *http.Request, p Profile) (string, error) {
 		upstreamBase := resolveUpstreamBase(r, "openai", p)
-		targetURL := stripAuthQueryParams(compilerRequestURL(p.BaseURL))
-		if upstreamBase != "" {
-			targetURL = buildOpenAICompletionsURL(upstreamBase)
+		if upstreamBase == "" {
+			return "", fmt.Errorf("%s", missingOpenAIUpstreamMessage(p.Name))
 		}
-		targetURL = mergeRequestQuery(targetURL, stripAuthRawQuery(r.URL.RawQuery))
+		targetURL := mergeRequestQuery(buildOpenAICompletionsURL(upstreamBase), stripAuthRawQuery(r.URL.RawQuery))
 		if err := validateOutboundURL(targetURL); err != nil {
 			return "", fmt.Errorf("上游地址无效: %v", err)
 		}
@@ -236,21 +236,12 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 		dst.Set("Content-Type", "application/json")
 	},
 	extractUsage: func(respBytes []byte) proxyUpstreamUsage {
-		var nonStreamResp struct {
-			Usage struct {
-				PromptTokens        int `json:"prompt_tokens"`
-				PromptTokensDetails struct {
-					CachedTokens int `json:"cached_tokens"`
-				} `json:"prompt_tokens_details"`
-			} `json:"usage"`
+		u := protocol.ExtractOpenAIUsage(respBytes)
+		return proxyUpstreamUsage{
+			PromptTokens:        u.PromptTokens,
+			CachedTokens:        u.CachedTokens,
+			CacheCreationTokens: u.CacheCreationTokens,
 		}
-		if json.Unmarshal(respBytes, &nonStreamResp) == nil && nonStreamResp.Usage.PromptTokens > 0 {
-			return proxyUpstreamUsage{
-				PromptTokens: nonStreamResp.Usage.PromptTokens,
-				CachedTokens: nonStreamResp.Usage.PromptTokensDetails.CachedTokens,
-			}
-		}
-		return proxyUpstreamUsage{}
 	},
 	newSSESampler: newOpenAISSEUsageSampler,
 }
