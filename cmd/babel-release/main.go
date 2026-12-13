@@ -37,13 +37,14 @@ var targets = []target{
 }
 
 type releaseOptions struct {
-	version       string
-	commit        string
-	out           string
-	targetsSpec   string
-	macosSignID   string
-	buildDMG      bool
-	skipChecksums bool
+	version          string
+	commit           string
+	out              string
+	targetsSpec      string
+	macosSignID      string
+	buildDMG         bool
+	skipChecksums    bool
+	verifyUIManifest string
 }
 
 const startHere = `Babel-Compiler — quick start / 快速开始
@@ -89,6 +90,7 @@ func main() {
 	macosSignID := flag.String("macos-sign-id", "", "macOS ad-hoc codesign identifier (e.g. 6wyndoIin)")
 	buildDMG := flag.Bool("dmg", false, "package macOS .app inside .dmg installer (requires macOS)")
 	skipChecksums := flag.Bool("skip-checksums", false, "skip writing SHA256SUMS (for multi-runner CI merge)")
+	verifyUIManifest := flag.String("verify-ui-manifest", "", "optional WEB_UI_SHA256SUMS manifest that babel-go/ui/dist must match before building")
 	syncManifestsFrom := flag.String("sync-manifests-from", "", "sync Homebrew/Scoop manifests from a SHA256SUMS file and exit")
 	manifestsVersion := flag.String("manifests-version", "", "release version for synced manifests (defaults to -version or VERSION)")
 	manifestsDir := flag.String("manifests-dir", "", "optional output directory for synced babel-compiler.rb and babel-compiler.json")
@@ -115,13 +117,14 @@ func main() {
 		return
 	}
 	err := buildReleaseWithOptions(releaseOptions{
-		version:       *version,
-		commit:        *commit,
-		out:           *out,
-		targetsSpec:   *targetsSpec,
-		macosSignID:   *macosSignID,
-		buildDMG:      *buildDMG,
-		skipChecksums: *skipChecksums,
+		version:          *version,
+		commit:           *commit,
+		out:              *out,
+		targetsSpec:      *targetsSpec,
+		macosSignID:      *macosSignID,
+		buildDMG:         *buildDMG,
+		skipChecksums:    *skipChecksums,
+		verifyUIManifest: *verifyUIManifest,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "release:", err)
@@ -347,6 +350,11 @@ func buildReleaseWithOptions(opts releaseOptions) error {
 	for _, name := range requiredFiles {
 		if info, err := os.Stat(name); err != nil || !info.Mode().IsRegular() {
 			return fmt.Errorf("missing release input %s; run from the repository root", name)
+		}
+	}
+	if manifestPath := strings.TrimSpace(opts.verifyUIManifest); manifestPath != "" {
+		if err := verifyUIDistManifest(filepath.Join("babel-go", "ui", "dist"), manifestPath); err != nil {
+			return fmt.Errorf("verify embedded web UI manifest: %w", err)
 		}
 	}
 	if err := emptyOutputDir(opts.out); err != nil {
