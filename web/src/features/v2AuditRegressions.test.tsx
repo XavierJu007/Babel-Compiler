@@ -540,8 +540,8 @@ describe('v1.8.1 / v1.9.0 / v2.0.0 Audit Regression Suite', () => {
     fireEvent.click(within(panel).getByRole('button', { name: /查看样本/ }));
     expect(within(panel).getByText('Claude Code')).toBeInTheDocument();
 
-    // Click 启用压缩
-    fireEvent.click(within(panel).getByRole('button', { name: '启用压缩' }));
+    // Click 启用实时压缩
+    fireEvent.click(within(panel).getByRole('button', { name: '启用实时压缩' }));
     await waitFor(() => {
       expect(mutateSpy).toHaveBeenCalledWith({ action: 'enable_compression' });
     });

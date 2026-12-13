@@ -2,7 +2,13 @@ import { ShieldCheck } from 'lucide-react';
 import type { NetSavingsLedgerSummary, ProxyROISummary } from '../../../api/types';
 import Button from '../../../components/ui/Button';
 import StatusTag from '../../../components/ui/StatusTag';
-import { formatPrecisionLabel, formatSignedUsd } from '../../../shared/formatting/tokens';
+import {
+  formatMeteringPricingSource,
+  formatMeteringSavingsSource,
+  formatMeteringTokenSource,
+  formatPrecisionLabel,
+  formatSignedUsd,
+} from '../../../shared/formatting/tokens';
 
 export interface CostWaterfallLedgerProps {
   rangeLabel: string;
@@ -27,6 +33,35 @@ export default function CostWaterfallLedger({
   const netReductionPct = Number(ledger.net_cost_reduction_pct) || 0;
   const upstreamCacheSaved = Math.max(0, Number(ledger.upstream_cache_saved_usd) || 0);
 
+  const cb = ledger.cost_breakdown;
+  const hasDetailedBreakdown = Boolean(cb);
+  const syncCompileCost = Math.max(0, Number(cb?.sync_compile_usd) || 0);
+  const asyncWarmupCost = Math.max(0, Number(cb?.async_warmup_usd) || 0);
+  const fallbackCompileCost = Math.max(0, Number(cb?.fallback_compile_usd) || 0);
+  const validatorBreakdownCost = Math.max(0, Number(cb?.validator_usd ?? validatorCost) || 0);
+  const readerCost = Math.max(0, Number(cb?.reader_usd) || 0);
+  const manualWorkbenchCost = Math.max(0, Number(cb?.manual_workbench_usd) || 0);
+  const dryRunCost = Math.max(0, Number(cb?.dry_run_usd) || 0);
+  const totalOperatingCost =
+    typeof ledger.total_operating_cost_usd === 'number'
+      ? Math.max(0, ledger.total_operating_cost_usd)
+      : hasDetailedBreakdown
+        ? syncCompileCost + asyncWarmupCost + fallbackCompileCost + validatorBreakdownCost + readerCost
+        : compilerCost + validatorCost;
+
+  const mq = ledger.metering_quality;
+  const pricingTagLabel = mq
+    ? formatMeteringPricingSource(mq.pricing)
+    : ledger.pricing_snapshot_applied
+      ? '请求时刻价格快照'
+      : '当前方案费率估算';
+  const pricingTagTone =
+    mq?.pricing === 'model_snapshot' || (!mq && ledger.pricing_snapshot_applied)
+      ? 'info'
+      : mq?.pricing === 'mixed'
+        ? 'warn'
+        : 'neutral';
+
   return (
     <section
       aria-label="成本瀑布与净收益账本"
@@ -40,10 +75,7 @@ export default function CostWaterfallLedger({
             真实成本账本（{rangeLabel}）
           </h2>
           <StatusTag tone={precision.tone} label={precision.label} />
-          <StatusTag
-            tone={ledger.pricing_snapshot_applied ? 'info' : 'neutral'}
-            label={ledger.pricing_snapshot_applied ? '请求时刻价格快照' : '当前方案费率估算'}
-          />
+          <StatusTag tone={pricingTagTone} label={pricingTagLabel} />
         </div>
         {!ledger.pricing_configured && onOpenSettings && (
           <Button size="sm" variant="secondary" onClick={onOpenSettings}>
@@ -65,20 +97,62 @@ export default function CostWaterfallLedger({
               {grossSaved > 0 ? `-${formatSignedUsd(grossSaved)}` : '$0.0000'}
             </span>
           </div>
-          <div className="flex items-center justify-between py-1">
-            <span className="text-[var(--text-secondary)]">编译模型成本</span>
-            <span className="text-[var(--text-secondary)]">
-              {compilerCost > 0 ? `+${formatSignedUsd(compilerCost)}` : '$0.0000'}
-            </span>
-          </div>
-          <div className="flex items-center justify-between py-1">
-            <span className="text-[var(--text-secondary)]">校验模型成本</span>
-            <span className="text-[var(--text-secondary)]">
-              {validatorCost > 0 ? `+${formatSignedUsd(validatorCost)}` : '$0.0000'}
-            </span>
-          </div>
 
-          <div className="border-t border-[var(--border-strong)] pt-2.5 space-y-1.5">
+          {hasDetailedBreakdown ? (
+            <div data-testid="cost-waterfall-breakdown" className="space-y-1.5">
+              <div className="flex items-center justify-between py-0.5">
+                <span className="text-[var(--text-secondary)]">同步编译成本</span>
+                <span className="text-[var(--text-secondary)]">
+                  {syncCompileCost > 0 ? `+${formatSignedUsd(syncCompileCost)}` : '$0.0000'}
+                </span>
+              </div>
+              {asyncWarmupCost > 0 && (
+                <div className="flex items-center justify-between py-0.5">
+                  <span className="text-[var(--text-secondary)]">后台异步预热成本</span>
+                  <span className="text-[var(--status-warn)]">+{formatSignedUsd(asyncWarmupCost)}</span>
+                </div>
+              )}
+              {fallbackCompileCost > 0 && (
+                <div className="flex items-center justify-between py-0.5">
+                  <span className="text-[var(--text-secondary)]">备用模型编译成本</span>
+                  <span className="text-[var(--text-secondary)]">+{formatSignedUsd(fallbackCompileCost)}</span>
+                </div>
+              )}
+              <div className="flex items-center justify-between py-0.5">
+                <span className="text-[var(--text-secondary)]">校验模型成本</span>
+                <span className="text-[var(--text-secondary)]">
+                  {validatorBreakdownCost > 0 ? `+${formatSignedUsd(validatorBreakdownCost)}` : '$0.0000'}
+                </span>
+              </div>
+              {readerCost > 0 && (
+                <div className="flex items-center justify-between py-0.5">
+                  <span className="text-[var(--text-secondary)]">独立盲读阅读器成本</span>
+                  <span className="text-[var(--text-secondary)]">+{formatSignedUsd(readerCost)}</span>
+                </div>
+              )}
+              <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-1 text-[var(--text-muted)]">
+                <span>代理运营成本合计</span>
+                <span>{totalOperatingCost > 0 ? `+${formatSignedUsd(totalOperatingCost)}` : '$0.0000'}</span>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="flex items-center justify-between py-1">
+                <span className="text-[var(--text-secondary)]">编译模型成本</span>
+                <span className="text-[var(--text-secondary)]">
+                  {compilerCost > 0 ? `+${formatSignedUsd(compilerCost)}` : '$0.0000'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between py-1">
+                <span className="text-[var(--text-secondary)]">校验模型成本</span>
+                <span className="text-[var(--text-secondary)]">
+                  {validatorCost > 0 ? `+${formatSignedUsd(validatorCost)}` : '$0.0000'}
+                </span>
+              </div>
+            </>
+          )}
+
+          <div className="space-y-1.5 border-t border-[var(--border-strong)] pt-2.5">
             <div className="flex items-center justify-between text-sm font-semibold">
               <span className="text-[var(--text-primary)]">净节省</span>
               <span className={netSaved < 0 ? 'text-[var(--status-error)]' : 'text-[var(--status-ok)]'}>
@@ -92,14 +166,30 @@ export default function CostWaterfallLedger({
           </div>
         </div>
 
-        {/* Right: Attribution Guardrails & Reference Info */}
+        {/* Right: Attribution Guardrails, MeteringQuality & Reference Info */}
         <div className="space-y-3 bg-[var(--bg-inset)] p-4 text-xs lg:col-span-5">
           <div className="space-y-1">
             <div className="font-semibold text-[var(--text-primary)]">统计归因与口径声明</div>
             <p className="m-0 leading-relaxed text-[var(--text-secondary)]">
-              净节省严格按「代理压缩毛节省 − 编译成本 − 校验成本」核算，<strong>不把上游原本就会发生的 Prompt Cache 折扣错误归因于 Babel</strong>，且不包含手动编译台与 Dry-Run 实验数据。
+              净节省严格按「代理压缩毛节省 − 代理运营成本（同步编译、异步预热、备用、校验、阅读器）」核算，
+              <strong>不把上游原本就会发生的 Prompt Cache 折扣错误归因于 Babel</strong>，且不包含手动编译台与 Dry-Run 实验开销。
             </p>
           </div>
+
+          {mq && (
+            <div
+              data-testid="ledger-metering-quality"
+              className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2.5 font-mono"
+            >
+              <div className="font-sans font-medium text-[var(--text-primary)]">计量质量细分</div>
+              <div className="grid grid-cols-2 gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                <div>原文：{formatMeteringTokenSource(mq.original)}</div>
+                <div>发送：{formatMeteringTokenSource(mq.sent)}</div>
+                <div>节省：{formatMeteringSavingsSource(mq.savings)}</div>
+                <div>费率：{formatMeteringPricingSource(mq.pricing)}</div>
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-2 gap-2 border-t border-[var(--border-subtle)] pt-2.5 font-mono tabular-nums">
             <div>
@@ -107,11 +197,23 @@ export default function CostWaterfallLedger({
               <div className="mt-0.5 text-[var(--status-cache)]">{formatSignedUsd(upstreamCacheSaved)}</div>
             </div>
             <div>
-              <div className="text-[var(--text-muted)]">编译开销 / 代理毛省</div>
+              <div className="text-[var(--text-muted)]">运营开销 / 代理毛省</div>
               <div className="mt-0.5 text-[var(--text-primary)]">
                 {Number(ledger.compiler_cost_ratio_pct || 0).toFixed(1)}%
               </div>
             </div>
+            {manualWorkbenchCost > 0 && (
+              <div>
+                <div className="text-[var(--text-muted)]">手动编译台开销（独立）</div>
+                <div className="mt-0.5 text-[var(--text-secondary)]">{formatSignedUsd(manualWorkbenchCost)}</div>
+              </div>
+            )}
+            {dryRunCost > 0 && (
+              <div>
+                <div className="text-[var(--text-muted)]">Dry-Run 实验开销（独立）</div>
+                <div className="mt-0.5 text-[var(--status-warn)]">{formatSignedUsd(dryRunCost)}</div>
+              </div>
+            )}
             {sessionRoi && (
               <>
                 <div>

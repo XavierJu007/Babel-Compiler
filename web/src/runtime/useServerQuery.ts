@@ -3,8 +3,18 @@ import { BabelApiError } from '../api/client';
 import { useLowPower } from './LowPowerContext';
 import { isLikelyNetworkFailure, useRuntime } from './RuntimeContext';
 
-export interface UseServerQueryOptions<T> {
+export type QueryKeyPart = string | number | boolean | null | undefined;
+export type QueryKey = string | readonly QueryKeyPart[];
+
+export function serializeQueryKey(key: QueryKey | undefined): string {
+  if (key === undefined) return '';
+  if (typeof key === 'string') return key;
+  return JSON.stringify(key);
+}
+
+export interface UseServerQueryOptions<T, K extends QueryKey = QueryKey> {
   queryFn: (signal: AbortSignal) => Promise<T>;
+  queryKey?: K;
   deps?: readonly unknown[];
   enabled?: boolean;
   pollIntervalMs?: number;
@@ -13,8 +23,11 @@ export interface UseServerQueryOptions<T> {
   reportOfflineOnNetworkError?: boolean;
 }
 
-export interface UseServerQueryResult<T> {
+export interface UseServerQueryResult<T, K extends QueryKey = QueryKey> {
   data: T | null;
+  dataKey: K | null;
+  requestedKey: K | null;
+  isPreviousData: boolean;
   loading: boolean;
   refreshing: boolean;
   error: string | null;
@@ -28,20 +41,27 @@ export interface UseServerQueryResult<T> {
 /**
  * Unified server-data query & visibility-aware polling lifecycle hook.
  * Eliminates duplicated AbortController, reqSeqRef, inFlight, and document.hidden boilerplate.
+ * Supports explicit queryKey identity so callers never mislabel previous-key data during switches or failures.
  */
-export function useServerQuery<T>({
+export function useServerQuery<T, K extends QueryKey = QueryKey>({
   queryFn,
+  queryKey,
   deps = [],
   enabled = true,
   pollIntervalMs = 0,
   paused = false,
   onSuccess,
   reportOfflineOnNetworkError = true,
-}: UseServerQueryOptions<T>): UseServerQueryResult<T> {
+}: UseServerQueryOptions<T, K>): UseServerQueryResult<T, K> {
   const { lowPower } = useLowPower();
   const { isOffline, reportConnectivityFailure } = useRuntime();
 
+  const requestedKey: K | null = queryKey !== undefined ? queryKey : null;
+  const serializedRequestedKey = serializeQueryKey(queryKey);
+
   const [data, setData] = useState<T | null>(null);
+  const [dataKey, setDataKey] = useState<K | null>(null);
+  const [dataSerializedKey, setDataSerializedKey] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(enabled);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -52,6 +72,10 @@ export function useServerQuery<T>({
   queryFnRef.current = queryFn;
   const onSuccessRef = useRef(onSuccess);
   onSuccessRef.current = onSuccess;
+  const requestedKeyRef = useRef<K | null>(requestedKey);
+  requestedKeyRef.current = requestedKey;
+  const serializedRequestedKeyRef = useRef<string>(serializedRequestedKey);
+  serializedRequestedKeyRef.current = serializedRequestedKey;
 
   const seqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -66,6 +90,8 @@ export function useServerQuery<T>({
       const controller = new AbortController();
       abortRef.current = controller;
       const seq = ++seqRef.current;
+      const targetKey = requestedKeyRef.current;
+      const targetSerializedKey = serializedRequestedKeyRef.current;
       inFlightRef.current = true;
 
       if (!silent) {
@@ -77,6 +103,8 @@ export function useServerQuery<T>({
         const res = await queryFnRef.current(controller.signal);
         if (seq !== seqRef.current || controller.signal.aborted) return null;
         setData(res);
+        setDataKey(targetKey);
+        setDataSerializedKey(targetSerializedKey);
         setError(null);
         setIsAuthError(false);
         setLastUpdatedAt(Date.now());
@@ -118,7 +146,7 @@ export function useServerQuery<T>({
       abortRef.current?.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, refetch, ...deps]);
+  }, [enabled, refetch, serializedRequestedKey, ...deps]);
 
   useEffect(() => {
     if (!enabled || paused || pollIntervalMs <= 0) return undefined;
@@ -146,8 +174,17 @@ export function useServerQuery<T>({
     };
   }, [enabled, lowPower, paused, pollIntervalMs, refetch]);
 
+  const effectiveDataKey = data !== null ? dataKey : null;
+  const isPreviousData =
+    data !== null &&
+    requestedKey !== null &&
+    dataSerializedKey !== serializedRequestedKey;
+
   return {
     data,
+    dataKey: effectiveDataKey,
+    requestedKey,
+    isPreviousData,
     loading,
     refreshing,
     error,

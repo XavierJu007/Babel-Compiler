@@ -8,6 +8,7 @@ import {
   derivePolicyMode,
   deriveStrategyPreset,
   type ConnectionState,
+  type RuntimeDataSource,
   type RuntimeState,
 } from './types';
 
@@ -18,7 +19,7 @@ export interface RuntimeContextValue extends RuntimeState {
   authRevision: number;
   refreshHealth: () => Promise<boolean>;
   reconnect: () => Promise<boolean>;
-  syncFromLogsSnapshot: (snapshot: ProxyLogsResponse) => void;
+  syncFromLogsSnapshot: (snapshot: ProxyLogsResponse, fetchedAt?: number) => void;
   reportConnectivityFailure: (reason?: string) => void;
   bumpAuthRevision: () => void;
 }
@@ -27,6 +28,9 @@ const DEFAULT_RUNTIME: RuntimeContextValue = {
   isProvided: false,
   connection: 'online',
   lastUpdatedAt: null,
+  healthFetchedAt: null,
+  logsSnapshotFetchedAt: null,
+  activeDataSource: null,
   compiler: 'local_only',
   policy: 'active',
   strategyPreset: 'balanced',
@@ -87,7 +91,11 @@ export function RuntimeProvider({
   const [connection, setConnection] = useState<ConnectionState>(
     initialHealth ? deriveConnectionFromHealth(initialHealth) : 'connecting',
   );
-  const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(initialHealth ? Date.now() : null);
+  const initialNow = initialHealth ? Date.now() : null;
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(initialNow);
+  const [healthFetchedAt, setHealthFetchedAt] = useState<number | null>(initialNow);
+  const [logsSnapshotFetchedAt, setLogsSnapshotFetchedAt] = useState<number | null>(null);
+  const [activeDataSource, setActiveDataSource] = useState<RuntimeDataSource>(initialHealth ? 'health' : null);
   const [staleSeconds, setStaleSeconds] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
   const [reconnecting, setReconnecting] = useState(false);
@@ -97,6 +105,12 @@ export function RuntimeProvider({
   const seqRef = useRef(0);
   const lastUpdatedAtRef = useRef<number | null>(lastUpdatedAt);
   lastUpdatedAtRef.current = lastUpdatedAt;
+  const healthFetchedAtRef = useRef<number | null>(healthFetchedAt);
+  healthFetchedAtRef.current = healthFetchedAt;
+  const healthRef = useRef<HealthResponse | null>(health);
+  healthRef.current = health;
+  const connectionRef = useRef<ConnectionState>(connection);
+  connectionRef.current = connection;
 
   const refreshHealth = useCallback(async (): Promise<boolean> => {
     healthAbortRef.current?.abort();
@@ -111,8 +125,11 @@ export function RuntimeProvider({
       const nextConn = deriveConnectionFromHealth(data);
       healthRef.current = data;
       connectionRef.current = nextConn;
+      healthFetchedAtRef.current = now;
       setHealth(data);
       setConnection(nextConn);
+      setHealthFetchedAt(now);
+      setActiveDataSource('health');
       setLastUpdatedAt(now);
       setStaleSeconds(0);
       setError(null);
@@ -141,33 +158,49 @@ export function RuntimeProvider({
     }
   }, [refreshHealth]);
 
-  const healthRef = useRef<HealthResponse | null>(health);
-  healthRef.current = health;
-  const connectionRef = useRef<ConnectionState>(connection);
-  connectionRef.current = connection;
-
-  const syncFromLogsSnapshot = useCallback((snapshot: ProxyLogsResponse) => {
+  const syncFromLogsSnapshot = useCallback((snapshot: ProxyLogsResponse, fetchedAt?: number) => {
     // Authoritative P1-02 guard: once /healthz or a network failure marks the server offline,
     // an older in-flight /api/logs response resolving slightly later must NEVER flip the UI
     // back to "online". Only a fresh /healthz check (refreshHealth / reconnect) recovers from offline.
     if (connectionRef.current === 'offline') {
       return;
     }
-    const now = Date.now();
+    const now = typeof fetchedAt === 'number' && Number.isFinite(fetchedAt) ? fetchedAt : Date.now();
     const prev = healthRef.current;
+
+    // P1-02 online freshness guard: never let an older /api/logs snapshot clobber a newer /healthz response.
+    if (
+      prev?.server_time_unix &&
+      snapshot.server_time_unix &&
+      snapshot.server_time_unix < prev.server_time_unix
+    ) {
+      return;
+    }
+    if (healthFetchedAtRef.current !== null && now < healthFetchedAtRef.current) {
+      return;
+    }
+
     const next: HealthResponse = prev
       ? {
           ...prev,
           server_time_unix: snapshot.server_time_unix ?? prev.server_time_unix,
           compiler_status: snapshot.compiler_status ?? prev.compiler_status,
-          policy_mode: snapshot.policy_mode ?? prev.policy_mode,
+          proxy_mode: snapshot.proxy_mode ?? snapshot.proxy_speed?.proxy_mode ?? prev.proxy_mode,
+          policy_mode: snapshot.policy_mode ?? snapshot.proxy_mode ?? prev.policy_mode,
+          experiment_state: snapshot.experiment_state ?? snapshot.dry_run_lab?.experiment_state ?? prev.experiment_state,
           strategy_preset: snapshot.strategy_preset ?? prev.strategy_preset,
+          configured_preset: snapshot.configured_preset ?? prev.configured_preset,
+          effective_policy: snapshot.effective_policy ?? prev.effective_policy,
+          override_sources: snapshot.override_sources ?? prev.override_sources,
+          policy_revision: snapshot.policy_revision ?? prev.policy_revision,
           circuit: snapshot.circuit ?? prev.circuit,
           concurrency: snapshot.concurrency ?? prev.concurrency,
           adaptive_concurrency: snapshot.adaptive_concurrency ?? prev.adaptive_concurrency,
           proxy_speed: snapshot.proxy_speed ?? prev.proxy_speed,
           metrics: snapshot.metrics ?? prev.metrics,
           roi: snapshot.roi ?? prev.roi,
+          session_roi: snapshot.session_roi ?? prev.session_roi,
+          ledger_roi: snapshot.ledger_roi ?? prev.ledger_roi,
           breakdown: snapshot.breakdown ?? prev.breakdown,
           dry_run_lab: snapshot.dry_run_lab ?? prev.dry_run_lab,
           upstream_profile: snapshot.setup?.upstream_profile ?? prev.upstream_profile,
@@ -178,14 +211,22 @@ export function RuntimeProvider({
           version: '',
           server_time_unix: snapshot.server_time_unix,
           compiler_status: snapshot.compiler_status,
-          policy_mode: snapshot.policy_mode,
+          proxy_mode: snapshot.proxy_mode ?? snapshot.proxy_speed?.proxy_mode,
+          policy_mode: snapshot.policy_mode ?? snapshot.proxy_mode,
+          experiment_state: snapshot.experiment_state ?? snapshot.dry_run_lab?.experiment_state,
           strategy_preset: snapshot.strategy_preset,
+          configured_preset: snapshot.configured_preset,
+          effective_policy: snapshot.effective_policy,
+          override_sources: snapshot.override_sources,
+          policy_revision: snapshot.policy_revision,
           circuit: snapshot.circuit,
           concurrency: snapshot.concurrency,
           adaptive_concurrency: snapshot.adaptive_concurrency,
           proxy_speed: snapshot.proxy_speed,
           metrics: snapshot.metrics,
           roi: snapshot.roi,
+          session_roi: snapshot.session_roi,
+          ledger_roi: snapshot.ledger_roi,
           breakdown: snapshot.breakdown,
           upstream_profile: snapshot.setup?.upstream_profile,
           compiler_profile: snapshot.setup?.compiler_profile,
@@ -209,6 +250,9 @@ export function RuntimeProvider({
           cache: { entries: 0, bytes: 0 },
         };
 
+    healthRef.current = next;
+    setLogsSnapshotFetchedAt(now);
+    setActiveDataSource('logs');
     setLastUpdatedAt(now);
     setStaleSeconds(0);
     setError(null);
@@ -297,6 +341,9 @@ export function RuntimeProvider({
       isProvided: true,
       connection,
       lastUpdatedAt,
+      healthFetchedAt,
+      logsSnapshotFetchedAt,
+      activeDataSource,
       compiler,
       policy,
       strategyPreset,
@@ -314,14 +361,17 @@ export function RuntimeProvider({
       bumpAuthRevision,
     }),
     [
+      activeDataSource,
       authRevision,
       bumpAuthRevision,
       compiler,
       connection,
       error,
       health,
+      healthFetchedAt,
       isOffline,
       lastUpdatedAt,
+      logsSnapshotFetchedAt,
       policy,
       reconnect,
       reconnecting,

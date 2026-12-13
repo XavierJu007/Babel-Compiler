@@ -1,10 +1,14 @@
 import type { CompilerRuntimeStatus, HealthResponse, PolicyMode, StrategyPresetId } from '../api/types';
 
 export type ConnectionState = 'connecting' | 'online' | 'degraded' | 'offline';
+export type RuntimeDataSource = 'health' | 'logs' | null;
 
 export interface RuntimeState {
   connection: ConnectionState;
   lastUpdatedAt: number | null;
+  healthFetchedAt: number | null;
+  logsSnapshotFetchedAt: number | null;
+  activeDataSource: RuntimeDataSource;
   compiler: CompilerRuntimeStatus;
   policy: PolicyMode;
   strategyPreset: StrategyPresetId;
@@ -36,7 +40,11 @@ export function deriveCompilerStatus(health: HealthResponse | null): CompilerRun
 
 export function derivePolicyMode(health: HealthResponse | null): PolicyMode {
   if (!health) return 'active';
-  if (health.policy_mode === 'dry_run' || health.proxy_speed?.dry_run) {
+  const explicit = health.proxy_mode ?? health.proxy_speed?.proxy_mode ?? health.policy_mode;
+  if (explicit === 'dry_run') return 'dry_run';
+  if (explicit === 'passthrough') return 'passthrough';
+  if (explicit === 'active') return 'active';
+  if (health.proxy_speed?.dry_run) {
     return 'dry_run';
   }
   return 'active';

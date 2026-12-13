@@ -1,0 +1,85 @@
+import type { ProxySpeedSummary } from '../../api/types';
+import StatusTag from '../../components/ui/StatusTag';
+import { formatProxyModeMeta } from '../formatting/tokens';
+
+export interface EffectivePolicySummaryProps {
+  configuredPreset?: string;
+  effectivePolicy?: ProxySpeedSummary | null;
+  overrideSources?: Record<string, string> | null;
+  policyRevision?: number;
+  className?: string;
+}
+
+const PRESET_LABEL: Record<string, string> = {
+  local_only: '仅本地压缩',
+  balanced: '平衡模式',
+  custom: '自定义模式',
+};
+
+export default function EffectivePolicySummary({
+  configuredPreset,
+  effectivePolicy,
+  overrideSources,
+  policyRevision,
+  className = '',
+}: EffectivePolicySummaryProps) {
+  const overrideEntries = overrideSources ? Object.entries(overrideSources) : [];
+  if (!configuredPreset && !effectivePolicy && overrideEntries.length === 0 && typeof policyRevision !== 'number') {
+    return null;
+  }
+
+  const modeMeta = effectivePolicy?.proxy_mode ? formatProxyModeMeta(effectivePolicy.proxy_mode) : null;
+
+  return (
+    <div
+      data-testid="effective-policy-summary"
+      className={`space-y-2 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-3 text-xs ${className}`.trim()}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-semibold text-[var(--text-primary)]">实际生效策略快照</span>
+          {configuredPreset && (
+            <StatusTag
+              tone={configuredPreset === 'local_only' ? 'local' : 'info'}
+              label={`配置预设：${PRESET_LABEL[configuredPreset] || configuredPreset}`}
+            />
+          )}
+          {modeMeta && <StatusTag tone={modeMeta.tone} label={`模式：${modeMeta.label}`} />}
+          {overrideEntries.length > 0 && (
+            <StatusTag tone="warn" label={`存在 ${overrideEntries.length} 项覆盖`} />
+          )}
+        </div>
+        {typeof policyRevision === 'number' && (
+          <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
+            策略版本 rev #{policyRevision}
+          </span>
+        )}
+      </div>
+
+      {effectivePolicy && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-[var(--text-secondary)] tabular-nums">
+          <span>本地极速：{effectivePolicy.local_fast_path ? '开' : '关'}</span>
+          <span>异步预热：{effectivePolicy.async_warmup ? '开' : '关'}</span>
+          <span>编译预算：{effectivePolicy.compile_budget || '—'}</span>
+          <span>工具蒸馏：{effectivePolicy.tool_result_distill || 'off'}</span>
+          <span>最小字数：{effectivePolicy.min_runes}</span>
+          <span>缓存前缀保护：{effectivePolicy.skip_cache_control ? '开' : '关'}</span>
+        </div>
+      )}
+
+      {overrideEntries.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--border-subtle)] pt-2">
+          <span className="text-[var(--text-muted)]">参数覆盖来源：</span>
+          {overrideEntries.map(([field, source]) => (
+            <span
+              key={field}
+              className="rounded-[3px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-secondary)]"
+            >
+              {field} ← {source}
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

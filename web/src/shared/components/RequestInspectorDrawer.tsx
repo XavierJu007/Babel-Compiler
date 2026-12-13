@@ -2,11 +2,14 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
+  Ban,
   Check,
   CheckCircle2,
   Copy,
+  HelpCircle,
   MinusCircle,
   RotateCcw,
+  ShieldCheck,
   X,
 } from 'lucide-react';
 import { redactDiagnosticText } from '../../api/client';
@@ -15,12 +18,19 @@ import { copyToClipboard } from '../../components/proxy/formatters';
 import Button from '../../components/ui/Button';
 import DiffViewer from '../../components/ui/DiffViewer';
 import Skeleton from '../../components/ui/Skeleton';
-import StatusTag from '../../components/ui/StatusTag';
+import StatusTag, { type StatusTone } from '../../components/ui/StatusTag';
 import Tabs, { type TabItem } from '../../components/ui/Tabs';
 import { useToast } from '../../components/ui/ToastProvider';
 import { useDialogA11y } from '../../components/ui/useDialogA11y';
 import { decisionMeta, explainReason } from '../formatting/reasons';
-import { formatExactTokens, formatPrecisionLabel, formatSignedUsd } from '../formatting/tokens';
+import {
+  formatExactTokens,
+  formatMeteringPricingSource,
+  formatMeteringSavingsSource,
+  formatMeteringTokenSource,
+  formatPrecisionLabel,
+  formatSignedUsd,
+} from '../formatting/tokens';
 
 export type InspectorRecord = (ProxyLog | AuditHistoryEntry) & {
   source?: string;
@@ -49,51 +59,151 @@ const INSPECTOR_TABS: TabItem<InspectorTabId>[] = [
   { id: 'metering', label: '计量详情' },
 ];
 
+function isDryRunRecord(record: InspectorRecord): boolean {
+  return (
+    record.mode === 'dry_run' ||
+    record.decision === 'dry_run' ||
+    record.decision === 'dry_run_would_adopt' ||
+    record.reason_code === 'dry_run'
+  );
+}
+
+interface StageVisualMeta {
+  normalizedStatus: string;
+  label: string;
+  tone: StatusTone;
+  executed: boolean;
+}
+
+function resolveStageMeta(st: StageTiming): StageVisualMeta {
+  const raw = String(st.status || 'unknown').toLowerCase();
+  const explicitExecuted = st.executed;
+
+  if (raw === 'reused_validation') {
+    return {
+      normalizedStatus: 'reused_validation',
+      label: '复用缓存校验',
+      tone: 'cache',
+      executed: explicitExecuted ?? true,
+    };
+  }
+  if (raw === 'not_applicable') {
+    return {
+      normalizedStatus: 'not_applicable',
+      label: '不适用',
+      tone: 'neutral',
+      executed: false,
+    };
+  }
+  if (raw === 'skipped') {
+    return {
+      normalizedStatus: 'skipped',
+      label: '已跳过',
+      tone: 'neutral',
+      executed: false,
+    };
+  }
+  if (raw === 'failed') {
+    return {
+      normalizedStatus: 'failed',
+      label: '失败',
+      tone: 'error',
+      executed: explicitExecuted ?? true,
+    };
+  }
+  if (raw === 'fallback') {
+    return {
+      normalizedStatus: 'fallback',
+      label: '已回退',
+      tone: 'degraded',
+      executed: explicitExecuted ?? true,
+    };
+  }
+  if (raw === 'unknown') {
+    return {
+      normalizedStatus: 'unknown',
+      label: '未知',
+      tone: 'neutral',
+      executed: false,
+    };
+  }
+  if (raw === 'passed' || raw === 'ok') {
+    // R2-P1-05: Never render a green checkmark for an unexecuted stage!
+    if (explicitExecuted === false) {
+      return {
+        normalizedStatus: 'not_applicable',
+        label: '未执行',
+        tone: 'neutral',
+        executed: false,
+      };
+    }
+    return {
+      normalizedStatus: 'passed',
+      label: '已通过',
+      tone: 'ok',
+      executed: true,
+    };
+  }
+  return {
+    normalizedStatus: 'unknown',
+    label: st.status || '未知',
+    tone: 'neutral',
+    executed: explicitExecuted ?? false,
+  };
+}
+
+function formatStageDuration(st: StageTiming, meta: StageVisualMeta): string {
+  if (!meta.executed || !(typeof st.duration_ms === 'number' && st.duration_ms > 0)) {
+    return '—';
+  }
+  if (st.duration_ms < 10) {
+    return `${st.duration_ms.toFixed(2)} ms`;
+  }
+  if (st.duration_ms < 100) {
+    return `${st.duration_ms.toFixed(1)} ms`;
+  }
+  return `${Math.round(st.duration_ms)} ms`;
+}
+
 function deriveStages(record: InspectorRecord): StageTiming[] {
   if (Array.isArray(record.stages) && record.stages.length > 0) {
     return record.stages;
   }
+  // R2-P1-05: Legacy fallback without backend StageObservations — never fabricate fake ms
+  // or green checkmarks for unexecuted semantic validation!
   const decision = String(record.decision || '');
-  const totalMs = Number(record.elapsed_ms ?? 0);
-  const adopted = decision === 'adopted' || decision === 'local_fast';
   const stages: StageTiming[] = [
-    { name: 'extract', label: '提取文本块', status: 'ok', duration_ms: 0.2 },
+    { name: 'extract', label: '提取文本块', executed: true, status: 'unknown', duration_ms: 0, detail: '历史记录未采集阶段耗时' },
     {
       name: 'local_compress',
       label: '本地确定性压缩',
-      status: decision === 'local_fast' ? 'ok' : 'skipped',
-      duration_ms: decision === 'local_fast' ? Math.max(0.4, totalMs) : 0.3,
+      executed: decision === 'local_fast',
+      status: decision === 'local_fast' ? 'passed' : 'unknown',
+      duration_ms: 0,
     },
     {
       name: 'cache',
       label: record.cache_hit ? '命中编译缓存' : '编译缓存查询',
-      status: record.cache_hit ? 'ok' : 'skipped',
-      duration_ms: 0.1,
+      executed: Boolean(record.cache_hit),
+      status: record.cache_hit ? 'passed' : 'unknown',
+      duration_ms: 0,
+    },
+    {
+      name: 'validate',
+      label: record.validation_method ? `结构与语义校验 (${record.validation_method})` : '结构与语义校验',
+      executed: decision === 'failed' || Boolean(record.validation_method),
+      status:
+        decision === 'failed'
+          ? 'failed'
+          : record.cache_hit
+            ? 'reused_validation'
+            : record.validation_method
+              ? 'passed'
+              : 'unknown',
+      method: record.validation_method || undefined,
+      duration_ms: 0,
     },
   ];
-
-  if (decision === 'adopted' && !record.cache_hit) {
-    stages.push({
-      name: 'llm_compile',
-      label: '语义模型编译',
-      status: 'ok',
-      duration_ms: Math.max(1, totalMs),
-    });
-  }
-
-  stages.push({
-    name: 'validate',
-    label: record.validation_method ? `结构与语义校验 (${record.validation_method})` : '结构与语义校验',
-    status:
-      decision === 'failed'
-        ? 'failed'
-        : decision === 'budget_timeout'
-          ? 'fallback'
-          : adopted
-            ? 'ok'
-            : 'skipped',
-    duration_ms: adopted ? 0.4 : 0,
-  });
 
   if (record.source !== 'compile') {
     stages.push({
@@ -101,10 +211,13 @@ function deriveStages(record: InspectorRecord): StageTiming[] {
       label: record.upstream_status
         ? `上游请求完成 (HTTP ${record.upstream_status})`
         : '上游转发',
+      executed: Boolean(record.upstream_status) || decision === 'upstream_error',
       status:
         decision === 'upstream_error' || (record.upstream_status !== undefined && record.upstream_status >= 400)
           ? 'failed'
-          : 'ok',
+          : record.upstream_status
+            ? 'passed'
+            : 'unknown',
       duration_ms: 0,
     });
   }
@@ -116,16 +229,25 @@ function deriveMetering(record: InspectorRecord): RequestMetering {
   if (record.metering) return record.metering;
   const orig = Number(record.original_tokens ?? record.est_orig_tokens ?? 0);
   const saved = Number(record.saved_tokens ?? 0);
-  const sent =
-    typeof record.compiled_tokens === 'number'
+  const dryRun = isDryRunRecord(record);
+  const sent = dryRun
+    ? orig
+    : typeof record.compiled_tokens === 'number'
       ? record.compiled_tokens
       : typeof record.real_prompt_tokens === 'number'
         ? record.real_prompt_tokens
         : Math.max(0, orig - saved);
+  const candidate = dryRun
+    ? typeof record.compiled_tokens === 'number' && record.compiled_tokens > 0
+      ? record.compiled_tokens
+      : Math.max(0, orig - saved)
+    : sent;
   return {
     original_tokens: orig,
     sent_tokens: sent,
-    saved_tokens: saved > 0 ? saved : Math.max(0, orig - sent),
+    saved_tokens: saved > 0 ? saved : Math.max(0, orig - candidate),
+    candidate_tokens: candidate,
+    upstream_prompt_tokens: record.real_prompt_tokens,
     compiler_input_tokens: 0,
     compiler_output_tokens: 0,
     validator_input_tokens: 0,
@@ -138,16 +260,21 @@ function deriveMetering(record: InspectorRecord): RequestMetering {
   };
 }
 
-function deriveWhyBullets(record: InspectorRecord, explanation: ReturnType<typeof explainReason>, metering: RequestMetering): string[] {
+function deriveWhyBullets(
+  record: InspectorRecord,
+  explanation: ReturnType<typeof explainReason>,
+  metering: RequestMetering,
+  dryRun: boolean,
+): string[] {
   if (Array.isArray(record.why_adopted) && record.why_adopted.length > 0) {
     return record.why_adopted;
   }
   const bullets: string[] = [];
-  if (explanation.adopted) {
+  if (explanation.adopted && !dryRun) {
     if (record.cache_hit) {
       bullets.push('命中已验证的语义编译缓存，零额外编译调用开销');
     } else if (record.decision === 'local_fast') {
-      bullets.push('通过 <1ms 本地确定性规则压实重复结构，无外部模型调用');
+      bullets.push('通过本地确定性规则压实重复结构，无外部模型调用');
     } else {
       bullets.push('原文包含可压实指令或重复上下文，语义编译结果通过门禁校验');
     }
@@ -165,8 +292,8 @@ function deriveWhyBullets(record: InspectorRecord, explanation: ReturnType<typeo
     if (record.reason && record.reason !== explanation.detail) {
       bullets.push(`原始记录：${record.reason}`);
     }
-    if (record.decision === 'dry_run_would_adopt' || record.decision === 'dry_run') {
-      bullets.push('Dry-Run 模式仅测算不改写，可随时在控制栏或 Dry-Run 实验室切换为启用压缩');
+    if (dryRun) {
+      bullets.push('Dry-Run 模式仅测算不改写，原文已完整透传给上游。可随时在 Dry-Run 实验室选择「启用实时压缩」。');
     }
   }
   return bullets;
@@ -209,6 +336,7 @@ export default function RequestInspectorDrawer({
 
   const stages = useMemo(() => (record ? deriveStages(record) : []), [record]);
   const metering = useMemo(() => (record ? deriveMetering(record) : null), [record]);
+  const dryRun = useMemo(() => (record ? isDryRunRecord(record) : false), [record]);
   const explanation = useMemo(
     () =>
       record
@@ -224,14 +352,21 @@ export default function RequestInspectorDrawer({
     [record],
   );
   const whyBullets = useMemo(
-    () => (record && explanation && metering ? deriveWhyBullets(record, explanation, metering) : []),
-    [explanation, metering, record],
+    () => (record && explanation && metering ? deriveWhyBullets(record, explanation, metering, dryRun) : []),
+    [dryRun, explanation, metering, record],
   );
 
   if (!open) return null;
 
   const meta = decisionMeta(record?.decision, record?.cache_hit);
   const precisionInfo = formatPrecisionLabel(metering?.precision || record?.measurement_kind);
+  const candidateTokens =
+    metering && typeof metering.candidate_tokens === 'number' && metering.candidate_tokens > 0
+      ? metering.candidate_tokens
+      : metering && dryRun
+        ? Math.max(0, metering.original_tokens - metering.saved_tokens)
+        : (metering?.sent_tokens ?? 0);
+
   const savedPct =
     metering && metering.original_tokens > 0 && metering.saved_tokens > 0
       ? ((metering.saved_tokens / metering.original_tokens) * 100).toFixed(1)
@@ -249,6 +384,7 @@ export default function RequestInspectorDrawer({
           protocol: record.protocol,
           upstream_model: record.upstream_model || '',
           role: record.role,
+          mode: record.mode || (dryRun ? 'dry_run' : 'live'),
           decision: record.decision || '',
           reason_code: explanation?.code || '',
           reason_label: explanation?.label || '',
@@ -259,6 +395,7 @@ export default function RequestInspectorDrawer({
           ratio: record.ratio || '',
           metering,
           stages,
+          block_reasons: record.block_reasons || [],
           reason: redactDiagnosticText(record.reason || ''),
           original: redactDiagnosticText(record.original || ''),
           compiled: redactDiagnosticText(record.compiled || ''),
@@ -281,17 +418,23 @@ export default function RequestInspectorDrawer({
     }
   };
 
-  const renderStageIcon = (status: string) => {
-    if (status === 'ok') {
-      return <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[var(--status-ok)]" aria-hidden="true" />;
+  const renderStageIcon = (stageMeta: StageVisualMeta) => {
+    switch (stageMeta.normalizedStatus) {
+      case 'passed':
+        return <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[var(--status-ok)]" aria-hidden="true" />;
+      case 'failed':
+        return <AlertCircle className="h-3.5 w-3.5 shrink-0 text-[var(--status-error)]" aria-hidden="true" />;
+      case 'reused_validation':
+        return <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[var(--status-cache)]" aria-hidden="true" />;
+      case 'not_applicable':
+        return <Ban className="h-3.5 w-3.5 shrink-0 text-[var(--text-faint)]" aria-hidden="true" />;
+      case 'fallback':
+        return <RotateCcw className="h-3.5 w-3.5 shrink-0 text-[var(--status-degraded)]" aria-hidden="true" />;
+      case 'unknown':
+        return <HelpCircle className="h-3.5 w-3.5 shrink-0 text-[var(--text-faint)]" aria-hidden="true" />;
+      default:
+        return <MinusCircle className="h-3.5 w-3.5 shrink-0 text-[var(--text-faint)]" aria-hidden="true" />;
     }
-    if (status === 'failed') {
-      return <AlertCircle className="h-3.5 w-3.5 shrink-0 text-[var(--status-error)]" aria-hidden="true" />;
-    }
-    if (status === 'fallback') {
-      return <RotateCcw className="h-3.5 w-3.5 shrink-0 text-[var(--status-degraded)]" aria-hidden="true" />;
-    }
-    return <MinusCircle className="h-3.5 w-3.5 shrink-0 text-[var(--text-faint)]" aria-hidden="true" />;
   };
 
   const content = (
@@ -374,43 +517,88 @@ export default function RequestInspectorDrawer({
             </div>
           ) : record && metering && explanation ? (
             <>
-              {/* Hero Token Delta Summary */}
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-4 py-3">
-                <div>
-                  <div className="font-mono text-xl font-semibold text-[var(--text-primary)] tabular-nums">
-                    {metering.original_tokens > 0 ? (
-                      <>
-                        {formatExactTokens(metering.original_tokens)} → {formatExactTokens(metering.sent_tokens)} Token
-                      </>
-                    ) : (
-                      <span>{record.ratio || explanation.label}</span>
-                    )}
-                  </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums">
-                    {metering.saved_tokens > 0 ? (
-                      <span className="text-[var(--status-ok)]">
-                        节省 {formatExactTokens(metering.saved_tokens)} Token
-                        {savedPct ? ` · ${savedPct}%` : record.ratio ? ` · ${record.ratio}` : ''}
+              {/* Hero Token Delta Summary — R2-P2-07 strictly distinguishes Dry-Run vs Live! */}
+              <div
+                data-testid={dryRun ? 'inspector-dry-run-hero' : 'inspector-live-hero'}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-4 py-3"
+              >
+                {dryRun ? (
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-base font-semibold text-[var(--status-warn)]">
+                        Dry-Run · 原文已透传
                       </span>
-                    ) : (
-                      <span className="text-[var(--text-muted)]">{explanation.label}</span>
-                    )}
-                    {typeof record.elapsed_ms === 'number' && (
-                      <span className="text-[var(--text-muted)]">· 耗时 {record.elapsed_ms} ms</span>
-                    )}
-                    {typeof record.upstream_status === 'number' && record.upstream_status > 0 && (
-                      <span
-                        className={
-                          record.upstream_status >= 400
-                            ? 'text-[var(--status-error)]'
-                            : 'text-[var(--text-muted)]'
-                        }
-                      >
-                        · HTTP {record.upstream_status}
-                      </span>
-                    )}
+                      {typeof record.elapsed_ms === 'number' && (
+                        <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
+                          · 耗时 {record.elapsed_ms} ms
+                        </span>
+                      )}
+                      {typeof record.upstream_status === 'number' && record.upstream_status > 0 && (
+                        <span
+                          className={`font-mono text-xs tabular-nums ${
+                            record.upstream_status >= 400
+                              ? 'text-[var(--status-error)]'
+                              : 'text-[var(--text-muted)]'
+                          }`}
+                        >
+                          · HTTP {record.upstream_status}
+                        </span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 gap-x-6 gap-y-0.5 font-mono text-xs tabular-nums sm:grid-cols-2">
+                      <div className="text-[var(--text-secondary)]">
+                        实际发送：{formatExactTokens(metering.original_tokens)} →{' '}
+                        {formatExactTokens(metering.sent_tokens)} Token
+                      </div>
+                      <div className="text-[var(--text-primary)]">
+                        候选测算：{formatExactTokens(metering.original_tokens)} →{' '}
+                        {formatExactTokens(candidateTokens)} Token
+                      </div>
+                    </div>
+                    <div className="font-mono text-xs font-medium text-[var(--status-warn)] tabular-nums">
+                      {metering.saved_tokens > 0
+                        ? `潜在可省 ${formatExactTokens(metering.saved_tokens)} Token${savedPct ? ` · ${savedPct}%` : ''}`
+                        : '潜在可省 0 Token（保持原文）'}
+                    </div>
                   </div>
-                </div>
+                ) : (
+                  <div>
+                    <div className="font-mono text-xl font-semibold text-[var(--text-primary)] tabular-nums">
+                      {metering.original_tokens > 0 ? (
+                        <>
+                          {formatExactTokens(metering.original_tokens)} → {formatExactTokens(metering.sent_tokens)} Token
+                        </>
+                      ) : (
+                        <span>{record.ratio || explanation.label}</span>
+                      )}
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums">
+                      {metering.saved_tokens > 0 ? (
+                        <span className="text-[var(--status-ok)]">
+                          节省 {formatExactTokens(metering.saved_tokens)} Token
+                          {savedPct ? ` · ${savedPct}%` : record.ratio ? ` · ${record.ratio}` : ''}
+                        </span>
+                      ) : (
+                        <span className="text-[var(--text-muted)]">{explanation.label}</span>
+                      )}
+                      {typeof record.elapsed_ms === 'number' && (
+                        <span className="text-[var(--text-muted)]">· 耗时 {record.elapsed_ms} ms</span>
+                      )}
+                      {typeof record.upstream_status === 'number' && record.upstream_status > 0 && (
+                        <span
+                          className={
+                            record.upstream_status >= 400
+                              ? 'text-[var(--status-error)]'
+                              : 'text-[var(--text-muted)]'
+                          }
+                        >
+                          · HTTP {record.upstream_status}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center gap-1.5">
                   <StatusTag tone={precisionInfo.tone} label={precisionInfo.label} />
                   {record.strategy && <StatusTag tone="neutral" label={`策略 ${record.strategy}`} />}
@@ -418,24 +606,45 @@ export default function RequestInspectorDrawer({
                 </div>
               </div>
 
-              {/* Compact Pipeline Checklist Preview */}
-              <div className="space-y-1.5 border-t border-b border-[var(--border-subtle)] py-3">
-                <div className="text-xs font-semibold text-[var(--text-primary)]">请求处理过程</div>
+              {/* Evidence-Driven Pipeline Checklist Preview (R2-P1-05) */}
+              <div
+                data-testid="inspector-stage-checklist"
+                className="space-y-1.5 border-t border-b border-[var(--border-subtle)] py-3"
+              >
+                <div className="text-xs font-semibold text-[var(--text-primary)]">请求处理过程（真实阶段观测）</div>
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                  {stages.map((st, idx) => (
-                    <div
-                      key={`${st.name}-${idx}`}
-                      className="flex items-center justify-between gap-2 rounded-[4px] bg-[var(--bg-inset)] px-2.5 py-1.5 text-xs"
-                    >
-                      <span className="flex min-w-0 items-center gap-2">
-                        {renderStageIcon(st.status)}
-                        <span className="truncate text-[var(--text-secondary)]">{st.label}</span>
-                      </span>
-                      <span className="shrink-0 font-mono text-xs text-[var(--text-muted)] tabular-nums">
-                        {st.duration_ms > 0 ? `${st.duration_ms.toFixed(st.duration_ms < 10 ? 1 : 0)} ms` : '—'}
-                      </span>
-                    </div>
-                  ))}
+                  {stages.map((st, idx) => {
+                    const stMeta = resolveStageMeta(st);
+                    const durationText = formatStageDuration(st, stMeta);
+                    return (
+                      <div
+                        key={`${st.name}-${idx}`}
+                        data-stage-name={st.name}
+                        data-stage-status={stMeta.normalizedStatus}
+                        className="flex items-center justify-between gap-2 rounded-[4px] bg-[var(--bg-inset)] px-2.5 py-1.5 text-xs"
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          {renderStageIcon(stMeta)}
+                          <span
+                            className={`truncate ${
+                              stMeta.executed ? 'text-[var(--text-secondary)]' : 'text-[var(--text-muted)]'
+                            }`}
+                          >
+                            {st.label}
+                          </span>
+                          {st.method && (
+                            <span className="shrink-0 rounded-[3px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 font-mono text-[11px] text-[var(--text-muted)]">
+                              {st.method}
+                            </span>
+                          )}
+                        </span>
+                        <span className="flex shrink-0 items-center gap-1.5 font-mono text-xs tabular-nums">
+                          <StatusTag tone={stMeta.tone} label={stMeta.label} />
+                          <span className="text-[var(--text-muted)]">{durationText}</span>
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -455,7 +664,7 @@ export default function RequestInspectorDrawer({
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-[var(--text-primary)]">
-                    {explanation.adopted ? '本次为什么采用？' : '本次为什么未采用？'}
+                    {explanation.adopted && !dryRun ? '本次为什么采用？' : '本次为什么未采用？'}
                   </span>
                   <StatusTag tone={explanation.tone} label={explanation.label} />
                 </div>
@@ -464,11 +673,40 @@ export default function RequestInspectorDrawer({
                     <li key={i}>{line}</li>
                   ))}
                 </ul>
+
+                {/* Block-level reason summary (R2-P2-05) */}
+                {Array.isArray(record.block_reasons) && record.block_reasons.length > 0 && (
+                  <div
+                    data-testid="inspector-block-reasons"
+                    className="mt-2.5 border-t border-[var(--border-subtle)] pt-2"
+                  >
+                    <div className="mb-1 text-xs font-medium text-[var(--text-muted)]">块级处理摘要</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {record.block_reasons.map((br, idx) => (
+                        <span
+                          key={`${br.role}-${br.reason_code}-${idx}`}
+                          className="inline-flex items-center gap-1.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-2 py-0.5 font-mono text-xs text-[var(--text-secondary)]"
+                        >
+                          <strong className="text-[var(--text-primary)]">{br.role || 'block'}</strong>
+                          <span>{br.reason_label || br.reason_code}</span>
+                          {br.validation_method && (
+                            <span className="text-[var(--text-muted)]">({br.validation_method})</span>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Tab Panels */}
               {activeTab === 'diff' && (
-                <div id="panel-diff" role="tabpanel" aria-labelledby="tab-diff">
+                <div id="panel-diff" role="tabpanel" aria-labelledby="tab-diff" className="space-y-2">
+                  {Array.isArray(record.block_reasons) && record.block_reasons.length > 1 && (
+                    <div className="text-xs text-[var(--text-muted)]">
+                      上方为整次请求统计，下方为当前文本块对比。
+                    </div>
+                  )}
                   {record.body_evicted && !record.original && !record.compiled ? (
                     <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-3 py-3 text-xs text-[var(--text-muted)]">
                       该记录正文已超出存储保留体积并被淘汰（原文 {record.original_chars ?? 0} 字符 / 编译{' '}
@@ -479,7 +717,11 @@ export default function RequestInspectorDrawer({
                       original={record.original || ''}
                       compiled={record.compiled || ''}
                       originalLabel={`原文 (${record.original_chars ?? (record.original || '').length} 字符)`}
-                      compiledLabel={`发送内容 (${record.compiled_chars ?? (record.compiled || '').length} 字符)`}
+                      compiledLabel={
+                        dryRun
+                          ? `候选测算内容（实际发送原文 · ${record.compiled_chars ?? (record.compiled || '').length} 字符）`
+                          : `发送内容 (${record.compiled_chars ?? (record.compiled || '').length} 字符)`
+                      }
                     />
                   )}
                 </div>
@@ -493,34 +735,40 @@ export default function RequestInspectorDrawer({
                         <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-surface-2)] text-[var(--text-muted)]">
                           <th className="px-3 py-2 font-medium">阶段</th>
                           <th className="px-3 py-2 font-medium">状态</th>
-                          <th className="px-3 py-2 text-right font-medium">耗时</th>
-                          <th className="px-3 py-2 font-medium">详情</th>
+                          <th className="px-3 py-2 font-medium">方式</th>
+                          <th className="px-3 py-2 text-right font-medium">实测耗时</th>
+                          <th className="px-3 py-2 font-medium">证据与说明</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[var(--border-subtle)]">
-                        {stages.map((st, idx) => (
-                          <tr key={`${st.name}-row-${idx}`}>
-                            <td className="px-3 py-2 font-medium text-[var(--text-primary)]">{st.label}</td>
-                            <td className="px-3 py-2">
-                              <StatusTag
-                                tone={
-                                  st.status === 'ok'
-                                    ? 'ok'
-                                    : st.status === 'failed'
-                                      ? 'error'
-                                      : st.status === 'fallback'
-                                        ? 'degraded'
-                                        : 'neutral'
-                                }
-                                label={st.status}
-                              />
-                            </td>
-                            <td className="px-3 py-2 text-right font-mono text-[var(--text-secondary)]">
-                              {st.duration_ms > 0 ? `${st.duration_ms.toFixed(1)} ms` : '—'}
-                            </td>
-                            <td className="px-3 py-2 text-[var(--text-muted)]">{st.detail || '—'}</td>
-                          </tr>
-                        ))}
+                        {stages.map((st, idx) => {
+                          const stMeta = resolveStageMeta(st);
+                          const durationText = formatStageDuration(st, stMeta);
+                          return (
+                            <tr key={`${st.name}-row-${idx}`}>
+                              <td className="px-3 py-2 font-medium text-[var(--text-primary)]">{st.label}</td>
+                              <td className="px-3 py-2">
+                                <StatusTag tone={stMeta.tone} label={stMeta.label} />
+                              </td>
+                              <td className="px-3 py-2 font-mono text-[var(--text-secondary)]">
+                                {st.method || '—'}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono text-[var(--text-secondary)]">
+                                {durationText}
+                              </td>
+                              <td className="px-3 py-2 text-[var(--text-muted)]">
+                                <div>{st.detail || '—'}</div>
+                                {Array.isArray(st.evidence) && st.evidence.length > 0 && (
+                                  <ul className="m-0 mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-[var(--text-secondary)]">
+                                    {st.evidence.map((ev, eIdx) => (
+                                      <li key={eIdx}>{ev}</li>
+                                    ))}
+                                  </ul>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -567,8 +815,10 @@ export default function RequestInspectorDrawer({
                       </div>
                     </div>
                     <div>
-                      <div className="text-[var(--text-muted)]">代理压缩节省</div>
-                      <div className="mt-0.5 text-[var(--status-ok)]">
+                      <div className="text-[var(--text-muted)]">
+                        {dryRun ? '潜在可省（未压缩）' : '代理压缩节省'}
+                      </div>
+                      <div className={`mt-0.5 ${dryRun ? 'text-[var(--status-warn)]' : 'text-[var(--status-ok)]'}`}>
                         {formatExactTokens(metering.saved_tokens)} tok
                       </div>
                     </div>
@@ -579,6 +829,22 @@ export default function RequestInspectorDrawer({
                       </div>
                     </div>
 
+                    {dryRun && (
+                      <div>
+                        <div className="text-[var(--text-muted)]">候选测算 Token</div>
+                        <div className="mt-0.5 text-[var(--status-warn)]">
+                          {formatExactTokens(candidateTokens)} tok
+                        </div>
+                      </div>
+                    )}
+                    {typeof metering.upstream_prompt_tokens === 'number' && metering.upstream_prompt_tokens > 0 && (
+                      <div>
+                        <div className="text-[var(--text-muted)]">上游实报 Prompt</div>
+                        <div className="mt-0.5 text-[var(--accent-cyan)]">
+                          {formatExactTokens(metering.upstream_prompt_tokens)} tok
+                        </div>
+                      </div>
+                    )}
                     <div>
                       <div className="text-[var(--text-muted)]">编译模型消耗</div>
                       <div className="mt-0.5 text-[var(--text-secondary)]">
@@ -607,16 +873,54 @@ export default function RequestInspectorDrawer({
                     </div>
                   </div>
 
+                  {/* R2-P2-03 Granular Metering Quality Breakdown */}
+                  {metering.metering_quality && (
+                    <div
+                      data-testid="inspector-metering-quality"
+                      className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-3 text-xs space-y-2"
+                    >
+                      <div className="font-semibold text-[var(--text-primary)]">计量来源质量 (MeteringQuality)</div>
+                      <div className="grid grid-cols-2 gap-2 font-mono sm:grid-cols-4">
+                        <div>
+                          <div className="text-[var(--text-muted)]">原文计量</div>
+                          <div className="mt-0.5 text-[var(--text-primary)]">
+                            {formatMeteringTokenSource(metering.metering_quality.original)}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[var(--text-muted)]">发送计量</div>
+                          <div className="mt-0.5 text-[var(--text-primary)]">
+                            {formatMeteringTokenSource(metering.metering_quality.sent)}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[var(--text-muted)]">节省推算</div>
+                          <div className="mt-0.5 text-[var(--text-secondary)]">
+                            {formatMeteringSavingsSource(metering.metering_quality.savings)}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[var(--text-muted)]">费率来源</div>
+                          <div className="mt-0.5 text-[var(--text-secondary)]">
+                            {formatMeteringPricingSource(metering.metering_quality.pricing)}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Request-time Cost & Pricing Snapshot */}
-                  <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] p-3 font-mono text-xs tabular-nums space-y-2">
+                  <div className="space-y-2 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] p-3 font-mono text-xs tabular-nums">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-semibold text-[var(--text-primary)]">请求时刻价格快照与净成本</span>
                       <span className="text-[var(--text-muted)]">{precisionInfo.description}</span>
                     </div>
                     <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                       <div>
-                        <div className="text-[var(--text-muted)]">代理毛节省</div>
-                        <div className="mt-0.5 text-[var(--status-ok)]">
+                        <div className="text-[var(--text-muted)]">
+                          {dryRun ? '潜在毛节省' : '代理毛节省'}
+                        </div>
+                        <div className={`mt-0.5 ${dryRun ? 'text-[var(--status-warn)]' : 'text-[var(--status-ok)]'}`}>
                           {formatSignedUsd(metering.gross_saved_usd)}
                         </div>
                       </div>
@@ -633,10 +937,16 @@ export default function RequestInspectorDrawer({
                         </div>
                       </div>
                       <div>
-                        <div className="text-[var(--text-muted)]">本请求净节省</div>
+                        <div className="text-[var(--text-muted)]">
+                          {dryRun ? '潜在净节省' : '本请求净节省'}
+                        </div>
                         <div
                           className={`mt-0.5 font-semibold ${
-                            metering.net_saved_usd < 0 ? 'text-[var(--status-error)]' : 'text-[var(--status-ok)]'
+                            dryRun
+                              ? 'text-[var(--status-warn)]'
+                              : metering.net_saved_usd < 0
+                                ? 'text-[var(--status-error)]'
+                                : 'text-[var(--status-ok)]'
                           }`}
                         >
                           {formatSignedUsd(metering.net_saved_usd)}

@@ -27,6 +27,7 @@ import { useOptionalDrafts } from '../../runtime/DraftsContext';
 import { useLowPower } from '../../runtime/LowPowerContext';
 import { RuntimeProvider, useRuntime } from '../../runtime/RuntimeContext';
 import OfflineBanner from '../../shared/components/OfflineBanner';
+import PersistenceHealthBanner from '../../shared/components/PersistenceHealthBanner';
 import { formatClockTime } from '../../shared/formatting/tokens';
 import Button from '../ui/Button';
 import StatusTag from '../ui/StatusTag';
@@ -808,6 +809,8 @@ function AppShellInner({ activeTab, onTabChange, onOpenShortcuts, children }: Ap
 
         {/* P1-02 Authoritative Offline Banner */}
         <OfflineBanner />
+        {/* R2-P2-10 Persistence Health Alert */}
+        <PersistenceHealthBanner />
 
         <main className="relative mx-auto w-full max-w-[1440px] flex-1 px-4 py-4">
           <div
