@@ -50,15 +50,17 @@ type PairedArmComparison struct {
 	CandidateWilsonCI95      *ConfidenceInterval95      `json:"candidate_wilson_ci_95,omitempty"`
 	SuccessDeltaCI95         *ConfidenceInterval95      `json:"success_delta_ci_95,omitempty"`
 	RegressionRateCI95       *ConfidenceInterval95      `json:"regression_rate_ci_95,omitempty"`
-	NetCostDeltaUSD          float64                    `json:"net_cost_delta_usd"`
-	NetSavingsUSD            float64                    `json:"net_savings_usd"`
-	GrossUpstreamSavingsUSD  float64                    `json:"gross_upstream_savings_usd"`
-	OperatingCostObserved    bool                       `json:"operating_cost_observed"`
-	GrossUpstreamSavingsOnly bool                       `json:"gross_upstream_savings_only,omitempty"`
-	InfrastructureErrorCases int                        `json:"infrastructure_error_cases"`
-	TokenSavingsRate         float64                    `json:"token_savings_rate"`
-	UnobservableCases        int                        `json:"unobservable_cases"`
-	ByScenario               []PairedScenarioComparison `json:"by_scenario"`
+	NetCostDeltaUSD             float64                    `json:"net_cost_delta_usd"`
+	NetSavingsUSD               float64                    `json:"net_savings_usd"`
+	GrossUpstreamSavingsUSD     float64                    `json:"gross_upstream_savings_usd"`
+	OperatingCostObserved       bool                       `json:"operating_cost_observed"`
+	OperatingCostBasis          string                     `json:"operating_cost_basis,omitempty"`
+	ArmResidualOperatingCostUSD float64                    `json:"arm_residual_operating_cost_usd,omitempty"`
+	GrossUpstreamSavingsOnly    bool                       `json:"gross_upstream_savings_only,omitempty"`
+	InfrastructureErrorCases    int                        `json:"infrastructure_error_cases"`
+	TokenSavingsRate            float64                    `json:"token_savings_rate"`
+	UnobservableCases           int                        `json:"unobservable_cases"`
+	ByScenario                  []PairedScenarioComparison `json:"by_scenario"`
 }
 
 type pairedArmIntersection struct {
@@ -79,12 +81,14 @@ func obsUpstreamCostUSD(obs BenchmarkArmObservation, pricing BenchmarkPricing) f
 }
 
 func obsOperatingCostUSD(obs BenchmarkArmObservation, pricing BenchmarkPricing) (compUSD, valUSD float64) {
-	if obs.ObservedCompilerCostUSD > 0 {
+	// R4-P2-10: Respect explicit observed $0.00 cost (ObservedCompilerCostKnown) without
+	// overwriting it with paid default benchmark rates.
+	if obs.ObservedCompilerCostKnown || obs.ObservedCompilerCostUSD > 0 {
 		compUSD = obs.ObservedCompilerCostUSD
 	} else {
 		compUSD = (float64(obs.CompilerInputTokens)*pricing.CompilerInputUSDPer1M + float64(obs.CompilerOutputTokens)*pricing.CompilerOutputUSDPer1M) / 1e6
 	}
-	if obs.ObservedValidatorCostUSD > 0 {
+	if obs.ObservedValidatorCostKnown || obs.ObservedValidatorCostUSD > 0 {
 		valUSD = obs.ObservedValidatorCostUSD
 	} else {
 		valUSD = (float64(obs.ValidatorInputTokens)*pricing.ValidatorInputUSDPer1M + float64(obs.ValidatorOutputTokens)*pricing.ValidatorOutputUSDPer1M) / 1e6
@@ -241,6 +245,7 @@ func ComputePairedArmComparison(observations []BenchmarkCaseObservation, baselin
 		bothPass, aPassDFail, aFailDPass, bothFail int
 		unobservableCases                          int
 		infraErrorCases                            int
+		observedCandCount                          int
 		pairedCostBase, pairedCostCand             float64
 		pairedUpBase, pairedUpCand                 float64
 		pairedOrigTok, pairedEffTok                int64
@@ -265,6 +270,9 @@ func ComputePairedArmComparison(observations []BenchmarkCaseObservation, baselin
 		}
 		if !isCompletedArmObservation(obsBase, okBase) || !isCompletedArmObservation(obsCand, okCand) {
 			continue
+		}
+		if obsCand.OperatingCostObserved {
+			observedCandCount++
 		}
 
 		sc := scMap[row.Scenario]
@@ -309,6 +317,7 @@ func ComputePairedArmComparison(observations []BenchmarkCaseObservation, baselin
 	}
 
 	pairedCases := bothPass + aPassDFail + aFailDPass + bothFail
+	allObserved := pairedCases > 0 && observedCandCount == pairedCases
 	comp := &PairedArmComparison{
 		BaselineArm:              baselineArm,
 		CandidateArm:             candidateArm,
@@ -320,9 +329,12 @@ func ComputePairedArmComparison(observations []BenchmarkCaseObservation, baselin
 		AFailDPass:               aFailDPass,
 		BothFail:                 bothFail,
 		RegressionCount:          aPassDFail,
-		OperatingCostObserved:    true,
+		OperatingCostObserved:    allObserved,
 		InfrastructureErrorCases: infraErrorCases,
 		UnobservableCases:        unobservableCases,
+	}
+	if allObserved {
+		comp.OperatingCostBasis = OperatingCostBasisRequestLedger
 	}
 	if totalCases > 0 {
 		comp.PairedCoverageRate = roundRate(float64(pairedCases) / float64(totalCases))

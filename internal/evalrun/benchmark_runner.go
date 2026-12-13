@@ -19,6 +19,13 @@ import (
 const (
 	SemanticModeOfflineRubricOnly = "offline_rubric_only"
 	SemanticModeLiveUpstreamModel = "live_upstream_model_evaluated"
+
+	// OperatingCostBasis values disclose the provenance of Babel operating spend (R4-P2-09).
+	OperatingCostBasisOfflineSimulated = "offline_simulated"
+	OperatingCostBasisRequestLedger    = "request_ledger"
+	OperatingCostBasisSessionDelta     = "session_delta"
+	OperatingCostBasisMixedEstimate    = "mixed_estimate"
+	OperatingCostBasisUnavailable      = "unavailable"
 )
 
 // BenchmarkArmNames maps arm letters to canonical arm identifiers.
@@ -128,7 +135,17 @@ type BenchmarkArmMetrics struct {
 	AsyncWarmupValidatorOutputTokens int64   `json:"async_warmup_validator_output_tokens,omitempty"`
 	AsyncWarmupOperatingCostUSD      float64 `json:"async_warmup_operating_cost_usd,omitempty"`
 
+	// Arm-level unattributed session-delta residual (R4-P2-11: kept at arm level, never smeared per case).
+	ArmResidualCompilerInputTokens   int64   `json:"arm_residual_compiler_input_tokens,omitempty"`
+	ArmResidualCompilerOutputTokens  int64   `json:"arm_residual_compiler_output_tokens,omitempty"`
+	ArmResidualValidatorInputTokens  int64   `json:"arm_residual_validator_input_tokens,omitempty"`
+	ArmResidualValidatorOutputTokens int64   `json:"arm_residual_validator_output_tokens,omitempty"`
+	ArmResidualCompilerCostUSD       float64 `json:"arm_residual_compiler_cost_usd,omitempty"`
+	ArmResidualValidatorCostUSD      float64 `json:"arm_residual_validator_cost_usd,omitempty"`
+	ArmResidualCostDisclosure        string  `json:"arm_residual_cost_disclosure,omitempty"`
+
 	OperatingCostObserved    bool    `json:"operating_cost_observed"`
+	OperatingCostBasis       string  `json:"operating_cost_basis,omitempty"`
 	GrossUpstreamSavingsOnly bool    `json:"gross_upstream_savings_only,omitempty"`
 	UpstreamInputCostUSD     float64 `json:"upstream_input_cost_usd"`
 	CompilerCostUSD          float64 `json:"compiler_cost_usd"`
@@ -212,19 +229,24 @@ type BenchmarkRunSummary struct {
 	SemanticFidelityMode  string                         `json:"semantic_fidelity_mode"`
 	LiveSemanticEvaluated bool                           `json:"live_semantic_evaluated"`
 	ExecutionDisclaimer   string                         `json:"execution_disclaimer"`
-	TokenEncoding         string                         `json:"token_encoding"`
-	PricingSnapshot       BenchmarkPricing               `json:"pricing_snapshot"`
-	HumanReviewCoverage   BenchmarkReviewSummary         `json:"human_review_coverage"`
-	CasesTotal            int                            `json:"cases_total"`
-	ArmsRequested         []string                       `json:"arms_requested"`
-	NetworkRequests       int64                          `json:"network_requests"`
-	SkippedByBudget       int64                          `json:"skipped_by_budget"`
-	ElapsedSeconds        float64                        `json:"elapsed_seconds"`
-	Arms                  map[string]BenchmarkArmMetrics `json:"arms"`
-	PairedAD              *PairedArmComparison           `json:"paired_a_vs_d,omitempty"`
-	ProxyE2E              *BenchmarkProxyE2ESummary      `json:"proxy_e2e,omitempty"`
-	ByScenario            []BenchmarkScenarioBreakdown   `json:"by_scenario"`
-	RegressionGates       *BenchmarkGateReport           `json:"regression_gates,omitempty"`
+	TokenEncoding          string                         `json:"token_encoding"`
+	PricingSnapshot        BenchmarkPricing               `json:"pricing_snapshot"`
+	OperatingCostObserved  bool                           `json:"operating_cost_observed"`
+	OperatingCostBasis     string                         `json:"operating_cost_basis,omitempty"`
+	HumanReviewCoverage    BenchmarkReviewSummary         `json:"human_review_coverage"`
+	CasesTotal             int                            `json:"cases_total"`
+	ArmsRequested          []string                       `json:"arms_requested"`
+	NetworkRequests        int64                          `json:"network_requests"`
+	WorkloadHTTPRequests   int64                          `json:"workload_http_requests"`
+	ManagementHTTPRequests int64                          `json:"management_http_requests"`
+	TotalHTTPRequests      int64                          `json:"total_http_requests"`
+	SkippedByBudget        int64                          `json:"skipped_by_budget"`
+	ElapsedSeconds         float64                        `json:"elapsed_seconds"`
+	Arms                   map[string]BenchmarkArmMetrics `json:"arms"`
+	PairedAD               *PairedArmComparison           `json:"paired_a_vs_d,omitempty"`
+	ProxyE2E               *BenchmarkProxyE2ESummary      `json:"proxy_e2e,omitempty"`
+	ByScenario             []BenchmarkScenarioBreakdown   `json:"by_scenario"`
+	RegressionGates        *BenchmarkGateReport           `json:"regression_gates,omitempty"`
 }
 
 // BenchmarkCaseObservation is one streamed JSONL row recording all arms for one case.
@@ -241,67 +263,72 @@ type BenchmarkCaseObservation struct {
 }
 
 type BenchmarkArmObservation struct {
-	Arm                       string       `json:"arm"`
-	ArmName                   string       `json:"arm_name"`
-	OriginalTokens            int          `json:"original_tokens"`
-	EffectiveTokens           int          `json:"effective_tokens"`
-	SavedTokens               int          `json:"saved_tokens"`
-	TokenBasis                string       `json:"token_basis,omitempty"`
-	CompilerInputTokens       int          `json:"compiler_input_tokens"`
-	CompilerOutputTokens      int          `json:"compiler_output_tokens"`
-	ValidatorInputTokens      int          `json:"validator_input_tokens"`
-	ValidatorOutputTokens     int          `json:"validator_output_tokens"`
-	ObservedCompilerCostUSD   float64      `json:"observed_compiler_cost_usd,omitempty"`
-	ObservedValidatorCostUSD  float64      `json:"observed_validator_cost_usd,omitempty"`
-	OperatingCostObserved     bool         `json:"operating_cost_observed,omitempty"`
-	ExtraLatencyMS            float64      `json:"extra_latency_ms"`
-	Adopted                   bool         `json:"adopted"`
-	Fallback                  bool         `json:"fallback"`
-	FallbackReason            string       `json:"fallback_reason,omitempty"`
-	StrategyDetail            string       `json:"strategy_detail,omitempty"`
-	ObservedStrategy          string       `json:"observed_strategy,omitempty"`
-	ObservedCompressionSource string       `json:"observed_compression_source,omitempty"`
-	CacheHit                  bool         `json:"cache_hit,omitempty"`
-	ProxyRequestID            string       `json:"proxy_request_id,omitempty"`
-	ProxyProtocol             string       `json:"proxy_protocol,omitempty"`
-	ProxyPath                 string       `json:"proxy_path,omitempty"`
-	ProxyStatus               string       `json:"proxy_status,omitempty"`
-	Streamed                  bool         `json:"streamed,omitempty"`
-	Error                     string       `json:"error,omitempty"`
-	SkippedByBudget           bool         `json:"skipped_by_budget,omitempty"`
-	Grade                     CaseArmGrade `json:"grade"`
+	Arm                        string       `json:"arm"`
+	ArmName                    string       `json:"arm_name"`
+	OriginalTokens             int          `json:"original_tokens"`
+	EffectiveTokens            int          `json:"effective_tokens"`
+	SavedTokens                int          `json:"saved_tokens"`
+	TokenBasis                 string       `json:"token_basis,omitempty"`
+	CompilerInputTokens        int          `json:"compiler_input_tokens"`
+	CompilerOutputTokens       int          `json:"compiler_output_tokens"`
+	ValidatorInputTokens       int          `json:"validator_input_tokens"`
+	ValidatorOutputTokens      int          `json:"validator_output_tokens"`
+	ObservedCompilerCostUSD    float64      `json:"observed_compiler_cost_usd,omitempty"`
+	ObservedCompilerCostKnown  bool         `json:"observed_compiler_cost_known,omitempty"`
+	ObservedValidatorCostUSD   float64      `json:"observed_validator_cost_usd,omitempty"`
+	ObservedValidatorCostKnown bool         `json:"observed_validator_cost_known,omitempty"`
+	OperatingCostObserved      bool         `json:"operating_cost_observed,omitempty"`
+	OperatingCostBasis         string       `json:"operating_cost_basis,omitempty"`
+	ExtraLatencyMS             float64      `json:"extra_latency_ms"`
+	Adopted                    bool         `json:"adopted"`
+	Fallback                   bool         `json:"fallback"`
+	FallbackReason             string       `json:"fallback_reason,omitempty"`
+	StrategyDetail             string       `json:"strategy_detail,omitempty"`
+	ObservedStrategy           string       `json:"observed_strategy,omitempty"`
+	ObservedCompressionSource  string       `json:"observed_compression_source,omitempty"`
+	CacheHit                   bool         `json:"cache_hit,omitempty"`
+	ProxyRequestID             string       `json:"proxy_request_id,omitempty"`
+	ProxyProtocol              string       `json:"proxy_protocol,omitempty"`
+	ProxyPath                  string       `json:"proxy_path,omitempty"`
+	ProxyStatus                string       `json:"proxy_status,omitempty"`
+	Streamed                   bool         `json:"streamed,omitempty"`
+	Error                      string       `json:"error,omitempty"`
+	SkippedByBudget            bool         `json:"skipped_by_budget,omitempty"`
+	Grade                      CaseArmGrade `json:"grade"`
 }
 
 type benchmarkOptions struct {
-	dataset           string
-	mode              string
-	goldenOnly        bool
-	armsRaw           string
-	scenarios         repeatedIDs
-	caseIDs           repeatedIDs
-	limit             int
-	tokenEncoding     string
-	format            string
-	output            string
-	markdownOut       string
-	verifyOnly        bool
-	enforceGates      bool
-	pricing           BenchmarkPricing
-	live              bool
-	endpoint          string
-	profile           string
-	localProfile      string
-	validationProfile string
-	readerProfile     string
-	validationMode    string
-	consumerEndpoint  string
-	consumerModel     string
-	consumerKeyEnv    string
-	proxyProtocol     string
-	stream            bool
-	concurrency       int
-	maxRequests       int
-	timeout           time.Duration
+	dataset                    string
+	mode                       string
+	goldenOnly                 bool
+	armsRaw                    string
+	scenarios                  repeatedIDs
+	caseIDs                    repeatedIDs
+	limit                      int
+	tokenEncoding              string
+	format                     string
+	output                     string
+	markdownOut                string
+	verifyOnly                 bool
+	enforceGates               bool
+	pricing                    BenchmarkPricing
+	live                       bool
+	endpoint                   string
+	profile                    string
+	localProfile               string
+	validationProfile          string
+	readerProfile              string
+	validationMode             string
+	consumerEndpoint           string
+	consumerModel              string
+	consumerKeyEnv             string
+	proxyProtocol              string
+	stream                     bool
+	allowRuntimePolicyMutation bool
+	isolateArmCache            bool
+	concurrency                int
+	maxRequests                int
+	timeout                    time.Duration
 }
 
 type armAccumulator struct {
@@ -345,6 +372,7 @@ type armAccumulator struct {
 	unpricedValidatorOutTokens int64
 	observedCompilerUSD        float64
 	observedValidatorUSD       float64
+	observedOperatingCases     int
 	latenciesMS                []float64
 	fallbackReasons            map[string]int
 	observedStrategies         map[string]int
@@ -398,13 +426,18 @@ func (a *armAccumulator) add(obs BenchmarkArmObservation) {
 	a.compilerOutTokens += int64(obs.CompilerOutputTokens)
 	a.validatorInTokens += int64(obs.ValidatorInputTokens)
 	a.validatorOutTokens += int64(obs.ValidatorOutputTokens)
-	if obs.ObservedCompilerCostUSD > 0 {
+	if obs.OperatingCostObserved {
+		a.observedOperatingCases++
+	}
+	// R4-P2-10: Respect explicit observed $0.00 cost (ObservedCompilerCostKnown) without
+	// falling back to paid benchmark default rates.
+	if obs.ObservedCompilerCostKnown || obs.ObservedCompilerCostUSD > 0 {
 		a.observedCompilerUSD += obs.ObservedCompilerCostUSD
 	} else {
 		a.unpricedCompilerInTokens += int64(obs.CompilerInputTokens)
 		a.unpricedCompilerOutTokens += int64(obs.CompilerOutputTokens)
 	}
-	if obs.ObservedValidatorCostUSD > 0 {
+	if obs.ObservedValidatorCostKnown || obs.ObservedValidatorCostUSD > 0 {
 		a.observedValidatorUSD += obs.ObservedValidatorCostUSD
 	} else {
 		a.unpricedValidatorInTokens += int64(obs.ValidatorInputTokens)
@@ -449,6 +482,17 @@ func (a *armAccumulator) add(obs BenchmarkArmObservation) {
 }
 
 func (a *armAccumulator) finalize(pricing BenchmarkPricing, expectedCases int, hasBaselineA bool, paired *pairedArmIntersection, isLiveOutput bool) BenchmarkArmMetrics {
+	opObserved := false
+	opBasis := OperatingCostBasisOfflineSimulated
+	if isLiveOutput {
+		if a.cases > 0 && a.observedOperatingCases == a.cases {
+			opObserved = true
+			opBasis = OperatingCostBasisRequestLedger
+		} else {
+			opObserved = false
+			opBasis = OperatingCostBasisMixedEstimate
+		}
+	}
 	m := BenchmarkArmMetrics{
 		Arm:                      a.arm,
 		ArmName:                  BenchmarkArmNames[a.arm],
@@ -467,7 +511,8 @@ func (a *armAccumulator) finalize(pricing BenchmarkPricing, expectedCases int, h
 		ContractSatisfied:        true,
 		Comparable:               true,
 		ComparabilityStatus:      "comparable",
-		OperatingCostObserved:    true,
+		OperatingCostObserved:    opObserved,
+		OperatingCostBasis:       opBasis,
 		TotalConstraints:         a.constraintsTotal,
 		ObservableConstraints:    a.constraintsObservable,
 		UnobservableConstraints:  a.constraintsUnobservable,
@@ -1372,29 +1417,58 @@ func buildBenchmarkSummary(
 	var pairedAD *PairedArmComparison
 	if hasA && hasD {
 		pairedAD = ComputePairedArmComparison(observations, "A", "D", pricing)
+		if !liveEvaluated {
+			pairedAD.OperatingCostObserved = false
+			pairedAD.OperatingCostBasis = OperatingCostBasisOfflineSimulated
+		} else if !pairedAD.OperatingCostObserved && pairedAD.OperatingCostBasis == "" {
+			pairedAD.OperatingCostBasis = OperatingCostBasisMixedEstimate
+		}
+	}
+
+	summaryOpObserved := false
+	summaryOpBasis := OperatingCostBasisOfflineSimulated
+	if liveEvaluated {
+		allObs := len(arms) > 0
+		for _, arm := range arms {
+			if !armMetrics[arm].OperatingCostObserved {
+				allObs = false
+				break
+			}
+		}
+		summaryOpObserved = allObs
+		if allObs {
+			summaryOpBasis = OperatingCostBasisRequestLedger
+		} else {
+			summaryOpBasis = OperatingCostBasisMixedEstimate
+		}
 	}
 
 	return BenchmarkRunSummary{
-		RecordType:            "summary",
-		Operation:             operation,
-		BenchmarkMode:         benchmarkMode,
-		GoldenOnly:            review.GoldenOnly,
-		DatasetVersion:        review.DatasetVersion,
-		DatasetSHA256:         review.DatasetSHA256,
-		SemanticFidelityMode:  semanticMode,
-		LiveSemanticEvaluated: liveEvaluated,
-		ExecutionDisclaimer:   disclaimer,
-		TokenEncoding:         encoding,
-		PricingSnapshot:       pricing,
-		HumanReviewCoverage:   review,
-		CasesTotal:            casesTotal,
-		ArmsRequested:         arms,
-		NetworkRequests:       netReqs,
-		SkippedByBudget:       skipped,
-		ElapsedSeconds:        elapsedSec,
-		Arms:                  armMetrics,
-		PairedAD:              pairedAD,
-		ByScenario:            byScenario,
+		RecordType:             "summary",
+		Operation:              operation,
+		BenchmarkMode:          benchmarkMode,
+		GoldenOnly:             review.GoldenOnly,
+		DatasetVersion:         review.DatasetVersion,
+		DatasetSHA256:          review.DatasetSHA256,
+		SemanticFidelityMode:   semanticMode,
+		LiveSemanticEvaluated:  liveEvaluated,
+		ExecutionDisclaimer:    disclaimer,
+		TokenEncoding:          encoding,
+		PricingSnapshot:        pricing,
+		OperatingCostObserved:  summaryOpObserved,
+		OperatingCostBasis:     summaryOpBasis,
+		HumanReviewCoverage:    review,
+		CasesTotal:             casesTotal,
+		ArmsRequested:          arms,
+		NetworkRequests:        netReqs,
+		WorkloadHTTPRequests:   netReqs,
+		ManagementHTTPRequests: 0,
+		TotalHTTPRequests:      netReqs,
+		SkippedByBudget:        skipped,
+		ElapsedSeconds:         elapsedSec,
+		Arms:                   armMetrics,
+		PairedAD:               pairedAD,
+		ByScenario:             byScenario,
 	}
 }
 
@@ -1558,9 +1632,22 @@ func FormatBenchmarkMarkdown(s BenchmarkRunSummary) string {
 			g.HumanReviewed, g.TotalCases, g.HumanCoverageRate*100, g.PendingHumanReview, g.NeedsRevision)
 	}
 	fmt.Fprintf(&sb, "- **Dataset SHA-256**: `%s`\n", s.DatasetSHA256)
-	fmt.Fprintf(&sb, "- **Token Encoding**: `%s` | **Cases Evaluated**: `%d` | **Network Requests**: `%d` | **Skipped by Budget**: `%d`\n",
-		s.TokenEncoding, s.CasesTotal, s.NetworkRequests, s.SkippedByBudget)
+	fmt.Fprintf(&sb, "- **Operating Cost Provenance**: `operating_cost_observed=%t` (`operating_cost_basis=%s`)\n", s.OperatingCostObserved, s.OperatingCostBasis)
+	totalHTTP := s.TotalHTTPRequests
+	if totalHTTP == 0 {
+		totalHTTP = s.WorkloadHTTPRequests + s.ManagementHTTPRequests
+	}
+	workloadHTTP := s.WorkloadHTTPRequests
+	if workloadHTTP == 0 && s.NetworkRequests > 0 {
+		workloadHTTP = s.NetworkRequests
+	}
+	fmt.Fprintf(&sb, "- **Token Encoding**: `%s` | **Cases Evaluated**: `%d` | **Workload HTTP Requests**: `%d` | **Management HTTP Requests**: `%d` | **Total HTTP Requests**: `%d` | **Skipped by Budget**: `%d`\n",
+		s.TokenEncoding, s.CasesTotal, workloadHTTP, s.ManagementHTTPRequests, totalHTTP, s.SkippedByBudget)
 	fmt.Fprintf(&sb, "- **Disclaimer**: %s\n\n", s.ExecutionDisclaimer)
+
+	isGrossOnlyArm := func(m BenchmarkArmMetrics) bool {
+		return m.GrossUpstreamSavingsOnly || m.OperatingCostBasis == OperatingCostBasisUnavailable
+	}
 
 	sb.WriteString("## 1. Four-Arm Comparison (All 9 Section 5.2 Metrics)\n\n")
 	sb.WriteString("| Arm | Strategy | Completed / Paired | Task Success | Output Compliance | Prompt Lit / Num | Tool Acc | Param Acc | Format Acc | Token Savings | Extra Latency (mean / p50 / p95) | Net Cost (USD) | Paired Net Δ vs A | Fallback Rate |\n")
@@ -1592,7 +1679,7 @@ func FormatBenchmarkMarkdown(s BenchmarkRunSummary) string {
 		}
 		netCostCol := fmt.Sprintf("$%.4f", m.NetCostUSD)
 		netDeltaCol := fmt.Sprintf("%+.4f", m.NetCostDeltaUSD)
-		if !m.OperatingCostObserved || m.GrossUpstreamSavingsOnly {
+		if isGrossOnlyArm(m) {
 			netCostCol = "N/A (gross only)"
 			netDeltaCol = fmt.Sprintf("N/A (gross -$%.4f)", m.GrossUpstreamSavingsUSD)
 		}
@@ -1623,7 +1710,7 @@ func FormatBenchmarkMarkdown(s BenchmarkRunSummary) string {
 		valUSD := fmt.Sprintf("$%.4f", m.ValidatorCostUSD)
 		netUSD := fmt.Sprintf("$%.4f", m.NetCostUSD)
 		netPct := fmt.Sprintf("%.2f%%", m.NetSavingsRate*100)
-		if !m.OperatingCostObserved || m.GrossUpstreamSavingsOnly {
+		if isGrossOnlyArm(m) {
 			compUSD = "N/A"
 			valUSD = "N/A"
 			netUSD = "N/A (gross only)"
@@ -1649,7 +1736,7 @@ func FormatBenchmarkMarkdown(s BenchmarkRunSummary) string {
 		fmt.Fprintf(&sb, "| `%s` | %d |", sc.Scenario, sc.Cases)
 		for _, arm := range s.ArmsRequested {
 			m := sc.Arms[arm]
-			if !m.OperatingCostObserved || m.GrossUpstreamSavingsOnly {
+			if isGrossOnlyArm(m) {
 				fmt.Fprintf(&sb, " %.1f%% / N/A |", m.TokenSavingsRate*100)
 			} else {
 				fmt.Fprintf(&sb, " %.1f%% / %+.4f |", m.TokenSavingsRate*100, m.NetCostDeltaUSD)
@@ -1665,8 +1752,10 @@ func FormatBenchmarkMarkdown(s BenchmarkRunSummary) string {
 		sectionNum++
 		fmt.Fprintf(&sb, "- **Paired Coverage**: `%d / %d` (`%.1f%%`, complete=`%t`, excluded_infra_errors=`%d`)\n",
 			p.PairedCases, p.TotalCases, p.PairedCoverageRate*100, p.Complete, p.InfrastructureErrorCases)
-		if !p.OperatingCostObserved || p.GrossUpstreamSavingsOnly {
-			fmt.Fprintf(&sb, "- **Cost Accounting**: `operating_cost_observed=false` (`gross_upstream_savings_only=true`, gross upstream savings=`$%.4f`; net cost unavailable)\n", p.GrossUpstreamSavingsUSD)
+		if p.GrossUpstreamSavingsOnly || p.OperatingCostBasis == OperatingCostBasisUnavailable {
+			fmt.Fprintf(&sb, "- **Cost Accounting**: `operating_cost_observed=false` (`operating_cost_basis=%s`, `gross_upstream_savings_only=true`, gross upstream savings=`$%.4f`; net cost unavailable)\n", p.OperatingCostBasis, p.GrossUpstreamSavingsUSD)
+		} else if p.OperatingCostBasis != "" {
+			fmt.Fprintf(&sb, "- **Cost Accounting**: `operating_cost_observed=%t` (`operating_cost_basis=%s`, arm_residual_operating_cost_usd=`$%.6f`)\n", p.OperatingCostObserved, p.OperatingCostBasis, p.ArmResidualOperatingCostUSD)
 		}
 		fmt.Fprintf(&sb, "- **Confusion Matrix**: `both_pass=%d` | `a_pass_d_fail (regressions)=%d` | `a_fail_d_pass=%d` | `both_fail=%d`\n",
 			p.BothPass, p.APassDFail, p.AFailDPass, p.BothFail)
@@ -1692,12 +1781,18 @@ func FormatBenchmarkMarkdown(s BenchmarkRunSummary) string {
 	if s.ProxyE2E != nil {
 		fmt.Fprintf(&sb, "\n## %d. Proxy End-to-End Summary\n\n", sectionNum)
 		sectionNum++
+		if s.ProxyE2E.ExperimentalCondition != "" {
+			fmt.Fprintf(&sb, "- **Experimental Condition**: `%s` (`cache_isolated_between_arms=%t`)\n",
+				s.ProxyE2E.ExperimentalCondition, s.ProxyE2E.CacheIsolatedBetweenArms)
+		}
 		fmt.Fprintf(&sb, "- **Protocols Routed**: `openai=%d`, `anthropic=%d`, `responses=%d`\n",
 			s.ProxyE2E.ProtocolsRouted["openai"], s.ProxyE2E.ProtocolsRouted["anthropic"], s.ProxyE2E.ProtocolsRouted["responses"])
 		fmt.Fprintf(&sb, "- **Streaming Requested**: `%t` (`stream_responses=%d`) | **Tool History Cases**: `%d` | **Cache Prefix Checks**: `%d`\n",
 			s.ProxyE2E.StreamRequested, s.ProxyE2E.StreamResponses, s.ProxyE2E.ToolHistoryCases, s.ProxyE2E.CachePrefixGuardChecked)
-		fmt.Fprintf(&sb, "- **Operating Cost Observed**: `%t` (`gross_upstream_savings_only=%t`)\n",
-			s.ProxyE2E.OperatingCostObserved, s.ProxyE2E.GrossUpstreamSavingsOnly)
+		fmt.Fprintf(&sb, "- **HTTP Request Accounting**: `workload_http_requests=%d`, `management_http_requests=%d`, `total_http_requests=%d`\n",
+			s.ProxyE2E.WorkloadHTTPRequests, s.ProxyE2E.ManagementHTTPRequests, s.ProxyE2E.TotalHTTPRequests)
+		fmt.Fprintf(&sb, "- **Operating Cost Observed**: `%t` (`operating_cost_basis=%s`, `gross_upstream_savings_only=%t`)\n",
+			s.ProxyE2E.OperatingCostObserved, s.ProxyE2E.OperatingCostBasis, s.ProxyE2E.GrossUpstreamSavingsOnly)
 		if len(s.ProxyE2E.ArmContracts) > 0 {
 			sb.WriteString("\n| Arm | Required Contract | Profile / Preset | Operating Cost Source | Observed Strategies | Comparability |\n")
 			sb.WriteString("| --- | --- | --- | --- | --- | --- |\n")
@@ -2007,8 +2102,10 @@ func benchmarkMainCLI(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&o.consumerKeyEnv, "consumer-key-env", "", "env var name holding upstream API key (required for --live)")
 	fs.StringVar(&o.proxyProtocol, "proxy-protocol", "auto", "proxy-e2e wire protocol: auto, openai, anthropic, or responses")
 	fs.BoolVar(&o.stream, "stream", false, "enable SSE streaming requests in --mode proxy-e2e")
+	fs.BoolVar(&o.allowRuntimePolicyMutation, "allow-runtime-policy-mutation", false, "explicitly opt in to mutating live Babel global runtime policy (async_warmup/local_fast_path) during proxy-e2e Arm C/D isolation; refused by default to protect shared instances")
+	fs.BoolVar(&o.isolateArmCache, "isolate-arm-cache", false, "clear Babel runtime caches via POST /api/config clear_cache before arms B/C/D for cold_isolated comparison (mutates server cache; use only on dedicated benchmark instances)")
 	fs.IntVar(&o.concurrency, "concurrency", 1, "concurrent case workers for --live (1..8)")
-	fs.IntVar(&o.maxRequests, "max-requests", 0, "explicit hard HTTP request budget (required for --live)")
+	fs.IntVar(&o.maxRequests, "max-requests", 0, "explicit workload HTTP request budget for benchmark proxy/model calls (required for --live; excludes management /healthz, /api/config, /api/logs, /api/ledger polls and downstream model calls)")
 	seconds := fs.Float64("timeout", 60, "HTTP request timeout in seconds")
 
 	if err := fs.Parse(args); err != nil {
@@ -2167,7 +2264,7 @@ func benchmarkMainCLI(args []string, stdout, stderr io.Writer) int {
 
 	var summary BenchmarkRunSummary
 	if !o.live {
-		for _, k := range []string{"endpoint", "profile", "local-profile", "validation-profile", "reader-profile", "consumer-endpoint", "consumer-model", "consumer-key-env", "max-requests"} {
+		for _, k := range []string{"endpoint", "profile", "local-profile", "validation-profile", "reader-profile", "consumer-endpoint", "consumer-model", "consumer-key-env", "max-requests", "allow-runtime-policy-mutation", "isolate-arm-cache"} {
 			if provided[k] {
 				return fail(fmt.Errorf("network/model option --%s requires explicit --live", k))
 			}

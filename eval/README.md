@@ -264,9 +264,12 @@ go run ./cmd/babel-eval proxy-replay --live --mock-upstream \
 汇总与分场景输出全部 9 项指标：`task_success_rate`、`constraint_adherence_rate`、`tool_selection_accuracy`、`parameter_accuracy`、`output_format_accuracy`、`token_savings_rate`、`extra_latency_ms`（mean / p50 / p95 / max）、`net_cost_usd`（含编译器/校验器费用及相对 Arm A 的 `net_cost_delta_usd`）与 `fallback_rate`，并独立区分五类样本计数（`attempted_cases`、`completed_ok_cases`、`model_task_failed_cases`、`infrastructure_error_cases`、`skipped_by_budget_cases`）。传输或代理基础设施异常（`error != ""`）会从语义混淆矩阵与配对成本对比中剔除，同时继续让在线运行返回退出码 `2`。
 
 在 `--live --mode proxy-e2e` 下：
-- 各臂按隔离阶段顺序（`A → B → C → D`）执行，臂间等待后台预热队列排空（`/healthz` `proxy_speed.warmup_in_flight == 0 && warmup_queue_depth == 0`），避免跨臂缓存与异步开销串扰。
-- 每臂输出 `observed_strategy_distribution`、`contract_satisfied`、`comparable` 与 `comparability_status`（`comparable` / `non_comparable`）；若目标执行契约未建立（如 `--local-profile` 非 `local_only`、缺少编译模型或策略不匹配），明确标记为 `non_comparable` 并给出原因。
-- 通过 `X-Babel-Request-Id` + `GET /api/ledger?request_id=<id>` 及臂级 `/healthz` 增量归因真实编译器/校验器与异步预热开销，并使用全请求口径 `X-Babel-Request-Original-Tokens`（绝不混用局部采纳块计数 `X-Babel-Original-Tokens`）；若运行环境无法观测 Babel 运营成本，显式标记 `operating_cost_observed: false`（`gross_upstream_savings_only: true`），仅报告上游毛节省并自动禁用在线净成本门禁。
+- 各臂按隔离阶段顺序（`A → B → C → D`）执行，每臂执行前后均强制检查后台预热排空边界（优先使用原子 `/healthz` `proxy_speed.warmup_outstanding == 0`，兼容旧服务端 `warmup_in_flight`/`warmup_queue_depth`），任一排空超时均会使该臂标为 `non_comparable`。
+- **共享实例安全保护（默认只读策略）**：修改运行中代理的全局策略（如 Arm C 临时关闭 `async_warmup`/`local_fast_path`）默认被拒绝；仅当显式传入 `--allow-runtime-policy-mutation` 且观测到原始运行策略与 `policy_revision` 时才允许临时切换，并在臂结束及异常退出时携带 `expected_policy_revision` 执行 CAS 恢复（若并发操作者已更新策略返回 `409 Conflict` 或版本漂移，绝不覆盖新配置并明确报错退出；若恢复失败则整次基准返回失败）。
+- **实验条件与缓存隔离**：显式披露 `experimental_condition`（`cold_isolated` / `warm_independently_primed` / `warm_shared_cache`）。传入 `--isolate-arm-cache` 会在非基线臂前调用 `POST /api/config {"action":"clear_cache"}` 实现 `cold_isolated`；默认不清空服务端缓存并如实披露 `warm_shared_cache`。Arm D 可比性同时要求 `proxy_mode == "active"`、已确认的 `balanced` 异步策略及完整的前后排空边界。
+- **诚实成本口径与臂级残差**：所有汇总显式区分 `operating_cost_observed` 与 `operating_cost_basis`（`offline_simulated` / `request_ledger` / `session_delta` / `mixed_estimate` / `unavailable`）；离线确定性评测始终报告 `operating_cost_observed: false` 与 `operating_cost_basis: "offline_simulated"`。在线模式明确区分“实测 `$0.00` 本地免费模型”（保留 `$0.00`）与“价格未知”（不标记已观测）；异步预热费用优先按源 `request_id` 归因至触发案例，无法归因的会话级残差仅在臂级汇总（`arm_residual_compiler_cost_usd` / `arm_residual_validator_cost_usd`）披露，绝不按案例均摊。
+- **工作负载 vs 管理请求计数**：`--max-requests` 仅限制基准**工作负载 HTTP 请求预算**（不含 `/healthz`、`/api/config`、`/api/logs`、`/api/ledger` 管理轮询，也不限制下游编译/校验模型调用次数）；汇总同时单独报告 `workload_http_requests`、`management_http_requests` 与 `total_http_requests`。
+- **流式与账本错误剔除**：SSE 解析覆盖 OpenAI Chat、OpenAI Responses（`response.failed`/`response.incomplete`/`error`）与 Anthropic（`error`）帧及 JSON/扫描错误，即使此前已收到部分文本增量也会标记为基础设施错误；关联账本终态为 `upstream_error` 或 `canceled` 的请求同样剔除出配对统计。
 
 ### 常用命令
 
