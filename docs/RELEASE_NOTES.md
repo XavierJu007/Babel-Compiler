@@ -1,6 +1,6 @@
-# Babel-Compiler Release Notes & Upgrade Guide (Unreleased Draft)
+# Babel-Compiler Release Notes & Upgrade Guide (`v2.1.0`)
 
-> **Release status**: `VERSION` remains **`v1.8.0`** (the latest published GitHub release and synchronized Homebrew/Scoop manifest version). The current `main` branch contains post-`v1.8.0` development milestones (v1.8.1–v2.2.0 planned improvements) that have **not** been tagged or published as a new release yet. Do not treat this draft as an already-published tag until an explicit `VERSION` bump and gated release run complete.
+> **Release status**: `VERSION` is **`v2.1.0`**. See `.github/RELEASE_NOTES.md` for the published release summary and binary download table.
 
 ---
 
