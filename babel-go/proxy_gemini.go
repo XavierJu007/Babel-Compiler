@@ -293,7 +293,12 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 		}
 
 		if tools, ok := payload["tools"].([]any); ok {
-			collectGeminiToolsBlocks(opts.ctx, tools, cachedProtected, opts.compressToolDescriptions, opts.tokenEncoding, &protected, blocks, estOrig, estComp)
+			toolOrig, toolComp := estOrig, estComp
+			if opts.excludeToolsFromTotals {
+				var ignoredOrig, ignoredComp int
+				toolOrig, toolComp = &ignoredOrig, &ignoredComp
+			}
+			collectGeminiToolsBlocks(opts.ctx, tools, cachedProtected, opts.compressToolDescriptions, opts.tokenEncoding, &protected, blocks, toolOrig, toolComp)
 		}
 		if protected {
 			proxyMetrics.cachePrefixProtectedTotal.Add(1)

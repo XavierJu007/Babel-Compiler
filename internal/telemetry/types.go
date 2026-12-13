@@ -329,11 +329,29 @@ type PricingSnapshot struct {
 	CompilerOutputUSDPer1M float64 `json:"compiler_output_usd_per_1m"`
 	CacheReadDiscount      float64 `json:"cache_read_discount"`
 	Configured             bool    `json:"configured,omitempty"`
+	ConsumerConfigured     bool    `json:"consumer_pricing_configured,omitempty"`
+	CompilerConfigured     bool    `json:"compiler_pricing_configured,omitempty"`
 }
 
-// HasPricing reports whether any non-zero USD rate is configured in this snapshot.
+// HasConsumerPricing reports whether an upstream consumer USD rate is configured in this snapshot.
+func (p PricingSnapshot) HasConsumerPricing() bool {
+	return p.ConsumerConfigured || p.ConsumerInputUSDPer1M > 0
+}
+
+// HasCompilerPricing reports whether compiler/validator model-call USD pricing is known in this snapshot
+// (either a positive compiler rate, explicit CompilerConfigured=true such as a $0.00 local model,
+// or a legacy Configured=true model-call snapshot with no consumer-only rate).
+func (p PricingSnapshot) HasCompilerPricing() bool {
+	if p.CompilerConfigured || p.CompilerInputUSDPer1M > 0 || p.CompilerOutputUSDPer1M > 0 {
+		return true
+	}
+	return p.Configured && !p.ConsumerConfigured && p.ConsumerInputUSDPer1M <= 0
+}
+
+// HasPricing reports whether any USD rate is configured in this snapshot.
 func (p PricingSnapshot) HasPricing() bool {
-	return p.Configured || p.ConsumerInputUSDPer1M > 0 || p.CompilerInputUSDPer1M > 0 || p.CompilerOutputUSDPer1M > 0
+	return p.Configured || p.ConsumerConfigured || p.CompilerConfigured ||
+		p.ConsumerInputUSDPer1M > 0 || p.CompilerInputUSDPer1M > 0 || p.CompilerOutputUSDPer1M > 0
 }
 
 // ModelCallCompleted is an independent cost event emitted directly at each actual Babel-side
@@ -370,17 +388,22 @@ func (m *ModelCallCompleted) Normalize() {
 	if m.Purpose == "" {
 		m.Purpose = PurposeProxySyncCompile
 	}
-	if m.Pricing.HasPricing() {
+	if m.Pricing.ConsumerInputUSDPer1M > 0 {
+		m.Pricing.ConsumerConfigured = true
+	}
+	hasCompPricing := m.Pricing.HasCompilerPricing()
+	if hasCompPricing {
+		m.Pricing.CompilerConfigured = true
 		m.Pricing.Configured = true
 	}
 	if m.PricingBasis == "" {
-		if m.Pricing.HasPricing() {
+		if hasCompPricing {
 			m.PricingBasis = PricingBasisProfileEstimate
 		} else {
 			m.PricingBasis = PricingBasisUnknown
 		}
 	}
-	if m.CostUSD <= 0 && m.Pricing.HasPricing() {
+	if m.CostUSD <= 0 && hasCompPricing {
 		m.CostUSD = (float64(m.InputTokens)*m.Pricing.CompilerInputUSDPer1M + float64(m.OutputTokens)*m.Pricing.CompilerOutputUSDPer1M) / 1e6
 	}
 	if m.CostUSD < 0 {
@@ -561,6 +584,12 @@ func (e *RequestCompleted) Normalize() {
 			e.ReasonDetail = defDetail
 		}
 	}
+	if e.PricingSnapshot.ConsumerInputUSDPer1M > 0 {
+		e.PricingSnapshot.ConsumerConfigured = true
+	}
+	if e.PricingSnapshot.CompilerInputUSDPer1M > 0 || e.PricingSnapshot.CompilerOutputUSDPer1M > 0 {
+		e.PricingSnapshot.CompilerConfigured = true
+	}
 	if e.PricingSnapshot.HasPricing() {
 		e.PricingSnapshot.Configured = true
 	}
@@ -616,10 +645,10 @@ func (e *RequestCompleted) Normalize() {
 
 // HasConsumerPricing reports whether a usable consumer input USD rate is available on this event.
 func (e RequestCompleted) HasConsumerPricing() bool {
-	if e.PricingSnapshot.ConsumerInputUSDPer1M > 0 {
+	if e.PricingSnapshot.HasConsumerPricing() {
 		return true
 	}
-	return e.PricingBasis == PricingBasisModelSnapshot && e.PricingSnapshot.Configured
+	return e.PricingBasis == PricingBasisModelSnapshot && e.PricingSnapshot.Configured && !e.PricingSnapshot.CompilerConfigured
 }
 
 // ComputePotentialCosts computes candidate Dry-Run monetary savings when consumer pricing is available,

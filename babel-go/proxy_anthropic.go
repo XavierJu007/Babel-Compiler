@@ -227,10 +227,15 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 		}
 
 		if tools, ok := payload["tools"].([]any); ok {
+			toolOrig, toolComp := estOrig, estComp
+			if opts.excludeToolsFromTotals {
+				var ignoredOrig, ignoredComp int
+				toolOrig, toolComp = &ignoredOrig, &ignoredComp
+			}
 			if messagesHasCache || systemHasCache {
 				protected = true
-				estimateToolsDescriptionsTokensWithContext(opts.ctx, tools, opts.tokenEncoding, estOrig, estComp)
-			} else if collectToolsBlocksWithPolicy(opts.ctx, tools, opts.skipCacheControl, opts.compressToolDescriptions, opts.tokenEncoding, blocks, estOrig, estComp) {
+				estimateToolsDescriptionsTokensWithContext(opts.ctx, tools, opts.tokenEncoding, toolOrig, toolComp)
+			} else if collectToolsBlocksWithPolicy(opts.ctx, tools, opts.skipCacheControl, opts.compressToolDescriptions, opts.tokenEncoding, blocks, toolOrig, toolComp) {
 				protected = true
 			}
 		}

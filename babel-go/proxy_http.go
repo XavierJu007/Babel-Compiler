@@ -348,7 +348,9 @@ func buildROIMapFromLedgerTotals(scope string, t telemetry.LedgerTotals, p Profi
 	compTotal := compIn + compOut
 	netSavedTokens := int64(adoptedSaved) - int64(compTotal)
 
-	pricingConfigured := t.AnyPricing || p.CompilerInputUSDPer1M > 0 || p.CompilerOutputUSDPer1M > 0 || p.ConsumerInputUSDPer1M > 0
+	consumerPricingConfigured := t.AnyConsumerPricing || p.ConsumerInputUSDPer1M > 0
+	compilerPricingConfigured := !t.AnyUnknownCompilerPricing && (t.AnyCompilerPricing || profileHasCompilerPricing(p))
+	pricingConfigured := t.AnyPricing || consumerPricingConfigured || compilerPricingConfigured
 	rawGrossSavedUSD := t.GrossSavedUSD
 	rawCompilerCostUSD := t.CompilerCostUSD
 	rawValidatorCostUSD := t.ValidatorCostUSD
@@ -461,6 +463,8 @@ func buildROIMapFromLedgerTotals(scope string, t telemetry.LedgerTotals, p Profi
 		"upstream_cache_creation_tokens": upstreamCacheCreateTok,
 		"break_even_reached":             adoptedSaved > 0 && netSavedTokens >= 0,
 		"pricing_configured":             pricingConfigured,
+		"consumer_pricing_configured":    consumerPricingConfigured,
+		"compiler_pricing_configured":    compilerPricingConfigured,
 		"compiler_cost_usd":              compilerCostUSD,
 		"compiler_cost_usd_exact":        rawCompilerCostUSD,
 		"validator_cost_usd":             validatorCostUSD,
@@ -514,7 +518,9 @@ func buildSessionMetricsFallbackROI(p Profile) map[string]any {
 	roundUSD := func(v float64) float64 {
 		return math.Round(v*1e6) / 1e6
 	}
-	pricingConfigured := p.CompilerInputUSDPer1M > 0 || p.CompilerOutputUSDPer1M > 0 || p.ConsumerInputUSDPer1M > 0
+	consumerPricingConfigured := p.ConsumerInputUSDPer1M > 0
+	compilerPricingConfigured := profileHasCompilerPricing(p)
+	pricingConfigured := consumerPricingConfigured || compilerPricingConfigured
 	rawCompilerCostUSD := (float64(pureCompIn)*p.CompilerInputUSDPer1M + float64(pureCompOut)*p.CompilerOutputUSDPer1M) / 1e6
 	rawValidatorCostUSD := (float64(valIn)*p.CompilerInputUSDPer1M + float64(valOut)*p.CompilerOutputUSDPer1M) / 1e6
 	rawGrossSavedUSD := float64(adoptedSaved) * p.ConsumerInputUSDPer1M / 1e6
@@ -600,6 +606,8 @@ func buildSessionMetricsFallbackROI(p Profile) map[string]any {
 		"upstream_cache_creation_tokens": proxyMetrics.upstreamCacheCreationTokensTotal.Load(),
 		"break_even_reached":             adoptedSaved > 0 && netSaved >= 0,
 		"pricing_configured":             pricingConfigured,
+		"consumer_pricing_configured":    consumerPricingConfigured,
+		"compiler_pricing_configured":    compilerPricingConfigured,
 		"compiler_cost_usd":              roundUSD(rawCompilerCostUSD),
 		"compiler_cost_usd_exact":        rawCompilerCostUSD,
 		"validator_cost_usd":             roundUSD(rawValidatorCostUSD),
