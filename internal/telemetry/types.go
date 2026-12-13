@@ -23,6 +23,11 @@ const (
 	ReasonBudgetTimeout            ReasonCode = "budget_timeout"
 	ReasonCompilerUnconfigured     ReasonCode = "compiler_unconfigured"
 	ReasonCircuitOpen              ReasonCode = "circuit_open"
+	ReasonRateLimited              ReasonCode = "rate_limited"
+	ReasonCompilerError            ReasonCode = "compiler_error"
+	ReasonWarmupCooldown           ReasonCode = "warmup_cooldown"
+	ReasonWarmupQueueFull          ReasonCode = "warmup_queue_full"
+	ReasonAuditFormatError         ReasonCode = "audit_format_error"
 	ReasonNonProseSkipped          ReasonCode = "non_prose_skipped"
 	ReasonOversize                 ReasonCode = "oversize"
 	ReasonUpstreamError            ReasonCode = "upstream_error"
@@ -58,6 +63,16 @@ func ReasonMeta(code ReasonCode) (label string, defaultDetail string) {
 		return "编译模型未配置", "未配置编译模型凭据，当前仅启用本地确定性压缩"
 	case ReasonCircuitOpen:
 		return "熔断直通", "编译器熔断器处于 OPEN 状态，已自动跳过编译并保留原文"
+	case ReasonRateLimited:
+		return "编译触发限流", "编译模型触发 429 限流（AIMD 已降并发退避，未熔断），本次保留原文"
+	case ReasonCompilerError:
+		return "编译请求失败", "编译模型网络或服务端调用失败，已自动回退原文"
+	case ReasonWarmupCooldown:
+		return "预热冷却中", "相同内容近期编译失败处于冷却期，跳过后台预热并保留原文"
+	case ReasonWarmupQueueFull:
+		return "预热队列已满", "后台预热队列已满已丢弃本次预热，保留原文直通"
+	case ReasonAuditFormatError:
+		return "审计格式异常", "校验模型返回非预期格式，安全回退原文"
 	case ReasonNonProseSkipped:
 		return "非自然语言载荷", "检测到纯代码或 JSON 载荷，跳过编译以保障结构完整性"
 	case ReasonOversize:
@@ -115,11 +130,21 @@ func ClassifyReason(decision, strategy, reason string, cacheHit bool) ReasonCode
 	switch {
 	case s == "short_prompt" || strings.Contains(r, "最小压缩阈值") || strings.Contains(r, "短于") || strings.Contains(r, "太短"):
 		return ReasonTooShort
+	case s == "rate_limited" || strings.Contains(r, "429") || strings.Contains(r, "限流"):
+		return ReasonRateLimited
+	case s == "warmup_cooldown" || strings.Contains(r, "冷却"):
+		return ReasonWarmupCooldown
+	case s == "warmup_queue_full" || strings.Contains(r, "预热队列已满"):
+		return ReasonWarmupQueueFull
+	case s == "audit_format_error" || strings.Contains(r, "审计格式") || strings.Contains(r, "非预期格式"):
+		return ReasonAuditFormatError
+	case s == "compiler_error":
+		return ReasonCompilerError
 	case s == "async_warmup" || strings.Contains(r, "预热") || strings.Contains(r, "首次出现") || strings.Contains(r, "warmup"):
 		return ReasonFirstSeenWarmup
 	case s == "cache_protected" || strings.Contains(r, "cache_control") || strings.Contains(r, "prompt_cache_key") || strings.Contains(r, "缓存前缀"):
 		return ReasonUpstreamCachePrefixGuard
-	case s == "circuit_open" || strings.Contains(r, "熔断"):
+	case s == "circuit_open" || (strings.Contains(r, "熔断") && !strings.Contains(r, "未熔断")):
 		return ReasonCircuitOpen
 	case s == "budget_timeout" || strings.Contains(r, "预算耗尽") || strings.Contains(r, "超时"):
 		return ReasonBudgetTimeout
@@ -238,14 +263,29 @@ func (b OperatingCostBreakdown) Rounded() OperatingCostBreakdown {
 	}
 }
 
-// PersistenceHealth exposes real disk persistence status for cost ledger and savings history.
+// StorePersistenceHealth exposes separated read (load) vs write health for a single persistent store.
+type StorePersistenceHealth struct {
+	Status       string `json:"status"` // ok | degraded | error
+	LoadError    string `json:"load_error,omitempty"`
+	WriteError   string `json:"write_error,omitempty"`
+	LastLoadAt   string `json:"last_load_at,omitempty"`
+	LastWriteAt  string `json:"last_write_at,omitempty"`
+	FailedReads  uint64 `json:"failed_reads"`
+	FailedWrites uint64 `json:"failed_writes"`
+}
+
+// PersistenceHealth exposes real disk persistence status for cost ledger, savings history, and audit history.
 type PersistenceHealth struct {
-	Status        string `json:"status"` // ok | degraded | error
-	LastSuccessAt string `json:"last_success_at,omitempty"`
-	LastAttemptAt string `json:"last_attempt_at,omitempty"`
-	FailedWrites  uint64 `json:"failed_writes"`
-	LastError     string `json:"last_error,omitempty"`
-	PendingEvents int    `json:"pending_events"`
+	Status        string                            `json:"status"` // ok | degraded | error
+	LastSuccessAt string                            `json:"last_success_at,omitempty"`
+	LastAttemptAt string                            `json:"last_attempt_at,omitempty"`
+	FailedReads   uint64                            `json:"failed_reads"`
+	FailedWrites  uint64                            `json:"failed_writes"`
+	LoadError     string                            `json:"load_error,omitempty"`
+	WriteError    string                            `json:"write_error,omitempty"`
+	LastError     string                            `json:"last_error,omitempty"`
+	PendingEvents int                               `json:"pending_events"`
+	Stores        map[string]StorePersistenceHealth `json:"stores,omitempty"`
 }
 
 // BlockReason records a structured per-block compression decision without parsing prose.
@@ -257,16 +297,28 @@ type BlockReason struct {
 	ValidationMethod string     `json:"validation_method,omitempty"`
 }
 
+// ValidationAttempt records an individual validation or repair attempt inside the validate stage.
+type ValidationAttempt struct {
+	Attempt    int      `json:"attempt"`
+	Method     string   `json:"method"`
+	Status     string   `json:"status"` // passed | failed | repaired
+	DurationMs float64  `json:"duration_ms,omitempty"`
+	Detail     string   `json:"detail,omitempty"`
+	Issues     []string `json:"issues,omitempty"`
+}
+
 // StageTiming records the real execution observation and duration of a single pipeline stage.
 type StageTiming struct {
-	Name       string   `json:"name"`
-	Label      string   `json:"label"`
-	Executed   bool     `json:"executed"`
-	Status     string   `json:"status"` // passed | failed | skipped | not_applicable | reused_validation | unknown
-	DurationMs float64  `json:"duration_ms"`
-	Method     string   `json:"method,omitempty"`
-	Detail     string   `json:"detail,omitempty"`
-	Evidence   []string `json:"evidence,omitempty"`
+	Name             string              `json:"name"`
+	Label            string              `json:"label"`
+	Executed         bool                `json:"executed"`
+	Status           string              `json:"status"` // passed | failed | skipped | not_applicable | reused_validation | unknown
+	DurationMs       float64             `json:"duration_ms"`
+	Method           string              `json:"method,omitempty"`
+	Detail           string              `json:"detail,omitempty"`
+	Evidence         []string            `json:"evidence,omitempty"`
+	Attempts         []ValidationAttempt `json:"attempts,omitempty"`
+	FinalDisposition string              `json:"final_disposition,omitempty"`
 }
 
 // PricingSnapshot captures per-1M USD pricing at the exact moment a request or model call completes.
@@ -287,18 +339,19 @@ func (p PricingSnapshot) HasPricing() bool {
 // ModelCallCompleted is an independent cost event emitted directly at each actual Babel-side
 // LLM invocation site (sync compile, async warmup, fallback, validator, reader, workbench, dry-run).
 type ModelCallCompleted struct {
-	CallID       string           `json:"call_id"`
-	RequestID    string           `json:"request_id,omitempty"`
-	JobID        string           `json:"job_id,omitempty"`
-	Purpose      ModelCallPurpose `json:"purpose"`
-	Profile      string           `json:"profile,omitempty"`
-	Model        string           `json:"model,omitempty"`
-	InputTokens  int64            `json:"input_tokens"`
-	OutputTokens int64            `json:"output_tokens"`
-	Pricing      PricingSnapshot  `json:"pricing"`
-	CostUSD      float64          `json:"cost_usd"`
-	PricingBasis string           `json:"pricing_basis"` // model_snapshot | profile_estimate | unknown
-	Timestamp    time.Time        `json:"timestamp"`
+	CallID             string           `json:"call_id"`
+	RequestID          string           `json:"request_id,omitempty"`
+	JobID              string           `json:"job_id,omitempty"`
+	DryRunExperimentID string           `json:"dry_run_experiment_id,omitempty"`
+	Purpose            ModelCallPurpose `json:"purpose"`
+	Profile            string           `json:"profile,omitempty"`
+	Model              string           `json:"model,omitempty"`
+	InputTokens        int64            `json:"input_tokens"`
+	OutputTokens       int64            `json:"output_tokens"`
+	Pricing            PricingSnapshot  `json:"pricing"`
+	CostUSD            float64          `json:"cost_usd"`
+	PricingBasis       string           `json:"pricing_basis"` // model_snapshot | profile_estimate | unknown
+	Timestamp          time.Time        `json:"timestamp"`
 }
 
 // Normalize enforces accounting invariants and computes CostUSD from the call's own pricing snapshot.
@@ -335,30 +388,34 @@ func (m *ModelCallCompleted) Normalize() {
 
 // MeteringDetail carries per-request token and USD accounting for the Request Inspector.
 type MeteringDetail struct {
-	OriginalTokens        int64            `json:"original_tokens"`
-	SentTokens            int64            `json:"sent_tokens"`
-	CandidateTokens       int64            `json:"candidate_tokens,omitempty"`
-	SavedTokens           int64            `json:"saved_tokens"`
-	UpstreamPromptTokens  int64            `json:"upstream_prompt_tokens,omitempty"`
-	CompilerInputTokens   int64            `json:"compiler_input_tokens"`
-	CompilerOutputTokens  int64            `json:"compiler_output_tokens"`
-	ValidatorInputTokens  int64            `json:"validator_input_tokens"`
-	ValidatorOutputTokens int64            `json:"validator_output_tokens"`
-	Precision             string           `json:"precision"` // exact | mixed | estimated
-	MeteringQuality       *MeteringQuality `json:"metering_quality,omitempty"`
-	PricingBasis          string           `json:"pricing_basis,omitempty"`
-	PricingSnapshot       *PricingSnapshot `json:"pricing_snapshot,omitempty"`
-	GrossSavedUSD         float64          `json:"gross_saved_usd"`
-	CompilerCostUSD       float64          `json:"compiler_cost_usd"`
-	ValidatorCostUSD      float64          `json:"validator_cost_usd"`
-	NetSavedUSD           float64          `json:"net_saved_usd"`
+	OriginalTokens         int64            `json:"original_tokens"`
+	SentTokens             int64            `json:"sent_tokens"`
+	CandidateTokens        int64            `json:"candidate_tokens,omitempty"`
+	SavedTokens            int64            `json:"saved_tokens"`
+	UpstreamPromptTokens   int64            `json:"upstream_prompt_tokens,omitempty"`
+	CompilerInputTokens    int64            `json:"compiler_input_tokens"`
+	CompilerOutputTokens   int64            `json:"compiler_output_tokens"`
+	ValidatorInputTokens   int64            `json:"validator_input_tokens"`
+	ValidatorOutputTokens  int64            `json:"validator_output_tokens"`
+	Precision              string           `json:"precision"` // exact | mixed | estimated
+	MeteringQuality        *MeteringQuality `json:"metering_quality,omitempty"`
+	PricingBasis           string           `json:"pricing_basis,omitempty"`
+	PricingSnapshot        *PricingSnapshot `json:"pricing_snapshot,omitempty"`
+	PricingAvailable       bool             `json:"pricing_available"`
+	GrossSavedUSD          float64          `json:"gross_saved_usd"`
+	CompilerCostUSD        float64          `json:"compiler_cost_usd"`
+	ValidatorCostUSD       float64          `json:"validator_cost_usd"`
+	NetSavedUSD            float64          `json:"net_saved_usd"`
+	PotentialGrossSavedUSD *float64         `json:"potential_gross_saved_usd,omitempty"`
+	PotentialNetSavedUSD   *float64         `json:"potential_net_saved_usd,omitempty"`
 }
 
 // RequestCompleted is the single source of truth event emitted ONCE per proxy request
 // after the final upstream outcome is known.
 type RequestCompleted struct {
-	RequestID string    `json:"request_id"`
-	Timestamp time.Time `json:"timestamp"`
+	RequestID          string    `json:"request_id"`
+	DryRunExperimentID string    `json:"dry_run_experiment_id,omitempty"`
+	Timestamp          time.Time `json:"timestamp"`
 
 	Protocol      string `json:"protocol"`       // openai | responses | anthropic | gemini
 	ClientName    string `json:"client_name"`    // Claude Code | Codex | Gemini CLI | OpenAI SDK | Unknown
@@ -532,9 +589,10 @@ func (e *RequestCompleted) Normalize() {
 				origSrc = "tokenizer"
 				sentSrc = "tokenizer"
 			}
-			if e.UpstreamPromptTokens > 0 {
+			// Only label a stored token count "provider" when that exact stored value equals the provider count.
+			if e.UpstreamPromptTokens > 0 && e.SentTokens == e.UpstreamPromptTokens {
 				sentSrc = "provider"
-				if e.SavedTokens == 0 {
+				if e.SavedTokens == 0 && e.OriginalTokens == e.UpstreamPromptTokens {
 					origSrc = "provider"
 					savingsSrc = "derived"
 				}
@@ -552,6 +610,30 @@ func (e *RequestCompleted) Normalize() {
 		}
 		e.ExactMetering = e.MeteringQuality.Original == "provider" && e.MeteringQuality.Sent == "provider"
 	}
+}
+
+// HasConsumerPricing reports whether a usable consumer input USD rate is available on this event.
+func (e RequestCompleted) HasConsumerPricing() bool {
+	if e.PricingSnapshot.ConsumerInputUSDPer1M > 0 {
+		return true
+	}
+	return e.PricingBasis == PricingBasisModelSnapshot && e.PricingSnapshot.Configured
+}
+
+// ComputePotentialCosts computes candidate Dry-Run monetary savings when consumer pricing is available,
+// while leaving realized live savings strictly untouched (0 for Dry-Run).
+func (e RequestCompleted) ComputePotentialCosts() (pricingAvailable bool, potentialGrossUSD, potentialNetUSD float64) {
+	if !e.HasConsumerPricing() {
+		return false, 0, 0
+	}
+	pricingAvailable = true
+	if e.Mode != "dry_run" {
+		return true, 0, 0
+	}
+	_, _, compilerCostUSD, validatorCostUSD, _, _ := e.ComputeCosts()
+	potentialGrossUSD = float64(e.SavedTokens) * e.PricingSnapshot.ConsumerInputUSDPer1M / 1e6
+	potentialNetUSD = potentialGrossUSD - compilerCostUSD - validatorCostUSD
+	return true, potentialGrossUSD, potentialNetUSD
 }
 
 // ComputeCosts calculates request-time USD costs strictly from the event's PricingSnapshot
@@ -584,6 +666,7 @@ func (e RequestCompleted) ComputeCosts() (origCostUSD, grossSavedUSD, compilerCo
 func (e RequestCompleted) BuildMetering() MeteringDetail {
 	e.Normalize()
 	_, grossSavedUSD, compilerCostUSD, validatorCostUSD, _, netSavedUSD := e.ComputeCosts()
+	pricingAvailable, potGrossUSD, potNetUSD := e.ComputePotentialCosts()
 	precision := "estimated"
 	if e.ExactMetering || (e.MeteringQuality.Original == "provider" && e.MeteringQuality.Sent == "provider") {
 		precision = "exact"
@@ -600,7 +683,7 @@ func (e RequestCompleted) BuildMetering() MeteringDetail {
 	if candidateTokens < 0 {
 		candidateTokens = 0
 	}
-	return MeteringDetail{
+	detail := MeteringDetail{
 		OriginalTokens:        e.OriginalTokens,
 		SentTokens:            e.SentTokens,
 		CandidateTokens:       candidateTokens,
@@ -614,11 +697,19 @@ func (e RequestCompleted) BuildMetering() MeteringDetail {
 		MeteringQuality:       &mq,
 		PricingBasis:          e.PricingBasis,
 		PricingSnapshot:       snapCopy,
+		PricingAvailable:      pricingAvailable,
 		GrossSavedUSD:         RoundUSD(grossSavedUSD),
 		CompilerCostUSD:       RoundUSD(compilerCostUSD),
 		ValidatorCostUSD:      RoundUSD(validatorCostUSD),
 		NetSavedUSD:           RoundUSD(netSavedUSD),
 	}
+	if e.Mode == "dry_run" && pricingAvailable {
+		pg := RoundUSD(potGrossUSD)
+		pn := RoundUSD(potNetUSD)
+		detail.PotentialGrossSavedUSD = &pg
+		detail.PotentialNetSavedUSD = &pn
+	}
+	return detail
 }
 
 // CompileCompleted represents a manual prompt compiler workbench run,

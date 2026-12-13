@@ -52,7 +52,7 @@
 - **Important accounting disclosure**: Legacy `v1.8.0` `savings-v1` buckets did not record zero-saving passthrough request denominators, and those historical denominators cannot be reconstructed retroactively. Upgraded windows therefore set `coverage.contains_legacy_v1_data = true` and surface an explicit notice (`包含旧版统计数据，部分历史流量分母不可恢复`) so legacy windows are not misinterpreted as full-denominator post-upgrade metrics.
 
 ### 3.2 Reconciled Cost Ledger & Scope Separation
-- **Session vs Ledger scope**: `/healthz` and `/api/logs` expose explicit `session_roi` (`scope: "session"`, strictly matching current-process `metrics.requests_total`) alongside `ledger_roi` (`scope: "ledger"`, persisted cross-restart history).
+- **Session vs Ledger scope**: `/healthz` and `/api/logs` expose explicit `session_roi` (`scope: "session"`, current-process incremental accumulators with distinct lifecycle counts: `received_requests` matching `metrics.requests_total`, `completed_requests`, `successful_requests`, `metered_requests`, `adopted_requests`, `dry_run_requests`, and `failed_requests`) alongside `ledger_roi` (`scope: "ledger"`, persisted cross-restart history).
 - **Complete operating spend**: Independent `ModelCallCompleted` events capture sync compile, async warmup, fallback compile, validator, and reader spend using actual per-model/profile pricing snapshots, separate from manual workbench and Dry-Run spend.
 - **Coverage & persistence health**: `/api/savings` and `/api/ledger` report metering coverage (`total_proxy_requests`, `metered_requests`, `unmetered_requests` including bypass/oversize passthrough, `metering_coverage_pct`, `complete`, `dropped_entries`), and `/healthz` exposes `persistence_health` (`ok` | `degraded` | `error`).
 

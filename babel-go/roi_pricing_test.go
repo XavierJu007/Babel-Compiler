@@ -38,6 +38,11 @@ func TestCostWeightedROICalculationAndConfigRoundTrip(t *testing.T) {
 	isolateDomainIntegration(t)
 	isolateProxyState(t)
 
+	// Scenarios 1 & 2 exercise the legacy metrics-fallback ROI calculation when sessionLedger is unavailable (nil).
+	origSessionLedger := sessionLedger
+	sessionLedger = nil
+	t.Cleanup(func() { sessionLedger = origSessionLedger })
+
 	proxyMetrics.adoptedSavedTokensTotal.Store(0)
 	proxyMetrics.compilerCallsTotal.Store(0)
 	proxyMetrics.compilerPromptTokensTotal.Store(0)
@@ -105,6 +110,7 @@ func TestCostWeightedROICalculationAndConfigRoundTrip(t *testing.T) {
 	}
 
 	// Scenario 3: Save pricing via /api/config + CLI -proxy-status displays USD ROI cleanly.
+	sessionLedger = origSessionLedger
 	srv := httptest.NewUnstartedServer(nil)
 	handler, err := newServerHandler(srv.Listener.Addr().String())
 	if err != nil {

@@ -115,56 +115,81 @@ func buildStrategyPresetPatch(preset string) (proxyPolicyPatch, bool, error) {
 	}
 }
 
-func applyStrategyPresetToRuntime(preset string) error {
-	norm := normalizeStrategyPreset(preset)
+// resolveStrategyPresetPatchWithPrecedence builds and validates a strategy preset patch
+// using the single unified precedence chain: CLI flags > BABEL_PROXY_* env vars > saved preset > defaults (A-P2-04).
+// Used consistently across startup, profile switch, config save, and runtime policy updates.
+func resolveStrategyPresetPatchWithPrecedence(preset string) (norm string, validated validatedProxyPolicyPatch, hasPatch bool, err error) {
+	norm = normalizeStrategyPreset(preset)
 	patch, ok, err := buildStrategyPresetPatch(norm)
 	if err != nil {
-		return err
+		return norm, validatedProxyPolicyPatch{}, false, err
 	}
-	dryRunLab.SyncPreset(norm)
 	if !ok {
-		return nil
+		return norm, validatedProxyPolicyPatch{}, false, nil
 	}
-	return updateProxyPolicyWithSource(patch, "preset:"+norm)
-}
-
-// applyStrategyPresetOnStartup applies a saved profile strategy preset while honoring
-// explicit BABEL_PROXY_* environment variable overrides.
-func applyStrategyPresetOnStartup(preset string) error {
-	norm := normalizeStrategyPreset(preset)
-	patch, ok, err := buildStrategyPresetPatch(norm)
-	if err != nil {
-		return err
+	cliOverrides := snapshotCLIPolicyOverrides()
+	envOrCLI := func(field, envName string) bool {
+		if cliOverrides[field] {
+			return true
+		}
+		_, set := os.LookupEnv(envName)
+		return set
 	}
-	dryRunLab.SyncPreset(norm)
-	if !ok {
-		return nil
-	}
-	if _, set := os.LookupEnv("BABEL_PROXY_LOCAL_FAST"); set {
+	if envOrCLI("local_fast_path", "BABEL_PROXY_LOCAL_FAST") {
 		patch.LocalFastPath = nil
 	}
-	if _, set := os.LookupEnv("BABEL_PROXY_ASYNC_WARMUP"); set {
+	if envOrCLI("async_warmup", "BABEL_PROXY_ASYNC_WARMUP") {
 		patch.AsyncWarmup = nil
 	}
-	if _, set := os.LookupEnv("BABEL_PROXY_SKIP_CACHE_CONTROL"); set {
+	if envOrCLI("skip_cache_control", "BABEL_PROXY_SKIP_CACHE_CONTROL") {
 		patch.SkipCacheControl = nil
 	}
-	if _, set := os.LookupEnv("BABEL_PROXY_COMPRESS_TOOL_RESULTS"); set {
+	if envOrCLI("compress_tool_results", "BABEL_PROXY_COMPRESS_TOOL_RESULTS") {
 		patch.CompressToolResults = nil
 	}
-	if _, set := os.LookupEnv("BABEL_PROXY_AUTO_REPAIR_LITERALS"); set {
+	if envOrCLI("auto_repair_literals", "BABEL_PROXY_AUTO_REPAIR_LITERALS") {
 		patch.AutoRepairLiterals = nil
 	}
-	if _, set := os.LookupEnv("BABEL_PROXY_COMPRESS_TOOL_DESCRIPTIONS"); set {
+	if envOrCLI("compress_tool_descriptions", "BABEL_PROXY_COMPRESS_TOOL_DESCRIPTIONS") {
 		patch.CompressToolDescriptions = nil
 	}
-	if _, set := os.LookupEnv("BABEL_PROXY_TOOL_RESULT_DISTILL"); set {
+	if envOrCLI("tool_result_distill", "BABEL_PROXY_TOOL_RESULT_DISTILL") {
 		patch.ToolResultDistill = nil
 	}
-	if _, set := os.LookupEnv("BABEL_PROXY_COMPILE_BUDGET"); set {
+	if envOrCLI("compile_budget", "BABEL_PROXY_COMPILE_BUDGET") {
 		patch.CompileBudget = nil
 	}
-	return updateProxyPolicyWithSource(patch, "preset:"+norm)
+	validated, err = validateProxyPolicyPatch(patch)
+	if err != nil {
+		return norm, validatedProxyPolicyPatch{}, false, err
+	}
+	return norm, validated, true, nil
+}
+
+func applyStrategyPresetWithPrecedence(preset string) error {
+	norm, validated, hasPatch, err := resolveStrategyPresetPatchWithPrecedence(preset)
+	if err != nil {
+		return err
+	}
+	if !hasPatch {
+		dryRunLab.SyncPreset(norm)
+		return nil
+	}
+	publishProxyPolicyAtomically(norm, sourcedValidatedPatch{
+		patch:  validated,
+		source: "preset:" + norm,
+	})
+	return nil
+}
+
+func applyStrategyPresetToRuntime(preset string) error {
+	return applyStrategyPresetWithPrecedence(preset)
+}
+
+// applyStrategyPresetOnStartup applies a saved profile strategy preset using the exact
+// same unified precedence resolver (CLI > env > saved preset > defaults) as runtime updates.
+func applyStrategyPresetOnStartup(preset string) error {
+	return applyStrategyPresetWithPrecedence(preset)
 }
 
 func proxyPolicyTransparency(effProfile Profile) (configuredPreset string, effectivePolicy map[string]any, overrideSources map[string]string, revision uint64) {

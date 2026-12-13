@@ -66,13 +66,15 @@ const (
 
 // StageObservation captures a real measured pipeline stage execution and its evidence.
 type StageObservation struct {
-	Stage    string
-	Executed bool
-	Status   string // passed | failed | skipped | not_applicable | reused_validation | unknown
-	Duration time.Duration
-	Method   string
-	Detail   string
-	Evidence []string
+	Stage            string
+	Executed         bool
+	Status           string // passed | failed | skipped | not_applicable | reused_validation | unknown
+	Duration         time.Duration
+	Method           string
+	Detail           string
+	Evidence         []string
+	Attempts         []telemetry.ValidationAttempt
+	FinalDisposition string
 }
 
 func normalizeStageStatus(status string, executed bool) string {
@@ -113,15 +115,28 @@ func (t *StageTrace) RecordObservation(obs StageObservation) {
 	if len(obs.Evidence) > 0 {
 		ev = append([]string(nil), obs.Evidence...)
 	}
+	var attempts []telemetry.ValidationAttempt
+	if len(obs.Attempts) > 0 {
+		attempts = make([]telemetry.ValidationAttempt, len(obs.Attempts))
+		for i, a := range obs.Attempts {
+			ac := a
+			if len(a.Issues) > 0 {
+				ac.Issues = append([]string(nil), a.Issues...)
+			}
+			attempts[i] = ac
+		}
+	}
 	t.stages = append(t.stages, telemetry.StageTiming{
-		Name:       obs.Stage,
-		Label:      StageLabel(obs.Stage),
-		Executed:   obs.Executed,
-		Status:     normalizeStageStatus(obs.Status, obs.Executed),
-		DurationMs: durMs,
-		Method:     obs.Method,
-		Detail:     obs.Detail,
-		Evidence:   ev,
+		Name:             obs.Stage,
+		Label:            StageLabel(obs.Stage),
+		Executed:         obs.Executed,
+		Status:           normalizeStageStatus(obs.Status, obs.Executed),
+		DurationMs:       durMs,
+		Method:           obs.Method,
+		Detail:           obs.Detail,
+		Evidence:         ev,
+		Attempts:         attempts,
+		FinalDisposition: obs.FinalDisposition,
 	})
 }
 

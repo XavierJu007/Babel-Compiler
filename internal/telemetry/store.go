@@ -1,9 +1,129 @@
 package telemetry
 
 import (
+	"sort"
+	"strings"
 	"sync"
 	"time"
 )
+
+// boundedCallIDSet provides a lifecycle-bounded, thread-safe CallID deduplication table
+// that prunes expired IDs alongside the retention window and caps maximum retained keys.
+type boundedCallIDSet struct {
+	mu           sync.Mutex
+	seen         map[string]int64 // callID -> unixTS
+	retentionSec int64
+	maxEntries   int
+	lastPruneTS  int64
+}
+
+func newBoundedCallIDSet(retention time.Duration, maxEntries int) *boundedCallIDSet {
+	retSec := int64(retention / time.Second)
+	if retSec <= 0 {
+		retSec = int64(DefaultLedgerRetention / time.Second)
+	}
+	if maxEntries <= 0 {
+		maxEntries = DefaultMaxModelCalls
+	}
+	return &boundedCallIDSet{
+		seen:         make(map[string]int64),
+		retentionSec: retSec,
+		maxEntries:   maxEntries,
+	}
+}
+
+func (c *boundedCallIDSet) Configure(retention time.Duration, maxEntries int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if retention > 0 {
+		c.retentionSec = int64(retention / time.Second)
+		if c.retentionSec <= 0 {
+			c.retentionSec = 1
+		}
+	}
+	if maxEntries > 0 {
+		c.maxEntries = maxEntries
+	}
+	c.pruneLocked(time.Now().Unix())
+}
+
+// Accept returns true if callID has not been accepted within the active retention window.
+func (c *boundedCallIDSet) Accept(callID string, unixTS int64) bool {
+	id := strings.TrimSpace(callID)
+	if id == "" {
+		return true
+	}
+	if unixTS <= 0 {
+		unixTS = time.Now().Unix()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.seen == nil {
+		c.seen = make(map[string]int64)
+	}
+	cutoff := unixTS - c.retentionSec
+	if prevTS, ok := c.seen[id]; ok && prevTS >= cutoff {
+		return false
+	}
+	c.seen[id] = unixTS
+	if len(c.seen) > c.maxEntries || (unixTS-c.lastPruneTS >= 60 && len(c.seen) > 0) {
+		c.pruneLocked(unixTS)
+	}
+	return true
+}
+
+func (c *boundedCallIDSet) Prune(nowUnix int64) {
+	if nowUnix <= 0 {
+		nowUnix = time.Now().Unix()
+	}
+	c.mu.Lock()
+	c.pruneLocked(nowUnix)
+	c.mu.Unlock()
+}
+
+func (c *boundedCallIDSet) pruneLocked(nowUnix int64) {
+	c.lastPruneTS = nowUnix
+	cutoff := nowUnix - c.retentionSec
+	for k, ts := range c.seen {
+		if ts < cutoff {
+			delete(c.seen, k)
+		}
+	}
+	if c.maxEntries > 0 && len(c.seen) > c.maxEntries {
+		type kv struct {
+			k  string
+			ts int64
+		}
+		items := make([]kv, 0, len(c.seen))
+		for k, ts := range c.seen {
+			items = append(items, kv{k: k, ts: ts})
+		}
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].ts != items[j].ts {
+				return items[i].ts < items[j].ts
+			}
+			return items[i].k < items[j].k
+		})
+		drop := len(items) - c.maxEntries
+		for i := 0; i < drop; i++ {
+			delete(c.seen, items[i].k)
+		}
+	}
+}
+
+func (c *boundedCallIDSet) Reset() {
+	c.mu.Lock()
+	clear(c.seen)
+	c.lastPruneTS = 0
+	c.mu.Unlock()
+}
+
+func (c *boundedCallIDSet) Len() int {
+	c.mu.Lock()
+	n := len(c.seen)
+	c.mu.Unlock()
+	return n
+}
 
 // EventSink consumes structured telemetry events emitted once final request outcomes or model calls complete.
 type EventSink interface {
@@ -13,15 +133,50 @@ type EventSink interface {
 }
 
 // EventBus dispatches RequestCompleted, CompileCompleted, and ModelCallCompleted events synchronously
-// to registered consumers (metrics, ledger, savings series, dry-run lab, history).
+// to registered consumers (metrics, ledger, savings series, dry-run lab, history),
+// enforcing a single bounded CallID deduplication boundary before fan-out.
 type EventBus struct {
-	mu    sync.RWMutex
-	sinks []EventSink
+	mu        sync.RWMutex
+	sinks     []EventSink
+	callDedup *boundedCallIDSet
 }
 
-// NewEventBus creates an empty synchronous event dispatcher.
+// NewEventBus creates an empty synchronous event dispatcher with bounded CallID deduplication.
 func NewEventBus() *EventBus {
-	return &EventBus{}
+	return &EventBus{
+		callDedup: newBoundedCallIDSet(DefaultLedgerRetention, DefaultMaxModelCalls),
+	}
+}
+
+// SetCallIDDedupConfig updates the retention window and max size of the universal CallID dedup boundary.
+func (b *EventBus) SetCallIDDedupConfig(retention time.Duration, maxEntries int) {
+	if b.callDedup == nil {
+		b.callDedup = newBoundedCallIDSet(retention, maxEntries)
+		return
+	}
+	b.callDedup.Configure(retention, maxEntries)
+}
+
+// PruneCallIDs explicitly prunes expired CallIDs relative to now.
+func (b *EventBus) PruneCallIDs(now time.Time) {
+	if b.callDedup != nil {
+		b.callDedup.Prune(now.Unix())
+	}
+}
+
+// ResetDedup clears the bus-level CallID deduplication cache (used in full telemetry resets/tests).
+func (b *EventBus) ResetDedup() {
+	if b.callDedup != nil {
+		b.callDedup.Reset()
+	}
+}
+
+// DedupSize returns the current number of tracked CallIDs in the universal dedup boundary.
+func (b *EventBus) DedupSize() int {
+	if b.callDedup == nil {
+		return 0
+	}
+	return b.callDedup.Len()
 }
 
 // Subscribe registers a sink to receive all future events.
@@ -72,9 +227,13 @@ func (b *EventBus) EmitCompileCompleted(evt CompileCompleted) CompileCompleted {
 	return evt
 }
 
-// EmitModelCallCompleted normalizes and fans out an independent Babel-side model call cost event.
+// EmitModelCallCompleted normalizes, deduplicates by CallID once at the acceptance boundary,
+// and fans out an independent Babel-side model call cost event to all registered sinks.
 func (b *EventBus) EmitModelCallCompleted(evt ModelCallCompleted) ModelCallCompleted {
 	evt.Normalize()
+	if b.callDedup != nil && !b.callDedup.Accept(evt.CallID, evt.Timestamp.Unix()) {
+		return evt
+	}
 	b.mu.RLock()
 	sinks := append([]EventSink(nil), b.sinks...)
 	b.mu.RUnlock()

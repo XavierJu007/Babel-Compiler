@@ -29,11 +29,12 @@ const (
 )
 
 type modelCallContextMeta struct {
-	origin         string
-	requestID      string
-	jobID          string
-	purpose        telemetry.ModelCallPurpose
-	primaryProfile *Profile
+	origin             string
+	requestID          string
+	jobID              string
+	dryRunExperimentID string
+	purpose            telemetry.ModelCallPurpose
+	primaryProfile     *Profile
 }
 
 func modelCallMetaFromContext(ctx context.Context) modelCallContextMeta {
@@ -58,6 +59,15 @@ func withModelCallOrigin(ctx context.Context, origin, requestID, jobID string) c
 	if jobID != "" {
 		m.jobID = jobID
 	}
+	return context.WithValue(ctx, modelCallMetaKey{}, m)
+}
+
+func withDryRunExperimentID(ctx context.Context, experimentID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m := modelCallMetaFromContext(ctx)
+	m.dryRunExperimentID = strings.TrimSpace(experimentID)
 	return context.WithValue(ctx, modelCallMetaKey{}, m)
 }
 
@@ -103,15 +113,20 @@ type requestUsageTracker struct {
 	cacheLookupDur        time.Duration
 	cacheValidationMethod string
 	llmCompileExecuted    bool
+	llmCompileSucceeded   bool
+	llmCompileFailed      bool
+	llmErrorDetail        string
 	llmCompileDur         time.Duration
 	llmFallbackUsed       bool
 	llmModels             []string
 	validationExecuted    bool
 	validationReused      bool
+	validationRepaired    bool
 	validationDur         time.Duration
 	validationMethod      string
 	validationStatus      string
 	validationIssues      []string
+	validationAttempts    []telemetry.ValidationAttempt
 	blockReasons          []telemetry.BlockReason
 	primaryFallbackCode   telemetry.ReasonCode
 	primaryFallbackStrat  string
@@ -126,15 +141,20 @@ type stageObservationsSnapshot struct {
 	cacheLookupDur        time.Duration
 	cacheValidationMethod string
 	llmCompileExecuted    bool
+	llmCompileSucceeded   bool
+	llmCompileFailed      bool
+	llmErrorDetail        string
 	llmCompileDur         time.Duration
 	llmFallbackUsed       bool
 	llmModels             []string
 	validationExecuted    bool
 	validationReused      bool
+	validationRepaired    bool
 	validationDur         time.Duration
 	validationMethod      string
 	validationStatus      string
 	validationIssues      []string
+	validationAttempts    []telemetry.ValidationAttempt
 	compilerCostUSD       float64
 	validatorCostUSD      float64
 	blockReasons          []telemetry.BlockReason
@@ -161,6 +181,17 @@ func (tr *requestUsageTracker) snapshotObservations() stageObservationsSnapshot 
 	}
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
+	var attempts []telemetry.ValidationAttempt
+	if len(tr.validationAttempts) > 0 {
+		attempts = make([]telemetry.ValidationAttempt, len(tr.validationAttempts))
+		for i, a := range tr.validationAttempts {
+			ac := a
+			if len(a.Issues) > 0 {
+				ac.Issues = append([]string(nil), a.Issues...)
+			}
+			attempts[i] = ac
+		}
+	}
 	return stageObservationsSnapshot{
 		localCompressExecuted: tr.localCompressExecuted,
 		localCompressDur:      tr.localCompressDur,
@@ -169,15 +200,20 @@ func (tr *requestUsageTracker) snapshotObservations() stageObservationsSnapshot 
 		cacheLookupDur:        tr.cacheLookupDur,
 		cacheValidationMethod: tr.cacheValidationMethod,
 		llmCompileExecuted:    tr.llmCompileExecuted,
+		llmCompileSucceeded:   tr.llmCompileSucceeded,
+		llmCompileFailed:      tr.llmCompileFailed,
+		llmErrorDetail:        tr.llmErrorDetail,
 		llmCompileDur:         tr.llmCompileDur,
 		llmFallbackUsed:       tr.llmFallbackUsed,
 		llmModels:             append([]string(nil), tr.llmModels...),
 		validationExecuted:    tr.validationExecuted,
 		validationReused:      tr.validationReused,
+		validationRepaired:    tr.validationRepaired,
 		validationDur:         tr.validationDur,
 		validationMethod:      tr.validationMethod,
 		validationStatus:      tr.validationStatus,
 		validationIssues:      append([]string(nil), tr.validationIssues...),
+		validationAttempts:    attempts,
 		compilerCostUSD:       tr.compilerCostUSD,
 		validatorCostUSD:      tr.validatorCostUSD,
 		blockReasons:          append([]telemetry.BlockReason(nil), tr.blockReasons...),
@@ -191,10 +227,20 @@ func blockReasonPriority(code telemetry.ReasonCode) int {
 	switch code {
 	case telemetry.ReasonValidationFailedFallback:
 		return 90
+	case telemetry.ReasonAuditFormatError:
+		return 88
 	case telemetry.ReasonBudgetTimeout:
 		return 85
 	case telemetry.ReasonCircuitOpen:
 		return 80
+	case telemetry.ReasonRateLimited:
+		return 79
+	case telemetry.ReasonCompilerError:
+		return 78
+	case telemetry.ReasonWarmupCooldown:
+		return 77
+	case telemetry.ReasonWarmupQueueFull:
+		return 76
 	case telemetry.ReasonFirstSeenWarmup:
 		return 75
 	case telemetry.ReasonCompilerUnconfigured:
@@ -279,7 +325,37 @@ func recordRequestLocalFast(ctx context.Context, saved int) {
 	}
 }
 
+func validationMethodRank(method string) int {
+	switch method {
+	case "blind_validation":
+		return 4
+	case "compare_llm":
+		return 3
+	case "local_guards":
+		return 2
+	case "schema_structural_guards":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func roundDurationMs(d time.Duration) float64 {
+	if d <= 0 {
+		return 0
+	}
+	return telemetry.RoundPct(float64(d) / float64(time.Millisecond))
+}
+
 func recordRequestLocalCompressObservation(ctx context.Context, d time.Duration, method string, saved int, guardsPassed bool, guardsDur time.Duration) {
+	guardMethod := ""
+	if guardsPassed {
+		guardMethod = "local_guards"
+	}
+	recordRequestLocalCompressObservationWithGuard(ctx, d, method, saved, guardMethod, guardsDur)
+}
+
+func recordRequestLocalCompressObservationWithGuard(ctx context.Context, d time.Duration, method string, saved int, guardMethod string, guardsDur time.Duration) {
 	tr := requestTrackerFromContext(ctx)
 	if tr == nil {
 		return
@@ -293,15 +369,26 @@ func recordRequestLocalCompressObservation(ctx context.Context, d time.Duration,
 	if method != "" {
 		tr.localCompressMethods = appendUniqueStr(tr.localCompressMethods, method)
 	}
-	if guardsPassed && !tr.validationExecuted {
+	if guardMethod != "" {
 		tr.validationExecuted = true
 		tr.validationDur += guardsDur
-		if tr.validationMethod == "" {
-			tr.validationMethod = "local_guards"
+		if validationMethodRank(guardMethod) > validationMethodRank(tr.validationMethod) || tr.validationMethod == "" {
+			tr.validationMethod = guardMethod
 		}
 		if tr.validationStatus == "" {
 			tr.validationStatus = "passed"
 		}
+		detail := "本地保护器校验通过"
+		if guardMethod == "schema_structural_guards" {
+			detail = "工具 Schema 裁剪结构保护通过（未运行文本字面量/语义审计）"
+		}
+		tr.validationAttempts = append(tr.validationAttempts, telemetry.ValidationAttempt{
+			Attempt:    len(tr.validationAttempts) + 1,
+			Method:     guardMethod,
+			Status:     "passed",
+			DurationMs: roundDurationMs(guardsDur),
+			Detail:     detail,
+		})
 	}
 	tr.mu.Unlock()
 }
@@ -326,7 +413,7 @@ func recordRequestCacheLookupObservation(ctx context.Context, d time.Duration, h
 	tr.mu.Unlock()
 }
 
-func recordRequestLLMCompileObservation(ctx context.Context, d time.Duration, fallback bool, model string) {
+func recordRequestLLMCompileObservation(ctx context.Context, d time.Duration, fallback bool, model string, succeeded bool, errDetail string) {
 	tr := requestTrackerFromContext(ctx)
 	if tr == nil {
 		return
@@ -337,7 +424,37 @@ func recordRequestLLMCompileObservation(ctx context.Context, d time.Duration, fa
 	if fallback {
 		tr.llmFallbackUsed = true
 	}
+	if succeeded {
+		tr.llmCompileSucceeded = true
+	} else {
+		tr.llmCompileFailed = true
+		if detail := sanitizeCircuitError(errDetail); detail != "" {
+			tr.llmErrorDetail = detail
+		}
+	}
 	tr.llmModels = appendUniqueStr(tr.llmModels, model)
+	tr.mu.Unlock()
+}
+
+func recordRequestLiteralRepairObservation(ctx context.Context, d time.Duration, succeeded bool, detail string) {
+	tr := requestTrackerFromContext(ctx)
+	if tr == nil {
+		return
+	}
+	status := "failed"
+	if succeeded {
+		status = "repaired"
+	}
+	tr.mu.Lock()
+	tr.validationExecuted = true
+	tr.validationDur += d
+	tr.validationAttempts = append(tr.validationAttempts, telemetry.ValidationAttempt{
+		Attempt:    len(tr.validationAttempts) + 1,
+		Method:     "literal_repair",
+		Status:     status,
+		DurationMs: roundDurationMs(d),
+		Detail:     detail,
+	})
 	tr.mu.Unlock()
 }
 
@@ -346,21 +463,52 @@ func recordRequestValidationObservation(ctx context.Context, method, status stri
 	if tr == nil {
 		return
 	}
-	if status == "failed" {
-		tr.valRejected.Store(true)
+	var issuesCopy []string
+	if len(issues) > 0 {
+		issuesCopy = append([]string(nil), issues...)
 	}
 	tr.mu.Lock()
 	tr.validationExecuted = true
 	tr.validationDur += d
-	// Prefer stronger validation methods (blind_validation > compare_llm > local_guards).
-	if method == "blind_validation" || (method == "compare_llm" && tr.validationMethod != "blind_validation") || tr.validationMethod == "" {
+	if validationMethodRank(method) > validationMethodRank(tr.validationMethod) || tr.validationMethod == "" {
 		tr.validationMethod = method
 	}
-	if status == "failed" || tr.validationStatus != "failed" {
-		tr.validationStatus = status
+	tr.validationStatus = status
+	if status == "failed" && len(issuesCopy) > 0 {
+		tr.validationIssues = append(tr.validationIssues, issuesCopy...)
+	} else if status == "passed" {
+		tr.validationIssues = nil
 	}
-	if len(issues) > 0 {
-		tr.validationIssues = append(tr.validationIssues, issues...)
+	tr.validationAttempts = append(tr.validationAttempts, telemetry.ValidationAttempt{
+		Attempt:    len(tr.validationAttempts) + 1,
+		Method:     method,
+		Status:     status,
+		DurationMs: roundDurationMs(d),
+		Issues:     issuesCopy,
+	})
+	tr.mu.Unlock()
+}
+
+func recordRequestValidationRepaired(ctx context.Context, method string, reused bool, detail string) {
+	tr := requestTrackerFromContext(ctx)
+	if tr == nil {
+		return
+	}
+	tr.mu.Lock()
+	tr.validationExecuted = true
+	tr.validationRepaired = true
+	tr.validationStatus = "passed"
+	tr.validationIssues = nil
+	if validationMethodRank(method) > validationMethodRank(tr.validationMethod) || tr.validationMethod == "" {
+		tr.validationMethod = method
+	}
+	if reused {
+		tr.validationAttempts = append(tr.validationAttempts, telemetry.ValidationAttempt{
+			Attempt: len(tr.validationAttempts) + 1,
+			Method:  method,
+			Status:  "passed",
+			Detail:  detail,
+		})
 	}
 	tr.mu.Unlock()
 }
@@ -599,18 +747,19 @@ func recordModelCallUsageContextWithProfile(ctx context.Context, called Profile,
 	}
 
 	callEvt := telemetry.ModelCallCompleted{
-		CallID:       fmt.Sprintf("call-%d-%d", time.Now().UnixNano(), modelCallSeq.Add(1)),
-		RequestID:    meta.requestID,
-		JobID:        meta.jobID,
-		Purpose:      purpose,
-		Profile:      called.Name,
-		Model:        effCalled.Model,
-		InputTokens:  int64(max(0, promptTok)),
-		OutputTokens: int64(max(0, completionTok)),
-		Pricing:      pricingSnap,
-		CostUSD:      costUSD,
-		PricingBasis: pricingBasis,
-		Timestamp:    time.Now(),
+		CallID:             fmt.Sprintf("call-%d-%d", time.Now().UnixNano(), modelCallSeq.Add(1)),
+		RequestID:          meta.requestID,
+		JobID:              meta.jobID,
+		DryRunExperimentID: meta.dryRunExperimentID,
+		Purpose:            purpose,
+		Profile:            called.Name,
+		Model:              effCalled.Model,
+		InputTokens:        int64(max(0, promptTok)),
+		OutputTokens:       int64(max(0, completionTok)),
+		Pricing:            pricingSnap,
+		CostUSD:            costUSD,
+		PricingBasis:       pricingBasis,
+		Timestamp:          time.Now(),
 	}
 	telemetryBus.EmitModelCallCompleted(callEvt)
 
@@ -655,10 +804,10 @@ func recordModelCallUsageContextWithProfile(ctx context.Context, called Profile,
 	}
 }
 
-// Unified in-process telemetry bus, persisted cost ledger, process-lifetime session ledger, and dry-run lab singletons.
+// Unified in-process telemetry bus, persisted cost ledger, constant-memory session ledger, and dry-run lab singletons.
 var (
 	costLedger      = telemetry.NewMemoryLedgerStore(telemetry.DefaultMaxLedgerEntries)
-	sessionLedger   = telemetry.NewMemoryLedgerStore(telemetry.DefaultMaxLedgerEntries)
+	sessionLedger   = telemetry.NewSessionLedgerStore()
 	dryRunLab       = telemetry.NewDryRunLab()
 	telemetryBus    = initTelemetryBus()
 	ledgerPersistMu sync.Mutex
@@ -767,22 +916,28 @@ func buildCompilerProfileView(p Profile) CompilerProfile {
 	}
 }
 
-// ==================== PersistenceHealth Tracking (R2-P2-10) ====================
+// ==================== PersistenceHealth Tracking (R2-P2-10 / A-P2-03) ====================
+
+type storePersistenceInternal struct {
+	loadError        string
+	writeError       string
+	lastLoadAt       time.Time
+	lastWriteAt      time.Time
+	failedReads      uint64
+	failedWrites     uint64
+	consecReadFails  uint64
+	consecWriteFails uint64
+}
 
 type persistenceHealthState struct {
-	mu                  sync.RWMutex
-	status              string
-	lastSuccessAt       time.Time
-	lastAttemptAt       time.Time
-	failedWrites        uint64
-	consecutiveFailures uint64
-	lastError           string
-	activeErrors        map[string]string
+	mu            sync.RWMutex
+	lastSuccessAt time.Time
+	lastAttemptAt time.Time
+	stores        map[string]*storePersistenceInternal
 }
 
 var persistenceHealth = &persistenceHealthState{
-	status:       "ok",
-	activeErrors: make(map[string]string),
+	stores: make(map[string]*storePersistenceInternal),
 }
 
 func persistenceStoreKey(op string) string {
@@ -798,71 +953,158 @@ func persistenceStoreKey(op string) string {
 	}
 }
 
-func recordPersistenceAttempt(op string, err error) {
+func (p *persistenceHealthState) ensureStoreLocked(storeKey string) *storePersistenceInternal {
+	if p.stores == nil {
+		p.stores = make(map[string]*storePersistenceInternal)
+	}
+	st := p.stores[storeKey]
+	if st == nil {
+		st = &storePersistenceInternal{}
+		p.stores[storeKey] = st
+	}
+	return st
+}
+
+// recordPersistenceRead records a read/load operation independently from write health (A-P2-03).
+func recordPersistenceRead(op string, err error) {
 	now := time.Now().UTC()
 	storeKey := persistenceStoreKey(op)
 	persistenceHealth.mu.Lock()
 	defer persistenceHealth.mu.Unlock()
-	if persistenceHealth.activeErrors == nil {
-		persistenceHealth.activeErrors = make(map[string]string)
-	}
+	st := persistenceHealth.ensureStoreLocked(storeKey)
 	persistenceHealth.lastAttemptAt = now
 	if err == nil {
+		st.lastLoadAt = now
+		st.loadError = ""
+		st.consecReadFails = 0
 		persistenceHealth.lastSuccessAt = now
-		delete(persistenceHealth.activeErrors, storeKey)
-		if len(persistenceHealth.activeErrors) == 0 {
-			persistenceHealth.consecutiveFailures = 0
-			persistenceHealth.lastError = ""
-			persistenceHealth.status = "ok"
-		} else {
-			for _, msg := range persistenceHealth.activeErrors {
-				persistenceHealth.lastError = msg
-				break
-			}
-			persistenceHealth.status = "degraded"
-		}
 		return
 	}
-	persistenceHealth.failedWrites++
-	persistenceHealth.consecutiveFailures++
-	errMsg := sanitizeCircuitError(fmt.Sprintf("%s: %v", op, err))
-	persistenceHealth.activeErrors[storeKey] = errMsg
-	persistenceHealth.lastError = errMsg
-	if persistenceHealth.lastSuccessAt.IsZero() || persistenceHealth.consecutiveFailures >= 3 {
-		persistenceHealth.status = "error"
-	} else {
-		persistenceHealth.status = "degraded"
+	st.failedReads++
+	st.consecReadFails++
+	st.loadError = sanitizeCircuitError(fmt.Sprintf("%s: %v", op, err))
+}
+
+// recordPersistenceWrite records a write/save operation independently from read health (A-P2-03).
+// Clean no-op saves (wrote=false, err=nil) NEVER clear load or write errors!
+func recordPersistenceWrite(op string, wrote bool, err error) {
+	if err == nil && !wrote {
+		return
 	}
+	now := time.Now().UTC()
+	storeKey := persistenceStoreKey(op)
+	persistenceHealth.mu.Lock()
+	defer persistenceHealth.mu.Unlock()
+	st := persistenceHealth.ensureStoreLocked(storeKey)
+	persistenceHealth.lastAttemptAt = now
+	if err == nil {
+		st.lastWriteAt = now
+		st.writeError = ""
+		st.consecWriteFails = 0
+		persistenceHealth.lastSuccessAt = now
+		return
+	}
+	st.failedWrites++
+	st.consecWriteFails++
+	st.writeError = sanitizeCircuitError(fmt.Sprintf("%s: %v", op, err))
+}
+
+// recordPersistenceAttempt routes legacy callers cleanly to separated read vs write health tracking.
+func recordPersistenceAttempt(op string, err error) {
+	if strings.HasSuffix(op, "_load") {
+		recordPersistenceRead(op, err)
+		return
+	}
+	recordPersistenceWrite(op, true, err)
 }
 
 func resetPersistenceHealth() {
 	persistenceHealth.mu.Lock()
-	persistenceHealth.status = "ok"
 	persistenceHealth.lastSuccessAt = time.Time{}
 	persistenceHealth.lastAttemptAt = time.Time{}
-	persistenceHealth.failedWrites = 0
-	persistenceHealth.consecutiveFailures = 0
-	persistenceHealth.lastError = ""
-	persistenceHealth.activeErrors = make(map[string]string)
+	persistenceHealth.stores = make(map[string]*storePersistenceInternal)
 	persistenceHealth.mu.Unlock()
 }
 
 func persistenceHealthSnapshot() telemetry.PersistenceHealth {
 	persistenceHealth.mu.RLock()
-	status := persistenceHealth.status
-	if status == "" {
-		status = "ok"
-	}
 	out := telemetry.PersistenceHealth{
-		Status:       status,
-		FailedWrites: persistenceHealth.failedWrites,
-		LastError:    persistenceHealth.lastError,
+		Status: "ok",
 	}
 	if !persistenceHealth.lastSuccessAt.IsZero() {
 		out.LastSuccessAt = persistenceHealth.lastSuccessAt.Format(time.RFC3339)
 	}
 	if !persistenceHealth.lastAttemptAt.IsZero() {
 		out.LastAttemptAt = persistenceHealth.lastAttemptAt.Format(time.RFC3339)
+	}
+	if len(persistenceHealth.stores) > 0 {
+		out.Stores = make(map[string]telemetry.StorePersistenceHealth, len(persistenceHealth.stores))
+	}
+	storeOrder := []string{"ledger", "savings", "audit_history"}
+	seen := make(map[string]bool, len(persistenceHealth.stores))
+	for _, k := range storeOrder {
+		if _, ok := persistenceHealth.stores[k]; ok {
+			seen[k] = true
+		}
+	}
+	for k := range persistenceHealth.stores {
+		if !seen[k] {
+			storeOrder = append(storeOrder, k)
+		}
+	}
+	hasAnyError := false
+	hasSevereError := false
+	for _, k := range storeOrder {
+		st, ok := persistenceHealth.stores[k]
+		if !ok || st == nil {
+			continue
+		}
+		out.FailedReads += st.failedReads
+		out.FailedWrites += st.failedWrites
+		stStatus := "ok"
+		if st.loadError != "" || st.writeError != "" {
+			hasAnyError = true
+			if st.consecWriteFails >= 3 || st.consecReadFails >= 3 ||
+				(st.writeError != "" && st.lastWriteAt.IsZero()) ||
+				(st.loadError != "" && st.lastLoadAt.IsZero()) {
+				stStatus = "error"
+				hasSevereError = true
+			} else {
+				stStatus = "degraded"
+			}
+		}
+		if st.loadError != "" && out.LoadError == "" {
+			out.LoadError = st.loadError
+		}
+		if st.writeError != "" && out.WriteError == "" {
+			out.WriteError = st.writeError
+		}
+		sh := telemetry.StorePersistenceHealth{
+			Status:       stStatus,
+			LoadError:    st.loadError,
+			WriteError:   st.writeError,
+			FailedReads:  st.failedReads,
+			FailedWrites: st.failedWrites,
+		}
+		if !st.lastLoadAt.IsZero() {
+			sh.LastLoadAt = st.lastLoadAt.Format(time.RFC3339)
+		}
+		if !st.lastWriteAt.IsZero() {
+			sh.LastWriteAt = st.lastWriteAt.Format(time.RFC3339)
+		}
+		out.Stores[k] = sh
+	}
+	if hasAnyError {
+		if hasSevereError || persistenceHealth.lastSuccessAt.IsZero() {
+			out.Status = "error"
+		} else {
+			out.Status = "degraded"
+		}
+		if out.WriteError != "" {
+			out.LastError = out.WriteError
+		} else {
+			out.LastError = out.LoadError
+		}
 	}
 	persistenceHealth.mu.RUnlock()
 	out.PendingEvents = costLedger.PendingEvents() + savingsHistory.pendingEventsCount()
@@ -885,7 +1127,7 @@ func loadCostLedgerErr() error {
 	ledgerPersistMu.Lock()
 	defer ledgerPersistMu.Unlock()
 	err := costLedger.Load(ledgerFilePath())
-	recordPersistenceAttempt("ledger_load", err)
+	recordPersistenceRead("ledger_load", err)
 	return err
 }
 
@@ -896,8 +1138,8 @@ func loadCostLedger() {
 func saveCostLedgerErr() error {
 	ledgerPersistMu.Lock()
 	defer ledgerPersistMu.Unlock()
-	err := costLedger.Save(ledgerFilePath())
-	recordPersistenceAttempt("ledger_save", err)
+	wrote, err := costLedger.SaveWithStatus(ledgerFilePath())
+	recordPersistenceWrite("ledger_save", wrote, err)
 	return err
 }
 
@@ -906,8 +1148,11 @@ func saveCostLedger() {
 }
 
 func resetAllTelemetryState() {
+	telemetryBus.ResetDedup()
 	_ = costLedger.Reset()
-	_ = sessionLedger.Reset()
+	if sessionLedger != nil {
+		_ = sessionLedger.Reset()
+	}
 	dryRunLab.Reset(time.Now())
 	savingsHistory.reset()
 	resetPersistenceHealth()

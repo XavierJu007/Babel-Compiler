@@ -1215,17 +1215,20 @@ func prepareAndFastTranslateMessageBlock(ctx context.Context, protocol, role, te
 		if failReason, recentlyFailed := getWarmupFailureReason(cacheKey); recentlyFailed {
 			warmed = false
 			strategy = "warmup_cooldown"
-			blockCode = telemetry.ReasonValidationFailedFallback
+			blockCode = telemetry.ReasonWarmupCooldown
 			reason = "该文本上次后台预热失败，冷却期暂保留原文：" + failReason
 		} else if !shouldWarmupBlock(role, cacheKey) {
 			warmed = false
 			reason = "一次性 user 文本未达预热频次阈值，本次保留原文直通"
 		} else {
-			status := enqueueShadowWarmupWithMode(protocol, role, text, p, &cfgSnapshot, blockDialect, activeKeywords, domains, cacheKey, autoRepairLiterals, dryRun)
+			expID := modelCallMetaFromContext(ctx).dryRunExperimentID
+			status := enqueueShadowWarmupWithExperiment(protocol, role, text, p, &cfgSnapshot, blockDialect, activeKeywords, domains, cacheKey, autoRepairLiterals, dryRun, expID)
 			switch status {
 			case warmupInFlight:
 				reason = "该文本已在后台预热，本次保留原文直通"
 			case warmupQueueFull:
+				strategy = "warmup_queue_full"
+				blockCode = telemetry.ReasonWarmupQueueFull
 				reason = "预热队列已满，本次保留原文直通"
 			}
 		}
@@ -1308,12 +1311,12 @@ func prepareAndFastTranslateMessageBlock(ctx context.Context, protocol, role, te
 				Original: text, Compiled: text,
 				Decision:   "kept_original",
 				Strategy:   "audit_format_cooldown",
-				ReasonCode: telemetry.ReasonValidationFailedFallback,
+				ReasonCode: telemetry.ReasonAuditFormatError,
 				Reason:     rs,
 			})
 			return proxyBlockResult{
 				compiled: text, logID: logID, origTok: origTok, compTok: origTok,
-				reasonCode: telemetry.ReasonValidationFailedFallback, strategy: "audit_format_cooldown", reason: rs,
+				reasonCode: telemetry.ReasonAuditFormatError, strategy: "audit_format_cooldown", reason: rs,
 			}, nil, true
 		}
 	}
@@ -1567,20 +1570,21 @@ func finishSyncTranslateMessageBlock(ctx context.Context, s *proxySyncCompileSta
 			}
 			entry.Strategy = "audit_format_error"
 			entry.Reason = "审计模型返回非标准 JSON（未影响熔断与并发窗口），已保留原文：" + errDetail
-			blockCode = telemetry.ReasonValidationFailedFallback
+			blockCode = telemetry.ReasonAuditFormatError
 		} else if kind == compilerErrRateLimit {
 			errDetail := sanitizeCircuitError(err.Error())
 			entry.Strategy = "rate_limited"
 			entry.Reason = "编译触发 429 限流（AIMD 已降并发退避，未熔断），已保留原文：" + errDetail
-			blockCode = telemetry.ReasonCircuitOpen
+			blockCode = telemetry.ReasonRateLimited
 		} else {
 			errDetail := sanitizeCircuitError(err.Error())
+			entry.Strategy = "compiler_error"
 			if errDetail != "" {
 				entry.Reason = "编译或审计服务异常，已保留原文：" + errDetail
 			} else {
 				entry.Reason = "编译或审计服务异常，已保留原文"
 			}
-			blockCode = telemetry.ReasonCircuitOpen
+			blockCode = telemetry.ReasonCompilerError
 		}
 		entry.ReasonCode = blockCode
 		appendProxyLog(entry)
@@ -2495,6 +2499,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			emitProxyTerminalLog(adapter.protocol, termStatus, 0, 0, 0, 0, upstreamStatus, time.Since(reqStartedAt).Milliseconds())
 		}()
 		var clientOversizeLimit int64
+		setDiagnosticHeader(w.Header(), "X-Babel-Request-Id", requestID)
 		upstreamStatus, clientOversizeLimit = streamPassthroughBodyWithPrefixAndOutcome(w, r, adapter.protocol, targetURL, status, body, preReadPrefix, contentLength, extra)
 		if clientOversizeLimit > 0 {
 			if status != "oversize" {
@@ -2588,10 +2593,15 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	compileCtx := withRequestUsageTracker(r.Context(), usageTracker)
 	compileCtx = withPrimaryProfile(compileCtx, p)
 	callOrigin := modelCallOriginLiveProxy
+	var dryRunExperimentID string
 	if dryRun {
 		callOrigin = modelCallOriginDryRun
+		dryRunExperimentID = dryRunLab.ActiveExperimentID()
 	}
 	compileCtx = withModelCallOrigin(compileCtx, callOrigin, requestID, "")
+	if dryRunExperimentID != "" {
+		compileCtx = withDryRunExperimentID(compileCtx, dryRunExperimentID)
+	}
 	var cancelCompile context.CancelFunc
 	if budget := resolveRequestCompileBudget(r); budget > 0 {
 		compileCtx, cancelCompile = context.WithTimeout(compileCtx, budget)
@@ -2633,6 +2643,13 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	)
 
 	if passthroughMode {
+		// A-P1-02: collectBlocks only pre-counts short/excluded blocks into estOrigTotal;
+		// add every collected eligible block so explicit passthrough retains the full request denominator.
+		for _, b := range blocks {
+			t := countProxyTokens(b.text, p.TokenEncoding)
+			estOrigTotal += t
+			estCompTotal += t
+		}
 		stageTrace.RecordObservation(pipeline.StageObservation{
 			Stage:    pipeline.StageLocalCompress,
 			Executed: false,
@@ -2652,11 +2669,12 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			Detail:   "当前处于仅透传模式（passthrough），未调用编译模型",
 		})
 		stageTrace.RecordObservation(pipeline.StageObservation{
-			Stage:    pipeline.StageValidate,
-			Executed: false,
-			Status:   pipeline.StageStatusNotApplicable,
-			Method:   "not_applicable",
-			Detail:   "当前处于仅透传模式（passthrough），原文未改动无需校验",
+			Stage:            pipeline.StageValidate,
+			Executed:         false,
+			Status:           pipeline.StageStatusNotApplicable,
+			Method:           "not_applicable",
+			Detail:           "当前处于仅透传模式（passthrough），原文未改动无需校验",
+			FinalDisposition: "not_applicable",
 		})
 	} else {
 		handledToolDescs := compressToolDescs && hasCollectedToolDescriptionBlocks(blocks)
@@ -2668,8 +2686,9 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			if !dryRun {
 				schemaStart := time.Now()
 				if schemaOrig, schemaSaved, origToolsJSON, compToolsJSON, ok := compactUnprotectedToolSchemasDetailsWithOptions(adapter.protocol, payload, skipCache, compactSchemaDescs, p.TokenEncoding, wantToolsLogJSON); ok && schemaSaved > 0 {
-					recordRequestLocalCompressObservation(compileCtx, time.Since(schemaStart), "local_tool_schema", schemaSaved, true, 0)
-					recordRequestBlockReason(compileCtx, "tools", "local_tool_schema", telemetry.ReasonAdoptedLocal, "工具定义 Schema 本地无损瘦身", "local_guards")
+					schemaDur := time.Since(schemaStart)
+					recordRequestLocalCompressObservationWithGuard(compileCtx, schemaDur, "local_tool_schema", schemaSaved, "schema_structural_guards", schemaDur)
+					recordRequestBlockReason(compileCtx, "tools", "local_tool_schema", telemetry.ReasonAdoptedLocal, "工具定义 Schema 本地无损瘦身", "schema_structural_guards")
 					mutated = true
 					origTokens += schemaOrig
 					savedTokens += schemaSaved
@@ -2691,7 +2710,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 							Ratio:               ratio,
 							MeasurementKind:     kind,
 							MeasurementEncoding: enc,
-							ValidationMethod:    "local_guards",
+							ValidationMethod:    "schema_structural_guards",
 							ElapsedMs:           time.Since(compileStart).Milliseconds(),
 							Strategy:            "local_tool_schema",
 						})
@@ -2701,8 +2720,9 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			} else {
 				schemaStart := time.Now()
 				if schemaOrig, schemaSaved, origToolsJSON := estimateUnprotectedToolSchemasDetailsWithOptions(adapter.protocol, payload, skipCache, compactSchemaDescs, p.TokenEncoding, wantToolsLogJSON); schemaSaved > 0 {
-					recordRequestLocalCompressObservation(compileCtx, time.Since(schemaStart), "local_tool_schema", schemaSaved, true, 0)
-					recordRequestBlockReason(compileCtx, "tools", "local_tool_schema", telemetry.ReasonDryRun, "Dry-Run 工具定义 Schema 可省测算", "local_guards")
+					schemaDur := time.Since(schemaStart)
+					recordRequestLocalCompressObservationWithGuard(compileCtx, schemaDur, "local_tool_schema", schemaSaved, "schema_structural_guards", schemaDur)
+					recordRequestBlockReason(compileCtx, "tools", "local_tool_schema", telemetry.ReasonDryRun, "Dry-Run 工具定义 Schema 可省测算", "schema_structural_guards")
 					origTokens += schemaOrig
 					savedTokens += schemaSaved
 					schemaSavedDelta = schemaSaved
@@ -2724,7 +2744,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 							Ratio:               ratio,
 							MeasurementKind:     kind,
 							MeasurementEncoding: enc,
-							ValidationMethod:    "local_guards",
+							ValidationMethod:    "schema_structural_guards",
 							ElapsedMs:           time.Since(compileStart).Milliseconds(),
 							Strategy:            "local_tool_schema",
 						})
@@ -2737,7 +2757,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		obs = usageTracker.snapshotObservations()
 		usedLocal = usageTracker.usedLocal.Load() || schemaSavedDelta > 0 || pendingToolCompacted > 0
 		usedCache = usageTracker.usedCache.Load()
-		usedLLM = usageTracker.compilerIn.Load() > 0 || usageTracker.compilerOut.Load() > 0
+		usedLLM = obs.llmCompileSucceeded
 		valRejected = usageTracker.valRejected.Load()
 		isLocalOnly := normalizeStrategyPreset(p.StrategyPreset) == "local_only"
 
@@ -2813,11 +2833,18 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			}
 			llmStatus := pipeline.StageStatusPassed
 			llmDetail := fmt.Sprintf("编译模型输入 %d / 输出 %d tok", usageTracker.compilerIn.Load(), usageTracker.compilerOut.Load())
-			if !usedLLM {
+			if !obs.llmCompileSucceeded || (obs.llmCompileFailed && !mutated && !(dryRun && savedTokens > 0)) {
 				llmStatus = pipeline.StageStatusFailed
-				llmDetail = "编译模型调用未返回有效压缩结果"
+				if obs.llmErrorDetail != "" {
+					llmDetail = "编译模型调用失败：" + obs.llmErrorDetail
+				} else {
+					llmDetail = "编译模型调用未返回有效压缩结果"
+				}
 			}
 			llmEv := []string{fmt.Sprintf("输入 %d / 输出 %d tok", usageTracker.compilerIn.Load(), usageTracker.compilerOut.Load())}
+			if llmStatus == pipeline.StageStatusFailed && obs.llmErrorDetail != "" {
+				llmEv = append(llmEv, "错误: "+obs.llmErrorDetail)
+			}
 			if len(obs.llmModels) > 0 {
 				llmEv = append(llmEv, "调用模型: "+strings.Join(obs.llmModels, ", "))
 			}
@@ -2855,16 +2882,37 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 
 		if obs.validationExecuted {
 			vStatus := pipeline.StageStatusPassed
-			if obs.validationStatus == "failed" || valRejected {
+			if valRejected || obs.validationStatus == "failed" {
 				vStatus = pipeline.StageStatusFailed
 			}
 			vMethod := obs.validationMethod
 			if vMethod == "" {
 				vMethod = "local_guards"
 			}
+			finalDisp := "fallback_original"
+			if vStatus == pipeline.StageStatusPassed {
+				switch {
+				case obs.validationRepaired && !dryRun && mutated:
+					finalDisp = "adopted_after_repair"
+				case dryRun && savedTokens > 0:
+					finalDisp = "dry_run_would_adopt"
+				case obs.validationRepaired:
+					finalDisp = "adopted_after_repair"
+				case mutated:
+					finalDisp = "adopted"
+				}
+			}
 			var vDetail string
 			var vEvidence []string
 			switch vMethod {
+			case "schema_structural_guards":
+				if vStatus == pipeline.StageStatusPassed {
+					vDetail = "工具 Schema 裁剪结构保护通过（未运行文本字面量/语义审计）"
+					vEvidence = []string{"工具 Schema 结构裁剪与字段保护通过", "未运行文本字面量/代码/数字语义审计"}
+				} else {
+					vDetail = "工具 Schema 裁剪结构保护未通过，已保留原定义"
+					vEvidence = append([]string(nil), obs.validationIssues...)
+				}
 			case "local_guards":
 				if vStatus == pipeline.StageStatusPassed {
 					vDetail = "本地保护器校验通过（字面量/代码/数字不变量，未调用语义审计模型）"
@@ -2907,14 +2955,20 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 					vEvidence = append([]string(nil), obs.validationIssues...)
 				}
 			}
+			if obs.validationRepaired && vStatus == pipeline.StageStatusPassed {
+				vDetail = "初次校验未通过，自动字面量修复后二次校验通过"
+				vEvidence = append([]string{"初次校验未通过 → 自动字面量修复已应用 → 二次校验通过"}, vEvidence...)
+			}
 			stageTrace.RecordObservation(pipeline.StageObservation{
-				Stage:    pipeline.StageValidate,
-				Executed: true,
-				Status:   vStatus,
-				Duration: obs.validationDur,
-				Method:   vMethod,
-				Detail:   vDetail,
-				Evidence: vEvidence,
+				Stage:            pipeline.StageValidate,
+				Executed:         true,
+				Status:           vStatus,
+				Duration:         obs.validationDur,
+				Method:           vMethod,
+				Detail:           vDetail,
+				Evidence:         vEvidence,
+				Attempts:         obs.validationAttempts,
+				FinalDisposition: finalDisp,
 			})
 		} else if obs.validationReused {
 			cachedMethod := obs.cacheValidationMethod
@@ -2922,11 +2976,12 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				cachedMethod = "cached"
 			}
 			stageTrace.RecordObservation(pipeline.StageObservation{
-				Stage:    pipeline.StageValidate,
-				Executed: false,
-				Status:   pipeline.StageStatusReusedValidation,
-				Method:   "reused_validation",
-				Detail:   "复用已校验缓存条目，本次未重复调用校验模型",
+				Stage:            pipeline.StageValidate,
+				Executed:         false,
+				Status:           pipeline.StageStatusReusedValidation,
+				Method:           "reused_validation",
+				Detail:           "复用已校验缓存条目，本次未重复调用校验模型",
+				FinalDisposition: "reused_validation",
 				Evidence: []string{
 					"缓存条目原校验方式: " + cachedMethod,
 					"本次请求未重复执行验证调用",
@@ -2934,11 +2989,12 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			})
 		} else {
 			stageTrace.RecordObservation(pipeline.StageObservation{
-				Stage:    pipeline.StageValidate,
-				Executed: false,
-				Status:   pipeline.StageStatusNotApplicable,
-				Method:   "not_applicable",
-				Detail:   "未改写正文，无需校验",
+				Stage:            pipeline.StageValidate,
+				Executed:         false,
+				Status:           pipeline.StageStatusNotApplicable,
+				Method:           "not_applicable",
+				Detail:           "未改写正文，无需校验",
+				FinalDisposition: "not_applicable",
 			})
 		}
 	}
@@ -3167,6 +3223,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			if !passthroughMode && upOK && localFastSavedEst > 0 {
 				evtLocalFastSaved = int64(localFastSavedEst)
 			}
+			evtOrig := int64(reqOrigTokens)
 			evtSent := int64(reqOrigTokens)
 			if !dryRun && !passthroughMode && upOK && evtSaved > 0 && int64(reqOrigTokens) >= evtSaved {
 				evtSent = int64(reqOrigTokens) - evtSaved
@@ -3181,16 +3238,21 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 
 			consumerPricing, consumerPricingBasis := resolveConsumerPricingSnapshot(p, adapter.protocol, upstreamModel)
 			tokenEnc := normalizeTokenEncoding(p.TokenEncoding)
-			origSrc := "heuristic"
+			localSrc := "heuristic"
 			if tokenEnc != "estimate" {
-				origSrc = "tokenizer"
+				localSrc = "tokenizer"
 			}
-			if !mutated && !dryRun && realUsage.PromptTokens > 0 {
-				origSrc = "provider"
-			}
-			sentSrc := origSrc
-			if realUsage.PromptTokens > 0 {
+			origSrc := localSrc
+			sentSrc := localSrc
+			// A-P1-02: ONLY label Original or Sent as "provider" when that exact stored value
+			// actually came from realUsage.PromptTokens; never label a local count as "provider".
+			if upOK && !dryRun && realUsage.PromptTokens > 0 {
+				evtSent = int64(realUsage.PromptTokens)
 				sentSrc = "provider"
+				if !mutated && evtSaved == 0 {
+					evtOrig = int64(realUsage.PromptTokens)
+					origSrc = "provider"
+				}
 			}
 			savingsSrc := "estimated"
 			if origSrc == "provider" && sentSrc == "provider" {
@@ -3206,6 +3268,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 
 			evt := telemetry.RequestCompleted{
 				RequestID:                   requestID,
+				DryRunExperimentID:          dryRunExperimentID,
 				Timestamp:                   time.Now(),
 				Protocol:                    adapter.protocol,
 				ClientName:                  clientName,
@@ -3222,7 +3285,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				ReasonLabel:                 reasonLabel,
 				ReasonDetail:                reasonDetail,
 				BlockReasons:                obs.blockReasons,
-				OriginalTokens:              int64(reqOrigTokens),
+				OriginalTokens:              evtOrig,
 				SentTokens:                  evtSent,
 				SavedTokens:                 evtSaved,
 				LocalFastSavedTokens:        evtLocalFastSaved,
@@ -3282,7 +3345,12 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			markProxyLogsUpstreamOutcomeWithStatus(logIDs, "upstream_error", "上游转发失败，未计入有效节省", http.StatusBadGateway)
 		}
 		finalizeTelemetry(false, http.StatusBadGateway, "upstream_error", proxyUpstreamUsage{})
+		setDiagnosticHeader(w.Header(), "X-Babel-Request-Id", requestID)
 		setDiagnosticHeader(w.Header(), "X-Babel-Status", "upstream_error")
+		if reqOrigTokens > 0 {
+			setDiagnosticHeader(w.Header(), "X-Babel-Request-Original-Tokens", strconv.Itoa(reqOrigTokens))
+			setDiagnosticHeader(w.Header(), "X-Babel-Request-Sent-Tokens", strconv.Itoa(reqSentTokens))
+		}
 		writeProxyError(w, adapter.protocol, http.StatusBadGateway, "api_error", fmt.Sprintf("上游转发失败: %s", sanitizeOutboundError(err).Error()))
 		emitProxyTerminalLog(adapter.protocol, "upstream_error", compileElapsedMS, 0, 0, len(blocks), http.StatusBadGateway, time.Since(reqStartedAt).Milliseconds())
 		return
@@ -3387,8 +3455,13 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	}
 
 	copyProxyResponseHeaders(w.Header(), resp.Header)
+	setDiagnosticHeader(w.Header(), "X-Babel-Request-Id", requestID)
 	setDiagnosticHeader(w.Header(), "X-Babel-Status", babelStatus)
 	setDiagnosticHeader(w.Header(), "X-Babel-Compile-Ms", fmt.Sprintf("%d", compileElapsedMS))
+	if reqOrigTokens > 0 {
+		setDiagnosticHeader(w.Header(), "X-Babel-Request-Original-Tokens", strconv.Itoa(reqOrigTokens))
+		setDiagnosticHeader(w.Header(), "X-Babel-Request-Sent-Tokens", strconv.Itoa(reqSentTokens))
+	}
 	if upstreamOK {
 		if dryRun && savedTokens > 0 {
 			setDiagnosticHeader(w.Header(), "X-Babel-Dry-Run-Saved-Tokens", strconv.Itoa(savedTokens))

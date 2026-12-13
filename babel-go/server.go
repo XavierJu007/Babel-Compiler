@@ -854,29 +854,32 @@ func newServerMux() *http.ServeMux {
 					json.NewEncoder(w).Encode(map[string]string{"detail": err.Error()})
 					return
 				}
-				var (
-					hasPresetPatch  bool
-					normPreset      string
-					validatedPreset validatedProxyPolicyPatch
-				)
 				if req.StrategyPreset != nil {
-					normPreset = normalizeStrategyPreset(*req.StrategyPreset)
-					var presetPatch proxyPolicyPatch
-					presetPatch, hasPresetPatch, err = buildStrategyPresetPatch(normPreset)
-					if err != nil {
+					if err := validateStrategyPreset(*req.StrategyPreset); err != nil {
 						w.WriteHeader(http.StatusBadRequest)
 						json.NewEncoder(w).Encode(map[string]string{"detail": err.Error()})
 						return
 					}
-					if hasPresetPatch {
-						validatedPreset, err = validateProxyPolicyPatch(presetPatch)
-						if err != nil {
-							w.WriteHeader(http.StatusBadRequest)
-							json.NewEncoder(w).Encode(map[string]string{"detail": err.Error()})
-							return
-						}
+				}
+				// A-P2-04: hold configMutationMutex through resolve -> persist -> single atomic runtime publication
+				// so concurrent policy updates can never interleave between persist and publish.
+				configMutationMutex.Lock()
+				var (
+					normPreset string
+					patches    []sourcedValidatedPatch
+				)
+				if req.StrategyPreset != nil {
+					var (
+						validatedPreset validatedProxyPolicyPatch
+						hasPresetPatch  bool
+					)
+					normPreset, validatedPreset, hasPresetPatch, err = resolveStrategyPresetPatchWithPrecedence(*req.StrategyPreset)
+					if err != nil {
+						configMutationMutex.Unlock()
+						w.WriteHeader(http.StatusBadRequest)
+						json.NewEncoder(w).Encode(map[string]string{"detail": err.Error()})
+						return
 					}
-					configMutationMutex.Lock()
 					cfg := loadConfig()
 					activeName := firstNonEmpty(cfg.ActiveProfile, "default")
 					var saveErr error
@@ -885,21 +888,19 @@ func newServerMux() *http.ServeMux {
 						cfg.Profiles[activeName] = prof
 						saveErr = writeConfigFile(cfg)
 					}
-					configMutationMutex.Unlock()
 					if saveErr != nil {
+						configMutationMutex.Unlock()
 						w.WriteHeader(http.StatusInternalServerError)
 						json.NewEncoder(w).Encode(map[string]string{"detail": "保存策略预设失败: " + saveErr.Error()})
 						return
 					}
-				}
-				// Publish runtime state ONLY after validation and persistence have succeeded.
-				if req.StrategyPreset != nil {
 					if hasPresetPatch {
-						applyValidatedProxyPolicyPatch(validatedPreset, "preset:"+normPreset)
+						patches = append(patches, sourcedValidatedPatch{patch: validatedPreset, source: "preset:" + normPreset})
 					}
-					dryRunLab.SyncPreset(normPreset)
 				}
-				applyValidatedProxyPolicyPatch(validatedReq, "runtime_api")
+				patches = append(patches, sourcedValidatedPatch{patch: validatedReq, source: "runtime_api"})
+				publishProxyPolicyAtomically(normPreset, patches...)
+				configMutationMutex.Unlock()
 			}
 			now := time.Now()
 			effProfile, _ := syncServerCircuitBreakers(loadConfig())
@@ -1002,6 +1003,7 @@ func newServerMux() *http.ServeMux {
 			"roi":                  proxyROISummaryForProfile(effProfile),
 			"session_roi":          proxySessionROISummaryForProfile(effProfile),
 			"ledger_roi":           proxyLedgerROISummaryForProfile(effProfile),
+			"persistence_health":   persistenceHealthSnapshot(),
 			"breakdown":            proxyBreakdownSnapshot(),
 			"storage":              storage,
 			"setup": map[string]any{
@@ -1117,6 +1119,16 @@ func newServerMux() *http.ServeMux {
 			w.Header().Set("Allow", http.MethodGet)
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			json.NewEncoder(w).Encode(map[string]string{"detail": "仅支持 GET"})
+			return
+		}
+		if reqID := strings.TrimSpace(r.URL.Query().Get("request_id")); reqID != "" {
+			lookup := costLedger.QueryByRequestID(reqID)
+			if !lookup.Found {
+				w.WriteHeader(http.StatusNotFound)
+				json.NewEncoder(w).Encode(lookup)
+				return
+			}
+			writeJSONWithWeakETag(w, r, lookup)
 			return
 		}
 		rangeKey := strings.TrimSpace(r.URL.Query().Get("range"))
@@ -1427,24 +1439,24 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 		handler = serverHandlerHook(handler)
 	}
 
-	// 服务端模式才启用代理提速默认值；已保存的策略预设与显式环境变量、CLI 会话标志按顺序覆盖这里的默认。
+	// 服务端模式才启用代理提速默认值；统一按 CLI > env > saved preset > defaults 优先级一次性原子发布。
 	configureProxySpeedDefaults()
 	savedCfg := loadConfig()
 	activeProf := getActiveProfile(savedCfg, strings.TrimSpace(opts.DefaultProfile))
+	var startupPatches []sourcedValidatedPatch
+	var startupPreset string
 	if savedPreset := strings.TrimSpace(activeProf.StrategyPreset); savedPreset != "" && normalizeStrategyPreset(savedPreset) != StrategyPresetCustom {
-		_ = applyStrategyPresetOnStartup(savedPreset)
+		if norm, vPreset, hasPatch, pErr := resolveStrategyPresetPatchWithPrecedence(savedPreset); pErr == nil {
+			startupPreset = norm
+			if hasPatch {
+				startupPatches = append(startupPatches, sourcedValidatedPatch{patch: vPreset, source: "preset:" + norm})
+			}
+		}
 	}
-	if proxyValidationCachePersist {
-		initValidationCacheFromDisk()
-	}
-	loadSavingsHistory()
-	startSavingsFlusher()
-	loadAuditHistory()
-	startAuditHistoryFlusher()
 	if opts.DryRun != nil || opts.CompileBudget != nil || opts.AsyncWarmup != nil ||
 		opts.LocalFastPath != nil || opts.SkipCacheControl != nil || opts.CompressDeveloper != nil ||
 		opts.CompressToolResults != nil || opts.DefaultDomains != nil || opts.ToolResultKeepRecent != nil {
-		if err := updateProxyPolicyWithSource(proxyPolicyPatch{
+		vCLI, err := validateProxyPolicyPatch(proxyPolicyPatch{
 			DryRun:               opts.DryRun,
 			CompileBudget:        opts.CompileBudget,
 			AsyncWarmup:          opts.AsyncWarmup,
@@ -1454,11 +1466,23 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 			CompressToolResults:  opts.CompressToolResults,
 			DefaultDomains:       opts.DefaultDomains,
 			ToolResultKeepRecent: opts.ToolResultKeepRecent,
-		}, "cli_flag"); err != nil {
+		})
+		if err != nil {
 			_ = ln.Close()
 			return "", nil, nil, err
 		}
+		startupPatches = append(startupPatches, sourcedValidatedPatch{patch: vCLI, source: "cli_flag"})
 	}
+	if len(startupPatches) > 0 || startupPreset != "" {
+		publishProxyPolicyAtomically(startupPreset, startupPatches...)
+	}
+	if proxyValidationCachePersist {
+		initValidationCacheFromDisk()
+	}
+	loadSavingsHistory()
+	startSavingsFlusher()
+	loadAuditHistory()
+	startAuditHistoryFlusher()
 
 	setServerRuntimeOverridesWithUpstreams(opts.DefaultProfile, opts.UpstreamURL, opts.UpstreamOpenAI, opts.UpstreamAnthropic, opts.UpstreamGemini, opts.DisableThinking, opts.ReasoningEffort)
 	proxyTerminalLogEnabled.Store(!opts.Quiet)

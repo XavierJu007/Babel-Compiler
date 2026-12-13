@@ -757,7 +757,7 @@ func (w *localResponseWriter) WriteHeader(status int) {
 		// duplicate Access-Control-Allow-Origin values (which Fetch rejects).
 		w.Header().Set("Access-Control-Allow-Origin", w.corsOrigin)
 		w.Header().Del("Access-Control-Allow-Credentials")
-		w.Header().Set("Access-Control-Expose-Headers", "X-Babel-Status, X-Babel-Compile-Ms")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Babel-Request-Id, X-Babel-Status, X-Babel-Compile-Ms, X-Babel-Request-Original-Tokens, X-Babel-Request-Sent-Tokens")
 		if !headerContainsToken(w.Header().Values("Vary"), "Origin") {
 			w.Header().Add("Vary", "Origin")
 		}
