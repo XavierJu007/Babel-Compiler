@@ -208,7 +208,7 @@ func TestProxyStructuredStreamMultilineSSEErrorAndUsageE2E(t *testing.T) {
 		switch mode.Load().(string) {
 		case "usage":
 			_, _ = io.WriteString(w, "data: {\r\n"+
-				"data:   \"choices\": [],\r\n"+
+				"data:   \"choices\": [{\"delta\": {}, \"finish_reason\": \"stop\"}],\r\n"+
 				"data:   \"usage\": {\r\n"+
 				"data:     \"prompt_tokens\": 189,\r\n"+
 				"data:     \"prompt_tokens_details\": {\"cached_tokens\": 33}\r\n"+

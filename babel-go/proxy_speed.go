@@ -636,14 +636,20 @@ func updateProxyPolicy(patch proxyPolicyPatch) error {
 	return updateProxyPolicyWithSource(patch, "runtime_api")
 }
 
-func proxyPolicyOverrideSourcesSnapshot() (map[string]string, uint64) {
+func snapshotProxyPolicyWithOverrides() (proxyPolicySnapshot, map[string]string) {
 	proxyPolicyMu.RLock()
 	defer proxyPolicyMu.RUnlock()
+	snap := snapshotProxyPolicyLocked()
 	out := make(map[string]string, len(proxyPolicyOverrideSources))
 	for k, v := range proxyPolicyOverrideSources {
 		out[k] = v
 	}
-	return out, proxyPolicyRevision
+	return snap, out
+}
+
+func proxyPolicyOverrideSourcesSnapshot() (map[string]string, uint64) {
+	snap, out := snapshotProxyPolicyWithOverrides()
+	return out, snap.Revision
 }
 
 // proxySpeedDurationLabel 让关掉的缓存显示为 off，而不是 0s。

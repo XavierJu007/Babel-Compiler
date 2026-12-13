@@ -421,6 +421,7 @@ func (s *savingsStore) queryWithLedger(rangeKey string, now time.Time, ledger *t
 	out.NetSavings.Currency = "USD"
 	out.NetSavings.MeteringPrecision = "estimated"
 	out.NetSavings.PricingSnapshotApplied = true
+	out.NetSavings.OperatingCostComplete = true
 
 	for i := 0; i < count; i++ {
 		out.Points[i].T = start + int64(i)*stepSec
@@ -559,6 +560,9 @@ func (s *savingsStore) queryWithLedger(rangeKey string, now time.Time, ledger *t
 		out.NetSavings.CompilerCostRatioPct = telemetry.RoundPct((totalCompUSD + totalValUSD) / totalGrossUSD * 100)
 	}
 	out.NetSavings.PricingConfigured = totalGrossUSD > 0 || totalCompUSD > 0 || totalValUSD > 0
+	out.NetSavings.ConsumerPricingConfigured = totalGrossUSD > 0
+	out.NetSavings.CompilerPricingConfigured = totalCompUSD > 0 || totalValUSD > 0
+	out.NetSavings.OperatingCostComplete = true
 	out.NetSavings.TotalOperatingCostUSD = telemetry.RoundUSD(totalCompUSD + totalValUSD)
 
 	hasLegacyV1 := windowHasLegacyV1
@@ -589,6 +593,7 @@ func (s *savingsStore) queryWithLedger(rangeKey string, now time.Time, ledger *t
 				rep.DryRunPotential.Requests > 0 ||
 				rep.NetSavings.PricingConfigured ||
 				rep.NetSavings.TotalOperatingCostUSD > 0 ||
+				rep.NetSavings.UnknownOperatingCostCalls > 0 ||
 				rep.CompilerWorkbench.Events > 0
 
 			// Use the unified reconciled Ledger as the authoritative source whenever it covers the window

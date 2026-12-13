@@ -192,9 +192,31 @@ func applyStrategyPresetOnStartup(preset string) error {
 	return applyStrategyPresetWithPrecedence(preset)
 }
 
+type runtimePolicySnapshotView struct {
+	Policy           proxyPolicySnapshot
+	InstanceID       string
+	ConfiguredPreset string
+	EffectivePolicy  map[string]any
+	OverrideSources  map[string]string
+	Revision         uint64
+}
+
+// snapshotRuntimePolicyTransparency captures runtime policy, proxy_mode, override sources,
+// revision, and instance_id under one consistent proxyPolicyMu read lock so /healthz and
+// management endpoints can never emit a torn policy/revision pair (R6-P1-01).
+func snapshotRuntimePolicyTransparency(effProfile Profile) runtimePolicySnapshotView {
+	polSnap, overrideSources := snapshotProxyPolicyWithOverrides()
+	return runtimePolicySnapshotView{
+		Policy:           polSnap,
+		InstanceID:       serverInstanceID,
+		ConfiguredPreset: normalizeStrategyPreset(effProfile.StrategyPreset),
+		EffectivePolicy:  proxySpeedSummaryFromSnapshot(polSnap),
+		OverrideSources:  overrideSources,
+		Revision:         polSnap.Revision,
+	}
+}
+
 func proxyPolicyTransparency(effProfile Profile) (configuredPreset string, effectivePolicy map[string]any, overrideSources map[string]string, revision uint64) {
-	configuredPreset = normalizeStrategyPreset(effProfile.StrategyPreset)
-	effectivePolicy = proxySpeedSummary()
-	overrideSources, revision = proxyPolicyOverrideSourcesSnapshot()
-	return configuredPreset, effectivePolicy, overrideSources, revision
+	view := snapshotRuntimePolicyTransparency(effProfile)
+	return view.ConfiguredPreset, view.EffectivePolicy, view.OverrideSources, view.Revision
 }

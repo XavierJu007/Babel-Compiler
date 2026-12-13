@@ -210,6 +210,7 @@ const (
 	PricingBasisModelSnapshot   = "model_snapshot"
 	PricingBasisProfileEstimate = "profile_estimate"
 	PricingBasisMixed           = "mixed"
+	PricingBasisPartialUnknown  = "partial_unknown"
 	PricingBasisUnknown         = "unknown"
 )
 
@@ -219,7 +220,7 @@ type MeteringQuality struct {
 	Original string `json:"original"` // provider | tokenizer | heuristic | unknown
 	Sent     string `json:"sent"`     // provider | tokenizer | heuristic | unknown
 	Savings  string `json:"savings"`  // derived | estimated
-	Pricing  string `json:"pricing"`  // model_snapshot | profile_estimate | mixed | unknown
+	Pricing  string `json:"pricing"`  // model_snapshot | profile_estimate | mixed | partial_unknown | unknown
 }
 
 // OperatingCostBreakdown exposes non-overlapping USD cost slices across all Babel model roles.

@@ -156,12 +156,16 @@ type NetSavingsMetrics struct {
 	NetCostReductionPct      float64                `json:"net_cost_reduction_pct"`
 	CompilerCostRatioPct     float64                `json:"compiler_cost_ratio_pct"`
 	UpstreamCacheSavedUSD    float64                `json:"upstream_cache_saved_usd"`
-	MeteringPrecision        string                 `json:"metering_precision"` // exact | estimated | mixed
-	MeteringQuality          MeteringQuality        `json:"metering_quality"`
-	PricingBasis             string                 `json:"pricing_basis"` // model_snapshot | profile_estimate | mixed | unknown
-	PricingSnapshotApplied   bool                   `json:"pricing_snapshot_applied"`
-	PricingConfigured        bool                   `json:"pricing_configured"`
-	Currency                 string                 `json:"currency"`
+	MeteringPrecision         string                 `json:"metering_precision"` // exact | estimated | mixed
+	MeteringQuality           MeteringQuality        `json:"metering_quality"`
+	PricingBasis              string                 `json:"pricing_basis"` // model_snapshot | profile_estimate | mixed | partial_unknown | unknown
+	PricingSnapshotApplied    bool                   `json:"pricing_snapshot_applied"`
+	PricingConfigured         bool                   `json:"pricing_configured"`
+	ConsumerPricingConfigured bool                   `json:"consumer_pricing_configured"`
+	CompilerPricingConfigured bool                   `json:"compiler_pricing_configured"`
+	OperatingCostComplete     bool                   `json:"operating_cost_complete"`
+	UnknownOperatingCostCalls int64                  `json:"unknown_operating_cost_calls"`
+	Currency                  string                 `json:"currency"`
 }
 
 // ClientBreakdownRow summarizes savings per detected client.
@@ -218,10 +222,12 @@ type CacheStatusBreakdown struct {
 	Recompiled BucketCounter `json:"recompiled"`
 }
 
-// MeteringBreakdown counts exact vs estimated requests.
+// MeteringBreakdown counts exact vs estimated requests and independent sent-dimension provenance.
 type MeteringBreakdown struct {
-	ExactRequests     int64 `json:"exact_requests"`
-	EstimatedRequests int64 `json:"estimated_requests"`
+	ExactRequests         int64 `json:"exact_requests"`
+	EstimatedRequests     int64 `json:"estimated_requests"`
+	SentProviderRequests  int64 `json:"sent_provider_requests"`
+	SentEstimatedRequests int64 `json:"sent_estimated_requests"`
 }
 
 // LedgerBreakdowns contains all Insights cost/token slices.
@@ -314,6 +320,8 @@ type LedgerTotals struct {
 	AnyConsumerPricing        bool
 	AnyCompilerPricing        bool
 	AnyUnknownCompilerPricing bool
+	KnownOperatingCostCalls   int64
+	UnknownOperatingCostCalls int64
 	HasData                   bool
 }
 
@@ -354,12 +362,18 @@ type LedgerRollupBucket struct {
 	UpstreamCacheSavedUSD       float64                              `json:"upstream_cache_saved_usd,omitempty"`
 	CostBreakdown               OperatingCostBreakdown               `json:"cost_breakdown,omitempty"`
 	AnyPricing                  bool                                 `json:"any_pricing,omitempty"`
+	AnyConsumerPricing          bool                                 `json:"any_consumer_pricing,omitempty"`
+	AnyCompilerPricing          bool                                 `json:"any_compiler_pricing,omitempty"`
+	AnyUnknownCompilerPricing   bool                                 `json:"any_unknown_compiler_pricing,omitempty"`
+	KnownOperatingCostCalls     int64                                `json:"known_operating_cost_calls,omitempty"`
+	UnknownOperatingCostCalls   int64                                `json:"unknown_operating_cost_calls,omitempty"`
 	ExactRequests               int64                                `json:"exact_requests,omitempty"`
 	EstimatedRequests           int64                                `json:"estimated_requests,omitempty"`
 	OrigProviderCount           int64                                `json:"orig_provider_count,omitempty"`
 	OrigTokenizerCount          int64                                `json:"orig_tokenizer_count,omitempty"`
 	OrigHeuristicCount          int64                                `json:"orig_heuristic_count,omitempty"`
 	SentProviderCount           int64                                `json:"sent_provider_count,omitempty"`
+	SentEstimatedCount          int64                                `json:"sent_estimated_count,omitempty"`
 	SentTokenizerCount          int64                                `json:"sent_tokenizer_count,omitempty"`
 	SentHeuristicCount          int64                                `json:"sent_heuristic_count,omitempty"`
 	PricingModelSnapshotCount   int64                                `json:"pricing_model_snapshot_count,omitempty"`
@@ -545,10 +559,94 @@ func rollupCompileIntoBucket(b *LedgerRollupBucket, c *CompileLedgerEntry) {
 	b.CompileReducedTokens += c.ReducedTokens
 }
 
+func isModelCallPricingKnown(pricing PricingSnapshot, pricingBasis string, costUSD float64) bool {
+	if pricingBasis == PricingBasisUnknown {
+		return false
+	}
+	if pricing.HasCompilerPricing() || costUSD > 0 {
+		return true
+	}
+	// Only treat a non-unknown PricingBasis as compiler pricing when not contaminated by consumer-only pricing.
+	return pricingBasis != "" && !pricing.ConsumerConfigured && pricing.ConsumerInputUSDPer1M <= 0
+}
+
+func legacyEntryOperatingCallCounts(modelCallsAccounted bool, mode string, compIn, compOut, valIn, valOut int64, pricing PricingSnapshot, compCost, valCost float64) (knownCalls, unknownCalls int64) {
+	if modelCallsAccounted || mode == "dry_run" {
+		return 0, 0
+	}
+	hasComp := compIn > 0 || compOut > 0
+	hasVal := valIn > 0 || valOut > 0
+	if !hasComp && !hasVal {
+		return 0, 0
+	}
+	compPriced := pricing.HasCompilerPricing() || compCost > 0
+	valPriced := pricing.HasCompilerPricing() || valCost > 0
+	if hasComp {
+		if compPriced {
+			knownCalls++
+		} else {
+			unknownCalls++
+		}
+	}
+	if hasVal {
+		if valPriced {
+			knownCalls++
+		} else {
+			unknownCalls++
+		}
+	}
+	return knownCalls, unknownCalls
+}
+
+func rollupSentEstimatedCount(rb *LedgerRollupBucket) int64 {
+	if rb == nil {
+		return 0
+	}
+	if rb.SentEstimatedCount > 0 {
+		return rb.SentEstimatedCount
+	}
+	est := rb.SentTokenizerCount + rb.SentHeuristicCount
+	if expected := rb.ExactRequests + rb.EstimatedRequests - rb.SentProviderCount; expected > est {
+		est = expected
+	}
+	return est
+}
+
+func rollupUnknownOperatingCalls(rb *LedgerRollupBucket) int64 {
+	if rb == nil {
+		return 0
+	}
+	if rb.UnknownOperatingCostCalls > 0 {
+		return rb.UnknownOperatingCostCalls
+	}
+	if rb.AnyUnknownCompilerPricing || (!rb.AnyPricing && (rb.CompilerCalls > 0 || rb.ValidatorCalls > 0)) {
+		return max(int64(1), rb.CompilerCalls+rb.ValidatorCalls)
+	}
+	return 0
+}
+
 func rollupEntryIntoBucket(b *LedgerRollupBucket, e *LedgerEntry) {
 	b.DroppedEntries++
+	if e.PricingSnapshot.HasConsumerPricing() || e.GrossSavedUSD > 0 {
+		b.AnyConsumerPricing = true
+	}
+	if e.PricingSnapshot.HasCompilerPricing() || e.CompilerCostUSD > 0 || e.ValidatorCostUSD > 0 {
+		b.AnyCompilerPricing = true
+	}
 	if e.PricingSnapshot.HasPricing() || e.CompilerCostUSD > 0 || e.ValidatorCostUSD > 0 || e.GrossSavedUSD > 0 {
 		b.AnyPricing = true
+	}
+	if knownLeg, unknownLeg := legacyEntryOperatingCallCounts(
+		e.ModelCallsAccounted, e.Mode,
+		e.CompilerInputTokens, e.CompilerOutputTokens,
+		e.ValidatorInputTokens, e.ValidatorOutputTokens,
+		e.PricingSnapshot, e.CompilerCostUSD, e.ValidatorCostUSD,
+	); knownLeg > 0 || unknownLeg > 0 {
+		b.KnownOperatingCostCalls += knownLeg
+		b.UnknownOperatingCostCalls += unknownLeg
+		if unknownLeg > 0 {
+			b.AnyUnknownCompilerPricing = true
+		}
 	}
 	if e.PricingBasis == PricingBasisModelSnapshot {
 		b.PricingModelSnapshotCount++
@@ -621,8 +719,12 @@ func rollupEntryIntoBucket(b *LedgerRollupBucket, e *LedgerEntry) {
 		b.SentProviderCount++
 	case "tokenizer":
 		b.SentTokenizerCount++
+		b.SentEstimatedCount++
 	case "heuristic":
 		b.SentHeuristicCount++
+		b.SentEstimatedCount++
+	default:
+		b.SentEstimatedCount++
 	}
 
 	cKey := e.ClientName
@@ -745,8 +847,16 @@ func applyModelCallCost(bd *OperatingCostBreakdown, purpose ModelCallPurpose, co
 
 func rollupModelCallIntoBucket(b *LedgerRollupBucket, mc *ModelCallEntry) {
 	b.DroppedModelCalls++
-	if mc.Pricing.HasCompilerPricing() || mc.CostUSD > 0 {
+	callPriced := isModelCallPricingKnown(mc.Pricing, mc.PricingBasis, mc.CostUSD)
+	if callPriced {
 		b.AnyPricing = true
+		b.AnyCompilerPricing = true
+		if mc.Purpose.IsLiveOperatingCost() {
+			b.KnownOperatingCostCalls++
+		}
+	} else if mc.Purpose.IsLiveOperatingCost() {
+		b.AnyUnknownCompilerPricing = true
+		b.UnknownOperatingCostCalls++
 	}
 	if mc.PricingBasis == PricingBasisModelSnapshot {
 		b.PricingModelSnapshotCount++
@@ -1034,16 +1144,6 @@ func (s *MemoryLedgerStore) QueryByRequestID(requestID string) RequestLedgerLook
 	var compUSD, valUSD float64
 	var bd OperatingCostBreakdown
 	compKnown, valKnown := true, true
-	callPricingKnown := func(mc ModelCallEntry) bool {
-		if mc.PricingBasis == PricingBasisUnknown {
-			return false
-		}
-		if mc.Pricing.HasCompilerPricing() {
-			return true
-		}
-		// Only treat a non-unknown PricingBasis as compiler pricing when not contaminated by consumer-only pricing.
-		return mc.PricingBasis != "" && !mc.Pricing.ConsumerConfigured && mc.Pricing.ConsumerInputUSDPer1M <= 0
-	}
 	for i := range s.modelCalls {
 		mc := s.modelCalls[i]
 		if mc.RequestID != id {
@@ -1057,13 +1157,13 @@ func (s *MemoryLedgerStore) QueryByRequestID(requestID string) RequestLedgerLook
 		if mc.Purpose == PurposeValidator || mc.Purpose == PurposeReader {
 			valIn += mc.InputTokens
 			valOut += mc.OutputTokens
-			if !callPricingKnown(mc) {
+			if !isModelCallPricingKnown(mc.Pricing, mc.PricingBasis, mc.CostUSD) {
 				valKnown = false
 			}
 		} else if mc.Purpose.IsLiveOperatingCost() || mc.Purpose == PurposeDryRunCompile {
 			compIn += mc.InputTokens
 			compOut += mc.OutputTokens
-			if !callPricingKnown(mc) {
+			if !isModelCallPricingKnown(mc.Pricing, mc.PricingBasis, mc.CostUSD) {
 				compKnown = false
 			}
 		}
@@ -1226,6 +1326,7 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 			MeteringPrecision:      "estimated",
 			PricingBasis:           PricingBasisUnknown,
 			PricingSnapshotApplied: true,
+			OperatingCostComplete:  true,
 		},
 		Breakdowns: LedgerBreakdowns{
 			ByClient:        []ClientBreakdownRow{},
@@ -1250,8 +1351,13 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 		rawValidatorUSD      float64
 		rawCacheSavedUSD     float64
 		rawDryRunCompUSD     float64
-		costBreakdown        OperatingCostBreakdown
+		costBreakdown             OperatingCostBreakdown
 		anyPricing                bool
+		anyConsumerPricing        bool
+		anyCompilerPricing        bool
+		anyUnknownCompilerPricing bool
+		knownOperatingCostCalls   int64
+		unknownOperatingCostCalls int64
 		notCompressedTot          int64
 		droppedInWindow           int64
 		droppedModelCallsInWindow int64
@@ -1282,6 +1388,17 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 		if rb.AnyPricing {
 			anyPricing = true
 		}
+		if rb.AnyConsumerPricing || rb.GrossSavedUSD > 0 {
+			anyConsumerPricing = true
+		}
+		if rb.AnyCompilerPricing || rb.CompilerCostUSD > 0 || rb.ValidatorCostUSD > 0 {
+			anyCompilerPricing = true
+		}
+		if rbUnknown := rollupUnknownOperatingCalls(rb); rbUnknown > 0 {
+			anyUnknownCompilerPricing = true
+			unknownOperatingCostCalls += rbUnknown
+		}
+		knownOperatingCostCalls += rb.KnownOperatingCostCalls
 		origProv += rb.OrigProviderCount
 		origTok += rb.OrigTokenizerCount
 		origHeur += rb.OrigHeuristicCount
@@ -1345,6 +1462,8 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 
 		report.Breakdowns.ByMetering.ExactRequests += rb.ExactRequests
 		report.Breakdowns.ByMetering.EstimatedRequests += rb.EstimatedRequests
+		report.Breakdowns.ByMetering.SentProviderRequests += rb.SentProviderCount
+		report.Breakdowns.ByMetering.SentEstimatedRequests += rollupSentEstimatedCount(rb)
 
 		for k, row := range rb.ByClient {
 			cRow := clientMap[k]
@@ -1426,8 +1545,26 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 		}
 		pt := &report.Points[idx]
 
+		if e.PricingSnapshot.HasConsumerPricing() || e.GrossSavedUSD > 0 {
+			anyConsumerPricing = true
+		}
+		if e.PricingSnapshot.HasCompilerPricing() || e.CompilerCostUSD > 0 || e.ValidatorCostUSD > 0 {
+			anyCompilerPricing = true
+		}
 		if e.PricingSnapshot.HasPricing() || e.GrossSavedUSD > 0 || e.CompilerCostUSD > 0 || e.ValidatorCostUSD > 0 {
 			anyPricing = true
+		}
+		if knownLeg, unknownLeg := legacyEntryOperatingCallCounts(
+			e.ModelCallsAccounted, e.Mode,
+			e.CompilerInputTokens, e.CompilerOutputTokens,
+			e.ValidatorInputTokens, e.ValidatorOutputTokens,
+			e.PricingSnapshot, e.CompilerCostUSD, e.ValidatorCostUSD,
+		); knownLeg > 0 || unknownLeg > 0 {
+			knownOperatingCostCalls += knownLeg
+			unknownOperatingCostCalls += unknownLeg
+			if unknownLeg > 0 {
+				anyUnknownCompilerPricing = true
+			}
 		}
 		if e.PricingBasis == PricingBasisModelSnapshot {
 			modelSnapPricing++
@@ -1555,10 +1692,15 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 		switch e.MeteringQuality.Sent {
 		case "provider":
 			sentProv++
+			report.Breakdowns.ByMetering.SentProviderRequests++
 		case "tokenizer":
 			sentTok++
+			report.Breakdowns.ByMetering.SentEstimatedRequests++
 		case "heuristic":
 			sentHeur++
+			report.Breakdowns.ByMetering.SentEstimatedRequests++
+		default:
+			report.Breakdowns.ByMetering.SentEstimatedRequests++
 		}
 
 		// ByClient
@@ -1678,8 +1820,16 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 		if idx < 0 || idx >= count {
 			continue
 		}
-		if mc.Pricing.HasCompilerPricing() || mc.CostUSD > 0 {
+		callPriced := isModelCallPricingKnown(mc.Pricing, mc.PricingBasis, mc.CostUSD)
+		if callPriced {
 			anyPricing = true
+			anyCompilerPricing = true
+			if mc.Purpose.IsLiveOperatingCost() {
+				knownOperatingCostCalls++
+			}
+		} else if mc.Purpose.IsLiveOperatingCost() {
+			anyUnknownCompilerPricing = true
+			unknownOperatingCostCalls++
 		}
 		if mc.PricingBasis == PricingBasisModelSnapshot {
 			modelSnapPricing++
@@ -1796,8 +1946,18 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 	rawOperatingUSD := rawCompilerUSD + rawValidatorUSD
 	rawNetUSD := rawGrossSavedUSD - rawOperatingUSD
 	mq, pricingBasis := aggregateMeteringQuality(origProv, origTok, origHeur, sentProv, sentTok, sentHeur, modelSnapPricing, profEstPricing)
+	operatingCostComplete := unknownOperatingCostCalls == 0 && !anyUnknownCompilerPricing
+	if !operatingCostComplete && anyPricing {
+		pricingBasis = PricingBasisPartialUnknown
+		mq.Pricing = PricingBasisPartialUnknown
+	}
+	_ = knownOperatingCostCalls
 
 	report.NetSavings.PricingConfigured = anyPricing
+	report.NetSavings.ConsumerPricingConfigured = anyConsumerPricing
+	report.NetSavings.CompilerPricingConfigured = operatingCostComplete && anyCompilerPricing
+	report.NetSavings.OperatingCostComplete = operatingCostComplete
+	report.NetSavings.UnknownOperatingCostCalls = unknownOperatingCostCalls
 	report.NetSavings.OriginalEstimatedCostUSD = RoundUSD(rawOrigCostUSD)
 	report.NetSavings.ProxyGrossSavedUSD = RoundUSD(rawGrossSavedUSD)
 	report.NetSavings.CompilerCostUSD = RoundUSD(rawCompilerUSD)
@@ -1907,6 +2067,17 @@ func (s *MemoryLedgerStore) TotalsStructSnapshot() LedgerTotals {
 		if rb.AnyPricing {
 			out.AnyPricing = true
 		}
+		if rb.AnyConsumerPricing || rb.GrossSavedUSD > 0 {
+			out.AnyConsumerPricing = true
+		}
+		if rb.AnyCompilerPricing || rb.CompilerCostUSD > 0 || rb.ValidatorCostUSD > 0 {
+			out.AnyCompilerPricing = true
+		}
+		if rbUnknown := rollupUnknownOperatingCalls(rb); rbUnknown > 0 {
+			out.AnyUnknownCompilerPricing = true
+			out.UnknownOperatingCostCalls += rbUnknown
+		}
+		out.KnownOperatingCostCalls += rb.KnownOperatingCostCalls
 		out.ProxyRequests += rb.ProxyRequests
 		out.AdoptedRequests += rb.AdoptedRequests
 		out.PassthroughRequests += rb.PassthroughRequests
@@ -1976,6 +2147,18 @@ func (s *MemoryLedgerStore) TotalsStructSnapshot() LedgerTotals {
 			out.ValidatorCostUSD += e.ValidatorCostUSD
 			out.CostBreakdown.SyncCompileUSD += e.CompilerCostUSD
 			out.CostBreakdown.ValidatorUSD += e.ValidatorCostUSD
+			if knownLeg, unknownLeg := legacyEntryOperatingCallCounts(
+				e.ModelCallsAccounted, e.Mode,
+				e.CompilerInputTokens, e.CompilerOutputTokens,
+				e.ValidatorInputTokens, e.ValidatorOutputTokens,
+				e.PricingSnapshot, e.CompilerCostUSD, e.ValidatorCostUSD,
+			); knownLeg > 0 || unknownLeg > 0 {
+				out.KnownOperatingCostCalls += knownLeg
+				out.UnknownOperatingCostCalls += unknownLeg
+				if unknownLeg > 0 {
+					out.AnyUnknownCompilerPricing = true
+				}
+			}
 		}
 		if !e.UpstreamOK {
 			out.FailedRequests++
@@ -2022,12 +2205,16 @@ func (s *MemoryLedgerStore) TotalsStructSnapshot() LedgerTotals {
 
 	for i := range s.modelCalls {
 		mc := &s.modelCalls[i]
-		callPriced := mc.PricingBasis != PricingBasisUnknown && (mc.Pricing.HasCompilerPricing() || mc.CostUSD > 0)
+		callPriced := isModelCallPricingKnown(mc.Pricing, mc.PricingBasis, mc.CostUSD)
 		if callPriced {
 			out.AnyPricing = true
 			out.AnyCompilerPricing = true
+			if mc.Purpose.IsLiveOperatingCost() {
+				out.KnownOperatingCostCalls++
+			}
 		} else if mc.Purpose.IsLiveOperatingCost() {
 			out.AnyUnknownCompilerPricing = true
+			out.UnknownOperatingCostCalls++
 		}
 		if mc.PricingBasis == PricingBasisModelSnapshot {
 			modelSnap++
@@ -2052,6 +2239,10 @@ func (s *MemoryLedgerStore) TotalsStructSnapshot() LedgerTotals {
 	}
 
 	out.MeteringQuality, out.PricingBasis = aggregateMeteringQuality(origProv, origTok, origHeur, sentProv, sentTok, sentHeur, modelSnap, profEst)
+	if (out.UnknownOperatingCostCalls > 0 || out.AnyUnknownCompilerPricing) && (out.AnyPricing || out.AnyConsumerPricing || out.AnyCompilerPricing) {
+		out.PricingBasis = PricingBasisPartialUnknown
+		out.MeteringQuality.Pricing = PricingBasisPartialUnknown
+	}
 	return out
 }
 
@@ -2368,6 +2559,18 @@ func (s *SessionLedgerStore) OnRequestCompleted(evt RequestCompleted) {
 		s.totals.ValidatorCostUSD += valCost
 		s.totals.CostBreakdown.SyncCompileUSD += compCost
 		s.totals.CostBreakdown.ValidatorUSD += valCost
+		if knownLeg, unknownLeg := legacyEntryOperatingCallCounts(
+			evt.ModelCallsAccounted, evt.Mode,
+			evt.CompilerInputTokens, evt.CompilerOutputTokens,
+			evt.ValidatorInputTokens, evt.ValidatorOutputTokens,
+			evt.PricingSnapshot, compCost, valCost,
+		); knownLeg > 0 || unknownLeg > 0 {
+			s.totals.KnownOperatingCostCalls += knownLeg
+			s.totals.UnknownOperatingCostCalls += unknownLeg
+			if unknownLeg > 0 {
+				s.totals.AnyUnknownCompilerPricing = true
+			}
+		}
 	}
 	if !evt.UpstreamOK {
 		s.totals.FailedRequests++
@@ -2422,12 +2625,16 @@ func (s *SessionLedgerStore) OnModelCallCompleted(evt ModelCallCompleted) {
 	if evt.CallID != "" && !s.callDedup.Accept(evt.CallID, evt.Timestamp.Unix()) {
 		return
 	}
-	callPriced := evt.PricingBasis != PricingBasisUnknown && (evt.Pricing.HasCompilerPricing() || evt.CostUSD > 0)
+	callPriced := isModelCallPricingKnown(evt.Pricing, evt.PricingBasis, evt.CostUSD)
 	if callPriced {
 		s.totals.AnyPricing = true
 		s.totals.AnyCompilerPricing = true
+		if evt.Purpose.IsLiveOperatingCost() {
+			s.totals.KnownOperatingCostCalls++
+		}
 	} else if evt.Purpose.IsLiveOperatingCost() {
 		s.totals.AnyUnknownCompilerPricing = true
+		s.totals.UnknownOperatingCostCalls++
 	}
 	if evt.PricingBasis == PricingBasisModelSnapshot {
 		s.modelSnapPricing++
@@ -2459,6 +2666,10 @@ func (s *SessionLedgerStore) TotalsStructSnapshot() LedgerTotals {
 		s.sentProv, s.sentTok, s.sentHeur,
 		s.modelSnapPricing, s.profEstPricing,
 	)
+	if (out.UnknownOperatingCostCalls > 0 || out.AnyUnknownCompilerPricing) && (out.AnyPricing || out.AnyConsumerPricing || out.AnyCompilerPricing) {
+		out.PricingBasis = PricingBasisPartialUnknown
+		out.MeteringQuality.Pricing = PricingBasisPartialUnknown
+	}
 	s.mu.RUnlock()
 	return out
 }

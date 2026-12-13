@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -49,6 +50,44 @@ func extractGeminiUsage(data []byte) proxyUpstreamUsage {
 
 func newGeminiSSEUsageSampler() *sseUsageSampler {
 	return &sseUsageSampler{
+		checkEvent: func(_ string, dataLine []byte) (terminal bool, isError bool) {
+			if len(dataLine) == 0 {
+				return false, false
+			}
+			if !bytes.Contains(dataLine, []byte("finishReason")) &&
+				!bytes.Contains(dataLine, []byte("finish_reason")) &&
+				!bytes.Contains(dataLine, []byte("usageMetadata")) &&
+				!bytes.Contains(dataLine, []byte("usage_metadata")) {
+				return false, false
+			}
+			payload := parseSSEDataPayload(dataLine)
+			if payload == nil {
+				return false, false
+			}
+			var evt struct {
+				Candidates []struct {
+					FinishReason      string `json:"finishReason"`
+					FinishReasonSnake string `json:"finish_reason"`
+				} `json:"candidates"`
+				UsageMetadata      json.RawMessage `json:"usageMetadata"`
+				UsageMetadataSnake json.RawMessage `json:"usage_metadata"`
+			}
+			if json.Unmarshal(payload, &evt) != nil {
+				return false, false
+			}
+			for _, c := range evt.Candidates {
+				if strings.TrimSpace(c.FinishReason) != "" || strings.TrimSpace(c.FinishReasonSnake) != "" {
+					return true, false
+				}
+			}
+			for _, rawUsage := range []json.RawMessage{evt.UsageMetadata, evt.UsageMetadataSnake} {
+				trimmed := bytes.TrimSpace(rawUsage)
+				if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte("{}")) {
+					return true, false
+				}
+			}
+			return false, false
+		},
 		parse: func(line []byte) (proxyUpstreamUsage, bool) {
 			if !bytes.Contains(line, []byte("usageMetadata")) {
 				return proxyUpstreamUsage{}, false
