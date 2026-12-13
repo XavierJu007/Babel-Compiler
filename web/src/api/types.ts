@@ -7,9 +7,73 @@ export type ToolResultDistillMode = 'off' | 'epoch' | 'aggressive';
 export type SavingsRange = '1h' | '24h' | '7d';
 export type StrategyPresetId = 'local_only' | 'balanced' | 'custom';
 export type CompilerRuntimeStatus = 'ready' | 'local_only' | 'unconfigured' | 'circuit_open';
-export type PolicyMode = 'active' | 'dry_run';
+export type ProxyMode = 'active' | 'dry_run' | 'passthrough';
+export type PolicyMode = ProxyMode;
+export type ExperimentState = 'idle' | 'running' | 'completed';
 export type MeteringPrecision = 'exact' | 'estimated' | 'mixed';
 export type ProxyProtocolId = 'openai' | 'anthropic' | 'gemini';
+export type ProbeStatus = 'passed' | 'partial' | 'failed' | 'not_tested';
+export type ProbeStageStatus = 'passed' | 'partial' | 'failed' | 'not_tested' | 'skipped';
+export type StageStatus =
+  | 'passed'
+  | 'failed'
+  | 'skipped'
+  | 'not_applicable'
+  | 'reused_validation'
+  | 'unknown'
+  | 'ok'
+  | 'fallback';
+
+export type MeteringTokenSource = 'provider' | 'tokenizer' | 'heuristic' | 'unknown';
+export type MeteringSavingsSource = 'derived' | 'estimated';
+export type MeteringPricingSource = 'model_snapshot' | 'profile_estimate' | 'mixed' | 'unknown';
+
+export interface MeteringQuality {
+  original: MeteringTokenSource | string;
+  sent: MeteringTokenSource | string;
+  savings: MeteringSavingsSource | string;
+  pricing: MeteringPricingSource | string;
+}
+
+export interface OperatingCostBreakdown {
+  sync_compile_usd: number;
+  async_warmup_usd: number;
+  fallback_compile_usd: number;
+  validator_usd: number;
+  reader_usd: number;
+  manual_workbench_usd: number;
+  dry_run_usd: number;
+}
+
+export interface DataCoverage {
+  requested_start: number;
+  effective_start: number;
+  effective_end: number;
+  complete: boolean;
+  dropped_entries: number;
+  total_proxy_requests: number;
+  metered_requests: number;
+  unmetered_requests: number;
+  metering_coverage_pct: number;
+  contains_legacy_v1_data: boolean;
+}
+
+export interface PersistenceHealth {
+  status: 'ok' | 'degraded' | 'error' | string;
+  last_success_at?: string;
+  last_attempt_at?: string;
+  failed_writes: number;
+  last_error?: string;
+  pending_events: number;
+}
+
+export interface BlockReason {
+  role: string;
+  strategy: string;
+  reason_code: string;
+  reason_label: string;
+  validation_method?: string;
+}
 
 export interface UpstreamProfileSummary {
   openai_url: string;
@@ -80,6 +144,10 @@ export interface ConfigResponse {
   token_encodings: string[];
   validation_modes: string[];
   strategy_presets?: StrategyPresetOption[];
+  configured_preset?: StrategyPresetId | string;
+  effective_policy?: ProxySpeedSummary;
+  override_sources?: Record<string, string>;
+  policy_revision?: number;
 }
 
 export interface ConfigSaveRequest {
@@ -173,13 +241,31 @@ export interface TestProxyRequest {
 export interface StageTiming {
   name: string;
   label: string;
-  status: 'ok' | 'skipped' | 'failed' | 'fallback' | string;
+  executed?: boolean;
+  status: StageStatus | string;
+  duration_ms: number;
+  method?: string;
+  detail?: string;
+  evidence?: string[];
+}
+
+export interface ProbeStage {
+  name:
+    | 'upstream_config'
+    | 'local_compression'
+    | 'local_validation'
+    | 'compiler_call'
+    | 'live_upstream_request'
+    | string;
+  label: string;
+  status: ProbeStageStatus | string;
   duration_ms: number;
   detail?: string;
 }
 
 export interface TestProxyResponse {
   ok: boolean;
+  status?: ProbeStatus | string;
   test_kind: 'proxy' | string;
   protocol: ProxyProtocolId | string;
   upstream_configured: boolean;
@@ -196,6 +282,7 @@ export interface TestProxyResponse {
   savings_pct: number;
   latency_ms: number;
   stages?: StageTiming[];
+  probe_stages?: ProbeStage[];
   detail: string;
   hint?: string;
 }
@@ -426,6 +513,8 @@ export interface AdaptiveConcurrencyStatus {
 
 export interface ProxySpeedSummary {
   dry_run: boolean;
+  proxy_mode?: ProxyMode | string;
+  experiment_state?: ExperimentState | string;
   validation_cache_ttl: string;
   negative_cache_ttl: string;
   compile_budget: string;
@@ -531,6 +620,13 @@ export interface ProxyROISummary {
   total_overhead_cost_usd?: number;
   metering_precision?: MeteringPrecision | string;
   pricing_snapshot_basis?: string;
+  // v2.2 honest scope, breakdown & metering quality additions
+  scope?: 'session' | 'ledger' | string;
+  requests?: number;
+  adopted_requests?: number;
+  passthrough_requests?: number;
+  cost_breakdown?: OperatingCostBreakdown;
+  metering_quality?: MeteringQuality;
 }
 
 export interface ProxyBreakdown {
@@ -549,11 +645,15 @@ export interface RequestMetering {
   original_tokens: number;
   sent_tokens: number;
   saved_tokens: number;
+  candidate_tokens?: number;
+  upstream_prompt_tokens?: number;
   compiler_input_tokens: number;
   compiler_output_tokens: number;
   validator_input_tokens: number;
   validator_output_tokens: number;
-  precision: 'exact' | 'estimated' | string;
+  precision: 'exact' | 'mixed' | 'estimated' | string;
+  metering_quality?: MeteringQuality;
+  pricing_basis?: string;
   pricing_snapshot?: PricingSnapshot;
   gross_saved_usd: number;
   compiler_cost_usd: number;
@@ -570,12 +670,14 @@ export interface ProxyLog {
   upstream_model?: string;
   dialect: string;
   domains?: string[];
+  mode?: 'live' | 'dry_run' | 'passthrough' | string;
   decision?: string;
   reason?: string;
   reason_code?: string;
   reason_label?: string;
   reason_detail?: string;
   why_adopted?: string[];
+  block_reasons?: BlockReason[];
   stages?: StageTiming[];
   metering?: RequestMetering;
   role: string;
@@ -633,6 +735,9 @@ export interface ProxySetupInfo {
 
 export interface DryRunLabSummary {
   active: boolean;
+  proxy_mode?: ProxyMode | string;
+  experiment_state?: ExperimentState | string;
+  active_preset?: StrategyPresetId | string;
   session_id: string;
   started_at?: string;
   elapsed_sec: number;
@@ -653,6 +758,9 @@ export interface DryRunStrategyComparison {
   estimated_overhead: 'low' | 'medium' | 'high' | string;
   estimated_compiler_cost_usd: number;
   basis?: string;
+  comparability?: 'partial_measured' | 'measured' | 'projected' | string;
+  source_label?: string;
+  effective_preset?: StrategyPresetId | string;
 }
 
 export interface DryRunSample {
@@ -689,8 +797,14 @@ export interface DryRunLabActionResponse {
 export interface ProxyLogsResponse {
   server_time_unix?: number;
   compiler_status?: CompilerRuntimeStatus | string;
+  proxy_mode?: ProxyMode | string;
   policy_mode?: PolicyMode | string;
+  experiment_state?: ExperimentState | string;
   strategy_preset?: StrategyPresetId | string;
+  configured_preset?: StrategyPresetId | string;
+  effective_policy?: ProxySpeedSummary;
+  override_sources?: Record<string, string>;
+  policy_revision?: number;
   dry_run_lab?: DryRunLabSummary;
   redact_enabled: boolean;
   circuit: CircuitStatus;
@@ -700,6 +814,8 @@ export interface ProxyLogsResponse {
   proxy_speed: ProxySpeedSummary;
   metrics: ProxyMetrics;
   roi: ProxyROISummary;
+  session_roi?: ProxyROISummary;
+  ledger_roi?: ProxyROISummary;
   breakdown: ProxyBreakdown;
   storage: ProxyLogStorage;
   setup: ProxySetupInfo;
@@ -709,6 +825,7 @@ export interface ProxyLogsResponse {
 
 export interface ProxyPolicyPatch {
   dry_run?: boolean;
+  proxy_mode?: ProxyMode;
   strategy_preset?: StrategyPresetId;
   skip_cache_control?: boolean;
   compress_developer?: boolean;
@@ -734,6 +851,13 @@ export interface ProxyLogActionResponse {
   redact_enabled: boolean;
   circuit: CircuitStatus;
   proxy_speed: ProxySpeedSummary;
+  proxy_mode?: ProxyMode | string;
+  policy_mode?: PolicyMode | string;
+  experiment_state?: ExperimentState | string;
+  configured_preset?: StrategyPresetId | string;
+  effective_policy?: ProxySpeedSummary;
+  override_sources?: Record<string, string>;
+  policy_revision?: number;
 }
 
 export interface AuditHistoryEntry {
@@ -747,6 +871,7 @@ export interface AuditHistoryEntry {
   client_name?: string;
   upstream_model?: string;
   role: string;
+  mode?: 'live' | 'dry_run' | 'passthrough' | string;
   decision: string;
   strategy?: string;
   validation_method?: string;
@@ -762,6 +887,7 @@ export interface AuditHistoryEntry {
   reason_label?: string;
   reason_detail?: string;
   why_adopted?: string[];
+  block_reasons?: BlockReason[];
   stages?: StageTiming[];
   metering?: RequestMetering;
   original_tokens?: number;
@@ -887,11 +1013,15 @@ export interface NetSavingsLedgerSummary {
   proxy_gross_saved_usd: number;
   compiler_cost_usd: number;
   validator_cost_usd: number;
+  total_operating_cost_usd?: number;
+  cost_breakdown?: OperatingCostBreakdown;
   net_saved_usd: number;
   net_cost_reduction_pct: number;
   compiler_cost_ratio_pct: number;
   upstream_cache_saved_usd: number;
   metering_precision: MeteringPrecision | string;
+  metering_quality?: MeteringQuality;
+  pricing_basis?: string;
   pricing_snapshot_applied: boolean;
   pricing_configured: boolean;
   currency: string;
@@ -976,6 +1106,7 @@ export interface SavingsSeries {
   net_savings?: NetSavingsLedgerSummary;
   breakdowns?: SavingsBreakdowns;
   why_not_compressed?: WhyNotCompressedItem[];
+  coverage?: DataCoverage;
 }
 
 export interface LedgerEntry {
@@ -1015,6 +1146,7 @@ export interface LedgerResponse {
   breakdowns: SavingsBreakdowns;
   why_not_compressed: WhyNotCompressedItem[];
   recent_entries: LedgerEntry[];
+  coverage?: DataCoverage;
 }
 
 export interface ListenContext {
@@ -1033,14 +1165,23 @@ export interface HealthResponse {
   version: string;
   server_time_unix?: number;
   compiler_status?: CompilerRuntimeStatus | string;
+  proxy_mode?: ProxyMode | string;
   policy_mode?: PolicyMode | string;
+  experiment_state?: ExperimentState | string;
   strategy_preset?: StrategyPresetId | string;
+  configured_preset?: StrategyPresetId | string;
+  effective_policy?: ProxySpeedSummary;
+  override_sources?: Record<string, string>;
+  policy_revision?: number;
+  persistence_health?: PersistenceHealth;
   circuit: CircuitStatus;
   concurrency: ConcurrencyStatus;
   adaptive_concurrency: AdaptiveConcurrencyStatus;
   proxy_speed: ProxySpeedSummary;
   metrics: ProxyMetrics;
   roi: ProxyROISummary;
+  session_roi?: ProxyROISummary;
+  ledger_roi?: ProxyROISummary;
   breakdown: ProxyBreakdown;
   upstream_profile?: UpstreamProfileSummary;
   compiler_profile?: CompilerProfileSummary;

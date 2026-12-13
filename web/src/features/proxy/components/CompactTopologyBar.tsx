@@ -4,6 +4,7 @@ import type {
   CircuitStatus,
   ProxyBreakdown,
   ProxyMetrics,
+  ProxyMode,
   ProxySetupInfo,
   ProxySpeedSummary,
 } from '../../../api/types';
@@ -16,6 +17,7 @@ export interface CompactTopologyBarProps {
   listenAddr?: string;
   profileModel?: string;
   dryRun: boolean;
+  proxyMode?: ProxyMode;
   fullSavingsRatePct: number;
   circuit?: CircuitStatus;
   metrics?: ProxyMetrics;
@@ -34,6 +36,7 @@ export default function CompactTopologyBar({
   listenAddr,
   profileModel,
   dryRun,
+  proxyMode,
   fullSavingsRatePct,
   circuit,
   metrics,
@@ -94,7 +97,17 @@ export default function CompactTopologyBar({
             </span>
             {!isOffline && (
               <span className="hidden text-[var(--text-muted)] sm:inline">
-                ({compiler === 'circuit_open' ? '熔断直通' : dryRun ? 'Dry-Run' : compiler === 'local_only' ? '本地压缩' : '实时编译'})
+                (
+                {compiler === 'circuit_open'
+                  ? '熔断直通'
+                  : proxyMode === 'passthrough'
+                    ? '仅透传'
+                    : dryRun || proxyMode === 'dry_run'
+                      ? 'Dry-Run'
+                      : compiler === 'local_only'
+                        ? '本地压缩'
+                        : '实时编译'}
+                )
               </span>
             )}
           </div>

@@ -1,5 +1,6 @@
 import type {
   CompilerWorkbenchMetrics,
+  DataCoverage,
   DryRunPotentialMetrics,
   NetSavingsLedgerSummary,
   ProxyActualMetrics,
@@ -10,6 +11,8 @@ import StatusTag from '../../../components/ui/StatusTag';
 import {
   formatCompactTokens,
   formatExactTokens,
+  formatMeteringPricingSource,
+  formatMeteringTokenSource,
   formatPrecisionLabel,
   formatSignedUsd,
 } from '../../../shared/formatting/tokens';
@@ -21,6 +24,7 @@ export interface HonestMetricsGridProps {
   compilerWorkbench: CompilerWorkbenchMetrics;
   dryRunPotential: DryRunPotentialMetrics;
   netSavings: NetSavingsLedgerSummary;
+  coverage?: DataCoverage | null;
   stale?: boolean;
 }
 
@@ -30,9 +34,11 @@ export default function HonestMetricsGrid({
   compilerWorkbench,
   dryRunPotential,
   netSavings,
+  coverage,
   stale = false,
 }: HonestMetricsGridProps) {
   const precision = formatPrecisionLabel(netSavings.metering_precision);
+  const mq = netSavings.metering_quality;
 
   return (
     <div
@@ -67,10 +73,18 @@ export default function HonestMetricsGrid({
               {proxyActual.passthrough_ratio_pct.toFixed(1)}% ({proxyActual.passthrough_requests}/{proxyActual.requests})
             </span>
           </div>
+          {coverage && coverage.total_proxy_requests > 0 && (
+            <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-1">
+              <span>已计量覆盖</span>
+              <span className={coverage.unmetered_requests > 0 ? 'text-[var(--status-warn)]' : 'text-[var(--status-ok)]'}>
+                {coverage.metering_coverage_pct.toFixed(1)}% ({coverage.metered_requests}/{coverage.total_proxy_requests})
+              </span>
+            </div>
+          )}
         </div>
       </SpotlightCard>
 
-      {/* 2. 净成本节省 (Net Cost Savings — gross proxy saved - compiler - validator) */}
+      {/* 2. 净成本节省 (Net Cost Savings — gross proxy saved - operating costs) */}
       <SpotlightCard>
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-medium text-[var(--text-muted)]">净成本节省 ({rangeLabel})</span>
@@ -99,9 +113,21 @@ export default function HonestMetricsGrid({
           <div className="flex items-center justify-between gap-2">
             <span>价格口径</span>
             <span className="text-[var(--text-secondary)]">
-              {netSavings.pricing_snapshot_applied ? '请求时刻快照' : '当前配置单价'}
+              {mq
+                ? formatMeteringPricingSource(mq.pricing)
+                : netSavings.pricing_snapshot_applied
+                  ? '请求时刻快照'
+                  : '当前配置单价'}
             </span>
           </div>
+          {mq && (
+            <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-1">
+              <span>Token 来源</span>
+              <span className="truncate text-[var(--text-secondary)]">
+                {formatMeteringTokenSource(mq.original)} → {formatMeteringTokenSource(mq.sent)}
+              </span>
+            </div>
+          )}
         </div>
       </SpotlightCard>
 

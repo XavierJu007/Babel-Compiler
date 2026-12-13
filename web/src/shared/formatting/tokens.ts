@@ -77,7 +77,7 @@ export function formatPrecisionLabel(precision?: string): {
     return {
       label: '混合计量',
       tone: 'info',
-      description: '部分请求为精确分词，部分为启发式估算',
+      description: '上游实报与分词器 / 启发式估算混合计量',
     };
   }
   return {
@@ -85,4 +85,69 @@ export function formatPrecisionLabel(precision?: string): {
     tone: 'neutral',
     description: '基于启发式 Token 估算与配置单价推算',
   };
+}
+
+export function formatMeteringTokenSource(source?: string): string {
+  switch (String(source || '').toLowerCase()) {
+    case 'provider':
+      return '上游实报';
+    case 'tokenizer':
+      return 'Tokenizer 分词';
+    case 'heuristic':
+      return '启发式估算';
+    default:
+      return '未知';
+  }
+}
+
+export function formatMeteringSavingsSource(source?: string): string {
+  switch (String(source || '').toLowerCase()) {
+    case 'derived':
+      return '差值推导';
+    case 'estimated':
+      return '反事实估算';
+    default:
+      return '未知';
+  }
+}
+
+export function formatMeteringPricingSource(source?: string): string {
+  switch (String(source || '').toLowerCase()) {
+    case 'model_snapshot':
+      return '模型快照费率';
+    case 'profile_estimate':
+      return '方案默认费率估算';
+    case 'mixed':
+      return '混合费率';
+    default:
+      return '未配置费率';
+  }
+}
+
+export function formatProxyModeMeta(mode?: string): {
+  label: string;
+  tone: 'ok' | 'warn' | 'neutral';
+} {
+  switch (String(mode || '').toLowerCase()) {
+    case 'dry_run':
+      return { label: 'Dry-Run 观察', tone: 'warn' };
+    case 'passthrough':
+      return { label: '仅透传', tone: 'neutral' };
+    default:
+      return { label: '实时压缩', tone: 'ok' };
+  }
+}
+
+export function formatExperimentStateMeta(state?: string): {
+  label: string;
+  tone: 'ok' | 'warn' | 'info' | 'neutral';
+} {
+  switch (String(state || '').toLowerCase()) {
+    case 'running':
+      return { label: '进行中', tone: 'warn' };
+    case 'completed':
+      return { label: '已完成', tone: 'info' };
+    default:
+      return { label: '未运行', tone: 'neutral' };
+  }
 }

@@ -1,22 +1,29 @@
 import { useState } from 'react';
 import { FlaskConical, Play, RotateCcw, Square, Table2, Zap } from 'lucide-react';
 import { apiClient } from '../../../api/client';
-import type { DryRunLabResponse } from '../../../api/types';
+import type {
+  DryRunLabResponse,
+  DryRunStrategyComparison,
+  ExperimentState,
+  ProxyMode,
+} from '../../../api/types';
 import Button from '../../../components/ui/Button';
-import StatusTag from '../../../components/ui/StatusTag';
+import StatusTag, { type StatusTone } from '../../../components/ui/StatusTag';
 import { useToast } from '../../../components/ui/ToastProvider';
 import { useRuntime } from '../../../runtime/RuntimeContext';
 import { useServerQuery } from '../../../runtime/useServerQuery';
 import {
   formatDurationSeconds,
   formatExactTokens,
+  formatExperimentStateMeta,
+  formatProxyModeMeta,
   formatSignedUsd,
 } from '../../../shared/formatting/tokens';
 
 export interface DryRunLabPanelProps {
   authRevision: number;
   refreshSignal?: number;
-  onPolicyChanged?: () => void;
+  onPolicyChanged?: (action?: 'start' | 'reset' | 'stop' | 'enable_compression') => void;
 }
 
 const OVERHEAD_LABEL: Record<string, string> = {
@@ -25,13 +32,57 @@ const OVERHEAD_LABEL: Record<string, string> = {
   high: '高',
 };
 
+const PRESET_LABEL: Record<string, string> = {
+  local_only: '仅本地压缩',
+  balanced: '平衡模式',
+  custom: '自定义模式',
+};
+
+function resolveComparabilityMeta(row: DryRunStrategyComparison): {
+  kind: 'measured' | 'partial_measured' | 'projected';
+  label: string;
+  tone: StatusTone;
+  sourceLabel: string;
+} {
+  const rawComp = row.comparability;
+  const kind: 'measured' | 'partial_measured' | 'projected' =
+    rawComp === 'measured' || rawComp === 'partial_measured' || rawComp === 'projected'
+      ? rawComp
+      : row.basis === 'measured_dry_run'
+        ? 'measured'
+        : row.basis === 'measured_local'
+          ? 'partial_measured'
+          : row.basis === 'projected_deep_estimate' || row.strategy === 'deep'
+            ? 'projected'
+            : row.strategy === 'local_only'
+              ? 'partial_measured'
+              : 'measured';
+
+  const defaultSource =
+    kind === 'measured'
+      ? 'Dry-Run 实测'
+      : kind === 'partial_measured'
+        ? '观察到的本地缩减'
+        : '启发式外推';
+
+  const sourceLabel = row.source_label?.trim() || defaultSource;
+
+  if (kind === 'measured') {
+    return { kind, label: '实测', tone: 'ok', sourceLabel };
+  }
+  if (kind === 'partial_measured') {
+    return { kind, label: '部分实测', tone: 'local', sourceLabel };
+  }
+  return { kind, label: '启发式外推 · 预测', tone: 'neutral', sourceLabel };
+}
+
 export default function DryRunLabPanel({
   authRevision,
   refreshSignal = 0,
   onPolicyChanged,
 }: DryRunLabPanelProps) {
   const { pushToast } = useToast();
-  const { isOffline, refreshHealth } = useRuntime();
+  const { isOffline, policy, strategyPreset, refreshHealth } = useRuntime();
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [showSamples, setShowSamples] = useState(false);
 
@@ -45,14 +96,39 @@ export default function DryRunLabPanel({
 
   const lab = labQuery.data;
 
-  const runLabAction = async (action: 'start' | 'reset' | 'stop' | 'enable_compression', successMsg: string) => {
+  const proxyMode: ProxyMode =
+    lab?.proxy_mode === 'active' || lab?.proxy_mode === 'dry_run' || lab?.proxy_mode === 'passthrough'
+      ? lab.proxy_mode
+      : lab?.active
+        ? 'dry_run'
+        : policy;
+
+  const experimentState: ExperimentState =
+    lab?.experiment_state === 'idle' || lab?.experiment_state === 'running' || lab?.experiment_state === 'completed'
+      ? lab.experiment_state
+      : lab?.active
+        ? 'running'
+        : (lab?.observed_requests ?? 0) > 0
+          ? 'completed'
+          : 'idle';
+
+  const isRunning = experimentState === 'running' || Boolean(lab?.active);
+  const proxyModeMeta = formatProxyModeMeta(proxyMode);
+  const expStateMeta = formatExperimentStateMeta(experimentState);
+  const activePreset = lab?.active_preset || strategyPreset || 'balanced';
+
+  const runLabAction = async (
+    action: 'start' | 'reset' | 'stop' | 'enable_compression',
+    successMsg: string,
+    toastTone: 'ok' | 'info' | 'warn',
+  ) => {
     setBusyAction(action);
     try {
       const res = await apiClient.mutateDryRunLab({ action });
       labQuery.setData(res.lab);
-      pushToast({ title: successMsg, tone: action === 'enable_compression' ? 'ok' : 'info' });
+      pushToast({ title: successMsg, tone: toastTone });
       void refreshHealth();
-      onPolicyChanged?.();
+      onPolicyChanged?.(action);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '执行 Dry-Run 实验操作失败';
       pushToast({ title: 'Dry-Run 实验室操作失败', description: msg, tone: 'error' });
@@ -61,7 +137,7 @@ export default function DryRunLabPanel({
     }
   };
 
-  const strategies =
+  const strategies: DryRunStrategyComparison[] =
     lab?.strategy_comparison && lab.strategy_comparison.length > 0
       ? lab.strategy_comparison
       : [
@@ -72,14 +148,24 @@ export default function DryRunLabPanel({
             potential_savings_rate_pct: 0,
             estimated_overhead: 'low',
             estimated_compiler_cost_usd: 0,
+            basis: 'measured_local',
+            comparability: 'partial_measured',
+            source_label: '观察到的本地缩减',
           },
           {
             strategy: 'balanced',
-            label: '平衡模式',
+            label:
+              activePreset !== 'balanced'
+                ? `当前策略（${PRESET_LABEL[activePreset] || activePreset}）`
+                : '当前策略（平衡模式）',
             potential_saved_tokens: lab?.potential_saved_tokens ?? 0,
             potential_savings_rate_pct: lab?.potential_savings_rate_pct ?? 0,
             estimated_overhead: 'medium',
             estimated_compiler_cost_usd: lab?.estimated_compiler_cost_usd ?? 0,
+            basis: 'measured_dry_run',
+            comparability: 'measured',
+            source_label: 'Dry-Run 实测',
+            effective_preset: activePreset,
           },
           {
             strategy: 'deep',
@@ -88,6 +174,9 @@ export default function DryRunLabPanel({
             potential_savings_rate_pct: 0,
             estimated_overhead: 'high',
             estimated_compiler_cost_usd: 0,
+            basis: 'projected_deep_estimate',
+            comparability: 'projected',
+            source_label: '启发式外推',
           },
         ];
 
@@ -102,8 +191,14 @@ export default function DryRunLabPanel({
           <FlaskConical className="h-4 w-4 text-[var(--status-warn)]" aria-hidden="true" />
           <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">Dry-Run 实验室</h2>
           <StatusTag
-            tone={lab?.active ? 'warn' : 'neutral'}
-            label={lab?.active ? '实验进行中（仅测算未改写）' : '实验待机'}
+            data-testid="dry-run-proxy-mode"
+            tone={proxyModeMeta.tone}
+            label={`代理模式：${proxyModeMeta.label}`}
+          />
+          <StatusTag
+            data-testid="dry-run-experiment-state"
+            tone={expStateMeta.tone}
+            label={`实验状态：${expStateMeta.label}`}
           />
           <span className="text-xs text-[var(--text-muted)]">
             实验估算结果 · 不计入已实现节省
@@ -111,17 +206,23 @@ export default function DryRunLabPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          {lab?.active ? (
+          {isRunning ? (
             <>
               <Button
                 size="sm"
                 variant="secondary"
                 disabled={isOffline || busyAction !== null}
                 loading={busyAction === 'stop'}
-                onClick={() => void runLabAction('stop', '已结束当前 Dry-Run 实验')}
+                onClick={() =>
+                  void runLabAction(
+                    'stop',
+                    '已结束 Dry-Run 实验，代理已切换为仅透传（不改写请求）',
+                    'info',
+                  )
+                }
               >
                 <Square className="h-3 w-3" aria-hidden="true" />
-                <span>结束实验</span>
+                <span>结束实验（保持透传）</span>
               </Button>
               <Button
                 size="sm"
@@ -137,25 +238,47 @@ export default function DryRunLabPanel({
                 variant="primary"
                 disabled={isOffline || busyAction !== null}
                 loading={busyAction === 'enable_compression'}
-                onClick={() => void runLabAction('enable_compression', '已关闭 Dry-Run 并启用实时压缩')}
+                onClick={() =>
+                  void runLabAction(
+                    'enable_compression',
+                    '已结束 Dry-Run 实验并启用实时压缩',
+                    'ok',
+                  )
+                }
               >
                 <Zap className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>启用压缩</span>
+                <span>启用实时压缩</span>
               </Button>
             </>
           ) : (
             <>
               <Button
                 size="sm"
-                variant="primary"
+                variant={proxyMode === 'passthrough' ? 'secondary' : 'primary'}
                 disabled={isOffline || busyAction !== null}
                 loading={busyAction === 'start'}
-                onClick={() => void runLabAction('start', '已开启 Dry-Run 观察实验')}
+                onClick={() =>
+                  void runLabAction('start', '已开启 Dry-Run 观察实验（仅测算不改写）', 'warn')
+                }
               >
                 <Play className="h-3 w-3" aria-hidden="true" />
                 <span>开始 Dry-Run 实验</span>
               </Button>
-              {(lab?.observed_requests ?? 0) > 0 && (
+              {proxyMode === 'passthrough' && (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={isOffline || busyAction !== null}
+                  loading={busyAction === 'enable_compression'}
+                  onClick={() =>
+                    void runLabAction('enable_compression', '已退出仅透传并启用实时压缩', 'ok')
+                  }
+                >
+                  <Zap className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>启用实时压缩</span>
+                </Button>
+              )}
+              {((lab?.observed_requests ?? 0) > 0 || experimentState === 'completed') && (
                 <>
                   <Button
                     size="sm"
@@ -171,7 +294,9 @@ export default function DryRunLabPanel({
                     variant="ghost"
                     disabled={isOffline || busyAction !== null}
                     loading={busyAction === 'reset'}
-                    onClick={() => void runLabAction('reset', '已重置 Dry-Run 实验计数')}
+                    onClick={() =>
+                      void runLabAction('reset', '已清空 Dry-Run 实验记录（保持当前运行模式）', 'info')
+                    }
                   >
                     <RotateCcw className="h-3 w-3" aria-hidden="true" />
                     <span>重置</span>
@@ -210,7 +335,7 @@ export default function DryRunLabPanel({
               {(lab?.potential_savings_rate_pct ?? 0).toFixed(1)}%
             </div>
           </div>
-          <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-3 py-2 col-span-2 sm:col-span-1">
+          <div className="col-span-2 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-3 py-2 sm:col-span-1">
             <div className="text-xs text-[var(--text-muted)]">预计编译成本</div>
             <div className="mt-1 font-mono text-lg font-semibold text-[var(--text-secondary)] tabular-nums">
               {formatSignedUsd(lab?.estimated_compiler_cost_usd ?? 0)}
@@ -218,12 +343,12 @@ export default function DryRunLabPanel({
           </div>
         </div>
 
-        {/* Offline Strategy Comparison Table */}
+        {/* Strategy Comparison Table with explicit Data Source & Comparability (R2-P2-06) */}
         <div className="overflow-x-auto border-t border-[var(--border-subtle)] pt-3">
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="font-semibold text-[var(--text-primary)]">策略离线测算对比</span>
+            <span className="font-semibold text-[var(--text-primary)]">策略实验观察与外推参考</span>
             <span className="text-[var(--text-muted)]">
-              {lab?.note || '以上为基于观察样本的实验模拟值，启用压缩前不会改写实际发往上游的 Prompt。'}
+              {lab?.note || '「当前策略」为 Dry-Run 实测，「深度压缩」为启发式外推预测，非独立多策略重放。'}
             </span>
           </div>
           <table className="w-full border-collapse text-left text-xs tabular-nums">
@@ -232,37 +357,79 @@ export default function DryRunLabPanel({
                 <th className="px-3 py-2 font-medium">策略</th>
                 <th className="px-3 py-2 text-right font-medium">潜在节省率</th>
                 <th className="px-3 py-2 text-right font-medium">潜在节省 Token</th>
+                <th className="px-3 py-2 font-medium">数据来源</th>
+                <th className="px-3 py-2 font-medium">可比性</th>
                 <th className="px-3 py-2 text-right font-medium">估算开销</th>
                 <th className="px-3 py-2 text-right font-medium">估算编译费</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-subtle)]">
-              {strategies.map((row) => (
-                <tr key={row.strategy} className="hover:bg-[var(--bg-surface-2)]">
-                  <td className="px-3 py-2 font-medium text-[var(--text-primary)]">{row.label}</td>
-                  <td className="px-3 py-2 text-right font-mono text-[var(--status-warn)]">
-                    {Number(row.potential_savings_rate_pct || 0).toFixed(1)}%
-                  </td>
-                  <td className="px-3 py-2 text-right font-mono text-[var(--text-secondary)]">
-                    {formatExactTokens(row.potential_saved_tokens)}
-                  </td>
-                  <td className="px-3 py-2 text-right">
-                    <StatusTag
-                      tone={
-                        row.estimated_overhead === 'low'
-                          ? 'local'
-                          : row.estimated_overhead === 'high'
-                            ? 'degraded'
-                            : 'info'
-                      }
-                      label={OVERHEAD_LABEL[row.estimated_overhead] || row.estimated_overhead}
-                    />
-                  </td>
-                  <td className="px-3 py-2 text-right font-mono text-[var(--text-muted)]">
-                    {formatSignedUsd(row.estimated_compiler_cost_usd)}
-                  </td>
-                </tr>
-              ))}
+              {strategies.map((row) => {
+                const comp = resolveComparabilityMeta(row);
+                const isProjected = comp.kind === 'projected';
+                const effectivePreset = row.effective_preset || activePreset;
+                const displayLabel =
+                  row.strategy === 'balanced' &&
+                  row.label === '平衡模式' &&
+                  effectivePreset &&
+                  effectivePreset !== 'balanced'
+                    ? `当前策略（${PRESET_LABEL[effectivePreset] || effectivePreset}）`
+                    : row.label;
+
+                return (
+                  <tr
+                    key={row.strategy}
+                    data-comparability={comp.kind}
+                    className={
+                      isProjected
+                        ? 'bg-[var(--bg-inset)]/60 text-[var(--text-muted)]'
+                        : 'hover:bg-[var(--bg-surface-2)]'
+                    }
+                  >
+                    <td
+                      className={`px-3 py-2 font-medium ${
+                        isProjected ? 'italic text-[var(--text-secondary)]' : 'text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {displayLabel}
+                    </td>
+                    <td
+                      className={`px-3 py-2 text-right font-mono ${
+                        isProjected ? 'italic text-[var(--text-muted)]' : 'text-[var(--status-warn)]'
+                      }`}
+                      title={isProjected ? '启发式外推估算，非独立实测' : undefined}
+                    >
+                      {isProjected ? `~${Number(row.potential_savings_rate_pct || 0).toFixed(1)}%` : `${Number(row.potential_savings_rate_pct || 0).toFixed(1)}%`}
+                    </td>
+                    <td className="px-3 py-2 text-right font-mono text-[var(--text-secondary)]">
+                      {isProjected ? `~${formatExactTokens(row.potential_saved_tokens)}` : formatExactTokens(row.potential_saved_tokens)}
+                    </td>
+                    <td className="px-3 py-2 text-[var(--text-secondary)]">{comp.sourceLabel}</td>
+                    <td className="px-3 py-2">
+                      <StatusTag
+                        tone={comp.tone}
+                        label={comp.label}
+                        className={isProjected ? 'border-dashed opacity-90' : ''}
+                      />
+                    </td>
+                    <td className="px-3 py-2 text-right">
+                      <StatusTag
+                        tone={
+                          row.estimated_overhead === 'low'
+                            ? 'local'
+                            : row.estimated_overhead === 'high'
+                              ? 'degraded'
+                              : 'info'
+                        }
+                        label={OVERHEAD_LABEL[row.estimated_overhead] || row.estimated_overhead}
+                      />
+                    </td>
+                    <td className="px-3 py-2 text-right font-mono text-[var(--text-muted)]">
+                      {formatSignedUsd(row.estimated_compiler_cost_usd)}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

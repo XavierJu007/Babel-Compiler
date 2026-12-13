@@ -254,8 +254,23 @@ export default function LiveRequestList({
 
   const hasActiveFilter = filterKey !== 'all' || protocolKey !== 'all' || Boolean(searchQuery.trim());
 
+  const isDryRunLog = (log: ProxyLog) =>
+    log.mode === 'dry_run' ||
+    log.decision === 'dry_run' ||
+    log.decision === 'dry_run_would_adopt' ||
+    log.reason_code === 'dry_run';
+
   const formatTokenSummary = (log: ProxyLog) => {
     const orig = log.metering?.original_tokens ?? log.est_orig_tokens ?? 0;
+    if (isDryRunLog(log)) {
+      if (orig <= 0) return null;
+      const cand =
+        log.metering?.candidate_tokens ??
+        (log.metering?.saved_tokens ? Math.max(0, orig - log.metering.saved_tokens) : orig);
+      return cand < orig
+        ? `透传 ${formatExactTokens(orig)} (候选 ${formatExactTokens(cand)})`
+        : `透传 ${formatExactTokens(orig)}`;
+    }
     const sent =
       log.metering?.sent_tokens ??
       log.real_prompt_tokens ??

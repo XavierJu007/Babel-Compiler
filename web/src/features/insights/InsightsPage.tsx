@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { AlertTriangle, Info, Loader2, RefreshCw } from 'lucide-react';
 import { apiClient } from '../../api/client';
 import type {
   CompilerWorkbenchMetrics,
@@ -43,17 +43,26 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
   const [range, setRange] = useState<SavingsRange>('24h');
   const [chartMode, setChartMode] = useState<SavingsChartMode>('cumulative');
 
-  const savingsQuery = useServerQuery<SavingsSeries>({
+  // R2-P2-09: Explicit queryKey identity so charts/KPIs ALWAYS label with dataKey's range,
+  // never the newly clicked range while loading or after a failed switch!
+  const savingsQuery = useServerQuery<SavingsSeries, readonly ['savings', SavingsRange]>({
+    queryKey: ['savings', range] as const,
     queryFn: (signal) => apiClient.getSavings(range, signal),
-    deps: [range, authRevision],
+    deps: [authRevision],
     pollIntervalMs: 30000,
     paused: isOffline,
   });
 
   const series = savingsQuery.data;
   const totals = series?.totals;
-  const roi = health?.roi;
+  const coverage = series?.coverage ?? null;
+  const roi = health?.session_roi ?? health?.roi;
   const consumerUsdPer1M = clampNonNegative(health?.profile?.consumer_input_usd_per_1m);
+
+  const displayedRange: SavingsRange = savingsQuery.dataKey?.[1] ?? range;
+  const displayedRangeLabel = RANGE_LABEL[displayedRange];
+  const requestedRangeLabel = RANGE_LABEL[range];
+  const isPreviousData = savingsQuery.isPreviousData;
 
   // Strictly separate the 4 independent metrics (P1-01) — never sum compile_saved into proxy_actual!
   const proxyActual = useMemo<ProxyActualMetrics>(() => {
@@ -177,14 +186,36 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
 
       {/* Range & Chart Controls */}
       <div className="babel-hairline-panel flex flex-wrap items-center justify-between gap-3 px-4 py-2">
-        <Tabs
-          items={RANGE_TABS}
-          activeId={range}
-          onChange={setRange}
-          ariaLabel="统计时间窗口"
-          layoutId="insights-range-tab"
-          className="border-b-0"
-        />
+        <div className="flex flex-wrap items-center gap-3">
+          <Tabs
+            items={RANGE_TABS}
+            activeId={range}
+            onChange={setRange}
+            ariaLabel="统计时间窗口"
+            layoutId="insights-range-tab"
+            className="border-b-0"
+          />
+          {isPreviousData && savingsQuery.refreshing && (
+            <span
+              data-testid="insights-range-switching"
+              className="inline-flex items-center gap-1.5 text-xs text-[var(--accent-cyan)]"
+            >
+              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+              <span>
+                正在切换至 {requestedRangeLabel}…（当前仍显示 {displayedRangeLabel}）
+              </span>
+            </span>
+          )}
+          {isPreviousData && !savingsQuery.refreshing && savingsQuery.error && (
+            <span
+              data-testid="insights-range-fallback"
+              className="inline-flex items-center gap-1.5 text-xs text-[var(--status-warn)]"
+            >
+              <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>切换失败，仍显示 {displayedRangeLabel}</span>
+            </span>
+          )}
+        </div>
 
         <div
           role="group"
@@ -224,22 +255,76 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
           role="alert"
           className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[var(--status-error)] bg-[var(--status-error-tint)] px-3 py-2 text-xs text-[var(--status-error)]"
         >
-          <span>{savingsQuery.isAuthError ? `管理接口需要鉴权：${savingsQuery.error}` : savingsQuery.error}</span>
+          <span>
+            {savingsQuery.isAuthError ? `管理接口需要鉴权：${savingsQuery.error}` : savingsQuery.error}
+            {isPreviousData ? `（下方仍显示 ${displayedRangeLabel} 的已加载数据）` : ''}
+          </span>
           <Button size="sm" variant="secondary" onClick={() => void savingsQuery.refetch({ silent: false })}>
             重试
           </Button>
         </div>
       )}
 
-      {/* 4 Strictly Separated Honest Metrics (P1-01) */}
+      {/* R2-P1-04 & R2-P2-01: Data Coverage & Legacy v1 Notice */}
+      {coverage && (
+        <div
+          data-testid="insights-coverage-bar"
+          className="space-y-1.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-4 py-2.5 text-xs"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
+              <Info className="h-3.5 w-3.5 shrink-0 text-[var(--accent-cyan)]" aria-hidden="true" />
+              <span className="text-[var(--text-primary)]">
+                已计量请求 {coverage.metered_requests.toLocaleString()} /{' '}
+                {coverage.total_proxy_requests.toLocaleString()} · 覆盖率{' '}
+                {coverage.metering_coverage_pct.toFixed(1)}%
+              </span>
+              {coverage.unmetered_requests > 0 && (
+                <StatusTag
+                  tone="warn"
+                  label={`未计量旁路/超限 ${coverage.unmetered_requests.toLocaleString()} 条`}
+                />
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {!coverage.complete && (
+                <StatusTag
+                  tone="warn"
+                  label={
+                    coverage.dropped_entries > 0
+                      ? `部分明细已裁剪 (${coverage.dropped_entries.toLocaleString()} 条)`
+                      : '窗口明细不完整'
+                  }
+                />
+              )}
+              {coverage.contains_legacy_v1_data && (
+                <StatusTag tone="warn" label="含旧版 v1 历史数据" />
+              )}
+            </div>
+          </div>
+          {coverage.contains_legacy_v1_data && (
+            <div className="text-[var(--status-warn)]">
+              包含旧版 (v1) 统计数据，部分历史零节省透传分母不可恢复；升级后的新请求已完整计入分母。
+            </div>
+          )}
+          {!coverage.complete && coverage.dropped_entries > 0 && (
+            <div className="text-[var(--text-muted)]">
+              因单条明细容量上限已裁剪早期 {coverage.dropped_entries.toLocaleString()} 条逐请求明细，窗口总计与趋势已由持久化桶汇总对齐。
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 4 Strictly Separated Honest Metrics (P1-01) — ALWAYS labeled with displayedRange! */}
       <HonestMetricsGrid
-        rangeLabel={RANGE_LABEL[range]}
-        range={range}
+        rangeLabel={displayedRangeLabel}
+        range={displayedRange}
         proxyActual={proxyActual}
         compilerWorkbench={compilerWorkbench}
         dryRunPotential={dryRunPotential}
         netSavings={netSavings}
-        stale={savingsQuery.stale}
+        coverage={coverage}
+        stale={savingsQuery.stale || isPreviousData}
       />
 
       {/* Full-Traffic Proxy Token Flow Bar */}
@@ -247,8 +332,8 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <span className="text-[var(--text-primary)]">
             {proxyActual.total_orig_tokens > 0
-              ? `${RANGE_LABEL[range]}全部代理流量：原始 ${formatExactTokens(proxyActual.total_orig_tokens)} tokens，实际发送 ${formatExactTokens(proxyActual.total_sent_tokens)}，实际代理节省 ${formatExactTokens(proxyActual.saved_tokens)}（全量节省率 ${proxyActual.full_traffic_savings_rate_pct.toFixed(1)}% · 命中均压 ${proxyActual.hit_only_compression_rate_pct.toFixed(1)}%）`
-              : `${RANGE_LABEL[range]}尚无代理流量记录`}
+              ? `${displayedRangeLabel}已计量代理流量：原始 ${formatExactTokens(proxyActual.total_orig_tokens)} tokens，实际发送 ${formatExactTokens(proxyActual.total_sent_tokens)}，实际代理节省 ${formatExactTokens(proxyActual.saved_tokens)}（全量节省率 ${proxyActual.full_traffic_savings_rate_pct.toFixed(1)}% · 命中均压 ${proxyActual.hit_only_compression_rate_pct.toFixed(1)}%）`
+              : `${displayedRangeLabel}尚无代理流量记录`}
           </span>
           {dryRunPotential.potential_saved_tokens > 0 && (
             <span className="font-mono text-xs text-[var(--status-warn)] tabular-nums">
@@ -271,9 +356,9 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
         {series?.note && <p className="m-0 text-xs text-[var(--text-muted)]">{series.note}</p>}
       </div>
 
-      {/* Cost Waterfall Ledger (Audit Section 8.3) */}
+      {/* Cost Waterfall Ledger (Audit Section 8.3 + R2-P1-01/02) */}
       <CostWaterfallLedger
-        rangeLabel={RANGE_LABEL[range]}
+        rangeLabel={displayedRangeLabel}
         ledger={netSavings}
         sessionRoi={roi}
         onOpenSettings={onNavigate ? () => onNavigate('settings') : undefined}
@@ -284,6 +369,7 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
         id={`panel-${range}`}
         role="tabpanel"
         aria-labelledby={`tab-${range}`}
+        data-displayed-range={displayedRange}
         className="babel-hairline-panel p-4"
       >
         {savingsQuery.loading && !series ? (
@@ -292,7 +378,7 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
           <SavingsChart
             series={
               series ?? {
-                range,
+                range: displayedRange,
                 step_seconds: 60,
                 start: 0,
                 end: 0,
@@ -311,7 +397,7 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
               }
             }
             mode={chartMode}
-            range={range}
+            range={displayedRange}
             consumerUsdPer1M={consumerUsdPer1M}
           />
         )}
