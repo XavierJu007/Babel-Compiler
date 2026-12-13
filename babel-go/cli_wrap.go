@@ -530,6 +530,9 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		reused      bool
 	)
 	if trimmed := strings.TrimSpace(*serveAddr); trimmed != "" {
+		if strings.HasPrefix(strings.ToLower(trimmed), "http://") {
+			trimmed = strings.TrimSuffix(trimmed[len("http://"):], "/")
+		}
 		if existingAddr, token, alive := checkRunningBabelProxyWithToken(trimmed); alive {
 			if hasSessionOverrides {
 				fmt.Fprintf(stderr, "[Error] 目标代理 %s 已在运行中，不能同时指定会话覆盖参数（如 -dry-run / -profile / -upstream-*）静默复用；请省略 -serve 以启动隔离临时代理，或移除覆盖参数。\n", existingAddr)
@@ -540,7 +543,11 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			reused = true
 		}
 	} else if !hasSessionOverrides {
-		if existingAddr, token, alive := checkRunningBabelProxyWithToken(defaultWrapReuseAddr); alive {
+		reuseTarget := firstNonEmpty(strings.TrimSpace(os.Getenv("BABEL_SERVE_ADDR")), defaultWrapReuseAddr)
+		if strings.HasPrefix(strings.ToLower(reuseTarget), "http://") {
+			reuseTarget = strings.TrimSuffix(reuseTarget[len("http://"):], "/")
+		}
+		if existingAddr, token, alive := checkRunningBabelProxyWithToken(reuseTarget); alive {
 			proxyAddr = existingAddr
 			reusedToken = token
 			reused = true

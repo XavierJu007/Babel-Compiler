@@ -15,13 +15,13 @@ func TestOpenAIProxyReusesExactCompilerEndpoint(t *testing.T) {
 	var calls atomic.Int32
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		if r.Method != http.MethodPost || r.RequestURI != route || r.Header.Get("Authorization") != "Bearer consumer-fixture" {
-			t.Errorf("proxy changed its configured fallback endpoint: %s %s", r.Method, r.RequestURI)
-		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	defer provider.Close()
+
+	// P1-03: With only compiler BaseURL configured (no UpstreamOpenAI), OpenAI proxy MUST reject with 400
+	// and never silently forward user traffic to the compiler endpoint.
 	if err := writeConfigFile(Config{ActiveProfile: "test", Profiles: map[string]Profile{
 		"test": {BaseURL: provider.URL + route, Model: "fixture"},
 	}}); err != nil {
@@ -31,8 +31,22 @@ func TestOpenAIProxyReusesExactCompilerEndpoint(t *testing.T) {
 	request.Header.Set("Authorization", "Bearer consumer-fixture")
 	response := httptest.NewRecorder()
 	newServerMux().ServeHTTP(response, request)
-	if response.Code != http.StatusOK || response.Body.String() != `{"ok":true}` || calls.Load() != 1 {
-		t.Fatalf("exact proxy fallback failed: status=%d calls=%d", response.Code, calls.Load())
+	if response.Code != http.StatusBadRequest || calls.Load() != 0 || !strings.Contains(response.Body.String(), "-upstream-openai") {
+		t.Fatalf("expected 400 rejection without upstream_openai, got status=%d calls=%d body=%s", response.Code, calls.Load(), response.Body.String())
+	}
+
+	// Explicit UpstreamOpenAI with full /chat/completions route forwards cleanly.
+	if err := writeConfigFile(Config{ActiveProfile: "test", Profiles: map[string]Profile{
+		"test": {BaseURL: "https://compiler.example/chat/completions", UpstreamOpenAI: provider.URL + "/v1/chat/completions", Model: "fixture"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	request2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"consumer","messages":[]}`))
+	request2.Header.Set("Authorization", "Bearer consumer-fixture")
+	response2 := httptest.NewRecorder()
+	newServerMux().ServeHTTP(response2, request2)
+	if response2.Code != http.StatusOK || response2.Body.String() != `{"ok":true}` || calls.Load() != 1 {
+		t.Fatalf("explicit upstream_openai failed: status=%d calls=%d body=%s", response2.Code, calls.Load(), response2.Body.String())
 	}
 }
 
@@ -48,9 +62,9 @@ func TestOpenAIProxyCompletesV1CompilerBase(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	defer provider.Close()
-	// `/v1` 是基址：直接 POST 必 404，代理必须补全 /chat/completions。
+	// Explicit `/v1` UpstreamOpenAI base must complete to `/v1/chat/completions`.
 	if err := writeConfigFile(Config{ActiveProfile: "test", Profiles: map[string]Profile{
-		"test": {BaseURL: provider.URL + "/v1", Model: "fixture"},
+		"test": {BaseURL: "https://compiler.example/chat/completions", UpstreamOpenAI: provider.URL + "/v1", Model: "fixture"},
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +73,7 @@ func TestOpenAIProxyCompletesV1CompilerBase(t *testing.T) {
 	response := httptest.NewRecorder()
 	newServerMux().ServeHTTP(response, request)
 	if response.Code != http.StatusOK || calls.Load() != 1 {
-		t.Fatalf("proxy fallback failed: status=%d calls=%d body=%s", response.Code, calls.Load(), response.Body.String())
+		t.Fatalf("explicit /v1 upstream failed: status=%d calls=%d body=%s", response.Code, calls.Load(), response.Body.String())
 	}
 	if gotURI != "/v1/chat/completions" {
 		t.Errorf("proxy sent %q; want /v1/chat/completions", gotURI)

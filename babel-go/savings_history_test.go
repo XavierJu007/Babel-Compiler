@@ -34,10 +34,10 @@ func TestSavingsStoreQueryBucketsPruningAndTotals(t *testing.T) {
 	if len(s1h.Points) != 60 || s1h.StepSeconds != 60 {
 		t.Fatalf("1h expected 60 points of 60s, got len=%d step=%d", len(s1h.Points), s1h.StepSeconds)
 	}
-	if s1h.Totals.OrigTokens != 1500 || s1h.Totals.SavedTokens != 500 || s1h.Totals.Events != 2 {
-		t.Fatalf("unexpected 1h totals: %+v", s1h.Totals)
+	if s1h.Totals.OrigTokens != 1000 || s1h.Totals.SavedTokens != 300 || s1h.Totals.Events != 1 || s1h.Totals.CompileSaved != 200 || s1h.Totals.CompileOrig != 500 {
+		t.Fatalf("unexpected 1h totals (proxy must stay isolated from compile): %+v", s1h.Totals)
 	}
-	wantRatio1h := 500.0 / 1500.0 * 100
+	wantRatio1h := 300.0 / 1000.0 * 100
 	if math.Abs(s1h.Totals.RatioPct-wantRatio1h) > 0.01 {
 		t.Fatalf("1h ratio=%.4f; want %.4f", s1h.Totals.RatioPct, wantRatio1h)
 	}
@@ -49,7 +49,7 @@ func TestSavingsStoreQueryBucketsPruningAndTotals(t *testing.T) {
 	if len(s24h.Points) != 24 || s24h.StepSeconds != 3600 {
 		t.Fatalf("24h expected 24 points of 3600s, got len=%d step=%d", len(s24h.Points), s24h.StepSeconds)
 	}
-	if s24h.Totals.DryRunOrig != 800 || s24h.Totals.DryRunSaved != 250 || s24h.Totals.SavedTokens != 500 {
+	if s24h.Totals.DryRunOrig != 800 || s24h.Totals.DryRunSaved != 250 || s24h.Totals.SavedTokens != 300 {
 		t.Fatalf("unexpected 24h totals: %+v", s24h.Totals)
 	}
 
@@ -60,7 +60,7 @@ func TestSavingsStoreQueryBucketsPruningAndTotals(t *testing.T) {
 	if len(s7d.Points) != 28 || s7d.StepSeconds != 6*3600 {
 		t.Fatalf("7d expected 28 points of 21600s, got len=%d step=%d", len(s7d.Points), s7d.StepSeconds)
 	}
-	if s7d.Totals.OrigTokens != 3500 || s7d.Totals.SavedTokens != 1000 || s7d.Totals.ProxySaved != 800 || s7d.Totals.CompileSaved != 200 {
+	if s7d.Totals.OrigTokens != 3000 || s7d.Totals.SavedTokens != 800 || s7d.Totals.ProxySaved != 800 || s7d.Totals.CompileSaved != 200 {
 		t.Fatalf("unexpected 7d totals: %+v", s7d.Totals)
 	}
 
@@ -94,7 +94,7 @@ func TestSavingsHTTPHandlerAndPersistenceRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &series); err != nil {
 		t.Fatalf("decode response failed: %v", err)
 	}
-	if len(series.Points) != 60 || series.Totals.SavedTokens != 350 || series.Totals.OrigTokens != 1400 {
+	if len(series.Points) != 60 || series.Totals.SavedTokens != 250 || series.Totals.OrigTokens != 1000 || series.Totals.CompileSaved != 100 {
 		t.Fatalf("unexpected series after reload: len=%d totals=%+v", len(series.Points), series.Totals)
 	}
 
@@ -199,11 +199,15 @@ func TestSavingsHistoryConcurrentRecordingAndFlush(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantEvents := int64(workers * perWorker)
-	wantSaved := wantEvents * 25
-	if series.Totals.Events != wantEvents || series.Totals.SavedTokens != wantSaved {
-		t.Fatalf("concurrent flush lost events: got events=%d saved=%d, want events=%d saved=%d",
-			series.Totals.Events, series.Totals.SavedTokens, wantEvents, wantSaved)
+	wantProxyEvents := int64(workers * perWorker / 2)
+	wantCompileEvents := int64(workers * perWorker / 2)
+	wantProxySaved := wantProxyEvents * 25
+	wantCompileSaved := wantCompileEvents * 25
+	if series.Totals.ProxyEvents != wantProxyEvents || series.Totals.ProxySaved != wantProxySaved ||
+		series.Totals.CompileEvents != wantCompileEvents || series.Totals.CompileSaved != wantCompileSaved {
+		t.Fatalf("concurrent flush lost events: got proxy=%d/%d compile=%d/%d, want proxy=%d/%d compile=%d/%d",
+			series.Totals.ProxyEvents, series.Totals.ProxySaved, series.Totals.CompileEvents, series.Totals.CompileSaved,
+			wantProxyEvents, wantProxySaved, wantCompileEvents, wantCompileSaved)
 	}
 }
 
@@ -231,14 +235,14 @@ func TestSavingsHistoryDSTTimezoneAndOutOfOrderPruning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s24h.Totals.OrigTokens != 2000 || s24h.Totals.SavedTokens != 400 || s24h.Totals.Events != 3 {
+	if s24h.Totals.OrigTokens != 1500 || s24h.Totals.SavedTokens != 300 || s24h.Totals.Events != 2 || s24h.Totals.CompileSaved != 100 {
 		t.Fatalf("unexpected DST/timezone 24h totals: %+v", s24h.Totals)
 	}
 	s7d, err := store.query("7d", afterDST)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s7d.Totals.SavedTokens != 400 || len(store.buckets) != 2 {
+	if s7d.Totals.SavedTokens != 300 || s7d.Totals.CompileSaved != 100 || len(store.buckets) != 2 {
 		t.Fatalf("stale out-of-order event leaked into buckets: len=%d totals=%+v", len(store.buckets), s7d.Totals)
 	}
 }

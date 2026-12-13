@@ -20,6 +20,67 @@ import (
 	"time"
 )
 
+func buildListenContext(r *http.Request, listenAddrStr string) map[string]any {
+	if listenAddrStr == "" {
+		return nil
+	}
+	localURL, lanURLs, nonLoop, port := describeListenEndpoints(listenAddrStr)
+	mode := "loopback"
+	if nonLoop {
+		mode = "lan"
+	}
+	isCustomPort := port != "" && port != "8080"
+
+	publicURL := localURL
+	if nonLoop && len(lanURLs) > 0 {
+		publicURL = lanURLs[0]
+	}
+	if r != nil && strings.TrimSpace(r.Host) != "" {
+		scheme := "http"
+		if proto := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))); proto == "https" && isTrustedReverseProxyRemote(r.RemoteAddr) {
+			scheme = "https"
+		}
+		publicURL = scheme + "://" + strings.TrimSpace(r.Host)
+	}
+
+	wrapAddr := listenAddrStr
+	if nonLoop && strings.HasPrefix(listenAddrStr, "0.0.0.0:") && port != "" {
+		wrapAddr = "127.0.0.1:" + port
+	}
+	wrapPrefix := "babel wrap"
+	doctorCmd := "babel doctor"
+	if isCustomPort {
+		wrapPrefix = "babel wrap -serve " + wrapAddr
+		doctorCmd = "babel doctor -serve " + wrapAddr
+	}
+
+	listenInfo := map[string]any{
+		"addr":                    listenAddrStr,
+		"mode":                    mode,
+		"port":                    port,
+		"public_url":              publicURL,
+		"is_custom_port":          isCustomPort,
+		"recommended_wrap_prefix": wrapPrefix,
+		"recommended_doctor_cmd":  doctorCmd,
+	}
+	if len(lanURLs) > 0 {
+		listenInfo["lan_urls"] = lanURLs
+	}
+	return listenInfo
+}
+
+func isTrustedReverseProxyRemote(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr))
+	if err != nil {
+		host = strings.TrimSpace(remoteAddr)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate()
+}
+
 var (
 	serverShutdownMu sync.Mutex
 	serverShutdownFn func()
@@ -285,12 +346,15 @@ func newServerMux() *http.ServeMux {
 					"reader_profile":             prof.ReaderProfile,
 					"audit_profile":              prof.AuditProfile,
 					"fallback_profile":           prof.FallbackProfile,
+					"strategy_preset":            normalizeStrategyPreset(prof.StrategyPreset),
 					"disable_thinking":           prof.DisableThinking,
 					"reasoning_effort":           prof.ReasoningEffort,
 					"compiler_input_usd_per_1m":  prof.CompilerInputUSDPer1M,
 					"compiler_output_usd_per_1m": prof.CompilerOutputUSDPer1M,
 					"consumer_input_usd_per_1m":  prof.ConsumerInputUSDPer1M,
 					"cache_read_discount":        prof.CacheReadDiscount,
+					"upstream_profile":           buildUpstreamProfileView(prof, prof.UpstreamURL),
+					"compiler_profile":           buildCompilerProfileView(prof),
 				}
 			}
 			cacheMutex.RLock()
@@ -307,6 +371,7 @@ func newServerMux() *http.ServeMux {
 				"profiles":         safeProfiles,
 				"token_encodings":  supportedTokenEncodings(),
 				"validation_modes": []string{"compare", "blind"},
+				"strategy_presets": supportedStrategyPresets(),
 			})
 			return
 		}
@@ -327,6 +392,7 @@ func newServerMux() *http.ServeMux {
 				ReaderProfile          *string  `json:"reader_profile"`
 				AuditProfile           *string  `json:"audit_profile"`
 				FallbackProfile        *string  `json:"fallback_profile"`
+				StrategyPreset         *string  `json:"strategy_preset"`
 				DisableThinking        *bool    `json:"disable_thinking"`
 				ReasoningEffort        *string  `json:"reasoning_effort"`
 				CompilerInputUSDPer1M  *float64 `json:"compiler_input_usd_per_1m"`
@@ -470,6 +536,14 @@ func newServerMux() *http.ServeMux {
 						existing.FallbackProfile = ""
 					}
 				}
+				if req.StrategyPreset != nil {
+					if err := validateStrategyPreset(*req.StrategyPreset); err != nil {
+						w.WriteHeader(http.StatusBadRequest)
+						json.NewEncoder(w).Encode(map[string]string{"detail": err.Error()})
+						return
+					}
+					existing.StrategyPreset = normalizeStrategyPreset(*req.StrategyPreset)
+				}
 				if req.DisableThinking != nil {
 					existing.DisableThinking = *req.DisableThinking
 				}
@@ -546,6 +620,9 @@ func newServerMux() *http.ServeMux {
 				json.NewEncoder(w).Encode(map[string]string{"detail": "写入配置文件失败: " + err.Error()})
 				return
 			}
+			if req.StrategyPreset != nil && req.Action != "delete" && req.Action != "switch" {
+				_ = applyStrategyPresetToRuntime(*req.StrategyPreset)
+			}
 			syncServerCircuitBreakers(cfg)
 			json.NewEncoder(w).Encode(map[string]string{"status": "ok", "config_path": configPath()})
 			return
@@ -556,77 +633,10 @@ func newServerMux() *http.ServeMux {
 		json.NewEncoder(w).Encode(map[string]string{"detail": "仅支持 GET 与 POST"})
 	})
 
-	mux.HandleFunc("/api/config/test", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if r.Method != "POST" {
-			w.WriteHeader(405)
-			json.NewEncoder(w).Encode(map[string]string{"detail": "仅支持 POST"})
-			return
-		}
-
-		var req struct {
-			ProfileName     string  `json:"profile_name"`
-			APIKey          string  `json:"api_key"`
-			BaseURL         string  `json:"base_url"`
-			Model           string  `json:"model"`
-			DisableThinking *bool   `json:"disable_thinking"`
-			ReasoningEffort *string `json:"reasoning_effort"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			w.WriteHeader(400)
-			json.NewEncoder(w).Encode(map[string]string{"detail": "无效请求"})
-			return
-		}
-
-		cfg := loadConfig()
-		name := strings.TrimSpace(req.ProfileName)
-		var prof Profile
-		if name == "" {
-			prof = getActiveProfile(cfg, "")
-		} else {
-			// An unsaved draft has no inherited credentials. Form values below
-			// can still test it before saving, without borrowing another account.
-			prof = cfg.Profiles[name]
-			prof.Name = name
-		}
-
-		// 表单值优先于已存配置：允许在保存前先验证一份新的 Key / 地址 / 模型；
-		// 请求级临时覆盖禁止使用 env:VAR 引用，防止通过试连接口外发进程环境变量。
-		effectiveTestBaseURL := req.BaseURL
-		if strings.TrimSpace(effectiveTestBaseURL) != "" &&
-			strings.TrimSpace(effectiveTestBaseURL) == sanitizeURLCredentialsForDisplay(prof.BaseURL) {
-			effectiveTestBaseURL = prof.BaseURL
-		}
-		updated, err := applyRequestCompilerCredentials(prof, effectiveTestBaseURL, req.APIKey)
-		if err != nil {
-			json.NewEncoder(w).Encode(ProbeResult{OK: false, Detail: err.Error(),
-				Hint: "更换请求地址时，请重新输入该地址对应的明文 API Key；env:VAR 需通过本机 CLI (-save-config) 配置"})
-			return
-		}
-		prof = updated
-		if model := strings.TrimSpace(req.Model); model != "" {
-			prof.Model = model
-		}
-		if req.DisableThinking != nil {
-			prof.DisableThinking = *req.DisableThinking
-		}
-		if req.ReasoningEffort != nil {
-			if err := validateReasoningEffort(*req.ReasoningEffort); err != nil {
-				eff := effectiveCompilerProfile(prof)
-				json.NewEncoder(w).Encode(ProbeResult{
-					OK:        false,
-					Detail:    err.Error(),
-					Hint:      "reasoning_effort 仅支持 none / minimal / low",
-					TargetURL: sanitizeURLCredentialsForDisplay(compilerRequestURL(eff.BaseURL)),
-					Model:     strings.TrimSpace(eff.Model),
-				})
-				return
-			}
-			prof.ReasoningEffort = normalizeReasoningEffort(*req.ReasoningEffort)
-		}
-
-		json.NewEncoder(w).Encode(probeProfileContext(r.Context(), prof))
-	})
+	mux.HandleFunc("/api/config/test", handleTestCompiler)
+	mux.HandleFunc("/api/test/compiler", handleTestCompiler)
+	mux.HandleFunc("/api/test/upstream", handleTestUpstream)
+	mux.HandleFunc("/api/test/proxy", handleTestProxy)
 
 	mux.HandleFunc("/api/analyze", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -740,6 +750,7 @@ func newServerMux() *http.ServeMux {
 				WarmupUserMinHits        *int            `json:"warmup_user_min_hits"`
 				DefaultDomains           *string         `json:"default_domains"`
 				ToolResultKeepRecent     *int            `json:"tool_result_keep_recent"`
+				StrategyPreset           *string         `json:"strategy_preset"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
@@ -772,6 +783,28 @@ func newServerMux() *http.ServeMux {
 						return
 					}
 				}
+				if req.StrategyPreset != nil {
+					if err := applyStrategyPresetToRuntime(*req.StrategyPreset); err != nil {
+						w.WriteHeader(http.StatusBadRequest)
+						json.NewEncoder(w).Encode(map[string]string{"detail": err.Error()})
+						return
+					}
+					configMutationMutex.Lock()
+					cfg := loadConfig()
+					activeName := firstNonEmpty(cfg.ActiveProfile, "default")
+					var saveErr error
+					if prof, ok := cfg.Profiles[activeName]; ok {
+						prof.StrategyPreset = normalizeStrategyPreset(*req.StrategyPreset)
+						cfg.Profiles[activeName] = prof
+						saveErr = writeConfigFile(cfg)
+					}
+					configMutationMutex.Unlock()
+					if saveErr != nil {
+						w.WriteHeader(http.StatusInternalServerError)
+						json.NewEncoder(w).Encode(map[string]string{"detail": "保存策略预设失败: " + saveErr.Error()})
+						return
+					}
+				}
 				if err := updateProxyPolicy(proxyPolicyPatch{
 					DryRun:                   req.DryRun,
 					SkipCacheControl:         req.SkipCacheControl,
@@ -792,11 +825,14 @@ func newServerMux() *http.ServeMux {
 					return
 				}
 			}
+			effProfile, _ := syncServerCircuitBreakers(loadConfig())
 			json.NewEncoder(w).Encode(map[string]any{
-				"status":         "ok",
-				"redact_enabled": isLogRedactEnabled(),
-				"circuit":        compilerCB.Status(),
-				"proxy_speed":    proxySpeedSummary(),
+				"status":          "ok",
+				"redact_enabled":  isLogRedactEnabled(),
+				"circuit":         compilerCB.Status(),
+				"proxy_speed":     proxySpeedSummary(),
+				"strategy_preset": normalizeStrategyPreset(effProfile.StrategyPreset),
+				"dry_run_lab":     dryRunLab.Summary(time.Now()),
 			})
 			return
 		}
@@ -822,7 +858,10 @@ func newServerMux() *http.ServeMux {
 		effProfile, effUpstream := syncServerCircuitBreakers(loadConfig())
 		q := r.URL.Query()
 		summaryMode := strings.EqualFold(strings.TrimSpace(q.Get("view")), "summary")
-		paginated := summaryMode || q.Get("page") != "" || q.Get("page_size") != ""
+		protocolParam := strings.TrimSpace(q.Get("protocol"))
+		filterParam := strings.TrimSpace(q.Get("filter"))
+		searchParam := strings.TrimSpace(q.Get("q"))
+		paginated := summaryMode || q.Get("page") != "" || q.Get("page_size") != "" || protocolParam != "" || filterParam != "" || searchParam != ""
 
 		var (
 			list       []ProxyLog
@@ -838,7 +877,7 @@ func newServerMux() *http.ServeMux {
 			if rawSize, err := strconv.Atoi(strings.TrimSpace(q.Get("page_size"))); err == nil && rawSize > 0 {
 				pageSize = rawSize
 			}
-			list, pagination, storage = queryProxyLogs(q.Get("filter"), q.Get("q"), page, pageSize, summaryMode)
+			list, pagination, storage = queryProxyLogsWithProtocol(filterParam, protocolParam, searchParam, page, pageSize, summaryMode)
 		} else {
 			logsMutex.RLock()
 			list = make([]ProxyLog, len(proxyLogs))
@@ -847,7 +886,17 @@ func newServerMux() *http.ServeMux {
 			logsMutex.RUnlock()
 		}
 
+		now := time.Now()
+		policyMode := "active"
+		if snapshotProxyPolicy().DryRun {
+			policyMode = "dry_run"
+		}
 		resp := map[string]any{
+			"server_time_unix":     now.Unix(),
+			"compiler_status":      deriveCompilerStatus(effProfile),
+			"policy_mode":          policyMode,
+			"strategy_preset":      normalizeStrategyPreset(effProfile.StrategyPreset),
+			"dry_run_lab":          dryRunLab.Summary(now),
 			"redact_enabled":       isLogRedactEnabled(),
 			"circuit":              compilerCB.Status(),
 			"concurrency":          proxyCompileSem.Status(),
@@ -864,6 +913,8 @@ func newServerMux() *http.ServeMux {
 				"upstream_url":       sanitizeURLForDisplay(effUpstream),
 				"compiler_url":       sanitizeURLForDisplay(effProfile.BaseURL),
 				"fallback_profile":   strings.TrimSpace(effProfile.FallbackProfile),
+				"upstream_profile":   buildUpstreamProfileView(effProfile, effUpstream),
+				"compiler_profile":   buildCompilerProfileView(effProfile),
 			},
 			"logs": list,
 		}
@@ -949,13 +1000,102 @@ func newServerMux() *http.ServeMux {
 		if rangeKey == "" {
 			rangeKey = "24h"
 		}
-		series, err := savingsHistory.query(rangeKey, time.Now())
+		series, err := savingsHistory.queryWithLedger(rangeKey, time.Now(), costLedger)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			json.NewEncoder(w).Encode(map[string]string{"detail": "range 仅支持 1h / 24h / 7d"})
 			return
 		}
 		writeJSONWithWeakETag(w, r, series)
+	})
+
+	mux.HandleFunc("/api/ledger", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeAPIAuthToken(r) {
+			writeUnauthorizedAPI(w)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			json.NewEncoder(w).Encode(map[string]string{"detail": "仅支持 GET"})
+			return
+		}
+		rangeKey := strings.TrimSpace(r.URL.Query().Get("range"))
+		if rangeKey == "" {
+			rangeKey = "24h"
+		}
+		limit := 50
+		if rawLimit, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("limit"))); err == nil && rawLimit > 0 {
+			limit = clampInt(rawLimit, 1, 200)
+		}
+		rep, err := costLedger.QueryReport(rangeKey, time.Now())
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]string{"detail": "range 仅支持 1h / 24h / 7d"})
+			return
+		}
+		writeJSONWithWeakETag(w, r, map[string]any{
+			"range":              rep.Range,
+			"summary":            rep.NetSavings,
+			"proxy_actual":       rep.ProxyActual,
+			"compiler_workbench": rep.CompilerWorkbench,
+			"dry_run_potential":  rep.DryRunPotential,
+			"breakdowns":         rep.Breakdowns,
+			"why_not_compressed": rep.WhyNotCompressed,
+			"recent_entries":     costLedger.QueryRecent(limit),
+		})
+	})
+
+	mux.HandleFunc("/api/dry-run/lab", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeAPIAuthToken(r) {
+			writeUnauthorizedAPI(w)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			dryRunLab.SyncActive(snapshotProxyPolicy().DryRun, time.Now())
+			writeJSONWithWeakETag(w, r, dryRunLab.Snapshot(time.Now()))
+			return
+		}
+		if r.Method == http.MethodPost {
+			var req struct {
+				Action string `json:"action"` // start | reset | stop | enable_compression
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]string{"detail": "无效请求"})
+				return
+			}
+			now := time.Now()
+			boolPtr := func(v bool) *bool { return &v }
+			switch strings.ToLower(strings.TrimSpace(req.Action)) {
+			case "start":
+				_ = updateProxyPolicy(proxyPolicyPatch{DryRun: boolPtr(true)})
+				dryRunLab.Start(now)
+			case "reset":
+				dryRunLab.Reset(now)
+			case "stop":
+				_ = updateProxyPolicy(proxyPolicyPatch{DryRun: boolPtr(false)})
+				dryRunLab.Stop(now)
+			case "enable_compression":
+				_ = updateProxyPolicy(proxyPolicyPatch{DryRun: boolPtr(false)})
+				dryRunLab.Stop(now)
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]string{"detail": "action 仅支持 start / reset / stop / enable_compression"})
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{
+				"status":      "ok",
+				"lab":         dryRunLab.Snapshot(now),
+				"proxy_speed": proxySpeedSummary(),
+			})
+			return
+		}
+		w.Header().Set("Allow", "GET, POST")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]string{"detail": "仅支持 GET 与 POST"})
 	})
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -986,9 +1126,21 @@ func newServerMux() *http.ServeMux {
 		cacheBytes := diskCacheApproxBytesLocked()
 		cacheMutex.RUnlock()
 		effProfile, effUpstream := syncServerCircuitBreakers(loadConfig())
+		now := time.Now()
+		policyMode := "active"
+		if snapshotProxyPolicy().DryRun {
+			policyMode = "dry_run"
+		}
 		healthPayload := map[string]any{
 			"status":               "ok",
 			"version":              version,
+			"server_time_unix":     now.Unix(),
+			"compiler_status":      deriveCompilerStatus(effProfile),
+			"policy_mode":          policyMode,
+			"strategy_preset":      normalizeStrategyPreset(effProfile.StrategyPreset),
+			"upstream_profile":     buildUpstreamProfileView(effProfile, effUpstream),
+			"compiler_profile":     buildCompilerProfileView(effProfile),
+			"dry_run_lab":          dryRunLab.Summary(now),
 			"circuit":              compilerCB.Status(),
 			"concurrency":          proxyCompileSem.Status(),
 			"adaptive_concurrency": proxyAdaptiveConcurrencyStatus(),
@@ -1000,6 +1152,7 @@ func newServerMux() *http.ServeMux {
 				"name":                       effProfile.Name,
 				"model":                      effProfile.Model,
 				"fallback_profile":           effProfile.FallbackProfile,
+				"strategy_preset":            normalizeStrategyPreset(effProfile.StrategyPreset),
 				"disable_thinking":           effProfile.DisableThinking,
 				"reasoning_effort":           effProfile.ReasoningEffort,
 				"token_encoding":             normalizeTokenEncoding(effProfile.TokenEncoding),
@@ -1023,19 +1176,7 @@ func newServerMux() *http.ServeMux {
 				listenAddrStr = la.String()
 			}
 		}
-		if listenAddrStr != "" {
-			_, lanURLs, nonLoop, _ := describeListenEndpoints(listenAddrStr)
-			mode := "loopback"
-			if nonLoop {
-				mode = "lan"
-			}
-			listenInfo := map[string]any{
-				"addr": listenAddrStr,
-				"mode": mode,
-			}
-			if len(lanURLs) > 0 {
-				listenInfo["lan_urls"] = lanURLs
-			}
+		if listenInfo := buildListenContext(r, listenAddrStr); listenInfo != nil {
 			healthPayload["listen"] = listenInfo
 		}
 		json.NewEncoder(w).Encode(healthPayload)
@@ -1162,8 +1303,13 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 		handler = serverHandlerHook(handler)
 	}
 
-	// 服务端模式才启用代理提速默认值；显式环境变量与 CLI 会话标志按顺序覆盖这里的默认。
+	// 服务端模式才启用代理提速默认值；已保存的策略预设与显式环境变量、CLI 会话标志按顺序覆盖这里的默认。
 	configureProxySpeedDefaults()
+	savedCfg := loadConfig()
+	activeProf := getActiveProfile(savedCfg, strings.TrimSpace(opts.DefaultProfile))
+	if savedPreset := strings.TrimSpace(activeProf.StrategyPreset); savedPreset != "" && normalizeStrategyPreset(savedPreset) != StrategyPresetCustom {
+		_ = applyStrategyPresetOnStartup(savedPreset)
+	}
 	if proxyValidationCachePersist {
 		initValidationCacheFromDisk()
 	}
@@ -1298,7 +1444,7 @@ func startServerWithOptions(opts serverStartOpts) error {
 			firstNonEmpty(effProfile.Name, "default"), effProfile.Model, effProfile.DisableThinking, normalizeTokenEncoding(effProfile.TokenEncoding))
 		openAIUp := firstNonEmpty(sanitizeURLForDisplay(effProfile.UpstreamOpenAI), sanitizeURLForDisplay(effUpstream))
 		if openAIUp == "" {
-			openAIUp = fmt.Sprintf("未配置：回退到编译器 base_url %s（通常应改为真实服务，如 https://api.openai.com/v1）", sanitizeURLForDisplay(effProfile.BaseURL))
+			openAIUp = "[!] 未配置：OpenAI / Codex 等请求会被拒绝（400，请配置 -upstream-openai）"
 		}
 		anthropicUp := firstNonEmpty(sanitizeURLForDisplay(effProfile.UpstreamAnthropic), sanitizeURLForDisplay(effUpstream))
 		if anthropicUp == "" {

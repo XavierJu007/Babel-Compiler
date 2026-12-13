@@ -11,6 +11,9 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"github.com/XavierJu007/Babel-Compiler/internal/protocol"
+	"github.com/XavierJu007/Babel-Compiler/internal/telemetry"
 )
 
 const (
@@ -60,10 +63,19 @@ type AuditHistoryEntry struct {
 	MeasurementEncoding         string   `json:"measurement_encoding,omitempty"`
 	OriginalChars               int      `json:"original_chars,omitempty"`
 	CompiledChars               int      `json:"compiled_chars,omitempty"`
-	BodyEvicted                 bool     `json:"body_evicted,omitempty"`
-	TextOmitted                 bool     `json:"text_omitted,omitempty"`
-	Original                    string   `json:"original"`
-	Compiled                    string   `json:"compiled"`
+	BodyEvicted                 bool                      `json:"body_evicted,omitempty"`
+	TextOmitted                 bool                      `json:"text_omitted,omitempty"`
+	RequestID                   string                    `json:"request_id,omitempty"`
+	ClientName                  string                    `json:"client_name,omitempty"`
+	UpstreamModel               string                    `json:"upstream_model,omitempty"`
+	ReasonCode                  telemetry.ReasonCode      `json:"reason_code,omitempty"`
+	ReasonLabel                 string                    `json:"reason_label,omitempty"`
+	ReasonDetail                string                    `json:"reason_detail,omitempty"`
+	WhyAdopted                  []string                  `json:"why_adopted,omitempty"`
+	Stages                      []telemetry.StageTiming   `json:"stages,omitempty"`
+	Metering                    *telemetry.MeteringDetail `json:"metering,omitempty"`
+	Original                    string                    `json:"original"`
+	Compiled                    string                    `json:"compiled"`
 
 	origHash           string
 	compHash           string
@@ -107,9 +119,18 @@ type persistedAuditEntry struct {
 	MeasurementEncoding         string   `json:"measurement_encoding,omitempty"`
 	OriginalChars               int      `json:"original_chars,omitempty"`
 	CompiledChars               int      `json:"compiled_chars,omitempty"`
-	BodyEvicted                 bool     `json:"body_evicted,omitempty"`
-	OrigHash                    string   `json:"orig_hash,omitempty"`
-	CompHash                    string   `json:"comp_hash,omitempty"`
+	BodyEvicted                 bool                      `json:"body_evicted,omitempty"`
+	RequestID                   string                    `json:"request_id,omitempty"`
+	ClientName                  string                    `json:"client_name,omitempty"`
+	UpstreamModel               string                    `json:"upstream_model,omitempty"`
+	ReasonCode                  telemetry.ReasonCode      `json:"reason_code,omitempty"`
+	ReasonLabel                 string                    `json:"reason_label,omitempty"`
+	ReasonDetail                string                    `json:"reason_detail,omitempty"`
+	WhyAdopted                  []string                  `json:"why_adopted,omitempty"`
+	Stages                      []telemetry.StageTiming   `json:"stages,omitempty"`
+	Metering                    *telemetry.MeteringDetail `json:"metering,omitempty"`
+	OrigHash                    string                    `json:"orig_hash,omitempty"`
+	CompHash                    string                    `json:"comp_hash,omitempty"`
 }
 
 type persistedAuditHistoryFile struct {
@@ -637,6 +658,15 @@ func buildProxyAuditHistoryEntry(entry ProxyLog, now time.Time, bodySanitized, r
 		OriginalChars:               entry.OriginalChars,
 		CompiledChars:               entry.CompiledChars,
 		BodyEvicted:                 entry.BodyEvicted,
+		RequestID:                   entry.RequestID,
+		ClientName:                  entry.ClientName,
+		UpstreamModel:               entry.UpstreamModel,
+		ReasonCode:                  entry.ReasonCode,
+		ReasonLabel:                 entry.ReasonLabel,
+		ReasonDetail:                entry.ReasonDetail,
+		WhyAdopted:                  append([]string(nil), entry.WhyAdopted...),
+		Stages:                      append([]telemetry.StageTiming(nil), entry.Stages...),
+		Metering:                    entry.Metering,
 		Original:                    entry.Original,
 		Compiled:                    entry.Compiled,
 		origHash:                    entry.origHash,
@@ -829,14 +859,60 @@ func recordCompileAuditHistory(req CompileReq, res CompileResp, compileErr error
 	auditHistory.mu.Unlock()
 }
 
-func matchesAuditHistoryFilter(item *AuditHistoryEntry, source, decision, protocol, rangeKey, queryLower string, nowUnix int64) bool {
+func applyInspectorToAuditHistoryEntry(e *AuditHistoryEntry, upd inspectorUpdatePayload) {
+	if e == nil {
+		return
+	}
+	if upd.RequestID != "" {
+		e.RequestID = upd.RequestID
+	}
+	if upd.ClientName != "" {
+		e.ClientName = upd.ClientName
+	}
+	if upd.UpstreamModel != "" {
+		e.UpstreamModel = upd.UpstreamModel
+	}
+	if upd.ReasonCode != "" && (e.ReasonCode == "" || e.ReasonCode == telemetry.ReasonPassthroughPolicy || upd.ReasonCode == telemetry.ReasonUpstreamError) {
+		e.ReasonCode = upd.ReasonCode
+		e.ReasonLabel = upd.ReasonLabel
+		if upd.ReasonDetail != "" {
+			e.ReasonDetail = upd.ReasonDetail
+		}
+	}
+	if len(upd.WhyAdopted) > 0 {
+		e.WhyAdopted = append([]string(nil), upd.WhyAdopted...)
+	}
+	if len(upd.Stages) > 0 {
+		e.Stages = append([]telemetry.StageTiming(nil), upd.Stages...)
+	}
+	if upd.Metering != nil {
+		mCopy := *upd.Metering
+		e.Metering = &mCopy
+	}
+}
+
+func updateProxyAuditHistoryInspector(logIDs []string, upd inspectorUpdatePayload) {
+	if len(logIDs) == 0 {
+		return
+	}
+	auditHistory.mu.Lock()
+	defer auditHistory.mu.Unlock()
+	for _, id := range logIDs {
+		if idx, ok := auditHistory.idIndex[id]; ok && idx >= auditHistory.head && idx < len(auditHistory.entries) {
+			applyInspectorToAuditHistoryEntry(&auditHistory.entries[idx], upd)
+			auditHistory.markDirtyLocked()
+		}
+	}
+}
+
+func matchesAuditHistoryFilter(item *AuditHistoryEntry, source, decision, protocolFilter, rangeKey, queryLower string, nowUnix int64) bool {
 	if source != "" && source != "all" && item.Source != source {
 		return false
 	}
-	if protocol == "compile" {
-		protocol = "compiler"
+	if protocolFilter == "compile" {
+		protocolFilter = "compiler"
 	}
-	if protocol != "" && protocol != "all" && item.Protocol != protocol {
+	if protocolFilter != "" && protocolFilter != "all" && !protocol.MatchesFilter(item.Protocol, protocolFilter) {
 		return false
 	}
 	switch decision {
@@ -850,7 +926,7 @@ func matchesAuditHistoryFilter(item *AuditHistoryEntry, source, decision, protoc
 			return false
 		}
 	case "dry_run":
-		if item.Decision != "dry_run_would_adopt" {
+		if item.Decision != "dry_run_would_adopt" && item.Decision != "dry_run" {
 			return false
 		}
 	case "kept_original":
@@ -1175,6 +1251,15 @@ func loadAuditHistory() {
 			OriginalChars:               pe.OriginalChars,
 			CompiledChars:               pe.CompiledChars,
 			BodyEvicted:                 pe.BodyEvicted,
+			RequestID:                   pe.RequestID,
+			ClientName:                  pe.ClientName,
+			UpstreamModel:               pe.UpstreamModel,
+			ReasonCode:                  pe.ReasonCode,
+			ReasonLabel:                 pe.ReasonLabel,
+			ReasonDetail:                pe.ReasonDetail,
+			WhyAdopted:                  pe.WhyAdopted,
+			Stages:                      pe.Stages,
+			Metering:                    pe.Metering,
 			Original:                    origText,
 			Compiled:                    compText,
 		})
@@ -1315,6 +1400,15 @@ func saveAuditHistory() {
 			OriginalChars:               e.OriginalChars,
 			CompiledChars:               e.CompiledChars,
 			BodyEvicted:                 e.BodyEvicted,
+			RequestID:                   e.RequestID,
+			ClientName:                  e.ClientName,
+			UpstreamModel:               e.UpstreamModel,
+			ReasonCode:                  e.ReasonCode,
+			ReasonLabel:                 e.ReasonLabel,
+			ReasonDetail:                e.ReasonDetail,
+			WhyAdopted:                  append([]string(nil), e.WhyAdopted...),
+			Stages:                      append([]telemetry.StageTiming(nil), e.Stages...),
+			Metering:                    e.Metering,
 			OrigHash:                    origHash,
 			CompHash:                    compHash,
 		})

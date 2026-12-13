@@ -1,9 +1,10 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
+
+	"github.com/XavierJu007/Babel-Compiler/internal/protocol"
 )
 
 func isResponsesJSONFormat(payload map[string]any) bool {
@@ -27,9 +28,6 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 	},
 	resolveTargetURL: func(r *http.Request, p Profile) (string, error) {
 		upstreamBase := resolveUpstreamBase(r, "openai", p)
-		if upstreamBase == "" {
-			upstreamBase = inferOpenAIBaseFromCompilerURL(p.BaseURL)
-		}
 		if upstreamBase == "" {
 			return "", fmt.Errorf("%s", missingOpenAIUpstreamMessage(p.Name))
 		}
@@ -228,21 +226,12 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 		dst.Set("Content-Type", "application/json")
 	},
 	extractUsage: func(respBytes []byte) proxyUpstreamUsage {
-		var nonStreamResp struct {
-			Usage struct {
-				InputTokens        int `json:"input_tokens"`
-				InputTokensDetails struct {
-					CachedTokens int `json:"cached_tokens"`
-				} `json:"input_tokens_details"`
-			} `json:"usage"`
+		u := protocol.ExtractResponsesUsage(respBytes)
+		return proxyUpstreamUsage{
+			PromptTokens:        u.PromptTokens,
+			CachedTokens:        u.CachedTokens,
+			CacheCreationTokens: u.CacheCreationTokens,
 		}
-		if json.Unmarshal(respBytes, &nonStreamResp) == nil && nonStreamResp.Usage.InputTokens > 0 {
-			return proxyUpstreamUsage{
-				PromptTokens: nonStreamResp.Usage.InputTokens,
-				CachedTokens: nonStreamResp.Usage.InputTokensDetails.CachedTokens,
-			}
-		}
-		return proxyUpstreamUsage{}
 	},
 	newSSESampler: newOpenAIResponsesSSEUsageSampler,
 }

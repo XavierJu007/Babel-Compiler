@@ -12,9 +12,12 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/XavierJu007/Babel-Compiler/internal/protocol"
+	"github.com/XavierJu007/Babel-Compiler/internal/verification"
 )
 
-const validationPolicyVersion = "semantic-gate-v2"
+const validationPolicyVersion = verification.PolicyVersion
 
 // Bound the whole provider envelope before parsing or tokenizing model text.
 // A timeout alone does not bound memory when an upstream streams excessive data.
@@ -111,79 +114,15 @@ func effectiveCompilerProfile(p Profile) Profile {
 
 // Used only for explicitly configured transparent-proxy upstream bases.
 func buildOpenAICompletionsURL(baseURL string) string {
-	raw := strings.TrimSpace(baseURL)
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		clean := strings.TrimRight(raw, "/")
-		if strings.HasSuffix(clean, "/chat/completions") {
-			return clean
-		}
-		return clean + "/chat/completions"
-	}
-	path := strings.TrimRight(u.Path, "/")
-	switch {
-	case strings.HasSuffix(path, "/chat/completions"):
-		return raw
-	case path == "":
-		u.Path = "/v1/chat/completions"
-	default:
-		u.Path = path + "/chat/completions"
-	}
-	u.RawPath = ""
-	return u.String()
+	return protocol.BuildOpenAICompletionsURL(baseURL)
 }
 
 func buildOpenAIResponsesURL(baseURL string) string {
-	raw := strings.TrimSpace(baseURL)
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		clean := strings.TrimRight(raw, "/")
-		if strings.HasSuffix(clean, "/responses") {
-			return clean
-		}
-		return clean + "/responses"
-	}
-	path := strings.TrimRight(u.Path, "/")
-	switch {
-	case strings.HasSuffix(path, "/responses"):
-		return raw
-	case strings.HasSuffix(path, "/chat/completions"):
-		u.Path = strings.TrimSuffix(path, "/chat/completions") + "/responses"
-	case path == "":
-		u.Path = "/v1/responses"
-	case isAPIBasePath(path):
-		u.Path = path + "/responses"
-	default:
-		u.Path = path + "/responses"
-	}
-	u.RawPath = ""
-	return u.String()
+	return protocol.BuildOpenAIResponsesURL(baseURL)
 }
 
 func buildAnthropicMessagesURL(baseURL string) string {
-	raw := strings.TrimSpace(baseURL)
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		clean := strings.TrimRight(raw, "/")
-		if strings.HasSuffix(clean, "/v1/messages") || strings.HasSuffix(clean, "/messages") {
-			return clean
-		}
-		if strings.HasSuffix(clean, "/v1") {
-			return clean + "/messages"
-		}
-		return clean + "/v1/messages"
-	}
-	path := strings.TrimRight(u.Path, "/")
-	switch {
-	case strings.HasSuffix(path, "/v1/messages") || strings.HasSuffix(path, "/messages"):
-		return raw
-	case isAPIBasePath(path):
-		u.Path = path + "/messages"
-	default:
-		u.Path = path + "/v1/messages"
-	}
-	u.RawPath = ""
-	return u.String()
+	return protocol.BuildAnthropicMessagesURL(baseURL)
 }
 
 func callLLM(p Profile, sysPrompt, userPrompt string, temp float64) (string, error) {
@@ -301,7 +240,7 @@ func callLLMContextLimit(ctx context.Context, p Profile, sysPrompt, userPrompt s
 	if compTok <= 0 {
 		compTok = estimateTokensBPE(result.Choices[0].Message.Content)
 	}
-	recordCompilerUsage(promptTok, compTok)
+	recordModelCallUsageContext(ctx, promptTok, compTok)
 	if reason := result.Choices[0].FinishReason; reason != "" && reason != "stop" {
 		// Preserve the returned text for inspection, while keeping the error
 		// authoritative. Readers and comparators must never accept partial JSON.
@@ -394,79 +333,11 @@ func formatStats(orig, comp string) (int, int, int, int, string) {
 }
 
 func newValidation(status, method string, issues ...string) ValidationResult {
-	if issues == nil {
-		issues = []string{}
-	}
-	return ValidationResult{Status: status, Method: method, PolicyVersion: validationPolicyVersion, Issues: issues}
+	return verification.NewResult(status, method, issues...)
 }
 
-func (e *ValidationError) Error() string {
-	prefix := "[语义门禁拦截] "
-	if e.Validation.Status == "error" {
-		prefix = "[审计服务异常] "
-	}
-	return prefix + strings.Join(e.Validation.Issues, "; ")
-}
-
-// parseAuditResult accepts exactly the requested schema. In particular,
-// free-form PASS, missing/null fields, duplicate keys and trailing text fail.
 func parseAuditResult(raw string) (bool, []string, error) {
-	decoder := json.NewDecoder(strings.NewReader(raw))
-	first, err := decoder.Token()
-	if err != nil || first != json.Delim('{') {
-		return false, nil, fmt.Errorf("审计响应必须是 JSON 对象")
-	}
-	seen := make(map[string]bool)
-	var pass bool
-	var missing []string
-	for decoder.More() {
-		token, err := decoder.Token()
-		if err != nil {
-			return false, nil, err
-		}
-		key, ok := token.(string)
-		if !ok || seen[key] {
-			return false, nil, fmt.Errorf("审计响应包含重复或无效字段")
-		}
-		seen[key] = true
-		var value json.RawMessage
-		if err := decoder.Decode(&value); err != nil {
-			return false, nil, err
-		}
-		switch key {
-		case "pass":
-			if string(value) != "true" && string(value) != "false" {
-				return false, nil, fmt.Errorf("pass 必须是 boolean")
-			}
-			pass = string(value) == "true"
-		case "missing":
-			var entries []json.RawMessage
-			if len(value) == 0 || value[0] != '[' || json.Unmarshal(value, &entries) != nil {
-				return false, nil, fmt.Errorf("missing 必须是 string[]")
-			}
-			missing = []string{}
-			for _, entry := range entries {
-				var issue string
-				if len(entry) == 0 || entry[0] != '"' || json.Unmarshal(entry, &issue) != nil || strings.TrimSpace(issue) == "" {
-					return false, nil, fmt.Errorf("missing 必须包含非空字符串")
-				}
-				missing = append(missing, issue)
-			}
-		default:
-			return false, nil, fmt.Errorf("审计响应包含未知字段: %s", key)
-		}
-	}
-	if _, err := decoder.Token(); err != nil {
-		return false, nil, err
-	}
-	var extra any
-	if err := decoder.Decode(&extra); err != io.EOF {
-		return false, nil, fmt.Errorf("审计响应包含多余内容")
-	}
-	if !seen["pass"] || !seen["missing"] {
-		return false, nil, fmt.Errorf("审计响应缺少 pass 或 missing")
-	}
-	return pass && len(missing) == 0, missing, nil
+	return verification.ParseAuditResult(raw)
 }
 
 func runValidation(p Profile, orig, comp string, requiredKeywords []string) ValidationResult {
@@ -474,45 +345,11 @@ func runValidation(p Profile, orig, comp string, requiredKeywords []string) Vali
 }
 
 func runValidationContext(ctx context.Context, p Profile, orig, comp string, requiredKeywords []string) ValidationResult {
-	if err := ctx.Err(); err != nil {
-		return newValidation("error", "llm_compare", err.Error())
-	}
-	if failures := checkDeterministicInvariants(orig, comp, requiredKeywords); len(failures) > 0 {
-		return newValidation("failed", "local_checks", failures...)
-	}
-	data, _ := json.Marshal(map[string]string{"original": orig, "candidate": comp})
-	raw, err := callLLMContextLimit(ctx, p, verifyGatePrompt, string(data), 0.0, 2048)
-	if err != nil {
-		return newValidation("error", "llm_compare", err.Error())
-	}
-	passed, issues, err := parseAuditResult(raw)
-	if err != nil {
-		return newValidation("error", "llm_compare", "审计响应格式错误: "+err.Error())
-	}
-	if !passed {
-		if len(issues) == 0 {
-			issues = []string{"审计未通过，未提供具体原因"}
-		}
-		return newValidation("failed", "llm_compare", issues...)
-	}
-	return newValidation("passed", "llm_compare")
+	return verification.RunCompare(ctx, profileValidationCaller{profile: p}, verifyGatePrompt, orig, comp, requiredKeywords)
 }
 
 func validationSummary(result ValidationResult) string {
-	switch result.Status {
-	case "passed":
-		if result.Method == "local_fast" {
-			return "[PASS] 本地确定性压缩/短文本直通放行，无需模型往返"
-		}
-		if result.Method == "blind_read" {
-			return "[PASS] 独立阅读与对照通过；不构成语义等价或跨模型保证"
-		}
-		return "[PASS] 本次字面检查未发现明确冲突，模型对照通过；不构成语义等价或跨模型保证"
-	case "failed", "error":
-		return (&ValidationError{Validation: result}).Error()
-	default:
-		return ""
-	}
+	return verification.Summary(result)
 }
 
 // Retain the old internal helper shape for callers while deriving the decision

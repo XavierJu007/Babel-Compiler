@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -10,26 +9,36 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/XavierJu007/Babel-Compiler/internal/telemetry"
 )
 
 const (
-	savingsSchemaVersion    = "savings-v1"
+	savingsSchemaVersion    = "savings-v2"
+	savingsSchemaVersionV1  = "savings-v1"
 	savingsRetention        = 7*24*time.Hour + time.Hour
 	savingsRetentionMinutes = int64(savingsRetention / time.Minute)
 	maxSavingsBuckets       = 10240
-	savingsHistoryNote      = "节省为文本 token 计数，口径随各方案目标编码（estimate 或精确编码）；编译台按每次成功编译计，代理按上游 2xx 后实际采用计，Dry-Run 为潜在可省。"
+	savingsHistoryNote      = "代理实际节省仅统计已采用且上游成功完成的请求，全量节省率分母包含所有零节省透传请求；编译台文本缩减与 Dry-Run 潜在节省独立计量，互不混算；净成本节省按请求发生时的价格快照扣减编译与校验开销。"
 )
 
 type savingsBucket struct {
-	ProxyOrig     int64 `json:"proxy_orig"`
-	ProxySaved    int64 `json:"proxy_saved"`
-	ProxyEvents   int64 `json:"proxy_events"`
-	CompileOrig   int64 `json:"compile_orig"`
-	CompileSaved  int64 `json:"compile_saved"`
-	CompileEvents int64 `json:"compile_events"`
-	DryRunOrig    int64 `json:"dry_run_orig"`
-	DryRunSaved   int64 `json:"dry_run_saved"`
-	DryRunEvents  int64 `json:"dry_run_events"`
+	ProxyOrig             int64   `json:"proxy_orig"`
+	ProxyAdoptedOrig      int64   `json:"proxy_adopted_orig,omitempty"`
+	ProxySaved            int64   `json:"proxy_saved"`
+	ProxyEvents           int64   `json:"proxy_events"`
+	ProxyAdoptedEvents    int64   `json:"proxy_adopted_events,omitempty"`
+	ProxyPassthroughEvents int64  `json:"proxy_passthrough_events,omitempty"`
+	CompileOrig           int64   `json:"compile_orig"`
+	CompileSaved          int64   `json:"compile_saved"`
+	CompileEvents         int64   `json:"compile_events"`
+	DryRunOrig            int64   `json:"dry_run_orig"`
+	DryRunSaved           int64   `json:"dry_run_saved"`
+	DryRunEvents          int64   `json:"dry_run_events"`
+	GrossSavedUSD         float64 `json:"gross_saved_usd,omitempty"`
+	CompilerCostUSD       float64 `json:"compiler_cost_usd,omitempty"`
+	ValidatorCostUSD      float64 `json:"validator_cost_usd,omitempty"`
+	NetSavedUSD           float64 `json:"net_saved_usd,omitempty"`
 }
 
 type savingsStore struct {
@@ -42,14 +51,24 @@ type savingsStore struct {
 }
 
 type savingsPoint struct {
-	T            int64 `json:"t"`
-	ProxyOrig    int64 `json:"proxy_orig"`
-	ProxySaved   int64 `json:"proxy_saved"`
-	CompileOrig  int64 `json:"compile_orig"`
-	CompileSaved int64 `json:"compile_saved"`
-	DryRunOrig   int64 `json:"dry_run_orig"`
-	DryRunSaved  int64 `json:"dry_run_saved"`
-	Events       int64 `json:"events"`
+	T                        int64   `json:"t"`
+	ProxyOrig                int64   `json:"proxy_orig"`
+	ProxySaved               int64   `json:"proxy_saved"`
+	ProxyTotalOrig           int64   `json:"proxy_total_orig"`
+	ProxyTotalSent           int64   `json:"proxy_total_sent"`
+	ProxyAdoptedOrig         int64   `json:"proxy_adopted_orig"`
+	ProxyRequests            int64   `json:"proxy_requests"`
+	ProxyAdoptedRequests     int64   `json:"proxy_adopted_requests"`
+	ProxyPassthroughRequests int64   `json:"proxy_passthrough_requests"`
+	CompileOrig              int64   `json:"compile_orig"`
+	CompileSaved             int64   `json:"compile_saved"`
+	DryRunOrig               int64   `json:"dry_run_orig"`
+	DryRunSaved              int64   `json:"dry_run_saved"`
+	Events                   int64   `json:"events"`
+	GrossSavedUSD            float64 `json:"gross_saved_usd"`
+	CompilerCostUSD          float64 `json:"compiler_cost_usd"`
+	ValidatorCostUSD         float64 `json:"validator_cost_usd"`
+	NetSavedUSD              float64 `json:"net_saved_usd"`
 }
 
 type savingsSeries struct {
@@ -59,16 +78,30 @@ type savingsSeries struct {
 	End         int64          `json:"end"`
 	Points      []savingsPoint `json:"points"`
 	Totals      struct {
-		OrigTokens   int64   `json:"orig_tokens"`
-		SavedTokens  int64   `json:"saved_tokens"`
-		RatioPct     float64 `json:"ratio_pct"`
-		ProxySaved   int64   `json:"proxy_saved"`
-		CompileSaved int64   `json:"compile_saved"`
-		DryRunOrig   int64   `json:"dry_run_orig"`
-		DryRunSaved  int64   `json:"dry_run_saved"`
-		Events       int64   `json:"events"`
+		OrigTokens             int64   `json:"orig_tokens"`
+		SavedTokens            int64   `json:"saved_tokens"`
+		RatioPct               float64 `json:"ratio_pct"`
+		HitOnlyRatioPct        float64 `json:"hit_only_ratio_pct"`
+		ProxyOrig              int64   `json:"proxy_orig"`
+		ProxyAdoptedOrig       int64   `json:"proxy_adopted_orig"`
+		ProxySaved             int64   `json:"proxy_saved"`
+		ProxyEvents            int64   `json:"proxy_events"`
+		ProxyAdoptedEvents     int64   `json:"proxy_adopted_events"`
+		ProxyPassthroughEvents int64   `json:"proxy_passthrough_events"`
+		CompileOrig            int64   `json:"compile_orig"`
+		CompileSaved           int64   `json:"compile_saved"`
+		CompileEvents          int64   `json:"compile_events"`
+		DryRunOrig             int64   `json:"dry_run_orig"`
+		DryRunSaved            int64   `json:"dry_run_saved"`
+		Events                 int64   `json:"events"`
 	} `json:"totals"`
-	Note string `json:"note"`
+	ProxyActual       telemetry.ProxyActualMetrics       `json:"proxy_actual"`
+	CompilerWorkbench telemetry.CompilerWorkbenchMetrics `json:"compiler_workbench"`
+	DryRunPotential   telemetry.DryRunPotentialMetrics   `json:"dry_run_potential"`
+	NetSavings        telemetry.NetSavingsMetrics        `json:"net_savings"`
+	Breakdowns        telemetry.LedgerBreakdowns         `json:"breakdowns"`
+	WhyNotCompressed  []telemetry.ReasonDistributionRow  `json:"why_not_compressed"`
+	Note              string                             `json:"note"`
 }
 
 type persistedSavingsFile struct {
@@ -90,9 +123,22 @@ func recordSavingsEvent(source string, orig, saved int, at time.Time) {
 }
 
 func recordCompileSavings(out CompileResp) {
-	if out.Stats.OriginalTokens > 0 && out.Stats.CompiledTokens < out.Stats.OriginalTokens {
-		recordSavingsEvent("compile", out.Stats.OriginalTokens, out.Stats.OriginalTokens-out.Stats.CompiledTokens, time.Now())
+	if out.Stats.OriginalTokens <= 0 {
+		return
 	}
+	reduced := 0
+	if out.Stats.CompiledTokens > 0 && out.Stats.CompiledTokens < out.Stats.OriginalTokens {
+		reduced = out.Stats.OriginalTokens - out.Stats.CompiledTokens
+	}
+	telemetryBus.EmitCompileCompleted(telemetry.CompileCompleted{
+		Timestamp:      time.Now(),
+		OriginalTokens: int64(out.Stats.OriginalTokens),
+		CompiledTokens: int64(out.Stats.CompiledTokens),
+		ReducedTokens:  int64(reduced),
+		ExactMetering:  out.Stats.MeasurementKind == "exact",
+		CacheHit:       out.CacheHit,
+		LatencyMs:      out.ElapsedMs,
+	})
 }
 
 func floorDiv(a, b int64) int64 {
@@ -105,7 +151,8 @@ func floorDiv(a, b int64) int64 {
 }
 
 func validSavingsBucket(b savingsBucket) bool {
-	if b.ProxyOrig < 0 || b.ProxySaved < 0 || b.ProxyEvents < 0 ||
+	if b.ProxyOrig < 0 || b.ProxyAdoptedOrig < 0 || b.ProxySaved < 0 || b.ProxyEvents < 0 ||
+		b.ProxyAdoptedEvents < 0 || b.ProxyPassthroughEvents < 0 ||
 		b.CompileOrig < 0 || b.CompileSaved < 0 || b.CompileEvents < 0 ||
 		b.DryRunOrig < 0 || b.DryRunSaved < 0 || b.DryRunEvents < 0 {
 		return false
@@ -133,17 +180,7 @@ func (s *savingsStore) pruneLocked(cutoffMinute int64) {
 	}
 }
 
-func (s *savingsStore) record(source string, orig, saved int, at time.Time) {
-	if saved <= 0 || orig <= 0 {
-		return
-	}
-	if source != "proxy" && source != "compile" && source != "dry_run" {
-		return
-	}
-	minute := floorDiv(at.Unix(), 60)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *savingsStore) ensureBucketLocked(minute int64) *savingsBucket {
 	if s.buckets == nil {
 		s.buckets = make(map[int64]*savingsBucket)
 	}
@@ -152,18 +189,55 @@ func (s *savingsStore) record(source string, orig, saved int, at time.Time) {
 	}
 	cutoffMinute := s.maxMinute - savingsRetentionMinutes
 	if minute < cutoffMinute {
-		return
+		return nil
 	}
 	b := s.buckets[minute]
 	if b == nil {
 		b = &savingsBucket{}
 		s.buckets[minute] = b
 	}
+	if s.maxMinute > s.lastPruneMinute || len(s.buckets) > maxSavingsBuckets {
+		s.pruneLocked(cutoffMinute)
+		s.lastPruneMinute = s.maxMinute
+	}
+	return b
+}
+
+// record retains zero-saving/passthrough proxy traffic (orig > 0, saved == 0)
+// so full-traffic savings rates never hide uncompressed traffic.
+func (s *savingsStore) record(source string, orig, saved int, at time.Time) {
+	if orig <= 0 || saved < 0 {
+		return
+	}
+	if saved > orig {
+		saved = orig
+	}
+	if source != "proxy" && source != "compile" && source != "dry_run" {
+		return
+	}
+	// Manual compile workbench only records meaningful text reductions; proxy and dry-run record ALL observed requests.
+	if source == "compile" && saved <= 0 {
+		return
+	}
+	minute := floorDiv(at.Unix(), 60)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.ensureBucketLocked(minute)
+	if b == nil {
+		return
+	}
 	switch source {
 	case "proxy":
 		b.ProxyOrig += int64(orig)
-		b.ProxySaved += int64(saved)
 		b.ProxyEvents++
+		if saved > 0 {
+			b.ProxyAdoptedOrig += int64(orig)
+			b.ProxySaved += int64(saved)
+			b.ProxyAdoptedEvents++
+		} else {
+			b.ProxyPassthroughEvents++
+		}
 	case "compile":
 		b.CompileOrig += int64(orig)
 		b.CompileSaved += int64(saved)
@@ -173,10 +247,80 @@ func (s *savingsStore) record(source string, orig, saved int, at time.Time) {
 		b.DryRunSaved += int64(saved)
 		b.DryRunEvents++
 	}
-	if s.maxMinute > s.lastPruneMinute || len(s.buckets) > maxSavingsBuckets {
-		s.pruneLocked(cutoffMinute)
-		s.lastPruneMinute = s.maxMinute
+	s.seq++
+	s.dirty = true
+}
+
+// recordCompletedRequest ingests a normalized RequestCompleted event into the minute buckets.
+func (s *savingsStore) recordCompletedRequest(evt telemetry.RequestCompleted) {
+	evt.Normalize()
+	if evt.OriginalTokens <= 0 && evt.CompilerInputTokens == 0 && evt.ValidatorInputTokens == 0 {
+		return
 	}
+	minute := floorDiv(evt.Timestamp.Unix(), 60)
+	_, grossUSD, compUSD, valUSD, _, netUSD := evt.ComputeCosts()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.ensureBucketLocked(minute)
+	if b == nil {
+		return
+	}
+	if evt.Mode == "dry_run" {
+		b.DryRunOrig += evt.OriginalTokens
+		b.DryRunSaved += evt.SavedTokens
+		b.DryRunEvents++
+		s.seq++
+		s.dirty = true
+		return
+	}
+	if !evt.UpstreamOK {
+		// Upstream failures never book realized savings, only overhead cost if incurred.
+		b.CompilerCostUSD += compUSD
+		b.ValidatorCostUSD += valUSD
+		b.NetSavedUSD -= compUSD + valUSD
+		s.seq++
+		s.dirty = true
+		return
+	}
+	b.ProxyOrig += evt.OriginalTokens
+	b.ProxyEvents++
+	if evt.SavedTokens > 0 {
+		b.ProxyAdoptedOrig += evt.OriginalTokens
+		b.ProxySaved += evt.SavedTokens
+		b.ProxyAdoptedEvents++
+	} else {
+		b.ProxyPassthroughEvents++
+	}
+	b.GrossSavedUSD += grossUSD
+	b.CompilerCostUSD += compUSD
+	b.ValidatorCostUSD += valUSD
+	b.NetSavedUSD += netUSD
+	s.seq++
+	s.dirty = true
+}
+
+func (s *savingsStore) recordCompletedCompile(evt telemetry.CompileCompleted) {
+	if evt.OriginalTokens <= 0 {
+		return
+	}
+	reduced := evt.ReducedTokens
+	if reduced <= 0 && evt.OriginalTokens > evt.CompiledTokens {
+		reduced = evt.OriginalTokens - evt.CompiledTokens
+	}
+	if reduced < 0 {
+		reduced = 0
+	}
+	minute := floorDiv(evt.Timestamp.Unix(), 60)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.ensureBucketLocked(minute)
+	if b == nil {
+		return
+	}
+	b.CompileOrig += evt.OriginalTokens
+	b.CompileSaved += reduced
+	b.CompileEvents++
 	s.seq++
 	s.dirty = true
 }
@@ -192,25 +336,14 @@ func (s *savingsStore) reset() {
 }
 
 func (s *savingsStore) query(rangeKey string, now time.Time) (savingsSeries, error) {
-	var stepSec int64
-	var count int
-	switch rangeKey {
-	case "1h":
-		stepSec = 60
-		count = 60
-	case "24h":
-		stepSec = 3600
-		count = 24
-	case "7d":
-		stepSec = 6 * 3600
-		count = 28
-	default:
-		return savingsSeries{}, fmt.Errorf("range 仅支持 1h / 24h / 7d")
-	}
+	return s.queryWithLedger(rangeKey, now, nil)
+}
 
-	nowSec := now.Unix()
-	end := floorDiv(nowSec, stepSec)*stepSec + stepSec
-	start := end - stepSec*int64(count)
+func (s *savingsStore) queryWithLedger(rangeKey string, now time.Time, ledger *telemetry.MemoryLedgerStore) (savingsSeries, error) {
+	stepSec, count, start, end, err := telemetry.ResolveRangeWindow(rangeKey, now)
+	if err != nil {
+		return savingsSeries{}, err
+	}
 
 	out := savingsSeries{
 		Range:       rangeKey,
@@ -219,10 +352,23 @@ func (s *savingsStore) query(rangeKey string, now time.Time) (savingsSeries, err
 		End:         end,
 		Points:      make([]savingsPoint, count),
 		Note:        savingsHistoryNote,
+		Breakdowns: telemetry.LedgerBreakdowns{
+			ByClient:        []telemetry.ClientBreakdownRow{},
+			ByUpstreamModel: []telemetry.ModelBreakdownRow{},
+			ByStrategy:      []telemetry.StrategyBreakdownRow{},
+		},
+		WhyNotCompressed: []telemetry.ReasonDistributionRow{},
 	}
+	out.NetSavings.Currency = "USD"
+	out.NetSavings.MeteringPrecision = "estimated"
+	out.NetSavings.PricingSnapshotApplied = true
+
 	for i := 0; i < count; i++ {
 		out.Points[i].T = start + int64(i)*stepSec
 	}
+
+	var totalGrossUSD, totalCompUSD, totalValUSD, totalNetUSD float64
+	var totalCompileEvents, totalDryRunEvents int64
 
 	s.mu.Lock()
 	for minute, b := range s.buckets {
@@ -237,26 +383,137 @@ func (s *savingsStore) query(rangeKey string, now time.Time) (savingsSeries, err
 		pt := &out.Points[idx]
 		pt.ProxyOrig += b.ProxyOrig
 		pt.ProxySaved += b.ProxySaved
+		pt.ProxyTotalOrig += b.ProxyOrig
+		pt.ProxyTotalSent += max(int64(0), b.ProxyOrig-b.ProxySaved)
+		adoptedOrig := b.ProxyAdoptedOrig
+		if adoptedOrig == 0 && b.ProxySaved > 0 {
+			// Legacy v1 bucket compatibility: v1 only stored adopted requests in ProxyOrig.
+			adoptedOrig = b.ProxyOrig
+		}
+		pt.ProxyAdoptedOrig += adoptedOrig
+		pt.ProxyRequests += b.ProxyEvents
+		adoptedEv := b.ProxyAdoptedEvents
+		if adoptedEv == 0 && b.ProxySaved > 0 {
+			adoptedEv = b.ProxyEvents
+		}
+		pt.ProxyAdoptedRequests += adoptedEv
+		passEv := b.ProxyPassthroughEvents
+		if passEv == 0 && b.ProxyEvents > adoptedEv {
+			passEv = b.ProxyEvents - adoptedEv
+		}
+		pt.ProxyPassthroughRequests += passEv
 		pt.CompileOrig += b.CompileOrig
 		pt.CompileSaved += b.CompileSaved
 		pt.DryRunOrig += b.DryRunOrig
 		pt.DryRunSaved += b.DryRunSaved
-		pt.Events += b.ProxyEvents + b.CompileEvents
+		pt.Events += b.ProxyEvents
+		pt.GrossSavedUSD += b.GrossSavedUSD
+		pt.CompilerCostUSD += b.CompilerCostUSD
+		pt.ValidatorCostUSD += b.ValidatorCostUSD
+		pt.NetSavedUSD += b.NetSavedUSD
+		totalGrossUSD += b.GrossSavedUSD
+		totalCompUSD += b.CompilerCostUSD
+		totalValUSD += b.ValidatorCostUSD
+		totalNetUSD += b.NetSavedUSD
+		totalCompileEvents += b.CompileEvents
+		totalDryRunEvents += b.DryRunEvents
 	}
 	s.mu.Unlock()
 
-	for _, pt := range out.Points {
-		out.Totals.OrigTokens += pt.ProxyOrig + pt.CompileOrig
-		out.Totals.SavedTokens += pt.ProxySaved + pt.CompileSaved
+	for i := range out.Points {
+		pt := &out.Points[i]
+		pt.GrossSavedUSD = telemetry.RoundUSD(pt.GrossSavedUSD)
+		pt.CompilerCostUSD = telemetry.RoundUSD(pt.CompilerCostUSD)
+		pt.ValidatorCostUSD = telemetry.RoundUSD(pt.ValidatorCostUSD)
+		pt.NetSavedUSD = telemetry.RoundUSD(pt.NetSavedUSD)
+
+		// Totals represent STRICTLY proxy actual full traffic (compile workbench NEVER mixed in!).
+		out.Totals.ProxyOrig += pt.ProxyTotalOrig
+		out.Totals.ProxyAdoptedOrig += pt.ProxyAdoptedOrig
 		out.Totals.ProxySaved += pt.ProxySaved
+		out.Totals.ProxyEvents += pt.ProxyRequests
+		out.Totals.ProxyAdoptedEvents += pt.ProxyAdoptedRequests
+		out.Totals.ProxyPassthroughEvents += pt.ProxyPassthroughRequests
+
+		out.Totals.OrigTokens += pt.ProxyTotalOrig
+		out.Totals.SavedTokens += pt.ProxySaved
+		out.Totals.Events += pt.ProxyRequests
+
+		out.Totals.CompileOrig += pt.CompileOrig
 		out.Totals.CompileSaved += pt.CompileSaved
 		out.Totals.DryRunOrig += pt.DryRunOrig
 		out.Totals.DryRunSaved += pt.DryRunSaved
-		out.Totals.Events += pt.Events
 	}
-	if out.Totals.OrigTokens > 0 {
-		out.Totals.RatioPct = float64(out.Totals.SavedTokens) / float64(out.Totals.OrigTokens) * 100
+	out.Totals.CompileEvents = totalCompileEvents
+
+	if out.Totals.ProxyOrig > 0 {
+		out.Totals.RatioPct = telemetry.RoundPct(float64(out.Totals.ProxySaved) / float64(out.Totals.ProxyOrig) * 100)
 	}
+	if out.Totals.ProxyAdoptedOrig > 0 {
+		out.Totals.HitOnlyRatioPct = telemetry.RoundPct(float64(out.Totals.ProxySaved) / float64(out.Totals.ProxyAdoptedOrig) * 100)
+	}
+
+	// Populate the 4 independent metric objects from bucket aggregates first...
+	out.ProxyActual = telemetry.ProxyActualMetrics{
+		Requests:                  out.Totals.ProxyEvents,
+		AdoptedRequests:           out.Totals.ProxyAdoptedEvents,
+		PassthroughRequests:       out.Totals.ProxyPassthroughEvents,
+		TotalOrigTokens:           out.Totals.ProxyOrig,
+		TotalSentTokens:           max(int64(0), out.Totals.ProxyOrig-out.Totals.ProxySaved),
+		AdoptedOrigTokens:         out.Totals.ProxyAdoptedOrig,
+		SavedTokens:               out.Totals.ProxySaved,
+		FullTrafficSavingsRatePct: out.Totals.RatioPct,
+		HitOnlyCompressionRatePct: out.Totals.HitOnlyRatioPct,
+	}
+	if out.ProxyActual.Requests > 0 {
+		out.ProxyActual.PassthroughRatioPct = telemetry.RoundPct(float64(out.ProxyActual.PassthroughRequests) / float64(out.ProxyActual.Requests) * 100)
+	}
+
+	out.CompilerWorkbench = telemetry.CompilerWorkbenchMetrics{
+		Events:         totalCompileEvents,
+		OrigTokens:     out.Totals.CompileOrig,
+		CompiledTokens: max(int64(0), out.Totals.CompileOrig-out.Totals.CompileSaved),
+		ReducedTokens:  out.Totals.CompileSaved,
+	}
+	if out.CompilerWorkbench.OrigTokens > 0 {
+		out.CompilerWorkbench.AvgReductionPct = telemetry.RoundPct(float64(out.CompilerWorkbench.ReducedTokens) / float64(out.CompilerWorkbench.OrigTokens) * 100)
+	}
+
+	out.DryRunPotential = telemetry.DryRunPotentialMetrics{
+		Requests:             totalDryRunEvents,
+		OrigTokens:           out.Totals.DryRunOrig,
+		PotentialSavedTokens: out.Totals.DryRunSaved,
+	}
+	if out.DryRunPotential.OrigTokens > 0 {
+		out.DryRunPotential.PotentialSavingsRatePct = telemetry.RoundPct(float64(out.DryRunPotential.PotentialSavedTokens) / float64(out.DryRunPotential.OrigTokens) * 100)
+	}
+
+	out.NetSavings.ProxyGrossSavedUSD = telemetry.RoundUSD(totalGrossUSD)
+	out.NetSavings.CompilerCostUSD = telemetry.RoundUSD(totalCompUSD)
+	out.NetSavings.ValidatorCostUSD = telemetry.RoundUSD(totalValUSD)
+	out.NetSavings.NetSavedUSD = telemetry.RoundUSD(totalNetUSD)
+	if totalGrossUSD > 0 {
+		out.NetSavings.CompilerCostRatioPct = telemetry.RoundPct((totalCompUSD + totalValUSD) / totalGrossUSD * 100)
+	}
+	out.NetSavings.PricingConfigured = totalGrossUSD > 0 || totalCompUSD > 0 || totalValUSD > 0
+
+	// ...and enrich with rich cost ledger breakdowns, pricing waterfall, and WhyNotCompressed distribution!
+	if ledger != nil {
+		if rep, lErr := ledger.QueryReport(rangeKey, now); lErr == nil {
+			out.Breakdowns = rep.Breakdowns
+			out.WhyNotCompressed = rep.WhyNotCompressed
+			if rep.ProxyActual.Requests > 0 || rep.NetSavings.PricingConfigured || rep.DryRunPotential.Requests > 0 {
+				out.NetSavings = rep.NetSavings
+			}
+			if rep.DryRunPotential.Requests > 0 {
+				out.DryRunPotential = rep.DryRunPotential
+			}
+			if rep.CompilerWorkbench.Events > 0 && out.CompilerWorkbench.Events == 0 {
+				out.CompilerWorkbench = rep.CompilerWorkbench
+			}
+		}
+	}
+
 	return out, nil
 }
 
@@ -276,12 +533,14 @@ func loadSavingsHistory() {
 	savingsPersistMu.Lock()
 	defer savingsPersistMu.Unlock()
 
+	loadCostLedger()
+
 	data, err := readBoundedRegularFile(savingsFilePath(), 8<<20)
 	if err != nil {
 		return
 	}
 	var doc persistedSavingsFile
-	if err := json.Unmarshal(data, &doc); err != nil || doc.SchemaVersion != savingsSchemaVersion {
+	if err := json.Unmarshal(data, &doc); err != nil || (doc.SchemaVersion != savingsSchemaVersion && doc.SchemaVersion != savingsSchemaVersionV1) {
 		return
 	}
 	nowMinute := floorDiv(time.Now().Unix(), 60)
@@ -296,6 +555,10 @@ func loadSavingsHistory() {
 		minute, err := strconv.ParseInt(rawKey, 10, 64)
 		if err != nil || minute < cutoffMinute || minute > maxFutureMinute || !validSavingsBucket(b) {
 			continue
+		}
+		if doc.SchemaVersion == savingsSchemaVersionV1 && b.ProxySaved > 0 && b.ProxyAdoptedOrig == 0 {
+			b.ProxyAdoptedOrig = b.ProxyOrig
+			b.ProxyAdoptedEvents = b.ProxyEvents
 		}
 		bCopy := b
 		savingsHistory.buckets[minute] = &bCopy
@@ -312,6 +575,7 @@ func loadSavingsHistory() {
 
 func saveSavingsHistory() {
 	_ = saveSavingsHistoryErr()
+	saveCostLedger()
 }
 
 func saveSavingsHistoryErr() error {

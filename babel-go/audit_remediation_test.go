@@ -453,14 +453,26 @@ func TestAuditR2SP01HTTPConfigRejectsNewEnvAndWorkspaceConfigStripsEnv(t *testin
 }
 
 func TestAuditR2SP02OpenAIFallbackStripsCompilerQueryCredentials(t *testing.T) {
-	p := Profile{
+	// P1-03: Compiler-only profile (empty UpstreamOpenAI) must be rejected cleanly instead of leaking compiler URL.
+	compilerOnly := Profile{
 		Name:    "compiler-only",
 		BaseURL: "https://gateway.example/v1/chat/completions?key=compiler_secret_123&api-version=2025-01-01",
 		APIKey:  "compiler-key",
 		Model:   "gpt-4o-mini",
 	}
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions?key=caller_leak&trace=1", nil)
-	chatTarget, err := openAIProxyAdapter.resolveTargetURL(req, p)
+	if _, err := openAIProxyAdapter.resolveTargetURL(req, compilerOnly); err == nil {
+		t.Fatal("expected OpenAI chat resolveTargetURL to reject unconfigured upstream_openai")
+	}
+	respReq := httptest.NewRequest(http.MethodPost, "/v1/responses?token=leak2&api-version=2025-01-01", nil)
+	if _, err := openAIResponsesProxyAdapter.resolveTargetURL(respReq, compilerOnly); err == nil {
+		t.Fatal("expected OpenAI responses resolveTargetURL to reject unconfigured upstream_openai")
+	}
+
+	// Explicit UpstreamOpenAI strips caller auth query params while keeping non-auth params.
+	explicit := compilerOnly
+	explicit.UpstreamOpenAI = "https://upstream.example/v1?api-version=2025-01-01"
+	chatTarget, err := openAIProxyAdapter.resolveTargetURL(req, explicit)
 	if err != nil {
 		t.Fatalf("chat resolveTargetURL: %v", err)
 	}
@@ -471,8 +483,7 @@ func TestAuditR2SP02OpenAIFallbackStripsCompilerQueryCredentials(t *testing.T) {
 		t.Fatalf("expected non-auth query params preserved, got %q", chatTarget)
 	}
 
-	respReq := httptest.NewRequest(http.MethodPost, "/v1/responses?token=leak2&api-version=2025-01-01", nil)
-	respTarget, err := openAIResponsesProxyAdapter.resolveTargetURL(respReq, p)
+	respTarget, err := openAIResponsesProxyAdapter.resolveTargetURL(respReq, explicit)
 	if err != nil {
 		t.Fatalf("responses resolveTargetURL: %v", err)
 	}
@@ -1029,7 +1040,7 @@ func TestAuditR2NS14DoctorReportsPerProtocolUpstreams(t *testing.T) {
 		Model:   "m1",
 	}
 	chk := checkDoctorUpstreams(prof, nil)
-	if !strings.Contains(chk.Detail, "openai-chat=可回退编译地址") ||
+	if !strings.Contains(chk.Detail, "openai-chat=需覆盖") ||
 		!strings.Contains(chk.Detail, "openai-responses=需覆盖") ||
 		!strings.Contains(chk.Detail, "anthropic=需覆盖") ||
 		!strings.Contains(chk.Detail, "gemini=需覆盖") {

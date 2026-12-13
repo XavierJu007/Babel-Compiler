@@ -275,6 +275,7 @@ func TestCLIWrapAutoReusesDefaultProxyAndPrintsSessionStats(t *testing.T) {
 				CompilerOutputUSDPer1M: 0.28,
 				ConsumerInputUSDPer1M:  3.0,
 				CacheReadDiscount:      0.9,
+				UpstreamOpenAI:         upstream.URL,
 			},
 		},
 	}

@@ -7,6 +7,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/XavierJu007/Babel-Compiler/internal/telemetry"
+	"github.com/XavierJu007/Babel-Compiler/internal/verification"
 )
 
 type Profile struct {
@@ -25,6 +28,8 @@ type Profile struct {
 	AuditProfile string `json:"audit_profile,omitempty"`
 	// FallbackProfile 指定主编译方案发生高并发溢出、限流或熔断时自动切换的备用编译方案。
 	FallbackProfile string `json:"fallback_profile,omitempty"`
+	// StrategyPreset 保存压缩策略预设：local_only | balanced | custom。
+	StrategyPreset string `json:"strategy_preset,omitempty"`
 	// DisableThinking / ReasoningEffort 只在显式配置时注入请求体，
 	// 默认保持字节级不变的请求，避免非标准字段被严格端点拒绝。
 	DisableThinking bool   `json:"disable_thinking,omitempty"`
@@ -34,6 +39,35 @@ type Profile struct {
 	CompilerOutputUSDPer1M float64 `json:"compiler_output_usd_per_1m,omitempty"`
 	ConsumerInputUSDPer1M  float64 `json:"consumer_input_usd_per_1m,omitempty"`
 	CacheReadDiscount      float64 `json:"cache_read_discount,omitempty"`
+}
+
+// UpstreamProfile is the decoupled product view of the user's target model provider.
+type UpstreamProfile struct {
+	OpenAIURL             string   `json:"openai_url"`
+	AnthropicURL          string   `json:"anthropic_url"`
+	GeminiURL             string   `json:"gemini_url"`
+	FallbackURL           string   `json:"fallback_url"`
+	ConfiguredProtocols   []string `json:"configured_protocols"`
+	ConsumerInputUSDPer1M float64  `json:"consumer_input_usd_per_1m"`
+	CacheReadDiscount     float64  `json:"cache_read_discount"`
+}
+
+// CompilerProfile is the decoupled product view of Babel's compression/validation model.
+type CompilerProfile struct {
+	Name                   string  `json:"name"`
+	BaseURL                string  `json:"base_url"`
+	Model                  string  `json:"model"`
+	Configured             bool    `json:"configured"`
+	HasAPIKey              bool    `json:"has_api_key"`
+	APIKeyMasked           string  `json:"api_key_masked,omitempty"`
+	ValidationMode         string  `json:"validation_mode"`
+	ReaderProfile          string  `json:"reader_profile"`
+	AuditProfile           string  `json:"audit_profile"`
+	FallbackProfile        string  `json:"fallback_profile"`
+	DisableThinking        bool    `json:"disable_thinking"`
+	ReasoningEffort        string  `json:"reasoning_effort"`
+	CompilerInputUSDPer1M  float64 `json:"compiler_input_usd_per_1m"`
+	CompilerOutputUSDPer1M float64 `json:"compiler_output_usd_per_1m"`
 }
 
 type Config struct {
@@ -93,19 +127,11 @@ type CompileReq struct {
 	preparedProfile  *Profile
 }
 
-// ValidationResult describes this request's checks, never a cached assertion.
-// A passed LLM comparison is evidence from that check, not a proof of equivalence.
-type ValidationResult struct {
-	Status        string            `json:"status"`
-	Method        string            `json:"method"`
-	PolicyVersion string            `json:"policy_version"`
-	Issues        []string          `json:"issues"`
-	Stages        []ValidationStage `json:"stages,omitempty"`
-}
-
-type ValidationError struct {
-	Validation ValidationResult
-}
+// ValidationResult and ValidationError are aliased directly to internal/verification.
+type (
+	ValidationResult = verification.ValidationResult
+	ValidationError  = verification.ValidationError
+)
 
 type CompileResp struct {
 	Compiled   string           `json:"compiled"`
@@ -165,10 +191,19 @@ type ProxyLog struct {
 	ValidationMethod    string   `json:"validation_method,omitempty"`
 	ElapsedMs           int64    `json:"elapsed_ms,omitempty"`
 	Strategy            string   `json:"strategy,omitempty"`
-	OriginalChars       int      `json:"original_chars,omitempty"`
-	CompiledChars       int      `json:"compiled_chars,omitempty"`
-	BodyEvicted         bool     `json:"body_evicted,omitempty"`
-	TextOmitted         bool     `json:"text_omitted,omitempty"`
+	OriginalChars       int                      `json:"original_chars,omitempty"`
+	CompiledChars       int                      `json:"compiled_chars,omitempty"`
+	BodyEvicted         bool                     `json:"body_evicted,omitempty"`
+	TextOmitted         bool                     `json:"text_omitted,omitempty"`
+	RequestID           string                   `json:"request_id,omitempty"`
+	ClientName          string                   `json:"client_name,omitempty"`
+	UpstreamModel       string                   `json:"upstream_model,omitempty"`
+	ReasonCode          telemetry.ReasonCode     `json:"reason_code,omitempty"`
+	ReasonLabel         string                   `json:"reason_label,omitempty"`
+	ReasonDetail        string                   `json:"reason_detail,omitempty"`
+	WhyAdopted          []string                 `json:"why_adopted,omitempty"`
+	Stages              []telemetry.StageTiming  `json:"stages,omitempty"`
+	Metering            *telemetry.MeteringDetail `json:"metering,omitempty"`
 	origHash            string
 	compHash            string
 }
