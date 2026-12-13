@@ -256,12 +256,17 @@ go run ./cmd/babel-eval proxy-replay --live --mock-upstream \
 
 ### 四臂对照（A / B / C / D）与 9 项核心指标
 
-- **Arm A (`raw_prompt`)**：原始未改写 Prompt 基线
-- **Arm B (`local_only`)**：仅本地确定性压缩与工具输出蒸馏（零编译模型开销）
-- **Arm C (`llm_compile_verify`)**：LLM 编译 + 严格校验守卫
-- **Arm D (`full_auto`)**：完整自动策略（本地压缩 + 缓存复用 + 选择性 LLM 编译 + 校验 + 自动回退）
+- **Arm A (`raw_prompt`)**：原始未改写 Prompt 基线（`proxy-e2e` 显式携带 `X-Babel-Bypass: true`，零模型开销）
+- **Arm B (`local_only`)**：仅本地确定性压缩与工具输出蒸馏（零编译模型开销；`--live --mode proxy-e2e` 要求显式提供独立的 `--local-profile` 且服务端确认为 `strategy_preset: "local_only"`，绝不静默复用 Arm D 方案）
+- **Arm C (`llm_compile_verify`)**：同步 LLM 编译 + 严格校验守卫（`--live --mode proxy-e2e` 以 `async_warmup=false`、`local_fast_path=false` 及关闭工具蒸馏的策略独立执行，与 `local_only` 严格区分）
+- **Arm D (`full_auto`)**：完整自动策略（`balanced` / 全自动：本地压缩 + 缓存复用 + 选择性 LLM 编译/异步预热 + 校验 + 自动回退）
 
-汇总与分场景输出全部 9 项指标：`task_success_rate`、`constraint_adherence_rate`、`tool_selection_accuracy`、`parameter_accuracy`、`output_format_accuracy`、`token_savings_rate`、`extra_latency_ms`（mean / p50 / p95 / max）、`net_cost_usd`（含编译器/校验器费用及相对 Arm A 的 `net_cost_delta_usd`）与 `fallback_rate`。
+汇总与分场景输出全部 9 项指标：`task_success_rate`、`constraint_adherence_rate`、`tool_selection_accuracy`、`parameter_accuracy`、`output_format_accuracy`、`token_savings_rate`、`extra_latency_ms`（mean / p50 / p95 / max）、`net_cost_usd`（含编译器/校验器费用及相对 Arm A 的 `net_cost_delta_usd`）与 `fallback_rate`，并独立区分五类样本计数（`attempted_cases`、`completed_ok_cases`、`model_task_failed_cases`、`infrastructure_error_cases`、`skipped_by_budget_cases`）。传输或代理基础设施异常（`error != ""`）会从语义混淆矩阵与配对成本对比中剔除，同时继续让在线运行返回退出码 `2`。
+
+在 `--live --mode proxy-e2e` 下：
+- 各臂按隔离阶段顺序（`A → B → C → D`）执行，臂间等待后台预热队列排空（`/healthz` `proxy_speed.warmup_in_flight == 0 && warmup_queue_depth == 0`），避免跨臂缓存与异步开销串扰。
+- 每臂输出 `observed_strategy_distribution`、`contract_satisfied`、`comparable` 与 `comparability_status`（`comparable` / `non_comparable`）；若目标执行契约未建立（如 `--local-profile` 非 `local_only`、缺少编译模型或策略不匹配），明确标记为 `non_comparable` 并给出原因。
+- 通过 `X-Babel-Request-Id` + `GET /api/ledger?request_id=<id>` 及臂级 `/healthz` 增量归因真实编译器/校验器与异步预热开销，并使用全请求口径 `X-Babel-Request-Original-Tokens`（绝不混用局部采纳块计数 `X-Babel-Original-Tokens`）；若运行环境无法观测 Babel 运营成本，显式标记 `operating_cost_observed: false`（`gross_upstream_savings_only: true`），仅报告上游毛节省并自动禁用在线净成本门禁。
 
 ### 常用命令
 
@@ -277,10 +282,12 @@ go run ./cmd/babel-eval benchmark review-status --format markdown
 go run ./cmd/babel-eval benchmark --enforce-gates
 go run ./cmd/babel-eval benchmark --enforce-gates --format markdown
 
-# 4) 在线真实模型 A/B/C/D 评测（通过真实 Babel 服务与目标消费模型，密钥仅来自环境变量）
+# 4) 在线真实模型 A/B/C/D 评测（--mode compiler 或 --mode proxy-e2e，密钥仅来自环境变量）
 go run ./cmd/babel-eval benchmark --live \
+  --mode proxy-e2e \
   --endpoint http://127.0.0.1:8080 \
-  --profile main \
+  --local-profile local_only_profile \
+  --profile balanced_profile \
   --consumer-endpoint https://api.openai.com \
   --consumer-model gpt-4o-mini \
   --consumer-key-env OPENAI_API_KEY \

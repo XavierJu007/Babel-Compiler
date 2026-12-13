@@ -31,12 +31,12 @@ var BenchmarkArmNames = map[string]string{
 
 // BenchmarkPricing defines explicit USD per 1M token rates snapshotted for a run.
 type BenchmarkPricing struct {
-	ConsumerInputUSDPer1M  float64 `json:"consumer_input_usd_per_1m"`
-	CompilerInputUSDPer1M  float64 `json:"compiler_input_usd_per_1m"`
-	CompilerOutputUSDPer1M float64 `json:"compiler_output_usd_per_1m"`
-	ValidatorInputUSDPer1M float64 `json:"validator_input_usd_per_1m"`
+	ConsumerInputUSDPer1M   float64 `json:"consumer_input_usd_per_1m"`
+	CompilerInputUSDPer1M   float64 `json:"compiler_input_usd_per_1m"`
+	CompilerOutputUSDPer1M  float64 `json:"compiler_output_usd_per_1m"`
+	ValidatorInputUSDPer1M  float64 `json:"validator_input_usd_per_1m"`
 	ValidatorOutputUSDPer1M float64 `json:"validator_output_usd_per_1m"`
-	Currency               string  `json:"currency"`
+	Currency                string  `json:"currency"`
 }
 
 func DefaultBenchmarkPricing() BenchmarkPricing {
@@ -60,19 +60,33 @@ type BenchmarkLatencySummary struct {
 }
 
 // BenchmarkArmMetrics aggregates all 9 Section 5.2 metrics plus paired completion,
-// separated prompt-retention vs observable output compliance, and unobservable counts.
+// explicit outcome counts (attempted / completed_ok / model_task_failed /
+// infrastructure_error / skipped_by_budget), observed strategy distribution &
+// comparability contract, operating-cost observability, and unobservable counts.
 type BenchmarkArmMetrics struct {
-	Arm                       string                  `json:"arm"`
-	ArmName                   string                  `json:"arm_name"`
-	CasesEvaluated            int                     `json:"cases_evaluated"`
-	CompletedCases            int                     `json:"completed_cases"`
-	PairedCases               int                     `json:"paired_cases"`
-	SkippedByBudget           int                     `json:"skipped_by_budget"`
-	Incomplete                bool                    `json:"incomplete"`
-	AdoptedCases              int                     `json:"adopted_cases"`
-	FallbackCases             int                     `json:"fallback_cases"`
-	CacheHits                 int                     `json:"cache_hits"`
-	Errors                    int                     `json:"errors"`
+	Arm                      string `json:"arm"`
+	ArmName                  string `json:"arm_name"`
+	CasesEvaluated           int    `json:"cases_evaluated"`
+	AttemptedCases           int    `json:"attempted_cases"`
+	CompletedCases           int    `json:"completed_cases"`
+	CompletedOKCases         int    `json:"completed_ok_cases"`
+	ModelTaskFailedCases     int    `json:"model_task_failed_cases"`
+	InfrastructureErrorCases int    `json:"infrastructure_error_cases"`
+	PairedCases              int    `json:"paired_cases"`
+	SkippedByBudget          int    `json:"skipped_by_budget"`
+	SkippedByBudgetCases     int    `json:"skipped_by_budget_cases"`
+	Incomplete               bool   `json:"incomplete"`
+	AdoptedCases             int    `json:"adopted_cases"`
+	FallbackCases            int    `json:"fallback_cases"`
+	CacheHits                int    `json:"cache_hits"`
+	Errors                   int    `json:"errors"`
+
+	// Execution contract & strategy isolation evidence (A-P2-08):
+	ObservedStrategyDistribution map[string]int `json:"observed_strategy_distribution,omitempty"`
+	ContractSatisfied            bool           `json:"contract_satisfied"`
+	Comparable                   bool           `json:"comparable"`
+	ComparabilityStatus          string         `json:"comparability_status,omitempty"` // comparable | non_comparable
+	NonComparableReason          string         `json:"non_comparable_reason,omitempty"`
 
 	// All 9 core metrics from Audit Section 5.2:
 	TaskSuccessRate            float64                 `json:"task_success_rate"`
@@ -89,35 +103,45 @@ type BenchmarkArmMetrics struct {
 	FallbackRate               float64                 `json:"fallback_rate"`
 
 	// Supporting transparent breakdown fields:
-	HitOnlyCompressionRate    float64                 `json:"hit_only_compression_rate"`
-	PassthroughRate           float64                 `json:"passthrough_rate"`
-	PromptLiteralRetention    *float64                `json:"prompt_literal_retention"`
-	PromptNumericRetention    *float64                `json:"prompt_numeric_retention"`
-	LiteralPreservationRate   float64                 `json:"literal_preservation_rate"`
-	NumericPreservationRate   float64                 `json:"numeric_preservation_rate"`
-	AmbiguityPreservationRate *float64                `json:"ambiguity_preservation_rate"`
-	TotalConstraints          int                     `json:"total_constraints"`
-	ObservableConstraints     int                     `json:"observable_constraints"`
-	UnobservableConstraints   int                     `json:"unobservable_constraints"`
+	HitOnlyCompressionRate    float64  `json:"hit_only_compression_rate"`
+	PassthroughRate           float64  `json:"passthrough_rate"`
+	PromptLiteralRetention    *float64 `json:"prompt_literal_retention"`
+	PromptNumericRetention    *float64 `json:"prompt_numeric_retention"`
+	LiteralPreservationRate   float64  `json:"literal_preservation_rate"`
+	NumericPreservationRate   float64  `json:"numeric_preservation_rate"`
+	AmbiguityPreservationRate *float64 `json:"ambiguity_preservation_rate"`
+	TotalConstraints          int      `json:"total_constraints"`
+	ObservableConstraints     int      `json:"observable_constraints"`
+	UnobservableConstraints   int      `json:"unobservable_constraints"`
 
-	OriginalTokens            int64                   `json:"original_tokens"`
-	EffectiveTokens           int64                   `json:"effective_tokens"`
-	SavedTokens               int64                   `json:"saved_tokens"`
-	CompilerInputTokens       int64                   `json:"compiler_input_tokens"`
-	CompilerOutputTokens      int64                   `json:"compiler_output_tokens"`
-	ValidatorInputTokens      int64                   `json:"validator_input_tokens"`
-	ValidatorOutputTokens     int64                   `json:"validator_output_tokens"`
+	OriginalTokens        int64 `json:"original_tokens"`
+	EffectiveTokens       int64 `json:"effective_tokens"`
+	SavedTokens           int64 `json:"saved_tokens"`
+	CompilerInputTokens   int64 `json:"compiler_input_tokens"`
+	CompilerOutputTokens  int64 `json:"compiler_output_tokens"`
+	ValidatorInputTokens  int64 `json:"validator_input_tokens"`
+	ValidatorOutputTokens int64 `json:"validator_output_tokens"`
 
-	UpstreamInputCostUSD      float64                 `json:"upstream_input_cost_usd"`
-	CompilerCostUSD           float64                 `json:"compiler_cost_usd"`
-	ValidatorCostUSD          float64                 `json:"validator_cost_usd"`
-	NetSavingsUSD             float64                 `json:"net_savings_usd"`
-	NetSavingsRate            float64                 `json:"net_savings_rate"`
+	AsyncWarmupCompilerInputTokens   int64   `json:"async_warmup_compiler_input_tokens,omitempty"`
+	AsyncWarmupCompilerOutputTokens  int64   `json:"async_warmup_compiler_output_tokens,omitempty"`
+	AsyncWarmupValidatorInputTokens  int64   `json:"async_warmup_validator_input_tokens,omitempty"`
+	AsyncWarmupValidatorOutputTokens int64   `json:"async_warmup_validator_output_tokens,omitempty"`
+	AsyncWarmupOperatingCostUSD      float64 `json:"async_warmup_operating_cost_usd,omitempty"`
 
-	ToolCases                 int                     `json:"tool_cases"`
-	ParamChecks               int                     `json:"param_checks"`
-	AmbiguityCases            int                     `json:"ambiguity_cases"`
-	FallbackReasons           map[string]int          `json:"fallback_reasons,omitempty"`
+	OperatingCostObserved    bool    `json:"operating_cost_observed"`
+	GrossUpstreamSavingsOnly bool    `json:"gross_upstream_savings_only,omitempty"`
+	UpstreamInputCostUSD     float64 `json:"upstream_input_cost_usd"`
+	CompilerCostUSD          float64 `json:"compiler_cost_usd"`
+	ValidatorCostUSD         float64 `json:"validator_cost_usd"`
+	GrossUpstreamSavingsUSD  float64 `json:"gross_upstream_savings_usd"`
+	GrossUpstreamSavingsRate float64 `json:"gross_upstream_savings_rate"`
+	NetSavingsUSD            float64 `json:"net_savings_usd"`
+	NetSavingsRate           float64 `json:"net_savings_rate"`
+
+	ToolCases       int            `json:"tool_cases"`
+	ParamChecks     int            `json:"param_checks"`
+	AmbiguityCases  int            `json:"ambiguity_cases"`
+	FallbackReasons map[string]int `json:"fallback_reasons,omitempty"`
 }
 
 // BenchmarkScenarioBreakdown groups arm metrics for a single scenario slice.
@@ -140,9 +164,10 @@ type BenchmarkGateCheck struct {
 
 // BenchmarkGateReport summarizes regression thresholds for CI / long-term tracking.
 type BenchmarkGateReport struct {
-	Enforced bool                 `json:"enforced"`
-	AllPass  bool                 `json:"all_pass"`
-	Checks   []BenchmarkGateCheck `json:"checks"`
+	Enforced       bool                 `json:"enforced"`
+	AllPass        bool                 `json:"all_pass"`
+	Checks         []BenchmarkGateCheck `json:"checks"`
+	DisabledChecks []string             `json:"disabled_checks,omitempty"`
 }
 
 // BenchmarkGateThresholds defines configurable regression floors & ceilings.
@@ -216,28 +241,35 @@ type BenchmarkCaseObservation struct {
 }
 
 type BenchmarkArmObservation struct {
-	Arm                   string       `json:"arm"`
-	ArmName               string       `json:"arm_name"`
-	OriginalTokens        int          `json:"original_tokens"`
-	EffectiveTokens       int          `json:"effective_tokens"`
-	SavedTokens           int          `json:"saved_tokens"`
-	CompilerInputTokens   int          `json:"compiler_input_tokens"`
-	CompilerOutputTokens  int          `json:"compiler_output_tokens"`
-	ValidatorInputTokens  int          `json:"validator_input_tokens"`
-	ValidatorOutputTokens int          `json:"validator_output_tokens"`
-	ExtraLatencyMS        float64      `json:"extra_latency_ms"`
-	Adopted               bool         `json:"adopted"`
-	Fallback              bool         `json:"fallback"`
-	FallbackReason        string       `json:"fallback_reason,omitempty"`
-	StrategyDetail        string       `json:"strategy_detail,omitempty"`
-	CacheHit              bool         `json:"cache_hit,omitempty"`
-	ProxyProtocol         string       `json:"proxy_protocol,omitempty"`
-	ProxyPath             string       `json:"proxy_path,omitempty"`
-	ProxyStatus           string       `json:"proxy_status,omitempty"`
-	Streamed              bool         `json:"streamed,omitempty"`
-	Error                 string       `json:"error,omitempty"`
-	SkippedByBudget       bool         `json:"skipped_by_budget,omitempty"`
-	Grade                 CaseArmGrade `json:"grade"`
+	Arm                       string       `json:"arm"`
+	ArmName                   string       `json:"arm_name"`
+	OriginalTokens            int          `json:"original_tokens"`
+	EffectiveTokens           int          `json:"effective_tokens"`
+	SavedTokens               int          `json:"saved_tokens"`
+	TokenBasis                string       `json:"token_basis,omitempty"`
+	CompilerInputTokens       int          `json:"compiler_input_tokens"`
+	CompilerOutputTokens      int          `json:"compiler_output_tokens"`
+	ValidatorInputTokens      int          `json:"validator_input_tokens"`
+	ValidatorOutputTokens     int          `json:"validator_output_tokens"`
+	ObservedCompilerCostUSD   float64      `json:"observed_compiler_cost_usd,omitempty"`
+	ObservedValidatorCostUSD  float64      `json:"observed_validator_cost_usd,omitempty"`
+	OperatingCostObserved     bool         `json:"operating_cost_observed,omitempty"`
+	ExtraLatencyMS            float64      `json:"extra_latency_ms"`
+	Adopted                   bool         `json:"adopted"`
+	Fallback                  bool         `json:"fallback"`
+	FallbackReason            string       `json:"fallback_reason,omitempty"`
+	StrategyDetail            string       `json:"strategy_detail,omitempty"`
+	ObservedStrategy          string       `json:"observed_strategy,omitempty"`
+	ObservedCompressionSource string       `json:"observed_compression_source,omitempty"`
+	CacheHit                  bool         `json:"cache_hit,omitempty"`
+	ProxyRequestID            string       `json:"proxy_request_id,omitempty"`
+	ProxyProtocol             string       `json:"proxy_protocol,omitempty"`
+	ProxyPath                 string       `json:"proxy_path,omitempty"`
+	ProxyStatus               string       `json:"proxy_status,omitempty"`
+	Streamed                  bool         `json:"streamed,omitempty"`
+	Error                     string       `json:"error,omitempty"`
+	SkippedByBudget           bool         `json:"skipped_by_budget,omitempty"`
+	Grade                     CaseArmGrade `json:"grade"`
 }
 
 type benchmarkOptions struct {
@@ -273,46 +305,56 @@ type benchmarkOptions struct {
 }
 
 type armAccumulator struct {
-	arm                      string
-	cases                    int
-	skippedByBudget          int
-	adopted                  int
-	fallback                 int
-	cacheHits                int
-	errors                   int
-	taskSuccess              int
-	constraintsTotal         int
-	constraintsObservable    int
-	constraintsUnobservable  int
-	constraintsPassed        int
-	toolCases                int
-	toolCorrect              int
-	paramsTotal              int
-	paramsCorrect            int
-	formatAccurate           int
-	promptRetentionMeasured  int
-	literalsTotal            int
-	literalsPreserved        int
-	numbersTotal             int
-	numbersPreserved         int
-	ambiguityCases           int
-	ambiguityPreserved       int
-	origTokens               int64
-	effectiveTokens          int64
-	adoptedOrigTokens        int64
-	adoptedSavedTokens       int64
-	compilerInTokens         int64
-	compilerOutTokens        int64
-	validatorInTokens        int64
-	validatorOutTokens       int64
-	latenciesMS              []float64
-	fallbackReasons          map[string]int
+	arm                        string
+	attempted                  int
+	cases                      int
+	modelTaskFailed            int
+	skippedByBudget            int
+	adopted                    int
+	fallback                   int
+	cacheHits                  int
+	errors                     int
+	taskSuccess                int
+	constraintsTotal           int
+	constraintsObservable      int
+	constraintsUnobservable    int
+	constraintsPassed          int
+	toolCases                  int
+	toolCorrect                int
+	paramsTotal                int
+	paramsCorrect              int
+	formatAccurate             int
+	promptRetentionMeasured    int
+	literalsTotal              int
+	literalsPreserved          int
+	numbersTotal               int
+	numbersPreserved           int
+	ambiguityCases             int
+	ambiguityPreserved         int
+	origTokens                 int64
+	effectiveTokens            int64
+	adoptedOrigTokens          int64
+	adoptedSavedTokens         int64
+	compilerInTokens           int64
+	compilerOutTokens          int64
+	validatorInTokens          int64
+	validatorOutTokens         int64
+	unpricedCompilerInTokens   int64
+	unpricedCompilerOutTokens  int64
+	unpricedValidatorInTokens  int64
+	unpricedValidatorOutTokens int64
+	observedCompilerUSD        float64
+	observedValidatorUSD       float64
+	latenciesMS                []float64
+	fallbackReasons            map[string]int
+	observedStrategies         map[string]int
 }
 
 func newArmAccumulator(arm string) *armAccumulator {
 	return &armAccumulator{
-		arm:             arm,
-		fallbackReasons: make(map[string]int),
+		arm:                arm,
+		fallbackReasons:    make(map[string]int),
+		observedStrategies: make(map[string]int),
 	}
 }
 
@@ -321,10 +363,12 @@ func (a *armAccumulator) add(obs BenchmarkArmObservation) {
 		a.skippedByBudget++
 		return
 	}
-	a.cases++
-	if obs.Error != "" {
+	a.attempted++
+	if strings.TrimSpace(obs.Error) != "" {
 		a.errors++
+		return
 	}
+	a.cases++
 	if obs.Adopted {
 		a.adopted++
 		a.adoptedOrigTokens += int64(obs.OriginalTokens)
@@ -341,17 +385,38 @@ func (a *armAccumulator) add(obs BenchmarkArmObservation) {
 	if obs.CacheHit {
 		a.cacheHits++
 	}
+	strat := strings.TrimSpace(obs.ObservedStrategy)
+	if strat == "" {
+		strat = strings.TrimSpace(obs.StrategyDetail)
+	}
+	if strat != "" {
+		a.observedStrategies[strat]++
+	}
 	a.origTokens += int64(obs.OriginalTokens)
 	a.effectiveTokens += int64(obs.EffectiveTokens)
 	a.compilerInTokens += int64(obs.CompilerInputTokens)
 	a.compilerOutTokens += int64(obs.CompilerOutputTokens)
 	a.validatorInTokens += int64(obs.ValidatorInputTokens)
 	a.validatorOutTokens += int64(obs.ValidatorOutputTokens)
+	if obs.ObservedCompilerCostUSD > 0 {
+		a.observedCompilerUSD += obs.ObservedCompilerCostUSD
+	} else {
+		a.unpricedCompilerInTokens += int64(obs.CompilerInputTokens)
+		a.unpricedCompilerOutTokens += int64(obs.CompilerOutputTokens)
+	}
+	if obs.ObservedValidatorCostUSD > 0 {
+		a.observedValidatorUSD += obs.ObservedValidatorCostUSD
+	} else {
+		a.unpricedValidatorInTokens += int64(obs.ValidatorInputTokens)
+		a.unpricedValidatorOutTokens += int64(obs.ValidatorOutputTokens)
+	}
 	a.latenciesMS = append(a.latenciesMS, obs.ExtraLatencyMS)
 
 	g := obs.Grade
 	if g.TaskSuccess {
 		a.taskSuccess++
+	} else {
+		a.modelTaskFailed++
 	}
 	a.constraintsTotal += g.ConstraintsTotal
 	a.constraintsObservable += g.ConstraintsObservable
@@ -385,32 +450,48 @@ func (a *armAccumulator) add(obs BenchmarkArmObservation) {
 
 func (a *armAccumulator) finalize(pricing BenchmarkPricing, expectedCases int, hasBaselineA bool, paired *pairedArmIntersection, isLiveOutput bool) BenchmarkArmMetrics {
 	m := BenchmarkArmMetrics{
-		Arm:                     a.arm,
-		ArmName:                 BenchmarkArmNames[a.arm],
-		CasesEvaluated:          a.cases,
-		CompletedCases:          a.cases,
-		SkippedByBudget:         a.skippedByBudget,
-		AdoptedCases:            a.adopted,
-		FallbackCases:           a.fallback,
-		CacheHits:               a.cacheHits,
-		Errors:                  a.errors,
-		TotalConstraints:        a.constraintsTotal,
-		ObservableConstraints:   a.constraintsObservable,
-		UnobservableConstraints: a.constraintsUnobservable,
-		OriginalTokens:          a.origTokens,
-		EffectiveTokens:         a.effectiveTokens,
-		SavedTokens:             a.origTokens - a.effectiveTokens,
-		CompilerInputTokens:     a.compilerInTokens,
-		CompilerOutputTokens:    a.compilerOutTokens,
-		ValidatorInputTokens:    a.validatorInTokens,
-		ValidatorOutputTokens:   a.validatorOutTokens,
-		ExtraLatencyMS:          computeBenchmarkLatency(a.latenciesMS),
-		ToolCases:               a.toolCases,
-		ParamChecks:             a.paramsTotal,
-		AmbiguityCases:          a.ambiguityCases,
+		Arm:                      a.arm,
+		ArmName:                  BenchmarkArmNames[a.arm],
+		CasesEvaluated:           a.cases,
+		AttemptedCases:           a.attempted,
+		CompletedCases:           a.cases,
+		CompletedOKCases:         a.cases,
+		ModelTaskFailedCases:     a.modelTaskFailed,
+		InfrastructureErrorCases: a.errors,
+		SkippedByBudget:          a.skippedByBudget,
+		SkippedByBudgetCases:     a.skippedByBudget,
+		AdoptedCases:             a.adopted,
+		FallbackCases:            a.fallback,
+		CacheHits:                a.cacheHits,
+		Errors:                   a.errors,
+		ContractSatisfied:        true,
+		Comparable:               true,
+		ComparabilityStatus:      "comparable",
+		OperatingCostObserved:    true,
+		TotalConstraints:         a.constraintsTotal,
+		ObservableConstraints:    a.constraintsObservable,
+		UnobservableConstraints:  a.constraintsUnobservable,
+		OriginalTokens:           a.origTokens,
+		EffectiveTokens:          a.effectiveTokens,
+		SavedTokens:              a.origTokens - a.effectiveTokens,
+		CompilerInputTokens:      a.compilerInTokens,
+		CompilerOutputTokens:     a.compilerOutTokens,
+		ValidatorInputTokens:     a.validatorInTokens,
+		ValidatorOutputTokens:    a.validatorOutTokens,
+		ExtraLatencyMS:           computeBenchmarkLatency(a.latenciesMS),
+		ToolCases:                a.toolCases,
+		ParamChecks:              a.paramsTotal,
+		AmbiguityCases:           a.ambiguityCases,
 	}
 	if len(a.fallbackReasons) > 0 {
 		m.FallbackReasons = a.fallbackReasons
+	}
+	if len(a.observedStrategies) > 0 {
+		dist := make(map[string]int, len(a.observedStrategies))
+		for k, v := range a.observedStrategies {
+			dist[k] = v
+		}
+		m.ObservedStrategyDistribution = dist
 	}
 	if a.cases > 0 {
 		m.TaskSuccessRate = roundRate(float64(a.taskSuccess) / float64(a.cases))
@@ -461,14 +542,18 @@ func (a *armAccumulator) finalize(pricing BenchmarkPricing, expectedCases int, h
 	}
 
 	m.UpstreamInputCostUSD = roundUSD(float64(a.effectiveTokens) * pricing.ConsumerInputUSDPer1M / 1e6)
-	m.CompilerCostUSD = roundUSD((float64(a.compilerInTokens)*pricing.CompilerInputUSDPer1M + float64(a.compilerOutTokens)*pricing.CompilerOutputUSDPer1M) / 1e6)
-	m.ValidatorCostUSD = roundUSD((float64(a.validatorInTokens)*pricing.ValidatorInputUSDPer1M + float64(a.validatorOutTokens)*pricing.ValidatorOutputUSDPer1M) / 1e6)
+	m.CompilerCostUSD = roundUSD(a.observedCompilerUSD + (float64(a.unpricedCompilerInTokens)*pricing.CompilerInputUSDPer1M+float64(a.unpricedCompilerOutTokens)*pricing.CompilerOutputUSDPer1M)/1e6)
+	m.ValidatorCostUSD = roundUSD(a.observedValidatorUSD + (float64(a.unpricedValidatorInTokens)*pricing.ValidatorInputUSDPer1M+float64(a.unpricedValidatorOutTokens)*pricing.ValidatorOutputUSDPer1M)/1e6)
 	m.NetCostUSD = roundUSD(m.UpstreamInputCostUSD + m.CompilerCostUSD + m.ValidatorCostUSD)
 
-	// Strict paired Case ID intersection against baseline Arm A (R2-P2-14).
+	// Strict paired Case ID intersection against baseline Arm A (R2-P2-14 & A-P2-10).
 	if hasBaselineA && paired != nil {
 		m.PairedCases = paired.pairedCases
 		if paired.pairedCases > 0 {
+			m.GrossUpstreamSavingsUSD = roundUSD(paired.pairedUpstreamBase - paired.pairedUpstreamCand)
+			if paired.pairedUpstreamBase > 0 {
+				m.GrossUpstreamSavingsRate = roundRate((paired.pairedUpstreamBase - paired.pairedUpstreamCand) / paired.pairedUpstreamBase)
+			}
 			m.NetCostDeltaUSD = roundUSD(paired.pairedCostCand - paired.pairedCostBase)
 			m.NetSavingsUSD = roundUSD(paired.pairedCostBase - paired.pairedCostCand)
 			if paired.pairedCostBase > 0 {
@@ -482,6 +567,8 @@ func (a *armAccumulator) finalize(pricing BenchmarkPricing, expectedCases int, h
 			delta := roundRate(float64(paired.pairedSuccessX)/float64(paired.pairedCases) - float64(paired.pairedSuccessA)/float64(paired.pairedCases))
 			m.TaskSuccessDelta = &delta
 		} else {
+			m.GrossUpstreamSavingsUSD = 0
+			m.GrossUpstreamSavingsRate = 0
 			m.NetCostDeltaUSD = 0
 			m.NetSavingsUSD = 0
 			m.NetSavingsRate = 0
@@ -490,9 +577,15 @@ func (a *armAccumulator) finalize(pricing BenchmarkPricing, expectedCases int, h
 		}
 	} else {
 		m.PairedCases = a.cases
+		origUpUSD := float64(a.origTokens) * pricing.ConsumerInputUSDPer1M / 1e6
+		candUpUSD := float64(a.effectiveTokens) * pricing.ConsumerInputUSDPer1M / 1e6
+		m.GrossUpstreamSavingsUSD = roundUSD(origUpUSD - candUpUSD)
+		if origUpUSD > 0 {
+			m.GrossUpstreamSavingsRate = roundRate((origUpUSD - candUpUSD) / origUpUSD)
+		}
 	}
 
-	m.Incomplete = a.skippedByBudget > 0 || (expectedCases > 0 && a.cases < expectedCases) || (hasBaselineA && expectedCases > 0 && m.PairedCases < expectedCases)
+	m.Incomplete = a.skippedByBudget > 0 || a.errors > 0 || (expectedCases > 0 && a.cases < expectedCases) || (hasBaselineA && expectedCases > 0 && m.PairedCases < expectedCases)
 	return m
 }
 
@@ -1307,16 +1400,20 @@ func buildBenchmarkSummary(
 
 // EvaluateBenchmarkGates verifies 100% paired coverage, latency budgets, compression
 // efficiency floor, fallback ceiling, zero literal/numeric/ambiguity regression,
-// and net-cost positivity.
+// arm contract comparability (live proxy-e2e), and net-cost positivity (when operating
+// costs are observed).
 func EvaluateBenchmarkGates(summary BenchmarkRunSummary, t BenchmarkGateThresholds) BenchmarkGateReport {
 	var checks []BenchmarkGateCheck
+	var disabledChecks []string
 	add := func(name, arm, op string, actual, threshold float64, passed bool, detail string) {
 		checks = append(checks, BenchmarkGateCheck{
 			Name: name, Arm: arm, Op: op, Actual: actual, Threshold: threshold, Passed: passed, Detail: detail,
 		})
 	}
 
-	// Enforce 100% paired coverage and zero incomplete/budget-skipped arms for formal gates (R2-P2-14).
+	isLiveProxyE2E := summary.LiveSemanticEvaluated && summary.BenchmarkMode == BenchmarkModeProxyE2E
+
+	// Enforce 100% paired coverage and zero incomplete/infra-error/budget-skipped arms for formal gates (R2-P2-14 & A-P2-10).
 	_, hasA := summary.Arms["A"]
 	for _, arm := range summary.ArmsRequested {
 		m, ok := summary.Arms[arm]
@@ -1329,10 +1426,21 @@ func EvaluateBenchmarkGates(summary BenchmarkRunSummary, t BenchmarkGateThreshol
 		if summary.CasesTotal > 0 {
 			cov = float64(m.PairedCases) / float64(summary.CasesTotal)
 		}
-		complete := !m.Incomplete && m.CompletedCases == summary.CasesTotal && m.SkippedByBudget == 0 && (!hasA || m.PairedCases == summary.CasesTotal)
+		complete := !m.Incomplete && m.CompletedCases == summary.CasesTotal && m.InfrastructureErrorCases == 0 && m.SkippedByBudget == 0 && (!hasA || m.PairedCases == summary.CasesTotal)
 		add("paired_coverage_complete", arm, "==", roundRate(cov), 1.0, complete,
-			fmt.Sprintf("Arm %s completed=%d/%d paired=%d/%d skipped_by_budget=%d incomplete=%t",
-				arm, m.CompletedCases, summary.CasesTotal, m.PairedCases, summary.CasesTotal, m.SkippedByBudget, m.Incomplete))
+			fmt.Sprintf("Arm %s completed=%d/%d paired=%d/%d infra_errors=%d skipped_by_budget=%d incomplete=%t",
+				arm, m.CompletedCases, summary.CasesTotal, m.PairedCases, summary.CasesTotal, m.InfrastructureErrorCases, m.SkippedByBudget, m.Incomplete))
+		if isLiveProxyE2E {
+			val := 0.0
+			if m.ContractSatisfied && m.Comparable {
+				val = 1.0
+			}
+			detail := fmt.Sprintf("Arm %s execution contract satisfied (comparable=%t)", arm, m.Comparable)
+			if m.NonComparableReason != "" {
+				detail = fmt.Sprintf("Arm %s non_comparable: %s", arm, m.NonComparableReason)
+			}
+			add("arm_contract_comparable", arm, "==", val, 1.0, m.ContractSatisfied && m.Comparable, detail)
+		}
 	}
 
 	if t.RequireZeroLitNumReg {
@@ -1373,9 +1481,13 @@ func EvaluateBenchmarkGates(summary BenchmarkRunSummary, t BenchmarkGateThreshol
 			mB.ExtraLatencyMS.P95MS <= t.ArmBMaxP95LatencyMS,
 			fmt.Sprintf("Arm B p95 latency %.3fms <= %.1fms", mB.ExtraLatencyMS.P95MS, t.ArmBMaxP95LatencyMS))
 		if t.RequireNetCostPositive && hasA {
-			add("net_cost_positive_local", "B", "<", mB.NetCostDeltaUSD, 0.0,
-				!mB.Incomplete && mB.PairedCases == summary.CasesTotal && mB.NetCostDeltaUSD < 0.0,
-				fmt.Sprintf("Arm B paired net cost delta $%.6f < $0 (paired=%d/%d, net saved $%.6f)", mB.NetCostDeltaUSD, mB.PairedCases, summary.CasesTotal, mB.NetSavingsUSD))
+			if isLiveProxyE2E && (!mB.OperatingCostObserved || mB.GrossUpstreamSavingsOnly) {
+				disabledChecks = append(disabledChecks, "net_cost_positive_local: disabled (live operating cost unobserved; gross upstream savings only)")
+			} else {
+				add("net_cost_positive_local", "B", "<", mB.NetCostDeltaUSD, 0.0,
+					!mB.Incomplete && mB.PairedCases == summary.CasesTotal && mB.NetCostDeltaUSD < 0.0,
+					fmt.Sprintf("Arm B paired net cost delta $%.6f < $0 (paired=%d/%d, net saved $%.6f)", mB.NetCostDeltaUSD, mB.PairedCases, summary.CasesTotal, mB.NetSavingsUSD))
+			}
 		}
 	}
 
@@ -1399,9 +1511,13 @@ func EvaluateBenchmarkGates(summary BenchmarkRunSummary, t BenchmarkGateThreshol
 			mD.ExtraLatencyMS.P95MS <= t.ArmDMaxP95LatencyMS,
 			fmt.Sprintf("Arm D p95 latency %.3fms <= %.1fms", mD.ExtraLatencyMS.P95MS, t.ArmDMaxP95LatencyMS))
 		if t.RequireNetCostPositive && hasA {
-			add("net_cost_positive_full_auto", "D", "<", mD.NetCostDeltaUSD, 0.0,
-				!mD.Incomplete && mD.PairedCases == summary.CasesTotal && mD.NetCostDeltaUSD < 0.0,
-				fmt.Sprintf("Arm D paired net cost delta $%.6f < $0 (paired=%d/%d, net saved $%.6f)", mD.NetCostDeltaUSD, mD.PairedCases, summary.CasesTotal, mD.NetSavingsUSD))
+			if isLiveProxyE2E && (!mD.OperatingCostObserved || mD.GrossUpstreamSavingsOnly) {
+				disabledChecks = append(disabledChecks, "net_cost_positive_full_auto: disabled (live operating cost unobserved; gross upstream savings only)")
+			} else {
+				add("net_cost_positive_full_auto", "D", "<", mD.NetCostDeltaUSD, 0.0,
+					!mD.Incomplete && mD.PairedCases == summary.CasesTotal && mD.NetCostDeltaUSD < 0.0,
+					fmt.Sprintf("Arm D paired net cost delta $%.6f < $0 (paired=%d/%d, net saved $%.6f)", mD.NetCostDeltaUSD, mD.PairedCases, summary.CasesTotal, mD.NetSavingsUSD))
+			}
 		}
 	}
 
@@ -1413,9 +1529,10 @@ func EvaluateBenchmarkGates(summary BenchmarkRunSummary, t BenchmarkGateThreshol
 		}
 	}
 	return BenchmarkGateReport{
-		Enforced: true,
-		AllPass:  allPass,
-		Checks:   checks,
+		Enforced:       true,
+		AllPass:        allPass,
+		Checks:         checks,
+		DisabledChecks: disabledChecks,
 	}
 }
 
@@ -1457,8 +1574,14 @@ func FormatBenchmarkMarkdown(s BenchmarkRunSummary) string {
 	for _, arm := range s.ArmsRequested {
 		m := s.Arms[arm]
 		statusTag := fmt.Sprintf("%d / %d", m.CompletedCases, m.PairedCases)
+		if m.InfrastructureErrorCases > 0 {
+			statusTag += fmt.Sprintf(" (%d err)", m.InfrastructureErrorCases)
+		}
 		if m.Incomplete {
 			statusTag += " (INCOMPLETE)"
+		}
+		if m.ComparabilityStatus == "non_comparable" || !m.Comparable {
+			statusTag += " (NON-COMPARABLE)"
 		}
 		promptRet := fmt.Sprintf("%s / %s", fmtOptPct(m.PromptLiteralRetention), fmtOptPct(m.PromptNumericRetention))
 		outComp := fmtOptPct(m.OutputConstraintCompliance)
@@ -1467,7 +1590,13 @@ func FormatBenchmarkMarkdown(s BenchmarkRunSummary) string {
 		} else if m.UnobservableConstraints > 0 {
 			outComp += fmt.Sprintf(" (%d N/A)", m.UnobservableConstraints)
 		}
-		fmt.Fprintf(&sb, "| **%s** | `%s` | %s | %.2f%% | %s | %s | %s | %s | %.2f%% | %.2f%% | %.2f / %.2f / %.2f ms | $%.4f | %+.4f | %.2f%% |\n",
+		netCostCol := fmt.Sprintf("$%.4f", m.NetCostUSD)
+		netDeltaCol := fmt.Sprintf("%+.4f", m.NetCostDeltaUSD)
+		if !m.OperatingCostObserved || m.GrossUpstreamSavingsOnly {
+			netCostCol = "N/A (gross only)"
+			netDeltaCol = fmt.Sprintf("N/A (gross -$%.4f)", m.GrossUpstreamSavingsUSD)
+		}
+		fmt.Fprintf(&sb, "| **%s** | `%s` | %s | %.2f%% | %s | %s | %s | %s | %.2f%% | %.2f%% | %.2f / %.2f / %.2f ms | %s | %s | %.2f%% |\n",
 			m.Arm, m.ArmName, statusTag,
 			m.TaskSuccessRate*100,
 			outComp,
@@ -1476,7 +1605,7 @@ func FormatBenchmarkMarkdown(s BenchmarkRunSummary) string {
 			m.OutputFormatAccuracy*100,
 			m.TokenSavingsRate*100,
 			m.ExtraLatencyMS.MeanMS, m.ExtraLatencyMS.P50MS, m.ExtraLatencyMS.P95MS,
-			m.NetCostUSD, m.NetCostDeltaUSD,
+			netCostCol, netDeltaCol,
 			m.FallbackRate*100,
 		)
 	}
@@ -1490,10 +1619,20 @@ func FormatBenchmarkMarkdown(s BenchmarkRunSummary) string {
 	sb.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
 	for _, arm := range s.ArmsRequested {
 		m := s.Arms[arm]
-		fmt.Fprintf(&sb, "| **%s** (`%s`) | %d | %d | %d | $%.4f | $%.4f | $%.4f | $%.4f | %.2f%% | %d |\n",
+		compUSD := fmt.Sprintf("$%.4f", m.CompilerCostUSD)
+		valUSD := fmt.Sprintf("$%.4f", m.ValidatorCostUSD)
+		netUSD := fmt.Sprintf("$%.4f", m.NetCostUSD)
+		netPct := fmt.Sprintf("%.2f%%", m.NetSavingsRate*100)
+		if !m.OperatingCostObserved || m.GrossUpstreamSavingsOnly {
+			compUSD = "N/A"
+			valUSD = "N/A"
+			netUSD = "N/A (gross only)"
+			netPct = fmt.Sprintf("gross %.2f%%", m.GrossUpstreamSavingsRate*100)
+		}
+		fmt.Fprintf(&sb, "| **%s** (`%s`) | %d | %d | %d | $%.4f | %s | %s | %s | %s | %d |\n",
 			m.Arm, m.ArmName, m.OriginalTokens, m.EffectiveTokens, m.SavedTokens,
-			m.UpstreamInputCostUSD, m.CompilerCostUSD, m.ValidatorCostUSD, m.NetCostUSD,
-			m.NetSavingsRate*100, m.CacheHits)
+			m.UpstreamInputCostUSD, compUSD, valUSD, netUSD,
+			netPct, m.CacheHits)
 	}
 
 	sb.WriteString("\n## 3. Per-Scenario Token Savings & Net Savings Breakdown\n\n")
@@ -1510,7 +1649,11 @@ func FormatBenchmarkMarkdown(s BenchmarkRunSummary) string {
 		fmt.Fprintf(&sb, "| `%s` | %d |", sc.Scenario, sc.Cases)
 		for _, arm := range s.ArmsRequested {
 			m := sc.Arms[arm]
-			fmt.Fprintf(&sb, " %.1f%% / %+.4f |", m.TokenSavingsRate*100, m.NetCostDeltaUSD)
+			if !m.OperatingCostObserved || m.GrossUpstreamSavingsOnly {
+				fmt.Fprintf(&sb, " %.1f%% / N/A |", m.TokenSavingsRate*100)
+			} else {
+				fmt.Fprintf(&sb, " %.1f%% / %+.4f |", m.TokenSavingsRate*100, m.NetCostDeltaUSD)
+			}
 		}
 		sb.WriteString("\n")
 	}
@@ -1520,8 +1663,11 @@ func FormatBenchmarkMarkdown(s BenchmarkRunSummary) string {
 		p := s.PairedAD
 		fmt.Fprintf(&sb, "\n## %d. Paired A vs D Confusion Matrix & Regression Analytics\n\n", sectionNum)
 		sectionNum++
-		fmt.Fprintf(&sb, "- **Paired Coverage**: `%d / %d` (`%.1f%%`, complete=`%t`)\n",
-			p.PairedCases, p.TotalCases, p.PairedCoverageRate*100, p.Complete)
+		fmt.Fprintf(&sb, "- **Paired Coverage**: `%d / %d` (`%.1f%%`, complete=`%t`, excluded_infra_errors=`%d`)\n",
+			p.PairedCases, p.TotalCases, p.PairedCoverageRate*100, p.Complete, p.InfrastructureErrorCases)
+		if !p.OperatingCostObserved || p.GrossUpstreamSavingsOnly {
+			fmt.Fprintf(&sb, "- **Cost Accounting**: `operating_cost_observed=false` (`gross_upstream_savings_only=true`, gross upstream savings=`$%.4f`; net cost unavailable)\n", p.GrossUpstreamSavingsUSD)
+		}
 		fmt.Fprintf(&sb, "- **Confusion Matrix**: `both_pass=%d` | `a_pass_d_fail (regressions)=%d` | `a_fail_d_pass=%d` | `both_fail=%d`\n",
 			p.BothPass, p.APassDFail, p.AFailDPass, p.BothFail)
 		if p.SuccessDeltaCI95 != nil && p.RegressionRateCI95 != nil {
@@ -1550,6 +1696,44 @@ func FormatBenchmarkMarkdown(s BenchmarkRunSummary) string {
 			s.ProxyE2E.ProtocolsRouted["openai"], s.ProxyE2E.ProtocolsRouted["anthropic"], s.ProxyE2E.ProtocolsRouted["responses"])
 		fmt.Fprintf(&sb, "- **Streaming Requested**: `%t` (`stream_responses=%d`) | **Tool History Cases**: `%d` | **Cache Prefix Checks**: `%d`\n",
 			s.ProxyE2E.StreamRequested, s.ProxyE2E.StreamResponses, s.ProxyE2E.ToolHistoryCases, s.ProxyE2E.CachePrefixGuardChecked)
+		fmt.Fprintf(&sb, "- **Operating Cost Observed**: `%t` (`gross_upstream_savings_only=%t`)\n",
+			s.ProxyE2E.OperatingCostObserved, s.ProxyE2E.GrossUpstreamSavingsOnly)
+		if len(s.ProxyE2E.ArmContracts) > 0 {
+			sb.WriteString("\n| Arm | Required Contract | Profile / Preset | Operating Cost Source | Observed Strategies | Comparability |\n")
+			sb.WriteString("| --- | --- | --- | --- | --- | --- |\n")
+			for _, arm := range s.ArmsRequested {
+				c, ok := s.ProxyE2E.ArmContracts[arm]
+				if !ok {
+					continue
+				}
+				profLabel := c.ProfileRequested
+				if profLabel == "" {
+					profLabel = "-"
+				}
+				if c.ProfileStrategyPreset != "" {
+					profLabel += " (" + c.ProfileStrategyPreset + ")"
+				}
+				stratKeys := make([]string, 0, len(c.ObservedStrategyDistribution))
+				for k := range c.ObservedStrategyDistribution {
+					stratKeys = append(stratKeys, k)
+				}
+				sort.Strings(stratKeys)
+				stratParts := make([]string, 0, len(stratKeys))
+				for _, k := range stratKeys {
+					stratParts = append(stratParts, fmt.Sprintf("%s:%d", k, c.ObservedStrategyDistribution[k]))
+				}
+				stratStr := strings.Join(stratParts, ", ")
+				if stratStr == "" {
+					stratStr = "-"
+				}
+				compLabel := c.ComparabilityStatus
+				if c.NonComparableReason != "" {
+					compLabel += " (" + c.NonComparableReason + ")"
+				}
+				fmt.Fprintf(&sb, "| **%s** | `%s` | `%s` | `%s` | `%s` | %s |\n",
+					c.Arm, c.RequiredContract, profLabel, c.OperatingCostSource, stratStr, compLabel)
+			}
+		}
 	}
 
 	if s.RegressionGates != nil {
@@ -1566,6 +1750,12 @@ func FormatBenchmarkMarkdown(s BenchmarkRunSummary) string {
 				res = "FAIL"
 			}
 			fmt.Fprintf(&sb, "| `%s` | %s | %s | %s |\n", ch.Name, ch.Arm, res, ch.Detail)
+		}
+		if len(s.RegressionGates.DisabledChecks) > 0 {
+			sb.WriteString("\n- **Disabled Gates**:\n")
+			for _, dc := range s.RegressionGates.DisabledChecks {
+				fmt.Fprintf(&sb, "  - %s\n", dc)
+			}
 		}
 	}
 	return sb.String()
@@ -1808,7 +1998,7 @@ func benchmarkMainCLI(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&o.live, "live", false, "enable live HTTP A/B/C/D evaluation against Babel + upstream consumer model")
 	fs.StringVar(&o.endpoint, "endpoint", "", "Babel base URL (required for --live)")
 	fs.StringVar(&o.profile, "profile", "", "saved Babel compiler profile (required for --live --mode compiler)")
-	fs.StringVar(&o.localProfile, "local-profile", "", "optional saved Babel local_only profile for Arm B in --mode proxy-e2e")
+	fs.StringVar(&o.localProfile, "local-profile", "", "dedicated saved Babel local_only profile for Arm B in --mode proxy-e2e (required when Arm B is requested)")
 	fs.StringVar(&o.validationProfile, "validation-profile", "", "optional Babel comparator profile for Arm C (defaults to --profile)")
 	fs.StringVar(&o.readerProfile, "reader-profile", "", "optional Babel blind reader profile for Arm C")
 	fs.StringVar(&o.validationMode, "validation-mode", "compare", "Arm C validation mode: compare or blind")
@@ -2019,6 +2209,23 @@ func benchmarkMainCLI(args []string, stdout, stderr io.Writer) int {
 		if o.mode == BenchmarkModeCompiler && strings.TrimSpace(o.profile) == "" {
 			return fail(fmt.Errorf("--live requires --endpoint and --profile"))
 		}
+		if o.mode == BenchmarkModeProxyE2E {
+			hasArmB, hasArmCorD := false, false
+			for _, arm := range arms {
+				if arm == "B" {
+					hasArmB = true
+				}
+				if arm == "C" || arm == "D" {
+					hasArmCorD = true
+				}
+			}
+			if hasArmB && strings.TrimSpace(o.localProfile) == "" {
+				return fail(fmt.Errorf("--live --mode proxy-e2e with Arm B requires a dedicated --local-profile (strategy_preset=local_only); Arm B never reuses --profile"))
+			}
+			if hasArmB && hasArmCorD && strings.TrimSpace(o.profile) != "" && strings.TrimSpace(o.localProfile) == strings.TrimSpace(o.profile) {
+				return fail(fmt.Errorf("--live --mode proxy-e2e requires distinct --local-profile (Arm B) and --profile (Arms C/D)"))
+			}
+		}
 		if strings.TrimSpace(o.consumerEndpoint) == "" || strings.TrimSpace(o.consumerModel) == "" || strings.TrimSpace(o.consumerKeyEnv) == "" {
 			return fail(fmt.Errorf("--live requires --consumer-endpoint, --consumer-model, and --consumer-key-env"))
 		}
@@ -2122,7 +2329,7 @@ func benchmarkMainCLI(args []string, stdout, stderr io.Writer) int {
 	}
 	if o.live {
 		for _, arm := range arms {
-			if summary.Arms[arm].Errors > 0 {
+			if summary.Arms[arm].Errors > 0 || summary.Arms[arm].InfrastructureErrorCases > 0 {
 				return 2
 			}
 		}
