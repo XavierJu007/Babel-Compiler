@@ -26,6 +26,7 @@ import { useDialogA11y } from '../../components/ui/useDialogA11y';
 import {
   advanceSnapshotCursor,
   extractSnapshotCursor,
+  recordRetiredInstance,
   shouldAcceptSnapshot,
   useRuntime,
   type RuntimePolicyOptimisticPatch,
@@ -89,14 +90,19 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
   const standaloneCursorRef = useRef<SnapshotOrderCursor | null>(
     propHealth ? extractSnapshotCursor(propHealth, Date.now()) : null,
   );
+  const standaloneRetiredInstancesRef = useRef<Set<string>>(new Set());
   if (!runtime.isProvided && propHealth !== standalonePropHealthRef.current) {
     standalonePropHealthRef.current = propHealth;
     if (propHealth) {
       const propCursor = extractSnapshotCursor(propHealth);
-      const decision = shouldAcceptSnapshot(propCursor, standaloneCursorRef.current);
+      const prevCursor = standaloneCursorRef.current;
+      const decision = shouldAcceptSnapshot(propCursor, prevCursor, standaloneRetiredInstancesRef.current);
       if (decision.accept) {
+        if (decision.instanceChanged && prevCursor?.instanceId) {
+          recordRetiredInstance(standaloneRetiredInstancesRef.current, prevCursor.instanceId);
+        }
         standaloneCursorRef.current = advanceSnapshotCursor(
-          standaloneCursorRef.current,
+          prevCursor,
           propCursor,
           decision.instanceChanged,
         );
@@ -259,12 +265,16 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
         return syncFromLogsSnapshot(data, startedAt);
       }
       const candidate = extractSnapshotCursor(data, startedAt ?? Date.now());
-      const decision = shouldAcceptSnapshot(candidate, standaloneCursorRef.current);
+      const prevCursor = standaloneCursorRef.current;
+      const decision = shouldAcceptSnapshot(candidate, prevCursor, standaloneRetiredInstancesRef.current);
       if (!decision.accept) {
         return false;
       }
+      if (decision.instanceChanged && prevCursor?.instanceId) {
+        recordRetiredInstance(standaloneRetiredInstancesRef.current, prevCursor.instanceId);
+      }
       standaloneCursorRef.current = advanceSnapshotCursor(
-        standaloneCursorRef.current,
+        prevCursor,
         candidate,
         decision.instanceChanged,
       );

@@ -171,6 +171,8 @@ function formatStageMethodLabel(method?: string): string {
   switch (String(method || '').toLowerCase()) {
     case 'schema_structural_guards':
       return '工具 Schema 结构保护';
+    case 'duplicate_backref':
+      return '重复引用去重';
     case 'local_guards':
       return '本地保护器';
     case 'literal_repair':
@@ -217,6 +219,12 @@ function formatAttemptStep(att: ValidationAttempt): { label: string; tone: Statu
     return {
       label: method === 'literal_repair' ? '自动字面量修复' : formatStageMethodLabel(att.method),
       tone: 'info',
+    };
+  }
+  if (status === 'reused_validation') {
+    return {
+      label: att.attempt > 0 ? `尝试 #${att.attempt} 复用缓存校验` : '复用缓存校验',
+      tone: 'cache',
     };
   }
   if (status === 'reused_rejection') {
@@ -379,7 +387,9 @@ function deriveWhyBullets(
       bullets.push(
         record.validation_method === 'schema_structural_guards'
           ? '校验方式：工具 Schema 结构保护（仅验证工具 Schema 结构完整性，未运行文本字面量/语义审计）'
-          : `校验方式：${formatStageMethodLabel(record.validation_method)}（字面量与数值约束完整）`,
+          : record.validation_method === 'duplicate_backref'
+            ? '校验方式：重复引用去重（内容哈希一致，未运行语义审计）'
+            : `校验方式：${formatStageMethodLabel(record.validation_method)}（字面量与数值约束完整）`,
       );
     }
     if (metering.original_tokens > 0 && metering.saved_tokens > 0) {

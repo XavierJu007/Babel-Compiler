@@ -631,6 +631,32 @@ describe('Round 4 Frontend Closure Regressions (R4-P2-06, R4-P2-13, R4-P2-04, R4
         hit_only_compression_rate_pct: 30.0,
         passthrough_ratio_pct: 0,
       },
+      net_savings: {
+        original_estimated_cost_usd: 0.003,
+        proxy_gross_saved_usd: 0.0009,
+        compiler_cost_usd: 0.0001,
+        validator_cost_usd: 0,
+        net_saved_usd: 0.0008,
+        net_cost_reduction_pct: 26.7,
+        compiler_cost_ratio_pct: 11.1,
+        upstream_cache_saved_usd: 0,
+        metering_precision: 'exact',
+        metering_quality: {
+          original: 'provider',
+          sent: 'provider',
+          savings: 'derived',
+          pricing: 'model_snapshot',
+        },
+        pricing_snapshot_applied: true,
+        pricing_configured: true,
+        currency: 'USD',
+      },
+      breakdowns: {
+        by_metering: {
+          exact_requests: 1,
+          estimated_requests: 0,
+        },
+      },
     };
 
     vi.spyOn(apiClient, 'getSavings').mockResolvedValueOnce(series);
