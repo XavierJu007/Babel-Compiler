@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/XavierJu007/Babel-Compiler/internal/telemetry"
@@ -472,29 +473,117 @@ func (g *flightGroup) Do(ctx context.Context, key string, fn func(context.Contex
 
 // ==================== 全局编译并发信号量 ====================
 
+type backgroundWarmupPriorityCtxKey struct{}
+
+// withBackgroundWarmupPriority marks ctx as background warmup work so semaphore
+// acquisition yields to waiting foreground proxy requests and respects foreground slot reserves.
+func withBackgroundWarmupPriority(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, backgroundWarmupPriorityCtxKey{}, true)
+}
+
+func isBackgroundWarmupPriority(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(backgroundWarmupPriorityCtxKey{}).(bool)
+	return v
+}
+
 // compileSemaphore 限制同时进行「编译 + 审计」的文本块数量。
 // 队列满或等待超时的调用方会退回原文，而不是无限排队拖垮上游配额。
 type compileSemaphore struct {
-	slots chan struct{}
+	slots             chan struct{}
+	bgMu              sync.Mutex
+	fgWaiting         atomic.Int64
+	reserveForeground int
 }
 
 func newCompileSemaphore(limit int) *compileSemaphore {
 	if limit <= 0 {
 		limit = 16
 	}
-	return &compileSemaphore{slots: make(chan struct{}, limit)}
+	reserve := 0
+	if limit >= 2 {
+		reserve = limit / 4
+		if reserve < 1 {
+			reserve = 1
+		}
+		if reserve >= limit {
+			reserve = limit - 1
+		}
+	}
+	return &compileSemaphore{
+		slots:             make(chan struct{}, limit),
+		reserveForeground: reserve,
+	}
 }
 
 // Acquire 在 queueTimeout 内尝试获取一个槽位，或直到 ctx 结束。
 // 返回 (release, acquired, canceled)：canceled 表示被调用方取消，acquired=false
 // 且 canceled=false 表示队列超时，调用方应保留原文继续。
 func (s *compileSemaphore) Acquire(ctx context.Context, queueTimeout time.Duration) (func(), bool, bool) {
-	if ctx.Err() != nil {
+	return s.AcquireWithPriority(ctx, queueTimeout, isBackgroundWarmupPriority(ctx))
+}
+
+func (s *compileSemaphore) tryAcquireBackgroundSlot() (func(), bool) {
+	s.bgMu.Lock()
+	defer s.bgMu.Unlock()
+	if s.fgWaiting.Load() > 0 || cap(s.slots)-len(s.slots) <= s.reserveForeground {
+		return nil, false
+	}
+	select {
+	case s.slots <- struct{}{}:
+		return s.releaseFunc(), true
+	default:
+		return nil, false
+	}
+}
+
+// AcquireWithPriority allows foreground callers full slot access with priority waiting,
+// while background warmups yield when foreground requests wait or capacity reaches reserveForeground.
+func (s *compileSemaphore) AcquireWithPriority(ctx context.Context, queueTimeout time.Duration, background bool) (func(), bool, bool) {
+	if ctx != nil && ctx.Err() != nil {
 		return nil, false, true
 	}
 	if s == nil || cap(s.slots) == 0 {
 		return func() {}, true, false
 	}
+	if background {
+		if rel, ok := s.tryAcquireBackgroundSlot(); ok {
+			return rel, true, false
+		}
+		if queueTimeout <= 0 {
+			return nil, false, false
+		}
+		waitStart := time.Now()
+		deadline := waitStart.Add(queueTimeout)
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		var doneCh <-chan struct{}
+		if ctx != nil {
+			doneCh = ctx.Done()
+		}
+		for {
+			if time.Now().After(deadline) {
+				perfMetrics.warmupQueueWaitMS.Add(uint64(time.Since(waitStart).Milliseconds()))
+				return nil, false, false
+			}
+			select {
+			case <-doneCh:
+				perfMetrics.warmupQueueWaitMS.Add(uint64(time.Since(waitStart).Milliseconds()))
+				return nil, false, true
+			case <-ticker.C:
+				if rel, ok := s.tryAcquireBackgroundSlot(); ok {
+					perfMetrics.warmupQueueWaitMS.Add(uint64(time.Since(waitStart).Milliseconds()))
+					return rel, true, false
+				}
+			}
+		}
+	}
+
 	select {
 	case s.slots <- struct{}{}:
 		return s.releaseFunc(), true, false
@@ -503,14 +592,25 @@ func (s *compileSemaphore) Acquire(ctx context.Context, queueTimeout time.Durati
 	if queueTimeout <= 0 {
 		return nil, false, false
 	}
+	waitStart := time.Now()
+	s.fgWaiting.Add(1)
+	defer s.fgWaiting.Add(-1)
+	perfMetrics.foregroundWaitingTotal.Add(1)
 	timer := time.NewTimer(queueTimeout)
 	defer timer.Stop()
+	var doneCh <-chan struct{}
+	if ctx != nil {
+		doneCh = ctx.Done()
+	}
 	select {
 	case s.slots <- struct{}{}:
+		perfMetrics.foregroundQueueWaitMS.Add(uint64(time.Since(waitStart).Milliseconds()))
 		return s.releaseFunc(), true, false
-	case <-ctx.Done():
+	case <-doneCh:
+		perfMetrics.foregroundQueueWaitMS.Add(uint64(time.Since(waitStart).Milliseconds()))
 		return nil, false, true
 	case <-timer.C:
+		perfMetrics.foregroundQueueWaitMS.Add(uint64(time.Since(waitStart).Milliseconds()))
 		return nil, false, false
 	}
 }
@@ -526,9 +626,14 @@ func (s *compileSemaphore) releaseFunc() func() {
 
 func (s *compileSemaphore) Status() map[string]int {
 	if s == nil {
-		return map[string]int{"in_flight": 0, "limit": 0}
+		return map[string]int{"in_flight": 0, "limit": 0, "fg_waiting": 0, "reserved_foreground": 0}
 	}
-	return map[string]int{"in_flight": len(s.slots), "limit": cap(s.slots)}
+	return map[string]int{
+		"in_flight":           len(s.slots),
+		"limit":               cap(s.slots),
+		"fg_waiting":          int(s.fgWaiting.Load()),
+		"reserved_foreground": s.reserveForeground,
+	}
 }
 
 // envPositiveInt 读取正整数环境变量；未设置或非法时回退默认值。

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strings"
@@ -30,13 +31,17 @@ func hasOpenAIPromptCacheKey(payload map[string]any) bool {
 }
 
 func accumulateRawContentTokens(content any, estOrig, estComp *int) {
-	accumulateRawContentTokensWithEncoding(content, "", estOrig, estComp)
+	accumulateRawContentTokensWithContext(context.Background(), content, "", estOrig, estComp)
 }
 
 func accumulateRawContentTokensWithEncoding(content any, encoding string, estOrig, estComp *int) {
+	accumulateRawContentTokensWithContext(context.Background(), content, encoding, estOrig, estComp)
+}
+
+func accumulateRawContentTokensWithContext(ctx context.Context, content any, encoding string, estOrig, estComp *int) {
 	switch c := content.(type) {
 	case string:
-		t := countProxyTokens(c, encoding)
+		t := countProxyTokensContext(ctx, c, encoding)
 		*estOrig += t
 		*estComp += t
 	case []any:
@@ -45,7 +50,7 @@ func accumulateRawContentTokensWithEncoding(content any, encoding string, estOri
 				pt, _ := partMap["type"].(string)
 				if pt == "text" || pt == "input_text" {
 					if txt, ok := partMap["text"].(string); ok {
-						t := countProxyTokens(txt, encoding)
+						t := countProxyTokensContext(ctx, txt, encoding)
 						*estOrig += t
 						*estComp += t
 					}
@@ -143,13 +148,15 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 							switch tc := msgMap["content"].(type) {
 							case string:
 								target := msgMap
-								appendProxyToolResultBlockWithEpoch(blocks, toolTracker, tc, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { target["content"] = v }, estOrig, estComp)
+								prevLen := len(*blocks)
+								appendProxyToolResultBlockWithEpochContext(opts.ctx, blocks, toolTracker, tc, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { target["content"] = v }, estOrig, estComp)
+								setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("messages"), jsonIdxStep(i), jsonKeyStep("content"))
 							case []any:
-								for _, part := range tc {
+								for subIdx, part := range tc {
 									if partMap, ok := part.(map[string]any); ok && partMap["type"] == "text" {
 										if opts.skipCacheControl && hasCacheControl(partMap) {
 											t, _ := partMap["text"].(string)
-											tok := countProxyTokens(t, opts.tokenEncoding)
+											tok := countProxyTokensContext(opts.ctx, t, opts.tokenEncoding)
 											*estOrig += tok
 											*estComp += tok
 											toolTracker.record(t, turnNum, slotGroup, callID, toolName, "", -1)
@@ -157,35 +164,39 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 										}
 										if txt, ok := partMap["text"].(string); ok {
 											target := partMap
-											appendProxyToolResultBlockWithEpoch(blocks, toolTracker, txt, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { target["text"] = v }, estOrig, estComp)
+											prevLen := len(*blocks)
+											appendProxyToolResultBlockWithEpochContext(opts.ctx, blocks, toolTracker, txt, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { target["text"] = v }, estOrig, estComp)
+											setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("messages"), jsonIdxStep(i), jsonKeyStep("content"), jsonIdxStep(subIdx), jsonKeyStep("text"))
 										}
 									}
 								}
 							}
 							continue
 						}
-						accumulateRawContentTokensWithEncoding(msgMap["content"], opts.tokenEncoding, estOrig, estComp)
+						accumulateRawContentTokensWithContext(opts.ctx, msgMap["content"], opts.tokenEncoding, estOrig, estComp)
 						recordProtectedToolContentToTracker(toolTracker, msgMap["content"], turnNum, slotGroup, callID, toolName)
 						continue
 					}
-					accumulateRawContentTokensWithEncoding(msgMap["content"], opts.tokenEncoding, estOrig, estComp)
+					accumulateRawContentTokensWithContext(opts.ctx, msgMap["content"], opts.tokenEncoding, estOrig, estComp)
 					continue
 				}
 				if cacheKeyProtected && (role == "system" || role == "developer") {
 					protected = true
-					accumulateRawContentTokensWithEncoding(msgMap["content"], opts.tokenEncoding, estOrig, estComp)
+					accumulateRawContentTokensWithContext(opts.ctx, msgMap["content"], opts.tokenEncoding, estOrig, estComp)
 					continue
 				}
 				switch content := msgMap["content"].(type) {
 				case string:
 					if i <= lastCachedMsgIdx {
-						t := countProxyTokens(content, opts.tokenEncoding)
+						t := countProxyTokensContext(opts.ctx, content, opts.tokenEncoding)
 						*estOrig += t
 						*estComp += t
 						continue
 					}
 					target := msgMap
-					appendProxyTextBlockWithEncoding(blocks, role, content, opts.tokenEncoding, reqKeywords, func(v string) { target["content"] = v }, estOrig, estComp)
+					prevLen := len(*blocks)
+					appendProxyTextBlockWithContext(opts.ctx, blocks, role, content, opts.tokenEncoding, reqKeywords, func(v string) { target["content"] = v }, estOrig, estComp)
+					setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("messages"), jsonIdxStep(i), jsonKeyStep("content"))
 				case []any:
 					msgLevelCached := opts.skipCacheControl && hasCacheControl(msgMap)
 					lastCachedPartIdx := -1
@@ -204,20 +215,22 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 							if partMap["type"] == "text" {
 								if txt, ok := partMap["text"].(string); ok {
 									if i < lastCachedMsgIdx || msgLevelCached || j <= lastCachedPartIdx {
-										t := countProxyTokens(txt, opts.tokenEncoding)
+										t := countProxyTokensContext(opts.ctx, txt, opts.tokenEncoding)
 										*estOrig += t
 										*estComp += t
 										continue
 									}
 									target := partMap
-									appendProxyTextBlockWithEncoding(blocks, role, txt, opts.tokenEncoding, reqKeywords, func(v string) { target["text"] = v }, estOrig, estComp)
+									prevLen := len(*blocks)
+									appendProxyTextBlockWithContext(opts.ctx, blocks, role, txt, opts.tokenEncoding, reqKeywords, func(v string) { target["text"] = v }, estOrig, estComp)
+									setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("messages"), jsonIdxStep(i), jsonKeyStep("content"), jsonIdxStep(j), jsonKeyStep("text"))
 								}
 							}
 						}
 					}
 				}
 			}
-			toolTracker.resolveDuplicates(blocks, opts.tokenEncoding)
+			toolTracker.resolveDuplicatesContext(opts.ctx, blocks, opts.tokenEncoding)
 		}
 		if tools, ok := payload["tools"].([]any); ok {
 			toolOrig, toolComp := estOrig, estComp

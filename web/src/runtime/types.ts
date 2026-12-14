@@ -59,7 +59,7 @@ export function derivePolicyMode(health: HealthResponse | null): PolicyMode {
 
 export function deriveStrategyPreset(health: HealthResponse | null): StrategyPresetId {
   const raw = health?.strategy_preset;
-  if (raw === 'local_only' || raw === 'balanced' || raw === 'custom') {
+  if (raw === 'local_only' || raw === 'instant' || raw === 'balanced' || raw === 'custom') {
     return raw;
   }
   if (health?.proxy_speed && health.proxy_speed.local_fast_path && !health.compiler_profile?.configured && !health.profile?.model) {

@@ -1,0 +1,480 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"sort"
+	"unicode/utf8"
+)
+
+const maxJSONPatchDepth = 64
+
+type jsonPathStep struct {
+	key     string
+	index   int
+	isIndex bool
+}
+
+type jsonStringPatch struct {
+	path     []jsonPathStep
+	oldValue string
+	newValue string
+}
+
+func jsonKeyStep(key string) jsonPathStep {
+	return jsonPathStep{key: key}
+}
+
+func jsonIdxStep(index int) jsonPathStep {
+	return jsonPathStep{index: index, isIndex: true}
+}
+
+func appendJSONPath(base []jsonPathStep, extra ...jsonPathStep) []jsonPathStep {
+	if len(base) == 0 && len(extra) == 0 {
+		return nil
+	}
+	out := make([]jsonPathStep, 0, len(base)+len(extra))
+	out = append(out, base...)
+	out = append(out, extra...)
+	return out
+}
+
+type indexedJSONPatch struct {
+	patch jsonStringPatch
+}
+
+type jsonReplacementSpan struct {
+	start   int
+	end     int
+	encoded []byte
+}
+
+// patchJSONRawBody splices modified JSON string values directly into raw JSON bytes
+// by byte offset, avoiding a full map[string]any re-marshal on large payloads.
+// Any duplicate key in a traversed object, missing path, type mismatch, or
+// oldValue mismatch aborts cleanly and returns (nil, false) for full-marshal fallback.
+func patchJSONRawBody(raw []byte, patches []jsonStringPatch) ([]byte, bool) {
+	if len(raw) == 0 || len(patches) == 0 {
+		return nil, false
+	}
+	pending := make([]indexedJSONPatch, 0, len(patches))
+	for _, p := range patches {
+		if len(p.path) == 0 || len(p.path) > maxJSONPatchDepth {
+			return nil, false
+		}
+		pending = append(pending, indexedJSONPatch{patch: p})
+	}
+	pos := skipJSONWhitespace(raw, 0)
+	if pos >= len(raw) {
+		return nil, false
+	}
+	spans := make([]jsonReplacementSpan, 0, len(pending))
+	nextPos, ok := collectJSONPatchSpans(raw, pos, pending, 0, 0, &spans)
+	if !ok || len(spans) != len(patches) {
+		return nil, false
+	}
+	if rest := skipJSONWhitespace(raw, nextPos); rest != len(raw) {
+		return nil, false
+	}
+	if len(spans) > 1 {
+		sort.Slice(spans, func(i, j int) bool {
+			return spans[i].start < spans[j].start
+		})
+	}
+	delta := 0
+	prevEnd := 0
+	for i := range spans {
+		sp := spans[i]
+		if sp.start < prevEnd || sp.end < sp.start || sp.end > len(raw) {
+			return nil, false
+		}
+		prevEnd = sp.end
+		delta += len(sp.encoded) - (sp.end - sp.start)
+	}
+	outLen := len(raw) + delta
+	if outLen < 0 {
+		return nil, false
+	}
+	out := make([]byte, 0, outLen)
+	cursor := 0
+	for _, sp := range spans {
+		out = append(out, raw[cursor:sp.start]...)
+		out = append(out, sp.encoded...)
+		cursor = sp.end
+	}
+	out = append(out, raw[cursor:]...)
+	return out, true
+}
+
+func skipJSONWhitespace(b []byte, pos int) int {
+	for pos < len(b) {
+		switch b[pos] {
+		case ' ', '\t', '\r', '\n':
+			pos++
+		default:
+			return pos
+		}
+	}
+	return pos
+}
+
+func scanJSONStringEnd(b []byte, start int) (int, bool) {
+	if start >= len(b) || b[start] != '"' {
+		return 0, false
+	}
+	pos := start + 1
+	for pos < len(b) {
+		rel := bytes.IndexByte(b[pos:], '"')
+		if rel < 0 {
+			return 0, false
+		}
+		q := pos + rel
+		// If preceded by '\\', count consecutive backslashes to check if quote is escaped.
+		if q > pos && b[q-1] == '\\' {
+			bs := 1
+			for j := q - 2; j >= pos && b[j] == '\\'; j-- {
+				bs++
+			}
+			if bs&1 == 1 {
+				pos = q + 1
+				continue
+			}
+		}
+		return q + 1, true
+	}
+	return 0, false
+}
+
+func decodeJSONStringToken(tok []byte) (string, bool) {
+	if len(tok) < 2 || tok[0] != '"' || tok[len(tok)-1] != '"' {
+		return "", false
+	}
+	inner := tok[1 : len(tok)-1]
+	if bytes.IndexByte(inner, '\\') < 0 && utf8.Valid(inner) {
+		return string(inner), true
+	}
+	var s string
+	if err := json.Unmarshal(tok, &s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func skipJSONValue(b []byte, pos int) (int, bool) {
+	pos = skipJSONWhitespace(b, pos)
+	if pos >= len(b) {
+		return 0, false
+	}
+	switch b[pos] {
+	case '"':
+		return scanJSONStringEnd(b, pos)
+	case '{':
+		depth := 0
+		for pos < len(b) {
+			switch b[pos] {
+			case '"':
+				nextPos, ok := scanJSONStringEnd(b, pos)
+				if !ok {
+					return 0, false
+				}
+				pos = nextPos
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return pos + 1, true
+				}
+				if depth < 0 {
+					return 0, false
+				}
+			}
+			pos++
+		}
+		return 0, false
+	case '[':
+		depth := 0
+		for pos < len(b) {
+			switch b[pos] {
+			case '"':
+				nextPos, ok := scanJSONStringEnd(b, pos)
+				if !ok {
+					return 0, false
+				}
+				pos = nextPos
+				continue
+			case '[', '{':
+				depth++
+			case ']', '}':
+				depth--
+				if depth == 0 {
+					return pos + 1, true
+				}
+				if depth < 0 {
+					return 0, false
+				}
+			}
+			pos++
+		}
+		return 0, false
+	case 't':
+		if pos+4 <= len(b) && string(b[pos:pos+4]) == "true" {
+			return pos + 4, true
+		}
+		return 0, false
+	case 'f':
+		if pos+5 <= len(b) && string(b[pos:pos+5]) == "false" {
+			return pos + 5, true
+		}
+		return 0, false
+	case 'n':
+		if pos+4 <= len(b) && string(b[pos:pos+4]) == "null" {
+			return pos + 4, true
+		}
+		return 0, false
+	default:
+		// Number
+		start := pos
+		for pos < len(b) {
+			c := b[pos]
+			if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' {
+				pos++
+				continue
+			}
+			break
+		}
+		if pos == start {
+			return 0, false
+		}
+		return pos, true
+	}
+}
+
+func collectJSONPatchSpans(raw []byte, pos int, pending []indexedJSONPatch, stepIdx, depth int, out *[]jsonReplacementSpan) (int, bool) {
+	if depth > maxJSONPatchDepth {
+		return 0, false
+	}
+	pos = skipJSONWhitespace(raw, pos)
+	if pos >= len(raw) {
+		return 0, false
+	}
+	// Check whether all pending patches terminate here.
+	var leafPatches []indexedJSONPatch
+	for _, p := range pending {
+		if stepIdx == len(p.patch.path) {
+			leafPatches = append(leafPatches, p)
+		}
+	}
+	if len(leafPatches) > 0 {
+		// Cannot apply multiple or nested patches onto the same scalar leaf.
+		if len(leafPatches) != 1 || len(pending) != 1 {
+			return 0, false
+		}
+		if raw[pos] != '"' {
+			return 0, false
+		}
+		end, ok := scanJSONStringEnd(raw, pos)
+		if !ok {
+			return 0, false
+		}
+		actual, ok := decodeJSONStringToken(raw[pos:end])
+		if !ok || actual != leafPatches[0].patch.oldValue {
+			return 0, false
+		}
+		encoded, err := marshalProxyValue(leafPatches[0].patch.newValue)
+		if err != nil {
+			return 0, false
+		}
+		*out = append(*out, jsonReplacementSpan{
+			start:   pos,
+			end:     end,
+			encoded: encoded,
+		})
+		return end, true
+	}
+
+	// Non-leaf step: either traverse an object or an array.
+	wantArray := false
+	wantObject := false
+	for _, p := range pending {
+		if p.patch.path[stepIdx].isIndex {
+			wantArray = true
+		} else {
+			wantObject = true
+		}
+	}
+	if wantArray && wantObject {
+		return 0, false
+	}
+	if wantObject {
+		return collectObjectPatchSpans(raw, pos, pending, stepIdx, depth, out)
+	}
+	return collectArrayPatchSpans(raw, pos, pending, stepIdx, depth, out)
+}
+
+func collectObjectPatchSpans(raw []byte, pos int, pending []indexedJSONPatch, stepIdx, depth int, out *[]jsonReplacementSpan) (int, bool) {
+	if raw[pos] != '{' {
+		return 0, false
+	}
+	pos = skipJSONWhitespace(raw, pos+1)
+	if pos >= len(raw) {
+		return 0, false
+	}
+	if raw[pos] == '}' {
+		return pos + 1, false
+	}
+
+	var smallSeen [8]string
+	seenCount := 0
+	var seenMap map[string]struct{}
+	addSeenKey := func(k string) bool {
+		if seenMap != nil {
+			if _, dup := seenMap[k]; dup {
+				return false
+			}
+			seenMap[k] = struct{}{}
+			return true
+		}
+		for i := 0; i < seenCount; i++ {
+			if smallSeen[i] == k {
+				return false
+			}
+		}
+		if seenCount < len(smallSeen) {
+			smallSeen[seenCount] = k
+			seenCount++
+			return true
+		}
+		seenMap = make(map[string]struct{}, 16)
+		for i := 0; i < seenCount; i++ {
+			seenMap[smallSeen[i]] = struct{}{}
+		}
+		seenMap[k] = struct{}{}
+		return true
+	}
+
+	matchedPatches := 0
+	for {
+		pos = skipJSONWhitespace(raw, pos)
+		if pos >= len(raw) || raw[pos] != '"' {
+			return 0, false
+		}
+		kEnd, ok := scanJSONStringEnd(raw, pos)
+		if !ok {
+			return 0, false
+		}
+		key, ok := decodeJSONStringToken(raw[pos:kEnd])
+		if !ok || !addSeenKey(key) {
+			return 0, false
+		}
+		pos = skipJSONWhitespace(raw, kEnd)
+		if pos >= len(raw) || raw[pos] != ':' {
+			return 0, false
+		}
+		pos = skipJSONWhitespace(raw, pos+1)
+		if pos >= len(raw) {
+			return 0, false
+		}
+
+		var subPending []indexedJSONPatch
+		for _, p := range pending {
+			if !p.patch.path[stepIdx].isIndex && p.patch.path[stepIdx].key == key {
+				subPending = append(subPending, p)
+			}
+		}
+		if len(subPending) > 0 {
+			nextPos, ok := collectJSONPatchSpans(raw, pos, subPending, stepIdx+1, depth+1, out)
+			if !ok {
+				return 0, false
+			}
+			matchedPatches += len(subPending)
+			pos = nextPos
+		} else {
+			nextPos, ok := skipJSONValue(raw, pos)
+			if !ok {
+				return 0, false
+			}
+			pos = nextPos
+		}
+		pos = skipJSONWhitespace(raw, pos)
+		if pos >= len(raw) {
+			return 0, false
+		}
+		if raw[pos] == ',' {
+			pos++
+			continue
+		}
+		if raw[pos] == '}' {
+			return pos + 1, matchedPatches == len(pending)
+		}
+		return 0, false
+	}
+}
+
+func collectArrayPatchSpans(raw []byte, pos int, pending []indexedJSONPatch, stepIdx, depth int, out *[]jsonReplacementSpan) (int, bool) {
+	if raw[pos] != '[' {
+		return 0, false
+	}
+	pos = skipJSONWhitespace(raw, pos+1)
+	if pos >= len(raw) {
+		return 0, false
+	}
+	if raw[pos] == ']' {
+		return pos + 1, false
+	}
+
+	maxTargetIdx := -1
+	for _, p := range pending {
+		if p.patch.path[stepIdx].index < 0 {
+			return 0, false
+		}
+		if p.patch.path[stepIdx].index > maxTargetIdx {
+			maxTargetIdx = p.patch.path[stepIdx].index
+		}
+	}
+
+	idx := 0
+	matchedPatches := 0
+	for {
+		pos = skipJSONWhitespace(raw, pos)
+		if pos >= len(raw) {
+			return 0, false
+		}
+		var subPending []indexedJSONPatch
+		if idx <= maxTargetIdx {
+			for _, p := range pending {
+				if p.patch.path[stepIdx].isIndex && p.patch.path[stepIdx].index == idx {
+					subPending = append(subPending, p)
+				}
+			}
+		}
+		if len(subPending) > 0 {
+			nextPos, ok := collectJSONPatchSpans(raw, pos, subPending, stepIdx+1, depth+1, out)
+			if !ok {
+				return 0, false
+			}
+			matchedPatches += len(subPending)
+			pos = nextPos
+		} else {
+			nextPos, ok := skipJSONValue(raw, pos)
+			if !ok {
+				return 0, false
+			}
+			pos = nextPos
+		}
+		idx++
+		pos = skipJSONWhitespace(raw, pos)
+		if pos >= len(raw) {
+			return 0, false
+		}
+		if raw[pos] == ',' {
+			pos++
+			continue
+		}
+		if raw[pos] == ']' {
+			return pos + 1, matchedPatches == len(pending)
+		}
+		return 0, false
+	}
+}

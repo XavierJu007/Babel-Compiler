@@ -49,8 +49,18 @@ type savingsStore struct {
 	pendingEvents    int
 	containsLegacyV1 bool
 	seq              uint64
+	atomicRev        atomic.Uint64
 	maxMinute        int64
 	lastPruneMinute  int64
+}
+
+func (s *savingsStore) bumpRevisionLocked() {
+	s.seq++
+	s.atomicRev.Add(1)
+}
+
+func (s *savingsStore) revision() uint64 {
+	return s.atomicRev.Load()
 }
 
 type savingsPoint struct {
@@ -258,7 +268,7 @@ func (s *savingsStore) record(source string, orig, saved int, at time.Time) {
 		b.DryRunSaved += int64(saved)
 		b.DryRunEvents++
 	}
-	s.seq++
+	s.bumpRevisionLocked()
 	s.dirty = true
 	s.pendingEvents++
 }
@@ -288,7 +298,7 @@ func (s *savingsStore) recordCompletedRequest(evt telemetry.RequestCompleted) {
 		b.DryRunOrig += evt.OriginalTokens
 		b.DryRunSaved += evt.SavedTokens
 		b.DryRunEvents++
-		s.seq++
+		s.bumpRevisionLocked()
 		s.dirty = true
 		s.pendingEvents++
 		return
@@ -298,7 +308,7 @@ func (s *savingsStore) recordCompletedRequest(evt telemetry.RequestCompleted) {
 		b.CompilerCostUSD += compUSD
 		b.ValidatorCostUSD += valUSD
 		b.NetSavedUSD -= compUSD + valUSD
-		s.seq++
+		s.bumpRevisionLocked()
 		s.dirty = true
 		s.pendingEvents++
 		return
@@ -316,7 +326,7 @@ func (s *savingsStore) recordCompletedRequest(evt telemetry.RequestCompleted) {
 	b.CompilerCostUSD += compUSD
 	b.ValidatorCostUSD += valUSD
 	b.NetSavedUSD += netUSD
-	s.seq++
+	s.bumpRevisionLocked()
 	s.dirty = true
 	s.pendingEvents++
 }
@@ -339,7 +349,7 @@ func (s *savingsStore) recordCompletedModelCall(evt telemetry.ModelCallCompleted
 		b.CompilerCostUSD += evt.CostUSD
 	}
 	b.NetSavedUSD -= evt.CostUSD
-	s.seq++
+	s.bumpRevisionLocked()
 	s.dirty = true
 	s.pendingEvents++
 }
@@ -365,7 +375,7 @@ func (s *savingsStore) recordCompletedCompile(evt telemetry.CompileCompleted) {
 	b.CompileOrig += evt.OriginalTokens
 	b.CompileSaved += reduced
 	b.CompileEvents++
-	s.seq++
+	s.bumpRevisionLocked()
 	s.dirty = true
 	s.pendingEvents++
 }
@@ -388,7 +398,7 @@ func (s *savingsStore) reset() {
 	s.dirty = false
 	s.pendingEvents = 0
 	s.containsLegacyV1 = false
-	s.seq++
+	s.bumpRevisionLocked()
 	s.maxMinute = 0
 	s.lastPruneMinute = 0
 	s.mu.Unlock()
@@ -726,7 +736,7 @@ func loadSavingsHistory() {
 	savingsHistory.lastPruneMinute = savingsHistory.maxMinute
 	savingsHistory.dirty = migratedFromV1
 	savingsHistory.pendingEvents = 0
-	savingsHistory.seq++
+	savingsHistory.bumpRevisionLocked()
 	savingsHistory.mu.Unlock()
 	recordPersistenceRead("savings_load", nil)
 }

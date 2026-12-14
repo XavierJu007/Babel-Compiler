@@ -50,54 +50,75 @@ func extractGeminiUsage(data []byte) proxyUpstreamUsage {
 
 func newGeminiSSEUsageSampler() *sseUsageSampler {
 	return &sseUsageSampler{
-		checkEvent: func(_ string, dataLine []byte) (terminal bool, isError bool) {
+		inspectEvent: func(eventName string, dataLine []byte) sseInspectResult {
+			if sseEventNameIsError(eventName) {
+				return sseInspectResult{isError: true}
+			}
 			if len(dataLine) == 0 {
-				return false, false
+				return sseInspectResult{}
 			}
 			if !bytes.Contains(dataLine, []byte("finishReason")) &&
 				!bytes.Contains(dataLine, []byte("finish_reason")) &&
 				!bytes.Contains(dataLine, []byte("usageMetadata")) &&
-				!bytes.Contains(dataLine, []byte("usage_metadata")) {
-				return false, false
+				!bytes.Contains(dataLine, []byte("usage_metadata")) &&
+				!bytes.Contains(dataLine, []byte(`"error"`)) {
+				return sseInspectResult{}
 			}
 			payload := parseSSEDataPayload(dataLine)
 			if payload == nil {
-				return false, false
+				return sseInspectResult{}
 			}
 			var evt struct {
+				Type       string          `json:"type"`
+				Error      json.RawMessage `json:"error"`
 				Candidates []struct {
 					FinishReason      string `json:"finishReason"`
 					FinishReasonSnake string `json:"finish_reason"`
 				} `json:"candidates"`
-				UsageMetadata      json.RawMessage `json:"usageMetadata"`
-				UsageMetadataSnake json.RawMessage `json:"usage_metadata"`
+				UsageMetadataRaw      json.RawMessage `json:"usageMetadata"`
+				UsageMetadataSnakeRaw json.RawMessage `json:"usage_metadata"`
 			}
 			if json.Unmarshal(payload, &evt) != nil {
-				return false, false
+				return sseInspectResult{decodedJSON: true}
+			}
+			res := sseInspectResult{decodedJSON: true}
+			if evt.Type == "error" || isRawJSONNonEmptyError(evt.Error) {
+				res.isError = true
+				return res
 			}
 			for _, c := range evt.Candidates {
 				if strings.TrimSpace(c.FinishReason) != "" || strings.TrimSpace(c.FinishReasonSnake) != "" {
-					return true, false
+					res.terminal = true
+					break
 				}
 			}
-			for _, rawUsage := range []json.RawMessage{evt.UsageMetadata, evt.UsageMetadataSnake} {
+			for _, rawUsage := range []json.RawMessage{evt.UsageMetadataRaw, evt.UsageMetadataSnakeRaw} {
 				trimmed := bytes.TrimSpace(rawUsage)
 				if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte("{}")) {
-					return true, false
+					res.terminal = true
+					var meta struct {
+						PromptTokenCount        int `json:"promptTokenCount"`
+						CachedContentTokenCount int `json:"cachedContentTokenCount"`
+						PromptTokenSnake        int `json:"prompt_token_count"`
+						CachedContentSnake      int `json:"cached_content_token_count"`
+					}
+					if json.Unmarshal(trimmed, &meta) == nil {
+						pt := meta.PromptTokenCount
+						ct := meta.CachedContentTokenCount
+						if pt <= 0 && meta.PromptTokenSnake > 0 {
+							pt = meta.PromptTokenSnake
+							ct = meta.CachedContentSnake
+						}
+						if pt > 0 {
+							res.usage = proxyUpstreamUsage{
+								PromptTokens: pt,
+								CachedTokens: ct,
+							}
+						}
+					}
 				}
 			}
-			return false, false
-		},
-		parse: func(line []byte) (proxyUpstreamUsage, bool) {
-			if !bytes.Contains(line, []byte("usageMetadata")) {
-				return proxyUpstreamUsage{}, false
-			}
-			payload := parseSSEDataPayload(line)
-			if payload == nil {
-				return proxyUpstreamUsage{}, false
-			}
-			u := extractGeminiUsage(payload)
-			return u, false
+			return res
 		},
 	}
 }
@@ -142,6 +163,10 @@ func geminiPartIsText(part map[string]any) (string, bool) {
 }
 
 func collectGeminiSystemParts(sysObj map[string]any, skipProtect bool, encoding string, protected *bool, blocks *[]proxyTextBlock, estOrig, estComp *int) {
+	collectGeminiSystemPartsWithContext(context.Background(), "", sysObj, skipProtect, encoding, protected, blocks, estOrig, estComp)
+}
+
+func collectGeminiSystemPartsWithContext(ctx context.Context, sysKey string, sysObj map[string]any, skipProtect bool, encoding string, protected *bool, blocks *[]proxyTextBlock, estOrig, estComp *int) {
 	if sysObj == nil {
 		return
 	}
@@ -149,7 +174,7 @@ func collectGeminiSystemParts(sysObj map[string]any, skipProtect bool, encoding 
 	if !ok {
 		return
 	}
-	for _, rawPart := range parts {
+	for partIdx, rawPart := range parts {
 		partMap, ok := rawPart.(map[string]any)
 		if !ok {
 			continue
@@ -160,13 +185,17 @@ func collectGeminiSystemParts(sysObj map[string]any, skipProtect bool, encoding 
 		}
 		if skipProtect {
 			*protected = true
-			t := countProxyTokens(txt, encoding)
+			t := countProxyTokensContext(ctx, txt, encoding)
 			*estOrig += t
 			*estComp += t
 			continue
 		}
 		target := partMap
-		appendProxyTextBlockWithEncoding(blocks, "system", txt, encoding, nil, func(v string) { target["text"] = v }, estOrig, estComp)
+		prevLen := len(*blocks)
+		appendProxyTextBlockWithContext(ctx, blocks, "system", txt, encoding, nil, func(v string) { target["text"] = v }, estOrig, estComp)
+		if sysKey != "" {
+			setLastBlockJSONPath(blocks, prevLen, jsonKeyStep(sysKey), jsonKeyStep("parts"), jsonIdxStep(partIdx), jsonKeyStep("text"))
+		}
 	}
 }
 
@@ -175,7 +204,7 @@ func collectGeminiToolsBlocks(ctx context.Context, tools []any, skipProtect, com
 	if compressToolDescs && minToolDescriptionRunes < minRunes {
 		minRunes = minToolDescriptionRunes
 	}
-	for _, rawTool := range tools {
+	for toolIdx, rawTool := range tools {
 		if len(*blocks) >= maxProxyCollectedBlocks || (ctx != nil && ctx.Err() != nil) {
 			return
 		}
@@ -188,7 +217,7 @@ func collectGeminiToolsBlocks(ctx context.Context, tools []any, skipProtect, com
 			if !ok {
 				continue
 			}
-			for _, rawDecl := range decls {
+			for declIdx, rawDecl := range decls {
 				if len(*blocks) >= maxProxyCollectedBlocks || (ctx != nil && ctx.Err() != nil) {
 					return
 				}
@@ -204,12 +233,14 @@ func collectGeminiToolsBlocks(ctx context.Context, tools []any, skipProtect, com
 				if desc, ok := declMap["description"].(string); ok {
 					if skipProtect {
 						*protected = true
-						t := countProxyTokens(desc, encoding)
+						t := countProxyTokensContext(ctx, desc, encoding)
 						*estOrig += t
 						*estComp += t
 					} else {
 						target := declMap
-						appendProxyTextBlockWithMinRunes(blocks, label, desc, encoding, minRunes, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+						prevLen := len(*blocks)
+						appendProxyTextBlockWithMinRunesContext(ctx, blocks, label, desc, encoding, minRunes, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+						setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("tools"), jsonIdxStep(toolIdx), jsonKeyStep(declKey), jsonIdxStep(declIdx), jsonKeyStep("description"))
 					}
 				}
 				for _, schemaKey := range []string{"parameters", "parametersJsonSchema", "parameters_json_schema"} {
@@ -242,7 +273,7 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 
 		for _, sysKey := range []string{"systemInstruction", "system_instruction"} {
 			if sysObj, ok := payload[sysKey].(map[string]any); ok {
-				collectGeminiSystemParts(sysObj, cachedProtected, opts.tokenEncoding, &protected, blocks, estOrig, estComp)
+				collectGeminiSystemPartsWithContext(opts.ctx, sysKey, sysObj, cachedProtected, opts.tokenEncoding, &protected, blocks, estOrig, estComp)
 			}
 		}
 
@@ -267,14 +298,16 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 				role, _ := itemMap["role"].(string)
 				eligible := role == "" || role == "user"
 				parts, _ := itemMap["parts"].([]any)
-				for _, rawPart := range parts {
+				for partIdx, rawPart := range parts {
 					partMap, ok := rawPart.(map[string]any)
 					if !ok {
 						continue
 					}
-					fnResp, hasFnResp := partMap["functionResponse"].(map[string]any)
+					fnRespKey := "functionResponse"
+					fnResp, hasFnResp := partMap[fnRespKey].(map[string]any)
 					if !hasFnResp {
-						fnResp, hasFnResp = partMap["function_response"].(map[string]any)
+						fnRespKey = "function_response"
+						fnResp, hasFnResp = partMap[fnRespKey].(map[string]any)
 					}
 					if hasFnResp {
 						if respObj, ok := fnResp["response"].(map[string]any); ok {
@@ -298,13 +331,15 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 									if strVal, ok := respObj[k].(string); ok {
 										targetObj := respObj
 										fieldKey := k
-										appendProxyToolResultBlockWithEpoch(blocks, toolTracker, strVal, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { targetObj[fieldKey] = v }, estOrig, estComp)
+										prevLen := len(*blocks)
+										appendProxyToolResultBlockWithEpochContext(opts.ctx, blocks, toolTracker, strVal, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { targetObj[fieldKey] = v }, estOrig, estComp)
+										setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("contents"), jsonIdxStep(idx), jsonKeyStep("parts"), jsonIdxStep(partIdx), jsonKeyStep(fnRespKey), jsonKeyStep("response"), jsonKeyStep(fieldKey))
 									}
 								}
 							} else {
 								for _, k := range keys {
 									if strVal, ok := respObj[k].(string); ok {
-										t := countProxyTokens(strVal, opts.tokenEncoding)
+										t := countProxyTokensContext(opts.ctx, strVal, opts.tokenEncoding)
 										*estOrig += t
 										*estComp += t
 										toolTracker.record(strVal, turnNum, slotGroup, callID, toolName, "", -1)
@@ -319,16 +354,18 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 						continue
 					}
 					if !eligible {
-						t := countProxyTokens(txt, opts.tokenEncoding)
+						t := countProxyTokensContext(opts.ctx, txt, opts.tokenEncoding)
 						*estOrig += t
 						*estComp += t
 						continue
 					}
 					target := partMap
-					appendProxyTextBlockWithEncoding(blocks, "user", txt, opts.tokenEncoding, nil, func(v string) { target["text"] = v }, estOrig, estComp)
+					prevLen := len(*blocks)
+					appendProxyTextBlockWithContext(opts.ctx, blocks, "user", txt, opts.tokenEncoding, nil, func(v string) { target["text"] = v }, estOrig, estComp)
+					setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("contents"), jsonIdxStep(idx), jsonKeyStep("parts"), jsonIdxStep(partIdx), jsonKeyStep("text"))
 				}
 			}
-			toolTracker.resolveDuplicates(blocks, opts.tokenEncoding)
+			toolTracker.resolveDuplicatesContext(opts.ctx, blocks, opts.tokenEncoding)
 		}
 
 		if tools, ok := payload["tools"].([]any); ok {

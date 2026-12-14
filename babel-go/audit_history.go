@@ -161,6 +161,11 @@ type auditHistoryManager struct {
 func (m *auditHistoryManager) markDirtyLocked() {
 	m.dirty = true
 	m.dirtySeq++
+	auditHistoryRevision.Add(1)
+}
+
+func auditHistoryRevisionSnapshot() uint64 {
+	return auditHistoryRevision.Load()
 }
 
 var (
@@ -173,6 +178,7 @@ var (
 		blobs:   make(map[string]*auditBlobRef),
 	}
 	auditHistorySeq            atomic.Uint64
+	auditHistoryRevision       atomic.Uint64
 	auditHistoryPersistEnabled atomic.Bool
 	auditHistoryPersistMu      sync.Mutex
 	auditHistoryFlusherMu      sync.Mutex
@@ -1329,6 +1335,7 @@ func loadAuditHistory() {
 	}
 	auditHistory.dirty = false
 	auditHistory.pruneAndBoundLocked(now)
+	auditHistoryRevision.Add(1)
 	recordPersistenceRead("audit_history_load", nil)
 }
 

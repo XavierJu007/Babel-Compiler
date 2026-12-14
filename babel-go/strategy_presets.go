@@ -8,6 +8,7 @@ import (
 
 const (
 	StrategyPresetLocalOnly = "local_only"
+	StrategyPresetInstant   = "instant"
 	StrategyPresetBalanced  = "balanced"
 	StrategyPresetCustom    = "custom"
 )
@@ -24,6 +25,8 @@ func normalizeStrategyPreset(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "local_only", "local":
 		return StrategyPresetLocalOnly
+	case "instant", "fast":
+		return StrategyPresetInstant
 	case "balanced", "default", "":
 		return StrategyPresetBalanced
 	case "custom":
@@ -35,10 +38,10 @@ func normalizeStrategyPreset(raw string) string {
 
 func validateStrategyPreset(raw string) error {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "local_only", "local", "balanced", "custom":
+	case "", "local_only", "local", "instant", "fast", "balanced", "custom":
 		return nil
 	default:
-		return fmt.Errorf("无效的策略预设: %q（仅支持 local_only / balanced / custom）", raw)
+		return fmt.Errorf("无效的策略预设: %q（仅支持 local_only / instant / balanced / custom）", raw)
 	}
 }
 
@@ -55,6 +58,21 @@ func supportedStrategyPresets() []StrategyPresetSpec {
 				"compress_tool_results":      true,
 				"compress_tool_descriptions": false,
 				"tool_result_distill":        "off",
+			},
+		},
+		{
+			ID:          StrategyPresetInstant,
+			Label:       "极速模式",
+			Description: "前台绝不阻塞同步 LLM 编译：仅用缓存双命中或 <1ms 本地压缩立即放行，后台异步预热高价值片段。",
+			Policy: map[string]any{
+				"local_fast_path":            true,
+				"async_warmup":               true,
+				"skip_cache_control":         true,
+				"compress_tool_results":      true,
+				"auto_repair_literals":       true,
+				"compress_tool_descriptions": false,
+				"tool_result_distill":        "epoch",
+				"compile_budget":             "250ms",
 			},
 		},
 		{
@@ -98,6 +116,17 @@ func buildStrategyPresetPatch(preset string) (proxyPolicyPatch, bool, error) {
 			CompressToolResults:      boolPtr(true),
 			CompressToolDescriptions: boolPtr(false),
 			ToolResultDistill:        strPtr("off"),
+		}, true, nil
+	case StrategyPresetInstant:
+		return proxyPolicyPatch{
+			LocalFastPath:            boolPtr(true),
+			AsyncWarmup:              boolPtr(true),
+			SkipCacheControl:         boolPtr(true),
+			CompressToolResults:      boolPtr(true),
+			AutoRepairLiterals:       boolPtr(true),
+			CompressToolDescriptions: boolPtr(false),
+			ToolResultDistill:        strPtr("epoch"),
+			CompileBudget:            strPtr("250ms"),
 		}, true, nil
 	case StrategyPresetBalanced:
 		return proxyPolicyPatch{

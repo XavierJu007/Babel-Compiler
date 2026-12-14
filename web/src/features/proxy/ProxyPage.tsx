@@ -74,6 +74,7 @@ const DISTILL_MODES: Array<{ id: ToolResultDistillMode; label: string }> = [
 
 const STRATEGY_LABELS: Record<string, string> = {
   local_only: '仅本地压缩',
+  instant: '极速模式',
   balanced: '平衡模式',
   custom: '自定义模式',
 };
@@ -802,7 +803,7 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-xs text-[var(--text-muted)]">策略预设</span>
-                    {(['local_only', 'balanced', 'custom'] as const).map((preset) => (
+                    {(['local_only', 'instant', 'balanced', 'custom'] as const).map((preset) => (
                       <button
                         key={preset}
                         type="button"

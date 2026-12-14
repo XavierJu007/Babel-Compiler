@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -502,6 +503,10 @@ func formatDuplicateToolResultTarget(occ proxyToolResultOccur) string {
 }
 
 func applyDuplicateBackRef(blocks *[]proxyTextBlock, occ, anchor proxyToolResultOccur, anchorIsEarlier bool, encoding string) {
+	applyDuplicateBackRefContext(context.Background(), blocks, occ, anchor, anchorIsEarlier, encoding)
+}
+
+func applyDuplicateBackRefContext(ctx context.Context, blocks *[]proxyTextBlock, occ, anchor proxyToolResultOccur, anchorIsEarlier bool, encoding string) {
 	if occ.blockIdx < 0 || occ.blockIdx >= len(*blocks) {
 		return
 	}
@@ -528,8 +533,8 @@ func applyDuplicateBackRef(blocks *[]proxyTextBlock, occ, anchor proxyToolResult
 	if len(occ.text)-len(backRef) < minToolResultDuplicateSavingsBytes {
 		return
 	}
-	origTok := countProxyTokens(occ.text, encoding)
-	compTok := countProxyTokens(backRef, encoding)
+	origTok := countProxyTokensContext(ctx, occ.text, encoding)
+	compTok := countProxyTokensContext(ctx, backRef, encoding)
 	if origTok <= 0 || compTok >= origTok {
 		return
 	}
@@ -541,6 +546,10 @@ func applyDuplicateBackRef(blocks *[]proxyTextBlock, occ, anchor proxyToolResult
 }
 
 func (t *proxyToolResultTracker) resolveDuplicates(blocks *[]proxyTextBlock, encoding string) {
+	t.resolveDuplicatesContext(context.Background(), blocks, encoding)
+}
+
+func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, blocks *[]proxyTextBlock, encoding string) {
 	if t == nil || len(t.occurs) < 2 || blocks == nil || len(*blocks) == 0 {
 		return
 	}
@@ -580,7 +589,7 @@ func (t *proxyToolResultTracker) resolveDuplicates(blocks *[]proxyTextBlock, enc
 				anchorByHash[occ.hash] = append(bucket, k)
 				continue
 			}
-			applyDuplicateBackRef(blocks, occ, t.occurs[matchedAnchor], matchedAnchor < k, encoding)
+			applyDuplicateBackRefContext(ctx, blocks, occ, t.occurs[matchedAnchor], matchedAnchor < k, encoding)
 		}
 		return
 	}
@@ -601,7 +610,7 @@ func (t *proxyToolResultTracker) resolveDuplicates(blocks *[]proxyTextBlock, enc
 			newestByHash[occ.hash] = append(bucket, k)
 			continue
 		}
-		applyDuplicateBackRef(blocks, occ, t.occurs[matchedNewest], false, encoding)
+		applyDuplicateBackRefContext(ctx, blocks, occ, t.occurs[matchedNewest], false, encoding)
 	}
 }
 
@@ -656,6 +665,10 @@ func appendProxyToolResultBlockWithTracker(blocks *[]proxyTextBlock, tracker *pr
 }
 
 func appendProxyToolResultBlockWithEpoch(blocks *[]proxyTextBlock, tracker *proxyToolResultTracker, text, encoding, distillMode string, epoch int, skipLocalCompress bool, turnIndex, slotGroup int, callID, toolName string, apply func(string), estOrig, estComp *int) {
+	appendProxyToolResultBlockWithEpochContext(context.Background(), blocks, tracker, text, encoding, distillMode, epoch, skipLocalCompress, turnIndex, slotGroup, callID, toolName, apply, estOrig, estComp)
+}
+
+func appendProxyToolResultBlockWithEpochContext(ctx context.Context, blocks *[]proxyTextBlock, tracker *proxyToolResultTracker, text, encoding, distillMode string, epoch int, skipLocalCompress bool, turnIndex, slotGroup int, callID, toolName string, apply func(string), estOrig, estComp *int) {
 	blockIdx := -1
 	if len(*blocks) < maxProxyCollectedBlocks && hasAtLeastRunes(strings.TrimSpace(text), minToolResultCompressRunes) {
 		blockIdx = len(*blocks)
@@ -668,7 +681,7 @@ func appendProxyToolResultBlockWithEpoch(blocks *[]proxyTextBlock, tracker *prox
 			skipLocalCompress: skipLocalCompress,
 		})
 	} else {
-		t := countProxyTokens(text, encoding)
+		t := countProxyTokensContext(ctx, text, encoding)
 		*estOrig += t
 		*estComp += t
 	}
@@ -681,15 +694,23 @@ func appendProxyTextBlock(blocks *[]proxyTextBlock, role, text string, reqKeywor
 }
 
 func appendProxyTextBlockWithEncoding(blocks *[]proxyTextBlock, role, text, encoding string, reqKeywords []string, apply func(string), estOrig, estComp *int) {
-	appendProxyTextBlockWithMinRunes(blocks, role, text, encoding, snapshotProxyPolicy().MinRunes, reqKeywords, apply, estOrig, estComp)
+	appendProxyTextBlockWithMinRunesContext(context.Background(), blocks, role, text, encoding, snapshotProxyPolicy().MinRunes, reqKeywords, apply, estOrig, estComp)
+}
+
+func appendProxyTextBlockWithContext(ctx context.Context, blocks *[]proxyTextBlock, role, text, encoding string, reqKeywords []string, apply func(string), estOrig, estComp *int) {
+	appendProxyTextBlockWithMinRunesContext(ctx, blocks, role, text, encoding, snapshotProxyPolicy().MinRunes, reqKeywords, apply, estOrig, estComp)
 }
 
 func appendProxyTextBlockWithMinRunes(blocks *[]proxyTextBlock, role, text, encoding string, minRunes int, reqKeywords []string, apply func(string), estOrig, estComp *int) {
+	appendProxyTextBlockWithMinRunesContext(context.Background(), blocks, role, text, encoding, minRunes, reqKeywords, apply, estOrig, estComp)
+}
+
+func appendProxyTextBlockWithMinRunesContext(ctx context.Context, blocks *[]proxyTextBlock, role, text, encoding string, minRunes int, reqKeywords []string, apply func(string), estOrig, estComp *int) {
 	if minRunes <= 0 {
 		minRunes = snapshotProxyPolicy().MinRunes
 	}
 	if len(*blocks) >= maxProxyCollectedBlocks || !hasAtLeastRunes(strings.TrimSpace(text), minRunes) {
-		t := countProxyTokens(text, encoding)
+		t := countProxyTokensContext(ctx, text, encoding)
 		*estOrig += t
 		*estComp += t
 		return
@@ -817,7 +838,7 @@ func collectSchemaBlocksDepthWithMinRunes(ctx context.Context, toolLabel string,
 	}, func(label string, m map[string]any) {
 		if desc, ok := m["description"].(string); ok {
 			target := m
-			appendProxyTextBlockWithMinRunes(blocks, label, desc, encoding, minRunes, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+			appendProxyTextBlockWithMinRunesContext(ctx, blocks, label, desc, encoding, minRunes, nil, func(v string) { target["description"] = v }, estOrig, estComp)
 		}
 	})
 }
@@ -952,7 +973,7 @@ func estimateSchemaDescriptionTokensWithEncoding(node map[string]any, encoding s
 func estimateSchemaDescriptionTokensWithContext(ctx context.Context, node map[string]any, encoding string, depth int, estOrig, estComp *int) {
 	walkSchemaDescriptionNodes(ctx, "", false, node, depth, nil, func(_ string, m map[string]any) {
 		if desc, ok := m["description"].(string); ok {
-			t := countProxyTokens(desc, encoding)
+			t := countProxyTokensContext(ctx, desc, encoding)
 			*estOrig += t
 			*estComp += t
 		}
@@ -965,7 +986,7 @@ func estimateSingleToolDescriptionsTokens(ctx context.Context, rawTool any, enco
 			return true
 		}
 		if desc, ok := holder["description"].(string); ok {
-			t := countProxyTokens(desc, encoding)
+			t := countProxyTokensContext(ctx, desc, encoding)
 			*estOrig += t
 			*estComp += t
 		}
@@ -1043,7 +1064,15 @@ func collectToolsBlocksWithPolicy(ctx context.Context, tools []any, skipCacheCon
 			}
 			if desc, ok := holder["description"].(string); ok {
 				target := holder
-				appendProxyTextBlockWithMinRunes(blocks, label, desc, encoding, minRunes, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+				prevLen := len(*blocks)
+				appendProxyTextBlockWithMinRunesContext(ctx, blocks, label, desc, encoding, minRunes, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+				if tm, ok := item.(map[string]any); ok && len(*blocks) > prevLen {
+					if fnMap, ok := tm["function"].(map[string]any); ok && reflect.ValueOf(fnMap).Pointer() == reflect.ValueOf(holder).Pointer() {
+						setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("tools"), jsonIdxStep(i), jsonKeyStep("function"), jsonKeyStep("description"))
+					} else if reflect.ValueOf(tm).Pointer() == reflect.ValueOf(holder).Pointer() {
+						setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("tools"), jsonIdxStep(i), jsonKeyStep("description"))
+					}
+				}
 			}
 			return stopped()
 		}, func(label string, schema map[string]any) bool {
@@ -1466,6 +1495,10 @@ func measurePrunedToolsTotalsWithOptions(tools []any, cloneFirst, skipCacheContr
 }
 
 func measureRawToolsTokens(payload map[string]any, encoding string) int {
+	return measureRawToolsTokensContext(context.Background(), payload, encoding)
+}
+
+func measureRawToolsTokensContext(ctx context.Context, payload map[string]any, encoding string) int {
 	if payload == nil {
 		return 0
 	}
@@ -1477,10 +1510,14 @@ func measureRawToolsTokens(payload map[string]any, encoding string) int {
 	if err != nil {
 		return 0
 	}
-	return countProxyTokens(string(raw), encoding)
+	return countProxyTokensContext(ctx, string(raw), encoding)
 }
 
 func measurePrunedToolsDetailsWithOptions(tools []any, cloneFirst, skipCacheControl, compactDescs bool, encoding string, wantJSON bool) (origTokens int, savedTokens int, beforeJSON string, afterJSON string, ok bool) {
+	return measurePrunedToolsDetailsWithContext(context.Background(), tools, cloneFirst, skipCacheControl, compactDescs, encoding, wantJSON)
+}
+
+func measurePrunedToolsDetailsWithContext(ctx context.Context, tools []any, cloneFirst, skipCacheControl, compactDescs bool, encoding string, wantJSON bool) (origTokens int, savedTokens int, beforeJSON string, afterJSON string, ok bool) {
 	if len(tools) == 0 {
 		return 0, 0, "", "", false
 	}
@@ -1519,8 +1556,8 @@ func measurePrunedToolsDetailsWithOptions(tools []any, cloneFirst, skipCacheCont
 	}
 	beforeStr := string(beforeRaw)
 	afterStr := string(afterRaw)
-	beforeTok := countProxyTokens(beforeStr, encoding)
-	afterTok := countProxyTokens(afterStr, encoding)
+	beforeTok := countProxyTokensContext(ctx, beforeStr, encoding)
+	afterTok := countProxyTokensContext(ctx, afterStr, encoding)
 	savedTok := beforeTok - afterTok
 	if savedTok <= 0 {
 		return 0, 0, "", "", false
@@ -1554,6 +1591,10 @@ func compactUnprotectedToolSchemasWithOptions(protocol string, payload map[strin
 }
 
 func compactUnprotectedToolSchemasDetailsWithOptions(protocol string, payload map[string]any, skipCacheControl, compactDescs bool, encoding string, wantJSON bool) (int, int, string, string, bool) {
+	return compactUnprotectedToolSchemasDetailsWithContext(context.Background(), protocol, payload, skipCacheControl, compactDescs, encoding, wantJSON)
+}
+
+func compactUnprotectedToolSchemasDetailsWithContext(ctx context.Context, protocol string, payload map[string]any, skipCacheControl, compactDescs bool, encoding string, wantJSON bool) (int, int, string, string, bool) {
 	if payload == nil || isToolSchemaCacheProtected(protocol, payload, skipCacheControl) {
 		return 0, 0, "", "", false
 	}
@@ -1561,7 +1602,7 @@ func compactUnprotectedToolSchemasDetailsWithOptions(protocol string, payload ma
 	if !ok || len(tools) == 0 {
 		return 0, 0, "", "", false
 	}
-	return measurePrunedToolsDetailsWithOptions(tools, false, skipCacheControl, compactDescs, encoding, wantJSON)
+	return measurePrunedToolsDetailsWithContext(ctx, tools, false, skipCacheControl, compactDescs, encoding, wantJSON)
 }
 
 func estimateUnprotectedToolSchemasSavings(protocol string, payload map[string]any, skipCacheControl bool) int {

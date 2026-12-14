@@ -12,6 +12,7 @@ export interface EffectivePolicySummaryProps {
 
 const PRESET_LABEL: Record<string, string> = {
   local_only: '仅本地压缩',
+  instant: '极速模式',
   balanced: '平衡模式',
   custom: '自定义模式',
 };

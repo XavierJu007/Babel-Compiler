@@ -1211,11 +1211,15 @@ func executeWarmupTargetContext(ctx context.Context, job shadowWarmupJob, target
 	}
 	execCtx = withModelCallPurpose(execCtx, purpose)
 	execCtx = withPrimaryProfile(execCtx, job.profile)
+	execCtx = withBackgroundWarmupPriority(execCtx)
+	wuTracker := &requestUsageTracker{}
+	execCtx = withRequestUsageTracker(execCtx, wuTracker)
 
 	targetKey := job.cacheKey
 	if target.Name != job.profile.Name || target.Model != job.profile.Model || target.BaseURL != job.profile.BaseURL {
 		targetKey = makeCacheKey(job.dialect, target, job.text)
 	}
+	warmupEconomics.RecordAttempt()
 	disableThinking := target.DisableThinking
 	reasoningEffort := target.ReasoningEffort
 	pCopy := target
@@ -1249,6 +1253,7 @@ func executeWarmupTargetContext(ctx context.Context, job shadowWarmupJob, target
 	elapsed := time.Since(startedAt)
 
 	if errors.Is(err, errProxyCompileQueueTimeout) {
+		warmupEconomics.RecordResult(targetKey, false, int(wuTracker.compilerIn.Load()+wuTracker.compilerOut.Load()+wuTracker.validatorIn.Load()+wuTracker.validatorOut.Load()))
 		cb.ReleaseProbe(probeID)
 		if trackLimiter {
 			warmupLimiter.RecordBackpressure(compilerErrTimeout)
@@ -1257,6 +1262,9 @@ func executeWarmupTargetContext(ctx context.Context, job shadowWarmupJob, target
 	}
 
 	kind := classifyCompilerError(err, execCtx.Err())
+	invested := int(wuTracker.compilerIn.Load() + wuTracker.compilerOut.Load() + wuTracker.validatorIn.Load() + wuTracker.validatorOut.Load())
+	warmupSucceeded := err == nil && res.Validation.Status == "passed" && res.Stats.CompiledTokens > 0 && res.Stats.CompiledTokens < res.Stats.OriginalTokens
+	warmupEconomics.RecordResult(targetKey, warmupSucceeded, invested)
 	storeNegative := func() {
 		if res.Stats.OriginalTokens > 0 && res.Stats.CompiledTokens >= res.Stats.OriginalTokens {
 			negativeCache.Put(negativeCacheKeyFromCandidateKey(targetKey, target.TokenEncoding), proxyNegativeCacheTTL)

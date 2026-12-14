@@ -427,6 +427,22 @@ func literalRepairIssues(v ValidationResult, fromCache bool, orig, cand string, 
 	return nil
 }
 
+const minValidationRemainingBudget = 150 * time.Millisecond
+
+func hasSufficientRemainingBudget(ctx context.Context, minMargin time.Duration) bool {
+	if ctx == nil {
+		return true
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	dl, ok := ctx.Deadline()
+	if !ok {
+		return true
+	}
+	return time.Until(dl) >= minMargin
+}
+
 func validateCompileResponseWithRepair(ctx context.Context, req CompileReq, p, auditor, reader Profile, dialect *Dialect, cacheKeyStr string, out CompileResp) (CompileResp, error) {
 	out.Audit = ""
 	out.Validation = newValidation("not_run", "none")
@@ -489,6 +505,15 @@ func validateCompileResponseWithRepair(ctx context.Context, req CompileReq, p, a
 			}
 		}
 		if !negativeHit {
+			if !hasSufficientRemainingBudget(ctx, minValidationRemainingBudget) {
+				out.Validation = newValidation("failed", validationMethodForMode(p.ValidationMode), "编译剩余时间预算不足，跳过远程校验并回退原文")
+				recordRequestValidationObservation(ctx, validationStageMethodForResult(out.Validation.Method, p.ValidationMode), "failed", 0, out.Validation.Issues)
+				out.Audit = validationSummary(out.Validation)
+				if req.StrictGate {
+					return out, &ValidationError{Validation: out.Validation}
+				}
+				return out, nil
+			}
 			tVal := time.Now()
 			if p.ValidationMode == "blind" {
 				out.Validation = runBlindValidationContext(ctx, reader, auditor, req.Text, out.Compiled, req.RequiredKeywords)
@@ -496,6 +521,7 @@ func validateCompileResponseWithRepair(ctx context.Context, req CompileReq, p, a
 				out.Validation = runValidationContext(ctx, auditor, req.Text, out.Compiled, req.RequiredKeywords)
 			}
 			valDur := time.Since(tVal)
+			perfMetrics.validatorLatency.Record(valDur.Milliseconds())
 			valObsStatus := "failed"
 			if out.Validation.Status == "passed" {
 				valObsStatus = "passed"
@@ -543,23 +569,30 @@ func validateCompileResponseWithRepair(ctx context.Context, req CompileReq, p, a
 								}
 							}
 							if !repFromCache {
-								tRepVal := time.Now()
-								if p.ValidationMode == "blind" {
-									repV = runBlindValidationContext(ctx, reader, auditor, req.Text, repaired, req.RequiredKeywords)
+								if !hasSufficientRemainingBudget(ctx, minValidationRemainingBudget) {
+									repV = newValidation("failed", validationMethodForMode(p.ValidationMode), "编译剩余时间预算不足，跳过修复后二次校验并回退原文")
+									recordRequestValidationObservation(ctx, validationStageMethodForResult(repV.Method, p.ValidationMode), "failed", 0, repV.Issues)
 								} else {
-									repV = runValidationContext(ctx, auditor, req.Text, repaired, req.RequiredKeywords)
-								}
-								repObsStatus := "failed"
-								if repV.Status == "passed" {
-									repObsStatus = "passed"
-								}
-								recordRequestValidationObservation(ctx, validationStageMethodForResult(repV.Method, p.ValidationMode), repObsStatus, time.Since(tRepVal), repV.Issues)
-								if cacheable {
+									tRepVal := time.Now()
+									if p.ValidationMode == "blind" {
+										repV = runBlindValidationContext(ctx, reader, auditor, req.Text, repaired, req.RequiredKeywords)
+									} else {
+										repV = runValidationContext(ctx, auditor, req.Text, repaired, req.RequiredKeywords)
+									}
+									repValDur := time.Since(tRepVal)
+									perfMetrics.validatorLatency.Record(repValDur.Milliseconds())
+									repObsStatus := "failed"
 									if repV.Status == "passed" {
-										validationCache.Put(repVKey, cloneValidationResult(repV), proxyValidationCacheTTL)
-										scheduleValidationCacheSave()
-									} else if repV.Status == "failed" && proxyNegativeCacheTTL > 0 {
-										negativeCache.Put(validationRejectMemoKey(repVKey), proxyNegativeCacheTTL)
+										repObsStatus = "passed"
+									}
+									recordRequestValidationObservation(ctx, validationStageMethodForResult(repV.Method, p.ValidationMode), repObsStatus, repValDur, repV.Issues)
+									if cacheable {
+										if repV.Status == "passed" {
+											validationCache.Put(repVKey, cloneValidationResult(repV), proxyValidationCacheTTL)
+											scheduleValidationCacheSave()
+										} else if repV.Status == "failed" && proxyNegativeCacheTTL > 0 {
+											negativeCache.Put(validationRejectMemoKey(repVKey), proxyNegativeCacheTTL)
+										}
 									}
 								}
 							} else if repV.Status == "passed" {

@@ -41,6 +41,12 @@ export const STRATEGY_PRESET_CARDS: StrategyPresetCardMeta[] = [
     bullets: ['零额外模型调用与费用', '适合不想配置编译模型的用户', '保留 100% 字面量结构'],
   },
   {
+    id: 'instant',
+    label: '极速模式',
+    summary: '前台零同步 LLM 阻塞：仅使用缓存双命中或 <1ms 本地无损压缩立即放行，后台异步预热。',
+    bullets: ['前台零远程编译排队延迟', '高价值系统提示词后台预热', '重复命中直接享受深度语义压缩'],
+  },
+  {
     id: 'balanced',
     label: '平衡模式（推荐）',
     badge: '推荐',
@@ -60,7 +66,7 @@ function formatPriceField(val?: number): string {
 }
 
 function normalizeStrategyPreset(raw?: string): StrategyPresetId {
-  if (raw === 'local_only' || raw === 'balanced' || raw === 'custom') return raw;
+  if (raw === 'local_only' || raw === 'instant' || raw === 'balanced' || raw === 'custom') return raw;
   return 'balanced';
 }
 

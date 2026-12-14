@@ -1224,6 +1224,10 @@ func localCompressDeterministic(original string, countTokens TokenCounterFunc, r
 }
 
 func localCompressDeterministicWithPrecomputed(original string, countTokens TokenCounterFunc, requiredKeywords []string, preOrigTok int, hasPrecomputed bool, preSkipMask []bool, preFMEnd int, preJSONSpans [][2]int) (compressed string, origTok, compTok int, changed bool) {
+	return localCompressDeterministicCore(original, countTokens, requiredKeywords, preOrigTok, hasPrecomputed, preSkipMask, preFMEnd, preJSONSpans, true)
+}
+
+func localCompressDeterministicCore(original string, countTokens TokenCounterFunc, requiredKeywords []string, preOrigTok int, hasPrecomputed bool, preSkipMask []bool, preFMEnd int, preJSONSpans [][2]int, allowFastExit bool) (compressed string, origTok, compTok int, changed bool) {
 	counter := resolveTokenCounter(countTokens)
 	if hasPrecomputed {
 		origTok = preOrigTok
@@ -1235,6 +1239,17 @@ func localCompressDeterministicWithPrecomputed(original string, countTokens Toke
 		origTok = measured
 	}
 
+	if allowFastExit && original == "" {
+		return original, origTok, origTok, false
+	}
+	var feats TextFeatures
+	if allowFastExit {
+		feats = ScanTextFeatures(original)
+		if !feats.CanTriggerDeterministicLocal() {
+			return original, origTok, origTok, false
+		}
+	}
+
 	trimmed := strings.TrimSpace(original)
 	if trimmed == "" {
 		return original, origTok, origTok, false
@@ -1243,7 +1258,7 @@ func localCompressDeterministicWithPrecomputed(original string, countTokens Toke
 	// 1) Pure JSON fast-path: minify whitespace cleanly when valid, unless the
 	// document begins with a CommonMark 4-space/tab indented code block.
 	first, last := trimmed[0], trimmed[len(trimmed)-1]
-	if !hasMarkdownIndentedCodePrefix(firstNonBlankLine(original)) && ((first == '{' && last == '}') || (first == '[' && last == ']')) && json.Valid([]byte(trimmed)) {
+	if (!allowFastExit || feats.Mask&FeatJSONBrace != 0) && !hasMarkdownIndentedCodePrefix(firstNonBlankLine(original)) && ((first == '{' && last == '}') || (first == '[' && last == ']')) && json.Valid([]byte(trimmed)) {
 		var buf bytes.Buffer
 		if json.Compact(&buf, []byte(trimmed)) == nil {
 			cand := buf.String()
@@ -1263,8 +1278,10 @@ func localCompressDeterministicWithPrecomputed(original string, countTokens Toke
 	var mask []bool
 	if hasPrecomputed {
 		work, mask, _ = compactInlineJSONSpansFromPrecomputed(original, preSkipMask, preJSONSpans)
-	} else {
+	} else if !allowFastExit || feats.Mask&FeatJSONBrace != 0 {
 		work, mask, _ = compactInlineJSONSpansWithMask(original)
+	} else {
+		work = original
 	}
 	var fmEnd int
 	if mask == nil {
@@ -1478,22 +1495,32 @@ func localCompressDeterministicWithPrecomputed(original string, countTokens Toke
 		if len(trimmedLine) >= 2 && trimmedLine[0] == '|' && trimmedLine[len(trimmedLine)-1] == '|' {
 			lineText = compactMarkdownTableLine(lineText, lineMask)
 		} else {
-			if !wasPrevRawBlank {
+			if !wasPrevRawBlank && (!allowFastExit || feats.Mask&FeatMultiSpace != 0) {
 				shifted, shiftedMask := compactOverIndentedListLine(lineText, lineMask)
 				if shifted != lineText {
 					needsFullGuard = true
 				}
 				lineText, lineMask = shifted, shiftedMask
 			}
-			formatted := compactUnmaskedATXHeading(lineText, lineMask)
-			if len(formatted) != len(lineText) {
-				lineMask = lineMask[:len(formatted)]
+			formatted := lineText
+			if !allowFastExit || feats.Mask&FeatATXClosingHash != 0 {
+				formatted = compactUnmaskedATXHeading(lineText, lineMask)
+				if len(formatted) != len(lineText) {
+					lineMask = lineMask[:len(formatted)]
+				}
 			}
-			collapsed, collapsedMask := collapseUnmaskedInlineSpacesCore(formatted, lineMask, true, collapseMaskBuf)
-			if collapsed != formatted {
-				collapseMaskBuf = collapsedMask
+			collapsed := formatted
+			collapsedMask := lineMask
+			if !allowFastExit || feats.Mask&(FeatMultiSpace|FeatTrailingSpace|FeatTab|FeatNonASCII) != 0 {
+				collapsed, collapsedMask = collapseUnmaskedInlineSpacesCore(formatted, lineMask, true, collapseMaskBuf)
+				if collapsed != formatted {
+					collapseMaskBuf = collapsedMask
+				}
 			}
-			lineText, _, stripMaskBuf = stripUnmaskedBoilerplateCore(collapsed, collapsedMask, false, stripMaskBuf)
+			lineText = collapsed
+			if !allowFastExit || feats.Mask&(FeatASCIIBoilerplate|FeatNonASCII) != 0 {
+				lineText, _, stripMaskBuf = stripUnmaskedBoilerplateCore(collapsed, collapsedMask, false, stripMaskBuf)
+			}
 			if !needsFullGuard && lineText != collapsed {
 				if hasDigitNearBoilerplateEdit(collapsed, lineText) {
 					needsFullGuard = true
@@ -2302,14 +2329,29 @@ func localCompressToolResult(original string, countTokens TokenCounterFunc, requ
 	if err != nil || strings.TrimSpace(original) == "" {
 		return original, 0, 0, false
 	}
-	baseline := stripANSIBaselineForToolResult(original)
-	cleanedANSI := baseline
-	if strings.Contains(original, "\x1b]") {
-		cleanedANSI = localANSIEscapeRE.ReplaceAllString(localANSIOSCRE.ReplaceAllString(original, ""), "")
+	feats := ScanTextFeatures(original)
+	baseline := original
+	cleanedANSI := original
+	if feats.Mask&FeatANSI != 0 {
+		baseline = stripANSIBaselineForToolResult(original)
+		cleanedANSI = baseline
+		if strings.Contains(original, "\x1b]") {
+			cleanedANSI = localANSIEscapeRE.ReplaceAllString(localANSIOSCRE.ReplaceAllString(original, ""), "")
+		}
 	}
-	afterCR := resolveTerminalCRProgress(cleanedANSI)
-	withCR := compactEmbeddedJSONBlocks(afterCR)
-	enhanced := compactWideAlignedColumns(collapseRepeatedToolLines(compactDecorativeBannerLines(withCR)))
+	afterCR := cleanedANSI
+	if feats.Mask&FeatCR != 0 {
+		afterCR = resolveTerminalCRProgress(cleanedANSI)
+	}
+	withCR := afterCR
+	if feats.Mask&FeatJSONBrace != 0 && feats.LineCount > 1 {
+		withCR = compactEmbeddedJSONBlocks(afterCR)
+	}
+	bannerFree := withCR
+	if feats.Mask&FeatBannerPunct != 0 {
+		bannerFree = compactDecorativeBannerLines(withCR)
+	}
+	enhanced := compactWideAlignedColumns(collapseRepeatedToolLines(bannerFree))
 	if enhanced != withCR {
 		if cand, compTok, ok := tryToolResultCandidate(baseline, original, enhanced, counter, origTok, requiredKeywords); ok {
 			return cand, origTok, compTok, true

@@ -462,7 +462,7 @@ func TestAuditV2_DryRunLabInspectorAndStrategyPresets(t *testing.T) {
 	if err := json.Unmarshal(getCfgRec.Body.Bytes(), &cfgResp); err != nil {
 		t.Fatalf("decode /api/config: %v", err)
 	}
-	if cfgResp.Profiles["lab"]["strategy_preset"] != "local_only" || len(cfgResp.StrategyPresets) != 3 {
+	if cfgResp.Profiles["lab"]["strategy_preset"] != "local_only" || len(cfgResp.StrategyPresets) != 4 {
 		t.Fatalf("unexpected strategy presets config: %+v", cfgResp)
 	}
 

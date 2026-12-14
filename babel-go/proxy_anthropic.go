@@ -31,7 +31,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 		// Babel never alters the automatic prefix boundary.
 		if opts.skipCacheControl && hasCacheControl(payload) {
 			if sysVal, ok := payload["system"]; ok {
-				accumulateRawContentTokensWithEncoding(sysVal, opts.tokenEncoding, estOrig, estComp)
+				accumulateRawContentTokensWithContext(opts.ctx, sysVal, opts.tokenEncoding, estOrig, estComp)
 			}
 			if msgs, ok := payload["messages"].([]any); ok {
 				for _, m := range msgs {
@@ -39,7 +39,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 						return
 					}
 					if msgMap, ok := m.(map[string]any); ok {
-						accumulateRawContentTokensWithEncoding(msgMap["content"], opts.tokenEncoding, estOrig, estComp)
+						accumulateRawContentTokensWithContext(opts.ctx, msgMap["content"], opts.tokenEncoding, estOrig, estComp)
 					}
 				}
 			}
@@ -85,25 +85,29 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 		switch sysVal := payload["system"].(type) {
 		case string:
 			if messagesHasCache {
-				t := countProxyTokens(sysVal, opts.tokenEncoding)
+				t := countProxyTokensContext(opts.ctx, sysVal, opts.tokenEncoding)
 				*estOrig += t
 				*estComp += t
 			} else {
 				target := payload
-				appendProxyTextBlockWithEncoding(blocks, "system", sysVal, opts.tokenEncoding, nil, func(v string) { target["system"] = v }, estOrig, estComp)
+				prevLen := len(*blocks)
+				appendProxyTextBlockWithContext(opts.ctx, blocks, "system", sysVal, opts.tokenEncoding, nil, func(v string) { target["system"] = v }, estOrig, estComp)
+				setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("system"))
 			}
 		case []any:
 			for i, block := range sysVal {
 				if blockMap, ok := block.(map[string]any); ok && blockMap["type"] == "text" {
 					if txt, ok := blockMap["text"].(string); ok {
 						if messagesHasCache || i <= lastCachedSysIdx {
-							t := countProxyTokens(txt, opts.tokenEncoding)
+							t := countProxyTokensContext(opts.ctx, txt, opts.tokenEncoding)
 							*estOrig += t
 							*estComp += t
 							continue
 						}
 						target := blockMap
-						appendProxyTextBlockWithEncoding(blocks, "system", txt, opts.tokenEncoding, nil, func(v string) { target["text"] = v }, estOrig, estComp)
+						prevLen := len(*blocks)
+						appendProxyTextBlockWithContext(opts.ctx, blocks, "system", txt, opts.tokenEncoding, nil, func(v string) { target["text"] = v }, estOrig, estComp)
+						setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("system"), jsonIdxStep(i), jsonKeyStep("text"))
 					}
 				}
 			}
@@ -140,19 +144,21 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 							}
 						}
 					}
-					accumulateRawContentTokensWithEncoding(msgMap["content"], opts.tokenEncoding, estOrig, estComp)
+					accumulateRawContentTokensWithContext(opts.ctx, msgMap["content"], opts.tokenEncoding, estOrig, estComp)
 					continue
 				}
 				switch content := msgMap["content"].(type) {
 				case string:
 					if i <= lastCachedMsgIdx {
-						t := countProxyTokens(content, opts.tokenEncoding)
+						t := countProxyTokensContext(opts.ctx, content, opts.tokenEncoding)
 						*estOrig += t
 						*estComp += t
 						continue
 					}
 					target := msgMap
-					appendProxyTextBlockWithEncoding(blocks, "user", content, opts.tokenEncoding, nil, func(v string) { target["content"] = v }, estOrig, estComp)
+					prevLen := len(*blocks)
+					appendProxyTextBlockWithContext(opts.ctx, blocks, "user", content, opts.tokenEncoding, nil, func(v string) { target["content"] = v }, estOrig, estComp)
+					setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("messages"), jsonIdxStep(i), jsonKeyStep("content"))
 				case []any:
 					msgLevelCached := opts.skipCacheControl && hasCacheControl(msgMap)
 					lastCachedPartIdx := -1
@@ -172,13 +178,15 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 							case "text":
 								if txt, ok := partMap["text"].(string); ok {
 									if i < lastCachedMsgIdx || msgLevelCached || j <= lastCachedPartIdx {
-										t := countProxyTokens(txt, opts.tokenEncoding)
+										t := countProxyTokensContext(opts.ctx, txt, opts.tokenEncoding)
 										*estOrig += t
 										*estComp += t
 										continue
 									}
 									target := partMap
-									appendProxyTextBlockWithEncoding(blocks, "user", txt, opts.tokenEncoding, nil, func(v string) { target["text"] = v }, estOrig, estComp)
+									prevLen := len(*blocks)
+									appendProxyTextBlockWithContext(opts.ctx, blocks, "user", txt, opts.tokenEncoding, nil, func(v string) { target["text"] = v }, estOrig, estComp)
+									setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("messages"), jsonIdxStep(i), jsonKeyStep("content"), jsonIdxStep(j), jsonKeyStep("text"))
 								}
 							case "tool_result":
 								slotGroup++
@@ -195,13 +203,15 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 									switch tc := partMap["content"].(type) {
 									case string:
 										target := partMap
-										appendProxyToolResultBlockWithEpoch(blocks, toolTracker, tc, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { target["content"] = v }, estOrig, estComp)
+										prevLen := len(*blocks)
+										appendProxyToolResultBlockWithEpochContext(opts.ctx, blocks, toolTracker, tc, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { target["content"] = v }, estOrig, estComp)
+										setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("messages"), jsonIdxStep(i), jsonKeyStep("content"), jsonIdxStep(j), jsonKeyStep("content"))
 									case []any:
-										for _, sub := range tc {
+										for subIdx, sub := range tc {
 											if subMap, ok := sub.(map[string]any); ok && subMap["type"] == "text" {
 												if opts.skipCacheControl && hasCacheControl(subMap) {
 													t, _ := subMap["text"].(string)
-													tok := countProxyTokens(t, opts.tokenEncoding)
+													tok := countProxyTokensContext(opts.ctx, t, opts.tokenEncoding)
 													*estOrig += tok
 													*estComp += tok
 													toolTracker.record(t, turnNum, slotGroup, callID, toolName, "", -1)
@@ -209,13 +219,15 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 												}
 												if txt, ok := subMap["text"].(string); ok {
 													target := subMap
-													appendProxyToolResultBlockWithEpoch(blocks, toolTracker, txt, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { target["text"] = v }, estOrig, estComp)
+													prevLen := len(*blocks)
+													appendProxyToolResultBlockWithEpochContext(opts.ctx, blocks, toolTracker, txt, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { target["text"] = v }, estOrig, estComp)
+													setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("messages"), jsonIdxStep(i), jsonKeyStep("content"), jsonIdxStep(j), jsonKeyStep("content"), jsonIdxStep(subIdx), jsonKeyStep("text"))
 												}
 											}
 										}
 									}
 								} else {
-									accumulateRawContentTokensWithEncoding(partMap["content"], opts.tokenEncoding, estOrig, estComp)
+									accumulateRawContentTokensWithContext(opts.ctx, partMap["content"], opts.tokenEncoding, estOrig, estComp)
 									recordProtectedToolContentToTracker(toolTracker, partMap["content"], turnNum, slotGroup, callID, toolName)
 								}
 							}
@@ -223,7 +235,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 					}
 				}
 			}
-			toolTracker.resolveDuplicates(blocks, opts.tokenEncoding)
+			toolTracker.resolveDuplicatesContext(opts.ctx, blocks, opts.tokenEncoding)
 		}
 
 		if tools, ok := payload["tools"].([]any); ok {

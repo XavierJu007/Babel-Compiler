@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode"
 	"unicode/utf8"
 	"unsafe"
@@ -708,4 +710,92 @@ func countProxyTokens(text, encoding string) int {
 	default:
 		return estimateTokensBPE(text)
 	}
+}
+
+type requestTokenCacheCtxKey struct{}
+
+type requestTokenCacheKey struct {
+	encoding string
+	text     string
+}
+
+type requestTokenCacheEntry struct {
+	count TokenCount
+	err   error
+}
+
+type requestTokenCache struct {
+	mu      sync.Mutex
+	entries map[requestTokenCacheKey]requestTokenCacheEntry
+}
+
+func withRequestTokenCache(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Value(requestTokenCacheCtxKey{}).(*requestTokenCache); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, requestTokenCacheCtxKey{}, &requestTokenCache{
+		entries: make(map[requestTokenCacheKey]requestTokenCacheEntry, 16),
+	})
+}
+
+func requestTokenCacheFromContext(ctx context.Context) *requestTokenCache {
+	if ctx == nil {
+		return nil
+	}
+	c, _ := ctx.Value(requestTokenCacheCtxKey{}).(*requestTokenCache)
+	return c
+}
+
+// measureTokensContext reuses per-request token measurement results on ctx so repeated
+// inspections of the same (text, encoding) within a single request do not re-tokenize.
+func measureTokensContext(ctx context.Context, text, encoding string) (TokenCount, error) {
+	cache := requestTokenCacheFromContext(ctx)
+	if cache == nil {
+		return measureTokens(text, encoding)
+	}
+	started := time.Now()
+	norm := normalizeTokenEncoding(encoding)
+	key := requestTokenCacheKey{encoding: norm, text: text}
+
+	perfMetrics.tokenMeasurementsTotal.Add(1)
+	perfMetrics.tokenMeasurementBytesTotal.Add(uint64(len(text)))
+
+	cache.mu.Lock()
+	entry, ok := cache.entries[key]
+	cache.mu.Unlock()
+	if ok {
+		perfMetrics.tokenMeasurementsReusedTotal.Add(1)
+		perfMetrics.tokenMeasurementDurationUS.Add(uint64(time.Since(started).Microseconds()))
+		return entry.count, entry.err
+	}
+
+	cnt, err := measureTokens(text, encoding)
+
+	cache.mu.Lock()
+	if prev, exists := cache.entries[key]; exists {
+		cache.mu.Unlock()
+		perfMetrics.tokenMeasurementsReusedTotal.Add(1)
+		perfMetrics.tokenMeasurementDurationUS.Add(uint64(time.Since(started).Microseconds()))
+		return prev.count, prev.err
+	}
+	cache.entries[key] = requestTokenCacheEntry{count: cnt, err: err}
+	cache.mu.Unlock()
+
+	perfMetrics.tokenMeasurementUniqueBytesTotal.Add(uint64(len(text)))
+	perfMetrics.tokenMeasurementDurationUS.Add(uint64(time.Since(started).Microseconds()))
+	return cnt, err
+}
+
+func countProxyTokensContext(ctx context.Context, text, encoding string) int {
+	if requestTokenCacheFromContext(ctx) == nil {
+		return countProxyTokens(text, encoding)
+	}
+	cnt, err := measureTokensContext(ctx, text, encoding)
+	if err != nil {
+		return estimateTokensBPE(text)
+	}
+	return cnt.Tokens
 }

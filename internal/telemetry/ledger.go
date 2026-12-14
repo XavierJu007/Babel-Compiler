@@ -1,15 +1,18 @@
 package telemetry
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -433,22 +436,70 @@ type persistedLedgerDoc struct {
 	AcceptedCallIDs []AcceptedCallID              `json:"accepted_call_ids,omitempty"`
 }
 
+type cachedLedgerReportSlot struct {
+	rev      uint64
+	rangeKey string
+	start    int64
+	end      int64
+	report   LedgerReport
+}
+
+const maxCachedLedgerReports = 6
+
+func cloneLedgerReport(r LedgerReport) LedgerReport {
+	out := r
+	out.Points = slices.Clone(r.Points)
+	out.Breakdowns.ByClient = slices.Clone(r.Breakdowns.ByClient)
+	out.Breakdowns.ByUpstreamModel = slices.Clone(r.Breakdowns.ByUpstreamModel)
+	out.Breakdowns.ByStrategy = slices.Clone(r.Breakdowns.ByStrategy)
+	out.WhyNotCompressed = slices.Clone(r.WhyNotCompressed)
+	return out
+}
+
 // MemoryLedgerStore is the default zero-daemon in-memory + compact JSON LedgerStore.
 type MemoryLedgerStore struct {
-	mu               sync.RWMutex
-	entries          []LedgerEntry
-	modelCalls       []ModelCallEntry
-	callDedup        *boundedCallIDSet
-	compiles         []CompileLedgerEntry
-	rollups          map[int64]*LedgerRollupBucket // minute -> rolled-up evicted entries
-	maxEntries       int
-	maxModelCalls    int
-	maxDedupCallIDs  int
-	maxCompiles      int
-	retentionSeconds int64
-	dirty            bool
-	pendingEvents    int
-	seq              uint64
+	mu                   sync.RWMutex
+	entries              []LedgerEntry
+	modelCalls           []ModelCallEntry
+	callDedup            *boundedCallIDSet
+	compiles             []CompileLedgerEntry
+	rollups              map[int64]*LedgerRollupBucket // minute -> rolled-up evicted entries
+	maxEntries           int
+	maxModelCalls        int
+	maxDedupCallIDs      int
+	maxCompiles          int
+	retentionSeconds     int64
+	dirty                bool
+	pendingEvents        int
+	seq                  uint64
+	cacheRev             atomic.Uint64
+	totalsRecomputeCount atomic.Uint64
+	reportRecomputeCount atomic.Uint64
+	cachedTotalsValid    bool
+	cachedTotalsRev      uint64
+	cachedTotals         LedgerTotals
+	cachedReports        []cachedLedgerReportSlot
+}
+
+// Revision returns the monotonic mutation revision of the ledger store (PERF-07).
+func (s *MemoryLedgerStore) Revision() uint64 {
+	return s.cacheRev.Load()
+}
+
+// TotalsRecomputeCount returns the number of full TotalsStructSnapshot scans performed.
+func (s *MemoryLedgerStore) TotalsRecomputeCount() uint64 {
+	return s.totalsRecomputeCount.Load()
+}
+
+// ReportRecomputeCount returns the number of full QueryReport scans performed.
+func (s *MemoryLedgerStore) ReportRecomputeCount() uint64 {
+	return s.reportRecomputeCount.Load()
+}
+
+func (s *MemoryLedgerStore) bumpCacheRevisionLocked() {
+	s.cacheRev.Add(1)
+	s.cachedTotalsValid = false
+	s.cachedReports = nil
 }
 
 // NewMemoryLedgerStore creates a bounded ledger store with default retention (7d + 1h).
@@ -977,6 +1028,7 @@ func (s *MemoryLedgerStore) AppendRequest(evt RequestCompleted) error {
 	s.dirty = true
 	s.pendingEvents++
 	s.seq++
+	s.bumpCacheRevisionLocked()
 	s.mu.Unlock()
 	return nil
 }
@@ -1030,6 +1082,7 @@ func (s *MemoryLedgerStore) AppendModelCall(evt ModelCallCompleted) error {
 	s.dirty = true
 	s.pendingEvents++
 	s.seq++
+	s.bumpCacheRevisionLocked()
 	return nil
 }
 
@@ -1071,6 +1124,7 @@ func (s *MemoryLedgerStore) AppendCompile(evt CompileCompleted) error {
 	s.dirty = true
 	s.pendingEvents++
 	s.seq++
+	s.bumpCacheRevisionLocked()
 	s.mu.Unlock()
 	return nil
 }
@@ -1115,6 +1169,7 @@ func (s *MemoryLedgerStore) Reset() error {
 	s.dirty = false
 	s.pendingEvents = 0
 	s.seq++
+	s.bumpCacheRevisionLocked()
 	s.mu.Unlock()
 	return nil
 }
@@ -1307,6 +1362,17 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 		return LedgerReport{}, err
 	}
 
+	s.mu.RLock()
+	rev := s.cacheRev.Load()
+	for i := range s.cachedReports {
+		slot := &s.cachedReports[i]
+		if slot.rev == rev && slot.rangeKey == rangeKey && slot.start == start && slot.end == end {
+			cached := cloneLedgerReport(slot.report)
+			s.mu.RUnlock()
+			return cached, nil
+		}
+	}
+
 	report := LedgerReport{
 		Range:       rangeKey,
 		StepSeconds: stepSec,
@@ -1368,8 +1434,6 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 		sentProv, sentTok, sentHeur int64
 		modelSnapPricing, profEstPricing int64
 	)
-
-	s.mu.RLock()
 
 	// 1. Fold rolled-up evicted buckets in [start, end) so 7d totals, USD, and breakdowns never silently diverge.
 	for minute, rb := range s.rollups {
@@ -2049,6 +2113,38 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 		return report.WhyNotCompressed[i].Code < report.WhyNotCompressed[j].Code
 	})
 
+	s.reportRecomputeCount.Add(1)
+	s.mu.Lock()
+	if s.cacheRev.Load() == rev {
+		slot := cachedLedgerReportSlot{
+			rev:      rev,
+			rangeKey: rangeKey,
+			start:    start,
+			end:      end,
+			report:   cloneLedgerReport(report),
+		}
+		replaced := false
+		for i := range s.cachedReports {
+			if s.cachedReports[i].rev != rev {
+				s.cachedReports = s.cachedReports[:0]
+				break
+			}
+			if s.cachedReports[i].rangeKey == rangeKey && s.cachedReports[i].start == start && s.cachedReports[i].end == end {
+				s.cachedReports[i] = slot
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			if len(s.cachedReports) >= maxCachedLedgerReports {
+				copy(s.cachedReports, s.cachedReports[1:])
+				s.cachedReports = s.cachedReports[:len(s.cachedReports)-1]
+			}
+			s.cachedReports = append(s.cachedReports, slot)
+		}
+	}
+	s.mu.Unlock()
+
 	return report, nil
 }
 
@@ -2058,7 +2154,12 @@ func (s *MemoryLedgerStore) TotalsStructSnapshot() LedgerTotals {
 	var origProv, origTok, origHeur, sentProv, sentTok, sentHeur, modelSnap, profEst int64
 
 	s.mu.RLock()
-	defer s.mu.RUnlock()
+	rev := s.cacheRev.Load()
+	if s.cachedTotalsValid && s.cachedTotalsRev == rev {
+		cached := s.cachedTotals
+		s.mu.RUnlock()
+		return cached
+	}
 
 	for _, rb := range s.rollups {
 		if rb.ProxyRequests > 0 || rb.UnmeteredRequests > 0 || rb.FailedRequests > 0 || rb.CompilerCalls > 0 || rb.ValidatorCalls > 0 || rb.CompilerCostUSD > 0 || rb.ValidatorCostUSD > 0 {
@@ -2243,6 +2344,16 @@ func (s *MemoryLedgerStore) TotalsStructSnapshot() LedgerTotals {
 		out.PricingBasis = PricingBasisPartialUnknown
 		out.MeteringQuality.Pricing = PricingBasisPartialUnknown
 	}
+	s.mu.RUnlock()
+	s.totalsRecomputeCount.Add(1)
+
+	s.mu.Lock()
+	if s.cacheRev.Load() == rev {
+		s.cachedTotalsValid = true
+		s.cachedTotalsRev = rev
+		s.cachedTotals = out
+	}
+	s.mu.Unlock()
 	return out
 }
 
@@ -2284,10 +2395,13 @@ func (s *MemoryLedgerStore) SaveWithStatus(path string) (wrote bool, err error) 
 		s.mu.Unlock()
 		return false, nil
 	}
+	prunedAny := false
 	pruned := make([]LedgerEntry, 0, len(s.entries))
 	for _, e := range s.entries {
 		if e.UnixTS >= cutoff {
 			pruned = append(pruned, e)
+		} else {
+			prunedAny = true
 		}
 	}
 	s.entries = pruned
@@ -2296,6 +2410,8 @@ func (s *MemoryLedgerStore) SaveWithStatus(path string) (wrote bool, err error) 
 	for _, mc := range s.modelCalls {
 		if mc.UnixTS >= cutoff {
 			prunedCalls = append(prunedCalls, mc)
+		} else {
+			prunedAny = true
 		}
 	}
 	s.modelCalls = prunedCalls
@@ -2307,6 +2423,8 @@ func (s *MemoryLedgerStore) SaveWithStatus(path string) (wrote bool, err error) 
 	for _, c := range s.compiles {
 		if c.UnixTS >= cutoff {
 			prunedCompiles = append(prunedCompiles, c)
+		} else {
+			prunedAny = true
 		}
 	}
 	s.compiles = prunedCompiles
@@ -2314,6 +2432,7 @@ func (s *MemoryLedgerStore) SaveWithStatus(path string) (wrote bool, err error) 
 	for m := range s.rollups {
 		if m < cutoffMinute {
 			delete(s.rollups, m)
+			prunedAny = true
 		}
 	}
 	if len(s.rollups) > maxRollupMinutes {
@@ -2324,11 +2443,15 @@ func (s *MemoryLedgerStore) SaveWithStatus(path string) (wrote bool, err error) 
 		sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
 		for i := 0; i < len(keys)-maxRollupMinutes; i++ {
 			delete(s.rollups, keys[i])
+			prunedAny = true
 		}
+	}
+	if prunedAny {
+		s.bumpCacheRevisionLocked()
 	}
 
 	// A-P1-01: deep-copy every rollup bucket and all nested maps while holding s.mu.Lock()
-	// before releasing the mutex and calling json.Marshal(doc).
+	// before releasing the mutex and streaming JSON encoding to disk.
 	var rollupsOut map[string]LedgerRollupBucket
 	if len(s.rollups) > 0 {
 		rollupsOut = make(map[string]LedgerRollupBucket, len(s.rollups))
@@ -2351,10 +2474,6 @@ func (s *MemoryLedgerStore) SaveWithStatus(path string) (wrote bool, err error) 
 	snapSeq := s.seq
 	s.mu.Unlock()
 
-	data, err := json.Marshal(doc)
-	if err != nil {
-		return false, err
-	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return false, err
@@ -2365,11 +2484,17 @@ func (s *MemoryLedgerStore) SaveWithStatus(path string) (wrote bool, err error) 
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
-	if _, err := f.Write(data); err != nil {
+	if err := f.Chmod(0600); err != nil {
 		_ = f.Close()
 		return false, err
 	}
-	if err := f.Chmod(0600); err != nil {
+	bw := bufio.NewWriterSize(f, 64*1024)
+	enc := json.NewEncoder(bw)
+	if err := enc.Encode(doc); err != nil {
+		_ = f.Close()
+		return false, err
+	}
+	if err := bw.Flush(); err != nil {
 		_ = f.Close()
 		return false, err
 	}
@@ -2495,6 +2620,7 @@ func (s *MemoryLedgerStore) Load(path string) error {
 	s.dirty = false
 	s.pendingEvents = 0
 	s.seq++
+	s.bumpCacheRevisionLocked()
 	s.mu.Unlock()
 	return nil
 }

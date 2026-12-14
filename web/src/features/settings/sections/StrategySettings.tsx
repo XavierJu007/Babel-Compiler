@@ -40,7 +40,7 @@ export default function StrategySettings({
         />
       </div>
 
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-3" role="radiogroup" aria-label="压缩策略预设">
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4" role="radiogroup" aria-label="压缩策略预设">
         {STRATEGY_PRESET_CARDS.map((card) => {
           const selected = strategyPreset === card.id;
           return (

@@ -24,11 +24,21 @@ import (
 	"github.com/XavierJu007/Babel-Compiler/internal/telemetry"
 )
 
+const proxyStreamBufSize = 4096
+
 var proxyStreamBufPool = sync.Pool{
 	New: func() any {
-		b := make([]byte, 4096)
+		b := make([]byte, proxyStreamBufSize)
 		return &b
 	},
+}
+
+func putProxyStreamBuf(bufPtr *[]byte) {
+	if bufPtr == nil || cap(*bufPtr) != proxyStreamBufSize {
+		return
+	}
+	*bufPtr = (*bufPtr)[:proxyStreamBufSize]
+	proxyStreamBufPool.Put(bufPtr)
 }
 
 const (
@@ -667,6 +677,25 @@ func buildSessionMetricsFallbackROI(p Profile) map[string]any {
 	}
 }
 
+// buildProxyROISummaries computes roi, session_roi, and ledger_roi while sampling
+// costLedger.TotalsStructSnapshot() and sessionLedger.TotalsStructSnapshot() at most ONCE each (PERF-07).
+func buildProxyROISummaries(p Profile) (roi, sessionROI, ledgerROI map[string]any) {
+	lt := costLedger.TotalsStructSnapshot()
+	ledgerROI = buildROIMapFromLedgerTotals("ledger", lt, p)
+	if sessionLedger != nil {
+		st := sessionLedger.TotalsStructSnapshot()
+		sessionROI = buildROIMapFromLedgerTotals("session", st, p)
+	} else {
+		sessionROI = buildSessionMetricsFallbackROI(p)
+	}
+	if lt.HasData {
+		roi = ledgerROI
+	} else {
+		roi = sessionROI
+	}
+	return roi, sessionROI, ledgerROI
+}
+
 // proxySessionROISummaryForProfile returns strictly process-lifetime ROI from sessionLedger (A-P1-03).
 // When sessionLedger is initialized, it is authoritative even when live activity is zero —
 // legacy metrics fallback is used ONLY when sessionLedger is nil (unavailable).
@@ -685,11 +714,8 @@ func proxyLedgerROISummaryForProfile(p Profile) map[string]any {
 
 // proxyROISummaryForProfile returns the backwards-compatible roi summary with explicit scope tagging.
 func proxyROISummaryForProfile(p Profile) map[string]any {
-	lt := costLedger.TotalsStructSnapshot()
-	if lt.HasData {
-		return buildROIMapFromLedgerTotals("ledger", lt, p)
-	}
-	return proxySessionROISummaryForProfile(p)
+	roi, _, _ := buildProxyROISummaries(p)
+	return roi
 }
 
 type modelPricing struct {
@@ -886,6 +912,14 @@ func sseLineLimit(buf, next []byte) int {
 	return maxSSELineBytes
 }
 
+type sseInspectResult struct {
+	usage       proxyUpstreamUsage
+	usageFinal  bool
+	terminal    bool
+	isError     bool
+	decodedJSON bool
+}
+
 // sseUsageSampler incrementally scans SSE event blocks without truncating JSON
 // across Read() chunk boundaries and keeps memory strictly bounded.
 type sseUsageSampler struct {
@@ -900,8 +934,28 @@ type sseUsageSampler struct {
 	sawEvents     bool
 	sawTerminal   bool
 	usage         proxyUpstreamUsage
+	decodeCount   uint64
+	inspectEvent  func(eventName string, dataLine []byte) sseInspectResult
 	parse         func(line []byte) (proxyUpstreamUsage, bool)
 	checkEvent    func(eventName string, dataLine []byte) (terminal bool, isError bool)
+}
+
+func (s *sseUsageSampler) DecodeCount() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.decodeCount
+}
+
+func sseEventNameIsError(eventName string) bool {
+	return strings.EqualFold(eventName, "error") ||
+		strings.EqualFold(eventName, "response.failed") ||
+		strings.EqualFold(eventName, "response.incomplete")
+}
+
+func isRawJSONNonEmptyError(errRaw json.RawMessage) bool {
+	errVal := bytes.TrimSpace(errRaw)
+	return len(errVal) > 0 && !bytes.Equal(errVal, []byte("null")) && !bytes.Equal(errVal, []byte("false")) && !bytes.Equal(errVal, []byte(`""`))
 }
 
 func (s *sseUsageSampler) resetLineBuf() {
@@ -916,14 +970,23 @@ func (s *sseUsageSampler) preserveEventError() {
 	if s.eventName != "" || s.hasData {
 		s.sawEvents = true
 	}
-	if !s.hasError && isSSEErrorEvent(s.eventName, nil) {
+	if !s.hasError && sseEventNameIsError(s.eventName) {
 		s.hasError = true
 	}
-	if s.checkEvent != nil && s.eventName != "" {
-		if term, errEv := s.checkEvent(s.eventName, nil); errEv {
-			s.hasError = true
-		} else if term {
-			s.sawTerminal = true
+	if s.eventName != "" {
+		if s.inspectEvent != nil {
+			res := s.inspectEvent(s.eventName, nil)
+			if res.isError {
+				s.hasError = true
+			} else if res.terminal {
+				s.sawTerminal = true
+			}
+		} else if s.checkEvent != nil {
+			if term, errEv := s.checkEvent(s.eventName, nil); errEv {
+				s.hasError = true
+			} else if term {
+				s.sawTerminal = true
+			}
 		}
 	}
 }
@@ -1017,9 +1080,39 @@ func (s *sseUsageSampler) dispatchEvent() {
 		return
 	}
 	s.sawEvents = true
+	perfMetrics.sseEventsTotal.Add(1)
 	var dataLine []byte
 	if s.hasData {
 		dataLine = s.dataBuf
+	}
+	if s.inspectEvent != nil {
+		var res sseInspectResult
+		if sseEventNameIsError(s.eventName) {
+			res.isError = true
+		} else {
+			res = s.inspectEvent(s.eventName, dataLine)
+		}
+		if res.decodedJSON {
+			s.decodeCount++
+			perfMetrics.sseJSONDecodesTotal.Add(1)
+		} else {
+			perfMetrics.sseTextDeltasSkippedTotal.Add(1)
+		}
+		if res.isError {
+			s.hasError = true
+		} else if res.terminal {
+			s.sawTerminal = true
+		}
+		if !s.done {
+			if res.usage.PromptTokens > 0 {
+				s.usage = res.usage
+			}
+			if res.usageFinal {
+				s.done = true
+			}
+		}
+		s.resetEventBuf()
+		return
 	}
 	if !s.hasError && isSSEErrorEvent(s.eventName, dataLine) {
 		s.hasError = true
@@ -1032,7 +1125,7 @@ func (s *sseUsageSampler) dispatchEvent() {
 			s.sawTerminal = true
 		}
 	}
-	if !s.done && len(dataLine) > 0 {
+	if !s.done && len(dataLine) > 0 && s.parse != nil {
 		if u, stop := s.parse(dataLine); u.PromptTokens > 0 {
 			s.usage = u
 			if stop {
@@ -1184,52 +1277,38 @@ func parseSSEDataPayload(line []byte) []byte {
 
 func newOpenAISSEUsageSampler() *sseUsageSampler {
 	return &sseUsageSampler{
-		checkEvent: func(_ string, dataLine []byte) (terminal bool, isError bool) {
+		inspectEvent: func(eventName string, dataLine []byte) sseInspectResult {
+			if sseEventNameIsError(eventName) {
+				return sseInspectResult{isError: true}
+			}
 			if len(dataLine) == 0 {
-				return false, false
+				return sseInspectResult{}
 			}
 			trimmed := bytes.TrimSpace(dataLine)
 			if bytes.HasPrefix(trimmed, []byte("data:")) {
 				val := bytes.TrimSpace(trimmed[len("data:"):])
 				if bytes.Equal(val, []byte("[DONE]")) {
-					return true, false
+					return sseInspectResult{terminal: true}
 				}
 			}
-			if !bytes.Contains(dataLine, []byte("finish_reason")) {
-				return false, false
+			hasErrHint := bytes.Contains(dataLine, []byte(`"error"`)) ||
+				bytes.Contains(dataLine, []byte(`"response.failed"`)) ||
+				bytes.Contains(dataLine, []byte(`"response.incomplete"`))
+			hasFinishHint := bytes.Contains(dataLine, []byte("finish_reason"))
+			hasUsageHint := bytes.Contains(dataLine, []byte("prompt_tokens"))
+			if !hasErrHint && !hasFinishHint && !hasUsageHint {
+				return sseInspectResult{}
 			}
 			payload := parseSSEDataPayload(dataLine)
 			if payload == nil {
-				return false, false
+				return sseInspectResult{}
 			}
 			var chunk struct {
+				Type    string          `json:"type"`
+				Error   json.RawMessage `json:"error"`
 				Choices []struct {
 					FinishReason string `json:"finish_reason"`
 				} `json:"choices"`
-			}
-			if json.Unmarshal(payload, &chunk) != nil {
-				return false, false
-			}
-			for _, ch := range chunk.Choices {
-				fr := strings.TrimSpace(ch.FinishReason)
-				if strings.EqualFold(fr, "error") {
-					return false, true
-				}
-				if fr != "" {
-					terminal = true
-				}
-			}
-			return terminal, false
-		},
-		parse: func(line []byte) (proxyUpstreamUsage, bool) {
-			if !bytes.Contains(line, []byte("prompt_tokens")) {
-				return proxyUpstreamUsage{}, false
-			}
-			payload := parseSSEDataPayload(line)
-			if payload == nil {
-				return proxyUpstreamUsage{}, false
-			}
-			var chunk struct {
 				Usage struct {
 					PromptTokens        int `json:"prompt_tokens"`
 					PromptTokensDetails struct {
@@ -1237,75 +1316,65 @@ func newOpenAISSEUsageSampler() *sseUsageSampler {
 					} `json:"prompt_tokens_details"`
 				} `json:"usage"`
 			}
-			if json.Unmarshal(payload, &chunk) == nil && chunk.Usage.PromptTokens > 0 {
-				return proxyUpstreamUsage{
+			if json.Unmarshal(payload, &chunk) != nil {
+				return sseInspectResult{decodedJSON: true}
+			}
+			res := sseInspectResult{decodedJSON: true}
+			if chunk.Type == "error" || chunk.Type == "response.failed" || chunk.Type == "response.incomplete" || isRawJSONNonEmptyError(chunk.Error) {
+				res.isError = true
+				return res
+			}
+			for _, ch := range chunk.Choices {
+				fr := strings.TrimSpace(ch.FinishReason)
+				if strings.EqualFold(fr, "error") {
+					res.isError = true
+					return res
+				}
+				if fr != "" {
+					res.terminal = true
+				}
+			}
+			if chunk.Usage.PromptTokens > 0 {
+				res.usage = proxyUpstreamUsage{
 					PromptTokens: chunk.Usage.PromptTokens,
 					CachedTokens: chunk.Usage.PromptTokensDetails.CachedTokens,
-				}, false
+				}
 			}
-			return proxyUpstreamUsage{}, false
+			return res
 		},
 	}
 }
 
 func newOpenAIResponsesSSEUsageSampler() *sseUsageSampler {
 	return &sseUsageSampler{
-		checkEvent: func(eventName string, dataLine []byte) (terminal bool, isError bool) {
+		inspectEvent: func(eventName string, dataLine []byte) sseInspectResult {
 			evLower := strings.ToLower(strings.TrimSpace(eventName))
-			if evLower == "response.failed" || evLower == "response.incomplete" {
-				return false, true
+			if evLower == "response.failed" || evLower == "response.incomplete" || evLower == "error" {
+				return sseInspectResult{isError: true}
 			}
+			isCompletedName := evLower == "response.completed" || evLower == "response.done"
 			if len(dataLine) == 0 {
-				return evLower == "response.completed" || evLower == "response.done", false
+				return sseInspectResult{terminal: isCompletedName}
 			}
-			if evLower != "response.completed" && evLower != "response.done" &&
+			if !isCompletedName &&
 				!bytes.Contains(dataLine, []byte("response.completed")) &&
 				!bytes.Contains(dataLine, []byte("response.done")) &&
 				!bytes.Contains(dataLine, []byte("response.failed")) &&
-				!bytes.Contains(dataLine, []byte("response.incomplete")) {
-				return false, false
+				!bytes.Contains(dataLine, []byte("response.incomplete")) &&
+				!bytes.Contains(dataLine, []byte("input_tokens")) &&
+				!bytes.Contains(dataLine, []byte(`"error"`)) {
+				return sseInspectResult{}
 			}
 			payload := parseSSEDataPayload(dataLine)
 			if payload == nil {
-				return evLower == "response.completed" || evLower == "response.done", false
+				return sseInspectResult{terminal: isCompletedName}
 			}
 			var evt struct {
-				Type     string `json:"type"`
+				Type     string          `json:"type"`
+				Error    json.RawMessage `json:"error"`
 				Response struct {
 					Status string `json:"status"`
-				} `json:"response"`
-			}
-			if json.Unmarshal(payload, &evt) != nil {
-				return evLower == "response.completed" || evLower == "response.done", false
-			}
-			tLower := strings.ToLower(strings.TrimSpace(evt.Type))
-			if tLower == "" {
-				tLower = evLower
-			}
-			switch tLower {
-			case "response.failed", "response.incomplete":
-				return false, true
-			case "response.completed", "response.done":
-				status := strings.ToLower(strings.TrimSpace(evt.Response.Status))
-				if status == "failed" || status == "incomplete" {
-					return false, true
-				}
-				return true, false
-			}
-			return false, false
-		},
-		parse: func(line []byte) (proxyUpstreamUsage, bool) {
-			if !bytes.Contains(line, []byte("input_tokens")) {
-				return proxyUpstreamUsage{}, false
-			}
-			payload := parseSSEDataPayload(line)
-			if payload == nil {
-				return proxyUpstreamUsage{}, false
-			}
-			var evt struct {
-				Type     string `json:"type"`
-				Response struct {
-					Usage struct {
+					Usage  struct {
 						InputTokens        int `json:"input_tokens"`
 						InputTokensDetails struct {
 							CachedTokens int `json:"cached_tokens"`
@@ -1319,76 +1388,79 @@ func newOpenAIResponsesSSEUsageSampler() *sseUsageSampler {
 					} `json:"input_tokens_details"`
 				} `json:"usage"`
 			}
-			if json.Unmarshal(payload, &evt) == nil {
-				if evt.Response.Usage.InputTokens > 0 {
-					return proxyUpstreamUsage{
-						PromptTokens: evt.Response.Usage.InputTokens,
-						CachedTokens: evt.Response.Usage.InputTokensDetails.CachedTokens,
-					}, evt.Type == "response.completed" || evt.Type == "response.done"
-				}
-				if evt.Usage.InputTokens > 0 {
-					return proxyUpstreamUsage{
-						PromptTokens: evt.Usage.InputTokens,
-						CachedTokens: evt.Usage.InputTokensDetails.CachedTokens,
-					}, evt.Type == "response.completed" || evt.Type == "response.done"
-				}
+			if json.Unmarshal(payload, &evt) != nil {
+				return sseInspectResult{terminal: isCompletedName, decodedJSON: true}
 			}
-			return proxyUpstreamUsage{}, false
+			res := sseInspectResult{decodedJSON: true}
+			if evt.Type == "error" || isRawJSONNonEmptyError(evt.Error) {
+				res.isError = true
+				return res
+			}
+			tLower := strings.ToLower(strings.TrimSpace(evt.Type))
+			if tLower == "" {
+				tLower = evLower
+			}
+			switch tLower {
+			case "response.failed", "response.incomplete":
+				res.isError = true
+				return res
+			case "response.completed", "response.done":
+				status := strings.ToLower(strings.TrimSpace(evt.Response.Status))
+				if status == "failed" || status == "incomplete" {
+					res.isError = true
+					return res
+				}
+				res.terminal = true
+			}
+			completedType := evt.Type == "response.completed" || evt.Type == "response.done"
+			if evt.Response.Usage.InputTokens > 0 {
+				res.usage = proxyUpstreamUsage{
+					PromptTokens: evt.Response.Usage.InputTokens,
+					CachedTokens: evt.Response.Usage.InputTokensDetails.CachedTokens,
+				}
+				res.usageFinal = completedType
+			} else if evt.Usage.InputTokens > 0 {
+				res.usage = proxyUpstreamUsage{
+					PromptTokens: evt.Usage.InputTokens,
+					CachedTokens: evt.Usage.InputTokensDetails.CachedTokens,
+				}
+				res.usageFinal = completedType
+			}
+			return res
 		},
 	}
 }
 
 func newAnthropicSSEUsageSampler() *sseUsageSampler {
 	return &sseUsageSampler{
-		checkEvent: func(eventName string, dataLine []byte) (terminal bool, isError bool) {
+		inspectEvent: func(eventName string, dataLine []byte) sseInspectResult {
 			evLower := strings.ToLower(strings.TrimSpace(eventName))
+			if evLower == "error" {
+				return sseInspectResult{isError: true}
+			}
 			if evLower == "message_stop" {
-				return true, false
+				return sseInspectResult{terminal: true, usageFinal: true}
 			}
 			if len(dataLine) == 0 {
-				return false, false
+				return sseInspectResult{}
 			}
-			if !bytes.Contains(dataLine, []byte("message_stop")) &&
-				!bytes.Contains(dataLine, []byte("stop_reason")) {
-				return false, false
+			if !bytes.Contains(dataLine, []byte("message_start")) &&
+				!bytes.Contains(dataLine, []byte("message_delta")) &&
+				!bytes.Contains(dataLine, []byte("message_stop")) &&
+				!bytes.Contains(dataLine, []byte("stop_reason")) &&
+				!bytes.Contains(dataLine, []byte(`"error"`)) {
+				return sseInspectResult{}
 			}
 			payload := parseSSEDataPayload(dataLine)
 			if payload == nil {
-				return false, false
+				return sseInspectResult{}
 			}
 			var evt struct {
-				Type  string `json:"type"`
+				Type  string          `json:"type"`
+				Error json.RawMessage `json:"error"`
 				Delta struct {
 					StopReason string `json:"stop_reason"`
 				} `json:"delta"`
-			}
-			if json.Unmarshal(payload, &evt) != nil {
-				return false, false
-			}
-			tLower := strings.ToLower(strings.TrimSpace(evt.Type))
-			if tLower == "" {
-				tLower = evLower
-			}
-			if tLower == "message_stop" {
-				return true, false
-			}
-			if tLower == "message_delta" && strings.TrimSpace(evt.Delta.StopReason) != "" {
-				return true, false
-			}
-			return false, false
-		},
-		parse: func(line []byte) (proxyUpstreamUsage, bool) {
-			if !bytes.Contains(line, []byte("message_start")) &&
-				!bytes.Contains(line, []byte("message_delta")) &&
-				!bytes.Contains(line, []byte("message_stop")) {
-				return proxyUpstreamUsage{}, false
-			}
-			payload := parseSSEDataPayload(line)
-			if payload == nil {
-				return proxyUpstreamUsage{}, false
-			}
-			var evt struct {
-				Type    string `json:"type"`
 				Message struct {
 					Usage struct {
 						InputTokens              int `json:"input_tokens"`
@@ -1403,31 +1475,48 @@ func newAnthropicSSEUsageSampler() *sseUsageSampler {
 				} `json:"usage"`
 			}
 			if json.Unmarshal(payload, &evt) != nil {
-				return proxyUpstreamUsage{}, false
+				return sseInspectResult{decodedJSON: true}
 			}
-			switch evt.Type {
+			res := sseInspectResult{decodedJSON: true}
+			if evt.Type == "error" || isRawJSONNonEmptyError(evt.Error) {
+				res.isError = true
+				return res
+			}
+			tLower := strings.ToLower(strings.TrimSpace(evt.Type))
+			if tLower == "" {
+				tLower = evLower
+			}
+			switch tLower {
 			case "message_stop":
-				return proxyUpstreamUsage{}, true
+				res.terminal = true
+				res.usageFinal = true
 			case "message_start":
 				u := evt.Message.Usage
-				out := proxyUpstreamUsage{
-					PromptTokens:        u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens,
-					CachedTokens:        u.CacheReadInputTokens,
-					CacheCreationTokens: u.CacheCreationInputTokens,
+				tot := u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens
+				if tot > 0 {
+					res.usage = proxyUpstreamUsage{
+						PromptTokens:        tot,
+						CachedTokens:        u.CacheReadInputTokens,
+						CacheCreationTokens: u.CacheCreationInputTokens,
+					}
+					res.usageFinal = true
 				}
-				return out, out.PromptTokens > 0
 			case "message_delta":
-				u := evt.Usage
-				out := proxyUpstreamUsage{
-					PromptTokens:        u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens,
-					CachedTokens:        u.CacheReadInputTokens,
-					CacheCreationTokens: u.CacheCreationInputTokens,
+				if strings.TrimSpace(evt.Delta.StopReason) != "" {
+					res.terminal = true
 				}
-				if out.PromptTokens > 0 {
-					return out, true
+				u := evt.Usage
+				tot := u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens
+				if tot > 0 {
+					res.usage = proxyUpstreamUsage{
+						PromptTokens:        tot,
+						CachedTokens:        u.CacheReadInputTokens,
+						CacheCreationTokens: u.CacheCreationInputTokens,
+					}
+					res.usageFinal = true
 				}
 			}
-			return proxyUpstreamUsage{}, false
+			return res
 		},
 	}
 }
@@ -1870,7 +1959,7 @@ func copyProxyBodyWithWriteDeadline(w http.ResponseWriter, src io.Reader, captur
 	pw := newProxyDeadlineWriter(w, writeTimeout)
 	defer pw.Clear()
 	bufPtr := proxyStreamBufPool.Get().(*[]byte)
-	defer proxyStreamBufPool.Put(bufPtr)
+	defer putProxyStreamBuf(bufPtr)
 	buf := *bufPtr
 	for {
 		n, readErr := src.Read(buf)
@@ -2123,7 +2212,7 @@ func streamPassthroughBodyWithPrefixAndOutcome(w http.ResponseWriter, r *http.Re
 			return resp.StatusCode, 0
 		}
 		bufPtr := proxyStreamBufPool.Get().(*[]byte)
-		defer proxyStreamBufPool.Put(bufPtr)
+		defer putProxyStreamBuf(bufPtr)
 		buf := *bufPtr
 		for {
 			n, readErr := respBody.Read(buf)
