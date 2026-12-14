@@ -1,6 +1,15 @@
-# Babel-Compiler Release Notes & Upgrade Guide (`v2.1.0`)
+# Babel-Compiler Release Notes & Upgrade Guide (`v2.2.0`)
 
-> **Release status**: `VERSION` is **`v2.1.0`**. See `.github/RELEASE_NOTES.md` for the published release summary and binary download table.
+> **Release status**: `VERSION` is **`v2.2.0`**. See `.github/RELEASE_NOTES.md` for the published release summary and binary download table.
+
+---
+
+## 0. What's New in `v2.2.0` / `v2.2.0` 核心更新
+
+- **O(1) Ledger Totals & Compact RequestID Index**: Added `totalsAccumulatorState` incremental counters (with consistent Live / Dry-Run rollup parity) and lightweight integer-slice `QueryByRequestID` lookup (`114.5 ns/op` totals, `558.6 ns/op` 200K RequestID lookup).
+- **Cross-Turn Context & Tool Schema Artifact Caches + Raw-Span JSON Splice**: Added bounded `contextArtifactCache` (64KB cap), `toolRawTokenCache` / `toolSchemaPruneCache` (512KB cap, `cache_control` isolation), `verifiedAdoptionCache`, streaming zero-alloc `makeCacheKey`, and `patchJSONRawBodyWithSpans`.
+- **Deferred Warmup ROI, Instant Revalidation & Dynamic Stage Budget**: Deferred warmup adoption USD attribution strictly to upstream 2xx completion (`finalizeTelemetry`), added background validation-only recovery for `Instant` preset when `validationCache` expires while a compiled candidate remains cached, and wired `estimateDynamicStageBudget` with 150ms validation floor (`X-Babel-Status: budget_timeout` preserved).
+- **SSE & Proxy Observability Accuracy**: Separated raw `first_chunk_latency_ms` from non-comment content `ttft_latency_ms` and reduced Gemini SSE usage parsing to single JSON unmarshal per event.
 
 ---
 
