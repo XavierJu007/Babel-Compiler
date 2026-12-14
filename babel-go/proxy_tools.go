@@ -1518,8 +1518,19 @@ func measurePrunedToolsDetailsWithOptions(tools []any, cloneFirst, skipCacheCont
 }
 
 func measurePrunedToolsDetailsWithContext(ctx context.Context, tools []any, cloneFirst, skipCacheControl, compactDescs bool, encoding string, wantJSON bool) (origTokens int, savedTokens int, beforeJSON string, afterJSON string, ok bool) {
-	if len(tools) == 0 {
+	origTokens, savedTokens, beforeJSON, afterRaw, _, ok := measurePrunedToolsArtifactWithContext(ctx, tools, cloneFirst, skipCacheControl, compactDescs, encoding, wantJSON)
+	if !ok {
 		return 0, 0, "", "", false
+	}
+	if !wantJSON {
+		return origTokens, savedTokens, "", "", true
+	}
+	return origTokens, savedTokens, beforeJSON, string(afterRaw), true
+}
+
+func measurePrunedToolsArtifactWithContext(ctx context.Context, tools []any, cloneFirst, skipCacheControl, compactDescs bool, encoding string, wantBeforeJSON bool) (origTokens int, savedTokens int, beforeJSON string, afterRaw []byte, prunedTools []any, ok bool) {
+	if len(tools) == 0 {
+		return 0, 0, "", nil, nil, false
 	}
 	startIdx := 0
 	if skipCacheControl {
@@ -1536,14 +1547,14 @@ func measurePrunedToolsDetailsWithContext(ctx context.Context, tools []any, clon
 		}
 	}
 	if len(modified) == 0 {
-		return 0, 0, "", "", false
+		return 0, 0, "", nil, nil, false
 	}
 	// R4-P2-14: Always measure original & candidate token counts over the FULL tools slice,
-	// strictly independent of wantJSON, so enabling/suppressing diagnostic logging never shifts
+	// strictly independent of wantBeforeJSON, so enabling/suppressing diagnostic logging never shifts
 	// the request denominator (estOrigTotal / X-Babel-Request-Original-Tokens).
 	beforeRaw, beforeErr := marshalProxyValue(tools)
 	if beforeErr != nil {
-		return 0, 0, "", "", false
+		return 0, 0, "", nil, nil, false
 	}
 	cloned := make([]any, len(tools))
 	copy(cloned, tools)
@@ -1552,23 +1563,21 @@ func measurePrunedToolsDetailsWithContext(ctx context.Context, tools []any, clon
 	}
 	afterRaw, afterErr := marshalProxyValue(cloned)
 	if afterErr != nil {
-		return 0, 0, "", "", false
+		return 0, 0, "", nil, nil, false
 	}
-	beforeStr := string(beforeRaw)
-	afterStr := string(afterRaw)
-	beforeTok := countProxyTokensContext(ctx, beforeStr, encoding)
-	afterTok := countProxyTokensContext(ctx, afterStr, encoding)
+	beforeTok := countProxyTokensContext(ctx, string(beforeRaw), encoding)
+	afterTok := countProxyTokensContext(ctx, string(afterRaw), encoding)
 	savedTok := beforeTok - afterTok
 	if savedTok <= 0 {
-		return 0, 0, "", "", false
+		return 0, 0, "", nil, nil, false
 	}
 	if !cloneFirst {
 		copy(tools, cloned)
 	}
-	if !wantJSON {
-		return beforeTok, savedTok, "", "", true
+	if wantBeforeJSON {
+		beforeJSON = string(beforeRaw)
 	}
-	return beforeTok, savedTok, beforeStr, afterStr, true
+	return beforeTok, savedTok, beforeJSON, afterRaw, cloned, true
 }
 
 func compactUnprotectedToolSchemas(protocol string, payload map[string]any, skipCacheControl bool) (int, bool) {

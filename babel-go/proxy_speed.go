@@ -1253,7 +1253,8 @@ func executeWarmupTargetContext(ctx context.Context, job shadowWarmupJob, target
 	elapsed := time.Since(startedAt)
 
 	if errors.Is(err, errProxyCompileQueueTimeout) {
-		warmupEconomics.RecordResult(targetKey, false, int(wuTracker.compilerIn.Load()+wuTracker.compilerOut.Load()+wuTracker.validatorIn.Load()+wuTracker.validatorOut.Load()))
+		wuObs := wuTracker.snapshotObservations()
+		warmupEconomics.RecordResultWithCost(targetKey, false, int(wuTracker.compilerIn.Load()+wuTracker.compilerOut.Load()+wuTracker.validatorIn.Load()+wuTracker.validatorOut.Load()), wuObs.compilerCostUSD, wuObs.validatorCostUSD)
 		cb.ReleaseProbe(probeID)
 		if trackLimiter {
 			warmupLimiter.RecordBackpressure(compilerErrTimeout)
@@ -1262,9 +1263,10 @@ func executeWarmupTargetContext(ctx context.Context, job shadowWarmupJob, target
 	}
 
 	kind := classifyCompilerError(err, execCtx.Err())
+	wuObs := wuTracker.snapshotObservations()
 	invested := int(wuTracker.compilerIn.Load() + wuTracker.compilerOut.Load() + wuTracker.validatorIn.Load() + wuTracker.validatorOut.Load())
 	warmupSucceeded := err == nil && res.Validation.Status == "passed" && res.Stats.CompiledTokens > 0 && res.Stats.CompiledTokens < res.Stats.OriginalTokens
-	warmupEconomics.RecordResult(targetKey, warmupSucceeded, invested)
+	warmupEconomics.RecordResultWithCost(targetKey, warmupSucceeded, invested, wuObs.compilerCostUSD, wuObs.validatorCostUSD)
 	storeNegative := func() {
 		if res.Stats.OriginalTokens > 0 && res.Stats.CompiledTokens >= res.Stats.OriginalTokens {
 			negativeCache.Put(negativeCacheKeyFromCandidateKey(targetKey, target.TokenEncoding), proxyNegativeCacheTTL)

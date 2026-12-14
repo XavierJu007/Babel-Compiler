@@ -777,7 +777,6 @@ func measureTokensContext(ctx context.Context, text, encoding string) (TokenCoun
 	cache.mu.Lock()
 	if prev, exists := cache.entries[key]; exists {
 		cache.mu.Unlock()
-		perfMetrics.tokenMeasurementsReusedTotal.Add(1)
 		perfMetrics.tokenMeasurementDurationUS.Add(uint64(time.Since(started).Microseconds()))
 		return prev.count, prev.err
 	}

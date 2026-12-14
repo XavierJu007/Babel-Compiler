@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 var cachePersistMutex sync.Mutex
@@ -98,6 +99,8 @@ func clearAllRuntimeCaches() int {
 	validationCache.Reset()
 	negativeCache.Reset()
 	resetWarmupAdmissionCache()
+	resetContextArtifactCache()
+	resetToolSchemaArtifactCache()
 	saveDiskCache()
 	if !proxyValidationCachePersist {
 		if _, err := os.Stat(validationCacheFilePath()); err == nil {
@@ -432,6 +435,107 @@ const emptyStringSHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca4959
 
 var composedCompilerPromptSHA256 = sha256Hex(composedCompilerPrompt)
 
+const jsonHexDigits = "0123456789abcdef"
+
+func sha256StringSum(s string) [32]byte {
+	h := sha256.New()
+	var scratch [256]byte
+	writeBytesStringToHash(h, &scratch, s)
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+func writeBytesStringToHash(w io.Writer, scratch *[256]byte, s string) {
+	for len(s) > 0 {
+		n := copy(scratch[:], s)
+		_, _ = w.Write(scratch[:n])
+		s = s[n:]
+	}
+}
+
+// writeJSONStringToHash streams encoding/json's exact string serialization into w
+// using a stack buffer so large prompts never allocate intermediate buffers.
+func writeJSONStringToHash(w io.Writer, scratch *[256]byte, s string) {
+	quote := [1]byte{'"'}
+	_, _ = w.Write(quote[:])
+	start := 0
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if b >= ' ' && b != '\\' && b != '"' && b != '<' && b != '>' && b != '&' {
+				i++
+				continue
+			}
+			if start < i {
+				writeBytesStringToHash(w, scratch, s[start:i])
+			}
+			var esc [6]byte
+			escLen := 2
+			switch b {
+			case '\\', '"':
+				esc[0] = '\\'
+				esc[1] = b
+			case '\b':
+				esc[0] = '\\'
+				esc[1] = 'b'
+			case '\f':
+				esc[0] = '\\'
+				esc[1] = 'f'
+			case '\n':
+				esc[0] = '\\'
+				esc[1] = 'n'
+			case '\r':
+				esc[0] = '\\'
+				esc[1] = 'r'
+			case '\t':
+				esc[0] = '\\'
+				esc[1] = 't'
+			default:
+				esc[0] = '\\'
+				esc[1] = 'u'
+				esc[2] = '0'
+				esc[3] = '0'
+				esc[4] = jsonHexDigits[b>>4]
+				esc[5] = jsonHexDigits[b&0xF]
+				escLen = 6
+			}
+			_, _ = w.Write(esc[:escLen])
+			i++
+			start = i
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			if start < i {
+				writeBytesStringToHash(w, scratch, s[start:i])
+			}
+			_, _ = w.Write([]byte("\ufffd"))
+			i++
+			start = i
+			continue
+		}
+		if r == '\u2028' || r == '\u2029' {
+			if start < i {
+				writeBytesStringToHash(w, scratch, s[start:i])
+			}
+			if r == '\u2028' {
+				_, _ = w.Write([]byte(`\u2028`))
+			} else {
+				_, _ = w.Write([]byte(`\u2029`))
+			}
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(s) {
+		writeBytesStringToHash(w, scratch, s[start:])
+	}
+	_, _ = w.Write(quote[:])
+}
+
 func makeCacheKey(dialect Dialect, p Profile, text string) string {
 	p = effectiveCompilerProfile(p)
 	// Domain guidance is untrusted user-message data, but still affects the
@@ -451,25 +555,40 @@ func makeCacheKey(dialect Dialect, p Profile, text string) string {
 	if resolvedKey := resolveAPIKeyBestEffort(p.APIKey); resolvedKey != "" {
 		credentialDigest = sha256Hex(resolvedKey)
 	}
-	identity := struct {
-		Version          string
-		Endpoint         string
-		Model            string
-		Dialect          string
-		PromptVersion    string
-		PromptSHA256     string
-		GuidanceSHA256   string
-		CredentialSHA256 string
-		Text             string
-		DisableThinking  bool   `json:",omitempty"`
-		ReasoningEffort  string `json:",omitempty"`
-	}{Version: candidateCacheVersion, Endpoint: compilerRequestURL(p.BaseURL), Model: p.Model,
-		Dialect: dialect.Name, PromptVersion: dialect.PromptHash, PromptSHA256: promptDigest,
-		GuidanceSHA256: guidanceDigest, CredentialSHA256: credentialDigest, Text: text,
-		DisableThinking: p.DisableThinking, ReasoningEffort: normalizeReasoningEffort(p.ReasoningEffort)}
-	raw, _ := json.Marshal(identity)
-	h := sha256.Sum256(raw)
-	return hex.EncodeToString(h[:])
+	endpoint := compilerRequestURL(p.BaseURL)
+	effort := normalizeReasoningEffort(p.ReasoningEffort)
+
+	h := sha256.New()
+	var scratch [256]byte
+	_, _ = h.Write([]byte(`{"Version":`))
+	writeJSONStringToHash(h, &scratch, candidateCacheVersion)
+	_, _ = h.Write([]byte(`,"Endpoint":`))
+	writeJSONStringToHash(h, &scratch, endpoint)
+	_, _ = h.Write([]byte(`,"Model":`))
+	writeJSONStringToHash(h, &scratch, p.Model)
+	_, _ = h.Write([]byte(`,"Dialect":`))
+	writeJSONStringToHash(h, &scratch, dialect.Name)
+	_, _ = h.Write([]byte(`,"PromptVersion":`))
+	writeJSONStringToHash(h, &scratch, dialect.PromptHash)
+	_, _ = h.Write([]byte(`,"PromptSHA256":`))
+	writeJSONStringToHash(h, &scratch, promptDigest)
+	_, _ = h.Write([]byte(`,"GuidanceSHA256":`))
+	writeJSONStringToHash(h, &scratch, guidanceDigest)
+	_, _ = h.Write([]byte(`,"CredentialSHA256":`))
+	writeJSONStringToHash(h, &scratch, credentialDigest)
+	_, _ = h.Write([]byte(`,"Text":`))
+	writeJSONStringToHash(h, &scratch, text)
+	if p.DisableThinking {
+		_, _ = h.Write([]byte(`,"DisableThinking":true`))
+	}
+	if effort != "" {
+		_, _ = h.Write([]byte(`,"ReasoningEffort":`))
+		writeJSONStringToHash(h, &scratch, effort)
+	}
+	_, _ = h.Write([]byte{'}'})
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return hex.EncodeToString(sum[:])
 }
 
 const chunkCacheVersion = "chunk-v1"
@@ -493,29 +612,47 @@ func makeChunkCacheKey(dialect Dialect, p Profile, chunkText, chunkRole string, 
 	if chunkHint != "" {
 		hintDigest = sha256Hex(chunkHint)
 	}
-	identity := struct {
-		Version          string
-		Endpoint         string
-		Model            string
-		Dialect          string
-		PromptVersion    string
-		PromptSHA256     string
-		GuidanceSHA256   string
-		CredentialSHA256 string
-		ChunkRole        string
-		EnglishOnly      bool
-		ChunkHintSHA256  string
-		Text             string
-		DisableThinking  bool   `json:",omitempty"`
-		ReasoningEffort  string `json:",omitempty"`
-	}{
-		Version: chunkCacheVersion, Endpoint: compilerRequestURL(p.BaseURL), Model: p.Model,
-		Dialect: dialect.Name, PromptVersion: dialect.PromptHash, PromptSHA256: promptDigest,
-		GuidanceSHA256: guidanceDigest, CredentialSHA256: credentialDigest,
-		ChunkRole: chunkRole, EnglishOnly: englishOnly, ChunkHintSHA256: hintDigest, Text: chunkText,
-		DisableThinking: p.DisableThinking, ReasoningEffort: normalizeReasoningEffort(p.ReasoningEffort),
+	endpoint := compilerRequestURL(p.BaseURL)
+	effort := normalizeReasoningEffort(p.ReasoningEffort)
+
+	h := sha256.New()
+	var scratch [256]byte
+	_, _ = h.Write([]byte(`{"Version":`))
+	writeJSONStringToHash(h, &scratch, chunkCacheVersion)
+	_, _ = h.Write([]byte(`,"Endpoint":`))
+	writeJSONStringToHash(h, &scratch, endpoint)
+	_, _ = h.Write([]byte(`,"Model":`))
+	writeJSONStringToHash(h, &scratch, p.Model)
+	_, _ = h.Write([]byte(`,"Dialect":`))
+	writeJSONStringToHash(h, &scratch, dialect.Name)
+	_, _ = h.Write([]byte(`,"PromptVersion":`))
+	writeJSONStringToHash(h, &scratch, dialect.PromptHash)
+	_, _ = h.Write([]byte(`,"PromptSHA256":`))
+	writeJSONStringToHash(h, &scratch, promptDigest)
+	_, _ = h.Write([]byte(`,"GuidanceSHA256":`))
+	writeJSONStringToHash(h, &scratch, guidanceDigest)
+	_, _ = h.Write([]byte(`,"CredentialSHA256":`))
+	writeJSONStringToHash(h, &scratch, credentialDigest)
+	_, _ = h.Write([]byte(`,"ChunkRole":`))
+	writeJSONStringToHash(h, &scratch, chunkRole)
+	if englishOnly {
+		_, _ = h.Write([]byte(`,"EnglishOnly":true`))
+	} else {
+		_, _ = h.Write([]byte(`,"EnglishOnly":false`))
 	}
-	raw, _ := json.Marshal(identity)
-	h := sha256.Sum256(raw)
-	return "chunk-v1:" + hex.EncodeToString(h[:])
+	_, _ = h.Write([]byte(`,"ChunkHintSHA256":`))
+	writeJSONStringToHash(h, &scratch, hintDigest)
+	_, _ = h.Write([]byte(`,"Text":`))
+	writeJSONStringToHash(h, &scratch, chunkText)
+	if p.DisableThinking {
+		_, _ = h.Write([]byte(`,"DisableThinking":true`))
+	}
+	if effort != "" {
+		_, _ = h.Write([]byte(`,"ReasoningEffort":`))
+		writeJSONStringToHash(h, &scratch, effort)
+	}
+	_, _ = h.Write([]byte{'}'})
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return "chunk-v1:" + hex.EncodeToString(sum[:])
 }

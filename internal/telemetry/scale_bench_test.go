@@ -195,3 +195,156 @@ func BenchmarkBoundedCallIDSet_SustainedPostCap(b *testing.B) {
 		b.Fatalf("post-cap len=%d, want %d", got, capSize)
 	}
 }
+
+func BenchmarkLedgerTotals_100K_WithAppends(b *testing.B) {
+	now := time.Now()
+	store := seedLedgerStore(100_000, now)
+	_ = store.TotalsStructSnapshot() // prime accumulator
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if i&7 == 0 {
+			_ = store.AppendRequest(RequestCompleted{
+				RequestID:      fmt.Sprintf("inc-%d", i),
+				Timestamp:      now,
+				Protocol:       "openai",
+				Outcome:        "adopted",
+				Mode:           "live",
+				Strategy:       "cached",
+				UpstreamOK:     true,
+				OriginalTokens: 400,
+				SentTokens:     250,
+				SavedTokens:    150,
+			})
+		}
+		tot := store.TotalsStructSnapshot()
+		if tot.ProxyRequests == 0 {
+			b.Fatal("unexpected empty totals")
+		}
+	}
+}
+
+func BenchmarkLedgerLookupRequestID_200K(b *testing.B) {
+	now := time.Now()
+	store := NewMemoryLedgerStore(100_000)
+	for i := 0; i < 100_000; i++ {
+		rid := fmt.Sprintf("req-%d", i)
+		_ = store.AppendRequest(RequestCompleted{
+			RequestID:      rid,
+			Timestamp:      now,
+			Protocol:       "openai",
+			Outcome:        "adopted",
+			Mode:           "live",
+			UpstreamOK:     true,
+			OriginalTokens: 500,
+			SentTokens:     300,
+			SavedTokens:    200,
+		})
+		_ = store.AppendModelCall(ModelCallCompleted{
+			CallID:       fmt.Sprintf("mc-a-%d", i),
+			RequestID:    rid,
+			Timestamp:    now,
+			Purpose:      PurposeProxySyncCompile,
+			InputTokens:  100,
+			OutputTokens: 40,
+			CostUSD:      0.0001,
+		})
+		_ = store.AppendModelCall(ModelCallCompleted{
+			CallID:       fmt.Sprintf("mc-b-%d", i),
+			RequestID:    rid,
+			Timestamp:    now,
+			Purpose:      PurposeValidator,
+			InputTokens:  80,
+			OutputTokens: 10,
+			CostUSD:      0.00005,
+		})
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res := store.QueryByRequestID(fmt.Sprintf("req-%d", i%100_000))
+		if !res.Found || len(res.ModelCalls) != 2 {
+			b.Fatalf("unexpected lookup result: %+v", res)
+		}
+	}
+}
+
+
+func BenchmarkLedgerSaveWhileAppending(b *testing.B) {
+	store := NewMemoryLedgerStore(DefaultMaxLedgerEntries)
+	now := time.Now()
+	pricing := PricingSnapshot{
+		CompilerInputUSDPer1M:  0.5,
+		CompilerOutputUSDPer1M: 1.0,
+		ConsumerInputUSDPer1M:  5.0,
+		Configured:             true,
+	}
+	for i := 0; i < DefaultMaxLedgerEntries; i++ {
+		reqID := "save-seed-" + strconv.Itoa(i)
+		_ = store.AppendRequest(RequestCompleted{
+			RequestID:       reqID,
+			Timestamp:       now.Add(-time.Duration(i%3600) * time.Second),
+			Protocol:        "openai",
+			ClientName:      "Claude Code",
+			UpstreamModel:   "claude-sonnet-4-5",
+			Outcome:         "adopted",
+			Mode:            "live",
+			Strategy:        "cached",
+			UpstreamOK:      true,
+			OriginalTokens:  2000,
+			SentTokens:      1200,
+			SavedTokens:     800,
+			PricingSnapshot: pricing,
+			PricingBasis:    PricingBasisModelSnapshot,
+		})
+	}
+	path := filepath.Join(b.TempDir(), "bench-ledger.json")
+
+	stopWriter := make(chan struct{})
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		seq := 0
+		for {
+			select {
+			case <-stopWriter:
+				return
+			default:
+				seq++
+				_ = store.AppendRequest(RequestCompleted{
+					RequestID:       "live-append-" + strconv.Itoa(seq),
+					Timestamp:       time.Now(),
+					Protocol:        "openai",
+					ClientName:      "Claude Code",
+					UpstreamModel:   "claude-sonnet-4-5",
+					Outcome:         "adopted",
+					Mode:            "live",
+					Strategy:        "cached",
+					UpstreamOK:      true,
+					OriginalTokens:  2000,
+					SentTokens:      1200,
+					SavedTokens:     800,
+					PricingSnapshot: pricing,
+					PricingBasis:    PricingBasisModelSnapshot,
+				})
+			}
+		}
+	}()
+	b.Cleanup(func() {
+		select {
+		case <-stopWriter:
+		default:
+			close(stopWriter)
+		}
+		<-writerDone
+	})
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := store.SaveWithStatus(path); err != nil {
+			b.Fatalf("SaveWithStatus: %v", err)
+		}
+	}
+	b.StopTimer()
+}

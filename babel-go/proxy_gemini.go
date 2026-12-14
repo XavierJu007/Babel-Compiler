@@ -48,6 +48,13 @@ func extractGeminiUsage(data []byte) proxyUpstreamUsage {
 	}
 }
 
+type geminiSSEUsageMeta struct {
+	PromptTokenCount        int `json:"promptTokenCount"`
+	CachedContentTokenCount int `json:"cachedContentTokenCount"`
+	PromptTokenSnake        int `json:"prompt_token_count"`
+	CachedContentSnake      int `json:"cached_content_token_count"`
+}
+
 func newGeminiSSEUsageSampler() *sseUsageSampler {
 	return &sseUsageSampler{
 		inspectEvent: func(eventName string, dataLine []byte) sseInspectResult {
@@ -75,8 +82,8 @@ func newGeminiSSEUsageSampler() *sseUsageSampler {
 					FinishReason      string `json:"finishReason"`
 					FinishReasonSnake string `json:"finish_reason"`
 				} `json:"candidates"`
-				UsageMetadataRaw      json.RawMessage `json:"usageMetadata"`
-				UsageMetadataSnakeRaw json.RawMessage `json:"usage_metadata"`
+				UsageMetadata      *geminiSSEUsageMeta `json:"usageMetadata"`
+				UsageMetadataSnake *geminiSSEUsageMeta `json:"usage_metadata"`
 			}
 			if json.Unmarshal(payload, &evt) != nil {
 				return sseInspectResult{decodedJSON: true}
@@ -92,29 +99,21 @@ func newGeminiSSEUsageSampler() *sseUsageSampler {
 					break
 				}
 			}
-			for _, rawUsage := range []json.RawMessage{evt.UsageMetadataRaw, evt.UsageMetadataSnakeRaw} {
-				trimmed := bytes.TrimSpace(rawUsage)
-				if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte("{}")) {
+			for _, meta := range []*geminiSSEUsageMeta{evt.UsageMetadata, evt.UsageMetadataSnake} {
+				if meta == nil {
+					continue
+				}
+				pt := meta.PromptTokenCount
+				ct := meta.CachedContentTokenCount
+				if pt <= 0 && meta.PromptTokenSnake > 0 {
+					pt = meta.PromptTokenSnake
+					ct = meta.CachedContentSnake
+				}
+				if pt > 0 {
 					res.terminal = true
-					var meta struct {
-						PromptTokenCount        int `json:"promptTokenCount"`
-						CachedContentTokenCount int `json:"cachedContentTokenCount"`
-						PromptTokenSnake        int `json:"prompt_token_count"`
-						CachedContentSnake      int `json:"cached_content_token_count"`
-					}
-					if json.Unmarshal(trimmed, &meta) == nil {
-						pt := meta.PromptTokenCount
-						ct := meta.CachedContentTokenCount
-						if pt <= 0 && meta.PromptTokenSnake > 0 {
-							pt = meta.PromptTokenSnake
-							ct = meta.CachedContentSnake
-						}
-						if pt > 0 {
-							res.usage = proxyUpstreamUsage{
-								PromptTokens: pt,
-								CachedTokens: ct,
-							}
-						}
+					res.usage = proxyUpstreamUsage{
+						PromptTokens: pt,
+						CachedTokens: ct,
 					}
 				}
 			}

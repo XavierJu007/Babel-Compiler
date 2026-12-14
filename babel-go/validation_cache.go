@@ -39,27 +39,36 @@ func newTTLLRU[K comparable, V any](capacity int) *ttlLRU[K, V] {
 }
 
 func (c *ttlLRU[K, V]) Get(key K) (V, bool) {
+	val, _, ok := c.GetWithRemaining(key)
+	return val, ok
+}
+
+func (c *ttlLRU[K, V]) GetWithRemaining(key K) (V, time.Duration, bool) {
 	var zero V
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	element, ok := c.entries[key]
 	if !ok {
-		return zero, false
+		return zero, 0, false
 	}
 	entry := element.Value.(*ttlEntry[K, V])
 	now := time.Now()
 	if !entry.expires.IsZero() && now.After(entry.expires) {
 		c.order.Remove(element)
 		delete(c.entries, key)
-		return zero, false
+		return zero, 0, false
 	}
 	// Sliding TTL renewal keeps active multi-turn system/tool prefixes stable
 	// instead of expiring mid-conversation and busting upstream prompt caches.
 	if entry.ttl > 0 {
 		entry.expires = now.Add(entry.ttl)
 	}
+	var remaining time.Duration
+	if !entry.expires.IsZero() {
+		remaining = entry.expires.Sub(now)
+	}
 	c.order.MoveToFront(element)
-	return entry.value, true
+	return entry.value, remaining, true
 }
 
 func (c *ttlLRU[K, V]) Put(key K, value V, ttl time.Duration) {
@@ -154,6 +163,10 @@ func (c *shardedValidationCache) Get(key validationCacheKey) (ValidationResult, 
 	return c.shardFor(key).Get(key)
 }
 
+func (c *shardedValidationCache) GetWithRemaining(key validationCacheKey) (ValidationResult, time.Duration, bool) {
+	return c.shardFor(key).GetWithRemaining(key)
+}
+
 func (c *shardedValidationCache) Put(key validationCacheKey, value ValidationResult, ttl time.Duration) {
 	c.shardFor(key).Put(key, value, ttl)
 }
@@ -162,6 +175,7 @@ func (c *shardedValidationCache) Reset() {
 	for _, shard := range c.shards {
 		shard.Reset()
 	}
+	resetVerifiedAdoptionCache()
 }
 
 var validationCache = newShardedValidationCache(4096)

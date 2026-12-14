@@ -923,21 +923,22 @@ type sseInspectResult struct {
 // sseUsageSampler incrementally scans SSE event blocks without truncating JSON
 // across Read() chunk boundaries and keeps memory strictly bounded.
 type sseUsageSampler struct {
-	lineBuf       []byte
-	dataBuf       []byte
-	eventName     string
-	hasData       bool
-	eventOverflow bool
-	overflow      bool
-	done          bool
-	hasError      bool
-	sawEvents     bool
-	sawTerminal   bool
-	usage         proxyUpstreamUsage
-	decodeCount   uint64
-	inspectEvent  func(eventName string, dataLine []byte) sseInspectResult
-	parse         func(line []byte) (proxyUpstreamUsage, bool)
-	checkEvent    func(eventName string, dataLine []byte) (terminal bool, isError bool)
+	lineBuf        []byte
+	dataBuf        []byte
+	eventName      string
+	hasData        bool
+	eventOverflow  bool
+	overflow       bool
+	done           bool
+	hasError       bool
+	sawEvents      bool
+	sawTerminal    bool
+	sawContentData bool
+	usage          proxyUpstreamUsage
+	decodeCount    uint64
+	inspectEvent   func(eventName string, dataLine []byte) sseInspectResult
+	parse          func(line []byte) (proxyUpstreamUsage, bool)
+	checkEvent     func(eventName string, dataLine []byte) (terminal bool, isError bool)
 }
 
 func (s *sseUsageSampler) DecodeCount() uint64 {
@@ -1043,6 +1044,9 @@ func isSSEErrorLine(line []byte) bool {
 }
 
 func (s *sseUsageSampler) appendDataLine(val []byte) {
+	if trimmed := bytes.TrimSpace(val); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("[DONE]")) {
+		s.sawContentData = true
+	}
 	if s.eventOverflow {
 		return
 	}

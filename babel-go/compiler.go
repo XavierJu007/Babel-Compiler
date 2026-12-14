@@ -505,7 +505,12 @@ func validateCompileResponseWithRepair(ctx context.Context, req CompileReq, p, a
 			}
 		}
 		if !negativeHit {
-			if !hasSufficientRemainingBudget(ctx, minValidationRemainingBudget) {
+			valMargin := estimateDynamicStageBudget(false, true)
+			if valMargin < minValidationRemainingBudget {
+				valMargin = minValidationRemainingBudget
+			}
+			if !hasSufficientRemainingBudget(ctx, valMargin) {
+				perfMetrics.dynamicBudgetShortCircuitsTotal.Add(1)
 				out.Validation = newValidation("failed", validationMethodForMode(p.ValidationMode), "编译剩余时间预算不足，跳过远程校验并回退原文")
 				recordRequestValidationObservation(ctx, validationStageMethodForResult(out.Validation.Method, p.ValidationMode), "failed", 0, out.Validation.Issues)
 				out.Audit = validationSummary(out.Validation)
@@ -854,6 +859,9 @@ func doCompileContext(ctx context.Context, req CompileReq) (CompileResp, error) 
 			}
 		} else {
 			compiled, genErr = generateBabelCandidate(generationContext, p, dialect, req.Text)
+		}
+		if genErr == nil {
+			perfMetrics.compilerLatency.Record(time.Since(tGen).Milliseconds())
 		}
 		isFallbackCall := modelCallMetaFromContext(generationContext).purpose == "fallback_compile"
 		llmErrDetail := ""

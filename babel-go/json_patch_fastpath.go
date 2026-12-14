@@ -49,31 +49,128 @@ type jsonReplacementSpan struct {
 	encoded []byte
 }
 
+// jsonRawSpanPatch replaces a pre-located top-level JSON value byte span [start:end]
+// with pre-encoded raw JSON bytes during raw-body splicing.
+type jsonRawSpanPatch struct {
+	start   int
+	end     int
+	encoded []byte
+}
+
+// locateTopLevelJSONFieldSpan finds the value byte range [start:end] of a unique
+// top-level object key inside raw JSON without unmarshaling or mutating raw.
+func locateTopLevelJSONFieldSpan(raw []byte, key string) (start, end int, ok bool) {
+	if len(raw) == 0 || key == "" {
+		return 0, 0, false
+	}
+	pos := skipJSONWhitespace(raw, 0)
+	if pos >= len(raw) || raw[pos] != '{' {
+		return 0, 0, false
+	}
+	pos = skipJSONWhitespace(raw, pos+1)
+	if pos >= len(raw) || raw[pos] == '}' {
+		return 0, 0, false
+	}
+
+	found := false
+	for {
+		pos = skipJSONWhitespace(raw, pos)
+		if pos >= len(raw) || raw[pos] != '"' {
+			return 0, 0, false
+		}
+		kEnd, kOK := scanJSONStringEnd(raw, pos)
+		if !kOK {
+			return 0, 0, false
+		}
+		fieldKey, dOK := decodeJSONStringToken(raw[pos:kEnd])
+		if !dOK {
+			return 0, 0, false
+		}
+		pos = skipJSONWhitespace(raw, kEnd)
+		if pos >= len(raw) || raw[pos] != ':' {
+			return 0, 0, false
+		}
+		valStart := skipJSONWhitespace(raw, pos+1)
+		if valStart >= len(raw) {
+			return 0, 0, false
+		}
+		valEnd, vOK := skipJSONValue(raw, valStart)
+		if !vOK {
+			return 0, 0, false
+		}
+		if fieldKey == key {
+			if found {
+				// Duplicate top-level key: abort so caller uses canonical map value.
+				return 0, 0, false
+			}
+			found = true
+			start = valStart
+			end = valEnd
+		}
+		pos = skipJSONWhitespace(raw, valEnd)
+		if pos >= len(raw) {
+			return 0, 0, false
+		}
+		if raw[pos] == ',' {
+			pos++
+			continue
+		}
+		if raw[pos] == '}' {
+			if rest := skipJSONWhitespace(raw, pos+1); rest != len(raw) {
+				return 0, 0, false
+			}
+			return start, end, found
+		}
+		return 0, 0, false
+	}
+}
+
 // patchJSONRawBody splices modified JSON string values directly into raw JSON bytes
 // by byte offset, avoiding a full map[string]any re-marshal on large payloads.
 // Any duplicate key in a traversed object, missing path, type mismatch, or
 // oldValue mismatch aborts cleanly and returns (nil, false) for full-marshal fallback.
 func patchJSONRawBody(raw []byte, patches []jsonStringPatch) ([]byte, bool) {
-	if len(raw) == 0 || len(patches) == 0 {
+	return patchJSONRawBodyWithSpans(raw, patches, nil)
+}
+
+// patchJSONRawBodyWithSpans splices both string leaf patches and pre-encoded raw JSON
+// value spans into raw in one pass, aborting on invalid/overlapping/duplicate spans.
+func patchJSONRawBodyWithSpans(raw []byte, patches []jsonStringPatch, extra []jsonRawSpanPatch) ([]byte, bool) {
+	if len(raw) == 0 || (len(patches) == 0 && len(extra) == 0) {
 		return nil, false
 	}
-	pending := make([]indexedJSONPatch, 0, len(patches))
-	for _, p := range patches {
-		if len(p.path) == 0 || len(p.path) > maxJSONPatchDepth {
+	spans := make([]jsonReplacementSpan, 0, len(patches)+len(extra))
+	if len(patches) > 0 {
+		pending := make([]indexedJSONPatch, 0, len(patches))
+		for _, p := range patches {
+			if len(p.path) == 0 || len(p.path) > maxJSONPatchDepth {
+				return nil, false
+			}
+			pending = append(pending, indexedJSONPatch{patch: p})
+		}
+		pos := skipJSONWhitespace(raw, 0)
+		if pos >= len(raw) {
 			return nil, false
 		}
-		pending = append(pending, indexedJSONPatch{patch: p})
+		nextPos, ok := collectJSONPatchSpans(raw, pos, pending, 0, 0, &spans)
+		if !ok || len(spans) != len(patches) {
+			return nil, false
+		}
+		if rest := skipJSONWhitespace(raw, nextPos); rest != len(raw) {
+			return nil, false
+		}
 	}
-	pos := skipJSONWhitespace(raw, 0)
-	if pos >= len(raw) {
-		return nil, false
+	for _, ex := range extra {
+		if ex.start < 0 || ex.end <= ex.start || ex.end > len(raw) || len(ex.encoded) == 0 {
+			return nil, false
+		}
+		spans = append(spans, jsonReplacementSpan{
+			start:   ex.start,
+			end:     ex.end,
+			encoded: ex.encoded,
+		})
 	}
-	spans := make([]jsonReplacementSpan, 0, len(pending))
-	nextPos, ok := collectJSONPatchSpans(raw, pos, pending, 0, 0, &spans)
-	if !ok || len(spans) != len(patches) {
-		return nil, false
-	}
-	if rest := skipJSONWhitespace(raw, nextPos); rest != len(raw) {
+	if len(spans) == 0 {
 		return nil, false
 	}
 	if len(spans) > 1 {

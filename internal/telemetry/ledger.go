@@ -456,6 +456,221 @@ func cloneLedgerReport(r LedgerReport) LedgerReport {
 	return out
 }
 
+type totalsAccumulatorState struct {
+	totals    LedgerTotals
+	origProv  int64
+	origTok   int64
+	origHeur  int64
+	sentProv  int64
+	sentTok   int64
+	sentHeur  int64
+	modelSnap int64
+	profEst   int64
+	valid     bool
+}
+
+func (a *totalsAccumulatorState) reset(valid bool) {
+	*a = totalsAccumulatorState{valid: valid}
+}
+
+func (a *totalsAccumulatorState) applyRollupBucket(rb *LedgerRollupBucket) {
+	if rb == nil {
+		return
+	}
+	if rb.ProxyRequests > 0 || rb.UnmeteredRequests > 0 || rb.FailedRequests > 0 || rb.CompilerCalls > 0 || rb.ValidatorCalls > 0 || rb.CompilerCostUSD > 0 || rb.ValidatorCostUSD > 0 {
+		a.totals.HasData = true
+	}
+	if rb.AnyPricing {
+		a.totals.AnyPricing = true
+	}
+	if rb.AnyConsumerPricing || rb.GrossSavedUSD > 0 {
+		a.totals.AnyConsumerPricing = true
+	}
+	if rb.AnyCompilerPricing || rb.CompilerCostUSD > 0 || rb.ValidatorCostUSD > 0 {
+		a.totals.AnyCompilerPricing = true
+	}
+	if rbUnknown := rollupUnknownOperatingCalls(rb); rbUnknown > 0 {
+		a.totals.AnyUnknownCompilerPricing = true
+		a.totals.UnknownOperatingCostCalls += rbUnknown
+	}
+	a.totals.KnownOperatingCostCalls += rb.KnownOperatingCostCalls
+	a.totals.ProxyRequests += rb.ProxyRequests
+	a.totals.AdoptedRequests += rb.AdoptedRequests
+	a.totals.PassthroughRequests += rb.PassthroughRequests
+	a.totals.UnmeteredRequests += rb.UnmeteredRequests
+	a.totals.FailedRequests += rb.FailedRequests
+	a.totals.DryRunRequests += rb.DryRunRequests
+	a.totals.FullOrigTokens += rb.TotalOrigTokens
+	a.totals.FullSentTokens += rb.TotalSentTokens
+	a.totals.AdoptedOrigTokens += rb.AdoptedOrigTokens
+	a.totals.AdoptedSavedTokens += rb.SavedTokens
+	a.totals.CompilerCalls += rb.CompilerCalls
+	a.totals.ValidatorCalls += rb.ValidatorCalls
+	a.totals.CompilerIn += rb.CompilerIn
+	a.totals.CompilerOut += rb.CompilerOut
+	a.totals.ValidatorIn += rb.ValidatorIn
+	a.totals.ValidatorOut += rb.ValidatorOut
+	a.totals.GrossSavedUSD += rb.GrossSavedUSD
+	a.totals.CompilerCostUSD += rb.CompilerCostUSD
+	a.totals.ValidatorCostUSD += rb.ValidatorCostUSD
+	a.totals.UpstreamCacheSavedUSD += rb.UpstreamCacheSavedUSD
+	a.totals.CostBreakdown.SyncCompileUSD += rb.CostBreakdown.SyncCompileUSD
+	a.totals.CostBreakdown.AsyncWarmupUSD += rb.CostBreakdown.AsyncWarmupUSD
+	a.totals.CostBreakdown.FallbackCompileUSD += rb.CostBreakdown.FallbackCompileUSD
+	a.totals.CostBreakdown.ValidatorUSD += rb.CostBreakdown.ValidatorUSD
+	a.totals.CostBreakdown.ReaderUSD += rb.CostBreakdown.ReaderUSD
+	a.totals.CostBreakdown.ManualWorkbenchUSD += rb.CostBreakdown.ManualWorkbenchUSD
+	a.totals.CostBreakdown.DryRunUSD += rb.CostBreakdown.DryRunUSD
+	a.totals.ExactCount += rb.ExactRequests
+	a.totals.EstimatedCount += rb.EstimatedRequests
+	a.origProv += rb.OrigProviderCount
+	a.origTok += rb.OrigTokenizerCount
+	a.origHeur += rb.OrigHeuristicCount
+	a.sentProv += rb.SentProviderCount
+	a.sentTok += rb.SentTokenizerCount
+	a.sentHeur += rb.SentHeuristicCount
+	a.modelSnap += rb.PricingModelSnapshotCount
+	a.profEst += rb.PricingProfileEstimateCount
+}
+
+func (a *totalsAccumulatorState) applyEntry(e *LedgerEntry) {
+	if e == nil {
+		return
+	}
+	if e.PricingSnapshot.HasConsumerPricing() || e.GrossSavedUSD > 0 {
+		a.totals.AnyConsumerPricing = true
+	}
+	if e.PricingSnapshot.HasCompilerPricing() || e.CompilerCostUSD > 0 || e.ValidatorCostUSD > 0 {
+		a.totals.AnyCompilerPricing = true
+	}
+	if e.PricingSnapshot.HasPricing() || e.GrossSavedUSD > 0 || e.CompilerCostUSD > 0 || e.ValidatorCostUSD > 0 {
+		a.totals.AnyPricing = true
+	}
+	if e.Mode == "dry_run" {
+		a.totals.DryRunRequests++
+		if !e.ModelCallsAccounted {
+			a.totals.CostBreakdown.DryRunUSD += e.CompilerCostUSD + e.ValidatorCostUSD
+		}
+		return
+	}
+	a.totals.HasData = true
+	if e.PricingBasis == PricingBasisModelSnapshot {
+		a.modelSnap++
+	} else if e.PricingBasis == PricingBasisProfileEstimate {
+		a.profEst++
+	}
+	if !e.ModelCallsAccounted {
+		a.totals.CompilerIn += e.CompilerInputTokens
+		a.totals.CompilerOut += e.CompilerOutputTokens
+		a.totals.ValidatorIn += e.ValidatorInputTokens
+		a.totals.ValidatorOut += e.ValidatorOutputTokens
+		a.totals.CompilerCostUSD += e.CompilerCostUSD
+		a.totals.ValidatorCostUSD += e.ValidatorCostUSD
+		a.totals.CostBreakdown.SyncCompileUSD += e.CompilerCostUSD
+		a.totals.CostBreakdown.ValidatorUSD += e.ValidatorCostUSD
+		if knownLeg, unknownLeg := legacyEntryOperatingCallCounts(
+			e.ModelCallsAccounted, e.Mode,
+			e.CompilerInputTokens, e.CompilerOutputTokens,
+			e.ValidatorInputTokens, e.ValidatorOutputTokens,
+			e.PricingSnapshot, e.CompilerCostUSD, e.ValidatorCostUSD,
+		); knownLeg > 0 || unknownLeg > 0 {
+			a.totals.KnownOperatingCostCalls += knownLeg
+			a.totals.UnknownOperatingCostCalls += unknownLeg
+			if unknownLeg > 0 {
+				a.totals.AnyUnknownCompilerPricing = true
+			}
+		}
+	}
+	if !e.UpstreamOK {
+		a.totals.FailedRequests++
+		return
+	}
+	if e.Unmetered || (e.OriginalTokens <= 0 && (e.Outcome == "bypass" || e.Outcome == "oversize")) {
+		a.totals.UnmeteredRequests++
+		return
+	}
+	a.totals.ProxyRequests++
+	a.totals.FullOrigTokens += e.OriginalTokens
+	a.totals.FullSentTokens += e.SentTokens
+	if e.SavedTokens > 0 {
+		a.totals.AdoptedRequests++
+		a.totals.AdoptedOrigTokens += e.OriginalTokens
+		a.totals.AdoptedSavedTokens += e.SavedTokens
+	} else {
+		a.totals.PassthroughRequests++
+	}
+	a.totals.GrossSavedUSD += e.GrossSavedUSD
+	a.totals.UpstreamCacheSavedUSD += e.UpstreamCacheSavedUSD
+	if e.ExactMetering {
+		a.totals.ExactCount++
+	} else {
+		a.totals.EstimatedCount++
+	}
+	switch e.MeteringQuality.Original {
+	case "provider":
+		a.origProv++
+	case "tokenizer":
+		a.origTok++
+	case "heuristic":
+		a.origHeur++
+	}
+	switch e.MeteringQuality.Sent {
+	case "provider":
+		a.sentProv++
+	case "tokenizer":
+		a.sentTok++
+	case "heuristic":
+		a.sentHeur++
+	}
+}
+
+func (a *totalsAccumulatorState) applyModelCall(mc *ModelCallEntry) {
+	if mc == nil {
+		return
+	}
+	callPriced := isModelCallPricingKnown(mc.Pricing, mc.PricingBasis, mc.CostUSD)
+	if callPriced {
+		a.totals.AnyPricing = true
+		a.totals.AnyCompilerPricing = true
+		if mc.Purpose.IsLiveOperatingCost() {
+			a.totals.KnownOperatingCostCalls++
+		}
+	} else if mc.Purpose.IsLiveOperatingCost() {
+		a.totals.AnyUnknownCompilerPricing = true
+		a.totals.UnknownOperatingCostCalls++
+	}
+	if mc.PricingBasis == PricingBasisModelSnapshot {
+		a.modelSnap++
+	} else if mc.PricingBasis == PricingBasisProfileEstimate {
+		a.profEst++
+	}
+	compDelta, valDelta, _ := applyModelCallCost(&a.totals.CostBreakdown, mc.Purpose, mc.CostUSD)
+	a.totals.CompilerCostUSD += compDelta
+	a.totals.ValidatorCostUSD += valDelta
+	if mc.Purpose.IsLiveOperatingCost() {
+		a.totals.HasData = true
+		if mc.Purpose == PurposeValidator || mc.Purpose == PurposeReader {
+			a.totals.ValidatorCalls++
+			a.totals.ValidatorIn += mc.InputTokens
+			a.totals.ValidatorOut += mc.OutputTokens
+		} else {
+			a.totals.CompilerCalls++
+			a.totals.CompilerIn += mc.InputTokens
+			a.totals.CompilerOut += mc.OutputTokens
+		}
+	}
+}
+
+func (a *totalsAccumulatorState) finalize() LedgerTotals {
+	out := a.totals
+	out.MeteringQuality, out.PricingBasis = aggregateMeteringQuality(a.origProv, a.origTok, a.origHeur, a.sentProv, a.sentTok, a.sentHeur, a.modelSnap, a.profEst)
+	if (out.UnknownOperatingCostCalls > 0 || out.AnyUnknownCompilerPricing) && (out.AnyPricing || out.AnyConsumerPricing || out.AnyCompilerPricing) {
+		out.PricingBasis = PricingBasisPartialUnknown
+		out.MeteringQuality.Pricing = PricingBasisPartialUnknown
+	}
+	return out
+}
+
 // MemoryLedgerStore is the default zero-daemon in-memory + compact JSON LedgerStore.
 type MemoryLedgerStore struct {
 	mu                   sync.RWMutex
@@ -475,9 +690,10 @@ type MemoryLedgerStore struct {
 	cacheRev             atomic.Uint64
 	totalsRecomputeCount atomic.Uint64
 	reportRecomputeCount atomic.Uint64
-	cachedTotalsValid    bool
-	cachedTotalsRev      uint64
-	cachedTotals         LedgerTotals
+	totalsAcc            totalsAccumulatorState
+	reqIndexValid        bool
+	entryByReqID         map[string]int
+	callsByReqID         map[string][]int
 	cachedReports        []cachedLedgerReportSlot
 }
 
@@ -498,8 +714,44 @@ func (s *MemoryLedgerStore) ReportRecomputeCount() uint64 {
 
 func (s *MemoryLedgerStore) bumpCacheRevisionLocked() {
 	s.cacheRev.Add(1)
-	s.cachedTotalsValid = false
 	s.cachedReports = nil
+}
+
+func (s *MemoryLedgerStore) invalidateRequestIndexLocked() {
+	s.reqIndexValid = false
+	s.entryByReqID = nil
+	s.callsByReqID = nil
+}
+
+func (s *MemoryLedgerStore) rebuildRequestIndexLocked() {
+	entryIdx := make(map[string]int, min(len(s.entries), 1024))
+	for i := range s.entries {
+		if id := s.entries[i].RequestID; id != "" {
+			entryIdx[id] = i
+		}
+	}
+	callsIdx := make(map[string][]int, min(len(s.modelCalls), 1024))
+	for i := range s.modelCalls {
+		if id := s.modelCalls[i].RequestID; id != "" {
+			callsIdx[id] = append(callsIdx[id], i)
+		}
+	}
+	s.entryByReqID = entryIdx
+	s.callsByReqID = callsIdx
+	s.reqIndexValid = true
+}
+
+func (s *MemoryLedgerStore) rebuildTotalsAccumulatorLocked() {
+	s.totalsAcc.reset(true)
+	for _, rb := range s.rollups {
+		s.totalsAcc.applyRollupBucket(rb)
+	}
+	for i := range s.entries {
+		s.totalsAcc.applyEntry(&s.entries[i])
+	}
+	for i := range s.modelCalls {
+		s.totalsAcc.applyModelCall(&s.modelCalls[i])
+	}
 }
 
 // NewMemoryLedgerStore creates a bounded ledger store with default retention (7d + 1h).
@@ -522,6 +774,10 @@ func NewMemoryLedgerStore(maxEntries int) *MemoryLedgerStore {
 		maxDedupCallIDs:  maxCalls,
 		maxCompiles:      DefaultMaxCompileEntries,
 		retentionSeconds: int64(DefaultLedgerRetention / time.Second),
+		totalsAcc:        totalsAccumulatorState{valid: true},
+		reqIndexValid:    true,
+		entryByReqID:     make(map[string]int),
+		callsByReqID:     make(map[string][]int),
 	}
 }
 
@@ -699,11 +955,6 @@ func rollupEntryIntoBucket(b *LedgerRollupBucket, e *LedgerEntry) {
 			b.AnyUnknownCompilerPricing = true
 		}
 	}
-	if e.PricingBasis == PricingBasisModelSnapshot {
-		b.PricingModelSnapshotCount++
-	} else if e.PricingBasis == PricingBasisProfileEstimate {
-		b.PricingProfileEstimateCount++
-	}
 	if e.Mode == "dry_run" {
 		b.DryRunRequests++
 		b.DryRunOrigTokens += e.OriginalTokens
@@ -716,6 +967,11 @@ func rollupEntryIntoBucket(b *LedgerRollupBucket, e *LedgerEntry) {
 			b.DryRunSavedTokens += e.SavedTokens
 		}
 		return
+	}
+	if e.PricingBasis == PricingBasisModelSnapshot {
+		b.PricingModelSnapshotCount++
+	} else if e.PricingBasis == PricingBasisProfileEstimate {
+		b.PricingProfileEstimateCount++
 	}
 	if !e.ModelCallsAccounted {
 		b.CompilerIn += e.CompilerInputTokens
@@ -1024,6 +1280,18 @@ func (s *MemoryLedgerStore) AppendRequest(evt RequestCompleted) error {
 		}
 		copy(s.entries, s.entries[drop:])
 		s.entries = s.entries[:len(s.entries)-drop]
+		s.totalsAcc.valid = false
+		s.invalidateRequestIndexLocked()
+	} else {
+		if s.totalsAcc.valid {
+			s.totalsAcc.applyEntry(&entry)
+		}
+		if s.reqIndexValid && entry.RequestID != "" {
+			if s.entryByReqID == nil {
+				s.entryByReqID = make(map[string]int)
+			}
+			s.entryByReqID[entry.RequestID] = len(s.entries) - 1
+		}
 	}
 	s.dirty = true
 	s.pendingEvents++
@@ -1078,6 +1346,18 @@ func (s *MemoryLedgerStore) AppendModelCall(evt ModelCallCompleted) error {
 		}
 		copy(s.modelCalls, s.modelCalls[drop:])
 		s.modelCalls = s.modelCalls[:len(s.modelCalls)-drop]
+		s.totalsAcc.valid = false
+		s.invalidateRequestIndexLocked()
+	} else {
+		if s.totalsAcc.valid {
+			s.totalsAcc.applyModelCall(&entry)
+		}
+		if s.reqIndexValid && entry.RequestID != "" {
+			if s.callsByReqID == nil {
+				s.callsByReqID = make(map[string][]int)
+			}
+			s.callsByReqID[entry.RequestID] = append(s.callsByReqID[entry.RequestID], len(s.modelCalls)-1)
+		}
 	}
 	s.dirty = true
 	s.pendingEvents++
@@ -1169,13 +1449,17 @@ func (s *MemoryLedgerStore) Reset() error {
 	s.dirty = false
 	s.pendingEvents = 0
 	s.seq++
+	s.totalsAcc.reset(true)
+	s.entryByReqID = make(map[string]int)
+	s.callsByReqID = make(map[string][]int)
+	s.reqIndexValid = true
 	s.bumpCacheRevisionLocked()
 	s.mu.Unlock()
 	return nil
 }
 
 // QueryByRequestID returns the exact ledger entry and all associated Babel-side model calls
-// for a given X-Babel-Request-Id (A-P2-09).
+// for a given X-Babel-Request-Id (A-P2-09), backed by a lazy O(1) reverse index.
 func (s *MemoryLedgerStore) QueryByRequestID(requestID string) RequestLedgerLookup {
 	id := strings.TrimSpace(requestID)
 	out := RequestLedgerLookup{
@@ -1185,25 +1469,50 @@ func (s *MemoryLedgerStore) QueryByRequestID(requestID string) RequestLedgerLook
 	if id == "" {
 		return out
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for i := len(s.entries) - 1; i >= 0; i-- {
-		if s.entries[i].RequestID == id {
-			eCopy := s.entries[i]
-			out.Entry = &eCopy
-			out.Found = true
-			break
+	var foundEntry LedgerEntry
+	var hasEntry bool
+	var matchedCalls []ModelCallEntry
+
+	copyLocked := func() {
+		if eIdx, idxOK := s.entryByReqID[id]; idxOK && eIdx >= 0 && eIdx < len(s.entries) {
+			foundEntry = s.entries[eIdx]
+			hasEntry = true
 		}
+		if idxs := s.callsByReqID[id]; len(idxs) > 0 {
+			matchedCalls = make([]ModelCallEntry, 0, len(idxs))
+			for _, cIdx := range idxs {
+				if cIdx >= 0 && cIdx < len(s.modelCalls) {
+					matchedCalls = append(matchedCalls, s.modelCalls[cIdx])
+				}
+			}
+		}
+	}
+
+	s.mu.RLock()
+	if s.reqIndexValid {
+		copyLocked()
+		s.mu.RUnlock()
+	} else {
+		s.mu.RUnlock()
+		s.mu.Lock()
+		if !s.reqIndexValid {
+			s.rebuildRequestIndexLocked()
+		}
+		copyLocked()
+		s.mu.Unlock()
+	}
+
+	if hasEntry {
+		eCopy := foundEntry
+		out.Entry = &eCopy
+		out.Found = true
 	}
 	var compIn, compOut, valIn, valOut int64
 	var compUSD, valUSD float64
 	var bd OperatingCostBreakdown
 	compKnown, valKnown := true, true
-	for i := range s.modelCalls {
-		mc := s.modelCalls[i]
-		if mc.RequestID != id {
-			continue
-		}
+	for i := range matchedCalls {
+		mc := matchedCalls[i]
 		out.ModelCalls = append(out.ModelCalls, mc)
 		out.Found = true
 		cDelta, vDelta, _ := applyModelCallCost(&bd, mc.Purpose, mc.CostUSD)
@@ -2148,211 +2457,23 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 	return report, nil
 }
 
-// TotalsStructSnapshot returns all-time reconciled ledger totals (rollups + raw entries + independent model calls).
+// TotalsStructSnapshot returns all-time reconciled ledger totals in O(1) via the
+// incrementally maintained accumulator, rebuilding only after eviction, prune, or load.
 func (s *MemoryLedgerStore) TotalsStructSnapshot() LedgerTotals {
-	var out LedgerTotals
-	var origProv, origTok, origHeur, sentProv, sentTok, sentHeur, modelSnap, profEst int64
-
 	s.mu.RLock()
-	rev := s.cacheRev.Load()
-	if s.cachedTotalsValid && s.cachedTotalsRev == rev {
-		cached := s.cachedTotals
+	if s.totalsAcc.valid {
+		out := s.totalsAcc.finalize()
 		s.mu.RUnlock()
-		return cached
-	}
-
-	for _, rb := range s.rollups {
-		if rb.ProxyRequests > 0 || rb.UnmeteredRequests > 0 || rb.FailedRequests > 0 || rb.CompilerCalls > 0 || rb.ValidatorCalls > 0 || rb.CompilerCostUSD > 0 || rb.ValidatorCostUSD > 0 {
-			out.HasData = true
-		}
-		if rb.AnyPricing {
-			out.AnyPricing = true
-		}
-		if rb.AnyConsumerPricing || rb.GrossSavedUSD > 0 {
-			out.AnyConsumerPricing = true
-		}
-		if rb.AnyCompilerPricing || rb.CompilerCostUSD > 0 || rb.ValidatorCostUSD > 0 {
-			out.AnyCompilerPricing = true
-		}
-		if rbUnknown := rollupUnknownOperatingCalls(rb); rbUnknown > 0 {
-			out.AnyUnknownCompilerPricing = true
-			out.UnknownOperatingCostCalls += rbUnknown
-		}
-		out.KnownOperatingCostCalls += rb.KnownOperatingCostCalls
-		out.ProxyRequests += rb.ProxyRequests
-		out.AdoptedRequests += rb.AdoptedRequests
-		out.PassthroughRequests += rb.PassthroughRequests
-		out.UnmeteredRequests += rb.UnmeteredRequests
-		out.FailedRequests += rb.FailedRequests
-		out.DryRunRequests += rb.DryRunRequests
-		out.FullOrigTokens += rb.TotalOrigTokens
-		out.FullSentTokens += rb.TotalSentTokens
-		out.AdoptedOrigTokens += rb.AdoptedOrigTokens
-		out.AdoptedSavedTokens += rb.SavedTokens
-		out.CompilerCalls += rb.CompilerCalls
-		out.ValidatorCalls += rb.ValidatorCalls
-		out.CompilerIn += rb.CompilerIn
-		out.CompilerOut += rb.CompilerOut
-		out.ValidatorIn += rb.ValidatorIn
-		out.ValidatorOut += rb.ValidatorOut
-		out.GrossSavedUSD += rb.GrossSavedUSD
-		out.CompilerCostUSD += rb.CompilerCostUSD
-		out.ValidatorCostUSD += rb.ValidatorCostUSD
-		out.UpstreamCacheSavedUSD += rb.UpstreamCacheSavedUSD
-		out.CostBreakdown.SyncCompileUSD += rb.CostBreakdown.SyncCompileUSD
-		out.CostBreakdown.AsyncWarmupUSD += rb.CostBreakdown.AsyncWarmupUSD
-		out.CostBreakdown.FallbackCompileUSD += rb.CostBreakdown.FallbackCompileUSD
-		out.CostBreakdown.ValidatorUSD += rb.CostBreakdown.ValidatorUSD
-		out.CostBreakdown.ReaderUSD += rb.CostBreakdown.ReaderUSD
-		out.CostBreakdown.ManualWorkbenchUSD += rb.CostBreakdown.ManualWorkbenchUSD
-		out.CostBreakdown.DryRunUSD += rb.CostBreakdown.DryRunUSD
-		out.ExactCount += rb.ExactRequests
-		out.EstimatedCount += rb.EstimatedRequests
-		origProv += rb.OrigProviderCount
-		origTok += rb.OrigTokenizerCount
-		origHeur += rb.OrigHeuristicCount
-		sentProv += rb.SentProviderCount
-		sentTok += rb.SentTokenizerCount
-		sentHeur += rb.SentHeuristicCount
-		modelSnap += rb.PricingModelSnapshotCount
-		profEst += rb.PricingProfileEstimateCount
-	}
-
-	for i := range s.entries {
-		e := &s.entries[i]
-		if e.PricingSnapshot.HasConsumerPricing() || e.GrossSavedUSD > 0 {
-			out.AnyConsumerPricing = true
-		}
-		if e.PricingSnapshot.HasCompilerPricing() || e.CompilerCostUSD > 0 || e.ValidatorCostUSD > 0 {
-			out.AnyCompilerPricing = true
-		}
-		if e.PricingSnapshot.HasPricing() || e.GrossSavedUSD > 0 || e.CompilerCostUSD > 0 || e.ValidatorCostUSD > 0 {
-			out.AnyPricing = true
-		}
-		if e.Mode == "dry_run" {
-			out.DryRunRequests++
-			continue
-		}
-		out.HasData = true
-		if e.PricingBasis == PricingBasisModelSnapshot {
-			modelSnap++
-		} else if e.PricingBasis == PricingBasisProfileEstimate {
-			profEst++
-		}
-		if !e.ModelCallsAccounted {
-			out.CompilerIn += e.CompilerInputTokens
-			out.CompilerOut += e.CompilerOutputTokens
-			out.ValidatorIn += e.ValidatorInputTokens
-			out.ValidatorOut += e.ValidatorOutputTokens
-			out.CompilerCostUSD += e.CompilerCostUSD
-			out.ValidatorCostUSD += e.ValidatorCostUSD
-			out.CostBreakdown.SyncCompileUSD += e.CompilerCostUSD
-			out.CostBreakdown.ValidatorUSD += e.ValidatorCostUSD
-			if knownLeg, unknownLeg := legacyEntryOperatingCallCounts(
-				e.ModelCallsAccounted, e.Mode,
-				e.CompilerInputTokens, e.CompilerOutputTokens,
-				e.ValidatorInputTokens, e.ValidatorOutputTokens,
-				e.PricingSnapshot, e.CompilerCostUSD, e.ValidatorCostUSD,
-			); knownLeg > 0 || unknownLeg > 0 {
-				out.KnownOperatingCostCalls += knownLeg
-				out.UnknownOperatingCostCalls += unknownLeg
-				if unknownLeg > 0 {
-					out.AnyUnknownCompilerPricing = true
-				}
-			}
-		}
-		if !e.UpstreamOK {
-			out.FailedRequests++
-			continue
-		}
-		if e.Unmetered || (e.OriginalTokens <= 0 && (e.Outcome == "bypass" || e.Outcome == "oversize")) {
-			out.UnmeteredRequests++
-			continue
-		}
-		out.ProxyRequests++
-		out.FullOrigTokens += e.OriginalTokens
-		out.FullSentTokens += e.SentTokens
-		if e.SavedTokens > 0 {
-			out.AdoptedRequests++
-			out.AdoptedOrigTokens += e.OriginalTokens
-			out.AdoptedSavedTokens += e.SavedTokens
-		} else {
-			out.PassthroughRequests++
-		}
-		out.GrossSavedUSD += e.GrossSavedUSD
-		out.UpstreamCacheSavedUSD += e.UpstreamCacheSavedUSD
-		if e.ExactMetering {
-			out.ExactCount++
-		} else {
-			out.EstimatedCount++
-		}
-		switch e.MeteringQuality.Original {
-		case "provider":
-			origProv++
-		case "tokenizer":
-			origTok++
-		case "heuristic":
-			origHeur++
-		}
-		switch e.MeteringQuality.Sent {
-		case "provider":
-			sentProv++
-		case "tokenizer":
-			sentTok++
-		case "heuristic":
-			sentHeur++
-		}
-	}
-
-	for i := range s.modelCalls {
-		mc := &s.modelCalls[i]
-		callPriced := isModelCallPricingKnown(mc.Pricing, mc.PricingBasis, mc.CostUSD)
-		if callPriced {
-			out.AnyPricing = true
-			out.AnyCompilerPricing = true
-			if mc.Purpose.IsLiveOperatingCost() {
-				out.KnownOperatingCostCalls++
-			}
-		} else if mc.Purpose.IsLiveOperatingCost() {
-			out.AnyUnknownCompilerPricing = true
-			out.UnknownOperatingCostCalls++
-		}
-		if mc.PricingBasis == PricingBasisModelSnapshot {
-			modelSnap++
-		} else if mc.PricingBasis == PricingBasisProfileEstimate {
-			profEst++
-		}
-		compDelta, valDelta, _ := applyModelCallCost(&out.CostBreakdown, mc.Purpose, mc.CostUSD)
-		out.CompilerCostUSD += compDelta
-		out.ValidatorCostUSD += valDelta
-		if mc.Purpose.IsLiveOperatingCost() {
-			out.HasData = true
-			if mc.Purpose == PurposeValidator || mc.Purpose == PurposeReader {
-				out.ValidatorCalls++
-				out.ValidatorIn += mc.InputTokens
-				out.ValidatorOut += mc.OutputTokens
-			} else {
-				out.CompilerCalls++
-				out.CompilerIn += mc.InputTokens
-				out.CompilerOut += mc.OutputTokens
-			}
-		}
-	}
-
-	out.MeteringQuality, out.PricingBasis = aggregateMeteringQuality(origProv, origTok, origHeur, sentProv, sentTok, sentHeur, modelSnap, profEst)
-	if (out.UnknownOperatingCostCalls > 0 || out.AnyUnknownCompilerPricing) && (out.AnyPricing || out.AnyConsumerPricing || out.AnyCompilerPricing) {
-		out.PricingBasis = PricingBasisPartialUnknown
-		out.MeteringQuality.Pricing = PricingBasisPartialUnknown
+		return out
 	}
 	s.mu.RUnlock()
-	s.totalsRecomputeCount.Add(1)
 
 	s.mu.Lock()
-	if s.cacheRev.Load() == rev {
-		s.cachedTotalsValid = true
-		s.cachedTotalsRev = rev
-		s.cachedTotals = out
+	if !s.totalsAcc.valid {
+		s.rebuildTotalsAccumulatorLocked()
+		s.totalsRecomputeCount.Add(1)
 	}
+	out := s.totalsAcc.finalize()
 	s.mu.Unlock()
 	return out
 }
@@ -2396,38 +2517,62 @@ func (s *MemoryLedgerStore) SaveWithStatus(path string) (wrote bool, err error) 
 		return false, nil
 	}
 	prunedAny := false
-	pruned := make([]LedgerEntry, 0, len(s.entries))
-	for _, e := range s.entries {
-		if e.UnixTS >= cutoff {
-			pruned = append(pruned, e)
-		} else {
-			prunedAny = true
+	hasExpiredEntries := false
+	for i := range s.entries {
+		if s.entries[i].UnixTS < cutoff {
+			hasExpiredEntries = true
+			break
 		}
 	}
-	s.entries = pruned
+	if hasExpiredEntries {
+		pruned := make([]LedgerEntry, 0, len(s.entries))
+		for _, e := range s.entries {
+			if e.UnixTS >= cutoff {
+				pruned = append(pruned, e)
+			}
+		}
+		s.entries = pruned
+		prunedAny = true
+	}
 
-	prunedCalls := make([]ModelCallEntry, 0, len(s.modelCalls))
-	for _, mc := range s.modelCalls {
-		if mc.UnixTS >= cutoff {
-			prunedCalls = append(prunedCalls, mc)
-		} else {
-			prunedAny = true
+	hasExpiredCalls := false
+	for i := range s.modelCalls {
+		if s.modelCalls[i].UnixTS < cutoff {
+			hasExpiredCalls = true
+			break
 		}
 	}
-	s.modelCalls = prunedCalls
+	if hasExpiredCalls {
+		prunedCalls := make([]ModelCallEntry, 0, len(s.modelCalls))
+		for _, mc := range s.modelCalls {
+			if mc.UnixTS >= cutoff {
+				prunedCalls = append(prunedCalls, mc)
+			}
+		}
+		s.modelCalls = prunedCalls
+		prunedAny = true
+	}
 	if s.callDedup != nil {
 		s.callDedup.Prune(nowUnix)
 	}
 
-	prunedCompiles := make([]CompileLedgerEntry, 0, len(s.compiles))
-	for _, c := range s.compiles {
-		if c.UnixTS >= cutoff {
-			prunedCompiles = append(prunedCompiles, c)
-		} else {
-			prunedAny = true
+	hasExpiredCompiles := false
+	for i := range s.compiles {
+		if s.compiles[i].UnixTS < cutoff {
+			hasExpiredCompiles = true
+			break
 		}
 	}
-	s.compiles = prunedCompiles
+	if hasExpiredCompiles {
+		prunedCompiles := make([]CompileLedgerEntry, 0, len(s.compiles))
+		for _, c := range s.compiles {
+			if c.UnixTS >= cutoff {
+				prunedCompiles = append(prunedCompiles, c)
+			}
+		}
+		s.compiles = prunedCompiles
+		prunedAny = true
+	}
 
 	for m := range s.rollups {
 		if m < cutoffMinute {
@@ -2447,6 +2592,8 @@ func (s *MemoryLedgerStore) SaveWithStatus(path string) (wrote bool, err error) 
 		}
 	}
 	if prunedAny {
+		s.totalsAcc.valid = false
+		s.invalidateRequestIndexLocked()
 		s.bumpCacheRevisionLocked()
 	}
 
@@ -2620,6 +2767,8 @@ func (s *MemoryLedgerStore) Load(path string) error {
 	s.dirty = false
 	s.pendingEvents = 0
 	s.seq++
+	s.totalsAcc.valid = false
+	s.invalidateRequestIndexLocked()
 	s.bumpCacheRevisionLocked()
 	s.mu.Unlock()
 	return nil
