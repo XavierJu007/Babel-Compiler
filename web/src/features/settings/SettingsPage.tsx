@@ -495,9 +495,19 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
           : prev,
       );
       const cleared = res.cleared_entries ?? 0;
-      const msg = `已清空 ${cleared} 条磁盘编译缓存及内存校验缓存。`;
-      setStatusBanner({ tone: 'ok', text: msg });
-      pushToast({ tone: 'ok', title: '已清空本地缓存', description: msg });
+      if (res.retry_pending) {
+        const msg = `已清空 ${cleared} 条内存缓存，但磁盘写入暂未落盘（${res.error || '等待重试'}）。`;
+        setStatusBanner({ tone: 'warn', text: msg });
+        pushToast({ tone: 'warn', title: '内存缓存已清空，磁盘待重试', description: msg });
+      } else if (res.persistence_committed === false) {
+        const msg = `已清空 ${cleared} 条内存缓存（当前实例处于只读隔离模式，未修改磁盘文件）。`;
+        setStatusBanner({ tone: 'ok', text: msg });
+        pushToast({ tone: 'info', title: '已清空当前实例内存缓存', description: msg });
+      } else {
+        const msg = `已清空 ${cleared} 条磁盘编译缓存及内存校验缓存。`;
+        setStatusBanner({ tone: 'ok', text: msg });
+        pushToast({ tone: 'ok', title: '已清空本地缓存', description: msg });
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '未知错误';
       setStatusBanner({ tone: 'error', text: `清空缓存失败：${msg}` });
@@ -711,6 +721,7 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
             strategyPreset={draft.strategyPreset}
             isSubmitting={isSubmitting}
             configuredPreset={config?.configured_preset ?? health?.configured_preset}
+            effectivePreset={config?.effective_preset ?? health?.effective_preset}
             effectivePolicy={config?.effective_policy ?? health?.effective_policy ?? health?.proxy_speed}
             overrideSources={config?.override_sources ?? health?.override_sources}
             policyRevision={config?.policy_revision ?? health?.policy_revision}
@@ -738,6 +749,16 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
             cacheBytes={config?.cache_bytes ?? health?.cache?.bytes ?? 0}
             cachePath={config?.cache_path}
             persistenceHealth={health?.persistence_health}
+            effectivePolicy={config?.effective_policy ?? health?.effective_policy ?? health?.proxy_speed}
+            compilerConfigured={
+              Boolean(draft.baseUrl.trim() && draft.model.trim()) && draft.strategyPreset !== 'local_only'
+            }
+            validationMode={draft.validationMode}
+            pricingConfigured={
+              Number(draft.consumerInputPrice) > 0 ||
+              Number(draft.compilerInputPrice) > 0 ||
+              Number(draft.compilerOutputPrice) > 0
+            }
             lowPower={lowPower}
             theme={theme}
             hasAuthToken={hasAuthToken}

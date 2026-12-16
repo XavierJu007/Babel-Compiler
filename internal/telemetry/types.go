@@ -278,6 +278,12 @@ type StorePersistenceHealth struct {
 // PersistenceHealth exposes real disk persistence status for cost ledger, savings history, and audit history.
 type PersistenceHealth struct {
 	Status        string                            `json:"status"` // ok | degraded | error
+	Mode          string                            `json:"mode,omitempty"`
+	Writable      *bool                             `json:"writable,omitempty"`
+	OwnerPID      int                               `json:"owner_pid,omitempty"`
+	OwnerAddr     string                            `json:"owner_addr,omitempty"`
+	LockPath      string                            `json:"lock_path,omitempty"`
+	Note          string                            `json:"note,omitempty"`
 	LastSuccessAt string                            `json:"last_success_at,omitempty"`
 	LastAttemptAt string                            `json:"last_attempt_at,omitempty"`
 	FailedReads   uint64                            `json:"failed_reads"`
@@ -414,10 +420,13 @@ func (m *ModelCallCompleted) Normalize() {
 
 // MeteringDetail carries per-request token and USD accounting for the Request Inspector.
 type MeteringDetail struct {
-	OriginalTokens         int64            `json:"original_tokens"`
-	SentTokens             int64            `json:"sent_tokens"`
-	CandidateTokens        int64            `json:"candidate_tokens,omitempty"`
-	SavedTokens            int64            `json:"saved_tokens"`
+	OriginalTokens              int64            `json:"original_tokens"`
+	MeasuredContentTokens       int64            `json:"measured_content_tokens,omitempty"`
+	EstimatedFullOriginalTokens int64            `json:"estimated_full_original_tokens,omitempty"`
+	DenominatorNote             string           `json:"denominator_note,omitempty"`
+	SentTokens                  int64            `json:"sent_tokens"`
+	CandidateTokens             int64            `json:"candidate_tokens,omitempty"`
+	SavedTokens                 int64            `json:"saved_tokens"`
 	UpstreamPromptTokens   int64            `json:"upstream_prompt_tokens,omitempty"`
 	CompilerInputTokens    int64            `json:"compiler_input_tokens"`
 	CompilerOutputTokens   int64            `json:"compiler_output_tokens"`
@@ -717,6 +726,7 @@ func (e RequestCompleted) BuildMetering() MeteringDetail {
 	}
 	detail := MeteringDetail{
 		OriginalTokens:        e.OriginalTokens,
+		MeasuredContentTokens: e.OriginalTokens,
 		SentTokens:            e.SentTokens,
 		CandidateTokens:       candidateTokens,
 		SavedTokens:           e.SavedTokens,
@@ -734,6 +744,12 @@ func (e RequestCompleted) BuildMetering() MeteringDetail {
 		CompilerCostUSD:       RoundUSD(compilerCostUSD),
 		ValidatorCostUSD:      RoundUSD(validatorCostUSD),
 		NetSavedUSD:           RoundUSD(netSavedUSD),
+	}
+	if e.Mode == "live" && e.UpstreamPromptTokens > 0 && e.SavedTokens > 0 {
+		detail.EstimatedFullOriginalTokens = e.UpstreamPromptTokens + e.SavedTokens
+		if e.OriginalTokens != detail.EstimatedFullOriginalTokens {
+			detail.DenominatorNote = "original_tokens 为本地提取内容分母，sent_tokens 为上游实测总输入 Token；estimated_full_original_tokens (= sent + saved) 仅为推算全量原文，非双侧上游实测"
+		}
 	}
 	if e.Mode == "dry_run" && pricingAvailable {
 		pg := RoundUSD(potGrossUSD)

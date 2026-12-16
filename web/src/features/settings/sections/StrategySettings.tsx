@@ -7,6 +7,7 @@ export interface StrategySettingsProps {
   strategyPreset: StrategyPresetId;
   isSubmitting: boolean;
   configuredPreset?: string;
+  effectivePreset?: string;
   effectivePolicy?: ProxySpeedSummary | null;
   overrideSources?: Record<string, string> | null;
   policyRevision?: number;
@@ -17,6 +18,7 @@ export default function StrategySettings({
   strategyPreset,
   isSubmitting,
   configuredPreset,
+  effectivePreset,
   effectivePolicy,
   overrideSources,
   policyRevision,
@@ -40,44 +42,53 @@ export default function StrategySettings({
         />
       </div>
 
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4" role="radiogroup" aria-label="压缩策略预设">
-        {STRATEGY_PRESET_CARDS.map((card) => {
-          const selected = strategyPreset === card.id;
-          return (
-            <button
-              key={card.id}
-              type="button"
-              role="radio"
-              aria-checked={selected}
-              disabled={isSubmitting}
-              onClick={() => onSelectStrategyPreset(card.id)}
-              className={[
-                'flex flex-col items-start justify-between gap-2 rounded-[6px] border p-3.5 text-left transition-colors',
-                selected
-                  ? 'border-[var(--accent-primary)] bg-[var(--accent-tint)]'
-                  : 'border-[var(--border-hairline)] bg-[var(--bg-inset)] hover:border-[var(--border-strong)]',
-              ].join(' ')}
-            >
-              <div className="w-full space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-semibold text-[var(--text-primary)]">{card.label}</span>
-                  {card.badge && <StatusTag tone="ok" label={card.badge} />}
+      <fieldset className="m-0 border-0 p-0">
+        <legend className="sr-only">压缩策略预设</legend>
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
+          {STRATEGY_PRESET_CARDS.map((card) => {
+            const selected = strategyPreset === card.id;
+            return (
+              <label
+                key={card.id}
+                className={[
+                  'flex flex-col items-start justify-between gap-2 rounded-[6px] border p-3.5 text-left transition-colors focus-within:ring-2 focus-within:ring-[var(--accent-primary)] focus-within:ring-offset-1 focus-within:ring-offset-[var(--bg-canvas)]',
+                  isSubmitting ? 'cursor-not-allowed opacity-70' : 'cursor-pointer',
+                  selected
+                    ? 'border-[var(--accent-primary)] bg-[var(--accent-tint)]'
+                    : 'border-[var(--border-hairline)] bg-[var(--bg-inset)] hover:border-[var(--border-strong)]',
+                ].join(' ')}
+              >
+                <input
+                  type="radio"
+                  name="strategy_preset"
+                  value={card.id}
+                  checked={selected}
+                  disabled={isSubmitting}
+                  onChange={() => onSelectStrategyPreset(card.id)}
+                  className="sr-only"
+                />
+                <div className="w-full space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-semibold text-[var(--text-primary)]">{card.label}</span>
+                    {card.badge && <StatusTag tone="ok" label={card.badge} />}
+                  </div>
+                  <p className="m-0 text-xs leading-relaxed text-[var(--text-secondary)]">{card.summary}</p>
                 </div>
-                <p className="m-0 text-xs leading-relaxed text-[var(--text-secondary)]">{card.summary}</p>
-              </div>
-              <ul className="m-0 list-disc space-y-0.5 pl-4 text-xs text-[var(--text-muted)]">
-                {card.bullets.map((b) => (
-                  <li key={b}>{b}</li>
-                ))}
-              </ul>
-            </button>
-          );
-        })}
-      </div>
+                <ul className="m-0 list-disc space-y-0.5 pl-4 text-xs text-[var(--text-muted)]">
+                  {card.bullets.map((b) => (
+                    <li key={b}>{b}</li>
+                  ))}
+                </ul>
+              </label>
+            );
+          })}
+        </div>
+      </fieldset>
 
       {/* R2-P2-08: Transparent Effective Policy & Override Sources */}
       <EffectivePolicySummary
         configuredPreset={configuredPreset}
+        effectivePreset={effectivePreset}
         effectivePolicy={effectivePolicy}
         overrideSources={overrideSources}
         policyRevision={policyRevision}

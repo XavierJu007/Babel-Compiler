@@ -103,6 +103,8 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 							callNames[cid] = name
 						}
 					}
+					accumulateRawJSONValueTokensWithContext(opts.ctx, itemMap["name"], opts.tokenEncoding, estOrig, estComp)
+					accumulateRawJSONValueTokensWithContext(opts.ctx, itemMap["arguments"], opts.tokenEncoding, estOrig, estComp)
 					continue
 				}
 				if itemType == "function_call_output" {
@@ -152,18 +154,23 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 					}
 					continue
 				}
-				// Only compress message items; skip function_call / reasoning items.
+				// Only compress message items; account for unmutated reasoning / custom tool call history in denominator.
 				if itemType != "" && itemType != "message" {
+					if itemType == "reasoning" {
+						accumulateRawJSONValueTokensWithContext(opts.ctx, itemMap["summary"], opts.tokenEncoding, estOrig, estComp)
+						accumulateRawContentTokensWithContext(opts.ctx, itemMap["content"], opts.tokenEncoding, estOrig, estComp)
+					} else {
+						for _, key := range []string{"name", "arguments", "input", "output", "text"} {
+							accumulateRawJSONValueTokensWithContext(opts.ctx, itemMap[key], opts.tokenEncoding, estOrig, estComp)
+						}
+						accumulateRawContentTokensWithContext(opts.ctx, itemMap["content"], opts.tokenEncoding, estOrig, estComp)
+					}
 					continue
 				}
 				role, _ := itemMap["role"].(string)
 				eligible := role == "system" || role == "user" || (opts.compressDeveloper && role == "developer")
 				if !eligible {
-					if contentStr, ok := itemMap["content"].(string); ok {
-						t := countProxyTokensContext(opts.ctx, contentStr, opts.tokenEncoding)
-						*estOrig += t
-						*estComp += t
-					}
+					accumulateRawContentTokensWithContext(opts.ctx, itemMap["content"], opts.tokenEncoding, estOrig, estComp)
 					continue
 				}
 				if cacheKeyProtected && (role == "system" || role == "developer") {
@@ -250,7 +257,8 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 			CacheCreationTokens: u.CacheCreationTokens,
 		}
 	},
-	newSSESampler: newOpenAIResponsesSSEUsageSampler,
+	checkResponseError: protocol.ExtractResponsesOutcomeError,
+	newSSESampler:      newOpenAIResponsesSSEUsageSampler,
 }
 
 func openAIResponsesProxyHandler(w http.ResponseWriter, r *http.Request) {

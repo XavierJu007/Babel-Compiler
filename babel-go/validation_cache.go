@@ -342,7 +342,10 @@ func (c *shardedValidationCache) LoadEntries(entries []persistedValidationEntry,
 	return loaded
 }
 
-func saveValidationCache() {
+func saveValidationCacheErr() error {
+	if !isStatePersistenceWritable() {
+		return nil
+	}
 	valCachePersistMutex.Lock()
 	defer valCachePersistMutex.Unlock()
 
@@ -357,7 +360,13 @@ func saveValidationCache() {
 	if err := writeJSONFileAtomic(path, ".babel-valcache-*", doc); err != nil {
 		cacheFlushValDirty.Store(true)
 		warnCachePersistFailure("validation_cache", path, err)
+		return err
 	}
+	return nil
+}
+
+func saveValidationCache() {
+	_ = saveValidationCacheErr()
 }
 
 const maxValCacheFileBytes = 32 * 1024 * 1024

@@ -21,11 +21,9 @@ const (
 	distillLogTailLines             = 20
 	distillLogMaxDiagLines          = 60
 	distillJSONArraySampleKeepTotal = 5
-	distillJSONMaxKeys              = 20
-	distillJSONKeepKeys             = 15
-	distillJSONMaxStringRunes       = 240
-	distillJSONKeepStringRunes      = 160
-	distillJSONMaxDepth             = 6
+	distillJSONMaxStringRunes       = 512
+	distillJSONKeepStringRunes      = 240
+	distillJSONMaxDepth             = 12
 )
 
 var (
@@ -367,7 +365,33 @@ func isAnomalousJSONItem(val any, depth int) bool {
 	}
 }
 
-func distillJSONNode(val any, depth int) any {
+// jsonHasCollapsibleArray reports whether a parsed JSON document contains at least one
+// array large enough to fold repeated healthy items while preserving all object keys.
+func jsonHasCollapsibleArray(val any, depth int) bool {
+	if depth > distillJSONMaxDepth || val == nil {
+		return false
+	}
+	switch v := val.(type) {
+	case []any:
+		if len(v) > distillJSONArraySampleKeepTotal {
+			return true
+		}
+		for _, item := range v {
+			if jsonHasCollapsibleArray(item, depth+1) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, item := range v {
+			if jsonHasCollapsibleArray(item, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func distillJSONNode(val any, depth int, inFoldedArray bool) any {
 	if depth >= distillJSONMaxDepth {
 		switch v := val.(type) {
 		case map[string]any:
@@ -378,7 +402,7 @@ func distillJSONNode(val any, depth int) any {
 	}
 	switch v := val.(type) {
 	case string:
-		if len(v) <= distillJSONMaxStringRunes {
+		if !inFoldedArray || len(v) <= distillJSONMaxStringRunes {
 			return v
 		}
 		runes := []rune(v)
@@ -391,7 +415,7 @@ func distillJSONNode(val any, depth int) any {
 		if len(v) <= distillJSONArraySampleKeepTotal {
 			out := make([]any, len(v))
 			for i, item := range v {
-				out[i] = distillJSONNode(item, depth+1)
+				out[i] = distillJSONNode(item, depth+1, inFoldedArray)
 			}
 			return out
 		}
@@ -427,7 +451,7 @@ func distillJSONNode(val any, depth int) any {
 		out := make([]any, 0, 8+keptAnomalies)
 		for i := 0; i < len(v); {
 			if keep[i] {
-				out = append(out, distillJSONNode(v[i], depth+1))
+				out = append(out, distillJSONNode(v[i], depth+1, true))
 				i++
 				continue
 			}
@@ -440,20 +464,10 @@ func distillJSONNode(val any, depth int) any {
 		}
 		return out
 	case map[string]any:
-		keys := make([]string, 0, len(v))
-		for k := range v {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		out := make(map[string]any, min(len(keys), distillJSONKeepKeys)+1)
-		limit := len(keys)
-		if len(keys) > distillJSONMaxKeys {
-			limit = distillJSONKeepKeys
-			out["_babel_omitted_keys"] = len(keys) - distillJSONKeepKeys
-		}
-		for i := 0; i < limit; i++ {
-			k := keys[i]
-			out[k] = distillJSONNode(v[k], depth+1)
+		// Preserve all object keys faithfully; never drop unknown business fields alphabetically.
+		out := make(map[string]any, len(v))
+		for k, item := range v {
+			out[k] = distillJSONNode(item, depth+1, inFoldedArray)
 		}
 		return out
 	default:
@@ -2257,8 +2271,8 @@ func distillToolResultWithOptions(original string, countTokens TokenCounterFunc,
 		var parsed any
 		if dec.Decode(&parsed) == nil {
 			var extra any
-			if dec.Decode(&extra) == io.EOF {
-				if marshaled, mErr := json.Marshal(distillJSONNode(parsed, 0)); mErr == nil {
+			if dec.Decode(&extra) == io.EOF && jsonHasCollapsibleArray(parsed, 0) {
+				if marshaled, mErr := json.Marshal(distillJSONNode(parsed, 0, false)); mErr == nil {
 					distilled = string(marshaled)
 				}
 			}

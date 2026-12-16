@@ -1178,14 +1178,49 @@ func findAuditHistoryByID(id string) (AuditHistoryEntry, bool) {
 	return AuditHistoryEntry{}, false
 }
 
-func clearAuditHistory() {
+func clearAuditHistoryWithResult() ClearPersistenceResult {
 	auditHistory.mu.Lock()
 	auditHistory.resetLocked()
 	auditHistory.markDirtyLocked()
 	auditHistory.mu.Unlock()
-	if auditHistoryPersistEnabled.Load() {
-		saveAuditHistory()
+
+	mode, writable, _, _, _, _ := currentPersistenceOwnership()
+	if !writable {
+		return ClearPersistenceResult{
+			MemoryCleared:        true,
+			PersistenceCommitted: false,
+			RetryPending:         false,
+			PersistenceMode:      mode,
+		}
 	}
+	if !auditHistoryPersistEnabled.Load() {
+		return ClearPersistenceResult{
+			MemoryCleared:        true,
+			PersistenceCommitted: false,
+			RetryPending:         false,
+			PersistenceMode:      mode,
+		}
+	}
+	_, err := saveAuditHistoryErr()
+	if err != nil {
+		return ClearPersistenceResult{
+			MemoryCleared:        true,
+			PersistenceCommitted: false,
+			RetryPending:         true,
+			PersistenceMode:      mode,
+			Error:                sanitizeCircuitError(err.Error()),
+		}
+	}
+	return ClearPersistenceResult{
+		MemoryCleared:        true,
+		PersistenceCommitted: true,
+		RetryPending:         false,
+		PersistenceMode:      mode,
+	}
+}
+
+func clearAuditHistory() {
+	_ = clearAuditHistoryWithResult()
 }
 
 func loadAuditHistory() {
@@ -1339,7 +1374,10 @@ func loadAuditHistory() {
 	recordPersistenceRead("audit_history_load", nil)
 }
 
-func saveAuditHistory() {
+func saveAuditHistoryErr() (bool, error) {
+	if !isStatePersistenceWritable() {
+		return false, nil
+	}
 	auditHistoryPersistMu.Lock()
 	defer auditHistoryPersistMu.Unlock()
 
@@ -1350,7 +1388,7 @@ func saveAuditHistory() {
 	auditHistory.mu.RUnlock()
 
 	if !dirty && !needPrune {
-		return
+		return false, nil
 	}
 	if needPrune {
 		auditHistory.mu.Lock()
@@ -1358,14 +1396,14 @@ func saveAuditHistory() {
 		dirty = auditHistory.dirty
 		auditHistory.mu.Unlock()
 		if !dirty {
-			return
+			return false, nil
 		}
 	}
 
 	auditHistory.mu.RLock()
 	if !auditHistory.dirty {
 		auditHistory.mu.RUnlock()
-		return
+		return false, nil
 	}
 	active := auditHistory.activeCountLocked()
 	doc := persistedAuditHistoryFile{
@@ -1450,46 +1488,51 @@ func saveAuditHistory() {
 
 	data, err := json.Marshal(doc)
 	if err != nil {
-		recordPersistenceAttempt("audit_history_save", err)
-		return
+		recordPersistenceWrite("audit_history_save", false, err)
+		return false, err
 	}
 	path := auditHistoryFilePath()
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
-		recordPersistenceAttempt("audit_history_save", err)
-		return
+		recordPersistenceWrite("audit_history_save", false, err)
+		return false, err
 	}
 	f, err := os.CreateTemp(dir, ".babel-audit-history-*")
 	if err != nil {
-		recordPersistenceAttempt("audit_history_save", err)
-		return
+		recordPersistenceWrite("audit_history_save", false, err)
+		return false, err
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
-		recordPersistenceAttempt("audit_history_save", err)
-		return
+		recordPersistenceWrite("audit_history_save", false, err)
+		return false, err
 	}
 	if err := f.Chmod(0600); err != nil {
 		_ = f.Close()
-		recordPersistenceAttempt("audit_history_save", err)
-		return
+		recordPersistenceWrite("audit_history_save", false, err)
+		return false, err
 	}
 	if err := f.Close(); err != nil {
-		recordPersistenceAttempt("audit_history_save", err)
-		return
+		recordPersistenceWrite("audit_history_save", false, err)
+		return false, err
 	}
 	if err := os.Rename(tmp, path); err != nil {
-		recordPersistenceAttempt("audit_history_save", err)
-		return
+		recordPersistenceWrite("audit_history_save", false, err)
+		return false, err
 	}
 	auditHistory.mu.Lock()
 	if auditHistory.dirtySeq == snapSeq {
 		auditHistory.dirty = false
 	}
 	auditHistory.mu.Unlock()
-	recordPersistenceAttempt("audit_history_save", nil)
+	recordPersistenceWrite("audit_history_save", true, nil)
+	return true, nil
+}
+
+func saveAuditHistory() {
+	_, _ = saveAuditHistoryErr()
 }
 
 func startAuditHistoryFlusher() {

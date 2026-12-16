@@ -196,13 +196,26 @@ export default function HistoryPage({ authRevision }: ViewProps) {
   const handleClearHistory = async () => {
     setClearing(true);
     try {
-      await apiClient.clearHistory();
+      const res = await apiClient.clearHistory();
       setDrawerOpen(false);
       setActiveEntry(null);
       setSelectedId(null);
       setPage(1);
       await historyQuery.refetch({ silent: false });
-      pushToast({ title: '已清空持久化历史记录', tone: 'ok' });
+      if (res.retry_pending) {
+        pushToast({
+          title: '已清空内存历史记录，磁盘清理待重试',
+          description: res.error ? `持久化暂未落盘：${res.error}` : '写入持久化文件失败，将在后续周期自动重试。',
+          tone: 'warn',
+        });
+      } else if (res.persistence_committed === false) {
+        pushToast({
+          title: '已清空当前实例内存历史（只读隔离未改写磁盘）',
+          tone: 'info',
+        });
+      } else {
+        pushToast({ title: '已清空持久化历史记录', tone: 'ok' });
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '清空历史记录失败';
       pushToast({ title: '清空历史记录失败', description: msg, tone: 'error' });

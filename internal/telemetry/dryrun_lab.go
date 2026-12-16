@@ -45,8 +45,14 @@ type DryRunLabSummary struct {
 	ProxyMode                ProxyMode       `json:"proxy_mode"`
 	ExperimentState          ExperimentState `json:"experiment_state"`
 	ActivePreset             string          `json:"active_preset,omitempty"`
+	StartedPreset            string          `json:"started_preset,omitempty"`
+	CurrentPreset            string          `json:"current_preset,omitempty"`
+	StartedPolicyRevision    uint64          `json:"started_policy_revision,omitempty"`
+	EffectivePolicyDigest    string          `json:"effective_policy_digest,omitempty"`
+	MixedPolicy              bool            `json:"mixed_policy,omitempty"`
 	SessionID                string          `json:"session_id,omitempty"`
 	StartedAt                string          `json:"started_at,omitempty"`
+	CompletedAt              string          `json:"completed_at,omitempty"`
 	ElapsedSec               int64           `json:"elapsed_sec"`
 	ObservedRequests         int64           `json:"observed_requests"`
 	WouldAdoptRequests       int64           `json:"would_adopt_requests"`
@@ -73,6 +79,11 @@ type DryRunLab struct {
 	proxyMode                ProxyMode
 	experimentState          ExperimentState
 	activePreset             string
+	currentPreset            string
+	startedPreset            string
+	startedPolicyRevision    uint64
+	effectivePolicyDigest    string
+	mixedPolicy              bool
 	sessionID                string
 	startedAt                time.Time
 	stoppedAt                time.Time
@@ -94,6 +105,7 @@ func NewDryRunLab() *DryRunLab {
 		proxyMode:         ProxyModeActive,
 		experimentState:   ExperimentIdle,
 		activePreset:      "balanced",
+		currentPreset:     "balanced",
 		samples:           make([]DryRunSample, 0, maxDryRunLabSamples),
 		seenDryRunCallIDs: newBoundedCallIDSet(DefaultLedgerRetention, DefaultMaxModelCalls),
 	}
@@ -131,7 +143,19 @@ func (l *DryRunLab) SyncMode(mode ProxyMode, now time.Time) {
 		if l.sessionID == "" || wasCompleted {
 			l.sessionID = fmt.Sprintf("dr-%d-%d", now.Unix(), l.seq.Add(1))
 			l.startedAt = now
+			cur := l.currentPreset
+			if cur == "" {
+				cur = l.activePreset
+			}
+			if cur == "" {
+				cur = "balanced"
+			}
+			l.startedPreset = cur
+			l.activePreset = cur
+			l.mixedPolicy = false
 			if wasCompleted {
+				l.startedPolicyRevision = 0
+				l.effectivePolicyDigest = ""
 				l.observedRequests = 0
 				l.wouldAdoptRequests = 0
 				l.totalOrigTokens = 0
@@ -145,8 +169,20 @@ func (l *DryRunLab) SyncMode(mode ProxyMode, now time.Time) {
 					l.seenDryRunCallIDs.Reset()
 				}
 			}
-		} else if l.startedAt.IsZero() {
-			l.startedAt = now
+		} else {
+			if l.startedAt.IsZero() {
+				l.startedAt = now
+			}
+			if l.startedPreset == "" {
+				cur := l.currentPreset
+				if cur == "" {
+					cur = l.activePreset
+				}
+				if cur != "" {
+					l.startedPreset = cur
+					l.activePreset = cur
+				}
+			}
 		}
 		l.stoppedAt = time.Time{}
 	} else if !dryRun && l.active {
@@ -156,25 +192,78 @@ func (l *DryRunLab) SyncMode(mode ProxyMode, now time.Time) {
 	}
 }
 
-// SyncPreset records the currently active strategy preset so Dry-Run comparison labels stay truthful.
+// SyncPreset records the currently active strategy preset without relabeling running or completed experiments.
 func (l *DryRunLab) SyncPreset(preset string) {
-	if preset == "" {
-		preset = "balanced"
-	}
+	l.SyncPresetWithMeta(preset, 0, "")
+}
+
+// SyncPresetWithMeta updates the current preset & policy metadata, marking active experiments as mixed_policy
+// if changed mid-run while keeping completed experiment labels frozen.
+func (l *DryRunLab) SyncPresetWithMeta(preset string, policyRev uint64, policyDigest string) {
 	l.mu.Lock()
-	l.activePreset = preset
+	if preset != "" {
+		l.currentPreset = preset
+	}
+	effCur := preset
+	if effCur == "" {
+		effCur = l.currentPreset
+	}
+	if effCur == "" {
+		effCur = "balanced"
+	}
+	switch l.experimentState {
+	case ExperimentRunning:
+		if l.startedPreset == "" {
+			l.startedPreset = effCur
+			l.activePreset = effCur
+			if l.startedPolicyRevision == 0 {
+				l.startedPolicyRevision = policyRev
+			}
+			if l.effectivePolicyDigest == "" {
+				l.effectivePolicyDigest = policyDigest
+			}
+		} else if (preset != "" && preset != l.startedPreset) || (policyDigest != "" && l.effectivePolicyDigest != "" && policyDigest != l.effectivePolicyDigest) {
+			l.mixedPolicy = true
+		}
+	case ExperimentCompleted:
+		// Keep completed experiment's StartedPreset / StartedPolicyRevision / EffectivePolicyDigest frozen.
+	default:
+		if preset != "" {
+			l.activePreset = preset
+		}
+	}
 	l.mu.Unlock()
 }
 
 // Start begins a fresh active Dry-Run experiment session.
 func (l *DryRunLab) Start(now time.Time) {
+	l.mu.RLock()
+	preset := l.currentPreset
+	if preset == "" {
+		preset = l.activePreset
+	}
+	l.mu.RUnlock()
+	l.StartWithPolicy(now, preset, 0, "")
+}
+
+// StartWithPolicy begins a fresh Dry-Run experiment freezing its starting preset, policy revision, and digest.
+func (l *DryRunLab) StartWithPolicy(now time.Time, preset string, policyRev uint64, policyDigest string) {
 	if now.IsZero() {
 		now = time.Now()
+	}
+	if preset == "" {
+		preset = "balanced"
 	}
 	l.mu.Lock()
 	l.active = true
 	l.proxyMode = ProxyModeDryRun
 	l.experimentState = ExperimentRunning
+	l.currentPreset = preset
+	l.activePreset = preset
+	l.startedPreset = preset
+	l.startedPolicyRevision = policyRev
+	l.effectivePolicyDigest = policyDigest
+	l.mixedPolicy = false
 	l.sessionID = fmt.Sprintf("dr-%d-%d", now.Unix(), l.seq.Add(1))
 	l.startedAt = now
 	l.stoppedAt = time.Time{}
@@ -204,6 +293,13 @@ func (l *DryRunLab) Reset(now time.Time) {
 	l.active = false
 	l.startedAt = time.Time{}
 	l.stoppedAt = time.Time{}
+	l.startedPreset = ""
+	l.startedPolicyRevision = 0
+	l.effectivePolicyDigest = ""
+	l.mixedPolicy = false
+	if l.currentPreset != "" {
+		l.activePreset = l.currentPreset
+	}
 	l.observedRequests = 0
 	l.wouldAdoptRequests = 0
 	l.totalOrigTokens = 0
@@ -394,6 +490,10 @@ func (l *DryRunLab) summaryLocked(now time.Time) DryRunLabSummary {
 	if !l.startedAt.IsZero() {
 		startedStr = l.startedAt.UTC().Format(time.RFC3339)
 	}
+	completedStr := ""
+	if !l.stoppedAt.IsZero() {
+		completedStr = l.stoppedAt.UTC().Format(time.RFC3339)
+	}
 	mode := l.proxyMode
 	if mode == "" {
 		if l.active {
@@ -410,17 +510,32 @@ func (l *DryRunLab) summaryLocked(now time.Time) DryRunLabSummary {
 			expState = ExperimentIdle
 		}
 	}
-	preset := l.activePreset
-	if preset == "" {
-		preset = "balanced"
+	curPreset := l.currentPreset
+	if curPreset == "" {
+		curPreset = l.activePreset
+	}
+	if curPreset == "" {
+		curPreset = "balanced"
+	}
+	displayPreset := curPreset
+	if (expState == ExperimentRunning || expState == ExperimentCompleted) && l.startedPreset != "" {
+		displayPreset = l.startedPreset
+	} else if l.activePreset != "" {
+		displayPreset = l.activePreset
 	}
 	return DryRunLabSummary{
 		Active:                   l.active,
 		ProxyMode:                mode,
 		ExperimentState:          expState,
-		ActivePreset:             preset,
+		ActivePreset:             displayPreset,
+		StartedPreset:            l.startedPreset,
+		CurrentPreset:            curPreset,
+		StartedPolicyRevision:    l.startedPolicyRevision,
+		EffectivePolicyDigest:    l.effectivePolicyDigest,
+		MixedPolicy:              l.mixedPolicy,
 		SessionID:                l.sessionID,
 		StartedAt:                startedStr,
+		CompletedAt:              completedStr,
 		ElapsedSec:               elapsed,
 		ObservedRequests:         l.observedRequests,
 		WouldAdoptRequests:       l.wouldAdoptRequests,
@@ -439,12 +554,29 @@ func (l *DryRunLab) Summary(now time.Time) DryRunLabSummary {
 	return l.summaryLocked(now)
 }
 
-func currentPresetRowLabel(preset string) string {
+func presetDisplayName(preset string) string {
 	switch preset {
 	case "local_only":
-		return "当前策略（仅本地压缩）"
+		return "仅本地压缩"
+	case "instant":
+		return "极速模式"
 	case "custom":
-		return "当前策略（自定义）"
+		return "自定义"
+	case "compat_default":
+		return "兼容默认配置"
+	default:
+		return "平衡模式"
+	}
+}
+
+func currentPresetRowLabel(preset string, mixedPolicy bool) string {
+	name := presetDisplayName(preset)
+	if mixedPolicy {
+		return "混合策略实验（起始：" + name + "）"
+	}
+	switch preset {
+	case "local_only", "instant", "custom", "compat_default":
+		return "当前策略（" + name + "）"
 	default:
 		return "平衡模式"
 	}
@@ -464,6 +596,13 @@ func (l *DryRunLab) Snapshot(now time.Time) DryRunLabState {
 	}
 	deepCost := RoundUSD(l.estimatedCompilerCostUSD * 2.2)
 
+	sourceLabel := "Dry-Run 实测"
+	note := "实验测算数据仅用于评估潜在收益，不计入已实现节省；若实验期间调用了编译/校验模型会产生真实费用，结束后迟到的异步预热费用不计入已封存快照；深度压缩为启发式外推预测。"
+	if sum.MixedPolicy {
+		sourceLabel = "Dry-Run 实测（混合策略）"
+		note = "提示：实验运行期间策略曾发生切换（当前为混合策略实验）；" + note
+	}
+
 	comparison := []DryRunStrategyComparison{
 		{
 			Strategy:                 "local_only",
@@ -478,10 +617,10 @@ func (l *DryRunLab) Snapshot(now time.Time) DryRunLabState {
 		},
 		{
 			Strategy:                 "balanced",
-			Label:                    currentPresetRowLabel(sum.ActivePreset),
+			Label:                    currentPresetRowLabel(sum.ActivePreset, sum.MixedPolicy),
 			Basis:                    "measured_dry_run",
 			Comparability:            "measured",
-			SourceLabel:              "Dry-Run 实测",
+			SourceLabel:              sourceLabel,
 			EffectivePreset:          sum.ActivePreset,
 			PotentialSavedTokens:     l.potentialSavedTokens,
 			PotentialSavingsRatePct:  sum.PotentialSavingsRatePct,
@@ -506,7 +645,7 @@ func (l *DryRunLab) Snapshot(now time.Time) DryRunLabState {
 
 	return DryRunLabState{
 		DryRunLabSummary:   sum,
-		Note:               "实验测算数据，仅用于评估不同压缩策略的潜在收益与成本，不计入已实现节省；深度压缩行为启发式外推预测，不等同于独立重放实测。",
+		Note:               note,
 		StrategyComparison: comparison,
 		RecentSamples:      samplesCopy,
 	}

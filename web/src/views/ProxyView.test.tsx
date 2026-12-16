@@ -531,4 +531,74 @@ describe('ProxyView', () => {
     fireEvent.click(within(lattice).getByRole('button', { name: '放大画布' }));
     expect(within(lattice).getByRole('button', { name: '紧凑高度' })).toBeInTheDocument();
   });
+
+  it('discloses Dry-Run model billing, frozen started_preset/instant label, mixed_policy and completed_at cutoff', async () => {
+    vi.spyOn(apiClient, 'getLogs').mockResolvedValue(makeLogsResponse([]));
+    vi.spyOn(apiClient, 'postLogAction').mockResolvedValue({
+      status: 'ok',
+      redact_enabled: false,
+      circuit: { state: 'CLOSED' },
+      proxy_mode: 'dry_run',
+      policy_mode: 'dry_run',
+      proxy_speed: {
+        ...makeHealth(40).proxy_speed,
+        dry_run: true,
+        proxy_mode: 'dry_run',
+      },
+    });
+    vi.spyOn(apiClient, 'getDryRunLab').mockResolvedValue({
+      active: false,
+      proxy_mode: 'passthrough',
+      experiment_state: 'completed',
+      active_preset: 'instant',
+      started_preset: 'instant',
+      current_preset: 'local_only',
+      mixed_policy: true,
+      session_id: 'dr-frozen-1',
+      completed_at: '2026-12-14T08:00:00Z',
+      elapsed_sec: 12,
+      observed_requests: 3,
+      would_adopt_requests: 2,
+      total_orig_tokens: 1500,
+      potential_saved_tokens: 300,
+      potential_savings_rate_pct: 20,
+      estimated_compiler_cost_usd: 0.002,
+      estimated_net_saved_usd: 0.004,
+      strategy_comparison: [
+        {
+          strategy: 'local_only',
+          label: '本地压缩',
+          potential_saved_tokens: 120,
+          potential_savings_rate_pct: 8,
+          estimated_overhead: 'low',
+          estimated_compiler_cost_usd: 0,
+          comparability: 'partial_measured',
+        },
+        {
+          strategy: 'balanced',
+          label: '混合策略实验（起始：极速模式）',
+          potential_saved_tokens: 300,
+          potential_savings_rate_pct: 20,
+          estimated_overhead: 'medium',
+          estimated_compiler_cost_usd: 0.002,
+          comparability: 'measured',
+          effective_preset: 'instant',
+        },
+      ],
+      recent_samples: [],
+    });
+
+    render(
+      <ToastProvider>
+        <ProxyView health={makeHealth(40)} authRevision={0} />
+      </ToastProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Dry-Run 实验室' }));
+    const labPanel = await screen.findByTestId('dry-run-lab-panel');
+    expect(labPanel).toHaveTextContent('实验策略：极速模式');
+    expect(labPanel).toHaveTextContent('混合策略实验');
+    expect(labPanel).toHaveTextContent('快照截止 2026-12-14T08:00:00Z');
+    expect(labPanel).toHaveTextContent('产生实际费用');
+  });
 });

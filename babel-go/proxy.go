@@ -707,9 +707,27 @@ type toolResultMemoEntry struct {
 }
 
 const (
-	toolResultMemoCapacity = 512
-	toolResultMemoTTL      = 30 * time.Minute
+	toolResultMemoCapacity         = 512
+	toolResultMemoTTL              = 30 * time.Minute
+	toolResultMemoMaxCompiledBytes = 64 * 1024
 )
+
+func summarizeDistillOmissions(out string) string {
+	var parts []string
+	if strings.Contains(out, "_babel_omitted_items") {
+		parts = append(parts, "已折叠大型数组中间重复项")
+	}
+	if strings.Contains(out, "[omitted ") {
+		parts = append(parts, "已折叠长文本/代码中间行")
+	}
+	if strings.Contains(out, "chars omitted]") {
+		parts = append(parts, "已截断超长列表项文本")
+	}
+	if len(parts) == 0 {
+		return "已保留首尾、诊断异常与结构签名"
+	}
+	return strings.Join(parts, "、")
+}
 
 type toolResultMemoKey struct {
 	sum    [32]byte
@@ -826,7 +844,12 @@ func translateToolResultBlockWithMode(ctx context.Context, protocol, role, text 
 		distilled bool
 	)
 	if memoHit {
-		localComp, origTok, compTok, changed, distilled = memo.compiled, memo.origTok, memo.compTok, memo.changed, memo.distilled
+		if memo.changed {
+			localComp = memo.compiled
+		} else {
+			localComp = text
+		}
+		origTok, compTok, changed, distilled = memo.origTok, memo.compTok, memo.changed, memo.distilled
 	} else {
 		if distillMode == "epoch" || distillMode == "aggressive" {
 			localComp, origTok, compTok, distilled = distillToolResultDeterministic(text, p.TokenEncoding, distillMode)
@@ -835,15 +858,28 @@ func translateToolResultBlockWithMode(ctx context.Context, protocol, role, text 
 		if !changed {
 			localComp, origTok, compTok, changed = localCompressToolResult(text, p.TokenEncoding, activeKeywords)
 		}
-		toolResultMemoMu.Lock()
-		toolResultMemoCache.Put(memoKey, toolResultMemoEntry{
-			compiled:  localComp,
-			origTok:   origTok,
-			compTok:   compTok,
-			changed:   changed,
-			distilled: distilled,
-		}, toolResultMemoTTL)
-		toolResultMemoMu.Unlock()
+		if !changed || strings.TrimSpace(localComp) == "" || compTok >= origTok {
+			if origTok <= 0 {
+				origTok = countProxyTokensContext(ctx, text, p.TokenEncoding)
+			}
+			toolResultMemoMu.Lock()
+			toolResultMemoCache.Put(memoKey, toolResultMemoEntry{
+				origTok: origTok,
+				compTok: origTok,
+				changed: false,
+			}, toolResultMemoTTL)
+			toolResultMemoMu.Unlock()
+		} else if len(localComp) <= toolResultMemoMaxCompiledBytes {
+			toolResultMemoMu.Lock()
+			toolResultMemoCache.Put(memoKey, toolResultMemoEntry{
+				compiled:  localComp,
+				origTok:   origTok,
+				compTok:   compTok,
+				changed:   true,
+				distilled: distilled,
+			}, toolResultMemoTTL)
+			toolResultMemoMu.Unlock()
+		}
 	}
 
 	if !changed || strings.TrimSpace(localComp) == "" || compTok >= origTok {
@@ -854,15 +890,17 @@ func translateToolResultBlockWithMode(ctx context.Context, protocol, role, text 
 		return text, "", origTok, origTok, false, false
 	}
 	toolMethod := "local_tool_result"
+	guardMethod := "local_guards"
 	if distilled {
 		toolMethod = "tool_result_distill"
+		guardMethod = "local_distill"
 	}
 	if memoHit {
-		// R4-P2-07: memoized tool-result compaction reuses prior guard validation instead of claiming fresh local_guards execution.
+		// R4-P2-07: memoized tool-result compaction reuses prior guard validation instead of claiming fresh guard execution.
 		recordRequestLocalCompressObservationWithGuard(ctx, time.Since(startedAt), toolMethod, origTok-compTok, "", 0)
-		recordRequestValidationReused(ctx, "local_guards")
+		recordRequestValidationReused(ctx, guardMethod)
 	} else {
-		recordRequestLocalCompressObservation(ctx, time.Since(startedAt), toolMethod, origTok-compTok, true, 0)
+		recordRequestLocalCompressObservationWithGuard(ctx, time.Since(startedAt), toolMethod, origTok-compTok, guardMethod, 0)
 	}
 	compacted := !dryRun
 	proxyMetrics.localFastTotal.Add(1)
@@ -884,10 +922,11 @@ func translateToolResultBlockWithMode(ctx context.Context, protocol, role, text 
 		if distillMode == "aggressive" {
 			modeLabel = "实时蒸馏"
 		}
-		reason = fmt.Sprintf("历史工具输出结构化蒸馏（%s · <1ms），保留首尾与结构签名", modeLabel)
+		omissionSummary := summarizeDistillOmissions(localComp)
+		reason = fmt.Sprintf("历史工具输出结构化摘要（%s · <1ms，有损策略可能省略中间细节；%s；可设 tool_result_distill=off 严格保留原文）", modeLabel, omissionSummary)
 		if dryRun {
 			decision = "dry_run_would_adopt"
-			reason = fmt.Sprintf("Dry-Run 观察模式：历史工具输出结构化蒸馏（%s · <1ms）可省 Token，实际已原样转发原文", modeLabel)
+			reason = fmt.Sprintf("Dry-Run 观察模式：历史工具输出结构化摘要（%s · <1ms，可能省略中间细节；%s）可省 Token，实际已原样转发原文", modeLabel, omissionSummary)
 		}
 	} else if dryRun {
 		decision = "dry_run_would_adopt"
@@ -2081,6 +2120,7 @@ func runProxyBlockTranslationsWithPolicy(ctx context.Context, protocol string, b
 					if distilled {
 						rc = telemetry.ReasonAdoptedDistill
 						st = "tool_result_distill"
+						vm = "local_distill"
 					}
 				}
 				results[0] = proxyBlockResult{compiled: comp, logID: id, origTok: oTok, compTok: cTok, localFast: comp != b.text && cTok < oTok, toolCompacted: compacted, toolDistilled: distilled, reasonCode: rc, strategy: st, validationMethod: vm}
@@ -2130,6 +2170,7 @@ func runProxyBlockTranslationsWithPolicy(ctx context.Context, protocol string, b
 					if distilled {
 						rc = telemetry.ReasonAdoptedDistill
 						st = "tool_result_distill"
+						vm = "local_distill"
 					}
 				}
 				results[i] = proxyBlockResult{compiled: comp, logID: id, origTok: oTok, compTok: cTok, localFast: comp != b.text && cTok < oTok, toolCompacted: compacted, toolDistilled: distilled, reasonCode: rc, strategy: st, validationMethod: vm}
@@ -2471,6 +2512,7 @@ type proxyProtocolAdapter struct {
 	collectBlocks      func(payload map[string]any, opts proxyCollectOptions, blocks *[]proxyTextBlock, estOrig, estComp *int)
 	prepareHeaders     func(dst, src http.Header)
 	extractUsage       func(respBytes []byte) proxyUpstreamUsage
+	checkResponseError func(respBytes []byte) (string, bool)
 	newSSESampler      func() *sseUsageSampler
 }
 
@@ -3203,6 +3245,17 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 					vDetail = "重复内容引用去重未通过，已保留原文"
 					vEvidence = append([]string(nil), obs.validationIssues...)
 				}
+			case "local_distill":
+				if vStatus == pipeline.StageStatusPassed {
+					vDetail = "历史工具输出结构化摘要完成（可能省略部分中间细节，未运行语义等价校验）"
+					vEvidence = []string{
+						"已对早期历史工具输出执行结构化摘要（保留首尾、异常/签名并标注省略量）",
+						"注意：历史摘要属于有损压缩，不等同于无损或语义等价证明；可通过 tool_result_distill=off 或 local_only 严格禁用",
+					}
+				} else {
+					vDetail = "历史工具输出结构化摘要未通过，已保留原文"
+					vEvidence = append([]string(nil), obs.validationIssues...)
+				}
 			case "local_guards":
 				if vStatus == pipeline.StageStatusPassed {
 					vDetail = "本地保护器校验通过（字面量/代码/数字不变量，未调用语义审计模型）"
@@ -3878,6 +3931,12 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		}
 		if len(respBytes) > 0 && hasEncodedBody {
 			respBytes = decompressBoundedProxyUsageBody(respBytes, contentEncoding)
+		}
+		if upstreamOK && len(respBytes) > 0 && adapter.checkResponseError != nil {
+			if errStatus, failed := adapter.checkResponseError(respBytes); failed {
+				failMidStream("upstream_error", fmt.Sprintf("上游响应状态为 %s，未计入有效节省", errStatus), true)
+				return
+			}
 		}
 		var realUsage proxyUpstreamUsage
 		if len(respBytes) > 0 {

@@ -85,9 +85,16 @@ func setDiskCacheEntryLocked(key string, entry CacheEntry) {
 	diskCache[key] = entry
 }
 
-// clearAllRuntimeCaches 清空磁盘/内存候选缓存、校验缓存、负缓存及预热频次记录，
-// 并立即同步落盘空缓存，确保重启后不会回读旧缓存。
-func clearAllRuntimeCaches() int {
+// ClearPersistenceResult describes the outcome of an explicit cache or audit history clear operation.
+type ClearPersistenceResult struct {
+	MemoryCleared        bool   `json:"memory_cleared"`
+	PersistenceCommitted bool   `json:"persistence_committed"`
+	RetryPending         bool   `json:"retry_pending"`
+	PersistenceMode      string `json:"persistence_mode,omitempty"`
+	Error                string `json:"error,omitempty"`
+}
+
+func clearAllRuntimeCachesWithResult() (int, ClearPersistenceResult) {
 	cacheMutex.Lock()
 	cleared := len(diskCache)
 	diskCache = make(map[string]CacheEntry)
@@ -101,12 +108,51 @@ func clearAllRuntimeCaches() int {
 	resetWarmupAdmissionCache()
 	resetContextArtifactCache()
 	resetToolSchemaArtifactCache()
-	saveDiskCache()
-	if !proxyValidationCachePersist {
-		if _, err := os.Stat(validationCacheFilePath()); err == nil {
-			saveValidationCache()
+
+	mode, writable, _, _, _, _ := currentPersistenceOwnership()
+	if !writable {
+		return cleared, ClearPersistenceResult{
+			MemoryCleared:        true,
+			PersistenceCommitted: false,
+			RetryPending:         false,
+			PersistenceMode:      mode,
 		}
 	}
+
+	var firstErr error
+	if err := saveDiskCacheOnlyErr(); err != nil {
+		firstErr = err
+	}
+	valErr := error(nil)
+	if proxyValidationCachePersist {
+		valErr = saveValidationCacheErr()
+	} else if _, err := os.Stat(validationCacheFilePath()); err == nil {
+		valErr = saveValidationCacheErr()
+	}
+	if firstErr == nil && valErr != nil {
+		firstErr = valErr
+	}
+	if firstErr != nil {
+		return cleared, ClearPersistenceResult{
+			MemoryCleared:        true,
+			PersistenceCommitted: false,
+			RetryPending:         true,
+			PersistenceMode:      mode,
+			Error:                sanitizeCircuitError(firstErr.Error()),
+		}
+	}
+	return cleared, ClearPersistenceResult{
+		MemoryCleared:        true,
+		PersistenceCommitted: true,
+		RetryPending:         false,
+		PersistenceMode:      mode,
+	}
+}
+
+// clearAllRuntimeCaches 清空磁盘/内存候选缓存、校验缓存、负缓存及预热频次记录，
+// 并立即同步落盘空缓存，确保重启后不会回读旧缓存。
+func clearAllRuntimeCaches() int {
+	cleared, _ := clearAllRuntimeCachesWithResult()
 	return cleared
 }
 
@@ -248,7 +294,10 @@ func writeJSONFileAtomic(path, tempPattern string, payload any) error {
 	return os.Rename(tmp, path)
 }
 
-func saveDiskCacheOnly() {
+func saveDiskCacheOnlyErr() error {
+	if !isStatePersistenceWritable() {
+		return nil
+	}
 	// Serialize snapshots and atomically replace the file: concurrent compiles must
 	// not truncate each other's JSON or let an older snapshot win a later write.
 	cachePersistMutex.Lock()
@@ -267,7 +316,13 @@ func saveDiskCacheOnly() {
 	if err := writeJSONFileAtomic(path, ".babel-cache-*", snapshot); err != nil {
 		cacheFlushDiskDirty.Store(true)
 		warnCachePersistFailure("disk_cache", path, err)
+		return err
 	}
+	return nil
+}
+
+func saveDiskCacheOnly() {
+	_ = saveDiskCacheOnlyErr()
 }
 
 func saveDiskCache() {
@@ -393,6 +448,9 @@ func startAsyncCacheFlusher(debounce time.Duration) func() {
 }
 
 func scheduleDiskCacheSave() {
+	if !isStatePersistenceWritable() {
+		return
+	}
 	cacheFlushDiskDirty.Store(true)
 	cacheFlushMu.Lock()
 	active := cacheFlushActive
@@ -411,7 +469,7 @@ func scheduleDiskCacheSave() {
 }
 
 func scheduleValidationCacheSave() {
-	if !proxyValidationCachePersist {
+	if !proxyValidationCachePersist || !isStatePersistenceWritable() {
 		return
 	}
 	cacheFlushValDirty.Store(true)

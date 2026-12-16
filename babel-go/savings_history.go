@@ -753,6 +753,9 @@ func saveSavingsHistoryErr() error {
 }
 
 func saveSavingsHistoryFileErr() (bool, error) {
+	if !isStatePersistenceWritable() {
+		return false, nil
+	}
 	savingsPersistMu.Lock()
 	defer savingsPersistMu.Unlock()
 

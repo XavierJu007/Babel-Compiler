@@ -114,11 +114,13 @@ func BuildWhyAdopted(d CompressionDecision) []string {
 		case telemetry.ReasonAdoptedCache:
 			bullets = append(bullets, "命中已校验的编译缓存，避免重复调用编译模型")
 		case telemetry.ReasonAdoptedDistill:
-			bullets = append(bullets, "对早期历史工具返回执行结构化蒸馏，保留近期完整上下文")
+			bullets = append(bullets, "对早期历史工具返回执行结构化摘要（保留近期完整轮次；可能省略部分中间细节）")
 		case telemetry.ReasonAdoptedLLM:
 			bullets = append(bullets, "编译模型完成高密度语义压缩并缩短有效 Token")
 		case telemetry.ReasonDryRun:
-			if d.CompressionSource == "local" || d.Strategy == StrategyLocalFast || d.Strategy == StrategyLocalToolSchema || d.Strategy == StrategyDistill {
+			if d.Strategy == StrategyDistill {
+				bullets = append(bullets, "Dry-Run 实验测算：历史工具输出摘要（可能省略细节）有效，实际仍原样转发原文至上游")
+			} else if d.CompressionSource == "local" || d.Strategy == StrategyLocalFast || d.Strategy == StrategyLocalToolSchema {
 				bullets = append(bullets, "Dry-Run 实验测算：本地确定性无损压缩有效，实际仍原样转发原文至上游")
 			} else {
 				bullets = append(bullets, "Dry-Run 实验测算有效，实际仍原样转发原文至上游")
@@ -136,6 +138,8 @@ func BuildWhyAdopted(d CompressionDecision) []string {
 				bullets = append(bullets, "重复内容引用去重（内容哈希一致，未运行语义审计）")
 			case "schema_structural_guards":
 				bullets = append(bullets, "工具 Schema 裁剪结构保护通过（未运行文本字面量/语义审计）")
+			case "local_distill":
+				bullets = append(bullets, "历史工具输出结构化摘要（可能省略中间细节，未运行语义等价校验）")
 			case "local_fast", "local_checks", "local_guards":
 				bullets = append(bullets, "本地确定性字面量/数值/模态不变量校验通过（未调用语义审计模型）")
 			}

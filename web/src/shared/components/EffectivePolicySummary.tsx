@@ -4,6 +4,7 @@ import { formatProxyModeMeta } from '../formatting/tokens';
 
 export interface EffectivePolicySummaryProps {
   configuredPreset?: string;
+  effectivePreset?: string;
   effectivePolicy?: ProxySpeedSummary | null;
   overrideSources?: Record<string, string> | null;
   policyRevision?: number;
@@ -15,10 +16,12 @@ const PRESET_LABEL: Record<string, string> = {
   instant: '极速模式',
   balanced: '平衡模式',
   custom: '自定义模式',
+  compat_default: '兼容默认配置',
 };
 
 export default function EffectivePolicySummary({
   configuredPreset,
+  effectivePreset,
   effectivePolicy,
   overrideSources,
   policyRevision,
@@ -41,8 +44,14 @@ export default function EffectivePolicySummary({
           <span className="font-semibold text-[var(--text-primary)]">实际生效策略快照</span>
           {configuredPreset && (
             <StatusTag
-              tone={configuredPreset === 'local_only' ? 'local' : 'info'}
+              tone={configuredPreset === 'local_only' ? 'local' : configuredPreset === 'compat_default' ? 'warn' : 'info'}
               label={`配置预设：${PRESET_LABEL[configuredPreset] || configuredPreset}`}
+            />
+          )}
+          {effectivePreset && effectivePreset !== configuredPreset && (
+            <StatusTag
+              tone={effectivePreset === 'custom' ? 'warn' : 'info'}
+              label={`实际等效：${PRESET_LABEL[effectivePreset] || effectivePreset}`}
             />
           )}
           {modeMeta && <StatusTag tone={modeMeta.tone} label={`模式：${modeMeta.label}`} />}

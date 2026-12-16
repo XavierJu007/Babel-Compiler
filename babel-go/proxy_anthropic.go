@@ -208,23 +208,29 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 										setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("messages"), jsonIdxStep(i), jsonKeyStep("content"), jsonIdxStep(j), jsonKeyStep("content"))
 									case []any:
 										for subIdx, sub := range tc {
-											if subMap, ok := sub.(map[string]any); ok && subMap["type"] == "text" {
-												if opts.skipCacheControl && hasCacheControl(subMap) {
-													t, _ := subMap["text"].(string)
-													tok := countProxyTokensContext(opts.ctx, t, opts.tokenEncoding)
-													*estOrig += tok
-													*estComp += tok
-													toolTracker.record(t, turnNum, slotGroup, callID, toolName, "", -1)
-													continue
-												}
-												if txt, ok := subMap["text"].(string); ok {
-													target := subMap
-													prevLen := len(*blocks)
-													appendProxyToolResultBlockWithEpochContext(opts.ctx, blocks, toolTracker, txt, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { target["text"] = v }, estOrig, estComp)
-													setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("messages"), jsonIdxStep(i), jsonKeyStep("content"), jsonIdxStep(j), jsonKeyStep("content"), jsonIdxStep(subIdx), jsonKeyStep("text"))
+											if subMap, ok := sub.(map[string]any); ok {
+												if subMap["type"] == "text" {
+													if opts.skipCacheControl && hasCacheControl(subMap) {
+														t, _ := subMap["text"].(string)
+														tok := countProxyTokensContext(opts.ctx, t, opts.tokenEncoding)
+														*estOrig += tok
+														*estComp += tok
+														toolTracker.record(t, turnNum, slotGroup, callID, toolName, "", -1)
+														continue
+													}
+													if txt, ok := subMap["text"].(string); ok {
+														target := subMap
+														prevLen := len(*blocks)
+														appendProxyToolResultBlockWithEpochContext(opts.ctx, blocks, toolTracker, txt, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { target["text"] = v }, estOrig, estComp)
+														setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("messages"), jsonIdxStep(i), jsonKeyStep("content"), jsonIdxStep(j), jsonKeyStep("content"), jsonIdxStep(subIdx), jsonKeyStep("text"))
+													}
+												} else if subMap["type"] != "image" {
+													accumulateRawJSONValueTokensWithContext(opts.ctx, subMap, opts.tokenEncoding, estOrig, estComp)
 												}
 											}
 										}
+									default:
+										accumulateRawJSONValueTokensWithContext(opts.ctx, tc, opts.tokenEncoding, estOrig, estComp)
 									}
 								} else {
 									accumulateRawContentTokensWithContext(opts.ctx, partMap["content"], opts.tokenEncoding, estOrig, estComp)

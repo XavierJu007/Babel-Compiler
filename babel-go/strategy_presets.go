@@ -7,11 +7,19 @@ import (
 )
 
 const (
-	StrategyPresetLocalOnly = "local_only"
-	StrategyPresetInstant   = "instant"
-	StrategyPresetBalanced  = "balanced"
-	StrategyPresetCustom    = "custom"
+	StrategyPresetLocalOnly     = "local_only"
+	StrategyPresetInstant       = "instant"
+	StrategyPresetBalanced      = "balanced"
+	StrategyPresetCustom        = "custom"
+	StrategyPresetCompatDefault = "compat_default"
 )
+
+func resolveConfiguredPreset(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return StrategyPresetCompatDefault
+	}
+	return normalizeStrategyPreset(raw)
+}
 
 type StrategyPresetSpec struct {
 	ID          string         `json:"id"`
@@ -49,8 +57,8 @@ func supportedStrategyPresets() []StrategyPresetSpec {
 	return []StrategyPresetSpec{
 		{
 			ID:          StrategyPresetLocalOnly,
-			Label:       "仅本地压缩",
-			Description: "不调用额外编译模型，仅使用 <1ms 本地确定性压缩与工具结果瘦身，零额外模型开销。",
+			Label:       "仅本地压缩（严格无损）",
+			Description: "不调用额外编译模型，关闭有损历史摘要（tool_result_distill=off），仅使用 <1ms 本地确定性无损压实与精确去重。",
 			Policy: map[string]any{
 				"local_fast_path":            true,
 				"async_warmup":               false,
@@ -63,7 +71,7 @@ func supportedStrategyPresets() []StrategyPresetSpec {
 		{
 			ID:          StrategyPresetInstant,
 			Label:       "极速模式",
-			Description: "前台绝不阻塞同步 LLM 编译：仅用缓存双命中或 <1ms 本地压缩立即放行，后台异步预热高价值片段。",
+			Description: "前台不阻塞同步 LLM 编译：复用缓存/本地压缩并后台预热；早期历史工具输出默认分代摘要（epoch，可能省略中间细节，可按需切回 off）。",
 			Policy: map[string]any{
 				"local_fast_path":            true,
 				"async_warmup":               true,
@@ -78,7 +86,7 @@ func supportedStrategyPresets() []StrategyPresetSpec {
 		{
 			ID:          StrategyPresetBalanced,
 			Label:       "平衡模式",
-			Description: "本地快路径 + 异步预热 + 缓存复用 + 上游缓存前缀保护，适合日常 Coding Agent 流量。",
+			Description: "本地快路径 + 异步预热 + 语义校验与缓存前缀保护；早期历史工具输出默认分代摘要（epoch，保留近期轮次并可能省略更早细节，可按需切回 off）。",
 			Recommended: true,
 			Policy: map[string]any{
 				"local_fast_path":            true,
@@ -225,9 +233,40 @@ type runtimePolicySnapshotView struct {
 	Policy           proxyPolicySnapshot
 	InstanceID       string
 	ConfiguredPreset string
+	EffectivePreset  string
 	EffectivePolicy  map[string]any
 	OverrideSources  map[string]string
 	Revision         uint64
+}
+
+var presetManagedPolicyFields = []string{
+	"local_fast_path",
+	"async_warmup",
+	"skip_cache_control",
+	"compress_tool_results",
+	"auto_repair_literals",
+	"compress_tool_descriptions",
+	"tool_result_distill",
+	"compile_budget",
+}
+
+func computeEffectivePreset(cfgPreset string, overrideSources map[string]string) string {
+	if cfgPreset == StrategyPresetCustom {
+		return StrategyPresetCustom
+	}
+	for _, field := range presetManagedPolicyFields {
+		src := strings.TrimSpace(overrideSources[field])
+		if src == "" || src == "default" {
+			continue
+		}
+		if cfgPreset == StrategyPresetCompatDefault {
+			return StrategyPresetCustom
+		}
+		if !strings.HasPrefix(src, "preset:") {
+			return StrategyPresetCustom
+		}
+	}
+	return cfgPreset
 }
 
 // snapshotRuntimePolicyTransparency captures runtime policy, proxy_mode, override sources,
@@ -235,10 +274,12 @@ type runtimePolicySnapshotView struct {
 // management endpoints can never emit a torn policy/revision pair (R6-P1-01).
 func snapshotRuntimePolicyTransparency(effProfile Profile) runtimePolicySnapshotView {
 	polSnap, overrideSources := snapshotProxyPolicyWithOverrides()
+	cfgPreset := resolveConfiguredPreset(effProfile.StrategyPreset)
 	return runtimePolicySnapshotView{
 		Policy:           polSnap,
 		InstanceID:       serverInstanceID,
-		ConfiguredPreset: normalizeStrategyPreset(effProfile.StrategyPreset),
+		ConfiguredPreset: cfgPreset,
+		EffectivePreset:  computeEffectivePreset(cfgPreset, overrideSources),
 		EffectivePolicy:  proxySpeedSummaryFromSnapshot(polSnap),
 		OverrideSources:  overrideSources,
 		Revision:         polSnap.Revision,

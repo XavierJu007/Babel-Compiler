@@ -25,9 +25,14 @@ import (
 )
 
 type instanceProofRecord struct {
-	Addr  string `json:"addr"`
-	PID   int    `json:"pid"`
-	Token string `json:"token"`
+	Addr       string `json:"addr"`
+	PID        int    `json:"pid"`
+	Token      string `json:"token"`
+	Version    string `json:"version,omitempty"`
+	Commit     string `json:"commit,omitempty"`
+	Mode       string `json:"mode,omitempty"`
+	Executable string `json:"executable,omitempty"`
+	StartedAt  string `json:"started_at,omitempty"`
 }
 
 var (
@@ -119,6 +124,16 @@ func registerInstanceProof(addr string) func() {
 	}
 	activeInstanceTokensMu.Unlock()
 
+	exePath, _ := os.Executable()
+	if len(exePath) > 1024 {
+		exePath = ""
+	}
+	mode := string(snapshotProxyPolicy().ProxyMode)
+	if mode == "" {
+		mode = "active"
+	}
+	startedAt := time.Now().UTC().Format(time.RFC3339)
+
 	var createdPaths []string
 	for _, a := range allAddrs {
 		proofPath, pathErr := babelInstanceProofPath(a)
@@ -145,7 +160,17 @@ func registerInstanceProof(addr string) func() {
 				}
 			}
 			if dirTrusted {
-				if data, mErr := json.Marshal(instanceProofRecord{Addr: a, PID: os.Getpid(), Token: token}); mErr == nil {
+				rec := instanceProofRecord{
+					Addr:       a,
+					PID:        os.Getpid(),
+					Token:      token,
+					Version:    version,
+					Commit:     commit,
+					Mode:       mode,
+					Executable: exePath,
+					StartedAt:  startedAt,
+				}
+				if data, mErr := json.Marshal(rec); mErr == nil {
 					if tmp, cErr := os.CreateTemp(dir, ".instance-*"); cErr == nil {
 						tmpName := tmp.Name()
 						_, wErr := tmp.Write(data)
@@ -575,6 +600,7 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			PreferredAddr:        listenPref,
 			AutoOpen:             false,
 			Quiet:                true,
+			Ephemeral:            true,
 			DefaultProfile:       strings.TrimSpace(*profileName),
 			UpstreamURL:          upstreamURLOverride,
 			UpstreamOpenAI:       upstreamOpenAIOverride,
@@ -615,10 +641,23 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		statusSuffix := ""
 		if hasBeforeStats {
-			if beforeStats.ProxySpeed.DryRun {
+			switch resolveWrapProxyMode(beforeStats) {
+			case "dry_run":
 				statusSuffix += " [DRY-RUN 观察模式]"
-			} else {
+			case "passthrough":
+				statusSuffix += " [PASSTHROUGH 仅透传]"
+			default:
 				statusSuffix += " [LIVE]"
+			}
+			switch beforeStats.PersistenceHealth.Mode {
+			case persistenceModeEphemeralReadonly:
+				statusSuffix += " [账本隔离:仅内存]"
+			case persistenceModeSecondaryReadonly:
+				if beforeStats.PersistenceHealth.OwnerPID > 0 {
+					statusSuffix += fmt.Sprintf(" [账本只读:PID %d]", beforeStats.PersistenceHealth.OwnerPID)
+				} else {
+					statusSuffix += " [账本只读]"
+				}
 			}
 			if len(beforeStats.ProxySpeed.DefaultDomains) > 0 {
 				statusSuffix += " [domains=" + strings.Join(beforeStats.ProxySpeed.DefaultDomains, ",") + "]"
@@ -745,7 +784,8 @@ func deriveWrapUpstreams(p Profile, explicit map[string]bool, getenv func(string
 }
 
 type wrapProxyStats struct {
-	Profile struct {
+	ProxyMode string `json:"proxy_mode"`
+	Profile   struct {
 		Name              string `json:"name"`
 		Model             string `json:"model"`
 		UpstreamURL       string `json:"upstream_url"`
@@ -755,10 +795,18 @@ type wrapProxyStats struct {
 	} `json:"profile"`
 	ProxySpeed struct {
 		DryRun           bool     `json:"dry_run"`
+		ProxyMode        string   `json:"proxy_mode"`
 		SkipCacheControl bool     `json:"skip_cache_control"`
 		DefaultDomains   []string `json:"default_domains"`
 		ToolResultKeep   int      `json:"tool_result_keep_recent"`
 	} `json:"proxy_speed"`
+	PersistenceHealth struct {
+		Status    string `json:"status"`
+		Mode      string `json:"mode"`
+		Writable  *bool  `json:"writable,omitempty"`
+		OwnerPID  int    `json:"owner_pid,omitempty"`
+		OwnerAddr string `json:"owner_addr,omitempty"`
+	} `json:"persistence_health"`
 	Circuit struct {
 		State    string `json:"state"`
 		Failures int    `json:"failures"`
@@ -777,6 +825,30 @@ type wrapProxyStats struct {
 		NetSavedTokens      int64   `json:"net_saved_tokens"`
 		NetSavedUSD         float64 `json:"net_saved_usd"`
 	} `json:"roi"`
+}
+
+func resolveWrapProxyMode(stats wrapProxyStats) string {
+	raw := firstNonEmpty(strings.TrimSpace(stats.ProxyMode), strings.TrimSpace(stats.ProxySpeed.ProxyMode))
+	if raw != "" {
+		if norm, err := normalizeProxyMode(raw); err == nil {
+			return string(norm)
+		}
+	}
+	if stats.ProxySpeed.DryRun {
+		return "dry_run"
+	}
+	return "active"
+}
+
+func formatCLIProxyModeBadge(mode string) string {
+	switch mode {
+	case "dry_run":
+		return "DRY-RUN"
+	case "passthrough":
+		return "PASSTHROUGH"
+	default:
+		return "LIVE"
+	}
 }
 
 func fetchWrapProxyStats(addr string) (wrapProxyStats, bool) {

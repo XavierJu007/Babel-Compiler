@@ -34,8 +34,10 @@ const OVERHEAD_LABEL: Record<string, string> = {
 
 const PRESET_LABEL: Record<string, string> = {
   local_only: '仅本地压缩',
+  instant: '极速模式',
   balanced: '平衡模式',
   custom: '自定义模式',
+  compat_default: '兼容默认配置',
 };
 
 function resolveComparabilityMeta(row: DryRunStrategyComparison): {
@@ -115,7 +117,7 @@ export default function DryRunLabPanel({
   const isRunning = experimentState === 'running' || Boolean(lab?.active);
   const proxyModeMeta = formatProxyModeMeta(proxyMode);
   const expStateMeta = formatExperimentStateMeta(experimentState);
-  const activePreset = lab?.active_preset || strategyPreset || 'balanced';
+  const activePreset = lab?.started_preset || lab?.active_preset || strategyPreset || 'balanced';
 
   const runLabAction = async (
     action: 'start' | 'reset' | 'stop' | 'enable_compression',
@@ -200,6 +202,13 @@ export default function DryRunLabPanel({
             tone={expStateMeta.tone}
             label={`实验状态：${expStateMeta.label}`}
           />
+          {lab?.started_preset && (
+            <StatusTag
+              tone="info"
+              label={`实验策略：${PRESET_LABEL[lab.started_preset] || lab.started_preset}`}
+            />
+          )}
+          {lab?.mixed_policy && <StatusTag tone="warn" label="混合策略实验" />}
           <span className="text-xs text-[var(--text-muted)]">
             实验估算结果 · 不计入已实现节省
           </span>
@@ -258,7 +267,11 @@ export default function DryRunLabPanel({
                 disabled={isOffline || busyAction !== null}
                 loading={busyAction === 'start'}
                 onClick={() =>
-                  void runLabAction('start', '已开启 Dry-Run 观察实验（仅测算不改写）', 'warn')
+                  void runLabAction(
+                    'start',
+                    '已开启 Dry-Run 观察实验（不改写上游请求，若已启用编译/校验模型仍会产生真实调用费用）',
+                    'warn',
+                  )
                 }
               >
                 <Play className="h-3 w-3" aria-hidden="true" />
@@ -309,6 +322,17 @@ export default function DryRunLabPanel({
       </div>
 
       <div className="space-y-4 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-3 py-2 text-xs text-[var(--text-secondary)]">
+          <span>
+            费用与截止说明：观察模式不会改写发往上游的请求，但仍可能按策略调用已配置的编译/校验/后台预热模型并产生实际费用。
+          </span>
+          {lab?.completed_at && (
+            <span className="font-mono text-[var(--text-muted)]">
+              快照截止 {lab.completed_at}（结束后的迟到预热调用不计入该快照）
+            </span>
+          )}
+        </div>
+
         {/* Core Experiment Stats */}
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
           <div className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-3 py-2">

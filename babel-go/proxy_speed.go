@@ -578,6 +578,27 @@ func applyValidatedPatchLocked(v validatedProxyPolicyPatch, source string) (mode
 	return modeUpdated, newMode
 }
 
+func effectivePolicyDigest(snap proxyPolicySnapshot) string {
+	canon := fmt.Sprintf(
+		"sc=%t|cd=%t|ct=%t|ar=%t|td=%t|distill=%s|aw=%t|snp=%t|lf=%t|cb=%s|wh=%d|mr=%d|dom=%s|kr=%d",
+		snap.SkipCacheControl,
+		snap.CompressDeveloper,
+		snap.CompressToolResults,
+		snap.AutoRepairLiterals,
+		snap.CompressToolDescriptions,
+		snap.ToolResultDistill,
+		snap.AsyncWarmup,
+		snap.SkipNonProse,
+		snap.LocalFastPath,
+		snap.CompileBudget.String(),
+		snap.WarmupUserMinHits,
+		snap.MinRunes,
+		strings.Join(snap.DefaultDomains, ","),
+		snap.ToolResultKeepRecent,
+	)
+	return sha256Hex(canon)[:16]
+}
+
 // publishProxyPolicyAtomicallyWithSnapshot resolves and publishes one or more validated patches
 // into runtime policy state in a single atomic critical section with a single revision bump (A-P2-04 / R5-P1-01),
 // returning the exact published snapshot and override sources for that revision.
@@ -606,9 +627,7 @@ func publishProxyPolicyAtomicallyWithSnapshot(preset string, patches ...sourcedV
 	if anyModeUpdate {
 		dryRunLab.SyncMode(finalMode, time.Now())
 	}
-	if preset != "" {
-		dryRunLab.SyncPreset(normalizeStrategyPreset(preset))
-	}
+	dryRunLab.SyncPresetWithMeta(preset, snap.Revision, effectivePolicyDigest(snap))
 	return snap, overrides
 }
 

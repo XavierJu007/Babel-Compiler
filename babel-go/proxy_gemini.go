@@ -302,6 +302,15 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 					if !ok {
 						continue
 					}
+					fnCall, hasFnCall := partMap["functionCall"].(map[string]any)
+					if !hasFnCall {
+						fnCall, hasFnCall = partMap["function_call"].(map[string]any)
+					}
+					if hasFnCall {
+						accumulateRawJSONValueTokensWithContext(opts.ctx, fnCall["name"], opts.tokenEncoding, estOrig, estComp)
+						accumulateRawJSONValueTokensWithContext(opts.ctx, fnCall["args"], opts.tokenEncoding, estOrig, estComp)
+						continue
+					}
 					fnRespKey := "functionResponse"
 					fnResp, hasFnResp := partMap[fnRespKey].(map[string]any)
 					if !hasFnResp {
@@ -333,6 +342,8 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 										prevLen := len(*blocks)
 										appendProxyToolResultBlockWithEpochContext(opts.ctx, blocks, toolTracker, strVal, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { targetObj[fieldKey] = v }, estOrig, estComp)
 										setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("contents"), jsonIdxStep(idx), jsonKeyStep("parts"), jsonIdxStep(partIdx), jsonKeyStep(fnRespKey), jsonKeyStep("response"), jsonKeyStep(fieldKey))
+									} else {
+										accumulateRawJSONValueTokensWithContext(opts.ctx, respObj[k], opts.tokenEncoding, estOrig, estComp)
 									}
 								}
 							} else {
@@ -342,6 +353,8 @@ var geminiProxyAdapter = proxyProtocolAdapter{
 										*estOrig += t
 										*estComp += t
 										toolTracker.record(strVal, turnNum, slotGroup, callID, toolName, "", -1)
+									} else {
+										accumulateRawJSONValueTokensWithContext(opts.ctx, respObj[k], opts.tokenEncoding, estOrig, estComp)
 									}
 								}
 							}

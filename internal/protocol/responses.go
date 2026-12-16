@@ -59,6 +59,22 @@ func (ResponsesAdapter) BuildTargetURL(upstreamBase, _ string, rawQuery string) 
 	return MergeRequestQuery(BuildOpenAIResponsesURL(upstreamBase), rawQuery), nil
 }
 
+// ExtractResponsesOutcomeError reports a non-streaming OpenAI Responses terminal failure/incompletion status.
+func ExtractResponsesOutcomeError(respBytes []byte) (string, bool) {
+	var resp struct {
+		Status string `json:"status"`
+	}
+	if json.Unmarshal(respBytes, &resp) != nil {
+		return "", false
+	}
+	switch strings.ToLower(strings.TrimSpace(resp.Status)) {
+	case "failed", "incomplete", "cancelled", "canceled":
+		return strings.ToLower(strings.TrimSpace(resp.Status)), true
+	default:
+		return "", false
+	}
+}
+
 // ExtractResponsesUsage extracts input and cached token counts from an OpenAI Responses JSON payload.
 func ExtractResponsesUsage(respBytes []byte) Usage {
 	var resp struct {

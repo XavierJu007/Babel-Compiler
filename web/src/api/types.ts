@@ -77,6 +77,12 @@ export interface PersistenceStoreHealth {
 
 export interface PersistenceHealth {
   status: 'ok' | 'degraded' | 'error' | string;
+  mode?: 'primary_owner' | 'ephemeral_readonly' | 'secondary_readonly' | string;
+  writable?: boolean;
+  owner_pid?: number;
+  owner_addr?: string;
+  lock_path?: string;
+  note?: string;
   last_success_at?: string;
   last_attempt_at?: string;
   failed_reads?: number;
@@ -166,6 +172,7 @@ export interface ConfigResponse {
   validation_modes: string[];
   strategy_presets?: StrategyPresetOption[];
   configured_preset?: StrategyPresetId | string;
+  effective_preset?: StrategyPresetId | string;
   effective_policy?: ProxySpeedSummary;
   override_sources?: Record<string, string>;
   policy_revision?: number;
@@ -196,6 +203,15 @@ export interface ConfigSaveRequest {
   strategy_preset?: StrategyPresetId;
 }
 
+export interface ClearHistoryResponse {
+  status: 'cleared' | 'partial' | string;
+  memory_cleared?: boolean;
+  persistence_committed?: boolean;
+  retry_pending?: boolean;
+  persistence_mode?: string;
+  error?: string;
+}
+
 export interface ConfigMutationResponse {
   status: string;
   config_path?: string;
@@ -203,6 +219,11 @@ export interface ConfigMutationResponse {
   cache_count?: number;
   cache_bytes?: number;
   cache_path?: string;
+  memory_cleared?: boolean;
+  persistence_committed?: boolean;
+  retry_pending?: boolean;
+  persistence_mode?: string;
+  error?: string;
 }
 
 export interface ConfigTestRequest {
@@ -696,6 +717,9 @@ export interface PricingSnapshot {
 
 export interface RequestMetering {
   original_tokens: number;
+  measured_content_tokens?: number;
+  estimated_full_original_tokens?: number;
+  denominator_note?: string;
   sent_tokens: number;
   saved_tokens: number;
   candidate_tokens?: number;
@@ -794,8 +818,14 @@ export interface DryRunLabSummary {
   proxy_mode?: ProxyMode | string;
   experiment_state?: ExperimentState | string;
   active_preset?: StrategyPresetId | string;
+  started_preset?: StrategyPresetId | string;
+  current_preset?: StrategyPresetId | string;
+  started_policy_revision?: number;
+  effective_policy_digest?: string;
+  mixed_policy?: boolean;
   session_id: string;
   started_at?: string;
+  completed_at?: string;
   elapsed_sec: number;
   observed_requests: number;
   would_adopt_requests: number;
@@ -860,6 +890,7 @@ export interface ProxyLogsResponse {
   experiment_state?: ExperimentState | string;
   strategy_preset?: StrategyPresetId | string;
   configured_preset?: StrategyPresetId | string;
+  effective_preset?: StrategyPresetId | string;
   effective_policy?: ProxySpeedSummary;
   override_sources?: Record<string, string>;
   policy_revision?: number;
@@ -1245,6 +1276,7 @@ export interface HealthResponse {
   experiment_state?: ExperimentState | string;
   strategy_preset?: StrategyPresetId | string;
   configured_preset?: StrategyPresetId | string;
+  effective_preset?: StrategyPresetId | string;
   effective_policy?: ProxySpeedSummary;
   override_sources?: Record<string, string>;
   policy_revision?: number;

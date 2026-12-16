@@ -173,6 +173,8 @@ function formatStageMethodLabel(method?: string): string {
       return '工具 Schema 结构保护';
     case 'duplicate_backref':
       return '重复引用去重';
+    case 'local_distill':
+      return '历史摘要蒸馏（可能省略细节）';
     case 'local_guards':
       return '本地保护器';
     case 'literal_repair':

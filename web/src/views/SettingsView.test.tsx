@@ -110,10 +110,20 @@ describe('SettingsView', () => {
     expect(screen.getByRole('heading', { name: '数据与缓存' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '高级设置' })).toBeInTheDocument();
 
-    // 3 strategy presets
+    // Strategy presets use native radio inputs and Data Handling Summary is rendered
     expect(screen.getByRole('radio', { name: /仅本地压缩/ })).toBeInTheDocument();
-    expect(screen.getByRole('radio', { name: /平衡模式（推荐）/ })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByRole('radio', { name: /极速模式/ })).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: /平衡模式（推荐）/ })).toBeChecked();
     expect(screen.getByRole('radio', { name: /自定义模式/ })).toBeInTheDocument();
+
+    const dataSummary = screen.getByTestId('data-handling-summary');
+    expect(dataSummary).toHaveTextContent('当前配置的数据处理摘要');
+    expect(dataSummary).toHaveTextContent('主写入实例');
+
+    // Selecting native radio preset updates checked state and Data Handling Summary
+    fireEvent.click(screen.getByRole('radio', { name: /仅本地压缩/ }));
+    expect(screen.getByRole('radio', { name: /仅本地压缩/ })).toBeChecked();
+    expect(screen.getByTestId('data-handling-summary')).toHaveTextContent('已关闭（零外部编译）');
 
     // Advanced section is collapsed by default
     expect(screen.queryByLabelText('推理深度上限')).not.toBeInTheDocument();

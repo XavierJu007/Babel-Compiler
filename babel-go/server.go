@@ -471,7 +471,7 @@ func newServerMux() *http.ServeMux {
 			cacheMutex.RUnlock()
 
 			effProfile, _ := resolveEffectiveServerProfile(cfg)
-			cfgPreset, effPolicy, overrideSrcs, policyRev := proxyPolicyTransparency(effProfile)
+			polView := snapshotRuntimePolicyTransparency(effProfile)
 
 			json.NewEncoder(w).Encode(map[string]any{
 				"active_profile":    cfg.ActiveProfile,
@@ -483,10 +483,11 @@ func newServerMux() *http.ServeMux {
 				"token_encodings":   supportedTokenEncodings(),
 				"validation_modes":  []string{"compare", "blind"},
 				"strategy_presets":  supportedStrategyPresets(),
-				"configured_preset": cfgPreset,
-				"effective_policy":  effPolicy,
-				"override_sources":  overrideSrcs,
-				"policy_revision":   policyRev,
+				"configured_preset": polView.ConfiguredPreset,
+				"effective_preset":  polView.EffectivePreset,
+				"effective_policy":  polView.EffectivePolicy,
+				"override_sources":  polView.OverrideSources,
+				"policy_revision":   polView.Revision,
 			})
 			return
 		}
@@ -591,14 +592,28 @@ func newServerMux() *http.ServeMux {
 				}
 				cfg.ActiveProfile = name
 			case "clear_cache":
-				cleared := clearAllRuntimeCaches()
-				json.NewEncoder(w).Encode(map[string]any{
-					"status":          "ok",
-					"cleared_entries": cleared,
-					"cache_count":     0,
-					"cache_bytes":     0,
-					"cache_path":      cacheFilePath(),
-				})
+				cleared, persistRes := clearAllRuntimeCachesWithResult()
+				status := "ok"
+				if persistRes.RetryPending {
+					status = "partial"
+				}
+				resp := map[string]any{
+					"status":                status,
+					"cleared_entries":       cleared,
+					"cache_count":           0,
+					"cache_bytes":           0,
+					"cache_path":            cacheFilePath(),
+					"memory_cleared":        persistRes.MemoryCleared,
+					"persistence_committed": persistRes.PersistenceCommitted,
+					"retry_pending":         persistRes.RetryPending,
+				}
+				if persistRes.PersistenceMode != "" {
+					resp["persistence_mode"] = persistRes.PersistenceMode
+				}
+				if persistRes.Error != "" {
+					resp["error"] = persistRes.Error
+				}
+				json.NewEncoder(w).Encode(resp)
 				return
 			default:
 				existing := cfg.Profiles[name]
@@ -763,18 +778,24 @@ func newServerMux() *http.ServeMux {
 				_ = applyStrategyPresetToRuntime(*req.StrategyPreset)
 			} else if req.Action == "switch" || (req.Action == "delete" && cfg.ActiveProfile != prevActive) {
 				if switchedProf, ok := cfg.Profiles[cfg.ActiveProfile]; ok {
-					_ = applyStrategyPresetToRuntime(normalizeStrategyPreset(switchedProf.StrategyPreset))
+					if strings.TrimSpace(switchedProf.StrategyPreset) != "" {
+						_ = applyStrategyPresetToRuntime(normalizeStrategyPreset(switchedProf.StrategyPreset))
+					} else {
+						curSnap := snapshotProxyPolicy()
+						dryRunLab.SyncPresetWithMeta(StrategyPresetCompatDefault, curSnap.Revision, effectivePolicyDigest(curSnap))
+					}
 				}
 			}
 			effProfile, _ := syncServerCircuitBreakers(cfg)
-			cfgPreset, effPolicy, overrideSrcs, policyRev := proxyPolicyTransparency(effProfile)
+			polView := snapshotRuntimePolicyTransparency(effProfile)
 			json.NewEncoder(w).Encode(map[string]any{
 				"status":            "ok",
 				"config_path":       configPath(),
-				"configured_preset": cfgPreset,
-				"effective_policy":  effPolicy,
-				"override_sources":  overrideSrcs,
-				"policy_revision":   policyRev,
+				"configured_preset": polView.ConfiguredPreset,
+				"effective_preset":  polView.EffectivePreset,
+				"effective_policy":  polView.EffectivePolicy,
+				"override_sources":  polView.OverrideSources,
+				"policy_revision":   polView.Revision,
 			})
 			return
 		}
@@ -1048,11 +1069,12 @@ func newServerMux() *http.ServeMux {
 					publishedPreset = normPreset
 				} else {
 					effProfile, _ := resolveEffectiveServerProfile(loadConfig())
-					publishedPreset = normalizeStrategyPreset(effProfile.StrategyPreset)
+					publishedPreset = resolveConfiguredPreset(effProfile.StrategyPreset)
 				}
+				publishedEffPreset := computeEffectivePreset(publishedPreset, publishedOverrides)
 				publishNow := time.Now()
 				dryRunLab.SyncMode(publishedSnap.ProxyMode, publishNow)
-				dryRunLab.SyncPreset(publishedPreset)
+				dryRunLab.SyncPresetWithMeta(publishedEffPreset, publishedSnap.Revision, effectivePolicyDigest(publishedSnap))
 				publishedLabSum = dryRunLab.Summary(publishNow)
 				hasPublishedPolicy = true
 				configMutationMutex.Unlock()
@@ -1062,6 +1084,7 @@ func newServerMux() *http.ServeMux {
 			var (
 				polSnap      proxyPolicySnapshot
 				cfgPreset    string
+				effPreset    string
 				effPolicy    map[string]any
 				overrideSrcs map[string]string
 				policyRev    uint64
@@ -1070,6 +1093,7 @@ func newServerMux() *http.ServeMux {
 			if hasPublishedPolicy {
 				polSnap = publishedSnap
 				cfgPreset = publishedPreset
+				effPreset = computeEffectivePreset(publishedPreset, publishedOverrides)
 				effPolicy = proxySpeedSummaryFromSnapshot(publishedSnap)
 				overrideSrcs = publishedOverrides
 				policyRev = publishedSnap.Revision
@@ -1079,11 +1103,10 @@ func newServerMux() *http.ServeMux {
 				polView := snapshotRuntimePolicyTransparency(effProfile)
 				polSnap = polView.Policy
 				cfgPreset = polView.ConfiguredPreset
+				effPreset = polView.EffectivePreset
 				effPolicy = polView.EffectivePolicy
 				overrideSrcs = polView.OverrideSources
 				policyRev = polView.Revision
-				dryRunLab.SyncMode(polSnap.ProxyMode, now)
-				dryRunLab.SyncPreset(cfgPreset)
 				labSum = dryRunLab.Summary(now)
 			}
 			json.NewEncoder(w).Encode(map[string]any{
@@ -1099,6 +1122,7 @@ func newServerMux() *http.ServeMux {
 				"experiment_state":  string(labSum.ExperimentState),
 				"strategy_preset":   cfgPreset,
 				"configured_preset": cfgPreset,
+				"effective_preset":  effPreset,
 				"effective_policy":  effPolicy,
 				"override_sources":  overrideSrcs,
 				"policy_revision":   policyRev,
@@ -1160,8 +1184,6 @@ func newServerMux() *http.ServeMux {
 		snapSeq := nextServerSnapshotSeq()
 		polView := snapshotRuntimePolicyTransparency(effProfile)
 		polSnap := polView.Policy
-		dryRunLab.SyncMode(polSnap.ProxyMode, now)
-		dryRunLab.SyncPreset(polView.ConfiguredPreset)
 		labSum := dryRunLab.Summary(now)
 		roiMap, sessionROIMap, ledgerROIMap := buildProxyROISummaries(effProfile)
 		resp := map[string]any{
@@ -1173,6 +1195,7 @@ func newServerMux() *http.ServeMux {
 			"experiment_state":     string(labSum.ExperimentState),
 			"strategy_preset":      polView.ConfiguredPreset,
 			"configured_preset":    polView.ConfiguredPreset,
+			"effective_preset":     polView.EffectivePreset,
 			"effective_policy":     polView.EffectivePolicy,
 			"override_sources":     polView.OverrideSources,
 			"policy_revision":      polView.Revision,
@@ -1219,8 +1242,24 @@ func newServerMux() *http.ServeMux {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodDelete {
-			clearAuditHistory()
-			json.NewEncoder(w).Encode(map[string]string{"status": "cleared"})
+			persistRes := clearAuditHistoryWithResult()
+			status := "cleared"
+			if persistRes.RetryPending {
+				status = "partial"
+			}
+			resp := map[string]any{
+				"status":                status,
+				"memory_cleared":        persistRes.MemoryCleared,
+				"persistence_committed": persistRes.PersistenceCommitted,
+				"retry_pending":         persistRes.RetryPending,
+			}
+			if persistRes.PersistenceMode != "" {
+				resp["persistence_mode"] = persistRes.PersistenceMode
+			}
+			if persistRes.Error != "" {
+				resp["error"] = persistRes.Error
+			}
+			json.NewEncoder(w).Encode(resp)
 			return
 		}
 		if r.Method != http.MethodGet {
@@ -1380,9 +1419,6 @@ func newServerMux() *http.ServeMux {
 		effProfile, _ := resolveEffectiveServerProfile(loadConfig())
 		if r.Method == http.MethodGet {
 			now := time.Now()
-			polSnap := snapshotProxyPolicy()
-			dryRunLab.SyncMode(polSnap.ProxyMode, now)
-			dryRunLab.SyncPreset(normalizeStrategyPreset(effProfile.StrategyPreset))
 			writeJSONWithWeakETag(w, r, dryRunLab.Snapshot(now))
 			return
 		}
@@ -1435,22 +1471,27 @@ func newServerMux() *http.ServeMux {
 				// R5-P1-01: serialize Dry-Run Lab policy transitions under configMutationMutex with
 				// atomic publication so concurrent update_policy CAS calls can never race.
 				configMutationMutex.Lock()
-				polSnap, _ = publishProxyPolicyAtomicallyWithSnapshot("", sourcedValidatedPatch{patch: validated, source: "dry_run_lab"})
+				var overrides map[string]string
+				polSnap, overrides = publishProxyPolicyAtomicallyWithSnapshot("", sourcedValidatedPatch{patch: validated, source: "dry_run_lab"})
+				effPreset := computeEffectivePreset(resolveConfiguredPreset(effProfile.StrategyPreset), overrides)
+				digest := effectivePolicyDigest(polSnap)
 				if isStart {
-					dryRunLab.Start(now)
+					dryRunLab.StartWithPolicy(now, effPreset, polSnap.Revision, digest)
 				} else if isStop {
 					dryRunLab.Stop(now)
+					dryRunLab.SyncMode(polSnap.ProxyMode, now)
 				}
-				dryRunLab.SyncMode(polSnap.ProxyMode, now)
-				dryRunLab.SyncPreset(normalizeStrategyPreset(effProfile.StrategyPreset))
 				snap = dryRunLab.Snapshot(now)
 				configMutationMutex.Unlock()
 			} else {
+				configMutationMutex.Lock()
+				polView := snapshotRuntimePolicyTransparency(effProfile)
+				polSnap = polView.Policy
 				dryRunLab.Reset(now)
-				polSnap = snapshotProxyPolicy()
 				dryRunLab.SyncMode(polSnap.ProxyMode, now)
-				dryRunLab.SyncPreset(normalizeStrategyPreset(effProfile.StrategyPreset))
+				dryRunLab.SyncPresetWithMeta(polView.EffectivePreset, polView.Revision, effectivePolicyDigest(polSnap))
 				snap = dryRunLab.Snapshot(now)
+				configMutationMutex.Unlock()
 			}
 			json.NewEncoder(w).Encode(map[string]any{
 				"status":           "ok",
@@ -1502,8 +1543,6 @@ func newServerMux() *http.ServeMux {
 		snapSeq := nextServerSnapshotSeq()
 		polView := snapshotRuntimePolicyTransparency(effProfile)
 		polSnap := polView.Policy
-		dryRunLab.SyncMode(polSnap.ProxyMode, now)
-		dryRunLab.SyncPreset(polView.ConfiguredPreset)
 		labSum := dryRunLab.Summary(now)
 		healthROIMap, healthSessionROIMap, healthLedgerROIMap := buildProxyROISummaries(effProfile)
 		healthPayload := map[string]any{
@@ -1518,6 +1557,7 @@ func newServerMux() *http.ServeMux {
 			"experiment_state":     string(labSum.ExperimentState),
 			"strategy_preset":      polView.ConfiguredPreset,
 			"configured_preset":    polView.ConfiguredPreset,
+			"effective_preset":     polView.EffectivePreset,
 			"effective_policy":     polView.EffectivePolicy,
 			"override_sources":     polView.OverrideSources,
 			"policy_revision":      polView.Revision,
@@ -1602,6 +1642,7 @@ type serverStartOpts struct {
 	LANMode              bool
 	AutoOpen             bool
 	Quiet                bool
+	Ephemeral            bool
 	DefaultProfile       string
 	UpstreamURL          *string
 	UpstreamOpenAI       *string
@@ -1726,20 +1767,69 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 	}
 	if len(startupPatches) > 0 || startupPreset != "" {
 		publishProxyPolicyAtomically(startupPreset, startupPatches...)
+	} else {
+		startupView := snapshotRuntimePolicyTransparency(activeProf)
+		dryRunLab.SyncMode(startupView.Policy.ProxyMode, time.Now())
+		dryRunLab.SyncPresetWithMeta(startupView.EffectivePreset, startupView.Revision, effectivePolicyDigest(startupView.Policy))
 	}
-	if proxyValidationCachePersist {
-		initValidationCacheFromDisk()
+
+	var (
+		stateLock           *stateDirLock
+		unregisterOwnership = func() {}
+		stopCacheFlusher    = func() {}
+		startedFlushers     = false
+	)
+	lockPath := stateLockFilePath()
+	if opts.Ephemeral {
+		owner := probeStateLockOwner(lockPath)
+		unregisterOwnership = registerPersistenceOwnership(
+			persistenceModeEphemeralReadonly,
+			owner,
+			lockPath,
+			"babel wrap 临时代理以只读隔离模式运行，不写入或覆盖共享持久化账本、历史与磁盘缓存",
+		)
+		if proxyValidationCachePersist && !isStatePersistenceWritable() {
+			initValidationCacheFromDisk()
+		}
+	} else {
+		var lockMeta stateLockMetadata
+		var acquired bool
+		stateLock, lockMeta, acquired = acquireStateDirLock(lockPath, serverInstanceID, actualAddr)
+		if acquired {
+			unregisterOwnership = registerPersistenceOwnership(persistenceModePrimaryOwner, lockMeta, lockPath, "")
+			if proxyValidationCachePersist {
+				initValidationCacheFromDisk()
+			}
+			loadSavingsHistory()
+			startSavingsFlusher()
+			loadAuditHistory()
+			startAuditHistoryFlusher()
+			startedFlushers = true
+		} else {
+			note := "检测到另一运行中的 Babel 实例持有持久化写入锁，当前实例已降级为只读隔离模式（不写回共享账本/历史/缓存）"
+			unregisterOwnership = registerPersistenceOwnership(persistenceModeSecondaryReadonly, lockMeta, lockPath, note)
+			if proxyValidationCachePersist {
+				initValidationCacheFromDisk()
+			}
+			// Only perform one-shot read-only loads when another OS process owns the lock,
+			// never resetting in-memory stores if a primary server lives in the same process.
+			persistenceOwnership.mu.RLock()
+			hasInProcessPrimary := persistenceOwnership.primaryCount > 0
+			persistenceOwnership.mu.RUnlock()
+			if !hasInProcessPrimary {
+				loadSavingsHistory()
+				loadAuditHistory()
+			}
+		}
 	}
-	loadSavingsHistory()
-	startSavingsFlusher()
-	loadAuditHistory()
-	startAuditHistoryFlusher()
 
 	setServerRuntimeOverridesWithUpstreams(opts.DefaultProfile, opts.UpstreamURL, opts.UpstreamOpenAI, opts.UpstreamAnthropic, opts.UpstreamGemini, opts.DisableThinking, opts.ReasoningEffort)
 	proxyTerminalLogEnabled.Store(!opts.Quiet)
 	prevLogRedactAsync := logRedactAsync.Load()
 	startAsyncLogRedaction()
-	stopCacheFlusher := startAsyncCacheFlusher(500 * time.Millisecond)
+	if startedFlushers {
+		stopCacheFlusher = startAsyncCacheFlusher(500 * time.Millisecond)
+	}
 
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	var activeReqWG sync.WaitGroup
@@ -1785,8 +1875,12 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 			sharedOutboundTransport.CloseIdleConnections()
 			sharedProxyOutboundTransport.CloseIdleConnections()
 			stopCacheFlusher()
-			stopSavingsFlusher()
-			stopAuditHistoryFlusher()
+			if startedFlushers {
+				stopSavingsFlusher()
+				stopAuditHistoryFlusher()
+			}
+			stateLock.Release()
+			unregisterOwnership()
 			proxyTerminalLogEnabled.Store(false)
 			resetServerRuntimeOverrides()
 		})
@@ -1839,6 +1933,16 @@ func startServerWithOptions(opts serverStartOpts) error {
 		fmt.Printf("    - Anthropic 代理: %s/v1/messages (其余 /v1/* 自动流式透传)\n", displayURL)
 		fmt.Printf("    - Gemini 代理:    %s/v1beta/models/<model>:generateContent\n", displayURL)
 		fmt.Printf("    - 配置文件:       %s\n", configPath())
+		pMode, pWritable, pOwnerPID, pOwnerAddr, _, _ := currentPersistenceOwnership()
+		if pWritable {
+			fmt.Printf("    - 持久化作用域:   %s (账本/历史/缓存可写入)\n", firstNonEmpty(pMode, persistenceModePrimaryOwner))
+		} else {
+			ownerDesc := ""
+			if pOwnerPID > 0 {
+				ownerDesc = fmt.Sprintf("，主写入实例 PID=%d %s", pOwnerPID, pOwnerAddr)
+			}
+			fmt.Printf("    - 持久化作用域:   [!] %s (只读隔离，不写入共享账本/历史/缓存%s)\n", pMode, ownerDesc)
+		}
 		fmt.Printf("    - 生效模型方案:   %s (model=%s | disable_thinking=%t | encoding=%s)\n",
 			firstNonEmpty(effProfile.Name, "default"), effProfile.Model, effProfile.DisableThinking, normalizeTokenEncoding(effProfile.TokenEncoding))
 		openAIUp := firstNonEmpty(sanitizeURLForDisplay(effProfile.UpstreamOpenAI), sanitizeURLForDisplay(effUpstream))

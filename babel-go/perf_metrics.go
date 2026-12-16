@@ -168,7 +168,9 @@ func perfMetricsSnapshot() map[string]any {
 		"proxy_added_latency_ms": latencyTrackerSummary(&perfMetrics.proxyAddedLatency),
 		"cache_hit_latency_ms":   latencyTrackerSummary(&perfMetrics.cacheHitLatency),
 		"first_chunk_latency_ms": latencyTrackerSummary(&perfMetrics.firstChunkLatency),
+		// ttft_latency_ms records Time To First SSE Data frame (non-comment, non-[DONE]), not first generated token.
 		"ttft_latency_ms":        latencyTrackerSummary(&perfMetrics.ttftLatency),
+		"ttft_semantics":         "time_to_first_sse_data",
 		"sse_forward_delay_us":   latencyTrackerSummary(&perfMetrics.sseForwardDelayUS),
 		"validator_latency_ms":   latencyTrackerSummary(&perfMetrics.validatorLatency),
 		"compiler_latency_ms":    latencyTrackerSummary(&perfMetrics.compilerLatency),

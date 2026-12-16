@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -38,6 +39,33 @@ func accumulateRawContentTokensWithEncoding(content any, encoding string, estOri
 	accumulateRawContentTokensWithContext(context.Background(), content, encoding, estOrig, estComp)
 }
 
+func accumulateRawJSONValueTokensWithContext(ctx context.Context, val any, encoding string, estOrig, estComp *int) {
+	if val == nil {
+		return
+	}
+	switch v := val.(type) {
+	case string:
+		if v == "" {
+			return
+		}
+		t := countProxyTokensContext(ctx, v, encoding)
+		*estOrig += t
+		*estComp += t
+	case bool, float64, float32, int, int64, json.Number:
+		t := countProxyTokensContext(ctx, fmt.Sprint(v), encoding)
+		*estOrig += t
+		*estComp += t
+	default:
+		encoded, err := json.Marshal(v)
+		if err != nil || len(encoded) == 0 {
+			return
+		}
+		t := countProxyTokensContext(ctx, string(encoded), encoding)
+		*estOrig += t
+		*estComp += t
+	}
+}
+
 func accumulateRawContentTokensWithContext(ctx context.Context, content any, encoding string, estOrig, estComp *int) {
 	switch c := content.(type) {
 	case string:
@@ -48,12 +76,32 @@ func accumulateRawContentTokensWithContext(ctx context.Context, content any, enc
 		for _, part := range c {
 			if partMap, ok := part.(map[string]any); ok {
 				pt, _ := partMap["type"].(string)
-				if pt == "text" || pt == "input_text" {
+				switch pt {
+				case "text", "input_text", "output_text":
 					if txt, ok := partMap["text"].(string); ok {
 						t := countProxyTokensContext(ctx, txt, encoding)
 						*estOrig += t
 						*estComp += t
 					}
+				case "thinking":
+					if thinking, ok := partMap["thinking"].(string); ok {
+						t := countProxyTokensContext(ctx, thinking, encoding)
+						*estOrig += t
+						*estComp += t
+					}
+				case "refusal":
+					if refusal, ok := partMap["refusal"].(string); ok {
+						t := countProxyTokensContext(ctx, refusal, encoding)
+						*estOrig += t
+						*estComp += t
+					}
+				case "tool_use":
+					if name, ok := partMap["name"].(string); ok && name != "" {
+						t := countProxyTokensContext(ctx, name, encoding)
+						*estOrig += t
+						*estComp += t
+					}
+					accumulateRawJSONValueTokensWithContext(ctx, partMap["input"], encoding, estOrig, estComp)
 				}
 			}
 		}
@@ -121,12 +169,20 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 							if tcMap, ok := tc.(map[string]any); ok {
 								id, _ := tcMap["id"].(string)
 								if fnMap, ok := tcMap["function"].(map[string]any); ok {
-									if fnName, _ := fnMap["name"].(string); id != "" && fnName != "" {
-										callNames[id] = fnName
+									if fnName, _ := fnMap["name"].(string); fnName != "" {
+										if id != "" {
+											callNames[id] = fnName
+										}
+										accumulateRawJSONValueTokensWithContext(opts.ctx, fnName, opts.tokenEncoding, estOrig, estComp)
 									}
+									accumulateRawJSONValueTokensWithContext(opts.ctx, fnMap["arguments"], opts.tokenEncoding, estOrig, estComp)
 								}
 							}
 						}
+					}
+					if legacyCall, ok := msgMap["function_call"].(map[string]any); ok {
+						accumulateRawJSONValueTokensWithContext(opts.ctx, legacyCall["name"], opts.tokenEncoding, estOrig, estComp)
+						accumulateRawJSONValueTokensWithContext(opts.ctx, legacyCall["arguments"], opts.tokenEncoding, estOrig, estComp)
 					}
 				}
 				// Compile only system/user by default; developer is opt-in via

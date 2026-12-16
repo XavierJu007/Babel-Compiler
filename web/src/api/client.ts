@@ -2,6 +2,7 @@ import type {
   AnalyzeRequest,
   AuditHistoryEntry,
   AuditHistoryResponse,
+  ClearHistoryResponse,
   CompileReq,
   CompileResp,
   CompileStreamCallbacks,
@@ -744,8 +745,8 @@ export const apiClient = {
     return fetchJSON<{ entry: AuditHistoryEntry }>(`/api/history?id=${encodeURIComponent(id)}`, { signal });
   },
 
-  clearHistory(): Promise<{ status: string }> {
-    return fetchJSON<{ status: string }>('/api/history', { method: 'DELETE' });
+  clearHistory(): Promise<ClearHistoryResponse> {
+    return fetchJSON<ClearHistoryResponse>('/api/history', { method: 'DELETE' });
   },
 
   getSavings(range: SavingsRange = '24h', signal?: AbortSignal): Promise<SavingsSeries> {

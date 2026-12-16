@@ -335,7 +335,9 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
         ...(res.override_sources ? { override_sources: res.override_sources } : {}),
         ...(typeof res.policy_revision === 'number' ? { policy_revision: res.policy_revision } : {}),
       });
-      const text = res.proxy_speed.dry_run ? '已切换至 Dry-Run 仅测算模式' : '已启用实时压缩编译';
+      const text = res.proxy_speed.dry_run
+        ? '已切换至 Dry-Run 观察模式（不改写上游请求，但已启用的编译/校验模型仍会产生实际调用费用）'
+        : '已启用实时压缩编译';
       pushToast({ title: text, tone: res.proxy_speed.dry_run ? 'warn' : 'ok' });
       if (res.proxy_speed.dry_run) setShowDryRunLab(true);
       setRefreshSignal((n) => n + 1);

@@ -316,4 +316,27 @@ describe('HistoryView', () => {
     expect(capturedExportSignal?.aborted).toBe(true);
     expect(clickSpy).not.toHaveBeenCalled();
   });
+
+  it('surfaces honest partial/retry_pending toast when history clear commits to memory but disk fails (P2-03)', async () => {
+    vi.spyOn(apiClient, 'getHistory').mockResolvedValue(makeHistoryResponse([]));
+    vi.spyOn(apiClient, 'clearHistory').mockResolvedValueOnce({
+      status: 'partial',
+      memory_cleared: true,
+      persistence_committed: false,
+      retry_pending: true,
+      error: 'rename blocked by directory',
+    });
+
+    render(
+      <ToastProvider>
+        <HistoryView health={makeHealth()} authRevision={0} />
+      </ToastProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: /清空历史/ }));
+    const confirmDialog = await screen.findByRole('dialog', { name: '清空持久化历史记录' });
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: '确认清空' }));
+
+    expect(await screen.findByText('已清空内存历史记录，磁盘清理待重试')).toBeInTheDocument();
+  });
 });

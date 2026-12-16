@@ -361,7 +361,7 @@ func validationMethodRank(method string) int {
 		return 3
 	case "local_guards":
 		return 2
-	case "schema_structural_guards", "duplicate_backref":
+	case "schema_structural_guards", "duplicate_backref", "local_distill":
 		return 1
 	default:
 		return 0
@@ -412,6 +412,8 @@ func recordRequestLocalCompressObservationWithGuard(ctx context.Context, d time.
 			detail = "工具 Schema 裁剪结构保护通过（未运行文本字面量/语义审计）"
 		case "duplicate_backref":
 			detail = "重复内容引用去重（内容哈希一致，未运行语义审计）"
+		case "local_distill":
+			detail = "历史工具输出结构化摘要（可能省略中间细节，未运行字面量/语义等价校验）"
 		}
 		tr.validationAttempts = append(tr.validationAttempts, telemetry.ValidationAttempt{
 			Attempt:    len(tr.validationAttempts) + 1,
@@ -1133,12 +1135,128 @@ func recordPersistenceAttempt(op string, err error) {
 	recordPersistenceWrite(op, true, err)
 }
 
+const (
+	persistenceModePrimaryOwner      = "primary_owner"
+	persistenceModeEphemeralReadonly = "ephemeral_readonly"
+	persistenceModeSecondaryReadonly = "secondary_readonly"
+)
+
+var persistenceOwnership = struct {
+	mu             sync.RWMutex
+	primaryCount   int
+	ephemeralCount int
+	secondaryCount int
+	mode           string
+	ownerPID       int
+	ownerAddr      string
+	lockPath       string
+	note           string
+}{}
+
+func registerPersistenceOwnership(mode string, owner stateLockMetadata, lockPath, note string) func() {
+	persistenceOwnership.mu.Lock()
+	switch mode {
+	case persistenceModePrimaryOwner:
+		persistenceOwnership.primaryCount++
+		persistenceOwnership.mode = persistenceModePrimaryOwner
+		persistenceOwnership.ownerPID = owner.PID
+		persistenceOwnership.ownerAddr = owner.Addr
+		persistenceOwnership.lockPath = lockPath
+		persistenceOwnership.note = note
+	case persistenceModeSecondaryReadonly:
+		persistenceOwnership.secondaryCount++
+		if persistenceOwnership.primaryCount == 0 {
+			persistenceOwnership.mode = persistenceModeSecondaryReadonly
+			persistenceOwnership.ownerPID = owner.PID
+			persistenceOwnership.ownerAddr = owner.Addr
+			persistenceOwnership.lockPath = lockPath
+			persistenceOwnership.note = note
+		}
+	case persistenceModeEphemeralReadonly:
+		persistenceOwnership.ephemeralCount++
+		if persistenceOwnership.primaryCount == 0 && persistenceOwnership.secondaryCount == 0 {
+			persistenceOwnership.mode = persistenceModeEphemeralReadonly
+			persistenceOwnership.ownerPID = owner.PID
+			persistenceOwnership.ownerAddr = owner.Addr
+			persistenceOwnership.lockPath = lockPath
+			persistenceOwnership.note = note
+		}
+	}
+	persistenceOwnership.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			persistenceOwnership.mu.Lock()
+			switch mode {
+			case persistenceModePrimaryOwner:
+				if persistenceOwnership.primaryCount > 0 {
+					persistenceOwnership.primaryCount--
+				}
+			case persistenceModeSecondaryReadonly:
+				if persistenceOwnership.secondaryCount > 0 {
+					persistenceOwnership.secondaryCount--
+				}
+			case persistenceModeEphemeralReadonly:
+				if persistenceOwnership.ephemeralCount > 0 {
+					persistenceOwnership.ephemeralCount--
+				}
+			}
+			if persistenceOwnership.primaryCount == 0 && persistenceOwnership.secondaryCount == 0 && persistenceOwnership.ephemeralCount == 0 {
+				persistenceOwnership.mode = ""
+				persistenceOwnership.ownerPID = 0
+				persistenceOwnership.ownerAddr = ""
+				persistenceOwnership.lockPath = ""
+				persistenceOwnership.note = ""
+			}
+			persistenceOwnership.mu.Unlock()
+		})
+	}
+}
+
+func resetPersistenceOwnership() {
+	persistenceOwnership.mu.Lock()
+	persistenceOwnership.primaryCount = 0
+	persistenceOwnership.ephemeralCount = 0
+	persistenceOwnership.secondaryCount = 0
+	persistenceOwnership.mode = ""
+	persistenceOwnership.ownerPID = 0
+	persistenceOwnership.ownerAddr = ""
+	persistenceOwnership.lockPath = ""
+	persistenceOwnership.note = ""
+	persistenceOwnership.mu.Unlock()
+}
+
+func currentPersistenceOwnership() (mode string, writable bool, ownerPID int, ownerAddr, lockPath, note string) {
+	persistenceOwnership.mu.RLock()
+	defer persistenceOwnership.mu.RUnlock()
+	if persistenceOwnership.primaryCount > 0 {
+		return persistenceOwnership.mode, true, persistenceOwnership.ownerPID, persistenceOwnership.ownerAddr, persistenceOwnership.lockPath, persistenceOwnership.note
+	}
+	if persistenceOwnership.secondaryCount > 0 || persistenceOwnership.ephemeralCount > 0 {
+		return persistenceOwnership.mode, false, persistenceOwnership.ownerPID, persistenceOwnership.ownerAddr, persistenceOwnership.lockPath, persistenceOwnership.note
+	}
+	// Standalone CLI commands / unit tests outside server ownership retain direct disk writes.
+	return "", true, 0, "", "", ""
+}
+
+func isStatePersistenceWritable() bool {
+	_, writable, _, _, _, _ := currentPersistenceOwnership()
+	return writable
+}
+
+func currentPersistenceMode() string {
+	mode, _, _, _, _, _ := currentPersistenceOwnership()
+	return mode
+}
+
 func resetPersistenceHealth() {
 	persistenceHealth.mu.Lock()
 	persistenceHealth.lastSuccessAt = time.Time{}
 	persistenceHealth.lastAttemptAt = time.Time{}
 	persistenceHealth.stores = make(map[string]*storePersistenceInternal)
 	persistenceHealth.mu.Unlock()
+	resetPersistenceOwnership()
 }
 
 func persistenceHealthSnapshot() telemetry.PersistenceHealth {
@@ -1222,7 +1340,19 @@ func persistenceHealthSnapshot() telemetry.PersistenceHealth {
 		}
 	}
 	persistenceHealth.mu.RUnlock()
-	out.PendingEvents = costLedger.PendingEvents() + savingsHistory.pendingEventsCount()
+	mode, writable, ownerPID, ownerAddr, lockPath, note := currentPersistenceOwnership()
+	if mode != "" {
+		out.Mode = mode
+		writableCopy := writable
+		out.Writable = &writableCopy
+		out.OwnerPID = ownerPID
+		out.OwnerAddr = ownerAddr
+		out.LockPath = lockPath
+		out.Note = note
+	}
+	if writable {
+		out.PendingEvents = costLedger.PendingEvents() + savingsHistory.pendingEventsCount()
+	}
 	return out
 }
 
@@ -1254,6 +1384,9 @@ func loadCostLedger() {
 }
 
 func saveCostLedgerErr() error {
+	if !isStatePersistenceWritable() {
+		return nil
+	}
 	ledgerPersistMu.Lock()
 	defer ledgerPersistMu.Unlock()
 	wrote, err := costLedger.SaveWithStatus(ledgerFilePath())
