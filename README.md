@@ -31,7 +31,32 @@ With the web console open, open **「透明代理 → 60秒接入指南 → 发�
 
 ## Quick start
 
-Download your package from **[Releases](https://github.com/XavierJu007/Babel-Compiler/releases/latest)** (not GitHub's "Source code"). The React 19 web console is built in; no Go or Node needed.
+### One-line install (recommended)
+
+**macOS / Linux:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/XavierJu007/Babel-Compiler/main/install.sh | sh
+```
+
+**Windows (PowerShell 5.1+ / 7+):**
+
+```powershell
+irm https://raw.githubusercontent.com/XavierJu007/Babel-Compiler/main/install.ps1 | iex
+```
+
+Then configure, start, and wire your coding agents in three commands:
+
+```bash
+babel init       # interactive setup (upstreams, optional compiler model, preset)
+babel serve      # start the local transparent proxy + web console (127.0.0.1:8080)
+babel install    # reversibly wire Claude Code / Codex CLI / Gemini CLI / OpenCode
+babel upgrade    # self-update to the latest release (or: babel --update)
+```
+
+### Manual download
+
+Or download a portable package from **[Releases](https://github.com/XavierJu007/Babel-Compiler/releases/latest)** (not GitHub's "Source code"). The React 19 web console is built in; no Go or Node needed.
 
 | System | Package |
 | --- | --- |
@@ -39,9 +64,9 @@ Download your package from **[Releases](https://github.com/XavierJu007/Babel-Com
 | macOS | Desktop: `macos_arm64.dmg` (Apple Silicon) · `macos_amd64.dmg` (Intel). CLI: `macos_*.tar.gz`. Self-signed `6wyndoIin` |
 | Linux | `linux_amd64.tar.gz` · `linux_arm64.tar.gz` |
 
-1. **Windows:** double-click `babel.exe` and keep the window open. **macOS:** drag `Babel.app` to Applications; if Gatekeeper blocks it, run `xattr -cr /Applications/Babel.app` (CLI: `xattr -cr ./babel`). **Linux:** run `./babel`.
+1. **Windows:** run `babel.exe serve` (or `babel.exe -app` to open the web console). **macOS:** drag `Babel.app` to Applications; if Gatekeeper blocks it, run `xattr -cr /Applications/Babel.app` (CLI: `xattr -cr ./babel`). **Linux:** run `./babel serve`.
 2. Babel opens the Linear-style web console (collapsible `[` left rail, `Night`/`Dark`/`Light` themes, `⌘K` command palette, `?` shortcuts modal).
-3. In 「设置」, configure **Role 1 (Upstream Provider Endpoints)** and **Role 2 (Compiler / Audit Model)**—an OpenAI-compatible model (or local Ollama) used only for compression and verification.
+3. In 「设置」 (or `babel init`), configure **Role 1 (Upstream Provider Endpoints)** and **Role 2 (Compiler / Audit Model)**—an OpenAI-compatible model (or local Ollama) used only for compression and verification.
 
 <details>
 <summary>Build from source (Go 1.22+)</summary>
@@ -50,7 +75,7 @@ Download your package from **[Releases](https://github.com/XavierJu007/Babel-Com
 git clone https://github.com/XavierJu007/Babel-Compiler.git
 cd Babel-Compiler
 go build -o bin/babel ./babel-go
-./bin/babel
+./bin/babel serve --open
 ```
 
 </details>
@@ -83,15 +108,19 @@ The first request often passes through unchanged while compiling in the backgrou
 ## Common commands
 
 ```bash
-./babel -serve 127.0.0.1:8080            # web console + proxy on loopback (default)
-./babel -serve 0.0.0.0:18080             # trusted LAN / headless Linux server (prints LAN URLs)
-./babel -lan                             # shortcut for LAN listening on 0.0.0.0:8080–8099
-./babel wrap -- claude                    # run a CLI client through Babel
-./babel doctor -json                      # read-only check (HMAC instance proof + auth probe)
-./babel -f prompt.md -gate -o out.txt     # compile a file with strict checking
-./babel analyze -f prompt.md              # zero-LLM savings estimate
-./babel mcp -profile deepseek             # stdio MCP server (local_fast, blind, auto_repair_literals, …)
-./babel -completion fish                  # shell completions: bash | zsh | fish | powershell
+babel init                              # interactive setup (upstreams, compiler model, preset)
+babel serve 127.0.0.1:8080              # web console + proxy on loopback (default)
+babel serve --lan                       # trusted LAN / headless Linux server (prints LAN URLs)
+babel install                           # reversibly wire coding agents (add --mcp for MCP server)
+babel status                            # live local daemon status, preset & update check
+babel upgrade                           # self-update to the latest release (alias: babel --update)
+babel wrap -- claude                    # run a CLI client through Babel for one session
+babel doctor -json                      # read-only check (HMAC instance proof + auth probe)
+babel daemon list                       # inspect or stop active local Babel daemons
+babel -f prompt.md -gate -o out.txt     # compile a file with strict checking
+babel analyze -f prompt.md              # zero-LLM savings estimate
+babel mcp -profile deepseek             # stdio MCP server (TTY-guarded, local_fast, blind, …)
+babel completion fish                   # shell completions: bash | zsh | fish | powershell
 ```
 
 Full flags, HTTP API, cost math, Docker, and `babel-eval` benchmarks: **[Reference](docs/usage/reference.md)**.

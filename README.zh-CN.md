@@ -31,7 +31,32 @@
 
 ## 快速开始
 
-到 **[Releases](https://github.com/XavierJu007/Babel-Compiler/releases/latest)** 下载对应程序包（别选 GitHub 自动生成的 Source code）。React 19 控制台已内嵌，无需 Go 或 Node。
+### 一行命令安装（推荐）
+
+**macOS / Linux：**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/XavierJu007/Babel-Compiler/main/install.sh | sh
+```
+
+**Windows (PowerShell 5.1+ / 7+)：**
+
+```powershell
+irm https://raw.githubusercontent.com/XavierJu007/Babel-Compiler/main/install.ps1 | iex
+```
+
+随后三条命令完成初始化、启动与编码代理一键接入：
+
+```bash
+babel init       # 交互式初始化（上游路由、可选编译模型、策略预设）
+babel serve      # 启动本地透明代理与 Web 控制台（127.0.0.1:8080）
+babel install    # 可逆接入 Claude Code / Codex CLI / Gemini CLI / OpenCode
+babel upgrade    # 一键自更新到最新版（或 babel --update）
+```
+
+### 手动下载安装包
+
+也可到 **[Releases](https://github.com/XavierJu007/Babel-Compiler/releases/latest)** 下载对应程序包（别选 GitHub 自动生成的 Source code）。React 19 控制台已内嵌，无需 Go 或 Node。
 
 | 系统 | 程序包 |
 | --- | --- |
@@ -39,9 +64,9 @@
 | macOS | 桌面版：`macos_arm64.dmg`（Apple Silicon）· `macos_amd64.dmg`（Intel）；命令行：`macos_*.tar.gz`；自签名 `6wyndoIin` |
 | Linux | `linux_amd64.tar.gz` · `linux_arm64.tar.gz` |
 
-1. **Windows：**双击 `babel.exe`，使用期间保持窗口打开。**macOS：**把 `Babel.app` 拖入「应用程序」，被拦截时执行 `xattr -cr /Applications/Babel.app`（命令行版：`xattr -cr ./babel`）。**Linux：**运行 `./babel`。
+1. **Windows：**运行 `babel.exe serve`（或 `babel.exe -app` 启动桌面控制台）。**macOS：**把 `Babel.app` 拖入「应用程序」，被拦截时执行 `xattr -cr /Applications/Babel.app`（命令行版：`xattr -cr ./babel`）。**Linux：**运行 `./babel serve`。
 2. Babel 会打开 Linear 风格控制台（可折叠 `[` 左侧导航栏、`Night`/`Dark`/`Light` 三套主题、`⌘K` 命令面板与 `?` 快捷键弹窗）。
-3. 在「设置」明确区分 **Role 1（协议上游路由）** 与 **Role 2（编译/校验模型）**：保存一个便宜的 OpenAI 兼容模型（或本地 Ollama）专门负责压缩与等义校验。
+3. 在「设置」（或 `babel init`）明确区分 **Role 1（协议上游路由）** 与 **Role 2（编译/校验模型）**：保存一个便宜的 OpenAI 兼容模型（或本地 Ollama）专门负责压缩与等义校验。
 
 <details>
 <summary>从源码构建（需要 Go 1.22+）</summary>
@@ -50,7 +75,7 @@
 git clone https://github.com/XavierJu007/Babel-Compiler.git
 cd Babel-Compiler
 go build -o bin/babel ./babel-go
-./bin/babel
+./bin/babel serve --open
 ```
 
 </details>
@@ -78,20 +103,24 @@ go build -o bin/babel ./babel-go
 - 零成本编译模型：本地 Ollama（`http://127.0.0.1:11434/v1/chat/completions`，Key `ollama`，模型 `qwen2.5:7b`），或选择 `local_only` 策略预设（`local_only` / `balanced` / `custom`）仅启用零 LLM 本地压缩。可在「透明代理」使用 **Dry-Run 实验**（`-dry-run` 或 `POST /api/dry-run/lab`）只测算不改写——`stop` 结束实验并进入 `passthrough` 纯透传，`enable_compression` 才切换为 `active` 实时压缩。
 - 用 `babel doctor -json`（自定义端口加 `-serve <host:port>`）一键体检（先校验本机 HMAC 实例证明再探测 `/api/*` 鉴权），或使用控制台 3 项解耦测试（`/api/test/upstream`、`/api/test/compiler`、`/api/test/proxy`）。控制台「透明代理」含实时日志、分阶段 Request Inspector 与独立的 Session/Ledger 统计口径，「历史记录」（`GET/DELETE /api/history`）跨重启持久化 30 天脱敏审计，「节省看板」与成本账本（`GET /api/ledger`）分别呈现实际代理节省、编译台文本缩减、Dry-Run 潜在节省与净美元 ROI（带鉴权隔离弱 ETag `304` 缓存）。
 
-首次请求常原文透传并在后台编译，重复出现后开始压缩。即使不配编译模型，`<1ms` 无损蒸馏器也会自动压实历史 `tool_result`——支持 grep/rg、Rust/Clippy、ESLint/tsc、pytest/go test/cargo test/jest/vitest、`git diff`、Python/JS/Go 栈帧（tracebacks）、JSON 数组与 NDJSON、Markdown 与列对齐表格（`kubectl`/`docker ps`）——以及 `keep_recent`/缓存前缀之外的跨轮次重复消除。
+首次请求常原文透传并在后台编译，重复出现后开始压缩。即使不配编译模型，`<1ms` 确定性本地压实与重复引用去重也会自动瘦身历史 `tool_result`（`local_only` / `tool_result_distill=off` 严格保持无损）；若启用有损历史工具输出摘要（`epoch` / `aggressive`），则会优先保留首尾与异常诊断并折叠重复/中间片段（grep/rg、Rust/Clippy、ESLint/tsc、pytest/go test/cargo test/jest/vitest、`git diff`、Python/JS/Go 栈帧、JSON 数组与 NDJSON、Markdown 与列对齐表格）。
 
 ## 常用命令
 
 ```bash
-./babel -serve 127.0.0.1:8080            # 固定端口启动控制台与代理（默认仅本机）
-./babel -serve 0.0.0.0:18080             # 局域网 / 无桌面 Linux 服务器监听（自动打印局域网 URL）
-./babel -lan                             # 快捷开启局域网监听（0.0.0.0:8080–8099）
-./babel wrap -- claude                    # 让命令行客户端经由 Babel 运行
-./babel doctor -json                      # 只读体检（HMAC 实例证明 + BABEL_AUTH_TOKEN 探测）
-./babel -f prompt.md -gate -o out.txt     # 严格校验编译文件
-./babel analyze -f prompt.md              # 零 LLM 估算可省空间
-./babel mcp -profile deepseek             # stdio MCP 服务（local_fast、blind、auto_repair_literals 等）
-./babel -completion fish                  # 输出命令补全：bash | zsh | fish | powershell
+babel init                              # 交互式初始化（上游路由、编译模型、策略预设）
+babel serve 127.0.0.1:8080              # 固定端口启动控制台与代理（默认仅本机）
+babel serve --lan                       # 局域网 / 无桌面 Linux 服务器监听（自动打印局域网 URL）
+babel install                           # 可逆接入编码代理（加 --mcp 同时写入 MCP 配置）
+babel status                            # 查看本地守护进程状态、预设与更新提示
+babel upgrade                           # 一键自更新到最新版（等价于 babel --update）
+babel wrap -- claude                    # 让命令行客户端单次经由 Babel 运行
+babel doctor -json                      # 只读体检（HMAC 实例证明 + BABEL_AUTH_TOKEN 探测）
+babel daemon list                       # 查看或停止运行中的本地 Babel 守护进程
+babel -f prompt.md -gate -o out.txt     # 严格校验编译文件
+babel analyze -f prompt.md              # 零 LLM 估算可省空间
+babel mcp -profile deepseek             # stdio MCP 服务（含交互式 TTY 守卫、local_fast、blind 等）
+babel completion fish                   # 输出命令补全：bash | zsh | fish | powershell
 ```
 
 全部参数、HTTP API、各协议代理行为、成本回本账、Docker 部署与 `babel-eval` 基准评测见 **[参考手册](docs/usage/reference.zh-CN.md)**。

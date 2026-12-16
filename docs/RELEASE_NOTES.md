@@ -1,6 +1,16 @@
-# Babel-Compiler Release Notes & Upgrade Guide (`v2.2.0`)
+# Babel-Compiler Release Notes & Upgrade Guide (`v2.3.0`)
 
-> **Release status**: `VERSION` is **`v2.2.0`**. See `.github/RELEASE_NOTES.md` for the published release summary and binary download table.
+> **Release status**: `VERSION` is **`v2.3.0`**. See `.github/RELEASE_NOTES.md` for the published release summary and binary download table.
+
+---
+
+## What's New in `v2.3.0` / `v2.3.0` 核心更新
+
+- **Linux-Native Subcommand CLI & Bilingual TTY UX**: Subcommand-first dispatch (`babel init`, `serve`, `status`, `upgrade`/`update`/`--update`, `install`/`uninstall`, `daemon`, `config`, `cache`, `version`, `help`, `completion`), bilingual `zh`/`en` auto-locale (`--lang`, `BABEL_LANG`), `--color`/`--no-color`/`NO_COLOR`/`FORCE_COLOR`, `--config`/`BABEL_CONFIG` override, bare `babel` printing grouped help (exiting 0 without auto-launching a server/browser), malformed-config write guard (`loadConfigForWrite`), and full legacy single-dash `-flag` backward compatibility.
+- **One-Line Installers, Self-Update & Tap/Bucket CI Sync**: Added POSIX `install.sh` (macOS/Linux) and PowerShell `install.ps1` (Windows 5.1+/7+) with rate-limit-proof `/releases/latest` redirect resolution, strict `SHA256SUMS` verification, pre-swap binary verification, atomic POSIX / Windows transactional `.staging-*`+`.old-*` swaps, PATH & shadow binary diagnostics, and safe `--uninstall`/`-Uninstall`. Added `babel upgrade` with Homebrew/Scoop/standalone/dev auto-detection, 24h passive update cache (`DO_NOT_TRACK=1` / `BABEL_NO_UPDATE_CHECK=1`), post-upgrade PATH check, conditional `install --refresh`, and daemon version-drift notices. Release workflow now ships `install.sh`/`install.ps1` in `SHA256SUMS` and supports optional Homebrew Tap / Scoop Bucket auto-sync.
+- **Reversible Multi-Agent Wiring (`babel init` / `install` / `uninstall`)**: Interactive and `--yes` setup wizard (`babel init`) with relay preservation, loopback anti-self-loop guard, and 400ms local Ollama probe. Plugin-style `babel install` / `uninstall` targets for Claude Code, Codex CLI (comment-preserving TOML), Gemini CLI, OpenCode (comment-preserving JSONC), Shell profile, and Cursor (`--mcp` with explicit cloud-proxy note), backing up prior URLs/MCP entries in `~/.babel_runtime/install-state.json` and restoring cleanly on uninstall.
+- **Cross-Turn Code-Block Fingerprinting Dedup & `babel mcp` Polish**: Block-level SHA-256 deduplication across fenced code, `codegraph_explore`, and `Read` numbered outputs (`≥8 lines` and `≥160 bytes`, explicit back-reference pointer, strict `cache_control` prefix & `keep_recent` preservation, enabled by default in `balanced`). `babel mcp` adds interactive TTY guard, concise `initialize` instructions, and non-`isError` recoverable guidance.
+- **Runtime Reliability & Embedded UI Hardening**: Cross-platform multi-instance persistence file locks (`state_lock*.go`), honest distill disclosure & token denominator alignment, OpenAI Responses non-stream failure accounting, read-only Dry-Run GET semantics, and rebuilt embedded React 19 Web UI.
 
 ---
 

@@ -49,63 +49,40 @@ Official upstream base URLs:
 
 ## 2. Install the latest release (no Go / Node needed)
 
-Do not download GitHub's "Source code" archive. Use the release assets below. These commands find the latest version without the GitHub API (which is often rate-limited), verify the checksum, and install the binary.
+Do not download GitHub's "Source code" archive. Use the official one-line installer below — it resolves the latest release without hitting GitHub API rate limits, verifies `SHA256SUMS`, tests the staged binary before replacing any existing installation, and checks for `PATH` shadows.
 
 ### macOS / Linux
 
 ```bash
-set -e
-REPO=XavierJu007/Babel-Compiler
-TAG=$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest"); TAG=${TAG##*/}
-case "$(uname -s)" in Darwin) OS=macos ;; Linux) OS=linux ;; *) echo "unsupported OS"; exit 1 ;; esac
-case "$(uname -m)" in arm64|aarch64) ARCH=arm64 ;; x86_64|amd64) ARCH=amd64 ;; *) echo "unsupported arch"; exit 1 ;; esac
-ASSET="babel_${TAG}_${OS}_${ARCH}.tar.gz"
-TMP=$(mktemp -d)
-curl -fsSL -o "$TMP/$ASSET" "https://github.com/$REPO/releases/download/$TAG/$ASSET"
-curl -fsSL -o "$TMP/SHA256SUMS" "https://github.com/$REPO/releases/download/$TAG/SHA256SUMS"
-cd "$TMP"
-if command -v sha256sum >/dev/null 2>&1; then grep " $ASSET\$" SHA256SUMS | sha256sum -c -; else grep " $ASSET\$" SHA256SUMS | shasum -a 256 -c -; fi
-tar -xzf "$ASSET"
-mkdir -p "$HOME/.local/bin"
-install -m 0755 babel "$HOME/.local/bin/babel"
-if [ "$OS" = macos ]; then xattr -cr "$HOME/.local/bin/babel"; fi
-"$HOME/.local/bin/babel" -version
+curl -fsSL https://raw.githubusercontent.com/XavierJu007/Babel-Compiler/main/install.sh | sh
 ```
 
-If `~/.local/bin` is not on `PATH`, either use the full path `~/.local/bin/babel` in every later command, or ask the user before adding `export PATH="$HOME/.local/bin:$PATH"` to their `~/.zshrc` / `~/.bashrc`.
+- Installs to `~/.local/bin/babel` (override with `--bin-dir <dir>` or `BABEL_BIN_DIR`; pin a release with `--version vX.Y.Z`; uninstall binary with `--uninstall`).
+- If `~/.local/bin` is not on `PATH`, either use the full path `~/.local/bin/babel` in every later command, or ask the user before adding `export PATH="$HOME/.local/bin:$PATH"` to their `~/.zshrc` / `~/.bashrc`.
+- To update later: run `babel upgrade` (or `babel --update`).
 
-### Windows (PowerShell)
+### Windows (PowerShell 5.1+ / 7+)
 
 ```powershell
-$ErrorActionPreference = 'Stop'
-$repo = 'XavierJu007/Babel-Compiler'
-$tag = (curl.exe -fsSL -o NUL -w '%{url_effective}' "https://github.com/$repo/releases/latest").Split('/')[-1]
-$arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }
-$asset = "babel_${tag}_windows_$arch.zip"
-$tmp = Join-Path $env:TEMP 'babel-install'
-New-Item -ItemType Directory -Force $tmp | Out-Null
-curl.exe -fsSL -o "$tmp\$asset" "https://github.com/$repo/releases/download/$tag/$asset"
-curl.exe -fsSL -o "$tmp\SHA256SUMS" "https://github.com/$repo/releases/download/$tag/SHA256SUMS"
-$line = Get-Content "$tmp\SHA256SUMS" | Where-Object { $_ -match (' ' + [regex]::Escape($asset) + '$') }
-$expected = ($line -split '\s+')[0].ToLower()
-$actual = (Get-FileHash "$tmp\$asset" -Algorithm SHA256).Hash.ToLower()
-if ($expected -ne $actual) { throw "SHA256 mismatch for $asset" }
-$dest = Join-Path $env:LOCALAPPDATA 'Babel'
-Expand-Archive "$tmp\$asset" -DestinationPath $dest -Force
-& "$dest\babel.exe" -version
+irm https://raw.githubusercontent.com/XavierJu007/Babel-Compiler/main/install.ps1 | iex
 ```
 
-On Windows use `& "$env:LOCALAPPDATA\Babel\babel.exe"` wherever this guide says `babel`.
+- Installs to `%LOCALAPPDATA%\Babel\babel.exe` with transactional locked-file swap, adds the directory to User `PATH`, and checks both session and persisted `Machine+User` `PATH` for shadows. Uninstall with `.\install.ps1 -Uninstall`.
+- To update later: run `babel upgrade` (or `babel --update`).
 
 ---
 
 ## 3. Save the configuration (one command)
 
-Run Babel commands from the user's **home directory**. Babel prefers a `babel.config.json` in the current folder if one exists; running from home makes it use `~/.babel_config.json`, the same file the server reads.
+Run `babel init` (interactive wizard with automatic relay & Ollama detection) or save non-interactively from the user's **home directory**. Babel prefers a `babel.config.json` in the current folder if one exists; running from home (or passing `--config ~/.babel_config.json`) makes it use `~/.babel_config.json`, the same file the server reads.
 
 Add only the upstream flag(s) for the user's client. Include the compiler flags if the user gave you a compiler model.
 
 ```bash
+# Interactive wizard (auto-detects relays & local Ollama):
+babel init
+
+# Or non-interactive single command:
 cd ~
 babel -profile main \
   -base-url https://api.deepseek.com/chat/completions \
@@ -130,7 +107,8 @@ babel -profile main \
 Use `127.0.0.1:8080`. `babel wrap` and `babel doctor` both default to it.
 
 ```bash
-babel -serve 127.0.0.1:8080
+babel serve 127.0.0.1:8080
+# Equivalent legacy flag: babel -serve 127.0.0.1:8080
 ```
 
 Keep it running (a separate terminal window or a background process). The web console is then at `http://127.0.0.1:8080`.
@@ -153,7 +131,8 @@ The client keeps its own API key or login. Change **only** the base URL.
 
 ### CLI clients (Claude Code, Codex, Gemini CLI)
 
-Easiest, per session: `babel wrap` sets the variables (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`, `BABEL_PROXY_URL`, plus loopback `NO_PROXY` when an outbound `HTTP_PROXY`/`HTTPS_PROXY` is present) and launches the client through the Babel instance on `127.0.0.1:8080` (automatically reusing a healthy running instance or starting an ephemeral `127.0.0.1:0` proxy, and forwarding `SIGINT` cleanly in non-TTY sessions). On custom ports, pass `-serve <host:port>` so `wrap` targets the right instance.
+- **Reversible auto-wiring (ask user first)**: `babel install` detects installed coding agents (`claude`, `codex`, `gemini`, `opencode`, `shell`, plus `cursor --mcp`), backs up any existing relay URL into `~/.babel_runtime/install-state.json` (and seeds Babel's upstream automatically), and can be reversed cleanly at any time with `babel uninstall`. Use `babel install --print-config <id>` to preview without modifying files.
+- **Per-session wrapper (zero config edits)**: `babel wrap` sets the variables (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`, `BABEL_PROXY_URL`, plus loopback `NO_PROXY` when an outbound `HTTP_PROXY`/`HTTPS_PROXY` is present) and launches the client through the Babel instance on `127.0.0.1:8080` (automatically reusing a healthy running instance or starting an ephemeral `127.0.0.1:0` proxy, and forwarding `SIGINT` cleanly in non-TTY sessions). On custom ports, pass `-serve <host:port>` so `wrap` targets the right instance.
 
 ```bash
 babel wrap -- claude                           # default 127.0.0.1:8080 (or: codex / gemini)

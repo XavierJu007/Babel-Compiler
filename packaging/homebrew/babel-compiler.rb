@@ -1,7 +1,7 @@
 class BabelCompiler < Formula
   desc "Semantic prompt compiler & self-explanatory transparent LLM proxy"
   homepage "https://github.com/XavierJu007/Babel-Compiler"
-  version "2.2.0"
+  version "2.3.0"
   license "MIT"
 
   on_macos do
@@ -29,6 +29,8 @@ class BabelCompiler < Formula
   end
 
   test do
-    assert_match version.to_s, shell_output("#{bin}/babel -version")
+    assert_match version.to_s, shell_output("#{bin}/babel version")
+    assert_match version.to_s, shell_output("#{bin}/babel --version")
   end
 end
+
