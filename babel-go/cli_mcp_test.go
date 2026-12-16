@@ -48,6 +48,7 @@ func TestMCPProtocolLifecycleAndToolsList(t *testing.T) {
 		ID     int `json:"id"`
 		Result struct {
 			ProtocolVersion string `json:"protocolVersion"`
+			Instructions    string `json:"instructions"`
 			Capabilities    struct {
 				Tools struct {
 					ListChanged bool `json:"listChanged"`
@@ -64,6 +65,11 @@ func TestMCPProtocolLifecycleAndToolsList(t *testing.T) {
 	}
 	if initResp.ID != 1 || initResp.Result.ProtocolVersion != "2025-03-26" || initResp.Result.ServerInfo.Name != "babel-compiler" {
 		t.Fatalf("unexpected initialize response: %+v", initResp)
+	}
+	for _, want := range []string{"babel_compile", "babel_analyze", "babel_validate", "babel_proxy_status", "verbatim"} {
+		if !strings.Contains(initResp.Result.Instructions, want) {
+			t.Fatalf("initialize instructions missing %q: %q", want, initResp.Result.Instructions)
+		}
 	}
 
 	var pingResp struct {
@@ -863,6 +869,215 @@ func TestMCPHardeningBoundsSanitizationAndOptionParity(t *testing.T) {
 	}
 	if msg := validateMCPTextBound("分析文本", string([]byte{0xff, 0xfe}), "empty"); !strings.Contains(msg, "UTF-8") {
 		t.Fatalf("expected invalid UTF-8 rejection, got %q", msg)
+	}
+}
+
+func TestMCPTTYGuardAndStdioOverride(t *testing.T) {
+	origCheck := isMCPStdinTTY
+	isMCPStdinTTY = func(io.Reader) bool { return true }
+	t.Cleanup(func() { isMCPStdinTTY = origCheck })
+
+	// 1. Interactive TTY without --stdio must NOT block on stdin; print bilingual guidance and exit 0.
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	defer pr.Close()
+
+	var stdout, stderr bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- runCLIMCP(nil, pr, &stdout, &stderr)
+	}()
+
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("expected TTY guard exit 0, got %d (stderr=%s)", code, stderr.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("runCLIMCP hung waiting on interactive TTY stdin instead of printing guidance")
+	}
+	if strings.TrimSpace(stdout.String()) != "" {
+		t.Fatalf("expected empty stdout on TTY guard, got %q", stdout.String())
+	}
+	guidance := stderr.String()
+	for _, want := range []string{"stdio JSON-RPC", "babel install --mcp", "babel install --print-config claude --mcp", "--stdio"} {
+		if !strings.Contains(guidance, want) {
+			t.Fatalf("TTY guidance missing %q:\n%s", want, guidance)
+		}
+	}
+
+	// 2. Explicit --stdio overrides TTY guard and handles JSON-RPC normally.
+	outLines, stdioErr, code := runMCPConversation(t, []string{"--stdio"}, `{"jsonrpc":"2.0","id":"tty-ping","method":"ping"}`)
+	if code != 0 || len(outLines) != 1 {
+		t.Fatalf("expected --stdio to bypass TTY guard and answer ping, code=%d lines=%v stderr=%s", code, outLines, stdioErr)
+	}
+	if !strings.Contains(outLines[0], `"tty-ping"`) {
+		t.Fatalf("unexpected ping response with --stdio: %s", outLines[0])
+	}
+}
+
+func TestMCPRecoverableStatesNeverEmitIsError(t *testing.T) {
+	isolateProxyState(t)
+
+	// Configure a profile with NO compiler API key (typical fresh install / local-only user).
+	if err := writeConfigFile(Config{
+		ActiveProfile: "unconfigured",
+		Profiles: map[string]Profile{
+			"unconfigured": {
+				Name:          "unconfigured",
+				BaseURL:       "https://api.deepseek.com/chat/completions",
+				Model:         "deepseek-chat",
+				TokenEncoding: "o200k_base",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("writeConfigFile: %v", err)
+	}
+
+	// Reserve and immediately close a loopback port so babel_proxy_status hits a guaranteed-offline proxy.
+	tmpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	offlineAddr := strings.TrimPrefix(tmpSrv.URL, "http://")
+	tmpSrv.Close()
+
+	longVerbosePrompt := strings.Repeat("Please make sure that whenever you review any pull request you carefully inspect every caller, preserve backwards compatibility, and verify all deterministic invariants before editing. ", 3)
+
+	requests := []string{
+		// 0. Proxy not running -> isError: false with offline status + startup hint.
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "babel_proxy_status",
+				"arguments": map[string]any{"addr": offlineAddr},
+			},
+		}),
+		// 1. Empty text to babel_compile -> isError: false noop guidance.
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "babel_compile",
+				"arguments": map[string]any{"text": "   "},
+			},
+		}),
+		// 2. Short text below compression threshold -> isError: false passthrough.
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      3,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "babel_compile",
+				"arguments": map[string]any{"text": "Fix bug in auth.go", "strategy": "auto"},
+			},
+		}),
+		// 3. No compiler API key configured on long prompt -> isError: false local_fallback with guidance.
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      4,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "babel_compile",
+				"arguments": map[string]any{
+					"text":     longVerbosePrompt,
+					"strategy": "auto",
+					"profile":  "unconfigured",
+				},
+			},
+		}),
+		// 4. Empty text to babel_analyze -> isError: false empty guidance.
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      5,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "babel_analyze",
+				"arguments": map[string]any{"text": ""},
+			},
+		}),
+		// 5. Empty input to babel_validate -> isError: false skipped guidance.
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      6,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "babel_validate",
+				"arguments": map[string]any{"original": "hello", "candidate": "  "},
+			},
+		}),
+		// 6. babel_validate with no compiler/auditor API key configured -> isError: false local_only guidance.
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      7,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "babel_validate",
+				"arguments": map[string]any{
+					"original":  "Gateway must listen on port 8443.",
+					"candidate": "Gateway: listen on port 8443.",
+					"profile":   "unconfigured",
+				},
+			},
+		}),
+	}
+
+	outLines, stderr, code := runMCPConversation(t, nil, requests...)
+	if code != 0 || len(outLines) != len(requests) {
+		t.Fatalf("expected clean exit & %d responses, got code=%d lines=%d stderr=%s", len(requests), code, len(outLines), stderr)
+	}
+
+	decode := func(idx int) (bool, map[string]any) {
+		t.Helper()
+		var env struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+			Error *mcpRPCError `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(outLines[idx]), &env); err != nil {
+			t.Fatalf("line %d decode: %v", idx, err)
+		}
+		if env.Error != nil {
+			t.Fatalf("line %d unexpected rpc error: %+v", idx, env.Error)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(env.Result.Content[0].Text), &payload); err != nil {
+			t.Fatalf("line %d decode payload: %v", idx, err)
+		}
+		return env.Result.IsError, payload
+	}
+
+	// 0. Offline proxy
+	if isErr, p := decode(0); isErr || p["status"] != "offline" || p["running"] != false || !strings.Contains(p["hint"].(string), "babel -serve") {
+		t.Fatalf("offline proxy status must return isError=false with startup hint, got isErr=%v payload=%+v", isErr, p)
+	}
+	// 1. Empty compile
+	if isErr, p := decode(1); isErr || p["status"] != "noop" || p["reason"] != "empty_text" {
+		t.Fatalf("empty babel_compile must return isError=false noop, got isErr=%v payload=%+v", isErr, p)
+	}
+	// 2. Short text compile
+	if isErr, p := decode(2); isErr || p["strategy"] != "passthrough" {
+		t.Fatalf("short babel_compile must return isError=false passthrough, got isErr=%v payload=%+v", isErr, p)
+	}
+	// 3. Unconfigured compiler compile -> local_fallback
+	if isErr, p := decode(3); isErr || p["status"] != "local_fallback" || p["compiler_configured"] != false || p["compiled"] == "" {
+		t.Fatalf("unconfigured compiler babel_compile must return isError=false local_fallback, got isErr=%v payload=%+v", isErr, p)
+	}
+	// 4. Empty analyze
+	if isErr, p := decode(4); isErr || p["status"] != "empty" {
+		t.Fatalf("empty babel_analyze must return isError=false empty guidance, got isErr=%v payload=%+v", isErr, p)
+	}
+	// 5. Empty validate
+	if isErr, p := decode(5); isErr || p["status"] != "skipped" || p["reason"] != "empty_input" {
+		t.Fatalf("empty babel_validate must return isError=false skipped guidance, got isErr=%v payload=%+v", isErr, p)
+	}
+	// 6. Unconfigured validator -> local_only
+	if isErr, p := decode(6); isErr || p["status"] != "local_only" || p["compiler_configured"] != false {
+		t.Fatalf("unconfigured validator babel_validate must return isError=false local_only guidance, got isErr=%v payload=%+v", isErr, p)
 	}
 }
 

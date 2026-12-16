@@ -243,7 +243,11 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 	// 7. proxy (/healthz, /api/* auth, and non-loopback BABEL_AUTH_TOKEN advisory)
 	checks = append(checks, checkDoctorProxyWithAuth(*serveAddr, explicitServe)...)
 
-	// 8. optional -probe
+	// 8. version_update & daemon_drift (non-blocking informational/warning checks)
+	checks = append(checks, checkDoctorVersionUpdate(context.Background(), version))
+	checks = append(checks, checkDoctorDaemonDrift(version))
+
+	// 9. optional -probe
 	if !*probe {
 		checks = append(checks, doctorCheck{
 			Name:    "probe",
@@ -825,17 +829,18 @@ func checkDoctorProxyWithAuth(rawAddr string, explicitServe bool) []doctorCheck 
 	}
 
 	if ok {
-		mode := "LIVE"
-		if stats.ProxySpeed.DryRun {
-			mode = "DRY-RUN"
-		}
+		mode := formatCLIProxyModeBadge(resolveWrapProxyMode(stats))
 		domainsDesc := "off"
 		if len(stats.ProxySpeed.DefaultDomains) > 0 {
 			domainsDesc = strings.Join(stats.ProxySpeed.DefaultDomains, ",")
 		}
 		cbState := firstNonEmpty(stats.Circuit.State, "CLOSED")
-		detail := fmt.Sprintf("domains=%s, tool_result_keep=%d, p95=%dms, circuit=%s",
-			domainsDesc, stats.ProxySpeed.ToolResultKeep, stats.Metrics.CompileMsP95, cbState)
+		persistDesc := firstNonEmpty(stats.PersistenceHealth.Mode, "primary_owner")
+		if stats.PersistenceHealth.Mode == persistenceModeSecondaryReadonly && stats.PersistenceHealth.OwnerPID > 0 {
+			persistDesc = fmt.Sprintf("secondary_readonly(owner_pid=%d)", stats.PersistenceHealth.OwnerPID)
+		}
+		detail := fmt.Sprintf("domains=%s, tool_result_keep=%d, p95=%dms, circuit=%s, persistence=%s",
+			domainsDesc, stats.ProxySpeed.ToolResultKeep, stats.Metrics.CompileMsP95, cbState, persistDesc)
 		summary := fmt.Sprintf("本地代理运行中 [%s] http://%s (方案=%s, 请求=%d, 采用=%d, 净节省=%d tok)",
 			mode, normAddr, firstNonEmpty(stats.Profile.Name, "default"),
 			stats.Metrics.RequestsTotal, stats.Metrics.AdoptedTotal, stats.ROI.NetSavedTokens)
@@ -889,4 +894,92 @@ func checkDoctorProxyWithAuth(rawAddr string, explicitServe bool) []doctorCheck 
 
 func checkDoctorProxy(rawAddr string, explicitServe bool) doctorCheck {
 	return checkDoctorProxyWithAuth(rawAddr, explicitServe)[0]
+}
+
+func checkDoctorVersionUpdate(ctx context.Context, currentVer string) doctorCheck {
+	trimmed := strings.TrimSpace(currentVer)
+	if trimmed == "" || strings.EqualFold(trimmed, "dev") {
+		return doctorCheck{
+			Name:    "version_update",
+			Status:  "pass",
+			Summary: cliText("当前为开发构建 (dev)，跳过版本更新检查", "Development build (dev); update check skipped"),
+		}
+	}
+	res := checkCachedUpdate(ctx, trimmed)
+	if res.UpdateAvailable {
+		return doctorCheck{
+			Name:   "version_update",
+			Status: "warn",
+			Summary: cliText(
+				fmt.Sprintf("发现新版本 %s（当前 %s）", res.LatestVersion, trimmed),
+				fmt.Sprintf("New version available: %s (current %s)", res.LatestVersion, trimmed),
+			),
+			Hint:   cliText("运行 babel upgrade 自动下载并校验更新。", "Run babel upgrade to self-update with SHA256 verification."),
+			FixCmd: "babel upgrade",
+		}
+	}
+	if res.Err != "" {
+		return doctorCheck{
+			Name:    "version_update",
+			Status:  "skip",
+			Summary: cliText("无法检查版本更新（离线或网络受限，已跳过）", "Unable to check for updates (offline or unreachable; skipped)"),
+			Detail:  res.Err,
+		}
+	}
+	if strings.TrimSpace(res.LatestVersion) == "" {
+		return doctorCheck{
+			Name:   "version_update",
+			Status: "pass",
+			Summary: cliText(
+				fmt.Sprintf("已跳过自动更新检查（当前 %s）", trimmed),
+				fmt.Sprintf("Automatic update check disabled (current %s)", trimmed),
+			),
+		}
+	}
+	return doctorCheck{
+		Name:   "version_update",
+		Status: "pass",
+		Summary: cliText(
+			fmt.Sprintf("当前版本 %s 已是最新（最新 %s）", trimmed, res.LatestVersion),
+			fmt.Sprintf("Up to date (%s; latest %s)", trimmed, res.LatestVersion),
+		),
+	}
+}
+
+func checkDoctorDaemonDrift(currentVer string) doctorCheck {
+	daemons := discoverLiveDaemons(currentVer)
+	var drifted []string
+	for _, d := range daemons {
+		if d.VersionDrift {
+			drifted = append(drifted, fmt.Sprintf("PID=%d addr=%s version=%s", d.PID, firstNonEmpty(d.Addr, "unknown"), firstNonEmpty(d.Version, "unknown")))
+		}
+	}
+	if len(drifted) > 0 {
+		return doctorCheck{
+			Name:   "daemon_drift",
+			Status: "warn",
+			Summary: cliText(
+				fmt.Sprintf("检测到 %d 个运行中代理存在版本漂移（当前 CLI %s）", len(drifted), firstNonEmpty(strings.TrimSpace(currentVer), "dev")),
+				fmt.Sprintf("%d running proxy daemon(s) have version drift (current CLI %s)", len(drifted), firstNonEmpty(strings.TrimSpace(currentVer), "dev")),
+			),
+			Detail: strings.Join(drifted, "; "),
+			Hint:   cliText("重启旧版本后台代理以切换至新版本二进制。", "Restart outdated background proxy daemons to run the current binary."),
+			FixCmd: "babel daemon stop && babel serve",
+		}
+	}
+	if len(daemons) > 0 {
+		return doctorCheck{
+			Name:   "daemon_drift",
+			Status: "pass",
+			Summary: cliText(
+				fmt.Sprintf("检测到 %d 个运行中本地代理实例，版本一致", len(daemons)),
+				fmt.Sprintf("%d running local proxy daemon(s), version in sync", len(daemons)),
+			),
+		}
+	}
+	return doctorCheck{
+		Name:    "daemon_drift",
+		Status:  "pass",
+		Summary: cliText("未发现版本漂移的本地代理实例", "No local proxy daemons with version drift"),
+	}
 }

@@ -319,19 +319,34 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Stage and validate one-line installer scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          go run ./cmd/babel-release -stage-installers-dir dist
+          sh -n dist/install.sh
+          test -x dist/install.sh
+          test -s dist/install.ps1
+
       - name: Generate and verify SHA256SUMS
         shell: bash
         run: |
+          set -euo pipefail
           cd dist
-          LC_ALL=C ls -1 *.zip *.tar.gz *.dmg | xargs sha256sum > SHA256SUMS
+          LC_ALL=C ls -1 *.zip *.tar.gz *.dmg install.sh install.ps1 | xargs sha256sum > SHA256SUMS
           sha256sum --check SHA256SUMS
 
       - name: Sync Homebrew and Scoop manifests from SHA256SUMS
         shell: bash
         run: |
+          set -euo pipefail
           go run ./cmd/babel-release -sync-manifests-from dist/SHA256SUMS -manifests-version "$BABEL_RELEASE_VERSION" -manifests-dir dist
           test -s dist/babel-compiler.rb
           test -s dist/babel-compiler.json
+          ! grep -q 'REPLACE_WITH' dist/babel-compiler.rb
+          ! grep -q 'REPLACE_WITH' dist/babel-compiler.json
+          grep -q 'shell_output("#{bin}/babel version")' dist/babel-compiler.rb
+          grep -q 'shell_output("#{bin}/babel --version")' dist/babel-compiler.rb
 
       - name: Publish complete release
         env:
@@ -339,6 +354,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
+          set -euo pipefail
           refs="$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/$BABEL_RELEASE_VERSION" --jq '.[].ref')"
           if printf '%s\n' "$refs" | grep -Fxq "refs/tags/$BABEL_RELEASE_VERSION"; then
             echo "::error::Tag already exists; choose a new VERSION. Nothing was overwritten."
@@ -348,6 +364,95 @@ jobs:
           if [[ "$BABEL_RELEASE_VERSION" == *-* ]]; then
             options=(--prerelease --latest=false)
           fi
-          gh release create "$BABEL_RELEASE_VERSION" dist/*.zip dist/*.tar.gz dist/*.dmg dist/SHA256SUMS dist/babel-compiler.rb dist/babel-compiler.json \
+          gh release create "$BABEL_RELEASE_VERSION" \
+            dist/*.zip dist/*.tar.gz dist/*.dmg dist/install.sh dist/install.ps1 dist/SHA256SUMS dist/babel-compiler.rb dist/babel-compiler.json \
             --target "$GITHUB_SHA" --title "Babel $BABEL_RELEASE_VERSION" \
             --notes-file .github/RELEASE_NOTES.md "${options[@]}"
+
+      - name: Sync Homebrew Tap formula (optional)
+        env:
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
+          TAP_PATH: ${{ vars.HOMEBREW_TAP_PATH }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$BABEL_RELEASE_VERSION" == *-* ]]; then
+            echo "::notice title=Homebrew Tap Sync Skipped::Skipping Homebrew tap sync for prerelease $BABEL_RELEASE_VERSION."
+            exit 0
+          fi
+          if [[ -z "${TAP_REPO:-}" || -z "${TAP_TOKEN:-}" ]]; then
+            echo "::notice title=Homebrew Tap Sync Skipped::vars.HOMEBREW_TAP_REPO or secrets.HOMEBREW_TAP_TOKEN is not configured; skipping automatic tap sync."
+            exit 0
+          fi
+          if [[ ! "$TAP_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ || "$TAP_REPO" == *..* ]]; then
+            echo "::error::Invalid HOMEBREW_TAP_REPO format: $TAP_REPO"
+            exit 1
+          fi
+          target_path="${TAP_PATH:-Formula/babel-compiler.rb}"
+          target_path="${target_path#/}"
+          if [[ -z "$target_path" || "$target_path" == *..* ]]; then
+            echo "::error::Invalid HOMEBREW_TAP_PATH: $target_path"
+            exit 1
+          fi
+          content_b64="$(base64 -w 0 dist/babel-compiler.rb)"
+          existing_sha=""
+          existing_b64=""
+          if existing_json="$(GH_TOKEN="$TAP_TOKEN" gh api "repos/$TAP_REPO/contents/$target_path" 2>/dev/null)"; then
+            existing_sha="$(printf '%s' "$existing_json" | jq -r '.sha // empty')"
+            existing_b64="$(printf '%s' "$existing_json" | jq -r '.content // empty' | tr -d '\n\r')"
+          fi
+          if [[ -n "$existing_b64" && "$existing_b64" == "$content_b64" ]]; then
+            echo "::notice title=Homebrew Tap Sync::Formula $TAP_REPO:$target_path is already up to date for $BABEL_RELEASE_VERSION."
+            exit 0
+          fi
+          args=(-X PUT -f "message=babel-compiler ${BABEL_RELEASE_VERSION}" -f "content=${content_b64}")
+          if [[ -n "$existing_sha" ]]; then
+            args+=(-f "sha=${existing_sha}")
+          fi
+          GH_TOKEN="$TAP_TOKEN" gh api "repos/$TAP_REPO/contents/$target_path" "${args[@]}" >/dev/null
+          echo "::notice title=Homebrew Tap Synced::Updated $TAP_REPO:$target_path to $BABEL_RELEASE_VERSION."
+
+      - name: Sync Scoop Bucket manifest (optional)
+        env:
+          BUCKET_REPO: ${{ vars.SCOOP_BUCKET_REPO }}
+          BUCKET_PATH: ${{ vars.SCOOP_BUCKET_PATH }}
+          BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$BABEL_RELEASE_VERSION" == *-* ]]; then
+            echo "::notice title=Scoop Bucket Sync Skipped::Skipping Scoop bucket sync for prerelease $BABEL_RELEASE_VERSION."
+            exit 0
+          fi
+          if [[ -z "${BUCKET_REPO:-}" || -z "${BUCKET_TOKEN:-}" ]]; then
+            echo "::notice title=Scoop Bucket Sync Skipped::vars.SCOOP_BUCKET_REPO or secrets.SCOOP_BUCKET_TOKEN is not configured; skipping automatic bucket sync."
+            exit 0
+          fi
+          if [[ ! "$BUCKET_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ || "$BUCKET_REPO" == *..* ]]; then
+            echo "::error::Invalid SCOOP_BUCKET_REPO format: $BUCKET_REPO"
+            exit 1
+          fi
+          target_path="${BUCKET_PATH:-bucket/babel-compiler.json}"
+          target_path="${target_path#/}"
+          if [[ -z "$target_path" || "$target_path" == *..* ]]; then
+            echo "::error::Invalid SCOOP_BUCKET_PATH: $target_path"
+            exit 1
+          fi
+          content_b64="$(base64 -w 0 dist/babel-compiler.json)"
+          existing_sha=""
+          existing_b64=""
+          if existing_json="$(GH_TOKEN="$BUCKET_TOKEN" gh api "repos/$BUCKET_REPO/contents/$target_path" 2>/dev/null)"; then
+            existing_sha="$(printf '%s' "$existing_json" | jq -r '.sha // empty')"
+            existing_b64="$(printf '%s' "$existing_json" | jq -r '.content // empty' | tr -d '\n\r')"
+          fi
+          if [[ -n "$existing_b64" && "$existing_b64" == "$content_b64" ]]; then
+            echo "::notice title=Scoop Bucket Sync::Manifest $BUCKET_REPO:$target_path is already up to date for $BABEL_RELEASE_VERSION."
+            exit 0
+          fi
+          args=(-X PUT -f "message=babel-compiler ${BABEL_RELEASE_VERSION}" -f "content=${content_b64}")
+          if [[ -n "$existing_sha" ]]; then
+            args+=(-f "sha=${existing_sha}")
+          fi
+          GH_TOKEN="$BUCKET_TOKEN" gh api "repos/$BUCKET_REPO/contents/$target_path" "${args[@]}" >/dev/null
+          echo "::notice title=Scoop Bucket Synced::Updated $BUCKET_REPO:$target_path to $BABEL_RELEASE_VERSION."

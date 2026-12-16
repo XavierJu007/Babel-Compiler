@@ -73,7 +73,13 @@ func TestSyncPackageManifestsAndRejectsMissingArchive(t *testing.T) {
 	if strings.Contains(rb, "REPLACE_WITH") || strings.Contains(rb, "# sha256") || strings.Contains(rb, "\r\n") {
 		t.Fatalf("Homebrew formula still contains placeholder/commented hash/CRLF:\n%s", rb)
 	}
-	for _, want := range []string{`version "1.1.0"`, `sha256 "` + hMacArm + `"`, `sha256 "` + hLinAmd + `"`} {
+	for _, want := range []string{
+		`version "1.1.0"`,
+		`sha256 "` + hMacArm + `"`,
+		`sha256 "` + hLinAmd + `"`,
+		`assert_match version.to_s, shell_output("#{bin}/babel version")`,
+		`assert_match version.to_s, shell_output("#{bin}/babel --version")`,
+	} {
 		if !strings.Contains(rb, want) {
 			t.Fatalf("Homebrew formula missing %q:\n%s", want, rb)
 		}
@@ -105,5 +111,27 @@ func TestSyncPackageManifestsAndRejectsMissingArchive(t *testing.T) {
 	}
 	if err := syncPackageManifests(incompletePath, "v1.1.0", rbOut, scoopOut); err == nil {
 		t.Fatal("expected error when archive checksum is missing")
+	}
+}
+
+func TestValidateManifestsAndCheckedInFormulaTestBlock(t *testing.T) {
+	if err := validateHomebrewFormula("v1.0.0", "class BabelCompiler < Formula\n  version \"1.0.0\"\n  sha256 \"REPLACE_WITH\"\nend\n"); err == nil {
+		t.Fatal("expected placeholder rejection for Homebrew formula")
+	}
+	if err := validateHomebrewFormula("v1.0.0", "class BabelCompiler < Formula\r\n  version \"1.0.0\"\r\nend\r\n"); err == nil {
+		t.Fatal("expected CRLF rejection for Homebrew formula")
+	}
+	if err := validateScoopManifest("v1.0.0", `{"version":"1.0.0","architecture":{"64bit":{"hash":"sha256:REPLACE_WITH"}}}`); err == nil {
+		t.Fatal("expected placeholder rejection for Scoop manifest")
+	}
+
+	checkedInRB := readRepoFile(t, "packaging", "homebrew", "babel-compiler.rb")
+	for _, want := range []string{
+		`shell_output("#{bin}/babel version")`,
+		`shell_output("#{bin}/babel --version")`,
+	} {
+		if !strings.Contains(checkedInRB, want) {
+			t.Errorf("packaging/homebrew/babel-compiler.rb missing %q", want)
+		}
 	}
 }

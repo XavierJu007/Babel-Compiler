@@ -1,0 +1,1331 @@
+package compression
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+)
+
+const (
+	// MinCodeBlockDedupLines is the minimum number of lines a code block must contain
+	// before it is eligible for cross-turn fingerprint deduplication (Rule 3).
+	MinCodeBlockDedupLines = 8
+	// MinCodeBlockDedupBytes is the minimum byte size a code block must contain
+	// before it is eligible for cross-turn fingerprint deduplication (Rule 3).
+	MinCodeBlockDedupBytes = 160
+
+	maxExtractedCodeBlocksPerOutput = 128
+	maxCodeBlockScanBytes           = 2 * 1024 * 1024
+)
+
+// CodeBlockKind classifies how a code span was delimited in a tool output.
+type CodeBlockKind string
+
+const (
+	CodeBlockKindNumbered CodeBlockKind = "numbered"
+	CodeBlockKindFenced   CodeBlockKind = "fenced"
+)
+
+// ExtractedCodeBlock represents a deterministic code/file span extracted from a tool output.
+type ExtractedCodeBlock struct {
+	Kind             CodeBlockKind
+	FilePath         string   // normalized path if known (forward slashes, no leading ./), else ""
+	DisplayPath      string   // display path for back-reference labels
+	Lang             string   // optional fenced language tag (e.g. "go", "ts")
+	StartLine        int      // 1-based start line number for numbered blocks, 0 if unnumbered
+	EndLine          int      // 1-based end line number for numbered blocks, 0 if unnumbered
+	LineCount        int      // number of code lines inside the block
+	StartOffset      int      // inclusive byte offset in original text to replace
+	EndOffset        int      // exclusive byte offset in original text to replace
+	NormalizedBody   string   // \r\n->\n normalized code lines joined by \n
+	Lines            []string // normalized code lines
+	Hash             [32]byte // exact SHA-256 of NormalizedBody
+	gutterStyle      gutterStyle
+	strippedSepSpace bool
+}
+
+// CodeBlockTurn describes a single tool-result message/item participating in
+// cross-turn code-block deduplication.
+type CodeBlockTurn struct {
+	Text                string // original tool output text
+	TurnIndex           int    // 1-based logical tool turn index
+	SlotGroup           int    // distinct tool output slot group
+	CallID              string // optional tool_call_id / tool_use_id
+	ToolName            string // optional tool name (e.g. "codegraph_explore", "Read")
+	Mutable             bool   // true iff outside cache_control prefix and outside keep_recent
+	ImmutableAnchorOnly bool   // true iff locked in an immutable prefix (e.g. cache_control) before mutable turns
+	Epoch               int    // 0 if uncommitted / non-epoch; >=1 for committed epoch buckets
+	Skip                bool   // true if already whole-string folded
+	ProtectedAnchor     bool   // true if already referenced as a whole-string anchor (must remain verbatim)
+}
+
+// CodeBlockFold records a single code-block back-reference replacement.
+type CodeBlockFold struct {
+	TurnIdx       int
+	AnchorTurnIdx int
+	FilePath      string
+	StartLine     int
+	EndLine       int
+	LineCount     int
+	HashHex       string
+	Pointer       string
+	SavedBytes    int
+}
+
+// CodeBlockDedupResult captures rewritten tool outputs and verbatim anchor bookkeeping.
+type CodeBlockDedupResult struct {
+	Rewritten    map[int]string
+	UsedAsAnchor map[int]bool
+	Folds        []CodeBlockFold
+}
+
+type codeTextLine struct {
+	start int    // inclusive byte offset in original text
+	end   int    // exclusive byte offset in original text (excluding trailing \r and \n)
+	raw   string // text[start:end]
+}
+
+func scanCodeTextLines(text string) []codeTextLine {
+	if len(text) == 0 {
+		return nil
+	}
+	est := strings.Count(text, "\n") + 1
+	lines := make([]codeTextLine, 0, est)
+	pos := 0
+	for pos <= len(text) {
+		relNL := strings.IndexByte(text[pos:], '\n')
+		lineEnd := len(text)
+		if relNL >= 0 {
+			lineEnd = pos + relNL
+		}
+		rawEnd := lineEnd
+		if rawEnd > pos && text[rawEnd-1] == '\r' {
+			rawEnd--
+		}
+		lines = append(lines, codeTextLine{
+			start: pos,
+			end:   rawEnd,
+			raw:   text[pos:rawEnd],
+		})
+		if relNL < 0 {
+			break
+		}
+		pos = lineEnd + 1
+		if pos == len(text) {
+			break
+		}
+	}
+	return lines
+}
+
+type gutterStyle uint8
+
+const (
+	gutterNone gutterStyle = iota
+	gutterArrow
+	gutterTab
+	gutterPipe
+	gutterColon
+)
+
+type parsedNumberedLine struct {
+	lineNo      int
+	style       gutterStyle
+	rawAfterSep string
+}
+
+func parseNumberedCodeLine(line string) (parsedNumberedLine, bool) {
+	n := len(line)
+	if n < 2 {
+		return parsedNumberedLine{}, false
+	}
+	i := 0
+	for i < n && i < 16 && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	digitStart := i
+	for i < n && line[i] >= '0' && line[i] <= '9' {
+		i++
+	}
+	digitLen := i - digitStart
+	if digitLen == 0 || digitLen > 7 || i >= n {
+		return parsedNumberedLine{}, false
+	}
+	// Reject leading-zero IDs (e.g. "01\t...", "001: ...") so numeric ID tables are not
+	// stripped as source line numbers.
+	if digitLen > 1 && line[digitStart] == '0' {
+		return parsedNumberedLine{}, false
+	}
+	lineNo, err := strconv.Atoi(line[digitStart:i])
+	if err != nil || lineNo <= 0 {
+		return parsedNumberedLine{}, false
+	}
+	// Arrow format (Claude Code Read: "    10→code").
+	if i+3 <= n && line[i] == 0xe2 && line[i+1] == 0x86 && line[i+2] == 0x92 {
+		return parsedNumberedLine{
+			lineNo:      lineNo,
+			style:       gutterArrow,
+			rawAfterSep: line[i+3:],
+		}, true
+	}
+	// Tab format (cat -n / codegraph: "10\tcode").
+	if line[i] == '\t' {
+		return parsedNumberedLine{
+			lineNo:      lineNo,
+			style:       gutterTab,
+			rawAfterSep: line[i+1:],
+		}, true
+	}
+	// Colon format ("10: code" or "10:").
+	if line[i] == ':' {
+		return parsedNumberedLine{
+			lineNo:      lineNo,
+			style:       gutterColon,
+			rawAfterSep: line[i+1:],
+		}, true
+	}
+	// Pipe format ("10| code" or "10 | code").
+	j := i
+	for j < n && j-i <= 4 && line[j] == ' ' {
+		j++
+	}
+	if j < n && line[j] == '|' {
+		return parsedNumberedLine{
+			lineNo:      lineNo,
+			style:       gutterPipe,
+			rawAfterSep: line[j+1:],
+		}, true
+	}
+	return parsedNumberedLine{}, false
+}
+
+func finalizeNumberedCodeLines(parsed []parsedNumberedLine) ([]string, bool) {
+	if len(parsed) == 0 {
+		return nil, false
+	}
+	stripSingleSpace := false
+	style := parsed[0].style
+	if style == gutterColon || style == gutterPipe {
+		hasNonEmpty := false
+		allHaveSpace := true
+		for _, p := range parsed {
+			if len(p.rawAfterSep) == 0 {
+				continue
+			}
+			hasNonEmpty = true
+			if p.rawAfterSep[0] != ' ' {
+				allHaveSpace = false
+				break
+			}
+		}
+		stripSingleSpace = hasNonEmpty && allHaveSpace
+	}
+	out := make([]string, len(parsed))
+	for i, p := range parsed {
+		s := p.rawAfterSep
+		if stripSingleSpace && len(s) > 0 && s[0] == ' ' {
+			s = s[1:]
+		}
+		out[i] = s
+	}
+	return out, stripSingleSpace
+}
+
+func isDataFenceLang(lang string) bool {
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "tsv", "csv", "psv", "table", "json", "yaml", "yml", "toml", "xml", "sql", "ini":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseCodeFenceOpen(line string) (fenceChar byte, fenceLen int, info string, ok bool) {
+	i := 0
+	for i < len(line) && i < 3 && line[i] == ' ' {
+		i++
+	}
+	if i >= len(line) || (line[i] != '`' && line[i] != '~') {
+		return 0, 0, "", false
+	}
+	ch := line[i]
+	start := i
+	for i < len(line) && line[i] == ch {
+		i++
+	}
+	runLen := i - start
+	if runLen < 3 {
+		return 0, 0, "", false
+	}
+	rest := strings.TrimSpace(line[i:])
+	if ch == '`' && strings.IndexByte(rest, '`') >= 0 {
+		return 0, 0, "", false
+	}
+	return ch, runLen, rest, true
+}
+
+func isCodeFenceClose(line string, fenceChar byte, minLen int) bool {
+	i := 0
+	for i < len(line) && i < 3 && line[i] == ' ' {
+		i++
+	}
+	start := i
+	for i < len(line) && line[i] == fenceChar {
+		i++
+	}
+	if i-start < minLen {
+		return false
+	}
+	for i < len(line) {
+		if line[i] != ' ' && line[i] != '\t' {
+			return false
+		}
+		i++
+	}
+	return true
+}
+
+func isWellKnownCodeFilename(base string) bool {
+	switch base {
+	case "Makefile", "GNUmakefile", "Dockerfile", "Containerfile", "Justfile", "Procfile",
+		"Gemfile", "Rakefile", "Vagrantfile", "BUILD", "WORKSPACE", "CMakeLists.txt":
+		return true
+	default:
+		return false
+	}
+}
+
+func stripTrailingLineRange(token string) string {
+	s := strings.TrimSpace(token)
+	// Strip parenthesized or bracketed suffix attached to token: foo.go(10-90) or foo.go[10-90].
+	for _, pair := range [][2]byte{{'(', ')'}, {'[', ']'}} {
+		if len(s) > 3 && s[len(s)-1] == pair[1] {
+			if open := strings.LastIndexByte(s, pair[0]); open > 0 {
+				inner := strings.TrimSpace(s[open+1 : len(s)-1])
+				if looksLikeLineRangeExpr(inner) {
+					s = strings.TrimSpace(s[:open])
+				}
+			}
+		}
+	}
+	// Strip trailing :10-90 / :L10-L90 / :10 (preserving Windows drive letter C:\...).
+	if colon := strings.LastIndexByte(s, ':'); colon > 1 {
+		suffix := strings.TrimSpace(s[colon+1:])
+		if looksLikeLineRangeExpr(suffix) {
+			s = s[:colon]
+		}
+	}
+	return strings.TrimRight(s, ",;")
+}
+
+func looksLikeLineRangeExpr(s string) bool {
+	if s == "" {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(s))
+	lower = strings.TrimPrefix(lower, "lines ")
+	lower = strings.TrimPrefix(lower, "line ")
+	lower = strings.TrimPrefix(lower, "l")
+	if lower == "" {
+		return false
+	}
+	if dash := strings.IndexByte(lower, '-'); dash >= 0 {
+		left := strings.TrimPrefix(strings.TrimSpace(lower[:dash]), "l")
+		right := strings.TrimPrefix(strings.TrimSpace(lower[dash+1:]), "l")
+		return isAllASCIIDigits(left) && isAllASCIIDigits(right)
+	}
+	return isAllASCIIDigits(lower)
+}
+
+func looksLikeCodeFilePath(cand string) bool {
+	if len(cand) == 0 || len(cand) > 256 {
+		return false
+	}
+	if strings.Contains(cand, "://") || strings.Contains(cand, "[babel-ref:") {
+		return false
+	}
+	if cand[0] == '[' || cand[0] == '-' || cand[0] == '(' {
+		return false
+	}
+	hasAlphaNum := false
+	for i := 0; i < len(cand); i++ {
+		c := cand[i]
+		if c <= 0x20 || c == 0x7f || c == '"' || c == '\'' || c == '`' || c == '<' || c == '>' || c == '|' || c == '*' || c == '?' {
+			return false
+		}
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			hasAlphaNum = true
+		}
+	}
+	if !hasAlphaNum {
+		return false
+	}
+	slashIdx := strings.LastIndexAny(cand, `/\`)
+	base := cand
+	if slashIdx >= 0 {
+		base = cand[slashIdx+1:]
+		if base == "" {
+			return false
+		}
+	}
+	if isWellKnownCodeFilename(base) {
+		return true
+	}
+	if dot := strings.LastIndexByte(base, '.'); dot > 0 && dot < len(base)-1 {
+		ext := base[dot+1:]
+		if len(ext) >= 1 && len(ext) <= 12 {
+			extOK := true
+			for i := 0; i < len(ext); i++ {
+				c := ext[i]
+				if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '#') {
+					extOK = false
+					break
+				}
+			}
+			if extOK {
+				return true
+			}
+		}
+	}
+	// Accept slash-separated paths with a clean segment basename (e.g. scripts/deploy).
+	if slashIdx > 0 && len(base) >= 2 {
+		return true
+	}
+	return false
+}
+
+func normalizeCodeFilePath(raw string) (displayPath, normPath string, ok bool) {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" {
+		return "", "", false
+	}
+	if len(cleaned) >= 2 && ((cleaned[0] == '`' && cleaned[len(cleaned)-1] == '`') ||
+		(cleaned[0] == '"' && cleaned[len(cleaned)-1] == '"') ||
+		(cleaned[0] == '\'' && cleaned[len(cleaned)-1] == '\'')) {
+		cleaned = cleaned[1 : len(cleaned)-1]
+	}
+	cleaned = stripTrailingLineRange(cleaned)
+	if !looksLikeCodeFilePath(cleaned) {
+		return "", "", false
+	}
+	norm := strings.ReplaceAll(cleaned, `\`, "/")
+	for strings.HasPrefix(norm, "./") {
+		norm = strings.TrimPrefix(norm, "./")
+	}
+	display := strings.TrimPrefix(cleaned, "./")
+	return display, norm, true
+}
+
+func extractFirstPathCandidate(rest string) string {
+	s := strings.TrimSpace(rest)
+	if s == "" {
+		return ""
+	}
+	// Strip optional leading File:/Path: label inside headings like "## File: foo.go".
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "file:") {
+		s = strings.TrimSpace(s[len("file:"):])
+	} else if strings.HasPrefix(lower, "path:") {
+		s = strings.TrimSpace(s[len("path:"):])
+	}
+	if s == "" {
+		return ""
+	}
+	if s[0] == '`' || s[0] == '"' || s[0] == '\'' {
+		quote := s[0]
+		if end := strings.IndexByte(s[1:], quote); end >= 0 {
+			return s[:end+2]
+		}
+	}
+	if sp := strings.IndexAny(s, " \t"); sp >= 0 {
+		return s[:sp]
+	}
+	return s
+}
+
+func extractCodeHeaderFilePath(line string) (displayPath, normPath string, ok bool) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || len(trimmed) > 320 {
+		return "", "", false
+	}
+	// 1. Markdown heading: "## path/to/file.go" or "### path/to/file.go:10-90".
+	if trimmed[0] == '#' {
+		i := 0
+		for i < len(trimmed) && i < 6 && trimmed[i] == '#' {
+			i++
+		}
+		if i > 0 && i < len(trimmed) && (trimmed[i] == ' ' || trimmed[i] == '\t') {
+			rest := strings.TrimSpace(trimmed[i:])
+			return normalizeCodeFilePath(extractFirstPathCandidate(rest))
+		}
+	}
+	// 2. Banner delimiters: "=== path/to/file.go ===" or "--- path/to/file.go ---".
+	for _, delim := range []string{"===", "---"} {
+		if strings.HasPrefix(trimmed, delim) && strings.HasSuffix(trimmed, delim) {
+			inner := strings.Trim(trimmed, string(delim[0]))
+			inner = strings.TrimSpace(inner)
+			if inner != "" {
+				return normalizeCodeFilePath(extractFirstPathCandidate(inner))
+			}
+		}
+	}
+	// 3. Key-value header: "File: path/to/file.go", "Path: ...", "// file: ...".
+	check := trimmed
+	if strings.HasPrefix(check, "//") {
+		check = strings.TrimSpace(check[2:])
+	}
+	lower := strings.ToLower(check)
+	if strings.HasPrefix(lower, "file:") {
+		return normalizeCodeFilePath(extractFirstPathCandidate(check[len("file:"):]))
+	}
+	if strings.HasPrefix(lower, "path:") {
+		return normalizeCodeFilePath(extractFirstPathCandidate(check[len("path:"):]))
+	}
+	return "", "", false
+}
+
+func parseFenceInfoMeta(info string) (lang, displayPath, normPath string) {
+	trimmed := strings.TrimSpace(info)
+	if trimmed == "" {
+		return "", "", ""
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return "", "", ""
+	}
+	first := fields[0]
+	// Handle "go:path/to/file.go" or "ts:src/app.ts".
+	if colon := strings.IndexByte(first, ':'); colon > 0 && colon < len(first)-1 {
+		prefix := first[:colon]
+		suffix := first[colon+1:]
+		if d, n, ok := normalizeCodeFilePath(suffix); ok {
+			return strings.ToLower(prefix), d, n
+		}
+	}
+	if d, n, ok := normalizeCodeFilePath(first); ok {
+		return "", d, n
+	}
+	lang = strings.ToLower(first)
+	for _, f := range fields[1:] {
+		val := f
+		if eq := strings.IndexByte(f, '='); eq > 0 && eq < len(f)-1 {
+			key := strings.ToLower(f[:eq])
+			if key == "title" || key == "file" || key == "path" {
+				val = f[eq+1:]
+			}
+		}
+		if d, n, ok := normalizeCodeFilePath(val); ok {
+			return lang, d, n
+		}
+	}
+	return lang, "", ""
+}
+
+func isValidDedupBlockBody(normalizedBody string, spanBytes, lineCount int) bool {
+	if lineCount < MinCodeBlockDedupLines || len(normalizedBody) < MinCodeBlockDedupBytes || spanBytes < MinCodeBlockDedupBytes {
+		return false
+	}
+	// Never re-extract blocks that already carry Babel dedup/distill markers (idempotent).
+	if strings.Contains(normalizedBody, "[babel-ref:") || strings.Contains(normalizedBody, "[Babel ") {
+		return false
+	}
+	return true
+}
+
+// ExtractCodeBlocks deterministically extracts qualifying code/file blocks from a
+// tool output without external dependencies or AST overhead.
+//
+// Supported formats:
+//   - codegraph_explore / codegraph_node file sections ("## path/to/file.go",
+//     "=== path/to/file.go ===", "File: path/to/file.go") with numbered lines or fences;
+//   - Claude Code / Codex / Gemini Read line-numbered blocks ("<n>→<code>", "<n>\t<code>",
+//     "<n>| <code>", "<n>: <code>") with or without a file path header;
+//   - Generic fenced code blocks (```lang ... ``` or ~~~lang ... ~~~).
+func ExtractCodeBlocks(text string) []ExtractedCodeBlock {
+	if len(text) < MinCodeBlockDedupBytes || len(text) > maxCodeBlockScanBytes {
+		return nil
+	}
+	lines := scanCodeTextLines(text)
+	if len(lines) < MinCodeBlockDedupLines {
+		return nil
+	}
+
+	var blocks []ExtractedCodeBlock
+	pendingDisplay := ""
+	pendingNorm := ""
+	pendingHeaderIdx := -1
+	pendingNonBlankBetween := 0
+
+	clearPending := func() {
+		pendingDisplay = ""
+		pendingNorm = ""
+		pendingHeaderIdx = -1
+		pendingNonBlankBetween = 0
+	}
+
+	attachPending := func(startIdx int) (display, norm string) {
+		if pendingNorm != "" && pendingHeaderIdx >= 0 && startIdx-pendingHeaderIdx <= 3 && pendingNonBlankBetween <= 1 {
+			display, norm = pendingDisplay, pendingNorm
+		}
+		clearPending()
+		return display, norm
+	}
+
+	for i := 0; i < len(lines) && len(blocks) < maxExtractedCodeBlocksPerOutput; {
+		raw := lines[i].raw
+
+		// 1. Check fenced code block first so headings/numbered lines inside a fence stay bound to it.
+		if fenceChar, fenceLen, info, ok := parseCodeFenceOpen(raw); ok {
+			closeIdx := -1
+			for j := i + 1; j < len(lines); j++ {
+				if isCodeFenceClose(lines[j].raw, fenceChar, fenceLen) {
+					closeIdx = j
+					break
+				}
+			}
+			if closeIdx < 0 {
+				// Unclosed fence: do not extract truncated/incomplete output.
+				clearPending()
+				break
+			}
+			headerDisplay, headerNorm := attachPending(i)
+			lang, infoDisplay, infoNorm := parseFenceInfoMeta(info)
+			displayPath, normPath := headerDisplay, headerNorm
+			if normPath == "" && infoNorm != "" {
+				displayPath, normPath = infoDisplay, infoNorm
+			}
+
+			innerCount := closeIdx - (i + 1)
+			if innerCount >= MinCodeBlockDedupLines {
+				// Check whether all inner lines form a single contiguous line-numbered span
+				// (skipping data/tabular fences like tsv/csv/json/yaml so leading numeric columns stay raw).
+				allNumbered := !isDataFenceLang(lang)
+				var parsedInner []parsedNumberedLine
+				if allNumbered {
+					parsedInner = make([]parsedNumberedLine, 0, innerCount)
+					for j := i + 1; j < closeIdx; j++ {
+						p, okNum := parseNumberedCodeLine(lines[j].raw)
+						if !okNum {
+							allNumbered = false
+							break
+						}
+						if len(parsedInner) > 0 {
+							prev := parsedInner[len(parsedInner)-1]
+							if p.style != prev.style || p.lineNo != prev.lineNo+1 {
+								allNumbered = false
+								break
+							}
+						}
+						parsedInner = append(parsedInner, p)
+					}
+				}
+
+				var bodyLines []string
+				startLine, endLine := 0, 0
+				gStyle := gutterNone
+				strippedSpace := false
+				if allNumbered && len(parsedInner) == innerCount {
+					bodyLines, strippedSpace = finalizeNumberedCodeLines(parsedInner)
+					gStyle = parsedInner[0].style
+					startLine = parsedInner[0].lineNo
+					endLine = parsedInner[len(parsedInner)-1].lineNo
+				} else {
+					bodyLines = make([]string, innerCount)
+					for k := 0; k < innerCount; k++ {
+						bodyLines[k] = lines[i+1+k].raw
+					}
+				}
+				body := strings.Join(bodyLines, "\n")
+				startOff := lines[i].start
+				endOff := lines[closeIdx].end
+				if isValidDedupBlockBody(body, endOff-startOff, len(bodyLines)) {
+					blocks = append(blocks, ExtractedCodeBlock{
+						Kind:             CodeBlockKindFenced,
+						FilePath:         normPath,
+						DisplayPath:      displayPath,
+						Lang:             lang,
+						StartLine:        startLine,
+						EndLine:          endLine,
+						LineCount:        len(bodyLines),
+						StartOffset:      startOff,
+						EndOffset:        endOff,
+						NormalizedBody:   body,
+						Lines:            bodyLines,
+						Hash:             sha256.Sum256([]byte(body)),
+						gutterStyle:      gStyle,
+						strippedSepSpace: strippedSpace,
+					})
+				}
+			}
+			i = closeIdx + 1
+			continue
+		}
+
+		// 2. Check file section header (codegraph_explore / codegraph_node / File: ...).
+		if disp, norm, ok := extractCodeHeaderFilePath(raw); ok {
+			pendingDisplay = disp
+			pendingNorm = norm
+			pendingHeaderIdx = i
+			pendingNonBlankBetween = 0
+			i++
+			continue
+		}
+
+		// 3. Check contiguous line-numbered code run (Read / cat -n / codegraph_explore).
+		if first, ok := parseNumberedCodeLine(raw); ok {
+			parsedRun := []parsedNumberedLine{first}
+			j := i + 1
+			for j < len(lines) {
+				next, okNext := parseNumberedCodeLine(lines[j].raw)
+				if !okNext || next.style != first.style || next.lineNo != parsedRun[len(parsedRun)-1].lineNo+1 {
+					break
+				}
+				parsedRun = append(parsedRun, next)
+				j++
+			}
+			if len(parsedRun) >= MinCodeBlockDedupLines {
+				displayPath, normPath := attachPending(i)
+				bodyLines, strippedSpace := finalizeNumberedCodeLines(parsedRun)
+				body := strings.Join(bodyLines, "\n")
+				startOff := lines[i].start
+				endOff := lines[j-1].end
+				if isValidDedupBlockBody(body, endOff-startOff, len(bodyLines)) {
+					blocks = append(blocks, ExtractedCodeBlock{
+						Kind:             CodeBlockKindNumbered,
+						FilePath:         normPath,
+						DisplayPath:      displayPath,
+						StartLine:        parsedRun[0].lineNo,
+						EndLine:          parsedRun[len(parsedRun)-1].lineNo,
+						LineCount:        len(bodyLines),
+						StartOffset:      startOff,
+						EndOffset:        endOff,
+						NormalizedBody:   body,
+						Lines:            bodyLines,
+						Hash:             sha256.Sum256([]byte(body)),
+						gutterStyle:      parsedRun[0].style,
+						strippedSepSpace: strippedSpace,
+					})
+				}
+				i = j
+				continue
+			}
+			// Short numbered run (< 8 lines): advance past it and clear any pending header.
+			clearPending()
+			i = j
+			continue
+		}
+
+		// 4. Plain prose / metadata / blank line.
+		if strings.TrimSpace(raw) != "" {
+			if pendingNorm != "" {
+				pendingNonBlankBetween++
+				if pendingNonBlankBetween > 1 || len(raw) > 160 {
+					clearPending()
+				}
+			}
+		}
+		i++
+	}
+	return blocks
+}
+
+// FormatCodeBlockBackRef formats the Rule-1 explicit back-reference pointer naming
+// the file/label, line range (if known), line count, SHA-256 prefix, and verbatim anchor turn.
+func FormatCodeBlockBackRef(victim, anchor ExtractedCodeBlock, anchorTurn CodeBlockTurn) string {
+	dispPath := victim.DisplayPath
+	if dispPath == "" {
+		dispPath = anchor.DisplayPath
+	}
+	if dispPath == "" {
+		dispPath = victim.FilePath
+	}
+	if dispPath == "" {
+		dispPath = anchor.FilePath
+	}
+	startLine, endLine := victim.StartLine, victim.EndLine
+	if startLine <= 0 && anchor.StartLine > 0 && anchor.LineCount == victim.LineCount {
+		startLine, endLine = anchor.StartLine, anchor.EndLine
+	}
+
+	var spanLabel string
+	switch {
+	case dispPath != "" && startLine > 0 && endLine >= startLine:
+		spanLabel = fmt.Sprintf("%s:%d-%d", dispPath, startLine, endLine)
+	case dispPath != "":
+		spanLabel = dispPath
+	case startLine > 0 && endLine >= startLine:
+		spanLabel = fmt.Sprintf("lines %d-%d", startLine, endLine)
+	case victim.Lang != "":
+		spanLabel = fmt.Sprintf("%s snippet", victim.Lang)
+	default:
+		spanLabel = "code"
+	}
+
+	var anchorLoc string
+	switch {
+	case anchorTurn.TurnIndex > 0:
+		anchorLoc = fmt.Sprintf("turn %d", anchorTurn.TurnIndex)
+	case anchorTurn.CallID != "":
+		anchorLoc = fmt.Sprintf("call_id=%s", anchorTurn.CallID)
+	case anchorTurn.ToolName != "":
+		anchorLoc = fmt.Sprintf("tool=%s", anchorTurn.ToolName)
+	default:
+		anchorLoc = "another turn"
+	}
+
+	sumHex := hex.EncodeToString(victim.Hash[:4])
+	return fmt.Sprintf("[babel-ref: duplicate code block (%s, %d lines, sha256:%s) shown verbatim in %s — do not re-read]",
+		spanLabel, victim.LineCount, sumHex, anchorLoc)
+}
+
+type codeAnchorRef struct {
+	turnIdx  int
+	blockIdx int
+	block    ExtractedCodeBlock
+}
+
+func isCrossTurnAnchor(victimTurn, anchorTurn CodeBlockTurn, victimTurnIdx, anchorTurnIdx int) bool {
+	if victimTurnIdx == anchorTurnIdx {
+		return false
+	}
+	if victimTurn.TurnIndex > 0 && anchorTurn.TurnIndex > 0 {
+		return victimTurn.TurnIndex != anchorTurn.TurnIndex
+	}
+	if victimTurn.SlotGroup != 0 || anchorTurn.SlotGroup != 0 {
+		return victimTurn.SlotGroup != anchorTurn.SlotGroup
+	}
+	return true
+}
+
+func codeBlockPathsCompatible(a, b string) bool {
+	if a == "" || b == "" {
+		return true
+	}
+	return a == b
+}
+
+func codeBlockGuttersCompatible(victim, anchor ExtractedCodeBlock) bool {
+	if victim.gutterStyle != gutterNone && victim.gutterStyle == anchor.gutterStyle {
+		return victim.strippedSepSpace == anchor.strippedSepSpace
+	}
+	return true
+}
+
+func matchExactCodeAnchor(victim ExtractedCodeBlock, victimTurn CodeBlockTurn, victimTurnIdx int, turns []CodeBlockTurn, candidates []codeAnchorRef) (codeAnchorRef, bool) {
+	for _, cand := range candidates {
+		if !isCrossTurnAnchor(victimTurn, turns[cand.turnIdx], victimTurnIdx, cand.turnIdx) {
+			continue
+		}
+		if !codeBlockPathsCompatible(victim.FilePath, cand.block.FilePath) {
+			continue
+		}
+		if !codeBlockGuttersCompatible(victim, cand.block) {
+			continue
+		}
+		if victim.StartLine > 0 && (cand.block.StartLine != victim.StartLine || cand.block.EndLine != victim.EndLine) {
+			continue
+		}
+		if cand.block.NormalizedBody == victim.NormalizedBody {
+			return cand, true
+		}
+	}
+	return codeAnchorRef{}, false
+}
+
+func matchContainedSubRangeAnchor(victim ExtractedCodeBlock, victimTurn CodeBlockTurn, victimTurnIdx int, turns []CodeBlockTurn, numberedAnchors []codeAnchorRef) (codeAnchorRef, bool) {
+	if victim.StartLine <= 0 || victim.EndLine < victim.StartLine {
+		return codeAnchorRef{}, false
+	}
+	for _, cand := range numberedAnchors {
+		if !isCrossTurnAnchor(victimTurn, turns[cand.turnIdx], victimTurnIdx, cand.turnIdx) {
+			continue
+		}
+		if !codeBlockPathsCompatible(victim.FilePath, cand.block.FilePath) {
+			continue
+		}
+		if !codeBlockGuttersCompatible(victim, cand.block) {
+			continue
+		}
+		if cand.block.StartLine <= 0 || cand.block.StartLine > victim.StartLine || cand.block.EndLine < victim.EndLine {
+			continue
+		}
+		// Exact-range case already checked by matchExactCodeAnchor.
+		if cand.block.StartLine == victim.StartLine && cand.block.EndLine == victim.EndLine {
+			continue
+		}
+		expectedLen := cand.block.EndLine - cand.block.StartLine + 1
+		if len(cand.block.Lines) != expectedLen {
+			continue
+		}
+		lo := victim.StartLine - cand.block.StartLine
+		hi := victim.EndLine - cand.block.StartLine + 1
+		if lo < 0 || hi > len(cand.block.Lines) || lo >= hi {
+			continue
+		}
+		subBody := strings.Join(cand.block.Lines[lo:hi], "\n")
+		if len(subBody) != len(victim.NormalizedBody) {
+			continue
+		}
+		if sha256.Sum256([]byte(subBody)) == victim.Hash && subBody == victim.NormalizedBody {
+			return cand, true
+		}
+	}
+	return codeAnchorRef{}, false
+}
+
+func findMatchingCodeAnchor(
+	victim ExtractedCodeBlock,
+	victimTurn CodeBlockTurn,
+	victimTurnIdx int,
+	turns []CodeBlockTurn,
+	anchorsByHash map[[32]byte][]codeAnchorRef,
+	numberedAnchors []codeAnchorRef,
+) (codeAnchorRef, bool) {
+	if cand, ok := matchExactCodeAnchor(victim, victimTurn, victimTurnIdx, turns, anchorsByHash[victim.Hash]); ok {
+		return cand, true
+	}
+	return matchContainedSubRangeAnchor(victim, victimTurn, victimTurnIdx, turns, numberedAnchors)
+}
+
+type pendingCodeReplacement struct {
+	blockIdx      int
+	anchorTurnIdx int
+	startOffset   int
+	endOffset     int
+	pointer       string
+	fold          CodeBlockFold
+}
+
+func applyTurnCodeReplacements(orig string, reps []pendingCodeReplacement) (string, bool) {
+	if len(reps) == 0 {
+		return orig, false
+	}
+	sort.Slice(reps, func(i, j int) bool {
+		return reps[i].startOffset < reps[j].startOffset
+	})
+	var b strings.Builder
+	b.Grow(len(orig))
+	cursor := 0
+	applied := 0
+	for _, r := range reps {
+		if r.startOffset < cursor || r.endOffset > len(orig) || r.startOffset >= r.endOffset {
+			continue
+		}
+		b.WriteString(orig[cursor:r.startOffset])
+		b.WriteString(r.pointer)
+		cursor = r.endOffset
+		applied++
+	}
+	if applied == 0 {
+		return orig, false
+	}
+	b.WriteString(orig[cursor:])
+	out := b.String()
+	if len(out) >= len(orig) {
+		return orig, false
+	}
+	return out, true
+}
+
+// CodeBlockEpochDeduper resolves cross-turn code-block deduplication strictly
+// epoch-by-epoch in ascending epoch order so each committed epoch depends ONLY
+// on earlier cache_control prefixes and epochs <= E, never on later epochs.
+type CodeBlockEpochDeduper struct {
+	turns              []CodeBlockTurn
+	extracted          [][]ExtractedCodeBlock
+	anchorsByHash      map[[32]byte][]codeAnchorRef
+	numberedAnchors    []codeAnchorRef
+	committedByEpoch   map[int][]int
+	epochNums          []int
+	pendingLargeUnfold map[int]map[int][]int
+}
+
+// NewCodeBlockEpochDeduper extracts code blocks once, groups committed mutable
+// turns by ascending epoch, and seeds immutable cache_control prefix anchors.
+func NewCodeBlockEpochDeduper(turns []CodeBlockTurn) *CodeBlockEpochDeduper {
+	d := &CodeBlockEpochDeduper{
+		turns:              turns,
+		extracted:          make([][]ExtractedCodeBlock, len(turns)),
+		anchorsByHash:      make(map[[32]byte][]codeAnchorRef),
+		committedByEpoch:   make(map[int][]int),
+		pendingLargeUnfold: make(map[int]map[int][]int),
+	}
+	if len(turns) < 2 {
+		return d
+	}
+	turnsWithBlocks := 0
+	for i, turn := range turns {
+		if turn.Skip || len(turn.Text) < MinCodeBlockDedupBytes {
+			continue
+		}
+		blks := ExtractCodeBlocks(turn.Text)
+		if len(blks) > 0 {
+			d.extracted[i] = blks
+			turnsWithBlocks++
+		}
+	}
+	if turnsWithBlocks < 2 {
+		return d
+	}
+
+	firstCommittedIdx := len(turns)
+	for i, turn := range turns {
+		if turn.Skip || turn.Epoch <= 0 || !turn.Mutable {
+			continue
+		}
+		if i < firstCommittedIdx {
+			firstCommittedIdx = i
+		}
+		if _, exists := d.committedByEpoch[turn.Epoch]; !exists {
+			d.epochNums = append(d.epochNums, turn.Epoch)
+		}
+		d.committedByEpoch[turn.Epoch] = append(d.committedByEpoch[turn.Epoch], i)
+	}
+	if len(d.epochNums) == 0 {
+		return d
+	}
+	sort.Ints(d.epochNums)
+
+	for i := 0; i < firstCommittedIdx; i++ {
+		if turns[i].Skip || !turns[i].ImmutableAnchorOnly {
+			continue
+		}
+		for bIdx, blk := range d.extracted[i] {
+			d.registerAnchor(codeAnchorRef{turnIdx: i, blockIdx: bIdx, block: blk})
+		}
+	}
+	return d
+}
+
+func (d *CodeBlockEpochDeduper) registerAnchor(ref codeAnchorRef) {
+	d.anchorsByHash[ref.block.Hash] = append(d.anchorsByHash[ref.block.Hash], ref)
+	if ref.block.StartLine > 0 {
+		d.numberedAnchors = append(d.numberedAnchors, ref)
+	}
+}
+
+// Epochs returns the sorted ascending list of committed epoch numbers.
+func (d *CodeBlockEpochDeduper) Epochs() []int {
+	if d == nil {
+		return nil
+	}
+	return d.epochNums
+}
+
+// ResolveEpoch deduplicates code blocks within a single committed epoch ep
+// against already-committed earlier anchors and fresher verbatim turns within ep.
+// Optional skip/protectedAnchor slices (indexed by turn index) let callers pass
+// epoch-local whole-string dedup state before resolving ep's code blocks.
+func (d *CodeBlockEpochDeduper) ResolveEpoch(ep int, skip, protectedAnchor []bool) CodeBlockDedupResult {
+	res := CodeBlockDedupResult{
+		Rewritten:    make(map[int]string),
+		UsedAsAnchor: make(map[int]bool),
+	}
+	if d == nil {
+		return res
+	}
+	indices := d.committedByEpoch[ep]
+	if len(indices) == 0 {
+		return res
+	}
+
+	turnReplacements := make(map[int][]pendingCodeReplacement)
+	for p := len(indices) - 1; p >= 0; p-- {
+		tIdx := indices[p]
+		turn := d.turns[tIdx]
+		if turn.Skip || (tIdx < len(skip) && skip[tIdx]) {
+			continue
+		}
+		blks := d.extracted[tIdx]
+		if len(blks) == 0 {
+			continue
+		}
+		isProtected := turn.ProtectedAnchor || (tIdx < len(protectedAnchor) && protectedAnchor[tIdx])
+		canFoldTurn := turn.Mutable && !isProtected
+		var unfolded []int
+		for bIdx, blk := range blks {
+			if canFoldTurn {
+				if anchor, ok := findMatchingCodeAnchor(blk, turn, tIdx, d.turns, d.anchorsByHash, d.numberedAnchors); ok {
+					ptr := FormatCodeBlockBackRef(blk, anchor.block, d.turns[anchor.turnIdx])
+					origSpanBytes := blk.EndOffset - blk.StartOffset
+					if len(ptr) < origSpanBytes {
+						turnReplacements[tIdx] = append(turnReplacements[tIdx], pendingCodeReplacement{
+							blockIdx:      bIdx,
+							anchorTurnIdx: anchor.turnIdx,
+							startOffset:   blk.StartOffset,
+							endOffset:     blk.EndOffset,
+							pointer:       ptr,
+							fold: CodeBlockFold{
+								TurnIdx:       tIdx,
+								AnchorTurnIdx: anchor.turnIdx,
+								FilePath:      firstNonEmptyString(blk.DisplayPath, anchor.block.DisplayPath),
+								StartLine:     blk.StartLine,
+								EndLine:       blk.EndLine,
+								LineCount:     blk.LineCount,
+								HashHex:       hex.EncodeToString(blk.Hash[:4]),
+								Pointer:       ptr,
+								SavedBytes:    origSpanBytes - len(ptr),
+							},
+						})
+						continue
+					}
+				}
+			}
+			unfolded = append(unfolded, bIdx)
+		}
+		if len(unfolded) == 0 {
+			continue
+		}
+		// Never register a mutable turn eligible for lossy epoch distillation
+		// (>= MinToolResultDistillRunes) as a within-epoch verbatim anchor — doing so
+		// would disable epoch distillation on that oversized turn. If it IS partially
+		// rewritten and adopted by the caller, CommitEpoch exposes its unfolded blocks
+		// to subsequent epochs (> ep).
+		if utf8.RuneCountInString(turn.Text) < MinToolResultDistillRunes {
+			for _, bIdx := range unfolded {
+				d.registerAnchor(codeAnchorRef{turnIdx: tIdx, blockIdx: bIdx, block: blks[bIdx]})
+			}
+		} else if len(turnReplacements[tIdx]) > 0 {
+			if d.pendingLargeUnfold[ep] == nil {
+				d.pendingLargeUnfold[ep] = make(map[int][]int)
+			}
+			d.pendingLargeUnfold[ep][tIdx] = unfolded
+		}
+	}
+
+	turnIndices := make([]int, 0, len(turnReplacements))
+	for tIdx := range turnReplacements {
+		turnIndices = append(turnIndices, tIdx)
+	}
+	sort.Ints(turnIndices)
+	for _, tIdx := range turnIndices {
+		reps := turnReplacements[tIdx]
+		rewritten, changed := applyTurnCodeReplacements(d.turns[tIdx].Text, reps)
+		if !changed {
+			continue
+		}
+		res.Rewritten[tIdx] = rewritten
+		for _, r := range reps {
+			res.UsedAsAnchor[r.anchorTurnIdx] = true
+			res.Folds = append(res.Folds, r.fold)
+		}
+	}
+	return res
+}
+
+// CommitEpoch exposes unfolded blocks from any oversized (>= MinToolResultDistillRunes)
+// turns in epoch ep whose partial code-block rewrite was actually adopted (meaning
+// their precompiled output bypasses lossy distillation and stays verbatim for epochs > ep).
+func (d *CodeBlockEpochDeduper) CommitEpoch(ep int, adoptedRewritten map[int]bool) {
+	if d == nil {
+		return
+	}
+	pending := d.pendingLargeUnfold[ep]
+	if len(pending) == 0 {
+		return
+	}
+	delete(d.pendingLargeUnfold, ep)
+	keys := make([]int, 0, len(pending))
+	for tIdx := range pending {
+		if adoptedRewritten[tIdx] {
+			keys = append(keys, tIdx)
+		}
+	}
+	sort.Ints(keys)
+	for _, tIdx := range keys {
+		blks := d.extracted[tIdx]
+		for _, bIdx := range pending[tIdx] {
+			d.registerAnchor(codeAnchorRef{turnIdx: tIdx, blockIdx: bIdx, block: blks[bIdx]})
+		}
+	}
+}
+
+// DeduplicateCodeBlocksAcrossTurns performs deterministic cross-turn block-level
+// SHA-256 fingerprint deduplication while strictly respecting prompt-cache prefixes,
+// keep_recent protection, and epoch prefix stability.
+//
+// Fold direction rules:
+//   - Non-epoch mode (epochMode == false):
+//     1. Pass 1 (newest -> oldest): fold duplicated blocks in older mutable turns to
+//     point forward to fresher verbatim turns (keeping keep_recent & newest copies verbatim).
+//     2. Pass 2 (oldest -> newest): for remaining unfolded blocks in mutable turns not
+//     referenced as an anchor, fold backward to point to earlier immutable prefix turns
+//     (e.g. cache_control-protected turns) without ever mutating the cached prefix.
+//   - Epoch mode (epochMode == true):
+//     Seed anchors with earlier cache_control-protected prefix turns (ImmutableAnchorOnly),
+//     then process committed epochs (Epoch > 0) in ascending order (newest -> oldest within
+//     each epoch). Uncommitted turns (Epoch <= 0) and keep_recent turns are never mutated
+//     and never referenced by earlier committed epochs, guaranteeing 100% prefix stability.
+func DeduplicateCodeBlocksAcrossTurns(turns []CodeBlockTurn, epochMode bool) CodeBlockDedupResult {
+	res := CodeBlockDedupResult{
+		Rewritten:    make(map[int]string),
+		UsedAsAnchor: make(map[int]bool),
+	}
+	if len(turns) < 2 {
+		return res
+	}
+	if epochMode {
+		d := NewCodeBlockEpochDeduper(turns)
+		for _, ep := range d.Epochs() {
+			epRes := d.ResolveEpoch(ep, nil, nil)
+			adopted := make(map[int]bool, len(epRes.Rewritten))
+			for tIdx, rw := range epRes.Rewritten {
+				res.Rewritten[tIdx] = rw
+				adopted[tIdx] = true
+			}
+			for aIdx := range epRes.UsedAsAnchor {
+				res.UsedAsAnchor[aIdx] = true
+			}
+			res.Folds = append(res.Folds, epRes.Folds...)
+			d.CommitEpoch(ep, adopted)
+		}
+		return res
+	}
+
+	extracted := make([][]ExtractedCodeBlock, len(turns))
+	turnsWithBlocks := 0
+	for i, turn := range turns {
+		if turn.Skip || len(turn.Text) < MinCodeBlockDedupBytes {
+			continue
+		}
+		blks := ExtractCodeBlocks(turn.Text)
+		if len(blks) > 0 {
+			extracted[i] = blks
+			turnsWithBlocks++
+		}
+	}
+	if turnsWithBlocks < 2 {
+		return res
+	}
+
+	turnReplacements := make(map[int][]pendingCodeReplacement)
+	foldedBlock := make(map[[2]int]bool)
+	usedAnchorBlock := make(map[[2]int]bool)
+
+	recordFold := func(turnIdx, blockIdx int, victim ExtractedCodeBlock, anchor codeAnchorRef) bool {
+		ptr := FormatCodeBlockBackRef(victim, anchor.block, turns[anchor.turnIdx])
+		origSpanBytes := victim.EndOffset - victim.StartOffset
+		if len(ptr) >= origSpanBytes {
+			return false
+		}
+		foldedBlock[[2]int{turnIdx, blockIdx}] = true
+		usedAnchorBlock[[2]int{anchor.turnIdx, anchor.blockIdx}] = true
+		turnReplacements[turnIdx] = append(turnReplacements[turnIdx], pendingCodeReplacement{
+			blockIdx:      blockIdx,
+			anchorTurnIdx: anchor.turnIdx,
+			startOffset:   victim.StartOffset,
+			endOffset:     victim.EndOffset,
+			pointer:       ptr,
+			fold: CodeBlockFold{
+				TurnIdx:       turnIdx,
+				AnchorTurnIdx: anchor.turnIdx,
+				FilePath:      firstNonEmptyString(victim.DisplayPath, anchor.block.DisplayPath),
+				StartLine:     victim.StartLine,
+				EndLine:       victim.EndLine,
+				LineCount:     victim.LineCount,
+				HashHex:       hex.EncodeToString(victim.Hash[:4]),
+				Pointer:       ptr,
+				SavedBytes:    origSpanBytes - len(ptr),
+			},
+		})
+		return true
+	}
+
+	{
+		// Non-epoch mode:
+		// Pass 1 (newest -> oldest): fold older mutable turns pointing forward to fresher verbatim turns.
+		newerAnchorsByHash := make(map[[32]byte][]codeAnchorRef)
+		var newerNumberedAnchors []codeAnchorRef
+		registerNewer := func(ref codeAnchorRef) {
+			newerAnchorsByHash[ref.block.Hash] = append(newerAnchorsByHash[ref.block.Hash], ref)
+			if ref.block.StartLine > 0 {
+				newerNumberedAnchors = append(newerNumberedAnchors, ref)
+			}
+		}
+		for tIdx := len(turns) - 1; tIdx >= 0; tIdx-- {
+			turn := turns[tIdx]
+			blks := extracted[tIdx]
+			if turn.Skip || len(blks) == 0 {
+				continue
+			}
+			canFoldTurn := turn.Mutable && !turn.ProtectedAnchor
+			for bIdx, blk := range blks {
+				if canFoldTurn {
+					if anchor, ok := findMatchingCodeAnchor(blk, turn, tIdx, turns, newerAnchorsByHash, newerNumberedAnchors); ok {
+						if recordFold(tIdx, bIdx, blk, anchor) {
+							continue
+						}
+					}
+				}
+				registerNewer(codeAnchorRef{turnIdx: tIdx, blockIdx: bIdx, block: blk})
+			}
+		}
+
+		// Pass 2 (oldest -> newest): fold remaining uncached mutable duplicates pointing backward
+		// to earlier immutable cache_control-protected prefix turns (never mutating the prefix!).
+		prefixAnchorsByHash := make(map[[32]byte][]codeAnchorRef)
+		var prefixNumberedAnchors []codeAnchorRef
+		for tIdx := 0; tIdx < len(turns); tIdx++ {
+			turn := turns[tIdx]
+			blks := extracted[tIdx]
+			if turn.Skip || len(blks) == 0 {
+				continue
+			}
+			if turn.ImmutableAnchorOnly {
+				for bIdx, blk := range blks {
+					ref := codeAnchorRef{turnIdx: tIdx, blockIdx: bIdx, block: blk}
+					prefixAnchorsByHash[blk.Hash] = append(prefixAnchorsByHash[blk.Hash], ref)
+					if blk.StartLine > 0 {
+						prefixNumberedAnchors = append(prefixNumberedAnchors, ref)
+					}
+				}
+				continue
+			}
+			if !turn.Mutable || turn.ProtectedAnchor || len(prefixAnchorsByHash) == 0 {
+				continue
+			}
+			for bIdx, blk := range blks {
+				key := [2]int{tIdx, bIdx}
+				if foldedBlock[key] || usedAnchorBlock[key] {
+					continue
+				}
+				if anchor, ok := findMatchingCodeAnchor(blk, turn, tIdx, turns, prefixAnchorsByHash, prefixNumberedAnchors); ok {
+					_ = recordFold(tIdx, bIdx, blk, anchor)
+				}
+			}
+		}
+	}
+
+	// Materialize rewritten texts and record only actually-adopted anchors/folds.
+	turnIndices := make([]int, 0, len(turnReplacements))
+	for tIdx := range turnReplacements {
+		turnIndices = append(turnIndices, tIdx)
+	}
+	sort.Ints(turnIndices)
+	for _, tIdx := range turnIndices {
+		reps := turnReplacements[tIdx]
+		rewritten, changed := applyTurnCodeReplacements(turns[tIdx].Text, reps)
+		if !changed {
+			continue
+		}
+		res.Rewritten[tIdx] = rewritten
+		for _, r := range reps {
+			res.UsedAsAnchor[r.anchorTurnIdx] = true
+			res.Folds = append(res.Folds, r.fold)
+		}
+	}
+	return res
+}
+
+func firstNonEmptyString(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}

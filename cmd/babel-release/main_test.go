@@ -412,5 +412,56 @@ func TestBabelReleaseCLIDispatchAndSyncManifests(t *testing.T) {
 			t.Fatalf("expected sync manifests error, got code=%d stderr=%q", code, stderr)
 		}
 	})
+
+	t.Run("stage_installers_cli", func(t *testing.T) {
+		repoRoot := repoRootPath(t)
+		outDir := filepath.Join(t.TempDir(), "dist")
+		code, _, stderr := runBabelReleaseCLI(t, repoRoot, "-stage-installers-dir", outDir)
+		if code != 0 || stderr != "" {
+			t.Fatalf("stage installers CLI failed: code=%d stderr=%q", code, stderr)
+		}
+		shInfo, err := os.Stat(filepath.Join(outDir, "install.sh"))
+		if err != nil {
+			t.Fatalf("missing staged install.sh: %v", err)
+		}
+		if runtime.GOOS != "windows" && shInfo.Mode().Perm()&0111 == 0 {
+			t.Fatalf("staged install.sh is not executable: mode=%o", shInfo.Mode().Perm())
+		}
+		if psInfo, err := os.Stat(filepath.Join(outDir, "install.ps1")); err != nil || psInfo.Size() == 0 {
+			t.Fatalf("missing or empty staged install.ps1: err=%v", err)
+		}
+
+		// #23: Pre-existing 0644 dist/install.sh must have +x (0755) explicitly restored.
+		if runtime.GOOS != "windows" {
+			stagedSh := filepath.Join(outDir, "install.sh")
+			if err := os.Chmod(stagedSh, 0644); err != nil {
+				t.Fatal(err)
+			}
+			code, _, stderr = runBabelReleaseCLI(t, repoRoot, "-stage-installers-dir", outDir)
+			if code != 0 || stderr != "" {
+				t.Fatalf("re-stage installers over 0644 install.sh failed: code=%d stderr=%q", code, stderr)
+			}
+			shInfo, err = os.Stat(stagedSh)
+			if err != nil {
+				t.Fatalf("stat re-staged install.sh: %v", err)
+			}
+			if shInfo.Mode().Perm() != 0755 {
+				t.Fatalf("expected 0755 on pre-existing 0644 install.sh, got %o", shInfo.Mode().Perm())
+			}
+		}
+
+		// Reject CRLF in install.sh
+		badDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(badDir, "install.sh"), []byte("#!/bin/sh\r\necho hi\r\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(badDir, "install.ps1"), []byte("# ok\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		code, _, stderr = runBabelReleaseCLI(t, badDir, "-stage-installers-dir", filepath.Join(badDir, "out"))
+		if code != 1 || !strings.Contains(stderr, "stage installers:") {
+			t.Fatalf("expected CRLF stage installers error, got code=%d stderr=%q", code, stderr)
+		}
+	})
 }
 

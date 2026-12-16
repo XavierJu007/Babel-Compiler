@@ -66,6 +66,7 @@ func supportedStrategyPresets() []StrategyPresetSpec {
 				"compress_tool_results":      true,
 				"compress_tool_descriptions": false,
 				"tool_result_distill":        "off",
+				"enable_code_block_dedup":    true,
 			},
 		},
 		{
@@ -80,6 +81,7 @@ func supportedStrategyPresets() []StrategyPresetSpec {
 				"auto_repair_literals":       true,
 				"compress_tool_descriptions": false,
 				"tool_result_distill":        "epoch",
+				"enable_code_block_dedup":    true,
 				"compile_budget":             "250ms",
 			},
 		},
@@ -96,6 +98,7 @@ func supportedStrategyPresets() []StrategyPresetSpec {
 				"auto_repair_literals":       true,
 				"compress_tool_descriptions": false,
 				"tool_result_distill":        "epoch",
+				"enable_code_block_dedup":    true,
 				"compile_budget":             "5s",
 			},
 		},
@@ -212,6 +215,9 @@ func applyStrategyPresetWithPrecedence(preset string) error {
 		dryRunLab.SyncPreset(norm)
 		return nil
 	}
+	if _, fromEnv := os.LookupEnv(envProxyEnableCodeBlockDedup); !fromEnv {
+		setCodeBlockDedupPolicy(true, "preset:"+norm)
+	}
 	publishProxyPolicyAtomically(norm, sourcedValidatedPatch{
 		patch:  validated,
 		source: "preset:" + norm,
@@ -247,6 +253,7 @@ var presetManagedPolicyFields = []string{
 	"auto_repair_literals",
 	"compress_tool_descriptions",
 	"tool_result_distill",
+	"enable_code_block_dedup",
 	"compile_budget",
 }
 
@@ -275,12 +282,19 @@ func computeEffectivePreset(cfgPreset string, overrideSources map[string]string)
 func snapshotRuntimePolicyTransparency(effProfile Profile) runtimePolicySnapshotView {
 	polSnap, overrideSources := snapshotProxyPolicyWithOverrides()
 	cfgPreset := resolveConfiguredPreset(effProfile.StrategyPreset)
+	codeDedupEnabled, codeDedupSrc := snapshotCodeBlockDedupPolicy()
+	if overrideSources == nil {
+		overrideSources = map[string]string{}
+	}
+	overrideSources["enable_code_block_dedup"] = codeDedupSrc
+	effPolicy := proxySpeedSummaryFromSnapshot(polSnap)
+	effPolicy["enable_code_block_dedup"] = codeDedupEnabled
 	return runtimePolicySnapshotView{
 		Policy:           polSnap,
 		InstanceID:       serverInstanceID,
 		ConfiguredPreset: cfgPreset,
 		EffectivePreset:  computeEffectivePreset(cfgPreset, overrideSources),
-		EffectivePolicy:  proxySpeedSummaryFromSnapshot(polSnap),
+		EffectivePolicy:  effPolicy,
 		OverrideSources:  overrideSources,
 		Revision:         polSnap.Revision,
 	}

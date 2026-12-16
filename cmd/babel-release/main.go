@@ -60,9 +60,11 @@ macOS Gatekeeper (ad-hoc signed 6wyndoIin): On first launch if blocked, run:
 macOS 首次启动若被系统拦截（已使用 6wyndoIin 自签名），请执行上面对应命令或前往「隐私与安全性 → 仍要打开」。
 
 Quick CLI / CLI 常用命令:
+  ./babel init
+  ./babel serve 127.0.0.1:8080
+  ./babel install
+  ./babel status
   ./babel -f prompt.md -gate -o out.txt
-  ./babel -serve 127.0.0.1:8080 -upstream-url <URL>
-  ./babel -proxy-status
 
 Babel selects an available local port (127.0.0.1:8080–8099) and tries to open
 your browser. If it does not open, use the address printed in the terminal.
@@ -76,7 +78,7 @@ The UI, artwork and token counter are built in. No Go, Node or source files
 are needed. Configuration is stored in your user directory by default.
 页面、海报和 Token 计数器已内嵌，无需 Go、Node 或源码；配置默认保存在用户目录。
 
-Version / 查看版本: ./babel -version (Windows: .\babel.exe -version)
+Version / 查看版本: ./babel version (or ./babel -version; Windows: .\babel.exe version)
 Stop / 停止服务: Ctrl+C, or close the program window / 或关闭程序窗口。
 
 Documentation / 使用说明: https://github.com/XavierJu007/Babel-Compiler
@@ -94,10 +96,18 @@ func main() {
 	syncManifestsFrom := flag.String("sync-manifests-from", "", "sync Homebrew/Scoop manifests from a SHA256SUMS file and exit")
 	manifestsVersion := flag.String("manifests-version", "", "release version for synced manifests (defaults to -version or VERSION)")
 	manifestsDir := flag.String("manifests-dir", "", "optional output directory for synced babel-compiler.rb and babel-compiler.json")
+	stageInstallersDir := flag.String("stage-installers-dir", "", "copy and validate install.sh and install.ps1 into output directory and exit")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "unexpected positional arguments")
 		os.Exit(1)
+	}
+	if dir := strings.TrimSpace(*stageInstallersDir); dir != "" {
+		if _, err := stageInstallScripts(".", dir); err != nil {
+			fmt.Fprintln(os.Stderr, "stage installers:", err)
+			os.Exit(1)
+		}
+		return
 	}
 	if sumPath := strings.TrimSpace(*syncManifestsFrom); sumPath != "" {
 		ver := strings.TrimSpace(*manifestsVersion)
@@ -261,6 +271,60 @@ func codesignAdHoc(targetPath, signID string, deep bool) error {
 	return nil
 }
 
+func stageInstallScripts(srcDir, dstDir string) ([]string, error) {
+	shPath := filepath.Join(srcDir, "install.sh")
+	psPath := filepath.Join(srcDir, "install.ps1")
+
+	shRaw, err := os.ReadFile(shPath)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", shPath, err)
+	}
+	shText := string(shRaw)
+	if strings.TrimSpace(shText) == "" {
+		return nil, fmt.Errorf("%s is empty", shPath)
+	}
+	if !strings.HasPrefix(shText, "#!/bin/sh\n") {
+		return nil, fmt.Errorf("%s must start with POSIX #!/bin/sh shebang and LF line endings", shPath)
+	}
+	if strings.Contains(shText, "\r\n") {
+		return nil, fmt.Errorf("%s must use LF line endings (found CRLF)", shPath)
+	}
+
+	psRaw, err := os.ReadFile(psPath)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", psPath, err)
+	}
+	if strings.TrimSpace(string(psRaw)) == "" {
+		return nil, fmt.Errorf("%s is empty", psPath)
+	}
+
+	if err := os.MkdirAll(dstDir, 0755); err != nil {
+		return nil, err
+	}
+	dstSh := filepath.Join(dstDir, "install.sh")
+	if err := os.WriteFile(dstSh, shRaw, 0755); err != nil {
+		return nil, err
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(dstSh, 0755); err != nil {
+			return nil, err
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dstDir, "install.ps1"), psRaw, 0644); err != nil {
+		return nil, err
+	}
+	return []string{"install.sh", "install.ps1"}, nil
+}
+
+func hasAnyInstallScript(dir string) bool {
+	for _, name := range []string{"install.sh", "install.ps1"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 func copyRegularFile(src, dst string, mode os.FileMode) error {
 	data, err := os.ReadFile(src)
 	if err != nil {
@@ -403,6 +467,13 @@ func buildReleaseWithOptions(opts releaseOptions) error {
 		}
 	}
 	if !opts.skipChecksums {
+		if hasAnyInstallScript(".") {
+			staged, err := stageInstallScripts(".", opts.out)
+			if err != nil {
+				return err
+			}
+			archives = append(archives, staged...)
+		}
 		if err := writeChecksums(opts.out, archives); err != nil {
 			return err
 		}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -45,7 +46,49 @@ func resolveAPIKeyBestEffort(raw string) string {
 	return strings.TrimSpace(raw)
 }
 
-func configPath() string {
+var (
+	configPathOverrideMu sync.RWMutex
+	configPathOverride   string
+)
+
+// setConfigPathOverride sets an explicit config path override (from --config).
+// Pass "" to clear the override.
+func setConfigPathOverride(p string) {
+	configPathOverrideMu.Lock()
+	configPathOverride = strings.TrimSpace(p)
+	configPathOverrideMu.Unlock()
+	configMutex.Lock()
+	configCache.valid = false
+	configMutex.Unlock()
+}
+
+func currentConfigPathOverride() string {
+	configPathOverrideMu.RLock()
+	defer configPathOverrideMu.RUnlock()
+	return configPathOverride
+}
+
+func expandConfigHomePrefix(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if p == "~" {
+				return home
+			}
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
+// defaultConfigPath resolves the active Babel config file path.
+// Precedence: explicit --config override > BABEL_CONFIG env > ./babel.config.json > ~/.babel_config.json.
+func defaultConfigPath() string {
+	if override := currentConfigPathOverride(); override != "" {
+		return expandConfigHomePrefix(override)
+	}
+	if envPath := strings.TrimSpace(os.Getenv("BABEL_CONFIG")); envPath != "" {
+		return expandConfigHomePrefix(envPath)
+	}
 	localCfg := "babel.config.json"
 	if info, err := os.Lstat(localCfg); err == nil && info.Mode().IsRegular() {
 		return localCfg
@@ -55,6 +98,10 @@ func configPath() string {
 		return localCfg
 	}
 	return filepath.Join(home, ".babel_config.json")
+}
+
+func configPath() string {
+	return defaultConfigPath()
 }
 
 func defaultProfile() Profile {
@@ -121,6 +168,7 @@ func configEnvFingerprint() string {
 		os.Getenv("BABEL_DISABLE_THINKING"),
 		os.Getenv("BABEL_REASONING_EFFORT"),
 		os.Getenv("BABEL_ALLOW_WORKSPACE_ENV_REFS"),
+		os.Getenv("BABEL_CONFIG"),
 	}, "\x00")
 }
 
@@ -272,6 +320,26 @@ func loadConfig() Config {
 	}
 	configCache.cfg = cloneConfig(cfg)
 	return cfg
+}
+
+// loadConfigForWrite loads the on-disk config strictly for read-modify-write
+// paths. It returns default config ONLY when the config file does not exist;
+// malformed JSON, unreadable files, symlinks, or oversized files return an
+// error so callers never silently overwrite an existing config with defaults.
+func loadConfigForWrite() (Config, error) {
+	path := configPath()
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		absPath = path
+	}
+	cfg, loadErr := loadConfigFromDiskChecked(absPath)
+	if loadErr != nil {
+		if errors.Is(loadErr, os.ErrNotExist) {
+			return cfg, nil
+		}
+		return Config{}, fmt.Errorf("无法读取或解析配置文件 %s: %w", absPath, loadErr)
+	}
+	return cfg, nil
 }
 
 func getActiveProfile(cfg Config, overrideName string) Profile {

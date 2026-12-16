@@ -10,10 +10,13 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -23,27 +26,28 @@ var version = "dev"
 var commit = "unknown"
 
 type cliSaveConfigOpts struct {
-	profileName       string
-	baseURL           string
-	apiKey            string
-	model             string
-	tokenEncoding     string
-	validationMode    string
-	readerOverride    *string
-	auditOverride     *string
-	fallbackOverride  *string
-	disableThinking   *bool
-	reasoningEffort   *string
-	upstreamURL       *string
-	upstreamOpenAI    *string
+	profileName            string
+	baseURL                string
+	apiKey                 string
+	model                  string
+	tokenEncoding          string
+	validationMode         string
+	readerOverride         *string
+	auditOverride          *string
+	fallbackOverride       *string
+	disableThinking        *bool
+	reasoningEffort        *string
+	upstreamURL            *string
+	upstreamOpenAI         *string
 	upstreamAnthropic      *string
 	upstreamGemini         *string
 	compilerInputPriceUSD  *float64
 	compilerOutputPriceUSD *float64
 	consumerInputPriceUSD  *float64
 	cacheReadDiscount      *float64
+	strategyPreset         *string
 	quiet                  bool
-	jsonOut           bool
+	jsonOut                bool
 }
 
 func main() {
@@ -54,22 +58,205 @@ func main() {
 	}
 }
 
+type cliGlobalFlags struct {
+	colorSet    bool
+	colorMode   string
+	langSet     bool
+	lang        string
+	configSet   bool
+	configPath  string
+	showHelp    bool
+	showVersion bool
+	runUpdate   bool
+}
+
+func isValidLangFlagValue(v string) bool {
+	lower := strings.ToLower(strings.TrimSpace(v))
+	return strings.HasPrefix(lower, "zh") || strings.HasPrefix(lower, "en")
+}
+
+func isOnlyVersionJSONArgs(rest []string) bool {
+	if len(rest) == 0 {
+		return true
+	}
+	for _, a := range rest {
+		if a != "--json" && a != "-json" {
+			return false
+		}
+	}
+	return true
+}
+
+func parseLeadingGlobalFlags(args []string) (cliGlobalFlags, []string, error) {
+	var gf cliGlobalFlags
+	i := 0
+	for i < len(args) {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		switch {
+		case arg == "--no-color" || arg == "-no-color":
+			gf.colorSet = true
+			gf.colorMode = "never"
+			i++
+		case arg == "--color" || arg == "-color":
+			if gf.colorMode != "never" {
+				gf.colorSet = true
+				gf.colorMode = "always"
+			}
+			i++
+		case arg == "--lang" || arg == "-lang":
+			if i+1 >= len(args) {
+				return gf, nil, fmt.Errorf("%s", cliText("--lang 需要参数值（zh 或 en）", "--lang requires a value (zh or en)"))
+			}
+			val := strings.TrimSpace(args[i+1])
+			if !isValidLangFlagValue(val) {
+				return gf, nil, fmt.Errorf("%s: %q", cliText("无效的 --lang 参数（仅支持 zh / en）", "invalid --lang value (expected zh or en)"), val)
+			}
+			gf.langSet = true
+			gf.lang = val
+			i += 2
+		case strings.HasPrefix(arg, "--lang=") || strings.HasPrefix(arg, "-lang="):
+			_, val, _ := strings.Cut(arg, "=")
+			val = strings.TrimSpace(val)
+			if !isValidLangFlagValue(val) {
+				return gf, nil, fmt.Errorf("%s: %q", cliText("无效的 --lang 参数（仅支持 zh / en）", "invalid --lang value (expected zh or en)"), val)
+			}
+			gf.langSet = true
+			gf.lang = val
+			i++
+		case arg == "--config" || arg == "-config":
+			if i+1 >= len(args) {
+				return gf, nil, fmt.Errorf("%s", cliText("--config 需要指定配置文件路径", "--config requires a config file path"))
+			}
+			val := strings.TrimSpace(args[i+1])
+			if val == "" {
+				return gf, nil, fmt.Errorf("%s", cliText("--config 路径不能为空", "--config path cannot be empty"))
+			}
+			gf.configSet = true
+			gf.configPath = val
+			i += 2
+		case strings.HasPrefix(arg, "--config=") || strings.HasPrefix(arg, "-config="):
+			_, val, _ := strings.Cut(arg, "=")
+			val = strings.TrimSpace(val)
+			if val == "" {
+				return gf, nil, fmt.Errorf("%s", cliText("--config 路径不能为空", "--config path cannot be empty"))
+			}
+			gf.configSet = true
+			gf.configPath = val
+			i++
+		case arg == "-h" || arg == "--help" || arg == "-help":
+			gf.showHelp = true
+			return gf, args[i+1:], nil
+		case arg == "-V" || arg == "--version" || arg == "-version":
+			gf.showVersion = true
+			return gf, args[i+1:], nil
+		case arg == "--update" || arg == "-update":
+			gf.runUpdate = true
+			return gf, args[i+1:], nil
+		case arg == "-v":
+			// Bare "-v" (or "-v --json") prints version; "-v <text>" / "-v -f ..." stays legacy verify.
+			if isOnlyVersionJSONArgs(args[i+1:]) {
+				gf.showVersion = true
+				return gf, args[i+1:], nil
+			}
+			return gf, args[i:], nil
+		default:
+			return gf, args[i:], nil
+		}
+	}
+	return gf, args[i:], nil
+}
+
 func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.Writer) int {
-	if len(args) > 0 && args[0] == "wrap" {
-		return runCLIWrap(args[1:], stdin, stdout, stderr)
+	gf, rest, gfErr := parseLeadingGlobalFlags(args)
+	if gfErr != nil {
+		fmt.Fprintf(stderr, "[Error] %v\n", gfErr)
+		return 2
 	}
-	if len(args) > 0 && args[0] == "mcp" {
-		return runCLIMCP(args[1:], stdin, stdout, stderr)
+
+	prevColorMode := currentCLIColorMode()
+	prevLocaleOverride := currentCLILocaleOverride()
+	prevConfigOverride := currentConfigPathOverride()
+	if gf.colorSet {
+		setCLIColorMode(gf.colorMode)
+		defer setCLIColorMode(prevColorMode)
 	}
-	if len(args) > 0 && args[0] == "service" {
-		return runCLIService(args[1:], stdout, stderr)
+	if gf.langSet {
+		setCLILocale(gf.lang)
+		defer setCLILocale(string(prevLocaleOverride))
 	}
-	if len(args) > 0 && args[0] == "doctor" {
-		return runCLIDoctor(args[1:], stdout, stderr)
+	if gf.configSet {
+		setConfigPathOverride(gf.configPath)
+		defer setConfigPathOverride(prevConfigOverride)
 	}
-	if len(args) > 0 && args[0] == "analyze" {
-		return runCLIAnalyze(args[1:], stdin, stdinIsTTY, stdout, stderr)
+
+	if gf.showHelp {
+		printRootHelp(stdout, stderr)
+		return 0
 	}
+	if gf.showVersion {
+		return runCLIVersion(rest, stdout, stderr)
+	}
+	if gf.runUpdate {
+		return runUpgradeCommand(rest, stdout, stderr)
+	}
+
+	if len(rest) == 0 {
+		if !stdinIsTTY && stdin != nil {
+			b, err := io.ReadAll(stdin)
+			if err != nil {
+				return writeCLIError(stderr, stdout, false, fmt.Sprintf("读取标准输入失败: %v", err))
+			}
+			if len(strings.TrimSpace(string(b))) > 0 {
+				stdin = bytes.NewReader(b)
+				goto legacyParse
+			}
+		}
+		printRootHelp(stdout, stderr)
+		return 0
+	}
+
+	switch rest[0] {
+	case "init":
+		return runInitCommand(rest[1:], stdin, stdout, stderr)
+	case "install":
+		return runInstallCommand(rest[1:], stdin, stdout, stderr)
+	case "uninstall":
+		return runUninstallCommand(rest[1:], stdin, stdout, stderr)
+	case "upgrade", "update":
+		return runUpgradeCommand(rest[1:], stdout, stderr)
+	case "daemon", "daemons":
+		return runDaemonCommand(rest[1:], stdin, stdout, stderr)
+	case "status":
+		return runStatusCommand(rest[1:], stdout, stderr)
+	case "serve":
+		return runCLIServe(rest[1:], stdout, stderr)
+	case "config":
+		return runCLIConfig(rest[1:], stdout, stderr)
+	case "cache":
+		return runCLICache(rest[1:], stdout, stderr)
+	case "version":
+		return runCLIVersion(rest[1:], stdout, stderr)
+	case "help":
+		return runCLIHelp(rest[1:], stdout, stderr)
+	case "completion":
+		return runCLICompletionCmd(rest[1:], stdout, stderr)
+	case "wrap":
+		return runCLIWrap(rest[1:], stdin, stdout, stderr)
+	case "mcp":
+		return runCLIMCP(rest[1:], stdin, stdout, stderr)
+	case "service":
+		return runCLIService(rest[1:], stdout, stderr)
+	case "doctor":
+		return runCLIDoctor(rest[1:], stdout, stderr)
+	case "analyze":
+		return runCLIAnalyze(rest[1:], stdin, stdinIsTTY, stdout, stderr)
+	}
+
+legacyParse:
+	args = rest
 	fs := flag.NewFlagSet("babel", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
@@ -180,21 +367,21 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 	_, domainLoadErr := reloadDomains()
 
 	var (
-		serveProvided             bool
-		strategyProvided          bool
-		readerOverride            *string
-		auditOverride             *string
-		fallbackOverride          *string
-		disableThinkingOverride   *bool
-		reasoningEffortOverride   *string
-		upstreamURLOverride       *string
-		upstreamOpenAIOverride    *string
-		upstreamAnthropicOverride *string
-		upstreamGeminiOverride    *string
-		dryRunOverride            *bool
-		compileBudgetOverride     *string
-		asyncWarmupOverride       *bool
-		localFastOverride         *bool
+		serveProvided               bool
+		strategyProvided            bool
+		readerOverride              *string
+		auditOverride               *string
+		fallbackOverride            *string
+		disableThinkingOverride     *bool
+		reasoningEffortOverride     *string
+		upstreamURLOverride         *string
+		upstreamOpenAIOverride      *string
+		upstreamAnthropicOverride   *string
+		upstreamGeminiOverride      *string
+		dryRunOverride              *bool
+		compileBudgetOverride       *string
+		asyncWarmupOverride         *bool
+		localFastOverride           *bool
 		skipCacheControlOverride    *bool
 		compressDeveloperOverride   *bool
 		compressToolResultsOverride *bool
@@ -296,18 +483,18 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 
 	if *saveCfg {
 		if code := saveCLIConfig(cliSaveConfigOpts{
-			profileName:       *profileName,
-			baseURL:           *baseURL,
-			apiKey:            *apiKey,
-			model:             *model,
-			tokenEncoding:     *tokenEncoding,
-			validationMode:    *validationMode,
-			readerOverride:    readerOverride,
-			auditOverride:     auditOverride,
-			fallbackOverride:  fallbackOverride,
-			disableThinking:   disableThinkingOverride,
-			reasoningEffort:   reasoningEffortOverride,
-			upstreamURL:       upstreamURLOverride,
+			profileName:            *profileName,
+			baseURL:                *baseURL,
+			apiKey:                 *apiKey,
+			model:                  *model,
+			tokenEncoding:          *tokenEncoding,
+			validationMode:         *validationMode,
+			readerOverride:         readerOverride,
+			auditOverride:          auditOverride,
+			fallbackOverride:       fallbackOverride,
+			disableThinking:        disableThinkingOverride,
+			reasoningEffort:        reasoningEffortOverride,
+			upstreamURL:            upstreamURLOverride,
 			upstreamOpenAI:         upstreamOpenAIOverride,
 			upstreamAnthropic:      upstreamAnthropicOverride,
 			upstreamGemini:         upstreamGeminiOverride,
@@ -316,7 +503,7 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 			consumerInputPriceUSD:  consInPriceOverride,
 			cacheReadDiscount:      cacheDiscountOverride,
 			quiet:                  *quiet,
-			jsonOut:           *jsonOut,
+			jsonOut:                *jsonOut,
 		}, stdout, stderr); code != 0 {
 			return code
 		}
@@ -455,9 +642,7 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 		if *jsonOut || strategyProvided || *verify || *strictGate || *parallelChunks || strings.TrimSpace(*outputPath) != "" {
 			return writeCLIError(stderr, stdout, *jsonOut, "请通过位置参数、-f 文件或标准输入提供编译文本")
 		}
-		if err := startServerWithOptions(buildServerOpts(true)); err != nil {
-			return writeCLIError(stderr, stdout, *jsonOut, err.Error())
-		}
+		printRootHelp(stdout, stderr)
 		return 0
 	}
 
@@ -614,7 +799,10 @@ func readCLIInput(args []string, filePath string, stdin io.Reader, stdinIsTTY bo
 }
 
 func saveCLIConfig(opts cliSaveConfigOpts, stdout, stderr io.Writer) int {
-	cfg := loadConfig()
+	cfg, err := loadConfigForWrite()
+	if err != nil {
+		return writeCLIError(stderr, stdout, opts.jsonOut, fmt.Sprintf("保存失败: %v", err))
+	}
 	name := strings.TrimSpace(opts.profileName)
 	if name == "" {
 		name = cfg.ActiveProfile
@@ -700,6 +888,18 @@ func saveCLIConfig(opts cliSaveConfigOpts, stdout, stderr io.Writer) int {
 			return 1
 		}
 		p.ReasoningEffort = normalizeReasoningEffort(*opts.reasoningEffort)
+	}
+	if opts.strategyPreset != nil {
+		trimmedPreset := strings.TrimSpace(*opts.strategyPreset)
+		if err := validateStrategyPreset(trimmedPreset); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		if trimmedPreset == "" {
+			p.StrategyPreset = ""
+		} else {
+			p.StrategyPreset = normalizeStrategyPreset(trimmedPreset)
+		}
 	}
 	if err := validateTokenEncoding(p.TokenEncoding); err != nil {
 		fmt.Fprintln(stderr, err)
@@ -861,6 +1061,30 @@ type cliProfileInfo struct {
 	AuditProfile      string `json:"audit_profile,omitempty"`
 	ReaderProfile     string `json:"reader_profile,omitempty"`
 	FallbackProfile   string `json:"fallback_profile,omitempty"`
+	StrategyPreset    string `json:"strategy_preset,omitempty"`
+}
+
+func buildCLIProfileInfo(name string, p Profile, activeName string) cliProfileInfo {
+	return cliProfileInfo{
+		Name:              name,
+		Active:            name == activeName,
+		Model:             firstNonEmpty(strings.TrimSpace(p.Model), "gpt-4o-mini"),
+		BaseURL:           sanitizeURLCredentialsForDisplay(compilerRequestURL(p.BaseURL)),
+		UpstreamURL:       sanitizeURLCredentialsForDisplay(strings.TrimSpace(p.UpstreamURL)),
+		UpstreamOpenAI:    sanitizeURLCredentialsForDisplay(strings.TrimSpace(p.UpstreamOpenAI)),
+		UpstreamAnthropic: sanitizeURLCredentialsForDisplay(strings.TrimSpace(p.UpstreamAnthropic)),
+		UpstreamGemini:    sanitizeURLCredentialsForDisplay(strings.TrimSpace(p.UpstreamGemini)),
+		APIKeyMasked:      maskKey(p.APIKey),
+		HasAPIKey:         p.APIKey != "",
+		TokenEncoding:     normalizeTokenEncoding(p.TokenEncoding),
+		ValidationMode:    normalizeValidationMode(p.ValidationMode),
+		DisableThinking:   p.DisableThinking,
+		ReasoningEffort:   normalizeReasoningEffort(p.ReasoningEffort),
+		AuditProfile:      strings.TrimSpace(p.AuditProfile),
+		ReaderProfile:     strings.TrimSpace(p.ReaderProfile),
+		FallbackProfile:   strings.TrimSpace(p.FallbackProfile),
+		StrategyPreset:    strings.TrimSpace(p.StrategyPreset),
+	}
 }
 
 func runCLIListProfiles(jsonOut bool, stdout io.Writer) int {
@@ -873,26 +1097,7 @@ func runCLIListProfiles(jsonOut bool, stdout io.Writer) int {
 
 	items := make([]cliProfileInfo, 0, len(names))
 	for _, name := range names {
-		p := cfg.Profiles[name]
-		items = append(items, cliProfileInfo{
-			Name:              name,
-			Active:            name == cfg.ActiveProfile,
-			Model:             firstNonEmpty(strings.TrimSpace(p.Model), "gpt-4o-mini"),
-			BaseURL:           sanitizeURLCredentialsForDisplay(compilerRequestURL(p.BaseURL)),
-			UpstreamURL:       sanitizeURLCredentialsForDisplay(strings.TrimSpace(p.UpstreamURL)),
-			UpstreamOpenAI:    sanitizeURLCredentialsForDisplay(strings.TrimSpace(p.UpstreamOpenAI)),
-			UpstreamAnthropic: sanitizeURLCredentialsForDisplay(strings.TrimSpace(p.UpstreamAnthropic)),
-			UpstreamGemini:    sanitizeURLCredentialsForDisplay(strings.TrimSpace(p.UpstreamGemini)),
-			APIKeyMasked:      maskKey(p.APIKey),
-			HasAPIKey:         p.APIKey != "",
-			TokenEncoding:     normalizeTokenEncoding(p.TokenEncoding),
-			ValidationMode:    normalizeValidationMode(p.ValidationMode),
-			DisableThinking:   p.DisableThinking,
-			ReasoningEffort:   normalizeReasoningEffort(p.ReasoningEffort),
-			AuditProfile:      strings.TrimSpace(p.AuditProfile),
-			ReaderProfile:     strings.TrimSpace(p.ReaderProfile),
-			FallbackProfile:   strings.TrimSpace(p.FallbackProfile),
-		})
+		items = append(items, buildCLIProfileInfo(name, cfg.Profiles[name], cfg.ActiveProfile))
 	}
 	if jsonOut {
 		_ = writeCLIJSON(stdout, map[string]any{
@@ -1161,4 +1366,1155 @@ func writeCLIOutputFile(path string, data []byte) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// ==================== Subcommand-First CLI Commands & Rich Help ====================
+
+func runCLIVersion(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("version", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {}
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printSubcommandHelp("version", stdout, stderr)
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("babel version 不接受额外位置参数", "babel version does not accept positional arguments"), fs.Args())
+		return 2
+	}
+	if *jsonOut {
+		_ = writeCLIJSON(stdout, map[string]any{
+			"version":    version,
+			"commit":     commit,
+			"goos":       runtime.GOOS,
+			"goarch":     runtime.GOARCH,
+			"go_version": runtime.Version(),
+		})
+		return 0
+	}
+	fmt.Fprintf(stdout, "Babel %s (%s, %s/%s, %s)\n", version, commit, runtime.GOOS, runtime.GOARCH, runtime.Version())
+	return 0
+}
+
+func runCLICompletionCmd(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("completion", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printSubcommandHelp("completion", stdout, stderr)
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, cliText("用法: babel completion <bash|zsh|fish|powershell>", "Usage: babel completion <bash|zsh|fish|powershell>"))
+		return 2
+	}
+	script, err := renderCLICompletion(fs.Arg(0))
+	if err != nil {
+		return writeCLIError(stderr, stdout, false, err.Error())
+	}
+	fmt.Fprint(stdout, script)
+	return 0
+}
+
+func runCLIHelp(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		printRootHelp(stdout, stderr)
+		return 0
+	}
+	topic := strings.ToLower(strings.TrimSpace(args[0]))
+	if topic == "-h" || topic == "--help" || topic == "-help" {
+		printRootHelp(stdout, stderr)
+		return 0
+	}
+	if !printSubcommandHelp(topic, stdout, stderr) {
+		fmt.Fprintf(stderr, "[Error] %s: %q\n%s\n",
+			cliText("未知命令帮助主题", "unknown help topic"),
+			args[0],
+			cliText("运行 'babel --help' 查看全部命令。", "Run 'babel --help' to see all available commands."),
+		)
+		return 2
+	}
+	return 0
+}
+
+type helpEntry struct {
+	name string
+	zh   string
+	en   string
+}
+
+type helpGroup struct {
+	zhTitle string
+	enTitle string
+	entries []helpEntry
+}
+
+func printRootHelp(stdout, stderr io.Writer) {
+	ui := newCLIUI(stdout, stderr)
+	ver := firstNonEmpty(strings.TrimSpace(version), "dev")
+	fmt.Fprintf(stdout, "%s %s — %s\n\n",
+		ui.Bold("Babel Compiler"),
+		ui.Dim("("+ver+")"),
+		cliText("本地透明 LLM 提示词压缩代理与语义编译器", "Transparent local LLM prompt-compression proxy & semantic compiler"),
+	)
+	fmt.Fprintf(stdout, "%s\n", ui.Bold(cliText("用法:", "Usage:")))
+	fmt.Fprintf(stdout, "  babel %s\n", ui.Cyan("[global options] <command> [args]"))
+	fmt.Fprintf(stdout, "  babel %s\n\n", ui.Dim("[compile flags] [text | -f <file> | stdin]"))
+
+	groups := []helpGroup{
+		{
+			zhTitle: "快速开始",
+			enTitle: "Quick Start",
+			entries: []helpEntry{
+				{"init", "交互式（或 --yes）初始化向导：配置上游、策略预设与编译模型", "Interactive or --yes setup wizard for upstreams, preset & compiler"},
+				{"serve", "启动本地透明代理与 Web 控制台（默认 127.0.0.1:8080）", "Start local transparent proxy & Web console (default 127.0.0.1:8080)"},
+				{"wrap", "自动复用/拉起代理并启动编程 CLI（babel wrap -- claude）", "Run a coding CLI behind Babel proxy (babel wrap -- claude)"},
+			},
+		},
+		{
+			zhTitle: "代理与运行态",
+			enTitle: "Proxy & Runtime",
+			entries: []helpEntry{
+				{"status", "查看代理运行状态、指标、ROI 与版本更新提示", "Show running proxy status, metrics, ROI & update notice"},
+				{"daemon", "列出或停止本机运行中的 Babel 代理实例（list / stop）", "List or stop running local Babel proxy daemons (list / stop)"},
+				{"service", "生成、安装或卸载用户级系统后台服务（print / install / uninstall）", "Print, install, or uninstall OS background service unit"},
+			},
+		},
+		{
+			zhTitle: "编程智能体集成",
+			enTitle: "Coding Agents",
+			entries: []helpEntry{
+				{"install", "自动接入 Claude Code / Codex / Gemini / OpenCode 等客户端（支持 --mcp）", "Wire Babel proxy (or --mcp) into Claude/Codex/Gemini/OpenCode"},
+				{"uninstall", "恢复客户端原始配置并可选移除 Babel 二进制", "Restore original agent configs & optionally remove Babel binary"},
+				{"mcp", "以 stdio JSON-RPC 2.0 模式运行 MCP Server", "Run stdio JSON-RPC 2.0 MCP server for coding agents"},
+			},
+		},
+		{
+			zhTitle: "工具与维护",
+			enTitle: "Tools & Maintenance",
+			entries: []helpEntry{
+				{"doctor", "只读体检配置、密钥引用、缓存、代理与版本状态", "Read-only health check for config, keys, cache, proxy & updates"},
+				{"analyze", "零 LLM 分析 Token 构成、本地压缩潜力与推荐领域", "Zero-LLM token breakdown, lossless headroom & domain suggestions"},
+				{"config", "查看或修改配置与方案（show / path / set / profiles / domains）", "Inspect or update config & profiles (show / path / set / profiles / domains)"},
+				{"cache", "查看或清空编译与校验缓存（stats / clear）", "Inspect or clear compile & validation caches (stats / clear)"},
+				{"upgrade", "检查并自动升级 Babel 到最新版本（别名 update / --update）", "Self-update Babel binary to latest release (alias update / --update)"},
+				{"completion", "生成 Shell 自动补全脚本（bash | zsh | fish | powershell）", "Generate shell completion script (bash | zsh | fish | powershell)"},
+				{"version", "显示版本号、提交哈希与构建平台（支持 --json）", "Print version, commit & build platform (--json)"},
+				{"help", "查看指定子命令的详细用法（babel help <command>）", "Show detailed help for a command (babel help <command>)"},
+			},
+		},
+		{
+			zhTitle: "全局选项",
+			enTitle: "Global Options",
+			entries: []helpEntry{
+				{"--config <path>", "指定配置文件路径（优先于 BABEL_CONFIG）", "Use a specific config file (overrides BABEL_CONFIG)"},
+				{"--lang <zh|en>", "指定 CLI 显示语言（zh 或 en，优先于 BABEL_LANG）", "Force CLI language (zh or en, overrides BABEL_LANG)"},
+				{"--color", "强制开启彩色输出", "Force ANSI color output"},
+				{"--no-color", "禁用彩色输出（优先于 --color / FORCE_COLOR）", "Disable ANSI color output (overrides --color / FORCE_COLOR)"},
+				{"-v, -V, --version", "显示版本信息后退出", "Show version and exit"},
+				{"--update", "等同于 babel upgrade", "Alias for babel upgrade"},
+				{"-h, --help", "显示此帮助信息", "Show this help message"},
+			},
+		},
+	}
+
+	for _, g := range groups {
+		fmt.Fprintf(stdout, "%s\n", ui.Bold(cliText(g.zhTitle, g.enTitle)+":"))
+		for _, e := range g.entries {
+			label := fmt.Sprintf("%-19s", e.name)
+			if strings.HasPrefix(e.name, "-") {
+				fmt.Fprintf(stdout, "  %s  %s\n", ui.Dim(label), cliText(e.zh, e.en))
+			} else {
+				fmt.Fprintf(stdout, "  %s  %s\n", ui.Cyan(label), cliText(e.zh, e.en))
+			}
+		}
+		fmt.Fprintln(stdout)
+	}
+
+	fmt.Fprintf(stdout, "%s\n", ui.Dim(cliText(
+		"提示: 运行 'babel help <命令>' 或 'babel <命令> --help' 查看详细说明；兼容全部旧版单横杠编译参数（详见 'babel help compile'）。",
+		"Tip: Run 'babel help <command>' or 'babel <command> --help' for details. Legacy compile flags remain supported ('babel help compile').",
+	)))
+}
+
+func printSubcommandHelp(topic string, stdout, stderr io.Writer) bool {
+	ui := newCLIUI(stdout, stderr)
+	printTopic := func(usage, zhDesc, enDesc string, lines [][2]string, examples []string) {
+		fmt.Fprintf(stdout, "%s  %s\n\n", ui.Bold(usage), cliText(zhDesc, enDesc))
+		if len(lines) > 0 {
+			fmt.Fprintf(stdout, "%s\n", ui.Bold(cliText("选项 / 子动作:", "Options / Actions:")))
+			for _, pair := range lines {
+				fmt.Fprintf(stdout, "  %s  %s\n", ui.Cyan(fmt.Sprintf("%-26s", pair[0])), pair[1])
+			}
+			fmt.Fprintln(stdout)
+		}
+		if len(examples) > 0 {
+			fmt.Fprintf(stdout, "%s\n", ui.Bold(cliText("示例:", "Examples:")))
+			for _, ex := range examples {
+				fmt.Fprintf(stdout, "  %s\n", ui.Dim(ex))
+			}
+		}
+	}
+
+	switch strings.ToLower(strings.TrimSpace(topic)) {
+	case "init":
+		printTopic(
+			"babel init [flags]",
+			"交互式或 --yes 零配置初始化上游地址、策略预设与编译模型。",
+			"Interactive or --yes setup wizard for upstreams, strategy preset, and compiler model.",
+			[][2]string{
+				{"--yes, -y", cliText("非交互模式，接受检测到的默认上游与预设", "Non-interactive mode accepting detected/official defaults")},
+				{"--preset <name>", cliText("策略预设：local_only | balanced", "Strategy preset: local_only | balanced")},
+				{"--serve <addr>", cliText("默认代理监听地址（默认 127.0.0.1:8080）", "Target proxy address (default 127.0.0.1:8080)")},
+				{"--upstream-anthropic <url>", cliText("Anthropic 上游地址", "Anthropic upstream base URL")},
+				{"--upstream-openai <url>", cliText("OpenAI 上游地址", "OpenAI upstream base URL")},
+				{"--upstream-gemini <url>", cliText("Gemini 上游地址", "Gemini upstream base URL")},
+				{"--compiler-url <url>", cliText("编译器模型请求地址", "Compiler model endpoint URL")},
+				{"--compiler-model <name>", cliText("编译器模型名称", "Compiler model name")},
+				{"--compiler-key <key>", cliText("编译器 API Key 或 env:VAR_NAME 引用", "Compiler API key or env:VAR_NAME reference")},
+				{"--skip-probe", cliText("跳过编译器连通性探测", "Skip compiler connectivity probe")},
+				{"--json", cliText("以 JSON 格式输出结果", "Output machine-readable JSON")},
+			},
+			[]string{"babel init", "babel init --yes --preset local_only"},
+		)
+		return true
+	case "serve":
+		printTopic(
+			"babel serve [host:port] [flags]",
+			"启动本地透明代理与 Web 控制台服务。",
+			"Start the local transparent proxy and embedded Web console.",
+			[][2]string{
+				{"--addr <host:port>", cliText("监听地址（默认 127.0.0.1:8080 或 BABEL_SERVE_ADDR）", "Listen address (default 127.0.0.1:8080 or BABEL_SERVE_ADDR)")},
+				{"--lan", cliText("开启局域网监听（0.0.0.0:<port>）", "Listen on LAN (0.0.0.0:<port>)")},
+				{"--open, --app", cliText("启动后自动在浏览器打开 Web 控制台", "Open the Web console in your browser automatically")},
+				{"--dry-run", cliText("以 Dry-Run 观察模式启动（仅测算节省，原样转发）", "Start in Dry-Run observation mode (forward unchanged)")},
+				{"--passthrough", cliText("以 Passthrough 透传模式启动（零改写）", "Start in Passthrough mode (zero prompt rewrites)")},
+				{"--profile <name>", cliText("指定会话生效的模型配置方案", "Use a specific saved profile for this session")},
+				{"--preset <name>", cliText("指定会话策略预设：local_only | instant | balanced | custom", "Session strategy preset: local_only | instant | balanced | custom")},
+				{"-q, --quiet", cliText("静默终端流水线日志", "Silence per-request terminal logs")},
+			},
+			[]string{"babel serve", "babel serve 127.0.0.1:8081 --dry-run", "babel serve --lan --preset local_only"},
+		)
+		return true
+	case "status":
+		printTopic(
+			"babel status [-serve addr] [--json]",
+			"查看本地代理实例运行状态、指标、ROI 与缓存版本更新提示。",
+			"Show running local proxy daemons, metrics, ROI summary, and cached update status.",
+			[][2]string{
+				{"-serve <addr>", cliText("指定目标代理地址（默认 127.0.0.1:8080）", "Target proxy address (default 127.0.0.1:8080)")},
+				{"--json", cliText("输出 JSON 结构化状态", "Output structured JSON")},
+			},
+			[]string{"babel status", "babel status --json"},
+		)
+		return true
+	case "daemon", "daemons":
+		printTopic(
+			"babel daemon [list | stop <pid|addr|all>] [--json]",
+			"管理本机运行中的 Babel 代理守护进程并检测版本漂移。",
+			"List or stop running local Babel proxy daemons and inspect version drift.",
+			[][2]string{
+				{"list", cliText("列出所有存活的本地 Babel 代理进程（默认动作）", "List all live local Babel proxy daemons (default)")},
+				{"stop [target]", cliText("优雅停止指定 PID、地址或 all 代理进程", "Gracefully stop matching PID, address, or all daemons")},
+				{"--json", cliText("输出 JSON 列表", "Output JSON")},
+			},
+			[]string{"babel daemon", "babel daemon list --json", "babel daemon stop all"},
+		)
+		return true
+	case "install":
+		printTopic(
+			"babel install [flags]",
+			"自动将 Babel 透明代理（或 --mcp）可逆地接入本机编程智能体客户端。",
+			"Reversibly wire Babel proxy (or --mcp) into detected coding agents.",
+			[][2]string{
+				{"--target <id,...|auto|all>", cliText("目标客户端：claude, codex, gemini, opencode, shell, cursor", "Targets: claude, codex, gemini, opencode, shell, cursor")},
+				{"--mcp", cliText("同时注册 babel mcp 服务器配置", "Also register babel mcp server entry")},
+				{"--proxy-only", cliText("仅配置透明代理地址，不注册 MCP", "Wire proxy base URL only")},
+				{"--print-config <id>", cliText("仅输出配置片段到 stdout，不写入磁盘", "Print config snippet to stdout without touching disk")},
+				{"--refresh", cliText("仅刷新已接入目标的配置", "Refresh already-configured targets only")},
+				{"--serve <addr>", cliText("代理地址（默认 127.0.0.1:8080）", "Proxy address (default 127.0.0.1:8080)")},
+				{"--yes, -y", cliText("非交互确认", "Non-interactive confirmation")},
+				{"--json", cliText("输出 JSON 结果", "Output JSON")},
+			},
+			[]string{"babel install", "babel install --target claude,codex --yes", "babel install --print-config claude"},
+		)
+		return true
+	case "uninstall":
+		printTopic(
+			"babel uninstall [flags]",
+			"恢复编程智能体原始上游配置、清理标记块，并可选卸载 Babel 二进制。",
+			"Restore original agent configs, strip Babel blocks, and optionally remove the binary.",
+			[][2]string{
+				{"--target <id,...|all>", cliText("指定要卸载恢复的客户端（默认 all）", "Targets to restore (default all)")},
+				{"--keep-cli", cliText("保留 babel 二进制，仅撤销客户端接入", "Keep the babel binary; only undo agent wiring")},
+				{"--yes, -y", cliText("非交互确认", "Non-interactive confirmation")},
+				{"--json", cliText("输出 JSON 结果", "Output JSON")},
+			},
+			[]string{"babel uninstall --keep-cli", "babel uninstall --yes"},
+		)
+		return true
+	case "upgrade", "update":
+		printTopic(
+			"babel upgrade [version] [flags]",
+			"检查并从 GitHub Releases 自动下载、校验 SHA256 并原子升级 Babel。",
+			"Check for updates and self-update Babel with SHA256 verification and atomic swap.",
+			[][2]string{
+				{"--check", cliText("仅检查是否有新版本，不执行下载替换", "Check for a newer release without installing")},
+				{"-f, --force", cliText("强制重新安装或覆盖当前版本", "Force reinstall even if already up to date")},
+				{"--no-refresh", cliText("升级后跳过已接入客户端配置刷新", "Skip post-upgrade install --refresh")},
+				{"--json", cliText("输出 JSON 结果", "Output JSON")},
+			},
+			[]string{"babel upgrade --check", "babel upgrade", "babel --update"},
+		)
+		return true
+	case "config":
+		printTopic(
+			"babel config <show|path|set|profiles|domains> [flags]",
+			"查看或修改 Babel 配置文件、模型方案与领域表达库。",
+			"Inspect or modify Babel config, saved profiles, and loaded domain packs.",
+			[][2]string{
+				{"show [--profile P] [--json]", cliText("查看当前生效配置文件与方案摘要（密钥脱敏）", "Show resolved config path and active profile (keys masked)")},
+				{"path [--json]", cliText("打印当前生效配置文件路径", "Print resolved config file path")},
+				{"set [flags]", cliText("更新并保存方案字段（--profile/--base-url/--api-key/--model/--preset/--upstream-*）", "Update and save profile fields (--profile/--base-url/--api-key/--model/--preset/--upstream-*)")},
+				{"profiles [--json]", cliText("列出所有已保存模型配置方案", "List all saved model profiles")},
+				{"domains [--json]", cliText("列出所有已加载的领域表达库", "List all loaded domain packs")},
+			},
+			[]string{
+				"babel config path",
+				"babel config show --json",
+				"babel config set --profile main --model deepseek-chat --upstream-anthropic https://api.anthropic.com",
+				"babel config profiles",
+			},
+		)
+		return true
+	case "cache":
+		printTopic(
+			"babel cache <stats|clear> [flags]",
+			"查看编译/校验磁盘缓存统计或清空全部运行期缓存。",
+			"Inspect disk cache statistics or clear runtime compile and validation caches.",
+			[][2]string{
+				{"stats [--json]", cliText("只读查看编译缓存与校验缓存路径、体积与条目数（默认）", "Read-only cache path, size, and entry stats (default)")},
+				{"clear [--json] [-q]", cliText("清空磁盘编译缓存、内存校验缓存与负缓存", "Clear disk compile cache, validation cache, and negative cache")},
+			},
+			[]string{"babel cache stats", "babel cache clear --json"},
+		)
+		return true
+	case "wrap":
+		printTopic(
+			"babel wrap [proxy flags] -- <command> [args...]",
+			"自动复用已有代理或拉起临时代理，并注入 *_BASE_URL 运行目标 CLI。",
+			"Reuse a running proxy or launch an ephemeral one and execute a CLI behind Babel.",
+			[][2]string{
+				{"-serve <addr>", cliText("指定已有代理地址（默认 127.0.0.1:8080）", "Target running proxy address (default 127.0.0.1:8080)")},
+				{"-profile <name>", cliText("临时代理使用的模型方案", "Profile for ephemeral proxy")},
+				{"-dry-run", cliText("以 Dry-Run 模式运行临时代理", "Start ephemeral proxy in Dry-Run mode")},
+			},
+			[]string{"babel wrap -- claude", "babel wrap -serve 127.0.0.1:8081 -- codex"},
+		)
+		return true
+	case "doctor":
+		printTopic(
+			"babel doctor [-profile P] [-serve addr] [-probe] [-json]",
+			"只读诊断配置、密钥引用、思考开关、上游路由、缓存、运行代理、版本更新与进程漂移。",
+			"Read-only diagnostics for config, credentials, upstreams, caches, proxy, updates, and daemon drift.",
+			[][2]string{
+				{"-profile <name>", cliText("指定待体检方案", "Profile to inspect")},
+				{"-serve <addr>", cliText("探测指定代理地址", "Probe a specific local proxy address")},
+				{"-probe", cliText("发送最小 1-token 编译模型探测请求", "Run a minimal live compiler probe")},
+				{"-json", cliText("输出结构化 JSON 体检报告", "Output structured JSON report")},
+			},
+			[]string{"babel doctor", "babel doctor -probe -json"},
+		)
+		return true
+	case "analyze":
+		printTopic(
+			"babel analyze [-f file | -glob pattern] [-encoding enc] [-json]",
+			"零 LLM / 零密钥离线分析提示词 Token 构成、本地压缩潜力与推荐领域。",
+			"Zero-LLM offline analysis of token composition, lossless headroom, and domain packs.",
+			[][2]string{
+				{"-f <file>", cliText("分析指定文件", "Analyze a file")},
+				{"-glob <pattern>", cliText("批量分析匹配文件", "Analyze files matching glob")},
+				{"-encoding <enc>", cliText("计数编码：estimate | cl100k_base | o200k_base", "Token encoding: estimate | cl100k_base | o200k_base")},
+				{"-json", cliText("输出 JSON 报告", "Output JSON report")},
+			},
+			[]string{"babel analyze -f prompt.md", "babel analyze -glob 'prompts/**/*.md' -json"},
+		)
+		return true
+	case "service":
+		printTopic(
+			"babel service <print|install|uninstall> [flags]",
+			"生成、安装或卸载用户级系统后台代理服务（launchd / systemd / Task Scheduler）。",
+			"Print, install, or uninstall a user-level OS background proxy service.",
+			[][2]string{
+				{"print", cliText("仅打印服务单元内容，不写盘", "Print generated unit file without writing")},
+				{"install", cliText("写入用户级后台服务单元并给出启用命令", "Write user-level background service unit")},
+				{"uninstall", cliText("移除用户级后台服务单元", "Remove installed user-level service unit")},
+			},
+			[]string{"babel service print", "babel service install -serve 127.0.0.1:8080 -profile main"},
+		)
+		return true
+	case "mcp":
+		printTopic(
+			"babel mcp [-profile P] [-strategy auto|local|local_fast|deep] [--stdio]",
+			"以 stdio JSON-RPC 2.0 模式运行 MCP Server，向编程智能体暴露编译/分析/验证/状态工具。",
+			"Run the stdio JSON-RPC 2.0 MCP server exposing compile, analyze, validate, and proxy status tools.",
+			[][2]string{
+				{"-profile <name>", cliText("指定默认编译配置方案", "Default profile for MCP compile/validate calls")},
+				{"-strategy <mode>", cliText("编译策略：auto | local | local_fast | deep", "Compile strategy: auto | local | local_fast | deep")},
+				{"--stdio", cliText("强制以 stdio 模式启动（跳过交互 TTY 引导提示）", "Force stdio mode even on interactive TTY")},
+			},
+			[]string{"babel mcp", "babel install --mcp --target claude"},
+		)
+		return true
+	case "completion":
+		printTopic(
+			"babel completion <bash|zsh|fish|powershell>",
+			"输出指定 Shell 的上下文感知自动补全脚本（bash | zsh | fish | powershell）。",
+			"Generate context-aware shell completion script (bash | zsh | fish | powershell).",
+			[][2]string{
+				{"bash", cliText("输出 Bash 补全脚本", "Bash completion script")},
+				{"zsh", cliText("输出 Zsh 补全脚本", "Zsh completion script")},
+				{"fish", cliText("输出 Fish 补全脚本", "Fish completion script")},
+				{"powershell", cliText("输出 PowerShell 补全脚本", "PowerShell completion script")},
+			},
+			[]string{"babel completion zsh > ~/.zsh/completions/_babel", "eval \"$(babel completion bash)\""},
+		)
+		return true
+	case "version":
+		printTopic(
+			"babel version [--json]",
+			"打印当前 Babel 版本号、提交哈希与运行平台信息。",
+			"Print Babel version, commit hash, and platform metadata.",
+			[][2]string{
+				{"--json", cliText("输出 JSON 格式版本信息", "Output version metadata as JSON")},
+			},
+			[]string{"babel version", "babel version --json", "babel -V"},
+		)
+		return true
+	case "compile", "flags":
+		printTopic(
+			"babel [legacy compile flags] [text | -f <file> | stdin]",
+			"单条或批量提示词语义编译与门禁校验（保留全部旧版单横杠参数兼容）。",
+			"Compile and validate prompts via CLI flags (full legacy single-dash flag compatibility).",
+			[][2]string{
+				{"-f <file>", cliText("从文件读取输入原文", "Read input prompt from file")},
+				{"-o <file>", cliText("将编译结果原子写入目标文件", "Atomically write compiled output to file")},
+				{"-glob <pat> -out-dir <dir>", cliText("递归批量编译匹配文件并保持目录结构", "Batch compile files matching glob into output directory")},
+				{"-strategy <mode>", cliText("编译策略：auto | local / local_fast | deep", "Strategy: auto | local / local_fast | deep")},
+				{"-v / -gate", cliText("开启语义对照审计 / 严格门禁（失败退出非零）", "Enable semantic audit / strict gate (non-zero on failure)")},
+				{"-validate-candidate <file>", cliText("对既有候选文件执行独立门禁校验", "Validate an existing candidate file without regenerating")},
+				{"-diff", cliText("在 stderr 输出紧凑行级对照 diff", "Print compact unified line diff to stderr")},
+				{"-save-config / -probe", cliText("保存配置方案 / 探测模型连通性", "Save config profile / probe compiler endpoint")},
+				{"-serve / -lan / -app", cliText("旧版代理服务启动参数（推荐改用 babel serve）", "Legacy server launch flags (prefer babel serve)")},
+				{"-proxy-status / -list-profiles", cliText("旧版状态查询与方案列表参数", "Legacy proxy status & profile listing flags")},
+				{"-completion <shell>", cliText("旧版补全参数：bash | zsh | fish | powershell", "Legacy completion flag: bash | zsh | fish | powershell")},
+				{"-json / -q", cliText("JSON 输出 / 静默模式", "JSON output / quiet mode")},
+			},
+			[]string{
+				"babel -f prompt.md -strategy local -o prompt.babel.txt",
+				"babel -glob 'prompts/**/*.md' -out-dir dist -gate",
+			},
+		)
+		return true
+	default:
+		return false
+	}
+}
+
+type cliServePlan struct {
+	opts        serverStartOpts
+	passthrough bool
+	preset      string
+}
+
+var cliServeRunner = executeCLIServePlan
+
+// reorderFlagsBeforePositionals allows Go's flag.FlagSet to parse flags placed
+// after positional arguments (e.g. `babel serve 127.0.0.1:8081 --dry-run`).
+func reorderFlagsBeforePositionals(args []string, valueFlags map[string]bool) []string {
+	var flags, positionals []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positionals = append(positionals, args[i:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			flags = append(flags, arg)
+			if !strings.Contains(arg, "=") {
+				name := strings.TrimLeft(arg, "-")
+				if valueFlags[name] && i+1 < len(args) {
+					i++
+					flags = append(flags, args[i])
+				}
+			}
+			continue
+		}
+		positionals = append(positionals, arg)
+	}
+	return append(flags, positionals...)
+}
+
+func runCLIServe(args []string, stdout, stderr io.Writer) int {
+	valueFlags := map[string]bool{
+		"addr": true, "profile": true, "preset": true,
+		"upstream-url": true, "upstream-openai": true, "upstream-anthropic": true, "upstream-gemini": true,
+		"compile-budget": true, "proxy-domains": true, "tool-result-keep": true, "reasoning-effort": true,
+	}
+	reordered := reorderFlagsBeforePositionals(args, valueFlags)
+
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {}
+
+	addrFlag := fs.String("addr", "", "listen address")
+	lanFlag := fs.Bool("lan", false, "LAN listen mode")
+	openFlag := fs.Bool("open", false, "open browser")
+	appFlag := fs.Bool("app", false, "desktop app mode (open browser)")
+	dryRunFlag := fs.Bool("dry-run", false, "dry-run mode")
+	passthroughFlag := fs.Bool("passthrough", false, "passthrough mode")
+	profileFlag := fs.String("profile", "", "profile name")
+	presetFlag := fs.String("preset", "", "strategy preset")
+	quietFlag := fs.Bool("quiet", false, "quiet logs")
+	qFlag := fs.Bool("q", false, "quiet logs")
+	upstreamURL := fs.String("upstream-url", "", "default upstream URL")
+	upstreamOpenAI := fs.String("upstream-openai", "", "OpenAI upstream URL")
+	upstreamAnthropic := fs.String("upstream-anthropic", "", "Anthropic upstream URL")
+	upstreamGemini := fs.String("upstream-gemini", "", "Gemini upstream URL")
+	disableThinking := fs.Bool("disable-thinking", false, "disable thinking")
+	reasoningEffort := fs.String("reasoning-effort", "", "reasoning effort")
+	compileBudget := fs.String("compile-budget", "", "compile budget")
+	asyncWarmup := fs.Bool("async-warmup", true, "async warmup")
+	localFast := fs.Bool("local-fast", true, "local fast path")
+	skipCacheControl := fs.Bool("skip-cache-control", true, "skip cache control")
+	compressDev := fs.Bool("compress-developer", false, "compress developer messages")
+	compressTools := fs.Bool("compress-tool-results", true, "compress tool results")
+	proxyDomains := fs.String("proxy-domains", "", "default proxy domains")
+	toolResultKeep := fs.Int("tool-result-keep", 2, "recent tool results to keep")
+
+	if err := fs.Parse(reordered); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printSubcommandHelp("serve", stdout, stderr)
+			return 0
+		}
+		return 2
+	}
+
+	var (
+		addrSet           bool
+		dryRunSet         bool
+		upstreamURLPtr    *string
+		upstreamOpenAIPtr *string
+		upstreamAnthPtr   *string
+		upstreamGeminiPtr *string
+		disableThinkPtr   *bool
+		reasonPtr         *string
+		budgetPtr         *string
+		asyncPtr          *bool
+		localFastPtr      *bool
+		skipCachePtr      *bool
+		compressDevPtr    *bool
+		compressToolsPtr  *bool
+		domainsPtr        *string
+		toolKeepPtr       *int
+	)
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "addr":
+			addrSet = true
+		case "dry-run":
+			dryRunSet = true
+		case "upstream-url":
+			upstreamURLPtr = upstreamURL
+		case "upstream-openai":
+			upstreamOpenAIPtr = upstreamOpenAI
+		case "upstream-anthropic":
+			upstreamAnthPtr = upstreamAnthropic
+		case "upstream-gemini":
+			upstreamGeminiPtr = upstreamGemini
+		case "disable-thinking":
+			disableThinkPtr = disableThinking
+		case "reasoning-effort":
+			reasonPtr = reasoningEffort
+		case "compile-budget":
+			budgetPtr = compileBudget
+		case "async-warmup":
+			asyncPtr = asyncWarmup
+		case "local-fast":
+			localFastPtr = localFast
+		case "skip-cache-control":
+			skipCachePtr = skipCacheControl
+		case "compress-developer":
+			compressDevPtr = compressDev
+		case "compress-tool-results":
+			compressToolsPtr = compressTools
+		case "proxy-domains":
+			domainsPtr = proxyDomains
+		case "tool-result-keep":
+			toolKeepPtr = toolResultKeep
+		}
+	})
+
+	if fs.NArg() > 1 {
+		fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("babel serve 最多接受一个位置地址参数 [host:port]", "babel serve accepts at most one positional [host:port] argument"), fs.Args())
+		return 2
+	}
+	if fs.NArg() == 1 && addrSet {
+		fmt.Fprintln(stderr, "[Error] "+cliText("不能同时指定 --addr 与位置参数 [host:port]", "cannot specify both --addr and positional [host:port]"))
+		return 2
+	}
+	if *dryRunFlag && *passthroughFlag {
+		fmt.Fprintln(stderr, "[Error] "+cliText("--dry-run 与 --passthrough 不能同时开启", "--dry-run and --passthrough are mutually exclusive"))
+		return 2
+	}
+
+	preset := strings.TrimSpace(*presetFlag)
+	if preset != "" {
+		if err := validateStrategyPreset(preset); err != nil {
+			fmt.Fprintf(stderr, "[Error] %v\n", err)
+			return 2
+		}
+	}
+
+	rawAddr := strings.TrimSpace(*addrFlag)
+	serveProvided := addrSet
+	if fs.NArg() == 1 {
+		rawAddr = strings.TrimSpace(fs.Arg(0))
+		serveProvided = true
+	}
+	preferred := resolveCLIServePreferredAddr(rawAddr, serveProvided, *lanFlag)
+
+	var dryRunOverride *bool
+	if dryRunSet {
+		v := *dryRunFlag
+		dryRunOverride = &v
+	}
+
+	plan := cliServePlan{
+		opts: serverStartOpts{
+			PreferredAddr:        preferred,
+			LANMode:              *lanFlag,
+			AutoOpen:             *openFlag || *appFlag,
+			Quiet:                *quietFlag || *qFlag,
+			DefaultProfile:       strings.TrimSpace(*profileFlag),
+			UpstreamURL:          upstreamURLPtr,
+			UpstreamOpenAI:       upstreamOpenAIPtr,
+			UpstreamAnthropic:    upstreamAnthPtr,
+			UpstreamGemini:       upstreamGeminiPtr,
+			DisableThinking:      disableThinkPtr,
+			ReasoningEffort:      reasonPtr,
+			DryRun:               dryRunOverride,
+			CompileBudget:        budgetPtr,
+			AsyncWarmup:          asyncPtr,
+			LocalFastPath:        localFastPtr,
+			SkipCacheControl:     skipCachePtr,
+			CompressDeveloper:    compressDevPtr,
+			CompressToolResults:  compressToolsPtr,
+			DefaultDomains:       domainsPtr,
+			ToolResultKeepRecent: toolKeepPtr,
+		},
+		passthrough: *passthroughFlag,
+		preset:      preset,
+	}
+
+	initDiskCache()
+	_, _ = reloadDomains()
+
+	if err := cliServeRunner(plan, stdout, stderr); err != nil {
+		return writeCLIError(stderr, stdout, false, err.Error())
+	}
+	return 0
+}
+
+func applyServeRuntimePolicy(preset string, passthrough bool) error {
+	var patches []sourcedValidatedPatch
+	var normPreset string
+	if trimmed := strings.TrimSpace(preset); trimmed != "" {
+		norm, vPreset, hasPatch, err := resolveStrategyPresetPatchWithPrecedence(trimmed)
+		if err != nil {
+			return err
+		}
+		normPreset = norm
+		if hasPatch {
+			patches = append(patches, sourcedValidatedPatch{patch: vPreset, source: "preset:" + norm})
+		}
+	}
+	if passthrough {
+		modeStr := "passthrough"
+		vMode, err := validateProxyPolicyPatch(proxyPolicyPatch{ProxyMode: &modeStr})
+		if err != nil {
+			return err
+		}
+		patches = append(patches, sourcedValidatedPatch{patch: vMode, source: "cli_flag"})
+	}
+	if len(patches) > 0 || normPreset != "" {
+		publishProxyPolicyAtomically(normPreset, patches...)
+	}
+	return nil
+}
+
+func executeCLIServePlan(plan cliServePlan, stdout, stderr io.Writer) error {
+	if !plan.passthrough && strings.TrimSpace(plan.preset) == "" {
+		return startServerWithOptions(plan.opts)
+	}
+	actualAddr, shutdown, errCh, err := startEmbeddedProxyServer(plan.opts)
+	if err != nil {
+		return err
+	}
+	defer shutdown()
+
+	if err := applyServeRuntimePolicy(plan.preset, plan.passthrough); err != nil {
+		return err
+	}
+
+	manualStopCh := make(chan struct{})
+	var manualOnce sync.Once
+	restoreShutdown := setServerShutdownFunc(func() {
+		manualOnce.Do(func() { close(manualStopCh) })
+	})
+	defer restoreShutdown()
+
+	localURL, lanURLs, nonLoopback, _ := describeListenEndpoints(actualAddr)
+	if !plan.opts.Quiet {
+		ui := newCLIUI(stdout, stderr)
+		snap := snapshotProxyPolicy()
+		ui.Intro(cliText("Babel 透明代理已启动", "Babel transparent proxy ready"))
+		ui.StepDone(fmt.Sprintf("%s: %s (mode=%s)", cliText("监听地址", "Listen"), actualAddr, snap.ProxyMode))
+		if nonLoopback && len(lanURLs) > 0 {
+			ui.Info(fmt.Sprintf("%s: %s", cliText("局域网地址", "LAN URLs"), strings.Join(lanURLs, " · ")))
+		}
+		if plan.preset != "" {
+			ui.Info(fmt.Sprintf("%s: %s", cliText("策略预设", "Strategy preset"), normalizeStrategyPreset(plan.preset)))
+		}
+		ui.Info(fmt.Sprintf("%s: %s", cliText("Web 控制台", "Web Console"), localURL))
+		ui.Info(fmt.Sprintf("%s: %s", cliText("配置文件", "Config"), configPath()))
+	}
+
+	if plan.opts.AutoOpen && !isHeadlessLinux() {
+		openBrowser(localURL)
+	}
+
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return fmt.Errorf("服务异常退出: %w", err)
+		}
+	case <-manualStopCh:
+	case <-sigCtx.Done():
+	}
+	return nil
+}
+
+func runCLIConfig(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		return runCLIConfigShow(nil, stdout, stderr)
+	}
+	switch args[0] {
+	case "-h", "--help", "-help":
+		printSubcommandHelp("config", stdout, stderr)
+		return 0
+	case "show":
+		return runCLIConfigShow(args[1:], stdout, stderr)
+	case "path":
+		return runCLIConfigPath(args[1:], stdout, stderr)
+	case "set":
+		return runCLIConfigSet(args[1:], stdout, stderr)
+	case "profiles":
+		return runCLIConfigProfiles(args[1:], stdout, stderr)
+	case "domains":
+		return runCLIConfigDomains(args[1:], stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "[Error] %s: %q (%s: show | path | set | profiles | domains)\n",
+			cliText("未知 config 子命令", "unknown config subcommand"),
+			args[0],
+			cliText("可用动作", "available"),
+		)
+		return 2
+	}
+}
+
+func runCLIConfigPath(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("config path", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {}
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printSubcommandHelp("config", stdout, stderr)
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("babel config path 不接受额外参数", "babel config path accepts no positional arguments"), fs.Args())
+		return 2
+	}
+	p := configPath()
+	info, err := os.Stat(p)
+	exists := err == nil && !info.IsDir()
+	if *jsonOut {
+		_ = writeCLIJSON(stdout, map[string]any{
+			"config_path": p,
+			"exists":      exists,
+		})
+		return 0
+	}
+	fmt.Fprintln(stdout, p)
+	return 0
+}
+
+func runCLIConfigShow(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("config show", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {}
+	profileName := fs.String("profile", "", "profile name")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printSubcommandHelp("config", stdout, stderr)
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("babel config show 不接受额外参数", "babel config show accepts no positional arguments"), fs.Args())
+		return 2
+	}
+	cfg := loadConfig()
+	target := strings.TrimSpace(*profileName)
+	if target != "" {
+		if _, ok := cfg.Profiles[target]; !ok {
+			return writeCLIError(stderr, stdout, *jsonOut, fmt.Sprintf("%s: %s", cliText("配置方案不存在", "profile not found"), target))
+		}
+	}
+	p := getActiveProfile(cfg, target)
+	info := buildCLIProfileInfo(p.Name, p, cfg.ActiveProfile)
+	cfgPath := configPath()
+	fi, statErr := os.Stat(cfgPath)
+	exists := statErr == nil && !fi.IsDir()
+
+	if *jsonOut {
+		_ = writeCLIJSON(stdout, map[string]any{
+			"config_path":    cfgPath,
+			"config_exists":  exists,
+			"active_profile": cfg.ActiveProfile,
+			"profiles_count": len(cfg.Profiles),
+			"profile":        info,
+		})
+		return 0
+	}
+
+	ui := newCLIUI(stdout, stderr)
+	ui.Intro(cliText("Babel 配置摘要", "Babel Configuration"))
+	ui.Info(fmt.Sprintf("%s: %s", cliText("配置文件", "Config file"), cfgPath))
+	ui.Info(fmt.Sprintf("%s: %s (%s=%d)", cliText("当前方案", "Active profile"), info.Name, cliText("方案总数", "total"), len(cfg.Profiles)))
+	keyDesc := cliText("(未设置)", "(not set)")
+	if info.HasAPIKey {
+		keyDesc = info.APIKeyMasked
+	}
+	ui.Info(fmt.Sprintf("%s: %s | %s=%s | key=%s", cliText("编译模型", "Compiler"), info.Model, cliText("地址", "url"), info.BaseURL, keyDesc))
+	ui.Info(fmt.Sprintf("%s: openai=%s | anthropic=%s | gemini=%s",
+		cliText("协议上游", "Upstreams"),
+		firstNonEmpty(info.UpstreamOpenAI, info.UpstreamURL, cliText("(未配置)", "(unset)")),
+		firstNonEmpty(info.UpstreamAnthropic, info.UpstreamURL, cliText("(未配置)", "(unset)")),
+		firstNonEmpty(info.UpstreamGemini, info.UpstreamURL, cliText("(未配置)", "(unset)")),
+	))
+	presetDesc := firstNonEmpty(info.StrategyPreset, "compat_default")
+	ui.Info(fmt.Sprintf("%s: preset=%s | encoding=%s | validation=%s | disable_thinking=%t",
+		cliText("策略参数", "Settings"), presetDesc, info.TokenEncoding, info.ValidationMode, info.DisableThinking))
+	return 0
+}
+
+func runCLIConfigSet(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("config set", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {}
+
+	profileName := fs.String("profile", "", "profile name")
+	baseURL := fs.String("base-url", "", "compiler URL")
+	apiKey := fs.String("api-key", "", "API key or env:VAR")
+	model := fs.String("model", "", "compiler model")
+	tokenEncoding := fs.String("token-encoding", "", "token encoding")
+	validationMode := fs.String("validation-mode", "", "validation mode")
+	readerName := fs.String("reader-profile", "", "reader profile")
+	auditProfile := fs.String("audit-profile", "", "audit profile")
+	fallbackProfile := fs.String("fallback-profile", "", "fallback profile")
+	disableThinking := fs.Bool("disable-thinking", false, "disable thinking")
+	reasoningEffort := fs.String("reasoning-effort", "", "reasoning effort")
+	upstreamURL := fs.String("upstream-url", "", "default upstream URL")
+	upstreamOpenAI := fs.String("upstream-openai", "", "OpenAI upstream URL")
+	upstreamAnthropic := fs.String("upstream-anthropic", "", "Anthropic upstream URL")
+	upstreamGemini := fs.String("upstream-gemini", "", "Gemini upstream URL")
+	compInPrice := fs.Float64("compiler-input-price", 0, "compiler input USD/1M")
+	compOutPrice := fs.Float64("compiler-output-price", 0, "compiler output USD/1M")
+	consInPrice := fs.Float64("consumer-input-price", 0, "consumer input USD/1M")
+	cacheDiscount := fs.Float64("cache-read-discount", 0, "cache read discount")
+	preset := fs.String("preset", "", "strategy preset")
+	quiet := fs.Bool("q", false, "quiet")
+	quietLong := fs.Bool("quiet", false, "quiet")
+	jsonOut := fs.Bool("json", false, "JSON output")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printSubcommandHelp("config", stdout, stderr)
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("babel config set 不接受位置参数", "babel config set does not accept positional arguments"), fs.Args())
+		return 2
+	}
+
+	opts := cliSaveConfigOpts{
+		profileName:    *profileName,
+		baseURL:        *baseURL,
+		apiKey:         *apiKey,
+		model:          *model,
+		tokenEncoding:  *tokenEncoding,
+		validationMode: *validationMode,
+		quiet:          *quiet || *quietLong,
+		jsonOut:        *jsonOut,
+	}
+	mutated := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "profile", "base-url", "api-key", "model", "token-encoding", "validation-mode":
+			mutated = true
+		case "reader-profile":
+			mutated = true
+			opts.readerOverride = readerName
+		case "audit-profile":
+			mutated = true
+			opts.auditOverride = auditProfile
+		case "fallback-profile":
+			mutated = true
+			opts.fallbackOverride = fallbackProfile
+		case "disable-thinking":
+			mutated = true
+			opts.disableThinking = disableThinking
+		case "reasoning-effort":
+			mutated = true
+			opts.reasoningEffort = reasoningEffort
+		case "upstream-url":
+			mutated = true
+			opts.upstreamURL = upstreamURL
+		case "upstream-openai":
+			mutated = true
+			opts.upstreamOpenAI = upstreamOpenAI
+		case "upstream-anthropic":
+			mutated = true
+			opts.upstreamAnthropic = upstreamAnthropic
+		case "upstream-gemini":
+			mutated = true
+			opts.upstreamGemini = upstreamGemini
+		case "compiler-input-price":
+			mutated = true
+			opts.compilerInputPriceUSD = compInPrice
+		case "compiler-output-price":
+			mutated = true
+			opts.compilerOutputPriceUSD = compOutPrice
+		case "consumer-input-price":
+			mutated = true
+			opts.consumerInputPriceUSD = consInPrice
+		case "cache-read-discount":
+			mutated = true
+			opts.cacheReadDiscount = cacheDiscount
+		case "preset":
+			mutated = true
+			opts.strategyPreset = preset
+		}
+	})
+	if !mutated {
+		fmt.Fprintln(stderr, "[Error] "+cliText("babel config set 至少需要一个配置项参数（例如 --model、--preset 或 --upstream-anthropic）", "babel config set requires at least one setting flag (e.g. --model, --preset, or --upstream-anthropic)"))
+		return 2
+	}
+	code := saveCLIConfig(opts, stdout, stderr)
+	if code == 0 && *jsonOut {
+		cfg := loadConfig()
+		p := getActiveProfile(cfg, opts.profileName)
+		_ = writeCLIJSON(stdout, map[string]any{
+			"status":         "ok",
+			"config_path":    configPath(),
+			"active_profile": cfg.ActiveProfile,
+			"profile":        buildCLIProfileInfo(p.Name, p, cfg.ActiveProfile),
+		})
+	}
+	return code
+}
+
+func runCLIConfigProfiles(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("config profiles", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {}
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printSubcommandHelp("config", stdout, stderr)
+			return 0
+		}
+		return 2
+	}
+	return runCLIListProfiles(*jsonOut, stdout)
+}
+
+func runCLIConfigDomains(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("config domains", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {}
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printSubcommandHelp("config", stdout, stderr)
+			return 0
+		}
+		return 2
+	}
+	_, _ = reloadDomains()
+	domainsList := listSortedDomains()
+	if *jsonOut {
+		_ = writeCLIJSON(stdout, map[string]any{"domains": domainsList})
+		return 0
+	}
+	for _, d := range domainsList {
+		fmt.Fprintf(stdout, "%-22s | %-20s | %d 词条 | [%s] %s\n", d.Name, d.Label, len(d.Entries), d.Source, d.FilePath)
+	}
+	return 0
+}
+
+func runCLICache(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		return runCLICacheStats(nil, stdout, stderr)
+	}
+	switch args[0] {
+	case "-h", "--help", "-help":
+		printSubcommandHelp("cache", stdout, stderr)
+		return 0
+	case "stats":
+		return runCLICacheStats(args[1:], stdout, stderr)
+	case "clear":
+		return runCLICacheClear(args[1:], stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "[Error] %s: %q (%s: stats | clear)\n",
+			cliText("未知 cache 子命令", "unknown cache subcommand"),
+			args[0],
+			cliText("可用动作", "available"),
+		)
+		return 2
+	}
+}
+
+func runCLICacheStats(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("cache stats", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {}
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printSubcommandHelp("cache", stdout, stderr)
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("babel cache stats 不接受额外参数", "babel cache stats accepts no positional arguments"), fs.Args())
+		return 2
+	}
+
+	compilePath := cacheFilePath()
+	valPath := validationCacheFilePath()
+	var compileBytes int64
+	var compileExists bool
+	var compileEntries int
+	if fi, err := os.Stat(compilePath); err == nil && !fi.IsDir() {
+		compileExists = true
+		compileBytes = fi.Size()
+		if data, rErr := readBoundedRegularFile(compilePath, maxCacheBytesLimit()*2); rErr == nil {
+			var parsed map[string]json.RawMessage
+			if json.Unmarshal(data, &parsed) == nil {
+				compileEntries = len(parsed)
+			}
+		}
+	}
+	var valBytes int64
+	var valExists bool
+	if fi, err := os.Stat(valPath); err == nil && !fi.IsDir() {
+		valExists = true
+		valBytes = fi.Size()
+	}
+
+	if *jsonOut {
+		_ = writeCLIJSON(stdout, map[string]any{
+			"compile_cache_path":      compilePath,
+			"compile_cache_exists":    compileExists,
+			"compile_cache_entries":   compileEntries,
+			"compile_cache_bytes":     compileBytes,
+			"validation_cache_path":   valPath,
+			"validation_cache_exists": valExists,
+			"validation_cache_bytes":  valBytes,
+			"max_cache_bytes":         maxCacheBytesLimit(),
+		})
+		return 0
+	}
+
+	ui := newCLIUI(stdout, stderr)
+	ui.Intro(cliText("Babel 缓存状态", "Babel Cache Stats"))
+	ui.Info(fmt.Sprintf("%s: %s (%d %s, %d B)",
+		cliText("编译缓存", "Compile cache"), compilePath, compileEntries, cliText("条", "entries"), compileBytes))
+	ui.Info(fmt.Sprintf("%s: %s (%d B)",
+		cliText("校验缓存", "Validation cache"), valPath, valBytes))
+	ui.Info(fmt.Sprintf("%s: %d MiB",
+		cliText("缓存上限", "Max budget"), maxCacheBytesLimit()/(1024*1024)))
+	return 0
+}
+
+func runCLICacheClear(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("cache clear", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {}
+	jsonOut := fs.Bool("json", false, "output JSON")
+	quiet := fs.Bool("q", false, "quiet")
+	quietLong := fs.Bool("quiet", false, "quiet")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printSubcommandHelp("cache", stdout, stderr)
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("babel cache clear 不接受额外参数", "babel cache clear accepts no positional arguments"), fs.Args())
+		return 2
+	}
+
+	initDiskCache()
+	cleared := clearAllRuntimeCaches()
+	if *jsonOut {
+		_ = writeCLIJSON(stdout, map[string]any{
+			"status":          "ok",
+			"cleared_entries": cleared,
+			"cache_count":     0,
+			"cache_bytes":     0,
+			"cache_path":      cacheFilePath(),
+		})
+		return 0
+	}
+	if !*quiet && !*quietLong {
+		ui := newCLIUI(stdout, stderr)
+		ui.StepDone(cliText(
+			fmt.Sprintf("已清空 %d 条运行缓存（%s）", cleared, cacheFilePath()),
+			fmt.Sprintf("Cleared %d cached entries (%s)", cleared, cacheFilePath()),
+		))
+	}
+	return 0
 }

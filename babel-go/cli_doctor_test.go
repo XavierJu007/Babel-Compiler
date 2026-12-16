@@ -937,3 +937,143 @@ func TestCLIDoctorFileWritabilityAndOwnershipCheck(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIDoctorVersionUpdateAndDaemonDriftChecks(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	prevVer := version
+	t.Cleanup(func() { version = prevVer })
+
+	t.Setenv("BABEL_DOCTOR_UPD_KEY", "sk-doctor-update-test-key")
+	cfg := Config{
+		ActiveProfile: "main",
+		Profiles: map[string]Profile{
+			"main": {
+				Name:            "main",
+				BaseURL:         "https://api.openai.com/v1/chat/completions",
+				Model:           "gpt-4o-mini",
+				APIKey:          "env:BABEL_DOCTOR_UPD_KEY",
+				UpstreamOpenAI:  "https://api.openai.com",
+				DisableThinking: true,
+			},
+		},
+	}
+	if err := writeConfigFile(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	relSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/releases/latest" {
+			http.Redirect(w, r, "/releases/tag/v9.9.9", http.StatusFound)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer relSrv.Close()
+	t.Setenv("BABEL_RELEASE_BASE", relSrv.URL)
+	t.Setenv("BABEL_NO_UPDATE_CHECK", "")
+	t.Setenv("DO_NOT_TRACK", "")
+
+	// 1. Outdated version produces non-blocking version_update warning with fix_cmd="babel upgrade".
+	version = "v2.0.0"
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"doctor", "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected warn-only exit 0 for update available, got %d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+	var rep doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("decode doctor report: %v\n%s", err, stdout.String())
+	}
+	if !rep.OK {
+		t.Fatalf("expected doctor OK=true on update warning")
+	}
+	checks := map[string]doctorCheck{}
+	for _, c := range rep.Checks {
+		checks[c.Name] = c
+	}
+	vu := checks["version_update"]
+	if vu.Status != "warn" || vu.FixCmd != "babel upgrade" || !strings.Contains(vu.Summary, "v9.9.9") {
+		t.Fatalf("unexpected version_update check: %+v", vu)
+	}
+	if checks["daemon_drift"].Status != "pass" {
+		t.Fatalf("expected daemon_drift=pass when no drifted daemon running, got %+v", checks["daemon_drift"])
+	}
+
+	// 2. Live daemon with older version triggers daemon_drift warning with exact fix_cmd.
+	version = "v9.9.9"
+	rtDir, err := babelRuntimeDir()
+	if err != nil {
+		t.Fatalf("babelRuntimeDir: %v", err)
+	}
+	if err := os.MkdirAll(rtDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	driftRecord := instanceProofRecord{
+		Addr:      "127.0.0.1:18999",
+		Token:     "tok-drift-check",
+		PID:       os.Getpid(),
+		Version:   "v1.5.0",
+		Commit:    "abc123",
+		Mode:      "active",
+		StartedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	rawRec, err := json.Marshal(driftRecord)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recPath := filepath.Join(rtDir, "instance-drift-test.json")
+	if err := os.WriteFile(recPath, rawRec, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"doctor", "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected warn-only exit 0 for daemon drift, got %d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+	var repDrift doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &repDrift); err != nil {
+		t.Fatal(err)
+	}
+	if !repDrift.OK {
+		t.Fatalf("expected doctor OK=true on daemon drift warning")
+	}
+	checksDrift := map[string]doctorCheck{}
+	for _, c := range repDrift.Checks {
+		checksDrift[c.Name] = c
+	}
+	if checksDrift["version_update"].Status != "pass" {
+		t.Fatalf("expected version_update=pass when current == latest (v9.9.9), got %+v", checksDrift["version_update"])
+	}
+	dd := checksDrift["daemon_drift"]
+	if dd.Status != "warn" || dd.FixCmd != "babel daemon stop && babel serve" ||
+		!strings.Contains(dd.Detail, "127.0.0.1:18999") || !strings.Contains(dd.Detail, "v1.5.0") {
+		t.Fatalf("unexpected daemon_drift check: %+v", dd)
+	}
+
+	// 3. Network offline never fails doctor OK.
+	_ = os.Remove(filepath.Join(rtDir, "update-check.json"))
+	t.Setenv("BABEL_RELEASE_BASE", "http://127.0.0.1:1")
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"doctor", "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("offline update check must not fail doctor, got exit %d out=%s", code, stdout.String())
+	}
+	var repOffline doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &repOffline); err != nil {
+		t.Fatal(err)
+	}
+	if !repOffline.OK {
+		t.Fatalf("expected doctor OK=true when update server is offline")
+	}
+	for _, c := range repOffline.Checks {
+		if c.Name == "version_update" && c.Status == "fail" {
+			t.Fatalf("version_update must never be fail when offline: %+v", c)
+		}
+	}
+}

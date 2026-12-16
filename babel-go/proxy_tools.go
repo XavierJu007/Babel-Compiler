@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"reflect"
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/XavierJu007/Babel-Compiler/internal/compression"
 )
 
 const (
@@ -17,7 +20,41 @@ const (
 	toolResultDistillEpoch             = 4
 	maxProxyCollectedBlocks            = 256
 	maxToolLabelBytes                  = 128
+	envProxyEnableCodeBlockDedup       = "BABEL_PROXY_ENABLE_CODE_BLOCK_DEDUP"
 )
+
+var proxyEnableCodeBlockDedup = true
+
+func snapshotCodeBlockDedupPolicy() (enabled bool, source string) {
+	if raw, ok := os.LookupEnv(envProxyEnableCodeBlockDedup); ok {
+		return parseProxyBool(raw, true), "env:" + envProxyEnableCodeBlockDedup
+	}
+	proxyPolicyMu.RLock()
+	defer proxyPolicyMu.RUnlock()
+	src := strings.TrimSpace(proxyPolicyOverrideSources["enable_code_block_dedup"])
+	if src == "" || src == "default" {
+		return true, "default"
+	}
+	return proxyEnableCodeBlockDedup, src
+}
+
+func isCodeBlockDedupEnabled() bool {
+	enabled, _ := snapshotCodeBlockDedupPolicy()
+	return enabled
+}
+
+func setCodeBlockDedupPolicy(enabled bool, source string) {
+	proxyPolicyMu.Lock()
+	if proxyPolicyOverrideSources == nil {
+		proxyPolicyOverrideSources = map[string]string{}
+	}
+	proxyEnableCodeBlockDedup = enabled
+	if strings.TrimSpace(source) == "" {
+		source = "runtime_api"
+	}
+	proxyPolicyOverrideSources["enable_code_block_dedup"] = source
+	proxyPolicyMu.Unlock()
+}
 
 func capToolLabel(label string) string {
 	if len(label) <= maxToolLabelBytes {
@@ -553,43 +590,89 @@ func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, b
 	if t == nil || len(t.occurs) < 2 || blocks == nil || len(*blocks) == 0 {
 		return
 	}
+	wholeFolded := make([]bool, len(t.occurs))
+	wholeAnchor := make([]bool, len(t.occurs))
 	if t.distillMode == "epoch" {
-		// In epoch mode, process committed epochs in ascending order (epoch 1, 2, ...)
-		// and newest->oldest within each epoch, ignoring uncommitted/keep_recent turns
-		// (epoch <= 0). Once an epoch establishes a canonical anchor, earlier epochs
-		// remain byte-for-byte immutable even when later turns or epochs repeat it.
-		committed := make([]int, 0, len(t.occurs))
+		// In epoch mode, resolve whole-string and code-block dedup strictly epoch-by-epoch
+		// in ascending epoch order (1, 2, ...), ignoring uncommitted/keep_recent turns
+		// (epoch <= 0). Each epoch depends ONLY on earlier cache_control prefixes and
+		// epochs <= E, so a later epoch can never retroactively revert an earlier epoch's
+		// fold and bust the upstream prompt cache.
+		committedByEpoch := make(map[int][]int)
+		var epochNums []int
 		for k, occ := range t.occurs {
 			if occ.epoch > 0 {
-				committed = append(committed, k)
+				if _, exists := committedByEpoch[occ.epoch]; !exists {
+					epochNums = append(epochNums, occ.epoch)
+				}
+				committedByEpoch[occ.epoch] = append(committedByEpoch[occ.epoch], k)
 			}
 		}
-		if len(committed) < 2 {
+		if len(epochNums) == 0 {
 			return
 		}
-		sort.Slice(committed, func(i, j int) bool {
-			ei, ej := t.occurs[committed[i]].epoch, t.occurs[committed[j]].epoch
-			if ei != ej {
-				return ei < ej
+		sort.Ints(epochNums)
+
+		var epochDedup *compression.CodeBlockEpochDeduper
+		if isCodeBlockDedupEnabled() && (ctx == nil || ctx.Err() == nil) {
+			if codeTurns, ok := t.buildCodeBlockTurns(blocks, nil, nil); ok {
+				epochDedup = compression.NewCodeBlockEpochDeduper(codeTurns)
 			}
-			return committed[i] > committed[j]
-		})
-		anchorByHash := make(map[[32]byte][]int, len(committed))
-		for _, k := range committed {
-			occ := t.occurs[k]
-			bucket := anchorByHash[occ.hash]
-			matchedAnchor := -1
+		}
+
+		findWholeAnchor := func(bucket []int, text string) int {
 			for _, candIdx := range bucket {
-				if t.occurs[candIdx].text == occ.text {
-					matchedAnchor = candIdx
-					break
+				if t.occurs[candIdx].text == text {
+					return candIdx
 				}
 			}
-			if matchedAnchor < 0 {
-				anchorByHash[occ.hash] = append(bucket, k)
-				continue
+			return -1
+		}
+
+		wholeAnchorByHash := make(map[[32]byte][]int)
+		for _, ep := range epochNums {
+			indices := committedByEpoch[ep]
+			epochWholeByHash := make(map[[32]byte][]int, len(indices))
+			epochWholeCandidates := make([]int, 0, len(indices))
+
+			// 1. Whole-string dedup for epoch ep (newest -> oldest within ep).
+			for p := len(indices) - 1; p >= 0; p-- {
+				k := indices[p]
+				occ := t.occurs[k]
+				matchedAnchor := findWholeAnchor(wholeAnchorByHash[occ.hash], occ.text)
+				if matchedAnchor < 0 {
+					matchedAnchor = findWholeAnchor(epochWholeByHash[occ.hash], occ.text)
+				}
+				if matchedAnchor < 0 {
+					epochWholeByHash[occ.hash] = append(epochWholeByHash[occ.hash], k)
+					epochWholeCandidates = append(epochWholeCandidates, k)
+					continue
+				}
+				applyDuplicateBackRefContext(ctx, blocks, occ, t.occurs[matchedAnchor], matchedAnchor < k, encoding)
+				if occ.blockIdx >= 0 && occ.blockIdx < len(*blocks) && (*blocks)[occ.blockIdx].precompiled != "" {
+					wholeFolded[k] = true
+					wholeAnchor[matchedAnchor] = true
+				}
 			}
-			applyDuplicateBackRefContext(ctx, blocks, occ, t.occurs[matchedAnchor], matchedAnchor < k, encoding)
+
+			// 2. Code-block dedup for epoch ep (sees only cache_control prefix + epochs 1..ep).
+			var adoptedCodeFold map[int]bool
+			if epochDedup != nil {
+				epRes := epochDedup.ResolveEpoch(ep, wholeFolded, wholeAnchor)
+				adoptedCodeFold = t.applyCodeBlockDedupResultContext(ctx, blocks, encoding, epRes)
+				epochDedup.CommitEpoch(ep, adoptedCodeFold)
+			}
+
+			// 3. Publish only NON-code-block-rewritten canonical turns from epoch ep as
+			// whole-string anchors for later epochs (> ep) so later epochs never create
+			// dangling/chained whole-string pointers onto a partially code-block-folded turn.
+			for _, k := range epochWholeCandidates {
+				if adoptedCodeFold[k] {
+					continue
+				}
+				occ := t.occurs[k]
+				wholeAnchorByHash[occ.hash] = append(wholeAnchorByHash[occ.hash], k)
+			}
 		}
 		return
 	}
@@ -611,7 +694,121 @@ func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, b
 			continue
 		}
 		applyDuplicateBackRefContext(ctx, blocks, occ, t.occurs[matchedNewest], false, encoding)
+		if occ.blockIdx >= 0 && occ.blockIdx < len(*blocks) && (*blocks)[occ.blockIdx].precompiled != "" {
+			wholeFolded[k] = true
+			wholeAnchor[matchedNewest] = true
+		}
 	}
+	t.resolveCodeBlockDuplicatesContext(ctx, blocks, encoding, wholeFolded, wholeAnchor)
+}
+
+func (t *proxyToolResultTracker) buildCodeBlockTurns(blocks *[]proxyTextBlock, wholeFolded, wholeAnchor []bool) ([]compression.CodeBlockTurn, bool) {
+	firstMutableIdx := len(t.occurs)
+	for k, occ := range t.occurs {
+		if occ.blockIdx >= 0 && occ.blockIdx < len(*blocks) {
+			firstMutableIdx = k
+			break
+		}
+	}
+	if firstMutableIdx == len(t.occurs) {
+		return nil, false
+	}
+
+	turns := make([]compression.CodeBlockTurn, len(t.occurs))
+	for k, occ := range t.occurs {
+		skip := k < len(wholeFolded) && wholeFolded[k]
+		protAnchor := k < len(wholeAnchor) && wholeAnchor[k]
+		mutable := occ.blockIdx >= 0 && occ.blockIdx < len(*blocks) && !skip
+		if mutable && (*blocks)[occ.blockIdx].precompiled != "" {
+			mutable = false
+		}
+		turns[k] = compression.CodeBlockTurn{
+			Text:                occ.text,
+			TurnIndex:           occ.turnIndex,
+			SlotGroup:           occ.slotGroup,
+			CallID:              occ.callID,
+			ToolName:            occ.toolName,
+			Mutable:             mutable,
+			ImmutableAnchorOnly: k < firstMutableIdx && occ.blockIdx < 0,
+			Epoch:               occ.epoch,
+			Skip:                skip,
+			ProtectedAnchor:     protAnchor,
+		}
+	}
+	return turns, true
+}
+
+func (t *proxyToolResultTracker) resolveCodeBlockDuplicatesContext(ctx context.Context, blocks *[]proxyTextBlock, encoding string, wholeFolded, wholeAnchor []bool) {
+	if t == nil || len(t.occurs) < 2 || blocks == nil || len(*blocks) == 0 || !isCodeBlockDedupEnabled() {
+		return
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	turns, ok := t.buildCodeBlockTurns(blocks, wholeFolded, wholeAnchor)
+	if !ok {
+		return
+	}
+	dedupRes := compression.DeduplicateCodeBlocksAcrossTurns(turns, t.distillMode == "epoch")
+	_ = t.applyCodeBlockDedupResultContext(ctx, blocks, encoding, dedupRes)
+}
+
+func (t *proxyToolResultTracker) applyCodeBlockDedupResultContext(ctx context.Context, blocks *[]proxyTextBlock, encoding string, dedupRes compression.CodeBlockDedupResult) map[int]bool {
+	if len(dedupRes.Rewritten) == 0 {
+		return nil
+	}
+
+	rewrittenKeys := make([]int, 0, len(dedupRes.Rewritten))
+	for k := range dedupRes.Rewritten {
+		rewrittenKeys = append(rewrittenKeys, k)
+	}
+	sort.Ints(rewrittenKeys)
+
+	adoptedVictims := make(map[int]bool, len(rewrittenKeys))
+	for _, k := range rewrittenKeys {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		occ := t.occurs[k]
+		if occ.blockIdx < 0 || occ.blockIdx >= len(*blocks) {
+			continue
+		}
+		rewritten := dedupRes.Rewritten[k]
+		if len(rewritten) >= len(occ.text) {
+			continue
+		}
+		origTok := countProxyTokensContext(ctx, occ.text, encoding)
+		compTok := countProxyTokensContext(ctx, rewritten, encoding)
+		if origTok <= 0 || compTok >= origTok {
+			continue
+		}
+		b := &(*blocks)[occ.blockIdx]
+		b.precompiled = rewritten
+		b.precompiledOrigTok = origTok
+		b.precompiledCompTok = compTok
+		b.precompiledDistilled = occ.distillMode == "epoch" || occ.distillMode == "aggressive"
+		adoptedVictims[k] = true
+	}
+
+	// Ensure any mutable anchor referenced by an adopted code-block fold stays
+	// byte-for-byte verbatim (never subsequently truncated by lossy code distillation).
+	for _, fold := range dedupRes.Folds {
+		if !adoptedVictims[fold.TurnIdx] {
+			continue
+		}
+		if fold.AnchorTurnIdx < 0 || fold.AnchorTurnIdx >= len(t.occurs) {
+			continue
+		}
+		anchorOcc := t.occurs[fold.AnchorTurnIdx]
+		if anchorOcc.blockIdx >= 0 && anchorOcc.blockIdx < len(*blocks) {
+			ab := &(*blocks)[anchorOcc.blockIdx]
+			if ab.precompiled == "" {
+				ab.distillMode = ""
+				ab.skipLocalCompress = true
+			}
+		}
+	}
+	return adoptedVictims
 }
 
 func recordProtectedToolContentToTracker(tracker *proxyToolResultTracker, content any, turnIndex, slotGroup int, callID, toolName string) {

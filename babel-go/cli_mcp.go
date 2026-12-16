@@ -12,6 +12,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -30,7 +31,64 @@ const (
 	maxMCPKeywordItems        = 128
 	maxMCPKeywordBytes        = 512
 	maxMCPErrorRunes          = 400
+	mcpServerInstructions     = "Babel compiles and compacts verbose prompts/specs while preserving code blocks, file paths, identifiers, CLI flags, numbers, and JSON literals verbatim. " +
+		"Use babel_analyze (zero LLM cost) first to inspect token composition and pick a strategy; " +
+		"use babel_compile (strategy=local for <1ms lossless compaction without an LLM, or auto/deep for semantic compilation); " +
+		"use babel_validate to check semantic fidelity between original and compiled text; " +
+		"use babel_proxy_status to inspect the local transparent proxy health and token-savings ROI."
 )
+
+var isMCPStdinTTY = defaultIsMCPStdinTTY
+
+func defaultIsMCPStdinTTY(r io.Reader) bool {
+	f, ok := r.(interface{ Stat() (os.FileInfo, error) })
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	if err != nil || fi.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	if devNull, err := os.Stat(os.DevNull); err == nil && os.SameFile(fi, devNull) {
+		return false
+	}
+	return true
+}
+
+func writeMCPTTYGuidance(w io.Writer) {
+	fmt.Fprintln(w, "Babel MCP Server (stdio JSON-RPC 2.0) — designed for coding agents, not interactive terminal input.")
+	fmt.Fprintln(w, "Babel MCP 服务端基于 stdio JSON-RPC 2.0，供 Coding Agent 自动拉起，无需在交互终端手动输入。")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Quick setup / 快速接入:")
+	fmt.Fprintln(w, "  babel install --mcp                         自动配置当前已安装的 Coding Agent MCP")
+	fmt.Fprintln(w, "  babel install --print-config claude --mcp   打印 Claude Code / Desktop 的 MCP 配置片段")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Force stdio server mode / 强制启动 stdio 服务:")
+	fmt.Fprintln(w, "  babel mcp --stdio")
+}
+
+func isMCPCompilerNotConfiguredText(msg string) bool {
+	return strings.Contains(msg, "未设置 API Key") || strings.Contains(msg, "未设置或为空")
+}
+
+func isMCPValidationCompilerUnconfigured(res ValidationResult) bool {
+	if res.Status != "error" {
+		return false
+	}
+	for _, iss := range res.Issues {
+		if isMCPCompilerNotConfiguredText(iss) {
+			return true
+		}
+	}
+	for _, st := range res.Stages {
+		for _, iss := range st.Issues {
+			if isMCPCompilerNotConfiguredText(iss) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 func readBoundedMCPLine(r *bufio.Reader, limit int) (line []byte, tooLarge bool, err error) {
 	return readBoundedMCPLineWithMaxDiscard(r, limit, maxMCPDiscardBytes)
@@ -99,8 +157,9 @@ func runCLIMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	defaultProfile := fs.String("profile", "", "指定默认模型配置方案名称")
 	defaultStrategy := fs.String("strategy", "auto", "默认编译策略：auto | local | local_fast | deep")
 	defaultTimeout := fs.Duration("timeout", mcpDefaultCallTimeout, "单次 MCP 编译/校验工具调用默认超时上限（如 60s，最大 10m）")
+	forceStdio := fs.Bool("stdio", false, "强制以 stdio JSON-RPC 模式启动（跳过交互式终端 TTY 检测）")
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "用法: babel mcp [-profile 方案] [-strategy auto|local|local_fast|deep] [-timeout 60s]\n\n")
+		fmt.Fprintf(stderr, "用法: babel mcp [-stdio] [-profile 方案] [-strategy auto|local|local_fast|deep] [-timeout 60s]\n\n")
 		fmt.Fprintf(stderr, "以标准输入/输出（stdio）JSON-RPC 2.0 MCP Server 模式运行，暴露工具：\n")
 		fmt.Fprintf(stderr, "  babel_compile       语义编译原文（支持 auto/local/local_fast/deep 与严格门禁）\n")
 		fmt.Fprintf(stderr, "  babel_analyze       零 LLM 成本诊断 Token 构成、本地无损压缩空间与推荐领域\n")
@@ -130,6 +189,10 @@ func runCLIMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if *defaultTimeout <= 0 || *defaultTimeout > mcpMaxCallTimeout {
 		fmt.Fprintf(stderr, "[Error] -timeout 必须大于 0 且不超过 %s\n", mcpMaxCallTimeout)
 		return 2
+	}
+	if !*forceStdio && isMCPStdinTTY(stdin) {
+		writeMCPTTYGuidance(stderr)
+		return 0
 	}
 
 	initDiskCache()
@@ -395,6 +458,7 @@ func handleMCPLineWithTimeout(rawLine []byte, defaultProfile, defaultStrategy st
 					"name":    "babel-compiler",
 					"version": version,
 				},
+				"instructions": mcpServerInstructions,
 			},
 		}
 	case "ping":
@@ -688,6 +752,16 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 		if strategy == "" {
 			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_compile: unsupported strategy %q", sanitizeMCPText(rawStrategy, 40))}
 		}
+		if strings.TrimSpace(a.Text) == "" {
+			return makeMCPToolResult(map[string]any{
+				"status":   "noop",
+				"reason":   "empty_text",
+				"compiled": a.Text,
+				"strategy": "passthrough",
+				"message":  "编译文本为空，已原样跳过。请传入非空提示词、规范文档或格式化 JSON。",
+				"hint":     "Pass non-empty prompt/spec text to babel_compile, or call babel_analyze first to inspect token savings.",
+			}, false), nil
+		}
 		if textErr := validateMCPTextBound("编译文本", a.Text, "编译文本不能为空"); textErr != "" {
 			return makeMCPToolResult(map[string]any{"error": textErr}, true), nil
 		}
@@ -715,6 +789,39 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 		res, err := doCompileContext(callCtx, req)
 		cancel()
 		if err != nil {
+			if isMCPCompilerNotConfiguredText(err.Error()) {
+				enc := strings.TrimSpace(a.TokenEncoding)
+				if enc == "" {
+					cfg := loadConfig()
+					if p, pErr := resolveCompileProfile(cfg, CompileReq{Profile: profile}); pErr == nil {
+						enc = p.TokenEncoding
+					}
+				}
+				comp, _, _, changed := localCompressDeterministic(a.Text, enc, a.RequiredKeywords)
+				localStrat := "passthrough"
+				summary := "未配置编译模型 API Key，已降级为原样直通（<1ms，零 LLM 调用）。"
+				if changed {
+					localStrat = "local_fast"
+					summary = "未配置编译模型 API Key，已自动降级为本地无损压缩（<1ms，零 LLM 调用）。"
+				}
+				var fallbackResp CompileResp
+				if built, buildErr := buildLocalFastCompileResp(a.Text, comp, defaultDialectName, enc, localStrat, summary, false); buildErr == nil {
+					fallbackResp = built
+				} else {
+					fallbackResp = CompileResp{Compiled: comp, Dialect: defaultDialectName, Strategy: localStrat}
+				}
+				return makeMCPToolResult(map[string]any{
+					"status":              "local_fallback",
+					"compiler_configured": false,
+					"compiled":            fallbackResp.Compiled,
+					"dialect":             fallbackResp.Dialect,
+					"strategy":            fallbackResp.Strategy,
+					"stats":               fallbackResp.Stats,
+					"validation":          fallbackResp.Validation,
+					"detail":              sanitizeMCPError(err),
+					"hint":                "No compiler LLM API key is configured; applied <1ms lossless local fallback instead. Pass strategy=\"local\" for offline compaction, or run `babel init` / `babel -profile main -api-key <key> -save-config` to enable LLM compilation.",
+				}, false), nil
+			}
 			payload := map[string]any{"error": sanitizeMCPError(err)}
 			if res.Compiled != "" || res.Validation.Status != "" {
 				payload["compiled"] = res.Compiled
@@ -748,22 +855,40 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 				return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_analyze: %s", sanitizeMCPError(err))}
 			}
 		}
+		if strings.TrimSpace(a.Text) == "" {
+			return makeMCPToolResult(map[string]any{
+				"status":               "empty",
+				"recommended_strategy": "passthrough",
+				"original_tokens":      0,
+				"message":              "分析文本为空，无需压缩。请传入非空提示词或工具输出文本。",
+				"hint":                 "Pass non-empty text to babel_analyze for zero-LLM token breakdown and strategy recommendation.",
+			}, false), nil
+		}
 		if textErr := validateMCPTextBound("分析文本", a.Text, "分析文本不能为空"); textErr != "" {
 			return makeMCPToolResult(map[string]any{"error": textErr}, true), nil
 		}
 		var profilePtr *Profile
+		var profileWarning string
 		profName := firstNonEmpty(strings.TrimSpace(a.Profile), defaultProfile)
 		if profName != "" || strings.TrimSpace(a.TokenEncoding) == "" {
 			cfg := loadConfig()
 			if prof, profErr := resolveCompileProfile(cfg, CompileReq{Profile: profName}); profErr == nil {
 				profilePtr = &prof
 			} else if strings.TrimSpace(a.Profile) != "" {
-				return makeMCPToolResult(map[string]any{"error": sanitizeMCPError(profErr)}, true), nil
+				profileWarning = sanitizeMCPError(profErr)
 			}
 		}
 		analysis, err := analyzePrompt(a.Text, strings.TrimSpace(a.TokenEncoding), profilePtr)
 		if err != nil {
 			return makeMCPToolResult(map[string]any{"error": sanitizeMCPError(err)}, true), nil
+		}
+		if profileWarning != "" {
+			return makeMCPToolResult(map[string]any{
+				"status":   "profile_fallback",
+				"warning":  profileWarning,
+				"analysis": analysis,
+				"hint":     "Requested profile was not found; ran zero-LLM analysis with default token encoding instead.",
+			}, false), nil
 		}
 		return makeMCPToolResult(analysis, false), nil
 
@@ -825,6 +950,14 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 				return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_validate: %s", sanitizeMCPError(err))}
 			}
 		}
+		if strings.TrimSpace(a.Original) == "" || strings.TrimSpace(a.Candidate) == "" {
+			return makeMCPToolResult(map[string]any{
+				"status":  "skipped",
+				"reason":  "empty_input",
+				"message": "原文和候选文本均需为非空内容才能执行语义校验。",
+				"hint":    "Provide both non-empty 'original' and 'candidate' strings to babel_validate.",
+			}, false), nil
+		}
 		if textErr := validateMCPTextBound("原文", a.Original, "原文和候选必须是非空 UTF-8 文本"); textErr != "" {
 			return makeMCPToolResult(map[string]any{"error": textErr}, true), nil
 		}
@@ -848,6 +981,14 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 		result, _, err := validateCandidateContext(callCtx, req, a.Candidate)
 		cancel()
 		if err != nil {
+			if isMCPCompilerNotConfiguredText(err.Error()) {
+				return makeMCPToolResult(map[string]any{
+					"status":              "local_only",
+					"compiler_configured": false,
+					"detail":              sanitizeMCPError(err),
+					"hint":                "LLM semantic audit requires a configured compiler/auditor API key. Run `babel init` or `babel -profile main -api-key <key> -save-config`.",
+				}, false), nil
+			}
 			return makeMCPToolResult(map[string]any{"error": sanitizeMCPError(err)}, true), nil
 		}
 		encoding := ""
@@ -858,6 +999,16 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 		var statsCarrier CompileResp
 		statsCarrier.Compiled = a.Candidate
 		_ = fillCompileStats(&statsCarrier, a.Original, encoding)
+		if isMCPValidationCompilerUnconfigured(result) {
+			return makeMCPToolResult(map[string]any{
+				"status":              "local_only",
+				"compiler_configured": false,
+				"validation":          result,
+				"elapsed_ms":          time.Since(startedAt).Milliseconds(),
+				"stats":               statsCarrier.Stats,
+				"hint":                "Deterministic local literal/structure checks passed, but LLM semantic audit requires a configured compiler/auditor API key. Run `babel init` or `babel -profile main -api-key <key> -save-config`.",
+			}, false), nil
+		}
 		return makeMCPToolResult(map[string]any{
 			"validation": result,
 			"elapsed_ms": time.Since(startedAt).Milliseconds(),
@@ -879,15 +1030,18 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 		if err != nil {
 			return makeMCPToolResult(map[string]any{"error": sanitizeMCPError(err)}, true), nil
 		}
-		targetURL := "http://" + net.JoinHostPort(host, port) + "/healthz"
+		listenAddr := net.JoinHostPort(host, port)
+		targetURL := "http://" + listenAddr + "/healthz"
 		client := newOutboundHTTPClient(5 * time.Second)
 		resp, err := client.Get(targetURL)
 		if err != nil {
 			return makeMCPToolResult(map[string]any{
-				"status": "offline",
-				"target": targetURL,
-				"error":  sanitizeMCPError(err),
-			}, true), nil
+				"status":  "offline",
+				"running": false,
+				"target":  targetURL,
+				"detail":  sanitizeMCPError(err),
+				"hint":    fmt.Sprintf("Babel transparent proxy is not running at %s. Start it with `babel -serve %s` or `babel daemon start`, or use `babel_compile` / `babel_analyze` offline with strategy=local.", listenAddr, listenAddr),
+			}, false), nil
 		}
 		defer resp.Body.Close()
 		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))

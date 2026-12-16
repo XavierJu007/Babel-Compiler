@@ -605,10 +605,10 @@ func TestCLIListProfilesClearCacheAndProxyStatus(t *testing.T) {
 				ReasoningEffort: "none",
 			},
 			"beta": {
-				Name:   "beta",
-				APIKey: secretBeta,
+				Name:    "beta",
+				APIKey:  secretBeta,
 				BaseURL: "https://beta.example.invalid/v1",
-				Model:  "gpt-4o-mini",
+				Model:   "gpt-4o-mini",
 			},
 		},
 	}
@@ -982,6 +982,7 @@ func TestCLIFileInputsRejectSymlinksAndOversizedFiles(t *testing.T) {
 
 func TestCLICompletionFlagParity(t *testing.T) {
 	expectedFlags := []string{
+		"--color", "--no-color", "--lang", "--config", "--update",
 		"-version", "-serve", "-lan", "-app", "-profile", "-domains", "-list-domains",
 		"-list-profiles", "-clear-cache", "-proxy-status", "-v", "-gate", "-no-cache",
 		"-q", "-f", "-o", "-glob", "-out-dir", "-diff", "-api-key", "-base-url", "-model",
@@ -996,7 +997,11 @@ func TestCLICompletionFlagParity(t *testing.T) {
 		"-validate-candidate", "-save-config", "-completion",
 		"-os", "-bin", "-home",
 	}
-	expectedSubcommands := []string{"wrap", "mcp", "service", "doctor", "analyze"}
+	expectedSubcommands := []string{
+		"init", "serve", "status", "upgrade", "update", "install", "uninstall",
+		"daemon", "config", "cache", "wrap", "doctor", "analyze", "service",
+		"mcp", "version", "help", "completion",
+	}
 
 	for _, shell := range []string{"bash", "zsh", "fish", "powershell"} {
 		script, err := renderCLICompletion(shell)
@@ -1011,11 +1016,15 @@ func TestCLICompletionFlagParity(t *testing.T) {
 		for _, flagName := range expectedFlags {
 			needle := flagName
 			if shell == "fish" {
-				needle = strings.TrimPrefix(flagName, "-")
+				needle = strings.TrimLeft(flagName, "-")
 			}
 			if !strings.Contains(script, needle) {
 				t.Fatalf("%s completion missing flag %q", shell, flagName)
 			}
+		}
+		var stdout, stderr bytes.Buffer
+		if code := runCLI([]string{"completion", shell}, strings.NewReader(""), false, &stdout, &stderr); code != 0 || stdout.String() != script {
+			t.Fatalf("babel completion %s mismatch: code=%d err=%s", shell, code, stderr.String())
 		}
 	}
 
@@ -1027,20 +1036,33 @@ func TestCLICompletionFlagParity(t *testing.T) {
 	if code := runCLI([]string{"-h"}, strings.NewReader(""), false, &stdout, &stderr); code != 0 {
 		t.Fatalf("runCLI(-h) exit=%d; want 0", code)
 	}
-	if !strings.Contains(stderr.String(), "bash | zsh | fish | powershell") {
-		t.Fatalf("-completion usage missing fish in help output:\n%s", stderr.String())
+	if !strings.Contains(stdout.String(), "bash | zsh | fish | powershell") {
+		t.Fatalf("root help missing completion shells in stdout:\n%s", stdout.String())
 	}
-	if !strings.Contains(stderr.String(), "local / local_fast") {
-		t.Fatalf("-strategy usage missing local_fast in help output:\n%s", stderr.String())
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"help", "compile"}, strings.NewReader(""), false, &stdout, &stderr); code != 0 {
+		t.Fatalf("babel help compile exit=%d; want 0", code)
 	}
-	if !strings.Contains(stderr.String(), "babel mcp [-profile P] [-strategy auto|local|local_fast|deep]") {
-		t.Fatalf("mcp usage line missing local_fast in help output:\n%s", stderr.String())
+	if !strings.Contains(stdout.String(), "local / local_fast") {
+		t.Fatalf("babel help compile missing local_fast:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"help", "mcp"}, strings.NewReader(""), false, &stdout, &stderr); code != 0 {
+		t.Fatalf("babel help mcp exit=%d; want 0", code)
+	}
+	if !strings.Contains(stdout.String(), "babel mcp [-profile P] [-strategy auto|local|local_fast|deep]") {
+		t.Fatalf("babel help mcp missing usage line:\n%s", stdout.String())
 	}
 }
 
 func TestCLIProxyStatusExplicitLANIPAndRemoteLANRejection(t *testing.T) {
 	isolateDomainIntegration(t)
 	isolateProxyState(t)
+	resetProxySpeedVars(t)
 
 	var trapHits atomic.Int32
 	trapProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1093,5 +1115,516 @@ func TestCLIProxyStatusExplicitLANIPAndRemoteLANRejection(t *testing.T) {
 	}
 	if trapHits.Load() != 0 {
 		t.Fatalf("local LAN -proxy-status unexpectedly hit HTTP_PROXY (%d hits)", trapHits.Load())
+	}
+}
+
+func TestCLIBareHelpBilingualAndGlobalPreFlags(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("FORCE_COLOR", "")
+	t.Setenv("BABEL_LANG", "")
+	t.Setenv("LC_ALL", "")
+	t.Setenv("LC_MESSAGES", "")
+	t.Setenv("LANG", "")
+
+	// Bare babel (TTY or empty non-TTY) prints rich grouped help and exits 0 without starting server.
+	for _, tty := range []bool{true, false} {
+		var stdout, stderr bytes.Buffer
+		code := runCLI(nil, strings.NewReader(""), tty, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("bare babel (tty=%v) exit=%d stderr=%s", tty, code, stderr.String())
+		}
+		out := stdout.String()
+		for _, section := range []string{"Quick Start:", "Proxy & Runtime:", "Coding Agents:", "Tools & Maintenance:", "Global Options:"} {
+			if !strings.Contains(out, section) {
+				t.Fatalf("bare babel EN help missing section %q:\n%s", section, out)
+			}
+		}
+	}
+
+	// --lang zh switches grouped sections to Chinese.
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"--lang", "zh", "--help"}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("--lang zh --help exit=%d stderr=%s", code, stderr.String())
+	}
+	for _, section := range []string{"快速开始:", "代理与运行态:", "编程智能体集成:", "工具与维护:", "全局选项:"} {
+		if !strings.Contains(stdout.String(), section) {
+			t.Fatalf("ZH help missing section %q:\n%s", section, stdout.String())
+		}
+	}
+
+	// --color forces ANSI; --no-color always wins over --color regardless of flag order.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"--color", "--lang", "en", "--help"}, strings.NewReader(""), false, &stdout, &stderr); code != 0 {
+		t.Fatalf("--color --help exit=%d", code)
+	}
+	if !strings.Contains(stdout.String(), "\033[") {
+		t.Fatalf("expected ANSI escape sequences with --color")
+	}
+
+	for _, args := range [][]string{
+		{"--color", "--no-color", "--help"},
+		{"--no-color", "--color", "--help"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI(args, strings.NewReader(""), false, &stdout, &stderr); code != 0 {
+			t.Fatalf("%v exit=%d", args, code)
+		}
+		if strings.Contains(stdout.String(), "\033[") {
+			t.Fatalf("%v should have disabled ANSI color (--no-color > --color)", args)
+		}
+	}
+
+	// Invalid global flags fail cleanly with exit 2.
+	for _, badArgs := range [][]string{
+		{"--lang", "fr"},
+		{"--lang"},
+		{"--config"},
+		{"--config="},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI(badArgs, strings.NewReader(""), false, &stdout, &stderr); code != 2 {
+			t.Fatalf("expected exit 2 for %v, got %d (stderr=%s)", badArgs, code, stderr.String())
+		}
+	}
+
+	// Per-subcommand help works for all documented topics and fails with 2 on unknown topic.
+	for _, topic := range []string{"init", "serve", "status", "daemon", "install", "uninstall", "upgrade", "config", "cache", "wrap", "doctor", "analyze", "service", "mcp", "completion", "version", "compile"} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI([]string{"--lang", "en", "help", topic}, strings.NewReader(""), false, &stdout, &stderr); code != 0 || stdout.Len() == 0 {
+			t.Fatalf("babel help %s failed: code=%d stderr=%s", topic, code, stderr.String())
+		}
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"help", "nonexistent-topic"}, strings.NewReader(""), false, &stdout, &stderr); code != 2 {
+		t.Fatalf("expected exit 2 for unknown help topic, got %d", code)
+	}
+}
+
+func TestCLIVersionShortcutsAndLegacyVerifyDisambiguation(t *testing.T) {
+	isolateDomainIntegration(t)
+
+	for _, args := range [][]string{
+		{"version"},
+		{"--version"},
+		{"-version"},
+		{"-V"},
+		{"-v"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := runCLI(args, strings.NewReader(""), true, &stdout, &stderr); code != 0 {
+			t.Fatalf("%v exit=%d stderr=%s", args, code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "Babel ") {
+			t.Fatalf("%v unexpected stdout: %q", args, stdout.String())
+		}
+	}
+
+	for _, args := range [][]string{
+		{"version", "--json"},
+		{"--version", "--json"},
+		{"-v", "--json"},
+		{"-V", "-json"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := runCLI(args, strings.NewReader(""), true, &stdout, &stderr); code != 0 {
+			t.Fatalf("%v exit=%d stderr=%s", args, code, stderr.String())
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil || payload["version"] == nil || payload["goos"] == nil {
+			t.Fatalf("%v invalid JSON: err=%v out=%s", args, err, stdout.String())
+		}
+	}
+
+	// Legacy "-v" combined with compile flags/text must NOT trigger version output.
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{
+		"-v",
+		"-strategy", "local",
+		"-json",
+		"{\n  \"service\": \"babel\",\n  \"ok\": true\n}",
+	}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("legacy -v compile exit=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+	var resp CompileResp
+	if err := json.Unmarshal(stdout.Bytes(), &resp); err != nil || resp.Strategy != "local_fast" {
+		t.Fatalf("legacy -v did not run compile path: err=%v out=%s", err, stdout.String())
+	}
+}
+
+func TestCLIConfigOverrideEnvAndSubcommands(t *testing.T) {
+	isolateDomainIntegration(t)
+
+	defaultPath := configPath()
+	defaultBefore, err := os.ReadFile(defaultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envPath := filepath.Join(t.TempDir(), "env_config.json")
+	flagPath := filepath.Join(t.TempDir(), "flag_config.json")
+
+	// BABEL_CONFIG overrides default path.
+	t.Setenv("BABEL_CONFIG", envPath)
+	if got := defaultConfigPath(); got != envPath {
+		t.Fatalf("defaultConfigPath() with BABEL_CONFIG = %q; want %q", got, envPath)
+	}
+
+	// --config overrides BABEL_CONFIG and resets cleanly when runCLI returns.
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"--config", flagPath, "config", "path"}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 || strings.TrimSpace(stdout.String()) != flagPath {
+		t.Fatalf("--config config path failed: code=%d out=%q stderr=%s", code, stdout.String(), stderr.String())
+	}
+	if got := defaultConfigPath(); got != envPath {
+		t.Fatalf("expected --config override to restore after runCLI, got %q want %q", got, envPath)
+	}
+
+	// config set writes to --config path with strategy_preset & masked output in config show.
+	const secretKey = "sk-config-subcmd-secret-777"
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{
+		"--config", flagPath,
+		"config", "set",
+		"--profile", "work",
+		"--model", "deepseek-chat",
+		"--api-key", secretKey,
+		"--preset", "local_only",
+		"--upstream-anthropic", "https://api.anthropic.com",
+		"--json",
+	}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("config set failed: code=%d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+	if strings.Contains(stdout.String(), secretKey) || strings.Contains(stderr.String(), secretKey) {
+		t.Fatal("config set leaked plaintext API key")
+	}
+	if _, err := os.Stat(flagPath); err != nil {
+		t.Fatalf("expected --config file created at %s: %v", flagPath, err)
+	}
+	if _, err := os.Stat(envPath); !os.IsNotExist(err) {
+		t.Fatalf("unexpected write to BABEL_CONFIG %s when --config was set", envPath)
+	}
+	defaultAfter, err := os.ReadFile(defaultPath)
+	if err != nil || !bytes.Equal(defaultBefore, defaultAfter) {
+		t.Fatalf("default config %s was unexpectedly modified when --config was set", defaultPath)
+	}
+
+	// config show --json reads back saved profile safely.
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"--config", flagPath, "config", "show", "--json"}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("config show --json failed: code=%d err=%s", code, stderr.String())
+	}
+	if strings.Contains(stdout.String(), secretKey) {
+		t.Fatal("config show --json leaked plaintext API key")
+	}
+	var showDoc struct {
+		ConfigPath    string         `json:"config_path"`
+		ActiveProfile string         `json:"active_profile"`
+		Profile       cliProfileInfo `json:"profile"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &showDoc); err != nil {
+		t.Fatalf("decode config show json: %v\n%s", err, stdout.String())
+	}
+	if showDoc.ConfigPath != flagPath || showDoc.ActiveProfile != "work" || showDoc.Profile.StrategyPreset != "local_only" || showDoc.Profile.Model != "deepseek-chat" {
+		t.Fatalf("unexpected config show payload: %+v", showDoc)
+	}
+
+	// config profiles & config domains work cleanly.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"--config", flagPath, "config", "profiles", "--json"}, strings.NewReader(""), true, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), `"work"`) {
+		t.Fatalf("config profiles failed: code=%d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"config", "domains", "--json"}, strings.NewReader(""), true, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), `"domains"`) {
+		t.Fatalf("config domains failed: code=%d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+
+	// Workspace ./babel.config.json env-ref guard remains intact.
+	prevWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsDir := t.TempDir()
+	if err := os.Chdir(wsDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(prevWD) })
+
+	t.Setenv("BABEL_CONFIG", "")
+	t.Setenv("BABEL_ALLOW_WORKSPACE_ENV_REFS", "")
+	wsCfg := `{"active_profile":"ws","profiles":{"ws":{"name":"ws","api_key":"env:SECRET_SHOULD_BLOCK","model":"gpt-4o-mini"}}}`
+	if err := os.WriteFile(filepath.Join(wsDir, "babel.config.json"), []byte(wsCfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	loadedWS := loadConfig()
+	if loadedWS.Profiles["ws"].APIKey != "" {
+		t.Fatalf("workspace env:VAR security guard regressed: got APIKey=%q", loadedWS.Profiles["ws"].APIKey)
+	}
+}
+
+func TestCLICacheSubcommandStatsAndClear(t *testing.T) {
+	isolateDomainIntegration(t)
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"cache", "stats", "--json"}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("cache stats failed: code=%d err=%s", code, stderr.String())
+	}
+	var before map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &before); err != nil || before["compile_cache_exists"] != false {
+		t.Fatalf("unexpected initial cache stats: err=%v out=%s", err, stdout.String())
+	}
+
+	cacheMutex.Lock()
+	diskCache["k-cache-subcmd"] = CacheEntry{Compiled: "ok", Model: "m", LastAccess: time.Now().Unix()}
+	cacheMutex.Unlock()
+	saveDiskCache()
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"cache", "stats", "--json"}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("cache stats after write failed: code=%d err=%s", code, stderr.String())
+	}
+	var populated struct {
+		CompileCacheExists  bool `json:"compile_cache_exists"`
+		CompileCacheEntries int  `json:"compile_cache_entries"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &populated); err != nil || !populated.CompileCacheExists || populated.CompileCacheEntries != 1 {
+		t.Fatalf("unexpected populated cache stats: %+v raw=%s", populated, stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"cache", "clear", "--json"}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("cache clear failed: code=%d err=%s", code, stderr.String())
+	}
+	var cleared struct {
+		Status         string `json:"status"`
+		ClearedEntries int    `json:"cleared_entries"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &cleared); err != nil || cleared.Status != "ok" || cleared.ClearedEntries != 1 {
+		t.Fatalf("unexpected cache clear payload: %+v raw=%s", cleared, stdout.String())
+	}
+}
+
+func TestCLIServeSubcommandFlagsAndLivePassthroughPreset(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	prevRunner := cliServeRunner
+	var captured cliServePlan
+	cliServeRunner = func(plan cliServePlan, stdout, stderr io.Writer) error {
+		captured = plan
+		return nil
+	}
+	t.Cleanup(func() { cliServeRunner = prevRunner })
+
+	// Positional address BEFORE flags + --dry-run + --open + --profile + --preset.
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"serve", "127.0.0.1:8089", "--dry-run", "--open", "--profile", "p1", "--preset", "balanced"}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("babel serve positional+flags failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if captured.opts.PreferredAddr != "127.0.0.1:8089" || !captured.opts.AutoOpen || captured.opts.DefaultProfile != "p1" || captured.opts.DryRun == nil || !*captured.opts.DryRun || captured.preset != "balanced" || captured.passthrough {
+		t.Fatalf("unexpected serve plan: %+v", captured)
+	}
+
+	// --addr + --lan + --passthrough + --app + --preset local_only.
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"serve", "--addr", "0.0.0.0:18080", "--lan", "--app", "--passthrough", "--preset", "local_only"}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("babel serve --passthrough failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if captured.opts.PreferredAddr != "0.0.0.0:18080" || !captured.opts.LANMode || !captured.opts.AutoOpen || !captured.passthrough || captured.preset != "local_only" {
+		t.Fatalf("unexpected passthrough serve plan: %+v", captured)
+	}
+
+	// Validation errors exit 2.
+	for _, badArgs := range [][]string{
+		{"serve", "--addr", "127.0.0.1:8080", "127.0.0.1:8081"},
+		{"serve", "--dry-run", "--passthrough"},
+		{"serve", "--preset", "nonexistent"},
+		{"serve", "127.0.0.1:8080", "extra"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI(badArgs, strings.NewReader(""), true, &stdout, &stderr); code != 2 {
+			t.Fatalf("expected exit 2 for %v, got %d (stderr=%s)", badArgs, code, stderr.String())
+		}
+	}
+
+	// Real live server integration check for applyServeRuntimePolicy(preset="local_only", passthrough=true).
+	proxyAddr, shutdown, _, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr: "127.0.0.1:0",
+		AutoOpen:      false,
+		Quiet:         true,
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer: %v", err)
+	}
+	defer shutdown()
+
+	if err := applyServeRuntimePolicy("local_only", true); err != nil {
+		t.Fatalf("applyServeRuntimePolicy: %v", err)
+	}
+	resp, err := http.Get("http://" + proxyAddr + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz: %v", err)
+	}
+	defer resp.Body.Close()
+	var hz struct {
+		ProxySpeed struct {
+			ProxyMode         string `json:"proxy_mode"`
+			LocalFastPath     bool   `json:"local_fast_path"`
+			AsyncWarmup       bool   `json:"async_warmup"`
+			ToolResultDistill string `json:"tool_result_distill"`
+		} `json:"proxy_speed"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&hz); err != nil {
+		t.Fatalf("decode /healthz: %v", err)
+	}
+	if hz.ProxySpeed.ProxyMode != "passthrough" || !hz.ProxySpeed.LocalFastPath || hz.ProxySpeed.AsyncWarmup || hz.ProxySpeed.ToolResultDistill != "off" {
+		t.Fatalf("unexpected live /healthz policy after applyServeRuntimePolicy: %+v", hz.ProxySpeed)
+	}
+}
+
+func TestCLISubcommandRoutingUpgradeStatusDaemon(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+
+	prevVer := version
+	version = "v2.0.0"
+	t.Cleanup(func() { version = prevVer })
+
+	relSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/releases/latest" {
+			http.Redirect(w, r, "/releases/tag/v2.9.0", http.StatusFound)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer relSrv.Close()
+	t.Setenv("BABEL_RELEASE_BASE", relSrv.URL)
+
+	for _, args := range [][]string{
+		{"--update", "--check", "--json"},
+		{"-update", "--check", "--json"},
+		{"upgrade", "--check", "--json"},
+		{"update", "--check", "--json"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := runCLI(args, strings.NewReader(""), false, &stdout, &stderr); code != 0 {
+			t.Fatalf("%v exit=%d stdout=%s stderr=%s", args, code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "v2.9.0") {
+			t.Fatalf("%v did not return v2.9.0: %s", args, stdout.String())
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"daemon", "list", "--json"}, strings.NewReader(""), false, &stdout, &stderr); code != 0 {
+		t.Fatalf("daemon list --json exit=%d stderr=%s", code, stderr.String())
+	}
+	if !json.Valid(stdout.Bytes()) {
+		t.Fatalf("daemon list --json invalid JSON: %s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"status", "--json"}, strings.NewReader(""), false, &stdout, &stderr); code != 0 {
+		t.Fatalf("status --json exit=%d stderr=%s", code, stderr.String())
+	}
+	if !json.Valid(stdout.Bytes()) {
+		t.Fatalf("status --json invalid JSON: %s", stdout.String())
+	}
+}
+
+func TestCLISaveConfigRefusesToOverwriteMalformedConfig(t *testing.T) {
+	isolateDomainIntegration(t)
+
+	malformed := []byte("{\n  \"active_profile\": \"prod\",\n  \"profiles\": { \"prod\": { \"model\": \"deepseek-chat\" }\n")
+	badPath := filepath.Join(t.TempDir(), "malformed_config.json")
+	if err := os.WriteFile(badPath, malformed, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Legacy -save-config must fail and leave malformed config byte-for-byte untouched.
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{
+		"--config", badPath,
+		"-save-config",
+		"-profile", "main",
+		"-model", "gpt-4o-mini",
+	}, strings.NewReader(""), true, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit when saving over malformed config, got 0 (stdout=%s stderr=%s)", stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "保存失败") {
+		t.Fatalf("expected save failure diagnostic on stderr, got %q", stderr.String())
+	}
+	afterLegacy, err := os.ReadFile(badPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(malformed, afterLegacy) {
+		t.Fatalf("-save-config overwrote malformed config file:\ngot:  %q\nwant: %q", string(afterLegacy), string(malformed))
+	}
+
+	// 2. `babel config set --json` must also fail with valid JSON error and preserve malformed file.
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{
+		"--config", badPath,
+		"config", "set",
+		"--profile", "main",
+		"--model", "gpt-4o-mini",
+		"--json",
+	}, strings.NewReader(""), true, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit for config set on malformed config, got 0")
+	}
+	var errDoc map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &errDoc); err != nil || errDoc["error"] == nil {
+		t.Fatalf("expected JSON error payload on stdout, err=%v raw=%s", err, stdout.String())
+	}
+	afterSubcmd, err := os.ReadFile(badPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(malformed, afterSubcmd) {
+		t.Fatalf("config set overwrote malformed config file:\ngot:  %q\nwant: %q", string(afterSubcmd), string(malformed))
+	}
+
+	// 3. Non-existent config file still initializes cleanly via loadConfigForWrite.
+	freshPath := filepath.Join(t.TempDir(), "fresh_config.json")
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{
+		"--config", freshPath,
+		"config", "set",
+		"--profile", "main",
+		"--model", "deepseek-chat",
+		"--json",
+	}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected config set on non-existent file to succeed, got code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	if _, err := os.Stat(freshPath); err != nil {
+		t.Fatalf("expected fresh config file created at %s: %v", freshPath, err)
 	}
 }

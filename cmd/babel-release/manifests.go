@@ -137,7 +137,8 @@ func renderHomebrewFormula(version string, sums map[string]string) (string, erro
   end
 
   test do
-    assert_match version.to_s, shell_output("#{bin}/babel -version")
+    assert_match version.to_s, shell_output("#{bin}/babel version")
+    assert_match version.to_s, shell_output("#{bin}/babel --version")
   end
 end
 `, bareVersion, macArm, macAmd, linArm, linAmd), nil
@@ -191,6 +192,53 @@ func renderScoopManifest(version string, sums map[string]string) (string, error)
 	return buf.String(), nil
 }
 
+func validateHomebrewFormula(version, rb string) error {
+	bareVersion := strings.TrimPrefix(strings.TrimSpace(version), "v")
+	if strings.Contains(rb, "\r\n") {
+		return fmt.Errorf("rendered Homebrew formula contains CRLF line endings")
+	}
+	if strings.Contains(rb, "REPLACE_WITH") || strings.Contains(rb, "# sha256") {
+		return fmt.Errorf("rendered Homebrew formula contains unresolved SHA256 placeholders")
+	}
+	for _, want := range []string{
+		fmt.Sprintf(`version %q`, bareVersion),
+		`shell_output("#{bin}/babel version")`,
+		`shell_output("#{bin}/babel --version")`,
+	} {
+		if !strings.Contains(rb, want) {
+			return fmt.Errorf("rendered Homebrew formula missing %s", want)
+		}
+	}
+	return nil
+}
+
+func validateScoopManifest(version, scoopJSON string) error {
+	bareVersion := strings.TrimPrefix(strings.TrimSpace(version), "v")
+	if strings.Contains(scoopJSON, "REPLACE_WITH") {
+		return fmt.Errorf("rendered Scoop manifest contains unresolved SHA256 placeholders")
+	}
+	var doc scoopManifestDoc
+	if err := json.Unmarshal([]byte(scoopJSON), &doc); err != nil {
+		return fmt.Errorf("rendered Scoop manifest is invalid JSON: %w", err)
+	}
+	if doc.Version != bareVersion {
+		return fmt.Errorf("rendered Scoop manifest version=%q, want %q", doc.Version, bareVersion)
+	}
+	for arch, hash := range map[string]string{
+		"64bit": doc.Architecture.AMD64.Hash,
+		"arm64": doc.Architecture.ARM64.Hash,
+	} {
+		hexPart := strings.TrimPrefix(hash, "sha256:")
+		if !strings.HasPrefix(hash, "sha256:") || !sha256HexPattern.MatchString(hexPart) {
+			return fmt.Errorf("rendered Scoop manifest has invalid %s hash %q", arch, hash)
+		}
+	}
+	if doc.Autoupdate.Hash.URL != "$baseurl/SHA256SUMS" {
+		return fmt.Errorf("rendered Scoop manifest has unexpected autoupdate hash URL %q", doc.Autoupdate.Hash.URL)
+	}
+	return nil
+}
+
 func syncPackageManifests(checksumsPath, version, homebrewOutPath, scoopOutPath string) error {
 	version = strings.TrimSpace(version)
 	if version == "" {
@@ -212,8 +260,14 @@ func syncPackageManifests(checksumsPath, version, homebrewOutPath, scoopOutPath 
 	if err != nil {
 		return err
 	}
+	if err := validateHomebrewFormula(version, rb); err != nil {
+		return err
+	}
 	scoopJSON, err := renderScoopManifest(version, sums)
 	if err != nil {
+		return err
+	}
+	if err := validateScoopManifest(version, scoopJSON); err != nil {
 		return err
 	}
 	for _, out := range []struct {
