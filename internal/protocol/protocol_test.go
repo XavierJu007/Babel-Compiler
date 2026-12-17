@@ -50,6 +50,15 @@ func TestProtocolUsageModelAndClientDetection(t *testing.T) {
 	if u := ExtractGeminiUsage([]byte(`{"usageMetadata":{"promptTokenCount":950,"cachedContentTokenCount":120}}`)); u.PromptTokens != 950 || u.CachedTokens != 120 {
 		t.Fatalf("unexpected Gemini usage: %+v", u)
 	}
+	if u := ExtractGeminiUsage([]byte(`{"usage_metadata":{"prompt_token_count":333,"cached_content_token_count":111}}`)); u.PromptTokens != 333 || u.CachedTokens != 111 {
+		t.Fatalf("unexpected snake_case Gemini usage: %+v", u)
+	}
+	if u := ExtractGeminiUsage([]byte(`{"usageMetadata":{"prompt_token_count":410,"cached_content_token_count":90}}`)); u.PromptTokens != 410 || u.CachedTokens != 90 {
+		t.Fatalf("unexpected mixed-case Gemini usage (camel outer, snake inner): %+v", u)
+	}
+	if u := ExtractGeminiUsage([]byte(`{"usage_metadata":{"promptTokenCount":420,"cachedContentTokenCount":80}}`)); u.PromptTokens != 420 || u.CachedTokens != 80 {
+		t.Fatalf("unexpected mixed-case Gemini usage (snake outer, camel inner): %+v", u)
+	}
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 	req.Header.Set("User-Agent", "claude-cli/1.0.24")
@@ -87,6 +96,9 @@ func TestProtocolFuzzRegressions(t *testing.T) {
 	}
 	if u := ExtractGeminiUsage([]byte(`{"usageMetadata":{"promptTokenCount":950,"cachedContentTokenCount":-120}}`)); u.PromptTokens != 950 || u.CachedTokens != 0 {
 		t.Fatalf("ExtractGeminiUsage negative cachedContentTokenCount: %+v", u)
+	}
+	if u := ExtractGeminiUsage([]byte(`{"usage_metadata":{"prompt_token_count":950,"cached_content_token_count":-120}}`)); u.PromptTokens != 950 || u.CachedTokens != 0 {
+		t.Fatalf("ExtractGeminiUsage negative cached_content_token_count: %+v", u)
 	}
 	if u := ExtractAnthropicUsage([]byte(`{"usage":{"input_tokens":100,"cache_creation_input_tokens":-20,"cache_read_input_tokens":-30}}`)); u.PromptTokens != 100 || u.CachedTokens != 0 || u.CacheCreationTokens != 0 {
 		t.Fatalf("ExtractAnthropicUsage negative components: %+v", u)

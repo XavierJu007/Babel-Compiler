@@ -1,11 +1,81 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/XavierJu007/Babel-Compiler/internal/protocol"
 )
+
+func isResponsesBase64DataURIString(s string) bool {
+	s = strings.TrimLeft(s, " \t\r\n")
+	if len(s) < len("data:;base64,") || !strings.EqualFold(s[:5], "data:") {
+		return false
+	}
+	// Media type + parameters precede the first comma; bound scan so multi-MB payloads stay O(1).
+	limit := len(s)
+	if limit > 256 {
+		limit = 256
+	}
+	comma := strings.IndexByte(s[:limit], ',')
+	if comma <= 5 {
+		return false
+	}
+	return strings.Contains(strings.ToLower(s[5:comma]), ";base64")
+}
+
+func isResponsesBase64DataURI(val any) bool {
+	switch v := val.(type) {
+	case string:
+		return isResponsesBase64DataURIString(v)
+	case map[string]any:
+		if u, ok := v["url"].(string); ok {
+			return isResponsesBase64DataURIString(u)
+		}
+	}
+	return false
+}
+
+func accumulateResponsesOutputTokensWithContext(ctx context.Context, val any, encoding string, estOrig, estComp *int) {
+	if val == nil {
+		return
+	}
+	switch v := val.(type) {
+	case string:
+		if isResponsesBase64DataURIString(v) {
+			return
+		}
+		accumulateRawJSONValueTokensWithContext(ctx, v, encoding, estOrig, estComp)
+	case []any:
+		accumulateRawContentTokensWithContext(ctx, v, encoding, estOrig, estComp)
+	case map[string]any:
+		t, _ := v["type"].(string)
+		if t == "computer_screenshot" || t == "input_image" || t == "input_file" {
+			return
+		}
+		if isResponsesBase64DataURI(v["image_url"]) || isResponsesBase64DataURI(v["file_data"]) {
+			var filtered map[string]any
+			for k, fieldVal := range v {
+				if (k == "image_url" || k == "file_data") && isResponsesBase64DataURI(fieldVal) {
+					continue
+				}
+				if filtered == nil {
+					filtered = make(map[string]any, len(v)-1)
+				}
+				filtered[k] = fieldVal
+			}
+			if len(filtered) > 0 {
+				accumulateRawJSONValueTokensWithContext(ctx, filtered, encoding, estOrig, estComp)
+			}
+			return
+		}
+		accumulateRawJSONValueTokensWithContext(ctx, v, encoding, estOrig, estComp)
+	default:
+		accumulateRawJSONValueTokensWithContext(ctx, v, encoding, estOrig, estComp)
+	}
+}
 
 func isResponsesJSONFormat(payload map[string]any) bool {
 	textCfg, ok := payload["text"].(map[string]any)
@@ -161,6 +231,10 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 						accumulateRawContentTokensWithContext(opts.ctx, itemMap["content"], opts.tokenEncoding, estOrig, estComp)
 					} else {
 						for _, key := range []string{"name", "arguments", "input", "output", "text"} {
+							if key == "output" {
+								accumulateResponsesOutputTokensWithContext(opts.ctx, itemMap[key], opts.tokenEncoding, estOrig, estComp)
+								continue
+							}
 							accumulateRawJSONValueTokensWithContext(opts.ctx, itemMap[key], opts.tokenEncoding, estOrig, estComp)
 						}
 						accumulateRawContentTokensWithContext(opts.ctx, itemMap["content"], opts.tokenEncoding, estOrig, estComp)

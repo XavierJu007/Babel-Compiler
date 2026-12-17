@@ -378,81 +378,18 @@ func promptConfirmYesNo(r *bufio.Reader, out io.Writer, prompt string, defaultYe
 	return ans == "y" || ans == "yes"
 }
 
-func printInstallUsage(w io.Writer) {
-	fmt.Fprint(w, cliText(
-		`用法: babel install [选项]
-
-将已安装的编程 Agent（Claude Code / Codex CLI / Gemini CLI / OpenCode / Shell / Cursor）接入本地 Babel 透明代理与可选 MCP 服务。
-所有修改均在 ~/.babel_runtime/install-state.json 中保留原始配置备份，可通过 babel uninstall 完整还原。
-
-选项:
-  --target <auto|all|csv>   选择接入目标（默认 auto；可选: claude, codex, gemini, opencode, shell, cursor）
-  --mcp                     同时注册 Babel MCP 服务器（babel mcp）
-  --proxy-only              仅接入透明代理地址（默认）
-  --serve <addr>            Babel 本地代理监听地址（默认 127.0.0.1:8080）
-  --refresh                 仅刷新 ~/.babel_runtime/install-state.json 中已配置的目标
-  --print-config <id>       仅向 stdout 打印目标配置片段，不写任何文件
-  --yes, -y                 非交互自动确认
-  --json                    以 JSON 格式输出结果
-  -h, --help                显示帮助信息
-`,
-		`Usage: babel install [options]
-
-Wire installed coding agents (Claude Code / Codex CLI / Gemini CLI / OpenCode / Shell / Cursor) to Babel's local transparent proxy and optional MCP server.
-Every overwritten upstream URL is backed up in ~/.babel_runtime/install-state.json and cleanly restored by `+"`babel uninstall`"+`.
-
-Options:
-  --target <auto|all|csv>   Targets to configure (default: auto; ids: claude, codex, gemini, opencode, shell, cursor)
-  --mcp                     Also register Babel MCP server (babel mcp)
-  --proxy-only              Wire transparent proxy base URL only (default)
-  --serve <addr>            Local Babel proxy address (default: 127.0.0.1:8080)
-  --refresh                 Refresh only targets already recorded in ~/.babel_runtime/install-state.json
-  --print-config <id>       Print config snippet for <id> to stdout with zero filesystem writes
-  --yes, -y                 Skip interactive confirmation
-  --json                    Emit structured JSON to stdout
-  -h, --help                Show help
-`,
-	))
-}
-
-func printUninstallUsage(w io.Writer) {
-	fmt.Fprint(w, cliText(
-		`用法: babel uninstall [选项]
-
-安全还原由 babel install 修改的 Agent 配置（恢复原中转站/上游 URL 或删除新增字段），清理 MCP 配置与状态记录。
-
-选项:
-  --target <all|csv>        选择卸载目标（默认 all；可选: claude, codex, gemini, opencode, shell, cursor）
-  --keep-cli                保留 babel 可执行文件本身，仅解除 Agent 配置接入
-  --yes, -y                 非交互自动确认
-  --json                    以 JSON 格式输出结果
-  -h, --help                显示帮助信息
-`,
-		`Usage: babel uninstall [options]
-
-Cleanly restore agent configurations modified by `+"`babel install`"+` (restoring backed-up relay URLs or removing Babel-added keys, MCP entries, and marker blocks).
-
-Options:
-  --target <all|csv>        Targets to uninstall (default: all; ids: claude, codex, gemini, opencode, shell, cursor)
-  --keep-cli                Keep the babel CLI binary; only unwire agent configurations
-  --yes, -y                 Skip interactive confirmation
-  --json                    Emit structured JSON to stdout
-  -h, --help                Show help
-`,
-	))
-}
-
 // runInstallCommand executes `babel install`.
 func runInstallCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	for _, a := range args {
 		if a == "-h" || a == "--help" || a == "-help" {
-			printInstallUsage(stdout)
+			printSubcommandHelp("install", stdout, stderr)
 			return 0
 		}
 	}
 
 	fs := flag.NewFlagSet("babel install", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {}
 	targetFlag := fs.String("target", "auto", "auto | all | csv")
 	mcpFlag := fs.Bool("mcp", false, "also install MCP server entry")
 	proxyOnlyFlag := fs.Bool("proxy-only", false, "wire proxy base URL only")
@@ -465,7 +402,7 @@ func runInstallCommand(args []string, stdin io.Reader, stdout, stderr io.Writer)
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			printInstallUsage(stdout)
+			printSubcommandHelp("install", stdout, stderr)
 			return 0
 		}
 		return 2
@@ -922,13 +859,14 @@ func classifyExecutableForRemoval(exePath string) (kind string, resolvedPath str
 func runUninstallCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	for _, a := range args {
 		if a == "-h" || a == "--help" || a == "-help" {
-			printUninstallUsage(stdout)
+			printSubcommandHelp("uninstall", stdout, stderr)
 			return 0
 		}
 	}
 
 	fs := flag.NewFlagSet("babel uninstall", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {}
 	targetFlag := fs.String("target", "all", "all | csv")
 	yesFlag := fs.Bool("yes", false, "non-interactive confirmation")
 	fs.BoolVar(yesFlag, "y", false, "non-interactive confirmation")
@@ -937,7 +875,7 @@ func runUninstallCommand(args []string, stdin io.Reader, stdout, stderr io.Write
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			printUninstallUsage(stdout)
+			printSubcommandHelp("uninstall", stdout, stderr)
 			return 0
 		}
 		return 2

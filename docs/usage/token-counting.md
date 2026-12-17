@@ -38,7 +38,7 @@ curl http://127.0.0.1:8080/api/compile \
   --data '{"text":"请求必须经过授权检查。","token_encoding":"cl100k_base"}'
 ```
 
-透明代理使用独立请求头，适用于 OpenAI 与 Anthropic 代理入口：
+透明代理使用独立请求头，适用于 OpenAI、Anthropic 与 Gemini（`/v1beta/`）代理入口：
 
 ```text
 X-Babel-Token-Encoding: o200k_base

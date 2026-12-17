@@ -54,9 +54,10 @@
 
 ## 2. Configuration Compatibility & Policy Precedence / 配置兼容性说明
 
-- Existing `~/.babel_config.json` (and workspace `./babel.config.json`) files remain compatible with no manual migration required. Profiles without a `strategy_preset` field default to `balanced`.
+- Existing `~/.babel_config.json` (and workspace `./babel.config.json`) files remain compatible with no manual migration required. Profiles without a `strategy_preset` field resolve to `compat_default` (preserving legacy defaults: `tool_result_distill=off`, `auto_repair_literals=false`).
 - Supported presets (`strategy_preset`):
-  - `local_only` (仅本地压缩): `<1ms` deterministic local + tool-result compaction, zero extra compiler LLM spend.
+  - `local_only` (仅本地压缩，严格无损): `<1ms` strictly lossless deterministic local + tool-result compaction (`tool_result_distill=off`), zero extra compiler LLM spend.
+  - `instant` (极速模式): non-blocking foreground (`compile_budget=250ms`), cache/local fast path + async warmup + prompt-cache prefix protection (`skip_cache_control=true`) + `auto_repair_literals=true` + `tool_result_distill=epoch`.
   - `balanced` (平衡模式, recommended default): local fast path + async warmup + cache reuse + prompt-cache prefix protection (`skip_cache_control=true`) + `auto_repair_literals=true` + `tool_result_distill=epoch`.
   - `custom` (自定义模式): retains manual fine-grained policy overrides.
 - Effective policy precedence: **CLI flags > `BABEL_PROXY_*` env vars > saved `strategy_preset` > defaults**. `/healthz`, `/api/logs`, and `/api/config` expose `configured_preset`, `effective_policy`, `override_sources`, and `policy_revision`.
@@ -81,7 +82,7 @@
 | Live proxy ring buffer | In-memory (`GET /api/logs`) | Current process only | `DELETE /api/logs` clears in-memory live feed only; does not delete audit history or cost ledger |
 | Persistent audit history | `~/.babel_audit_history.json` (`GET /api/history`) | 30 days, 2,000 entries, 16 MiB, always redacted | `DELETE /api/history` clears redacted audit records only; does not erase cost ledger totals |
 | Persistent cost ledger & savings | Local state files (`GET /api/ledger`, `GET /api/savings`) | Raw entries + persistent bucket rollups (`1h` / `24h` / `7d`) | Independent from live log / audit history clears |
-| Disk compile & validation caches | Local cache files | Bounded by `BABEL_CACHE_MAX_BYTES` (default 32 MiB) | Cleared via `babel -clear-cache` or Settings cache clear |
+| Disk compile & validation caches | Local cache files | Bounded by `BABEL_CACHE_MAX_BYTES` (default 32 MiB) | Cleared via `babel cache clear` (legacy: `babel -clear-cache`) or Settings cache clear |
 
 ---
 
@@ -96,7 +97,7 @@
 
 When cutting the next official release from `main`, apply all steps together in one synchronized release commit:
 
-1. Update `VERSION` from `v1.8.0` to the target semantic version (e.g. `v2.2.0` or `v2.2.0-rc.1`).
+1. Update `VERSION` from `v2.3.0` to the target semantic version (e.g. `v2.3.1` or `v2.4.0-rc.1`).
 2. Update version fields and archive URLs in `packaging/homebrew/babel-compiler.rb` and `packaging/scoop/babel-compiler.json` (placeholder hashes are replaced automatically in release artifacts by `babel-release -sync-manifests-from`).
 3. Finalize release notes into `.github/RELEASE_NOTES.md` (updating package table filenames to match `VERSION`).
 4. Rebuild embedded UI (`cd web && npm run build`) and verify `go vet ./...`, `go test -race -count=1 ./...` (including `cmd/babel-release` version/manifest/docs alignment tests), and full `babel-eval` gates.

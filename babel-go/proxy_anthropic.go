@@ -224,7 +224,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 														appendProxyToolResultBlockWithEpochContext(opts.ctx, blocks, toolTracker, txt, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, func(v string) { target["text"] = v }, estOrig, estComp)
 														setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("messages"), jsonIdxStep(i), jsonKeyStep("content"), jsonIdxStep(j), jsonKeyStep("content"), jsonIdxStep(subIdx), jsonKeyStep("text"))
 													}
-												} else if subMap["type"] != "image" {
+												} else if subMap["type"] != "image" && subMap["type"] != "document" {
 													accumulateRawJSONValueTokensWithContext(opts.ctx, subMap, opts.tokenEncoding, estOrig, estComp)
 												}
 											}

@@ -459,20 +459,21 @@ func renderCLICompletion(shell string) (string, error) {
 	globalFlags := []string{
 		"--color", "--no-color", "--lang", "--config", "--update", "--version", "--help",
 	}
+	// Root-only legacy flags (subcommand-specific flags like -encoding, -timeout, -os, -bin, -home
+	// live exclusively under their owning subcommands: analyze, mcp, service).
 	legacyFlags := []string{
 		"-version", "-serve", "-lan", "-app", "-profile", "-domains", "-list-domains",
 		"-list-profiles", "-clear-cache", "-proxy-status", "-v", "-gate", "-no-cache",
 		"-q", "-f", "-o", "-glob", "-out-dir", "-diff", "-api-key", "-base-url", "-model",
 		"-strategy", "-parallel-chunks", "-disable-thinking", "-reasoning-effort",
-		"-token-encoding", "-encoding", "-validation-mode", "-reader-profile", "-audit-profile",
+		"-token-encoding", "-validation-mode", "-reader-profile", "-audit-profile",
 		"-fallback-profile", "-upstream-url", "-upstream-openai", "-upstream-anthropic",
-		"-upstream-gemini", "-dry-run", "-compile-budget", "-timeout", "-async-warmup", "-local-fast",
+		"-upstream-gemini", "-dry-run", "-compile-budget", "-async-warmup", "-local-fast",
 		"-skip-cache-control", "-compress-developer", "-compress-tool-results",
 		"-proxy-domains", "-tool-result-keep",
 		"-compiler-input-price", "-compiler-output-price", "-consumer-input-price",
 		"-cache-read-discount", "-json", "-probe",
 		"-validate-candidate", "-save-config", "-completion",
-		"-os", "-bin", "-home",
 	}
 	allFlags := append(append([]string(nil), globalFlags...), legacyFlags...)
 	flagList := strings.Join(allFlags, " ")
@@ -481,27 +482,67 @@ func renderCLICompletion(shell string) (string, error) {
 		cmdNames[i] = c.name
 	}
 	cmdList := strings.Join(cmdNames, " ")
+	helpTopics := append(append([]string(nil), cmdNames...), "compile")
 
-	subArgs := map[string]string{
-		"completion": "bash zsh fish powershell",
-		"config":     "show path set profiles domains",
-		"cache":      "stats clear",
-		"daemon":     "list stop",
-		"daemons":    "list stop",
-		"service":    "print install uninstall",
-		"help":       cmdList,
-		"serve":      "--addr --lan --open --app --dry-run --passthrough --profile --preset --quiet",
-		"init":       "--yes --preset --serve --upstream-anthropic --upstream-openai --upstream-gemini --compiler-url --compiler-model --compiler-key --skip-probe --json",
-		"install":    "--target --mcp --proxy-only --yes --print-config --refresh --serve --json",
-		"uninstall":  "--target --yes --keep-cli --json",
-		"upgrade":    "--check --force --no-refresh --json",
-		"update":     "--check --force --no-refresh --json",
-		"status":     "-serve --json",
-		"doctor":     "-profile -serve -probe -json",
-		"analyze":    "-f -glob -encoding -json",
-		"mcp":        "-profile -strategy --stdio",
-		"version":    "--json",
+	completionShells := []string{"bash", "zsh", "fish", "powershell"}
+	configActions := []string{"show", "path", "set", "profiles", "domains"}
+	configShowFlags := []string{"--profile", "--json"}
+	configJSONFlags := []string{"--json"}
+	configSetFlags := []string{
+		"--profile", "--base-url", "--api-key", "--model", "--token-encoding",
+		"--validation-mode", "--reader-profile", "--audit-profile", "--fallback-profile",
+		"--disable-thinking", "--reasoning-effort", "--upstream-url", "--upstream-openai",
+		"--upstream-anthropic", "--upstream-gemini", "--compiler-input-price",
+		"--compiler-output-price", "--consumer-input-price", "--cache-read-discount",
+		"--preset", "--quiet", "-q", "--json",
 	}
+	cacheActions := []string{"stats", "clear"}
+	cacheStatsFlags := []string{"--json"}
+	cacheClearFlags := []string{"--json", "--quiet", "-q"}
+	daemonActions := []string{"list", "stop"}
+	daemonListFlags := []string{"--json"}
+	daemonStopArgs := []string{"all", "--json"}
+	serviceActions := []string{"print", "install", "uninstall"}
+	serviceFlags := []string{
+		"-serve", "-profile", "-dry-run", "-proxy-domains", "-tool-result-keep",
+		"-compile-budget", "-upstream-url", "-upstream-openai", "-upstream-anthropic",
+		"-upstream-gemini", "-os", "-bin", "-home",
+	}
+	serveFlags := []string{
+		"--addr", "--lan", "--open", "--app", "--dry-run", "--passthrough",
+		"--profile", "--preset", "--quiet", "-q",
+		"--upstream-url", "--upstream-openai", "--upstream-anthropic", "--upstream-gemini",
+		"--disable-thinking", "--reasoning-effort", "--compile-budget",
+		"--async-warmup", "--local-fast", "--skip-cache-control",
+		"--compress-developer", "--compress-tool-results",
+		"--proxy-domains", "--tool-result-keep",
+	}
+	initFlags := []string{
+		"--yes", "-y", "--preset", "--serve", "--profile",
+		"--upstream-anthropic", "--upstream-openai", "--upstream-gemini",
+		"--compiler-url", "--compiler-model", "--compiler-key",
+		"--skip-probe", "--json",
+	}
+	installFlags := []string{
+		"--target", "--mcp", "--proxy-only", "--yes", "-y",
+		"--print-config", "--refresh", "--serve", "--json",
+	}
+	uninstallFlags := []string{"--target", "--yes", "-y", "--keep-cli", "--json"}
+	upgradeFlags := []string{"--check", "--force", "-f", "--no-refresh", "--json"}
+	statusFlags := []string{"-serve", "--json"}
+	doctorFlags := []string{"-profile", "-serve", "-probe", "-json"}
+	analyzeFlags := []string{"-f", "-glob", "-encoding", "-profile", "-json"}
+	mcpFlags := []string{"-profile", "-strategy", "-timeout", "--stdio"}
+	wrapFlags := []string{
+		"-serve", "-profile", "-upstream-url", "-upstream-openai", "-upstream-anthropic",
+		"-upstream-gemini", "-disable-thinking", "-reasoning-effort", "-dry-run",
+		"-compile-budget", "-async-warmup", "-local-fast", "-skip-cache-control",
+		"-compress-developer", "-compress-tool-results", "-proxy-domains",
+		"-tool-result-keep", "-q",
+	}
+	versionFlags := []string{"--json"}
+
+	join := func(items []string) string { return strings.Join(items, " ") }
 
 	switch strings.ToLower(strings.TrimSpace(shell)) {
 	case "bash":
@@ -510,25 +551,39 @@ _babel_complete() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   local prev="${COMP_WORDS[COMP_CWORD-1]}"
   local cmd=""
+  local sub=""
   local i=1
   while [[ $i -lt $COMP_CWORD ]]; do
     case "${COMP_WORDS[$i]}" in
       --lang|--config)
-        ((i+=2))
-        continue
+        if [[ -z "$cmd" ]]; then
+          ((i+=2))
+          continue
+        fi
         ;;
-      --color|--no-color|--update)
-        ((i++))
-        continue
+      --lang=*|--config=*|--color|--no-color|--update)
+        if [[ -z "$cmd" ]]; then
+          ((i++))
+          continue
+        fi
         ;;
       -*)
-        break
+        if [[ -z "$cmd" ]]; then
+          break
+        fi
         ;;
       *)
-        cmd="${COMP_WORDS[$i]}"
-        break
+        if [[ -z "$cmd" ]]; then
+          cmd="${COMP_WORDS[$i]}"
+          ((i++))
+          continue
+        elif [[ -z "$sub" ]]; then
+          sub="${COMP_WORDS[$i]}"
+          break
+        fi
         ;;
     esac
+    ((i++))
   done
   case "$prev" in
     --lang)
@@ -537,6 +592,18 @@ _babel_complete() {
       ;;
     --config)
       COMPREPLY=( $(compgen -f -- "$cur") )
+      return
+      ;;
+  esac
+  case "$cur" in
+    --lang=*)
+      COMPREPLY=( $(compgen -W "--lang=zh --lang=en" -- "$cur") )
+      return
+      ;;
+    --config=*)
+      local pfx="--config="
+      local val="${cur#"$pfx"}"
+      COMPREPLY=( $(compgen -P "$pfx" -f -- "$val") )
       return
       ;;
   esac
@@ -550,10 +617,52 @@ _babel_complete() {
   fi
   case "$cmd" in
     completion) COMPREPLY=( $(compgen -W "%s" -- "$cur") ); return ;;
-    config) COMPREPLY=( $(compgen -W "%s" -- "$cur") ); return ;;
-    cache) COMPREPLY=( $(compgen -W "%s" -- "$cur") ); return ;;
-    daemon|daemons) COMPREPLY=( $(compgen -W "%s" -- "$cur") ); return ;;
-    service) COMPREPLY=( $(compgen -W "%s" -- "$cur") ); return ;;
+    config)
+      if [[ -z "$sub" ]]; then
+        COMPREPLY=( $(compgen -W "%s" -- "$cur") )
+      else
+        case "$sub" in
+          show) COMPREPLY=( $(compgen -W "%s" -- "$cur") ) ;;
+          path|profiles|domains) COMPREPLY=( $(compgen -W "%s" -- "$cur") ) ;;
+          set) COMPREPLY=( $(compgen -W "%s" -- "$cur") ) ;;
+        esac
+      fi
+      return
+      ;;
+    cache)
+      if [[ -z "$sub" ]]; then
+        COMPREPLY=( $(compgen -W "%s" -- "$cur") )
+      else
+        case "$sub" in
+          stats) COMPREPLY=( $(compgen -W "%s" -- "$cur") ) ;;
+          clear) COMPREPLY=( $(compgen -W "%s" -- "$cur") ) ;;
+        esac
+      fi
+      return
+      ;;
+    daemon|daemons)
+      if [[ -z "$sub" ]]; then
+        if [[ "$cur" == -* ]]; then
+          COMPREPLY=( $(compgen -W "%s" -- "$cur") )
+        else
+          COMPREPLY=( $(compgen -W "%s %s" -- "$cur") )
+        fi
+      else
+        case "$sub" in
+          list|ls) COMPREPLY=( $(compgen -W "%s" -- "$cur") ) ;;
+          stop) COMPREPLY=( $(compgen -W "%s" -- "$cur") ) ;;
+        esac
+      fi
+      return
+      ;;
+    service)
+      if [[ -z "$sub" ]]; then
+        COMPREPLY=( $(compgen -W "%s" -- "$cur") )
+      else
+        COMPREPLY=( $(compgen -W "%s" -- "$cur") )
+      fi
+      return
+      ;;
     help) COMPREPLY=( $(compgen -W "%s" -- "$cur") ); return ;;
     serve) COMPREPLY=( $(compgen -W "%s" -- "$cur") ); return ;;
     init) COMPREPLY=( $(compgen -W "%s" -- "$cur") ); return ;;
@@ -564,6 +673,7 @@ _babel_complete() {
     doctor) COMPREPLY=( $(compgen -W "%s" -- "$cur") ); return ;;
     analyze) COMPREPLY=( $(compgen -W "%s" -- "$cur") ); return ;;
     mcp) COMPREPLY=( $(compgen -W "%s" -- "$cur") ); return ;;
+    wrap) COMPREPLY=( $(compgen -W "%s" -- "$cur") ); return ;;
     version) COMPREPLY=( $(compgen -W "%s" -- "$cur") ); return ;;
   esac
   if [[ "$cur" == -* ]]; then
@@ -574,10 +684,15 @@ _babel_complete() {
 }
 complete -F _babel_complete babel babel.exe
 `, flagList, cmdList, flagList,
-			subArgs["completion"], subArgs["config"], subArgs["cache"], subArgs["daemon"],
-			subArgs["service"], subArgs["help"], subArgs["serve"], subArgs["init"],
-			subArgs["install"], subArgs["uninstall"], subArgs["upgrade"], subArgs["status"],
-			subArgs["doctor"], subArgs["analyze"], subArgs["mcp"], subArgs["version"],
+			join(completionShells),
+			join(configActions), join(configShowFlags), join(configJSONFlags), join(configSetFlags),
+			join(cacheActions), join(cacheStatsFlags), join(cacheClearFlags),
+			join(daemonListFlags), join(daemonActions), join(daemonListFlags), join(daemonListFlags), join(daemonStopArgs),
+			join(serviceActions), join(serviceFlags),
+			join(helpTopics),
+			join(serveFlags), join(initFlags), join(installFlags), join(uninstallFlags),
+			join(upgradeFlags), join(statusFlags), join(doctorFlags), join(analyzeFlags),
+			join(mcpFlags), join(wrapFlags), join(versionFlags),
 			flagList), nil
 	case "zsh":
 		zshCmds := make([]string, len(subcommands))
@@ -589,18 +704,101 @@ _babel() {
   local -a cmds flags
   cmds=(%s)
   flags=(%s)
-  if (( CURRENT == 2 )); then
-    _describe 'subcommand' cmds
-    _values 'flags' $flags
+  local cmd="" sub="" prev=""
+  local i=2
+  while (( i < CURRENT )); do
+    case "$words[$i]" in
+      --lang|--config)
+        if [[ -z "$cmd" ]]; then
+          (( i += 2 ))
+          continue
+        fi
+        ;;
+      --lang=*|--config=*|--color|--no-color|--update)
+        if [[ -z "$cmd" ]]; then
+          (( i++ ))
+          continue
+        fi
+        ;;
+      -*)
+        if [[ -z "$cmd" ]]; then
+          break
+        fi
+        ;;
+      *)
+        if [[ -z "$cmd" ]]; then
+          cmd="$words[$i]"
+          (( i++ ))
+          continue
+        elif [[ -z "$sub" ]]; then
+          sub="$words[$i]"
+          break
+        fi
+        ;;
+    esac
+    (( i++ ))
+  done
+  if (( CURRENT > 1 )); then
+    prev="$words[$((CURRENT - 1))]"
+  fi
+  case "$prev" in
+    --lang) _values 'lang' zh en; return ;;
+    --config) _files; return ;;
+  esac
+  if [[ -z "$cmd" ]]; then
+    if [[ "${words[$CURRENT]}" == -* ]]; then
+      _values 'flags' $flags
+    else
+      _describe 'subcommand' cmds
+      _values 'flags' $flags
+    fi
     return
   fi
-  case "$words[2]" in
-    completion) _values 'shell' bash zsh fish powershell; return ;;
-    config) _values 'action' show path set profiles domains; return ;;
-    cache) _values 'action' stats clear; return ;;
-    daemon|daemons) _values 'action' list stop; return ;;
-    service) _values 'action' print install uninstall; return ;;
-    help) _describe 'subcommand' cmds; return ;;
+  case "$cmd" in
+    completion) _values 'shell' %s; return ;;
+    config)
+      if [[ -z "$sub" ]]; then
+        _values 'action' %s
+      else
+        case "$sub" in
+          show) _values 'flags' %s ;;
+          path|profiles|domains) _values 'flags' %s ;;
+          set) _values 'flags' %s ;;
+        esac
+      fi
+      return
+      ;;
+    cache)
+      if [[ -z "$sub" ]]; then
+        _values 'action' %s
+      else
+        case "$sub" in
+          stats) _values 'flags' %s ;;
+          clear) _values 'flags' %s ;;
+        esac
+      fi
+      return
+      ;;
+    daemon|daemons)
+      if [[ -z "$sub" ]]; then
+        _values 'action' %s %s
+      else
+        case "$sub" in
+          list|ls) _values 'flags' %s ;;
+          stop) _values 'target' %s ;;
+        esac
+      fi
+      return
+      ;;
+    service)
+      if [[ -z "$sub" ]]; then
+        _values 'action' %s
+      else
+        _values 'flags' %s
+      fi
+      return
+      ;;
+    help) _values 'topic' %s; return ;;
     serve) _values 'flags' %s; return ;;
     init) _values 'flags' %s; return ;;
     install) _values 'flags' %s; return ;;
@@ -610,6 +808,7 @@ _babel() {
     doctor) _values 'flags' %s; return ;;
     analyze) _values 'flags' %s; return ;;
     mcp) _values 'flags' %s; return ;;
+    wrap) _values 'flags' %s; return ;;
     version) _values 'flags' %s; return ;;
   esac
   _values 'flags' $flags
@@ -617,72 +816,209 @@ _babel() {
 }
 compdef _babel babel
 `, strings.Join(zshCmds, " "), flagList,
-			subArgs["serve"], subArgs["init"], subArgs["install"], subArgs["uninstall"],
-			subArgs["upgrade"], subArgs["status"], subArgs["doctor"], subArgs["analyze"],
-			subArgs["mcp"], subArgs["version"]), nil
+			join(completionShells),
+			join(configActions), join(configShowFlags), join(configJSONFlags), join(configSetFlags),
+			join(cacheActions), join(cacheStatsFlags), join(cacheClearFlags),
+			join(daemonActions), join(daemonListFlags), join(daemonListFlags), join(daemonStopArgs),
+			join(serviceActions), join(serviceFlags),
+			join(helpTopics),
+			join(serveFlags), join(initFlags), join(installFlags), join(uninstallFlags),
+			join(upgradeFlags), join(statusFlags), join(doctorFlags), join(analyzeFlags),
+			join(mcpFlags), join(wrapFlags), join(versionFlags)), nil
 	case "fish":
 		var b strings.Builder
 		b.WriteString("# fish completion for babel\n")
 		for _, c := range subcommands {
 			fmt.Fprintf(&b, "complete -c babel -n '__fish_use_subcommand' -a %s -d '%s'\n", c.name, c.desc)
 		}
-		for _, sub := range []string{"completion", "config", "cache", "daemon", "service", "help"} {
-			fmt.Fprintf(&b, "complete -c babel -n '__fish_seen_subcommand_from %s' -a '%s'\n", sub, subArgs[sub])
-		}
-		for _, f := range allFlags {
+		emitFishFlag := func(cond, f, extra string) {
+			condPart := ""
+			if cond != "" {
+				condPart = fmt.Sprintf(" -n '%s'", cond)
+			}
+			extraPart := ""
+			if extra != "" {
+				extraPart = " " + extra
+			}
 			if strings.HasPrefix(f, "--") {
-				fmt.Fprintf(&b, "complete -c babel -l %s\n", strings.TrimPrefix(f, "--"))
-				continue
+				fmt.Fprintf(&b, "complete -c babel%s -l %s%s\n", condPart, strings.TrimPrefix(f, "--"), extraPart)
+				return
 			}
 			name := strings.TrimPrefix(f, "-")
 			if len(name) == 1 {
-				fmt.Fprintf(&b, "complete -c babel -s %s\n", name)
+				fmt.Fprintf(&b, "complete -c babel%s -s %s%s\n", condPart, name, extraPart)
 			} else {
-				fmt.Fprintf(&b, "complete -c babel -o %s\n", name)
+				fmt.Fprintf(&b, "complete -c babel%s -o %s%s\n", condPart, name, extraPart)
 			}
 		}
+		emitFishFlagList := func(cond string, flags []string) {
+			for _, f := range flags {
+				extra := ""
+				switch f {
+				case "--preset":
+					extra = "-x -a 'local_only instant balanced custom'"
+				case "-encoding":
+					extra = "-x -a 'estimate cl100k_base o200k_base'"
+				case "-strategy":
+					extra = "-x -a 'auto local local_fast deep'"
+				case "-os":
+					extra = "-x -a 'darwin linux windows'"
+				}
+				emitFishFlag(cond, f, extra)
+			}
+		}
+		// Global flags
+		for _, f := range globalFlags {
+			switch f {
+			case "--lang":
+				emitFishFlag("", f, "-x -a 'zh en'")
+			case "--config":
+				emitFishFlag("", f, "-r -F")
+			default:
+				emitFishFlag("", f, "")
+			}
+		}
+		// Legacy root flags (when no subcommand has been entered)
+		for _, f := range legacyFlags {
+			emitFishFlag("__fish_use_subcommand", f, "")
+		}
+		// Subcommand actions & flags
+		fmt.Fprintf(&b, "complete -c babel -n '__fish_seen_subcommand_from completion' -f -a '%s'\n", join(completionShells))
+		fmt.Fprintf(&b, "complete -c babel -n '__fish_seen_subcommand_from help' -f -a '%s'\n", join(helpTopics))
+		fmt.Fprintf(&b, "complete -c babel -n '__fish_seen_subcommand_from config; and not __fish_seen_subcommand_from show path set profiles domains' -f -a '%s'\n", join(configActions))
+		emitFishFlagList("__fish_seen_subcommand_from config; and __fish_seen_subcommand_from show", configShowFlags)
+		emitFishFlagList("__fish_seen_subcommand_from config; and __fish_seen_subcommand_from path profiles domains", configJSONFlags)
+		emitFishFlagList("__fish_seen_subcommand_from config; and __fish_seen_subcommand_from set", configSetFlags)
+		fmt.Fprintf(&b, "complete -c babel -n '__fish_seen_subcommand_from cache; and not __fish_seen_subcommand_from stats clear' -f -a '%s'\n", join(cacheActions))
+		emitFishFlagList("__fish_seen_subcommand_from cache; and __fish_seen_subcommand_from stats", cacheStatsFlags)
+		emitFishFlagList("__fish_seen_subcommand_from cache; and __fish_seen_subcommand_from clear", cacheClearFlags)
+		fmt.Fprintf(&b, "complete -c babel -n '__fish_seen_subcommand_from daemon daemons; and not __fish_seen_subcommand_from list ls stop' -f -a '%s'\n", join(daemonActions))
+		emitFishFlagList("__fish_seen_subcommand_from daemon daemons", daemonListFlags)
+		fmt.Fprintf(&b, "complete -c babel -n '__fish_seen_subcommand_from daemon daemons; and __fish_seen_subcommand_from stop' -f -a 'all'\n")
+		fmt.Fprintf(&b, "complete -c babel -n '__fish_seen_subcommand_from service; and not __fish_seen_subcommand_from print install uninstall' -f -a '%s'\n", join(serviceActions))
+		emitFishFlagList("__fish_seen_subcommand_from service", serviceFlags)
+
+		emitFishFlagList("__fish_seen_subcommand_from serve", serveFlags)
+		emitFishFlagList("__fish_seen_subcommand_from init", initFlags)
+		emitFishFlagList("__fish_seen_subcommand_from install", installFlags)
+		emitFishFlagList("__fish_seen_subcommand_from uninstall", uninstallFlags)
+		emitFishFlagList("__fish_seen_subcommand_from upgrade update", upgradeFlags)
+		emitFishFlagList("__fish_seen_subcommand_from status", statusFlags)
+		emitFishFlagList("__fish_seen_subcommand_from doctor", doctorFlags)
+		emitFishFlagList("__fish_seen_subcommand_from analyze", analyzeFlags)
+		emitFishFlagList("__fish_seen_subcommand_from mcp", mcpFlags)
+		emitFishFlagList("__fish_seen_subcommand_from wrap", wrapFlags)
+		emitFishFlagList("__fish_seen_subcommand_from version", versionFlags)
 		return b.String(), nil
 	case "powershell", "pwsh":
-		quotedCmds := make([]string, len(cmdNames))
-		for i, c := range cmdNames {
-			quotedCmds[i] = "'" + c + "'"
-		}
-		quotedFlags := make([]string, len(allFlags))
-		for i, f := range allFlags {
-			quotedFlags[i] = "'" + f + "'"
+		psArray := func(items []string) string {
+			quoted := make([]string, len(items))
+			for i, item := range items {
+				quoted[i] = "'" + item + "'"
+			}
+			return strings.Join(quoted, ", ")
 		}
 		return fmt.Sprintf(`# PowerShell completion for babel
 Register-ArgumentCompleter -Native -CommandName @('babel', 'babel.exe') -ScriptBlock {
   param($wordToComplete, $commandAst, $cursorPosition)
   $tokens = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
+  $cmds = @(%s)
+  $globalFlags = @(%s)
+  $legacyFlags = @(%s)
+  $serviceFlags = @(%s)
   $subMap = @{
-    'completion' = @('bash', 'zsh', 'fish', 'powershell')
-    'config'     = @('show', 'path', 'set', 'profiles', 'domains')
-    'cache'      = @('stats', 'clear')
-    'daemon'     = @('list', 'stop')
-    'daemons'    = @('list', 'stop')
-    'service'    = @('print', 'install', 'uninstall')
-    'serve'      = @('--addr', '--lan', '--open', '--app', '--dry-run', '--passthrough', '--profile', '--preset', '--quiet')
-    'init'       = @('--yes', '--preset', '--serve', '--upstream-anthropic', '--upstream-openai', '--upstream-gemini', '--compiler-url', '--compiler-model', '--compiler-key', '--skip-probe', '--json')
-    'install'    = @('--target', '--mcp', '--proxy-only', '--yes', '--print-config', '--refresh', '--serve', '--json')
-    'uninstall'  = @('--target', '--yes', '--keep-cli', '--json')
-    'upgrade'    = @('--check', '--force', '--no-refresh', '--json')
-    'update'     = @('--check', '--force', '--no-refresh', '--json')
-    'status'     = @('-serve', '--json')
-    'doctor'     = @('-profile', '-serve', '-probe', '-json')
-    'analyze'    = @('-f', '-glob', '-encoding', '-json')
-    'mcp'        = @('-profile', '-strategy', '--stdio')
-    'version'    = @('--json')
+    'completion' = @(%s)
+    'config'     = @(%s)
+    'cache'      = @(%s)
+    'daemon'     = @(%s, '--json')
+    'daemons'    = @(%s, '--json')
+    'service'    = @(%s)
+    'help'       = @(%s)
+    'serve'      = @(%s)
+    'init'       = @(%s)
+    'install'    = @(%s)
+    'uninstall'  = @(%s)
+    'upgrade'    = @(%s)
+    'update'     = @(%s)
+    'status'     = @(%s)
+    'doctor'     = @(%s)
+    'analyze'    = @(%s)
+    'mcp'        = @(%s)
+    'wrap'       = @(%s)
+    'version'    = @(%s)
   }
-  $candidates = @(%s, %s)
-  if ($tokens.Count -ge 2 -and $subMap.ContainsKey($tokens[1])) {
-    $candidates = $subMap[$tokens[1]] + @(%s)
+  $actionMap = @{
+    'config:show'       = @(%s)
+    'config:path'       = @(%s)
+    'config:profiles'   = @(%s)
+    'config:domains'    = @(%s)
+    'config:set'        = @(%s)
+    'cache:stats'       = @(%s)
+    'cache:clear'       = @(%s)
+    'daemon:list'       = @(%s)
+    'daemon:ls'         = @(%s)
+    'daemon:stop'       = @(%s)
+    'daemons:list'      = @(%s)
+    'daemons:ls'        = @(%s)
+    'daemons:stop'      = @(%s)
+    'service:print'     = $serviceFlags
+    'service:install'   = $serviceFlags
+    'service:uninstall' = $serviceFlags
+  }
+  $limit = $tokens.Count
+  if ($wordToComplete -ne '' -and $limit -gt 1) { $limit-- }
+  if ($limit -ge 1 -and $tokens[$limit - 1] -eq '--lang') {
+    @('zh', 'en') | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+      [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+    }
+    return
+  }
+  $cmd = ''
+  $sub = ''
+  $i = 1
+  while ($i -lt $limit) {
+    $tok = $tokens[$i]
+    if ($cmd -eq '') {
+      if ($tok -eq '--lang' -or $tok -eq '--config') { $i += 2; continue }
+      if ($tok -like '--lang=*' -or $tok -like '--config=*' -or $tok -eq '--color' -or $tok -eq '--no-color' -or $tok -eq '--update') { $i++; continue }
+      if ($tok -like '-*') { break }
+      $cmd = $tok
+      $i++
+      continue
+    }
+    if ($sub -eq '' -and -not ($tok -like '-*')) {
+      $sub = $tok
+      break
+    }
+    $i++
+  }
+  $candidates = $cmds + $globalFlags + $legacyFlags
+  if ($cmd -ne '' -and $subMap.ContainsKey($cmd)) {
+    $actionKey = $cmd + ':' + $sub
+    if ($sub -ne '' -and $actionMap.ContainsKey($actionKey)) {
+      $candidates = $actionMap[$actionKey] + $globalFlags
+    } else {
+      $candidates = $subMap[$cmd] + $globalFlags
+    }
   }
   $candidates | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
     [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
   }
 }
-`, strings.Join(quotedCmds, ", "), strings.Join(quotedFlags, ", "), strings.Join(quotedFlags, ", ")), nil
+`,
+			psArray(cmdNames), psArray(globalFlags), psArray(legacyFlags), psArray(serviceFlags),
+			psArray(completionShells), psArray(configActions), psArray(cacheActions),
+			psArray(daemonActions), psArray(daemonActions), psArray(serviceActions),
+			psArray(helpTopics), psArray(serveFlags), psArray(initFlags), psArray(installFlags),
+			psArray(uninstallFlags), psArray(upgradeFlags), psArray(upgradeFlags),
+			psArray(statusFlags), psArray(doctorFlags), psArray(analyzeFlags),
+			psArray(mcpFlags), psArray(wrapFlags), psArray(versionFlags),
+			psArray(configShowFlags), psArray(configJSONFlags), psArray(configJSONFlags),
+			psArray(configJSONFlags), psArray(configSetFlags),
+			psArray(cacheStatsFlags), psArray(cacheClearFlags),
+			psArray(daemonListFlags), psArray(daemonListFlags), psArray(daemonStopArgs),
+			psArray(daemonListFlags), psArray(daemonListFlags), psArray(daemonStopArgs),
+		), nil
 	default:
 		return "", fmt.Errorf(cliText(
 			"不支持的 shell 类型 %q；请使用 bash、zsh、fish 或 powershell",

@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -77,6 +79,7 @@ func TestAgentsDocCoversCurrentCLIAndProxyBehavior(t *testing.T) {
 		{"Dry-Run Lab enable_compression behavior", "enable_compression"},
 		{"Cost Ledger endpoint", "/api/ledger"},
 		{"local_only strategy preset", "local_only"},
+		{"instant strategy preset", "instant"},
 		{"balanced strategy preset", "balanced"},
 		{"custom strategy preset", "custom"},
 	}
@@ -144,5 +147,114 @@ func TestCIAndReleaseWorkflowGateAlignment(t *testing.T) {
 		if !strings.Contains(release, want) {
 			t.Errorf(".github/workflows/release.yml missing %q", want)
 		}
+	}
+}
+
+var (
+	inlineCodeSpanRE = regexp.MustCompile("`[^`]*`")
+	markdownLinkRE   = regexp.MustCompile(`!?\[[^\]]*\]\(([^)]+)\)`)
+)
+
+func TestDocsHaveNoBrokenRelativeLinks(t *testing.T) {
+	rootAbs, err := filepath.Abs(repoRootPath(t))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+
+	var files []string
+	readmeMatches, err := filepath.Glob(filepath.Join(rootAbs, "README*.md"))
+	if err != nil {
+		t.Fatalf("glob README*.md: %v", err)
+	}
+	files = append(files, readmeMatches...)
+	for _, name := range []string{"AGENTS.md", "PRODUCT.md", "DESIGN.md", "llms.txt"} {
+		files = append(files, filepath.Join(rootAbs, name))
+	}
+	docsDir := filepath.Join(rootAbs, "docs")
+	if err := filepath.WalkDir(docsDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if !d.IsDir() && strings.EqualFold(filepath.Ext(path), ".md") {
+			files = append(files, path)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk docs/: %v", err)
+	}
+
+	checkedLinks := 0
+	for _, filePath := range files {
+		raw, err := os.ReadFile(filePath)
+		if err != nil {
+			t.Fatalf("read %s: %v", filePath, err)
+		}
+		relDoc, _ := filepath.Rel(rootAbs, filePath)
+		lines := strings.Split(string(raw), "\n")
+		inFence := false
+		fenceChar := byte(0)
+		for idx, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+				ch := trimmed[0]
+				if !inFence {
+					inFence = true
+					fenceChar = ch
+				} else if ch == fenceChar {
+					inFence = false
+					fenceChar = 0
+				}
+				continue
+			}
+			if inFence {
+				continue
+			}
+			sanitized := inlineCodeSpanRE.ReplaceAllString(line, "")
+			for _, m := range markdownLinkRE.FindAllStringSubmatch(sanitized, -1) {
+				rawTarget := strings.TrimSpace(m[1])
+				if rawTarget == "" {
+					continue
+				}
+				if strings.HasPrefix(rawTarget, "<") {
+					if end := strings.IndexByte(rawTarget, '>'); end > 1 {
+						rawTarget = rawTarget[1:end]
+					}
+				} else if sp := strings.IndexAny(rawTarget, " \t"); sp > 0 {
+					rawTarget = rawTarget[:sp]
+				}
+				lower := strings.ToLower(rawTarget)
+				if strings.HasPrefix(rawTarget, "#") ||
+					strings.HasPrefix(lower, "http://") ||
+					strings.HasPrefix(lower, "https://") ||
+					strings.HasPrefix(lower, "mailto:") ||
+					strings.HasPrefix(lower, "tel:") ||
+					strings.HasPrefix(lower, "data:") {
+					continue
+				}
+				targetPath := rawTarget
+				if hash := strings.IndexByte(targetPath, '#'); hash >= 0 {
+					targetPath = targetPath[:hash]
+				}
+				if query := strings.IndexByte(targetPath, '?'); query >= 0 {
+					targetPath = targetPath[:query]
+				}
+				if targetPath == "" {
+					continue
+				}
+				resolved := filepath.Clean(filepath.Join(filepath.Dir(filePath), filepath.FromSlash(targetPath)))
+				relResolved, relErr := filepath.Rel(rootAbs, resolved)
+				if relErr != nil || relResolved == ".." || strings.HasPrefix(relResolved, ".."+string(filepath.Separator)) {
+					t.Errorf("%s:%d relative link %q escapes repository root", relDoc, idx+1, rawTarget)
+					continue
+				}
+				if _, statErr := os.Stat(resolved); statErr != nil {
+					t.Errorf("%s:%d broken relative link %q (resolved %s: %v)", relDoc, idx+1, rawTarget, relResolved, statErr)
+				}
+				checkedLinks++
+			}
+		}
+	}
+	if checkedLinks == 0 {
+		t.Fatal("expected to check at least one relative markdown link")
 	}
 }

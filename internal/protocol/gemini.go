@@ -80,22 +80,44 @@ func (GeminiAdapter) BuildTargetURL(upstreamBase, reqPath, rawQuery string) (str
 	return BuildGeminiProxyURL(upstreamBase, reqPath, rawQuery)
 }
 
+type geminiUsageMeta struct {
+	PromptTokenCount        int `json:"promptTokenCount"`
+	CachedContentTokenCount int `json:"cachedContentTokenCount"`
+	PromptTokenSnake        int `json:"prompt_token_count"`
+	CachedContentSnake      int `json:"cached_content_token_count"`
+}
+
 // ExtractGeminiUsage extracts prompt and cached token usage from a Gemini JSON response.
 func ExtractGeminiUsage(respBytes []byte) Usage {
 	var resp struct {
-		UsageMetadata struct {
-			PromptTokenCount        int `json:"promptTokenCount"`
-			CachedContentTokenCount int `json:"cachedContentTokenCount"`
-		} `json:"usageMetadata"`
+		UsageMetadata      *geminiUsageMeta `json:"usageMetadata"`
+		UsageMetadataSnake *geminiUsageMeta `json:"usage_metadata"`
 	}
-	if json.Unmarshal(respBytes, &resp) == nil && resp.UsageMetadata.PromptTokenCount > 0 {
-		cached := resp.UsageMetadata.CachedContentTokenCount
-		if cached < 0 {
-			cached = 0
+	if json.Unmarshal(respBytes, &resp) != nil {
+		return Usage{}
+	}
+	for _, meta := range []*geminiUsageMeta{resp.UsageMetadata, resp.UsageMetadataSnake} {
+		if meta == nil {
+			continue
 		}
-		return Usage{
-			PromptTokens: resp.UsageMetadata.PromptTokenCount,
-			CachedTokens: cached,
+		pt := meta.PromptTokenCount
+		ct := meta.CachedContentTokenCount
+		if pt <= 0 && meta.PromptTokenSnake > 0 {
+			pt = meta.PromptTokenSnake
+			if ct == 0 {
+				ct = meta.CachedContentSnake
+			}
+		} else if ct == 0 && meta.CachedContentSnake > 0 {
+			ct = meta.CachedContentSnake
+		}
+		if pt > 0 {
+			if ct < 0 {
+				ct = 0
+			}
+			return Usage{
+				PromptTokens: pt,
+				CachedTokens: ct,
+			}
 		}
 	}
 	return Usage{}

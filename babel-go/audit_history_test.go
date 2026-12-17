@@ -1507,3 +1507,102 @@ func TestAuditHistoryAndLedgerPathsIgnoreSymlinkWorkspaceConfigSEC03(t *testing.
 		t.Fatalf("--config override set: ledgerFilePath()=%q want %q", got, wantLedgerHome)
 	}
 }
+
+func TestRecordCompileAuditHistoryFailedZeroesSavedTokens(t *testing.T) {
+	isolateAuditHistoryState(t)
+
+	// 1. Rejected compile (ValidationError / 422 literal gate) with shorter candidate must NEVER persist SavedTokens > 0.
+	rejectedResp := CompileResp{
+		Compiled: "Short rejected draft missing literal",
+		Dialect:  "babel-core",
+		Strategy: "deep",
+		Validation: ValidationResult{
+			Status: "failed",
+			Method: "local_checks",
+			Issues: []string{"缺失必保字面量: API_KEY_V2"},
+		},
+	}
+	rejectedResp.Stats.OriginalTokens = 137
+	rejectedResp.Stats.CompiledTokens = 17
+	rejectedResp.Stats.CompressionRatio = "文本 Token（精准）137→17 (节省87.6%)"
+	recordCompileAuditHistory(CompileReq{
+		Text: "Keep exact literal API_KEY_V2 and all safety invariants intact.",
+		Mode: "deep",
+	}, rejectedResp, &ValidationError{Validation: rejectedResp.Validation})
+
+	// 2. Validation status "error" even when compileErr == nil must also zero SavedTokens.
+	valErrResp := CompileResp{
+		Compiled: "Candidate with validator error",
+		Dialect:  "babel-core",
+		Strategy: "deep",
+		Validation: ValidationResult{
+			Status: "error",
+			Method: "llm_compare",
+			Issues: []string{"validator timeout"},
+		},
+	}
+	valErrResp.Stats.OriginalTokens = 200
+	valErrResp.Stats.CompiledTokens = 50
+	valErrResp.Stats.CompressionRatio = "文本 Token（精准）200→50 (节省75.0%)"
+	recordCompileAuditHistory(CompileReq{
+		Text: "Prompt whose validator errored out.",
+		Mode: "deep",
+	}, valErrResp, nil)
+
+	// 3. Passing compile must still record genuine SavedTokens and original Ratio.
+	okResp := CompileResp{
+		Compiled: "Preserve API_KEY_V2.",
+		Dialect:  "babel-core",
+		Strategy: "deep",
+		Validation: ValidationResult{
+			Status: "passed",
+			Method: "local_checks",
+		},
+	}
+	okResp.Stats.OriginalTokens = 100
+	okResp.Stats.CompiledTokens = 40
+	okResp.Stats.CompressionRatio = "文本 Token（精准）100→40 (节省60.0%)"
+	recordCompileAuditHistory(CompileReq{
+		Text: "Please make sure to always preserve API_KEY_V2 verbatim.",
+		Mode: "deep",
+	}, okResp, nil)
+
+	entries, _, summary, _ := queryAuditHistory("compile", "all", "all", "all", "", 1, 20, false)
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 compile audit entries, got %d", len(entries))
+	}
+
+	failedSeen := 0
+	adoptedSeen := 0
+	for _, e := range entries {
+		switch e.Decision {
+		case "failed":
+			failedSeen++
+			if e.SavedTokens != 0 {
+				t.Fatalf("S7-UI-01 regression: failed compile entry persisted SavedTokens=%d (want 0): %+v", e.SavedTokens, e)
+			}
+			if strings.Contains(e.Ratio, "节省") {
+				t.Fatalf("S7-UI-01 regression: failed compile entry Ratio still claims savings: %q", e.Ratio)
+			}
+			if !strings.Contains(e.Ratio, "未采纳") {
+				t.Fatalf("expected failed compile entry Ratio to indicate unadopted candidate, got %q", e.Ratio)
+			}
+		case "adopted":
+			adoptedSeen++
+			if e.SavedTokens != 60 {
+				t.Fatalf("adopted compile SavedTokens=%d, want 60", e.SavedTokens)
+			}
+			if e.Ratio != okResp.Stats.CompressionRatio {
+				t.Fatalf("adopted compile Ratio=%q, want %q", e.Ratio, okResp.Stats.CompressionRatio)
+			}
+		default:
+			t.Fatalf("unexpected decision %q in %+v", e.Decision, e)
+		}
+	}
+	if failedSeen != 2 || adoptedSeen != 1 {
+		t.Fatalf("expected 2 failed and 1 adopted compile entries, got failed=%d adopted=%d", failedSeen, adoptedSeen)
+	}
+	if got := summary["saved_tokens"].(int64); got != 60 {
+		t.Fatalf("summary saved_tokens=%d, want 60 (failed compiles must contribute 0)", got)
+	}
+}

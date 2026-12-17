@@ -442,18 +442,15 @@ legacyParse:
 
 	fs.Usage = func() {
 		fmt.Fprint(stderr, cliText(
-			"用法: babel [参数] [文本]  |  babel wrap [代理参数] -- <命令> [参数...]  |  babel mcp [-profile 方案]  |  babel service <print|install|uninstall>  |  babel doctor [-probe]  |  babel analyze [-f 文件]\n\n常用工作流:\n"+
-				"  babel wrap -- claude                               自动拉起/复用透明代理并启动 Claude Code/Codex/Gemini CLI\n"+
-				"  babel mcp [-profile P] [-strategy auto|local|local_fast|deep] 以 stdio JSON-RPC 2.0 MCP Server 模式暴露编译/验证/分析/状态工具\n"+
-				"  babel service print|install|uninstall              生成或安装本机环回用户级后台服务单元\n"+
-				"  babel doctor [-serve addr] [-probe] [-json]        只读体检配置、env:KEY 凭据、思考开关、缓存与代理状态\n"+
-				"  babel analyze [-f 文件|-glob 模式] [-json]          零 LLM/零密钥诊断 Token 构成、本地压缩潜力与推荐领域\n"+
+			"用法: babel [参数] [文本]  |  babel <子命令> [参数]\n\n常用工作流:\n"+
+				"  babel init                                         交互式或 --yes 快速初始化配置向导\n"+
+				"  babel serve [host:port] [--dry-run]                启动本地透明代理与 Web 控制台\n"+
+				"  babel wrap -- claude                               自动复用或拉起代理并运行 Claude/Codex/Gemini CLI\n"+
+				"  babel status [--json]                              查看运行中代理状态、指标与 ROI\n"+
+				"  babel doctor [-serve addr] [-probe] [-json]        只读体检配置、凭据、缓存与代理状态\n"+
+				"  babel analyze [-f 文件|-glob 模式] [-json]          零 LLM 诊断 Token 构成与本地压缩潜力\n"+
 				"  babel -f prompt.md -gate -o prompt.babel.txt      默认 auto 策略编译并严格校验，原子写盘\n"+
-				"  babel -glob 'prompts/**/*.md' -out-dir dist -gate  递归批量编译目录并在任一失败时退出非零\n"+
-				"  babel -serve 127.0.0.1:8080 -profile myprof -dry-run  启动透明代理（会话覆盖配置，观察模式）\n"+
-				"  babel -proxy-status -serve 127.0.0.1:8080          查看代理实时健康状态、SLA 与 ROI 账本\n"+
-				"  babel -list-profiles [-json]                       列出所有已保存模型方案（支持 env:VAR 密钥引用）\n"+
-				"  babel -clear-cache                                 清空运行期磁盘与内存缓存\n\n全部参数:\n",
+				"  babel -glob 'prompts/**/*.md' -out-dir dist -gate  递归批量编译目录并在任一失败时退出非零\n\n运行 'babel --help' 查看全部子命令。\n\n兼容旧版编译参数:\n",
 			"Usage: babel [flags] [text]  |  babel <command> [args]\n\nCommon workflows:\n"+
 				"  babel init                                         Interactive or --yes setup wizard\n"+
 				"  babel serve [host:port] [--dry-run]                Start local transparent proxy & Web console\n"+
@@ -1719,8 +1716,9 @@ func printSubcommandHelp(topic string, stdout, stderr io.Writer) bool {
 			"Interactive or --yes setup wizard for upstreams, strategy preset, and compiler model.",
 			[][2]string{
 				{"--yes, -y", cliText("非交互模式，接受检测到的默认上游与预设", "Non-interactive mode accepting detected/official defaults")},
-				{"--preset <name>", cliText("策略预设：local_only | balanced", "Strategy preset: local_only | balanced")},
+				{"--preset <name>", cliText("策略预设：local_only | instant | balanced | custom", "Strategy preset: local_only | instant | balanced | custom")},
 				{"--serve <addr>", cliText("默认代理监听地址（默认 127.0.0.1:8080）", "Target proxy address (default 127.0.0.1:8080)")},
+				{"--profile <name>", cliText("要写入的配置方案名称（默认当前激活方案或 default）", "Profile name to update (default: active profile or \"default\")")},
 				{"--upstream-anthropic <url>", cliText("Anthropic 上游地址", "Anthropic upstream base URL")},
 				{"--upstream-openai <url>", cliText("OpenAI 上游地址", "OpenAI upstream base URL")},
 				{"--upstream-gemini <url>", cliText("Gemini 上游地址", "Gemini upstream base URL")},
@@ -1730,7 +1728,7 @@ func printSubcommandHelp(topic string, stdout, stderr io.Writer) bool {
 				{"--skip-probe", cliText("跳过编译器连通性探测", "Skip compiler connectivity probe")},
 				{"--json", cliText("以 JSON 格式输出结果", "Output machine-readable JSON")},
 			},
-			[]string{"babel init", "babel init --yes --preset local_only"},
+			[]string{"babel init", "babel init --yes --preset local_only", "babel init --yes --preset instant"},
 		)
 		return true
 	case "serve":
@@ -1883,13 +1881,14 @@ func printSubcommandHelp(topic string, stdout, stderr io.Writer) bool {
 		return true
 	case "analyze":
 		printTopic(
-			"babel analyze [-f file | -glob pattern] [-encoding enc] [-json]",
+			"babel analyze [-f file | -glob pattern] [-encoding enc] [-profile P] [-json]",
 			"零 LLM / 零密钥离线分析提示词 Token 构成、本地压缩潜力与推荐领域。",
 			"Zero-LLM offline analysis of token composition, lossless headroom, and domain packs.",
 			[][2]string{
 				{"-f <file>", cliText("分析指定文件", "Analyze a file")},
 				{"-glob <pattern>", cliText("批量分析匹配文件", "Analyze files matching glob")},
 				{"-encoding <enc>", cliText("计数编码：estimate | cl100k_base | o200k_base", "Token encoding: estimate | cl100k_base | o200k_base")},
+				{"-profile <name>", cliText("可选配置方案名称（继承编码与美元单价，无需 API Key）", "Optional profile name (inherits encoding and USD pricing; no API key required)")},
 				{"-json", cliText("输出 JSON 报告", "Output JSON report")},
 			},
 			[]string{"babel analyze -f prompt.md", "babel analyze -glob 'prompts/**/*.md' -json"},
@@ -1904,21 +1903,32 @@ func printSubcommandHelp(topic string, stdout, stderr io.Writer) bool {
 				{"print", cliText("仅打印服务单元内容，不写盘", "Print generated unit file without writing")},
 				{"install", cliText("写入用户级后台服务单元并给出启用命令", "Write user-level background service unit")},
 				{"uninstall", cliText("移除用户级后台服务单元", "Remove installed user-level service unit")},
+				{"-serve <addr>", cliText("服务监听地址（默认 127.0.0.1:8080；可设为 0.0.0.0:18080 开启局域网访问）", "Listen address (default 127.0.0.1:8080; use 0.0.0.0:18080 for LAN)")},
+				{"-profile <name>", cliText("默认使用的模型配置方案名称", "Optional default model profile name")},
+				{"-dry-run", cliText("以 Dry-Run 观察模式启动透明代理", "Start proxy in Dry-Run observation mode")},
+				{"-compile-budget <dur>", cliText("单请求编译预算（如 5s / 10s / off）", "Per-request compile budget (e.g. 5s / 10s / off)")},
+				{"-proxy-domains <list>", cliText("透明代理默认领域（auto / coding-agent / off）", "Default proxy domains (auto, coding-agent, or off)")},
+				{"-tool-result-keep <n>", cliText("历史工具输出保留最近未压缩轮次（0..20）", "Recent tool-result turns to keep uncompressed (0..20)")},
+				{"-upstream-* <url>", cliText("可选上游基址（-upstream-url / -openai / -anthropic / -gemini）", "Optional upstream base URL (-upstream-url / -openai / -anthropic / -gemini)")},
+				{"-os <target>", cliText("目标系统：darwin | linux | windows", "Target OS: darwin | linux | windows")},
+				{"-bin <path>", cliText("指定 babel 可执行文件路径", "Optional path to babel executable")},
+				{"-home <dir>", cliText("覆盖用户主目录路径", "Optional user home directory override")},
 			},
 			[]string{"babel service print", "babel service install -serve 127.0.0.1:8080 -profile main"},
 		)
 		return true
 	case "mcp":
 		printTopic(
-			"babel mcp [-profile P] [-strategy auto|local|local_fast|deep] [--stdio]",
+			"babel mcp [-profile P] [-strategy auto|local|local_fast|deep] [-timeout 60s] [--stdio]",
 			"以 stdio JSON-RPC 2.0 模式运行 MCP Server，向编程智能体暴露编译/分析/验证/状态工具。",
 			"Run the stdio JSON-RPC 2.0 MCP server exposing compile, analyze, validate, and proxy status tools.",
 			[][2]string{
 				{"-profile <name>", cliText("指定默认编译配置方案", "Default profile for MCP compile/validate calls")},
 				{"-strategy <mode>", cliText("编译策略：auto | local | local_fast | deep", "Compile strategy: auto | local | local_fast | deep")},
+				{"-timeout <dur>", cliText("单次工具调用默认超时上限（默认 60s，上限 10m）", "Default per-call timeout for MCP compile/validate tools (default 60s, max 10m)")},
 				{"--stdio", cliText("强制以 stdio 模式启动（跳过交互 TTY 引导提示）", "Force stdio mode even on interactive TTY")},
 			},
-			[]string{"babel mcp", "babel install --mcp --target claude"},
+			[]string{"babel mcp", "babel mcp -profile main -timeout 60s", "babel install --mcp --target claude"},
 		)
 		return true
 	case "completion":

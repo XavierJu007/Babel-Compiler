@@ -847,9 +847,9 @@ func recordCompileAuditHistory(req CompileReq, res CompileResp, compileErr error
 	now := time.Now()
 	origTok := res.Stats.OriginalTokens
 	compTok := res.Stats.CompiledTokens
-	savedTok := 0
+	candidateSavedTok := 0
 	if origTok > compTok && compTok > 0 {
-		savedTok = origTok - compTok
+		candidateSavedTok = origTok - compTok
 	}
 
 	decision := "kept_original"
@@ -865,12 +865,12 @@ func recordCompileAuditHistory(req CompileReq, res CompileResp, compileErr error
 		if reason == "" && len(res.Validation.Issues) > 0 {
 			reason = strings.Join(res.Validation.Issues, "；")
 		}
-	case res.Strategy == "local_fast" && savedTok > 0:
+	case res.Strategy == "local_fast" && candidateSavedTok > 0:
 		decision = "local_fast"
 		if reason == "" {
 			reason = "编译台本地无损压缩（<1ms）"
 		}
-	case savedTok > 0 && res.Compiled != req.Text && strings.TrimSpace(res.Compiled) != "":
+	case candidateSavedTok > 0 && res.Compiled != req.Text && strings.TrimSpace(res.Compiled) != "":
 		decision = "adopted"
 		if reason == "" {
 			reason = "编译与校验通过，已采用候选"
@@ -879,6 +879,22 @@ func recordCompileAuditHistory(req CompileReq, res CompileResp, compileErr error
 		if reason == "" {
 			reason = "原文未缩短或已保留原文"
 		}
+	}
+
+	savedTok := 0
+	ratio := res.Stats.CompressionRatio
+	switch decision {
+	case "adopted", "local_fast":
+		savedTok = candidateSavedTok
+	case "failed":
+		savedTok = 0
+		if origTok > 0 && compTok > 0 {
+			ratio = fmt.Sprintf("未采纳候选 %d→%d tok", origTok, compTok)
+		} else {
+			ratio = ""
+		}
+	default:
+		savedTok = 0
 	}
 
 	compiledText := res.Compiled
@@ -906,7 +922,7 @@ func recordCompileAuditHistory(req CompileReq, res CompileResp, compileErr error
 		CacheHit:            res.CacheHit,
 		Dialect:             firstNonEmpty(res.Dialect, req.Mode),
 		Domains:             domainsCopy,
-		Ratio:               res.Stats.CompressionRatio,
+		Ratio:               ratio,
 		Reason:              reason,
 		OriginalTokens:      origTok,
 		CompiledTokens:      compTok,

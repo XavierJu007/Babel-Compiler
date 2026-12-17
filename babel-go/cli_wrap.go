@@ -362,12 +362,18 @@ func buildWrapChildEnv(base []string, proxyURL string) []string {
 	}
 	hasOutboundProxy := false
 	var noProxyUpper, noProxyLower string
+	filtered := make([]string, 0, len(base))
 	for _, entry := range base {
 		eq := strings.IndexByte(entry, '=')
 		if eq <= 0 {
+			filtered = append(filtered, entry)
 			continue
 		}
 		key, val := entry[:eq], entry[eq+1:]
+		if strings.EqualFold(key, "BABEL_AUTH_TOKEN") {
+			continue
+		}
+		filtered = append(filtered, entry)
 		if (strings.EqualFold(key, "HTTP_PROXY") || strings.EqualFold(key, "HTTPS_PROXY") || strings.EqualFold(key, "ALL_PROXY")) && strings.TrimSpace(val) != "" {
 			hasOutboundProxy = true
 		}
@@ -384,7 +390,7 @@ func buildWrapChildEnv(base []string, proxyURL string) []string {
 			overrides["no_proxy"] = appendLoopbackNoProxy(firstNonEmpty(noProxyLower, noProxyUpper), proxyHost)
 		}
 	}
-	return mergeChildEnv(base, overrides)
+	return mergeChildEnv(filtered, overrides)
 }
 
 func sharesTerminalForegroundPGID(ttyPGID, selfPGID, childPGID int) bool {
@@ -698,7 +704,7 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if runErr != nil {
 		var exitErr *exec.ExitError
 		if errors.As(runErr, &exitErr) {
-			return exitErr.ExitCode()
+			return wrapExitCode(exitErr)
 		}
 		fmt.Fprintf(stderr, cliText("[Error] 启动子进程 %s 失败: %v\n", "[Error] Failed to launch %s: %v\n"), cmdArgs[0], runErr)
 		return 1

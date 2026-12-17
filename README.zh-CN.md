@@ -64,8 +64,8 @@ babel upgrade    # 一键自更新到最新版（或 babel --update）
 | macOS | 桌面版：`macos_arm64.dmg`（Apple Silicon）· `macos_amd64.dmg`（Intel）；命令行：`macos_*.tar.gz`；自签名 `6wyndoIin` |
 | Linux | `linux_amd64.tar.gz` · `linux_arm64.tar.gz` |
 
-1. **Windows：**运行 `babel.exe serve`（或 `babel.exe -app` 启动桌面控制台）。**macOS：**把 `Babel.app` 拖入「应用程序」，被拦截时执行 `xattr -cr /Applications/Babel.app`（命令行版：`xattr -cr ./babel`）。**Linux：**运行 `./babel serve`。
-2. Babel 会打开 Linear 风格控制台（可折叠 `[` 左侧导航栏、`Night`/`Dark`/`Light` 三套主题、`⌘K` 命令面板与 `?` 快捷键弹窗）。
+1. **Windows：**运行 `babel.exe serve --open`（或 `babel.exe -app` 启动并自动打开控制台；直接运行 `babel.exe serve` 仅打印地址而不自动拉起浏览器）。**macOS：**把 `Babel.app` 拖入「应用程序」，被拦截时执行 `xattr -cr /Applications/Babel.app`（命令行版：`xattr -cr ./babel`，随后运行 `./babel serve --open`）。**Linux：**运行 `./babel serve --open`（无桌面终端直接运行 `./babel serve`）。
+2. 打开 Linear 风格控制台（`Babel.app` 或 `--open` 会自动打开，否则访问终端打印的 `http://127.0.0.1:8080`；可折叠 `[` 左侧导航栏、`Night`/`Dark`/`Light` 三套主题、`⌘K` 命令面板与 `?` 快捷键弹窗）。
 3. 在「设置」（或 `babel init`）明确区分 **Role 1（协议上游路由）** 与 **Role 2（编译/校验模型）**：保存一个便宜的 OpenAI 兼容模型（或本地 Ollama）专门负责压缩与等义校验。
 
 <details>
@@ -100,7 +100,7 @@ go build -o bin/babel ./babel-go
 | Cline / Cherry Studio | Base URL 填 `http://127.0.0.1:8080/v1`（Anthropic 协议填 `http://127.0.0.1:8080`） |
 
 - `babel wrap` 会自动复用健康运行的 `127.0.0.1:8080`（自定义端口加 `-serve <host:port>`）、为环回注入 `NO_PROXY` 并正确转发非 TTY `SIGINT`。Cursor 的自定义 Base URL 经由云端发起，无法直连 `127.0.0.1`。
-- 零成本编译模型：本地 Ollama（`http://127.0.0.1:11434/v1/chat/completions`，Key `ollama`，模型 `qwen2.5:7b`），或选择 `local_only` 策略预设（`local_only` / `balanced` / `custom`）仅启用零 LLM 本地压缩。可在「透明代理」使用 **Dry-Run 实验**（`-dry-run` 或 `POST /api/dry-run/lab`）只测算不改写——`stop` 结束实验并进入 `passthrough` 纯透传，`enable_compression` 才切换为 `active` 实时压缩。
+- 零成本编译模型：本地 Ollama（`http://127.0.0.1:11434/v1/chat/completions`，Key `ollama`，模型 `qwen2.5:7b`），或按需选择策略预设（`local_only` / `instant` / `balanced` / `custom`）——`local_only` 严格无损零 LLM 压缩，`instant` 以 `250ms` 预算走缓存/本地快路径并后台异步预热。可在「透明代理」使用 **Dry-Run 实验**（`-dry-run` 或 `POST /api/dry-run/lab`）只测算不改写——`stop` 结束实验并进入 `passthrough` 纯透传，`enable_compression` 才切换为 `active` 实时压缩。
 - 用 `babel doctor -json`（自定义端口加 `-serve <host:port>`）一键体检（先校验本机 HMAC 实例证明再探测 `/api/*` 鉴权），或使用控制台 3 项解耦测试（`/api/test/upstream`、`/api/test/compiler`、`/api/test/proxy`）。控制台「透明代理」含实时日志、分阶段 Request Inspector 与独立的 Session/Ledger 统计口径，「历史记录」（`GET/DELETE /api/history`）跨重启持久化 30 天脱敏审计，「节省看板」与成本账本（`GET /api/ledger`）分别呈现实际代理节省、编译台文本缩减、Dry-Run 潜在节省与净美元 ROI（带鉴权隔离弱 ETag `304` 缓存）。
 
 首次请求常原文透传并在后台编译，重复出现后开始压缩。即使不配编译模型，`<1ms` 确定性本地压实与重复引用去重也会自动瘦身历史 `tool_result`（`local_only` / `tool_result_distill=off` 严格保持无损）；若启用有损历史工具输出摘要（`epoch` / `aggressive`），则会优先保留首尾与异常诊断并折叠重复/中间片段（grep/rg、Rust/Clippy、ESLint/tsc、pytest/go test/cargo test/jest/vitest、`git diff`、Python/JS/Go 栈帧、JSON 数组与 NDJSON、Markdown 与列对齐表格）。

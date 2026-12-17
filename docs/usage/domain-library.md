@@ -12,11 +12,12 @@
 | `application-security` | 3 | 安全词典示例：授权、证据状态、操作范围与副作用 |
 | `api-contract` | 3 | API 词典示例：接口契约字面量、幂等与重试、字段存在性与空值 |
 | `concurrency` | 2 | 并发词典示例：原子条件更新、操作顺序与终止 |
+| `coding-agent` | 5 | 编程 Agent 与工具治理示例：修改前先读调用方与测试、改动严格限定范围且保留既有注释、高危命令与不可逆操作需明确确认、改后实测并仅报告可观测结果、密钥防泄漏与工具调用契约约束 |
 
-共四个领域、12 个词条，内置内容见 [domains_builtin.json](../../babel-go/domains_builtin.json)。
+共五个领域、17 个词条，内置内容见 [domains_builtin.json](../../babel-go/domains_builtin.json)。
 
-- `common` 自动加入，不需要手动填写；未选择领域时只使用它。
-- 多个领域可同时选择，工具会额外加入 `common`。
+- `common` 自动加入，不需要手动填写；直接 CLI / `/api/compile` 未选择领域时只使用 `common`（也可显式传 `-domains auto` 按触发词启发式自动匹配）。
+- 多个领域可同时选择，工具会额外加入 `common`。透明代理服务默认开启 `BABEL_PROXY_DOMAINS=auto`（按文本触发词自动匹配领域，传 `X-Babel-Domains: off` 或 `-proxy-domains off` 可关闭自动匹配、仅保留 `common`）。
 
 公共语义规则始终参与编译，包括不新造私有码本、保留条件与模态、保护技术字面量。编辑领域不会移除这层规则。旧接口的特殊兼容行为见第 7 节。
 
@@ -33,6 +34,9 @@
 
 # 使用并发领域
 ./bin/babel -domains concurrency -f concurrency.md
+
+# 按文本触发词启发式自动匹配领域（包含 coding-agent 等）
+./bin/babel -domains auto -f agent.md
 ```
 
 `-gate` 要求本次检查通过，否则返回错误；它不表示已经完成独立盲读或跨模型验收。
@@ -54,7 +58,7 @@ curl http://127.0.0.1:8080/api/compile \
 X-Babel-Domains: application-security,api-contract
 ```
 
-名称以逗号分隔，适用于 OpenAI、Anthropic 与 Gemini 代理入口。未知领域返回明确错误；未选择时只使用 `common`。
+名称以逗号分隔，适用于 OpenAI、Anthropic 与 Gemini 代理入口，支持特殊值 `auto`（按词条触发词启发式自动匹配领域）与 `off`（仅使用 `common`）。未知领域返回明确错误；透明代理服务默认按 `BABEL_PROXY_DOMAINS=auto`（或 `-proxy-domains auto`）运行，省略该请求头时会按服务端默认配置自动匹配，传 `X-Babel-Domains: off` 可显式关闭额外领域。
 
 所有入口使用固定的 `mixed` 表达规则，优先把句子展开压成紧凑关系行。原文语言、英语、缩写和公共符号可以混用，不需要给消费模型附加词典。透明代理压缩 OpenAI 的 `system` / `user`、Anthropic 顶层 `system` 与 `user`、Gemini 的 `systemInstruction` 与 `contents` 文本，以及工具和参数 schema 的描述；候选只替换对应文本字段，不改变角色或工具结构。具体范围见[代理使用](validation.md#4-代理使用)，选择领域不会扩大范围。自解释不要求完整自然语言句子；原任务的回答语言和格式要求仍须保留，代理直接透传模型响应，不额外回译。
 
@@ -170,7 +174,7 @@ curl http://127.0.0.1:8080/api/domains \
 ## 6. 哪些词条会进入编译请求
 
 选择领域后，编译器按词条的术语、别名、触发词及已有符号与当前文本的匹配情况挑选资料。
-没有匹配的词条不注入；英文单词匹配考虑边界，例如 `or` 不会命中 `order`。当前实现没有语义检索或自动推断整个业务领域。
+没有匹配的词条不注入；英文单词匹配考虑边界，例如 `or` 不会命中 `order`。`-domains auto` / `X-Babel-Domains: auto`（透明代理默认 `BABEL_PROXY_DOMAINS=auto`）基于词条术语、别名和触发词执行确定性启发式匹配（`suggestDomainsForText`），不包含向量嵌入或语义检索。
 
 每次最多选取 **8 个词条、6000 字符的领域资料**，这是资料预算，不是目标模型 token 预算。
 词条过长或达到预算时会跳过，公共语义规则仍保留。需要稳定应用的要求应直接写在原文中，不应只放在可能未匹配的词条里。

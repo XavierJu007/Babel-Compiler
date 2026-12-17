@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1998,5 +1999,180 @@ func TestCLIEnglishModeNoChineseLeaksAcrossSubcommands(t *testing.T) {
 	}
 	if containsHanRune(stdout.String() + stderr.String()) {
 		t.Fatalf("mcp TTY guidance leaked Chinese under --lang en:\n%s", stderr.String())
+	}
+}
+
+func TestCLIHelpParityAndScopedCompletions(t *testing.T) {
+	isolateDomainIntegration(t)
+
+	// 1. init / install / uninstall --help must match `babel help <cmd>` verbatim in both languages.
+	for _, lang := range []string{"zh", "en"} {
+		for _, cmd := range []string{"init", "install", "uninstall"} {
+			var helpOut, helpErr, flagOut, flagErr bytes.Buffer
+			if code := runCLI([]string{"--lang", lang, "help", cmd}, strings.NewReader(""), true, &helpOut, &helpErr); code != 0 || helpErr.Len() != 0 {
+				t.Fatalf("babel --lang %s help %s failed: code=%d stderr=%q", lang, cmd, code, helpErr.String())
+			}
+			if code := runCLI([]string{"--lang", lang, cmd, "--help"}, strings.NewReader(""), true, &flagOut, &flagErr); code != 0 || flagErr.Len() != 0 {
+				t.Fatalf("babel --lang %s %s --help failed: code=%d stderr=%q", lang, cmd, code, flagErr.String())
+			}
+			if helpOut.String() != flagOut.String() {
+				t.Fatalf("help drift for %s (--lang %s):\n--- help ---\n%s\n--- --help ---\n%s", cmd, lang, helpOut.String(), flagOut.String())
+			}
+		}
+	}
+
+	// 2. Specific live flags and presets in subcommand help.
+	helpChecks := []struct {
+		args  []string
+		wants []string
+	}{
+		{[]string{"--lang", "en", "help", "init"}, []string{"instant", "--profile"}},
+		{[]string{"--lang", "zh", "init", "--help"}, []string{"instant", "--profile"}},
+		{[]string{"--lang", "en", "help", "analyze"}, []string{"-profile"}},
+		{[]string{"--lang", "en", "help", "mcp"}, []string{"-timeout"}},
+		{[]string{"--lang", "en", "help", "service"}, []string{"-serve", "-profile", "-dry-run", "-os", "-bin", "-home"}},
+	}
+	for _, tc := range helpChecks {
+		var stdout, stderr bytes.Buffer
+		if code := runCLI(tc.args, strings.NewReader(""), true, &stdout, &stderr); code != 0 {
+			t.Fatalf("%v failed: code=%d stderr=%q", tc.args, code, stderr.String())
+		}
+		for _, want := range tc.wants {
+			if !strings.Contains(stdout.String(), want) {
+				t.Fatalf("%v missing %q in output:\n%s", tc.args, want, stdout.String())
+			}
+		}
+	}
+
+	// 3. Legacy ZH fs.Usage synced with EN v2.3.0 workflows.
+	{
+		var stdout, stderr bytes.Buffer
+		if code := runCLI([]string{"--lang", "zh", "-f", "x", "-h"}, strings.NewReader(""), true, &stdout, &stderr); code != 0 {
+			t.Fatalf("legacy ZH -h exit=%d; want 0", code)
+		}
+		usage := stderr.String()
+		for _, want := range []string{"babel init", "babel serve", "babel status", "babel --help"} {
+			if !strings.Contains(usage, want) {
+				t.Fatalf("legacy ZH fs.Usage missing %q:\n%s", want, usage)
+			}
+		}
+		if strings.Contains(usage, "生成或安装本机环回用户级后台服务单元") {
+			t.Fatalf("legacy ZH fs.Usage still contains stale pre-v2.3.0 loopback-only service text")
+		}
+	}
+
+	// 4. Shell completions: root scoping, fish subcommand flags, bash/zsh global flag handling, PowerShell help & actions.
+	bashScript, err := renderCLICompletion("bash")
+	if err != nil {
+		t.Fatalf("render bash: %v", err)
+	}
+	zshScript, err := renderCLICompletion("zsh")
+	if err != nil {
+		t.Fatalf("render zsh: %v", err)
+	}
+	fishScript, err := renderCLICompletion("fish")
+	if err != nil {
+		t.Fatalf("render fish: %v", err)
+	}
+	psScript, err := renderCLICompletion("powershell")
+	if err != nil {
+		t.Fatalf("render powershell: %v", err)
+	}
+
+	// Subcommand-only flags must NOT appear in root legacy flag lists.
+	for _, rootOnlyDisallowed := range []string{"-encoding", "-timeout", "-os", "-bin", "-home"} {
+		// In zsh: flags=(...) line defines root flags.
+		for _, line := range strings.Split(zshScript, "\n") {
+			if strings.Contains(line, "flags=(") && strings.Contains(line, " "+rootOnlyDisallowed) {
+				t.Fatalf("zsh root flags unexpectedly contain subcommand-only flag %q: %s", rootOnlyDisallowed, line)
+			}
+		}
+		// In fish: __fish_use_subcommand lines define root legacy flags.
+		fishNeedle := " -o " + strings.TrimPrefix(rootOnlyDisallowed, "-")
+		for _, line := range strings.Split(fishScript, "\n") {
+			if strings.Contains(line, "__fish_use_subcommand") && strings.Contains(line, fishNeedle) {
+				t.Fatalf("fish root flags unexpectedly contain subcommand-only flag %q: %s", rootOnlyDisallowed, line)
+			}
+		}
+		// In PowerShell: $legacyFlags = @(...) defines root legacy flags.
+		for _, line := range strings.Split(psScript, "\n") {
+			if strings.Contains(line, "$legacyFlags = @(") && strings.Contains(line, "'"+rootOnlyDisallowed+"'") {
+				t.Fatalf("powershell root legacyFlags unexpectedly contain subcommand-only flag %q", rootOnlyDisallowed)
+			}
+		}
+	}
+
+	for _, want := range []string{
+		"--lang=*|--config=*",
+		"help) COMPREPLY=( $(compgen -W \"",
+		" compile\"",
+		"set) COMPREPLY=",
+		"mcp) COMPREPLY=( $(compgen -W \"-profile -strategy -timeout --stdio\"",
+	} {
+		if !strings.Contains(bashScript, want) {
+			t.Fatalf("bash completion missing %q", want)
+		}
+	}
+	for _, want := range []string{
+		"while (( i < CURRENT ))",
+		"--lang=*|--config=*",
+		"mcp) _values 'flags' -profile -strategy -timeout --stdio",
+		"analyze) _values 'flags' -f -glob -encoding -profile -json",
+	} {
+		if !strings.Contains(zshScript, want) {
+			t.Fatalf("zsh completion missing %q", want)
+		}
+	}
+	for _, want := range []string{
+		"complete -c babel -l lang -x -a 'zh en'",
+		"complete -c babel -l config -r -F",
+		"__fish_seen_subcommand_from serve",
+		"__fish_seen_subcommand_from init",
+		"__fish_seen_subcommand_from install",
+		"__fish_seen_subcommand_from uninstall",
+		"__fish_seen_subcommand_from upgrade update",
+		"__fish_seen_subcommand_from status",
+		"__fish_seen_subcommand_from doctor",
+		"__fish_seen_subcommand_from analyze",
+		"__fish_seen_subcommand_from mcp",
+		"__fish_seen_subcommand_from wrap",
+		"__fish_seen_subcommand_from version",
+		"__fish_seen_subcommand_from service",
+		"__fish_seen_subcommand_from config; and __fish_seen_subcommand_from set",
+	} {
+		if !strings.Contains(fishScript, want) {
+			t.Fatalf("fish completion missing %q", want)
+		}
+	}
+	for _, want := range []string{
+		"'help'",
+		"'wrap'",
+		"$actionMap",
+		"'config:set'",
+		"'service:print'",
+		"'-timeout'",
+		"'--profile'",
+	} {
+		if !strings.Contains(psScript, want) {
+			t.Fatalf("powershell completion missing %q", want)
+		}
+	}
+
+	// 5. Syntax-check generated bash & zsh scripts with real shell parsers when available.
+	for _, sh := range []struct {
+		bin    string
+		script string
+	}{
+		{"bash", bashScript},
+		{"zsh", zshScript},
+	} {
+		if _, lookErr := exec.LookPath(sh.bin); lookErr != nil {
+			continue
+		}
+		cmd := exec.Command(sh.bin, "-n")
+		cmd.Stdin = strings.NewReader(sh.script)
+		if out, runErr := cmd.CombinedOutput(); runErr != nil {
+			t.Fatalf("%s -n failed on generated completion: %v\n%s", sh.bin, runErr, string(out))
+		}
 	}
 }

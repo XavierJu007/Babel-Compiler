@@ -4,7 +4,7 @@ Babel 透明代理像一个本地中间人：你的客户端（Claude Code、Cod
 
 ```mermaid
 flowchart LR
-    C["你的客户端<br/>(自带上游 API Key)"] -->|"OPENAI_BASE_URL / ANTHROPIC_BASE_URL / GOOGLE_GEMINI_BASE_URL"| B["Babel 本机代理<br/>127.0.0.1:8080 (或 15678)"]
+    C["你的客户端<br/>(自带上游 API Key)"] -->|"OPENAI_BASE_URL / ANTHROPIC_BASE_URL / GOOGLE_GEMINI_BASE_URL"| B["Babel 本机代理<br/>127.0.0.1:8080 (或自定义端口)"]
     B -->|"编译模型 ≠ 上游<br/>调用便宜模型压缩与校验"| M["编译/校验模型<br/>(设置页里的请求 URL)"]
     B -->|"仅替换通过校验且更短的文本<br/>原样透传你的 Key 与 model"| U["你的真实上游<br/>(OpenAI / Anthropic / Gemini / 中转站)"]
 ```
@@ -29,17 +29,19 @@ flowchart LR
 下载对应系统的 Release 程序包（或从源码 `go build -o bin/babel ./babel-go`）后运行：
 
 ```bash
-# 默认在 127.0.0.1:8080–8099 自动选可用端口，并打印 Web 控制台地址
-./babel
+# 默认在 127.0.0.1:8080 启动本地透明代理并打印 Web 控制台地址（加 --open 自动打开浏览器）
+babel serve
+babel serve --open
 
 # 手动指定本机端口（例如 15678）
-./babel -serve 127.0.0.1:15678
+babel serve 127.0.0.1:15678
+# 等价旧参数：./babel -serve 127.0.0.1:15678
 
 # 局域网访问 / 无桌面 Linux 终端（自动列出可直接打开的局域网 IP 地址）
-./babel -serve 0.0.0.0:18080
+babel serve 0.0.0.0:18080
 # 或简写端口 / 快捷开关：
-./babel -serve :18080
-./babel -lan
+babel serve :18080
+babel serve --lan
 ```
 
 打开终端输出里的 Web 控制台地址（下文均以 `<babel>` 代指 `http://127.0.0.1:8080`、`http://127.0.0.1:15678` 或局域网地址 `http://<局域网IP>:18080`）。

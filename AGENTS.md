@@ -96,7 +96,7 @@ babel -profile main \
 - **Always set `-upstream-openai` for OpenAI-protocol clients** (or `-upstream-url` as a shared default). Babel **never** falls back to the compiler model's address; if no OpenAI upstream is configured (and no `X-Upstream-BaseURL` override is sent), OpenAI requests explicitly fail with HTTP 400.
 - API key: `env:VAR_NAME` keeps the key out of the config file, but that variable must also be set wherever Babel runs. A plain key also works and is stored in `~/.babel_config.json`. Let the user choose. Never print or echo the key.
 - `-save-config` only updates the flags you pass; other saved fields are kept. Saved changes apply to a running Babel immediately, no restart needed.
-- Strategy presets (in 「设置」 or `POST /api/config` `strategy_preset`): `local_only` (`<1ms` deterministic local + tool-result compaction, zero compiler LLM calls and bypasses LLM compile cache), `balanced` (recommended default: local fast path + async warmup + cache reuse + prompt-cache prefix protection + `auto_repair_literals` + `tool_result_distill=epoch`), or `custom` (retains manual fine-grained policy). Explicit `BABEL_PROXY_*` env vars and CLI flags override saved presets; Settings displays `configured_preset`, `effective_policy`, and `override_sources`.
+- Strategy presets (in 「设置」 or `POST /api/config` `strategy_preset`): `local_only` (`<1ms` strictly lossless deterministic local + tool-result compaction with `tool_result_distill=off`, zero compiler LLM calls and bypasses LLM compile cache), `instant` (non-blocking `250ms` compile budget: cache/local fast path + async warmup + `auto_repair_literals` + `tool_result_distill=epoch`), `balanced` (recommended default: local fast path + async warmup + cache reuse + prompt-cache prefix protection + `auto_repair_literals` + `tool_result_distill=epoch`), or `custom` (retains manual fine-grained policy). Explicit `BABEL_PROXY_*` env vars and CLI flags override saved presets; Settings displays `configured_preset`, `effective_policy`, and `override_sources`.
 - Optional failover: `-fallback-profile <name>` specifies a saved profile to use automatically when the primary compiler overflows, hits 429, or trips its circuit breaker.
 - Optional connectivity test for the compiler model: `babel -profile main -probe`.
 
@@ -215,8 +215,9 @@ The first request often shows 「原文透传」 (passed through unchanged). Tha
 
 ## 8. Undo
 
-- Remove the base-URL variable: `unset ANTHROPIC_BASE_URL` (PowerShell: `Remove-Item Env:ANTHROPIC_BASE_URL` and `[Environment]::SetEnvironmentVariable("ANTHROPIC_BASE_URL", $null, "User")`), and delete any line you added to a shell profile.
-- Stop Babel (Ctrl+C, the power button in the web console, or `babel service uninstall`).
+- If you wired coding agents via `babel install`, run `babel uninstall` (or `babel uninstall --keep-cli` to keep the `babel` binary while restoring all backed-up relay/upstream configs and stripping Babel marker blocks).
+- If you set environment variables manually, remove them: `unset ANTHROPIC_BASE_URL` (PowerShell: `Remove-Item Env:ANTHROPIC_BASE_URL` and `[Environment]::SetEnvironmentVariable("ANTHROPIC_BASE_URL", $null, "User")`), and delete any line you added to a shell profile.
+- Stop Babel (`babel daemon stop all`, Ctrl+C, the power button in the web console, or `babel service uninstall`).
 - The client then talks directly to its upstream again.
 
 ---

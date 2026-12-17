@@ -124,7 +124,7 @@ node --test babel-go/ui.test.cjs
 
 清理不能跨越浏览器同源边界：过去在其他主机别名或端口存储的备份不在本次页面的访问范围内。服务端配置仍需要保存编译密钥；配置与候选缓存文件加入 Git 忽略列表，减少误提交。这次不是密钥保险库改造，也没有声称发现了可利用的 UI XSS。
 
-实现与回归：[index.html](../../babel-go/index.html)、[ui.test.cjs](../../babel-go/ui.test.cjs)。
+实现与回归：历史单页前端 `babel-go/index.html`、`babel-go/ui.test.cjs`（现已迁移至 React 19 控制台 [web/](../../web/) 与 [babel-go/web_assets_test.go](../../babel-go/web_assets_test.go)）。
 
 ### 7. 模型与非流式上游响应缺少内存边界
 

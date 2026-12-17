@@ -169,51 +169,6 @@ func detectInstalledAgents(ctx installContext) []initDetectedAgent {
 	return detected
 }
 
-func printInitUsage(w io.Writer) {
-	fmt.Fprint(w, cliText(
-		`用法: babel init [选项]
-
-引导式（或 --yes 零交互）初始化 Babel 透明代理配置：自动检测现有中转站环境变量、本地 Ollama 与已安装编程 Agent，
-安全保存上游地址与策略预设到配置文件（默认 ~/.babel_config.json，0600 原子写入）。
-
-选项:
-  --yes, -y                     非交互零配置模式（自动采用检测到的中转站或官方默认上游）
-  --preset <local_only|balanced> 压缩策略预设（配置编译模型时默认 balanced，否则默认 local_only）
-  --serve <addr>                目标代理监听地址（默认 127.0.0.1:8080）
-  --profile <name>              要写入的配置方案名称（默认当前激活方案或 default）
-  --upstream-anthropic <url>    Anthropic 上游基址（默认自动保留中转站或 https://api.anthropic.com）
-  --upstream-openai <url>       OpenAI 上游基址（默认自动保留中转站或 https://api.openai.com/v1）
-  --upstream-gemini <url>       Gemini 上游基址（默认自动保留中转站或 https://generativelanguage.googleapis.com）
-  --compiler-url <url>          可选：编译模型 OpenAI 兼容请求 URL
-  --compiler-model <model>      可选：编译模型名称（如 deepseek-chat / gpt-4o-mini / qwen2.5:7b）
-  --compiler-key <key|env:VAR>  可选：编译模型 API Key 或 env:VAR_NAME 引用（绝不回显明文）
-  --skip-probe                  跳过编译模型连通性探测
-  --json                        以 JSON 格式输出结果
-  -h, --help                    显示帮助信息
-`,
-		`Usage: babel init [options]
-
-Interactive (or zero-config --yes) setup wizard for Babel: auto-detects relay env vars (ignoring loopback self-loops),
-local Ollama, and installed coding agents, then atomically saves configuration (0600) to the resolved config path.
-
-Options:
-  --yes, -y                     Non-interactive zero-config mode
-  --preset <local_only|balanced> Strategy preset (defaults to balanced if compiler configured, else local_only)
-  --serve <addr>                Target local proxy address (default: 127.0.0.1:8080)
-  --profile <name>              Profile name to update (default: active profile or "default")
-  --upstream-anthropic <url>    Anthropic upstream base URL
-  --upstream-openai <url>       OpenAI upstream base URL
-  --upstream-gemini <url>       Gemini upstream base URL
-  --compiler-url <url>          Optional compiler OpenAI-compatible Chat Completions URL
-  --compiler-model <model>      Optional compiler model name (e.g. deepseek-chat, gpt-4o-mini, qwen2.5:7b)
-  --compiler-key <key|env:VAR>  Optional compiler API key or env:VAR_NAME reference (never printed)
-  --skip-probe                  Skip compiler connectivity probe
-  --json                        Emit structured JSON to stdout
-  -h, --help                    Show help
-`,
-	))
-}
-
 func resolveUpstreamDefault(flagVal, envVal, savedVal, officialDefault, serveAddr string) (resolved string, preservedFrom string) {
 	if v := strings.TrimSpace(flagVal); v != "" {
 		return v, ""
@@ -428,17 +383,18 @@ func runInitInteractivePrompts(
 func runInitCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	for _, a := range args {
 		if a == "-h" || a == "--help" || a == "-help" {
-			printInitUsage(stdout)
+			printSubcommandHelp("init", stdout, stderr)
 			return 0
 		}
 	}
 
 	fs := flag.NewFlagSet("babel init", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {}
 
 	yesFlag := fs.Bool("yes", false, "non-interactive zero-config")
 	fs.BoolVar(yesFlag, "y", false, "non-interactive zero-config")
-	presetFlag := fs.String("preset", "", "local_only | balanced")
+	presetFlag := fs.String("preset", "", "local_only | instant | balanced | custom")
 	serveFlag := fs.String("serve", "", "target Babel serve address")
 	profileFlag := fs.String("profile", "", "profile name")
 	upstreamAnthropicFlag := fs.String("upstream-anthropic", "", "Anthropic upstream URL")
@@ -452,7 +408,7 @@ func runInitCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) in
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			printInitUsage(stdout)
+			printSubcommandHelp("init", stdout, stderr)
 			return 0
 		}
 		return 2

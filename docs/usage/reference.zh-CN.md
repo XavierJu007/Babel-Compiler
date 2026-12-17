@@ -8,13 +8,37 @@
 
 ## 命令行与 API
 
-在解压目录运行以下命令；Windows 将 `./babel` 换成 `.\babel.exe`。用 `./babel -version` 查看版本。
+### 子命令优先 CLI（`v2.3.0`）与全局参数
+
+直接运行 `babel`（解压目录用 `./babel`，Windows 用 `.\babel.exe`）会打印分组帮助并退出 `0`。全局参数可放在任意子命令之前：`--config <路径>`（`BABEL_CONFIG`）、`--lang <zh|en>`（`BABEL_LANG`）、`--color` / `--no-color`（`NO_COLOR` / `FORCE_COLOR`）、`--update`、`--version`（`-V`）与 `--help`（`-h`）。
+
+```bash
+# 首次初始化、启动本地透明代理与可逆接入编程 Agent
+babel init [--yes] [--preset local_only|instant|balanced|custom] [--profile main]
+babel serve [127.0.0.1:8080] [--open] [--lan] [--dry-run] [--passthrough] [--preset balanced]
+babel install [--target auto|all|claude,codex,gemini,opencode,shell,cursor] [--mcp] [--print-config claude]
+babel uninstall [--target all] [--keep-cli]
+
+# 状态查看、守护进程管理、配置/缓存操作、自更新与帮助
+babel status [-serve 127.0.0.1:8080] [--json]
+babel daemon [list | stop <pid|addr|all>] [--json]
+babel config <show|path|set|profiles|domains> [flags]
+babel cache <stats|clear> [--json]
+babel upgrade [--check] [--force] [--no-refresh]      # 别名：babel update、babel --update
+babel version [--json]
+babel help [command]                                  # 如 babel help serve、babel help compile
+babel completion <bash|zsh|fish|powershell>
+```
+
+### 兼容旧版单横杠参数与专项子命令
+
+全部旧版单横杠参数（`-serve`、`-lan`、`-app`、`-list-profiles`、`-clear-cache`、`-proxy-status`、`-completion`、`-version` 及直接编译参数）均继续完整兼容：
 
 ```bash
 # 本地无损极速压缩（<1ms，零 LLM 调用）+ JSON 输出
 ./babel -strategy local -json -f payload.json
 
-# 查看已保存方案（密钥脱敏）或清空运行期缓存
+# 查看已保存方案（密钥脱敏）或清空运行期缓存（新版等价命令：babel config profiles、babel cache clear）
 ./babel -list-profiles
 ./babel -clear-cache
 
@@ -43,7 +67,7 @@
 ./babel analyze -glob 'prompts/**/*.md' -json
 ./babel -f agent.md -domains auto -gate
 
-# 原生 stdio JSON-RPC 2.0 MCP Server（-strategy auto|local|local_fast|deep，-timeout 60s..10m；
+# 原生 stdio JSON-RPC 2.0 MCP Server（-strategy auto|local|local_fast|deep，-timeout 默认 60s，上限 10m；
 # babel_compile / babel_validate 完整支持 local_fast、blind、reader_profile、audit_profile、
 # auto_repair_literals、required_keywords、parallel_chunks、no_cache、disable_thinking、reasoning_effort、timeout_sec）
 ./babel mcp -profile deepseek -strategy auto -timeout 60s
@@ -58,7 +82,7 @@
 # 递归批量编译（支持 -diff 输出统一对照到 stderr，以及 Shell 自动补全：bash | zsh | fish | powershell）
 ./babel -glob 'prompts/**/*.md' -out-dir dist/prompts -gate -json
 ./babel -f prompt.md -diff > prompt.babel.txt
-./babel -completion fish
+./babel completion fish
 ```
 
 通过 CLI 直接带参数启动透明代理（会话级覆盖方案、按协议分流上游、Dry-Run 与编译预算；亦可用 `-lan` 快捷开启 `0.0.0.0:8080–8099` 局域网监听，或通过 `BABEL_SERVE_ADDR` 设置服务端与 `doctor`/`-proxy-status` 默认监听地址），并随时查看运行状态与真实净 ROI（支持 Web 顶栏「停止服务」或 `POST /api/shutdown` 优雅退出）：
@@ -93,9 +117,9 @@ Homebrew（macOS/Linux）与 Scoop（Windows）打包清单位于 [packaging/](.
 
 **编译使用已保存方案，最终执行使用请求体中的 `model`。** 上游 Key 必须由调用方提供，代理不会借用编译 Key。所有协议（OpenAI、Anthropic、Gemini）均须显式配置上游（`upstream_openai` / `upstream_anthropic` / `upstream_gemini`、`upstream_url` 或 `X-Upstream-BaseURL`）；缺失时直接返回 HTTP 400，绝不回退到编译模型地址。
 
-代理只替换对应文本字段，保留消息角色、工具结构、查询参数与业务请求头；模型响应（含长 SSE 流）直接透传，不额外回译。Tier-0.5 确定性结构无损压缩（<1ms、零 LLM 成本：ANSI CSI/OSC 清理与 `\r` 进度行折叠、代码块外多行及内嵌 JSON 无损紧凑化、测试装饰横幅缩短、宽对齐列空格折叠、连续重复日志行折叠、XML 包装紧凑化、Markdown 列表/表格压缩、未加锁 Schema 样板元数据剪枝（含空 `description`/`examples`/`$comment`/`required` 与 `deprecated:false`，同时保留 `$schema` 与非空 `$comment`）且在 Dry-Run 下完整测算可省收益，以及与 `babel analyze` 对齐的字面量主导预检短路）支持对历史轮次工具输出（`-compress-tool-results`，可通过 `-tool-result-keep` 调整保留最近轮次，默认 2）及工具 Schema 瘦身，同时严格遵循跨段 Prompt Cache 前缀顺序（含 Anthropic `tools -> system -> messages` 断点保护 `skip_cache_control=true`）。跨全部四种协议，Babel 还提供 `<1ms` 确定性跨轮次重复 `tool_result` / `tool` / `function_call_output` / `functionResponse` 消除（严格在 `keep_recent` 与缓存保护前缀之外执行，始终完整保留最新一份副本，较早重复副本在净省 `>= 80` 字节且 Token 严格减少时替换为指向较新轮次的紧凑引用），并支持通过 `BABEL_PROXY_TOOL_RESULT_DISTILL` / `X-Babel-Tool-Result-Distill` 或 `POST /api/logs` `action="update_policy"` 的 `tool_result_distill` 启用 `off` / `epoch` / `aggressive` 结构化蒸馏（含逐行 NDJSON/JSONL 折叠并保留首尾、唯一结构与异常记录，JS/TS 与 Go 栈帧折叠、编译器诊断去重以及构建/测试日志折叠）。配合持久化校验缓存（`valcache-v1`）、内置 `coding-agent` 领域包与服务端默认 `auto` 领域路由（`-proxy-domains` / `X-Babel-Domains`）以及含章节 hint 指纹的分块缓存。响应诊断头（`X-Babel-Original-Tokens`、`X-Babel-Saved-Tokens`）与真实成本闭环通过 `GET /healthz`、`GET /api/logs`、`GET /api/ledger`、`-proxy-status` 与 Web 看板输出 `net_saved_tokens`、`upstream_cached_tokens`、分角色/分协议节省归因（`system`/`tools`/`tool_result`/`user`）与基于实际模型/方案单价快照估算的 `net_saved_usd` / `roi_multiple`（区分 `session_roi` 与 `ledger_roi` 统计口径、计量覆盖率，并提供「诊断潜力」预分析 `/api/analyze`、一键 USD 费率预设、安全逐行 diff 对照视图与脱敏 JSON/CSV 会话账单导出）。同时支持 **策略预设**（`POST /api/config` `strategy_preset`：`local_only` / `balanced` / `custom`，透明暴露 `configured_preset`、`effective_policy` 与 `override_sources`）、**三项解耦诊断接口**（`POST /api/test/upstream`、`POST /api/test/compiler` 及返回 `partial`/`passed`/`failed`/`not_tested` 分级状态的 `POST /api/test/proxy`）、**Dry-Run 实验**（`GET`/`POST /api/dry-run/lab`：`start`→`dry_run`、`stop`→`passthrough`、`enable_compression`→`active`、`reset`）、`X-Babel-Dry-Run: true`、`X-Babel-Bypass: 1`、`X-Babel-Compile-Budget`、`X-Babel-Skip-Cache-Control`、`X-Babel-Compress-Tool-Results`、`X-Babel-Auto-Repair-Literals`、`X-Babel-Compress-Tool-Descriptions`、`X-Babel-Tool-Result-Distill`、运行时清空缓存与 `POST /api/shutdown` 优雅退出。
+代理只替换对应文本字段，保留消息角色、工具结构、查询参数与业务请求头；模型响应（含长 SSE 流）直接透传，不额外回译。Tier-0.5 确定性结构无损压缩（<1ms、零 LLM 成本：ANSI CSI/OSC 清理与 `\r` 进度行折叠、代码块外多行及内嵌 JSON 无损紧凑化、测试装饰横幅缩短、宽对齐列空格折叠、连续重复日志行折叠、XML 包装紧凑化、Markdown 列表/表格压缩、未加锁 Schema 样板元数据剪枝（含空 `description`/`examples`/`$comment`/`required` 与 `deprecated:false`，同时保留 `$schema` 与非空 `$comment`）且在 Dry-Run 下完整测算可省收益，以及与 `babel analyze` 对齐的字面量主导预检短路）支持对历史轮次工具输出（`-compress-tool-results`，可通过 `-tool-result-keep` 调整保留最近轮次，默认 2）及工具 Schema 瘦身，同时严格遵循跨段 Prompt Cache 前缀顺序（含 Anthropic `tools -> system -> messages` 断点保护 `skip_cache_control=true`）。跨全部四种协议，Babel 还提供 `<1ms` 确定性跨轮次重复 `tool_result` / `tool` / `function_call_output` / `functionResponse` 消除（严格在 `keep_recent` 与缓存保护前缀之外执行，始终完整保留最新一份副本，较早重复副本在净省 `>= 80` 字节且 Token 严格减少时替换为指向较新轮次的紧凑引用），并支持通过 `BABEL_PROXY_TOOL_RESULT_DISTILL` / `X-Babel-Tool-Result-Distill` 或 `POST /api/logs` `action="update_policy"` 的 `tool_result_distill` 启用 `off` / `epoch` / `aggressive` 结构化蒸馏（含逐行 NDJSON/JSONL 折叠并保留首尾、唯一结构与异常记录，JS/TS 与 Go 栈帧折叠、编译器诊断去重以及构建/测试日志折叠）。配合持久化校验缓存（`valcache-v1`）、内置 `coding-agent` 领域包与服务端默认 `auto` 领域路由（`-proxy-domains` / `X-Babel-Domains`）以及含章节 hint 指纹的分块缓存。响应诊断头（`X-Babel-Original-Tokens`、`X-Babel-Saved-Tokens`）与真实成本闭环通过 `GET /healthz`、`GET /api/logs`、`GET /api/ledger`、`-proxy-status` 与 Web 看板输出 `net_saved_tokens`、`upstream_cached_tokens`、分角色/分协议节省归因（`system`/`tools`/`tool_result`/`user`）与基于实际模型/方案单价快照估算的 `net_saved_usd` / `roi_multiple`（区分 `session_roi` 与 `ledger_roi` 统计口径、计量覆盖率，并提供「诊断潜力」预分析 `/api/analyze`、一键 USD 费率预设、安全逐行 diff 对照视图与脱敏 JSON/CSV 会话账单导出）。同时支持 **策略预设**（`POST /api/config` `strategy_preset`：`local_only` / `instant` / `balanced` / `custom`，透明暴露 `configured_preset`、`effective_policy` 与 `override_sources`）、**三项解耦诊断接口**（`POST /api/test/upstream`、`POST /api/test/compiler` 及返回 `partial`/`passed`/`failed`/`not_tested` 分级状态的 `POST /api/test/proxy`）、**Dry-Run 实验**（`GET`/`POST /api/dry-run/lab`：`start`→`dry_run`、`stop`→`passthrough`、`enable_compression`→`active`、`reset`）、`X-Babel-Dry-Run: true`、`X-Babel-Bypass: 1`、`X-Babel-Compile-Budget`、`X-Babel-Skip-Cache-Control`、`X-Babel-Compress-Tool-Results`、`X-Babel-Auto-Repair-Literals`、`X-Babel-Compress-Tool-Descriptions`、`X-Babel-Tool-Result-Distill`、运行时清空缓存与 `POST /api/shutdown` 优雅退出。
 
-Web 控制台提供 **「编译」**、**「透明代理」**、**「历史记录」**、**「节省看板」**、**「领域库」** 与 **「设置」** 页签（外观主题：**「星夜（默认）」** / **「深黑」** / **「浅色」** / **「跟随系统」**）。其中 **「历史记录」** 由 `GET /api/history`（支持 `source`、`decision`、`protocol`、`range`、`q`、`view=summary`、`page`、`page_size` 与 `id` 查询）及 `DELETE /api/history` 提供跨重启持久化脱敏审计库（默认保留 30 天、2000 条、16 MiB 上限）。非环回/局域网与反代安全边界支持 `BABEL_ALLOWED_HOSTS` 自定义主机名白名单；当请求来自环回（`127.0.0.1` / `::1`）或 RFC1918/ULA 私网反代节点且携带 `X-Forwarded-Proto: https`（或 `Forwarded: proto=https`，多跳全为 `https`）时，自动按 HTTPS `:443` 校验 `Host` 与 `https://` 同源 `Origin`（忽略公网/CGNAT/链路本地来源伪造的转发头）。设置 `BABEL_AUTH_TOKEN` 后所有 `/api/*` 管理接口均须携带 `Authorization: Bearer` 或 `X-Babel-Auth-Token`（不影响 `/v1/*` 与 `/v1beta/*` 代理转发）——Web 端遇 401 会弹出内联 **「需要管理接口凭据」** 解锁条（亦可在 **「设置 → 管理接口鉴权」** 管理），将凭据仅保存在浏览器 `sessionStorage` 并附带 `X-Babel-Auth-Token`。局域网模式下默认拒绝 `X-Upstream-BaseURL` 动态覆盖上游，除非显式设置 `BABEL_ALLOW_LAN_UPSTREAM_HEADER=1`（`BABEL_PROXY_ALLOWED_ORIGINS` 仅对 `/v1/` 与 `/v1beta/` 生效）。[完整接入与回退规则](validation.md#4-代理使用)。
+Web 控制台提供 **「透明代理」**、**「节省看板」**、**「历史记录」**、**「提示词编译」**、**「领域库」** 与 **「设置」** 页签（外观主题：`Night`（默认）/ `Dark` / `Light`）。其中 **「历史记录」** 由 `GET /api/history`（支持 `source`、`decision`、`protocol`、`range`、`q`、`view=summary`、`page`、`page_size` 与 `id` 查询）及 `DELETE /api/history` 提供跨重启持久化脱敏审计库（默认保留 30 天、2000 条、16 MiB 上限）。非环回/局域网与反代安全边界支持 `BABEL_ALLOWED_HOSTS` 自定义主机名白名单；当请求来自环回（`127.0.0.1` / `::1`）或 RFC1918/ULA 私网反代节点且携带 `X-Forwarded-Proto: https`（或 `Forwarded: proto=https`，多跳全为 `https`）时，自动按 HTTPS `:443` 校验 `Host` 与 `https://` 同源 `Origin`（忽略公网/CGNAT/链路本地来源伪造的转发头）。设置 `BABEL_AUTH_TOKEN` 后所有 `/api/*` 管理接口均须携带 `Authorization: Bearer` 或 `X-Babel-Auth-Token`（不影响 `/v1/*` 与 `/v1beta/*` 代理转发）——Web 端遇 401 会弹出内联 **「需要管理接口凭据」** 解锁条（亦可在 **「设置 → 管理接口鉴权」** 管理），将凭据仅保存在浏览器 `sessionStorage` 并附带 `X-Babel-Auth-Token`。局域网模式下默认拒绝 `X-Upstream-BaseURL` 动态覆盖上游，除非显式设置 `BABEL_ALLOW_LAN_UPSTREAM_HEADER=1`（`BABEL_PROXY_ALLOWED_ORIGINS` 仅对 `/v1/` 与 `/v1beta/` 生效）。[完整接入与回退规则](validation.md#4-代理使用)。
 
 ## 为什么调用编译器反而能省钱？（成本与回本账）
 

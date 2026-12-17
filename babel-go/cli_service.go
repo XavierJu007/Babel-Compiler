@@ -21,6 +21,7 @@ type serviceSpecOptions struct {
 	OSName            string
 	HomeDir           string
 	BinPath           string
+	ConfigPath        string
 	ListenAddr        string
 	Profile           string
 	DryRun            bool
@@ -99,6 +100,10 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "[Error] %v\n", err)
 		return 1
 	}
+	if port == "0" {
+		fmt.Fprintln(stderr, "[Error] "+cliText("后台服务必须使用固定端口，不能使用随机端口 0（例如 127.0.0.1:8080）", "background service requires a fixed port; ephemeral port 0 is not allowed (e.g. 127.0.0.1:8080)"))
+		return 1
+	}
 	listenAddr := net.JoinHostPort(host, port)
 
 	for _, field := range []struct {
@@ -160,6 +165,11 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	osName := strings.ToLower(strings.TrimSpace(*targetOS))
+	if osName == "macos" {
+		osName = "darwin"
+	}
+
 	prof := strings.TrimSpace(*profileName)
 	binPath := strings.TrimSpace(*binOverride)
 	if binPath == "" {
@@ -169,8 +179,25 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		binPath = exe
+	} else if osName == "darwin" || osName == "linux" {
+		if !strings.HasPrefix(binPath, "/") {
+			if runtime.GOOS != "windows" {
+				absBin, absErr := filepath.Abs(binPath)
+				if absErr != nil {
+					fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("无法解析 -bin 绝对路径", "cannot resolve absolute -bin path"), absErr)
+					return 1
+				}
+				binPath = absBin
+			}
+			if !strings.HasPrefix(binPath, "/") {
+				fmt.Fprintf(stderr, "[Error] %s\n", cliText("-bin 在 macOS/Linux 服务中必须是绝对路径", "-bin must be an absolute path for darwin/linux service units"))
+				return 1
+			}
+		}
 	}
-	homeDir := strings.TrimSpace(*homeOverride)
+
+	homeOverrideTrimmed := strings.TrimSpace(*homeOverride)
+	homeDir := homeOverrideTrimmed
 	if homeDir == "" {
 		dir, homeErr := os.UserHomeDir()
 		if homeErr != nil {
@@ -180,14 +207,32 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 		homeDir = dir
 	}
 
-	osName := strings.ToLower(strings.TrimSpace(*targetOS))
-	if osName == "macos" {
-		osName = "darwin"
+	configPathArg := ""
+	if homeOverrideTrimmed == "" {
+		if cfgOverride := strings.TrimSpace(currentConfigPathOverride()); cfgOverride != "" {
+			if containsASCIIControl(cfgOverride) {
+				fmt.Fprintf(stderr, "[Error] --config %s\n", cliText("包含非法控制字符", "contains illegal control characters"))
+				return 1
+			}
+			cfgOverride = expandConfigHomePrefix(cfgOverride)
+			if (osName == "darwin" || osName == "linux") && !strings.HasPrefix(cfgOverride, "/") && runtime.GOOS != "windows" {
+				if absCfg, absErr := filepath.Abs(cfgOverride); absErr == nil {
+					cfgOverride = absCfg
+				}
+			} else if osName == "windows" && runtime.GOOS == "windows" && !filepath.IsAbs(cfgOverride) {
+				if absCfg, absErr := filepath.Abs(cfgOverride); absErr == nil {
+					cfgOverride = absCfg
+				}
+			}
+			configPathArg = cfgOverride
+		}
 	}
+
 	spec, err := buildServiceSpec(serviceSpecOptions{
 		OSName:            osName,
 		HomeDir:           homeDir,
 		BinPath:           binPath,
+		ConfigPath:        configPathArg,
 		ListenAddr:        listenAddr,
 		Profile:           prof,
 		DryRun:            *dryRun,
@@ -205,7 +250,7 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	envVars := detectServiceEnvSecretRefs(homeDir, strings.TrimSpace(*homeOverride) != "", prof)
+	envVars := detectServiceEnvSecretRefs(homeDir, homeOverrideTrimmed != "", prof)
 
 	switch action {
 	case "print":
@@ -344,7 +389,24 @@ func buildServiceSpec(opts serviceSpecOptions) (serviceSpec, error) {
 	binPath := opts.BinPath
 	listenAddr := opts.ListenAddr
 
-	execArgs := []string{"-serve", listenAddr}
+	if (osName == "darwin" || osName == "linux") && binPath != "" && !strings.HasPrefix(binPath, "/") && !filepath.IsAbs(binPath) {
+		if runtime.GOOS != "windows" {
+			absBin, absErr := filepath.Abs(binPath)
+			if absErr != nil {
+				return serviceSpec{}, fmt.Errorf("%s: %w", cliText("无法解析 -bin 绝对路径", "cannot resolve absolute -bin path"), absErr)
+			}
+			binPath = absBin
+		}
+		if !strings.HasPrefix(binPath, "/") {
+			return serviceSpec{}, fmt.Errorf("%s", cliText("-bin 在 macOS/Linux 服务中必须是绝对路径", "-bin must be an absolute path for darwin/linux service units"))
+		}
+	}
+
+	var execArgs []string
+	if opts.ConfigPath != "" {
+		execArgs = append(execArgs, "--config", opts.ConfigPath)
+	}
+	execArgs = append(execArgs, "-serve", listenAddr)
 	if opts.Profile != "" {
 		execArgs = append(execArgs, "-profile", opts.Profile)
 	}

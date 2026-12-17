@@ -399,3 +399,107 @@ func TestCLIServicePermissionsEscapingAndAuthServeAddrGuidance(t *testing.T) {
 		t.Fatalf("expected BABEL_SERVE_ADDR notice when -serve omitted, got:\n%s", errBuf.String())
 	}
 }
+
+func TestCLIServiceHygienePortZeroConfigOverrideAndRelativeBin(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	// 1. Reject ephemeral port 0 for persistent OS service units.
+	for _, zeroAddr := range []string{"127.0.0.1:0", ":0", "0.0.0.0:0", "[::1]:0"} {
+		var out, errBuf bytes.Buffer
+		code := runCLIService([]string{"print", "-os", "linux", "-home", home, "-bin", "/usr/local/bin/babel", "-serve", zeroAddr}, &out, &errBuf)
+		if code == 0 {
+			t.Fatalf("expected port 0 addr %q to be rejected, got output:\n%s", zeroAddr, out.String())
+		}
+		if errBuf.Len() == 0 {
+			t.Fatalf("expected error message on stderr for port 0 addr %q", zeroAddr)
+		}
+	}
+
+	// 2. Propagate global --config override into ExecStart / ProgramArguments / PowerShell when -home is not overridden.
+	customCfg := filepath.Join(home, "custom-service-config.json")
+	if err := os.WriteFile(customCfg, []byte(`{"active_profile":"prod","profiles":{"prod":{"name":"prod","api_key":"env:SVC_CFG_KEY","base_url":"https://api.deepseek.com/chat/completions","model":"deepseek-chat"}}}`), 0600); err != nil {
+		t.Fatalf("write customCfg: %v", err)
+	}
+	prevCfg := currentConfigPathOverride()
+	setConfigPathOverride(customCfg)
+	t.Cleanup(func() { setConfigPathOverride(prevCfg) })
+
+	// Linux systemd: --config must appear BEFORE -serve so parseLeadingGlobalFlags consumes it on boot.
+	var out, errBuf bytes.Buffer
+	if code := runCLIService([]string{"print", "-os", "linux", "-bin", "/usr/local/bin/babel", "-serve", "127.0.0.1:8080"}, &out, &errBuf); code != 0 {
+		t.Fatalf("linux print with --config override failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	wantLinuxPrefix := "ExecStart=/usr/local/bin/babel --config " + quoteSystemdArg(customCfg) + " -serve 127.0.0.1:8080"
+	if !strings.Contains(out.String(), wantLinuxPrefix) {
+		t.Fatalf("linux unit missing --config propagation %q:\n%s", wantLinuxPrefix, out.String())
+	}
+	if !strings.Contains(errBuf.String(), "env:SVC_CFG_KEY") {
+		t.Fatalf("expected stderr env:SVC_CFG_KEY warning from custom --config, got:\n%s", errBuf.String())
+	}
+
+	// Verify the emitted arg ordering actually parses through parseLeadingGlobalFlags.
+	gf, rest, err := parseLeadingGlobalFlags([]string{"--config", customCfg, "-serve", "127.0.0.1:8080"})
+	if err != nil || !gf.configSet || gf.configPath != customCfg || len(rest) < 2 || rest[0] != "-serve" {
+		t.Fatalf("emitted service args failed parseLeadingGlobalFlags: gf=%+v rest=%v err=%v", gf, rest, err)
+	}
+
+	// Darwin plist propagation.
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLIService([]string{"print", "-os", "darwin", "-bin", "/usr/local/bin/babel", "-serve", "127.0.0.1:8080"}, &out, &errBuf); code != 0 {
+		t.Fatalf("darwin print with --config override failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	darwinOut := out.String()
+	cfgIdx := strings.Index(darwinOut, "<string>--config</string>")
+	serveIdx := strings.Index(darwinOut, "<string>-serve</string>")
+	if cfgIdx < 0 || serveIdx < 0 || cfgIdx > serveIdx || !strings.Contains(darwinOut, "<string>"+serviceXMLEscape(customCfg)+"</string>") {
+		t.Fatalf("darwin plist missing ordered --config before -serve:\n%s", darwinOut)
+	}
+
+	// When -home IS explicitly overridden, --config must NOT be propagated.
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLIService([]string{"print", "-os", "linux", "-home", home, "-bin", "/usr/local/bin/babel", "-serve", "127.0.0.1:8080"}, &out, &errBuf); code != 0 {
+		t.Fatalf("linux print with explicit -home failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), "--config") {
+		t.Fatalf("expected --config omitted when -home is explicitly overridden, got:\n%s", out.String())
+	}
+
+	// Reject control characters in --config override.
+	setConfigPathOverride("/tmp/bad\nExecStart=/bin/sh")
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLIService([]string{"print", "-os", "linux", "-bin", "/usr/local/bin/babel"}, &out, &errBuf); code == 0 {
+		t.Fatalf("expected newline-injected --config override to be rejected, got:\n%s", out.String())
+	}
+	setConfigPathOverride("")
+
+	// 3. Relative -bin paths for Unix service units (linux/darwin) must become absolute (never emit ./babel).
+	for _, targetOS := range []string{"linux", "darwin"} {
+		out.Reset()
+		errBuf.Reset()
+		code := runCLIService([]string{"print", "-os", targetOS, "-home", home, "-bin", "./babel", "-serve", "127.0.0.1:8080"}, &out, &errBuf)
+		if runtime.GOOS == "windows" {
+			if code == 0 {
+				t.Fatalf("expected relative -bin rejected on windows for -os %s, got:\n%s", targetOS, out.String())
+			}
+			continue
+		}
+		if code != 0 {
+			t.Fatalf("relative -bin resolution for -os %s failed: code=%d stderr=%s", targetOS, code, errBuf.String())
+		}
+		absBin, err := filepath.Abs("./babel")
+		if err != nil {
+			t.Fatalf("filepath.Abs: %v", err)
+		}
+		if strings.Contains(out.String(), "ExecStart=./babel") || strings.Contains(out.String(), "<string>./babel</string>") {
+			t.Fatalf("%s unit emitted relative ./babel:\n%s", targetOS, out.String())
+		}
+		if !strings.Contains(out.String(), absBin) {
+			t.Fatalf("%s unit did not contain resolved absolute path %q:\n%s", targetOS, absBin, out.String())
+		}
+	}
+}

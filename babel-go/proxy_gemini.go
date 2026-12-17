@@ -55,6 +55,11 @@ type geminiSSEUsageMeta struct {
 	CachedContentSnake      int `json:"cached_content_token_count"`
 }
 
+type geminiSSEPromptFeedback struct {
+	BlockReason      string `json:"blockReason"`
+	BlockReasonSnake string `json:"block_reason"`
+}
+
 func newGeminiSSEUsageSampler() *sseUsageSampler {
 	return &sseUsageSampler{
 		inspectEvent: func(eventName string, dataLine []byte) sseInspectResult {
@@ -68,6 +73,8 @@ func newGeminiSSEUsageSampler() *sseUsageSampler {
 				!bytes.Contains(dataLine, []byte("finish_reason")) &&
 				!bytes.Contains(dataLine, []byte("usageMetadata")) &&
 				!bytes.Contains(dataLine, []byte("usage_metadata")) &&
+				!bytes.Contains(dataLine, []byte("promptFeedback")) &&
+				!bytes.Contains(dataLine, []byte("prompt_feedback")) &&
 				!bytes.Contains(dataLine, []byte(`"error"`)) {
 				return sseInspectResult{}
 			}
@@ -82,8 +89,10 @@ func newGeminiSSEUsageSampler() *sseUsageSampler {
 					FinishReason      string `json:"finishReason"`
 					FinishReasonSnake string `json:"finish_reason"`
 				} `json:"candidates"`
-				UsageMetadata      *geminiSSEUsageMeta `json:"usageMetadata"`
-				UsageMetadataSnake *geminiSSEUsageMeta `json:"usage_metadata"`
+				PromptFeedback      *geminiSSEPromptFeedback `json:"promptFeedback"`
+				PromptFeedbackSnake *geminiSSEPromptFeedback `json:"prompt_feedback"`
+				UsageMetadata       *geminiSSEUsageMeta      `json:"usageMetadata"`
+				UsageMetadataSnake  *geminiSSEUsageMeta      `json:"usage_metadata"`
 			}
 			if json.Unmarshal(payload, &evt) != nil {
 				return sseInspectResult{decodedJSON: true}
@@ -97,6 +106,14 @@ func newGeminiSSEUsageSampler() *sseUsageSampler {
 				if strings.TrimSpace(c.FinishReason) != "" || strings.TrimSpace(c.FinishReasonSnake) != "" {
 					res.terminal = true
 					break
+				}
+			}
+			if !res.terminal {
+				for _, fb := range []*geminiSSEPromptFeedback{evt.PromptFeedback, evt.PromptFeedbackSnake} {
+					if fb != nil && (strings.TrimSpace(fb.BlockReason) != "" || strings.TrimSpace(fb.BlockReasonSnake) != "") {
+						res.terminal = true
+						break
+					}
 				}
 			}
 			for _, meta := range []*geminiSSEUsageMeta{evt.UsageMetadata, evt.UsageMetadataSnake} {

@@ -16,3 +16,10 @@ func shouldForwardChildInterrupt(child *exec.Cmd) bool {
 }
 
 func setNewProcessGroup(_ *exec.Cmd) {}
+
+func wrapExitCode(exitErr *exec.ExitError) int {
+	if exitErr == nil {
+		return 1
+	}
+	return exitErr.ExitCode()
+}

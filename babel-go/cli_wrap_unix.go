@@ -27,6 +27,18 @@ func setNewProcessGroup(cmd *exec.Cmd) {
 	}
 }
 
+func wrapExitCode(exitErr *exec.ExitError) int {
+	if exitErr == nil {
+		return 1
+	}
+	if exitErr.ProcessState != nil {
+		if ws, ok := exitErr.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return 128 + int(ws.Signal())
+		}
+	}
+	return exitErr.ExitCode()
+}
+
 func stdinTerminalForegroundPGID(r any) (int, bool) {
 	f, ok := r.(*os.File)
 	if !ok || f == nil {

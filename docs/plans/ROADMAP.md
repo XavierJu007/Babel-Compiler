@@ -11,7 +11,7 @@
 | 原计划 | 状态 | 已交付范围与验收依据 |
 | --- | --- | --- |
 | 词典容易写 | 已完成 | 术语、适用条件、保留项、公共符号和示例可编辑；支持复制为独立词典、全局/工作区保存、同名覆盖和重载。非法格式或编码不会覆盖已有词典，选中坏覆盖会明确报错。见[使用说明](../usage/domain-library.md)与[词典 API 回归](../../babel-go/domain_integration_test.go)。 |
-| 结果容易判断 | 已完成 | 原文/候选对照，编码与估算标记，校验状态和代理采用/回退原因可见；失败候选可查看、复制并明确标为仅供检查。结果对应本次原文、方案、领域和执行选项。词典操作区分写入结果与列表刷新结果。见[前端行为回归](../../babel-go/ui.test.cjs)与[代理回归](../../babel-go/proxy_test.go)。 |
+| 结果容易判断 | 已完成 | 原文/候选对照，编码与估算标记，校验状态和代理采用/回退原因可见；失败候选可查看、复制并明确标为仅供检查。结果对应本次原文、方案、领域和执行选项。词典操作区分写入结果与列表刷新结果。见历史前端行为回归 `babel-go/ui.test.cjs`（现已迁移至 React 19 控制台 [web/](../../web/) 与 [babel-go/web_assets_test.go](../../babel-go/web_assets_test.go)）与[代理回归](../../babel-go/proxy_test.go)。 |
 | 固定规则与语义保护 | 机制已实现；本轮收紧混语浅树合同 | 各入口固定使用 mixed；字面量保护、compare/blind、逐请求验证和未缩短回退已实现。默认采用混语浅树、常见英文标签和公共符号，补齐多章输入的形态检查。见[固定策略回归](../../babel-go/dialects_test.go)、[字面量回归](../../babel-go/literal_guards_test.go)和[独立盲读回归](../../babel-go/blind_validation_test.go)。 |
 | 前端之外统一 Go | 已完成 | 后端、离线案例检查、评测、HTML 报告生成及服务集成检查均使用 Go；旧 Python 工具已移除。见[评测说明](../../eval/README.md)。 |
 
@@ -171,7 +171,7 @@
 3. **Tier-0.5 工具输出确定性清理升级（[local_compress.go](../../babel-go/local_compress.go)）**：新增 ANSI OSC 转义剥离（`\x1b]...\x07|\x1b\\`）、终端 `\r` 进度刷屏折叠（严格保留 `\r\n`）以及代码块外多行嵌合 JSON 无损紧凑化，并通过终端控制参数基线剥离在不放松 `checkDeterministicInvariants` 硬门禁的前提下保留隐藏 hyperlink URL 与数值约束保护。
 4. **`babel wrap` 自动复用与会话统计摘要（[cli_wrap.go](../../babel-go/cli_wrap.go)）**：无 `-serve` 且无会话级覆盖参数时自动探测复用 `127.0.0.1:8080`；子进程退出前对比 `/healthz` 前后快照向 `stderr` 打印 `[babel wrap] 会话统计:`（请求数、采用数、工具瘦身、净节省 Token 与 USD ROI）。
 5. **只读排障命令 `babel doctor`（[cli_doctor.go](../../babel-go/cli_doctor.go)）**：严格只读检查配置文件/方案、`env:VAR` 凭据（永不回显明文密钥）、编译网关与思考开关（DeepSeek 未关闭思考给出修复提示）、多协议上游安全策略、ROI 单价校验、本地磁盘缓存完整性、环回代理 `/healthz` 与可选 `-probe` 探测，并更新 bash/zsh/PowerShell 补全。
-6. **Web UI 安全逐行 Diff 视图与一键美元 ROI 费率预设（[babel-go/ui/](../../babel-go/ui/index.html)）**：编译输出栏新增「行对比 / 返回文本」开关（纯 DOM `textContent` 构建有界 LCS 逐行增删高亮与行数摘要，无 `innerHTML` 注入风险，全前端保持 0 象形 Emoji）；模型配置弹窗新增 3 套常见编码+消费组合一键定价预设。
+6. **Web UI 安全逐行 Diff 视图与一键美元 ROI 费率预设（历史路径 `babel-go/ui/index.html`，现已迁移至 [web/](../../web/) 与 [babel-go/web_assets_test.go](../../babel-go/web_assets_test.go)）**：编译输出栏新增「行对比 / 返回文本」开关（纯 DOM `textContent` 构建有界 LCS 逐行增删高亮与行数摘要，无 `innerHTML` 注入风险，全前端保持 0 象形 Emoji）；模型配置弹窗新增 3 套常见编码+消费组合一键定价预设。
 
 - **实机验证与基准测试摘要（2026-11-29，`auto-deepseek-v4-1-flash`，`strategy=auto`，`o200k_base`）**：
   - 离线全量回归：`go test ./... -count=1`（`babel-go`、`cmd/babel-release`、`internal/evalrun` 全部通过）、`babel-eval` 离线结构检查（30 例 / 60 反例通过）、`babel-eval parity` 离线检查（14 例通过）、`node --test babel-go/ui.test.cjs babel-go/ui-theme.test.cjs` **79/79** 全部通过。
@@ -187,7 +187,7 @@
 2. **内置 `coding-agent` 领域包与 `auto` 领域路由（[domains_builtin.json](../../babel-go/domains_builtin.json)、[domains.go](../../babel-go/domains.go)、[proxy.go](../../babel-go/proxy.go)）**：新增第 5 个内置领域 `coding-agent`（覆盖改前核查、限定 Diff 范围、高危 Git/DB 确认、实测真实汇报、密钥防泄漏/工具边界 5 个核心条目）；新增 `suggestDomainsForText` 与 `expandAutoDomainNames`，支持 `-domains auto` 与 `X-Babel-Domains: auto` 按请求文本自动注入高匹配领域约束，同时不干扰显式零领域选择。
 3. **零 LLM / 零密钥全端前瞻诊断 `babel analyze`（[analyze.go](../../babel-go/analyze.go)、[main.go](../../babel-go/main.go)、[cli_mcp.go](../../babel-go/cli_mcp.go)、[server.go](../../babel-go/server.go)）**：以一套核心逻辑打通 CLI（`babel analyze [-f|-glob|-json]`）、MCP 第 4 个工具 `babel_analyze` 与 HTTP `POST /api/analyze`，在 `<5ms` 且无需任何 API Key 下量化字面量保护占比、Tier-0 本地无损空间、推荐编译策略、参考回本轮次与推荐领域包。
 4. **Schema 样板深入剪枝与代理分角色/分协议收益归因（[local_compress.go](../../babel-go/local_compress.go)、[proxy_tools.go](../../babel-go/proxy_tools.go)、[proxy_http.go](../../babel-go/proxy_http.go)、[proxy.go](../../babel-go/proxy.go)）**：安全扩充无损 Schema 剪枝规则（新增空 `required: []`、`deprecated: false` 与 `$comment`，严守 `additionalProperties: false`）；真实计量 Schema 压缩净省 Token 并纳入 `X-Babel-Saved-Tokens` 与 `tools` 角色账本；`/healthz`、`/api/logs` 与 `babel -proxy-status` 新增按 `system` / `tools` / `tool_result` / `user` 与 `openai` / `anthropic` / `gemini` 维度的实时节省归因。
-5. **Web UI「诊断潜力」与代理角色芯片（[babel-go/ui/](../../babel-go/ui/index.html)）**：输入框旁新增「诊断潜力」按钮与安全 DOM `#promptInsightBar`（展示受保护字面量占比、本地无损节省、回本轮次并支持一键启用推荐领域），代理指标栏新增 `角色节省: system / tools / tool_result / user` 实时归因芯片（全前端保持 0 象形 Emoji）。
+5. **Web UI「诊断潜力」与代理角色芯片（历史路径 `babel-go/ui/index.html`，现见 [web/](../../web/)）**：输入框旁新增「诊断潜力」按钮与安全 DOM `#promptInsightBar`（展示受保护字面量占比、本地无损节省、回本轮次并支持一键启用推荐领域），代理指标栏新增 `角色节省: system / tools / tool_result / user` 实时归因芯片（全前端保持 0 象形 Emoji）。
 
 - **Wave 4 → Wave 5 实机对比与全量回归摘要（2026-11-30，`auto-deepseek-v4-1-flash`，`strategy=auto`，`o200k_base`）**：
   - 离线全量回归：`go test ./... -count=1`（`babel-go`、`cmd/babel-release`、`internal/evalrun` 全部通过）、`babel-eval` 离线结构检查（30 例 / 60 反例通过）、`babel-eval parity` 离线检查（14 例通过）、`node --test babel-go/ui.test.cjs babel-go/ui-theme.test.cjs` **80/80** 全部通过、零密钥 `babel analyze -f docs/examples/refund-sop.source.txt` 正常输出诊断。
@@ -205,7 +205,7 @@
 
 1. **代码块外有效 JSON 片段与技术/数字字面量密度扫描（[analyze.go](../../babel-go/analyze.go)）**：新增 `findCodeAndFrontmatterMasks`、`findValidJSONSpansOutsideFences`、`isTechnicalProtectedToken`、`measureLiteralComposition` 与共享判定 `isLiteralDominatedForAuto`（扩展 `PromptAnalysis` 的 `JSONTokens`、`CodeTokens`、`TechnicalTokens`、`JSONRatio`），严格屏蔽 fenced code block 与 YAML frontmatter，并在全量 14 例 `eval/parity_cases.jsonl` 上校准阈值（`ProtectedRatio >= 0.60 && JSONRatio >= 0.30 && ProseTokens < 55` 等字面量主导模式），在不误伤 `security-rbac-bounds`（`51.1%`）、`mixed-api-contract`（`52.5%` / `prose=58`）等可压技术规范的同时，将 `deploy-canary-gate` 精确归类为 `passthrough`（`prot 60.8%`, `json 34.2%`, `prose 47`）。
 2. **Tier-0 内嵌 JSON 无损紧凑化与 `auto`/代理短路（[local_compress.go](../../babel-go/local_compress.go)、[proxy.go](../../babel-go/proxy.go)）**：在 `localCompressDeterministic` 中新增 `compactInlineJSONSpans` 无损压缩代码块外排版松散的有效 JSON；`tryFastCompileStrategy`（仅 `strategy=auto`，显式 `deep` 不受影响）与代理 `translateMessageBlockWithOptions`（`SkipNonProse` 启用时走 `local_fast` 或 `literal_skip`）在调用编译器 LLM 前提前短路免去高延迟低 ROI 请求。
-3. **Web UI「诊断潜力」内嵌 JSON 占比展示（[compiler.js](../../babel-go/ui/compiler.js)）**：`renderPromptAnalysis` 在 `#promptInsightBar` 主摘要芯片中安全渲染 ` · 含 JSON X tok (Y%)`（0 象形 Emoji）。
+3. **Web UI「诊断潜力」内嵌 JSON 占比展示（历史路径 `babel-go/ui/compiler.js`，现见 [web/](../../web/)）**：`renderPromptAnalysis` 在 `#promptInsightBar` 主摘要芯片中安全渲染 ` · 含 JSON X tok (Y%)`（0 象形 Emoji）。
 
 - **Wave 5b 实机验证与回归摘要（2026-11-30，`auto-deepseek-v4-1-flash`，`strategy=auto`，`o200k_base`）**：
   - 离线全量回归：`go build`（`babel.exe` / `babel-eval.exe` / `babel-release.exe`）、`go test ./... -count=1`（`babel-go`、`cmd/babel-release`、`internal/evalrun`）、`babel-eval` 离线结构检查（30 例 / 60 反例）与 `babel-eval parity`（14 例）全部通过；`node --test babel-go/ui.test.cjs babel-go/ui-theme.test.cjs` **`80/80`** 全部通过（0 象形 Emoji）；`babel analyze -encoding o200k_base` 在全量 14 例 `eval/parity_cases.jsonl` 上将 `deploy-canary-gate`（`orig=120 prot=73 json=41 prose=47`）精确标为 `passthrough`，其余 13 例均保持 `llm_compile`。
@@ -216,7 +216,7 @@
 在完成 `v1.2.0` 发布合并后，围绕真实多轮编码 Agent 代理流量、CLI 细节打磨、长文档并发度及 Parity 评测可信度落地 5 项高 ROI 优化：
 
 1. **修复 `babel wrap -q` 复用缺陷与启动态状态可视（[cli_wrap.go](../../babel-go/cli_wrap.go)、[cli_power_test.go](../../babel-go/cli_power_test.go)）**：修正 `fs.Visit` 将 `-q` 误写为 `"quiet"` 导致静默模式下无法复用默认运行中代理、反复冷启动丢缓存的 P0 缺陷；拉起或复用代理前读取 `/healthz`，在启动行显式标出 `[DRY-RUN 观察模式]` / `[LIVE]` 与 `[domains=...]`，并新增 `-proxy-domains` 与 `-tool-result-keep` 会话覆盖标志。
-2. **代理默认 `auto` 领域路由、可调 `tool_result` 保留窗口与 Dry-Run Schema 收益计量（[proxy_speed.go](../../babel-go/proxy_speed.go)、[proxy.go](../../babel-go/proxy.go)、[proxy_tools.go](../../babel-go/proxy_tools.go)、四协议适配器、[server.go](../../babel-go/server.go)、[ui/index.html](../../babel-go/ui/index.html)、[ui/proxy.js](../../babel-go/ui/proxy.js)）**：
+2. **代理默认 `auto` 领域路由、可调 `tool_result` 保留窗口与 Dry-Run Schema 收益计量（[proxy_speed.go](../../babel-go/proxy_speed.go)、[proxy.go](../../babel-go/proxy.go)、[proxy_tools.go](../../babel-go/proxy_tools.go)、四协议适配器、[server.go](../../babel-go/server.go)，历史前端 `babel-go/ui/index.html`、`babel-go/ui/proxy.js`，现见 [web/](../../web/)）**：
    - 服务端（`-serve` / `-app`）默认启用 `BABEL_PROXY_DOMAINS=auto`（`proxyDefaultDomains=["auto"]`），无需客户端手动改写请求头即可按内容自动路由 `coding-agent` 等领域包，显式 `X-Babel-Domains: off` 可按需关闭；保留 `TestDomain` 与旧单测默认行为不变。
    - 在 `estimateUnprotectedToolSchemasSavings` 中复用同一无损修剪与前缀锁判断逻辑，使 `X-Babel-Dry-Run` 在不改写上游请求体的前提下准确统计未加锁 `tools` JSON Schema 的潜在可省 Token；四协议历史工具输出保留轮次由硬编码 `2` 升级为 `tool_result_keep_recent`（`0..20`，支持环境变量 `BABEL_PROXY_TOOL_RESULT_KEEP_RECENT`、CLI `-tool-result-keep`、`/api/logs` `update_policy` 与 Web UI 策略栏）。
 3. **深化历史 `tool_result` 无损压缩链（[local_compress.go](../../babel-go/local_compress.go)、[local_compress_test.go](../../babel-go/local_compress_test.go)）**：新增 fenced-code/frontmatter 感知的 `compactDecorativeBannerLines`（缩短长分割线及测试 runner 横幅并保护 Setext 标题下划线）、`compactWideAlignedColumns`（在不破坏行内反引号与配对引号字面量下压缩 `>=3` 空格的宽对齐列至 `2` 空格）与 `collapseRepeatedToolLines`（将 `>=3` 连续重复非空日志行折叠为首行 + `[... repeated N more times]`）；全链路严格经 `checkDeterministicInvariants` 与 token 严格下降双门禁兜底。
