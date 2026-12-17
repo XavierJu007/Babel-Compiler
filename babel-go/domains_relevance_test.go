@@ -8,15 +8,19 @@ import (
 func TestDomainGuidanceDoesNotMatchReadOnlyInsideThreadOnly(t *testing.T) {
 	pack := getBuiltinDomainPacks()["application-security"]
 	guidance := selectDomainGuidance([]DomainPack{pack}, "Keep the thread-only option unchanged.")
-	if strings.Contains(guidance, `"canonical":"操作范围与副作用"`) {
+	if strings.Contains(guidance, `"canonical":"scope"`) || strings.Contains(guidance, "操作范围与副作用") {
 		t.Fatalf("read-only matched inside the unrelated thread-only identifier: %s", guidance)
 	}
 	guidance = selectDomainGuidance([]DomainPack{pack}, "Use READ-ONLY access.")
-	if !strings.Contains(guidance, `"canonical":"操作范围与副作用"`) {
-		t.Fatal("a complete read-only term should still select the relevant guidance, ignoring case")
+	if !strings.Contains(guidance, `"canonical":"scope"`) {
+		t.Fatalf("a complete read-only term should still select English-safe guidance, got: %s", guidance)
 	}
-	if strings.Contains(guidance, `"公开表达"`) || strings.Contains(guidance, `"示例"`) {
-		t.Fatalf("English-only guidance leaked Chinese keys or examples: %s", guidance)
+	if strings.Contains(guidance, `"公开表达"`) || strings.Contains(guidance, `"示例"`) || containsHanScript(guidance) {
+		t.Fatalf("English-only guidance leaked Chinese keys, canonical, or examples: %s", guidance)
+	}
+	zhGuidance := selectDomainGuidance([]DomainPack{pack}, "仅在测试环境执行只读检查。")
+	if !strings.Contains(zhGuidance, `"公开表达":"操作范围与副作用"`) {
+		t.Fatalf("Chinese prompt should keep full Chinese canonical guidance, got: %s", zhGuidance)
 	}
 }
 

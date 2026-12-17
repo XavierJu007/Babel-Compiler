@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -907,6 +908,9 @@ type shadowWarmupJob struct {
 	role               string
 	text               string
 	profile            Profile
+	fallbackProfile    Profile
+	useFallback        bool
+	reqOverrides       proxyRequestProfileOverrides
 	cfg                *Config
 	dialect            Dialect
 	keywords           []string
@@ -979,6 +983,19 @@ func (q *shadowWarmupPriorityQueue) Enqueue(job shadowWarmupJob) (accepted bool,
 	defer q.mu.Unlock()
 	if q.closed {
 		return false, nil
+	}
+	if q.totalItems >= q.maxItems || q.totalBytes+job.reservedBytes > q.maxBytes {
+		sheddableItems := 0
+		var sheddableBytes int64
+		for tier := 2; tier > prio; tier-- {
+			sheddableItems += len(q.buckets[tier])
+			for i := range q.buckets[tier] {
+				sheddableBytes += q.buckets[tier][i].reservedBytes
+			}
+		}
+		if q.totalItems-sheddableItems >= q.maxItems || q.totalBytes-sheddableBytes+job.reservedBytes > q.maxBytes {
+			return false, nil
+		}
 	}
 	for q.totalItems >= q.maxItems || q.totalBytes+job.reservedBytes > q.maxBytes {
 		shed := false
@@ -1125,6 +1142,56 @@ func getWarmupFailureReason(key string) (string, bool) {
 	return reason, ok
 }
 
+// warmupValidationFailureKey scopes validation and audit-format cooldown entries by
+// validation mode, auditor/reader targets, thinking settings, and required keywords so
+// switching X-Babel-Audit-Profile / validation_mode never stays blocked by a stale entry.
+func warmupValidationFailureKey(baseKey string, cfg *Config, p Profile, keywords []string) string {
+	if baseKey == "" {
+		return ""
+	}
+	var cfgVal Config
+	if cfg != nil {
+		cfgVal = *cfg
+	} else {
+		cfgVal = loadConfigHot()
+	}
+	mode := normalizeValidationMode(p.ValidationMode)
+	auditor, err := resolveAuditProfile(cfgVal, p, "")
+	if err != nil {
+		auditor = effectiveCompilerProfile(p)
+	}
+	reader := effectiveCompilerProfile(p)
+	if mode == "blind" {
+		if r, rErr := resolveReaderProfile(cfgVal, p); rErr == nil {
+			reader = r
+		}
+	}
+	normKW := append([]string(nil), keywords...)
+	sort.Strings(normKW)
+	scope := strings.Join([]string{
+		mode,
+		compilerCBTargetKey(auditor),
+		strconv.FormatBool(auditor.DisableThinking),
+		normalizeReasoningEffort(auditor.ReasoningEffort),
+		compilerCBTargetKey(reader),
+		strconv.FormatBool(reader.DisableThinking),
+		normalizeReasoningEffort(reader.ReasoningEffort),
+		strings.Join(normKW, "\x1f"),
+	}, "\x00")
+	return baseKey + "\x00val\x00" + sha256Hex(scope)
+}
+
+func getWarmupFailureReasonForValidation(baseKey string, cfg *Config, p Profile, keywords []string) (string, bool) {
+	if reason, ok := getWarmupFailureReason(baseKey); ok {
+		return reason, true
+	}
+	valKey := warmupValidationFailureKey(baseKey, cfg, p, keywords)
+	if valKey != "" && valKey != baseKey {
+		return getWarmupFailureReason(valKey)
+	}
+	return "", false
+}
+
 // shouldWarmupBlock implements a frequency admission filter for async warmup:
 // high-reuse prefixes (system, tool:*) always warm immediately, while user text
 // must be seen at least proxyWarmupUserMinHits times to avoid burning compiler
@@ -1239,9 +1306,17 @@ func enqueueShadowWarmupWithExperiment(protocol, role, text string, p Profile, c
 }
 
 func enqueueShadowWarmupWithMeta(protocol, role, text string, p Profile, cfg *Config, dialect Dialect, keywords, domains []string, precomputedKey string, autoRepairLiterals, dryRun bool, dryRunExperimentID, requestID, clientName, upstreamModel string) warmupStatus {
+	return enqueueShadowWarmupWithTarget(protocol, role, text, p, Profile{}, false, proxyRequestProfileOverrides{}, cfg, dialect, keywords, domains, precomputedKey, autoRepairLiterals, dryRun, dryRunExperimentID, requestID, clientName, upstreamModel)
+}
+
+func enqueueShadowWarmupWithTarget(protocol, role, text string, p, fallbackProfile Profile, useFallback bool, reqOverrides proxyRequestProfileOverrides, cfg *Config, dialect Dialect, keywords, domains []string, precomputedKey string, autoRepairLiterals, dryRun bool, dryRunExperimentID, requestID, clientName, upstreamModel string) warmupStatus {
 	key := precomputedKey
 	if key == "" {
-		key = makeCacheKey(dialect, p, text)
+		if useFallback {
+			key = makeCacheKey(dialect, fallbackProfile, text)
+		} else {
+			key = makeCacheKey(dialect, p, text)
+		}
 	}
 	if _, exists := shadowWarmupFlight.LoadOrStore(key, struct{}{}); exists {
 		// 同一文本已在预热：调用方必须继续直通，绝不能跌穿到同步编译。
@@ -1257,6 +1332,9 @@ func enqueueShadowWarmupWithMeta(protocol, role, text string, p Profile, cfg *Co
 		role:               role,
 		text:               text,
 		profile:            p,
+		fallbackProfile:    fallbackProfile,
+		useFallback:        useFallback,
+		reqOverrides:       reqOverrides,
 		cfg:                cfg,
 		dialect:            dialect,
 		keywords:           keywords,
@@ -1350,10 +1428,11 @@ func executeWarmupTargetContext(ctx context.Context, job shadowWarmupJob, target
 	if ctx.Err() != nil {
 		return CompileResp{}, ctx.Err(), compilerErrCanceled, false
 	}
-	if !cb.CanAdmit() {
+	targetCBKey := compilerCBTargetKey(target)
+	if !cb.CanAdmitTarget(targetCBKey) {
 		return CompileResp{}, nil, compilerErrNone, false
 	}
-	allowed, probeID := cb.Acquire()
+	allowed, probeID := cb.AcquireTarget(targetCBKey)
 	if !allowed {
 		return CompileResp{}, nil, compilerErrNone, false
 	}
@@ -1374,7 +1453,7 @@ func executeWarmupTargetContext(ctx context.Context, job shadowWarmupJob, target
 	if job.dryRun {
 		origin = modelCallOriginDryRun
 	}
-	isFallbackTarget := target.Name != "" && job.profile.Name != "" && target.Name != job.profile.Name
+	isFallbackTarget := job.useFallback || (target.Name != "" && job.profile.Name != "" && target.Name != job.profile.Name)
 	purpose := telemetry.PurposeProxyAsyncWarmup
 	if isFallbackTarget {
 		purpose = telemetry.PurposeFallbackCompile
@@ -1393,10 +1472,16 @@ func executeWarmupTargetContext(ctx context.Context, job shadowWarmupJob, target
 	execCtx = withRequestUsageTracker(execCtx, wuTracker)
 
 	targetKey := job.cacheKey
-	if target.Name != job.profile.Name || target.Model != job.profile.Model || target.BaseURL != job.profile.BaseURL {
+	if job.useFallback {
+		if targetKey == "" {
+			targetKey = makeCacheKey(job.dialect, target, job.text)
+		}
+	} else if target.Name != job.profile.Name || target.Model != job.profile.Model || target.BaseURL != job.profile.BaseURL {
 		targetKey = makeCacheKey(job.dialect, target, job.text)
 	}
-	warmupEconomics.RecordAttempt()
+	if !job.dryRun {
+		warmupEconomics.RecordAttempt()
+	}
 	disableThinking := target.DisableThinking
 	reasoningEffort := target.ReasoningEffort
 	pCopy := target
@@ -1430,9 +1515,11 @@ func executeWarmupTargetContext(ctx context.Context, job shadowWarmupJob, target
 	elapsed := time.Since(startedAt)
 
 	if errors.Is(err, errProxyCompileQueueTimeout) {
-		wuObs := wuTracker.snapshotObservations()
-		warmupEconomics.RecordResultWithCost(targetKey, false, int(wuTracker.compilerIn.Load()+wuTracker.compilerOut.Load()+wuTracker.validatorIn.Load()+wuTracker.validatorOut.Load()), wuObs.compilerCostUSD, wuObs.validatorCostUSD)
-		cb.ReleaseProbe(probeID)
+		if !job.dryRun {
+			wuObs := wuTracker.snapshotObservations()
+			warmupEconomics.RecordResultWithCost(targetKey, false, int(wuTracker.compilerIn.Load()+wuTracker.compilerOut.Load()+wuTracker.validatorIn.Load()+wuTracker.validatorOut.Load()), wuObs.compilerCostUSD, wuObs.validatorCostUSD)
+		}
+		cb.ReleaseProbeTarget(targetCBKey, probeID)
 		if trackLimiter {
 			warmupLimiter.RecordBackpressure(compilerErrTimeout)
 		}
@@ -1440,10 +1527,12 @@ func executeWarmupTargetContext(ctx context.Context, job shadowWarmupJob, target
 	}
 
 	kind := classifyCompilerError(err, execCtx.Err())
-	wuObs := wuTracker.snapshotObservations()
-	invested := int(wuTracker.compilerIn.Load() + wuTracker.compilerOut.Load() + wuTracker.validatorIn.Load() + wuTracker.validatorOut.Load())
-	warmupSucceeded := err == nil && res.Validation.Status == "passed" && res.Stats.CompiledTokens > 0 && res.Stats.CompiledTokens < res.Stats.OriginalTokens
-	warmupEconomics.RecordResultWithCost(targetKey, warmupSucceeded, invested, wuObs.compilerCostUSD, wuObs.validatorCostUSD)
+	if !job.dryRun {
+		wuObs := wuTracker.snapshotObservations()
+		invested := int(wuTracker.compilerIn.Load() + wuTracker.compilerOut.Load() + wuTracker.validatorIn.Load() + wuTracker.validatorOut.Load())
+		warmupSucceeded := err == nil && res.Validation.Status == "passed" && res.Stats.CompiledTokens > 0 && res.Stats.CompiledTokens < res.Stats.OriginalTokens
+		warmupEconomics.RecordResultWithCost(targetKey, warmupSucceeded, invested, wuObs.compilerCostUSD, wuObs.validatorCostUSD)
+	}
 	storeNegative := func() {
 		if res.Stats.OriginalTokens > 0 && res.Stats.CompiledTokens >= res.Stats.OriginalTokens {
 			negativeCache.Put(negativeCacheKeyFromCandidateKey(targetKey, target.TokenEncoding), proxyNegativeCacheTTL)
@@ -1452,7 +1541,7 @@ func executeWarmupTargetContext(ctx context.Context, job shadowWarmupJob, target
 
 	switch kind {
 	case compilerErrNone, compilerErrMeasurement:
-		cb.RecordSuccess()
+		cb.RecordSuccessTarget(targetCBKey)
 		if trackLimiter {
 			warmupLimiter.RecordSuccess(elapsed)
 		}
@@ -1460,7 +1549,7 @@ func executeWarmupTargetContext(ctx context.Context, job shadowWarmupJob, target
 			storeNegative()
 		}
 	case compilerErrValidation:
-		cb.RecordSuccess()
+		cb.RecordSuccessTarget(targetCBKey)
 		if trackLimiter {
 			warmupLimiter.RecordSuccess(elapsed)
 		}
@@ -1469,23 +1558,23 @@ func executeWarmupTargetContext(ctx context.Context, job shadowWarmupJob, target
 		// The audit/reader model responded over HTTP 200 but emitted non-conforming JSON.
 		// Treat the backend as reachable so malformed model output never contracts AIMD
 		// or opens the outage circuit breaker.
-		cb.RecordSuccess()
+		cb.RecordSuccessTarget(targetCBKey)
 	case compilerErrRateLimit:
 		// 429 means the backend is alive and throttling concurrency: shrink AIMD window
 		// and pace, without tripping the outage circuit breaker.
-		cb.ReleaseProbe(probeID)
+		cb.ReleaseProbeTarget(targetCBKey, probeID)
 		proxyMetrics.compilerRateLimitTotal.Add(1)
 		if trackLimiter {
 			warmupLimiter.RecordBackpressureWithError(compilerErrRateLimit, err)
 		}
 	case compilerErrCanceled:
-		cb.ReleaseProbe(probeID)
+		cb.ReleaseProbeTarget(targetCBKey, probeID)
 	case compilerErrTimeout:
 		if trackLimiter {
 			warmupLimiter.RecordBackpressure(compilerErrTimeout)
 		}
 		msg := fmt.Sprintf("后台预热超时 (%s，模型 %s 无响应)", shadowWarmupTimeout, strings.TrimSpace(target.Model))
-		cb.RecordFailureWithReason(msg)
+		cb.RecordFailureWithReasonTarget(targetCBKey, msg)
 	default:
 		if trackLimiter {
 			warmupLimiter.RecordBackpressureWithError(kind, err)
@@ -1494,7 +1583,7 @@ func executeWarmupTargetContext(ctx context.Context, job shadowWarmupJob, target
 		if detail == "" {
 			detail = "编译或审计服务异常"
 		}
-		cb.RecordFailureWithReason(detail)
+		cb.RecordFailureWithReasonTarget(targetCBKey, detail)
 	}
 	return res, err, kind, true
 }
@@ -1534,10 +1623,30 @@ func runShadowWarmupContext(ctx context.Context, job shadowWarmupJob) {
 	} else {
 		cfgVal = loadConfig()
 	}
-	fbProfile, hasFallback, _ := resolveFallbackProfile(cfgVal, job.profile)
-	compilerCB.SyncTarget(compilerCBTargetKey(job.profile))
+	var (
+		fbProfile   Profile
+		hasFallback bool
+	)
+	if job.useFallback && (job.fallbackProfile.Name != "" || job.fallbackProfile.BaseURL != "") {
+		fbProfile = applyProxyRequestProfileOverrides(job.fallbackProfile, job.reqOverrides)
+		hasFallback = isCompilerConfigured(fbProfile)
+	} else {
+		fbProfile, hasFallback, _ = resolveFallbackProfile(cfgVal, job.profile)
+		if hasFallback {
+			fbProfile = applyProxyRequestProfileOverrides(fbProfile, job.reqOverrides)
+			hasFallback = isCompilerConfigured(fbProfile)
+		}
+	}
+	primaryCBKey := compilerCBTargetKey(job.profile)
+	fbCBKey := ""
+	fbKey := ""
 	if hasFallback {
-		fallbackCompilerCB.SyncTarget(compilerCBTargetKey(fbProfile))
+		fbCBKey = compilerCBTargetKey(fbProfile)
+		if job.useFallback && job.cacheKey != "" {
+			fbKey = job.cacheKey
+		} else {
+			fbKey = makeCacheKey(job.dialect, fbProfile, job.text)
+		}
 	}
 
 	logWarmupNote := func(strategy, reason string) {
@@ -1553,8 +1662,69 @@ func runShadowWarmupContext(ctx context.Context, job shadowWarmupJob) {
 		})
 	}
 
+	recordFallbackFailure := func(fbErr error, fbKind compilerErrorKind, triggerReason string) {
+		switch fbKind {
+		case compilerErrValidation:
+			var validationErr *ValidationError
+			detail := ""
+			if errors.As(fbErr, &validationErr) {
+				detail = sanitizeCircuitError(strings.Join(validationErr.Validation.Issues, "; "))
+			}
+			if detail == "" && fbErr != nil {
+				detail = sanitizeCircuitError(fbErr.Error())
+			}
+			recordWarmupFailure(warmupValidationFailureKey(fbKey, &cfgVal, fbProfile, job.keywords), "备用编译候选未通过语义校验: "+detail)
+			logWarmupNote("warmup_rejected", fmt.Sprintf("备用方案 [%s] 预热未通过校验（%s）：%s", fbProfile.Name, triggerReason, detail))
+		case compilerErrModelFormat:
+			detail := ""
+			if fbErr != nil {
+				detail = sanitizeCircuitError(fbErr.Error())
+			}
+			recordWarmupFailure(warmupValidationFailureKey(fbKey, &cfgVal, fbProfile, job.keywords), "审计响应格式异常: "+detail)
+			logWarmupNote("audit_format_error", fmt.Sprintf("备用方案 [%s] 审计模型返回非标准 JSON（冷却 60s 保留原文）：%s", fbProfile.Name, detail))
+		case compilerErrRateLimit:
+			if job.useFallback {
+				detail := sanitizeCircuitError(fbErr.Error())
+				recordWarmupFailureWithTTL(fbKey, "触发 429 限流，已短暂退避: "+detail, warmupRateLimitCooldown)
+				logWarmupNote("warmup_rate_limited", fmt.Sprintf("备用方案 [%s] 后台补校验触发 429 限流：%s", fbProfile.Name, detail))
+			}
+		case compilerErrTimeout:
+			if job.useFallback {
+				msg := fmt.Sprintf("后台预热超时 (%s，模型 %s 无响应)", shadowWarmupTimeout, strings.TrimSpace(fbProfile.Model))
+				recordWarmupFailure(fbKey, msg)
+				logWarmupNote("warmup_failed", msg)
+			}
+		case compilerErrHardFailure, compilerErrOverloaded:
+			if job.useFallback {
+				detail := ""
+				if fbErr != nil {
+					detail = sanitizeCircuitError(fbErr.Error())
+				}
+				if detail == "" {
+					detail = "编译或审计服务异常"
+				}
+				recordWarmupFailure(fbKey, detail)
+				logWarmupNote("warmup_failed", "备用方案后台补校验失败："+detail)
+			}
+		}
+	}
+
+	// Dedicated fallback revalidation job (e.g. Instant mode revalidating a cached fallback candidate):
+	// route directly to fallbackCompilerCB & PurposeFallbackCompile without touching primary compilerCB.
+	if job.useFallback {
+		if !hasFallback || !fallbackCompilerCB.CanAdmitTarget(fbCBKey) {
+			return
+		}
+		_, fbErr, fbKind, ran := executeWarmupTargetContext(ctx, job, fbProfile, &cfgVal, fallbackCompilerCB, false)
+		if !ran {
+			return
+		}
+		recordFallbackFailure(fbErr, fbKind, "备用候选异步补校验")
+		return
+	}
+
 	tryFallback := func(triggerReason string) bool {
-		if ctx.Err() != nil || !hasFallback || !fallbackCompilerCB.CanAdmit() {
+		if ctx.Err() != nil || !hasFallback || !fallbackCompilerCB.CanAdmitTarget(fbCBKey) {
 			return false
 		}
 		proxyMetrics.compilerFailoverTotal.Add(1)
@@ -1565,24 +1735,15 @@ func runShadowWarmupContext(ctx context.Context, job shadowWarmupJob) {
 		if fbKind == compilerErrNone || fbKind == compilerErrMeasurement || fbKind == compilerErrCanceled {
 			return true
 		}
-		if fbKind == compilerErrValidation {
-			var validationErr *ValidationError
-			detail := ""
-			if errors.As(fbErr, &validationErr) {
-				detail = sanitizeCircuitError(strings.Join(validationErr.Validation.Issues, "; "))
-			}
-			if detail == "" && fbErr != nil {
-				detail = sanitizeCircuitError(fbErr.Error())
-			}
-			recordWarmupFailure(key, "备用编译候选未通过语义校验: "+detail)
-			logWarmupNote("warmup_rejected", fmt.Sprintf("备用方案 [%s] 预热未通过校验（%s）：%s", fbProfile.Name, triggerReason, detail))
+		if fbKind == compilerErrValidation || fbKind == compilerErrModelFormat {
+			recordFallbackFailure(fbErr, fbKind, triggerReason)
 			return true
 		}
 		return false
 	}
 
 	// Route directly to fallback if primary circuit breaker is open/busy.
-	if !compilerCB.CanAdmit() {
+	if !compilerCB.CanAdmitTarget(primaryCBKey) {
 		if tryFallback("主编译熔断") {
 			return
 		}
@@ -1593,7 +1754,7 @@ func runShadowWarmupContext(ctx context.Context, job shadowWarmupJob) {
 	// healthy, overflow directly to fallback to aggregate multi-backend throughput.
 	releaseLimiter, acquired := warmupLimiter.TryAcquire()
 	if !acquired {
-		if hasFallback && fallbackCompilerCB.CanAdmit() {
+		if hasFallback && fallbackCompilerCB.CanAdmitTarget(fbCBKey) {
 			if tryFallback("主编译高并发溢出分流") {
 				return
 			}
@@ -1625,14 +1786,14 @@ func runShadowWarmupContext(ctx context.Context, job shadowWarmupJob) {
 		if detail == "" && err != nil {
 			detail = sanitizeCircuitError(err.Error())
 		}
-		recordWarmupFailure(key, "候选未通过语义校验: "+detail)
+		recordWarmupFailure(warmupValidationFailureKey(key, &cfgVal, job.profile, job.keywords), "候选未通过语义校验: "+detail)
 		logWarmupNote("warmup_rejected", "后台预热候选未通过编译检查（暂冷却 60s）："+detail)
 	case compilerErrModelFormat:
 		detail := ""
 		if err != nil {
 			detail = sanitizeCircuitError(err.Error())
 		}
-		recordWarmupFailure(key, "审计响应格式异常: "+detail)
+		recordWarmupFailure(warmupValidationFailureKey(key, &cfgVal, job.profile, job.keywords), "审计响应格式异常: "+detail)
 		logWarmupNote("audit_format_error", "审计模型返回非标准 JSON（不影响熔断与并发窗口，冷却 60s 保留原文）："+detail)
 	case compilerErrRateLimit:
 		if tryFallback("主编译 429 限流") {

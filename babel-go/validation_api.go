@@ -20,6 +20,9 @@ func validateCandidateContext(ctx context.Context, req CompileReq, candidate str
 	if err != nil {
 		return ValidationResult{}, http.StatusBadRequest, err
 	}
+	if modelCallMetaFromContext(ctx).primaryProfile == nil {
+		ctx = withPrimaryProfile(ctx, p)
+	}
 	auditor, err := resolveAuditProfile(cfg, p, "")
 	if err != nil {
 		return ValidationResult{}, http.StatusBadRequest, err

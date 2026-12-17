@@ -1069,7 +1069,260 @@ func outlineSpanProtected(mask []bool, start, end int) bool {
 }
 
 type outlineCodeDelim struct {
-	start, end int
+	start            int
+	end              int
+	lineStart        int
+	lineEnd          int
+	indentSpaces     bool
+	restEmpty        bool
+	hasLaterBTOnLine bool
+	escaped          bool
+}
+
+type fenceCloserList struct {
+	indices      []int
+	suffixMaxLen []int
+	cursor       int
+}
+
+func (l *fenceCloserList) finalize(delims []outlineCodeDelim) {
+	n := len(l.indices)
+	if n == 0 {
+		return
+	}
+	l.suffixMaxLen = make([]int, n)
+	maxL := 0
+	for k := n - 1; k >= 0; k-- {
+		d := delims[l.indices[k]]
+		if dl := d.end - d.start; dl > maxL {
+			maxL = dl
+		}
+		l.suffixMaxLen[k] = maxL
+	}
+}
+
+func (l *fenceCloserList) nextMatch(delims []outlineCodeDelim, openIdx, minLen int) int {
+	for l.cursor < len(l.indices) && l.indices[l.cursor] <= openIdx {
+		l.cursor++
+	}
+	if l.cursor >= len(l.indices) || l.suffixMaxLen[l.cursor] < minLen {
+		return -1
+	}
+	for k := l.cursor; k < len(l.indices); k++ {
+		idx := l.indices[k]
+		if delims[idx].end-delims[idx].start >= minLen {
+			l.cursor = k + 1
+			return idx
+		}
+	}
+	return -1
+}
+
+// scanOutlineCodeDelims collects backtick runs (>=1) and tilde runs (>=3) along with
+// per-delimiter line and fence metadata in a single O(N) pass over text.
+func scanOutlineCodeDelims(text string) []outlineCodeDelim {
+	hasBT := strings.IndexByte(text, '`') >= 0
+	hasTilde := strings.Contains(text, "~~~")
+	if !hasBT && !hasTilde {
+		return nil
+	}
+	var delimBuf [64]outlineCodeDelim
+	delims := delimBuf[:0]
+	curLineStart := 0
+	scannedForNL := 0
+	for p := 0; p < len(text); {
+		btRel := -1
+		if hasBT {
+			btRel = strings.IndexByte(text[p:], '`')
+			if btRel < 0 {
+				hasBT = false
+			}
+		}
+		tildeRel := -1
+		if hasTilde {
+			tildeRel = strings.Index(text[p:], "~~~")
+			if tildeRel < 0 {
+				hasTilde = false
+			}
+		}
+		var start, end int
+		if btRel >= 0 && (tildeRel < 0 || btRel < tildeRel) {
+			start = p + btRel
+			end = start + 1
+			for end < len(text) && text[end] == '`' {
+				end++
+			}
+		} else if tildeRel >= 0 {
+			start = p + tildeRel
+			end = start + 3
+			for end < len(text) && text[end] == '~' {
+				end++
+			}
+		} else {
+			break
+		}
+		if nl := strings.LastIndexByte(text[scannedForNL:start], '\n'); nl >= 0 {
+			curLineStart = scannedForNL + nl + 1
+		}
+		scannedForNL = end
+		firstOnLine := len(delims) == 0 || delims[len(delims)-1].lineStart != curLineStart
+		indentSpaces := firstOnLine && isAllASCIISpaces(text[curLineStart:start])
+		escaped := false
+		if text[start] == '`' {
+			backslashes := 0
+			for at := start - 1; at >= 0 && text[at] == '\\'; at-- {
+				backslashes++
+			}
+			escaped = backslashes%2 != 0
+		}
+		lineEnd := len(text)
+		restEmpty := false
+		hasLaterBTOnLine := false
+		if indentSpaces && end-start >= 3 {
+			if nl := strings.IndexByte(text[end:], '\n'); nl >= 0 {
+				lineEnd = end + nl
+			}
+			restEmpty = isAllTrimSpaceEmpty(text[end:lineEnd])
+			if text[start] == '`' && !restEmpty {
+				hasLaterBTOnLine = strings.IndexByte(text[end:lineEnd], '`') >= 0
+			}
+		}
+		delims = append(delims, outlineCodeDelim{
+			start:            start,
+			end:              end,
+			lineStart:        curLineStart,
+			lineEnd:          lineEnd,
+			indentSpaces:     indentSpaces,
+			restEmpty:        restEmpty,
+			hasLaterBTOnLine: hasLaterBTOnLine,
+			escaped:          escaped,
+		})
+		p = end
+	}
+	return delims
+}
+
+// matchOutlineCodeDelims pairs fenced code blocks (including indented tilde fences
+// inside list items) and inline backtick spans in worst-case O(N) time.
+func matchOutlineCodeDelims(text string, delims []outlineCodeDelim, onMatch func(openIdx, closeIdx int, isFence bool)) {
+	if len(delims) < 2 {
+		return
+	}
+	var btClosers, tildeClosers fenceCloserList
+	var indentedTildeClosers map[int]*fenceCloserList
+	hasAnyBT := false
+	for idx, d := range delims {
+		if text[d.start] == '`' {
+			hasAnyBT = true
+		}
+		if !d.indentSpaces || !d.restEmpty || d.end-d.start < 3 {
+			continue
+		}
+		indent := d.start - d.lineStart
+		if text[d.start] == '`' {
+			if indent <= 3 {
+				btClosers.indices = append(btClosers.indices, idx)
+			}
+		} else {
+			if indent <= 3 {
+				tildeClosers.indices = append(tildeClosers.indices, idx)
+			} else {
+				if indentedTildeClosers == nil {
+					indentedTildeClosers = make(map[int]*fenceCloserList)
+				}
+				cl := indentedTildeClosers[indent]
+				if cl == nil {
+					cl = &fenceCloserList{}
+					indentedTildeClosers[indent] = cl
+				}
+				cl.indices = append(cl.indices, idx)
+			}
+		}
+	}
+	btClosers.finalize(delims)
+	tildeClosers.finalize(delims)
+	for _, cl := range indentedTildeClosers {
+		cl.finalize(delims)
+	}
+
+	var nextSameBTBuf [64]int
+	var nextSameBT []int
+	if hasAnyBT {
+		if len(delims) <= len(nextSameBTBuf) {
+			nextSameBT = nextSameBTBuf[:len(delims)]
+		} else {
+			nextSameBT = make([]int, len(delims))
+		}
+		var lastSmallBT [16]int
+		for k := range lastSmallBT {
+			lastSmallBT[k] = -1
+		}
+		var lastLargeBT map[int]int
+		for idx := len(delims) - 1; idx >= 0; idx-- {
+			d := delims[idx]
+			if text[d.start] != '`' {
+				nextSameBT[idx] = -1
+				continue
+			}
+			dl := d.end - d.start
+			if dl < len(lastSmallBT) {
+				nextSameBT[idx] = lastSmallBT[dl]
+				lastSmallBT[dl] = idx
+			} else {
+				if prev, ok := lastLargeBT[dl]; ok {
+					nextSameBT[idx] = prev
+				} else {
+					nextSameBT[idx] = -1
+				}
+				if lastLargeBT == nil {
+					lastLargeBT = make(map[int]int)
+				}
+				lastLargeBT[dl] = idx
+			}
+		}
+	}
+
+	for i := 0; i < len(delims); i++ {
+		d := delims[i]
+		markerCh := text[d.start]
+		markerLen := d.end - d.start
+		if markerCh == '`' && d.escaped {
+			continue // Markdown escaping applies to openers, not code contents.
+		}
+		indent := d.start - d.lineStart
+		isStdFence := markerLen >= 3 && d.indentSpaces && indent <= 3
+		if markerCh == '`' && isStdFence && d.hasLaterBTOnLine {
+			isStdFence = false // A same-line closing run denotes inline code.
+		}
+		isIndentedTildeFence := markerCh == '~' && markerLen >= 3 && d.indentSpaces && indent > 3
+		if markerCh == '~' && !isStdFence && !isIndentedTildeFence {
+			continue
+		}
+		if isStdFence || isIndentedTildeFence {
+			if d.lineEnd >= len(text) {
+				continue
+			}
+			j := -1
+			if markerCh == '`' {
+				j = btClosers.nextMatch(delims, i, markerLen)
+			} else if isStdFence {
+				j = tildeClosers.nextMatch(delims, i, markerLen)
+			} else if cl := indentedTildeClosers[indent]; cl != nil {
+				j = cl.nextMatch(delims, i, markerLen)
+			}
+			if j >= 0 {
+				onMatch(i, j, true)
+				i = j
+			}
+			continue
+		}
+		if hasAnyBT {
+			if j := nextSameBT[i]; j >= 0 {
+				onMatch(i, j, false)
+				i = j
+			}
+		}
+	}
 }
 
 func isAllASCIISpaces(s string) bool {
@@ -1101,117 +1354,20 @@ func outlineLiteralMask(text string) []bool {
 
 func outlineLiteralMaskWithCode(text string, wantCodeMask bool) ([]bool, []bool) {
 	mask := make([]bool, len(text))
-	hasBT := strings.IndexByte(text, '`') >= 0
-	hasTilde := strings.Contains(text, "~~~")
-	if hasBT || hasTilde {
-		var delimBuf [64]outlineCodeDelim
-		delims := delimBuf[:0]
-		for p := 0; p < len(text); {
-			btRel := -1
-			if hasBT {
-				btRel = strings.IndexByte(text[p:], '`')
-				if btRel < 0 {
-					hasBT = false
-				}
+	if delims := scanOutlineCodeDelims(text); len(delims) > 0 {
+		matchOutlineCodeDelims(text, delims, func(openIdx, closeIdx int, _ bool) {
+			for k := delims[openIdx].start; k < delims[closeIdx].end; k++ {
+				mask[k] = true
 			}
-			tildeRel := -1
-			if hasTilde {
-				tildeRel = strings.Index(text[p:], "~~~")
-				if tildeRel < 0 {
-					hasTilde = false
-				}
-			}
-			if btRel >= 0 && (tildeRel < 0 || btRel < tildeRel) {
-				start := p + btRel
-				end := start + 1
-				for end < len(text) && text[end] == '`' {
-					end++
-				}
-				delims = append(delims, outlineCodeDelim{start: start, end: end})
-				p = end
-			} else if tildeRel >= 0 {
-				start := p + tildeRel
-				end := start + 3
-				for end < len(text) && text[end] == '~' {
-					end++
-				}
-				delims = append(delims, outlineCodeDelim{start: start, end: end})
-				p = end
-			} else {
-				break
-			}
-		}
-		for i := 0; i < len(delims); i++ {
-			start, end := delims[i].start, delims[i].end
-			markerCh := text[start]
-			markerLen := end - start
-			if markerCh == '`' {
-				backslashes := 0
-				for at := start - 1; at >= 0 && text[at] == '\\'; at-- {
-					backslashes++
-				}
-				if backslashes%2 != 0 {
-					continue // Markdown escaping applies to openers, not code contents.
-				}
-			}
-			lineStart := strings.LastIndexByte(text[:start], '\n') + 1
-			isFence := markerLen >= 3 && start-lineStart <= 3 && isAllASCIISpaces(text[lineStart:start])
-			newline := strings.IndexByte(text[end:], '\n')
-			if markerCh == '`' && isFence {
-				lineEnd := len(text)
-				if newline >= 0 {
-					lineEnd = end + newline
-				}
-				if strings.IndexByte(text[end:lineEnd], '`') >= 0 {
-					isFence = false // A same-line closing run denotes inline code.
-				}
-			}
-			if markerCh == '~' && !isFence {
-				continue
-			}
-			bodyStart := end
-			if isFence {
-				if newline < 0 {
-					continue
-				}
-				bodyStart = end + newline + 1
-			}
-			for j := i + 1; j < len(delims); j++ {
-				closeStart, closeEnd := delims[j].start, delims[j].end
-				if closeStart < bodyStart || text[closeStart] != markerCh {
-					continue
-				}
-				if isFence {
-					closeLine := strings.LastIndexByte(text[:closeStart], '\n') + 1
-					if closeEnd-closeStart < markerLen || closeStart-closeLine > 3 || !isAllASCIISpaces(text[closeLine:closeStart]) {
-						continue
-					}
-					restLineEnd := strings.IndexByte(text[closeEnd:], '\n')
-					if restLineEnd < 0 {
-						restLineEnd = len(text) - closeEnd
-					}
-					if !isAllTrimSpaceEmpty(text[closeEnd : closeEnd+restLineEnd]) {
-						continue
-					}
-				} else if closeEnd-closeStart != markerLen {
-					continue
-				}
-				for k := start; k < closeEnd; k++ {
-					mask[k] = true
-				}
-				i = j
-				break
-			}
-		}
+		})
 		for _, d := range delims {
 			if d.end-d.start < 3 || mask[d.start] {
 				continue
 			}
-			lineStart := strings.LastIndexByte(text[:d.start], '\n') + 1
-			if d.start-lineStart <= 3 && isAllASCIISpaces(text[lineStart:d.start]) {
+			if d.indentSpaces && d.start-d.lineStart <= 3 {
 				// An unmatched fence is still literal-looking text. Never remove
 				// apparent list numbers from its remaining body.
-				for k := lineStart; k < len(text); k++ {
+				for k := d.lineStart; k < len(text); k++ {
 					mask[k] = true
 				}
 				break

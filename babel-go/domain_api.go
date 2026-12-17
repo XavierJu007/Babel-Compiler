@@ -16,21 +16,21 @@ func domainAPIHandler(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(status)
 		json.NewEncoder(w).Encode(map[string]string{"detail": err.Error()})
 	}
-	respondDomains := func(status string) {
-		count, err := reloadDomains()
+	respondDomains := func(status string, domains []DomainPack, warnErr error) {
 		body := map[string]any{
-			"status": status, "count": count, "domains": listSortedDomains(),
+			"status": status, "count": len(domains), "domains": domains,
 			"public_symbols": listPublicSymbols(),
 			"global_dir":     globalDomainsDir(), "workspace_dir": workspaceDomainsDir(),
 		}
-		if err != nil {
-			body["warning"] = err.Error()
+		if warnErr != nil {
+			body["warning"] = warnErr.Error()
 		}
 		json.NewEncoder(w).Encode(body)
 	}
 	switch r.Method {
 	case http.MethodGet:
-		respondDomains("ok")
+		domains, warnErr := reloadDomainsSnapshot()
+		respondDomains("ok", domains, warnErr)
 		return
 	case http.MethodPost:
 		// The envelope adds a little overhead to the domain file's own limit.
@@ -63,7 +63,8 @@ func domainAPIHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if req.Action == "reload" {
-			respondDomains("reloaded")
+			domains, warnErr := reloadDomainsSnapshot()
+			respondDomains("reloaded", domains, warnErr)
 			return
 		}
 		if _, err := domainScopeDir(req.Scope); err != nil {
@@ -76,7 +77,8 @@ func domainAPIHandler(w http.ResponseWriter, r *http.Request) {
 				respondError(http.StatusBadRequest, err)
 				return
 			}
-			if err := saveDomain(req.Domain, req.Scope); err != nil {
+			domains, warnErr, err := saveDomainWithSnapshot(req.Domain, req.Scope)
+			if err != nil {
 				var valErr domainValidationError
 				if errors.As(err, &valErr) {
 					respondError(http.StatusBadRequest, err)
@@ -85,17 +87,18 @@ func domainAPIHandler(w http.ResponseWriter, r *http.Request) {
 				respondError(http.StatusInternalServerError, fmt.Errorf("保存领域失败: %w", err))
 				return
 			}
-			respondDomains("saved")
+			respondDomains("saved", domains, warnErr)
 		case "delete":
 			if !validDomainName(req.Name) {
 				respondError(http.StatusBadRequest, fmt.Errorf("无效的领域名称"))
 				return
 			}
-			if err := deleteDomain(req.Name, req.Scope); err != nil {
+			domains, warnErr, err := deleteDomainWithSnapshot(req.Name, req.Scope)
+			if err != nil {
 				respondError(http.StatusInternalServerError, fmt.Errorf("删除领域覆盖失败: %w", err))
 				return
 			}
-			respondDomains("deleted")
+			respondDomains("deleted", domains, warnErr)
 		default:
 			respondError(http.StatusBadRequest, fmt.Errorf("未知领域操作: %s", req.Action))
 		}

@@ -683,8 +683,7 @@ func resolveModelCallPricing(called Profile, primary *Profile) (telemetry.Pricin
 	eff := effectiveCompilerProfile(called)
 	model := strings.TrimSpace(eff.Model)
 
-	// 1. Explicit per-model rate map on the called profile (or primary profile if linked),
-	//    including explicit $0.00 local model entries.
+	// 1. Explicit per-model rate map on the called profile, including explicit $0.00 local model entries.
 	if r, ok := lookupProfileModelRate(called.ModelRates, "", model); ok {
 		return telemetry.PricingSnapshot{
 			CompilerInputUSDPer1M:  r.InputUSDPer1M,
@@ -694,19 +693,10 @@ func resolveModelCallPricing(called Profile, primary *Profile) (telemetry.Pricin
 			CompilerConfigured:     true,
 		}, telemetry.PricingBasisModelSnapshot
 	}
-	if primary != nil {
-		if r, ok := lookupProfileModelRate(primary.ModelRates, "", model); ok {
-			return telemetry.PricingSnapshot{
-				CompilerInputUSDPer1M:  r.InputUSDPer1M,
-				CompilerOutputUSDPer1M: r.OutputUSDPer1M,
-				CacheReadDiscount:      r.CacheReadDiscount,
-				Configured:             true,
-				CompilerConfigured:     true,
-			}, telemetry.PricingBasisModelSnapshot
-		}
-	}
 
 	// 2. Explicit positive compiler pricing configured directly on the called profile.
+	//    Must take precedence over primary.ModelRates so a fallback/auditor/reader with its
+	//    own explicit per-1M rates is never overridden by primary's model rate map.
 	if called.CompilerInputUSDPer1M > 0 || called.CompilerOutputUSDPer1M > 0 {
 		return telemetry.PricingSnapshot{
 			ConsumerInputUSDPer1M:  called.ConsumerInputUSDPer1M,
@@ -717,6 +707,19 @@ func resolveModelCallPricing(called Profile, primary *Profile) (telemetry.Pricin
 			ConsumerConfigured:     called.ConsumerInputUSDPer1M > 0,
 			CompilerConfigured:     true,
 		}, telemetry.PricingBasisModelSnapshot
+	}
+
+	// 3. Per-model rate map on the primary profile when the linked profile has no explicit rates of its own.
+	if primary != nil {
+		if r, ok := lookupProfileModelRate(primary.ModelRates, "", model); ok {
+			return telemetry.PricingSnapshot{
+				CompilerInputUSDPer1M:  r.InputUSDPer1M,
+				CompilerOutputUSDPer1M: r.OutputUSDPer1M,
+				CacheReadDiscount:      r.CacheReadDiscount,
+				Configured:             true,
+				CompilerConfigured:     true,
+			}, telemetry.PricingBasisModelSnapshot
+		}
 	}
 
 	// 3. Linked profile (fallback/reader/auditor distinct from primary) without explicit profile rates:
@@ -997,7 +1000,7 @@ func deriveCompilerStatus(p Profile) string {
 	if preset == StrategyPresetLocalOnly {
 		return "local_only"
 	}
-	if compilerCB.IsOpen() {
+	if compilerCB.IsOpenTarget(compilerCBTargetKey(p)) {
 		return "circuit_open"
 	}
 	return "ready"

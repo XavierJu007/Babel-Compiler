@@ -530,6 +530,22 @@ func isAssignSecretValueChar(b byte) bool {
 	return false
 }
 
+// unicodeFoldASCIILetterWidth matches the two non-ASCII runes that Go RE2's (?i)[a-zA-Z]
+// case-folds to ASCII letters: U+017F ('ſ', \xc5\xbf -> 's') and U+212A ('K', \xe2\x84\xaa -> 'k').
+func unicodeFoldASCIILetterWidth(s string, p int) int {
+	switch s[p] {
+	case 0xc5:
+		if p+1 < len(s) && s[p+1] == 0xbf {
+			return 2
+		}
+	case 0xe2:
+		if p+2 < len(s) && s[p+1] == 0x84 && s[p+2] == 0xaa {
+			return 3
+		}
+	}
+	return 0
+}
+
 func hasSKSecretCandidate(s string) bool {
 	if len(s) < 19 {
 		return false
@@ -634,12 +650,21 @@ func hasBearerSecretCandidate(s string) bool {
 					p++
 				}
 				valCount := 0
-				for p < len(s) && isBearerTokenChar(s[p]) {
+				for p < len(s) {
+					step := 0
+					if isBearerTokenChar(s[p]) {
+						step = 1
+					} else if s[p] >= 0x80 {
+						step = unicodeFoldASCIILetterWidth(s, p)
+					}
+					if step == 0 {
+						break
+					}
 					valCount++
 					if valCount >= 12 {
 						return true
 					}
-					p++
+					p += step
 				}
 			}
 		}
@@ -735,12 +760,21 @@ func hasAssignSecretCandidate(s string) bool {
 			p++
 		}
 		valLen := 0
-		for p < len(s) && isAssignSecretValueChar(s[p]) {
+		for p < len(s) {
+			step := 0
+			if isAssignSecretValueChar(s[p]) {
+				step = 1
+			} else if s[p] >= 0x80 {
+				step = unicodeFoldASCIILetterWidth(s, p)
+			}
+			if step == 0 {
+				break
+			}
 			valLen++
 			if valLen >= 6 {
 				break
 			}
-			p++
+			p += step
 		}
 		if valLen >= 6 {
 			kwEnd := sep

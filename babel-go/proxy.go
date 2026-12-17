@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -1197,9 +1198,11 @@ func prepareAndFastTranslateMessageBlock(ctx context.Context, protocol, role, te
 	} else {
 		cfgSnapshot = loadConfigHot()
 	}
+	reqOverrides := proxyRequestProfileOverridesFromContext(ctx)
 	fbProfile, hasFallback, _ := resolveFallbackProfile(cfgSnapshot, p)
 	fbCacheKey := ""
 	if hasFallback {
+		fbProfile = applyProxyRequestProfileOverrides(fbProfile, reqOverrides)
 		fbCacheKey = makeCacheKey(blockDialect, fbProfile, text)
 	}
 
@@ -1245,13 +1248,13 @@ func prepareAndFastTranslateMessageBlock(ctx context.Context, protocol, role, te
 	}
 	recordRequestCacheLookupObservation(ctx, time.Since(tCache), false, "")
 
-	compilerCB.SyncTarget(compilerCBTargetKey(p))
-	primaryAdmit := compilerCB.CanAdmit()
+	primaryCBKey := compilerCBTargetKey(p)
+	primaryAdmit := compilerCB.CanAdmitTarget(primaryCBKey)
+	fbUsable := hasFallback && isCompilerConfigured(fbProfile)
 	fallbackAdmit := false
 	fbNegKey := ""
-	if hasFallback {
-		fallbackCompilerCB.SyncTarget(compilerCBTargetKey(fbProfile))
-		fallbackAdmit = fallbackCompilerCB.CanAdmit()
+	if fbUsable {
+		fallbackAdmit = fallbackCompilerCB.CanAdmitTarget(compilerCBTargetKey(fbProfile))
 		fbNegKey = negativeCacheKeyFromCandidateKey(fbCacheKey, fbProfile.TokenEncoding)
 	}
 
@@ -1343,7 +1346,7 @@ func prepareAndFastTranslateMessageBlock(ctx context.Context, protocol, role, te
 	// Instant 极速模式下前景绝不阻塞同步 LLM 编译：仅用缓存双命中或 <1ms 本地压缩/原文直通；
 	// 若已有候选但校验缓存已失效且开启后台预热，则异步触发仅补校验恢复。
 	hasPrimaryCandidate := cacheKeyHasCandidate(cacheKey)
-	hasFallbackCandidate := hasFallback && cacheKeyHasCandidate(fbCacheKey)
+	hasFallbackCandidate := fbUsable && cacheKeyHasCandidate(fbCacheKey)
 	hasAnyCandidate := hasPrimaryCandidate || hasFallbackCandidate
 	if (policy.AsyncWarmup && !hasAnyCandidate) || isInstantPreset {
 		reason := "已触发后台异步预热，本次保留原文直通"
@@ -1355,9 +1358,11 @@ func prepareAndFastTranslateMessageBlock(ctx context.Context, protocol, role, te
 		warmed := true
 		revalProfile := p
 		revalKey := cacheKey
+		revalUseFallback := false
 		if hasAnyCandidate && !hasPrimaryCandidate && hasFallbackCandidate {
 			revalProfile = fbProfile
 			revalKey = fbCacheKey
+			revalUseFallback = true
 		}
 		if hasAnyCandidate && !policy.AsyncWarmup {
 			warmed = false
@@ -1369,19 +1374,22 @@ func prepareAndFastTranslateMessageBlock(ctx context.Context, protocol, role, te
 			strategy = "instant_passthrough"
 			blockCode = telemetry.ReasonPassthroughPolicy
 			reason = "极速模式：跳过同步 LLM 编译，保留原文直通"
-		} else if failReason, recentlyFailed := getWarmupFailureReason(revalKey); recentlyFailed {
+		} else if failReason, recentlyFailed := getWarmupFailureReasonForValidation(revalKey, &cfgSnapshot, revalProfile, activeKeywords); recentlyFailed {
 			warmed = false
 			strategy = "warmup_cooldown"
 			blockCode = telemetry.ReasonWarmupCooldown
 			reason = "该文本上次后台预热失败，冷却期暂保留原文：" + failReason
-		} else if admitted, admitReason := shouldWarmupBlockWithEconomicsForModel(role, revalKey, origTok, revalProfile, policy, protocol, callMeta.upstreamModel); !admitted {
-			warmed = false
-			if strings.Contains(admitReason, "净收益") {
-				strategy = "warmup_admission_denied"
+		} else if !hasAnyCandidate {
+			if admitted, admitReason := shouldWarmupBlockWithEconomicsForModelOpts(role, revalKey, origTok, revalProfile, policy, protocol, callMeta.upstreamModel, !dryRun); !admitted {
+				warmed = false
+				if strings.Contains(admitReason, "净收益") {
+					strategy = "warmup_admission_denied"
+				}
+				reason = admitReason
 			}
-			reason = admitReason
-		} else {
-			status := enqueueShadowWarmupWithMeta(protocol, role, text, revalProfile, &cfgSnapshot, blockDialect, activeKeywords, domains, revalKey, autoRepairLiterals, dryRun, callMeta.dryRunExperimentID, callMeta.requestID, callMeta.clientName, callMeta.upstreamModel)
+		}
+		if warmed {
+			status := enqueueShadowWarmupWithTarget(protocol, role, text, p, fbProfile, revalUseFallback, reqOverrides, &cfgSnapshot, blockDialect, activeKeywords, domains, revalKey, autoRepairLiterals, dryRun, callMeta.dryRunExperimentID, callMeta.requestID, callMeta.clientName, callMeta.upstreamModel)
 			if hasAnyCandidate {
 				strategy = "async_revalidate"
 				reason = "极速模式：候选缓存存在但校验缓存已失效，已触发后台异步补校验，本次保留原文直通"
@@ -1469,7 +1477,7 @@ func prepareAndFastTranslateMessageBlock(ctx context.Context, protocol, role, te
 	// 若主/备缓存均已存在候选但近期在同一文本上反复出现审计响应格式错误，
 	// 在服务端负缓存启用期间短路 60s，避免每轮重复打爆审计接口。
 	if proxyNegativeCacheTTL > 0 {
-		if failReason, recentlyFailed := getWarmupFailureReason(activeKey); recentlyFailed && strings.Contains(failReason, "审计响应格式") {
+		if failReason, recentlyFailed := getWarmupFailureReason(warmupValidationFailureKey(activeKey, &cfgSnapshot, activeProfile, activeKeywords)); recentlyFailed && strings.Contains(failReason, "审计响应格式") {
 			logID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
 			rs := "该文本近期审计返回非标准 JSON，冷却期暂保留原文：" + failReason
 			appendProxyLog(ProxyLog{
@@ -1578,7 +1586,8 @@ func finishSyncTranslateMessageBlock(ctx context.Context, s *proxySyncCompileSta
 	}
 
 	runSyncCompile := func(target Profile, targetKey string, cb *CircuitBreaker, trackLimiter bool, isFallback bool) (CompileResp, error, compilerErrorKind, bool) {
-		allowed, probeID := cb.Acquire()
+		cbKey := compilerCBTargetKey(target)
+		allowed, probeID := cb.AcquireTarget(cbKey)
 		if !allowed {
 			return CompileResp{}, nil, compilerErrNone, false
 		}
@@ -1592,28 +1601,28 @@ func finishSyncTranslateMessageBlock(ctx context.Context, s *proxySyncCompileSta
 		res, err := doCompileContext(callCtx, buildCompileReq(target, targetKey))
 		elapsed := time.Since(startedAt)
 		if errors.Is(err, errProxyCompileQueueTimeout) {
-			cb.ReleaseProbe(probeID)
+			cb.ReleaseProbeTarget(cbKey, probeID)
 			if trackLimiter {
 				warmupLimiter.RecordBackpressure(compilerErrTimeout)
 			}
 			return res, err, compilerErrTimeout, true
 		}
 		if ctx != nil && ctx.Err() != nil {
-			cb.ReleaseProbe(probeID)
+			cb.ReleaseProbeTarget(cbKey, probeID)
 			return res, err, compilerErrCanceled, true
 		}
 		kind := classifyCompilerError(err, nil)
 		switch kind {
 		case compilerErrNone, compilerErrMeasurement, compilerErrValidation:
-			cb.RecordSuccess()
+			cb.RecordSuccessTarget(cbKey)
 			if trackLimiter {
 				warmupLimiter.RecordSuccess(elapsed)
 			}
 		case compilerErrModelFormat:
 			// 模型可达但审计输出了非标准 JSON：释放半开探针、不收缩 AIMD、不拉闸熔断。
-			cb.RecordSuccess()
+			cb.RecordSuccessTarget(cbKey)
 		case compilerErrRateLimit:
-			cb.ReleaseProbe(probeID)
+			cb.ReleaseProbeTarget(cbKey, probeID)
 			proxyMetrics.compilerRateLimitTotal.Add(1)
 			if trackLimiter {
 				warmupLimiter.RecordBackpressureWithError(compilerErrRateLimit, err)
@@ -1623,7 +1632,7 @@ func finishSyncTranslateMessageBlock(ctx context.Context, s *proxySyncCompileSta
 				warmupLimiter.RecordBackpressureWithError(kind, err)
 			}
 			errDetail := sanitizeCircuitError(err.Error())
-			cb.RecordFailureWithReason(errDetail)
+			cb.RecordFailureWithReasonTarget(cbKey, errDetail)
 		}
 		return res, err, kind, true
 	}
@@ -1665,9 +1674,10 @@ func finishSyncTranslateMessageBlock(ctx context.Context, s *proxySyncCompileSta
 		}
 	}
 
+	fbUsable := hasFallback && isCompilerConfigured(fbProfile)
 	res, err, kind, ran := runSyncCompile(activeProfile, activeKey, activeCB, !usingFallback, usingFallback)
 	if !ran {
-		if !usingFallback && hasFallback && fallbackCompilerCB.CanAdmit() &&
+		if !usingFallback && fbUsable && fallbackCompilerCB.CanAdmitTarget(compilerCBTargetKey(fbProfile)) &&
 			!(proxyNegativeCacheTTL > 0 && fbNegKey != "" && negativeCache.Get(fbNegKey)) {
 			usingFallback = true
 			activeProfile = fbProfile
@@ -1700,7 +1710,7 @@ func finishSyncTranslateMessageBlock(ctx context.Context, s *proxySyncCompileSta
 			}
 		}
 	}
-	if !usingFallback && hasFallback && fallbackCompilerCB.CanAdmit() && (ctx == nil || ctx.Err() == nil) &&
+	if !usingFallback && fbUsable && fallbackCompilerCB.CanAdmitTarget(compilerCBTargetKey(fbProfile)) && (ctx == nil || ctx.Err() == nil) &&
 		!(proxyNegativeCacheTTL > 0 && fbNegKey != "" && negativeCache.Get(fbNegKey)) &&
 		(kind == compilerErrRateLimit || kind == compilerErrOverloaded || kind == compilerErrTimeout || kind == compilerErrHardFailure) {
 		proxyMetrics.compilerFailoverTotal.Add(1)
@@ -1771,7 +1781,7 @@ func finishSyncTranslateMessageBlock(ctx context.Context, s *proxySyncCompileSta
 		} else if kind == compilerErrModelFormat {
 			errDetail := sanitizeCircuitError(err.Error())
 			if proxyNegativeCacheTTL > 0 {
-				recordWarmupFailure(activeKey, "审计响应格式异常: "+errDetail)
+				recordWarmupFailure(warmupValidationFailureKey(activeKey, &cfgSnapshot, activeProfile, activeKeywords), "审计响应格式异常: "+errDetail)
 			}
 			entry.Strategy = "audit_format_error"
 			entry.Reason = "审计模型返回非标准 JSON（未影响熔断与并发窗口），已保留原文：" + errDetail
@@ -2764,7 +2774,7 @@ func jsonStringTokenIsBlank(tok []byte) bool {
 		}
 		if b == '\\' && i+1 < len(inner) {
 			switch inner[i+1] {
-			case 'n', 'r', 't':
+			case 'n', 'r', 't', 'f':
 				i++
 				continue
 			case 'u':
@@ -2772,6 +2782,15 @@ func jsonStringTokenIsBlank(tok []byte) bool {
 				s, ok := decodeJSONStringToken(tok)
 				return !ok || strings.TrimSpace(s) == ""
 			}
+			return false
+		}
+		if b >= 0x80 {
+			r, sz := utf8.DecodeRune(inner[i:])
+			if r != utf8.RuneError && unicode.IsSpace(r) {
+				i += sz - 1
+				continue
+			}
+			return false
 		}
 		return false
 	}
@@ -3147,17 +3166,25 @@ func (s *passthroughScanner) collectContentValue(role string, exact bool, primar
 			var ptS, ptE, txtS, txtE int
 			hasPT, hasTxt := false, false
 			ok := s.walkObject(func(k []byte) bool {
-				if jsonKeyEquals(k, "type") && s.pos < len(s.raw) && s.raw[s.pos] == '"' {
-					var okS bool
-					ptS, ptE, okS = s.scanString()
-					hasPT = okS
-					return okS
+				if jsonKeyEquals(k, "type") {
+					if s.pos < len(s.raw) && s.raw[s.pos] == '"' {
+						var okS bool
+						ptS, ptE, okS = s.scanString()
+						hasPT = okS
+						return okS
+					}
+					hasPT = false
+					return s.skipValue()
 				}
-				if jsonKeyEquals(k, "text") && s.pos < len(s.raw) && s.raw[s.pos] == '"' {
-					var okS bool
-					txtS, txtE, okS = s.scanString()
-					hasTxt = okS
-					return okS
+				if jsonKeyEquals(k, "text") {
+					if s.pos < len(s.raw) && s.raw[s.pos] == '"' {
+						var okS bool
+						txtS, txtE, okS = s.scanString()
+						hasTxt = okS
+						return okS
+					}
+					hasTxt = false
+					return s.skipValue()
 				}
 				return s.skipValue()
 			})
@@ -3361,16 +3388,38 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 		primary                          []rawPromptSegRef
 		fallback                         []rawPromptSegRef
 		totalBytes                       int64
+
+		// Per-section slices preserve canonical extractProxyPromptSegments ordering
+		// regardless of JSON key order AND support last-key-wins on duplicate top-level keys.
+		sysPrimary       []rawPromptSegRef
+		sysBytes         int64
+		sysSnakePrimary  []rawPromptSegRef
+		sysSnakeBytes    int64
+		inputPrimary     []rawPromptSegRef
+		inputFallback    []rawPromptSegRef
+		inputBytes       int64
+		msgPrimary       []rawPromptSegRef
+		msgFallback      []rawPromptSegRef
+		msgBytes         int64
 	)
 	exactCount := len(raw) <= passthroughExactTokenMaxBodyBytes
 	sc := passthroughScanner{raw: raw}
 
-	walkAnthropicUserContent := func(sub *passthroughScanner) bool {
+	appendStringSeg := func(role string, s, e int, exact bool, primaryLen int, out *[]rawPromptSegRef, bytesOut *int64) {
+		if !jsonStringTokenIsBlank(raw[s:e]) {
+			*bytesOut += int64(e - s - 2)
+			if out != nil && (exact || primaryLen == 0) {
+				*out = append(*out, rawPromptSegRef{role: role, start: s, end: e})
+			}
+		}
+	}
+
+	walkAnthropicUserContent := func(sub *passthroughScanner, outPrimary, outFallback *[]rawPromptSegRef, bytesOut *int64) bool {
 		if sub.pos >= len(raw) {
 			return false
 		}
 		if raw[sub.pos] == '"' {
-			return sub.collectContentValue("user", true, 0, &primary, &totalBytes)
+			return sub.collectContentValue("user", true, 0, outPrimary, bytesOut)
 		}
 		if raw[sub.pos] != '[' {
 			return sub.skipValue()
@@ -3379,25 +3428,38 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 			if sub.pos >= len(raw) || raw[sub.pos] != '{' {
 				return sub.skipValue()
 			}
-			var tS, tE, txtS, txtE, pcS int
-			hasT, hasTxt, hasPC := false, false, false
+			var tS, tE, txtS, txtE, pcS, pcE int
+			hasT, hasTxt, hasPC, pcIsStr := false, false, false, false
 			ok := sub.walkObject(func(k []byte) bool {
 				switch {
-				case jsonKeyEquals(k, "type") && sub.pos < len(raw) && raw[sub.pos] == '"':
-					var okS bool
-					tS, tE, okS = sub.scanString()
-					hasT = okS
-					return okS
-				case jsonKeyEquals(k, "text") && sub.pos < len(raw) && raw[sub.pos] == '"':
-					var okS bool
-					txtS, txtE, okS = sub.scanString()
-					hasTxt = okS
-					return okS
+				case jsonKeyEquals(k, "type"):
+					if sub.pos < len(raw) && raw[sub.pos] == '"' {
+						var okS bool
+						tS, tE, okS = sub.scanString()
+						hasT = okS
+						return okS
+					}
+					hasT = false
+					return sub.skipValue()
+				case jsonKeyEquals(k, "text"):
+					if sub.pos < len(raw) && raw[sub.pos] == '"' {
+						var okS bool
+						txtS, txtE, okS = sub.scanString()
+						hasTxt = okS
+						return okS
+					}
+					hasTxt = false
+					return sub.skipValue()
 				case jsonKeyEquals(k, "content"):
-					if hasT && jsonKeyEquals(raw[tS:tE], "tool_result") {
-						return sub.collectContentValue("tool_result", exactCount, len(primary), &fallback, &totalBytes)
+					if sub.pos < len(raw) && raw[sub.pos] == '"' {
+						var okS bool
+						pcS, pcE, okS = sub.scanString()
+						pcIsStr = okS
+						hasPC = okS
+						return okS
 					}
 					pcS = sub.pos
+					pcIsStr = false
 					hasPC = true
 					return sub.skipValue()
 				default:
@@ -3409,78 +3471,135 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 			}
 			if hasT {
 				if hasTxt && (jsonKeyEquals(raw[tS:tE], "text") || jsonKeyEquals(raw[tS:tE], "input_text")) {
-					if !jsonStringTokenIsBlank(raw[txtS:txtE]) {
-						totalBytes += int64(txtE - txtS - 2)
-						primary = append(primary, rawPromptSegRef{role: "user", start: txtS, end: txtE})
-					}
+					appendStringSeg("user", txtS, txtE, true, 0, outPrimary, bytesOut)
 				} else if hasPC && jsonKeyEquals(raw[tS:tE], "tool_result") {
-					return collectRawContentSegsAt(raw, "tool_result", pcS, exactCount, len(primary), &fallback, &totalBytes)
+					primaryLen := len(sysPrimary) + len(*outPrimary)
+					if pcIsStr {
+						appendStringSeg("tool_result", pcS, pcE, exactCount, primaryLen, outFallback, bytesOut)
+						return true
+					}
+					return collectRawContentSegsAt(raw, "tool_result", pcS, exactCount, primaryLen, outFallback, bytesOut)
 				}
 			}
 			return true
 		})
 	}
 
-	walkGeminiParts := func(sub *passthroughScanner, role string, allowFnResp bool) bool {
-		return sub.walkObject(func(k []byte) bool {
-			if !jsonKeyEquals(k, "parts") || sub.pos >= len(raw) || raw[sub.pos] != '[' {
-				return sub.skipValue()
+	walkGeminiPartsArray := func(partsPos int, role string, allowFnResp bool, outPrimary, outFallback *[]rawPromptSegRef, bytesOut *int64) bool {
+		ps := passthroughScanner{raw: raw, pos: partsPos}
+		return ps.walkArray(func() bool {
+			if ps.pos >= len(raw) || raw[ps.pos] != '{' {
+				return ps.skipValue()
 			}
-			return sub.walkArray(func() bool {
-				if sub.pos >= len(raw) || raw[sub.pos] != '{' {
-					return sub.skipValue()
+			var txtS, txtE, fnS, fnE, fnSnakeS, fnSnakeE int
+			hasTxt, isThought, hasNonText, hasFn, hasFnSnake := false, false, false, false, false
+			scanFnResp := func() (int, int, bool, bool) {
+				if ps.pos >= len(raw) || raw[ps.pos] != '{' {
+					return 0, 0, false, ps.skipValue()
 				}
-				var txtS, txtE, respS, respE int
-				hasTxt, hasResp, isThought := false, false, false
-				ok := sub.walkObject(func(pk []byte) bool {
-					switch {
-					case jsonKeyEquals(pk, "text") && sub.pos < len(raw) && raw[sub.pos] == '"':
+				var rs, re int
+				hasR := false
+				okObj := ps.walkObject(func(fk []byte) bool {
+					if jsonKeyEquals(fk, "response") {
+						if ps.pos < len(raw) && raw[ps.pos] == '{' {
+							s := ps.pos
+							if !ps.skipValue() {
+								return false
+							}
+							rs, re, hasR = s, ps.pos, true
+							return true
+						}
+						hasR = false
+						return ps.skipValue()
+					}
+					return ps.skipValue()
+				})
+				return rs, re, hasR, okObj
+			}
+			ok := ps.walkObject(func(pk []byte) bool {
+				switch {
+				case jsonKeyEquals(pk, "text"):
+					if ps.pos < len(raw) && raw[ps.pos] == '"' {
 						var okS bool
-						txtS, txtE, okS = sub.scanString()
+						txtS, txtE, okS = ps.scanString()
 						hasTxt = okS
 						return okS
-					case jsonKeyEquals(pk, "thought"):
-						vs := sub.pos
-						if !sub.skipValue() {
-							return false
-						}
-						if sub.pos-vs == 4 && string(raw[vs:sub.pos]) == "true" {
-							isThought = true
-						}
-						return true
-					case allowFnResp && (jsonKeyEquals(pk, "functionResponse") || jsonKeyEquals(pk, "function_response")) && sub.pos < len(raw) && raw[sub.pos] == '{':
-						return sub.walkObject(func(fk []byte) bool {
-							if jsonKeyEquals(fk, "response") && sub.pos < len(raw) && raw[sub.pos] == '{' {
-								rs := sub.pos
-								if !sub.skipValue() {
-									return false
-								}
-								respS, respE, hasResp = rs, sub.pos, true
-								return true
-							}
-							return sub.skipValue()
-						})
-					default:
-						return sub.skipValue()
 					}
-				})
-				if !ok {
-					return false
-				}
-				if hasTxt && !isThought && !jsonStringTokenIsBlank(raw[txtS:txtE]) {
-					totalBytes += int64(txtE - txtS - 2)
-					primary = append(primary, rawPromptSegRef{role: role, start: txtS, end: txtE})
+					hasTxt = false
+					return ps.skipValue()
+				case jsonKeyEquals(pk, "thought"):
+					vs := ps.pos
+					if !ps.skipValue() {
+						return false
+					}
+					isThought = ps.pos-vs == 4 && string(raw[vs:ps.pos]) == "true"
 					return true
-				}
-				if hasResp {
-					totalBytes += int64(respE - respS)
-					if exactCount || len(primary) == 0 {
-						fallback = append(fallback, rawPromptSegRef{role: "tool_result", start: respS, end: respE, rawJSON: true})
+				case jsonKeyEquals(pk, "functionResponse"):
+					hasNonText = true
+					if allowFnResp {
+						var okObj bool
+						fnS, fnE, hasFn, okObj = scanFnResp()
+						return okObj
 					}
+					return ps.skipValue()
+				case jsonKeyEquals(pk, "function_response"):
+					if allowFnResp {
+						var okObj bool
+						fnSnakeS, fnSnakeE, hasFnSnake, okObj = scanFnResp()
+						return okObj
+					}
+					return ps.skipValue()
+				case jsonKeyEquals(pk, "inlineData"), jsonKeyEquals(pk, "fileData"),
+					jsonKeyEquals(pk, "functionCall"), jsonKeyEquals(pk, "executableCode"),
+					jsonKeyEquals(pk, "codeExecutionResult"):
+					hasNonText = true
+					return ps.skipValue()
+				default:
+					return ps.skipValue()
 				}
-				return true
 			})
+			if !ok {
+				return false
+			}
+			if hasTxt && !isThought && !hasNonText {
+				appendStringSeg(role, txtS, txtE, true, 0, outPrimary, bytesOut)
+				return true
+			}
+			if allowFnResp && (hasFn || hasFnSnake) {
+				respS, respE := fnS, fnE
+				if !hasFn {
+					respS, respE = fnSnakeS, fnSnakeE
+				}
+				*bytesOut += int64(respE - respS)
+				if outFallback != nil && (exactCount || len(sysPrimary)+len(sysSnakePrimary)+len(*outPrimary) == 0) {
+					*outFallback = append(*outFallback, rawPromptSegRef{role: "tool_result", start: respS, end: respE, rawJSON: true})
+				}
+			}
+			return true
 		})
+	}
+
+	walkGeminiParts := func(sub *passthroughScanner, role string, allowFnResp bool, outPrimary, outFallback *[]rawPromptSegRef, bytesOut *int64) bool {
+		var partsPos int
+		hasParts := false
+		if !sub.walkObject(func(k []byte) bool {
+			if jsonKeyEquals(k, "parts") {
+				if sub.pos < len(raw) && raw[sub.pos] == '[' {
+					partsPos = sub.pos
+					hasParts = true
+				} else {
+					hasParts = false
+				}
+				return sub.skipValue()
+			}
+			return sub.skipValue()
+		}) {
+			return false
+		}
+		if hasParts {
+			return walkGeminiPartsArray(partsPos, role, allowFnResp, outPrimary, outFallback, bytesOut)
+		}
+		return true
 	}
 
 	topOK := sc.walkObject(func(k []byte) bool {
@@ -3507,30 +3626,43 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 			toolsSpan, hasTools = [2]int{vs, sc.pos}, true
 			return true
 		case proto == "anthropic" && jsonKeyEquals(k, "system"):
-			return sc.collectContentValue("system", true, 0, &primary, &totalBytes)
-		case proto == "anthropic" && jsonKeyEquals(k, "messages") && sc.pos < len(raw) && raw[sc.pos] == '[':
+			sysPrimary = sysPrimary[:0]
+			sysBytes = 0
+			return sc.collectContentValue("system", true, 0, &sysPrimary, &sysBytes)
+		case proto == "anthropic" && jsonKeyEquals(k, "messages"):
+			msgPrimary = msgPrimary[:0]
+			msgFallback = msgFallback[:0]
+			msgBytes = 0
+			if sc.pos >= len(raw) || raw[sc.pos] != '[' {
+				return sc.skipValue()
+			}
 			return sc.walkArray(func() bool {
 				if sc.pos >= len(raw) || raw[sc.pos] != '{' {
 					return sc.skipValue()
 				}
-				var rS, rE, cS int
-				hasR, hasC, consumedC := false, false, false
+				var rS, rE, cS, cE int
+				hasR, hasC, cIsStr := false, false, false
 				ok := sc.walkObject(func(mk []byte) bool {
 					switch {
-					case jsonKeyEquals(mk, "role") && sc.pos < len(raw) && raw[sc.pos] == '"':
-						var okS bool
-						rS, rE, okS = sc.scanString()
-						hasR = okS
-						return okS
+					case jsonKeyEquals(mk, "role"):
+						if sc.pos < len(raw) && raw[sc.pos] == '"' {
+							var okS bool
+							rS, rE, okS = sc.scanString()
+							hasR = okS
+							return okS
+						}
+						hasR = false
+						return sc.skipValue()
 					case jsonKeyEquals(mk, "content"):
-						if hasR {
-							consumedC = true
-							if jsonKeyEquals(raw[rS:rE], "user") {
-								return walkAnthropicUserContent(&sc)
-							}
-							return sc.skipValue()
+						if sc.pos < len(raw) && raw[sc.pos] == '"' {
+							var okS bool
+							cS, cE, okS = sc.scanString()
+							cIsStr = okS
+							hasC = okS
+							return okS
 						}
 						cS = sc.pos
+						cIsStr = false
 						hasC = true
 						return sc.skipValue()
 					default:
@@ -3540,47 +3672,89 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 				if !ok {
 					return false
 				}
-				if !consumedC && hasR && hasC && jsonKeyEquals(raw[rS:rE], "user") {
+				if hasR && hasC && jsonKeyEquals(raw[rS:rE], "user") {
+					if cIsStr {
+						appendStringSeg("user", cS, cE, true, 0, &msgPrimary, &msgBytes)
+						return true
+					}
 					sub := passthroughScanner{raw: raw, pos: cS}
-					return walkAnthropicUserContent(&sub)
+					return walkAnthropicUserContent(&sub, &msgPrimary, &msgFallback, &msgBytes)
 				}
 				return true
 			})
-		case proto == "gemini" && (jsonKeyEquals(k, "systemInstruction") || jsonKeyEquals(k, "system_instruction")) && sc.pos < len(raw) && raw[sc.pos] == '{':
-			return walkGeminiParts(&sc, "system", false)
-		case proto == "gemini" && jsonKeyEquals(k, "contents") && sc.pos < len(raw) && raw[sc.pos] == '[':
+		case proto == "gemini" && jsonKeyEquals(k, "systemInstruction"):
+			sysPrimary = sysPrimary[:0]
+			sysBytes = 0
+			if sc.pos < len(raw) && raw[sc.pos] == '{' {
+				return walkGeminiParts(&sc, "system", false, &sysPrimary, nil, &sysBytes)
+			}
+			return sc.skipValue()
+		case proto == "gemini" && jsonKeyEquals(k, "system_instruction"):
+			sysSnakePrimary = sysSnakePrimary[:0]
+			sysSnakeBytes = 0
+			if sc.pos < len(raw) && raw[sc.pos] == '{' {
+				return walkGeminiParts(&sc, "system", false, &sysSnakePrimary, nil, &sysSnakeBytes)
+			}
+			return sc.skipValue()
+		case proto == "gemini" && jsonKeyEquals(k, "contents"):
+			msgPrimary = msgPrimary[:0]
+			msgFallback = msgFallback[:0]
+			msgBytes = 0
+			if sc.pos >= len(raw) || raw[sc.pos] != '[' {
+				return sc.skipValue()
+			}
 			return sc.walkArray(func() bool {
 				if sc.pos >= len(raw) || raw[sc.pos] != '{' {
 					return sc.skipValue()
 				}
-				elemStart := sc.pos
-				var rS, rE int
-				hasR := false
+				var rS, rE, partsPos int
+				hasR, hasParts := false, false
 				if !sc.walkObject(func(ck []byte) bool {
-					if jsonKeyEquals(ck, "role") && sc.pos < len(raw) && raw[sc.pos] == '"' {
-						var okS bool
-						rS, rE, okS = sc.scanString()
-						hasR = okS
-						return okS
+					switch {
+					case jsonKeyEquals(ck, "role"):
+						if sc.pos < len(raw) && raw[sc.pos] == '"' {
+							var okS bool
+							rS, rE, okS = sc.scanString()
+							hasR = okS
+							return okS
+						}
+						hasR = false
+						return sc.skipValue()
+					case jsonKeyEquals(ck, "parts"):
+						if sc.pos < len(raw) && raw[sc.pos] == '[' {
+							partsPos = sc.pos
+							hasParts = true
+						} else {
+							hasParts = false
+						}
+						return sc.skipValue()
+					default:
+						return sc.skipValue()
 					}
-					return sc.skipValue()
 				}) {
 					return false
 				}
 				if hasR && !jsonKeyEquals(raw[rS:rE], "") && !jsonKeyEquals(raw[rS:rE], "user") {
 					return true
 				}
-				sub := passthroughScanner{raw: raw, pos: elemStart}
-				return walkGeminiParts(&sub, "user", true)
+				if hasParts {
+					return walkGeminiPartsArray(partsPos, "user", true, &msgPrimary, &msgFallback, &msgBytes)
+				}
+				return true
 			})
 		case proto != "anthropic" && proto != "gemini" && jsonKeyEquals(k, "instructions"):
+			sysPrimary = sysPrimary[:0]
+			sysBytes = 0
 			if sc.pos < len(raw) && raw[sc.pos] == '"' {
-				return sc.collectContentValue("system", true, 0, &primary, &totalBytes)
+				return sc.collectContentValue("system", true, 0, &sysPrimary, &sysBytes)
 			}
 			return sc.skipValue()
 		case proto != "anthropic" && proto != "gemini" && jsonKeyEquals(k, "input"):
+			inputPrimary = inputPrimary[:0]
+			inputFallback = inputFallback[:0]
+			inputBytes = 0
 			if sc.pos < len(raw) && raw[sc.pos] == '"' {
-				return sc.collectContentValue("user", true, 0, &primary, &totalBytes)
+				return sc.collectContentValue("user", true, 0, &inputPrimary, &inputBytes)
 			}
 			if sc.pos >= len(raw) || raw[sc.pos] != '[' {
 				return sc.skipValue()
@@ -3589,26 +3763,50 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 				if sc.pos >= len(raw) || raw[sc.pos] != '{' {
 					return sc.skipValue()
 				}
-				var tS, tE, rS, rE, cS, oS int
-				hasT, hasR, hasC, hasO := false, false, false, false
+				var tS, tE, rS, rE, cS, cE, oS, oE int
+				hasT, hasR, hasC, cIsStr, hasO, oIsStr := false, false, false, false, false, false
 				ok := sc.walkObject(func(ik []byte) bool {
 					switch {
-					case jsonKeyEquals(ik, "type") && sc.pos < len(raw) && raw[sc.pos] == '"':
-						var okS bool
-						tS, tE, okS = sc.scanString()
-						hasT = okS
-						return okS
-					case jsonKeyEquals(ik, "role") && sc.pos < len(raw) && raw[sc.pos] == '"':
-						var okS bool
-						rS, rE, okS = sc.scanString()
-						hasR = okS
-						return okS
+					case jsonKeyEquals(ik, "type"):
+						if sc.pos < len(raw) && raw[sc.pos] == '"' {
+							var okS bool
+							tS, tE, okS = sc.scanString()
+							hasT = okS
+							return okS
+						}
+						hasT = false
+						return sc.skipValue()
+					case jsonKeyEquals(ik, "role"):
+						if sc.pos < len(raw) && raw[sc.pos] == '"' {
+							var okS bool
+							rS, rE, okS = sc.scanString()
+							hasR = okS
+							return okS
+						}
+						hasR = false
+						return sc.skipValue()
 					case jsonKeyEquals(ik, "content"):
+						if sc.pos < len(raw) && raw[sc.pos] == '"' {
+							var okS bool
+							cS, cE, okS = sc.scanString()
+							cIsStr = okS
+							hasC = okS
+							return okS
+						}
 						cS = sc.pos
+						cIsStr = false
 						hasC = true
 						return sc.skipValue()
 					case jsonKeyEquals(ik, "output"):
+						if sc.pos < len(raw) && raw[sc.pos] == '"' {
+							var okS bool
+							oS, oE, okS = sc.scanString()
+							oIsStr = okS
+							hasO = okS
+							return okS
+						}
 						oS = sc.pos
+						oIsStr = false
 						hasO = true
 						return sc.skipValue()
 					default:
@@ -3620,7 +3818,12 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 				}
 				if hasT && jsonKeyEquals(raw[tS:tE], "function_call_output") {
 					if hasO {
-						return collectRawContentSegsAt(raw, "tool_result", oS, exactCount, len(primary), &fallback, &totalBytes)
+						primaryLen := len(sysPrimary) + len(inputPrimary) + len(msgPrimary)
+						if oIsStr {
+							appendStringSeg("tool_result", oS, oE, exactCount, primaryLen, &inputFallback, &inputBytes)
+							return true
+						}
+						return collectRawContentSegsAt(raw, "tool_result", oS, exactCount, primaryLen, &inputFallback, &inputBytes)
 					}
 					return true
 				}
@@ -3638,42 +3841,49 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 						role = "user"
 					}
 					if role != "" {
-						return collectRawContentSegsAt(raw, role, cS, true, 0, &primary, &totalBytes)
+						if cIsStr {
+							appendStringSeg(role, cS, cE, true, 0, &inputPrimary, &inputBytes)
+							return true
+						}
+						return collectRawContentSegsAt(raw, role, cS, true, 0, &inputPrimary, &inputBytes)
 					}
 				}
 				return true
 			})
-		case proto != "anthropic" && proto != "gemini" && jsonKeyEquals(k, "messages") && sc.pos < len(raw) && raw[sc.pos] == '[':
+		case proto != "anthropic" && proto != "gemini" && jsonKeyEquals(k, "messages"):
+			msgPrimary = msgPrimary[:0]
+			msgFallback = msgFallback[:0]
+			msgBytes = 0
+			if sc.pos >= len(raw) || raw[sc.pos] != '[' {
+				return sc.skipValue()
+			}
 			return sc.walkArray(func() bool {
 				if sc.pos >= len(raw) || raw[sc.pos] != '{' {
 					return sc.skipValue()
 				}
-				var rS, rE, cS int
-				hasR, hasC, consumedC := false, false, false
+				var rS, rE, cS, cE int
+				hasR, hasC, cIsStr := false, false, false
 				ok := sc.walkObject(func(mk []byte) bool {
 					switch {
-					case jsonKeyEquals(mk, "role") && sc.pos < len(raw) && raw[sc.pos] == '"':
-						var okS bool
-						rS, rE, okS = sc.scanString()
-						hasR = okS
-						return okS
+					case jsonKeyEquals(mk, "role"):
+						if sc.pos < len(raw) && raw[sc.pos] == '"' {
+							var okS bool
+							rS, rE, okS = sc.scanString()
+							hasR = okS
+							return okS
+						}
+						hasR = false
+						return sc.skipValue()
 					case jsonKeyEquals(mk, "content"):
-						if hasR {
-							consumedC = true
-							switch {
-							case jsonKeyEquals(raw[rS:rE], "system"):
-								return sc.collectContentValue("system", true, 0, &primary, &totalBytes)
-							case jsonKeyEquals(raw[rS:rE], "developer"):
-								return sc.collectContentValue("developer", true, 0, &primary, &totalBytes)
-							case jsonKeyEquals(raw[rS:rE], "user"):
-								return sc.collectContentValue("user", true, 0, &primary, &totalBytes)
-							case jsonKeyEquals(raw[rS:rE], "tool"):
-								return sc.collectContentValue("tool_result", exactCount, len(primary), &fallback, &totalBytes)
-							default:
-								return sc.skipValue()
-							}
+						if sc.pos < len(raw) && raw[sc.pos] == '"' {
+							var okS bool
+							cS, cE, okS = sc.scanString()
+							cIsStr = okS
+							hasC = okS
+							return okS
 						}
 						cS = sc.pos
+						cIsStr = false
 						hasC = true
 						return sc.skipValue()
 					default:
@@ -3683,16 +3893,33 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 				if !ok {
 					return false
 				}
-				if !consumedC && hasR && hasC {
+				if hasR && hasC {
 					switch {
 					case jsonKeyEquals(raw[rS:rE], "system"):
-						return collectRawContentSegsAt(raw, "system", cS, true, 0, &primary, &totalBytes)
+						if cIsStr {
+							appendStringSeg("system", cS, cE, true, 0, &msgPrimary, &msgBytes)
+							return true
+						}
+						return collectRawContentSegsAt(raw, "system", cS, true, 0, &msgPrimary, &msgBytes)
 					case jsonKeyEquals(raw[rS:rE], "developer"):
-						return collectRawContentSegsAt(raw, "developer", cS, true, 0, &primary, &totalBytes)
+						if cIsStr {
+							appendStringSeg("developer", cS, cE, true, 0, &msgPrimary, &msgBytes)
+							return true
+						}
+						return collectRawContentSegsAt(raw, "developer", cS, true, 0, &msgPrimary, &msgBytes)
 					case jsonKeyEquals(raw[rS:rE], "user"):
-						return collectRawContentSegsAt(raw, "user", cS, true, 0, &primary, &totalBytes)
+						if cIsStr {
+							appendStringSeg("user", cS, cE, true, 0, &msgPrimary, &msgBytes)
+							return true
+						}
+						return collectRawContentSegsAt(raw, "user", cS, true, 0, &msgPrimary, &msgBytes)
 					case jsonKeyEquals(raw[rS:rE], "tool"):
-						return collectRawContentSegsAt(raw, "tool_result", cS, exactCount, len(primary), &fallback, &totalBytes)
+						primaryLen := len(sysPrimary) + len(inputPrimary) + len(msgPrimary)
+						if cIsStr {
+							appendStringSeg("tool_result", cS, cE, exactCount, primaryLen, &msgFallback, &msgBytes)
+							return true
+						}
+						return collectRawContentSegsAt(raw, "tool_result", cS, exactCount, primaryLen, &msgFallback, &msgBytes)
 					}
 				}
 				return true
@@ -3703,6 +3930,30 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 	})
 	if !topOK {
 		return passthroughInspection{}, false
+	}
+
+	// Merge section slices in canonical extractProxyPromptSegments order (zero-copy in common single-section case).
+	totalBytes = sysBytes + sysSnakeBytes + inputBytes + msgBytes
+	switch {
+	case len(sysPrimary) == 0 && len(sysSnakePrimary) == 0 && len(inputPrimary) == 0:
+		primary = msgPrimary
+	case len(sysSnakePrimary) == 0 && len(inputPrimary) == 0 && len(msgPrimary) == 0:
+		primary = sysPrimary
+	case len(sysPrimary) == 0 && len(sysSnakePrimary) == 0 && len(msgPrimary) == 0:
+		primary = inputPrimary
+	default:
+		primary = make([]rawPromptSegRef, 0, len(sysPrimary)+len(sysSnakePrimary)+len(inputPrimary)+len(msgPrimary))
+		primary = append(primary, sysPrimary...)
+		primary = append(primary, sysSnakePrimary...)
+		primary = append(primary, inputPrimary...)
+		primary = append(primary, msgPrimary...)
+	}
+	if len(inputFallback) == 0 {
+		fallback = msgFallback
+	} else if len(msgFallback) == 0 {
+		fallback = inputFallback
+	} else {
+		fallback = append(inputFallback, msgFallback...)
 	}
 
 	var out passthroughInspection
@@ -4025,6 +4276,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	compileCtx := withRequestUsageTracker(r.Context(), usageTracker)
 	compileCtx = withRequestTokenCache(compileCtx)
 	compileCtx = withPrimaryProfile(compileCtx, p)
+	compileCtx = withProxyRequestProfileOverrides(compileCtx, extractProxyRequestProfileOverrides(r))
 	callOrigin := modelCallOriginLiveProxy
 	var dryRunExperimentID string
 	if dryRun {
@@ -4671,12 +4923,9 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		logIDs = append(logIDs, passLogID)
 	} else if len(logIDs) == 0 && !hadLogsBeforeBudget && !mutated {
 		snapRole, snapText := extractProxyPromptSnapshot(adapter.protocol, payload)
-		compilerCB.SyncTarget(compilerCBTargetKey(p))
 		fbProfile, hasFallback, _ := resolveFallbackProfile(cfg, p)
-		if hasFallback {
-			fallbackCompilerCB.SyncTarget(compilerCBTargetKey(fbProfile))
-		}
-		circuitBlocked := !compilerCB.CanAdmit() && (!hasFallback || !fallbackCompilerCB.CanAdmit())
+		fbUsable := hasFallback && isCompilerConfigured(fbProfile)
+		circuitBlocked := !compilerCB.CanAdmitTarget(compilerCBTargetKey(p)) && (!fbUsable || !fallbackCompilerCB.CanAdmitTarget(compilerCBTargetKey(fbProfile)))
 		fallbackDecision, fallbackStrategy, fallbackReason = detectProxyPassthroughReason(
 			adapter.protocol, payload, blocks, skipCache, compressDev, budgetExceeded, circuitBlocked, policy,
 		)

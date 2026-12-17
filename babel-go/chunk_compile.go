@@ -123,9 +123,41 @@ type compileChunkPlan struct {
 	maskComputed bool
 }
 
+func chunkLiteralMask(text string) []bool {
+	hasJSONDelim := strings.Contains(text, "{") || strings.Contains(text, "[")
+	mask, codeMask := outlineLiteralMaskWithCode(text, hasJSONDelim)
+	if len(text) == 0 {
+		return mask
+	}
+	if len(mask) != len(text) {
+		m := make([]bool, len(text))
+		copy(m, mask)
+		mask = m
+	}
+	fmEnd := frontmatterEndOffset(text)
+	if fmEnd > 0 {
+		// Protect every byte inside YAML frontmatter while leaving the trailing newline
+		// after closing '---' unmasked so chunk splitters may break cleanly right after it.
+		fmMaskEnd := fmEnd
+		if fmMaskEnd <= len(text) && text[fmMaskEnd-1] == '\n' {
+			fmMaskEnd--
+			if fmMaskEnd > 0 && text[fmMaskEnd-1] == '\r' {
+				fmMaskEnd--
+			}
+		}
+		markMaskSpan(mask, 0, fmMaskEnd)
+	}
+	if hasJSONDelim {
+		for _, span := range findValidJSONSpansOutsideFences(text, mask, codeMask, fmEnd) {
+			markMaskSpan(mask, span[0], span[1])
+		}
+	}
+	return mask
+}
+
 func (p *compileChunkPlan) literalMask() []bool {
 	if !p.maskComputed {
-		p.mask = outlineLiteralMask(p.text)
+		p.mask = chunkLiteralMask(p.text)
 		p.maskComputed = true
 	}
 	return p.mask
@@ -252,7 +284,7 @@ func splitHeadingSectionChunksWithMask(text string, target, minTail int, mask []
 		minTail = autoHeadingSectionMinRunesEN
 	}
 	if mask == nil {
-		mask = outlineLiteralMask(text)
+		mask = chunkLiteralMask(text)
 	}
 	offsets := topLevelHeadingOffsets(text, mask)
 	if len(offsets) < 2 {
@@ -299,7 +331,7 @@ func splitSectionChunksWithMask(text string, target, minTail int, mask []bool) [
 		return []string{text}
 	}
 	if mask == nil {
-		mask = outlineLiteralMask(text)
+		mask = chunkLiteralMask(text)
 	}
 	var chunks []string
 	chunkStart := 0
@@ -384,7 +416,7 @@ func splitCompileChunksWithMinAndMask(text string, target, minTail int, mask []b
 		return []string{text}
 	}
 	if mask == nil {
-		mask = outlineLiteralMask(text)
+		mask = chunkLiteralMask(text)
 	}
 
 	// 增量累加 rune 数，避免在每个换行上重扫整段前缀（原实现是 O(N²)）。

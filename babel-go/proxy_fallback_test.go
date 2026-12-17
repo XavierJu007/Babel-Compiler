@@ -223,13 +223,13 @@ func TestFallbackRoutingUsesFallbackTokenizerNegativeCacheAndActiveCooldownKey(t
 	}
 	primaryFmtKey := makeCacheKey(fmtDialect, primary, fmtText)
 	fbFmtKey := makeCacheKey(fmtDialect, fallback, fmtText)
-	recordWarmupFailure(primaryFmtKey, "审计响应格式异常: primary old noise")
+	recordWarmupFailure(warmupValidationFailureKey(primaryFmtKey, &cfg, primary, nil), "审计响应格式异常: primary old noise")
 
 	translateMessageBlockWithOptions(context.Background(), "openai", "system", fmtText, primary, dialect, nil, nil, &cfg, false)
 	if fbCalls.Load() != 1 {
 		t.Fatalf("expected primary cooldown not to block fallback (want 1 fb call, got %d)", fbCalls.Load())
 	}
-	if reason, ok := getWarmupFailureReason(fbFmtKey); !ok || !strings.Contains(reason, "审计响应格式") {
+	if reason, ok := getWarmupFailureReason(warmupValidationFailureKey(fbFmtKey, &cfg, fallback, nil)); !ok || !strings.Contains(reason, "审计响应格式") {
 		t.Fatalf("expected audit format cooldown recorded on fallback activeKey %q, got ok=%v reason=%q", fbFmtKey, ok, reason)
 	}
 	// Second attempt on fallback must hit audit_format_cooldown on fbFmtKey and skip calling fallback again.

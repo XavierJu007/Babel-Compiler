@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -465,5 +466,118 @@ func TestIsEnglishOnlySourceDifferentialEquivalence(t *testing.T) {
 		if got, want := isEnglishOnlySource(s), ref(s); got != want {
 			t.Fatalf("isEnglishOnlySource(%q) = %v, want %v", s, got, want)
 		}
+	}
+}
+
+func BenchmarkOutlineLiteralMaskPathological120KB(b *testing.B) {
+	tilde120KB := "~~~\n" + strings.Repeat("~~~x ", 24000)
+	bt120KB := "```\n" + strings.Repeat("```x ", 24000)
+	manyTildeLines := strings.Repeat("~~~x\n", 24000)
+	manyBTQuad := strings.Repeat("````x\n```\n", 12000)
+
+	b.Run("tilde_120kb_singleline", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			_, _ = outlineLiteralMaskWithCode(tilde120KB, true)
+		}
+	})
+	b.Run("backtick_120kb_singleline", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			_, _ = outlineLiteralMaskWithCode(bt120KB, true)
+		}
+	})
+	b.Run("tilde_120kb_multiline", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			_, _ = outlineLiteralMaskWithCode(manyTildeLines, true)
+		}
+	})
+	b.Run("backtick_120kb_quad_unmatched", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			_, _ = outlineLiteralMaskWithCode(manyBTQuad, true)
+		}
+	})
+}
+
+func TestS8OutlineLiteralMaskLinearTimeAndIndentedTildeFence(t *testing.T) {
+	// 1. Linear-time guarantee on pathological 120KB fence inputs (previously ~763ms-1.87s O(n^2)).
+	pathological := []struct {
+		name string
+		text string
+	}{
+		{"tilde_120kb_singleline", "~~~\n" + strings.Repeat("~~~x ", 24000)},
+		{"backtick_120kb_singleline", "```\n" + strings.Repeat("```x ", 24000)},
+		{"tilde_120kb_multiline", strings.Repeat("~~~x\n", 24000)},
+		{"backtick_120kb_quad_unmatched", strings.Repeat("````x\n```\n", 12000)},
+	}
+	for _, tc := range pathological {
+		t.Run(tc.name, func(t *testing.T) {
+			t0 := time.Now()
+			mask, codeMask := outlineLiteralMaskWithCode(tc.text, true)
+			elapsed := time.Since(t0)
+			if len(mask) != len(tc.text) || len(codeMask) != len(tc.text) {
+				t.Fatalf("mask len mismatch: got (%d,%d) want %d", len(mask), len(codeMask), len(tc.text))
+			}
+			// Under -race, O(N) completes in a few milliseconds; O(n^2) would take seconds.
+			if elapsed > 200*time.Millisecond {
+				t.Fatalf("%s took %v (expected linear time <200ms)", tc.name, elapsed)
+			}
+			// Unmatched opener on line 0 must still mask the full tail.
+			if !mask[0] || !mask[len(tc.text)-1] {
+				t.Fatalf("%s expected full unclosed fence mask, got mask[0]=%v mask[last]=%v", tc.name, mask[0], mask[len(tc.text)-1])
+			}
+		})
+	}
+
+	// 2. 4-space-indented ~~~ fence inside a list item is masked & extracted consistently.
+	indentedTilde := "- Step 1:\n    ~~~go\n    1. inside list fence\n    ~~~\n2. outside line\n"
+	mask, codeMask := outlineLiteralMaskWithCode(indentedTilde, true)
+	insideIdx := strings.Index(indentedTilde, "1. inside")
+	outsideIdx := strings.Index(indentedTilde, "2. outside")
+	if !mask[insideIdx] || !codeMask[insideIdx] {
+		t.Fatalf("expected 4-space-indented ~~~ fence body to be masked (mask=%v codeMask=%v)", mask[insideIdx], codeMask[insideIdx])
+	}
+	if mask[outsideIdx] || codeMask[outsideIdx] {
+		t.Fatalf("expected line after 4-space-indented ~~~ fence to remain unmasked")
+	}
+	codes := codeLiterals(indentedTilde)
+	if len(codes) != 1 || codes[0].body != "    1. inside list fence" {
+		t.Fatalf("unexpected codeLiterals for indented ~~~ fence: %+v", codes)
+	}
+
+	// 3. Top-level 0-space ~~~ fence must NOT be closed prematurely by an inner 4-space ~~~ line.
+	nested := "~~~md\n    ~~~\nstill inside\n~~~\nafter"
+	nMask, _ := outlineLiteralMaskWithCode(nested, true)
+	stillIdx := strings.Index(nested, "still inside")
+	afterIdx := strings.Index(nested, "after")
+	if !nMask[stillIdx] {
+		t.Fatalf("top-level ~~~ fence was prematurely closed by inner 4-space ~~~")
+	}
+	if nMask[afterIdx] {
+		t.Fatalf("text after top-level ~~~ fence was unexpectedly masked")
+	}
+}
+
+func TestS8StrictTechnicalLiteralSelfIdentity(t *testing.T) {
+	selfCases := []string{
+		"-0X0-",
+		"--0x10",
+		"-v1.2.3-rc.1",
+		"--v1.2.3-alpha.1",
+		"-0xdeadbeef-0x10",
+		"range -0x10-0x20 and -1.0.0-beta.1",
+	}
+	for _, s := range selfCases {
+		if issues := CheckLiteralInvariants(s, s); len(issues) != 0 {
+			t.Fatalf("CheckLiteralInvariants(%q, %q) false positive: %v", s, s, issues)
+		}
+		if issues := CheckDeterministicInvariants(s, s, nil); len(issues) != 0 {
+			t.Fatalf("CheckDeterministicInvariants(%q, %q) false positive: %v", s, s, issues)
+		}
+	}
+	// Dropping legitimate negative hex or semver prerelease must still be caught.
+	if issues := CheckLiteralInvariants("offset -0x10 and tag v1.2.3-rc.1", "offset 0x10 and tag v1.2.3-rc.1"); len(issues) == 0 {
+		t.Fatal("expected dropped minus on -0x10 to be caught")
+	}
+	if issues := CheckLiteralInvariants("tag v1.2.3-rc.1", "tag v1.2.3"); len(issues) == 0 {
+		t.Fatal("expected dropped prerelease tag on v1.2.3-rc.1 to be caught")
 	}
 }

@@ -184,6 +184,9 @@ func TestComposeDialectSelectsEnglishPromptForPureEnglish(t *testing.T) {
 	if !strings.Contains(enWithDomains.Guidance, `"canonical":`) {
 		t.Fatalf("expected English canonical key in English-only guidance, got: %s", enWithDomains.Guidance)
 	}
+	if containsHanScript(enWithDomains.Guidance) {
+		t.Fatalf("English-only domain_guidance leaked Han characters: %s", enWithDomains.Guidance)
+	}
 	zh, err := composeDialect("", nil, "Always validate HMAC 签名并检查时间戳。")
 	if err != nil {
 		t.Fatal(err)

@@ -76,7 +76,9 @@ func isAuditFormatValidationError(v ValidationResult) bool {
 		trimmed := strings.TrimSpace(issue)
 		if !strings.HasPrefix(trimmed, "审计响应格式错误:") &&
 			!strings.HasPrefix(trimmed, "盲读响应格式错误:") &&
-			!strings.HasPrefix(trimmed, "阅读器响应格式错误:") {
+			!strings.HasPrefix(trimmed, "阅读器响应格式错误:") &&
+			!strings.HasPrefix(trimmed, "独立阅读响应格式错误:") &&
+			!strings.HasPrefix(trimmed, "独立阅读对照响应格式错误:") {
 			return false
 		}
 	}

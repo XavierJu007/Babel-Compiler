@@ -225,16 +225,26 @@ type ProxyLog struct {
 
 // ==================== 编译器故障熔断器 ====================
 
-type CircuitBreaker struct {
-	mu           sync.RWMutex
+const circuitBreakerMaxTargets = 64
+
+type cbTargetState struct {
 	failures     int
-	threshold    int
-	cooldown     time.Duration
 	openedAt     time.Time
 	halfOpenBusy bool
 	probeID      uint64
 	lastError    string
-	targetKey    string
+	lastUsed     int64
+}
+
+type CircuitBreaker struct {
+	mu            sync.RWMutex
+	threshold     int
+	cooldown      time.Duration
+	unkeyed       cbTargetState
+	unkeyedSeeded bool
+	targets       map[string]*cbTargetState
+	activeKey     string
+	seq           int64
 }
 
 func sanitizeCircuitError(reason string) string {
@@ -254,6 +264,84 @@ func newCircuitBreaker(threshold int, cooldown time.Duration) *CircuitBreaker {
 	return &CircuitBreaker{threshold: threshold, cooldown: cooldown}
 }
 
+func (cb *CircuitBreaker) stateForReadLocked(targetKey string) *cbTargetState {
+	if targetKey == "" {
+		targetKey = cb.activeKey
+	}
+	if targetKey != "" && cb.targets != nil {
+		if st, ok := cb.targets[targetKey]; ok {
+			return st
+		}
+	}
+	if cb.unkeyedSeeded && len(cb.targets) == 0 {
+		return &cb.unkeyed
+	}
+	if targetKey == "" {
+		return &cb.unkeyed
+	}
+	return nil
+}
+
+func (cb *CircuitBreaker) ensureStateLocked(targetKey string) *cbTargetState {
+	if targetKey == "" {
+		targetKey = cb.activeKey
+	}
+	if targetKey == "" {
+		return &cb.unkeyed
+	}
+	if cb.targets == nil {
+		cb.targets = make(map[string]*cbTargetState)
+	}
+	if st, ok := cb.targets[targetKey]; ok {
+		cb.seq++
+		st.lastUsed = cb.seq
+		return st
+	}
+	var st *cbTargetState
+	if cb.unkeyedSeeded && len(cb.targets) == 0 {
+		migrated := cb.unkeyed
+		cb.unkeyed = cbTargetState{}
+		cb.unkeyedSeeded = false
+		st = &migrated
+	} else {
+		if len(cb.targets) >= circuitBreakerMaxTargets {
+			var oldestKey string
+			var oldestSeq int64
+			first := true
+			for k, v := range cb.targets {
+				if k == cb.activeKey {
+					continue
+				}
+				if first || v.lastUsed < oldestSeq {
+					oldestKey = k
+					oldestSeq = v.lastUsed
+					first = false
+				}
+			}
+			if first {
+				for k, v := range cb.targets {
+					if first || v.lastUsed < oldestSeq {
+						oldestKey = k
+						oldestSeq = v.lastUsed
+						first = false
+					}
+				}
+			}
+			if oldestKey != "" {
+				delete(cb.targets, oldestKey)
+			}
+		}
+		st = &cbTargetState{}
+	}
+	cb.seq++
+	st.lastUsed = cb.seq
+	cb.targets[targetKey] = st
+	if cb.activeKey == "" {
+		cb.activeKey = targetKey
+	}
+	return st
+}
+
 func (cb *CircuitBreaker) Allow() bool {
 	allowed, _ := cb.Acquire()
 	return allowed
@@ -262,49 +350,111 @@ func (cb *CircuitBreaker) Allow() bool {
 // IsOpen 只读快判：熔断器正处于冷却窗口内、会直接拒绝请求时返回 true。
 // 它不占用半开探针，因此可以在排队/建连之前提前短路。
 func (cb *CircuitBreaker) IsOpen() bool {
+	return cb.IsOpenTarget("")
+}
+
+func (cb *CircuitBreaker) IsOpenTarget(targetKey string) bool {
 	cb.mu.RLock()
 	defer cb.mu.RUnlock()
-	return cb.failures >= cb.threshold && time.Since(cb.openedAt) < cb.cooldown
+	st := cb.stateForReadLocked(targetKey)
+	if st == nil {
+		return false
+	}
+	return st.failures >= cb.threshold && time.Since(st.openedAt) < cb.cooldown
 }
 
 // CanAdmit 只读快判：当熔断器处于 OPEN 冷却期或 HALF-OPEN 已有探针在途时返回 false，
 // 避免并发请求持续入队/刷日志后又被 Acquire() 立即丢弃。
 func (cb *CircuitBreaker) CanAdmit() bool {
+	return cb.CanAdmitTarget("")
+}
+
+func (cb *CircuitBreaker) CanAdmitTarget(targetKey string) bool {
 	cb.mu.RLock()
 	defer cb.mu.RUnlock()
-	if cb.failures < cb.threshold {
+	st := cb.stateForReadLocked(targetKey)
+	if st == nil || st.failures < cb.threshold {
 		return true
 	}
-	if time.Since(cb.openedAt) < cb.cooldown {
+	if time.Since(st.openedAt) < cb.cooldown {
 		return false
 	}
-	return !cb.halfOpenBusy
+	return !st.halfOpenBusy
 }
 
 func (cb *CircuitBreaker) Acquire() (bool, uint64) {
+	return cb.AcquireTarget("")
+}
+
+func (cb *CircuitBreaker) AcquireTarget(targetKey string) (bool, uint64) {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	if cb.failures < cb.threshold {
+	key := targetKey
+	if key == "" {
+		key = cb.activeKey
+	}
+	if key != "" && cb.activeKey == "" {
+		cb.activeKey = key
+	}
+	var st *cbTargetState
+	if key != "" {
+		if cb.unkeyedSeeded && len(cb.targets) == 0 {
+			st = cb.ensureStateLocked(key)
+		} else if cb.targets != nil {
+			st = cb.targets[key]
+		}
+	} else {
+		st = &cb.unkeyed
+	}
+	if st == nil || st.failures < cb.threshold {
 		return true, 0
 	}
-	if time.Since(cb.openedAt) < cb.cooldown {
+	if time.Since(st.openedAt) < cb.cooldown {
 		return false, 0
 	}
-	if !cb.halfOpenBusy {
-		cb.halfOpenBusy = true
-		cb.probeID++
-		return true, cb.probeID
+	if !st.halfOpenBusy {
+		st.halfOpenBusy = true
+		st.probeID++
+		cb.seq++
+		st.lastUsed = cb.seq
+		return true, st.probeID
 	}
 	return false, 0
 }
 
 func (cb *CircuitBreaker) RecordSuccess() {
+	cb.RecordSuccessTarget("")
+}
+
+func (cb *CircuitBreaker) RecordSuccessTarget(targetKey string) {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	cb.failures = 0
-	cb.halfOpenBusy = false
-	cb.openedAt = time.Time{}
-	cb.lastError = ""
+	key := targetKey
+	if key == "" {
+		key = cb.activeKey
+	}
+	if key != "" && cb.activeKey == "" {
+		cb.activeKey = key
+	}
+	if key == "" {
+		cb.unkeyed = cbTargetState{}
+		cb.unkeyedSeeded = false
+		return
+	}
+	if cb.unkeyedSeeded && len(cb.targets) == 0 {
+		cb.unkeyed = cbTargetState{}
+		cb.unkeyedSeeded = false
+	}
+	if cb.targets != nil {
+		if st, ok := cb.targets[key]; ok {
+			st.failures = 0
+			st.halfOpenBusy = false
+			st.openedAt = time.Time{}
+			st.lastError = ""
+			cb.seq++
+			st.lastUsed = cb.seq
+		}
+	}
 }
 
 func (cb *CircuitBreaker) RecordFailure() {
@@ -312,36 +462,59 @@ func (cb *CircuitBreaker) RecordFailure() {
 }
 
 func (cb *CircuitBreaker) RecordFailureWithReason(reason string) {
+	cb.RecordFailureWithReasonTarget("", reason)
+}
+
+func (cb *CircuitBreaker) RecordFailureWithReasonTarget(targetKey, reason string) {
 	safeReason := sanitizeCircuitError(reason)
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	cb.halfOpenBusy = false
-	cb.failures++
-	if safeReason != "" {
-		cb.lastError = safeReason
+	key := targetKey
+	if key == "" {
+		key = cb.activeKey
 	}
-	if cb.failures >= cb.threshold {
-		cb.openedAt = time.Now()
+	var st *cbTargetState
+	if key == "" {
+		st = &cb.unkeyed
+		cb.unkeyedSeeded = true
+	} else {
+		st = cb.ensureStateLocked(key)
+	}
+	st.halfOpenBusy = false
+	st.failures++
+	if safeReason != "" {
+		st.lastError = safeReason
+	}
+	if st.failures >= cb.threshold {
+		st.openedAt = time.Now()
 	}
 }
 
 // A caller cancellation says nothing about service health. Release a possible
 // half-open probe without counting a failure or clearing previous failures.
 func (cb *CircuitBreaker) ReleaseProbe(probeID uint64) {
+	cb.ReleaseProbeTarget("", probeID)
+}
+
+func (cb *CircuitBreaker) ReleaseProbeTarget(targetKey string, probeID uint64) {
+	if probeID == 0 {
+		return
+	}
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	if probeID != 0 && cb.halfOpenBusy && probeID == cb.probeID {
-		cb.halfOpenBusy = false
+	st := cb.stateForReadLocked(targetKey)
+	if st != nil && st.halfOpenBusy && probeID == st.probeID {
+		st.halfOpenBusy = false
 	}
 }
 
 func (cb *CircuitBreaker) Reset() {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	cb.failures = 0
-	cb.halfOpenBusy = false
-	cb.openedAt = time.Time{}
-	cb.lastError = ""
+	cb.unkeyed = cbTargetState{}
+	cb.unkeyedSeeded = false
+	cb.targets = nil
+	cb.activeKey = ""
 }
 
 func compilerCBTargetKey(p Profile) string {
@@ -354,50 +527,64 @@ func compilerCBTargetKey(p Profile) string {
 	return endpoint + "\x00" + eff.Model + "\x00" + credHash
 }
 
-// SyncTarget scopes circuit-breaker state to a specific (endpoint, model, credHash)
-// target so config hot-reload onto a new profile clears stale outages without
-// disrupting tests that seed a fresh breaker before the first request.
+// SyncTarget selects the active primary target key (e.g. for /healthz, /api/logs,
+// and config hot-reload) WITHOUT wiping circuit-breaker state tracked for other targets.
 func (cb *CircuitBreaker) SyncTarget(targetKey string) {
 	if targetKey == "" {
 		return
 	}
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	if cb.targetKey == "" {
-		cb.targetKey = targetKey
-		return
+	if cb.unkeyedSeeded && len(cb.targets) == 0 {
+		migrated := cb.unkeyed
+		cb.unkeyed = cbTargetState{}
+		cb.unkeyedSeeded = false
+		cb.seq++
+		migrated.lastUsed = cb.seq
+		cb.targets = map[string]*cbTargetState{targetKey: &migrated}
 	}
-	if cb.targetKey != targetKey {
-		cb.targetKey = targetKey
-		cb.failures = 0
-		cb.halfOpenBusy = false
-		cb.openedAt = time.Time{}
-		cb.lastError = ""
+	cb.activeKey = targetKey
+	if cb.targets != nil {
+		if st, ok := cb.targets[targetKey]; ok {
+			cb.seq++
+			st.lastUsed = cb.seq
+		}
 	}
 }
 
 func (cb *CircuitBreaker) Status() map[string]any {
+	return cb.StatusForTarget("")
+}
+
+func (cb *CircuitBreaker) StatusForTarget(targetKey string) map[string]any {
 	cb.mu.RLock()
 	defer cb.mu.RUnlock()
+	st := cb.stateForReadLocked(targetKey)
+	failures := 0
 	state := "CLOSED"
 	remainingSec := 0
-	if cb.failures >= cb.threshold {
-		elapsed := time.Since(cb.openedAt)
-		if elapsed < cb.cooldown {
-			state = "OPEN"
-			remainingSec = int((cb.cooldown - elapsed).Seconds()) + 1
-		} else {
-			state = "HALF-OPEN"
+	lastError := ""
+	if st != nil {
+		failures = st.failures
+		lastError = st.lastError
+		if st.failures >= cb.threshold {
+			elapsed := time.Since(st.openedAt)
+			if elapsed < cb.cooldown {
+				state = "OPEN"
+				remainingSec = int((cb.cooldown - elapsed).Seconds()) + 1
+			} else {
+				state = "HALF-OPEN"
+			}
 		}
 	}
 	out := map[string]any{
 		"state":         state,
-		"failures":      cb.failures,
+		"failures":      failures,
 		"threshold":     cb.threshold,
 		"remaining_sec": remainingSec,
 	}
-	if cb.lastError != "" {
-		out["last_error"] = cb.lastError
+	if lastError != "" {
+		out["last_error"] = lastError
 	}
 	return out
 }

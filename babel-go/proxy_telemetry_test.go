@@ -786,7 +786,7 @@ func TestProxyDefaultAutoDomainsAndDryRunSchemaSavings(t *testing.T) {
 			if m1, ok := msgs[1].(map[string]any); ok {
 				if content, _ := m1["content"].(string); strings.Contains(content, `"original"`) {
 					input := decodeCompilerInput(t, content)
-					if strings.Contains(input.DomainGuidance, "修改前先读调用方与测试") || strings.Contains(input.DomainGuidance, "高危命令") {
+					if (strings.Contains(input.DomainGuidance, `"canonical":"read-before-edit"`) || strings.Contains(input.DomainGuidance, `"canonical":"destructive-guards"`)) && !containsHanScript(input.DomainGuidance) {
 						seenDomains = append(seenDomains, "matched-domain")
 					} else {
 						seenDomains = append(seenDomains, "no-domain")

@@ -140,6 +140,9 @@ func recordCompileSavings(out CompileResp) {
 	if out.Stats.OriginalTokens <= 0 {
 		return
 	}
+	if out.Validation.Status == "failed" || out.Validation.Status == "error" {
+		return
+	}
 	reduced := 0
 	if out.Stats.CompiledTokens > 0 && out.Stats.CompiledTokens < out.Stats.OriginalTokens {
 		reduced = out.Stats.OriginalTokens - out.Stats.CompiledTokens

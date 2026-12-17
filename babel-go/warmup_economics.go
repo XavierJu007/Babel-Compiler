@@ -88,7 +88,6 @@ func (w *warmupEconomicsTracker) RecordResultWithCost(cacheKey string, ok bool, 
 		}
 		return
 	}
-	w.succeeded.Add(1)
 	now := time.Now()
 	w.mu.Lock()
 	if compileCostUSD > 0 {
@@ -99,6 +98,7 @@ func (w *warmupEconomicsTracker) RecordResultWithCost(cacheKey string, ok bool, 
 	}
 	if cacheKey == "" {
 		w.mu.Unlock()
+		w.succeeded.Add(1)
 		return
 	}
 	if elem, exists := w.lruIndex[cacheKey]; exists {
@@ -131,6 +131,7 @@ func (w *warmupEconomicsTracker) RecordResultWithCost(cacheKey string, ok bool, 
 	})
 	w.lruIndex[cacheKey] = elem
 	w.mu.Unlock()
+	w.succeeded.Add(1)
 }
 
 func (w *warmupEconomicsTracker) RecordAdoption(cacheKey string, savedTokens int) {
@@ -275,8 +276,14 @@ func shouldWarmupBlockWithEconomics(role, cacheKey string, origTok int, p Profil
 }
 
 func shouldWarmupBlockWithEconomicsForModel(role, cacheKey string, origTok int, p Profile, pol proxyPolicySnapshot, protocol, upstreamModel string) (bool, string) {
+	return shouldWarmupBlockWithEconomicsForModelOpts(role, cacheKey, origTok, p, pol, protocol, upstreamModel, true)
+}
+
+func shouldWarmupBlockWithEconomicsForModelOpts(role, cacheKey string, origTok int, p Profile, pol proxyPolicySnapshot, protocol, upstreamModel string, recordEconomics bool) (bool, string) {
 	if origTok > 0 && origTok < minWarmupEconomicsOrigTokens {
-		warmupEconomics.RecordAdmissionDenied()
+		if recordEconomics {
+			warmupEconomics.RecordAdmissionDenied()
+		}
 		return false, "文本 Token 过少，异步预热净收益不足，已跳过预热"
 	}
 	if origTok > 0 {
@@ -297,7 +304,9 @@ func shouldWarmupBlockWithEconomicsForModel(role, cacheKey string, origTok int, 
 			}
 			estSavedUSD := expectedReuses * 0.30 * fTok * consSnap.ConsumerInputUSDPer1M / 1e6
 			if estCostUSD > 0 && estSavedUSD < estCostUSD {
-				warmupEconomics.RecordAdmissionDenied()
+				if recordEconomics {
+					warmupEconomics.RecordAdmissionDenied()
+				}
 				return false, "预计异步预热编译开销高于预期节省收益（净收益为负），已跳过预热"
 			}
 		}

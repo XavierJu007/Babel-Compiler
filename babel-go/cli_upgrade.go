@@ -33,6 +33,7 @@ const (
 	updateCheckTimeout    = 2 * time.Second
 	upgradeResolveTimeout = 15 * time.Second
 	upgradeDownloadLimit  = 256 << 20 // 256 MiB
+	upgradeMaxTarEntries  = 4096
 	upgradeSumsLimit      = 1 << 20   // 1 MiB
 )
 
@@ -130,10 +131,73 @@ func normalizeSemver(raw string) string {
 }
 
 type semverParts struct {
-	major int
-	minor int
-	patch int
+	major string
+	minor string
+	patch string
 	pre   []string
+}
+
+func isValidSemverNumeric(s string) bool {
+	if len(s) == 0 || (len(s) > 1 && s[0] == '0') {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSemverAllDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidSemverPrereleaseID(id string) bool {
+	if len(id) == 0 {
+		return false
+	}
+	allDigits := true
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if c >= '0' && c <= '9' {
+			continue
+		}
+		allDigits = false
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' {
+			continue
+		}
+		return false
+	}
+	// SemVer 2.0.0 §9: numeric prerelease identifiers must not have leading zeroes.
+	if allDigits && len(id) > 1 && id[0] == '0' {
+		return false
+	}
+	return true
+}
+
+func compareCanonicalDecimal(a, b string) int {
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
 }
 
 func parseSemver(raw string) (semverParts, bool) {
@@ -153,22 +217,19 @@ func parseSemver(raw string) (semverParts, bool) {
 	if len(core) != 3 {
 		return semverParts{}, false
 	}
-	major, err1 := strconv.Atoi(core[0])
-	minor, err2 := strconv.Atoi(core[1])
-	patch, err3 := strconv.Atoi(core[2])
-	if err1 != nil || err2 != nil || err3 != nil || major < 0 || minor < 0 || patch < 0 {
+	if !isValidSemverNumeric(core[0]) || !isValidSemverNumeric(core[1]) || !isValidSemverNumeric(core[2]) {
 		return semverParts{}, false
 	}
 	var pre []string
 	if prePart != "" {
 		pre = strings.Split(prePart, ".")
 		for _, id := range pre {
-			if id == "" {
+			if !isValidSemverPrereleaseID(id) {
 				return semverParts{}, false
 			}
 		}
 	}
-	return semverParts{major: major, minor: minor, patch: patch, pre: pre}, true
+	return semverParts{major: core[0], minor: core[1], patch: core[2], pre: pre}, true
 }
 
 // compareSemver compares two semantic versions according to SemVer 2.0.0.
@@ -179,23 +240,14 @@ func compareSemver(a, b string) (int, bool) {
 	if !okA || !okB {
 		return 0, false
 	}
-	if pa.major != pb.major {
-		if pa.major < pb.major {
-			return -1, true
-		}
-		return 1, true
+	if cmp := compareCanonicalDecimal(pa.major, pb.major); cmp != 0 {
+		return cmp, true
 	}
-	if pa.minor != pb.minor {
-		if pa.minor < pb.minor {
-			return -1, true
-		}
-		return 1, true
+	if cmp := compareCanonicalDecimal(pa.minor, pb.minor); cmp != 0 {
+		return cmp, true
 	}
-	if pa.patch != pb.patch {
-		if pa.patch < pb.patch {
-			return -1, true
-		}
-		return 1, true
+	if cmp := compareCanonicalDecimal(pa.patch, pb.patch); cmp != 0 {
+		return cmp, true
 	}
 	// Release > prerelease.
 	if len(pa.pre) == 0 && len(pb.pre) == 0 {
@@ -215,17 +267,16 @@ func compareSemver(a, b string) (int, bool) {
 		if pa.pre[i] == pb.pre[i] {
 			continue
 		}
-		na, errA := strconv.Atoi(pa.pre[i])
-		nb, errB := strconv.Atoi(pb.pre[i])
+		numA := isSemverAllDigits(pa.pre[i])
+		numB := isSemverAllDigits(pb.pre[i])
 		switch {
-		case errA == nil && errB == nil:
-			if na < nb {
-				return -1, true
+		case numA && numB:
+			if cmp := compareCanonicalDecimal(pa.pre[i], pb.pre[i]); cmp != 0 {
+				return cmp, true
 			}
-			return 1, true
-		case errA == nil && errB != nil:
+		case numA && !numB:
 			return -1, true
-		case errA != nil && errB == nil:
+		case !numA && numB:
 			return 1, true
 		default:
 			if pa.pre[i] < pb.pre[i] {
@@ -685,14 +736,23 @@ func extractBinaryFromTarGz(archivePath, binaryName string) ([]byte, error) {
 	}
 	defer gzr.Close()
 
-	tr := tar.NewReader(gzr)
+	limitedGzr := &io.LimitedReader{R: gzr, N: upgradeDownloadLimit + 1}
+	tr := tar.NewReader(limitedGzr)
+	entries := 0
 	for {
 		hdr, err := tr.Next()
+		if limitedGzr.N <= 0 {
+			return nil, fmt.Errorf("tar.gz archive exceeds decompressed size limit (%d bytes)", upgradeDownloadLimit)
+		}
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
 			return nil, fmt.Errorf("read tar entry: %w", err)
+		}
+		entries++
+		if entries > upgradeMaxTarEntries {
+			return nil, fmt.Errorf("tar.gz archive exceeds maximum entry count (%d)", upgradeMaxTarEntries)
 		}
 		cleaned, safe := isSafeArchiveEntryPath(hdr.Name)
 		if !safe {
@@ -701,6 +761,9 @@ func extractBinaryFromTarGz(archivePath, binaryName string) ([]byte, error) {
 		if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
 			return nil, fmt.Errorf("unsafe link entry rejected in archive: %q", hdr.Name)
 		}
+		if hdr.Size > upgradeDownloadLimit {
+			return nil, fmt.Errorf("tar.gz archive entry %q exceeds decompressed size limit (%d bytes)", hdr.Name, upgradeDownloadLimit)
+		}
 		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
 			continue
 		}
@@ -708,6 +771,9 @@ func extractBinaryFromTarGz(archivePath, binaryName string) ([]byte, error) {
 			continue
 		}
 		data, err := io.ReadAll(io.LimitReader(tr, upgradeDownloadLimit+1))
+		if limitedGzr.N <= 0 {
+			return nil, fmt.Errorf("tar.gz archive exceeds decompressed size limit (%d bytes)", upgradeDownloadLimit)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("extract %s: %w", binaryName, err)
 		}
@@ -728,6 +794,10 @@ func extractBinaryFromZip(archivePath, binaryName string) ([]byte, error) {
 		return nil, fmt.Errorf("open zip archive: %w", err)
 	}
 	defer zr.Close()
+
+	if len(zr.File) > upgradeMaxTarEntries {
+		return nil, fmt.Errorf("zip archive exceeds maximum entry count (%d)", upgradeMaxTarEntries)
+	}
 
 	for _, f := range zr.File {
 		cleaned, safe := isSafeArchiveEntryPath(f.Name)

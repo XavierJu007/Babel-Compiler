@@ -114,6 +114,12 @@ func validDomainName(name string) bool {
 			return false
 		}
 	}
+	switch name {
+	case "auto", "con", "prn", "aux", "nul",
+		"com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+		"lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9":
+		return false
+	}
 	return true
 }
 
@@ -332,7 +338,7 @@ func formatDomainEntryGuidanceOpts(e DomainEntry, includeExamples, englishOnly b
 	if englishOnly {
 		var symbols []DomainSymbol
 		for _, sym := range e.Symbols {
-			if !containsHanScript(sym.Meaning) {
+			if !containsHanScript(sym.Symbol) && !containsHanScript(sym.Meaning) {
 				symbols = append(symbols, sym)
 			}
 		}
@@ -344,18 +350,32 @@ func formatDomainEntryGuidanceOpts(e DomainEntry, includeExamples, englishOnly b
 				}
 			}
 		}
+		useWhen := filterNonHanStrings(e.UseWhen)
+		preserve := filterNonHanStrings(e.Preserve)
+		doNotMerge := filterNonHanStrings(e.DoNotMergeWith)
+		canonical := e.Canonical
+		if containsHanScript(canonical) {
+			if id := strings.TrimSpace(e.ID); id != "" && !containsHanScript(id) {
+				canonical = id
+			} else {
+				canonical = ""
+			}
+		}
+		if canonical == "" && len(useWhen) == 0 && len(preserve) == 0 && len(doNotMerge) == 0 && len(symbols) == 0 && len(examples) == 0 {
+			return "", 0
+		}
 		return marshalDomainGuidanceJSON(struct {
-			Canonical      string          `json:"canonical"`
+			Canonical      string          `json:"canonical,omitempty"`
 			UseWhen        []string        `json:"use_when,omitempty"`
 			Preserve       []string        `json:"preserve,omitempty"`
 			DoNotMergeWith []string        `json:"do_not_merge,omitempty"`
 			Symbols        []DomainSymbol  `json:"symbols,omitempty"`
 			Examples       []DomainExample `json:"examples,omitempty"`
 		}{
-			Canonical:      e.Canonical,
-			UseWhen:        filterNonHanStrings(e.UseWhen),
-			Preserve:       filterNonHanStrings(e.Preserve),
-			DoNotMergeWith: filterNonHanStrings(e.DoNotMergeWith),
+			Canonical:      canonical,
+			UseWhen:        useWhen,
+			Preserve:       preserve,
+			DoNotMergeWith: doNotMerge,
 			Symbols:        symbols,
 			Examples:       examples,
 		})
@@ -527,6 +547,11 @@ func reloadDomainsFromDirs(globalDir, workspaceDir string) (int, error) {
 // The lifecycle lock covers the entire snapshot, not just the final assignment:
 // an earlier slow scan must not overwrite a newer completed reload/save.
 func reloadDomainsFromDirsLocked(globalDir, workspaceDir string) (int, error) {
+	next, err := reloadDomainsMapLocked(globalDir, workspaceDir)
+	return len(next), err
+}
+
+func reloadDomainsMapLocked(globalDir, workspaceDir string) (map[string]DomainPack, error) {
 	builtins := getBuiltinDomainPacks()
 	next := make(map[string]DomainPack, len(builtins))
 	for name, p := range builtins {
@@ -544,7 +569,31 @@ func reloadDomainsFromDirsLocked(globalDir, workspaceDir string) (int, error) {
 	domainsMutex.Lock()
 	loadedDomains, domainFileErrors = next, invalid
 	domainsMutex.Unlock()
-	return len(next), errors.Join(problems...)
+	return next, errors.Join(problems...)
+}
+
+func snapshotSortedDomainsFromMap(m map[string]DomainPack) []DomainPack {
+	packs := make([]DomainPack, 0, len(m))
+	for _, p := range m {
+		packs = append(packs, cloneDomainPack(p))
+	}
+	sort.Slice(packs, func(i, j int) bool {
+		if packs[i].Name == "common" {
+			return true
+		}
+		if packs[j].Name == "common" {
+			return false
+		}
+		return packs[i].Name < packs[j].Name
+	})
+	return packs
+}
+
+func reloadDomainsSnapshot() ([]DomainPack, error) {
+	domainsLifecycleMutex.Lock()
+	defer domainsLifecycleMutex.Unlock()
+	next, err := reloadDomainsMapLocked(globalDomainsDir(), workspaceDomainsDir())
+	return snapshotSortedDomainsFromMap(next), err
 }
 
 func ensureDomainsLoaded() {
@@ -559,20 +608,8 @@ func ensureDomainsLoaded() {
 func listSortedDomains() []DomainPack {
 	ensureDomainsLoaded()
 	domainsMutex.RLock()
-	packs := make([]DomainPack, 0, len(loadedDomains))
-	for _, p := range loadedDomains {
-		packs = append(packs, cloneDomainPack(p))
-	}
+	packs := snapshotSortedDomainsFromMap(loadedDomains)
 	domainsMutex.RUnlock()
-	sort.Slice(packs, func(i, j int) bool {
-		if packs[i].Name == "common" {
-			return true
-		}
-		if packs[j].Name == "common" {
-			return false
-		}
-		return packs[i].Name < packs[j].Name
-	})
 	return packs
 }
 
@@ -588,67 +625,95 @@ func domainScopeDir(scope string) (string, error) {
 }
 
 func saveDomain(p DomainPack, scope string) error {
+	_, _, err := saveDomainWithSnapshot(p, scope)
+	return err
+}
+
+func saveDomainWithSnapshot(p DomainPack, scope string) ([]DomainPack, error, error) {
 	b, err := validateAndMarshalDomainPack(p)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	dir, err := domainScopeDir(scope)
 	if err != nil {
-		return domainValidationError{err.Error()}
+		return nil, nil, domainValidationError{err.Error()}
 	}
 	domainsLifecycleMutex.Lock()
 	defer domainsLifecycleMutex.Unlock()
 	if err := validateDomainDirLeaf(dir, true); err != nil {
-		return err
+		return nil, nil, err
 	}
 	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
+		return nil, nil, err
 	}
 	f, err := os.CreateTemp(dir, ".domain-*.tmp")
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	tempName := f.Name()
 	defer os.Remove(tempName)
 	if err := f.Chmod(0644); err != nil {
 		_ = f.Close()
-		return err
+		return nil, nil, err
 	}
 	if _, err := f.Write(b); err != nil {
 		_ = f.Close()
-		return err
+		return nil, nil, err
 	}
 	if err := f.Close(); err != nil {
-		return err
+		return nil, nil, err
 	}
-	if err := os.Rename(tempName, filepath.Join(dir, p.Name+".json")); err != nil {
-		return err
+	targetName := p.Name + ".json"
+	targetPath := filepath.Join(dir, targetName)
+	// On case-insensitive filesystems (macOS APFS / Windows NTFS), os.Rename over an
+	// existing differently-cased file (e.g. Finance.json) retains the stale casing.
+	// Remove any differently-cased colliding file first so the canonical lowercase name sticks.
+	if entries, readErr := os.ReadDir(dir); readErr == nil {
+		for _, entry := range entries {
+			entryName := entry.Name()
+			if entryName != targetName && strings.EqualFold(entryName, targetName) {
+				if entry.IsDir() {
+					return nil, nil, fmt.Errorf("领域目标路径与目录冲突: %s", entryName)
+				}
+				if rmErr := os.Remove(filepath.Join(dir, entryName)); rmErr != nil && !os.IsNotExist(rmErr) {
+					return nil, nil, rmErr
+				}
+			}
+		}
+	}
+	if err := os.Rename(tempName, targetPath); err != nil {
+		return nil, nil, err
 	}
 	// Unrelated invalid files remain visible through the API reload warning.
 	// They do not turn a successful write into a misleading save failure.
-	_, _ = reloadDomainsFromDirsLocked(globalDomainsDir(), workspaceDomainsDir())
-	return nil
+	next, warnErr := reloadDomainsMapLocked(globalDomainsDir(), workspaceDomainsDir())
+	return snapshotSortedDomainsFromMap(next), warnErr, nil
 }
 
 func deleteDomain(name, scope string) error {
+	_, _, err := deleteDomainWithSnapshot(name, scope)
+	return err
+}
+
+func deleteDomainWithSnapshot(name, scope string) ([]DomainPack, error, error) {
 	if !validDomainName(name) {
-		return fmt.Errorf("无效的领域名称")
+		return nil, nil, fmt.Errorf("无效的领域名称")
 	}
 	dir, err := domainScopeDir(scope)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	domainsLifecycleMutex.Lock()
 	defer domainsLifecycleMutex.Unlock()
 	if err := validateDomainDirLeaf(dir, true); err != nil {
-		return err
+		return nil, nil, err
 	}
 	err = os.Remove(filepath.Join(dir, name+".json"))
 	if err != nil && !os.IsNotExist(err) {
-		return err
+		return nil, nil, err
 	}
-	_, _ = reloadDomainsFromDirsLocked(globalDomainsDir(), workspaceDomainsDir())
-	return nil
+	next, warnErr := reloadDomainsMapLocked(globalDomainsDir(), workspaceDomainsDir())
+	return snapshotSortedDomainsFromMap(next), warnErr, nil
 }
 
 func resolveDomainPacks(mode string, names []string) ([]DomainPack, error) {
@@ -952,6 +1017,9 @@ func selectDomainGuidanceWithState(packs []DomainPack, text, lower string, engli
 			return false
 		}
 		snippet, size := cachedDomainEntryGuidance(c.entry, includeExamples, englishOnly)
+		if snippet == "" || size <= 0 {
+			return false
+		}
 		if total+size > maxDomainGuidanceRunes {
 			return false
 		}

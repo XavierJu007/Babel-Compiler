@@ -148,113 +148,29 @@ type codeLiteral struct {
 }
 
 func codeLiterals(s string) []codeLiteral {
-	hasBT := strings.IndexByte(s, '`') >= 0
-	hasTilde := strings.Contains(s, "~~~")
-	if !hasBT && !hasTilde {
+	delims := scanOutlineCodeDelims(s)
+	if len(delims) < 2 {
 		return nil
 	}
-	var markBuf [64][2]int
-	marks := markBuf[:0]
-	for p := 0; p < len(s); {
-		btRel := -1
-		if hasBT {
-			btRel = strings.IndexByte(s[p:], '`')
-			if btRel < 0 {
-				hasBT = false
-			}
-		}
-		tildeRel := -1
-		if hasTilde {
-			tildeRel = strings.Index(s[p:], "~~~")
-			if tildeRel < 0 {
-				hasTilde = false
-			}
-		}
-		if btRel >= 0 && (tildeRel < 0 || btRel < tildeRel) {
-			start := p + btRel
-			end := start + 1
-			for end < len(s) && s[end] == '`' {
-				end++
-			}
-			marks = append(marks, [2]int{start, end})
-			p = end
-		} else if tildeRel >= 0 {
-			start := p + tildeRel
-			end := start + 3
-			for end < len(s) && s[end] == '~' {
-				end++
-			}
-			marks = append(marks, [2]int{start, end})
-			p = end
-		} else {
-			break
-		}
-	}
 	var result []codeLiteral
-	for i := 0; i < len(marks); i++ {
-		start, end := marks[i][0], marks[i][1]
-		marker := s[start:end]
-		backslashes := 0
-		for at := start - 1; at >= 0 && s[at] == '\\'; at-- {
-			backslashes++
-		}
-		if marker[0] == '`' && backslashes%2 != 0 {
-			continue // Markdown escaping applies to openers, not code contents.
-		}
-		lineStart := strings.LastIndexByte(s[:start], '\n') + 1
-		indent := s[lineStart:start]
-		isFence := len(marker) >= 3 && len(indent) <= 3 && strings.Trim(indent, " ") == ""
-		newline := strings.IndexByte(s[end:], '\n')
-		lineEnd := len(s)
-		if newline >= 0 {
-			lineEnd = end + newline
-		}
-		if marker[0] == '`' && strings.Contains(s[end:lineEnd], "`") {
-			isFence = false // A same-line closing run denotes inline code.
-		}
-		if marker[0] == '~' && !isFence {
-			continue
-		}
-		bodyStart := end
+	matchOutlineCodeDelims(s, delims, func(openIdx, closeIdx int, isFence bool) {
+		openD := delims[openIdx]
+		closeD := delims[closeIdx]
+		bodyStart := openD.end
+		bodyEnd := closeD.start
 		if isFence {
-			if newline < 0 {
-				continue
-			}
-			bodyStart = end + newline + 1
-		}
-		for j := i + 1; j < len(marks); j++ {
-			closeStart, closeEnd := marks[j][0], marks[j][1]
-			closing := s[closeStart:closeEnd]
-			if closeStart < bodyStart || closing[0] != marker[0] {
-				continue
-			}
-			bodyEnd := closeStart
-			if isFence {
-				closeLine := strings.LastIndexByte(s[:closeStart], '\n') + 1
-				prefix := s[closeLine:closeStart]
-				lineEnd := strings.IndexByte(s[closeEnd:], '\n')
-				if lineEnd < 0 {
-					lineEnd = len(s) - closeEnd
-				}
-				if len(closing) < len(marker) || len(prefix) > 3 || strings.Trim(prefix, " ") != "" || strings.TrimSpace(s[closeEnd:closeEnd+lineEnd]) != "" {
-					continue
-				}
-				bodyEnd = closeLine
-				// The newline before the closing fence belongs to its framing.
-				if bodyEnd > bodyStart && s[bodyEnd-1] == '\n' {
+			bodyStart = openD.lineEnd + 1
+			bodyEnd = closeD.lineStart
+			// The newline before the closing fence belongs to its framing.
+			if bodyEnd > bodyStart && s[bodyEnd-1] == '\n' {
+				bodyEnd--
+				if bodyEnd > bodyStart && s[bodyEnd-1] == '\r' {
 					bodyEnd--
-					if bodyEnd > bodyStart && s[bodyEnd-1] == '\r' {
-						bodyEnd--
-					}
 				}
-			} else if closing != marker {
-				continue
 			}
-			result = append(result, codeLiteral{start, closeEnd, s[bodyStart:bodyEnd]})
-			i = j
-			break
 		}
-	}
+		result = append(result, codeLiteral{openD.start, closeD.end, s[bodyStart:bodyEnd]})
+	})
 	return result
 }
 
@@ -619,7 +535,7 @@ func scanStrictTechnicalLiterals(s string, add func(tok string, hyphenBound bool
 					end++
 				}
 				if end == n || !isASCIIIdentifier(s[end]) {
-					if i > 0 && s[i-1] == '-' && (i == 1 || !isASCIIIdentifier(s[i-2])) {
+					if i > 0 && s[i-1] == '-' && (i == 1 || (!isASCIIIdentifier(s[i-2]) && s[i-2] != '-')) && (end == n || s[end] != '-') {
 						add(s[i-1:end], true)
 					} else {
 						add(s[i:end], false)
@@ -657,7 +573,7 @@ func scanStrictTechnicalLiterals(s string, add func(tok string, hyphenBound bool
 		}
 
 		// 3. Semver pre-release tags: v?\d+\.\d+\.\d+-[A-Za-z0-9][A-Za-z0-9.-]*
-		if ((b == 'v' || b == 'V') || isASCIIDigit(b)) && (i == 0 || !isASCIIIdentifier(s[i-1])) {
+		if ((b == 'v' || b == 'V') || isASCIIDigit(b)) && (i == 0 || (!isASCIIIdentifier(s[i-1]) && s[i-1] != '-')) {
 			p := i
 			if b == 'v' || b == 'V' {
 				p++

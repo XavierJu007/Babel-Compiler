@@ -270,16 +270,28 @@ func TestDomainCodingAgentBuiltinAndAutoSuggestion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("composeDialect auto: %v", err)
 	}
-	if !strings.Contains(composed.Guidance, "修改前先读调用方与测试") {
-		t.Fatalf("expected auto domain expansion to inject coding-agent guidance, got %q", composed.Guidance)
+	if !strings.Contains(composed.Guidance, `"canonical":"read-before-edit"`) {
+		t.Fatalf("expected auto domain expansion to inject English-safe coding-agent guidance, got %q", composed.Guidance)
+	}
+	if containsHanScript(composed.Guidance) {
+		t.Fatalf("English-only auto domain guidance leaked Han script: %q", composed.Guidance)
 	}
 
 	explicitOnly, err := composeDialect(defaultDialectName, nil, agentPrompt)
 	if err != nil {
 		t.Fatalf("composeDialect explicit nil: %v", err)
 	}
-	if strings.Contains(explicitOnly.Guidance, "修改前先读调用方与测试") {
+	if strings.Contains(explicitOnly.Guidance, `"canonical":"read-before-edit"`) {
 		t.Fatalf("expected non-auto selection to leave explicit domain scope untouched, got %q", explicitOnly.Guidance)
+	}
+
+	zhAgentPrompt := "修改代码前先检查调用方和单元测试，不要在未确认的情况下运行 git reset --hard，也不要提交密钥或令牌。"
+	zhComposed, err := composeDialect(defaultDialectName, []string{"auto"}, zhAgentPrompt)
+	if err != nil {
+		t.Fatalf("composeDialect auto zh: %v", err)
+	}
+	if !strings.Contains(zhComposed.Guidance, "修改前先读调用方与测试") {
+		t.Fatalf("expected Chinese auto domain expansion to preserve full Chinese guidance, got %q", zhComposed.Guidance)
 	}
 }
 

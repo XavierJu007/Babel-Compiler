@@ -193,130 +193,219 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 						recordRequestValidationRejectionReused(ctx, validationStageMethodName(p.ValidationMode), v.Issues)
 					}
 				}
+				valBudgetShortCircuited := false
 				if !fromCache {
-					release, acquired, canceled := chunkCompileSem.Acquire(ctx, proxyCompileQueueTimeout)
-					if canceled {
-						return
+					valMargin := estimateDynamicStageBudget(false, true)
+					if valMargin < minValidationRemainingBudget {
+						valMargin = minValidationRemainingBudget
 					}
-					if !acquired {
-						outcomes[idx].Validation = newValidation("error", "none", "编译并发队列繁忙")
-						outcomes[idx].Note = "校验error: 编译并发队列繁忙"
-						continue
-					}
-					tChunkVal := time.Now()
-					if p.ValidationMode == "blind" {
-						v = runBlindValidationContext(ctx, reader, auditor, src, cand, kw)
+					if !hasSufficientRemainingBudget(ctx, valMargin) {
+						perfMetrics.dynamicBudgetShortCircuitsTotal.Add(1)
+						valBudgetShortCircuited = true
+						v = newValidation("failed", validationMethodForMode(p.ValidationMode), "编译剩余时间预算不足，跳过远程校验并回退原文")
+						recordRequestValidationObservation(ctx, validationStageMethodForResult(v.Method, p.ValidationMode), "failed", 0, v.Issues)
 					} else {
-						v = runValidationContext(ctx, auditor, src, cand, kw)
-					}
-					chunkValObs := "failed"
-					if v.Status == "passed" {
-						chunkValObs = "passed"
-					}
-					recordRequestValidationObservation(ctx, validationStageMethodForResult(v.Method, p.ValidationMode), chunkValObs, time.Since(tChunkVal), v.Issues)
-					release()
-					if ctx.Err() != nil {
-						return
-					}
-					if cacheable {
-						if v.Status == "passed" {
-							validationCache.Put(vkey, cloneValidationResult(v), proxyValidationCacheTTL)
-							scheduleValidationCacheSave()
-						} else if v.Status == "failed" && proxyNegativeCacheTTL > 0 {
-							negativeCache.Put(validationRejectMemoKey(vkey), proxyNegativeCacheTTL)
+						release, acquired, canceled := chunkCompileSem.Acquire(ctx, proxyCompileQueueTimeout)
+						if canceled {
+							return
+						}
+						if !acquired {
+							outcomes[idx].Validation = newValidation("error", "none", "编译并发队列繁忙")
+							outcomes[idx].Note = "校验error: 编译并发队列繁忙"
+							continue
+						}
+						if !hasSufficientRemainingBudget(ctx, valMargin) {
+							release()
+							perfMetrics.dynamicBudgetShortCircuitsTotal.Add(1)
+							valBudgetShortCircuited = true
+							v = newValidation("failed", validationMethodForMode(p.ValidationMode), "编译剩余时间预算不足，跳过远程校验并回退原文")
+							recordRequestValidationObservation(ctx, validationStageMethodForResult(v.Method, p.ValidationMode), "failed", 0, v.Issues)
+						} else {
+							tChunkVal := time.Now()
+							if p.ValidationMode == "blind" {
+								v = runBlindValidationContext(ctx, reader, auditor, src, cand, kw)
+							} else {
+								v = runValidationContext(ctx, auditor, src, cand, kw)
+							}
+							chunkValDur := time.Since(tChunkVal)
+							perfMetrics.validatorLatency.Record(chunkValDur.Milliseconds())
+							chunkValObs := "failed"
+							if v.Status == "passed" {
+								chunkValObs = "passed"
+							}
+							recordRequestValidationObservation(ctx, validationStageMethodForResult(v.Method, p.ValidationMode), chunkValObs, chunkValDur, v.Issues)
+							release()
+							if ctx.Err() != nil {
+								return
+							}
+							if cacheable {
+								if v.Status == "passed" {
+									validationCache.Put(vkey, cloneValidationResult(v), proxyValidationCacheTTL)
+									scheduleValidationCacheSave()
+								} else if v.Status == "failed" && proxyNegativeCacheTTL > 0 {
+									negativeCache.Put(validationRejectMemoKey(vkey), proxyNegativeCacheTTL)
+								}
+							}
 						}
 					}
 				}
 
 				outcomes[idx].Validation = v
-				if req.AutoRepairLiterals && ctx.Err() == nil && v.Status == "failed" {
+				if req.AutoRepairLiterals && !valBudgetShortCircuited && ctx.Err() == nil && v.Status == "failed" &&
+					!(cacheable && proxyNegativeCacheTTL > 0 && negativeCache.Get(repairRejectMemoKey(vkey, p))) {
 					repairIssues := literalRepairIssues(v, fromCache, src, cand, kw)
 					if len(repairIssues) > 0 {
-						relGen, acqGen, canGen := chunkCompileSem.Acquire(ctx, proxyCompileQueueTimeout)
-						if canGen {
-							return
+						repairMargin := estimateDynamicStageBudget(true, false)
+						if repairMargin < minValidationRemainingBudget {
+							repairMargin = minValidationRemainingBudget
 						}
-						if acqGen {
-							tChunkRepair := time.Now()
-							repaired, repErr := repairLiteralInvariants(ctx, p, dialect, src, cand, repairIssues)
-							relGen()
-							if repErr == nil && strings.TrimSpace(repaired) != "" && ctx.Err() == nil {
-								recordRequestLiteralRepairObservation(ctx, time.Since(tChunkRepair), true, "自动字面量修复已应用")
-								srcMeasure, sErr := measureTokens(src, p.TokenEncoding)
-								repMeasure, rErr := measureTokens(repaired, p.TokenEncoding)
-								if sErr == nil && rErr == nil && repMeasure.Tokens < srcMeasure.Tokens &&
-									len(checkDeterministicInvariants(src, repaired, kw)) == 0 &&
-									len(babelStructureIssues(src, repaired)) == 0 {
-									var repV ValidationResult
-									repFromCache := false
-									var repVKey validationCacheKey
-									if cacheable {
-										repVKey = makeValidationCacheKey(CompileReq{Text: src, RequiredKeywords: kw}, p.ValidationMode, auditor, reader, repaired)
-										if cached, ok := validationCache.Get(repVKey); ok {
-											repV = cloneValidationResult(cached)
-											repFromCache = true
-										} else if proxyNegativeCacheTTL > 0 && negativeCache.Get(validationRejectMemoKey(repVKey)) {
-											repV = newValidation("failed", validationMethodForMode(p.ValidationMode), "近期同一修复候选已被同一校验配置拒绝")
-											repFromCache = true
-										}
-									}
-									if !repFromCache {
-										relAud, acqAud, canAud := chunkCompileSem.Acquire(ctx, proxyCompileQueueTimeout)
-										if canAud {
-											return
-										}
-										if acqAud {
-											tRepChunkVal := time.Now()
-											if p.ValidationMode == "blind" {
-												repV = runBlindValidationContext(ctx, reader, auditor, src, repaired, kw)
-											} else {
-												repV = runValidationContext(ctx, auditor, src, repaired, kw)
+						if !hasSufficientRemainingBudget(ctx, repairMargin) {
+							perfMetrics.dynamicBudgetShortCircuitsTotal.Add(1)
+							recordRequestLiteralRepairObservation(ctx, 0, false, "编译剩余时间预算不足，跳过自动字面量修复")
+						} else {
+							relGen, acqGen, canGen := chunkCompileSem.Acquire(ctx, proxyCompileQueueTimeout)
+							if canGen {
+								return
+							}
+							if acqGen {
+								if !hasSufficientRemainingBudget(ctx, repairMargin) {
+									relGen()
+									perfMetrics.dynamicBudgetShortCircuitsTotal.Add(1)
+									recordRequestLiteralRepairObservation(ctx, 0, false, "编译剩余时间预算不足，跳过自动字面量修复")
+								} else {
+									tChunkRepair := time.Now()
+									repaired, repErr := repairLiteralInvariants(ctx, p, dialect, src, cand, repairIssues)
+									repairDur := time.Since(tChunkRepair)
+									relGen()
+									if ctx.Err() == nil {
+										if repErr != nil {
+											recordRequestLiteralRepairObservation(ctx, repairDur, false, "自动字面量修复失败: "+repErr.Error())
+										} else if strings.TrimSpace(repaired) == "" {
+											recordRequestLiteralRepairObservation(ctx, repairDur, false, "自动字面量修复返回空结果")
+											if cacheable && proxyNegativeCacheTTL > 0 {
+												negativeCache.Put(repairRejectMemoKey(vkey, p), proxyNegativeCacheTTL)
 											}
-											repChunkValObs := "failed"
-											if repV.Status == "passed" {
-												repChunkValObs = "passed"
-											}
-											recordRequestValidationObservation(ctx, validationStageMethodForResult(repV.Method, p.ValidationMode), repChunkValObs, time.Since(tRepChunkVal), repV.Issues)
-											relAud()
-											if ctx.Err() != nil {
-												return
-											}
-											if cacheable {
-												if repV.Status == "passed" {
-													validationCache.Put(repVKey, cloneValidationResult(repV), proxyValidationCacheTTL)
-													scheduleValidationCacheSave()
-												} else if repV.Status == "failed" && proxyNegativeCacheTTL > 0 {
-													negativeCache.Put(validationRejectMemoKey(repVKey), proxyNegativeCacheTTL)
+										} else {
+											srcMeasure, sErr := measureTokens(src, p.TokenEncoding)
+											repMeasure, rErr := measureTokens(repaired, p.TokenEncoding)
+											switch {
+											case sErr != nil || rErr != nil:
+												recordRequestLiteralRepairObservation(ctx, repairDur, false, "自动字面量修复后 Token 计数不可用，已放弃")
+											case repMeasure.Tokens >= srcMeasure.Tokens:
+												recordRequestLiteralRepairObservation(ctx, repairDur, false, "自动字面量修复后未缩短，已放弃")
+												if cacheable && proxyNegativeCacheTTL > 0 {
+													negativeCache.Put(repairRejectMemoKey(vkey, p), proxyNegativeCacheTTL)
 												}
-											}
-										}
-									} else if repV.Status == "passed" {
-										recordRequestValidationReused(ctx, repV.Method)
-									} else if repV.Status == "failed" {
-										recordRequestValidationRejectionReused(ctx, validationStageMethodName(p.ValidationMode), repV.Issues)
-									}
-									if repV.Status == "passed" {
-										recordRequestValidationRepaired(ctx, validationStageMethodForResult(repV.Method, p.ValidationMode), repFromCache, "复用已校验缓存（修复后）")
-										proxyMetrics.literalRepairSuccessTotal.Add(1)
-										cand = repaired
-										outcomes[idx].Candidate = repaired
-										v = repV
-										outcomes[idx].Validation = repV
-										if !req.NoCache {
-											_, chunkKey := chunkPromptHintAndKey(dialect, p, chunks, idx, englishOnly, true)
-											if chunkKey != "" {
-												now := time.Now()
-												cacheMutex.Lock()
-												setDiskCacheEntryLocked(chunkKey, CacheEntry{
-													Compiled:   repaired,
-													Model:      p.Model,
-													Mode:       dialect.Name,
-													CreatedAt:  now.Format(time.RFC3339),
-													LastAccess: now.Unix(),
-												})
-												evictCacheIfNeededLocked()
-												cacheMutex.Unlock()
-												scheduleDiskCacheSave()
+											case len(checkDeterministicInvariants(src, repaired, kw)) > 0 ||
+												len(babelStructureIssues(src, repaired)) > 0:
+												recordRequestLiteralRepairObservation(ctx, repairDur, false, "自动字面量修复后仍未通过本地不变量或结构检查")
+												if cacheable && proxyNegativeCacheTTL > 0 {
+													negativeCache.Put(repairRejectMemoKey(vkey, p), proxyNegativeCacheTTL)
+												}
+											default:
+												var repV ValidationResult
+												repFromCache := false
+												repBudgetSkipped := false
+												var repValDur time.Duration
+												var repVKey validationCacheKey
+												if cacheable {
+													repVKey = makeValidationCacheKey(CompileReq{Text: src, RequiredKeywords: kw}, p.ValidationMode, auditor, reader, repaired)
+													if cached, ok := validationCache.Get(repVKey); ok {
+														repV = cloneValidationResult(cached)
+														repFromCache = true
+													} else if proxyNegativeCacheTTL > 0 && negativeCache.Get(validationRejectMemoKey(repVKey)) {
+														repV = newValidation("failed", validationMethodForMode(p.ValidationMode), "近期同一修复候选已被同一校验配置拒绝")
+														repFromCache = true
+													}
+												}
+												if !repFromCache {
+													if !hasSufficientRemainingBudget(ctx, minValidationRemainingBudget) {
+														perfMetrics.dynamicBudgetShortCircuitsTotal.Add(1)
+														repBudgetSkipped = true
+														repV = newValidation("failed", validationMethodForMode(p.ValidationMode), "编译剩余时间预算不足，跳过修复后二次校验并回退原文")
+													} else {
+														relAud, acqAud, canAud := chunkCompileSem.Acquire(ctx, proxyCompileQueueTimeout)
+														if canAud {
+															return
+														}
+														if acqAud {
+															if !hasSufficientRemainingBudget(ctx, minValidationRemainingBudget) {
+																relAud()
+																perfMetrics.dynamicBudgetShortCircuitsTotal.Add(1)
+																repBudgetSkipped = true
+																repV = newValidation("failed", validationMethodForMode(p.ValidationMode), "编译剩余时间预算不足，跳过修复后二次校验并回退原文")
+															} else {
+																tRepChunkVal := time.Now()
+																if p.ValidationMode == "blind" {
+																	repV = runBlindValidationContext(ctx, reader, auditor, src, repaired, kw)
+																} else {
+																	repV = runValidationContext(ctx, auditor, src, repaired, kw)
+																}
+																repValDur = time.Since(tRepChunkVal)
+																perfMetrics.validatorLatency.Record(repValDur.Milliseconds())
+																relAud()
+																if ctx.Err() != nil {
+																	return
+																}
+																if cacheable {
+																	if repV.Status == "passed" {
+																		validationCache.Put(repVKey, cloneValidationResult(repV), proxyValidationCacheTTL)
+																		scheduleValidationCacheSave()
+																	} else if repV.Status == "failed" && proxyNegativeCacheTTL > 0 {
+																		negativeCache.Put(validationRejectMemoKey(repVKey), proxyNegativeCacheTTL)
+																	}
+																}
+															}
+														}
+													}
+												}
+												if repV.Status == "passed" {
+													recordRequestLiteralRepairObservation(ctx, repairDur, true, "自动字面量修复已应用")
+													if !repFromCache {
+														recordRequestValidationObservation(ctx, validationStageMethodForResult(repV.Method, p.ValidationMode), "passed", repValDur, repV.Issues)
+													} else {
+														recordRequestValidationReused(ctx, repV.Method)
+													}
+													recordRequestValidationRepaired(ctx, validationStageMethodForResult(repV.Method, p.ValidationMode), repFromCache, "复用已校验缓存（修复后）")
+													proxyMetrics.literalRepairSuccessTotal.Add(1)
+													cand = repaired
+													outcomes[idx].Candidate = repaired
+													v = repV
+													outcomes[idx].Validation = repV
+													if !req.NoCache {
+														_, chunkKey := chunkPromptHintAndKey(dialect, p, chunks, idx, englishOnly, true)
+														if chunkKey != "" {
+															now := time.Now()
+															cacheMutex.Lock()
+															setDiskCacheEntryLocked(chunkKey, CacheEntry{
+																Compiled:   repaired,
+																Model:      p.Model,
+																Mode:       dialect.Name,
+																CreatedAt:  now.Format(time.RFC3339),
+																LastAccess: now.Unix(),
+															})
+															evictCacheIfNeededLocked()
+															cacheMutex.Unlock()
+															scheduleDiskCacheSave()
+														}
+													}
+												} else {
+													failDetail := "自动字面量修复后未通过二次校验"
+													if repBudgetSkipped {
+														failDetail = "自动字面量修复后剩余时间预算不足，已放弃"
+													} else if repV.Status == "error" || repV.Status == "" {
+														failDetail = "自动字面量修复后二次校验服务异常"
+													}
+													recordRequestLiteralRepairObservation(ctx, repairDur, false, failDetail)
+													if !repFromCache && repV.Status != "" {
+														recordRequestValidationObservation(ctx, validationStageMethodForResult(repV.Method, p.ValidationMode), "failed", repValDur, repV.Issues)
+													} else if repFromCache && repV.Status == "failed" {
+														recordRequestValidationRejectionReused(ctx, validationStageMethodName(p.ValidationMode), repV.Issues)
+													}
+													if cacheable && proxyNegativeCacheTTL > 0 && repV.Status == "failed" && !repBudgetSkipped {
+														negativeCache.Put(repairRejectMemoKey(vkey, p), proxyNegativeCacheTTL)
+													}
+												}
 											}
 										}
 									}

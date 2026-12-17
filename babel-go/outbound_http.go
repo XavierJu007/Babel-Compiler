@@ -176,6 +176,40 @@ func isBlockedOutboundAddr(addr netip.Addr) bool {
 			b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 {
 			return true
 		}
+		// RFC 6052 Well-Known NAT64 (64:ff9b::/96): validate embedded trailing IPv4.
+		if b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b &&
+			b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+			b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 {
+			if isBlockedOutboundAddr(netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})) {
+				return true
+			}
+		}
+		// RFC 8215 Local-Use NAT64 (64:ff9b:1::/48): validate embedded IPv4
+		// (trailing /96 bytes b[12..15] and RFC 6052 /64 slot b[9..12] when present).
+		if b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && b[4] == 0x00 && b[5] == 0x01 {
+			if isBlockedOutboundAddr(netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})) {
+				return true
+			}
+			if b[6] == 0 && b[7] == 0 && b[8] == 0 && (b[9] != 0 || b[10] != 0 || b[11] != 0) && b[13] == 0 && b[14] == 0 && b[15] == 0 {
+				if isBlockedOutboundAddr(netip.AddrFrom4([4]byte{b[9], b[10], b[11], b[12]})) {
+					return true
+				}
+			}
+		}
+		// RFC 2765 IPv4-translated (::ffff:0:0/96): bytes 0..7=0, 8..9=0xff, 10..11=0, 12..15=IPv4.
+		if b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 &&
+			b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+			b[8] == 0xff && b[9] == 0xff && b[10] == 0 && b[11] == 0 {
+			if isBlockedOutboundAddr(netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})) {
+				return true
+			}
+		}
+		// RFC 3056 6to4 (2002::/16): bytes 2..5 hold the embedded IPv4 address.
+		if b[0] == 0x20 && b[1] == 0x02 {
+			if isBlockedOutboundAddr(netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})) {
+				return true
+			}
+		}
 	}
 	for _, blocked := range blockedMetadataAddrs {
 		if addr == blocked {
@@ -189,7 +223,7 @@ func isBlockedOutboundAddr(addr netip.Addr) bool {
 // host literals (e.g. 2130706433, 0x7f000001, 0177.0.0.1, 127.1) that bypass
 // strict netip.ParseAddr checks yet can be resolved by libc or HTTP proxies.
 func isNonCanonicalIPv4Host(host string) bool {
-	trimmed := strings.TrimSuffix(strings.TrimSpace(host), ".")
+	trimmed := strings.TrimRight(strings.TrimSpace(host), ".")
 	if trimmed == "" {
 		return false
 	}

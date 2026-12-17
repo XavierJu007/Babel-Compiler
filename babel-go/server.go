@@ -1204,7 +1204,8 @@ func newServerMux() *http.ServeMux {
 			return
 		}
 
-		effProfile, effUpstream := syncServerCircuitBreakers(loadConfigHot())
+		cfgHot := loadConfigHot()
+		effProfile, effUpstream := syncServerCircuitBreakers(cfgHot)
 		summaryMode := strings.EqualFold(strings.TrimSpace(q.Get("view")), "summary")
 		protocolParam := strings.TrimSpace(q.Get("protocol"))
 		filterParam := strings.TrimSpace(q.Get("filter"))
@@ -1254,7 +1255,7 @@ func newServerMux() *http.ServeMux {
 			"policy_revision":      polView.Revision,
 			"dry_run_lab":          labSum,
 			"redact_enabled":       isLogRedactEnabled(),
-			"circuit":              compilerCB.Status(),
+			"circuit":              compilerCB.StatusForTarget(compilerCBTargetKey(effProfile)),
 			"concurrency":          proxyCompileSem.Status(),
 			"adaptive_concurrency": proxyAdaptiveConcurrencyStatus(),
 			"proxy_speed":          polView.EffectivePolicy,
@@ -1278,7 +1279,12 @@ func newServerMux() *http.ServeMux {
 			"logs": list,
 		}
 		if fbName := strings.TrimSpace(effProfile.FallbackProfile); fbName != "" && fbName != effProfile.Name {
-			fbStatus := fallbackCompilerCB.Status()
+			var fbStatus map[string]any
+			if fbProf, hasFB, _ := resolveFallbackProfile(cfgHot, effProfile); hasFB {
+				fbStatus = fallbackCompilerCB.StatusForTarget(compilerCBTargetKey(fbProf))
+			} else {
+				fbStatus = fallbackCompilerCB.Status()
+			}
 			fbStatus["profile"] = fbName
 			resp["fallback_circuit"] = fbStatus
 		}
@@ -1604,7 +1610,8 @@ func newServerMux() *http.ServeMux {
 		cacheCount := len(diskCache)
 		cacheBytes := diskCacheApproxBytesLocked()
 		cacheMutex.RUnlock()
-		effProfile, effUpstream := syncServerCircuitBreakers(loadConfigHot())
+		cfgHot := loadConfigHot()
+		effProfile, effUpstream := syncServerCircuitBreakers(cfgHot)
 		now := time.Now()
 		snapSeq := nextServerSnapshotSeq()
 		polView := snapshotRuntimePolicyTransparency(effProfile)
@@ -1630,7 +1637,7 @@ func newServerMux() *http.ServeMux {
 			"upstream_profile":     buildUpstreamProfileView(effProfile, effUpstream),
 			"compiler_profile":     buildCompilerProfileView(effProfile),
 			"dry_run_lab":          labSum,
-			"circuit":              compilerCB.Status(),
+			"circuit":              compilerCB.StatusForTarget(compilerCBTargetKey(effProfile)),
 			"concurrency":          proxyCompileSem.Status(),
 			"adaptive_concurrency": proxyAdaptiveConcurrencyStatus(),
 			"proxy_speed":          polView.EffectivePolicy,

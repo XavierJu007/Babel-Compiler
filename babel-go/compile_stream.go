@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,56 @@ type streamHooks struct {
 	onStage func(stage string)
 	onDelta func(chunk string)
 	onReset func()
+}
+
+func parseSSEStreamError(raw json.RawMessage, baseURL string) error {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var errObj struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+		Code    any    `json:"code"`
+		Status  int    `json:"status"`
+	}
+	statusCode := 0
+	detail := ""
+	if json.Unmarshal(raw, &errObj) == nil {
+		detail = strings.TrimSpace(errObj.Message)
+		if detail == "" {
+			detail = strings.TrimSpace(errObj.Type)
+		}
+		statusCode = errObj.Status
+		switch v := errObj.Code.(type) {
+		case float64:
+			if v >= 400 && v <= 599 {
+				statusCode = int(v)
+			}
+		case string:
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 400 && n <= 599 {
+				statusCode = n
+			}
+		}
+	} else {
+		var errStr string
+		if json.Unmarshal(raw, &errStr) == nil {
+			detail = strings.TrimSpace(errStr)
+		}
+	}
+	if detail == "" {
+		detail = redactUpstreamErrorExcerpt(raw)
+	} else {
+		detail = redactSecrets(redactURLQuerySecret(detail))
+	}
+	if statusCode >= 400 && statusCode <= 599 {
+		return &upstreamAPIError{
+			StatusCode: statusCode,
+			TargetURL:  sanitizeURLForDisplay(compilerRequestURL(baseURL)),
+			SafeBody:   detail,
+		}
+	}
+	return fmt.Errorf("模型流式响应错误: %s", detail)
 }
 
 // callLLMStreamContext 以 SSE 方式请求模型并逐帧回调增量文本。
@@ -130,6 +181,7 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 
 	var content strings.Builder
 	finishReason := ""
+	sawDone := false
 	streamPromptTok := 0
 	streamCompletionTok := 0
 	total := 0
@@ -147,9 +199,11 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 		if trimmed := strings.TrimSpace(line); strings.HasPrefix(trimmed, "data:") {
 			payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 			if payload == "[DONE]" {
+				sawDone = true
 				break
 			}
 			var chunk struct {
+				Error   json.RawMessage `json:"error"`
 				Choices []struct {
 					Delta struct {
 						Content string `json:"content"`
@@ -162,6 +216,9 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 				} `json:"usage"`
 			}
 			if json.Unmarshal([]byte(payload), &chunk) == nil {
+				if err := parseSSEStreamError(chunk.Error, p.BaseURL); err != nil {
+					return content.String(), finishReason, err
+				}
 				if chunk.Usage.PromptTokens > 0 {
 					streamPromptTok = chunk.Usage.PromptTokens
 				}
@@ -207,6 +264,9 @@ func callLLMStreamContext(ctx context.Context, p Profile, sysPrompt, userPrompt 
 	recordModelCallUsageContextWithProfile(ctx, p, streamPromptTok, streamCompletionTok)
 	if finishReason != "" && finishReason != "stop" {
 		return content.String(), finishReason, fmt.Errorf("模型响应未完整结束: finish_reason=%s", finishReason)
+	}
+	if !sawDone && finishReason != "stop" {
+		return content.String(), finishReason, fmt.Errorf("模型流式响应异常中断: 未收到结束标记 [DONE] 或 finish_reason=stop")
 	}
 	return content.String(), finishReason, nil
 }
@@ -407,6 +467,7 @@ func compileStreamHandler(w http.ResponseWriter, r *http.Request) {
 		fail(err.Error())
 		return
 	}
+	streamCtx = withPrimaryProfile(streamCtx, p)
 	reader := p
 	if p.ValidationMode == "blind" {
 		reader, err = resolveReaderProfile(cfg, p)

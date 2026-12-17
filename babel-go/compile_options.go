@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"net/http"
@@ -218,8 +219,10 @@ func resolveCompileProfile(cfg Config, req CompileReq) (Profile, error) {
 	if _, err := resolveAuditProfile(cfg, p, p.AuditProfile); err != nil {
 		return Profile{}, err
 	}
-	if _, _, err := resolveFallbackProfile(cfg, p); err != nil {
-		return Profile{}, err
+	if req.FallbackProfile != nil {
+		if _, _, err := resolveFallbackProfile(cfg, p); err != nil {
+			return Profile{}, err
+		}
 	}
 	return effectiveCompilerProfile(p), nil
 }
@@ -233,6 +236,7 @@ func resolveReaderProfile(cfg Config, comparator Profile) (Profile, error) {
 	if !ok {
 		return Profile{}, fmt.Errorf("阅读器配置方案不存在: %s", name)
 	}
+	reader.Name = name
 	return effectiveCompilerProfile(reader), nil
 }
 
@@ -407,4 +411,69 @@ func resolveProxyProfile(r *http.Request, cfg Config) (Profile, error) {
 	}
 	p = applyRuntimeUpstreamOverrides(p, ovr)
 	return p, nil
+}
+
+type proxyRequestProfileOverrides struct {
+	tokenEncoding  string
+	validationMode string
+	readerProfile  *string
+	auditProfile   *string
+}
+
+type proxyRequestOverridesCtxKey struct{}
+
+func extractProxyRequestProfileOverrides(r *http.Request) proxyRequestProfileOverrides {
+	if r == nil {
+		return proxyRequestProfileOverrides{}
+	}
+	var ovr proxyRequestProfileOverrides
+	if v := strings.TrimSpace(r.Header.Get("X-Babel-Token-Encoding")); v != "" {
+		ovr.tokenEncoding = normalizeTokenEncoding(v)
+	}
+	if v := strings.TrimSpace(r.Header.Get("X-Babel-Validation-Mode")); v != "" {
+		ovr.validationMode = normalizeValidationMode(v)
+	}
+	if values, ok := r.Header[http.CanonicalHeaderKey("X-Babel-Reader-Profile")]; ok {
+		v := strings.TrimSpace(strings.Join(values, ","))
+		ovr.readerProfile = &v
+	}
+	if values, ok := r.Header[http.CanonicalHeaderKey("X-Babel-Audit-Profile")]; ok {
+		v := strings.TrimSpace(strings.Join(values, ","))
+		ovr.auditProfile = &v
+	}
+	return ovr
+}
+
+func withProxyRequestProfileOverrides(ctx context.Context, ovr proxyRequestProfileOverrides) context.Context {
+	if ovr.tokenEncoding == "" && ovr.validationMode == "" && ovr.readerProfile == nil && ovr.auditProfile == nil {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, proxyRequestOverridesCtxKey{}, ovr)
+}
+
+func proxyRequestProfileOverridesFromContext(ctx context.Context) proxyRequestProfileOverrides {
+	if ctx == nil {
+		return proxyRequestProfileOverrides{}
+	}
+	ovr, _ := ctx.Value(proxyRequestOverridesCtxKey{}).(proxyRequestProfileOverrides)
+	return ovr
+}
+
+func applyProxyRequestProfileOverrides(target Profile, ovr proxyRequestProfileOverrides) Profile {
+	if ovr.tokenEncoding != "" {
+		target.TokenEncoding = ovr.tokenEncoding
+	}
+	if ovr.validationMode != "" {
+		target.ValidationMode = ovr.validationMode
+	}
+	if ovr.readerProfile != nil {
+		target.ReaderProfile = *ovr.readerProfile
+	}
+	if ovr.auditProfile != nil {
+		target.AuditProfile = *ovr.auditProfile
+	}
+	return target
 }
