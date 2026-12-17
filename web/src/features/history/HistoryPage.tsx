@@ -26,6 +26,33 @@ import { decisionMeta, explainReason } from '../../shared/formatting/reasons';
 import { formatExactTokens } from '../../shared/formatting/tokens';
 import type { ViewProps } from '../proxy/ProxyPage';
 
+function formatCompactHistoryTimestamp(raw?: string): string {
+  const value = String(raw || '').trim();
+  if (!value) return '—';
+  const match = value.match(/^\d{4}-(\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})/);
+  if (match) {
+    return `${match[1]} ${match[2]}`;
+  }
+  return value;
+}
+
+function formatHistoryElapsed(entry: AuditHistoryEntry): string {
+  if (typeof entry.elapsed_ms === 'number' && entry.elapsed_ms > 0) {
+    return `${entry.elapsed_ms} ms`;
+  }
+  const isSubMsCompleted =
+    entry.elapsed_ms === 0 ||
+    Boolean(entry.cache_hit) ||
+    entry.decision === 'local_fast' ||
+    entry.strategy === 'local_fast' ||
+    entry.strategy === 'code_block_dedup' ||
+    entry.strategy === 'tool_result_dedup' ||
+    entry.strategy === 'compile_cache' ||
+    entry.reason_code === 'adopted_local' ||
+    entry.reason_code === 'adopted_cache';
+  return isSubMsCompleted ? '<1 ms' : '—';
+}
+
 export default function HistoryPage({ authRevision }: ViewProps) {
   const { pushToast } = useToast();
   const { isOffline } = useRuntime();
@@ -557,8 +584,11 @@ export default function HistoryPage({ authRevision }: ViewProps) {
                         isSelected ? 'bg-[var(--accent-tint)]/35' : 'hover:bg-[var(--bg-surface-2)]',
                       ].join(' ')}
                     >
-                      <td className="whitespace-nowrap px-4 py-2 font-mono text-xs text-[var(--text-muted)]">
-                        {entry.created_at || entry.timestamp || '—'}
+                      <td
+                        className="whitespace-nowrap px-4 py-2 font-mono text-xs text-[var(--text-muted)] tabular-nums"
+                        title={entry.created_at || entry.timestamp || undefined}
+                      >
+                        {formatCompactHistoryTimestamp(entry.created_at || entry.timestamp)}
                       </td>
                       <td className="whitespace-nowrap px-3 py-2 font-mono">
                         <span className="text-[var(--text-primary)]">{entry.client_name || entry.source}</span>
@@ -569,7 +599,8 @@ export default function HistoryPage({ authRevision }: ViewProps) {
                         <div className="flex items-center gap-1.5">
                           <StatusTag tone={meta.tone} label={meta.label} />
                           {!reasonInfo.adopted &&
-                            (reasonInfo.tone !== 'neutral' && reasonInfo.shortLabel !== meta.label ? (
+                            reasonInfo.shortLabel !== meta.label &&
+                            (reasonInfo.tone !== 'neutral' ? (
                               <StatusTag tone={reasonInfo.tone} label={reasonInfo.shortLabel} title={reasonInfo.detail} />
                             ) : (
                               <span className="max-w-[180px] truncate text-xs text-[var(--text-muted)]">
@@ -583,18 +614,21 @@ export default function HistoryPage({ authRevision }: ViewProps) {
                           )}
                         </div>
                       </td>
-                      <td className="whitespace-nowrap px-3 py-2 text-right font-mono">
+                      <td
+                        className="whitespace-nowrap px-3 py-2 text-right font-mono tabular-nums"
+                        title={entry.ratio || undefined}
+                      >
                         <span className="text-[var(--status-ok)]">
                           {typeof entry.saved_tokens === 'number' && entry.saved_tokens > 0
                             ? `-${entry.saved_tokens}`
                             : '0'}
                         </span>
                         {entry.ratio && (
-                          <span className="ml-1.5 text-[var(--text-muted)]">{entry.ratio}</span>
+                          <span className="ml-1.5 hidden text-[var(--text-muted)] xl:inline">{entry.ratio}</span>
                         )}
                       </td>
-                      <td className="whitespace-nowrap px-3 py-2 text-right font-mono text-[var(--text-muted)]">
-                        {typeof entry.elapsed_ms === 'number' ? `${entry.elapsed_ms} ms` : '—'}
+                      <td className="whitespace-nowrap px-3 py-2 text-right font-mono text-[var(--text-muted)] tabular-nums">
+                        {formatHistoryElapsed(entry)}
                       </td>
                       <td className="whitespace-nowrap px-4 py-2 text-right">
                         <Button

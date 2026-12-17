@@ -552,6 +552,8 @@ export interface CircuitStatus {
   failures?: number;
   threshold?: number;
   cooldown_seconds?: number;
+  remaining_sec?: number;
+  /** @deprecated legacy alias kept for older test fixtures */
   remaining_seconds?: number;
   last_error?: string;
   target_key?: string;
@@ -561,15 +563,32 @@ export interface CircuitStatus {
 export interface ConcurrencyStatus {
   limit: number;
   in_flight: number;
+  fg_waiting?: number;
+  reserved_foreground?: number;
+  /** @deprecated legacy alias */
   waiting?: number;
 }
 
 export interface AdaptiveConcurrencyStatus {
-  current_limit?: number;
+  limit?: number;
   min_limit?: number;
   max_limit?: number;
   in_flight?: number;
+  waiters?: number;
+  baseline_ms?: number;
+  backpressure_total?: number;
+  rate_limit_total?: number;
+  queue_inflation_total?: number;
+  pacing_ms?: number;
+  /** @deprecated legacy aliases */
+  current_limit?: number;
   rate_limit_backoff?: boolean;
+}
+
+export interface UpdateCheckStatus {
+  latest_version?: string;
+  update_available?: boolean;
+  checked_at?: string;
 }
 
 export interface ProxySpeedSummary {
@@ -587,6 +606,7 @@ export interface ProxySpeedSummary {
   auto_repair_literals: boolean;
   compress_tool_descriptions: boolean;
   tool_result_distill: ToolResultDistillMode | string;
+  enable_code_block_dedup?: boolean;
   warmup_user_min_hits: number;
   min_runes: number;
   skip_non_prose: boolean;
@@ -923,6 +943,7 @@ export interface ProxyPolicyPatch {
   auto_repair_literals?: boolean;
   compress_tool_descriptions?: boolean;
   tool_result_distill?: ToolResultDistillMode | boolean | string;
+  enable_code_block_dedup?: boolean;
   async_warmup?: boolean;
   local_fast_path?: boolean;
   compile_budget?: string;
@@ -1297,6 +1318,7 @@ export interface HealthResponse {
     name: string;
     model: string;
     fallback_profile: string;
+    strategy_preset?: StrategyPresetId | string;
     disable_thinking: boolean;
     reasoning_effort: string;
     token_encoding: string;
@@ -1314,6 +1336,7 @@ export interface HealthResponse {
     bytes: number;
   };
   listen?: ListenContext;
+  update_check?: UpdateCheckStatus;
 }
 
 export interface ShutdownResponse {

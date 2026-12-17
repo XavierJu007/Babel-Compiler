@@ -23,7 +23,7 @@ export default function VerificationSettings({
     <section className="babel-hairline-panel space-y-4 p-4" aria-label="校验与回退">
       <div className="border-b border-[var(--border-hairline)] pb-2.5">
         <div className="flex items-center gap-2">
-          <span className="font-mono text-xs font-medium text-[var(--accent-primary)]">04 · VERIFICATION</span>
+          <span className="font-mono text-xs font-medium text-[var(--accent-cyan)]">04 · VERIFICATION</span>
           <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">校验与回退</h2>
         </div>
         <p className="m-0 mt-0.5 text-xs text-[var(--text-muted)]">

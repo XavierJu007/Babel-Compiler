@@ -523,10 +523,11 @@ describe('Round 2 Audit Remediation Regressions (v2.2)', () => {
     expect(blockReasons).toHaveTextContent('Dry-Run 候选测算');
     expect(blockReasons).toHaveTextContent('短文本透传');
 
-    // Pipeline tab shows method & evidence bullets
+    // Pipeline tab shows localized method & evidence bullets (UI-7)
     fireEvent.click(within(drawer).getByRole('tab', { name: '处理过程' }));
     expect(within(drawer).getByText('缩减 JSON 冗余字段 2,000 tok')).toBeInTheDocument();
-    expect(within(drawer).getAllByText('local_fast').length).toBeGreaterThanOrEqual(1);
+    expect(within(drawer).getAllByText('本地无损快路径').length).toBeGreaterThanOrEqual(1);
+    expect(checklist.querySelector('[data-stage-method="local_fast"]')).not.toBeNull();
 
     // Metering tab shows Dry-Run wording + MeteringQuality breakdown
     fireEvent.click(within(drawer).getByRole('tab', { name: '计量详情' }));

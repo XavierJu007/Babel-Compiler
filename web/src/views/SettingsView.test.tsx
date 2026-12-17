@@ -96,7 +96,7 @@ describe('SettingsView', () => {
     vi.restoreAllMocks();
   });
 
-  it('organizes 7 progressive-disclosure sections with 3 strategy presets and advanced collapsed by default', async () => {
+  it('organizes 7 progressive-disclosure sections with 4 strategy presets and advanced collapsed by default', async () => {
     vi.spyOn(apiClient, 'getConfig').mockResolvedValue(BASE_CONFIG);
 
     render(<SettingsView health={MOCK_HEALTH} authRevision={0} />);
@@ -110,14 +110,18 @@ describe('SettingsView', () => {
     expect(screen.getByRole('heading', { name: '数据与缓存' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '高级设置' })).toBeInTheDocument();
 
-    // Strategy presets use native radio inputs and Data Handling Summary is rendered
+    // Strategy presets use native radio inputs without duplicate (推荐) text and show code-block dedup parity
     expect(screen.getByRole('radio', { name: /仅本地压缩/ })).toBeInTheDocument();
     expect(screen.getByRole('radio', { name: /极速模式/ })).toBeInTheDocument();
-    expect(screen.getByRole('radio', { name: /平衡模式（推荐）/ })).toBeChecked();
+    const balancedRadio = screen.getByRole('radio', { name: /平衡模式/ });
+    expect(balancedRadio).toBeChecked();
+    expect(screen.queryByText('平衡模式（推荐）')).not.toBeInTheDocument();
     expect(screen.getByRole('radio', { name: /自定义模式/ })).toBeInTheDocument();
 
     const dataSummary = screen.getByTestId('data-handling-summary');
     expect(dataSummary).toHaveTextContent('当前配置的数据处理摘要');
+    expect(dataSummary).toHaveTextContent('重复代码块去重');
+    expect(dataSummary).toHaveTextContent('已开启（无损引用折叠）');
     expect(dataSummary).toHaveTextContent('主写入实例');
 
     // Selecting native radio preset updates checked state and Data Handling Summary
@@ -351,5 +355,98 @@ describe('SettingsView', () => {
     });
 
     expect(windowConfirmSpy).not.toHaveBeenCalled();
+  });
+
+  it('filters default/preset:* entries from 16-key override_sources and reflects enable_code_block_dedup + update_check (UI-1, UI-8)', async () => {
+    const full16OverrideSources: Record<string, string> = {
+      dry_run: 'default',
+      proxy_mode: 'default',
+      local_fast_path: 'preset:balanced',
+      async_warmup: 'preset:balanced',
+      skip_cache_control: 'preset:balanced',
+      compress_developer: 'default',
+      compress_tool_results: 'preset:balanced',
+      auto_repair_literals: 'preset:balanced',
+      compress_tool_descriptions: 'preset:balanced',
+      tool_result_distill: 'preset:balanced',
+      enable_code_block_dedup: 'preset:balanced',
+      compile_budget: 'preset:balanced',
+      warmup_user_min_hits: 'default',
+      min_runes: 'default',
+      skip_non_prose: 'default',
+      tool_result_keep_recent: 'default',
+    };
+
+    const effectivePolicy: ConfigResponse['effective_policy'] = {
+      dry_run: false,
+      proxy_mode: 'active',
+      validation_cache_ttl: '10m',
+      negative_cache_ttl: '2m',
+      compile_budget: '5s',
+      async_warmup: true,
+      skip_cache_control: true,
+      validation_cache_persist: true,
+      compress_developer: false,
+      compress_tool_results: true,
+      auto_repair_literals: true,
+      compress_tool_descriptions: false,
+      tool_result_distill: 'epoch',
+      enable_code_block_dedup: true,
+      warmup_user_min_hits: 2,
+      min_runes: 150,
+      skip_non_prose: true,
+      local_fast_path: true,
+      warmup_workers: 4,
+      default_domains: [],
+      tool_result_keep_recent: 2,
+    };
+
+    vi.spyOn(apiClient, 'getConfig').mockResolvedValueOnce({
+      ...BASE_CONFIG,
+      configured_preset: 'balanced',
+      effective_preset: 'balanced',
+      policy_revision: 3,
+      effective_policy: effectivePolicy,
+      override_sources: full16OverrideSources,
+    });
+
+    const healthWithUpdate = {
+      status: 'ok',
+      version: 'v2.3.0',
+      update_check: { latest_version: 'v2.4.0', update_available: true, checked_at: '2026-12-17T08:00:00Z' },
+    } as HealthResponse;
+
+    const { unmount } = render(<SettingsView health={healthWithUpdate} authRevision={0} />);
+
+    const summary = await screen.findByTestId('effective-policy-summary');
+    expect(summary).toHaveTextContent('配置预设：平衡模式');
+    expect(summary).toHaveTextContent('代码去重：开');
+    expect(summary).not.toHaveTextContent(/存在 \d+ 项覆盖/);
+    expect(summary).not.toHaveTextContent('参数覆盖来源：');
+    expect(screen.getByTestId('settings-update-hint')).toHaveTextContent('可升级至 v2.4.0 · babel upgrade');
+
+    unmount();
+
+    // Now test 1 real env override alongside 15 default/preset:* keys
+    vi.spyOn(apiClient, 'getConfig').mockResolvedValueOnce({
+      ...BASE_CONFIG,
+      configured_preset: 'balanced',
+      effective_preset: 'custom',
+      policy_revision: 4,
+      effective_policy: { ...effectivePolicy, enable_code_block_dedup: false },
+      override_sources: {
+        ...full16OverrideSources,
+        enable_code_block_dedup: 'env:BABEL_PROXY_ENABLE_CODE_BLOCK_DEDUP',
+      },
+    });
+
+    render(<SettingsView health={MOCK_HEALTH} authRevision={0} />);
+    const overriddenSummary = await screen.findByTestId('effective-policy-summary');
+    expect(overriddenSummary).toHaveTextContent('存在 1 项覆盖');
+    expect(overriddenSummary).toHaveTextContent('代码去重：关');
+    expect(overriddenSummary).toHaveTextContent('enable_code_block_dedup ← env:BABEL_PROXY_ENABLE_CODE_BLOCK_DEDUP');
+    expect(overriddenSummary).not.toHaveTextContent('preset:balanced');
+    expect(screen.getByTestId('data-handling-summary')).toHaveTextContent('重复代码块去重');
+    expect(screen.getByTestId('data-handling-summary')).toHaveTextContent('已关闭');
   });
 });

@@ -799,9 +799,17 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
 
           {/* Footer Save Bar */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-3">
-            <span className="font-mono text-xs text-[var(--text-muted)]">
-              配置文件：{config?.config_path || '~/.babel_config.json'}
-            </span>
+            <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-[var(--text-muted)]">
+              <span>配置文件：{config?.config_path || '~/.babel_config.json'}</span>
+              {health?.update_check?.update_available && health.update_check.latest_version && (
+                <span
+                  data-testid="settings-update-hint"
+                  className="inline-flex items-center rounded-[4px] border border-[var(--border-hairline)] bg-[var(--status-info-tint)] px-2 py-0.5 text-xs text-[var(--status-info)]"
+                >
+                  可升级至 {health.update_check.latest_version} · babel upgrade
+                </span>
+              )}
+            </div>
             <Button
               size="md"
               variant="primary"

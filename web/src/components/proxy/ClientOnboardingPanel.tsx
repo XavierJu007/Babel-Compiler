@@ -124,14 +124,14 @@ export default function ClientOnboardingPanel({
       codexEnv: ctx.codexEnvCmd,
       geminiWrap: ctx.geminiWrapCmd,
       geminiEnv: ctx.geminiEnvCmd,
-      doctor: `${ctx.doctorCmd} -json`,
+      doctor: `${ctx.doctorCmd} --json`,
       desktopOpenAI: ctx.openaiBase,
       desktopAnthropic: ctx.origin,
       desktopCors: ctx.corsRestartCmd,
       sdkPython: `from openai import OpenAI\n\nclient = OpenAI(\n    base_url="${ctx.openaiBase}",\n    api_key="<你的上游 API Key>",\n)`,
       sdkNode: `import OpenAI from "openai";\n\nconst client = new OpenAI({\n  baseURL: "${ctx.openaiBase}",\n  apiKey: process.env.OPENAI_API_KEY,\n});`,
-      lanStart: `babel -lan -serve 0.0.0.0:18080`,
-      lanAuth: `export BABEL_ALLOWED_HOSTS="${ctx.host}"\nexport BABEL_AUTH_TOKEN="<管理接口口令>"\nbabel -serve 0.0.0.0:18080`,
+      lanStart: `babel serve --lan 0.0.0.0:18080`,
+      lanAuth: `export BABEL_ALLOWED_HOSTS="${ctx.host}"\nexport BABEL_AUTH_TOKEN="<管理接口口令>"\nbabel serve 0.0.0.0:18080`,
     };
   }, [ctx]);
 
@@ -141,8 +141,8 @@ export default function ClientOnboardingPanel({
     ctx.topology === 'reverse_proxy'
       ? `反向代理远端客户端请使用右侧环境变量直连；仅在 Babel 所在主机运行时使用 ${ctx.wrapPrefix}。`
       : ctx.isCustomPort
-        ? `当前实例运行在自定义端口 ${ctx.listenAddr}，已自动附加 -serve 以确保直连当前实例。`
-        : `自动注入环境变量；检测到 ${ctx.listenAddr} 健康运行时直接复用，不重复拉起服务。`;
+        ? `当前实例运行在自定义端口 ${ctx.listenAddr}，已自动附加 --serve 以确保直连当前实例。`
+        : `自动注入环境变量；检测到 ${ctx.listenAddr} 健康运行时直接复用，也可用 ${ctx.installPrefix} 一键可逆接入。`;
 
   const renderCopySnippet = (id: string, label: string, code: string, hint?: string) => {
     const copied = copiedId === id;

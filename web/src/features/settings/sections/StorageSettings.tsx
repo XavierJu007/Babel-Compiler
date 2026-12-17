@@ -269,6 +269,12 @@ export default function StorageSettings({
             </dd>
           </div>
           <div className="flex items-baseline justify-between gap-2 border-b border-[var(--border-subtle)]/60 pb-1">
+            <dt className="text-[var(--text-muted)]">重复代码块去重</dt>
+            <dd className="m-0 font-mono text-[var(--text-primary)]">
+              {effectivePolicy?.enable_code_block_dedup === false ? '已关闭' : '已开启（无损引用折叠）'}
+            </dd>
+          </div>
+          <div className="flex items-baseline justify-between gap-2 border-b border-[var(--border-subtle)]/60 pb-1">
             <dt className="text-[var(--text-muted)]">持久化写入权限</dt>
             <dd className="m-0 font-mono text-[var(--text-primary)]">
               {persistenceHealth?.writable === false

@@ -204,6 +204,7 @@ describe('AppShell & Design Guardrails', () => {
     expect(globalsCss).not.toMatch(/https?:\/\//i);
     expect(tokensCss).not.toMatch(/9999px/);
     expect(tokensCss).toContain('--status-ok: #0f6b3d');
+    expect(tokensCss).toContain('--status-degraded: #9a3412');
     expect(viteCfg).toContain('modulePreload');
     expect(viteCfg).toContain('resolveDependencies');
     expect(spotlightCard).not.toMatch(/radial-gradient/);
@@ -474,5 +475,43 @@ describe('AppShell & Design Guardrails', () => {
     await waitFor(() => {
       expect(screen.getAllByText('方案 external').length).toBeGreaterThanOrEqual(2);
     });
+  });
+
+  it('surfaces quiet read-only update hint in footer & AboutPosterModal with modernized v2.3.0 CLI commands (UI-8, UI-9)', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/healthz')) {
+        return new Response(
+          JSON.stringify({
+            ...MOCK_HEALTHZ,
+            version: 'v2.3.0',
+            circuit: { state: 'CLOSED', remaining_sec: 0 },
+            concurrency: { limit: 4, in_flight: 0, fg_waiting: 0 },
+            adaptive_concurrency: { limit: 4, rate_limit_total: 0, waiters: 0 },
+            update_check: {
+              latest_version: 'v2.4.0',
+              update_available: true,
+              checked_at: '2026-12-17T08:00:00Z',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+
+    render(<App />);
+
+    const footerHint = await screen.findByTestId('footer-update-hint');
+    expect(footerHint).toHaveTextContent('可升级 v2.4.0');
+
+    fireEvent.click(footerHint);
+    const aboutDialog = await screen.findByRole('dialog', { name: '关于 Babel Compiler' });
+    expect(within(aboutDialog).getByTestId('about-update-hint')).toHaveTextContent('检测到新版本 v2.4.0');
+    expect(within(aboutDialog).getByTestId('about-update-hint')).toHaveTextContent('babel upgrade');
+    expect(aboutDialog).toHaveTextContent('babel install');
+    expect(aboutDialog).toHaveTextContent('babel wrap -- claude');
+    expect(aboutDialog).toHaveTextContent('babel doctor --json');
+    expect(aboutDialog).not.toHaveTextContent('babel doctor -json');
   });
 });

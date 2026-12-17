@@ -16,7 +16,7 @@ export default function OfflineBanner() {
   const instanceCtx = resolveInstanceContext(health);
 
   const handleCopyDoctor = async () => {
-    const ok = await copyToClipboard(`${instanceCtx.doctorCmd} -json`);
+    const ok = await copyToClipboard(`${instanceCtx.doctorCmd} --json`);
     if (ok) {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
@@ -79,7 +79,7 @@ export default function OfflineBanner() {
             {error && <span className="text-[var(--status-error)]">最近错误：{error}</span>}
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2.5 py-2">
-            <code className="text-[var(--text-primary)]">{instanceCtx.doctorCmd} -json</code>
+            <code className="text-[var(--text-primary)]">{instanceCtx.doctorCmd} --json</code>
             <Button size="sm" variant="ghost" onClick={() => void handleCopyDoctor()}>
               {copied ? (
                 <>
@@ -95,7 +95,7 @@ export default function OfflineBanner() {
             </Button>
           </div>
           <div className="text-[var(--text-muted)]">
-            若本地代理已退出，可在终端重新启动：<code>babel -serve {instanceCtx.listenAddr}</code>
+            若本地代理已退出，可在终端重新启动：<code>babel serve {instanceCtx.listenAddr}</code>
           </div>
         </div>
       )}

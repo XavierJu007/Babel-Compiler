@@ -12,9 +12,9 @@ function makeHealth(requestsTotal = 40): HealthResponse {
     compiler_status: 'ready',
     policy_mode: 'active',
     strategy_preset: 'balanced',
-    circuit: { state: 'OPEN', failures: 3, threshold: 3, remaining_seconds: 25 },
-    concurrency: { limit: 4, in_flight: 0 },
-    adaptive_concurrency: { current_limit: 4 },
+    circuit: { state: 'OPEN', failures: 3, threshold: 3, remaining_sec: 25 },
+    concurrency: { limit: 4, in_flight: 0, fg_waiting: 0 },
+    adaptive_concurrency: { limit: 4, rate_limit_total: 0, waiters: 0 },
     proxy_speed: {
       dry_run: false,
       validation_cache_ttl: '10m',
@@ -600,5 +600,77 @@ describe('ProxyView', () => {
     expect(labPanel).toHaveTextContent('混合策略实验');
     expect(labPanel).toHaveTextContent('快照截止 2026-12-14T08:00:00Z');
     expect(labPanel).toHaveTextContent('产生实际费用');
+  });
+
+  it('deduplicates Dry-Run labels in LiveRequestList and localizes snake_case stage methods in RequestInspectorDrawer (UI-6, UI-7)', async () => {
+    const dryRunLog: ProxyLog = {
+      id: 'dr-live-1',
+      timestamp: '2026-12-17 08:05:00',
+      protocol: 'anthropic',
+      client_name: 'Claude Code',
+      dialect: 'mixed',
+      mode: 'dry_run',
+      decision: 'dry_run_would_adopt',
+      reason_code: 'dry_run',
+      role: 'system',
+      original: 'orig prompt',
+      compiled: 'comp prompt',
+      ratio: '-30.0%',
+      cache_hit: false,
+      redacted: false,
+    };
+    const dedupLog: ProxyLog = {
+      id: 'dedup-live-1',
+      timestamp: '2026-12-17 08:05:01',
+      protocol: 'anthropic',
+      client_name: 'Claude Code',
+      dialect: 'mixed',
+      decision: 'local_fast',
+      strategy: 'code_block_dedup',
+      reason_code: 'adopted_local',
+      validation_method: 'duplicate_backref',
+      role: 'tool',
+      original: 'fn main() { println!("hi"); }',
+      compiled: '[babel-ref: duplicate code block]',
+      ratio: '-80.0%',
+      cache_hit: false,
+      redacted: false,
+      stages: [
+        { name: 'dedup', label: '重复代码块折叠', status: 'passed', executed: true, method: 'code_block_dedup', duration_ms: 0.3 },
+        { name: 'compound', label: '本地压缩', status: 'passed', executed: true, method: 'code_block_dedup+tool_result_distill', duration_ms: 0.43 },
+        { name: 'tool_dedup', label: '工具结果去重', status: 'passed', executed: true, method: 'tool_result_dedup', duration_ms: 0.2 },
+        { name: 'distill', label: '历史工具摘要', status: 'skipped', executed: false, method: 'tool_result_distill', duration_ms: 0 },
+        { name: 'cache', label: '编译缓存查询', status: 'skipped', executed: false, method: 'compile_cache', duration_ms: 0 },
+        { name: 'local', label: '本地快路径', status: 'passed', executed: true, method: 'local_fast', duration_ms: 0.1 },
+      ],
+    };
+
+    vi.spyOn(apiClient, 'getLogs').mockResolvedValue(makeLogsResponse([dryRunLog, dedupLog], 1, 1));
+
+    render(
+      <ToastProvider>
+        <ProxyView health={makeHealth(40)} authRevision={0} />
+      </ToastProvider>,
+    );
+
+    const dryRunRow = await screen.findByRole('button', { name: /2026-12-17 08:05:00/ });
+    expect(within(dryRunRow).getAllByText('Dry-Run')).toHaveLength(1);
+
+    const dedupRow = screen.getByRole('button', { name: /2026-12-17 08:05:01/ });
+    fireEvent.click(dedupRow);
+
+    const drawer = await screen.findByTestId('request-inspector-drawer');
+    expect(within(drawer).getByText('策略 代码块无损去重')).toBeInTheDocument();
+    expect(within(drawer).getByText('代码块无损去重')).toBeInTheDocument();
+    const compoundChip = within(drawer).getByText('代码块无损去重 + 历史工具摘要蒸馏');
+    expect(compoundChip).toHaveAttribute('title', '代码块无损去重 + 历史工具摘要蒸馏');
+    expect(compoundChip).toHaveClass('truncate');
+    expect(within(drawer).getByText('工具结果无损去重')).toBeInTheDocument();
+    expect(within(drawer).getByText('历史工具摘要蒸馏')).toBeInTheDocument();
+    expect(within(drawer).getByText('编译缓存复用')).toBeInTheDocument();
+    expect(within(drawer).getByText('本地无损快路径')).toBeInTheDocument();
+    expect(within(drawer).queryByText('tool_result_distill')).not.toBeInTheDocument();
+    expect(within(drawer).queryByText('code_block_dedup')).not.toBeInTheDocument();
+    expect(within(drawer).queryByText('code_block_dedup+tool_result_distill')).not.toBeInTheDocument();
   });
 });

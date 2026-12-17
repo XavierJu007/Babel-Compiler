@@ -163,10 +163,10 @@ export default function ProxyPipelineStrip({
         <div className="flex flex-col justify-between gap-2 px-4 py-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
-              <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] bg-[var(--accent-tint)] font-mono text-xs font-semibold text-[var(--accent-primary)]">
+              <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] bg-[var(--accent-tint)] font-mono text-xs font-semibold text-[var(--accent-cyan)]">
                 02
               </span>
-              <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" aria-hidden="true" />
+              <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--accent-cyan)]" aria-hidden="true" />
               <span className="truncate font-mono text-xs font-semibold text-[var(--text-primary)]">
                 Babel {hostDisplay}
               </span>

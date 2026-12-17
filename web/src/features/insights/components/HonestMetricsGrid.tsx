@@ -47,7 +47,7 @@ export default function HonestMetricsGrid({
   return (
     <div
       data-testid="honest-metrics-grid"
-      className={`grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 ${stale ? 'opacity-75' : ''}`}
+      className={`grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4 ${stale ? 'opacity-75' : ''}`}
     >
       {/* 1. 实际代理节省 (Proxy Actual — strictly adopted + upstream succeeded) */}
       <SpotlightCard>
@@ -108,7 +108,7 @@ export default function HonestMetricsGrid({
         {operatingCostIncomplete && (
           <div data-testid="honest-net-incomplete-warning" className="mt-1.5 space-y-1">
             <StatusTag tone="warn" label="上限估算 · 运营成本不完整" />
-            <div className="text-[11px] leading-snug text-[var(--status-warn)]">
+            <div className="text-xs leading-snug text-[var(--status-warn)]">
               {formatIncompleteNetLabel(unknownOperatingCalls)}
             </div>
           </div>

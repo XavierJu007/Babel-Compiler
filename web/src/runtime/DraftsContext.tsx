@@ -21,6 +21,7 @@ export interface CompilerDraftState {
   readerProfile: string;
   selectedDomains: string[];
   analysis: PromptAnalysis | null;
+  analyzedText: string;
   analyzing: boolean;
   analyzeError: string;
   compiling: boolean;
@@ -102,6 +103,7 @@ export function createInitialCompilerDraft(): CompilerDraftState {
     readerProfile: '',
     selectedDomains: [],
     analysis: null,
+    analyzedText: '',
     analyzing: false,
     analyzeError: '',
     compiling: false,
@@ -273,6 +275,7 @@ export function DraftsProvider({ children }: { children: React.ReactNode }) {
         setCompiler((prev) => ({
           ...prev,
           analysis: null,
+          analyzedText: '',
           analyzing: false,
           analyzeError: '',
         }));
@@ -294,7 +297,7 @@ export function DraftsProvider({ children }: { children: React.ReactNode }) {
           controller.signal,
         );
         if (seq !== analyzeSeqRef.current) return;
-        setCompiler((prev) => ({ ...prev, analysis: res }));
+        setCompiler((prev) => ({ ...prev, analysis: res, analyzedText: text }));
       } catch (err) {
         if (seq !== analyzeSeqRef.current) return;
         if (err instanceof DOMException && err.name === 'AbortError') return;

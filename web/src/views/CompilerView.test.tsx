@@ -304,7 +304,9 @@ describe('CompilerView', () => {
       await Promise.resolve();
     });
 
-    expect(screen.getByText(/777 tok/)).toBeInTheDocument();
+    expect(screen.getByTestId('codepoint-counter')).toHaveTextContent('777 tok');
+    expect(screen.getByTestId('codepoint-counter')).not.toHaveTextContent('~');
+    expect(screen.getAllByText(/777 tok/).length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText('NEW_ANALYSIS_REASON')).toBeInTheDocument();
 
     // Resolve stale first response later — must NOT overwrite newer analysis!
@@ -317,7 +319,8 @@ describe('CompilerView', () => {
       await Promise.resolve();
     });
 
-    expect(screen.getByText(/777 tok/)).toBeInTheDocument();
+    expect(screen.getByTestId('codepoint-counter')).toHaveTextContent('777 tok');
+    expect(screen.getAllByText(/777 tok/).length).toBeGreaterThanOrEqual(2);
     expect(screen.queryByText(/111 tok/)).not.toBeInTheDocument();
     expect(screen.queryByText('STALE_ANALYSIS_REASON')).not.toBeInTheDocument();
   });

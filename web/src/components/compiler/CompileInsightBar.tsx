@@ -137,7 +137,7 @@ export default function CompileInsightBar({
 
       {analysis && !analyzing && (
         <div className="mt-2 space-y-2 border-t border-[var(--border-subtle)] pt-2">
-          <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 font-mono text-xs tabular-nums sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 font-mono text-xs tabular-nums">
             <div>
               <span className="text-[var(--text-muted)]">输入规模 </span>
               <span className="text-[var(--text-primary)]">

@@ -520,7 +520,8 @@ export default function LiveRequestList({
                   </span>
                   <StatusTag tone={meta.tone} label={meta.label} />
                   {!reasonInfo.adopted &&
-                    (reasonInfo.tone !== 'neutral' && reasonInfo.shortLabel !== meta.label ? (
+                    reasonInfo.shortLabel !== meta.label &&
+                    (reasonInfo.tone !== 'neutral' ? (
                       <StatusTag tone={reasonInfo.tone} label={reasonInfo.shortLabel} title={reasonInfo.detail} />
                     ) : (
                       <span className="truncate text-xs text-[var(--text-muted)]" title={reasonInfo.detail}>

@@ -167,18 +167,32 @@ function resolveStageMeta(st: StageTiming): StageVisualMeta {
   };
 }
 
-function formatStageMethodLabel(method?: string): string {
-  switch (String(method || '').toLowerCase()) {
+function formatSingleStageMethodLabel(method: string): string {
+  switch (method.trim().toLowerCase()) {
     case 'schema_structural_guards':
       return '工具 Schema 结构保护';
     case 'duplicate_backref':
       return '重复引用去重';
+    case 'tool_result_distill':
+      return '历史工具摘要蒸馏';
+    case 'tool_result_dedup':
+      return '工具结果无损去重';
+    case 'code_block_dedup':
+      return '代码块无损去重';
+    case 'compile_cache':
+      return '编译缓存复用';
+    case 'local_fast':
+      return '本地无损快路径';
     case 'local_distill':
       return '历史摘要蒸馏（可能省略细节）';
     case 'local_guards':
       return '本地保护器';
     case 'literal_repair':
       return '自动字面量修复';
+    case 'llm_compile':
+      return '语义编译';
+    case 'llm_parallel':
+      return '分段并行语义编译';
     case 'llm_compare':
       return 'LLM 对比审计';
     case 'blind_read':
@@ -188,9 +202,24 @@ function formatStageMethodLabel(method?: string): string {
       return '复用缓存校验';
     case 'reused_rejection':
       return '复用缓存拒绝';
+    case 'passthrough':
+      return '原样透传';
     default:
-      return method || '—';
+      return method.trim() || '—';
   }
+}
+
+function formatStageMethodLabel(method?: string): string {
+  const raw = String(method || '').trim();
+  if (!raw) return '—';
+  if (raw.includes('+')) {
+    const parts = raw
+      .split('+')
+      .map((part) => formatSingleStageMethodLabel(part))
+      .filter((part) => part && part !== '—');
+    return parts.length > 0 ? parts.join(' + ') : raw;
+  }
+  return formatSingleStageMethodLabel(raw);
 }
 
 function formatFinalDisposition(disposition?: string): { label: string; tone: StatusTone } | null {
@@ -294,7 +323,7 @@ function deriveStages(record: InspectorRecord): StageTiming[] {
     },
     {
       name: 'validate',
-      label: record.validation_method ? `结构与语义校验 (${record.validation_method})` : '结构与语义校验',
+      label: record.validation_method ? `结构与语义校验 (${formatStageMethodLabel(record.validation_method)})` : '结构与语义校验',
       executed: decision === 'failed' || Boolean(record.validation_method),
       status:
         decision === 'failed'
@@ -731,7 +760,7 @@ export default function RequestInspectorDrawer({
 
                 <div className="flex flex-wrap items-center gap-1.5">
                   <StatusTag tone={precisionInfo.tone} label={precisionInfo.label} />
-                  {record.strategy && <StatusTag tone="neutral" label={`策略 ${record.strategy}`} />}
+                  {record.strategy && <StatusTag tone="neutral" label={`策略 ${formatStageMethodLabel(record.strategy)}`} />}
                   <StatusTag tone="neutral" label={`角色 ${record.role || 'prompt'}`} />
                 </div>
               </div>
@@ -748,6 +777,7 @@ export default function RequestInspectorDrawer({
                     const durationText = formatStageDuration(st, stMeta);
                     const attemptTrail = formatAttemptTrail(st.attempts);
                     const disposition = formatFinalDisposition(st.final_disposition);
+                    const methodLabel = st.method ? formatStageMethodLabel(st.method) : '';
                     const isFailed = stMeta.normalizedStatus === 'failed';
                     return (
                       <div
@@ -762,11 +792,11 @@ export default function RequestInspectorDrawer({
                             : 'bg-[var(--bg-inset)]',
                         ].join(' ')}
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="flex min-w-0 items-center gap-2">
+                        <div className="flex items-center justify-between gap-2 overflow-hidden">
+                          <span className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
                             {renderStageIcon(stMeta)}
                             <span
-                              className={`truncate ${
+                              className={`shrink-0 whitespace-nowrap ${
                                 isFailed
                                   ? 'font-medium text-[var(--status-error)]'
                                   : stMeta.executed
@@ -777,8 +807,11 @@ export default function RequestInspectorDrawer({
                               {st.label}
                             </span>
                             {st.method && (
-                              <span className="shrink-0 rounded-[3px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 font-mono text-[11px] text-[var(--text-muted)]">
-                                {formatStageMethodLabel(st.method)}
+                              <span
+                                title={methodLabel}
+                                className="min-w-0 truncate rounded-[3px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 font-mono text-xs text-[var(--text-muted)]"
+                              >
+                                {methodLabel}
                               </span>
                             )}
                           </span>
@@ -790,7 +823,7 @@ export default function RequestInspectorDrawer({
                         {(attemptTrail || disposition) && (
                           <div
                             data-testid="stage-attempt-trail"
-                            className="mt-1 flex flex-wrap items-center gap-1.5 pl-5 font-mono text-[11px] text-[var(--text-secondary)]"
+                            className="mt-1 flex flex-wrap items-center gap-1.5 pl-5 font-mono text-xs text-[var(--text-secondary)]"
                           >
                             {attemptTrail && <span>{attemptTrail}</span>}
                             {disposition && <StatusTag tone={disposition.tone} label={disposition.label} />}
@@ -938,7 +971,7 @@ export default function RequestInspectorDrawer({
                                       return (
                                         <li
                                           key={`${att.attempt}-${att.method}-${aIdx}`}
-                                          className="rounded-[3px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px]"
+                                          className="rounded-[3px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs"
                                         >
                                           <div className="flex flex-wrap items-center gap-1.5 font-mono">
                                             <StatusTag tone={step.tone} label={step.label} />
@@ -967,7 +1000,7 @@ export default function RequestInspectorDrawer({
                                   </ol>
                                 )}
                                 {Array.isArray(st.evidence) && st.evidence.length > 0 && (
-                                  <ul className="m-0 mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-[var(--text-secondary)]">
+                                  <ul className="m-0 mt-1 list-disc space-y-0.5 pl-4 text-xs text-[var(--text-secondary)]">
                                     {st.evidence.map((ev, eIdx) => (
                                       <li key={eIdx}>{ev}</li>
                                     ))}

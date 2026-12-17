@@ -436,13 +436,13 @@ export default function ProxyDiagnosticsPanel({
                             {st.label || DEFAULT_STAGE_LABELS[st.name] || st.name}
                           </div>
                           {st.detail && (
-                            <div className="truncate text-[11px] text-[var(--text-muted)]" title={st.detail}>
+                            <div className="truncate text-xs text-[var(--text-muted)]" title={st.detail}>
                               {st.detail}
                             </div>
                           )}
                         </div>
                         <div className="flex shrink-0 items-center gap-1.5">
-                          <span className="text-[11px] text-[var(--text-muted)]">{durationText}</span>
+                          <span className="text-xs text-[var(--text-muted)]">{durationText}</span>
                           <StatusTag tone={meta.tone} label={meta.label} />
                         </div>
                       </div>

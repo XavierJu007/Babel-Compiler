@@ -169,7 +169,7 @@ export default function SavingsBreakdownPanel({
                     <tr>
                       <td colSpan={5} className="px-3 py-2 font-sans text-[var(--status-warn)]">
                         未归属异步/失败开销
-                        <span className="ml-2 text-[11px] text-[var(--text-muted)]">
+                        <span className="ml-2 text-xs text-[var(--text-muted)]">
                           后台预热、备用或失败上游等未归属至已完成请求的独立编译/校验费用
                         </span>
                       </td>
@@ -180,7 +180,7 @@ export default function SavingsBreakdownPanel({
                     <tr className="border-t border-[var(--border-subtle)] text-[var(--text-primary)]">
                       <td colSpan={5} className="px-3 py-2">
                         <span className="font-sans font-medium">对账合计</span>
-                        <span className="ml-2 text-[11px] text-[var(--text-muted)]">
+                        <span className="ml-2 text-xs text-[var(--text-muted)]">
                           分组净节省之和 ({formatSignedUsd(clientNetSum)}) − 未归属开销 ({formatSignedUsd(unattributedCost)}) = 总净节省
                         </span>
                       </td>
@@ -247,7 +247,7 @@ export default function SavingsBreakdownPanel({
                     <tr>
                       <td colSpan={4} className="px-3 py-2 font-sans text-[var(--status-warn)]">
                         未归属异步/失败开销
-                        <span className="ml-2 text-[11px] text-[var(--text-muted)]">
+                        <span className="ml-2 text-xs text-[var(--text-muted)]">
                           独立预热 / 备用 / 失败上游调用开销
                         </span>
                       </td>
@@ -261,7 +261,7 @@ export default function SavingsBreakdownPanel({
                     <tr className="border-t border-[var(--border-subtle)] text-[var(--text-primary)]">
                       <td colSpan={5} className="px-3 py-2">
                         <span className="font-sans font-medium">对账合计</span>
-                        <span className="ml-2 text-[11px] text-[var(--text-muted)]">
+                        <span className="ml-2 text-xs text-[var(--text-muted)]">
                           分组净节省之和 ({formatSignedUsd(modelNetSum)}) − 未归属开销 ({formatSignedUsd(unattributedCost)}) = 总净节省
                         </span>
                       </td>

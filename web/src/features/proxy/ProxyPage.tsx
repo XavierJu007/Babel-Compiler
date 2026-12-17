@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   FlaskConical,
@@ -175,6 +175,9 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
   const configuredPreset = useStandaloneSnap
     ? (standaloneSnapshot.configured_preset ?? health?.configured_preset ?? strategyPreset)
     : (health?.configured_preset ?? strategyPreset);
+  const effectivePreset = useStandaloneSnap
+    ? (standaloneSnapshot.effective_preset ?? health?.effective_preset)
+    : health?.effective_preset;
   const effectivePolicy = useStandaloneSnap
     ? (standaloneSnapshot.effective_policy ?? health?.effective_policy ?? proxySpeed)
     : (health?.effective_policy ?? proxySpeed);
@@ -667,7 +670,7 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
               {scopedRoi?.pricing_configured && scopedOperatingIncomplete && (
                 <div
                   data-testid="proxy-kpi-incomplete-operating-cost-warning"
-                  className="mt-1 text-[11px] font-medium text-[var(--status-warn)]"
+                  className="mt-1 text-xs font-medium text-[var(--status-warn)]"
                 >
                   {formatIncompleteNetLabel(scopedUnknownOperatingCalls)}
                 </div>
@@ -676,28 +679,40 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
                 {hasLifecycleCounts ? `完成请求 ${requestsTotal.toLocaleString()}` : `请求 ${requestsTotal.toLocaleString()}`}{' '}
                 · 透传 {passthroughTotal.toLocaleString()}
               </div>
-              {hasLifecycleCounts && (
-                <div
-                  data-testid="session-lifecycle-counts"
-                  className="mt-0.5 font-mono text-[11px] text-[var(--text-faint)] tabular-nums"
-                >
-                  {activeScope === 'session' ? (
-                    <>
-                      入口接收 {receivedRequests.toLocaleString()} · 完成 {requestsTotal.toLocaleString()}
-                      {successfulRequests !== null ? ` · 成功 ${successfulRequests.toLocaleString()}` : ''} · 采用{' '}
-                      {adoptedTotal.toLocaleString()}
-                      {dryRunRequests > 0 ? ` · Dry-Run ${dryRunRequests.toLocaleString()}` : ''}
-                      {failedRequests > 0 ? ` · 异常 ${failedRequests.toLocaleString()}` : ''}
-                    </>
-                  ) : (
-                    <>
-                      账本完成 {requestsTotal.toLocaleString()}
-                      {successfulRequests !== null ? ` · 成功 ${successfulRequests.toLocaleString()}` : ''} · 采用{' '}
-                      {adoptedTotal.toLocaleString()}
-                    </>
-                  )}
-                </div>
-              )}
+              {hasLifecycleCounts && (() => {
+                const lifecycleSegments =
+                  activeScope === 'session'
+                    ? [
+                        `入口接收 ${receivedRequests.toLocaleString()}`,
+                        `完成 ${requestsTotal.toLocaleString()}`,
+                        ...(successfulRequests !== null ? [`成功 ${successfulRequests.toLocaleString()}`] : []),
+                        `采用 ${adoptedTotal.toLocaleString()}`,
+                        ...(dryRunRequests > 0 ? [`Dry-Run ${dryRunRequests.toLocaleString()}`] : []),
+                        ...(failedRequests > 0 ? [`异常 ${failedRequests.toLocaleString()}`] : []),
+                      ]
+                    : [
+                        `账本完成 ${requestsTotal.toLocaleString()}`,
+                        ...(successfulRequests !== null ? [`成功 ${successfulRequests.toLocaleString()}`] : []),
+                        `采用 ${adoptedTotal.toLocaleString()}`,
+                      ];
+                return (
+                  <div
+                    data-testid="session-lifecycle-counts"
+                    className="mt-1 flex flex-wrap items-center gap-y-0.5 font-mono text-xs text-[var(--text-faint)] tabular-nums"
+                  >
+                    {lifecycleSegments.map((seg, idx) => (
+                      <Fragment key={seg}>
+                        {idx > 0 && (
+                          <span aria-hidden="true" className="px-1">
+                            {' · '}
+                          </span>
+                        )}
+                        <span className="whitespace-nowrap">{seg}</span>
+                      </Fragment>
+                    ))}
+                  </div>
+                );
+              })()}
             </SpotlightCard>
 
             <SpotlightCard>
@@ -889,6 +904,7 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
                 {/* R2-P2-08 Effective Policy Transparency */}
                 <EffectivePolicySummary
                   configuredPreset={configuredPreset}
+                  effectivePreset={effectivePreset}
                   effectivePolicy={effectivePolicy}
                   overrideSources={overrideSources}
                   policyRevision={policyRevision}

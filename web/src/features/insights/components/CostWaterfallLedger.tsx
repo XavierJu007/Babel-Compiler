@@ -214,7 +214,7 @@ export default function CostWaterfallLedger({
             {operatingCostIncomplete && (
               <div
                 data-testid="ledger-incomplete-operating-cost-warning"
-                className="flex items-start gap-1.5 rounded-[4px] border border-[var(--status-warn)]/40 bg-[var(--status-warn-tint)] px-2.5 py-1.5 font-sans text-[11px] leading-relaxed text-[var(--status-warn)]"
+                className="flex items-start gap-1.5 rounded-[4px] border border-[var(--status-warn)]/40 bg-[var(--status-warn-tint)] px-2.5 py-1.5 font-sans text-xs leading-relaxed text-[var(--status-warn)]"
               >
                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span>
@@ -243,7 +243,7 @@ export default function CostWaterfallLedger({
               className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2.5 font-mono"
             >
               <div className="font-sans font-medium text-[var(--text-primary)]">计量质量细分</div>
-              <div className="grid grid-cols-2 gap-1.5 text-[11px] text-[var(--text-secondary)]">
+              <div className="grid grid-cols-2 gap-1.5 text-xs text-[var(--text-secondary)]">
                 <div>原文：{formatMeteringTokenSource(mq.original)}</div>
                 <div>发送：{formatMeteringTokenSource(mq.sent)}</div>
                 <div>节省：{formatMeteringSavingsSource(mq.savings)}</div>

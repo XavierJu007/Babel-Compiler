@@ -27,7 +27,12 @@ export default function EffectivePolicySummary({
   policyRevision,
   className = '',
 }: EffectivePolicySummaryProps) {
-  const overrideEntries = overrideSources ? Object.entries(overrideSources) : [];
+  const overrideEntries = overrideSources
+    ? Object.entries(overrideSources).filter(([, source]) => {
+        const trimmed = String(source || '').trim();
+        return trimmed !== '' && trimmed !== 'default' && !trimmed.startsWith('preset:');
+      })
+    : [];
   if (!configuredPreset && !effectivePolicy && overrideEntries.length === 0 && typeof policyRevision !== 'number') {
     return null;
   }
@@ -72,6 +77,7 @@ export default function EffectivePolicySummary({
           <span>异步预热：{effectivePolicy.async_warmup ? '开' : '关'}</span>
           <span>编译预算：{effectivePolicy.compile_budget || '—'}</span>
           <span>工具蒸馏：{effectivePolicy.tool_result_distill || 'off'}</span>
+          <span>代码去重：{effectivePolicy.enable_code_block_dedup === false ? '关' : '开'}</span>
           <span>最小字数：{effectivePolicy.min_runes}</span>
           <span>缓存前缀保护：{effectivePolicy.skip_cache_control ? '开' : '关'}</span>
         </div>

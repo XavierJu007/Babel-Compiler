@@ -860,6 +860,17 @@ function AppShellInner({ activeTab, onTabChange, onOpenShortcuts, children }: Ap
             <div className="hidden items-center gap-3 whitespace-nowrap sm:flex">
               <span>{typeof window !== 'undefined' ? window.location.host : '127.0.0.1:8080'}</span>
               {health?.version && <span>Babel {health.version}</span>}
+              {health?.update_check?.update_available && health.update_check.latest_version && (
+                <button
+                  type="button"
+                  data-testid="footer-update-hint"
+                  onClick={() => setAboutOpen(true)}
+                  title="查看升级说明（babel upgrade）"
+                  className="inline-flex items-center rounded-[4px] border border-[var(--border-hairline)] bg-[var(--status-info-tint)] px-1.5 py-0.5 font-mono text-xs text-[var(--status-info)] transition-colors hover:border-[var(--border-strong)]"
+                >
+                  可升级 {health.update_check.latest_version}
+                </button>
+              )}
             </div>
           </div>
         </footer>
@@ -871,6 +882,7 @@ function AppShellInner({ activeTab, onTabChange, onOpenShortcuts, children }: Ap
         open={aboutOpen}
         onClose={() => setAboutOpen(false)}
         version={health?.version}
+        updateCheck={health?.update_check}
         theme={resolvedTheme}
       />
       {!onOpenShortcuts && (

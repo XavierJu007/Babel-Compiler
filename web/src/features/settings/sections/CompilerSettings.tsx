@@ -44,7 +44,7 @@ export default function CompilerSettings({
       <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <span className="font-mono text-xs font-medium text-[var(--accent-primary)]">
+            <span className="font-mono text-xs font-medium text-[var(--accent-cyan)]">
               02 · COMPILER PROFILE
             </span>
             <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">编译模型</h2>

@@ -176,9 +176,10 @@ describe('HistoryView', () => {
       </ToastProvider>,
     );
 
-    await screen.findByText('2026-12-12T00:01:00Z');
+    await screen.findByText('12-12 00:01:00');
     const rows = screen.getAllByRole('row').slice(1);
     expect(rows).toHaveLength(2);
+    expect(within(rows[0]).getByText('12-12 00:01:00')).toHaveAttribute('title', '2026-12-12T00:01:00Z');
 
     rows[0].focus();
     fireEvent.keyDown(rows[0], { key: 'ArrowDown' });
@@ -228,7 +229,7 @@ describe('HistoryView', () => {
     getHistoryMock.mockResolvedValueOnce(makeHistoryResponse([e2, e3], 2, 2));
 
     render(<HistoryView health={makeHealth()} authRevision={0} />);
-    await screen.findByText('2026-12-12T00:01:00Z');
+    await screen.findByText('12-12 00:01:00');
 
     fireEvent.click(screen.getByRole('button', { name: /导出 CSV/ }));
 
@@ -305,7 +306,7 @@ describe('HistoryView', () => {
     });
 
     const { unmount } = render(<HistoryView health={makeHealth()} authRevision={0} />);
-    await screen.findByText('2026-12-12T00:01:00Z');
+    await screen.findByText('12-12 00:01:00');
 
     fireEvent.click(screen.getByRole('button', { name: /导出 JSON/ }));
     await waitFor(() => {
@@ -338,5 +339,52 @@ describe('HistoryView', () => {
     fireEvent.click(within(confirmDialog).getByRole('button', { name: '确认清空' }));
 
     expect(await screen.findByText('已清空内存历史记录，磁盘清理待重试')).toBeInTheDocument();
+  });
+
+  it('formats compact timestamps with full ISO title, deduplicates Dry-Run tags, and renders <1 ms for local_fast/cached rows (UI-4, UI-6, UI-10)', async () => {
+    const dryRunRow: AuditHistoryEntry = {
+      id: 'dr-1',
+      created_at: '2026-12-17T08:02:05-08:00',
+      unix_ts: 1700000100,
+      timestamp: '2026-12-17 08:02:05',
+      source: 'proxy',
+      protocol: 'anthropic',
+      role: 'system',
+      decision: 'dry_run_would_adopt',
+      reason_code: 'dry_run',
+      saved_tokens: 0,
+      original: '',
+      compiled: '',
+    };
+    const localFastRow: AuditHistoryEntry = {
+      id: 'lf-1',
+      created_at: '2026-12-17T08:02:06-08:00',
+      unix_ts: 1700000101,
+      timestamp: '2026-12-17 08:02:06',
+      source: 'proxy',
+      protocol: 'openai',
+      role: 'tool',
+      decision: 'local_fast',
+      strategy: 'code_block_dedup',
+      saved_tokens: 450,
+      ratio: '-62.0%',
+      original: '',
+      compiled: '',
+    };
+
+    vi.spyOn(apiClient, 'getHistory').mockResolvedValueOnce(makeHistoryResponse([dryRunRow, localFastRow]));
+
+    render(<HistoryView health={makeHealth()} authRevision={0} />);
+
+    const tsCell = await screen.findByText('12-17 08:02:05');
+    expect(tsCell).toHaveAttribute('title', '2026-12-17T08:02:05-08:00');
+
+    const rows = screen.getAllByRole('row').slice(1);
+    // Dry-Run label must NOT be duplicated as "[Dry-Run] Dry-Run"
+    expect(within(rows[0]).getAllByText('Dry-Run')).toHaveLength(1);
+    expect(within(rows[0]).getByText('—')).toBeInTheDocument();
+
+    // local_fast / omitted elapsed_ms row displays "<1 ms"
+    expect(within(rows[1]).getByText('<1 ms')).toBeInTheDocument();
   });
 });

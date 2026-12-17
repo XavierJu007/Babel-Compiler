@@ -216,7 +216,7 @@ describe('v1.8.1 / v1.9.0 / v2.0.0 Audit Regression Suite', () => {
 
     // Diagnostics drawer inside offline banner shows exact custom-port doctor command
     fireEvent.click(within(banner).getByRole('button', { name: '查看诊断' }));
-    expect(screen.getByTestId('offline-diagnostics')).toHaveTextContent('babel doctor -serve 127.0.0.1:57306 -json');
+    expect(screen.getByTestId('offline-diagnostics')).toHaveTextContent('babel doctor --serve 127.0.0.1:57306 --json');
 
     // Reconnect restores online state
     serverOnline = true;
@@ -359,7 +359,7 @@ describe('v1.8.1 / v1.9.0 / v2.0.0 Audit Regression Suite', () => {
     expect(((await screen.findByLabelText('编译模型名称')) as HTMLInputElement).value).toBe('unsaved-custom-model');
   });
 
-  it('P1-04: generates consistent custom-port -serve commands across wrap, doctor, and AI prompt', () => {
+  it('P1-04 & UI-9: generates consistent custom-port --serve commands across install, wrap, doctor, and AI prompt', () => {
     Object.defineProperty(window, 'location', {
       configurable: true,
       value: {
@@ -372,14 +372,17 @@ describe('v1.8.1 / v1.9.0 / v2.0.0 Audit Regression Suite', () => {
     const ctx = resolveInstanceContext(ONLINE_HEALTH);
     expect(ctx.isCustomPort).toBe(true);
     expect(ctx.topology).toBe('local_custom_port');
-    expect(ctx.claudeWrapCmd).toBe('babel wrap -serve 127.0.0.1:57306 -- claude');
-    expect(ctx.codexWrapCmd).toBe('babel wrap -serve 127.0.0.1:57306 -- codex');
-    expect(ctx.geminiWrapCmd).toBe('babel wrap -serve 127.0.0.1:57306 -- gemini');
-    expect(ctx.doctorCmd).toBe('babel doctor -serve 127.0.0.1:57306');
+    expect(ctx.claudeInstallCmd).toBe('babel install --serve 127.0.0.1:57306 --target claude');
+    expect(ctx.claudeWrapCmd).toBe('babel wrap --serve 127.0.0.1:57306 -- claude');
+    expect(ctx.codexWrapCmd).toBe('babel wrap --serve 127.0.0.1:57306 -- codex');
+    expect(ctx.geminiWrapCmd).toBe('babel wrap --serve 127.0.0.1:57306 -- gemini');
+    expect(ctx.doctorCmd).toBe('babel doctor --serve 127.0.0.1:57306');
 
     const prompt = buildAiSetupPrompt('claude', ctx);
-    expect(prompt).toContain('babel wrap -serve 127.0.0.1:57306 -- claude');
-    expect(prompt).toContain('babel doctor -serve 127.0.0.1:57306 -json');
+    expect(prompt).toContain('babel install --serve 127.0.0.1:57306 --target claude');
+    expect(prompt).toContain('babel wrap --serve 127.0.0.1:57306 -- claude');
+    expect(prompt).toContain('babel doctor --serve 127.0.0.1:57306 --json');
+    expect(prompt).toContain('babel upgrade');
     expect(prompt).toContain('http://127.0.0.1:57306');
 
     // Default loopback 8080 uses concise wrap command without redundant -serve flag
@@ -575,8 +578,8 @@ describe('v1.8.1 / v1.9.0 / v2.0.0 Audit Regression Suite', () => {
     expect(typeof strCustom.port).toBe('number');
     expect(strCustom.isCustomPort).toBe(true);
     expect(strCustom.topology).toBe('local_custom_port');
-    expect(strCustom.claudeWrapCmd).toBe('babel wrap -serve 127.0.0.1:57306 -- claude');
-    expect(strCustom.doctorCmd).toBe('babel doctor -serve 127.0.0.1:57306');
+    expect(strCustom.claudeWrapCmd).toBe('babel wrap --serve 127.0.0.1:57306 -- claude');
+    expect(strCustom.doctorCmd).toBe('babel doctor --serve 127.0.0.1:57306');
   });
 
   it('SavingsChart detail mode renders side-by-side unstacked bars without SVG overflow or proxy+compile sum', () => {

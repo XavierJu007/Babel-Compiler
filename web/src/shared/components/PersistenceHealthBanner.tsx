@@ -101,7 +101,7 @@ export default function PersistenceHealthBanner({
         {failingStores.length > 0 && (
           <div
             data-testid="persistence-store-errors"
-            className="flex flex-wrap items-center gap-2 pl-5 font-mono text-[11px] text-[var(--text-secondary)]"
+            className="flex flex-wrap items-center gap-2 pl-5 font-mono text-xs text-[var(--text-secondary)]"
           >
             {failingStores.map(([key, store]) => (
               <span

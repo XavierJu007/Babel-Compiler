@@ -409,7 +409,10 @@ function CompilerWorkspaceInner({ health: propHealth, authRevision, onOpenSettin
                 data-testid="codepoint-counter"
                 className="font-mono text-xs text-[var(--text-muted)] tabular-nums"
               >
-                {codePointCount} 字 · ~{estimatedInputTokens} tok
+                {codePointCount} 字 ·{' '}
+                {compiler.analysis && compiler.analyzedText === compiler.rawInput && compiler.rawInput.trim()
+                  ? `${compiler.analysis.original_tokens} tok`
+                  : `~${estimatedInputTokens} tok`}
               </span>
             </div>
             <div className="flex items-center gap-1.5">
