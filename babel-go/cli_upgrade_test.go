@@ -1000,3 +1000,93 @@ func TestUpgradeDevBuildHintUsesExplicitOutputBinary(t *testing.T) {
 		t.Fatalf("expected dev refusal hint %q, got:\n%s", wantHint, outBuf.String())
 	}
 }
+
+func TestUpgradeMultiDaemonDriftSuggestsStopAll(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+	setCLILocale("en")
+	t.Cleanup(func() { setCLILocale("") })
+
+	binDir := filepath.Join(homeDir, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	binName := "babel"
+	if runtime.GOOS == "windows" {
+		binName = "babel.exe"
+	}
+	targetBin := filepath.Join(binDir, binName)
+	if err := os.WriteFile(targetBin, []byte("old-v2.3.0-binary"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	assetName, innerBin, isZip, err := releaseAssetSpec("v2.3.1", runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPayload := []byte("new-v2.3.1-binary")
+	var archive []byte
+	if isZip {
+		archive = buildTestZip(t, map[string][]byte{innerBin: newPayload})
+	} else {
+		archive = buildTestTarGz(t, map[string][]byte{innerBin: newPayload})
+	}
+	sha := sha256DigestHex(archive)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest":
+			http.Redirect(w, r, "/releases/tag/v2.3.1", http.StatusFound)
+		case "/releases/download/v2.3.1/SHA256SUMS":
+			fmt.Fprintf(w, "%s  %s\n", sha, assetName)
+		case "/releases/download/v2.3.1/" + assetName:
+			_, _ = w.Write(archive)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("BABEL_RELEASE_BASE", srv.URL)
+	t.Setenv("BABEL_DOWNLOAD_BASE", srv.URL+"/releases/download")
+
+	origVer := version
+	origExec := upgradeExecutableFunc
+	origLookPath := upgradeLookPathFunc
+	origRunCmd := upgradeRunCmdFunc
+	origHasTargets := upgradeHasConfiguredTargetsFunc
+	origAlive := daemonProcessAliveFunc
+	t.Cleanup(func() {
+		version = origVer
+		upgradeExecutableFunc = origExec
+		upgradeLookPathFunc = origLookPath
+		upgradeRunCmdFunc = origRunCmd
+		upgradeHasConfiguredTargetsFunc = origHasTargets
+		daemonProcessAliveFunc = origAlive
+	})
+	version = "v2.3.0"
+	upgradeExecutableFunc = func() (string, error) { return targetBin, nil }
+	upgradeLookPathFunc = func(string) (string, error) { return targetBin, nil }
+	upgradeRunCmdFunc = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return []byte(`{"version":"v2.3.1"}`), nil
+	}
+	upgradeHasConfiguredTargetsFunc = func() bool { return false }
+	daemonProcessAliveFunc = func(pid int) bool { return pid == 83001 || pid == 83002 }
+
+	writeTestInstanceRecord(t, homeDir, "instance-83001.json", instanceProofRecord{
+		Addr: "127.0.0.1:18301", PID: 83001, Token: strings.Repeat("1", 64), Version: "v2.3.0",
+		StartedAt: time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339),
+	})
+	writeTestInstanceRecord(t, homeDir, "instance-83002.json", instanceProofRecord{
+		Addr: "127.0.0.1:18302", PID: 83002, Token: strings.Repeat("2", 64), Version: "v2.3.0",
+		StartedAt: time.Now().UTC().Add(-1 * time.Minute).Format(time.RFC3339),
+	})
+
+	var outBuf, errBuf bytes.Buffer
+	if code := runUpgradeCommand([]string{"--no-refresh"}, &outBuf, &errBuf); code != 0 {
+		t.Fatalf("upgrade failed: code=%d out=%s err=%s", code, outBuf.String(), errBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), "babel daemon stop all && babel serve") {
+		t.Fatalf("expected upgrade drift notice to suggest `babel daemon stop all && babel serve` for 2 daemons, got:\n%s", outBuf.String())
+	}
+}

@@ -551,3 +551,266 @@ func TestBalancedPresetEnablesCodeBlockDedupWithEpochStability(t *testing.T) {
 		t.Fatalf("Audit #8 expected Epoch 2 Turn 5 to fold foo->turn 3 and bar->turn 1 cleanly, got:\n%s", r9[4])
 	}
 }
+
+func TestBalancedPresetOversizedReadAndCodegraphSessionsCHAOS3(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	resetToolResultMemoCache()
+
+	var captured map[string]any
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&captured)
+		if strings.HasPrefix(r.URL.Path, "/v1/messages") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "msg_c3", "type": "message", "role": "assistant",
+				"content": []map[string]any{{"type": "text", "text": "ok"}},
+				"usage":   map[string]any{"input_tokens": 120, "output_tokens": 4},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "ok"}}},
+			"usage":   map[string]any{"prompt_tokens": 120},
+		})
+	}))
+	defer upstream.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "bal_c3",
+		Profiles: map[string]Profile{
+			"bal_c3": {
+				Name:              "bal_c3",
+				UpstreamOpenAI:    upstream.URL,
+				UpstreamAnthropic: upstream.URL,
+				TokenEncoding:     "o200k_base",
+				StrategyPreset:    StrategyPresetBalanced,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	configureProxySpeedDefaults()
+	if err := applyStrategyPresetToRuntime(StrategyPresetBalanced); err != nil {
+		t.Fatalf("applyStrategyPresetToRuntime(balanced): %v", err)
+	}
+
+	// 1. 65-line (~4,711-rune) OpenAI Read/codegraph_explore/fenced session under balanced (NO cache_control).
+	t.Run("openai_65line_read_codegraph_balanced_massive_lossless_dedup_and_ui7", func(t *testing.T) {
+		resetToolResultMemoCache()
+		proxyMetrics.toolResultDistilledTotal.Store(0)
+		clearProxyLogs()
+
+		var plainLines []string
+		plainLines = append(plainLines, "func ValidateSessionPipeline(ctx context.Context, req *AuthRequest) (*AuthDecision, error) {")
+		for i := 1; i <= 63; i++ {
+			plainLines = append(plainLines, fmt.Sprintf("\tif err := verifyPipelineRule%02d(ctx, req.Token, req.Scope, \"strict_rule_%02d\"); err != nil { return nil, err }", i, i))
+		}
+		plainLines = append(plainLines, "\treturn &AuthDecision{Allowed: true, PolicyVersion: \"v2.3\"}, nil }")
+
+		fmtRead := func(style string) string {
+			var b strings.Builder
+			for i, l := range plainLines {
+				switch style {
+				case "arrow":
+					fmt.Fprintf(&b, "%6d→%s\n", i+1, l)
+				case "tab":
+					fmt.Fprintf(&b, "%d\t%s\n", i+1, l)
+				}
+			}
+			return strings.TrimSuffix(b.String(), "\n")
+		}
+		readArrow := fmtRead("arrow")
+		readTab := fmtRead("tab")
+		if len(readArrow) < 4000 {
+			t.Fatalf("expected >=4000-byte 65-line Read payload, got %d", len(readArrow))
+		}
+
+		turns := make([]string, 9)
+		for i := 0; i < 9; i++ {
+			switch i % 3 {
+			case 0:
+				turns[i] = fmt.Sprintf("Step %d codegraph_explore:\n## internal/auth/pipeline.go\n%s", i+1, readTab)
+			case 1:
+				turns[i] = fmt.Sprintf("Step %d Read:\n%s", i+1, readArrow)
+			default:
+				turns[i] = fmt.Sprintf("Step %d Read recheck:\n## internal/auth/pipeline.go\n%s", i+1, readArrow)
+			}
+		}
+
+		sendOpenAI := func(n int) ([]string, http.Header) {
+			msgs := make([]any, 0, n*2)
+			for i := 0; i < n; i++ {
+				cid := fmt.Sprintf("c3_%d", i+1)
+				msgs = append(msgs,
+					map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": cid, "type": "function", "function": map[string]any{"name": "Read", "arguments": "{}"}}}},
+					map[string]any{"role": "tool", "tool_call_id": cid, "content": turns[i]},
+				)
+			}
+			raw, _ := json.Marshal(map[string]any{"model": "gpt-4o-mini", "messages": msgs})
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer k")
+			rec := httptest.NewRecorder()
+			openAIProxyHandler(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("openai turn %d status=%d body=%s", n, rec.Code, rec.Body.String())
+			}
+			var out []string
+			for _, m := range captured["messages"].([]any) {
+				mm := m.(map[string]any)
+				if mm["role"] == "tool" {
+					out = append(out, mm["content"].(string))
+				}
+			}
+			return out, rec.Header()
+		}
+
+		t5, h5 := sendOpenAI(5)
+		t8, h8 := sendOpenAI(8)
+		t9, h9 := sendOpenAI(9)
+
+		// Epoch 1 prefix MUST stay 100% byte-identical across turns 5 -> 8 -> 9.
+		for i := 0; i < 4; i++ {
+			if t8[i] != t5[i] || t9[i] != t5[i] {
+				t.Fatalf("Epoch 1 prefix stability violated at turn %d", i+1)
+			}
+		}
+		// Turn 4 (index 3) MUST stay 100% verbatim anchor; Turns 1..3 & 5..8 MUST fold via [babel-ref:].
+		if t9[3] != turns[3] {
+			t.Fatalf("expected Epoch 1 Turn 4 anchor kept 100%% verbatim, got:\n%s", t9[3])
+		}
+		foldedCount := 0
+		for _, idx := range []int{0, 1, 2, 4, 5, 6, 7} {
+			if !strings.Contains(t9[idx], "[babel-ref: duplicate code block") || !strings.Contains(t9[idx], "shown verbatim in turn 4") {
+				t.Fatalf("expected turn %d folded to verbatim turn 4, got:\n%s", idx+1, t9[idx])
+			}
+			foldedCount++
+		}
+		if foldedCount != 7 {
+			t.Fatalf("expected 7 lossless folds across 2 committed epochs, got %d", foldedCount)
+		}
+		if t9[8] != turns[8] {
+			t.Fatalf("expected keep_recent Turn 9 untouched")
+		}
+
+		orig9, _ := strconv.Atoi(h9.Get("X-Babel-Request-Original-Tokens"))
+		saved9, _ := strconv.Atoi(h9.Get("X-Babel-Saved-Tokens"))
+		orig5, _ := strconv.Atoi(h5.Get("X-Babel-Request-Original-Tokens"))
+		saved5, _ := strconv.Atoi(h5.Get("X-Babel-Saved-Tokens"))
+		orig8, _ := strconv.Atoi(h8.Get("X-Babel-Request-Original-Tokens"))
+		saved8, _ := strconv.Atoi(h8.Get("X-Babel-Saved-Tokens"))
+		t.Logf("CHAOS-3 65-line OpenAI balanced savings: T5=%d/%d (%.1f%%), T8=%d/%d (%.1f%%), T9=%d/%d (%.1f%%)",
+			saved5, orig5, float64(saved5)*100/float64(max(orig5, 1)),
+			saved8, orig8, float64(saved8)*100/float64(max(orig8, 1)),
+			saved9, orig9, float64(saved9)*100/float64(max(orig9, 1)))
+		if orig9 <= 0 || saved9*100 < orig9*65 {
+			t.Fatalf("expected >=65%% savings on 9-turn 65-line session under balanced, got %d/%d", saved9, orig9)
+		}
+
+		// UI-7: lossless code-block dedup MUST emit strategy="code_block_dedup" (never false lossy tool_result_distill).
+		if distTot := proxyMetrics.toolResultDistilledTotal.Load(); distTot != 0 {
+			t.Fatalf("UI-7 violation: lossless code-block dedup incremented toolResultDistilledTotal=%d, want 0", distTot)
+		}
+		logsMutex.RLock()
+		foundCodeBlockDedup := false
+		for _, l := range proxyLogs {
+			if l.ValidationMethod == "duplicate_backref" {
+				if l.Strategy != "code_block_dedup" {
+					logsMutex.RUnlock()
+					t.Fatalf("UI-7 violation: code-block dedup log got Strategy=%q, want code_block_dedup", l.Strategy)
+				}
+				foundCodeBlockDedup = true
+			}
+		}
+		logsMutex.RUnlock()
+		if !foundCodeBlockDedup {
+			t.Fatalf("UI-7 expected code_block_dedup ProxyLog entry")
+		}
+	})
+
+	// 2. 18-line (~2,200-rune) Anthropic session (NO cache_control) under balanced.
+	t.Run("anthropic_18line_oversized_balanced_lossless_dedup_no_cache_control", func(t *testing.T) {
+		resetToolResultMemoCache()
+		proxyMetrics.toolResultDistilledTotal.Store(0)
+
+		var lines18 []string
+		lines18 = append(lines18, "export async function verifyTenantPolicy(ctx: RequestContext, token: string, cfg: PolicyConfig): Promise<PolicyOutcome> {")
+		for i := 1; i <= 16; i++ {
+			lines18 = append(lines18, fmt.Sprintf("  const rule%02d = await checkTenantConstraint(ctx, token, cfg.entries[%d], 'tenant_policy_guard_%02d'); if (!rule%02d.ok) return deny(rule%02d);", i, i, i, i, i))
+		}
+		lines18 = append(lines18, "  return { ok: true, tenant: ctx.tenantID, issuedAt: ctx.nowMs, signature: hashPolicy(token, cfg) }; }")
+
+		var arrow18 strings.Builder
+		for i, l := range lines18 {
+			fmt.Fprintf(&arrow18, "%6d→%s\n", i+1, l)
+		}
+		block18 := strings.TrimSuffix(arrow18.String(), "\n")
+		if len(block18) < 2000 {
+			t.Fatalf("expected >=2000-byte 18-line Anthropic payload, got %d", len(block18))
+		}
+
+		turns := make([]string, 9)
+		for i := 0; i < 9; i++ {
+			turns[i] = fmt.Sprintf("Anthropic Read turn %d (src/policy/tenant.ts):\n%s", i+1, block18)
+		}
+
+		sendAnthropic := func(n int) ([]string, http.Header) {
+			msgs := make([]any, 0, n*2)
+			for i := 0; i < n; i++ {
+				cid := fmt.Sprintf("anth18_%d", i+1)
+				msgs = append(msgs,
+					map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": cid, "name": "Read", "input": map[string]any{}}}},
+					map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": cid, "content": turns[i]}}},
+				)
+			}
+			raw, _ := json.Marshal(map[string]any{"model": "claude-sonnet-4-5", "max_tokens": 64, "messages": msgs})
+			req := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-api-key", "ant-key")
+			rec := httptest.NewRecorder()
+			anthropicProxyHandler(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("anthropic turn %d status=%d body=%s", n, rec.Code, rec.Body.String())
+			}
+			var out []string
+			for _, m := range captured["messages"].([]any) {
+				mm := m.(map[string]any)
+				if mm["role"] == "user" {
+					parts := mm["content"].([]any)
+					out = append(out, parts[0].(map[string]any)["content"].(string))
+				}
+			}
+			return out, rec.Header()
+		}
+
+		a5, h5 := sendAnthropic(5)
+		a9, h9 := sendAnthropic(9)
+		for i := 0; i < 4; i++ {
+			if a9[i] != a5[i] {
+				t.Fatalf("Anthropic 18-line Epoch 1 prefix stability violated at turn %d", i+1)
+			}
+		}
+		if a9[3] != turns[3] {
+			t.Fatalf("expected Anthropic Turn 4 anchor kept verbatim")
+		}
+		for _, idx := range []int{0, 1, 2, 4, 5, 6, 7} {
+			if !strings.Contains(a9[idx], "[babel-ref: duplicate code block") || !strings.Contains(a9[idx], "shown verbatim in turn 4") {
+				t.Fatalf("expected Anthropic turn %d folded to verbatim turn 4, got:\n%s", idx+1, a9[idx])
+			}
+		}
+		orig5, _ := strconv.Atoi(h5.Get("X-Babel-Request-Original-Tokens"))
+		saved5, _ := strconv.Atoi(h5.Get("X-Babel-Saved-Tokens"))
+		orig9, _ := strconv.Atoi(h9.Get("X-Babel-Request-Original-Tokens"))
+		saved9, _ := strconv.Atoi(h9.Get("X-Babel-Saved-Tokens"))
+		t.Logf("CHAOS-3 18-line Anthropic balanced savings (no cache_control): T5=%d/%d (%.1f%%), T9=%d/%d (%.1f%%)",
+			saved5, orig5, float64(saved5)*100/float64(max(orig5, 1)),
+			saved9, orig9, float64(saved9)*100/float64(max(orig9, 1)))
+		if orig9 <= 0 || saved9*100 < orig9*60 {
+			t.Fatalf("expected >=60%% savings on 9-turn 18-line Anthropic session under balanced, got %d/%d", saved9, orig9)
+		}
+		if distTot := proxyMetrics.toolResultDistilledTotal.Load(); distTot != 0 {
+			t.Fatalf("UI-7 violation: lossless Anthropic code-block dedup incremented toolResultDistilledTotal=%d, want 0", distTot)
+		}
+	})
+}

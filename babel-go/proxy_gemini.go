@@ -110,7 +110,6 @@ func newGeminiSSEUsageSampler() *sseUsageSampler {
 					ct = meta.CachedContentSnake
 				}
 				if pt > 0 {
-					res.terminal = true
 					res.usage = proxyUpstreamUsage{
 						PromptTokens: pt,
 						CachedTokens: ct,

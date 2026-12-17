@@ -35,6 +35,7 @@ var (
 	proxyAutoRepairLiterals       bool
 	proxyCompressToolDescriptions bool
 	proxyToolResultDistill        = "off"
+	proxyEnableCodeBlockDedup     = true
 	proxyMinRunes                 = 35
 	proxySkipNonProse             bool
 	proxyLocalFastPath            bool
@@ -75,6 +76,14 @@ const (
 	warmupFailCooldown            = 60 * time.Second
 	warmupRateLimitCooldown       = 15 * time.Second
 	warmupFailCacheCapacity       = 1024
+	envProxyEnableCodeBlockDedup  = "BABEL_PROXY_ENABLE_CODE_BLOCK_DEDUP"
+	// policySessionPresetInternalKey and policySessionPresetDiskInternalKey store the active
+	// runtime/session strategy preset and the disk profile preset observed when it was published,
+	// inside proxyPolicyOverrideSources so test isolation (which saves/restores
+	// proxyPolicyOverrideSources under proxyPolicyMu) resets them atomically without
+	// ever exposing internal keys in public override_sources JSON.
+	policySessionPresetInternalKey     = "__session_preset__"
+	policySessionPresetDiskInternalKey = "__session_preset_disk__"
 )
 
 // parseProxyDuration 接受 "0"/"off" 与 Go duration（10m、30s）。
@@ -307,6 +316,13 @@ func configureProxySpeedDefaults() {
 		proxyToolResultDistill = "off"
 		recordSrc("tool_result_distill", "", false)
 	}
+	if raw, ok := os.LookupEnv(envProxyEnableCodeBlockDedup); ok {
+		proxyEnableCodeBlockDedup = parseProxyBool(raw, true)
+		recordSrc("enable_code_block_dedup", envProxyEnableCodeBlockDedup, true)
+	} else {
+		proxyEnableCodeBlockDedup = true
+		recordSrc("enable_code_block_dedup", "", false)
+	}
 	if raw, ok := os.LookupEnv("BABEL_PROXY_WARMUP_USER_MIN_HITS"); ok {
 		if value, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && value >= 0 {
 			proxyWarmupUserMinHits = value
@@ -335,6 +351,8 @@ func configureProxySpeedDefaults() {
 }
 
 type proxyPolicySnapshot struct {
+	SessionPreset            string
+	SessionPresetDisk        string
 	DryRun                   bool
 	ProxyMode                telemetry.ProxyMode
 	SkipCacheControl         bool
@@ -343,6 +361,7 @@ type proxyPolicySnapshot struct {
 	AutoRepairLiterals       bool
 	CompressToolDescriptions bool
 	ToolResultDistill        string
+	EnableCodeBlockDedup     bool
 	AsyncWarmup              bool
 	SkipNonProse             bool
 	LocalFastPath            bool
@@ -352,6 +371,52 @@ type proxyPolicySnapshot struct {
 	DefaultDomains           []string
 	ToolResultKeepRecent     int
 	Revision                 uint64
+}
+
+func effectiveCodeBlockDedupLocked() (bool, string) {
+	src := strings.TrimSpace(proxyPolicyOverrideSources["enable_code_block_dedup"])
+	if src == "cli_flag" || src == "runtime_api" {
+		return proxyEnableCodeBlockDedup, src
+	}
+	if raw, ok := os.LookupEnv(envProxyEnableCodeBlockDedup); ok {
+		return parseProxyBool(raw, true), "env:" + envProxyEnableCodeBlockDedup
+	}
+	if src == "" || src == "default" {
+		return true, "default"
+	}
+	return proxyEnableCodeBlockDedup, src
+}
+
+func snapshotCodeBlockDedupPolicy() (enabled bool, source string) {
+	proxyPolicyMu.RLock()
+	defer proxyPolicyMu.RUnlock()
+	return effectiveCodeBlockDedupLocked()
+}
+
+func isCodeBlockDedupEnabled() bool {
+	enabled, _ := snapshotCodeBlockDedupPolicy()
+	return enabled
+}
+
+func setCodeBlockDedupPolicy(enabled bool, source string) {
+	if strings.TrimSpace(source) == "" {
+		source = "runtime_api"
+	}
+	v, _ := validateProxyPolicyPatch(proxyPolicyPatch{EnableCodeBlockDedup: &enabled})
+	publishProxyPolicyAtomically("", sourcedValidatedPatch{patch: v, source: source})
+}
+
+func copyPublicOverrideSourcesLocked() map[string]string {
+	out := make(map[string]string, len(proxyPolicyOverrideSources)+1)
+	for k, v := range proxyPolicyOverrideSources {
+		if k == policySessionPresetInternalKey || k == policySessionPresetDiskInternalKey {
+			continue
+		}
+		out[k] = v
+	}
+	_, cdSrc := effectiveCodeBlockDedupLocked()
+	out["enable_code_block_dedup"] = cdSrc
+	return out
 }
 
 func snapshotProxyPolicyLocked() proxyPolicySnapshot {
@@ -368,7 +433,10 @@ func snapshotProxyPolicyLocked() proxyPolicySnapshot {
 	if mode == "" {
 		mode = telemetry.ProxyModeActive
 	}
+	cdEnabled, _ := effectiveCodeBlockDedupLocked()
 	return proxyPolicySnapshot{
+		SessionPreset:            strings.TrimSpace(proxyPolicyOverrideSources[policySessionPresetInternalKey]),
+		SessionPresetDisk:        strings.TrimSpace(proxyPolicyOverrideSources[policySessionPresetDiskInternalKey]),
 		DryRun:                   mode == telemetry.ProxyModeDryRun,
 		ProxyMode:                mode,
 		SkipCacheControl:         proxySkipCacheControl,
@@ -377,6 +445,7 @@ func snapshotProxyPolicyLocked() proxyPolicySnapshot {
 		AutoRepairLiterals:       proxyAutoRepairLiterals,
 		CompressToolDescriptions: proxyCompressToolDescriptions,
 		ToolResultDistill:        distillMode,
+		EnableCodeBlockDedup:     cdEnabled,
 		AsyncWarmup:              proxyAsyncWarmup,
 		SkipNonProse:             proxySkipNonProse,
 		LocalFastPath:            proxyLocalFastPath,
@@ -404,6 +473,7 @@ type proxyPolicyPatch struct {
 	AutoRepairLiterals       *bool
 	CompressToolDescriptions *bool
 	ToolResultDistill        *string
+	EnableCodeBlockDedup     *bool
 	AsyncWarmup              *bool
 	LocalFastPath            *bool
 	CompileBudget            *string
@@ -551,6 +621,10 @@ func applyValidatedPatchLocked(v validatedProxyPolicyPatch, source string) (mode
 		proxyToolResultDistill = v.parsedDistill
 		markSrc("tool_result_distill")
 	}
+	if patch.EnableCodeBlockDedup != nil {
+		proxyEnableCodeBlockDedup = *patch.EnableCodeBlockDedup
+		markSrc("enable_code_block_dedup")
+	}
 	if patch.AsyncWarmup != nil {
 		proxyAsyncWarmup = *patch.AsyncWarmup
 		markSrc("async_warmup")
@@ -580,13 +654,14 @@ func applyValidatedPatchLocked(v validatedProxyPolicyPatch, source string) (mode
 
 func effectivePolicyDigest(snap proxyPolicySnapshot) string {
 	canon := fmt.Sprintf(
-		"sc=%t|cd=%t|ct=%t|ar=%t|td=%t|distill=%s|aw=%t|snp=%t|lf=%t|cb=%s|wh=%d|mr=%d|dom=%s|kr=%d",
+		"sc=%t|cd=%t|ct=%t|ar=%t|td=%t|distill=%s|cbd=%t|aw=%t|snp=%t|lf=%t|cb=%s|wh=%d|mr=%d|dom=%s|kr=%d",
 		snap.SkipCacheControl,
 		snap.CompressDeveloper,
 		snap.CompressToolResults,
 		snap.AutoRepairLiterals,
 		snap.CompressToolDescriptions,
 		snap.ToolResultDistill,
+		snap.EnableCodeBlockDedup,
 		snap.AsyncWarmup,
 		snap.SkipNonProse,
 		snap.LocalFastPath,
@@ -599,6 +674,66 @@ func effectivePolicyDigest(snap proxyPolicySnapshot) string {
 	return sha256Hex(canon)[:16]
 }
 
+// resetPresetManagedFieldsLocked restores preset-managed fields back to CLI > env > default.
+// When onlyPresetSourced is true, only fields currently tagged with a previous "preset:*" source
+// are reset (preventing stale fields like compile_budget/auto_repair_literals from leaking across
+// preset transitions while preserving explicit runtime_api/env/CLI overrides).
+func resetPresetManagedFieldsLocked(onlyPresetSourced bool) {
+	if proxyPolicyOverrideSources == nil {
+		proxyPolicyOverrideSources = map[string]string{}
+	}
+	shouldReset := func(field string) bool {
+		if proxyCLIPolicyOverrides[field] {
+			return false
+		}
+		if onlyPresetSourced {
+			return strings.HasPrefix(strings.TrimSpace(proxyPolicyOverrideSources[field]), "preset:")
+		}
+		return true
+	}
+	resetBool := func(field, envName string, defVal bool, dst *bool) {
+		if !shouldReset(field) {
+			return
+		}
+		if raw, ok := os.LookupEnv(envName); ok {
+			*dst = parseProxyBool(raw, defVal)
+			proxyPolicyOverrideSources[field] = "env:" + envName
+		} else {
+			*dst = defVal
+			proxyPolicyOverrideSources[field] = "default"
+		}
+	}
+	resetBool("local_fast_path", "BABEL_PROXY_LOCAL_FAST", true, &proxyLocalFastPath)
+	resetBool("async_warmup", "BABEL_PROXY_ASYNC_WARMUP", true, &proxyAsyncWarmup)
+	resetBool("skip_cache_control", "BABEL_PROXY_SKIP_CACHE_CONTROL", true, &proxySkipCacheControl)
+	resetBool("compress_tool_results", "BABEL_PROXY_COMPRESS_TOOL_RESULTS", true, &proxyCompressToolResults)
+	resetBool("auto_repair_literals", "BABEL_PROXY_AUTO_REPAIR_LITERALS", false, &proxyAutoRepairLiterals)
+	resetBool("compress_tool_descriptions", "BABEL_PROXY_COMPRESS_TOOL_DESCRIPTIONS", false, &proxyCompressToolDescriptions)
+	resetBool("enable_code_block_dedup", envProxyEnableCodeBlockDedup, true, &proxyEnableCodeBlockDedup)
+	if shouldReset("tool_result_distill") {
+		if raw, ok := os.LookupEnv("BABEL_PROXY_TOOL_RESULT_DISTILL"); ok {
+			if mode, err := normalizeToolResultDistillMode(raw); err == nil {
+				proxyToolResultDistill = mode
+			} else {
+				proxyToolResultDistill = "off"
+			}
+			proxyPolicyOverrideSources["tool_result_distill"] = "env:BABEL_PROXY_TOOL_RESULT_DISTILL"
+		} else {
+			proxyToolResultDistill = "off"
+			proxyPolicyOverrideSources["tool_result_distill"] = "default"
+		}
+	}
+	if shouldReset("compile_budget") {
+		if raw, ok := os.LookupEnv("BABEL_PROXY_COMPILE_BUDGET"); ok {
+			proxyCompileBudget = parseProxyDuration(raw)
+			proxyPolicyOverrideSources["compile_budget"] = "env:BABEL_PROXY_COMPILE_BUDGET"
+		} else {
+			proxyCompileBudget = 5 * time.Second
+			proxyPolicyOverrideSources["compile_budget"] = "default"
+		}
+	}
+}
+
 // publishProxyPolicyAtomicallyWithSnapshot resolves and publishes one or more validated patches
 // into runtime policy state in a single atomic critical section with a single revision bump (A-P2-04 / R5-P1-01),
 // returning the exact published snapshot and override sources for that revision.
@@ -609,7 +744,29 @@ func publishProxyPolicyAtomicallyWithSnapshot(preset string, patches ...sourcedV
 		snap          proxyPolicySnapshot
 		overrides     map[string]string
 	)
+	trimmedPreset := strings.TrimSpace(preset)
+	var diskPresetSnapshot string
+	if trimmedPreset != "" && trimmedPreset != StrategyPresetCompatDefault {
+		effProf, _ := resolveEffectiveServerProfile(loadConfig())
+		diskPresetSnapshot = resolveConfiguredPreset(effProf.StrategyPreset)
+	}
 	proxyPolicyMu.Lock()
+	if proxyPolicyOverrideSources == nil {
+		proxyPolicyOverrideSources = map[string]string{}
+	}
+	switch {
+	case trimmedPreset == StrategyPresetCompatDefault:
+		resetPresetManagedFieldsLocked(false)
+		delete(proxyPolicyOverrideSources, policySessionPresetInternalKey)
+		delete(proxyPolicyOverrideSources, policySessionPresetDiskInternalKey)
+	case trimmedPreset != "":
+		normP := normalizeStrategyPreset(trimmedPreset)
+		if normP != StrategyPresetCustom {
+			resetPresetManagedFieldsLocked(true)
+		}
+		proxyPolicyOverrideSources[policySessionPresetInternalKey] = normP
+		proxyPolicyOverrideSources[policySessionPresetDiskInternalKey] = diskPresetSnapshot
+	}
 	for _, sp := range patches {
 		if mUpd, mVal := applyValidatedPatchLocked(sp.patch, sp.source); mUpd {
 			anyModeUpdate = true
@@ -618,16 +775,20 @@ func publishProxyPolicyAtomicallyWithSnapshot(preset string, patches ...sourcedV
 	}
 	proxyPolicyRevision++
 	snap = snapshotProxyPolicyLocked()
-	overrides = make(map[string]string, len(proxyPolicyOverrideSources))
-	for k, v := range proxyPolicyOverrideSources {
-		overrides[k] = v
-	}
+	overrides = copyPublicOverrideSourcesLocked()
 	proxyPolicyMu.Unlock()
 
 	if anyModeUpdate {
 		dryRunLab.SyncMode(finalMode, time.Now())
 	}
-	dryRunLab.SyncPresetWithMeta(preset, snap.Revision, effectivePolicyDigest(snap))
+	labPreset := ""
+	switch {
+	case trimmedPreset == StrategyPresetCompatDefault:
+		labPreset = computeEffectivePreset(StrategyPresetCompatDefault, overrides)
+	case trimmedPreset != "":
+		labPreset = computeEffectivePreset(snap.SessionPreset, overrides)
+	}
+	dryRunLab.SyncPresetWithMeta(labPreset, snap.Revision, effectivePolicyDigest(snap))
 	return snap, overrides
 }
 
@@ -659,11 +820,7 @@ func snapshotProxyPolicyWithOverrides() (proxyPolicySnapshot, map[string]string)
 	proxyPolicyMu.RLock()
 	defer proxyPolicyMu.RUnlock()
 	snap := snapshotProxyPolicyLocked()
-	out := make(map[string]string, len(proxyPolicyOverrideSources))
-	for k, v := range proxyPolicyOverrideSources {
-		out[k] = v
-	}
-	return snap, out
+	return snap, copyPublicOverrideSourcesLocked()
 }
 
 func proxyPolicyOverrideSourcesSnapshot() (map[string]string, uint64) {
@@ -703,6 +860,7 @@ func proxySpeedSummaryFromSnapshot(snap proxyPolicySnapshot) map[string]any {
 		"auto_repair_literals":       snap.AutoRepairLiterals,
 		"compress_tool_descriptions": snap.CompressToolDescriptions,
 		"tool_result_distill":        snap.ToolResultDistill,
+		"enable_code_block_dedup":    snap.EnableCodeBlockDedup,
 		"warmup_user_min_hits":       snap.WarmupUserMinHits,
 		"min_runes":                  snap.MinRunes,
 		"skip_non_prose":             snap.SkipNonProse,

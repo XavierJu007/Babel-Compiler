@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -36,24 +37,22 @@ type doctorReport struct {
 func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {}
 
-	profileName := fs.String("profile", "", "指定要体检的模型配置方案（默认当前激活方案）")
-	serveAddr := fs.String("serve", "", "探测运行中的本地透明代理 /healthz 地址（默认读取 BABEL_SERVE_ADDR 或 127.0.0.1:8080）")
-	probe := fs.Bool("probe", false, "发送最小 1-token 上游请求校验连通性与鉴权")
-	jsonOut := fs.Bool("json", false, "以结构化 JSON 格式输出体检结果")
-	fs.Usage = func() {
-		fmt.Fprintf(stderr, "用法: babel doctor [-profile 方案] [-serve 127.0.0.1:8080] [-probe] [-json]\n\n只读诊断本机配置、密钥引用、思考开关、上游策略、磁盘缓存与运行中代理。\n")
-		fs.PrintDefaults()
-	}
+	profileName := fs.String("profile", "", cliText("指定要体检的模型配置方案（默认当前激活方案）", "Profile to inspect (default: active profile)"))
+	serveAddr := fs.String("serve", "", cliText("探测运行中的本地透明代理 /healthz 地址（默认读取 BABEL_SERVE_ADDR 或 127.0.0.1:8080）", "Local proxy /healthz address to probe (default: BABEL_SERVE_ADDR or 127.0.0.1:8080)"))
+	probe := fs.Bool("probe", false, cliText("发送最小 1-token 上游请求校验连通性与鉴权", "Send a minimal 1-token compiler probe request to verify connectivity and auth"))
+	jsonOut := fs.Bool("json", false, cliText("以结构化 JSON 格式输出体检结果", "Output structured JSON report"))
 
 	if err := fs.Parse(args); err != nil {
-		if err == flag.ErrHelp {
+		if errors.Is(err, flag.ErrHelp) {
+			printSubcommandHelp("doctor", stdout, stderr)
 			return 0
 		}
 		return 2
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "[Error] babel doctor 不接受多余位置参数: %v\n", fs.Args())
+		fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("babel doctor 不接受多余位置参数", "babel doctor accepts no positional arguments"), fs.Args())
 		return 2
 	}
 
@@ -93,24 +92,24 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 		checks = append(checks, doctorCheck{
 			Name:    "config",
 			Status:  "fail",
-			Summary: fmt.Sprintf("配置方案 [%s] 解析失败", strings.TrimSpace(*profileName)),
+			Summary: fmt.Sprintf(cliText("配置方案 [%s] 解析失败", "Failed to resolve profile [%s]"), strings.TrimSpace(*profileName)),
 			Detail:  resolveErr.Error(),
-			Hint:    "检查 babel -list-profiles 中的已有方案名称，或保存新配置方案。",
+			Hint:    cliText("检查 babel -list-profiles 中的已有方案名称，或保存新配置方案。", "Inspect existing profiles via `babel config profiles` or save a new profile."),
 			FixCmd:  "babel -list-profiles",
 		})
 	} else if !cfgExists && strings.TrimSpace(prof.APIKey) == "" {
 		checks = append(checks, doctorCheck{
 			Name:    "config",
 			Status:  "warn",
-			Summary: fmt.Sprintf("未发现配置文件 %s（当前回退默认内存配置）", cfgPath),
-			Hint:    "保存至少一个模型方案，或通过环境变量 BABEL_API_KEY / BABEL_BASE_URL 提供参数。",
+			Summary: fmt.Sprintf(cliText("未发现配置文件 %s（当前回退默认内存配置）", "Config file not found at %s (using default in-memory config)"), cfgPath),
+			Hint:    cliText("保存至少一个模型方案，或通过环境变量 BABEL_API_KEY / BABEL_BASE_URL 提供参数。", "Run `babel init` or save a profile, or set BABEL_API_KEY / BABEL_BASE_URL."),
 			FixCmd:  "babel -save-config -profile default -base-url https://api.openai.com/v1 -model gpt-4o-mini -api-key env:BABEL_API_KEY",
 		})
 	} else {
 		checks = append(checks, doctorCheck{
 			Name:    "config",
 			Status:  "pass",
-			Summary: fmt.Sprintf("已加载方案 [%s] (model=%s, encoding=%s)", prof.Name, prof.Model, normalizeTokenEncoding(prof.TokenEncoding)),
+			Summary: fmt.Sprintf(cliText("已加载方案 [%s] (model=%s, encoding=%s)", "Loaded profile [%s] (model=%s, encoding=%s)"), prof.Name, prof.Model, normalizeTokenEncoding(prof.TokenEncoding)),
 			Detail:  cfgPath,
 		})
 	}
@@ -123,17 +122,32 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 		checks = append(checks, doctorCheck{
 			Name:    "credential",
 			Status:  "fail",
-			Summary: "无法校验证书：目标配置方案不存在",
+			Summary: cliText("无法校验证书：目标配置方案不存在", "Cannot check credentials: target profile not found"),
 		})
 	case strings.TrimSpace(prof.APIKey) == "":
-		credFailed = true
-		checks = append(checks, doctorCheck{
-			Name:    "credential",
-			Status:  "fail",
-			Summary: fmt.Sprintf("方案 [%s] 未设置 API Key", prof.Name),
-			Hint:    "推荐使用 env:VAR_NAME 间接引用环境变量，避免明文密钥落盘。",
-			FixCmd:  fmt.Sprintf("babel -save-config -profile %s -api-key env:BABEL_API_KEY", prof.Name),
-		})
+		if !*probe && normalizeStrategyPreset(prof.StrategyPreset) == StrategyPresetLocalOnly {
+			checks = append(checks, doctorCheck{
+				Name:   "credential",
+				Status: "pass",
+				Summary: cliText(
+					fmt.Sprintf("方案 [%s] 使用 local_only 模式，无需编译模型 API Key（零密钥 <1ms 本地压缩）", prof.Name),
+					fmt.Sprintf("Profile [%s] uses local_only mode; no compiler API key required (zero-key <1ms local compaction)", prof.Name),
+				),
+				Hint: cliText(
+					"随时可补充编译模型 API Key 并切换到 balanced 预设开启语义压缩。",
+					"Add a compiler API key and switch to balanced anytime to enable semantic LLM compression.",
+				),
+			})
+		} else {
+			credFailed = true
+			checks = append(checks, doctorCheck{
+				Name:    "credential",
+				Status:  "fail",
+				Summary: fmt.Sprintf(cliText("方案 [%s] 未设置 API Key", "Profile [%s] has no compiler API key configured"), prof.Name),
+				Hint:    cliText("推荐使用 env:VAR_NAME 间接引用环境变量，避免明文密钥落盘。", "Prefer env:VAR_NAME to reference an environment variable instead of storing plaintext keys."),
+				FixCmd:  fmt.Sprintf("babel -save-config -profile %s -api-key env:BABEL_API_KEY", prof.Name),
+			})
+		}
 	case isEnvSecretRef(prof.APIKey):
 		resolvedKey, keyErr := resolveAPIKeyValue(prof.APIKey)
 		ref := strings.TrimSpace(prof.APIKey)
@@ -142,23 +156,23 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 			checks = append(checks, doctorCheck{
 				Name:    "credential",
 				Status:  "fail",
-				Summary: fmt.Sprintf("环境变量引用 %s 未就绪", ref),
+				Summary: fmt.Sprintf(cliText("环境变量引用 %s 未就绪", "Environment variable reference %s is not set"), ref),
 				Detail:  keyErr.Error(),
-				Hint:    "在当前终端导出对应环境变量后重试，或更新配置的 env:VAR_NAME 引用。",
+				Hint:    cliText("在当前终端导出对应环境变量后重试，或更新配置的 env:VAR_NAME 引用。", "Export the referenced environment variable in your shell and retry, or update the env:VAR_NAME reference."),
 			})
 		} else {
 			checks = append(checks, doctorCheck{
 				Name:    "credential",
 				Status:  "pass",
-				Summary: fmt.Sprintf("凭据引用 %s 已解析（有效长度 %d）", ref, len(resolvedKey)),
+				Summary: fmt.Sprintf(cliText("凭据引用 %s 已解析（有效长度 %d）", "Credential reference %s resolved (length %d)"), ref, len(resolvedKey)),
 			})
 		}
 	default:
 		checks = append(checks, doctorCheck{
 			Name:    "credential",
 			Status:  "pass",
-			Summary: fmt.Sprintf("已配置直接密钥 (%s)", maskKey(prof.APIKey)),
-			Hint:    "安全建议：可改用 env:BABEL_API_KEY 避免密钥写入配置文件。",
+			Summary: fmt.Sprintf(cliText("已配置直接密钥 (%s)", "Direct API key configured (%s)"), maskKey(prof.APIKey)),
+			Hint:    cliText("安全建议：可改用 env:BABEL_API_KEY 避免密钥写入配置文件。", "Security tip: use env:BABEL_API_KEY instead of storing a plaintext key in the config file."),
 		})
 	}
 
@@ -169,7 +183,7 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 		checks = append(checks, doctorCheck{
 			Name:    "compiler_url",
 			Status:  "fail",
-			Summary: "无法校验编译网关 URL：目标配置方案不存在",
+			Summary: cliText("无法校验编译网关 URL：目标配置方案不存在", "Cannot check compiler URL: target profile not found"),
 		})
 	} else {
 		effProf := effectiveCompilerProfile(prof)
@@ -180,23 +194,23 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 			checks = append(checks, doctorCheck{
 				Name:    "compiler_url",
 				Status:  "fail",
-				Summary: fmt.Sprintf("编译目标 URL 未通过出站安全校验: %s", safeTargetURL),
+				Summary: fmt.Sprintf(cliText("编译目标 URL 未通过出站安全校验: %s", "Compiler target URL failed outbound security check: %s"), safeTargetURL),
 				Detail:  err.Error(),
-				Hint:    "仅允许 http/https 公网目标或显式环回测试地址。",
+				Hint:    cliText("仅允许 http/https 公网目标或显式环回测试地址。", "Only http/https public endpoints or explicit loopback test addresses are allowed."),
 			})
 		} else if isDeepSeekModel(effProf.Model) && !effProf.DisableThinking && strings.TrimSpace(effProf.ReasoningEffort) == "" {
 			checks = append(checks, doctorCheck{
 				Name:    "compiler_url",
 				Status:  "warn",
-				Summary: fmt.Sprintf("编译目标 %s (%s) 未关闭思考模式", safeTargetURL, effProf.Model),
-				Hint:    "DeepSeek 模型建议开启 disable_thinking（或 -reasoning-effort none）以避免长推理延迟与预算耗尽 502。",
+				Summary: fmt.Sprintf(cliText("编译目标 %s (%s) 未关闭思考模式", "Compiler target %s (%s) has thinking mode enabled"), safeTargetURL, effProf.Model),
+				Hint:    cliText("DeepSeek 模型建议开启 disable_thinking（或 -reasoning-effort none）以避免长推理延迟与预算耗尽 502。", "Enable disable_thinking (or -reasoning-effort none) on DeepSeek models to avoid long reasoning latency."),
 				FixCmd:  fmt.Sprintf("babel -save-config -profile %s -disable-thinking", prof.Name),
 			})
 		} else {
 			checks = append(checks, doctorCheck{
 				Name:    "compiler_url",
 				Status:  "pass",
-				Summary: fmt.Sprintf("编译网关就绪 %s (model=%s, disable_thinking=%t)", safeTargetURL, effProf.Model, effProf.DisableThinking),
+				Summary: fmt.Sprintf(cliText("编译网关就绪 %s (model=%s, disable_thinking=%t)", "Compiler endpoint ready %s (model=%s, disable_thinking=%t)"), safeTargetURL, effProf.Model, effProf.DisableThinking),
 			})
 		}
 	}
@@ -212,27 +226,27 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 		checks = append(checks, doctorCheck{
 			Name:    "pricing",
 			Status:  "skip",
-			Summary: "方案未解析，跳过 ROI 单价检查",
+			Summary: cliText("方案未解析，跳过 ROI 单价检查", "Profile unresolved; skipped ROI pricing check"),
 		})
 	} else if err := validateProfilePricing(prof.CompilerInputUSDPer1M, prof.CompilerOutputUSDPer1M, prof.ConsumerInputUSDPer1M, prof.CacheReadDiscount); err != nil {
 		checks = append(checks, doctorCheck{
 			Name:    "pricing",
 			Status:  "fail",
-			Summary: "模型费率或缓存折扣参数非法",
+			Summary: cliText("模型费率或缓存折扣参数非法", "Invalid model pricing or cache discount settings"),
 			Detail:  err.Error(),
-			Hint:    "单价须 >= 0，cache_read_discount 须在 [0, 1] 区间内。",
+			Hint:    cliText("单价须 >= 0，cache_read_discount 须在 [0, 1] 区间内。", "Prices must be >= 0 and cache_read_discount must be within [0, 1]."),
 		})
 	} else if prof.CompilerInputUSDPer1M > 0 || prof.CompilerOutputUSDPer1M > 0 || prof.ConsumerInputUSDPer1M > 0 {
 		checks = append(checks, doctorCheck{
 			Name:    "pricing",
 			Status:  "pass",
-			Summary: fmt.Sprintf("已配置美元 ROI 单价 (comp=%.3g/%.3g, cons=%.3g, cache_disc=%.2g)", prof.CompilerInputUSDPer1M, prof.CompilerOutputUSDPer1M, prof.ConsumerInputUSDPer1M, prof.CacheReadDiscount),
+			Summary: fmt.Sprintf(cliText("已配置美元 ROI 单价 (comp=%.3g/%.3g, cons=%.3g, cache_disc=%.2g)", "USD ROI pricing configured (comp=%.3g/%.3g, cons=%.3g, cache_disc=%.2g)"), prof.CompilerInputUSDPer1M, prof.CompilerOutputUSDPer1M, prof.ConsumerInputUSDPer1M, prof.CacheReadDiscount),
 		})
 	} else {
 		checks = append(checks, doctorCheck{
 			Name:    "pricing",
 			Status:  "pass",
-			Summary: "未配置 USD 单价（可选，仍统计精确净 Token 节省）",
+			Summary: cliText("未配置 USD 单价（可选，仍统计精确净 Token 节省）", "USD pricing not configured (optional; net token savings are still tracked)"),
 		})
 	}
 
@@ -252,13 +266,13 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 		checks = append(checks, doctorCheck{
 			Name:    "probe",
 			Status:  "skip",
-			Summary: "未启用最小连通性探测（加 -probe 可校验上游推理接口与鉴权）",
+			Summary: cliText("未启用最小连通性探测（加 -probe 可校验上游推理接口与鉴权）", "Live compiler probe skipped (pass -probe to verify endpoint connectivity and auth)"),
 		})
 	} else if credFailed || urlFailed {
 		checks = append(checks, doctorCheck{
 			Name:    "probe",
 			Status:  "fail",
-			Summary: "前置凭据或编译网关 URL 检查失败，跳过上游 -probe",
+			Summary: cliText("前置凭据或编译网关 URL 检查失败，跳过上游 -probe", "Prerequisite credential or compiler URL check failed; skipped -probe"),
 		})
 	} else {
 		res := probeProfileContext(context.Background(), prof)
@@ -270,14 +284,14 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 			checks = append(checks, doctorCheck{
 				Name:    "probe",
 				Status:  "pass",
-				Summary: fmt.Sprintf("上游探测成功 (%dms, model=%s)", res.LatencyMS, res.Model),
+				Summary: fmt.Sprintf(cliText("上游探测成功 (%dms, model=%s)", "Compiler probe passed (%dms, model=%s)"), res.LatencyMS, res.Model),
 				Detail:  detail,
 			})
 		} else {
 			checks = append(checks, doctorCheck{
 				Name:    "probe",
 				Status:  "fail",
-				Summary: fmt.Sprintf("上游探测失败 (%dms, HTTP %d)", res.LatencyMS, res.StatusCode),
+				Summary: fmt.Sprintf(cliText("上游探测失败 (%dms, HTTP %d)", "Compiler probe failed (%dms, HTTP %d)"), res.LatencyMS, res.StatusCode),
 				Detail:  res.Detail,
 				Hint:    res.Hint,
 			})
@@ -298,7 +312,10 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	summary := fmt.Sprintf("%d 通过 · %d 警告 · %d 失败 · %d 跳过", passCount, warnCount, failCount, skipCount)
+	summary := fmt.Sprintf(
+		cliText("%d 通过 · %d 警告 · %d 失败 · %d 跳过", "%d passed · %d warnings · %d failed · %d skipped"),
+		passCount, warnCount, failCount, skipCount,
+	)
 	report := doctorReport{
 		OK:         failCount == 0,
 		Summary:    summary,
@@ -312,18 +329,18 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(report)
 	} else {
-		fmt.Fprintf(stdout, "Babel Doctor 体检报告 (%s)\n", summary)
+		fmt.Fprintf(stdout, cliText("Babel Doctor 体检报告 (%s)\n", "Babel Doctor Report (%s)\n"), summary)
 		for _, c := range checks {
 			badge := "[" + strings.ToUpper(c.Status) + "]"
 			fmt.Fprintf(stdout, "  %-6s %-13s %s\n", badge, c.Name, c.Summary)
 			if c.Detail != "" {
-				fmt.Fprintf(stdout, "         详情: %s\n", c.Detail)
+				fmt.Fprintf(stdout, "         %s: %s\n", cliText("详情", "Detail"), c.Detail)
 			}
 			if c.Hint != "" {
-				fmt.Fprintf(stdout, "         建议: %s\n", c.Hint)
+				fmt.Fprintf(stdout, "         %s: %s\n", cliText("建议", "Hint"), c.Hint)
 			}
 			if c.FixCmd != "" {
-				fmt.Fprintf(stdout, "         修复: %s\n", c.FixCmd)
+				fmt.Fprintf(stdout, "         %s: %s\n", cliText("修复", "Fix"), c.FixCmd)
 			}
 		}
 	}
@@ -339,7 +356,7 @@ func checkDoctorUpstreams(prof Profile, resolveErr error) doctorCheck {
 		return doctorCheck{
 			Name:    "upstreams",
 			Status:  "skip",
-			Summary: "方案未解析，跳过代理上游检查",
+			Summary: cliText("方案未解析，跳过代理上游检查", "Profile unresolved; skipped proxy upstream check"),
 		}
 	}
 	candidates := []struct {
@@ -368,12 +385,13 @@ func checkDoctorUpstreams(prof Profile, resolveErr error) doctorCheck {
 		return doctorCheck{
 			Name:    "upstreams",
 			Status:  "fail",
-			Summary: "存在未通过安全校验的代理上游 URL",
+			Summary: cliText("存在未通过安全校验的代理上游 URL", "Proxy upstream URL failed outbound security check"),
 			Detail:  strings.Join(invalid, "; "),
 		}
 	}
 	// Compute actual per-protocol routing readiness matching proxy adapters so one
 	// configured protocol never implies all other protocols are ready.
+	// Keep 显式配置 / 需覆盖 markers stable across locales (documented contract in AGENTS.md).
 	var routeStates []string
 	defaultUp := strings.TrimSpace(prof.UpstreamURL)
 	openaiUp := strings.TrimSpace(prof.UpstreamOpenAI)
@@ -410,14 +428,14 @@ func checkDoctorUpstreams(prof Profile, resolveErr error) doctorCheck {
 		return doctorCheck{
 			Name:    "upstreams",
 			Status:  "pass",
-			Summary: "未固定方案级上游 URL（按协议回退/覆盖路由）",
+			Summary: cliText("未固定方案级上游 URL（按协议回退/覆盖路由）", "No profile-level upstream URLs configured (requires per-protocol config or header override)"),
 			Detail:  routeDetail,
 		}
 	}
 	return doctorCheck{
 		Name:    "upstreams",
 		Status:  "pass",
-		Summary: fmt.Sprintf("代理上游策略有效 (%s)", strings.Join(configured, ", ")),
+		Summary: fmt.Sprintf(cliText("代理上游策略有效 (%s)", "Proxy upstream policy valid (%s)"), strings.Join(configured, ", ")),
 		Detail:  routeDetail,
 	}
 }
@@ -434,7 +452,7 @@ func checkDoctorLinkedProfiles(cfg Config, requestedName string, prof Profile, r
 			return doctorCheck{
 				Name:    "linked_profiles",
 				Status:  "skip",
-				Summary: "方案未解析，跳过关联方案检查",
+				Summary: cliText("方案未解析，跳过关联方案检查", "Profile unresolved; skipped linked profiles check"),
 			}
 		}
 		rawProf.Name = rawName
@@ -459,7 +477,7 @@ func checkDoctorLinkedProfiles(cfg Config, requestedName string, prof Profile, r
 		return doctorCheck{
 			Name:    "linked_profiles",
 			Status:  "pass",
-			Summary: "未引用独立 audit_profile / reader_profile / fallback_profile（沿用主编译方案）",
+			Summary: cliText("未引用独立 audit_profile / reader_profile / fallback_profile（沿用主编译方案）", "No separate audit_profile / reader_profile / fallback_profile referenced (uses primary profile)"),
 		}
 	}
 
@@ -476,24 +494,24 @@ func checkDoctorLinkedProfiles(cfg Config, requestedName string, prof Profile, r
 	for _, ref := range refs {
 		sec, ok := cfg.Profiles[ref.name]
 		if !ok {
-			addProblem(ref.fatal, fmt.Sprintf("%s=%s 不存在", ref.field, ref.name))
+			addProblem(ref.fatal, fmt.Sprintf(cliText("%s=%s 不存在", "%s=%s not found"), ref.field, ref.name))
 			continue
 		}
 		sec.Name = ref.name
 		apiKey := strings.TrimSpace(sec.APIKey)
 		if apiKey == "" {
-			addProblem(ref.fatal, fmt.Sprintf("%s=%s 未设置 API Key", ref.field, ref.name))
+			addProblem(ref.fatal, fmt.Sprintf(cliText("%s=%s 未设置 API Key", "%s=%s has no API key"), ref.field, ref.name))
 			continue
 		}
 		if isEnvSecretRef(apiKey) {
 			if _, err := resolveAPIKeyValue(apiKey); err != nil {
-				addProblem(ref.fatal, fmt.Sprintf("%s=%s 凭据引用 %s 未就绪 (%v)", ref.field, ref.name, apiKey, err))
+				addProblem(ref.fatal, fmt.Sprintf(cliText("%s=%s 凭据引用 %s 未就绪 (%v)", "%s=%s credential ref %s unresolved (%v)"), ref.field, ref.name, apiKey, err))
 				continue
 			}
 		}
 		targetURL := compilerRequestURL(effectiveCompilerProfile(sec).BaseURL)
 		if err := validateOutboundURL(targetURL); err != nil {
-			addProblem(ref.fatal, fmt.Sprintf("%s=%s 目标 URL 未通过出站安全校验: %s (%v)", ref.field, ref.name, sanitizeURLForDisplay(targetURL), err))
+			addProblem(ref.fatal, fmt.Sprintf(cliText("%s=%s 目标 URL 未通过出站安全校验: %s (%v)", "%s=%s target URL failed outbound security check: %s (%v)"), ref.field, ref.name, sanitizeURLForDisplay(targetURL), err))
 			continue
 		}
 		verified = append(verified, fmt.Sprintf("%s=%s (model=%s)", ref.field, ref.name, sec.Model))
@@ -503,9 +521,9 @@ func checkDoctorLinkedProfiles(cfg Config, requestedName string, prof Profile, r
 		return doctorCheck{
 			Name:    "linked_profiles",
 			Status:  "fail",
-			Summary: "关联的 audit_profile / reader_profile 配置存在异常",
+			Summary: cliText("关联的 audit_profile / reader_profile 配置存在异常", "Linked audit_profile / reader_profile configuration has errors"),
 			Detail:  strings.Join(allProblems, "; "),
-			Hint:    "检查引用方案名是否存在、对应 env:VAR 环境变量是否导出以及 base_url 是否有效。",
+			Hint:    cliText("检查引用方案名是否存在、对应 env:VAR 环境变量是否导出以及 base_url 是否有效。", "Verify referenced profile names exist, env:VAR variables are exported, and base_url is valid."),
 		}
 	}
 	if len(fallbackProblems) > 0 {
@@ -516,16 +534,16 @@ func checkDoctorLinkedProfiles(cfg Config, requestedName string, prof Profile, r
 		return doctorCheck{
 			Name:    "linked_profiles",
 			Status:  "warn",
-			Summary: "备用编译方案 fallback_profile 配置存在异常（主编译方案仍可用）",
+			Summary: cliText("备用编译方案 fallback_profile 配置存在异常（主编译方案仍可用）", "Fallback compiler profile has issues (primary profile remains usable)"),
 			Detail:  strings.Join(fallbackProblems, "; "),
-			Hint:    "补全 fallback_profile 方案及其 API Key，或清空 fallback_profile 停用自动溢出分流。",
+			Hint:    cliText("补全 fallback_profile 方案及其 API Key，或清空 fallback_profile 停用自动溢出分流。", "Fix the fallback_profile configuration and API key, or clear fallback_profile to disable spillover."),
 			FixCmd:  fixCmd,
 		}
 	}
 	return doctorCheck{
 		Name:    "linked_profiles",
 		Status:  "pass",
-		Summary: fmt.Sprintf("关联方案就绪 (%s)", strings.Join(verified, ", ")),
+		Summary: fmt.Sprintf(cliText("关联方案就绪 (%s)", "Linked profiles ready (%s)"), strings.Join(verified, ", ")),
 	}
 }
 
@@ -535,40 +553,40 @@ func inspectBoundedJSONFileReadOnly(label, path string, limit int64, checkWritab
 	info, err := os.Lstat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return fmt.Sprintf("%s: 未创建 (%s)", label, path), ""
+			return fmt.Sprintf(cliText("%s: 未创建 (%s)", "%s: not created (%s)"), label, path), ""
 		}
-		return fmt.Sprintf("%s: 不可读取 (%s: %v)", label, path, err), fmt.Sprintf("%s stat 失败", label)
+		return fmt.Sprintf(cliText("%s: 不可读取 (%s: %v)", "%s: unreadable (%s: %v)"), label, path, err), fmt.Sprintf(cliText("%s stat 失败", "%s stat failed"), label)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Sprintf("%s: 符号链接存在安全风险 (%s)", label, path), fmt.Sprintf("%s 路径为符号链接", label)
+		return fmt.Sprintf(cliText("%s: 符号链接存在安全风险 (%s)", "%s: symlink poses security risk (%s)"), label, path), fmt.Sprintf(cliText("%s 路径为符号链接", "%s path is a symlink"), label)
 	}
 	if info.IsDir() {
-		return fmt.Sprintf("%s: 异常目录占用 (%s)", label, path), fmt.Sprintf("%s 路径是目录而非文件", label)
+		return fmt.Sprintf(cliText("%s: 异常目录占用 (%s)", "%s: unexpected directory (%s)"), label, path), fmt.Sprintf(cliText("%s 路径是目录而非文件", "%s path is a directory, not a file"), label)
 	}
 	if checkWritable && runtime.GOOS != "windows" && os.Geteuid() != 0 {
 		if !isOwnedByCurrentUser(info) {
-			return fmt.Sprintf("%s: 文件非当前用户所有 (%s, perm=%04o)", label, path, info.Mode().Perm()), fmt.Sprintf("%s 缺少写权限（非当前用户所有）", label)
+			return fmt.Sprintf(cliText("%s: 文件非当前用户所有 (%s, perm=%04o)", "%s: file not owned by current user (%s, perm=%04o)"), label, path, info.Mode().Perm()), fmt.Sprintf(cliText("%s 缺少写权限（非当前用户所有）", "%s lacks write permission (not owned by current user)"), label)
 		}
 		if info.Mode().Perm()&0200 == 0 {
-			return fmt.Sprintf("%s: 文件不可写 (%s, perm=%04o)", label, path, info.Mode().Perm()), fmt.Sprintf("%s 缺少写权限", label)
+			return fmt.Sprintf(cliText("%s: 文件不可写 (%s, perm=%04o)", "%s: file is not writable (%s, perm=%04o)"), label, path, info.Mode().Perm()), fmt.Sprintf(cliText("%s 缺少写权限", "%s lacks write permission"), label)
 		}
 	}
 	if limit > maxDoctorCacheInspectBytes {
 		limit = maxDoctorCacheInspectBytes
 	}
 	if info.Size() > limit {
-		return fmt.Sprintf("%s: %d B (%s)（超过校验上限，已跳过完整性校验）", label, info.Size(), path), ""
+		return fmt.Sprintf(cliText("%s: %d B (%s)（超过校验上限，已跳过完整性校验）", "%s: %d B (%s) (exceeds inspection limit; integrity check skipped)"), label, info.Size(), path), ""
 	}
 	if info.Size() > 0 {
 		data, readErr := readBoundedRegularFile(path, limit)
 		if readErr != nil {
 			if strings.Contains(readErr.Error(), "上限") {
-				return fmt.Sprintf("%s: %d B (%s)（超过校验上限，已跳过完整性校验）", label, info.Size(), path), ""
+				return fmt.Sprintf(cliText("%s: %d B (%s)（超过校验上限，已跳过完整性校验）", "%s: %d B (%s) (exceeds inspection limit; integrity check skipped)"), label, info.Size(), path), ""
 			}
-			return fmt.Sprintf("%s: 读取失败 (%v)", label, readErr), fmt.Sprintf("%s 读取失败", label)
+			return fmt.Sprintf(cliText("%s: 读取失败 (%v)", "%s: read failed (%v)"), label, readErr), fmt.Sprintf(cliText("%s 读取失败", "%s read failed"), label)
 		}
 		if len(strings.TrimSpace(string(data))) > 0 && !json.Valid(data) {
-			return fmt.Sprintf("%s: JSON 已损坏 (%s, %d B)", label, path, info.Size()), fmt.Sprintf("%s JSON 校验失败", label)
+			return fmt.Sprintf(cliText("%s: JSON 已损坏 (%s, %d B)", "%s: corrupted JSON (%s, %d B)"), label, path, info.Size()), fmt.Sprintf(cliText("%s JSON 校验失败", "%s JSON validation failed"), label)
 		}
 	}
 	return fmt.Sprintf("%s: %d B (%s)", label, info.Size(), path), ""
@@ -586,22 +604,22 @@ func inspectStateDirReadOnly(dir string) (string, string) {
 	info, statErr := os.Stat(absDir)
 	if statErr != nil {
 		if os.IsNotExist(statErr) {
-			return fmt.Sprintf("目录不存在 (%s)", absDir), fmt.Sprintf("状态目录不存在 (%s)", absDir)
+			return fmt.Sprintf(cliText("目录不存在 (%s)", "directory missing (%s)"), absDir), fmt.Sprintf(cliText("状态目录不存在 (%s)", "state directory missing (%s)"), absDir)
 		}
-		return fmt.Sprintf("目录不可访问 (%s: %v)", absDir, statErr), fmt.Sprintf("状态目录不可访问 (%s)", absDir)
+		return fmt.Sprintf(cliText("目录不可访问 (%s: %v)", "directory inaccessible (%s: %v)"), absDir, statErr), fmt.Sprintf(cliText("状态目录不可访问 (%s)", "state directory inaccessible (%s)"), absDir)
 	}
 	if !info.IsDir() {
-		return fmt.Sprintf("路径不是目录 (%s)", absDir), fmt.Sprintf("状态路径不是目录 (%s)", absDir)
+		return fmt.Sprintf(cliText("路径不是目录 (%s)", "path is not a directory (%s)"), absDir), fmt.Sprintf(cliText("状态路径不是目录 (%s)", "state path is not a directory (%s)"), absDir)
 	}
 	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
 		if !isOwnedByCurrentUser(info) {
-			return fmt.Sprintf("目录非当前用户所有 (%s, perm=%04o)", absDir, info.Mode().Perm()), fmt.Sprintf("状态目录缺少写权限（非当前用户所有: %s）", absDir)
+			return fmt.Sprintf(cliText("目录非当前用户所有 (%s, perm=%04o)", "directory not owned by current user (%s, perm=%04o)"), absDir, info.Mode().Perm()), fmt.Sprintf(cliText("状态目录缺少写权限（非当前用户所有: %s）", "state directory lacks write permission (not owned by current user: %s)"), absDir)
 		}
 		if info.Mode().Perm()&0200 == 0 {
-			return fmt.Sprintf("目录不可写 (%s, perm=%04o)", absDir, info.Mode().Perm()), fmt.Sprintf("状态目录缺少写权限 (%s)", absDir)
+			return fmt.Sprintf(cliText("目录不可写 (%s, perm=%04o)", "directory not writable (%s, perm=%04o)"), absDir, info.Mode().Perm()), fmt.Sprintf(cliText("状态目录缺少写权限 (%s)", "state directory lacks write permission (%s)"), absDir)
 		}
 	}
-	return fmt.Sprintf("目录可写 (%s)", absDir), ""
+	return fmt.Sprintf(cliText("目录可写 (%s)", "directory writable (%s)"), absDir), ""
 }
 
 func checkDoctorStateFiles() doctorCheck {
@@ -627,9 +645,9 @@ func checkDoctorStateFiles() doctorCheck {
 		}
 	}
 
-	histDesc, histWarn := inspectBoundedJSONFileReadOnly("历史记录", histPath, maxAuditHistoryMaxBytesCap*2, true)
-	savDesc, savWarn := inspectBoundedJSONFileReadOnly("节省趋势", savPath, 8<<20, true)
-	ledgerDesc, ledgerWarn := inspectBoundedJSONFileReadOnly("成本账本", ledgerFilePath(), 32<<20, true)
+	histDesc, histWarn := inspectBoundedJSONFileReadOnly(cliText("历史记录", "audit_history"), histPath, maxAuditHistoryMaxBytesCap*2, true)
+	savDesc, savWarn := inspectBoundedJSONFileReadOnly(cliText("节省趋势", "savings"), savPath, 8<<20, true)
+	ledgerDesc, ledgerWarn := inspectBoundedJSONFileReadOnly(cliText("成本账本", "cost_ledger"), ledgerFilePath(), 32<<20, true)
 	if histWarn != "" {
 		warns = append(warns, histWarn)
 	}
@@ -646,20 +664,20 @@ func checkDoctorStateFiles() doctorCheck {
 			Status:  "warn",
 			Summary: strings.Join(warns, "; "),
 			Detail:  detail,
-			Hint:    "请确认状态文件目录存在且当前用户具备写权限；若 .babel_audit_history.json 或 .babel_savings.json 已损坏，可备份后移除。",
+			Hint:    cliText("请确认状态文件目录存在且当前用户具备写权限；若 .babel_audit_history.json 或 .babel_savings.json 已损坏，可备份后移除。", "Verify the state directory exists and is writable; back up and remove any corrupted .babel_audit_history.json or .babel_savings.json."),
 		}
 	}
 	return doctorCheck{
 		Name:    "state_files",
 		Status:  "pass",
-		Summary: "状态文件目录可写且持久化文件健康",
+		Summary: cliText("状态文件目录可写且持久化文件健康", "State directory is writable and persistent files are healthy"),
 		Detail:  detail,
 	}
 }
 
 func checkDoctorCaches() doctorCheck {
-	compileDesc, compileWarn := inspectCacheFileReadOnly("编译缓存", cacheFilePath())
-	valDesc, valWarn := inspectCacheFileReadOnly("校验缓存", validationCacheFilePath())
+	compileDesc, compileWarn := inspectCacheFileReadOnly(cliText("编译缓存", "compile_cache"), cacheFilePath())
+	valDesc, valWarn := inspectCacheFileReadOnly(cliText("校验缓存", "validation_cache"), validationCacheFilePath())
 	var warns []string
 	if compileWarn != "" {
 		warns = append(warns, compileWarn)
@@ -673,26 +691,26 @@ func checkDoctorCaches() doctorCheck {
 			Status:  "warn",
 			Summary: strings.Join(warns, "; "),
 			Detail:  compileDesc + " | " + valDesc,
-			Hint:    "可执行 babel -clear-cache 安全清理损坏缓存。",
+			Hint:    cliText("可执行 babel -clear-cache 安全清理损坏缓存。", "Run `babel cache clear` (or `babel -clear-cache`) to safely reset corrupted caches."),
 			FixCmd:  "babel -clear-cache",
 		}
 	}
 	return doctorCheck{
 		Name:    "caches",
 		Status:  "pass",
-		Summary: "本机缓存健康",
+		Summary: cliText("本机缓存健康", "Local caches healthy"),
 		Detail:  compileDesc + " | " + valDesc,
 	}
 }
 
 func probeDoctorProxyAPIAuth(normAddr string) (int, error) {
 	if !isLocalProbeAddr(normAddr) {
-		return 0, fmt.Errorf("拒绝向非本机地址 %s 发送管理接口鉴权探测", normAddr)
+		return 0, fmt.Errorf(cliText("拒绝向非本机地址 %s 发送管理接口鉴权探测", "refusing to send management auth probe to non-local address %s"), normAddr)
 	}
 	tok := strings.TrimSpace(os.Getenv("BABEL_AUTH_TOKEN"))
 	if tok != "" {
 		if _, _, verified := checkRunningBabelProxyWithToken(normAddr); !verified {
-			return 0, fmt.Errorf("未通过本地 Babel 实例证明校验，拒绝向 %s 发送 BABEL_AUTH_TOKEN", normAddr)
+			return 0, fmt.Errorf(cliText("未通过本地 Babel 实例证明校验，拒绝向 %s 发送 BABEL_AUTH_TOKEN", "local Babel instance proof verification failed; refusing to send BABEL_AUTH_TOKEN to %s"), normAddr)
 		}
 	}
 	return probeDoctorProxyAPIAuthWithVerified(normAddr, tok != "")
@@ -700,7 +718,7 @@ func probeDoctorProxyAPIAuth(normAddr string) (int, error) {
 
 func probeDoctorProxyAPIAuthWithVerified(normAddr string, attachToken bool) (int, error) {
 	if !isLocalProbeAddr(normAddr) {
-		return 0, fmt.Errorf("拒绝向非本机地址 %s 发送管理接口鉴权探测", normAddr)
+		return 0, fmt.Errorf(cliText("拒绝向非本机地址 %s 发送管理接口鉴权探测", "refusing to send management auth probe to non-local address %s"), normAddr)
 	}
 	req, err := http.NewRequest(http.MethodGet, "http://"+normAddr+"/api/config", nil)
 	if err != nil {
@@ -728,9 +746,9 @@ func checkDoctorProxyAuth(trimmedAddr string, nonLoopback, proxyRunning bool, no
 			return &doctorCheck{
 				Name:    "proxy_auth",
 				Status:  "warn",
-				Summary: fmt.Sprintf("目标 http://%s 未通过本机实例证明校验，已拒绝发送 BABEL_AUTH_TOKEN", normAddr),
-				Detail:  fmt.Sprintf("GET http://%s/healthz 缺少有效的 X-Babel-Instance-Proof", normAddr),
-				Hint:    "请确认该端口由当前用户下的 Babel 实例监听（防止伪造 /healthz 窃取 BABEL_AUTH_TOKEN）；若代理以其他系统用户运行，可切换同用户启动后再检。",
+				Summary: fmt.Sprintf(cliText("目标 http://%s 未通过本机实例证明校验，已拒绝发送 BABEL_AUTH_TOKEN", "Target http://%s failed local instance proof verification; refused to send BABEL_AUTH_TOKEN"), normAddr),
+				Detail:  fmt.Sprintf(cliText("GET http://%s/healthz 缺少有效的 X-Babel-Instance-Proof", "GET http://%s/healthz lacks a valid X-Babel-Instance-Proof"), normAddr),
+				Hint:    cliText("请确认该端口由当前用户下的 Babel 实例监听（防止伪造 /healthz 窃取 BABEL_AUTH_TOKEN）；若代理以其他系统用户运行，可切换同用户启动后再检。", "Ensure this port is owned by a Babel instance started by the current user before sending BABEL_AUTH_TOKEN."),
 			}
 		}
 		statusCode, probeErr := probeDoctorProxyAPIAuthWithVerified(normAddr, proofVerified)
@@ -738,19 +756,19 @@ func checkDoctorProxyAuth(trimmedAddr string, nonLoopback, proxyRunning bool, no
 			return &doctorCheck{
 				Name:    "proxy_auth",
 				Status:  "warn",
-				Summary: "运行中代理的管理接口 /api/* 返回 401（需要有效的 BABEL_AUTH_TOKEN）",
+				Summary: cliText("运行中代理的管理接口 /api/* 返回 401（需要有效的 BABEL_AUTH_TOKEN）", "Running proxy management API /api/* returned 401 (valid BABEL_AUTH_TOKEN required)"),
 				Detail:  fmt.Sprintf("GET http://%s/api/config -> HTTP 401", normAddr),
-				Hint:    "代理已启用 BABEL_AUTH_TOKEN 保护；请在当前终端导出与服务端一致的 BABEL_AUTH_TOKEN 后重试（不影响 /v1/* 与 /v1beta/* 代理转发）。",
-				FixCmd:  "export BABEL_AUTH_TOKEN=<你的管理口令>",
+				Hint:    cliText("代理已启用 BABEL_AUTH_TOKEN 保护；请在当前终端导出与服务端一致的 BABEL_AUTH_TOKEN 后重试（不影响 /v1/* 与 /v1beta/* 代理转发）。", "Export the matching BABEL_AUTH_TOKEN in your shell and retry (does not affect /v1/* or /v1beta/* proxy forwarding)."),
+				FixCmd:  cliText("export BABEL_AUTH_TOKEN=<你的管理口令>", "export BABEL_AUTH_TOKEN=<your-management-token>"),
 			}
 		}
 		if nonLoopback && authToken == "" {
 			return &doctorCheck{
 				Name:    "proxy_auth",
 				Status:  "warn",
-				Summary: fmt.Sprintf("非环回监听 (%s) 未启用 BABEL_AUTH_TOKEN 管理鉴权", trimmedAddr),
-				Hint:    "局域网或 0.0.0.0 监听下建议设置 BABEL_AUTH_TOKEN 保护 /api/* 管理接口（不影响 /v1/* 与 /v1beta/* 代理转发）。",
-				FixCmd:  "export BABEL_AUTH_TOKEN=<随机高熵口令>",
+				Summary: fmt.Sprintf(cliText("非环回监听 (%s) 未启用 BABEL_AUTH_TOKEN 管理鉴权", "Non-loopback listener (%s) is running without BABEL_AUTH_TOKEN"), trimmedAddr),
+				Hint:    cliText("局域网或 0.0.0.0 监听下建议设置 BABEL_AUTH_TOKEN 保护 /api/* 管理接口（不影响 /v1/* 与 /v1beta/* 代理转发）。", "Set BABEL_AUTH_TOKEN on LAN / 0.0.0.0 listeners to protect /api/* management endpoints."),
+				FixCmd:  cliText("export BABEL_AUTH_TOKEN=<随机高熵口令>", "export BABEL_AUTH_TOKEN=<high-entropy-token>"),
 			}
 		}
 		if probeErr == nil && statusCode == http.StatusOK {
@@ -758,14 +776,14 @@ func checkDoctorProxyAuth(trimmedAddr string, nonLoopback, proxyRunning bool, no
 				return &doctorCheck{
 					Name:    "proxy_auth",
 					Status:  "pass",
-					Summary: "管理接口 /api/* 鉴权已通过 (BABEL_AUTH_TOKEN)",
+					Summary: cliText("管理接口 /api/* 鉴权已通过 (BABEL_AUTH_TOKEN)", "Management API /api/* authentication passed (BABEL_AUTH_TOKEN)"),
 					Detail:  fmt.Sprintf("GET http://%s/api/config -> HTTP 200", normAddr),
 				}
 			}
 			return &doctorCheck{
 				Name:    "proxy_auth",
 				Status:  "pass",
-				Summary: "环回管理接口 /api/* 可达（未启用 BABEL_AUTH_TOKEN）",
+				Summary: cliText("环回管理接口 /api/* 可达（未启用 BABEL_AUTH_TOKEN）", "Loopback management API /api/* reachable (BABEL_AUTH_TOKEN not set)"),
 			}
 		}
 		return nil
@@ -775,16 +793,16 @@ func checkDoctorProxyAuth(trimmedAddr string, nonLoopback, proxyRunning bool, no
 		return &doctorCheck{
 			Name:    "proxy_auth",
 			Status:  "warn",
-			Summary: fmt.Sprintf("非环回监听 (%s) 未配置 BABEL_AUTH_TOKEN", trimmedAddr),
-			Hint:    "启动 0.0.0.0 / 局域网代理前建议设置 BABEL_AUTH_TOKEN 保护 /api/* 管理接口（不影响 /v1/* 与 /v1beta/* 代理转发）。",
-			FixCmd:  "export BABEL_AUTH_TOKEN=<随机高熵口令>",
+			Summary: fmt.Sprintf(cliText("非环回监听 (%s) 未配置 BABEL_AUTH_TOKEN", "Non-loopback listener (%s) has no BABEL_AUTH_TOKEN configured"), trimmedAddr),
+			Hint:    cliText("启动 0.0.0.0 / 局域网代理前建议设置 BABEL_AUTH_TOKEN 保护 /api/* 管理接口（不影响 /v1/* 与 /v1beta/* 代理转发）。", "Set BABEL_AUTH_TOKEN before starting a 0.0.0.0 / LAN proxy to protect /api/* management endpoints."),
+			FixCmd:  cliText("export BABEL_AUTH_TOKEN=<随机高熵口令>", "export BABEL_AUTH_TOKEN=<high-entropy-token>"),
 		}
 	}
 	if authToken != "" {
 		return &doctorCheck{
 			Name:    "proxy_auth",
 			Status:  "pass",
-			Summary: "已配置 BABEL_AUTH_TOKEN（待代理启动后校验 /api/*）",
+			Summary: cliText("已配置 BABEL_AUTH_TOKEN（待代理启动后校验 /api/*）", "BABEL_AUTH_TOKEN configured (will verify /api/* once proxy is running)"),
 		}
 	}
 	return nil
@@ -806,9 +824,9 @@ func checkDoctorProxyWithAuth(rawAddr string, explicitServe bool) []doctorCheck 
 		return []doctorCheck{{
 			Name:    "proxy",
 			Status:  "fail",
-			Summary: fmt.Sprintf("代理探测地址非法: %s", rawAddr),
+			Summary: fmt.Sprintf(cliText("代理探测地址非法: %s", "Invalid proxy probe address: %s"), rawAddr),
 			Detail:  err.Error(),
-			Hint:    "请填写本机环回地址（如 127.0.0.1:8080）、通配地址（0.0.0.0:18080）或局域网私有 IP。",
+			Hint:    cliText("请填写本机环回地址（如 127.0.0.1:8080）、通配地址（0.0.0.0:18080）或局域网私有 IP。", "Use a local loopback address (e.g. 127.0.0.1:8080), wildcard (0.0.0.0:18080), or private LAN IP."),
 		}}
 	}
 	_, _, nonLoopback, _ := serverListenAddress(trimmed)
@@ -841,7 +859,8 @@ func checkDoctorProxyWithAuth(rawAddr string, explicitServe bool) []doctorCheck 
 		}
 		detail := fmt.Sprintf("domains=%s, tool_result_keep=%d, p95=%dms, circuit=%s, persistence=%s",
 			domainsDesc, stats.ProxySpeed.ToolResultKeep, stats.Metrics.CompileMsP95, cbState, persistDesc)
-		summary := fmt.Sprintf("本地代理运行中 [%s] http://%s (方案=%s, 请求=%d, 采用=%d, 净节省=%d tok)",
+		summary := fmt.Sprintf(
+			cliText("本地代理运行中 [%s] http://%s (方案=%s, 请求=%d, 采用=%d, 净节省=%d tok)", "Local proxy running [%s] http://%s (profile=%s, reqs=%d, adopted=%d, net_saved=%d tok)"),
 			mode, normAddr, firstNonEmpty(stats.Profile.Name, "default"),
 			stats.Metrics.RequestsTotal, stats.Metrics.AdoptedTotal, stats.ROI.NetSavedTokens)
 		proxyChk := doctorCheck{
@@ -852,12 +871,18 @@ func checkDoctorProxyWithAuth(rawAddr string, explicitServe bool) []doctorCheck 
 		}
 		if cbState != "CLOSED" {
 			proxyChk.Status = "warn"
-			proxyChk.Hint = fmt.Sprintf("编译熔断器处于 %s 状态，代理将暂回退原文转发；可执行 POST /api/logs {\"action\":\"reset_circuit\"} 手动重置。", cbState)
+			proxyChk.Hint = fmt.Sprintf(cliText(
+				"编译熔断器处于 %s 状态，代理将暂回退原文转发；可执行 POST /api/logs {\"action\":\"reset_circuit\"} 手动重置。",
+				"Compiler circuit breaker is %s; proxy passes traffic through until reset via POST /api/logs {\"action\":\"reset_circuit\"}.",
+			), cbState)
 		}
 		if !proofVerified {
 			proxyChk.Status = "warn"
 			if proxyChk.Hint == "" {
-				proxyChk.Hint = "响应 /healthz 的进程未通过本机实例 HMAC 证明校验（可能是非当前用户启动的服务或伪造监听器）。"
+				proxyChk.Hint = cliText(
+					"响应 /healthz 的进程未通过本机实例 HMAC 证明校验（可能是非当前用户启动的服务或伪造监听器）。",
+					"The listener responding to /healthz failed local instance HMAC proof verification (may belong to another user or an untrusted process).",
+				)
 			}
 		}
 		out := []doctorCheck{proxyChk}
@@ -872,16 +897,16 @@ func checkDoctorProxyWithAuth(rawAddr string, explicitServe bool) []doctorCheck 
 		proxyChk = doctorCheck{
 			Name:    "proxy",
 			Status:  "fail",
-			Summary: fmt.Sprintf("指定的本地代理未响应 http://%s/healthz", normAddr),
-			Hint:    "请确认对应端口的服务已启动，或检查端口号是否正确。",
+			Summary: fmt.Sprintf(cliText("指定的本地代理未响应 http://%s/healthz", "Specified local proxy did not respond at http://%s/healthz"), normAddr),
+			Hint:    cliText("请确认对应端口的服务已启动，或检查端口号是否正确。", "Verify Babel is running on that port or check the configured address."),
 			FixCmd:  fmt.Sprintf("babel -serve %s", normAddr),
 		}
 	} else {
 		proxyChk = doctorCheck{
 			Name:    "proxy",
 			Status:  "warn",
-			Summary: fmt.Sprintf("未检测到运行中默认代理 http://%s（按需启动或使用 babel wrap）", normAddr),
-			Hint:    "若需常驻后台透明代理可手动启动，或直接运行 babel wrap -- <cli>。",
+			Summary: fmt.Sprintf(cliText("未检测到运行中默认代理 http://%s（按需启动或使用 babel wrap）", "No running default proxy at http://%s (start with `babel serve` or use `babel wrap`)"), normAddr),
+			Hint:    cliText("若需常驻后台透明代理可手动启动，或直接运行 babel wrap -- <cli>。", "Start a persistent proxy with `babel serve` or launch a session via `babel wrap -- <cli>`."),
 			FixCmd:  fmt.Sprintf("babel -serve %s", normAddr),
 		}
 	}
@@ -964,7 +989,7 @@ func checkDoctorDaemonDrift(currentVer string) doctorCheck {
 			),
 			Detail: strings.Join(drifted, "; "),
 			Hint:   cliText("重启旧版本后台代理以切换至新版本二进制。", "Restart outdated background proxy daemons to run the current binary."),
-			FixCmd: "babel daemon stop && babel serve",
+			FixCmd: daemonDriftRestartCmd(daemons),
 		}
 	}
 	if len(daemons) > 0 {

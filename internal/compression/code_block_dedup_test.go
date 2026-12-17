@@ -533,3 +533,137 @@ func TestCodeBlockDedupAuditRegressions_SpaceEditAndLeadingZeroTSV(t *testing.T)
 		t.Fatalf("expected identical fenced tsv blocks to deduplicate by exact SHA-256")
 	}
 }
+
+func TestEpochModeOversizedCodeBlockDedupAndPrefixStability(t *testing.T) {
+	// 1. Oversized (>=2000 runes) NON-distilling 18-line Read/codegraph/fenced turns:
+	// Turn stays verbatim under epoch distillation (<30 lines), so it anchors both
+	// within Epoch 1 AND across Epoch 2 with 100% Epoch 1 prefix stability.
+	long18 := make([]string, 18)
+	long18[0] = "export async function verifyWorkspaceSessionToken(ctx: RequestContext, rawToken: string, policy: VerificationPolicy): Promise<SessionResult> {"
+	for i := 1; i < 17; i++ {
+		long18[i] = fmt.Sprintf("  const check_%02d = await evaluateSignatureConstraint(ctx, rawToken, policy.rules[%d], 'strict_mode_segment_%02d'); if (!check_%02d.ok) return reject(check_%02d);", i, i, i, i, i)
+	}
+	long18[17] = "  return { ok: true, subject: ctx.subject, verifiedAt: Date.now(), auditDigest: computeAuditDigest(rawToken) }; }"
+
+	wrap18 := func(step int, mode string) string {
+		switch mode {
+		case "arrow":
+			return fmt.Sprintf("Read step %d:\n%s", step, formatNumberedBlock(1, "arrow", long18))
+		case "tab":
+			return fmt.Sprintf("Explore step %d:\n## src/auth/verify.ts\n%s", step, formatNumberedBlock(1, "tab", long18))
+		default:
+			return fmt.Sprintf("Snippet step %d:\n```ts\n%s\n```", step, strings.Join(long18, "\n"))
+		}
+	}
+	if len(wrap18(1, "arrow")) < MinToolResultDistillRunes {
+		t.Fatalf("expected 18-line sample >= %d runes, got %d bytes", MinToolResultDistillRunes, len(wrap18(1, "arrow")))
+	}
+	if mut := ProbeEpochTurnMutation(wrap18(1, "arrow"), nil); mut.WillDistill {
+		t.Fatalf("expected 18-line sample not to trigger epoch distillation, got %+v", mut)
+	}
+
+	ep1Turns18 := []CodeBlockTurn{
+		{Text: wrap18(1, "tab"), TurnIndex: 1, SlotGroup: 1, Mutable: true, Epoch: 1},
+		{Text: wrap18(2, "arrow"), TurnIndex: 2, SlotGroup: 2, Mutable: true, Epoch: 1},
+		{Text: wrap18(3, "arrow"), TurnIndex: 3, SlotGroup: 3, Mutable: true, Epoch: 1},
+		{Text: wrap18(4, "arrow"), TurnIndex: 4, SlotGroup: 4, Mutable: true, Epoch: 1},
+		{Text: wrap18(5, "arrow"), TurnIndex: 5, SlotGroup: 5, Mutable: false, Epoch: 0},
+	}
+	res18Ep1 := DeduplicateCodeBlocksAcrossTurns(ep1Turns18, true)
+	for idx := 0; idx < 3; idx++ {
+		if rw, ok := res18Ep1.Rewritten[idx]; !ok || !strings.Contains(rw, "shown verbatim in turn 4") {
+			t.Fatalf("18-line Epoch 1 turn %d expected fold to turn 4, got ok=%v rw=%q", idx+1, ok, rw)
+		}
+	}
+	if _, mutatedAnchor := res18Ep1.Rewritten[3]; mutatedAnchor || !res18Ep1.UsedAsAnchor[3] {
+		t.Fatalf("18-line Epoch 1 turn 4 must remain verbatim anchor")
+	}
+
+	ep1And2Turns18 := []CodeBlockTurn{
+		{Text: wrap18(1, "tab"), TurnIndex: 1, SlotGroup: 1, Mutable: true, Epoch: 1},
+		{Text: wrap18(2, "arrow"), TurnIndex: 2, SlotGroup: 2, Mutable: true, Epoch: 1},
+		{Text: wrap18(3, "arrow"), TurnIndex: 3, SlotGroup: 3, Mutable: true, Epoch: 1},
+		{Text: wrap18(4, "arrow"), TurnIndex: 4, SlotGroup: 4, Mutable: true, Epoch: 1},
+		{Text: wrap18(5, "tab"), TurnIndex: 5, SlotGroup: 5, Mutable: true, Epoch: 2},
+		{Text: wrap18(6, "arrow"), TurnIndex: 6, SlotGroup: 6, Mutable: true, Epoch: 2},
+		{Text: wrap18(7, "tab"), TurnIndex: 7, SlotGroup: 7, Mutable: true, Epoch: 2},
+		{Text: wrap18(8, "arrow"), TurnIndex: 8, SlotGroup: 8, Mutable: true, Epoch: 2},
+		{Text: wrap18(9, "arrow"), TurnIndex: 9, SlotGroup: 9, Mutable: false, Epoch: 0},
+	}
+	res18Ep1And2 := DeduplicateCodeBlocksAcrossTurns(ep1And2Turns18, true)
+	for idx := 0; idx < 4; idx++ {
+		if res18Ep1And2.Rewritten[idx] != res18Ep1.Rewritten[idx] {
+			t.Fatalf("18-line Epoch 1 prefix drift at turn %d", idx+1)
+		}
+	}
+	for idx := 4; idx < 8; idx++ {
+		if rw, ok := res18Ep1And2.Rewritten[idx]; !ok || !strings.Contains(rw, "shown verbatim in turn 4") {
+			t.Fatalf("18-line Epoch 2 turn %d expected fold back to turn 4, got ok=%v rw=%q", idx+1, ok, rw)
+		}
+	}
+
+	// 2. Oversized (>=2000 runes) DISTILLING 65-line Read/codegraph turns:
+	// Exact repeats within Epoch 1 fold losslessly onto verbatim Turn 4 (beating lossy
+	// distillation), CommitEpoch promotes Turn 4, and Epoch 2 folds all 4 copies back to Turn 4.
+	lines65 := makeSampleGoLines("DistillableLarge", 65)
+	wrap65 := func(step int, style string) string {
+		if style == "tab" {
+			return fmt.Sprintf("Explore step %d:\n## internal/auth/large.go\n%s", step, formatNumberedBlock(1, "tab", lines65))
+		}
+		return fmt.Sprintf("Read step %d:\n%s", step, formatNumberedBlock(1, "arrow", lines65))
+	}
+	if mut := ProbeEpochTurnMutation(wrap65(4, "arrow"), nil); !mut.WillDistill {
+		t.Fatalf("expected 65-line arrow Read to be epoch-distillable, got %+v", mut)
+	}
+
+	ep1Turns65 := []CodeBlockTurn{
+		{Text: wrap65(1, "tab"), TurnIndex: 1, SlotGroup: 1, Mutable: true, Epoch: 1},
+		{Text: wrap65(2, "arrow"), TurnIndex: 2, SlotGroup: 2, Mutable: true, Epoch: 1},
+		{Text: wrap65(3, "tab"), TurnIndex: 3, SlotGroup: 3, Mutable: true, Epoch: 1},
+		{Text: wrap65(4, "arrow"), TurnIndex: 4, SlotGroup: 4, Mutable: true, Epoch: 1},
+		{Text: wrap65(5, "arrow"), TurnIndex: 5, SlotGroup: 5, Mutable: false, Epoch: 0},
+	}
+	res65Ep1 := DeduplicateCodeBlocksAcrossTurns(ep1Turns65, true)
+	for idx := 0; idx < 3; idx++ {
+		if rw, ok := res65Ep1.Rewritten[idx]; !ok || !strings.Contains(rw, "shown verbatim in turn 4") {
+			t.Fatalf("65-line Epoch 1 turn %d expected exact fold to turn 4, got ok=%v rw=%q", idx+1, ok, rw)
+		}
+	}
+	if !res65Ep1.UsedAsAnchor[3] {
+		t.Fatalf("65-line Epoch 1 turn 4 must be marked UsedAsAnchor")
+	}
+
+	ep1And2Turns65 := append(append([]CodeBlockTurn(nil), ep1Turns65[:4]...),
+		CodeBlockTurn{Text: wrap65(5, "tab"), TurnIndex: 5, SlotGroup: 5, Mutable: true, Epoch: 2},
+		CodeBlockTurn{Text: wrap65(6, "arrow"), TurnIndex: 6, SlotGroup: 6, Mutable: true, Epoch: 2},
+		CodeBlockTurn{Text: wrap65(7, "tab"), TurnIndex: 7, SlotGroup: 7, Mutable: true, Epoch: 2},
+		CodeBlockTurn{Text: wrap65(8, "arrow"), TurnIndex: 8, SlotGroup: 8, Mutable: true, Epoch: 2},
+		CodeBlockTurn{Text: wrap65(9, "arrow"), TurnIndex: 9, SlotGroup: 9, Mutable: false, Epoch: 0},
+	)
+	res65Ep1And2 := DeduplicateCodeBlocksAcrossTurns(ep1And2Turns65, true)
+	for idx := 0; idx < 4; idx++ {
+		if res65Ep1And2.Rewritten[idx] != res65Ep1.Rewritten[idx] {
+			t.Fatalf("65-line Epoch 1 prefix drift at turn %d", idx+1)
+		}
+	}
+	for idx := 4; idx < 8; idx++ {
+		if rw, ok := res65Ep1And2.Rewritten[idx]; !ok || !strings.Contains(rw, "shown verbatim in turn 4") {
+			t.Fatalf("65-line Epoch 2 turn %d expected fold back to verbatim turn 4, got ok=%v rw=%q", idx+1, ok, rw)
+		}
+	}
+
+	// 3. Caller rejection safety: if Epoch 1 rewrites are NOT adopted, CommitEpoch MUST NOT
+	// promote the tentative distilling anchor to Epoch 2 (preventing dangling references).
+	dReject := NewCodeBlockEpochDeduper(ep1And2Turns65)
+	ep1Res := dReject.ResolveEpoch(1, nil, nil)
+	if len(ep1Res.Rewritten) != 3 {
+		t.Fatalf("expected 3 candidate rewrites in Epoch 1, got %d", len(ep1Res.Rewritten))
+	}
+	dReject.CommitEpoch(1, nil) // caller rejected all Epoch 1 rewrites -> Turn 4 will be distilled!
+	ep2Res := dReject.ResolveEpoch(2, nil, nil)
+	for _, fold := range ep2Res.Folds {
+		if fold.AnchorTurnIdx == 3 {
+			t.Fatalf("dangling ref: Epoch 2 referenced unpromoted Epoch 1 Turn 4: %+v", fold)
+		}
+	}
+}

@@ -550,6 +550,7 @@ func TestProxyROIAccountingAndCachedTokens(t *testing.T) {
 	defer liveProxy.Close()
 	addr := strings.TrimPrefix(liveProxy.URL, "http://")
 
+	t.Setenv("BABEL_LANG", "zh")
 	var stdout, stderr bytes.Buffer
 	code := runCLI([]string{"-proxy-status", "-serve", addr}, strings.NewReader(""), true, &stdout, &stderr)
 	if code != 0 {
@@ -653,6 +654,7 @@ func TestProxyRoleBreakdownAndSchemaSavingsAccounting(t *testing.T) {
 	// Verify /healthz & -proxy-status expose breakdown cleanly
 	liveSrv := httptest.NewServer(mux)
 	defer liveSrv.Close()
+	t.Setenv("BABEL_LANG", "zh")
 	var stdout, stderr bytes.Buffer
 	if code := runCLI([]string{"-proxy-status", "-serve", strings.TrimPrefix(liveSrv.URL, "http://")}, strings.NewReader(""), true, &stdout, &stderr); code != 0 {
 		t.Fatalf("-proxy-status failed: code=%d err=%s", code, stderr.String())

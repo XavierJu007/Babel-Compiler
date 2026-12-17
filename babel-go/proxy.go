@@ -1089,9 +1089,9 @@ func prepareAndFastTranslateMessageBlock(ctx context.Context, protocol, role, te
 		}
 	}
 
-	// R2-P2-08: When strategy_preset == "local_only", strictly bypass LLM-generated compile cache
-	// so local_only mode uses deterministic local transformations only.
-	isLocalOnlyPreset := normalizeStrategyPreset(p.StrategyPreset) == StrategyPresetLocalOnly
+	// R2-P2-08 / CHAOS-1: When active runtime strategy preset == "local_only", strictly bypass
+	// LLM-generated compile cache and compiler calls so local_only mode uses deterministic local transformations only.
+	isLocalOnlyPreset := resolveActiveRuntimePreset(policy, p) == StrategyPresetLocalOnly
 	if isLocalOnlyPreset {
 		tLocal := time.Now()
 		if compiled, logID, compTok, ok := tryProxyLocalFastCompressWithArtifact(
@@ -1281,7 +1281,7 @@ func prepareAndFastTranslateMessageBlock(ctx context.Context, protocol, role, te
 		}, nil, true
 	}
 
-	isInstantPreset := normalizeStrategyPreset(p.StrategyPreset) == StrategyPresetInstant
+	isInstantPreset := resolveActiveRuntimePreset(policy, p) == StrategyPresetInstant
 	// 预热只覆盖「本地没有候选」的冷启动；已有缓存时走正常路径直接采用。
 	// Instant 极速模式下前景绝不阻塞同步 LLM 编译：仅用缓存双命中或 <1ms 本地压缩/原文直通；
 	// 若已有候选但校验缓存已失效且开启后台预热，则异步触发仅补校验恢复。
@@ -1962,6 +1962,7 @@ type proxyTextBlock struct {
 	precompiledOrigTok   int
 	precompiledCompTok   int
 	precompiledDistilled bool
+	precompiledStrategy  string
 }
 
 func setLastBlockJSONPath(blocks *[]proxyTextBlock, prevLen int, steps ...jsonPathStep) {
@@ -2036,15 +2037,29 @@ func translatePrecompiledToolResultBlockContext(ctx context.Context, protocol st
 	}
 	toolResultMemoMu.Unlock()
 
+	blockStrategy := strings.TrimSpace(b.precompiledStrategy)
+	if blockStrategy == "" {
+		if b.precompiledDistilled {
+			blockStrategy = "tool_result_distill"
+		} else {
+			blockStrategy = "tool_result_dedup"
+		}
+	}
+	blockCode := telemetry.ReasonAdoptedLocal
+	if b.precompiledDistilled && blockStrategy == "tool_result_distill" {
+		blockCode = telemetry.ReasonAdoptedDistill
+	}
+
 	logID := ""
 	if !alreadyLogged {
 		ratio, kind, enc := formatLocalFastRatio(origTok, compTok, p.TokenEncoding)
 		logID = fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
 		decision := "local_fast"
-		strategy := "tool_result_dedup"
 		reason := "历史工具输出跨轮去重（<1ms），相同重复输出折叠为较新调用引用"
-		if b.precompiledDistilled {
-			strategy = "tool_result_distill"
+		switch blockStrategy {
+		case "code_block_dedup":
+			reason = "代码片段跨轮无损去重（<1ms），重复代码块已折叠为较新调用引用"
+		case "tool_result_distill":
 			reason = "历史工具输出结构化蒸馏（<1ms），重复输出折叠为较新调用引用"
 		}
 		if dryRun {
@@ -2062,14 +2077,8 @@ func translatePrecompiledToolResultBlockContext(ctx context.Context, protocol st
 			MeasurementEncoding: enc,
 			ValidationMethod:    "duplicate_backref",
 			ElapsedMs:           time.Since(startedAt).Milliseconds(),
-			Strategy:            strategy,
+			Strategy:            blockStrategy,
 		})
-	}
-	blockCode := telemetry.ReasonAdoptedLocal
-	blockStrategy := "tool_result_dedup"
-	if b.precompiledDistilled {
-		blockCode = telemetry.ReasonAdoptedDistill
-		blockStrategy = "tool_result_distill"
 	}
 	return proxyBlockResult{
 		compiled:         b.precompiled,
@@ -3081,7 +3090,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		usedCache = usageTracker.usedCache.Load()
 		usedLLM = obs.llmCompileSucceeded
 		valRejected = usageTracker.valRejected.Load()
-		isLocalOnly := normalizeStrategyPreset(p.StrategyPreset) == "local_only"
+		isLocalOnly := resolveActiveRuntimePreset(policy, p) == StrategyPresetLocalOnly
 
 		if usedLocal || pendingToolDistilled > 0 {
 			localMethod := strings.Join(obs.localCompressMethods, "+")
@@ -3770,6 +3779,18 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 
 	resp, err := newProxyForwardHTTPClient().Do(proxyReq)
 	if err != nil {
+		if r.Context().Err() != nil {
+			recordProxyProtocolStats(adapter.protocol, 0)
+			if dryRun {
+				proxyMetrics.dryRunTotal.Add(1)
+			}
+			if len(logIDs) > 0 {
+				markProxyLogsUpstreamOutcomeWithStatus(logIDs, "canceled", "客户端提前断开，上游尚未返回响应头", 0)
+			}
+			finalizeTelemetry(false, 0, "canceled", proxyUpstreamUsage{})
+			emitProxyTerminalLog(adapter.protocol, "canceled", compileElapsedMS, 0, 0, len(blocks), 0, time.Since(reqStartedAt).Milliseconds())
+			return
+		}
 		proxyMetrics.upstreamErrorTotal.Add(1)
 		if len(logIDs) > 0 {
 			markProxyLogsUpstreamOutcomeWithStatus(logIDs, "upstream_error", "上游转发失败，未计入有效节省", http.StatusBadGateway)
@@ -3868,7 +3889,6 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		if dryRun {
 			proxyMetrics.dryRunTotal.Add(1)
 		}
-		proxyMetrics.passthroughTotal.Add(1)
 		if !upstreamOK {
 			finalizeTelemetry(false, resp.StatusCode, "upstream_error", proxyUpstreamUsage{})
 			return

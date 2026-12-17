@@ -684,6 +684,9 @@ Register-ArgumentCompleter -Native -CommandName @('babel', 'babel.exe') -ScriptB
 }
 `, strings.Join(quotedCmds, ", "), strings.Join(quotedFlags, ", "), strings.Join(quotedFlags, ", ")), nil
 	default:
-		return "", fmt.Errorf("不支持的 shell 类型 %q；请使用 bash、zsh、fish 或 powershell", shell)
+		return "", fmt.Errorf(cliText(
+			"不支持的 shell 类型 %q；请使用 bash、zsh、fish 或 powershell",
+			"unsupported shell %q; expected bash, zsh, fish, or powershell",
+		), shell)
 	}
 }

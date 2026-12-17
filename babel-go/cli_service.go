@@ -35,50 +35,51 @@ type serviceSpecOptions struct {
 }
 
 func runCLIService(args []string, stdout, stderr io.Writer) int {
-	usage := func(w io.Writer) {
-		fmt.Fprintf(w, "用法: babel service <print|install|uninstall> [-serve 127.0.0.1:8080|0.0.0.0:18080] [-profile 方案] [-dry-run] [-proxy-domains auto] [-tool-result-keep 2] [-compile-budget 5s] [-upstream-url URL] [-os darwin|linux|windows]\n\n")
-		fmt.Fprintf(w, "生成、写入或卸载用户级后台服务单元（launchd / systemd --user / Windows 任务计划），支持本机环回监听及 0.0.0.0 / 局域网 IP 监听。\n")
-	}
 	if len(args) == 0 {
-		usage(stderr)
+		printSubcommandHelp("service", stderr, stderr)
 		return 2
 	}
 	if args[0] == "-h" || args[0] == "--help" || args[0] == "-help" {
-		usage(stdout)
+		printSubcommandHelp("service", stdout, stderr)
 		return 0
 	}
 	action := strings.ToLower(strings.TrimSpace(args[0]))
 	switch action {
 	case "print", "install", "uninstall":
 	default:
-		fmt.Fprintf(stderr, "[Error] 未知 service 子命令 %q；请使用 print、install 或 uninstall\n", args[0])
-		usage(stderr)
+		fmt.Fprintf(stderr, cliText(
+			"[Error] 未知 service 子命令 %q；请使用 print、install 或 uninstall\n",
+			"[Error] unknown service subcommand %q; expected print, install, or uninstall\n",
+		), args[0])
+		printSubcommandHelp("service", stderr, stderr)
 		return 2
 	}
 
 	fs := flag.NewFlagSet("babel service", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	serveAddr := fs.String("serve", "127.0.0.1:8080", "服务监听地址（默认 127.0.0.1:8080；可设为 0.0.0.0:18080 或本机局域网 IP 开启局域网访问）")
-	profileName := fs.String("profile", "", "可选：默认使用的模型配置方案名称")
-	dryRun := fs.Bool("dry-run", false, "可选：以 Dry-Run 观察模式启动透明代理")
-	proxyDomains := fs.String("proxy-domains", "", "可选：透明代理默认领域（如 auto、coding-agent 或 off）")
-	toolResultKeep := fs.Int("tool-result-keep", 2, "可选：历史工具输出保留最近未压缩轮次（0..20）")
-	compileBudget := fs.String("compile-budget", "", "可选：代理单请求编译预算（如 5s / 10s / off）")
-	upstreamURL := fs.String("upstream-url", "", "可选：透明代理默认上游基址")
-	upstreamOpenAI := fs.String("upstream-openai", "", "可选：OpenAI 专属上游基址")
-	upstreamAnthropic := fs.String("upstream-anthropic", "", "可选：Anthropic 专属上游基址")
-	upstreamGemini := fs.String("upstream-gemini", "", "可选：Gemini 专属上游基址")
-	targetOS := fs.String("os", runtime.GOOS, "目标系统：darwin | linux | windows")
-	binOverride := fs.String("bin", "", "可选：babel 可执行文件路径（默认取当前程序路径）")
-	homeOverride := fs.String("home", "", "可选：用户主目录覆盖路径")
+	fs.Usage = func() {}
+	serveAddr := fs.String("serve", "127.0.0.1:8080", cliText("服务监听地址（默认 127.0.0.1:8080；可设为 0.0.0.0:18080 或本机局域网 IP 开启局域网访问）", "Listen address (default 127.0.0.1:8080; use 0.0.0.0:18080 or LAN IP for LAN access)"))
+	profileName := fs.String("profile", "", cliText("可选：默认使用的模型配置方案名称", "Optional default model profile name"))
+	dryRun := fs.Bool("dry-run", false, cliText("可选：以 Dry-Run 观察模式启动透明代理", "Optional: start proxy in Dry-Run observation mode"))
+	proxyDomains := fs.String("proxy-domains", "", cliText("可选：透明代理默认领域（如 auto、coding-agent 或 off）", "Optional default proxy domains (auto, coding-agent, or off)"))
+	toolResultKeep := fs.Int("tool-result-keep", 2, cliText("可选：历史工具输出保留最近未压缩轮次（0..20）", "Optional recent tool-result turns to keep uncompressed (0..20)"))
+	compileBudget := fs.String("compile-budget", "", cliText("可选：代理单请求编译预算（如 5s / 10s / off）", "Optional per-request compile budget (e.g. 5s / 10s / off)"))
+	upstreamURL := fs.String("upstream-url", "", cliText("可选：透明代理默认上游基址", "Optional default upstream base URL"))
+	upstreamOpenAI := fs.String("upstream-openai", "", cliText("可选：OpenAI 专属上游基址", "Optional OpenAI upstream base URL"))
+	upstreamAnthropic := fs.String("upstream-anthropic", "", cliText("可选：Anthropic 专属上游基址", "Optional Anthropic upstream base URL"))
+	upstreamGemini := fs.String("upstream-gemini", "", cliText("可选：Gemini 专属上游基址", "Optional Gemini upstream base URL"))
+	targetOS := fs.String("os", runtime.GOOS, cliText("目标系统：darwin | linux | windows", "Target OS: darwin | linux | windows"))
+	binOverride := fs.String("bin", "", cliText("可选：babel 可执行文件路径（默认取当前程序路径）", "Optional path to babel executable (default: current binary)"))
+	homeOverride := fs.String("home", "", cliText("可选：用户主目录覆盖路径", "Optional user home directory override"))
 	if err := fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			printSubcommandHelp("service", stdout, stderr)
 			return 0
 		}
 		return 2
 	}
 	if fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "[Error] babel service 不接受多余位置参数")
+		fmt.Fprintln(stderr, "[Error] "+cliText("babel service 不接受多余位置参数", "babel service accepts no positional arguments"))
 		return 2
 	}
 
@@ -115,20 +116,20 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 		{"-home", *homeOverride},
 	} {
 		if containsASCIIControl(field.val) {
-			fmt.Fprintf(stderr, "[Error] %s 包含非法控制字符\n", field.name)
+			fmt.Fprintf(stderr, "[Error] %s %s\n", field.name, cliText("包含非法控制字符", "contains illegal control characters"))
 			return 1
 		}
 	}
 
 	if toolResultKeepSet && (*toolResultKeep < 0 || *toolResultKeep > 20) {
-		fmt.Fprintln(stderr, "[Error] -tool-result-keep 必须位于 0..20 区间")
+		fmt.Fprintln(stderr, "[Error] "+cliText("-tool-result-keep 必须位于 0..20 区间", "-tool-result-keep must be between 0 and 20"))
 		return 1
 	}
 
 	trimmedDomains := strings.TrimSpace(*proxyDomains)
 	if trimmedDomains != "" {
 		if _, err := parseProxyDefaultDomains(trimmedDomains); err != nil {
-			fmt.Fprintf(stderr, "[Error] -proxy-domains 无效: %v\n", err)
+			fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("-proxy-domains 无效", "invalid -proxy-domains"), err)
 			return 1
 		}
 	}
@@ -154,7 +155,7 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 			continue
 		}
 		if err := validateOutboundURL(up.raw); err != nil {
-			fmt.Fprintf(stderr, "[Error] %s URL 未通过出站安全校验: %v\n", up.flagName, err)
+			fmt.Fprintf(stderr, "[Error] %s %s: %v\n", up.flagName, cliText("URL 未通过出站安全校验", "URL failed outbound security check"), err)
 			return 1
 		}
 	}
@@ -164,7 +165,7 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 	if binPath == "" {
 		exe, exeErr := os.Executable()
 		if exeErr != nil {
-			fmt.Fprintf(stderr, "[Error] 无法确定 babel 可执行文件路径: %v\n", exeErr)
+			fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("无法确定 babel 可执行文件路径", "cannot determine babel executable path"), exeErr)
 			return 1
 		}
 		binPath = exe
@@ -173,7 +174,7 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 	if homeDir == "" {
 		dir, homeErr := os.UserHomeDir()
 		if homeErr != nil {
-			fmt.Fprintf(stderr, "[Error] 无法获取用户主目录: %v\n", homeErr)
+			fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("无法获取用户主目录", "cannot resolve user home directory"), homeErr)
 			return 1
 		}
 		homeDir = dir
@@ -215,20 +216,20 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 	case "install":
 		if spec.extraDir != "" {
 			if err := os.MkdirAll(spec.extraDir, 0700); err != nil {
-				fmt.Fprintf(stderr, "[Error] 创建目录失败: %v\n", err)
+				fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("创建目录失败", "failed to create directory"), err)
 				return 1
 			}
 		}
 		if err := os.MkdirAll(filepath.Dir(spec.unitPath), 0700); err != nil {
-			fmt.Fprintf(stderr, "[Error] 创建服务配置目录失败: %v\n", err)
+			fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("创建服务配置目录失败", "failed to create service config directory"), err)
 			return 1
 		}
 		if err := writePrivateFileAtomic(spec.unitPath, []byte(spec.content)); err != nil {
-			fmt.Fprintf(stderr, "[Error] 写入服务文件失败: %v\n", err)
+			fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("写入服务文件失败", "failed to write service unit"), err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "[OK] 已写入用户级服务文件: %s\n", spec.unitPath)
-		fmt.Fprintf(stdout, "启用命令:\n  %s\n", spec.enableHint)
+		fmt.Fprintf(stdout, "[OK] %s: %s\n", cliText("已写入用户级服务文件", "Wrote user service unit"), spec.unitPath)
+		fmt.Fprintf(stdout, "%s:\n  %s\n", cliText("启用命令", "Enable with"), spec.enableHint)
 		writeServiceEnvVarWarning(stderr, osName, envVars)
 		writeServiceRuntimeEnvGuidance(stderr, osName, listenAddr, nonLoopback, explicitServe)
 		return 0
@@ -237,15 +238,15 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 		if err := os.Remove(spec.unitPath); err == nil {
 			removed = true
 		} else if !errors.Is(err, os.ErrNotExist) {
-			fmt.Fprintf(stderr, "[Error] 删除服务文件失败: %v\n", err)
+			fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("删除服务文件失败", "failed to remove service unit"), err)
 			return 1
 		}
 		if removed {
-			fmt.Fprintf(stdout, "[OK] 已删除服务文件: %s\n", spec.unitPath)
+			fmt.Fprintf(stdout, "[OK] %s: %s\n", cliText("已删除服务文件", "Removed service unit"), spec.unitPath)
 		} else {
-			fmt.Fprintf(stdout, "[OK] 未找到已安装的服务文件: %s\n", spec.unitPath)
+			fmt.Fprintf(stdout, "[OK] %s: %s\n", cliText("未找到已安装的服务文件", "No installed service unit found"), spec.unitPath)
 		}
-		fmt.Fprintf(stdout, "停止/卸载命令:\n  %s\n", spec.disableHint)
+		fmt.Fprintf(stdout, "%s:\n  %s\n", cliText("停止/卸载命令", "Stop/disable with"), spec.disableHint)
 		return 0
 	default:
 		return 2
@@ -254,7 +255,7 @@ func runCLIService(args []string, stdout, stderr io.Writer) int {
 
 func writePrivateFileAtomic(targetPath string, data []byte) error {
 	if info, err := os.Lstat(targetPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("拒绝覆盖符号链接目标: %s", targetPath)
+		return fmt.Errorf("%s: %s", cliText("拒绝覆盖符号链接目标", "refusing to overwrite symlink target"), targetPath)
 	}
 	dir := filepath.Dir(targetPath)
 	f, err := os.CreateTemp(dir, ".babel-service-*")
@@ -332,7 +333,7 @@ func validateServiceCompileBudget(raw string) error {
 	}
 	dur, err := time.ParseDuration(lower)
 	if err != nil || dur <= 0 {
-		return fmt.Errorf("-compile-budget 无效 %q（示例：5s、10s 或 off）", raw)
+		return fmt.Errorf(cliText("-compile-budget 无效 %q（示例：5s、10s 或 off）", "invalid -compile-budget %q (examples: 5s, 10s, or off)"), raw)
 	}
 	return nil
 }
@@ -459,7 +460,7 @@ WantedBy=default.target
 		}, nil
 
 	default:
-		return serviceSpec{}, fmt.Errorf("不支持的操作系统 %q；请使用 darwin、linux 或 windows", osName)
+		return serviceSpec{}, fmt.Errorf(cliText("不支持的操作系统 %q；请使用 darwin、linux 或 windows", "unsupported OS %q; expected darwin, linux, or windows"), osName)
 	}
 }
 
@@ -531,20 +532,35 @@ func writeServiceEnvVarWarning(w io.Writer, osName string, envVars []string) {
 	for i, v := range envVars {
 		refs[i] = "env:" + v
 	}
-	fmt.Fprintf(w, "[Warning] 当前配置使用了环境变量密钥引用 (%s)；后台服务不会自动继承 ~/.zshrc / ~/.bashrc 中的 export，且 Babel 不会把明文密钥写入服务文件。\n", strings.Join(refs, ", "))
+	fmt.Fprintf(w, cliText(
+		"[Warning] 当前配置使用了环境变量密钥引用 (%s)；后台服务不会自动继承 ~/.zshrc / ~/.bashrc 中的 export，且 Babel 不会把明文密钥写入服务文件。\n",
+		"[Warning] Profile uses environment variable key reference(s) (%s); background services do not inherit shell exports from ~/.zshrc or ~/.bashrc, and Babel never writes plaintext keys into service files.\n",
+	), strings.Join(refs, ", "))
 	switch osName {
 	case "darwin":
 		for _, v := range envVars {
-			fmt.Fprintf(w, "  请先注入环境变量再启动 launchd 服务（当前登录会话有效）：launchctl setenv %s \"<你的密钥>\"\n", v)
+			fmt.Fprintf(w, cliText(
+				"  请先注入环境变量再启动 launchd 服务（当前登录会话有效）：launchctl setenv %s \"<你的密钥>\"\n",
+				"  Set the environment variable before loading the launchd service (current login session): launchctl setenv %s \"<your-key>\"\n",
+			), v)
 		}
 	case "linux":
-		fmt.Fprintf(w, "  请将密钥写入 chmod 600 的 ~/.config/babel/service.env（每行 VAR=VALUE，服务已配置 EnvironmentFile=-%%h/.config/babel/service.env），或运行：\n")
+		fmt.Fprint(w, cliText(
+			"  请将密钥写入 chmod 600 的 ~/.config/babel/service.env（每行 VAR=VALUE，服务已配置 EnvironmentFile=-%h/.config/babel/service.env），或运行：\n",
+			"  Write keys into a chmod 600 ~/.config/babel/service.env file (VAR=VALUE per line; unit uses EnvironmentFile=-%h/.config/babel/service.env), or run:\n",
+		))
 		for _, v := range envVars {
-			fmt.Fprintf(w, "    systemctl --user set-environment %s=\"<你的密钥>\"\n", v)
+			fmt.Fprintf(w, cliText(
+				"    systemctl --user set-environment %s=\"<你的密钥>\"\n",
+				"    systemctl --user set-environment %s=\"<your-key>\"\n",
+			), v)
 		}
 	case "windows":
 		for _, v := range envVars {
-			fmt.Fprintf(w, "  请运行 setx %s \"<你的密钥>\" 写入用户级环境变量后重启/触发计划任务。\n", v)
+			fmt.Fprintf(w, cliText(
+				"  请运行 setx %s \"<你的密钥>\" 写入用户级环境变量后重启/触发计划任务。\n",
+				"  Run setx %s \"<your-key>\" to persist the user environment variable, then restart the scheduled task.\n",
+			), v)
 		}
 	}
 }
@@ -552,27 +568,54 @@ func writeServiceEnvVarWarning(w io.Writer, osName string, envVars []string) {
 func writeServiceRuntimeEnvGuidance(w io.Writer, osName, listenAddr string, nonLoopback, explicitServe bool) {
 	hasAuthToken := strings.TrimSpace(os.Getenv("BABEL_AUTH_TOKEN")) != ""
 	if hasAuthToken {
-		fmt.Fprintf(w, "[Warning] 当前环境已设置 BABEL_AUTH_TOKEN；后台服务不会自动继承 shell export，且 Babel 不会把管理口令明文写入服务文件。\n")
+		fmt.Fprint(w, cliText(
+			"[Warning] 当前环境已设置 BABEL_AUTH_TOKEN；后台服务不会自动继承 shell export，且 Babel 不会把管理口令明文写入服务文件。\n",
+			"[Warning] BABEL_AUTH_TOKEN is set in your shell; background services do not inherit shell exports, and Babel never writes management tokens into service files.\n",
+		))
 		switch osName {
 		case "darwin":
-			fmt.Fprintf(w, "  请运行 launchctl setenv BABEL_AUTH_TOKEN \"<你的管理口令>\" 后启动/重启服务。\n")
+			fmt.Fprint(w, cliText(
+				"  请运行 launchctl setenv BABEL_AUTH_TOKEN \"<你的管理口令>\" 后启动/重启服务。\n",
+				"  Run launchctl setenv BABEL_AUTH_TOKEN \"<your-management-token>\" before starting/restarting the service.\n",
+			))
 		case "linux":
-			fmt.Fprintf(w, "  请将 BABEL_AUTH_TOKEN=\"<你的管理口令>\" 写入 chmod 600 的 ~/.config/babel/service.env，或运行 systemctl --user set-environment BABEL_AUTH_TOKEN=\"<你的管理口令>\"。\n")
+			fmt.Fprint(w, cliText(
+				"  请将 BABEL_AUTH_TOKEN=\"<你的管理口令>\" 写入 chmod 600 的 ~/.config/babel/service.env，或运行 systemctl --user set-environment BABEL_AUTH_TOKEN=\"<你的管理口令>\"。\n",
+				"  Write BABEL_AUTH_TOKEN=\"<your-management-token>\" into chmod 600 ~/.config/babel/service.env, or run systemctl --user set-environment BABEL_AUTH_TOKEN=\"<your-management-token>\".\n",
+			))
 		case "windows":
-			fmt.Fprintf(w, "  请运行 setx BABEL_AUTH_TOKEN \"<你的管理口令>\" 写入用户级环境变量后重启/触发计划任务。\n")
+			fmt.Fprint(w, cliText(
+				"  请运行 setx BABEL_AUTH_TOKEN \"<你的管理口令>\" 写入用户级环境变量后重启/触发计划任务。\n",
+				"  Run setx BABEL_AUTH_TOKEN \"<your-management-token>\" and restart the scheduled task.\n",
+			))
 		}
 	} else if nonLoopback {
-		fmt.Fprintf(w, "[Warning] 当前服务监听非环回地址 (%s) 且未检测到 BABEL_AUTH_TOKEN；建议为后台服务配置 BABEL_AUTH_TOKEN 保护 /api/* 管理接口（不影响 /v1/* 与 /v1beta/* 代理转发）。\n", listenAddr)
+		fmt.Fprintf(w, cliText(
+			"[Warning] 当前服务监听非环回地址 (%s) 且未检测到 BABEL_AUTH_TOKEN；建议为后台服务配置 BABEL_AUTH_TOKEN 保护 /api/* 管理接口（不影响 /v1/* 与 /v1beta/* 代理转发）。\n",
+			"[Warning] Service listens on non-loopback address (%s) without BABEL_AUTH_TOKEN; set BABEL_AUTH_TOKEN to protect /api/* management endpoints (does not affect /v1/* or /v1beta/* traffic).\n",
+		), listenAddr)
 		switch osName {
 		case "darwin":
-			fmt.Fprintf(w, "  例如：launchctl setenv BABEL_AUTH_TOKEN \"<随机高熵口令>\"\n")
+			fmt.Fprint(w, cliText(
+				"  例如：launchctl setenv BABEL_AUTH_TOKEN \"<随机高熵口令>\"\n",
+				"  Example: launchctl setenv BABEL_AUTH_TOKEN \"<high-entropy-token>\"\n",
+			))
 		case "linux":
-			fmt.Fprintf(w, "  例如写入 chmod 600 的 ~/.config/babel/service.env（BABEL_AUTH_TOKEN=...）或运行 systemctl --user set-environment BABEL_AUTH_TOKEN=\"<随机高熵口令>\"\n")
+			fmt.Fprint(w, cliText(
+				"  例如写入 chmod 600 的 ~/.config/babel/service.env（BABEL_AUTH_TOKEN=...）或运行 systemctl --user set-environment BABEL_AUTH_TOKEN=\"<随机高熵口令>\"\n",
+				"  Example: write BABEL_AUTH_TOKEN=... to chmod 600 ~/.config/babel/service.env or run systemctl --user set-environment BABEL_AUTH_TOKEN=\"<high-entropy-token>\"\n",
+			))
 		case "windows":
-			fmt.Fprintf(w, "  例如：setx BABEL_AUTH_TOKEN \"<随机高熵口令>\"\n")
+			fmt.Fprint(w, cliText(
+				"  例如：setx BABEL_AUTH_TOKEN \"<随机高熵口令>\"\n",
+				"  Example: setx BABEL_AUTH_TOKEN \"<high-entropy-token>\"\n",
+			))
 		}
 	}
 	if !explicitServe && strings.TrimSpace(os.Getenv("BABEL_SERVE_ADDR")) != "" {
-		fmt.Fprintf(w, "[Info] 当前环境设置了 BABEL_SERVE_ADDR，但服务单元已在启动参数中显式固定 -serve %s；如需更改监听地址请向 babel service 传入 -serve。\n", listenAddr)
+		fmt.Fprintf(w, cliText(
+			"[Info] 当前环境设置了 BABEL_SERVE_ADDR，但服务单元已在启动参数中显式固定 -serve %s；如需更改监听地址请向 babel service 传入 -serve。\n",
+			"[Info] BABEL_SERVE_ADDR is set in your shell, but the generated service unit pins -serve %s; pass -serve to `babel service` to change it.\n",
+		), listenAddr)
 	}
 }

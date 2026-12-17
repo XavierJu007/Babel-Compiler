@@ -67,6 +67,7 @@ type cliGlobalFlags struct {
 	configPath  string
 	showHelp    bool
 	showVersion bool
+	shortV      bool
 	runUpdate   bool
 }
 
@@ -75,12 +76,19 @@ func isValidLangFlagValue(v string) bool {
 	return strings.HasPrefix(lower, "zh") || strings.HasPrefix(lower, "en")
 }
 
-func isOnlyVersionJSONArgs(rest []string) bool {
-	if len(rest) == 0 {
-		return true
-	}
-	for _, a := range rest {
-		if a != "--json" && a != "-json" {
+func isOnlyVersionTailArgs(rest []string) bool {
+	seenJSON := false
+	for i := 0; i < len(rest); i++ {
+		a := rest[i]
+		switch {
+		case a == "--json" || a == "-json":
+			seenJSON = true
+		case !seenJSON && (a == "--no-color" || a == "-no-color" || a == "--color" || a == "-color"):
+		case !seenJSON && (a == "--lang" || a == "-lang" || a == "--config" || a == "-config"):
+			i++
+		case !seenJSON && (strings.HasPrefix(a, "--lang=") || strings.HasPrefix(a, "-lang=") ||
+			strings.HasPrefix(a, "--config=") || strings.HasPrefix(a, "-config=")):
+		default:
 			return false
 		}
 	}
@@ -147,19 +155,27 @@ func parseLeadingGlobalFlags(args []string) (cliGlobalFlags, []string, error) {
 			gf.configPath = val
 			i++
 		case arg == "-h" || arg == "--help" || arg == "-help":
+			if gf.runUpdate || gf.showVersion {
+				return gf, args[i:], nil
+			}
 			gf.showHelp = true
-			return gf, args[i+1:], nil
+			i++
 		case arg == "-V" || arg == "--version" || arg == "-version":
+			if gf.runUpdate {
+				return gf, args[i:], nil
+			}
 			gf.showVersion = true
-			return gf, args[i+1:], nil
+			i++
 		case arg == "--update" || arg == "-update":
 			gf.runUpdate = true
-			return gf, args[i+1:], nil
+			i++
 		case arg == "-v":
-			// Bare "-v" (or "-v --json") prints version; "-v <text>" / "-v -f ..." stays legacy verify.
-			if isOnlyVersionJSONArgs(args[i+1:]) {
-				gf.showVersion = true
-				return gf, args[i+1:], nil
+			// Bare "-v" (or "-v --json") prints version on TTY/empty stdin;
+			// piped non-empty stdin or "-v <text>" / "-v -f ..." stays legacy verify.
+			if isOnlyVersionTailArgs(args[i+1:]) {
+				gf.shortV = true
+				i++
+				continue
 			}
 			return gf, args[i:], nil
 		default:
@@ -167,6 +183,86 @@ func parseLeadingGlobalFlags(args []string) (cliGlobalFlags, []string, error) {
 		}
 	}
 	return gf, args[i:], nil
+}
+
+var cliKnownSubcommands = []string{
+	"init",
+	"install",
+	"uninstall",
+	"upgrade",
+	"daemon",
+	"status",
+	"serve",
+	"config",
+	"cache",
+	"version",
+	"help",
+	"completion",
+	"wrap",
+	"mcp",
+	"service",
+	"doctor",
+	"analyze",
+	"update",
+	"daemons",
+}
+
+func levenshteinDistance(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	if len(rb) == 0 {
+		return len(ra)
+	}
+	prev := make([]int, len(rb)+1)
+	curr := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		curr[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 0
+			if ra[i-1] != rb[j-1] {
+				cost = 1
+			}
+			del := prev[j] + 1
+			ins := curr[j-1] + 1
+			sub := prev[j-1] + cost
+			best := del
+			if ins < best {
+				best = ins
+			}
+			if sub < best {
+				best = sub
+			}
+			curr[j] = best
+		}
+		prev, curr = curr, prev
+	}
+	return prev[len(rb)]
+}
+
+func suggestKnownSubcommand(token string) string {
+	lower := strings.ToLower(strings.TrimSpace(token))
+	if lower == "" || strings.ContainsAny(lower, " \t\r\n") {
+		return ""
+	}
+	bestCmd := ""
+	bestDist := 3
+	for _, cmd := range cliKnownSubcommands {
+		maxDist := 2
+		if len(cmd) <= 3 {
+			maxDist = 1
+		}
+		d := levenshteinDistance(lower, cmd)
+		if d <= maxDist && d < bestDist {
+			bestDist = d
+			bestCmd = cmd
+		}
+	}
+	return bestCmd
 }
 
 func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.Writer) int {
@@ -199,6 +295,20 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 	if gf.showVersion {
 		return runCLIVersion(rest, stdout, stderr)
 	}
+	if gf.shortV {
+		if !stdinIsTTY && stdin != nil {
+			b, err := io.ReadAll(stdin)
+			if err != nil {
+				return writeCLIError(stderr, stdout, false, fmt.Sprintf("%s: %v", cliText("读取标准输入失败", "failed to read stdin"), err))
+			}
+			if len(strings.TrimSpace(string(b))) > 0 {
+				stdin = bytes.NewReader(b)
+				rest = append([]string{"-v"}, rest...)
+				goto legacyParse
+			}
+		}
+		return runCLIVersion(rest, stdout, stderr)
+	}
 	if gf.runUpdate {
 		return runUpgradeCommand(rest, stdout, stderr)
 	}
@@ -207,7 +317,7 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 		if !stdinIsTTY && stdin != nil {
 			b, err := io.ReadAll(stdin)
 			if err != nil {
-				return writeCLIError(stderr, stdout, false, fmt.Sprintf("读取标准输入失败: %v", err))
+				return writeCLIError(stderr, stdout, false, fmt.Sprintf("%s: %v", cliText("读取标准输入失败", "failed to read stdin"), err))
 			}
 			if len(strings.TrimSpace(string(b))) > 0 {
 				stdin = bytes.NewReader(b)
@@ -255,80 +365,105 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 		return runCLIAnalyze(rest[1:], stdin, stdinIsTTY, stdout, stderr)
 	}
 
+	if !strings.HasPrefix(rest[0], "-") && !strings.ContainsAny(rest[0], " \t\r\n") {
+		suggestion := suggestKnownSubcommand(rest[0])
+		looksLikeSubcmdWithFlags := len(rest) >= 2 && strings.HasPrefix(rest[1], "-")
+		looksLikeSubcmdTypo := len(rest) == 1 && suggestion != ""
+		if looksLikeSubcmdWithFlags || looksLikeSubcmdTypo {
+			fmt.Fprintf(stderr, "[Error] %s: %q\n", cliText("未知命令", "unknown command"), rest[0])
+			if suggestion != "" {
+				fmt.Fprintf(stderr, "%s\n", fmt.Sprintf(cliText("你是不是想输入 '%s'？", "Did you mean '%s'?"), suggestion))
+			}
+			fmt.Fprintln(stderr, cliText("运行 'babel --help' 查看全部可用命令。", "Run 'babel --help' to see available commands."))
+			return 2
+		}
+	}
+
 legacyParse:
 	args = rest
 	fs := flag.NewFlagSet("babel", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	showVersion := fs.Bool("version", false, "显示版本、提交和构建平台后退出")
-	serveAddr := fs.String("serve", "", "指定 Web/API/代理服务地址（默认 127.0.0.1:8080；填 0.0.0.0:18080 或 :18080 可开启局域网访问；也可通过 BABEL_SERVE_ADDR 设置）")
-	lanMode := fs.Bool("lan", false, "快捷开启局域网监听（等同于 -serve 0.0.0.0:<可用端口>，方便无桌面 Linux 或局域网设备打开控制台）")
-	appMode := fs.Bool("app", false, "以桌面应用模式启动并自动打开浏览器")
-	profileName := fs.String("profile", "", "指定使用的已保存配置方案名称")
-	mode := fs.String("m", defaultDialectName, "已弃用，仅兼容旧内置名称；当前固定使用混合表达，无需指定")
-	domains := fs.String("domains", "", "组合领域名称，以逗号分隔 (如 application-security,api-contract)")
-	listDialects := fs.Bool("list-dialects", false, "已弃用，显示唯一固定表达策略并退出")
-	listDomains := fs.Bool("list-domains", false, "列出所有已加载的领域表达库并退出")
-	listProfiles := fs.Bool("list-profiles", false, "列出所有已保存模型配置方案（密钥脱敏）并退出")
-	clearCache := fs.Bool("clear-cache", false, "清空磁盘编译缓存、内存校验缓存与负缓存")
-	proxyStatus := fs.Bool("proxy-status", false, "查询运行中的代理 /healthz 状态与吞吐统计（配合 -serve 指定地址，默认 127.0.0.1:8080）")
-	verify := fs.Bool("v", false, "开启原文与候选的语义对照审计")
-	strictGate := fs.Bool("gate", false, "严格检查：无法通过本次审计时返回错误")
-	noCache := fs.Bool("no-cache", false, "跳过缓存读写，强制重新编译")
-	quiet := fs.Bool("q", false, "静默模式，仅输出纯文本")
-	file := fs.String("f", "", "从文件读取输入")
-	outputPath := fs.String("o", "", "将编译结果或 -json 载荷以无 BOM UTF-8 原子写入指定文件（失败时不写盘）")
-	globPattern := fs.String("glob", "", "批量匹配输入文件（支持 ** 递归），需配合 -out-dir 输出到目标目录")
-	outDir := fs.String("out-dir", "", "配合 -glob 使用的批量输出目录（按相对路径写盘）")
-	showDiff := fs.Bool("diff", false, "在 stderr 输出紧凑行级对照 diff（保持 stdout 纯净供管道复用）")
-	completionShell := fs.String("completion", "", "输出指定 Shell 的命令自动补全脚本并退出：bash | zsh | fish | powershell")
-	apiKey := fs.String("api-key", "", "指定 API Key")
-	baseURL := fs.String("base-url", "", "指定编译/校验请求 URL（以 /v1 或主机根结尾时自动补全 /chat/completions，其它完整路径按原样发送）")
-	model := fs.String("model", "", "指定编译器模型名称")
-	strategy := fs.String("strategy", "auto", "编译策略：auto 自动快路径 | local / local_fast 仅本地无损(<1ms，零 LLM) | deep 强制模型编译")
-	parallelChunks := fs.Bool("parallel-chunks", false, "开启多段落并行分块编译（降低长文耗时）")
-	disableThinking := fs.Bool("disable-thinking", false, "关闭模型思考/推理模式以压低延迟（如 deepseek-flash 发送 thinking.type=disabled）")
-	reasoningEffort := fs.String("reasoning-effort", "", "低推理档位：none | minimal | low（留空继承方案）")
-	tokenEncoding := fs.String("token-encoding", "", "消费文本计数编码：estimate | cl100k_base | o200k_base（留空继承方案）")
-	validationMode := fs.String("validation-mode", "", "验证模式：compare 原文对照 | blind 独立阅读后对照（配合 -v/-gate）")
-	readerName := fs.String("reader-profile", "", "blind 阅读器的已保存方案（显式空值使用编译方案）")
-	auditProfileName := fs.String("audit-profile", "", "语义校验方案名称（显式空值沿用编译方案）")
-	fallbackProfileName := fs.String("fallback-profile", "", "高并发溢出/熔断时的备用编译方案名称（显式空值禁用）")
-	upstreamURL := fs.String("upstream-url", "", "透明代理默认上游基址（配合 -save-config 持久化，或配合 -serve 作为会话覆盖）")
-	upstreamOpenAI := fs.String("upstream-openai", "", "OpenAI (/v1/chat/completions, /v1/responses) 专属上游基址")
-	upstreamAnthropic := fs.String("upstream-anthropic", "", "Anthropic (/v1/messages) 专属上游基址")
-	upstreamGemini := fs.String("upstream-gemini", "", "Gemini (/v1beta/models/*) 专属上游基址")
-	dryRunFlag := fs.Bool("dry-run", false, "开启代理 Dry-Run 观察模式（配合 -serve/-app：仅测算可省 Token，原样转发原文）")
-	compileBudgetFlag := fs.String("compile-budget", "", "代理单请求编译预算，如 5s / 10s / off（配合 -serve/-app 会话覆盖）")
-	asyncWarmupFlag := fs.Bool("async-warmup", true, "开启代理后台异步预热（配合 -serve/-app，可用 -async-warmup=false 关闭）")
-	localFastFlag := fs.Bool("local-fast", true, "开启代理本地无损快路径（配合 -serve/-app，可用 -local-fast=false 关闭）")
-	skipCacheControlFlag := fs.Bool("skip-cache-control", false, "跳过含 cache_control / prompt_cache_key / cachedContent 的上游缓存前缀（-serve 服务端默认开启，可用 -skip-cache-control=false 关闭）")
-	compressDevFlag := fs.Bool("compress-developer", false, "允许代理压缩 developer 角色消息（配合 -serve/-app）")
-	compressToolsFlag := fs.Bool("compress-tool-results", true, "开启代理历史 tool_result <1ms 本地无损瘦身（配合 -serve/-app，可用 -compress-tool-results=false 关闭）")
-	proxyDomainsFlag := fs.String("proxy-domains", "", "代理默认领域（未带 X-Babel-Domains 请求头时生效，如 auto、coding-agent 或 off）")
-	toolResultKeepFlag := fs.Int("tool-result-keep", 2, "代理历史工具输出保留最近未压缩轮次（0..20，配合 -serve/-app）")
-	compInPriceFlag := fs.Float64("compiler-input-price", 0, "编译模型输入单价（USD / 1M tok，配合 -save-config 计算加权 ROI）")
-	compOutPriceFlag := fs.Float64("compiler-output-price", 0, "编译模型输出单价（USD / 1M tok，配合 -save-config）")
-	consInPriceFlag := fs.Float64("consumer-input-price", 0, "下游消费模型输入单价（USD / 1M tok，配合 -save-config）")
-	cacheDiscountFlag := fs.Float64("cache-read-discount", 0, "上游 Prompt Cache 命中折扣系数 [0..1]（配合 -save-config，如 0.9）")
-	jsonOut := fs.Bool("json", false, "以 JSON 格式输出编译、探测、验证、状态或列表结果，便于脚本/CI 消费")
-	probe := fs.Bool("probe", false, "探测当前或指定配置方案的模型连通性与首响延迟后退出")
-	validateCandidate := fs.String("validate-candidate", "", "待验证候选文本文件路径（与位置参数/-f/stdin 中的原文执行独立语义门禁验证，不重新生成）")
-	saveCfg := fs.Bool("save-config", false, "保存当前参数为配置方案")
+	showVersion := fs.Bool("version", false, cliText("显示版本、提交和构建平台后退出", "Show version, commit, and build platform and exit"))
+	serveAddr := fs.String("serve", "", cliText("指定 Web/API/代理服务地址（默认 127.0.0.1:8080；填 0.0.0.0:18080 或 :18080 可开启局域网访问；也可通过 BABEL_SERVE_ADDR 设置）", "Web/API/proxy listen address (default 127.0.0.1:8080; use 0.0.0.0:18080 or :18080 for LAN; also BABEL_SERVE_ADDR)"))
+	lanMode := fs.Bool("lan", false, cliText("快捷开启局域网监听（等同于 -serve 0.0.0.0:<可用端口>，方便无桌面 Linux 或局域网设备打开控制台）", "Listen on LAN (0.0.0.0:<port>) for headless Linux or LAN devices"))
+	appMode := fs.Bool("app", false, cliText("以桌面应用模式启动并自动打开浏览器", "Start in desktop app mode and open browser"))
+	profileName := fs.String("profile", "", cliText("指定使用的已保存配置方案名称", "Saved profile name to use"))
+	mode := fs.String("m", defaultDialectName, cliText("已弃用，仅兼容旧内置名称；当前固定使用混合表达，无需指定", "Deprecated legacy flag; mixed expression is always used"))
+	domains := fs.String("domains", "", cliText("组合领域名称，以逗号分隔 (如 application-security,api-contract)", "Comma-separated domain pack names (e.g. application-security,api-contract)"))
+	listDialects := fs.Bool("list-dialects", false, cliText("已弃用，显示唯一固定表达策略并退出", "Deprecated; print the fixed expression strategy and exit"))
+	listDomains := fs.Bool("list-domains", false, cliText("列出所有已加载的领域表达库并退出", "List all loaded domain packs and exit"))
+	listProfiles := fs.Bool("list-profiles", false, cliText("列出所有已保存模型配置方案（密钥脱敏）并退出", "List all saved model profiles (keys masked) and exit"))
+	clearCache := fs.Bool("clear-cache", false, cliText("清空磁盘编译缓存、内存校验缓存与负缓存", "Clear disk compile cache, validation cache, and negative cache"))
+	proxyStatus := fs.Bool("proxy-status", false, cliText("查询运行中的代理 /healthz 状态与吞吐统计（配合 -serve 指定地址，默认 127.0.0.1:8080）", "Query running proxy /healthz status and metrics (use -serve to target custom addr)"))
+	verify := fs.Bool("v", false, cliText("开启原文与候选的语义对照审计", "Enable semantic comparison audit"))
+	strictGate := fs.Bool("gate", false, cliText("严格检查：无法通过本次审计时返回错误", "Strict gate: return error if semantic audit fails"))
+	noCache := fs.Bool("no-cache", false, cliText("跳过缓存读写，强制重新编译", "Skip cache read/write and force recompile"))
+	quiet := fs.Bool("q", false, cliText("静默模式，仅输出纯文本", "Quiet mode; output compiled text only"))
+	file := fs.String("f", "", cliText("从文件读取输入", "Read input from file"))
+	outputPath := fs.String("o", "", cliText("将编译结果或 -json 载荷以无 BOM UTF-8 原子写入指定文件（失败时不写盘）", "Atomically write compiled output or -json payload as UTF-8 without BOM"))
+	globPattern := fs.String("glob", "", cliText("批量匹配输入文件（支持 ** 递归），需配合 -out-dir 输出到目标目录", "Batch match input files (supports ** recursion); requires -out-dir"))
+	outDir := fs.String("out-dir", "", cliText("配合 -glob 使用的批量输出目录（按相对路径写盘）", "Output directory for -glob batch compilation"))
+	showDiff := fs.Bool("diff", false, cliText("在 stderr 输出紧凑行级对照 diff（保持 stdout 纯净供管道复用）", "Print compact unified line diff to stderr (keeps stdout clean)"))
+	completionShell := fs.String("completion", "", cliText("输出指定 Shell 的命令自动补全脚本并退出：bash | zsh | fish | powershell", "Print shell completion script and exit: bash | zsh | fish | powershell"))
+	apiKey := fs.String("api-key", "", cliText("指定 API Key", "Compiler API key or env:VAR reference"))
+	baseURL := fs.String("base-url", "", cliText("指定编译/校验请求 URL（以 /v1 或主机根结尾时自动补全 /chat/completions，其它完整路径按原样发送）", "Compiler/validator request URL (auto-appends /chat/completions on /v1 or host root)"))
+	model := fs.String("model", "", cliText("指定编译器模型名称", "Compiler model name"))
+	strategy := fs.String("strategy", "auto", cliText("编译策略：auto 自动快路径 | local / local_fast 仅本地无损(<1ms，零 LLM) | deep 强制模型编译", "Compile strategy: auto | local / local_fast (<1ms zero-LLM) | deep"))
+	parallelChunks := fs.Bool("parallel-chunks", false, cliText("开启多段落并行分块编译（降低长文耗时）", "Enable parallel chunked compilation for long inputs"))
+	disableThinking := fs.Bool("disable-thinking", false, cliText("关闭模型思考/推理模式以压低延迟（如 deepseek-flash 发送 thinking.type=disabled）", "Disable model thinking/reasoning to reduce latency"))
+	reasoningEffort := fs.String("reasoning-effort", "", cliText("低推理档位：none | minimal | low（留空继承方案）", "Low reasoning effort: none | minimal | low (blank inherits profile)"))
+	tokenEncoding := fs.String("token-encoding", "", cliText("消费文本计数编码：estimate | cl100k_base | o200k_base（留空继承方案）", "Token counting encoding: estimate | cl100k_base | o200k_base"))
+	validationMode := fs.String("validation-mode", "", cliText("验证模式：compare 原文对照 | blind 独立阅读后对照（配合 -v/-gate）", "Validation mode: compare | blind (with -v/-gate)"))
+	readerName := fs.String("reader-profile", "", cliText("blind 阅读器的已保存方案（显式空值使用编译方案）", "Saved profile for blind reader (empty uses compile profile)"))
+	auditProfileName := fs.String("audit-profile", "", cliText("语义校验方案名称（显式空值沿用编译方案）", "Saved profile for semantic audit (empty uses compile profile)"))
+	fallbackProfileName := fs.String("fallback-profile", "", cliText("高并发溢出/熔断时的备用编译方案名称（显式空值禁用）", "Fallback compiler profile on overflow/circuit open (empty disables)"))
+	upstreamURL := fs.String("upstream-url", "", cliText("透明代理默认上游基址（配合 -save-config 持久化，或配合 -serve 作为会话覆盖）", "Default transparent proxy upstream base URL"))
+	upstreamOpenAI := fs.String("upstream-openai", "", cliText("OpenAI (/v1/chat/completions, /v1/responses) 专属上游基址", "OpenAI (/v1/chat/completions, /v1/responses) upstream base URL"))
+	upstreamAnthropic := fs.String("upstream-anthropic", "", cliText("Anthropic (/v1/messages) 专属上游基址", "Anthropic (/v1/messages) upstream base URL"))
+	upstreamGemini := fs.String("upstream-gemini", "", cliText("Gemini (/v1beta/models/*) 专属上游基址", "Gemini (/v1beta/models/*) upstream base URL"))
+	dryRunFlag := fs.Bool("dry-run", false, cliText("开启代理 Dry-Run 观察模式（配合 -serve/-app：仅测算可省 Token，原样转发原文）", "Enable proxy Dry-Run observation mode (forward unchanged, measure savings)"))
+	compileBudgetFlag := fs.String("compile-budget", "", cliText("代理单请求编译预算，如 5s / 10s / off（配合 -serve/-app 会话覆盖）", "Per-request proxy compile budget, e.g. 5s / 10s / off"))
+	asyncWarmupFlag := fs.Bool("async-warmup", true, cliText("开启代理后台异步预热（配合 -serve/-app，可用 -async-warmup=false 关闭）", "Enable background async warmup (-async-warmup=false to disable)"))
+	localFastFlag := fs.Bool("local-fast", true, cliText("开启代理本地无损快路径（配合 -serve/-app，可用 -local-fast=false 关闭）", "Enable local lossless fast path (-local-fast=false to disable)"))
+	skipCacheControlFlag := fs.Bool("skip-cache-control", false, cliText("跳过含 cache_control / prompt_cache_key / cachedContent 的上游缓存前缀（-serve 服务端默认开启，可用 -skip-cache-control=false 关闭）", "Protect upstream cache prefixes (cache_control / prompt_cache_key / cachedContent)"))
+	compressDevFlag := fs.Bool("compress-developer", false, cliText("允许代理压缩 developer 角色消息（配合 -serve/-app）", "Allow proxy compression of developer-role messages"))
+	compressToolsFlag := fs.Bool("compress-tool-results", true, cliText("开启代理历史 tool_result <1ms 本地无损瘦身（配合 -serve/-app，可用 -compress-tool-results=false 关闭）", "Enable <1ms local compaction of historical tool results"))
+	proxyDomainsFlag := fs.String("proxy-domains", "", cliText("代理默认领域（未带 X-Babel-Domains 请求头时生效，如 auto、coding-agent 或 off）", "Default proxy domains when X-Babel-Domains header is absent (auto, coding-agent, off)"))
+	toolResultKeepFlag := fs.Int("tool-result-keep", 2, cliText("代理历史工具输出保留最近未压缩轮次（0..20，配合 -serve/-app）", "Recent tool-result turns to keep uncompressed (0..20)"))
+	compInPriceFlag := fs.Float64("compiler-input-price", 0, cliText("编译模型输入单价（USD / 1M tok，配合 -save-config 计算加权 ROI）", "Compiler input price (USD / 1M tokens) for ROI accounting"))
+	compOutPriceFlag := fs.Float64("compiler-output-price", 0, cliText("编译模型输出单价（USD / 1M tok，配合 -save-config）", "Compiler output price (USD / 1M tokens)"))
+	consInPriceFlag := fs.Float64("consumer-input-price", 0, cliText("下游消费模型输入单价（USD / 1M tok，配合 -save-config）", "Consumer input price (USD / 1M tokens)"))
+	cacheDiscountFlag := fs.Float64("cache-read-discount", 0, cliText("上游 Prompt Cache 命中折扣系数 [0..1]（配合 -save-config，如 0.9）", "Upstream prompt-cache read discount factor [0..1] (e.g. 0.9)"))
+	jsonOut := fs.Bool("json", false, cliText("以 JSON 格式输出编译、探测、验证、状态或列表结果，便于脚本/CI 消费", "Output structured JSON for scripts/CI"))
+	probe := fs.Bool("probe", false, cliText("探测当前或指定配置方案的模型连通性与首响延迟后退出", "Probe compiler model connectivity and latency and exit"))
+	validateCandidate := fs.String("validate-candidate", "", cliText("待验证候选文本文件路径（与位置参数/-f/stdin 中的原文执行独立语义门禁验证，不重新生成）", "Candidate file to validate against original input without recompiling"))
+	saveCfg := fs.Bool("save-config", false, cliText("保存当前参数为配置方案", "Save current flags as a config profile"))
 
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "用法: babel [参数] [文本]  |  babel wrap [代理参数] -- <命令> [参数...]  |  babel mcp [-profile 方案]  |  babel service <print|install|uninstall>  |  babel doctor [-probe]  |  babel analyze [-f 文件]\n\n常用工作流:\n")
-		fmt.Fprintf(stderr, "  babel wrap -- claude                               自动拉起/复用透明代理并启动 Claude Code/Codex/Gemini CLI\n")
-		fmt.Fprintf(stderr, "  babel mcp [-profile P] [-strategy auto|local|local_fast|deep] 以 stdio JSON-RPC 2.0 MCP Server 模式暴露编译/验证/分析/状态工具\n")
-		fmt.Fprintf(stderr, "  babel service print|install|uninstall              生成或安装本机环回用户级后台服务单元\n")
-		fmt.Fprintf(stderr, "  babel doctor [-serve addr] [-probe] [-json]        只读体检配置、env:KEY 凭据、思考开关、缓存与代理状态\n")
-		fmt.Fprintf(stderr, "  babel analyze [-f 文件|-glob 模式] [-json]          零 LLM/零密钥诊断 Token 构成、本地压缩潜力与推荐领域\n")
-		fmt.Fprintf(stderr, "  babel -f prompt.md -gate -o prompt.babel.txt      默认 auto 策略编译并严格校验，原子写盘\n")
-		fmt.Fprintf(stderr, "  babel -glob 'prompts/**/*.md' -out-dir dist -gate  递归批量编译目录并在任一失败时退出非零\n")
-		fmt.Fprintf(stderr, "  babel -serve 127.0.0.1:8080 -profile myprof -dry-run  启动透明代理（会话覆盖配置，观察模式）\n")
-		fmt.Fprintf(stderr, "  babel -proxy-status -serve 127.0.0.1:8080          查看代理实时健康状态、SLA 与 ROI 账本\n")
-		fmt.Fprintf(stderr, "  babel -list-profiles [-json]                       列出所有已保存模型方案（支持 env:VAR 密钥引用）\n")
-		fmt.Fprintf(stderr, "  babel -clear-cache                                 清空运行期磁盘与内存缓存\n\n全部参数:\n")
+		fmt.Fprint(stderr, cliText(
+			"用法: babel [参数] [文本]  |  babel wrap [代理参数] -- <命令> [参数...]  |  babel mcp [-profile 方案]  |  babel service <print|install|uninstall>  |  babel doctor [-probe]  |  babel analyze [-f 文件]\n\n常用工作流:\n"+
+				"  babel wrap -- claude                               自动拉起/复用透明代理并启动 Claude Code/Codex/Gemini CLI\n"+
+				"  babel mcp [-profile P] [-strategy auto|local|local_fast|deep] 以 stdio JSON-RPC 2.0 MCP Server 模式暴露编译/验证/分析/状态工具\n"+
+				"  babel service print|install|uninstall              生成或安装本机环回用户级后台服务单元\n"+
+				"  babel doctor [-serve addr] [-probe] [-json]        只读体检配置、env:KEY 凭据、思考开关、缓存与代理状态\n"+
+				"  babel analyze [-f 文件|-glob 模式] [-json]          零 LLM/零密钥诊断 Token 构成、本地压缩潜力与推荐领域\n"+
+				"  babel -f prompt.md -gate -o prompt.babel.txt      默认 auto 策略编译并严格校验，原子写盘\n"+
+				"  babel -glob 'prompts/**/*.md' -out-dir dist -gate  递归批量编译目录并在任一失败时退出非零\n"+
+				"  babel -serve 127.0.0.1:8080 -profile myprof -dry-run  启动透明代理（会话覆盖配置，观察模式）\n"+
+				"  babel -proxy-status -serve 127.0.0.1:8080          查看代理实时健康状态、SLA 与 ROI 账本\n"+
+				"  babel -list-profiles [-json]                       列出所有已保存模型方案（支持 env:VAR 密钥引用）\n"+
+				"  babel -clear-cache                                 清空运行期磁盘与内存缓存\n\n全部参数:\n",
+			"Usage: babel [flags] [text]  |  babel <command> [args]\n\nCommon workflows:\n"+
+				"  babel init                                         Interactive or --yes setup wizard\n"+
+				"  babel serve [host:port] [--dry-run]                Start local transparent proxy & Web console\n"+
+				"  babel wrap -- claude                               Reuse or launch proxy and run Claude/Codex/Gemini CLI\n"+
+				"  babel status [--json]                              Inspect running proxy status, metrics & ROI\n"+
+				"  babel doctor [-serve addr] [-probe] [-json]        Read-only health check for config, keys, cache & proxy\n"+
+				"  babel analyze [-f file|-glob pattern] [-json]      Zero-LLM token composition & local compression analysis\n"+
+				"  babel -f prompt.md -gate -o prompt.babel.txt      Compile with auto strategy, strict gate & atomic write\n"+
+				"  babel -glob 'prompts/**/*.md' -out-dir dist -gate  Batch compile directory recursively\n\nRun 'babel --help' for all subcommands.\n\nLegacy compile flags:\n",
+		))
 		fs.PrintDefaults()
 	}
 
@@ -446,7 +581,7 @@ legacyParse:
 	})
 
 	if domainLoadErr != nil && !*quiet && !*jsonOut {
-		fmt.Fprintf(stderr, "[领域加载] %v\n", domainLoadErr)
+		fmt.Fprintf(stderr, "[%s] %v\n", cliText("领域加载", "domains"), domainLoadErr)
 	}
 
 	if *listDomains {
@@ -456,7 +591,7 @@ legacyParse:
 			return 0
 		}
 		for _, d := range domainsList {
-			fmt.Fprintf(stdout, "%-22s | %-20s | %d 词条 | [%s] %s\n", d.Name, d.Label, len(d.Entries), d.Source, d.FilePath)
+			fmt.Fprintf(stdout, "%-22s | %-20s | %d %s | [%s] %s\n", d.Name, d.Label, len(d.Entries), cliText("词条", "entries"), d.Source, d.FilePath)
 		}
 		return 0
 	}
@@ -526,12 +661,12 @@ legacyParse:
 				return 0
 			}
 			if !*quiet {
-				fmt.Fprintf(stdout, "[+] 已清空 %d 条运行缓存（%s）\n", cleared, cacheFilePath())
+				fmt.Fprintf(stdout, cliText("[+] 已清空 %d 条运行缓存（%s）\n", "[+] Cleared %d runtime cache entries (%s)\n"), cleared, cacheFilePath())
 			}
 			return 0
 		}
 		if !*quiet && !*jsonOut {
-			fmt.Fprintf(stderr, "[+] 已清空 %d 条运行缓存（%s）\n", cleared, cacheFilePath())
+			fmt.Fprintf(stderr, cliText("[+] 已清空 %d 条运行缓存（%s）\n", "[+] Cleared %d runtime cache entries (%s)\n"), cleared, cacheFilePath())
 		}
 	}
 
@@ -620,7 +755,7 @@ legacyParse:
 
 	if strings.TrimSpace(*validateCandidate) != "" {
 		if !hasInput {
-			return writeCLIError(stderr, stdout, *jsonOut, "请通过位置参数、-f 文件或标准输入提供待验证原文")
+			return writeCLIError(stderr, stdout, *jsonOut, cliText("请通过位置参数、-f 文件或标准输入提供待验证原文", "provide original text via positional args, -f file, or stdin"))
 		}
 		return runCLIValidateCandidate(input, *validateCandidate, CompileReq{
 			Text:                input,
@@ -640,7 +775,7 @@ legacyParse:
 
 	if !hasInput {
 		if *jsonOut || strategyProvided || *verify || *strictGate || *parallelChunks || strings.TrimSpace(*outputPath) != "" {
-			return writeCLIError(stderr, stdout, *jsonOut, "请通过位置参数、-f 文件或标准输入提供编译文本")
+			return writeCLIError(stderr, stdout, *jsonOut, cliText("请通过位置参数、-f 文件或标准输入提供编译文本", "provide input text via positional args, -f file, or stdin"))
 		}
 		printRootHelp(stdout, stderr)
 		return 0
@@ -693,10 +828,10 @@ legacyParse:
 				meta = fmt.Sprintf("%s | %s | %dms", res.Dialect, res.Strategy, res.ElapsedMs)
 			}
 			if res.Stats.CompressionRatio != "" {
-				fmt.Fprintf(stderr, "--- 计量 [%s]: %s ---\n", meta, res.Stats.CompressionRatio)
+				fmt.Fprintf(stderr, "--- %s [%s]: %s ---\n", cliText("计量", "Metrics"), meta, res.Stats.CompressionRatio)
 			}
 			if res.Audit != "" {
-				fmt.Fprintf(stderr, "--- 门禁: %s ---\n", res.Audit)
+				fmt.Fprintf(stderr, "--- %s: %s ---\n", cliText("门禁", "Gate"), res.Audit)
 			}
 		}
 		return 1
@@ -708,17 +843,17 @@ legacyParse:
 		if *jsonOut {
 			var buf bytes.Buffer
 			if encErr := writeCLIJSON(&buf, res); encErr != nil {
-				return writeCLIError(stderr, stdout, *jsonOut, fmt.Sprintf("序列化 JSON 失败: %v", encErr))
+				return writeCLIError(stderr, stdout, *jsonOut, fmt.Sprintf("%s: %v", cliText("序列化 JSON 失败", "failed to marshal JSON"), encErr))
 			}
 			outBytes = buf.Bytes()
 		} else {
 			outBytes = []byte(res.Compiled)
 		}
 		if writeErr := writeCLIOutputFile(outTarget, outBytes); writeErr != nil {
-			return writeCLIError(stderr, stdout, *jsonOut, fmt.Sprintf("写入输出文件失败: %v", writeErr))
+			return writeCLIError(stderr, stdout, *jsonOut, fmt.Sprintf("%s: %v", cliText("写入输出文件失败", "failed to write output file"), writeErr))
 		}
 		if !*quiet && !*jsonOut {
-			fmt.Fprintf(stderr, "[+] 编译结果已写入 %s\n", outTarget)
+			fmt.Fprintf(stderr, cliText("[+] 编译结果已写入 %s\n", "[+] Compiled output written to %s\n"), outTarget)
 		}
 	} else {
 		if *jsonOut {
@@ -745,9 +880,9 @@ legacyParse:
 		if res.Strategy != "" {
 			meta = fmt.Sprintf("%s | %s | %dms", res.Dialect, res.Strategy, res.ElapsedMs)
 		}
-		fmt.Fprintf(stderr, "\n--- 计量 [%s]: %s [Cache: %s] ---\n", meta, res.Stats.CompressionRatio, cacheTag)
+		fmt.Fprintf(stderr, "\n--- %s [%s]: %s [Cache: %s] ---\n", cliText("计量", "Metrics"), meta, res.Stats.CompressionRatio, cacheTag)
 		if res.Audit != "" {
-			fmt.Fprintf(stderr, "--- 门禁: %s ---\n", res.Audit)
+			fmt.Fprintf(stderr, "--- %s: %s ---\n", cliText("门禁", "Gate"), res.Audit)
 		}
 	}
 	return 0
@@ -784,14 +919,14 @@ func readCLIInput(args []string, filePath string, stdin io.Reader, stdinIsTTY bo
 	if filePath != "" {
 		b, err := readBoundedRegularFile(filePath, maxCLIGlobFileBytes)
 		if err != nil {
-			return "", true, fmt.Errorf("读取文件失败: %w", err)
+			return "", true, fmt.Errorf("%s: %w", cliText("读取文件失败", "failed to read file"), err)
 		}
 		return string(b), true, nil
 	}
 	if !stdinIsTTY && stdin != nil {
 		b, err := io.ReadAll(stdin)
 		if err != nil {
-			return "", true, fmt.Errorf("读取标准输入失败: %w", err)
+			return "", true, fmt.Errorf("%s: %w", cliText("读取标准输入失败", "failed to read stdin"), err)
 		}
 		return string(b), true, nil
 	}
@@ -801,7 +936,7 @@ func readCLIInput(args []string, filePath string, stdin io.Reader, stdinIsTTY bo
 func saveCLIConfig(opts cliSaveConfigOpts, stdout, stderr io.Writer) int {
 	cfg, err := loadConfigForWrite()
 	if err != nil {
-		return writeCLIError(stderr, stdout, opts.jsonOut, fmt.Sprintf("保存失败: %v", err))
+		return writeCLIError(stderr, stdout, opts.jsonOut, fmt.Sprintf("%s: %v", cliText("保存失败", "save failed"), err))
 	}
 	name := strings.TrimSpace(opts.profileName)
 	if name == "" {
@@ -814,7 +949,7 @@ func saveCLIConfig(opts cliSaveConfigOpts, stdout, stderr io.Writer) int {
 	p.Name = name
 	updated, err := applyCompilerCredentials(p, opts.baseURL, opts.apiKey)
 	if err != nil {
-		fmt.Fprintf(stderr, "[Error] 保存失败: %v\n", err)
+		fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("保存失败", "save failed"), err)
 		return 1
 	}
 	p = updated
@@ -856,7 +991,7 @@ func saveCLIConfig(opts cliSaveConfigOpts, stdout, stderr io.Writer) int {
 	for _, rawUp := range upstreamsToValidate {
 		if rawUp != "" {
 			if err := validateOutboundURL(rawUp); err != nil {
-				fmt.Fprintf(stderr, "[Error] 协议上游地址无效: %v\n", err)
+				fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("协议上游地址无效", "invalid upstream URL"), err)
 				return 1
 			}
 		}
@@ -911,30 +1046,30 @@ func saveCLIConfig(opts cliSaveConfigOpts, stdout, stderr io.Writer) int {
 	}
 	if p.ReaderProfile != "" {
 		if _, exists := cfg.Profiles[p.ReaderProfile]; !exists {
-			fmt.Fprintf(stderr, "阅读器配置方案不存在: %s\n", p.ReaderProfile)
+			fmt.Fprintf(stderr, "%s: %s\n", cliText("阅读器配置方案不存在", "reader profile not found"), p.ReaderProfile)
 			return 1
 		}
 	}
 	if p.AuditProfile != "" {
 		if _, exists := cfg.Profiles[p.AuditProfile]; !exists {
-			fmt.Fprintf(stderr, "校验配置方案不存在: %s\n", p.AuditProfile)
+			fmt.Fprintf(stderr, "%s: %s\n", cliText("校验配置方案不存在", "audit profile not found"), p.AuditProfile)
 			return 1
 		}
 	}
 	if p.FallbackProfile != "" {
 		if _, exists := cfg.Profiles[p.FallbackProfile]; !exists {
-			fmt.Fprintf(stderr, "备用编译方案不存在: %s\n", p.FallbackProfile)
+			fmt.Fprintf(stderr, "%s: %s\n", cliText("备用编译方案不存在", "fallback profile not found"), p.FallbackProfile)
 			return 1
 		}
 	}
 	cfg.Profiles[name] = p
 	cfg.ActiveProfile = name
 	if err := writeConfigFile(cfg); err != nil {
-		fmt.Fprintf(stderr, "[Error] 保存失败: %v\n", err)
+		fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("保存失败", "save failed"), err)
 		return 1
 	}
 	if !opts.quiet && !opts.jsonOut {
-		fmt.Fprintf(stderr, "[+] 配置方案 [%s] 已保存至 %s\n", name, configPath())
+		fmt.Fprintf(stderr, cliText("[+] 配置方案 [%s] 已保存至 %s\n", "[+] Profile [%s] saved to %s\n"), name, configPath())
 	}
 	return 0
 }
@@ -961,28 +1096,28 @@ func runCLIProbe(req CompileReq, quiet, jsonOut bool, stdout, stderr io.Writer) 
 	if probeRes.OK {
 		fmt.Fprintf(stdout, "[OK] %s (%dms | %s | %s)\n", probeRes.Detail, probeRes.LatencyMS, firstNonEmpty(probeRes.ProviderModel, probeRes.Model), probeRes.TargetURL)
 		if probeRes.LatencyMS > 2000 && !p.DisableThinking && !quiet {
-			fmt.Fprintln(stderr, "提示: 首响超过 2000ms，可尝试开启 -disable-thinking 以压低思考延迟")
+			fmt.Fprintln(stderr, cliText("提示: 首响超过 2000ms，可尝试开启 -disable-thinking 以压低思考延迟", "Hint: first response exceeded 2000ms; consider enabling -disable-thinking to reduce reasoning latency"))
 		}
 		return 0
 	}
 	fmt.Fprintf(stderr, "[FAIL] %s (%dms | %s)\n", probeRes.Detail, probeRes.LatencyMS, probeRes.TargetURL)
 	if probeRes.Hint != "" {
-		fmt.Fprintf(stderr, "提示: %s\n", probeRes.Hint)
+		fmt.Fprintf(stderr, "%s: %s\n", cliText("提示", "Hint"), probeRes.Hint)
 	}
 	return 1
 }
 
 func runCLIValidateCandidate(orig, candidatePath string, req CompileReq, jsonOut bool, stdout, stderr io.Writer) int {
 	if strings.TrimSpace(orig) == "" || !utf8.ValidString(orig) {
-		return writeCLIError(stderr, stdout, jsonOut, "原文必须是非空 UTF-8 文本")
+		return writeCLIError(stderr, stdout, jsonOut, cliText("原文必须是非空 UTF-8 文本", "original text must be non-empty UTF-8"))
 	}
 	candBytes, err := readBoundedRegularFile(candidatePath, maxCLIGlobFileBytes)
 	if err != nil {
-		return writeCLIError(stderr, stdout, jsonOut, fmt.Sprintf("读取候选文件失败: %v", err))
+		return writeCLIError(stderr, stdout, jsonOut, fmt.Sprintf("%s: %v", cliText("读取候选文件失败", "failed to read candidate file"), err))
 	}
 	candidate := string(candBytes)
 	if strings.TrimSpace(candidate) == "" || !utf8.ValidString(candidate) {
-		return writeCLIError(stderr, stdout, jsonOut, "候选文本必须是非空 UTF-8 文本")
+		return writeCLIError(stderr, stdout, jsonOut, cliText("候选文本必须是非空 UTF-8 文本", "candidate text must be non-empty UTF-8"))
 	}
 	cfg := loadConfig()
 	p, err := resolveCompileProfile(cfg, req)
@@ -1107,17 +1242,17 @@ func runCLIListProfiles(jsonOut bool, stdout io.Writer) int {
 		})
 		return 0
 	}
-	fmt.Fprintf(stdout, "配置文件: %s (当前激活: %s)\n", configPath(), cfg.ActiveProfile)
+	fmt.Fprintf(stdout, cliText("配置文件: %s (当前激活: %s)\n", "Config file: %s (active: %s)\n"), configPath(), cfg.ActiveProfile)
 	for _, it := range items {
 		marker := " "
 		if it.Active {
 			marker = "*"
 		}
-		keyLabel := "(未设置)"
+		keyLabel := cliText("(未设置)", "(unset)")
 		if it.HasAPIKey {
 			keyLabel = it.APIKeyMasked
 		}
-		upstreamLabel := "(同 compiler base_url)"
+		upstreamLabel := cliText("(未设共享默认，按协议上游路由)", "(no shared default; uses per-protocol upstreams)")
 		if it.UpstreamURL != "" {
 			upstreamLabel = it.UpstreamURL
 		}
@@ -1168,17 +1303,17 @@ func runCLIProxyStatus(serveAddr string, jsonOut bool, stdout, stderr io.Writer)
 			})
 			return 1
 		}
-		fmt.Fprintf(stderr, "[OFFLINE] 代理未在 %s 运行: %v\n", targetURL, err)
+		fmt.Fprintf(stderr, cliText("[OFFLINE] 代理未在 %s 运行: %v\n", "[OFFLINE] Proxy is not running at %s: %v\n"), targetURL, err)
 		return 1
 	}
 	defer resp.Body.Close()
 
 	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if readErr != nil {
-		return writeCLIError(stderr, stdout, jsonOut, fmt.Sprintf("读取 /healthz 响应失败: %v", readErr))
+		return writeCLIError(stderr, stdout, jsonOut, fmt.Sprintf("%s: %v", cliText("读取 /healthz 响应失败", "failed to read /healthz response"), readErr))
 	}
 	if resp.StatusCode != http.StatusOK {
-		return writeCLIError(stderr, stdout, jsonOut, fmt.Sprintf("健康检查返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes))))
+		return writeCLIError(stderr, stdout, jsonOut, fmt.Sprintf(cliText("健康检查返回 HTTP %d: %s", "health check returned HTTP %d: %s"), resp.StatusCode, strings.TrimSpace(string(bodyBytes))))
 	}
 	if jsonOut {
 		var raw map[string]any
@@ -1260,7 +1395,7 @@ func runCLIProxyStatus(serveAddr string, jsonOut bool, stdout, stderr io.Writer)
 		} `json:"breakdown"`
 	}
 	if err := json.Unmarshal(bodyBytes, &status); err != nil {
-		return writeCLIError(stderr, stdout, jsonOut, fmt.Sprintf("解析 /healthz JSON 失败: %v", err))
+		return writeCLIError(stderr, stdout, jsonOut, fmt.Sprintf("%s: %v", cliText("解析 /healthz JSON 失败", "failed to parse /healthz JSON"), err))
 	}
 
 	samples := status.Metrics["compile_samples_total"]
@@ -1277,36 +1412,40 @@ func runCLIProxyStatus(serveAddr string, jsonOut bool, stdout, stderr io.Writer)
 	}
 	upstreamDisplay := status.Profile.UpstreamURL
 	if upstreamDisplay == "" {
-		upstreamDisplay = "(默认沿用编译器 base_url)"
+		upstreamDisplay = cliText("(未设共享默认，按协议上游路由)", "(no shared default; uses per-protocol upstreams)")
 	}
 
-	fmt.Fprintf(stdout, "[OK] Babel 代理运行中: http://%s (%s / %s)\n", dialAddr, status.Status, firstNonEmpty(status.Version, "dev"))
+	fmt.Fprintf(stdout, cliText("[OK] Babel 代理运行中: http://%s (%s / %s)\n", "[OK] Babel proxy running: http://%s (%s / %s)\n"), dialAddr, status.Status, firstNonEmpty(status.Version, "dev"))
 	if status.Listen.Mode == "lan" {
 		if len(status.Listen.LANURLs) > 0 {
-			fmt.Fprintf(stdout, "  局域网地址: %s (监听 %s)\n", strings.Join(status.Listen.LANURLs, " · "), status.Listen.Addr)
+			fmt.Fprintf(stdout, cliText("  局域网地址: %s (监听 %s)\n", "  LAN URLs: %s (listening %s)\n"), strings.Join(status.Listen.LANURLs, " · "), status.Listen.Addr)
 		} else if status.Listen.Addr != "" {
-			fmt.Fprintf(stdout, "  监听模式: lan (%s)\n", status.Listen.Addr)
+			fmt.Fprintf(stdout, cliText("  监听模式: lan (%s)\n", "  Listen mode: lan (%s)\n"), status.Listen.Addr)
 		}
 	}
 	if status.Profile.Name != "" || status.Profile.Model != "" {
-		fmt.Fprintf(stdout, "  生效方案: %s | model=%s | disable_thinking=%t | encoding=%s\n",
+		fmt.Fprintf(stdout, cliText("  生效方案: %s | model=%s | disable_thinking=%t | encoding=%s\n", "  Profile: %s | model=%s | disable_thinking=%t | encoding=%s\n"),
 			firstNonEmpty(status.Profile.Name, "default"), status.Profile.Model, status.Profile.DisableThinking, status.Profile.TokenEncoding)
-		fmt.Fprintf(stdout, "  代理上游: %s\n", upstreamDisplay)
+		fmt.Fprintf(stdout, cliText("  代理上游: %s\n", "  Upstream: %s\n"), upstreamDisplay)
 		if status.Profile.UpstreamOpenAI != "" || status.Profile.UpstreamAnthropic != "" || status.Profile.UpstreamGemini != "" {
-			fmt.Fprintf(stdout, "  协议路由: openai=%s | anthropic=%s | gemini=%s\n",
-				firstNonEmpty(status.Profile.UpstreamOpenAI, "(默认)"),
-				firstNonEmpty(status.Profile.UpstreamAnthropic, "(默认)"),
-				firstNonEmpty(status.Profile.UpstreamGemini, "(默认)"))
+			defLabel := cliText("(默认)", "(default)")
+			fmt.Fprintf(stdout, cliText("  协议路由: openai=%s | anthropic=%s | gemini=%s\n", "  Protocol routes: openai=%s | anthropic=%s | gemini=%s\n"),
+				firstNonEmpty(status.Profile.UpstreamOpenAI, defLabel),
+				firstNonEmpty(status.Profile.UpstreamAnthropic, defLabel),
+				firstNonEmpty(status.Profile.UpstreamGemini, defLabel))
 		}
 	}
-	fmt.Fprintf(stdout, "  熔断/并发: %s (%d/%d) | 并发 %d/%d | 缓存 %d 条 (%d B)\n",
+	fmt.Fprintf(stdout, cliText("  熔断/并发: %s (%d/%d) | 并发 %d/%d | 缓存 %d 条 (%d B)\n", "  Circuit/Conc: %s (%d/%d) | in_flight %d/%d | cache %d entries (%d B)\n"),
 		status.Circuit.State, status.Circuit.Failures, status.Circuit.Threshold,
 		status.Concurrency.InFlight, status.Concurrency.Limit,
 		status.Cache.Entries, status.Cache.Bytes)
-	fmt.Fprintf(stdout, "  编译延迟: P50=%dms | P95=%dms | Max=%dms | <=2s达标=%.1f%% (%d/%d)\n",
+	fmt.Fprintf(stdout, cliText("  编译延迟: P50=%dms | P95=%dms | Max=%dms | <=2s达标=%.1f%% (%d/%d)\n", "  Compile latency: P50=%dms | P95=%dms | Max=%dms | <=2s=%.1f%% (%d/%d)\n"),
 		status.Metrics["compile_ms_p50"], status.Metrics["compile_ms_p95"], status.Metrics["compile_ms_max"],
 		slaPct, under2s, samples)
-	fmt.Fprintf(stdout, "  代理吞吐: 请求=%d | 采用=%d (实省 %d/%d tok, -%.1f%%) | Dry-Run命中=%d (预省 %d) | 缓存命中=%d (块命中=%d) | 前缀保护=%d | 上游错误=%d\n",
+	fmt.Fprintf(stdout, cliText(
+		"  代理吞吐: 请求=%d | 采用=%d (实省 %d/%d tok, -%.1f%%) | Dry-Run命中=%d (预省 %d) | 缓存命中=%d (块命中=%d) | 前缀保护=%d | 上游错误=%d\n",
+		"  Proxy metrics: reqs=%d | adopted=%d (saved %d/%d tok, -%.1f%%) | dry_run_hits=%d (est %d) | cache_hits=%d (chunk=%d) | prefix_protected=%d | upstream_errors=%d\n",
+	),
 		status.Metrics["requests_total"], status.Metrics["adopted_total"],
 		savedTok, origTok, savedPct,
 		status.Metrics["dry_run_would_adopt_total"], status.Metrics["dry_run_potential_saved_tokens_total"],
@@ -1319,9 +1458,12 @@ func runCLIProxyStatus(serveAddr string, jsonOut bool, stdout, stderr io.Writer)
 		}
 	}
 	if len(roleParts) > 0 {
-		fmt.Fprintf(stdout, "  分角色节省: %s\n", strings.Join(roleParts, " | "))
+		fmt.Fprintf(stdout, cliText("  分角色节省: %s\n", "  Role savings: %s\n"), strings.Join(roleParts, " | "))
 	}
-	fmt.Fprintf(stdout, "  ROI 账本: 编译消耗=%d tok (%d 次) | 净节省=%+d tok (已回本=%t) | 上游输入=%d tok (缓存读=%d, 缓存写=%d)\n",
+	fmt.Fprintf(stdout, cliText(
+		"  ROI 账本: 编译消耗=%d tok (%d 次) | 净节省=%+d tok (已回本=%t) | 上游输入=%d tok (缓存读=%d, 缓存写=%d)\n",
+		"  ROI ledger: compiler=%d tok (%d calls) | net_saved=%+d tok (break_even=%t) | upstream_prompt=%d tok (cache_read=%d, cache_write=%d)\n",
+	),
 		status.ROI.CompilerTotalTokens, status.ROI.CompilerCalls,
 		status.ROI.NetSavedTokens, status.ROI.BreakEvenReached,
 		status.ROI.UpstreamPromptTokens, status.ROI.UpstreamCachedTokens, status.ROI.UpstreamCacheCreationTokens)
@@ -1330,12 +1472,18 @@ func runCLIProxyStatus(serveAddr string, jsonOut bool, stdout, stderr io.Writer)
 		if status.ROI.ROIMultiple != nil {
 			multText = fmt.Sprintf("%.2fx", *status.ROI.ROIMultiple)
 		}
-		fmt.Fprintf(stdout, "  美元 ROI: 编译成本=$%.6f | 消费毛省=$%.6f | 缓存折省=$%.6f | 净省=$%+.6f (倍数=%s, 回本=%t)\n",
+		fmt.Fprintf(stdout, cliText(
+			"  美元 ROI: 编译成本=$%.6f | 消费毛省=$%.6f | 缓存折省=$%.6f | 净省=$%+.6f (倍数=%s, 回本=%t)\n",
+			"  USD ROI: compiler=$%.6f | gross_saved=$%.6f | cache_saved=$%.6f | net=$%+.6f (multiple=%s, break_even=%t)\n",
+		),
 			status.ROI.CompilerCostUSD, status.ROI.ConsumerGrossSavedUSD,
 			status.ROI.UpstreamCacheSavedUSD, status.ROI.NetSavedUSD,
 			multText, status.ROI.CostBreakEvenReached)
 	}
-	fmt.Fprintf(stdout, "  当前策略: dry_run=%t | budget=%s | async_warmup=%t | local_fast=%t | skip_cache_control=%t | compress_dev=%t | compress_tools=%t\n",
+	fmt.Fprintf(stdout, cliText(
+		"  当前策略: dry_run=%t | budget=%s | async_warmup=%t | local_fast=%t | skip_cache_control=%t | compress_dev=%t | compress_tools=%t\n",
+		"  Policy: dry_run=%t | budget=%s | async_warmup=%t | local_fast=%t | skip_cache_control=%t | compress_dev=%t | compress_tools=%t\n",
+	),
 		status.ProxySpeed.DryRun, status.ProxySpeed.CompileBudget,
 		status.ProxySpeed.AsyncWarmup, status.ProxySpeed.LocalFastPath,
 		status.ProxySpeed.SkipCacheControl, status.ProxySpeed.CompressDeveloper,
@@ -1798,6 +1946,17 @@ func printSubcommandHelp(topic string, stdout, stderr io.Writer) bool {
 			[]string{"babel version", "babel version --json", "babel -V"},
 		)
 		return true
+	case "help":
+		printTopic(
+			"babel help [command]",
+			"查看 Babel 总体帮助或指定子命令的详细用法说明。",
+			"Show top-level Babel help or detailed usage for a specific subcommand.",
+			[][2]string{
+				{"<command>", cliText("任意子命令名（如 init、serve、doctor、wrap、compile）", "Any subcommand name (e.g. init, serve, doctor, wrap, compile)")},
+			},
+			[]string{"babel help", "babel help serve", "babel help doctor", "babel help compile"},
+		)
+		return true
 	case "compile", "flags":
 		printTopic(
 			"babel [legacy compile flags] [text | -f <file> | stdin]",
@@ -2107,7 +2266,7 @@ func executeCLIServePlan(plan cliServePlan, stdout, stderr io.Writer) error {
 	select {
 	case err := <-errCh:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return fmt.Errorf("服务异常退出: %w", err)
+			return fmt.Errorf("%s: %w", cliText("服务异常退出", "server exited unexpectedly"), err)
 		}
 	case <-manualStopCh:
 	case <-sigCtx.Done():
@@ -2387,7 +2546,7 @@ func runCLIConfigDomains(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	for _, d := range domainsList {
-		fmt.Fprintf(stdout, "%-22s | %-20s | %d 词条 | [%s] %s\n", d.Name, d.Label, len(d.Entries), d.Source, d.FilePath)
+		fmt.Fprintf(stdout, "%-22s | %-20s | %d %s | [%s] %s\n", d.Name, d.Label, len(d.Entries), cliText("词条", "entries"), d.Source, d.FilePath)
 	}
 	return 0
 }

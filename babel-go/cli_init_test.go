@@ -326,3 +326,79 @@ func TestInitRefusesToOverwriteMalformedConfig(t *testing.T) {
 		t.Fatalf("malformed config was modified/clobbered:\ngot:  %q\nwant: %q", got, broken)
 	}
 }
+
+func TestInitInteractivePromptsWarnsAndRepromptsOnInvalidSelection(t *testing.T) {
+	_, _ = isolateInitTestEnv(t)
+	t.Setenv("BABEL_LANG", "en")
+
+	// 1. Invalid inputs "99" and "abc" warn and re-prompt; valid "2" then succeeds.
+	var out, errBuf bytes.Buffer
+	ui := newCLIUI(&out, &errBuf)
+	choices := &initWizardChoices{
+		AnthropicUpstream: officialAnthropicUpstream,
+		OpenAIUpstream:    officialOpenAIUpstream,
+		GeminiUpstream:    officialGeminiUpstream,
+		Preset:            StrategyPresetLocalOnly,
+	}
+	input := strings.Join([]string{
+		"n",
+		"99",
+		"abc",
+		"2",
+		"env:DEEPSEEK_API_KEY",
+	}, "\n") + "\n"
+	runInitInteractivePrompts(bufio.NewReader(strings.NewReader(input)), &out, ui, choices, nil, false, false)
+
+	if !strings.Contains(out.String(), `Invalid selection "99"`) || !strings.Contains(out.String(), `Invalid selection "abc"`) {
+		t.Fatalf("expected warnings for invalid menu selections, got:\n%s", out.String())
+	}
+	if choices.Preset != StrategyPresetBalanced || choices.CompilerModel != defaultDeepSeekCompilerModel || choices.CompilerKey != "env:DEEPSEEK_API_KEY" {
+		t.Fatalf("expected re-prompt selection 2 (DeepSeek) to apply, got %+v", choices)
+	}
+
+	// 2. Invalid input followed immediately by EOF must warn and terminate cleanly on default.
+	out.Reset()
+	errBuf.Reset()
+	choicesEOF := &initWizardChoices{
+		AnthropicUpstream: officialAnthropicUpstream,
+		OpenAIUpstream:    officialOpenAIUpstream,
+		GeminiUpstream:    officialGeminiUpstream,
+		Preset:            StrategyPresetLocalOnly,
+	}
+	runInitInteractivePrompts(bufio.NewReader(strings.NewReader("n\n99\n")), &out, newCLIUI(&out, &errBuf), choicesEOF, nil, false, false)
+	if !strings.Contains(out.String(), `Invalid selection "99"`) {
+		t.Fatalf("expected invalid selection warning before EOF fallback, got:\n%s", out.String())
+	}
+	if choicesEOF.Preset != StrategyPresetLocalOnly {
+		t.Fatalf("expected EOF fallback to default local_only, got %+v", choicesEOF)
+	}
+}
+
+func TestInitBalancedWithoutCompilerKeyAccurateSummary(t *testing.T) {
+	_, _ = isolateInitTestEnv(t)
+	t.Setenv("BABEL_LANG", "en")
+
+	var out, errBuf bytes.Buffer
+	code := runInitCommand([]string{"--yes", "--preset", "balanced"}, strings.NewReader(""), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("init --yes --preset balanced failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	text := out.String()
+	if strings.Contains(text, "add a compiler model anytime for balanced") || strings.Contains(text, "zero-key <1ms local compaction") {
+		t.Fatalf("balanced summary should not show local_only copy:\n%s", text)
+	}
+	if !strings.Contains(text, "Strategy preset [balanced]") || !strings.Contains(text, "no compiler API key configured") {
+		t.Fatalf("expected accurate balanced-without-key warning summary, got:\n%s", text)
+	}
+
+	// Verify local_only still prints the zero-key summary cleanly.
+	out.Reset()
+	errBuf.Reset()
+	code = runInitCommand([]string{"--yes", "--preset", "local_only"}, strings.NewReader(""), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("init --yes --preset local_only failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Strategy preset [local_only] (zero-key <1ms local compaction") {
+		t.Fatalf("expected local_only zero-key summary, got:\n%s", out.String())
+	}
+}

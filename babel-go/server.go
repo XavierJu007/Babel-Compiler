@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -162,14 +163,46 @@ func listenNetworkForHost(host string) string {
 	return "tcp"
 }
 
+func isAddrInUseError(err error) bool {
+	if errors.Is(err, syscall.EADDRINUSE) {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		const wsaeAddrInUse syscall.Errno = 10048
+		if errors.Is(err, wsaeAddrInUse) {
+			return true
+		}
+	}
+	return false
+}
+
 func bindAvailableListenerWithLAN(preferredAddr string, lan bool) (net.Listener, string, error) {
 	if preferredAddr != "" {
 		host, port, _, err := serverListenAddress(preferredAddr)
 		if err != nil {
 			return nil, preferredAddr, err
 		}
-		ln, err := net.Listen(listenNetworkForHost(host), net.JoinHostPort(host, port))
+		listenAddr := net.JoinHostPort(host, port)
+		ln, err := net.Listen(listenNetworkForHost(host), listenAddr)
 		if err != nil {
+			if isAddrInUseError(err) {
+				altPort := "8081"
+				if port == "8081" {
+					altPort = "8082"
+				}
+				altHost := host
+				if altHost == "" {
+					altHost = "127.0.0.1"
+				}
+				altAddr := net.JoinHostPort(altHost, altPort)
+				return nil, preferredAddr, fmt.Errorf(
+					cliText(
+						"端口 %s 已被占用（%w）。请运行 `babel daemon list` 查看已有实例、`babel daemon stop` 停止冲突代理，或改用其他端口如 `babel serve --addr %s`",
+						"port %s is already in use (%w). Run `babel daemon list` to inspect running instances, `babel daemon stop` to stop the conflicting proxy, or use another port such as `babel serve --addr %s`",
+					),
+					listenAddr, err, altAddr,
+				)
+			}
 			return nil, preferredAddr, err
 		}
 		return ln, normalizeBoundListenerAddr(host, ln), nil
@@ -185,7 +218,13 @@ func bindAvailableListenerWithLAN(preferredAddr string, lan bool) (net.Listener,
 			return ln, normalizeBoundListenerAddr(bindHost, ln), nil
 		}
 	}
-	return nil, "", fmt.Errorf("8080-8099 端口均被占用，请通过 -serve %s:<端口> 手动指定", bindHost)
+	return nil, "", fmt.Errorf(
+		cliText(
+			"8080-8099 端口均被占用，请运行 `babel daemon list` / `babel daemon stop` 清理，或通过 `babel serve --addr %s:<端口>` 手动指定",
+			"ports 8080-8099 are all in use; run `babel daemon list` / `babel daemon stop` or pass `babel serve --addr %s:<port>`",
+		),
+		bindHost,
+	)
 }
 
 func describeListenEndpoints(actualAddr string) (localURL string, lanURLs []string, nonLoopback bool, port string) {
@@ -451,7 +490,7 @@ func newServerMux() *http.ServeMux {
 					"reader_profile":             prof.ReaderProfile,
 					"audit_profile":              prof.AuditProfile,
 					"fallback_profile":           prof.FallbackProfile,
-					"strategy_preset":            normalizeStrategyPreset(prof.StrategyPreset),
+					"strategy_preset":            resolveConfiguredPreset(prof.StrategyPreset),
 					"disable_thinking":           prof.DisableThinking,
 					"reasoning_effort":           prof.ReasoningEffort,
 					"compiler_input_usd_per_1m":  prof.CompilerInputUSDPer1M,
@@ -781,8 +820,7 @@ func newServerMux() *http.ServeMux {
 					if strings.TrimSpace(switchedProf.StrategyPreset) != "" {
 						_ = applyStrategyPresetToRuntime(normalizeStrategyPreset(switchedProf.StrategyPreset))
 					} else {
-						curSnap := snapshotProxyPolicy()
-						dryRunLab.SyncPresetWithMeta(StrategyPresetCompatDefault, curSnap.Revision, effectivePolicyDigest(curSnap))
+						publishProxyPolicyAtomically(StrategyPresetCompatDefault)
 					}
 				}
 			}
@@ -918,6 +956,7 @@ func newServerMux() *http.ServeMux {
 				AutoRepairLiterals       *bool           `json:"auto_repair_literals"`
 				CompressToolDescriptions *bool           `json:"compress_tool_descriptions"`
 				ToolResultDistill        json.RawMessage `json:"tool_result_distill"`
+				EnableCodeBlockDedup     *bool           `json:"enable_code_block_dedup"`
 				AsyncWarmup              *bool           `json:"async_warmup"`
 				LocalFastPath            *bool           `json:"local_fast_path"`
 				CompileBudget            *string         `json:"compile_budget"`
@@ -938,6 +977,7 @@ func newServerMux() *http.ServeMux {
 				publishedSnap      proxyPolicySnapshot
 				publishedOverrides map[string]string
 				publishedPreset    string
+				publishedEffPreset string
 				publishedLabSum    telemetry.DryRunLabSummary
 			)
 			switch req.Action {
@@ -976,6 +1016,7 @@ func newServerMux() *http.ServeMux {
 					AutoRepairLiterals:       req.AutoRepairLiterals,
 					CompressToolDescriptions: req.CompressToolDescriptions,
 					ToolResultDistill:        toolResultDistillPtr,
+					EnableCodeBlockDedup:     req.EnableCodeBlockDedup,
 					AsyncWarmup:              req.AsyncWarmup,
 					LocalFastPath:            req.LocalFastPath,
 					CompileBudget:            req.CompileBudget,
@@ -1071,7 +1112,12 @@ func newServerMux() *http.ServeMux {
 					effProfile, _ := resolveEffectiveServerProfile(loadConfig())
 					publishedPreset = resolveConfiguredPreset(effProfile.StrategyPreset)
 				}
-				publishedEffPreset := computeEffectivePreset(publishedPreset, publishedOverrides)
+				activePublishedPreset := publishedPreset
+				if sp := strings.TrimSpace(publishedSnap.SessionPreset); sp != "" &&
+					(publishedSnap.SessionPresetDisk == "" || publishedSnap.SessionPresetDisk == publishedPreset) {
+					activePublishedPreset = sp
+				}
+				publishedEffPreset = computeEffectivePreset(activePublishedPreset, publishedOverrides)
 				publishNow := time.Now()
 				dryRunLab.SyncMode(publishedSnap.ProxyMode, publishNow)
 				dryRunLab.SyncPresetWithMeta(publishedEffPreset, publishedSnap.Revision, effectivePolicyDigest(publishedSnap))
@@ -1093,7 +1139,7 @@ func newServerMux() *http.ServeMux {
 			if hasPublishedPolicy {
 				polSnap = publishedSnap
 				cfgPreset = publishedPreset
-				effPreset = computeEffectivePreset(publishedPreset, publishedOverrides)
+				effPreset = publishedEffPreset
 				effPolicy = proxySpeedSummaryFromSnapshot(publishedSnap)
 				overrideSrcs = publishedOverrides
 				policyRev = publishedSnap.Revision
@@ -1120,7 +1166,7 @@ func newServerMux() *http.ServeMux {
 				"proxy_mode":        string(polSnap.ProxyMode),
 				"policy_mode":       string(polSnap.ProxyMode),
 				"experiment_state":  string(labSum.ExperimentState),
-				"strategy_preset":   cfgPreset,
+				"strategy_preset":   effPreset,
 				"configured_preset": cfgPreset,
 				"effective_preset":  effPreset,
 				"effective_policy":  effPolicy,
@@ -1193,7 +1239,7 @@ func newServerMux() *http.ServeMux {
 			"policy_mode":          string(polSnap.ProxyMode),
 			"proxy_mode":           string(polSnap.ProxyMode),
 			"experiment_state":     string(labSum.ExperimentState),
-			"strategy_preset":      polView.ConfiguredPreset,
+			"strategy_preset":      polView.EffectivePreset,
 			"configured_preset":    polView.ConfiguredPreset,
 			"effective_preset":     polView.EffectivePreset,
 			"effective_policy":     polView.EffectivePolicy,
@@ -1473,7 +1519,7 @@ func newServerMux() *http.ServeMux {
 				configMutationMutex.Lock()
 				var overrides map[string]string
 				polSnap, overrides = publishProxyPolicyAtomicallyWithSnapshot("", sourcedValidatedPatch{patch: validated, source: "dry_run_lab"})
-				effPreset := computeEffectivePreset(resolveConfiguredPreset(effProfile.StrategyPreset), overrides)
+				effPreset := computeEffectivePreset(resolveActiveRuntimePreset(polSnap, effProfile), overrides)
 				digest := effectivePolicyDigest(polSnap)
 				if isStart {
 					dryRunLab.StartWithPolicy(now, effPreset, polSnap.Revision, digest)
@@ -1555,7 +1601,7 @@ func newServerMux() *http.ServeMux {
 			"policy_mode":          string(polSnap.ProxyMode),
 			"proxy_mode":           string(polSnap.ProxyMode),
 			"experiment_state":     string(labSum.ExperimentState),
-			"strategy_preset":      polView.ConfiguredPreset,
+			"strategy_preset":      polView.EffectivePreset,
 			"configured_preset":    polView.ConfiguredPreset,
 			"effective_preset":     polView.EffectivePreset,
 			"effective_policy":     polView.EffectivePolicy,
@@ -1579,7 +1625,7 @@ func newServerMux() *http.ServeMux {
 				"name":                       effProfile.Name,
 				"model":                      effProfile.Model,
 				"fallback_profile":           effProfile.FallbackProfile,
-				"strategy_preset":            normalizeStrategyPreset(effProfile.StrategyPreset),
+				"strategy_preset":            resolveConfiguredPreset(effProfile.StrategyPreset),
 				"disable_thinking":           effProfile.DisableThinking,
 				"reasoning_effort":           effProfile.ReasoningEffort,
 				"token_encoding":             normalizeTokenEncoding(effProfile.TokenEncoding),
@@ -1605,6 +1651,16 @@ func newServerMux() *http.ServeMux {
 		}
 		if listenInfo := buildListenContext(r, listenAddrStr); listenInfo != nil {
 			healthPayload["listen"] = listenInfo
+		}
+		if !isUpdateCheckDisabled() {
+			if cached, ok := readUpdateCheckCache(); ok && !cached.Failed && isValidReleaseTag(strings.TrimSpace(cached.LatestVersion)) {
+				latest := strings.TrimSpace(cached.LatestVersion)
+				healthPayload["update_check"] = map[string]any{
+					"latest_version":   latest,
+					"update_available": isNewerVersion(latest, version),
+					"checked_at":       cached.CheckedAt.UTC().Format(time.RFC3339),
+				}
+			}
 		}
 		json.NewEncoder(w).Encode(healthPayload)
 	})
@@ -1666,7 +1722,7 @@ func startServer(preferredAddr string, autoOpen bool) {
 		PreferredAddr: preferredAddr,
 		AutoOpen:      autoOpen,
 	}); err != nil {
-		fmt.Fprintf(os.Stderr, "[Error] 启动失败: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[Error] %s: %v\n", cliText("启动失败", "startup failed"), err)
 		os.Exit(1)
 	}
 }
@@ -1737,8 +1793,10 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 	activeProf := getActiveProfile(savedCfg, strings.TrimSpace(opts.DefaultProfile))
 	var startupPatches []sourcedValidatedPatch
 	var startupPreset string
-	if savedPreset := strings.TrimSpace(activeProf.StrategyPreset); savedPreset != "" && normalizeStrategyPreset(savedPreset) != StrategyPresetCustom {
-		if norm, vPreset, hasPatch, pErr := resolveStrategyPresetPatchWithPrecedence(savedPreset); pErr == nil {
+	if savedPreset := strings.TrimSpace(activeProf.StrategyPreset); savedPreset != "" {
+		if normalizeStrategyPreset(savedPreset) == StrategyPresetCustom {
+			startupPreset = StrategyPresetCustom
+		} else if norm, vPreset, hasPatch, pErr := resolveStrategyPresetPatchWithPrecedence(savedPreset); pErr == nil {
 			startupPreset = norm
 			if hasPatch {
 				startupPatches = append(startupPatches, sourcedValidatedPatch{patch: vPreset, source: "preset:" + norm})
@@ -1888,6 +1946,157 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 	return actualAddr, shutdown, errCh, nil
 }
 
+func writeServerStartupBanner(
+	w io.Writer,
+	actualAddr, localURL, displayURL, probeAddr string,
+	lanURLs []string,
+	nonLoopback bool,
+	listenPort string,
+	effProfile Profile,
+	effUpstream string,
+	snap proxyPolicySnapshot,
+	headlessLinux bool,
+) {
+	if nonLoopback {
+		fmt.Fprintln(w, cliText("[+] Babel-DSL 服务已就绪（局域网监听模式）:", "[+] Babel proxy ready (LAN listen mode):"))
+		fmt.Fprintf(w, "    - %s %s\n", cliText("监听地址:      ", "Listen address: "), actualAddr)
+		fmt.Fprintf(w, "    - %s %s\n", cliText("本机访问:      ", "Local access:   "), localURL)
+		if len(lanURLs) > 0 {
+			fmt.Fprintf(w, "    - %s %s\n", cliText("局域网访问:    ", "LAN access:     "), strings.Join(lanURLs, " · "))
+		} else if listenPort != "" {
+			fmt.Fprintf(w, "    - %s http://<%s>:%s\n", cliText("局域网访问:    ", "LAN access:     "), cliText("本机局域网IP", "LAN-IP"), listenPort)
+		}
+		fmt.Fprintln(w, cliText(
+			"    - [!] 安全提示:   当前已开放非环回监听，同局域网设备可直接访问控制台与代理；请仅在可信内网使用，切勿直接暴露公网。",
+			"    - [!] Security:   Listening on a non-loopback interface; devices on the same LAN can reach the console and proxy. Use on trusted networks only, never expose directly to the public internet.",
+		))
+	} else {
+		fmt.Fprintln(w, cliText("[+] Babel-DSL 服务已就绪:", "[+] Babel proxy ready:"))
+		fmt.Fprintf(w, "    - %s %s\n", cliText("Web 控制台:    ", "Web console:    "), localURL)
+	}
+	fmt.Fprintf(w, "    - %s %s/healthz\n", cliText("健康检查:      ", "Health check:   "), displayURL)
+	fmt.Fprintf(w, "    - %s %s/v1/chat/completions · %s/v1/responses\n", cliText("OpenAI 代理:   ", "OpenAI proxy:   "), displayURL, displayURL)
+	fmt.Fprintf(w, "    - %s %s/v1/messages (%s)\n", cliText("Anthropic 代理:", "Anthropic proxy:"), displayURL, cliText("其余 /v1/* 自动流式透传", "other /v1/* streamed transparently"))
+	fmt.Fprintf(w, "    - %s %s/v1beta/models/<model>:generateContent\n", cliText("Gemini 代理:   ", "Gemini proxy:   "), displayURL)
+	fmt.Fprintf(w, "    - %s %s\n", cliText("配置文件:      ", "Config file:    "), configPath())
+	pMode, pWritable, pOwnerPID, pOwnerAddr, _, _ := currentPersistenceOwnership()
+	if pWritable {
+		fmt.Fprintf(w, "    - %s %s (%s)\n",
+			cliText("持久化作用域:  ", "Persistence:    "),
+			firstNonEmpty(pMode, persistenceModePrimaryOwner),
+			cliText("账本/历史/缓存可写入", "ledger/history/cache writable"),
+		)
+	} else {
+		ownerDesc := ""
+		if pOwnerPID > 0 {
+			ownerDesc = fmt.Sprintf(cliText("，主写入实例 PID=%d %s", "; primary owner PID=%d %s"), pOwnerPID, pOwnerAddr)
+		}
+		fmt.Fprintf(w, "    - %s [!] %s (%s%s)\n",
+			cliText("持久化作用域:  ", "Persistence:    "),
+			pMode,
+			cliText("只读隔离，不写入共享账本/历史/缓存", "read-only isolated; shared ledger/history/cache not written"),
+			ownerDesc,
+		)
+	}
+	fmt.Fprintf(w, "    - %s %s (model=%s | disable_thinking=%t | encoding=%s)\n",
+		cliText("生效模型方案:  ", "Active profile: "),
+		firstNonEmpty(effProfile.Name, "default"), effProfile.Model, effProfile.DisableThinking, normalizeTokenEncoding(effProfile.TokenEncoding))
+	openAIUp := firstNonEmpty(sanitizeURLForDisplay(effProfile.UpstreamOpenAI), sanitizeURLForDisplay(effUpstream))
+	if openAIUp == "" {
+		openAIUp = cliText("[!] 未配置：OpenAI / Codex 等请求会被拒绝（400，请配置 upstream_openai）", "[!] Unset: OpenAI / Codex requests will return HTTP 400 (configure upstream_openai)")
+	}
+	anthropicUp := firstNonEmpty(sanitizeURLForDisplay(effProfile.UpstreamAnthropic), sanitizeURLForDisplay(effUpstream))
+	if anthropicUp == "" {
+		anthropicUp = cliText("[!] 未配置：Claude Code 等请求会被拒绝（400）", "[!] Unset: Claude Code requests will return HTTP 400")
+	}
+	geminiUp := firstNonEmpty(sanitizeURLForDisplay(effProfile.UpstreamGemini), sanitizeURLForDisplay(effUpstream))
+	if geminiUp == "" {
+		geminiUp = cliText("[!] 未配置：Gemini CLI 等请求会被拒绝（400）", "[!] Unset: Gemini CLI requests will return HTTP 400")
+	}
+	fmt.Fprintln(w, cliText("    - 代理上游（你的客户端请求最终发往哪里）:", "    - Upstreams (where client requests are forwarded):"))
+	fmt.Fprintf(w, "        OpenAI    → %s\n", openAIUp)
+	fmt.Fprintf(w, "        Anthropic → %s\n", anthropicUp)
+	fmt.Fprintf(w, "        Gemini    → %s\n", geminiUp)
+	fmt.Fprintln(w, cliText(
+		"    - 接入指南:       docs/usage/proxy-quickstart.md（或 Web「透明代理」→「接入向导」）",
+		"    - Quickstart:     docs/usage/proxy-quickstart.md (or Web Proxy -> Setup Wizard)",
+	))
+	fmt.Fprintln(w, cliText(
+		"    - 表达策略:       mixed（高密度巴别语 / 关系·条件·约束）",
+		"    - Dialect:        mixed (high-density Babel-DSL / relations, conditions, constraints)",
+	))
+	fmt.Fprintf(w, "    - %s %s (%s)\n",
+		cliText("领域表达目录:  ", "Domains dir:    "),
+		globalDomainsDir(),
+		cliText("支持 ./domains 覆盖", "overridable via ./domains"),
+	)
+	fmt.Fprintf(w, "    - %s %s (%s)\n",
+		cliText("LRU 缓存池:    ", "LRU cache:      "),
+		cacheFilePath(),
+		fmt.Sprintf(
+			cliText("上限 %d 条 / %d MiB，异步防抖落盘；校验缓存持久化=%t", "limit %d entries / %d MiB, async debounced flush; validation_cache_persist=%t"),
+			maxCacheEntries, maxCacheBytesLimit()/(1024*1024), proxyValidationCachePersist,
+		),
+	)
+	fmt.Fprintf(w, "    - %s %s\n",
+		cliText("代理并发控制:  ", "Concurrency:    "),
+		fmt.Sprintf(
+			cliText("全局上限 %d / 单请求块并发 %d / 队列超时 %v", "global limit %d / per-request blocks %d / queue timeout %v"),
+			proxyCompileSem.Status()["limit"], proxyBlockConcurrency, proxyCompileQueueTimeout,
+		),
+	)
+	domainSummary := "off"
+	if len(snap.DefaultDomains) > 0 {
+		domainSummary = strings.Join(snap.DefaultDomains, ",")
+	}
+	fmt.Fprintf(w, "    - %s %s\n",
+		cliText("代理策略:      ", "Proxy policy:   "),
+		fmt.Sprintf(
+			cliText(
+				"Dry-Run %t / 校验缓存 %s / 负缓存 %s / 编译预算 %s / 异步预热 %t (user≥%d次) / 本地快路径 %t / 工具输出瘦身 %t (保留最近%d条 · 蒸馏=%s · 代码去重=%t) / 字面量修复 %t / 工具描述深压 %t / 默认领域 %s / 保护cache_control %t / 最小长度 %d / 跳过非散文 %t",
+				"dry_run=%t / val_cache=%s / neg_cache=%s / budget=%s / async_warmup=%t (user>=%d) / local_fast=%t / tool_results=%t (keep_recent=%d, distill=%s, code_dedup=%t) / auto_repair=%t / tool_descs=%t / domains=%s / skip_cache_control=%t / min_runes=%d / skip_non_prose=%t",
+			),
+			snap.DryRun, proxySpeedDurationLabel(proxyValidationCacheTTL), proxySpeedDurationLabel(proxyNegativeCacheTTL),
+			proxySpeedDurationLabel(snap.CompileBudget), snap.AsyncWarmup, snap.WarmupUserMinHits, snap.LocalFastPath, snap.CompressToolResults, snap.ToolResultKeepRecent, snap.ToolResultDistill, snap.EnableCodeBlockDedup, snap.AutoRepairLiterals, snap.CompressToolDescriptions, domainSummary, snap.SkipCacheControl, snap.MinRunes, snap.SkipNonProse,
+		),
+	)
+	fmt.Fprintln(w, cliText("    - 客户端接入示例:", "    - Client env examples:"))
+	if runtime.GOOS == "windows" {
+		fmt.Fprintf(w, "        $env:OPENAI_BASE_URL=\"%s/v1\"\n", displayURL)
+		fmt.Fprintf(w, "        $env:ANTHROPIC_BASE_URL=\"%s\"\n", displayURL)
+		fmt.Fprintf(w, "        $env:GOOGLE_GEMINI_BASE_URL=\"%s\"\n", displayURL)
+	} else {
+		fmt.Fprintf(w, "        export OPENAI_BASE_URL=\"%s/v1\"\n", displayURL)
+		fmt.Fprintf(w, "        export ANTHROPIC_BASE_URL=\"%s\"\n", displayURL)
+		fmt.Fprintf(w, "        export GOOGLE_GEMINI_BASE_URL=\"%s\"\n", displayURL)
+	}
+	statusCmd := "babel status"
+	if probeAddr != "" && probeAddr != "127.0.0.1:8080" && probeAddr != "localhost:8080" {
+		statusCmd = fmt.Sprintf("babel status --serve %s", probeAddr)
+	}
+	fmt.Fprintf(w, "    - %s %s (%s)\n",
+		cliText("终端监测命令:  ", "Status check:   "),
+		statusCmd,
+		cliText("加 --quiet 可静默请求流水线日志", "pass --quiet to silence request logs"),
+	)
+	if headlessLinux {
+		if nonLoopback {
+			fmt.Fprintln(w, cliText(
+				"    - 无桌面终端提示: 已跳过自动打开浏览器，请直接从同局域网电脑的浏览器访问上方「局域网访问」地址。",
+				"    - Headless note:  Skipped auto-opening a browser; open the LAN access URL above from a browser on the same network.",
+			))
+		} else if listenPort != "" {
+			fmt.Fprintln(w, cliText(
+				"    - 无桌面终端提示: 当前仅监听 127.0.0.1；若需从局域网电脑直接打开控制台（免配 SSH 隧道），可改用：",
+				"    - Headless note:  Listening on 127.0.0.1 only; to open the console directly over a trusted LAN without an SSH tunnel, run:",
+			))
+			fmt.Fprintf(w, "        babel serve --addr 0.0.0.0:%s   (%s)\n", listenPort, cliText("或直接执行 babel serve --lan", "or run `babel serve --lan`"))
+			fmt.Fprintf(w, "      %s %s:\n", cliText("若需保持仅本机监听，可在本地电脑执行 SSH 转发后打开", "To stay loopback-only, forward the port over SSH and open"), localURL)
+			fmt.Fprintf(w, "        ssh -L %s:127.0.0.1:%s <user>@<server-ip>\n", listenPort, listenPort)
+		}
+	}
+}
+
 func startServerWithOptions(opts serverStartOpts) error {
 	actualAddr, shutdown, errCh, err := startEmbeddedProxyServer(opts)
 	if err != nil {
@@ -1914,87 +2123,7 @@ func startServerWithOptions(opts serverStartOpts) error {
 	if !opts.Quiet {
 		effProfile, effUpstream := syncServerCircuitBreakers(loadConfig())
 		snap := snapshotProxyPolicy()
-		if nonLoopback {
-			fmt.Printf("[+] Babel-DSL 服务已就绪（局域网监听模式）:\n")
-			fmt.Printf("    - 监听地址:       %s\n", actualAddr)
-			fmt.Printf("    - 本机访问:       %s\n", localURL)
-			if len(lanURLs) > 0 {
-				fmt.Printf("    - 局域网访问:     %s\n", strings.Join(lanURLs, " · "))
-			} else if listenPort != "" {
-				fmt.Printf("    - 局域网访问:     http://<本机局域网IP>:%s\n", listenPort)
-			}
-			fmt.Printf("    - [!] 安全提示:   当前已开放非环回监听，同局域网设备可直接访问控制台与代理；请仅在可信内网使用，切勿直接暴露公网。\n")
-		} else {
-			fmt.Printf("[+] Babel-DSL 服务已就绪:\n")
-			fmt.Printf("    - Web 控制台:     %s\n", localURL)
-		}
-		fmt.Printf("    - 健康检查:       %s/healthz\n", displayURL)
-		fmt.Printf("    - OpenAI 代理:    %s/v1/chat/completions · %s/v1/responses\n", displayURL, displayURL)
-		fmt.Printf("    - Anthropic 代理: %s/v1/messages (其余 /v1/* 自动流式透传)\n", displayURL)
-		fmt.Printf("    - Gemini 代理:    %s/v1beta/models/<model>:generateContent\n", displayURL)
-		fmt.Printf("    - 配置文件:       %s\n", configPath())
-		pMode, pWritable, pOwnerPID, pOwnerAddr, _, _ := currentPersistenceOwnership()
-		if pWritable {
-			fmt.Printf("    - 持久化作用域:   %s (账本/历史/缓存可写入)\n", firstNonEmpty(pMode, persistenceModePrimaryOwner))
-		} else {
-			ownerDesc := ""
-			if pOwnerPID > 0 {
-				ownerDesc = fmt.Sprintf("，主写入实例 PID=%d %s", pOwnerPID, pOwnerAddr)
-			}
-			fmt.Printf("    - 持久化作用域:   [!] %s (只读隔离，不写入共享账本/历史/缓存%s)\n", pMode, ownerDesc)
-		}
-		fmt.Printf("    - 生效模型方案:   %s (model=%s | disable_thinking=%t | encoding=%s)\n",
-			firstNonEmpty(effProfile.Name, "default"), effProfile.Model, effProfile.DisableThinking, normalizeTokenEncoding(effProfile.TokenEncoding))
-		openAIUp := firstNonEmpty(sanitizeURLForDisplay(effProfile.UpstreamOpenAI), sanitizeURLForDisplay(effUpstream))
-		if openAIUp == "" {
-			openAIUp = "[!] 未配置：OpenAI / Codex 等请求会被拒绝（400，请配置 -upstream-openai）"
-		}
-		anthropicUp := firstNonEmpty(sanitizeURLForDisplay(effProfile.UpstreamAnthropic), sanitizeURLForDisplay(effUpstream))
-		if anthropicUp == "" {
-			anthropicUp = "[!] 未配置：Claude Code 等请求会被拒绝（400）"
-		}
-		geminiUp := firstNonEmpty(sanitizeURLForDisplay(effProfile.UpstreamGemini), sanitizeURLForDisplay(effUpstream))
-		if geminiUp == "" {
-			geminiUp = "[!] 未配置：Gemini CLI 等请求会被拒绝（400）"
-		}
-		fmt.Printf("    - 代理上游（你的客户端请求最终发往哪里）:\n")
-		fmt.Printf("        OpenAI    → %s\n", openAIUp)
-		fmt.Printf("        Anthropic → %s\n", anthropicUp)
-		fmt.Printf("        Gemini    → %s\n", geminiUp)
-		fmt.Printf("    - 接入指南:       docs/usage/proxy-quickstart.md（或 Web「透明代理」→「接入向导」）\n")
-		fmt.Printf("    - 表达策略:       mixed（高密度巴别语 / 关系·条件·约束）\n")
-		fmt.Printf("    - 领域表达目录:   %s (支持 ./domains 覆盖)\n", globalDomainsDir())
-		fmt.Printf("    - LRU 缓存池:     %s (上限 %d 条 / %d MiB，异步防抖落盘；校验缓存持久化=%t)\n", cacheFilePath(), maxCacheEntries, maxCacheBytesLimit()/(1024*1024), proxyValidationCachePersist)
-		fmt.Printf("    - 代理并发控制:   全局上限 %d / 单请求块并发 %d / 队列超时 %v\n",
-			proxyCompileSem.Status()["limit"], proxyBlockConcurrency, proxyCompileQueueTimeout)
-		domainSummary := "off"
-		if len(snap.DefaultDomains) > 0 {
-			domainSummary = strings.Join(snap.DefaultDomains, ",")
-		}
-		fmt.Printf("    - 代理策略:       Dry-Run %t / 校验缓存 %s / 负缓存 %s / 编译预算 %s / 异步预热 %t (user≥%d次) / 本地快路径 %t / 工具输出瘦身 %t (保留最近%d条 · 蒸馏=%s) / 字面量修复 %t / 工具描述深压 %t / 默认领域 %s / 保护cache_control %t / 最小长度 %d / 跳过非散文 %t\n",
-			snap.DryRun, proxySpeedDurationLabel(proxyValidationCacheTTL), proxySpeedDurationLabel(proxyNegativeCacheTTL),
-			proxySpeedDurationLabel(snap.CompileBudget), snap.AsyncWarmup, snap.WarmupUserMinHits, snap.LocalFastPath, snap.CompressToolResults, snap.ToolResultKeepRecent, snap.ToolResultDistill, snap.AutoRepairLiterals, snap.CompressToolDescriptions, domainSummary, snap.SkipCacheControl, snap.MinRunes, snap.SkipNonProse)
-		fmt.Printf("    - 客户端接入示例:\n")
-		if runtime.GOOS == "windows" {
-			fmt.Printf("        $env:OPENAI_BASE_URL=\"%s/v1\"\n", displayURL)
-			fmt.Printf("        $env:ANTHROPIC_BASE_URL=\"%s\"\n", displayURL)
-			fmt.Printf("        $env:GOOGLE_GEMINI_BASE_URL=\"%s\"\n", displayURL)
-		} else {
-			fmt.Printf("        export OPENAI_BASE_URL=\"%s/v1\"\n", displayURL)
-			fmt.Printf("        export ANTHROPIC_BASE_URL=\"%s\"\n", displayURL)
-			fmt.Printf("        export GOOGLE_GEMINI_BASE_URL=\"%s\"\n", displayURL)
-		}
-		fmt.Printf("    - 终端监测命令:   babel -proxy-status -serve %s (加 -q 可静默请求流水线日志)\n", probeAddr)
-		if isHeadlessLinux() {
-			if nonLoopback {
-				fmt.Printf("    - 无桌面终端提示: 已跳过自动打开浏览器，请直接从同局域网电脑的浏览器访问上方「局域网访问」地址。\n")
-			} else if listenPort != "" {
-				fmt.Printf("    - 无桌面终端提示: 当前仅监听 127.0.0.1；若需从局域网电脑直接打开控制台（免配 SSH 隧道），可改用：\n")
-				fmt.Printf("        babel -serve 0.0.0.0:%s   （或直接执行 babel -lan）\n", listenPort)
-				fmt.Printf("      若需保持仅本机监听，可在本地电脑执行 SSH 转发后打开 %s：\n", localURL)
-				fmt.Printf("        ssh -L %s:127.0.0.1:%s <user>@<server-ip>\n", listenPort, listenPort)
-			}
-		}
+		writeServerStartupBanner(os.Stdout, actualAddr, localURL, displayURL, probeAddr, lanURLs, nonLoopback, listenPort, effProfile, effUpstream, snap, isHeadlessLinux())
 	}
 
 	if opts.AutoOpen && !isHeadlessLinux() {
@@ -2007,7 +2136,7 @@ func startServerWithOptions(opts serverStartOpts) error {
 	select {
 	case err := <-errCh:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return fmt.Errorf("服务异常退出: %w", err)
+			return fmt.Errorf(cliText("服务异常退出: %w", "server exited unexpectedly: %w"), err)
 		}
 	case <-manualStopCh:
 	case <-sigCtx.Done():

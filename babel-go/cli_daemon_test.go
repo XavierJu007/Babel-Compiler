@@ -3,7 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -395,5 +398,117 @@ func TestStatusCommandOfflineAndLiveProxyJSON(t *testing.T) {
 	}
 	if !strings.Contains(outBuf.String(), addr) || !strings.Contains(outBuf.String(), "Proxy running") {
 		t.Fatalf("unexpected live human status:\n%s", outBuf.String())
+	}
+}
+
+func TestDaemonListAndStatusSuggestStopAllForMultipleDriftedDaemons(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+	t.Setenv("DO_NOT_TRACK", "1")
+	setCLILocale("en")
+	t.Cleanup(func() { setCLILocale("") })
+
+	origVer := version
+	origAlive := daemonProcessAliveFunc
+	t.Cleanup(func() {
+		version = origVer
+		daemonProcessAliveFunc = origAlive
+	})
+	version = "v2.3.1"
+	aliveSet := map[int]bool{82001: true, 82002: true}
+	daemonProcessAliveFunc = func(pid int) bool { return aliveSet[pid] }
+
+	writeTestInstanceRecord(t, homeDir, "instance-82001.json", instanceProofRecord{
+		Addr:      "127.0.0.1:18201",
+		PID:       82001,
+		Token:     strings.Repeat("a", 64),
+		Version:   "v2.3.0",
+		Mode:      "active",
+		StartedAt: time.Now().UTC().Add(-5 * time.Minute).Format(time.RFC3339),
+	})
+	rec2 := writeTestInstanceRecord(t, homeDir, "instance-82002.json", instanceProofRecord{
+		Addr:      "127.0.0.1:18202",
+		PID:       82002,
+		Token:     strings.Repeat("b", 64),
+		Version:   "v2.3.0",
+		Mode:      "active",
+		StartedAt: time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339),
+	})
+
+	// 1. With 2 daemons running, both `daemon list` and `status` suggest `babel daemon stop all && babel serve`.
+	var outBuf, errBuf bytes.Buffer
+	if code := runDaemonCommand([]string{"list"}, strings.NewReader(""), &outBuf, &errBuf); code != 0 {
+		t.Fatalf("daemon list failed: %d %s", code, errBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), "babel daemon stop all && babel serve") {
+		t.Fatalf("expected daemon list to suggest stop all for 2 daemons, got:\n%s", outBuf.String())
+	}
+
+	outBuf.Reset()
+	errBuf.Reset()
+	if code := runStatusCommand(nil, &outBuf, &errBuf); code != 0 {
+		t.Fatalf("status failed: %d %s", code, errBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), "babel daemon stop all && babel serve") {
+		t.Fatalf("expected status to suggest stop all for 2 daemons, got:\n%s", outBuf.String())
+	}
+
+	// 2. With 1 daemon remaining, both suggest `babel daemon stop && babel serve`.
+	aliveSet[82002] = false
+	_ = os.Remove(rec2)
+	outBuf.Reset()
+	errBuf.Reset()
+	if code := runDaemonCommand([]string{"list"}, strings.NewReader(""), &outBuf, &errBuf); code != 0 {
+		t.Fatalf("single daemon list failed: %d %s", code, errBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), "babel daemon stop && babel serve") {
+		t.Fatalf("expected single-daemon list to suggest stop, got:\n%s", outBuf.String())
+	}
+}
+
+func TestStatusWarnsOnUnregisteredProxyVersionDrift(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+	t.Setenv("DO_NOT_TRACK", "1")
+	setCLILocale("en")
+	t.Cleanup(func() { setCLILocale("") })
+
+	origVer := version
+	t.Cleanup(func() { version = origVer })
+	version = "v2.3.0"
+
+	srvVer := "v1.8.0"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("X-Babel-Service", "babel-compiler")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"status":"ok","version":%q,"proxy_mode":"active","circuit":{"state":"CLOSED"}}`, srvVer)
+	}))
+	defer srv.Close()
+	mockAddr := strings.TrimPrefix(srv.URL, "http://")
+
+	// 1. Unregistered older proxy (len(daemons) == 0, health != nil) must emit drift warning.
+	var outBuf, errBuf bytes.Buffer
+	if code := runStatusCommand([]string{"-serve", mockAddr}, &outBuf, &errBuf); code != 0 {
+		t.Fatalf("status failed: code=%d err=%s", code, errBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), "v1.8.0") || !strings.Contains(outBuf.String(), "differs from CLI v2.3.0") {
+		t.Fatalf("expected version-drift warning for unregistered v1.8.0 proxy, got:\n%s", outBuf.String())
+	}
+
+	// 2. Matching version must NOT emit drift warning.
+	srvVer = "v2.3.0"
+	outBuf.Reset()
+	errBuf.Reset()
+	if code := runStatusCommand([]string{"-serve", mockAddr}, &outBuf, &errBuf); code != 0 {
+		t.Fatalf("status matching version failed: code=%d err=%s", code, errBuf.String())
+	}
+	if strings.Contains(outBuf.String(), "differs from CLI") {
+		t.Fatalf("unexpected drift warning when unregistered proxy version matches CLI:\n%s", outBuf.String())
 	}
 }

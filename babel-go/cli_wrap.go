@@ -430,43 +430,37 @@ func runWrappedChild(child *exec.Cmd) error {
 func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("babel wrap", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {}
 
-	serveAddr := fs.String("serve", "", "复用运行中的本机代理地址或指定临时代理监听地址（默认自动探测已有 127.0.0.1:8080 或 127.0.0.1:0）")
-	profileName := fs.String("profile", "", "指定使用的已保存配置方案名称")
-	upstreamURL := fs.String("upstream-url", "", "透明代理默认上游基址（会话级覆盖）")
-	upstreamOpenAI := fs.String("upstream-openai", "", "OpenAI (/v1/*) 专属上游基址（会话级覆盖）")
-	upstreamAnthropic := fs.String("upstream-anthropic", "", "Anthropic (/v1/messages) 专属上游基址（会话级覆盖）")
-	upstreamGemini := fs.String("upstream-gemini", "", "Gemini (/v1beta/*) 专属上游基址（会话级覆盖）")
-	disableThinking := fs.Bool("disable-thinking", false, "关闭编译器思考模式（会话级覆盖）")
-	reasoningEffort := fs.String("reasoning-effort", "", "低推理档位（none | minimal | low）")
-	dryRunFlag := fs.Bool("dry-run", false, "开启代理 Dry-Run 观察模式")
-	compileBudgetFlag := fs.String("compile-budget", "", "代理单请求编译预算，如 5s / 10s / off")
-	asyncWarmupFlag := fs.Bool("async-warmup", true, "开启代理后台异步预热")
-	localFastFlag := fs.Bool("local-fast", true, "开启代理本地无损快路径")
-	skipCacheControlFlag := fs.Bool("skip-cache-control", true, "保护 cache_control / prompt_cache_key / cachedContent 前缀")
-	compressDevFlag := fs.Bool("compress-developer", false, "允许压缩 developer 角色消息")
-	compressToolsFlag := fs.Bool("compress-tool-results", true, "允许代理对历史 tool/tool_result 执行 <1ms 本地无损瘦身（保留最近 2 轮）")
-	proxyDomainsFlag := fs.String("proxy-domains", "", "临时代理默认领域（如 auto、coding-agent 或 off）")
-	toolResultKeepFlag := fs.Int("tool-result-keep", 2, "历史工具输出保留最近轮次（0..20）")
-	quiet := fs.Bool("q", false, "静默 wrap 就绪提示与实时代理日志")
-
-	fs.Usage = func() {
-		fmt.Fprintf(stderr, "用法: babel wrap [代理参数] -- <命令> [命令参数...]\n")
-		fmt.Fprintf(stderr, "示例:\n")
-		fmt.Fprintf(stderr, "  babel wrap -- claude\n")
-		fmt.Fprintf(stderr, "  babel wrap -profile deepseek -dry-run -- codex\n\n参数:\n")
-		fs.PrintDefaults()
-	}
+	serveAddr := fs.String("serve", "", cliText("复用运行中的本机代理地址或指定临时代理监听地址（默认自动探测已有 127.0.0.1:8080 或 127.0.0.1:0）", "Reuse a running local proxy address or bind an ephemeral proxy (default: auto-probe 127.0.0.1:8080 or 127.0.0.1:0)"))
+	profileName := fs.String("profile", "", cliText("指定使用的已保存配置方案名称", "Saved profile name to use"))
+	upstreamURL := fs.String("upstream-url", "", cliText("透明代理默认上游基址（会话级覆盖）", "Default proxy upstream base URL (session override)"))
+	upstreamOpenAI := fs.String("upstream-openai", "", cliText("OpenAI (/v1/*) 专属上游基址（会话级覆盖）", "OpenAI (/v1/*) upstream base URL (session override)"))
+	upstreamAnthropic := fs.String("upstream-anthropic", "", cliText("Anthropic (/v1/messages) 专属上游基址（会话级覆盖）", "Anthropic (/v1/messages) upstream base URL (session override)"))
+	upstreamGemini := fs.String("upstream-gemini", "", cliText("Gemini (/v1beta/*) 专属上游基址（会话级覆盖）", "Gemini (/v1beta/*) upstream base URL (session override)"))
+	disableThinking := fs.Bool("disable-thinking", false, cliText("关闭编译器思考模式（会话级覆盖）", "Disable compiler thinking mode (session override)"))
+	reasoningEffort := fs.String("reasoning-effort", "", cliText("低推理档位（none | minimal | low）", "Low reasoning effort (none | minimal | low)"))
+	dryRunFlag := fs.Bool("dry-run", false, cliText("开启代理 Dry-Run 观察模式", "Start proxy in Dry-Run observation mode"))
+	compileBudgetFlag := fs.String("compile-budget", "", cliText("代理单请求编译预算，如 5s / 10s / off", "Per-request proxy compile budget, e.g. 5s / 10s / off"))
+	asyncWarmupFlag := fs.Bool("async-warmup", true, cliText("开启代理后台异步预热", "Enable background async warmup"))
+	localFastFlag := fs.Bool("local-fast", true, cliText("开启代理本地无损快路径", "Enable local lossless fast path"))
+	skipCacheControlFlag := fs.Bool("skip-cache-control", true, cliText("保护 cache_control / prompt_cache_key / cachedContent 前缀", "Protect cache_control / prompt_cache_key / cachedContent prefixes"))
+	compressDevFlag := fs.Bool("compress-developer", false, cliText("允许压缩 developer 角色消息", "Allow compressing developer-role messages"))
+	compressToolsFlag := fs.Bool("compress-tool-results", true, cliText("允许代理对历史 tool/tool_result 执行 <1ms 本地无损瘦身（保留最近 2 轮）", "Enable <1ms local compaction of historical tool results"))
+	proxyDomainsFlag := fs.String("proxy-domains", "", cliText("临时代理默认领域（如 auto、coding-agent 或 off）", "Default domains for ephemeral proxy (auto, coding-agent, or off)"))
+	toolResultKeepFlag := fs.Int("tool-result-keep", 2, cliText("历史工具输出保留最近轮次（0..20）", "Recent tool-result turns to keep uncompressed (0..20)"))
+	quiet := fs.Bool("q", false, cliText("静默 wrap 就绪提示与实时代理日志", "Silence wrap banner and session stats"))
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			printSubcommandHelp("wrap", stdout, stderr)
 			return 0
 		}
 		return 2
 	}
 	cmdArgs := fs.Args()
 	if len(cmdArgs) == 0 {
-		fs.Usage()
+		printSubcommandHelp("wrap", stderr, stderr)
 		return 2
 	}
 
@@ -560,7 +554,10 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		if existingAddr, token, alive := checkRunningBabelProxyWithToken(trimmed); alive {
 			if hasSessionOverrides {
-				fmt.Fprintf(stderr, "[Error] 目标代理 %s 已在运行中，不能同时指定会话覆盖参数（如 -dry-run / -profile / -upstream-*）静默复用；请省略 -serve 以启动隔离临时代理，或移除覆盖参数。\n", existingAddr)
+				fmt.Fprintf(stderr, cliText(
+					"[Error] 目标代理 %s 已在运行中，不能同时指定会话覆盖参数（如 -dry-run / -profile / -upstream-*）静默复用；请省略 -serve 以启动隔离临时代理，或移除覆盖参数。\n",
+					"[Error] Target proxy %s is already running and cannot be reused with session override flags (e.g. -dry-run / -profile / -upstream-*); omit -serve to launch an isolated ephemeral proxy, or remove the override flags.\n",
+				), existingAddr)
 				return 2
 			}
 			proxyAddr = existingAddr
@@ -619,7 +616,7 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			ToolResultKeepRecent: toolResultKeepOverride,
 		})
 		if err != nil {
-			fmt.Fprintf(stderr, "[Error] babel wrap 启动透明代理失败: %v\n", err)
+			fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("babel wrap 启动透明代理失败", "babel wrap failed to start proxy"), err)
 			return 1
 		}
 		defer shutdown()
@@ -631,32 +628,35 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	proxyURL := "http://" + proxyAddr
 	beforeStats, hasBeforeStats := fetchWrapProxyStatsVerified(proxyAddr, reusedToken)
 	if reused && !hasBeforeStats {
-		fmt.Fprintf(stderr, "[Error] 复用目标代理 %s 实例身份校验或健康探针失败，已拒绝启动子进程。\n", proxyAddr)
+		fmt.Fprintf(stderr, cliText(
+			"[Error] 复用目标代理 %s 实例身份校验或健康探针失败，已拒绝启动子进程。\n",
+			"[Error] Instance identity or health check failed for target proxy %s; refusing to launch child process.\n",
+		), proxyAddr)
 		return 1
 	}
 	if !*quiet {
-		modeLabel := "临时内置代理"
+		modeLabel := cliText("临时内置代理", "ephemeral proxy")
 		if reused {
-			modeLabel = "复用运行中代理"
+			modeLabel = cliText("复用运行中代理", "reusing proxy")
 		}
 		statusSuffix := ""
 		if hasBeforeStats {
 			switch resolveWrapProxyMode(beforeStats) {
 			case "dry_run":
-				statusSuffix += " [DRY-RUN 观察模式]"
+				statusSuffix += cliText(" [DRY-RUN 观察模式]", " [DRY-RUN]")
 			case "passthrough":
-				statusSuffix += " [PASSTHROUGH 仅透传]"
+				statusSuffix += cliText(" [PASSTHROUGH 仅透传]", " [PASSTHROUGH]")
 			default:
 				statusSuffix += " [LIVE]"
 			}
 			switch beforeStats.PersistenceHealth.Mode {
 			case persistenceModeEphemeralReadonly:
-				statusSuffix += " [账本隔离:仅内存]"
+				statusSuffix += cliText(" [账本隔离:仅内存]", " [ledger:in-memory]")
 			case persistenceModeSecondaryReadonly:
 				if beforeStats.PersistenceHealth.OwnerPID > 0 {
-					statusSuffix += fmt.Sprintf(" [账本只读:PID %d]", beforeStats.PersistenceHealth.OwnerPID)
+					statusSuffix += fmt.Sprintf(cliText(" [账本只读:PID %d]", " [ledger:readonly PID %d]"), beforeStats.PersistenceHealth.OwnerPID)
 				} else {
-					statusSuffix += " [账本只读]"
+					statusSuffix += cliText(" [账本只读]", " [ledger:readonly]")
 				}
 			}
 			if len(beforeStats.ProxySpeed.DefaultDomains) > 0 {
@@ -675,8 +675,10 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				{"gemini", beforeStats.Profile.UpstreamGemini},
 			} {
 				if target, ok := derivedUpstreams[spec.proto]; ok && strings.TrimSpace(spec.val) == "" {
-					fmt.Fprintf(stderr, "[babel wrap] 提示：复用的代理 %s 未配置 %s 上游，相关客户端请求会被拒绝；可运行 babel -profile %s -upstream-%s %s -save-config 后重启该代理，或先停止它让 wrap 自动启动临时代理。\n",
-						proxyAddr, spec.proto, profName, spec.proto, target)
+					fmt.Fprintf(stderr, cliText(
+						"[babel wrap] 提示：复用的代理 %s 未配置 %s 上游，相关客户端请求会被拒绝；可运行 babel -profile %s -upstream-%s %s -save-config 后重启该代理，或先停止它让 wrap 自动启动临时代理。\n",
+						"[babel wrap] Hint: reused proxy %s has no %s upstream configured and will reject requests; run `babel -profile %s -upstream-%s %s -save-config` and restart it, or stop it to let wrap launch an ephemeral proxy.\n",
+					), proxyAddr, spec.proto, profName, spec.proto, target)
 				}
 			}
 		}
@@ -698,7 +700,7 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if errors.As(runErr, &exitErr) {
 			return exitErr.ExitCode()
 		}
-		fmt.Fprintf(stderr, "[Error] 启动子进程 %s 失败: %v\n", cmdArgs[0], runErr)
+		fmt.Fprintf(stderr, cliText("[Error] 启动子进程 %s 失败: %v\n", "[Error] Failed to launch %s: %v\n"), cmdArgs[0], runErr)
 		return 1
 	}
 	return 0
@@ -910,14 +912,16 @@ func printWrapSessionStats(stderr io.Writer, before, after wrapProxyStats, reuse
 	compilerTok := nonNegDelta(after.ROI.CompilerTotalTokens, before.ROI.CompilerTotalTokens)
 	netSavedTok := after.ROI.NetSavedTokens - before.ROI.NetSavedTokens
 
-	fmt.Fprintf(stderr, "[babel wrap] 会话统计: 请求 %d | 采用 %d | 工具瘦身 %d | 原文->节省 %d->%d tok | 编译消耗 %d tok | 净节省 %d tok",
-		reqs, adopted, toolCompacted, origTok, savedTok, compilerTok, netSavedTok)
+	fmt.Fprintf(stderr, cliText(
+		"[babel wrap] 会话统计: 请求 %d | 采用 %d | 工具瘦身 %d | 原文->节省 %d->%d tok | 编译消耗 %d tok | 净节省 %d tok",
+		"[babel wrap] Session stats: reqs %d | adopted %d | tool_compacted %d | orig->saved %d->%d tok | compiler %d tok | net_saved %d tok",
+	), reqs, adopted, toolCompacted, origTok, savedTok, compilerTok, netSavedTok)
 	if after.ROI.PricingConfigured {
 		netSavedUSD := after.ROI.NetSavedUSD - before.ROI.NetSavedUSD
-		fmt.Fprintf(stderr, " (净 ROI $%.4f)", netSavedUSD)
+		fmt.Fprintf(stderr, cliText(" (净 ROI $%.4f)", " (net ROI $%.4f)"), netSavedUSD)
 	}
 	if reused {
-		fmt.Fprint(stderr, " [共享代理期间增量]")
+		fmt.Fprint(stderr, cliText(" [共享代理期间增量]", " [shared proxy delta]"))
 	}
 	fmt.Fprintln(stderr)
 }

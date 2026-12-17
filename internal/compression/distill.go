@@ -27,12 +27,22 @@ const (
 )
 
 var (
-	codeStructuralRE    = regexp.MustCompile(`^\s*(?:\d+[:|]\s*)?(?:package\s+\S+|import\s+|from\s+\S+\s+import|func\s+|async\s+def\s+|def\s+|class\s+|type\s+\S+\s+(?:struct|interface|enum|=)|export\s+(?:default\s+|async\s+)?(?:function|class|const|interface|type|enum)\b|(?:pub\s+)?(?:async\s+)?fn\s+|impl\b|trait\b|enum\b|const\s+\S+\s*=|var\s+\S+\s*=|Showing lines\b|(?:mux|router|app)\.(?:Handle|HandleFunc|Get|Post|Put|Delete|Use)\b|CREATE\s+TABLE\b|##\s|//\s*---|/\*.*?\*/|<!--.*?-->|TODO\b|FIXME\b|ERROR\b|FAIL\b|PANIC\b)`)
-	codeLineSyntaxRE    = regexp.MustCompile(`^\s*(?:\d+[:|]\s*)?(?:func\s+|type\s+|import\s+|package\s+|class\s+|def\s+|function\s+|export\s+|const\s+|var\s+|return\b|if\s+.*\{|\}\s*(?:else\b.*)?)`)
+	codeStructuralRE    = regexp.MustCompile(`^\s*(?:[1-9]\d*(?:[:|\t]|→)\s*)?(?:package\s+\S+|import\s+|from\s+\S+\s+import|func\s+|async\s+def\s+|def\s+|class\s+|type\s+\S+\s+(?:struct|interface|enum|=)|export\s+(?:default\s+|async\s+)?(?:function|class|const|interface|type|enum)\b|(?:pub\s+)?(?:async\s+)?fn\s+|impl\b|trait\b|enum\b|const\s+\S+\s*=|var\s+\S+\s*=|Showing lines\b|(?:mux|router|app)\.(?:Handle|HandleFunc|Get|Post|Put|Delete|Use)\b|CREATE\s+TABLE\b|##\s|//\s*---|/\*.*?\*/|<!--.*?-->|TODO\b|FIXME\b|ERROR\b|FAIL\b|PANIC\b)`)
+	codeLineSyntaxRE    = regexp.MustCompile(`^\s*(?:[1-9]\d*(?:[:|\t]|→)\s*)?(?:func +|type +|import +|package +|class +|def +|function +|export +|const +|var +|return(?:[ ;(]|$)|if +.*\{|\}\s*(?:else\b.*)?)`)
 	distillDiagMarkerRE = regexp.MustCompile(`(?i)(?:error|fail(?:ed|ure)?|panic|fatal|warn(?:ing)?|exception|traceback|assertion|exit\s+code|status=|summary|total|passed|--- fail|^ok\t|✔|✖|CrashLoopBackOff|ImagePullBackOff|OOMKilled|Exited\s*\(|ERR_PNPM_)`)
 )
 
-func parseNumberedLineNo(line string) (int, bool) {
+type distillGutterKind uint8
+
+const (
+	distillGutterNone distillGutterKind = iota
+	distillGutterColon
+	distillGutterPipe
+	distillGutterArrow
+	distillGutterTab
+)
+
+func parseNumberedLineWithGutter(line string) (int, distillGutterKind, string, bool) {
 	i := 0
 	for i < len(line) && isRE2ASCIIWhitespace(line[i]) {
 		i++
@@ -41,14 +51,48 @@ func parseNumberedLineNo(line string) (int, bool) {
 	for i < len(line) && line[i] >= '0' && line[i] <= '9' {
 		i++
 	}
-	if i == start || i >= len(line) || (line[i] != ':' && line[i] != '|') {
-		return 0, false
+	digitLen := i - start
+	if digitLen == 0 || digitLen > 7 || i >= len(line) {
+		return 0, distillGutterNone, "", false
+	}
+	// Reject leading-zero numeric IDs (e.g. "01\t...", "001: ...") so ID tables
+	// are not mistaken for source line numbers.
+	if digitLen > 1 && line[start] == '0' {
+		return 0, distillGutterNone, "", false
+	}
+	var kind distillGutterKind
+	var rest string
+	switch line[i] {
+	case ':':
+		kind = distillGutterColon
+		rest = line[i+1:]
+	case '|':
+		kind = distillGutterPipe
+		rest = line[i+1:]
+	case '\t':
+		kind = distillGutterTab
+		rest = line[i+1:]
+	case 0xe2:
+		// Claude Code Read arrow gutter: "→" (U+2192, UTF-8 E2 86 92).
+		if i+3 <= len(line) && line[i+1] == 0x86 && line[i+2] == 0x92 {
+			kind = distillGutterArrow
+			rest = line[i+3:]
+		} else {
+			return 0, distillGutterNone, "", false
+		}
+	default:
+		return 0, distillGutterNone, "", false
 	}
 	n, err := strconv.Atoi(line[start:i])
 	if err != nil || n <= 0 {
-		return 0, false
+		return 0, distillGutterNone, "", false
 	}
-	return n, true
+	return n, kind, rest, true
+}
+
+func parseNumberedLineNo(line string) (int, bool) {
+	n, _, _, ok := parseNumberedLineWithGutter(line)
+	return n, ok
 }
 
 func isPythonTracebackFileLine(line string) bool {
@@ -94,7 +138,14 @@ func looksLikeCodeToolOutput(cleaned string) bool {
 		return false
 	}
 	numberedCount := 0
+	tabTotalCount := 0
+	tabMultiColCount := 0
+	tabNonNumHeaderCount := 0
+	tabPrevLineNo := 0
+	tabContigRun := 0
+	tabContigMax := 0
 	codeSyntaxCount := 0
+	codeStructCount := 0
 	hasTracebackHeader := false
 	pyFrameCount := 0
 	jsFrameCount := 0
@@ -126,12 +177,38 @@ func looksLikeCodeToolOutput(cleaned string) bool {
 		} else if _, _, ok := parseRustArrowLocation(line); ok {
 			compilerDiagCount++
 		}
-		if lineNo < 120 && numberedCount < 8 && codeSyntaxCount < 3 {
-			if _, ok := parseNumberedLineNo(line); ok {
-				numberedCount++
+		if lineNo < 120 && numberedCount < 8 {
+			if ln, kind, rest, ok := parseNumberedLineWithGutter(line); ok {
+				if kind == distillGutterTab {
+					tabTotalCount++
+					if tabPrevLineNo > 0 && ln == tabPrevLineNo+1 {
+						tabContigRun++
+					} else {
+						tabContigRun = 1
+					}
+					tabPrevLineNo = ln
+					if tabContigRun > tabContigMax {
+						tabContigMax = tabContigRun
+					}
+					// A tab after non-whitespace content in rest indicates >=3 tab-separated columns (TSV).
+					if strings.IndexByte(strings.TrimLeft(rest, " \t"), '\t') >= 0 {
+						tabMultiColCount++
+					}
+				} else {
+					numberedCount++
+				}
+			} else {
+				tabPrevLineNo = 0
+				tabContigRun = 0
+				if trimmed != "" && strings.IndexByte(trimmed, '\t') >= 0 {
+					tabNonNumHeaderCount++
+				}
 			}
-			if codeLineSyntaxRE.MatchString(line) {
+			if codeSyntaxCount < 3 && codeLineSyntaxRE.MatchString(line) {
 				codeSyntaxCount++
+			}
+			if codeStructCount < 2 && codeStructuralRE.MatchString(line) {
+				codeStructCount++
 			}
 		}
 		if relNL < 0 {
@@ -142,7 +219,20 @@ func looksLikeCodeToolOutput(cleaned string) bool {
 	if (hasTracebackHeader && pyFrameCount >= 1) || pyFrameCount >= 2 || jsFrameCount >= 4 || goPanicCount >= 1 || compilerDiagCount >= 3 {
 		return false
 	}
-	return numberedCount >= 8 || codeSyntaxCount >= 3
+	if numberedCount >= 8 {
+		return true
+	}
+	// Tab-numbered output (cat -n / codegraph_explore) must have contiguous line numbers,
+	// must not look like multi-column TSV data, and must exhibit code syntax/structure
+	// so 2-column numeric-ID TSV tables are not misclassified as code.
+	if tabContigMax >= 8 && tabMultiColCount*2 < tabTotalCount &&
+		(codeSyntaxCount >= 1 || (codeStructCount >= 1 && tabNonNumHeaderCount == 0)) {
+		return true
+	}
+	if tabTotalCount >= 8 && tabMultiColCount*2 >= tabTotalCount {
+		return false
+	}
+	return codeSyntaxCount >= 3
 }
 
 func isBabelOmittedJSONMarker(val any) bool {

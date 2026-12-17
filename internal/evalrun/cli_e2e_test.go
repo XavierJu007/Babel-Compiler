@@ -361,7 +361,7 @@ func TestRealCLIE2EDoctorWrapMCPAndGracefulShutdown(t *testing.T) {
 		if strings.TrimSpace(stdout.String()) != wantLine {
 			t.Fatalf("wrap child env mismatch: got %q, want %q (stderr=%s)", strings.TrimSpace(stdout.String()), wantLine, stderr.String())
 		}
-		if !strings.Contains(stderr.String(), "复用运行中代理") {
+		if !strings.Contains(stderr.String(), "复用运行中代理") && !strings.Contains(stderr.String(), "reusing proxy") {
 			t.Fatalf("expected wrap to reuse running proxy, stderr=%s", stderr.String())
 		}
 

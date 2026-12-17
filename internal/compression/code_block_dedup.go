@@ -931,28 +931,70 @@ func applyTurnCodeReplacements(orig string, reps []pendingCodeReplacement) (stri
 	return out, true
 }
 
+// EpochTurnMutation describes how an unanchored committed tool output would be
+// rewritten by downstream epoch processing (lossy epoch distillation vs lossless
+// local tool-result compaction).
+type EpochTurnMutation struct {
+	WillDistill      bool
+	WillLocalCompact bool
+}
+
+// ProbeEpochTurnMutation reports whether an unanchored tool output in epoch mode
+// would be mutated by lossy epoch distillation or lossless local compaction.
+// Turns returning zero values stay byte-for-byte verbatim and can safely serve as
+// confirmed cross-epoch code-block anchors without risking dangling references or
+// retroactive epoch-prefix drift.
+func ProbeEpochTurnMutation(text string, countTokens TokenCounterFunc) EpochTurnMutation {
+	if len(text) >= MinToolResultDistillRunes && utf8.RuneCountInString(text) >= MinToolResultDistillRunes {
+		if _, _, _, distilled := distillToolResultDeterministic(text, "epoch", countTokens); distilled {
+			return EpochTurnMutation{WillDistill: true}
+		}
+	}
+	if _, _, _, compacted := localCompressToolResult(text, countTokens, nil); compacted {
+		return EpochTurnMutation{WillLocalCompact: true}
+	}
+	return EpochTurnMutation{}
+}
+
 // CodeBlockEpochDeduper resolves cross-turn code-block deduplication strictly
 // epoch-by-epoch in ascending epoch order so each committed epoch depends ONLY
 // on earlier cache_control prefixes and epochs <= E, never on later epochs.
 type CodeBlockEpochDeduper struct {
-	turns              []CodeBlockTurn
-	extracted          [][]ExtractedCodeBlock
-	anchorsByHash      map[[32]byte][]codeAnchorRef
-	numberedAnchors    []codeAnchorRef
-	committedByEpoch   map[int][]int
-	epochNums          []int
-	pendingLargeUnfold map[int]map[int][]int
+	turns               []CodeBlockTurn
+	extracted           [][]ExtractedCodeBlock
+	anchorsByHash       map[[32]byte][]codeAnchorRef
+	numberedAnchors     []codeAnchorRef
+	committedByEpoch    map[int][]int
+	epochNums           []int
+	probeMutation       func(string) EpochTurnMutation
+	pendingEpochUnfold  map[int]map[int][]int
+	pendingEpochAnchors map[int]map[int][]int
 }
 
 // NewCodeBlockEpochDeduper extracts code blocks once, groups committed mutable
 // turns by ascending epoch, and seeds immutable cache_control prefix anchors.
 func NewCodeBlockEpochDeduper(turns []CodeBlockTurn) *CodeBlockEpochDeduper {
+	return NewCodeBlockEpochDeduperWithMutationProbe(turns, nil)
+}
+
+// NewCodeBlockEpochDeduperWithMutationProbe constructs a CodeBlockEpochDeduper
+// using a custom probe function (typically matching the caller's exact token
+// encoding and memo cache) to determine whether an unanchored epoch turn would
+// be mutated by downstream distillation or local compaction.
+func NewCodeBlockEpochDeduperWithMutationProbe(turns []CodeBlockTurn, probe func(string) EpochTurnMutation) *CodeBlockEpochDeduper {
+	if probe == nil {
+		probe = func(text string) EpochTurnMutation {
+			return ProbeEpochTurnMutation(text, nil)
+		}
+	}
 	d := &CodeBlockEpochDeduper{
-		turns:              turns,
-		extracted:          make([][]ExtractedCodeBlock, len(turns)),
-		anchorsByHash:      make(map[[32]byte][]codeAnchorRef),
-		committedByEpoch:   make(map[int][]int),
-		pendingLargeUnfold: make(map[int]map[int][]int),
+		turns:               turns,
+		extracted:           make([][]ExtractedCodeBlock, len(turns)),
+		anchorsByHash:       make(map[[32]byte][]codeAnchorRef),
+		committedByEpoch:    make(map[int][]int),
+		probeMutation:       probe,
+		pendingEpochUnfold:  make(map[int]map[int][]int),
+		pendingEpochAnchors: make(map[int]map[int][]int),
 	}
 	if len(turns) < 2 {
 		return d
@@ -1033,6 +1075,8 @@ func (d *CodeBlockEpochDeduper) ResolveEpoch(ep int, skip, protectedAnchor []boo
 		return res
 	}
 
+	tentativeExactByHash := make(map[[32]byte][]codeAnchorRef)
+	var tentativeNumbered []codeAnchorRef
 	turnReplacements := make(map[int][]pendingCodeReplacement)
 	for p := len(indices) - 1; p >= 0; p-- {
 		tIdx := indices[p]
@@ -1049,7 +1093,18 @@ func (d *CodeBlockEpochDeduper) ResolveEpoch(ep int, skip, protectedAnchor []boo
 		var unfolded []int
 		for bIdx, blk := range blks {
 			if canFoldTurn {
-				if anchor, ok := findMatchingCodeAnchor(blk, turn, tIdx, d.turns, d.anchorsByHash, d.numberedAnchors); ok {
+				anchor, ok := findMatchingCodeAnchor(blk, turn, tIdx, d.turns, d.anchorsByHash, d.numberedAnchors)
+				if !ok {
+					// Exact-match-only lookup against epoch-local tentative anchors from
+					// distilling/compacting turns: lossless exact dedup (~95% reduction)
+					// beats lossy distillation (~40%), while distinct-length distilling
+					// files (e.g. 181L vs 182L) are not sub-range locked.
+					anchor, ok = matchExactCodeAnchor(blk, turn, tIdx, d.turns, tentativeExactByHash[blk.Hash])
+				}
+				if !ok && len(tentativeNumbered) > 0 {
+					anchor, ok = matchContainedSubRangeAnchor(blk, turn, tIdx, d.turns, tentativeNumbered)
+				}
+				if ok {
 					ptr := FormatCodeBlockBackRef(blk, anchor.block, d.turns[anchor.turnIdx])
 					origSpanBytes := blk.EndOffset - blk.StartOffset
 					if len(ptr) < origSpanBytes {
@@ -1080,20 +1135,31 @@ func (d *CodeBlockEpochDeduper) ResolveEpoch(ep int, skip, protectedAnchor []boo
 		if len(unfolded) == 0 {
 			continue
 		}
-		// Never register a mutable turn eligible for lossy epoch distillation
-		// (>= MinToolResultDistillRunes) as a within-epoch verbatim anchor — doing so
-		// would disable epoch distillation on that oversized turn. If it IS partially
-		// rewritten and adopted by the caller, CommitEpoch exposes its unfolded blocks
-		// to subsequent epochs (> ep).
-		if utf8.RuneCountInString(turn.Text) < MinToolResultDistillRunes {
+		mut := d.probeMutation(turn.Text)
+		if !mut.WillDistill && !mut.WillLocalCompact {
+			// Turn stays byte-for-byte verbatim under epoch distillation and local
+			// compaction, so its unfolded blocks are immediately safe confirmed
+			// anchors for both epoch ep and subsequent epochs (> ep).
 			for _, bIdx := range unfolded {
 				d.registerAnchor(codeAnchorRef{turnIdx: tIdx, blockIdx: bIdx, block: blks[bIdx]})
 			}
-		} else if len(turnReplacements[tIdx]) > 0 {
-			if d.pendingLargeUnfold[ep] == nil {
-				d.pendingLargeUnfold[ep] = make(map[int][]int)
+		} else {
+			// Turn would be mutated by downstream epoch distillation or local
+			// compaction if left unanchored. Expose its unfolded blocks as
+			// epoch-local tentative anchors (exact-only if distilling; exact +
+			// sub-range if only locally compacting), and defer cross-epoch
+			// promotion until CommitEpoch confirms the turn stayed verbatim.
+			for _, bIdx := range unfolded {
+				ref := codeAnchorRef{turnIdx: tIdx, blockIdx: bIdx, block: blks[bIdx]}
+				tentativeExactByHash[ref.block.Hash] = append(tentativeExactByHash[ref.block.Hash], ref)
+				if !mut.WillDistill && ref.block.StartLine > 0 {
+					tentativeNumbered = append(tentativeNumbered, ref)
+				}
 			}
-			d.pendingLargeUnfold[ep][tIdx] = unfolded
+			if d.pendingEpochUnfold[ep] == nil {
+				d.pendingEpochUnfold[ep] = make(map[int][]int)
+			}
+			d.pendingEpochUnfold[ep][tIdx] = unfolded
 		}
 	}
 
@@ -1112,28 +1178,52 @@ func (d *CodeBlockEpochDeduper) ResolveEpoch(ep int, skip, protectedAnchor []boo
 		for _, r := range reps {
 			res.UsedAsAnchor[r.anchorTurnIdx] = true
 			res.Folds = append(res.Folds, r.fold)
+			if d.pendingEpochAnchors[ep] == nil {
+				d.pendingEpochAnchors[ep] = make(map[int][]int)
+			}
+			d.pendingEpochAnchors[ep][tIdx] = append(d.pendingEpochAnchors[ep][tIdx], r.anchorTurnIdx)
 		}
 	}
 	return res
 }
 
-// CommitEpoch exposes unfolded blocks from any oversized (>= MinToolResultDistillRunes)
-// turns in epoch ep whose partial code-block rewrite was actually adopted (meaning
-// their precompiled output bypasses lossy distillation and stays verbatim for epochs > ep).
+// CommitEpoch exposes unfolded blocks from any pending (distillable/compactable)
+// turns in epoch ep that stayed verbatim for epochs > ep — either because their
+// partial code-block rewrite was adopted (bypassing downstream distill/compact)
+// or because an adopted fold in epoch ep locked them verbatim as an anchor.
 func (d *CodeBlockEpochDeduper) CommitEpoch(ep int, adoptedRewritten map[int]bool) {
 	if d == nil {
 		return
 	}
-	pending := d.pendingLargeUnfold[ep]
+	pending := d.pendingEpochUnfold[ep]
+	anchorsByVictim := d.pendingEpochAnchors[ep]
+	delete(d.pendingEpochUnfold, ep)
+	delete(d.pendingEpochAnchors, ep)
 	if len(pending) == 0 {
 		return
 	}
-	delete(d.pendingLargeUnfold, ep)
-	keys := make([]int, 0, len(pending))
+	promoted := make(map[int]bool)
 	for tIdx := range pending {
 		if adoptedRewritten[tIdx] {
-			keys = append(keys, tIdx)
+			promoted[tIdx] = true
 		}
+	}
+	for victimIdx, anchorIndices := range anchorsByVictim {
+		if !adoptedRewritten[victimIdx] {
+			continue
+		}
+		for _, aIdx := range anchorIndices {
+			if _, isPending := pending[aIdx]; isPending {
+				promoted[aIdx] = true
+			}
+		}
+	}
+	if len(promoted) == 0 {
+		return
+	}
+	keys := make([]int, 0, len(promoted))
+	for tIdx := range promoted {
+		keys = append(keys, tIdx)
 	}
 	sort.Ints(keys)
 	for _, tIdx := range keys {

@@ -109,6 +109,7 @@ func TestAuditSEC03AndNS12WrapIdentityAndOverrideConflict(t *testing.T) {
 		t.Fatalf("expected real Babel proxy %s to pass identity check, got (%q, %v)", addr, gotAddr, ok)
 	}
 
+	t.Setenv("BABEL_LANG", "zh")
 	var stdout, stderr bytes.Buffer
 	code := runCLIWrap([]string{"-serve", addr, "-dry-run", "--", "echo", "hi"}, strings.NewReader(""), &stdout, &stderr)
 	if code == 0 || !strings.Contains(stderr.String(), "不能同时指定会话覆盖参数") {

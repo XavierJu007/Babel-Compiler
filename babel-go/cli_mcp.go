@@ -56,14 +56,22 @@ func defaultIsMCPStdinTTY(r io.Reader) bool {
 }
 
 func writeMCPTTYGuidance(w io.Writer) {
-	fmt.Fprintln(w, "Babel MCP Server (stdio JSON-RPC 2.0) — designed for coding agents, not interactive terminal input.")
-	fmt.Fprintln(w, "Babel MCP 服务端基于 stdio JSON-RPC 2.0，供 Coding Agent 自动拉起，无需在交互终端手动输入。")
+	fmt.Fprintln(w, cliText(
+		"Babel MCP 服务端基于 stdio JSON-RPC 2.0，供 Coding Agent 自动拉起，无需在交互终端手动输入。",
+		"Babel MCP Server (stdio JSON-RPC 2.0) — designed for coding agents, not interactive terminal input.",
+	))
 	fmt.Fprintln(w, "")
-	fmt.Fprintln(w, "Quick setup / 快速接入:")
-	fmt.Fprintln(w, "  babel install --mcp                         自动配置当前已安装的 Coding Agent MCP")
-	fmt.Fprintln(w, "  babel install --print-config claude --mcp   打印 Claude Code / Desktop 的 MCP 配置片段")
+	fmt.Fprintln(w, cliText("快速接入:", "Quick setup:"))
+	fmt.Fprintln(w, cliText(
+		"  babel install --mcp                         自动配置当前已安装的 Coding Agent MCP",
+		"  babel install --mcp                         Auto-configure MCP for detected coding agents",
+	))
+	fmt.Fprintln(w, cliText(
+		"  babel install --print-config claude --mcp   打印 Claude Code / Desktop 的 MCP 配置片段",
+		"  babel install --print-config claude --mcp   Print the Claude Code / Desktop MCP config snippet",
+	))
 	fmt.Fprintln(w, "")
-	fmt.Fprintln(w, "Force stdio server mode / 强制启动 stdio 服务:")
+	fmt.Fprintln(w, cliText("强制启动 stdio 服务:", "Force stdio server mode:"))
 	fmt.Fprintln(w, "  babel mcp --stdio")
 }
 
@@ -154,27 +162,20 @@ type mcpRPCError struct {
 func runCLIMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("babel mcp", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	defaultProfile := fs.String("profile", "", "指定默认模型配置方案名称")
-	defaultStrategy := fs.String("strategy", "auto", "默认编译策略：auto | local | local_fast | deep")
-	defaultTimeout := fs.Duration("timeout", mcpDefaultCallTimeout, "单次 MCP 编译/校验工具调用默认超时上限（如 60s，最大 10m）")
-	forceStdio := fs.Bool("stdio", false, "强制以 stdio JSON-RPC 模式启动（跳过交互式终端 TTY 检测）")
-	fs.Usage = func() {
-		fmt.Fprintf(stderr, "用法: babel mcp [-stdio] [-profile 方案] [-strategy auto|local|local_fast|deep] [-timeout 60s]\n\n")
-		fmt.Fprintf(stderr, "以标准输入/输出（stdio）JSON-RPC 2.0 MCP Server 模式运行，暴露工具：\n")
-		fmt.Fprintf(stderr, "  babel_compile       语义编译原文（支持 auto/local/local_fast/deep 与严格门禁）\n")
-		fmt.Fprintf(stderr, "  babel_analyze       零 LLM 成本诊断 Token 构成、本地无损压缩空间与推荐领域\n")
-		fmt.Fprintf(stderr, "  babel_validate      独立校验原文与候选文本的语义保真度\n")
-		fmt.Fprintf(stderr, "  babel_proxy_status  查询本机环回地址透明代理的 /healthz 状态与 ROI 账本\n\n参数:\n")
-		fs.PrintDefaults()
-	}
+	fs.Usage = func() {}
+	defaultProfile := fs.String("profile", "", cliText("指定默认模型配置方案名称", "Default profile name for MCP compile/validate calls"))
+	defaultStrategy := fs.String("strategy", "auto", cliText("默认编译策略：auto | local | local_fast | deep", "Default compile strategy: auto | local | local_fast | deep"))
+	defaultTimeout := fs.Duration("timeout", mcpDefaultCallTimeout, cliText("单次 MCP 编译/校验工具调用默认超时上限（如 60s，最大 10m）", "Default per-call timeout for MCP compile/validate tools (e.g. 60s, max 10m)"))
+	forceStdio := fs.Bool("stdio", false, cliText("强制以 stdio JSON-RPC 模式启动（跳过交互式终端 TTY 检测）", "Force stdio JSON-RPC mode even on interactive TTY"))
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			printSubcommandHelp("mcp", stdout, stderr)
 			return 0
 		}
 		return 2
 	}
 	if fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "[Error] babel mcp 不接受多余位置参数")
+		fmt.Fprintln(stderr, "[Error] "+cliText("babel mcp 不接受多余位置参数", "babel mcp accepts no positional arguments"))
 		return 2
 	}
 	if err := validateMCPIdentifier("profile", *defaultProfile, maxMCPIdentifierBytes); err != nil {
@@ -183,11 +184,17 @@ func runCLIMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	normStrategy := normalizeMCPCompileStrategy(*defaultStrategy)
 	if normStrategy == "" {
-		fmt.Fprintf(stderr, "[Error] 无效编译策略 %q；仅支持 auto / local / local_fast / deep\n", *defaultStrategy)
+		fmt.Fprintf(stderr, cliText(
+			"[Error] 无效编译策略 %q；仅支持 auto / local / local_fast / deep\n",
+			"[Error] invalid compile strategy %q; expected auto, local, local_fast, or deep\n",
+		), *defaultStrategy)
 		return 2
 	}
 	if *defaultTimeout <= 0 || *defaultTimeout > mcpMaxCallTimeout {
-		fmt.Fprintf(stderr, "[Error] -timeout 必须大于 0 且不超过 %s\n", mcpMaxCallTimeout)
+		fmt.Fprintf(stderr, cliText(
+			"[Error] -timeout 必须大于 0 且不超过 %s\n",
+			"[Error] -timeout must be > 0 and <= %s\n",
+		), mcpMaxCallTimeout)
 		return 2
 	}
 	if !*forceStdio && isMCPStdinTTY(stdin) {
@@ -208,14 +215,14 @@ func runCLIMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				ID:      json.RawMessage("null"),
 				Error:   &mcpRPCError{Code: -32600, Message: fmt.Sprintf("invalid request: line exceeds %d byte limit", maxMCPLineBytes)},
 			}); err != nil {
-				fmt.Fprintf(stderr, "[Error] 写入 MCP 响应失败: %v\n", err)
+				fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("写入 MCP 响应失败", "failed to write MCP response"), err)
 				return 1
 			}
 		} else if len(bytes.TrimSpace(lineBytes)) > 0 {
 			resp := handleMCPLineWithTimeout(lineBytes, profName, normStrategy, *defaultTimeout)
 			if resp != nil {
 				if err := writeMCPJSONLine(stdout, resp); err != nil {
-					fmt.Fprintf(stderr, "[Error] 写入 MCP 响应失败: %v\n", err)
+					fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("写入 MCP 响应失败", "failed to write MCP response"), err)
 					return 1
 				}
 			}
@@ -224,7 +231,7 @@ func runCLIMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			if errors.Is(readErr, io.EOF) {
 				break
 			}
-			fmt.Fprintf(stderr, "[Error] 读取 MCP 输入失败: %v\n", readErr)
+			fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("读取 MCP 输入失败", "failed to read MCP input"), readErr)
 			return 1
 		}
 	}

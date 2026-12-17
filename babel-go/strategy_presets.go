@@ -127,6 +127,7 @@ func buildStrategyPresetPatch(preset string) (proxyPolicyPatch, bool, error) {
 			CompressToolResults:      boolPtr(true),
 			CompressToolDescriptions: boolPtr(false),
 			ToolResultDistill:        strPtr("off"),
+			EnableCodeBlockDedup:     boolPtr(true),
 		}, true, nil
 	case StrategyPresetInstant:
 		return proxyPolicyPatch{
@@ -137,6 +138,7 @@ func buildStrategyPresetPatch(preset string) (proxyPolicyPatch, bool, error) {
 			AutoRepairLiterals:       boolPtr(true),
 			CompressToolDescriptions: boolPtr(false),
 			ToolResultDistill:        strPtr("epoch"),
+			EnableCodeBlockDedup:     boolPtr(true),
 			CompileBudget:            strPtr("250ms"),
 		}, true, nil
 	case StrategyPresetBalanced:
@@ -148,6 +150,7 @@ func buildStrategyPresetPatch(preset string) (proxyPolicyPatch, bool, error) {
 			AutoRepairLiterals:       boolPtr(true),
 			CompressToolDescriptions: boolPtr(false),
 			ToolResultDistill:        strPtr("epoch"),
+			EnableCodeBlockDedup:     boolPtr(true),
 			CompileBudget:            strPtr("5s"),
 		}, true, nil
 	default:
@@ -196,6 +199,9 @@ func resolveStrategyPresetPatchWithPrecedence(preset string) (norm string, valid
 	if envOrCLI("tool_result_distill", "BABEL_PROXY_TOOL_RESULT_DISTILL") {
 		patch.ToolResultDistill = nil
 	}
+	if envOrCLI("enable_code_block_dedup", envProxyEnableCodeBlockDedup) {
+		patch.EnableCodeBlockDedup = nil
+	}
 	if envOrCLI("compile_budget", "BABEL_PROXY_COMPILE_BUDGET") {
 		patch.CompileBudget = nil
 	}
@@ -212,11 +218,8 @@ func applyStrategyPresetWithPrecedence(preset string) error {
 		return err
 	}
 	if !hasPatch {
-		dryRunLab.SyncPreset(norm)
+		publishProxyPolicyAtomically(norm)
 		return nil
-	}
-	if _, fromEnv := os.LookupEnv(envProxyEnableCodeBlockDedup); !fromEnv {
-		setCodeBlockDedupPolicy(true, "preset:"+norm)
 	}
 	publishProxyPolicyAtomically(norm, sourcedValidatedPatch{
 		patch:  validated,
@@ -233,6 +236,21 @@ func applyStrategyPresetToRuntime(preset string) error {
 // same unified precedence resolver (CLI > env > saved preset > defaults) as runtime updates.
 func applyStrategyPresetOnStartup(preset string) error {
 	return applyStrategyPresetWithPrecedence(preset)
+}
+
+// resolveActiveRuntimePreset resolves the authoritative runtime strategy preset
+// with precedence: active session preset (set via CLI --preset, startup, or runtime API)
+// > profile's persisted StrategyPreset. If the disk profile's StrategyPreset changes
+// out-of-band after the session preset was published (e.g. via `babel -save-config`),
+// the newly persisted preset takes effect immediately without restart.
+func resolveActiveRuntimePreset(policy proxyPolicySnapshot, p Profile) string {
+	diskPreset := resolveConfiguredPreset(p.StrategyPreset)
+	if sp := strings.TrimSpace(policy.SessionPreset); sp != "" {
+		if policy.SessionPresetDisk == "" || policy.SessionPresetDisk == diskPreset {
+			return sp
+		}
+	}
+	return diskPreset
 }
 
 type runtimePolicySnapshotView struct {
@@ -261,17 +279,24 @@ func computeEffectivePreset(cfgPreset string, overrideSources map[string]string)
 	if cfgPreset == StrategyPresetCustom {
 		return StrategyPresetCustom
 	}
+	seenPreset := ""
 	for _, field := range presetManagedPolicyFields {
 		src := strings.TrimSpace(overrideSources[field])
 		if src == "" || src == "default" {
 			continue
 		}
-		if cfgPreset == StrategyPresetCompatDefault {
-			return StrategyPresetCustom
+		if strings.HasPrefix(src, "preset:") {
+			pName := normalizeStrategyPreset(strings.TrimPrefix(src, "preset:"))
+			if seenPreset != "" && seenPreset != pName {
+				return StrategyPresetCustom
+			}
+			seenPreset = pName
+			continue
 		}
-		if !strings.HasPrefix(src, "preset:") {
-			return StrategyPresetCustom
-		}
+		return StrategyPresetCustom
+	}
+	if seenPreset != "" {
+		return seenPreset
 	}
 	return cfgPreset
 }
@@ -282,18 +307,13 @@ func computeEffectivePreset(cfgPreset string, overrideSources map[string]string)
 func snapshotRuntimePolicyTransparency(effProfile Profile) runtimePolicySnapshotView {
 	polSnap, overrideSources := snapshotProxyPolicyWithOverrides()
 	cfgPreset := resolveConfiguredPreset(effProfile.StrategyPreset)
-	codeDedupEnabled, codeDedupSrc := snapshotCodeBlockDedupPolicy()
-	if overrideSources == nil {
-		overrideSources = map[string]string{}
-	}
-	overrideSources["enable_code_block_dedup"] = codeDedupSrc
+	activePreset := resolveActiveRuntimePreset(polSnap, effProfile)
 	effPolicy := proxySpeedSummaryFromSnapshot(polSnap)
-	effPolicy["enable_code_block_dedup"] = codeDedupEnabled
 	return runtimePolicySnapshotView{
 		Policy:           polSnap,
 		InstanceID:       serverInstanceID,
 		ConfiguredPreset: cfgPreset,
-		EffectivePreset:  computeEffectivePreset(cfgPreset, overrideSources),
+		EffectivePreset:  computeEffectivePreset(activePreset, overrideSources),
 		EffectivePolicy:  effPolicy,
 		OverrideSources:  overrideSources,
 		Revision:         polSnap.Revision,

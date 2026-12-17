@@ -246,6 +246,7 @@ func TestV221_P102_MultiInstancePersistenceOwnershipAndIsolation(t *testing.T) {
 	wrapCmd.Env = append(os.Environ(),
 		"HOME="+homeDir,
 		"USERPROFILE="+homeDir,
+		"BABEL_LANG=zh",
 		"BABEL_V221_HELPER_MODE=wrap_or_client",
 		"BABEL_V221_HELPER_ARGS="+string(wrapChildArgs),
 	)

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -117,6 +118,7 @@ func TestCLIDoctorReadOnlyCredentialBoundariesWarningsAndProbe(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
+	t.Setenv("BABEL_LANG", "zh")
 	code = runCLI([]string{"doctor"}, strings.NewReader(""), false, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("expected warn-only doctor run to exit 0, got %d out=%s err=%s", code, stdout.String(), stderr.String())
@@ -280,6 +282,7 @@ func TestCLIDoctorLinkedProfilesDryRunBreakerAndCacheThreshold(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
+	t.Setenv("BABEL_LANG", "zh")
 	code = runCLI([]string{"doctor", "-serve", proxyAddr, "-json"}, strings.NewReader(""), false, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("expected warn-only report to exit 0, got %d out=%s err=%s", code, stdout.String(), stderr.String())
@@ -366,6 +369,7 @@ func TestCLIDoctorAndProxyStatusSupportWildcardLANListener(t *testing.T) {
 	}
 	stdout.Reset()
 	stderr.Reset()
+	t.Setenv("BABEL_LANG", "zh")
 	code = runCLI([]string{"-proxy-status", "-serve", proxyAddr}, strings.NewReader(""), false, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("-proxy-status -serve %s failed code=%d out=%s err=%s", proxyAddr, code, stdout.String(), stderr.String())
@@ -931,6 +935,7 @@ func TestCLIDoctorFileWritabilityAndOwnershipCheck(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = os.Chmod(fPath, 0600) })
+		t.Setenv("BABEL_LANG", "zh")
 		_, warn := inspectBoundedJSONFileReadOnly("测试状态", fPath, 1024, true)
 		if !strings.Contains(warn, "缺少写权限") {
 			t.Fatalf("expected read-only file warning, got %q", warn)
@@ -1075,5 +1080,112 @@ func TestCLIDoctorVersionUpdateAndDaemonDriftChecks(t *testing.T) {
 		if c.Name == "version_update" && c.Status == "fail" {
 			t.Fatalf("version_update must never be fail when offline: %+v", c)
 		}
+	}
+}
+
+func TestCLIDoctorLocalOnlyZeroKeyPassesWithoutProbeAndFailsWithProbe(t *testing.T) {
+	_, cfgPath := isolateInitTestEnv(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	t.Setenv("DO_NOT_TRACK", "1")
+	t.Setenv("BABEL_LANG", "en")
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"--config", cfgPath, "init", "--yes", "--preset", "local_only"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("babel init --yes --preset local_only failed: code=%d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+
+	// 1. Without -probe, local_only with empty compiler API key must pass doctor (ok: true, exit 0).
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"--config", cfgPath, "doctor", "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected doctor exit 0 for zero-key local_only, got %d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+	var rep doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("decode doctor json: %v\n%s", err, stdout.String())
+	}
+	if !rep.OK {
+		t.Fatalf("expected doctor ok=true for zero-key local_only, got %+v", rep)
+	}
+	checks := map[string]doctorCheck{}
+	for _, c := range rep.Checks {
+		checks[c.Name] = c
+	}
+	if checks["credential"].Status != "pass" || !strings.Contains(checks["credential"].Summary, "local_only") {
+		t.Fatalf("expected credential=pass mentioning local_only, got %+v", checks["credential"])
+	}
+
+	// 2. With explicit -probe, missing API key must still fail credential & probe.
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"--config", cfgPath, "doctor", "-probe", "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("expected doctor -probe exit 1 on zero-key local_only, got %d out=%s", code, stdout.String())
+	}
+	var probeRep doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &probeRep); err != nil {
+		t.Fatalf("decode probe doctor json: %v", err)
+	}
+	probeChecks := map[string]doctorCheck{}
+	for _, c := range probeRep.Checks {
+		probeChecks[c.Name] = c
+	}
+	if probeRep.OK || probeChecks["credential"].Status != "fail" || probeChecks["probe"].Status != "fail" {
+		t.Fatalf("expected credential=fail and probe=fail when -probe requested without key: %+v", probeRep)
+	}
+
+	// 3. Non-local_only preset (balanced) with empty API key must still fail credential.
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"--config", cfgPath, "init", "--yes", "--preset", "balanced"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("init balanced failed: %d", code)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"--config", cfgPath, "doctor", "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("expected doctor exit 1 for balanced without compiler key, got %d out=%s", code, stdout.String())
+	}
+}
+
+func TestCLIDoctorDaemonDriftSuggestsStopAllWhenMultipleDaemons(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	t.Setenv("DO_NOT_TRACK", "1")
+
+	prevVer := version
+	version = "v2.3.1"
+	t.Cleanup(func() { version = prevVer })
+
+	origAlive := daemonProcessAliveFunc
+	daemonProcessAliveFunc = func(pid int) bool { return pid == 81001 || pid == 81002 }
+	t.Cleanup(func() { daemonProcessAliveFunc = origAlive })
+
+	homeDir := os.Getenv("HOME")
+	rtDir := filepath.Join(homeDir, ".babel_runtime")
+	if err := os.MkdirAll(rtDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range []instanceProofRecord{
+		{Addr: "127.0.0.1:18991", PID: 81001, Token: strings.Repeat("1", 64), Version: "v2.3.0", Mode: "active", StartedAt: time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339)},
+		{Addr: "127.0.0.1:18992", PID: 81002, Token: strings.Repeat("2", 64), Version: "v2.3.0", Mode: "active", StartedAt: time.Now().UTC().Add(-1 * time.Minute).Format(time.RFC3339)},
+	} {
+		raw, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(rtDir, fmt.Sprintf("instance-multi-%d.json", rec.PID)), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	chk := checkDoctorDaemonDrift("v2.3.1")
+	if chk.Status != "warn" || chk.FixCmd != "babel daemon stop all && babel serve" {
+		t.Fatalf("expected FixCmd='babel daemon stop all && babel serve' for >1 daemons, got %+v", chk)
 	}
 }

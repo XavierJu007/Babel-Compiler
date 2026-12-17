@@ -155,6 +155,7 @@ func TestCostWeightedROICalculationAndConfigRoundTrip(t *testing.T) {
 	}
 
 	addr := strings.TrimPrefix(srv.URL, "http://")
+	t.Setenv("BABEL_LANG", "zh")
 	var stdout, stderr bytes.Buffer
 	code := runCLI([]string{"-proxy-status", "-serve", addr}, strings.NewReader(""), false, &stdout, &stderr)
 	if code != 0 || !strings.Contains(stdout.String(), "美元 ROI:") {

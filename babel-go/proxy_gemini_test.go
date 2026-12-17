@@ -174,7 +174,7 @@ func TestGeminiTransparentProxyCachedContentSSEAndSecretRedaction(t *testing.T) 
 		seenBodies = append(seenBodies, doc)
 		if strings.HasSuffix(r.URL.Path, ":streamGenerateContent") {
 			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = io.WriteString(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]}}],\"usageMetadata\":{\"promptTokenCount\":95,\"cachedContentTokenCount\":60}}\n\n")
+			_, _ = io.WriteString(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":95,\"cachedContentTokenCount\":60}}\n\n")
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -587,5 +587,83 @@ func TestGeminiParametersJsonSchemaCompactionAndAccounting(t *testing.T) {
 	}
 	if strings.Contains(capturedStr, `"examples":[]`) || strings.Contains(capturedStr, `"required":[]`) || strings.Contains(capturedStr, `"$comment":""`) || strings.Contains(capturedStr, `"deprecated":false`) {
 		t.Fatalf("expected empty boilerplate pruned from parametersJsonSchema/parameters_json_schema, got %s", capturedStr)
+	}
+}
+
+func TestGeminiSSETruncatedWithUsageMetadataDoesNotBookSavings(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	resetAllTelemetryState()
+	t.Cleanup(resetAllTelemetryState)
+
+	// Unit check: intermediate usageMetadata without finishReason must NOT mark stream complete.
+	s := newGeminiSSEUsageSampler()
+	s.Write([]byte("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"partial\"}]}}],\"usageMetadata\":{\"promptTokenCount\":420,\"cachedContentTokenCount\":100}}\n\n"))
+	if s.IsComplete() {
+		t.Fatalf("CHAOS-2 regression: intermediate Gemini SSE chunk with usageMetadata but no finishReason marked complete")
+	}
+	if s.Usage().PromptTokens != 420 || s.Usage().CachedTokens != 100 {
+		t.Fatalf("expected usageMetadata still sampled from intermediate chunk, got %+v", s.Usage())
+	}
+	// Explicit finishReason marks complete.
+	s.Write([]byte("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"done\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":420,\"cachedContentTokenCount\":100}}\n\n"))
+	if !s.IsComplete() {
+		t.Fatalf("expected Gemini SSE chunk with finishReason=STOP to mark complete")
+	}
+
+	// End-to-end check: truncated Gemini SSE (usageMetadata present, no finishReason) must record upstream_error and 0 saved tokens.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"partial\"}]}}],\"usageMetadata\":{\"promptTokenCount\":250}}\n\n")
+		// Premature EOF without finishReason.
+	}))
+	defer upstream.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "gem",
+		Profiles: map[string]Profile{
+			"gem": {
+				Name:           "gem",
+				UpstreamGemini: upstream.URL,
+				TokenEncoding:  "o200k_base",
+				StrategyPreset: StrategyPresetLocalOnly,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	configureProxySpeedDefaults()
+	_ = applyStrategyPresetToRuntime(StrategyPresetLocalOnly)
+
+	compressibleSystem := strings.Repeat("Please   note   that   in   order   to   validate   configuration   deterministically,   we   should   preserve   every   exact   flag   carefully.   ", 3)
+	bodyBytes, _ := json.Marshal(map[string]any{
+		"systemInstruction": map[string]any{"parts": []map[string]string{{"text": compressibleSystem}}},
+		"contents":          []map[string]any{{"role": "user", "parts": []map[string]string{{"text": "hi"}}}},
+	})
+
+	beforeErr := proxyMetrics.upstreamErrorTotal.Load()
+	beforeAdopted := proxyMetrics.adoptedTotal.Load()
+	beforeSaved := proxyMetrics.adoptedSavedTokensTotal.Load()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", bytes.NewReader(bodyBytes))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-goog-api-key", "goog-k")
+	rec := httptest.NewRecorder()
+	newServerMux().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected HTTP 200 headers already flushed before EOF, got %d", rec.Code)
+	}
+	if proxyMetrics.upstreamErrorTotal.Load() != beforeErr+1 {
+		t.Fatalf("CHAOS-2 regression: expected upstreamErrorTotal +1 on truncated Gemini SSE, got delta=%d", proxyMetrics.upstreamErrorTotal.Load()-beforeErr)
+	}
+	if proxyMetrics.adoptedTotal.Load() != beforeAdopted || proxyMetrics.adoptedSavedTokensTotal.Load() != beforeSaved {
+		t.Fatalf("CHAOS-2 regression: truncated Gemini SSE booked false savings (adopted delta=%d, saved delta=%d)",
+			proxyMetrics.adoptedTotal.Load()-beforeAdopted, proxyMetrics.adoptedSavedTokensTotal.Load()-beforeSaved)
+	}
+	snap := sessionLedger.TotalsStructSnapshot()
+	if snap.AdoptedSavedTokens != 0 || snap.FailedRequests != 1 {
+		t.Fatalf("CHAOS-2 regression: session ledger expected failed=1 saved=0, got failed=%d saved=%d", snap.FailedRequests, snap.AdoptedSavedTokens)
 	}
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
-	"os"
 	"reflect"
 	"sort"
 	"strings"
@@ -20,41 +19,7 @@ const (
 	toolResultDistillEpoch             = 4
 	maxProxyCollectedBlocks            = 256
 	maxToolLabelBytes                  = 128
-	envProxyEnableCodeBlockDedup       = "BABEL_PROXY_ENABLE_CODE_BLOCK_DEDUP"
 )
-
-var proxyEnableCodeBlockDedup = true
-
-func snapshotCodeBlockDedupPolicy() (enabled bool, source string) {
-	if raw, ok := os.LookupEnv(envProxyEnableCodeBlockDedup); ok {
-		return parseProxyBool(raw, true), "env:" + envProxyEnableCodeBlockDedup
-	}
-	proxyPolicyMu.RLock()
-	defer proxyPolicyMu.RUnlock()
-	src := strings.TrimSpace(proxyPolicyOverrideSources["enable_code_block_dedup"])
-	if src == "" || src == "default" {
-		return true, "default"
-	}
-	return proxyEnableCodeBlockDedup, src
-}
-
-func isCodeBlockDedupEnabled() bool {
-	enabled, _ := snapshotCodeBlockDedupPolicy()
-	return enabled
-}
-
-func setCodeBlockDedupPolicy(enabled bool, source string) {
-	proxyPolicyMu.Lock()
-	if proxyPolicyOverrideSources == nil {
-		proxyPolicyOverrideSources = map[string]string{}
-	}
-	proxyEnableCodeBlockDedup = enabled
-	if strings.TrimSpace(source) == "" {
-		source = "runtime_api"
-	}
-	proxyPolicyOverrideSources["enable_code_block_dedup"] = source
-	proxyPolicyMu.Unlock()
-}
 
 func capToolLabel(label string) string {
 	if len(label) <= maxToolLabelBytes {
@@ -580,6 +545,7 @@ func applyDuplicateBackRefContext(ctx context.Context, blocks *[]proxyTextBlock,
 	b.precompiledOrigTok = origTok
 	b.precompiledCompTok = compTok
 	b.precompiledDistilled = distilled
+	b.precompiledStrategy = "tool_result_dedup"
 }
 
 func (t *proxyToolResultTracker) resolveDuplicates(blocks *[]proxyTextBlock, encoding string) {
@@ -616,7 +582,24 @@ func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, b
 		var epochDedup *compression.CodeBlockEpochDeduper
 		if isCodeBlockDedupEnabled() && (ctx == nil || ctx.Err() == nil) {
 			if codeTurns, ok := t.buildCodeBlockTurns(blocks, nil, nil); ok {
-				epochDedup = compression.NewCodeBlockEpochDeduper(codeTurns)
+				counter := tokenCounterForEncoding(encoding)
+				probeEpochMutation := func(text string) compression.EpochTurnMutation {
+					memoKey := makeToolResultMemoCacheKey(encoding, "epoch", nil, text)
+					toolResultMemoMu.Lock()
+					memo, hit := toolResultMemoCache.Get(memoKey)
+					toolResultMemoMu.Unlock()
+					if hit {
+						if !memo.changed {
+							return compression.EpochTurnMutation{}
+						}
+						return compression.EpochTurnMutation{
+							WillDistill:      memo.distilled,
+							WillLocalCompact: !memo.distilled,
+						}
+					}
+					return compression.ProbeEpochTurnMutation(text, counter)
+				}
+				epochDedup = compression.NewCodeBlockEpochDeduperWithMutationProbe(codeTurns, probeEpochMutation)
 			}
 		}
 
@@ -786,12 +769,15 @@ func (t *proxyToolResultTracker) applyCodeBlockDedupResultContext(ctx context.Co
 		b.precompiled = rewritten
 		b.precompiledOrigTok = origTok
 		b.precompiledCompTok = compTok
-		b.precompiledDistilled = occ.distillMode == "epoch" || occ.distillMode == "aggressive"
+		b.precompiledDistilled = false
+		b.precompiledStrategy = "code_block_dedup"
 		adoptedVictims[k] = true
 	}
 
 	// Ensure any mutable anchor referenced by an adopted code-block fold stays
 	// byte-for-byte verbatim (never subsequently truncated by lossy code distillation).
+	// In epoch mode, never retroactively mutate an anchor from an earlier committed epoch
+	// (earlier epochs are frozen and only expose already-verbatim anchors).
 	for _, fold := range dedupRes.Folds {
 		if !adoptedVictims[fold.TurnIdx] {
 			continue
@@ -799,7 +785,11 @@ func (t *proxyToolResultTracker) applyCodeBlockDedupResultContext(ctx context.Co
 		if fold.AnchorTurnIdx < 0 || fold.AnchorTurnIdx >= len(t.occurs) {
 			continue
 		}
+		victimOcc := t.occurs[fold.TurnIdx]
 		anchorOcc := t.occurs[fold.AnchorTurnIdx]
+		if t.distillMode == "epoch" && anchorOcc.epoch > 0 && victimOcc.epoch > 0 && anchorOcc.epoch != victimOcc.epoch {
+			continue
+		}
 		if anchorOcc.blockIdx >= 0 && anchorOcc.blockIdx < len(*blocks) {
 			ab := &(*blocks)[anchorOcc.blockIdx]
 			if ab.precompiled == "" {

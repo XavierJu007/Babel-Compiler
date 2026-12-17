@@ -78,6 +78,13 @@ func isDaemonVersionDrifted(instVer, currentVer string) bool {
 		normalizeSemver(instVer) != normalizeSemver(currentVer)
 }
 
+func daemonDriftRestartCmd(allDaemons []daemonInstanceInfo) string {
+	if len(allDaemons) > 1 {
+		return "babel daemon stop all && babel serve"
+	}
+	return "babel daemon stop && babel serve"
+}
+
 func daemonAddrPriority(addr string) int {
 	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
 	if err != nil {
@@ -392,7 +399,7 @@ func runDaemonCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) 
 	}
 	switch args[0] {
 	case "-h", "--help", "-help":
-		usage(stdout)
+		printSubcommandHelp("daemon", stdout, stderr)
 		return 0
 	case "list", "ls":
 		return runDaemonListCommand(args[1:], stdout, stderr)
@@ -411,13 +418,11 @@ func runDaemonCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) 
 func runDaemonListCommand(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("babel daemon list", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {}
 	jsonOut := fs.Bool("json", false, cliText("以 JSON 格式输出", "Output machine-readable JSON"))
-	fs.Usage = func() {
-		fmt.Fprintln(stderr, cliText("用法: babel daemon list [--json]", "Usage: babel daemon list [--json]"))
-		fs.PrintDefaults()
-	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			printSubcommandHelp("daemon", stdout, stderr)
 			return 0
 		}
 		return 2
@@ -469,10 +474,11 @@ func runDaemonListCommand(args []string, stdout, stderr io.Writer) int {
 	}
 	ui.Note(cliText("运行中实例", "Active instances"), strings.Join(lines, "\n"))
 	if hasDrift {
-		ui.StepWarn(cliText(
-			"检测到旧版本守护进程；建议执行 `babel daemon stop && babel serve` 重启。",
-			"Older daemon version detected; restart with `babel daemon stop && babel serve`.",
-		))
+		restartCmd := daemonDriftRestartCmd(daemons)
+		ui.StepWarn(fmt.Sprintf(cliText(
+			"检测到旧版本守护进程；建议执行 `%s` 重启。",
+			"Older daemon version detected; restart with `%s`.",
+		), restartCmd))
 	}
 	ui.Outro(fmt.Sprintf(cliText("共 %d 个运行中实例", "%d running daemon(s)"), len(daemons)))
 	return 0
@@ -507,13 +513,11 @@ func stopSingleDaemon(d daemonInstanceInfo) error {
 func runDaemonStopCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("babel daemon stop", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {}
 	jsonOut := fs.Bool("json", false, cliText("以 JSON 格式输出", "Output machine-readable JSON"))
-	fs.Usage = func() {
-		fmt.Fprintln(stderr, cliText("用法: babel daemon stop [pid|addr|all] [--json]", "Usage: babel daemon stop [pid|addr|all] [--json]"))
-		fs.PrintDefaults()
-	}
 	if err := fs.Parse(reorderUpgradeArgs(args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			printSubcommandHelp("daemon", stdout, stderr)
 			return 0
 		}
 		return 2
@@ -640,16 +644,14 @@ func runDaemonStopCommand(args []string, stdin io.Reader, stdout, stderr io.Writ
 func runStatusCommand(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("babel status", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {}
 
 	serveAddr := fs.String("serve", "", cliText("指定探测的本机代理地址（默认探测全部运行中实例或 127.0.0.1:8080）", "Target local proxy address to probe"))
 	jsonOut := fs.Bool("json", false, cliText("以 JSON 格式输出状态", "Output machine-readable JSON"))
 
-	fs.Usage = func() {
-		fmt.Fprintln(stderr, cliText("用法: babel status [-serve 127.0.0.1:8080] [--json]", "Usage: babel status [-serve 127.0.0.1:8080] [--json]"))
-		fs.PrintDefaults()
-	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			printSubcommandHelp("status", stdout, stderr)
 			return 0
 		}
 		return 2
@@ -807,10 +809,18 @@ func runStatusCommand(args []string, stdout, stderr io.Writer) int {
 			statusLine := fmt.Sprintf("http://%s  (PID %d, %s, %s, uptime %s)",
 				primary.Addr, primary.PID, firstNonEmpty(primary.Version, "unknown"), firstNonEmpty(primary.Mode, "active"), uptime)
 			ui.StepDone(cliText("代理运行中: ", "Proxy running: ") + statusLine)
-			if primary.VersionDrift {
+			var drifted *daemonInstanceInfo
+			for i := range daemons {
+				if daemons[i].VersionDrift {
+					drifted = &daemons[i]
+					break
+				}
+			}
+			if drifted != nil {
+				restartCmd := daemonDriftRestartCmd(allDaemons)
 				ui.StepWarn(fmt.Sprintf(
-					cliText("守护进程版本 %s 与当前 CLI %s 不一致，建议重启：babel daemon stop && babel serve", "Daemon version %s differs from CLI %s; restart with `babel daemon stop && babel serve`"),
-					primary.Version, version,
+					cliText("守护进程版本 %s 与当前 CLI %s 不一致，建议重启：%s", "Daemon version %s differs from CLI %s; restart with `%s`"),
+					drifted.Version, version, restartCmd,
 				))
 			}
 			for _, extra := range daemons[1:] {
@@ -821,6 +831,12 @@ func runStatusCommand(args []string, stdout, stderr io.Writer) int {
 				cliText("代理运行中:", "Proxy running:"),
 				health.Addr, firstNonEmpty(health.Version, "unknown"), firstNonEmpty(health.ProxyMode, "active"),
 			))
+			if isDaemonVersionDrifted(health.Version, version) {
+				ui.StepWarn(fmt.Sprintf(
+					cliText("运行中代理版本 %s 与当前 CLI %s 不一致，建议重启代理以切换至新版本。", "Running proxy version %s differs from CLI %s; restart the proxy to run the current binary."),
+					health.Version, version,
+				))
+			}
 		}
 		if health != nil {
 			var metricLines []string

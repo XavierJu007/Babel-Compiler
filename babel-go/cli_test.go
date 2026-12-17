@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
 )
 
 func TestCLIStrategyLocalAndJSONOutput(t *testing.T) {
@@ -363,6 +364,7 @@ func TestCLISaveConfigNewFieldsAndPerRunOverrides(t *testing.T) {
 	}
 	stdout.Reset()
 	stderr.Reset()
+	t.Setenv("BABEL_LANG", "zh")
 	code = runCLI([]string{
 		"-profile", "default",
 		"-audit-profile", "non-existent-auditor",
@@ -495,6 +497,7 @@ func TestCLIDefaultAutoStrategyAndOutputFile(t *testing.T) {
 	dir := t.TempDir()
 	shortOut := filepath.Join(dir, "nested", "short.babel.txt")
 	shortPrompt := "禁止删除线上账务流水，单笔 >= 500 元须双签审批。"
+	t.Setenv("BABEL_LANG", "zh")
 	var stdout, stderr bytes.Buffer
 	code := runCLI([]string{
 		"-base-url", srv.URL,
@@ -1564,6 +1567,7 @@ func TestCLISaveConfigRefusesToOverwriteMalformedConfig(t *testing.T) {
 	}
 
 	// 1. Legacy -save-config must fail and leave malformed config byte-for-byte untouched.
+	t.Setenv("BABEL_LANG", "zh")
 	var stdout, stderr bytes.Buffer
 	code := runCLI([]string{
 		"--config", badPath,
@@ -1626,5 +1630,373 @@ func TestCLISaveConfigRefusesToOverwriteMalformedConfig(t *testing.T) {
 	}
 	if _, err := os.Stat(freshPath); err != nil {
 		t.Fatalf("expected fresh config file created at %s: %v", freshPath, err)
+	}
+}
+
+func containsHanRune(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestCLIUnknownSubcommandAndTypoSuggestions(t *testing.T) {
+	isolateDomainIntegration(t)
+	t.Setenv("BABEL_LANG", "en")
+
+	typoCases := []struct {
+		args       []string
+		wantSug    string
+		noSuggests bool
+	}{
+		{args: []string{"stats"}, wantSug: "Did you mean 'status'?"},
+		{args: []string{"doctr"}, wantSug: "Did you mean 'doctor'?"},
+		{args: []string{"serv"}, wantSug: "Did you mean 'serve'?"},
+		{args: []string{"instal"}, wantSug: "Did you mean 'install'?"},
+		{args: []string{"unknowncmd", "--flag"}, noSuggests: true},
+	}
+	for _, tc := range typoCases {
+		var stdout, stderr bytes.Buffer
+		code := runCLI(tc.args, strings.NewReader(""), true, &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("%v exit=%d; want 2 (stdout=%q stderr=%q)", tc.args, code, stdout.String(), stderr.String())
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("%v should not echo typo to stdout, got %q", tc.args, stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "unknown command") {
+			t.Fatalf("%v stderr missing unknown command: %q", tc.args, stderr.String())
+		}
+		if tc.wantSug != "" && !strings.Contains(stderr.String(), tc.wantSug) {
+			t.Fatalf("%v stderr missing %q: %q", tc.args, tc.wantSug, stderr.String())
+		}
+		if tc.noSuggests && strings.Contains(stderr.String(), "Did you mean") {
+			t.Fatalf("%v unexpected suggestion: %q", tc.args, stderr.String())
+		}
+	}
+
+	// Chinese mode typo suggestion.
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"--lang", "zh", "stats"}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 2 || !strings.Contains(stderr.String(), "未知命令") || !strings.Contains(stderr.String(), "status") {
+		t.Fatalf("--lang zh stats unexpected: code=%d stderr=%q", code, stderr.String())
+	}
+
+	// Legacy multi-word prompt, stdin, and `-- stats` escape hatch remain intact!
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"Please", "compress", "this", "short", "prompt"}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 || !strings.Contains(stdout.String(), "Please compress this short prompt") {
+		t.Fatalf("multi-word prompt compile regressed: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"--", "stats"}, strings.NewReader(""), true, &stdout, &stderr)
+	if code != 0 || strings.TrimSpace(stdout.String()) != "stats" {
+		t.Fatalf("explicit `-- stats` compile regressed: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestCLIListProfilesAndProxyStatusAccurateEmptyUpstreamLabel(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+
+	cfg := Config{
+		ActiveProfile: "main",
+		Profiles: map[string]Profile{
+			"main": {
+				Name:              "main",
+				BaseURL:           "https://api.deepseek.com/chat/completions",
+				Model:             "deepseek-chat",
+				APIKey:            "env:DEEPSEEK_API_KEY",
+				UpstreamAnthropic: "https://api.anthropic.com",
+			},
+		},
+	}
+	if err := writeConfigFile(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. English & Chinese config profiles / -list-profiles never claim compiler base_url fallback.
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--lang", "en", "config", "profiles"}, "(no shared default; uses per-protocol upstreams)"},
+		{[]string{"--lang", "zh", "config", "profiles"}, "(未设共享默认，按协议上游路由)"},
+		{[]string{"--lang", "en", "-list-profiles"}, "(no shared default; uses per-protocol upstreams)"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := runCLI(tc.args, strings.NewReader(""), true, &stdout, &stderr); code != 0 {
+			t.Fatalf("%v failed: code=%d stderr=%s", tc.args, code, stderr.String())
+		}
+		out := stdout.String()
+		if strings.Contains(out, "同 compiler base_url") || strings.Contains(out, "沿用编译器 base_url") {
+			t.Fatalf("%v printed factually false compiler fallback label:\n%s", tc.args, out)
+		}
+		if !strings.Contains(out, tc.want) {
+			t.Fatalf("%v missing %q:\n%s", tc.args, tc.want, out)
+		}
+	}
+
+	// 2. -proxy-status against embedded proxy with empty upstream_url.
+	addr, shutdown, _, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr:  "127.0.0.1:0",
+		AutoOpen:       false,
+		Quiet:          true,
+		DefaultProfile: "main",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shutdown()
+
+	for _, tc := range []struct {
+		lang string
+		want string
+	}{
+		{"en", "(no shared default; uses per-protocol upstreams)"},
+		{"zh", "(未设共享默认，按协议上游路由)"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := runCLI([]string{"--lang", tc.lang, "-proxy-status", "-serve", addr}, strings.NewReader(""), true, &stdout, &stderr); code != 0 {
+			t.Fatalf("-proxy-status (%s) failed: code=%d stderr=%s", tc.lang, code, stderr.String())
+		}
+		out := stdout.String()
+		if strings.Contains(out, "沿用编译器 base_url") {
+			t.Fatalf("-proxy-status (%s) printed false fallback label:\n%s", tc.lang, out)
+		}
+		if !strings.Contains(out, tc.want) {
+			t.Fatalf("-proxy-status (%s) missing %q:\n%s", tc.lang, tc.want, out)
+		}
+	}
+}
+
+func TestCLISubcommandHelpStdoutAndHelpHelp(t *testing.T) {
+	isolateDomainIntegration(t)
+
+	// 1. `babel help help` exits 0 and writes to stdout.
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"--lang", "en", "help", "help"}, strings.NewReader(""), true, &stdout, &stderr); code != 0 {
+		t.Fatalf("babel help help failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if stdout.Len() == 0 || stderr.Len() != 0 {
+		t.Fatalf("babel help help expected stdout-only output, stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+
+	// 2. All subcommands route --help and -h to stdout with exit 0 and zero stderr.
+	subcommands := [][]string{
+		{"status"},
+		{"upgrade"},
+		{"update"},
+		{"wrap"},
+		{"doctor"},
+		{"analyze"},
+		{"mcp"},
+		{"service"},
+		{"service", "print"},
+		{"daemon"},
+		{"daemon", "list"},
+		{"daemon", "stop"},
+	}
+	for _, sub := range subcommands {
+		for _, helpFlag := range []string{"--help", "-h"} {
+			stdout.Reset()
+			stderr.Reset()
+			args := append([]string{"--lang", "en"}, sub...)
+			args = append(args, helpFlag)
+			code := runCLI(args, strings.NewReader(""), true, &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("%v exit=%d; want 0 (stdout=%q stderr=%q)", args, code, stdout.String(), stderr.String())
+			}
+			if stdout.Len() == 0 {
+				t.Fatalf("%v wrote nothing to stdout", args)
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("%v unexpectedly wrote to stderr: %q", args, stderr.String())
+			}
+			if containsHanRune(stdout.String()) {
+				t.Fatalf("%v leaked Chinese under --lang en:\n%s", args, stdout.String())
+			}
+		}
+	}
+}
+
+func TestCLILeadingGlobalFlagsOrderIndependence(t *testing.T) {
+	isolateDomainIntegration(t)
+
+	// 1. `babel --help --no-color` disables ANSI even with FORCE_COLOR=1.
+	t.Setenv("FORCE_COLOR", "1")
+	t.Setenv("NO_COLOR", "")
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"--help", "--no-color"}, strings.NewReader(""), true, &stdout, &stderr); code != 0 {
+		t.Fatalf("--help --no-color exit=%d stderr=%s", code, stderr.String())
+	}
+	if strings.Contains(stdout.String(), "\033[") {
+		t.Fatalf("--help --no-color still emitted ANSI escapes:\n%q", stdout.String())
+	}
+
+	// 2. `LANG=zh_CN.UTF-8 babel --help --lang en` produces English help.
+	t.Setenv("BABEL_LANG", "")
+	t.Setenv("LC_ALL", "")
+	t.Setenv("LC_MESSAGES", "")
+	t.Setenv("LANG", "zh_CN.UTF-8")
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"--help", "--lang", "en"}, strings.NewReader(""), true, &stdout, &stderr); code != 0 {
+		t.Fatalf("--help --lang en exit=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Usage:") || containsHanRune(stdout.String()) {
+		t.Fatalf("--help --lang en did not apply --lang en:\n%s", stdout.String())
+	}
+
+	// 3. `LANG=en_US.UTF-8 babel --help --lang zh` produces Chinese help.
+	t.Setenv("LANG", "en_US.UTF-8")
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"--help", "--lang", "zh"}, strings.NewReader(""), true, &stdout, &stderr); code != 0 {
+		t.Fatalf("--help --lang zh exit=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "用法:") {
+		t.Fatalf("--help --lang zh did not apply --lang zh:\n%s", stdout.String())
+	}
+
+	// 4. `babel --update --lang en --help` routes to upgrade help in English on stdout.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"--update", "--lang", "en", "--help"}, strings.NewReader(""), true, &stdout, &stderr); code != 0 {
+		t.Fatalf("--update --lang en --help exit=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "babel upgrade") || stderr.Len() != 0 {
+		t.Fatalf("--update --lang en --help unexpected: stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+}
+
+func TestCLIShortVStdinVerifyVsVersion(t *testing.T) {
+	isolateDomainIntegration(t)
+
+	// 1. Bare `-v` on TTY prints version.
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"-v"}, strings.NewReader(""), true, &stdout, &stderr); code != 0 {
+		t.Fatalf("TTY -v exit=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.HasPrefix(stdout.String(), "Babel ") {
+		t.Fatalf("TTY -v expected version output, got %q", stdout.String())
+	}
+
+	// 2. Bare `-v` on empty piped stdin also prints version.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"-v"}, strings.NewReader("   \n"), false, &stdout, &stderr); code != 0 {
+		t.Fatalf("empty stdin -v exit=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.HasPrefix(stdout.String(), "Babel ") {
+		t.Fatalf("empty stdin -v expected version output, got %q", stdout.String())
+	}
+
+	// 3. Piped non-empty stdin with `-v` enters legacy compile+verify (not version!).
+	stdout.Reset()
+	stderr.Reset()
+	pipedJSON := "{\n  \"service\": \"babel\",\n  \"ok\": true\n}\n"
+	if code := runCLI([]string{"-v"}, strings.NewReader(pipedJSON), false, &stdout, &stderr); code != 0 {
+		t.Fatalf("piped stdin -v exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if strings.HasPrefix(stdout.String(), "Babel ") || !strings.Contains(stdout.String(), `"service":"babel"`) {
+		t.Fatalf("piped stdin -v should compile input instead of printing version, got stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+
+	// 4. Piped non-empty stdin with `-v -json` returns CompileResp JSON, not version JSON.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"-v", "-json"}, strings.NewReader(pipedJSON), false, &stdout, &stderr); code != 0 {
+		t.Fatalf("piped stdin -v -json exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	var resp CompileResp
+	if err := json.Unmarshal(stdout.Bytes(), &resp); err != nil || resp.Strategy != "local_fast" {
+		t.Fatalf("piped stdin -v -json did not run compile path: err=%v out=%s", err, stdout.String())
+	}
+
+	// 5. Explicit `--version` / `-V` still prints version even with piped stdin.
+	for _, flagArg := range []string{"--version", "-V"} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI([]string{flagArg}, strings.NewReader(pipedJSON), false, &stdout, &stderr); code != 0 {
+			t.Fatalf("piped %s exit=%d stderr=%s", flagArg, code, stderr.String())
+		}
+		if !strings.HasPrefix(stdout.String(), "Babel ") {
+			t.Fatalf("piped %s should still print version, got %q", flagArg, stdout.String())
+		}
+	}
+}
+
+func TestCLIEnglishModeNoChineseLeaksAcrossSubcommands(t *testing.T) {
+	_, cfgPath := isolateInitTestEnv(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	t.Setenv("DO_NOT_TRACK", "1")
+	t.Setenv("BABEL_LANG", "")
+	t.Setenv("LC_ALL", "")
+	t.Setenv("LC_MESSAGES", "")
+	t.Setenv("LANG", "en_US.UTF-8")
+
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"--config", cfgPath, "init", "--yes", "--preset", "local_only"}, strings.NewReader(""), false, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %d %s", code, stderr.String())
+	}
+
+	// 1. doctor: zero Chinese outside documented upstreams.detail markers (显式配置/需覆盖).
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"--config", cfgPath, "--lang", "en", "doctor"}, strings.NewReader(""), false, &stdout, &stderr); code != 0 {
+		t.Fatalf("doctor en failed: %d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+	for _, line := range strings.Split(stdout.String()+"\n"+stderr.String(), "\n") {
+		if strings.Contains(line, "openai-chat=显式配置") || strings.Contains(line, "openai-chat=需覆盖") {
+			continue
+		}
+		if containsHanRune(line) {
+			t.Fatalf("doctor --lang en leaked Chinese line: %q", line)
+		}
+	}
+
+	// 2. analyze, service bogus, completion bogus, config set, config profiles, --unknown-flag.
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		wantCode int
+	}{
+		{"analyze", []string{"--lang", "en", "analyze", "{\n  \"alpha\": 1,\n  \"beta\": 2\n}"}, 0},
+		{"service_bogus", []string{"--lang", "en", "service", "bogus"}, 2},
+		{"completion_bogus", []string{"--lang", "en", "completion", "bogus"}, 1},
+		{"config_set", []string{"--config", cfgPath, "--lang", "en", "config", "set", "--profile", "default", "--model", "gpt-4o-mini"}, 0},
+		{"config_profiles", []string{"--config", cfgPath, "--lang", "en", "config", "profiles"}, 0},
+		{"unknown_flag", []string{"--lang", "en", "--unknown-flag-xyz"}, 2},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		code := runCLI(tc.args, strings.NewReader(""), true, &stdout, &stderr)
+		if code != tc.wantCode {
+			t.Fatalf("%s exit=%d; want %d (stdout=%q stderr=%q)", tc.name, code, tc.wantCode, stdout.String(), stderr.String())
+		}
+		combined := stdout.String() + "\n" + stderr.String()
+		if containsHanRune(combined) {
+			t.Fatalf("%s leaked Chinese in --lang en mode:\n%s", tc.name, combined)
+		}
+	}
+
+	// 3. mcp TTY guidance in English mode has zero Chinese.
+	origTTY := isMCPStdinTTY
+	isMCPStdinTTY = func(io.Reader) bool { return true }
+	t.Cleanup(func() { isMCPStdinTTY = origTTY })
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"--lang", "en", "mcp"}, strings.NewReader(""), true, &stdout, &stderr); code != 0 {
+		t.Fatalf("mcp TTY en failed: code=%d", code)
+	}
+	if containsHanRune(stdout.String() + stderr.String()) {
+		t.Fatalf("mcp TTY guidance leaked Chinese under --lang en:\n%s", stderr.String())
 	}
 }

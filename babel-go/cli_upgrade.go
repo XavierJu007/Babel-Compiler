@@ -1054,6 +1054,7 @@ func reorderUpgradeArgs(args []string) []string {
 func runUpgradeCommand(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("babel upgrade", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {}
 
 	checkOnly := fs.Bool("check", false, cliText("仅检查最新版本而不安装", "Check for latest version without installing"))
 	forceFlag := fs.Bool("force", false, cliText("强制重新安装（含开发版或同版本覆盖）", "Force reinstall even on dev builds or same version"))
@@ -1061,20 +1062,9 @@ func runUpgradeCommand(args []string, stdout, stderr io.Writer) int {
 	noRefresh := fs.Bool("no-refresh", false, cliText("升级后跳过已安装 Agent 集成刷新", "Skip post-upgrade install --refresh"))
 	jsonOut := fs.Bool("json", false, cliText("以 JSON 格式输出结果", "Output machine-readable JSON"))
 
-	fs.Usage = func() {
-		fmt.Fprintln(stderr, cliText(
-			"用法: babel upgrade [版本号] [--check] [-f|--force] [--no-refresh] [--json]",
-			"Usage: babel upgrade [version] [--check] [-f|--force] [--no-refresh] [--json]",
-		))
-		fmt.Fprintln(stderr, cliText(
-			"\n自动检测安装方式（独立二进制 / Homebrew / Scoop），执行 SHA256 校验与原子升级。",
-			"\nAuto-detects install method (standalone / Homebrew / Scoop) and performs SHA256-verified atomic upgrade.",
-		))
-		fs.PrintDefaults()
-	}
-
 	if err := fs.Parse(reorderUpgradeArgs(args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			printSubcommandHelp("upgrade", stdout, stderr)
 			return 0
 		}
 		return 2
@@ -1438,10 +1428,11 @@ func runUpgradeCommand(args []string, stdout, stderr io.Writer) int {
 		for _, d := range drifted {
 			lines = append(lines, fmt.Sprintf("PID %d  %s  (%s -> %s)", d.PID, d.Addr, firstNonEmpty(d.Version, "unknown"), targetTag))
 		}
-		lines = append(lines, cliText(
-			"重启方式: babel daemon stop && babel serve（或重启已安装的 babel service）",
-			"Restart with: babel daemon stop && babel serve (or restart your installed babel service)",
-		))
+		restartCmd := daemonDriftRestartCmd(liveDaemons)
+		lines = append(lines, fmt.Sprintf(cliText(
+			"重启方式: %s（或重启已安装的 babel service）",
+			"Restart with: %s (or restart your installed babel service)",
+		), restartCmd))
 		ui.StepWarn(fmt.Sprintf(cliText("检测到 %d 个运行中的旧版本 Babel 代理守护进程", "%d running local Babel daemon(s) still on an older version"), len(drifted)))
 		ui.Note(cliText("版本漂移守护进程", "Drifted daemons"), strings.Join(lines, "\n"))
 	}

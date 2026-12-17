@@ -203,6 +203,7 @@ func TestCLIWrapInjectsProxyEnvReusesServerAndForwardsExitCode(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
+	t.Setenv("BABEL_LANG", "zh")
 	beforeCalls := upstreamCalls.Load()
 	code = runCLI([]string{
 		"wrap",
@@ -305,6 +306,7 @@ func TestCLIWrapAutoReusesDefaultProxyAndPrintsSessionStats(t *testing.T) {
 		t.Fatalf("os.Executable: %v", err)
 	}
 	t.Setenv("BABEL_WRAP_STATS_HELPER", "1")
+	t.Setenv("BABEL_LANG", "zh")
 
 	var stdout, stderr bytes.Buffer
 	code := runCLIWrap([]string{"--", exe, "-test.run=^TestCLIWrapStatsHelperProcess$"}, strings.NewReader(""), &stdout, &stderr)
@@ -425,6 +427,7 @@ func TestCLIWrapDisplaysDryRunStatusWhenReusingProxy(t *testing.T) {
 		t.Fatalf("os.Executable: %v", err)
 	}
 	t.Setenv("BABEL_WRAP_STATS_HELPER", "1")
+	t.Setenv("BABEL_LANG", "zh")
 
 	dryTrue := true
 	dryAddr, shutdownDry, _, err := startEmbeddedProxyServer(serverStartOpts{

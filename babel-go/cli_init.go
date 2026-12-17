@@ -361,10 +361,32 @@ func runInitInteractivePrompts(
 	}
 	ui.Note(cliText("选择模式", "Choose mode"), menuBody.String())
 
-	selStr := promptLineWithDefault(r, out, cliText("输入序号", "Select option"), defaultChoice)
-	selIdx, err := strconv.Atoi(selStr)
-	if err != nil || selIdx < 1 || selIdx > len(options) {
-		selIdx = 1
+	selIdx := 1
+	if defIdx, err := strconv.Atoi(defaultChoice); err == nil && defIdx >= 1 && defIdx <= len(options) {
+		selIdx = defIdx
+	}
+	const maxMenuAttempts = 5
+	for attempt := 0; attempt < maxMenuAttempts; attempt++ {
+		fmt.Fprintf(out, "  %s [%s]: ", cliText("输入序号", "Select option"), defaultChoice)
+		line, readErr := r.ReadString('\n')
+		if readErr != nil && len(line) == 0 {
+			break
+		}
+		selStr := strings.TrimSpace(line)
+		if selStr == "" {
+			break
+		}
+		if parsed, convErr := strconv.Atoi(selStr); convErr == nil && parsed >= 1 && parsed <= len(options) {
+			selIdx = parsed
+			break
+		}
+		ui.StepWarn(fmt.Sprintf(
+			cliText("无效选项 %q，请输入 1-%d（直接回车使用默认 [%s]）", "Invalid selection %q; enter 1-%d (or press Enter for [%s])"),
+			selStr, len(options), defaultChoice,
+		))
+		if readErr != nil {
+			break
+		}
 	}
 	picked := options[selIdx-1].kind
 	switch picked {
@@ -719,9 +741,14 @@ func runInitCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) in
 			cliText("策略预设 [%s] · 编译模型: %s (%s, key=%s)", "Strategy preset [%s] · Compiler: %s (%s, key=%s)"),
 			prof.StrategyPreset, prof.Model, rep.Compiler.BaseURL, rep.Compiler.APIKeyMasked,
 		))
-	} else {
+	} else if prof.StrategyPreset == StrategyPresetLocalOnly {
 		ui.StepDone(fmt.Sprintf(
 			cliText("策略预设 [%s]（零密钥 <1ms 本地压缩；随时可补充编译模型升级到 balanced）", "Strategy preset [%s] (zero-key <1ms local compaction; add a compiler model anytime for balanced)"),
+			prof.StrategyPreset,
+		))
+	} else {
+		ui.StepWarn(fmt.Sprintf(
+			cliText("策略预设 [%s]（未配置编译模型 API Key；当前仅启用本地压缩与工具去重，可运行 `babel config set --api-key env:VAR` 补全）", "Strategy preset [%s] (no compiler API key configured; local compaction & dedup active until you add a compiler key via `babel config set --api-key env:VAR`)"),
 			prof.StrategyPreset,
 		))
 	}

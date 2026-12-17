@@ -272,6 +272,130 @@ func TestDistillToolOutputAcrossToolTypes(t *testing.T) {
 	})
 }
 
+func TestDistillNumberedCodeGuttersAndTSVGuard(t *testing.T) {
+	buildNumberedGo := func(startLine, count int, sep string) string {
+		var sb strings.Builder
+		if sep == "tab" {
+			sb.WriteString("## internal/service/pipeline.go\n")
+		}
+		for i := 0; i < count; i++ {
+			ln := startLine + i
+			var code string
+			switch {
+			case i == 0:
+				code = "package service"
+			case i == 1:
+				code = `import "fmt"`
+			case i%35 == 0:
+				code = fmt.Sprintf("func processStage%d(ctx string, seq int) error {", i)
+			case i%35 == 34:
+				code = "}"
+			default:
+				code = fmt.Sprintf("\t_ = fmt.Sprintf(\"executing stage step %%d with diagnostic payload %%d\", %d, %d*3)", ln, ln)
+			}
+			switch sep {
+			case "arrow":
+				fmt.Fprintf(&sb, "%6d→%s\n", ln, code)
+			case "tab":
+				fmt.Fprintf(&sb, "%d\t%s\n", ln, code)
+			}
+		}
+		return sb.String()
+	}
+
+	t.Run("claude_read_arrow_gutter_distills_with_real_line_numbers", func(t *testing.T) {
+		raw := buildNumberedGo(100, 120, "arrow")
+		if !LooksLikeCodeToolOutput(raw) {
+			t.Fatalf("expected Claude Code Read arrow-gutter file to be classified as code")
+		}
+		out, origTok, compTok, changed := DistillToolResultDeterministic(raw, "epoch", nil)
+		if !changed || compTok*100 > origTok*60 {
+			t.Fatalf("expected >=40%% epoch distillation on Read arrow code, got changed=%v %d -> %d", changed, origTok, compTok)
+		}
+		for _, want := range []string{"package service", "func processStage35", "func processStage70", "(L115-L134)"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("arrow-gutter distilled code missing %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("codegraph_tab_gutter_distills_with_real_line_numbers", func(t *testing.T) {
+		raw := buildNumberedGo(50, 120, "tab")
+		if !LooksLikeCodeToolOutput(raw) {
+			t.Fatalf("expected codegraph_explore tab-gutter file to be classified as code")
+		}
+		out, origTok, compTok, changed := DistillToolResultDeterministic(raw, "epoch", nil)
+		if !changed || compTok*100 > origTok*60 {
+			t.Fatalf("expected >=40%% epoch distillation on tab code, got changed=%v %d -> %d", changed, origTok, compTok)
+		}
+		for _, want := range []string{"## internal/service/pipeline.go", "func processStage35", "func processStage70", "(L64-L84)"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("tab-gutter distilled code missing %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("tabular_tsv_and_psql_not_misclassified_as_code", func(t *testing.T) {
+		// 1. Multi-column TSV with sequential 1..45 IDs and keyword-like cell values.
+		var multiTSV strings.Builder
+		multiTSV.WriteString("id\tkind\temail\tregion\tstatus\n")
+		kinds := []string{"class", "type", "return", "export", "import"}
+		for i := 1; i <= 45; i++ {
+			fmt.Fprintf(&multiTSV, "%d\t%s\tuser%02d@example.com\tus-east-1\tok\n", i, kinds[i%len(kinds)], i)
+		}
+		if LooksLikeCodeToolOutput(multiTSV.String()) {
+			t.Fatalf("multi-column TSV with sequential IDs was misclassified as code")
+		}
+
+		// 2. 2-column TSV with header and sequential IDs.
+		var twoColHeader strings.Builder
+		twoColHeader.WriteString("id\tpayload\n")
+		for i := 1; i <= 45; i++ {
+			fmt.Fprintf(&twoColHeader, "%d\trecord_row_payload_value_%03d\n", i, i)
+		}
+		if LooksLikeCodeToolOutput(twoColHeader.String()) {
+			t.Fatalf("2-column TSV with header was misclassified as code")
+		}
+
+		// 3. Headerless 2-column sequential ID TSV without code syntax.
+		var twoColPlain strings.Builder
+		for i := 1; i <= 45; i++ {
+			fmt.Fprintf(&twoColPlain, "%d\tmetric_sample_value_%03d\n", i, i)
+		}
+		if LooksLikeCodeToolOutput(twoColPlain.String()) {
+			t.Fatalf("headerless 2-column TSV was misclassified as code")
+		}
+
+		// 4. Leading-zero ID TSV.
+		var zeroPad strings.Builder
+		for i := 1; i <= 45; i++ {
+			fmt.Fprintf(&zeroPad, "%02d\tfunc_name_%02d\tactive\n", i, i)
+		}
+		if LooksLikeCodeToolOutput(zeroPad.String()) {
+			t.Fatalf("leading-zero TSV was misclassified as code")
+		}
+
+		// 5. Non-sequential numeric ID TSV.
+		var nonSeq strings.Builder
+		for i := 1; i <= 45; i++ {
+			fmt.Fprintf(&nonSeq, "%d\tservice_%02d\tok\n", i*17, i)
+		}
+		if LooksLikeCodeToolOutput(nonSeq.String()) {
+			t.Fatalf("non-sequential ID TSV was misclassified as code")
+		}
+
+		// 6. Psql space-padded pipe table (" 1 | ...").
+		var psql strings.Builder
+		psql.WriteString(" id | email               | status\n----+---------------------+--------\n")
+		for i := 1; i <= 45; i++ {
+			fmt.Fprintf(&psql, " %2d | user%03d@example.com | active\n", i, i)
+		}
+		if LooksLikeCodeToolOutput(psql.String()) {
+			t.Fatalf("psql aligned pipe table was misclassified as code")
+		}
+	})
+}
+
 func TestCompileStrategyHelpers(t *testing.T) {
 	if got := NormalizeCompileStrategy("local_fast"); got != "local" {
 		t.Fatalf("NormalizeCompileStrategy(local_fast) = %q, want local", got)

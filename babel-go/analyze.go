@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -906,7 +907,7 @@ func isLiteralDominatedForAuto(comp LiteralComposition) bool {
 
 func estimateBreakEvenTurns(origTok, proseTok int, strat string, p *Profile) (int, string) {
 	if strat == "passthrough" || strat == "local_fast" {
-		return 0, "零 LLM 成本，无需回本轮次"
+		return 0, cliText("零 LLM 成本，无需回本轮次", "zero LLM cost; immediate break-even")
 	}
 	if proseTok <= 0 {
 		proseTok = origTok
@@ -916,19 +917,28 @@ func estimateBreakEvenTurns(origTok, proseTok int, strat string, p *Profile) (in
 	expectedSavedPerTurn := math.Max(10, float64(proseTok)*0.28)
 
 	compInPrice, compOutPrice, consPrice := 0.14, 0.28, 3.0
-	basis := "按参考单价 (编 $0.14/$0.28 -> 消 $3.0/1M) 与预估散文节省(~28%)估算"
+	basis := cliText(
+		"按参考单价 (编 $0.14/$0.28 -> 消 $3.0/1M) 与预估散文节省(~28%)估算",
+		"estimated using reference rates (compiler $0.14/$0.28 -> consumer $3.0/1M) and ~28% prose savings",
+	)
 	if p != nil && (p.CompilerInputUSDPer1M > 0 || p.CompilerOutputUSDPer1M > 0 || p.ConsumerInputUSDPer1M > 0) {
 		if p.ConsumerInputUSDPer1M <= 0 {
 			turns := int(math.Ceil((compIn + compOut) / expectedSavedPerTurn))
 			if turns < 1 {
 				turns = 1
 			}
-			return turns, "当前方案未填消费单价，按净 Token 盈亏比与预估散文节省(~28%)估算"
+			return turns, cliText(
+				"当前方案未填消费单价，按净 Token 盈亏比与预估散文节省(~28%)估算",
+				"consumer input price unset; estimated by net token break-even and ~28% prose savings",
+			)
 		}
 		compInPrice = p.CompilerInputUSDPer1M
 		compOutPrice = p.CompilerOutputUSDPer1M
 		consPrice = p.ConsumerInputUSDPer1M
-		basis = "按当前方案美元单价与预估散文压缩率(~28%)估算"
+		basis = cliText(
+			"按当前方案美元单价与预估散文压缩率(~28%)估算",
+			"estimated using profile USD pricing and ~28% prose reduction",
+		)
 	}
 	compileCost := compIn*compInPrice + compOut*compOutPrice
 	savedPerTurn := expectedSavedPerTurn * consPrice
@@ -946,7 +956,7 @@ func estimateBreakEvenTurns(origTok, proseTok int, strat string, p *Profile) (in
 // recommended compile strategy, domain suggestions, and break-even estimate with zero LLM calls.
 func analyzePrompt(text, encoding string, p *Profile) (PromptAnalysis, error) {
 	if strings.TrimSpace(text) == "" {
-		return PromptAnalysis{}, fmt.Errorf("分析文本不能为空")
+		return PromptAnalysis{}, fmt.Errorf("%s", cliText("分析文本不能为空", "input text cannot be empty"))
 	}
 	enc := strings.TrimSpace(encoding)
 	if enc == "" && p != nil {
@@ -993,44 +1003,77 @@ func analyzePrompt(text, encoding string, p *Profile) (PromptAnalysis, error) {
 	case isNonProse:
 		if localChanged {
 			strat = "local_fast"
-			reasons = append(reasons, fmt.Sprintf("识别为纯 JSON/结构化载荷，本地无损压缩可立即节省 %d tok (-%.1f%%)", localSaved, localPct))
+			reasons = append(reasons, fmt.Sprintf(cliText(
+				"识别为纯 JSON/结构化载荷，本地无损压缩可立即节省 %d tok (-%.1f%%)",
+				"Detected structured/JSON payload; deterministic local compaction saves %d tok (-%.1f%%)",
+			), localSaved, localPct))
 		} else {
 			strat = "passthrough"
-			reasons = append(reasons, "识别为紧凑非散文载荷（代码围栏或已紧凑 JSON），建议原样直通 (<1ms)")
+			reasons = append(reasons, cliText(
+				"识别为紧凑非散文载荷（代码围栏或已紧凑 JSON），建议原样直通 (<1ms)",
+				"Detected already-compact non-prose payload (code fence or minified JSON); passthrough recommended (<1ms)",
+			))
 		}
 	case trimmedRunes < autoMinLLMRunes || origTok < autoMinLLMTokens:
 		if localChanged {
 			strat = "local_fast"
-			reasons = append(reasons, fmt.Sprintf("短文本 (<%d 字或 <%d tok) 存在冗余格式，推荐 local_fast (<1ms) 节省 %d tok", autoMinLLMRunes, autoMinLLMTokens, localSaved))
+			reasons = append(reasons, fmt.Sprintf(cliText(
+				"短文本 (<%d 字或 <%d tok) 存在冗余格式，推荐 local_fast (<1ms) 节省 %d tok",
+				"Short text (<%d chars or <%d tok) has formatting overhead; local_fast (<1ms) saves %d tok",
+			), autoMinLLMRunes, autoMinLLMTokens, localSaved))
 		} else {
 			strat = "passthrough"
-			reasons = append(reasons, fmt.Sprintf("短文本 (<%d 字或 <%d tok) 低于 LLM 压缩收益阈值，建议原样直通避免膨胀与往返耗时", autoMinLLMRunes, autoMinLLMTokens))
+			reasons = append(reasons, fmt.Sprintf(cliText(
+				"短文本 (<%d 字或 <%d tok) 低于 LLM 压缩收益阈值，建议原样直通避免膨胀与往返耗时",
+				"Short text (<%d chars or <%d tok) is below the LLM compression threshold; passthrough avoids overhead",
+			), autoMinLLMRunes, autoMinLLMTokens))
 		}
 	case isLiteralDominatedForAuto(comp):
 		if localChanged {
 			strat = "local_fast"
-			reasons = append(reasons, fmt.Sprintf("受保护字面量/JSON 占比较高 (%.1f%%，含 JSON %.1f%%，散文仅 %d tok)，推荐 local_fast (<1ms) 节省 %d tok", protRatio*100, comp.JSONRatio*100, proseTok, localSaved))
+			reasons = append(reasons, fmt.Sprintf(cliText(
+				"受保护字面量/JSON 占比较高 (%.1f%%，含 JSON %.1f%%，散文仅 %d tok)，推荐 local_fast (<1ms) 节省 %d tok",
+				"High protected literal/JSON ratio (%.1f%%, JSON %.1f%%, prose %d tok); local_fast (<1ms) saves %d tok",
+			), protRatio*100, comp.JSONRatio*100, proseTok, localSaved))
 		} else {
 			strat = "passthrough"
-			reasons = append(reasons, fmt.Sprintf("受保护字面量/JSON 占比偏高 (%.1f%%，含 JSON %.1f%%，可改写散文仅 %d tok)，自动直通避免低收益 LLM 往返（可用 deep 强制编译）", protRatio*100, comp.JSONRatio*100, proseTok))
+			reasons = append(reasons, fmt.Sprintf(cliText(
+				"受保护字面量/JSON 占比偏高 (%.1f%%，含 JSON %.1f%%，可改写散文仅 %d tok)，自动直通避免低收益 LLM 往返（可用 deep 强制编译）",
+				"High protected literal/JSON ratio (%.1f%%, JSON %.1f%%, rewritable prose %d tok); auto-passthrough avoids low-yield LLM compile (use deep to force)",
+			), protRatio*100, comp.JSONRatio*100, proseTok))
 		}
 	default:
 		if willParallel {
 			strat = "llm_parallel"
-			reasons = append(reasons, "长文本超过并行分块阈值，推荐并行语义编译并配合缓存复用")
+			reasons = append(reasons, cliText(
+				"长文本超过并行分块阈值，推荐并行语义编译并配合缓存复用",
+				"Long prompt exceeds parallel chunk threshold; parallel semantic compilation with cache reuse recommended",
+			))
 		} else {
 			strat = "llm_compile"
-			reasons = append(reasons, fmt.Sprintf("可压缩散文 %d tok，适合高密度巴别语编译", proseTok))
+			reasons = append(reasons, fmt.Sprintf(cliText(
+				"可压缩散文 %d tok，适合高密度巴别语编译",
+				"%d tokens of compressible prose; well suited for semantic Babel compilation",
+			), proseTok))
 		}
 		if protRatio >= 0.55 || comp.JSONRatio >= 0.25 {
-			reasons = append(reasons, fmt.Sprintf("提示: %.1f%% 内容属于受保护字面量（其中 JSON %d tok），净降幅主要来自其余 %d tok 散文", protRatio*100, comp.JSONTokens, proseTok))
+			reasons = append(reasons, fmt.Sprintf(cliText(
+				"提示: %.1f%% 内容属于受保护字面量（其中 JSON %d tok），净降幅主要来自其余 %d tok 散文",
+				"Note: %.1f%% consists of protected literals (JSON %d tok); savings come mainly from the remaining %d prose tokens",
+			), protRatio*100, comp.JSONTokens, proseTok))
 		}
 		if localChanged {
-			reasons = append(reasons, fmt.Sprintf("仅本地无损预清理即可先省 %d tok (-%.1f%%)", localSaved, localPct))
+			reasons = append(reasons, fmt.Sprintf(cliText(
+				"仅本地无损预清理即可先省 %d tok (-%.1f%%)",
+				"Deterministic local pre-compaction alone saves %d tok (-%.1f%%)",
+			), localSaved, localPct))
 		}
 	}
 	if toolOnlySaved > 0 {
-		reasons = append(reasons, fmt.Sprintf("检测到 ANSI/终端进度输出：经透明代理工具结果瘦身路径可额外节省 %d tok（常规 -strategy local 不启用工具结果专用清理）", toolOnlySaved))
+		reasons = append(reasons, fmt.Sprintf(cliText(
+			"检测到 ANSI/终端进度输出：经透明代理工具结果瘦身路径可额外节省 %d tok（常规 -strategy local 不启用工具结果专用清理）",
+			"ANSI/terminal progress output detected: proxy tool-result compaction can save an additional %d tok",
+		), toolOnlySaved))
 	}
 
 	turns, basis := estimateBreakEvenTurns(origTok, proseTok, strat, p)
@@ -1063,19 +1106,17 @@ func analyzePrompt(text, encoding string, p *Profile) (PromptAnalysis, error) {
 func runCLIAnalyze(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("analyze", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {}
 
-	file := fs.String("f", "", "从文件读取待分析文本")
-	globPattern := fs.String("glob", "", "批量扫描匹配文件（支持 ** 递归）")
-	encoding := fs.String("encoding", "", "Token 计数编码：estimate | cl100k_base | o200k_base")
-	profileName := fs.String("profile", "", "可选配置方案名称（仅用于继承编码和美元单价，不需要 API Key）")
-	jsonOut := fs.Bool("json", false, "以结构化 JSON 输出分析报告")
-	fs.Usage = func() {
-		fmt.Fprintf(stderr, "用法: babel analyze [-f 文件 | -glob 模式 | 文本] [-encoding cl100k_base|o200k_base] [-profile 方案] [-json]\n\n零 LLM 调用、无需 API Key，快速评估 Token 构成、受保护字面量占比、本地无损空间、推荐策略与领域词典。\n")
-		fs.PrintDefaults()
-	}
+	file := fs.String("f", "", cliText("从文件读取待分析文本", "Read input text from file"))
+	globPattern := fs.String("glob", "", cliText("批量扫描匹配文件（支持 ** 递归）", "Batch scan files matching glob (supports ** recursion)"))
+	encoding := fs.String("encoding", "", cliText("Token 计数编码：estimate | cl100k_base | o200k_base", "Token encoding: estimate | cl100k_base | o200k_base"))
+	profileName := fs.String("profile", "", cliText("可选配置方案名称（仅用于继承编码和美元单价，不需要 API Key）", "Optional profile name (inherits encoding and USD pricing; no API key required)"))
+	jsonOut := fs.Bool("json", false, cliText("以结构化 JSON 输出分析报告", "Output structured JSON report"))
 
 	if err := fs.Parse(args); err != nil {
-		if err == flag.ErrHelp {
+		if errors.Is(err, flag.ErrHelp) {
+			printSubcommandHelp("analyze", stdout, stderr)
 			return 0
 		}
 		return 2
@@ -1093,14 +1134,14 @@ func runCLIAnalyze(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stde
 
 	if pattern := strings.TrimSpace(*globPattern); pattern != "" {
 		if strings.TrimSpace(*file) != "" || fs.NArg() > 0 {
-			return writeCLIError(stderr, stdout, *jsonOut, "-glob 不能与 -f 或位置文本同时使用")
+			return writeCLIError(stderr, stdout, *jsonOut, cliText("-glob 不能与 -f 或位置文本同时使用", "-glob cannot be combined with -f or positional text"))
 		}
 		matches, err := expandCLIGlob(pattern)
 		if err != nil {
-			return writeCLIError(stderr, stdout, *jsonOut, fmt.Sprintf("解析 -glob 失败: %v", err))
+			return writeCLIError(stderr, stdout, *jsonOut, fmt.Sprintf("%s: %v", cliText("解析 -glob 失败", "failed to expand -glob"), err))
 		}
 		if len(matches) == 0 {
-			return writeCLIError(stderr, stdout, *jsonOut, fmt.Sprintf("未匹配到任何文件: %s", pattern))
+			return writeCLIError(stderr, stdout, *jsonOut, fmt.Sprintf("%s: %s", cliText("未匹配到任何文件", "no files matched pattern"), pattern))
 		}
 		type globAnalysisItem struct {
 			File     string          `json:"file"`
@@ -1141,7 +1182,7 @@ func runCLIAnalyze(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stde
 				"files":                   items,
 			})
 		} else {
-			fmt.Fprintf(stdout, "Babel Analyze 批量诊断 (%d 文件)\n", len(matches))
+			fmt.Fprintf(stdout, cliText("Babel Analyze 批量诊断 (%d 文件)\n", "Babel Analyze Batch Report (%d files)\n"), len(matches))
 			for _, item := range items {
 				if item.Error != "" {
 					fmt.Fprintf(stdout, "  [ERR] %-32s %s\n", item.File, item.Error)
@@ -1156,10 +1197,15 @@ func runCLIAnalyze(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stde
 					}
 					domNames = strings.Join(names, ",")
 				}
-				fmt.Fprintf(stdout, "  %-32s %5d tok | 保护%4.0f%% | 本地-%d tok | 建议:%-12s | 领域:%s\n",
-					item.File, a.OriginalTokens, a.ProtectedRatio*100, a.LocalFastSavedTokens, a.RecommendedStrategy, domNames)
+				fmt.Fprintf(stdout, cliText(
+					"  %-32s %5d tok | 保护%4.0f%% | 本地-%d tok | 建议:%-12s | 领域:%s\n",
+					"  %-32s %5d tok | prot %4.0f%% | local -%d tok | strategy:%-12s | domains:%s\n",
+				), item.File, a.OriginalTokens, a.ProtectedRatio*100, a.LocalFastSavedTokens, a.RecommendedStrategy, domNames)
 			}
-			fmt.Fprintf(stdout, "\n汇总: 原文 %d tok | 零成本本地可即省 %d tok\n", totalOrig, totalLocalSaved)
+			fmt.Fprintf(stdout, cliText(
+				"\n汇总: 原文 %d tok | 零成本本地可即省 %d tok\n",
+				"\nSummary: original %d tok | zero-cost local savings %d tok\n",
+			), totalOrig, totalLocalSaved)
 		}
 		if failed > 0 {
 			return 1
@@ -1172,7 +1218,7 @@ func runCLIAnalyze(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stde
 	case strings.TrimSpace(*file) != "":
 		rawBytes, readErr := readBoundedRegularFile(*file, maxCLIGlobFileBytes)
 		if readErr != nil {
-			return writeCLIError(stderr, stdout, *jsonOut, fmt.Sprintf("无法读取文件 %s: %v", *file, readErr))
+			return writeCLIError(stderr, stdout, *jsonOut, fmt.Sprintf(cliText("无法读取文件 %s: %v", "failed to read file %s: %v"), *file, readErr))
 		}
 		input = string(rawBytes)
 	case fs.NArg() > 0:
@@ -1180,11 +1226,11 @@ func runCLIAnalyze(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stde
 	case !stdinIsTTY:
 		rawBytes, readErr := io.ReadAll(stdin)
 		if readErr != nil {
-			return writeCLIError(stderr, stdout, *jsonOut, fmt.Sprintf("读取 stdin 失败: %v", readErr))
+			return writeCLIError(stderr, stdout, *jsonOut, fmt.Sprintf("%s: %v", cliText("读取 stdin 失败", "failed to read stdin"), readErr))
 		}
 		input = string(rawBytes)
 	default:
-		fs.Usage()
+		printSubcommandHelp("analyze", stderr, stderr)
 		return 2
 	}
 
@@ -1198,29 +1244,44 @@ func runCLIAnalyze(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stde
 		return 0
 	}
 
-	fmt.Fprintf(stdout, "Babel Analyze 压缩潜力诊断 (0 LLM / 0 API Key)\n")
-	fmt.Fprintf(stdout, "  文本规模: %d tok [%s/%s] · %d 字符 · %d 行 · 语言 %s\n",
-		res.OriginalTokens, res.MeasurementEncoding, res.MeasurementKind, res.OriginalChars, res.Lines, res.Language)
+	fmt.Fprintln(stdout, cliText("Babel Analyze 压缩潜力诊断 (0 LLM / 0 API Key)", "Babel Analyze Prompt Diagnostics (0 LLM / 0 API Key)"))
+	fmt.Fprintf(stdout, cliText(
+		"  文本规模: %d tok [%s/%s] · %d 字符 · %d 行 · 语言 %s\n",
+		"  Size:      %d tok [%s/%s] · %d chars · %d lines · lang %s\n",
+	), res.OriginalTokens, res.MeasurementEncoding, res.MeasurementKind, res.OriginalChars, res.Lines, res.Language)
 	jsonExtra := ""
 	if res.JSONTokens > 0 {
-		jsonExtra = fmt.Sprintf("，含 JSON %d tok (%.1f%%)", res.JSONTokens, res.JSONRatio*100)
+		jsonExtra = fmt.Sprintf(cliText("，含 JSON %d tok (%.1f%%)", ", incl. JSON %d tok (%.1f%%)"), res.JSONTokens, res.JSONRatio*100)
 	}
-	fmt.Fprintf(stdout, "  结构构成: 受保护字面量 %d tok (%.1f%%%s) | 可压缩散文 %d tok\n",
-		res.ProtectedTokens, res.ProtectedRatio*100, jsonExtra, res.ProseTokens)
+	fmt.Fprintf(stdout, cliText(
+		"  结构构成: 受保护字面量 %d tok (%.1f%%%s) | 可压缩散文 %d tok\n",
+		"  Structure: protected literals %d tok (%.1f%%%s) | compressible prose %d tok\n",
+	), res.ProtectedTokens, res.ProtectedRatio*100, jsonExtra, res.ProseTokens)
 	if res.LocalFastChanged {
-		fmt.Fprintf(stdout, "  本地无损: %d -> %d tok (确定性节省 %d tok, -%.1f%%)\n",
-			res.OriginalTokens, res.LocalFastTokens, res.LocalFastSavedTokens, res.LocalFastSavedPct)
+		fmt.Fprintf(stdout, cliText(
+			"  本地无损: %d -> %d tok (确定性节省 %d tok, -%.1f%%)\n",
+			"  Local:     %d -> %d tok (deterministic savings %d tok, -%.1f%%)\n",
+		), res.OriginalTokens, res.LocalFastTokens, res.LocalFastSavedTokens, res.LocalFastSavedPct)
 	} else {
-		fmt.Fprintf(stdout, "  本地无损: 0 tok（无冗余空白、注释或未紧凑 JSON）\n")
+		fmt.Fprintln(stdout, cliText(
+			"  本地无损: 0 tok（无冗余空白、注释或未紧凑 JSON）",
+			"  Local:     0 tok (no redundant whitespace, comments, or unminified JSON)",
+		))
 	}
-	fmt.Fprintf(stdout, "  推荐策略: %s\n", res.RecommendedStrategy)
+	fmt.Fprintf(stdout, cliText("  推荐策略: %s\n", "  Strategy:  %s\n"), res.RecommendedStrategy)
 	for _, r := range res.Reasons {
 		fmt.Fprintf(stdout, "    - %s\n", r)
 	}
 	if res.EstimatedBreakEvenTurns > 0 {
-		fmt.Fprintf(stdout, "  预估回本: 约 %d 轮复用 (%s)\n", res.EstimatedBreakEvenTurns, res.BreakEvenBasis)
+		fmt.Fprintf(stdout, cliText(
+			"  预估回本: 约 %d 轮复用 (%s)\n",
+			"  BreakEven: ~%d reused turn(s) (%s)\n",
+		), res.EstimatedBreakEvenTurns, res.BreakEvenBasis)
 	} else {
-		fmt.Fprintf(stdout, "  预估回本: 0 轮 (%s)\n", res.BreakEvenBasis)
+		fmt.Fprintf(stdout, cliText(
+			"  预估回本: 0 轮 (%s)\n",
+			"  BreakEven: 0 turns (%s)\n",
+		), res.BreakEvenBasis)
 	}
 	if len(res.SuggestedDomains) > 0 {
 		var tags []string
@@ -1229,10 +1290,15 @@ func runCLIAnalyze(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stde
 			tags = append(tags, fmt.Sprintf("%s(score=%d)", d.Name, d.Score))
 			names = append(names, d.Name)
 		}
-		fmt.Fprintf(stdout, "  推荐领域: %s (可传 -domains %s 或 -domains auto)\n",
-			strings.Join(tags, ", "), strings.Join(names, ","))
+		fmt.Fprintf(stdout, cliText(
+			"  推荐领域: %s (可传 -domains %s 或 -domains auto)\n",
+			"  Domains:   %s (pass -domains %s or -domains auto)\n",
+		), strings.Join(tags, ", "), strings.Join(names, ","))
 	} else {
-		fmt.Fprintf(stdout, "  推荐领域: common（基础公共逻辑）\n")
+		fmt.Fprintln(stdout, cliText(
+			"  推荐领域: common（基础公共逻辑）",
+			"  Domains:   common (base domain pack)",
+		))
 	}
 	return 0
 }

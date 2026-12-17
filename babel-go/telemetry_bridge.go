@@ -976,14 +976,15 @@ func isCompilerConfigured(p Profile) bool {
 }
 
 func deriveCompilerStatus(p Profile) string {
-	preset := normalizeStrategyPreset(p.StrategyPreset)
+	pol := snapshotProxyPolicy()
+	preset := resolveActiveRuntimePreset(pol, p)
 	if !isCompilerConfigured(p) {
-		if snapshotProxyPolicy().LocalFastPath || preset == "local_only" {
+		if pol.LocalFastPath || preset == StrategyPresetLocalOnly {
 			return "local_only"
 		}
 		return "unconfigured"
 	}
-	if preset == "local_only" {
+	if preset == StrategyPresetLocalOnly {
 		return "local_only"
 	}
 	if compilerCB.IsOpen() {
