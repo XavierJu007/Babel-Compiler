@@ -1,22 +1,21 @@
 package verification
 
 import (
+	"math"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 )
 
 // These are deliberately narrow layout recognizers, not a Markdown parser or
 // a density score. Uncertain text keeps its numbers and reaches semantic review.
-var outlineLabelRE = regexp.MustCompile(`^([ ]{0,3})(?:#{1,6}[ \t]+)?([0-9]{1,3}|[一二三四五六七八九十百零〇]+)(\\?[.)、．])([ \t]*)(.+)$`)
 var outlineMarkdownHeadingRE = regexp.MustCompile(`^#{1,6}[ \t]+`)
 var outlineTreeNumberRE = regexp.MustCompile(`^(?:[0-9]{1,3}|[一二三四五六七八九十百零〇]+)[ \t]+(.+)$`)
 var outlineFenceRE = regexp.MustCompile("(?m)^ {0,3}(`{3,}|~{3,})[^\\r\\n]*")
 var outlineSectionHeadingPrefixRE = regexp.MustCompile(`(?i)^[ \t]*(?:#{1,6}[ \t]+)?(?:第\s*[0-9一二三四五六七八九十百零〇]+\s*[章节条部分]|(?:chapter|section|part|article)\s+(?:no\.?\s*)?[0-9]+)(?:[ \t]*[:：.\-][ \t]*|[ \t]+)(.+)$`)
-var outlineDateOrUnitRE = regexp.MustCompile(`(?i)^(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)(?:\b|\.)|^(?:元|万元|秒|分钟|小时|天|月|年|次|件|笔|位|毫秒|kg|g|ms|seconds?|minutes?|hours?|days?|mb|gb|tb|usd|cny)(?:$|\s)`)
 var outlineActionRE = regexp.MustCompile(`(?i)^(?:if|when|unless|only|must|shall|please|check|verify|run|execute|send|wait|record|return|use|keep|preserve|ensure|allow|deny|open|save|read|write|delete|clear|retry)\b|^(?:如果|仅当|否则|必须|不得|允许|禁止|请|若|先|再|打开|保存|读取|写入|检查|校验|验证|记录|调用|发送|等待|修改|删除|重试|将)`)
 
 type numberedOutlineLine struct {
@@ -190,8 +189,8 @@ func candidateOutlineHeading(raw string) string {
 		line = strings.TrimSpace(line[2:])
 	}
 	line = outlineMarkdownHeadingRE.ReplaceAllString(line, "")
-	if parts := outlineLabelRE.FindStringSubmatch(line); len(parts) != 0 {
-		line = parts[5]
+	if m, ok := parseOutlineLabel(line); ok {
+		line = line[m.bodyStart:]
 	} else if hasTree {
 		if parts := outlineTreeNumberRE.FindStringSubmatch(line); len(parts) != 0 {
 			line = parts[1]
@@ -239,11 +238,12 @@ func outlineHasOnlyRelationBodyWithMask(text string, mask []bool) bool {
 		if line == "" {
 			continue
 		}
-		if parts := outlineLabelRE.FindStringSubmatch(line); len(parts) != 0 {
-			if standaloneOutlineTitle(strings.TrimSpace(parts[5])) != "" {
+		if m, ok := parseOutlineLabel(line); ok {
+			body := line[m.bodyStart:]
+			if standaloneOutlineTitle(strings.TrimSpace(body)) != "" {
 				continue
 			}
-			line = parts[5]
+			line = body
 		} else if body := unnumberedMarkdownHeadingLabel(raw); body != "" && standaloneOutlineTitle(body) != "" {
 			continue
 		}
@@ -310,14 +310,42 @@ func numberedOutlineLines(text string) []numberedOutlineLine {
 	return numberedOutlineLinesWithMask(text, outlineLiteralMask(text))
 }
 
-func couldStartOutlineLabel(line string) bool {
+type outlineLabelMatch struct {
+	indentEnd  int // group 1: line[0:indentEnd]
+	labelStart int // group 2: line[labelStart:labelEnd]
+	labelEnd   int
+	punctStart int // group 3: line[punctStart:punctEnd]
+	punctEnd   int
+	spaceStart int // group 4: line[spaceStart:spaceEnd]
+	spaceEnd   int
+	bodyStart  int // group 5: line[bodyStart:]
+	arabicNum  int
+	arabic     bool
+}
+
+func isOutlineLabelCJKNumeral(r rune) bool {
+	switch r {
+	case '一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '百', '零', '〇':
+		return true
+	}
+	return false
+}
+
+// parseOutlineLabel is a zero-allocation deterministic prefix scanner matching
+// `^([ ]{0,3})(?:#{1,6}[ \t]+)?([0-9]{1,3}|[一二三四五六七八九十百零〇]+)(\\?[.)、．])([ \t]*)(.+)$`
+// with exact RE2 group-index parity.
+func parseOutlineLabel(line string) (outlineLabelMatch, bool) {
 	n := len(line)
+	if n == 0 {
+		return outlineLabelMatch{}, false
+	}
 	p := 0
 	for p < n && p < 3 && line[p] == ' ' {
 		p++
 	}
+	indentEnd := p
 	if p >= n {
-		return false
+		return outlineLabelMatch{}, false
 	}
 	if line[p] == '#' {
 		hStart := p
@@ -329,11 +357,234 @@ func couldStartOutlineLabel(line string) bool {
 			p++
 		}
 		if p == spStart || p >= n {
+			return outlineLabelMatch{}, false
+		}
+	}
+	labelStart := p
+	arabic := false
+	arabicNum := 0
+	if b := line[p]; b >= '0' && b <= '9' {
+		arabic = true
+		dEnd := p
+		for dEnd < n && dEnd-p < 3 && line[dEnd] >= '0' && line[dEnd] <= '9' {
+			arabicNum = arabicNum*10 + int(line[dEnd]-'0')
+			dEnd++
+		}
+		p = dEnd
+	} else if b >= utf8.RuneSelf {
+		for p < n && line[p] >= utf8.RuneSelf {
+			r, w := utf8.DecodeRuneInString(line[p:])
+			if !isOutlineLabelCJKNumeral(r) {
+				break
+			}
+			p += w
+		}
+		if p == labelStart {
+			return outlineLabelMatch{}, false
+		}
+	} else {
+		return outlineLabelMatch{}, false
+	}
+	labelEnd := p
+	if p >= n {
+		return outlineLabelMatch{}, false
+	}
+	punctStart := p
+	if line[p] == '\\' {
+		p++
+		if p >= n {
+			return outlineLabelMatch{}, false
+		}
+	}
+	switch line[p] {
+	case '.', ')':
+		p++
+	case 0xe3:
+		// '、' = U+3001 = E3 80 81
+		if p+3 <= n && line[p+1] == 0x80 && line[p+2] == 0x81 {
+			p += 3
+		} else {
+			return outlineLabelMatch{}, false
+		}
+	case 0xef:
+		// '．' = U+FF0E = EF BC 8E
+		if p+3 <= n && line[p+1] == 0xbc && line[p+2] == 0x8e {
+			p += 3
+		} else {
+			return outlineLabelMatch{}, false
+		}
+	default:
+		return outlineLabelMatch{}, false
+	}
+	punctEnd := p
+	spaceStart := p
+	for p < n && (line[p] == ' ' || line[p] == '\t') {
+		p++
+	}
+	if p == n {
+		if p == spaceStart {
+			return outlineLabelMatch{}, false
+		}
+		// Match RE2 greedy backtracking: ([ \t]*) yields 1 byte to satisfy (.+).
+		p--
+	} else if strings.IndexByte(line[p:], '\n') >= 0 {
+		return outlineLabelMatch{}, false
+	}
+	return outlineLabelMatch{
+		indentEnd:  indentEnd,
+		labelStart: labelStart,
+		labelEnd:   labelEnd,
+		punctStart: punctStart,
+		punctEnd:   punctEnd,
+		spaceStart: spaceStart,
+		spaceEnd:   p,
+		bodyStart:  p,
+		arabicNum:  arabicNum,
+		arabic:     arabic,
+	}, true
+}
+
+// matchOutlineRE2FoldPrefix matches an ASCII lowercase literal at the start of s
+// with Go RE2 (?i) Unicode SimpleFold parity (including U+017F 'ſ' -> 's' and U+212A 'K' -> 'k').
+func matchOutlineRE2FoldPrefix(s, lower string) (int, bool) {
+	pos := 0
+	for i := 0; i < len(lower); i++ {
+		if pos >= len(s) {
+			return 0, false
+		}
+		b := s[pos]
+		want := lower[i]
+		if b < utf8.RuneSelf {
+			if b >= 'A' && b <= 'Z' {
+				b |= 0x20
+			}
+			if b != want {
+				return 0, false
+			}
+			pos++
+			continue
+		}
+		if want == 's' && pos+2 <= len(s) && b == 0xc5 && s[pos+1] == 0xbf {
+			pos += 2
+			continue
+		}
+		if want == 'k' && pos+3 <= len(s) && b == 0xe2 && s[pos+1] == 0x84 && s[pos+2] == 0xaa {
+			pos += 3
+			continue
+		}
+		return 0, false
+	}
+	return pos, true
+}
+
+func matchOutlineMonth(s, lower string) bool {
+	end, ok := matchOutlineRE2FoldPrefix(s, lower)
+	if !ok {
+		return false
+	}
+	return end == len(s) || !isOutlineWordByte(s[end])
+}
+
+func matchOutlineUnit(s, lower string) bool {
+	end, ok := matchOutlineRE2FoldPrefix(s, lower)
+	if !ok {
+		return false
+	}
+	return end == len(s) || isOutlineRE2Space(s[end])
+}
+
+func matchOutlineUnitOptS(s, lower string) bool {
+	end, ok := matchOutlineRE2FoldPrefix(s, lower)
+	if !ok {
+		return false
+	}
+	if end == len(s) || isOutlineRE2Space(s[end]) {
+		return true
+	}
+	b := s[end]
+	if b == 's' || b == 'S' {
+		end++
+		return end == len(s) || isOutlineRE2Space(s[end])
+	}
+	if end+2 <= len(s) && b == 0xc5 && s[end+1] == 0xbf {
+		end += 2
+		return end == len(s) || isOutlineRE2Space(s[end])
+	}
+	return false
+}
+
+// matchesOutlineDateOrUnit is a zero-allocation deterministic prefix scanner matching
+// `(?i)^(?:january|...|dec)(?:\b|\.)|^(?:元|万元|...|cny)(?:$|\s)` with exact RE2 parity.
+func matchesOutlineDateOrUnit(s string) bool {
+	n := len(s)
+	if n == 0 {
+		return false
+	}
+	b := s[0]
+	if b < utf8.RuneSelf {
+		if b >= 'A' && b <= 'Z' {
+			b |= 0x20
+		}
+		switch b {
+		case 'a':
+			return matchOutlineMonth(s, "april") || matchOutlineMonth(s, "apr") ||
+				matchOutlineMonth(s, "august") || matchOutlineMonth(s, "aug")
+		case 'c':
+			return matchOutlineUnit(s, "cny")
+		case 'd':
+			return matchOutlineMonth(s, "december") || matchOutlineMonth(s, "dec") ||
+				matchOutlineUnitOptS(s, "day")
+		case 'f':
+			return matchOutlineMonth(s, "february") || matchOutlineMonth(s, "feb")
+		case 'g':
+			return matchOutlineUnit(s, "gb") || matchOutlineUnit(s, "g")
+		case 'h':
+			return matchOutlineUnitOptS(s, "hour")
+		case 'j':
+			return matchOutlineMonth(s, "january") || matchOutlineMonth(s, "jan") ||
+				matchOutlineMonth(s, "june") || matchOutlineMonth(s, "jun") ||
+				matchOutlineMonth(s, "july") || matchOutlineMonth(s, "jul")
+		case 'k':
+			return matchOutlineUnit(s, "kg")
+		case 'm':
+			return matchOutlineMonth(s, "march") || matchOutlineMonth(s, "mar") ||
+				matchOutlineMonth(s, "may") || matchOutlineUnit(s, "ms") ||
+				matchOutlineUnit(s, "mb") || matchOutlineUnitOptS(s, "minute")
+		case 'n':
+			return matchOutlineMonth(s, "november") || matchOutlineMonth(s, "nov")
+		case 'o':
+			return matchOutlineMonth(s, "october") || matchOutlineMonth(s, "oct")
+		case 's':
+			return matchOutlineMonth(s, "september") || matchOutlineMonth(s, "sep") ||
+				matchOutlineUnitOptS(s, "second")
+		case 't':
+			return matchOutlineUnit(s, "tb")
+		case 'u':
+			return matchOutlineUnit(s, "usd")
+		default:
 			return false
 		}
 	}
-	b := line[p]
-	return (b >= '0' && b <= '9') || b >= utf8.RuneSelf
+	r, w := utf8.DecodeRuneInString(s)
+	switch r {
+	case '元', '秒', '天', '月', '年', '次', '件', '笔', '位':
+		return w == n || isOutlineRE2Space(s[w])
+	case '万':
+		return strings.HasPrefix(s[w:], "元") && (w+len("元") == n || isOutlineRE2Space(s[w+len("元")]))
+	case '分':
+		return strings.HasPrefix(s[w:], "钟") && (w+len("钟") == n || isOutlineRE2Space(s[w+len("钟")]))
+	case '小':
+		return strings.HasPrefix(s[w:], "时") && (w+len("时") == n || isOutlineRE2Space(s[w+len("时")]))
+	case '毫':
+		return strings.HasPrefix(s[w:], "秒") && (w+len("秒") == n || isOutlineRE2Space(s[w+len("秒")]))
+	case '\u017f': // 'ſ' folds with 's'
+		return matchOutlineMonth(s, "september") || matchOutlineMonth(s, "sep") ||
+			matchOutlineUnitOptS(s, "second")
+	case '\u212a': // 'K' folds with 'k'
+		return matchOutlineUnit(s, "kg")
+	default:
+		return false
+	}
 }
 
 func numberedOutlineLinesWithMask(text string, protected []bool) []numberedOutlineLine {
@@ -346,22 +597,25 @@ func numberedOutlineLinesWithMask(text string, protected []bool) []numberedOutli
 			end += offset
 		}
 		line := strings.TrimSuffix(text[offset:end], "\r")
-		if couldStartOutlineLabel(line) {
-			if loc := outlineLabelRE.FindStringSubmatchIndex(line); loc != nil {
-				label := line[loc[4]:loc[5]]
-				punctuation := strings.TrimPrefix(line[loc[6]:loc[7]], "\\")
-				space := line[loc[8]:loc[9]]
-				body := strings.TrimSpace(line[loc[10]:loc[11]])
-				number, _ := strconv.Atoi(label)
-				arabicLabel := label[0] >= '0' && label[0] <= '9'
-				first, _ := utf8.DecodeRuneInString(body)
-				digitBody := unicode.IsDigit(first)
-				start, stop := offset+loc[4], offset+loc[5]
-				if body != "" && (!digitBody || space != "") && !outlineDateOrUnitRE.MatchString(body) &&
-					!(arabicLabel && (punctuation == "." || punctuation == "．") && space == "") &&
-					!outlineSpanProtected(protected, start, stop) {
-					result = append(result, numberedOutlineLine{start, stop, body, line[loc[2]:loc[3]] + punctuation, number, digitBody})
+		if m, ok := parseOutlineLabel(line); ok {
+			punctStart := m.punctStart
+			if line[punctStart] == '\\' {
+				punctStart++
+			}
+			punctuation := line[punctStart:m.punctEnd]
+			hasSpace := m.spaceEnd > m.spaceStart
+			body := strings.TrimSpace(line[m.bodyStart:])
+			first, _ := utf8.DecodeRuneInString(body)
+			digitBody := unicode.IsDigit(first)
+			start, stop := offset+m.labelStart, offset+m.labelEnd
+			if body != "" && (!digitBody || hasSpace) && !matchesOutlineDateOrUnit(body) &&
+				!(m.arabic && (punctuation == "." || punctuation == "．") && !hasSpace) &&
+				!outlineSpanProtected(protected, start, stop) {
+				family := punctuation
+				if m.indentEnd > 0 {
+					family = line[:m.indentEnd] + punctuation
 				}
+				result = append(result, numberedOutlineLine{start, stop, body, family, m.arabicNum, digitBody})
 			}
 		}
 		offset = end + 1
@@ -1068,6 +1322,508 @@ func outlineSpanProtected(mask []bool, start, end int) bool {
 	return false
 }
 
+const (
+	delimFlagBacktick uint8 = 1 << iota
+	delimFlagIndentSpaces
+	delimFlagRestEmpty
+	delimFlagHasLaterBT
+	delimFlagEscaped
+	delimFlagHasNextLine
+)
+
+const (
+	maxPooledOutlineCodeDelims = 4096
+	maxPooledOutlineScratch    = 4096
+)
+
+// outlineCodeDelimCompact fits in 16 bytes (down from 40 bytes for outlineCodeDelim)
+// when len(text) <= math.MaxUint32, cutting delimiter buffer memory by 60%.
+type outlineCodeDelimCompact struct {
+	start uint32
+	end   uint32
+	col   uint32 // start - lineStart; lineStart == start - col
+	flags uint8
+}
+
+var (
+	outlineCodeDelimPool sync.Pool
+	outlineInt32Pool     sync.Pool
+	outlineUint32Pool    sync.Pool
+)
+
+func growCompactOutlineDelims(delims []outlineCodeDelimCompact, pooled **[]outlineCodeDelimCompact, textLen, curEnd int) []outlineCodeDelimCompact {
+	oldLen := len(delims)
+	// First overflow off the stack buffer: try reusing a pooled slice before allocating.
+	if *pooled == nil {
+		if v := outlineCodeDelimPool.Get(); v != nil {
+			p := v.(*[]outlineCodeDelimCompact)
+			if cap(*p) > oldLen {
+				*pooled = p
+				next := (*p)[:oldLen]
+				copy(next, delims)
+				return next
+			}
+			outlineCodeDelimPool.Put(p)
+		}
+	}
+	// Estimate total delimiters from observed density so pathological dense inputs
+	// allocate once instead of doubling repeatedly.
+	newCap := cap(delims) * 2
+	if newCap < 256 {
+		newCap = 256
+	}
+	if curEnd > 0 && textLen > curEnd {
+		est := int((int64(oldLen)*int64(textLen))/int64(curEnd)) + 64
+		maxReasonable := textLen/2 + 64
+		if est > maxReasonable {
+			est = maxReasonable
+		}
+		if oldLen < maxPooledOutlineCodeDelims {
+			// Keep the first heap step within the pool cap so small front-loaded
+			// clusters stay poolable without retaining oversized buffers.
+			if est > maxPooledOutlineCodeDelims {
+				est = maxPooledOutlineCodeDelims
+			}
+		}
+		if est > newCap {
+			newCap = est
+		}
+	}
+	next := make([]outlineCodeDelimCompact, oldLen, newCap)
+	copy(next, delims)
+	// If we are moving past the poolable cap and previously borrowed a pooled slice,
+	// return that smaller slice to the pool immediately.
+	if *pooled != nil && newCap > maxPooledOutlineCodeDelims {
+		outlineCodeDelimPool.Put(*pooled)
+		*pooled = nil
+	}
+	return next
+}
+
+func releaseCompactOutlineDelims(heapBuf []outlineCodeDelimCompact, pooled *[]outlineCodeDelimCompact) {
+	if cap(heapBuf) == 0 || cap(heapBuf) > maxPooledOutlineCodeDelims {
+		if pooled != nil && cap(*pooled) <= maxPooledOutlineCodeDelims {
+			outlineCodeDelimPool.Put(pooled)
+		}
+		return
+	}
+	if pooled == nil {
+		pooled = new([]outlineCodeDelimCompact)
+	}
+	*pooled = heapBuf[:0]
+	outlineCodeDelimPool.Put(pooled)
+}
+
+func acquireOutlineInt32(n int) ([]int32, *[]int32) {
+	if n <= maxPooledOutlineScratch {
+		if v := outlineInt32Pool.Get(); v != nil {
+			p := v.(*[]int32)
+			if cap(*p) >= n {
+				return (*p)[:n], p
+			}
+			outlineInt32Pool.Put(p)
+		}
+	}
+	return make([]int32, n), nil
+}
+
+func releaseOutlineInt32(buf []int32, pooled *[]int32) {
+	if cap(buf) == 0 || cap(buf) > maxPooledOutlineScratch {
+		if pooled != nil && cap(*pooled) <= maxPooledOutlineScratch {
+			outlineInt32Pool.Put(pooled)
+		}
+		return
+	}
+	if pooled == nil {
+		pooled = new([]int32)
+	}
+	*pooled = buf[:0]
+	outlineInt32Pool.Put(pooled)
+}
+
+func acquireOutlineUint32(n int) ([]uint32, *[]uint32) {
+	if n <= maxPooledOutlineScratch {
+		if v := outlineUint32Pool.Get(); v != nil {
+			p := v.(*[]uint32)
+			if cap(*p) >= n {
+				return (*p)[:n], p
+			}
+			outlineUint32Pool.Put(p)
+		}
+	}
+	return make([]uint32, n), nil
+}
+
+func releaseOutlineUint32(buf []uint32, pooled *[]uint32) {
+	if cap(buf) == 0 || cap(buf) > maxPooledOutlineScratch {
+		if pooled != nil && cap(*pooled) <= maxPooledOutlineScratch {
+			outlineUint32Pool.Put(pooled)
+		}
+		return
+	}
+	if pooled == nil {
+		pooled = new([]uint32)
+	}
+	*pooled = buf[:0]
+	outlineUint32Pool.Put(pooled)
+}
+
+type fenceCloserListCompact struct {
+	indices      []int32
+	indicesPool  *[]int32
+	suffixMaxLen []uint32
+	suffixPool   *[]uint32
+	cursor       int
+}
+
+func (l *fenceCloserListCompact) appendIdx(idx int32, totalDelims int) {
+	if len(l.indices) == cap(l.indices) {
+		oldLen := len(l.indices)
+		if l.indicesPool == nil {
+			if v := outlineInt32Pool.Get(); v != nil {
+				p := v.(*[]int32)
+				if cap(*p) > oldLen {
+					l.indicesPool = p
+					next := (*p)[:oldLen]
+					copy(next, l.indices)
+					l.indices = next
+				} else {
+					outlineInt32Pool.Put(p)
+				}
+			}
+		}
+		if len(l.indices) == cap(l.indices) {
+			newCap := cap(l.indices) * 2
+			if newCap < 32 {
+				newCap = 32
+			}
+			if idx > 0 && totalDelims > int(idx) {
+				est := int((int64(oldLen+1)*int64(totalDelims))/int64(idx+1)) + 32
+				if est > totalDelims {
+					est = totalDelims
+				}
+				if oldLen < maxPooledOutlineScratch && est > maxPooledOutlineScratch {
+					est = maxPooledOutlineScratch
+				}
+				if est > newCap {
+					newCap = est
+				}
+			}
+			next := make([]int32, oldLen, newCap)
+			copy(next, l.indices)
+			if l.indicesPool != nil && newCap > maxPooledOutlineScratch {
+				outlineInt32Pool.Put(l.indicesPool)
+				l.indicesPool = nil
+			}
+			l.indices = next
+		}
+	}
+	l.indices = append(l.indices, idx)
+}
+
+func (l *fenceCloserListCompact) release() {
+	if l.indices != nil {
+		releaseOutlineInt32(l.indices, l.indicesPool)
+	}
+	if l.suffixMaxLen != nil {
+		releaseOutlineUint32(l.suffixMaxLen, l.suffixPool)
+	}
+	l.indices = nil
+	l.indicesPool = nil
+	l.suffixMaxLen = nil
+	l.suffixPool = nil
+}
+
+func (l *fenceCloserListCompact) finalizeCompact(delims []outlineCodeDelimCompact) {
+	n := len(l.indices)
+	if n == 0 {
+		return
+	}
+	l.suffixMaxLen, l.suffixPool = acquireOutlineUint32(n)
+	var maxL uint32
+	for k := n - 1; k >= 0; k-- {
+		d := delims[l.indices[k]]
+		if dl := d.end - d.start; dl > maxL {
+			maxL = dl
+		}
+		l.suffixMaxLen[k] = maxL
+	}
+}
+
+func (l *fenceCloserListCompact) finalizeWide(delims []outlineCodeDelim) {
+	n := len(l.indices)
+	if n == 0 {
+		return
+	}
+	l.suffixMaxLen, l.suffixPool = acquireOutlineUint32(n)
+	var maxL uint32
+	for k := n - 1; k >= 0; k-- {
+		d := delims[l.indices[k]]
+		if dl := uint32(d.end - d.start); dl > maxL {
+			maxL = dl
+		}
+		l.suffixMaxLen[k] = maxL
+	}
+}
+
+func (l *fenceCloserListCompact) nextMatchCompact(delims []outlineCodeDelimCompact, openIdx int32, minLen uint32) int {
+	for l.cursor < len(l.indices) && l.indices[l.cursor] <= openIdx {
+		l.cursor++
+	}
+	if l.cursor >= len(l.indices) || l.suffixMaxLen[l.cursor] < minLen {
+		return -1
+	}
+	for k := l.cursor; k < len(l.indices); k++ {
+		idx := l.indices[k]
+		if delims[idx].end-delims[idx].start >= minLen {
+			l.cursor = k + 1
+			return int(idx)
+		}
+	}
+	return -1
+}
+
+func (l *fenceCloserListCompact) nextMatchWide(delims []outlineCodeDelim, openIdx int32, minLen uint32) int {
+	for l.cursor < len(l.indices) && l.indices[l.cursor] <= openIdx {
+		l.cursor++
+	}
+	if l.cursor >= len(l.indices) || l.suffixMaxLen[l.cursor] < minLen {
+		return -1
+	}
+	for k := l.cursor; k < len(l.indices); k++ {
+		idx := l.indices[k]
+		if uint32(delims[idx].end-delims[idx].start) >= minLen {
+			l.cursor = k + 1
+			return int(idx)
+		}
+	}
+	return -1
+}
+
+// scanOutlineCodeDelimsCompact collects backtick runs (>=1) and tilde runs (>=3)
+// into compact 16-byte descriptors for strings with len(text) <= math.MaxUint32.
+// When delims overflows dst, heapBuf is non-nil and must be released via releaseCompactOutlineDelims.
+func scanOutlineCodeDelimsCompact(text string, dst []outlineCodeDelimCompact) (delims []outlineCodeDelimCompact, heapBuf []outlineCodeDelimCompact, pooled *[]outlineCodeDelimCompact) {
+	hasBT := strings.IndexByte(text, '`') >= 0
+	hasTilde := strings.Contains(text, "~~~")
+	if !hasBT && !hasTilde {
+		return nil, nil, nil
+	}
+	delims = dst[:0]
+	curLineStart := 0
+	lastLineStart := -1
+	scannedForNL := 0
+	textLen := len(text)
+	for p := 0; p < textLen; {
+		btRel := -1
+		if hasBT {
+			btRel = strings.IndexByte(text[p:], '`')
+			if btRel < 0 {
+				hasBT = false
+			}
+		}
+		tildeRel := -1
+		if hasTilde {
+			tildeRel = strings.Index(text[p:], "~~~")
+			if tildeRel < 0 {
+				hasTilde = false
+			}
+		}
+		var start, end int
+		var flags uint8
+		if btRel >= 0 && (tildeRel < 0 || btRel < tildeRel) {
+			start = p + btRel
+			end = start + 1
+			for end < textLen && text[end] == '`' {
+				end++
+			}
+			flags |= delimFlagBacktick
+		} else if tildeRel >= 0 {
+			start = p + tildeRel
+			end = start + 3
+			for end < textLen && text[end] == '~' {
+				end++
+			}
+		} else {
+			break
+		}
+		if nl := strings.LastIndexByte(text[scannedForNL:start], '\n'); nl >= 0 {
+			curLineStart = scannedForNL + nl + 1
+		}
+		scannedForNL = end
+		firstOnLine := lastLineStart != curLineStart
+		lastLineStart = curLineStart
+		indentSpaces := firstOnLine && isAllASCIISpaces(text[curLineStart:start])
+		if indentSpaces {
+			flags |= delimFlagIndentSpaces
+		}
+		if flags&delimFlagBacktick != 0 {
+			backslashes := 0
+			for at := start - 1; at >= 0 && text[at] == '\\'; at-- {
+				backslashes++
+			}
+			if backslashes%2 != 0 {
+				flags |= delimFlagEscaped
+			}
+		}
+		if indentSpaces && end-start >= 3 {
+			lineEnd := textLen
+			if nl := strings.IndexByte(text[end:], '\n'); nl >= 0 {
+				lineEnd = end + nl
+				flags |= delimFlagHasNextLine
+			}
+			restEmpty := isAllTrimSpaceEmpty(text[end:lineEnd])
+			if restEmpty {
+				flags |= delimFlagRestEmpty
+			} else if flags&delimFlagBacktick != 0 && strings.IndexByte(text[end:lineEnd], '`') >= 0 {
+				flags |= delimFlagHasLaterBT
+			}
+		}
+		if len(delims) == cap(delims) {
+			heapBuf = growCompactOutlineDelims(delims, &pooled, textLen, end)
+			delims = heapBuf
+		}
+		delims = append(delims, outlineCodeDelimCompact{
+			start: uint32(start),
+			end:   uint32(end),
+			col:   uint32(start - curLineStart),
+			flags: flags,
+		})
+		p = end
+	}
+	return delims, heapBuf, pooled
+}
+
+func matchOutlineCodeDelimsCompact(delims []outlineCodeDelimCompact, onMatch func(openIdx, closeIdx int, isFence bool)) {
+	n := len(delims)
+	if n < 2 {
+		return
+	}
+	var btClosers, tildeClosers fenceCloserListCompact
+	var indentedTildeClosers map[uint32]*fenceCloserListCompact
+
+	hasAnyBT := false
+	for idx, d := range delims {
+		isBT := d.flags&delimFlagBacktick != 0
+		if isBT {
+			hasAnyBT = true
+		}
+		if d.flags&(delimFlagIndentSpaces|delimFlagRestEmpty) != (delimFlagIndentSpaces|delimFlagRestEmpty) || d.end-d.start < 3 {
+			continue
+		}
+		if isBT {
+			if d.col <= 3 {
+				btClosers.appendIdx(int32(idx), n)
+			}
+		} else {
+			if d.col <= 3 {
+				tildeClosers.appendIdx(int32(idx), n)
+			} else {
+				if indentedTildeClosers == nil {
+					indentedTildeClosers = make(map[uint32]*fenceCloserListCompact)
+				}
+				cl := indentedTildeClosers[d.col]
+				if cl == nil {
+					cl = &fenceCloserListCompact{}
+					indentedTildeClosers[d.col] = cl
+				}
+				cl.appendIdx(int32(idx), n)
+			}
+		}
+	}
+	btClosers.finalizeCompact(delims)
+	tildeClosers.finalizeCompact(delims)
+	for _, cl := range indentedTildeClosers {
+		cl.finalizeCompact(delims)
+	}
+
+	var nextSameBTStack [64]int32
+	var nextSameBT []int32
+	if hasAnyBT {
+		if n <= len(nextSameBTStack) {
+			nextSameBT = nextSameBTStack[:n]
+		} else {
+			pooledBuf, pooledPtr := acquireOutlineInt32(n)
+			defer releaseOutlineInt32(pooledBuf, pooledPtr)
+			nextSameBT = pooledBuf
+		}
+		var lastSmallBT [16]int32
+		for k := range lastSmallBT {
+			lastSmallBT[k] = -1
+		}
+		var lastLargeBT map[uint32]int32
+		for idx := n - 1; idx >= 0; idx-- {
+			d := delims[idx]
+			if d.flags&delimFlagBacktick == 0 {
+				nextSameBT[idx] = -1
+				continue
+			}
+			dl := d.end - d.start
+			if dl < uint32(len(lastSmallBT)) {
+				nextSameBT[idx] = lastSmallBT[dl]
+				lastSmallBT[dl] = int32(idx)
+			} else {
+				if prev, ok := lastLargeBT[dl]; ok {
+					nextSameBT[idx] = prev
+				} else {
+					nextSameBT[idx] = -1
+				}
+				if lastLargeBT == nil {
+					lastLargeBT = make(map[uint32]int32)
+				}
+				lastLargeBT[dl] = int32(idx)
+			}
+		}
+	}
+
+	for i := 0; i < n; i++ {
+		d := delims[i]
+		isBT := d.flags&delimFlagBacktick != 0
+		markerLen := d.end - d.start
+		if isBT && d.flags&delimFlagEscaped != 0 {
+			continue // Markdown escaping applies to openers, not code contents.
+		}
+		isIndent := d.flags&delimFlagIndentSpaces != 0
+		isStdFence := markerLen >= 3 && isIndent && d.col <= 3
+		if isBT && isStdFence && d.flags&delimFlagHasLaterBT != 0 {
+			isStdFence = false // A same-line closing run denotes inline code.
+		}
+		isIndentedTildeFence := !isBT && markerLen >= 3 && isIndent && d.col > 3
+		if !isBT && !isStdFence && !isIndentedTildeFence {
+			continue
+		}
+		if isStdFence || isIndentedTildeFence {
+			if d.flags&delimFlagHasNextLine == 0 {
+				continue
+			}
+			j := -1
+			if isBT {
+				j = btClosers.nextMatchCompact(delims, int32(i), markerLen)
+			} else if isStdFence {
+				j = tildeClosers.nextMatchCompact(delims, int32(i), markerLen)
+			} else if cl := indentedTildeClosers[d.col]; cl != nil {
+				j = cl.nextMatchCompact(delims, int32(i), markerLen)
+			}
+			if j >= 0 {
+				onMatch(i, j, true)
+				i = j
+			}
+			continue
+		}
+		if hasAnyBT {
+			if j := int(nextSameBT[i]); j >= 0 {
+				onMatch(i, j, false)
+				i = j
+			}
+		}
+	}
+	btClosers.release()
+	tildeClosers.release()
+	for _, cl := range indentedTildeClosers {
+		cl.release()
+	}
+}
+
 type outlineCodeDelim struct {
 	start            int
 	end              int
@@ -1121,14 +1877,51 @@ func (l *fenceCloserList) nextMatch(delims []outlineCodeDelim, openIdx, minLen i
 // scanOutlineCodeDelims collects backtick runs (>=1) and tilde runs (>=3) along with
 // per-delimiter line and fence metadata in a single O(N) pass over text.
 func scanOutlineCodeDelims(text string) []outlineCodeDelim {
+	if uint64(len(text)) > math.MaxUint32 {
+		return scanOutlineCodeDelimsWide(text)
+	}
+	var stackBuf [64]outlineCodeDelimCompact
+	compact, heapBuf, pooled := scanOutlineCodeDelimsCompact(text, stackBuf[:0])
+	if len(compact) == 0 {
+		releaseCompactOutlineDelims(heapBuf, pooled)
+		return nil
+	}
+	out := make([]outlineCodeDelim, len(compact))
+	textLen := len(text)
+	for i, c := range compact {
+		start := int(c.start)
+		end := int(c.end)
+		indentSpaces := c.flags&delimFlagIndentSpaces != 0
+		lineEnd := textLen
+		if indentSpaces && end-start >= 3 && c.flags&delimFlagHasNextLine != 0 {
+			if nl := strings.IndexByte(text[end:], '\n'); nl >= 0 {
+				lineEnd = end + nl
+			}
+		}
+		out[i] = outlineCodeDelim{
+			start:            start,
+			end:              end,
+			lineStart:        int(c.start - c.col),
+			lineEnd:          lineEnd,
+			indentSpaces:     indentSpaces,
+			restEmpty:        c.flags&delimFlagRestEmpty != 0,
+			hasLaterBTOnLine: c.flags&delimFlagHasLaterBT != 0,
+			escaped:          c.flags&delimFlagEscaped != 0,
+		}
+	}
+	releaseCompactOutlineDelims(heapBuf, pooled)
+	return out
+}
+
+func scanOutlineCodeDelimsWide(text string) []outlineCodeDelim {
 	hasBT := strings.IndexByte(text, '`') >= 0
 	hasTilde := strings.Contains(text, "~~~")
 	if !hasBT && !hasTilde {
 		return nil
 	}
-	var delimBuf [64]outlineCodeDelim
-	delims := delimBuf[:0]
+	var delims []outlineCodeDelim
 	curLineStart := 0
+	lastLineStart := -1
 	scannedForNL := 0
 	for p := 0; p < len(text); {
 		btRel := -1
@@ -1165,7 +1958,8 @@ func scanOutlineCodeDelims(text string) []outlineCodeDelim {
 			curLineStart = scannedForNL + nl + 1
 		}
 		scannedForNL = end
-		firstOnLine := len(delims) == 0 || delims[len(delims)-1].lineStart != curLineStart
+		firstOnLine := lastLineStart != curLineStart
+		lastLineStart = curLineStart
 		indentSpaces := firstOnLine && isAllASCIISpaces(text[curLineStart:start])
 		escaped := false
 		if text[start] == '`' {
@@ -1205,6 +1999,139 @@ func scanOutlineCodeDelims(text string) []outlineCodeDelim {
 // matchOutlineCodeDelims pairs fenced code blocks (including indented tilde fences
 // inside list items) and inline backtick spans in worst-case O(N) time.
 func matchOutlineCodeDelims(text string, delims []outlineCodeDelim, onMatch func(openIdx, closeIdx int, isFence bool)) {
+	n := len(delims)
+	if n < 2 {
+		return
+	}
+	if uint64(len(text)) > math.MaxUint32 || n > math.MaxInt32 {
+		matchOutlineCodeDelimsWide(text, delims, onMatch)
+		return
+	}
+	var btClosers, tildeClosers fenceCloserListCompact
+	var indentedTildeClosers map[int]*fenceCloserListCompact
+	hasAnyBT := false
+	for idx, d := range delims {
+		if text[d.start] == '`' {
+			hasAnyBT = true
+		}
+		if !d.indentSpaces || !d.restEmpty || d.end-d.start < 3 {
+			continue
+		}
+		indent := d.start - d.lineStart
+		if text[d.start] == '`' {
+			if indent <= 3 {
+				btClosers.appendIdx(int32(idx), n)
+			}
+		} else {
+			if indent <= 3 {
+				tildeClosers.appendIdx(int32(idx), n)
+			} else {
+				if indentedTildeClosers == nil {
+					indentedTildeClosers = make(map[int]*fenceCloserListCompact)
+				}
+				cl := indentedTildeClosers[indent]
+				if cl == nil {
+					cl = &fenceCloserListCompact{}
+					indentedTildeClosers[indent] = cl
+				}
+				cl.appendIdx(int32(idx), n)
+			}
+		}
+	}
+	btClosers.finalizeWide(delims)
+	tildeClosers.finalizeWide(delims)
+	for _, cl := range indentedTildeClosers {
+		cl.finalizeWide(delims)
+	}
+
+	var nextSameBTStack [64]int32
+	var nextSameBT []int32
+	if hasAnyBT {
+		if n <= len(nextSameBTStack) {
+			nextSameBT = nextSameBTStack[:n]
+		} else {
+			pooledBuf, pooledPtr := acquireOutlineInt32(n)
+			defer releaseOutlineInt32(pooledBuf, pooledPtr)
+			nextSameBT = pooledBuf
+		}
+		var lastSmallBT [16]int32
+		for k := range lastSmallBT {
+			lastSmallBT[k] = -1
+		}
+		var lastLargeBT map[int]int32
+		for idx := n - 1; idx >= 0; idx-- {
+			d := delims[idx]
+			if text[d.start] != '`' {
+				nextSameBT[idx] = -1
+				continue
+			}
+			dl := d.end - d.start
+			if dl < len(lastSmallBT) {
+				nextSameBT[idx] = lastSmallBT[dl]
+				lastSmallBT[dl] = int32(idx)
+			} else {
+				if prev, ok := lastLargeBT[dl]; ok {
+					nextSameBT[idx] = prev
+				} else {
+					nextSameBT[idx] = -1
+				}
+				if lastLargeBT == nil {
+					lastLargeBT = make(map[int]int32)
+				}
+				lastLargeBT[dl] = int32(idx)
+			}
+		}
+	}
+
+	for i := 0; i < n; i++ {
+		d := delims[i]
+		markerCh := text[d.start]
+		markerLen := d.end - d.start
+		if markerCh == '`' && d.escaped {
+			continue // Markdown escaping applies to openers, not code contents.
+		}
+		indent := d.start - d.lineStart
+		isStdFence := markerLen >= 3 && d.indentSpaces && indent <= 3
+		if markerCh == '`' && isStdFence && d.hasLaterBTOnLine {
+			isStdFence = false // A same-line closing run denotes inline code.
+		}
+		isIndentedTildeFence := markerCh == '~' && markerLen >= 3 && d.indentSpaces && indent > 3
+		if markerCh == '~' && !isStdFence && !isIndentedTildeFence {
+			continue
+		}
+		if isStdFence || isIndentedTildeFence {
+			if d.lineEnd >= len(text) {
+				continue
+			}
+			j := -1
+			if markerCh == '`' {
+				j = btClosers.nextMatchWide(delims, int32(i), uint32(markerLen))
+			} else if isStdFence {
+				j = tildeClosers.nextMatchWide(delims, int32(i), uint32(markerLen))
+			} else if cl := indentedTildeClosers[indent]; cl != nil {
+				j = cl.nextMatchWide(delims, int32(i), uint32(markerLen))
+			}
+			if j >= 0 {
+				onMatch(i, j, true)
+				i = j
+			}
+			continue
+		}
+		if hasAnyBT {
+			if j := int(nextSameBT[i]); j >= 0 {
+				onMatch(i, j, false)
+				i = j
+			}
+		}
+	}
+	btClosers.release()
+	tildeClosers.release()
+	for _, cl := range indentedTildeClosers {
+		cl.release()
+	}
+}
+
+func matchOutlineCodeDelimsWide(text string, delims []outlineCodeDelim, onMatch func(openIdx, closeIdx int, isFence bool)) {
 	if len(delims) < 2 {
 		return
 	}
@@ -1354,8 +2281,32 @@ func outlineLiteralMask(text string) []bool {
 
 func outlineLiteralMaskWithCode(text string, wantCodeMask bool) ([]bool, []bool) {
 	mask := make([]bool, len(text))
-	if delims := scanOutlineCodeDelims(text); len(delims) > 0 {
-		matchOutlineCodeDelims(text, delims, func(openIdx, closeIdx int, _ bool) {
+	if uint64(len(text)) <= math.MaxUint32 {
+		var stackBuf [64]outlineCodeDelimCompact
+		delims, heapBuf, pooled := scanOutlineCodeDelimsCompact(text, stackBuf[:0])
+		if len(delims) > 0 {
+			matchOutlineCodeDelimsCompact(delims, func(openIdx, closeIdx int, _ bool) {
+				for k := int(delims[openIdx].start); k < int(delims[closeIdx].end); k++ {
+					mask[k] = true
+				}
+			})
+			for _, d := range delims {
+				if d.end-d.start < 3 || mask[d.start] {
+					continue
+				}
+				if d.flags&delimFlagIndentSpaces != 0 && d.col <= 3 {
+					// An unmatched fence is still literal-looking text. Never remove
+					// apparent list numbers from its remaining body.
+					for k := int(d.start - d.col); k < len(text); k++ {
+						mask[k] = true
+					}
+					break
+				}
+			}
+		}
+		releaseCompactOutlineDelims(heapBuf, pooled)
+	} else if delims := scanOutlineCodeDelimsWide(text); len(delims) > 0 {
+		matchOutlineCodeDelimsWide(text, delims, func(openIdx, closeIdx int, _ bool) {
 			for k := delims[openIdx].start; k < delims[closeIdx].end; k++ {
 				mask[k] = true
 			}

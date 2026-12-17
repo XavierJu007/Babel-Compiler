@@ -3,6 +3,7 @@ package verification
 import (
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -11,10 +12,43 @@ import (
 )
 
 var (
-	s8FuzzOrigQuotedRE = regexp.MustCompile(`"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|“[^”\r\n]*”|‘[^’\r\n]*’|「[^」\r\n]*」|『[^』\r\n]*』`)
-	s8FuzzOrigRefRE    = regexp.MustCompile(`(?i)\b(?:step|section|chapter|item|rule|clause|paragraph|point)\s+(?:no\.?\s*)?[0-9]+|第\s*[0-9一二三四五六七八九十百零〇]+\s*(?:步|章|节|条|项|段|句|部分)|(?:步骤|章节|条款)\s*[0-9一二三四五六七八九十百零〇]+|(?:参见|详见|见)\s*[(（]?[0-9一二三四五六七八九十百零〇]+[.、)）]|\b(?:see|refer\s+to)\s+[(#]?[0-9]+(?:[.)]|$)`)
-	s8FuzzOrigPresRE   = regexp.MustCompile(`(?i)(?:原样保留|保留原|保持原|维持原|沿用原|必须保留|须保留|保留全部|保留所有).{0,12}(?:编号|序号|章节|提纲)|(?:不要|不得|禁止)(?:修改|改变|更改|删除|重排).{0,12}(?:编号|序号|章节)|(?:输出|回答|返回)(?:的)?(?:格式|模板|结构)\s*[:：]|(?:按|按照)(?:以下|下面|原有|指定).{0,12}(?:格式|模板).{0,8}(?:输出|回答|返回)|\b(?:preserve|retain|keep)\s+(?:the\s+)?(?:original\s+)?(?:numbering|numbers|section\s+numbers|outline)|\b(?:output|response|return)\s+(?:format|template|schema)\s*:`)
+	s8FuzzOrigQuotedRE            = regexp.MustCompile(`"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|“[^”\r\n]*”|‘[^’\r\n]*’|「[^」\r\n]*」|『[^』\r\n]*』`)
+	s8FuzzOrigRefRE               = regexp.MustCompile(`(?i)\b(?:step|section|chapter|item|rule|clause|paragraph|point)\s+(?:no\.?\s*)?[0-9]+|第\s*[0-9一二三四五六七八九十百零〇]+\s*(?:步|章|节|条|项|段|句|部分)|(?:步骤|章节|条款)\s*[0-9一二三四五六七八九十百零〇]+|(?:参见|详见|见)\s*[(（]?[0-9一二三四五六七八九十百零〇]+[.、)）]|\b(?:see|refer\s+to)\s+[(#]?[0-9]+(?:[.)]|$)`)
+	s8FuzzOrigPresRE              = regexp.MustCompile(`(?i)(?:原样保留|保留原|保持原|维持原|沿用原|必须保留|须保留|保留全部|保留所有).{0,12}(?:编号|序号|章节|提纲)|(?:不要|不得|禁止)(?:修改|改变|更改|删除|重排).{0,12}(?:编号|序号|章节)|(?:输出|回答|返回)(?:的)?(?:格式|模板|结构)\s*[:：]|(?:按|按照)(?:以下|下面|原有|指定).{0,12}(?:格式|模板).{0,8}(?:输出|回答|返回)|\b(?:preserve|retain|keep)\s+(?:the\s+)?(?:original\s+)?(?:numbering|numbers|section\s+numbers|outline)|\b(?:output|response|return)\s+(?:format|template|schema)\s*:`)
+	s9FuzzOrigOutlineLabelRE      = regexp.MustCompile(`^([ ]{0,3})(?:#{1,6}[ \t]+)?([0-9]{1,3}|[一二三四五六七八九十百零〇]+)(\\?[.)、．])([ \t]*)(.+)$`)
+	s9FuzzOrigOutlineDateOrUnitRE = regexp.MustCompile(`(?i)^(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)(?:\b|\.)|^(?:元|万元|秒|分钟|小时|天|月|年|次|件|笔|位|毫秒|kg|g|ms|seconds?|minutes?|hours?|days?|mb|gb|tb|usd|cny)(?:$|\s)`)
 )
+
+func s9RefNumberedOutlineLinesWithMask(text string, protected []bool) []numberedOutlineLine {
+	var result []numberedOutlineLine
+	for offset := 0; offset < len(text); {
+		end := strings.IndexByte(text[offset:], '\n')
+		if end < 0 {
+			end = len(text)
+		} else {
+			end += offset
+		}
+		line := strings.TrimSuffix(text[offset:end], "\r")
+		if loc := s9FuzzOrigOutlineLabelRE.FindStringSubmatchIndex(line); loc != nil {
+			label := line[loc[4]:loc[5]]
+			punctuation := strings.TrimPrefix(line[loc[6]:loc[7]], "\\")
+			space := line[loc[8]:loc[9]]
+			body := strings.TrimSpace(line[loc[10]:loc[11]])
+			number, _ := strconv.Atoi(label)
+			arabicLabel := label[0] >= '0' && label[0] <= '9'
+			first, _ := utf8.DecodeRuneInString(body)
+			digitBody := unicode.IsDigit(first)
+			start, stop := offset+loc[4], offset+loc[5]
+			if body != "" && (!digitBody || space != "") && !s9FuzzOrigOutlineDateOrUnitRE.MatchString(body) &&
+				!(arabicLabel && (punctuation == "." || punctuation == "．") && space == "") &&
+				!outlineSpanProtected(protected, start, stop) {
+				result = append(result, numberedOutlineLine{start, stop, body, line[loc[2]:loc[3]] + punctuation, number, digitBody})
+			}
+		}
+		offset = end + 1
+	}
+	return result
+}
 
 func s8RefQuotedTexts(s string) []quotedText {
 	if !strings.ContainsAny(s, "\"'“‘「『") {
@@ -185,7 +219,51 @@ func FuzzQuotedAndOutlineDifferential(f *testing.F) {
 		}
 		_ = outlineLabelsProtectedWithMask(s, make([]bool, len(s)+8))
 
-		// 5. Outline & JSON helpers bounds & panic safety.
+		// 5. Sprint 9 zero-regex parseOutlineLabel, matchesOutlineDateOrUnit,
+		// numberedOutlineLinesWithMask, and compact-vs-wide delim parity.
+		gotLbl, gotLblOK := parseOutlineLabel(s)
+		wantLblLoc := s9FuzzOrigOutlineLabelRE.FindStringSubmatchIndex(s)
+		if gotLblOK != (wantLblLoc != nil) {
+			t.Fatalf("parseOutlineLabel(%q) ok=%v, want %v", s, gotLblOK, wantLblLoc != nil)
+		}
+		if gotLblOK {
+			gotLoc := []int{0, len(s), 0, gotLbl.indentEnd, gotLbl.labelStart, gotLbl.labelEnd, gotLbl.punctStart, gotLbl.punctEnd, gotLbl.spaceStart, gotLbl.spaceEnd, gotLbl.bodyStart, len(s)}
+			if !reflect.DeepEqual(gotLoc, wantLblLoc) {
+				t.Fatalf("parseOutlineLabel(%q) loc=%v, want %v", s, gotLoc, wantLblLoc)
+			}
+		}
+		if got, want := matchesOutlineDateOrUnit(s), s9FuzzOrigOutlineDateOrUnitRE.MatchString(s); got != want {
+			t.Fatalf("matchesOutlineDateOrUnit(%q) = %v, want %v", s, got, want)
+		}
+		gotNumLines := numberedOutlineLinesWithMask(s, mask)
+		wantNumLines := s9RefNumberedOutlineLinesWithMask(s, mask)
+		if !reflect.DeepEqual(gotNumLines, wantNumLines) {
+			t.Fatalf("numberedOutlineLinesWithMask mismatch on %q:\ngot  = %#v\nwant = %#v", s, gotNumLines, wantNumLines)
+		}
+		if wideDelims := scanOutlineCodeDelimsWide(s); len(wideDelims) > 0 {
+			wideMask := make([]bool, len(s))
+			matchOutlineCodeDelimsWide(s, wideDelims, func(openIdx, closeIdx int, _ bool) {
+				for k := wideDelims[openIdx].start; k < wideDelims[closeIdx].end; k++ {
+					wideMask[k] = true
+				}
+			})
+			for _, d := range wideDelims {
+				if d.end-d.start < 3 || wideMask[d.start] {
+					continue
+				}
+				if d.indentSpaces && d.start-d.lineStart <= 3 {
+					for k := d.lineStart; k < len(s); k++ {
+						wideMask[k] = true
+					}
+					break
+				}
+			}
+			if !reflect.DeepEqual(codeMask, wideMask) {
+				t.Fatalf("compact vs wide codeMask mismatch on %q", s)
+			}
+		}
+
+		// 6. Outline & JSON helpers bounds & panic safety.
 		t0 = time.Now()
 		spans := structuralNumberSpans(s)
 		checkSlow("structuralNumberSpans", time.Since(t0))

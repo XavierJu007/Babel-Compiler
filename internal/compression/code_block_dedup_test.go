@@ -863,3 +863,160 @@ func BenchmarkExtractCodeBlocks(b *testing.B) {
 		}
 	})
 }
+
+func TestS9CodeBlockExtractLRUMemoParityEvictionAndConcurrency(t *testing.T) {
+	cache := newCodeBlockExtractLRUCache(3, 64*1024)
+
+	makeTurn := func(tag string, lines int) string {
+		code := makeSampleGoLines(tag, lines)
+		return fmt.Sprintf("File: internal/%s.go\n```go\n%s\n```", tag, strings.Join(code, "\n"))
+	}
+	t1 := makeTurn("Alpha", 20)
+	t2 := makeTurn("Beta", 20)
+	t3 := makeTurn("Gamma", 20)
+	t4 := makeTurn("Delta", 20)
+	plain := strings.Repeat("INFO request_id=abc latency=12ms\n", 20)
+
+	// Positive + negative parity against raw ExtractCodeBlocks.
+	for _, txt := range []string{t1, t2, t3, plain} {
+		want := ExtractCodeBlocks(txt)
+		got1 := cache.getOrExtractReadOnly(txt)
+		got2 := cache.getOrExtractReadOnly(txt)
+		if len(got1) != len(want) || len(got2) != len(want) {
+			t.Fatalf("memo block count mismatch: got1=%d got2=%d want=%d", len(got1), len(got2), len(want))
+		}
+		for i := range want {
+			if got1[i].Hash != want[i].Hash || got1[i].NormalizedBody != want[i].NormalizedBody || got1[i].StartOffset != want[i].StartOffset || got1[i].EndOffset != want[i].EndOffset {
+				t.Fatalf("memo block %d mismatch", i)
+			}
+			// Clipped capacity prevents accidental append from mutating cached backing array.
+			if cap(got1) != len(got1) || cap(got1[i].Lines) != len(got1[i].Lines) {
+				t.Fatalf("expected capacity-clipped cached slices, got cap=%d/%d len=%d/%d", cap(got1), cap(got1[i].Lines), len(got1), len(got1[i].Lines))
+			}
+		}
+	}
+
+	// Clone helper returns an isolated mutable copy.
+	cloned := cloneExtractedCodeBlocks(cache.getOrExtractReadOnly(t1))
+	cloned[0].Lines[0] = "MUTATED"
+	if again := cache.getOrExtractReadOnly(t1); again[0].Lines[0] == "MUTATED" {
+		t.Fatal("mutating cloned block polluted cached entry")
+	}
+
+	// Capacity bound (maxEntries = 3) must hold after inserting t4.
+	_ = cache.getOrExtractReadOnly(t4)
+	cache.mu.Lock()
+	if len(cache.entries) > 3 {
+		cache.mu.Unlock()
+		t.Fatalf("expected LRU len <= 3, got %d", len(cache.entries))
+	}
+	cache.mu.Unlock()
+
+	// Concurrent -race stress across positive and negative turns.
+	inputs := []string{t1, t2, t3, t4, plain}
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := 0; iter < 50; iter++ {
+				txt := inputs[(id+iter)%len(inputs)]
+				blks := defaultCodeBlockExtractMemo.getOrExtractReadOnly(txt)
+				if txt == plain && len(blks) != 0 {
+					t.Errorf("expected 0 blocks for plain log")
+					return
+				}
+				if txt != plain && len(blks) != 1 {
+					t.Errorf("expected 1 block, got %d", len(blks))
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func BenchmarkCodeBlockEpochDedup_MultiTurn30(b *testing.B) {
+	// Simulate a 30-turn coding-agent conversation where historical tool outputs
+	// stay identical across subsequent requests while 2 files recur across epochs.
+	const numTurns = 30
+	turns := make([]CodeBlockTurn, numTurns)
+	sharedA := formatNumberedBlock(1, "arrow", makeSampleGoLines("SharedAuth", 120))
+	sharedB := formatNumberedBlock(1, "tab", makeSampleGoLines("SharedOrder", 100))
+	for i := 0; i < numTurns; i++ {
+		var txt string
+		switch {
+		case i%7 == 0:
+			txt = "## internal/auth/service.go:1-120\n" + sharedA
+		case i%5 == 0:
+			txt = "## internal/order/store.go:1-100\n" + sharedB
+		default:
+			txt = fmt.Sprintf("## internal/pkg%02d/handler.go:1-90\n%s", i, formatNumberedBlock(1, "arrow", makeSampleGoLines(fmt.Sprintf("Handler%02d", i), 90)))
+		}
+		ep := 1 + i/6
+		mutable := i < numTurns-3
+		if !mutable {
+			ep = 0
+		}
+		turns[i] = CodeBlockTurn{
+			Text:      txt,
+			TurnIndex: i + 1,
+			SlotGroup: i + 1,
+			Mutable:   mutable,
+			Epoch:     ep,
+		}
+	}
+	noopProbe := func(string) EpochTurnMutation { return EpochTurnMutation{} }
+
+	b.Run("unmemoized_extract_30turns", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			totalBlocks := 0
+			for _, turn := range turns {
+				totalBlocks += len(ExtractCodeBlocks(turn.Text))
+			}
+			if totalBlocks != numTurns {
+				b.Fatalf("expected %d blocks, got %d", numTurns, totalBlocks)
+			}
+		}
+	})
+
+	b.Run("memoized_extract_30turns_warm", func(b *testing.B) {
+		for _, turn := range turns {
+			_ = defaultCodeBlockExtractMemo.getOrExtractReadOnly(turn.Text)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			totalBlocks := 0
+			for _, turn := range turns {
+				totalBlocks += len(defaultCodeBlockExtractMemo.getOrExtractReadOnly(turn.Text))
+			}
+			if totalBlocks != numTurns {
+				b.Fatalf("expected %d blocks, got %d", numTurns, totalBlocks)
+			}
+		}
+	})
+
+	b.Run("memoized_epoch_deduper_30turns_warm", func(b *testing.B) {
+		// Warm the LRU memo with one prior request (steady state on turns 2..N).
+		_ = NewCodeBlockEpochDeduperWithMutationProbe(turns, noopProbe)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			d := NewCodeBlockEpochDeduperWithMutationProbe(turns, noopProbe)
+			if len(d.Epochs()) == 0 {
+				b.Fatal("expected committed epochs")
+			}
+			for _, ep := range d.Epochs() {
+				res := d.ResolveEpoch(ep, nil, nil)
+				adopted := make(map[int]bool, len(res.Rewritten))
+				for idx := range res.Rewritten {
+					adopted[idx] = true
+				}
+				d.CommitEpoch(ep, adopted)
+			}
+		}
+	})
+}

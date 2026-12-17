@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/XavierJu007/Babel-Compiler/internal/compression"
 )
@@ -1079,9 +1080,10 @@ func messageHasCacheControl(msgMap map[string]any) bool {
 }
 
 var (
-	topLevelToolSchemaKeys = []string{"input_schema", "parameters", "parametersJsonSchema", "parameters_json_schema"}
-	functionDeclListKeys   = []string{"functionDeclarations", "function_declarations"}
-	functionDeclSchemaKeys = []string{"parameters", "parametersJsonSchema", "parameters_json_schema"}
+	openAIFunctionSchemaKeys = []string{"parameters"}
+	topLevelToolSchemaKeys   = []string{"input_schema", "parameters", "parametersJsonSchema", "parameters_json_schema"}
+	functionDeclListKeys     = []string{"functionDeclarations", "function_declarations"}
+	functionDeclSchemaKeys   = []string{"parameters", "parametersJsonSchema", "parameters_json_schema"}
 )
 
 func toolLabelForHolder(holder map[string]any) string {
@@ -1577,7 +1579,7 @@ func pruneSingleToolCOW(rawTool any, compactDescs bool) (any, bool) {
 		return rawTool, false
 	}
 	if fnMap, ok := toolMap["function"].(map[string]any); ok {
-		nextFn, ch := pruneSingleToolHolderCOW(fnMap, []string{"parameters"}, compactDescs)
+		nextFn, ch := pruneSingleToolHolderCOW(fnMap, openAIFunctionSchemaKeys, compactDescs)
 		if !ch {
 			return rawTool, false
 		}
@@ -1698,6 +1700,145 @@ func measureRawToolsTokens(payload map[string]any, encoding string) int {
 	return measureRawToolsTokensContext(context.Background(), payload, encoding)
 }
 
+func countProxyTokensBytesNoRetain(b []byte, encoding string) int {
+	if len(b) == 0 {
+		return 0
+	}
+	return countProxyTokens(unsafe.String(unsafe.SliceData(b), len(b)), encoding)
+}
+
+type schemaUndoEntry struct {
+	m    map[string]any
+	key  string
+	prev any
+}
+
+func pruneJSONSchemaInPlace(node map[string]any, depth int, compactDescs bool, undo *[]schemaUndoEntry) {
+	if node == nil || depth > maxSchemaTraversalDepth {
+		return
+	}
+	if desc, ok := node["description"].(string); ok {
+		if strings.TrimSpace(desc) == "" {
+			*undo = append(*undo, schemaUndoEntry{m: node, key: "description", prev: desc})
+			delete(node, "description")
+		} else if compactDescs {
+			if trimmed, changed := localCompactToolDescription(desc); changed {
+				*undo = append(*undo, schemaUndoEntry{m: node, key: "description", prev: desc})
+				node["description"] = trimmed
+			}
+		}
+	}
+	if ex, ok := node["examples"].([]any); ok && len(ex) == 0 {
+		*undo = append(*undo, schemaUndoEntry{m: node, key: "examples", prev: ex})
+		delete(node, "examples")
+	}
+	if title, ok := node["title"].(string); ok && strings.TrimSpace(title) == "" {
+		*undo = append(*undo, schemaUndoEntry{m: node, key: "title", prev: title})
+		delete(node, "title")
+	}
+	if format, ok := node["format"].(string); ok && strings.TrimSpace(format) == "" {
+		*undo = append(*undo, schemaUndoEntry{m: node, key: "format", prev: format})
+		delete(node, "format")
+	}
+	if reqs, ok := node["required"].([]any); ok && len(reqs) == 0 {
+		*undo = append(*undo, schemaUndoEntry{m: node, key: "required", prev: reqs})
+		delete(node, "required")
+	}
+	if allOf, ok := node["allOf"].([]any); ok && len(allOf) == 0 {
+		*undo = append(*undo, schemaUndoEntry{m: node, key: "allOf", prev: allOf})
+		delete(node, "allOf")
+	}
+	for _, boolKey := range prunableFalseBoolSchemaKeys {
+		if v, ok := node[boolKey].(bool); ok && !v {
+			*undo = append(*undo, schemaUndoEntry{m: node, key: boolKey, prev: v})
+			delete(node, boolKey)
+		}
+	}
+	for _, intKey := range prunableZeroIntSchemaKeys {
+		if orig, ok := node[intKey]; ok && isJSONZeroInt(orig) {
+			*undo = append(*undo, schemaUndoEntry{m: node, key: intKey, prev: orig})
+			delete(node, intKey)
+		}
+	}
+	for _, mapKey := range prunableEmptyMapSchemaKeys {
+		if m, ok := node[mapKey].(map[string]any); ok && len(m) == 0 {
+			*undo = append(*undo, schemaUndoEntry{m: node, key: mapKey, prev: m})
+			delete(node, mapKey)
+		}
+	}
+	if comment, ok := node["$comment"].(string); ok && strings.TrimSpace(comment) == "" {
+		*undo = append(*undo, schemaUndoEntry{m: node, key: "$comment", prev: comment})
+		delete(node, "$comment")
+	}
+	for _, mapKey := range schemaChildMapKeys {
+		if m, ok := node[mapKey].(map[string]any); ok && len(m) > 0 {
+			for _, rawChild := range m {
+				if child, ok := rawChild.(map[string]any); ok {
+					pruneJSONSchemaInPlace(child, depth+1, compactDescs, undo)
+				}
+			}
+		}
+	}
+	if items, ok := node["items"].(map[string]any); ok {
+		pruneJSONSchemaInPlace(items, depth+1, compactDescs, undo)
+	}
+	if addl, ok := node["additionalProperties"].(map[string]any); ok {
+		pruneJSONSchemaInPlace(addl, depth+1, compactDescs, undo)
+	}
+	for _, listKey := range schemaChildListKeys {
+		if list, ok := node[listKey].([]any); ok && len(list) > 0 {
+			for _, rawItem := range list {
+				if itemMap, ok := rawItem.(map[string]any); ok {
+					pruneJSONSchemaInPlace(itemMap, depth+1, compactDescs, undo)
+				}
+			}
+		}
+	}
+}
+
+func pruneSingleToolHolderInPlace(holder map[string]any, schemaKeys []string, compactDescs bool, undo *[]schemaUndoEntry) {
+	if compactDescs {
+		if desc, ok := holder["description"].(string); ok {
+			if trimmed, changed := localCompactToolDescription(desc); changed {
+				*undo = append(*undo, schemaUndoEntry{m: holder, key: "description", prev: desc})
+				holder["description"] = trimmed
+			}
+		}
+	}
+	for _, schemaKey := range schemaKeys {
+		if schema, ok := holder[schemaKey].(map[string]any); ok {
+			pruneJSONSchemaInPlace(schema, 0, compactDescs, undo)
+		}
+	}
+}
+
+func pruneSingleToolInPlace(rawTool any, compactDescs bool, undo *[]schemaUndoEntry) {
+	toolMap, ok := rawTool.(map[string]any)
+	if !ok {
+		return
+	}
+	if fnMap, ok := toolMap["function"].(map[string]any); ok {
+		pruneSingleToolHolderInPlace(fnMap, openAIFunctionSchemaKeys, compactDescs, undo)
+		return
+	}
+	pruneSingleToolHolderInPlace(toolMap, topLevelToolSchemaKeys, compactDescs, undo)
+	for _, declKey := range functionDeclListKeys {
+		if decls, ok := toolMap[declKey].([]any); ok {
+			for _, rawDecl := range decls {
+				if declMap, ok := rawDecl.(map[string]any); ok {
+					pruneSingleToolHolderInPlace(declMap, functionDeclSchemaKeys, compactDescs, undo)
+				}
+			}
+		}
+	}
+}
+
+func rollbackSchemaUndo(undo []schemaUndoEntry) {
+	for i := len(undo) - 1; i >= 0; i-- {
+		undo[i].m[undo[i].key] = undo[i].prev
+	}
+}
+
 func measureRawToolsTokensContext(ctx context.Context, payload map[string]any, encoding string) int {
 	if payload == nil {
 		return 0
@@ -1706,11 +1847,13 @@ func measureRawToolsTokensContext(ctx context.Context, payload map[string]any, e
 	if !ok || len(tools) == 0 {
 		return 0
 	}
-	raw, err := marshalProxyValue(tools)
+	buf, raw, err := marshalProxyValueToPooledBuf(tools)
 	if err != nil {
 		return 0
 	}
-	return countProxyTokensContext(ctx, string(raw), encoding)
+	tok := countProxyTokensBytesNoRetain(raw, encoding)
+	releaseProxyMarshalBuf(buf)
+	return tok
 }
 
 func measurePrunedToolsDetailsWithOptions(tools []any, cloneFirst, skipCacheControl, compactDescs bool, encoding string, wantJSON bool) (origTokens int, savedTokens int, beforeJSON string, afterJSON string, ok bool) {
@@ -1718,7 +1861,7 @@ func measurePrunedToolsDetailsWithOptions(tools []any, cloneFirst, skipCacheCont
 }
 
 func measurePrunedToolsDetailsWithContext(ctx context.Context, tools []any, cloneFirst, skipCacheControl, compactDescs bool, encoding string, wantJSON bool) (origTokens int, savedTokens int, beforeJSON string, afterJSON string, ok bool) {
-	origTokens, savedTokens, beforeJSON, afterRaw, _, ok := measurePrunedToolsArtifactWithContext(ctx, tools, cloneFirst, skipCacheControl, compactDescs, encoding, wantJSON)
+	origTokens, savedTokens, beforeJSON, afterRaw, _, ok := measurePrunedToolsArtifactCore(ctx, tools, cloneFirst, skipCacheControl, compactDescs, encoding, wantJSON, 0, wantJSON, false)
 	if !ok {
 		return 0, 0, "", "", false
 	}
@@ -1729,6 +1872,10 @@ func measurePrunedToolsDetailsWithContext(ctx context.Context, tools []any, clon
 }
 
 func measurePrunedToolsArtifactWithContext(ctx context.Context, tools []any, cloneFirst, skipCacheControl, compactDescs bool, encoding string, wantBeforeJSON bool) (origTokens int, savedTokens int, beforeJSON string, afterRaw []byte, prunedTools []any, ok bool) {
+	return measurePrunedToolsArtifactCore(ctx, tools, cloneFirst, skipCacheControl, compactDescs, encoding, wantBeforeJSON, 0, true, true)
+}
+
+func measurePrunedToolsArtifactCore(ctx context.Context, tools []any, cloneFirst, skipCacheControl, compactDescs bool, encoding string, wantBeforeJSON bool, knownBeforeTok int, wantAfterRaw, wantPrunedSlice bool) (origTokens int, savedTokens int, beforeJSON string, afterRaw []byte, prunedTools []any, ok bool) {
 	if len(tools) == 0 {
 		return 0, 0, "", nil, nil, false
 	}
@@ -1736,6 +1883,60 @@ func measurePrunedToolsArtifactWithContext(ctx context.Context, tools []any, clo
 	if skipCacheControl {
 		startIdx = lastCachedToolIndex(tools) + 1
 	}
+
+	if !cloneFirst {
+		if !hasPrunableToolsListSchemasWithOptions(tools, skipCacheControl, compactDescs) {
+			return 0, 0, "", nil, nil, false
+		}
+		var beforeTok int
+		if !wantBeforeJSON && knownBeforeTok > 0 {
+			beforeTok = knownBeforeTok
+		} else {
+			beforeBuf, beforeBytes, beforeErr := marshalProxyValueToPooledBuf(tools)
+			if beforeErr != nil {
+				return 0, 0, "", nil, nil, false
+			}
+			if wantBeforeJSON {
+				beforeJSON = string(beforeBytes)
+				beforeTok = countProxyTokensContext(ctx, beforeJSON, encoding)
+			} else {
+				beforeTok = countProxyTokensBytesNoRetain(beforeBytes, encoding)
+			}
+			releaseProxyMarshalBuf(beforeBuf)
+		}
+
+		var undoBacking [64]schemaUndoEntry
+		undo := undoBacking[:0]
+		for i := startIdx; i < len(tools); i++ {
+			pruneSingleToolInPlace(tools[i], compactDescs, &undo)
+		}
+		if len(undo) == 0 {
+			return 0, 0, "", nil, nil, false
+		}
+
+		afterBuf, afterBytes, afterErr := marshalProxyValueToPooledBuf(tools)
+		if afterErr != nil {
+			rollbackSchemaUndo(undo)
+			return 0, 0, "", nil, nil, false
+		}
+		afterTok := countProxyTokensBytesNoRetain(afterBytes, encoding)
+		savedTok := beforeTok - afterTok
+		if savedTok <= 0 {
+			releaseProxyMarshalBuf(afterBuf)
+			rollbackSchemaUndo(undo)
+			return 0, 0, "", nil, nil, false
+		}
+		if wantAfterRaw {
+			afterRaw = make([]byte, len(afterBytes))
+			copy(afterRaw, afterBytes)
+		}
+		releaseProxyMarshalBuf(afterBuf)
+		if wantPrunedSlice {
+			prunedTools = append([]any(nil), tools...)
+		}
+		return beforeTok, savedTok, beforeJSON, afterRaw, prunedTools, true
+	}
+
 	type prunedEntry struct {
 		idx    int
 		pruned any
@@ -1752,32 +1953,204 @@ func measurePrunedToolsArtifactWithContext(ctx context.Context, tools []any, clo
 	// R4-P2-14: Always measure original & candidate token counts over the FULL tools slice,
 	// strictly independent of wantBeforeJSON, so enabling/suppressing diagnostic logging never shifts
 	// the request denominator (estOrigTotal / X-Babel-Request-Original-Tokens).
-	beforeRaw, beforeErr := marshalProxyValue(tools)
-	if beforeErr != nil {
-		return 0, 0, "", nil, nil, false
+	var beforeTok int
+	if !wantBeforeJSON && knownBeforeTok > 0 {
+		beforeTok = knownBeforeTok
+	} else {
+		beforeBuf, beforeBytes, beforeErr := marshalProxyValueToPooledBuf(tools)
+		if beforeErr != nil {
+			return 0, 0, "", nil, nil, false
+		}
+		if wantBeforeJSON {
+			beforeJSON = string(beforeBytes)
+			beforeTok = countProxyTokensContext(ctx, beforeJSON, encoding)
+		} else {
+			beforeTok = countProxyTokensBytesNoRetain(beforeBytes, encoding)
+		}
+		releaseProxyMarshalBuf(beforeBuf)
 	}
 	cloned := make([]any, len(tools))
 	copy(cloned, tools)
 	for _, entry := range modified {
 		cloned[entry.idx] = entry.pruned
 	}
-	afterRaw, afterErr := marshalProxyValue(cloned)
+	afterBuf, afterBytes, afterErr := marshalProxyValueToPooledBuf(cloned)
 	if afterErr != nil {
 		return 0, 0, "", nil, nil, false
 	}
-	beforeTok := countProxyTokensContext(ctx, string(beforeRaw), encoding)
-	afterTok := countProxyTokensContext(ctx, string(afterRaw), encoding)
+	afterTok := countProxyTokensBytesNoRetain(afterBytes, encoding)
 	savedTok := beforeTok - afterTok
 	if savedTok <= 0 {
+		releaseProxyMarshalBuf(afterBuf)
 		return 0, 0, "", nil, nil, false
 	}
-	if !cloneFirst {
-		copy(tools, cloned)
+	if wantAfterRaw {
+		afterRaw = make([]byte, len(afterBytes))
+		copy(afterRaw, afterBytes)
 	}
-	if wantBeforeJSON {
-		beforeJSON = string(beforeRaw)
+	releaseProxyMarshalBuf(afterBuf)
+	if wantPrunedSlice {
+		prunedTools = cloned
 	}
-	return beforeTok, savedTok, beforeJSON, afterRaw, cloned, true
+	return beforeTok, savedTok, beforeJSON, afterRaw, prunedTools, true
+}
+
+type toolWarmDecodeKey struct {
+	toolsHash         [32]byte
+	protocol          string
+	skipCacheControl  bool
+	compressToolDescs bool
+	encoding          string
+	minRunes          int
+	skipNonProse      bool
+	localFastPath     bool
+	deterministicOnly bool
+}
+
+type toolWarmDecodeMeta struct {
+	origTokens            int
+	hadCollectedToolDescs bool
+	pruneKey              toolSchemaPruneKey
+	cachedBeforeJSON      string
+	cachedAfterJSON       string
+}
+
+var toolWarmDecodeCache = newTTLLRU[toolWarmDecodeKey, *toolWarmDecodeMeta](128)
+
+func resetToolWarmDecodeCache() {
+	toolWarmDecodeCache.Reset()
+}
+
+func lookupWarmToolsDecodeMeta(key toolWarmDecodeKey) (*toolWarmDecodeMeta, bool) {
+	meta, ok := toolWarmDecodeCache.Get(key)
+	if !ok || meta == nil || meta.origTokens <= 0 {
+		return nil, false
+	}
+	rawKey := toolRawTokenKey{toolsHash: key.toolsHash, encoding: key.encoding}
+	if cachedOrig, rawHit := toolRawTokenCache.Get(rawKey); !rawHit || cachedOrig != meta.origTokens {
+		return nil, false
+	}
+	if key.localFastPath {
+		if _, pruneHit := toolSchemaPruneCache.Get(meta.pruneKey); !pruneHit {
+			return nil, false
+		}
+	}
+	return meta, true
+}
+
+func compactUnprotectedToolSchemasFast(
+	ctx context.Context,
+	protocol string,
+	payload map[string]any,
+	skipCacheControl, compactDescs bool,
+	encoding string,
+	wantJSON bool,
+	toolsHash [32]byte,
+	rawToolsSpan []byte,
+	hasRawSpan bool,
+	readOnly bool,
+	toolsMutatedEarlier bool,
+	knownOrigTok int,
+	warmMeta *toolWarmDecodeMeta,
+) (origTokens int, savedTokens int, beforeJSON string, afterJSON string, prunedRaw []byte, prunedToolsSlice []any, ok bool) {
+	if payload == nil || isToolSchemaCacheProtected(protocol, payload, skipCacheControl) {
+		return 0, 0, "", "", nil, nil, false
+	}
+	toolsSkipped := warmMeta != nil
+	tools, okTools := payload["tools"].([]any)
+	if !toolsSkipped && (!okTools || len(tools) == 0) {
+		return 0, 0, "", "", nil, nil, false
+	}
+	canCache := hasRawSpan && !toolsMutatedEarlier && len(rawToolsSpan) > 0 && len(rawToolsSpan) <= maxToolSchemaArtifactRawBytes
+	var key toolSchemaPruneKey
+	if canCache {
+		key = toolSchemaPruneKey{
+			toolsHash:        toolsHash,
+			protocol:         protocol,
+			skipCacheControl: skipCacheControl,
+			compactDescs:     compactDescs,
+			encoding:         normalizeTokenEncoding(encoding),
+		}
+		if art, hit := toolSchemaPruneCache.Get(key); hit && art != nil {
+			perfMetrics.toolSchemaArtifactHits.Add(1)
+			if art.savedTokens <= 0 {
+				return 0, 0, "", "", nil, nil, false
+			}
+			if !readOnly && !toolsSkipped && len(art.prunedTools) > 0 {
+				payload["tools"] = art.prunedTools
+			}
+			if wantJSON {
+				if warmMeta != nil && warmMeta.cachedBeforeJSON != "" {
+					beforeJSON = warmMeta.cachedBeforeJSON
+				} else {
+					beforeJSON = art.beforeJSON
+				}
+				if beforeJSON == "" {
+					if !toolsSkipped && len(tools) > 0 {
+						if rawOrig, err := marshalProxyValue(tools); err == nil {
+							beforeJSON = string(rawOrig)
+						}
+					} else if len(rawToolsSpan) > 0 {
+						beforeJSON = string(rawToolsSpan)
+					}
+				}
+				if warmMeta != nil && warmMeta.cachedAfterJSON != "" {
+					afterJSON = warmMeta.cachedAfterJSON
+				} else {
+					afterJSON = string(art.prunedToolsRaw)
+				}
+			}
+			return art.origTokens, art.savedTokens, beforeJSON, afterJSON, art.prunedToolsRaw, art.prunedTools, true
+		}
+		perfMetrics.toolSchemaArtifactMisses.Add(1)
+	}
+
+	if toolsSkipped {
+		decoded, err := decodeProxyJSONValue(rawToolsSpan)
+		if err != nil {
+			return 0, 0, "", "", nil, nil, false
+		}
+		var okDec bool
+		tools, okDec = decoded.([]any)
+		if !okDec || len(tools) == 0 {
+			return 0, 0, "", "", nil, nil, false
+		}
+		payload["tools"] = tools
+	}
+
+	preOrig := 0
+	if !toolsMutatedEarlier && knownOrigTok > 0 {
+		preOrig = knownOrigTok
+	}
+	origTok, savedTok, beforeStr, afterRaw, prunedTools, okPrune := measurePrunedToolsArtifactCore(
+		ctx, tools, readOnly, skipCacheControl, compactDescs, encoding, wantJSON, preOrig, true, true,
+	)
+	if !okPrune || savedTok <= 0 {
+		if canCache {
+			toolSchemaPruneCache.Put(key, &toolSchemaPruneArtifact{}, toolSchemaArtifactTTL)
+		}
+		return 0, 0, "", "", nil, nil, false
+	}
+	if !readOnly {
+		payload["tools"] = prunedTools
+	}
+	if canCache && len(afterRaw) <= maxToolSchemaArtifactRawBytes {
+		cachedBefore := beforeStr
+		if len(cachedBefore) > maxToolSchemaBeforeLogBytes {
+			cachedBefore = ""
+		}
+		toolSchemaPruneCache.Put(key, &toolSchemaPruneArtifact{
+			origTokens:     origTok,
+			savedTokens:    savedTok,
+			beforeJSON:     cachedBefore,
+			prunedTools:    prunedTools,
+			prunedToolsRaw: afterRaw,
+		}, toolSchemaArtifactTTL)
+	}
+	if wantJSON {
+		afterJSON = string(afterRaw)
+	}
+	return origTok, savedTok, beforeStr, afterJSON, afterRaw, prunedTools, true
 }
 
 func compactUnprotectedToolSchemas(protocol string, payload map[string]any, skipCacheControl bool) (int, bool) {

@@ -283,3 +283,36 @@ func FuzzDeduplicateCodeBlocksAcrossTurns(f *testing.F) {
 		}
 	})
 }
+
+func FuzzCountTokensHeuristicParity(f *testing.F) {
+	seeds := []string{
+		"",
+		"a",
+		"ab",
+		"abc_123 \t\n",
+		"中文 ├→🚀 \ufffd",
+		"\xff\xfe\x80",
+		"prefix\xe4\xb8suffix",
+		"\xed\xa0\x80\xc0\xaf",
+	}
+	for _, s := range seeds {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		if len(s) > 16*1024 {
+			s = s[:16*1024]
+		}
+		want := legacyEstimateTokensHeuristicRef(s)
+		if got := EstimateTokensHeuristic(s); got != want {
+			t.Fatalf("EstimateTokensHeuristic(%q) = %d, want %d", s, got, want)
+		}
+		got, err := CountTokensHeuristic(s)
+		if utf8.ValidString(s) {
+			if err != nil || got != want {
+				t.Fatalf("CountTokensHeuristic(%q) = (%d, %v), want (%d, nil)", s, got, err, want)
+			}
+		} else if err == nil || got != 0 {
+			t.Fatalf("CountTokensHeuristic(invalid %q) = (%d, %v), want (0, err)", s, got, err)
+		}
+	})
+}

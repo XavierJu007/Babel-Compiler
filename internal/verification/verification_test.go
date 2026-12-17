@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 )
 
 type stubCaller struct {
@@ -579,5 +580,140 @@ func TestS8StrictTechnicalLiteralSelfIdentity(t *testing.T) {
 	}
 	if issues := CheckLiteralInvariants("tag v1.2.3-rc.1", "tag v1.2.3"); len(issues) == 0 {
 		t.Fatal("expected dropped prerelease tag on v1.2.3-rc.1 to be caught")
+	}
+}
+
+func TestS9OutlineCompactDelimSizeAndWideParity(t *testing.T) {
+	if sz := unsafe.Sizeof(outlineCodeDelimCompact{}); sz > 16 {
+		t.Fatalf("outlineCodeDelimCompact size = %d bytes, want <= 16", sz)
+	}
+
+	cases := []string{
+		"",
+		"plain text without delimiters",
+		"`a` and ``b ` c`` and \\`escaped\\`",
+		"```go\n1. inside\n```\n2. outside",
+		"   ~~~\ninside\n   ~~~\noutside",
+		"- item\n    ~~~py\n    x = 1\n    ~~~\n2. outside",
+		"```go\nunclosed fence\n1. keep",
+		"```foo`bar```\nnext line",
+		strings.Repeat("`a` ", 100),                     // > 64 stack buf, poolable
+		strings.Repeat("````x\n```\n", 2500),           // > 4096 pool cap
+		"~~~\n" + strings.Repeat("~~~x ", 5000) + "\n", // > 4096 pool cap, tilde
+	}
+
+	for idx, text := range cases {
+		var stackBuf [64]outlineCodeDelimCompact
+		compact, heapBuf, pooled := scanOutlineCodeDelimsCompact(text, stackBuf[:0])
+		wide := scanOutlineCodeDelimsWide(text)
+		if len(compact) != len(wide) {
+			t.Fatalf("case %d: len(compact)=%d != len(wide)=%d", idx, len(compact), len(wide))
+		}
+		for i, c := range compact {
+			w := wide[i]
+			if int(c.start) != w.start || int(c.end) != w.end || int(c.start-c.col) != w.lineStart {
+				t.Fatalf("case %d delim %d offset mismatch: compact=%+v wide=%+v", idx, i, c, w)
+			}
+			if (c.flags&delimFlagIndentSpaces != 0) != w.indentSpaces ||
+				(c.flags&delimFlagRestEmpty != 0) != w.restEmpty ||
+				(c.flags&delimFlagHasLaterBT != 0) != w.hasLaterBTOnLine ||
+				(c.flags&delimFlagEscaped != 0) != w.escaped ||
+				(c.flags&delimFlagHasNextLine != 0) != (w.lineEnd < len(text)) {
+				t.Fatalf("case %d delim %d flags mismatch: compact=%+v wide=%+v", idx, i, c, w)
+			}
+		}
+
+		type pair struct {
+			open, close int
+			fence       bool
+		}
+		var gotPairs, wantPairs []pair
+		matchOutlineCodeDelimsCompact(compact, func(o, c int, isFence bool) {
+			gotPairs = append(gotPairs, pair{o, c, isFence})
+		})
+		matchOutlineCodeDelimsWide(text, wide, func(o, c int, isFence bool) {
+			wantPairs = append(wantPairs, pair{o, c, isFence})
+		})
+		releaseCompactOutlineDelims(heapBuf, pooled)
+		if !reflect.DeepEqual(gotPairs, wantPairs) {
+			t.Fatalf("case %d match parity mismatch:\ngot  = %v\nwant = %v", idx, gotPairs, wantPairs)
+		}
+	}
+}
+
+func TestS9OutlineLabelAndDateOrUnitZeroRegexParity(t *testing.T) {
+	labelCases := []string{
+		"",
+		" ",
+		"1.",
+		"1. ",
+		"1.   ",
+		"1. \t ",
+		"1. foo",
+		"   1. foo",
+		"    1. foo",
+		"123. foo",
+		"1234. foo",
+		"0. zero",
+		"001) paren",
+		"1\\. escaped dot",
+		"1\\) escaped paren",
+		"1\\、 escaped cjk comma",
+		"1\\． escaped fullwidth dot",
+		"1\\x bad escape",
+		"# 1. heading",
+		"   ######\t\t2) deep heading",
+		"####### 1. seven hashes",
+		"#1. no space after hash",
+		"一、中文标题",
+		"一百二十三．全角点",
+		"〇. 零",
+		"一2. mixed",
+		"1. line1\nline2",
+		"1. \n",
+		"1.\t\xff\xfe",
+		"1.foo",
+		"1)foo",
+		"1、foo",
+		"1．foo",
+		"1. 2026年",
+		"1. January 2026",
+		"1. 500ms",
+	}
+	for _, s := range labelCases {
+		got, gotOK := parseOutlineLabel(s)
+		wantLoc := s9FuzzOrigOutlineLabelRE.FindStringSubmatchIndex(s)
+		wantOK := wantLoc != nil
+		if gotOK != wantOK {
+			t.Fatalf("parseOutlineLabel(%q) ok=%v, want %v (wantLoc=%v)", s, gotOK, wantOK, wantLoc)
+		}
+		if gotOK {
+			gotLoc := []int{0, len(s), 0, got.indentEnd, got.labelStart, got.labelEnd, got.punctStart, got.punctEnd, got.spaceStart, got.spaceEnd, got.bodyStart, len(s)}
+			if !reflect.DeepEqual(gotLoc, wantLoc) {
+				t.Fatalf("parseOutlineLabel(%q) loc=%v, want %v", s, gotLoc, wantLoc)
+			}
+		}
+	}
+
+	dateUnitCases := []string{
+		"",
+		"january", "January.", "JANUARY 1", "january1", "jan", "jan.", "jan ", "jan_", "jan中",
+		"february", "feb.", "march", "mar.", "april", "apr.", "may", "may.", "may1",
+		"june", "jun.", "july", "jul.", "august", "aug.", "augu\u017ft.", "september", "sep.", "\u017fep.",
+		"october", "oct.", "november", "nov.", "december", "dec.",
+		"元", "元 ", "元\t", "元\v", "元a", "万元", "万元 ", "万", "秒", "分钟", "分", "小时", "小",
+		"天", "月", "年", "次", "件", "笔", "位", "毫秒", "毫",
+		"kg", "KG ", "\u212ag", "\u212aG\n", "kga", "g", "g ", "gb", "gb\r", "gba",
+		"ms", "MS\f", "ms1", "second", "seconds", "SECOND ", "\u017fecond\u017f ", "secondss",
+		"minute", "minutes ", "minute\v", "hour", "hours\t", "day", "days", "day\u017f ",
+		"mb", "MB ", "tb", "usd", "USD\n", "cny", "CNY ", "cny.",
+		"check", "return", "中文正文", "\xff\xfe",
+	}
+	for _, s := range dateUnitCases {
+		got := matchesOutlineDateOrUnit(s)
+		want := s9FuzzOrigOutlineDateOrUnitRE.MatchString(s)
+		if got != want {
+			t.Fatalf("matchesOutlineDateOrUnit(%q) = %v, want %v", s, got, want)
+		}
 	}
 }

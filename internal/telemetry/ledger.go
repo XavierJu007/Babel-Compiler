@@ -682,6 +682,8 @@ func (a *totalsAccumulatorState) finalize() LedgerTotals {
 type MemoryLedgerStore struct {
 	mu                   sync.RWMutex
 	entries              []LedgerEntry
+	entriesHead          int // physical start index in entries ring (0 when non-wrapped)
+	entriesLen           int // number of live entries in entries ring
 	modelCalls           []ModelCallEntry
 	callDedup            *boundedCallIDSet
 	compiles             []CompileLedgerEntry
@@ -702,6 +704,27 @@ type MemoryLedgerStore struct {
 	entryByReqID         map[string]int
 	callsByReqID         map[string][]int
 	cachedReports        []cachedLedgerReportSlot
+
+	// Guarded exclusively by saveMu (strict lock order: saveMu OUTER -> mu INNER).
+	saveMu             sync.Mutex
+	saveEntriesSnap    []LedgerEntry
+	saveModelCallsSnap []ModelCallEntry
+	saveCompilesSnap   []CompileLedgerEntry
+	saveJSONBuf        []byte
+	saveBufWriter      *bufio.Writer
+}
+
+// entriesSlicesLocked returns all live entries in chronological (oldest -> newest)
+// order as at most two contiguous sub-slices of s.entries. Caller must hold s.mu.
+func (s *MemoryLedgerStore) entriesSlicesLocked() (first, second []LedgerEntry) {
+	if s.entriesLen == 0 {
+		return nil, nil
+	}
+	end := s.entriesHead + s.entriesLen
+	if end <= len(s.entries) {
+		return s.entries[s.entriesHead:end], nil
+	}
+	return s.entries[s.entriesHead:], s.entries[:end-len(s.entries)]
 }
 
 // Revision returns the monotonic mutation revision of the ledger store (PERF-07).
@@ -731,9 +754,15 @@ func (s *MemoryLedgerStore) invalidateRequestIndexLocked() {
 }
 
 func (s *MemoryLedgerStore) rebuildRequestIndexLocked() {
-	entryIdx := make(map[string]int, min(len(s.entries), 1024))
-	for i := range s.entries {
-		if id := s.entries[i].RequestID; id != "" {
+	entryIdx := make(map[string]int, min(s.entriesLen, 1024))
+	p1, p2 := s.entriesSlicesLocked()
+	for i := range p1 {
+		if id := p1[i].RequestID; id != "" {
+			entryIdx[id] = s.entriesHead + i
+		}
+	}
+	for i := range p2 {
+		if id := p2[i].RequestID; id != "" {
 			entryIdx[id] = i
 		}
 	}
@@ -753,8 +782,12 @@ func (s *MemoryLedgerStore) rebuildTotalsAccumulatorLocked() {
 	for _, rb := range s.rollups {
 		s.totalsAcc.applyRollupBucket(rb)
 	}
-	for i := range s.entries {
-		s.totalsAcc.applyEntry(&s.entries[i])
+	p1, p2 := s.entriesSlicesLocked()
+	for i := range p1 {
+		s.totalsAcc.applyEntry(&p1[i])
+	}
+	for i := range p2 {
+		s.totalsAcc.applyEntry(&p2[i])
 	}
 	for i := range s.modelCalls {
 		s.totalsAcc.applyModelCall(&s.modelCalls[i])
@@ -1274,19 +1307,63 @@ func (s *MemoryLedgerStore) AppendRequest(evt RequestCompleted) error {
 	}
 
 	s.mu.Lock()
-	s.entries = append(s.entries, entry)
-	if s.maxEntries > 0 && len(s.entries) > s.maxEntries {
-		// Roll up evicted raw entries into persistent minute rollups so 7d totals & breakdowns never diverge.
-		drop := len(s.entries) - s.maxEntries
-		if extra := s.maxEntries / 10; extra > drop && len(s.entries)-extra > 0 {
-			drop = extra
+	evicted := false
+	var writeSlot int
+	if s.maxEntries <= 0 {
+		s.entries = append(s.entries, entry)
+		writeSlot = len(s.entries) - 1
+		s.entriesLen = len(s.entries)
+	} else if len(s.entries) < s.maxEntries {
+		// Growing phase before the ring reaches maxEntries (entriesHead == 0).
+		// Clamp the final growth step to s.maxEntries to avoid over-allocating past capacity.
+		if len(s.entries) == cap(s.entries) && cap(s.entries)*2 > s.maxEntries {
+			grown := make([]LedgerEntry, len(s.entries), s.maxEntries)
+			copy(grown, s.entries)
+			s.entries = grown
 		}
-		for i := 0; i < drop; i++ {
-			b := s.ensureRollupLocked(s.entries[i].UnixTS)
-			rollupEntryIntoBucket(b, &s.entries[i])
+		s.entries = append(s.entries, entry)
+		writeSlot = len(s.entries) - 1
+		s.entriesLen = len(s.entries)
+	} else {
+		// Ring-buffer steady state: len(s.entries) == s.maxEntries; evict oldest batch
+		// by advancing entriesHead in O(1) with zero memmove of surviving entries.
+		capLen := len(s.entries)
+		if s.entriesLen >= capLen {
+			drop := 1
+			if extra := s.maxEntries / 10; extra > drop && s.entriesLen-extra >= 0 {
+				drop = extra
+			}
+			firstDrop := capLen - s.entriesHead
+			if firstDrop > drop {
+				firstDrop = drop
+			}
+			for i := s.entriesHead; i < s.entriesHead+firstDrop; i++ {
+				b := s.ensureRollupLocked(s.entries[i].UnixTS)
+				rollupEntryIntoBucket(b, &s.entries[i])
+			}
+			clear(s.entries[s.entriesHead : s.entriesHead+firstDrop])
+			if rem := drop - firstDrop; rem > 0 {
+				for i := 0; i < rem; i++ {
+					b := s.ensureRollupLocked(s.entries[i].UnixTS)
+					rollupEntryIntoBucket(b, &s.entries[i])
+				}
+				clear(s.entries[:rem])
+			}
+			s.entriesHead += drop
+			if s.entriesHead >= capLen {
+				s.entriesHead -= capLen
+			}
+			s.entriesLen -= drop
+			evicted = true
 		}
-		copy(s.entries, s.entries[drop:])
-		s.entries = s.entries[:len(s.entries)-drop]
+		writeSlot = s.entriesHead + s.entriesLen
+		if writeSlot >= capLen {
+			writeSlot -= capLen
+		}
+		s.entries[writeSlot] = entry
+		s.entriesLen++
+	}
+	if evicted {
 		s.totalsAcc.valid = false
 		s.invalidateRequestIndexLocked()
 	} else {
@@ -1297,7 +1374,7 @@ func (s *MemoryLedgerStore) AppendRequest(evt RequestCompleted) error {
 			if s.entryByReqID == nil {
 				s.entryByReqID = make(map[string]int)
 			}
-			s.entryByReqID[entry.RequestID] = len(s.entries) - 1
+			s.entryByReqID[entry.RequestID] = writeSlot
 		}
 	}
 	s.dirty = true
@@ -1419,7 +1496,7 @@ func (s *MemoryLedgerStore) AppendCompile(evt CompileCompleted) error {
 func (s *MemoryLedgerStore) Count() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return len(s.entries)
+	return s.entriesLen
 }
 
 func (s *MemoryLedgerStore) ModelCallCount() int {
@@ -1446,7 +1523,11 @@ func (s *MemoryLedgerStore) DedupSize() int {
 
 func (s *MemoryLedgerStore) Reset() error {
 	s.mu.Lock()
+	clear(s.entries)
 	s.entries = s.entries[:0]
+	s.entriesHead = 0
+	s.entriesLen = 0
+	clear(s.modelCalls)
 	s.modelCalls = s.modelCalls[:0]
 	if s.callDedup != nil {
 		s.callDedup.Reset()
@@ -1579,16 +1660,20 @@ func (s *MemoryLedgerStore) QueryRecent(limit int) []LedgerEntry {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	n := len(s.entries)
+	n := s.entriesLen
 	if n == 0 {
 		return []LedgerEntry{}
 	}
 	if limit > n {
 		limit = n
 	}
-	out := make([]LedgerEntry, limit)
-	for i := 0; i < limit; i++ {
-		out[i] = s.entries[n-1-i]
+	p1, p2 := s.entriesSlicesLocked()
+	out := make([]LedgerEntry, 0, limit)
+	for i := len(p2) - 1; i >= 0 && len(out) < limit; i-- {
+		out = append(out, p2[i])
+	}
+	for i := len(p1) - 1; i >= 0 && len(out) < limit; i-- {
+		out = append(out, p1[i])
 	}
 	return out
 }
@@ -1911,14 +1996,13 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 	}
 
 	// 2. Fold raw request entries in [start, end).
-	for i := range s.entries {
-		e := &s.entries[i]
+	foldRawEntry := func(e *LedgerEntry) {
 		if e.UnixTS < start || e.UnixTS >= end {
-			continue
+			return
 		}
 		idx := int((e.UnixTS - start) / stepSec)
 		if idx < 0 || idx >= count {
-			continue
+			return
 		}
 		if earliestRawInWindow == 0 || e.UnixTS < earliestRawInWindow {
 			earliestRawInWindow = e.UnixTS
@@ -1966,7 +2050,7 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 				report.DryRunPotential.PotentialSavedTokens += e.SavedTokens
 				pt.DryRunSaved += e.SavedTokens
 			}
-			continue
+			return
 		}
 
 		// Failed upstream requests NEVER enter realized proxy savings, but still preserve
@@ -1995,7 +2079,7 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 				row.Count++
 				row.OrigTokens += e.OriginalTokens
 			}
-			continue
+			return
 		}
 
 		// Bypass / oversize streaming passthrough without body tokens -> track honestly in coverage.
@@ -2014,7 +2098,7 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 				}
 				row.Count++
 			}
-			continue
+			return
 		}
 
 		// Succeeded metered live proxy request (including zero-saving passthrough!).
@@ -2186,6 +2270,13 @@ func (s *MemoryLedgerStore) QueryReport(rangeKey string, now time.Time) (LedgerR
 			row.Count++
 			row.OrigTokens += e.OriginalTokens
 		}
+	}
+	p1, p2 := s.entriesSlicesLocked()
+	for i := range p1 {
+		foldRawEntry(&p1[i])
+	}
+	for i := range p2 {
+		foldRawEntry(&p2[i])
 	}
 
 	// 3. Fold independent ModelCallCompleted events in [start, end).
@@ -2806,16 +2897,20 @@ func appendLedgerEntryJSON(dst []byte, e *LedgerEntry) ([]byte, error) {
 	return append(dst, '}'), nil
 }
 
-func writeLedgerEntriesStream(bw *bufio.Writer, entries []LedgerEntry) error {
+func writeLedgerEntriesStream(bw *bufio.Writer, entries []LedgerEntry, buf []byte) ([]byte, error) {
 	if entries == nil {
 		_, err := bw.WriteString("null")
-		return err
+		return buf, err
 	}
 	if len(entries) == 0 {
 		_, err := bw.WriteString("[]")
-		return err
+		return buf, err
 	}
-	buf := make([]byte, 0, 64*1024)
+	if cap(buf) < 64*1024 {
+		buf = make([]byte, 0, 64*1024)
+	} else {
+		buf = buf[:0]
+	}
 	buf = append(buf, '[')
 	var err error
 	for i := range entries {
@@ -2823,18 +2918,18 @@ func writeLedgerEntriesStream(bw *bufio.Writer, entries []LedgerEntry) error {
 			buf = append(buf, ',')
 		}
 		if buf, err = appendLedgerEntryJSON(buf, &entries[i]); err != nil {
-			return err
+			return buf, err
 		}
 		if len(buf) >= 48*1024 {
 			if _, err = bw.Write(buf); err != nil {
-				return err
+				return buf, err
 			}
 			buf = buf[:0]
 		}
 	}
 	buf = append(buf, ']')
 	_, err = bw.Write(buf)
-	return err
+	return buf, err
 }
 
 func writePersistedLedgerStream(
@@ -2844,12 +2939,14 @@ func writePersistedLedgerStream(
 	compiles []CompileLedgerEntry,
 	rollups []rollupSnapshotEntry,
 	acceptedIDs []AcceptedCallID,
-) error {
+	jsonBuf []byte,
+) ([]byte, error) {
 	if _, err := bw.WriteString(`{"schema_version":"` + LedgerSchemaVersion + `","entries":`); err != nil {
-		return err
+		return jsonBuf, err
 	}
-	if err := writeLedgerEntriesStream(bw, entries); err != nil {
-		return err
+	var err error
+	if jsonBuf, err = writeLedgerEntriesStream(bw, entries, jsonBuf); err != nil {
+		return jsonBuf, err
 	}
 	var scratch bytes.Buffer
 	var enc *json.Encoder
@@ -2862,69 +2959,69 @@ func writePersistedLedgerStream(
 	if len(modelCalls) > 0 {
 		ensureEnc()
 		if _, err := bw.WriteString(`,"model_calls":`); err != nil {
-			return err
+			return jsonBuf, err
 		}
 		if err := writeJSONSliceStream(bw, &scratch, enc, modelCalls); err != nil {
-			return err
+			return jsonBuf, err
 		}
 	}
 	if len(compiles) > 0 {
 		ensureEnc()
 		if _, err := bw.WriteString(`,"compiles":`); err != nil {
-			return err
+			return jsonBuf, err
 		}
 		if err := writeJSONSliceStream(bw, &scratch, enc, compiles); err != nil {
-			return err
+			return jsonBuf, err
 		}
 	}
 	if len(rollups) > 0 {
 		ensureEnc()
 		sort.Slice(rollups, func(i, j int) bool { return rollups[i].key < rollups[j].key })
 		if _, err := bw.WriteString(`,"rollups":{`); err != nil {
-			return err
+			return jsonBuf, err
 		}
 		for i := range rollups {
 			if i > 0 {
 				if err := bw.WriteByte(','); err != nil {
-					return err
+					return jsonBuf, err
 				}
 			}
 			if err := bw.WriteByte('"'); err != nil {
-				return err
+				return jsonBuf, err
 			}
 			if _, err := bw.WriteString(rollups[i].key); err != nil {
-				return err
+				return jsonBuf, err
 			}
 			if _, err := bw.WriteString(`":`); err != nil {
-				return err
+				return jsonBuf, err
 			}
 			scratch.Reset()
 			if err := enc.Encode(&rollups[i].bucket); err != nil {
-				return err
+				return jsonBuf, err
 			}
 			b := scratch.Bytes()
 			if len(b) > 0 && b[len(b)-1] == '\n' {
 				b = b[:len(b)-1]
 			}
 			if _, err := bw.Write(b); err != nil {
-				return err
+				return jsonBuf, err
 			}
 		}
 		if err := bw.WriteByte('}'); err != nil {
-			return err
+			return jsonBuf, err
 		}
 	}
 	if len(acceptedIDs) > 0 {
 		ensureEnc()
 		if _, err := bw.WriteString(`,"accepted_call_ids":`); err != nil {
-			return err
+			return jsonBuf, err
 		}
 		if err := writeJSONSliceStream(bw, &scratch, enc, acceptedIDs); err != nil {
-			return err
+			return jsonBuf, err
 		}
 	}
-	_, err := bw.WriteString("}\n")
-	return err
+	_, err = bw.WriteString("}\n")
+	return jsonBuf, err
 }
 
 // Save atomically persists the compact JSON ledger file.
@@ -2939,6 +3036,16 @@ func (s *MemoryLedgerStore) SaveWithStatus(path string) (wrote bool, err error) 
 	if strings.TrimSpace(path) == "" {
 		return false, nil
 	}
+	s.mu.RLock()
+	dirty := s.dirty
+	s.mu.RUnlock()
+	if !dirty {
+		return false, nil
+	}
+
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
 	nowUnix := time.Now().Unix()
 	cutoff := nowUnix - s.retentionSeconds
 	cutoffMinute := floorDiv64(cutoff, 60)
@@ -2950,21 +3057,48 @@ func (s *MemoryLedgerStore) SaveWithStatus(path string) (wrote bool, err error) 
 	}
 	prunedAny := false
 	hasExpiredEntries := false
-	for i := range s.entries {
-		if s.entries[i].UnixTS < cutoff {
+	p1, p2 := s.entriesSlicesLocked()
+	for i := range p1 {
+		if p1[i].UnixTS < cutoff {
 			hasExpiredEntries = true
 			break
 		}
 	}
-	if hasExpiredEntries {
-		pruned := s.entries[:0]
-		for i := range s.entries {
-			if s.entries[i].UnixTS >= cutoff {
-				pruned = append(pruned, s.entries[i])
+	if !hasExpiredEntries {
+		for i := range p2 {
+			if p2[i].UnixTS < cutoff {
+				hasExpiredEntries = true
+				break
 			}
 		}
-		clear(s.entries[len(pruned):])
-		s.entries = pruned
+	}
+	if hasExpiredEntries {
+		if s.entriesHead == 0 {
+			pruned := s.entries[:0]
+			for i := 0; i < s.entriesLen; i++ {
+				if s.entries[i].UnixTS >= cutoff {
+					pruned = append(pruned, s.entries[i])
+				}
+			}
+			clear(s.entries[len(pruned):])
+			s.entries = pruned
+			s.entriesLen = len(pruned)
+		} else {
+			pruned := make([]LedgerEntry, 0, s.entriesLen)
+			for i := range p1 {
+				if p1[i].UnixTS >= cutoff {
+					pruned = append(pruned, p1[i])
+				}
+			}
+			for i := range p2 {
+				if p2[i].UnixTS >= cutoff {
+					pruned = append(pruned, p2[i])
+				}
+			}
+			s.entries = pruned
+			s.entriesHead = 0
+			s.entriesLen = len(pruned)
+		}
 		prunedAny = true
 	}
 
@@ -3048,11 +3182,56 @@ func (s *MemoryLedgerStore) SaveWithStatus(path string) (wrote bool, err error) 
 	if s.callDedup != nil {
 		acceptedIDs = s.callDedup.Snapshot()
 	}
-	entriesSnap := append([]LedgerEntry(nil), s.entries...)
-	modelCallsSnap := append([]ModelCallEntry(nil), s.modelCalls...)
-	compilesSnap := append([]CompileLedgerEntry(nil), s.compiles...)
+	// Reuse scratch snapshot slices guarded by saveMu instead of allocating ~45MB per save.
+	// Preserve nil when empty so persisted JSON matches encoding/json ("entries":null).
+	var entriesSnap []LedgerEntry
+	if s.entriesLen > 0 {
+		if cap(s.saveEntriesSnap) < s.entriesLen {
+			s.saveEntriesSnap = make([]LedgerEntry, s.entriesLen)
+		} else {
+			s.saveEntriesSnap = s.saveEntriesSnap[:s.entriesLen]
+		}
+		sp1, sp2 := s.entriesSlicesLocked()
+		n1 := copy(s.saveEntriesSnap, sp1)
+		copy(s.saveEntriesSnap[n1:], sp2)
+		entriesSnap = s.saveEntriesSnap
+	}
+	var modelCallsSnap []ModelCallEntry
+	if len(s.modelCalls) > 0 {
+		if cap(s.saveModelCallsSnap) < len(s.modelCalls) {
+			s.saveModelCallsSnap = make([]ModelCallEntry, len(s.modelCalls))
+		} else {
+			s.saveModelCallsSnap = s.saveModelCallsSnap[:len(s.modelCalls)]
+		}
+		copy(s.saveModelCallsSnap, s.modelCalls)
+		modelCallsSnap = s.saveModelCallsSnap
+	}
+	var compilesSnap []CompileLedgerEntry
+	if len(s.compiles) > 0 {
+		if cap(s.saveCompilesSnap) < len(s.compiles) {
+			s.saveCompilesSnap = make([]CompileLedgerEntry, len(s.compiles))
+		} else {
+			s.saveCompilesSnap = s.saveCompilesSnap[:len(s.compiles)]
+		}
+		copy(s.saveCompilesSnap, s.compiles)
+		compilesSnap = s.saveCompilesSnap
+	}
 	snapSeq := s.seq
 	s.mu.Unlock()
+
+	defer func() {
+		// Clear element references after streaming so evicted strings/pointers are not pinned
+		// between saves, while retaining backing arrays for zero-alloc reuse on the next save.
+		if len(entriesSnap) > 0 {
+			clear(entriesSnap)
+		}
+		if len(modelCallsSnap) > 0 {
+			clear(modelCallsSnap)
+		}
+		if len(compilesSnap) > 0 {
+			clear(compilesSnap)
+		}
+	}()
 
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -3068,12 +3247,18 @@ func (s *MemoryLedgerStore) SaveWithStatus(path string) (wrote bool, err error) 
 		_ = f.Close()
 		return false, err
 	}
-	bw := bufio.NewWriterSize(f, 64*1024)
-	if err := writePersistedLedgerStream(bw, entriesSnap, modelCallsSnap, compilesSnap, rollupsSnap, acceptedIDs); err != nil {
+	if s.saveBufWriter == nil {
+		s.saveBufWriter = bufio.NewWriterSize(f, 64*1024)
+	} else {
+		s.saveBufWriter.Reset(f)
+	}
+	defer s.saveBufWriter.Reset(nil)
+	s.saveJSONBuf, err = writePersistedLedgerStream(s.saveBufWriter, entriesSnap, modelCallsSnap, compilesSnap, rollupsSnap, acceptedIDs, s.saveJSONBuf)
+	if err != nil {
 		_ = f.Close()
 		return false, err
 	}
-	if err := bw.Flush(); err != nil {
+	if err := s.saveBufWriter.Flush(); err != nil {
 		_ = f.Close()
 		return false, err
 	}
@@ -3199,6 +3384,8 @@ func (s *MemoryLedgerStore) Load(path string) error {
 
 	s.mu.Lock()
 	s.entries = keptEntries
+	s.entriesHead = 0
+	s.entriesLen = len(keptEntries)
 	s.rollups = make(map[int64]*LedgerRollupBucket, len(doc.Rollups))
 	for rawKey, rb := range doc.Rollups {
 		minute, parseErr := strconv.ParseInt(rawKey, 10, 64)
@@ -3208,8 +3395,8 @@ func (s *MemoryLedgerStore) Load(path string) error {
 		rbCopy := rb
 		s.rollups[minute] = &rbCopy
 	}
-	if s.maxEntries > 0 && len(s.entries) > s.maxEntries {
-		drop := len(s.entries) - s.maxEntries
+	if s.maxEntries > 0 && s.entriesLen > s.maxEntries {
+		drop := s.entriesLen - s.maxEntries
 		for i := 0; i < drop; i++ {
 			b := s.ensureRollupLocked(s.entries[i].UnixTS)
 			rollupEntryIntoBucket(b, &s.entries[i])
@@ -3217,6 +3404,7 @@ func (s *MemoryLedgerStore) Load(path string) error {
 		copy(s.entries, s.entries[drop:])
 		clear(s.entries[len(s.entries)-drop:])
 		s.entries = s.entries[:len(s.entries)-drop]
+		s.entriesLen = len(s.entries)
 	}
 	dedupCap := s.maxDedupCallIDs
 	if dedupCap <= 0 {

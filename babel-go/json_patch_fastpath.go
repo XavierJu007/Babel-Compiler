@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
+	"math/bits"
 	"sort"
 	"unicode/utf8"
 )
@@ -223,24 +225,49 @@ func isJSONHexDigit(c byte) bool {
 }
 
 func scanJSONStringEnd(b []byte, start int) (int, bool) {
-	if start >= len(b) || b[start] != '"' {
+	n := len(b)
+	if start >= n || b[start] != '"' {
 		return 0, false
 	}
+	const (
+		swarLo        = 0x0101010101010101
+		swarHi        = 0x8080808080808080
+		swarQuote     = 0x2222222222222222
+		swarBackslash = 0x5c5c5c5c5c5c5c5c
+		swarCtrl      = 0x2020202020202020
+	)
 	pos := start + 1
-	for pos < len(b) {
+	for pos < n {
+		// 8-byte SWAR fast skip over bytes that are neither '"', '\\', nor < 0x20.
+		// High-bit UTF-8 bytes (>= 0x80) never borrow from subtracting 0x20 and are
+		// cleared by &^ w, so multibyte UTF-8 runs skip at full 8 bytes/iter.
+		for pos+8 <= n {
+			w := binary.LittleEndian.Uint64(b[pos:])
+			q := w ^ swarQuote
+			bs := w ^ swarBackslash
+			mask := (((w - swarCtrl) &^ w) | ((q - swarLo) &^ q) | ((bs - swarLo) &^ bs)) & swarHi
+			if mask != 0 {
+				pos += bits.TrailingZeros64(mask) >> 3
+				break
+			}
+			pos += 8
+		}
+		if pos >= n {
+			return 0, false
+		}
 		c := b[pos]
 		if c == '"' {
 			return pos + 1, true
 		}
 		if c == '\\' {
-			if pos+1 >= len(b) {
+			if pos+1 >= n {
 				return 0, false
 			}
 			switch b[pos+1] {
 			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
 				pos += 2
 			case 'u':
-				if pos+5 >= len(b) ||
+				if pos+5 >= n ||
 					!isJSONHexDigit(b[pos+2]) || !isJSONHexDigit(b[pos+3]) ||
 					!isJSONHexDigit(b[pos+4]) || !isJSONHexDigit(b[pos+5]) {
 					return 0, false

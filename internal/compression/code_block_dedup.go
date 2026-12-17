@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
+	"unsafe"
 )
 
 const (
@@ -113,6 +114,184 @@ var (
 	codeTextLinePool       sync.Pool
 	parsedNumberedLinePool sync.Pool
 )
+
+func sha256CodeStringSum(s string) [32]byte {
+	if len(s) == 0 {
+		return sha256.Sum256(nil)
+	}
+	return sha256.Sum256(unsafe.Slice(unsafe.StringData(s), len(s)))
+}
+
+const (
+	codeBlockMemoMaxEntries       = 256
+	codeBlockMemoMaxTextBytes     = 256 * 1024
+	codeBlockMemoMaxRetainedBytes = 16 * 1024 * 1024
+)
+
+type codeBlockMemoKey struct {
+	length int
+	sum    [32]byte
+}
+
+type codeBlockMemoNode struct {
+	key           codeBlockMemoKey
+	blocks        []ExtractedCodeBlock // immutable, capacity-clipped slices
+	retainedBytes int
+	prev, next    *codeBlockMemoNode
+}
+
+// codeBlockExtractLRUCache is a small bounded thread-safe LRU memo around
+// ExtractCodeBlocks for multi-turn coding-agent conversations, turning repeated
+// O(T^2) historical turn re-parsing into O(T) steady-state hash lookups.
+type codeBlockExtractLRUCache struct {
+	mu            sync.Mutex
+	maxEntries    int
+	maxRetained   int
+	retainedBytes int
+	entries       map[codeBlockMemoKey]*codeBlockMemoNode
+	head, tail    *codeBlockMemoNode
+}
+
+var defaultCodeBlockExtractMemo = newCodeBlockExtractLRUCache(codeBlockMemoMaxEntries, codeBlockMemoMaxRetainedBytes)
+
+func newCodeBlockExtractLRUCache(maxEntries, maxRetained int) *codeBlockExtractLRUCache {
+	return &codeBlockExtractLRUCache{
+		maxEntries:  maxEntries,
+		maxRetained: maxRetained,
+		entries:     make(map[codeBlockMemoKey]*codeBlockMemoNode, maxEntries),
+	}
+}
+
+func (c *codeBlockExtractLRUCache) moveToFrontLocked(n *codeBlockMemoNode) {
+	if c.head == n {
+		return
+	}
+	c.unlinkLocked(n)
+	c.pushFrontLocked(n)
+}
+
+func (c *codeBlockExtractLRUCache) pushFrontLocked(n *codeBlockMemoNode) {
+	n.prev = nil
+	n.next = c.head
+	if c.head != nil {
+		c.head.prev = n
+	} else {
+		c.tail = n
+	}
+	c.head = n
+}
+
+func (c *codeBlockExtractLRUCache) unlinkLocked(n *codeBlockMemoNode) {
+	if n.prev != nil {
+		n.prev.next = n.next
+	} else {
+		c.head = n.next
+	}
+	if n.next != nil {
+		n.next.prev = n.prev
+	} else {
+		c.tail = n.prev
+	}
+	n.prev = nil
+	n.next = nil
+}
+
+func (c *codeBlockExtractLRUCache) evictTailLocked() {
+	n := c.tail
+	if n == nil {
+		return
+	}
+	c.unlinkLocked(n)
+	delete(c.entries, n.key)
+	c.retainedBytes -= n.retainedBytes
+}
+
+func clipExtractedCodeBlocks(blocks []ExtractedCodeBlock) []ExtractedCodeBlock {
+	if len(blocks) == 0 {
+		return nil
+	}
+	clipped := blocks[:len(blocks):len(blocks)]
+	for i := range clipped {
+		if len(clipped[i].Lines) > 0 {
+			clipped[i].Lines = clipped[i].Lines[:len(clipped[i].Lines):len(clipped[i].Lines)]
+		}
+	}
+	return clipped
+}
+
+func cloneExtractedCodeBlocks(src []ExtractedCodeBlock) []ExtractedCodeBlock {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]ExtractedCodeBlock, len(src))
+	copy(out, src)
+	for i := range out {
+		if len(src[i].Lines) > 0 {
+			linesCopy := make([]string, len(src[i].Lines))
+			copy(linesCopy, src[i].Lines)
+			out[i].Lines = linesCopy
+		}
+	}
+	return out
+}
+
+// getOrExtractReadOnly returns an immutable, capacity-clipped slice of code blocks
+// extracted from text. Callers inside this package treat the returned slice and its
+// Lines as strictly read-only.
+func (c *codeBlockExtractLRUCache) getOrExtractReadOnly(text string) []ExtractedCodeBlock {
+	if len(text) < MinCodeBlockDedupBytes || len(text) > maxCodeBlockScanBytes {
+		return nil
+	}
+	if len(text) > codeBlockMemoMaxTextBytes {
+		return ExtractCodeBlocks(text)
+	}
+	key := codeBlockMemoKey{
+		length: len(text),
+		sum:    sha256CodeStringSum(text),
+	}
+
+	c.mu.Lock()
+	if node, ok := c.entries[key]; ok {
+		c.moveToFrontLocked(node)
+		blks := node.blocks
+		c.mu.Unlock()
+		return blks
+	}
+	c.mu.Unlock()
+
+	blks := clipExtractedCodeBlocks(ExtractCodeBlocks(text))
+	retained := 0
+	if len(blks) > 0 {
+		// Lines slice into text; account for text plus any freshly allocated NormalizedBody strings.
+		retained = len(text)
+		for i := range blks {
+			retained += len(blks[i].NormalizedBody)
+		}
+	}
+
+	c.mu.Lock()
+	if existing, ok := c.entries[key]; ok {
+		c.moveToFrontLocked(existing)
+		out := existing.blocks
+		c.mu.Unlock()
+		return out
+	}
+	if retained <= c.maxRetained {
+		for len(c.entries) >= c.maxEntries || (retained > 0 && c.retainedBytes+retained > c.maxRetained && len(c.entries) > 0) {
+			c.evictTailLocked()
+		}
+		node := &codeBlockMemoNode{
+			key:           key,
+			blocks:        blks,
+			retainedBytes: retained,
+		}
+		c.entries[key] = node
+		c.pushFrontLocked(node)
+		c.retainedBytes += retained
+	}
+	c.mu.Unlock()
+	return blks
+}
 
 // hashNormalizedCodeLines streams lines separated by '\n' directly into a pooled
 // sha256.Hash using a fixed 4KB scratch buffer, eliminating []byte(strings.Join(...)) copies.
@@ -881,6 +1060,13 @@ func ExtractCodeBlocks(text string) []ExtractedCodeBlock {
 				startOff := lines[i].start
 				endOff := lines[closeIdx].end
 				if normBytes, valid := validateDedupBlockLines(bodyLines, endOff-startOff); valid {
+					var normBody string
+					if !(allNumbered && len(parsedScratch) == innerCount) && lines[closeIdx-1].end-lines[i+1].start == normBytes {
+						// Zero-allocation substring when fenced lines are already LF-normalized.
+						normBody = text[lines[i+1].start:lines[closeIdx-1].end]
+					} else {
+						normBody = joinLinesWithExactCap(bodyLines, normBytes)
+					}
 					blocks = append(blocks, ExtractedCodeBlock{
 						Kind:             CodeBlockKindFenced,
 						FilePath:         normPath,
@@ -891,9 +1077,9 @@ func ExtractCodeBlocks(text string) []ExtractedCodeBlock {
 						LineCount:        len(bodyLines),
 						StartOffset:      startOff,
 						EndOffset:        endOff,
-						NormalizedBody:   joinLinesWithExactCap(bodyLines, normBytes),
+						NormalizedBody:   normBody,
 						Lines:            bodyLines,
-						Hash:             hashNormalizedCodeLines(bodyLines),
+						Hash:             sha256CodeStringSum(normBody),
 						gutterStyle:      gStyle,
 						strippedSepSpace: strippedSpace,
 					})
@@ -944,6 +1130,7 @@ func ExtractCodeBlocks(text string) []ExtractedCodeBlock {
 				startOff := lines[i].start
 				endOff := lines[j-1].end
 				if normBytes, valid := validateDedupBlockLines(bodyLines, endOff-startOff); valid {
+					normBody := joinLinesWithExactCap(bodyLines, normBytes)
 					blocks = append(blocks, ExtractedCodeBlock{
 						Kind:             CodeBlockKindNumbered,
 						FilePath:         normPath,
@@ -953,9 +1140,9 @@ func ExtractCodeBlocks(text string) []ExtractedCodeBlock {
 						LineCount:        len(bodyLines),
 						StartOffset:      startOff,
 						EndOffset:        endOff,
-						NormalizedBody:   joinLinesWithExactCap(bodyLines, normBytes),
+						NormalizedBody:   normBody,
 						Lines:            bodyLines,
-						Hash:             hashNormalizedCodeLines(bodyLines),
+						Hash:             sha256CodeStringSum(normBody),
 						gutterStyle:      parsedScratch[0].style,
 						strippedSepSpace: strippedSpace,
 					})
@@ -1262,7 +1449,7 @@ func NewCodeBlockEpochDeduperWithMutationProbe(turns []CodeBlockTurn, probe func
 		if turn.Skip || len(turn.Text) < MinCodeBlockDedupBytes {
 			continue
 		}
-		blks := ExtractCodeBlocks(turn.Text)
+		blks := defaultCodeBlockExtractMemo.getOrExtractReadOnly(turn.Text)
 		if len(blks) > 0 {
 			d.extracted[i] = blks
 			turnsWithBlocks++
@@ -1540,7 +1727,7 @@ func DeduplicateCodeBlocksAcrossTurns(turns []CodeBlockTurn, epochMode bool) Cod
 		if turn.Skip || len(turn.Text) < MinCodeBlockDedupBytes {
 			continue
 		}
-		blks := ExtractCodeBlocks(turn.Text)
+		blks := defaultCodeBlockExtractMemo.getOrExtractReadOnly(turn.Text)
 		if len(blks) > 0 {
 			extracted[i] = blks
 			turnsWithBlocks++

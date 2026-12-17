@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestLocalCompressDeterministicAndProtection(t *testing.T) {
@@ -855,4 +856,116 @@ func BenchmarkDistillToolResult(b *testing.B) {
 			}
 		}
 	})
+}
+
+func legacyEstimateTokensHeuristicRef(s string) int {
+	var total float64
+	asciiWordRun := 0
+	flushWord := func() {
+		if asciiWordRun > 0 {
+			total += float64(asciiWordRun) / 3.8
+			if asciiWordRun < 3 {
+				total += 0.35
+			}
+			asciiWordRun = 0
+		}
+	}
+	for _, r := range s {
+		bLen := utf8.RuneLen(r)
+		if bLen == 1 {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+				asciiWordRun++
+			} else {
+				flushWord()
+				if r == ' ' || r == '\n' || r == '\t' {
+					total += 0.35
+				} else {
+					total += 1.0
+				}
+			}
+		} else {
+			flushWord()
+			if r >= 0x4E00 && r <= 0x9FFF {
+				total += 1.45
+			} else if r >= 0x2500 && r <= 0x257F {
+				total += 2.5
+			} else if r >= 0x2190 && r <= 0x22FF {
+				total += 2.0
+			} else {
+				total += float64(bLen) * 0.75
+			}
+		}
+	}
+	flushWord()
+	return int(total + 0.5)
+}
+
+func TestS9HeuristicTokenCounterExactParity(t *testing.T) {
+	cases := []string{
+		"",
+		"a",
+		"ab",
+		"abc",
+		"abcd_0123",
+		" \t\n\r\v\f",
+		"\x00\x01\x1f\x7f",
+		"Hello, world! foo_bar_123 -> 42ms\n",
+		"中文测试：一二三四五六七八九十",
+		"├─ Box drawing ─┐\n│ → ← ⇒ ⇔ ∀ ∃ ∈ │\n└───────────────┘",
+		"emoji 🚀🔥 café naïve résumé \ufffd",
+		// Invalid UTF-8 sequences must match legacy utf8.ValidString + utf8.RuneLen(RuneError) == 3.
+		"\xff",
+		"ab\xffcd",
+		"\x80\xfe\xff",
+		"\xe4\xb8",
+		"valid prefix \xed\xa0\x80 surrogate",
+		"\xc0\xaf overlong",
+		strings.Repeat("func handleRoute(ctx context.Context, id string) error { return nil }\n", 64),
+	}
+	for _, s := range cases {
+		gotEst := EstimateTokensHeuristic(s)
+		wantEst := legacyEstimateTokensHeuristicRef(s)
+		if gotEst != wantEst {
+			t.Fatalf("EstimateTokensHeuristic(%q) = %d, want %d", s, gotEst, wantEst)
+		}
+		gotCnt, gotErr := CountTokensHeuristic(s)
+		wantValid := utf8.ValidString(s)
+		if wantValid {
+			if gotErr != nil || gotCnt != wantEst {
+				t.Fatalf("CountTokensHeuristic(%q) = (%d, %v), want (%d, nil)", s, gotCnt, gotErr, wantEst)
+			}
+		} else {
+			if gotErr == nil || gotCnt != 0 {
+				t.Fatalf("CountTokensHeuristic(invalid %q) = (%d, %v), want (0, error)", s, gotCnt, gotErr)
+			}
+		}
+	}
+}
+
+func TestS9SplitLinesIntoExactParity(t *testing.T) {
+	cases := []string{
+		"",
+		"\n",
+		"\n\n\n",
+		"single line",
+		"a\nb",
+		"a\nb\n",
+		"\na\n\nb\r\nc",
+		strings.Repeat("line\n", 100),
+	}
+	var scratch []string
+	for _, s := range cases {
+		got := splitLinesInto(s, scratch)
+		want := strings.Split(s, "\n")
+		if len(got) != len(want) {
+			t.Fatalf("splitLinesInto(%q) len=%d, want %d", s, len(got), len(want))
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("splitLinesInto(%q)[%d]=%q, want %q", s, i, got[i], want[i])
+			}
+		}
+		clear(got)
+		scratch = got[:0]
+	}
 }

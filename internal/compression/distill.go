@@ -9,8 +9,34 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
+
+const maxPooledDistillLines = 8192
+
+var distillLinesPool sync.Pool
+
+func splitLinesInto(s string, dst []string) []string {
+	n := strings.Count(s, "\n") + 1
+	var out []string
+	if cap(dst) >= n {
+		out = dst[:0]
+	} else {
+		out = make([]string, 0, n)
+	}
+	pos := 0
+	for {
+		nl := strings.IndexByte(s[pos:], '\n')
+		if nl < 0 {
+			out = append(out, s[pos:])
+			break
+		}
+		out = append(out, s[pos:pos+nl])
+		pos += nl + 1
+	}
+	return out
+}
 
 const (
 	minToolResultDistillRunes       = 2000
@@ -960,7 +986,7 @@ func distillToolResultCode(lines []string, origRunes int) string {
 	if omittedTotal == 0 {
 		return ""
 	}
-	var out []string
+	out := make([]string, 0, total-omittedTotal+16)
 	out = append(out, fmt.Sprintf("[Babel 历史工具输出蒸馏：保留首尾与结构签名，原 %d 行 / %d 字，已折叠 %d 行细节；如需细节可按行号重读]", total, origRunes, omittedTotal))
 	for i := 0; i < total; {
 		if keep[i] {
@@ -2834,16 +2860,37 @@ func distillToolResultWithOptions(original string, countTokens TokenCounterFunc,
 		}
 	}
 	if distilled == "" {
-		if looksLikeGitDiff(cleaned) {
-			distilled = distillGitDiffLines(strings.Split(cleaned, "\n"))
-		} else {
-			var lines []string
-			getLines := func() []string {
-				if lines == nil {
-					lines = strings.Split(cleaned, "\n")
-				}
-				return lines
+		var pooledLinesPtr *[]string
+		var lines []string
+		defer func() {
+			if lines == nil {
+				return
 			}
+			clear(lines)
+			if cap(lines) <= maxPooledDistillLines {
+				if pooledLinesPtr == nil {
+					pooledLinesPtr = new([]string)
+				}
+				*pooledLinesPtr = lines[:0]
+				distillLinesPool.Put(pooledLinesPtr)
+			} else if pooledLinesPtr != nil {
+				distillLinesPool.Put(pooledLinesPtr)
+			}
+		}()
+		getLines := func() []string {
+			if lines == nil {
+				var buf []string
+				if v := distillLinesPool.Get(); v != nil {
+					pooledLinesPtr = v.(*[]string)
+					buf = *pooledLinesPtr
+				}
+				lines = splitLinesInto(cleaned, buf)
+			}
+			return lines
+		}
+		if looksLikeGitDiff(cleaned) {
+			distilled = distillGitDiffLines(getLines())
+		} else {
 			var isGrep, checkedGrep bool
 			var isCode, checkedCode bool
 			checkGrep := func() bool {

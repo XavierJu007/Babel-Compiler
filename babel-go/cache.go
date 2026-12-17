@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 )
 
 var cachePersistMutex sync.Mutex
@@ -25,6 +26,7 @@ var (
 	diskCacheTrackedLen    int
 	diskCacheTrackedMapPtr uintptr
 	diskCacheTrackedValid  bool
+	diskCacheCount         atomic.Int64
 )
 
 const (
@@ -62,6 +64,7 @@ func diskCacheMapPtrLocked() uintptr {
 func syncDiskCacheTrackerLocked() {
 	curPtr := diskCacheMapPtrLocked()
 	if diskCacheTrackedValid && len(diskCache) == diskCacheTrackedLen && curPtr == diskCacheTrackedMapPtr {
+		diskCacheCount.Store(int64(diskCacheTrackedLen))
 		return
 	}
 	if len(diskCache) == 0 {
@@ -72,6 +75,17 @@ func syncDiskCacheTrackerLocked() {
 	diskCacheTrackedLen = len(diskCache)
 	diskCacheTrackedMapPtr = curPtr
 	diskCacheTrackedValid = true
+	diskCacheCount.Store(int64(diskCacheTrackedLen))
+}
+
+func isDiskCacheEmpty() bool {
+	cacheMutex.RLock()
+	n := len(diskCache)
+	if diskCacheCount.Load() != int64(n) {
+		diskCacheCount.Store(int64(n))
+	}
+	cacheMutex.RUnlock()
+	return n == 0
 }
 
 func setDiskCacheEntryLocked(key string, entry CacheEntry) {
@@ -83,6 +97,7 @@ func setDiskCacheEntryLocked(key string, entry CacheEntry) {
 	}
 	diskCacheTrackedBytes += cacheEntryApproxBytes(key, entry)
 	diskCache[key] = entry
+	diskCacheCount.Store(int64(len(diskCache)))
 }
 
 // ClearPersistenceResult describes the outcome of an explicit cache or audit history clear operation.
@@ -102,12 +117,14 @@ func clearAllRuntimeCachesWithResult() (int, ClearPersistenceResult) {
 	diskCacheTrackedLen = 0
 	diskCacheTrackedMapPtr = diskCacheMapPtrLocked()
 	diskCacheTrackedValid = true
+	diskCacheCount.Store(0)
 	cacheMutex.Unlock()
 	validationCache.Reset()
 	negativeCache.Reset()
 	resetWarmupAdmissionCache()
 	resetContextArtifactCache()
 	resetToolSchemaArtifactCache()
+	resetToolWarmDecodeCache()
 
 	mode, writable, _, _, _, _ := currentPersistenceOwnership()
 	if !writable {
@@ -189,6 +206,7 @@ func initDiskCache() {
 	diskCache = restored
 	diskCacheTrackedValid = false
 	evictCacheIfNeededLocked()
+	diskCacheCount.Store(int64(len(diskCache)))
 	cacheMutex.Unlock()
 }
 
@@ -197,6 +215,7 @@ func evictCacheIfNeededLocked() {
 	byteLimit := maxCacheBytesLimit()
 	totalBytes := diskCacheTrackedBytes
 	if len(diskCache) <= maxCacheEntries && totalBytes <= byteLimit {
+		diskCacheCount.Store(int64(len(diskCache)))
 		return
 	}
 	type cacheOrderItem struct {
@@ -227,6 +246,7 @@ func evictCacheIfNeededLocked() {
 	}
 	diskCacheTrackedBytes = totalBytes
 	diskCacheTrackedLen = len(diskCache)
+	diskCacheCount.Store(int64(len(diskCache)))
 }
 
 const cachePersistWarnInterval = 60 * time.Second
@@ -500,12 +520,7 @@ var composedCompilerPromptSHA256 = sha256Hex(composedCompilerPrompt)
 const jsonHexDigits = "0123456789abcdef"
 
 func sha256StringSum(s string) [32]byte {
-	h := sha256.New()
-	var scratch [256]byte
-	writeBytesStringToHash(h, &scratch, s)
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
-	return sum
+	return sha256.Sum256(unsafe.Slice(unsafe.StringData(s), len(s)))
 }
 
 func writeBytesStringToHash(w io.Writer, scratch *[256]byte, s string) {

@@ -398,15 +398,24 @@ func findProxyLogByID(id string) (ProxyLog, bool) {
 	return ProxyLog{}, false
 }
 
+const proxyLogTruncSuffix = "\n...[truncated]"
+
 func truncateProxyLogText(s string, maxBytes int) string {
 	if maxBytes <= 0 || len(s) <= maxBytes {
 		return s
 	}
-	cut := maxBytes
+	if maxBytes <= len(proxyLogTruncSuffix) {
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		return s[:cut]
+	}
+	cut := maxBytes - len(proxyLogTruncSuffix)
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
-	return s[:cut] + "\n...[truncated]"
+	return s[:cut] + proxyLogTruncSuffix
 }
 
 var (
@@ -458,6 +467,51 @@ func isASCII(s string) bool {
 	return true
 }
 
+// asciiLowerFreqRank ranks lowercase ASCII letters 'a'..'z' from rarest (1) to
+// most common (26) in English/JSON logs so containsASCIIFold anchors SIMD IndexByte
+// scans on the lowest-frequency byte in the query.
+var asciiLowerFreqRank = [26]uint8{
+	24, // a
+	9,  // b
+	16, // c
+	15, // d
+	26, // e
+	10, // f
+	11, // g
+	14, // h
+	22, // i
+	3,  // j
+	6,  // k
+	17, // l
+	13, // m
+	20, // n
+	23, // o
+	12, // p
+	2,  // q
+	18, // r
+	21, // s
+	25, // t
+	14, // u
+	5,  // v
+	7,  // w
+	4,  // x
+	8,  // y
+	1,  // z
+}
+
+func matchASCIIFoldAt(s string, start int, lowerNeedle string) bool {
+	for j := 0; j < len(lowerNeedle); j++ {
+		c := s[start+j]
+		if c >= 'A' && c <= 'Z' {
+			c |= 0x20
+		}
+		if c != lowerNeedle[j] {
+			return false
+		}
+	}
+	return true
+}
+
 func containsASCIIFold(s, lowerNeedle string) bool {
 	n := len(lowerNeedle)
 	if n == 0 {
@@ -466,32 +520,96 @@ func containsASCIIFold(s, lowerNeedle string) bool {
 	if len(s) < n {
 		return false
 	}
-	first := lowerNeedle[0]
-	limit := len(s) - n
-	for i := 0; i <= limit; i++ {
-		b := s[i]
+	if n == 1 {
+		b := lowerNeedle[0]
 		if b >= 'A' && b <= 'Z' {
-			b |= 0x20
+			return false
 		}
-		if b != first {
-			continue
+		if b >= 'a' && b <= 'z' {
+			return strings.IndexByte(s, b) >= 0 || strings.IndexByte(s, b-0x20) >= 0
 		}
-		matched := true
-		for j := 1; j < n; j++ {
-			c := s[i+j]
-			if c >= 'A' && c <= 'Z' {
-				c |= 0x20
-			}
-			if c != lowerNeedle[j] {
-				matched = false
-				break
-			}
+		return strings.IndexByte(s, b) >= 0
+	}
+
+	bestIdx := 0
+	bestRank := uint8(255)
+	for j := 0; j < n; j++ {
+		b := lowerNeedle[j]
+		if b >= 'A' && b <= 'Z' {
+			return false
 		}
-		if matched {
-			return true
+		var rank uint8
+		if b >= 'a' && b <= 'z' {
+			rank = asciiLowerFreqRank[b-'a']
+		} else if b == ' ' {
+			rank = 20
+		} else {
+			rank = 0
+		}
+		if rank < bestRank {
+			bestRank = rank
+			bestIdx = j
 		}
 	}
-	return false
+
+	win := s[bestIdx : len(s)-n+1+bestIdx]
+	target := lowerNeedle[bestIdx]
+	if target < 'a' || target > 'z' {
+		pos := 0
+		for {
+			rel := strings.IndexByte(win[pos:], target)
+			if rel < 0 {
+				return false
+			}
+			idx := pos + rel
+			if matchASCIIFoldAt(s, idx, lowerNeedle) {
+				return true
+			}
+			pos = idx + 1
+			if pos >= len(win) {
+				return false
+			}
+		}
+	}
+
+	lo := target
+	hi := target - 0x20
+	nextLo := strings.IndexByte(win, lo)
+	nextHi := strings.IndexByte(win, hi)
+	for {
+		var idx int
+		if nextLo < 0 {
+			if nextHi < 0 {
+				return false
+			}
+			idx = nextHi
+		} else if nextHi < 0 || nextLo < nextHi {
+			idx = nextLo
+		} else {
+			idx = nextHi
+		}
+		if matchASCIIFoldAt(s, idx, lowerNeedle) {
+			return true
+		}
+		pos := idx + 1
+		if pos >= len(win) {
+			return false
+		}
+		if nextLo >= 0 && nextLo < pos {
+			if rel := strings.IndexByte(win[pos:], lo); rel >= 0 {
+				nextLo = pos + rel
+			} else {
+				nextLo = -1
+			}
+		}
+		if nextHi >= 0 && nextHi < pos {
+			if rel := strings.IndexByte(win[pos:], hi); rel >= 0 {
+				nextHi = pos + rel
+			} else {
+				nextHi = -1
+			}
+		}
+	}
 }
 
 func hasASCIIFoldSuffix(s, lowerSuffix string) bool {
