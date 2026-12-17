@@ -718,7 +718,19 @@ func handleTestProxy(w http.ResponseWriter, r *http.Request) {
 		}
 
 		rec := newProbeResponseRecorder()
-		handlerFn(rec, internalReq)
+		abortedMidStream := false
+		func() {
+			defer func() {
+				if rv := recover(); rv != nil {
+					if rv == http.ErrAbortHandler {
+						abortedMidStream = true
+						return
+					}
+					panic(rv)
+				}
+			}()
+			handlerFn(rec, internalReq)
+		}()
 
 		probeCap.mu.Lock()
 		completed := probeCap.completed
@@ -759,9 +771,9 @@ func handleTestProxy(w http.ResponseWriter, r *http.Request) {
 		if upstreamStatus == 0 {
 			upstreamStatus = rec.statusCode
 		}
-		upstreamForwarded := completed && evt.UpstreamOK
+		upstreamForwarded := !abortedMidStream && completed && evt.UpstreamOK
 		if !completed {
-			upstreamForwarded = rec.statusCode >= 200 && rec.statusCode < 300
+			upstreamForwarded = !abortedMidStream && rec.statusCode >= 200 && rec.statusCode < 300
 		}
 
 		localProbeStatus := mapStageStatus(localSt, hasLocal)
@@ -778,7 +790,11 @@ func handleTestProxy(w http.ResponseWriter, r *http.Request) {
 				upProbeDetail = fmt.Sprintf("上游端到端转发完成 HTTP %d", upstreamStatus)
 			}
 		} else if upProbeDetail == "" {
-			upProbeDetail = fmt.Sprintf("上游转发失败 HTTP %d", upstreamStatus)
+			if abortedMidStream {
+				upProbeDetail = fmt.Sprintf("上游响应中途中断 HTTP %d", upstreamStatus)
+			} else {
+				upProbeDetail = fmt.Sprintf("上游转发失败 HTTP %d", upstreamStatus)
+			}
 		}
 
 		probeStages := []proxyProbeStage{

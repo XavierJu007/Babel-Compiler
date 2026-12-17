@@ -119,6 +119,8 @@ export default function HistoryPage({ authRevision }: ViewProps) {
     setDetailError(null);
 
     if (!entry.text_omitted && (entry.original || entry.compiled || entry.body_evicted)) {
+      detailAbortRef.current?.abort();
+      detailAbortRef.current = null;
       setActiveEntry(entry);
       setDetailLoading(false);
       return;
@@ -140,6 +142,9 @@ export default function HistoryPage({ authRevision }: ViewProps) {
       }
       setDetailError(err instanceof Error ? err.message : '加载详情失败');
     } finally {
+      if (detailAbortRef.current === controller) {
+        detailAbortRef.current = null;
+      }
       if (!controller.signal.aborted) {
         setDetailLoading(false);
       }
@@ -224,6 +229,9 @@ export default function HistoryPage({ authRevision }: ViewProps) {
     setClearing(true);
     try {
       const res = await apiClient.clearHistory();
+      detailAbortRef.current?.abort();
+      detailAbortRef.current = null;
+      setDetailLoading(false);
       setDrawerOpen(false);
       setActiveEntry(null);
       setSelectedId(null);
@@ -728,7 +736,12 @@ export default function HistoryPage({ authRevision }: ViewProps) {
         record={activeEntry}
         title="审计记录详情"
         ariaLabel="历史审计详情"
-        onClose={() => setDrawerOpen(false)}
+        onClose={() => {
+          detailAbortRef.current?.abort();
+          detailAbortRef.current = null;
+          setDetailLoading(false);
+          setDrawerOpen(false);
+        }}
         onRetry={() => {
           const found = entries.find((e) => e.id === selectedId);
           if (found) void openDetail(found);

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, RefreshCw, Stethoscope, WifiOff } from 'lucide-react';
 import { copyToClipboard } from '../../components/proxy/formatters';
 import Button from '../../components/ui/Button';
@@ -15,6 +15,24 @@ export default function OfflineBanner() {
   const { connection, lastUpdatedAt, error, reconnecting, reconnect, health } = useRuntime();
   const [diagOpen, setDiagOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (connection !== 'offline' && copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+      setCopied(false);
+    }
+  }, [connection]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   if (connection !== 'offline') return null;
 
@@ -24,7 +42,13 @@ export default function OfflineBanner() {
     const ok = await copyToClipboard(`${instanceCtx.doctorCmd} --json`);
     if (ok) {
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1800);
     }
   };
 

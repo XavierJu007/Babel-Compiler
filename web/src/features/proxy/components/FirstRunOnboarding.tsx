@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Bot,
@@ -60,6 +60,16 @@ export default function FirstRunOnboarding({
   const [showAiPrompt, setShowAiPrompt] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [showFullGuide, setShowFullGuide] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const ctx = useMemo(() => resolveInstanceContext(health), [health]);
   const clientMeta = CLIENT_OPTIONS.find((c) => c.id === selectedClient) ?? CLIENT_OPTIONS[0];
@@ -148,7 +158,11 @@ export default function FirstRunOnboarding({
     }
     setCopiedKey(key);
     pushToast({ title: `已复制${label}`, tone: 'ok' });
-    window.setTimeout(() => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
       setCopiedKey((prev) => (prev === key ? null : prev));
     }, 1800);
   };

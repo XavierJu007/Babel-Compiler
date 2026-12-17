@@ -3325,6 +3325,74 @@ func readBoundedRegularLedgerFile(path string, maxBytes int64) ([]byte, error) {
 	return buf, nil
 }
 
+func isValidPricingSnapshotForLoad(p *PricingSnapshot) bool {
+	return p.ConsumerInputUSDPer1M >= 0 &&
+		p.CompilerInputUSDPer1M >= 0 &&
+		p.CompilerOutputUSDPer1M >= 0 &&
+		p.CacheReadDiscount >= 0
+}
+
+func isValidRollupBucketForLoad(rb *LedgerRollupBucket) bool {
+	if rb.DroppedEntries < 0 || rb.DroppedModelCalls < 0 || rb.DroppedCompiles < 0 ||
+		rb.ProxyRequests < 0 || rb.AdoptedRequests < 0 || rb.PassthroughRequests < 0 ||
+		rb.UnmeteredRequests < 0 || rb.FailedRequests < 0 ||
+		rb.TotalOrigTokens < 0 || rb.TotalSentTokens < 0 ||
+		rb.AdoptedOrigTokens < 0 || rb.SavedTokens < 0 ||
+		rb.CompileEvents < 0 || rb.CompileOrigTokens < 0 ||
+		rb.CompileCompiledTokens < 0 || rb.CompileReducedTokens < 0 ||
+		rb.DryRunRequests < 0 || rb.DryRunWouldAdopt < 0 ||
+		rb.DryRunOrigTokens < 0 || rb.DryRunSavedTokens < 0 || rb.DryRunCostUSD < 0 ||
+		rb.CompilerCalls < 0 || rb.ValidatorCalls < 0 ||
+		rb.CompilerIn < 0 || rb.CompilerOut < 0 ||
+		rb.ValidatorIn < 0 || rb.ValidatorOut < 0 ||
+		rb.OrigCostUSD < 0 || rb.GrossSavedUSD < 0 ||
+		rb.CompilerCostUSD < 0 || rb.ValidatorCostUSD < 0 ||
+		rb.UpstreamCacheSavedUSD < 0 ||
+		rb.CostBreakdown.SyncCompileUSD < 0 || rb.CostBreakdown.AsyncWarmupUSD < 0 ||
+		rb.CostBreakdown.FallbackCompileUSD < 0 || rb.CostBreakdown.ValidatorUSD < 0 ||
+		rb.CostBreakdown.ReaderUSD < 0 || rb.CostBreakdown.ManualWorkbenchUSD < 0 ||
+		rb.CostBreakdown.DryRunUSD < 0 ||
+		rb.KnownOperatingCostCalls < 0 || rb.UnknownOperatingCostCalls < 0 ||
+		rb.ExactRequests < 0 || rb.EstimatedRequests < 0 ||
+		rb.OrigProviderCount < 0 || rb.OrigTokenizerCount < 0 || rb.OrigHeuristicCount < 0 ||
+		rb.SentProviderCount < 0 || rb.SentEstimatedCount < 0 ||
+		rb.SentTokenizerCount < 0 || rb.SentHeuristicCount < 0 ||
+		rb.PricingModelSnapshotCount < 0 || rb.PricingProfileEstimateCount < 0 ||
+		rb.NotCompressedTotal < 0 {
+		return false
+	}
+	for _, bc := range []BucketCounter{
+		rb.ByCompressionSource.Local, rb.ByCompressionSource.LLM, rb.ByCompressionSource.Passthrough,
+		rb.ByCacheStatus.CacheHit, rb.ByCacheStatus.Recompiled,
+	} {
+		if bc.Requests < 0 || bc.OrigTokens < 0 || bc.SavedTokens < 0 {
+			return false
+		}
+	}
+	for _, row := range rb.ByClient {
+		if row.Requests < 0 || row.AdoptedRequests < 0 || row.OrigTokens < 0 || row.SavedTokens < 0 {
+			return false
+		}
+	}
+	for _, row := range rb.ByUpstreamModel {
+		if row.Requests < 0 || row.AdoptedRequests < 0 || row.OrigTokens < 0 || row.SavedTokens < 0 ||
+			row.GrossSavedUSD < 0 || row.CompilerCostUSD < 0 || row.ValidatorCostUSD < 0 {
+			return false
+		}
+	}
+	for _, row := range rb.ByStrategy {
+		if row.Requests < 0 || row.OrigTokens < 0 || row.SavedTokens < 0 {
+			return false
+		}
+	}
+	for _, row := range rb.WhyNotCompressed {
+		if row.Count < 0 || row.OrigTokens < 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // Load reads a compact JSON ledger file into memory, pruning expired entries.
 // Supports both ledger-v2 and legacy ledger-v1 schemas.
 func (s *MemoryLedgerStore) Load(path string) error {
@@ -3365,34 +3433,53 @@ func (s *MemoryLedgerStore) Load(path string) error {
 	keptEntries := doc.Entries[:0]
 	for i := range doc.Entries {
 		e := &doc.Entries[i]
-		if e.UnixTS < cutoff || e.UnixTS > maxFuture || e.OriginalTokens < 0 || e.SavedTokens < 0 {
+		if e.UnixTS < cutoff || e.UnixTS > maxFuture ||
+			e.OriginalTokens < 0 || e.SentTokens < 0 || e.SavedTokens < 0 ||
+			e.UpstreamCachedTokens < 0 ||
+			e.CompilerInputTokens < 0 || e.CompilerOutputTokens < 0 ||
+			e.ValidatorInputTokens < 0 || e.ValidatorOutputTokens < 0 ||
+			e.OriginalCostUSD < 0 || e.GrossSavedUSD < 0 ||
+			e.CompilerCostUSD < 0 || e.ValidatorCostUSD < 0 ||
+			e.UpstreamCacheSavedUSD < 0 ||
+			(e.PotentialGrossSavedUSD != nil && *e.PotentialGrossSavedUSD < 0) ||
+			!isValidPricingSnapshotForLoad(&e.PricingSnapshot) {
 			continue
 		}
 		keptEntries = append(keptEntries, *e)
 	}
 	clear(doc.Entries[len(keptEntries):])
+	if len(keptEntries) == 0 {
+		keptEntries = nil
+	}
 
 	keptCompiles := doc.Compiles[:0]
 	for i := range doc.Compiles {
 		c := &doc.Compiles[i]
-		if c.UnixTS < cutoff || c.UnixTS > maxFuture || c.OriginalTokens < 0 || c.ReducedTokens < 0 {
+		if c.UnixTS < cutoff || c.UnixTS > maxFuture ||
+			c.OriginalTokens < 0 || c.CompiledTokens < 0 || c.ReducedTokens < 0 {
 			continue
 		}
 		keptCompiles = append(keptCompiles, *c)
 	}
 	clear(doc.Compiles[len(keptCompiles):])
+	if len(keptCompiles) == 0 {
+		keptCompiles = nil
+	}
 
 	s.mu.Lock()
 	s.entries = keptEntries
 	s.entriesHead = 0
 	s.entriesLen = len(keptEntries)
-	s.rollups = make(map[int64]*LedgerRollupBucket, len(doc.Rollups))
+	s.rollups = make(map[int64]*LedgerRollupBucket, min(len(doc.Rollups), maxRollupMinutes))
 	for rawKey, rb := range doc.Rollups {
 		minute, parseErr := strconv.ParseInt(rawKey, 10, 64)
 		if parseErr != nil || minute < cutoffMinute || minute > maxFutureMinute {
 			continue
 		}
 		rbCopy := rb
+		if !isValidRollupBucketForLoad(&rbCopy) {
+			continue
+		}
 		s.rollups[minute] = &rbCopy
 	}
 	if s.maxEntries > 0 && s.entriesLen > s.maxEntries {
@@ -3414,7 +3501,9 @@ func (s *MemoryLedgerStore) Load(path string) error {
 	keptCalls := doc.ModelCalls[:0]
 	for i := range doc.ModelCalls {
 		mc := &doc.ModelCalls[i]
-		if mc.UnixTS < cutoff || mc.UnixTS > maxFuture || mc.InputTokens < 0 || mc.OutputTokens < 0 || mc.CostUSD < 0 {
+		if mc.UnixTS < cutoff || mc.UnixTS > maxFuture ||
+			mc.InputTokens < 0 || mc.OutputTokens < 0 || mc.CostUSD < 0 ||
+			!isValidPricingSnapshotForLoad(&mc.Pricing) {
 			continue
 		}
 		if mc.CallID != "" && !s.callDedup.Accept(mc.CallID, mc.UnixTS) {
@@ -3423,6 +3512,9 @@ func (s *MemoryLedgerStore) Load(path string) error {
 		keptCalls = append(keptCalls, *mc)
 	}
 	clear(doc.ModelCalls[len(keptCalls):])
+	if len(keptCalls) == 0 {
+		keptCalls = nil
+	}
 	s.modelCalls = keptCalls
 	if s.maxModelCalls > 0 && len(s.modelCalls) > s.maxModelCalls {
 		drop := len(s.modelCalls) - s.maxModelCalls
