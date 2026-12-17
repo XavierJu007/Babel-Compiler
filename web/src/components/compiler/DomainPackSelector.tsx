@@ -47,7 +47,7 @@ export default function DomainPackSelector({
           type="button"
           onClick={onRefresh}
           disabled={loading}
-          className="font-mono text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-50"
+          className="inline-flex min-h-6 items-center rounded-[4px] px-1.5 py-1 font-mono text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-50"
         >
           {loading ? '加载中…' : '刷新词包'}
         </button>

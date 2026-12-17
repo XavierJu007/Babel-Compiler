@@ -30,6 +30,7 @@ import Tabs, { type TabItem } from '../../components/ui/Tabs';
 import { useToast } from '../../components/ui/ToastProvider';
 import { useDialogA11y } from '../../components/ui/useDialogA11y';
 import { decisionMeta, explainReason } from '../formatting/reasons';
+import { formatStrategyLabel } from '../formatting/strategies';
 import {
   formatExactTokens,
   formatMeteringPricingSource,
@@ -73,6 +74,11 @@ function isDryRunRecord(record: InspectorRecord): boolean {
     record.decision === 'dry_run_would_adopt' ||
     record.reason_code === 'dry_run'
   );
+}
+
+function isRejectedRecord(record: InspectorRecord): boolean {
+  const decision = String(record.decision || '').trim().toLowerCase();
+  return decision === 'failed' || decision === 'error';
 }
 
 interface StageVisualMeta {
@@ -167,59 +173,8 @@ function resolveStageMeta(st: StageTiming): StageVisualMeta {
   };
 }
 
-function formatSingleStageMethodLabel(method: string): string {
-  switch (method.trim().toLowerCase()) {
-    case 'schema_structural_guards':
-      return '工具 Schema 结构保护';
-    case 'duplicate_backref':
-      return '重复引用去重';
-    case 'tool_result_distill':
-      return '历史工具摘要蒸馏';
-    case 'tool_result_dedup':
-      return '工具结果无损去重';
-    case 'code_block_dedup':
-      return '代码块无损去重';
-    case 'compile_cache':
-      return '编译缓存复用';
-    case 'local_fast':
-      return '本地无损快路径';
-    case 'local_distill':
-      return '历史摘要蒸馏（可能省略细节）';
-    case 'local_guards':
-      return '本地保护器';
-    case 'literal_repair':
-      return '自动字面量修复';
-    case 'llm_compile':
-      return '语义编译';
-    case 'llm_parallel':
-      return '分段并行语义编译';
-    case 'llm_compare':
-      return 'LLM 对比审计';
-    case 'blind_read':
-    case 'blind_validation':
-      return '独立盲读审计';
-    case 'reused_validation':
-      return '复用缓存校验';
-    case 'reused_rejection':
-      return '复用缓存拒绝';
-    case 'passthrough':
-      return '原样透传';
-    default:
-      return method.trim() || '—';
-  }
-}
-
 function formatStageMethodLabel(method?: string): string {
-  const raw = String(method || '').trim();
-  if (!raw) return '—';
-  if (raw.includes('+')) {
-    const parts = raw
-      .split('+')
-      .map((part) => formatSingleStageMethodLabel(part))
-      .filter((part) => part && part !== '—');
-    return parts.length > 0 ? parts.join(' + ') : raw;
-  }
-  return formatSingleStageMethodLabel(raw);
+  return formatStrategyLabel(method);
 }
 
 function formatFinalDisposition(disposition?: string): { label: string; tone: StatusTone } | null {
@@ -302,9 +257,15 @@ function deriveStages(record: InspectorRecord): StageTiming[] {
   if (Array.isArray(record.stages) && record.stages.length > 0) {
     return record.stages;
   }
-  // R2-P1-05: Legacy fallback without backend StageObservations — never fabricate fake ms
-  // or green checkmarks for unexecuted semantic validation!
+  // R2-P1-05 & S7-UI-03: Legacy fallback without backend StageObservations — never fabricate fake ms
+  // or green checkmarks for unexecuted semantic validation or warmup rejections!
   const decision = String(record.decision || '');
+  const rawValidationMethod = String(record.validation_method || '').trim().toLowerCase();
+  const hasValidationMethod = Boolean(rawValidationMethod && rawValidationMethod !== 'none');
+  const isWarmupRejected =
+    String(record.strategy || '').trim().toLowerCase() === 'warmup_rejected' ||
+    String(record.reason_code || '').trim().toLowerCase() === 'warmup_cooldown';
+  const isRejected = isRejectedRecord(record) || isWarmupRejected;
   const stages: StageTiming[] = [
     { name: 'extract', label: '提取文本块', executed: true, status: 'unknown', duration_ms: 0, detail: '历史记录未采集阶段耗时' },
     {
@@ -323,17 +284,20 @@ function deriveStages(record: InspectorRecord): StageTiming[] {
     },
     {
       name: 'validate',
-      label: record.validation_method ? `结构与语义校验 (${formatStageMethodLabel(record.validation_method)})` : '结构与语义校验',
-      executed: decision === 'failed' || Boolean(record.validation_method),
-      status:
-        decision === 'failed'
-          ? 'failed'
-          : record.cache_hit
-            ? 'reused_validation'
-            : record.validation_method
-              ? 'passed'
+      label: hasValidationMethod
+        ? `结构与语义校验 (${formatStageMethodLabel(record.validation_method)})`
+        : '结构与语义校验',
+      executed: isRejected || hasValidationMethod,
+      status: isRejected
+        ? 'failed'
+        : record.cache_hit
+          ? 'reused_validation'
+          : hasValidationMethod
+            ? 'passed'
+            : rawValidationMethod === 'none'
+              ? 'skipped'
               : 'unknown',
-      method: record.validation_method || undefined,
+      method: hasValidationMethod ? record.validation_method : undefined,
       duration_ms: 0,
     },
   ];
@@ -359,10 +323,52 @@ function deriveStages(record: InspectorRecord): StageTiming[] {
 }
 
 function deriveMetering(record: InspectorRecord): RequestMetering {
-  if (record.metering) return record.metering;
+  const rejected = isRejectedRecord(record);
+  if (record.metering) {
+    if (!rejected) return record.metering;
+    const orig = Number(record.metering.original_tokens ?? record.original_tokens ?? record.est_orig_tokens ?? 0);
+    const candidate =
+      typeof record.metering.candidate_tokens === 'number' && record.metering.candidate_tokens > 0
+        ? record.metering.candidate_tokens
+        : typeof record.compiled_tokens === 'number' && record.compiled_tokens > 0
+          ? record.compiled_tokens
+          : record.metering.sent_tokens;
+    return {
+      ...record.metering,
+      sent_tokens: orig,
+      saved_tokens: 0,
+      candidate_tokens: candidate,
+      gross_saved_usd: 0,
+    };
+  }
   const orig = Number(record.original_tokens ?? record.est_orig_tokens ?? 0);
   const saved = Number(record.saved_tokens ?? 0);
   const dryRun = isDryRunRecord(record);
+  if (rejected) {
+    const candidate =
+      typeof record.compiled_tokens === 'number' && record.compiled_tokens > 0
+        ? record.compiled_tokens
+        : orig;
+    return {
+      original_tokens: orig,
+      sent_tokens: orig,
+      saved_tokens: 0,
+      candidate_tokens: candidate,
+      upstream_prompt_tokens: record.real_prompt_tokens,
+      compiler_input_tokens: 0,
+      compiler_output_tokens: 0,
+      validator_input_tokens: 0,
+      validator_output_tokens: 0,
+      precision: record.measurement_kind === 'exact' ? 'exact' : 'estimated',
+      pricing_available: false,
+      gross_saved_usd: 0,
+      compiler_cost_usd: 0,
+      validator_cost_usd: 0,
+      net_saved_usd: 0,
+      potential_gross_saved_usd: null,
+      potential_net_saved_usd: null,
+    };
+  }
   const sent = dryRun
     ? orig
     : typeof record.compiled_tokens === 'number'
@@ -414,7 +420,7 @@ function deriveWhyBullets(
     } else {
       bullets.push('原文包含可压实指令或重复上下文，语义编译结果通过门禁校验');
     }
-    if (record.validation_method) {
+    if (record.validation_method && record.validation_method.trim().toLowerCase() !== 'none') {
       bullets.push(
         record.validation_method === 'schema_structural_guards'
           ? '校验方式：工具 Schema 结构保护（仅验证工具 Schema 结构完整性，未运行文本字面量/语义审计）'
@@ -476,9 +482,14 @@ export default function RequestInspectorDrawer({
     };
   }, []);
 
+  const hasRealStages = useMemo(
+    () => Boolean(record && Array.isArray(record.stages) && record.stages.length > 0),
+    [record],
+  );
   const stages = useMemo(() => (record ? deriveStages(record) : []), [record]);
   const metering = useMemo(() => (record ? deriveMetering(record) : null), [record]);
   const dryRun = useMemo(() => (record ? isDryRunRecord(record) : false), [record]);
+  const rejected = useMemo(() => (record ? isRejectedRecord(record) : false), [record]);
   const explanation = useMemo(
     () =>
       record
@@ -612,50 +623,59 @@ export default function RequestInspectorDrawer({
         style={{ boxShadow: 'var(--shadow-popover)' }}
       >
         {/* Drawer Header */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-4 py-3">
-          <div className="min-w-0 space-y-0.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">{title}</h2>
-              {record && <StatusTag tone={meta.tone} label={meta.label} />}
-              {record?.cache_hit && <StatusTag tone="cache" label="缓存命中" />}
+        <div className="flex items-start justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-4 py-3">
+          <div className="flex min-w-0 flex-1 flex-wrap items-start justify-between gap-2.5">
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">{title}</h2>
+                {record && <StatusTag tone={meta.tone} label={meta.label} />}
+                {record?.cache_hit && <StatusTag tone="cache" label="缓存命中" />}
+              </div>
+              {record && (
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-[var(--text-muted)] tabular-nums">
+                  <span>{record.client_name || record.protocol || 'proxy'}</span>
+                  <span>·</span>
+                  <span>{record.created_at || record.timestamp || '—'}</span>
+                  {record.upstream_model && (
+                    <>
+                      <span>·</span>
+                      <span className="text-[var(--text-secondary)]">{record.upstream_model}</span>
+                    </>
+                  )}
+                  <span>·</span>
+                  <span className="max-w-full truncate">{record.id}</span>
+                </div>
+              )}
             </div>
+
             {record && (
-              <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-[var(--text-muted)] tabular-nums">
-                <span>{record.client_name || record.protocol || 'proxy'}</span>
-                <span>·</span>
-                <span>{record.created_at || record.timestamp || '—'}</span>
-                {record.upstream_model && (
-                  <>
-                    <span>·</span>
-                    <span className="text-[var(--text-secondary)]">{record.upstream_model}</span>
-                  </>
-                )}
-                <span>·</span>
-                <span className="truncate">{record.id}</span>
+              <div className="shrink-0">
+                <Button size="sm" variant="secondary" onClick={() => void handleCopyDiag()}>
+                  {copied ? (
+                    <>
+                      <Check className="h-3 w-3 text-[var(--status-ok)]" aria-hidden="true" />
+                      <span className="text-[var(--status-ok)]">已复制</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" aria-hidden="true" />
+                      <span>复制脱敏诊断</span>
+                    </>
+                  )}
+                </Button>
               </div>
             )}
           </div>
 
-          <div className="flex items-center gap-2">
-            {record && (
-              <Button size="sm" variant="secondary" onClick={() => void handleCopyDiag()}>
-                {copied ? (
-                  <>
-                    <Check className="h-3 w-3 text-[var(--status-ok)]" aria-hidden="true" />
-                    <span className="text-[var(--status-ok)]">已复制</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3 w-3" aria-hidden="true" />
-                    <span>复制脱敏诊断</span>
-                  </>
-                )}
-              </Button>
-            )}
-            <Button size="sm" variant="ghost" onClick={onClose} aria-label="关闭详情抽屉">
-              <X className="h-4 w-4" aria-hidden="true" />
-            </Button>
-          </div>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={onClose}
+            aria-label="关闭详情抽屉"
+            className="shrink-0"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </Button>
         </div>
 
         {/* Drawer Body */}
@@ -732,7 +752,14 @@ export default function RequestInspectorDrawer({
                       )}
                     </div>
                     <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums">
-                      {metering.saved_tokens > 0 ? (
+                      {rejected ? (
+                        <span className="text-[var(--text-muted)]">
+                          校验未通过 · 节省 0 Token
+                          {candidateTokens > 0 && candidateTokens < metering.original_tokens
+                            ? `（未采纳候选 ${formatExactTokens(candidateTokens)} Token）`
+                            : ''}
+                        </span>
+                      ) : metering.saved_tokens > 0 ? (
                         <span className="text-[var(--status-ok)]">
                           节省 {formatExactTokens(metering.saved_tokens)} Token
                           {savedPct ? ` · ${savedPct}%` : record.ratio ? ` · ${record.ratio}` : ''}
@@ -770,13 +797,17 @@ export default function RequestInspectorDrawer({
                 data-testid="inspector-stage-checklist"
                 className="space-y-1.5 border-t border-b border-[var(--border-subtle)] py-3"
               >
-                <div className="text-xs font-semibold text-[var(--text-primary)]">请求处理过程（真实阶段观测）</div>
+                <div className="text-xs font-semibold text-[var(--text-primary)]">
+                  {hasRealStages ? '请求处理过程（真实阶段观测）' : '请求处理过程（由审计字段推断）'}
+                </div>
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                   {stages.map((st, idx) => {
                     const stMeta = resolveStageMeta(st);
                     const durationText = formatStageDuration(st, stMeta);
                     const attemptTrail = formatAttemptTrail(st.attempts);
-                    const disposition = formatFinalDisposition(st.final_disposition);
+                    const rawDisposition = formatFinalDisposition(st.final_disposition);
+                    const disposition =
+                      rawDisposition && rawDisposition.label !== stMeta.label ? rawDisposition : null;
                     const methodLabel = st.method ? formatStageMethodLabel(st.method) : '';
                     const isFailed = stMeta.normalizedStatus === 'failed';
                     return (
@@ -909,7 +940,9 @@ export default function RequestInspectorDrawer({
                       compiledLabel={
                         dryRun
                           ? `候选测算内容（实际发送原文 · ${record.compiled_chars ?? (record.compiled || '').length} 字符）`
-                          : `发送内容 (${record.compiled_chars ?? (record.compiled || '').length} 字符)`
+                          : rejected
+                            ? `未采纳候选 (${record.compiled_chars ?? (record.compiled || '').length} 字符)`
+                            : `发送内容 (${record.compiled_chars ?? (record.compiled || '').length} 字符)`
                       }
                     />
                   )}
@@ -933,7 +966,9 @@ export default function RequestInspectorDrawer({
                         {stages.map((st, idx) => {
                           const stMeta = resolveStageMeta(st);
                           const durationText = formatStageDuration(st, stMeta);
-                          const disposition = formatFinalDisposition(st.final_disposition);
+                          const rawDisposition = formatFinalDisposition(st.final_disposition);
+                          const disposition =
+                            rawDisposition && rawDisposition.label !== stMeta.label ? rawDisposition : null;
                           const isFailed = stMeta.normalizedStatus === 'failed';
                           return (
                             <tr
@@ -1059,9 +1094,17 @@ export default function RequestInspectorDrawer({
                     </div>
                     <div>
                       <div className="text-[var(--text-muted)]">
-                        {dryRun ? '潜在可省（未压缩）' : '代理压缩节省'}
+                        {dryRun ? '潜在可省（未压缩）' : rejected ? '代理压缩节省（未采纳）' : '代理压缩节省'}
                       </div>
-                      <div className={`mt-0.5 ${dryRun ? 'text-[var(--status-warn)]' : 'text-[var(--status-ok)]'}`}>
+                      <div
+                        className={`mt-0.5 ${
+                          dryRun
+                            ? 'text-[var(--status-warn)]'
+                            : rejected || metering.saved_tokens <= 0
+                              ? 'text-[var(--text-muted)]'
+                              : 'text-[var(--status-ok)]'
+                        }`}
+                      >
                         {formatExactTokens(metering.saved_tokens)} tok
                       </div>
                     </div>
@@ -1111,7 +1154,7 @@ export default function RequestInspectorDrawer({
                     <div>
                       <div className="text-[var(--text-muted)]">实计压缩比</div>
                       <div className="mt-0.5 text-[var(--text-secondary)]">
-                        {record.real_billing_ratio || record.ratio || '—'}
+                        {rejected ? '0.0%（未采纳）' : record.real_billing_ratio || record.ratio || '—'}
                       </div>
                     </div>
                   </div>
@@ -1173,7 +1216,9 @@ export default function RequestInspectorDrawer({
                               ? potentialGrossUsd !== null
                                 ? 'text-[var(--status-warn)]'
                                 : 'text-[var(--text-muted)]'
-                              : 'text-[var(--status-ok)]'
+                              : rejected || metering.gross_saved_usd <= 0
+                                ? 'text-[var(--text-muted)]'
+                                : 'text-[var(--status-ok)]'
                           }`}
                         >
                           {dryRun

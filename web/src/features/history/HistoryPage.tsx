@@ -527,18 +527,21 @@ export default function HistoryPage({ authRevision }: ViewProps) {
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full border-collapse text-left text-xs tabular-nums">
-              <thead>
-                <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-surface-2)] text-xs text-[var(--text-muted)]">
-                  <th className="px-4 py-2.5 font-medium">时间</th>
-                  <th className="px-3 py-2.5 font-medium">来源 / 协议</th>
-                  <th className="px-3 py-2.5 font-medium">决策与原因</th>
-                  <th className="px-3 py-2.5 text-right font-medium">节省 / 压缩比</th>
-                  <th className="px-3 py-2.5 text-right font-medium">延迟</th>
-                  <th className="px-4 py-2.5 text-right font-medium">操作</th>
+            <table role="table" className="block w-full border-collapse text-left text-xs tabular-nums lg:table">
+              <thead role="rowgroup" className="hidden lg:table-header-group">
+                <tr
+                  role="row"
+                  className="border-b border-[var(--border-hairline)] bg-[var(--bg-surface-2)] text-xs text-[var(--text-muted)]"
+                >
+                  <th role="columnheader" className="px-4 py-2.5 font-medium">时间</th>
+                  <th role="columnheader" className="px-3 py-2.5 font-medium">来源 / 协议</th>
+                  <th role="columnheader" className="px-3 py-2.5 font-medium">决策与原因</th>
+                  <th role="columnheader" className="px-3 py-2.5 text-right font-medium">节省 / 压缩比</th>
+                  <th role="columnheader" className="px-3 py-2.5 text-right font-medium">延迟</th>
+                  <th role="columnheader" className="px-4 py-2.5 text-right font-medium">操作</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[var(--border-subtle)]">
+              <tbody role="rowgroup" className="block divide-y divide-[var(--border-subtle)] lg:table-row-group">
                 {entries.map((entry, idx) => {
                   const meta = decisionMeta(entry.decision, entry.cache_hit);
                   const reasonInfo = explainReason({
@@ -549,16 +552,31 @@ export default function HistoryPage({ authRevision }: ViewProps) {
                     decision: entry.decision,
                     cache_hit: entry.cache_hit,
                   });
+                  const isRejected = entry.decision === 'failed' || entry.decision === 'error';
+                  const isDryRun =
+                    entry.mode === 'dry_run' ||
+                    entry.decision === 'dry_run' ||
+                    entry.decision === 'dry_run_would_adopt' ||
+                    entry.reason_code === 'dry_run';
+                  const displayedSaved =
+                    !isRejected && typeof entry.saved_tokens === 'number' && entry.saved_tokens > 0
+                      ? entry.saved_tokens
+                      : 0;
                   const isSelected = selectedId === entry.id;
                   return (
                     <tr
                       key={entry.id}
+                      role="row"
                       ref={(el) => {
                         rowRefs.current[idx] = el;
                       }}
                       tabIndex={0}
                       aria-selected={isSelected}
-                      onClick={() => setSelectedId(entry.id)}
+                      onClick={(e) => {
+                        const target = e.target as HTMLElement | null;
+                        if (target && target.closest('button, a, input, select, textarea')) return;
+                        void openDetail(entry);
+                      }}
                       onKeyDown={(e) => {
                         if (e.key === 'ArrowDown') {
                           e.preventDefault();
@@ -580,30 +598,39 @@ export default function HistoryPage({ authRevision }: ViewProps) {
                         }
                       }}
                       className={[
-                        'transition-colors focus:outline-none',
+                        'grid cursor-pointer grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 gap-y-1.5 px-3 py-2.5 transition-colors focus:outline-none lg:table-row lg:px-0 lg:py-0',
                         isSelected ? 'bg-[var(--accent-tint)]/35' : 'hover:bg-[var(--bg-surface-2)]',
                       ].join(' ')}
                     >
                       <td
-                        className="whitespace-nowrap px-4 py-2 font-mono text-xs text-[var(--text-muted)] tabular-nums"
+                        role="cell"
+                        className="order-4 block truncate whitespace-nowrap font-mono text-xs text-[var(--text-muted)] tabular-nums lg:order-none lg:table-cell lg:px-4 lg:py-2"
                         title={entry.created_at || entry.timestamp || undefined}
                       >
                         {formatCompactHistoryTimestamp(entry.created_at || entry.timestamp)}
                       </td>
-                      <td className="whitespace-nowrap px-3 py-2 font-mono">
+                      <td
+                        role="cell"
+                        className="order-1 block min-w-0 truncate whitespace-nowrap font-mono lg:order-none lg:table-cell lg:px-3 lg:py-2"
+                      >
                         <span className="text-[var(--text-primary)]">{entry.client_name || entry.source}</span>
                         <span className="mx-1 text-[var(--text-faint)]">/</span>
                         <span className="text-[var(--text-secondary)]">{entry.protocol || '—'}</span>
                       </td>
-                      <td className="whitespace-nowrap px-3 py-2">
-                        <div className="flex items-center gap-1.5">
+                      <td
+                        role="cell"
+                        className="order-2 block whitespace-nowrap lg:order-none lg:table-cell lg:px-3 lg:py-2"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5 lg:flex-nowrap">
                           <StatusTag tone={meta.tone} label={meta.label} />
                           {!reasonInfo.adopted &&
                             reasonInfo.shortLabel !== meta.label &&
                             (reasonInfo.tone !== 'neutral' ? (
-                              <StatusTag tone={reasonInfo.tone} label={reasonInfo.shortLabel} title={reasonInfo.detail} />
+                              <span className="hidden sm:inline-flex">
+                                <StatusTag tone={reasonInfo.tone} label={reasonInfo.shortLabel} title={reasonInfo.detail} />
+                              </span>
                             ) : (
-                              <span className="max-w-[180px] truncate text-xs text-[var(--text-muted)]">
+                              <span className="hidden max-w-[180px] truncate text-xs text-[var(--text-muted)] sm:inline">
                                 {reasonInfo.shortLabel}
                               </span>
                             ))}
@@ -615,22 +642,35 @@ export default function HistoryPage({ authRevision }: ViewProps) {
                         </div>
                       </td>
                       <td
-                        className="whitespace-nowrap px-3 py-2 text-right font-mono tabular-nums"
-                        title={entry.ratio || undefined}
+                        role="cell"
+                        className="order-3 block justify-self-end whitespace-nowrap text-right font-mono tabular-nums lg:order-none lg:table-cell lg:px-3 lg:py-2"
+                        title={isRejected ? '校验未通过（未采纳候选）' : entry.ratio || undefined}
                       >
-                        <span className="text-[var(--status-ok)]">
-                          {typeof entry.saved_tokens === 'number' && entry.saved_tokens > 0
-                            ? `-${entry.saved_tokens}`
-                            : '0'}
+                        <span
+                          className={
+                            displayedSaved > 0
+                              ? isDryRun
+                                ? 'text-[var(--status-warn)]'
+                                : 'text-[var(--status-ok)]'
+                              : 'text-[var(--text-muted)]'
+                          }
+                        >
+                          {displayedSaved > 0 ? `-${displayedSaved}` : '0'}
                         </span>
-                        {entry.ratio && (
+                        {!isRejected && entry.ratio && (
                           <span className="ml-1.5 hidden text-[var(--text-muted)] xl:inline">{entry.ratio}</span>
                         )}
                       </td>
-                      <td className="whitespace-nowrap px-3 py-2 text-right font-mono text-[var(--text-muted)] tabular-nums">
+                      <td
+                        role="cell"
+                        className="order-5 block whitespace-nowrap text-right font-mono text-[var(--text-muted)] tabular-nums lg:order-none lg:table-cell lg:px-3 lg:py-2"
+                      >
                         {formatHistoryElapsed(entry)}
                       </td>
-                      <td className="whitespace-nowrap px-4 py-2 text-right">
+                      <td
+                        role="cell"
+                        className="order-6 block justify-self-end whitespace-nowrap text-right lg:order-none lg:table-cell lg:px-4 lg:py-2"
+                      >
                         <Button
                           size="sm"
                           variant="ghost"

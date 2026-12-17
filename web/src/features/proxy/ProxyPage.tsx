@@ -607,7 +607,7 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
                   aria-pressed={activeScope === 'session'}
                   onClick={() => setKpiScope('session')}
                   className={[
-                    'rounded-[3px] px-2 py-0.5 text-xs font-medium transition-colors',
+                    'inline-flex min-h-6 items-center rounded-[3px] px-2 py-1 text-xs font-medium transition-colors',
                     activeScope === 'session'
                       ? 'border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
                       : 'border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]',
@@ -621,7 +621,7 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
                     aria-pressed={activeScope === 'ledger'}
                     onClick={() => setKpiScope('ledger')}
                     className={[
-                      'rounded-[3px] px-2 py-0.5 text-xs font-medium transition-colors',
+                      'inline-flex min-h-6 items-center rounded-[3px] px-2 py-1 text-xs font-medium transition-colors',
                       activeScope === 'ledger'
                         ? 'border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
                         : 'border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]',

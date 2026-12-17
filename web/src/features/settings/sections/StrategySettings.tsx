@@ -1,10 +1,10 @@
 import type { ProxySpeedSummary, StrategyPresetId } from '../../../api/types';
 import StatusTag from '../../../components/ui/StatusTag';
 import EffectivePolicySummary from '../../../shared/components/EffectivePolicySummary';
-import { STRATEGY_PRESET_CARDS } from '../useSettingsDraft';
+import { STRATEGY_PRESET_CARDS, type DraftStrategyPreset } from '../useSettingsDraft';
 
 export interface StrategySettingsProps {
-  strategyPreset: StrategyPresetId;
+  strategyPreset: DraftStrategyPreset;
   isSubmitting: boolean;
   configuredPreset?: string;
   effectivePreset?: string;
@@ -24,6 +24,11 @@ export default function StrategySettings({
   policyRevision,
   onSelectStrategyPreset,
 }: StrategySettingsProps) {
+  const isCompatDefault = strategyPreset === 'compat_default';
+  const badgeLabel = isCompatDefault
+    ? '兼容默认配置'
+    : STRATEGY_PRESET_CARDS.find((c) => c.id === strategyPreset)?.label || strategyPreset;
+
   return (
     <section className="babel-hairline-panel space-y-3 p-4" aria-label="压缩策略">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
@@ -37,10 +42,19 @@ export default function StrategySettings({
           </p>
         </div>
         <StatusTag
-          tone={strategyPreset === 'local_only' ? 'local' : 'ok'}
-          label={STRATEGY_PRESET_CARDS.find((c) => c.id === strategyPreset)?.label || strategyPreset}
+          tone={strategyPreset === 'local_only' ? 'local' : isCompatDefault ? 'warn' : 'ok'}
+          label={badgeLabel}
         />
       </div>
+
+      {isCompatDefault && (
+        <div
+          data-testid="strategy-compat-default-hint"
+          className="rounded-[4px] border border-[var(--status-warn)]/40 bg-[var(--status-warn-tint)] px-3 py-2 text-xs text-[var(--status-warn)]"
+        >
+          当前方案使用 CLI 兼容默认配置（compat_default），未显式绑定预设；修改其他字段并保存将保留该兼容策略，如需切换请直接点选下方任一预设卡片。
+        </div>
+      )}
 
       <fieldset className="m-0 border-0 p-0">
         <legend className="sr-only">压缩策略预设</legend>

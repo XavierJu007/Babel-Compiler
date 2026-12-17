@@ -127,7 +127,7 @@ export default function HonestMetricsGrid({
             </span>
           </div>
           <div className="flex items-center justify-between gap-2">
-            <span>价格口径</span>
+            <span className="shrink-0 whitespace-nowrap">价格口径</span>
             <span className={operatingCostIncomplete ? 'text-[var(--status-warn)]' : 'text-[var(--text-secondary)]'}>
               {mq
                 ? formatMeteringPricingSource(mq.pricing)
@@ -140,7 +140,7 @@ export default function HonestMetricsGrid({
           </div>
           {mq && (
             <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-1">
-              <span>Token 来源</span>
+              <span className="shrink-0 whitespace-nowrap">Token 来源</span>
               <span className="truncate text-[var(--text-secondary)]">
                 {formatMeteringTokenSource(mq.original)} → {formatMeteringTokenSource(mq.sent)}
               </span>

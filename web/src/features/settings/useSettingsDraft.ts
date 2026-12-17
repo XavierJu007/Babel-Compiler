@@ -1,5 +1,7 @@
 import type { SafeProfile, StrategyPresetId } from '../../api/types';
 
+export type DraftStrategyPreset = StrategyPresetId | 'compat_default';
+
 export interface ProfileDraft {
   profileName: string;
   baseUrl: string;
@@ -22,7 +24,7 @@ export interface ProfileDraft {
   compilerOutputPrice: string;
   consumerInputPrice: string;
   cacheReadDiscount: string;
-  strategyPreset: StrategyPresetId;
+  strategyPreset: DraftStrategyPreset;
 }
 
 export interface StrategyPresetCardMeta {
@@ -65,19 +67,27 @@ function formatPriceField(val?: number): string {
   return typeof val === 'number' && Number.isFinite(val) && val > 0 ? String(val) : '';
 }
 
-function normalizeStrategyPreset(raw?: string): StrategyPresetId {
-  if (raw === 'local_only' || raw === 'instant' || raw === 'balanced' || raw === 'custom') return raw;
-  return 'balanced';
+function normalizeStrategyPreset(raw?: string): DraftStrategyPreset {
+  if (
+    raw === 'local_only' ||
+    raw === 'instant' ||
+    raw === 'balanced' ||
+    raw === 'custom' ||
+    raw === 'compat_default'
+  ) {
+    return raw;
+  }
+  return 'compat_default';
 }
 
 export function profileToDraft(name: string, prof?: SafeProfile): { draft: ProfileDraft; hadSelfLoop: boolean } {
   const rawFallback = prof?.fallback_profile || '';
   const hadSelfLoop = Boolean(rawFallback && rawFallback.trim() === name.trim());
-  const defaultPreset: StrategyPresetId =
+  const defaultPreset: DraftStrategyPreset =
     prof?.strategy_preset
       ? normalizeStrategyPreset(prof.strategy_preset)
-      : !prof?.model && !prof?.base_url
-        ? 'local_only'
+      : prof
+        ? 'compat_default'
         : 'balanced';
 
   return {

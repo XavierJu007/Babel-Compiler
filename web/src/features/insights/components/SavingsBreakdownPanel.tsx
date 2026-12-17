@@ -3,6 +3,7 @@ import type { ProxyBreakdown, SavingsBreakdowns } from '../../../api/types';
 import BreakdownTables from '../../../components/insights/BreakdownTables';
 import EmptyState from '../../../components/ui/EmptyState';
 import StatusTag from '../../../components/ui/StatusTag';
+import { formatStrategyLabel } from '../../../shared/formatting/strategies';
 import {
   formatCompactTokens,
   formatExactTokens,
@@ -298,7 +299,9 @@ export default function SavingsBreakdownPanel({
                 <tbody className="divide-y divide-[var(--border-subtle)]">
                   {breakdowns.by_strategy.map((row) => (
                     <tr key={row.key} className="hover:bg-[var(--bg-surface-2)]">
-                      <td className="px-3 py-2 font-medium text-[var(--text-primary)]">{row.key}</td>
+                      <td className="px-3 py-2 font-sans font-medium text-[var(--text-primary)]" title={row.key}>
+                        {formatStrategyLabel(row.key)}
+                      </td>
                       <td className="px-3 py-2 text-right text-[var(--text-secondary)]">{row.requests}</td>
                       <td className="px-3 py-2 text-right text-[var(--text-secondary)]">
                         {formatExactTokens(row.orig_tokens)}

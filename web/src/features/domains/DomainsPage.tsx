@@ -280,8 +280,12 @@ export default function DomainsPage({ authRevision }: ViewProps) {
       pushToast({ tone: 'error', title: '词典校验未通过', description: validationErr });
       return;
     }
-    if (isCopyDraft && packs.some((p) => p.name === draft.name.trim())) {
-      const dupMsg = '复制的新词典须使用未占用的领域标识。';
+    const trimmedName = draft.name.trim();
+    const isNewOrRenamed = !editingOriginName || trimmedName !== editingOriginName;
+    if ((isCopyDraft || isNewOrRenamed) && packs.some((p) => p.name === trimmedName)) {
+      const dupMsg = isCopyDraft
+        ? '复制的新词典须使用未占用的领域标识。'
+        : `领域标识 [${trimmedName}] 已存在，请更换未占用的标识，或在左侧目录选中该词包进行编辑。`;
       setStatusMessage({ tone: 'error', text: dupMsg });
       pushToast({ tone: 'error', title: '领域标识冲突', description: dupMsg });
       return;
@@ -317,7 +321,7 @@ export default function DomainsPage({ authRevision }: ViewProps) {
     } finally {
       setMutating(false);
     }
-  }, [applyDomainsResponse, draft, isCopyDraft, isOffline, mutating, packs, publicSymbols, pushToast, scope]);
+  }, [applyDomainsResponse, draft, editingOriginName, isCopyDraft, isOffline, mutating, packs, publicSymbols, pushToast, scope]);
 
   const canDeleteOverlay = Boolean(
     draft &&

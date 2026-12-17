@@ -53,14 +53,17 @@ function AppWorkspaceRouter({ initialTab }: AppProps) {
       const nextTab = parseTabId(rawTab);
       if (!nextTab) return;
       if (nextTab === activeTab) return;
-      // P1-05: Prompt confirmation when leaving Settings with unsaved changes
-      if (activeTab === 'settings' && drafts.settingsDirty) {
+      // P1-05 & S7-UI-06: Prompt confirmation when leaving Settings or Domains with unsaved changes
+      if (
+        (activeTab === 'settings' && drafts.settingsDirty) ||
+        (activeTab === 'domains' && drafts.domainsDirty)
+      ) {
         setPendingNavTab(nextTab);
         return;
       }
       commitNavigation(nextTab);
     },
-    [activeTab, commitNavigation, drafts.settingsDirty],
+    [activeTab, commitNavigation, drafts.domainsDirty, drafts.settingsDirty],
   );
 
   useEffect(() => {
@@ -163,11 +166,19 @@ function AppWorkspaceRouter({ initialTab }: AppProps) {
 
       <ConfirmDialog
         open={pendingNavTab !== null}
-        title="离开设置页？当前有未保存的更改"
-        description="当前配置方案存在未保存的编辑。选择「保留草稿并离开」将在应用内存中暂存你的编辑，返回设置页时可继续保存。"
-        confirmLabel="保留草稿并离开"
-        cancelLabel="留在设置页"
-        variant="primary"
+        title={
+          activeTab === 'domains'
+            ? '离开领域库？当前有未保存的词典修改'
+            : '离开设置页？当前有未保存的更改'
+        }
+        description={
+          activeTab === 'domains'
+            ? '当前领域词典存在未保存的编辑。离开页面将丢失这些未保存的修改，确定继续吗？'
+            : '当前配置方案存在未保存的编辑。选择「保留草稿并离开」将在应用内存中暂存你的编辑，返回设置页时可继续保存。'
+        }
+        confirmLabel={activeTab === 'domains' ? '放弃修改并离开' : '保留草稿并离开'}
+        cancelLabel={activeTab === 'domains' ? '留在领域库' : '留在设置页'}
+        variant={activeTab === 'domains' ? 'danger' : 'primary'}
         onConfirm={() => {
           if (pendingNavTab) {
             const dest = pendingNavTab;

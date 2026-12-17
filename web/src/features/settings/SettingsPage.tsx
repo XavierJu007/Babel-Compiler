@@ -449,7 +449,7 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
         compiler_output_usd_per_1m: compOut,
         consumer_input_usd_per_1m: consIn,
         cache_read_discount: cacheDisc,
-        strategy_preset: draft.strategyPreset,
+        ...(draft.strategyPreset !== 'compat_default' ? { strategy_preset: draft.strategyPreset } : {}),
       });
 
       notifyHealthRefresh(onRefreshHealth);

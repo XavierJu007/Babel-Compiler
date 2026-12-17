@@ -225,6 +225,8 @@ function CompilerWorkspaceInner({ health: propHealth, authRevision, onOpenSettin
   const deltaTok = origTok !== null && compTok !== null ? origTok - compTok : null;
   const savedPct =
     origTok !== null && compTok !== null && origTok > 0 ? ((1 - compTok / origTok) * 100).toFixed(1) : null;
+  const validationStatus = compiler.validation?.status;
+  const isRejectedCompile = validationStatus === 'failed' || validationStatus === 'error';
   const presetKey = (
     compiler.selectedPreset in DEMO_PROMPTS ? compiler.selectedPreset : 'sop'
   ) as keyof typeof DEMO_PROMPTS;
@@ -332,7 +334,7 @@ function CompilerWorkspaceInner({ health: propHealth, authRevision, onOpenSettin
             type="button"
             onClick={() => drafts.updateCompiler({ showAdvanced: !compiler.showAdvanced })}
             aria-expanded={compiler.showAdvanced}
-            className="inline-flex items-center gap-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            className="inline-flex min-h-6 items-center gap-1.5 rounded-[4px] py-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
           >
             <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
             <span>计数编码与盲读阅读器设置（默认继承方案 {profileName || 'default'}）</span>
@@ -531,7 +533,11 @@ function CompilerWorkspaceInner({ health: propHealth, authRevision, onOpenSettin
                 Babel 语义图输出
               </label>
               {!compiler.compiling && compiler.outputText && (
-                <span className="font-mono text-xs text-[var(--status-ok)]">· 已收敛</span>
+                isRejectedCompile ? (
+                  <span className="font-mono text-xs text-[var(--status-error)]">· 校验未通过</span>
+                ) : (
+                  <span className="font-mono text-xs text-[var(--status-ok)]">· 已收敛</span>
+                )
               )}
               {compiler.compileResult?.cache_hit && <StatusTag tone="cache" label="CACHE HIT" />}
               {compiler.compileResult?.strategy && (
@@ -589,35 +595,57 @@ function CompilerWorkspaceInner({ health: propHealth, authRevision, onOpenSettin
             {compiler.compileResult && origTok !== null && compTok !== null && (
               <div className="grid grid-cols-2 gap-3 border-t border-b border-[var(--border-subtle)] bg-[var(--bg-inset)] px-3 py-2 font-mono text-xs tabular-nums sm:grid-cols-4">
                 <div>
-                  <div className="text-xs text-[var(--text-muted)]">Token 压缩</div>
+                  <div className="text-xs text-[var(--text-muted)]">
+                    {isRejectedCompile ? '原文 / 候选 Token' : 'Token 压缩'}
+                  </div>
                   <div className="mt-0.5 text-[var(--text-primary)]">
-                    {origTok} → {compTok}
+                    {isRejectedCompile ? `${origTok} / 候选 ${compTok}` : `${origTok} → ${compTok}`}
                   </div>
                 </div>
                 <div>
-                  <div className="text-xs text-[var(--text-muted)]">文本净缩减（编译台）</div>
+                  <div className="text-xs text-[var(--text-muted)]">
+                    {isRejectedCompile ? '有效净缩减（未采纳）' : '文本净缩减（编译台）'}
+                  </div>
                   <div
                     className={`mt-0.5 ${
-                      deltaTok !== null && deltaTok > 0
-                        ? 'text-[var(--status-ok)]'
-                        : deltaTok !== null && deltaTok < 0
-                          ? 'text-[var(--status-warn)]'
-                          : 'text-[var(--text-secondary)]'
+                      isRejectedCompile
+                        ? 'text-[var(--text-muted)]'
+                        : deltaTok !== null && deltaTok > 0
+                          ? 'text-[var(--status-ok)]'
+                          : deltaTok !== null && deltaTok < 0
+                            ? 'text-[var(--status-warn)]'
+                            : 'text-[var(--text-secondary)]'
                     }`}
                   >
-                    {deltaTok !== null
-                      ? deltaTok > 0
-                        ? `-${deltaTok} tok`
-                        : deltaTok < 0
-                          ? `+${Math.abs(deltaTok)} tok`
-                          : '0 tok'
-                      : '—'}
+                    {isRejectedCompile
+                      ? deltaTok !== null && deltaTok > 0
+                        ? `0 tok（候选少 ${deltaTok} tok 未采纳）`
+                        : '0 tok'
+                      : deltaTok !== null
+                        ? deltaTok > 0
+                          ? `-${deltaTok} tok`
+                          : deltaTok < 0
+                            ? `+${Math.abs(deltaTok)} tok`
+                            : '0 tok'
+                        : '—'}
                   </div>
                 </div>
                 <div>
                   <div className="text-xs text-[var(--text-muted)]">缩减比例</div>
-                  <div className="mt-0.5 text-[var(--status-ok)]">
-                    {savedPct !== null ? `${savedPct}%` : compiler.compileResult.stats.compression_ratio || '—'}
+                  <div
+                    className={`mt-0.5 ${
+                      isRejectedCompile
+                        ? 'text-[var(--text-muted)]'
+                        : deltaTok !== null && deltaTok > 0
+                          ? 'text-[var(--status-ok)]'
+                          : 'text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    {isRejectedCompile
+                      ? '0.0%（未采纳）'
+                      : savedPct !== null
+                        ? `${savedPct}%`
+                        : compiler.compileResult.stats.compression_ratio || '—'}
                   </div>
                 </div>
                 <div>
@@ -635,7 +663,7 @@ function CompilerWorkspaceInner({ health: propHealth, authRevision, onOpenSettin
                 original={compiler.rawInput}
                 compiled={compiler.outputText}
                 originalLabel="原文 Prompt"
-                compiledLabel="Babel 语义图输出"
+                compiledLabel={isRejectedCompile ? '未采纳候选' : 'Babel 语义图输出'}
                 className="!border-0 !rounded-none !bg-[var(--bg-inset)]"
               />
             ) : (

@@ -344,6 +344,7 @@ export default function DiffViewer({
           <Button
             size="sm"
             variant={mode === 'side-by-side' ? 'primary' : 'ghost'}
+            aria-pressed={mode === 'side-by-side'}
             onClick={() => setMode('side-by-side')}
           >
             并排
@@ -351,6 +352,7 @@ export default function DiffViewer({
           <Button
             size="sm"
             variant={mode === 'unified' ? 'primary' : 'ghost'}
+            aria-pressed={mode === 'unified'}
             onClick={() => setMode('unified')}
           >
             统一

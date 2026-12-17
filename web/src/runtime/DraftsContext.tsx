@@ -250,14 +250,18 @@ export function DraftsProvider({ children }: { children: React.ReactNode }) {
       setCompiler((prev) => ({
         ...prev,
         rawInput: nextText,
-        ...(prev.compileResult
+        ...(prev.compileResult || prev.validation || prev.validationDetail
           ? {
-              validation: {
-                status: 'not_run',
-                method: 'none',
-                policy_version: 'semantic-gate-v2',
-                issues: ['原文已更改，当前结果可能已过期，请重新编译。'],
-              },
+              validation: prev.compileResult
+                ? {
+                    status: 'not_run',
+                    method: 'none',
+                    policy_version: 'semantic-gate-v2',
+                    issues: ['原文已更改，当前结果可能已过期，请重新编译。'],
+                  }
+                : null,
+              validationDetail: '',
+              missingKeyFlag: false,
             }
           : {}),
       }));

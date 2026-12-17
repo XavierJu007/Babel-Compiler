@@ -15,7 +15,7 @@ export default function BreakdownTables({ breakdown, consumerUsdPer1M = 0 }: Bre
     (a, b) => (b[1]?.saved_tokens ?? 0) - (a[1]?.saved_tokens ?? 0),
   );
 
-  const maxProtoSaved = protocolEntries.reduce((acc, [, v]) => Math.max(acc, v?.saved_tokens ?? 0), 0);
+  const totalProtoSaved = protocolEntries.reduce((acc, [, v]) => acc + Math.max(0, Number(v?.saved_tokens) || 0), 0);
   const maxRoleSaved = roleEntries.reduce((acc, [, v]) => Math.max(acc, v?.saved_tokens ?? 0), 0);
 
   return (
@@ -51,7 +51,11 @@ export default function BreakdownTables({ breakdown, consumerUsdPer1M = 0 }: Bre
                 {protocolEntries.map(([protocol, stat]) => {
                   const saved = Math.max(0, Number(stat?.saved_tokens) || 0);
                   const requests = Math.max(0, Number(stat?.requests) || 0);
-                  const pct = maxProtoSaved > 0 ? Math.max(4, (saved / maxProtoSaved) * 100) : 0;
+                  const exactSaved = formatExactTokens(saved);
+                  const compactSaved = formatCompactTokens(saved);
+                  const showCompactParen = compactSaved !== exactSaved;
+                  const sharePct = totalProtoSaved > 0 ? (saved / totalProtoSaved) * 100 : 0;
+                  const barPct = totalProtoSaved > 0 && saved > 0 ? Math.max(4, sharePct) : 0;
                   return (
                     <tr key={protocol} className="hover:bg-[var(--bg-surface-2)]">
                       <td className="px-4 py-2.5 font-mono font-medium text-[var(--text-primary)]">
@@ -61,19 +65,32 @@ export default function BreakdownTables({ breakdown, consumerUsdPer1M = 0 }: Bre
                         {requests.toLocaleString()}
                       </td>
                       <td className="px-4 py-2.5 text-right font-mono text-[var(--status-ok)]">
-                        {formatExactTokens(saved)} ({formatCompactTokens(saved)})
+                        {exactSaved}
+                        {showCompactParen && ` (${compactSaved})`}
                         {consumerUsdPer1M > 0 && saved > 0 && (
                           <span className="ml-1.5 text-[var(--text-muted)]">
                             {formatSignedUsd((saved * consumerUsdPer1M) / 1e6)}
                           </span>
                         )}
                       </td>
-                      <td className="w-28 px-4 py-2.5">
-                        <div className="h-2 w-full overflow-hidden rounded-[2px] bg-[var(--bg-inset)]">
+                      <td className="w-36 px-4 py-2.5">
+                        <div className="flex items-center gap-2">
                           <div
-                            className="h-full rounded-[2px] bg-[var(--accent-primary)]"
-                            style={{ width: `${pct.toFixed(1)}%` }}
-                          />
+                            role="progressbar"
+                            aria-label={`${protocol} 节省占比 ${sharePct.toFixed(1)}%`}
+                            aria-valuenow={Number(sharePct.toFixed(1))}
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            className="h-2 flex-1 overflow-hidden rounded-[2px] bg-[var(--bg-inset)]"
+                          >
+                            <div
+                              className="h-full rounded-[2px] bg-[var(--accent-primary)]"
+                              style={{ width: `${barPct.toFixed(1)}%` }}
+                            />
+                          </div>
+                          <span className="w-11 shrink-0 text-right font-mono text-xs text-[var(--text-muted)] tabular-nums">
+                            {sharePct.toFixed(1)}%
+                          </span>
                         </div>
                       </td>
                     </tr>

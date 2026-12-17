@@ -83,7 +83,9 @@ export default function CompactTopologyBar({
             <span className="font-semibold text-[var(--text-primary)]">
               {activeClients.length > 0 ? activeClients.join(' / ') : 'AI 客户端'}
             </span>
-            <span className="text-[var(--text-muted)] tabular-nums">{requestsTotal.toLocaleString()} req</span>
+            <span className="shrink-0 whitespace-nowrap text-[var(--text-muted)] tabular-nums">
+              {requestsTotal.toLocaleString()} req
+            </span>
           </div>
 
           <ArrowRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-faint)]" aria-hidden="true" />

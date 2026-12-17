@@ -127,6 +127,20 @@ export default function ValidationBreakdown({
   const explanation = (VERDICT_EXPLANATIONS[status] ?? VERDICT_EXPLANATIONS.not_run)(method);
   const issues = validation?.issues ?? [];
   const stages = validation?.stages ?? [];
+  const normalizedDetail = (detailMessage || '').trim();
+  const nonEmptyIssues = issues.map((item) => item.trim()).filter(Boolean);
+  const displayDetail = (() => {
+    if (!normalizedDetail) return '';
+    if (nonEmptyIssues.length === 0) return normalizedDetail;
+    if (!nonEmptyIssues.every((issue) => normalizedDetail.includes(issue))) {
+      return normalizedDetail;
+    }
+    const firstIdx = Math.min(...nonEmptyIssues.map((issue) => normalizedDetail.indexOf(issue)));
+    return normalizedDetail
+      .slice(0, firstIdx)
+      .replace(/[:：;；\-—\s]+$/, '')
+      .trim();
+  })();
 
   return (
     <div
@@ -169,9 +183,9 @@ export default function ValidationBreakdown({
 
       <p className="m-0 text-xs leading-relaxed text-[var(--text-secondary)]">{explanation}</p>
 
-      {detailMessage && (
+      {displayDetail && (
         <div className="border-t border-[var(--border-subtle)] pt-2 font-mono text-xs text-[var(--text-primary)] whitespace-pre-wrap break-words">
-          {detailMessage}
+          {displayDetail}
         </div>
       )}
 
