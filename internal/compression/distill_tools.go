@@ -560,10 +560,8 @@ func looksLikeDirListing(cleaned string) bool {
 	if hasFoldableBase64DataURI(cleaned) {
 		return true
 	}
-	if !looksLikeGrepOutput(cleaned) && !looksLikeCodeToolOutput(cleaned) {
-		if looksLikeMultiPkgTestSummary(cleaned) || looksLikeBuildKitOrInfraPlan(cleaned) {
-			return true
-		}
+	if looksLikeMultiPkgTestSummary(cleaned) || looksLikeBuildKitOrInfraPlan(cleaned) {
+		return !looksLikeGrepOutput(cleaned) && !looksLikeCodeToolOutput(cleaned)
 	}
 	return false
 }
@@ -738,41 +736,71 @@ func isTreeLineAtDepthOrMore(line string, minCols int) bool {
 // When invoked via distillToolResultDeterministic for oversized base64 data URIs,
 // multi-package test summaries, or BuildKit/Terraform/Pulumi floods, it dispatches
 // cleanly and delegates any remaining structured payloads.
+func distillBase64DataURIText(text string, origRunes int) string {
+	if text == "" || strings.HasPrefix(text, "[Babel ") {
+		return ""
+	}
+	foldedText, b64Count, b64Chars := foldOversizedBase64DataURIs(text)
+	if b64Count <= 0 {
+		return ""
+	}
+	foldedLines := strings.Split(foldedText, "\n")
+	if looksLikeDirListingOnly(foldedText) {
+		if res := distillDirListingOnlyLinesCore(foldedLines, origRunes); res != "" {
+			return res
+		}
+	}
+	isGrep := looksLikeGrepOutput(foldedText)
+	if isGrep {
+		if res := distillGrepSearchLines(foldedLines, origRunes); res != "" {
+			return res
+		}
+	}
+	isCode := looksLikeCodeToolOutput(foldedText)
+	if isCode {
+		if res := distillToolResultCode(foldedLines, origRunes); res != "" {
+			return res
+		}
+	} else if !isGrep {
+		isTest := looksLikeMultiPkgTestSummary(foldedText)
+		isInfra := looksLikeBuildKitOrInfraPlan(foldedText)
+		if isTest || isInfra {
+			if res := distillSpecializedTestOrInfraLinesCore(foldedLines, origRunes, isTest, isInfra); res != "" {
+				return res
+			}
+		}
+	}
+	if len(foldedLines) >= 10 && b64Chars*2 < origRunes {
+		if res := distillLogOutputDeterministic(foldedText, origRunes); res != "" {
+			return res
+		}
+	}
+	return fmt.Sprintf("[Babel 历史工具输出蒸馏：folded %d base64 data URI(s) (%d chars)]\n%s", b64Count, b64Chars, foldedText)
+}
+
 func distillDirListingLines(lines []string, origRunes int) string {
 	if len(lines) == 0 || strings.HasPrefix(lines[0], "[Babel ") {
 		return ""
 	}
-	if res := distillDirListingOnlyLines(lines, origRunes); res != "" {
-		return res
-	}
 	text := strings.Join(lines, "\n")
-	if hasFoldableBase64DataURI(text) {
-		if foldedText, b64Count, b64Chars := foldOversizedBase64DataURIs(text); b64Count > 0 {
-			foldedLines := strings.Split(foldedText, "\n")
-			if res := distillDirListingOnlyLines(foldedLines, origRunes); res != "" {
-				return res
-			}
-			if looksLikeGrepOutput(foldedText) {
-				if res := distillGrepSearchLines(foldedLines, origRunes); res != "" {
-					return res
-				}
-			}
-			if looksLikeCodeToolOutput(foldedText) {
-				if res := distillToolResultCode(foldedLines, origRunes); res != "" {
-					return res
-				}
-			} else if res := distillSpecializedTestOrInfraLines(foldedLines, origRunes); res != "" {
-				return res
-			}
-			if len(foldedLines) >= 10 && b64Chars*2 < origRunes {
-				if res := distillLogOutputDeterministic(foldedText, origRunes); res != "" {
-					return res
-				}
-			}
-			return fmt.Sprintf("[Babel 历史工具输出蒸馏：folded %d base64 data URI(s) (%d chars)]\n%s", b64Count, b64Chars, foldedText)
+	if looksLikeDirListingOnly(text) {
+		if res := distillDirListingOnlyLinesCore(lines, origRunes); res != "" {
+			return res
 		}
 	}
-	return distillSpecializedTestOrInfraLines(lines, origRunes)
+	if hasFoldableBase64DataURI(text) {
+		if res := distillBase64DataURIText(text, origRunes); res != "" {
+			return res
+		}
+	}
+	if !looksLikeGrepOutput(text) && !looksLikeCodeToolOutput(text) {
+		isTest := looksLikeMultiPkgTestSummary(text)
+		isInfra := looksLikeBuildKitOrInfraPlan(text)
+		if isTest || isInfra {
+			return distillSpecializedTestOrInfraLinesCore(lines, origRunes, isTest, isInfra)
+		}
+	}
+	return ""
 }
 
 func distillDirListingOnlyLines(lines []string, origRunes int) string {
@@ -780,6 +808,13 @@ func distillDirListingOnlyLines(lines []string, origRunes int) string {
 		return ""
 	}
 	if !looksLikeDirListingOnly(strings.Join(lines, "\n")) {
+		return ""
+	}
+	return distillDirListingOnlyLinesCore(lines, origRunes)
+}
+
+func distillDirListingOnlyLinesCore(lines []string, origRunes int) string {
+	if len(lines) == 0 || strings.HasPrefix(lines[0], "[Babel ") {
 		return ""
 	}
 	out := make([]string, 0, len(lines))
@@ -3206,6 +3241,16 @@ func distillSpecializedTestOrInfraLines(lines []string, origRunes int) string {
 	}
 	isTest := looksLikeMultiPkgTestSummary(text)
 	isInfra := looksLikeBuildKitOrInfraPlan(text)
+	if !isTest && !isInfra {
+		return ""
+	}
+	return distillSpecializedTestOrInfraLinesCore(lines, origRunes, isTest, isInfra)
+}
+
+func distillSpecializedTestOrInfraLinesCore(lines []string, origRunes int, isTest, isInfra bool) string {
+	if len(lines) == 0 || strings.HasPrefix(lines[0], "[Babel ") {
+		return ""
+	}
 	if !isTest && !isInfra {
 		return ""
 	}

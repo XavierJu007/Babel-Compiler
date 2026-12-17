@@ -145,7 +145,7 @@ func TestDomainRelevanceBoundariesAndBudget(t *testing.T) {
 
 func TestDomainOverridesAndMalformedSelectedPack(t *testing.T) {
 	globalDir, workspaceDir := isolateCompilerLibraries(t)
-	global := cloneDomainPack(builtinDomainPacks["application-security"])
+	global := cloneDomainPack(getBuiltinDomainPacks()["application-security"])
 	global.Label = "global label"
 	writeDomainFixture(t, globalDir, global)
 	workspace := cloneDomainPack(global)
@@ -188,7 +188,7 @@ func TestDomainOverridesAndMalformedSelectedPack(t *testing.T) {
 
 func TestDomainValidationAndCacheIdentity(t *testing.T) {
 	isolateCompilerLibraries(t)
-	valid := cloneDomainPack(builtinDomainPacks["api-contract"])
+	valid := cloneDomainPack(getBuiltinDomainPacks()["api-contract"])
 	b, _ := json.Marshal(valid)
 	if _, err := parseDomainJSON(append(b, []byte("{}")...)); err == nil {
 		t.Fatal("multiple JSON objects accepted")
@@ -252,7 +252,7 @@ func TestDomainListDoesNotExposeMutableRegistry(t *testing.T) {
 func TestDomainCodingAgentBuiltinAndAutoSuggestion(t *testing.T) {
 	isolateCompilerLibraries(t)
 
-	pack, ok := builtinDomainPacks["coding-agent"]
+	pack, ok := getBuiltinDomainPacks()["coding-agent"]
 	if !ok {
 		t.Fatalf("expected coding-agent builtin domain pack")
 	}
@@ -303,7 +303,7 @@ func TestDomainConcurrentReloadAndComposition(t *testing.T) {
 				t.Error(err)
 				return
 			}
-			if len(listSortedDomains()) != len(builtinDomainPacks) {
+			if len(listSortedDomains()) != len(getBuiltinDomainPacks()) {
 				t.Error("reload published incomplete domain registry")
 				return
 			}
@@ -315,7 +315,7 @@ func TestDomainConcurrentReloadAndComposition(t *testing.T) {
 // 加载期指纹必须与「清空来源后」的规范 JSON 完全一致，
 // 这样 composeDialect 的 PromptHash 与改造前保持不变。
 func TestPreparedDomainPackFingerprintMatchesCanonicalJSON(t *testing.T) {
-	pack := builtinDomainPacks["api-contract"]
+	pack := getBuiltinDomainPacks()["api-contract"]
 	canonical := pack
 	canonical.Source, canonical.FilePath = "", ""
 	raw, err := json.Marshal(canonical)

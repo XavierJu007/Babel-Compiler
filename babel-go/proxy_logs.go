@@ -38,6 +38,8 @@ type proxyLogTextRef struct {
 var (
 	proxyLogsMaxEntries  = clampInt(envPositiveInt("BABEL_PROXY_LOG_MAX_ENTRIES", maxLogs), minProxyLogsEntries, maxProxyLogsEntriesCap)
 	proxyLogsMaxBytes    = int64(clampInt(envPositiveInt("BABEL_PROXY_LOG_MAX_BYTES", defaultMaxProxyLogsBytes), minProxyLogsBytes, maxProxyLogsBytesCap))
+	proxyLogsBacking     []ProxyLog
+	proxyLogsHead        int
 	proxyLogTextPool     = make(map[string]*proxyLogTextRef)
 	proxyLogUniqueBytes  int64
 	proxyLogEvictedTotal int64
@@ -1007,12 +1009,7 @@ func startAsyncLogRedaction() {
 					markProxyLogsUpstreamOutcomeWithStatusSync(ev.logIDs, ev.outcomeDecision, ev.outcomeNote, ev.outcomeStatus)
 				case proxyLogEventClear:
 					logsMutex.Lock()
-					proxyLogs = nil
-					resetProxyLogPoolLocked()
-					pendingLogOutcomes = map[string]pendingLogOutcome{}
-					pendingLogOutcomeOrder = nil
-					pendingLogUsage = map[string]pendingLogUsageUpdate{}
-					pendingLogUsageOrder = nil
+					resetProxyLogsStorageLocked()
 					logsMutex.Unlock()
 					if ev.done != nil {
 						close(ev.done)
@@ -1028,6 +1025,19 @@ func startAsyncLogRedaction() {
 	logRedactAsync.Store(true)
 }
 
+func resetProxyLogsStorageLocked() {
+	proxyLogs = nil
+	proxyLogsBacking = nil
+	proxyLogsHead = 0
+	resetProxyLogPoolLocked()
+	pendingLogOutcomes = map[string]pendingLogOutcome{}
+	pendingLogOutcomeOrder = nil
+	pendingLogUsage = map[string]pendingLogUsageUpdate{}
+	pendingLogUsageOrder = nil
+	pendingLogInspectors = map[string]inspectorUpdatePayload{}
+	pendingLogInspectorOrder = nil
+}
+
 func clearProxyLogs() {
 	if logRedactAsync.Load() && logRedactQueue != nil {
 		done := make(chan struct{})
@@ -1036,12 +1046,7 @@ func clearProxyLogs() {
 		return
 	}
 	logsMutex.Lock()
-	proxyLogs = nil
-	resetProxyLogPoolLocked()
-	pendingLogOutcomes = map[string]pendingLogOutcome{}
-	pendingLogOutcomeOrder = nil
-	pendingLogUsage = map[string]pendingLogUsageUpdate{}
-	pendingLogUsageOrder = nil
+	resetProxyLogsStorageLocked()
 	logsMutex.Unlock()
 }
 
@@ -1134,8 +1139,12 @@ func stashPendingLogUpdate[T any](m map[string]T, order *[]string, id string, va
 	if _, exists := m[id]; !exists {
 		for len(m) >= maxPendingLogOutcomes && len(*order) > 0 {
 			oldest := (*order)[0]
+			(*order)[0] = ""
 			*order = (*order)[1:]
 			delete(m, oldest)
+		}
+		if len(*order) == 0 {
+			*order = nil
 		}
 		*order = append(*order, id)
 	}
@@ -1146,11 +1155,17 @@ func compactPendingLogOrder[T any](m map[string]T, order *[]string) {
 	if len(*order) <= maxPendingLogOutcomes*2 {
 		return
 	}
+	oldLen := len(*order)
 	compacted := (*order)[:0]
 	for _, id := range *order {
 		if _, ok := m[id]; ok {
 			compacted = append(compacted, id)
 		}
+	}
+	clear((*order)[len(compacted):oldLen])
+	if len(compacted) == 0 {
+		*order = nil
+		return
 	}
 	*order = compacted
 }
@@ -1220,6 +1235,86 @@ func applyOutcomeToProxyLog(entry *ProxyLog, decision, note string, upstreamStat
 			entry.ReasonDetail = defDetail
 		}
 	}
+}
+
+func prependProxyLogLocked(entry ProxyLog, limitEntries int) {
+	if limitEntries <= 0 {
+		limitEntries = maxLogs
+	}
+	n := len(proxyLogs)
+	if n == 0 {
+		// Detach from any previous backing slice (preserves saved oldLogs slices in tests).
+		initCap := limitEntries * 2
+		if initCap > 64 {
+			initCap = 64
+		}
+		if initCap < 2 {
+			initCap = 2
+		}
+		proxyLogsBacking = make([]ProxyLog, initCap)
+		proxyLogsHead = initCap - 1
+		proxyLogsBacking[proxyLogsHead] = entry
+		proxyLogs = proxyLogsBacking[proxyLogsHead : proxyLogsHead+1]
+		return
+	}
+
+	ownsBacking := proxyLogsHead >= 0 &&
+		proxyLogsHead+n <= len(proxyLogsBacking) &&
+		&proxyLogs[0] == &proxyLogsBacking[proxyLogsHead]
+
+	keep := n
+	if n >= limitEntries {
+		keep = limitEntries - 1
+		for i := keep; i < n; i++ {
+			releaseProxyLogEntryLocked(proxyLogs[i])
+			if ownsBacking {
+				proxyLogsBacking[proxyLogsHead+i] = ProxyLog{}
+			}
+		}
+	}
+
+	if ownsBacking && proxyLogsHead > 0 {
+		proxyLogsHead--
+		proxyLogsBacking[proxyLogsHead] = entry
+		proxyLogs = proxyLogsBacking[proxyLogsHead : proxyLogsHead+keep+1]
+		return
+	}
+
+	targetCap := limitEntries * 2
+	if targetCap < keep+2 {
+		targetCap = keep + 2
+	}
+	if ownsBacking && len(proxyLogsBacking) >= targetCap {
+		dstStart := len(proxyLogsBacking) - keep
+		copy(proxyLogsBacking[dstStart:], proxyLogsBacking[proxyLogsHead:proxyLogsHead+keep])
+		clearEnd := proxyLogsHead + keep
+		if clearEnd > dstStart {
+			clearEnd = dstStart
+		}
+		clear(proxyLogsBacking[proxyLogsHead:clearEnd])
+		proxyLogsHead = dstStart - 1
+		proxyLogsBacking[proxyLogsHead] = entry
+		proxyLogs = proxyLogsBacking[proxyLogsHead : proxyLogsHead+keep+1]
+		return
+	}
+
+	newCap := len(proxyLogsBacking) * 2
+	if newCap < 64 {
+		newCap = 64
+	}
+	if newCap < keep+2 {
+		newCap = keep + 2
+	}
+	if newCap > targetCap {
+		newCap = targetCap
+	}
+	newBacking := make([]ProxyLog, newCap)
+	dstStart := newCap - keep
+	copy(newBacking[dstStart:], proxyLogs[:keep])
+	proxyLogsBacking = newBacking
+	proxyLogsHead = dstStart - 1
+	proxyLogsBacking[proxyLogsHead] = entry
+	proxyLogs = proxyLogsBacking[proxyLogsHead : proxyLogsHead+keep+1]
 }
 
 func insertProxyLog(entry ProxyLog) {
@@ -1296,18 +1391,9 @@ func insertProxyLogWithSanitized(entry ProxyLog, sanitized bool) {
 	} else {
 		entry.Compiled, entry.compHash = internProxyLogTextWithHashLocked(entry.Compiled, compHash)
 	}
-	limitEntries := proxyLogsMaxEntries
-	if limitEntries <= 0 {
-		limitEntries = maxLogs
-	}
-	// 原地移位：单次追加不分配新切片，避免高并发下反复复制整段日志；淘汰最旧条时释放共享文本引用。
-	if len(proxyLogs) < limitEntries {
-		proxyLogs = append(proxyLogs, ProxyLog{})
-	} else {
-		releaseProxyLogEntryLocked(proxyLogs[len(proxyLogs)-1])
-	}
-	copy(proxyLogs[1:], proxyLogs[:len(proxyLogs)-1])
-	proxyLogs[0] = entry
+	// Amortized O(1) reverse-prepend into backing ring-window: avoids O(N) memmove on every log insert
+	// while preserving newest-first proxyLogs[0] indexing and releasing evicted shared text pool refs.
+	prependProxyLogLocked(entry, proxyLogsMaxEntries)
 	enforceProxyLogMemoryBudgetLocked()
 
 	if sanitized {
@@ -1447,6 +1533,32 @@ func markProxyLogsUpstreamOutcomeWithStatusSync(logIDs []string, decision, note 
 	if len(logIDs) == 0 || (decision == "" && upstreamStatus <= 0) {
 		return
 	}
+	if len(logIDs) == 1 {
+		targetID := logIDs[0]
+		logsMutex.Lock()
+		matched := false
+		for i := range proxyLogs {
+			if proxyLogs[i].ID == targetID {
+				matched = true
+				applyOutcomeToProxyLog(&proxyLogs[i], decision, note, upstreamStatus)
+			}
+		}
+		if !matched {
+			prev := pendingLogOutcomes[targetID]
+			if decision != "" {
+				prev.decision = decision
+				prev.note = note
+			}
+			if upstreamStatus > 0 {
+				prev.upstreamStatus = upstreamStatus
+			}
+			stashPendingLogUpdate(pendingLogOutcomes, &pendingLogOutcomeOrder, targetID, prev)
+			compactPendingLogOrder(pendingLogOutcomes, &pendingLogOutcomeOrder)
+		}
+		updateProxyAuditHistoryOutcome(logIDs, decision, note, upstreamStatus)
+		logsMutex.Unlock()
+		return
+	}
 	idSet := make(map[string]bool, len(logIDs))
 	for _, id := range logIDs {
 		idSet[id] = true
@@ -1502,6 +1614,38 @@ var (
 	pendingLogInspectorOrder []string
 )
 
+// cloneInspectorPayloadOnce detaches mutable caller slices/pointers once per request into
+// exact-capacity read-only slices so multi-block requests (e.g. 80 MCP tools) share them
+// in O(1) across all sibling ProxyLog entries without O(B^2) deep copies.
+func cloneInspectorPayloadOnce(upd inspectorUpdatePayload) inspectorUpdatePayload {
+	if len(upd.BlockReasons) > 0 {
+		br := make([]telemetry.BlockReason, len(upd.BlockReasons))
+		copy(br, upd.BlockReasons)
+		upd.BlockReasons = br
+	} else {
+		upd.BlockReasons = nil
+	}
+	if len(upd.WhyAdopted) > 0 {
+		wa := make([]string, len(upd.WhyAdopted))
+		copy(wa, upd.WhyAdopted)
+		upd.WhyAdopted = wa
+	} else {
+		upd.WhyAdopted = nil
+	}
+	if len(upd.Stages) > 0 {
+		st := make([]telemetry.StageTiming, len(upd.Stages))
+		copy(st, upd.Stages)
+		upd.Stages = st
+	} else {
+		upd.Stages = nil
+	}
+	if upd.Metering != nil {
+		mCopy := *upd.Metering
+		upd.Metering = &mCopy
+	}
+	return upd
+}
+
 func applyInspectorToProxyLog(entry *ProxyLog, upd inspectorUpdatePayload) {
 	if entry == nil {
 		return
@@ -1526,22 +1670,43 @@ func applyInspectorToProxyLog(entry *ProxyLog, upd inspectorUpdatePayload) {
 		}
 	}
 	if len(upd.BlockReasons) > 0 {
-		entry.BlockReasons = append([]telemetry.BlockReason(nil), upd.BlockReasons...)
+		entry.BlockReasons = upd.BlockReasons
 	}
 	if len(upd.WhyAdopted) > 0 {
-		entry.WhyAdopted = append([]string(nil), upd.WhyAdopted...)
+		entry.WhyAdopted = upd.WhyAdopted
 	}
 	if len(upd.Stages) > 0 {
-		entry.Stages = append([]telemetry.StageTiming(nil), upd.Stages...)
+		entry.Stages = upd.Stages
 	}
 	if upd.Metering != nil {
-		mCopy := *upd.Metering
-		entry.Metering = &mCopy
+		entry.Metering = upd.Metering
 	}
 }
 
 func enrichProxyLogsInspector(logIDs []string, upd inspectorUpdatePayload) {
 	if len(logIDs) == 0 {
+		return
+	}
+	sharedUpd := cloneInspectorPayloadOnce(upd)
+	if len(logIDs) == 1 {
+		targetID := logIDs[0]
+		if targetID == "" {
+			return
+		}
+		logsMutex.Lock()
+		matched := false
+		for i := range proxyLogs {
+			if proxyLogs[i].ID == targetID {
+				matched = true
+				applyInspectorToProxyLog(&proxyLogs[i], sharedUpd)
+			}
+		}
+		if !matched {
+			stashPendingLogUpdate(pendingLogInspectors, &pendingLogInspectorOrder, targetID, sharedUpd)
+			compactPendingLogOrder(pendingLogInspectors, &pendingLogInspectorOrder)
+		}
+		updateProxyAuditHistoryInspector(logIDs, sharedUpd)
+		logsMutex.Unlock()
 		return
 	}
 	idSet := make(map[string]bool, len(logIDs))
@@ -1561,15 +1726,15 @@ func enrichProxyLogsInspector(logIDs []string, upd inspectorUpdatePayload) {
 			continue
 		}
 		matched[id] = true
-		applyInspectorToProxyLog(&proxyLogs[i], upd)
+		applyInspectorToProxyLog(&proxyLogs[i], sharedUpd)
 	}
 	for id := range idSet {
 		if !matched[id] {
-			stashPendingLogUpdate(pendingLogInspectors, &pendingLogInspectorOrder, id, upd)
+			stashPendingLogUpdate(pendingLogInspectors, &pendingLogInspectorOrder, id, sharedUpd)
 		}
 	}
 	compactPendingLogOrder(pendingLogInspectors, &pendingLogInspectorOrder)
-	updateProxyAuditHistoryInspector(logIDs, upd)
+	updateProxyAuditHistoryInspector(logIDs, sharedUpd)
 	logsMutex.Unlock()
 }
 
@@ -1590,6 +1755,25 @@ func applyUpstreamUsageSync(logIDs []string, estOrigTotal, estCompTotal int, usa
 		estCompTotal: estCompTotal,
 		usage:        usage,
 		usageTag:     usageTag,
+	}
+
+	if len(logIDs) == 1 {
+		targetID := logIDs[0]
+		logsMutex.Lock()
+		matched := false
+		for i := range proxyLogs {
+			if proxyLogs[i].ID == targetID {
+				matched = true
+				applyUsageToProxyLog(&proxyLogs[i], u)
+			}
+		}
+		if !matched {
+			stashPendingLogUpdate(pendingLogUsage, &pendingLogUsageOrder, targetID, u)
+			compactPendingLogOrder(pendingLogUsage, &pendingLogUsageOrder)
+		}
+		updateProxyAuditHistoryUsage(logIDs, estOrigTotal, estCompTotal, usage)
+		logsMutex.Unlock()
+		return
 	}
 
 	idSet := make(map[string]bool, len(logIDs))

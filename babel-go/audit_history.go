@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -634,7 +638,27 @@ func buildProxyAuditHistoryEntry(entry ProxyLog, now time.Time, bodySanitized, r
 	}
 	var domainsCopy []string
 	if len(entry.Domains) > 0 {
-		domainsCopy = append([]string(nil), entry.Domains...)
+		domainsCopy = make([]string, len(entry.Domains))
+		copy(domainsCopy, entry.Domains)
+		domainsCopy = domainsCopy[:len(domainsCopy):len(domainsCopy)]
+	}
+	var blockReasonsCopy []telemetry.BlockReason
+	if len(entry.BlockReasons) > 0 {
+		blockReasonsCopy = make([]telemetry.BlockReason, len(entry.BlockReasons))
+		copy(blockReasonsCopy, entry.BlockReasons)
+		blockReasonsCopy = blockReasonsCopy[:len(blockReasonsCopy):len(blockReasonsCopy)]
+	}
+	var whyAdoptedCopy []string
+	if len(entry.WhyAdopted) > 0 {
+		whyAdoptedCopy = make([]string, len(entry.WhyAdopted))
+		copy(whyAdoptedCopy, entry.WhyAdopted)
+		whyAdoptedCopy = whyAdoptedCopy[:len(whyAdoptedCopy):len(whyAdoptedCopy)]
+	}
+	var stagesCopy []telemetry.StageTiming
+	if len(entry.Stages) > 0 {
+		stagesCopy = make([]telemetry.StageTiming, len(entry.Stages))
+		copy(stagesCopy, entry.Stages)
+		stagesCopy = stagesCopy[:len(stagesCopy):len(stagesCopy)]
 	}
 	hist := AuditHistoryEntry{
 		ID:                          entry.ID,
@@ -675,9 +699,9 @@ func buildProxyAuditHistoryEntry(entry ProxyLog, now time.Time, bodySanitized, r
 		ReasonCode:                  entry.ReasonCode,
 		ReasonLabel:                 entry.ReasonLabel,
 		ReasonDetail:                entry.ReasonDetail,
-		BlockReasons:                append([]telemetry.BlockReason(nil), entry.BlockReasons...),
-		WhyAdopted:                  append([]string(nil), entry.WhyAdopted...),
-		Stages:                      append([]telemetry.StageTiming(nil), entry.Stages...),
+		BlockReasons:                blockReasonsCopy,
+		WhyAdopted:                  whyAdoptedCopy,
+		Stages:                      stagesCopy,
 		Metering:                    entry.Metering,
 		Original:                    entry.Original,
 		Compiled:                    entry.Compiled,
@@ -837,7 +861,9 @@ func recordCompileAuditHistory(req CompileReq, res CompileResp, compileErr error
 	}
 	var domainsCopy []string
 	if len(req.Domains) > 0 {
-		domainsCopy = append([]string(nil), req.Domains...)
+		domainsCopy = make([]string, len(req.Domains))
+		copy(domainsCopy, req.Domains)
+		domainsCopy = domainsCopy[:len(domainsCopy):len(domainsCopy)]
 	}
 	hist := AuditHistoryEntry{
 		ID:                  fmt.Sprintf("cmp-%d-%d", now.UnixNano(), auditHistorySeq.Add(1)),
@@ -871,7 +897,39 @@ func recordCompileAuditHistory(req CompileReq, res CompileResp, compileErr error
 	auditHistory.mu.Unlock()
 }
 
-func applyInspectorToAuditHistoryEntry(e *AuditHistoryEntry, upd inspectorUpdatePayload) {
+// cloneInspectorPayloadImmutable clones slice and pointer fields of an inspector update
+// ONCE with capacity clamped to length so sibling block rows of the same request can safely
+// share immutable read-only slices without O(B^2) per-row deep copies.
+func cloneInspectorPayloadImmutable(upd inspectorUpdatePayload) inspectorUpdatePayload {
+	if len(upd.BlockReasons) > 0 {
+		cp := make([]telemetry.BlockReason, len(upd.BlockReasons))
+		copy(cp, upd.BlockReasons)
+		upd.BlockReasons = cp[:len(cp):len(cp)]
+	} else {
+		upd.BlockReasons = nil
+	}
+	if len(upd.WhyAdopted) > 0 {
+		cp := make([]string, len(upd.WhyAdopted))
+		copy(cp, upd.WhyAdopted)
+		upd.WhyAdopted = cp[:len(cp):len(cp)]
+	} else {
+		upd.WhyAdopted = nil
+	}
+	if len(upd.Stages) > 0 {
+		cp := make([]telemetry.StageTiming, len(upd.Stages))
+		copy(cp, upd.Stages)
+		upd.Stages = cp[:len(cp):len(cp)]
+	} else {
+		upd.Stages = nil
+	}
+	if upd.Metering != nil {
+		mCopy := *upd.Metering
+		upd.Metering = &mCopy
+	}
+	return upd
+}
+
+func applySharedInspectorToAuditHistoryEntry(e *AuditHistoryEntry, upd inspectorUpdatePayload) {
 	if e == nil {
 		return
 	}
@@ -895,120 +953,240 @@ func applyInspectorToAuditHistoryEntry(e *AuditHistoryEntry, upd inspectorUpdate
 		}
 	}
 	if len(upd.BlockReasons) > 0 {
-		e.BlockReasons = append([]telemetry.BlockReason(nil), upd.BlockReasons...)
+		e.BlockReasons = upd.BlockReasons
 	}
 	if len(upd.WhyAdopted) > 0 {
-		e.WhyAdopted = append([]string(nil), upd.WhyAdopted...)
+		e.WhyAdopted = upd.WhyAdopted
 	}
 	if len(upd.Stages) > 0 {
-		e.Stages = append([]telemetry.StageTiming(nil), upd.Stages...)
+		e.Stages = upd.Stages
 	}
 	if upd.Metering != nil {
-		mCopy := *upd.Metering
-		e.Metering = &mCopy
+		e.Metering = upd.Metering
 	}
+}
+
+func applyInspectorToAuditHistoryEntry(e *AuditHistoryEntry, upd inspectorUpdatePayload) {
+	if e == nil {
+		return
+	}
+	applySharedInspectorToAuditHistoryEntry(e, cloneInspectorPayloadImmutable(upd))
 }
 
 func updateProxyAuditHistoryInspector(logIDs []string, upd inspectorUpdatePayload) {
 	if len(logIDs) == 0 {
 		return
 	}
+	var shared inspectorUpdatePayload
+	cloned := false
 	auditHistory.mu.Lock()
 	defer auditHistory.mu.Unlock()
 	for _, id := range logIDs {
 		if idx, ok := auditHistory.idIndex[id]; ok && idx >= auditHistory.head && idx < len(auditHistory.entries) {
-			applyInspectorToAuditHistoryEntry(&auditHistory.entries[idx], upd)
+			if !cloned {
+				shared = cloneInspectorPayloadImmutable(upd)
+				cloned = true
+			}
+			applySharedInspectorToAuditHistoryEntry(&auditHistory.entries[idx], shared)
 			auditHistory.markDirtyLocked()
 		}
 	}
 }
 
-func matchesAuditHistoryFilter(item *AuditHistoryEntry, source, decision, protocolFilter, rangeKey, queryLower string, nowUnix int64) bool {
-	if source != "" && source != "all" && item.Source != source {
-		return false
+const (
+	auditDecFilterAll uint8 = iota
+	auditDecFilterAdopted
+	auditDecFilterLocalFast
+	auditDecFilterDryRun
+	auditDecFilterKeptOriginal
+	auditDecFilterUpstreamError
+	auditDecFilterFailed
+	auditDecFilterExact
+)
+
+type auditHistoryQueryFilter struct {
+	source        string
+	checkSource   bool
+	decision      string
+	decisionMode  uint8
+	protoLower    string
+	protoKind     protocol.Kind
+	checkProto    bool
+	minUnix       int64
+	checkRange    bool
+	queryLower    string
+	queryASCII    bool
+}
+
+func newAuditHistoryQueryFilter(source, decision, protocolFilter, rangeKey, queryLower string, nowUnix int64) auditHistoryQueryFilter {
+	f := auditHistoryQueryFilter{
+		source:     source,
+		decision:   decision,
+		queryLower: queryLower,
+	}
+	if source != "" && source != "all" {
+		f.checkSource = true
 	}
 	if protocolFilter == "compile" {
 		protocolFilter = "compiler"
 	}
-	if protocolFilter != "" && protocolFilter != "all" && !protocol.MatchesFilter(item.Protocol, protocolFilter) {
-		return false
+	if protocolFilter != "" && protocolFilter != "all" {
+		f.checkProto = true
+		f.protoLower = protocolFilter
+		f.protoKind = protocol.NormalizeKind(protocolFilter)
 	}
 	switch decision {
 	case "", "all":
+		f.decisionMode = auditDecFilterAll
 	case "adopted":
+		f.decisionMode = auditDecFilterAdopted
+	case "local_fast":
+		f.decisionMode = auditDecFilterLocalFast
+	case "dry_run":
+		f.decisionMode = auditDecFilterDryRun
+	case "kept_original":
+		f.decisionMode = auditDecFilterKeptOriginal
+	case "upstream_error", "error":
+		f.decisionMode = auditDecFilterUpstreamError
+	case "failed":
+		f.decisionMode = auditDecFilterFailed
+	default:
+		f.decisionMode = auditDecFilterExact
+	}
+	switch rangeKey {
+	case "1h":
+		f.checkRange = true
+		f.minUnix = nowUnix - 3600
+	case "24h":
+		f.checkRange = true
+		f.minUnix = nowUnix - 24*3600
+	case "7d":
+		f.checkRange = true
+		f.minUnix = nowUnix - 7*24*3600
+	case "30d":
+		f.checkRange = true
+		f.minUnix = nowUnix - 30*24*3600
+	}
+	if queryLower != "" {
+		f.queryASCII = isASCII(queryLower)
+	}
+	return f
+}
+
+func trimSpaceASCIIFast(s string) string {
+	n := len(s)
+	if n == 0 {
+		return s
+	}
+	if s[0] > ' ' && s[0] < utf8.RuneSelf && s[n-1] > ' ' && s[n-1] < utf8.RuneSelf {
+		return s
+	}
+	return strings.TrimSpace(s)
+}
+
+func matchesAuditProtocolFilter(itemProto, filterLower string, filterKind protocol.Kind) bool {
+	trimmed := trimSpaceASCIIFast(itemProto)
+	if trimmed == filterLower || trimmed == string(filterKind) {
+		return true
+	}
+	switch trimmed {
+	case "openai", "responses", "anthropic", "gemini", "compiler":
+		return false
+	}
+	switch filterKind {
+	case protocol.KindOpenAI:
+		return strings.EqualFold(trimmed, "openai") ||
+			strings.EqualFold(trimmed, "openai-chat") ||
+			strings.EqualFold(trimmed, "openai_chat") ||
+			strings.EqualFold(trimmed, "chat")
+	case protocol.KindResponses:
+		return strings.EqualFold(trimmed, "responses") ||
+			strings.EqualFold(trimmed, "openai-responses") ||
+			strings.EqualFold(trimmed, "openai_responses")
+	case protocol.KindAnthropic:
+		return strings.EqualFold(trimmed, "anthropic") ||
+			strings.EqualFold(trimmed, "claude")
+	case protocol.KindGemini:
+		return strings.EqualFold(trimmed, "gemini") ||
+			strings.EqualFold(trimmed, "google") ||
+			strings.EqualFold(trimmed, "google-gemini")
+	default:
+		return strings.EqualFold(trimmed, filterLower)
+	}
+}
+
+func (f *auditHistoryQueryFilter) matches(item *AuditHistoryEntry) bool {
+	if f.checkSource && item.Source != f.source {
+		return false
+	}
+	if f.checkProto && !matchesAuditProtocolFilter(item.Protocol, f.protoLower, f.protoKind) {
+		return false
+	}
+	switch f.decisionMode {
+	case auditDecFilterAll:
+	case auditDecFilterAdopted:
 		if item.Decision != "adopted" {
 			return false
 		}
-	case "local_fast":
+	case auditDecFilterLocalFast:
 		if item.Decision != "local_fast" {
 			return false
 		}
-	case "dry_run":
+	case auditDecFilterDryRun:
 		if item.Decision != "dry_run_would_adopt" && item.Decision != "dry_run" {
 			return false
 		}
-	case "kept_original":
+	case auditDecFilterKeptOriginal:
 		switch item.Decision {
 		case "kept_original", "budget_timeout", "bypass", "oversize":
 		default:
 			return false
 		}
-	case "upstream_error", "error":
+	case auditDecFilterUpstreamError:
 		if item.Decision != "upstream_error" && item.Decision != "canceled" {
 			return false
 		}
-	case "failed":
+	case auditDecFilterFailed:
 		if item.Decision != "failed" {
 			return false
 		}
 	default:
-		if item.Decision != decision {
+		if item.Decision != f.decision {
 			return false
 		}
 	}
-	switch rangeKey {
-	case "", "all":
-	case "1h":
-		if item.UnixTS > 0 && nowUnix-item.UnixTS > 3600 {
-			return false
-		}
-	case "24h":
-		if item.UnixTS > 0 && nowUnix-item.UnixTS > 24*3600 {
-			return false
-		}
-	case "7d":
-		if item.UnixTS > 0 && nowUnix-item.UnixTS > 7*24*3600 {
-			return false
-		}
-	case "30d":
-		if item.UnixTS > 0 && nowUnix-item.UnixTS > 30*24*3600 {
-			return false
-		}
+	if f.checkRange && item.UnixTS > 0 && item.UnixTS < f.minUnix {
+		return false
 	}
-	if queryLower != "" {
+	if f.queryLower != "" {
 		compDifferent := item.Compiled != item.Original
-		if !containsASCIIFold(item.Role, queryLower) &&
-			!containsASCIIFold(item.Decision, queryLower) &&
-			!containsASCIIFold(item.Reason, queryLower) &&
-			!containsASCIIFold(item.Protocol, queryLower) &&
-			!containsASCIIFold(item.Strategy, queryLower) &&
-			!containsASCIIFold(item.Dialect, queryLower) &&
-			!containsASCIIFold(item.Original, queryLower) &&
-			!(compDifferent && containsASCIIFold(item.Compiled, queryLower)) {
-			if isASCII(queryLower) ||
-				(!strings.Contains(strings.ToLower(item.Role), queryLower) &&
-					!strings.Contains(strings.ToLower(item.Decision), queryLower) &&
-					!strings.Contains(strings.ToLower(item.Reason), queryLower) &&
-					!strings.Contains(strings.ToLower(item.Protocol), queryLower) &&
-					!strings.Contains(strings.ToLower(item.Strategy), queryLower) &&
-					!strings.Contains(strings.ToLower(item.Dialect), queryLower) &&
-					!strings.Contains(strings.ToLower(item.Original), queryLower) &&
-					!(compDifferent && strings.Contains(strings.ToLower(item.Compiled), queryLower))) {
+		if !containsASCIIFold(item.Role, f.queryLower) &&
+			!containsASCIIFold(item.Decision, f.queryLower) &&
+			!containsASCIIFold(item.Reason, f.queryLower) &&
+			!containsASCIIFold(item.Protocol, f.queryLower) &&
+			!containsASCIIFold(item.Strategy, f.queryLower) &&
+			!containsASCIIFold(item.Dialect, f.queryLower) &&
+			!containsASCIIFold(item.Original, f.queryLower) &&
+			!(compDifferent && containsASCIIFold(item.Compiled, f.queryLower)) {
+			if f.queryASCII ||
+				(!strings.Contains(strings.ToLower(item.Role), f.queryLower) &&
+					!strings.Contains(strings.ToLower(item.Decision), f.queryLower) &&
+					!strings.Contains(strings.ToLower(item.Reason), f.queryLower) &&
+					!strings.Contains(strings.ToLower(item.Protocol), f.queryLower) &&
+					!strings.Contains(strings.ToLower(item.Strategy), f.queryLower) &&
+					!strings.Contains(strings.ToLower(item.Dialect), f.queryLower) &&
+					!strings.Contains(strings.ToLower(item.Original), f.queryLower) &&
+					!(compDifferent && strings.Contains(strings.ToLower(item.Compiled), f.queryLower))) {
 				return false
 			}
 		}
 	}
 	return true
+}
+
+func matchesAuditHistoryFilter(item *AuditHistoryEntry, source, decision, protocolFilter, rangeKey, queryLower string, nowUnix int64) bool {
+	f := newAuditHistoryQueryFilter(source, decision, protocolFilter, rangeKey, queryLower, nowUnix)
+	return f.matches(item)
 }
 
 func summarizeAuditHistoryEntry(item AuditHistoryEntry) AuditHistoryEntry {
@@ -1026,16 +1204,7 @@ func summarizeAuditHistoryEntry(item AuditHistoryEntry) AuditHistoryEntry {
 	return item
 }
 
-func (m *auditHistoryManager) storageSnapshotLocked() map[string]any {
-	var logicalBytes int64
-	var evictedCount int64
-	active := m.activeCountLocked()
-	for i := m.head; i < len(m.entries); i++ {
-		logicalBytes += int64(len(m.entries[i].Original) + len(m.entries[i].Compiled))
-		if m.entries[i].BodyEvicted {
-			evictedCount++
-		}
-	}
+func (m *auditHistoryManager) buildStorageSnapshotLocked(active int, logicalBytes, evictedCount int64) map[string]any {
 	uniqueBytes := m.uniqueBytes
 	if active == 0 {
 		uniqueBytes = 0
@@ -1057,6 +1226,19 @@ func (m *auditHistoryManager) storageSnapshotLocked() map[string]any {
 	}
 }
 
+func (m *auditHistoryManager) storageSnapshotLocked() map[string]any {
+	var logicalBytes int64
+	var evictedCount int64
+	active := m.activeCountLocked()
+	for i := m.head; i < len(m.entries); i++ {
+		logicalBytes += int64(len(m.entries[i].Original) + len(m.entries[i].Compiled))
+		if m.entries[i].BodyEvicted {
+			evictedCount++
+		}
+	}
+	return m.buildStorageSnapshotLocked(active, logicalBytes, evictedCount)
+}
+
 func queryAuditHistory(source, decision, protocol, rangeKey, query string, page, pageSize int, summary bool) ([]AuditHistoryEntry, map[string]any, map[string]any, map[string]any) {
 	maxPageSize := 100
 	if !summary {
@@ -1072,14 +1254,33 @@ func queryAuditHistory(source, decision, protocol, rangeKey, query string, page,
 	protocol = strings.ToLower(strings.TrimSpace(protocol))
 	rangeKey = strings.ToLower(strings.TrimSpace(rangeKey))
 	nowUnix := time.Now().Unix()
+	filter := newAuditHistoryQueryFilter(source, decision, protocol, rangeKey, queryLower, nowUnix)
 
 	auditHistory.mu.RLock()
 	defer auditHistory.mu.RUnlock()
 
 	totalEntries := auditHistory.activeCountLocked()
+	reqPage := page
+	if reqPage < 1 {
+		reqPage = 1
+	}
+	wantStart := totalEntries
+	wantEnd := totalEntries
+	if reqPage-1 <= totalEntries/pageSize {
+		wantStart = (reqPage - 1) * pageSize
+		wantEnd = wantStart + pageSize
+	}
+
 	var stackIdx [64]int
-	matchedIdx := stackIdx[:0]
+	var pageIdx []int
+	if pageSize <= len(stackIdx) {
+		pageIdx = stackIdx[:0]
+	} else {
+		pageIdx = make([]int, 0, min(pageSize, totalEntries))
+	}
+
 	var (
+		filteredTotal  int
 		proxyCount     int
 		compileCount   int
 		adoptedCount   int
@@ -1089,13 +1290,24 @@ func queryAuditHistory(source, decision, protocol, rangeKey, query string, page,
 		failedCount    int
 		savedTokTotal  int64
 		origTokTotal   int64
+		logicalBytes   int64
+		evictedCount   int64
 	)
-	for i := len(auditHistory.entries) - 1; i >= auditHistory.head; i-- {
-		item := &auditHistory.entries[i]
-		if !matchesAuditHistoryFilter(item, source, decision, protocol, rangeKey, queryLower, nowUnix) {
+	entries := auditHistory.entries
+	head := auditHistory.head
+	for i := len(entries) - 1; i >= head; i-- {
+		item := &entries[i]
+		logicalBytes += int64(len(item.Original) + len(item.Compiled))
+		if item.BodyEvicted {
+			evictedCount++
+		}
+		if !filter.matches(item) {
 			continue
 		}
-		matchedIdx = append(matchedIdx, i)
+		if filteredTotal >= wantStart && filteredTotal < wantEnd {
+			pageIdx = append(pageIdx, i)
+		}
+		filteredTotal++
 		if item.Source == "compile" {
 			compileCount++
 		} else {
@@ -1123,7 +1335,6 @@ func queryAuditHistory(source, decision, protocol, rangeKey, query string, page,
 		}
 	}
 
-	filteredTotal := len(matchedIdx)
 	totalPages := (filteredTotal + pageSize - 1) / pageSize
 	if totalPages < 1 {
 		totalPages = 1
@@ -1137,9 +1348,25 @@ func queryAuditHistory(source, decision, protocol, rangeKey, query string, page,
 	if end > filteredTotal {
 		end = filteredTotal
 	}
-	out := make([]AuditHistoryEntry, 0, end-start)
-	for _, idx := range matchedIdx[start:end] {
-		item := auditHistory.entries[idx]
+
+	// If requested page exceeded totalPages, clamped page is always the last page:
+	// collect only the oldest (end-start) matching entries from head without allocating all matches.
+	if end > start && start != wantStart {
+		need := end - start
+		pageIdx = pageIdx[:0]
+		for i := head; i < len(entries) && len(pageIdx) < need; i++ {
+			if filter.matches(&entries[i]) {
+				pageIdx = append(pageIdx, i)
+			}
+		}
+		for l, r := 0, len(pageIdx)-1; l < r; l, r = l+1, r-1 {
+			pageIdx[l], pageIdx[r] = pageIdx[r], pageIdx[l]
+		}
+	}
+
+	out := make([]AuditHistoryEntry, 0, len(pageIdx))
+	for _, idx := range pageIdx {
+		item := entries[idx]
 		if summary {
 			item = summarizeAuditHistoryEntry(item)
 		}
@@ -1166,7 +1393,7 @@ func queryAuditHistory(source, decision, protocol, rangeKey, query string, page,
 		"orig_tokens":    origTokTotal,
 		"retention_days": auditHistoryRetentionDays,
 	}
-	return out, pagination, summaryStats, auditHistory.storageSnapshotLocked()
+	return out, pagination, summaryStats, auditHistory.buildStorageSnapshotLocked(totalEntries, logicalBytes, evictedCount)
 }
 
 func findAuditHistoryByID(id string) (AuditHistoryEntry, bool) {
@@ -1223,8 +1450,168 @@ func clearAuditHistory() {
 	_ = clearAuditHistoryWithResult()
 }
 
+func isLowerHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < 64; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isCleanStandardAuditRole(role string) bool {
+	switch role {
+	case "system", "user", "assistant", "tool", "developer", "compile", "":
+		return true
+	default:
+		return false
+	}
+}
+
+type auditBlobSnapshot struct {
+	hash string
+	text string
+}
+
+func writePersistedAuditHistoryStream(bw *bufio.Writer, blobs []auditBlobSnapshot, entries []persistedAuditEntry) error {
+	var scratch bytes.Buffer
+	scratch.Grow(64 * 1024)
+	enc := json.NewEncoder(&scratch)
+
+	if _, err := bw.WriteString(`{"schema_version":"` + auditHistorySchemaVersion + `","blobs":{`); err != nil {
+		return err
+	}
+	if len(blobs) > 0 {
+		sort.Slice(blobs, func(i, j int) bool { return blobs[i].hash < blobs[j].hash })
+		for i := range blobs {
+			if i > 0 {
+				if err := bw.WriteByte(','); err != nil {
+					return err
+				}
+			}
+			scratch.Reset()
+			if err := enc.Encode(blobs[i].hash); err != nil {
+				return err
+			}
+			b := scratch.Bytes()
+			if len(b) > 0 && b[len(b)-1] == '\n' {
+				b = b[:len(b)-1]
+			}
+			if _, err := bw.Write(b); err != nil {
+				return err
+			}
+			if err := bw.WriteByte(':'); err != nil {
+				return err
+			}
+			scratch.Reset()
+			if err := enc.Encode(blobs[i].text); err != nil {
+				return err
+			}
+			b = scratch.Bytes()
+			if len(b) > 0 && b[len(b)-1] == '\n' {
+				b = b[:len(b)-1]
+			}
+			if _, err := bw.Write(b); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := bw.WriteString(`},"entries":[`); err != nil {
+		return err
+	}
+	const chunkSize = 64
+	for i := 0; i < len(entries); i += chunkSize {
+		end := min(i+chunkSize, len(entries))
+		if i > 0 {
+			if err := bw.WriteByte(','); err != nil {
+				return err
+			}
+		}
+		scratch.Reset()
+		if err := enc.Encode(entries[i:end]); err != nil {
+			return err
+		}
+		b := scratch.Bytes()
+		if len(b) > 0 && b[len(b)-1] == '\n' {
+			b = b[:len(b)-1]
+		}
+		if len(b) >= 2 && b[0] == '[' && b[len(b)-1] == ']' {
+			b = b[1 : len(b)-1]
+		}
+		if _, err := bw.Write(b); err != nil {
+			return err
+		}
+	}
+	_, err := bw.WriteString(`]}`)
+	return err
+}
+
+// readBoundedAuditHistoryFile reads a regular non-symlink file up to maxBytes using a
+// single size-hinted allocation instead of io.ReadAll's 512B doubling growth.
+func readBoundedAuditHistoryFile(path string, maxBytes int64) ([]byte, error) {
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("仅允许读取常规文件: %s", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !finfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("仅允许读取常规文件: %s", path)
+	}
+	size := finfo.Size()
+	if size > maxBytes {
+		return nil, fmt.Errorf("输入文件超过单文件大小上限 (%d 字节): %s", maxBytes, path)
+	}
+	initCap := int(size) + 1
+	if initCap < 512 {
+		initCap = 512
+	}
+	buf := make([]byte, 0, initCap)
+	lr := io.LimitReader(f, maxBytes+1)
+	for {
+		if len(buf) == cap(buf) {
+			nextCap := cap(buf) * 2
+			if int64(nextCap) > maxBytes+1 {
+				nextCap = int(maxBytes + 1)
+			}
+			if nextCap <= len(buf) {
+				nextCap = len(buf) + 1
+			}
+			next := make([]byte, len(buf), nextCap)
+			copy(next, buf)
+			buf = next
+		}
+		n, readErr := lr.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if readErr != nil {
+			if readErr == io.EOF {
+				break
+			}
+			return nil, readErr
+		}
+	}
+	if int64(len(buf)) > maxBytes {
+		return nil, fmt.Errorf("输入文件超过单文件大小上限 (%d 字节): %s", maxBytes, path)
+	}
+	return buf, nil
+}
+
 func loadAuditHistory() {
-	data, err := readBoundedRegularFile(auditHistoryFilePath(), maxAuditHistoryMaxBytesCap*2)
+	data, err := readBoundedAuditHistoryFile(auditHistoryFilePath(), maxAuditHistoryMaxBytesCap*2)
 	if err != nil {
 		if !os.IsNotExist(err) {
 			recordPersistenceRead("audit_history_load", err)
@@ -1232,6 +1619,16 @@ func loadAuditHistory() {
 		return
 	}
 	var doc persistedAuditHistoryFile
+	if len(data) >= 4096 {
+		estCap := len(data) / 600
+		maxCap := max(auditHistoryMaxEntries+32, defaultAuditHistoryMaxEntries)
+		if estCap > maxCap {
+			estCap = maxCap
+		}
+		if estCap > 64 {
+			doc.Entries = make([]persistedAuditEntry, 0, estCap)
+		}
+	}
 	if err := json.Unmarshal(data, &doc); err != nil {
 		recordPersistenceRead("audit_history_load", err)
 		return
@@ -1248,38 +1645,53 @@ func loadAuditHistory() {
 	cutoffUnix := now.Add(-time.Duration(retentionDays) * 24 * time.Hour).Unix()
 
 	// Sanitize each referenced blob in doc.Blobs once rather than redundantly per entry,
-	// and do regex work before acquiring auditHistory.mu.
-	sanitizedBlobs := make(map[string]string, len(doc.Blobs))
-	getSanitizedBlob := func(hash string) string {
+	// preserving known SHA-256 hashes when content is unchanged to avoid per-entry re-hashing.
+	type sanitizedAuditBlob struct {
+		text string
+		hash string
+	}
+	sanitizedBlobs := make(map[string]sanitizedAuditBlob, len(doc.Blobs))
+	getSanitizedBlob := func(hash string) (string, string) {
 		if hash == "" {
-			return ""
+			return "", ""
 		}
-		if s, ok := sanitizedBlobs[hash]; ok {
-			return s
+		if sb, ok := sanitizedBlobs[hash]; ok {
+			return sb.text, sb.hash
 		}
 		raw, exists := doc.Blobs[hash]
 		if !exists || raw == "" {
-			sanitizedBlobs[hash] = ""
-			return ""
+			sanitizedBlobs[hash] = sanitizedAuditBlob{}
+			return "", ""
 		}
 		cleaned, _ := sanitizeAuditText(raw)
-		sanitizedBlobs[hash] = cleaned
-		return cleaned
+		outHash := hash
+		if cleaned != raw || !isLowerHexSHA256(hash) {
+			outHash = sha256Hex(cleaned)
+		}
+		sanitizedBlobs[hash] = sanitizedAuditBlob{text: cleaned, hash: outHash}
+		return cleaned, outHash
 	}
 
 	prepared := make([]AuditHistoryEntry, 0, len(doc.Entries))
 	for i := len(doc.Entries) - 1; i >= 0; i-- {
-		pe := doc.Entries[i]
+		pe := &doc.Entries[i]
 		if pe.UnixTS > 0 && pe.UnixTS < cutoffUnix {
 			continue
 		}
-		origText := getSanitizedBlob(pe.OrigHash)
-		compText := origText
-		if pe.CompHash != "" && pe.CompHash != pe.OrigHash {
-			compText = getSanitizedBlob(pe.CompHash)
+		origText, origHash := getSanitizedBlob(pe.OrigHash)
+		compText, compHash := origText, origHash
+		if pe.CompHash != pe.OrigHash {
+			compText, compHash = getSanitizedBlob(pe.CompHash)
 		}
-		safeRole, _ := sanitizeAuditText(pe.Role)
-		safeReason, _ := sanitizeAuditText(pe.Reason)
+		safeRole := pe.Role
+		if !isCleanStandardAuditRole(safeRole) {
+			safeRole, _ = sanitizeAuditText(safeRole)
+			safeRole = truncateProxyLogText(safeRole, maxProxyLogRoleBytes)
+		}
+		safeReason := pe.Reason
+		if safeReason != "" {
+			safeReason, _ = sanitizeAuditText(safeReason)
+		}
 		prepared = append(prepared, AuditHistoryEntry{
 			ID:                          pe.ID,
 			CreatedAt:                   pe.CreatedAt,
@@ -1287,7 +1699,7 @@ func loadAuditHistory() {
 			Timestamp:                   pe.Timestamp,
 			Source:                      pe.Source,
 			Protocol:                    pe.Protocol,
-			Role:                        truncateProxyLogText(safeRole, maxProxyLogRoleBytes),
+			Role:                        safeRole,
 			Decision:                    pe.Decision,
 			Strategy:                    pe.Strategy,
 			ValidationMethod:            pe.ValidationMethod,
@@ -1325,16 +1737,22 @@ func loadAuditHistory() {
 			Metering:                    pe.Metering,
 			Original:                    origText,
 			Compiled:                    compText,
+			origHash:                    origHash,
+			compHash:                    compHash,
 		})
 	}
 
 	auditHistory.mu.Lock()
 	defer auditHistory.mu.Unlock()
 	auditHistory.resetLocked()
+	auditHistory.idIndex = make(map[string]int, len(prepared))
+	auditHistory.blobs = make(map[string]*auditBlobRef, len(sanitizedBlobs))
 
 	var prevTS int64
-	for _, entry := range prepared {
-		entry.Original, entry.origHash = auditHistory.internBlobLocked(entry.Original)
+	entries := prepared[:0]
+	for i := range prepared {
+		entry := prepared[i]
+		entry.Original, entry.origHash = auditHistory.internBlobWithHashLocked(entry.Original, entry.origHash)
 		if entry.Compiled == entry.Original {
 			entry.Compiled = entry.Original
 			entry.compHash = ""
@@ -1345,15 +1763,15 @@ func loadAuditHistory() {
 				}
 			}
 		} else {
-			entry.Compiled, entry.compHash = auditHistory.internBlobLocked(entry.Compiled)
+			entry.Compiled, entry.compHash = auditHistory.internBlobWithHashLocked(entry.Compiled, entry.compHash)
 		}
-		if oldIdx, dup := auditHistory.idIndex[entry.ID]; dup && oldIdx >= auditHistory.head && oldIdx < len(auditHistory.entries) {
-			auditHistory.releaseEntryBlobsLocked(auditHistory.entries[oldIdx])
-			auditHistory.entries[oldIdx] = entry
+		if oldIdx, dup := auditHistory.idIndex[entry.ID]; dup && oldIdx >= 0 && oldIdx < len(entries) {
+			auditHistory.releaseEntryBlobsLocked(entries[oldIdx])
+			entries[oldIdx] = entry
 			auditHistory.outOfOrderTS = true
 		} else {
-			idx := len(auditHistory.entries)
-			auditHistory.entries = append(auditHistory.entries, entry)
+			idx := len(entries)
+			entries = append(entries, entry)
 			auditHistory.idIndex[entry.ID] = idx
 			if entry.UnixTS <= 0 {
 				auditHistory.outOfOrderTS = true
@@ -1368,6 +1786,8 @@ func loadAuditHistory() {
 			}
 		}
 	}
+	clear(prepared[len(entries):])
+	auditHistory.entries = entries
 	auditHistory.dirty = false
 	auditHistory.pruneAndBoundLocked(now)
 	auditHistoryRevision.Add(1)
@@ -1406,22 +1826,23 @@ func saveAuditHistoryErr() (bool, error) {
 		return false, nil
 	}
 	active := auditHistory.activeCountLocked()
-	doc := persistedAuditHistoryFile{
-		SchemaVersion: auditHistorySchemaVersion,
-		Blobs:         make(map[string]string, len(auditHistory.blobs)),
-		Entries:       make([]persistedAuditEntry, 0, active),
-	}
+	blobsSnap := make([]auditBlobSnapshot, 0, len(auditHistory.blobs))
 	for hash, ref := range auditHistory.blobs {
 		if ref != nil && ref.refs > 0 {
-			doc.Blobs[hash] = ref.text
+			blobsSnap = append(blobsSnap, auditBlobSnapshot{hash: hash, text: ref.text})
 		}
 	}
+	var extraBlobs map[string]string
+	entriesSnap := make([]persistedAuditEntry, 0, active)
 	for i := len(auditHistory.entries) - 1; i >= auditHistory.head; i-- {
 		e := &auditHistory.entries[i]
 		origHash := e.origHash
 		if origHash == "" && e.Original != "" {
 			origHash = sha256Hex(e.Original)
-			doc.Blobs[origHash] = e.Original
+			if extraBlobs == nil {
+				extraBlobs = make(map[string]string)
+			}
+			extraBlobs[origHash] = e.Original
 		}
 		compHash := e.compHash
 		if compHash == "" && e.Compiled != "" {
@@ -1429,14 +1850,13 @@ func saveAuditHistoryErr() (bool, error) {
 				compHash = origHash
 			} else {
 				compHash = sha256Hex(e.Compiled)
-				doc.Blobs[compHash] = e.Compiled
+				if extraBlobs == nil {
+					extraBlobs = make(map[string]string)
+				}
+				extraBlobs[compHash] = e.Compiled
 			}
 		}
-		var domainsCopy []string
-		if len(e.Domains) > 0 {
-			domainsCopy = append([]string(nil), e.Domains...)
-		}
-		doc.Entries = append(doc.Entries, persistedAuditEntry{
+		entriesSnap = append(entriesSnap, persistedAuditEntry{
 			ID:                          e.ID,
 			CreatedAt:                   e.CreatedAt,
 			UnixTS:                      e.UnixTS,
@@ -1452,7 +1872,7 @@ func saveAuditHistoryErr() (bool, error) {
 			CacheHit:                    e.CacheHit,
 			Redacted:                    e.Redacted,
 			Dialect:                     e.Dialect,
-			Domains:                     domainsCopy,
+			Domains:                     e.Domains,
 			Ratio:                       e.Ratio,
 			Reason:                      e.Reason,
 			OriginalTokens:              e.OriginalTokens,
@@ -1475,9 +1895,9 @@ func saveAuditHistoryErr() (bool, error) {
 			ReasonCode:                  e.ReasonCode,
 			ReasonLabel:                 e.ReasonLabel,
 			ReasonDetail:                e.ReasonDetail,
-			BlockReasons:                append([]telemetry.BlockReason(nil), e.BlockReasons...),
-			WhyAdopted:                  append([]string(nil), e.WhyAdopted...),
-			Stages:                      append([]telemetry.StageTiming(nil), e.Stages...),
+			BlockReasons:                e.BlockReasons,
+			WhyAdopted:                  e.WhyAdopted,
+			Stages:                      e.Stages,
 			Metering:                    e.Metering,
 			OrigHash:                    origHash,
 			CompHash:                    compHash,
@@ -1486,11 +1906,20 @@ func saveAuditHistoryErr() (bool, error) {
 	snapSeq := auditHistory.dirtySeq
 	auditHistory.mu.RUnlock()
 
-	data, err := json.Marshal(doc)
-	if err != nil {
-		recordPersistenceWrite("audit_history_save", false, err)
-		return false, err
+	if len(extraBlobs) > 0 {
+		existing := make(map[string]int, len(blobsSnap))
+		for i := range blobsSnap {
+			existing[blobsSnap[i].hash] = i
+		}
+		for h, txt := range extraBlobs {
+			if idx, ok := existing[h]; ok {
+				blobsSnap[idx].text = txt
+			} else {
+				blobsSnap = append(blobsSnap, auditBlobSnapshot{hash: h, text: txt})
+			}
+		}
 	}
+
 	path := auditHistoryFilePath()
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -1504,12 +1933,18 @@ func saveAuditHistoryErr() (bool, error) {
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
-	if _, err := f.Write(data); err != nil {
+	if err := f.Chmod(0600); err != nil {
 		_ = f.Close()
 		recordPersistenceWrite("audit_history_save", false, err)
 		return false, err
 	}
-	if err := f.Chmod(0600); err != nil {
+	bw := bufio.NewWriterSize(f, 64*1024)
+	if err := writePersistedAuditHistoryStream(bw, blobsSnap, entriesSnap); err != nil {
+		_ = f.Close()
+		recordPersistenceWrite("audit_history_save", false, err)
+		return false, err
+	}
+	if err := bw.Flush(); err != nil {
 		_ = f.Close()
 		recordPersistenceWrite("audit_history_save", false, err)
 		return false, err

@@ -7,9 +7,177 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const HistoryStoreSchemaVersion = "history-store-v1"
+
+const (
+	histSrcOther uint8 = iota
+	histSrcProxy
+	histSrcCompile
+)
+
+const (
+	histProtoOther uint8 = iota
+	histProtoOpenAI
+	histProtoResponses
+	histProtoAnthropic
+	histProtoGemini
+	histProtoCompiler
+)
+
+const (
+	histDecOther uint16 = 0
+	histDecAdopted uint16 = 1 << iota
+	histDecLocalFast
+	histDecKeptOriginal
+	histDecBudgetTimeout
+	histDecBypass
+	histDecOversize
+	histDecPassthrough
+	histDecDryRun
+	histDecDryRunWouldAdopt
+	histDecUpstreamError
+	histDecCanceled
+	histDecFailed
+
+	histDecGroupKeptOriginal = histDecKeptOriginal | histDecBudgetTimeout | histDecBypass | histDecOversize | histDecPassthrough
+	histDecGroupDryRun       = histDecDryRun | histDecDryRunWouldAdopt
+	histDecGroupUpstreamErr  = histDecUpstreamError | histDecCanceled
+)
+
+type historyFilterKey struct {
+	unixTS  int64
+	decMask uint16
+	src     uint8
+	proto   uint8
+}
+
+func classifyHistorySource(s string) uint8 {
+	switch s {
+	case "proxy":
+		return histSrcProxy
+	case "compile":
+		return histSrcCompile
+	}
+	if strings.EqualFold(s, "proxy") {
+		return histSrcProxy
+	}
+	if strings.EqualFold(s, "compile") {
+		return histSrcCompile
+	}
+	return histSrcOther
+}
+
+func classifyHistoryProtocol(s string) uint8 {
+	switch s {
+	case "openai":
+		return histProtoOpenAI
+	case "responses":
+		return histProtoResponses
+	case "anthropic":
+		return histProtoAnthropic
+	case "gemini":
+		return histProtoGemini
+	case "compiler":
+		return histProtoCompiler
+	}
+	switch {
+	case strings.EqualFold(s, "openai"):
+		return histProtoOpenAI
+	case strings.EqualFold(s, "responses"):
+		return histProtoResponses
+	case strings.EqualFold(s, "anthropic"):
+		return histProtoAnthropic
+	case strings.EqualFold(s, "gemini"):
+		return histProtoGemini
+	case strings.EqualFold(s, "compiler"):
+		return histProtoCompiler
+	default:
+		return histProtoOther
+	}
+}
+
+func classifyHistoryDecision(s string) uint16 {
+	a := trimSpaceFast(s)
+	switch a {
+	case "adopted":
+		return histDecAdopted
+	case "local_fast":
+		return histDecLocalFast
+	case "kept_original":
+		return histDecKeptOriginal
+	case "budget_timeout":
+		return histDecBudgetTimeout
+	case "bypass":
+		return histDecBypass
+	case "oversize":
+		return histDecOversize
+	case "passthrough":
+		return histDecPassthrough
+	case "dry_run":
+		return histDecDryRun
+	case "dry_run_would_adopt":
+		return histDecDryRunWouldAdopt
+	case "upstream_error":
+		return histDecUpstreamError
+	case "canceled":
+		return histDecCanceled
+	case "failed":
+		return histDecFailed
+	}
+	switch {
+	case strings.EqualFold(a, "adopted"):
+		return histDecAdopted
+	case strings.EqualFold(a, "local_fast"):
+		return histDecLocalFast
+	case strings.EqualFold(a, "kept_original"):
+		return histDecKeptOriginal
+	case strings.EqualFold(a, "budget_timeout"):
+		return histDecBudgetTimeout
+	case strings.EqualFold(a, "bypass"):
+		return histDecBypass
+	case strings.EqualFold(a, "oversize"):
+		return histDecOversize
+	case strings.EqualFold(a, "passthrough"):
+		return histDecPassthrough
+	case strings.EqualFold(a, "dry_run"):
+		return histDecDryRun
+	case strings.EqualFold(a, "dry_run_would_adopt"):
+		return histDecDryRunWouldAdopt
+	case strings.EqualFold(a, "upstream_error"):
+		return histDecUpstreamError
+	case strings.EqualFold(a, "canceled"):
+		return histDecCanceled
+	case strings.EqualFold(a, "failed"):
+		return histDecFailed
+	default:
+		return histDecOther
+	}
+}
+
+func decisionFilterMask(filterLower string) uint16 {
+	switch filterLower {
+	case "kept_original":
+		return histDecGroupKeptOriginal
+	case "dry_run":
+		return histDecGroupDryRun
+	case "upstream_error":
+		return histDecGroupUpstreamErr
+	default:
+		return classifyHistoryDecision(filterLower)
+	}
+}
+
+func makeHistoryFilterKey(rec *HistoryRecord) historyFilterKey {
+	return historyFilterKey{
+		unixTS:  rec.UnixTS,
+		decMask: classifyHistoryDecision(rec.Decision),
+		src:     classifyHistorySource(rec.Source),
+		proto:   classifyHistoryProtocol(rec.Protocol),
+	}
+}
 
 // MemoryHistoryStore is the default zero-daemon JSON-backed HistoryStore implementation.
 // It keeps records ordered oldest -> newest with O(1) ID lookup and server-side filtering
@@ -17,6 +185,7 @@ const HistoryStoreSchemaVersion = "history-store-v1"
 type MemoryHistoryStore struct {
 	mu         sync.RWMutex
 	records    []HistoryRecord
+	keys       []historyFilterKey
 	idIndex    map[string]int
 	maxRecords int
 }
@@ -26,14 +195,17 @@ func NewMemoryHistoryStore(maxRecords int) *MemoryHistoryStore {
 	if maxRecords <= 0 {
 		maxRecords = 10000
 	}
+	initCap := min(maxRecords, 1024)
 	return &MemoryHistoryStore{
-		records:    make([]HistoryRecord, 0, min(maxRecords, 1024)),
-		idIndex:    make(map[string]int, min(maxRecords, 1024)),
+		records:    make([]HistoryRecord, 0, initCap),
+		keys:       make([]historyFilterKey, 0, initCap),
+		idIndex:    make(map[string]int, initCap),
 		maxRecords: maxRecords,
 	}
 }
 
 func (s *MemoryHistoryStore) Append(rec HistoryRecord) error {
+	key := makeHistoryFilterKey(&rec)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.maxRecords > 0 && len(s.records) >= s.maxRecords {
@@ -42,18 +214,34 @@ func (s *MemoryHistoryStore) Append(rec HistoryRecord) error {
 			drop = extra
 		}
 		copy(s.records, s.records[drop:])
+		clear(s.records[len(s.records)-drop:])
 		s.records = s.records[:len(s.records)-drop]
-		s.rebuildIndexLocked()
+		copy(s.keys, s.keys[drop:])
+		s.keys = s.keys[:len(s.keys)-drop]
+		s.rebuildIDIndexLocked()
 	}
 	s.idIndex[rec.ID] = len(s.records)
 	s.records = append(s.records, rec)
+	s.keys = append(s.keys, key)
 	return nil
 }
 
-func (s *MemoryHistoryStore) rebuildIndexLocked() {
+func (s *MemoryHistoryStore) rebuildIDIndexLocked() {
 	s.idIndex = make(map[string]int, len(s.records))
 	for i := range s.records {
 		s.idIndex[s.records[i].ID] = i
+	}
+}
+
+func (s *MemoryHistoryStore) rebuildIndexLocked() {
+	s.rebuildIDIndexLocked()
+	if cap(s.keys) < len(s.records) {
+		s.keys = make([]historyFilterKey, len(s.records))
+	} else {
+		s.keys = s.keys[:len(s.records)]
+	}
+	for i := range s.records {
+		s.keys[i] = makeHistoryFilterKey(&s.records[i])
 	}
 }
 
@@ -69,7 +257,9 @@ func (s *MemoryHistoryStore) GetByID(id string) (HistoryRecord, bool) {
 
 func (s *MemoryHistoryStore) Clear() error {
 	s.mu.Lock()
+	clear(s.records)
 	s.records = s.records[:0]
+	s.keys = s.keys[:0]
 	s.idIndex = make(map[string]int)
 	s.mu.Unlock()
 	return nil
@@ -108,6 +298,24 @@ func (s *MemoryHistoryStore) Query(filter HistoryFilter, now time.Time) ([]Histo
 		minUnix = now.Add(-30 * 24 * time.Hour).Unix()
 	}
 
+	checkSrc := src != "" && src != "all"
+	checkProto := proto != "" && proto != "all"
+	checkDec := dec != "" && dec != "all"
+	checkQuery := qLower != ""
+	queryASCII := isASCIIString(qLower)
+	var wantSrc uint8
+	if checkSrc {
+		wantSrc = classifyHistorySource(src)
+	}
+	var wantProto uint8
+	if checkProto {
+		wantProto = classifyHistoryProtocol(proto)
+	}
+	var wantDecMask uint16
+	if checkDec {
+		wantDecMask = decisionFilterMask(dec)
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -117,49 +325,144 @@ func (s *MemoryHistoryStore) Query(filter HistoryFilter, now time.Time) ([]Histo
 	out := make([]HistoryRecord, 0, pageSize)
 	filtered := 0
 
-	// Iterate newest -> oldest.
-	for i := len(s.records) - 1; i >= 0; i-- {
-		r := &s.records[i]
-		if minUnix > 0 && r.UnixTS < minUnix {
+	// Iterate newest -> oldest using compact pre-normalized filter keys so standard
+	// protocol/source/decision scans touch 16 bytes/record instead of 240-byte structs.
+	keys := s.keys
+	for i := len(keys) - 1; i >= 0; i-- {
+		k := keys[i]
+		if minUnix > 0 && k.unixTS < minUnix {
 			continue
 		}
-		if src != "" && src != "all" && strings.ToLower(r.Source) != src {
-			continue
+		if checkSrc {
+			if wantSrc != histSrcOther {
+				if k.src != wantSrc {
+					continue
+				}
+			} else if k.src != histSrcOther || (s.records[i].Source != src && !strings.EqualFold(s.records[i].Source, src)) {
+				continue
+			}
 		}
-		if proto != "" && proto != "all" && strings.ToLower(r.Protocol) != proto {
-			continue
+		if checkProto {
+			if wantProto != histProtoOther {
+				if k.proto != wantProto {
+					continue
+				}
+			} else if k.proto != histProtoOther || (s.records[i].Protocol != proto && !strings.EqualFold(s.records[i].Protocol, proto)) {
+				continue
+			}
 		}
-		if dec != "" && dec != "all" && !matchHistoryDecision(r.Decision, dec) {
-			continue
+		if checkDec {
+			if wantDecMask != histDecOther {
+				if k.decMask&wantDecMask == 0 {
+					continue
+				}
+			} else if k.decMask != histDecOther || !matchHistoryDecision(s.records[i].Decision, dec) {
+				continue
+			}
 		}
-		if qLower != "" &&
-			!strings.Contains(strings.ToLower(r.Protocol), qLower) &&
-			!strings.Contains(strings.ToLower(r.ClientName), qLower) &&
-			!strings.Contains(strings.ToLower(r.UpstreamModel), qLower) &&
-			!strings.Contains(strings.ToLower(r.Decision), qLower) &&
-			!strings.Contains(strings.ToLower(r.ReasonLabel), qLower) &&
-			!strings.Contains(strings.ToLower(r.ReasonDetail), qLower) {
-			continue
+		if checkQuery {
+			r := &s.records[i]
+			if !containsFoldFast(r.Protocol, qLower, queryASCII) &&
+				!containsFoldFast(r.ClientName, qLower, queryASCII) &&
+				!containsFoldFast(r.UpstreamModel, qLower, queryASCII) &&
+				!containsFoldFast(r.Decision, qLower, queryASCII) &&
+				!containsFoldFast(r.ReasonLabel, qLower, queryASCII) &&
+				!containsFoldFast(r.ReasonDetail, qLower, queryASCII) {
+				continue
+			}
 		}
 		if filtered >= startIdx && filtered < endIdx {
-			out = append(out, *r)
+			out = append(out, s.records[i])
 		}
 		filtered++
 	}
 	return out, total, filtered
 }
 
+func trimSpaceFast(s string) string {
+	n := len(s)
+	if n == 0 {
+		return s
+	}
+	if s[0] > ' ' && s[0] < utf8.RuneSelf && s[n-1] > ' ' && s[n-1] < utf8.RuneSelf {
+		return s
+	}
+	return strings.TrimSpace(s)
+}
+
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func containsFoldFast(s, lowerNeedle string, needleASCII bool) bool {
+	if len(lowerNeedle) == 0 {
+		return true
+	}
+	if len(s) < len(lowerNeedle) {
+		return false
+	}
+	if !needleASCII {
+		return strings.Contains(strings.ToLower(s), lowerNeedle)
+	}
+	n := len(lowerNeedle)
+	first := lowerNeedle[0]
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		b := s[i]
+		if b >= 'A' && b <= 'Z' {
+			b |= 0x20
+		}
+		if b != first {
+			continue
+		}
+		matched := true
+		for j := 1; j < n; j++ {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c |= 0x20
+			}
+			if c != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
 func matchHistoryDecision(actual, filter string) bool {
-	a := strings.ToLower(strings.TrimSpace(actual))
+	a := trimSpaceFast(actual)
 	switch filter {
 	case "kept_original":
-		return a == "kept_original" || a == "budget_timeout" || a == "bypass" || a == "oversize" || a == "passthrough"
+		switch a {
+		case "kept_original", "budget_timeout", "bypass", "oversize", "passthrough":
+			return true
+		}
+		return strings.EqualFold(a, "kept_original") ||
+			strings.EqualFold(a, "budget_timeout") ||
+			strings.EqualFold(a, "bypass") ||
+			strings.EqualFold(a, "oversize") ||
+			strings.EqualFold(a, "passthrough")
 	case "dry_run":
-		return a == "dry_run" || a == "dry_run_would_adopt"
+		if a == "dry_run" || a == "dry_run_would_adopt" {
+			return true
+		}
+		return strings.EqualFold(a, "dry_run") || strings.EqualFold(a, "dry_run_would_adopt")
 	case "upstream_error":
-		return a == "upstream_error" || a == "canceled"
+		if a == "upstream_error" || a == "canceled" {
+			return true
+		}
+		return strings.EqualFold(a, "upstream_error") || strings.EqualFold(a, "canceled")
 	default:
-		return a == filter
+		return a == filter || strings.EqualFold(a, filter)
 	}
 }
 

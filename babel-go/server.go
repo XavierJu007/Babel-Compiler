@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -349,9 +350,10 @@ func writeJSONWithWeakETag(w http.ResponseWriter, r *http.Request, payload any) 
 }
 
 // writeJSONWithWeakETagAndSnapshotSeq computes the weak ETag from a single JSON marshal
-// of payload (excluding snapshot_seq so unchanged polls still hit HTTP 304) and splices
-// snapshot_seq into the already-marshaled buffer on 200 OK instead of marshaling twice.
-func writeJSONWithWeakETagAndSnapshotSeq(w http.ResponseWriter, r *http.Request, payload map[string]any, snapSeq uint64) {
+// of payload (excluding monotonic snapshot_seq and wall-clock server_time_unix so
+// unchanged polls still hit HTTP 304 across 1-second boundaries) and splices both fields
+// into the already-marshaled buffer on 200 OK instead of marshaling twice.
+func writeJSONWithWeakETagAndSnapshotSeq(w http.ResponseWriter, r *http.Request, payload map[string]any, snapSeq uint64, serverTimeUnix int64) {
 	etagData, err := json.Marshal(payload)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -370,26 +372,27 @@ func writeJSONWithWeakETagAndSnapshotSeq(w http.ResponseWriter, r *http.Request,
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	// Splice "snapshot_seq":N directly into the single marshaled JSON object.
+	// Splice "server_time_unix":T,"snapshot_seq":N directly into the single marshaled JSON object.
 	if len(etagData) >= 2 && etagData[len(etagData)-1] == '}' {
-		seqField := `"snapshot_seq":` + strconv.FormatUint(snapSeq, 10)
+		metaFields := `"server_time_unix":` + strconv.FormatInt(serverTimeUnix, 10) + `,"snapshot_seq":` + strconv.FormatUint(snapSeq, 10)
 		var out []byte
 		if len(etagData) == 2 {
-			out = make([]byte, 0, len(seqField)+3)
+			out = make([]byte, 0, len(metaFields)+3)
 			out = append(out, '{')
-			out = append(out, seqField...)
+			out = append(out, metaFields...)
 			out = append(out, '}', '\n')
 		} else {
-			out = make([]byte, 0, len(etagData)+len(seqField)+2)
+			out = make([]byte, 0, len(etagData)+len(metaFields)+2)
 			out = append(out, etagData[:len(etagData)-1]...)
 			out = append(out, ',')
-			out = append(out, seqField...)
+			out = append(out, metaFields...)
 			out = append(out, '}', '\n')
 		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(out)
 		return
 	}
+	payload["server_time_unix"] = serverTimeUnix
 	payload["snapshot_seq"] = snapSeq
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -405,8 +408,12 @@ func writeJSONWithWeakETagAndSnapshotSeq(w http.ResponseWriter, r *http.Request,
 // writeJSONWithRevisionETag evaluates a lightweight state-revision weak ETag BEFORE running
 // expensive aggregation/query/marshaling work, returning 304 Not Modified immediately when matched (PERF-07).
 func writeJSONWithRevisionETag(w http.ResponseWriter, r *http.Request, revKey string, buildPayload func() (any, error)) {
-	sum := sha256.Sum256([]byte(revKey))
-	etag := fmt.Sprintf(`W/"%x"`, sum[:16])
+	sum := sha256SumString(revKey)
+	var etagBuf [36]byte
+	etagBuf[0], etagBuf[1], etagBuf[2] = 'W', '/', '"'
+	hex.Encode(etagBuf[3:35], sum[:16])
+	etagBuf[35] = '"'
+	etag := string(etagBuf[:])
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("ETag", etag)
@@ -435,6 +442,7 @@ func writeJSONWithRevisionETag(w http.ResponseWriter, r *http.Request, revKey st
 }
 
 func newServerMux() *http.ServeMux {
+	resetConfigCache()
 	mux := http.NewServeMux()
 	for _, path := range posterAssetPaths() {
 		mux.HandleFunc(path, servePosterAsset)
@@ -1184,7 +1192,8 @@ func newServerMux() *http.ServeMux {
 			return
 		}
 
-		if detailID := strings.TrimSpace(r.URL.Query().Get("id")); detailID != "" {
+		q := r.URL.Query()
+		if detailID := strings.TrimSpace(q.Get("id")); detailID != "" {
 			entry, found := findProxyLogByID(detailID)
 			if !found {
 				w.WriteHeader(http.StatusNotFound)
@@ -1195,8 +1204,7 @@ func newServerMux() *http.ServeMux {
 			return
 		}
 
-		effProfile, effUpstream := syncServerCircuitBreakers(loadConfig())
-		q := r.URL.Query()
+		effProfile, effUpstream := syncServerCircuitBreakers(loadConfigHot())
 		summaryMode := strings.EqualFold(strings.TrimSpace(q.Get("view")), "summary")
 		protocolParam := strings.TrimSpace(q.Get("protocol"))
 		filterParam := strings.TrimSpace(q.Get("filter"))
@@ -1234,7 +1242,6 @@ func newServerMux() *http.ServeMux {
 		roiMap, sessionROIMap, ledgerROIMap := buildProxyROISummaries(effProfile)
 		resp := map[string]any{
 			"instance_id":          polView.InstanceID,
-			"server_time_unix":     now.Unix(),
 			"compiler_status":      deriveCompilerStatus(effProfile),
 			"policy_mode":          string(polSnap.ProxyMode),
 			"proxy_mode":           string(polSnap.ProxyMode),
@@ -1278,7 +1285,7 @@ func newServerMux() *http.ServeMux {
 		if pagination != nil {
 			resp["pagination"] = pagination
 		}
-		writeJSONWithWeakETagAndSnapshotSeq(w, r, resp, snapSeq)
+		writeJSONWithWeakETagAndSnapshotSeq(w, r, resp, snapSeq, now.Unix())
 	})
 
 	mux.HandleFunc("/api/history", func(w http.ResponseWriter, r *http.Request) {
@@ -1314,7 +1321,8 @@ func newServerMux() *http.ServeMux {
 			json.NewEncoder(w).Encode(map[string]string{"detail": "仅支持 GET 与 DELETE"})
 			return
 		}
-		if detailID := strings.TrimSpace(r.URL.Query().Get("id")); detailID != "" {
+		q := r.URL.Query()
+		if detailID := strings.TrimSpace(q.Get("id")); detailID != "" {
 			entry, found := findAuditHistoryByID(detailID)
 			if !found {
 				w.WriteHeader(http.StatusNotFound)
@@ -1324,7 +1332,6 @@ func newServerMux() *http.ServeMux {
 			writeJSONWithWeakETag(w, r, map[string]any{"entry": entry})
 			return
 		}
-		q := r.URL.Query()
 		summaryMode := strings.EqualFold(strings.TrimSpace(q.Get("view")), "summary")
 		page := 1
 		if rawPage, err := strconv.Atoi(strings.TrimSpace(q.Get("page"))); err == nil && rawPage > 0 {
@@ -1410,7 +1417,8 @@ func newServerMux() *http.ServeMux {
 			json.NewEncoder(w).Encode(map[string]string{"detail": "仅支持 GET"})
 			return
 		}
-		if reqID := strings.TrimSpace(r.URL.Query().Get("request_id")); reqID != "" {
+		q := r.URL.Query()
+		if reqID := strings.TrimSpace(q.Get("request_id")); reqID != "" {
 			lookup := costLedger.QueryByRequestID(reqID)
 			if !lookup.Found {
 				w.WriteHeader(http.StatusNotFound)
@@ -1420,12 +1428,12 @@ func newServerMux() *http.ServeMux {
 			writeJSONWithWeakETag(w, r, lookup)
 			return
 		}
-		rangeKey := strings.TrimSpace(r.URL.Query().Get("range"))
+		rangeKey := strings.TrimSpace(q.Get("range"))
 		if rangeKey == "" {
 			rangeKey = "24h"
 		}
 		limit := 50
-		if rawLimit, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("limit"))); err == nil && rawLimit > 0 {
+		if rawLimit, err := strconv.Atoi(strings.TrimSpace(q.Get("limit"))); err == nil && rawLimit > 0 {
 			limit = clampInt(rawLimit, 1, 200)
 		}
 		now := time.Now()
@@ -1435,8 +1443,20 @@ func newServerMux() *http.ServeMux {
 			json.NewEncoder(w).Encode(map[string]string{"detail": "range 仅支持 1h / 24h / 7d"})
 			return
 		}
-		revKey := fmt.Sprintf("led|%s|%s|%d|%d|%d|%d",
-			serverInstanceID, rangeKey, limit, winStart, winEnd, costLedger.Revision())
+		var revBuf [128]byte
+		rev := append(revBuf[:0], "led|"...)
+		rev = append(rev, serverInstanceID...)
+		rev = append(rev, '|')
+		rev = append(rev, rangeKey...)
+		rev = append(rev, '|')
+		rev = strconv.AppendInt(rev, int64(limit), 10)
+		rev = append(rev, '|')
+		rev = strconv.AppendInt(rev, winStart, 10)
+		rev = append(rev, '|')
+		rev = strconv.AppendInt(rev, winEnd, 10)
+		rev = append(rev, '|')
+		rev = strconv.AppendUint(rev, costLedger.Revision(), 10)
+		revKey := string(rev)
 		writeJSONWithRevisionETag(w, r, revKey, func() (any, error) {
 			rep, qErr := costLedger.QueryReport(rangeKey, now)
 			if qErr != nil {
@@ -1584,7 +1604,7 @@ func newServerMux() *http.ServeMux {
 		cacheCount := len(diskCache)
 		cacheBytes := diskCacheApproxBytesLocked()
 		cacheMutex.RUnlock()
-		effProfile, effUpstream := syncServerCircuitBreakers(loadConfig())
+		effProfile, effUpstream := syncServerCircuitBreakers(loadConfigHot())
 		now := time.Now()
 		snapSeq := nextServerSnapshotSeq()
 		polView := snapshotRuntimePolicyTransparency(effProfile)
@@ -1930,8 +1950,8 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 			shutdownShadowWarmup()
 			drainAsyncLogRedaction(30 * time.Second)
 			logRedactAsync.Store(prevLogRedactAsync)
-			sharedOutboundTransport.CloseIdleConnections()
-			sharedProxyOutboundTransport.CloseIdleConnections()
+			closeAllOutboundIdleConnections()
+			sharedLocalProbeTransport.CloseIdleConnections()
 			stopCacheFlusher()
 			if startedFlushers {
 				stopSavingsFlusher()

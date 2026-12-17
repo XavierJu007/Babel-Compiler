@@ -4,9 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -89,12 +91,78 @@ type codeTextLine struct {
 	raw   string // text[start:end]
 }
 
-func scanCodeTextLines(text string) []codeTextLine {
+const (
+	maxPooledCodeTextLines     = 4096
+	maxPooledParsedNumberLines = 2048
+)
+
+type codeBlockHasher struct {
+	h   hash.Hash
+	buf []byte
+}
+
+var (
+	codeBlockHasherPool = sync.Pool{
+		New: func() any {
+			return &codeBlockHasher{
+				h:   sha256.New(),
+				buf: make([]byte, 0, 4096),
+			}
+		},
+	}
+	codeTextLinePool       sync.Pool
+	parsedNumberedLinePool sync.Pool
+)
+
+// hashNormalizedCodeLines streams lines separated by '\n' directly into a pooled
+// sha256.Hash using a fixed 4KB scratch buffer, eliminating []byte(strings.Join(...)) copies.
+func hashNormalizedCodeLines(lines []string) [32]byte {
+	ch := codeBlockHasherPool.Get().(*codeBlockHasher)
+	ch.h.Reset()
+	buf := ch.buf[:0]
+	for i, line := range lines {
+		if i > 0 {
+			if len(buf) == cap(buf) {
+				_, _ = ch.h.Write(buf)
+				buf = buf[:0]
+			}
+			buf = append(buf, '\n')
+		}
+		if len(buf)+len(line) > cap(buf) && len(buf) > 0 {
+			_, _ = ch.h.Write(buf)
+			buf = buf[:0]
+		}
+		if len(line) > cap(buf) {
+			for off := 0; off < len(line); {
+				n := copy(buf[:cap(buf)], line[off:])
+				_, _ = ch.h.Write(buf[:n])
+				off += n
+			}
+		} else {
+			buf = append(buf, line...)
+		}
+	}
+	if len(buf) > 0 {
+		_, _ = ch.h.Write(buf)
+	}
+	var sum [32]byte
+	ch.h.Sum(sum[:0])
+	ch.buf = buf[:0]
+	codeBlockHasherPool.Put(ch)
+	return sum
+}
+
+func scanCodeTextLinesInto(text string, dst []codeTextLine) []codeTextLine {
 	if len(text) == 0 {
-		return nil
+		return dst[:0]
 	}
 	est := strings.Count(text, "\n") + 1
-	lines := make([]codeTextLine, 0, est)
+	var lines []codeTextLine
+	if cap(dst) >= est {
+		lines = dst[:0]
+	} else {
+		lines = make([]codeTextLine, 0, est)
+	}
 	pos := 0
 	for pos <= len(text) {
 		relNL := strings.IndexByte(text[pos:], '\n')
@@ -120,6 +188,10 @@ func scanCodeTextLines(text string) []codeTextLine {
 		}
 	}
 	return lines
+}
+
+func scanCodeTextLines(text string) []codeTextLine {
+	return scanCodeTextLinesInto(text, nil)
 }
 
 type gutterStyle uint8
@@ -322,23 +394,34 @@ func stripTrailingLineRange(token string) string {
 	return strings.TrimRight(s, ",;")
 }
 
+func trimLeadingLFold(s string) string {
+	if len(s) > 0 && (s[0] == 'l' || s[0] == 'L') {
+		return s[1:]
+	}
+	return s
+}
+
 func looksLikeLineRangeExpr(s string) bool {
+	s = strings.TrimSpace(s)
 	if s == "" {
 		return false
 	}
-	lower := strings.ToLower(strings.TrimSpace(s))
-	lower = strings.TrimPrefix(lower, "lines ")
-	lower = strings.TrimPrefix(lower, "line ")
-	lower = strings.TrimPrefix(lower, "l")
-	if lower == "" {
+	if hasASCIIPrefixFold(s, "lines ") {
+		s = s[len("lines "):]
+	}
+	if hasASCIIPrefixFold(s, "line ") {
+		s = s[len("line "):]
+	}
+	s = trimLeadingLFold(s)
+	if s == "" {
 		return false
 	}
-	if dash := strings.IndexByte(lower, '-'); dash >= 0 {
-		left := strings.TrimPrefix(strings.TrimSpace(lower[:dash]), "l")
-		right := strings.TrimPrefix(strings.TrimSpace(lower[dash+1:]), "l")
+	if dash := strings.IndexByte(s, '-'); dash >= 0 {
+		left := trimLeadingLFold(strings.TrimSpace(s[:dash]))
+		right := trimLeadingLFold(strings.TrimSpace(s[dash+1:]))
 		return isAllASCIIDigits(left) && isAllASCIIDigits(right)
 	}
-	return isAllASCIIDigits(lower)
+	return isAllASCIIDigits(s)
 }
 
 func looksLikeCodeFilePath(cand string) bool {
@@ -489,7 +572,10 @@ func extractFirstPathCandidate(rest string) string {
 }
 
 func stripUnicodeBanner(trimmed string) (string, bool) {
-	for _, bar := range []string{"──", "══", "━━"} {
+	if len(trimmed) == 0 || trimmed[0] < utf8.RuneSelf {
+		return "", false
+	}
+	for _, bar := range [...]string{"──", "══", "━━"} {
 		if strings.HasPrefix(trimmed, bar) && strings.HasSuffix(trimmed, bar) && len(trimmed) > len(bar)*2 {
 			ch, _ := utf8.DecodeRuneInString(bar)
 			inner := strings.TrimFunc(trimmed, func(r rune) bool { return r == ch })
@@ -559,13 +645,13 @@ func extractCodeHeaderFilePath(line string) (displayPath, normPath string, ok bo
 	}
 	// 2. Banner delimiters: "=== path/to/file.go ===", "--- path/to/file.go ---",
 	//    "── path/to/file.go ──", "══ path/to/file.go ══", "━━ path/to/file.go ━━".
-	for _, delim := range []string{"===", "---"} {
-		if strings.HasPrefix(trimmed, delim) && strings.HasSuffix(trimmed, delim) {
-			inner := strings.Trim(trimmed, string(delim[0]))
-			inner = strings.TrimSpace(inner)
-			if inner != "" {
-				return normalizeCodeFilePath(extractFirstPathCandidate(inner))
-			}
+	if trimmed[0] == '=' && strings.HasPrefix(trimmed, "===") && strings.HasSuffix(trimmed, "===") {
+		if inner := strings.TrimSpace(strings.Trim(trimmed, "=")); inner != "" {
+			return normalizeCodeFilePath(extractFirstPathCandidate(inner))
+		}
+	} else if trimmed[0] == '-' && strings.HasPrefix(trimmed, "---") && strings.HasSuffix(trimmed, "---") {
+		if inner := strings.TrimSpace(strings.Trim(trimmed, "-")); inner != "" {
+			return normalizeCodeFilePath(extractFirstPathCandidate(inner))
 		}
 	}
 	if inner, isUniBanner := stripUnicodeBanner(trimmed); isUniBanner {
@@ -623,15 +709,33 @@ func parseFenceInfoMeta(info string) (lang, displayPath, normPath string) {
 	return lang, "", ""
 }
 
-func isValidDedupBlockBody(normalizedBody string, spanBytes, lineCount int) bool {
-	if lineCount < MinCodeBlockDedupLines || len(normalizedBody) < MinCodeBlockDedupBytes || spanBytes < MinCodeBlockDedupBytes {
-		return false
+func validateDedupBlockLines(lines []string, spanBytes int) (int, bool) {
+	if len(lines) < MinCodeBlockDedupLines || spanBytes < MinCodeBlockDedupBytes {
+		return 0, false
 	}
-	// Never re-extract blocks that already carry Babel dedup/distill markers (idempotent).
-	if strings.Contains(normalizedBody, "[babel-ref:") || strings.Contains(normalizedBody, "[Babel ") {
-		return false
+	normBytes := len(lines) - 1
+	for _, l := range lines {
+		normBytes += len(l)
+		if strings.IndexByte(l, '[') >= 0 && (strings.Contains(l, "[babel-ref:") || strings.Contains(l, "[Babel ")) {
+			return 0, false
+		}
 	}
-	return true
+	if normBytes < MinCodeBlockDedupBytes {
+		return 0, false
+	}
+	return normBytes, true
+}
+
+func joinLinesWithExactCap(lines []string, totalBytes int) string {
+	var b strings.Builder
+	b.Grow(totalBytes)
+	for i, l := range lines {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(l)
+	}
+	return b.String()
 }
 
 // ExtractCodeBlocks deterministically extracts qualifying code/file blocks from a
@@ -647,10 +751,43 @@ func ExtractCodeBlocks(text string) []ExtractedCodeBlock {
 	if len(text) < MinCodeBlockDedupBytes || len(text) > maxCodeBlockScanBytes {
 		return nil
 	}
-	lines := scanCodeTextLines(text)
+	var pooledLinesPtr *[]codeTextLine
+	var linesBuf []codeTextLine
+	if v := codeTextLinePool.Get(); v != nil {
+		pooledLinesPtr = v.(*[]codeTextLine)
+		linesBuf = *pooledLinesPtr
+	}
+	lines := scanCodeTextLinesInto(text, linesBuf)
+	defer func() {
+		clear(lines)
+		if cap(lines) <= maxPooledCodeTextLines {
+			if pooledLinesPtr == nil {
+				pooledLinesPtr = new([]codeTextLine)
+			}
+			*pooledLinesPtr = lines[:0]
+			codeTextLinePool.Put(pooledLinesPtr)
+		}
+	}()
 	if len(lines) < MinCodeBlockDedupLines {
 		return nil
 	}
+
+	var pooledParsedPtr *[]parsedNumberedLine
+	var parsedScratch []parsedNumberedLine
+	if v := parsedNumberedLinePool.Get(); v != nil {
+		pooledParsedPtr = v.(*[]parsedNumberedLine)
+		parsedScratch = (*pooledParsedPtr)[:0]
+	}
+	defer func() {
+		clear(parsedScratch)
+		if cap(parsedScratch) > 0 && cap(parsedScratch) <= maxPooledParsedNumberLines {
+			if pooledParsedPtr == nil {
+				pooledParsedPtr = new([]parsedNumberedLine)
+			}
+			*pooledParsedPtr = parsedScratch[:0]
+			parsedNumberedLinePool.Put(pooledParsedPtr)
+		}
+	}()
 
 	var blocks []ExtractedCodeBlock
 	pendingDisplay := ""
@@ -702,23 +839,27 @@ func ExtractCodeBlocks(text string) []ExtractedCodeBlock {
 				// Check whether all inner lines form a single contiguous line-numbered span
 				// (skipping data/tabular fences like tsv/csv/json/yaml so leading numeric columns stay raw).
 				allNumbered := !isDataFenceLang(lang)
-				var parsedInner []parsedNumberedLine
 				if allNumbered {
-					parsedInner = make([]parsedNumberedLine, 0, innerCount)
+					clear(parsedScratch)
+					if cap(parsedScratch) < innerCount {
+						parsedScratch = make([]parsedNumberedLine, 0, innerCount)
+					} else {
+						parsedScratch = parsedScratch[:0]
+					}
 					for j := i + 1; j < closeIdx; j++ {
 						p, okNum := parseNumberedCodeLine(lines[j].raw)
 						if !okNum {
 							allNumbered = false
 							break
 						}
-						if len(parsedInner) > 0 {
-							prev := parsedInner[len(parsedInner)-1]
+						if len(parsedScratch) > 0 {
+							prev := parsedScratch[len(parsedScratch)-1]
 							if p.style != prev.style || p.lineNo != prev.lineNo+1 {
 								allNumbered = false
 								break
 							}
 						}
-						parsedInner = append(parsedInner, p)
+						parsedScratch = append(parsedScratch, p)
 					}
 				}
 
@@ -726,21 +867,20 @@ func ExtractCodeBlocks(text string) []ExtractedCodeBlock {
 				startLine, endLine := 0, 0
 				gStyle := gutterNone
 				strippedSpace := false
-				if allNumbered && len(parsedInner) == innerCount {
-					bodyLines, strippedSpace = finalizeNumberedCodeLines(parsedInner)
-					gStyle = parsedInner[0].style
-					startLine = parsedInner[0].lineNo
-					endLine = parsedInner[len(parsedInner)-1].lineNo
+				if allNumbered && len(parsedScratch) == innerCount {
+					bodyLines, strippedSpace = finalizeNumberedCodeLines(parsedScratch)
+					gStyle = parsedScratch[0].style
+					startLine = parsedScratch[0].lineNo
+					endLine = parsedScratch[len(parsedScratch)-1].lineNo
 				} else {
 					bodyLines = make([]string, innerCount)
 					for k := 0; k < innerCount; k++ {
 						bodyLines[k] = lines[i+1+k].raw
 					}
 				}
-				body := strings.Join(bodyLines, "\n")
 				startOff := lines[i].start
 				endOff := lines[closeIdx].end
-				if isValidDedupBlockBody(body, endOff-startOff, len(bodyLines)) {
+				if normBytes, valid := validateDedupBlockLines(bodyLines, endOff-startOff); valid {
 					blocks = append(blocks, ExtractedCodeBlock{
 						Kind:             CodeBlockKindFenced,
 						FilePath:         normPath,
@@ -751,9 +891,9 @@ func ExtractCodeBlocks(text string) []ExtractedCodeBlock {
 						LineCount:        len(bodyLines),
 						StartOffset:      startOff,
 						EndOffset:        endOff,
-						NormalizedBody:   body,
+						NormalizedBody:   joinLinesWithExactCap(bodyLines, normBytes),
 						Lines:            bodyLines,
-						Hash:             sha256.Sum256([]byte(body)),
+						Hash:             hashNormalizedCodeLines(bodyLines),
 						gutterStyle:      gStyle,
 						strippedSepSpace: strippedSpace,
 					})
@@ -775,37 +915,48 @@ func ExtractCodeBlocks(text string) []ExtractedCodeBlock {
 
 		// 3. Check contiguous line-numbered code run (Read / cat -n / codegraph_explore).
 		if first, ok := parseNumberedCodeLine(raw); ok {
-			parsedRun := make([]parsedNumberedLine, 1, 16)
-			parsedRun[0] = first
+			clear(parsedScratch)
+			if cap(parsedScratch) < 16 {
+				initCap := len(lines) - i
+				if initCap > 256 {
+					initCap = 256
+				}
+				if initCap < 16 {
+					initCap = 16
+				}
+				parsedScratch = make([]parsedNumberedLine, 0, initCap)
+			} else {
+				parsedScratch = parsedScratch[:0]
+			}
+			parsedScratch = append(parsedScratch, first)
 			j := i + 1
 			for j < len(lines) {
 				next, okNext := parseNumberedCodeLine(lines[j].raw)
-				if !okNext || next.style != first.style || next.lineNo != parsedRun[len(parsedRun)-1].lineNo+1 {
+				if !okNext || next.style != first.style || next.lineNo != parsedScratch[len(parsedScratch)-1].lineNo+1 {
 					break
 				}
-				parsedRun = append(parsedRun, next)
+				parsedScratch = append(parsedScratch, next)
 				j++
 			}
-			if len(parsedRun) >= MinCodeBlockDedupLines {
+			if len(parsedScratch) >= MinCodeBlockDedupLines {
 				displayPath, normPath := attachPending(i)
-				bodyLines, strippedSpace := finalizeNumberedCodeLines(parsedRun)
-				body := strings.Join(bodyLines, "\n")
+				bodyLines, strippedSpace := finalizeNumberedCodeLines(parsedScratch)
 				startOff := lines[i].start
 				endOff := lines[j-1].end
-				if isValidDedupBlockBody(body, endOff-startOff, len(bodyLines)) {
+				if normBytes, valid := validateDedupBlockLines(bodyLines, endOff-startOff); valid {
 					blocks = append(blocks, ExtractedCodeBlock{
 						Kind:             CodeBlockKindNumbered,
 						FilePath:         normPath,
 						DisplayPath:      displayPath,
-						StartLine:        parsedRun[0].lineNo,
-						EndLine:          parsedRun[len(parsedRun)-1].lineNo,
+						StartLine:        parsedScratch[0].lineNo,
+						EndLine:          parsedScratch[len(parsedScratch)-1].lineNo,
 						LineCount:        len(bodyLines),
 						StartOffset:      startOff,
 						EndOffset:        endOff,
-						NormalizedBody:   body,
+						NormalizedBody:   joinLinesWithExactCap(bodyLines, normBytes),
 						Lines:            bodyLines,
-						Hash:             sha256.Sum256([]byte(body)),
-						gutterStyle:      parsedRun[0].style,
+						Hash:             hashNormalizedCodeLines(bodyLines),
+						gutterStyle:      parsedScratch[0].style,
 						strippedSepSpace: strippedSpace,
 					})
 				}

@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"github.com/XavierJu007/Babel-Compiler/internal/telemetry"
 )
 
 func isolateAuditHistoryState(t *testing.T) string {
@@ -862,5 +864,363 @@ func TestAuditHistorySanitizeOversizedSameAsOrigAndNegativeUnixTSLoad(t *testing
 	}
 	if active != 2 {
 		t.Fatalf("expected 2 loaded entries, got %d", active)
+	}
+}
+
+func TestAuditHistoryStreamSaveByteCompatibleAndNoRehashLoad(t *testing.T) {
+	isolateAuditHistoryState(t)
+	now := time.Now().Truncate(time.Second)
+
+	metering := &telemetry.MeteringDetail{
+		OriginalTokens: 300,
+		SentTokens:     180,
+		SavedTokens:    120,
+		Precision:      "mixed",
+	}
+	sharedOrig := "System prompt with <tags> & \"quotes\" and 中文 invariants\nline2"
+	compA := "Compact <tags> & \"quotes\" 中文"
+
+	auditHistory.mu.Lock()
+	for i := 0; i < 4; i++ {
+		ts := now.Add(time.Duration(i) * time.Second)
+		comp := compA
+		if i == 3 {
+			comp = sharedOrig
+		}
+		auditHistory.insertLocked(AuditHistoryEntry{
+			ID:             fmt.Sprintf("stream-%d", i),
+			UnixTS:         ts.Unix(),
+			CreatedAt:      ts.Format(time.RFC3339),
+			Timestamp:      ts.Format("2006-01-02 15:04:05"),
+			Source:         "proxy",
+			Protocol:       "anthropic",
+			Role:           "system",
+			Decision:       "adopted",
+			Strategy:       "llm",
+			Domains:        []string{"coding-agent", "ops"},
+			OriginalTokens: 300,
+			CompiledTokens: 180,
+			SavedTokens:    120,
+			BlockReasons: []telemetry.BlockReason{
+				{Role: "system", Strategy: "llm", ReasonCode: telemetry.ReasonAdoptedLLM, ReasonLabel: "LLM 编译"},
+			},
+			WhyAdopted: []string{"语义等价 <100%> & 校验通过"},
+			Stages: []telemetry.StageTiming{
+				{Name: "compile", Label: "编译", Executed: true, Status: "passed", DurationMs: 12.5},
+			},
+			Metering: metering,
+			Original: sharedOrig,
+			Compiled: comp,
+		}, ts)
+	}
+	// Snapshot expected persistedAuditHistoryFile for strict byte-for-byte comparison.
+	expectedDoc := persistedAuditHistoryFile{
+		SchemaVersion: auditHistorySchemaVersion,
+		Blobs:         make(map[string]string, len(auditHistory.blobs)),
+		Entries:       make([]persistedAuditEntry, 0, len(auditHistory.entries)),
+	}
+	for h, ref := range auditHistory.blobs {
+		if ref != nil && ref.refs > 0 {
+			expectedDoc.Blobs[h] = ref.text
+		}
+	}
+	for i := len(auditHistory.entries) - 1; i >= auditHistory.head; i-- {
+		e := &auditHistory.entries[i]
+		expectedDoc.Entries = append(expectedDoc.Entries, persistedAuditEntry{
+			ID:             e.ID,
+			CreatedAt:      e.CreatedAt,
+			UnixTS:         e.UnixTS,
+			Timestamp:      e.Timestamp,
+			Source:         e.Source,
+			Protocol:       e.Protocol,
+			Role:           e.Role,
+			Decision:       e.Decision,
+			Strategy:       e.Strategy,
+			Domains:        e.Domains,
+			OriginalTokens: e.OriginalTokens,
+			CompiledTokens: e.CompiledTokens,
+			SavedTokens:    e.SavedTokens,
+			OriginalChars:  e.OriginalChars,
+			CompiledChars:  e.CompiledChars,
+			BlockReasons:   e.BlockReasons,
+			WhyAdopted:     e.WhyAdopted,
+			Stages:         e.Stages,
+			Metering:       e.Metering,
+			OrigHash:       e.origHash,
+			CompHash:       e.compHash,
+		})
+	}
+	auditHistory.mu.Unlock()
+
+	wrote, err := saveAuditHistoryErr()
+	if err != nil || !wrote {
+		t.Fatalf("saveAuditHistoryErr: wrote=%v err=%v", wrote, err)
+	}
+	gotBytes, err := os.ReadFile(auditHistoryFilePath())
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	wantBytes, err := json.Marshal(expectedDoc)
+	if err != nil {
+		t.Fatalf("json.Marshal expectedDoc: %v", err)
+	}
+	if !bytes.Equal(gotBytes, wantBytes) {
+		t.Fatalf("streamed audit history JSON differs from json.Marshal:\nGOT:\n%s\nWANT:\n%s", string(gotBytes), string(wantBytes))
+	}
+
+	// Reload and verify blob dedup, refcounts, order, and known-hash interning.
+	auditHistory.mu.Lock()
+	auditHistory.resetLocked()
+	auditHistory.mu.Unlock()
+	loadAuditHistory()
+
+	reloaded, pag, _, storage := queryAuditHistory("all", "all", "all", "all", "", 1, 20, false)
+	if len(reloaded) != 4 || pag["total_entries"].(int) != 4 {
+		t.Fatalf("unexpected reloaded entries=%d pag=%+v", len(reloaded), pag)
+	}
+	if reloaded[0].ID != "stream-3" || reloaded[3].ID != "stream-0" {
+		t.Fatalf("order mismatch after reload: first=%q last=%q", reloaded[0].ID, reloaded[3].ID)
+	}
+	if reloaded[0].Original != sharedOrig || reloaded[0].Compiled != sharedOrig || reloaded[1].Compiled != compA {
+		t.Fatalf("blob text mismatch after reload")
+	}
+	if storage["dedup_saved_bytes"].(int64) <= 0 {
+		t.Fatalf("expected dedup_saved_bytes > 0 after reload, got %+v", storage)
+	}
+
+	// Verify non-SHA256 custom blob key or on-load secret redaction still computes valid SHA-256 hash.
+	tamperedDoc := persistedAuditHistoryFile{
+		SchemaVersion: auditHistorySchemaVersion,
+		Blobs: map[string]string{
+			"legacy-key": "contains secret sk-proj-abcdefghijklmnopqrstuvwxyz123456",
+		},
+		Entries: []persistedAuditEntry{
+			{
+				ID:       "tampered-1",
+				UnixTS:   now.Unix(),
+				Source:   "proxy",
+				Protocol: "openai",
+				Role:     "user",
+				Decision: "adopted",
+				OrigHash: "legacy-key",
+				CompHash: "legacy-key",
+			},
+		},
+	}
+	rawTampered, _ := json.Marshal(tamperedDoc)
+	if err := os.WriteFile(auditHistoryFilePath(), rawTampered, 0600); err != nil {
+		t.Fatal(err)
+	}
+	loadAuditHistory()
+	tampered, ok := findAuditHistoryByID("tampered-1")
+	if !ok || strings.Contains(tampered.Original, "sk-proj-abcdefghijklmnopqrstuvwxyz123456") {
+		t.Fatalf("expected redacted tampered entry, got ok=%v orig=%q", ok, tampered.Original)
+	}
+	auditHistory.mu.RLock()
+	h := auditHistory.entries[0].origHash
+	auditHistory.mu.RUnlock()
+	if !isLowerHexSHA256(h) {
+		t.Fatalf("expected valid SHA-256 hash after non-hex/redacted load, got %q", h)
+	}
+
+	// Verify symlink rejection in readBoundedAuditHistoryFile.
+	target := filepath.Join(t.TempDir(), "real.json")
+	_ = os.WriteFile(target, []byte(`{}`), 0600)
+	linkPath := filepath.Join(t.TempDir(), "link.json")
+	if err := os.Symlink(target, linkPath); err == nil {
+		if _, err := readBoundedAuditHistoryFile(linkPath, 1024); err == nil {
+			t.Fatal("expected readBoundedAuditHistoryFile to reject symlink")
+		}
+	}
+}
+
+func TestAuditHistoryInspectorSharesImmutableSlicesAcrossSiblings(t *testing.T) {
+	isolateAuditHistoryState(t)
+	now := time.Now()
+	ids := make([]string, 20)
+	auditHistory.mu.Lock()
+	for i := range ids {
+		ids[i] = fmt.Sprintf("sib-%02d", i)
+		auditHistory.insertLocked(AuditHistoryEntry{
+			ID:       ids[i],
+			UnixTS:   now.Unix(),
+			Source:   "proxy",
+			Protocol: "anthropic",
+			Role:     "tool",
+			Decision: "adopted",
+			Original: fmt.Sprintf("tool-%d", i),
+			Compiled: fmt.Sprintf("t-%d", i),
+		}, now)
+	}
+	auditHistory.mu.Unlock()
+
+	upd := inspectorUpdatePayload{
+		RequestID:     "req-sib",
+		ClientName:    "Claude Code",
+		UpstreamModel: "claude-sonnet-4-5",
+		Mode:          "live",
+		ReasonCode:    telemetry.ReasonAdoptedCache,
+		ReasonLabel:   "缓存命中",
+		BlockReasons: []telemetry.BlockReason{
+			{Role: "tool", Strategy: "cache", ReasonCode: telemetry.ReasonAdoptedCache, ReasonLabel: "缓存命中"},
+			{Role: "system", Strategy: "local", ReasonCode: telemetry.ReasonAdoptedLocal, ReasonLabel: "本地压缩"},
+		},
+		WhyAdopted: []string{"命中校验缓存"},
+		Stages: []telemetry.StageTiming{
+			{Name: "cache", Label: "缓存", Executed: true, Status: "passed", DurationMs: 0.2},
+		},
+		Metering: &telemetry.MeteringDetail{OriginalTokens: 1000, SentTokens: 600, SavedTokens: 400},
+	}
+
+	updateProxyAuditHistoryInspector(ids, upd)
+
+	// Mutate caller's slices/pointer after update; stored entries must remain completely unaffected.
+	upd.BlockReasons[0].Role = "MUTATED"
+	upd.WhyAdopted[0] = "MUTATED"
+	upd.Stages[0].Status = "MUTATED"
+	upd.Metering.OriginalTokens = 999999
+
+	first, ok := findAuditHistoryByID(ids[0])
+	if !ok {
+		t.Fatal("missing sib-00")
+	}
+	if first.BlockReasons[0].Role != "tool" || first.WhyAdopted[0] != "命中校验缓存" ||
+		first.Stages[0].Status != "passed" || first.Metering.OriginalTokens != 1000 {
+		t.Fatalf("caller mutation leaked into stored audit entry: %+v", first)
+	}
+	if cap(first.BlockReasons) != len(first.BlockReasons) ||
+		cap(first.WhyAdopted) != len(first.WhyAdopted) ||
+		cap(first.Stages) != len(first.Stages) {
+		t.Fatalf("expected capacity clamped to len for immutable sharing")
+	}
+
+	for _, id := range ids[1:] {
+		sib, ok := findAuditHistoryByID(id)
+		if !ok {
+			t.Fatalf("missing %s", id)
+		}
+		if unsafe.SliceData(sib.BlockReasons) != unsafe.SliceData(first.BlockReasons) ||
+			unsafe.SliceData(sib.WhyAdopted) != unsafe.SliceData(first.WhyAdopted) ||
+			unsafe.SliceData(sib.Stages) != unsafe.SliceData(first.Stages) ||
+			sib.Metering != first.Metering {
+			t.Fatalf("expected sibling %s to share cloned immutable slices/metering with sib-00", id)
+		}
+	}
+
+	// Appending to a returned copy's slice must allocate a new backing array and never mutate siblings.
+	_ = append(first.BlockReasons, telemetry.BlockReason{Role: "extra"})
+	second, _ := findAuditHistoryByID(ids[1])
+	if len(second.BlockReasons) != 2 || second.BlockReasons[0].Role != "tool" {
+		t.Fatalf("append on returned entry affected sibling: %+v", second.BlockReasons)
+	}
+}
+
+func TestAuditHistoryQueryPaginationClampingAndProtocolAliases(t *testing.T) {
+	isolateAuditHistoryState(t)
+	now := time.Now()
+
+	// Seed 53 entries: mix of protocol aliases, original casing, and evicted body.
+	protos := []string{"Anthropic", "Claude", "openai-chat", "OPENAI", "openai-responses", "compiler", "Custom-Proto"}
+	auditHistory.mu.Lock()
+	for i := 0; i < 53; i++ {
+		ts := now.Add(-time.Duration(53-i) * time.Second)
+		auditHistory.insertLocked(AuditHistoryEntry{
+			ID:             fmt.Sprintf("pg-%03d", i),
+			UnixTS:         ts.Unix(),
+			Source:         "proxy",
+			Protocol:       protos[i%len(protos)],
+			Role:           "user",
+			Decision:       "adopted",
+			OriginalTokens: 100,
+			CompiledTokens: 60,
+			SavedTokens:    40,
+			BodyEvicted:    i%10 == 0,
+			Original:       fmt.Sprintf("orig-%03d", i),
+			Compiled:       fmt.Sprintf("comp-%03d", i),
+		}, ts)
+	}
+	expectedStorage := auditHistory.storageSnapshotLocked()
+	auditHistory.mu.Unlock()
+
+	// 1. Page 1, 2, 3, and out-of-range page clamping (page=99, page=1<<40, page=0, page=-3).
+	p3, pag3, sum3, stor3 := queryAuditHistory("all", "all", "all", "all", "", 3, 20, true)
+	if len(p3) != 13 || pag3["page"].(int) != 3 || pag3["total_pages"].(int) != 3 || pag3["filtered_total"].(int) != 53 {
+		t.Fatalf("page 3 unexpected: len=%d pag=%+v", len(p3), pag3)
+	}
+	if p3[0].ID != "pg-012" || p3[12].ID != "pg-000" {
+		t.Fatalf("page 3 order unexpected: first=%q last=%q", p3[0].ID, p3[12].ID)
+	}
+	if stor3["logical_bytes"] != expectedStorage["logical_bytes"] ||
+		stor3["unique_bytes"] != expectedStorage["unique_bytes"] ||
+		stor3["dedup_saved_bytes"] != expectedStorage["dedup_saved_bytes"] ||
+		stor3["evicted_bodies"] != expectedStorage["evicted_bodies"] {
+		t.Fatalf("fused storage snapshot mismatch:\ngot:  %+v\nwant: %+v", stor3, expectedStorage)
+	}
+
+	for _, reqPage := range []int{4, 99, 1 << 40} {
+		clamped, pagC, sumC, _ := queryAuditHistory("all", "all", "all", "all", "", reqPage, 20, true)
+		if pagC["page"].(int) != 3 || pagC["total_pages"].(int) != 3 || pagC["filtered_total"].(int) != 53 {
+			t.Fatalf("clamped page=%d unexpected pag=%+v", reqPage, pagC)
+		}
+		if sumC["total"].(int) != sum3["total"].(int) || sumC["saved_tokens"].(int64) != sum3["saved_tokens"].(int64) {
+			t.Fatalf("clamped page=%d summary mismatch: got=%+v want=%+v", reqPage, sumC, sum3)
+		}
+		if len(clamped) != len(p3) {
+			t.Fatalf("clamped page=%d len=%d want %d", reqPage, len(clamped), len(p3))
+		}
+		for i := range p3 {
+			if clamped[i].ID != p3[i].ID {
+				t.Fatalf("clamped page=%d entry[%d]=%q want %q", reqPage, i, clamped[i].ID, p3[i].ID)
+			}
+		}
+	}
+
+	p0, pag0, _, _ := queryAuditHistory("all", "all", "all", "all", "", 0, 20, true)
+	if pag0["page"].(int) != 1 || len(p0) != 20 || p0[0].ID != "pg-052" {
+		t.Fatalf("page=0 clamp mismatch: pag=%+v len=%d", pag0, len(p0))
+	}
+
+	// 2. Protocol alias matching + case-preserving display fields.
+	anthEntries, anthPag, _, _ := queryAuditHistory("all", "all", "ANTHROPIC", "all", "", 1, 50, true)
+	// Indices i%7 == 0 ("Anthropic") or i%7 == 1 ("Claude") in 0..52 => 8 + 8 = 16.
+	if anthPag["filtered_total"].(int) != 16 || len(anthEntries) != 16 {
+		t.Fatalf("anthropic alias filter expected 16, got len=%d pag=%+v", len(anthEntries), anthPag)
+	}
+	sawAnthropicCase, sawClaudeCase := false, false
+	for _, e := range anthEntries {
+		if e.Protocol == "Anthropic" {
+			sawAnthropicCase = true
+		}
+		if e.Protocol == "Claude" {
+			sawClaudeCase = true
+		}
+	}
+	if !sawAnthropicCase || !sawClaudeCase {
+		t.Fatalf("expected original protocol casing preserved (Anthropic=%v, Claude=%v)", sawAnthropicCase, sawClaudeCase)
+	}
+
+	oaiEntries, oaiPag, _, _ := queryAuditHistory("all", "all", "openai", "all", "", 1, 50, true)
+	// Indices i%7 == 2 ("openai-chat") or i%7 == 3 ("OPENAI") in 0..52 => 8 + 8 = 16.
+	if oaiPag["filtered_total"].(int) != 16 || len(oaiEntries) != 16 {
+		t.Fatalf("openai alias filter expected 16, got len=%d pag=%+v", len(oaiEntries), oaiPag)
+	}
+
+	respEntries, respPag, _, _ := queryAuditHistory("all", "all", "responses", "all", "", 1, 50, true)
+	// i%7 == 4 ("openai-responses") in 0..52 => 7 (4,11,18,25,32,39,46).
+	if respPag["filtered_total"].(int) != 7 || len(respEntries) != 7 {
+		t.Fatalf("responses alias filter expected 7, got len=%d pag=%+v", len(respEntries), respPag)
+	}
+
+	customEntries, customPag, _, _ := queryAuditHistory("all", "all", "custom-proto", "all", "", 99, 5, true)
+	// i%7 == 6 ("Custom-Proto") in 0..52 => 7 (6,13,20,27,34,41,48) -> clamped page 2 has 2 oldest (pg-013, pg-006).
+	if customPag["filtered_total"].(int) != 7 || customPag["page"].(int) != 2 || len(customEntries) != 2 ||
+		customEntries[0].ID != "pg-013" || customEntries[1].ID != "pg-006" || customEntries[0].Protocol != "Custom-Proto" {
+		t.Fatalf("custom-proto clamped query mismatch: pag=%+v entries=%+v", customPag, customEntries)
+	}
+
+	// 3. Zero matches with page > 1 returns empty slice, page=1, total_pages=1.
+	emptyEntries, emptyPag, _, _ := queryAuditHistory("all", "all", "nonexistent", "all", "", 5, 20, true)
+	if len(emptyEntries) != 0 || emptyPag["page"].(int) != 1 || emptyPag["total_pages"].(int) != 1 || emptyPag["filtered_total"].(int) != 0 {
+		t.Fatalf("zero-match query mismatch: len=%d pag=%+v", len(emptyEntries), emptyPag)
 	}
 }

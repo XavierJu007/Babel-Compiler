@@ -1,12 +1,23 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
 	"math/rand"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 	"unsafe"
+
+	"github.com/XavierJu007/Babel-Compiler/internal/protocol"
+	"github.com/XavierJu007/Babel-Compiler/internal/telemetry"
 )
 
 func isolateProxyLogsBenchState(b *testing.B) {
@@ -550,5 +561,547 @@ func TestProxyLogsQuerySecretPrecheckParityAndZeroAlloc(t *testing.T) {
 		if got, want := redactURLQuerySecretFast(c), redactURLQuerySecret(c); got != want {
 			t.Fatalf("case[%d] parity mismatch for %q:\n got:  %q\n want: %q", i, c, got, want)
 		}
+	}
+}
+
+func TestProxyLogsRingPrependOrderingEvictionAndHygiene(t *testing.T) {
+	isolateProxyState(t)
+
+	logsMutex.Lock()
+	prevMax := proxyLogsMaxEntries
+	proxyLogsMaxEntries = 20
+	logsMutex.Unlock()
+	t.Cleanup(func() {
+		logsMutex.Lock()
+		proxyLogsMaxEntries = prevMax
+		logsMutex.Unlock()
+	})
+
+	// Insert >3x maxEntries to cross both geometric growth and wrap/shift boundaries.
+	const total = 75
+	for i := 0; i < total; i++ {
+		insertProxyLog(ProxyLog{
+			ID:       fmt.Sprintf("ring-%03d", i),
+			Protocol: "openai",
+			Role:     "user",
+			Decision: "kept_original",
+			Original: fmt.Sprintf("unique-body-%03d", i),
+			Compiled: fmt.Sprintf("unique-body-%03d", i),
+		})
+	}
+
+	logsMutex.RLock()
+	if len(proxyLogs) != 20 {
+		logsMutex.RUnlock()
+		t.Fatalf("expected 20 retained logs, got %d", len(proxyLogs))
+	}
+	for i := 0; i < 20; i++ {
+		wantID := fmt.Sprintf("ring-%03d", total-1-i)
+		if proxyLogs[i].ID != wantID {
+			logsMutex.RUnlock()
+			t.Fatalf("proxyLogs[%d].ID = %q; want %q", i, proxyLogs[i].ID, wantID)
+		}
+	}
+	if len(proxyLogTextPool) != 20 {
+		logsMutex.RUnlock()
+		t.Fatalf("expected 20 unique interned bodies after eviction, got %d", len(proxyLogTextPool))
+	}
+	// Detachment safety: saving oldLogs then setting proxyLogs=nil must not alias new inserts.
+	savedSnapshot := proxyLogs
+	savedFirstID := savedSnapshot[0].ID
+	logsMutex.RUnlock()
+
+	logsMutex.Lock()
+	proxyLogs = nil
+	logsMutex.Unlock()
+
+	insertProxyLog(ProxyLog{
+		ID:       "detached-new",
+		Protocol: "openai",
+		Role:     "user",
+		Decision: "kept_original",
+		Original: "brand-new",
+		Compiled: "brand-new",
+	})
+	if savedSnapshot[0].ID != savedFirstID {
+		t.Fatalf("saved oldLogs snapshot was mutated by detached insert: got %q want %q", savedSnapshot[0].ID, savedFirstID)
+	}
+
+	// Hygiene bug #1: clearProxyLogs must also clear pendingLogInspectors & pendingLogInspectorOrder.
+	clearProxyLogs()
+	enrichProxyLogsInspector([]string{"not-yet-landed-1", "not-yet-landed-2"}, inspectorUpdatePayload{
+		RequestID: "req-pending",
+		Mode:      "live",
+	})
+	logsMutex.RLock()
+	beforePending := len(pendingLogInspectors)
+	beforeOrder := len(pendingLogInspectorOrder)
+	logsMutex.RUnlock()
+	if beforePending != 2 || beforeOrder != 2 {
+		t.Fatalf("expected 2 stashed pending inspectors, got map=%d order=%d", beforePending, beforeOrder)
+	}
+	clearProxyLogs()
+	logsMutex.RLock()
+	afterPending := len(pendingLogInspectors)
+	afterOrder := len(pendingLogInspectorOrder)
+	afterPool := len(proxyLogTextPool)
+	logsMutex.RUnlock()
+	if afterPending != 0 || afterOrder != 0 || afterPool != 0 {
+		t.Fatalf("clearProxyLogs left stale state: pending=%d order=%d pool=%d", afterPending, afterOrder, afterPool)
+	}
+
+	// Hygiene bug #2: stashPendingLogUpdate must zero popped string slot in backing array.
+	m := make(map[string]int, maxPendingLogOutcomes)
+	var order []string
+	for i := 0; i < maxPendingLogOutcomes; i++ {
+		stashPendingLogUpdate(m, &order, fmt.Sprintf("k-%d", i), i)
+	}
+	backing := order[:cap(order)]
+	stashPendingLogUpdate(m, &order, "k-overflow", maxPendingLogOutcomes)
+	if backing[0] != "" {
+		t.Fatalf("expected popped order slot to be zeroed, got %q", backing[0])
+	}
+}
+
+func TestProxyLogsSharedInspectorImmutableSlices(t *testing.T) {
+	isolateProxyState(t)
+
+	const blocks = 32
+	ids := make([]string, 0, blocks)
+	for i := 0; i < blocks; i++ {
+		id := fmt.Sprintf("shared-insp-%02d", i)
+		ids = append(ids, id)
+		insertProxyLog(ProxyLog{
+			ID:       id,
+			Protocol: "openai",
+			Role:     fmt.Sprintf("tool:t%d", i),
+			Decision: "local_fast",
+			Original: fmt.Sprintf("orig-%d", i),
+			Compiled: fmt.Sprintf("comp-%d", i),
+		})
+	}
+
+	upd := inspectorUpdatePayload{
+		RequestID:     "req-shared-1",
+		ClientName:    "Codex",
+		UpstreamModel: "gpt-4o-mini",
+		Mode:          "live",
+		ReasonCode:    telemetry.ReasonAdoptedLocal,
+		ReasonLabel:   "本地无损",
+		BlockReasons:  []telemetry.BlockReason{{Role: "tools", Strategy: "local_tool_schema", ReasonCode: telemetry.ReasonAdoptedLocal}},
+		WhyAdopted:    []string{"local fast path"},
+		Stages:        []telemetry.StageTiming{{Name: "local_compress", Executed: true, Status: "passed"}},
+		Metering:      &telemetry.MeteringDetail{OriginalTokens: 500, SentTokens: 300, SavedTokens: 200},
+	}
+	enrichProxyLogsInspector(ids, upd)
+
+	// Mutate caller's original slices/struct to prove detachment.
+	upd.BlockReasons[0].Role = "MUTATED"
+	upd.WhyAdopted[0] = "MUTATED"
+	upd.Stages[0].Status = "MUTATED"
+	upd.Metering.OriginalTokens = 99999
+
+	logsMutex.RLock()
+	defer logsMutex.RUnlock()
+	if len(proxyLogs) < blocks {
+		t.Fatalf("expected at least %d logs, got %d", blocks, len(proxyLogs))
+	}
+	first := proxyLogs[0]
+	last := proxyLogs[blocks-1]
+	if first.BlockReasons[0].Role != "tools" || first.WhyAdopted[0] != "local fast path" || first.Stages[0].Status != "passed" || first.Metering.OriginalTokens != 500 {
+		t.Fatalf("caller mutation leaked into stored ProxyLog: %+v", first)
+	}
+	if &first.BlockReasons[0] != &last.BlockReasons[0] || cap(first.BlockReasons) != len(first.BlockReasons) {
+		t.Fatalf("expected immutable shared exact-cap BlockReasons across sibling blocks")
+	}
+	if &first.Stages[0] != &last.Stages[0] || cap(first.Stages) != len(first.Stages) {
+		t.Fatalf("expected immutable shared exact-cap Stages across sibling blocks")
+	}
+	if &first.WhyAdopted[0] != &last.WhyAdopted[0] || cap(first.WhyAdopted) != len(first.WhyAdopted) {
+		t.Fatalf("expected immutable shared exact-cap WhyAdopted across sibling blocks")
+	}
+	if first.Metering != last.Metering {
+		t.Fatalf("expected shared immutable Metering pointer across sibling blocks")
+	}
+}
+
+func TestDialectsIsEnglishOnlySourceASCIIFastPathParity(t *testing.T) {
+	ref := func(text string) bool {
+		hasASCIIAlpha := false
+		for _, r := range text {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+				hasASCIIAlpha = true
+			}
+			if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
+				return false
+			}
+		}
+		return hasASCIIAlpha
+	}
+	cases := []string{
+		"",
+		"1234567890 !@#$%^&*()",
+		"Pure English prompt with numbers 42 and symbols -> <= >=.",
+		"Café résumé naïve — Latin accents with ASCII alpha",
+		"éèêë",
+		"Hello 世界",
+		"English with ひらがな",
+		"English with カタカナ",
+		"English with 한글",
+		"🚀🔥✨ only emojis",
+		"🚀 English with emojis 🔥",
+		"invalid utf8 \xff\xfe bytes with ASCII",
+		"\xff\xfe\xfd",
+		buildRealCodingAgentSystemPrompt(),
+	}
+	for i, s := range cases {
+		if got, want := isEnglishOnlySource(s), ref(s); got != want {
+			t.Fatalf("case[%d] %q: got=%v want=%v", i, s, got, want)
+		}
+	}
+}
+
+func TestConfigLoadHotTTLAndImmediateInvalidation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("BABEL_CONFIG", "")
+	setConfigPathOverride("")
+	resetConfigCache()
+	t.Cleanup(func() {
+		setConfigPathOverride("")
+		resetConfigCache()
+	})
+
+	cfgPath := filepath.Join(home, ".babel_config.json")
+	if err := writeConfigFile(Config{
+		ActiveProfile: "main",
+		Profiles: map[string]Profile{
+			"main": {Name: "main", Model: "model-v1"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadConfigHot().Profiles["main"].Model; got != "model-v1" {
+		t.Fatalf("initial loadConfigHot model=%q; want model-v1", got)
+	}
+
+	// 1. writeConfigFile must invalidate immediately (<250ms).
+	if err := writeConfigFile(Config{
+		ActiveProfile: "main",
+		Profiles: map[string]Profile{
+			"main": {Name: "main", Model: "model-v2"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadConfigHot().Profiles["main"].Model; got != "model-v2" {
+		t.Fatalf("after writeConfigFile loadConfigHot model=%q; want model-v2", got)
+	}
+
+	// 2. setConfigPathOverride must invalidate immediately.
+	altPath := filepath.Join(home, "alt.json")
+	if err := os.WriteFile(altPath, []byte(`{"active_profile":"alt","profiles":{"alt":{"name":"alt","model":"model-alt"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	setConfigPathOverride(altPath)
+	if got := loadConfigHot().Profiles["alt"].Model; got != "model-alt" {
+		t.Fatalf("after setConfigPathOverride loadConfigHot model=%q; want model-alt", got)
+	}
+	setConfigPathOverride("")
+	if got := loadConfigHot().Profiles["main"].Model; got != "model-v2" {
+		t.Fatalf("after clearing override loadConfigHot model=%q; want model-v2", got)
+	}
+
+	// 3. External disk edit is served from TTL cache briefly, then picked up after TTL or resetConfigCache.
+	if err := os.WriteFile(cfgPath, []byte(`{"active_profile":"main","profiles":{"main":{"name":"main","model":"model-v3-external"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Exact loadConfig() still sees external disk edit immediately.
+	if got := loadConfig().Profiles["main"].Model; got != "model-v3-external" {
+		t.Fatalf("loadConfig() did not immediately see external disk edit, got %q", got)
+	}
+	// After another external edit, resetConfigCache forces loadConfigHot() to reload immediately.
+	if err := os.WriteFile(cfgPath, []byte(`{"active_profile":"main","profiles":{"main":{"name":"main","model":"model-v4-reset"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	resetConfigCache()
+	if got := loadConfigHot().Profiles["main"].Model; got != "model-v4-reset" {
+		t.Fatalf("after resetConfigCache loadConfigHot model=%q; want model-v4-reset", got)
+	}
+}
+
+func TestOpenAISSEHintSinglePassDifferentialParity(t *testing.T) {
+	ref := func(b []byte) bool {
+		return bytes.Contains(b, []byte(`"error"`)) ||
+			bytes.Contains(b, []byte(`"response.failed"`)) ||
+			bytes.Contains(b, []byte(`"response.incomplete"`)) ||
+			bytes.Contains(b, []byte("finish_reason")) ||
+			bytes.Contains(b, []byte("prompt_tokens"))
+	}
+	fixed := []string{
+		"",
+		`"error"`,
+		`x"error"`,
+		`"error"x`,
+		`"erro"`,
+		`error"`,
+		`finish_reason`,
+		`xfinish_reason`,
+		`finish_reasonx`,
+		`finish_reaso`,
+		`prompt_tokens`,
+		`prompt_token`,
+		`"response.failed"`,
+		`"response.incomplete"`,
+		`"response.fail"`,
+		`"response.completed"`,
+		`{"id":"c1","choices":[{"index":0,"delta":{"content":"chunk with r . _ quotes \"e"}}]}`,
+		`{"choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":42}}`,
+	}
+	for _, s := range fixed {
+		b := []byte(s)
+		if got, want := hasOpenAISSEInterestingHint(b), ref(b); got != want {
+			t.Fatalf("hint mismatch for %q: got=%v want=%v", s, got, want)
+		}
+	}
+	rng := rand.New(rand.NewSource(20261217))
+	frags := []string{`"`, `e`, `r`, `o`, `_`, `.`, `f`, `p`, `"error"`, `finish_reason`, `prompt_tokens`, `"response.`, `failed"`, `incomplete"`, `delta`, `content`, ` `, `{`, `}`}
+	for iter := 0; iter < 500; iter++ {
+		var buf bytes.Buffer
+		parts := 1 + rng.Intn(12)
+		for k := 0; k < parts; k++ {
+			buf.WriteString(frags[rng.Intn(len(frags))])
+		}
+		b := buf.Bytes()
+		if got, want := hasOpenAISSEInterestingHint(b), ref(b); got != want {
+			t.Fatalf("random hint mismatch for %q: got=%v want=%v", string(b), got, want)
+		}
+	}
+	// Verify Unicode whitespace around [DONE] still matches terminal identically.
+	s := newOpenAISSEUsageSampler()
+	s.Write([]byte("data: \u00a0[DONE]\u00a0\n\n"))
+	if !s.IsComplete() {
+		t.Fatal("expected NBSP-padded [DONE] to be recognized as terminal")
+	}
+}
+
+func TestPassthroughFastPathMalformedJSONAndMultiProtocolParity(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+
+	// 1. Differential parity of inspectPassthroughPayload across all 4 protocols (incl. reversed keys).
+	protoCases := []struct {
+		name  string
+		proto string
+		kind  protocol.Kind
+		path  string
+		body  string
+	}{
+		{
+			name:  "openai_chat_reversed_keys",
+			proto: "openai",
+			kind:  protocol.KindOpenAI,
+			path:  "/v1/chat/completions",
+			body:  `{"stream":true,"messages":[{"content":"sys prompt","role":"system"},{"content":[{"text":"hello user","type":"text"}],"role":"user"},{"content":"tool out","role":"tool"}],"model":"gpt-4o"}`,
+		},
+		{
+			name:  "openai_responses",
+			proto: "openai",
+			kind:  protocol.KindResponses,
+			path:  "/v1/responses",
+			body:  `{"model":"o3","instructions":"be terse","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"ping"}]},{"type":"function_call_output","output":"result-body"}]}`,
+		},
+		{
+			name:  "anthropic_mixed",
+			proto: "anthropic",
+			kind:  protocol.KindAnthropic,
+			path:  "/v1/messages",
+			body:  `{"model":"claude-sonnet-4-5","system":[{"type":"text","text":"sys rules"}],"messages":[{"content":[{"type":"text","text":"hi"},{"type":"tool_result","content":"tr-out"}],"role":"user"}]}`,
+		},
+		{
+			name:  "gemini_generate_stream",
+			proto: "gemini",
+			kind:  protocol.KindGemini,
+			path:  "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+			body:  `{"systemInstruction":{"parts":[{"text":"sys g"}]},"contents":[{"role":"user","parts":[{"text":"hi g"},{"text":"secret thought","thought":true}]}]}`,
+		},
+	}
+	for _, tc := range protoCases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(tc.body)
+			payload, err := decodeProxyPayload(raw)
+			if err != nil {
+				t.Fatalf("decodeProxyPayload: %v", err)
+			}
+			wantRole, wantSnap := extractProxyPromptSnapshot(tc.proto, payload)
+			wantModel := protocol.For(tc.kind).ExtractModel(payload, tc.path)
+			wantStream, _ := payload["stream"].(bool)
+			if !wantStream && isGeminiStreamGeneratePath(tc.path) {
+				wantStream = true
+			}
+			got, ok := inspectPassthroughPayload(context.Background(), raw, tc.proto, tc.kind, tc.path, "o200k_base")
+			if !ok {
+				t.Fatalf("inspectPassthroughPayload returned ok=false")
+			}
+			if got.upstreamModel != wantModel || got.isStream != wantStream || got.snapRole != wantRole || got.snapText != wantSnap {
+				t.Fatalf("parity mismatch:\n got:  model=%q stream=%v role=%q snap=%q\n want: model=%q stream=%v role=%q snap=%q",
+					got.upstreamModel, got.isStream, got.snapRole, got.snapText,
+					wantModel, wantStream, wantRole, wantSnap)
+			}
+		})
+	}
+
+	// 2. Malformed JSON in passthrough mode MUST still return HTTP 400 (and never forward upstream).
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":321}}\n\ndata: [DONE]\n\n"))
+	}))
+	defer upstream.Close()
+	if err := writeConfigFile(Config{
+		ActiveProfile: "main",
+		Profiles: map[string]Profile{
+			"main": {Name: "main", UpstreamOpenAI: upstream.URL + "/v1", TokenEncoding: "o200k_base"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ptMode := "passthrough"
+	_ = updateProxyPolicy(proxyPolicyPatch{ProxyMode: &ptMode})
+	mux := newServerMux()
+
+	for _, bad := range []string{"", "{", "[1,2,3]", `{"model":"gpt-4o"} trailing`, `{"model":bad}`} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(bad))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer sk-test")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("passthrough malformed JSON %q returned status=%d; want 400", bad, rec.Code)
+		}
+	}
+
+	// 3. Large (>64KB) streaming passthrough request preserves X-Babel-Status, upstreamModel, and SSE usage capture.
+	largeRaw, _ := json.Marshal(map[string]any{
+		"model":  "gpt-4o-large-sse",
+		"stream": true,
+		"messages": []map[string]any{
+			{"role": "system", "content": strings.Repeat("Large passthrough system block. ", 2500)},
+			{"role": "user", "content": "ok"},
+		},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(largeRaw))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer sk-test")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Babel-Status") != "passthrough" {
+		t.Fatalf("large SSE passthrough failed: code=%d status=%q", rec.Code, rec.Header().Get("X-Babel-Status"))
+	}
+	lookup := costLedger.QueryByRequestID(rec.Header().Get("X-Babel-Request-Id"))
+	if !lookup.Found || lookup.Entry == nil || lookup.Entry.UpstreamModel != "gpt-4o-large-sse" || lookup.Entry.OriginalTokens != 321 || lookup.Entry.SentTokens != 321 || !lookup.Entry.ExactMetering {
+		t.Fatalf("large SSE passthrough telemetry mismatch: %+v", lookup.Entry)
+	}
+
+	// 4. Transport idle-connection shutdown helper closes custom-timeout and local probe transports cleanly.
+	_ = proxyOutboundTransportForTimeout(3 * time.Second)
+	closeAllOutboundIdleConnections()
+	sharedLocalProbeTransport.CloseIdleConnections()
+}
+
+func TestLogsWeakETagStableAcrossServerTimeUnixAndSnapshotSeq(t *testing.T) {
+	// 1. Direct helper test: advancing server_time_unix & snapshot_seq must keep ETag
+	// identical and return HTTP 304 on matching If-None-Match while 200 OK splices both.
+	basePayload := func() map[string]any {
+		return map[string]any{
+			"instance_id": "inst-etag-test",
+			"logs":        []ProxyLog{},
+		}
+	}
+
+	req1 := httptest.NewRequest(http.MethodGet, "/api/logs", nil)
+	rec1 := httptest.NewRecorder()
+	writeJSONWithWeakETagAndSnapshotSeq(rec1, req1, basePayload(), 10, 1700000001)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first call status=%d; want 200", rec1.Code)
+	}
+	etag1 := rec1.Header().Get("ETag")
+	if !strings.HasPrefix(etag1, `W/"`) {
+		t.Fatalf("expected weak ETag, got %q", etag1)
+	}
+	var doc1 struct {
+		InstanceID     string `json:"instance_id"`
+		ServerTimeUnix int64  `json:"server_time_unix"`
+		SnapshotSeq    uint64 `json:"snapshot_seq"`
+	}
+	if err := json.Unmarshal(rec1.Body.Bytes(), &doc1); err != nil {
+		t.Fatalf("unmarshal 1: %v body=%s", err, rec1.Body.String())
+	}
+	if doc1.InstanceID != "inst-etag-test" || doc1.ServerTimeUnix != 1700000001 || doc1.SnapshotSeq != 10 {
+		t.Fatalf("unexpected doc1: %+v", doc1)
+	}
+
+	// Conditional GET after +65s wall-clock jump and higher snapshot_seq MUST return 304 with same ETag.
+	req304 := httptest.NewRequest(http.MethodGet, "/api/logs", nil)
+	req304.Header.Set("If-None-Match", etag1)
+	rec304 := httptest.NewRecorder()
+	writeJSONWithWeakETagAndSnapshotSeq(rec304, req304, basePayload(), 11, 1700000066)
+	if rec304.Code != http.StatusNotModified || rec304.Body.Len() != 0 || rec304.Header().Get("ETag") != etag1 {
+		t.Fatalf("expected 304 with identical ETag across server_time_unix jump: code=%d bodyLen=%d etag=%q want=%q",
+			rec304.Code, rec304.Body.Len(), rec304.Header().Get("ETag"), etag1)
+	}
+
+	// Unconditional GET after +65s wall-clock jump MUST return 200 with updated server_time_unix & snapshot_seq and identical ETag.
+	req2 := httptest.NewRequest(http.MethodGet, "/api/logs", nil)
+	rec2 := httptest.NewRecorder()
+	writeJSONWithWeakETagAndSnapshotSeq(rec2, req2, basePayload(), 12, 1700000067)
+	if rec2.Code != http.StatusOK || rec2.Header().Get("ETag") != etag1 {
+		t.Fatalf("expected 200 with identical ETag: code=%d etag=%q want=%q", rec2.Code, rec2.Header().Get("ETag"), etag1)
+	}
+	var doc2 struct {
+		ServerTimeUnix int64  `json:"server_time_unix"`
+		SnapshotSeq    uint64 `json:"snapshot_seq"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &doc2); err != nil {
+		t.Fatalf("unmarshal 2: %v body=%s", err, rec2.Body.String())
+	}
+	if doc2.ServerTimeUnix != 1700000067 || doc2.SnapshotSeq != 12 {
+		t.Fatalf("expected updated server_time_unix=1700000067 & snapshot_seq=12, got %+v", doc2)
+	}
+
+	// Empty payload object edge case must also splice valid JSON cleanly.
+	recEmpty := httptest.NewRecorder()
+	writeJSONWithWeakETagAndSnapshotSeq(recEmpty, httptest.NewRequest(http.MethodGet, "/api/logs", nil), map[string]any{}, 13, 1700000068)
+	var docEmpty struct {
+		ServerTimeUnix int64  `json:"server_time_unix"`
+		SnapshotSeq    uint64 `json:"snapshot_seq"`
+	}
+	if err := json.Unmarshal(recEmpty.Body.Bytes(), &docEmpty); err != nil || docEmpty.ServerTimeUnix != 1700000068 || docEmpty.SnapshotSeq != 13 {
+		t.Fatalf("empty object splice failed: err=%v doc=%+v body=%s", err, docEmpty, recEmpty.Body.String())
+	}
+
+	// 2. End-to-end GET /api/logs?view=summary&page=1&page_size=20 includes server_time_unix & snapshot_seq and honors 304.
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	mux := newServerMux()
+	rA := httptest.NewRequest(http.MethodGet, "/api/logs?view=summary&page=1&page_size=20", nil)
+	wA := httptest.NewRecorder()
+	mux.ServeHTTP(wA, rA)
+	if wA.Code != http.StatusOK {
+		t.Fatalf("GET /api/logs status=%d body=%s", wA.Code, wA.Body.String())
+	}
+	var logsDoc struct {
+		ServerTimeUnix int64  `json:"server_time_unix"`
+		SnapshotSeq    uint64 `json:"snapshot_seq"`
+	}
+	if err := json.Unmarshal(wA.Body.Bytes(), &logsDoc); err != nil || logsDoc.ServerTimeUnix <= 0 || logsDoc.SnapshotSeq == 0 {
+		t.Fatalf("GET /api/logs missing server_time_unix/snapshot_seq: err=%v doc=%+v", err, logsDoc)
+	}
+	rB := httptest.NewRequest(http.MethodGet, "/api/logs?view=summary&page=1&page_size=20", nil)
+	rB.Header.Set("If-None-Match", wA.Header().Get("ETag"))
+	wB := httptest.NewRecorder()
+	mux.ServeHTTP(wB, rB)
+	if wB.Code != http.StatusNotModified || wB.Body.Len() != 0 {
+		t.Fatalf("conditional GET /api/logs status=%d bodyLen=%d; want 304 empty", wB.Code, wB.Body.Len())
 	}
 }

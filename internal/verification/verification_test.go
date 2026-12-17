@@ -2,7 +2,13 @@ package verification
 
 import (
 	"context"
+	"math/rand"
+	"reflect"
+	"regexp"
+	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 )
 
 type stubCaller struct {
@@ -179,5 +185,285 @@ func TestSprint3StrictTechnicalLiteralsAndURLPunctuation(t *testing.T) {
 				t.Fatalf("expected literal guard pass for %s, got issues=%v\norig=%q\ncomp=%q", tc.name, issues, tc.orig, tc.comp)
 			}
 		})
+	}
+}
+
+func TestQuotedTextsDifferentialEquivalence(t *testing.T) {
+	origRE := regexp.MustCompile(`"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|“[^”\r\n]*”|‘[^’\r\n]*’|「[^」\r\n]*」|『[^』\r\n]*』`)
+	refQuoted := func(s string) []quotedText {
+		if !strings.ContainsAny(s, "\"'“‘「『") {
+			return nil
+		}
+		var result []quotedText
+		for offset := 0; offset < len(s); {
+			loc := origRE.FindStringIndex(s[offset:])
+			if loc == nil {
+				break
+			}
+			start, end := offset+loc[0], offset+loc[1]
+			raw := s[start:end]
+			offset = end
+			if raw[0] == '\'' && (start > 0 && isASCIIIdentifier(s[start-1]) || end < len(s) && isASCIIIdentifier(s[end])) {
+				offset = start + 1
+				continue
+			}
+			_, left := utf8.DecodeRuneInString(raw)
+			_, right := utf8.DecodeLastRuneInString(raw)
+			result = append(result, quotedText{start, end, raw, raw[left : len(raw)-right]})
+		}
+		return result
+	}
+
+	cases := []string{
+		"",
+		`"`,
+		`'`,
+		`""`,
+		`''`,
+		`“”`,
+		`‘’`,
+		`「」`,
+		`『』`,
+		`plain text with no quotes at all`,
+		`don't translate "exact value" or 'literal'`,
+		`don't say 'hello'`,
+		`don't "say" 'hello'`,
+		`it's a 'test's and users' 'ok'`,
+		`don''t break 'real'`,
+		`a'b "hello" c'`,
+		`"a\"b" "a\\\"b" "a\\\\" 'a\'b' 'a\\'`,
+		`"unclosed 'real' bar`,
+		`'unclosed "real" bar`,
+		`“unclosed "real" bar`,
+		`「unclosed 『real』 bar`,
+		"\"a\\\"b\\\n\"ok\"",
+		"\"a\\\"b\\\"\n\"ok\"",
+		"\"a\\\\\\\n\"ok\"",
+		"\"multi\nline\" 'multi\rline' “multi\nline” 「multi\rline」",
+		`“中文” ‘单引’ 「书名」 『双书名』`,
+		`“a\"b” —破折号— •列表• “真引号”`,
+		"\"a\\中b\" 'x\\日本語'",
+		"\"\\xE2\"ok\"",
+		"\xe2\"ok\" \xe3'ok' \"a\\\xe4\" \xe2\x80\"hi\"",
+		strings.Repeat(`\"`, 200) + ` 'real'`,
+		strings.Repeat(`\'`, 200) + ` "real"`,
+		strings.Repeat(`“`, 100) + `「real」`,
+	}
+
+	for i, s := range cases {
+		got := quotedTexts(s)
+		want := refQuoted(s)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("case %d mismatch for %q:\ngot  = %#v\nwant = %#v", i, s, got, want)
+		}
+	}
+
+	// Deterministic differential fuzz over 2,000 mixed ASCII/CJK/escape/apostrophe strings.
+	tokens := []string{
+		`"`, `'`, `\`, `\n`, "\n", "\r", `a`, `1`, `_`, ` `, `don't`,
+		`“`, `”`, `‘`, `’`, `「`, `」`, `『`, `』`, `—`, `中`, "\xe2", "\xe3", "\x80",
+	}
+	rng := rand.New(rand.NewSource(42))
+	for i := 0; i < 2000; i++ {
+		n := rng.Intn(40)
+		var b strings.Builder
+		for j := 0; j < n; j++ {
+			b.WriteString(tokens[rng.Intn(len(tokens))])
+		}
+		s := b.String()
+		got := quotedTexts(s)
+		want := refQuoted(s)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("fuzz %d mismatch for %q:\ngot  = %#v\nwant = %#v", i, s, got, want)
+		}
+	}
+}
+
+func hasAnyNonASCIIByte(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return true
+		}
+	}
+	return false
+}
+
+func TestOutlineMatchersDifferentialEquivalence(t *testing.T) {
+	origRefRE := regexp.MustCompile(`(?i)\b(?:step|section|chapter|item|rule|clause|paragraph|point)\s+(?:no\.?\s*)?[0-9]+|第\s*[0-9一二三四五六七八九十百零〇]+\s*(?:步|章|节|条|项|段|句|部分)|(?:步骤|章节|条款)\s*[0-9一二三四五六七八九十百零〇]+|(?:参见|详见|见)\s*[(（]?[0-9一二三四五六七八九十百零〇]+[.、)）]|\b(?:see|refer\s+to)\s+[(#]?[0-9]+(?:[.)]|$)`)
+	origPreserveRE := regexp.MustCompile(`(?i)(?:原样保留|保留原|保持原|维持原|沿用原|必须保留|须保留|保留全部|保留所有).{0,12}(?:编号|序号|章节|提纲)|(?:不要|不得|禁止)(?:修改|改变|更改|删除|重排).{0,12}(?:编号|序号|章节)|(?:输出|回答|返回)(?:的)?(?:格式|模板|结构)\s*[:：]|(?:按|按照)(?:以下|下面|原有|指定).{0,12}(?:格式|模板).{0,8}(?:输出|回答|返回)|\b(?:preserve|retain|keep)\s+(?:the\s+)?(?:original\s+)?(?:numbering|numbers|section\s+numbers|outline)|\b(?:output|response|return)\s+(?:format|template|schema)\s*:`)
+
+	cases := []string{
+		"",
+		"plain English text without digits or keywords",
+		"Follow step 1 carefully",
+		"Check Step no 2 and SECTION NO. 3",
+		"chapter no.4",
+		"item no5",
+		"rule\t6",
+		"clause\n7",
+		"paragraph  8",
+		"point 99",
+		"stepno 1",
+		"xstep 1",
+		"step . 1",
+		"step no.. 1",
+		"see 1.",
+		"see (1)",
+		"see #1",
+		"see 1",
+		"see 1\n",
+		"see 1 ",
+		"SEE (1.",
+		"refer  to 2)",
+		"refer\nto #3.",
+		"refer to 4",
+		"refer to 4\nnext",
+		"oversee 1.",
+		"prefer to 2)",
+		"see ((1)",
+		"第1步",
+		"第 一 章",
+		"第十二节",
+		"第100条",
+		"第零项",
+		"第〇段",
+		"第3句",
+		"第 2 部分",
+		"第 2 部",
+		"第第1步",
+		"步骤1",
+		"章节 二",
+		"条款三",
+		"步骤",
+		"见1.",
+		"见(2)",
+		"见（三）",
+		"参见 4、",
+		"详见（五）",
+		"见((1)",
+		"见1",
+		"preserve numbering",
+		"Retain the original section numbers",
+		"KEEP original numbers",
+		"keep the outline",
+		"keep\tthe\noriginal\fsection numbers",
+		"preserve section numbering",
+		"keep the the numbers",
+		"xkeep numbers",
+		"keep numbers_extra",
+		"keep xthe numbers",
+		"section numbers",
+		"output format:",
+		"Response template :",
+		"RETURN\nSCHEMA:",
+		"myoutput format:",
+		"output formats:",
+		"原样保留编号",
+		"保留原序号",
+		"保持原章节",
+		"维持原提纲",
+		"沿用原编号",
+		"必须保留序号",
+		"须保留章节",
+		"保留全部提纲",
+		"保留所有编号",
+		"原样保留123456789012编号",
+		"原样保留1234567890123编号",
+		"原样保留一二三四五六七八九十百零编号",
+		"原样保留一二三四五六七八九十百零〇编号",
+		"原样保留\r编号",
+		"原样保留\n编号",
+		"不要修改编号",
+		"不得改变序号",
+		"禁止更改章节",
+		"不得删除编号",
+		"禁止重排章节",
+		"不要修改提纲",
+		"禁止修改123456789012章节",
+		"禁止修改1234567890123章节",
+		"输出格式:",
+		"回答的模板：",
+		"返回结构 \t:",
+		"输出格式",
+		"按以下格式输出",
+		"按照指定模板回答",
+		"按原有123456789012格式12345678返回",
+		"按原有1234567890123格式12345678返回",
+		"按原有123456789012格式123456789返回",
+		"按以下\n格式输出",
+		"按以下\r格式输出",
+		"按以下格式\n输出",
+		"按以下格式\r输出",
+		"按以下结构输出",
+	}
+
+	for i, s := range cases {
+		nonASCII := hasAnyNonASCIIByte(s)
+		if got, want := matchesOutlineReference(s, nonASCII), origRefRE.MatchString(s); got != want {
+			t.Fatalf("outlineReference case %d mismatch for %q: got=%v want=%v", i, s, got, want)
+		}
+		if got, want := matchesOutlinePreserve(s, nonASCII), origPreserveRE.MatchString(s); got != want {
+			t.Fatalf("outlinePreserve case %d mismatch for %q: got=%v want=%v", i, s, got, want)
+		}
+	}
+
+	// Deterministic differential fuzz over 2,000 mixed English/CJK strings.
+	refTokens := []string{
+		"step", "SECTION", "chapter", "item", "rule", "clause", "paragraph", "point",
+		"no", "NO.", ".", "(", ")", "#", "see", "refer", "to", "x", " ", "\t", "\n", "\r",
+		"1", "23", "第", "一", "十", "〇", "步", "章", "部分", "部", "步骤", "章节", "条款",
+		"参见", "详见", "见", "（", "）", "、",
+	}
+	presTokens := []string{
+		"preserve", "RETAIN", "keep", "the", "original", "section", "numbering", "numbers",
+		"outline", "output", "response", "return", "format", "template", "schema", ":", "：",
+		" ", "\t", "\n", "\r", "x", "12345", "原样保留", "保留原", "须保留", "必须保留",
+		"不要", "不得", "禁止", "修改", "删除", "编号", "序号", "章节", "提纲",
+		"输出", "回答", "返回", "的", "格式", "模板", "结构", "按", "按照", "以下", "指定",
+	}
+	rng := rand.New(rand.NewSource(99))
+	for i := 0; i < 2000; i++ {
+		var rb, pb strings.Builder
+		rn := rng.Intn(10)
+		for j := 0; j < rn; j++ {
+			rb.WriteString(refTokens[rng.Intn(len(refTokens))])
+		}
+		rs := rb.String()
+		if got, want := matchesOutlineReference(rs, hasAnyNonASCIIByte(rs)), origRefRE.MatchString(rs); got != want {
+			t.Fatalf("outlineReference fuzz %d mismatch for %q: got=%v want=%v", i, rs, got, want)
+		}
+		pn := rng.Intn(10)
+		for j := 0; j < pn; j++ {
+			pb.WriteString(presTokens[rng.Intn(len(presTokens))])
+		}
+		ps := pb.String()
+		if got, want := matchesOutlinePreserve(ps, hasAnyNonASCIIByte(ps)), origPreserveRE.MatchString(ps); got != want {
+			t.Fatalf("outlinePreserve fuzz %d mismatch for %q: got=%v want=%v", i, ps, got, want)
+		}
+	}
+}
+
+func TestIsEnglishOnlySourceDifferentialEquivalence(t *testing.T) {
+	ref := func(text string) bool {
+		hasASCIIAlpha := false
+		for _, r := range text {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+				hasASCIIAlpha = true
+			}
+			if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
+				return false
+			}
+		}
+		return hasASCIIAlpha
+	}
+	samples := []string{
+		"", "12345!@#$%", "Hello world", "café naïve résumé", "Ελληνικά + English",
+		"Hello 中文", "Hello ひらがな", "Hello カタカナ", "Hello 한글", "中文", "🚀 launch",
+		"A\x80\xffB",
+	}
+	for _, s := range samples {
+		if got, want := isEnglishOnlySource(s), ref(s); got != want {
+			t.Fatalf("isEnglishOnlySource(%q) = %v, want %v", s, got, want)
+		}
 	}
 }

@@ -28,9 +28,20 @@ import (
 	"github.com/XavierJu007/Babel-Compiler/internal/verification"
 )
 
-const maxProxyJSONDepth = 10000
+const (
+	maxProxyJSONDepth         = 10000
+	maxPooledJSONParserBufCap = 256 * 1024
+)
 
-var standaloneDryRunSeq atomic.Uint64
+var (
+	standaloneDryRunSeq    atomic.Uint64
+	proxyJSONParserBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 4096)
+			return &b
+		},
+	}
+)
 
 type proxyJSONParser struct {
 	raw   []byte
@@ -259,10 +270,36 @@ func (p *proxyJSONParser) parseString() (string, error) {
 	return "", fmt.Errorf("unterminated JSON string")
 }
 
+func findApproxJSONStringEnd(raw []byte, pos int) int {
+	n := len(raw)
+	for pos < n {
+		b := raw[pos]
+		if b == '"' {
+			return pos
+		}
+		if b == '\\' {
+			pos += 2
+			continue
+		}
+		pos++
+	}
+	return n
+}
+
 func (p *proxyJSONParser) parseStringSlow(start, i int) (string, error) {
 	raw := p.raw
 	n := len(raw)
-	buf := append(p.buf[:0], raw[start:i]...)
+	buf := p.buf[:0]
+	if i-start > cap(buf) {
+		estEnd := findApproxJSONStringEnd(raw, i)
+		wantCap := estEnd - start
+		if wantCap < i-start+64 {
+			wantCap = i - start + 64
+		}
+		buf = make([]byte, 0, wantCap)
+	}
+	buf = append(buf, raw[start:i]...)
+	preGrown := false
 	for i < n {
 		segStart := i
 		for i < n {
@@ -273,6 +310,19 @@ func (p *proxyJSONParser) parseStringSlow(start, i int) (string, error) {
 			i++
 		}
 		if i > segStart {
+			if !preGrown && len(buf)+(i-segStart) > cap(buf) {
+				preGrown = true
+				estEnd := findApproxJSONStringEnd(raw, i)
+				wantCap := estEnd - start
+				if wantCap < len(buf)+(i-segStart)+64 {
+					wantCap = len(buf) + (i - segStart) + 64
+				}
+				if wantCap > cap(buf) {
+					grown := make([]byte, len(buf), wantCap)
+					copy(grown, buf)
+					buf = grown
+				}
+			}
 			buf = append(buf, raw[segStart:i]...)
 		}
 		if i >= n {
@@ -527,7 +577,14 @@ func (p *proxyJSONParser) parseValue() (any, error) {
 // Keep every JSON number's original spelling. Passing unrelated fields such as
 // tool enum values or integer IDs through float64 can silently change them.
 func decodeProxyPayload(raw []byte) (map[string]any, error) {
-	p := proxyJSONParser{raw: raw}
+	bufPtr := proxyJSONParserBufPool.Get().(*[]byte)
+	p := proxyJSONParser{raw: raw, buf: (*bufPtr)[:0]}
+	defer func() {
+		if cap(p.buf) <= maxPooledJSONParserBufCap {
+			*bufPtr = p.buf[:0]
+			proxyJSONParserBufPool.Put(bufPtr)
+		}
+	}()
 	p.skipWS()
 	if p.pos >= len(raw) {
 		return nil, io.EOF
@@ -1138,7 +1195,7 @@ func prepareAndFastTranslateMessageBlock(ctx context.Context, protocol, role, te
 	if preloadedCfg != nil {
 		cfgSnapshot = *preloadedCfg
 	} else {
-		cfgSnapshot = loadConfig()
+		cfgSnapshot = loadConfigHot()
 	}
 	fbProfile, hasFallback, _ := resolveFallbackProfile(cfgSnapshot, p)
 	fbCacheKey := ""
@@ -1839,7 +1896,7 @@ func proxyCachedAdoptionWithPrecomputedDetailsContext(ctx context.Context, proto
 	if preloadedCfg != nil {
 		cfg = *preloadedCfg
 	} else {
-		cfg = loadConfig()
+		cfg = loadConfigHot()
 	}
 	reader := p
 	if p.ValidationMode == "blind" {
@@ -2631,6 +2688,1094 @@ func isProxyBypassRequested(r *http.Request) bool {
 	return parseProxyBool(r.Header.Get("X-Babel-Bypass"), false)
 }
 
+const (
+	maxPreallocProxyBodyBytes         = 4 * 1024 * 1024
+	passthroughExactTokenMaxBodyBytes = 64 * 1024
+)
+
+func readBoundedProxyBody(r io.Reader, contentLength, limit int64) ([]byte, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	initCap := int64(4096)
+	if contentLength > 0 {
+		initCap = contentLength + 1
+		if initCap > maxPreallocProxyBodyBytes {
+			initCap = maxPreallocProxyBodyBytes
+		}
+	}
+	if initCap > limit {
+		initCap = limit
+	}
+	buf := make([]byte, 0, int(initCap))
+	lr := io.LimitReader(r, limit)
+	for {
+		if len(buf) == cap(buf) {
+			if int64(len(buf)) >= limit {
+				return buf, nil
+			}
+			newCap := cap(buf) * 2
+			if newCap < 4096 {
+				newCap = 4096
+			}
+			if int64(newCap) > limit {
+				newCap = int(limit)
+			}
+			grown := make([]byte, len(buf), newCap)
+			copy(grown, buf)
+			buf = grown
+		}
+		n, err := lr.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if err == io.EOF {
+				return buf, nil
+			}
+			return buf, err
+		}
+	}
+}
+
+type rawPromptSegRef struct {
+	role    string
+	start   int
+	end     int
+	rawJSON bool
+}
+
+type passthroughInspection struct {
+	upstreamModel string
+	isStream      bool
+	snapRole      string
+	snapText      string
+	reqOrigTokens int
+	heuristicEst  bool
+}
+
+func jsonStringTokenIsBlank(tok []byte) bool {
+	if len(tok) <= 2 || tok[0] != '"' || tok[len(tok)-1] != '"' {
+		return true
+	}
+	inner := tok[1 : len(tok)-1]
+	for i := 0; i < len(inner); i++ {
+		b := inner[i]
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			continue
+		}
+		if b == '\\' && i+1 < len(inner) {
+			switch inner[i+1] {
+			case 'n', 'r', 't':
+				i++
+				continue
+			case 'u':
+				// Conservatively decode to check unicode whitespace.
+				s, ok := decodeJSONStringToken(tok)
+				return !ok || strings.TrimSpace(s) == ""
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func decodeJSONStringBounded(tok []byte, maxBytes int) (string, bool) {
+	if len(tok) < 2 || tok[0] != '"' || tok[len(tok)-1] != '"' {
+		return "", false
+	}
+	inner := tok[1 : len(tok)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		if maxBytes <= 0 || len(inner) <= maxBytes {
+			if utf8.Valid(inner) {
+				return string(inner), true
+			}
+		} else {
+			cut := maxBytes
+			for cut > 0 && !utf8.RuneStart(inner[cut]) {
+				cut--
+			}
+			prefix := inner[:cut]
+			if utf8.Valid(prefix) {
+				return string(prefix) + "\n...[truncated]", true
+			}
+		}
+	}
+	if maxBytes <= 0 {
+		return decodeJSONStringToken(tok)
+	}
+	initCap := len(inner)
+	if initCap > maxBytes+16 {
+		initCap = maxBytes + 16
+	}
+	buf := make([]byte, 0, initCap)
+	i := 0
+	n := len(inner)
+	truncated := false
+	for i < n {
+		if len(buf) >= maxBytes {
+			truncated = true
+			break
+		}
+		b := inner[i]
+		if b == '\\' {
+			i++
+			if i >= n {
+				return "", false
+			}
+			switch inner[i] {
+			case '"', '\\', '/':
+				buf = append(buf, inner[i])
+				i++
+			case 'b':
+				buf = append(buf, '\b')
+				i++
+			case 'f':
+				buf = append(buf, '\f')
+				i++
+			case 'n':
+				buf = append(buf, '\n')
+				i++
+			case 'r':
+				buf = append(buf, '\r')
+				i++
+			case 't':
+				buf = append(buf, '\t')
+				i++
+			case 'u':
+				i++
+				if i+4 > n {
+					return "", false
+				}
+				u1, ok := parseHex4(inner[i : i+4])
+				if !ok {
+					return "", false
+				}
+				i += 4
+				var r rune
+				if utf16.IsSurrogate(u1) {
+					if u1 <= 0xDBFF && i+6 <= n && inner[i] == '\\' && inner[i+1] == 'u' {
+						u2, ok2 := parseHex4(inner[i+2 : i+6])
+						if ok2 && u2 >= 0xDC00 && u2 <= 0xDFFF {
+							r = utf16.DecodeRune(u1, u2)
+							i += 6
+						} else {
+							r = utf8.RuneError
+						}
+					} else {
+						r = utf8.RuneError
+					}
+				} else {
+					r = u1
+				}
+				if len(buf)+utf8.RuneLen(r) > maxBytes {
+					truncated = true
+					break
+				}
+				buf = utf8.AppendRune(buf, r)
+			default:
+				return "", false
+			}
+			if truncated {
+				break
+			}
+			continue
+		}
+		if b < utf8.RuneSelf {
+			segStart := i
+			rem := maxBytes - len(buf)
+			limit := i + rem
+			if limit > n {
+				limit = n
+			}
+			for i < limit && inner[i] != '\\' && inner[i] < utf8.RuneSelf {
+				i++
+			}
+			buf = append(buf, inner[segStart:i]...)
+			continue
+		}
+		r, size := utf8.DecodeRune(inner[i:])
+		if r == utf8.RuneError && size == 1 {
+			if len(buf)+3 > maxBytes {
+				truncated = true
+				break
+			}
+			buf = append(buf, 0xef, 0xbf, 0xbd)
+			i++
+		} else {
+			if len(buf)+size > maxBytes {
+				truncated = true
+				break
+			}
+			buf = append(buf, inner[i:i+size]...)
+			i += size
+		}
+	}
+	if truncated {
+		buf = append(buf, "\n...[truncated]"...)
+	}
+	return string(buf), true
+}
+
+// fastSkipValidJSONString advances past a JSON string starting at raw[start] == '"'
+// inside a buffer already validated by json.Valid(raw), using SIMD bytes.IndexByte.
+func fastSkipValidJSONString(raw []byte, start int) (int, bool) {
+	if start >= len(raw) || raw[start] != '"' {
+		return 0, false
+	}
+	pos := start + 1
+	for pos < len(raw) {
+		idx := bytes.IndexByte(raw[pos:], '"')
+		if idx < 0 {
+			return 0, false
+		}
+		q := pos + idx
+		bs := 0
+		for j := q - 1; j >= start+1 && raw[j] == '\\'; j-- {
+			bs++
+		}
+		if bs&1 == 0 {
+			return q + 1, true
+		}
+		pos = q + 1
+	}
+	return 0, false
+}
+
+// passthroughScanner walks a json.Valid-verified payload monotonically in a single
+// forward pass without allocating DOM maps/slices or re-scanning large nested arrays.
+type passthroughScanner struct {
+	raw   []byte
+	pos   int
+	depth int
+}
+
+func (s *passthroughScanner) skipWS() {
+	raw := s.raw
+	n := len(raw)
+	p := s.pos
+	for p < n {
+		switch raw[p] {
+		case ' ', '\t', '\r', '\n':
+			p++
+		default:
+			s.pos = p
+			return
+		}
+	}
+	s.pos = p
+}
+
+func (s *passthroughScanner) scanString() (int, int, bool) {
+	start := s.pos
+	end, ok := fastSkipValidJSONString(s.raw, start)
+	if !ok {
+		return 0, 0, false
+	}
+	s.pos = end
+	return start, end, true
+}
+
+func (s *passthroughScanner) skipValue() bool {
+	s.skipWS()
+	if s.pos >= len(s.raw) {
+		return false
+	}
+	switch s.raw[s.pos] {
+	case '"':
+		end, ok := fastSkipValidJSONString(s.raw, s.pos)
+		if !ok {
+			return false
+		}
+		s.pos = end
+		return true
+	case '{':
+		return s.walkObject(func(_ []byte) bool {
+			return s.skipValue()
+		})
+	case '[':
+		return s.walkArray(func() bool {
+			return s.skipValue()
+		})
+	case 't':
+		if s.pos+4 <= len(s.raw) {
+			s.pos += 4
+			return true
+		}
+		return false
+	case 'f':
+		if s.pos+5 <= len(s.raw) {
+			s.pos += 5
+			return true
+		}
+		return false
+	case 'n':
+		if s.pos+4 <= len(s.raw) {
+			s.pos += 4
+			return true
+		}
+		return false
+	default:
+		end, ok := skipJSONNumber(s.raw, s.pos)
+		if !ok {
+			return false
+		}
+		s.pos = end
+		return true
+	}
+}
+
+func (s *passthroughScanner) walkObject(fn func(keyTok []byte) bool) bool {
+	s.skipWS()
+	if s.pos >= len(s.raw) || s.raw[s.pos] != '{' {
+		return false
+	}
+	s.depth++
+	if s.depth > maxProxyJSONDepth {
+		return false
+	}
+	s.pos++
+	s.skipWS()
+	if s.pos < len(s.raw) && s.raw[s.pos] == '}' {
+		s.pos++
+		s.depth--
+		return true
+	}
+	for {
+		s.skipWS()
+		kStart, kEnd, ok := s.scanString()
+		if !ok {
+			return false
+		}
+		s.skipWS()
+		if s.pos >= len(s.raw) || s.raw[s.pos] != ':' {
+			return false
+		}
+		s.pos++
+		s.skipWS()
+		if !fn(s.raw[kStart:kEnd]) {
+			return false
+		}
+		s.skipWS()
+		if s.pos >= len(s.raw) {
+			return false
+		}
+		if s.raw[s.pos] == ',' {
+			s.pos++
+			continue
+		}
+		if s.raw[s.pos] == '}' {
+			s.pos++
+			s.depth--
+			return true
+		}
+		return false
+	}
+}
+
+func (s *passthroughScanner) walkArray(fn func() bool) bool {
+	s.skipWS()
+	if s.pos >= len(s.raw) || s.raw[s.pos] != '[' {
+		return false
+	}
+	s.depth++
+	if s.depth > maxProxyJSONDepth {
+		return false
+	}
+	s.pos++
+	s.skipWS()
+	if s.pos < len(s.raw) && s.raw[s.pos] == ']' {
+		s.pos++
+		s.depth--
+		return true
+	}
+	for {
+		s.skipWS()
+		if !fn() {
+			return false
+		}
+		s.skipWS()
+		if s.pos >= len(s.raw) {
+			return false
+		}
+		if s.raw[s.pos] == ',' {
+			s.pos++
+			continue
+		}
+		if s.raw[s.pos] == ']' {
+			s.pos++
+			s.depth--
+			return true
+		}
+		return false
+	}
+}
+
+func jsonKeyEquals(keyTok []byte, want string) bool {
+	if len(keyTok) < 2 || keyTok[0] != '"' || keyTok[len(keyTok)-1] != '"' {
+		return false
+	}
+	inner := keyTok[1 : len(keyTok)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		return len(inner) == len(want) && string(inner) == want
+	}
+	dec, ok := decodeJSONStringToken(keyTok)
+	return ok && dec == want
+}
+
+func (s *passthroughScanner) collectContentValue(role string, exact bool, primaryLen int, out *[]rawPromptSegRef, totalBytes *int64) bool {
+	s.skipWS()
+	if s.pos >= len(s.raw) {
+		return false
+	}
+	switch s.raw[s.pos] {
+	case '"':
+		vs, ve, ok := s.scanString()
+		if !ok {
+			return false
+		}
+		if !jsonStringTokenIsBlank(s.raw[vs:ve]) {
+			*totalBytes += int64(ve - vs - 2)
+			if out != nil && (exact || primaryLen == 0) {
+				*out = append(*out, rawPromptSegRef{role: role, start: vs, end: ve})
+			}
+		}
+		return true
+	case '[':
+		return s.walkArray(func() bool {
+			if s.pos >= len(s.raw) || s.raw[s.pos] != '{' {
+				return s.skipValue()
+			}
+			var ptS, ptE, txtS, txtE int
+			hasPT, hasTxt := false, false
+			ok := s.walkObject(func(k []byte) bool {
+				if jsonKeyEquals(k, "type") && s.pos < len(s.raw) && s.raw[s.pos] == '"' {
+					var okS bool
+					ptS, ptE, okS = s.scanString()
+					hasPT = okS
+					return okS
+				}
+				if jsonKeyEquals(k, "text") && s.pos < len(s.raw) && s.raw[s.pos] == '"' {
+					var okS bool
+					txtS, txtE, okS = s.scanString()
+					hasTxt = okS
+					return okS
+				}
+				return s.skipValue()
+			})
+			if !ok {
+				return false
+			}
+			if hasPT && hasTxt && (jsonKeyEquals(s.raw[ptS:ptE], "text") || jsonKeyEquals(s.raw[ptS:ptE], "input_text")) {
+				if !jsonStringTokenIsBlank(s.raw[txtS:txtE]) {
+					*totalBytes += int64(txtE - txtS - 2)
+					if out != nil && (exact || primaryLen == 0) {
+						*out = append(*out, rawPromptSegRef{role: role, start: txtS, end: txtE})
+					}
+				}
+			}
+			return true
+		})
+	default:
+		return s.skipValue()
+	}
+}
+
+func collectRawContentSegsAt(raw []byte, role string, valStart int, exact bool, primaryLen int, out *[]rawPromptSegRef, totalBytes *int64) bool {
+	sub := passthroughScanner{raw: raw, pos: valStart}
+	return sub.collectContentValue(role, exact, primaryLen, out, totalBytes)
+}
+
+func decodeRawPromptSegBounded(raw []byte, seg rawPromptSegRef, maxBytes int) string {
+	if seg.rawJSON {
+		b := raw[seg.start:seg.end]
+		if maxBytes > 0 && len(b) > maxBytes {
+			return truncateProxyLogText(string(b), maxBytes)
+		}
+		return string(b)
+	}
+	s, ok := decodeJSONStringBounded(raw[seg.start:seg.end], maxBytes)
+	if !ok {
+		return ""
+	}
+	return s
+}
+
+func buildPassthroughSnapshotFromRefs(raw []byte, primary, fallback []rawPromptSegRef) (string, string) {
+	segs := primary
+	if len(segs) == 0 {
+		segs = fallback
+	}
+	if len(segs) == 0 {
+		return "request", "(本次请求不包含可展示的文本提示词，例如仅含图片或工具调用结构)"
+	}
+	role := segs[0].role
+	for _, s := range segs[1:] {
+		if s.role != role {
+			role = "request"
+			break
+		}
+	}
+	if len(segs) == 1 {
+		return role, decodeRawPromptSegBounded(raw, segs[0], maxProxyLogTextBytes)
+	}
+
+	const sep = "\n\n"
+	totalUpper := 0
+	for i, s := range segs {
+		if i > 0 {
+			totalUpper += len(sep)
+		}
+		segBytes := s.end - s.start
+		if !s.rawJSON && segBytes >= 2 {
+			segBytes -= 2
+		}
+		totalUpper += len(s.role) + 3 + segBytes
+	}
+	if totalUpper <= maxProxyLogTextBytes {
+		var b strings.Builder
+		b.Grow(totalUpper)
+		for i, s := range segs {
+			if i > 0 {
+				b.WriteString(sep)
+			}
+			b.WriteByte('[')
+			b.WriteString(s.role)
+			b.WriteString("]\n")
+			b.WriteString(decodeRawPromptSegBounded(raw, s, 0))
+		}
+		return role, b.String()
+	}
+
+	headBudget := maxProxyLogTextBytes / 2
+	tailBudget := maxProxyLogTextBytes - headBudget - 128
+	var headParts []string
+	headUsed := 0
+	headEnd := 0
+	for headEnd < len(segs)-1 {
+		s := segs[headEnd]
+		prefixLen := len(s.role) + 3
+		rem := headBudget - headUsed
+		if len(headParts) > 0 {
+			rem -= len(sep)
+		}
+		if rem <= prefixLen {
+			if len(headParts) == 0 {
+				part := "[" + s.role + "]\n" + decodeRawPromptSegBounded(raw, s, headBudget)
+				headParts = append(headParts, truncateProxyLogText(part, headBudget))
+				headEnd++
+			}
+			break
+		}
+		segMax := rem - prefixLen
+		segBytes := s.end - s.start
+		if !s.rawJSON && segBytes >= 2 {
+			segBytes -= 2
+		}
+		if segBytes > segMax {
+			if len(headParts) == 0 {
+				text := decodeRawPromptSegBounded(raw, s, segMax)
+				headParts = append(headParts, "["+s.role+"]\n"+text)
+				headEnd++
+			}
+			break
+		}
+		part := "[" + s.role + "]\n" + decodeRawPromptSegBounded(raw, s, 0)
+		extra := len(part)
+		if len(headParts) > 0 {
+			extra += len(sep)
+		}
+		if headUsed+extra > headBudget {
+			if len(headParts) == 0 {
+				headParts = append(headParts, truncateProxyLogText(part, headBudget))
+				headEnd++
+			}
+			break
+		}
+		headParts = append(headParts, part)
+		headUsed += extra
+		headEnd++
+	}
+
+	var tailPartsRev []string
+	tailUsed := 0
+	tailStart := len(segs)
+	for tailStart > headEnd {
+		s := segs[tailStart-1]
+		prefixLen := len(s.role) + 3
+		rem := tailBudget - tailUsed
+		if len(tailPartsRev) > 0 {
+			rem -= len(sep)
+		}
+		if rem <= prefixLen {
+			if len(tailPartsRev) == 0 {
+				part := "[" + s.role + "]\n" + decodeRawPromptSegBounded(raw, s, tailBudget)
+				tailPartsRev = append(tailPartsRev, truncateProxyLogText(part, tailBudget))
+				tailStart--
+			}
+			break
+		}
+		segMax := rem - prefixLen
+		segBytes := s.end - s.start
+		if !s.rawJSON && segBytes >= 2 {
+			segBytes -= 2
+		}
+		if segBytes > segMax {
+			if len(tailPartsRev) == 0 {
+				text := decodeRawPromptSegBounded(raw, s, segMax)
+				tailPartsRev = append(tailPartsRev, "["+s.role+"]\n"+text)
+				tailStart--
+			}
+			break
+		}
+		part := "[" + s.role + "]\n" + decodeRawPromptSegBounded(raw, s, 0)
+		extra := len(part)
+		if len(tailPartsRev) > 0 {
+			extra += len(sep)
+		}
+		if tailUsed+extra > tailBudget {
+			if len(tailPartsRev) == 0 {
+				tailPartsRev = append(tailPartsRev, truncateProxyLogText(part, tailBudget))
+				tailStart--
+			}
+			break
+		}
+		tailPartsRev = append(tailPartsRev, part)
+		tailUsed += extra
+		tailStart--
+	}
+
+	parts := make([]string, 0, len(headParts)+len(tailPartsRev)+1)
+	parts = append(parts, headParts...)
+	if omitted := tailStart - headEnd; omitted > 0 {
+		parts = append(parts, fmt.Sprintf("...[中间省略 %d 条历史文本块]...", omitted))
+	}
+	for i := len(tailPartsRev) - 1; i >= 0; i-- {
+		parts = append(parts, tailPartsRev[i])
+	}
+	return role, strings.Join(parts, sep)
+}
+
+func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, protoKind protocol.Kind, reqPath, tokenEncoding string) (passthroughInspection, bool) {
+	var (
+		modelSpan, streamSpan, toolsSpan [2]int
+		hasModel, hasStream, hasTools    bool
+		primary                          []rawPromptSegRef
+		fallback                         []rawPromptSegRef
+		totalBytes                       int64
+	)
+	exactCount := len(raw) <= passthroughExactTokenMaxBodyBytes
+	sc := passthroughScanner{raw: raw}
+
+	walkAnthropicUserContent := func(sub *passthroughScanner) bool {
+		if sub.pos >= len(raw) {
+			return false
+		}
+		if raw[sub.pos] == '"' {
+			return sub.collectContentValue("user", true, 0, &primary, &totalBytes)
+		}
+		if raw[sub.pos] != '[' {
+			return sub.skipValue()
+		}
+		return sub.walkArray(func() bool {
+			if sub.pos >= len(raw) || raw[sub.pos] != '{' {
+				return sub.skipValue()
+			}
+			var tS, tE, txtS, txtE, pcS int
+			hasT, hasTxt, hasPC := false, false, false
+			ok := sub.walkObject(func(k []byte) bool {
+				switch {
+				case jsonKeyEquals(k, "type") && sub.pos < len(raw) && raw[sub.pos] == '"':
+					var okS bool
+					tS, tE, okS = sub.scanString()
+					hasT = okS
+					return okS
+				case jsonKeyEquals(k, "text") && sub.pos < len(raw) && raw[sub.pos] == '"':
+					var okS bool
+					txtS, txtE, okS = sub.scanString()
+					hasTxt = okS
+					return okS
+				case jsonKeyEquals(k, "content"):
+					if hasT && jsonKeyEquals(raw[tS:tE], "tool_result") {
+						return sub.collectContentValue("tool_result", exactCount, len(primary), &fallback, &totalBytes)
+					}
+					pcS = sub.pos
+					hasPC = true
+					return sub.skipValue()
+				default:
+					return sub.skipValue()
+				}
+			})
+			if !ok {
+				return false
+			}
+			if hasT {
+				if hasTxt && (jsonKeyEquals(raw[tS:tE], "text") || jsonKeyEquals(raw[tS:tE], "input_text")) {
+					if !jsonStringTokenIsBlank(raw[txtS:txtE]) {
+						totalBytes += int64(txtE - txtS - 2)
+						primary = append(primary, rawPromptSegRef{role: "user", start: txtS, end: txtE})
+					}
+				} else if hasPC && jsonKeyEquals(raw[tS:tE], "tool_result") {
+					return collectRawContentSegsAt(raw, "tool_result", pcS, exactCount, len(primary), &fallback, &totalBytes)
+				}
+			}
+			return true
+		})
+	}
+
+	walkGeminiParts := func(sub *passthroughScanner, role string, allowFnResp bool) bool {
+		return sub.walkObject(func(k []byte) bool {
+			if !jsonKeyEquals(k, "parts") || sub.pos >= len(raw) || raw[sub.pos] != '[' {
+				return sub.skipValue()
+			}
+			return sub.walkArray(func() bool {
+				if sub.pos >= len(raw) || raw[sub.pos] != '{' {
+					return sub.skipValue()
+				}
+				var txtS, txtE, respS, respE int
+				hasTxt, hasResp, isThought := false, false, false
+				ok := sub.walkObject(func(pk []byte) bool {
+					switch {
+					case jsonKeyEquals(pk, "text") && sub.pos < len(raw) && raw[sub.pos] == '"':
+						var okS bool
+						txtS, txtE, okS = sub.scanString()
+						hasTxt = okS
+						return okS
+					case jsonKeyEquals(pk, "thought"):
+						vs := sub.pos
+						if !sub.skipValue() {
+							return false
+						}
+						if sub.pos-vs == 4 && string(raw[vs:sub.pos]) == "true" {
+							isThought = true
+						}
+						return true
+					case allowFnResp && (jsonKeyEquals(pk, "functionResponse") || jsonKeyEquals(pk, "function_response")) && sub.pos < len(raw) && raw[sub.pos] == '{':
+						return sub.walkObject(func(fk []byte) bool {
+							if jsonKeyEquals(fk, "response") && sub.pos < len(raw) && raw[sub.pos] == '{' {
+								rs := sub.pos
+								if !sub.skipValue() {
+									return false
+								}
+								respS, respE, hasResp = rs, sub.pos, true
+								return true
+							}
+							return sub.skipValue()
+						})
+					default:
+						return sub.skipValue()
+					}
+				})
+				if !ok {
+					return false
+				}
+				if hasTxt && !isThought && !jsonStringTokenIsBlank(raw[txtS:txtE]) {
+					totalBytes += int64(txtE - txtS - 2)
+					primary = append(primary, rawPromptSegRef{role: role, start: txtS, end: txtE})
+					return true
+				}
+				if hasResp {
+					totalBytes += int64(respE - respS)
+					if exactCount || len(primary) == 0 {
+						fallback = append(fallback, rawPromptSegRef{role: "tool_result", start: respS, end: respE, rawJSON: true})
+					}
+				}
+				return true
+			})
+		})
+	}
+
+	topOK := sc.walkObject(func(k []byte) bool {
+		switch {
+		case jsonKeyEquals(k, "model"):
+			vs := sc.pos
+			if !sc.skipValue() {
+				return false
+			}
+			modelSpan, hasModel = [2]int{vs, sc.pos}, true
+			return true
+		case jsonKeyEquals(k, "stream"):
+			vs := sc.pos
+			if !sc.skipValue() {
+				return false
+			}
+			streamSpan, hasStream = [2]int{vs, sc.pos}, true
+			return true
+		case jsonKeyEquals(k, "tools"):
+			vs := sc.pos
+			if !sc.skipValue() {
+				return false
+			}
+			toolsSpan, hasTools = [2]int{vs, sc.pos}, true
+			return true
+		case proto == "anthropic" && jsonKeyEquals(k, "system"):
+			return sc.collectContentValue("system", true, 0, &primary, &totalBytes)
+		case proto == "anthropic" && jsonKeyEquals(k, "messages") && sc.pos < len(raw) && raw[sc.pos] == '[':
+			return sc.walkArray(func() bool {
+				if sc.pos >= len(raw) || raw[sc.pos] != '{' {
+					return sc.skipValue()
+				}
+				var rS, rE, cS int
+				hasR, hasC, consumedC := false, false, false
+				ok := sc.walkObject(func(mk []byte) bool {
+					switch {
+					case jsonKeyEquals(mk, "role") && sc.pos < len(raw) && raw[sc.pos] == '"':
+						var okS bool
+						rS, rE, okS = sc.scanString()
+						hasR = okS
+						return okS
+					case jsonKeyEquals(mk, "content"):
+						if hasR {
+							consumedC = true
+							if jsonKeyEquals(raw[rS:rE], "user") {
+								return walkAnthropicUserContent(&sc)
+							}
+							return sc.skipValue()
+						}
+						cS = sc.pos
+						hasC = true
+						return sc.skipValue()
+					default:
+						return sc.skipValue()
+					}
+				})
+				if !ok {
+					return false
+				}
+				if !consumedC && hasR && hasC && jsonKeyEquals(raw[rS:rE], "user") {
+					sub := passthroughScanner{raw: raw, pos: cS}
+					return walkAnthropicUserContent(&sub)
+				}
+				return true
+			})
+		case proto == "gemini" && (jsonKeyEquals(k, "systemInstruction") || jsonKeyEquals(k, "system_instruction")) && sc.pos < len(raw) && raw[sc.pos] == '{':
+			return walkGeminiParts(&sc, "system", false)
+		case proto == "gemini" && jsonKeyEquals(k, "contents") && sc.pos < len(raw) && raw[sc.pos] == '[':
+			return sc.walkArray(func() bool {
+				if sc.pos >= len(raw) || raw[sc.pos] != '{' {
+					return sc.skipValue()
+				}
+				elemStart := sc.pos
+				var rS, rE int
+				hasR := false
+				if !sc.walkObject(func(ck []byte) bool {
+					if jsonKeyEquals(ck, "role") && sc.pos < len(raw) && raw[sc.pos] == '"' {
+						var okS bool
+						rS, rE, okS = sc.scanString()
+						hasR = okS
+						return okS
+					}
+					return sc.skipValue()
+				}) {
+					return false
+				}
+				if hasR && !jsonKeyEquals(raw[rS:rE], "") && !jsonKeyEquals(raw[rS:rE], "user") {
+					return true
+				}
+				sub := passthroughScanner{raw: raw, pos: elemStart}
+				return walkGeminiParts(&sub, "user", true)
+			})
+		case proto != "anthropic" && proto != "gemini" && jsonKeyEquals(k, "instructions"):
+			if sc.pos < len(raw) && raw[sc.pos] == '"' {
+				return sc.collectContentValue("system", true, 0, &primary, &totalBytes)
+			}
+			return sc.skipValue()
+		case proto != "anthropic" && proto != "gemini" && jsonKeyEquals(k, "input"):
+			if sc.pos < len(raw) && raw[sc.pos] == '"' {
+				return sc.collectContentValue("user", true, 0, &primary, &totalBytes)
+			}
+			if sc.pos >= len(raw) || raw[sc.pos] != '[' {
+				return sc.skipValue()
+			}
+			return sc.walkArray(func() bool {
+				if sc.pos >= len(raw) || raw[sc.pos] != '{' {
+					return sc.skipValue()
+				}
+				var tS, tE, rS, rE, cS, oS int
+				hasT, hasR, hasC, hasO := false, false, false, false
+				ok := sc.walkObject(func(ik []byte) bool {
+					switch {
+					case jsonKeyEquals(ik, "type") && sc.pos < len(raw) && raw[sc.pos] == '"':
+						var okS bool
+						tS, tE, okS = sc.scanString()
+						hasT = okS
+						return okS
+					case jsonKeyEquals(ik, "role") && sc.pos < len(raw) && raw[sc.pos] == '"':
+						var okS bool
+						rS, rE, okS = sc.scanString()
+						hasR = okS
+						return okS
+					case jsonKeyEquals(ik, "content"):
+						cS = sc.pos
+						hasC = true
+						return sc.skipValue()
+					case jsonKeyEquals(ik, "output"):
+						oS = sc.pos
+						hasO = true
+						return sc.skipValue()
+					default:
+						return sc.skipValue()
+					}
+				})
+				if !ok {
+					return false
+				}
+				if hasT && jsonKeyEquals(raw[tS:tE], "function_call_output") {
+					if hasO {
+						return collectRawContentSegsAt(raw, "tool_result", oS, exactCount, len(primary), &fallback, &totalBytes)
+					}
+					return true
+				}
+				if hasT && !jsonKeyEquals(raw[tS:tE], "") && !jsonKeyEquals(raw[tS:tE], "message") {
+					return true
+				}
+				if hasR && hasC {
+					var role string
+					switch {
+					case jsonKeyEquals(raw[rS:rE], "system"):
+						role = "system"
+					case jsonKeyEquals(raw[rS:rE], "developer"):
+						role = "developer"
+					case jsonKeyEquals(raw[rS:rE], "user"):
+						role = "user"
+					}
+					if role != "" {
+						return collectRawContentSegsAt(raw, role, cS, true, 0, &primary, &totalBytes)
+					}
+				}
+				return true
+			})
+		case proto != "anthropic" && proto != "gemini" && jsonKeyEquals(k, "messages") && sc.pos < len(raw) && raw[sc.pos] == '[':
+			return sc.walkArray(func() bool {
+				if sc.pos >= len(raw) || raw[sc.pos] != '{' {
+					return sc.skipValue()
+				}
+				var rS, rE, cS int
+				hasR, hasC, consumedC := false, false, false
+				ok := sc.walkObject(func(mk []byte) bool {
+					switch {
+					case jsonKeyEquals(mk, "role") && sc.pos < len(raw) && raw[sc.pos] == '"':
+						var okS bool
+						rS, rE, okS = sc.scanString()
+						hasR = okS
+						return okS
+					case jsonKeyEquals(mk, "content"):
+						if hasR {
+							consumedC = true
+							switch {
+							case jsonKeyEquals(raw[rS:rE], "system"):
+								return sc.collectContentValue("system", true, 0, &primary, &totalBytes)
+							case jsonKeyEquals(raw[rS:rE], "developer"):
+								return sc.collectContentValue("developer", true, 0, &primary, &totalBytes)
+							case jsonKeyEquals(raw[rS:rE], "user"):
+								return sc.collectContentValue("user", true, 0, &primary, &totalBytes)
+							case jsonKeyEquals(raw[rS:rE], "tool"):
+								return sc.collectContentValue("tool_result", exactCount, len(primary), &fallback, &totalBytes)
+							default:
+								return sc.skipValue()
+							}
+						}
+						cS = sc.pos
+						hasC = true
+						return sc.skipValue()
+					default:
+						return sc.skipValue()
+					}
+				})
+				if !ok {
+					return false
+				}
+				if !consumedC && hasR && hasC {
+					switch {
+					case jsonKeyEquals(raw[rS:rE], "system"):
+						return collectRawContentSegsAt(raw, "system", cS, true, 0, &primary, &totalBytes)
+					case jsonKeyEquals(raw[rS:rE], "developer"):
+						return collectRawContentSegsAt(raw, "developer", cS, true, 0, &primary, &totalBytes)
+					case jsonKeyEquals(raw[rS:rE], "user"):
+						return collectRawContentSegsAt(raw, "user", cS, true, 0, &primary, &totalBytes)
+					case jsonKeyEquals(raw[rS:rE], "tool"):
+						return collectRawContentSegsAt(raw, "tool_result", cS, exactCount, len(primary), &fallback, &totalBytes)
+					}
+				}
+				return true
+			})
+		default:
+			return sc.skipValue()
+		}
+	})
+	if !topOK {
+		return passthroughInspection{}, false
+	}
+
+	var out passthroughInspection
+	if protoKind == protocol.KindGemini {
+		out.upstreamModel = protocol.For(protoKind).ExtractModel(nil, reqPath)
+	}
+	if out.upstreamModel == "" && hasModel && raw[modelSpan[0]] == '"' {
+		if m, ok := decodeJSONStringToken(raw[modelSpan[0]:modelSpan[1]]); ok {
+			out.upstreamModel = strings.TrimSpace(m)
+		}
+	}
+	if hasStream && streamSpan[1]-streamSpan[0] == 4 && string(raw[streamSpan[0]:streamSpan[1]]) == "true" {
+		out.isStream = true
+	}
+	if !out.isStream && isGeminiStreamGeneratePath(reqPath) {
+		out.isStream = true
+	}
+
+	out.snapRole, out.snapText = buildPassthroughSnapshotFromRefs(raw, primary, fallback)
+
+	hasNonEmptyTools := false
+	if hasTools && raw[toolsSpan[0]] == '[' {
+		if next := skipJSONWhitespace(raw, toolsSpan[0]+1); next < toolsSpan[1] && raw[next] != ']' {
+			hasNonEmptyTools = true
+		}
+	}
+
+	if exactCount {
+		totalTok := 0
+		for _, s := range primary {
+			if txt := decodeRawPromptSegBounded(raw, s, 0); txt != "" {
+				totalTok += countProxyTokensContext(ctx, txt, tokenEncoding)
+			}
+		}
+		for _, s := range fallback {
+			if txt := decodeRawPromptSegBounded(raw, s, 0); txt != "" {
+				totalTok += countProxyTokensContext(ctx, txt, tokenEncoding)
+			}
+		}
+		if hasNonEmptyTools {
+			toolsBytes := raw[toolsSpan[0]:toolsSpan[1]]
+			toolsHash := sha256.Sum256(toolsBytes)
+			key := toolRawTokenKey{
+				toolsHash: toolsHash,
+				encoding:  normalizeTokenEncoding(tokenEncoding),
+			}
+			if cached, ok := toolRawTokenCache.Get(key); ok && cached > 0 {
+				totalTok += cached
+			} else {
+				tok := countProxyTokensContext(ctx, string(toolsBytes), tokenEncoding)
+				if tok > 0 {
+					toolRawTokenCache.Put(key, tok, toolSchemaArtifactTTL)
+					totalTok += tok
+				}
+			}
+		}
+		out.reqOrigTokens = totalTok
+		out.heuristicEst = false
+	} else {
+		if hasNonEmptyTools {
+			totalBytes += int64(toolsSpan[1] - toolsSpan[0])
+		}
+		if totalBytes > 0 {
+			out.reqOrigTokens = int((totalBytes + 3) / 4)
+			if out.reqOrigTokens < 1 {
+				out.reqOrigTokens = 1
+			}
+		}
+		out.heuristicEst = true
+	}
+	return out, true
+}
+
 func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxyProtocolAdapter) {
 	reqStartedAt := time.Now()
 	requestID := fmt.Sprintf("req-%d-%d", reqStartedAt.UnixNano(), proxyLogSequence.Add(1))
@@ -2658,7 +3803,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	}
 
 	forwardDirect := func(status string, body io.Reader, contentLength int64, preReadPrefix []byte) {
-		cfg := loadConfig()
+		cfg := loadConfigHot()
 		p, err := resolveProxyProfile(r, cfg)
 		if err != nil {
 			writeProxyError(w, adapter.protocol, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -2782,7 +3927,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		return
 	}
 
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, compileLimit+1))
+	rawBody, err := readBoundedProxyBody(r.Body, r.ContentLength, compileLimit+1)
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
@@ -2799,13 +3944,32 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		return
 	}
 
-	payload, err := decodeProxyPayload(rawBody)
-	if err != nil {
-		writeProxyError(w, adapter.protocol, http.StatusBadRequest, "invalid_request_error", "无效的 JSON 请求体")
-		return
+	policy := snapshotProxyPolicy()
+	reqProxyMode := resolveRequestProxyMode(r)
+	dryRun := reqProxyMode == telemetry.ProxyModeDryRun
+	passthroughMode := reqProxyMode == telemetry.ProxyModePassthrough
+
+	var (
+		payload              map[string]any
+		ptInsp               passthroughInspection
+		passthroughFastOK    bool
+		passthroughHeuristic bool
+	)
+	if passthroughMode {
+		firstNonWS := skipJSONWhitespace(rawBody, 0)
+		if firstNonWS >= len(rawBody) || rawBody[firstNonWS] != '{' || !json.Valid(rawBody) {
+			writeProxyError(w, adapter.protocol, http.StatusBadRequest, "invalid_request_error", "无效的 JSON 请求体")
+			return
+		}
+	} else {
+		payload, err = decodeProxyPayload(rawBody)
+		if err != nil {
+			writeProxyError(w, adapter.protocol, http.StatusBadRequest, "invalid_request_error", "无效的 JSON 请求体")
+			return
+		}
 	}
 
-	cfg := loadConfig()
+	cfg := loadConfigHot()
 	p, err := resolveProxyProfile(r, cfg)
 	if err != nil {
 		writeProxyError(w, adapter.protocol, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -2827,7 +3991,23 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		return
 	}
 
-	upstreamModel := protocol.For(protoKind).ExtractModel(payload, r.URL.Path)
+	var upstreamModel string
+	if passthroughMode {
+		ptInsp, passthroughFastOK = inspectPassthroughPayload(r.Context(), rawBody, adapter.protocol, protoKind, r.URL.Path, p.TokenEncoding)
+		if passthroughFastOK {
+			upstreamModel = ptInsp.upstreamModel
+			passthroughHeuristic = ptInsp.heuristicEst
+		} else {
+			payload, err = decodeProxyPayload(rawBody)
+			if err != nil {
+				writeProxyError(w, adapter.protocol, http.StatusBadRequest, "invalid_request_error", "无效的 JSON 请求体")
+				return
+			}
+			upstreamModel = protocol.For(protoKind).ExtractModel(payload, r.URL.Path)
+		}
+	} else {
+		upstreamModel = protocol.For(protoKind).ExtractModel(payload, r.URL.Path)
+	}
 	var (
 		logIDs       []string
 		estOrigTotal int
@@ -2839,10 +4019,6 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	autoRepairLiterals := resolveRequestAutoRepairLiterals(r)
 	compressToolDescs := resolveRequestCompressToolDescriptions(r)
 	toolResultDistill := resolveRequestToolResultDistill(r)
-	policy := snapshotProxyPolicy()
-	reqProxyMode := resolveRequestProxyMode(r)
-	dryRun := reqProxyMode == telemetry.ProxyModeDryRun
-	passthroughMode := reqProxyMode == telemetry.ProxyModePassthrough
 	compileStart := time.Now()
 	usageTracker := &requestUsageTracker{}
 	stageTrace := pipeline.NewStageTrace()
@@ -2870,39 +4046,58 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		compileCtx, cancelCompile = context.WithTimeout(compileCtx, budget)
 	}
 	extractStart := time.Now()
-	// R5-P2-01 / R6-P2-05: Measure the full serialized tools section ONCE before any description mutation or
-	// schema pruning. In Dry-Run mode, evaluate tool description & schema candidates without mutating
-	// payload & rawBody (cloning payload["tools"] only when compressToolDescs can mutate descriptions).
-	initialToolsOrig, toolsHash, toolsSpanStart, toolsSpanEnd, hasToolsSpan := measureRawToolsTokensCached(compileCtx, payload, rawBody, p.TokenEncoding)
-	collectPayload := payload
-	var dryRunCandidatePayload map[string]any
-	if dryRun && initialToolsOrig > 0 && compressToolDescs {
-		dryRunCandidatePayload = make(map[string]any, len(payload))
-		for k, v := range payload {
-			dryRunCandidatePayload[k] = v
+	var (
+		initialToolsOrig       int
+		toolsHash              [32]byte
+		toolsSpanStart         int
+		toolsSpanEnd           int
+		hasToolsSpan           bool
+		dryRunCandidatePayload map[string]any
+	)
+	if passthroughFastOK {
+		estOrigTotal = ptInsp.reqOrigTokens
+		estCompTotal = ptInsp.reqOrigTokens
+		stageTrace.RecordObservation(pipeline.StageObservation{
+			Stage:    pipeline.StageExtractBlocks,
+			Executed: true,
+			Status:   pipeline.StageStatusPassed,
+			Duration: time.Since(extractStart),
+			Detail:   "仅透传模式（passthrough），已提取元数据并跳过全文解析",
+		})
+	} else {
+		// R5-P2-01 / R6-P2-05: Measure the full serialized tools section ONCE before any description mutation or
+		// schema pruning. In Dry-Run mode, evaluate tool description & schema candidates without mutating
+		// payload & rawBody (cloning payload["tools"] only when compressToolDescs can mutate descriptions).
+		initialToolsOrig, toolsHash, toolsSpanStart, toolsSpanEnd, hasToolsSpan = measureRawToolsTokensCached(compileCtx, payload, rawBody, p.TokenEncoding)
+		collectPayload := payload
+		if dryRun && initialToolsOrig > 0 && compressToolDescs {
+			dryRunCandidatePayload = make(map[string]any, len(payload))
+			for k, v := range payload {
+				dryRunCandidatePayload[k] = v
+			}
+			dryRunCandidatePayload["tools"] = cloneProxyJSONValue(payload["tools"])
+			collectPayload = dryRunCandidatePayload
 		}
-		dryRunCandidatePayload["tools"] = cloneProxyJSONValue(payload["tools"])
-		collectPayload = dryRunCandidatePayload
+		adapter.collectBlocks(collectPayload, proxyCollectOptions{
+			ctx:                      compileCtx,
+			skipCacheControl:         skipCache,
+			compressDeveloper:        compressDev,
+			compressToolResults:      resolveRequestCompressToolResults(r),
+			compressToolDescriptions: compressToolDescs,
+			toolResultDistill:        toolResultDistill,
+			toolResultKeepRecent:     policy.ToolResultKeepRecent,
+			toolResultKeepRecentSet:  true,
+			tokenEncoding:            p.TokenEncoding,
+			excludeToolsFromTotals:   initialToolsOrig > 0,
+		}, &blocks, &estOrigTotal, &estCompTotal)
+		stageTrace.RecordObservation(pipeline.StageObservation{
+			Stage:    pipeline.StageExtractBlocks,
+			Executed: true,
+			Status:   pipeline.StageStatusPassed,
+			Duration: time.Since(extractStart),
+			Detail:   fmt.Sprintf("提取 %d 个候选文本块", len(blocks)),
+		})
 	}
-	adapter.collectBlocks(collectPayload, proxyCollectOptions{
-		ctx:                      compileCtx,
-		skipCacheControl:         skipCache,
-		compressDeveloper:        compressDev,
-		compressToolResults:      resolveRequestCompressToolResults(r),
-		compressToolDescriptions: compressToolDescs,
-		toolResultDistill:        toolResultDistill,
-		toolResultKeepRecent:     policy.ToolResultKeepRecent,
-		toolResultKeepRecentSet:  true,
-		tokenEncoding:            p.TokenEncoding,
-		excludeToolsFromTotals:   initialToolsOrig > 0,
-	}, &blocks, &estOrigTotal, &estCompTotal)
-	stageTrace.RecordObservation(pipeline.StageObservation{
-		Stage:    pipeline.StageExtractBlocks,
-		Executed: true,
-		Status:   pipeline.StageStatusPassed,
-		Duration: time.Since(extractStart),
-		Detail:   fmt.Sprintf("提取 %d 个候选文本块", len(blocks)),
-	})
 
 	var (
 		pendingRoleSavings   []proxyRoleSaving
@@ -3447,7 +4642,12 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	var fallbackDecision, fallbackStrategy, fallbackReason string
 	var fallbackReasonCode telemetry.ReasonCode
 	if passthroughMode {
-		snapRole, snapText := extractProxyPromptSnapshot(adapter.protocol, payload)
+		var snapRole, snapText string
+		if passthroughFastOK {
+			snapRole, snapText = ptInsp.snapRole, ptInsp.snapText
+		} else {
+			snapRole, snapText = extractProxyPromptSnapshot(adapter.protocol, payload)
+		}
 		fallbackDecision = "kept_original"
 		fallbackStrategy = "passthrough_mode"
 		fallbackReason = "代理处于仅透传模式（passthrough），已原样转发原文"
@@ -3505,7 +4705,11 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		reqOrigTokens = origTokens
 	}
 	if reqOrigTokens == 0 {
-		if _, snapText := extractProxyPromptSnapshot(adapter.protocol, payload); snapText != "" {
+		if passthroughFastOK {
+			if ptInsp.snapText != "" {
+				reqOrigTokens = countProxyTokensContext(compileCtx, ptInsp.snapText, p.TokenEncoding)
+			}
+		} else if _, snapText := extractProxyPromptSnapshot(adapter.protocol, payload); snapText != "" {
 			reqOrigTokens = countProxyTokensContext(compileCtx, snapText, p.TokenEncoding)
 		}
 	}
@@ -3579,9 +4783,14 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		babelStatus = "fallback"
 	}
 
-	isStream, _ := payload["stream"].(bool)
-	if !isStream && isGeminiStreamGeneratePath(r.URL.Path) {
-		isStream = true
+	var isStream bool
+	if passthroughFastOK {
+		isStream = ptInsp.isStream
+	} else {
+		isStream, _ = payload["stream"].(bool)
+		if !isStream && isGeminiStreamGeneratePath(r.URL.Path) {
+			isStream = true
+		}
 	}
 	// Preserve caller-selected streaming options. Compatible providers may reject
 	// optional fields; usage is recorded only when it appears in their response.
@@ -3673,7 +4882,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			consumerPricing, consumerPricingBasis := resolveConsumerPricingSnapshot(p, adapter.protocol, upstreamModel)
 			tokenEnc := normalizeTokenEncoding(p.TokenEncoding)
 			localSrc := "heuristic"
-			if tokenEnc != "estimate" {
+			if tokenEnc != "estimate" && !passthroughHeuristic {
 				localSrc = "tokenizer"
 			}
 			origSrc := localSrc

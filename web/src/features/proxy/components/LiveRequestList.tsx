@@ -48,6 +48,32 @@ const FILTER_OPTIONS: Array<{ id: LogFilterKey; label: string; apiFilter: string
 
 const PAGE_SIZE = 20;
 const POLL_INTERVAL_MS = 4000;
+export const MAX_INSPECTOR_DETAIL_CACHE = 100;
+
+export function getCachedLogDetail(cache: Map<string, ProxyLog>, id: string): ProxyLog | undefined {
+  const hit = cache.get(id);
+  if (hit === undefined) return undefined;
+  cache.delete(id);
+  cache.set(id, hit);
+  return hit;
+}
+
+export function setCachedLogDetail(
+  cache: Map<string, ProxyLog>,
+  id: string,
+  log: ProxyLog,
+  maxEntries = MAX_INSPECTOR_DETAIL_CACHE,
+): void {
+  if (cache.has(id)) {
+    cache.delete(id);
+  }
+  cache.set(id, log);
+  while (cache.size > maxEntries) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+}
 
 export default function LiveRequestList({
   authRevision,
@@ -73,12 +99,12 @@ export default function LiveRequestList({
   const [activeLog, setActiveLog] = useState<ProxyLog | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
-  const [detailsById, setDetailsById] = useState<Record<string, ProxyLog>>({});
 
   const [exportProgress, setExportProgress] = useState<number | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [clearing, setClearing] = useState(false);
 
+  const detailsByIdRef = useRef<Map<string, ProxyLog>>(new Map());
   const detailAbortRef = useRef<AbortController | null>(null);
   const exportAbortRef = useRef<AbortController | null>(null);
 
@@ -136,49 +162,48 @@ export default function LiveRequestList({
   const totalPages = Math.max(1, pagination?.total_pages ?? 1);
   const filteredTotal = pagination?.filtered_total ?? logs.length;
 
-  const openInspector = useCallback(
-    async (log: ProxyLog) => {
-      setInspectorOpen(true);
-      setDetailError(null);
-      const cached = detailsById[log.id];
-      if (cached) {
-        setActiveLog(cached);
-        setDetailLoading(false);
-        return;
-      }
-
-      const needsDetail = Boolean(log.text_omitted) || (!log.original && !log.compiled && !log.body_evicted);
-      if (!needsDetail) {
-        setDetailsById((prev) => ({ ...prev, [log.id]: log }));
-        setActiveLog(log);
-        setDetailLoading(false);
-        return;
-      }
-
+  const openInspector = useCallback(async (log: ProxyLog) => {
+    setInspectorOpen(true);
+    setDetailError(null);
+    const cached = getCachedLogDetail(detailsByIdRef.current, log.id);
+    if (cached) {
       detailAbortRef.current?.abort();
-      const controller = new AbortController();
-      detailAbortRef.current = controller;
-      setActiveLog(log);
-      setDetailLoading(true);
+      setActiveLog(cached);
+      setDetailLoading(false);
+      return;
+    }
 
-      try {
-        const detail = await apiClient.getLogDetail(log.id, controller.signal);
-        if (controller.signal.aborted) return;
-        setDetailsById((prev) => ({ ...prev, [log.id]: detail.log }));
-        setActiveLog(detail.log);
-      } catch (err) {
-        if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
-          return;
-        }
-        setDetailError(err instanceof Error ? err.message : '加载请求详情失败');
-      } finally {
-        if (!controller.signal.aborted) {
-          setDetailLoading(false);
-        }
+    const needsDetail = Boolean(log.text_omitted) || (!log.original && !log.compiled && !log.body_evicted);
+    if (!needsDetail) {
+      detailAbortRef.current?.abort();
+      setCachedLogDetail(detailsByIdRef.current, log.id, log);
+      setActiveLog(log);
+      setDetailLoading(false);
+      return;
+    }
+
+    detailAbortRef.current?.abort();
+    const controller = new AbortController();
+    detailAbortRef.current = controller;
+    setActiveLog(log);
+    setDetailLoading(true);
+
+    try {
+      const detail = await apiClient.getLogDetail(log.id, controller.signal);
+      if (controller.signal.aborted) return;
+      setCachedLogDetail(detailsByIdRef.current, log.id, detail.log);
+      setActiveLog(detail.log);
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return;
       }
-    },
-    [detailsById],
-  );
+      setDetailError(err instanceof Error ? err.message : '加载请求详情失败');
+    } finally {
+      if (!controller.signal.aborted) {
+        setDetailLoading(false);
+      }
+    }
+  }, []);
 
   const handleExportJSON = async () => {
     if (exportProgress !== null) return;
@@ -253,9 +278,10 @@ export default function LiveRequestList({
     setClearing(true);
     try {
       await apiClient.clearLogs();
+      detailAbortRef.current?.abort();
       setInspectorOpen(false);
       setActiveLog(null);
-      setDetailsById({});
+      detailsByIdRef.current.clear();
       setPage(1);
       await logsQuery.refetch({ silent: false });
       pushToast({ title: '已清空实时代理日志', tone: 'ok' });

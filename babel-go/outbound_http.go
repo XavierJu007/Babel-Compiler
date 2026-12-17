@@ -856,6 +856,20 @@ func proxyOutboundTransportForTimeout(headerTimeout time.Duration) *outboundTran
 	return tr
 }
 
+func closeAllOutboundIdleConnections() {
+	sharedOutboundTransport.CloseIdleConnections()
+	sharedProxyOutboundTransport.CloseIdleConnections()
+	proxyTransportByHeaderMu.Lock()
+	extra := make([]*outboundTransport, 0, len(proxyTransportByHeaderTimeout))
+	for _, tr := range proxyTransportByHeaderTimeout {
+		extra = append(extra, tr)
+	}
+	proxyTransportByHeaderMu.Unlock()
+	for _, tr := range extra {
+		tr.CloseIdleConnections()
+	}
+}
+
 // A configured endpoint is the complete destination. Replaying prompts or keys
 // at a provider-supplied Location crosses that boundary, even if Go strips some
 // authentication headers. Callers handle the original 3xx response explicitly.

@@ -9,55 +9,64 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 //go:embed all:ui/dist
 var uiDistFS embed.FS
-
-var indexHTML string
 
 type embeddedUIAsset struct {
 	contentType string
 	data        []byte
 }
 
-var uiAssets = map[string]embeddedUIAsset{}
+var (
+	uiAssetsOnce sync.Once
+	indexHTML    string
+	uiAssets     map[string]embeddedUIAsset
+)
 
-func init() {
-	rawIndex, err := fs.ReadFile(uiDistFS, "ui/dist/index.html")
-	if err != nil {
-		panic(fmt.Sprintf("failed to read embedded ui/dist/index.html: %v", err))
-	}
-	indexHTML = string(rawIndex)
-
-	if err := fs.WalkDir(uiDistFS, "ui/dist", func(fpath string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.IsDir() {
-			return nil
-		}
-		rel := strings.TrimPrefix(fpath, "ui/dist/")
-		rel = path.Clean(rel)
-		if rel == "" || rel == "." || strings.HasPrefix(rel, "../") || path.IsAbs(rel) {
-			return fmt.Errorf("invalid embedded ui asset path %q", fpath)
-		}
-		// index.html is served exclusively at "/" under localPageCSP, never as a /ui/* data asset.
-		if rel == "index.html" {
-			return nil
-		}
-		data, err := fs.ReadFile(uiDistFS, fpath)
+// ensureUIAssetsLoaded loads index.html and bundled UI assets from uiDistFS on
+// first UI/asset access so CLI-only invocations (version/--help/status) avoid
+// copying ~1.6 MiB out of embed.FS during package init().
+func ensureUIAssetsLoaded() {
+	uiAssetsOnce.Do(func() {
+		rawIndex, err := fs.ReadFile(uiDistFS, "ui/dist/index.html")
 		if err != nil {
-			return err
+			panic(fmt.Sprintf("failed to read embedded ui/dist/index.html: %v", err))
 		}
-		uiAssets["/ui/"+rel] = embeddedUIAsset{
-			contentType: uiAssetContentType(rel),
-			data:        data,
+		loaded := make(map[string]embeddedUIAsset)
+		if err := fs.WalkDir(uiDistFS, "ui/dist", func(fpath string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() {
+				return nil
+			}
+			rel := strings.TrimPrefix(fpath, "ui/dist/")
+			rel = path.Clean(rel)
+			if rel == "" || rel == "." || strings.HasPrefix(rel, "../") || path.IsAbs(rel) {
+				return fmt.Errorf("invalid embedded ui asset path %q", fpath)
+			}
+			// index.html is served exclusively at "/" under localPageCSP, never as a /ui/* data asset.
+			if rel == "index.html" {
+				return nil
+			}
+			data, err := fs.ReadFile(uiDistFS, fpath)
+			if err != nil {
+				return err
+			}
+			loaded["/ui/"+rel] = embeddedUIAsset{
+				contentType: uiAssetContentType(rel),
+				data:        data,
+			}
+			return nil
+		}); err != nil {
+			panic(fmt.Sprintf("failed to load embedded ui/dist assets: %v", err))
 		}
-		return nil
-	}); err != nil {
-		panic(fmt.Sprintf("failed to load embedded ui/dist assets: %v", err))
-	}
+		indexHTML = string(rawIndex)
+		uiAssets = loaded
+	})
 }
 
 func uiAssetContentType(rel string) string {
@@ -84,6 +93,7 @@ func uiAssetContentType(rel string) string {
 }
 
 func uiAssetPaths() []string {
+	ensureUIAssetsLoaded()
 	paths := make([]string, 0, len(uiAssets))
 	for p := range uiAssets {
 		paths = append(paths, p)
@@ -98,6 +108,7 @@ func serveUIAsset(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	ensureUIAssetsLoaded()
 	asset, ok := uiAssets[r.URL.Path]
 	if !ok {
 		http.NotFound(w, r)
@@ -105,6 +116,9 @@ func serveUIAsset(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", asset.contentType)
 	w.Header().Set("Content-Length", strconv.Itoa(len(asset.data)))
+	if strings.HasPrefix(r.URL.Path, "/ui/assets/") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	}
 	if r.Method == http.MethodHead {
 		w.WriteHeader(http.StatusOK)
 		return

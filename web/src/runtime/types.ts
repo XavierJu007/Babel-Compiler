@@ -19,7 +19,6 @@ export interface RuntimeState {
   policy: PolicyMode;
   strategyPreset: StrategyPresetId;
   stale: boolean;
-  staleSeconds: number;
   error: string | null;
   health: HealthResponse | null;
   logsSnapshot: ProxyLogsResponse | null;

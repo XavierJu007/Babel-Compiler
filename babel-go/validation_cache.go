@@ -11,17 +11,20 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const validationCacheSchemaVersion = "valcache-v1"
 
 // ttlLRU 是带容量上限与过期时间的进程内 LRU。
+// 内部 map 与链表延迟到首次写入时分配，避免 CLI 短命令在 init 期预分配大量堆内存。
 type ttlLRU[K comparable, V any] struct {
 	mu       sync.Mutex
 	capacity int
 	entries  map[K]*list.Element
 	order    *list.List // 头部最新
+	inited   atomic.Bool
 }
 
 type ttlEntry[K comparable, V any] struct {
@@ -35,7 +38,7 @@ func newTTLLRU[K comparable, V any](capacity int) *ttlLRU[K, V] {
 	if capacity <= 0 {
 		capacity = 1024
 	}
-	return &ttlLRU[K, V]{capacity: capacity, entries: make(map[K]*list.Element, capacity), order: list.New()}
+	return &ttlLRU[K, V]{capacity: capacity}
 }
 
 func (c *ttlLRU[K, V]) Get(key K) (V, bool) {
@@ -45,8 +48,14 @@ func (c *ttlLRU[K, V]) Get(key K) (V, bool) {
 
 func (c *ttlLRU[K, V]) GetWithRemaining(key K) (V, time.Duration, bool) {
 	var zero V
+	if !c.inited.Load() {
+		return zero, 0, false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if len(c.entries) == 0 {
+		return zero, 0, false
+	}
 	element, ok := c.entries[key]
 	if !ok {
 		return zero, 0, false
@@ -81,6 +90,16 @@ func (c *ttlLRU[K, V]) PutWithExpiry(key K, value V, ttl, initialRemaining time.
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.entries == nil {
+		capHint := c.capacity
+		if capHint <= 0 {
+			capHint = 1024
+			c.capacity = capHint
+		}
+		c.entries = make(map[K]*list.Element, capHint)
+		c.order = list.New()
+		c.inited.Store(true)
+	}
 	expires := time.Now().Add(initialRemaining)
 	if element, ok := c.entries[key]; ok {
 		entry := element.Value.(*ttlEntry[K, V])
@@ -105,8 +124,9 @@ func (c *ttlLRU[K, V]) PutWithExpiry(key K, value V, ttl, initialRemaining time.
 func (c *ttlLRU[K, V]) Reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.entries = make(map[K]*list.Element, c.capacity)
-	c.order.Init()
+	c.entries = nil
+	c.order = nil
+	c.inited.Store(false)
 }
 
 // validationCacheKey 覆盖全部会改变「通过/不通过」判断的因子：
@@ -134,7 +154,8 @@ type validationCacheKey struct {
 const validationCacheShards = 16
 
 type shardedValidationCache struct {
-	shards [validationCacheShards]*ttlLRU[validationCacheKey, ValidationResult]
+	shards   [validationCacheShards]*ttlLRU[validationCacheKey, ValidationResult]
+	shardBuf [validationCacheShards]ttlLRU[validationCacheKey, ValidationResult]
 }
 
 func newShardedValidationCache(capacity int) *shardedValidationCache {
@@ -144,7 +165,8 @@ func newShardedValidationCache(capacity int) *shardedValidationCache {
 		perShard = 16
 	}
 	for i := range cache.shards {
-		cache.shards[i] = newTTLLRU[validationCacheKey, ValidationResult](perShard)
+		cache.shardBuf[i].capacity = perShard
+		cache.shards[i] = &cache.shardBuf[i]
 	}
 	return cache
 }
@@ -287,24 +309,29 @@ func validationCacheFilePath() string {
 func (c *shardedValidationCache) Snapshot(now time.Time) []persistedValidationEntry {
 	var out []persistedValidationEntry
 	for _, shard := range c.shards {
+		if !shard.inited.Load() {
+			continue
+		}
 		shard.mu.Lock()
-		for el := shard.order.Front(); el != nil; {
-			next := el.Next()
-			ent := el.Value.(*ttlEntry[validationCacheKey, ValidationResult])
-			if !ent.expires.IsZero() && now.After(ent.expires) {
-				shard.order.Remove(el)
-				delete(shard.entries, ent.key)
+		if shard.order != nil {
+			for el := shard.order.Front(); el != nil; {
+				next := el.Next()
+				ent := el.Value.(*ttlEntry[validationCacheKey, ValidationResult])
+				if !ent.expires.IsZero() && now.After(ent.expires) {
+					shard.order.Remove(el)
+					delete(shard.entries, ent.key)
+					el = next
+					continue
+				}
+				if ent.value.Status == "passed" {
+					out = append(out, persistedValidationEntry{
+						Key:       ent.key,
+						Result:    cloneValidationResult(ent.value),
+						ExpiresAt: ent.expires.Unix(),
+					})
+				}
 				el = next
-				continue
 			}
-			if ent.value.Status == "passed" {
-				out = append(out, persistedValidationEntry{
-					Key:       ent.key,
-					Result:    cloneValidationResult(ent.value),
-					ExpiresAt: ent.expires.Unix(),
-				})
-			}
-			el = next
 		}
 		shard.mu.Unlock()
 	}

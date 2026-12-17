@@ -3,6 +3,8 @@ package compression
 import (
 	"encoding/json"
 	"fmt"
+	"math/rand"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -659,4 +661,198 @@ func TestDistillWindowsPathsPytestXdistGitDiffEmptyCtxAndPSVGuard(t *testing.T) 
 	if LooksLikeCodeToolOutput(nonContigColon.String()) {
 		t.Fatalf("non-contiguous colon numeric dump was misclassified as source code")
 	}
+}
+
+func TestCodeDistillMatchersDifferentialEquivalence(t *testing.T) {
+	origStructRE := regexp.MustCompile(`^\s*(?:[1-9]\d*(?:[:|\t]|→)\s*)?(?:package\s+\S+|import\s+|from\s+\S+\s+import|func\s+|async\s+def\s+|def\s+|class\s+|type\s+\S+\s+(?:struct|interface|enum|=)|export\s+(?:default\s+|async\s+)?(?:function|class|const|interface|type|enum)\b|(?:pub\s+)?(?:async\s+)?fn\s+|impl\b|trait\b|enum\b|const\s+\S+\s*=|var\s+\S+\s*=|Showing lines\b|(?:mux|router|app)\.(?:Handle|HandleFunc|Get|Post|Put|Delete|Use)\b|CREATE\s+TABLE\b|##\s|//\s*---|/\*.*?\*/|<!--.*?-->|TODO\b|FIXME\b|ERROR\b|FAIL\b|PANIC\b)`)
+	origSyntaxRE := regexp.MustCompile(`^\s*(?:[1-9]\d*(?:[:|\t]|→)\s*)?(?:func +|type +|import +|package +|class +|def +|function +|export +|const +|var +|return(?:[ ;(]|$)|if +.*\{|\}\s*(?:else\b.*)?)`)
+
+	cases := []string{
+		"",
+		"   ",
+		"0: func zeroLeading()",
+		"01: func zeroPadded()",
+		"1: func one()",
+		"42|  type Foo struct {",
+		"   123\timport \"fmt\"",
+		"    99→package main",
+		"123→   ",
+		"123 func noGutter()",
+		"1: 2: func doubleGutter()",
+		"package main",
+		"package ",
+		"package\tfoo",
+		"import \"os\"",
+		"import\t\"os\"",
+		"from pkg.mod import x",
+		"from pkg importy",
+		"from  import x",
+		"func foo()",
+		"func\tfoo()",
+		"async def run():",
+		"async\tdef\trun():",
+		"async fn run()",
+		"pub fn run()",
+		"pub async fn run()",
+		"pub async def run()",
+		"def run():",
+		"class Foo:",
+		"type Bar struct {",
+		"type Bar interface {",
+		"type Bar enum {",
+		"type Bar = int",
+		"type Bar structX",
+		"type Bar int",
+		"export function f()",
+		"export default function f()",
+		"export async function f()",
+		"export default async function f()",
+		"export constX = 1",
+		"export default class A",
+		"export interface I {}",
+		"export type T = string",
+		"export enum E {}",
+		"impl Foo for Bar",
+		"implX",
+		"trait Reader",
+		"enum Color",
+		"const x = 1",
+		"const x=1",
+		"const = 1",
+		"const ==1",
+		"const x y = 1",
+		"const x",
+		"var a=2",
+		"var a = 2",
+		"var = 2",
+		"Showing lines 1-20",
+		"Showing linesX",
+		"Showing\tlines 1-20",
+		"mux.HandleFunc(\"/\", h)",
+		"router.Get(\"/x\", h)",
+		"app.Use(mw)",
+		"app.HandleX()",
+		"CREATE TABLE users (",
+		"CREATE\tTABLE\tusers",
+		"CREATE TABLEX",
+		"## Heading",
+		"##\tHeading",
+		"### Heading",
+		"// --- section ---",
+		"//---",
+		"// --",
+		"/* inline comment */",
+		"/* unclosed",
+		"/* multi\nline */",
+		"<!-- html comment -->",
+		"<!-- multi\nline -->",
+		"TODO: fix",
+		"TODO_ITEM",
+		"FIXME",
+		"ERROR: boom",
+		"FAIL\tpkg",
+		"PANIC: crash",
+		"function foo()",
+		"return",
+		"return;",
+		"return(1)",
+		"return 1",
+		"return\n",
+		"returnVal",
+		"if err != nil {",
+		"if\terr != nil {",
+		"if   {",
+		"if a\n{",
+		"}",
+		"} else {",
+		"} else if x {",
+		"}foo",
+		"}\nbar",
+	}
+
+	for i, line := range cases {
+		if got, want := matchesCodeStructural(line), origStructRE.MatchString(line); got != want {
+			t.Fatalf("matchesCodeStructural case %d mismatch for %q: got=%v want=%v", i, line, got, want)
+		}
+		if got, want := matchesCodeLineSyntax(line), origSyntaxRE.MatchString(line); got != want {
+			t.Fatalf("matchesCodeLineSyntax case %d mismatch for %q: got=%v want=%v", i, line, got, want)
+		}
+	}
+
+	prefixes := []string{"", " ", "\t", "  1: ", "12|", "01:", "0:", "42\t", "   7→", "99→ ", "1: 2: ", "5x "}
+	tokens := []string{
+		"package", "import", "from", "func", "function", "async", "def", "pub", "fn",
+		"class", "type", "struct", "interface", "enum", "export", "default", "impl", "trait",
+		"const", "var", "Showing", "lines", "mux.", "router.", "app.", "Handle", "HandleFunc",
+		"Get", "Post", "Put", "Delete", "Use", "CREATE", "TABLE", "##", "//", "---", "/*", "*/",
+		"<!--", "-->", "TODO", "FIXME", "ERROR", "FAIL", "PANIC", "return", "if", "else",
+		"{", "}", "=", ";", "(", "x", "X", "_", " ", "\t", "\n", "\r",
+	}
+	rng := rand.New(rand.NewSource(777))
+	for i := 0; i < 3000; i++ {
+		var b strings.Builder
+		b.WriteString(prefixes[rng.Intn(len(prefixes))])
+		k := rng.Intn(7)
+		for j := 0; j < k; j++ {
+			b.WriteString(tokens[rng.Intn(len(tokens))])
+		}
+		line := b.String()
+		if got, want := matchesCodeStructural(line), origStructRE.MatchString(line); got != want {
+			t.Fatalf("matchesCodeStructural fuzz %d mismatch for %q: got=%v want=%v", i, line, got, want)
+		}
+		if got, want := matchesCodeLineSyntax(line), origSyntaxRE.MatchString(line); got != want {
+			t.Fatalf("matchesCodeLineSyntax fuzz %d mismatch for %q: got=%v want=%v", i, line, got, want)
+		}
+	}
+}
+
+func BenchmarkDistillToolResult(b *testing.B) {
+	var codeBuf strings.Builder
+	codeBuf.WriteString("     1→package server\n     2→\n     3→import \"context\"\n     4→\n")
+	for i := 5; i <= 360; i++ {
+		switch i % 25 {
+		case 0:
+			fmt.Fprintf(&codeBuf, "%6d→func handleRoute%03d(ctx context.Context, id string) error {\n", i, i)
+		case 1:
+			fmt.Fprintf(&codeBuf, "%6d→\tif id == \"\" {\n", i)
+		case 2:
+			fmt.Fprintf(&codeBuf, "%6d→\t\treturn errInvalidID\n", i)
+		case 3:
+			fmt.Fprintf(&codeBuf, "%6d→\t} else {\n", i)
+		default:
+			fmt.Fprintf(&codeBuf, "%6d→\t\tval%d := computeStep(%d, id)\n", i, i, i)
+		}
+	}
+	codePayload := codeBuf.String()
+
+	var testBuf strings.Builder
+	for i := 1; i <= 180; i++ {
+		fmt.Fprintf(&testBuf, "ok  \tgithub.com/example/app/pkg/service%03d\t0.%03ds\n", i, i%900+10)
+	}
+	testBuf.WriteString("--- FAIL: TestOrderRefundGuard (0.04s)\n    order_test.go:88: expected status 409, got 200\nFAIL\tgithub.com/example/app/pkg/order\t0.142s\n")
+	testPayload := testBuf.String()
+
+	b.Run("code_360L_epoch", func(b *testing.B) {
+		b.SetBytes(int64(len(codePayload)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_, _, _, ok := DistillToolResultDeterministic(codePayload, "epoch", nil)
+			if !ok {
+				b.Fatal("expected code distill to succeed")
+			}
+		}
+	})
+
+	b.Run("test_summary_180pkg_epoch", func(b *testing.B) {
+		b.SetBytes(int64(len(testPayload)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_, _, _, ok := DistillToolResultDeterministic(testPayload, "epoch", nil)
+			if !ok {
+				b.Fatal("expected test summary distill to succeed")
+			}
+		}
+	})
 }

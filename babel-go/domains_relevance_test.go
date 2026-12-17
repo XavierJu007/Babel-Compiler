@@ -6,7 +6,7 @@ import (
 )
 
 func TestDomainGuidanceDoesNotMatchReadOnlyInsideThreadOnly(t *testing.T) {
-	pack := builtinDomainPacks["application-security"]
+	pack := getBuiltinDomainPacks()["application-security"]
 	guidance := selectDomainGuidance([]DomainPack{pack}, "Keep the thread-only option unchanged.")
 	if strings.Contains(guidance, `"canonical":"操作范围与副作用"`) {
 		t.Fatalf("read-only matched inside the unrelated thread-only identifier: %s", guidance)
@@ -48,7 +48,7 @@ func TestBuiltinDomainTriggerPrecisionShortGuidanceAndCommonReservation(t *testi
 	isolateCompilerLibraries(t)
 
 	// 1. Common pack must not trigger on ubiquitous stopwords or substring matches like 若干.
-	common := builtinDomainPacks["common"]
+	common := getBuiltinDomainPacks()["common"]
 	for _, benign := range []string{
 		"If the user and system agree or not, it may or should wait after or before the check.",
 		"如果若干条件成立，不得跳过检查，之前和之后都要记录。",

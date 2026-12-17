@@ -2,12 +2,17 @@ import { useState } from 'react';
 import { Check, Copy, RefreshCw, Stethoscope, WifiOff } from 'lucide-react';
 import { copyToClipboard } from '../../components/proxy/formatters';
 import Button from '../../components/ui/Button';
-import { useRuntime } from '../../runtime/RuntimeContext';
+import { useRuntime, useStaleSeconds } from '../../runtime/RuntimeContext';
 import { resolveInstanceContext } from '../formatting/instance';
 import { formatClockTime } from '../formatting/tokens';
 
+function OfflineStaleNotice({ lastUpdatedAt }: { lastUpdatedAt: number }) {
+  const staleSeconds = useStaleSeconds(lastUpdatedAt, true);
+  return <>当前显示的是 {staleSeconds} 秒前的过期数据。依赖在线服务的操作已暂停。</>;
+}
+
 export default function OfflineBanner() {
-  const { connection, lastUpdatedAt, staleSeconds, error, reconnecting, reconnect, health } = useRuntime();
+  const { connection, lastUpdatedAt, error, reconnecting, reconnect, health } = useRuntime();
   const [diagOpen, setDiagOpen] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -42,9 +47,11 @@ export default function OfflineBanner() {
               </span>
             </div>
             <p className="m-0 text-xs text-[var(--text-secondary)] tabular-nums">
-              {lastUpdatedAt
-                ? `当前显示的是 ${staleSeconds} 秒前的过期数据。依赖在线服务的操作已暂停。`
-                : '无法连接到 Babel 本地代理进程。请确认服务仍在运行后重新连接。'}
+              {lastUpdatedAt ? (
+                <OfflineStaleNotice lastUpdatedAt={lastUpdatedAt} />
+              ) : (
+                '无法连接到 Babel 本地代理进程。请确认服务仍在运行后重新连接。'
+              )}
             </p>
           </div>
         </div>

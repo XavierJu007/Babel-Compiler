@@ -2,9 +2,11 @@ package telemetry
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -2495,6 +2498,431 @@ func (s *MemoryLedgerStore) TotalsSnapshot() (
 		t.ExactCount, t.EstimatedCount, t.AnyPricing
 }
 
+type rollupSnapshotEntry struct {
+	key    string
+	bucket LedgerRollupBucket
+}
+
+func writeJSONSliceStream[T any](bw *bufio.Writer, scratch *bytes.Buffer, enc *json.Encoder, items []T) error {
+	if items == nil {
+		_, err := bw.WriteString("null")
+		return err
+	}
+	if len(items) == 0 {
+		_, err := bw.WriteString("[]")
+		return err
+	}
+	if err := bw.WriteByte('['); err != nil {
+		return err
+	}
+	const chunkSize = 64
+	for i := 0; i < len(items); i += chunkSize {
+		end := min(i+chunkSize, len(items))
+		if i > 0 {
+			if err := bw.WriteByte(','); err != nil {
+				return err
+			}
+		}
+		scratch.Reset()
+		if err := enc.Encode(items[i:end]); err != nil {
+			return err
+		}
+		b := scratch.Bytes()
+		if len(b) > 0 && b[len(b)-1] == '\n' {
+			b = b[:len(b)-1]
+		}
+		if len(b) >= 2 && b[0] == '[' && b[len(b)-1] == ']' {
+			b = b[1 : len(b)-1]
+		}
+		if _, err := bw.Write(b); err != nil {
+			return err
+		}
+	}
+	return bw.WriteByte(']')
+}
+
+const jsonHexDigits = "0123456789abcdef"
+
+func appendJSONString(dst []byte, s string) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); {
+		if b := s[i]; b < utf8.RuneSelf {
+			if b >= 0x20 && b != '\\' && b != '"' && b != '<' && b != '>' && b != '&' {
+				i++
+				continue
+			}
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			switch b {
+			case '\\', '"':
+				dst = append(dst, '\\', b)
+			case '\b':
+				dst = append(dst, '\\', 'b')
+			case '\f':
+				dst = append(dst, '\\', 'f')
+			case '\n':
+				dst = append(dst, '\\', 'n')
+			case '\r':
+				dst = append(dst, '\\', 'r')
+			case '\t':
+				dst = append(dst, '\\', 't')
+			default:
+				dst = append(dst, '\\', 'u', '0', '0', jsonHexDigits[b>>4], jsonHexDigits[b&0x0f])
+			}
+			i++
+			start = i
+			continue
+		}
+		c, size := utf8.DecodeRuneInString(s[i:])
+		if c == utf8.RuneError && size == 1 {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = append(dst, "\ufffd"...)
+			i += size
+			start = i
+			continue
+		}
+		if c == '\u2028' || c == '\u2029' {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = append(dst, `\u202`...)
+			dst = append(dst, jsonHexDigits[c&0x0f])
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	return append(dst, '"')
+}
+
+func appendJSONFloat64(dst []byte, f float64) ([]byte, error) {
+	if math.IsInf(f, 0) || math.IsNaN(f) {
+		return dst, fmt.Errorf("json: unsupported float value: %v", f)
+	}
+	abs := math.Abs(f)
+	fmtByte := byte('f')
+	if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		fmtByte = 'e'
+	}
+	start := len(dst)
+	dst = strconv.AppendFloat(dst, f, fmtByte, -1, 64)
+	if fmtByte == 'e' {
+		n := len(dst)
+		if n-start >= 4 && dst[n-4] == 'e' && dst[n-3] == '-' && dst[n-2] == '0' {
+			dst[n-2] = dst[n-1]
+			dst = dst[:n-1]
+		}
+	}
+	return dst, nil
+}
+
+func appendPricingSnapshotJSON(dst []byte, p *PricingSnapshot) ([]byte, error) {
+	var err error
+	dst = append(dst, `{"consumer_input_usd_per_1m":`...)
+	if dst, err = appendJSONFloat64(dst, p.ConsumerInputUSDPer1M); err != nil {
+		return dst, err
+	}
+	dst = append(dst, `,"compiler_input_usd_per_1m":`...)
+	if dst, err = appendJSONFloat64(dst, p.CompilerInputUSDPer1M); err != nil {
+		return dst, err
+	}
+	dst = append(dst, `,"compiler_output_usd_per_1m":`...)
+	if dst, err = appendJSONFloat64(dst, p.CompilerOutputUSDPer1M); err != nil {
+		return dst, err
+	}
+	dst = append(dst, `,"cache_read_discount":`...)
+	if dst, err = appendJSONFloat64(dst, p.CacheReadDiscount); err != nil {
+		return dst, err
+	}
+	if p.Configured {
+		dst = append(dst, `,"configured":true`...)
+	}
+	if p.ConsumerConfigured {
+		dst = append(dst, `,"consumer_pricing_configured":true`...)
+	}
+	if p.CompilerConfigured {
+		dst = append(dst, `,"compiler_pricing_configured":true`...)
+	}
+	return append(dst, '}'), nil
+}
+
+func appendLedgerEntryJSON(dst []byte, e *LedgerEntry) ([]byte, error) {
+	var err error
+	dst = append(dst, `{"request_id":`...)
+	dst = appendJSONString(dst, e.RequestID)
+	if e.DryRunExperimentID != "" {
+		dst = append(dst, `,"dry_run_experiment_id":`...)
+		dst = appendJSONString(dst, e.DryRunExperimentID)
+	}
+	dst = append(dst, `,"unix_ts":`...)
+	dst = strconv.AppendInt(dst, e.UnixTS, 10)
+	dst = append(dst, `,"protocol":`...)
+	dst = appendJSONString(dst, e.Protocol)
+	dst = append(dst, `,"client_name":`...)
+	dst = appendJSONString(dst, e.ClientName)
+	if e.Profile != "" {
+		dst = append(dst, `,"profile":`...)
+		dst = appendJSONString(dst, e.Profile)
+	}
+	dst = append(dst, `,"upstream_model":`...)
+	dst = appendJSONString(dst, e.UpstreamModel)
+	dst = append(dst, `,"outcome":`...)
+	dst = appendJSONString(dst, e.Outcome)
+	dst = append(dst, `,"mode":`...)
+	dst = appendJSONString(dst, e.Mode)
+	dst = append(dst, `,"strategy":`...)
+	dst = appendJSONString(dst, e.Strategy)
+	dst = append(dst, `,"compression_source":`...)
+	dst = appendJSONString(dst, e.CompressionSource)
+	if e.CacheHit {
+		dst = append(dst, `,"cache_hit":true`...)
+	}
+	if e.Unmetered {
+		dst = append(dst, `,"unmetered":true`...)
+	}
+	if e.UpstreamOK {
+		dst = append(dst, `,"upstream_ok":true`...)
+	} else {
+		dst = append(dst, `,"upstream_ok":false`...)
+	}
+	dst = append(dst, `,"reason_code":`...)
+	dst = appendJSONString(dst, string(e.ReasonCode))
+	if e.ReasonLabel != "" {
+		dst = append(dst, `,"reason_label":`...)
+		dst = appendJSONString(dst, e.ReasonLabel)
+	}
+	dst = append(dst, `,"original_tokens":`...)
+	dst = strconv.AppendInt(dst, e.OriginalTokens, 10)
+	dst = append(dst, `,"sent_tokens":`...)
+	dst = strconv.AppendInt(dst, e.SentTokens, 10)
+	dst = append(dst, `,"saved_tokens":`...)
+	dst = strconv.AppendInt(dst, e.SavedTokens, 10)
+	if e.UpstreamCachedTokens != 0 {
+		dst = append(dst, `,"upstream_cached_tokens":`...)
+		dst = strconv.AppendInt(dst, e.UpstreamCachedTokens, 10)
+	}
+	if e.CompilerInputTokens != 0 {
+		dst = append(dst, `,"compiler_input_tokens":`...)
+		dst = strconv.AppendInt(dst, e.CompilerInputTokens, 10)
+	}
+	if e.CompilerOutputTokens != 0 {
+		dst = append(dst, `,"compiler_output_tokens":`...)
+		dst = strconv.AppendInt(dst, e.CompilerOutputTokens, 10)
+	}
+	if e.ValidatorInputTokens != 0 {
+		dst = append(dst, `,"validator_input_tokens":`...)
+		dst = strconv.AppendInt(dst, e.ValidatorInputTokens, 10)
+	}
+	if e.ValidatorOutputTokens != 0 {
+		dst = append(dst, `,"validator_output_tokens":`...)
+		dst = strconv.AppendInt(dst, e.ValidatorOutputTokens, 10)
+	}
+	if e.ModelCallsAccounted {
+		dst = append(dst, `,"model_calls_accounted":true`...)
+	}
+	if e.ExactMetering {
+		dst = append(dst, `,"exact_metering":true`...)
+	}
+	dst = append(dst, `,"metering_quality":{"original":`...)
+	dst = appendJSONString(dst, e.MeteringQuality.Original)
+	dst = append(dst, `,"sent":`...)
+	dst = appendJSONString(dst, e.MeteringQuality.Sent)
+	dst = append(dst, `,"savings":`...)
+	dst = appendJSONString(dst, e.MeteringQuality.Savings)
+	dst = append(dst, `,"pricing":`...)
+	dst = appendJSONString(dst, e.MeteringQuality.Pricing)
+	dst = append(dst, '}')
+	if e.PricingBasis != "" {
+		dst = append(dst, `,"pricing_basis":`...)
+		dst = appendJSONString(dst, e.PricingBasis)
+	}
+	dst = append(dst, `,"pricing_snapshot":`...)
+	if dst, err = appendPricingSnapshotJSON(dst, &e.PricingSnapshot); err != nil {
+		return dst, err
+	}
+	if e.PricingAvailable {
+		dst = append(dst, `,"pricing_available":true`...)
+	}
+	if e.OriginalCostUSD != 0 {
+		dst = append(dst, `,"original_cost_usd":`...)
+		if dst, err = appendJSONFloat64(dst, e.OriginalCostUSD); err != nil {
+			return dst, err
+		}
+	}
+	if e.GrossSavedUSD != 0 {
+		dst = append(dst, `,"gross_saved_usd":`...)
+		if dst, err = appendJSONFloat64(dst, e.GrossSavedUSD); err != nil {
+			return dst, err
+		}
+	}
+	if e.CompilerCostUSD != 0 {
+		dst = append(dst, `,"compiler_cost_usd":`...)
+		if dst, err = appendJSONFloat64(dst, e.CompilerCostUSD); err != nil {
+			return dst, err
+		}
+	}
+	if e.ValidatorCostUSD != 0 {
+		dst = append(dst, `,"validator_cost_usd":`...)
+		if dst, err = appendJSONFloat64(dst, e.ValidatorCostUSD); err != nil {
+			return dst, err
+		}
+	}
+	if e.UpstreamCacheSavedUSD != 0 {
+		dst = append(dst, `,"upstream_cache_saved_usd":`...)
+		if dst, err = appendJSONFloat64(dst, e.UpstreamCacheSavedUSD); err != nil {
+			return dst, err
+		}
+	}
+	if e.NetSavedUSD != 0 {
+		dst = append(dst, `,"net_saved_usd":`...)
+		if dst, err = appendJSONFloat64(dst, e.NetSavedUSD); err != nil {
+			return dst, err
+		}
+	}
+	if e.PotentialGrossSavedUSD != nil {
+		dst = append(dst, `,"potential_gross_saved_usd":`...)
+		if dst, err = appendJSONFloat64(dst, *e.PotentialGrossSavedUSD); err != nil {
+			return dst, err
+		}
+	}
+	if e.PotentialNetSavedUSD != nil {
+		dst = append(dst, `,"potential_net_saved_usd":`...)
+		if dst, err = appendJSONFloat64(dst, *e.PotentialNetSavedUSD); err != nil {
+			return dst, err
+		}
+	}
+	return append(dst, '}'), nil
+}
+
+func writeLedgerEntriesStream(bw *bufio.Writer, entries []LedgerEntry) error {
+	if entries == nil {
+		_, err := bw.WriteString("null")
+		return err
+	}
+	if len(entries) == 0 {
+		_, err := bw.WriteString("[]")
+		return err
+	}
+	buf := make([]byte, 0, 64*1024)
+	buf = append(buf, '[')
+	var err error
+	for i := range entries {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		if buf, err = appendLedgerEntryJSON(buf, &entries[i]); err != nil {
+			return err
+		}
+		if len(buf) >= 48*1024 {
+			if _, err = bw.Write(buf); err != nil {
+				return err
+			}
+			buf = buf[:0]
+		}
+	}
+	buf = append(buf, ']')
+	_, err = bw.Write(buf)
+	return err
+}
+
+func writePersistedLedgerStream(
+	bw *bufio.Writer,
+	entries []LedgerEntry,
+	modelCalls []ModelCallEntry,
+	compiles []CompileLedgerEntry,
+	rollups []rollupSnapshotEntry,
+	acceptedIDs []AcceptedCallID,
+) error {
+	if _, err := bw.WriteString(`{"schema_version":"` + LedgerSchemaVersion + `","entries":`); err != nil {
+		return err
+	}
+	if err := writeLedgerEntriesStream(bw, entries); err != nil {
+		return err
+	}
+	var scratch bytes.Buffer
+	var enc *json.Encoder
+	ensureEnc := func() {
+		if enc == nil {
+			scratch.Grow(64 * 1024)
+			enc = json.NewEncoder(&scratch)
+		}
+	}
+	if len(modelCalls) > 0 {
+		ensureEnc()
+		if _, err := bw.WriteString(`,"model_calls":`); err != nil {
+			return err
+		}
+		if err := writeJSONSliceStream(bw, &scratch, enc, modelCalls); err != nil {
+			return err
+		}
+	}
+	if len(compiles) > 0 {
+		ensureEnc()
+		if _, err := bw.WriteString(`,"compiles":`); err != nil {
+			return err
+		}
+		if err := writeJSONSliceStream(bw, &scratch, enc, compiles); err != nil {
+			return err
+		}
+	}
+	if len(rollups) > 0 {
+		ensureEnc()
+		sort.Slice(rollups, func(i, j int) bool { return rollups[i].key < rollups[j].key })
+		if _, err := bw.WriteString(`,"rollups":{`); err != nil {
+			return err
+		}
+		for i := range rollups {
+			if i > 0 {
+				if err := bw.WriteByte(','); err != nil {
+					return err
+				}
+			}
+			if err := bw.WriteByte('"'); err != nil {
+				return err
+			}
+			if _, err := bw.WriteString(rollups[i].key); err != nil {
+				return err
+			}
+			if _, err := bw.WriteString(`":`); err != nil {
+				return err
+			}
+			scratch.Reset()
+			if err := enc.Encode(&rollups[i].bucket); err != nil {
+				return err
+			}
+			b := scratch.Bytes()
+			if len(b) > 0 && b[len(b)-1] == '\n' {
+				b = b[:len(b)-1]
+			}
+			if _, err := bw.Write(b); err != nil {
+				return err
+			}
+		}
+		if err := bw.WriteByte('}'); err != nil {
+			return err
+		}
+	}
+	if len(acceptedIDs) > 0 {
+		ensureEnc()
+		if _, err := bw.WriteString(`,"accepted_call_ids":`); err != nil {
+			return err
+		}
+		if err := writeJSONSliceStream(bw, &scratch, enc, acceptedIDs); err != nil {
+			return err
+		}
+	}
+	_, err := bw.WriteString("}\n")
+	return err
+}
+
 // Save atomically persists the compact JSON ledger file.
 func (s *MemoryLedgerStore) Save(path string) error {
 	_, err := s.SaveWithStatus(path)
@@ -2525,12 +2953,13 @@ func (s *MemoryLedgerStore) SaveWithStatus(path string) (wrote bool, err error) 
 		}
 	}
 	if hasExpiredEntries {
-		pruned := make([]LedgerEntry, 0, len(s.entries))
-		for _, e := range s.entries {
-			if e.UnixTS >= cutoff {
-				pruned = append(pruned, e)
+		pruned := s.entries[:0]
+		for i := range s.entries {
+			if s.entries[i].UnixTS >= cutoff {
+				pruned = append(pruned, s.entries[i])
 			}
 		}
+		clear(s.entries[len(pruned):])
 		s.entries = pruned
 		prunedAny = true
 	}
@@ -2543,12 +2972,13 @@ func (s *MemoryLedgerStore) SaveWithStatus(path string) (wrote bool, err error) 
 		}
 	}
 	if hasExpiredCalls {
-		prunedCalls := make([]ModelCallEntry, 0, len(s.modelCalls))
-		for _, mc := range s.modelCalls {
-			if mc.UnixTS >= cutoff {
-				prunedCalls = append(prunedCalls, mc)
+		prunedCalls := s.modelCalls[:0]
+		for i := range s.modelCalls {
+			if s.modelCalls[i].UnixTS >= cutoff {
+				prunedCalls = append(prunedCalls, s.modelCalls[i])
 			}
 		}
+		clear(s.modelCalls[len(prunedCalls):])
 		s.modelCalls = prunedCalls
 		prunedAny = true
 	}
@@ -2564,12 +2994,13 @@ func (s *MemoryLedgerStore) SaveWithStatus(path string) (wrote bool, err error) 
 		}
 	}
 	if hasExpiredCompiles {
-		prunedCompiles := make([]CompileLedgerEntry, 0, len(s.compiles))
-		for _, c := range s.compiles {
-			if c.UnixTS >= cutoff {
-				prunedCompiles = append(prunedCompiles, c)
+		prunedCompiles := s.compiles[:0]
+		for i := range s.compiles {
+			if s.compiles[i].UnixTS >= cutoff {
+				prunedCompiles = append(prunedCompiles, s.compiles[i])
 			}
 		}
+		clear(s.compiles[len(prunedCompiles):])
 		s.compiles = prunedCompiles
 		prunedAny = true
 	}
@@ -2599,25 +3030,23 @@ func (s *MemoryLedgerStore) SaveWithStatus(path string) (wrote bool, err error) 
 
 	// A-P1-01: deep-copy every rollup bucket and all nested maps while holding s.mu.Lock()
 	// before releasing the mutex and streaming JSON encoding to disk.
-	var rollupsOut map[string]LedgerRollupBucket
+	var rollupsSnap []rollupSnapshotEntry
 	if len(s.rollups) > 0 {
-		rollupsOut = make(map[string]LedgerRollupBucket, len(s.rollups))
+		rollupsSnap = make([]rollupSnapshotEntry, 0, len(s.rollups))
 		for m, rb := range s.rollups {
-			rollupsOut[strconv.FormatInt(m, 10)] = cloneRollupBucket(rb)
+			rollupsSnap = append(rollupsSnap, rollupSnapshotEntry{
+				key:    strconv.FormatInt(m, 10),
+				bucket: cloneRollupBucket(rb),
+			})
 		}
 	}
 	var acceptedIDs []AcceptedCallID
 	if s.callDedup != nil {
 		acceptedIDs = s.callDedup.Snapshot()
 	}
-	doc := persistedLedgerDoc{
-		SchemaVersion:   LedgerSchemaVersion,
-		Entries:         append([]LedgerEntry(nil), s.entries...),
-		ModelCalls:      append([]ModelCallEntry(nil), s.modelCalls...),
-		Compiles:        append([]CompileLedgerEntry(nil), s.compiles...),
-		Rollups:         rollupsOut,
-		AcceptedCallIDs: acceptedIDs,
-	}
+	entriesSnap := append([]LedgerEntry(nil), s.entries...)
+	modelCallsSnap := append([]ModelCallEntry(nil), s.modelCalls...)
+	compilesSnap := append([]CompileLedgerEntry(nil), s.compiles...)
 	snapSeq := s.seq
 	s.mu.Unlock()
 
@@ -2636,8 +3065,7 @@ func (s *MemoryLedgerStore) SaveWithStatus(path string) (wrote bool, err error) 
 		return false, err
 	}
 	bw := bufio.NewWriterSize(f, 64*1024)
-	enc := json.NewEncoder(bw)
-	if err := enc.Encode(doc); err != nil {
+	if err := writePersistedLedgerStream(bw, entriesSnap, modelCallsSnap, compilesSnap, rollupsSnap, acceptedIDs); err != nil {
 		_ = f.Close()
 		return false, err
 	}
@@ -2678,6 +3106,15 @@ func (s *MemoryLedgerStore) Load(path string) error {
 		return err
 	}
 	var doc persistedLedgerDoc
+	if len(data) >= 4096 && bytes.Contains(data[:min(len(data), 128)], []byte(`"entries":[{`)) {
+		estCap := len(data) / 850
+		if s.maxEntries > 0 && estCap > s.maxEntries {
+			estCap = s.maxEntries
+		}
+		if estCap > 64 {
+			doc.Entries = make([]LedgerEntry, 0, estCap)
+		}
+	}
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return err
 	}
@@ -2690,21 +3127,37 @@ func (s *MemoryLedgerStore) Load(path string) error {
 	maxFuture := nowUnix + 3600
 	maxFutureMinute := floorDiv64(maxFuture, 60)
 
-	s.mu.Lock()
-	s.entries = s.entries[:0]
-	for _, e := range doc.Entries {
+	// Filter decoded slices in-place before acquiring s.mu so Load avoids re-growing
+	// undersized backing slices and minimizes mutex hold time.
+	keptEntries := doc.Entries[:0]
+	for i := range doc.Entries {
+		e := &doc.Entries[i]
 		if e.UnixTS < cutoff || e.UnixTS > maxFuture || e.OriginalTokens < 0 || e.SavedTokens < 0 {
 			continue
 		}
-		s.entries = append(s.entries, e)
+		keptEntries = append(keptEntries, *e)
 	}
+	clear(doc.Entries[len(keptEntries):])
+
+	keptCompiles := doc.Compiles[:0]
+	for i := range doc.Compiles {
+		c := &doc.Compiles[i]
+		if c.UnixTS < cutoff || c.UnixTS > maxFuture || c.OriginalTokens < 0 || c.ReducedTokens < 0 {
+			continue
+		}
+		keptCompiles = append(keptCompiles, *c)
+	}
+	clear(doc.Compiles[len(keptCompiles):])
+
+	s.mu.Lock()
+	s.entries = keptEntries
 	s.rollups = make(map[int64]*LedgerRollupBucket, len(doc.Rollups))
 	for rawKey, rb := range doc.Rollups {
 		minute, parseErr := strconv.ParseInt(rawKey, 10, 64)
 		if parseErr != nil || minute < cutoffMinute || minute > maxFutureMinute {
 			continue
 		}
-		rbCopy := cloneRollupBucket(&rb)
+		rbCopy := rb
 		s.rollups[minute] = &rbCopy
 	}
 	if s.maxEntries > 0 && len(s.entries) > s.maxEntries {
@@ -2713,35 +3166,43 @@ func (s *MemoryLedgerStore) Load(path string) error {
 			b := s.ensureRollupLocked(s.entries[i].UnixTS)
 			rollupEntryIntoBucket(b, &s.entries[i])
 		}
-		s.entries = s.entries[drop:]
+		copy(s.entries, s.entries[drop:])
+		clear(s.entries[len(s.entries)-drop:])
+		s.entries = s.entries[:len(s.entries)-drop]
 	}
-	s.modelCalls = s.modelCalls[:0]
 	dedupCap := s.maxDedupCallIDs
 	if dedupCap <= 0 {
 		dedupCap = max(DefaultMaxModelCalls, s.maxModelCalls)
 	}
 	s.callDedup = newBoundedCallIDSet(time.Duration(s.retentionSeconds)*time.Second, dedupCap)
-	for _, mc := range doc.ModelCalls {
+	keptCalls := doc.ModelCalls[:0]
+	for i := range doc.ModelCalls {
+		mc := &doc.ModelCalls[i]
 		if mc.UnixTS < cutoff || mc.UnixTS > maxFuture || mc.InputTokens < 0 || mc.OutputTokens < 0 || mc.CostUSD < 0 {
 			continue
 		}
 		if mc.CallID != "" && !s.callDedup.Accept(mc.CallID, mc.UnixTS) {
 			continue
 		}
-		s.modelCalls = append(s.modelCalls, mc)
+		keptCalls = append(keptCalls, *mc)
 	}
+	clear(doc.ModelCalls[len(keptCalls):])
+	s.modelCalls = keptCalls
 	if s.maxModelCalls > 0 && len(s.modelCalls) > s.maxModelCalls {
 		drop := len(s.modelCalls) - s.maxModelCalls
 		for i := 0; i < drop; i++ {
 			b := s.ensureRollupLocked(s.modelCalls[i].UnixTS)
 			rollupModelCallIntoBucket(b, &s.modelCalls[i])
 		}
-		s.modelCalls = s.modelCalls[drop:]
+		copy(s.modelCalls, s.modelCalls[drop:])
+		clear(s.modelCalls[len(s.modelCalls)-drop:])
+		s.modelCalls = s.modelCalls[:len(s.modelCalls)-drop]
 	}
 	// R4-P2-02: restore durable bounded CallID metadata AFTER raw modelCalls so rolled-up CallIDs survive restart.
 	if len(doc.AcceptedCallIDs) > 0 {
-		validAccepted := make([]AcceptedCallID, 0, len(doc.AcceptedCallIDs))
-		for _, ac := range doc.AcceptedCallIDs {
+		validAccepted := doc.AcceptedCallIDs[:0]
+		for i := range doc.AcceptedCallIDs {
+			ac := doc.AcceptedCallIDs[i]
 			if ac.CallID == "" || ac.UnixTS < cutoff || ac.UnixTS > maxFuture {
 				continue
 			}
@@ -2749,20 +3210,16 @@ func (s *MemoryLedgerStore) Load(path string) error {
 		}
 		s.callDedup.Seed(validAccepted, nowUnix)
 	}
-	s.compiles = s.compiles[:0]
-	for _, c := range doc.Compiles {
-		if c.UnixTS < cutoff || c.UnixTS > maxFuture || c.OriginalTokens < 0 || c.ReducedTokens < 0 {
-			continue
-		}
-		s.compiles = append(s.compiles, c)
-	}
+	s.compiles = keptCompiles
 	if s.maxCompiles > 0 && len(s.compiles) > s.maxCompiles {
 		drop := len(s.compiles) - s.maxCompiles
 		for i := 0; i < drop; i++ {
 			b := s.ensureRollupLocked(s.compiles[i].UnixTS)
 			rollupCompileIntoBucket(b, &s.compiles[i])
 		}
-		s.compiles = s.compiles[drop:]
+		copy(s.compiles, s.compiles[drop:])
+		clear(s.compiles[len(s.compiles)-drop:])
+		s.compiles = s.compiles[:len(s.compiles)-drop]
 	}
 	s.dirty = false
 	s.pendingEvents = 0

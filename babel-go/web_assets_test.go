@@ -168,8 +168,8 @@ func TestUIAssetsEmbeddedAndAllowlisted(t *testing.T) {
 			if res.Header().Get("Content-Security-Policy") != localDataCSP ||
 				res.Header().Get("X-Content-Type-Options") != "nosniff" ||
 				res.Header().Get("X-Frame-Options") != "DENY" ||
-				res.Header().Get("Cache-Control") != "no-store" {
-				t.Fatalf("%s %s missing security headers: %v", method, p, res.Header())
+				res.Header().Get("Cache-Control") != "public, max-age=31536000, immutable" {
+				t.Fatalf("%s %s missing security or immutable cache headers: %v", method, p, res.Header())
 			}
 			if method == http.MethodGet && res.Body.Len() == 0 {
 				t.Fatalf("%s %s returned empty body", method, p)
@@ -208,5 +208,60 @@ func TestUIAssetsEmbeddedAndAllowlisted(t *testing.T) {
 	handler.ServeHTTP(traversal, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/ui/../config.go", nil))
 	if traversal.Code == http.StatusOK || strings.Contains(traversal.Body.String(), "package main") {
 		t.Fatalf("path traversal leaked source: status=%d", traversal.Code)
+	}
+}
+
+func TestUIAssetsCacheControlImmutableAndIndexNoStore(t *testing.T) {
+	handler := guardedLocalHandler(t)
+
+	// Find a content-hashed JS chunk under /ui/assets/.
+	var jsAsset string
+	for _, p := range uiAssetPaths() {
+		if strings.HasPrefix(p, "/ui/assets/") && strings.HasSuffix(p, ".js") {
+			jsAsset = p
+			break
+		}
+	}
+	if jsAsset == "" {
+		t.Fatal("expected at least one /ui/assets/*.js bundle")
+	}
+
+	// Content-hashed /ui/assets/*.js gets long-lived immutable caching on GET and HEAD.
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		req := httptest.NewRequest(method, "http://127.0.0.1:8080"+jsAsset, nil)
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		if res.Code != http.StatusOK {
+			t.Fatalf("%s %s status=%d, want 200", method, jsAsset, res.Code)
+		}
+		if got := res.Header().Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+			t.Fatalf("%s %s Cache-Control = %q, want public, max-age=31536000, immutable", method, jsAsset, got)
+		}
+	}
+
+	// Root index.html must NEVER be cached long-term (stays no-store).
+	indexReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/", nil)
+	indexReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	indexRes := httptest.NewRecorder()
+	handler.ServeHTTP(indexRes, indexReq)
+	if indexRes.Code != http.StatusOK {
+		t.Fatalf("GET / status=%d, want 200", indexRes.Code)
+	}
+	if got := indexRes.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("GET / Cache-Control = %q, want no-store", got)
+	}
+
+	// Missing /ui/assets/* (404) and rejected methods (405) must still return no-store.
+	missingRes := httptest.NewRecorder()
+	handler.ServeHTTP(missingRes, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/ui/assets/missing-chunk.js", nil))
+	if missingRes.Code != http.StatusNotFound || missingRes.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("404 /ui/assets/* got status=%d cache-control=%q", missingRes.Code, missingRes.Header().Get("Cache-Control"))
+	}
+
+	postRes := httptest.NewRecorder()
+	handler.ServeHTTP(postRes, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080"+jsAsset, nil))
+	if postRes.Code != http.StatusMethodNotAllowed || postRes.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("405 /ui/assets/* got status=%d cache-control=%q", postRes.Code, postRes.Header().Get("Cache-Control"))
 	}
 }

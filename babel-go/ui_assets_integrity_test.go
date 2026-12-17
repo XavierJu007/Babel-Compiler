@@ -21,6 +21,7 @@ func uiAssetSHA256Hex(data []byte) string {
 }
 
 func TestUIAssetsIntegrityIndexAndReferences(t *testing.T) {
+	ensureUIAssetsLoaded()
 	rawIndex, err := fs.ReadFile(uiDistFS, "ui/dist/index.html")
 	if err != nil {
 		t.Fatalf("embedded ui/dist/index.html missing: %v", err)
@@ -69,6 +70,7 @@ func TestUIAssetsIntegrityIndexAndReferences(t *testing.T) {
 }
 
 func TestUIAssetsIntegrityManifestAndDiskParity(t *testing.T) {
+	ensureUIAssetsLoaded()
 	embeddedHashes := make(map[string]string)
 	if err := fs.WalkDir(uiDistFS, "ui/dist", func(fpath string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {

@@ -240,7 +240,6 @@ const DEFAULT_RUNTIME: RuntimeContextValue = {
   policy: 'active',
   strategyPreset: 'balanced',
   stale: false,
-  staleSeconds: 0,
   error: null,
   health: null,
   logsSnapshot: null,
@@ -304,15 +303,12 @@ export function RuntimeProvider({
   const [healthFetchedAt, setHealthFetchedAt] = useState<number | null>(initialNow);
   const [logsSnapshotFetchedAt, setLogsSnapshotFetchedAt] = useState<number | null>(null);
   const [activeDataSource, setActiveDataSource] = useState<RuntimeDataSource>(initialHealth ? 'health' : null);
-  const [staleSeconds, setStaleSeconds] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
   const [reconnecting, setReconnecting] = useState(false);
   const [authRevision, setAuthRevision] = useState(0);
 
   const healthAbortRef = useRef<AbortController | null>(null);
   const seqRef = useRef(0);
-  const lastUpdatedAtRef = useRef<number | null>(lastUpdatedAt);
-  lastUpdatedAtRef.current = lastUpdatedAt;
   const lastAcceptedCursorRef = useRef<SnapshotOrderCursor | null>(
     initialHealth ? extractSnapshotCursor(initialHealth, initialNow) : null,
   );
@@ -366,13 +362,11 @@ export function RuntimeProvider({
       );
       healthRef.current = data;
       connectionRef.current = nextConn;
-      lastUpdatedAtRef.current = receivedAt;
       setHealth(data);
       setConnection(nextConn);
       setHealthFetchedAt(startedAt);
       setActiveDataSource('health');
       setLastUpdatedAt(receivedAt);
-      setStaleSeconds(0);
       setError(null);
       return true;
     } catch (err) {
@@ -383,9 +377,6 @@ export function RuntimeProvider({
       connectionRef.current = 'offline';
       setConnection('offline');
       setError(err instanceof Error ? err.message : '无法连接到 Babel 本地服务');
-      if (lastUpdatedAtRef.current) {
-        setStaleSeconds(Math.max(0, Math.floor((Date.now() - lastUpdatedAtRef.current) / 1000)));
-      }
       return false;
     }
   }, []);
@@ -507,13 +498,11 @@ export function RuntimeProvider({
     const nextConn = deriveConnectionFromHealth(next);
     healthRef.current = next;
     logsSnapshotRef.current = snapshot;
-    lastUpdatedAtRef.current = receivedAt;
     connectionRef.current = nextConn;
     setLogsSnapshot(snapshot);
     setLogsSnapshotFetchedAt(effectiveStartedAt);
     setActiveDataSource('logs');
     setLastUpdatedAt(receivedAt);
-    setStaleSeconds(0);
     setError(null);
     setHealth(next);
     setConnection((curr) => (curr === 'offline' ? curr : nextConn));
@@ -545,9 +534,6 @@ export function RuntimeProvider({
     connectionRef.current = 'offline';
     setConnection('offline');
     if (reason) setError(reason);
-    if (lastUpdatedAtRef.current) {
-      setStaleSeconds(Math.max(0, Math.floor((Date.now() - lastUpdatedAtRef.current) / 1000)));
-    }
   }, []);
 
   const bumpAuthRevision = useCallback(() => {
@@ -600,17 +586,6 @@ export function RuntimeProvider({
     };
   }, [refreshHealth]);
 
-  // Update relative age counter while page is visible
-  useEffect(() => {
-    if (disableAutoPolling || lastUpdatedAt === null) return undefined;
-    const tickMs = connection === 'offline' ? 1000 : lowPower ? 10000 : 5000;
-    const timer = window.setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
-      setStaleSeconds(Math.max(0, Math.floor((Date.now() - lastUpdatedAt) / 1000)));
-    }, tickMs);
-    return () => window.clearInterval(timer);
-  }, [connection, disableAutoPolling, lastUpdatedAt, lowPower]);
-
   const stale = connection === 'offline';
   const isOffline = connection === 'offline';
   const compiler = useMemo(() => deriveCompilerStatus(health), [health]);
@@ -629,7 +604,6 @@ export function RuntimeProvider({
       policy,
       strategyPreset,
       stale,
-      staleSeconds,
       error,
       health,
       logsSnapshot,
@@ -663,7 +637,6 @@ export function RuntimeProvider({
       refreshHealth,
       reportConnectivityFailure,
       stale,
-      staleSeconds,
       strategyPreset,
       syncFromLogsSnapshot,
     ],
@@ -675,3 +648,5 @@ export function RuntimeProvider({
 export function useRuntime(): RuntimeContextValue {
   return useContext(RuntimeContext);
 }
+
+export { useStaleSeconds } from './useStaleSeconds';

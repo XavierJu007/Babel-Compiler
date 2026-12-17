@@ -8,7 +8,6 @@ import (
 	"unicode/utf8"
 )
 
-var quotedLiteralRegex = regexp.MustCompile(`"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|“[^”\r\n]*”|‘[^’\r\n]*’|「[^」\r\n]*」|『[^』\r\n]*』`)
 var exactQuoteContext = regexp.MustCompile(`(?i)逐字|原样|不得改写|不可改写|不翻译|保留为|\b(?:verbatim|literal|exact(?:ly)?|do not translate|don't translate)\b`)
 var optionalExactQuoteContext = regexp.MustCompile(`(?:无需|无须|不必|不用|不需要|不要求)\s*(?:(?:保持|保留)\s*)?(?:逐字|原样)(?:\s*保留(?:为)?)?`)
 var exactQuoteSuffix = regexp.MustCompile(`(?i)^\s*(?:(?:必须|需要|需|须|应|要|请)\s*)?(?:(?:保持|保留)\s*)?(?:逐字|原样|不得改写|不可改写|不翻译)|^\s*(?:must\s+be\s+)?(?:kept\s+)?(?:verbatim|exact(?:ly)?)\b`)
@@ -21,26 +20,150 @@ type quotedText struct {
 	raw, value string
 }
 
+// scanASCIIQuotedEnd matches "(?:\\[^\r\n]|[^"\\\r\n])*" (or single-quote equivalent)
+// starting at start. When unclosed before \r/\n/EOF, failPos records the stop index so
+// subsequent occurrences of the same quote byte before failPos can be skipped in O(1).
+func scanASCIIQuotedEnd(s string, start int, quote byte) (end int, failPos int, ok bool) {
+	n := len(s)
+	for j := start + 1; j < n; {
+		c := s[j]
+		if c == quote {
+			return j + 1, 0, true
+		}
+		if c == '\r' || c == '\n' {
+			return 0, j, false
+		}
+		if c == '\\' {
+			if j+1 >= n || s[j+1] == '\r' || s[j+1] == '\n' {
+				return 0, j, false
+			}
+			j += 2
+			continue
+		}
+		j++
+	}
+	return 0, n, false
+}
+
+// scanCJKQuotedEnd matches a 3-byte UTF-8 CJK/typographic quote pair whose closing
+// delimiter has bytes (close0, 0x80, close2) with no intervening \r or \n.
+func scanCJKQuotedEnd(s string, start int, close0, close2 byte) (end int, failPos int, ok bool) {
+	n := len(s)
+	for j := start + 3; j < n; j++ {
+		c := s[j]
+		if c == '\r' || c == '\n' {
+			return 0, j, false
+		}
+		if c == close0 && j+2 < n && s[j+1] == 0x80 && s[j+2] == close2 {
+			return j + 3, 0, true
+		}
+	}
+	return 0, n, false
+}
+
 func quotedTexts(s string) []quotedText {
-	if !strings.ContainsAny(s, "\"'“‘「『") {
+	n := len(s)
+	if n < 2 {
 		return nil
 	}
 	var result []quotedText
-	for offset := 0; offset < len(s); {
-		loc := quotedLiteralRegex.FindStringIndex(s[offset:])
-		if loc == nil {
-			break
+	doubleFailUntil := -1
+	singleFailUntil := -1
+	ldqFailUntil := -1 // “ ”
+	lsqFailUntil := -1 // ‘ ’
+	lcjFailUntil := -1 // 「 」
+	lcwFailUntil := -1 // 『 』
+	for i := 0; i < n; {
+		switch s[i] {
+		case '"':
+			if i >= doubleFailUntil {
+				if end, failPos, ok := scanASCIIQuotedEnd(s, i, '"'); ok {
+					result = append(result, quotedText{i, end, s[i:end], s[i+1 : end-1]})
+					i = end
+					continue
+				} else {
+					doubleFailUntil = failPos
+				}
+			}
+			i++
+		case '\'':
+			if i >= singleFailUntil {
+				if end, failPos, ok := scanASCIIQuotedEnd(s, i, '\''); ok {
+					if (i > 0 && isASCIIIdentifier(s[i-1])) || (end < n && isASCIIIdentifier(s[end])) {
+						i++ // An English apostrophe may precede a real quote.
+						continue
+					}
+					result = append(result, quotedText{i, end, s[i:end], s[i+1 : end-1]})
+					i = end
+					continue
+				} else {
+					singleFailUntil = failPos
+				}
+			}
+			i++
+		case 0xe2:
+			if i+2 < n && s[i+1] == 0x80 {
+				switch s[i+2] {
+				case 0x9c: // “
+					if i >= ldqFailUntil {
+						if end, failPos, ok := scanCJKQuotedEnd(s, i, 0xe2, 0x9d); ok {
+							result = append(result, quotedText{i, end, s[i:end], s[i+3 : end-3]})
+							i = end
+							continue
+						} else {
+							ldqFailUntil = failPos
+						}
+					}
+					i += 3
+					continue
+				case 0x98: // ‘
+					if i >= lsqFailUntil {
+						if end, failPos, ok := scanCJKQuotedEnd(s, i, 0xe2, 0x99); ok {
+							result = append(result, quotedText{i, end, s[i:end], s[i+3 : end-3]})
+							i = end
+							continue
+						} else {
+							lsqFailUntil = failPos
+						}
+					}
+					i += 3
+					continue
+				}
+			}
+			i++
+		case 0xe3:
+			if i+2 < n && s[i+1] == 0x80 {
+				switch s[i+2] {
+				case 0x8c: // 「
+					if i >= lcjFailUntil {
+						if end, failPos, ok := scanCJKQuotedEnd(s, i, 0xe3, 0x8d); ok {
+							result = append(result, quotedText{i, end, s[i:end], s[i+3 : end-3]})
+							i = end
+							continue
+						} else {
+							lcjFailUntil = failPos
+						}
+					}
+					i += 3
+					continue
+				case 0x8e: // 『
+					if i >= lcwFailUntil {
+						if end, failPos, ok := scanCJKQuotedEnd(s, i, 0xe3, 0x8f); ok {
+							result = append(result, quotedText{i, end, s[i:end], s[i+3 : end-3]})
+							i = end
+							continue
+						} else {
+							lcwFailUntil = failPos
+						}
+					}
+					i += 3
+					continue
+				}
+			}
+			i++
+		default:
+			i++
 		}
-		start, end := offset+loc[0], offset+loc[1]
-		raw := s[start:end]
-		offset = end
-		if raw[0] == '\'' && (start > 0 && isASCIIIdentifier(s[start-1]) || end < len(s) && isASCIIIdentifier(s[end])) {
-			offset = start + 1 // An English apostrophe may precede a real quote.
-			continue
-		}
-		_, left := utf8.DecodeRuneInString(raw)
-		_, right := utf8.DecodeLastRuneInString(raw)
-		result = append(result, quotedText{start, end, raw, raw[left : len(raw)-right]})
 	}
 	return result
 }

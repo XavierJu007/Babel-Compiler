@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -57,9 +58,7 @@ func setConfigPathOverride(p string) {
 	configPathOverrideMu.Lock()
 	configPathOverride = strings.TrimSpace(p)
 	configPathOverrideMu.Unlock()
-	configMutex.Lock()
-	configCache.valid = false
-	configMutex.Unlock()
+	resetConfigCache()
 }
 
 func currentConfigPathOverride() string {
@@ -136,39 +135,95 @@ func defaultProfile() Profile {
 // 每个代理请求都会读取配置。缓存按「绝对路径 + 文件元信息 + 环境变量指纹」
 // 校验，外部改写（测试里的 os.WriteFile、手工编辑、t.Setenv）仍能立即生效。
 
+const configStatRecheckTTL = 250 * time.Millisecond
+
+type configEnvState struct {
+	baseURL               string
+	model                 string
+	apiKey                string
+	upstreamURL           string
+	upstreamOpenAI        string
+	upstreamAnthropic     string
+	upstreamGemini        string
+	tokenEncoding         string
+	validationMode        string
+	auditProfile          string
+	fallbackProfile       string
+	disableThinking       string
+	reasoningEffort       string
+	allowWorkspaceEnvRefs string
+	babelConfig           string
+	home                  string
+	userProfile           string
+	pathOverride          string
+}
+
 var (
-	configMutex sync.RWMutex
+	configClockBase = time.Now()
+	configMutex     sync.RWMutex
 	// configMutationMutex 串行化 /api/config 的读-改-写，避免并发保存丢更新。
 	configMutationMutex sync.Mutex
 	configCache         struct {
-		valid    bool
-		absPath  string
-		exists   bool
-		fileInfo os.FileInfo
-		modTime  time.Time
-		size     int64
-		envKey   string
-		cfg      Config
+		valid          bool
+		absPath        string
+		exists         bool
+		fileInfo       os.FileInfo
+		modTime        time.Time
+		size           int64
+		envState       configEnvState
+		validUntilMono atomic.Int64
+		cfg            Config
 	}
 )
 
+func resetConfigCache() {
+	configMutex.Lock()
+	configCache.valid = false
+	configCache.validUntilMono.Store(0)
+	configMutex.Unlock()
+}
+
+func currentConfigEnvState() configEnvState {
+	return configEnvState{
+		baseURL:               os.Getenv("BABEL_BASE_URL"),
+		model:                 os.Getenv("BABEL_MODEL"),
+		apiKey:                os.Getenv("BABEL_API_KEY"),
+		upstreamURL:           os.Getenv("BABEL_UPSTREAM_URL"),
+		upstreamOpenAI:        os.Getenv("BABEL_UPSTREAM_OPENAI"),
+		upstreamAnthropic:     os.Getenv("BABEL_UPSTREAM_ANTHROPIC"),
+		upstreamGemini:        os.Getenv("BABEL_UPSTREAM_GEMINI"),
+		tokenEncoding:         os.Getenv("BABEL_TOKEN_ENCODING"),
+		validationMode:        os.Getenv("BABEL_VALIDATION_MODE"),
+		auditProfile:          os.Getenv("BABEL_AUDIT_PROFILE"),
+		fallbackProfile:       os.Getenv("BABEL_FALLBACK_PROFILE"),
+		disableThinking:       os.Getenv("BABEL_DISABLE_THINKING"),
+		reasoningEffort:       os.Getenv("BABEL_REASONING_EFFORT"),
+		allowWorkspaceEnvRefs: os.Getenv("BABEL_ALLOW_WORKSPACE_ENV_REFS"),
+		babelConfig:           os.Getenv("BABEL_CONFIG"),
+		home:                  os.Getenv("HOME"),
+		userProfile:           os.Getenv("USERPROFILE"),
+		pathOverride:          currentConfigPathOverride(),
+	}
+}
+
 func configEnvFingerprint() string {
+	s := currentConfigEnvState()
 	return strings.Join([]string{
-		os.Getenv("BABEL_BASE_URL"),
-		os.Getenv("BABEL_MODEL"),
-		os.Getenv("BABEL_API_KEY"),
-		os.Getenv("BABEL_UPSTREAM_URL"),
-		os.Getenv("BABEL_UPSTREAM_OPENAI"),
-		os.Getenv("BABEL_UPSTREAM_ANTHROPIC"),
-		os.Getenv("BABEL_UPSTREAM_GEMINI"),
-		os.Getenv("BABEL_TOKEN_ENCODING"),
-		os.Getenv("BABEL_VALIDATION_MODE"),
-		os.Getenv("BABEL_AUDIT_PROFILE"),
-		os.Getenv("BABEL_FALLBACK_PROFILE"),
-		os.Getenv("BABEL_DISABLE_THINKING"),
-		os.Getenv("BABEL_REASONING_EFFORT"),
-		os.Getenv("BABEL_ALLOW_WORKSPACE_ENV_REFS"),
-		os.Getenv("BABEL_CONFIG"),
+		s.baseURL,
+		s.model,
+		s.apiKey,
+		s.upstreamURL,
+		s.upstreamOpenAI,
+		s.upstreamAnthropic,
+		s.upstreamGemini,
+		s.tokenEncoding,
+		s.validationMode,
+		s.auditProfile,
+		s.fallbackProfile,
+		s.disableThinking,
+		s.reasoningEffort,
+		s.allowWorkspaceEnvRefs,
+		s.babelConfig,
 	}, "\x00")
 }
 
@@ -263,8 +318,8 @@ func loadConfigFromDiskChecked(path string) (Config, error) {
 	return cfg, nil
 }
 
-func configCacheFreshLocked(absPath, envKey string, fi os.FileInfo, statErr error) bool {
-	if !configCache.valid || configCache.absPath != absPath || configCache.envKey != envKey {
+func configCacheFreshLocked(absPath string, envState configEnvState, fi os.FileInfo, statErr error) bool {
+	if !configCache.valid || configCache.absPath != absPath || configCache.envState != envState {
 		return false
 	}
 	if statErr != nil {
@@ -275,18 +330,57 @@ func configCacheFreshLocked(absPath, envKey string, fi os.FileInfo, statErr erro
 		fi.ModTime().Equal(configCache.modTime) && fi.Size() == configCache.size
 }
 
+func configMonoNow() int64 {
+	// Ensure monotonic timestamp is always >= 1 so 0 strictly means "expired/invalidated".
+	v := int64(time.Since(configClockBase))
+	if v < 1 {
+		return 1
+	}
+	return v
+}
+
 func loadConfig() Config {
+	return loadConfigInternal(true, false)
+}
+
+// loadConfigHot returns an immutable read-only Config snapshot for hot proxy/read paths,
+// avoiding per-request os.Lstat / filepath.Abs / map clone within a 250ms monotonic
+// stat-recheck window. Any in-process config write, path override, or env change
+// invalidates the cache immediately.
+func loadConfigHot() Config {
+	return loadConfigInternal(false, true)
+}
+
+func loadConfigInternal(clone, useTTL bool) Config {
+	envState := currentConfigEnvState()
+	if useTTL {
+		nowMono := configMonoNow()
+		configMutex.RLock()
+		if configCache.valid && configCache.envState == envState && nowMono < configCache.validUntilMono.Load() {
+			cached := configCache.cfg
+			if clone {
+				cached = cloneConfig(cached)
+			}
+			configMutex.RUnlock()
+			return cached
+		}
+		configMutex.RUnlock()
+	}
+
 	path := configPath()
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		absPath = path
 	}
-	envKey := configEnvFingerprint()
 	fi, statErr := os.Lstat(absPath)
 
 	configMutex.RLock()
-	if configCacheFreshLocked(absPath, envKey, fi, statErr) {
-		cached := cloneConfig(configCache.cfg)
+	if configCacheFreshLocked(absPath, envState, fi, statErr) {
+		configCache.validUntilMono.Store(configMonoNow() + int64(configStatRecheckTTL))
+		cached := configCache.cfg
+		if clone {
+			cached = cloneConfig(cached)
+		}
 		configMutex.RUnlock()
 		return cached
 	}
@@ -296,19 +390,27 @@ func loadConfig() Config {
 	defer configMutex.Unlock()
 
 	fi, statErr = os.Lstat(absPath)
-	if configCacheFreshLocked(absPath, envKey, fi, statErr) {
-		return cloneConfig(configCache.cfg)
+	if configCacheFreshLocked(absPath, envState, fi, statErr) {
+		configCache.validUntilMono.Store(configMonoNow() + int64(configStatRecheckTTL))
+		if clone {
+			return cloneConfig(configCache.cfg)
+		}
+		return configCache.cfg
 	}
 
 	cfg, loadErr := loadConfigFromDiskChecked(absPath)
-	if loadErr != nil && !os.IsNotExist(loadErr) && configCache.valid && configCache.absPath == absPath && configCache.envKey == envKey {
+	if loadErr != nil && !os.IsNotExist(loadErr) && configCache.valid && configCache.absPath == absPath && configCache.envState == envState {
 		// Preserve the last known good configuration snapshot if an external
 		// reload fails due to malformed JSON or oversized file limits.
-		return cloneConfig(configCache.cfg)
+		configCache.validUntilMono.Store(0)
+		if clone {
+			return cloneConfig(configCache.cfg)
+		}
+		return configCache.cfg
 	}
 	configCache.valid = true
 	configCache.absPath = absPath
-	configCache.envKey = envKey
+	configCache.envState = envState
 	configCache.exists = statErr == nil
 	configCache.fileInfo = fi
 	if statErr == nil {
@@ -319,7 +421,11 @@ func loadConfig() Config {
 		configCache.size = 0
 	}
 	configCache.cfg = cloneConfig(cfg)
-	return cfg
+	configCache.validUntilMono.Store(configMonoNow() + int64(configStatRecheckTTL))
+	if clone {
+		return cfg
+	}
+	return configCache.cfg
 }
 
 // loadConfigForWrite loads the on-disk config strictly for read-modify-write
@@ -402,6 +508,7 @@ func writeConfigFile(cfg Config) error {
 		return err
 	}
 	configCache.valid = false
+	configCache.validUntilMono.Store(0)
 	return nil
 }
 

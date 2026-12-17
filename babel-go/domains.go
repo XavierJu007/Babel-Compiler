@@ -83,8 +83,17 @@ var (
 	domainsMutex          sync.RWMutex
 	loadedDomains         map[string]DomainPack
 	domainFileErrors      map[string]error
-	builtinDomainPacks    = mustLoadBuiltinDomains()
+
+	builtinDomainPacksOnce sync.Once
+	builtinDomainPacksData map[string]DomainPack
 )
+
+func getBuiltinDomainPacks() map[string]DomainPack {
+	builtinDomainPacksOnce.Do(func() {
+		builtinDomainPacksData = mustLoadBuiltinDomains()
+	})
+	return builtinDomainPacksData
+}
 
 func globalDomainsDir() string {
 	home, err := os.UserHomeDir()
@@ -518,8 +527,9 @@ func reloadDomainsFromDirs(globalDir, workspaceDir string) (int, error) {
 // The lifecycle lock covers the entire snapshot, not just the final assignment:
 // an earlier slow scan must not overwrite a newer completed reload/save.
 func reloadDomainsFromDirsLocked(globalDir, workspaceDir string) (int, error) {
-	next := make(map[string]DomainPack, len(builtinDomainPacks))
-	for name, p := range builtinDomainPacks {
+	builtins := getBuiltinDomainPacks()
+	next := make(map[string]DomainPack, len(builtins))
+	for name, p := range builtins {
 		// Builtin snapshots are already prepared and immutable on read paths.
 		next[name] = p
 	}

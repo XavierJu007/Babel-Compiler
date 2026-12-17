@@ -27,7 +27,7 @@ func TestPublicSymbolCatalogPreservesBuiltinsAndReturnsCopy(t *testing.T) {
 			t.Errorf("required public symbol missing: %s", name)
 		}
 	}
-	for _, pack := range builtinDomainPacks {
+	for _, pack := range getBuiltinDomainPacks() {
 		for _, entry := range pack.Entries {
 			for _, symbol := range entry.Symbols {
 				if found[symbol.Symbol] != symbol.Meaning {

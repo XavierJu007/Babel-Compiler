@@ -336,7 +336,7 @@ func proxyMetricsSnapshot() map[string]uint64 {
 }
 
 func proxyROISummary() map[string]any {
-	effProfile, _ := resolveEffectiveServerProfile(loadConfig())
+	effProfile, _ := resolveEffectiveServerProfile(loadConfigHot())
 	return proxyROISummaryForProfile(effProfile)
 }
 
@@ -1143,28 +1143,33 @@ func (s *sseUsageSampler) dispatchEvent() {
 }
 
 func (s *sseUsageSampler) processLine(line []byte) {
-	line = bytes.TrimRight(line, "\r")
+	for len(line) > 0 && line[len(line)-1] == '\r' {
+		line = line[:len(line)-1]
+	}
 	if len(line) == 0 {
 		s.dispatchEvent()
 		return
 	}
-	trimmedLeft := bytes.TrimLeft(line, " \t")
+	trimmedLeft := line
+	for len(trimmedLeft) > 0 && (trimmedLeft[0] == ' ' || trimmedLeft[0] == '\t') {
+		trimmedLeft = trimmedLeft[1:]
+	}
 	if len(trimmedLeft) == 0 || trimmedLeft[0] == ':' {
 		return
 	}
-	if bytes.HasPrefix(trimmedLeft, []byte("event:")) {
-		s.eventName = string(bytes.TrimSpace(trimmedLeft[len("event:"):]))
+	if len(trimmedLeft) >= 6 && string(trimmedLeft[:6]) == "event:" {
+		s.eventName = string(bytes.TrimSpace(trimmedLeft[6:]))
 		return
 	}
-	if bytes.HasPrefix(trimmedLeft, []byte("data:")) {
-		val := trimmedLeft[len("data:"):]
+	if len(trimmedLeft) >= 5 && string(trimmedLeft[:5]) == "data:" {
+		val := trimmedLeft[5:]
 		if len(val) > 0 && val[0] == ' ' {
 			val = val[1:]
 		}
 		s.appendDataLine(val)
 		return
 	}
-	if bytes.Equal(trimmedLeft, []byte("data")) {
+	if len(trimmedLeft) == 4 && string(trimmedLeft) == "data" {
 		s.appendDataLine(nil)
 	}
 }
@@ -1290,32 +1295,73 @@ func parseSSEDataPayload(line []byte) []byte {
 	return payload
 }
 
+// hasOpenAISSEInterestingHint performs a single-pass anchor scan equivalent to checking
+// bytes.Contains for `"error"`, `"response.failed"`, `"response.incomplete"`,
+// `finish_reason`, and `prompt_tokens`, avoiding 5 full-line scans on every text delta.
+func hasOpenAISSEInterestingHint(b []byte) bool {
+	n := len(b)
+	if n < 7 {
+		return false
+	}
+	for i := 2; i < n-4; i++ {
+		switch b[i] {
+		case 'r':
+			if b[i+1] == 'r' && b[i-1] == 'e' && b[i-2] == '"' && b[i+2] == 'o' && b[i+3] == 'r' && b[i+4] == '"' {
+				return true
+			}
+		case '_':
+			if i >= 6 && i+7 <= n {
+				seg := string(b[i-6 : i+7])
+				if seg == "finish_reason" || seg == "prompt_tokens" {
+					return true
+				}
+			}
+		case '.':
+			if i >= 9 && i+8 <= n && string(b[i-9:i+1]) == `"response.` {
+				if string(b[i+1:i+8]) == `failed"` {
+					return true
+				}
+				if i+12 <= n && string(b[i+1:i+12]) == `incomplete"` {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func extractSSEDataValueFast(line []byte) (val []byte, ok bool) {
+	if len(line) >= 6 && string(line[:6]) == "data: " {
+		v := line[6:]
+		if len(v) > 0 && v[0] > ' ' && v[0] < 0x80 && v[len(v)-1] > ' ' && v[len(v)-1] < 0x80 {
+			return v, true
+		}
+		return bytes.TrimSpace(v), true
+	}
+	trimmed := bytes.TrimSpace(line)
+	if !bytes.HasPrefix(trimmed, []byte("data:")) {
+		return nil, false
+	}
+	return bytes.TrimSpace(trimmed[len("data:"):]), true
+}
+
 func newOpenAISSEUsageSampler() *sseUsageSampler {
 	return &sseUsageSampler{
 		inspectEvent: func(eventName string, dataLine []byte) sseInspectResult {
-			if sseEventNameIsError(eventName) {
+			if eventName != "" && sseEventNameIsError(eventName) {
 				return sseInspectResult{isError: true}
 			}
 			if len(dataLine) == 0 {
 				return sseInspectResult{}
 			}
-			trimmed := bytes.TrimSpace(dataLine)
-			if bytes.HasPrefix(trimmed, []byte("data:")) {
-				val := bytes.TrimSpace(trimmed[len("data:"):])
-				if bytes.Equal(val, []byte("[DONE]")) {
-					return sseInspectResult{terminal: true}
-				}
-			}
-			hasErrHint := bytes.Contains(dataLine, []byte(`"error"`)) ||
-				bytes.Contains(dataLine, []byte(`"response.failed"`)) ||
-				bytes.Contains(dataLine, []byte(`"response.incomplete"`))
-			hasFinishHint := bytes.Contains(dataLine, []byte("finish_reason"))
-			hasUsageHint := bytes.Contains(dataLine, []byte("prompt_tokens"))
-			if !hasErrHint && !hasFinishHint && !hasUsageHint {
+			payload, ok := extractSSEDataValueFast(dataLine)
+			if !ok || len(payload) == 0 {
 				return sseInspectResult{}
 			}
-			payload := parseSSEDataPayload(dataLine)
-			if payload == nil {
+			if len(payload) == 6 && string(payload) == "[DONE]" {
+				return sseInspectResult{terminal: true}
+			}
+			if !hasOpenAISSEInterestingHint(payload) {
 				return sseInspectResult{}
 			}
 			var chunk struct {
@@ -2360,7 +2406,7 @@ func v1PassthroughProxyHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfg := loadConfig()
+	cfg := loadConfigHot()
 	p, err := resolveProxyProfile(r, cfg)
 	if err != nil {
 		writeProxyError(w, protocol, http.StatusBadRequest, "invalid_request_error", err.Error())

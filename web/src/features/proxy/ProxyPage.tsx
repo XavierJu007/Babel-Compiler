@@ -29,6 +29,7 @@ import {
   recordRetiredInstance,
   shouldAcceptSnapshot,
   useRuntime,
+  useStaleSeconds,
   type RuntimePolicyOptimisticPatch,
   type SnapshotOrderCursor,
 } from '../../runtime/RuntimeContext';
@@ -54,6 +55,15 @@ export interface ViewProps {
   authRevision: number;
   onNavigate?: (tab: string) => void;
   onRefreshHealth?: () => void | Promise<void>;
+}
+
+function SyncFreshnessBadge({ lastUpdatedAt }: { lastUpdatedAt: number }) {
+  const staleSeconds = useStaleSeconds(lastUpdatedAt, false);
+  return (
+    <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
+      已同步 {staleSeconds}s 前
+    </span>
+  );
 }
 
 export function notifyHealthRefresh(onRefreshHealth?: () => void | Promise<void>): void {
@@ -483,10 +493,8 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
           <div className="flex flex-wrap items-center gap-2.5">
             <h1 className="m-0 text-xl font-semibold text-[var(--text-primary)]">透明代理</h1>
             <StatusTag tone={runtimeStatusBadge.tone} label={runtimeStatusBadge.label} />
-            {!isOffline && runtime.lastUpdatedAt && (
-              <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
-                已同步 {runtime.staleSeconds}s 前
-              </span>
+            {!isOffline && runtime.lastUpdatedAt !== null && (
+              <SyncFreshnessBadge lastUpdatedAt={runtime.lastUpdatedAt} />
             )}
             {stale && <StatusTag tone="warn" label="显示过期缓存" />}
           </div>

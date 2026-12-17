@@ -497,9 +497,15 @@ func isEffectiveHTTPSRequest(r *http.Request) bool {
 }
 
 func (g *localHTTPGuard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	protected := &localResponseWriter{ResponseWriter: w, page: r.URL.Path == "/" && (r.Method == http.MethodGet || r.Method == http.MethodHead)}
+	isGetOrHead := r.Method == http.MethodGet || r.Method == http.MethodHead
+	protected := &localResponseWriter{
+		ResponseWriter: w,
+		page:           r.URL.Path == "/" && isGetOrHead,
+		immutableAsset: strings.HasPrefix(r.URL.Path, "/ui/assets/") && isGetOrHead,
+	}
 	reject := func(status int, detail string) {
 		protected.page = false
+		protected.immutableAsset = false
 		protected.Header().Set("Content-Type", "application/json; charset=utf-8")
 		protected.WriteHeader(status)
 		_ = json.NewEncoder(protected).Encode(map[string]string{"detail": detail})
@@ -724,8 +730,8 @@ func sanitizeCORSRequestHeaders(raw string) string {
 // the local browser boundary with its own HTML policy, sniffing, or duplicate CORS headers.
 type localResponseWriter struct {
 	http.ResponseWriter
-	page, wroteHeader bool
-	corsOrigin        string
+	page, wroteHeader, immutableAsset bool
+	corsOrigin                        string
 }
 
 func headerContainsToken(values []string, token string) bool {
@@ -746,7 +752,9 @@ func (w *localResponseWriter) WriteHeader(status int) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("Cache-Control", "no-store")
+	if !(w.immutableAsset && status == http.StatusOK && w.Header().Get("Cache-Control") != "") {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	policy := localDataCSP
 	if w.page {
 		policy = localPageCSP

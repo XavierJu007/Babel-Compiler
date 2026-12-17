@@ -96,23 +96,23 @@ type tokenCountCacheShard struct {
 	entries map[tokenCountCacheKey]int
 	slots   []tokenCountCacheSlot
 	hand    int
+	inited  atomic.Bool
 }
 
 type shardedTokenCountCache struct {
-	shards [tokenCountCacheShards]*tokenCountCacheShard
+	perShard int
+	shards   [tokenCountCacheShards]*tokenCountCacheShard
+	shardBuf [tokenCountCacheShards]tokenCountCacheShard
 }
 
 func newShardedTokenCountCache(capacity int) *shardedTokenCountCache {
-	cache := &shardedTokenCountCache{}
 	perShard := capacity / tokenCountCacheShards
 	if perShard < 16 {
 		perShard = 16
 	}
+	cache := &shardedTokenCountCache{perShard: perShard}
 	for i := range cache.shards {
-		cache.shards[i] = &tokenCountCacheShard{
-			entries: make(map[tokenCountCacheKey]int, perShard),
-			slots:   make([]tokenCountCacheSlot, perShard),
-		}
+		cache.shards[i] = &cache.shardBuf[i]
 	}
 	return cache
 }
@@ -123,6 +123,9 @@ func (c *shardedTokenCountCache) shardFor(key tokenCountCacheKey) *tokenCountCac
 
 func (c *shardedTokenCountCache) Get(key tokenCountCacheKey) (int, bool) {
 	s := c.shardFor(key)
+	if !s.inited.Load() {
+		return 0, false
+	}
 	s.mu.RLock()
 	idx, ok := s.entries[key]
 	if !ok {
@@ -141,6 +144,15 @@ func (c *shardedTokenCountCache) Get(key tokenCountCacheKey) (int, bool) {
 func (c *shardedTokenCountCache) Put(key tokenCountCacheKey, tokens int) {
 	s := c.shardFor(key)
 	s.mu.Lock()
+	if s.entries == nil {
+		perShard := c.perShard
+		if perShard < 16 {
+			perShard = 16
+		}
+		s.entries = make(map[tokenCountCacheKey]int, perShard)
+		s.slots = make([]tokenCountCacheSlot, perShard)
+		s.inited.Store(true)
+	}
 	if idx, ok := s.entries[key]; ok {
 		s.slots[idx].tokens = tokens
 		s.slots[idx].ref.Store(true)
@@ -209,19 +221,18 @@ type bpeMedPieceShard struct {
 	entries map[bpeMedPieceKey]int
 	slots   []bpeMedPieceSlot
 	hand    int
+	inited  atomic.Bool
 }
 
 type shardedBPEMedPieceCache struct {
-	shards [bpeMedPieceShards]*bpeMedPieceShard
+	shards   [bpeMedPieceShards]*bpeMedPieceShard
+	shardBuf [bpeMedPieceShards]bpeMedPieceShard
 }
 
 func newShardedBPEMedPieceCache() *shardedBPEMedPieceCache {
 	c := &shardedBPEMedPieceCache{}
 	for i := range c.shards {
-		c.shards[i] = &bpeMedPieceShard{
-			entries: make(map[bpeMedPieceKey]int, bpeMedPiecePerShard),
-			slots:   make([]bpeMedPieceSlot, bpeMedPiecePerShard),
-		}
+		c.shards[i] = &c.shardBuf[i]
 	}
 	return c
 }
@@ -239,6 +250,9 @@ func bpeMedShardIndex(piece string, enc uint8) int {
 
 func (c *shardedBPEMedPieceCache) Get(piece string, enc uint8) (int, bool) {
 	s := c.shards[bpeMedShardIndex(piece, enc)]
+	if !s.inited.Load() {
+		return 0, false
+	}
 	s.mu.RLock()
 	idx, ok := s.entries[bpeMedPieceKey{piece: piece, enc: enc}]
 	if !ok {
@@ -257,6 +271,11 @@ func (c *shardedBPEMedPieceCache) Get(piece string, enc uint8) (int, bool) {
 func (c *shardedBPEMedPieceCache) Put(piece string, enc uint8, tokens int) {
 	s := c.shards[bpeMedShardIndex(piece, enc)]
 	s.mu.Lock()
+	if s.entries == nil {
+		s.entries = make(map[bpeMedPieceKey]int, bpeMedPiecePerShard)
+		s.slots = make([]bpeMedPieceSlot, bpeMedPiecePerShard)
+		s.inited.Store(true)
+	}
 	if idx, ok := s.entries[bpeMedPieceKey{piece: piece, enc: enc}]; ok {
 		s.slots[idx].tokens = tokens
 		s.slots[idx].ref.Store(true)

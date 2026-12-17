@@ -27,10 +27,309 @@ const (
 )
 
 var (
-	codeStructuralRE    = regexp.MustCompile(`^\s*(?:[1-9]\d*(?:[:|\t]|→)\s*)?(?:package\s+\S+|import\s+|from\s+\S+\s+import|func\s+|async\s+def\s+|def\s+|class\s+|type\s+\S+\s+(?:struct|interface|enum|=)|export\s+(?:default\s+|async\s+)?(?:function|class|const|interface|type|enum)\b|(?:pub\s+)?(?:async\s+)?fn\s+|impl\b|trait\b|enum\b|const\s+\S+\s*=|var\s+\S+\s*=|Showing lines\b|(?:mux|router|app)\.(?:Handle|HandleFunc|Get|Post|Put|Delete|Use)\b|CREATE\s+TABLE\b|##\s|//\s*---|/\*.*?\*/|<!--.*?-->|TODO\b|FIXME\b|ERROR\b|FAIL\b|PANIC\b)`)
-	codeLineSyntaxRE    = regexp.MustCompile(`^\s*(?:[1-9]\d*(?:[:|\t]|→)\s*)?(?:func +|type +|import +|package +|class +|def +|function +|export +|const +|var +|return(?:[ ;(]|$)|if +.*\{|\}\s*(?:else\b.*)?)`)
 	distillDiagMarkerRE = regexp.MustCompile(`(?i)(?:error|fail(?:ed|ure)?|panic|fatal|warn(?:ing)?|exception|traceback|assertion|exit\s+code|status=|summary|total|passed|--- fail|^ok\t|✔|✖|CrashLoopBackOff|ImagePullBackOff|OOMKilled|Exited\s*\(|ERR_PNPM_)`)
 )
+
+func isRE2WordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func hasRE2WordEnd(s string, end int) bool {
+	return end == len(s) || !isRE2WordByte(s[end])
+}
+
+func skipRE2Spaces(s string, i int) (int, bool) {
+	start := i
+	for i < len(s) && isRE2ASCIIWhitespace(s[i]) {
+		i++
+	}
+	return i, i > start
+}
+
+func skipRE2NonSpaces(s string, i int) (int, bool) {
+	start := i
+	for i < len(s) && !isRE2ASCIIWhitespace(s[i]) {
+		i++
+	}
+	return i, i > start
+}
+
+// stripCodeLineGutterPrefix strips `^\s*(?:[1-9]\d*(?:[:|\t]|→)\s*)?`.
+// Because no codeStructural or codeLineSyntax body alternative starts with [1-9],
+// a leading [1-9] not followed by a valid gutter immediately returns ok=false.
+func stripCodeLineGutterPrefix(line string) (string, bool) {
+	n := len(line)
+	i := 0
+	for i < n && isRE2ASCIIWhitespace(line[i]) {
+		i++
+	}
+	if i >= n {
+		return "", false
+	}
+	if line[i] >= '1' && line[i] <= '9' {
+		for i < n && line[i] >= '0' && line[i] <= '9' {
+			i++
+		}
+		if i >= n {
+			return "", false
+		}
+		switch line[i] {
+		case ':', '|', '\t':
+			i++
+		case 0xe2:
+			if i+3 <= n && line[i+1] == 0x86 && line[i+2] == 0x92 {
+				i += 3
+			} else {
+				return "", false
+			}
+		default:
+			return "", false
+		}
+		for i < n && isRE2ASCIIWhitespace(line[i]) {
+			i++
+		}
+		if i >= n {
+			return "", false
+		}
+	}
+	return line[i:], true
+}
+
+func matchesNonSpaceThenEq(s string, p int) bool {
+	q, ok := skipRE2NonSpaces(s, p)
+	if !ok {
+		return false
+	}
+	if q > p+1 && strings.IndexByte(s[p+1:q], '=') >= 0 {
+		return true
+	}
+	r, _ := skipRE2Spaces(s, q)
+	return r < len(s) && s[r] == '='
+}
+
+func matchesRouterMethodWord(s string) bool {
+	for _, m := range [...]string{"HandleFunc", "Handle", "Get", "Post", "Put", "Delete", "Use"} {
+		if strings.HasPrefix(s, m) && hasRE2WordEnd(s, len(m)) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchesCodeStructural is an exact zero-regex replacement for codeStructuralRE:
+// ^\s*(?:[1-9]\d*(?:[:|\t]|→)\s*)?(?:package\s+\S+|import\s+|from\s+\S+\s+import|func\s+|async\s+def\s+|def\s+|class\s+|type\s+\S+\s+(?:struct|interface|enum|=)|export\s+(?:default\s+|async\s+)?(?:function|class|const|interface|type|enum)\b|(?:pub\s+)?(?:async\s+)?fn\s+|impl\b|trait\b|enum\b|const\s+\S+\s*=|var\s+\S+\s*=|Showing lines\b|(?:mux|router|app)\.(?:Handle|HandleFunc|Get|Post|Put|Delete|Use)\b|CREATE\s+TABLE\b|##\s|//\s*---|/\*.*?\*/|<!--.*?-->|TODO\b|FIXME\b|ERROR\b|FAIL\b|PANIC\b)
+func matchesCodeStructural(line string) bool {
+	rest, ok := stripCodeLineGutterPrefix(line)
+	if !ok {
+		return false
+	}
+	switch rest[0] {
+	case 'p':
+		if strings.HasPrefix(rest, "package") {
+			if p, ok := skipRE2Spaces(rest, 7); ok && p < len(rest) {
+				return true
+			}
+		} else if strings.HasPrefix(rest, "pub") {
+			if p, ok := skipRE2Spaces(rest, 3); ok {
+				if strings.HasPrefix(rest[p:], "async") {
+					if p2, ok2 := skipRE2Spaces(rest, p+5); ok2 {
+						p = p2
+					}
+				}
+				if strings.HasPrefix(rest[p:], "fn") {
+					if _, ok2 := skipRE2Spaces(rest, p+2); ok2 {
+						return true
+					}
+				}
+			}
+		}
+	case 'i':
+		if strings.HasPrefix(rest, "import") {
+			if _, ok := skipRE2Spaces(rest, 6); ok {
+				return true
+			}
+		} else if strings.HasPrefix(rest, "impl") && hasRE2WordEnd(rest, 4) {
+			return true
+		}
+	case 'f':
+		if strings.HasPrefix(rest, "func") {
+			if _, ok := skipRE2Spaces(rest, 4); ok {
+				return true
+			}
+		} else if strings.HasPrefix(rest, "fn") {
+			if _, ok := skipRE2Spaces(rest, 2); ok {
+				return true
+			}
+		} else if strings.HasPrefix(rest, "from") {
+			if p, ok := skipRE2Spaces(rest, 4); ok {
+				if q, ok2 := skipRE2NonSpaces(rest, p); ok2 {
+					if r, ok3 := skipRE2Spaces(rest, q); ok3 && strings.HasPrefix(rest[r:], "import") {
+						return true
+					}
+				}
+			}
+		}
+	case 'a':
+		if strings.HasPrefix(rest, "async") {
+			if p, ok := skipRE2Spaces(rest, 5); ok {
+				if strings.HasPrefix(rest[p:], "def") {
+					if _, ok2 := skipRE2Spaces(rest, p+3); ok2 {
+						return true
+					}
+				} else if strings.HasPrefix(rest[p:], "fn") {
+					if _, ok2 := skipRE2Spaces(rest, p+2); ok2 {
+						return true
+					}
+				}
+			}
+		} else if strings.HasPrefix(rest, "app.") {
+			return matchesRouterMethodWord(rest[4:])
+		}
+	case 'd':
+		if strings.HasPrefix(rest, "def") {
+			if _, ok := skipRE2Spaces(rest, 3); ok {
+				return true
+			}
+		}
+	case 'c':
+		if strings.HasPrefix(rest, "class") {
+			if _, ok := skipRE2Spaces(rest, 5); ok {
+				return true
+			}
+		} else if strings.HasPrefix(rest, "const") {
+			if p, ok := skipRE2Spaces(rest, 5); ok {
+				return matchesNonSpaceThenEq(rest, p)
+			}
+		}
+	case 'v':
+		if strings.HasPrefix(rest, "var") {
+			if p, ok := skipRE2Spaces(rest, 3); ok {
+				return matchesNonSpaceThenEq(rest, p)
+			}
+		}
+	case 't':
+		if strings.HasPrefix(rest, "type") {
+			if p, ok := skipRE2Spaces(rest, 4); ok {
+				if q, ok2 := skipRE2NonSpaces(rest, p); ok2 {
+					if r, ok3 := skipRE2Spaces(rest, q); ok3 && r < len(rest) {
+						tail := rest[r:]
+						if tail[0] == '=' || strings.HasPrefix(tail, "struct") || strings.HasPrefix(tail, "interface") || strings.HasPrefix(tail, "enum") {
+							return true
+						}
+					}
+				}
+			}
+		} else if strings.HasPrefix(rest, "trait") && hasRE2WordEnd(rest, 5) {
+			return true
+		}
+	case 'e':
+		if strings.HasPrefix(rest, "enum") && hasRE2WordEnd(rest, 4) {
+			return true
+		}
+		if strings.HasPrefix(rest, "export") {
+			if p, ok := skipRE2Spaces(rest, 6); ok {
+				if strings.HasPrefix(rest[p:], "default") {
+					if p2, ok2 := skipRE2Spaces(rest, p+7); ok2 {
+						p = p2
+					}
+				} else if strings.HasPrefix(rest[p:], "async") {
+					if p2, ok2 := skipRE2Spaces(rest, p+5); ok2 {
+						p = p2
+					}
+				}
+				tail := rest[p:]
+				for _, kw := range [...]string{"function", "class", "const", "interface", "type", "enum"} {
+					if strings.HasPrefix(tail, kw) && hasRE2WordEnd(tail, len(kw)) {
+						return true
+					}
+				}
+			}
+		}
+	case 'S':
+		return strings.HasPrefix(rest, "Showing lines") && hasRE2WordEnd(rest, len("Showing lines"))
+	case 'm':
+		if strings.HasPrefix(rest, "mux.") {
+			return matchesRouterMethodWord(rest[4:])
+		}
+	case 'r':
+		if strings.HasPrefix(rest, "router.") {
+			return matchesRouterMethodWord(rest[7:])
+		}
+	case 'C':
+		if strings.HasPrefix(rest, "CREATE") {
+			if p, ok := skipRE2Spaces(rest, 6); ok {
+				return strings.HasPrefix(rest[p:], "TABLE") && hasRE2WordEnd(rest, p+5)
+			}
+		}
+	case '#':
+		return len(rest) >= 3 && rest[1] == '#' && isRE2ASCIIWhitespace(rest[2])
+	case '/':
+		if len(rest) >= 5 && rest[1] == '/' {
+			p, _ := skipRE2Spaces(rest, 2)
+			return strings.HasPrefix(rest[p:], "---")
+		}
+		if len(rest) >= 4 && rest[1] == '*' {
+			if idx := strings.Index(rest[2:], "*/"); idx >= 0 {
+				return strings.IndexByte(rest[2:2+idx], '\n') < 0
+			}
+		}
+	case '<':
+		if strings.HasPrefix(rest, "<!--") {
+			if idx := strings.Index(rest[4:], "-->"); idx >= 0 {
+				return strings.IndexByte(rest[4:4+idx], '\n') < 0
+			}
+		}
+	case 'T':
+		return strings.HasPrefix(rest, "TODO") && hasRE2WordEnd(rest, 4)
+	case 'F':
+		return (strings.HasPrefix(rest, "FIXME") && hasRE2WordEnd(rest, 5)) ||
+			(strings.HasPrefix(rest, "FAIL") && hasRE2WordEnd(rest, 4))
+	case 'E':
+		return strings.HasPrefix(rest, "ERROR") && hasRE2WordEnd(rest, 5)
+	case 'P':
+		return strings.HasPrefix(rest, "PANIC") && hasRE2WordEnd(rest, 5)
+	}
+	return false
+}
+
+// matchesCodeLineSyntax is an exact zero-regex replacement for codeLineSyntaxRE:
+// ^\s*(?:[1-9]\d*(?:[:|\t]|→)\s*)?(?:func +|type +|import +|package +|class +|def +|function +|export +|const +|var +|return(?:[ ;(]|$)|if +.*\{|\}\s*(?:else\b.*)?)
+func matchesCodeLineSyntax(line string) bool {
+	rest, ok := stripCodeLineGutterPrefix(line)
+	if !ok {
+		return false
+	}
+	switch rest[0] {
+	case 'f':
+		return strings.HasPrefix(rest, "func ") || strings.HasPrefix(rest, "function ")
+	case 't':
+		return strings.HasPrefix(rest, "type ")
+	case 'i':
+		if strings.HasPrefix(rest, "import ") {
+			return true
+		}
+		if strings.HasPrefix(rest, "if ") {
+			if brace := strings.IndexByte(rest[3:], '{'); brace >= 0 {
+				return strings.IndexByte(rest[3:3+brace], '\n') < 0
+			}
+		}
+	case 'p':
+		return strings.HasPrefix(rest, "package ")
+	case 'c':
+		return strings.HasPrefix(rest, "class ") || strings.HasPrefix(rest, "const ")
+	case 'd':
+		return strings.HasPrefix(rest, "def ")
+	case 'e':
+		return strings.HasPrefix(rest, "export ")
+	case 'v':
+		return strings.HasPrefix(rest, "var ")
+	case 'r':
+		return strings.HasPrefix(rest, "return") && (len(rest) == 6 || rest[6] == ' ' || rest[6] == ';' || rest[6] == '(')
+	case '}':
+		return true
+	}
+	return false
+}
 
 type distillGutterKind uint8
 
@@ -241,10 +540,10 @@ func looksLikeCodeToolOutput(cleaned string) bool {
 					tabNonNumHeaderCount++
 				}
 			}
-			if codeSyntaxCount < 3 && codeLineSyntaxRE.MatchString(line) {
+			if codeSyntaxCount < 3 && matchesCodeLineSyntax(line) {
 				codeSyntaxCount++
 			}
-			if codeStructCount < 2 && codeStructuralRE.MatchString(line) {
+			if codeStructCount < 2 && matchesCodeStructural(line) {
 				codeStructCount++
 			}
 		}
@@ -630,7 +929,7 @@ func distillToolResultCode(lines []string, origRunes int) string {
 	}
 	anchors := 0
 	for i := headEnd; i < tailStart && anchors < distillCodeMaxAnchors; i++ {
-		if codeStructuralRE.MatchString(lines[i]) {
+		if matchesCodeStructural(lines[i]) {
 			keep[i] = true
 			anchors++
 		}
@@ -2538,7 +2837,13 @@ func distillToolResultWithOptions(original string, countTokens TokenCounterFunc,
 		if looksLikeGitDiff(cleaned) {
 			distilled = distillGitDiffLines(strings.Split(cleaned, "\n"))
 		} else {
-			isDirOrB64 := looksLikeDirListingOnly(cleaned) || hasFoldableBase64DataURI(cleaned)
+			var lines []string
+			getLines := func() []string {
+				if lines == nil {
+					lines = strings.Split(cleaned, "\n")
+				}
+				return lines
+			}
 			var isGrep, checkedGrep bool
 			var isCode, checkedCode bool
 			checkGrep := func() bool {
@@ -2555,20 +2860,26 @@ func distillToolResultWithOptions(original string, countTokens TokenCounterFunc,
 				}
 				return isCode
 			}
-			isDirCandidate := isDirOrB64
-			if !isDirCandidate && !checkGrep() && !checkCode() {
-				isDirCandidate = looksLikeMultiPkgTestSummary(cleaned) || looksLikeBuildKitOrInfraPlan(cleaned)
+			if looksLikeDirListingOnly(cleaned) {
+				distilled = distillDirListingOnlyLinesCore(getLines(), origRunes)
 			}
-			if isDirCandidate {
-				distilled = distillDirListingLines(strings.Split(cleaned, "\n"), origRunes)
+			if distilled == "" && hasFoldableBase64DataURI(cleaned) {
+				distilled = distillBase64DataURIText(cleaned, origRunes)
+			}
+			if distilled == "" && !checkGrep() && !checkCode() {
+				isTest := looksLikeMultiPkgTestSummary(cleaned)
+				isInfra := looksLikeBuildKitOrInfraPlan(cleaned)
+				if isTest || isInfra {
+					distilled = distillSpecializedTestOrInfraLinesCore(getLines(), origRunes, isTest, isInfra)
+				}
 			}
 			if distilled == "" {
 				if checkGrep() {
-					distilled = distillGrepSearchLines(strings.Split(cleaned, "\n"), origRunes)
+					distilled = distillGrepSearchLines(getLines(), origRunes)
 				}
 				if distilled == "" && !checkGrep() {
 					if checkCode() {
-						distilled = distillToolResultCode(strings.Split(cleaned, "\n"), origRunes)
+						distilled = distillToolResultCode(getLines(), origRunes)
 					} else {
 						distilled = distillToolResultLogOrText(cleaned, origRunes)
 					}

@@ -1,8 +1,10 @@
 package compression
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -780,4 +782,84 @@ func TestCodeBlockDedupSprint3HeadersMidEditWindowsAndLargePerf(t *testing.T) {
 	if rwSub, ok := resLarge.Rewritten[0]; !ok || !strings.Contains(rwSub, "services/mega/handler.go:400-449") || !strings.Contains(rwSub, "shown verbatim in turn 3") {
 		t.Fatalf("expected 50-line slice to fold via sub-range containment against 140KB file, got ok=%v rw=%q", ok, rwSub)
 	}
+}
+
+func TestHashNormalizedCodeLinesEquivalenceAndConcurrency(t *testing.T) {
+	cases := [][]string{
+		nil,
+		{""},
+		{"", ""},
+		{"single line"},
+		{"line1", "line2", "line3"},
+		{strings.Repeat("a", 4095), "x"},
+		{strings.Repeat("b", 4096), "y"},
+		{strings.Repeat("c", 4097), strings.Repeat("d", 10000), "z"},
+		{strings.Repeat("中", 2000), "", strings.Repeat("e", 4096)},
+	}
+	for i, lines := range cases {
+		got := hashNormalizedCodeLines(lines)
+		want := sha256.Sum256([]byte(strings.Join(lines, "\n")))
+		if got != want {
+			t.Fatalf("case %d hash mismatch: got=%x want=%x", i, got, want)
+		}
+	}
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			lines := makeSampleGoLines(fmt.Sprintf("Worker%d", id), 30)
+			lines = append(lines, strings.Repeat("long_line_", 600))
+			want := sha256.Sum256([]byte(strings.Join(lines, "\n")))
+			for iter := 0; iter < 50; iter++ {
+				if got := hashNormalizedCodeLines(lines); got != want {
+					t.Errorf("goroutine %d iter %d hash mismatch", id, iter)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func BenchmarkExtractCodeBlocks(b *testing.B) {
+	fileA := makeSampleGoLines("AuthService", 180)
+	fileB := makeSampleGoLines("OrderStore", 160)
+	fileC := makeSampleGoLines("WorkerLoop", 140)
+	multi := strings.Join([]string{
+		"── internal/auth/jwt.go:1-180 ──",
+		formatNumberedBlock(1, "arrow", fileA),
+		"",
+		"## internal/store/order.go:10-169",
+		formatNumberedBlock(10, "tab", fileB),
+		"",
+		"File: cmd/worker/run.go",
+		"```go",
+		strings.Join(fileC, "\n"),
+		"```",
+	}, "\n")
+	plainLog := strings.Repeat("2026-12-17T09:00:00Z INFO request_id=abc123 path=/api/v1/orders status=200 latency_ms=14\n", 400)
+
+	b.Run("multi_file_480L", func(b *testing.B) {
+		b.SetBytes(int64(len(multi)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			blks := ExtractCodeBlocks(multi)
+			if len(blks) != 3 {
+				b.Fatalf("expected 3 blocks, got %d", len(blks))
+			}
+		}
+	})
+
+	b.Run("plain_log_no_blocks_400L", func(b *testing.B) {
+		b.SetBytes(int64(len(plainLog)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if blks := ExtractCodeBlocks(plainLog); len(blks) != 0 {
+				b.Fatalf("expected 0 blocks, got %d", len(blks))
+			}
+		}
+	})
 }

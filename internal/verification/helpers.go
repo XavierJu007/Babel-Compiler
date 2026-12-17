@@ -1,6 +1,9 @@
 package verification
 
-import "unicode"
+import (
+	"unicode"
+	"unicode/utf8"
+)
 
 const (
 	MaxInlineJSONSpanBytes = 64 * 1024
@@ -10,13 +13,20 @@ const (
 
 func isEnglishOnlySource(text string) bool {
 	hasASCIIAlpha := false
-	for _, r := range text {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
-			hasASCIIAlpha = true
+	for i := 0; i < len(text); {
+		b := text[i]
+		if b < utf8.RuneSelf {
+			if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+				hasASCIIAlpha = true
+			}
+			i++
+			continue
 		}
+		r, width := utf8.DecodeRuneInString(text[i:])
 		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
 			return false
 		}
+		i += width
 	}
 	return hasASCIIAlpha
 }
