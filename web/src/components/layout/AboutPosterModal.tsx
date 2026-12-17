@@ -40,7 +40,7 @@ export default function AboutPosterModal({ open, onClose, version, updateCheck, 
         aria-modal="true"
         aria-label="关于 Babel Compiler"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-2xl overflow-hidden rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-[var(--shadow-popover)]"
+        className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-[var(--shadow-popover)]"
       >
         <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-3">
           <div className="flex items-center gap-2.5">

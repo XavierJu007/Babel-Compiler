@@ -77,7 +77,7 @@ export default function ConfirmDialog({
                 'mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[4px] border border-[var(--border-hairline)]',
                 isDanger
                   ? 'bg-[var(--status-error-tint)] text-[var(--status-error)]'
-                  : 'bg-[var(--accent-tint)] text-[var(--accent-primary)]',
+                  : 'bg-[var(--accent-tint)] text-[var(--accent-fg)]',
               ].join(' ')}
               aria-hidden="true"
             >

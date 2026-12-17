@@ -129,7 +129,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     toasts.length > 0 ? (
       <div
         aria-label="状态通知队列"
-        className="pointer-events-none fixed right-4 bottom-4 z-50 flex w-[calc(100vw-2rem)] max-w-sm flex-col gap-2"
+        className="pointer-events-none fixed right-4 bottom-4 z-[60] flex w-[calc(100vw-2rem)] max-w-sm flex-col gap-2"
       >
         {toasts.length > 1 && (
           <div className="pointer-events-auto flex justify-end">

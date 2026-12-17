@@ -41,10 +41,10 @@ export default function BreakdownTables({ breakdown, consumerUsdPer1M = 0 }: Bre
             <table className="w-full border-collapse text-left text-xs tabular-nums">
               <thead>
                 <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-inset)] text-xs text-[var(--text-muted)]">
-                  <th className="px-4 py-2 font-medium">协议</th>
-                  <th className="px-4 py-2 text-right font-medium">请求数</th>
-                  <th className="px-4 py-2 text-right font-medium">已节省 Token</th>
-                  <th className="px-4 py-2 font-medium">占比</th>
+                  <th scope="col" className="px-4 py-2 font-medium">协议</th>
+                  <th scope="col" className="px-4 py-2 text-right font-medium">请求数</th>
+                  <th scope="col" className="px-4 py-2 text-right font-medium">已节省 Token</th>
+                  <th scope="col" className="px-4 py-2 font-medium">占比</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-subtle)]">
@@ -123,10 +123,10 @@ export default function BreakdownTables({ breakdown, consumerUsdPer1M = 0 }: Bre
             <table className="w-full border-collapse text-left text-xs tabular-nums">
               <thead>
                 <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-inset)] text-xs text-[var(--text-muted)]">
-                  <th className="px-4 py-2 font-medium">角色</th>
-                  <th className="px-4 py-2 text-right font-medium">采纳次数</th>
-                  <th className="px-4 py-2 text-right font-medium">节省 / 原始</th>
-                  <th className="px-4 py-2 text-right font-medium">节省率</th>
+                  <th scope="col" className="px-4 py-2 font-medium">角色</th>
+                  <th scope="col" className="px-4 py-2 text-right font-medium">采纳次数</th>
+                  <th scope="col" className="px-4 py-2 text-right font-medium">节省 / 原始</th>
+                  <th scope="col" className="px-4 py-2 text-right font-medium">节省率</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-subtle)]">

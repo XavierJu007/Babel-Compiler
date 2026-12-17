@@ -1,5 +1,4 @@
 import React, { useRef } from 'react';
-import { motion } from 'motion/react';
 
 export interface TabItem<T extends string = string> {
   id: T;
@@ -22,7 +21,6 @@ export default function Tabs<T extends string = string>({
   activeId,
   onChange,
   ariaLabel,
-  layoutId = 'babel-tab-underline',
   className = '',
 }: TabsProps<T>) {
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -82,14 +80,13 @@ export default function Tabs<T extends string = string>({
                 {item.badge}
               </span>
             )}
-            {selected && (
-              <motion.span
-                layoutId={layoutId}
-                transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-                className="absolute inset-x-0 -bottom-px h-[2px] bg-[var(--accent-primary)]"
-                aria-hidden="true"
-              />
-            )}
+            <span
+              className={[
+                'pointer-events-none absolute inset-x-0 -bottom-px h-[2px] bg-[var(--accent-primary)] transition-opacity duration-150',
+                selected ? 'opacity-100' : 'opacity-0',
+              ].join(' ')}
+              aria-hidden="true"
+            />
           </button>
         );
       })}

@@ -30,6 +30,7 @@ import DiffViewer from '../../components/ui/DiffViewer';
 import StatusTag from '../../components/ui/StatusTag';
 import { useToast } from '../../components/ui/ToastProvider';
 import {
+  CompileElapsedText,
   DraftsProvider,
   useDrafts,
   useOptionalDrafts,
@@ -498,7 +499,9 @@ function CompilerWorkspaceInner({ health: propHealth, authRevision, onOpenSettin
               {compiler.compiling && (
                 <Button size="sm" variant="danger" onClick={handleStopCompile}>
                   <Square className="h-3 w-3" aria-hidden="true" />
-                  <span>停止 ({compiler.elapsedSeconds.toFixed(1)}s)</span>
+                  <span>
+                    停止 (<CompileElapsedText startedAt={compiler.compileStartedAt} decimals={1} intervalMs={100} />)
+                  </span>
                 </Button>
               )}
               <Button
@@ -528,7 +531,7 @@ function CompilerWorkspaceInner({ health: propHealth, authRevision, onOpenSettin
         <section className="babel-hairline-panel flex flex-col overflow-hidden" aria-label="Babel 语义图输出工作区">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-3 py-2">
             <div className="flex flex-wrap items-center gap-2">
-              <Sparkles className="h-3.5 w-3.5 text-[var(--accent-primary)]" aria-hidden="true" />
+              <Sparkles className="h-3.5 w-3.5 text-[var(--accent-fg)]" aria-hidden="true" />
               <label htmlFor="compiler-output-area" className="text-xs font-semibold text-[var(--text-primary)]">
                 Babel 语义图输出
               </label>
@@ -587,7 +590,7 @@ function CompilerWorkspaceInner({ health: propHealth, authRevision, onOpenSettin
                   <span className="font-medium text-[var(--text-primary)]">{compiler.stageLabel || '编译中…'}</span>
                 </div>
                 <span className="font-mono text-xs text-[var(--text-secondary)] tabular-nums">
-                  {compiler.elapsedSeconds.toFixed(1)}s
+                  <CompileElapsedText startedAt={compiler.compileStartedAt} decimals={1} intervalMs={100} />
                 </span>
               </div>
             )}

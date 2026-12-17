@@ -71,7 +71,7 @@ export default function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
       >
         <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-3">
           <div className="flex items-center gap-2.5">
-            <span className="inline-flex h-6 w-6 items-center justify-center rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] text-[var(--accent-primary)]">
+            <span className="inline-flex h-6 w-6 items-center justify-center rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] text-[var(--accent-fg)]">
               <Keyboard className="h-3.5 w-3.5" aria-hidden="true" />
             </span>
             <div>

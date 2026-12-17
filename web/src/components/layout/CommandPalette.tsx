@@ -79,6 +79,10 @@ export default function CommandPalette({ open, onClose, commands }: CommandPalet
     }
   };
 
+  const listboxId = 'command-palette-listbox';
+  const activeOption = filtered[activeIndex];
+  const activeOptionId = activeOption ? `cmd-opt-${activeOption.id}` : undefined;
+
   const content = (
     <div
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 pt-[14vh] px-4"
@@ -98,6 +102,11 @@ export default function CommandPalette({ open, onClose, commands }: CommandPalet
           <input
             ref={inputRef}
             type="text"
+            role="combobox"
+            aria-expanded={true}
+            aria-controls={listboxId}
+            aria-activedescendant={activeOptionId}
+            aria-autocomplete="list"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="跳转视图、切换主题或执行操作..."
@@ -109,7 +118,7 @@ export default function CommandPalette({ open, onClose, commands }: CommandPalet
           </kbd>
         </div>
 
-        <div className="max-h-72 overflow-y-auto p-1.5">
+        <div id={listboxId} role="listbox" aria-label="命令结果列表" className="max-h-72 overflow-y-auto p-1.5">
           {filtered.length === 0 ? (
             <div className="px-3 py-6 text-center text-xs text-[var(--text-muted)]">未找到匹配的命令</div>
           ) : (
@@ -118,7 +127,10 @@ export default function CommandPalette({ open, onClose, commands }: CommandPalet
               return (
                 <button
                   key={cmd.id}
+                  id={`cmd-opt-${cmd.id}`}
                   type="button"
+                  role="option"
+                  aria-selected={selected}
                   onMouseEnter={() => setActiveIndex(index)}
                   onClick={() => {
                     cmd.onSelect();
@@ -141,7 +153,7 @@ export default function CommandPalette({ open, onClose, commands }: CommandPalet
                         {cmd.shortcut}
                       </kbd>
                     )}
-                    {selected && <CornerDownLeft className="h-3.5 w-3.5 text-[var(--accent-primary)]" aria-hidden="true" />}
+                    {selected && <CornerDownLeft className="h-3.5 w-3.5 text-[var(--accent-fg)]" aria-hidden="true" />}
                   </div>
                 </button>
               );

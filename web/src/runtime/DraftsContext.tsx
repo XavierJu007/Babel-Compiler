@@ -26,7 +26,7 @@ export interface CompilerDraftState {
   analyzeError: string;
   compiling: boolean;
   stageLabel: string;
-  elapsedSeconds: number;
+  compileStartedAt: number | null;
   compileResult: CompileResp | null;
   validation: ValidationResult | null;
   validationDetail: string;
@@ -108,7 +108,7 @@ export function createInitialCompilerDraft(): CompilerDraftState {
     analyzeError: '',
     compiling: false,
     stageLabel: '',
-    elapsedSeconds: 0,
+    compileStartedAt: null,
     compileResult: null,
     validation: null,
     validationDetail: '',
@@ -122,7 +122,19 @@ export function createInitialCompilerDraft(): CompilerDraftState {
   };
 }
 
+export interface NavigationDirtyValue {
+  settingsDirty: boolean;
+  domainsDirty: boolean;
+}
+
+export interface ShellDraftStatusValue {
+  settingsDirty: boolean;
+  compileStartedAt: number | null;
+}
+
 const DraftsContext = createContext<DraftsContextValue | null>(null);
+const NavigationDirtyContext = createContext<NavigationDirtyValue | null>(null);
+const ShellDraftStatusContext = createContext<ShellDraftStatusValue | null>(null);
 
 export function DraftsProvider({ children }: { children: React.ReactNode }) {
   const [compiler, setCompiler] = useState<CompilerDraftState>(createInitialCompilerDraft);
@@ -139,7 +151,6 @@ export function DraftsProvider({ children }: { children: React.ReactNode }) {
   const analyzeAbortRef = useRef<AbortController | null>(null);
   const draftBufferRef = useRef('');
   const rafIdRef = useRef<number | null>(null);
-  const compileStartRef = useRef(0);
 
   const cancelPendingRaf = useCallback(() => {
     if (rafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
@@ -178,19 +189,6 @@ export function DraftsProvider({ children }: { children: React.ReactNode }) {
     };
   }, [cancelPendingRaf]);
 
-  // Keep elapsed timer ticking while compiling even if user switches tabs
-  useEffect(() => {
-    if (!compiler.compiling) return undefined;
-    const timer = window.setInterval(() => {
-      setCompiler((prev) =>
-        prev.compiling
-          ? { ...prev, elapsedSeconds: Math.max(0, (Date.now() - compileStartRef.current) / 1000) }
-          : prev,
-      );
-    }, 100);
-    return () => window.clearInterval(timer);
-  }, [compiler.compiling]);
-
   const updateCompiler = useCallback((patch: Partial<CompilerDraftState>) => {
     setCompiler((prev) => ({ ...prev, ...patch }));
   }, []);
@@ -213,7 +211,7 @@ export function DraftsProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         compiling: false,
         stageLabel: '',
-        elapsedSeconds: 0,
+        compileStartedAt: null,
         ...(clearOutput
           ? {
               outputText: '',
@@ -332,7 +330,7 @@ export function DraftsProvider({ children }: { children: React.ReactNode }) {
 
       cancelPendingRaf();
       draftBufferRef.current = '';
-      compileStartRef.current = Date.now();
+      const startedAt = Date.now();
 
       setCompiler((prev) => ({
         ...prev,
@@ -342,7 +340,7 @@ export function DraftsProvider({ children }: { children: React.ReactNode }) {
         validationDetail: '',
         missingKeyFlag: false,
         showDiff: false,
-        elapsedSeconds: 0,
+        compileStartedAt: startedAt,
         stageLabel: '准备编译上下文',
         compiling: true,
       }));
@@ -477,6 +475,7 @@ export function DraftsProvider({ children }: { children: React.ReactNode }) {
             ...prev,
             compiling: false,
             stageLabel: '',
+            compileStartedAt: null,
           }));
         }
       }
@@ -555,7 +554,26 @@ export function DraftsProvider({ children }: { children: React.ReactNode }) {
     ],
   );
 
-  return <DraftsContext.Provider value={value}>{children}</DraftsContext.Provider>;
+  const navigationDirty = useMemo<NavigationDirtyValue>(
+    () => ({ settingsDirty, domainsDirty }),
+    [domainsDirty, settingsDirty],
+  );
+
+  const shellDraftStatus = useMemo<ShellDraftStatusValue>(
+    () => ({
+      settingsDirty,
+      compileStartedAt: compiler.compiling ? compiler.compileStartedAt : null,
+    }),
+    [compiler.compileStartedAt, compiler.compiling, settingsDirty],
+  );
+
+  return (
+    <NavigationDirtyContext.Provider value={navigationDirty}>
+      <ShellDraftStatusContext.Provider value={shellDraftStatus}>
+        <DraftsContext.Provider value={value}>{children}</DraftsContext.Provider>
+      </ShellDraftStatusContext.Provider>
+    </NavigationDirtyContext.Provider>
+  );
 }
 
 export function useDrafts(): DraftsContextValue {
@@ -568,4 +586,52 @@ export function useDrafts(): DraftsContextValue {
 
 export function useOptionalDrafts(): DraftsContextValue | null {
   return useContext(DraftsContext);
+}
+
+export function useNavigationDirty(): NavigationDirtyValue {
+  const ctx = useContext(NavigationDirtyContext);
+  if (!ctx) {
+    throw new Error('useNavigationDirty must be used within DraftsProvider');
+  }
+  return ctx;
+}
+
+export function useOptionalShellDraftStatus(): ShellDraftStatusValue | null {
+  return useContext(ShellDraftStatusContext);
+}
+
+/**
+ * Leaf-level live elapsed seconds timer driven by compileStartedAt timestamp.
+ * Keeps 10Hz/1Hz timer ticks isolated to leaf UI nodes instead of re-rendering DraftsProvider consumers.
+ */
+export function useCompileElapsedSeconds(startedAt: number | null, intervalMs = 100): number {
+  const [elapsed, setElapsed] = useState(() =>
+    startedAt !== null ? Math.max(0, (Date.now() - startedAt) / 1000) : 0,
+  );
+
+  useEffect(() => {
+    if (startedAt === null) {
+      setElapsed(0);
+      return undefined;
+    }
+    const sync = () => setElapsed(Math.max(0, (Date.now() - startedAt) / 1000));
+    sync();
+    const timer = window.setInterval(sync, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [intervalMs, startedAt]);
+
+  return elapsed;
+}
+
+export function CompileElapsedText({
+  startedAt,
+  decimals = 1,
+  intervalMs = 100,
+}: {
+  startedAt: number | null;
+  decimals?: number;
+  intervalMs?: number;
+}) {
+  const elapsed = useCompileElapsedSeconds(startedAt, intervalMs);
+  return <>{elapsed.toFixed(decimals)}s</>;
 }

@@ -1,3 +1,4 @@
+import React, { useRef } from 'react';
 import { Copy, Plus, Save, Trash2 } from 'lucide-react';
 import type { DomainEntry, DomainPack, DomainSymbol } from '../../api/types';
 import Button from '../ui/Button';
@@ -59,6 +60,26 @@ export default function DomainPackEditor({
 }: DomainPackEditorProps) {
   const safeIndex = Math.min(Math.max(0, entryIndex), Math.max(0, draft.entries.length - 1));
   const currentEntry: DomainEntry | undefined = draft.entries[safeIndex];
+  const entryTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const handleEntryTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+    const count = draft.entries.length;
+    if (!count || busy) return;
+    let nextIndex: number | null = null;
+    if (event.key === 'ArrowRight') {
+      nextIndex = (index + 1) % count;
+    } else if (event.key === 'ArrowLeft') {
+      nextIndex = (index - 1 + count) % count;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = count - 1;
+    }
+    if (nextIndex === null) return;
+    event.preventDefault();
+    onEntryIndexChange(nextIndex);
+    entryTabRefs.current[nextIndex]?.focus();
+  };
 
   const updateCurrentEntry = (patch: Partial<DomainEntry>) => {
     onUpdateDraft((prev) => ({
@@ -84,7 +105,7 @@ export default function DomainPackEditor({
       : '此作用域无覆盖';
 
   return (
-    <div className="babel-hairline-panel flex-1 space-y-4 p-4">
+    <div className="babel-hairline-panel min-w-0 flex-1 space-y-4 p-4">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-3">
         <div className="flex flex-wrap items-center gap-2">
           <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">
@@ -187,25 +208,32 @@ export default function DomainPackEditor({
           </div>
         </div>
 
-        <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="领域词条切换">
+        <div className="flex min-w-0 flex-wrap gap-1.5" role="tablist" aria-label="领域词条切换">
           {draft.entries.map((entry, idx) => {
             const active = idx === safeIndex;
+            const entryLabel = entry.canonical || entry.id || `词条 ${idx + 1}`;
             return (
               <button
                 key={`${entry.id}-${idx}`}
+                ref={(el) => {
+                  entryTabRefs.current[idx] = el;
+                }}
                 type="button"
                 role="tab"
                 aria-selected={active}
+                tabIndex={active ? 0 : -1}
                 disabled={busy}
+                title={entryLabel}
                 onClick={() => onEntryIndexChange(idx)}
+                onKeyDown={(event) => handleEntryTabKeyDown(event, idx)}
                 className={[
-                  'rounded-[4px] border px-2.5 py-1 font-mono text-xs transition-colors',
+                  'max-w-full truncate rounded-[4px] border px-2.5 py-1 font-mono text-xs transition-colors',
                   active
                     ? 'border-[var(--accent-primary)] bg-[var(--accent-tint)] text-[var(--text-primary)]'
                     : 'border-[var(--border-hairline)] bg-[var(--bg-inset)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]',
                 ].join(' ')}
               >
-                {entry.canonical || entry.id || `词条 ${idx + 1}`}
+                {entryLabel}
               </button>
             );
           })}
@@ -460,7 +488,7 @@ export default function DomainPackEditor({
       )}
 
       <details className="border-t border-[var(--border-subtle)] pt-3">
-        <summary className="text-xs font-medium text-[var(--text-secondary)]">高级：预览完整 JSON</summary>
+        <summary className="min-h-[28px] py-1.5 text-xs font-medium text-[var(--text-secondary)]">高级：预览完整 JSON</summary>
         <pre className="m-0 mt-2 max-h-56 overflow-auto rounded-[4px] bg-[var(--bg-inset)] p-2.5 font-mono text-xs text-[var(--text-secondary)] whitespace-pre-wrap break-words">
           {JSON.stringify(
             {

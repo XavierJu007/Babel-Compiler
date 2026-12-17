@@ -30,9 +30,6 @@ export default defineConfig({
           if (id.includes('node_modules/three/') || id.includes('node_modules/@react-three/')) {
             return 'three';
           }
-          if (id.includes('node_modules/motion/') || id.includes('node_modules/framer-motion/')) {
-            return 'motion';
-          }
           if (
             id.includes('node_modules/react/') ||
             id.includes('node_modules/react-dom/') ||

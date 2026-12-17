@@ -333,9 +333,15 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
             <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
               <Info className="h-3.5 w-3.5 shrink-0 text-[var(--accent-cyan)]" aria-hidden="true" />
               <span className="text-[var(--text-primary)]">
-                已计量请求 {coverage.metered_requests.toLocaleString()} /{' '}
-                {coverage.total_proxy_requests.toLocaleString()} · 覆盖率{' '}
-                {coverage.metering_coverage_pct.toFixed(1)}%
+                {coverage.total_proxy_requests === 0 ? (
+                  '已计量请求 0 / 0 · 覆盖率 —（暂无代理流量）'
+                ) : (
+                  <>
+                    已计量请求 {coverage.metered_requests.toLocaleString()} /{' '}
+                    {coverage.total_proxy_requests.toLocaleString()} · 覆盖率{' '}
+                    {coverage.metering_coverage_pct.toFixed(1)}%
+                  </>
+                )}
               </span>
               {coverage.unmetered_requests > 0 && (
                 <StatusTag

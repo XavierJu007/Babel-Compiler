@@ -23,7 +23,7 @@ import {
 import { subscribeAuthRequired } from '../../api/client';
 import type { HealthResponse, ResolvedTheme, ThemePreference } from '../../api/types';
 import type { WorkspaceTabId } from '../../app/navigation';
-import { useOptionalDrafts } from '../../runtime/DraftsContext';
+import { CompileElapsedText, useOptionalShellDraftStatus } from '../../runtime/DraftsContext';
 import { useLowPower } from '../../runtime/LowPowerContext';
 import { RuntimeProvider, useRuntime } from '../../runtime/RuntimeContext';
 import OfflineBanner from '../../shared/components/OfflineBanner';
@@ -192,7 +192,7 @@ class WorkspaceErrorBoundary extends Component<WorkspaceErrorBoundaryProps, Work
 function AppShellInner({ activeTab, onTabChange, onOpenShortcuts, children }: AppShellProps) {
   const runtime = useRuntime();
   const { lowPower, toggleLowPower } = useLowPower();
-  const drafts = useOptionalDrafts();
+  const shellDraftStatus = useOptionalShellDraftStatus();
 
   const [themePref, setThemePref] = useState<ThemePreference>(readInitialThemePreference);
   const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() => resolveTheme(readInitialThemePreference()));
@@ -204,6 +204,7 @@ function AppShellInner({ activeTab, onTabChange, onOpenShortcuts, children }: Ap
   const [aboutOpen, setAboutOpen] = useState(false);
   const [localShortcutsOpen, setLocalShortcutsOpen] = useState(false);
   const navTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const mobileNavTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const mobileDrawerRef = useRef<HTMLElement>(null);
 
   const openShortcuts = useCallback(() => {
@@ -328,7 +329,11 @@ function AppShellInner({ activeTab, onTabChange, onOpenShortcuts, children }: Ap
     onClose: closeMobileDrawer,
   });
 
-  const handleNavKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+  const handleNavKeyDown = (
+    event: React.KeyboardEvent<HTMLButtonElement>,
+    index: number,
+    isMobile = false,
+  ) => {
     let nextIndex: number | null = null;
     if (event.key === 'ArrowDown') nextIndex = (index + 1) % NAV_ITEMS.length;
     else if (event.key === 'ArrowUp') nextIndex = (index - 1 + NAV_ITEMS.length) % NAV_ITEMS.length;
@@ -338,7 +343,7 @@ function AppShellInner({ activeTab, onTabChange, onOpenShortcuts, children }: Ap
     if (nextIndex === null) return;
     event.preventDefault();
     onTabChange(NAV_ITEMS[nextIndex].id);
-    navTabRefs.current[nextIndex]?.focus();
+    (isMobile ? mobileNavTabRefs : navTabRefs).current[nextIndex]?.focus();
   };
 
   const commandItems = useMemo<CommandItem[]>(
@@ -418,72 +423,83 @@ function AppShellInner({ activeTab, onTabChange, onOpenShortcuts, children }: Ap
     await runtimeRefreshHealth();
   }, [runtimeRefreshHealth]);
 
-  const renderNavList = (isCollapsed: boolean, onAfterSelect?: () => void) => (
-    <div
-      role="tablist"
-      aria-orientation="vertical"
-      aria-label="主工作区列表"
-      className="flex flex-col gap-0.5 px-2 py-2.5"
-    >
-      {NAV_ITEMS.map((item, idx) => {
-        const selected = item.id === activeTab;
-        const showCompileActiveDot = item.id === 'compiler' && Boolean(drafts?.compiler.compiling);
-        const showSettingsDirtyDot = item.id === 'settings' && Boolean(drafts?.settingsDirty);
+  const renderNavList = (isCollapsed: boolean, idPrefix = '', onAfterSelect?: () => void) => {
+    const isMobile = Boolean(idPrefix);
+    return (
+      <div
+        role="tablist"
+        aria-orientation="vertical"
+        aria-label="主工作区列表"
+        className="flex flex-col gap-0.5 px-2 py-2.5"
+      >
+        {NAV_ITEMS.map((item, idx) => {
+          const selected = item.id === activeTab;
+          const showCompileActiveDot = item.id === 'compiler' && shellDraftStatus?.compileStartedAt != null;
+          const showSettingsDirtyDot = item.id === 'settings' && Boolean(shellDraftStatus?.settingsDirty);
 
-        return (
-          <button
-            key={item.id}
-            ref={(el) => {
-              if (!onAfterSelect) navTabRefs.current[idx] = el;
-            }}
-            id={`tab-${item.id}`}
-            role="tab"
-            type="button"
-            aria-selected={selected}
-            aria-controls={`panel-${item.id}`}
-            tabIndex={selected ? 0 : -1}
-            title={isCollapsed ? item.label : undefined}
-            onClick={() => {
-              onTabChange(item.id);
-              onAfterSelect?.();
-            }}
-            onKeyDown={(event) => handleNavKeyDown(event, idx)}
-            className={[
-              'group relative flex items-center rounded-[4px] border text-[13px] font-medium transition-colors duration-150',
-              isCollapsed ? 'h-9 justify-center px-0' : 'h-8 gap-2.5 px-2.5',
-              selected
-                ? 'border-[var(--border-hairline)] bg-[var(--accent-tint)] text-[var(--text-primary)]'
-                : 'border-transparent text-[var(--text-muted)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]',
-            ].join(' ')}
-          >
-            {selected && (
-              <span
-                className="absolute top-1.5 bottom-1.5 left-0 w-[2px] rounded-r-[1px] bg-[var(--accent-primary)]"
-                aria-hidden="true"
-              />
-            )}
-            <span className={selected ? 'text-[var(--accent-primary)]' : ''}>{item.icon}</span>
-            <span className={isCollapsed ? 'sr-only' : 'flex-1 truncate text-left'}>{item.label}</span>
-            {!isCollapsed && showCompileActiveDot && (
-              <span
-                className="font-mono text-xs text-[var(--accent-cyan)] tabular-nums"
-                title="后台正在编译"
-              >
-                {drafts?.compiler.elapsedSeconds.toFixed(0)}s
-              </span>
-            )}
-            {!isCollapsed && showSettingsDirtyDot && (
-              <span
-                className="h-1.5 w-1.5 shrink-0 rounded-[1.5px] bg-[var(--status-warn)]"
-                title="存在未保存更改"
-                aria-label="存在未保存更改"
-              />
-            )}
-          </button>
-        );
-      })}
-    </div>
-  );
+          return (
+            <button
+              key={item.id}
+              ref={(el) => {
+                if (isMobile) {
+                  mobileNavTabRefs.current[idx] = el;
+                } else {
+                  navTabRefs.current[idx] = el;
+                }
+              }}
+              id={`${idPrefix}tab-${item.id}`}
+              role="tab"
+              type="button"
+              aria-selected={selected}
+              aria-controls={`panel-${item.id}`}
+              tabIndex={selected ? 0 : -1}
+              title={isCollapsed ? item.label : undefined}
+              onClick={() => {
+                onTabChange(item.id);
+                onAfterSelect?.();
+              }}
+              onKeyDown={(event) => handleNavKeyDown(event, idx, isMobile)}
+              className={[
+                'group relative flex items-center rounded-[4px] border text-[13px] font-medium transition-colors duration-150',
+                isCollapsed ? 'h-9 justify-center px-0' : 'h-8 gap-2.5 px-2.5',
+                selected
+                  ? 'border-[var(--border-hairline)] bg-[var(--accent-tint)] text-[var(--text-primary)]'
+                  : 'border-transparent text-[var(--text-muted)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)]',
+              ].join(' ')}
+            >
+              {selected && (
+                <span
+                  className="absolute top-1.5 bottom-1.5 left-0 w-[2px] rounded-r-[1px] bg-[var(--accent-primary)]"
+                  aria-hidden="true"
+                />
+              )}
+              <span className={selected ? 'text-[var(--accent-fg)]' : ''}>{item.icon}</span>
+              <span className={isCollapsed ? 'sr-only' : 'flex-1 truncate text-left'}>{item.label}</span>
+              {!isCollapsed && showCompileActiveDot && (
+                <span
+                  className="font-mono text-xs text-[var(--accent-cyan)] tabular-nums"
+                  title="后台正在编译"
+                >
+                  <CompileElapsedText
+                    startedAt={shellDraftStatus?.compileStartedAt ?? null}
+                    decimals={0}
+                    intervalMs={1000}
+                  />
+                </span>
+              )}
+              {!isCollapsed && showSettingsDirtyDot && (
+                <span
+                  className="h-1.5 w-1.5 shrink-0 rounded-[1.5px] bg-[var(--status-warn)]"
+                  title="存在未保存更改"
+                  aria-label="存在未保存更改"
+                />
+              )}
+            </button>
+          );
+        })}
+      </div>
+    );
+  };
 
   const renderThemeGroup = (isCollapsed: boolean) => (
     <div
@@ -693,7 +709,7 @@ function AppShellInner({ activeTab, onTabChange, onOpenShortcuts, children }: Ap
             </button>
           </div>
           <nav aria-label="移动端工作区菜单" className="flex-1 overflow-y-auto">
-            {renderNavList(false, () => setMobileDrawerOpen(false))}
+            {renderNavList(false, 'mobile-', () => setMobileDrawerOpen(false))}
           </nav>
           {renderRailFooter(false, () => setMobileDrawerOpen(false))}
         </aside>
@@ -745,7 +761,7 @@ function AppShellInner({ activeTab, onTabChange, onOpenShortcuts, children }: Ap
         </div>
 
         <nav aria-label="主工作区导航" className="flex-1 overflow-y-auto">
-          {renderNavList(collapsed)}
+          {renderNavList(collapsed, '')}
         </nav>
 
         {renderRailFooter(collapsed)}

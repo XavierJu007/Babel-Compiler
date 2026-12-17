@@ -319,13 +319,15 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
       ? { tone: 'neutral', label: '连接中…' }
       : circuitState === 'OPEN'
         ? { tone: 'degraded', label: '熔断直通 (OPEN)' }
-        : dryRun
-          ? { tone: 'warn', label: 'Dry-Run 观察中' }
-          : passthroughOnly
-            ? { tone: 'neutral', label: '仅透传（已停用压缩）' }
-            : runtime.compiler === 'local_only' || runtime.compiler === 'unconfigured'
-              ? { tone: 'local', label: '本地无损压缩' }
-              : { tone: 'ok', label: '编译正常' };
+        : circuitState === 'HALF-OPEN'
+          ? { tone: 'warn', label: '熔断试探 (HALF-OPEN)' }
+          : dryRun
+            ? { tone: 'warn', label: 'Dry-Run 观察中' }
+            : passthroughOnly
+              ? { tone: 'neutral', label: '仅透传（已停用压缩）' }
+              : runtime.compiler === 'local_only' || runtime.compiler === 'unconfigured'
+                ? { tone: 'local', label: '本地无损压缩' }
+                : { tone: 'ok', label: '编译正常' };
 
   const patchSnapshotOptimistic = (patch: RuntimePolicyOptimisticPatch) => {
     if (isProvided) {

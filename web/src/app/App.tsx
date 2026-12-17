@@ -4,7 +4,7 @@ import ShortcutsModal from '../components/layout/ShortcutsModal';
 import ConfirmDialog from '../components/ui/ConfirmDialog';
 import Skeleton from '../components/ui/Skeleton';
 import { isAnyDialogOpen } from '../components/ui/useDialogA11y';
-import { useDrafts } from '../runtime/DraftsContext';
+import { useNavigationDirty } from '../runtime/DraftsContext';
 import { isEditableEventTarget, parseTabId, type WorkspaceTabId } from './navigation';
 import { AppProviders } from './providers';
 
@@ -29,7 +29,7 @@ function WorkspaceFallback() {
 }
 
 function AppWorkspaceRouter({ initialTab }: AppProps) {
-  const drafts = useDrafts();
+  const { settingsDirty, domainsDirty } = useNavigationDirty();
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [pendingNavTab, setPendingNavTab] = useState<WorkspaceTabId | null>(null);
   const [activeTab, setActiveTab] = useState<WorkspaceTabId>(() => {
@@ -55,15 +55,15 @@ function AppWorkspaceRouter({ initialTab }: AppProps) {
       if (nextTab === activeTab) return;
       // P1-05 & S7-UI-06: Prompt confirmation when leaving Settings or Domains with unsaved changes
       if (
-        (activeTab === 'settings' && drafts.settingsDirty) ||
-        (activeTab === 'domains' && drafts.domainsDirty)
+        (activeTab === 'settings' && settingsDirty) ||
+        (activeTab === 'domains' && domainsDirty)
       ) {
         setPendingNavTab(nextTab);
         return;
       }
       commitNavigation(nextTab);
     },
-    [activeTab, commitNavigation, drafts.domainsDirty, drafts.settingsDirty],
+    [activeTab, commitNavigation, domainsDirty, settingsDirty],
   );
 
   useEffect(() => {

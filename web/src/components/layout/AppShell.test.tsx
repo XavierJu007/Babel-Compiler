@@ -150,7 +150,7 @@ describe('AppShell & Design Guardrails', () => {
     fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
     await screen.findByRole('dialog', { name: '命令面板' });
 
-    fireEvent.click(screen.getByRole('button', { name: /前往 提示词编译/ }));
+    fireEvent.click(screen.getByRole('option', { name: /前往 提示词编译/ }));
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: '提示词编译台' })).toBeInTheDocument();
     });
@@ -184,7 +184,7 @@ describe('AppShell & Design Guardrails', () => {
 
     fireEvent.keyDown(window, { key: 'k', metaKey: true });
     await screen.findByRole('dialog', { name: '命令面板' });
-    fireEvent.click(screen.getByRole('button', { name: /查看键盘快捷键指南/ }));
+    fireEvent.click(screen.getByRole('option', { name: /查看键盘快捷键指南/ }));
     await screen.findByRole('dialog', { name: '快捷键参考' });
   });
 

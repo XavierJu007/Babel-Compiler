@@ -128,12 +128,12 @@ export default function SavingsBreakdownPanel({
               <table className="w-full border-collapse text-left font-mono text-xs tabular-nums">
                 <thead>
                   <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-inset)] text-[var(--text-muted)]">
-                    <th className="px-3 py-2 font-medium">客户端</th>
-                    <th className="px-3 py-2 text-right font-medium">请求 / 采用</th>
-                    <th className="px-3 py-2 text-right font-medium">原始 Token</th>
-                    <th className="px-3 py-2 text-right font-medium">已节省 Token</th>
-                    <th className="px-3 py-2 text-right font-medium">全量节省率</th>
-                    <th className="px-3 py-2 text-right font-medium">净节省</th>
+                    <th scope="col" className="px-3 py-2 font-medium">客户端</th>
+                    <th scope="col" className="px-3 py-2 text-right font-medium">请求 / 采用</th>
+                    <th scope="col" className="px-3 py-2 text-right font-medium">原始 Token</th>
+                    <th scope="col" className="px-3 py-2 text-right font-medium">已节省 Token</th>
+                    <th scope="col" className="px-3 py-2 text-right font-medium">全量节省率</th>
+                    <th scope="col" className="px-3 py-2 text-right font-medium">净节省</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-subtle)]">
@@ -208,12 +208,12 @@ export default function SavingsBreakdownPanel({
               <table className="w-full border-collapse text-left font-mono text-xs tabular-nums">
                 <thead>
                   <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-inset)] text-[var(--text-muted)]">
-                    <th className="px-3 py-2 font-medium">上游模型</th>
-                    <th className="px-3 py-2 text-right font-medium">请求</th>
-                    <th className="px-3 py-2 text-right font-medium">节省 Token</th>
-                    <th className="px-3 py-2 text-right font-medium">节省率</th>
-                    <th className="px-3 py-2 text-right font-medium">毛省 / 开销</th>
-                    <th className="px-3 py-2 text-right font-medium">净节省</th>
+                    <th scope="col" className="px-3 py-2 font-medium">上游模型</th>
+                    <th scope="col" className="px-3 py-2 text-right font-medium">请求</th>
+                    <th scope="col" className="px-3 py-2 text-right font-medium">节省 Token</th>
+                    <th scope="col" className="px-3 py-2 text-right font-medium">节省率</th>
+                    <th scope="col" className="px-3 py-2 text-right font-medium">毛省 / 开销</th>
+                    <th scope="col" className="px-3 py-2 text-right font-medium">净节省</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-subtle)]">
@@ -289,11 +289,11 @@ export default function SavingsBreakdownPanel({
               <table className="w-full border-collapse text-left font-mono text-xs tabular-nums">
                 <thead>
                   <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-inset)] text-[var(--text-muted)]">
-                    <th className="px-3 py-2 font-medium">压缩策略</th>
-                    <th className="px-3 py-2 text-right font-medium">请求</th>
-                    <th className="px-3 py-2 text-right font-medium">原始 Token</th>
-                    <th className="px-3 py-2 text-right font-medium">节省 Token</th>
-                    <th className="px-3 py-2 text-right font-medium">节省率</th>
+                    <th scope="col" className="px-3 py-2 font-medium">压缩策略</th>
+                    <th scope="col" className="px-3 py-2 text-right font-medium">请求</th>
+                    <th scope="col" className="px-3 py-2 text-right font-medium">原始 Token</th>
+                    <th scope="col" className="px-3 py-2 text-right font-medium">节省 Token</th>
+                    <th scope="col" className="px-3 py-2 text-right font-medium">节省率</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-subtle)]">

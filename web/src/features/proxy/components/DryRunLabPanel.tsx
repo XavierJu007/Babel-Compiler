@@ -378,13 +378,13 @@ export default function DryRunLabPanel({
           <table className="w-full border-collapse text-left text-xs tabular-nums">
             <thead>
               <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-inset)] text-[var(--text-muted)]">
-                <th className="px-3 py-2 font-medium">策略</th>
-                <th className="px-3 py-2 text-right font-medium">潜在节省率</th>
-                <th className="px-3 py-2 text-right font-medium">潜在节省 Token</th>
-                <th className="px-3 py-2 font-medium">数据来源</th>
-                <th className="px-3 py-2 font-medium">可比性</th>
-                <th className="px-3 py-2 text-right font-medium">估算开销</th>
-                <th className="px-3 py-2 text-right font-medium">估算编译费</th>
+                <th scope="col" className="px-3 py-2 font-medium">策略</th>
+                <th scope="col" className="px-3 py-2 text-right font-medium">潜在节省率</th>
+                <th scope="col" className="px-3 py-2 text-right font-medium">潜在节省 Token</th>
+                <th scope="col" className="px-3 py-2 font-medium">数据来源</th>
+                <th scope="col" className="px-3 py-2 font-medium">可比性</th>
+                <th scope="col" className="px-3 py-2 text-right font-medium">估算开销</th>
+                <th scope="col" className="px-3 py-2 text-right font-medium">估算编译费</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-subtle)]">
@@ -471,11 +471,11 @@ export default function DryRunLabPanel({
                 <table className="w-full border-collapse text-left font-mono text-xs tabular-nums">
                   <thead>
                     <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-surface-2)] text-[var(--text-muted)]">
-                      <th className="px-3 py-1.5 font-medium">时间</th>
-                      <th className="px-3 py-1.5 font-medium">客户端 / 协议</th>
-                      <th className="px-3 py-1.5 text-right font-medium">原始 → 候选</th>
-                      <th className="px-3 py-1.5 text-right font-medium">潜在节省</th>
-                      <th className="px-3 py-1.5 font-medium">说明</th>
+                      <th scope="col" className="px-3 py-1.5 font-medium">时间</th>
+                      <th scope="col" className="px-3 py-1.5 font-medium">客户端 / 协议</th>
+                      <th scope="col" className="px-3 py-1.5 text-right font-medium">原始 → 候选</th>
+                      <th scope="col" className="px-3 py-1.5 text-right font-medium">潜在节省</th>
+                      <th scope="col" className="px-3 py-1.5 font-medium">说明</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--border-subtle)]">

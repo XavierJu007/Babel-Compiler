@@ -533,12 +533,12 @@ export default function HistoryPage({ authRevision }: ViewProps) {
                   role="row"
                   className="border-b border-[var(--border-hairline)] bg-[var(--bg-surface-2)] text-xs text-[var(--text-muted)]"
                 >
-                  <th role="columnheader" className="px-4 py-2.5 font-medium">时间</th>
-                  <th role="columnheader" className="px-3 py-2.5 font-medium">来源 / 协议</th>
-                  <th role="columnheader" className="px-3 py-2.5 font-medium">决策与原因</th>
-                  <th role="columnheader" className="px-3 py-2.5 text-right font-medium">节省 / 压缩比</th>
-                  <th role="columnheader" className="px-3 py-2.5 text-right font-medium">延迟</th>
-                  <th role="columnheader" className="px-4 py-2.5 text-right font-medium">操作</th>
+                  <th scope="col" role="columnheader" className="px-4 py-2.5 font-medium">时间</th>
+                  <th scope="col" role="columnheader" className="px-3 py-2.5 font-medium">来源 / 协议</th>
+                  <th scope="col" role="columnheader" className="px-3 py-2.5 font-medium">决策与原因</th>
+                  <th scope="col" role="columnheader" className="px-3 py-2.5 text-right font-medium">节省 / 压缩比</th>
+                  <th scope="col" role="columnheader" className="px-3 py-2.5 text-right font-medium">延迟</th>
+                  <th scope="col" role="columnheader" className="px-4 py-2.5 text-right font-medium">操作</th>
                 </tr>
               </thead>
               <tbody role="rowgroup" className="block divide-y divide-[var(--border-subtle)] lg:table-row-group">
@@ -571,7 +571,7 @@ export default function HistoryPage({ authRevision }: ViewProps) {
                         rowRefs.current[idx] = el;
                       }}
                       tabIndex={0}
-                      aria-selected={isSelected}
+                      data-selected={isSelected ? 'true' : 'false'}
                       onClick={(e) => {
                         const target = e.target as HTMLElement | null;
                         if (target && target.closest('button, a, input, select, textarea')) return;
@@ -598,7 +598,7 @@ export default function HistoryPage({ authRevision }: ViewProps) {
                         }
                       }}
                       className={[
-                        'grid cursor-pointer grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 gap-y-1.5 px-3 py-2.5 transition-colors focus:outline-none lg:table-row lg:px-0 lg:py-0',
+                        'grid cursor-pointer grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 gap-y-1.5 px-3 py-2.5 transition-colors focus:outline-none focus-visible:shadow-[inset_0_0_0_2px_var(--accent-cyan)] lg:table-row lg:px-0 lg:py-0',
                         isSelected ? 'bg-[var(--accent-tint)]/35' : 'hover:bg-[var(--bg-surface-2)]',
                       ].join(' ')}
                     >

@@ -96,11 +96,15 @@ export default function HonestMetricsGrid({
         </div>
         <div
           className={`babel-kpi-hero mt-2 ${
-            netSavings.net_saved_usd < 0
-              ? 'text-[var(--status-error)]'
-              : operatingCostIncomplete
-                ? 'text-[var(--status-warn)]'
-                : 'text-[var(--status-ok)]'
+            !netSavings.pricing_configured
+              ? 'text-[var(--text-muted)]'
+              : netSavings.net_saved_usd < 0
+                ? 'text-[var(--status-error)]'
+                : operatingCostIncomplete
+                  ? 'text-[var(--status-warn)]'
+                  : netSavings.net_saved_usd === 0
+                    ? 'text-[var(--text-muted)]'
+                    : 'text-[var(--status-ok)]'
           }`}
         >
           {netSavings.pricing_configured ? formatSignedUsd(netSavings.net_saved_usd) : '未设单价'}
@@ -116,7 +120,13 @@ export default function HonestMetricsGrid({
         <div className="mt-2 space-y-1 font-mono text-xs text-[var(--text-muted)] tabular-nums">
           <div className="flex items-center justify-between gap-2">
             <span>净成本降低</span>
-            <strong className="text-[var(--text-primary)]">
+            <strong
+              className={
+                netSavings.net_cost_reduction_pct < 0
+                  ? 'text-[var(--status-error)]'
+                  : 'text-[var(--text-primary)]'
+              }
+            >
               {netSavings.net_cost_reduction_pct.toFixed(1)}%
             </strong>
           </div>
@@ -155,7 +165,7 @@ export default function HonestMetricsGrid({
           <span className="text-xs font-medium text-[var(--text-muted)]">编译台文本缩减</span>
           <StatusTag tone="info" label="手动编译 · 非实省" />
         </div>
-        <div className="babel-kpi-hero mt-2 text-[var(--accent-primary)]">
+        <div className="babel-kpi-hero mt-2 text-[var(--accent-fg)]">
           {formatExactTokens(compilerWorkbench.reduced_tokens)}
         </div>
         <div className="mt-2 space-y-1 font-mono text-xs text-[var(--text-muted)] tabular-nums">

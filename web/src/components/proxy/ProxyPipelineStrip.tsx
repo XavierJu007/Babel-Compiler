@@ -205,7 +205,7 @@ export default function ProxyPipelineStrip({
             <span className="truncate font-mono">
               编译器: {profileModel || 'lossless-only'}
             </span>
-            <ArrowRight className="hidden h-3.5 w-3.5 text-[var(--accent-primary)] md:inline" aria-hidden="true" />
+            <ArrowRight className="hidden h-3.5 w-3.5 text-[var(--accent-fg)] md:inline" aria-hidden="true" />
           </div>
         </div>
 

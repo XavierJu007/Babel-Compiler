@@ -92,7 +92,7 @@ export default function CompactTopologyBar({
 
           {/* Babel node */}
           <div className="flex items-center gap-1.5 font-mono">
-            <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" aria-hidden="true" />
+            <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--accent-fg)]" aria-hidden="true" />
             <span className="font-semibold text-[var(--text-primary)]">Babel</span>
             <span className="text-[var(--status-ok)] tabular-nums">
               {fullSavingsRatePct.toFixed(1)}%

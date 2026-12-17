@@ -205,7 +205,11 @@ export default function CostWaterfallLedger({
               </span>
               <span
                 className={`font-semibold ${
-                  operatingCostIncomplete ? 'text-[var(--status-warn)]' : 'text-[var(--accent-cyan)]'
+                  netReductionPct < 0
+                    ? 'text-[var(--status-error)]'
+                    : operatingCostIncomplete
+                      ? 'text-[var(--status-warn)]'
+                      : 'text-[var(--accent-cyan)]'
                 }`}
               >
                 {netReductionPct.toFixed(1)}%

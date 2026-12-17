@@ -525,6 +525,16 @@ export default function RequestInspectorDrawer({
       ? ((metering.saved_tokens / metering.original_tokens) * 100).toFixed(1)
       : null;
 
+  const isMixedMeteringMismatch =
+    !dryRun &&
+    metering !== null &&
+    String(metering.precision || '').toLowerCase() === 'mixed' &&
+    metering.original_tokens > 0 &&
+    metering.original_tokens - metering.sent_tokens !== metering.saved_tokens;
+  const heroPrimaryAfterTokens = isMixedMeteringMismatch
+    ? Math.max(0, metering.original_tokens - metering.saved_tokens)
+    : (metering?.sent_tokens ?? 0);
+
   // A-P2-05: On Dry-Run requests, read dedicated potential USD fields and show N/A when pricing is unavailable.
   const hasDryRunPotentialPricing =
     dryRun &&
@@ -745,12 +755,20 @@ export default function RequestInspectorDrawer({
                     <div className="font-mono text-xl font-semibold text-[var(--text-primary)] tabular-nums">
                       {metering.original_tokens > 0 ? (
                         <>
-                          {formatExactTokens(metering.original_tokens)} → {formatExactTokens(metering.sent_tokens)} Token
+                          {formatExactTokens(metering.original_tokens)} → {formatExactTokens(heroPrimaryAfterTokens)} Token
                         </>
                       ) : (
                         <span>{record.ratio || explanation.label}</span>
                       )}
                     </div>
+                    {isMixedMeteringMismatch && (
+                      <div
+                        data-testid="inspector-mixed-upstream-sent"
+                        className="mt-0.5 font-mono text-xs text-[var(--text-muted)] tabular-nums"
+                      >
+                        上游实报发送 {formatExactTokens(metering.sent_tokens)} Token
+                      </div>
+                    )}
                     <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums">
                       {rejected ? (
                         <span className="text-[var(--text-muted)]">
@@ -955,11 +973,11 @@ export default function RequestInspectorDrawer({
                     <table className="w-full border-collapse text-left text-xs tabular-nums">
                       <thead>
                         <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-surface-2)] text-[var(--text-muted)]">
-                          <th className="px-3 py-2 font-medium">阶段</th>
-                          <th className="px-3 py-2 font-medium">状态</th>
-                          <th className="px-3 py-2 font-medium">方式</th>
-                          <th className="px-3 py-2 text-right font-medium">实测耗时</th>
-                          <th className="px-3 py-2 font-medium">证据与说明</th>
+                          <th scope="col" className="px-3 py-2 font-medium">阶段</th>
+                          <th scope="col" className="px-3 py-2 font-medium">状态</th>
+                          <th scope="col" className="px-3 py-2 font-medium">方式</th>
+                          <th scope="col" className="px-3 py-2 text-right font-medium">实测耗时</th>
+                          <th scope="col" className="px-3 py-2 font-medium">证据与说明</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[var(--border-subtle)]">

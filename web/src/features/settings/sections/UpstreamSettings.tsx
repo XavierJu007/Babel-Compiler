@@ -150,7 +150,11 @@ export default function UpstreamSettings({
           {upstreamProbeErr
             ? `上游连接测试失败：${upstreamProbeErr}`
             : upstreamProbe
-              ? `${upstreamProbe.protocol} 上游${upstreamProbe.ok ? '连通正常' : '连接异常'}：${upstreamProbe.detail} (${upstreamProbe.latency_ms} ms)`
+              ? `${upstreamProbe.protocol} 上游${upstreamProbe.ok ? '连通正常' : '连接异常'}：${upstreamProbe.detail}${
+                  typeof upstreamProbe.latency_ms === 'number' && !/\d+(?:\.\d+)?\s*ms\b/i.test(upstreamProbe.detail || '')
+                    ? ` (${upstreamProbe.latency_ms} ms)`
+                    : ''
+                }`
               : null}
         </div>
       )}

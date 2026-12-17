@@ -587,7 +587,12 @@ export default function LiveRequestList({
 
           {logs.length > compactMobileLimit && (
             <div className="flex justify-center py-2 md:hidden">
-              <Button size="sm" variant="ghost" onClick={() => setMobileShowAll((v) => !v)}>
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-expanded={mobileShowAll}
+                onClick={() => setMobileShowAll((v) => !v)}
+              >
                 {mobileShowAll ? `仅显示最近 ${compactMobileLimit} 条` : `展开本页全部 ${logs.length} 条`}
               </Button>
             </div>

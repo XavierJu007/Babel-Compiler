@@ -183,7 +183,8 @@ describe('HistoryView', () => {
 
     rows[0].focus();
     fireEvent.keyDown(rows[0], { key: 'ArrowDown' });
-    expect(rows[1]).toHaveAttribute('aria-selected', 'true');
+    expect(rows[1]).toHaveAttribute('data-selected', 'true');
+    expect(rows[1]).not.toHaveAttribute('aria-selected');
 
     fireEvent.keyDown(rows[1], { key: 'Enter' });
     const dialog = await screen.findByRole('dialog', { name: '历史审计详情' });
@@ -195,9 +196,9 @@ describe('HistoryView', () => {
     });
 
     fireEvent.keyDown(rows[1], { key: 'ArrowUp' });
-    expect(rows[0]).toHaveAttribute('aria-selected', 'true');
+    expect(rows[0]).toHaveAttribute('data-selected', 'true');
     fireEvent.keyDown(rows[0], { key: 'Escape' });
-    expect(rows[0]).toHaveAttribute('aria-selected', 'false');
+    expect(rows[0]).toHaveAttribute('data-selected', 'false');
   });
 
   it('deduplicates shifted pages during CSV/JSON export and neutralizes CSV formula injection', async () => {
