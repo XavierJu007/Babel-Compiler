@@ -232,7 +232,7 @@ func distillGitDiffLines(lines []string) string {
 		ctxRun = ctxRun[:0]
 	}
 
-	for _, rawLine := range lines {
+	for idx, rawLine := range lines {
 		line := strings.TrimSuffix(rawLine, "\r")
 		if strings.HasPrefix(line, "diff --git ") {
 			flushHeldMinus()
@@ -305,6 +305,14 @@ func distillGitDiffLines(lines []string) string {
 					ctxRun = append(ctxRun, rawLine)
 				}
 				continue
+			}
+			// Preserve hunk continuity across empty context lines whose single leading space was trimmed.
+			if len(line) == 0 && idx+1 < len(lines) {
+				nextLine := strings.TrimSuffix(lines[idx+1], "\r")
+				if len(nextLine) > 0 && (nextLine[0] == ' ' || nextLine[0] == '+' || nextLine[0] == '-' || strings.HasPrefix(nextLine, `\ No newline at end of file`)) {
+					ctxRun = append(ctxRun, rawLine)
+					continue
+				}
 			}
 			if strings.HasPrefix(line, `\ No newline at end of file`) {
 				flushCtx(false)
@@ -954,15 +962,26 @@ func isPytestPassLine(line string) bool {
 	if t == "" {
 		return false
 	}
+	if strings.Contains(t, "FAILED") || strings.Contains(t, "ERROR") || strings.Contains(t, "XFAIL") || strings.Contains(t, "SKIPPED") {
+		return false
+	}
+	// pytest-xdist parallel worker format: "[gw0] [ 12%] PASSED tests/test_auth.py::test_login"
+	if strings.HasPrefix(t, "[gw") {
+		if idx := strings.Index(t, "] PASSED "); idx > 0 {
+			after := strings.TrimSpace(t[idx+len("] PASSED "):])
+			if colonIdx := strings.Index(after, "::"); colonIdx > 0 {
+				modPart := after[:colonIdx]
+				return strings.HasSuffix(modPart, ".py") && !strings.ContainsAny(modPart, " \t")
+			}
+		}
+		return false
+	}
 	colonIdx := strings.Index(t, "::")
 	if colonIdx <= 0 {
 		return false
 	}
 	modPart := t[:colonIdx]
 	if !strings.HasSuffix(modPart, ".py") || strings.ContainsAny(modPart, " \t") {
-		return false
-	}
-	if strings.Contains(t, "FAILED") || strings.Contains(t, "ERROR") || strings.Contains(t, "XFAIL") || strings.Contains(t, "SKIPPED") {
 		return false
 	}
 	if strings.HasSuffix(t, " PASSED") {
@@ -2089,15 +2108,31 @@ func isGrepFilePath(s string) bool {
 	return strings.ContainsAny(s, "/\\.")
 }
 
+func isHeadingGrepFilePath(s string) bool {
+	if !isGrepFilePath(s) {
+		return false
+	}
+	searchFrom := 0
+	if hasWindowsDrivePrefix(s) {
+		searchFrom = 2
+	}
+	return strings.IndexByte(s[searchFrom:], ':') < 0
+}
+
 func parseFlatGrepMatchLine(raw string) (file, lineNo, body string, isCompilerLike, ok bool) {
 	line := strings.TrimSuffix(raw, "\r")
 	if line == "" || line[0] == ' ' || line[0] == '\t' {
 		return "", "", "", false, false
 	}
-	c1 := strings.IndexByte(line, ':')
-	if c1 <= 0 {
+	searchFrom := 0
+	if hasWindowsDrivePrefix(line) {
+		searchFrom = 2
+	}
+	relC1 := strings.IndexByte(line[searchFrom:], ':')
+	if relC1 <= 0 {
 		return "", "", "", false, false
 	}
+	c1 := searchFrom + relC1
 	file = line[:c1]
 	if !isGrepFilePath(file) {
 		return "", "", "", false, false
@@ -2200,7 +2235,7 @@ func looksLikeGrepOutput(cleaned string) bool {
 				nonSeqGaps++
 			}
 			prevHeadingLineNo = curLn
-		} else if isGrepFilePath(line) && !strings.ContainsRune(line, ':') {
+		} else if isHeadingGrepFilePath(line) {
 			inHeadingFile = true
 			headingFiles++
 			prevHeadingLineNo = -1
@@ -2343,7 +2378,7 @@ func distillGrepSearchLines(lines []string, origRunes int) string {
 				continue
 			}
 		}
-		if isGrepFilePath(trimmed) && !strings.ContainsRune(trimmed, ':') && i+1 < len(lines) {
+		if isHeadingGrepFilePath(trimmed) && i+1 < len(lines) {
 			if _, _, ok := parseHeadingGrepMatchLine(lines[i+1]); ok {
 				curHeadingFile = trimmed
 				out = append(out, lines[i])
@@ -2627,7 +2662,7 @@ func distillCompilerBlocksLines(lines []string) ([]string, int) {
 	}
 	for i := 0; i < len(cur); {
 		hdr := strings.TrimSuffix(cur[i], "\r")
-		if isGrepFilePath(hdr) && !strings.ContainsRune(hdr, ':') && i+1 < len(cur) {
+		if isHeadingGrepFilePath(hdr) && i+1 < len(cur) {
 			if _, _, _, _, ok := parseESLintStylishItem(cur[i+1]); ok {
 				j := i + 1
 				type esItem struct {

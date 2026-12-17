@@ -566,8 +566,12 @@ func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, b
 		// fold and bust the upstream prompt cache.
 		committedByEpoch := make(map[int][]int)
 		var epochNums []int
+		firstCommittedIdx := len(t.occurs)
 		for k, occ := range t.occurs {
 			if occ.epoch > 0 {
+				if k < firstCommittedIdx {
+					firstCommittedIdx = k
+				}
 				if _, exists := committedByEpoch[occ.epoch]; !exists {
 					epochNums = append(epochNums, occ.epoch)
 				}
@@ -613,6 +617,15 @@ func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, b
 		}
 
 		wholeAnchorByHash := make(map[[32]byte][]int)
+		// Seed earlier immutable prefix turns (e.g. cache_control-protected turns before
+		// the first committed epoch) so committed epochs can fold exact whole-string repeats
+		// pointing backward to the frozen cached prefix without ever mutating it.
+		for k := 0; k < firstCommittedIdx; k++ {
+			occ := t.occurs[k]
+			if occ.blockIdx < 0 {
+				wholeAnchorByHash[occ.hash] = append(wholeAnchorByHash[occ.hash], k)
+			}
+		}
 		for _, ep := range epochNums {
 			indices := committedByEpoch[ep]
 			epochWholeByHash := make(map[[32]byte][]int, len(indices))

@@ -131,6 +131,7 @@ func ScanTextFeatures(s string) TextFeatures {
 	hasGT := false
 	lineHRChars := 0
 	var lastByte byte
+	var lastNonSpaceByte byte
 	var punctRunByte byte
 	punctRun := 0
 	candidateBoiler := false
@@ -143,6 +144,7 @@ func ScanTextFeatures(s string) TextFeatures {
 			punctRun = 0
 			punctRunByte = 0
 			lastByte = b
+			lastNonSpaceByte = b
 			consecutiveNL = 0
 			continue
 		}
@@ -152,7 +154,7 @@ func ScanTextFeatures(s string) TextFeatures {
 			if prevSpace {
 				mask |= FeatTrailingSpace
 			}
-			if lastByte == '#' {
+			if lastNonSpaceByte == '#' {
 				mask |= FeatATXClosingHash
 			}
 			if hasLT && hasGT {
@@ -172,6 +174,7 @@ func ScanTextFeatures(s string) TextFeatures {
 			punctRun = 0
 			punctRunByte = 0
 			lastByte = b
+			lastNonSpaceByte = 0
 			continue
 		case ' ':
 			consecutiveNL = 0
@@ -192,6 +195,10 @@ func ScanTextFeatures(s string) TextFeatures {
 			prevSpace = false
 		case '\t':
 			mask |= FeatTab
+			consecutiveNL = 0
+			prevSpace = false
+		case '\v', '\f':
+			mask |= FeatTrailingSpace
 			consecutiveNL = 0
 			prevSpace = false
 		case '{', '[':
@@ -223,7 +230,7 @@ func ScanTextFeatures(s string) TextFeatures {
 			mask |= FeatANSI
 			consecutiveNL = 0
 			prevSpace = false
-		case '-', '*', '_':
+		case '-', '*', '_', '=':
 			lineHRChars++
 			consecutiveNL = 0
 			prevSpace = false
@@ -236,7 +243,7 @@ func ScanTextFeatures(s string) TextFeatures {
 				punctRunByte = b
 				punctRun = 1
 			}
-		case '=', '~', '.':
+		case '~', '.':
 			consecutiveNL = 0
 			prevSpace = false
 			if punctRunByte == b {
@@ -251,7 +258,7 @@ func ScanTextFeatures(s string) TextFeatures {
 		default:
 			consecutiveNL = 0
 			// Check start-of-line boilerplate first byte (case-insensitive)
-			if !candidateBoiler && (lastByte == 0 || lastByte == '\n' || prevSpace) && len(lineStartBoilerplateByByte[b]) > 0 {
+			if !candidateBoiler && (lastByte == 0 || lastByte == '\n' || lastByte == '\t' || prevSpace) && len(lineStartBoilerplateByByte[b]) > 0 {
 				candidateBoiler = true
 			}
 			prevSpace = false
@@ -262,9 +269,12 @@ func ScanTextFeatures(s string) TextFeatures {
 			punctRun = 0
 			punctRunByte = 0
 		}
+		if b != ' ' && b != '\t' && b != '\r' && b != '\v' && b != '\f' {
+			lastNonSpaceByte = b
+		}
 		lastByte = b
 	}
-	if lastByte == '#' {
+	if lastNonSpaceByte == '#' {
 		mask |= FeatATXClosingHash
 	}
 	if hasLT && hasGT {

@@ -407,3 +407,256 @@ func TestCompileStrategyHelpers(t *testing.T) {
 		t.Fatalf("expected error for bogus strategy")
 	}
 }
+
+func TestLocalCompressPreservesYAMLTwoSpaceListsAndFeaturesParity(t *testing.T) {
+	// 1. Standalone YAML document with 4/8-space sequence items MUST NOT have indentation corrupted.
+	yamlDoc := strings.Join([]string{
+		"apiVersion: apps/v1",
+		"kind: Deployment",
+		"metadata:",
+		"  name: billing-api",
+		"spec:",
+		"  replicas: 3",
+		"  template:",
+		"    spec:",
+		"      containers:",
+		"        - name: api",
+		"          image: registry/api:v1.2",
+		"          ports:",
+		"            - containerPort: 8080",
+		"            - containerPort: 8443",
+		"",
+		"Please note that   in order to   deploy safely, keep `billing-api`.",
+	}, "\n")
+	yamlComp, _, _, yamlChanged := LocalCompressDeterministic(yamlDoc, nil, nil)
+	if !yamlChanged {
+		t.Fatalf("expected trailing boilerplate to compress while keeping YAML intact")
+	}
+	for _, want := range []string{
+		"      containers:\n        - name: api\n          image: registry/api:v1.2",
+		"          ports:\n            - containerPort: 8080\n            - containerPort: 8443",
+	} {
+		if !strings.Contains(yamlComp, want) {
+			t.Fatalf("LocalCompressDeterministic corrupted YAML indentation! missing %q in:\n%s", want, yamlComp)
+		}
+	}
+
+	// 2. Normal 2-space nested Markdown list MUST NOT flatten level 3 into level 2.
+	twoSpaceList := strings.Join([]string{
+		"- Level 1",
+		"  - Level 2",
+		"    - Level 3",
+		"      - Level 4",
+		"",
+		"Please note that   extra   spaces   shrink.",
+	}, "\n")
+	twoComp, _, _, _ := LocalCompressDeterministic(twoSpaceList, nil, nil)
+	wantTwoList := "- Level 1\n  - Level 2\n    - Level 3\n      - Level 4"
+	if !strings.Contains(twoComp, wantTwoList) {
+		t.Fatalf("LocalCompressDeterministic flattened 2-space nested list:\n%s", twoComp)
+	}
+
+	// 3. 4-space nested Markdown list compacts to 2-space steps AND stays idempotent on pass 2.
+	fourSpaceList := "- Top\n    - Child\n        - Grandchild"
+	fourComp, _, _, fourCh := LocalCompressDeterministic(fourSpaceList, nil, nil)
+	if !fourCh || fourComp != "- Top\n  - Child\n    - Grandchild" {
+		t.Fatalf("expected 4-space list to compact to 2-space steps, got ch=%v %q", fourCh, fourComp)
+	}
+	if fourComp2, _, _, fourCh2 := LocalCompressDeterministic(fourComp, nil, nil); fourCh2 || fourComp2 != fourComp {
+		t.Fatalf("expected compacted list to be 100%% idempotent, got ch=%v %q", fourCh2, fourComp2)
+	}
+
+	// 4. Markdown table cell ending in escaped backslash before pipe ("\\|") splits cleanly.
+	escTbl := "| Path   | Value   |\n| ------ | ------- |\n| `a` \\\\|   ok   |"
+	escComp, _, _, escCh := LocalCompressDeterministic(escTbl, nil, nil)
+	if !escCh || !strings.Contains(escComp, "|`a` \\\\|ok|") {
+		t.Fatalf("expected escaped backslash before pipe to split cleanly, got ch=%v:\n%s", escCh, escComp)
+	}
+
+	// 5. Features fast-exit differential regressions (must match full path bit-for-bit & be idempotent).
+	diffSamples := []string{
+		"Intro.\n\tKindly note that checks run.",
+		"We run checks  in  order  to  keep  logs.",
+		"## Heading ##   \nBody text.",
+		"## Heading ##\r\nBody text.\r\n",
+		"Para one.\n\n===\n\nPara two.",
+		"Para one.\n\n= = =\n\nPara two.",
+	}
+	for _, s := range diffSamples {
+		fastC, fastO, fastCT, fastCh := localCompressDeterministicCore(s, nil, nil, 0, false, nil, 0, nil, true)
+		fullC, fullO, fullCT, fullCh := localCompressDeterministicCore(s, nil, nil, 0, false, nil, 0, nil, false)
+		if fastC != fullC || fastO != fullO || fastCT != fullCT || fastCh != fullCh {
+			t.Fatalf("features fast-exit mismatch for %q:\nfast=(%v %d->%d) %q\nfull=(%v %d->%d) %q",
+				s, fastCh, fastO, fastCT, fastC, fullCh, fullO, fullCT, fullC)
+		}
+		if fastCh {
+			if c2, _, _, ch2 := LocalCompressDeterministic(fastC, nil, nil); ch2 || c2 != fastC {
+				t.Fatalf("not idempotent after fast-exit fix for %q: pass1=%q pass2=(%v %q)", s, fastC, ch2, c2)
+			}
+		}
+	}
+}
+
+func TestDistillPass4PreservesTestAndCompilerFailureAssertions(t *testing.T) {
+	// Construct a >75-line post-fold mixed coding-agent failure log that forces Pass 4 slicing,
+	// verifying that critical failure/assertion lines for go test, pytest, cargo test, vitest,
+	// and tsc in the middle of the log are 100% preserved.
+	var sb strings.Builder
+	for i := 1; i <= 25; i++ {
+		fmt.Fprintf(&sb, "setup step %02d initializing sandbox workspace container_id=sbx_%02d\n", i, i)
+	}
+	// Go test failure with indented assertion BEFORE "--- FAIL:"
+	sb.WriteString("=== RUN   TestTokenRefresh\n")
+	sb.WriteString("    auth_test.go:88: expected token \"abc\", got \"xyz\"\n")
+	sb.WriteString("    auth_test.go:89: expiry mismatch: got 0 want 3600\n")
+	sb.WriteString("--- FAIL: TestTokenRefresh (0.01s)\n")
+	for i := 1; i <= 10; i++ {
+		fmt.Fprintf(&sb, "noise_a_%02d normal stdout trace without markers seq=%d\n", i, i)
+	}
+	// Pytest failure with section header, ">   assert ...", and "E   assert ..."
+	sb.WriteString("_________________________ test_parse_header _________________________\n")
+	sb.WriteString(">       assert res == {'X-Foo': 2}\n")
+	sb.WriteString("E       assert {'X-Foo': 1} == {'X-Foo': 2}\n")
+	sb.WriteString("E         Differing items: {'X-Foo': 1} != {'X-Foo': 2}\n")
+	for i := 1; i <= 10; i++ {
+		fmt.Fprintf(&sb, "noise_b_%02d normal stdout trace without markers seq=%d\n", i, i)
+	}
+	// Cargo test failure with left:/right: values
+	sb.WriteString("---- auth::tests::test_sig stdout ----\n")
+	sb.WriteString("thread 'auth::tests::test_sig' panicked at src/auth.rs:112:9:\n")
+	sb.WriteString("assertion `left == right` failed\n")
+	sb.WriteString("  left: 401\n")
+	sb.WriteString(" right: 200\n")
+	for i := 1; i <= 10; i++ {
+		fmt.Fprintf(&sb, "noise_c_%02d normal stdout trace without markers seq=%d\n", i, i)
+	}
+	// Vitest/Jest failure with - Expected / + Received diff and ❯ pointer
+	sb.WriteString("FAIL src/auth.test.ts > verifySession > rejects expired token\n")
+	sb.WriteString("AssertionError: expected 200 to be 401\n")
+	sb.WriteString("- Expected\n")
+	sb.WriteString("+ Received\n")
+	sb.WriteString("- 401\n")
+	sb.WriteString("+ 200\n")
+	sb.WriteString(" ❯ src/auth.test.ts:55:21\n")
+	for i := 1; i <= 10; i++ {
+		fmt.Fprintf(&sb, "noise_d_%02d normal stdout trace without markers seq=%d\n", i, i)
+	}
+	// TypeScript compiler multi-line diagnostic continuation
+	sb.WriteString("src/api/client.ts(84,12): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.\n")
+	sb.WriteString("  Types of property 'id' are incompatible.\n")
+	sb.WriteString("    Type 'string' is not assignable to type 'number'.\n")
+	for i := 1; i <= 25; i++ {
+		fmt.Fprintf(&sb, "teardown step %02d cleaning temp artifacts job_id=job_%02d\n", i, i)
+	}
+
+	raw := sb.String()
+	out, origTok, compTok, changed, distilled := DistillToolOutput(raw, nil, nil)
+	if !changed || !distilled || compTok >= origTok {
+		t.Fatalf("expected Pass-4 distillation to compress noise while keeping assertions: changed=%v distilled=%v %d->%d", changed, distilled, origTok, compTok)
+	}
+	for _, mustKeep := range []string{
+		`auth_test.go:88: expected token "abc", got "xyz"`,
+		`auth_test.go:89: expiry mismatch: got 0 want 3600`,
+		"--- FAIL: TestTokenRefresh",
+		"test_parse_header",
+		">       assert res == {'X-Foo': 2}",
+		"E       assert {'X-Foo': 1} == {'X-Foo': 2}",
+		"---- auth::tests::test_sig stdout ----",
+		"  left: 401",
+		" right: 200",
+		"- Expected",
+		"+ Received",
+		"- 401",
+		"+ 200",
+		"❯ src/auth.test.ts:55:21",
+		"Types of property 'id' are incompatible.",
+		"Type 'string' is not assignable to type 'number'.",
+	} {
+		if !strings.Contains(out, mustKeep) {
+			t.Fatalf("Pass-4 log distiller dropped critical failure/assertion line %q:\n%s", mustKeep, out)
+		}
+	}
+
+	// Regression: right-aligned numbered Go signatures (`%4d | func ... error {`) must NOT
+	// trigger failure-continuation over-retention on sibling same-indent lines under aggressive mode.
+	var goSigLog strings.Builder
+	goSigLog.WriteString("package stresspkg\n\n// REQTAG_W00\n")
+	for i := 0; i < 30; i++ {
+		fmt.Fprintf(&goSigLog, "%4d | func processBatch%d(ctx string, item int) error {\n", i*4+1, i)
+		fmt.Fprintf(&goSigLog, "%4d | \tif item < 0 { return nil }\n", i*4+2)
+		fmt.Fprintf(&goSigLog, "%4d | \t// verbose diagnostic trace line for batch %d in REQTAG_W00\n", i*4+3, i)
+		fmt.Fprintf(&goSigLog, "%4d | \treturn nil\n%4d | }\n", i*4+4, i*4+5)
+	}
+	sigOut, sigOrig, sigComp, sigCh := DistillToolResultWithOptions(goSigLog.String(), nil, DistillOptions{Mode: "aggressive"})
+	if !sigCh || !strings.Contains(sigOut, "[omitted ") || sigComp*100 > sigOrig*75 {
+		t.Fatalf("expected right-aligned Go signature log to distill cleanly under aggressive mode (ch=%v %d->%d):\n%s", sigCh, sigOrig, sigComp, sigOut)
+	}
+}
+
+func TestDistillWindowsPathsPytestXdistGitDiffEmptyCtxAndPSVGuard(t *testing.T) {
+	// 1. Windows absolute path grep/rg output (flat & heading) distills cleanly.
+	var winGrep strings.Builder
+	for i := 1; i <= 24; i++ {
+		fmt.Fprintf(&winGrep, "C:\\repo\\src\\auth\\jwt.go:%d:    if err := verifyTokenStep%02d(ctx, tok); err != nil { return err }\n", 10+i*5, i)
+	}
+	if !LooksLikeGrepOutput(winGrep.String()) {
+		t.Fatalf("expected Windows flat grep output to be recognized")
+	}
+	gOut, gOrig, gComp, gCh, gDist := DistillToolOutput(winGrep.String(), nil, nil)
+	if !gCh || !gDist || gComp >= gOrig || !strings.Contains(gOut, `C:\repo\src\auth\jwt.go`) || !strings.Contains(gOut, "folded ") {
+		t.Fatalf("expected Windows flat grep to distill cleanly: ch=%v dist=%v %d->%d\n%s", gCh, gDist, gOrig, gComp, gOut)
+	}
+
+	// 2. Windows compiler diagnostics deduplicate cleanly.
+	var winDiag strings.Builder
+	for i := 1; i <= 18; i++ {
+		fmt.Fprintf(&winDiag, "C:\\repo\\src\\router.go:%d:12: cannot use claims (variable of type *SessionClaims) as SessionClaims value\n", 20+i*3)
+	}
+	dOut, dOrig, dComp, dCh, dDist := DistillToolOutput(winDiag.String(), nil, nil)
+	if !dCh || !dDist || dComp >= dOrig || !strings.Contains(dOut, `C:\repo\src\router.go`) || !strings.Contains(dOut, "18 total") {
+		t.Fatalf("expected Windows compiler diagnostics to fold cleanly: ch=%v dist=%v %d->%d\n%s", dCh, dDist, dOrig, dComp, dOut)
+	}
+
+	// 3. pytest-xdist parallel pass lines fold cleanly while keeping FAILED cases.
+	var xdist strings.Builder
+	for i := 1; i <= 22; i++ {
+		fmt.Fprintf(&xdist, "[gw%d] [%3d%%] PASSED tests/test_billing.py::test_charge_case_%02d\n", i%4, i*4, i)
+	}
+	xdist.WriteString("[gw0] [ 95%] FAILED tests/test_billing.py::test_refund_guard\n")
+	xOut, xOrig, xComp, xCh, xDist := DistillToolOutput(xdist.String(), nil, nil)
+	if !xCh || !xDist || xComp >= xOrig || !strings.Contains(xOut, "test_refund_guard") || !strings.Contains(xOut, "folded ") {
+		t.Fatalf("expected pytest-xdist passing lines to fold while preserving FAILED: ch=%v dist=%v %d->%d\n%s", xCh, xDist, xOrig, xComp, xOut)
+	}
+
+	// 4. git diff with empty (space-stripped) blank context lines keeps hunk continuity and folds context.
+	var emptyCtxDiff strings.Builder
+	emptyCtxDiff.WriteString("diff --git a/pkg/cache.go b/pkg/cache.go\n")
+	emptyCtxDiff.WriteString("index 1234567..89abcde 100644\n")
+	emptyCtxDiff.WriteString("--- a/pkg/cache.go\n")
+	emptyCtxDiff.WriteString("+++ b/pkg/cache.go\n")
+	emptyCtxDiff.WriteString("@@ -10,16 +10,16 @@ func Get(k string) string {\n")
+	emptyCtxDiff.WriteString(" \tctx1 := k\n\n \tctx2 := k\n")
+	emptyCtxDiff.WriteString("-\treturn oldGet(k)\n")
+	emptyCtxDiff.WriteString("+\treturn newGet(k)\n")
+	emptyCtxDiff.WriteString(" \tctx3 := k\n\n \tctx4 := k\n \tctx5 := k\n \tctx6 := k\n")
+	diffOut := DistillGitDiffLines(strings.Split(emptyCtxDiff.String(), "\n"))
+	if !strings.Contains(diffOut, "-\treturn oldGet(k)") || !strings.Contains(diffOut, "+\treturn newGet(k)") || strings.Contains(diffOut, "ctx6 := k") {
+		t.Fatalf("expected git diff with empty blank context line to fold trailing context while keeping +/-:\n%s", diffOut)
+	}
+
+	// 5. Multi-column PSV and non-contiguous colon dumps must NOT be misclassified as source code.
+	var psv strings.Builder
+	for i := 1; i <= 40; i++ {
+		fmt.Fprintf(&psv, "%d|user%02d@example.com|active|us-east-1\n", i, i)
+	}
+	if LooksLikeCodeToolOutput(psv.String()) {
+		t.Fatalf("multi-column PSV data table was misclassified as source code")
+	}
+	var nonContigColon strings.Builder
+	for i := 1; i <= 40; i++ {
+		fmt.Fprintf(&nonContigColon, "%d: metric_bucket_%02d status=healthy latency_ms=%d\n", i*100, i, i*3)
+	}
+	if LooksLikeCodeToolOutput(nonContigColon.String()) {
+		t.Fatalf("non-contiguous colon numeric dump was misclassified as source code")
+	}
+}

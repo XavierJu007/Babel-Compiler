@@ -133,11 +133,21 @@ func isPythonCaretLine(line string) bool {
 	return hasCaret
 }
 
+func hasWindowsDrivePrefix(s string) bool {
+	return len(s) >= 3 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && s[1] == ':' && (s[2] == '\\' || s[2] == '/')
+}
+
 func looksLikeCodeToolOutput(cleaned string) bool {
 	if strings.Count(cleaned, "\n") < 29 {
 		return false
 	}
-	numberedCount := 0
+	arrowCount := 0
+	nonTabPrevLineNo := 0
+	nonTabPrevKind := distillGutterNone
+	nonTabContigRun := 0
+	nonTabContigMax := 0
+	pipeTotalCount := 0
+	pipeMultiColCount := 0
 	tabTotalCount := 0
 	tabMultiColCount := 0
 	tabNonNumHeaderCount := 0
@@ -177,7 +187,7 @@ func looksLikeCodeToolOutput(cleaned string) bool {
 		} else if _, _, ok := parseRustArrowLocation(line); ok {
 			compilerDiagCount++
 		}
-		if lineNo < 120 && numberedCount < 8 {
+		if lineNo < 120 && arrowCount < 8 {
 			if ln, kind, rest, ok := parseNumberedLineWithGutter(line); ok {
 				if kind == distillGutterTab {
 					tabTotalCount++
@@ -194,12 +204,39 @@ func looksLikeCodeToolOutput(cleaned string) bool {
 					if strings.IndexByte(strings.TrimLeft(rest, " \t"), '\t') >= 0 {
 						tabMultiColCount++
 					}
+					nonTabPrevLineNo = 0
+					nonTabPrevKind = distillGutterNone
+					nonTabContigRun = 0
+				} else if kind == distillGutterArrow {
+					arrowCount++
+					tabPrevLineNo = 0
+					tabContigRun = 0
 				} else {
-					numberedCount++
+					if kind == distillGutterPipe {
+						pipeTotalCount++
+						if strings.Count(rest, "|") >= 2 {
+							pipeMultiColCount++
+						}
+					}
+					if nonTabPrevLineNo > 0 && kind == nonTabPrevKind && ln == nonTabPrevLineNo+1 {
+						nonTabContigRun++
+					} else {
+						nonTabContigRun = 1
+					}
+					nonTabPrevLineNo = ln
+					nonTabPrevKind = kind
+					if nonTabContigRun > nonTabContigMax {
+						nonTabContigMax = nonTabContigRun
+					}
+					tabPrevLineNo = 0
+					tabContigRun = 0
 				}
 			} else {
 				tabPrevLineNo = 0
 				tabContigRun = 0
+				nonTabPrevLineNo = 0
+				nonTabPrevKind = distillGutterNone
+				nonTabContigRun = 0
 				if trimmed != "" && strings.IndexByte(trimmed, '\t') >= 0 {
 					tabNonNumHeaderCount++
 				}
@@ -219,7 +256,16 @@ func looksLikeCodeToolOutput(cleaned string) bool {
 	if (hasTracebackHeader && pyFrameCount >= 1) || pyFrameCount >= 2 || jsFrameCount >= 4 || goPanicCount >= 1 || compilerDiagCount >= 3 {
 		return false
 	}
-	if numberedCount >= 8 {
+	if arrowCount >= 8 {
+		return true
+	}
+	// Reject multi-column pipe-delimited data tables (PSV: "1|alice|active|us-east-1").
+	if pipeTotalCount >= 8 && pipeMultiColCount*2 >= pipeTotalCount {
+		return false
+	}
+	// Colon/pipe numbered source lines must form a contiguous line-number run so
+	// non-contiguous numeric ID dumps ("100: ...", "200: ...") are not misclassified.
+	if nonTabContigMax >= 8 {
 		return true
 	}
 	// Tab-numbered output (cat -n / codegraph_explore) must have contiguous line numbers,
@@ -1439,10 +1485,16 @@ func parseCompilerDiagLine(line string) (file, lineCol, code, msg string, ok boo
 		}
 	}
 	// Go / GCC / Rust / linter: path/file.go:line:col: message  OR  path/file.go:line: message
-	colon1 := strings.IndexByte(line, ':')
-	if colon1 <= 0 {
+	// Skip Windows drive-letter colon (e.g. C:\repo\file.go:42:18: ...).
+	searchFrom := 0
+	if hasWindowsDrivePrefix(line) {
+		searchFrom = 2
+	}
+	relColon1 := strings.IndexByte(line[searchFrom:], ':')
+	if relColon1 <= 0 {
 		return "", "", "", "", false
 	}
+	colon1 := searchFrom + relColon1
 	f := line[:colon1]
 	if strings.ContainsAny(f, " \t") || !strings.ContainsAny(f, "./\\") || strings.HasPrefix(f, "http") {
 		return "", "", "", "", false
@@ -2176,7 +2228,7 @@ func distillLogOutputDeterministic(cleaned string, origRunes int) string {
 	}
 
 	// Pass 2c: Test-runner passing-run folding (parallel go test, pytest, cargo test, jest/vitest).
-	if strings.Contains(cleaned, "--- PASS:") || strings.Contains(cleaned, "PASSED") || strings.Contains(cleaned, " ... ok") || strings.Contains(cleaned, "✓ ") || strings.Contains(cleaned, "√ ") {
+	if strings.Contains(cleaned, "--- PASS:") || strings.Contains(cleaned, "PASSED") || strings.Contains(cleaned, " ... ok") || strings.Contains(cleaned, "✓ ") || strings.Contains(cleaned, "√ ") || strings.Contains(cleaned, "PASS ") || strings.Contains(cleaned, "ok\t") {
 		var testFolded int
 		cur, testFolded = distillTestRunnerLines(cur)
 		totalFolded += testFolded
@@ -2231,10 +2283,56 @@ func distillLogOutputDeterministic(cleaned string, origRunes int) string {
 		keep[i] = true
 	}
 	diagCount := 0
+	diagCtxCount := 0
+	const distillLogMaxDiagCtxLines = 48
 	for i := headEnd; i < tailStart && diagCount < distillLogMaxDiagLines; i++ {
-		if distillDiagMarkerRE.MatchString(cur[i]) {
+		if !isPass4DiagnosticLine(cur[i]) {
+			continue
+		}
+		if !keep[i] {
 			keep[i] = true
 			diagCount++
+		}
+		trimmed := strings.TrimSpace(cur[i])
+		// Preserve Go test failure assertions emitted right before "--- FAIL:".
+		if strings.HasPrefix(trimmed, "--- FAIL:") {
+			for back := i - 1; back >= headEnd && i-back <= 8 && diagCtxCount < distillLogMaxDiagCtxLines; back-- {
+				prev := cur[back]
+				if len(prev) == 0 || (prev[0] != ' ' && prev[0] != '\t') {
+					break
+				}
+				pt := strings.TrimSpace(prev)
+				if pt == "" || strings.HasPrefix(pt, "=== ") || strings.HasPrefix(pt, "--- ") {
+					break
+				}
+				if !keep[back] {
+					keep[back] = true
+					diagCtxCount++
+				}
+			}
+		}
+		// Preserve immediate assertion diffs / compiler continuation lines following failures
+		// (e.g. cargo test left:/right:, vitest - Expected/+ Received/❯, tsc indented type reasons).
+		if isPass4FailureAnchorLine(cur[i], trimmed) {
+			anchorIndent := leadingIndentWidth(cur[i])
+			for fwd := i + 1; fwd < tailStart && fwd-i <= 4 && diagCtxCount < distillLogMaxDiagCtxLines; fwd++ {
+				nxt := cur[fwd]
+				nt := strings.TrimSpace(nxt)
+				if nt == "" {
+					break
+				}
+				if isPass4DiagnosticLine(nxt) {
+					break
+				}
+				if isPass4FailureContinuationLine(nxt, nt, anchorIndent) {
+					if !keep[fwd] {
+						keep[fwd] = true
+						diagCtxCount++
+					}
+					continue
+				}
+				break
+			}
 		}
 	}
 	for i := 0; i < total; {
@@ -2282,6 +2380,74 @@ func distillLogOutputDeterministic(cleaned string, origRunes int) string {
 		i = j
 	}
 	return strings.Join(out, "\n")
+}
+
+func isPass4DiagnosticLine(line string) bool {
+	if distillDiagMarkerRE.MatchString(line) {
+		return true
+	}
+	if strings.HasPrefix(line, "E   ") || strings.HasPrefix(line, ">   ") {
+		return true
+	}
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "● ") || strings.HasPrefix(trimmed, "❯ ") ||
+		strings.HasPrefix(trimmed, "Expected:") || strings.HasPrefix(trimmed, "Received:") ||
+		trimmed == "- Expected" || trimmed == "+ Received" {
+		return true
+	}
+	if len(trimmed) >= 12 && strings.HasPrefix(trimmed, "____") && strings.HasSuffix(trimmed, "____") {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "---- ") && strings.HasSuffix(trimmed, " stdout ----") {
+		return true
+	}
+	return false
+}
+
+func leadingIndentWidth(s string) int {
+	w := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ':
+			w++
+		case '\t':
+			w += 4
+		default:
+			return w
+		}
+	}
+	return w
+}
+
+func isPass4FailureAnchorLine(raw, trimmed string) bool {
+	if strings.HasPrefix(raw, "E   ") || strings.HasPrefix(trimmed, "● ") ||
+		strings.HasPrefix(trimmed, "FAIL ") || strings.HasPrefix(trimmed, "--- FAIL:") ||
+		strings.HasPrefix(trimmed, "Expected:") || strings.HasPrefix(trimmed, "Received:") ||
+		trimmed == "- Expected" || trimmed == "+ Received" ||
+		strings.HasPrefix(trimmed, "Traceback (") ||
+		(strings.HasPrefix(trimmed, "---- ") && strings.HasSuffix(trimmed, " stdout ----")) {
+		return true
+	}
+	if _, _, _, _, ok := parseCompilerDiagLine(raw); ok {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	return strings.Contains(lower, "error:") || strings.Contains(lower, "error[") ||
+		strings.Contains(lower, "panic:") || strings.Contains(lower, "panicked at ") ||
+		strings.Contains(lower, "assertionerror") || strings.Contains(lower, "assertion ") ||
+		strings.Contains(lower, "failed") || strings.Contains(lower, "exception:")
+}
+
+func isPass4FailureContinuationLine(raw, trimmed string, anchorIndent int) bool {
+	if strings.HasPrefix(trimmed, "❯ ") ||
+		strings.HasPrefix(trimmed, "left:") || strings.HasPrefix(trimmed, "right:") ||
+		strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "+ ") {
+		return true
+	}
+	return leadingIndentWidth(raw) > anchorIndent
 }
 
 func distillToolResultLogOrText(cleaned string, origRunes int) string {
@@ -2372,16 +2538,36 @@ func distillToolResultWithOptions(original string, countTokens TokenCounterFunc,
 		if looksLikeGitDiff(cleaned) {
 			distilled = distillGitDiffLines(strings.Split(cleaned, "\n"))
 		} else {
-			if looksLikeDirListing(cleaned) {
+			isDirOrB64 := looksLikeDirListingOnly(cleaned) || hasFoldableBase64DataURI(cleaned)
+			var isGrep, checkedGrep bool
+			var isCode, checkedCode bool
+			checkGrep := func() bool {
+				if !checkedGrep {
+					isGrep = looksLikeGrepOutput(cleaned)
+					checkedGrep = true
+				}
+				return isGrep
+			}
+			checkCode := func() bool {
+				if !checkedCode {
+					isCode = looksLikeCodeToolOutput(cleaned)
+					checkedCode = true
+				}
+				return isCode
+			}
+			isDirCandidate := isDirOrB64
+			if !isDirCandidate && !checkGrep() && !checkCode() {
+				isDirCandidate = looksLikeMultiPkgTestSummary(cleaned) || looksLikeBuildKitOrInfraPlan(cleaned)
+			}
+			if isDirCandidate {
 				distilled = distillDirListingLines(strings.Split(cleaned, "\n"), origRunes)
 			}
 			if distilled == "" {
-				isGrep := looksLikeGrepOutput(cleaned)
-				if isGrep {
+				if checkGrep() {
 					distilled = distillGrepSearchLines(strings.Split(cleaned, "\n"), origRunes)
 				}
-				if distilled == "" && !isGrep {
-					if looksLikeCodeToolOutput(cleaned) {
+				if distilled == "" && !checkGrep() {
+					if checkCode() {
 						distilled = distillToolResultCode(strings.Split(cleaned, "\n"), origRunes)
 					} else {
 						distilled = distillToolResultLogOrText(cleaned, origRunes)

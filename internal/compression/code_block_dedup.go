@@ -379,20 +379,47 @@ func looksLikeCodeFilePath(cand string) bool {
 		ext := base[dot+1:]
 		if len(ext) >= 1 && len(ext) <= 12 {
 			extOK := true
+			hasExtAlpha := false
 			for i := 0; i < len(ext); i++ {
 				c := ext[i]
-				if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '#') {
+				if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+					hasExtAlpha = true
+				} else if !((c >= '0' && c <= '9') || c == '+' || c == '#') {
 					extOK = false
 					break
 				}
 			}
-			if extOK {
+			if extOK && hasExtAlpha {
 				return true
 			}
 		}
 	}
-	// Accept slash-separated paths with a clean segment basename (e.g. scripts/deploy).
+	// Accept slash-separated paths with a clean segment basename (e.g. scripts/deploy, /usr/bin/env),
+	// rejecting purely numeric dates ("2026/12/17") and prose pairs ("Read/Write", "GET/POST").
 	if slashIdx > 0 && len(base) >= 2 {
+		hasBaseAlpha := false
+		for i := 0; i < len(base); i++ {
+			c := base[i]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+				hasBaseAlpha = true
+				break
+			}
+		}
+		if !hasBaseAlpha {
+			return false
+		}
+		hasExplicitPrefix := strings.HasPrefix(cand, "./") || strings.HasPrefix(cand, "../") ||
+			strings.HasPrefix(cand, "/") || strings.HasPrefix(cand, "~/") ||
+			strings.HasPrefix(cand, `.\`) || strings.HasPrefix(cand, `..\`)
+		slashCount := strings.Count(cand, "/") + strings.Count(cand, `\`)
+		if hasExplicitPrefix || slashCount >= 2 {
+			return true
+		}
+		for i := 0; i < len(cand); i++ {
+			if cand[i] >= 'A' && cand[i] <= 'Z' {
+				return false
+			}
+		}
 		return true
 	}
 	return false
@@ -402,6 +429,9 @@ func normalizeCodeFilePath(raw string) (displayPath, normPath string, ok bool) {
 	cleaned := strings.TrimSpace(raw)
 	if cleaned == "" {
 		return "", "", false
+	}
+	if len(cleaned) >= 4 && strings.HasPrefix(cleaned, "**") && strings.HasSuffix(cleaned, "**") {
+		cleaned = strings.TrimSpace(cleaned[2 : len(cleaned)-2])
 	}
 	if len(cleaned) >= 2 && ((cleaned[0] == '`' && cleaned[len(cleaned)-1] == '`') ||
 		(cleaned[0] == '"' && cleaned[len(cleaned)-1] == '"') ||
@@ -416,8 +446,15 @@ func normalizeCodeFilePath(raw string) (displayPath, normPath string, ok bool) {
 	for strings.HasPrefix(norm, "./") {
 		norm = strings.TrimPrefix(norm, "./")
 	}
-	display := strings.TrimPrefix(cleaned, "./")
+	display := cleaned
+	for strings.HasPrefix(display, "./") || strings.HasPrefix(display, `.\`) {
+		display = display[2:]
+	}
 	return display, norm, true
+}
+
+func hasASCIIPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
 }
 
 func extractFirstPathCandidate(rest string) string {
@@ -426,14 +463,18 @@ func extractFirstPathCandidate(rest string) string {
 		return ""
 	}
 	// Strip optional leading File:/Path: label inside headings like "## File: foo.go".
-	lower := strings.ToLower(s)
-	if strings.HasPrefix(lower, "file:") {
+	if hasASCIIPrefixFold(s, "file:") {
 		s = strings.TrimSpace(s[len("file:"):])
-	} else if strings.HasPrefix(lower, "path:") {
+	} else if hasASCIIPrefixFold(s, "path:") {
 		s = strings.TrimSpace(s[len("path:"):])
 	}
 	if s == "" {
 		return ""
+	}
+	if strings.HasPrefix(s, "**") {
+		if end := strings.Index(s[2:], "**"); end > 0 {
+			return s[:end+4]
+		}
 	}
 	if s[0] == '`' || s[0] == '"' || s[0] == '\'' {
 		quote := s[0]
@@ -445,6 +486,59 @@ func extractFirstPathCandidate(rest string) string {
 		return s[:sp]
 	}
 	return s
+}
+
+func stripUnicodeBanner(trimmed string) (string, bool) {
+	for _, bar := range []string{"──", "══", "━━"} {
+		if strings.HasPrefix(trimmed, bar) && strings.HasSuffix(trimmed, bar) && len(trimmed) > len(bar)*2 {
+			ch, _ := utf8.DecodeRuneInString(bar)
+			inner := strings.TrimFunc(trimmed, func(r rune) bool { return r == ch })
+			inner = strings.TrimSpace(inner)
+			if inner != "" {
+				return inner, true
+			}
+		}
+	}
+	return "", false
+}
+
+func extractStandaloneCodeHeaderPath(trimmed string) (displayPath, normPath string, ok bool) {
+	s := trimmed
+	if len(s) >= 4 && strings.HasPrefix(s, "**") && strings.HasSuffix(s, "**") {
+		s = strings.TrimSpace(s[2 : len(s)-2])
+	}
+	if len(s) >= 2 && s[0] == '`' && s[len(s)-1] == '`' {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	if s == "" {
+		return "", "", false
+	}
+	// Allow optional trailing "(lines 10-45)" / "(10-45)" / "[L10-L45]" separated by whitespace.
+	hasExplicitRange := false
+	if sp := strings.IndexAny(s, " \t"); sp >= 0 {
+		left := s[:sp]
+		right := strings.TrimSpace(s[sp+1:])
+		if len(right) >= 3 && ((right[0] == '(' && right[len(right)-1] == ')') || (right[0] == '[' && right[len(right)-1] == ']')) {
+			if looksLikeLineRangeExpr(right[1 : len(right)-1]) {
+				s = left
+				hasExplicitRange = true
+			} else {
+				return "", "", false
+			}
+		} else {
+			return "", "", false
+		}
+	}
+	stripped := stripTrailingLineRange(s)
+	if stripped != s {
+		hasExplicitRange = true
+	}
+	// Standalone lines require an explicit path separator, explicit line range, or well-known filename
+	// so ordinary single-token prose like "foo.bar" is never misread as a file header.
+	if !hasExplicitRange && !strings.ContainsAny(stripped, `/\`) && !isWellKnownCodeFilename(stripped) {
+		return "", "", false
+	}
+	return normalizeCodeFilePath(s)
 }
 
 func extractCodeHeaderFilePath(line string) (displayPath, normPath string, ok bool) {
@@ -463,7 +557,8 @@ func extractCodeHeaderFilePath(line string) (displayPath, normPath string, ok bo
 			return normalizeCodeFilePath(extractFirstPathCandidate(rest))
 		}
 	}
-	// 2. Banner delimiters: "=== path/to/file.go ===" or "--- path/to/file.go ---".
+	// 2. Banner delimiters: "=== path/to/file.go ===", "--- path/to/file.go ---",
+	//    "── path/to/file.go ──", "══ path/to/file.go ══", "━━ path/to/file.go ━━".
 	for _, delim := range []string{"===", "---"} {
 		if strings.HasPrefix(trimmed, delim) && strings.HasSuffix(trimmed, delim) {
 			inner := strings.Trim(trimmed, string(delim[0]))
@@ -473,19 +568,22 @@ func extractCodeHeaderFilePath(line string) (displayPath, normPath string, ok bo
 			}
 		}
 	}
+	if inner, isUniBanner := stripUnicodeBanner(trimmed); isUniBanner {
+		return normalizeCodeFilePath(extractFirstPathCandidate(inner))
+	}
 	// 3. Key-value header: "File: path/to/file.go", "Path: ...", "// file: ...".
 	check := trimmed
 	if strings.HasPrefix(check, "//") {
 		check = strings.TrimSpace(check[2:])
 	}
-	lower := strings.ToLower(check)
-	if strings.HasPrefix(lower, "file:") {
+	if hasASCIIPrefixFold(check, "file:") {
 		return normalizeCodeFilePath(extractFirstPathCandidate(check[len("file:"):]))
 	}
-	if strings.HasPrefix(lower, "path:") {
+	if hasASCIIPrefixFold(check, "path:") {
 		return normalizeCodeFilePath(extractFirstPathCandidate(check[len("path:"):]))
 	}
-	return "", "", false
+	// 4. Standalone path / path:start-end header line (e.g. codegraph_explore / rg --heading).
+	return extractStandaloneCodeHeaderPath(trimmed)
 }
 
 func parseFenceInfoMeta(info string) (lang, displayPath, normPath string) {
@@ -677,7 +775,8 @@ func ExtractCodeBlocks(text string) []ExtractedCodeBlock {
 
 		// 3. Check contiguous line-numbered code run (Read / cat -n / codegraph_explore).
 		if first, ok := parseNumberedCodeLine(raw); ok {
-			parsedRun := []parsedNumberedLine{first}
+			parsedRun := make([]parsedNumberedLine, 1, 16)
+			parsedRun[0] = first
 			j := i + 1
 			for j < len(lines) {
 				next, okNext := parseNumberedCodeLine(lines[j].raw)
@@ -863,14 +962,22 @@ func matchContainedSubRangeAnchor(victim ExtractedCodeBlock, victimTurn CodeBloc
 		}
 		lo := victim.StartLine - cand.block.StartLine
 		hi := victim.EndLine - cand.block.StartLine + 1
-		if lo < 0 || hi > len(cand.block.Lines) || lo >= hi {
+		if lo < 0 || hi > len(cand.block.Lines) || lo >= hi || hi-lo != len(victim.Lines) {
 			continue
 		}
-		subBody := strings.Join(cand.block.Lines[lo:hi], "\n")
-		if len(subBody) != len(victim.NormalizedBody) {
+		// Zero-allocation exact byte-for-byte line comparison (mathematically equivalent
+		// to joining lines and checking SHA-256 + NormalizedBody equality, with O(1) fast-fail).
+		if cand.block.Lines[lo] != victim.Lines[0] || cand.block.Lines[hi-1] != victim.Lines[len(victim.Lines)-1] {
 			continue
 		}
-		if sha256.Sum256([]byte(subBody)) == victim.Hash && subBody == victim.NormalizedBody {
+		matched := true
+		for k := 1; k < len(victim.Lines)-1; k++ {
+			if cand.block.Lines[lo+k] != victim.Lines[k] {
+				matched = false
+				break
+			}
+		}
+		if matched {
 			return cand, true
 		}
 	}

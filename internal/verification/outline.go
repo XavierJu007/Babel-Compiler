@@ -377,6 +377,20 @@ func outlineLabelsProtected(text string) bool {
 	return outlineLabelsProtectedWithMask(text, outlineLiteralMask(text))
 }
 
+func hasOutlinePreserveHint(s string) bool {
+	for _, kw := range [...]string{"编号", "序号", "章节", "提纲", "格式", "模板", "结构"} {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	for _, kw := range [...]string{"numbering", "numbers", "outline", "format", "template", "schema"} {
+		if ContainsASCIIFold(s, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func outlineLabelsProtectedWithMask(text string, mask []bool) bool {
 	unquoted := []byte(text)
 	for i, protected := range mask {
@@ -384,8 +398,12 @@ func outlineLabelsProtectedWithMask(text string, mask []bool) bool {
 			unquoted[i] = ' '
 		}
 	}
-	refText := stripStandaloneSectionHeadingLines(string(unquoted))
-	return outlineReferenceRE.MatchString(refText) || outlinePreserveRE.Match(unquoted)
+	unquotedStr := string(unquoted)
+	refText := stripStandaloneSectionHeadingLines(unquotedStr)
+	if outlineReferenceRE.MatchString(refText) {
+		return true
+	}
+	return hasOutlinePreserveHint(unquotedStr) && outlinePreserveRE.Match(unquoted)
 }
 
 func outlineSpanProtected(mask []bool, start, end int) bool {

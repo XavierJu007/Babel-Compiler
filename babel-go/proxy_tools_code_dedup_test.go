@@ -814,3 +814,374 @@ func TestBalancedPresetOversizedReadAndCodegraphSessionsCHAOS3(t *testing.T) {
 		}
 	})
 }
+
+func TestProxyCodeBlockDedupSprint3MultiBlockAnthropicResponsesEditAndEpochPrefix(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	resetToolResultMemoCache()
+
+	var captured map[string]any
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&captured)
+		if strings.HasPrefix(r.URL.Path, "/v1/messages") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "msg_s3", "type": "message", "role": "assistant",
+				"content": []map[string]any{{"type": "text", "text": "ok"}},
+				"usage":   map[string]any{"input_tokens": 120, "output_tokens": 4},
+			})
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/v1/responses") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "resp_s3", "status": "completed",
+				"output": []map[string]any{{"type": "message", "role": "assistant", "content": []map[string]any{{"type": "output_text", "text": "ok"}}}},
+				"usage":  map[string]any{"input_tokens": 120, "output_tokens": 4},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "ok"}}},
+			"usage":   map[string]any{"prompt_tokens": 120},
+		})
+	}))
+	defer upstream.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "s3_coding",
+		Profiles: map[string]Profile{
+			"s3_coding": {
+				Name:              "s3_coding",
+				UpstreamOpenAI:    upstream.URL,
+				UpstreamAnthropic: upstream.URL,
+				TokenEncoding:     "o200k_base",
+				StrategyPreset:    StrategyPresetBalanced,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	configureProxySpeedDefaults()
+
+	jwtTab := buildProxyTestGoSpan("JWTAuth", 10, 18, "tab")
+	jwtArrow := buildProxyTestGoSpan("JWTAuth", 10, 18, "arrow")
+	storeTab := buildProxyTestGoSpan("KeyStore", 1, 14, "tab")
+	storeEditedTab := strings.Replace(storeTab, "Rule05", "Rule99", 1)
+	auditTab := buildProxyTestGoSpan("AuditLog", 30, 12, "tab")
+
+	// 1. Anthropic multi-content-block tool_result arrays + real codegraph_explore `── path:range ──`
+	// headers + mid-conversation Edit: unchanged jwt.go folds, edited store.go NEVER folds.
+	t.Run("anthropic_multiblock_tool_result_and_mid_edit", func(t *testing.T) {
+		resetToolResultMemoCache()
+		proxyPolicyMu.Lock()
+		proxyCompressToolResults = true
+		proxySkipCacheControl = true
+		proxyLocalFastPath = true
+		proxyToolResultKeepRecent = 1
+		proxyToolResultDistill = "off"
+		proxyAsyncWarmup = false
+		proxyPolicyMu.Unlock()
+
+		anthRaw, _ := json.Marshal(map[string]any{
+			"model": "claude-sonnet-4-5",
+			"messages": []any{
+				map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "a1", "name": "codegraph_explore", "input": map[string]any{}}}},
+				map[string]any{"role": "user", "content": []any{
+					map[string]any{
+						"type":        "tool_result",
+						"tool_use_id": "a1",
+						"content": []any{
+							map[string]any{"type": "text", "text": "── internal/auth/jwt.go:10-27 ──\n" + jwtTab},
+							map[string]any{"type": "text", "text": "── internal/auth/store.go:1-14 ──\n" + storeTab},
+						},
+					},
+				}},
+				map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "a2", "name": "Edit", "input": map[string]any{"file_path": "internal/auth/store.go"}}}},
+				map[string]any{"role": "user", "content": []any{
+					map[string]any{"type": "tool_result", "tool_use_id": "a2", "content": "Applied edit to internal/auth/store.go (Rule05 -> Rule99)."},
+				}},
+				map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "a3", "name": "codegraph_explore", "input": map[string]any{}}}},
+				map[string]any{"role": "user", "content": []any{
+					map[string]any{
+						"type":        "tool_result",
+						"tool_use_id": "a3",
+						"content": []any{
+							map[string]any{"type": "text", "text": "── internal/auth/jwt.go:10-27 ──\n" + jwtArrow},
+							map[string]any{"type": "text", "text": "── internal/auth/store.go:1-14 ──\n" + storeEditedTab},
+							map[string]any{"type": "text", "text": "── internal/audit/log.go:30-41 ──\n" + auditTab},
+						},
+					},
+				}},
+			},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(anthRaw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("x-api-key", "ant-key")
+		rec := httptest.NewRecorder()
+		anthropicProxyHandler(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("anthropic multiblock status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		msgs := captured["messages"].([]any)
+		t1Parts := msgs[1].(map[string]any)["content"].([]any)[0].(map[string]any)["content"].([]any)
+		t1Jwt := t1Parts[0].(map[string]any)["text"].(string)
+		t1Store := t1Parts[1].(map[string]any)["text"].(string)
+		if !strings.Contains(t1Jwt, "[babel-ref: duplicate code block (internal/auth/jwt.go:10-27") || !strings.Contains(t1Jwt, "shown verbatim in turn 3") {
+			t.Fatalf("expected multi-block turn 1 jwt.go to fold to turn 3, got:\n%s", t1Jwt)
+		}
+		if strings.Contains(t1Store, "[babel-ref:") || !strings.Contains(t1Store, "Rule05") {
+			t.Fatalf("edited store.go in multi-block turn 1 MUST NOT fold to post-edit turn 3:\n%s", t1Store)
+		}
+	})
+
+	// 2. OpenAI Responses function_call_output array (`input_text`) with `── path:range ──` + mid-edit.
+	t.Run("openai_responses_array_function_call_output_and_mid_edit", func(t *testing.T) {
+		resetToolResultMemoCache()
+		proxyPolicyMu.Lock()
+		proxyCompressToolResults = true
+		proxySkipCacheControl = true
+		proxyLocalFastPath = true
+		proxyToolResultKeepRecent = 1
+		proxyToolResultDistill = "off"
+		proxyAsyncWarmup = false
+		proxyPolicyMu.Unlock()
+
+		respRaw, _ := json.Marshal(map[string]any{
+			"model": "gpt-5",
+			"input": []any{
+				map[string]any{"type": "function_call", "call_id": "fc1", "name": "codegraph_explore", "arguments": "{}"},
+				map[string]any{"type": "function_call_output", "call_id": "fc1", "output": []any{
+					map[string]any{"type": "input_text", "text": "── internal/auth/jwt.go:10-27 ──\n" + jwtTab},
+					map[string]any{"type": "input_text", "text": "── internal/auth/store.go:1-14 ──\n" + storeTab},
+				}},
+				map[string]any{"type": "function_call", "call_id": "fc2", "name": "Edit", "arguments": "{}"},
+				map[string]any{"type": "function_call_output", "call_id": "fc2", "output": "Edited internal/auth/store.go"},
+				map[string]any{"type": "function_call", "call_id": "fc3", "name": "Read", "arguments": "{}"},
+				map[string]any{"type": "function_call_output", "call_id": "fc3", "output": []any{
+					map[string]any{"type": "input_text", "text": "── internal/auth/jwt.go:10-27 ──\n" + jwtArrow},
+					map[string]any{"type": "input_text", "text": "── internal/auth/store.go:1-14 ──\n" + storeEditedTab},
+				}},
+			},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(respRaw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer user-key")
+		rec := httptest.NewRecorder()
+		openAIResponsesProxyHandler(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("responses array status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		inputs := captured["input"].([]any)
+		o1 := inputs[1].(map[string]any)["output"].([]any)
+		o1Jwt := o1[0].(map[string]any)["text"].(string)
+		o1Store := o1[1].(map[string]any)["text"].(string)
+		if !strings.Contains(o1Jwt, "[babel-ref: duplicate code block (internal/auth/jwt.go:10-27") || !strings.Contains(o1Jwt, "shown verbatim in turn 3") {
+			t.Fatalf("expected Responses array turn 1 jwt.go folded to turn 3, got:\n%s", o1Jwt)
+		}
+		if strings.Contains(o1Store, "[babel-ref:") || !strings.Contains(o1Store, "Rule05") {
+			t.Fatalf("edited store.go in Responses array turn 1 MUST NOT fold:\n%s", o1Store)
+		}
+	})
+
+	// 3. Epoch mode (`balanced`) with a cache_control-protected prefix repeating a non-code tool output
+	// (git diff / go test): Epoch 1 folds via whole-string back-ref pointing to frozen cached prefix
+	// without mutating it, AND stays 100% byte-identical across Epoch 2.
+	t.Run("balanced_epoch_cached_prefix_seeds_whole_string_dedup_with_prefix_stability", func(t *testing.T) {
+		resetToolResultMemoCache()
+		if err := applyStrategyPresetToRuntime(StrategyPresetBalanced); err != nil {
+			t.Fatalf("applyStrategyPresetToRuntime(balanced): %v", err)
+		}
+
+		var diffBuf strings.Builder
+		diffBuf.WriteString("diff --git a/internal/auth/policy.go b/internal/auth/policy.go\n--- a/internal/auth/policy.go\n+++ b/internal/auth/policy.go\n@@ -10,18 +10,20 @@ func Evaluate(ctx context.Context) error {\n")
+		for i := 1; i <= 16; i++ {
+			fmt.Fprintf(&diffBuf, " \tcheckInvariant%02d(ctx)\n", i)
+		}
+		diffBuf.WriteString("-\treturn verifyLegacyPolicy(ctx)\n+\treturn verifyStrictPolicy(ctx)\n")
+		repeatedDiff := diffBuf.String()
+
+		uniqueTurns := make([]string, 10)
+		uniqueTurns[0] = repeatedDiff // cache_control prefix turn 1
+		uniqueTurns[1] = repeatedDiff // Epoch 1 repeat of cached prefix turn 1!
+		for i := 2; i < 10; i++ {
+			uniqueTurns[i] = fmt.Sprintf("Command output step %d: status=ok checked_rule=rule_%02d elapsed=%dms\n%s", i+1, i+1, i*17, strings.Repeat(fmt.Sprintf("detail line step %d marker_%d\n", i+1, i), 12))
+		}
+		uniqueTurns[5] = repeatedDiff // Epoch 2 repeat of cached prefix turn 1!
+
+		sendAnthropicCached := func(n int) ([]string, http.Header) {
+			msgs := make([]any, 0, n*2)
+			for i := 0; i < n; i++ {
+				cid := fmt.Sprintf("epc_%d", i+1)
+				msgs = append(msgs, map[string]any{
+					"role":    "assistant",
+					"content": []any{map[string]any{"type": "tool_use", "id": cid, "name": "Bash", "input": map[string]any{}}},
+				})
+				var trContent any = uniqueTurns[i]
+				if i == 0 {
+					trContent = []any{
+						map[string]any{"type": "text", "text": uniqueTurns[i], "cache_control": map[string]any{"type": "ephemeral"}},
+					}
+				}
+				msgs = append(msgs, map[string]any{
+					"role":    "user",
+					"content": []any{map[string]any{"type": "tool_result", "tool_use_id": cid, "content": trContent}},
+				})
+			}
+			raw, _ := json.Marshal(map[string]any{"model": "claude-sonnet-4-5", "max_tokens": 64, "messages": msgs})
+			req := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-api-key", "ant-key")
+			rec := httptest.NewRecorder()
+			anthropicProxyHandler(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("anthropic epoch cached turn %d status=%d body=%s", n, rec.Code, rec.Body.String())
+			}
+			var out []string
+			for _, m := range captured["messages"].([]any) {
+				mm := m.(map[string]any)
+				if mm["role"] == "user" {
+					tr := mm["content"].([]any)[0].(map[string]any)
+					switch c := tr["content"].(type) {
+					case string:
+						out = append(out, c)
+					case []any:
+						out = append(out, c[0].(map[string]any)["text"].(string))
+					}
+				}
+			}
+			return out, rec.Header()
+		}
+
+		// Turn 6 has 1 cached prefix turn + 4 Epoch 1 turns (indices 1..4) + 1 keep_recent turn (index 5).
+		out6, _ := sendAnthropicCached(6)
+		// Turn 10 commits Epoch 2 (indices 5..8) + keep_recent (index 9).
+		out10, _ := sendAnthropicCached(10)
+
+		if out6[0] != repeatedDiff || out10[0] != repeatedDiff {
+			t.Fatalf("cache_control prefix turn 1 MUST remain 100%% immutable verbatim")
+		}
+		if !strings.Contains(out6[1], "与较早") || !strings.Contains(out6[1], "turn=1") {
+			t.Fatalf("expected Epoch 1 turn 2 repeated git diff to fold backward to cached prefix turn 1, got:\n%s", out6[1])
+		}
+		for i := 0; i < 5; i++ {
+			if out10[i] != out6[i] {
+				t.Fatalf("Epoch 1 prefix stability violated at turn %d:\nT6 =%q\nT10=%q", i+1, out6[i], out10[i])
+			}
+		}
+		if !strings.Contains(out10[5], "与较早") || !strings.Contains(out10[5], "turn=1") {
+			t.Fatalf("expected Epoch 2 turn 6 repeated git diff to fold backward to cached prefix turn 1, got:\n%s", out10[5])
+		}
+	})
+
+	// 4. Realistic 10-turn multi-tool coding-agent transcript under `balanced` preset:
+	// measures concrete BEFORE vs AFTER o200k_base tokens and asserts critical assertions survive.
+	t.Run("realistic_10turn_coding_agent_transcript_before_after_metrics", func(t *testing.T) {
+		resetToolResultMemoCache()
+		if err := applyStrategyPresetToRuntime(StrategyPresetBalanced); err != nil {
+			t.Fatalf("applyStrategyPresetToRuntime(balanced): %v", err)
+		}
+
+		var longGoTest strings.Builder
+		longGoTest.WriteString("=== RUN   TestAuthPipeline\n")
+		for i := 1; i <= 40; i++ {
+			fmt.Fprintf(&longGoTest, "=== RUN   TestPassCase%02d\n--- PASS: TestPassCase%02d (0.01s)\n", i, i)
+		}
+		longGoTest.WriteString("=== RUN   TestRefreshTokenRotation\n")
+		longGoTest.WriteString("    refresh_test.go:88: expected HTTP 401 on reused token\n")
+		longGoTest.WriteString("    refresh_test.go:89: got HTTP 200 (replay accepted)\n")
+		longGoTest.WriteString("--- FAIL: TestRefreshTokenRotation (0.04s)\n")
+		longGoTest.WriteString("FAIL\tgithub.com/example/auth/internal/auth\t0.81s\n")
+
+		var winGrep strings.Builder
+		for i := 1; i <= 22; i++ {
+			fmt.Fprintf(&winGrep, "C:\\repo\\internal\\auth\\jwt.go:%d:checkJWTAuthRule%02d(ctx, token)\n", 10+i, i)
+		}
+		for i := 1; i <= 22; i++ {
+			fmt.Fprintf(&winGrep, "C:\\repo\\internal\\auth\\store.go:%d:checkKeyStoreRule%02d(ctx, token)\n", i, i)
+		}
+
+		var pytestXdist strings.Builder
+		pytestXdist.WriteString("============================= test session starts ==============================\n")
+		for i := 1; i <= 36; i++ {
+			fmt.Fprintf(&pytestXdist, "[gw%d] [%3d%%] PASSED tests/test_auth.py::test_policy_rule_%02d\n", i%4, i*2, i)
+		}
+		pytestXdist.WriteString("[gw1] [ 98%] FAILED tests/test_auth.py::test_replay_token_rejected\n")
+		pytestXdist.WriteString("=================================== FAILURES ===================================\n")
+		pytestXdist.WriteString("_________________________ test_replay_token_rejected ___________________________\n")
+		pytestXdist.WriteString(">       assert resp.status_code == 401\n")
+		pytestXdist.WriteString("E       AssertionError: assert 200 == 401\n")
+		pytestXdist.WriteString("1 failed, 36 passed in 2.41s\n")
+
+		turns := []struct {
+			tool string
+			out  string
+		}{
+			{"codegraph_explore", "── internal/auth/jwt.go:10-27 ──\n" + jwtTab + "\n\n── internal/auth/store.go:1-14 ──\n" + storeTab},
+			{"Bash", longGoTest.String()},
+			{"Grep", winGrep.String()},
+			{"Read", "── internal/auth/jwt.go:10-27 ──\n" + jwtArrow},
+			{"Bash", pytestXdist.String()},
+			{"Edit", "Updated internal/auth/store.go (Rule05 -> Rule99)."},
+			{"codegraph_explore", "── internal/auth/jwt.go:10-27 ──\n" + jwtTab + "\n\n── internal/auth/store.go:1-14 ──\n" + storeEditedTab},
+			{"Read", "── internal/auth/jwt.go:10-27 ──\n" + jwtArrow},
+			{"Bash", longGoTest.String()},
+			{"Read", "── internal/audit/log.go:30-41 ──\n" + auditTab},
+		}
+
+		msgs := make([]any, 0, len(turns)*2)
+		for i, tr := range turns {
+			cid := fmt.Sprintf("s3t_%d", i+1)
+			msgs = append(msgs,
+				map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": cid, "type": "function", "function": map[string]any{"name": tr.tool, "arguments": "{}"}}}},
+				map[string]any{"role": "tool", "tool_call_id": cid, "content": tr.out},
+			)
+		}
+		raw, _ := json.Marshal(map[string]any{"model": "gpt-4o-mini", "messages": msgs})
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer k")
+		rec := httptest.NewRecorder()
+		openAIProxyHandler(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("10-turn transcript status=%d body=%s", rec.Code, rec.Body.String())
+		}
+
+		origTok, _ := strconv.Atoi(rec.Header().Get("X-Babel-Request-Original-Tokens"))
+		savedTok, _ := strconv.Atoi(rec.Header().Get("X-Babel-Saved-Tokens"))
+		compTok := origTok - savedTok
+		pct := float64(savedTok) * 100 / float64(max(origTok, 1))
+		t.Logf("Sprint 3 realistic 10-turn coding-agent transcript (balanced, o200k_base): before=%d tokens, after=%d tokens, saved=%d tokens (%.1f%%)",
+			origTok, compTok, savedTok, pct)
+
+		if origTok <= 0 || savedTok*100 < origTok*35 {
+			t.Fatalf("expected >=35%% token savings on realistic 10-turn coding-agent transcript, got %d/%d (%.1f%%)", savedTok, origTok, pct)
+		}
+
+		var outTools []string
+		for _, m := range captured["messages"].([]any) {
+			mm := m.(map[string]any)
+			if mm["role"] == "tool" {
+				outTools = append(outTools, mm["content"].(string))
+			}
+		}
+		// Turn 1 jwt.go folded, store.go pre-edit preserved.
+		if !strings.Contains(outTools[0], "[babel-ref: duplicate code block (internal/auth/jwt.go:10-27") {
+			t.Fatalf("expected turn 1 jwt.go folded:\n%s", outTools[0])
+		}
+		if !strings.Contains(outTools[0], "Rule05") {
+			t.Fatalf("expected turn 1 pre-edit store.go preserved:\n%s", outTools[0])
+		}
+		// Turn 2 go test failure assertion lines preserved!
+		if !strings.Contains(outTools[1], "refresh_test.go:88") || !strings.Contains(outTools[1], "--- FAIL: TestRefreshTokenRotation") {
+			t.Fatalf("expected turn 2 go test failure assertions preserved:\n%s", outTools[1])
+		}
+		// Turn 3 Windows rg grouped cleanly!
+		if !strings.Contains(outTools[2], "C:\\repo\\internal\\auth\\jwt.go") || !strings.Contains(outTools[2], "C:\\repo\\internal\\auth\\store.go") {
+			t.Fatalf("expected turn 3 Windows rg paths preserved:\n%s", outTools[2])
+		}
+		// Turn 5 pytest-xdist failure assertion preserved and 36 PASSED folded!
+		if !strings.Contains(outTools[4], "AssertionError: assert 200 == 401") || strings.Contains(outTools[4], "test_policy_rule_15") {
+			t.Fatalf("expected turn 5 pytest-xdist passed tests folded while failure assertion preserved:\n%s", outTools[4])
+		}
+	})
+}

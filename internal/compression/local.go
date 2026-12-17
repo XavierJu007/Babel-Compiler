@@ -440,6 +440,14 @@ func isUnmaskedRange(mask []bool, start, end int) bool {
 	return true
 }
 
+func isEscapedByteAt(s string, idx int) bool {
+	bs := 0
+	for k := idx - 1; k >= 0 && s[k] == '\\'; k-- {
+		bs++
+	}
+	return bs%2 == 1
+}
+
 func compactMarkdownTableLine(line string, lineMask []bool) string {
 	trimmed := strings.TrimSpace(line)
 	if !strings.HasPrefix(trimmed, "|") || !strings.HasSuffix(trimmed, "|") || strings.Count(trimmed, "|") < 2 {
@@ -474,7 +482,7 @@ func compactMarkdownTableLine(line string, lineMask []bool) string {
 	cells := cellsBuf[:0]
 	cellStart := 0
 	for i := 0; i < len(body); i++ {
-		if body[i] == '|' && !bodyMask[i] && (i == 0 || body[i-1] != '\\') {
+		if body[i] == '|' && !bodyMask[i] && !isEscapedByteAt(body, i) {
 			seg := body[cellStart:i]
 			segMask := bodyMask[cellStart:i]
 			l := 0
@@ -1326,6 +1334,9 @@ func localCompressDeterministicCore(original string, countTokens TokenCounterFun
 	inIndentedCode := false
 	prevRawBlank := true
 	prevNonBlankWasList := false
+	inListBlock := false
+	listRootIndent := 0
+	listIndentStep := 0 // 0=undecided, 4=confirmed 4-space nested Markdown list, -1=do not compact
 	pos := 0
 	for idx := 0; pos <= len(work); idx++ {
 		relNL := strings.IndexByte(work[pos:], '\n')
@@ -1381,6 +1392,8 @@ func localCompressDeterministicCore(original string, countTokens TokenCounterFun
 			inIndentedCode = false
 			prevRawBlank = false
 			prevNonBlankWasList = false
+			inListBlock = false
+			listIndentStep = 0
 			blankRun = 0
 			isClosing := strings.HasPrefix(trimmedRaw, "</")
 			if isClosing && lastLineBlank {
@@ -1407,6 +1420,8 @@ func localCompressDeterministicCore(original string, countTokens TokenCounterFun
 			}
 			if inIndentedCode {
 				prevRawBlank = false
+				inListBlock = false
+				listIndentStep = 0
 				blankRun = 0
 				appendLine(lineText, false, false)
 				if relNL < 0 {
@@ -1462,6 +1477,8 @@ func localCompressDeterministicCore(original string, countTokens TokenCounterFun
 		// Collapse excess unmasked blank lines (keep at most 1 blank line between blocks,
 		// and omit blank lines immediately inside standalone opening XML wrapper tags).
 		if trimmedLine == "" && allUnmasked {
+			inListBlock = false
+			listIndentStep = 0
 			if lineCount == 0 || lastLineOpeningXML {
 				if relNL < 0 {
 					break
@@ -1489,13 +1506,55 @@ func localCompressDeterministicCore(original string, countTokens TokenCounterFun
 		for lTrim < len(lineText) && (lineText[lTrim] == ' ' || lineText[lTrim] == '\t') {
 			lTrim++
 		}
-		prevNonBlankWasList = listPrefixLen(lineText[lTrim:]) > 0
+		isCurrentList := listPrefixLen(lineText[lTrim:]) > 0
+		prevNonBlankWasList = isCurrentList
 
 		// Table formatting vs ordinary inline spacing & boilerplate cleanup.
 		if len(trimmedLine) >= 2 && trimmedLine[0] == '|' && trimmedLine[len(trimmedLine)-1] == '|' {
+			inListBlock = false
+			listIndentStep = 0
 			lineText = compactMarkdownTableLine(lineText, lineMask)
 		} else {
-			if !wasPrevRawBlank && (!allowFastExit || feats.Mask&FeatMultiSpace != 0) {
+			shouldCompactList := false
+			if isCurrentList {
+				rawLeadSpaces := 0
+				for rawLeadSpaces < len(lineText) && lineText[rawLeadSpaces] == ' ' {
+					rawLeadSpaces++
+				}
+				if rawLeadSpaces == lTrim {
+					if !inListBlock {
+						inListBlock = true
+						listRootIndent = rawLeadSpaces
+						listIndentStep = 0
+					} else {
+						delta := rawLeadSpaces - listRootIndent
+						if delta < 0 {
+							listRootIndent = rawLeadSpaces
+							listIndentStep = 0
+						} else if delta > 0 {
+							if listIndentStep == 0 {
+								if listRootIndent == 0 && delta == 4 {
+									listIndentStep = 4
+								} else {
+									listIndentStep = -1
+								}
+							}
+							if listIndentStep == 4 && delta%4 == 0 {
+								shouldCompactList = true
+							} else if delta%4 != 0 {
+								listIndentStep = -1
+							}
+						}
+					}
+				} else {
+					inListBlock = false
+					listIndentStep = 0
+				}
+			} else {
+				inListBlock = false
+				listIndentStep = 0
+			}
+			if shouldCompactList && !wasPrevRawBlank && (!allowFastExit || feats.Mask&FeatMultiSpace != 0) {
 				shifted, shiftedMask := compactOverIndentedListLine(lineText, lineMask)
 				if shifted != lineText {
 					needsFullGuard = true
@@ -1518,7 +1577,7 @@ func localCompressDeterministicCore(original string, countTokens TokenCounterFun
 				}
 			}
 			lineText = collapsed
-			if !allowFastExit || feats.Mask&(FeatASCIIBoilerplate|FeatNonASCII) != 0 {
+			if !allowFastExit || feats.Mask&(FeatASCIIBoilerplate|FeatNonASCII) != 0 || collapsed != formatted {
 				lineText, _, stripMaskBuf = stripUnmaskedBoilerplateCore(collapsed, collapsedMask, false, stripMaskBuf)
 			}
 			if !needsFullGuard && lineText != collapsed {

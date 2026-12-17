@@ -667,3 +667,117 @@ func TestEpochModeOversizedCodeBlockDedupAndPrefixStability(t *testing.T) {
 		}
 	}
 }
+
+func TestCodeBlockDedupSprint3HeadersMidEditWindowsAndLargePerf(t *testing.T) {
+	jwtLines := makeSampleGoLines("JWTVerify", 16)
+	storeLines := makeSampleGoLines("StoreLoad", 12)
+	auditLines := makeSampleGoLines("AuditEmit", 10)
+
+	// 1. Real codegraph_explore box-drawing banners, bold headings, and standalone path:range headers.
+	exploreMixedHeaders := strings.Join([]string{
+		"── internal/auth/jwt.go:10-25 ──",
+		formatNumberedBlock(10, "tab", jwtLines),
+		"",
+		"─── internal/auth/store.go (lines 1-12) ───",
+		formatNumberedBlock(1, "pipe", storeLines),
+		"",
+		"internal/audit/emit.go:30-39",
+		formatNumberedBlock(30, "colon", auditLines),
+		"",
+		"### **internal/auth/jwt.go**",
+		"```go",
+		strings.Join(jwtLines, "\n"),
+		"```",
+	}, "\n")
+	blks := ExtractCodeBlocks(exploreMixedHeaders)
+	if len(blks) != 4 {
+		t.Fatalf("expected 4 blocks from real codegraph_explore headers, got %d: %+v", len(blks), blks)
+	}
+	if blks[0].FilePath != "internal/auth/jwt.go" || blks[1].FilePath != "internal/auth/store.go" ||
+		blks[2].FilePath != "internal/audit/emit.go" || blks[3].FilePath != "internal/auth/jwt.go" {
+		t.Fatalf("unexpected extracted paths: [%q, %q, %q, %q]", blks[0].FilePath, blks[1].FilePath, blks[2].FilePath, blks[3].FilePath)
+	}
+
+	// 2. Numeric headings ("## 1.2 Overview") and prose slash pairs ("## Request/Response")
+	// MUST NOT be misclassified as file paths, so identical snippets still deduplicate cleanly.
+	turnHeadingA := "## 1.2 Request/Response Flow\n```go\n" + strings.Join(jwtLines, "\n") + "\n```"
+	turnHeadingB := "## 2.3 Read/Write Flow\n```go\n" + strings.Join(jwtLines, "\n") + "\n```"
+	if bA := ExtractCodeBlocks(turnHeadingA); len(bA) != 1 || bA[0].FilePath != "" {
+		t.Fatalf("numeric heading falsely classified as FilePath: %+v", bA)
+	}
+	resHeadings := DeduplicateCodeBlocksAcrossTurns([]CodeBlockTurn{
+		{Text: turnHeadingA, TurnIndex: 1, SlotGroup: 1, Mutable: true},
+		{Text: turnHeadingB, TurnIndex: 2, SlotGroup: 2, Mutable: false},
+	}, false)
+	if _, ok := resHeadings.Rewritten[0]; !ok {
+		t.Fatalf("expected identical code blocks under numeric headings 1.2 vs 2.3 to deduplicate")
+	}
+
+	// 3. Multi-file codegraph_explore where 1 file repeats, 1 file is new, and 1 file is edited mid-conversation.
+	editedStore := append([]string(nil), storeLines...)
+	editedStore[4] = strings.Replace(editedStore[4], "err != nil", "err == nil", 1)
+
+	turn1Explore := strings.Join([]string{
+		"── internal/auth/jwt.go:10-25 ──",
+		formatNumberedBlock(10, "tab", jwtLines),
+		"",
+		"── internal/auth/store.go:1-12 ──",
+		formatNumberedBlock(1, "tab", storeLines),
+	}, "\n")
+	turn2Edit := "Edited internal/auth/store.go line 5 successfully."
+	turn3ExploreAfterEdit := strings.Join([]string{
+		"── internal/auth/jwt.go:10-25 ──",
+		formatNumberedBlock(10, "tab", jwtLines),
+		"",
+		"── internal/auth/store.go:1-12 ──",
+		formatNumberedBlock(1, "tab", editedStore),
+		"",
+		"── internal/audit/emit.go:30-39 ──",
+		formatNumberedBlock(30, "tab", auditLines),
+	}, "\n")
+	resMidEdit := DeduplicateCodeBlocksAcrossTurns([]CodeBlockTurn{
+		{Text: turn1Explore, TurnIndex: 1, SlotGroup: 1, ToolName: "codegraph_explore", Mutable: true},
+		{Text: turn2Edit, TurnIndex: 2, SlotGroup: 2, ToolName: "Edit", Mutable: true},
+		{Text: turn3ExploreAfterEdit, TurnIndex: 3, SlotGroup: 3, ToolName: "codegraph_explore", Mutable: false},
+	}, false)
+	rw1, ok := resMidEdit.Rewritten[0]
+	if !ok {
+		t.Fatalf("expected unchanged jwt.go in turn 1 to fold to turn 3")
+	}
+	if !strings.Contains(rw1, "internal/auth/jwt.go:10-25") || !strings.Contains(rw1, "shown verbatim in turn 3") {
+		t.Fatalf("expected jwt.go back-ref to turn 3:\n%s", rw1)
+	}
+	if !strings.Contains(rw1, "StoreLoadHandler") || strings.Contains(rw1, "[babel-ref: duplicate code block (internal/auth/store.go") {
+		t.Fatalf("edited store.go MUST NEVER fold to post-edit turn 3:\n%s", rw1)
+	}
+
+	// 4. Windows CRLF + backslash paths match POSIX/slash paths cleanly.
+	winTurn1 := "C:\\repo\\internal\\auth\\jwt.go:10-25\r\n" + strings.ReplaceAll(formatNumberedBlock(10, "tab", jwtLines), "\n", "\r\n")
+	posixTurn2 := "C:/repo/internal/auth/jwt.go:10-25\n" + formatNumberedBlock(10, "arrow", jwtLines)
+	resWin := DeduplicateCodeBlocksAcrossTurns([]CodeBlockTurn{
+		{Text: winTurn1, TurnIndex: 1, SlotGroup: 1, Mutable: true},
+		{Text: posixTurn2, TurnIndex: 2, SlotGroup: 2, Mutable: false},
+	}, false)
+	if rwWin, ok := resWin.Rewritten[0]; !ok || !strings.Contains(rwWin, "shown verbatim in turn 2") {
+		t.Fatalf("expected Windows CRLF/backslash block to match slash block, got ok=%v rw=%q", ok, rwWin)
+	}
+
+	// 5. Large 120KB+ multi-turn tool outputs & sub-range containment complete fast with zero O(n^2) blowup.
+	hugeFile := makeSampleGoLines("MegaService", 1800) // ~140KB
+	hugeRead := "── services/mega/handler.go:1-1800 ──\n" + formatNumberedBlock(1, "arrow", hugeFile)
+	if len(hugeRead) < 120*1024 {
+		t.Fatalf("expected >120KB test payload, got %d bytes", len(hugeRead))
+	}
+	subSlice := "── services/mega/handler.go:400-449 ──\n" + formatNumberedBlock(400, "tab", hugeFile[399:449])
+	otherHuge := makeSampleGoLines("OtherService", 1800)
+	otherRead := "── services/other/handler.go:1-1800 ──\n" + formatNumberedBlock(1, "arrow", otherHuge)
+
+	resLarge := DeduplicateCodeBlocksAcrossTurns([]CodeBlockTurn{
+		{Text: subSlice, TurnIndex: 1, SlotGroup: 1, Mutable: true},
+		{Text: otherRead, TurnIndex: 2, SlotGroup: 2, Mutable: true},
+		{Text: hugeRead, TurnIndex: 3, SlotGroup: 3, Mutable: false},
+	}, false)
+	if rwSub, ok := resLarge.Rewritten[0]; !ok || !strings.Contains(rwSub, "services/mega/handler.go:400-449") || !strings.Contains(rwSub, "shown verbatim in turn 3") {
+		t.Fatalf("expected 50-line slice to fold via sub-range containment against 140KB file, got ok=%v rw=%q", ok, rwSub)
+	}
+}

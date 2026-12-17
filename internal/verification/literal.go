@@ -590,6 +590,7 @@ func containsTechnicalToken(s, token string) bool {
 		rightOK := end == len(s) || s[end] >= 0x80 ||
 			strings.ContainsRune(rightDelims, rune(s[end])) ||
 			(s[end] == ':' && (end+1 == len(s) || s[end+1] >= 0x80 || isRE2Space(s[end+1]))) ||
+			((s[end] == '!' || s[end] == '?') && (end+1 == len(s) || s[end+1] >= 0x80 || isRE2Space(s[end+1]))) ||
 			(s[end] == '.' && (end+1 == len(s) || s[end+1] >= 0x80 || strings.ContainsRune(dotFollowDelims, rune(s[end+1]))))
 		if leftOK && rightOK {
 			return true
@@ -597,6 +598,105 @@ func containsTechnicalToken(s, token string) bool {
 		offset = start + 1
 	}
 	return false
+}
+
+func isASCIIHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+// scanStrictTechnicalLiterals extracts unambiguous coding-agent literals not covered by
+// technicalTokens/numberOccurrences: hex literals (0x1f / -0x10), compiler diagnostic codes
+// (TS2345 / E0308 / SA1019), and semver pre-release tags (v2.1.3-rc.1 / 1.2.3-alpha).
+func scanStrictTechnicalLiterals(s string, add func(tok string, hyphenBound bool)) {
+	n := len(s)
+	for i := 0; i < n; {
+		b := s[i]
+		// 1. Hex literals: 0x[0-9a-fA-F]+ (with optional unary '-' when not a range separator).
+		if b == '0' && i+2 < n && (s[i+1] == 'x' || s[i+1] == 'X') && isASCIIHexDigit(s[i+2]) {
+			if i == 0 || !isASCIIIdentifier(s[i-1]) {
+				end := i + 3
+				for end < n && isASCIIHexDigit(s[end]) {
+					end++
+				}
+				if end == n || !isASCIIIdentifier(s[end]) {
+					if i > 0 && s[i-1] == '-' && (i == 1 || !isASCIIIdentifier(s[i-2])) {
+						add(s[i-1:end], true)
+					} else {
+						add(s[i:end], false)
+					}
+					i = end
+					continue
+				}
+			}
+		}
+
+		// 2. Strict compiler diagnostic codes: TS\d{4,5}, E\d{4}, SA\d{4}.
+		if (b == 'T' || b == 'E' || b == 'S') && (i == 0 || !isASCIIIdentifier(s[i-1])) {
+			pfxLen := 0
+			minDig, maxDig := 4, 4
+			if b == 'T' && i+5 < n && s[i+1] == 'S' && isASCIIDigit(s[i+2]) {
+				pfxLen = 2
+				maxDig = 5
+			} else if b == 'S' && i+5 < n && s[i+1] == 'A' && isASCIIDigit(s[i+2]) {
+				pfxLen = 2
+			} else if b == 'E' && i+4 < n && isASCIIDigit(s[i+1]) {
+				pfxLen = 1
+			}
+			if pfxLen > 0 {
+				end := i + pfxLen
+				for end < n && isASCIIDigit(s[end]) {
+					end++
+				}
+				digits := end - (i + pfxLen)
+				if digits >= minDig && digits <= maxDig && (end == n || !isASCIIIdentifier(s[end])) {
+					add(s[i:end], false)
+					i = end
+					continue
+				}
+			}
+		}
+
+		// 3. Semver pre-release tags: v?\d+\.\d+\.\d+-[A-Za-z0-9][A-Za-z0-9.-]*
+		if ((b == 'v' || b == 'V') || isASCIIDigit(b)) && (i == 0 || !isASCIIIdentifier(s[i-1])) {
+			p := i
+			if b == 'v' || b == 'V' {
+				p++
+			}
+			if p < n && isASCIIDigit(s[p]) {
+				for p < n && isASCIIDigit(s[p]) {
+					p++
+				}
+				if p+1 < n && s[p] == '.' && isASCIIDigit(s[p+1]) {
+					p++
+					for p < n && isASCIIDigit(s[p]) {
+						p++
+					}
+					if p+1 < n && s[p] == '.' && isASCIIDigit(s[p+1]) {
+						p++
+						for p < n && isASCIIDigit(s[p]) {
+							p++
+						}
+						if p+1 < n && s[p] == '-' && isASCIIAlnum(s[p+1]) {
+							end := p + 2
+							for end < n && (isASCIIAlnum(s[end]) || s[end] == '.' || s[end] == '-') {
+								end++
+							}
+							for end > p+1 && (s[end-1] == '.' || s[end-1] == '-') {
+								end--
+							}
+							if end > p+1 && (end == n || (!isASCIIIdentifier(s[end]) && s[end] != '-')) {
+								add(s[i:end], true)
+								i = end
+								continue
+							}
+						}
+					}
+				}
+			}
+		}
+
+		i++
+	}
 }
 
 func checkLiteralInvariants(orig, comp string) []string {
@@ -653,6 +753,17 @@ func checkLiteralInvariants(orig, comp string) []string {
 			}
 		}
 	}
+	scanStrictTechnicalLiterals(orig, func(tok string, hyphenBound bool) {
+		if hyphenBound {
+			if !containsHyphenToken(comp, tok) {
+				reportMissing(tok)
+			}
+			return
+		}
+		if !containsLiteral(comp, tok) {
+			reportMissing(tok)
+		}
+	})
 	return failures
 }
 

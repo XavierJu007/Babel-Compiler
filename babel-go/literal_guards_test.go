@@ -377,3 +377,61 @@ func TestLiteralTechnicalTokensScannerDifferentialParity(t *testing.T) {
 		assertTechnicalTokensParity(t, "header-flag-fuzz", b.String())
 	}
 }
+
+func TestLiteralGuardsSprint3HexCodesSemverAndURLPunctuation(t *testing.T) {
+	// Ensure babel-go wrapper checkLiteralInvariants preserves the new Sprint 3 invariants
+	// without breaking any existing technicalTokens scanner parity.
+	mustFail := []struct {
+		name string
+		orig string
+		comp string
+	}{
+		{
+			name: "hex_literal_changed",
+			orig: "Verify magic header 0x89504e47 and flags 0x80ff.",
+			comp: "Verify magic header 0x89504e47 and flags 0x80fe.",
+		},
+		{
+			name: "compiler_error_code_dropped",
+			orig: "Suppress TS2345 only after Rust E0308 and Go SA1019 are resolved.",
+			comp: "Suppress TS2345 only after Rust and Go SA1019 are resolved.",
+		},
+		{
+			name: "semver_prerelease_truncated",
+			orig: "Roll back to v2.1.3-rc.1 if smoke fails.",
+			comp: "Roll back to v2.1.3 if smoke fails.",
+		},
+		{
+			name: "url_query_param_appended",
+			orig: "Poll https://api.example.com/v1/status every 5s.",
+			comp: "Poll https://api.example.com/v1/status?verbose=true every 5s.",
+		},
+	}
+	for _, tc := range mustFail {
+		if issues := checkLiteralInvariants(tc.orig, tc.comp); len(issues) == 0 {
+			t.Fatalf("%s: expected literal guard rejection, got pass", tc.name)
+		}
+	}
+
+	mustPass := []struct {
+		name string
+		orig string
+		comp string
+	}{
+		{
+			name: "sentence_final_bang_and_question",
+			orig: "Never call /api/v1/admin/delete in prod! Did you check https://api.example.com/health?",
+			comp: "禁调 /api/v1/admin/delete! 已查 https://api.example.com/health?",
+		},
+		{
+			name: "all_strict_tokens_preserved",
+			orig: "Fix TS2345 / E0308 / SA1019 on v2.1.3-rc.1 with mask 0x80ff.",
+			comp: "修复 v2.1.3-rc.1 的 TS2345/E0308/SA1019，掩码 0x80ff。",
+		},
+	}
+	for _, tc := range mustPass {
+		if issues := checkLiteralInvariants(tc.orig, tc.comp); len(issues) > 0 {
+			t.Fatalf("%s: expected literal guard pass, got %v", tc.name, issues)
+		}
+	}
+}

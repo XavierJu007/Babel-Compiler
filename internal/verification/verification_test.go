@@ -76,3 +76,108 @@ func TestCompareAndBlindVerifiers(t *testing.T) {
 		t.Fatalf("expected blind validation pass, got %+v", blindRes)
 	}
 }
+
+func TestSprint3StrictTechnicalLiteralsAndURLPunctuation(t *testing.T) {
+	// 1. Hex literals (positive, negative, uppercase 0X, range endpoint) MUST be preserved.
+	hexCases := []struct {
+		name string
+		orig string
+		comp string
+		fail bool
+	}{
+		{
+			name: "dropped_hex_mask",
+			orig: "Mask the status flags with 0x80ff before shifting.",
+			comp: "Mask status flags before shifting.",
+			fail: true,
+		},
+		{
+			name: "mutated_hex_literal",
+			orig: "Abort when sentinel equals 0xdeadbeef or offset -0x10.",
+			comp: "Abort if sentinel==0xdeadbabe or offset -0x10.",
+			fail: true,
+		},
+		{
+			name: "preserved_hex_literals",
+			orig: "Use mask 0x80ff, sentinel 0xdeadbeef, offset -0x10, and upper 0XFF.",
+			comp: "Mask 0x80ff, sentinel 0xdeadbeef, offset -0x10, upper 0XFF.",
+			fail: false,
+		},
+		// 2. Compiler error codes (TS, Rust E0xxx, staticcheck SAxxxx) MUST be preserved.
+		{
+			name: "dropped_ts_error_code",
+			orig: "Fix TypeScript error TS2345 and Rust E0308 before enabling SA1019.",
+			comp: "Fix TypeScript error and Rust E0308 before enabling SA1019.",
+			fail: true,
+		},
+		{
+			name: "mutated_rust_error_code",
+			orig: "Ignore lint SA1019 only after resolving E0308.",
+			comp: "Ignore lint SA1019 only after resolving E0309.",
+			fail: true,
+		},
+		{
+			name: "preserved_compiler_codes",
+			orig: "Resolve TS2345, E0308, and SA1019 in CI.",
+			comp: "Fix TS2345, E0308, SA1019 in CI.",
+			fail: false,
+		},
+		// 3. Semver pre-release tags MUST not lose or mutate their pre-release suffix.
+		{
+			name: "dropped_semver_prerelease_tag",
+			orig: "Pin compiler release to v2.1.3-rc.1 and SDK 1.2.3-beta.2.",
+			comp: "Pin compiler release to v2.1.3 and SDK 1.2.3-beta.2.",
+			fail: true,
+		},
+		{
+			name: "mutated_semver_prerelease_tag",
+			orig: "Deploy image v2.1.3-rc.1 to staging.",
+			comp: "Deploy v2.1.3-rc.2 to staging.",
+			fail: true,
+		},
+		{
+			name: "preserved_semver_prerelease",
+			orig: "Upgrade from 1.2.3-alpha to v2.1.3-rc.1.",
+			comp: "Upgrade 1.2.3-alpha -> v2.1.3-rc.1.",
+			fail: false,
+		},
+		// 4. URL/path sentence-final !/? punctuation must NOT cause false-positive rejections,
+		//    while mutating or appending query parameters MUST still be rejected.
+		{
+			name: "path_sentence_exclamation_allowed",
+			orig: "Never call /api/v1/admin/delete in production!",
+			comp: "禁止调用 /api/v1/admin/delete!",
+			fail: false,
+		},
+		{
+			name: "url_sentence_question_allowed",
+			orig: "Did you verify https://api.example.com/health before rollout?",
+			comp: "上线前检查 https://api.example.com/health?",
+			fail: false,
+		},
+		{
+			name: "url_query_param_added_rejected",
+			orig: "Only call https://api.example.com/health during checks.",
+			comp: "Call https://api.example.com/health?debug=1 during checks.",
+			fail: true,
+		},
+		{
+			name: "url_query_param_mutated_rejected",
+			orig: "Fetch https://api.example.com/items?mode=read&limit=10.",
+			comp: "Fetch https://api.example.com/items?mode=reader&limit=10.",
+			fail: true,
+		},
+	}
+
+	for _, tc := range hexCases {
+		t.Run(tc.name, func(t *testing.T) {
+			issues := CheckLiteralInvariants(tc.orig, tc.comp)
+			if tc.fail && len(issues) == 0 {
+				t.Fatalf("expected literal guard failure for %s, got pass\norig=%q\ncomp=%q", tc.name, tc.orig, tc.comp)
+			}
+			if !tc.fail && len(issues) > 0 {
+				t.Fatalf("expected literal guard pass for %s, got issues=%v\norig=%q\ncomp=%q", tc.name, issues, tc.orig, tc.comp)
+			}
+		})
+	}
+}
