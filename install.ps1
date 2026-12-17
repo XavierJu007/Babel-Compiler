@@ -72,17 +72,29 @@ function Write-WarnLine {
     }
 }
 
+function Trim-TrailingPathSep {
+    param([string]$PathValue)
+    if ([string]::IsNullOrWhiteSpace($PathValue)) {
+        return ''
+    }
+    $clean = $PathValue.TrimEnd('\', '/')
+    if ($clean -match '^[A-Za-z]:$') {
+        return "$clean\"
+    }
+    if ([string]::IsNullOrEmpty($clean) -and ($PathValue -match '^[\\/]+$')) {
+        return '\'
+    }
+    return $clean
+}
+
 function Normalize-PathEntry {
     param([string]$Entry)
     if ([string]::IsNullOrWhiteSpace($Entry)) {
         return ''
     }
-    $trimmed = $Entry.Trim().Trim('"')
-    if ($trimmed.Length -gt 3) {
-        $trimmed = $trimmed.TrimEnd('\', '/')
-    }
+    $trimmed = Trim-TrailingPathSep -PathValue ($Entry.Trim().Trim('"'))
     try {
-        return [System.IO.Path]::GetFullPath($trimmed).TrimEnd('\', '/')
+        return Trim-TrailingPathSep -PathValue ([System.IO.Path]::GetFullPath($trimmed))
     } catch {
         return $trimmed
     }
@@ -146,13 +158,25 @@ function Resolve-LatestTag {
             return $tag
         }
     } catch [System.Net.WebException] {
-        # Some servers reject the final page after redirecting; inspect Location if present
+        # Some servers reject the final page after redirecting; inspect ResponseUri first, then Location
         if ($_.Exception.Response) {
             try {
-                $loc = $_.Exception.Response.Headers['Location']
-                $tag = Get-TagFromUrl -Url $loc
-                if ((Test-ValidTag -Tag $tag)) {
-                    return $tag
+                $respObj = $_.Exception.Response
+                $candidates = New-Object System.Collections.Generic.List[string]
+                if ($null -ne $respObj.ResponseUri -and -not [string]::IsNullOrWhiteSpace($respObj.ResponseUri.AbsoluteUri)) {
+                    $candidates.Add($respObj.ResponseUri.AbsoluteUri)
+                }
+                if ($null -ne $respObj.Headers) {
+                    $loc = $respObj.Headers['Location']
+                    if (-not [string]::IsNullOrWhiteSpace($loc)) {
+                        $candidates.Add($loc)
+                    }
+                }
+                foreach ($candUrl in $candidates) {
+                    $tag = Get-TagFromUrl -Url $candUrl
+                    if ((Test-ValidTag -Tag $tag)) {
+                        return $tag
+                    }
                 }
             } finally {
                 $_.Exception.Response.Close()
@@ -323,16 +347,92 @@ function Find-ShadowBabel {
     return ''
 }
 
+function Notify-EnvironmentChange {
+    try {
+        if (-not ('BabelInstaller.NativeMethods' -as [type])) {
+            Add-Type -Namespace 'BabelInstaller' -Name 'NativeMethods' -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Auto)]
+public static extern System.IntPtr SendMessageTimeout(
+    System.IntPtr hWnd,
+    uint Msg,
+    System.UIntPtr wParam,
+    string lParam,
+    uint fuFlags,
+    uint uTimeout,
+    out System.UIntPtr lpdwResult
+);
+'@ -ErrorAction Stop | Out-Null
+        }
+        $result = [System.UIntPtr]::Zero
+        [void][BabelInstaller.NativeMethods]::SendMessageTimeout(
+            [System.IntPtr]0xffff,
+            0x001A,
+            [System.UIntPtr]::Zero,
+            'Environment',
+            0x0002,
+            5000,
+            [ref]$result
+        )
+    } catch {
+        # Non-fatal; registry update is already persisted
+    }
+}
+
+function Get-RawUserPath {
+    $key = $null
+    try {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)
+        if ($null -eq $key) {
+            return ''
+        }
+        $val = $key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -eq $val) {
+            return ''
+        }
+        return [string]$val
+    } finally {
+        if ($null -ne $key) {
+            $key.Dispose()
+        }
+    }
+}
+
+function Set-RawUserPath {
+    param([string]$NewPath)
+    $key = $null
+    try {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+        if ($null -eq $key) {
+            throw 'Failed to open HKCU:\Environment for writing.'
+        }
+        $key.SetValue('Path', $NewPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    } finally {
+        if ($null -ne $key) {
+            $key.Dispose()
+        }
+    }
+    Notify-EnvironmentChange
+}
+
+function Normalize-PathEntryExpanded {
+    param([string]$Entry)
+    if ([string]::IsNullOrWhiteSpace($Entry)) {
+        return ''
+    }
+    $expanded = [Environment]::ExpandEnvironmentVariables($Entry)
+    return Normalize-PathEntry -Entry $expanded
+}
+
 function Ensure-UserPath {
     param([string]$TargetDir)
 
-    $targetNorm = Normalize-PathEntry -Entry $TargetDir
-    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $targetNorm = Normalize-PathEntryExpanded -Entry $TargetDir
+    $userPath = Get-RawUserPath
     $entries = Split-PathEntries -PathValue $userPath
     $alreadyPresent = $false
 
     foreach ($entry in $entries) {
-        if ((Normalize-PathEntry -Entry $entry).Equals($targetNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
+        if ((Normalize-PathEntryExpanded -Entry $entry).Equals($targetNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
             $alreadyPresent = $true
             break
         }
@@ -342,7 +442,7 @@ function Ensure-UserPath {
     if (-not $alreadyPresent) {
         $entries.Add($TargetDir)
         $newUserPath = ($entries -join ';')
-        [Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')
+        Set-RawUserPath -NewPath $newUserPath
         $addedToUserPath = $true
     }
 
@@ -350,7 +450,7 @@ function Ensure-UserPath {
     $sessionEntries = Split-PathEntries -PathValue $env:Path
     $inSession = $false
     foreach ($entry in $sessionEntries) {
-        if ((Normalize-PathEntry -Entry $entry).Equals($targetNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
+        if ((Normalize-PathEntryExpanded -Entry $entry).Equals($targetNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
             $inSession = $true
             break
         }
@@ -369,14 +469,14 @@ function Ensure-UserPath {
 function Remove-FromUserPath {
     param([string]$TargetDir)
 
-    $targetNorm = Normalize-PathEntry -Entry $TargetDir
-    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $targetNorm = Normalize-PathEntryExpanded -Entry $TargetDir
+    $userPath = Get-RawUserPath
     $entries = Split-PathEntries -PathValue $userPath
     $kept = New-Object System.Collections.Generic.List[string]
     $removed = $false
 
     foreach ($entry in $entries) {
-        if ((Normalize-PathEntry -Entry $entry).Equals($targetNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
+        if ((Normalize-PathEntryExpanded -Entry $entry).Equals($targetNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
             $removed = $true
         } else {
             $kept.Add($entry)
@@ -384,12 +484,12 @@ function Remove-FromUserPath {
     }
 
     if ($removed) {
-        [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'User')
+        Set-RawUserPath -NewPath ($kept -join ';')
     }
 
     $sessionKept = New-Object System.Collections.Generic.List[string]
     foreach ($entry in (Split-PathEntries -PathValue $env:Path)) {
-        if (-not (Normalize-PathEntry -Entry $entry).Equals($targetNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
+        if (-not (Normalize-PathEntryExpanded -Entry $entry).Equals($targetNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
             $sessionKept.Add($entry)
         }
     }
@@ -408,7 +508,7 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     }
     $InstallDir = Join-Path $env:LOCALAPPDATA 'Babel'
 }
-$InstallDir = $InstallDir.TrimEnd('\', '/')
+$InstallDir = Trim-TrailingPathSep -PathValue $InstallDir
 
 # Handle -Uninstall cleanly without requiring network access
 if ($Uninstall) {

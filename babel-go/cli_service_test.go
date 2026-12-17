@@ -106,7 +106,7 @@ func TestCLIServiceInstallAndUninstallRoundtrip(t *testing.T) {
 	}{
 		{"darwin", filepath.Join("Library", "LaunchAgents", "com.babel-compiler.proxy.plist"), "launchctl bootstrap"},
 		{"linux", filepath.Join(".config", "systemd", "user", "babel-proxy.service"), "systemctl --user"},
-		{"windows", filepath.Join(".babel", "babel-proxy-service.ps1"), "schtasks /Create"},
+		{"windows", filepath.Join(".babel", "babel-proxy-service.ps1"), "Register-ScheduledTask"},
 	}
 	for _, tc := range cases {
 		var out, errBuf bytes.Buffer

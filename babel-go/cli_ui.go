@@ -43,7 +43,13 @@ func isTerminalFile(f *os.File) bool {
 	if err != nil {
 		return false
 	}
-	return (info.Mode() & os.ModeCharDevice) != 0
+	if (info.Mode() & os.ModeCharDevice) == 0 {
+		return false
+	}
+	if devNull, err := os.Stat(os.DevNull); err == nil && os.SameFile(info, devNull) {
+		return false
+	}
+	return true
 }
 
 // isTerminalWriter returns true when w is backed by a TTY *os.File.
@@ -72,7 +78,10 @@ func resolveColorEnabled(isTTY bool) bool {
 	if os.Getenv("NO_COLOR") != "" {
 		return false
 	}
-	if os.Getenv("FORCE_COLOR") != "" {
+	if fc := strings.TrimSpace(os.Getenv("FORCE_COLOR")); fc != "" {
+		if fc == "0" || strings.EqualFold(fc, "false") {
+			return false
+		}
 		return true
 	}
 	if !isTTY {

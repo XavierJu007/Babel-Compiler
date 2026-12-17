@@ -13,7 +13,24 @@ import (
 	"unicode"
 )
 
-const maxInstallConfigFileBytes = 4 * 1024 * 1024
+const (
+	maxInstallConfigFileBytes = 4 * 1024 * 1024
+	utf8BOM                   = "\xef\xbb\xbf"
+)
+
+func stripUTF8BOMBytes(b []byte) ([]byte, bool) {
+	if bytes.HasPrefix(b, []byte(utf8BOM)) {
+		return b[len(utf8BOM):], true
+	}
+	return b, false
+}
+
+func stripUTF8BOMString(s string) (string, bool) {
+	if strings.HasPrefix(s, utf8BOM) {
+		return s[len(utf8BOM):], true
+	}
+	return s, false
+}
 
 // writeFileAtomicWithPerm atomically writes data to targetPath without following symlinks.
 // If targetPath already exists as a regular file, its permissions are preserved; otherwise perm is used.
@@ -74,7 +91,8 @@ func readJSONObjectFile(path string) (map[string]any, bool, error) {
 		}
 		return nil, false, err
 	}
-	trimmed := bytes.TrimSpace(data)
+	clean, _ := stripUTF8BOMBytes(data)
+	trimmed := bytes.TrimSpace(clean)
 	if len(trimmed) == 0 {
 		return make(map[string]any), true, nil
 	}
@@ -142,8 +160,9 @@ func findSingleMarkerBlock(lines []string, startMarker, endMarker string) (start
 // upsertMarkerBlock inserts or replaces a marker-fenced block while preserving
 // all surrounding content verbatim.
 func upsertMarkerBlock(src, startMarker, endMarker, body string) (string, error) {
-	eol := detectLineEnding(src)
-	normSrc := strings.ReplaceAll(src, "\r\n", "\n")
+	bodySrc, hasBOM := stripUTF8BOMString(src)
+	eol := detectLineEnding(bodySrc)
+	normSrc := strings.ReplaceAll(bodySrc, "\r\n", "\n")
 	normBody := strings.TrimRight(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
 
 	var block strings.Builder
@@ -190,14 +209,18 @@ func upsertMarkerBlock(src, startMarker, endMarker, body string) (string, error)
 	if eol == "\r\n" {
 		out = strings.ReplaceAll(out, "\n", "\r\n")
 	}
+	if hasBOM {
+		out = utf8BOM + out
+	}
 	return out, nil
 }
 
 // removeMarkerBlock removes a marker-fenced block and any single separator blank
 // line introduced alongside it, preserving all surrounding lines verbatim.
 func removeMarkerBlock(src, startMarker, endMarker string) (string, bool, error) {
-	eol := detectLineEnding(src)
-	normSrc := strings.ReplaceAll(src, "\r\n", "\n")
+	bodySrc, hasBOM := stripUTF8BOMString(src)
+	eol := detectLineEnding(bodySrc)
+	normSrc := strings.ReplaceAll(bodySrc, "\r\n", "\n")
 	if normSrc == "" {
 		return src, false, nil
 	}
@@ -236,6 +259,9 @@ func removeMarkerBlock(src, startMarker, endMarker string) (string, bool, error)
 	if eol == "\r\n" {
 		out = strings.ReplaceAll(out, "\n", "\r\n")
 	}
+	if hasBOM {
+		out = utf8BOM + out
+	}
 	return out, true, nil
 }
 
@@ -260,7 +286,8 @@ func splitLinesPreserveEmpty(norm string) []string {
 // ==================== Dotenv Surgical Editor ====================
 
 func dotenvGet(src, key string) (string, bool) {
-	norm := strings.ReplaceAll(src, "\r\n", "\n")
+	body, _ := stripUTF8BOMString(src)
+	norm := strings.ReplaceAll(body, "\r\n", "\n")
 	var lastVal string
 	found := false
 	for _, line := range strings.Split(norm, "\n") {
@@ -274,8 +301,9 @@ func dotenvGet(src, key string) (string, bool) {
 }
 
 func dotenvSet(src, key, value string) (string, string, bool) {
-	eol := detectLineEnding(src)
-	norm := strings.ReplaceAll(src, "\r\n", "\n")
+	body, hasBOM := stripUTF8BOMString(src)
+	eol := detectLineEnding(body)
+	norm := strings.ReplaceAll(body, "\r\n", "\n")
 	hadTrailingNL := strings.HasSuffix(norm, "\n")
 	lines := splitLinesPreserveEmpty(norm)
 
@@ -314,12 +342,16 @@ func dotenvSet(src, key, value string) (string, string, bool) {
 	if eol == "\r\n" {
 		out = strings.ReplaceAll(out, "\n", "\r\n")
 	}
+	if hasBOM {
+		out = utf8BOM + out
+	}
 	return out, prevVal, found
 }
 
 func dotenvDelete(src, key string) (string, bool) {
-	eol := detectLineEnding(src)
-	norm := strings.ReplaceAll(src, "\r\n", "\n")
+	body, hasBOM := stripUTF8BOMString(src)
+	eol := detectLineEnding(body)
+	norm := strings.ReplaceAll(body, "\r\n", "\n")
 	if norm == "" {
 		return src, false
 	}
@@ -346,6 +378,9 @@ func dotenvDelete(src, key string) (string, bool) {
 	}
 	if eol == "\r\n" {
 		out = strings.ReplaceAll(out, "\n", "\r\n")
+	}
+	if hasBOM {
+		out = utf8BOM + out
 	}
 	return out, true
 }
@@ -866,7 +901,8 @@ func unescapeTOMLBasicMultiline(raw string) string {
 // validateTOMLMultilineClosed returns an error if src contains an unterminated
 // triple-quoted TOML multiline string (`"""` or `”'`).
 func validateTOMLMultilineClosed(src string) error {
-	norm := strings.ReplaceAll(src, "\r\n", "\n")
+	body, _ := stripUTF8BOMString(src)
+	norm := strings.ReplaceAll(body, "\r\n", "\n")
 	lines := splitLinesPreserveEmpty(norm)
 	multiDelim := ""
 	bracketDepth := 0
@@ -1004,7 +1040,8 @@ func findTOMLKeyMatch(lines []string, spans []tomlLineSpan, section, key string)
 }
 
 func tomlGetString(src, section, key string) (string, bool) {
-	norm := strings.ReplaceAll(src, "\r\n", "\n")
+	body, _ := stripUTF8BOMString(src)
+	norm := strings.ReplaceAll(body, "\r\n", "\n")
 	lines := splitLinesPreserveEmpty(norm)
 	spans := scanTOMLSections(lines)
 	m, ok := findTOMLKeyMatch(lines, spans, section, key)
@@ -1015,7 +1052,8 @@ func tomlGetString(src, section, key string) (string, bool) {
 }
 
 func tomlHasSection(src, section string) bool {
-	norm := strings.ReplaceAll(src, "\r\n", "\n")
+	body, _ := stripUTF8BOMString(src)
+	norm := strings.ReplaceAll(body, "\r\n", "\n")
 	lines := splitLinesPreserveEmpty(norm)
 	spans := scanTOMLSections(lines)
 	for _, sp := range spans {
@@ -1029,7 +1067,8 @@ func tomlHasSection(src, section string) bool {
 // tomlGetTableBody returns the body lines (excluding the header line and trailing
 // blank lines/comments attached to the next table) of a TOML section if present.
 func tomlGetTableBody(src, section string) ([]string, bool) {
-	norm := strings.ReplaceAll(src, "\r\n", "\n")
+	bodySrc, _ := stripUTF8BOMString(src)
+	norm := strings.ReplaceAll(bodySrc, "\r\n", "\n")
 	lines := splitLinesPreserveEmpty(norm)
 	spans := scanTOMLSections(lines)
 	secStart, secEnd := findTOMLSectionRange(lines, spans, section)
@@ -1044,12 +1083,19 @@ func tomlGetTableBody(src, section string) ([]string, bool) {
 // tomlSetString surgically updates or inserts a string key in the given TOML section
 // ("" for top-level root), preserving all comments, inline comments, and sibling tables.
 func tomlSetString(src, section, key, value string) (string, string, bool) {
-	eol := detectLineEnding(src)
-	norm := strings.ReplaceAll(src, "\r\n", "\n")
+	body, hasBOM := stripUTF8BOMString(src)
+	eol := detectLineEnding(body)
+	norm := strings.ReplaceAll(body, "\r\n", "\n")
 	hadTrailingNL := strings.HasSuffix(norm, "\n") || norm == ""
 	lines := splitLinesPreserveEmpty(norm)
 	spans := scanTOMLSections(lines)
 	quoted := tomlQuoteString(value)
+	withBOM := func(s string) string {
+		if hasBOM {
+			return utf8BOM + s
+		}
+		return s
+	}
 
 	// 1. Update in place if key already exists in target section (collapsing multiline value spans cleanly).
 	if m, ok := findTOMLKeyMatch(lines, spans, section, key); ok {
@@ -1058,7 +1104,7 @@ func tomlSetString(src, section, key, value string) (string, string, bool) {
 		outLines = append(outLines, lines[:m.startLine]...)
 		outLines = append(outLines, replaced)
 		outLines = append(outLines, lines[m.endLine+1:]...)
-		return finishTOMLLines(outLines, hadTrailingNL, eol), m.val, true
+		return withBOM(finishTOMLLines(outLines, hadTrailingNL, eol)), m.val, true
 	}
 
 	assignLine := fmt.Sprintf("%s = %s", formatTOMLSectionHeader(key), quoted)
@@ -1073,7 +1119,7 @@ func tomlSetString(src, section, key, value string) (string, string, bool) {
 			}
 		}
 		if len(lines) == 0 || (len(lines) == 1 && lines[0] == "") {
-			return finishTOMLLines([]string{assignLine}, true, eol), "", false
+			return withBOM(finishTOMLLines([]string{assignLine}, true, eol)), "", false
 		}
 		// Insert before trailing blank lines and comments attached to the first table header.
 		insertAt := firstHdr
@@ -1092,7 +1138,7 @@ func tomlSetString(src, section, key, value string) (string, string, bool) {
 			outLines = append(outLines, "")
 		}
 		outLines = append(outLines, lines[insertAt:]...)
-		return finishTOMLLines(outLines, hadTrailingNL, eol), "", false
+		return withBOM(finishTOMLLines(outLines, hadTrailingNL, eol)), "", false
 	}
 
 	// 3. Insert into existing named section.
@@ -1103,7 +1149,7 @@ func tomlSetString(src, section, key, value string) (string, string, bool) {
 		outLines = append(outLines, lines[:insertAt]...)
 		outLines = append(outLines, assignLine)
 		outLines = append(outLines, lines[insertAt:]...)
-		return finishTOMLLines(outLines, hadTrailingNL, eol), "", false
+		return withBOM(finishTOMLLines(outLines, hadTrailingNL, eol)), "", false
 	}
 
 	// 4. Append new section at EOF.
@@ -1116,12 +1162,13 @@ func tomlSetString(src, section, key, value string) (string, string, bool) {
 		}
 		lines = append(lines, "", hdrLine, assignLine)
 	}
-	return finishTOMLLines(lines, true, eol), "", false
+	return withBOM(finishTOMLLines(lines, true, eol)), "", false
 }
 
 func tomlDeleteKey(src, section, key string) (string, bool) {
-	eol := detectLineEnding(src)
-	norm := strings.ReplaceAll(src, "\r\n", "\n")
+	body, hasBOM := stripUTF8BOMString(src)
+	eol := detectLineEnding(body)
+	norm := strings.ReplaceAll(body, "\r\n", "\n")
 	if norm == "" {
 		return src, false
 	}
@@ -1141,16 +1188,27 @@ func tomlDeleteKey(src, section, key string) (string, bool) {
 	if len(outLines) == 0 {
 		return "", true
 	}
-	return finishTOMLLines(outLines, hadTrailingNL, eol), true
+	out := finishTOMLLines(outLines, hadTrailingNL, eol)
+	if hasBOM {
+		out = utf8BOM + out
+	}
+	return out, true
 }
 
 func tomlUpsertTable(src, section string, bodyLines []string) string {
-	eol := detectLineEnding(src)
-	norm := strings.ReplaceAll(src, "\r\n", "\n")
+	body, hasBOM := stripUTF8BOMString(src)
+	eol := detectLineEnding(body)
+	norm := strings.ReplaceAll(body, "\r\n", "\n")
 	hadTrailingNL := strings.HasSuffix(norm, "\n") || norm == ""
 	lines := splitLinesPreserveEmpty(norm)
 	spans := scanTOMLSections(lines)
 	hdrLine := "[" + formatTOMLSectionHeader(section) + "]"
+	withBOM := func(s string) string {
+		if hasBOM {
+			return utf8BOM + s
+		}
+		return s
+	}
 
 	block := make([]string, 0, 1+len(bodyLines))
 	block = append(block, hdrLine)
@@ -1163,23 +1221,24 @@ func tomlUpsertTable(src, section string, bodyLines []string) string {
 		outLines = append(outLines, lines[:secStart]...)
 		outLines = append(outLines, block...)
 		outLines = append(outLines, lines[contentEnd:]...)
-		return finishTOMLLines(outLines, hadTrailingNL, eol)
+		return withBOM(finishTOMLLines(outLines, hadTrailingNL, eol))
 	}
 
 	if len(lines) == 0 || (len(lines) == 1 && lines[0] == "") {
-		return finishTOMLLines(block, true, eol)
+		return withBOM(finishTOMLLines(block, true, eol))
 	}
 	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
 		lines = lines[:len(lines)-1]
 	}
 	lines = append(lines, "")
 	lines = append(lines, block...)
-	return finishTOMLLines(lines, true, eol)
+	return withBOM(finishTOMLLines(lines, true, eol))
 }
 
 func tomlDeleteTable(src, section string) (string, bool) {
-	eol := detectLineEnding(src)
-	norm := strings.ReplaceAll(src, "\r\n", "\n")
+	body, hasBOM := stripUTF8BOMString(src)
+	eol := detectLineEnding(body)
+	norm := strings.ReplaceAll(body, "\r\n", "\n")
 	if norm == "" {
 		return src, false
 	}
@@ -1215,7 +1274,11 @@ func tomlDeleteTable(src, section string) (string, bool) {
 	if len(outLines) == 0 {
 		return "", true
 	}
-	return finishTOMLLines(outLines, hadTrailingNL, eol), true
+	out := finishTOMLLines(outLines, hadTrailingNL, eol)
+	if hasBOM {
+		out = utf8BOM + out
+	}
+	return out, true
 }
 
 func findTOMLSectionRange(lines []string, spans []tomlLineSpan, section string) (start, end int) {
@@ -1543,6 +1606,9 @@ func (p *jsoncParser) parseValue() (int, int, *jsoncObject, error) {
 
 func parseJSONCRoot(src string) (*jsoncObject, error) {
 	p := &jsoncParser{src: src}
+	if strings.HasPrefix(src, utf8BOM) {
+		p.pos = len(utf8BOM)
+	}
 	obj, err := p.parseObject()
 	if err != nil {
 		return nil, err
@@ -1558,6 +1624,7 @@ func parseJSONCRoot(src string) (*jsoncObject, error) {
 
 // stripJSONC strips // comments, /* */ comments, and trailing commas so standard json.Unmarshal can parse JSONC.
 func stripJSONC(src string) ([]byte, error) {
+	src, _ = stripUTF8BOMString(src)
 	var out bytes.Buffer
 	out.Grow(len(src))
 	inStr := false
@@ -1664,7 +1731,7 @@ func jsoncFindMember(obj *jsoncObject, key string) (int, *jsoncMember) {
 }
 
 func jsoncHasPath(src string, path []string) (bool, error) {
-	if strings.TrimSpace(src) == "" {
+	if strings.TrimSpace(strings.TrimPrefix(src, utf8BOM)) == "" {
 		return false, nil
 	}
 	root, err := parseJSONCRoot(src)
@@ -1689,7 +1756,7 @@ func jsoncHasPath(src string, path []string) (bool, error) {
 }
 
 func jsoncGetRawValue(src string, path []string) (string, bool, error) {
-	if strings.TrimSpace(src) == "" || len(path) == 0 {
+	if strings.TrimSpace(strings.TrimPrefix(src, utf8BOM)) == "" || len(path) == 0 {
 		return "", false, nil
 	}
 	root, err := parseJSONCRoot(src)
@@ -1719,7 +1786,8 @@ func jsoncSetRawValue(src string, path []string, rawValue string) (string, error
 	}
 	eol := detectLineEnding(src)
 	norm := strings.ReplaceAll(src, "\r\n", "\n")
-	normRaw := strings.ReplaceAll(rawValue, "\r\n", "\n")
+	rawClean, _ := stripUTF8BOMString(rawValue)
+	normRaw := strings.ReplaceAll(rawClean, "\r\n", "\n")
 	valParser := &jsoncParser{src: normRaw}
 	if _, _, _, err := valParser.parseValue(); err != nil {
 		return "", fmt.Errorf("invalid JSONC raw value: %w", err)
@@ -1730,8 +1798,12 @@ func jsoncSetRawValue(src string, path []string, rawValue string) (string, error
 	if valParser.pos != len(normRaw) {
 		return "", fmt.Errorf("trailing tokens in JSONC raw value at offset %d", valParser.pos)
 	}
-	if strings.TrimSpace(norm) == "" {
-		norm = "{}\n"
+	if strings.TrimSpace(strings.TrimPrefix(norm, utf8BOM)) == "" {
+		if strings.HasPrefix(norm, utf8BOM) {
+			norm = utf8BOM + "{}\n"
+		} else {
+			norm = "{}\n"
+		}
 	}
 	root, err := parseJSONCRoot(norm)
 	if err != nil {
@@ -1756,7 +1828,7 @@ func jsoncSetRawValue(src string, path []string, rawValue string) (string, error
 }
 
 func jsoncGetString(src string, path []string) (string, bool, error) {
-	if strings.TrimSpace(src) == "" || len(path) == 0 {
+	if strings.TrimSpace(strings.TrimPrefix(src, utf8BOM)) == "" || len(path) == 0 {
 		return "", false, nil
 	}
 	root, err := parseJSONCRoot(src)
@@ -1793,8 +1865,12 @@ func jsoncSetValue(src string, path []string, value any) (string, error) {
 	}
 	eol := detectLineEnding(src)
 	norm := strings.ReplaceAll(src, "\r\n", "\n")
-	if strings.TrimSpace(norm) == "" {
-		norm = "{}\n"
+	if strings.TrimSpace(strings.TrimPrefix(norm, utf8BOM)) == "" {
+		if strings.HasPrefix(norm, utf8BOM) {
+			norm = utf8BOM + "{}\n"
+		} else {
+			norm = "{}\n"
+		}
 	}
 	root, err := parseJSONCRoot(norm)
 	if err != nil {
@@ -1918,7 +1994,7 @@ func jsoncInsertMember(norm string, obj *jsoncObject, key string, value any) (st
 // comments and sibling entries. If maxPrune > 0, empty comment-free ancestor objects
 // along the path (up to maxPrune levels) are also removed.
 func jsoncDeleteKey(src string, path []string, maxPrune int) (string, bool, error) {
-	if strings.TrimSpace(src) == "" || len(path) == 0 {
+	if strings.TrimSpace(strings.TrimPrefix(src, utf8BOM)) == "" || len(path) == 0 {
 		return src, false, nil
 	}
 	eol := detectLineEnding(src)
@@ -2084,6 +2160,9 @@ func detectLineIndent(src string, offset int) string {
 		offset = len(src)
 	}
 	lineStart := strings.LastIndexByte(src[:offset], '\n') + 1
+	if lineStart == 0 && strings.HasPrefix(src, utf8BOM) {
+		lineStart = len(utf8BOM)
+	}
 	end := lineStart
 	for end < len(src) && (src[end] == ' ' || src[end] == '\t') {
 		end++

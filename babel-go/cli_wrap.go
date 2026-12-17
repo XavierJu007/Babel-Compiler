@@ -361,7 +361,7 @@ func buildWrapChildEnv(base []string, proxyURL string) []string {
 		"BABEL_PROXY_URL":        proxyURL,
 	}
 	hasOutboundProxy := false
-	var noProxyUpper, noProxyLower string
+	var noProxyUpper, noProxyLower, noProxyOther string
 	filtered := make([]string, 0, len(base))
 	for _, entry := range base {
 		eq := strings.IndexByte(entry, '=')
@@ -377,20 +377,33 @@ func buildWrapChildEnv(base []string, proxyURL string) []string {
 		if (strings.EqualFold(key, "HTTP_PROXY") || strings.EqualFold(key, "HTTPS_PROXY") || strings.EqualFold(key, "ALL_PROXY")) && strings.TrimSpace(val) != "" {
 			hasOutboundProxy = true
 		}
-		if key == "NO_PROXY" || (runtime.GOOS == "windows" && strings.EqualFold(key, "NO_PROXY")) {
+		if key == "NO_PROXY" {
 			noProxyUpper = val
 		} else if key == "no_proxy" {
 			noProxyLower = val
+		} else if strings.EqualFold(key, "NO_PROXY") {
+			noProxyOther = val
 		}
 	}
 	if hasOutboundProxy {
 		proxyHost := extractProxyURLHostname(proxyURL)
-		overrides["NO_PROXY"] = appendLoopbackNoProxy(firstNonEmpty(noProxyUpper, noProxyLower), proxyHost)
+		overrides["NO_PROXY"] = appendLoopbackNoProxy(firstNonEmpty(noProxyUpper, noProxyLower, noProxyOther), proxyHost)
 		if runtime.GOOS != "windows" {
-			overrides["no_proxy"] = appendLoopbackNoProxy(firstNonEmpty(noProxyLower, noProxyUpper), proxyHost)
+			overrides["no_proxy"] = appendLoopbackNoProxy(firstNonEmpty(noProxyLower, noProxyUpper, noProxyOther), proxyHost)
 		}
 	}
 	return mergeChildEnv(filtered, overrides)
+}
+
+func normalizeWrapServeAddr(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "http://") {
+		trimmed = trimmed[len("http://"):]
+	} else if strings.HasPrefix(lower, "https://") {
+		trimmed = trimmed[len("https://"):]
+	}
+	return strings.TrimSuffix(trimmed, "/")
 }
 
 func sharesTerminalForegroundPGID(ttyPGID, selfPGID, childPGID int) bool {
@@ -540,9 +553,12 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		"anthropic": upstreamAnthropicOverride != nil,
 		"gemini":    upstreamGeminiOverride != nil,
 	}
+	normalizedServe := normalizeWrapServeAddr(*serveAddr)
+	normalizedEnvServe := normalizeWrapServeAddr(os.Getenv("BABEL_SERVE_ADDR"))
+
 	var derivedUpstreams map[string]string
 	if !explicitUpstreams["url"] {
-		targetServe := strings.TrimSpace(*serveAddr)
+		targetServe := firstNonEmpty(normalizedServe, normalizedEnvServe)
 		derivedUpstreams = deriveWrapUpstreams(activeProf, explicitUpstreams, os.Getenv, func(raw string) bool {
 			return isBabelWrapLoopbackEnvURL(raw, targetServe)
 		})
@@ -554,11 +570,8 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		shutdown    func()
 		reused      bool
 	)
-	if trimmed := strings.TrimSpace(*serveAddr); trimmed != "" {
-		if strings.HasPrefix(strings.ToLower(trimmed), "http://") {
-			trimmed = strings.TrimSuffix(trimmed[len("http://"):], "/")
-		}
-		if existingAddr, token, alive := checkRunningBabelProxyWithToken(trimmed); alive {
+	if normalizedServe != "" {
+		if existingAddr, token, alive := checkRunningBabelProxyWithToken(normalizedServe); alive {
 			if hasSessionOverrides {
 				fmt.Fprintf(stderr, cliText(
 					"[Error] 目标代理 %s 已在运行中，不能同时指定会话覆盖参数（如 -dry-run / -profile / -upstream-*）静默复用；请省略 -serve 以启动隔离临时代理，或移除覆盖参数。\n",
@@ -571,10 +584,7 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			reused = true
 		}
 	} else if !hasSessionOverrides {
-		reuseTarget := firstNonEmpty(strings.TrimSpace(os.Getenv("BABEL_SERVE_ADDR")), defaultWrapReuseAddr)
-		if strings.HasPrefix(strings.ToLower(reuseTarget), "http://") {
-			reuseTarget = strings.TrimSuffix(reuseTarget[len("http://"):], "/")
-		}
+		reuseTarget := firstNonEmpty(normalizedEnvServe, defaultWrapReuseAddr)
 		if existingAddr, token, alive := checkRunningBabelProxyWithToken(reuseTarget); alive {
 			proxyAddr = existingAddr
 			reusedToken = token
@@ -594,7 +604,7 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			vCopy := v
 			upstreamGeminiOverride = &vCopy
 		}
-		listenPref := strings.TrimSpace(*serveAddr)
+		listenPref := normalizedServe
 		if listenPref == "" {
 			listenPref = "127.0.0.1:0"
 		}

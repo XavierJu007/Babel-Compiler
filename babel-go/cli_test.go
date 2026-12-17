@@ -793,7 +793,7 @@ func TestCLIStrictGateRecoversFromStaleFailedCache(t *testing.T) {
 	if strings.TrimSpace(stdout.String()) != "GOOD_HEALED_DRAFT <= 500" {
 		t.Fatalf("stdout=%q; want GOOD_HEALED_DRAFT <= 500", stdout.String())
 	}
-	if !strings.Contains(stderr.String(), "跳过旧缓存重新编译") {
+	if !strings.Contains(stderr.String(), "跳过旧缓存重新编译") && !strings.Contains(stderr.String(), "bypassing cache and recompiling") {
 		t.Fatalf("expected stale cache recovery notice on stderr, got %q", stderr.String())
 	}
 	if generations.Load() != 1 || audits.Load() != 2 {

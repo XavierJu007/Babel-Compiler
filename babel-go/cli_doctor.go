@@ -63,32 +63,46 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 		}
 	})
 
-	cfgPath := configPath()
-	cfgInfo, cfgStatErr := os.Stat(cfgPath)
-	cfgExists := cfgStatErr == nil && !cfgInfo.IsDir()
-	cfg := loadConfig()
+	cfg, cfgPath, cfgExists, cfgLoadErr := loadCLIConfigChecked()
 	reqProfile := strings.TrimSpace(*profileName)
-	prof, resolveErr := resolveCompileProfile(cfg, CompileReq{Profile: reqProfile})
-	if resolveErr != nil {
-		// If resolution failed solely because fallback_profile is broken, keep
-		// inspecting the active profile so config/credential/url/probe stay accurate
-		// and linked_profiles can emit an advisory warning for fallback_profile.
-		emptyFallback := ""
-		if clearProf, clearErr := resolveCompileProfile(cfg, CompileReq{
-			Profile:         reqProfile,
-			FallbackProfile: &emptyFallback,
-		}); clearErr == nil {
-			origFallback := getActiveProfile(cfg, reqProfile).FallbackProfile
-			prof = clearProf
-			prof.FallbackProfile = origFallback
-			resolveErr = nil
+	var (
+		prof       Profile
+		resolveErr error
+	)
+	if cfgLoadErr != nil {
+		resolveErr = cfgLoadErr
+	} else {
+		prof, resolveErr = resolveCompileProfile(cfg, CompileReq{Profile: reqProfile})
+		if resolveErr != nil {
+			// If resolution failed solely because fallback_profile is broken, keep
+			// inspecting the active profile so config/credential/url/probe stay accurate
+			// and linked_profiles can emit an advisory warning for fallback_profile.
+			emptyFallback := ""
+			if clearProf, clearErr := resolveCompileProfile(cfg, CompileReq{
+				Profile:         reqProfile,
+				FallbackProfile: &emptyFallback,
+			}); clearErr == nil {
+				origFallback := getActiveProfile(cfg, reqProfile).FallbackProfile
+				prof = clearProf
+				prof.FallbackProfile = origFallback
+				resolveErr = nil
+			}
 		}
 	}
 
 	var checks []doctorCheck
 
 	// 1. config
-	if resolveErr != nil {
+	if cfgLoadErr != nil {
+		checks = append(checks, doctorCheck{
+			Name:    "config",
+			Status:  "fail",
+			Summary: fmt.Sprintf(cliText("配置文件 %s 解析或读取失败", "Failed to load/parse config file %s"), cfgPath),
+			Detail:  cfgLoadErr.Error(),
+			Hint:    cliText("请修复损坏的 JSON，或备份后移除配置文件并重新运行 `babel init`。", "Fix the malformed JSON, or back up and remove the config file and re-run `babel init`."),
+			FixCmd:  "babel config path",
+		})
+	} else if resolveErr != nil {
 		checks = append(checks, doctorCheck{
 			Name:    "config",
 			Status:  "fail",
@@ -117,6 +131,13 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 	// 2. credential (never prints plaintext API key)
 	credFailed := false
 	switch {
+	case cfgLoadErr != nil:
+		credFailed = true
+		checks = append(checks, doctorCheck{
+			Name:    "credential",
+			Status:  "skip",
+			Summary: cliText("配置文件损坏，跳过凭据检查", "Config file failed to load; skipped credential check"),
+		})
 	case resolveErr != nil:
 		credFailed = true
 		checks = append(checks, doctorCheck{
@@ -178,7 +199,14 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 
 	// 3. compiler_url + thinking control
 	urlFailed := false
-	if resolveErr != nil {
+	if cfgLoadErr != nil {
+		urlFailed = true
+		checks = append(checks, doctorCheck{
+			Name:    "compiler_url",
+			Status:  "skip",
+			Summary: cliText("配置文件损坏，跳过编译网关 URL 检查", "Config file failed to load; skipped compiler URL check"),
+		})
+	} else if resolveErr != nil {
 		urlFailed = true
 		checks = append(checks, doctorCheck{
 			Name:    "compiler_url",

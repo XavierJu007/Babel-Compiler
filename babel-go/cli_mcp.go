@@ -404,41 +404,70 @@ func handleMCPLineWithTimeout(rawLine []byte, defaultProfile, defaultStrategy st
 	if len(trimmed) == 0 {
 		return nil
 	}
-	var req mcpJSONRPCRequest
-	if err := json.Unmarshal(trimmed, &req); err != nil {
+	if !json.Valid(trimmed) {
 		return &mcpJSONRPCResponse{
 			JSONRPC: "2.0",
 			ID:      json.RawMessage("null"),
-			Error:   &mcpRPCError{Code: -32700, Message: fmt.Sprintf("invalid JSON: %s", sanitizeMCPError(err))},
+			Error:   &mcpRPCError{Code: -32700, Message: "Parse error: invalid JSON"},
 		}
 	}
-	isNotification := len(bytes.TrimSpace(req.ID)) == 0
-	if !isNotification && !isValidMCPRequestID(req.ID) {
+	if trimmed[0] != '{' {
 		return &mcpJSONRPCResponse{
 			JSONRPC: "2.0",
 			ID:      json.RawMessage("null"),
-			Error:   &mcpRPCError{Code: -32600, Message: "invalid request: id must be a string, number, or null"},
+			Error:   &mcpRPCError{Code: -32600, Message: "Invalid Request: expected a JSON object"},
 		}
 	}
-	if !isNotification && req.JSONRPC != "2.0" {
+	var rawObj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawObj); err != nil {
 		return &mcpJSONRPCResponse{
 			JSONRPC: "2.0",
-			ID:      req.ID,
-			Error:   &mcpRPCError{Code: -32600, Message: `invalid request: jsonrpc must be "2.0"`},
+			ID:      json.RawMessage("null"),
+			Error:   &mcpRPCError{Code: -32600, Message: "Invalid Request: expected a JSON object"},
 		}
 	}
-	if strings.TrimSpace(req.Method) == "" {
-		if isNotification {
-			return nil
+
+	rawID, hasID := rawObj["id"]
+	isNotification := !hasID
+	respID := json.RawMessage("null")
+	if hasID {
+		if !isValidMCPRequestID(rawID) {
+			return &mcpJSONRPCResponse{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   &mcpRPCError{Code: -32600, Message: "Invalid Request: id must be a string, number, or null"},
+			}
 		}
+		respID = rawID
+	}
+
+	var jsonrpcVer string
+	if rawVer, ok := rawObj["jsonrpc"]; !ok || json.Unmarshal(rawVer, &jsonrpcVer) != nil || jsonrpcVer != "2.0" {
 		return &mcpJSONRPCResponse{
 			JSONRPC: "2.0",
-			ID:      req.ID,
-			Error:   &mcpRPCError{Code: -32600, Message: "invalid request: missing method"},
+			ID:      respID,
+			Error:   &mcpRPCError{Code: -32600, Message: `Invalid Request: jsonrpc must be "2.0"`},
 		}
 	}
+
+	var method string
+	if rawMethod, ok := rawObj["method"]; !ok || json.Unmarshal(rawMethod, &method) != nil || strings.TrimSpace(method) == "" {
+		return &mcpJSONRPCResponse{
+			JSONRPC: "2.0",
+			ID:      respID,
+			Error:   &mcpRPCError{Code: -32600, Message: "Invalid Request: method must be a non-empty string"},
+		}
+	}
+
 	if isNotification {
 		return nil
+	}
+
+	req := mcpJSONRPCRequest{
+		JSONRPC: jsonrpcVer,
+		ID:      respID,
+		Method:  method,
+		Params:  rawObj["params"],
 	}
 
 	switch req.Method {

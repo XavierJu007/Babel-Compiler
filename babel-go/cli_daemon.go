@@ -791,19 +791,23 @@ func runStatusCommand(args []string, stdout, stderr io.Writer) int {
 	upd := checkCachedUpdate(context.Background(), version)
 
 	// 2. Active config summary (never prints API keys).
-	cfgPath := configPath()
-	cfgInfo, cfgStatErr := os.Stat(cfgPath)
-	cfgExists := cfgStatErr == nil && !cfgInfo.IsDir()
-	cfg := loadConfig()
-	prof := getActiveProfile(cfg, "")
-	preset := resolveConfiguredPreset(prof.StrategyPreset)
-	compilerConfigured := strings.TrimSpace(prof.APIKey) != ""
-
-	upstreams := map[string]string{
-		"default":   sanitizeURLCredentialsForDisplay(strings.TrimSpace(prof.UpstreamURL)),
-		"openai":    sanitizeURLCredentialsForDisplay(strings.TrimSpace(prof.UpstreamOpenAI)),
-		"anthropic": sanitizeURLCredentialsForDisplay(strings.TrimSpace(prof.UpstreamAnthropic)),
-		"gemini":    sanitizeURLCredentialsForDisplay(strings.TrimSpace(prof.UpstreamGemini)),
+	cfg, cfgPath, cfgExists, cfgErr := loadCLIConfigChecked()
+	var (
+		prof               Profile
+		preset             string
+		compilerConfigured bool
+		upstreams          map[string]string
+	)
+	if cfgErr == nil {
+		prof = getActiveProfile(cfg, "")
+		preset = resolveConfiguredPreset(prof.StrategyPreset)
+		compilerConfigured = strings.TrimSpace(prof.APIKey) != ""
+		upstreams = map[string]string{
+			"default":   sanitizeURLCredentialsForDisplay(strings.TrimSpace(prof.UpstreamURL)),
+			"openai":    sanitizeURLCredentialsForDisplay(strings.TrimSpace(prof.UpstreamOpenAI)),
+			"anthropic": sanitizeURLCredentialsForDisplay(strings.TrimSpace(prof.UpstreamAnthropic)),
+			"gemini":    sanitizeURLCredentialsForDisplay(strings.TrimSpace(prof.UpstreamGemini)),
+		}
 	}
 
 	// 3. Discover live daemons & probe /healthz.
@@ -836,6 +840,19 @@ func runStatusCommand(args []string, stdout, stderr io.Writer) int {
 	running := len(daemons) > 0 || health != nil
 
 	if *jsonOut {
+		cfgPayload := map[string]any{
+			"path":   cfgPath,
+			"exists": cfgExists,
+		}
+		if cfgErr != nil {
+			cfgPayload["error"] = cfgErr.Error()
+		} else {
+			cfgPayload["active_profile"] = firstNonEmpty(prof.Name, cfg.ActiveProfile, "default")
+			cfgPayload["preset"] = preset
+			cfgPayload["compiler_model"] = firstNonEmpty(strings.TrimSpace(prof.Model), "gpt-4o-mini")
+			cfgPayload["compiler_configured"] = compilerConfigured
+			cfgPayload["upstreams"] = upstreams
+		}
 		payload := map[string]any{
 			"version":     version,
 			"commit":      commit,
@@ -844,21 +861,19 @@ func runStatusCommand(args []string, stdout, stderr io.Writer) int {
 			"running":     running,
 			"target_addr": probeAddr,
 			"update":      upd,
-			"config": map[string]any{
-				"path":                cfgPath,
-				"exists":              cfgExists,
-				"active_profile":      firstNonEmpty(prof.Name, cfg.ActiveProfile, "default"),
-				"preset":              preset,
-				"compiler_model":      firstNonEmpty(strings.TrimSpace(prof.Model), "gpt-4o-mini"),
-				"compiler_configured": compilerConfigured,
-				"upstreams":           upstreams,
-			},
-			"daemons": daemons,
+			"config":      cfgPayload,
+			"daemons":     daemons,
+		}
+		if cfgErr != nil {
+			payload["error"] = fmt.Sprintf(cliText("无法读取或解析配置文件 %s: %v", "failed to load/parse config file %s: %v"), cfgPath, cfgErr)
 		}
 		if health != nil {
 			payload["health"] = health
 		}
 		_ = writeCLIJSON(stdout, payload)
+		if cfgErr != nil {
+			return 1
+		}
 		return 0
 	}
 
@@ -872,41 +887,48 @@ func runStatusCommand(args []string, stdout, stderr io.Writer) int {
 	}
 
 	// Config block
-	var cfgLines []string
-	cfgStatus := cliText("已加载", "loaded")
-	if !cfgExists {
-		cfgStatus = cliText("未保存（默认配置）", "default (unsaved)")
-	}
-	cfgLines = append(cfgLines, fmt.Sprintf("%s: %s (%s)", cliText("配置文件", "Config"), cfgPath, cfgStatus))
-	cfgLines = append(cfgLines, fmt.Sprintf("%s: %s  |  %s: %s",
-		cliText("当前方案", "Profile"), firstNonEmpty(prof.Name, cfg.ActiveProfile, "default"),
-		cliText("策略预设", "Preset"), preset,
-	))
-	compilerState := cliText("未配置密钥（仅本地无损压缩）", "no key (local-only compaction)")
-	if compilerConfigured {
-		compilerState = firstNonEmpty(strings.TrimSpace(prof.Model), "gpt-4o-mini")
-	}
-	cfgLines = append(cfgLines, fmt.Sprintf("%s: %s", cliText("编译模型", "Compiler"), compilerState))
-
-	var upstreamParts []string
-	if upstreams["anthropic"] != "" {
-		upstreamParts = append(upstreamParts, "anthropic="+upstreams["anthropic"])
-	}
-	if upstreams["openai"] != "" {
-		upstreamParts = append(upstreamParts, "openai="+upstreams["openai"])
-	}
-	if upstreams["gemini"] != "" {
-		upstreamParts = append(upstreamParts, "gemini="+upstreams["gemini"])
-	}
-	if upstreams["default"] != "" {
-		upstreamParts = append(upstreamParts, "default="+upstreams["default"])
-	}
-	if len(upstreamParts) == 0 {
-		cfgLines = append(cfgLines, fmt.Sprintf("%s: %s", cliText("代理上游", "Upstreams"), cliText("未配置（运行 `babel init` 初始化）", "not configured (run `babel init`)")))
+	if cfgErr != nil {
+		ui.StepErr(fmt.Sprintf(
+			cliText("配置文件解析失败 (%s): %v", "Failed to load/parse config (%s): %v"),
+			cfgPath, cfgErr,
+		))
 	} else {
-		cfgLines = append(cfgLines, fmt.Sprintf("%s: %s", cliText("代理上游", "Upstreams"), strings.Join(upstreamParts, " | ")))
+		var cfgLines []string
+		cfgStatus := cliText("已加载", "loaded")
+		if !cfgExists {
+			cfgStatus = cliText("未保存（默认配置）", "default (unsaved)")
+		}
+		cfgLines = append(cfgLines, fmt.Sprintf("%s: %s (%s)", cliText("配置文件", "Config"), cfgPath, cfgStatus))
+		cfgLines = append(cfgLines, fmt.Sprintf("%s: %s  |  %s: %s",
+			cliText("当前方案", "Profile"), firstNonEmpty(prof.Name, cfg.ActiveProfile, "default"),
+			cliText("策略预设", "Preset"), preset,
+		))
+		compilerState := cliText("未配置密钥（仅本地无损压缩）", "no key (local-only compaction)")
+		if compilerConfigured {
+			compilerState = firstNonEmpty(strings.TrimSpace(prof.Model), "gpt-4o-mini")
+		}
+		cfgLines = append(cfgLines, fmt.Sprintf("%s: %s", cliText("编译模型", "Compiler"), compilerState))
+
+		var upstreamParts []string
+		if upstreams["anthropic"] != "" {
+			upstreamParts = append(upstreamParts, "anthropic="+upstreams["anthropic"])
+		}
+		if upstreams["openai"] != "" {
+			upstreamParts = append(upstreamParts, "openai="+upstreams["openai"])
+		}
+		if upstreams["gemini"] != "" {
+			upstreamParts = append(upstreamParts, "gemini="+upstreams["gemini"])
+		}
+		if upstreams["default"] != "" {
+			upstreamParts = append(upstreamParts, "default="+upstreams["default"])
+		}
+		if len(upstreamParts) == 0 {
+			cfgLines = append(cfgLines, fmt.Sprintf("%s: %s", cliText("代理上游", "Upstreams"), cliText("未配置（运行 `babel init` 初始化）", "not configured (run `babel init`)")))
+		} else {
+			cfgLines = append(cfgLines, fmt.Sprintf("%s: %s", cliText("代理上游", "Upstreams"), strings.Join(upstreamParts, " | ")))
+		}
+		ui.Note(cliText("配置摘要", "Configuration"), strings.Join(cfgLines, "\n"))
 	}
-	ui.Note(cliText("配置摘要", "Configuration"), strings.Join(cfgLines, "\n"))
 
 	// Daemons & health block
 	if running {
@@ -970,10 +992,18 @@ func runStatusCommand(args []string, stdout, stderr io.Writer) int {
 			}
 			ui.Note(cliText("实时指标", "Live metrics"), strings.Join(metricLines, "\n"))
 		}
+		if cfgErr != nil {
+			ui.Outro(cliText("配置错误", "Config error"))
+			return 1
+		}
 		ui.Outro(cliText("状态正常", "Healthy"))
 	} else {
 		ui.Info(fmt.Sprintf(cliText("本地代理未在 %s 运行", "Local proxy is not running on %s"), probeAddr))
 		ui.Note(cliText("快速启动", "Start proxy"), "babel serve\nbabel wrap -- claude")
+		if cfgErr != nil {
+			ui.Outro(cliText("配置错误", "Config error"))
+			return 1
+		}
 		ui.Outro(cliText("代理离线", "Offline"))
 	}
 	return 0

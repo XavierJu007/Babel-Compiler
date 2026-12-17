@@ -181,6 +181,7 @@ func loadInstallStateForHome(homeDir string) (installState, bool, error) {
 		}
 		return st, false, err
 	}
+	data, _ = stripUTF8BOMBytes(data)
 	if err := json.Unmarshal(data, &st); err != nil {
 		return installState{Version: installStateSchemaVersion, Targets: make(map[string]targetInstallState)}, true, err
 	}
@@ -419,15 +420,59 @@ func pathExists(p string) bool {
 	return err == nil
 }
 
-func ensureNestedMap(root map[string]any, key string) (map[string]any, bool) {
+func ensureNestedMap(root map[string]any, key string) (map[string]any, bool, error) {
 	if raw, ok := root[key]; ok {
-		if m, ok := raw.(map[string]any); ok {
-			return m, true
+		m, isMap := raw.(map[string]any)
+		if !isMap {
+			return nil, true, fmt.Errorf("expected JSON object for %q, got %T", key, raw)
 		}
+		return m, true, nil
 	}
 	m := make(map[string]any)
 	root[key] = m
-	return m, false
+	return m, false, nil
+}
+
+type fileSnapshot struct {
+	path    string
+	existed bool
+	data    []byte
+	mode    os.FileMode
+}
+
+func snapshotFileForRollback(path string) (fileSnapshot, error) {
+	snap := fileSnapshot{path: path}
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return snap, nil
+		}
+		return snap, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return snap, fmt.Errorf("refusing to overwrite symlink: %s", path)
+	}
+	if !info.Mode().IsRegular() {
+		return snap, fmt.Errorf("refusing to overwrite non-regular file: %s", path)
+	}
+	data, err := readBoundedRegularFile(path, maxInstallConfigFileBytes)
+	if err != nil {
+		return snap, err
+	}
+	snap.existed = true
+	snap.data = data
+	snap.mode = info.Mode().Perm()
+	return snap, nil
+}
+
+func (s fileSnapshot) restore() error {
+	if !s.existed {
+		if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	return writeFileAtomicWithPerm(s.path, s.data, s.mode)
 }
 
 func readStringKey(m map[string]any, key string) (string, bool) {
@@ -534,19 +579,34 @@ func (t *claudeTarget) Install(ctx installContext, opts installOpts) (targetActi
 		Status:      "installed",
 	}
 
-	// Preflight-read all files to be edited BEFORE writing anything so a parse error
-	// on .claude.json never leaves settings.json modified without saved backup state.
+	// Preflight-read and validate all files to be edited BEFORE writing anything so a parse
+	// or schema error on .claude.json never leaves settings.json modified without saved state.
 	var (
 		settingsObj     map[string]any
 		settingsExisted bool
+		envMap          map[string]any
+		envExisted      bool
+		settingsSnap    fileSnapshot
 		mcpObj          map[string]any
 		mcpExisted      bool
+		servers         map[string]any
+		serversExisted  bool
 	)
 	if opts.Proxy {
 		var err error
 		settingsObj, settingsExisted, err = readJSONObjectFile(settingsPath)
 		if err != nil {
 			return res, err
+		}
+		envMap, envExisted, err = ensureNestedMap(settingsObj, "env")
+		if err != nil {
+			return res, fmt.Errorf("parse %s: %w", settingsPath, err)
+		}
+		if opts.MCP {
+			settingsSnap, err = snapshotFileForRollback(settingsPath)
+			if err != nil {
+				return res, err
+			}
 		}
 	}
 	if opts.MCP {
@@ -555,11 +615,15 @@ func (t *claudeTarget) Install(ctx installContext, opts installOpts) (targetActi
 		if err != nil {
 			return res, err
 		}
+		servers, serversExisted, err = ensureNestedMap(mcpObj, "mcpServers")
+		if err != nil {
+			return res, fmt.Errorf("parse %s: %w", mcpPath, err)
+		}
 	}
 
+	wroteSettings := false
 	if opts.Proxy {
 		recordExistenceOnce(&st, "settings_file", settingsExisted)
-		envMap, envExisted := ensureNestedMap(settingsObj, "env")
 		recordExistenceOnce(&st, "env_object", envExisted)
 		curVal, curExisted := readStringKey(envMap, "ANTHROPIC_BASE_URL")
 		if backed := recordURLBackup(&st, "anthropic_base_url", curVal, curExisted, ctx.ServeAddr, "anthropic"); backed != nil {
@@ -570,6 +634,7 @@ func (t *claudeTarget) Install(ctx installContext, opts installOpts) (targetActi
 		if err := writeJSONObjectFileAtomic(settingsPath, settingsObj, 0600); err != nil {
 			return res, err
 		}
+		wroteSettings = true
 		st.ProxyInstalled = true
 		st.ServeAddr = ctx.ServeAddr
 		st.ManagedPaths["settings"] = settingsPath
@@ -579,12 +644,16 @@ func (t *claudeTarget) Install(ctx installContext, opts installOpts) (targetActi
 
 	if opts.MCP {
 		recordExistenceOnce(&st, "mcp_file", mcpExisted)
-		servers, serversExisted := ensureNestedMap(mcpObj, "mcpServers")
 		recordExistenceOnce(&st, "mcp_servers_object", serversExisted)
 		backupJSONMCPEntry(&st, servers, opts.PriorState != nil && opts.PriorState.MCPInstalled)
 		servers["babel"] = mcpServerEntry(ctx.babelCommand())
 		mcpObj["mcpServers"] = servers
 		if err := writeJSONObjectFileAtomic(mcpPath, mcpObj, 0600); err != nil {
+			if wroteSettings {
+				if rbErr := settingsSnap.restore(); rbErr != nil {
+					return res, fmt.Errorf("%w (rollback %s failed: %v)", err, settingsPath, rbErr)
+				}
+			}
 			return res, err
 		}
 		st.MCPInstalled = true
@@ -978,23 +1047,19 @@ func (t *geminiTarget) Install(ctx installContext, opts installOpts) (targetActi
 		Status:      "installed",
 	}
 
-	// Preflight-read both .env and settings.json before writing anything.
+	// Preflight-read and validate both .env and settings.json before writing anything.
 	var (
-		envBytes        []byte
-		envExisted      bool
+		envSnap         fileSnapshot
 		settingsObj     map[string]any
 		settingsExisted bool
+		servers         map[string]any
+		serversExisted  bool
 	)
 	if opts.Proxy {
-		rawBytes, readErr := readBoundedRegularFile(envPath, maxInstallConfigFileBytes)
-		if readErr != nil {
-			if !errors.Is(readErr, os.ErrNotExist) {
-				return res, readErr
-			}
-			envExisted = false
-		} else {
-			envExisted = true
-			envBytes = rawBytes
+		var err error
+		envSnap, err = snapshotFileForRollback(envPath)
+		if err != nil {
+			return res, err
 		}
 	}
 	if opts.MCP {
@@ -1003,11 +1068,16 @@ func (t *geminiTarget) Install(ctx installContext, opts installOpts) (targetActi
 		if err != nil {
 			return res, err
 		}
+		servers, serversExisted, err = ensureNestedMap(settingsObj, "mcpServers")
+		if err != nil {
+			return res, fmt.Errorf("parse %s: %w", settingsPath, err)
+		}
 	}
 
+	wroteEnv := false
 	if opts.Proxy {
-		recordExistenceOnce(&st, "env_file", envExisted)
-		envSrc := string(envBytes)
+		recordExistenceOnce(&st, "env_file", envSnap.existed)
+		envSrc := string(envSnap.data)
 		curVal, curExisted := dotenvGet(envSrc, "GOOGLE_GEMINI_BASE_URL")
 		if backed := recordURLBackup(&st, "gemini_base_url", curVal, curExisted, ctx.ServeAddr, "gemini"); backed != nil {
 			res.BackedUp = append(res.BackedUp, *backed)
@@ -1016,6 +1086,7 @@ func (t *geminiTarget) Install(ctx installContext, opts installOpts) (targetActi
 		if err := writeFileAtomicWithPerm(envPath, []byte(updatedEnv), 0600); err != nil {
 			return res, err
 		}
+		wroteEnv = true
 		st.ProxyInstalled = true
 		st.ServeAddr = ctx.ServeAddr
 		st.ManagedPaths["env"] = envPath
@@ -1029,12 +1100,16 @@ func (t *geminiTarget) Install(ctx installContext, opts installOpts) (targetActi
 
 	if opts.MCP {
 		recordExistenceOnce(&st, "settings_file", settingsExisted)
-		servers, serversExisted := ensureNestedMap(settingsObj, "mcpServers")
 		recordExistenceOnce(&st, "mcp_servers_object", serversExisted)
 		backupJSONMCPEntry(&st, servers, opts.PriorState != nil && opts.PriorState.MCPInstalled)
 		servers["babel"] = mcpServerEntry(ctx.babelCommand())
 		settingsObj["mcpServers"] = servers
 		if err := writeJSONObjectFileAtomic(settingsPath, settingsObj, 0600); err != nil {
+			if wroteEnv {
+				if rbErr := envSnap.restore(); rbErr != nil {
+					return res, fmt.Errorf("%w (rollback %s failed: %v)", err, envPath, rbErr)
+				}
+			}
 			return res, err
 		}
 		st.MCPInstalled = true
@@ -1619,9 +1694,10 @@ func (t *shellTarget) Install(ctx installContext, opts installOpts) (targetActio
 	st.ConfigFiles = []string{rcPath}
 	res.ProxyApplied = true
 	res.ConfigFiles = []string{rcPath}
+	quotedRC := quotePOSIXShellSingle(rcPath)
 	res.Notes = append(res.Notes, cliText(
-		fmt.Sprintf("新终端会自动生效；当前终端请执行: source %s", rcPath),
-		fmt.Sprintf("Applies to new shells automatically; reload current shell with: source %s", rcPath),
+		fmt.Sprintf("新终端会自动生效；当前终端请执行: source %s", quotedRC),
+		fmt.Sprintf("Applies to new shells automatically; reload current shell with: source %s", quotedRC),
 	))
 	res.NewState = &st
 	return res, nil
@@ -1738,7 +1814,10 @@ func (t *cursorTarget) Install(ctx installContext, opts installOpts) (targetActi
 		return res, err
 	}
 	recordExistenceOnce(&st, "mcp_file", fileExisted)
-	servers, serversExisted := ensureNestedMap(obj, "mcpServers")
+	servers, serversExisted, err := ensureNestedMap(obj, "mcpServers")
+	if err != nil {
+		return res, fmt.Errorf("parse %s: %w", mcpPath, err)
+	}
 	recordExistenceOnce(&st, "mcp_servers_object", serversExisted)
 	backupJSONMCPEntry(&st, servers, opts.PriorState != nil && opts.PriorState.MCPInstalled)
 	servers["babel"] = mcpServerEntry(ctx.babelCommand())

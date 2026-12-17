@@ -606,7 +606,7 @@ legacyParse:
 	}
 
 	if *listProfiles {
-		return runCLIListProfiles(*jsonOut, stdout)
+		return runCLIListProfiles(*jsonOut, stdout, stderr)
 	}
 
 	if *proxyStatus {
@@ -824,11 +824,11 @@ legacyParse:
 			if res.Strategy != "" {
 				meta = fmt.Sprintf("%s | %s | %dms", res.Dialect, res.Strategy, res.ElapsedMs)
 			}
-			if res.Stats.CompressionRatio != "" {
-				fmt.Fprintf(stderr, "--- %s [%s]: %s ---\n", cliText("计量", "Metrics"), meta, res.Stats.CompressionRatio)
+			if ratio := formatCLICompileRatio(res); ratio != "" {
+				fmt.Fprintf(stderr, "--- %s [%s]: %s ---\n", cliText("计量", "Metrics"), meta, ratio)
 			}
-			if res.Audit != "" {
-				fmt.Fprintf(stderr, "--- %s: %s ---\n", cliText("门禁", "Gate"), res.Audit)
+			if gate := formatCLICompileGate(res); gate != "" {
+				fmt.Fprintf(stderr, "--- %s: %s ---\n", cliText("门禁", "Gate"), gate)
 			}
 		}
 		return 1
@@ -877,12 +877,79 @@ legacyParse:
 		if res.Strategy != "" {
 			meta = fmt.Sprintf("%s | %s | %dms", res.Dialect, res.Strategy, res.ElapsedMs)
 		}
-		fmt.Fprintf(stderr, "\n--- %s [%s]: %s [Cache: %s] ---\n", cliText("计量", "Metrics"), meta, res.Stats.CompressionRatio, cacheTag)
-		if res.Audit != "" {
-			fmt.Fprintf(stderr, "--- %s: %s ---\n", cliText("门禁", "Gate"), res.Audit)
+		fmt.Fprintf(stderr, "\n--- %s [%s]: %s [Cache: %s] ---\n", cliText("计量", "Metrics"), meta, formatCLICompileRatio(res), cacheTag)
+		if gate := formatCLICompileGate(res); gate != "" {
+			fmt.Fprintf(stderr, "--- %s: %s ---\n", cliText("门禁", "Gate"), gate)
 		}
 	}
 	return 0
+}
+
+func formatCLICompileRatio(res CompileResp) string {
+	if currentCLILocale() != localeEN {
+		return res.Stats.CompressionRatio
+	}
+	if res.Stats.CompressionRatio == "" && res.Stats.OriginalTokens == 0 && res.Stats.CompiledTokens == 0 {
+		return ""
+	}
+	label := "estimated"
+	if res.Stats.MeasurementKind == "exact" {
+		label = "exact: " + firstNonEmpty(res.Stats.MeasurementEncoding, "tiktoken")
+	}
+	direction, percent := "saved ", 0.0
+	if res.Stats.OriginalTokens > 0 {
+		percent = (1.0 - float64(res.Stats.CompiledTokens)/float64(res.Stats.OriginalTokens)) * 100
+	}
+	if percent < 0 {
+		direction, percent = "increased ", -percent
+	}
+	return fmt.Sprintf("Text Tokens (%s) %d->%d (%s%.1f%%)", label, res.Stats.OriginalTokens, res.Stats.CompiledTokens, direction, percent)
+}
+
+func formatCLICompileGate(res CompileResp) string {
+	if currentCLILocale() != localeEN {
+		return res.Audit
+	}
+	if res.Audit == "" && res.Validation.Status == "" {
+		return ""
+	}
+	if res.Strategy == "local_fast" || res.Strategy == "local" || res.Validation.Method == "local_lossless" {
+		return "[PASS] local lossless compaction (<1ms, zero LLM calls)"
+	}
+	method := firstNonEmpty(strings.TrimSpace(res.Validation.Method), "validator")
+	switch strings.ToLower(strings.TrimSpace(res.Validation.Status)) {
+	case "passed":
+		return fmt.Sprintf("[PASS] validation passed (method=%s)", method)
+	case "failed":
+		return fmt.Sprintf("[FAIL] validation failed (method=%s, issues=%d)", method, len(res.Validation.Issues))
+	case "error":
+		return fmt.Sprintf("[ERROR] validation error (method=%s, issues=%d)", method, len(res.Validation.Issues))
+	case "skipped":
+		return fmt.Sprintf("[SKIP] validation skipped (method=%s)", method)
+	default:
+		if strings.HasPrefix(res.Audit, "[PASS]") {
+			return "[PASS] gate passed"
+		}
+		if strings.HasPrefix(res.Audit, "[FAIL]") {
+			return "[FAIL] gate failed"
+		}
+		return "[INFO] gate completed"
+	}
+}
+
+// loadCLIConfigChecked loads the active config file strictly when it exists on disk.
+// When the file does not exist, it returns the default in-memory config with exists=false and err=nil.
+// When the file exists (or is a symlink/directory/unreadable) and cannot be parsed, it returns exists=true and the error.
+func loadCLIConfigChecked() (cfg Config, cfgPath string, exists bool, err error) {
+	cfgPath = configPath()
+	cfg, loadErr := loadConfigFromDiskChecked(cfgPath)
+	if loadErr != nil {
+		if errors.Is(loadErr, os.ErrNotExist) {
+			return cfg, cfgPath, false, nil
+		}
+		return Config{}, cfgPath, true, loadErr
+	}
+	return cfg, cfgPath, true, nil
 }
 
 func writeCLIJSON(w io.Writer, v any) error {
@@ -946,8 +1013,7 @@ func saveCLIConfig(opts cliSaveConfigOpts, stdout, stderr io.Writer) int {
 	p.Name = name
 	updated, err := applyCompilerCredentials(p, opts.baseURL, opts.apiKey)
 	if err != nil {
-		fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("保存失败", "save failed"), err)
-		return 1
+		return writeCLIError(stderr, stdout, opts.jsonOut, fmt.Sprintf("%s: %v", cliText("保存失败", "save failed"), err))
 	}
 	p = updated
 	if opts.model != "" {
@@ -978,8 +1044,7 @@ func saveCLIConfig(opts cliSaveConfigOpts, stdout, stderr io.Writer) int {
 		p.CacheReadDiscount = *opts.cacheReadDiscount
 	}
 	if err := validateProfilePricing(p.CompilerInputUSDPer1M, p.CompilerOutputUSDPer1M, p.ConsumerInputUSDPer1M, p.CacheReadDiscount); err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
+		return writeCLIError(stderr, stdout, opts.jsonOut, err.Error())
 	}
 	upstreamsToValidate := []string{p.UpstreamOpenAI, p.UpstreamAnthropic, p.UpstreamGemini}
 	if opts.upstreamURL != nil {
@@ -988,8 +1053,7 @@ func saveCLIConfig(opts cliSaveConfigOpts, stdout, stderr io.Writer) int {
 	for _, rawUp := range upstreamsToValidate {
 		if rawUp != "" {
 			if err := validateOutboundURL(rawUp); err != nil {
-				fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("协议上游地址无效", "invalid upstream URL"), err)
-				return 1
+				return writeCLIError(stderr, stdout, opts.jsonOut, fmt.Sprintf("%s: %v", cliText("协议上游地址无效", "invalid upstream URL"), err))
 			}
 		}
 	}
@@ -1016,16 +1080,14 @@ func saveCLIConfig(opts cliSaveConfigOpts, stdout, stderr io.Writer) int {
 	}
 	if opts.reasoningEffort != nil {
 		if err := validateReasoningEffort(*opts.reasoningEffort); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
+			return writeCLIError(stderr, stdout, opts.jsonOut, err.Error())
 		}
 		p.ReasoningEffort = normalizeReasoningEffort(*opts.reasoningEffort)
 	}
 	if opts.strategyPreset != nil {
 		trimmedPreset := strings.TrimSpace(*opts.strategyPreset)
 		if err := validateStrategyPreset(trimmedPreset); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
+			return writeCLIError(stderr, stdout, opts.jsonOut, err.Error())
 		}
 		if trimmedPreset == "" {
 			p.StrategyPreset = ""
@@ -1034,36 +1096,30 @@ func saveCLIConfig(opts cliSaveConfigOpts, stdout, stderr io.Writer) int {
 		}
 	}
 	if err := validateTokenEncoding(p.TokenEncoding); err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
+		return writeCLIError(stderr, stdout, opts.jsonOut, err.Error())
 	}
 	if err := validateValidationMode(p.ValidationMode); err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
+		return writeCLIError(stderr, stdout, opts.jsonOut, err.Error())
 	}
 	if p.ReaderProfile != "" {
 		if _, exists := cfg.Profiles[p.ReaderProfile]; !exists {
-			fmt.Fprintf(stderr, "%s: %s\n", cliText("阅读器配置方案不存在", "reader profile not found"), p.ReaderProfile)
-			return 1
+			return writeCLIError(stderr, stdout, opts.jsonOut, fmt.Sprintf("%s: %s", cliText("阅读器配置方案不存在", "reader profile not found"), p.ReaderProfile))
 		}
 	}
 	if p.AuditProfile != "" {
 		if _, exists := cfg.Profiles[p.AuditProfile]; !exists {
-			fmt.Fprintf(stderr, "%s: %s\n", cliText("校验配置方案不存在", "audit profile not found"), p.AuditProfile)
-			return 1
+			return writeCLIError(stderr, stdout, opts.jsonOut, fmt.Sprintf("%s: %s", cliText("校验配置方案不存在", "audit profile not found"), p.AuditProfile))
 		}
 	}
 	if p.FallbackProfile != "" {
 		if _, exists := cfg.Profiles[p.FallbackProfile]; !exists {
-			fmt.Fprintf(stderr, "%s: %s\n", cliText("备用编译方案不存在", "fallback profile not found"), p.FallbackProfile)
-			return 1
+			return writeCLIError(stderr, stdout, opts.jsonOut, fmt.Sprintf("%s: %s", cliText("备用编译方案不存在", "fallback profile not found"), p.FallbackProfile))
 		}
 	}
 	cfg.Profiles[name] = p
 	cfg.ActiveProfile = name
 	if err := writeConfigFile(cfg); err != nil {
-		fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("保存失败", "save failed"), err)
-		return 1
+		return writeCLIError(stderr, stdout, opts.jsonOut, fmt.Sprintf("%s: %v", cliText("保存失败", "save failed"), err))
 	}
 	if !opts.quiet && !opts.jsonOut {
 		fmt.Fprintf(stderr, cliText("[+] 配置方案 [%s] 已保存至 %s\n", "[+] Profile [%s] saved to %s\n"), name, configPath())
@@ -1162,8 +1218,8 @@ func runCLIValidateCandidate(orig, candidatePath string, req CompileReq, jsonOut
 		statusTag = "[ERROR]"
 	}
 	fmt.Fprintf(outW, "%s method=%s elapsed=%dms", statusTag, result.Method, elapsedMs)
-	if statsCarrier.Stats.CompressionRatio != "" {
-		fmt.Fprintf(outW, " | %s", statsCarrier.Stats.CompressionRatio)
+	if ratio := formatCLICompileRatio(statsCarrier); ratio != "" {
+		fmt.Fprintf(outW, " | %s", ratio)
 	}
 	fmt.Fprintln(outW)
 	for _, issue := range result.Issues {
@@ -1219,8 +1275,14 @@ func buildCLIProfileInfo(name string, p Profile, activeName string) cliProfileIn
 	}
 }
 
-func runCLIListProfiles(jsonOut bool, stdout io.Writer) int {
-	cfg := loadConfig()
+func runCLIListProfiles(jsonOut bool, stdout, stderr io.Writer) int {
+	cfg, cfgPath, _, cfgErr := loadCLIConfigChecked()
+	if cfgErr != nil {
+		return writeCLIError(stderr, stdout, jsonOut, fmt.Sprintf(
+			cliText("无法读取或解析配置文件 %s: %v", "failed to load/parse config file %s: %v"),
+			cfgPath, cfgErr,
+		))
+	}
 	names := make([]string, 0, len(cfg.Profiles))
 	for name := range cfg.Profiles {
 		names = append(names, name)
@@ -1234,12 +1296,12 @@ func runCLIListProfiles(jsonOut bool, stdout io.Writer) int {
 	if jsonOut {
 		_ = writeCLIJSON(stdout, map[string]any{
 			"active_profile": cfg.ActiveProfile,
-			"config_path":    configPath(),
+			"config_path":    cfgPath,
 			"profiles":       items,
 		})
 		return 0
 	}
-	fmt.Fprintf(stdout, cliText("配置文件: %s (当前激活: %s)\n", "Config file: %s (active: %s)\n"), configPath(), cfg.ActiveProfile)
+	fmt.Fprintf(stdout, cliText("配置文件: %s (当前激活: %s)\n", "Config file: %s (active: %s)\n"), cfgPath, cfg.ActiveProfile)
 	for _, it := range items {
 		marker := " "
 		if it.Active {
@@ -2303,6 +2365,9 @@ func runCLIConfig(args []string, stdout, stderr io.Writer) int {
 	case "domains":
 		return runCLIConfigDomains(args[1:], stdout, stderr)
 	default:
+		if strings.HasPrefix(args[0], "-") {
+			return runCLIConfigShow(args, stdout, stderr)
+		}
 		fmt.Fprintf(stderr, "[Error] %s: %q (%s: show | path | set | profiles | domains)\n",
 			cliText("未知 config 子命令", "unknown config subcommand"),
 			args[0],
@@ -2356,10 +2421,16 @@ func runCLIConfigShow(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("babel config show 不接受额外参数", "babel config show accepts no positional arguments"), fs.Args())
+		writeCLIError(stderr, stdout, *jsonOut, fmt.Sprintf("%s: %v", cliText("babel config show 不接受额外参数", "babel config show accepts no positional arguments"), fs.Args()))
 		return 2
 	}
-	cfg := loadConfig()
+	cfg, cfgPath, exists, cfgErr := loadCLIConfigChecked()
+	if cfgErr != nil {
+		return writeCLIError(stderr, stdout, *jsonOut, fmt.Sprintf(
+			cliText("无法读取或解析配置文件 %s: %v", "failed to load/parse config file %s: %v"),
+			cfgPath, cfgErr,
+		))
+	}
 	target := strings.TrimSpace(*profileName)
 	if target != "" {
 		if _, ok := cfg.Profiles[target]; !ok {
@@ -2368,9 +2439,6 @@ func runCLIConfigShow(args []string, stdout, stderr io.Writer) int {
 	}
 	p := getActiveProfile(cfg, target)
 	info := buildCLIProfileInfo(p.Name, p, cfg.ActiveProfile)
-	cfgPath := configPath()
-	fi, statErr := os.Stat(cfgPath)
-	exists := statErr == nil && !fi.IsDir()
 
 	if *jsonOut {
 		_ = writeCLIJSON(stdout, map[string]any{
@@ -2441,7 +2509,7 @@ func runCLIConfigSet(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("babel config set 不接受位置参数", "babel config set does not accept positional arguments"), fs.Args())
+		writeCLIError(stderr, stdout, *jsonOut, fmt.Sprintf("%s: %v", cliText("babel config set 不接受位置参数", "babel config set does not accept positional arguments"), fs.Args()))
 		return 2
 	}
 
@@ -2505,7 +2573,7 @@ func runCLIConfigSet(args []string, stdout, stderr io.Writer) int {
 		}
 	})
 	if !mutated {
-		fmt.Fprintln(stderr, "[Error] "+cliText("babel config set 至少需要一个配置项参数（例如 --model、--preset 或 --upstream-anthropic）", "babel config set requires at least one setting flag (e.g. --model, --preset, or --upstream-anthropic)"))
+		writeCLIError(stderr, stdout, *jsonOut, cliText("babel config set 至少需要一个配置项参数（例如 --model、--preset 或 --upstream-anthropic）", "babel config set requires at least one setting flag (e.g. --model, --preset, or --upstream-anthropic)"))
 		return 2
 	}
 	code := saveCLIConfig(opts, stdout, stderr)
@@ -2534,7 +2602,7 @@ func runCLIConfigProfiles(args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
-	return runCLIListProfiles(*jsonOut, stdout)
+	return runCLIListProfiles(*jsonOut, stdout, stderr)
 }
 
 func runCLIConfigDomains(args []string, stdout, stderr io.Writer) int {
@@ -2574,6 +2642,9 @@ func runCLICache(args []string, stdout, stderr io.Writer) int {
 	case "clear":
 		return runCLICacheClear(args[1:], stdout, stderr)
 	default:
+		if strings.HasPrefix(args[0], "-") {
+			return runCLICacheStats(args, stdout, stderr)
+		}
 		fmt.Fprintf(stderr, "[Error] %s: %q (%s: stats | clear)\n",
 			cliText("未知 cache 子命令", "unknown cache subcommand"),
 			args[0],

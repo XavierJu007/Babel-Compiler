@@ -27,7 +27,9 @@ cleanup() {
   fi
 }
 
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'trap - EXIT; cleanup; exit 130' INT
+trap 'trap - EXIT; cleanup; exit 143' TERM
 
 usage() {
   cat <<'EOF'
@@ -337,6 +339,58 @@ canon_dir() {
   fi
 }
 
+resolve_file_canon() {
+  _rfc_path="$1"
+  _rfc_depth=0
+  while [ -L "$_rfc_path" ] && [ "$_rfc_depth" -lt 16 ] && command -v readlink >/dev/null 2>&1; do
+    _rfc_target="$(readlink "$_rfc_path" 2>/dev/null || true)"
+    if [ -z "$_rfc_target" ]; then
+      break
+    fi
+    case "$_rfc_target" in
+      /*)
+        _rfc_path="$_rfc_target"
+        ;;
+      *)
+        _rfc_dir="$(dirname "$_rfc_path")"
+        _rfc_path="${_rfc_dir%/}/${_rfc_target}"
+        ;;
+    esac
+    _rfc_depth=$((_rfc_depth + 1))
+  done
+  _rfc_dir="$(canon_dir "$(dirname "$_rfc_path")")"
+  _rfc_base="$(basename "$_rfc_path")"
+  if [ "$_rfc_dir" = "/" ]; then
+    printf '/%s\n' "$_rfc_base"
+  else
+    printf '%s/%s\n' "$_rfc_dir" "$_rfc_base"
+  fi
+}
+
+quote_sh_single() {
+  _qs_val="$1"
+  _qs_sq="'"
+  printf "'"
+  while :; do
+    case "$_qs_val" in
+      *"$_qs_sq"*)
+        printf '%s' "${_qs_val%%$_qs_sq*}"
+        printf '%s' "'\\''"
+        _qs_val="${_qs_val#*$_qs_sq}"
+        ;;
+      *)
+        printf '%s' "$_qs_val"
+        printf "'"
+        break
+        ;;
+    esac
+  done
+}
+
+quote_fish_single() {
+  printf "'%s'" "$(printf '%s\n' "$1" | sed -e 's/\\/\\\\/g' -e "s/'/\\\\'/g")"
+}
+
 # Resolve target version
 if [ -n "$VERSION" ]; then
   case "$VERSION" in
@@ -434,6 +488,11 @@ ok "Installed ${INSTALLED_VERSION} -> ${BIN_DIR}/babel"
 
 # Single-pass PATH & shadow detector
 BIN_DIR_CANON="$(canon_dir "$BIN_DIR")"
+if [ "$BIN_DIR_CANON" = "/" ]; then
+  TARGET_BIN_CANON="/babel"
+else
+  TARGET_BIN_CANON="${BIN_DIR_CANON}/babel"
+fi
 BIN_DIR_IN_PATH=0
 SHADOW_BIN=""
 PATH_REST="${PATH:-}"
@@ -462,8 +521,8 @@ while [ -n "$PATH_REST" ]; do
     if [ -f "$CANDIDATE" ] && [ -x "$CANDIDATE" ]; then
       IS_SAME_LINK=0
       if [ -L "$CANDIDATE" ] && command -v readlink >/dev/null 2>&1; then
-        LINK_TARGET="$(readlink "$CANDIDATE" 2>/dev/null || true)"
-        if [ "$LINK_TARGET" = "${BIN_DIR}/babel" ] || [ "$LINK_TARGET" = "${BIN_DIR_CANON}/babel" ]; then
+        CANDIDATE_CANON="$(resolve_file_canon "$CANDIDATE")"
+        if [ "$CANDIDATE_CANON" = "$TARGET_BIN_CANON" ]; then
           IS_SAME_LINK=1
         fi
       fi
@@ -474,34 +533,40 @@ while [ -n "$PATH_REST" ]; do
   fi
 done
 
+QUOTED_BIN_DIR="$(quote_sh_single "$BIN_DIR")"
 SHELL_NAME="$(basename "${SHELL:-sh}")"
 case "$SHELL_NAME" in
   zsh)
     PROFILE_FILE="~/.zshrc"
-    EXPORT_CMD="export PATH=\"${BIN_DIR}:\$PATH\""
+    EXPORT_CMD="export PATH=${QUOTED_BIN_DIR}:\"\$PATH\""
     REHASH_CMD="rehash"
     ;;
   bash)
     PROFILE_FILE="~/.bashrc"
-    EXPORT_CMD="export PATH=\"${BIN_DIR}:\$PATH\""
+    EXPORT_CMD="export PATH=${QUOTED_BIN_DIR}:\"\$PATH\""
     REHASH_CMD="hash -r"
     ;;
   fish)
     PROFILE_FILE="~/.config/fish/config.fish"
-    EXPORT_CMD="fish_add_path \"${BIN_DIR}\""
+    EXPORT_CMD="fish_add_path $(quote_fish_single "$BIN_DIR")"
     REHASH_CMD="exec fish"
     ;;
   *)
     PROFILE_FILE="~/.profile"
-    EXPORT_CMD="export PATH=\"${BIN_DIR}:\$PATH\""
+    EXPORT_CMD="export PATH=${QUOTED_BIN_DIR}:\"\$PATH\""
     REHASH_CMD="hash -r"
     ;;
 esac
 
 if [ "$BIN_DIR_IN_PATH" -eq 0 ]; then
+  if [ "$SHELL_NAME" = "fish" ]; then
+    ADD_LINE_ARG="$(quote_fish_single "$EXPORT_CMD")"
+  else
+    ADD_LINE_ARG="$(quote_sh_single "$EXPORT_CMD")"
+  fi
   warn "${BIN_DIR} is not on your PATH."
   printf '  Add it to %s:\n' "$PROFILE_FILE" >&2
-  printf '    echo '\''%s'\'' >> %s\n' "$EXPORT_CMD" "$PROFILE_FILE" >&2
+  printf '    printf '\''%%s\\n'\'' %s >> %s\n' "$ADD_LINE_ARG" "$PROFILE_FILE" >&2
   printf '  Then restart your shell (or run: %s)\n' "$EXPORT_CMD" >&2
 fi
 

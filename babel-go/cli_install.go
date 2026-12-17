@@ -1046,7 +1046,7 @@ func runUninstallCommand(args []string, stdin io.Reader, stdout, stderr io.Write
 			}
 		case "standalone":
 			if runtime.GOOS == "windows" {
-				removeHint := fmt.Sprintf(`Remove-Item -Force %q`, resolved)
+				removeHint := fmt.Sprintf(`Remove-Item -Force -LiteralPath %s`, quotePowerShellSingle(resolved))
 				binReport = &cliBinaryRemovalReport{Status: "manual_required", Path: resolved, Hint: removeHint}
 				if !*jsonOut {
 					ui.Info(fmt.Sprintf(
@@ -1075,13 +1075,14 @@ func runUninstallCommand(args []string, stdin io.Reader, stdout, stderr io.Write
 						}
 					}
 				} else {
+					rmHint := fmt.Sprintf("rm %s", quotePOSIXShellSingle(resolved))
 					binReport = &cliBinaryRemovalReport{
 						Status: "kept",
 						Path:   resolved,
-						Hint:   fmt.Sprintf("rm %s", resolved),
+						Hint:   rmHint,
 					}
 					if !*jsonOut {
-						ui.Info(fmt.Sprintf(cliText("已保留 babel 二进制 (%s)；如需删除可执行: rm %s", "Kept babel binary (%s); remove anytime with: rm %s"), resolved, resolved))
+						ui.Info(fmt.Sprintf(cliText("已保留 babel 二进制 (%s)；如需删除可执行: %s", "Kept babel binary (%s); remove anytime with: %s"), resolved, rmHint))
 					}
 				}
 			}

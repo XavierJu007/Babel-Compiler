@@ -514,11 +514,14 @@ WantedBy=default.target
 		// Prepend UTF-8 BOM so Windows PowerShell 5.1 parses non-ASCII paths cleanly.
 		psScript := fmt.Sprintf("\xef\xbb\xbf# Babel Compiler user-level proxy launcher (%s)\n& %s %s\n",
 			listenAddr, quotePowerShellSingle(binPath), strings.Join(argExprs, " "))
+		// Use a PowerShell-native Register-ScheduledTask command with single-quoted literals
+		// so spaces, quotes, $, and %VAR% in scriptPath are never mangled or expanded.
+		psFileArg := `'-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + (` + quotePowerShellSingle(scriptPath) + ` -replace '"','\"') + '"'`
 		return serviceSpec{
 			unitPath:    scriptPath,
 			content:     psScript,
-			enableHint:  fmt.Sprintf(`schtasks /Create /TN "BabelProxy" /SC ONLOGON /RL LIMITED /TR "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"%s\"" /F`, scriptPath),
-			disableHint: `schtasks /Delete /TN "BabelProxy" /F`,
+			enableHint:  fmt.Sprintf(`Register-ScheduledTask -TaskName 'BabelProxy' -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument (%s)) -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME) -Force`, psFileArg),
+			disableHint: `Unregister-ScheduledTask -TaskName 'BabelProxy' -Confirm:$false`,
 		}, nil
 
 	default:

@@ -20,7 +20,10 @@ func compileCLISingleRequestWithRecovery(compileReq CompileReq, quiet, jsonOut b
 		var validationErr *ValidationError
 		if errors.As(err, &validationErr) && validationErr.Validation.Status == "failed" {
 			if !quiet && !jsonOut {
-				fmt.Fprintln(stderr, "[提示] 缓存候选未通过严格门禁，正在跳过旧缓存重新编译...")
+				fmt.Fprintln(stderr, cliText(
+					"[提示] 缓存候选未通过严格门禁，正在跳过旧缓存重新编译...",
+					"[Hint] Cached candidate failed strict gate; bypassing cache and recompiling...",
+				))
 			}
 			retryReq := compileReq
 			retryReq.NoCache = true
@@ -112,7 +115,7 @@ const (
 func expandCLIGlob(pattern string) ([]globMatch, error) {
 	slashPat := strings.TrimSpace(filepath.ToSlash(pattern))
 	if slashPat == "" {
-		return nil, fmt.Errorf("-glob 模式不能为空")
+		return nil, fmt.Errorf("%s", cliText("-glob 模式不能为空", "-glob pattern must not be empty"))
 	}
 	baseDir := globBaseDir(pattern)
 	if info, err := os.Lstat(baseDir); err != nil {
@@ -121,10 +124,10 @@ func expandCLIGlob(pattern string) ([]globMatch, error) {
 		}
 		return nil, err
 	} else if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("-glob 不允许直接跟随符号链接路径: %s", baseDir)
+		return nil, fmt.Errorf(cliText("-glob 不允许直接跟随符号链接路径: %s", "-glob refuses to follow symlink path: %s"), baseDir)
 	} else if !info.IsDir() {
 		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("-glob 仅允许读取常规文件: %s", baseDir)
+			return nil, fmt.Errorf(cliText("-glob 仅允许读取常规文件: %s", "-glob only allows reading regular files: %s"), baseDir)
 		}
 		return []globMatch{{fullPath: baseDir, relPath: filepath.Base(baseDir)}}, nil
 	}
@@ -159,7 +162,7 @@ func expandCLIGlob(pattern string) ([]globMatch, error) {
 		relSlash := filepath.ToSlash(rel)
 		if matchGlobSegments(patSegs, strings.Split(relSlash, "/")) {
 			if len(matches) >= maxCLIGlobFiles {
-				return fmt.Errorf("-glob 匹配文件数超过上限 (%d)", maxCLIGlobFiles)
+				return fmt.Errorf(cliText("-glob 匹配文件数超过上限 (%d)", "-glob matched files exceed limit (%d)"), maxCLIGlobFiles)
 			}
 			matches = append(matches, globMatch{fullPath: p, relPath: rel})
 		}
@@ -195,7 +198,7 @@ func isPathWithinDir(root, candidate string) bool {
 
 func resolveContainedOutputPath(outDir, relPath string) (string, error) {
 	if filepath.IsAbs(relPath) {
-		return "", fmt.Errorf("输出相对路径非法: %s", relPath)
+		return "", fmt.Errorf(cliText("输出相对路径非法: %s", "invalid relative output path: %s"), relPath)
 	}
 	absOut, err := filepath.Abs(outDir)
 	if err != nil {
@@ -207,13 +210,13 @@ func resolveContainedOutputPath(outDir, relPath string) (string, error) {
 		return "", err
 	}
 	if relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) || filepath.IsAbs(relCheck) {
-		return "", fmt.Errorf("输出路径超出目标目录范围: %s", relPath)
+		return "", fmt.Errorf(cliText("输出路径超出目标目录范围: %s", "output path escapes target directory: %s"), relPath)
 	}
 	// Resolve symlinks top-down from outDir to dest's parent so symlinked
 	// subdirectories inside outDir cannot escape outDir, while allowing outDir
 	// and new subdirectories to be created on first write.
 	if info, statErr := os.Lstat(absOut); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("输出根目录不允许符号链接: %s", absOut)
+		return "", fmt.Errorf(cliText("输出根目录不允许符号链接: %s", "output root directory must not be a symlink: %s"), absOut)
 	}
 	resolvedOut := absOut
 	if evalOut, evalErr := filepath.EvalSymlinks(absOut); evalErr == nil {
@@ -235,15 +238,15 @@ func resolveContainedOutputPath(outDir, relPath string) (string, error) {
 				return "", statErr
 			}
 			if info.Mode()&os.ModeSymlink != 0 {
-				return "", fmt.Errorf("输出父目录不允许符号链接: %s", cur)
+				return "", fmt.Errorf(cliText("输出父目录不允许符号链接: %s", "output parent directory must not be a symlink: %s"), cur)
 			}
 			if evalDir, evalErr := filepath.EvalSymlinks(cur); evalErr == nil && !isPathWithinDir(resolvedOut, evalDir) {
-				return "", fmt.Errorf("输出目录解析后超出目标目录范围: %s", relPath)
+				return "", fmt.Errorf(cliText("输出目录解析后超出目标目录范围: %s", "resolved output directory escapes target directory: %s"), relPath)
 			}
 		}
 	}
 	if info, statErr := os.Lstat(dest); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("输出目标不允许覆盖符号链接: %s", relPath)
+		return "", fmt.Errorf(cliText("输出目标不允许覆盖符号链接: %s", "refusing to overwrite symlink output target: %s"), relPath)
 	}
 	return dest, nil
 }
@@ -254,7 +257,7 @@ func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
 		return nil, err
 	}
 	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("仅允许读取常规文件: %s", path)
+		return nil, fmt.Errorf(cliText("仅允许读取常规文件: %s", "only regular files may be read: %s"), path)
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -266,17 +269,17 @@ func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
 		return nil, err
 	}
 	if !finfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("仅允许读取常规文件: %s", path)
+		return nil, fmt.Errorf(cliText("仅允许读取常规文件: %s", "only regular files may be read: %s"), path)
 	}
 	if finfo.Size() > maxBytes {
-		return nil, fmt.Errorf("输入文件超过单文件大小上限 (%d 字节): %s", maxBytes, path)
+		return nil, fmt.Errorf(cliText("输入文件超过单文件大小上限 (%d 字节): %s", "input file exceeds size limit (%d bytes): %s"), maxBytes, path)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("输入文件超过单文件大小上限 (%d 字节): %s", maxBytes, path)
+		return nil, fmt.Errorf(cliText("输入文件超过单文件大小上限 (%d 字节): %s", "input file exceeds size limit (%d bytes): %s"), maxBytes, path)
 	}
 	return data, nil
 }
@@ -284,14 +287,14 @@ func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
 func runCLIGlobBatch(pattern, outDir string, baseReq CompileReq, quiet, jsonOut bool, stdout, stderr io.Writer) int {
 	outDir = strings.TrimSpace(outDir)
 	if outDir == "" {
-		return writeCLIError(stderr, stdout, jsonOut, "-glob 批量模式必须配合 -out-dir 指定输出目录")
+		return writeCLIError(stderr, stdout, jsonOut, cliText("-glob 批量模式必须配合 -out-dir 指定输出目录", "-glob batch mode requires -out-dir to specify output directory"))
 	}
 	matches, err := expandCLIGlob(pattern)
 	if err != nil {
-		return writeCLIError(stderr, stdout, jsonOut, fmt.Sprintf("解析 -glob 失败: %v", err))
+		return writeCLIError(stderr, stdout, jsonOut, fmt.Sprintf(cliText("解析 -glob 失败: %v", "failed to expand -glob: %v"), err))
 	}
 	if len(matches) == 0 {
-		return writeCLIError(stderr, stdout, jsonOut, fmt.Sprintf("未匹配到任何文件: %s", pattern))
+		return writeCLIError(stderr, stdout, jsonOut, fmt.Sprintf(cliText("未匹配到任何文件: %s", "no files matched pattern: %s"), pattern))
 	}
 
 	results := make([]cliBatchFileResult, 0, len(matches))
@@ -359,8 +362,10 @@ func runCLIGlobBatch(pattern, outDir string, baseReq CompileReq, quiet, jsonOut 
 			}
 		}
 		if !quiet {
-			fmt.Fprintf(stderr, "\n--- 批量完成: 成功 %d/%d | Token %d→%d (净省 %d) ---\n",
-				succeeded, len(matches), totalOrigTok, totalCompTok, totalSaved)
+			fmt.Fprintf(stderr, cliText(
+				"\n--- 批量完成: 成功 %d/%d | Token %d→%d (净省 %d) ---\n",
+				"\n--- Batch complete: %d/%d succeeded | Tokens %d->%d (net saved %d) ---\n",
+			), succeeded, len(matches), totalOrigTok, totalCompTok, totalSaved)
 		}
 	}
 	if failed > 0 {
