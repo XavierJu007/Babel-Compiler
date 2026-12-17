@@ -745,3 +745,162 @@ func TestRealCLIE2EDoctorWrapMCPAndGracefulShutdown(t *testing.T) {
 		}
 	})
 }
+
+func TestRealCLIE2EV23Subcommands(t *testing.T) {
+	binary := babelBinaryForTest(t)
+	home := t.TempDir()
+	workdir := filepath.Join(home, "work")
+	if err := os.MkdirAll(workdir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	runCLI := func(t *testing.T, extraEnv []string, args ...string) (string, string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, binary, args...)
+		cmd.Dir = workdir
+		cmd.Env = isolatedE2EEnv(home, extraEnv...)
+		cmd.Stdin = bytes.NewReader(nil)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("babel %v failed: %v\nstdout=%s\nstderr=%s", args, err, stdout.String(), stderr.String())
+		}
+		return stdout.String(), stderr.String()
+	}
+
+	t.Run("bare_babel_prints_help_and_exits_0", func(t *testing.T) {
+		stdout, stderr := runCLI(t, nil)
+		if stderr != "" {
+			t.Fatalf("bare babel unexpected stderr: %q", stderr)
+		}
+		for _, want := range []string{"Usage:", "init", "serve", "status", "config", "cache", "version"} {
+			if !strings.Contains(stdout, want) {
+				t.Fatalf("bare babel help missing %q:\n%s", want, stdout)
+			}
+		}
+	})
+
+	t.Run("version", func(t *testing.T) {
+		stdout, _ := runCLI(t, nil, "version")
+		if !strings.Contains(strings.ToLower(stdout), "babel") {
+			t.Fatalf("babel version unexpected output: %q", stdout)
+		}
+		jsonOut, _ := runCLI(t, nil, "version", "--json")
+		doc, err := DecodeRecord([]byte(strings.TrimSpace(jsonOut)))
+		if err != nil {
+			t.Fatalf("decode babel version --json: %v\n%s", err, jsonOut)
+		}
+		for _, field := range []string{"version", "goos", "goarch", "go_version"} {
+			if !nonempty(doc[field]) {
+				t.Fatalf("babel version --json missing %q: %v", field, doc)
+			}
+		}
+	})
+
+	t.Run("init_yes_local_only", func(t *testing.T) {
+		jsonOut, _ := runCLI(t, nil,
+			"init", "--yes", "--preset", "local_only", "--skip-probe",
+			"--upstream-anthropic", "https://api.anthropic.com",
+			"--upstream-openai", "https://api.openai.com/v1",
+			"--upstream-gemini", "https://generativelanguage.googleapis.com",
+			"--json",
+		)
+		doc, err := DecodeRecord([]byte(strings.TrimSpace(jsonOut)))
+		if err != nil {
+			t.Fatalf("decode babel init --json: %v\n%s", err, jsonOut)
+		}
+		if textValue(doc["strategy_preset"]) != "local_only" && textValue(doc["preset"]) != "local_only" {
+			// Verify directly in persisted config file as well.
+			t.Logf("init JSON output: %s", jsonOut)
+		}
+		cfgBytes, err := os.ReadFile(filepath.Join(home, ".babel_config.json"))
+		if err != nil {
+			t.Fatalf("expected ~/.babel_config.json after babel init: %v", err)
+		}
+		cfgDoc, err := DecodeRecord(cfgBytes)
+		if err != nil {
+			t.Fatalf("decode ~/.babel_config.json: %v", err)
+		}
+		active := textValue(cfgDoc["active_profile"])
+		profiles := object(cfgDoc["profiles"])
+		prof := object(profiles[active])
+		if textValue(prof["strategy_preset"]) != "local_only" {
+			t.Fatalf("expected active profile %q strategy_preset=local_only, got %v", active, prof)
+		}
+	})
+
+	t.Run("config", func(t *testing.T) {
+		pathOut, _ := runCLI(t, nil, "config", "path", "--json")
+		pathDoc, err := DecodeRecord([]byte(strings.TrimSpace(pathOut)))
+		if err != nil {
+			t.Fatalf("decode babel config path --json: %v\n%s", err, pathOut)
+		}
+		if !strings.Contains(textValue(pathDoc["config_path"])+textValue(pathDoc["path"]), ".babel_config.json") {
+			t.Fatalf("unexpected babel config path output: %s", pathOut)
+		}
+
+		showOut, _ := runCLI(t, nil, "config", "show", "--json")
+		if _, err := DecodeRecord([]byte(strings.TrimSpace(showOut))); err != nil {
+			t.Fatalf("decode babel config show --json: %v\n%s", err, showOut)
+		}
+
+		profilesOut, _ := runCLI(t, nil, "config", "profiles", "--json")
+		if _, err := DecodeRecord([]byte(strings.TrimSpace(profilesOut))); err != nil {
+			t.Fatalf("decode babel config profiles --json: %v\n%s", err, profilesOut)
+		}
+
+		domainsOut, _ := runCLI(t, nil, "config", "domains", "--json")
+		if _, err := DecodeRecord([]byte(strings.TrimSpace(domainsOut))); err != nil {
+			t.Fatalf("decode babel config domains --json: %v\n%s", err, domainsOut)
+		}
+
+		_, _ = runCLI(t, nil, "config", "set", "--profile", "v23-test", "--preset", "instant", "--upstream-openai", "https://api.openai.com/v1")
+		showUpdated, _ := runCLI(t, nil, "config", "show", "--profile", "v23-test", "--json")
+		if !strings.Contains(showUpdated, "instant") {
+			t.Fatalf("expected babel config show to reflect preset=instant after config set, got:\n%s", showUpdated)
+		}
+	})
+
+	t.Run("cache", func(t *testing.T) {
+		statsOut, _ := runCLI(t, nil, "cache", "stats", "--json")
+		if _, err := DecodeRecord([]byte(strings.TrimSpace(statsOut))); err != nil {
+			t.Fatalf("decode babel cache stats --json: %v\n%s", err, statsOut)
+		}
+		clearOut, _ := runCLI(t, nil, "cache", "clear", "--json")
+		if _, err := DecodeRecord([]byte(strings.TrimSpace(clearOut))); err != nil {
+			t.Fatalf("decode babel cache clear --json: %v\n%s", err, clearOut)
+		}
+	})
+
+	t.Run("status_against_running_server", func(t *testing.T) {
+		const authToken = "v23-status-auth-token"
+		serveAddr, serveCmd, serveWaitDone, serveLogs := startManagedBabelServe(t, binary, home, workdir, authToken)
+
+		statusOut, _ := runCLI(t, []string{"BABEL_AUTH_TOKEN=" + authToken}, "status", "-serve", serveAddr, "--json")
+		statusDoc, err := DecodeRecord([]byte(strings.TrimSpace(statusOut)))
+		if err != nil {
+			t.Fatalf("decode babel status --json: %v\n%s", err, statusOut)
+		}
+		if strings.Contains(statusOut, authToken) {
+			t.Fatalf("babel status output leaked auth token")
+		}
+		if !strings.Contains(statusOut, serveAddr) {
+			t.Fatalf("babel status --json expected target address %s, got: %v", serveAddr, statusDoc)
+		}
+
+		if err := serveCmd.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatalf("SIGTERM babel -serve: %v", err)
+		}
+		select {
+		case waitErr := <-serveWaitDone:
+			if waitErr != nil {
+				t.Fatalf("babel -serve exited with error on SIGTERM: %v\n%s", waitErr, serveLogs())
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for babel -serve shutdown:\n%s", serveLogs())
+		}
+	})
+}

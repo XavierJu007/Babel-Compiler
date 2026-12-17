@@ -694,3 +694,48 @@ func TestRunLiveAndPipelineReuseKeepAliveTransport(t *testing.T) {
 		})
 	}
 }
+
+func TestRequestJSONWithClientAttachesBabelAuthTokenWithoutAuthorization(t *testing.T) {
+	const wantToken = "s8-eval-admin-token"
+	var gotAuthHeader, gotBabelToken string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuthHeader = r.Header.Get("Authorization")
+		gotBabelToken = r.Header.Get("X-Babel-Auth-Token")
+		readRunnerRequest(t, r)
+		if want := os.Getenv("BABEL_AUTH_TOKEN"); strings.TrimSpace(want) != "" && gotBabelToken != strings.TrimSpace(want) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_ = writeRecord(w, Record{"compiled": "short", "strategy": "local", "stats": runnerStats()})
+	}))
+	defer srv.Close()
+
+	t.Run("with_token", func(t *testing.T) {
+		t.Setenv("BABEL_AUTH_TOKEN", "  "+wantToken+"  ")
+		gotAuthHeader, gotBabelToken = "", ""
+		path := filepath.Join(t.TempDir(), "auth-compile.jsonl")
+		code, _, stderr := invokeRunner(t, liveArgs(srv.URL, "compile", path, 1)...)
+		if code != 0 || stderr != "" {
+			t.Fatalf("compile with BABEL_AUTH_TOKEN failed: code=%d stderr=%s", code, stderr)
+		}
+		if gotBabelToken != wantToken {
+			t.Fatalf("X-Babel-Auth-Token = %q, want %q", gotBabelToken, wantToken)
+		}
+		if gotAuthHeader != "" {
+			t.Fatalf("Authorization header must remain empty, got %q", gotAuthHeader)
+		}
+	})
+
+	t.Run("without_token", func(t *testing.T) {
+		t.Setenv("BABEL_AUTH_TOKEN", "")
+		gotAuthHeader, gotBabelToken = "", ""
+		path := filepath.Join(t.TempDir(), "noauth-compile.jsonl")
+		code, _, stderr := invokeRunner(t, liveArgs(srv.URL, "compile", path, 1)...)
+		if code != 0 || stderr != "" {
+			t.Fatalf("compile without BABEL_AUTH_TOKEN failed: code=%d stderr=%s", code, stderr)
+		}
+		if gotBabelToken != "" || gotAuthHeader != "" {
+			t.Fatalf("expected no auth headers when BABEL_AUTH_TOKEN is empty, got token=%q auth=%q", gotBabelToken, gotAuthHeader)
+		}
+	})
+}

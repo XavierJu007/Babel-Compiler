@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -661,5 +663,100 @@ func TestParityReportNegativeSavingsFormattingAndSkipErrorPassExclusion(t *testi
 	}
 	if !strings.Contains(markup, "-5 tok (+5.00% | 100 → 105 tok)") {
 		t.Fatalf("expected signed expansion formatting \"-5 tok (+5.00%% | 100 → 105 tok)\" in HTML")
+	}
+}
+
+func TestValidateRunAndLegacySummaryProduceZeroFalsePositiveWarnings(t *testing.T) {
+	// 1) Fresh --live validate run -> report.html must have ZERO warnings.
+	callIdx := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/validate" {
+			http.NotFound(w, r)
+			return
+		}
+		callIdx++
+		status := "failed"
+		if callIdx%3 == 1 {
+			status = "passed"
+		}
+		_ = writeRecord(w, runnerReceipt(status))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	runPath := filepath.Join(dir, "validate-run.jsonl")
+	code, _, stderr := invokeRunner(t,
+		"--live", "validate",
+		"--endpoint", srv.URL,
+		"--profile", "validator-prof",
+		"--limit", "1",
+		"--max-requests", "3",
+		"--output", runPath,
+	)
+	if code != 0 || stderr != "" {
+		t.Fatalf("live validate failed: code=%d stderr=%s", code, stderr)
+	}
+
+	run, err := loadReport(runPath)
+	if err != nil {
+		t.Fatalf("loadReport on fresh validate run: %v", err)
+	}
+	if len(run.warnings) != 0 {
+		t.Fatalf("expected 0 warnings on clean validate run, got: %v", run.warnings)
+	}
+	htmlPath := filepath.Join(dir, "report.html")
+	var outBuf, errBuf bytes.Buffer
+	if repCode := RunCLI([]string{"report", runPath, "--output", htmlPath}, &outBuf, &errBuf); repCode != 0 {
+		t.Fatalf("babel-eval report failed: code=%d stderr=%s", repCode, errBuf.String())
+	}
+	htmlRaw, err := os.ReadFile(htmlPath)
+	if err != nil {
+		t.Fatalf("read report.html: %v", err)
+	}
+	htmlStr := string(htmlRaw)
+	if strings.Contains(htmlStr, "存在记录警示") || strings.Contains(htmlStr, "原始汇总与复核后的观察不一致") || strings.Contains(htmlStr, `<div class="warning">`) {
+		t.Fatalf("fresh validate report.html unexpectedly contained false-positive warning")
+	}
+
+	// 2) Legacy validate JSONL (missing_draft_label omitted in summary, missing == 0) stays warning-free.
+	row := reportTestObservation("validate", "legacy-1", "passed", nil)
+	legacySummary := Record{
+		"draft_label_confusion_matrix": Record{
+			"draft_valid":   Record{"passed": int64(1), "failed": int64(0)},
+			"draft_invalid": Record{"passed": int64(0), "failed": int64(0)},
+		},
+		"draft_label_agreement":             1.0,
+		"draft_label_agreement_denominator": int64(1),
+		"excluded_from_agreement":           Record{"error": int64(0), "unknown": int64(0)},
+		"latency":                           summarizeObservationLatency([]Record{row}, "validate"),
+	}
+	legacyRun, _, _ := reportTestRender(t, reportTestRecords("validate", []Record{row}, true, legacySummary), "legacy.jsonl")
+	if len(legacyRun.warnings) != 0 {
+		t.Fatalf("expected 0 warnings on clean legacy validate JSONL, got: %v", legacyRun.warnings)
+	}
+
+	// 3) Legacy validate JSONL where an observation actually lacks draft_expected_validation MUST warn.
+	missingRow := reportTestObservation("validate", "legacy-missing", "passed", nil)
+	delete(missingRow, "draft_expected_validation")
+	missingSummary := Record{
+		"draft_label_confusion_matrix": Record{
+			"draft_valid":   Record{"passed": int64(0), "failed": int64(0)},
+			"draft_invalid": Record{"passed": int64(0), "failed": int64(0)},
+		},
+		"draft_label_agreement":             nil,
+		"draft_label_agreement_denominator": int64(0),
+		"excluded_from_agreement":           Record{"error": int64(0), "unknown": int64(0)},
+		"latency":                           summarizeObservationLatency([]Record{missingRow}, "validate"),
+	}
+	missingRun, _, _ := reportTestRender(t, reportTestRecords("validate", []Record{missingRow}, true, missingSummary), "missing.jsonl")
+	foundExcludedWarn := false
+	for _, w := range missingRun.warnings {
+		if strings.Contains(w, "excluded_from_agreement") {
+			foundExcludedWarn = true
+			break
+		}
+	}
+	if !foundExcludedWarn {
+		t.Fatalf("expected excluded_from_agreement warning when missing_draft_label > 0, got: %v", missingRun.warnings)
 	}
 }

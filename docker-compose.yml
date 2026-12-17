@@ -16,17 +16,25 @@ services:
     volumes:
       - babel-data:/data
     environment:
+      BABEL_SERVE_ADDR: "${BABEL_SERVE_ADDR:-0.0.0.0:8080}"
+      # Optional: explicit upstream URLs per protocol (or configure in the Web UI / babel init):
+      # BABEL_UPSTREAM_OPENAI: "https://api.openai.com/v1"
+      # BABEL_UPSTREAM_ANTHROPIC: "https://api.anthropic.com"
+      # BABEL_UPSTREAM_GEMINI: "https://generativelanguage.googleapis.com"
+      # Optional: shared fallback upstream URL:
+      # BABEL_UPSTREAM_URL: "https://api.openai.com"
       # Optional: allow custom LAN reverse-proxy / mDNS hostnames (comma-separated, no wildcard *)
       # BABEL_ALLOWED_HOSTS: "babel.lan,myserver.local"
       # Optional: require Authorization: Bearer / X-Babel-Auth-Token on /api/* management endpoints:
       # BABEL_AUTH_TOKEN: "${BABEL_AUTH_TOKEN:-}"
+      # Optional: allow per-request X-Upstream-BaseURL overrides when listening on non-loopback:
+      # BABEL_ALLOW_LAN_UPSTREAM_HEADER: "1"
       # Start risk-free by forwarding requests unchanged while measuring ROI:
       # BABEL_PROXY_DRY_RUN: "true"
       # Compiler / auditor configuration (or omit and configure via the Web UI):
       # BABEL_BASE_URL: "https://api.openai.com/v1/chat/completions"
       # BABEL_API_KEY: "${BABEL_API_KEY:-}"
       # BABEL_MODEL: "gpt-4o-mini"
-      # BABEL_UPSTREAM_URL: "https://api.openai.com"
       # Prompt Cache protection (skip rewriting cache_control / prompt_cache_key / cachedContent)
       # is enabled by default; uncomment only if you intentionally want to rewrite cached prefixes:
       # BABEL_PROXY_SKIP_CACHE_CONTROL: "false"

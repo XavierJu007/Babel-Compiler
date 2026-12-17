@@ -2644,3 +2644,16 @@ func BenchmarkTokenCountingO200k(b *testing.B) {
 		}
 	}
 }
+
+func TestBenchmarkCLIRejectsOverflowAndSubNanosecondTimeout(t *testing.T) {
+	for _, bad := range []string{"0", "-1", "NaN", "+Inf", "1e-12", "1e30"} {
+		var stdout, stderr bytes.Buffer
+		code := RunCLI([]string{"benchmark", "--verify-only", "--timeout", bad}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("expected exit 1 for --timeout %s, got code=%d stdout=%s stderr=%s", bad, code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "--timeout") {
+			t.Fatalf("expected --timeout error message for %s, got stderr=%q", bad, stderr.String())
+		}
+	}
+}

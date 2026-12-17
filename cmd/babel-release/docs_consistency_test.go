@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -257,4 +260,197 @@ func TestDocsHaveNoBrokenRelativeLinks(t *testing.T) {
 	if checkedLinks == 0 {
 		t.Fatal("expected to check at least one relative markdown link")
 	}
+}
+
+func TestStartHereMatchesV23CLIBehavior(t *testing.T) {
+	for _, want := range []string{
+		`.\babel.exe init`,
+		`.\babel.exe serve --open`,
+		"./babel init",
+		"./babel serve --open",
+		"Babel.app",
+		"-app",
+		"--help",
+	} {
+		if !strings.Contains(startHere, want) {
+			t.Errorf("START_HERE.txt missing v2.3 quickstart snippet %q", want)
+		}
+	}
+	for _, stale := range []string{
+		"double-click babel.exe",
+		"双击 babel.exe",
+		"run ./babel.",
+		"运行 ./babel。",
+		"8080–8099",
+	} {
+		if strings.Contains(startHere, stale) {
+			t.Errorf("START_HERE.txt still contains stale pre-v2.3 instruction %q", stale)
+		}
+	}
+}
+
+func TestDockerComposeDockerfileAndDockerignoreConsistency(t *testing.T) {
+	t.Run("docker_compose_yml", func(t *testing.T) {
+		compose := readRepoFile(t, "docker-compose.yml")
+		lines := strings.Split(compose, "\n")
+
+		inEnv := false
+		envIndent := -1
+		activeEnvEntries := 0
+		hasServeAddr := false
+		for _, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			indent := len(line) - len(strings.TrimLeft(line, " "))
+			if !inEnv {
+				if trimmed == "environment:" {
+					inEnv = true
+					envIndent = indent
+				}
+				continue
+			}
+			if indent <= envIndent {
+				inEnv = false
+				continue
+			}
+			activeEnvEntries++
+			if strings.HasPrefix(trimmed, "BABEL_SERVE_ADDR:") {
+				hasServeAddr = true
+			}
+		}
+		if activeEnvEntries == 0 {
+			t.Fatal("docker-compose.yml environment: mapping has no active entries (would parse as null)")
+		}
+		if !hasServeAddr {
+			t.Fatal("docker-compose.yml environment: must define active BABEL_SERVE_ADDR")
+		}
+		for _, example := range []string{
+			"BABEL_UPSTREAM_OPENAI",
+			"BABEL_UPSTREAM_ANTHROPIC",
+			"BABEL_UPSTREAM_GEMINI",
+			"BABEL_AUTH_TOKEN",
+			"BABEL_ALLOW_LAN_UPSTREAM_HEADER",
+		} {
+			if !strings.Contains(compose, example) {
+				t.Errorf("docker-compose.yml missing example env var %q", example)
+			}
+		}
+		if dockerPath, err := exec.LookPath("docker"); err == nil {
+			if verErr := exec.Command(dockerPath, "compose", "version").Run(); verErr == nil {
+				cmd := exec.Command(dockerPath, "compose", "-f", repoRootPath(t, "docker-compose.yml"), "config", "-q")
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("docker compose config failed: %v\n%s", err, out)
+				}
+			}
+		}
+	})
+
+	t.Run("dockerfile", func(t *testing.T) {
+		dockerfile := readRepoFile(t, "Dockerfile")
+		for _, want := range []string{
+			"ARG BABEL_VERSION",
+			"VERSION",
+			"-X main.version=",
+			"ENV BABEL_SERVE_ADDR=0.0.0.0:8080",
+			`http_proxy="" HTTP_PROXY="" all_proxy="" ALL_PROXY="" wget`,
+		} {
+			if !strings.Contains(dockerfile, want) {
+				t.Errorf("Dockerfile missing %q", want)
+			}
+		}
+
+		epRE := regexp.MustCompile(`(?m)^ENTRYPOINT\s+(\[.*\])\s*$`)
+		match := epRE.FindStringSubmatch(dockerfile)
+		if len(match) != 2 {
+			t.Fatal("Dockerfile missing JSON-array ENTRYPOINT")
+		}
+		var ep []string
+		if err := json.Unmarshal([]byte(match[1]), &ep); err != nil {
+			t.Fatalf("parse Dockerfile ENTRYPOINT JSON: %v", err)
+		}
+		if len(ep) < 3 || ep[0] != "/bin/sh" || ep[1] != "-c" {
+			t.Fatalf("unexpected Dockerfile ENTRYPOINT prefix: %v", ep)
+		}
+		script := ep[2]
+		for _, token := range []string{
+			"init", "install", "uninstall", "upgrade", "update",
+			"daemon", "daemons", "status", "serve", "config",
+			"cache", "version", "help", "completion", "wrap",
+			"mcp", "service", "doctor", "analyze",
+			"-h", "-help", "--help", "-V", "-v", "-version", "--version",
+			"--update", "-update", "--lang", "--lang=*", "-lang", "-lang=*",
+			"--config", "--config=*", "-config", "-config=*",
+			"--color", "-color", "--no-color", "-no-color",
+			"-serve", "-serve=*",
+		} {
+			if !strings.Contains(script, token) {
+				t.Errorf("Dockerfile ENTRYPOINT missing passthrough token %q", token)
+			}
+		}
+
+		if runtime.GOOS != "windows" {
+			// Verify shell syntax and runtime dispatch behavior under /bin/sh.
+			if out, err := exec.Command("/bin/sh", "-n", "-c", script).CombinedOutput(); err != nil {
+				t.Fatalf("Dockerfile ENTRYPOINT sh -n failed: %v\n%s", err, out)
+			}
+			stubScript := strings.ReplaceAll(script, "exec /usr/local/bin/babel", `printf '%s\n' BABEL`)
+			cases := []struct {
+				args []string
+				want []string
+			}{
+				{args: nil, want: []string{"BABEL", "serve"}},
+				{args: []string{"serve", "--dry-run"}, want: []string{"BABEL", "serve", "--dry-run"}},
+				{args: []string{"version"}, want: []string{"BABEL", "version"}},
+				{args: []string{"--lang", "en", "doctor"}, want: []string{"BABEL", "--lang", "en", "doctor"}},
+				{args: []string{"-V"}, want: []string{"BABEL", "-V"}},
+				{args: []string{"-dry-run"}, want: []string{"BABEL", "-serve", "0.0.0.0:8080", "-dry-run"}},
+			}
+			for _, tc := range cases {
+				cmdArgs := append([]string{"-c", stubScript, "babel-entrypoint"}, tc.args...)
+				cmd := exec.Command("/bin/sh", cmdArgs...)
+				cmd.Env = []string{"PATH=/usr/bin:/bin", "BABEL_SERVE_ADDR=0.0.0.0:8080"}
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("ENTRYPOINT dispatch for %v failed: %v\n%s", tc.args, err, out)
+				}
+				got := strings.Split(strings.TrimSpace(string(out)), "\n")
+				if !reflect.DeepEqual(got, tc.want) {
+					t.Errorf("ENTRYPOINT dispatch for %v = %v, want %v", tc.args, got, tc.want)
+				}
+			}
+		}
+	})
+
+	t.Run("dockerignore", func(t *testing.T) {
+		raw := readRepoFile(t, ".dockerignore")
+		entries := make(map[string]bool)
+		for _, line := range strings.Split(raw, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			entries[trimmed] = true
+		}
+		for _, want := range []string{
+			"**/node_modules",
+			"web/",
+			".babel_config.json",
+			".babel_runtime/",
+			".babel_ledger.json",
+			".babel_valcache.json",
+			".babel_state.lock",
+			".workflow/",
+		} {
+			if !entries[want] {
+				t.Errorf(".dockerignore missing %q", want)
+			}
+		}
+		for _, stale := range []string{"node_modules/", ".babel_validation_cache.json"} {
+			if entries[stale] {
+				t.Errorf(".dockerignore still contains stale entry %q", stale)
+			}
+		}
+	})
 }

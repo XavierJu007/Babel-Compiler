@@ -2157,10 +2157,14 @@ func benchmarkMainCLI(args []string, stdout, stderr io.Writer) int {
 	if o.limit < 0 {
 		return fail(fmt.Errorf("--limit must be >= 0"))
 	}
-	if *seconds <= 0 || math.IsNaN(*seconds) || math.IsInf(*seconds, 0) {
+	if *seconds <= 0 || math.IsNaN(*seconds) || math.IsInf(*seconds, 0) ||
+		*seconds >= float64(int64(^uint64(0)>>1))/float64(time.Second) {
 		return fail(fmt.Errorf("--timeout must be positive and finite"))
 	}
 	o.timeout = time.Duration(*seconds * float64(time.Second))
+	if o.timeout <= 0 {
+		return fail(fmt.Errorf("--timeout must be at least one nanosecond"))
+	}
 	if o.concurrency < 1 || o.concurrency > 8 {
 		return fail(fmt.Errorf("--concurrency must be between 1 and 8"))
 	}

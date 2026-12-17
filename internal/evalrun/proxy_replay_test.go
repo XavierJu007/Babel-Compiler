@@ -2,6 +2,7 @@ package evalrun
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -746,6 +748,51 @@ func wave16ReplayMarkdownTableFixture() string {
 	return tbl.String()
 }
 
+func waitProxyWarmupDrained(t *testing.T, endpoint string, timeout time.Duration) {
+	t.Helper()
+	client := &http.Client{Timeout: 2 * time.Second}
+	deadline := time.Now().Add(timeout)
+	var lastOutstanding int64 = -1
+	var lastErr error
+	for {
+		resp, err := client.Get(strings.TrimRight(endpoint, "/") + "/healthz")
+		if err == nil {
+			raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			_ = resp.Body.Close()
+			if readErr == nil && resp.StatusCode == http.StatusOK {
+				rec, decErr := DecodeRecord(raw)
+				if decErr == nil {
+					if ps := object(rec["proxy_speed"]); ps != nil {
+						if out, ok := integer(ps["warmup_outstanding"]); ok {
+							lastOutstanding = out
+							lastErr = nil
+							if out == 0 {
+								return
+							}
+						} else {
+							lastErr = fmt.Errorf("missing proxy_speed.warmup_outstanding")
+						}
+					} else {
+						lastErr = fmt.Errorf("missing proxy_speed in /healthz")
+					}
+				} else {
+					lastErr = decErr
+				}
+			} else if readErr != nil {
+				lastErr = readErr
+			} else {
+				lastErr = fmt.Errorf("/healthz status %d", resp.StatusCode)
+			}
+		} else {
+			lastErr = err
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out after %s waiting for proxy_speed.warmup_outstanding == 0 (last=%d err=%v)", timeout, lastOutstanding, lastErr)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
 func TestRealBinaryWave16CodingAgentReplay(t *testing.T) {
 	root := t.TempDir()
 	compilerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -978,48 +1025,94 @@ func TestRealBinaryWave16CodingAgentReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1) Replay against built-in --mock-upstream: verify cache prefix stability, zero errors,
-	//    adopted turns, and positive /healthz tool_result_distilled_total & tool_result_compacted_total.
-	outPath := filepath.Join(root, "wave16-replay.jsonl")
+	// 1) Replay against built-in --mock-upstream in two deterministic phases:
+	//    Phase 1a runs the first 3 sessions (Anthropic, OpenAI, Responses), then we
+	//    drain /healthz proxy_speed.warmup_outstanding == 0 so async warmup triggered
+	//    on wave16-cached-responses-2t Turn 2 lands in cache before Phase 1b replays
+	//    wave16-cached-gemini-2t (eliminating the non-race warmup timing flake).
+	outPath1 := filepath.Join(root, "wave16-replay-phase1.jsonl")
 	var stdout, stderr bytes.Buffer
 	code := RunCLI([]string{
 		"proxy-replay", "--live", "--mock-upstream",
 		"--sessions", sessionsPath,
+		"--session-id", "wave16-coding-anthropic-5t",
+		"--session-id", "wave16-coding-openai-2t",
+		"--session-id", "wave16-cached-responses-2t",
 		"--endpoint", endpoint,
 		"--max-requests", "20",
 		"--consumer-input-price", "3.0",
 		"--cache-read-discount", "0.9",
-		"--output", outPath,
+		"--output", outPath1,
 	}, &stdout, &stderr)
 	if code != 0 {
-		t.Fatalf("wave16 proxy-replay against real binary failed code=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+		t.Fatalf("wave16 phase1 proxy-replay against real binary failed code=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
 	}
 
-	summary, err := DecodeRecord(bytes.TrimSpace(stdout.Bytes()))
+	summary1, err := DecodeRecord(bytes.TrimSpace(stdout.Bytes()))
 	if err != nil {
-		t.Fatalf("decode wave16 summary: %v\n%s", err, stdout.String())
+		t.Fatalf("decode wave16 phase1 summary: %v\n%s", err, stdout.String())
 	}
-	t.Logf("wave16_real_binary_summary: %s", strings.TrimSpace(stdout.String()))
+	t.Logf("wave16_real_binary_phase1_summary: %s", strings.TrimSpace(stdout.String()))
 
-	if errTurns, _ := integer(summary["error_turns"]); errTurns != 0 {
-		t.Fatalf("expected 0 error_turns, got %v", summary["error_turns"])
+	waitProxyWarmupDrained(t, endpoint, 5*time.Second)
+
+	outPath2 := filepath.Join(root, "wave16-replay-phase2-gemini.jsonl")
+	stdout.Reset()
+	stderr.Reset()
+	code = RunCLI([]string{
+		"proxy-replay", "--live", "--mock-upstream",
+		"--sessions", sessionsPath,
+		"--session-id", "wave16-cached-gemini-2t",
+		"--endpoint", endpoint,
+		"--max-requests", "10",
+		"--consumer-input-price", "3.0",
+		"--cache-read-discount", "0.9",
+		"--output", outPath2,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("wave16 phase2 gemini proxy-replay against real binary failed code=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
 	}
-	if totalTurns, _ := integer(summary["total_turns"]); totalTurns != 11 {
-		t.Fatalf("expected 11 executed turns, got %v", summary["total_turns"])
+
+	summary2, err := DecodeRecord(bytes.TrimSpace(stdout.Bytes()))
+	if err != nil {
+		t.Fatalf("decode wave16 phase2 summary: %v\n%s", err, stdout.String())
 	}
-	if violations, _ := integer(summary["cache_prefix_violations"]); violations != 0 {
-		t.Fatalf("expected 0 cache_prefix_violations, got %v", summary["cache_prefix_violations"])
+	t.Logf("wave16_real_binary_phase2_summary: %s", strings.TrimSpace(stdout.String()))
+
+	errTurns1, _ := integer(summary1["error_turns"])
+	errTurns2, _ := integer(summary2["error_turns"])
+	if errTurns1 != 0 || errTurns2 != 0 {
+		t.Fatalf("expected 0 error_turns, got phase1=%v phase2=%v", summary1["error_turns"], summary2["error_turns"])
 	}
-	if checks, _ := integer(summary["cache_prefix_checks"]); checks != 9 {
-		t.Fatalf("expected 9 cache_prefix_checks (5 anth + 2 resp + 2 gem), got %v", summary["cache_prefix_checks"])
+	totalTurns1, _ := integer(summary1["total_turns"])
+	totalTurns2, _ := integer(summary2["total_turns"])
+	if totalTurns1 != 9 || totalTurns2 != 2 || totalTurns1+totalTurns2 != 11 {
+		t.Fatalf("expected 9+2=11 executed turns, got phase1=%v phase2=%v", summary1["total_turns"], summary2["total_turns"])
 	}
-	if adopted, _ := integer(summary["adopted_turns"]); adopted < 4 {
-		t.Fatalf("expected >=4 adopted_turns across Wave 16 coding-agent + cached sessions, got %v", summary["adopted_turns"])
+	violations1, _ := integer(summary1["cache_prefix_violations"])
+	violations2, _ := integer(summary2["cache_prefix_violations"])
+	if violations1 != 0 || violations2 != 0 {
+		t.Fatalf("expected 0 cache_prefix_violations, got phase1=%v phase2=%v", summary1["cache_prefix_violations"], summary2["cache_prefix_violations"])
 	}
-	if savedTok, _ := integer(summary["total_saved_tokens"]); savedTok <= 0 {
-		t.Fatalf("expected positive total_saved_tokens, got %v", summary["total_saved_tokens"])
+	checks1, _ := integer(summary1["cache_prefix_checks"])
+	checks2, _ := integer(summary2["cache_prefix_checks"])
+	if checks1 != 7 || checks2 != 2 || checks1+checks2 != 9 {
+		t.Fatalf("expected 7+2=9 cache_prefix_checks (5 anth + 2 resp + 2 gem), got phase1=%v phase2=%v", summary1["cache_prefix_checks"], summary2["cache_prefix_checks"])
 	}
-	delta := object(summary["proxy_healthz_delta"])
+	adopted1, _ := integer(summary1["adopted_turns"])
+	adopted2, _ := integer(summary2["adopted_turns"])
+	if adopted2 != 2 {
+		t.Fatalf("expected both cached Gemini turns to adopt after warmup drain, got phase2 adopted_turns=%v", summary2["adopted_turns"])
+	}
+	if adopted1+adopted2 < 4 {
+		t.Fatalf("expected >=4 adopted_turns across Wave 16 coding-agent + cached sessions, got phase1=%v phase2=%v", summary1["adopted_turns"], summary2["adopted_turns"])
+	}
+	savedTok1, _ := integer(summary1["total_saved_tokens"])
+	savedTok2, _ := integer(summary2["total_saved_tokens"])
+	if savedTok1 <= 0 || savedTok2 <= 0 {
+		t.Fatalf("expected positive total_saved_tokens in both phases, got phase1=%v phase2=%v", summary1["total_saved_tokens"], summary2["total_saved_tokens"])
+	}
+	delta := object(summary1["proxy_healthz_delta"])
 	if delta == nil {
 		t.Fatalf("missing proxy_healthz_delta")
 	}
@@ -1029,40 +1122,60 @@ func TestRealBinaryWave16CodingAgentReplay(t *testing.T) {
 	if compacted, _ := integer(delta["tool_result_compacted_total"]); compacted <= 0 {
 		t.Fatalf("expected positive tool_result_compacted_total, got %v", delta["tool_result_compacted_total"])
 	}
+	delta2 := object(summary2["proxy_healthz_delta"])
+	if delta2 == nil {
+		t.Fatalf("missing phase2 proxy_healthz_delta")
+	}
+	if cacheHits, _ := integer(delta2["cache_hit_total"]); cacheHits < 2 {
+		t.Fatalf("expected >=2 cache_hit_total for cached Gemini turns after warmup drain, got %v", delta2["cache_hit_total"])
+	}
 
-	rawLog, err := os.ReadFile(outPath)
+	rawLog1, err := os.ReadFile(outPath1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawLog2, err := os.ReadFile(outPath2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var anthT5Adopted, oaT2Adopted bool
 	anthPreEpochPassthrough := make(map[int64]bool, 3)
-	for _, line := range bytes.Split(bytes.TrimSpace(rawLog), []byte("\n")) {
-		rec, decErr := DecodeRecord(line)
-		if decErr != nil {
-			t.Fatal(decErr)
-		}
-		if textValue(rec["record_type"]) != "observation" {
-			continue
-		}
-		sid := textValue(rec["session_id"])
-		turn, _ := integer(rec["turn"])
-		status := textValue(rec["babel_status"])
-		saved, _ := integer(rec["header_saved_tokens"])
-		if sid == "wave16-coding-anthropic-5t" && turn >= 2 && turn <= 4 {
-			if status == "adopted" || saved != 0 {
-				t.Fatalf("expected Anthropic pre-epoch turn %d not to adopt with 0 saved tokens, got status=%q saved=%d", turn, status, saved)
+	gemAdoptedTurns := make(map[int64]bool, 2)
+	for _, rawLog := range [][]byte{rawLog1, rawLog2} {
+		for _, line := range bytes.Split(bytes.TrimSpace(rawLog), []byte("\n")) {
+			rec, decErr := DecodeRecord(line)
+			if decErr != nil {
+				t.Fatal(decErr)
 			}
-			anthPreEpochPassthrough[turn] = true
-		}
-		if sid == "wave16-coding-anthropic-5t" && turn == 5 && status == "adopted" && saved > 0 {
-			anthT5Adopted = true
-		}
-		if sid == "wave16-coding-openai-2t" && turn == 2 && status == "adopted" && saved > 0 {
-			oaT2Adopted = true
+			if textValue(rec["record_type"]) != "observation" {
+				continue
+			}
+			sid := textValue(rec["session_id"])
+			turn, _ := integer(rec["turn"])
+			status := textValue(rec["babel_status"])
+			saved, _ := integer(rec["header_saved_tokens"])
+			if sid == "wave16-coding-anthropic-5t" && turn >= 2 && turn <= 4 {
+				if status == "adopted" || saved != 0 {
+					t.Fatalf("expected Anthropic pre-epoch turn %d not to adopt with 0 saved tokens, got status=%q saved=%d", turn, status, saved)
+				}
+				anthPreEpochPassthrough[turn] = true
+			}
+			if sid == "wave16-coding-anthropic-5t" && turn == 5 && status == "adopted" && saved > 0 {
+				anthT5Adopted = true
+			}
+			if sid == "wave16-coding-openai-2t" && turn == 2 && status == "adopted" && saved > 0 {
+				oaT2Adopted = true
+			}
+			if sid == "wave16-cached-gemini-2t" && (turn == 1 || turn == 2) {
+				if status != "adopted" || saved <= 0 {
+					t.Fatalf("expected cached Gemini turn %d to hit cache and adopt, got status=%q saved=%d", turn, status, saved)
+				}
+				gemAdoptedTurns[turn] = true
+			}
 		}
 	}
-	if len(anthPreEpochPassthrough) != 3 || !anthT5Adopted || !oaT2Adopted {
-		t.Fatalf("expected Anthropic turns 2-4 passthrough and turn 5 + OpenAI turn 2 adopted cleanly: preEpoch=%v anthT5=%v oaT2=%v", anthPreEpochPassthrough, anthT5Adopted, oaT2Adopted)
+	if len(anthPreEpochPassthrough) != 3 || !anthT5Adopted || !oaT2Adopted || len(gemAdoptedTurns) != 2 {
+		t.Fatalf("expected Anthropic turns 2-4 passthrough, turn 5 + OpenAI turn 2 + both Gemini turns adopted cleanly: preEpoch=%v anthT5=%v oaT2=%v gem=%v", anthPreEpochPassthrough, anthT5Adopted, oaT2Adopted, gemAdoptedTurns)
 	}
 
 	// 2) Replay against a capturing upstream to verify the real compiled binary preserved
@@ -1179,4 +1292,533 @@ func TestRealBinaryWave16CodingAgentReplay(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestRealBinaryV23ProxyCodeDedupPresetsAndMultimodalSafety(t *testing.T) {
+	if strings.TrimSpace(os.Getenv("BABEL_TEST_BINARY")) == "" {
+		t.Skip("set BABEL_TEST_BINARY to a built Babel binary for v2.3 proxy E2E")
+	}
+
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+
+	fetchHealthz := func(t *testing.T, endpoint string) Record {
+		t.Helper()
+		resp, err := httpClient.Get(endpoint + "/healthz")
+		if err != nil {
+			t.Fatalf("GET /healthz: %v", err)
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		if readErr != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /healthz status=%d err=%v body=%s", resp.StatusCode, readErr, raw)
+		}
+		rec, err := DecodeRecord(raw)
+		if err != nil {
+			t.Fatalf("decode /healthz: %v", err)
+		}
+		return rec
+	}
+
+	t.Run("code_block_dedup", func(t *testing.T) {
+		root := t.TempDir()
+		var (
+			upMu     sync.Mutex
+			captured Record
+		)
+		upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+			rec, _ := DecodeRecord(raw)
+			upMu.Lock()
+			captured = rec
+			upMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"chat_dedup","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":120,"completion_tokens":8}}`)
+		}))
+		defer upSrv.Close()
+
+		profiles := Record{
+			"dedup": Record{
+				"token_encoding":  "o200k_base",
+				"upstream_openai": upSrv.URL + "/v1",
+				"strategy_preset": "balanced",
+			},
+		}
+		endpoint := startBabelServerProcess(t, root, profiles, "dedup")
+
+		var codeBlock strings.Builder
+		codeBlock.WriteString("```go\npackage auth\n\nimport \"context\"\n\n")
+		for i := 1; i <= 65; i++ {
+			fmt.Fprintf(&codeBlock, "func validateRule_%02d(ctx context.Context, tenant string, quota int) bool { return tenant != \"\" && quota >= %d }\n", i, i)
+		}
+		codeBlock.WriteString("```\n")
+		sharedFence := codeBlock.String()
+
+		turnOutputs := make([]string, 5)
+		msgs := make([]any, 0, 12)
+		msgs = append(msgs, Record{"role": "system", "content": "Inspect repeated Read tool outputs."})
+		for i := 1; i <= 5; i++ {
+			cid := fmt.Sprintf("read_%d", i)
+			// Distinct per-turn wrapper around the same fenced code block exercises
+			// sub-output code_block_dedup rather than whole-output exact dedup.
+			turnOutputs[i-1] = fmt.Sprintf("Step %d Read internal/auth/rules.go:\n%s", i, sharedFence)
+			msgs = append(msgs,
+				Record{"role": "assistant", "tool_calls": []any{Record{"id": cid, "type": "function", "function": Record{"name": "Read", "arguments": "{}"}}}},
+				Record{"role": "tool", "tool_call_id": cid, "content": turnOutputs[i-1]},
+			)
+		}
+		msgs = append(msgs, Record{"role": "user", "content": "Summarize the auth rules."})
+
+		rawReq, err := json.Marshal(Record{"model": "gpt-4o-mini", "messages": msgs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequest(http.MethodPost, endpoint+"/v1/chat/completions", bytes.NewReader(rawReq))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer sk-dedup-test")
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /v1/chat/completions: %v", err)
+		}
+		respBody, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("code_block_dedup status=%d body=%s", resp.StatusCode, respBody)
+		}
+		if got := resp.Header.Get("X-Babel-Status"); got != "adopted" {
+			t.Fatalf("expected X-Babel-Status=adopted on code_block_dedup, got %q", got)
+		}
+		savedTok, _ := strconv.Atoi(resp.Header.Get("X-Babel-Saved-Tokens"))
+		if savedTok <= 0 {
+			t.Fatalf("expected positive X-Babel-Saved-Tokens on code_block_dedup, got %q", resp.Header.Get("X-Babel-Saved-Tokens"))
+		}
+
+		upMu.Lock()
+		capMsgs := array(captured["messages"])
+		upMu.Unlock()
+		var toolContents []string
+		for _, m := range capMsgs {
+			mm := object(m)
+			if textValue(mm["role"]) == "tool" {
+				toolContents = append(toolContents, textValue(mm["content"]))
+			}
+		}
+		if len(toolContents) != 5 {
+			t.Fatalf("expected 5 forwarded tool outputs, got %d", len(toolContents))
+		}
+		folded := 0
+		for i := 0; i < 3; i++ {
+			if strings.Contains(toolContents[i], "[babel-ref: duplicate code block") {
+				folded++
+			}
+		}
+		if folded != 3 {
+			t.Fatalf("expected turns 1..3 folded via [babel-ref: duplicate code block], folded=%d (t1=%q)", folded, toolContents[0])
+		}
+		if toolContents[3] != turnOutputs[3] || toolContents[4] != turnOutputs[4] {
+			t.Fatalf("expected anchor turn 4 and recent turn 5 preserved verbatim")
+		}
+
+		// Confirm /api/logs records strategy="code_block_dedup".
+		logsResp, err := httpClient.Get(endpoint + "/api/logs")
+		if err != nil {
+			t.Fatalf("GET /api/logs: %v", err)
+		}
+		logsRaw, _ := io.ReadAll(io.LimitReader(logsResp.Body, 2<<20))
+		_ = logsResp.Body.Close()
+		logsDoc, err := DecodeRecord(logsRaw)
+		if err != nil {
+			t.Fatalf("decode /api/logs: %v", err)
+		}
+		foundCodeBlockStrategy := false
+		for _, entry := range array(logsDoc["logs"]) {
+			if textValue(object(entry)["strategy"]) == "code_block_dedup" {
+				foundCodeBlockStrategy = true
+				break
+			}
+		}
+		if !foundCodeBlockStrategy {
+			t.Fatalf("expected /api/logs to contain strategy=code_block_dedup, got: %s", logsRaw)
+		}
+	})
+
+	t.Run("local_only_zero_compiler_calls", func(t *testing.T) {
+		root := t.TempDir()
+		var compilerCalls atomic.Int64
+		compilerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			compilerCalls.Add(1)
+			http.Error(w, "compiler must not be called in local_only preset", http.StatusInternalServerError)
+		}))
+		defer compilerSrv.Close()
+
+		upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"chat_local","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":50,"completion_tokens":5}}`)
+		}))
+		defer upSrv.Close()
+
+		profiles := Record{
+			"local": Record{
+				"base_url":        compilerSrv.URL,
+				"api_key":         "sk-unused-in-local-only",
+				"model":           "mock-compiler",
+				"token_encoding":  "o200k_base",
+				"upstream_openai": upSrv.URL + "/v1",
+				"strategy_preset": "local_only",
+			},
+		}
+		endpoint := startBabelServerProcess(t, root, profiles, "local")
+
+		hz := fetchHealthz(t, endpoint)
+		if textValue(hz["effective_preset"]) != "local_only" {
+			t.Fatalf("expected /healthz effective_preset=local_only, got %v", hz["effective_preset"])
+		}
+
+		longSystem := "Before editing any public function signature, interface, or configuration file, you must carefully inspect all existing callers, related unit tests, and downstream caller contracts across every package. Never drop numerical bounds or error codes."
+		noisyTool := "\u001b[32mExit code: 0\u001b[0m\n{\n  \"status\": \"ok\",\n  \"items\": [\n    {\"id\": \"item-1\", \"note\": \"pretty printed historical output\"},\n    {\"id\": \"item-2\", \"note\": \"extra whitespace should compact deterministically\"}\n  ]\n}\n"
+
+		for turn := 1; turn <= 3; turn++ {
+			payload := Record{
+				"model": "gpt-4o-mini",
+				"messages": []any{
+					Record{"role": "system", "content": longSystem},
+					Record{"role": "assistant", "tool_calls": []any{Record{"id": "c1", "type": "function"}}},
+					Record{"role": "tool", "tool_call_id": "c1", "content": noisyTool},
+					Record{"role": "assistant", "tool_calls": []any{Record{"id": "c2", "type": "function"}}},
+					Record{"role": "tool", "tool_call_id": "c2", "content": "ok step 2"},
+					Record{"role": "assistant", "tool_calls": []any{Record{"id": "c3", "type": "function"}}},
+					Record{"role": "tool", "tool_call_id": "c3", "content": "ok step 3"},
+					Record{"role": "user", "content": longSystem},
+				},
+			}
+			rawReq, _ := json.Marshal(payload)
+			req, _ := http.NewRequest(http.MethodPost, endpoint+"/v1/chat/completions", bytes.NewReader(rawReq))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer sk-local-only-test")
+			resp, err := httpClient.Do(req)
+			if err != nil {
+				t.Fatalf("local_only turn %d failed: %v", turn, err)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("local_only turn %d status=%d", turn, resp.StatusCode)
+			}
+			savedTok, _ := strconv.Atoi(resp.Header.Get("X-Babel-Saved-Tokens"))
+			if resp.Header.Get("X-Babel-Status") != "adopted" || savedTok <= 0 {
+				t.Fatalf("local_only turn %d expected local compaction adoption, got status=%q saved=%q", turn, resp.Header.Get("X-Babel-Status"), resp.Header.Get("X-Babel-Saved-Tokens"))
+			}
+		}
+
+		waitProxyWarmupDrained(t, endpoint, 5*time.Second)
+		if calls := compilerCalls.Load(); calls != 0 {
+			t.Fatalf("local_only preset must make 0 compiler calls, got %d", calls)
+		}
+	})
+
+	t.Run("instant_preset_nonblocking_and_warmup_cache_reuse", func(t *testing.T) {
+		root := t.TempDir()
+		var compilerCalls atomic.Int64
+		compilerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			compilerCalls.Add(1)
+			raw, _ := io.ReadAll(io.LimitReader(r.Body, maxResponseBytes))
+			body, _ := DecodeRecord(raw)
+			msgs := array(body["messages"])
+			answer := "ok"
+			if len(msgs) >= 2 {
+				sysMsg := textValue(object(msgs[0])["content"])
+				if strings.Contains(sysMsg, "语义对照审阅器") {
+					answer = `{"pass":true,"missing":[]}`
+				} else {
+					inRec, err := DecodeRecord([]byte(textValue(object(msgs[1])["content"])))
+					if err == nil {
+						answer = compactMockCompilerText(textValue(inRec["original"]))
+					}
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(Record{
+				"choices": []Record{{"finish_reason": "stop", "message": Record{"content": answer}}},
+				"usage":   Record{"prompt_tokens": 80, "completion_tokens": 25},
+			})
+		}))
+		defer compilerSrv.Close()
+
+		upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"chat_instant","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":60,"completion_tokens":6}}`)
+		}))
+		defer upSrv.Close()
+
+		profiles := Record{
+			"inst": Record{
+				"base_url":        compilerSrv.URL,
+				"api_key":         "sk-instant-compiler",
+				"model":           "mock-flash",
+				"token_encoding":  "o200k_base",
+				"upstream_openai": upSrv.URL + "/v1",
+				"strategy_preset": "instant",
+			},
+		}
+		endpoint := startBabelServerProcess(t, root, profiles, "inst")
+
+		hz := fetchHealthz(t, endpoint)
+		if textValue(hz["effective_preset"]) != "instant" {
+			t.Fatalf("expected /healthz effective_preset=instant, got %v", hz["effective_preset"])
+		}
+
+		sysPrompt := "Before editing any public function signature, interface, or configuration file, you must carefully inspect all existing callers, related unit tests, and downstream caller contracts across every package."
+		sendTurn := func(userText string) http.Header {
+			payload := Record{
+				"model": "gpt-4o-mini",
+				"messages": []any{
+					Record{"role": "system", "content": sysPrompt},
+					Record{"role": "user", "content": userText},
+				},
+			}
+			rawReq, _ := json.Marshal(payload)
+			req, _ := http.NewRequest(http.MethodPost, endpoint+"/v1/chat/completions", bytes.NewReader(rawReq))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer sk-instant-test")
+			resp, err := httpClient.Do(req)
+			if err != nil {
+				t.Fatalf("instant POST /v1/chat/completions failed: %v", err)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("instant status=%d", resp.StatusCode)
+			}
+			return resp.Header
+		}
+
+		// Turn 1 triggers async warmup of repeated system prompt without blocking; drain warmup then Turn 2 hits cache.
+		h1 := sendTurn("first instant request")
+		if h1.Get("X-Babel-Status") == "adopted" {
+			t.Fatalf("instant Turn 1 unexpectedly adopted synchronously before warmup: status=%q", h1.Get("X-Babel-Status"))
+		}
+		waitProxyWarmupDrained(t, endpoint, 5*time.Second)
+
+		h2 := sendTurn("second instant request")
+		saved2, _ := strconv.Atoi(h2.Get("X-Babel-Saved-Tokens"))
+		if h2.Get("X-Babel-Status") != "adopted" || saved2 <= 0 {
+			t.Fatalf("instant Turn 2 expected cache hit adoption after warmup drain, got status=%q saved=%q", h2.Get("X-Babel-Status"), h2.Get("X-Babel-Saved-Tokens"))
+		}
+		if compilerCalls.Load() == 0 {
+			t.Fatalf("expected instant preset async warmup to invoke compiler at least once")
+		}
+	})
+
+	t.Run("multimodal_safety_and_gemini_prompt_feedback", func(t *testing.T) {
+		root := t.TempDir()
+		rawPDF := bytes.Repeat([]byte("%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n"), 2200)
+		b64PDF := base64.StdEncoding.EncodeToString(rawPDF)
+		rawPNG := bytes.Repeat([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0xde, 0xad, 0xbe, 0xef}, 8000)
+		b64PNG := base64.StdEncoding.EncodeToString(rawPNG)
+		pngDataURI := "data:image/png;base64," + b64PNG
+
+		var (
+			upMu       sync.Mutex
+			anthBody   []byte
+			respBody   []byte
+			geminiBody []byte
+		)
+		upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+			switch {
+			case strings.HasPrefix(r.URL.Path, "/v1/messages"):
+				upMu.Lock()
+				anthBody = body
+				upMu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"msg_mm","type":"message","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":40}}`)
+			case strings.HasPrefix(r.URL.Path, "/v1/responses"):
+				upMu.Lock()
+				respBody = body
+				upMu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"resp_mm","status":"completed","usage":{"input_tokens":30}}`)
+			case strings.HasSuffix(r.URL.Path, ":streamGenerateContent"):
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"},\"usageMetadata\":{\"promptTokenCount\":512}}\n\n")
+			case strings.HasSuffix(r.URL.Path, ":generateContent"):
+				upMu.Lock()
+				geminiBody = body
+				upMu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":45}}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer upSrv.Close()
+
+		profiles := Record{
+			"mm": Record{
+				"token_encoding":     "o200k_base",
+				"upstream_anthropic": upSrv.URL,
+				"upstream_openai":    upSrv.URL + "/v1",
+				"upstream_gemini":    upSrv.URL,
+				"strategy_preset":    "local_only",
+			},
+		}
+		endpoint := startBabelServerProcess(t, root, profiles, "mm")
+
+		// 1) Anthropic document block inside tool_result
+		anthPayload := Record{
+			"model":      "claude-sonnet-4",
+			"max_tokens": 64,
+			"messages": []any{
+				Record{"role": "assistant", "content": []any{Record{"type": "tool_use", "id": "tu_doc", "name": "read_pdf", "input": Record{}}}},
+				Record{"role": "user", "content": []any{Record{
+					"type":        "tool_result",
+					"tool_use_id": "tu_doc",
+					"content": []any{
+						Record{"type": "text", "text": "Attached PDF document."},
+						Record{"type": "document", "source": Record{"type": "base64", "media_type": "application/pdf", "data": b64PDF}},
+					},
+				}}},
+				Record{"role": "assistant", "content": "Noted."},
+				Record{"role": "user", "content": "Summarize page 1."},
+			},
+		}
+		rawAnth, _ := json.Marshal(anthPayload)
+		reqAnth, _ := http.NewRequest(http.MethodPost, endpoint+"/v1/messages", bytes.NewReader(rawAnth))
+		reqAnth.Header.Set("Content-Type", "application/json")
+		reqAnth.Header.Set("x-api-key", "sk-ant-mm")
+		rAnth, err := httpClient.Do(reqAnth)
+		if err != nil {
+			t.Fatalf("POST /v1/messages document: %v", err)
+		}
+		_, _ = io.ReadAll(rAnth.Body)
+		_ = rAnth.Body.Close()
+		if rAnth.StatusCode != http.StatusOK {
+			t.Fatalf("Anthropic document status=%d", rAnth.StatusCode)
+		}
+		if origHdr := rAnth.Header.Get("X-Babel-Request-Original-Tokens"); origHdr != "" {
+			if n, err := strconv.Atoi(origHdr); err != nil || n > 500 {
+				t.Fatalf("Anthropic document inflated X-Babel-Request-Original-Tokens=%q (want <=500)", origHdr)
+			}
+		}
+		upMu.Lock()
+		anthHasPDF := bytes.Contains(anthBody, []byte(b64PDF))
+		upMu.Unlock()
+		if !anthHasPDF {
+			t.Fatalf("Anthropic upstream body corrupted base64 PDF document payload")
+		}
+
+		// 2) OpenAI Responses computer_screenshot + input_image
+		responsesPayload := Record{
+			"model": "computer-use-preview",
+			"input": []any{
+				Record{
+					"type":    "computer_call_output",
+					"call_id": "cc_1",
+					"output": Record{
+						"type":      "computer_screenshot",
+						"image_url": pngDataURI,
+					},
+				},
+				Record{
+					"type": "message",
+					"role": "user",
+					"content": []any{
+						Record{"type": "input_text", "text": "Click the login button."},
+						Record{"type": "input_image", "image_url": pngDataURI},
+					},
+				},
+			},
+		}
+		rawResp, _ := json.Marshal(responsesPayload)
+		reqResp, _ := http.NewRequest(http.MethodPost, endpoint+"/v1/responses", bytes.NewReader(rawResp))
+		reqResp.Header.Set("Content-Type", "application/json")
+		reqResp.Header.Set("Authorization", "Bearer sk-oa-mm")
+		rResp, err := httpClient.Do(reqResp)
+		if err != nil {
+			t.Fatalf("POST /v1/responses computer_screenshot: %v", err)
+		}
+		_, _ = io.ReadAll(rResp.Body)
+		_ = rResp.Body.Close()
+		if rResp.StatusCode != http.StatusOK {
+			t.Fatalf("Responses computer_screenshot status=%d", rResp.StatusCode)
+		}
+		if origHdr := rResp.Header.Get("X-Babel-Request-Original-Tokens"); origHdr != "" {
+			if n, err := strconv.Atoi(origHdr); err != nil || n > 500 {
+				t.Fatalf("Responses computer_screenshot inflated X-Babel-Request-Original-Tokens=%q (want <=500)", origHdr)
+			}
+		}
+		upMu.Lock()
+		respHasPNG := bytes.Contains(respBody, []byte(pngDataURI))
+		upMu.Unlock()
+		if !respHasPNG {
+			t.Fatalf("Responses upstream body corrupted computer_screenshot/input_image payload")
+		}
+
+		// 3) Gemini inlineData (verbatim preservation + no token inflation)
+		gemInlinePayload := Record{
+			"contents": []any{
+				Record{
+					"role": "user",
+					"parts": []any{
+						Record{"text": "Describe this screenshot."},
+						Record{"inlineData": Record{"mimeType": "image/png", "data": b64PNG}},
+					},
+				},
+			},
+		}
+		rawGem, _ := json.Marshal(gemInlinePayload)
+		reqGem, _ := http.NewRequest(http.MethodPost, endpoint+"/v1beta/models/gemini-2.5-flash:generateContent", bytes.NewReader(rawGem))
+		reqGem.Header.Set("Content-Type", "application/json")
+		reqGem.Header.Set("x-goog-api-key", "gem-mm-key")
+		rGem, err := httpClient.Do(reqGem)
+		if err != nil {
+			t.Fatalf("POST Gemini inlineData: %v", err)
+		}
+		_, _ = io.ReadAll(rGem.Body)
+		_ = rGem.Body.Close()
+		if rGem.StatusCode != http.StatusOK {
+			t.Fatalf("Gemini inlineData status=%d", rGem.StatusCode)
+		}
+		if origHdr := rGem.Header.Get("X-Babel-Request-Original-Tokens"); origHdr != "" {
+			if n, err := strconv.Atoi(origHdr); err != nil || n > 500 {
+				t.Fatalf("Gemini inlineData inflated X-Babel-Request-Original-Tokens=%q (want <=500)", origHdr)
+			}
+		}
+		upMu.Lock()
+		gemHasPNG := bytes.Contains(geminiBody, []byte(b64PNG))
+		upMu.Unlock()
+		if !gemHasPNG {
+			t.Fatalf("Gemini upstream body corrupted inlineData base64 payload")
+		}
+
+		// 4) Gemini SSE promptFeedback.blockReason completes cleanly without bumping upstream_error_total
+		beforeMetrics := object(fetchHealthz(t, endpoint)["metrics"])
+		beforeErr, _ := integer(beforeMetrics["upstream_error_total"])
+
+		reqSSE, _ := http.NewRequest(http.MethodPost, endpoint+"/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"safety block check"}]}]}`))
+		reqSSE.Header.Set("Content-Type", "application/json")
+		reqSSE.Header.Set("x-goog-api-key", "gem-mm-key")
+		rSSE, err := httpClient.Do(reqSSE)
+		if err != nil {
+			t.Fatalf("POST Gemini SSE promptFeedback: %v", err)
+		}
+		sseBody, _ := io.ReadAll(rSSE.Body)
+		_ = rSSE.Body.Close()
+		if rSSE.StatusCode != http.StatusOK {
+			t.Fatalf("Gemini SSE promptFeedback status=%d body=%s", rSSE.StatusCode, sseBody)
+		}
+		if !strings.Contains(string(sseBody), `"promptFeedback"`) {
+			t.Fatalf("Gemini SSE body missing promptFeedback: %s", sseBody)
+		}
+
+		afterMetrics := object(fetchHealthz(t, endpoint)["metrics"])
+		afterErr, _ := integer(afterMetrics["upstream_error_total"])
+		if afterErr != beforeErr {
+			t.Fatalf("Gemini SSE promptFeedback.blockReason falsely bumped upstream_error_total: %d -> %d", beforeErr, afterErr)
+		}
+	})
 }

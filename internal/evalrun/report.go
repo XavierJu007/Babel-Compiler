@@ -272,7 +272,14 @@ func checkedReportSummary(summary Record, observations []Record, operation strin
 		}
 		checked["draft_label_confusion_matrix"], checked["draft_label_agreement"] = matrix, rate
 		checked["draft_label_agreement_denominator"] = decided
-		checked["excluded_from_agreement"] = Record{"error": counts["error"], "unknown": counts["unknown"], "missing_draft_label": missing}
+		excluded := Record{"error": counts["error"], "unknown": counts["unknown"]}
+		origExcluded := object(summary["excluded_from_agreement"])
+		if missing > 0 || origExcluded == nil {
+			excluded["missing_draft_label"] = missing
+		} else if _, hasMissing := origExcluded["missing_draft_label"]; hasMissing {
+			excluded["missing_draft_label"] = missing
+		}
+		checked["excluded_from_agreement"] = excluded
 	} else if operation == "parity_live" {
 		counts := map[string]int64{}
 		var origPassedAll, compiledPassedAll int64

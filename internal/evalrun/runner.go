@@ -301,6 +301,9 @@ func requestJSONWithClient(client *http.Client, endpoint string, payload Record)
 		return 0, Record{"response_error": "transport_error"}
 	}
 	request.Header.Set("Content-Type", "application/json")
+	if authToken := strings.TrimSpace(os.Getenv("BABEL_AUTH_TOKEN")); authToken != "" {
+		request.Header.Set("X-Babel-Auth-Token", authToken)
+	}
 	response, err := client.Do(request)
 	if err != nil {
 		return 0, Record{"response_error": "transport_error"}
@@ -580,7 +583,7 @@ func runLive(o options, cases []Record, datasetSHA string, writer io.Writer) (Re
 		if decided != 0 {
 			summary["draft_label_agreement"] = float64(agreement) / float64(decided)
 		}
-		summary["excluded_from_agreement"] = Record{"error": counts["error"], "unknown": counts["unknown"]}
+		summary["excluded_from_agreement"] = Record{"error": counts["error"], "unknown": counts["unknown"], "missing_draft_label": int64(0)}
 	}
 	return summary, writeRecord(writer, summary)
 }

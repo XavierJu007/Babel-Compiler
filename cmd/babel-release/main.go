@@ -49,26 +49,36 @@ type releaseOptions struct {
 
 const startHere = `Babel-Compiler — quick start / 快速开始
 
-Windows: Extract this package, double-click babel.exe, and keep its window open.
-Windows：解压后双击 babel.exe，使用期间保持程序窗口打开。
+Windows (.zip): Open PowerShell or Command Prompt in this folder, then run:
+  .\babel.exe init           (first-time setup wizard)
+  .\babel.exe serve --open   (start proxy & open Web UI; keep the terminal open)
+Windows（.zip）：在此目录打开 PowerShell 或命令提示符，执行：
+  .\babel.exe init           （首次初始化向导）
+  .\babel.exe serve --open   （启动代理并自动打开 Web UI，使用期间保持终端窗口打开）
 
-macOS Desktop (.dmg): Drag Babel.app into Applications and open it.
-macOS CLI / Linux (.tar.gz): Open a terminal in this folder and run ./babel.
-macOS 桌面安装 (.dmg)：将 Babel.app 拖入「应用程序」双击启动；命令行版在此目录运行 ./babel。
+macOS Desktop (.dmg): Drag Babel.app into Applications and open it (launches with -app and opens your browser automatically).
+macOS CLI / Linux (.tar.gz): Open a terminal in this folder and run:
+  ./babel init               (first-time setup wizard)
+  ./babel serve --open       (start proxy & open Web UI)
+macOS 桌面安装 (.dmg)：将 Babel.app 拖入「应用程序」双击启动（内部以 -app 启动并自动打开浏览器）。
+macOS / Linux 命令行版（.tar.gz）：在此目录打开终端，运行 ./babel init 初始化，或运行 ./babel serve --open 启动服务并打开浏览器。
 macOS Gatekeeper (ad-hoc signed 6wyndoIin): On first launch if blocked, run:
   xattr -cr /Applications/Babel.app   (Desktop)  or  xattr -cr ./babel   (CLI)
 macOS 首次启动若被系统拦截（已使用 6wyndoIin 自签名），请执行上面对应命令或前往「隐私与安全性 → 仍要打开」。
 
 Quick CLI / CLI 常用命令:
   ./babel init
+  ./babel serve --open
   ./babel serve 127.0.0.1:8080
   ./babel install
   ./babel status
   ./babel -f prompt.md -gate -o out.txt
 
-Babel selects an available local port (127.0.0.1:8080–8099) and tries to open
-your browser. If it does not open, use the address printed in the terminal.
-程序自动选择本机可用端口并尝试打开浏览器；未自动打开时访问终端显示的地址。
+Note: Running bare babel / babel.exe with no arguments prints --help and exits.
+Only Babel.app (-app) or "babel serve --open" automatically opens your browser;
+otherwise visit the local address printed in the terminal (default 127.0.0.1:8080).
+说明：直接无参数运行 babel / babel.exe 仅打印帮助信息后退出；仅 Babel.app（-app）或
+babel serve --open 会自动打开浏览器，其余方式请访问终端输出的地址（默认 127.0.0.1:8080）。
 
 In model settings, save your API request URL, API key and model name, then
 paste a prompt to compile. You supply the model service; none is bundled.
