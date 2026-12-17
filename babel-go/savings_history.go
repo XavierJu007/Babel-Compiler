@@ -672,7 +672,7 @@ func (s *savingsStore) queryWithLedger(rangeKey string, now time.Time, ledger *t
 
 func savingsFilePath() string {
 	const localFile = "babel.savings.json"
-	if _, err := os.Stat("babel.config.json"); err == nil {
+	if hasLocalWorkspaceConfig() {
 		return localFile
 	}
 	home, err := os.UserHomeDir()

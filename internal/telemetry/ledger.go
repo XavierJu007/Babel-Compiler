@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"os"
@@ -27,6 +28,9 @@ const (
 	DefaultMaxModelCalls     = 200000
 	DefaultMaxCompileEntries = 20000
 	maxRollupMinutes         = 10240
+	// Matches audit history's 256 MiB ceiling so max-capacity (100k entries + 200k calls)
+	// ledgers still reload cleanly while blocking unbounded reads / OOM.
+	maxLedgerFileBytes int64 = 256 << 20
 )
 
 // LedgerEntry is a single immutable cost-accounting record with request-time pricing snapshot.
@@ -3092,13 +3096,57 @@ func (s *MemoryLedgerStore) SaveWithStatus(path string) (wrote bool, err error) 
 	return true, nil
 }
 
+func readBoundedRegularLedgerFile(path string, maxBytes int64) ([]byte, error) {
+	f, finfo, err := openRegularLedgerFileReadOnly(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	size := finfo.Size()
+	if size > maxBytes {
+		return nil, fmt.Errorf("ledger file exceeds %d byte limit: %s", maxBytes, path)
+	}
+	initCap := int(size) + 1
+	if initCap < 512 {
+		initCap = 512
+	}
+	buf := make([]byte, 0, initCap)
+	lr := io.LimitReader(f, maxBytes+1)
+	for {
+		if len(buf) == cap(buf) {
+			nextCap := cap(buf) * 2
+			if int64(nextCap) > maxBytes+1 {
+				nextCap = int(maxBytes + 1)
+			}
+			if nextCap <= len(buf) {
+				nextCap = len(buf) + 1
+			}
+			next := make([]byte, len(buf), nextCap)
+			copy(next, buf)
+			buf = next
+		}
+		n, readErr := lr.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if readErr != nil {
+			if readErr == io.EOF {
+				break
+			}
+			return nil, readErr
+		}
+	}
+	if int64(len(buf)) > maxBytes {
+		return nil, fmt.Errorf("ledger file exceeds %d byte limit: %s", maxBytes, path)
+	}
+	return buf, nil
+}
+
 // Load reads a compact JSON ledger file into memory, pruning expired entries.
 // Supports both ledger-v2 and legacy ledger-v1 schemas.
 func (s *MemoryLedgerStore) Load(path string) error {
 	if strings.TrimSpace(path) == "" {
 		return nil
 	}
-	data, err := os.ReadFile(path)
+	data, err := readBoundedRegularLedgerFile(path, maxLedgerFileBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil

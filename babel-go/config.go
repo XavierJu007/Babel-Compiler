@@ -79,6 +79,21 @@ func expandConfigHomePrefix(p string) string {
 	return p
 }
 
+// hasLocalWorkspaceConfig reports whether the active config is a regular
+// ./babel.config.json file in the current working directory. It returns false
+// when an explicit --config override or BABEL_CONFIG env is set, and uses
+// os.Lstat + IsRegular so symlinks are never followed into CWD state.
+func hasLocalWorkspaceConfig() bool {
+	if currentConfigPathOverride() != "" {
+		return false
+	}
+	if strings.TrimSpace(os.Getenv("BABEL_CONFIG")) != "" {
+		return false
+	}
+	info, err := os.Lstat("babel.config.json")
+	return err == nil && info.Mode().IsRegular()
+}
+
 // defaultConfigPath resolves the active Babel config file path.
 // Precedence: explicit --config override > BABEL_CONFIG env > ./babel.config.json > ~/.babel_config.json.
 func defaultConfigPath() string {
@@ -89,7 +104,7 @@ func defaultConfigPath() string {
 		return expandConfigHomePrefix(envPath)
 	}
 	localCfg := "babel.config.json"
-	if info, err := os.Lstat(localCfg); err == nil && info.Mode().IsRegular() {
+	if hasLocalWorkspaceConfig() {
 		return localCfg
 	}
 	home, err := os.UserHomeDir()
@@ -501,6 +516,10 @@ func writeConfigFile(cfg Config) error {
 		_ = f.Close()
 		return err
 	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}
@@ -581,7 +600,7 @@ func probeProfileContext(ctx context.Context, p Profile) ProbeResult {
 		return res
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", actualURL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(withActiveServerSelfLoopGuard(ctx), "POST", actualURL, bytes.NewReader(body))
 	if err != nil {
 		res.Detail = "目标 URL 无效: " + sanitizeOutboundError(err).Error()
 		res.Hint = "填写服务商实际接收 POST 的 http(s) 请求 URL；只填到 /v1 时自动补 /chat/completions"

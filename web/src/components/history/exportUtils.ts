@@ -24,9 +24,27 @@ export function escapeCSVCell(value: unknown): string {
   return raw;
 }
 
+function redactDiagnosticValue<T>(value: T): T {
+  if (typeof value === 'string') {
+    return redactDiagnosticText(value) as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactDiagnosticValue(item)) as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = redactDiagnosticValue(v);
+    }
+    return out as T;
+  }
+  return value;
+}
+
 export function sanitizeAuditEntry(entry: AuditHistoryEntry): AuditHistoryEntry {
+  const redacted = redactDiagnosticValue(entry);
   return {
-    ...entry,
+    ...redacted,
     reason: redactDiagnosticText(entry.reason || ''),
     original: redactDiagnosticText(entry.original || ''),
     compiled: redactDiagnosticText(entry.compiled || ''),
@@ -90,7 +108,7 @@ export function buildAuditJSON(
       count: entries.length,
       entries: entries.map(sanitizeAuditEntry),
     },
-    null,
+    (_key, value) => (typeof value === 'string' ? redactDiagnosticText(value) : value),
     2,
   );
 }

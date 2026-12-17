@@ -1105,3 +1105,225 @@ func TestLogsWeakETagStableAcrossServerTimeUnixAndSnapshotSeq(t *testing.T) {
 		t.Fatalf("conditional GET /api/logs status=%d bodyLen=%d; want 304 empty", wB.Code, wB.Body.Len())
 	}
 }
+
+func TestProxyLogsInspectorRedactionSEC02(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	setLogRedactEnabled(true)
+
+	const (
+		secretQuery  = "AIzaSySecret1234567890"
+		secretSK     = "sk-proj-secret1234567890abcdef"
+		secretBearer = "secret-tok-99999999"
+	)
+	rawSecrets := []string{secretQuery, secretSK, secretBearer}
+	assertNoRawSecrets := func(label, body string) {
+		t.Helper()
+		for _, sec := range rawSecrets {
+			if strings.Contains(body, sec) {
+				t.Fatalf("%s leaked raw secret %q in payload:\n%s", label, sec, body)
+			}
+		}
+	}
+
+	// 1. Live sibling logs + pending (not-yet-landed) log enriched with secrets in every inspector field.
+	for _, id := range []string{"sec02-live-1", "sec02-live-2"} {
+		appendProxyLog(ProxyLog{
+			ID:       id,
+			Protocol: "gemini",
+			Role:     "user",
+			Decision: "kept_original",
+			Original: "clean original text",
+			Compiled: "clean original text",
+		})
+	}
+
+	origEvidence := []string{
+		`dropped literal: "https://generativelanguage.googleapis.com/v1beta/models?key=` + secretQuery + `"`,
+		"token=" + secretSK,
+	}
+	origIssues := []string{
+		"missing literal: Bearer " + secretBearer,
+		"url ?key=" + secretQuery + " dropped",
+	}
+	upd := inspectorUpdatePayload{
+		RequestID:     "req-sec02-live",
+		ClientName:    "Gemini CLI",
+		UpstreamModel: "gemini-2.5-pro",
+		Mode:          "live",
+		ReasonCode:    telemetry.ReasonValidationFailedFallback,
+		ReasonLabel:   "校验失败 " + secretSK,
+		ReasonDetail:  "dropped ?key=" + secretQuery + " and Bearer " + secretBearer + " and " + secretSK,
+		BlockReasons: []telemetry.BlockReason{
+			{
+				Role:             "tool:?key=" + secretQuery,
+				Strategy:         "deep",
+				ReasonCode:       telemetry.ReasonValidationFailedFallback,
+				ReasonLabel:      "fallback Bearer " + secretBearer,
+				ValidationMethod: "local_guards",
+			},
+		},
+		WhyAdopted: []string{"evidence " + secretSK + " & Bearer " + secretBearer},
+		Stages: []telemetry.StageTiming{
+			{
+				Name:       "validate",
+				Label:      "语义校验",
+				Executed:   true,
+				Status:     "failed",
+				DurationMs: 12.5,
+				Method:     "local_guards",
+				Detail:     "validation rejected: ?key=" + secretQuery + " / " + secretSK,
+				Evidence:   origEvidence,
+				Attempts: []telemetry.ValidationAttempt{
+					{
+						Attempt:    1,
+						Method:     "local_guards",
+						Status:     "failed",
+						DurationMs: 12.5,
+						Detail:     "attempt failed for Bearer " + secretBearer,
+						Issues:     origIssues,
+					},
+				},
+			},
+		},
+		Metering: &telemetry.MeteringDetail{OriginalTokens: 300, SentTokens: 300, SavedTokens: 0},
+	}
+
+	enrichProxyLogsInspector([]string{"sec02-live-1", "sec02-live-2", "sec02-pending-1"}, upd)
+
+	// Caller's original nested slices must remain untouched (no in-place mutation).
+	if !strings.Contains(origEvidence[0], secretQuery) || !strings.Contains(origIssues[0], secretBearer) {
+		t.Fatalf("enrichProxyLogsInspector mutated caller's nested slices in place")
+	}
+
+	// Land the pending entry after enrichment to verify pendingLogInspectors path.
+	appendProxyLog(ProxyLog{
+		ID:       "sec02-pending-1",
+		Protocol: "gemini",
+		Role:     "user",
+		Decision: "kept_original",
+		Original: "clean pending body",
+		Compiled: "clean pending body",
+	})
+
+	// Also test direct appendProxyLog with pre-populated inspector fields & outcome note with secret.
+	appendProxyLog(ProxyLog{
+		ID:           "sec02-direct-1",
+		Protocol:     "openai",
+		Role:         "user",
+		Decision:     "adopted",
+		Original:     "clean body",
+		Compiled:     "clean comp",
+		ReasonDetail: "inline detail " + secretSK,
+		Stages: []telemetry.StageTiming{{
+			Name:     "validate",
+			Detail:   "inline stage Bearer " + secretBearer,
+			Evidence: []string{"https://example.com?key=" + secretQuery},
+		}},
+	})
+	markProxyLogsUpstreamOutcomeWithStatusSync([]string{"sec02-direct-1"}, "upstream_error", "upstream failed at ?key="+secretQuery, 502)
+
+	// Verify sibling slice sharing & exact-cap immutability preserved across live sibling logs.
+	logsMutex.RLock()
+	var live1, live2 ProxyLog
+	for _, l := range proxyLogs {
+		if l.ID == "sec02-live-1" {
+			live1 = l
+		} else if l.ID == "sec02-live-2" {
+			live2 = l
+		}
+	}
+	logsMutex.RUnlock()
+	if !live1.Redacted || !live2.Redacted {
+		t.Fatalf("expected Redacted=true on enriched proxy logs, got live1=%v live2=%v", live1.Redacted, live2.Redacted)
+	}
+	if unsafe.SliceData(live1.Stages) != unsafe.SliceData(live2.Stages) ||
+		unsafe.SliceData(live1.Stages[0].Evidence) != unsafe.SliceData(live2.Stages[0].Evidence) ||
+		unsafe.SliceData(live1.Stages[0].Attempts) != unsafe.SliceData(live2.Stages[0].Attempts) ||
+		unsafe.SliceData(live1.Stages[0].Attempts[0].Issues) != unsafe.SliceData(live2.Stages[0].Attempts[0].Issues) {
+		t.Fatalf("expected immutable shared nested stage slices across sibling ProxyLogs")
+	}
+	if cap(live1.Stages) != len(live1.Stages) ||
+		cap(live1.Stages[0].Evidence) != len(live1.Stages[0].Evidence) ||
+		cap(live1.Stages[0].Attempts) != len(live1.Stages[0].Attempts) ||
+		cap(live1.Stages[0].Attempts[0].Issues) != len(live1.Stages[0].Attempts[0].Issues) {
+		t.Fatalf("expected exact-capacity clamped slices on immutable stage slices")
+	}
+
+	// Verify HTTP endpoints /api/logs, /api/logs?id=..., /api/history, /api/history?id=... leak zero secrets.
+	mux := newServerMux()
+	for _, path := range []string{
+		"/api/logs",
+		"/api/logs?id=sec02-live-1",
+		"/api/logs?id=sec02-pending-1",
+		"/api/logs?id=sec02-direct-1",
+		"/api/history",
+		"/api/history?id=sec02-live-1",
+		"/api/history?id=sec02-pending-1",
+		"/api/history?id=sec02-direct-1",
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, rec.Code, rec.Body.String())
+		}
+		assertNoRawSecrets("GET "+path, rec.Body.String())
+		if !strings.Contains(rec.Body.String(), "***[REDACTED]") {
+			t.Fatalf("GET %s expected redacted markers in response: %s", path, rec.Body.String())
+		}
+	}
+
+	// 2. Verify telemetry_bridge observation recorders scrub secrets before StageTrace / DryRunLab.
+	tracker := &requestUsageTracker{}
+	tctx := withRequestUsageTracker(context.Background(), tracker)
+	recordRequestBlockReason(tctx, "tool:?key="+secretQuery, "deep", telemetry.ReasonValidationFailedFallback, "fallback "+secretSK, "local_guards")
+	recordRequestLiteralRepairObservation(tctx, time.Millisecond, false, "repair failed for Bearer "+secretBearer)
+	recordRequestValidationObservation(tctx, "local_guards", "failed", 2*time.Millisecond, []string{
+		"dropped ?key=" + secretQuery,
+		"dropped " + secretSK,
+	})
+	recordRequestValidationRejectionReused(tctx, "local_guards", []string{"cached rejection Bearer " + secretBearer})
+	recordRequestValidationRepaired(tctx, "local_guards", true, "reused for ?key="+secretQuery)
+	obs := tracker.snapshotObservations()
+	obsJSON, err := json.Marshal(struct {
+		BlockReasons     []telemetry.BlockReason
+		PrimaryReason    string
+		ValidationIssues []string
+		RejIssues        []string
+		Attempts         []telemetry.ValidationAttempt
+	}{
+		BlockReasons:     obs.blockReasons,
+		PrimaryReason:    obs.primaryFallbackReason,
+		ValidationIssues: obs.validationIssues,
+		RejIssues:        obs.validationRejectionIssues,
+		Attempts:         obs.validationAttempts,
+	})
+	if err != nil {
+		t.Fatalf("marshal obs: %v", err)
+	}
+	assertNoRawSecrets("telemetry_bridge snapshotObservations", string(obsJSON))
+
+	// 3. When logRedactEnabled=false, /api/logs preserves raw inspector fields while audit_history still redacts via COW without mutating proxyLogs.
+	setLogRedactEnabled(false)
+	appendProxyLog(ProxyLog{
+		ID:       "sec02-noredact-1",
+		Protocol: "openai",
+		Role:     "user",
+		Decision: "kept_original",
+		Original: "clean text",
+		Compiled: "clean text",
+	})
+	enrichProxyLogsInspector([]string{"sec02-noredact-1"}, upd)
+
+	recLog := httptest.NewRecorder()
+	mux.ServeHTTP(recLog, httptest.NewRequest(http.MethodGet, "/api/logs?id=sec02-noredact-1", nil))
+	if recLog.Code != http.StatusOK || !strings.Contains(recLog.Body.String(), secretSK) {
+		t.Fatalf("expected unredacted /api/logs when logRedactEnabled=false, code=%d body=%s", recLog.Code, recLog.Body.String())
+	}
+	recHist := httptest.NewRecorder()
+	mux.ServeHTTP(recHist, httptest.NewRequest(http.MethodGet, "/api/history?id=sec02-noredact-1", nil))
+	if recHist.Code != http.StatusOK {
+		t.Fatalf("GET /api/history?id=sec02-noredact-1 status=%d", recHist.Code)
+	}
+	assertNoRawSecrets("GET /api/history (toggle off)", recHist.Body.String())
+}

@@ -19,6 +19,8 @@ func isolateProxyState(t *testing.T) {
 	resetProxyBreakdownMetrics()
 	resetWarmupAdmissionCache()
 	resetAllTelemetryState()
+	validationCache.Reset()
+	negativeCache.Reset()
 	proxyMetrics.validatorCallsTotal.Store(0)
 	proxyMetrics.validatorPromptTokensTotal.Store(0)
 	proxyMetrics.validatorCompletionTokensTotal.Store(0)
@@ -27,12 +29,19 @@ func isolateProxyState(t *testing.T) {
 	proxyTerminalLogEnabled.Store(false)
 	drainAsyncLogRedaction(time.Second)
 	oldLogRedactAsync := logRedactAsync.Swap(false)
+	oldLogRedactEnabled := isLogRedactEnabled()
+	oldCompileSem := proxyCompileSem
+	oldBlockConcurrency := proxyBlockConcurrency
+	oldCompileQueueTimeout := proxyCompileQueueTimeout
+	oldNegativeCache := negativeCache
 	cacheMutex.Lock()
 	oldCache := diskCache
 	diskCache = make(map[string]CacheEntry)
 	cacheMutex.Unlock()
 	logsMutex.Lock()
 	oldLogs := proxyLogs
+	oldProxyLogsMaxBytes := proxyLogsMaxBytes
+	oldProxyLogsMaxEntries := proxyLogsMaxEntries
 	proxyLogs = nil
 	resetProxyLogPoolLocked()
 	logsMutex.Unlock()
@@ -53,20 +62,41 @@ func isolateProxyState(t *testing.T) {
 	oldWarmup := proxyAsyncWarmup
 	oldMinHits := proxyWarmupUserMinHits
 	oldOverrideSources := proxyPolicyOverrideSources
+	oldCLIOverrides := proxyCLIPolicyOverrides
 	oldRevision := proxyPolicyRevision
+	oldMinRunes := proxyMinRunes
+	oldSkipNonProse := proxySkipNonProse
+	oldValCacheTTL := proxyValidationCacheTTL
+	oldNegCacheTTL := proxyNegativeCacheTTL
+	oldAutoRepairLiterals := proxyAutoRepairLiterals
+	oldCompressToolDescs := proxyCompressToolDescriptions
+	oldEnableCodeBlockDedup := proxyEnableCodeBlockDedup
+	oldDefaultDomains := append([]string(nil), proxyDefaultDomains...)
+	oldToolResultKeepRecent := proxyToolResultKeepRecent
+	oldWarmupWorkers := proxyWarmupWorkers
 	proxyMode = ""
 	proxyDryRun = false
 	proxyPolicyOverrideSources = make(map[string]string)
+	proxyCLIPolicyOverrides = make(map[string]bool)
 	proxyPolicyMu.Unlock()
 	t.Cleanup(func() {
 		drainShadowWarmup(2 * time.Second)
 		drainAsyncLogRedaction(time.Second)
 		logRedactAsync.Store(oldLogRedactAsync)
+		setLogRedactEnabled(oldLogRedactEnabled)
+		proxyCompileSem = oldCompileSem
+		proxyBlockConcurrency = oldBlockConcurrency
+		proxyCompileQueueTimeout = oldCompileQueueTimeout
+		negativeCache = oldNegativeCache
+		validationCache.Reset()
+		negativeCache.Reset()
 		cacheMutex.Lock()
 		diskCache = oldCache
 		cacheMutex.Unlock()
 		logsMutex.Lock()
 		proxyLogs = oldLogs
+		proxyLogsMaxBytes = oldProxyLogsMaxBytes
+		proxyLogsMaxEntries = oldProxyLogsMaxEntries
 		rebuildProxyLogPoolLocked()
 		logsMutex.Unlock()
 		compilerCB = oldBreaker
@@ -84,7 +114,18 @@ func isolateProxyState(t *testing.T) {
 		proxyAsyncWarmup = oldWarmup
 		proxyWarmupUserMinHits = oldMinHits
 		proxyPolicyOverrideSources = oldOverrideSources
+		proxyCLIPolicyOverrides = oldCLIOverrides
 		proxyPolicyRevision = oldRevision
+		proxyMinRunes = oldMinRunes
+		proxySkipNonProse = oldSkipNonProse
+		proxyValidationCacheTTL = oldValCacheTTL
+		proxyNegativeCacheTTL = oldNegCacheTTL
+		proxyAutoRepairLiterals = oldAutoRepairLiterals
+		proxyCompressToolDescriptions = oldCompressToolDescs
+		proxyEnableCodeBlockDedup = oldEnableCodeBlockDedup
+		proxyDefaultDomains = oldDefaultDomains
+		proxyToolResultKeepRecent = oldToolResultKeepRecent
+		proxyWarmupWorkers = oldWarmupWorkers
 		proxyPolicyMu.Unlock()
 		resetServerRuntimeOverrides()
 		resetProxyBreakdownMetrics()

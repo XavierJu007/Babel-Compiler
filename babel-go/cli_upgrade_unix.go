@@ -3,13 +3,17 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"syscall"
+	"time"
 )
 
 // replaceBinaryAtomic writes newBinary to a temporary file in targetPath's directory,
@@ -60,6 +64,37 @@ func isProcessAlive(pid int) bool {
 	}
 	err := syscall.Kill(pid, 0)
 	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+func isBabelProcess(pid int, expectedExec string) bool {
+	if pid <= 0 {
+		return false
+	}
+	if runtime.GOOS == "linux" {
+		if target, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); err == nil {
+			return matchesBabelExecutable(target, expectedExec)
+		} else if _, selfErr := os.Readlink("/proc/self/exe"); selfErr == nil {
+			return false
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "comm=").Output(); err == nil {
+		if comm := strings.TrimSpace(string(out)); comm != "" {
+			if matchesBabelExecutable(comm, expectedExec) {
+				return true
+			}
+			if runtime.GOOS != "linux" || len(comm) < 15 {
+				return false
+			}
+		}
+	}
+	if out, err := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "args=").Output(); err == nil {
+		if fields := strings.Fields(strings.TrimSpace(string(out))); len(fields) > 0 {
+			return matchesBabelExecutable(fields[0], expectedExec)
+		}
+	}
+	return false
 }
 
 func terminateProcessGraceful(pid int) error {

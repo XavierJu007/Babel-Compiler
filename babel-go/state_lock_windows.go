@@ -3,10 +3,45 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"syscall"
 	"unsafe"
 )
+
+func openStateLockFile(lockPath string, create bool) (*os.File, error) {
+	linfo, lerr := os.Lstat(lockPath)
+	if lerr == nil {
+		if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+			return nil, fmt.Errorf("%w: %s", errInvalidStateLockFile, lockPath)
+		}
+	} else if !os.IsNotExist(lerr) {
+		return nil, lerr
+	}
+	flags := os.O_RDWR
+	if create {
+		flags |= os.O_CREATE
+	}
+	f, err := os.OpenFile(lockPath, flags, 0600)
+	if err != nil {
+		return nil, err
+	}
+	finfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !finfo.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: %s", errInvalidStateLockFile, lockPath)
+	}
+	linfo2, err := os.Lstat(lockPath)
+	if err != nil || linfo2.Mode()&os.ModeSymlink != 0 || !linfo2.Mode().IsRegular() || !os.SameFile(finfo, linfo2) {
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: %s", errInvalidStateLockFile, lockPath)
+	}
+	return f, nil
+}
 
 var (
 	modKernel32      = syscall.NewLazyDLL("kernel32.dll")

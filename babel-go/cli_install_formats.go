@@ -56,6 +56,10 @@ func writeFileAtomicWithPerm(targetPath string, data []byte, perm os.FileMode) e
 		_ = f.Close()
 		return err
 	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}

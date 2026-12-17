@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BabelApiError, apiClient } from '../api/client';
 import type { HealthResponse, ProxyLog, ProxyLogsResponse } from '../api/types';
 import { ToastProvider } from '../components/ui/ToastProvider';
+import ProxyLogStream from '../components/proxy/ProxyLogStream';
 import ProxyView from './ProxyView';
 
 function makeHealth(requestsTotal = 40): HealthResponse {
@@ -672,5 +673,114 @@ describe('ProxyView', () => {
     expect(within(drawer).queryByText('tool_result_distill')).not.toBeInTheDocument();
     expect(within(drawer).queryByText('code_block_dedup')).not.toBeInTheDocument();
     expect(within(drawer).queryByText('code_block_dedup+tool_result_distill')).not.toBeInTheDocument();
+  });
+
+  it('redacts nested secrets in stages, block_reasons, reason_detail, and why_adopted during LiveRequestList and ProxyLogStream JSON export (SEC-02)', async () => {
+    const secretQuery = 'AIzaSySecret1234567890';
+    const secretSK = 'sk-proj-secret1234567890abcdef';
+    const secretBearer = 'secret-tok-99999999';
+    const secretAssign = 'mySuperSecretKey99';
+
+    const secretLog: ProxyLog = {
+      id: 'sec02-export-1',
+      timestamp: '2026-12-17 10:15:00',
+      protocol: 'gemini',
+      dialect: 'mixed',
+      decision: 'kept_original',
+      role: `tool:?key=${secretQuery}`,
+      original: `orig ${secretSK}`,
+      compiled: `orig ${secretSK}`,
+      ratio: '0.0%',
+      cache_hit: false,
+      redacted: false,
+      reason: `fallback ${secretSK}`,
+      reason_code: 'validation_failed_fallback',
+      reason_label: `校验失败 Bearer ${secretBearer}`,
+      reason_detail: `dropped "https://api.example.com/v1?key=${secretQuery}" api_key="${secretAssign}"`,
+      why_adopted: [`why Bearer ${secretBearer}`],
+      block_reasons: [
+        {
+          role: `tool:?key=${secretQuery}`,
+          strategy: 'deep',
+          reason_code: 'validation_failed_fallback',
+          reason_label: `label ${secretSK}`,
+        },
+      ],
+      stages: [
+        {
+          name: 'validate',
+          label: '语义校验',
+          executed: true,
+          status: 'failed',
+          duration_ms: 11,
+          detail: `stage ${secretSK}`,
+          evidence: [`missing "https://host/v1?key=${secretQuery}"`],
+          attempts: [
+            {
+              attempt: 1,
+              method: 'local_guards',
+              status: 'failed',
+              detail: `attempt Bearer ${secretBearer}`,
+              issues: [`dropped "https://host/v1?key=${secretQuery}"`, `token ${secretSK}`],
+            },
+          ],
+        },
+      ],
+    };
+
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const createObjectURL = vi.fn((_blob: Blob) => 'blob:sec02');
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createObjectURL });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
+
+    const readBlob = (blob: Blob) =>
+      new Promise<string>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.readAsText(blob);
+      });
+
+    // 1. LiveRequestList (via ProxyView)
+    vi.spyOn(apiClient, 'getLogs').mockResolvedValue(makeLogsResponse([secretLog], 1, 1));
+    const { unmount } = render(
+      <ToastProvider>
+        <ProxyView health={makeHealth(40)} authRevision={0} />
+      </ToastProvider>,
+    );
+    await screen.findByText('2026-12-17 10:15:00');
+    fireEvent.click(screen.getByRole('button', { name: /导出 JSON/ }));
+    await waitFor(() => {
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+    });
+    const liveText = await readBlob(createObjectURL.mock.calls[0][0] as Blob);
+    for (const secret of [secretQuery, secretSK, secretBearer, secretAssign]) {
+      expect(liveText).not.toContain(secret);
+    }
+    const liveParsed = JSON.parse(liveText) as { logs: ProxyLog[] };
+    expect(liveParsed.logs[0].stages?.[0]?.evidence?.[0]).toBe('missing "https://host/v1?key=***[REDACTED]"');
+    expect(liveParsed.logs[0].stages?.[0]?.attempts?.[0]?.issues?.[0]).toBe(
+      'dropped "https://host/v1?key=***[REDACTED]"',
+    );
+    expect(liveParsed.logs[0].reason_detail).toContain('api_key="***[REDACTED]"');
+    unmount();
+
+    // 2. ProxyLogStream standalone component
+    render(
+      <ToastProvider>
+        <ProxyLogStream authRevision={0} />
+      </ToastProvider>,
+    );
+    await screen.findByText('2026-12-17 10:15:00');
+    fireEvent.click(screen.getByRole('button', { name: /导出 JSON/ }));
+    await waitFor(() => {
+      expect(clickSpy).toHaveBeenCalledTimes(2);
+    });
+    const streamText = await readBlob(createObjectURL.mock.calls[1][0] as Blob);
+    for (const secret of [secretQuery, secretSK, secretBearer, secretAssign]) {
+      expect(streamText).not.toContain(secret);
+    }
+    const streamParsed = JSON.parse(streamText) as { logs: ProxyLog[] };
+    expect(streamParsed.logs[0].stages?.[0]?.attempts?.[0]?.detail).toBe('attempt Bearer ***[REDACTED]');
+    expect(streamParsed.logs[0].block_reasons?.[0]?.reason_label).toBe('label sk-***[REDACTED]');
   });
 });

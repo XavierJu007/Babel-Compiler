@@ -293,6 +293,8 @@ func recordRequestBlockReason(ctx context.Context, role, strategy string, code t
 	if tr == nil || code == "" {
 		return
 	}
+	role, _ = redactSecretText(role)
+	reason, _ = redactSecretText(reason)
 	label, _ := telemetry.ReasonMeta(code)
 	tr.mu.Lock()
 	tr.blockReasons = append(tr.blockReasons, telemetry.BlockReason{
@@ -474,6 +476,7 @@ func recordRequestLiteralRepairObservation(ctx context.Context, d time.Duration,
 	if tr == nil {
 		return
 	}
+	detail, _ = redactSecretText(detail)
 	status := "failed"
 	if succeeded {
 		status = "repaired"
@@ -497,7 +500,10 @@ func recordRequestValidationObservation(ctx context.Context, method, status stri
 	}
 	var issuesCopy []string
 	if len(issues) > 0 {
-		issuesCopy = append([]string(nil), issues...)
+		issuesCopy = make([]string, len(issues))
+		for i, iss := range issues {
+			issuesCopy[i], _ = redactSecretText(iss)
+		}
 	}
 	tr.mu.Lock()
 	tr.validationExecuted = true
@@ -526,6 +532,7 @@ func recordRequestValidationRepaired(ctx context.Context, method string, reused 
 	if tr == nil {
 		return
 	}
+	detail, _ = redactSecretText(detail)
 	tr.mu.Lock()
 	tr.validationRepaired = true
 	tr.validationIssues = nil
@@ -576,7 +583,10 @@ func recordRequestValidationRejectionReused(ctx context.Context, cachedMethod st
 	}
 	var issuesCopy []string
 	if len(issues) > 0 {
-		issuesCopy = append([]string(nil), issues...)
+		issuesCopy = make([]string, len(issues))
+		for i, iss := range issues {
+			issuesCopy[i], _ = redactSecretText(iss)
+		}
 	}
 	tr.mu.Lock()
 	tr.validationRejectionReused = true
@@ -1359,7 +1369,7 @@ func persistenceHealthSnapshot() telemetry.PersistenceHealth {
 
 func ledgerFilePath() string {
 	const localFile = "babel.ledger.json"
-	if _, err := os.Stat("babel.config.json"); err == nil {
+	if hasLocalWorkspaceConfig() {
 		return localFile
 	}
 	home, err := os.UserHomeDir()

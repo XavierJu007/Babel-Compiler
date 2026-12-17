@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strconv"
@@ -20,16 +21,17 @@ import (
 )
 
 type daemonInstanceInfo struct {
-	PID          int       `json:"pid"`
-	Addr         string    `json:"addr"`
-	Version      string    `json:"version,omitempty"`
-	Commit       string    `json:"commit,omitempty"`
-	Mode         string    `json:"mode,omitempty"`
-	Executable   string    `json:"executable,omitempty"`
-	StartedAt    time.Time `json:"started_at,omitempty"`
-	Alive        bool      `json:"alive"`
-	VersionDrift bool      `json:"version_drift"`
-	RecordPath   string    `json:"record_path,omitempty"`
+	PID            int       `json:"pid"`
+	Addr           string    `json:"addr"`
+	Version        string    `json:"version,omitempty"`
+	Commit         string    `json:"commit,omitempty"`
+	Mode           string    `json:"mode,omitempty"`
+	Executable     string    `json:"executable,omitempty"`
+	StartedAt      time.Time `json:"started_at,omitempty"`
+	Alive          bool      `json:"alive"`
+	HealthVerified bool      `json:"health_verified"`
+	VersionDrift   bool      `json:"version_drift"`
+	RecordPath     string    `json:"record_path,omitempty"`
 }
 
 type daemonHealthSummary struct {
@@ -50,12 +52,94 @@ type daemonHealthSummary struct {
 // Package-level hooks for deterministic unit testing.
 var (
 	daemonProcessAliveFunc  = isProcessAlive
+	daemonProcessVerifyFunc = isBabelProcess
 	daemonTerminateFunc     = terminateProcessGraceful
 	daemonIsInteractiveFunc = isTerminalReader
 	daemonNowFunc           = time.Now
 	daemonStopWaitTimeout   = 3 * time.Second
 	daemonHealthProbeLimit  = 300 * time.Millisecond
 )
+
+func verifyDaemonProcess(pid int, expectedExec string) bool {
+	if reflect.ValueOf(daemonProcessVerifyFunc).Pointer() != reflect.ValueOf(isBabelProcess).Pointer() {
+		return daemonProcessVerifyFunc(pid, expectedExec)
+	}
+	if reflect.ValueOf(daemonProcessAliveFunc).Pointer() != reflect.ValueOf(isProcessAlive).Pointer() {
+		return daemonProcessAliveFunc(pid)
+	}
+	return daemonProcessVerifyFunc(pid, expectedExec)
+}
+
+func normalizeExecutablePath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.TrimSuffix(s, " (deleted)")
+	return strings.TrimSpace(s)
+}
+
+func executableBasename(p string) string {
+	s := normalizeExecutablePath(p)
+	if s == "" {
+		return ""
+	}
+	if idx := strings.LastIndexAny(s, `/\`); idx >= 0 {
+		s = s[idx+1:]
+	}
+	return s
+}
+
+func equalExecutablePath(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func isBabelBinaryName(name string) bool {
+	base := strings.ToLower(executableBasename(name))
+	if base == "" {
+		return false
+	}
+	switch base {
+	case "babel", "babel.exe", "babel-compiler", "babel-compiler.exe", "babel-go.test", "babel-go.test.exe":
+		return true
+	}
+	return strings.HasPrefix(base, "babel.exe.old-") || strings.HasPrefix(base, "babel.old-")
+}
+
+func matchesBabelExecutable(actual, expectedExec string) bool {
+	actualNorm := normalizeExecutablePath(actual)
+	if actualNorm == "" {
+		return false
+	}
+	if isBabelBinaryName(actualNorm) {
+		return true
+	}
+	expNorm := normalizeExecutablePath(expectedExec)
+	if expNorm == "" {
+		return false
+	}
+	cleanActual := filepath.Clean(actualNorm)
+	cleanExp := filepath.Clean(expNorm)
+	if equalExecutablePath(cleanActual, cleanExp) {
+		return true
+	}
+	if evalActual, err1 := filepath.EvalSymlinks(cleanActual); err1 == nil {
+		if evalExp, err2 := filepath.EvalSymlinks(cleanExp); err2 == nil {
+			if equalExecutablePath(filepath.Clean(evalActual), filepath.Clean(evalExp)) {
+				return true
+			}
+		}
+	}
+	if !strings.ContainsAny(actualNorm, `/\`) {
+		if equalExecutablePath(actualNorm, executableBasename(expNorm)) {
+			return true
+		}
+	}
+	return false
+}
 
 func babelRuntimeDir() (string, error) {
 	home, err := os.UserHomeDir()
@@ -198,9 +282,10 @@ func discoverLiveDaemons(currentVer string) []daemonInstanceInfo {
 	}
 
 	type candidate struct {
-		rec        instanceProofRecord
-		recordPath string
-		modTime    time.Time
+		rec         instanceProofRecord
+		recordPath  string
+		recordPaths []string
+		modTime     time.Time
 	}
 	dedup := make(map[string]candidate)
 
@@ -231,12 +316,19 @@ func discoverLiveDaemons(currentVer string) []daemonInstanceInfo {
 			key = fmt.Sprintf("%d|%s", rec.PID, rec.Addr)
 		}
 		cand := candidate{
-			rec:        rec,
-			recordPath: fullPath,
-			modTime:    fi.ModTime().UTC(),
+			rec:         rec,
+			recordPath:  fullPath,
+			recordPaths: []string{fullPath},
+			modTime:     fi.ModTime().UTC(),
 		}
-		if prev, exists := dedup[key]; !exists || daemonAddrPriority(rec.Addr) < daemonAddrPriority(prev.rec.Addr) {
+		if prev, exists := dedup[key]; !exists {
 			dedup[key] = cand
+		} else if daemonAddrPriority(rec.Addr) < daemonAddrPriority(prev.rec.Addr) {
+			cand.recordPaths = append(prev.recordPaths, fullPath)
+			dedup[key] = cand
+		} else {
+			prev.recordPaths = append(prev.recordPaths, fullPath)
+			dedup[key] = prev
 		}
 	}
 
@@ -251,7 +343,9 @@ func discoverLiveDaemons(currentVer string) []daemonInstanceInfo {
 		}
 		instVer := strings.TrimSpace(rec.Version)
 		instMode := strings.TrimSpace(rec.Mode)
+		healthVerified := false
 		if health, ok := probeDaemonHealthz(rec.Addr, rec.Token, daemonHealthProbeLimit); ok {
+			healthVerified = strings.TrimSpace(rec.Token) != ""
 			if instVer == "" && health.Version != "" {
 				instVer = health.Version
 			}
@@ -259,20 +353,27 @@ func discoverLiveDaemons(currentVer string) []daemonInstanceInfo {
 				instMode = health.ProxyMode
 			}
 		}
+		if !healthVerified && !verifyDaemonProcess(rec.PID, rec.Executable) {
+			for _, p := range cand.recordPaths {
+				_ = os.Remove(p)
+			}
+			continue
+		}
 		if instMode == "" {
 			instMode = "active"
 		}
 		result = append(result, daemonInstanceInfo{
-			PID:          rec.PID,
-			Addr:         strings.TrimSpace(rec.Addr),
-			Version:      instVer,
-			Commit:       strings.TrimSpace(rec.Commit),
-			Mode:         instMode,
-			Executable:   strings.TrimSpace(rec.Executable),
-			StartedAt:    startedAt,
-			Alive:        true,
-			VersionDrift: isDaemonVersionDrifted(instVer, currentVer),
-			RecordPath:   cand.recordPath,
+			PID:            rec.PID,
+			Addr:           strings.TrimSpace(rec.Addr),
+			Version:        instVer,
+			Commit:         strings.TrimSpace(rec.Commit),
+			Mode:           instMode,
+			Executable:     strings.TrimSpace(rec.Executable),
+			StartedAt:      startedAt,
+			Alive:          true,
+			HealthVerified: healthVerified,
+			VersionDrift:   isDaemonVersionDrifted(instVer, currentVer),
+			RecordPath:     cand.recordPath,
 		})
 	}
 
@@ -487,6 +588,16 @@ func runDaemonListCommand(args []string, stdout, stderr io.Writer) int {
 func stopSingleDaemon(d daemonInstanceInfo) error {
 	if d.PID == os.Getpid() {
 		return fmt.Errorf("%s", cliText("拒绝向当前进程发送停止信号", "refusing to stop the current babel process"))
+	}
+	if !d.HealthVerified && !verifyDaemonProcess(d.PID, d.Executable) {
+		if d.RecordPath != "" {
+			_ = os.Remove(d.RecordPath)
+		}
+		removeInstanceRecordsForPID(d.PID)
+		if !daemonProcessAliveFunc(d.PID) {
+			return nil
+		}
+		return fmt.Errorf(cliText("拒绝向未验证为 Babel 的 PID %d 发送停止信号（已清理过期记录）", "refusing to stop PID %d: live process is not verified as Babel (pruned stale record)"), d.PID)
 	}
 	if err := daemonTerminateFunc(d.PID); err != nil {
 		if !daemonProcessAliveFunc(d.PID) {

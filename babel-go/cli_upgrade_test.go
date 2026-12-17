@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1088,5 +1089,98 @@ func TestUpgradeMultiDaemonDriftSuggestsStopAll(t *testing.T) {
 	}
 	if !strings.Contains(outBuf.String(), "babel daemon stop all && babel serve") {
 		t.Fatalf("expected upgrade drift notice to suggest `babel daemon stop all && babel serve` for 2 daemons, got:\n%s", outBuf.String())
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestUpgradeAndUpdateCheckSanitizeOutboundErrors(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+	t.Setenv("DO_NOT_TRACK", "")
+	t.Setenv("BABEL_NO_UPDATE_CHECK", "")
+
+	// 1. checkCachedUpdate failure with credential-bearing release/API URLs must never return or cache raw secrets.
+	t.Setenv("BABEL_RELEASE_BASE", "http://reluser:relsecretpass@127.0.0.1:1/mirror?token=relquerysecret")
+	t.Setenv("BABEL_RELEASE_API_URL", "http://apiuser:apisecretpass@127.0.0.1:1/api?api_key=apiquerysecret")
+	res := checkCachedUpdate(context.Background(), "v2.2.0")
+	if res.Err == "" {
+		t.Fatalf("expected checkCachedUpdate to fail against unreachable release base")
+	}
+	cachePath, err := updateCheckCachePath()
+	if err != nil {
+		t.Fatalf("updateCheckCachePath: %v", err)
+	}
+	cachedRaw, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatalf("expected update-check.json written on failure: %v", err)
+	}
+	for _, secret := range []string{"relsecretpass", "relquerysecret", "apisecretpass", "apiquerysecret"} {
+		if strings.Contains(res.Err, secret) {
+			t.Fatalf("checkCachedUpdate result leaked secret %q: %s", secret, res.Err)
+		}
+		if strings.Contains(string(cachedRaw), secret) {
+			t.Fatalf("update-check.json cached secret %q: %s", secret, string(cachedRaw))
+		}
+	}
+
+	// 2. Non-redirect HTTP error from credential-bearing BABEL_RELEASE_BASE must sanitize latestURL.
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer errSrv.Close()
+	credBase := strings.Replace(errSrv.URL, "http://", "http://srvuser:srvsecretpass@", 1)
+	t.Setenv("BABEL_RELEASE_BASE", credBase)
+	t.Setenv("BABEL_RELEASE_API_URL", "")
+	if _, err := resolveLatestReleaseTag(context.Background(), errSrv.Client()); err == nil {
+		t.Fatalf("expected resolveLatestReleaseTag to fail on HTTP 502")
+	} else if strings.Contains(err.Error(), "srvsecretpass") {
+		t.Fatalf("resolveLatestReleaseTag leaked URL credential in non-redirect error: %v", err)
+	}
+
+	// 3. downloadAndVerifyReleaseBinary must sanitize proxy/query credentials on BOTH SHA256SUMS and asset client.Do errors.
+	t.Setenv("BABEL_DOWNLOAD_BASE", "http://dluser:dlsecretpass@127.0.0.1:1/dl?key=dlquerysecret")
+	proxyErrClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, fmt.Errorf("proxyconnect tcp: dial tcp http://proxyuser:proxysecretpass@10.0.0.1:8080: connection refused")
+		}),
+	}
+	if _, _, _, err := downloadAndVerifyReleaseBinary(context.Background(), proxyErrClient, "v2.3.0", "linux", "amd64"); err == nil {
+		t.Fatalf("expected SHA256SUMS download failure")
+	} else {
+		for _, secret := range []string{"dlsecretpass", "dlquerysecret", "proxysecretpass"} {
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("SHA256SUMS download error leaked secret %q: %v", secret, err)
+			}
+		}
+	}
+
+	assetName, _, _, err := releaseAssetSpec("v2.3.0", "linux", "amd64")
+	if err != nil {
+		t.Fatalf("releaseAssetSpec: %v", err)
+	}
+	assetFailClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(req.URL.Path, "/SHA256SUMS") {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(strings.Repeat("a", 64) + "  " + assetName + "\n")),
+					Header:     make(http.Header),
+				}, nil
+			}
+			return nil, fmt.Errorf("proxyconnect tcp: dial tcp http://proxyuser:assetproxysecret@10.0.0.2:8080: reset")
+		}),
+	}
+	if _, _, _, err := downloadAndVerifyReleaseBinary(context.Background(), assetFailClient, "v2.3.0", "linux", "amd64"); err == nil {
+		t.Fatalf("expected asset download failure")
+	} else {
+		for _, secret := range []string{"dlsecretpass", "dlquerysecret", "assetproxysecret"} {
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("asset download error leaked secret %q: %v", secret, err)
+			}
+		}
 	}
 }

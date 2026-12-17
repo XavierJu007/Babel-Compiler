@@ -261,9 +261,9 @@ type initWizardChoices struct {
 	CompilerTouched   bool
 }
 
-func promptLineWithDefault(r *bufio.Reader, out io.Writer, label, current string) string {
-	if current != "" {
-		fmt.Fprintf(out, "  %s [%s]: ", label, current)
+func promptLineWithDefault(r *bufio.Reader, out io.Writer, label, current, displayDefault string) string {
+	if displayDefault != "" {
+		fmt.Fprintf(out, "  %s [%s]: ", label, displayDefault)
 	} else {
 		fmt.Fprintf(out, "  %s: ", label)
 	}
@@ -296,9 +296,9 @@ func runInitInteractivePrompts(
 		sanitizeURLCredentialsForDisplay(choices.GeminiUpstream),
 	))
 	if promptConfirmYesNo(r, out, cliText("需要修改上游地址（例如填写中转站 URL）吗？", "Customize any upstream URL (e.g. relay/proxy URL)?"), false) {
-		choices.AnthropicUpstream = promptLineWithDefault(r, out, "Anthropic base URL", choices.AnthropicUpstream)
-		choices.OpenAIUpstream = promptLineWithDefault(r, out, "OpenAI base URL", choices.OpenAIUpstream)
-		choices.GeminiUpstream = promptLineWithDefault(r, out, "Gemini base URL", choices.GeminiUpstream)
+		choices.AnthropicUpstream = promptLineWithDefault(r, out, "Anthropic base URL", choices.AnthropicUpstream, sanitizeURLCredentialsForDisplay(choices.AnthropicUpstream))
+		choices.OpenAIUpstream = promptLineWithDefault(r, out, "OpenAI base URL", choices.OpenAIUpstream, sanitizeURLCredentialsForDisplay(choices.OpenAIUpstream))
+		choices.GeminiUpstream = promptLineWithDefault(r, out, "Gemini base URL", choices.GeminiUpstream, sanitizeURLCredentialsForDisplay(choices.GeminiUpstream))
 	}
 
 	// Step 3: Strategy & Compiler Model (skip if user already explicitly supplied flags).
@@ -396,25 +396,30 @@ func runInitInteractivePrompts(
 		choices.Preset = StrategyPresetBalanced
 		choices.CompilerURL = defaultDeepSeekCompilerURL
 		choices.CompilerModel = defaultDeepSeekCompilerModel
-		choices.CompilerKey = promptLineWithDefault(r, out, cliText("DeepSeek API Key（推荐填 env:DEEPSEEK_API_KEY）", "DeepSeek API key (env:DEEPSEEK_API_KEY recommended)"), firstNonEmpty(choices.CompilerKey, "env:DEEPSEEK_API_KEY"))
+		defaultKey := firstNonEmpty(choices.CompilerKey, "env:DEEPSEEK_API_KEY")
+		choices.CompilerKey = promptLineWithDefault(r, out, cliText("DeepSeek API Key（推荐填 env:DEEPSEEK_API_KEY）", "DeepSeek API key (env:DEEPSEEK_API_KEY recommended)"), defaultKey, maskKey(defaultKey))
 		choices.CompilerTouched = true
 	case "openai":
 		choices.Preset = StrategyPresetBalanced
 		choices.CompilerURL = defaultOpenAICompilerURL
 		choices.CompilerModel = defaultOpenAICompilerModel
-		choices.CompilerKey = promptLineWithDefault(r, out, cliText("OpenAI API Key（推荐填 env:OPENAI_API_KEY）", "OpenAI API key (env:OPENAI_API_KEY recommended)"), firstNonEmpty(choices.CompilerKey, "env:OPENAI_API_KEY"))
+		defaultKey := firstNonEmpty(choices.CompilerKey, "env:OPENAI_API_KEY")
+		choices.CompilerKey = promptLineWithDefault(r, out, cliText("OpenAI API Key（推荐填 env:OPENAI_API_KEY）", "OpenAI API key (env:OPENAI_API_KEY recommended)"), defaultKey, maskKey(defaultKey))
 		choices.CompilerTouched = true
 	case "ollama":
 		choices.Preset = StrategyPresetBalanced
 		choices.CompilerURL = defaultOllamaCompilerURL
-		choices.CompilerModel = promptLineWithDefault(r, out, cliText("Ollama 模型名", "Ollama model"), ollamaModels[0])
+		choices.CompilerModel = promptLineWithDefault(r, out, cliText("Ollama 模型名", "Ollama model"), ollamaModels[0], ollamaModels[0])
 		choices.CompilerKey = "ollama"
 		choices.CompilerTouched = true
 	case "custom":
 		choices.Preset = StrategyPresetBalanced
-		choices.CompilerURL = promptLineWithDefault(r, out, cliText("编译模型请求 URL", "Compiler request URL"), firstNonEmpty(choices.CompilerURL, defaultOpenAICompilerURL))
-		choices.CompilerModel = promptLineWithDefault(r, out, cliText("编译模型名称", "Compiler model name"), firstNonEmpty(choices.CompilerModel, defaultOpenAICompilerModel))
-		choices.CompilerKey = promptLineWithDefault(r, out, cliText("API Key 或 env:VAR_NAME", "API key or env:VAR_NAME"), firstNonEmpty(choices.CompilerKey, "env:BABEL_API_KEY"))
+		defaultURL := firstNonEmpty(choices.CompilerURL, defaultOpenAICompilerURL)
+		defaultModel := firstNonEmpty(choices.CompilerModel, defaultOpenAICompilerModel)
+		defaultKey := firstNonEmpty(choices.CompilerKey, "env:BABEL_API_KEY")
+		choices.CompilerURL = promptLineWithDefault(r, out, cliText("编译模型请求 URL", "Compiler request URL"), defaultURL, sanitizeURLCredentialsForDisplay(defaultURL))
+		choices.CompilerModel = promptLineWithDefault(r, out, cliText("编译模型名称", "Compiler model name"), defaultModel, defaultModel)
+		choices.CompilerKey = promptLineWithDefault(r, out, cliText("API Key 或 env:VAR_NAME", "API key or env:VAR_NAME"), defaultKey, maskKey(defaultKey))
 		choices.CompilerTouched = true
 	}
 }

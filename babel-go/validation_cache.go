@@ -296,7 +296,7 @@ var valCachePersistMutex sync.Mutex
 
 func validationCacheFilePath() string {
 	const localFile = "babel.valcache.json"
-	if _, err := os.Stat("babel.config.json"); err == nil {
+	if hasLocalWorkspaceConfig() {
 		return localFile
 	}
 	home, err := os.UserHomeDir()

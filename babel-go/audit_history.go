@@ -212,7 +212,7 @@ func sanitizeAuditText(raw string) (string, bool) {
 
 func auditHistoryFilePath() string {
 	const localFile = "babel.audit_history.json"
-	if _, err := os.Stat("babel.config.json"); err == nil {
+	if hasLocalWorkspaceConfig() {
 		return localFile
 	}
 	home, err := os.UserHomeDir()
@@ -603,6 +603,29 @@ func sanitizeAuditHistoryEntry(entry *AuditHistoryEntry, bodySanitized, reasonSa
 	entry.Role = truncateProxyLogText(entry.Role, maxProxyLogRoleBytes)
 	entry.Reason = truncateProxyLogText(entry.Reason, maxProxyLogTextBytes)
 
+	if s, changed := redactSecretText(entry.ReasonLabel); changed {
+		entry.ReasonLabel = s
+		entry.Redacted = true
+	}
+	if s, changed := redactSecretText(entry.ReasonDetail); changed {
+		entry.ReasonDetail = truncateProxyLogText(s, maxProxyLogTextBytes)
+		entry.Redacted = true
+	} else if len(entry.ReasonDetail) > maxProxyLogTextBytes {
+		entry.ReasonDetail = truncateProxyLogText(entry.ReasonDetail, maxProxyLogTextBytes)
+	}
+	if br, changed := redactBlockReasonsCOW(entry.BlockReasons); changed {
+		entry.BlockReasons = br
+		entry.Redacted = true
+	}
+	if wa, changed := redactStringsCOW(entry.WhyAdopted); changed {
+		entry.WhyAdopted = wa
+		entry.Redacted = true
+	}
+	if st, changed := redactStagesCOW(entry.Stages); changed {
+		entry.Stages = st
+		entry.Redacted = true
+	}
+
 	if !bodySanitized {
 		var redOrig, redComp bool
 		origRaw := entry.Original
@@ -656,9 +679,12 @@ func buildProxyAuditHistoryEntry(entry ProxyLog, now time.Time, bodySanitized, r
 	}
 	var stagesCopy []telemetry.StageTiming
 	if len(entry.Stages) > 0 {
-		stagesCopy = make([]telemetry.StageTiming, len(entry.Stages))
-		copy(stagesCopy, entry.Stages)
-		stagesCopy = stagesCopy[:len(stagesCopy):len(stagesCopy)]
+		stagesCopy = cloneStagesImmutable(entry.Stages)
+	}
+	var meteringCopy *telemetry.MeteringDetail
+	if entry.Metering != nil {
+		m := *entry.Metering
+		meteringCopy = &m
 	}
 	hist := AuditHistoryEntry{
 		ID:                          entry.ID,
@@ -702,7 +728,7 @@ func buildProxyAuditHistoryEntry(entry ProxyLog, now time.Time, bodySanitized, r
 		BlockReasons:                blockReasonsCopy,
 		WhyAdopted:                  whyAdoptedCopy,
 		Stages:                      stagesCopy,
-		Metering:                    entry.Metering,
+		Metering:                    meteringCopy,
 		Original:                    entry.Original,
 		Compiled:                    entry.Compiled,
 		origHash:                    entry.origHash,
@@ -901,37 +927,15 @@ func recordCompileAuditHistory(req CompileReq, res CompileResp, compileErr error
 // ONCE with capacity clamped to length so sibling block rows of the same request can safely
 // share immutable read-only slices without O(B^2) per-row deep copies.
 func cloneInspectorPayloadImmutable(upd inspectorUpdatePayload) inspectorUpdatePayload {
-	if len(upd.BlockReasons) > 0 {
-		cp := make([]telemetry.BlockReason, len(upd.BlockReasons))
-		copy(cp, upd.BlockReasons)
-		upd.BlockReasons = cp[:len(cp):len(cp)]
-	} else {
-		upd.BlockReasons = nil
-	}
-	if len(upd.WhyAdopted) > 0 {
-		cp := make([]string, len(upd.WhyAdopted))
-		copy(cp, upd.WhyAdopted)
-		upd.WhyAdopted = cp[:len(cp):len(cp)]
-	} else {
-		upd.WhyAdopted = nil
-	}
-	if len(upd.Stages) > 0 {
-		cp := make([]telemetry.StageTiming, len(upd.Stages))
-		copy(cp, upd.Stages)
-		upd.Stages = cp[:len(cp):len(cp)]
-	} else {
-		upd.Stages = nil
-	}
-	if upd.Metering != nil {
-		mCopy := *upd.Metering
-		upd.Metering = &mCopy
-	}
-	return upd
+	return cloneInspectorPayloadOnce(upd)
 }
 
 func applySharedInspectorToAuditHistoryEntry(e *AuditHistoryEntry, upd inspectorUpdatePayload) {
 	if e == nil {
 		return
+	}
+	if !upd.sanitized || !upd.cloned {
+		upd = sanitizeInspectorUpdatePayload(upd)
 	}
 	if upd.RequestID != "" {
 		e.RequestID = upd.RequestID
@@ -964,13 +968,16 @@ func applySharedInspectorToAuditHistoryEntry(e *AuditHistoryEntry, upd inspector
 	if upd.Metering != nil {
 		e.Metering = upd.Metering
 	}
+	if upd.redacted {
+		e.Redacted = true
+	}
 }
 
 func applyInspectorToAuditHistoryEntry(e *AuditHistoryEntry, upd inspectorUpdatePayload) {
 	if e == nil {
 		return
 	}
-	applySharedInspectorToAuditHistoryEntry(e, cloneInspectorPayloadImmutable(upd))
+	applySharedInspectorToAuditHistoryEntry(e, sanitizeInspectorUpdatePayload(upd))
 }
 
 func updateProxyAuditHistoryInspector(logIDs []string, upd inspectorUpdatePayload) {
@@ -978,14 +985,14 @@ func updateProxyAuditHistoryInspector(logIDs []string, upd inspectorUpdatePayloa
 		return
 	}
 	var shared inspectorUpdatePayload
-	cloned := false
+	prepared := false
 	auditHistory.mu.Lock()
 	defer auditHistory.mu.Unlock()
 	for _, id := range logIDs {
 		if idx, ok := auditHistory.idIndex[id]; ok && idx >= auditHistory.head && idx < len(auditHistory.entries) {
-			if !cloned {
-				shared = cloneInspectorPayloadImmutable(upd)
-				cloned = true
+			if !prepared {
+				shared = sanitizeInspectorUpdatePayload(upd)
+				prepared = true
 			}
 			applySharedInspectorToAuditHistoryEntry(&auditHistory.entries[idx], shared)
 			auditHistory.markDirtyLocked()
@@ -1647,29 +1654,30 @@ func loadAuditHistory() {
 	// Sanitize each referenced blob in doc.Blobs once rather than redundantly per entry,
 	// preserving known SHA-256 hashes when content is unchanged to avoid per-entry re-hashing.
 	type sanitizedAuditBlob struct {
-		text string
-		hash string
+		text     string
+		hash     string
+		redacted bool
 	}
 	sanitizedBlobs := make(map[string]sanitizedAuditBlob, len(doc.Blobs))
-	getSanitizedBlob := func(hash string) (string, string) {
+	getSanitizedBlob := func(hash string) (string, string, bool) {
 		if hash == "" {
-			return "", ""
+			return "", "", false
 		}
 		if sb, ok := sanitizedBlobs[hash]; ok {
-			return sb.text, sb.hash
+			return sb.text, sb.hash, sb.redacted
 		}
 		raw, exists := doc.Blobs[hash]
 		if !exists || raw == "" {
 			sanitizedBlobs[hash] = sanitizedAuditBlob{}
-			return "", ""
+			return "", "", false
 		}
-		cleaned, _ := sanitizeAuditText(raw)
+		cleaned, red := sanitizeAuditText(raw)
 		outHash := hash
 		if cleaned != raw || !isLowerHexSHA256(hash) {
 			outHash = sha256Hex(cleaned)
 		}
-		sanitizedBlobs[hash] = sanitizedAuditBlob{text: cleaned, hash: outHash}
-		return cleaned, outHash
+		sanitizedBlobs[hash] = sanitizedAuditBlob{text: cleaned, hash: outHash, redacted: red}
+		return cleaned, outHash, red
 	}
 
 	prepared := make([]AuditHistoryEntry, 0, len(doc.Entries))
@@ -1678,19 +1686,65 @@ func loadAuditHistory() {
 		if pe.UnixTS > 0 && pe.UnixTS < cutoffUnix {
 			continue
 		}
-		origText, origHash := getSanitizedBlob(pe.OrigHash)
-		compText, compHash := origText, origHash
+		origText, origHash, redOrig := getSanitizedBlob(pe.OrigHash)
+		compText, compHash, redComp := origText, origHash, redOrig
 		if pe.CompHash != pe.OrigHash {
-			compText, compHash = getSanitizedBlob(pe.CompHash)
+			compText, compHash, redComp = getSanitizedBlob(pe.CompHash)
 		}
+		redacted := pe.Redacted || redOrig || redComp
 		safeRole := pe.Role
 		if !isCleanStandardAuditRole(safeRole) {
-			safeRole, _ = sanitizeAuditText(safeRole)
+			var redRole bool
+			safeRole, redRole = sanitizeAuditText(safeRole)
 			safeRole = truncateProxyLogText(safeRole, maxProxyLogRoleBytes)
+			if redRole {
+				redacted = true
+			}
 		}
 		safeReason := pe.Reason
 		if safeReason != "" {
-			safeReason, _ = sanitizeAuditText(safeReason)
+			var redReason bool
+			safeReason, redReason = sanitizeAuditText(safeReason)
+			if redReason {
+				redacted = true
+			}
+		}
+		safeReasonLabel := pe.ReasonLabel
+		if safeReasonLabel != "" {
+			if cleaned, changed := redactSecretText(safeReasonLabel); changed {
+				safeReasonLabel = cleaned
+				redacted = true
+			}
+		}
+		safeReasonDetail := pe.ReasonDetail
+		if safeReasonDetail != "" {
+			if cleaned, changed := redactSecretText(safeReasonDetail); changed {
+				safeReasonDetail = truncateProxyLogText(cleaned, maxProxyLogTextBytes)
+				redacted = true
+			} else if len(safeReasonDetail) > maxProxyLogTextBytes {
+				safeReasonDetail = truncateProxyLogText(safeReasonDetail, maxProxyLogTextBytes)
+			}
+		}
+		safeBlockReasons := pe.BlockReasons
+		if len(safeBlockReasons) > 0 {
+			if cleaned, changed := redactBlockReasonsCOW(safeBlockReasons); changed {
+				safeBlockReasons = cleaned
+				redacted = true
+			}
+		}
+		safeWhyAdopted := pe.WhyAdopted
+		if len(safeWhyAdopted) > 0 {
+			if cleaned, changed := redactStringsCOW(safeWhyAdopted); changed {
+				safeWhyAdopted = cleaned
+				redacted = true
+			}
+		}
+		safeStages := pe.Stages
+		if len(safeStages) > 0 {
+			if cleaned, changed := redactStagesCOW(safeStages); changed {
+				safeStages = cleaned
+				redacted = true
+			}
 		}
 		prepared = append(prepared, AuditHistoryEntry{
 			ID:                          pe.ID,
@@ -1706,7 +1760,7 @@ func loadAuditHistory() {
 			UpstreamStatus:              pe.UpstreamStatus,
 			ElapsedMs:                   pe.ElapsedMs,
 			CacheHit:                    pe.CacheHit,
-			Redacted:                    pe.Redacted,
+			Redacted:                    redacted,
 			Dialect:                     pe.Dialect,
 			Domains:                     pe.Domains,
 			Ratio:                       pe.Ratio,
@@ -1729,11 +1783,11 @@ func loadAuditHistory() {
 			UpstreamModel:               pe.UpstreamModel,
 			Mode:                        pe.Mode,
 			ReasonCode:                  pe.ReasonCode,
-			ReasonLabel:                 pe.ReasonLabel,
-			ReasonDetail:                pe.ReasonDetail,
-			BlockReasons:                pe.BlockReasons,
-			WhyAdopted:                  pe.WhyAdopted,
-			Stages:                      pe.Stages,
+			ReasonLabel:                 safeReasonLabel,
+			ReasonDetail:                safeReasonDetail,
+			BlockReasons:                safeBlockReasons,
+			WhyAdopted:                  safeWhyAdopted,
+			Stages:                      safeStages,
 			Metering:                    pe.Metering,
 			Original:                    origText,
 			Compiled:                    compText,
@@ -1945,6 +1999,11 @@ func saveAuditHistoryErr() (bool, error) {
 		return false, err
 	}
 	if err := bw.Flush(); err != nil {
+		_ = f.Close()
+		recordPersistenceWrite("audit_history_save", false, err)
+		return false, err
+	}
+	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		recordPersistenceWrite("audit_history_save", false, err)
 		return false, err

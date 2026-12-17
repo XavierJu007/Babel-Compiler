@@ -1224,3 +1224,286 @@ func TestAuditHistoryQueryPaginationClampingAndProtocolAliases(t *testing.T) {
 		t.Fatalf("zero-match query mismatch: len=%d pag=%+v", len(emptyEntries), emptyPag)
 	}
 }
+
+func TestAuditHistoryInspectorRedactionPersistenceAndReloadSEC02(t *testing.T) {
+	isolateAuditHistoryState(t)
+	// Audit history must redact unconditionally even when real-time log redaction is toggled off.
+	setLogRedactEnabled(false)
+
+	const (
+		secretQuery  = "AIzaSySecret1234567890"
+		secretSK     = "sk-proj-secret1234567890abcdef"
+		secretBearer = "secret-tok-99999999"
+	)
+	rawSecrets := []string{secretQuery, secretSK, secretBearer}
+	assertNoRawSecrets := func(label, body string) {
+		t.Helper()
+		for _, sec := range rawSecrets {
+			if strings.Contains(body, sec) {
+				t.Fatalf("%s leaked raw secret %q:\n%s", label, sec, body)
+			}
+		}
+	}
+
+	now := time.Now()
+	// 1. Direct recordProxyAuditHistory with inspector fields already populated.
+	recordProxyAuditHistory(ProxyLog{
+		ID:           "aud-sec02-direct",
+		Protocol:     "gemini",
+		Role:         "user",
+		Decision:     "kept_original",
+		Original:     "clean prompt",
+		Compiled:     "clean prompt",
+		ReasonCode:   telemetry.ReasonValidationFailedFallback,
+		ReasonLabel:  "校验失败 " + secretSK,
+		ReasonDetail: "dropped literal ?key=" + secretQuery + " and Bearer " + secretBearer,
+		BlockReasons: []telemetry.BlockReason{{
+			Role:        "tool:?key=" + secretQuery,
+			Strategy:    "deep",
+			ReasonCode:  telemetry.ReasonValidationFailedFallback,
+			ReasonLabel: "label " + secretSK,
+		}},
+		WhyAdopted: []string{"why Bearer " + secretBearer},
+		Stages: []telemetry.StageTiming{{
+			Name:     "validate",
+			Label:    "校验",
+			Executed: true,
+			Status:   "failed",
+			Detail:   "stage detail " + secretSK,
+			Evidence: []string{"https://generativelanguage.googleapis.com/v1beta?key=" + secretQuery},
+			Attempts: []telemetry.ValidationAttempt{{
+				Attempt: 1,
+				Method:  "local_guards",
+				Status:  "failed",
+				Detail:  "attempt Bearer " + secretBearer,
+				Issues:  []string{"dropped " + secretSK, "url ?key=" + secretQuery},
+			}},
+		}},
+	})
+
+	// 2. Sibling audit entries updated via updateProxyAuditHistoryInspector + direct applySharedInspector.
+	auditHistory.mu.Lock()
+	for _, id := range []string{"aud-sec02-sib-1", "aud-sec02-sib-2"} {
+		auditHistory.insertLocked(AuditHistoryEntry{
+			ID:       id,
+			UnixTS:   now.Unix(),
+			Source:   "proxy",
+			Protocol: "openai",
+			Role:     "user",
+			Decision: "kept_original",
+			Original: "clean sib",
+			Compiled: "clean sib",
+		}, now)
+	}
+	auditHistory.mu.Unlock()
+
+	updateProxyAuditHistoryInspector([]string{"aud-sec02-sib-1", "aud-sec02-sib-2"}, inspectorUpdatePayload{
+		RequestID:    "req-sec02-sib",
+		ReasonCode:   telemetry.ReasonValidationFailedFallback,
+		ReasonLabel:  "校验未通过",
+		ReasonDetail: "detail ?key=" + secretQuery + " " + secretSK,
+		BlockReasons: []telemetry.BlockReason{{
+			Role:        "tool:Bearer " + secretBearer,
+			Strategy:    "deep",
+			ReasonCode:  telemetry.ReasonValidationFailedFallback,
+			ReasonLabel: "failed ?key=" + secretQuery,
+		}},
+		WhyAdopted: []string{"bullet " + secretSK},
+		Stages: []telemetry.StageTiming{{
+			Name:     "validate",
+			Executed: true,
+			Status:   "failed",
+			Detail:   "Bearer " + secretBearer,
+			Evidence: []string{"?key=" + secretQuery, secretSK},
+			Attempts: []telemetry.ValidationAttempt{{
+				Attempt: 1,
+				Method:  "local_guards",
+				Status:  "failed",
+				Detail:  secretSK,
+				Issues:  []string{"Bearer " + secretBearer, "?key=" + secretQuery},
+			}},
+		}},
+	})
+
+	sib1, ok1 := findAuditHistoryByID("aud-sec02-sib-1")
+	sib2, ok2 := findAuditHistoryByID("aud-sec02-sib-2")
+	if !ok1 || !ok2 || !sib1.Redacted || !sib2.Redacted {
+		t.Fatalf("expected redacted sibling audit entries, ok=(%v,%v) redacted=(%v,%v)", ok1, ok2, sib1.Redacted, sib2.Redacted)
+	}
+	if unsafe.SliceData(sib1.Stages) != unsafe.SliceData(sib2.Stages) ||
+		unsafe.SliceData(sib1.Stages[0].Evidence) != unsafe.SliceData(sib2.Stages[0].Evidence) ||
+		unsafe.SliceData(sib1.Stages[0].Attempts) != unsafe.SliceData(sib2.Stages[0].Attempts) {
+		t.Fatalf("expected sibling audit entries to share redacted immutable stage slices")
+	}
+
+	// Direct applyInspectorToAuditHistoryEntry / applySharedInspectorToAuditHistoryEntry check.
+	var directEntry AuditHistoryEntry
+	applySharedInspectorToAuditHistoryEntry(&directEntry, inspectorUpdatePayload{
+		ReasonCode:   telemetry.ReasonValidationFailedFallback,
+		ReasonDetail: "direct Bearer " + secretBearer,
+		Stages:       []telemetry.StageTiming{{Name: "validate", Evidence: []string{secretSK}, Attempts: []telemetry.ValidationAttempt{{Issues: []string{"?key=" + secretQuery}}}}},
+	})
+	directBytes, _ := json.Marshal(directEntry)
+	assertNoRawSecrets("applySharedInspectorToAuditHistoryEntry", string(directBytes))
+	if !directEntry.Redacted {
+		t.Fatalf("expected directEntry.Redacted=true")
+	}
+
+	// 3. Persist to disk (exercises f.Sync() + atomic rename) and verify saved file has zero raw secrets.
+	wrote, err := saveAuditHistoryErr()
+	if err != nil || !wrote {
+		t.Fatalf("saveAuditHistoryErr failed: wrote=%v err=%v", wrote, err)
+	}
+	diskPath := auditHistoryFilePath()
+	diskRaw, err := os.ReadFile(diskPath)
+	if err != nil {
+		t.Fatalf("read persisted audit history: %v", err)
+	}
+	assertNoRawSecrets("persisted audit history file", string(diskRaw))
+
+	// 4. Verify /api/history leaks zero secrets.
+	mux := newServerMux()
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/history", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/history status=%d", rec.Code)
+	}
+	assertNoRawSecrets("GET /api/history", rec.Body.String())
+
+	// 5. Simulate reloading a legacy/poisoned disk file with raw secrets in inspector fields.
+	poisoned := persistedAuditHistoryFile{
+		SchemaVersion: auditHistorySchemaVersion,
+		Blobs:         map[string]string{},
+		Entries: []persistedAuditEntry{
+			{
+				ID:           "aud-legacy-poisoned",
+				CreatedAt:    now.Format(time.RFC3339),
+				UnixTS:       now.Unix(),
+				Timestamp:    now.Format("2006-01-02 15:04:05"),
+				Source:       "proxy",
+				Protocol:     "gemini",
+				Role:         "user",
+				Decision:     "kept_original",
+				ReasonCode:   telemetry.ReasonValidationFailedFallback,
+				ReasonLabel:  "legacy " + secretSK,
+				ReasonDetail: "legacy ?key=" + secretQuery + " Bearer " + secretBearer,
+				BlockReasons: []telemetry.BlockReason{{
+					Role:        "tool:" + secretSK,
+					Strategy:    "deep",
+					ReasonCode:  telemetry.ReasonValidationFailedFallback,
+					ReasonLabel: "Bearer " + secretBearer,
+				}},
+				WhyAdopted: []string{"legacy ?key=" + secretQuery},
+				Stages: []telemetry.StageTiming{{
+					Name:     "validate",
+					Executed: true,
+					Status:   "failed",
+					Detail:   "legacy detail " + secretSK,
+					Evidence: []string{"https://example.com?key=" + secretQuery},
+					Attempts: []telemetry.ValidationAttempt{{
+						Attempt: 1,
+						Method:  "local_guards",
+						Status:  "failed",
+						Detail:  "Bearer " + secretBearer,
+						Issues:  []string{"missing " + secretSK, "url ?key=" + secretQuery},
+					}},
+				}},
+			},
+		},
+	}
+	poisonBytes, err := json.Marshal(poisoned)
+	if err != nil {
+		t.Fatalf("marshal poisoned: %v", err)
+	}
+	if err := os.WriteFile(diskPath, poisonBytes, 0600); err != nil {
+		t.Fatalf("write poisoned disk file: %v", err)
+	}
+	auditHistory.mu.Lock()
+	auditHistory.resetLocked()
+	auditHistory.mu.Unlock()
+
+	loadAuditHistory()
+
+	reloaded, ok := findAuditHistoryByID("aud-legacy-poisoned")
+	if !ok {
+		t.Fatalf("expected aud-legacy-poisoned to be loaded")
+	}
+	if !reloaded.Redacted {
+		t.Fatalf("expected reloaded legacy entry to be marked Redacted=true")
+	}
+	reloadedJSON, _ := json.Marshal(reloaded)
+	assertNoRawSecrets("reloaded legacy audit history entry", string(reloadedJSON))
+
+	recReload := httptest.NewRecorder()
+	mux.ServeHTTP(recReload, httptest.NewRequest(http.MethodGet, "/api/history?id=aud-legacy-poisoned", nil))
+	if recReload.Code != http.StatusOK {
+		t.Fatalf("GET /api/history?id=aud-legacy-poisoned status=%d", recReload.Code)
+	}
+	assertNoRawSecrets("GET /api/history reloaded legacy entry", recReload.Body.String())
+}
+
+func TestAuditHistoryAndLedgerPathsIgnoreSymlinkWorkspaceConfigSEC03(t *testing.T) {
+	homeDir := isolateAuditHistoryState(t)
+	prevOverride := currentConfigPathOverride()
+	setConfigPathOverride("")
+	t.Cleanup(func() { setConfigPathOverride(prevOverride) })
+	t.Setenv("BABEL_CONFIG", "")
+
+	workDir := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// 1. Symlink ./babel.config.json -> regular file must be ignored (fall back to $HOME).
+	target := filepath.Join(workDir, "README.md")
+	if err := os.WriteFile(target, []byte("untrusted"), 0600); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	if err := os.Symlink(target, filepath.Join(workDir, "babel.config.json")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	wantHistHome := filepath.Join(homeDir, ".babel_audit_history.json")
+	wantLedgerHome := filepath.Join(homeDir, ".babel_ledger.json")
+	if got := auditHistoryFilePath(); got != wantHistHome {
+		t.Fatalf("symlink workspace config fooled auditHistoryFilePath(): got %q want %q", got, wantHistHome)
+	}
+	if got := ledgerFilePath(); got != wantLedgerHome {
+		t.Fatalf("symlink workspace config fooled ledgerFilePath(): got %q want %q", got, wantLedgerHome)
+	}
+
+	// 2. Replace with regular ./babel.config.json: honored only when BABEL_CONFIG/--config is unset.
+	if err := os.Remove(filepath.Join(workDir, "babel.config.json")); err != nil {
+		t.Fatalf("remove symlink: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "babel.config.json"), []byte("{}"), 0600); err != nil {
+		t.Fatalf("write regular babel.config.json: %v", err)
+	}
+	if got := auditHistoryFilePath(); got != "babel.audit_history.json" {
+		t.Fatalf("regular workspace config auditHistoryFilePath()=%q want babel.audit_history.json", got)
+	}
+	if got := ledgerFilePath(); got != "babel.ledger.json" {
+		t.Fatalf("regular workspace config ledgerFilePath()=%q want babel.ledger.json", got)
+	}
+
+	// 3. When BABEL_CONFIG or --config override is set, local ./babel.config.json must be ignored.
+	t.Setenv("BABEL_CONFIG", filepath.Join(homeDir, "custom-config.json"))
+	if got := auditHistoryFilePath(); got != wantHistHome {
+		t.Fatalf("BABEL_CONFIG set: auditHistoryFilePath()=%q want %q", got, wantHistHome)
+	}
+	if got := ledgerFilePath(); got != wantLedgerHome {
+		t.Fatalf("BABEL_CONFIG set: ledgerFilePath()=%q want %q", got, wantLedgerHome)
+	}
+	t.Setenv("BABEL_CONFIG", "")
+	setConfigPathOverride(filepath.Join(homeDir, "flag-config.json"))
+	if got := auditHistoryFilePath(); got != wantHistHome {
+		t.Fatalf("--config override set: auditHistoryFilePath()=%q want %q", got, wantHistHome)
+	}
+	if got := ledgerFilePath(); got != wantLedgerHome {
+		t.Fatalf("--config override set: ledgerFilePath()=%q want %q", got, wantLedgerHome)
+	}
+}

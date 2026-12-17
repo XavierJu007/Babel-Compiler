@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"math"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -261,5 +262,92 @@ func TestLedgerPricingSnapshotImmutabilityAndPersistence(t *testing.T) {
 	// Expected gross saved USD = 0.5M*$3 + 0.5M*$15 = $1.50 + $7.50 = $9.00 (NOT recalculated at $15 = $15.00!)
 	if math.Abs(rep.NetSavings.ProxyGrossSavedUSD-9.0) > 1e-6 {
 		t.Fatalf("pricing snapshot was recalculated: got %f, want 9.0", rep.NetSavings.ProxyGrossSavedUSD)
+	}
+}
+
+func TestLedgerLoadRejectsSymlinkAndNonRegularFile(t *testing.T) {
+	dir := t.TempDir()
+	realPath := filepath.Join(dir, "real-ledger.json")
+
+	store := NewMemoryLedgerStore(100)
+	_ = store.AppendRequest(RequestCompleted{
+		RequestID:      "r-symlink",
+		Timestamp:      time.Now(),
+		Protocol:       "openai",
+		Outcome:        "adopted",
+		Mode:           "live",
+		UpstreamOK:     true,
+		OriginalTokens: 1000,
+		SavedTokens:    400,
+	})
+	if err := store.Save(realPath); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	// Non-existent path remains a clean no-op.
+	missingStore := NewMemoryLedgerStore(100)
+	if err := missingStore.Load(filepath.Join(dir, "does-not-exist.json")); err != nil {
+		t.Fatalf("Load(missing) returned unexpected error: %v", err)
+	}
+
+	// Directory path must be rejected.
+	dirStore := NewMemoryLedgerStore(100)
+	if err := dirStore.Load(dir); err == nil {
+		t.Fatal("Load(directory) succeeded, want error")
+	}
+
+	// Symlink to valid ledger file must be rejected.
+	linkPath := filepath.Join(dir, "babel.ledger.json")
+	if err := os.Symlink(realPath, linkPath); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	symStore := NewMemoryLedgerStore(100)
+	if err := symStore.Load(linkPath); err == nil {
+		t.Fatal("Load(symlink) succeeded, want error rejecting symlink")
+	}
+	if symStore.Count() != 0 {
+		t.Fatalf("symlink Load mutated store count=%d, want 0", symStore.Count())
+	}
+
+	// Dangling symlink must also be rejected (not treated as missing file).
+	danglingPath := filepath.Join(dir, "dangling-ledger.json")
+	if err := os.Symlink(filepath.Join(dir, "nonexistent-target.json"), danglingPath); err != nil {
+		t.Fatalf("create dangling symlink: %v", err)
+	}
+	if err := symStore.Load(danglingPath); err == nil {
+		t.Fatal("Load(dangling symlink) succeeded, want error")
+	}
+}
+
+func TestLedgerLoadRejectsOversizedFile(t *testing.T) {
+	dir := t.TempDir()
+	bigPath := filepath.Join(dir, "oversized-ledger.json")
+	f, err := os.Create(bigPath)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := f.Truncate(maxLedgerFileBytes + 1); err != nil {
+		_ = f.Close()
+		t.Skipf("sparse truncate unsupported: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	store := NewMemoryLedgerStore(100)
+	if err := store.Load(bigPath); err == nil {
+		t.Fatalf("Load(oversized %d bytes) succeeded, want limit error", maxLedgerFileBytes+1)
+	}
+
+	// Also exercise readBoundedRegularLedgerFile directly with a tight limit.
+	smallPath := filepath.Join(dir, "small.json")
+	if err := os.WriteFile(smallPath, []byte(`{"schema_version":"ledger-v2","entries":[]}`), 0600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if _, err := readBoundedRegularLedgerFile(smallPath, 16); err == nil {
+		t.Fatal("readBoundedRegularLedgerFile accepted file exceeding 16-byte limit")
+	}
+	if data, err := readBoundedRegularLedgerFile(smallPath, 1024); err != nil || len(data) == 0 {
+		t.Fatalf("readBoundedRegularLedgerFile valid file failed: len=%d err=%v", len(data), err)
 	}
 }

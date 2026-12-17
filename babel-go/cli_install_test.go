@@ -1668,3 +1668,85 @@ func TestInstallFormatsFuzzRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestInstallJSONSanitizesBackedUpAndSavedUpstreamURLs(t *testing.T) {
+	home := isolateInstallTestEnv(t)
+	cfgPath := filepath.Join(home, ".babel_config.json")
+	t.Setenv("BABEL_CONFIG", cfgPath)
+	t.Setenv("SHELL", "/bin/zsh")
+
+	claudeURL := "https://anthropic-relay.example.com/v1?api_key=claudequerysecret&tenant=acme"
+	openaiURL := "https://openai-relay.example.com/v1?key=openaiquerysecret"
+	geminiUserinfoURL := "https://gemuser:gemsecretpass@gemini-relay.example.com/v1beta?key=gemquerysecret"
+
+	claudePath := filepath.Join(home, ".claude", "settings.json")
+	mustWriteTestFile(t, claudePath, `{"env":{"ANTHROPIC_BASE_URL":"`+claudeURL+`"}}`)
+	geminiEnvPath := filepath.Join(home, ".gemini", ".env")
+	mustWriteTestFile(t, geminiEnvPath, "GOOGLE_GEMINI_BASE_URL="+geminiUserinfoURL+"\n")
+	zshrcPath := filepath.Join(home, ".zshrc")
+	mustWriteTestFile(t, zshrcPath, "export OPENAI_BASE_URL=\""+openaiURL+"\"\n")
+
+	var out, errBuf bytes.Buffer
+	code := runInstallCommand([]string{"--target", "claude,gemini,shell", "--yes", "--json"}, strings.NewReader(""), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("babel install --json failed (code %d): stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+
+	rawJSON := out.String()
+	for _, secret := range []string{"claudequerysecret", "openaiquerysecret", "gemsecretpass", "gemquerysecret"} {
+		if strings.Contains(rawJSON, secret) || strings.Contains(errBuf.String(), secret) {
+			t.Fatalf("babel install --json leaked URL secret %q!\nstdout=%s\nstderr=%s", secret, rawJSON, errBuf.String())
+		}
+	}
+
+	var rep installCommandReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal install json: %v\n%s", err, rawJSON)
+	}
+	if len(rep.SavedBabelUpstreams) != 2 {
+		t.Fatalf("expected 2 saved_babel_upstreams (anthropic + openai), got %+v", rep.SavedBabelUpstreams)
+	}
+	savedByProto := map[string]string{}
+	for _, s := range rep.SavedBabelUpstreams {
+		savedByProto[s.Protocol] = s.URL
+	}
+	if savedByProto["anthropic"] != "https://anthropic-relay.example.com/v1?tenant=acme" {
+		t.Fatalf("saved anthropic URL = %q", savedByProto["anthropic"])
+	}
+	if savedByProto["openai"] != "https://openai-relay.example.com/v1" {
+		t.Fatalf("saved openai URL = %q", savedByProto["openai"])
+	}
+	backedByProto := map[string]string{}
+	for _, r := range rep.Results {
+		for _, b := range r.BackedUp {
+			backedByProto[b.Protocol] = b.URL
+		}
+	}
+	if backedByProto["anthropic"] != "https://anthropic-relay.example.com/v1?tenant=acme" ||
+		backedByProto["openai"] != "https://openai-relay.example.com/v1" ||
+		backedByProto["gemini"] != "https://gemini-relay.example.com/v1beta" {
+		t.Fatalf("unexpected sanitized backed_up_upstreams: %+v", backedByProto)
+	}
+
+	// Persisted Babel config must still retain the real working URLs.
+	cfg := loadConfig()
+	prof := getActiveProfile(cfg, "")
+	if prof.UpstreamAnthropic != claudeURL || prof.UpstreamOpenAI != openaiURL {
+		t.Fatalf("persisted Babel config lost real upstream URLs: anth=%q openai=%q", prof.UpstreamAnthropic, prof.UpstreamOpenAI)
+	}
+
+	// Uninstall must still restore the exact original Claude & Gemini URLs from install-state.json.
+	out.Reset()
+	errBuf.Reset()
+	if code := runUninstallCommand([]string{"--target", "claude,gemini", "--keep-cli", "--yes", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("uninstall claude,gemini failed: code=%d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	restoredClaude := mustReadTestFile(t, claudePath)
+	if !strings.Contains(restoredClaude, claudeURL) {
+		t.Fatalf("uninstall did not restore original Claude URL:\n%s", restoredClaude)
+	}
+	restoredGemini := mustReadTestFile(t, geminiEnvPath)
+	if !strings.Contains(restoredGemini, geminiUserinfoURL) {
+		t.Fatalf("uninstall did not restore original Gemini URL:\n%s", restoredGemini)
+	}
+}

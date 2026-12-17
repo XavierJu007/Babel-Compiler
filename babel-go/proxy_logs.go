@@ -1073,6 +1073,158 @@ func drainAsyncLogRedaction(timeout time.Duration) {
 	}
 }
 
+func redactSecretText(s string) (string, bool) {
+	if len(s) < 5 {
+		return s, false
+	}
+	cleaned := redactSecrets(redactURLQuerySecretFast(s))
+	return cleaned, cleaned != s
+}
+
+func redactStringsCOW(in []string) ([]string, bool) {
+	if len(in) == 0 {
+		return in, false
+	}
+	var out []string
+	for i, s := range in {
+		cleaned, changed := redactSecretText(s)
+		if changed {
+			if out == nil {
+				out = make([]string, len(in))
+				copy(out, in)
+				out = out[:len(out):len(out)]
+			}
+			out[i] = cleaned
+		}
+	}
+	if out == nil {
+		return in, false
+	}
+	return out, true
+}
+
+func redactBlockReasonsCOW(in []telemetry.BlockReason) ([]telemetry.BlockReason, bool) {
+	if len(in) == 0 {
+		return in, false
+	}
+	var out []telemetry.BlockReason
+	for i, br := range in {
+		cleanRole, rChanged := redactSecretText(br.Role)
+		cleanLabel, lChanged := redactSecretText(br.ReasonLabel)
+		if rChanged || lChanged {
+			if out == nil {
+				out = make([]telemetry.BlockReason, len(in))
+				copy(out, in)
+				out = out[:len(out):len(out)]
+			}
+			if rChanged {
+				out[i].Role = truncateProxyLogText(cleanRole, maxProxyLogRoleBytes)
+			}
+			if lChanged {
+				out[i].ReasonLabel = cleanLabel
+			}
+		}
+	}
+	if out == nil {
+		return in, false
+	}
+	return out, true
+}
+
+func redactValidationAttemptsCOW(in []telemetry.ValidationAttempt) ([]telemetry.ValidationAttempt, bool) {
+	if len(in) == 0 {
+		return in, false
+	}
+	var out []telemetry.ValidationAttempt
+	for i, att := range in {
+		cleanDetail, dChanged := redactSecretText(att.Detail)
+		cleanIssues, iChanged := redactStringsCOW(att.Issues)
+		if dChanged || iChanged {
+			if out == nil {
+				out = make([]telemetry.ValidationAttempt, len(in))
+				copy(out, in)
+				out = out[:len(out):len(out)]
+			}
+			if dChanged {
+				out[i].Detail = cleanDetail
+			}
+			if iChanged {
+				out[i].Issues = cleanIssues
+			}
+		}
+	}
+	if out == nil {
+		return in, false
+	}
+	return out, true
+}
+
+func redactStagesCOW(in []telemetry.StageTiming) ([]telemetry.StageTiming, bool) {
+	if len(in) == 0 {
+		return in, false
+	}
+	var out []telemetry.StageTiming
+	for i, st := range in {
+		cleanDetail, dChanged := redactSecretText(st.Detail)
+		cleanEv, eChanged := redactStringsCOW(st.Evidence)
+		cleanAtt, aChanged := redactValidationAttemptsCOW(st.Attempts)
+		if dChanged || eChanged || aChanged {
+			if out == nil {
+				out = make([]telemetry.StageTiming, len(in))
+				copy(out, in)
+				out = out[:len(out):len(out)]
+			}
+			if dChanged {
+				out[i].Detail = cleanDetail
+			}
+			if eChanged {
+				out[i].Evidence = cleanEv
+			}
+			if aChanged {
+				out[i].Attempts = cleanAtt
+			}
+		}
+	}
+	if out == nil {
+		return in, false
+	}
+	return out, true
+}
+
+func cloneStagesImmutable(in []telemetry.StageTiming) []telemetry.StageTiming {
+	if len(in) == 0 {
+		return nil
+	}
+	st := make([]telemetry.StageTiming, len(in))
+	for i, s := range in {
+		if len(s.Evidence) > 0 {
+			ev := make([]string, len(s.Evidence))
+			copy(ev, s.Evidence)
+			s.Evidence = ev[:len(ev):len(ev)]
+		} else {
+			s.Evidence = nil
+		}
+		if len(s.Attempts) > 0 {
+			at := make([]telemetry.ValidationAttempt, len(s.Attempts))
+			for j, a := range s.Attempts {
+				if len(a.Issues) > 0 {
+					iss := make([]string, len(a.Issues))
+					copy(iss, a.Issues)
+					a.Issues = iss[:len(iss):len(iss)]
+				} else {
+					a.Issues = nil
+				}
+				at[j] = a
+			}
+			s.Attempts = at[:len(at):len(at)]
+		} else {
+			s.Attempts = nil
+		}
+		st[i] = s
+	}
+	return st[:len(st):len(st)]
+}
+
 func redactProxyLogChecked(entry ProxyLog) (ProxyLog, bool) {
 	if !isLogRedactEnabled() {
 		sameAsOrig := entry.Compiled == entry.Original
@@ -1084,6 +1236,7 @@ func redactProxyLogChecked(entry ProxyLog) (ProxyLog, bool) {
 			entry.Compiled = truncateProxyLogText(entry.Compiled, maxProxyLogTextBytes)
 		}
 		entry.Reason = truncateProxyLogText(entry.Reason, maxProxyLogTextBytes)
+		entry.ReasonDetail = truncateProxyLogText(entry.ReasonDetail, maxProxyLogTextBytes)
 		return entry, false
 	}
 	redactedRole := redactSecrets(redactURLQuerySecretFast(entry.Role))
@@ -1093,7 +1246,13 @@ func redactProxyLogChecked(entry ProxyLog) (ProxyLog, bool) {
 		redactedComp = redactSecrets(redactURLQuerySecretFast(entry.Compiled))
 	}
 	redactedReason := redactSecrets(redactURLQuerySecretFast(entry.Reason))
-	if redactedRole != entry.Role || redactedOrig != entry.Original || redactedComp != entry.Compiled || redactedReason != entry.Reason {
+	redactedReasonLabel, rlChanged := redactSecretText(entry.ReasonLabel)
+	redactedReasonDetail, rdChanged := redactSecretText(entry.ReasonDetail)
+	redactedBlockReasons, brChanged := redactBlockReasonsCOW(entry.BlockReasons)
+	redactedWhyAdopted, waChanged := redactStringsCOW(entry.WhyAdopted)
+	redactedStages, stChanged := redactStagesCOW(entry.Stages)
+	if redactedRole != entry.Role || redactedOrig != entry.Original || redactedComp != entry.Compiled || redactedReason != entry.Reason ||
+		rlChanged || rdChanged || brChanged || waChanged || stChanged {
 		entry.Redacted = true
 		proxyMetrics.redactMatchedTotal.Add(1)
 	}
@@ -1105,6 +1264,11 @@ func redactProxyLogChecked(entry ProxyLog) (ProxyLog, bool) {
 		entry.Compiled = truncateProxyLogText(redactedComp, maxProxyLogTextBytes)
 	}
 	entry.Reason = truncateProxyLogText(redactedReason, maxProxyLogTextBytes)
+	entry.ReasonLabel = redactedReasonLabel
+	entry.ReasonDetail = truncateProxyLogText(redactedReasonDetail, maxProxyLogTextBytes)
+	entry.BlockReasons = redactedBlockReasons
+	entry.WhyAdopted = redactedWhyAdopted
+	entry.Stages = redactedStages
 	return entry, true
 }
 
@@ -1212,6 +1376,12 @@ func applyOutcomeToProxyLog(entry *ProxyLog, decision, note string, upstreamStat
 	}
 	if decision == "" {
 		return
+	}
+	if note != "" && isLogRedactEnabled() {
+		if safeNote, changed := redactSecretText(note); changed {
+			note = safeNote
+			entry.Redacted = true
+		}
 	}
 	canRewrite := entry.Decision == "adopted" || entry.Decision == "local_fast" || entry.Decision == "dry_run_would_adopt"
 	if decision == "upstream_error" {
@@ -1404,6 +1574,9 @@ func insertProxyLogWithSanitized(entry ProxyLog, sanitized bool) {
 	if pendingOutcome != nil {
 		histEntry.Decision = entry.Decision
 		histEntry.Reason = entry.Reason
+		histEntry.ReasonCode = entry.ReasonCode
+		histEntry.ReasonLabel = entry.ReasonLabel
+		histEntry.ReasonDetail = entry.ReasonDetail
 		histEntry.UpstreamStatus = entry.UpstreamStatus
 		if pendingOutcome.decision == "upstream_error" || pendingOutcome.decision == "canceled" || pendingOutcome.decision == "budget_timeout" {
 			histEntry.SavedTokens = 0
@@ -1607,6 +1780,10 @@ type inspectorUpdatePayload struct {
 	WhyAdopted    []string
 	Stages        []telemetry.StageTiming
 	Metering      *telemetry.MeteringDetail
+
+	cloned    bool
+	sanitized bool
+	redacted  bool
 }
 
 var (
@@ -1618,24 +1795,25 @@ var (
 // exact-capacity read-only slices so multi-block requests (e.g. 80 MCP tools) share them
 // in O(1) across all sibling ProxyLog entries without O(B^2) deep copies.
 func cloneInspectorPayloadOnce(upd inspectorUpdatePayload) inspectorUpdatePayload {
+	if upd.cloned {
+		return upd
+	}
 	if len(upd.BlockReasons) > 0 {
 		br := make([]telemetry.BlockReason, len(upd.BlockReasons))
 		copy(br, upd.BlockReasons)
-		upd.BlockReasons = br
+		upd.BlockReasons = br[:len(br):len(br)]
 	} else {
 		upd.BlockReasons = nil
 	}
 	if len(upd.WhyAdopted) > 0 {
 		wa := make([]string, len(upd.WhyAdopted))
 		copy(wa, upd.WhyAdopted)
-		upd.WhyAdopted = wa
+		upd.WhyAdopted = wa[:len(wa):len(wa)]
 	} else {
 		upd.WhyAdopted = nil
 	}
 	if len(upd.Stages) > 0 {
-		st := make([]telemetry.StageTiming, len(upd.Stages))
-		copy(st, upd.Stages)
-		upd.Stages = st
+		upd.Stages = cloneStagesImmutable(upd.Stages)
 	} else {
 		upd.Stages = nil
 	}
@@ -1643,12 +1821,114 @@ func cloneInspectorPayloadOnce(upd inspectorUpdatePayload) inspectorUpdatePayloa
 		mCopy := *upd.Metering
 		upd.Metering = &mCopy
 	}
+	upd.cloned = true
+	return upd
+}
+
+// sanitizeInspectorUpdatePayload clones upd into exact-capacity read-only slices (once)
+// and redacts secrets/URL credentials across all inspector, stage, and validation attempt
+// fields with zero extra allocations on clean strings while preserving sibling slice sharing.
+func sanitizeInspectorUpdatePayload(upd inspectorUpdatePayload) inspectorUpdatePayload {
+	if upd.sanitized && upd.cloned {
+		return upd
+	}
+	redacted := upd.redacted
+	if !upd.cloned {
+		upd = cloneInspectorPayloadOnce(upd)
+		if s, changed := redactSecretText(upd.ReasonLabel); changed {
+			upd.ReasonLabel = s
+			redacted = true
+		}
+		if s, changed := redactSecretText(upd.ReasonDetail); changed {
+			upd.ReasonDetail = truncateProxyLogText(s, maxProxyLogTextBytes)
+			redacted = true
+		} else if len(upd.ReasonDetail) > maxProxyLogTextBytes {
+			upd.ReasonDetail = truncateProxyLogText(upd.ReasonDetail, maxProxyLogTextBytes)
+		}
+		for i := range upd.BlockReasons {
+			if s, changed := redactSecretText(upd.BlockReasons[i].Role); changed {
+				upd.BlockReasons[i].Role = truncateProxyLogText(s, maxProxyLogRoleBytes)
+				redacted = true
+			}
+			if s, changed := redactSecretText(upd.BlockReasons[i].ReasonLabel); changed {
+				upd.BlockReasons[i].ReasonLabel = s
+				redacted = true
+			}
+		}
+		for i := range upd.WhyAdopted {
+			if s, changed := redactSecretText(upd.WhyAdopted[i]); changed {
+				upd.WhyAdopted[i] = s
+				redacted = true
+			}
+		}
+		for i := range upd.Stages {
+			st := &upd.Stages[i]
+			if s, changed := redactSecretText(st.Detail); changed {
+				st.Detail = s
+				redacted = true
+			}
+			for j := range st.Evidence {
+				if s, changed := redactSecretText(st.Evidence[j]); changed {
+					st.Evidence[j] = s
+					redacted = true
+				}
+			}
+			for j := range st.Attempts {
+				att := &st.Attempts[j]
+				if s, changed := redactSecretText(att.Detail); changed {
+					att.Detail = s
+					redacted = true
+				}
+				for k := range att.Issues {
+					if s, changed := redactSecretText(att.Issues[k]); changed {
+						att.Issues[k] = s
+						redacted = true
+					}
+				}
+			}
+		}
+		upd.sanitized = true
+		upd.redacted = redacted
+		return upd
+	}
+
+	// Already cloned & potentially shared with unredacted ProxyLog (logRedactEnabled == false):
+	// copy-on-write only when a secret actually matches so we never mutate shared slices.
+	if s, changed := redactSecretText(upd.ReasonLabel); changed {
+		upd.ReasonLabel = s
+		redacted = true
+	}
+	if s, changed := redactSecretText(upd.ReasonDetail); changed {
+		upd.ReasonDetail = truncateProxyLogText(s, maxProxyLogTextBytes)
+		redacted = true
+	} else if len(upd.ReasonDetail) > maxProxyLogTextBytes {
+		upd.ReasonDetail = truncateProxyLogText(upd.ReasonDetail, maxProxyLogTextBytes)
+	}
+	if br, changed := redactBlockReasonsCOW(upd.BlockReasons); changed {
+		upd.BlockReasons = br
+		redacted = true
+	}
+	if wa, changed := redactStringsCOW(upd.WhyAdopted); changed {
+		upd.WhyAdopted = wa
+		redacted = true
+	}
+	if st, changed := redactStagesCOW(upd.Stages); changed {
+		upd.Stages = st
+		redacted = true
+	}
+	upd.sanitized = true
+	upd.redacted = redacted
 	return upd
 }
 
 func applyInspectorToProxyLog(entry *ProxyLog, upd inspectorUpdatePayload) {
 	if entry == nil {
 		return
+	}
+	if isLogRedactEnabled() {
+		upd = sanitizeInspectorUpdatePayload(upd)
+	} else if !upd.cloned {
+		upd = cloneInspectorPayloadOnce(upd)
 	}
 	if upd.RequestID != "" {
 		entry.RequestID = upd.RequestID
@@ -1681,13 +1961,24 @@ func applyInspectorToProxyLog(entry *ProxyLog, upd inspectorUpdatePayload) {
 	if upd.Metering != nil {
 		entry.Metering = upd.Metering
 	}
+	if upd.redacted {
+		entry.Redacted = true
+	}
 }
 
 func enrichProxyLogsInspector(logIDs []string, upd inspectorUpdatePayload) {
 	if len(logIDs) == 0 {
 		return
 	}
-	sharedUpd := cloneInspectorPayloadOnce(upd)
+	var sharedUpd inspectorUpdatePayload
+	if isLogRedactEnabled() {
+		sharedUpd = sanitizeInspectorUpdatePayload(upd)
+		if sharedUpd.redacted {
+			proxyMetrics.redactMatchedTotal.Add(1)
+		}
+	} else {
+		sharedUpd = cloneInspectorPayloadOnce(upd)
+	}
 	if len(logIDs) == 1 {
 		targetID := logIDs[0]
 		if targetID == "" {

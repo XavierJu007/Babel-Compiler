@@ -387,4 +387,88 @@ describe('HistoryView', () => {
     // local_fast / omitted elapsed_ms row displays "<1 ms"
     expect(within(rows[1]).getByText('<1 ms')).toBeInTheDocument();
   });
+
+  it('redacts nested secrets in stages, block_reasons, reason_detail, and why_adopted on JSON export (SEC-02)', async () => {
+    const secretQuery = 'AIzaSySecret1234567890';
+    const secretSK = 'sk-proj-secret1234567890abcdef';
+    const secretBearer = 'secret-tok-99999999';
+
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const createObjectURL = vi.fn((_blob: Blob) => 'blob:hist-sec02');
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createObjectURL });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
+
+    const secretEntry: AuditHistoryEntry = {
+      id: 'h-sec02-1',
+      created_at: '2026-12-17T10:16:00Z',
+      unix_ts: 1700000200,
+      timestamp: '2026-12-17 10:16:00',
+      source: 'proxy',
+      protocol: 'gemini',
+      role: 'user',
+      decision: 'kept_original',
+      reason_detail: `dropped "https://host/v1?key=${secretQuery}"`,
+      why_adopted: [`why ${secretSK}`],
+      block_reasons: [
+        {
+          role: 'user',
+          strategy: 'deep',
+          reason_code: 'validation_failed_fallback',
+          reason_label: `Bearer ${secretBearer}`,
+        },
+      ],
+      stages: [
+        {
+          name: 'validate',
+          label: '校验',
+          executed: true,
+          status: 'failed',
+          duration_ms: 8,
+          detail: `detail ${secretSK}`,
+          evidence: [`?key=${secretQuery}`],
+          attempts: [
+            {
+              attempt: 1,
+              method: 'local_guards',
+              status: 'failed',
+              detail: `Bearer ${secretBearer}`,
+              issues: [`dropped "https://host/v1?key=${secretQuery}"`],
+            },
+          ],
+        },
+      ],
+      original: 'clean orig',
+      compiled: 'clean orig',
+    };
+
+    vi.spyOn(apiClient, 'getHistory').mockResolvedValue(makeHistoryResponse([secretEntry], 1, 1));
+
+    render(
+      <ToastProvider>
+        <HistoryView health={makeHealth()} authRevision={0} />
+      </ToastProvider>,
+    );
+    await screen.findByText('12-17 10:16:00');
+
+    fireEvent.click(screen.getByRole('button', { name: /导出 JSON/ }));
+    await waitFor(() => {
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+    });
+
+    const jsonBlob = createObjectURL.mock.calls[0][0] as Blob;
+    const jsonText = await new Promise<string>((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.readAsText(jsonBlob);
+    });
+
+    for (const secret of [secretQuery, secretSK, secretBearer]) {
+      expect(jsonText).not.toContain(secret);
+    }
+    const parsed = JSON.parse(jsonText) as { entries: AuditHistoryEntry[] };
+    expect(parsed.entries[0].stages?.[0]?.attempts?.[0]?.issues?.[0]).toBe(
+      'dropped "https://host/v1?key=***[REDACTED]"',
+    );
+    expect(parsed.entries[0].block_reasons?.[0]?.reason_label).toBe('Bearer ***[REDACTED]');
+  });
 });

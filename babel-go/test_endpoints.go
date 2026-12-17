@@ -196,7 +196,7 @@ func handleTestCompiler(w http.ResponseWriter, r *http.Request) {
 		prof.ReasoningEffort = normalizeReasoningEffort(*req.ReasoningEffort)
 	}
 
-	res := probeProfileContext(r.Context(), prof)
+	res := probeProfileContext(proxyForwardContext(r), prof)
 	_ = json.NewEncoder(w).Encode(compilerTestResponse{
 		ProbeResult: res,
 		TestKind:    "compiler",
@@ -360,7 +360,7 @@ func handleTestUpstream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(withActiveServerSelfLoopGuard(proxyForwardContext(r)), 12*time.Second)
 	defer cancel()
 
 	var body []byte
@@ -676,7 +676,7 @@ func handleTestProxy(w http.ResponseWriter, r *http.Request) {
 			handlerFn = openAIProxyHandler
 		}
 
-		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(withActiveServerSelfLoopGuard(proxyForwardContext(r)), 20*time.Second)
 		defer cancel()
 		probeCap := &proxyProbeCapture{upstreamURL: baseURL}
 		ctx = withProxyProbeCapture(ctx, probeCap)

@@ -678,7 +678,7 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 					fmt.Fprintf(stderr, cliText(
 						"[babel wrap] 提示：复用的代理 %s 未配置 %s 上游，相关客户端请求会被拒绝；可运行 babel -profile %s -upstream-%s %s -save-config 后重启该代理，或先停止它让 wrap 自动启动临时代理。\n",
 						"[babel wrap] Hint: reused proxy %s has no %s upstream configured and will reject requests; run `babel -profile %s -upstream-%s %s -save-config` and restart it, or stop it to let wrap launch an ephemeral proxy.\n",
-					), proxyAddr, spec.proto, profName, spec.proto, target)
+					), proxyAddr, spec.proto, profName, spec.proto, sanitizeURLCredentialsForDisplay(target))
 				}
 			}
 		}

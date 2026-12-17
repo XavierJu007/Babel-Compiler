@@ -205,7 +205,7 @@ func persistBackedUpUpstreamsToConfig(backedUp []backedUpUpstream) ([]backedUpUp
 		existing := strings.TrimSpace(*field)
 		if shouldSeedBabelUpstream(existing, candidate, official) {
 			*field = candidate
-			item := backedUpUpstream{Protocol: proto, URL: candidate}
+			item := backedUpUpstream{Protocol: proto, URL: sanitizeURLCredentialsForDisplay(candidate)}
 			if idx, ok := savedIdxByProto[proto]; ok {
 				saved[idx] = item
 			} else {
@@ -259,6 +259,20 @@ func persistBackedUpUpstreamsToConfig(backedUp []backedUpUpstream) ([]backedUpUp
 		return nil, notices, err
 	}
 	return saved, notices, nil
+}
+
+func sanitizeBackedUpUpstreamsForDisplay(items []backedUpUpstream) []backedUpUpstream {
+	if len(items) == 0 {
+		return items
+	}
+	out := make([]backedUpUpstream, len(items))
+	for i, item := range items {
+		out[i] = backedUpUpstream{
+			Protocol: item.Protocol,
+			URL:      sanitizeURLCredentialsForDisplay(item.URL),
+		}
+	}
+	return out
 }
 
 func mergeSavedUpstreams(dst, src []backedUpUpstream) []backedUpUpstream {
@@ -600,6 +614,7 @@ func runInstallCommand(args []string, stdin io.Reader, stdout, stderr io.Writer)
 				savedUpstreams = mergeSavedUpstreams(savedUpstreams, saved)
 				upstreamNotices = append(upstreamNotices, uNotices...)
 			}
+			res.BackedUp = sanitizeBackedUpUpstreamsForDisplay(res.BackedUp)
 			if res.ProxyApplied {
 				anyProxyApplied = true
 			}
@@ -754,6 +769,7 @@ func runInstallCommand(args []string, stdin io.Reader, stdout, stderr io.Writer)
 			savedUpstreams = append(savedUpstreams, saved...)
 			upstreamNotices = append(upstreamNotices, uNotices...)
 		}
+		res.BackedUp = sanitizeBackedUpUpstreamsForDisplay(res.BackedUp)
 		if res.ProxyApplied {
 			anyProxyApplied = true
 		}

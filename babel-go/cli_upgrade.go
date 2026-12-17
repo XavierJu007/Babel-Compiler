@@ -395,11 +395,14 @@ func resolveLatestReleaseTag(ctx context.Context, client *http.Client) (string, 
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, latestURL, nil)
 	if err != nil {
-		return "", err
+		return "", sanitizeOutboundError(err)
 	}
 	req.Header.Set("User-Agent", "babel-compiler/"+version)
 
 	resp, redirectErr := redirectClient.Do(req)
+	if redirectErr != nil {
+		redirectErr = sanitizeOutboundError(redirectErr)
+	}
 	if redirectErr == nil {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
@@ -416,7 +419,7 @@ func resolveLatestReleaseTag(ctx context.Context, client *http.Client) (string, 
 		if tag, ok := extractTagFromReleaseURL(resp.Request.URL); ok {
 			return tag, nil
 		}
-		redirectErr = fmt.Errorf("release redirect from %s did not resolve to a tag (HTTP %d)", latestURL, resp.StatusCode)
+		redirectErr = fmt.Errorf("release redirect from %s did not resolve to a tag (HTTP %d)", sanitizeURLCredentialsForDisplay(latestURL), resp.StatusCode)
 	}
 
 	// Fallback to GitHub Releases API only when not pinned to a custom release base (or when API URL explicitly provided).
@@ -437,7 +440,7 @@ func resolveLatestReleaseTag(ctx context.Context, client *http.Client) (string, 
 
 	apiResp, err := client.Do(apiReq)
 	if err != nil {
-		return "", fmt.Errorf("%v (API fallback: %w)", redirectErr, err)
+		return "", fmt.Errorf("%v (API fallback: %w)", redirectErr, sanitizeOutboundError(err))
 	}
 	defer apiResp.Body.Close()
 	if apiResp.StatusCode != http.StatusOK {
@@ -565,15 +568,16 @@ func checkCachedUpdate(ctx context.Context, currentVer string) updateCheckResult
 
 	latest, err := resolveLatestReleaseTag(checkCtx, newUpgradeHTTPClient(updateCheckTimeout))
 	if err != nil {
+		sanitizedErr := sanitizeOutboundError(err).Error()
 		writeUpdateCheckCache(updateCheckCacheEntry{
 			CheckedAt: now,
 			Failed:    true,
-			Err:       err.Error(),
+			Err:       sanitizedErr,
 		})
 		return updateCheckResult{
 			CurrentVersion: currentVer,
 			CheckedAt:      now,
-			Err:            err.Error(),
+			Err:            sanitizedErr,
 		}
 	}
 
@@ -773,12 +777,12 @@ func downloadAndVerifyReleaseBinary(ctx context.Context, client *http.Client, ta
 	sumsURL := fmt.Sprintf("%s/%s/SHA256SUMS", base, tag)
 	sumsReq, err := http.NewRequestWithContext(ctx, http.MethodGet, sumsURL, nil)
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", "", sanitizeOutboundError(err)
 	}
 	sumsReq.Header.Set("User-Agent", "babel-compiler/"+version)
 	sumsResp, err := client.Do(sumsReq)
 	if err != nil {
-		return nil, "", "", fmt.Errorf("download SHA256SUMS: %w", err)
+		return nil, "", "", fmt.Errorf("download SHA256SUMS: %w", sanitizeOutboundError(err))
 	}
 	sumsData, readErr := io.ReadAll(io.LimitReader(sumsResp.Body, upgradeSumsLimit+1))
 	_ = sumsResp.Body.Close()
@@ -807,12 +811,12 @@ func downloadAndVerifyReleaseBinary(ctx context.Context, client *http.Client, ta
 	assetURL := fmt.Sprintf("%s/%s/%s", base, tag, assetName)
 	assetReq, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", "", sanitizeOutboundError(err)
 	}
 	assetReq.Header.Set("User-Agent", "babel-compiler/"+version)
 	assetResp, err := client.Do(assetReq)
 	if err != nil {
-		return nil, "", "", fmt.Errorf("download %s: %w", assetName, err)
+		return nil, "", "", fmt.Errorf("download %s: %w", assetName, sanitizeOutboundError(err))
 	}
 	if assetResp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(assetResp.Body, 4096))

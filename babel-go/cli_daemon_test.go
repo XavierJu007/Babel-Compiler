@@ -8,7 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -386,8 +389,8 @@ func TestStatusCommandOfflineAndLiveProxyJSON(t *testing.T) {
 	if !liveDoc.Running || liveDoc.Health == nil || liveDoc.Health.Status != "ok" {
 		t.Fatalf("expected live running health=ok, got %+v", liveDoc)
 	}
-	if len(liveDoc.Daemons) != 1 || liveDoc.Daemons[0].Addr != addr {
-		t.Fatalf("expected live daemon discovered at %s, got %+v", addr, liveDoc.Daemons)
+	if len(liveDoc.Daemons) != 1 || liveDoc.Daemons[0].Addr != addr || !liveDoc.Daemons[0].HealthVerified {
+		t.Fatalf("expected live HMAC-verified daemon discovered at %s, got %+v", addr, liveDoc.Daemons)
 	}
 
 	// Human output smoke check.
@@ -510,5 +513,176 @@ func TestStatusWarnsOnUnregisteredProxyVersionDrift(t *testing.T) {
 	}
 	if strings.Contains(outBuf.String(), "differs from CLI") {
 		t.Fatalf("unexpected drift warning when unregistered proxy version matches CLI:\n%s", outBuf.String())
+	}
+}
+
+func TestDaemonRefusesRecycledNonBabelPID(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+	setCLILocale("en")
+	t.Cleanup(func() { setCLILocale("") })
+
+	// Spawn a genuine unrelated OS child process to simulate OS PID recycling after a Babel crash.
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.Command("ping", "-n", "30", "127.0.0.1")
+	} else {
+		cmd = exec.Command("sleep", "30")
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start unrelated child process: %v", err)
+	}
+	childPID := cmd.Process.Pid
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	if !isProcessAlive(childPID) {
+		t.Fatalf("expected unrelated child process PID %d to be alive", childPID)
+	}
+
+	tok := strings.Repeat("e", 64)
+	recLoopback := writeTestInstanceRecord(t, homeDir, "instance-recycled-loopback.json", instanceProofRecord{
+		Addr:       "127.0.0.1:49881",
+		PID:        childPID,
+		Token:      tok,
+		Version:    "v2.2.0",
+		Executable: "/usr/local/bin/babel",
+		StartedAt:  time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339),
+	})
+	recAny := writeTestInstanceRecord(t, homeDir, "instance-recycled-any.json", instanceProofRecord{
+		Addr:       "0.0.0.0:49881",
+		PID:        childPID,
+		Token:      tok,
+		Version:    "v2.2.0",
+		Executable: "/usr/local/bin/babel",
+		StartedAt:  time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339),
+	})
+
+	// 1. discoverLiveDaemons must NOT list the recycled PID and must prune all stale records for it.
+	live := discoverLiveDaemons("v2.3.0")
+	if len(live) != 0 {
+		t.Fatalf("expected recycled non-Babel PID %d to be excluded, got %+v", childPID, live)
+	}
+	if _, err := os.Stat(recLoopback); !os.IsNotExist(err) {
+		t.Fatalf("expected stale loopback record pruned, stat err=%v", err)
+	}
+	if _, err := os.Stat(recAny); !os.IsNotExist(err) {
+		t.Fatalf("expected stale wildcard record pruned, stat err=%v", err)
+	}
+	if !isProcessAlive(childPID) {
+		t.Fatalf("discoverLiveDaemons unexpectedly affected unrelated child PID %d", childPID)
+	}
+
+	// 2. `babel daemon stop <pid>` must refuse / report not found, prune stale record, and NEVER kill the unrelated process.
+	recStop := writeTestInstanceRecord(t, homeDir, "instance-recycled-stop.json", instanceProofRecord{
+		Addr:       "127.0.0.1:49882",
+		PID:        childPID,
+		Token:      strings.Repeat("f", 64),
+		Version:    "v2.2.0",
+		Executable: "/usr/local/bin/babel",
+		StartedAt:  time.Now().UTC().Add(-5 * time.Minute).Format(time.RFC3339),
+	})
+	var outBuf, errBuf bytes.Buffer
+	_ = runDaemonCommand([]string{"stop", strconv.Itoa(childPID), "--json"}, strings.NewReader(""), &outBuf, &errBuf)
+	if !isProcessAlive(childPID) {
+		t.Fatalf("babel daemon stop killed unrelated PID %d!", childPID)
+	}
+	if _, err := os.Stat(recStop); !os.IsNotExist(err) {
+		t.Fatalf("expected stale record pruned during daemon stop, stat err=%v", err)
+	}
+
+	// 3. Direct stopSingleDaemon defense-in-depth must refuse unverified non-Babel PID and prune record.
+	recDirect := writeTestInstanceRecord(t, homeDir, "instance-recycled-direct.json", instanceProofRecord{
+		Addr:       "127.0.0.1:49883",
+		PID:        childPID,
+		Token:      strings.Repeat("9", 64),
+		Version:    "v2.2.0",
+		Executable: "/usr/local/bin/babel",
+	})
+	err := stopSingleDaemon(daemonInstanceInfo{
+		PID:            childPID,
+		Addr:           "127.0.0.1:49883",
+		Executable:     "/usr/local/bin/babel",
+		Alive:          true,
+		HealthVerified: false,
+		RecordPath:     recDirect,
+	})
+	if err == nil {
+		t.Fatalf("expected stopSingleDaemon to reject unverified non-Babel PID %d", childPID)
+	}
+	if !isProcessAlive(childPID) {
+		t.Fatalf("stopSingleDaemon killed unrelated PID %d!", childPID)
+	}
+	if _, statErr := os.Stat(recDirect); !os.IsNotExist(statErr) {
+		t.Fatalf("expected stale record pruned by stopSingleDaemon, stat err=%v", statErr)
+	}
+
+	// 4. Unit checks for matchesBabelExecutable edge cases (upgraded deleted Linux exe, Windows .old swap, non-babel lookalikes).
+	cases := []struct {
+		actual   string
+		expected string
+		want     bool
+	}{
+		{"/usr/local/bin/babel", "/usr/local/bin/babel", true},
+		{"/usr/local/bin/babel (deleted)", "/usr/local/bin/babel", true},
+		{`C:\Users\dev\AppData\Local\Babel\babel.exe.old-deadbeef`, `C:\Users\dev\AppData\Local\Babel\babel.exe`, true},
+		{"babel", "/opt/homebrew/bin/babel", true},
+		{"/bin/sleep", "/usr/local/bin/babel", false},
+		{"sleep", "/usr/local/bin/babel", false},
+		{"/usr/local/bin/babel-node", "/usr/local/bin/babel", false},
+		{"/tmp/custom-helper", "/tmp/custom-helper", true},
+		{"", "/usr/local/bin/babel", false},
+	}
+	for _, tc := range cases {
+		if got := matchesBabelExecutable(tc.actual, tc.expected); got != tc.want {
+			t.Fatalf("matchesBabelExecutable(%q, %q) = %v, want %v", tc.actual, tc.expected, got, tc.want)
+		}
+	}
+}
+
+func TestWrapReusedProxyHintSanitizesDerivedUpstreamURL(t *testing.T) {
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	homeDir := os.Getenv("HOME")
+	t.Setenv("BABEL_CONFIG", filepath.Join(homeDir, ".babel_config.json"))
+	setCLILocale("en")
+	t.Cleanup(func() { setCLILocale("") })
+
+	addr, shutdown, _, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr: "127.0.0.1:0",
+		AutoOpen:      false,
+		Quiet:         true,
+		Ephemeral:     true,
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer: %v", err)
+	}
+	defer shutdown()
+
+	t.Setenv("OPENAI_BASE_URL", "https://wrapuser:wrapsecretpass@openai-relay.example.com/v1?api_key=wrapquerysecret&tenant=acme")
+	t.Setenv("ANTHROPIC_BASE_URL", "")
+	t.Setenv("GOOGLE_GEMINI_BASE_URL", "")
+
+	var childArgs []string
+	if runtime.GOOS == "windows" {
+		childArgs = []string{"-serve", addr, "--", "cmd", "/c", "exit", "0"}
+	} else {
+		childArgs = []string{"-serve", addr, "--", "sh", "-c", "true"}
+	}
+	var outBuf, errBuf bytes.Buffer
+	code := runCLIWrap(childArgs, strings.NewReader(""), &outBuf, &errBuf)
+	if code != 0 {
+		t.Fatalf("runCLIWrap failed: code=%d stdout=%s stderr=%s", code, outBuf.String(), errBuf.String())
+	}
+	stderrText := errBuf.String()
+	for _, secret := range []string{"wrapsecretpass", "wrapquerysecret"} {
+		if strings.Contains(stderrText, secret) {
+			t.Fatalf("wrap reused-proxy hint leaked secret %q:\n%s", secret, stderrText)
+		}
+	}
+	if !strings.Contains(stderrText, "https://openai-relay.example.com/v1?tenant=acme") {
+		t.Fatalf("expected sanitized derived OpenAI upstream URL in hint, got:\n%s", stderrText)
 	}
 }

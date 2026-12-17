@@ -402,3 +402,124 @@ func TestInitBalancedWithoutCompilerKeyAccurateSummary(t *testing.T) {
 		t.Fatalf("expected local_only zero-key summary, got:\n%s", out.String())
 	}
 }
+
+func TestInitInteractiveMasksSavedSecretsAndPreservesOnEnter(t *testing.T) {
+	_, _ = isolateInitTestEnv(t)
+	t.Setenv("BABEL_LANG", "en")
+
+	savedKey := "sk-saved-plaintext-secret-987654321"
+	anthCredURL := "https://anthropic-relay.example.com/v1?api_key=anthquerysecret&tenant=acme"
+	openaiCredURL := "https://openai-relay.example.com/v1?key=openaigquerysecret"
+	geminiCredURL := "https://gemini-relay.example.com/v1beta?token=gemquerysecret"
+	compilerCredURL := "https://compiler-relay.example.com/v1/chat/completions?api_key=compquerysecret"
+
+	// Persist initial config with plaintext key and credential-bearing URLs (simulating re-run of `babel init`).
+	var setupOut, setupErr bytes.Buffer
+	code := runInitCommand([]string{
+		"--yes",
+		"--upstream-anthropic", anthCredURL,
+		"--upstream-openai", openaiCredURL,
+		"--upstream-gemini", geminiCredURL,
+		"--compiler-url", compilerCredURL,
+		"--compiler-model", "deepseek-chat",
+		"--compiler-key", savedKey,
+		"--skip-probe",
+	}, strings.NewReader(""), &setupOut, &setupErr)
+	if code != 0 {
+		t.Fatalf("seed config via init --yes failed: stdout=%s stderr=%s", setupOut.String(), setupErr.String())
+	}
+
+	cfg := loadConfig()
+	prof := getActiveProfile(cfg, "")
+
+	for _, tc := range []struct {
+		name         string
+		menuChoice   string
+		extraEnters  int
+		wantCompURL  string
+		checkCompURL bool
+	}{
+		{"deepseek_enter_preserves_key", "2", 1, defaultDeepSeekCompilerURL, false},
+		{"openai_enter_preserves_key", "3", 1, defaultOpenAICompilerURL, false},
+		{"custom_enter_preserves_url_and_key", "4", 3, compilerCredURL, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			choices := &initWizardChoices{
+				AnthropicUpstream: prof.UpstreamAnthropic,
+				OpenAIUpstream:    prof.UpstreamOpenAI,
+				GeminiUpstream:    prof.UpstreamGemini,
+				Preset:            prof.StrategyPreset,
+				CompilerURL:       prof.BaseURL,
+				CompilerModel:     prof.Model,
+				CompilerKey:       prof.APIKey,
+			}
+			// Answer: customize upstreams = y, Enter x3 (keep all 3 upstreams), pick menuChoice, Enter for compiler prompts.
+			lines := []string{"y", "", "", "", tc.menuChoice}
+			for i := 0; i < tc.extraEnters; i++ {
+				lines = append(lines, "")
+			}
+			input := strings.Join(lines, "\n") + "\n"
+
+			var out, errBuf bytes.Buffer
+			runInitInteractivePrompts(bufio.NewReader(strings.NewReader(input)), &out, newCLIUI(&out, &errBuf), choices, nil, false, false)
+
+			promptText := out.String()
+			for _, secret := range []string{
+				savedKey,
+				"anthquerysecret",
+				"openaigquerysecret",
+				"gemquerysecret",
+				"compquerysecret",
+			} {
+				if strings.Contains(promptText, secret) {
+					t.Fatalf("interactive prompt leaked secret %q!\noutput:\n%s", secret, promptText)
+				}
+			}
+			if !strings.Contains(promptText, "["+maskKey(savedKey)+"]") {
+				t.Fatalf("expected masked key hint [%s] in prompt output:\n%s", maskKey(savedKey), promptText)
+			}
+			if !strings.Contains(promptText, "[https://anthropic-relay.example.com/v1?tenant=acme]") {
+				t.Fatalf("expected sanitized Anthropic URL default in prompt output:\n%s", promptText)
+			}
+			if tc.checkCompURL && !strings.Contains(promptText, "[https://compiler-relay.example.com/v1/chat/completions]") {
+				t.Fatalf("expected sanitized custom compiler URL default in prompt output:\n%s", promptText)
+			}
+
+			// Pressing Enter must preserve the real underlying secrets & URLs unchanged.
+			if choices.CompilerKey != savedKey {
+				t.Fatalf("Enter failed to preserve real CompilerKey: got %q, want %q", choices.CompilerKey, savedKey)
+			}
+			if choices.AnthropicUpstream != anthCredURL {
+				t.Fatalf("Enter failed to preserve real AnthropicUpstream: got %q", choices.AnthropicUpstream)
+			}
+			if choices.OpenAIUpstream != openaiCredURL {
+				t.Fatalf("Enter failed to preserve real OpenAIUpstream: got %q", choices.OpenAIUpstream)
+			}
+			if choices.GeminiUpstream != geminiCredURL {
+				t.Fatalf("Enter failed to preserve real GeminiUpstream: got %q", choices.GeminiUpstream)
+			}
+			if choices.CompilerURL != tc.wantCompURL {
+				t.Fatalf("CompilerURL = %q, want %q", choices.CompilerURL, tc.wantCompURL)
+			}
+		})
+	}
+
+	// Also verify userinfo in a pre-existing URL default is never echoed in prompt brackets.
+	t.Run("userinfo_url_masked_in_prompt", func(t *testing.T) {
+		userinfoURL := "https://relayuser:userinfosecret@anthropic-relay.example.com/v1"
+		choices := &initWizardChoices{
+			AnthropicUpstream: userinfoURL,
+			OpenAIUpstream:    officialOpenAIUpstream,
+			GeminiUpstream:    officialGeminiUpstream,
+			Preset:            StrategyPresetLocalOnly,
+		}
+		var out, errBuf bytes.Buffer
+		runInitInteractivePrompts(bufio.NewReader(strings.NewReader("y\n\n\n\n1\n")), &out, newCLIUI(&out, &errBuf), choices, nil, false, false)
+		if strings.Contains(out.String(), "userinfosecret") {
+			t.Fatalf("interactive prompt leaked URL userinfo:\n%s", out.String())
+		}
+		if choices.AnthropicUpstream != userinfoURL {
+			t.Fatalf("Enter failed to preserve AnthropicUpstream: got %q", choices.AnthropicUpstream)
+		}
+	})
+}

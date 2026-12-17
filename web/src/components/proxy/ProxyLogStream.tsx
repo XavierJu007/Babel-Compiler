@@ -298,7 +298,7 @@ export default function ProxyLogStream({ authRevision, refreshSignal = 0, onSnap
             count: redactedRecords.length,
             logs: redactedRecords,
           },
-          null,
+          (_key, value) => (typeof value === 'string' ? redactDiagnosticText(value) : value),
           2,
         ),
         'application/json;charset=utf-8',

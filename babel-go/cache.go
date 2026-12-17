@@ -158,7 +158,7 @@ func clearAllRuntimeCaches() int {
 
 func cacheFilePath() string {
 	localCache := "babel.cache.json"
-	if _, err := os.Stat("babel.config.json"); err == nil {
+	if hasLocalWorkspaceConfig() {
 		return localCache
 	}
 	home, err := os.UserHomeDir()
@@ -285,6 +285,10 @@ func writeJSONFileAtomic(path, tempPattern string, payload any) error {
 		return err
 	}
 	if err := f.Chmod(0600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		return err
 	}

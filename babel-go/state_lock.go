@@ -2,12 +2,15 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 )
+
+var errInvalidStateLockFile = errors.New("state lock path is not a regular file")
 
 type stateLockMetadata struct {
 	PID        int    `json:"pid"`
@@ -70,7 +73,7 @@ func acquireStateDirLock(lockPath, instanceID, addr string) (*stateDirLock, stat
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, stateLockMetadata{}, false
 	}
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	f, err := openStateLockFile(lockPath, true)
 	if err != nil {
 		return nil, stateLockMetadata{}, false
 	}
@@ -112,12 +115,12 @@ func probeStateLockOwner(lockPath string) stateLockMetadata {
 		return owner
 	}
 	inProcessStateLocksMu.Unlock()
-	if info, err := os.Lstat(lockPath); err != nil || !info.Mode().IsRegular() {
-		return stateLockMetadata{}
-	}
 	// Try probing non-blocking; only trust metadata if lock is actually held by an active owner.
-	f, err := os.OpenFile(lockPath, os.O_RDWR, 0600)
+	f, err := openStateLockFile(lockPath, false)
 	if err != nil {
+		if errors.Is(err, errInvalidStateLockFile) || os.IsNotExist(err) {
+			return stateLockMetadata{}
+		}
 		return readStateLockMetadata(lockPath)
 	}
 	if tryLockFileNonBlocking(f) == nil {
