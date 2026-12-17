@@ -110,6 +110,9 @@ func newGeminiSSEUsageSampler() *sseUsageSampler {
 					ct = meta.CachedContentSnake
 				}
 				if pt > 0 {
+					if ct < 0 {
+						ct = 0
+					}
 					res.usage = proxyUpstreamUsage{
 						PromptTokens: pt,
 						CachedTokens: ct,
@@ -122,8 +125,14 @@ func newGeminiSSEUsageSampler() *sseUsageSampler {
 }
 
 func geminiHasCallerAuth(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
 	if hasEffectiveRequestHeader(r.Header, "x-goog-api-key") || hasEffectiveRequestHeader(r.Header, "Authorization") {
 		return true
+	}
+	if r.URL == nil {
+		return false
 	}
 	return strings.TrimSpace(r.URL.Query().Get("key")) != ""
 }

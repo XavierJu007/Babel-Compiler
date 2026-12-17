@@ -24,6 +24,9 @@ func (GeminiAdapter) HasCallerAuth(r *http.Request) bool {
 	if hasNonEmptyHeader(r.Header, "x-goog-api-key") || hasNonEmptyHeader(r.Header, "Authorization") {
 		return true
 	}
+	if r.URL == nil {
+		return false
+	}
 	return strings.TrimSpace(r.URL.Query().Get("key")) != ""
 }
 
@@ -86,9 +89,13 @@ func ExtractGeminiUsage(respBytes []byte) Usage {
 		} `json:"usageMetadata"`
 	}
 	if json.Unmarshal(respBytes, &resp) == nil && resp.UsageMetadata.PromptTokenCount > 0 {
+		cached := resp.UsageMetadata.CachedContentTokenCount
+		if cached < 0 {
+			cached = 0
+		}
 		return Usage{
 			PromptTokens: resp.UsageMetadata.PromptTokenCount,
-			CachedTokens: resp.UsageMetadata.CachedContentTokenCount,
+			CachedTokens: cached,
 		}
 	}
 	return Usage{}

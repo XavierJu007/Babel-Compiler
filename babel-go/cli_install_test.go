@@ -1572,3 +1572,99 @@ func TestInstallAuditRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestInstallFormatsFuzzRegressions(t *testing.T) {
+	t.Run("dotenv_unicode_space_and_control_roundtrip", func(t *testing.T) {
+		for _, val := range []string{"\v", "\f", "\u00a0", "a\vb", "\x01ctrl\x7f", " leading", "trailing "} {
+			out, _, _ := dotenvSet("KEEP=1\n", "FUZZ_KEY", val)
+			got, ok := dotenvGet(out, "FUZZ_KEY")
+			if !ok || got != val {
+				t.Fatalf("dotenv round-trip mismatch for %q: got=%q ok=%v\nout=%q", val, got, ok, out)
+			}
+			if keep, keepOK := dotenvGet(out, "KEEP"); !keepOK || keep != "1" {
+				t.Fatalf("dotenv sibling lost: got=%q ok=%v", keep, keepOK)
+			}
+		}
+	})
+
+	t.Run("jsonc_rejects_invalid_primitives_and_deep_nesting", func(t *testing.T) {
+		for _, bad := range []string{`{"a": foo}`, `{"a": 123abc}`, `{"a": 01}`, `{"a": 1.}`, `{"a": --1}`} {
+			if _, err := parseJSONCRoot(bad); err == nil {
+				t.Fatalf("parseJSONCRoot accepted invalid JSONC %q", bad)
+			}
+			if _, err := jsoncSetValue(bad, []string{"b"}, "x"); err == nil {
+				t.Fatalf("jsoncSetValue succeeded on invalid JSONC %q", bad)
+			}
+		}
+		deep := strings.Repeat(`{"a":`, maxJSONCParseDepth+16) + `1` + strings.Repeat(`}`, maxJSONCParseDepth+16)
+		if _, err := parseJSONCRoot(deep); err == nil {
+			t.Fatalf("parseJSONCRoot accepted nesting beyond maxJSONCParseDepth")
+		}
+	})
+
+	t.Run("jsonc_set_raw_value_validates_payload_and_result", func(t *testing.T) {
+		base := "{\n  \"a\": 1,\n  \"b\": 2\n}\n"
+		for _, badRaw := range []string{"", "{broken", "foo", "123 // trailing line comment"} {
+			if out, err := jsoncSetRawValue(base, []string{"a"}, badRaw); err == nil {
+				t.Fatalf("jsoncSetRawValue accepted invalid rawValue %q -> %q", badRaw, out)
+			}
+		}
+		good, err := jsoncSetRawValue(base, []string{"a"}, "{\n    /* keep */\n    \"enabled\": true\n  }")
+		if err != nil {
+			t.Fatalf("jsoncSetRawValue rejected valid JSONC object: %v", err)
+		}
+		stripped, sErr := stripJSONC(good)
+		if sErr != nil || !json.Valid(stripped) {
+			t.Fatalf("jsoncSetRawValue valid object produced invalid JSON: err=%v\n%s", sErr, good)
+		}
+		if !strings.Contains(good, "/* keep */") {
+			t.Fatalf("jsoncSetRawValue lost comment:\n%s", good)
+		}
+	})
+
+	t.Run("toml_dotted_trailing_dot_array_table_inline_hash_and_multiline_array", func(t *testing.T) {
+		// Trailing dot rejected in headers and keys.
+		if _, err := parseTOMLDottedKey("a."); err == nil {
+			t.Fatal("parseTOMLDottedKey accepted trailing dot")
+		}
+		if _, _, ok := parseTOMLTableHeader("[a.]"); ok {
+			t.Fatal("parseTOMLTableHeader accepted [a.]")
+		}
+
+		// [[array_table]] must not be conflated with [table].
+		arrTbl := "[[mcp_servers.babel]]\ncommand = \"arr\"\n"
+		if tomlHasSection(arrTbl, "mcp_servers.babel") {
+			t.Fatal("tomlHasSection falsely matched [[mcp_servers.babel]] as scalar table")
+		}
+		if _, ok := tomlGetString(arrTbl, "mcp_servers.babel", "command"); ok {
+			t.Fatal("tomlGetString falsely matched key inside [[mcp_servers.babel]]")
+		}
+		if delOut, deleted := tomlDeleteTable(arrTbl, "mcp_servers.babel"); deleted || delOut != arrTbl {
+			t.Fatalf("tomlDeleteTable deleted array-of-tables: deleted=%v out=%q", deleted, delOut)
+		}
+
+		// Inline '#' inside quoted string in non-string TOML value preserved cleanly on replacement.
+		inlineHash := "k = { a = \"x#y\" } # real comment\nkeep = \"ok\"\n"
+		repHash, _, existed := tomlSetString(inlineHash, "", "k", "newval")
+		if !existed || !strings.Contains(repHash, `k = "newval" # real comment`) || strings.Contains(repHash, `y" }`) {
+			t.Fatalf("tomlSetString corrupted inline-hash value (existed=%v):\n%s", existed, repHash)
+		}
+
+		// Multiline array value collapses cleanly on set and deletes completely without orphans.
+		mlArr := "arr = [\n  \"one\",\n  \"two\"\n] # keep\n[sibling]\nk = \"v\"\n"
+		repArr, _, hadArr := tomlSetString(mlArr, "", "arr", "scalar")
+		if !hadArr || strings.Contains(repArr, `"one"`) || strings.Contains(repArr, `"two"`) || !strings.Contains(repArr, `arr = "scalar" # keep`) {
+			t.Fatalf("tomlSetString left orphaned multiline array lines:\n%s", repArr)
+		}
+		delArr, delOK := tomlDeleteKey(mlArr, "", "arr")
+		if !delOK || strings.Contains(delArr, `"one"`) || strings.Contains(delArr, `"two"`) || !strings.Contains(delArr, "[sibling]\nk = \"v\"") {
+			t.Fatalf("tomlDeleteKey left orphaned multiline array lines:\n%s", delArr)
+		}
+
+		// Unterminated multiline array must never truncate trailing sections.
+		untermArr := "arr = [\n  \"one\"\n[sibling]\nk = \"v\"\n"
+		if out, del := tomlDeleteKey(untermArr, "", "arr"); del || !strings.Contains(out, "[sibling]") {
+			t.Fatalf("tomlDeleteKey truncated unterminated multiline array: del=%v out=%q", del, out)
+		}
+	})
+}

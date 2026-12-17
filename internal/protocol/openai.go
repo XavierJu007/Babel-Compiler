@@ -66,9 +66,13 @@ func ExtractOpenAIUsage(respBytes []byte) Usage {
 		} `json:"usage"`
 	}
 	if json.Unmarshal(respBytes, &resp) == nil && resp.Usage.PromptTokens > 0 {
+		cached := resp.Usage.PromptTokensDetails.CachedTokens
+		if cached < 0 {
+			cached = 0
+		}
 		return Usage{
 			PromptTokens: resp.Usage.PromptTokens,
-			CachedTokens: resp.Usage.PromptTokensDetails.CachedTokens,
+			CachedTokens: cached,
 		}
 	}
 	return Usage{}

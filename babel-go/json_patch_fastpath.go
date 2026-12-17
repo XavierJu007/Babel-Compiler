@@ -7,7 +7,10 @@ import (
 	"unicode/utf8"
 )
 
-const maxJSONPatchDepth = 64
+const (
+	maxJSONPatchDepth = 64
+	maxJSONSkipDepth  = 1024
+)
 
 type jsonPathStep struct {
 	key     string
@@ -215,29 +218,43 @@ func skipJSONWhitespace(b []byte, pos int) int {
 	return pos
 }
 
+func isJSONHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
 func scanJSONStringEnd(b []byte, start int) (int, bool) {
 	if start >= len(b) || b[start] != '"' {
 		return 0, false
 	}
 	pos := start + 1
 	for pos < len(b) {
-		rel := bytes.IndexByte(b[pos:], '"')
-		if rel < 0 {
+		c := b[pos]
+		if c == '"' {
+			return pos + 1, true
+		}
+		if c == '\\' {
+			if pos+1 >= len(b) {
+				return 0, false
+			}
+			switch b[pos+1] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				pos += 2
+			case 'u':
+				if pos+5 >= len(b) ||
+					!isJSONHexDigit(b[pos+2]) || !isJSONHexDigit(b[pos+3]) ||
+					!isJSONHexDigit(b[pos+4]) || !isJSONHexDigit(b[pos+5]) {
+					return 0, false
+				}
+				pos += 6
+			default:
+				return 0, false
+			}
+			continue
+		}
+		if c < 0x20 {
 			return 0, false
 		}
-		q := pos + rel
-		// If preceded by '\\', count consecutive backslashes to check if quote is escaped.
-		if q > pos && b[q-1] == '\\' {
-			bs := 1
-			for j := q - 2; j >= pos && b[j] == '\\'; j-- {
-				bs++
-			}
-			if bs&1 == 1 {
-				pos = q + 1
-				continue
-			}
-		}
-		return q + 1, true
+		pos++
 	}
 	return 0, false
 }
@@ -257,7 +274,58 @@ func decodeJSONStringToken(tok []byte) (string, bool) {
 	return s, true
 }
 
+func skipJSONNumber(b []byte, pos int) (int, bool) {
+	if pos >= len(b) {
+		return 0, false
+	}
+	if b[pos] == '-' {
+		pos++
+		if pos >= len(b) {
+			return 0, false
+		}
+	}
+	if b[pos] == '0' {
+		pos++
+	} else if b[pos] >= '1' && b[pos] <= '9' {
+		pos++
+		for pos < len(b) && b[pos] >= '0' && b[pos] <= '9' {
+			pos++
+		}
+	} else {
+		return 0, false
+	}
+	if pos < len(b) && b[pos] == '.' {
+		pos++
+		if pos >= len(b) || b[pos] < '0' || b[pos] > '9' {
+			return 0, false
+		}
+		for pos < len(b) && b[pos] >= '0' && b[pos] <= '9' {
+			pos++
+		}
+	}
+	if pos < len(b) && (b[pos] == 'e' || b[pos] == 'E') {
+		pos++
+		if pos < len(b) && (b[pos] == '+' || b[pos] == '-') {
+			pos++
+		}
+		if pos >= len(b) || b[pos] < '0' || b[pos] > '9' {
+			return 0, false
+		}
+		for pos < len(b) && b[pos] >= '0' && b[pos] <= '9' {
+			pos++
+		}
+	}
+	return pos, true
+}
+
 func skipJSONValue(b []byte, pos int) (int, bool) {
+	return skipJSONValueDepth(b, pos, 0)
+}
+
+func skipJSONValueDepth(b []byte, pos, depth int) (int, bool) {
+	if depth > maxJSONSkipDepth {
+		return 0, false
+	}
 	pos = skipJSONWhitespace(b, pos)
 	if pos >= len(b) {
 		return 0, false
@@ -266,55 +334,69 @@ func skipJSONValue(b []byte, pos int) (int, bool) {
 	case '"':
 		return scanJSONStringEnd(b, pos)
 	case '{':
-		depth := 0
-		for pos < len(b) {
-			switch b[pos] {
-			case '"':
-				nextPos, ok := scanJSONStringEnd(b, pos)
-				if !ok {
-					return 0, false
-				}
-				pos = nextPos
-				continue
-			case '{', '[':
-				depth++
-			case '}', ']':
-				depth--
-				if depth == 0 {
-					return pos + 1, true
-				}
-				if depth < 0 {
-					return 0, false
-				}
-			}
-			pos++
+		pos = skipJSONWhitespace(b, pos+1)
+		if pos >= len(b) {
+			return 0, false
 		}
-		return 0, false
+		if b[pos] == '}' {
+			return pos + 1, true
+		}
+		for {
+			pos = skipJSONWhitespace(b, pos)
+			if pos >= len(b) || b[pos] != '"' {
+				return 0, false
+			}
+			kEnd, ok := scanJSONStringEnd(b, pos)
+			if !ok {
+				return 0, false
+			}
+			pos = skipJSONWhitespace(b, kEnd)
+			if pos >= len(b) || b[pos] != ':' {
+				return 0, false
+			}
+			vEnd, ok := skipJSONValueDepth(b, pos+1, depth+1)
+			if !ok {
+				return 0, false
+			}
+			pos = skipJSONWhitespace(b, vEnd)
+			if pos >= len(b) {
+				return 0, false
+			}
+			if b[pos] == ',' {
+				pos++
+				continue
+			}
+			if b[pos] == '}' {
+				return pos + 1, true
+			}
+			return 0, false
+		}
 	case '[':
-		depth := 0
-		for pos < len(b) {
-			switch b[pos] {
-			case '"':
-				nextPos, ok := scanJSONStringEnd(b, pos)
-				if !ok {
-					return 0, false
-				}
-				pos = nextPos
-				continue
-			case '[', '{':
-				depth++
-			case ']', '}':
-				depth--
-				if depth == 0 {
-					return pos + 1, true
-				}
-				if depth < 0 {
-					return 0, false
-				}
-			}
-			pos++
+		pos = skipJSONWhitespace(b, pos+1)
+		if pos >= len(b) {
+			return 0, false
 		}
-		return 0, false
+		if b[pos] == ']' {
+			return pos + 1, true
+		}
+		for {
+			vEnd, ok := skipJSONValueDepth(b, pos, depth+1)
+			if !ok {
+				return 0, false
+			}
+			pos = skipJSONWhitespace(b, vEnd)
+			if pos >= len(b) {
+				return 0, false
+			}
+			if b[pos] == ',' {
+				pos++
+				continue
+			}
+			if b[pos] == ']' {
+				return pos + 1, true
+			}
+			return 0, false
+		}
 	case 't':
 		if pos+4 <= len(b) && string(b[pos:pos+4]) == "true" {
 			return pos + 4, true
@@ -330,21 +412,10 @@ func skipJSONValue(b []byte, pos int) (int, bool) {
 			return pos + 4, true
 		}
 		return 0, false
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return skipJSONNumber(b, pos)
 	default:
-		// Number
-		start := pos
-		for pos < len(b) {
-			c := b[pos]
-			if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' {
-				pos++
-				continue
-			}
-			break
-		}
-		if pos == start {
-			return 0, false
-		}
-		return pos, true
+		return 0, false
 	}
 }
 

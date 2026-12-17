@@ -3,6 +3,7 @@ package protocol
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -69,12 +70,34 @@ func ExtractAnthropicUsage(respBytes []byte) Usage {
 	}
 	if json.Unmarshal(respBytes, &resp) == nil {
 		u := resp.Usage
-		total := u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens
+		input := u.InputTokens
+		if input < 0 {
+			input = 0
+		}
+		cacheCreate := u.CacheCreationInputTokens
+		if cacheCreate < 0 {
+			cacheCreate = 0
+		}
+		cacheRead := u.CacheReadInputTokens
+		if cacheRead < 0 {
+			cacheRead = 0
+		}
+		total := input
+		if cacheCreate > math.MaxInt-total {
+			total = math.MaxInt
+		} else {
+			total += cacheCreate
+		}
+		if cacheRead > math.MaxInt-total {
+			total = math.MaxInt
+		} else {
+			total += cacheRead
+		}
 		if total > 0 {
 			return Usage{
 				PromptTokens:        total,
-				CachedTokens:        u.CacheReadInputTokens,
-				CacheCreationTokens: u.CacheCreationInputTokens,
+				CachedTokens:        cacheRead,
+				CacheCreationTokens: cacheCreate,
 			}
 		}
 	}

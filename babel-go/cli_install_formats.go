@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 const maxInstallConfigFileBytes = 4 * 1024 * 1024
@@ -399,8 +400,13 @@ func findClosingDoubleQuote(s string) int {
 }
 
 func formatDotenvValue(val string) string {
-	if val == "" || strings.ContainsAny(val, " \t#\"'\r\n") {
+	if val == "" {
 		return strconv.Quote(val)
+	}
+	for _, r := range val {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f || r == '#' || r == '"' || r == '\'' {
+			return strconv.Quote(val)
+		}
 	}
 	return val
 }
@@ -454,23 +460,25 @@ type tomlLineSpan struct {
 func scanTOMLSections(lines []string) []tomlLineSpan {
 	spans := make([]tomlLineSpan, len(lines))
 	curSection := ""
+	curIsArray := false
 	multiDelim := "" // `"""` or `'''` when inside a multiline string
 	bracketDepth := 0
 
 	for i, line := range lines {
 		if multiDelim != "" {
-			spans[i] = tomlLineSpan{section: curSection, inMulti: true, bracketDepth: bracketDepth}
+			spans[i] = tomlLineSpan{section: curSection, isArray: curIsArray, inMulti: true, bracketDepth: bracketDepth}
 			multiDelim, bracketDepth = advanceTOMLLineState(line, multiDelim, bracketDepth)
 			continue
 		}
 		if bracketDepth == 0 {
 			if hdr, isArr, ok := parseTOMLTableHeader(line); ok {
 				curSection = hdr
+				curIsArray = isArr
 				spans[i] = tomlLineSpan{section: curSection, isHdr: true, isArray: isArr}
 				continue
 			}
 		}
-		spans[i] = tomlLineSpan{section: curSection, bracketDepth: bracketDepth}
+		spans[i] = tomlLineSpan{section: curSection, isArray: curIsArray, bracketDepth: bracketDepth}
 		multiDelim, bracketDepth = advanceTOMLLineState(line, "", bracketDepth)
 	}
 	return spans
@@ -670,6 +678,12 @@ func parseTOMLDottedKey(raw string) ([]string, error) {
 				return nil, fmt.Errorf("expected '.' in dotted key")
 			}
 			i++
+			for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t') {
+				i++
+			}
+			if i >= len(raw) {
+				return nil, fmt.Errorf("trailing '.' in dotted key")
+			}
 		}
 	}
 	return segs, nil
@@ -744,12 +758,32 @@ func parseTOMLKeyLine(line, targetKey string) (val string, valStart, valEnd int,
 			return line[vs+1 : ve-1], vs, ve, true
 		}
 	}
-	// Fallback: non-string or unquoted span up to '#' comment.
+	// Fallback: non-string or unquoted span up to '#' comment outside quotes.
 	ve = len(line)
+	valSingle, valDouble := false, false
 	for i := vs; i < len(line); i++ {
-		if line[i] == '#' {
-			ve = i
-			break
+		if !valSingle && !valDouble {
+			if line[i] == '#' {
+				ve = i
+				break
+			}
+			if line[i] == '"' {
+				valDouble = true
+			} else if line[i] == '\'' {
+				valSingle = true
+			}
+		} else if valDouble {
+			if line[i] == '\\' {
+				i++
+				continue
+			}
+			if line[i] == '"' {
+				valDouble = false
+			}
+		} else if valSingle {
+			if line[i] == '\'' {
+				valSingle = false
+			}
 		}
 	}
 	for ve > vs && (line[ve-1] == ' ' || line[ve-1] == '\t') {
@@ -846,10 +880,10 @@ func validateTOMLMultilineClosed(src string) error {
 	return nil
 }
 
-// findTOMLKeyMatch finds a single-line or multiline string assignment to targetKey within section.
+// findTOMLKeyMatch finds a single-line or multiline assignment to targetKey within section.
 func findTOMLKeyMatch(lines []string, spans []tomlLineSpan, section, key string) (tomlKeyMatch, bool) {
 	for i, line := range lines {
-		if spans[i].inMulti || spans[i].bracketDepth > 0 || spans[i].isHdr || spans[i].section != section {
+		if spans[i].inMulti || spans[i].bracketDepth > 0 || spans[i].isHdr || spans[i].isArray || spans[i].section != section {
 			continue
 		}
 		val, vs, ve, ok := parseTOMLKeyLine(line, key)
@@ -902,6 +936,57 @@ func findTOMLKeyMatch(lines []string, spans []tomlLineSpan, section, key string)
 			// Unterminated multiline string must never be matched or truncated.
 			return tomlKeyMatch{}, false
 		}
+		// Handle multiline array values spanning subsequent lines so replacement/deletion
+		// never leaves orphaned array elements or dangling closing brackets behind.
+		if vs < len(line) {
+			nextMulti, nextDepth := advanceTOMLLineState(line[vs:], "", 0)
+			if nextMulti != "" || nextDepth > 0 {
+				mState, dState := nextMulti, nextDepth
+				for k := i + 1; k < len(lines); k++ {
+					mState, dState = advanceTOMLLineState(lines[k], mState, dState)
+					if mState == "" && dState == 0 {
+						endPos := len(lines[k])
+						inSingle, inDouble := false, false
+						for p := 0; p < len(lines[k]); p++ {
+							if !inSingle && !inDouble {
+								if lines[k][p] == '#' {
+									endPos = p
+									break
+								}
+								if lines[k][p] == '"' {
+									inDouble = true
+								} else if lines[k][p] == '\'' {
+									inSingle = true
+								}
+							} else if inDouble {
+								if lines[k][p] == '\\' {
+									p++
+									continue
+								}
+								if lines[k][p] == '"' {
+									inDouble = false
+								}
+							} else if inSingle && lines[k][p] == '\'' {
+								inSingle = false
+							}
+						}
+						for endPos > 0 && (lines[k][endPos-1] == ' ' || lines[k][endPos-1] == '\t') {
+							endPos--
+						}
+						return tomlKeyMatch{
+							startLine: i,
+							endLine:   k,
+							valStart:  vs,
+							valEnd:    endPos,
+							trailing:  lines[k][endPos:],
+							val:       val,
+						}, true
+					}
+				}
+				// Unterminated multiline array/value must never be truncated.
+				return tomlKeyMatch{}, false
+			}
+		}
 		return tomlKeyMatch{
 			startLine: i,
 			endLine:   i,
@@ -930,7 +1015,7 @@ func tomlHasSection(src, section string) bool {
 	lines := splitLinesPreserveEmpty(norm)
 	spans := scanTOMLSections(lines)
 	for _, sp := range spans {
-		if sp.isHdr && sp.section == section {
+		if sp.isHdr && !sp.isArray && sp.section == section {
 			return true
 		}
 	}
@@ -972,7 +1057,7 @@ func tomlSetString(src, section, key, value string) (string, string, bool) {
 		return finishTOMLLines(outLines, hadTrailingNL, eol), m.val, true
 	}
 
-	assignLine := fmt.Sprintf("%s = %s", key, quoted)
+	assignLine := fmt.Sprintf("%s = %s", formatTOMLSectionHeader(key), quoted)
 
 	// 2. Insert into root section (before first [table] header).
 	if section == "" {
@@ -1132,7 +1217,7 @@ func tomlDeleteTable(src, section string) (string, bool) {
 func findTOMLSectionRange(lines []string, spans []tomlLineSpan, section string) (start, end int) {
 	start = -1
 	for i, sp := range spans {
-		if sp.isHdr && sp.section == section {
+		if sp.isHdr && !sp.isArray && sp.section == section {
 			start = i
 			break
 		}
@@ -1232,9 +1317,12 @@ type jsoncObject struct {
 	members []jsoncMember
 }
 
+const maxJSONCParseDepth = 256
+
 type jsoncParser struct {
-	src string
-	pos int
+	src   string
+	pos   int
+	depth int
 }
 
 func (p *jsoncParser) skipWSAndComments() error {
@@ -1302,6 +1390,11 @@ func (p *jsoncParser) parseString() (string, int, int, error) {
 }
 
 func (p *jsoncParser) parseObject() (*jsoncObject, error) {
+	if p.depth >= maxJSONCParseDepth {
+		return nil, fmt.Errorf("JSONC nesting depth exceeded")
+	}
+	p.depth++
+	defer func() { p.depth-- }()
 	if err := p.skipWSAndComments(); err != nil {
 		return nil, err
 	}
@@ -1389,6 +1482,11 @@ func (p *jsoncParser) parseValue() (int, int, *jsoncObject, error) {
 		}
 		return obj.start, obj.end, obj, nil
 	case '[':
+		if p.depth >= maxJSONCParseDepth {
+			return 0, 0, nil, fmt.Errorf("JSONC nesting depth exceeded")
+		}
+		p.depth++
+		defer func() { p.depth-- }()
 		p.pos++
 		for {
 			if err := p.skipWSAndComments(); err != nil {
@@ -1431,6 +1529,9 @@ func (p *jsoncParser) parseValue() (int, int, *jsoncObject, error) {
 		}
 		if p.pos == start {
 			return 0, 0, nil, fmt.Errorf("invalid JSONC token at offset %d", start)
+		}
+		if !json.Valid([]byte(p.src[start:p.pos])) {
+			return 0, 0, nil, fmt.Errorf("invalid JSONC token %q at offset %d", p.src[start:p.pos], start)
 		}
 		return start, p.pos, nil, nil
 	}
@@ -1615,6 +1716,16 @@ func jsoncSetRawValue(src string, path []string, rawValue string) (string, error
 	eol := detectLineEnding(src)
 	norm := strings.ReplaceAll(src, "\r\n", "\n")
 	normRaw := strings.ReplaceAll(rawValue, "\r\n", "\n")
+	valParser := &jsoncParser{src: normRaw}
+	if _, _, _, err := valParser.parseValue(); err != nil {
+		return "", fmt.Errorf("invalid JSONC raw value: %w", err)
+	}
+	if err := valParser.skipWSAndComments(); err != nil {
+		return "", fmt.Errorf("invalid JSONC raw value: %w", err)
+	}
+	if valParser.pos != len(normRaw) {
+		return "", fmt.Errorf("trailing tokens in JSONC raw value at offset %d", valParser.pos)
+	}
 	if strings.TrimSpace(norm) == "" {
 		norm = "{}\n"
 	}
@@ -1626,6 +1737,9 @@ func jsoncSetRawValue(src string, path []string, rawValue string) (string, error
 	if parent != nil {
 		if _, m := jsoncFindMember(parent, path[len(path)-1]); m != nil {
 			out := norm[:m.valStart] + normRaw + norm[m.valEnd:]
+			if _, err := parseJSONCRoot(out); err != nil {
+				return "", fmt.Errorf("spliced JSONC raw value produced invalid document: %w", err)
+			}
 			return restoreEOL(out, eol), nil
 		}
 	}

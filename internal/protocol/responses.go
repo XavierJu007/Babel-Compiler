@@ -86,9 +86,13 @@ func ExtractResponsesUsage(respBytes []byte) Usage {
 		} `json:"usage"`
 	}
 	if json.Unmarshal(respBytes, &resp) == nil && resp.Usage.InputTokens > 0 {
+		cached := resp.Usage.InputTokensDetails.CachedTokens
+		if cached < 0 {
+			cached = 0
+		}
 		return Usage{
 			PromptTokens: resp.Usage.InputTokens,
-			CachedTokens: resp.Usage.InputTokensDetails.CachedTokens,
+			CachedTokens: cached,
 		}
 	}
 	return Usage{}

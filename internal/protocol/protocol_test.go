@@ -1,8 +1,11 @@
 package protocol
 
 import (
+	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 )
 
@@ -60,5 +63,37 @@ func TestProtocolUsageModelAndClientDetection(t *testing.T) {
 
 	if !MatchesFilter("openai", "openai") || MatchesFilter("anthropic", "openai") || !MatchesFilter("responses", "openai-responses") {
 		t.Fatal("MatchesFilter mismatch")
+	}
+}
+
+func TestProtocolFuzzRegressions(t *testing.T) {
+	// Regression: GeminiAdapter.HasCallerAuth panicked on non-nil *http.Request with nil URL.
+	if (GeminiAdapter{}).HasCallerAuth(nil) {
+		t.Fatal("GeminiAdapter.HasCallerAuth(nil) = true")
+	}
+	if (GeminiAdapter{}).HasCallerAuth(&http.Request{}) {
+		t.Fatal("GeminiAdapter.HasCallerAuth(&http.Request{}) = true")
+	}
+	if !(GeminiAdapter{}).HasCallerAuth(&http.Request{URL: &url.URL{RawQuery: "key=secret"}}) {
+		t.Fatal("GeminiAdapter.HasCallerAuth(?key=) = false")
+	}
+
+	// Regression: negative cached/creation token counts must be clamped to 0 across all protocols.
+	if u := ExtractOpenAIUsage([]byte(`{"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":-50}}}`)); u.PromptTokens != 100 || u.CachedTokens != 0 {
+		t.Fatalf("ExtractOpenAIUsage negative cached_tokens: %+v", u)
+	}
+	if u := ExtractResponsesUsage([]byte(`{"usage":{"input_tokens":200,"input_tokens_details":{"cached_tokens":-25}}}`)); u.PromptTokens != 200 || u.CachedTokens != 0 {
+		t.Fatalf("ExtractResponsesUsage negative cached_tokens: %+v", u)
+	}
+	if u := ExtractGeminiUsage([]byte(`{"usageMetadata":{"promptTokenCount":950,"cachedContentTokenCount":-120}}`)); u.PromptTokens != 950 || u.CachedTokens != 0 {
+		t.Fatalf("ExtractGeminiUsage negative cachedContentTokenCount: %+v", u)
+	}
+	if u := ExtractAnthropicUsage([]byte(`{"usage":{"input_tokens":100,"cache_creation_input_tokens":-20,"cache_read_input_tokens":-30}}`)); u.PromptTokens != 100 || u.CachedTokens != 0 || u.CacheCreationTokens != 0 {
+		t.Fatalf("ExtractAnthropicUsage negative components: %+v", u)
+	}
+	// Overflow saturation guard in ExtractAnthropicUsage.
+	hugeJSON := fmt.Sprintf(`{"usage":{"input_tokens":%d,"cache_creation_input_tokens":50,"cache_read_input_tokens":50}}`, math.MaxInt)
+	if u := ExtractAnthropicUsage([]byte(hugeJSON)); u.PromptTokens != math.MaxInt || u.CachedTokens != 50 || u.CacheCreationTokens != 50 {
+		t.Fatalf("ExtractAnthropicUsage overflow did not saturate: %+v", u)
 	}
 }

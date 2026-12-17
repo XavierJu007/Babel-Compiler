@@ -951,7 +951,9 @@ func (s *sseUsageSampler) DecodeCount() uint64 {
 func sseEventNameIsError(eventName string) bool {
 	return strings.EqualFold(eventName, "error") ||
 		strings.EqualFold(eventName, "response.failed") ||
-		strings.EqualFold(eventName, "response.incomplete")
+		strings.EqualFold(eventName, "response.incomplete") ||
+		strings.EqualFold(eventName, "response.cancelled") ||
+		strings.EqualFold(eventName, "response.canceled")
 }
 
 func isRawJSONNonEmptyError(errRaw json.RawMessage) bool {
@@ -1004,9 +1006,7 @@ func (s *sseUsageSampler) resetEventBuf() {
 }
 
 func isSSEErrorEvent(eventName string, dataLine []byte) bool {
-	if strings.EqualFold(eventName, "error") ||
-		strings.EqualFold(eventName, "response.failed") ||
-		strings.EqualFold(eventName, "response.incomplete") {
+	if sseEventNameIsError(eventName) {
 		return true
 	}
 	return isSSEErrorLine(dataLine)
@@ -1015,14 +1015,14 @@ func isSSEErrorEvent(eventName string, dataLine []byte) bool {
 func isSSEErrorLine(line []byte) bool {
 	trimmed := bytes.TrimSpace(line)
 	if bytes.HasPrefix(trimmed, []byte("event:")) {
-		evName := bytes.TrimSpace(trimmed[len("event:"):])
-		return bytes.EqualFold(evName, []byte("error")) ||
-			bytes.EqualFold(evName, []byte("response.failed")) ||
-			bytes.EqualFold(evName, []byte("response.incomplete"))
+		evName := string(bytes.TrimSpace(trimmed[len("event:"):]))
+		return sseEventNameIsError(evName)
 	}
 	if !bytes.Contains(trimmed, []byte(`"error"`)) &&
 		!bytes.Contains(trimmed, []byte(`"response.failed"`)) &&
-		!bytes.Contains(trimmed, []byte(`"response.incomplete"`)) {
+		!bytes.Contains(trimmed, []byte(`"response.incomplete"`)) &&
+		!bytes.Contains(trimmed, []byte(`"response.cancelled"`)) &&
+		!bytes.Contains(trimmed, []byte(`"response.canceled"`)) {
 		return false
 	}
 	payload := parseSSEDataPayload(trimmed)
@@ -1036,7 +1036,7 @@ func isSSEErrorLine(line []byte) bool {
 	if json.Unmarshal(payload, &evt) != nil {
 		return false
 	}
-	if evt.Type == "error" || evt.Type == "response.failed" || evt.Type == "response.incomplete" {
+	if sseEventNameIsError(evt.Type) {
 		return true
 	}
 	errVal := bytes.TrimSpace(evt.Error)
@@ -1182,8 +1182,12 @@ func (s *sseUsageSampler) Write(chunk []byte) {
 					isDataOverflow := sseIsDataLinePrefix(s.lineBuf, chunk)
 					s.resetLineBuf()
 					if isDataOverflow {
+						wasMultiline := s.hasData
 						s.preserveEventError()
 						s.resetEventBuf()
+						if wasMultiline {
+							s.eventOverflow = true
+						}
 					}
 					s.overflow = true
 				} else {
@@ -1206,14 +1210,22 @@ func (s *sseUsageSampler) Write(chunk []byte) {
 				s.lineBuf = append(s.lineBuf, part...)
 				line = s.lineBuf
 			} else if sseIsDataLinePrefix(s.lineBuf, part) {
+				wasMultiline := s.hasData
 				s.preserveEventError()
 				s.resetEventBuf()
+				if wasMultiline {
+					s.eventOverflow = true
+				}
 			}
 		} else if len(part) <= limit {
 			line = part
 		} else if sseIsDataLinePrefix(nil, part) {
+			wasMultiline := s.hasData
 			s.preserveEventError()
 			s.resetEventBuf()
+			if wasMultiline {
+				s.eventOverflow = true
+			}
 		}
 		if line != nil {
 			s.processLine(line)
@@ -1230,10 +1242,9 @@ func (s *sseUsageSampler) Flush() {
 		return
 	}
 	if s.overflow {
-		s.preserveEventError()
 		s.overflow = false
 		s.resetLineBuf()
-		s.resetEventBuf()
+		s.dispatchEvent()
 		return
 	}
 	if len(s.lineBuf) > 0 {
@@ -1339,9 +1350,13 @@ func newOpenAISSEUsageSampler() *sseUsageSampler {
 				}
 			}
 			if chunk.Usage.PromptTokens > 0 {
+				cached := chunk.Usage.PromptTokensDetails.CachedTokens
+				if cached < 0 {
+					cached = 0
+				}
 				res.usage = proxyUpstreamUsage{
 					PromptTokens: chunk.Usage.PromptTokens,
-					CachedTokens: chunk.Usage.PromptTokensDetails.CachedTokens,
+					CachedTokens: cached,
 				}
 			}
 			return res
@@ -1353,7 +1368,7 @@ func newOpenAIResponsesSSEUsageSampler() *sseUsageSampler {
 	return &sseUsageSampler{
 		inspectEvent: func(eventName string, dataLine []byte) sseInspectResult {
 			evLower := strings.ToLower(strings.TrimSpace(eventName))
-			if evLower == "response.failed" || evLower == "response.incomplete" || evLower == "error" {
+			if evLower == "response.failed" || evLower == "response.incomplete" || evLower == "response.cancelled" || evLower == "response.canceled" || evLower == "error" {
 				return sseInspectResult{isError: true}
 			}
 			isCompletedName := evLower == "response.completed" || evLower == "response.done"
@@ -1365,6 +1380,8 @@ func newOpenAIResponsesSSEUsageSampler() *sseUsageSampler {
 				!bytes.Contains(dataLine, []byte("response.done")) &&
 				!bytes.Contains(dataLine, []byte("response.failed")) &&
 				!bytes.Contains(dataLine, []byte("response.incomplete")) &&
+				!bytes.Contains(dataLine, []byte("response.cancelled")) &&
+				!bytes.Contains(dataLine, []byte("response.canceled")) &&
 				!bytes.Contains(dataLine, []byte("input_tokens")) &&
 				!bytes.Contains(dataLine, []byte(`"error"`)) {
 				return sseInspectResult{}
@@ -1405,28 +1422,36 @@ func newOpenAIResponsesSSEUsageSampler() *sseUsageSampler {
 				tLower = evLower
 			}
 			switch tLower {
-			case "response.failed", "response.incomplete":
+			case "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
 				res.isError = true
 				return res
 			case "response.completed", "response.done":
 				status := strings.ToLower(strings.TrimSpace(evt.Response.Status))
-				if status == "failed" || status == "incomplete" {
+				if status == "failed" || status == "incomplete" || status == "cancelled" || status == "canceled" {
 					res.isError = true
 					return res
 				}
 				res.terminal = true
 			}
-			completedType := evt.Type == "response.completed" || evt.Type == "response.done"
+			completedType := tLower == "response.completed" || tLower == "response.done"
 			if evt.Response.Usage.InputTokens > 0 {
+				cached := evt.Response.Usage.InputTokensDetails.CachedTokens
+				if cached < 0 {
+					cached = 0
+				}
 				res.usage = proxyUpstreamUsage{
 					PromptTokens: evt.Response.Usage.InputTokens,
-					CachedTokens: evt.Response.Usage.InputTokensDetails.CachedTokens,
+					CachedTokens: cached,
 				}
 				res.usageFinal = completedType
 			} else if evt.Usage.InputTokens > 0 {
+				cached := evt.Usage.InputTokensDetails.CachedTokens
+				if cached < 0 {
+					cached = 0
+				}
 				res.usage = proxyUpstreamUsage{
 					PromptTokens: evt.Usage.InputTokens,
-					CachedTokens: evt.Usage.InputTokensDetails.CachedTokens,
+					CachedTokens: cached,
 				}
 				res.usageFinal = completedType
 			}
@@ -1448,7 +1473,8 @@ func newAnthropicSSEUsageSampler() *sseUsageSampler {
 			if len(dataLine) == 0 {
 				return sseInspectResult{}
 			}
-			if !bytes.Contains(dataLine, []byte("message_start")) &&
+			if evLower != "message_start" && evLower != "message_delta" &&
+				!bytes.Contains(dataLine, []byte("message_start")) &&
 				!bytes.Contains(dataLine, []byte("message_delta")) &&
 				!bytes.Contains(dataLine, []byte("message_stop")) &&
 				!bytes.Contains(dataLine, []byte("stop_reason")) &&
@@ -1496,12 +1522,32 @@ func newAnthropicSSEUsageSampler() *sseUsageSampler {
 				res.usageFinal = true
 			case "message_start":
 				u := evt.Message.Usage
-				tot := u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens
+				input, cacheCreate, cacheRead := u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens
+				if input < 0 {
+					input = 0
+				}
+				if cacheCreate < 0 {
+					cacheCreate = 0
+				}
+				if cacheRead < 0 {
+					cacheRead = 0
+				}
+				tot := input
+				if cacheCreate > math.MaxInt-tot {
+					tot = math.MaxInt
+				} else {
+					tot += cacheCreate
+				}
+				if cacheRead > math.MaxInt-tot {
+					tot = math.MaxInt
+				} else {
+					tot += cacheRead
+				}
 				if tot > 0 {
 					res.usage = proxyUpstreamUsage{
 						PromptTokens:        tot,
-						CachedTokens:        u.CacheReadInputTokens,
-						CacheCreationTokens: u.CacheCreationInputTokens,
+						CachedTokens:        cacheRead,
+						CacheCreationTokens: cacheCreate,
 					}
 					res.usageFinal = true
 				}
@@ -1510,12 +1556,32 @@ func newAnthropicSSEUsageSampler() *sseUsageSampler {
 					res.terminal = true
 				}
 				u := evt.Usage
-				tot := u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens
+				input, cacheCreate, cacheRead := u.InputTokens, u.CacheCreationInputTokens, u.CacheReadInputTokens
+				if input < 0 {
+					input = 0
+				}
+				if cacheCreate < 0 {
+					cacheCreate = 0
+				}
+				if cacheRead < 0 {
+					cacheRead = 0
+				}
+				tot := input
+				if cacheCreate > math.MaxInt-tot {
+					tot = math.MaxInt
+				} else {
+					tot += cacheCreate
+				}
+				if cacheRead > math.MaxInt-tot {
+					tot = math.MaxInt
+				} else {
+					tot += cacheRead
+				}
 				if tot > 0 {
 					res.usage = proxyUpstreamUsage{
 						PromptTokens:        tot,
-						CachedTokens:        u.CacheReadInputTokens,
-						CacheCreationTokens: u.CacheCreationInputTokens,
+						CachedTokens:        cacheRead,
+						CacheCreationTokens: cacheCreate,
 					}
 					res.usageFinal = true
 				}
