@@ -1,6 +1,16 @@
-# Babel-Compiler Release Notes & Upgrade Guide (`v2.3.0`)
+# Babel-Compiler Release Notes & Upgrade Guide (`v2.4.0`)
 
-> **Release status**: `VERSION` is **`v2.3.0`**. See `.github/RELEASE_NOTES.md` for the published release summary and binary download table.
+> **Release status**: `VERSION` is **`v2.4.0`**. See `.github/RELEASE_NOTES.md` for the published release summary and binary download table.
+
+---
+
+## What's New in `v2.4.0` / `v2.4.0` 核心更新
+
+- **Core Runtime & Algorithmic Performance**: Two-pass `pprof`-driven optimization across `babel-go` and `internal/*` — pathological 120 KB fence scanning `2,707×` faster (`1,875ms → 0.69ms`), numeric guard `174×–204×` faster, 100k history query `50.3×` faster, 360-line code tool distillation `17.0×` faster (`-59%` B/op), 5k audit log ASCII-fold SIMD search `8.5×` faster, 100-turn agent conversation `4.42×` faster (`-84.7%` B/op), 80-MCP-tool warm fast path `2.95×` faster (`-94.1%` B/op), ring-buffer ledger persistence `-97.1%` B/op, 2 MB passthrough `-97.2%` allocs, 2 MB SWAR JSON patch `2.13×` faster (`2.4 GB/s`), and lazy CLI startup (`-29%` warm median).
+- **Proxy, Compiler, Coding-Agent Dedup & Multimodal Accuracy**: Unified runtime preset SSOT fixing `--preset local_only` compiler leakage, 14× coding-agent `code_block_dedup` jump across `Read`/`codegraph_explore`/fenced blocks, per-target circuit breaker isolation, auto-repair negative-cache memoization, streaming compile SSE error & premature-EOF cache protection, YAML frontmatter/multiline-JSON-safe chunking, failover pricing & validation header propagation, multimodal base64 token accounting guards, and 20.56M native Go fuzz executions across 34 targets (0 crashes).
+- **Security, Persistence & Lifecycle Hardening**: Verified `babel daemon` PID ownership via HMAC `/healthz`/executable check, full-pipeline Inspector/history/export secret redaction, symlink-safe state locks & `fsync` atomic writes, SSRF IPv6 NAT64/6to4/IPv4-translated metadata blocks, `.tar.gz` gzip-bomb decompression & entry caps, SemVer 2.0.0 strict ordering, `/api/test/proxy` mid-stream `http.ErrAbortHandler` recovery, `openBrowser` child reaping, and ledger JSON load sanitization.
+- **Cross-Platform CLI, MCP, Docker & Installers**: Claude/Gemini partial-install atomic rollback, Windows UTF-8 BOM handling across TOML/JSON/JSONC/dotenv, `/dev/null` TTY detection, corrupt-config error surfacing in `doctor`/`config`/`status`, Windows PowerShell `Register-ScheduledTask` service hint, strict MCP JSON-RPC 2.0 error codes (`-32700`/`-32600`), valid `docker-compose.yml` environment mapping, `Dockerfile` full v2.3+ subcommand dispatch + proxy-safe healthcheck + embedded `VERSION`, `.dockerignore` hygiene, `START_HERE.txt` v2.3+ CLI alignment, and `install.sh`/`install.ps1` edge portability fixes.
+- **Lean Embedded Web Console & Accessibility**: Eliminated eager 125 KB `motion` chunk (`-25.6%` initial eager JS gzip), stopped 10 Hz root `DraftsContext` re-renders, fixed `dark`/`light`/`night` WCAG AA & 1.4.11 contrast (`--accent-fg` `7.19:1`), `HALF-OPEN`/failed-compile/zero-data/mixed-metering honesty, `HistoryPage` abort-on-switch & WebGL probe cleanup, ARIA combobox/table/roving-tabindex semantics, and zero `<12px`/console errors across 6 pages × 3 themes × 4 viewports.
 
 ---
 
@@ -97,7 +107,7 @@
 
 When cutting the next official release from `main`, apply all steps together in one synchronized release commit:
 
-1. Update `VERSION` from `v2.3.0` to the target semantic version (e.g. `v2.3.1` or `v2.4.0-rc.1`).
+1. Update `VERSION` from `v2.4.0` to the target semantic version (e.g. `v2.4.1` or `v2.5.0-rc.1`).
 2. Update version fields and archive URLs in `packaging/homebrew/babel-compiler.rb` and `packaging/scoop/babel-compiler.json` (placeholder hashes are replaced automatically in release artifacts by `babel-release -sync-manifests-from`).
 3. Finalize release notes into `.github/RELEASE_NOTES.md` (updating package table filenames to match `VERSION`).
 4. Rebuild embedded UI (`cd web && npm run build`) and verify `go vet ./...`, `go test -race -count=1 ./...` (including `cmd/babel-release` version/manifest/docs alignment tests), and full `babel-eval` gates.
