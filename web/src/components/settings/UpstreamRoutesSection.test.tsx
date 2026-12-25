@@ -217,6 +217,17 @@ describe('UpstreamRoutesSection', () => {
     );
 
     const tester = screen.getByTestId('route-match-tester');
+    // Mobile 390px safeguards: header action row wraps cleanly, protocol label is block, model min-w sits on label not input
+    const addRouteRow = screen.getByRole('button', { name: '添加路由' }).parentElement as HTMLElement;
+    expect(addRouteRow.className).toContain('min-w-0');
+    expect(addRouteRow.className).toContain('max-w-full');
+    expect(addRouteRow.className).toContain('sm:shrink-0');
+    expect(within(tester).getByText('协议').className).toContain('block');
+    const modelInput = within(tester).getByLabelText('模拟测试模型名');
+    expect(modelInput.className).toContain('w-full');
+    expect(modelInput.className).toContain('min-w-0');
+    expect(modelInput.parentElement?.className).toContain('min-w-[10rem]');
+
     fireEvent.change(within(tester).getByLabelText('模拟测试协议'), { target: { value: 'openai' } });
     fireEvent.change(within(tester).getByLabelText('模拟测试模型名'), { target: { value: 'gpt-5-mini' } });
     fireEvent.click(within(tester).getByRole('button', { name: '模拟路由匹配' }));

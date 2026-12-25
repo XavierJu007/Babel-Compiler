@@ -391,7 +391,7 @@ export default function UpstreamRoutesSection({
           </p>
         </div>
 
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2 sm:shrink-0">
           <StatusTag
             tone={enabledCount > 0 ? 'ok' : 'neutral'}
             label={routes.length > 0 ? `已启用 ${enabledCount}/${routes.length} 条` : '默认协议路由'}
@@ -880,13 +880,13 @@ export default function UpstreamRoutesSection({
 
         <div className="flex flex-wrap items-end gap-2">
           <label className="block space-y-1">
-            <span className="text-xs font-medium text-[var(--text-muted)]">协议</span>
+            <span className="block text-xs font-medium text-[var(--text-muted)]">协议</span>
             <select
               aria-label="模拟测试协议"
               disabled={testingRoute}
               value={testProtocol}
               onChange={(e) => setTestProtocol(e.target.value)}
-              className="h-8 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-2 font-mono text-xs text-[var(--text-primary)]"
+              className="block h-8 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-2 font-mono text-xs text-[var(--text-primary)]"
             >
               {TEST_PROTOCOL_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -896,8 +896,8 @@ export default function UpstreamRoutesSection({
             </select>
           </label>
 
-          <label className="min-w-0 flex-1 space-y-1">
-            <span className="text-xs font-medium text-[var(--text-muted)]">请求模型名称</span>
+          <label className="min-w-[10rem] flex-1 space-y-1">
+            <span className="block text-xs font-medium text-[var(--text-muted)]">请求模型名称</span>
             <input
               type="text"
               aria-label="模拟测试模型名"
@@ -905,7 +905,7 @@ export default function UpstreamRoutesSection({
               value={testModel}
               onChange={(e) => setTestModel(e.target.value)}
               placeholder="claude-sonnet-4 / gpt-5 / gemini-2.5-pro"
-              className="h-8 w-full min-w-[10rem] rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-2.5 font-mono text-xs text-[var(--text-primary)]"
+              className="block h-8 w-full min-w-0 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] px-2.5 font-mono text-xs text-[var(--text-primary)]"
             />
           </label>
 

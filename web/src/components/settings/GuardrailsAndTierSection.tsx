@@ -453,7 +453,7 @@ export default function GuardrailsAndTierSection({
           </p>
         </div>
 
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2 sm:shrink-0">
           {dirty && <StatusTag tone="warn" label="待保存" />}
           <StatusTag
             tone={draft.loopDetectionEnabled ? 'ok' : 'neutral'}
@@ -962,6 +962,9 @@ export default function GuardrailsAndTierSection({
                   : 'border-[var(--border-hairline)]',
               ].join(' ')}
             />
+            <span className="block text-xs text-[var(--text-muted)]">
+              需与当前上游同源，绝不跨源转发 API Key
+            </span>
             {validation.fieldErrors.fastUpstreamUrl && (
               <div
                 role="alert"
@@ -1024,7 +1027,7 @@ export default function GuardrailsAndTierSection({
             className="h-4 w-4 shrink-0 accent-[var(--accent-primary)]"
           />
           <span className="min-w-0 break-words">
-            请求携带工具定义或处于工具调用链时跳过降级，继续使用主力模型（
+            对话包含工具调用记录或强制 tool_choice 时跳过降级，继续使用主力模型（
             <code className="font-mono text-xs text-[var(--text-muted)]">skip_if_tools_used</code>，默认开启）
           </span>
         </label>

@@ -3,7 +3,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProxyLog } from '../../api/types';
 import { ToastProvider } from '../../components/ui/ToastProvider';
 import { DraftsProvider, useDrafts } from '../../runtime/DraftsContext';
-import RequestInspectorDrawer from './RequestInspectorDrawer';
+import RequestInspectorDrawer, {
+  formatGuardAlertLabel,
+  formatTierRoutedLabel,
+} from './RequestInspectorDrawer';
 
 function CompilerInputProbe() {
   const { compiler } = useDrafts();
@@ -670,5 +673,60 @@ describe('RequestInspectorDrawer H1 Waterfall, Token-Role Delta Bar & Simulator 
     expect(screen.queryByTestId('inspector-translated-protocol')).not.toBeInTheDocument();
     expect(screen.getByTestId('inspector-tier-routed')).toHaveTextContent('快模型分流');
     expect(screen.queryByTestId('inspector-guard-alert')).not.toBeInTheDocument();
+  });
+
+  it('localizes prefixed backend guard_alert strings and formats tier_routed arrows consistently', () => {
+    expect(formatGuardAlertLabel('')).toBe('');
+    expect(formatGuardAlertLabel('loop_detected')).toBe('护栏告警 · 死循环 (loop_detected)');
+    expect(formatGuardAlertLabel('loop_detected (warn, 2x)')).toBe('护栏告警 · 死循环 (warn, 2x)');
+    expect(formatGuardAlertLabel('hourly_budget (warn, $5.1200/$5.0000)')).toBe(
+      '护栏告警 · 小时预算 (warn, $5.1200/$5.0000)',
+    );
+    expect(formatGuardAlertLabel('hourly_budget (blocked, $5.1000/$5.0000)')).toBe(
+      '护栏告警 · 小时预算 (blocked, $5.1000/$5.0000)',
+    );
+    expect(formatGuardAlertLabel('daily_budget (warn, $20.0000/$15.0000)')).toBe(
+      '护栏告警 · 日预算 (warn, $20.0000/$15.0000)',
+    );
+    expect(formatGuardAlertLabel('custom_guard_rule')).toBe('护栏告警 · custom_guard_rule');
+
+    expect(formatTierRoutedLabel('')).toBe('');
+    expect(formatTierRoutedLabel('fast')).toBe('快模型分流');
+    expect(formatTierRoutedLabel('gpt-4o-mini')).toBe('快模型分流 · gpt-4o-mini');
+    expect(formatTierRoutedLabel('gpt-4o->gpt-4o-mini')).toBe('快模型分流 · gpt-4o → gpt-4o-mini');
+    expect(formatTierRoutedLabel('claude-opus-4 -> claude-haiku-4-5')).toBe(
+      '快模型分流 · claude-opus-4 → claude-haiku-4-5',
+    );
+
+    const record: ProxyLog = {
+      id: 'v40-log-prefixed-1',
+      timestamp: '2026-12-25 13:45:00',
+      protocol: 'openai',
+      upstream_model: 'gpt-4o-mini',
+      tier_routed: 'gpt-4o->gpt-4o-mini',
+      guard_alert: 'hourly_budget (blocked, $5.1000/$5.0000)',
+      dialect: 'babel',
+      role: 'system',
+      decision: 'adopted',
+      ratio: '-28.0%',
+      cache_hit: false,
+      redacted: false,
+      elapsed_ms: 95,
+      original: 'Prompt payload',
+      compiled: 'Compact payload',
+    };
+
+    render(
+      <ToastProvider>
+        <RequestInspectorDrawer open loading={false} error={null} record={record} onClose={vi.fn()} />
+      </ToastProvider>,
+    );
+
+    expect(screen.getByTestId('inspector-tier-routed')).toHaveTextContent(
+      '快模型分流 · gpt-4o → gpt-4o-mini',
+    );
+    expect(screen.getByTestId('inspector-guard-alert')).toHaveTextContent(
+      '护栏告警 · 小时预算 (blocked, $5.1000/$5.0000)',
+    );
   });
 });

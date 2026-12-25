@@ -205,29 +205,41 @@ function formatTranslatedProtocolLabel(raw: string, sourceProtocol?: string): st
   return `跨协议 ${normalized}`;
 }
 
-function formatTierRoutedLabel(raw: string): string {
+const GUARD_ALERT_PREFIXES: ReadonlyArray<{ prefix: string; label: string }> = [
+  { prefix: 'loop_detected', label: '死循环' },
+  { prefix: 'hourly_budget', label: '小时预算' },
+  { prefix: 'daily_budget', label: '日预算' },
+];
+
+export function formatTierRoutedLabel(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
   const lower = trimmed.toLowerCase();
   if (lower === 'true' || lower === '1' || lower === 'fast' || lower === 'fast_tier') {
     return '快模型分流';
   }
-  return `快模型分流 · ${trimmed}`;
+  const normalized = trimmed.replace(/\s*->\s*/g, ' → ');
+  return `快模型分流 · ${normalized}`;
 }
 
-function formatGuardAlertLabel(raw: string): string {
+export function formatGuardAlertLabel(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
-  switch (trimmed.toLowerCase()) {
-    case 'loop_detected':
-      return '护栏告警 · 死循环 (loop_detected)';
-    case 'hourly_budget':
-      return '护栏告警 · 小时预算 (hourly_budget)';
-    case 'daily_budget':
-      return '护栏告警 · 日预算 (daily_budget)';
-    default:
-      return `护栏告警 · ${trimmed}`;
+  const lower = trimmed.toLowerCase();
+  for (const { prefix, label } of GUARD_ALERT_PREFIXES) {
+    if (lower === prefix) {
+      return `护栏告警 · ${label} (${prefix})`;
+    }
+    if (lower.startsWith(prefix)) {
+      const rest = trimmed.slice(prefix.length);
+      if (/^[\s(;:,-]/.test(rest)) {
+        const suffix = rest.trimStart();
+        const sep = suffix.startsWith('(') ? ' ' : suffix.startsWith(';') || suffix.startsWith(':') ? '' : ' ';
+        return `护栏告警 · ${label}${sep}${suffix}`;
+      }
+    }
   }
+  return `护栏告警 · ${trimmed}`;
 }
 
 function formatFinalDisposition(disposition?: string): { label: string; tone: StatusTone } | null {

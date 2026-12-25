@@ -89,13 +89,21 @@ describe('GuardrailsAndTierSection', () => {
     expect((screen.getByLabelText('每日美元预算上限') as HTMLInputElement).value).toBe('15');
     expect(screen.getByLabelText('超预算硬熔断')).not.toBeChecked();
 
-    // Tier routing strictly OFF by default, skip_if_tools_used checked by default, warning note visible
+    // Tier routing strictly OFF by default, skip_if_tools_used checked by default, warning note & accurate hints visible
     expect(screen.getByLabelText('启用复杂度自动降级小模型')).not.toBeChecked();
     expect(screen.getByLabelText('包含工具调用时跳过降级')).toBeChecked();
+    expect(section).toHaveTextContent('对话包含工具调用记录或强制 tool_choice 时跳过降级');
+    expect(section).toHaveTextContent('需与当前上游同源，绝不跨源转发 API Key');
     expect((screen.getByLabelText('复杂度降级最大输入 Token') as HTMLInputElement).value).toBe('1200');
     expect(screen.getByTestId('tier-routing-warning')).toHaveTextContent(
       '默认关闭：仅当显式启用且请求为低复杂度短轮次（无工具链循环）时自动分流至快模型，绝不静默替换主力模型',
     );
+
+    // Header CTA row allows mobile wrapping without horizontal overflow
+    const saveActionRow = screen.getByRole('button', { name: '保存并立即生效' }).parentElement as HTMLElement;
+    expect(saveActionRow.className).toContain('min-w-0');
+    expect(saveActionRow.className).toContain('max-w-full');
+    expect(saveActionRow.className).toContain('sm:shrink-0');
 
     // Recent alerts flat list rendered
     const alertsBox = screen.getByTestId('guardrails-recent-alerts');
