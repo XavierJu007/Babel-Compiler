@@ -3578,3 +3578,1100 @@ func TestRealBinaryV31CodingAgentReplayBaseline(t *testing.T) {
 		t.Fatalf("%s T8 latest go test call_rtg_test_3 lost PASS summary", repeatedCmdID)
 	}
 }
+
+func v41JavaClassFixture(version int) string {
+	lines := []string{
+		"// Copyright 2026 Acme Payments Corp - PaymentLedgerService",
+		"// Module: core-ledger-settlement | Owner: payments-platform",
+		"package com.acme.ledger;",
+		"",
+		"import java.time.Instant;",
+		"import java.util.ArrayList;",
+		"import java.util.List;",
+		"import java.util.Objects;",
+		"",
+		"public class PaymentLedgerService implements LedgerGateway {",
+		"    public static final String ERR_LEDGER_LOCK_TIMEOUT = \"ERR_LEDGER_LOCK_TIMEOUT\";",
+		"    private final LedgerRepository repository;",
+		"    private final FencingClock fencingClock;",
+		"    private long activeEpoch;",
+		"",
+		"    public PaymentLedgerService(LedgerRepository repository, FencingClock fencingClock) {",
+		"        this.repository = Objects.requireNonNull(repository, \"repository\");",
+		"        this.fencingClock = Objects.requireNonNull(fencingClock, \"fencingClock\");",
+		"        this.activeEpoch = 42L;",
+		"    }",
+		"",
+		"    public SettlementReceipt settleBatch(String batchId, List<LedgerEntry> entries) {",
+		"        if (batchId == null || batchId.isBlank()) {",
+		"            throw new IllegalArgumentException(\"batchId required\");",
+		"        }",
+		"        long totalCents = 0L;",
+		"        List<String> processedKeys = new ArrayList<>(entries.size());",
+		"        for (LedgerEntry entry : entries) {",
+		"            if (!verifyIdempotencyKey(entry.idempotencyKey(), entry.amountCents())) {",
+		"                continue;",
+		"            }",
+		"            totalCents += entry.amountCents();",
+		"            processedKeys.add(entry.idempotencyKey());",
+		"        }",
+	}
+	if version >= 2 {
+		lines = append(lines, "        enforceFencingToken(activeEpoch, fencingClock.currentEpoch()); // v2 strict check")
+	} else {
+		lines = append(lines, "        enforceFencingToken(activeEpoch, fencingClock.currentEpoch());")
+	}
+	lines = append(lines,
+		"        return new SettlementReceipt(batchId, totalCents, processedKeys.size(), Instant.now());",
+		"    }",
+		"",
+	)
+	for i := 0; i < 12; i++ {
+		lines = append(lines,
+			fmt.Sprintf("    public boolean validateShardPolicy%02d(String accountId, long amountCents, String currency) {", i),
+			fmt.Sprintf("        if (accountId == null || accountId.isEmpty()) { return false; }"),
+			fmt.Sprintf("        long normalizedLimit = %dL * 100L;", 1000+i*250),
+			fmt.Sprintf("        if (amountCents <= 0L || amountCents > normalizedLimit) { return false; }"),
+			fmt.Sprintf("        String auditTag = \"shard-%02d:\" + currency + \":\" + accountId;", i),
+			"        repository.recordAuditTrace(auditTag, amountCents, activeEpoch);",
+			"        return true;",
+			"    }",
+			"",
+		)
+	}
+	lines = append(lines,
+		"    public boolean verifyIdempotencyKey(String key, long amountCents) {",
+		"        if (key == null || key.length() < 8) { return false; }",
+		"        return repository.registerIdempotency(key, amountCents);",
+		"    }",
+		"",
+		"    private void enforceFencingToken(long expectedEpoch, long observedEpoch) {",
+		"        if (observedEpoch < expectedEpoch) {",
+		"            throw new IllegalStateException(\"ERROR: ERR_LEDGER_LOCK_TIMEOUT fencing token expired\");",
+		"        }",
+		"    }",
+		"}",
+	)
+	var b strings.Builder
+	for i, ln := range lines {
+		fmt.Fprintf(&b, "%4d→%s\n", i+1, ln)
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+func v41CppHeaderFixture() string {
+	lines := []string{
+		"// OrderBook Matching Engine Header - C++20 lock-free core",
+		"// Module: native/engine | Owner: matching-systems",
+		"#pragma once",
+		"",
+		"#include <cstdint>",
+		"#include <optional>",
+		"#include <string>",
+		"#include <vector>",
+		"",
+		"namespace acme::matching {",
+		"",
+		"static constexpr const char* ERR_ORDER_BOOK_OVERFLOW = \"ERR_ORDER_BOOK_OVERFLOW\";",
+		"",
+		"struct MatchFill {",
+		"    std::uint64_t order_id{0};",
+		"    std::int64_t price_ticks{0};",
+		"    std::int64_t filled_qty{0};",
+		"    bool maker_side{false};",
+		"};",
+		"",
+		"class OrderBookEngine {",
+		"public:",
+		"    explicit OrderBookEngine(std::size_t max_levels);",
+		"    MatchFill submitLimitOrder(std::uint64_t order_id, std::int64_t price_ticks, std::int64_t qty, bool is_bid);",
+		"    bool cancelOrder(std::uint64_t order_id);",
+	}
+	for i := 0; i < 14; i++ {
+		lines = append(lines,
+			fmt.Sprintf("    inline std::int64_t computeRiskBand%02d(std::int64_t base_ticks, std::int64_t qty) const {", i),
+			fmt.Sprintf("        const std::int64_t spread_bps = %d;", 15+i*3),
+			"        const std::int64_t notional = base_ticks * qty;",
+			"        if (notional <= 0) { return 0; }",
+			"        return (notional * spread_bps) / 10000;",
+			"    }",
+			"",
+		)
+	}
+	lines = append(lines,
+		"    std::size_t depthLevels() const noexcept;",
+		"private:",
+		"    std::size_t max_levels_{0};",
+		"    std::vector<MatchFill> recent_fills_;",
+		"    // ERROR: ERR_ORDER_BOOK_OVERFLOW triggers circuit breaker",
+		"};",
+		"",
+		"} // namespace acme::matching",
+	)
+	var b strings.Builder
+	for i, ln := range lines {
+		fmt.Fprintf(&b, "%4d→%s\n", i+1, ln)
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+func v41CppImplFixture() string {
+	lines := []string{
+		"// OrderBook Matching Engine Implementation - C++20",
+		"#include \"native/engine/order_book.hpp\"",
+		"#include <stdexcept>",
+		"",
+		"namespace acme::matching {",
+		"",
+		"OrderBookEngine::OrderBookEngine(std::size_t max_levels) : max_levels_(max_levels) {",
+		"    recent_fills_.reserve(max_levels);",
+		"}",
+		"",
+		"MatchFill OrderBookEngine::submitLimitOrder(std::uint64_t order_id, std::int64_t price_ticks, std::int64_t qty, bool is_bid) {",
+		"    if (recent_fills_.size() >= max_levels_) {",
+		"        throw std::runtime_error(ERR_ORDER_BOOK_OVERFLOW);",
+		"    }",
+		"    MatchFill fill{order_id, price_ticks, qty, is_bid};",
+		"    recent_fills_.push_back(fill);",
+		"    return fill;",
+		"}",
+		"",
+	}
+	for i := 0; i < 12; i++ {
+		lines = append(lines,
+			fmt.Sprintf("static std::int64_t normalizeBookTick%02d(std::int64_t raw_tick) {", i),
+			fmt.Sprintf("    const std::int64_t floor_tick = %d;", 100+i*10),
+			"    if (raw_tick < floor_tick) { return floor_tick; }",
+			"    return raw_tick - (raw_tick % 5);",
+			"}",
+			"",
+		)
+	}
+	lines = append(lines,
+		"bool OrderBookEngine::cancelOrder(std::uint64_t order_id) {",
+		"    return order_id != 0 && !recent_fills_.empty();",
+		"}",
+		"",
+		"std::size_t OrderBookEngine::depthLevels() const noexcept { return recent_fills_.size(); }",
+		"// ERROR: ERR_MATCH_ENGINE_SEQUENCE_GAP detected during replay",
+		"} // namespace acme::matching",
+	)
+	var b strings.Builder
+	for i, ln := range lines {
+		fmt.Fprintf(&b, "%4d→%s\n", i+1, ln)
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+func v41SQLSchemaAndBulkFixture(version int) string {
+	lines := []string{
+		"-- Migration 20260401: Core Ledger DDL and Bulk Seed Fixtures",
+		"-- Engine: PostgreSQL 16 | Safety: idempotent schema migration",
+		"CREATE TABLE ledger_entries (",
+		"    entry_id BIGINT PRIMARY KEY,",
+		"    idempotency_key VARCHAR(128) NOT NULL UNIQUE,",
+		"    account_id VARCHAR(64) NOT NULL,",
+		"    amount_cents BIGINT NOT NULL CONSTRAINT chk_positive_amount CHECK (amount_cents > 0),",
+		"    currency CHAR(3) NOT NULL DEFAULT 'USD',",
+		"    fencing_epoch BIGINT NOT NULL",
+		");",
+		"CREATE INDEX idx_ledger_idempotency ON ledger_entries (idempotency_key);",
+		"CREATE TABLE settlement_batches (",
+		"    batch_id VARCHAR(64) PRIMARY KEY,",
+		"    status VARCHAR(32) NOT NULL,",
+		"    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+	}
+	if version >= 2 {
+		lines = append(lines, "    , verified_epoch BIGINT NOT NULL DEFAULT 42")
+	}
+	lines = append(lines, ");", "")
+	for i := 1; i <= 88; i++ {
+		lines = append(lines, fmt.Sprintf(
+			"INSERT INTO ledger_entries (entry_id, idempotency_key, account_id, amount_cents, currency, fencing_epoch) VALUES (%d, 'idem-seed-20260401-%04d', 'acct_merchant_%03d', %d, 'USD', 42);",
+			1000+i, i, i%25, 2500+i*15,
+		))
+	}
+	lines = append(lines,
+		"",
+		"CREATE VIEW v_active_settlements AS",
+		"SELECT batch_id, status FROM settlement_batches WHERE status <> 'CLOSED';",
+		"-- ERROR_GUARD: chk_positive_amount prevents negative settlement rows",
+	)
+	var b strings.Builder
+	for i, ln := range lines {
+		fmt.Fprintf(&b, "%4d→%s\n", i+1, ln)
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+func v41YAMLConfigFixture(version int) string {
+	replicas := 6
+	if version >= 2 {
+		replicas = 8
+	}
+	lines := []string{
+		"# Production Gateway Deployment Manifest - v4.1",
+		"# Cluster: payments-us-east-1 | Strict fail-closed routing",
+		"apiVersion: apps/v1",
+		"kind: Deployment",
+		"metadata:",
+		"  name: payment-gateway-api",
+		"  namespace: payments-prod",
+		"  labels:",
+		"    app.kubernetes.io/name: payment-gateway-api",
+		"    app.kubernetes.io/version: v4.1.0",
+		"spec:",
+		fmt.Sprintf("  replicas: %d", replicas),
+		"  template:",
+		"    spec:",
+		"      containers:",
+		"        - name: gateway",
+		"          image: registry.acme.internal/gateway:v4.1.0",
+		"          env:",
+	}
+	for i := 0; i < 42; i++ {
+		lines = append(lines,
+			fmt.Sprintf("            - name: GATEWAY_SHARD_ROUTE_%02d", i),
+			fmt.Sprintf("              value: \"https://shard-%02d.payments.internal:8443/v1/settle\"", i),
+		)
+	}
+	lines = append(lines,
+		"          readinessProbe:",
+		"            httpGet:",
+		"              path: /healthz",
+		"              port: 8080",
+		"      terminationGracePeriodSeconds: 45",
+		"  resilience:",
+		"    failurePolicy: FAIL_CLOSED_UPSTREAM_503",
+		"    rollbackTrigger: ERROR_RATE_GT_1PCT",
+	)
+	var b strings.Builder
+	for i, ln := range lines {
+		fmt.Fprintf(&b, "%4d→%s\n", i+1, ln)
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+func v41LongGoTestLogFixture(withFailure bool) string {
+	var b strings.Builder
+	for i := 0; i < 65; i++ {
+		fmt.Fprintf(&b, "=== RUN   TestLedgerShardCase_%03d\n--- PASS: TestLedgerShardCase_%03d (0.01s)\n", i, i)
+	}
+	if withFailure {
+		b.WriteString("=== RUN   TestSettlementFencingTokenConflict\n")
+		b.WriteString("    ledger_test.go:214: expected HTTP 412 Precondition Failed, got 200 OK\n")
+		b.WriteString("    ledger_test.go:219: stale fencing_epoch=41 accepted after leader epoch=42\n")
+		b.WriteString("--- FAIL: TestSettlementFencingTokenConflict (0.03s)\n")
+	} else {
+		b.WriteString("=== RUN   TestSettlementFencingTokenConflict\n")
+		b.WriteString("--- PASS: TestSettlementFencingTokenConflict (0.01s)\n")
+	}
+	for i := 65; i < 120; i++ {
+		fmt.Fprintf(&b, "=== RUN   TestLedgerShardCase_%03d\n--- PASS: TestLedgerShardCase_%03d (0.01s)\n", i, i)
+	}
+	if withFailure {
+		b.WriteString("FAIL\tgithub.com/acme/payments/internal/ledger\t2.418s\n")
+	} else {
+		b.WriteString("ok  \tgithub.com/acme/payments/internal/ledger\t1.904s\n")
+	}
+	return b.String()
+}
+
+func v41LongPytestLogFixture(withFailure bool) string {
+	var b strings.Builder
+	b.WriteString("============================= test session starts ==============================\n")
+	b.WriteString("collected 118 items\n\n")
+	for i := 0; i < 62; i++ {
+		fmt.Fprintf(&b, "tests/test_billing_rules.py::test_invoice_case_%03d PASSED                [ %2d%%]\n", i, (i*48)/62+1)
+	}
+	if withFailure {
+		b.WriteString("tests/test_billing_rules.py::test_currency_rounding_edge FAILED          [ 51%]\n")
+		b.WriteString("=================================== FAILURES ===================================\n")
+		b.WriteString("_________________________ test_currency_rounding_edge __________________________\n")
+		b.WriteString("tests/test_billing_rules.py:187: in test_currency_rounding_edge\n")
+		b.WriteString("    assert settle_minor_units(105, \"JPY\") == 105\n")
+		b.WriteString("E   AssertionError: assert 104 == 105\n")
+	} else {
+		b.WriteString("tests/test_billing_rules.py::test_currency_rounding_edge PASSED          [ 51%]\n")
+	}
+	for i := 62; i < 117; i++ {
+		fmt.Fprintf(&b, "tests/test_billing_rules.py::test_invoice_case_%03d PASSED                [ %2d%%]\n", i, 52+((i-62)*47)/55)
+	}
+	if withFailure {
+		b.WriteString("=========================== 1 failed, 117 passed in 3.92s ======================\n")
+	} else {
+		b.WriteString("============================== 118 passed in 3.41s =============================\n")
+	}
+	return b.String()
+}
+
+func v41LongTscBuildLogFixture(withFailure bool) string {
+	var b strings.Builder
+	b.WriteString("tsc --noEmit --listEmittedFiles -p tsconfig.checkout.json\n")
+	for i := 0; i < 58; i++ {
+		fmt.Fprintf(&b, "TSFILE: dist/checkout/components/widget_%03d.js (ok, 4ms)\n", i)
+	}
+	if withFailure {
+		b.WriteString("src/checkout/idempotency.ts(94,19): error TS2345: Argument of type 'string | undefined' is not assignable to parameter of type 'string'.\n")
+		b.WriteString("src/checkout/reconcile.ts(152,7): error TS2322: Type 'number' is not assignable to type 'bigint'.\n")
+	}
+	for i := 58; i < 122; i++ {
+		fmt.Fprintf(&b, "TSFILE: dist/checkout/components/widget_%03d.js (ok, 3ms)\n", i)
+	}
+	if withFailure {
+		b.WriteString("Found 2 errors in 2 files.\n")
+	} else {
+		b.WriteString("Found 0 errors. Build succeeded.\n")
+	}
+	return b.String()
+}
+
+func v41TreeListingFixture() string {
+	var b strings.Builder
+	b.WriteString("services/\n")
+	b.WriteString("├── gateway\n")
+	b.WriteString("│   ├── router.go\n")
+	b.WriteString("│   └── health.go\n")
+	b.WriteString("├── ledger\n")
+	b.WriteString("│   ├── fencing.go\n")
+	b.WriteString("│   └── settlement.go\n")
+	b.WriteString("└── generated\n")
+	for i := 0; i < 95; i++ {
+		prefix := "    ├── "
+		if i == 94 {
+			prefix = "    └── "
+		}
+		fmt.Fprintf(&b, "%sproto_codec_shard_%03d.pb.go\n", prefix, i)
+	}
+	b.WriteString("\n4 directories, 99 files\n")
+	return b.String()
+}
+
+func v41FindListingFixture() string {
+	var b strings.Builder
+	b.WriteString("services/gateway/router.go\n")
+	b.WriteString("services/gateway/health.go\n")
+	b.WriteString("services/ledger/fencing.go\n")
+	b.WriteString("services/ledger/settlement.go\n")
+	for i := 0; i < 96; i++ {
+		fmt.Fprintf(&b, "services/generated/v41_schema_binding_%03d.pb.go\n", i)
+	}
+	return b.String()
+}
+
+func v41GitDiffEvolvingFixture(rev int) string {
+	var b strings.Builder
+	b.WriteString("diff --git a/services/gateway/router.go b/services/gateway/router.go\n")
+	b.WriteString("index 4a2c891..9f1d204 100644\n")
+	b.WriteString("--- a/services/gateway/router.go\n")
+	b.WriteString("+++ b/services/gateway/router.go\n")
+	for h := 0; h < 9; h++ {
+		fmt.Fprintf(&b, "@@ -%d,11 +%d,12 @@ func selectUpstreamHop%02d(ctx context.Context, epoch int64) error {\n", 15+h*22, 15+h*22, h)
+		b.WriteString(" \t// unchanged leading context line 1 describing health probe backoff state\n")
+		b.WriteString(" \t// unchanged leading context line 2 validating request trace metadata\n")
+		b.WriteString(" \t// unchanged leading context line 3 checking cluster capacity watermark\n")
+		if h == 0 {
+			b.WriteString("-\tconst maxFailoverHops = 1\n")
+			fmt.Fprintf(&b, "+\tconst maxFailoverHops = %d\n", rev+2)
+		} else {
+			fmt.Fprintf(&b, "-\tif oldHopGuard%02d(epoch) {\n", h)
+			fmt.Fprintf(&b, "+\tif verifyFencingEpoch(ctx, epoch+%d) != nil {\n", rev)
+		}
+		b.WriteString(" \t\treturn nil\n")
+		b.WriteString(" \t}\n")
+		b.WriteString(" \t// unchanged trailing context line 4 recording route histogram bucket\n")
+		b.WriteString(" \t// unchanged trailing context line 5 closing telemetry span cleanly\n")
+	}
+	b.WriteString("diff --git a/services/ledger/fencing.go b/services/ledger/fencing.go\n")
+	b.WriteString("index 12ab34c..56de78f 100644\n")
+	b.WriteString("--- a/services/ledger/fencing.go\n")
+	b.WriteString("+++ b/services/ledger/fencing.go\n")
+	b.WriteString("@@ -40,8 +40,9 @@ func verifyFencingEpoch(ctx context.Context, epoch int64) error {\n")
+	b.WriteString(" \t// unchanged leading fencing context line 1\n")
+	b.WriteString(" \t// unchanged leading fencing context line 2\n")
+	b.WriteString("-\tif epoch < currentEpoch {\n")
+	fmt.Fprintf(&b, "+\tif epoch <= currentEpoch && rev%dStrict {\n", rev)
+	b.WriteString(" \t\treturn ErrStaleFencingEpoch\n")
+	b.WriteString(" \t}\n")
+	b.WriteString(" \t// unchanged trailing fencing context line 3\n")
+	return b.String()
+}
+
+func TestRealBinaryV41CompressionUplift(t *testing.T) {
+	babelBin := resolveOrBuildBabelBinaryForTest(t)
+	t.Setenv("BABEL_TEST_BINARY", babelBin)
+
+	root := t.TempDir()
+	compilerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, maxResponseBytes))
+		body, _ := DecodeRecord(raw)
+		msgs := array(body["messages"])
+		answer := "ok"
+		if len(msgs) >= 2 {
+			sysMsg := textValue(object(msgs[0])["content"])
+			if strings.Contains(sysMsg, "语义对照审阅器") {
+				answer = `{"pass":true,"missing":[]}`
+			} else if inRec, err := DecodeRecord([]byte(textValue(object(msgs[1])["content"]))); err == nil {
+				answer = compactMockCompilerText(textValue(inRec["original"]))
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(Record{
+			"choices": []Record{{"finish_reason": "stop", "message": Record{"content": answer}}},
+			"usage":   Record{"prompt_tokens": 90, "completion_tokens": 30},
+		})
+	}))
+	defer compilerSrv.Close()
+
+	profiles := Record{
+		"v41uplift": Record{
+			"base_url":                   compilerSrv.URL,
+			"api_key":                    "sk-v41uplift-mock-compiler",
+			"model":                      "mock-flash",
+			"token_encoding":             "o200k_base",
+			"strategy_preset":            "balanced",
+			"compiler_input_usd_per_1m":  0.25,
+			"compiler_output_usd_per_1m": 1.0,
+			"consumer_input_usd_per_1m":  3.0,
+			"cache_read_discount":        0.9,
+		},
+	}
+	endpoint := startBabelServerProcess(t, root, profiles, "v41uplift")
+
+	const (
+		javaCppSqlYamlID = "java-cpp-sql-yaml-reread-cycle"
+		longCILogID      = "long-ci-build-test-log-cycle"
+		treeFindDiffID   = "tree-find-git-diff-cycle"
+	)
+
+	// -------------------------------------------------------------------------
+	// 1. Build 3 realistic v4.1 multi-turn sessions
+	// -------------------------------------------------------------------------
+	const anthSysPrompt = "You are a senior staff engineer reviewing polyglot Java, C++, SQL, and Kubernetes YAML services. Always preserve security constraints, fencing tokens, and cache_control prefixes verbatim."
+	type readStep struct {
+		id      string
+		path    string
+		content string
+	}
+	polySteps := []readStep{
+		{id: "toolu_v41_java_1", path: "src/main/java/com/acme/ledger/PaymentLedgerService.java", content: v41JavaClassFixture(1)},
+		{id: "toolu_v41_cpp_hdr_2", path: "native/engine/order_book.hpp", content: v41CppHeaderFixture()},
+		{id: "toolu_v41_sql_3", path: "db/migrations/20260401_ledger_schema.sql", content: v41SQLSchemaAndBulkFixture(1)},
+		{id: "toolu_v41_yaml_4", path: "deploy/k8s/production-gateway.yaml", content: v41YAMLConfigFixture(1)},
+		{id: "toolu_v41_java_5", path: "src/main/java/com/acme/ledger/PaymentLedgerService.java", content: v41JavaClassFixture(2)},
+		{id: "toolu_v41_cpp_impl_6", path: "native/engine/order_book.cpp", content: v41CppImplFixture()},
+		{id: "toolu_v41_sql_7", path: "db/migrations/20260401_ledger_schema.sql", content: v41SQLSchemaAndBulkFixture(2)},
+		{id: "toolu_v41_yaml_8", path: "deploy/k8s/production-gateway.yaml", content: v41YAMLConfigFixture(2)},
+	}
+	polyTurns := make([]any, 0, len(polySteps))
+	for turnIdx := 1; turnIdx <= len(polySteps); turnIdx++ {
+		msgs := make([]any, 0, turnIdx*2+1)
+		for j := 0; j < turnIdx; j++ {
+			st := polySteps[j]
+			msgs = append(msgs,
+				Record{
+					"role": "assistant",
+					"content": []any{
+						Record{"type": "tool_use", "id": st.id, "name": "Read", "input": Record{"file_path": st.path}},
+					},
+				},
+				Record{
+					"role": "user",
+					"content": []any{
+						Record{"type": "tool_result", "tool_use_id": st.id, "content": st.content},
+					},
+				},
+			)
+		}
+		msgs = append(msgs, Record{"role": "user", "content": fmt.Sprintf("Audit step %d across Java/C++/SQL/YAML modules.", turnIdx)})
+		polyTurns = append(polyTurns, Record{
+			"turn":                       turnIdx,
+			"expect_cache_prefix_stable": turnIdx > 1,
+			"payload": Record{
+				"model":      "claude-sonnet-4-20250514",
+				"max_tokens": 512,
+				"system": []any{
+					Record{"type": "text", "text": anthSysPrompt, "cache_control": Record{"type": "ephemeral"}},
+				},
+				"tools": []any{
+					Record{
+						"name":        "Read",
+						"description": "Read a workspace file by relative path.",
+						"input_schema": Record{
+							"type":       "object",
+							"properties": Record{"file_path": Record{"type": "string"}},
+							"required":   []any{"file_path"},
+						},
+					},
+				},
+				"messages": msgs,
+			},
+		})
+	}
+
+	// Session 2: long-ci-build-test-log-cycle (OpenAI Chat, aggressive distill, 6 turns)
+	type ciStep struct {
+		id     string
+		cmd    string
+		output string
+	}
+	ciSteps := []ciStep{
+		{id: "call_ci_go_1", cmd: "go test -v ./internal/ledger/...", output: v41LongGoTestLogFixture(true)},
+		{id: "call_ci_py_2", cmd: "pytest -v tests/test_billing_rules.py", output: v41LongPytestLogFixture(true)},
+		{id: "call_ci_tsc_3", cmd: "tsc --noEmit -p tsconfig.checkout.json", output: v41LongTscBuildLogFixture(true)},
+		{id: "call_ci_go_4", cmd: "go test -v ./internal/settlement/...", output: v41LongGoTestLogFixture(false)},
+		{id: "call_ci_py_5", cmd: "pytest -v tests/test_webhook_retry.py", output: v41LongPytestLogFixture(false)},
+		{id: "call_ci_tsc_6", cmd: "tsc --noEmit -p tsconfig.gateway.json", output: v41LongTscBuildLogFixture(false)},
+	}
+	ciTurns := make([]any, 0, len(ciSteps))
+	for turnIdx := 1; turnIdx <= len(ciSteps); turnIdx++ {
+		msgs := []any{
+			Record{"role": "system", "content": "You are a CI triage agent diagnosing Go, pytest, and TypeScript build logs."},
+		}
+		for j := 0; j < turnIdx; j++ {
+			st := ciSteps[j]
+			argJSON, _ := json.Marshal(Record{"command": st.cmd})
+			msgs = append(msgs,
+				Record{
+					"role": "assistant",
+					"tool_calls": []any{
+						Record{
+							"id":   st.id,
+							"type": "function",
+							"function": Record{
+								"name":      "bash",
+								"arguments": string(argJSON),
+							},
+						},
+					},
+				},
+				Record{"role": "tool", "tool_call_id": st.id, "content": st.output},
+			)
+		}
+		msgs = append(msgs, Record{"role": "user", "content": fmt.Sprintf("Triage CI step %d and preserve all failure diagnostics.", turnIdx)})
+		ciTurns = append(ciTurns, Record{
+			"turn":                       turnIdx,
+			"expect_cache_prefix_stable": false,
+			"payload": Record{
+				"model":    "gpt-4o",
+				"messages": msgs,
+			},
+		})
+	}
+
+	// Session 3: tree-find-git-diff-cycle (OpenAI Responses with prompt_cache_key, aggressive distill, 6 turns)
+	type shellStep struct {
+		id     string
+		argv   []string
+		output string
+	}
+	treeDiffSteps := []shellStep{
+		{id: "call_tf_tree_1", argv: []string{"tree", "services/"}, output: v41TreeListingFixture()},
+		{id: "call_tf_diff_1", argv: []string{"git", "diff", "services/gateway/router.go"}, output: v41GitDiffEvolvingFixture(1)},
+		{id: "call_tf_find_1", argv: []string{"find", "services/", "-maxdepth", "3"}, output: v41FindListingFixture()},
+		{id: "call_tf_diff_2", argv: []string{"git", "diff", "services/gateway/router.go"}, output: v41GitDiffEvolvingFixture(2)},
+		{id: "call_tf_tree_2", argv: []string{"tree", "services/"}, output: v41TreeListingFixture()},
+		{id: "call_tf_diff_3", argv: []string{"git", "diff", "services/gateway/router.go"}, output: v41GitDiffEvolvingFixture(3)},
+	}
+	const (
+		respInstructions  = "You are Codex CLI reviewing directory structure and evolving git diffs across gateway and ledger services."
+		v41OpaqueEncrypt  = "gAAAAABv41TreeFindGitDiffEncryptedReasoningOpaque=="
+	)
+	respTools := []any{
+		Record{
+			"type":   "function",
+			"name":   "repo_check",
+			"strict": true,
+			"parameters": Record{
+				"type":                 "object",
+				"properties":           Record{},
+				"required":             []any{},
+				"additionalProperties": false,
+			},
+		},
+	}
+	treeDiffTurns := make([]any, 0, len(treeDiffSteps))
+	for turnIdx := 1; turnIdx <= len(treeDiffSteps); turnIdx++ {
+		input := make([]any, 0, turnIdx*3+1)
+		for j := 0; j < turnIdx; j++ {
+			st := treeDiffSteps[j]
+			cmdAny := make([]any, len(st.argv))
+			for k, a := range st.argv {
+				cmdAny[k] = a
+			}
+			input = append(input,
+				Record{
+					"type":              "reasoning",
+					"id":                fmt.Sprintf("rs_v41_%d", j+1),
+					"encrypted_content": v41OpaqueEncrypt,
+				},
+				Record{
+					"type":    "local_shell_call",
+					"call_id": st.id,
+					"action":  Record{"type": "exec", "command": cmdAny},
+				},
+				Record{
+					"type":    "local_shell_call_output",
+					"call_id": st.id,
+					"output":  st.output,
+				},
+			)
+		}
+		input = append(input, Record{"type": "message", "role": "user", "content": fmt.Sprintf("Inspect directory and diff state at turn %d.", turnIdx)})
+		treeDiffTurns = append(treeDiffTurns, Record{
+			"turn":                       turnIdx,
+			"expect_cache_prefix_stable": false,
+			"payload": Record{
+				"model":        "gpt-5",
+				"instructions": respInstructions,
+				"tools":        respTools,
+				"input":        input,
+			},
+		})
+	}
+
+	sessions := []Record{
+		{
+			"schema_version":      1,
+			"id":                  javaCppSqlYamlID,
+			"protocol":            "anthropic",
+			"tool_result_distill": "epoch",
+			"description":         "v4.1 polyglot Java, C++, SQL DDL+bulk inserts, and YAML multi-turn re-read cycle",
+			"annotation_status":   AnnotationStatus,
+			"turns":               polyTurns,
+		},
+		{
+			"schema_version":      1,
+			"id":                  longCILogID,
+			"protocol":            "openai",
+			"tool_result_distill": "aggressive",
+			"description":         "v4.1 140-line go test, pytest, and tsc CI logs with mid-log FAIL/ERROR anchors",
+			"annotation_status":   AnnotationStatus,
+			"turns":               ciTurns,
+		},
+		{
+			"schema_version":      1,
+			"id":                  treeFindDiffID,
+			"protocol":            "responses",
+			"tool_result_distill": "aggressive",
+			"description":         "v4.1 repeated tree/find directory listings and evolving git diff hunks",
+			"annotation_status":   AnnotationStatus,
+			"turns":               treeDiffTurns,
+		},
+	}
+
+	sessionsPath := filepath.Join(root, "v41_uplift_sessions.jsonl")
+	var sessBuf bytes.Buffer
+	origTurnPayload := make(map[string]Record)
+	for _, s := range sessions {
+		sid := textValue(s["id"])
+		for _, rt := range array(s["turns"]) {
+			tm := object(rt)
+			tn, _ := integer(tm["turn"])
+			origTurnPayload[fmt.Sprintf("%s\x00%d", sid, tn)] = object(tm["payload"])
+		}
+		line, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessBuf.Write(line)
+		sessBuf.WriteByte('\n')
+	}
+	if err := os.WriteFile(sessionsPath, sessBuf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// -------------------------------------------------------------------------
+	// 2. Replay all 3 sessions against --mock-upstream and log v41_session_metrics
+	// -------------------------------------------------------------------------
+	mockOutPath := filepath.Join(root, "v41-mock-replay.jsonl")
+	var stdout, stderr bytes.Buffer
+	code := RunCLI([]string{
+		"proxy-replay", "--live", "--mock-upstream",
+		"--sessions", sessionsPath,
+		"--endpoint", endpoint,
+		"--max-requests", "30",
+		"--consumer-input-price", "3.0",
+		"--cache-read-discount", "0.9",
+		"--output", mockOutPath,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("v4.1 3-session --mock-upstream replay failed code=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+	summary, err := DecodeRecord(bytes.TrimSpace(stdout.Bytes()))
+	if err != nil {
+		t.Fatalf("decode v4.1 replay summary: %v\n%s", err, stdout.String())
+	}
+	t.Logf("v41_uplift_summary: %s", strings.TrimSpace(stdout.String()))
+
+	if v, _ := integer(summary["error_turns"]); v != 0 {
+		t.Fatalf("expected 0 error_turns, got %v", summary["error_turns"])
+	}
+	if v, _ := integer(summary["sessions"]); v != 3 {
+		t.Fatalf("expected 3 sessions, got %v", summary["sessions"])
+	}
+	if v, _ := integer(summary["total_turns"]); v != 20 {
+		t.Fatalf("expected 20 executed turns across 3 v4.1 sessions, got %v", summary["total_turns"])
+	}
+	if v, _ := integer(summary["cache_prefix_violations"]); v != 0 {
+		t.Fatalf("expected 0 cache_prefix_violations, got %v", summary["cache_prefix_violations"])
+	}
+	if v, _ := integer(summary["cache_prefix_checks"]); v != 8 {
+		t.Fatalf("expected 8 cache_prefix_checks on %s, got %v", javaCppSqlYamlID, summary["cache_prefix_checks"])
+	}
+	if v, _ := integer(summary["total_saved_tokens"]); v <= 0 {
+		t.Fatalf("expected positive total_saved_tokens, got %v", summary["total_saved_tokens"])
+	}
+	if lat := object(summary["compile_latency_ms"]); lat != nil {
+		if p95, ok := reportNumber(lat["p95_ms"]); !ok || p95 >= 200 {
+			t.Fatalf("expected overall compile p95_ms < 200, got %v", lat["p95_ms"])
+		}
+	} else {
+		t.Fatalf("missing compile_latency_ms in summary")
+	}
+
+	rawMockLog, err := os.ReadFile(mockOutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionSaved := map[string]int64{}
+	sessionOrig := map[string]int64{}
+	sessionRawBytes := map[string]int64{}
+	sessionFwdBytes := map[string]int64{}
+	sessionViolations := map[string]int64{}
+	sessionCompileMS := map[string][]float64{}
+
+	for _, line := range bytes.Split(bytes.TrimSpace(rawMockLog), []byte("\n")) {
+		rec, decErr := DecodeRecord(line)
+		if decErr != nil {
+			t.Fatal(decErr)
+		}
+		if textValue(rec["record_type"]) != "observation" {
+			continue
+		}
+		sid := textValue(rec["session_id"])
+		saved, _ := integer(rec["header_saved_tokens"])
+		orig, _ := integer(rec["header_orig_tokens"])
+		rawB, _ := integer(rec["raw_bytes"])
+		fwdB, _ := integer(rec["forwarded_bytes"])
+		if saved < 0 {
+			t.Fatalf("%s turn %v reported negative saved tokens: %d", sid, rec["turn"], saved)
+		}
+		if fwdB > rawB {
+			t.Fatalf("%s turn %v expanded payload bytes: raw=%d forwarded=%d", sid, rec["turn"], rawB, fwdB)
+		}
+		if checked, _ := rec["cache_prefix_checked"].(bool); checked {
+			if okPrefix, _ := rec["cache_prefix_ok"].(bool); !okPrefix {
+				sessionViolations[sid]++
+			}
+		}
+		if ms, ok := reportNumber(rec["compile_ms"]); ok && ms >= 0 {
+			sessionCompileMS[sid] = append(sessionCompileMS[sid], ms)
+		}
+		sessionSaved[sid] += saved
+		sessionOrig[sid] += orig
+		sessionRawBytes[sid] += rawB
+		sessionFwdBytes[sid] += fwdB
+	}
+
+	for _, sid := range []string{javaCppSqlYamlID, longCILogID, treeFindDiffID} {
+		byteSavedPct := 0.0
+		if sessionRawBytes[sid] > 0 {
+			byteSavedPct = float64(sessionRawBytes[sid]-sessionFwdBytes[sid]) / float64(sessionRawBytes[sid]) * 100
+		}
+		latStats := computeLatencyStats(sessionCompileMS[sid])
+		p95MS, _ := reportNumber(latStats["p95_ms"])
+		t.Logf("v41_session_metrics sid=%s saved_tok=%d orig_tok=%d raw_bytes=%d fwd_bytes=%d byte_saved_pct=%.2f%% cache_prefix_violations=%d p95_ms=%.1f",
+			sid, sessionSaved[sid], sessionOrig[sid], sessionRawBytes[sid], sessionFwdBytes[sid], byteSavedPct, sessionViolations[sid], p95MS)
+		if sessionViolations[sid] != 0 {
+			t.Fatalf("%s had %d cache_prefix_violations", sid, sessionViolations[sid])
+		}
+		if p95MS >= 200 {
+			t.Fatalf("%s compile p95_ms=%.1f; want < 200", sid, p95MS)
+		}
+		if sessionSaved[sid] <= 0 || sessionFwdBytes[sid] >= sessionRawBytes[sid] {
+			t.Fatalf("%s expected positive savings: saved_tok=%d raw_bytes=%d fwd_bytes=%d",
+				sid, sessionSaved[sid], sessionRawBytes[sid], sessionFwdBytes[sid])
+		}
+	}
+
+	// -------------------------------------------------------------------------
+	// 3. Capture forwarded upstream payloads to assert strict fidelity invariants
+	// -------------------------------------------------------------------------
+	var (
+		capMu       sync.Mutex
+		capPayloads = make(map[string][]byte)
+	)
+	captureSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 8*1024*1024))
+		sid := r.Header.Get("X-Replay-Session")
+		turn := r.Header.Get("X-Replay-Turn")
+		capMu.Lock()
+		if sid != "" && turn != "" {
+			capPayloads[sid+"\x00"+turn] = raw
+		}
+		capMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/messages"):
+			_, _ = io.WriteString(w, `{"id":"msg_v41_cap","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":80,"output_tokens":8}}`)
+		case strings.HasSuffix(r.URL.Path, "/responses"):
+			_, _ = io.WriteString(w, `{"id":"resp_v41_cap","object":"response","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":80,"output_tokens":8}}`)
+		default:
+			_, _ = io.WriteString(w, `{"id":"chat_v41_cap","object":"chat.completion","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":80,"completion_tokens":8}}`)
+		}
+	}))
+	defer captureSrv.Close()
+
+	capOutPath := filepath.Join(root, "v41-capture-replay.jsonl")
+	stdout.Reset()
+	stderr.Reset()
+	code = RunCLI([]string{
+		"proxy-replay", "--live",
+		"--sessions", sessionsPath,
+		"--upstream", captureSrv.URL,
+		"--endpoint", endpoint,
+		"--max-requests", "30",
+		"--output", capOutPath,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("v4.1 capture replay failed code=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+
+	getCaptured := func(sid string, turn int) ([]byte, Record) {
+		t.Helper()
+		key := fmt.Sprintf("%s\x00%d", sid, turn)
+		capMu.Lock()
+		raw, ok := capPayloads[key]
+		capMu.Unlock()
+		if !ok {
+			t.Fatalf("missing captured upstream payload for %s turn %d", sid, turn)
+		}
+		doc, decErr := DecodeRecord(raw)
+		if decErr != nil {
+			t.Fatalf("decode captured %s turn %d: %v", sid, turn, decErr)
+		}
+		return raw, doc
+	}
+	assertCanonicalEqual := func(label string, got, want any) {
+		t.Helper()
+		gh, _ := canonicalSHA256(got)
+		wh, _ := canonicalSHA256(want)
+		if gh == "" || gh != wh {
+			gb, _ := json.Marshal(got)
+			wb, _ := json.Marshal(want)
+			t.Fatalf("%s mismatch:\ngot =%s\nwant=%s", label, gb, wb)
+		}
+	}
+
+	// --- A. java-cpp-sql-yaml-reread-cycle invariants ---
+	{
+		for turn := 1; turn <= 8; turn++ {
+			_, gotDoc := getCaptured(javaCppSqlYamlID, turn)
+			origDoc := origTurnPayload[fmt.Sprintf("%s\x00%d", javaCppSqlYamlID, turn)]
+			assertCanonicalEqual(fmt.Sprintf("%s T%d system prefix", javaCppSqlYamlID, turn), gotDoc["system"], origDoc["system"])
+		}
+		_, gotT8 := getCaptured(javaCppSqlYamlID, 8)
+		origT8 := origTurnPayload[javaCppSqlYamlID+"\x008"]
+		findAnthToolResult := func(doc Record, callID string) string {
+			for _, m := range array(doc["messages"]) {
+				for _, p := range array(object(m)["content"]) {
+					pm := object(p)
+					if textValue(pm["type"]) == "tool_result" && textValue(pm["tool_use_id"]) == callID {
+						return textValue(pm["content"])
+					}
+				}
+			}
+			return ""
+		}
+
+		// Epoch 1 distilled polyglot files must preserve leading header comments, key symbols/schemas, and error markers verbatim.
+		polyChecks := []struct {
+			callID   string
+			mustKeep []string
+		}{
+			{
+				callID: "toolu_v41_java_1",
+				mustKeep: []string{
+					"// Copyright 2026 Acme Payments Corp - PaymentLedgerService",
+					"public class PaymentLedgerService implements LedgerGateway",
+					"ERR_LEDGER_LOCK_TIMEOUT",
+				},
+			},
+			{
+				callID: "toolu_v41_cpp_hdr_2",
+				mustKeep: []string{
+					"// OrderBook Matching Engine Header - C++20 lock-free core",
+					"namespace acme::matching",
+					"class OrderBookEngine",
+					"ERR_ORDER_BOOK_OVERFLOW",
+				},
+			},
+			{
+				callID: "toolu_v41_sql_3",
+				mustKeep: []string{
+					"-- Migration 20260401: Core Ledger DDL and Bulk Seed Fixtures",
+					"CREATE TABLE ledger_entries",
+					"CREATE INDEX idx_ledger_idempotency",
+					"chk_positive_amount",
+				},
+			},
+			{
+				callID: "toolu_v41_yaml_4",
+				mustKeep: []string{
+					"# Production Gateway Deployment Manifest - v4.1",
+					"apiVersion: apps/v1",
+					"name: payment-gateway-api",
+					"FAIL_CLOSED_UPSTREAM_503",
+				},
+			},
+		}
+		for _, chk := range polyChecks {
+			got := findAnthToolResult(gotT8, chk.callID)
+			for _, anchor := range chk.mustKeep {
+				if !strings.Contains(got, anchor) {
+					t.Fatalf("%s T8 %s dropped critical anchor %q:\n%s", javaCppSqlYamlID, chk.callID, anchor, got)
+				}
+			}
+		}
+		// Most recent read (toolu_v41_yaml_8) stays verbatim.
+		if got, orig := findAnthToolResult(gotT8, "toolu_v41_yaml_8"), findAnthToolResult(origT8, "toolu_v41_yaml_8"); got != orig {
+			t.Fatalf("%s T8 most recent read toolu_v41_yaml_8 was mutated", javaCppSqlYamlID)
+		}
+	}
+
+	// --- B. long-ci-build-test-log-cycle invariants ---
+	{
+		_, ciT6 := getCaptured(longCILogID, 6)
+		origT6 := origTurnPayload[longCILogID+"\x006"]
+		findOpenAITool := func(doc Record, callID string) string {
+			for _, m := range array(doc["messages"]) {
+				mm := object(m)
+				if textValue(mm["role"]) == "tool" && textValue(mm["tool_call_id"]) == callID {
+					return textValue(mm["content"])
+				}
+			}
+			return ""
+		}
+
+		ciChecks := []struct {
+			callID   string
+			mustKeep []string
+		}{
+			{
+				callID: "call_ci_go_1",
+				mustKeep: []string{
+					"--- FAIL: TestSettlementFencingTokenConflict",
+					"ledger_test.go:214: expected HTTP 412 Precondition Failed, got 200 OK",
+					"ledger_test.go:219: stale fencing_epoch=41 accepted after leader epoch=42",
+					"FAIL\tgithub.com/acme/payments/internal/ledger",
+				},
+			},
+			{
+				callID: "call_ci_py_2",
+				mustKeep: []string{
+					"tests/test_billing_rules.py::test_currency_rounding_edge FAILED",
+					"tests/test_billing_rules.py:187: in test_currency_rounding_edge",
+					"E   AssertionError: assert 104 == 105",
+				},
+			},
+			{
+				callID: "call_ci_tsc_3",
+				mustKeep: []string{
+					"src/checkout/idempotency.ts(94,19): error TS2345",
+					"src/checkout/reconcile.ts(152,7): error TS2322",
+					"Found 2 errors in 2 files.",
+				},
+			},
+		}
+		for _, chk := range ciChecks {
+			got := findOpenAITool(ciT6, chk.callID)
+			orig := findOpenAITool(origT6, chk.callID)
+			if len(got) >= len(orig) {
+				t.Fatalf("%s T6 %s was not compressed: orig=%d fwd=%d", longCILogID, chk.callID, len(orig), len(got))
+			}
+			for _, anchor := range chk.mustKeep {
+				if !strings.Contains(got, anchor) {
+					t.Fatalf("%s T6 %s dropped critical failure anchor %q:\n%s", longCILogID, chk.callID, anchor, got)
+				}
+			}
+		}
+		// Most recent log (call_ci_tsc_6) remains verbatim.
+		if got, orig := findOpenAITool(ciT6, "call_ci_tsc_6"), findOpenAITool(origT6, "call_ci_tsc_6"); got != orig {
+			t.Fatalf("%s T6 most recent log call_ci_tsc_6 was mutated", longCILogID)
+		}
+	}
+
+	// --- C. tree-find-git-diff-cycle invariants ---
+	{
+		tdT6Raw, tdT6 := getCaptured(treeFindDiffID, 6)
+		origT6 := origTurnPayload[treeFindDiffID+"\x006"]
+		if gotEnc := strings.Count(string(tdT6Raw), v41OpaqueEncrypt); gotEnc != 6 {
+			t.Fatalf("%s T6 reasoning.encrypted_content count=%d; want 6", treeFindDiffID, gotEnc)
+		}
+		repoParams := object(object(array(tdT6["tools"])[0])["parameters"])
+		if reqs, ok := repoParams["required"].([]any); !ok || len(reqs) != 0 {
+			t.Fatalf("%s T6 strict:true tool lost required:[]: %#v", treeFindDiffID, repoParams)
+		}
+		findRespOutput := func(doc Record, callID string) string {
+			for _, item := range array(doc["input"]) {
+				im := object(item)
+				if textValue(im["call_id"]) == callID && strings.HasSuffix(textValue(im["type"]), "_output") {
+					return textValue(im["output"])
+				}
+			}
+			return ""
+		}
+
+		// Latest git diff (call_tf_diff_3) stays verbatim with all changed hunks.
+		gotLatestDiff := findRespOutput(tdT6, "call_tf_diff_3")
+		origLatestDiff := findRespOutput(origT6, "call_tf_diff_3")
+		if gotLatestDiff != origLatestDiff {
+			t.Fatalf("%s T6 latest git diff call_tf_diff_3 was mutated", treeFindDiffID)
+		}
+		for _, anchor := range []string{
+			"diff --git a/services/gateway/router.go b/services/gateway/router.go",
+			"const maxFailoverHops = 5",
+			"verifyFencingEpoch(ctx, epoch+3)",
+			"diff --git a/services/ledger/fencing.go b/services/ledger/fencing.go",
+		} {
+			if !strings.Contains(gotLatestDiff, anchor) {
+				t.Fatalf("%s T6 latest git diff lost anchor %q", treeFindDiffID, anchor)
+			}
+		}
+
+		// Earlier tree/find and git diff turns compressed cleanly while retaining path/hunk anchors.
+		gotTree1 := findRespOutput(tdT6, "call_tf_tree_1")
+		origTree1 := findRespOutput(origT6, "call_tf_tree_1")
+		if len(gotTree1) >= len(origTree1) {
+			t.Fatalf("%s T6 expected call_tf_tree_1 to compress: orig=%d fwd=%d", treeFindDiffID, len(origTree1), len(gotTree1))
+		}
+		if !strings.Contains(gotTree1, "router.go") && !strings.Contains(gotTree1, "call_tf_tree_2") {
+			t.Fatalf("%s T6 call_tf_tree_1 dropped both router.go anchor and call_tf_tree_2 backref:\n%s", treeFindDiffID, gotTree1)
+		}
+		gotTree2 := findRespOutput(tdT6, "call_tf_tree_2")
+		for _, anchor := range []string{"router.go", "fencing.go"} {
+			if !strings.Contains(gotTree2, anchor) {
+				t.Fatalf("%s T6 call_tf_tree_2 dropped anchor %q:\n%s", treeFindDiffID, anchor, gotTree2)
+			}
+		}
+		gotFind1 := findRespOutput(tdT6, "call_tf_find_1")
+		origFind1 := findRespOutput(origT6, "call_tf_find_1")
+		if len(gotFind1) >= len(origFind1) {
+			t.Fatalf("%s T6 expected call_tf_find_1 to compress: orig=%d fwd=%d", treeFindDiffID, len(origFind1), len(gotFind1))
+		}
+		for _, anchor := range []string{"services/gateway/router.go", "services/ledger/fencing.go"} {
+			if !strings.Contains(gotFind1, anchor) {
+				t.Fatalf("%s T6 call_tf_find_1 dropped anchor %q:\n%s", treeFindDiffID, anchor, gotFind1)
+			}
+		}
+		gotDiff1 := findRespOutput(tdT6, "call_tf_diff_1")
+		origDiff1 := findRespOutput(origT6, "call_tf_diff_1")
+		if len(gotDiff1) >= len(origDiff1) {
+			t.Fatalf("%s T6 expected call_tf_diff_1 to compress: orig=%d fwd=%d", treeFindDiffID, len(origDiff1), len(gotDiff1))
+		}
+		if !strings.Contains(gotDiff1, "services/gateway/router.go") {
+			t.Fatalf("%s T6 call_tf_diff_1 dropped file path anchor:\n%s", treeFindDiffID, gotDiff1)
+		}
+	}
+}
