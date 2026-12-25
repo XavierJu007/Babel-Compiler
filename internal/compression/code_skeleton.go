@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"path"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -482,9 +483,26 @@ func clampLineIdx(idx, n int) int {
 	return idx
 }
 
+func truncateUTF8Runes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if len(s) <= maxRunes {
+		return s
+	}
+	runes := 0
+	for i := range s {
+		if runes == maxRunes {
+			return s[:i] + "..."
+		}
+		runes++
+	}
+	return s
+}
+
 func isCodeSkeletonDiagLine(line string) bool {
 	t := strings.TrimSpace(line)
-	if t == "" || len(t) > 180 {
+	if t == "" || (len(t) > 180 && utf8.RuneCountInString(t) > 180) {
 		return false
 	}
 	if strings.Contains(t, "TODO") || strings.Contains(t, "FIXME") ||
@@ -513,10 +531,7 @@ func collectSkeletonDiagLines(lines []string, origLineNums []int, startIdx, endI
 		if !isCodeSkeletonDiagLine(lines[i]) {
 			continue
 		}
-		t := strings.TrimSpace(lines[i])
-		if len(t) > codeSkeletonMaxDiagLineLen {
-			t = t[:codeSkeletonMaxDiagLineLen] + "..."
-		}
+		t := truncateUTF8Runes(strings.TrimSpace(lines[i]), codeSkeletonMaxDiagLineLen)
 		out = append(out, fmt.Sprintf("%s L%d: %s", commentPrefix, origLineNums[i], t))
 		*fileBudget--
 	}
@@ -697,10 +712,7 @@ func skeletonizeGo(lines []string, origLineNums []int, allowSyntheticPkg bool) (
 				if !isCodeSkeletonDiagLine(c.Text) {
 					continue
 				}
-				t := strings.TrimSpace(c.Text)
-				if len(t) > codeSkeletonMaxDiagLineLen {
-					t = t[:codeSkeletonMaxDiagLineLen] + "..."
-				}
+				t := truncateUTF8Runes(strings.TrimSpace(c.Text), codeSkeletonMaxDiagLineLen)
 				if strings.Contains(emittedText, t) {
 					continue
 				}
@@ -1230,20 +1242,33 @@ func skeletonizeTSJS(lines []string, origLineNums []int) (string, int, bool) {
 		importCount = 0
 	}
 
-	findBlockOpen := func(start, baseDepth int) (openLine, openCol, closeLine int, ok bool) {
+	findBlockOpen := func(start, baseDepth int, isDefaultStmt bool) (openLine, openCol, closeLine int, ok bool) {
 		limit := start + 14
 		if limit > n {
 			limit = n
 		}
+		prevCode := ""
 		for k := start; k < limit; k++ {
+			t := strings.TrimSpace(lines[k])
+			code := trimTrailingCStyleLineComment(t)
+			if k > start && meta[k].braceStart == baseDepth && meta[k].parenStart == 0 && !meta[k].inCommentStart {
+				if baseDepth == 0 && isTSTopLevelDeclBoundary(t, isDefaultStmt, prevCode) {
+					return -1, -1, -1, false
+				}
+			}
 			if meta[k].bodyOpenCol >= 0 && meta[k].bodyCloseLine > k && meta[k].braceEnd >= baseDepth+1 {
 				return k, meta[k].bodyOpenCol, meta[k].bodyCloseLine, true
 			}
-			if k > start && meta[k].braceStart == baseDepth && meta[k].braceEnd == baseDepth && meta[k].parenEnd == 0 {
-				t := strings.TrimSpace(lines[k])
-				if strings.HasSuffix(t, ";") {
+			if meta[k].braceStart == baseDepth && meta[k].braceEnd == baseDepth && meta[k].parenEnd == 0 && !meta[k].inCommentStart {
+				if strings.HasSuffix(code, ";") {
 					return -1, -1, -1, false
 				}
+				if isDefaultStmt && code != "" && !isTSDefaultStatementContinues(code, lines, k+1, limit) {
+					return -1, -1, -1, false
+				}
+			}
+			if code != "" && !strings.HasPrefix(code, "//") && !strings.HasPrefix(code, "/*") && !strings.HasPrefix(code, "*") {
+				prevCode = code
 			}
 		}
 		return -1, -1, -1, false
@@ -1288,7 +1313,7 @@ func skeletonizeTSJS(lines []string, origLineNums []int) (string, int, bool) {
 				continue
 			}
 			// Method / constructor / arrow property opening a block
-			if openLine, openCol, closeLine, hasBlk := findBlockOpen(i, classDepth); hasBlk && closeLine < bodyEnd {
+			if openLine, openCol, closeLine, hasBlk := findBlockOpen(i, classDepth, false); hasBlk && closeLine < bodyEnd {
 				declCount++
 				totalFnLines := closeLine - i + 1
 				innerBodyLines := closeLine - openLine - 1
@@ -1382,7 +1407,7 @@ func skeletonizeTSJS(lines []string, origLineNums []int) (string, int, bool) {
 		switch {
 		case strings.HasPrefix(core, "interface ") || strings.HasPrefix(core, "enum "):
 			declCount++
-			if openLine, _, closeLine, hasBlk := findBlockOpen(i, 0); hasBlk {
+			if openLine, _, closeLine, hasBlk := findBlockOpen(i, 0, false); hasBlk {
 				span := closeLine - i + 1
 				if span <= codeSkeletonMaxStructLines {
 					for k := i; k <= closeLine; k++ {
@@ -1413,7 +1438,7 @@ func skeletonizeTSJS(lines []string, origLineNums []int) (string, int, bool) {
 
 		case strings.HasPrefix(core, "type "):
 			declCount++
-			if openLine, _, closeLine, hasBlk := findBlockOpen(i, 0); hasBlk {
+			if openLine, _, closeLine, hasBlk := findBlockOpen(i, 0, false); hasBlk {
 				span := closeLine - i + 1
 				if span <= codeSkeletonMaxStructLines {
 					for k := i; k <= closeLine; k++ {
@@ -1444,7 +1469,7 @@ func skeletonizeTSJS(lines []string, origLineNums []int) (string, int, bool) {
 
 		case strings.HasPrefix(core, "class "):
 			declCount++
-			if openLine, _, closeLine, hasBlk := findBlockOpen(i, 0); hasBlk {
+			if openLine, _, closeLine, hasBlk := findBlockOpen(i, 0, false); hasBlk {
 				for k := i; k <= openLine; k++ {
 					out = append(out, strings.TrimRight(lines[k], " \t\r"))
 				}
@@ -1458,7 +1483,7 @@ func skeletonizeTSJS(lines []string, origLineNums []int) (string, int, bool) {
 
 		case strings.HasPrefix(core, "function ") || strings.HasPrefix(core, "function*"):
 			declCount++
-			if openLine, openCol, closeLine, hasBlk := findBlockOpen(i, 0); hasBlk {
+			if openLine, openCol, closeLine, hasBlk := findBlockOpen(i, 0, false); hasBlk {
 				totalFnLines := closeLine - i + 1
 				innerBodyLines := closeLine - openLine - 1
 				if totalFnLines <= codeSkeletonTinyFuncLines || innerBodyLines < codeSkeletonMinFoldBody {
@@ -1498,7 +1523,7 @@ func skeletonizeTSJS(lines []string, origLineNums []int) (string, int, bool) {
 
 		case strings.HasPrefix(t, "export ") || strings.HasPrefix(core, "const ") || strings.HasPrefix(core, "let ") || strings.HasPrefix(core, "var "):
 			isExport := strings.HasPrefix(t, "export ")
-			if openLine, openCol, closeLine, hasBlk := findBlockOpen(i, 0); hasBlk {
+			if openLine, openCol, closeLine, hasBlk := findBlockOpen(i, 0, false); hasBlk {
 				declCount++
 				totalLines := closeLine - i + 1
 				innerBodyLines := closeLine - openLine - 1
@@ -1555,15 +1580,27 @@ func skeletonizeTSJS(lines []string, origLineNums []int) (string, int, bool) {
 			i++
 
 		default:
-			if openLine, _, closeLine, hasBlk := findBlockOpen(i, 0); hasBlk {
+			if openLine, openCol, closeLine, hasBlk := findBlockOpen(i, 0, true); hasBlk {
 				// Top-level statement block (e.g. IIFE, namespace, describe/it test block)
 				span := closeLine - i + 1
 				innerBodyLines := closeLine - openLine - 1
 				if span > codeSkeletonTinyFuncLines && innerBodyLines >= codeSkeletonMinFoldBody {
-					sig := strings.TrimRight(lines[i], " \t\r")
+					sig := formatSigPrefix(i, openLine, openCol)
 					omitStart := origLineNums[clampLineIdx(openLine+1, n)]
 					omitEnd := origLineNums[clampLineIdx(closeLine-1, n)]
-					out = append(out, fmt.Sprintf("%s /* [L%d-L%d, %d lines omitted] */ }", sig, omitStart, omitEnd, innerBodyLines))
+					diags := collectSkeletonDiagLines(lines, origLineNums, openLine+1, closeLine, codeSkeletonMaxFuncDiags, &diagBudget, "  //")
+					if len(diags) == 0 {
+						out = append(out, fmt.Sprintf("%s { /* [L%d-L%d, %d lines omitted] */ }", sig, omitStart, omitEnd, innerBodyLines))
+					} else {
+						var fb strings.Builder
+						fmt.Fprintf(&fb, "%s { /* [L%d-L%d, %d lines omitted] */", sig, omitStart, omitEnd, innerBodyLines)
+						for _, dl := range diags {
+							fb.WriteByte('\n')
+							fb.WriteString(dl)
+						}
+						fb.WriteString("\n}")
+						out = append(out, fb.String())
+					}
 					omittedTotal += innerBodyLines
 					i = closeLine + 1
 					continue
@@ -1578,6 +1615,116 @@ func skeletonizeTSJS(lines []string, origLineNums []int) (string, int, bool) {
 		return "", 0, false
 	}
 	return strings.Join(out, "\n"), omittedTotal, true
+}
+
+func trimTrailingCStyleLineComment(t string) string {
+	inSingle := false
+	inDouble := false
+	inTemplate := false
+	for i := 0; i < len(t); i++ {
+		c := t[i]
+		if inSingle {
+			if c == '\\' {
+				i++
+				continue
+			}
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if c == '\\' {
+				i++
+				continue
+			}
+			if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inTemplate {
+			if c == '\\' {
+				i++
+				continue
+			}
+			if c == '`' {
+				inTemplate = false
+			}
+			continue
+		}
+		switch c {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '`':
+			inTemplate = true
+		case '/':
+			if i+1 < len(t) && t[i+1] == '/' {
+				return strings.TrimSpace(t[:i])
+			}
+		}
+	}
+	return strings.TrimSpace(t)
+}
+
+func isTSTopLevelDeclBoundary(trimmed string, fromDefault bool, prevCode string) bool {
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "@") ||
+		strings.HasPrefix(trimmed, "export ") ||
+		strings.HasPrefix(trimmed, "import ") ||
+		strings.HasPrefix(trimmed, "import{") ||
+		strings.HasPrefix(trimmed, "declare ") ||
+		strings.HasPrefix(trimmed, "abstract ") {
+		return true
+	}
+	core := stripTSModifiers(trimmed)
+	if strings.HasPrefix(core, "interface ") ||
+		strings.HasPrefix(core, "type ") ||
+		strings.HasPrefix(core, "enum ") ||
+		strings.HasPrefix(core, "const ") ||
+		strings.HasPrefix(core, "let ") ||
+		strings.HasPrefix(core, "var ") {
+		return true
+	}
+	if strings.HasPrefix(core, "function ") ||
+		strings.HasPrefix(core, "function*") ||
+		strings.HasPrefix(core, "class ") {
+		if fromDefault {
+			return true
+		}
+		if prevCode == "export default" || strings.HasSuffix(prevCode, "=") {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+func isTSDefaultStatementContinues(code string, lines []string, nextStart, limit int) bool {
+	if strings.HasSuffix(code, "=>") || strings.HasSuffix(code, "=") ||
+		strings.HasSuffix(code, ",") || strings.HasSuffix(code, "(") ||
+		strings.HasSuffix(code, "[") || strings.HasSuffix(code, "?") ||
+		strings.HasSuffix(code, ":") || strings.HasSuffix(code, "&&") ||
+		strings.HasSuffix(code, "||") || strings.HasSuffix(code, ".") {
+		return true
+	}
+	for _, kw := range []string{"namespace ", "if ", "if(", "for ", "for(", "while ", "while(", "switch ", "switch(", "try", "else", "catch", "finally", "do"} {
+		if code == kw || strings.HasPrefix(code, kw) {
+			return true
+		}
+	}
+	for k := nextStart; k < limit; k++ {
+		nt := strings.TrimSpace(lines[k])
+		if nt == "" || strings.HasPrefix(nt, "//") || strings.HasPrefix(nt, "/*") || strings.HasPrefix(nt, "*") {
+			continue
+		}
+		return strings.HasPrefix(nt, "{")
+	}
+	return false
 }
 
 func stripTSModifiers(t string) string {
@@ -1724,10 +1871,7 @@ func extractPyDocstringFirstLine(lines []string, meta []pyLineMeta, bodyStart, b
 	afterOpen := rest[3:]
 	// Single-line docstring
 	if closePos := strings.Index(afterOpen, delim); closePos >= 0 {
-		first := strings.TrimSpace(afterOpen[:closePos])
-		if len(first) > 100 {
-			first = first[:100] + "..."
-		}
+		first := truncateUTF8Runes(strings.TrimSpace(afterOpen[:closePos]), 100)
 		return indentStr + delim + first + delim, bodyStart + 1, true
 	}
 
@@ -1750,9 +1894,7 @@ func extractPyDocstringFirstLine(lines []string, meta []pyLineMeta, bodyStart, b
 	if docEnd > bodyEnd {
 		return "", bodyStart, false
 	}
-	if len(firstContent) > 100 {
-		firstContent = firstContent[:100] + "..."
-	}
+	firstContent = truncateUTF8Runes(firstContent, 100)
 	return indentStr + delim + firstContent + delim, docEnd + 1, true
 }
 
@@ -2416,17 +2558,8 @@ func skeletonizeRust(lines []string, origLineNums []int) (string, int, bool) {
 			out = append(out, pendingAttrs...)
 			pendingAttrs = nil
 			if openLine, openCol, closeLine, hasBlk := findBlockOpen(i, 0); hasBlk {
-				// Fold inline test/helper modules cleanly if large
-				innerBodyLines := closeLine - openLine - 1
-				if closeLine-i+1 <= codeSkeletonTinyFuncLines || innerBodyLines < codeSkeletonMinFoldBody {
-					for k := i; k <= closeLine; k++ {
-						out = append(out, strings.TrimRight(lines[k], " \t\r"))
-					}
-				} else {
-					sig := formatSigPrefix(i, openLine, openCol)
-					out = append(out, fmt.Sprintf("%s { /* [L%d-L%d, %d lines omitted] */ }", sig, origLineNums[openLine+1], origLineNums[closeLine-1], innerBodyLines))
-					omittedTotal += innerBodyLines
-				}
+				// Fold inline test/helper modules cleanly while preserving diagnostic lines.
+				emitFnBlock(i, openLine, openCol, closeLine, "    //", "")
 				i = closeLine + 1
 				continue
 			}

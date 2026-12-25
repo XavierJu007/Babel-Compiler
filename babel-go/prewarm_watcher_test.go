@@ -537,3 +537,144 @@ func TestPrewarmWatcherSingleConcurrentPassAndSecretRedaction(t *testing.T) {
 	}
 	stop()
 }
+
+func TestPrewarmWatcherRedTeamP1StartupRacePassthroughAndEphemeral(t *testing.T) {
+	setupWorkspaceAndServer := func(t *testing.T) (wsDir string, llmCalls *atomic.Int32) {
+		t.Helper()
+		isolateProxyState(t)
+		isolateCompilerState(t)
+		resetProxySpeedVars(t)
+
+		wsDir = t.TempDir()
+		agentsPath := filepath.Join(wsDir, "AGENTS.md")
+		body := "# Workspace Prompt\n" + strings.Repeat("Inspect existing callers and run `go test -race ./...` before committing.\n", 6)
+		if err := os.WriteFile(agentsPath, []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		calls := &atomic.Int32{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			writeModelContent(w, "Should never be invoked under ephemeral/local_only/passthrough")
+		}))
+		t.Cleanup(srv.Close)
+
+		if err := writeConfigFile(Config{
+			ActiveProfile: "main",
+			Profiles: map[string]Profile{
+				"main": {
+					Name:           "main",
+					APIKey:         "k-configured-balanced",
+					BaseURL:        srv.URL,
+					Model:          "mock-compiler",
+					TokenEncoding:  "o200k_base",
+					StrategyPreset: StrategyPresetBalanced,
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(wsDir); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+		return wsDir, calls
+	}
+
+	t.Run("ephemeral_never_starts_prewarm_watcher", func(t *testing.T) {
+		_, llmCalls := setupWorkspaceAndServer(t)
+		t.Setenv("BABEL_WATCH_PREWARM", "1")
+
+		_, shutdown, _, err := startEmbeddedProxyServer(serverStartOpts{
+			PreferredAddr: "127.0.0.1:0",
+			Quiet:         true,
+			Ephemeral:     true,
+			WatchPrewarm:  true,
+		})
+		if err != nil {
+			t.Fatalf("startEmbeddedProxyServer(ephemeral): %v", err)
+		}
+		defer shutdown()
+
+		time.Sleep(150 * time.Millisecond)
+		if st := snapshotPrewarmWatcherStatus(); st.Enabled {
+			t.Fatalf("ephemeral server must NEVER start prewarm watcher, got %+v", st)
+		}
+		if llmCalls.Load() != 0 {
+			t.Fatalf("ephemeral server fired %d surprise LLM prewarm calls", llmCalls.Load())
+		}
+	})
+
+	t.Run("startup_local_only_preset_no_race_zero_llm_calls", func(t *testing.T) {
+		_, llmCalls := setupWorkspaceAndServer(t)
+
+		// Repeat multiple times to catch any startup goroutine race under -race.
+		for iter := 0; iter < 5; iter++ {
+			addr, shutdown, _, err := startEmbeddedProxyServer(serverStartOpts{
+				PreferredAddr:  "127.0.0.1:0",
+				Quiet:          true,
+				StrategyPreset: StrategyPresetLocalOnly,
+				WatchPrewarm:   true,
+			})
+			if err != nil {
+				t.Fatalf("iter %d startEmbeddedProxyServer(local_only): %v", iter, err)
+			}
+			time.Sleep(80 * time.Millisecond)
+
+			resp, err := http.Get("http://" + addr + "/healthz")
+			if err != nil {
+				shutdown()
+				t.Fatalf("GET /healthz: %v", err)
+			}
+			var hz map[string]any
+			_ = json.NewDecoder(resp.Body).Decode(&hz)
+			resp.Body.Close()
+			if hz["effective_preset"] != StrategyPresetLocalOnly {
+				shutdown()
+				t.Fatalf("iter %d expected effective_preset=local_only, got %v", iter, hz["effective_preset"])
+			}
+			shutdown()
+		}
+		if llmCalls.Load() != 0 {
+			t.Fatalf("startup --preset local_only --watch-prewarm raced and fired %d LLM calls", llmCalls.Load())
+		}
+	})
+
+	t.Run("startup_passthrough_mode_skips_prewarm_silently", func(t *testing.T) {
+		_, llmCalls := setupWorkspaceAndServer(t)
+
+		addr, shutdown, _, err := startEmbeddedProxyServer(serverStartOpts{
+			PreferredAddr: "127.0.0.1:0",
+			Quiet:         true,
+			Passthrough:   true,
+			WatchPrewarm:  true,
+		})
+		if err != nil {
+			t.Fatalf("startEmbeddedProxyServer(passthrough): %v", err)
+		}
+		defer shutdown()
+
+		time.Sleep(150 * time.Millisecond)
+		resp, err := http.Get("http://" + addr + "/healthz")
+		if err != nil {
+			t.Fatalf("GET /healthz: %v", err)
+		}
+		var hz map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&hz)
+		resp.Body.Close()
+		if hz["proxy_mode"] != "passthrough" {
+			t.Fatalf("expected proxy_mode=passthrough, got %v", hz["proxy_mode"])
+		}
+		if st := snapshotPrewarmWatcherStatus(); st.LastError != "" || st.RunsTotal != 0 {
+			t.Fatalf("expected silent skip under passthrough mode, got %+v", st)
+		}
+		if llmCalls.Load() != 0 {
+			t.Fatalf("passthrough mode fired %d surprise LLM prewarm calls", llmCalls.Load())
+		}
+	})
+}

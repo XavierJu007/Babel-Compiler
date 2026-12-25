@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func buildSampleGoSource() string {
@@ -661,4 +662,154 @@ func BenchmarkDistillCodeToSkeletonRust(b *testing.B) {
 			b.Fatal("expected ok")
 		}
 	}
+}
+
+func TestDistillCodeToSkeletonRedTeamP1Regressions(t *testing.T) {
+	t.Run("TSJS_default_stmt_and_type_alias_never_swallow_following_decl", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			semi string
+		}{
+			{name: "with_semicolons", semi: ";"},
+			{name: "semi_false", semi: ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var b strings.Builder
+				b.WriteString("import express from 'express'" + tc.semi + "\n")
+				b.WriteString("import helmet from 'helmet'" + tc.semi + "\n\n")
+				b.WriteString("app.use(helmet())" + tc.semi + "\n")
+				b.WriteString("export function authenticate(req: Request, res: Response): boolean {\n")
+				b.WriteString("  const hdr = req.headers['authorization']" + tc.semi + "\n")
+				b.WriteString("  if (!hdr) {\n")
+				b.WriteString("    res.status(401).end()" + tc.semi + "\n")
+				b.WriteString("    return false" + tc.semi + "\n")
+				b.WriteString("  }\n")
+				b.WriteString("  // TODO: enforce JWT audience validation before production\n")
+				b.WriteString("  const parts = hdr.split(' ')" + tc.semi + "\n")
+				b.WriteString("  return parts.length === 2" + tc.semi + "\n")
+				b.WriteString("}\n\n")
+				b.WriteString("type RequestID = string" + tc.semi + "\n")
+				b.WriteString("export class BigService {\n")
+				for m := 0; m < 6; m++ {
+					fmt.Fprintf(&b, "  async handleStep%d(id: RequestID): Promise<number> {\n", m)
+					for k := 0; k < 7; k++ {
+						fmt.Fprintf(&b, "    const v%d = id.length + %d%s\n", k, k, tc.semi)
+					}
+					b.WriteString("    return v0" + tc.semi + "\n  }\n")
+				}
+				b.WriteString("}\n\n")
+				b.WriteString("namespace AuthHelpers {\n")
+				for k := 0; k < 6; k++ {
+					fmt.Fprintf(&b, "  const c%d = %d%s\n", k, k, tc.semi)
+				}
+				b.WriteString("  // TODO: add clock skew edge case\n")
+				b.WriteString("  void c0" + tc.semi + "\n")
+				b.WriteString("}\n")
+
+				skel, ok := DistillCodeToSkeleton(b.String(), "src/server.ts")
+				if !ok {
+					t.Fatalf("expected TS skeletonization to succeed")
+				}
+				for _, want := range []string{
+					"export function authenticate(req: Request, res: Response): boolean {",
+					"TODO: enforce JWT audience validation before production",
+					"type RequestID = string",
+					"export class BigService {",
+					"async handleStep0(id: RequestID): Promise<number> {",
+					"async handleStep5(id: RequestID): Promise<number> {",
+					"namespace AuthHelpers {",
+					"TODO: add clock skew edge case",
+				} {
+					if !strings.Contains(skel, want) {
+						t.Fatalf("TS skeleton (%s) missing %q:\n%s", tc.name, want, skel)
+					}
+				}
+				if strings.Contains(skel, "app.use(helmet())") {
+					t.Fatalf("TS skeleton (%s) should not emit swallowed app.use(helmet()) block:\n%s", tc.name, skel)
+				}
+			})
+		}
+	})
+
+	t.Run("Rust_mod_preserves_diag_lines", func(t *testing.T) {
+		rs := strings.TrimLeft(`
+use std::collections::HashMap;
+use std::sync::Arc;
+
+pub fn keep_me(x: usize) -> usize {
+    let a = x + 1;
+    let b = a + 2;
+    let c = b + 3;
+    let d = c + 4;
+    let e = d + 5;
+    e
+}
+
+mod tests {
+    use super::*;
+    fn helper_a() { let x = 1; let _ = x; }
+    fn helper_b() { let x = 2; let _ = x; }
+    fn helper_c() { let x = 3; let _ = x; }
+    // TODO: cover concurrent eviction in mod tests
+    fn helper_d() {
+        panic!("unexpected invariant failure");
+    }
+    fn helper_e() { let x = 5; let _ = x; }
+}
+`, "\n")
+		skel, ok := DistillCodeToSkeleton(rs, "src/lib.rs")
+		if !ok {
+			t.Fatalf("expected Rust skeletonization to succeed")
+		}
+		for _, want := range []string{
+			"mod tests {",
+			"TODO: cover concurrent eviction in mod tests",
+			`panic!("unexpected invariant failure")`,
+		} {
+			if !strings.Contains(skel, want) {
+				t.Fatalf("Rust mod skeleton missing %q:\n%s", want, skel)
+			}
+		}
+	})
+
+	t.Run("UTF8_rune_safe_truncation_diags_and_python_docstrings", func(t *testing.T) {
+		cjkLong := strings.Repeat("中文语义校验", 25) // 150 runes, 450 bytes
+		if got := truncateUTF8Runes(cjkLong, 100); !utf8.ValidString(got) || !strings.HasSuffix(got, "...") {
+			t.Fatalf("truncateUTF8Runes produced invalid UTF-8 or missing ellipsis: valid=%v got=%q", utf8.ValidString(got), got)
+		}
+
+		// Go diag line with >120 runes of CJK characters.
+		goSrc := "package demo\n\n// TODO: " + cjkLong + "\nfunc Work(x int) int {\n" +
+			"\t// FIXME: " + cjkLong + "\n" +
+			"\ta := x + 1\n\tb := a + 2\n\tc := b + 3\n\td := c + 4\n\te := d + 5\n\treturn e\n}\n"
+		goSkel, ok := DistillCodeToSkeleton(goSrc, "demo.go")
+		if !ok {
+			t.Fatalf("expected Go skeletonization to succeed")
+		}
+		if !utf8.ValidString(goSkel) {
+			t.Fatalf("Go skeleton contains invalid UTF-8 bytes after diag truncation:\n%q", goSkel)
+		}
+		if !strings.Contains(goSkel, "FIXME:") || !strings.Contains(goSkel, "...") {
+			t.Fatalf("expected truncated CJK FIXME diag in Go skeleton:\n%s", goSkel)
+		}
+
+		// Python single-line and multi-line docstrings with >100 runes of CJK characters.
+		pySrc := "import os\nimport sys\n\n" +
+			"def alpha(x: int) -> int:\n" +
+			"    \"\"\"" + cjkLong + "\"\"\"\n" +
+			"    a = x + 1\n    b = a + 2\n    c = b + 3\n    d = c + 4\n    e = d + 5\n    return e\n\n" +
+			"def beta(x: int) -> int:\n" +
+			"    \"\"\"\n    " + cjkLong + "\n    second line\n    \"\"\"\n" +
+			"    a = x + 1\n    b = a + 2\n    c = b + 3\n    d = c + 4\n    e = d + 5\n    return e\n"
+		pySkel, ok := DistillCodeToSkeleton(pySrc, "demo.py")
+		if !ok {
+			t.Fatalf("expected Python skeletonization to succeed")
+		}
+		if !utf8.ValidString(pySkel) {
+			t.Fatalf("Python skeleton contains invalid UTF-8 bytes after docstring truncation:\n%q", pySkel)
+		}
+		if strings.Count(pySkel, "...") < 2 {
+			t.Fatalf("expected both CJK docstrings truncated safely with ellipsis:\n%s", pySkel)
+		}
+	})
 }

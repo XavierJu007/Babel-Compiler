@@ -347,3 +347,73 @@ func BenchmarkResolveCommandSupersedes(b *testing.B) {
 		}
 	}
 }
+
+func TestParseShellCommandTargetRedTeamP1FlagHardening(t *testing.T) {
+	rejected := []string{
+		// go test mutating/exec double-dash, =val, test.* prefix, and -mod forms.
+		"go test -c=true ./...",
+		"go test --c ./...",
+		"go test --c=true ./...",
+		"go test --o=out.bin ./...",
+		"go test --o out.bin ./...",
+		"go test --coverprofile=cov.out ./...",
+		"go test --coverprofile cov.out ./...",
+		"go test -test.coverprofile=cov.out ./...",
+		"go test --cpuprofile=cpu.out ./...",
+		"go test --memprofile=mem.out ./...",
+		"go test --blockprofile=block.out ./...",
+		"go test --mutexprofile=mutex.out ./...",
+		"go test --trace=trace.out ./...",
+		"go test --outputdir=/tmp ./...",
+		"go test -exec 'rm -rf /tmp/x' ./...",
+		"go test --exec=sh ./...",
+		"go test -toolexec /bin/sh ./...",
+		"go test --toolexec=/bin/sh ./...",
+		"go test -mod=mod ./...",
+		"go test --mod=mod ./...",
+		"go test -mod mod ./...",
+		"go test -mod=vendor ./...",
+		"go test --mod vendor ./...",
+		// go vet mutating/exec flags.
+		"go vet -mod=mod ./...",
+		"go vet --mod=mod ./...",
+		"go vet -mod mod ./...",
+		"go vet -mod=vendor ./...",
+		"go vet -vettool=/tmp/evil ./...",
+		"go vet --vettool /tmp/evil ./...",
+		"go vet -toolexec=/bin/sh ./...",
+		// tsc --noEmit false / override variants.
+		"tsc --noEmit false",
+		"tsc --noEmit=false",
+		"tsc --noEmit=FALSE",
+		"tsc --noEmit --noEmit=false",
+		"tsc --noEmit=false --noEmit",
+		"tsc --noEmit --noEmit false",
+		"tsc --noEmit false --noEmit",
+		"npx tsc --noEmit false",
+		"pnpm tsc --noEmit=false",
+	}
+	for _, cmd := range rejected {
+		if tgt, ok := ParseShellCommandTarget(cmd, ""); ok {
+			t.Errorf("SECURITY FAILURE (P1-6): mutating command %q was accepted as %+v", cmd, tgt)
+		}
+	}
+
+	allowed := []struct {
+		cmd  string
+		kind string
+	}{
+		{"go test -mod=readonly ./...", CmdKindTest},
+		{"go test --mod readonly -cover ./...", CmdKindTest},
+		{"go vet -mod=readonly ./...", CmdKindLint},
+		{"tsc --noEmit", CmdKindLint},
+		{"tsc --noEmit true", CmdKindLint},
+		{"tsc --noEmit=true -p tsconfig.json", CmdKindLint},
+	}
+	for _, tc := range allowed {
+		tgt, ok := ParseShellCommandTarget(tc.cmd, "")
+		if !ok || tgt.Kind != tc.kind {
+			t.Errorf("expected read-only command %q to remain allowed as %q, got ok=%v tgt=%+v", tc.cmd, tc.kind, ok, tgt)
+		}
+	}
+}

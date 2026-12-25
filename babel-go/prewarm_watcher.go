@@ -305,12 +305,14 @@ func runWorkspacePrewarmPass(ctx context.Context, rootDir, profileName string, r
 		return
 	}
 	// Skip silently (zero error, zero secret logging, zero LLM calls) when no
-	// usable compiler API key is configured or when local_only preset is active.
+	// usable compiler API key is configured or when local_only preset or
+	// passthrough mode is active.
 	if !hasUsablePrewarmCompilerKey(prof) {
 		clearPrewarmWatcherError(gen)
 		return
 	}
-	if resolveActiveRuntimePreset(snapshotProxyPolicy(), prof) == StrategyPresetLocalOnly {
+	pol := snapshotProxyPolicy()
+	if pol.ProxyMode == telemetry.ProxyModePassthrough || resolveActiveRuntimePreset(pol, prof) == StrategyPresetLocalOnly {
 		clearPrewarmWatcherError(gen)
 		return
 	}

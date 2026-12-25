@@ -905,3 +905,292 @@ func TestMCPFilterDynamicScoringLatencyUnderOneMillisecond(t *testing.T) {
 		t.Fatalf("MCP dynamic scoring took too long (%v) for 110 tools", elapsed)
 	}
 }
+
+func TestMCPFilterRedTeamP1Regressions(t *testing.T) {
+	isolateProxyState(t)
+	resetMCPFilterState()
+	t.Cleanup(resetMCPFilterState)
+
+	t.Run("P1_1_empty_tools_strips_compat_fields_all_protocols", func(t *testing.T) {
+		pol := MCPToolPolicy{BlockedServers: []string{"mcp__playwright"}}
+
+		// Anthropic object tool_choice {"type":"auto"} and {"type":"none"}.
+		for _, tcType := range []string{"auto", "none"} {
+			anthPayload := map[string]any{
+				"model":       "claude-sonnet-4",
+				"tools":       []any{makeAnthropicTool("mcp__playwright__click", "Click page")},
+				"tool_choice": map[string]any{"type": tcType},
+				"messages":    []any{map[string]any{"role": "user", "content": "hi"}},
+			}
+			res := applyMCPToolFilter(context.Background(), anthPayload, "anthropic", pol, true, "estimate", false, 0)
+			if !res.Changed || res.FilteredCount != 1 {
+				t.Fatalf("anthropic (%s): expected tool pruned, got %+v", tcType, res)
+			}
+			if _, exists := anthPayload["tools"]; exists {
+				t.Fatalf("anthropic (%s): expected tools deleted", tcType)
+			}
+			if _, exists := anthPayload["tool_choice"]; exists {
+				t.Fatalf("anthropic (%s): expected object tool_choice deleted to avoid HTTP 400", tcType)
+			}
+		}
+
+		// OpenAI Chat & Responses parallel_tool_calls + tool_choice.
+		oaiPayload := map[string]any{
+			"model":               "gpt-4o",
+			"tools":               []any{makeOpenAIChatTool("mcp__playwright__navigate", "Navigate URL")},
+			"tool_choice":         "auto",
+			"parallel_tool_calls": false,
+			"messages":            []any{map[string]any{"role": "user", "content": "hi"}},
+		}
+		resOAI := applyMCPToolFilter(context.Background(), oaiPayload, "openai", pol, true, "estimate", false, 0)
+		if !resOAI.Changed || resOAI.FilteredCount != 1 {
+			t.Fatalf("openai: expected tool pruned, got %+v", resOAI)
+		}
+		for _, key := range []string{"tools", "tool_choice", "parallel_tool_calls"} {
+			if _, exists := oaiPayload[key]; exists {
+				t.Fatalf("openai: expected %q deleted when tools becomes empty", key)
+			}
+		}
+
+		// Gemini toolConfig (camelCase AUTO) and tool_config (snake_case NONE), plus preserving sibling retrievalConfig.
+		gemCamel := map[string]any{
+			"tools": []any{
+				map[string]any{
+					"functionDeclarations": []any{
+						map[string]any{"name": "mcp__playwright__click", "description": "Click page"},
+					},
+				},
+			},
+			"toolConfig": map[string]any{
+				"functionCallingConfig": map[string]any{"mode": "AUTO"},
+			},
+			"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hi"}}}},
+		}
+		resGem1 := applyMCPToolFilter(context.Background(), gemCamel, "gemini", pol, true, "estimate", false, 0)
+		if !resGem1.Changed {
+			t.Fatalf("gemini camel: expected changed, got %+v", resGem1)
+		}
+		if _, exists := gemCamel["tools"]; exists {
+			t.Fatalf("gemini camel: expected tools deleted")
+		}
+		if _, exists := gemCamel["toolConfig"]; exists {
+			t.Fatalf("gemini camel: expected toolConfig deleted when mode=AUTO and tools empty")
+		}
+
+		gemSnake := map[string]any{
+			"tools": []any{
+				map[string]any{
+					"function_declarations": []any{
+						map[string]any{"name": "mcp__playwright__click", "description": "Click page"},
+					},
+				},
+			},
+			"tool_config": map[string]any{
+				"function_calling_config": map[string]any{"mode": "NONE"},
+				"retrieval_config":        map[string]any{"latLng": map[string]any{"latitude": 1.0}},
+			},
+			"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hi"}}}},
+		}
+		resGem2 := applyMCPToolFilter(context.Background(), gemSnake, "gemini", pol, true, "estimate", false, 0)
+		if !resGem2.Changed {
+			t.Fatalf("gemini snake: expected changed, got %+v", resGem2)
+		}
+		tcSnake, ok := gemSnake["tool_config"].(map[string]any)
+		if !ok {
+			t.Fatalf("gemini snake: expected tool_config preserved for sibling retrieval_config")
+		}
+		if _, exists := tcSnake["function_calling_config"]; exists {
+			t.Fatalf("gemini snake: expected function_calling_config stripped")
+		}
+		if _, exists := tcSnake["retrieval_config"]; !exists {
+			t.Fatalf("gemini snake: expected sibling retrieval_config preserved")
+		}
+	})
+
+	t.Run("P1_2_tool_choice_allowed_tools_and_custom_pinned", func(t *testing.T) {
+		// Responses allowed_tools with mode="required" pins listed tools even under blocked_servers and monotonic mode.
+		for _, tc := range []struct {
+			pol  MCPToolPolicy
+			want []string
+		}{
+			{pol: MCPToolPolicy{BlockedServers: []string{"mcp__playwright"}}, want: []string{"mcp__playwright__click", "read_file"}},
+			{pol: MCPToolPolicy{DynamicMode: "monotonic", MaxDynamicTools: 8}, want: []string{"read_file", "mcp__playwright__click"}},
+		} {
+			resetMCPFilterState()
+			respPayload := map[string]any{
+				"model": "gpt-5",
+				"tools": []any{
+					map[string]any{"type": "function", "name": "mcp__playwright__click", "description": "Click element"},
+					map[string]any{"type": "function", "name": "mcp__playwright__navigate", "description": "Navigate URL"},
+					map[string]any{"type": "function", "name": "read_file", "description": "Read file"},
+				},
+				"tool_choice": map[string]any{
+					"type": "allowed_tools",
+					"mode": "required",
+					"tools": []any{
+						map[string]any{"type": "function", "name": "mcp__playwright__click"},
+					},
+				},
+				"input": []any{map[string]any{"role": "user", "content": "unrelated math question 2+2"}},
+			}
+			res := applyMCPToolFilter(context.Background(), respPayload, "openai", tc.pol, true, "estimate", false, 0)
+			if !res.Changed || res.FilteredCount != 1 {
+				t.Fatalf("allowed_tools (%+v): expected only navigate dropped, got %+v", tc.pol, res)
+			}
+			got := extractToolNamesFromAny(respPayload["tools"])
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("allowed_tools (%+v): got %v, want %v", tc.pol, got, tc.want)
+			}
+		}
+
+		// allowed_tools with mode="required" and unmatched listed tool must still honor requireAny (never drop to 0 tools).
+		reqOnlyPayload := map[string]any{
+			"model": "gpt-5",
+			"tools": []any{
+				map[string]any{"type": "function", "name": "mcp__playwright__navigate", "description": "Navigate URL"},
+			},
+			"tool_choice": map[string]any{
+				"type":  "allowed_tools",
+				"mode":  "required",
+				"tools": []any{},
+			},
+			"input": []any{map[string]any{"role": "user", "content": "hi"}},
+		}
+		resReq := applyMCPToolFilter(context.Background(), reqOnlyPayload, "openai", MCPToolPolicy{BlockedServers: []string{"mcp__playwright"}}, true, "estimate", false, 0)
+		if resReq.Changed {
+			t.Fatalf("allowed_tools mode=required must never leave 0 tools, got %+v", resReq)
+		}
+
+		// allowed_tools referencing hosted MCP server_label pins the hosted MCP tool.
+		hostedPayload := map[string]any{
+			"model": "gpt-5",
+			"tools": []any{
+				map[string]any{"type": "mcp", "server_label": "playwright", "allowed_tools": []any{"click"}},
+				map[string]any{"type": "mcp", "server_label": "slack", "allowed_tools": []any{"post"}},
+			},
+			"tool_choice": map[string]any{
+				"type": "allowed_tools",
+				"mode": "auto",
+				"tools": []any{
+					map[string]any{"type": "mcp", "server_label": "playwright"},
+				},
+			},
+			"input": []any{map[string]any{"role": "user", "content": "hello"}},
+		}
+		resHosted := applyMCPToolFilter(context.Background(), hostedPayload, "openai", MCPToolPolicy{BlockedServers: []string{"mcp__playwright", "mcp__slack"}}, true, "estimate", false, 0)
+		if !resHosted.Changed || resHosted.KeptCount != 1 {
+			t.Fatalf("allowed_tools hosted mcp: expected playwright pinned and slack dropped, got %+v", resHosted)
+		}
+
+		// OpenAI custom tool_choice {"type":"custom","custom":{"name":"..."}} pins matching tool.
+		customPayload := map[string]any{
+			"model": "gpt-5",
+			"tools": []any{
+				map[string]any{"type": "custom", "name": "mcp__sql__exec", "description": "Execute SQL"},
+				map[string]any{"type": "function", "name": "mcp__sql__schema", "description": "Inspect schema"},
+			},
+			"tool_choice": map[string]any{
+				"type":   "custom",
+				"custom": map[string]any{"name": "mcp__sql__exec"},
+			},
+			"input": []any{map[string]any{"role": "user", "content": "run query"}},
+		}
+		resCustom := applyMCPToolFilter(context.Background(), customPayload, "openai", MCPToolPolicy{BlockedServers: []string{"mcp__sql"}}, true, "estimate", false, 0)
+		if !resCustom.Changed || resCustom.FilteredCount != 1 {
+			t.Fatalf("custom tool_choice: expected exec pinned and schema dropped, got %+v", resCustom)
+		}
+		gotCustom := extractToolNamesFromAny(customPayload["tools"])
+		if !reflect.DeepEqual(gotCustom, []string{"mcp__sql__exec"}) {
+			t.Fatalf("custom tool_choice: got %v, want [mcp__sql__exec]", gotCustom)
+		}
+	})
+
+	t.Run("P1_3_blocked_tools_never_blocks_builtin", func(t *testing.T) {
+		for _, blocked := range [][]string{{"*"}, {"read_file", "bash", "mcp__playwright__*"}} {
+			payload := map[string]any{
+				"model": "gpt-4o",
+				"tools": []any{
+					makeOpenAIChatTool("read_file", "Read local file"),
+					makeOpenAIChatTool("bash", "Run shell command"),
+					makeOpenAIChatTool("mcp__playwright__click", "Click browser element"),
+				},
+				"messages": []any{map[string]any{"role": "user", "content": "inspect files"}},
+			}
+			res := applyMCPToolFilter(context.Background(), payload, "openai", MCPToolPolicy{BlockedTools: blocked}, true, "estimate", false, 0)
+			if !res.Changed || res.FilteredCount != 1 {
+				t.Fatalf("blocked_tools=%v: expected only non-builtin MCP tool dropped, got %+v", blocked, res)
+			}
+			got := extractToolNamesFromAny(payload["tools"])
+			want := []string{"read_file", "bash"}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("blocked_tools=%v violated builtin non-blockable invariant: got %v, want %v", blocked, got, want)
+			}
+		}
+	})
+
+	t.Run("P1_4_monotonic_session_inner_maps_strictly_bounded", func(t *testing.T) {
+		resetMCPFilterState()
+		pol := MCPToolPolicy{DynamicMode: "monotonic", MaxDynamicTools: 24}
+
+		// Drive a SINGLE long-lived session (fixed system + first user message) across
+		// 80 distinct MCP servers and 400 distinct tool names (both history-called and prompt-matched).
+		var sessionKey mcpMonotonicSessionKey
+		var hasKey bool
+		for srvIdx := 0; srvIdx < 80; srvIdx++ {
+			srv := fmt.Sprintf("srv%03d", srvIdx)
+			tools := []any{
+				makeOpenAIChatTool("read_file", "Read file"),
+				makeOpenAIChatTool(fmt.Sprintf("mcp__%s__probe", srv), fmt.Sprintf("Probe %s cluster status", srv)),
+			}
+			toolCalls := make([]any, 0, 4)
+			for k := 0; k < 4; k++ {
+				tName := fmt.Sprintf("mcp__%s__op%d", srv, k)
+				tools = append(tools, makeOpenAIChatTool(tName, fmt.Sprintf("Execute %s operation %d", srv, k)))
+				toolCalls = append(toolCalls, map[string]any{
+					"id":   fmt.Sprintf("call_%d_%d", srvIdx, k),
+					"type": "function",
+					"function": map[string]any{
+						"name":      tName,
+						"arguments": "{}",
+					},
+				})
+			}
+			payload := map[string]any{
+				"model": "gpt-4o",
+				"tools": tools,
+				"messages": []any{
+					map[string]any{"role": "system", "content": "Fixed stable system prompt for bounded monotonic session test."},
+					map[string]any{"role": "user", "content": "Initial session anchor prompt that stays constant across turns."},
+					map[string]any{"role": "assistant", "tool_calls": toolCalls},
+					map[string]any{"role": "tool", "tool_call_id": fmt.Sprintf("call_%d_0", srvIdx), "content": "ok"},
+					map[string]any{"role": "user", "content": fmt.Sprintf("Now inspect %s and run %s probe", srv, srv)},
+				},
+			}
+			if !hasKey {
+				sessionKey, hasKey = computeMCPMonotonicSessionKey("openai", payload, false)
+			}
+			_ = applyMCPToolFilter(context.Background(), payload, "openai", pol, true, "estimate", false, 0)
+		}
+		if !hasKey {
+			t.Fatalf("expected non-empty monotonic session key")
+		}
+		mcpMonotonicSessionMu.Lock()
+		sess, hit := mcpMonotonicSessionCache.Get(sessionKey)
+		var toolCount, serverCount int
+		if hit && sess != nil {
+			toolCount = len(sess.toolOrder)
+			serverCount = len(sess.activatedServers)
+		}
+		mcpMonotonicSessionMu.Unlock()
+
+		if !hit || sess == nil {
+			t.Fatalf("expected monotonic session in cache")
+		}
+		if toolCount != mcpMonotonicSessionMaxTools {
+			t.Fatalf("expected sess.toolOrder to saturate cleanly at cap %d, got %d", mcpMonotonicSessionMaxTools, toolCount)
+		}
+		if serverCount != mcpMonotonicSessionMaxServers {
+			t.Fatalf("expected sess.activatedServers to saturate cleanly at cap %d, got %d", mcpMonotonicSessionMaxServers, serverCount)
+		}
+	})
+}

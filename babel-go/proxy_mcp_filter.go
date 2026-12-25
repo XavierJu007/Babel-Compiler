@@ -24,8 +24,10 @@ const (
 	maxMCPPolicyListEntries     = 256
 	maxMCPServerNameRunes       = 128
 	maxMCPToolPatternRunes      = 256
-	mcpMonotonicSessionCapacity = 256
-	mcpMonotonicSessionTTL      = 30 * time.Minute
+	mcpMonotonicSessionCapacity   = 256
+	mcpMonotonicSessionMaxTools   = 256
+	mcpMonotonicSessionMaxServers = 64
+	mcpMonotonicSessionTTL        = 30 * time.Minute
 	maxPendingLogMCPFilterMeta  = 4096
 	minMCPServerActivationScore = 15
 	maxMCPDeferredHeaderBytes   = 512
@@ -432,9 +434,28 @@ func (s *mcpMonotonicSession) activateTool(identityKey string) int {
 	if ord, exists := s.toolOrder[identityKey]; exists {
 		return ord
 	}
+	if len(s.toolOrder) >= mcpMonotonicSessionMaxTools {
+		return 0
+	}
 	s.nextOrder++
 	s.toolOrder[identityKey] = s.nextOrder
 	return s.nextOrder
+}
+
+func (s *mcpMonotonicSession) activateServer(serverLower string) {
+	if serverLower == "" {
+		return
+	}
+	if s.activatedServers == nil {
+		s.activatedServers = make(map[string]struct{}, 8)
+	}
+	if _, exists := s.activatedServers[serverLower]; exists {
+		return
+	}
+	if len(s.activatedServers) >= mcpMonotonicSessionMaxServers {
+		return
+	}
+	s.activatedServers[serverLower] = struct{}{}
 }
 
 var (
@@ -969,6 +990,24 @@ func collectCalledAndPinnedTools(proto string, payload map[string]any) (calledTo
 	}
 
 	// Pin any tools explicitly forced by tool_choice / toolConfig so requests remain schema-valid.
+	pinToolChoiceItem := func(m map[string]any) {
+		if name, ok := m["name"].(string); ok {
+			addTool(name)
+		}
+		if fn, ok := m["function"].(map[string]any); ok {
+			if name, ok := fn["name"].(string); ok {
+				addTool(name)
+			}
+		}
+		if custom, ok := m["custom"].(map[string]any); ok {
+			if name, ok := custom["name"].(string); ok {
+				addTool(name)
+			}
+		}
+		if srv, ok := m["server_label"].(string); ok {
+			addServer(srv)
+		}
+	}
 	if tc := payload["tool_choice"]; tc != nil {
 		switch v := tc.(type) {
 		case string:
@@ -982,16 +1021,21 @@ func collectCalledAndPinnedTools(proto string, payload map[string]any) (calledTo
 			if lt == "any" || lt == "required" {
 				requireAny = true
 			}
-			if name, ok := v["name"].(string); ok {
-				addTool(name)
-			}
-			if fn, ok := v["function"].(map[string]any); ok {
-				if name, ok := fn["name"].(string); ok {
-					addTool(name)
+			pinToolChoiceItem(v)
+			if lt == "allowed_tools" {
+				if mode, ok := v["mode"].(string); ok {
+					lm := strings.ToLower(strings.TrimSpace(mode))
+					if lm == "required" || lm == "any" {
+						requireAny = true
+					}
 				}
-			}
-			if srv, ok := v["server_label"].(string); ok {
-				addServer(srv)
+				if allowed, ok := v["tools"].([]any); ok {
+					for _, rawAllowed := range allowed {
+						if am, ok := rawAllowed.(map[string]any); ok {
+							pinToolChoiceItem(am)
+						}
+					}
+				}
 			}
 		}
 	}
@@ -1549,10 +1593,10 @@ func applyMCPToolFilter(
 	// ==================== Layer 1: Explicit Block / Allow Rules ====================
 	for i := range cands {
 		c := &cands[i]
-		if c.isCalled {
+		if c.isCalled || c.isBuiltin {
 			continue
 		}
-		if !c.isBuiltin && !c.isAllowedServer {
+		if !c.isAllowedServer {
 			if _, blocked := blockedServers[c.serverLower]; blocked {
 				c.dropped = true
 				recordDeferred(c.server)
@@ -1700,7 +1744,7 @@ func applyMCPToolFilter(
 					}
 				}
 				if len(unactivated) == 0 {
-					sess.activatedServers[grp.serverLower] = struct{}{}
+					sess.activateServer(grp.serverLower)
 					continue
 				}
 				rem := maxDyn - usedDyn
@@ -1710,7 +1754,7 @@ func applyMCPToolFilter(
 						cands[ci].activationOrder = sess.activateTool(cands[ci].identityKey())
 						usedDyn++
 					}
-					sess.activatedServers[grp.serverLower] = struct{}{}
+					sess.activateServer(grp.serverLower)
 				} else {
 					ranked := rankCandidateIndicesByRelevance(unactivated, cands, recentTokens, allTokens)
 					for _, ci := range ranked[:rem] {
@@ -1809,11 +1853,70 @@ func applyMCPToolFilter(
 
 	if len(newTools) == 0 {
 		delete(payload, "tools")
-		// Avoid OpenAI 400 error if tool_choice="auto"|"none" remains without tools.
-		if tcStr, ok := payload["tool_choice"].(string); ok {
-			ltc := strings.ToLower(strings.TrimSpace(tcStr))
+		// Avoid upstream HTTP 400 when tool_choice / parallel_tool_calls / Gemini toolConfig
+		// remain in the payload after all tools were pruned.
+		delete(payload, "parallel_tool_calls")
+		switch tc := payload["tool_choice"].(type) {
+		case string:
+			ltc := strings.ToLower(strings.TrimSpace(tc))
 			if ltc == "auto" || ltc == "none" {
 				delete(payload, "tool_choice")
+			}
+		case map[string]any:
+			tType, _ := tc["type"].(string)
+			lt := strings.ToLower(strings.TrimSpace(tType))
+			if lt == "auto" || lt == "none" {
+				delete(payload, "tool_choice")
+			} else if lt == "allowed_tools" {
+				mode, _ := tc["mode"].(string)
+				lm := strings.ToLower(strings.TrimSpace(mode))
+				if lm == "" || lm == "auto" || lm == "none" {
+					delete(payload, "tool_choice")
+				}
+			}
+		}
+		for _, cfgKey := range []string{"toolConfig", "tool_config"} {
+			cfgMap, ok := payload[cfgKey].(map[string]any)
+			if !ok || cfgMap == nil {
+				continue
+			}
+			var stripKeys []string
+			for _, fcKey := range []string{"functionCallingConfig", "function_calling_config"} {
+				fcMap, ok := cfgMap[fcKey].(map[string]any)
+				if !ok || fcMap == nil {
+					continue
+				}
+				if mode, ok := fcMap["mode"].(string); ok {
+					lm := strings.ToUpper(strings.TrimSpace(mode))
+					if lm == "AUTO" || lm == "NONE" {
+						stripKeys = append(stripKeys, fcKey)
+					}
+				}
+			}
+			if len(stripKeys) == 0 {
+				continue
+			}
+			if len(stripKeys) == len(cfgMap) {
+				delete(payload, cfgKey)
+			} else {
+				cloned := make(map[string]any, len(cfgMap)-len(stripKeys))
+				for k, v := range cfgMap {
+					skip := false
+					for _, sk := range stripKeys {
+						if k == sk {
+							skip = true
+							break
+						}
+					}
+					if !skip {
+						cloned[k] = v
+					}
+				}
+				if len(cloned) == 0 {
+					delete(payload, cfgKey)
+				} else {
+					payload[cfgKey] = cloned
+				}
 			}
 		}
 	} else {
