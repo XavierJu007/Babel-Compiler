@@ -1357,6 +1357,133 @@ type contextXMLAnchorRef struct {
 	block    extractedContextXMLBlock
 }
 
+func spansOverlap(aStart, aEnd, bStart, bEnd int) bool {
+	return aStart < bEnd && bStart < aEnd
+}
+
+func hasOverlappingReplacement(reps []pendingCodeReplacement, start, end int) bool {
+	for _, r := range reps {
+		if spansOverlap(r.startOffset, r.endOffset, start, end) {
+			return true
+		}
+	}
+	return false
+}
+
+// findExistingBackRefProtectedTurns scans turns for pre-existing "[babel-ref: ...]"
+// pointers (e.g. from an earlier pass or echoed history) and marks every referenced
+// anchor turn (by TurnIndex or CallID) as protected so subsequent passes never delete
+// a verbatim block that an existing back-reference points to.
+func findExistingBackRefProtectedTurns(turns []CodeBlockTurn) map[int]bool {
+	var refTurnIndices map[int]bool
+	var refCallIDs map[string]bool
+	const refMarker = "[babel-ref:"
+	const turnMarker = "shown verbatim in turn "
+	const callMarker = "shown verbatim in call_id="
+
+	for _, turn := range turns {
+		if !strings.Contains(turn.Text, refMarker) {
+			continue
+		}
+		s := turn.Text
+		for {
+			idx := strings.Index(s, refMarker)
+			if idx < 0 {
+				break
+			}
+			s = s[idx+len(refMarker):]
+			end := strings.IndexByte(s, ']')
+			if end < 0 {
+				break
+			}
+			body := s[:end]
+			if ti := strings.Index(body, turnMarker); ti >= 0 {
+				rest := body[ti+len(turnMarker):]
+				k := 0
+				for k < len(rest) && rest[k] >= '0' && rest[k] <= '9' {
+					k++
+				}
+				if k > 0 {
+					if n, err := strconv.Atoi(rest[:k]); err == nil && n > 0 {
+						if refTurnIndices == nil {
+							refTurnIndices = make(map[int]bool)
+						}
+						refTurnIndices[n] = true
+					}
+				}
+			} else if ci := strings.Index(body, callMarker); ci >= 0 {
+				rest := body[ci+len(callMarker):]
+				k := 0
+				for k < len(rest) && rest[k] != ' ' && rest[k] != ']' {
+					k++
+				}
+				if k > 0 {
+					if refCallIDs == nil {
+						refCallIDs = make(map[string]bool)
+					}
+					refCallIDs[rest[:k]] = true
+				}
+			}
+			s = s[end+1:]
+		}
+	}
+	if len(refTurnIndices) == 0 && len(refCallIDs) == 0 {
+		return nil
+	}
+	protected := make(map[int]bool, len(refTurnIndices)+len(refCallIDs))
+	for i, turn := range turns {
+		if (turn.TurnIndex > 0 && refTurnIndices[turn.TurnIndex]) ||
+			(turn.CallID != "" && refCallIDs[turn.CallID]) {
+			protected[i] = true
+		}
+	}
+	return protected
+}
+
+func matchContextXMLOpenTag(s string) (tag string, tagLen int, attributed bool, selfClosing bool, ok bool) {
+	for _, name := range [...]string{"system-reminder", "environment_context"} {
+		pfx := "<" + name
+		if !strings.HasPrefix(s, pfx) || len(s) <= len(pfx) {
+			continue
+		}
+		next := s[len(pfx)]
+		if next == '>' {
+			return name, len(pfx) + 1, false, false, true
+		}
+		if next != ' ' && next != '\t' && next != '\n' && next != '\r' && next != '/' {
+			continue
+		}
+		// Attributed or self-closing tag (e.g. <system-reminder id="nested-1"> or <system-reminder/>).
+		limit := len(s)
+		if limit > len(pfx)+512 {
+			limit = len(pfx) + 512
+		}
+		var quote byte
+		for i := len(pfx); i < limit; i++ {
+			c := s[i]
+			if quote != 0 {
+				if c == quote {
+					quote = 0
+				}
+				continue
+			}
+			if c == '"' || c == '\'' {
+				quote = c
+				continue
+			}
+			if c == '<' {
+				return "", 0, false, false, false
+			}
+			if c == '>' {
+				sc := i > len(pfx) && s[i-1] == '/'
+				return name, i + 1, true, sc, true
+			}
+		}
+		return "", 0, false, false, false
+	}
+	return "", 0, false, false, false
+}
+
 func extractContextXMLBlocks(text string) []extractedContextXMLBlock {
 	if len(text) < MinContextXMLDedupRunes || len(text) > maxCodeBlockScanBytes {
 		return nil
@@ -1366,8 +1493,9 @@ func extractContextXMLBlocks(text string) []extractedContextXMLBlock {
 	}
 
 	type openXMLTag struct {
-		tag   string
-		start int
+		tag        string
+		start      int
+		attributed bool
 	}
 	var stack []openXMLTag
 	var blocks []extractedContextXMLBlock
@@ -1437,15 +1565,13 @@ func extractContextXMLBlocks(text string) []extractedContextXMLBlock {
 			continue
 		}
 
-		// Match exact opening tags.
-		if strings.HasPrefix(text[pos:], "<system-reminder>") {
-			stack = append(stack, openXMLTag{tag: "system-reminder", start: pos})
-			pos += len("<system-reminder>")
-			continue
-		}
-		if strings.HasPrefix(text[pos:], "<environment_context>") {
-			stack = append(stack, openXMLTag{tag: "environment_context", start: pos})
-			pos += len("<environment_context>")
+		// Match exact or attributed opening tags (track attributed opens on stack so nested
+		// attributed tags balance cleanly without prematurely closing an outer unattributed tag).
+		if openName, openLen, attributed, selfClosing, ok := matchContextXMLOpenTag(text[pos:]); ok {
+			if !selfClosing {
+				stack = append(stack, openXMLTag{tag: openName, start: pos, attributed: attributed})
+			}
+			pos += openLen
 			continue
 		}
 
@@ -1472,7 +1598,7 @@ func extractContextXMLBlocks(text string) []extractedContextXMLBlock {
 				continue
 			}
 			stack = stack[:len(stack)-1]
-			if len(stack) == 0 {
+			if len(stack) == 0 && !top.attributed {
 				rawSpan := text[top.start:closeEnd]
 				if !strings.Contains(rawSpan, "[Babel ") && !strings.Contains(rawSpan, "[babel-ref:") {
 					runeCount := utf8.RuneCountInString(rawSpan)
@@ -1751,8 +1877,49 @@ func (d *CodeBlockEpochDeduper) ResolveEpoch(ep int, skip, protectedAnchor []boo
 		}
 		isProtected := turn.ProtectedAnchor || (tIdx < len(protectedAnchor) && protectedAnchor[tIdx])
 		canFoldTurn := turn.Mutable && !isProtected
-		var unfolded []int
+
+		// Step A: Try XML context-tag folds first (outermost spans take precedence over
+		// nested code blocks inside the same XML wrapper).
+		var rawUnfoldedXML []int
+		for xIdx, xblk := range xmlBlks {
+			if canFoldTurn {
+				anchor, ok := matchExactContextXMLAnchor(xblk, turn, tIdx, d.turns, d.xmlAnchorsByHash[xblk.Hash])
+				if !ok {
+					anchor, ok = matchExactContextXMLAnchor(xblk, turn, tIdx, d.turns, tentativeXMLByHash[xblk.Hash])
+				}
+				if ok {
+					ptr := formatContextXMLBackRef(xblk)
+					origSpanBytes := xblk.EndOffset - xblk.StartOffset
+					if len(ptr) < origSpanBytes {
+						turnReplacements[tIdx] = append(turnReplacements[tIdx], pendingCodeReplacement{
+							blockIdx:      xIdx,
+							anchorTurnIdx: anchor.turnIdx,
+							startOffset:   xblk.StartOffset,
+							endOffset:     xblk.EndOffset,
+							pointer:       ptr,
+							fold: CodeBlockFold{
+								TurnIdx:       tIdx,
+								AnchorTurnIdx: anchor.turnIdx,
+								FilePath:      "<" + xblk.Tag + ">",
+								LineCount:     xblk.LineCount,
+								HashHex:       hex.EncodeToString(xblk.Hash[:4]),
+								Pointer:       ptr,
+								SavedBytes:    origSpanBytes - len(ptr),
+							},
+						})
+						continue
+					}
+				}
+			}
+			rawUnfoldedXML = append(rawUnfoldedXML, xIdx)
+		}
+
+		// Step B: Try code-block folds, skipping any code block already covered by an XML replacement.
+		var rawUnfolded []int
 		for bIdx, blk := range blks {
+			if hasOverlappingReplacement(turnReplacements[tIdx], blk.StartOffset, blk.EndOffset) {
+				continue
+			}
 			if canFoldTurn {
 				anchor, ok := findMatchingCodeAnchor(blk, turn, tIdx, d.turns, d.anchorsByHash, d.numberedAnchors)
 				if !ok {
@@ -1791,41 +1958,23 @@ func (d *CodeBlockEpochDeduper) ResolveEpoch(ep int, skip, protectedAnchor []boo
 					}
 				}
 			}
-			unfolded = append(unfolded, bIdx)
+			rawUnfolded = append(rawUnfolded, bIdx)
 		}
 
-		var unfoldedXML []int
-		for xIdx, xblk := range xmlBlks {
-			if canFoldTurn {
-				anchor, ok := matchExactContextXMLAnchor(xblk, turn, tIdx, d.turns, d.xmlAnchorsByHash[xblk.Hash])
-				if !ok {
-					anchor, ok = matchExactContextXMLAnchor(xblk, turn, tIdx, d.turns, tentativeXMLByHash[xblk.Hash])
-				}
-				if ok {
-					ptr := formatContextXMLBackRef(xblk)
-					origSpanBytes := xblk.EndOffset - xblk.StartOffset
-					if len(ptr) < origSpanBytes {
-						turnReplacements[tIdx] = append(turnReplacements[tIdx], pendingCodeReplacement{
-							blockIdx:      xIdx,
-							anchorTurnIdx: anchor.turnIdx,
-							startOffset:   xblk.StartOffset,
-							endOffset:     xblk.EndOffset,
-							pointer:       ptr,
-							fold: CodeBlockFold{
-								TurnIdx:       tIdx,
-								AnchorTurnIdx: anchor.turnIdx,
-								FilePath:      "<" + xblk.Tag + ">",
-								LineCount:     xblk.LineCount,
-								HashHex:       hex.EncodeToString(xblk.Hash[:4]),
-								Pointer:       ptr,
-								SavedBytes:    origSpanBytes - len(ptr),
-							},
-						})
-						continue
-					}
-				}
+		// Step C: Only register unfolded blocks that remain 100% verbatim (no overlapping
+		// replacement inside their span) so no downstream epoch can fold against a mutated block.
+		reps := turnReplacements[tIdx]
+		var unfolded []int
+		for _, bIdx := range rawUnfolded {
+			if !hasOverlappingReplacement(reps, blks[bIdx].StartOffset, blks[bIdx].EndOffset) {
+				unfolded = append(unfolded, bIdx)
 			}
-			unfoldedXML = append(unfoldedXML, xIdx)
+		}
+		var unfoldedXML []int
+		for _, xIdx := range rawUnfoldedXML {
+			if !hasOverlappingReplacement(reps, xmlBlks[xIdx].StartOffset, xmlBlks[xIdx].EndOffset) {
+				unfoldedXML = append(unfoldedXML, xIdx)
+			}
 		}
 
 		if len(unfolded) == 0 && len(unfoldedXML) == 0 {
@@ -2033,6 +2182,7 @@ func DeduplicateCodeBlocksAcrossTurns(turns []CodeBlockTurn, epochMode bool) Cod
 	usedAnchorBlock := make(map[[2]int]bool)
 	foldedXMLBlock := make(map[[2]int]bool)
 	usedXMLAnchorBlock := make(map[[2]int]bool)
+	existingRefProtected := findExistingBackRefProtectedTurns(turns)
 
 	recordFold := func(turnIdx, blockIdx int, victim ExtractedCodeBlock, anchor codeAnchorRef) bool {
 		ptr := FormatCodeBlockBackRef(victim, anchor.block, turns[anchor.turnIdx])
@@ -2102,6 +2252,20 @@ func DeduplicateCodeBlocksAcrossTurns(turns []CodeBlockTurn, epochMode bool) Cod
 				newerNumberedAnchors = append(newerNumberedAnchors, ref)
 			}
 		}
+		hasOverlappingUsedAnchor := func(turnIdx, start, end int) bool {
+			for bIdx, blk := range extracted[turnIdx] {
+				if usedAnchorBlock[[2]int{turnIdx, bIdx}] && spansOverlap(blk.StartOffset, blk.EndOffset, start, end) {
+					return true
+				}
+			}
+			for xIdx, xblk := range extractedXML[turnIdx] {
+				if usedXMLAnchorBlock[[2]int{turnIdx, xIdx}] && spansOverlap(xblk.StartOffset, xblk.EndOffset, start, end) {
+					return true
+				}
+			}
+			return false
+		}
+
 		for tIdx := len(turns) - 1; tIdx >= 0; tIdx-- {
 			turn := turns[tIdx]
 			blks := extracted[tIdx]
@@ -2109,17 +2273,9 @@ func DeduplicateCodeBlocksAcrossTurns(turns []CodeBlockTurn, epochMode bool) Cod
 			if turn.Skip || (len(blks) == 0 && len(xmlBlks) == 0) {
 				continue
 			}
-			canFoldTurn := turn.Mutable && !turn.ProtectedAnchor
-			for bIdx, blk := range blks {
-				if canFoldTurn {
-					if anchor, ok := findMatchingCodeAnchor(blk, turn, tIdx, turns, newerAnchorsByHash, newerNumberedAnchors); ok {
-						if recordFold(tIdx, bIdx, blk, anchor) {
-							continue
-						}
-					}
-				}
-				registerNewer(codeAnchorRef{turnIdx: tIdx, blockIdx: bIdx, block: blk})
-			}
+			canFoldTurn := turn.Mutable && !turn.ProtectedAnchor && !existingRefProtected[tIdx]
+			// Step A: XML blocks first (outermost spans win cleanly over nested code blocks).
+			var unfoldedXML []int
 			for xIdx, xblk := range xmlBlks {
 				if canFoldTurn {
 					if anchor, ok := matchExactContextXMLAnchor(xblk, turn, tIdx, turns, newerXMLAnchorsByHash[xblk.Hash]); ok {
@@ -2128,7 +2284,36 @@ func DeduplicateCodeBlocksAcrossTurns(turns []CodeBlockTurn, epochMode bool) Cod
 						}
 					}
 				}
-				newerXMLAnchorsByHash[xblk.Hash] = append(newerXMLAnchorsByHash[xblk.Hash], contextXMLAnchorRef{turnIdx: tIdx, blockIdx: xIdx, block: xblk})
+				unfoldedXML = append(unfoldedXML, xIdx)
+			}
+			// Step B: Code blocks, skipping any span already covered by an XML replacement.
+			var unfoldedCode []int
+			for bIdx, blk := range blks {
+				if hasOverlappingReplacement(turnReplacements[tIdx], blk.StartOffset, blk.EndOffset) {
+					continue
+				}
+				if canFoldTurn {
+					if anchor, ok := findMatchingCodeAnchor(blk, turn, tIdx, turns, newerAnchorsByHash, newerNumberedAnchors); ok {
+						if recordFold(tIdx, bIdx, blk, anchor) {
+							continue
+						}
+					}
+				}
+				unfoldedCode = append(unfoldedCode, bIdx)
+			}
+			// Step C: Register ONLY blocks whose spans stay 100% verbatim (no overlapping replacement).
+			reps := turnReplacements[tIdx]
+			for _, xIdx := range unfoldedXML {
+				xblk := xmlBlks[xIdx]
+				if !hasOverlappingReplacement(reps, xblk.StartOffset, xblk.EndOffset) {
+					newerXMLAnchorsByHash[xblk.Hash] = append(newerXMLAnchorsByHash[xblk.Hash], contextXMLAnchorRef{turnIdx: tIdx, blockIdx: xIdx, block: xblk})
+				}
+			}
+			for _, bIdx := range unfoldedCode {
+				blk := blks[bIdx]
+				if !hasOverlappingReplacement(reps, blk.StartOffset, blk.EndOffset) {
+					registerNewer(codeAnchorRef{turnIdx: tIdx, blockIdx: bIdx, block: blk})
+				}
 			}
 		}
 
@@ -2158,25 +2343,30 @@ func DeduplicateCodeBlocksAcrossTurns(turns []CodeBlockTurn, epochMode bool) Cod
 				}
 				continue
 			}
-			if !turn.Mutable || turn.ProtectedAnchor || (len(prefixAnchorsByHash) == 0 && len(prefixXMLAnchorsByHash) == 0) {
+			if !turn.Mutable || turn.ProtectedAnchor || existingRefProtected[tIdx] || (len(prefixAnchorsByHash) == 0 && len(prefixXMLAnchorsByHash) == 0) {
 				continue
 			}
-			for bIdx, blk := range blks {
-				key := [2]int{tIdx, bIdx}
-				if foldedBlock[key] || usedAnchorBlock[key] {
-					continue
-				}
-				if anchor, ok := findMatchingCodeAnchor(blk, turn, tIdx, turns, prefixAnchorsByHash, prefixNumberedAnchors); ok {
-					_ = recordFold(tIdx, bIdx, blk, anchor)
-				}
-			}
+			// Never fold an XML or code span that overlaps any locked anchor span or existing replacement.
 			for xIdx, xblk := range xmlBlks {
 				key := [2]int{tIdx, xIdx}
-				if foldedXMLBlock[key] || usedXMLAnchorBlock[key] {
+				if foldedXMLBlock[key] || usedXMLAnchorBlock[key] ||
+					hasOverlappingUsedAnchor(tIdx, xblk.StartOffset, xblk.EndOffset) ||
+					hasOverlappingReplacement(turnReplacements[tIdx], xblk.StartOffset, xblk.EndOffset) {
 					continue
 				}
 				if anchor, ok := matchExactContextXMLAnchor(xblk, turn, tIdx, turns, prefixXMLAnchorsByHash[xblk.Hash]); ok {
 					_ = recordXMLFold(tIdx, xIdx, xblk, anchor)
+				}
+			}
+			for bIdx, blk := range blks {
+				key := [2]int{tIdx, bIdx}
+				if foldedBlock[key] || usedAnchorBlock[key] ||
+					hasOverlappingUsedAnchor(tIdx, blk.StartOffset, blk.EndOffset) ||
+					hasOverlappingReplacement(turnReplacements[tIdx], blk.StartOffset, blk.EndOffset) {
+					continue
+				}
+				if anchor, ok := findMatchingCodeAnchor(blk, turn, tIdx, turns, prefixAnchorsByHash, prefixNumberedAnchors); ok {
+					_ = recordFold(tIdx, bIdx, blk, anchor)
 				}
 			}
 		}

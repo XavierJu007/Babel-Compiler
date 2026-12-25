@@ -55,7 +55,7 @@ const (
 )
 
 var (
-	distillDiagMarkerRE = regexp.MustCompile(`(?i)(?:error|fail(?:ed|ure)?|panic|fatal|warn(?:ing)?|exception|traceback|assertion|exit\s+code|status=|summary|total|passed|--- fail|^ok\t|✔|✖|CrashLoopBackOff|ImagePullBackOff|OOMKilled|Exited\s*\(|ERR_PNPM_)`)
+	distillDiagMarkerRE = regexp.MustCompile(`(?i)(?:error|fail(?:ed|ure)?|panic|fatal|warn(?:ing)?|exception|traceback|assertion|exit\s+(?:code|status)|status=|summary|total|passed|--- fail|^ok\t|✔|✖|CrashLoopBackOff|ImagePullBackOff|OOMKilled|Exited\s*\(|ERR_PNPM_)`)
 )
 
 func isRE2WordByte(b byte) bool {
@@ -923,6 +923,19 @@ func distillJSONWrappedString(v string, origRunes int, jsonNestDepth int) (strin
 	return v, false
 }
 
+func jsonStringHasFailureDiagnostic(s string) bool {
+	lower := strings.ToLower(s)
+	return strings.Contains(lower, "fail") ||
+		strings.Contains(lower, "error") ||
+		strings.Contains(lower, "panic:") ||
+		strings.Contains(lower, "fatal") ||
+		strings.Contains(lower, "exception") ||
+		strings.Contains(lower, "traceback") ||
+		strings.Contains(lower, "assertion") ||
+		strings.Contains(lower, "exit code") ||
+		strings.Contains(lower, "exit status")
+}
+
 func distillJSONValue(val any, depth int, inFoldedArray bool, foldDeep bool, jsonNestDepth int) (any, bool) {
 	if depth >= distillJSONMaxDepth {
 		if !foldDeep {
@@ -942,12 +955,26 @@ func distillJSONValue(val any, depth int, inFoldedArray bool, foldDeep bool, jso
 			if len(v) <= distillJSONMaxStringRunes {
 				return v, false
 			}
-			runes := []rune(v)
-			if len(runes) > distillJSONMaxStringRunes {
-				omitted := len(runes) - distillJSONKeepStringRunes
-				return fmt.Sprintf("%s... [%d chars omitted]", string(runes[:distillJSONKeepStringRunes]), omitted), true
+			trimmed := strings.TrimSpace(v)
+			if strings.HasPrefix(trimmed, "[Babel ") || strings.Contains(v, "... [Babel 已折叠中间 ") {
+				return v, false
 			}
-			return v, false
+			runes := []rune(v)
+			if len(runes) <= distillJSONMaxStringRunes {
+				return v, false
+			}
+			if len(runes) >= distillJSONWrappedStringMinRunes {
+				if distilled, ok := distillJSONWrappedString(v, len(runes), jsonNestDepth); ok {
+					return distilled, true
+				}
+			}
+			if jsonStringHasFailureDiagnostic(v) {
+				// Never blind head-truncate a string inside a folded array that contains
+				// failure/error diagnostics (e.g. mid-output FAIL/ERROR/Traceback).
+				return v, false
+			}
+			omitted := len(runes) - distillJSONKeepStringRunes
+			return fmt.Sprintf("%s... [%d chars omitted]", string(runes[:distillJSONKeepStringRunes]), omitted), true
 		}
 		if len(v) < distillJSONWrappedStringMinRunes {
 			return v, false
@@ -3097,6 +3124,53 @@ func distillLogOutputDeterministic(cleaned string, origRunes int) string {
 				if foldedAny {
 					return strings.Join(outLines, "\n")
 				}
+				// Never fall through to blind raw-rune mid-slicing when diagnostic lines exist:
+				// keep first line, last line, and every diagnostic line verbatim, folding contiguous
+				// non-diagnostic middle runs (>= 2 lines) or long non-diagnostic lines (> 300 runes);
+				// if nothing safe can be folded, fail closed and return intact.
+				keepLine := make([]bool, len(lines))
+				keepLine[0] = true
+				keepLine[len(lines)-1] = true
+				for i, ln := range lines {
+					if isPass4DiagnosticLine(ln) {
+						keepLine[i] = true
+					}
+				}
+				var keptOut []string
+				omittedMid := 0
+				for i := 0; i < len(lines); {
+					if keepLine[i] {
+						keptOut = append(keptOut, lines[i])
+						i++
+						continue
+					}
+					j := i
+					for j < len(lines) && !keepLine[j] {
+						j++
+					}
+					if j-i >= 2 {
+						keptOut = append(keptOut, fmt.Sprintf("... [Babel 已折叠中间 %d 行] ...", j-i))
+						omittedMid += j - i
+					} else {
+						keptOut = append(keptOut, lines[i:j]...)
+					}
+					i = j
+				}
+				if omittedMid > 0 {
+					return strings.Join(keptOut, "\n")
+				}
+				for i, ln := range lines {
+					lr := []rune(ln)
+					if len(lr) > 300 && !isPass4DiagnosticLine(ln) {
+						omitted := len(lr) - 200
+						outLines[i] = fmt.Sprintf("%s... [Babel 已折叠中间 %d 字] ...%s", string(lr[:120]), omitted, string(lr[len(lr)-80:]))
+						foldedAny = true
+					}
+				}
+				if foldedAny {
+					return strings.Join(outLines, "\n")
+				}
+				return ""
 			}
 		}
 		omitted := len(runes) - 1200
@@ -3160,15 +3234,16 @@ func distillLogOutputDeterministic(cleaned string, origRunes int) string {
 	}
 
 	// Pass 2e: Multi-line Rust/Clippy, ESLint stylish, Ruff, and Biome diagnostic blocks.
+	specializedFolded := 0
+	blockFolded := 0
 	if len(cur) >= 6 && (strings.Contains(cleaned, "--> ") || strings.Contains(cleaned, " error ") || strings.Contains(cleaned, " warning ") ||
 		strings.Contains(cleaned, " | ") || strings.Contains(cleaned, " │ ") || strings.Contains(cleaned, "lint/") || strings.Contains(cleaned, "= help:") || strings.Contains(cleaned, "━")) {
-		var blockFolded int
 		cur, blockFolded = distillCompilerBlocksLines(cur)
 		totalFolded += blockFolded
+		specializedFolded += blockFolded
 	}
 
 	// Pass 2f: kubectl describe / K8s YAML folding (managedFields, last-applied-configuration, Normal events).
-	specializedFolded := 0
 	if looksLikeK8sOutput(cleaned) {
 		var k8sFolded int
 		cur, k8sFolded = distillK8sLines(cur)
@@ -3197,7 +3272,7 @@ func distillLogOutputDeterministic(cleaned string, origRunes int) string {
 	cur, diagFolded = foldCompilerDiagsAndRepeats(cur)
 	totalFolded += diagFolded
 
-	if totalFolded > 0 && (len(cur) < 55 || (specializedFolded > 0 && len(cur) < 120)) {
+	if totalFolded > 0 && (len(cur) < 55 || blockFolded > 0 || (specializedFolded > 0 && len(cur) < 120)) {
 		header := fmt.Sprintf("[Babel 历史工具输出蒸馏：原 %d 行 / %d 字，已结构化折叠 %d 处重复诊断与栈帧]", len(lines), origRunes, totalFolded)
 		return header + "\n" + strings.Join(cur, "\n")
 	}
@@ -3338,8 +3413,15 @@ func isPass4DiagnosticLine(line string) bool {
 		return false
 	}
 	if strings.HasPrefix(trimmed, "● ") || strings.HasPrefix(trimmed, "❯ ") ||
+		strings.HasPrefix(trimmed, "× ") || strings.HasPrefix(trimmed, "✖ ") || strings.HasPrefix(trimmed, "! ") ||
 		strings.HasPrefix(trimmed, "Expected:") || strings.HasPrefix(trimmed, "Received:") ||
 		trimmed == "- Expected" || trimmed == "+ Received" {
+		return true
+	}
+	if _, isFmtB, ok := parseRuffHeaderLine(line); ok && !isFmtB {
+		return true
+	}
+	if _, _, _, ok := parseBiomeHeaderLine(line); ok {
 		return true
 	}
 	if len(trimmed) >= 12 && strings.HasPrefix(trimmed, "____") && strings.HasSuffix(trimmed, "____") {

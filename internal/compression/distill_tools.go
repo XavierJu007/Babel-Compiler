@@ -4185,13 +4185,12 @@ func distillSpecializedTestOrInfraLinesCore(lines []string, origRunes int, isTes
 			keep[i] = true
 		}
 		diagCount := 0
-		for i := headEnd; i < tailStart && diagCount < distillLogMaxDiagLines; i++ {
-			t := strings.TrimSpace(cur[i])
-			if strings.Contains(t, "[Babel folded") || strings.Contains(t, "[folded ") ||
-				strings.HasPrefix(t, "Plan:") || strings.HasPrefix(t, "Warning:") ||
-				strings.Contains(t, "forces replacement") || strings.Contains(t, "must be replaced") ||
-				strings.HasPrefix(t, "- ") || strings.HasPrefix(t, "~ ") ||
-				isPass4DiagnosticLine(cur[i]) {
+		for i := headEnd; i < tailStart; i++ {
+			if isUnconditionalInfraKeepLine(cur[i]) {
+				keep[i] = true
+				continue
+			}
+			if diagCount < distillLogMaxDiagLines && isPass4DiagnosticLine(cur[i]) {
 				keep[i] = true
 				diagCount++
 			}
@@ -4222,6 +4221,54 @@ func distillSpecializedTestOrInfraLinesCore(lines []string, origRunes int, isTes
 		}
 	}
 	return fmt.Sprintf("[Babel 历史工具输出蒸馏：%s 原 %d 行 / %d 字，已折叠 %d 处重复步骤与通过项]\n%s", label, len(lines), origRunes, totalFolded, strings.Join(cur, "\n"))
+}
+
+func isUnconditionalInfraKeepLine(line string) bool {
+	t := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+	if t == "" {
+		return false
+	}
+	if strings.Contains(t, "[Babel folded") || strings.Contains(t, "[folded ") {
+		return true
+	}
+	// Terraform / OpenTofu destroys, updates, replacements, warnings, errors, and Plan summary.
+	if strings.HasPrefix(t, "Plan:") ||
+		strings.HasPrefix(t, "Warning:") ||
+		strings.HasPrefix(t, "Error:") ||
+		strings.HasPrefix(t, "│ Error:") ||
+		strings.HasPrefix(t, "│ Warning:") ||
+		strings.HasPrefix(t, "-/+ ") ||
+		strings.HasPrefix(t, "+/- ") ||
+		strings.HasPrefix(t, "- ") ||
+		strings.HasPrefix(t, "~ ") {
+		return true
+	}
+	lower := strings.ToLower(t)
+	if strings.Contains(lower, "forces replacement") ||
+		strings.Contains(lower, "must be replaced") ||
+		strings.Contains(lower, "will be destroyed") ||
+		strings.Contains(lower, "exit status") ||
+		strings.Contains(lower, "exit code") {
+		return true
+	}
+	// BuildKit step headers (#N [...]), DONE summaries (#N DONE ...), errors/warnings,
+	// image exports, and timed error/summary body lines.
+	if sid, kind, ok := parseBuildKitStepLine(line); ok {
+		if kind == 2 || kind == 3 {
+			return true
+		}
+		rest := strings.TrimSpace(t[1+len(sid):])
+		if strings.HasPrefix(rest, "DONE ") || strings.HasPrefix(rest, "[") {
+			return true
+		}
+		if _, _, body, okBody := parseBuildKitTimedBodyLine(line); okBody && isBuildKitErrorOrSummaryBody(body) {
+			return true
+		}
+	}
+	if hasFoldStopPrefixCI(t) {
+		return true
+	}
+	return false
 }
 
 func looksLikePureNDJSON(cleaned string) bool {

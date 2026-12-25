@@ -885,3 +885,271 @@ func TestWave61ContextXMLCrossTurnDedup(t *testing.T) {
 		}
 	})
 }
+
+func TestWave61Verifier34Regressions(t *testing.T) {
+	t.Run("json_7line_sub600_per_line_preserves_mid_fail", func(t *testing.T) {
+		okLine := "ok " + strings.Repeat("healthy_check_", 29) // ~409 runes (<600)
+		stdout := strings.Join([]string{
+			okLine + "1",
+			okLine + "2",
+			okLine + "3",
+			"FAIL TargetTest: boom",
+			okLine + "4",
+			okLine + "5",
+			okLine + "6",
+		}, "\n")
+		rawBytes, _ := json.Marshal(map[string]any{
+			"exit_code": 1,
+			"stdout":    stdout,
+			"stderr":    "",
+		})
+		raw := string(rawBytes)
+		out, _, _, changed := DistillToolResultDeterministic(raw, "epoch", nil)
+		if !json.Valid([]byte(out)) {
+			t.Fatalf("output is not valid JSON:\n%s", out)
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+			t.Fatalf("unmarshal failed: %v", err)
+		}
+		gotStdout, _ := parsed["stdout"].(string)
+		if !strings.Contains(gotStdout, "FAIL TargetTest: boom") {
+			t.Fatalf("7-line JSON stdout dropped FAIL TargetTest: boom (changed=%v):\n%s", changed, gotStdout)
+		}
+		if changed {
+			assertDistillIdempotent(t, "json_7line_sub600_fail", out, "epoch")
+		}
+	})
+
+	t.Run("json_folded_array_item_preserves_mid_fail_stdout", func(t *testing.T) {
+		var stdout strings.Builder
+		for i := 1; i <= 30; i++ {
+			fmt.Fprintf(&stdout, "PASS TestArrayCaseA_%02d ok in 0.01s\n", i)
+		}
+		stdout.WriteString("FAIL TargetArrayTest: boom\n")
+		for i := 1; i <= 30; i++ {
+			fmt.Fprintf(&stdout, "PASS TestArrayCaseZ_%02d ok in 0.01s\n", i)
+		}
+		items := []any{
+			map[string]any{"id": 0, "exit_code": 1, "stdout": stdout.String()},
+			map[string]any{"id": 1, "exit_code": 0, "stdout": "ok"},
+			map[string]any{"id": 2, "exit_code": 0, "stdout": "ok"},
+			map[string]any{"id": 3, "exit_code": 0, "stdout": "ok"},
+			map[string]any{"id": 4, "exit_code": 0, "stdout": "ok"},
+			map[string]any{"id": 5, "exit_code": 0, "stdout": "ok"},
+		}
+		rawBytes, _ := json.Marshal(items)
+		out, origTok, compTok, changed := DistillToolResultDeterministic(string(rawBytes), "epoch", nil)
+		if !changed || compTok >= origTok || !json.Valid([]byte(out)) {
+			t.Fatalf("expected folded-array JSON distillation: changed=%v %d->%d valid=%v", changed, origTok, compTok, json.Valid([]byte(out)))
+		}
+		if !strings.Contains(out, "FAIL TargetArrayTest: boom") {
+			t.Fatalf("folded JSON array item truncated away mid-output failure:\n%s", out)
+		}
+		assertDistillIdempotent(t, "json_folded_array_mid_fail", out, "epoch")
+	})
+
+	t.Run("ruff_60_diagnostics_and_biome_30_diagnostics_preserve_every_location", func(t *testing.T) {
+		var ruff strings.Builder
+		for i := 1; i <= 60; i++ {
+			fmt.Fprintf(&ruff, "src/mod/f_%02d.py:%d:8: F401 [*] `u%02d` imported but unused\n", i, i*3, i)
+			ruff.WriteString("  |\n")
+			fmt.Fprintf(&ruff, "%d | import u%02d\n", i*3, i)
+			ruff.WriteString("  |        ^^^\n  |\n  = help: Remove unused import\n\n")
+		}
+		ruff.WriteString("Found 60 errors.\n")
+		rOut, rOrig, rComp, rCh := DistillToolResultDeterministic(ruff.String(), "epoch", nil)
+		if !rCh || rComp >= rOrig {
+			t.Fatalf("expected 60-diagnostic ruff distillation: ch=%v %d->%d", rCh, rOrig, rComp)
+		}
+		if strings.Contains(rOut, "... [omitted ") {
+			t.Fatalf("Pass 4 omitted Ruff diagnostics:\n%s", rOut)
+		}
+		for i := 1; i <= 60; i++ {
+			loc := fmt.Sprintf("src/mod/f_%02d.py:%d:8:", i, i*3)
+			if !strings.Contains(rOut, loc) {
+				t.Fatalf("60-diagnostic ruff dropped %q:\n%s", loc, rOut)
+			}
+		}
+		assertDistillIdempotent(t, "ruff_60_diags", rOut, "epoch")
+
+		var biome strings.Builder
+		bar := strings.Repeat("━", 40)
+		for i := 1; i <= 30; i++ {
+			fmt.Fprintf(&biome, "src/ui/View%02d.tsx:%d:5 lint/style/useConst  FIXABLE  %s\n\n", i, i+10, bar)
+			fmt.Fprintf(&biome, "  ! Variable v%02d is never reassigned.\n\n", i)
+			fmt.Fprintf(&biome, "  > %d │   let v%02d = 1;\n", i+10, i)
+			biome.WriteString("       │       ^^^\n\n  i Safe fix: Use const.\n\n")
+			fmt.Fprintf(&biome, "    %d    │ -   let v%02d = 1;\n       %d │ +   const v%02d = 1;\n\n", i+10, i, i+10, i)
+		}
+		biome.WriteString("Checked 60 files in 22ms.\nFound 30 errors.\n")
+		bOut, bOrig, bComp, bCh := DistillToolResultDeterministic(biome.String(), "epoch", nil)
+		if !bCh || bComp >= bOrig {
+			t.Fatalf("expected 30-diagnostic biome distillation: ch=%v %d->%d", bCh, bOrig, bComp)
+		}
+		if strings.Contains(bOut, "... [omitted ") {
+			t.Fatalf("Pass 4 omitted Biome diagnostics:\n%s", bOut)
+		}
+		for i := 1; i <= 30; i++ {
+			loc := fmt.Sprintf("src/ui/View%02d.tsx:%d:5", i, i+10)
+			if !strings.Contains(bOut, loc) {
+				t.Fatalf("30-diagnostic biome dropped %q:\n%s", loc, bOut)
+			}
+		}
+		assertDistillIdempotent(t, "biome_30_diags", bOut, "epoch")
+	})
+
+	t.Run("buildkit_and_terraform_unconditional_preservation_under_fallback", func(t *testing.T) {
+		// BuildKit fallback: 6 cached steps + many small interleaved non-cached step lines + critical DONE & exit status 2.
+		var bk strings.Builder
+		for s := 1; s <= 6; s++ {
+			fmt.Fprintf(&bk, "#%d [stage %d/30] COPY f%02d .\n#%d CACHED\n", s, s, s, s)
+		}
+		for s := 10; s <= 40; s++ {
+			fmt.Fprintf(&bk, "#%d [stage %d/40] RUN step_%02d\n", s, s, s)
+			fmt.Fprintf(&bk, "#%d 0.100 custom_line_alpha_%02d\n", s, s)
+			fmt.Fprintf(&bk, "#%d 0.200 custom_line_beta_%02d\n", s, s)
+			if s == 20 {
+				bk.WriteString("#20 0.300 process terminated with exit status 2\n")
+				bk.WriteString("#20 DONE 0.20s\n")
+			}
+			fmt.Fprintf(&bk, "#%d 0.400 custom_line_gamma_%02d\n", s, s)
+		}
+		bkOut, _, _, bkCh := DistillToolResultDeterministic(bk.String(), "aggressive", nil)
+		if !bkCh {
+			t.Fatalf("expected BuildKit fallback distillation")
+		}
+		for _, want := range []string{
+			"#20 [stage 20/40] RUN step_20",
+			"#20 0.300 process terminated with exit status 2",
+			"#20 DONE 0.20s",
+		} {
+			if !strings.Contains(bkOut, want) {
+				t.Fatalf("BuildKit fallback dropped %q:\n%s", want, bkOut)
+			}
+		}
+		assertDistillIdempotent(t, "buildkit_fallback_unconditional", bkOut, "aggressive")
+
+		// Terraform fallback: >60 -/~ lines + destroy + forces replacement + Warning + Plan.
+		var tf strings.Builder
+		for i := 1; i <= 8; i++ {
+			fmt.Fprintf(&tf, "aws_s3_bucket.b%02d: Refreshing state... [id=b-%02d]\n", i, i)
+		}
+		tf.WriteString("Terraform will perform the following actions:\n\n")
+		tf.WriteString("  # aws_s3_bucket.old will be destroyed\n")
+		tf.WriteString("  - resource \"aws_s3_bucket\" \"old\" {\n")
+		for i := 1; i <= 65; i++ {
+			fmt.Fprintf(&tf, "      - removed_attr_%02d = \"val_%02d\" -> null\n", i, i)
+		}
+		tf.WriteString("    }\n\n")
+		tf.WriteString("  # aws_db_instance.main must be replaced\n")
+		tf.WriteString("-/+ resource \"aws_db_instance\" \"main\" {\n")
+		tf.WriteString("      ~ engine_version = \"15.4\" -> \"16.1\" # forces replacement\n")
+		for i := 1; i <= 25; i++ {
+			fmt.Fprintf(&tf, "      + plain_prop_%02d = \"concrete_%02d\"\n", i, i)
+		}
+		tf.WriteString("    }\n\n")
+		tf.WriteString("Warning: Deprecated provider setting in prod\n")
+		tf.WriteString("Plan: 1 to add, 0 to change, 2 to destroy.\n")
+		tfOut, _, _, _ := DistillToolResultWithOptions(tf.String(), nil, DistillOptions{Mode: "any", MinRunes: -1})
+		for _, want := range []string{
+			"# aws_s3_bucket.old will be destroyed",
+			"# aws_db_instance.main must be replaced",
+			"-/+ resource \"aws_db_instance\" \"main\"",
+			`~ engine_version = "15.4" -> "16.1" # forces replacement`,
+			"Warning: Deprecated provider setting in prod",
+			"Plan: 1 to add, 0 to change, 2 to destroy.",
+		} {
+			if !strings.Contains(tfOut, want) {
+				t.Fatalf("Terraform fallback dropped %q:\n%s", want, tfOut)
+			}
+		}
+		assertDistillIdempotent(t, "terraform_fallback_unconditional", tfOut, "any")
+	})
+
+	t.Run("xml_dedup_no_dangling_code_anchor_no_zero_verbatim_and_nested_attributed_tags", func(t *testing.T) {
+		codeLines := makeSampleGoLines("NestedAnchor", 10)
+		fencedCode := "```go\n" + strings.Join(codeLines, "\n") + "\n```"
+		reminderWrappingCode := "<system-reminder>\n" +
+			"Important repository policy reminder header that exceeds two hundred runes when paired with this code snippet:\n" +
+			fencedCode + "\n</system-reminder>"
+
+		// 1. Non-epoch dangling code-block anchor repro:
+		// Turn 0: ImmutableAnchorOnly R1(CODE_A), Turn 1: Mutable CODE_A, Turn 2: Mutable R1(CODE_A).
+		nonEpochTurns := []CodeBlockTurn{
+			{Text: "Prefix\n" + reminderWrappingCode, TurnIndex: 1, SlotGroup: 1, Mutable: false, ImmutableAnchorOnly: true},
+			{Text: "Middle\n" + fencedCode, TurnIndex: 2, SlotGroup: 2, Mutable: true},
+			{Text: "Latest\n" + reminderWrappingCode, TurnIndex: 3, SlotGroup: 3, Mutable: true},
+		}
+		resNE := DeduplicateCodeBlocksAcrossTurns(nonEpochTurns, false)
+		finalNE := make([]string, len(nonEpochTurns))
+		for i, tr := range nonEpochTurns {
+			if rw, ok := resNE.Rewritten[i]; ok {
+				finalNE[i] = rw
+			} else {
+				finalNE[i] = tr.Text
+			}
+		}
+		// If Turn 1 points to "turn 3", Turn 2 (TurnIndex 3) MUST still contain fencedCode verbatim!
+		if strings.Contains(finalNE[1], "shown verbatim in turn 3") && !strings.Contains(finalNE[2], fencedCode) {
+			t.Fatalf("dangling back-reference: turn 1 points to turn 3, but turn 2 deleted fencedCode:\nturn1=%s\nturn2=%s", finalNE[1], finalNE[2])
+		}
+		// Idempotent on second pass.
+		neTurns2 := append([]CodeBlockTurn(nil), nonEpochTurns...)
+		for i := range neTurns2 {
+			neTurns2[i].Text = finalNE[i]
+		}
+		if resNE2 := DeduplicateCodeBlocksAcrossTurns(neTurns2, false); len(resNE2.Rewritten) != 0 {
+			t.Fatalf("non-epoch nested anchor case not idempotent: %v", resNE2.Rewritten)
+		}
+
+		// 2. Epoch mode zero-verbatim-copy repro:
+		// Turn 0 (Epoch 1): R1(CODE_A), Turn 1 (Epoch 1): CODE_A, Turn 2 (Epoch 2): R1(CODE_A).
+		epochTurns := []CodeBlockTurn{
+			{Text: "Ep1T0\n" + reminderWrappingCode, TurnIndex: 1, SlotGroup: 1, Mutable: true, Epoch: 1},
+			{Text: "Ep1T1\n" + fencedCode, TurnIndex: 2, SlotGroup: 2, Mutable: true, Epoch: 1},
+			{Text: "Ep2T2\n" + reminderWrappingCode, TurnIndex: 3, SlotGroup: 3, Mutable: true, Epoch: 2},
+			{Text: "Recent\nplain text", TurnIndex: 4, SlotGroup: 4, Mutable: false, Epoch: 0},
+		}
+		resEp := DeduplicateCodeBlocksAcrossTurns(epochTurns, true)
+		finalEp := make([]string, len(epochTurns))
+		for i, tr := range epochTurns {
+			if rw, ok := resEp.Rewritten[i]; ok {
+				finalEp[i] = rw
+			} else {
+				finalEp[i] = tr.Text
+			}
+		}
+		// Never fold R1 into a backref unless another turn still retains complete verbatim R1!
+		if strings.Contains(finalEp[2], "[Babel deduplicated identical <system-reminder>") &&
+			!strings.Contains(finalEp[0], reminderWrappingCode) {
+			t.Fatalf("epoch mode folded R1 in turn 2 leaving zero verbatim copies of R1:\nturn0=%s\nturn2=%s", finalEp[0], finalEp[2])
+		}
+		// Verify fencedCode survives verbatim in Turn 1 (anchor for folded code blocks).
+		if !strings.Contains(finalEp[1], fencedCode) {
+			t.Fatalf("expected fencedCode verbatim in Turn 1:\n%s", finalEp[1])
+		}
+
+		// 3. Nested attributed XML tag repro:
+		nestedAttr := "<system-reminder>outer prefix " + strings.Repeat("a", 120) +
+			`<system-reminder id="nested-1">inner body ` + strings.Repeat("b", 120) + `</system-reminder>` +
+			" outer tail</system-reminder>"
+		blks := extractContextXMLBlocks("Head\n" + nestedAttr + "\nTail")
+		if len(blks) != 1 || blks[0].NormalizedBody != nestedAttr {
+			t.Fatalf("nested attributed XML tag split outer block: got %d blocks: %+v", len(blks), blks)
+		}
+		resAttr := DeduplicateCodeBlocksAcrossTurns([]CodeBlockTurn{
+			{Text: "T1\n" + nestedAttr + "\nEnd1", TurnIndex: 1, SlotGroup: 1, Mutable: true},
+			{Text: "T2\n" + nestedAttr + "\nEnd2", TurnIndex: 2, SlotGroup: 2, Mutable: false},
+		}, false)
+		rwAttr, ok := resAttr.Rewritten[0]
+		if !ok || strings.Contains(rwAttr, "</system-reminder>") || strings.Contains(rwAttr, "outer tail") {
+			t.Fatalf("nested attributed XML tag left dangling tail/closing tag: ok=%v rw=%q", ok, rwAttr)
+		}
+		// Top-level attributed tag must be skipped cleanly.
+		topAttr := `<system-reminder id="top-1">` + strings.Repeat("x", 250) + `</system-reminder>`
+		if got := extractContextXMLBlocks(topAttr); len(got) != 0 {
+			t.Fatalf("expected top-level attributed tag skipped, got %+v", got)
+		}
+	})
+}
