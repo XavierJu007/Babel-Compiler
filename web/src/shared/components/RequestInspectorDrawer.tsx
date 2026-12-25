@@ -192,6 +192,44 @@ function formatStageMethodLabel(method?: string): string {
   return formatStrategyLabel(method);
 }
 
+function formatTranslatedProtocolLabel(raw: string, sourceProtocol?: string): string {
+  const normalized = raw.trim().replace(/\s*->\s*/g, '→');
+  if (!normalized) return '';
+  if (normalized.includes('→')) {
+    return `跨协议 ${normalized}`;
+  }
+  const src = String(sourceProtocol || '').trim();
+  if (src && src.toLowerCase() !== normalized.toLowerCase()) {
+    return `跨协议 ${src}→${normalized}`;
+  }
+  return `跨协议 ${normalized}`;
+}
+
+function formatTierRoutedLabel(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const lower = trimmed.toLowerCase();
+  if (lower === 'true' || lower === '1' || lower === 'fast' || lower === 'fast_tier') {
+    return '快模型分流';
+  }
+  return `快模型分流 · ${trimmed}`;
+}
+
+function formatGuardAlertLabel(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  switch (trimmed.toLowerCase()) {
+    case 'loop_detected':
+      return '护栏告警 · 死循环 (loop_detected)';
+    case 'hourly_budget':
+      return '护栏告警 · 小时预算 (hourly_budget)';
+    case 'daily_budget':
+      return '护栏告警 · 日预算 (daily_budget)';
+    default:
+      return `护栏告警 · ${trimmed}`;
+  }
+}
+
 function formatFinalDisposition(disposition?: string): { label: string; tone: StatusTone } | null {
   switch (String(disposition || '').toLowerCase()) {
     case 'adopted_after_repair':
@@ -821,6 +859,24 @@ export default function RequestInspectorDrawer({
     return 0;
   }, [effectiveRecord?.upstream_failovers, siblings]);
 
+  const translatedProtocol = useMemo(() => {
+    const direct = effectiveRecord?.translated_protocol?.trim();
+    if (direct) return direct;
+    return siblings.find((s) => Boolean(s.translated_protocol?.trim()))?.translated_protocol?.trim() || '';
+  }, [effectiveRecord?.translated_protocol, siblings]);
+
+  const tierRouted = useMemo(() => {
+    const direct = effectiveRecord?.tier_routed?.trim();
+    if (direct) return direct;
+    return siblings.find((s) => Boolean(s.tier_routed?.trim()))?.tier_routed?.trim() || '';
+  }, [effectiveRecord?.tier_routed, siblings]);
+
+  const guardAlert = useMemo(() => {
+    const direct = effectiveRecord?.guard_alert?.trim();
+    if (direct) return direct;
+    return siblings.find((s) => Boolean(s.guard_alert?.trim()))?.guard_alert?.trim() || '';
+  }, [effectiveRecord?.guard_alert, siblings]);
+
   const hasRealStages = useMemo(
     () => Boolean(requestStages && requestStages.length > 0),
     [requestStages],
@@ -953,6 +1009,9 @@ export default function RequestInspectorDrawer({
           upstream_status: effectiveRecord.upstream_status ?? null,
           ...(upstreamRoute ? { upstream_route: upstreamRoute } : {}),
           ...(upstreamFailovers > 0 ? { upstream_failovers: upstreamFailovers } : {}),
+          ...(translatedProtocol ? { translated_protocol: translatedProtocol } : {}),
+          ...(tierRouted ? { tier_routed: tierRouted } : {}),
+          ...(guardAlert ? { guard_alert: guardAlert } : {}),
           elapsed_ms: effectiveRecord.elapsed_ms ?? null,
           ratio: effectiveRecord.ratio || '',
           metering,
@@ -1055,6 +1114,30 @@ export default function RequestInspectorDrawer({
                     data-testid="inspector-upstream-failovers"
                     tone="warn"
                     label={`故障切换 ×${upstreamFailovers}`}
+                  />
+                )}
+                {translatedProtocol && (
+                  <StatusTag
+                    data-testid="inspector-translated-protocol"
+                    tone="cache"
+                    label={formatTranslatedProtocolLabel(translatedProtocol, effectiveRecord?.protocol)}
+                    className="max-w-full min-w-0 break-all"
+                  />
+                )}
+                {tierRouted && (
+                  <StatusTag
+                    data-testid="inspector-tier-routed"
+                    tone="local"
+                    label={formatTierRoutedLabel(tierRouted)}
+                    className="max-w-full min-w-0 break-all"
+                  />
+                )}
+                {guardAlert && (
+                  <StatusTag
+                    data-testid="inspector-guard-alert"
+                    tone="warn"
+                    label={formatGuardAlertLabel(guardAlert)}
+                    className="max-w-full min-w-0 break-all"
                   />
                 )}
               </div>

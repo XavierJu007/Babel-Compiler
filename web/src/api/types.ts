@@ -137,8 +137,11 @@ export interface StrategyPresetOption {
   policy?: Partial<ProxySpeedSummary>;
 }
 
+export type TargetProtocol = '' | 'openai' | 'anthropic' | 'gemini';
+
 export interface SafeUpstreamRouteTarget {
   url: string;
+  target_protocol?: TargetProtocol;
   model_rewrite?: string;
   api_key_configured?: boolean;
   api_key_masked?: string;
@@ -158,6 +161,7 @@ export interface SafeUpstreamRoute {
 
 export interface UpstreamRouteTargetInput {
   url: string;
+  target_protocol?: TargetProtocol;
   api_key?: string;
   keep_existing_api_key?: boolean;
   clear_api_key?: boolean;
@@ -183,6 +187,7 @@ export interface RouteTestRequest {
 
 export interface RouteTestCandidate {
   url: string;
+  target_protocol?: TargetProtocol;
   model_rewrite?: string;
   auth_mode: 'client_passthrough' | 'route_env' | 'route_inline' | string;
   role: 'primary' | 'fallback' | string;
@@ -193,6 +198,52 @@ export interface RouteTestResponse {
   route_id?: string;
   route_name: string;
   candidates: RouteTestCandidate[];
+}
+
+export interface GuardrailConfig {
+  loop_detection_enabled: boolean;
+  loop_threshold?: number;
+  loop_window_seconds?: number;
+  loop_hard_stop?: boolean;
+  hourly_budget_usd?: number;
+  daily_budget_usd?: number;
+  budget_hard_stop?: boolean;
+}
+
+export interface TierRoutingConfig {
+  enabled: boolean;
+  fast_model?: string;
+  fast_upstream_url?: string;
+  max_prompt_tokens?: number;
+  skip_if_tools_used?: boolean;
+}
+
+export interface GuardrailAlert {
+  id: string;
+  timestamp: string;
+  kind: 'loop_detected' | 'hourly_budget' | 'daily_budget' | string;
+  severity: 'warn' | 'blocked' | string;
+  protocol?: string;
+  model?: string;
+  detail: string;
+  repeat_count?: number;
+  spend_usd?: number;
+  limit_usd?: number;
+}
+
+export interface GuardrailStatusResponse {
+  guardrails: GuardrailConfig;
+  tier_routing: TierRoutingConfig;
+  hourly_spend_usd: number;
+  daily_spend_usd: number;
+  alerts_total: number;
+  recent_alerts: GuardrailAlert[];
+}
+
+export interface GuardrailUpdateRequest {
+  guardrails?: GuardrailConfig;
+  tier_routing?: TierRoutingConfig;
+  action?: 'reset_alerts';
 }
 
 export type MCPDynamicMode = 'off' | 'monotonic' | 'per_turn';
@@ -936,6 +987,9 @@ export interface ProxyLog {
   upstream_status?: number;
   upstream_route?: string;
   upstream_failovers?: number;
+  translated_protocol?: string;
+  tier_routed?: string;
+  guard_alert?: string;
   mcp_filtered_tools?: number;
   upstream_cached_tokens?: number;
   upstream_cache_creation_tokens?: number;
@@ -1148,6 +1202,9 @@ export interface AuditHistoryEntry {
   upstream_status?: number;
   upstream_route?: string;
   upstream_failovers?: number;
+  translated_protocol?: string;
+  tier_routed?: string;
+  guard_alert?: string;
   mcp_filtered_tools?: number;
   elapsed_ms?: number;
   cache_hit?: boolean;

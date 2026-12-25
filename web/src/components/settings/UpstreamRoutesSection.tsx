@@ -12,9 +12,10 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiClient } from '../../api/client';
-import type { RouteTestResponse } from '../../api/types';
+import type { RouteTestResponse, TargetProtocol } from '../../api/types';
 import {
   createEmptyRouteTargetDraft,
+  normalizeTargetProtocol,
   routeDraftToInput,
   type UpstreamRouteDraft,
   type UpstreamRouteTargetDraft,
@@ -44,6 +45,26 @@ const TEST_PROTOCOL_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'responses', label: 'responses' },
   { value: 'gemini', label: 'gemini' },
 ];
+
+const TARGET_PROTOCOL_OPTIONS: Array<{ value: TargetProtocol; label: string }> = [
+  { value: '', label: '同协议直通（默认）' },
+  { value: 'openai', label: 'OpenAI Chat' },
+  { value: 'anthropic', label: 'Anthropic Messages' },
+  { value: 'gemini', label: 'Gemini' },
+];
+
+function formatTargetProtocolName(proto?: string): string {
+  switch (normalizeTargetProtocol(proto)) {
+    case 'openai':
+      return 'OpenAI';
+    case 'anthropic':
+      return 'Anthropic';
+    case 'gemini':
+      return 'Gemini';
+    default:
+      return '';
+  }
+}
 
 const KEY_POLICY_NOTE =
   '留空透传客户端自带 Key；Web 仅保存脱敏明文 Key，如需新建 env:VAR 环境变量引用请使用 CLI（babel route add --api-key env:VAR），绝不借用编译模型 Key';
@@ -307,11 +328,13 @@ export default function UpstreamRoutesSection({
       primary: {
         ...editorDraft.primary,
         url: primaryUrl,
+        targetProtocol: normalizeTargetProtocol(editorDraft.primary.targetProtocol),
         modelRewrite: editorDraft.primary.modelRewrite.trim(),
       },
       fallbacks: editorDraft.fallbacks.map((fb) => ({
         ...fb,
         url: fb.url.trim(),
+        targetProtocol: normalizeTargetProtocol(fb.targetProtocol),
         modelRewrite: fb.modelRewrite.trim(),
       })),
     };
@@ -398,101 +421,125 @@ export default function UpstreamRoutesSection({
           data-testid="upstream-routes-list"
           className="divide-y divide-[var(--border-subtle)] border-t border-[var(--border-subtle)]"
         >
-          {routes.map((route, idx) => (
-            <div
-              key={route.id || `${route.name}-${idx}`}
-              data-testid="upstream-route-row"
-              data-route-id={route.id}
-              className="flex flex-col gap-2 py-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4"
-            >
-              <div className="min-w-0 flex-1 space-y-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <label className="inline-flex items-center gap-1.5 text-xs text-[var(--text-primary)]">
-                    <input
-                      type="checkbox"
-                      aria-label={`启用路由 ${route.name || route.id}`}
-                      disabled={isSubmitting}
-                      checked={route.enabled}
-                      onChange={() => handleToggleRouteEnabled(idx)}
-                      className="h-4 w-4 accent-[var(--accent-primary)]"
-                    />
-                    <span
-                      className={`font-semibold ${
-                        route.enabled ? 'text-[var(--text-primary)]' : 'text-[var(--text-muted)] line-through'
-                      }`}
-                    >
-                      {route.name || route.id}
+          {routes.map((route, idx) => {
+            const primaryTargetProto = formatTargetProtocolName(route.primary.targetProtocol);
+            const fallbackTargetProtos = Array.from(
+              new Set(
+                route.fallbacks
+                  .map((fb) => formatTargetProtocolName(fb.targetProtocol))
+                  .filter(Boolean),
+              ),
+            );
+            return (
+              <div
+                key={route.id || `${route.name}-${idx}`}
+                data-testid="upstream-route-row"
+                data-route-id={route.id}
+                className="flex flex-col gap-2 py-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4"
+              >
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="inline-flex items-center gap-1.5 text-xs text-[var(--text-primary)]">
+                      <input
+                        type="checkbox"
+                        aria-label={`启用路由 ${route.name || route.id}`}
+                        disabled={isSubmitting}
+                        checked={route.enabled}
+                        onChange={() => handleToggleRouteEnabled(idx)}
+                        className="h-4 w-4 accent-[var(--accent-primary)]"
+                      />
+                      <span
+                        className={`font-semibold ${
+                          route.enabled ? 'text-[var(--text-primary)]' : 'text-[var(--text-muted)] line-through'
+                        }`}
+                      >
+                        {route.name || route.id}
+                      </span>
+                    </label>
+                    <code className="font-mono text-xs text-[var(--accent-cyan)]">
+                      {route.protocol} · {route.modelPattern}
+                    </code>
+                    {primaryTargetProto && (
+                      <StatusTag
+                        data-testid="route-primary-target-protocol"
+                        tone="info"
+                        label={`跨协议 → ${primaryTargetProto}`}
+                      />
+                    )}
+                    {fallbackTargetProtos.length > 0 && (
+                      <StatusTag
+                        data-testid="route-fallback-target-protocol"
+                        tone="cache"
+                        label={`备线跨协议 → ${fallbackTargetProtos.join(' / ')}`}
+                      />
+                    )}
+                    <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
+                      {route.fallbacks.length > 0 ? `备线 ${route.fallbacks.length} 条` : '无备线'}
                     </span>
-                  </label>
-                  <code className="font-mono text-xs text-[var(--accent-cyan)]">
-                    {route.protocol} · {route.modelPattern}
-                  </code>
-                  <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
-                    {route.fallbacks.length > 0 ? `备线 ${route.fallbacks.length} 条` : '无备线'}
-                  </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 pl-5 font-mono text-xs">
+                    <span className="min-w-0 break-all text-[var(--text-secondary)]">
+                      {route.primary.url}
+                    </span>
+                    {route.primary.modelRewrite && (
+                      <span className="min-w-0 break-all text-[var(--accent-fg)]">
+                        → {route.primary.modelRewrite}
+                      </span>
+                    )}
+                    <span className="text-[var(--text-muted)]">
+                      · {formatTargetAuthSummary(route.primary)}
+                    </span>
+                  </div>
                 </div>
 
-                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 pl-5 font-mono text-xs">
-                  <span className="min-w-0 break-all text-[var(--text-secondary)]">
-                    {route.primary.url}
-                  </span>
-                  {route.primary.modelRewrite && (
-                    <span className="min-w-0 break-all text-[var(--accent-fg)]">
-                      → {route.primary.modelRewrite}
-                    </span>
+                <div className="flex shrink-0 flex-wrap items-center gap-1 pl-5 sm:pl-0">
+                  {routes.length > 1 && (
+                    <>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={isSubmitting || idx === 0}
+                        onClick={() => handleMoveRoute(idx, -1)}
+                        aria-label={`上移路由 ${route.name || route.id}`}
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={isSubmitting || idx === routes.length - 1}
+                        onClick={() => handleMoveRoute(idx, 1)}
+                        aria-label={`下移路由 ${route.name || route.id}`}
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+                      </Button>
+                    </>
                   )}
-                  <span className="text-[var(--text-muted)]">
-                    · {formatTargetAuthSummary(route.primary)}
-                  </span>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={isSubmitting}
+                    onClick={() => handleStartEdit(idx)}
+                    aria-label={`编辑路由 ${route.name || route.id}`}
+                  >
+                    <Pencil className="h-3 w-3" aria-hidden="true" />
+                    <span>编辑</span>
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={isSubmitting}
+                    onClick={() => handleDeleteRoute(idx)}
+                    aria-label={`删除路由 ${route.name || route.id}`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5 text-[var(--status-error)]" aria-hidden="true" />
+                    <span className="text-[var(--status-error)]">删除</span>
+                  </Button>
                 </div>
               </div>
-
-              <div className="flex shrink-0 flex-wrap items-center gap-1 pl-5 sm:pl-0">
-                {routes.length > 1 && (
-                  <>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      disabled={isSubmitting || idx === 0}
-                      onClick={() => handleMoveRoute(idx, -1)}
-                      aria-label={`上移路由 ${route.name || route.id}`}
-                    >
-                      <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      disabled={isSubmitting || idx === routes.length - 1}
-                      onClick={() => handleMoveRoute(idx, 1)}
-                      aria-label={`下移路由 ${route.name || route.id}`}
-                    >
-                      <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
-                    </Button>
-                  </>
-                )}
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={isSubmitting}
-                  onClick={() => handleStartEdit(idx)}
-                  aria-label={`编辑路由 ${route.name || route.id}`}
-                >
-                  <Pencil className="h-3 w-3" aria-hidden="true" />
-                  <span>编辑</span>
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  disabled={isSubmitting}
-                  onClick={() => handleDeleteRoute(idx)}
-                  aria-label={`删除路由 ${route.name || route.id}`}
-                >
-                  <Trash2 className="h-3.5 w-3.5 text-[var(--status-error)]" aria-hidden="true" />
-                  <span className="text-[var(--status-error)]">删除</span>
-                </Button>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       ) : null}
 
@@ -563,8 +610,8 @@ export default function UpstreamRoutesSection({
           {/* Primary Target */}
           <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-3">
             <div className="text-xs font-semibold text-[var(--text-primary)]">主上游目标 (Primary)</div>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <label className="block space-y-1 sm:col-span-2">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <label className="block space-y-1 sm:col-span-3">
                 <span className="text-xs font-medium text-[var(--text-muted)]">主上游 URL</span>
                 <input
                   type="text"
@@ -574,6 +621,24 @@ export default function UpstreamRoutesSection({
                   placeholder="https://api.anthropic.com"
                   className="h-8 w-full rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 font-mono text-xs text-[var(--text-primary)]"
                 />
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-xs font-medium text-[var(--text-muted)]">目标协议 (target_protocol)</span>
+                <select
+                  aria-label="主上游目标协议"
+                  value={editorDraft.primary.targetProtocol}
+                  onChange={(e) =>
+                    updatePrimaryTarget({ targetProtocol: normalizeTargetProtocol(e.target.value) })
+                  }
+                  className="h-8 w-full rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)]"
+                >
+                  {TARGET_PROTOCOL_OPTIONS.map((opt) => (
+                    <option key={opt.value || 'same'} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
               </label>
 
               <label className="block space-y-1">
@@ -686,8 +751,8 @@ export default function UpstreamRoutesSection({
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                      <label className="block space-y-1 sm:col-span-2">
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                      <label className="block space-y-1 sm:col-span-3">
                         <span className="text-xs font-medium text-[var(--text-muted)]">
                           备线 #{idx + 1} URL
                         </span>
@@ -699,6 +764,28 @@ export default function UpstreamRoutesSection({
                           placeholder="https://backup-relay.example.com"
                           className="h-8 w-full rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 font-mono text-xs text-[var(--text-primary)]"
                         />
+                      </label>
+
+                      <label className="block space-y-1">
+                        <span className="text-xs font-medium text-[var(--text-muted)]">
+                          备线 #{idx + 1} 目标协议
+                        </span>
+                        <select
+                          aria-label={`备线 #${idx + 1} 目标协议`}
+                          value={fb.targetProtocol}
+                          onChange={(e) =>
+                            updateFallbackTarget(idx, {
+                              targetProtocol: normalizeTargetProtocol(e.target.value),
+                            })
+                          }
+                          className="h-8 w-full rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)]"
+                        >
+                          {TARGET_PROTOCOL_OPTIONS.map((opt) => (
+                            <option key={opt.value || 'same'} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
                       </label>
 
                       <label className="block space-y-1">
@@ -874,32 +961,43 @@ export default function UpstreamRoutesSection({
 
             {Array.isArray(testResult.candidates) && testResult.candidates.length > 0 ? (
               <ol className="m-0 list-none divide-y divide-[var(--border-subtle)] p-0 font-mono text-xs">
-                {testResult.candidates.map((cand, idx) => (
-                  <li
-                    key={`${cand.role}-${cand.url}-${idx}`}
-                    data-testid="route-test-candidate"
-                    className="flex flex-wrap items-baseline justify-between gap-2 py-1.5"
-                  >
-                    <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-2">
-                      <span
-                        className={`shrink-0 font-semibold ${
-                          cand.role === 'primary' ? 'text-[var(--accent-cyan)]' : 'text-[var(--status-warn)]'
-                        }`}
-                      >
-                        {cand.role === 'primary' ? `#${idx + 1} 主线` : `#${idx + 1} 备线`}
-                      </span>
-                      <code className="min-w-0 break-all text-[var(--text-primary)]">{cand.url}</code>
-                      {cand.model_rewrite && (
-                        <span className="min-w-0 break-all text-[var(--accent-fg)]">
-                          → {cand.model_rewrite}
+                {testResult.candidates.map((cand, idx) => {
+                  const candTargetProto = formatTargetProtocolName(cand.target_protocol);
+                  return (
+                    <li
+                      key={`${cand.role}-${cand.url}-${idx}`}
+                      data-testid="route-test-candidate"
+                      className="flex flex-wrap items-baseline justify-between gap-2 py-1.5"
+                    >
+                      <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-2">
+                        <span
+                          className={`shrink-0 font-semibold ${
+                            cand.role === 'primary' ? 'text-[var(--accent-cyan)]' : 'text-[var(--status-warn)]'
+                          }`}
+                        >
+                          {cand.role === 'primary' ? `#${idx + 1} 主线` : `#${idx + 1} 备线`}
                         </span>
-                      )}
-                    </div>
-                    <span className="shrink-0 font-sans text-xs text-[var(--text-muted)]">
-                      {formatTestAuthMode(cand.auth_mode)}
-                    </span>
-                  </li>
-                ))}
+                        <code className="min-w-0 break-all text-[var(--text-primary)]">{cand.url}</code>
+                        {candTargetProto && (
+                          <span
+                            data-testid="route-test-candidate-target-protocol"
+                            className="inline-flex shrink-0 items-center rounded-[4px] border border-[var(--border-hairline)] bg-[var(--status-info-tint)] px-1.5 py-0.5 font-sans text-xs font-medium text-[var(--status-info)]"
+                          >
+                            跨协议 → {candTargetProto}
+                          </span>
+                        )}
+                        {cand.model_rewrite && (
+                          <span className="min-w-0 break-all text-[var(--accent-fg)]">
+                            → {cand.model_rewrite}
+                          </span>
+                        )}
+                      </div>
+                      <span className="shrink-0 font-sans text-xs text-[var(--text-muted)]">
+                        {formatTestAuthMode(cand.auth_mode)}
+                      </span>
+                    </li>
+                  );
+                })}
               </ol>
             ) : (
               <div className="text-[var(--text-muted)]">

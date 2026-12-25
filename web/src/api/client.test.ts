@@ -1085,4 +1085,157 @@ describe('api/client', () => {
       profile: 'main',
     });
   });
+
+  it('calls v4.0 GET/POST /api/guardrails and preserves target_protocol on POST /api/routes/test', async () => {
+    setBabelAuthToken('tok-v40-guard');
+
+    const guardrailStatus = {
+      guardrails: {
+        loop_detection_enabled: true,
+        loop_threshold: 5,
+        loop_window_seconds: 300,
+        loop_hard_stop: false,
+        hourly_budget_usd: 2.5,
+        daily_budget_usd: 20,
+        budget_hard_stop: false,
+      },
+      tier_routing: {
+        enabled: false,
+        fast_model: 'gpt-4o-mini',
+        fast_upstream_url: '',
+        max_prompt_tokens: 1200,
+        skip_if_tools_used: true,
+      },
+      hourly_spend_usd: 0.42,
+      daily_spend_usd: 3.15,
+      alerts_total: 1,
+      recent_alerts: [
+        {
+          id: 'alert-1',
+          timestamp: '2026-12-25T13:00:00Z',
+          kind: 'loop_detected',
+          severity: 'warn',
+          protocol: 'anthropic',
+          model: 'claude-sonnet-4',
+          detail: '检测到 5 次重复工具调用循环',
+          repeat_count: 5,
+        },
+      ],
+    };
+
+    const updatedStatus = {
+      ...guardrailStatus,
+      guardrails: {
+        ...guardrailStatus.guardrails,
+        loop_hard_stop: true,
+      },
+      tier_routing: {
+        ...guardrailStatus.tier_routing,
+        enabled: true,
+        fast_model: 'claude-haiku-4-5',
+      },
+    };
+
+    const resetStatus = {
+      ...updatedStatus,
+      alerts_total: 0,
+      recent_alerts: [],
+    };
+
+    const crossProtoRouteResp = {
+      matched: true,
+      route_id: 'claude-to-openai',
+      route_name: 'Claude 转 OpenAI 跨协议线',
+      candidates: [
+        {
+          url: 'https://api.openai.com/v1',
+          target_protocol: 'openai' as const,
+          model_rewrite: 'gpt-4.1',
+          auth_mode: 'route_inline',
+          role: 'primary',
+        },
+      ],
+    };
+
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(guardrailStatus), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(updatedStatus), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(resetStatus), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(crossProtoRouteResp), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+
+    const controller = new AbortController();
+    const fetched = await apiClient.getGuardrails(controller.signal);
+    expect(fetched).toEqual(guardrailStatus);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/guardrails');
+    expect(fetchMock.mock.calls[0]?.[1]?.signal).toBe(controller.signal);
+    expect((fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>)['X-Babel-Auth-Token']).toBe(
+      'tok-v40-guard',
+    );
+
+    const saved = await apiClient.updateGuardrails(
+      {
+        guardrails: updatedStatus.guardrails,
+        tier_routing: updatedStatus.tier_routing,
+      },
+      controller.signal,
+    );
+    expect(saved).toEqual(updatedStatus);
+    expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/guardrails');
+    expect(fetchMock.mock.calls[1]?.[1]?.method).toBe('POST');
+    expect((fetchMock.mock.calls[1]?.[1]?.headers as Record<string, string>)['Content-Type']).toBe(
+      'application/json',
+    );
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({
+      guardrails: updatedStatus.guardrails,
+      tier_routing: updatedStatus.tier_routing,
+    });
+
+    const cleared = await apiClient.updateGuardrails({ action: 'reset_alerts' });
+    expect(cleared.recent_alerts).toEqual([]);
+    expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))).toEqual({ action: 'reset_alerts' });
+
+    const routeRes = await apiClient.testRoutes({
+      protocol: 'anthropic',
+      model: 'claude-sonnet-4',
+      upstream_routes: [
+        {
+          id: 'claude-to-openai',
+          name: 'Claude 转 OpenAI 跨协议线',
+          protocol: 'anthropic',
+          model_pattern: 'claude-*',
+          primary: {
+            url: 'https://api.openai.com/v1',
+            target_protocol: 'openai',
+            model_rewrite: 'gpt-4.1',
+          },
+          enabled: true,
+        },
+      ],
+    });
+    expect(routeRes.candidates[0]?.target_protocol).toBe('openai');
+    expect(JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body)).upstream_routes[0].primary.target_protocol).toBe(
+      'openai',
+    );
+  });
 });

@@ -591,4 +591,84 @@ describe('RequestInspectorDrawer H1 Waterfall, Token-Role Delta Bar & Simulator 
     expect(screen.getByTestId('inspector-upstream-route')).toHaveTextContent('路由 Claude-Primary-Relay');
     expect(screen.queryByTestId('inspector-upstream-failovers')).not.toBeInTheDocument();
   });
+
+  it('renders translated_protocol, tier_routed, and amber guard_alert tags in header and includes them in copied diagnostics', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const record: ProxyLog = {
+      id: 'v40-log-1',
+      timestamp: '2026-12-25 13:15:00',
+      protocol: 'anthropic',
+      upstream_model: 'gpt-4o-mini',
+      translated_protocol: 'anthropic->openai',
+      tier_routed: 'gpt-4o-mini',
+      guard_alert: 'loop_detected',
+      dialect: 'babel',
+      role: 'system',
+      decision: 'adopted',
+      ratio: '-30.0%',
+      cache_hit: false,
+      redacted: false,
+      elapsed_ms: 140,
+      original: 'System prompt payload',
+      compiled: 'Compact prompt',
+    };
+
+    const { rerender } = render(
+      <ToastProvider>
+        <RequestInspectorDrawer open loading={false} error={null} record={record} onClose={vi.fn()} />
+      </ToastProvider>,
+    );
+
+    const translatedTag = screen.getByTestId('inspector-translated-protocol');
+    expect(translatedTag).toHaveTextContent('跨协议 anthropic→openai');
+    expect(translatedTag.className).toContain('rounded-[4px]');
+    expect(translatedTag.className).not.toContain('rounded-full');
+
+    const tierTag = screen.getByTestId('inspector-tier-routed');
+    expect(tierTag).toHaveTextContent('快模型分流 · gpt-4o-mini');
+    expect(tierTag.className).toContain('rounded-[4px]');
+
+    const guardTag = screen.getByTestId('inspector-guard-alert');
+    expect(guardTag).toHaveTextContent('护栏告警');
+    expect(guardTag).toHaveTextContent('loop_detected');
+    expect(guardTag.className).toContain('text-[var(--status-warn)]');
+    expect(guardTag.className).toContain('rounded-[4px]');
+
+    // Copied diagnostics JSON includes v4.0 metadata fields
+    fireEvent.click(screen.getByRole('button', { name: '复制脱敏诊断' }));
+    await vi.waitFor(() => {
+      expect(writeText).toHaveBeenCalledTimes(1);
+    });
+    const copiedJson = JSON.parse(String(writeText.mock.calls[0][0]));
+    expect(copiedJson.translated_protocol).toBe('anthropic->openai');
+    expect(copiedJson.tier_routed).toBe('gpt-4o-mini');
+    expect(copiedJson.guard_alert).toBe('loop_detected');
+
+    // Simple fast tier label without model name and absent fields hide tags cleanly
+    rerender(
+      <ToastProvider>
+        <RequestInspectorDrawer
+          open
+          loading={false}
+          error={null}
+          record={{
+            ...record,
+            id: 'v40-log-2',
+            translated_protocol: '',
+            tier_routed: 'fast',
+            guard_alert: '',
+          }}
+          onClose={vi.fn()}
+        />
+      </ToastProvider>,
+    );
+    expect(screen.queryByTestId('inspector-translated-protocol')).not.toBeInTheDocument();
+    expect(screen.getByTestId('inspector-tier-routed')).toHaveTextContent('快模型分流');
+    expect(screen.queryByTestId('inspector-guard-alert')).not.toBeInTheDocument();
+  });
 });

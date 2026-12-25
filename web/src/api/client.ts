@@ -19,6 +19,8 @@ import type {
   DryRunLabActionRequest,
   DryRunLabActionResponse,
   DryRunLabResponse,
+  GuardrailStatusResponse,
+  GuardrailUpdateRequest,
   HealthResponse,
   LedgerResponse,
   MCPPolicyMutationRequest,
@@ -819,6 +821,22 @@ export const apiClient = {
 
   testRoutes(payload: RouteTestRequest, signal?: AbortSignal): Promise<RouteTestResponse> {
     return fetchJSON<RouteTestResponse>('/api/routes/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  getGuardrails(signal?: AbortSignal): Promise<GuardrailStatusResponse> {
+    return fetchJSON<GuardrailStatusResponse>('/api/guardrails', { signal });
+  },
+
+  updateGuardrails(
+    payload: GuardrailUpdateRequest,
+    signal?: AbortSignal,
+  ): Promise<GuardrailStatusResponse> {
+    return fetchJSON<GuardrailStatusResponse>('/api/guardrails', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),

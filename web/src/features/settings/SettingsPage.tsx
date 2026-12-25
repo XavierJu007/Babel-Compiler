@@ -16,6 +16,7 @@ import type {
   TestUpstreamResponse,
 } from '../../api/types';
 import type { ProviderPreset } from '../../components/settings/ProfilePresetsSection';
+import GuardrailsAndTierSection from '../../components/settings/GuardrailsAndTierSection';
 import {
   defaultPolicyControlsForPreset,
   resolvePolicyControlsFromServer,
@@ -1070,6 +1071,12 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
             onChangeMcpToolPolicy={handleChangeMcpToolPolicy}
             onApplyMcpToolPolicy={() => void handleApplyMcpToolPolicy()}
             onResetMcpToolPolicy={handleResetMcpToolPolicy}
+          />
+
+          <GuardrailsAndTierSection
+            authRevision={authRevision}
+            isOffline={isOffline}
+            onRefreshHealth={onRefreshHealth}
           />
 
           <VerificationSettings
