@@ -532,33 +532,93 @@ func isFileReadToolName(name string) bool {
 		strings.HasSuffix(lower, ".read_text_file")
 }
 
+const maxFileReadLineArg = 1_000_000_000
+
+func parseFileReadIntValue(raw any) (int, bool) {
+	if raw == nil {
+		return 0, false
+	}
+	switch v := raw.(type) {
+	case float64:
+		if v >= 0 && v <= maxFileReadLineArg && float64(int(v)) == v {
+			return int(v), true
+		}
+	case int:
+		if v >= 0 && v <= maxFileReadLineArg {
+			return v, true
+		}
+	case int64:
+		if v >= 0 && v <= maxFileReadLineArg {
+			return int(v), true
+		}
+	case json.Number:
+		if n, err := v.Int64(); err == nil && n >= 0 && n <= maxFileReadLineArg {
+			return int(n), true
+		}
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 0 && n <= maxFileReadLineArg {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func isNegOneIntValue(raw any) bool {
+	switch v := raw.(type) {
+	case float64:
+		return v == -1
+	case int:
+		return v == -1
+	case int64:
+		return v == -1
+	case json.Number:
+		n, err := v.Int64()
+		return err == nil && n == -1
+	case string:
+		return strings.TrimSpace(v) == "-1"
+	default:
+		return false
+	}
+}
+
+func parseFileReadViewRange(raw any) (startLine, endLine int, ok bool) {
+	var elem0, elem1 any
+	switch arr := raw.(type) {
+	case []any:
+		if len(arr) != 2 {
+			return 0, 0, false
+		}
+		elem0, elem1 = arr[0], arr[1]
+	case []int:
+		if len(arr) != 2 {
+			return 0, 0, false
+		}
+		elem0, elem1 = arr[0], arr[1]
+	default:
+		return 0, 0, false
+	}
+	s, sOK := parseFileReadIntValue(elem0)
+	if !sOK || s <= 0 {
+		return 0, 0, false
+	}
+	if isNegOneIntValue(elem1) {
+		return s, 0, true
+	}
+	e, eOK := parseFileReadIntValue(elem1)
+	if !eOK || e < s {
+		return 0, 0, false
+	}
+	return s, e, true
+}
+
 func parseFileReadIntArg(m map[string]any, keys ...string) (int, bool) {
 	for _, k := range keys {
 		raw, exists := m[k]
 		if !exists || raw == nil {
 			continue
 		}
-		switch v := raw.(type) {
-		case float64:
-			if v >= 0 && v <= 1e9 && float64(int(v)) == v {
-				return int(v), true
-			}
-		case int:
-			if v >= 0 {
-				return v, true
-			}
-		case int64:
-			if v >= 0 && v <= 1e9 {
-				return int(v), true
-			}
-		case json.Number:
-			if n, err := v.Int64(); err == nil && n >= 0 && n <= 1e9 {
-				return int(n), true
-			}
-		case string:
-			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 0 {
-				return n, true
-			}
+		if v, ok := parseFileReadIntValue(raw); ok {
+			return v, true
 		}
 	}
 	return 0, false
@@ -607,13 +667,66 @@ func parseFileReadTargetFromArgs(toolName string, rawArgs any) (compression.File
 		return compression.FileReadTarget{}, false
 	}
 
-	startLine := 0
-	if v, ok := parseFileReadIntArg(argsMap, "start_line", "StartLine", "line_start", "offset"); ok && v > 0 {
-		startLine = v
+	// Fail closed whenever a non-offset / tail / filter range key is present so partial or
+	// filtered views (e.g. MCP read_text_file {"path": "...", "tail": 40}) are never
+	// misclassified as full-file reads starting at line 1.
+	for k, raw := range argsMap {
+		if raw == nil {
+			continue
+		}
+		if s, isStr := raw.(string); isStr && strings.TrimSpace(s) == "" {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "tail", "max_lines", "maxlines", "pattern", "symbol", "grep", "query", "regex":
+			return compression.FileReadTarget{}, false
+		}
 	}
+
+	// Reject malformed or out-of-range numeric slice parameters instead of silently
+	// downgrading to StartLine=0, EndLine=0 (full-file read).
+	for _, key := range []string{
+		"start_line", "StartLine", "line_start", "from_line", "start", "offset",
+		"end_line", "EndLine", "line_end", "to_line", "end",
+		"limit", "head",
+	} {
+		if raw, exists := argsMap[key]; exists && raw != nil {
+			if s, isStr := raw.(string); isStr && strings.TrimSpace(s) == "" {
+				continue
+			}
+			if _, ok := parseFileReadIntValue(raw); !ok {
+				return compression.FileReadTarget{}, false
+			}
+		}
+	}
+
+	startLine := 0
 	endLine := 0
-	if v, ok := parseFileReadIntArg(argsMap, "end_line", "EndLine", "line_end"); ok && v > 0 {
-		endLine = v
+	if vrRaw, exists := argsMap["view_range"]; exists && vrRaw != nil {
+		s, e, ok := parseFileReadViewRange(vrRaw)
+		if !ok {
+			return compression.FileReadTarget{}, false
+		}
+		startLine, endLine = s, e
+	}
+	if startLine == 0 {
+		if v, ok := parseFileReadIntArg(argsMap, "start_line", "StartLine", "line_start", "from_line", "start", "offset"); ok && v > 0 {
+			startLine = v
+		}
+	}
+	if endLine == 0 {
+		if v, ok := parseFileReadIntArg(argsMap, "end_line", "EndLine", "line_end", "to_line", "end"); ok && v > 0 {
+			endLine = v
+		}
+	}
+	if headVal, ok := parseFileReadIntArg(argsMap, "head"); ok && headVal > 0 {
+		if startLine > 1 {
+			return compression.FileReadTarget{}, false
+		}
+		startLine = 1
+		if endLine == 0 || headVal < endLine {
+			endLine = headVal
+		}
 	}
 	if endLine == 0 {
 		if lim, ok := parseFileReadIntArg(argsMap, "limit"); ok && lim > 0 {
@@ -624,7 +737,7 @@ func parseFileReadTargetFromArgs(toolName string, rawArgs any) (compression.File
 		}
 	}
 	if startLine > 0 && endLine > 0 && endLine < startLine {
-		startLine, endLine = 0, 0
+		return compression.FileReadTarget{}, false
 	}
 
 	return compression.FileReadTarget{

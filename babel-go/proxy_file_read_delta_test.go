@@ -753,3 +753,130 @@ func FuzzParseFileReadTargetFromArgs(f *testing.F) {
 		}
 	})
 }
+
+func TestFileReadArgParsingExtendedRangesOverflowAndDisqualifiers(t *testing.T) {
+	// head -> 1..head
+	if tgt, ok := parseFileReadTargetFromArgs("mcp__filesystem__read_text_file", `{"path":"babel-go/server.go","head":40}`); !ok || tgt.Path != "babel-go/server.go" || tgt.StartLine != 1 || tgt.EndLine != 40 {
+		t.Fatalf("head parse mismatch: ok=%v tgt=%+v", ok, tgt)
+	}
+	// view_range [start, end] and [start, -1]
+	if tgt, ok := parseFileReadTargetFromArgs("view_file", `{"path":"babel-go/server.go","view_range":[10,50]}`); !ok || tgt.StartLine != 10 || tgt.EndLine != 50 {
+		t.Fatalf("view_range [10,50] mismatch: ok=%v tgt=%+v", ok, tgt)
+	}
+	if tgt, ok := parseFileReadTargetFromArgs("view_file", `{"path":"babel-go/server.go","view_range":[10,-1]}`); !ok || tgt.StartLine != 10 || tgt.EndLine != 0 {
+		t.Fatalf("view_range [10,-1] mismatch: ok=%v tgt=%+v", ok, tgt)
+	}
+	// start/end and from_line/to_line
+	if tgt, ok := parseFileReadTargetFromArgs("read_file_lines", `{"path":"a.go","start":5,"end":25}`); !ok || tgt.StartLine != 5 || tgt.EndLine != 25 {
+		t.Fatalf("start/end mismatch: ok=%v tgt=%+v", ok, tgt)
+	}
+	if tgt, ok := parseFileReadTargetFromArgs("read_file_lines", `{"path":"a.go","from_line":12,"to_line":30}`); !ok || tgt.StartLine != 12 || tgt.EndLine != 30 {
+		t.Fatalf("from_line/to_line mismatch: ok=%v tgt=%+v", ok, tgt)
+	}
+	// Null optional args remain valid full-file reads.
+	if tgt, ok := parseFileReadTargetFromArgs("read_text_file", `{"path":"a.go","head":null,"tail":null}`); !ok || tgt.StartLine != 0 || tgt.EndLine != 0 {
+		t.Fatalf("null optional range keys should stay valid full-file read: ok=%v tgt=%+v", ok, tgt)
+	}
+	// Non-offset/tail/filter keys must fail closed (ok=false).
+	disqualifying := []map[string]any{
+		{"path": "a.go", "tail": 40},
+		{"path": "a.go", "max_lines": 50},
+		{"path": "a.go", "pattern": "func Foo"},
+		{"path": "a.go", "symbol": "Server"},
+		{"path": "a.go", "grep": "TODO"},
+		{"path": "a.go", "query": "auth"},
+		{"path": "a.go", "regex": "^func "},
+		// Signed overflow / >1e9 caps on string & int args must fail closed.
+		{"path": "a.go", "offset": "9223372036854775807", "limit": "10"},
+		{"path": "a.go", "offset": 1_000_000_001, "limit": 10},
+		{"path": "a.go", "limit": 2_000_000_000},
+		{"path": "a.go", "view_range": []any{float64(50), float64(10)}},
+	}
+	for i, args := range disqualifying {
+		if tgt, ok := parseFileReadTargetFromArgs("mcp__filesystem__read_text_file", args); ok {
+			t.Fatalf("case %d (%v) should have returned ok=false, got %+v", i, args, tgt)
+		}
+	}
+}
+
+func TestProxyMCPReadTextFileHeadVsTailNeverCollapses(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	resetToolResultMemoCache()
+
+	var captured map[string]any
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&captured)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "ok"}}},
+			"usage":   map[string]any{"prompt_tokens": 120},
+		})
+	}))
+	defer upstream.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "mcp_delta",
+		Profiles: map[string]Profile{
+			"mcp_delta": {
+				Name:           "mcp_delta",
+				UpstreamURL:    upstream.URL,
+				UpstreamOpenAI: upstream.URL,
+				TokenEncoding:  "o200k_base",
+				StrategyPreset: StrategyPresetBalanced,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	configureProxySpeedDefaults()
+	proxyPolicyMu.Lock()
+	proxyCompressToolResults = true
+	proxySkipCacheControl = true
+	proxyLocalFastPath = true
+	proxyToolResultKeepRecent = 1
+	proxyToolResultDistill = "aggressive"
+	proxyAsyncWarmup = false
+	proxyPolicyMu.Unlock()
+
+	full := buildDeltaTestFileLines("Server", 440)
+	head40 := strings.Join(full[:40], "\n")
+	tail40 := strings.Join(full[400:440], "\n")
+
+	raw, _ := json.Marshal(map[string]any{
+		"model": "gpt-4o-mini",
+		"messages": []any{
+			map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{
+				"id": "m1", "type": "function",
+				"function": map[string]any{"name": "mcp__filesystem__read_text_file", "arguments": `{"path":"babel-go/server.go","head":40}`},
+			}}},
+			map[string]any{"role": "tool", "tool_call_id": "m1", "content": head40},
+			map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{
+				"id": "m2", "type": "function",
+				"function": map[string]any{"name": "mcp__filesystem__read_text_file", "arguments": `{"path":"babel-go/server.go","tail":40}`},
+			}}},
+			map[string]any{"role": "tool", "tool_call_id": "m2", "content": tail40},
+		},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer user-key")
+	rec := httptest.NewRecorder()
+	openAIProxyHandler(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	msgs := captured["messages"].([]any)
+	outHead := msgs[1].(map[string]any)["content"].(string)
+	outTail := msgs[3].(map[string]any)["content"].(string)
+
+	if strings.Contains(outHead, "过期文件读取已折叠") || strings.Contains(outHead, "跨轮文件") {
+		t.Fatalf("MCP read_text_file head:40 MUST NOT be collapsed by tail:40:\n%s", outHead)
+	}
+	if !strings.Contains(outHead, "ServerHandler001") {
+		t.Fatalf("head:40 content was lost:\n%s", outHead)
+	}
+	if outTail != tail40 {
+		t.Fatalf("keep_recent tail:40 should stay verbatim")
+	}
+}

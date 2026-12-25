@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -82,8 +83,9 @@ func isDisallowedSecretPromptPath(path string) bool {
 	}
 	switch base {
 	case "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
-		".netrc", ".npmrc", ".pypirc",
-		"credentials.json", "secrets.json", "secrets.yaml", "secrets.yml",
+		".netrc", ".npmrc", ".pypirc", ".git-credentials", ".pgpass",
+		"credentials", "credentials.json", "credentials.yaml", "credentials.yml", "credentials.toml",
+		"secrets.json", "secrets.yaml", "secrets.yml",
 		".babel_config.json", "babel.config.json":
 		return true
 	}
@@ -95,8 +97,48 @@ func isDisallowedSecretPromptPath(path string) bool {
 	return false
 }
 
-// verifyRegularFileNoSymlink checks every component along relative paths (and final target for
-// any path) via os.Lstat so symlinks are never followed, and optionally enforces workspace root containment.
+func isAllowedOSSymlinkPrefix(p string) bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	switch filepath.Clean(p) {
+	case "/var", "/tmp", "/etc":
+		return true
+	default:
+		return false
+	}
+}
+
+func walkNoSymlinkComponents(base string, relParts []string, targetPath string, requireWithinRoot, allowOSPrefix bool) error {
+	cur := base
+	segs := make([]string, 0, len(relParts))
+	for _, seg := range relParts {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if requireWithinRoot && seg == ".." {
+			return fmt.Errorf(cliText("路径不允许跳出当前工作区: %s", "path must not escape workspace root: %s"), targetPath)
+		}
+		segs = append(segs, seg)
+	}
+	for i, seg := range segs {
+		cur = filepath.Join(cur, seg)
+		linfo, err := os.Lstat(cur)
+		if err != nil {
+			return err
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			if allowOSPrefix && i < len(segs)-1 && isAllowedOSSymlinkPrefix(cur) {
+				continue
+			}
+			return fmt.Errorf(cliText("安全策略拒绝跟随符号链接: %s", "refusing to follow symlink: %s"), targetPath)
+		}
+	}
+	return nil
+}
+
+// verifyRegularFileNoSymlink checks every component along relative and absolute paths
+// via os.Lstat so symlinks are never followed, and optionally enforces workspace root containment.
 func verifyRegularFileNoSymlink(rootDir, targetPath string, requireWithinRoot bool) (string, os.FileInfo, error) {
 	cleaned := filepath.Clean(targetPath)
 	if cleaned == "" || cleaned == "." {
@@ -112,26 +154,34 @@ func verifyRegularFileNoSymlink(rootDir, targetPath string, requireWithinRoot bo
 			return "", nil, fmt.Errorf(cliText("工作区自动发现仅允许相对路径: %s", "workspace discovery requires relative path: %s"), targetPath)
 		}
 		checkPath = cleaned
-	} else {
-		checkPath = filepath.Join(rootDir, cleaned)
-		// Walk each relative path component under rootDir with os.Lstat to block intermediate symlinks.
-		relParts := strings.Split(filepath.ToSlash(cleaned), "/")
-		cur := rootDir
-		for _, seg := range relParts {
-			if seg == "" || seg == "." {
-				continue
+		checkedUnderRoot := false
+		cleanRoot := filepath.Clean(rootDir)
+		candidates := []string{cleanRoot}
+		if resolvedRoot, err := filepath.EvalSymlinks(cleanRoot); err == nil && resolvedRoot != "" && resolvedRoot != cleanRoot {
+			candidates = append(candidates, filepath.Clean(resolvedRoot))
+		}
+		for _, base := range candidates {
+			rel, err := filepath.Rel(base, cleaned)
+			if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				if err := walkNoSymlinkComponents(base, strings.Split(filepath.ToSlash(rel), "/"), targetPath, false, false); err != nil {
+					return "", nil, err
+				}
+				checkedUnderRoot = true
+				break
 			}
-			if requireWithinRoot && seg == ".." {
-				return "", nil, fmt.Errorf(cliText("路径不允许跳出当前工作区: %s", "path must not escape workspace root: %s"), targetPath)
-			}
-			cur = filepath.Join(cur, seg)
-			linfo, err := os.Lstat(cur)
-			if err != nil {
+		}
+		if !checkedUnderRoot {
+			vol := filepath.VolumeName(cleaned)
+			rest := strings.TrimPrefix(cleaned, vol)
+			fsRoot := vol + string(filepath.Separator)
+			if err := walkNoSymlinkComponents(fsRoot, strings.Split(filepath.ToSlash(rest), "/"), targetPath, false, true); err != nil {
 				return "", nil, err
 			}
-			if linfo.Mode()&os.ModeSymlink != 0 {
-				return "", nil, fmt.Errorf(cliText("安全策略拒绝跟随符号链接: %s", "refusing to follow symlink: %s"), targetPath)
-			}
+		}
+	} else {
+		checkPath = filepath.Join(rootDir, cleaned)
+		if err := walkNoSymlinkComponents(rootDir, strings.Split(filepath.ToSlash(cleaned), "/"), targetPath, requireWithinRoot, false); err != nil {
+			return "", nil, err
 		}
 	}
 

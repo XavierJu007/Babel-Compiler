@@ -470,3 +470,415 @@ func TestExtractCompactMissingLiteralsAndCodingAgentDialects(t *testing.T) {
 		}
 	}
 }
+
+func TestChunkValidateRejectedChunkDoesNotPoisonSubsequentNonVerifyCompile(t *testing.T) {
+	isolateCompilerState(t)
+	isolateProxyState(t)
+
+	var chunk2Calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sys := body.Messages[0].Content
+		if sys == verifyGatePrompt {
+			if strings.Contains(body.Messages[1].Content, "RATE_SEC_TWO") {
+				writeModelContent(w, `{"pass":false,"missing":["第二块反转模态且丢弃参数"]}`)
+				return
+			}
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+			return
+		}
+		user := body.Messages[1].Content
+		switch {
+		case strings.Contains(user, "AUTH_SEC_ONE"):
+			writeModelContent(w, "├鉴权:AUTH_SEC_ONE 须验签名+时间戳,用`verify_sig`\n└访问:禁未认证访问核心资源")
+		case strings.Contains(user, "RATE_SEC_TWO"):
+			if chunk2Calls.Add(1) == 1 {
+				// First call returns rejected candidate (flips MUST NOT -> MAY and carries marker)
+				// while obeying 2-branch tree structure so it reaches validation in 1 LLM call.
+				writeModelContent(w, "├流控:RATE_SEC_TWO POISONED_REJECTED_CHUNK2 `--max-retries`\n└退避:可跳过重试等待")
+				return
+			}
+			// Second call returns a clean compact candidate.
+			writeModelContent(w, "├流控:RATE_SEC_TWO 限流须指数退避重试传`--max-retries`\n└约束:禁跳过等待窗口")
+		default:
+			writeModelContent(w, "├归档:AUDIT_SEC_THREE 敏感变更须记审计日志保留180天\n└约束:禁删改历史")
+		}
+	}))
+	defer srv.Close()
+
+	if err := writeConfigFile(Config{ActiveProfile: "compiler", Profiles: map[string]Profile{
+		"compiler": {Name: "compiler", APIKey: "gen-key", BaseURL: srv.URL, Model: "gen", TokenEncoding: "o200k_base"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	doc, _, sec2, _ := threeSectionChunkedDoc()
+	// Run 1: Verify:true rejects Chunk 2; Chunk 1 and Chunk 3 pass and are cached, Chunk 2 MUST NOT be cached.
+	out1, err := doCompileContext(context.Background(), CompileReq{
+		Profile:        "compiler",
+		Text:           doc,
+		Strategy:       "auto",
+		ParallelChunks: true,
+		Verify:         true,
+		StrictGate:     true,
+		NoCache:        false,
+	})
+	if err != nil {
+		t.Fatalf("run 1 failed: %v", err)
+	}
+	if out1.AdoptedChunks != 2 || out1.FallbackChunks != 1 {
+		t.Fatalf("expected 2 adopted / 1 fallback on run 1, got %d/%d", out1.AdoptedChunks, out1.FallbackChunks)
+	}
+	if !strings.Contains(out1.Compiled, strings.TrimRight(sec2, "\r\n")) || strings.Contains(out1.Compiled, "POISONED_REJECTED_CHUNK2") {
+		t.Fatalf("rejected chunk 2 leaked into run 1: %q", out1.Compiled)
+	}
+
+	p, _ := resolveCompileProfile(loadConfig(), CompileReq{Profile: "compiler"})
+	dialect, _ := composeDialect("", nil, doc)
+	chunks := selectChunksForReq(CompileReq{Text: doc, Strategy: "auto", ParallelChunks: true})
+	if len(chunks) != 3 {
+		t.Fatalf("expected 3 chunks, got %d", len(chunks))
+	}
+	_, chunkKey1 := chunkPromptHintAndKey(dialect, p, chunks, 0, false, true)
+	_, chunkKey2 := chunkPromptHintAndKey(dialect, p, chunks, 1, false, true)
+	cacheMutex.RLock()
+	_, hasChunk1 := diskCache[chunkKey1]
+	_, hasChunk2 := diskCache[chunkKey2]
+	cacheMutex.RUnlock()
+	if !hasChunk1 {
+		t.Fatalf("expected validated passing chunk 1 to be cached")
+	}
+	if hasChunk2 {
+		t.Fatalf("CRITICAL: rejected chunk 2 was persisted into diskCache[chunkKey2]!")
+	}
+
+	// Run 2: Verify:false, AutoRepairLiterals:false MUST NOT inherit the rejected chunk 2 from diskCache.
+	out2, err := doCompileContext(context.Background(), CompileReq{
+		Profile:            "compiler",
+		Text:               doc,
+		Strategy:           "deep",
+		ParallelChunks:     true,
+		Verify:             false,
+		AutoRepairLiterals: false,
+		NoCache:            false,
+	})
+	if err != nil {
+		t.Fatalf("run 2 failed: %v", err)
+	}
+	if strings.Contains(out2.Compiled, "POISONED_REJECTED_CHUNK2") {
+		t.Fatalf("CRITICAL: subsequent Verify:false compile was poisoned by rejected chunk 2: %q", out2.Compiled)
+	}
+	if chunk2Calls.Load() != 2 {
+		t.Fatalf("expected chunk 2 to regenerate on run 2 (2 calls total), got %d", chunk2Calls.Load())
+	}
+	if !strings.Contains(out2.Compiled, "--max-retries") {
+		t.Fatalf("expected regenerated clean chunk 2 in run 2, got %q", out2.Compiled)
+	}
+}
+
+func TestCompileChunkedValidatedInflatedAllAdoptedDoesNotPoisonCache(t *testing.T) {
+	isolateCompilerState(t)
+	isolateProxyState(t)
+	prevValTTL := proxyValidationCacheTTL
+	proxyValidationCacheTTL = 5 * time.Minute
+	t.Cleanup(func() { proxyValidationCacheTTL = prevValTTL })
+
+	sec1 := "一、第一段规则 AUTH_INFLATE_ONE\n检查请求权限与签名。\n"
+	sec2 := "二、第二段规则 RATE_INFLATE_TWO\n记录限流与审计日志。\n"
+	doc := sec1 + "\n" + sec2
+
+	inflated1 := "├权限规则:AUTH_INFLATE_ONE " + strings.Repeat("必须严格校验每一个入站请求的身份凭证与签名字段。", 4)
+	inflated2 := "└审计规则:RATE_INFLATE_TWO " + strings.Repeat("必须完整记录每一次限流触发事件以及对应的审计日志。", 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Messages[0].Content == verifyGatePrompt {
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+			return
+		}
+		if strings.Contains(body.Messages[1].Content, "AUTH_INFLATE_ONE") {
+			writeModelContent(w, inflated1)
+			return
+		}
+		writeModelContent(w, inflated2)
+	}))
+	defer srv.Close()
+
+	p := Profile{Name: "p", APIKey: "k", BaseURL: srv.URL, Model: "m", TokenEncoding: "o200k_base", ValidationMode: "compare"}
+	dialect := getDialect(defaultDialectName)
+	cacheKey := makeCacheKey(dialect, p, doc)
+	req := CompileReq{
+		Text:                  doc,
+		Strategy:              "deep",
+		Verify:                true,
+		StrictGate:            true,
+		SkipAuditIfNotShorter: false,
+		NoCache:               false,
+		proxyPath:             true,
+	}
+	chunks := []string{sec1 + "\n", sec2}
+	out, err := compileChunkedValidated(context.Background(), req, p, p, p, dialect, cacheKey, chunks, chunkStreamHooks{}, time.Now())
+	if err != nil {
+		t.Fatalf("expected safe original fallback on inflated all-adopted doc, got err: %v", err)
+	}
+	if out.Compiled != doc || out.AdoptedChunks != 0 || out.FallbackChunks != 2 {
+		t.Fatalf("expected fallback to original with 0/2 adopted, got compiled==doc:%v adopted=%d fallback=%d", out.Compiled == doc, out.AdoptedChunks, out.FallbackChunks)
+	}
+
+	// Whole-doc diskCache, chunk diskCache, and validationCache must NOT contain the inflated output!
+	cacheMutex.RLock()
+	_, wholePoisoned := diskCache[cacheKey]
+	_, chunkKey0 := chunkPromptHintAndKey(dialect, p, chunks, 0, false, true)
+	_, chunkKey1 := chunkPromptHintAndKey(dialect, p, chunks, 1, false, true)
+	_, c0Poisoned := diskCache[chunkKey0]
+	_, c1Poisoned := diskCache[chunkKey1]
+	cacheMutex.RUnlock()
+	if wholePoisoned || c0Poisoned || c1Poisoned {
+		t.Fatalf("inflated validated output poisoned diskCache: whole=%v c0=%v c1=%v", wholePoisoned, c0Poisoned, c1Poisoned)
+	}
+	vkey := makeValidationCacheKey(req, p.ValidationMode, p, p, inflated1+"\n"+inflated2)
+	if _, valPoisoned := validationCache.Get(vkey); valPoisoned {
+		t.Fatalf("inflated validated output poisoned validationCache!")
+	}
+}
+
+func TestPartialChunkGenerationAllAdoptedEnforcesWholeDocLiteralAndSavingsChecks(t *testing.T) {
+	t.Run("all_adopted_fence_corrupt_falls_back_and_not_cached", func(t *testing.T) {
+		isolateCompilerState(t)
+		isolateProxyState(t)
+
+		sec1 := "一、前置规则\n" + strings.Repeat("请求入口必须校验身份与会话有效性，防止越权访问。\n", 20)
+		sec2 := "二、核心代码规范\n请严格使用 `validate_order_token` 校验订单权限，并确保超时 <= 30s。\n" + strings.Repeat("处理异常时必须保留原始错误码并拒绝静默降级。\n", 18)
+		doc := sec1 + "\n" + sec2
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body compilerRequestBody
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if strings.Contains(body.Messages[1].Content, "前置规则") {
+				writeModelContent(w, "├鉴权:验身份与会话\n└访问:禁越权\n```text")
+				return
+			}
+			writeModelContent(w, "├规范:用`validate_order_token`验权,超时<=30s\n└异常:保错误码禁静默降级")
+		}))
+		defer srv.Close()
+
+		if err := writeConfigFile(Config{ActiveProfile: "compiler", Profiles: map[string]Profile{
+			"compiler": {Name: "compiler", APIKey: "gen-key", BaseURL: srv.URL, Model: "gen", TokenEncoding: "o200k_base"},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := doCompileContext(context.Background(), CompileReq{
+			Profile:               "compiler",
+			Text:                  doc,
+			Strategy:              "deep",
+			ParallelChunks:        true,
+			Verify:                false,
+			AutoRepairLiterals:    false,
+			SkipAuditIfNotShorter: false,
+			NoCache:               false,
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if out.Compiled != doc || out.AdoptedChunks != 0 {
+			t.Fatalf("expected fence-corrupt 2/2 doc to fall back verbatim, got adopted=%d compiled==doc:%v", out.AdoptedChunks, out.Compiled == doc)
+		}
+		p, _ := resolveCompileProfile(loadConfig(), CompileReq{Profile: "compiler"})
+		dialect, _ := composeDialect("", nil, doc)
+		cacheMutex.RLock()
+		_, wholeCached := diskCache[makeCacheKey(dialect, p, doc)]
+		cacheMutex.RUnlock()
+		if wholeCached {
+			t.Fatalf("fence-corrupt stitched doc must NOT be cached in whole-doc diskCache")
+		}
+	})
+
+	t.Run("all_adopted_inflated_falls_back_and_not_cached", func(t *testing.T) {
+		isolateCompilerState(t)
+		isolateProxyState(t)
+
+		// > 900 runes across two sections so newCompileChunkPlan splits into 2 chunks.
+		sec1 := "一、第一段规则 INFLATE_ONE\n" + strings.Repeat("检查入站请求签名与权限并拒绝匿名越权访问核心资源。\n", 22)
+		sec2 := "二、第二段规则 INFLATE_TWO\n" + strings.Repeat("保留全部敏感操作审计记录以便事后完整追溯与核查。\n", 22)
+		doc := sec1 + "\n" + sec2
+		if chunks := selectChunksForReq(CompileReq{Text: doc, Strategy: "deep", ParallelChunks: true}); len(chunks) < 2 {
+			t.Fatalf("test fixture must split into >=2 chunks, got %d", len(chunks))
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body compilerRequestBody
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if strings.Contains(body.Messages[1].Content, "INFLATE_ONE") {
+				writeModelContent(w, "├规则一:INFLATE_ONE "+strings.Repeat("严格检查每一个入站请求的身份凭证、签名与访问权限，确保无任何越权遗漏。", 28)+"\n└边界:禁匿名访问")
+				return
+			}
+			writeModelContent(w, "├规则二:INFLATE_TWO "+strings.Repeat("完整记录并长期归档全部关键审计日志条目，确保事后能够逐条追溯定位。", 28)+"\n└约束:禁篡改日志")
+		}))
+		defer srv.Close()
+
+		if err := writeConfigFile(Config{ActiveProfile: "compiler", Profiles: map[string]Profile{
+			"compiler": {Name: "compiler", APIKey: "gen-key", BaseURL: srv.URL, Model: "gen", TokenEncoding: "o200k_base"},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := doCompileContext(context.Background(), CompileReq{
+			Profile:               "compiler",
+			Text:                  doc,
+			Strategy:              "deep",
+			ParallelChunks:        true,
+			Verify:                false,
+			AutoRepairLiterals:    false,
+			SkipAuditIfNotShorter: false,
+			NoCache:               false,
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if out.Compiled != doc || out.AdoptedChunks != 0 {
+			t.Fatalf("expected inflated 2/2 doc to fall back verbatim, got adopted=%d orig=%d comp=%d", out.AdoptedChunks, out.Stats.OriginalTokens, out.Stats.CompiledTokens)
+		}
+		p, _ := resolveCompileProfile(loadConfig(), CompileReq{Profile: "compiler"})
+		dialect, _ := composeDialect("", nil, doc)
+		cacheMutex.RLock()
+		_, wholeCached := diskCache[makeCacheKey(dialect, p, doc)]
+		cacheMutex.RUnlock()
+		if wholeCached {
+			t.Fatalf("inflated 2/2 stitched doc must NOT be cached in whole-doc diskCache")
+		}
+	})
+}
+
+func TestPartialChunkStitchIntegrityNotSuppressedByUnmetRequiredKeywords(t *testing.T) {
+	isolateCompilerState(t)
+	isolateProxyState(t)
+
+	sec1 := "一、前置规则\n" + strings.Repeat("请求入口必须校验身份与会话有效性，防止越权访问。\n", 20)
+	sec2 := "二、核心代码规范\n请严格使用 `validate_order_token` 校验订单权限，并确保超时 <= 30s。\n" + strings.Repeat("处理异常时必须保留原始错误码并拒绝静默降级。\n", 18)
+	doc := sec1 + "\n" + sec2
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Messages[0].Content == verifyGatePrompt {
+			writeModelContent(w, `{"pass":true,"missing":[]}`)
+			return
+		}
+		if strings.Contains(body.Messages[1].Content, "前置规则") {
+			// Unclosed fence must trigger stitch fallback even though "json" is absent from doc.
+			writeModelContent(w, "├鉴权:验身份与会话\n└访问:禁越权\n```text")
+			return
+		}
+		writeModelContent(w, "├规范:用`validate_order_token`验权,超时<=30s\n└异常:保错误码禁静默降级")
+	}))
+	defer srv.Close()
+
+	if err := writeConfigFile(Config{ActiveProfile: "compiler", Profiles: map[string]Profile{
+		"compiler": {Name: "compiler", APIKey: "gen-key", BaseURL: srv.URL, Model: "gen", TokenEncoding: "o200k_base"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Non-verify partial chunk path with unmet RequiredKeywords=["json"].
+	outNonVerify, err := doCompileContext(context.Background(), CompileReq{
+		Profile:          "compiler",
+		Text:             doc,
+		Strategy:         "deep",
+		ParallelChunks:   true,
+		Verify:           false,
+		RequiredKeywords: []string{"json"},
+		NoCache:          true,
+	})
+	if err != nil {
+		t.Fatalf("non-verify compile failed: %v", err)
+	}
+	if outNonVerify.Compiled != doc || outNonVerify.AdoptedChunks != 0 {
+		t.Fatalf("unmet RequiredKeywords suppressed stitch fallback in runParallelChunkGenerationPartial! adopted=%d compiled==doc:%v",
+			outNonVerify.AdoptedChunks, outNonVerify.Compiled == doc)
+	}
+
+	// 2. Verified chunk path with StrictGate=false and unmet RequiredKeywords=["json"].
+	outVerify, err := doCompileContext(context.Background(), CompileReq{
+		Profile:          "compiler",
+		Text:             doc,
+		Strategy:         "deep",
+		ParallelChunks:   true,
+		Verify:           true,
+		StrictGate:       false,
+		RequiredKeywords: []string{"json"},
+		NoCache:          true,
+	})
+	if err != nil {
+		t.Fatalf("verify StrictGate=false compile failed: %v", err)
+	}
+	if outVerify.Compiled != doc || outVerify.AdoptedChunks != 0 {
+		t.Fatalf("unmet RequiredKeywords suppressed stitch fallback in compileChunkedValidated! adopted=%d compiled==doc:%v",
+			outVerify.AdoptedChunks, outVerify.Compiled == doc)
+	}
+}
+
+func TestCompileChunkedValidatedMixedGenErrAndValFailStrictGateFalseFallsBackToOriginal(t *testing.T) {
+	isolateCompilerState(t)
+	isolateProxyState(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body compilerRequestBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Messages[0].Content == verifyGatePrompt {
+			writeModelContent(w, `{"pass":false,"missing":["校验失败"]}`)
+			return
+		}
+		if strings.Contains(body.Messages[1].Content, "AUTH_SEC_ONE") {
+			http.Error(w, "chunk 1 upstream 502", http.StatusBadGateway)
+			return
+		}
+		writeModelContent(w, "├块候选:将失败校验\n└说明:模拟验证未通过")
+	}))
+	defer srv.Close()
+
+	if err := writeConfigFile(Config{ActiveProfile: "compiler", Profiles: map[string]Profile{
+		"compiler": {Name: "compiler", APIKey: "gen-key", BaseURL: srv.URL, Model: "gen", TokenEncoding: "o200k_base"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	doc, _, _, _ := threeSectionChunkedDoc()
+	out, err := doCompileContext(context.Background(), CompileReq{
+		Profile:        "compiler",
+		Text:           doc,
+		Strategy:       "deep",
+		ParallelChunks: true,
+		Verify:         true,
+		StrictGate:     false,
+		NoCache:        true,
+	})
+	if err != nil {
+		t.Fatalf("StrictGate=false expected nil err, got: %v", err)
+	}
+	if out.Compiled != doc {
+		t.Fatalf("mixed gen-err + val-fail under StrictGate=false MUST fall back to original text (never empty), got len=%d", len(out.Compiled))
+	}
+	if out.Stats.OriginalTokens <= 0 || out.Stats.CompiledTokens != out.Stats.OriginalTokens {
+		t.Fatalf("expected CompiledTokens==OriginalTokens on original fallback, got orig=%d comp=%d", out.Stats.OriginalTokens, out.Stats.CompiledTokens)
+	}
+	if out.Validation.Status != "failed" || out.AdoptedChunks != 0 {
+		t.Fatalf("unexpected validation/adoption: status=%q adopted=%d", out.Validation.Status, out.AdoptedChunks)
+	}
+
+	// Verify /api/compile/ab-eval never reports 100% fake savings or empty Arm B prompt.
+	abRes, statusCode, abErr := executeABEval(context.Background(), abEvalRequest{
+		Profile:     "compiler",
+		Text:        doc,
+		RunUpstream: false,
+	}, abEvalExecOpts{})
+	if abErr != nil || statusCode != http.StatusOK {
+		t.Fatalf("executeABEval unexpected failure: status=%d err=%v", statusCode, abErr)
+	}
+	if abRes.Compiled != doc || abRes.CompTokens != abRes.OrigTokens || abRes.SavedTokens != 0 || abRes.SavedPct != 0 {
+		t.Fatalf("ab-eval reported bogus savings on mixed gen-err + val-fail: orig=%d comp=%d saved=%d pct=%v compiledLen=%d",
+			abRes.OrigTokens, abRes.CompTokens, abRes.SavedTokens, abRes.SavedPct, len(abRes.Compiled))
+	}
+}

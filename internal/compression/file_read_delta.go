@@ -1235,6 +1235,33 @@ func tryBuildSubrangeOrUnifiedDelta(
 	}, true
 }
 
+// hasMinUnnumberedOverlap verifies that at least minPct percent of victim's lines
+// (ignoring blank lines when non-blank lines exist) appear in anchor.
+func hasMinUnnumberedOverlap(victimLines, anchorLines []string, minPct int) bool {
+	vFiltered := make([]string, 0, len(victimLines))
+	for _, l := range victimLines {
+		if strings.TrimSpace(l) != "" {
+			vFiltered = append(vFiltered, l)
+		}
+	}
+	aFiltered := make([]string, 0, len(anchorLines))
+	for _, l := range anchorLines {
+		if strings.TrimSpace(l) != "" {
+			aFiltered = append(aFiltered, l)
+		}
+	}
+	if len(vFiltered) == 0 {
+		vFiltered = victimLines
+		aFiltered = anchorLines
+	}
+	if len(vFiltered) == 0 || len(aFiltered) == 0 {
+		return false
+	}
+	oldIDs, newIDs, numIDs := internDiffLines(vFiltered, aFiltered)
+	overlap := multisetLineOverlap(oldIDs, newIDs, numIDs)
+	return overlap*100 >= len(vFiltered)*minPct
+}
+
 // tryBuildSupersededFold folds an older read whose path & line range are superseded
 // by a newer read into a compact 1-line stub including +added/-removed summary.
 func tryBuildSupersededFold(
@@ -1249,6 +1276,15 @@ func tryBuildSupersededFold(
 		return FileReadDeltaFold{}, false
 	}
 	if !isRangeSupersededBy(older, newer) {
+		return FileReadDeltaFold{}, false
+	}
+	// Defense-in-depth: when BOTH reads defaulted to isFullFile=true without line-number
+	// gutters or explicit range bounds, require at least modest line overlap (>= 15% of
+	// victim lines) so completely disjoint unnumbered outputs can never collapse each other.
+	if older.isFullFile && newer.isFullFile &&
+		!older.hasNumbered && !newer.hasNumbered &&
+		!older.hasExplicitRange && !newer.hasExplicitRange &&
+		!hasMinUnnumberedOverlap(older.lines, newer.lines, 15) {
 		return FileReadDeltaFold{}, false
 	}
 	// Compare older against the corresponding slice of newer when older is a strict

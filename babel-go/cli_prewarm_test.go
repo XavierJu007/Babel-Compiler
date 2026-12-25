@@ -250,3 +250,104 @@ func TestCLIPrewarmTableOutputAndChunkStats(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIPrewarmRejectsAbsoluteSymlinkDirAndExtendedCredentialFiles(t *testing.T) {
+	isolateProxyState(t)
+	isolateCompilerState(t)
+
+	outsideDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outsideDir, "secret.md"), []byte("top secret outside file"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	legitOutside := filepath.Join(outsideDir, "legit.md")
+	if err := os.WriteFile(legitOutside, []byte("# Legitimate External Prompt\nAlways verify inputs carefully.\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	wsDir := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(wsDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Workspace symlink directory pointing outside workspace.
+	if err := os.Symlink(outsideDir, filepath.Join(wsDir, "linkdir")); err != nil {
+		t.Fatal(err)
+	}
+	// Extended secret/credential filenames.
+	secretNames := []string{
+		"credentials",
+		".git-credentials",
+		".pgpass",
+		".netrc",
+		"credentials.yaml",
+		"credentials.yml",
+		"credentials.toml",
+	}
+	for _, name := range secretNames {
+		if err := os.WriteFile(filepath.Join(wsDir, name), []byte("secret_value=hunter2"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if !isDisallowedSecretPromptPath(filepath.Join(wsDir, name)) {
+			t.Fatalf("expected isDisallowedSecretPromptPath to block %q", name)
+		}
+	}
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "main",
+		Profiles: map[string]Profile{
+			"main": {Name: "main", APIKey: "k", BaseURL: "http://127.0.0.1:1", Model: "m", TokenEncoding: "o200k_base"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Both relative and absolute paths traversing symlink directory must be rejected.
+	symlinkPaths := []string{
+		filepath.Join("linkdir", "secret.md"),
+		filepath.Join(cwd, "linkdir", "secret.md"),
+		filepath.Join(wsDir, "linkdir", "secret.md"),
+	}
+	for _, p := range symlinkPaths {
+		if _, _, err := verifyRegularFileNoSymlink(cwd, p, false); err == nil {
+			t.Fatalf("expected verifyRegularFileNoSymlink to reject symlink-dir path %q", p)
+		}
+	}
+	var symOut, symErr bytes.Buffer
+	code := runCLIPrewarm([]string{"--dry-run", "--json", filepath.Join(cwd, "linkdir", "secret.md")}, &symOut, &symErr)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit for $PWD/linkdir/secret.md, got 0: %s", symOut.String())
+	}
+
+	// 2. Legitimate absolute path outside workspace (even under macOS /var -> /private/var) remains allowed.
+	if _, _, err := verifyRegularFileNoSymlink(cwd, legitOutside, false); err != nil {
+		t.Fatalf("expected legitimate external regular absolute path %q allowed, got err: %v", legitOutside, err)
+	}
+	var okOut, okErr bytes.Buffer
+	if code := runCLIPrewarm([]string{"--dry-run", "--json", legitOutside}, &okOut, &okErr); code != 0 {
+		t.Fatalf("expected dry-run on legitimate external file to pass, code=%d stderr=%s stdout=%s", code, okErr.String(), okOut.String())
+	}
+
+	// 3. Explicit credential files must all fail closed via runCLIPrewarm.
+	var credOut, credErr bytes.Buffer
+	args := append([]string{"--dry-run", "--json"}, secretNames...)
+	code = runCLIPrewarm(args, &credOut, &credErr)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit for explicit credential files, got 0: %s", credOut.String())
+	}
+	var credSum prewarmSummary
+	if err := json.Unmarshal(credOut.Bytes(), &credSum); err != nil {
+		t.Fatal(err)
+	}
+	if credSum.FailedFiles != len(secretNames) {
+		t.Fatalf("expected all %d credential files rejected, got FailedFiles=%d (%+v)", len(secretNames), credSum.FailedFiles, credSum.Files)
+	}
+}

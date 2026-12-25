@@ -46,6 +46,35 @@ func keywordsPresentIn(keywords []string, src string) []string {
 	return present
 }
 
+func chunkRejectMemoKey(chunkKey, validationMode string, auditor, reader Profile, requiredKeywords []string, autoRepair bool) string {
+	mode := normalizeValidationMode(validationMode)
+	var b strings.Builder
+	b.WriteString("chunkreject\x00")
+	b.WriteString(chunkKey)
+	b.WriteByte(0)
+	b.WriteString(mode)
+	b.WriteByte(0)
+	b.WriteString(sanitizeEndpointForCacheKey(compilerRequestURL(auditor.BaseURL)))
+	b.WriteByte(0)
+	b.WriteString(auditor.Model)
+	if mode == "blind" {
+		b.WriteByte(0)
+		b.WriteString(sanitizeEndpointForCacheKey(compilerRequestURL(reader.BaseURL)))
+		b.WriteByte(0)
+		b.WriteString(reader.Model)
+	}
+	if len(requiredKeywords) > 0 {
+		b.WriteByte(0)
+		b.WriteString(strings.Join(requiredKeywords, "\x1f"))
+	}
+	if autoRepair {
+		b.WriteString("\x00repair=1")
+	} else {
+		b.WriteString("\x00repair=0")
+	}
+	return "chunkreject\x00" + sha256Hex(b.String())
+}
+
 func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor, reader Profile, dialect Dialect, chunks []string, hooks chunkStreamHooks) ([]chunkOutcome, error) {
 	outcomes := make([]chunkOutcome, len(chunks))
 	ready := make([]bool, len(chunks))
@@ -79,6 +108,45 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 				}
 				src := chunks[idx]
 				outcomes[idx].Source = src
+				kw := keywordsPresentIn(req.RequiredKeywords, src)
+				cacheable := req.proxyPath && proxyValidationCacheTTL > 0
+				_, chunkKey := chunkPromptHintAndKey(dialect, p, chunks, idx, englishOnly, true)
+
+				// Proxy-only negative memo short-circuit: avoid repeatedly regenerating & re-auditing
+				// a chunk that was just rejected under the exact same validation config, without ever
+				// storing the rejected candidate in diskCache[chunkKey].
+				if !req.NoCache && cacheable && proxyNegativeCacheTTL > 0 && chunkKey != "" &&
+					negativeCache.Get(chunkRejectMemoKey(chunkKey, p.ValidationMode, auditor, reader, kw, req.AutoRepairLiterals)) {
+					v := newValidation("failed", validationMethodForMode(p.ValidationMode), "近期同一候选已被同一校验配置拒绝")
+					recordRequestValidationRejectionReused(ctx, validationStageMethodName(p.ValidationMode), v.Issues)
+					outcomes[idx].Validation = v
+					outcomes[idx].Adopted = false
+					outcomes[idx].Note = "校验failed: " + v.Issues[0]
+					emitMu.Lock()
+					doneCount++
+					if hooks.onProgress != nil {
+						hooks.onProgress(doneCount, len(chunks))
+					}
+					if hooks.onOrderedChunk != nil {
+						ready[idx] = true
+						for nextEmit < len(chunks) && ready[nextEmit] {
+							if outcomes[nextEmit].GenErr == nil && outcomes[nextEmit].Candidate != "" && !(nextEmit == 0 && firstStreamed) {
+								seg := outcomes[nextEmit].Candidate
+								if emittedAny {
+									seg = "\n" + seg
+								}
+								emittedAny = true
+								hooks.onOrderedChunk(seg)
+							}
+							nextEmit++
+						}
+					}
+					if doneCount == len(chunks) && hooks.onAllGenerated != nil {
+						hooks.onAllGenerated()
+					}
+					emitMu.Unlock()
+					continue
+				}
 
 				var live *streamHooks
 				if idx == 0 && hooks.onFirstDelta != nil {
@@ -170,14 +238,16 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 						continue
 					}
 					if candMeasure.Tokens >= srcMeasure.Tokens {
+						if !req.NoCache && cacheHit {
+							_, chunkKey := chunkPromptHintAndKey(dialect, p, chunks, idx, englishOnly, true)
+							deleteDiskCacheEntryIfMatch(chunkKey, cand)
+						}
 						outcomes[idx].Validation = newValidation("not_run", "none")
 						outcomes[idx].Note = "未缩短"
 						continue
 					}
 				}
 
-				kw := keywordsPresentIn(req.RequiredKeywords, src)
-				cacheable := req.proxyPath && proxyValidationCacheTTL > 0
 				var vkey validationCacheKey
 				var v ValidationResult
 				fromCache := false
@@ -251,6 +321,7 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 				}
 
 				outcomes[idx].Validation = v
+				repairBudgetShortCircuited := false
 				if req.AutoRepairLiterals && !valBudgetShortCircuited && ctx.Err() == nil && v.Status == "failed" &&
 					!(cacheable && proxyNegativeCacheTTL > 0 && negativeCache.Get(repairRejectMemoKey(vkey, p))) {
 					repairIssues := literalRepairIssues(v, fromCache, src, cand, kw)
@@ -261,6 +332,7 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 						}
 						if !hasSufficientRemainingBudget(ctx, repairMargin) {
 							perfMetrics.dynamicBudgetShortCircuitsTotal.Add(1)
+							repairBudgetShortCircuited = true
 							recordRequestLiteralRepairObservation(ctx, 0, false, "编译剩余时间预算不足，跳过自动字面量修复")
 						} else {
 							relGen, acqGen, canGen := chunkCompileSem.Acquire(ctx, proxyCompileQueueTimeout)
@@ -271,6 +343,7 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 								if !hasSufficientRemainingBudget(ctx, repairMargin) {
 									relGen()
 									perfMetrics.dynamicBudgetShortCircuitsTotal.Add(1)
+									repairBudgetShortCircuited = true
 									recordRequestLiteralRepairObservation(ctx, 0, false, "编译剩余时间预算不足，跳过自动字面量修复")
 								} else {
 									tChunkRepair := time.Now()
@@ -372,26 +445,10 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 													outcomes[idx].Candidate = repaired
 													v = repV
 													outcomes[idx].Validation = repV
-													if !req.NoCache {
-														_, chunkKey := chunkPromptHintAndKey(dialect, p, chunks, idx, englishOnly, true)
-														if chunkKey != "" {
-															now := time.Now()
-															cacheMutex.Lock()
-															setDiskCacheEntryLocked(chunkKey, CacheEntry{
-																Compiled:   repaired,
-																Model:      p.Model,
-																Mode:       dialect.Name,
-																CreatedAt:  now.Format(time.RFC3339),
-																LastAccess: now.Unix(),
-															})
-															evictCacheIfNeededLocked()
-															cacheMutex.Unlock()
-															scheduleDiskCacheSave()
-														}
-													}
 												} else {
 													failDetail := "自动字面量修复后未通过二次校验"
 													if repBudgetSkipped {
+														repairBudgetShortCircuited = true
 														failDetail = "自动字面量修复后剩余时间预算不足，已放弃"
 													} else if repV.Status == "error" || repV.Status == "" {
 														failDetail = "自动字面量修复后二次校验服务异常"
@@ -415,7 +472,26 @@ func runChunkedCompileValidated(ctx context.Context, req CompileReq, p, auditor,
 					}
 				}
 				outcomes[idx].Adopted = v.Status == "passed"
-				if !outcomes[idx].Adopted {
+				if outcomes[idx].Adopted {
+					if !req.NoCache {
+						if chunkShrinks(src, cand, p.TokenEncoding) && len(checkLiteralRetention(src, cand, kw)) == 0 {
+							cacheChunkCandidate(dialect, p, chunks, idx, englishOnly, true, cand)
+						} else if cacheHit {
+							_, chunkKey := chunkPromptHintAndKey(dialect, p, chunks, idx, englishOnly, true)
+							deleteDiskCacheEntryIfMatch(chunkKey, cand)
+						}
+					}
+				} else {
+					if !req.NoCache && cacheHit && v.Status == "failed" {
+						deleteDiskCacheEntryIfMatch(chunkKey, cand)
+					}
+					if !req.NoCache && cacheable && proxyNegativeCacheTTL > 0 && chunkKey != "" &&
+						v.Status == "failed" && !valBudgetShortCircuited && !repairBudgetShortCircuited {
+						negativeCache.Put(chunkRejectMemoKey(chunkKey, p.ValidationMode, auditor, reader, kw, false), proxyNegativeCacheTTL)
+						if req.AutoRepairLiterals {
+							negativeCache.Put(chunkRejectMemoKey(chunkKey, p.ValidationMode, auditor, reader, kw, true), proxyNegativeCacheTTL)
+						}
+					}
 					issue := v.Status
 					if len(v.Issues) > 0 {
 						issue = v.Issues[0]
@@ -674,10 +750,16 @@ func compileChunkedValidated(ctx context.Context, req CompileReq, p, auditor, re
 		if hasFailed {
 			status = "failed"
 		}
+		compiledOut := rawJoined
+		strategy := "llm_parallel"
+		if !allGenerated || strings.TrimSpace(compiledOut) == "" {
+			compiledOut = req.Text
+			strategy = "passthrough"
+		}
 		out := CompileResp{
-			Compiled:       rawJoined,
+			Compiled:       compiledOut,
 			Dialect:        dialect.Name,
-			Strategy:       "llm_parallel",
+			Strategy:       strategy,
 			CacheHit:       allCacheHit && allGenerated,
 			AdoptedChunks:  0,
 			FallbackChunks: totalChunks,
@@ -707,8 +789,15 @@ func compileChunkedValidated(ctx context.Context, req CompileReq, p, auditor, re
 	}
 
 	// Lightweight whole-document literal integrity verification on the stitched output.
-	if stitchIssues := checkLiteralRetention(req.Text, final, req.RequiredKeywords); len(stitchIssues) > 0 {
-		// If the original text itself lacks a caller-required keyword, preserve strict failure semantics.
+	// Evaluate invariants present in req.Text independently of RequiredKeywords absent from req.Text.
+	presentKeywords := keywordsPresentIn(req.RequiredKeywords, req.Text)
+	if stitchIssues := checkLiteralRetention(req.Text, final, presentKeywords); len(stitchIssues) > 0 {
+		out.Compiled = req.Text
+		out.Strategy = "passthrough"
+		out.AdoptedChunks = 0
+		out.FallbackChunks = totalChunks
+		out.TotalChunks = totalChunks
+		out.Reason = fmt.Sprintf("分块拼接触发整文不变量校验失败，已安全回退原文（%s）", strings.Join(stitchIssues, "；"))
 		if origIssues := checkLiteralRetention(req.Text, req.Text, req.RequiredKeywords); len(origIssues) > 0 {
 			out.Validation = newValidation("failed", "local_checks", origIssues...)
 			_ = fillCompileStats(&out, req.Text, p.TokenEncoding)
@@ -719,13 +808,6 @@ func compileChunkedValidated(ctx context.Context, req CompileReq, p, auditor, re
 			}
 			return out, nil
 		}
-		// Stitching itself broke an invariant: safely fall back to verbatim original.
-		out.Compiled = req.Text
-		out.Strategy = "passthrough"
-		out.AdoptedChunks = 0
-		out.FallbackChunks = totalChunks
-		out.TotalChunks = totalChunks
-		out.Reason = fmt.Sprintf("分块拼接触发整文不变量校验失败，已安全回退原文（%s）", strings.Join(stitchIssues, "；"))
 		out.Validation = newValidation("passed", "local_checks")
 		if err := fillCompileStats(&out, req.Text, p.TokenEncoding); err != nil {
 			out.ElapsedMs = time.Since(startedAt).Milliseconds()
@@ -735,29 +817,20 @@ func compileChunkedValidated(ctx context.Context, req CompileReq, p, auditor, re
 		out.ElapsedMs = time.Since(startedAt).Milliseconds()
 		return out, nil
 	}
+	if origIssues := checkLiteralRetention(req.Text, req.Text, req.RequiredKeywords); len(origIssues) > 0 {
+		out.Validation = newValidation("failed", "local_checks", origIssues...)
+		_ = fillCompileStats(&out, req.Text, p.TokenEncoding)
+		out.Audit = validationSummary(out.Validation)
+		out.ElapsedMs = time.Since(startedAt).Milliseconds()
+		if req.StrictGate {
+			return out, &ValidationError{Validation: out.Validation}
+		}
+		return out, nil
+	}
 
 	out.Validation = newValidation("passed", method)
 	if p.ValidationMode == "blind" {
 		out.Validation.PolicyVersion = blindValidationPolicyVersion
-	}
-	if allGenerated && adopted == totalChunks && !req.NoCache && strings.TrimSpace(rawJoined) != "" &&
-		len(babelStructureIssues(req.Text, rawJoined)) == 0 {
-		now := time.Now()
-		cacheMutex.Lock()
-		setDiskCacheEntryLocked(cacheKey, CacheEntry{
-			Compiled:   rawJoined,
-			Model:      p.Model,
-			Mode:       dialect.Name,
-			CreatedAt:  now.Format(time.RFC3339),
-			LastAccess: now.Unix(),
-		})
-		evictCacheIfNeededLocked()
-		cacheMutex.Unlock()
-		scheduleDiskCacheSave()
-	}
-	if req.proxyPath && proxyValidationCacheTTL > 0 && adopted == totalChunks {
-		validationCache.Put(makeValidationCacheKey(req, p.ValidationMode, auditor, reader, rawJoined), cloneValidationResult(out.Validation), proxyValidationCacheTTL)
-		scheduleValidationCacheSave()
 	}
 	if adopted < totalChunks {
 		out.Reason = fmt.Sprintf("分块校验：%d 块中 %d 块通过并采用压缩结果，%d 块保留原文（%s）",
@@ -779,6 +852,28 @@ func compileChunkedValidated(ctx context.Context, req CompileReq, p, auditor, re
 		out.AdoptedChunks = 0
 		out.FallbackChunks = totalChunks
 		out.TotalChunks = totalChunks
+		out.Audit = validationSummary(out.Validation)
+		out.ElapsedMs = time.Since(startedAt).Milliseconds()
+		return out, nil
+	}
+	if allGenerated && adopted == totalChunks && !req.NoCache && strings.TrimSpace(rawJoined) != "" &&
+		len(babelStructureIssues(req.Text, rawJoined)) == 0 {
+		now := time.Now()
+		cacheMutex.Lock()
+		setDiskCacheEntryLocked(cacheKey, CacheEntry{
+			Compiled:   rawJoined,
+			Model:      p.Model,
+			Mode:       dialect.Name,
+			CreatedAt:  now.Format(time.RFC3339),
+			LastAccess: now.Unix(),
+		})
+		evictCacheIfNeededLocked()
+		cacheMutex.Unlock()
+		scheduleDiskCacheSave()
+	}
+	if req.proxyPath && proxyValidationCacheTTL > 0 && adopted == totalChunks {
+		validationCache.Put(makeValidationCacheKey(req, p.ValidationMode, auditor, reader, rawJoined), cloneValidationResult(out.Validation), proxyValidationCacheTTL)
+		scheduleValidationCacheSave()
 	}
 	out.Audit = validationSummary(out.Validation)
 	out.ElapsedMs = time.Since(startedAt).Milliseconds()
