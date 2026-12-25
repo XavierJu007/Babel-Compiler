@@ -242,12 +242,52 @@ func configEnvFingerprint() string {
 	}, "\x00")
 }
 
-// cloneConfig 让调用方拿到可自由修改的副本，Profiles map 不会被共享。
+func cloneUpstreamRoutes(routes []UpstreamRoute) []UpstreamRoute {
+	if len(routes) == 0 {
+		return nil
+	}
+	out := make([]UpstreamRoute, len(routes))
+	for i, r := range routes {
+		out[i] = r
+		if len(r.Fallbacks) > 0 {
+			out[i].Fallbacks = make([]UpstreamRouteTarget, len(r.Fallbacks))
+			copy(out[i].Fallbacks, r.Fallbacks)
+		}
+	}
+	return out
+}
+
+func stripWorkspaceEnvRefsInRoutes(routes []UpstreamRoute) bool {
+	changed := false
+	for i := range routes {
+		if isEnvSecretRef(routes[i].Primary.APIKey) {
+			routes[i].Primary.APIKey = ""
+			changed = true
+		}
+		for j := range routes[i].Fallbacks {
+			if isEnvSecretRef(routes[i].Fallbacks[j].APIKey) {
+				routes[i].Fallbacks[j].APIKey = ""
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+// cloneConfig 让调用方拿到可自由修改的副本，Profiles map 与嵌套切片不会被共享。
 func cloneConfig(cfg Config) Config {
 	cloned := cfg
 	if cfg.Profiles != nil {
 		cloned.Profiles = make(map[string]Profile, len(cfg.Profiles))
 		for k, v := range cfg.Profiles {
+			v.UpstreamRoutes = cloneUpstreamRoutes(v.UpstreamRoutes)
+			if v.ModelRates != nil {
+				ratesCopy := make(ModelRateMap, len(*v.ModelRates))
+				for rk, rv := range *v.ModelRates {
+					ratesCopy[rk] = rv
+				}
+				v.ModelRates = &ratesCopy
+			}
 			cloned.Profiles[k] = v
 		}
 	}
@@ -317,8 +357,15 @@ func loadConfigFromDiskChecked(path string) (Config, error) {
 	if len(saved.Profiles) > 0 {
 		if workspaceCfg {
 			for name, prof := range saved.Profiles {
+				changed := false
 				if isEnvSecretRef(prof.APIKey) {
 					prof.APIKey = ""
+					changed = true
+				}
+				if stripWorkspaceEnvRefsInRoutes(prof.UpstreamRoutes) {
+					changed = true
+				}
+				if changed {
 					saved.Profiles[name] = prof
 				}
 			}

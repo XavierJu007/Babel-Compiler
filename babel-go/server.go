@@ -517,6 +517,9 @@ func newServerMux() *http.ServeMux {
 				if prof.ModelRates != nil && len(*prof.ModelRates) > 0 {
 					safeProfiles[name]["model_rates"] = *prof.ModelRates
 				}
+				if safeRoutes := buildSafeUpstreamRoutes(prof.UpstreamRoutes); len(safeRoutes) > 0 {
+					safeProfiles[name]["upstream_routes"] = safeRoutes
+				}
 			}
 			cacheMutex.RLock()
 			cacheCount := len(diskCache)
@@ -567,8 +570,9 @@ func newServerMux() *http.ServeMux {
 				CompilerInputUSDPer1M  *float64             `json:"compiler_input_usd_per_1m"`
 				CompilerOutputUSDPer1M *float64             `json:"compiler_output_usd_per_1m"`
 				ConsumerInputUSDPer1M  *float64             `json:"consumer_input_usd_per_1m"`
-				CacheReadDiscount      *float64             `json:"cache_read_discount"`
-				ModelRates             map[string]ModelRate `json:"model_rates"`
+				CacheReadDiscount      *float64              `json:"cache_read_discount"`
+				ModelRates             map[string]ModelRate  `json:"model_rates"`
+				UpstreamRoutes         *[]UpstreamRouteInput `json:"upstream_routes"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				w.WriteHeader(400)
@@ -768,6 +772,15 @@ func newServerMux() *http.ServeMux {
 						existing.ModelRates = nil
 					}
 				}
+				if req.UpstreamRoutes != nil {
+					mergedRoutes, routeErr := mergeUpstreamRoutesInput(existing.UpstreamRoutes, *req.UpstreamRoutes, isWorkspaceConfigPath(configPath()))
+					if routeErr != nil {
+						w.WriteHeader(http.StatusBadRequest)
+						json.NewEncoder(w).Encode(map[string]string{"detail": routeErr.Error()})
+						return
+					}
+					existing.UpstreamRoutes = mergedRoutes
+				}
 				optionErr := validateTokenEncoding(existing.TokenEncoding)
 				if optionErr == nil {
 					optionErr = validateValidationMode(existing.ValidationMode)
@@ -861,6 +874,7 @@ func newServerMux() *http.ServeMux {
 	mux.HandleFunc("/api/test/compiler", handleTestCompiler)
 	mux.HandleFunc("/api/test/upstream", handleTestUpstream)
 	mux.HandleFunc("/api/test/proxy", handleTestProxy)
+	mux.HandleFunc("/api/routes/test", handleAPIRoutesTest)
 
 	mux.HandleFunc("/api/analyze", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -954,6 +968,7 @@ func newServerMux() *http.ServeMux {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == "DELETE" {
 			clearProxyLogs()
+			clearPendingLogRouteMeta()
 			json.NewEncoder(w).Encode(map[string]string{"status": "cleared"})
 			return
 		}
@@ -1212,6 +1227,7 @@ func newServerMux() *http.ServeMux {
 				json.NewEncoder(w).Encode(map[string]string{"detail": "该拦截记录已过期或不存在"})
 				return
 			}
+			hydrateProxyLogRouteMetaSingle(&entry)
 			writeJSONWithWeakETag(w, r, map[string]any{"log": entry})
 			return
 		}
@@ -1246,6 +1262,7 @@ func newServerMux() *http.ServeMux {
 			storage = proxyLogStorageSnapshotLocked()
 			logsMutex.RUnlock()
 		}
+		hydrateProxyLogRouteMeta(list)
 
 		now := time.Now()
 		snapSeq := nextServerSnapshotSeq()

@@ -195,6 +195,7 @@ var cliKnownSubcommands = []string{
 	"ledger",
 	"stats",
 	"serve",
+	"route",
 	"config",
 	"cache",
 	"version",
@@ -349,6 +350,8 @@ func runCLI(args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.W
 		return runCLILedger(rest[1:], stdout, stderr)
 	case "serve":
 		return runCLIServe(rest[1:], stdout, stderr)
+	case "route":
+		return runCLIRoute(rest[1:], stdout, stderr)
 	case "config":
 		return runCLIConfig(rest[1:], stdout, stderr)
 	case "cache":
@@ -1702,6 +1705,7 @@ func printRootHelp(stdout, stderr io.Writer) {
 				{"status", "查看代理运行状态、指标、ROI 与版本更新提示", "Show running proxy status, metrics, ROI & update notice"},
 				{"ledger", "查看代理成本与节省账本（别名 stats；支持 --range/--json/--csv 与离线回退）", "Show proxy cost ledger & savings ROI (alias stats; --range/--json/--csv, offline fallback)"},
 				{"daemon", "列出或停止本机运行中的 Babel 代理实例（list / stop）", "List or stop running local Babel proxy daemons (list / stop)"},
+				{"route", "管理多上游智能路由与首字节前故障转移规则（list / add / remove / test）", "Manage multi-upstream smart routes & pre-first-byte failover (list / add / remove / test)"},
 				{"service", "生成、安装或卸载用户级系统后台服务（print / install / uninstall）", "Print, install, or uninstall OS background service unit"},
 			},
 		},
@@ -2080,6 +2084,25 @@ func printSubcommandHelp(topic string, stdout, stderr io.Writer) bool {
 				{"powershell", cliText("输出 PowerShell 补全脚本", "PowerShell completion script")},
 			},
 			[]string{"babel completion zsh > ~/.zsh/completions/_babel", "eval \"$(babel completion bash)\""},
+		)
+		return true
+	case "route":
+		printTopic(
+			"babel route <list|add|remove|test> [flags]",
+			"管理多上游模型路由与首字节前故障转移规则（不借用编译模型密钥）。",
+			"Manage multi-upstream model routing rules & pre-first-byte failover (never borrows compiler key).",
+			[][2]string{
+				{"list [--profile p] [--json]", cliText("列出当前配置方案的全部上游路由（密钥已脱敏）", "List saved upstream routes for the profile (keys redacted)")},
+				{"add --name n --protocol p --model glob --url u", cliText("新增路由规则（支持 --fallback 重复指定、--api-key env:VAR、--model-rewrite）", "Add route (--fallback repeatable, --api-key env:VAR, --model-rewrite)")},
+				{"remove <id-or-name>", cliText("按 ID 或名称移除指定路由规则", "Remove a route by ID or name")},
+				{"test --protocol p --model m [--json]", cliText("离线模拟路由匹配并预览主备目标链", "Dry-run route matching and preview primary/fallback chain")},
+			},
+			[]string{
+				"babel route list --json",
+				"babel route add --name claude-ha --protocol anthropic --model 'claude-*' --url https://api.anthropic.com --fallback https://backup.example.com --api-key env:ANTHROPIC_KEY",
+				"babel route test --protocol anthropic --model claude-sonnet-4 --json",
+				"babel route remove claude-ha",
+			},
 		)
 		return true
 	case "version":
