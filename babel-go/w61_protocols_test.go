@@ -263,6 +263,203 @@ func TestW61_P0_1_OpenAIStrictModePreservesEmptyRequiredAndCacheIsolation(t *tes
 	}
 }
 
+func TestW61_P0_1_InlineSchemaStrictTruePropagatesToDescendants(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	resetToolSchemaArtifactCache()
+	resetToolWarmDecodeCache()
+
+	makeInlineStrictSchema := func(withPrunable bool) map[string]any {
+		s := map[string]any{
+			"strict":   true,
+			"type":     "object",
+			"required": []any{},
+			"properties": map[string]any{
+				"child": map[string]any{
+					"type":     "object",
+					"required": []any{},
+				},
+			},
+		}
+		if withPrunable {
+			s["examples"] = []any{}
+		}
+		return s
+	}
+
+	assertRootAndChildRequired := func(t *testing.T, label string, params map[string]any) {
+		t.Helper()
+		if reqs, ok := params["required"].([]any); !ok || len(reqs) != 0 {
+			t.Fatalf("%s: root required:[] was stripped or corrupted: %#v", label, params)
+		}
+		child := params["properties"].(map[string]any)["child"].(map[string]any)
+		if reqs, ok := child["required"].([]any); !ok || len(reqs) != 0 {
+			t.Fatalf("%s: child required:[] was stripped or corrupted: %#v", label, child)
+		}
+	}
+
+	// 1. Direct COW, InPlace (+ rollback), and hasPrunableProxySchemaNodeWithOptions checks
+	// for pure inline strict:true schema (must be non-prunable and unchanged).
+	pureSchema := makeInlineStrictSchema(false)
+	if hasPrunableProxySchemaNodeWithOptions(pureSchema, 0, false, false, "", computeSchemaReachability(pureSchema)) {
+		t.Fatalf("expected hasPrunableProxySchemaNodeWithOptions=false for inline strict:true schema with only required:[]")
+	}
+	purePruned, pureChanged := assertSchemaPruneCOWInPlaceRollback(t, func() map[string]any {
+		return makeInlineStrictSchema(false)
+	})
+	if pureChanged {
+		t.Fatalf("expected pure inline strict:true schema unchanged, got %#v", purePruned)
+	}
+	assertRootAndChildRequired(t, "direct-pure", purePruned)
+
+	// 2. Inline strict:true schema WITH a prunable key (examples:[]):
+	// examples:[] must be pruned while both root and child required:[] remain intact.
+	mixedSchema := makeInlineStrictSchema(true)
+	if !hasPrunableProxySchemaNodeWithOptions(mixedSchema, 0, false, false, "", computeSchemaReachability(mixedSchema)) {
+		t.Fatalf("expected hasPrunableProxySchemaNodeWithOptions=true when examples:[] is present")
+	}
+	mixedPruned, mixedChanged := assertSchemaPruneCOWInPlaceRollback(t, func() map[string]any {
+		return makeInlineStrictSchema(true)
+	})
+	if !mixedChanged {
+		t.Fatalf("expected examples:[] to be pruned on inline strict:true schema")
+	}
+	if _, hasEx := mixedPruned["examples"]; hasEx {
+		t.Fatalf("expected examples:[] pruned on inline strict:true schema, got %#v", mixedPruned)
+	}
+	assertRootAndChildRequired(t, "direct-mixed", mixedPruned)
+
+	// 3. Inline strict:true on a descendant subtree propagates downward without affecting non-strict parent.
+	subPruned, subChanged := assertSchemaPruneCOWInPlaceRollback(t, func() map[string]any {
+		return map[string]any{
+			"type":     "object",
+			"required": []any{}, // non-strict root -> PRUNE
+			"properties": map[string]any{
+				"strict_branch": map[string]any{
+					"strict":   true,
+					"type":     "object",
+					"required": []any{}, // inline strict -> PRESERVE
+					"properties": map[string]any{
+						"grandchild": map[string]any{
+							"type":     "object",
+							"required": []any{}, // inherited strict -> PRESERVE
+						},
+					},
+				},
+			},
+		}
+	})
+	if !subChanged {
+		t.Fatalf("expected non-strict root required:[] to be pruned")
+	}
+	if _, hasRootReq := subPruned["required"]; hasRootReq {
+		t.Fatalf("expected non-strict root required:[] to be pruned, got %#v", subPruned)
+	}
+	branch := subPruned["properties"].(map[string]any)["strict_branch"].(map[string]any)
+	if reqs, ok := branch["required"].([]any); !ok || len(reqs) != 0 {
+		t.Fatalf("expected inline strict child required:[] preserved, got %#v", branch)
+	}
+	grandchild := branch["properties"].(map[string]any)["grandchild"].(map[string]any)
+	if reqs, ok := grandchild["required"].([]any); !ok || len(reqs) != 0 {
+		t.Fatalf("expected descendant grandchild required:[] preserved, got %#v", grandchild)
+	}
+
+	// 4. Tool-list helpers (no outer tool/function strict flag; strict:true lives inline on parameters).
+	inlineToolList := []any{
+		map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":       "inline_strict_only",
+				"parameters": makeInlineStrictSchema(false),
+			},
+		},
+	}
+	if hasPrunableToolsListSchemas(inlineToolList, false) {
+		t.Fatalf("expected hasPrunableToolsListSchemas=false for inline strict:true tool with only required:[]")
+	}
+	if prunedTool, ch := pruneSingleToolCOW(inlineToolList[0], false); ch {
+		t.Fatalf("expected pruneSingleToolCOW unchanged for inline strict:true tool, got %#v", prunedTool)
+	}
+	var undo []schemaUndoEntry
+	pruneSingleToolInPlace(inlineToolList[0], false, &undo)
+	if len(undo) != 0 {
+		t.Fatalf("expected pruneSingleToolInPlace unchanged for inline strict:true tool, got undo=%d", len(undo))
+	}
+
+	// 5. Live /v1/chat/completions proxy round-trip (both pure inline strict:true and mixed with examples:[] + warm cache hit).
+	var capturedBodies []map[string]any
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		doc, err := decodeProxyPayload(raw)
+		if err != nil {
+			t.Errorf("decode upstream body failed: %v", err)
+		}
+		capturedBodies = append(capturedBodies, doc)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chat_inline_strict","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":42}}`)
+	}))
+	defer upstream.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "w61-inline-strict",
+		Profiles: map[string]Profile{
+			"w61-inline-strict": {
+				Name:           "w61-inline-strict",
+				UpstreamOpenAI: upstream.URL + "/v1",
+				StrategyPreset: StrategyPresetLocalOnly,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = applyStrategyPresetToRuntime(StrategyPresetLocalOnly)
+	mux := newServerMux()
+
+	sendChat := func(withPrunable bool) {
+		body := map[string]any{
+			"model":    "gpt-4o",
+			"messages": []any{map[string]any{"role": "user", "content": "ping"}},
+			"tools": []any{
+				map[string]any{
+					"type": "function",
+					"function": map[string]any{
+						"name":       "inline_strict_tool",
+						"parameters": makeInlineStrictSchema(withPrunable),
+					},
+				},
+			},
+		}
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer up-key")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("/v1/chat/completions failed: status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+
+	sendChat(false) // pure inline strict:true (cold)
+	sendChat(false) // pure inline strict:true (warm)
+	sendChat(true)  // inline strict:true + prunable examples:[] (cold -> prunes examples, keeps required:[])
+	sendChat(true)  // inline strict:true + prunable examples:[] (warm cache hit)
+
+	for i, doc := range capturedBodies {
+		params := doc["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)["parameters"].(map[string]any)
+		assertRootAndChildRequired(t, "live-chat-body["+strconv.Itoa(i)+"]", params)
+		if i >= 2 {
+			if _, hasEx := params["examples"]; hasEx {
+				t.Fatalf("live-chat-body[%d]: expected examples:[] pruned while preserving required:[]", i)
+			}
+		}
+	}
+}
+
 func TestW61_Rank4a_FastMCPRedundantTitlePruningAndRollbackParity(t *testing.T) {
 	// Verify trivial property title restatements are pruned while root titles,
 	// informative property titles, and non-property titles are strictly preserved,

@@ -2451,6 +2451,9 @@ func pruneJSONSchemaCOWWithReach(node map[string]any, depth int, compactDescs, s
 	if node == nil || depth > maxSchemaTraversalDepth {
 		return node, false
 	}
+	if isToolHolderStrict(node) {
+		strict = true
+	}
 	var cloned map[string]any
 	if desc, ok := node["description"].(string); ok {
 		if strings.TrimSpace(desc) == "" {
@@ -2756,6 +2759,9 @@ func hasPrunableProxySchemaNodeWithOptions(node map[string]any, depth int, compa
 	if node == nil || depth > maxSchemaTraversalDepth {
 		return false
 	}
+	if isToolHolderStrict(node) {
+		strict = true
+	}
 	if desc, ok := node["description"].(string); ok {
 		if strings.TrimSpace(desc) == "" {
 			return true
@@ -2963,6 +2969,9 @@ func pruneJSONSchemaInPlaceWithStrict(node map[string]any, depth int, compactDes
 func pruneJSONSchemaInPlaceWithReach(node map[string]any, depth int, compactDescs, strict bool, propKey string, reach *schemaReachability, undo *[]schemaUndoEntry) {
 	if node == nil || depth > maxSchemaTraversalDepth {
 		return
+	}
+	if isToolHolderStrict(node) {
+		strict = true
 	}
 	if desc, ok := node["description"].(string); ok {
 		if strings.TrimSpace(desc) == "" {
