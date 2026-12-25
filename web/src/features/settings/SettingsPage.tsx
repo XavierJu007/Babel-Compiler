@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Save } from 'lucide-react';
 import {
   apiClient,
+  BabelApiError,
   clearBabelAuthToken,
   getBabelAuthToken,
   setBabelAuthToken,
@@ -15,6 +16,12 @@ import type {
   TestUpstreamResponse,
 } from '../../api/types';
 import type { ProviderPreset } from '../../components/settings/ProfilePresetsSection';
+import {
+  defaultPolicyControlsForPreset,
+  resolvePolicyControlsFromServer,
+  validateAdaptiveBudgetTokens,
+  type ProxyPolicyControlDraft,
+} from '../../components/settings/ProxyPolicyControlsSection';
 import Button from '../../components/ui/Button';
 import ConfirmDialog from '../../components/ui/ConfirmDialog';
 import Skeleton from '../../components/ui/Skeleton';
@@ -73,8 +80,19 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
   const restoredDraft = drafts?.settingsDraft?.draft as ProfileDraft | null | undefined;
   const [selectedProfile, setSelectedProfile] = useState(drafts?.settingsDraft?.selectedProfile || '');
   const [draft, setDraft] = useState<ProfileDraft>(() => restoredDraft ?? createEmptyDraft('default'));
-  const [dirty, setDirty] = useState<boolean>(Boolean(drafts?.settingsDraft?.dirty));
+  const [profileDirty, setProfileDirty] = useState<boolean>(Boolean(drafts?.settingsDraft?.dirty));
+  const [policyControls, setPolicyControls] = useState<ProxyPolicyControlDraft>(() =>
+    resolvePolicyControlsFromServer(
+      (restoredDraft ?? createEmptyDraft('default')).strategyPreset,
+      health?.effective_policy ?? health?.proxy_speed,
+    ),
+  );
+  const [policyControlsDirty, setPolicyControlsDirty] = useState(false);
+  const [applyingPolicy, setApplyingPolicy] = useState(false);
+  const [policyStatus, setPolicyStatus] = useState<{ tone: 'ok' | 'warn' | 'error'; text: string } | null>(null);
   const [selfLoopWarning, setSelfLoopWarning] = useState(false);
+
+  const dirty = profileDirty || policyControlsDirty;
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [testingCompiler, setTestingCompiler] = useState(false);
@@ -97,6 +115,12 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
 
   const dirtyRef = useRef(dirty);
   dirtyRef.current = dirty;
+  const profileDirtyRef = useRef(profileDirty);
+  profileDirtyRef.current = profileDirty;
+  const policyControlsDirtyRef = useRef(policyControlsDirty);
+  policyControlsDirtyRef.current = policyControlsDirty;
+  const healthRef = useRef(health);
+  healthRef.current = health;
   const selectedProfileRef = useRef(selectedProfile);
   selectedProfileRef.current = selectedProfile;
 
@@ -107,10 +131,10 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
     setSettingsDirty?.(dirty);
     setSettingsDraft?.({
       selectedProfile,
-      dirty,
+      dirty: profileDirty,
       draft: draft as unknown as Record<string, unknown>,
     });
-  }, [dirty, draft, selectedProfile, setSettingsDirty, setSettingsDraft]);
+  }, [dirty, draft, profileDirty, selectedProfile, setSettingsDirty, setSettingsDraft]);
 
   const hydrateFromConfig = useCallback((data: ConfigResponse, preferredProfile?: string, forceHydrate = false) => {
     const profiles = data.profiles || {};
@@ -121,14 +145,25 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
       names[0] ||
       'default';
 
-    if (!dirtyRef.current || forceHydrate) {
-      const { draft: hydrated, hadSelfLoop } = profileToDraft(targetName, profiles[targetName]);
+    const { draft: hydrated, hadSelfLoop } = profileToDraft(targetName, profiles[targetName]);
+
+    if (!profileDirtyRef.current || forceHydrate) {
       setSelectedProfile(profiles[targetName] ? targetName : '');
       setDraft(hydrated);
       setSelfLoopWarning(hadSelfLoop);
-      setDirty(false);
+      setProfileDirty(false);
       setCompilerProbe(null);
       setCompilerProbeErr('');
+    }
+    if (!policyControlsDirtyRef.current || forceHydrate) {
+      setPolicyControls(
+        resolvePolicyControlsFromServer(
+          hydrated.strategyPreset,
+          data.effective_policy ?? healthRef.current?.effective_policy ?? healthRef.current?.proxy_speed,
+          profiles[targetName],
+        ),
+      );
+      setPolicyControlsDirty(false);
     }
   }, []);
 
@@ -185,7 +220,7 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
       setCompilerProbe(null);
       setCompilerProbeErr('');
     }
-    setDirty(true);
+    setProfileDirty(true);
   };
 
   const executeSelectProfile = useCallback(
@@ -197,7 +232,16 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
       setSelectedProfile(name);
       setDraft(hydrated);
       setSelfLoopWarning(hadSelfLoop);
-      setDirty(false);
+      setProfileDirty(false);
+      setPolicyControls(
+        resolvePolicyControlsFromServer(
+          hydrated.strategyPreset,
+          config.effective_policy ?? healthRef.current?.effective_policy ?? healthRef.current?.proxy_speed,
+          prof,
+        ),
+      );
+      setPolicyControlsDirty(false);
+      setPolicyStatus(null);
       setCompilerProbe(null);
       setCompilerProbeErr('');
       setStatusBanner(null);
@@ -223,9 +267,13 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
       candidate = `custom-${idx++}`;
     }
     setSelectedProfile('');
-    setDraft(createEmptyDraft(candidate));
+    const empty = createEmptyDraft(candidate);
+    setDraft(empty);
     setSelfLoopWarning(false);
-    setDirty(true);
+    setProfileDirty(true);
+    setPolicyControls(defaultPolicyControlsForPreset(empty.strategyPreset));
+    setPolicyControlsDirty(false);
+    setPolicyStatus(null);
     setCompilerProbe(null);
     setCompilerProbeErr('');
     setStatusBanner(null);
@@ -259,7 +307,7 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
       apiKeyMasked: '',
       fallbackProfile: prev.fallbackProfile === candidate ? '' : prev.fallbackProfile,
     }));
-    setDirty(true);
+    setProfileDirty(true);
     setCompilerProbe(null);
     setCompilerProbeErr('');
     const msg = `已复制为新草稿 [${candidate}]，请填好凭据后保存。`;
@@ -322,7 +370,7 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
     setSelfLoopWarning(false);
     setCompilerProbe(null);
     setCompilerProbeErr('');
-    setDirty(true);
+    setProfileDirty(true);
     setStatusBanner({
       tone: 'warn',
       text: `已填充 ${preset.label} 编译模型预设，并清空旧密钥占位与关联方案字段。请填写 API Key 后保存。`,
@@ -331,8 +379,88 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
 
   const handleSelectStrategyPreset = (presetId: StrategyPresetId) => {
     updateDraft({ strategyPreset: presetId });
+    if (!policyControlsDirtyRef.current && presetId !== 'custom') {
+      setPolicyControls(defaultPolicyControlsForPreset(presetId));
+    }
     if (presetId === 'custom') {
       setAdvancedOpen(true);
+    }
+  };
+
+  const handleChangePolicyControls = (patch: Partial<ProxyPolicyControlDraft>) => {
+    setPolicyControls((prev) => ({ ...prev, ...patch }));
+    setPolicyControlsDirty(true);
+    setPolicyStatus(null);
+  };
+
+  const handleResetPolicyControls = () => {
+    setPolicyControls(
+      resolvePolicyControlsFromServer(
+        draft.strategyPreset,
+        config?.effective_policy ?? health?.effective_policy ?? health?.proxy_speed,
+        config?.profiles?.[selectedProfile],
+      ),
+    );
+    setPolicyControlsDirty(false);
+    setPolicyStatus(null);
+  };
+
+  const handleApplyPolicyControls = async () => {
+    if (applyingPolicy || isSubmitting || isOffline) return;
+    const budgetCheck = validateAdaptiveBudgetTokens(policyControls.adaptiveBudgetInput);
+    if (!budgetCheck.valid) {
+      setPolicyStatus({ tone: 'error', text: budgetCheck.error });
+      pushToast({ tone: 'error', title: '策略参数校验失败', description: budgetCheck.error });
+      return;
+    }
+
+    const currentRevision = config?.policy_revision ?? health?.policy_revision;
+    setApplyingPolicy(true);
+    setPolicyStatus(null);
+    try {
+      const res = await apiClient.postLogAction({
+        action: 'update_policy',
+        slim_tool_descriptions: policyControls.slimToolDescriptions,
+        adaptive_budget_tokens: budgetCheck.value,
+        bypass_prefix_cache_guard: policyControls.bypassPrefixCacheGuard,
+        ...(typeof currentRevision === 'number' ? { expected_policy_revision: currentRevision } : {}),
+      });
+      const nextEffPolicy = res.effective_policy ?? res.proxy_speed;
+      configQuery.setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              effective_policy: nextEffPolicy ?? prev.effective_policy,
+              configured_preset: res.configured_preset ?? prev.configured_preset,
+              effective_preset: res.effective_preset ?? prev.effective_preset,
+              override_sources: res.override_sources ?? prev.override_sources,
+              policy_revision: typeof res.policy_revision === 'number' ? res.policy_revision : prev.policy_revision,
+            }
+          : prev,
+      );
+      runtime.patchRuntimePolicy({
+        proxy_speed: res.proxy_speed,
+        effective_policy: nextEffPolicy,
+        ...(res.override_sources ? { override_sources: res.override_sources } : {}),
+        ...(typeof res.policy_revision === 'number' ? { policy_revision: res.policy_revision } : {}),
+      });
+      setPolicyControls(
+        resolvePolicyControlsFromServer(draft.strategyPreset, nextEffPolicy, config?.profiles?.[selectedProfile]),
+      );
+      setPolicyControlsDirty(false);
+      const okMsg = '运行时代理策略已更新并立即生效。';
+      setPolicyStatus({ tone: 'ok', text: okMsg });
+      pushToast({ tone: 'ok', title: '运行时代理策略已更新', description: okMsg });
+      notifyHealthRefresh(onRefreshHealth);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '更新运行时策略失败';
+      setPolicyStatus({ tone: 'error', text: `应用策略失败：${msg}` });
+      pushToast({ tone: 'error', title: '应用运行时策略失败', description: msg });
+      if (err instanceof BabelApiError && err.status === 409) {
+        void configQuery.refetch({ silent: true });
+      }
+    } finally {
+      setApplyingPolicy(false);
     }
   };
 
@@ -419,6 +547,17 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
       return;
     }
 
+    const shouldApplyPolicyControls = policyControlsDirtyRef.current;
+    const budgetCheck = shouldApplyPolicyControls
+      ? validateAdaptiveBudgetTokens(policyControls.adaptiveBudgetInput)
+      : { valid: true, value: 0, error: '' };
+    if (shouldApplyPolicyControls && !budgetCheck.valid) {
+      setPolicyStatus({ tone: 'error', text: budgetCheck.error });
+      setStatusBanner({ tone: 'error', text: budgetCheck.error });
+      pushToast({ tone: 'error', title: '策略参数校验失败', description: budgetCheck.error });
+      return;
+    }
+
     const safeFallback = draft.fallbackProfile.trim() === profileName ? '' : draft.fallbackProfile.trim();
     if (draft.fallbackProfile.trim() === profileName) {
       setSelfLoopWarning(true);
@@ -452,6 +591,36 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
         ...(draft.strategyPreset !== 'compat_default' ? { strategy_preset: draft.strategyPreset } : {}),
       });
 
+      if (shouldApplyPolicyControls) {
+        try {
+          const policyRes = await apiClient.postLogAction({
+            action: 'update_policy',
+            slim_tool_descriptions: policyControls.slimToolDescriptions,
+            adaptive_budget_tokens: budgetCheck.value,
+            bypass_prefix_cache_guard: policyControls.bypassPrefixCacheGuard,
+          });
+          runtime.patchRuntimePolicy({
+            proxy_speed: policyRes.proxy_speed,
+            effective_policy: policyRes.effective_policy ?? policyRes.proxy_speed,
+            ...(policyRes.override_sources ? { override_sources: policyRes.override_sources } : {}),
+            ...(typeof policyRes.policy_revision === 'number'
+              ? { policy_revision: policyRes.policy_revision }
+              : {}),
+          });
+          setPolicyStatus({ tone: 'ok', text: '运行时代理策略已随方案保存同步生效。' });
+        } catch (policyErr) {
+          const policyMsg = policyErr instanceof Error ? policyErr.message : '未知错误';
+          setPolicyControlsDirty(true);
+          setPolicyStatus({ tone: 'error', text: `应用运行时策略失败：${policyMsg}` });
+          setStatusBanner({
+            tone: 'warn',
+            text: `方案配置已保存，但运行时策略开关更新失败：${policyMsg}。请重试应用策略。`,
+          });
+          pushToast({ tone: 'warn', title: '策略开关更新失败', description: policyMsg });
+          return;
+        }
+      }
+
       notifyHealthRefresh(onRefreshHealth);
 
       try {
@@ -462,7 +631,7 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
         setStatusBanner({ tone: 'ok', text: okMsg });
         pushToast({ tone: 'ok', title: `方案 [${profileName}] 已保存并激活`, description: '配置回读校验一致。' });
       } catch (verifyErr) {
-        setDirty(true);
+        setProfileDirty(true);
         const verifyMsg = verifyErr instanceof Error ? verifyErr.message : '未知错误';
         setStatusBanner({
           tone: 'warn',
@@ -719,13 +888,21 @@ export default function SettingsPage({ health: propHealth, authRevision, onRefre
 
           <StrategySettings
             strategyPreset={draft.strategyPreset}
+            isOffline={isOffline}
             isSubmitting={isSubmitting}
             configuredPreset={config?.configured_preset ?? health?.configured_preset}
             effectivePreset={config?.effective_preset ?? health?.effective_preset}
             effectivePolicy={config?.effective_policy ?? health?.effective_policy ?? health?.proxy_speed}
             overrideSources={config?.override_sources ?? health?.override_sources}
             policyRevision={config?.policy_revision ?? health?.policy_revision}
+            policyControls={policyControls}
+            policyControlsDirty={policyControlsDirty}
+            applyingPolicy={applyingPolicy}
+            policyStatus={policyStatus}
             onSelectStrategyPreset={handleSelectStrategyPreset}
+            onChangePolicyControls={handleChangePolicyControls}
+            onApplyPolicyControls={() => void handleApplyPolicyControls()}
+            onResetPolicyControls={handleResetPolicyControls}
           />
 
           <VerificationSettings

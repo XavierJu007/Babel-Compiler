@@ -1,28 +1,47 @@
 import type { ProxySpeedSummary, StrategyPresetId } from '../../../api/types';
+import ProxyPolicyControlsSection, {
+  type ProxyPolicyControlDraft,
+} from '../../../components/settings/ProxyPolicyControlsSection';
 import StatusTag from '../../../components/ui/StatusTag';
 import EffectivePolicySummary from '../../../shared/components/EffectivePolicySummary';
 import { STRATEGY_PRESET_CARDS, type DraftStrategyPreset } from '../useSettingsDraft';
 
 export interface StrategySettingsProps {
   strategyPreset: DraftStrategyPreset;
+  isOffline: boolean;
   isSubmitting: boolean;
   configuredPreset?: string;
   effectivePreset?: string;
   effectivePolicy?: ProxySpeedSummary | null;
   overrideSources?: Record<string, string> | null;
   policyRevision?: number;
+  policyControls: ProxyPolicyControlDraft;
+  policyControlsDirty: boolean;
+  applyingPolicy: boolean;
+  policyStatus?: { tone: 'ok' | 'warn' | 'error'; text: string } | null;
   onSelectStrategyPreset: (presetId: StrategyPresetId) => void;
+  onChangePolicyControls: (patch: Partial<ProxyPolicyControlDraft>) => void;
+  onApplyPolicyControls: () => void;
+  onResetPolicyControls: () => void;
 }
 
 export default function StrategySettings({
   strategyPreset,
+  isOffline,
   isSubmitting,
   configuredPreset,
   effectivePreset,
   effectivePolicy,
   overrideSources,
   policyRevision,
+  policyControls,
+  policyControlsDirty,
+  applyingPolicy,
+  policyStatus,
   onSelectStrategyPreset,
+  onChangePolicyControls,
+  onApplyPolicyControls,
+  onResetPolicyControls,
 }: StrategySettingsProps) {
   const isCompatDefault = strategyPreset === 'compat_default';
   const badgeLabel = isCompatDefault
@@ -98,6 +117,21 @@ export default function StrategySettings({
           })}
         </div>
       </fieldset>
+
+      {/* Milestone 1 (v2.7.0): Fine-grained runtime policy controls */}
+      <ProxyPolicyControlsSection
+        controls={policyControls}
+        controlsDirty={policyControlsDirty}
+        strategyPreset={strategyPreset}
+        overrideSources={overrideSources}
+        isOffline={isOffline}
+        isSubmitting={isSubmitting}
+        applyingPolicy={applyingPolicy}
+        policyStatus={policyStatus}
+        onChange={onChangePolicyControls}
+        onApplyPolicy={onApplyPolicyControls}
+        onResetPolicy={onResetPolicyControls}
+      />
 
       {/* R2-P2-08: Transparent Effective Policy & Override Sources */}
       <EffectivePolicySummary

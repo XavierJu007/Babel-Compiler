@@ -159,6 +159,9 @@ export interface SafeProfile {
   consumer_input_usd_per_1m: number;
   cache_read_discount: number;
   strategy_preset?: StrategyPresetId | string;
+  slim_tool_descriptions?: boolean;
+  adaptive_budget_tokens?: number;
+  bypass_prefix_cache_guard?: boolean;
   upstream_profile?: UpstreamProfileSummary;
   compiler_profile?: CompilerProfileSummary;
 }
@@ -203,6 +206,9 @@ export interface ConfigSaveRequest {
   cache_read_discount?: number;
   proxy_history_distill?: boolean | string;
   strategy_preset?: StrategyPresetId;
+  slim_tool_descriptions?: boolean;
+  adaptive_budget_tokens?: number;
+  bypass_prefix_cache_guard?: boolean;
 }
 
 export interface ClearHistoryResponse {
@@ -476,8 +482,56 @@ export interface CompileResp {
   strategy?: string;
   reason?: string;
   elapsed_ms: number;
+  adopted_chunks?: number;
+  fallback_chunks?: number;
+  total_chunks?: number;
   validation: ValidationResult;
   stats: CompileStats;
+}
+
+export type CompileResponse = CompileResp;
+
+export interface ABEvalRequest {
+  text: string;
+  domain?: string;
+  profile?: string;
+  question?: string;
+  upstream_protocol?: ProxyProtocolId;
+  upstream_url?: string;
+  upstream_model?: string;
+  upstream_api_key?: string;
+  run_upstream?: boolean;
+}
+
+export interface ABEvalValidationSummary {
+  status: string;
+  method?: string;
+  summary?: string;
+  issues?: string[];
+}
+
+export interface ABEvalResponse {
+  original: string;
+  compiled: string;
+  orig_tokens: number;
+  comp_tokens: number;
+  saved_tokens: number;
+  saved_pct: number;
+  compile_ms: number;
+  adopted_chunks?: number;
+  fallback_chunks?: number;
+  total_chunks?: number;
+  validation?: ABEvalValidationSummary;
+  upstream_ran: boolean;
+  upstream_error?: string;
+  orig_reply?: string;
+  comp_reply?: string;
+  orig_latency_ms?: number;
+  comp_latency_ms?: number;
+  orig_prompt_tokens?: number;
+  comp_prompt_tokens?: number;
+  overlap_score?: number;
+  net_usd_delta?: number;
 }
 
 export interface ValidateRequest extends CompileReq {
@@ -610,6 +664,9 @@ export interface ProxySpeedSummary {
   compress_tool_descriptions: boolean;
   tool_result_distill: ToolResultDistillMode | string;
   enable_code_block_dedup?: boolean;
+  slim_tool_descriptions?: boolean;
+  adaptive_budget_tokens?: number;
+  bypass_prefix_cache_guard?: boolean;
   warmup_user_min_hits: number;
   min_runes: number;
   skip_non_prose: boolean;
@@ -621,6 +678,8 @@ export interface ProxySpeedSummary {
   default_domains: string[];
   tool_result_keep_recent: number;
 }
+
+export type ProxyPolicy = ProxySpeedSummary;
 
 export interface ProxyMetrics {
   requests_total: number;
@@ -947,6 +1006,9 @@ export interface ProxyPolicyPatch {
   compress_tool_descriptions?: boolean;
   tool_result_distill?: ToolResultDistillMode | boolean | string;
   enable_code_block_dedup?: boolean;
+  slim_tool_descriptions?: boolean;
+  adaptive_budget_tokens?: number;
+  bypass_prefix_cache_guard?: boolean;
   async_warmup?: boolean;
   local_fast_path?: boolean;
   compile_budget?: string;
@@ -954,6 +1016,8 @@ export interface ProxyPolicyPatch {
   default_domains?: string;
   tool_result_keep_recent?: number;
 }
+
+export type UpdatePolicyRequest = ProxyPolicyPatch;
 
 export interface ProxyLogActionRequest extends ProxyPolicyPatch {
   action: 'toggle_redact' | 'reset_circuit' | 'update_policy';
@@ -973,6 +1037,7 @@ export interface ProxyLogActionResponse {
   policy_mode?: PolicyMode | string;
   experiment_state?: ExperimentState | string;
   configured_preset?: StrategyPresetId | string;
+  effective_preset?: StrategyPresetId | string;
   effective_policy?: ProxySpeedSummary;
   override_sources?: Record<string, string>;
   policy_revision?: number;

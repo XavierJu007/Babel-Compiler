@@ -365,4 +365,63 @@ describe('CompilerView', () => {
     fireEvent.click(screen.getByRole('button', { name: '统一' }));
     expect(screen.getByText(/对比视图 · 统一差异/)).toBeInTheDocument();
   });
+
+  it('displays partial chunk adoption telemetry and switches to 真实 A/B 保真对比 preserving shared prompt draft', async () => {
+    vi.spyOn(apiClient, 'compileStream').mockResolvedValue({
+      ...makeCompileResp('partial chunk output'),
+      strategy: 'llm_parallel',
+      adopted_chunks: 3,
+      fallback_chunks: 1,
+      total_chunks: 4,
+    });
+    const abSpy = vi.spyOn(apiClient, 'compileABEval').mockResolvedValue({
+      original: 'Long coding agent instructions',
+      compiled: 'Compact coding agent instructions',
+      orig_tokens: 180,
+      comp_tokens: 92,
+      saved_tokens: 88,
+      saved_pct: 48.9,
+      compile_ms: 145,
+      adopted_chunks: 2,
+      fallback_chunks: 0,
+      total_chunks: 2,
+      validation: { status: 'passed', method: 'llm_compare' },
+      upstream_ran: false,
+    });
+
+    render(
+      <ToastProvider>
+        <CompilerView health={MOCK_HEALTH} authRevision={0} />
+      </ToastProvider>,
+    );
+
+    const input = screen.getByLabelText('原文 Prompt');
+    fireEvent.change(input, { target: { value: 'Long coding agent instructions' } });
+    fireEvent.click(screen.getByRole('button', { name: '编译' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('chunk-adoption-tag')).toHaveTextContent('分块采纳 3/4（回退 1）');
+      expect(screen.getByTestId('chunk-adoption-summary')).toHaveTextContent('分段并行采纳：3/4 块');
+    });
+
+    // Switch workbench mode to 真实 A/B 保真对比 -> shared prompt draft carries over
+    fireEvent.click(screen.getByRole('button', { name: '真实 A/B 保真对比' }));
+    expect(screen.getByTestId('ab-compare-panel')).toBeInTheDocument();
+    expect(
+      (screen.getByLabelText('真实 A/B 保真对比（原文 vs 巴别语压缩）') as HTMLTextAreaElement).value,
+    ).toBe('Long coding agent instructions');
+
+    fireEvent.click(screen.getByRole('button', { name: '开始 A/B 保真对比' }));
+    await waitFor(() => {
+      expect(abSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          text: 'Long coding agent instructions',
+          profile: 'main',
+          run_upstream: false,
+        }),
+        expect.any(AbortSignal),
+      );
+      expect(screen.getByTestId('ab-chunk-adoption')).toHaveTextContent('分块采纳 2/2（全部通过）');
+    });
+  });
 });
