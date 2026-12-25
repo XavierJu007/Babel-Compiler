@@ -493,9 +493,6 @@ func CheckBlindReadingGrounding(reading BlindReading, candidate string) []string
 			if clause.Body != action || clause.Kind == "ambiguous" || !clause.ScopeKnown || !unambiguousBlindMarker(clause.Marker) {
 				continue
 			}
-			if len(relation.Conditions) > 0 || relation.Scope != "" {
-				continue
-			}
 			if clause.Scope != "" {
 				if !normSubjectReady {
 					normSubject = NormalizeClause(relation.Subject)

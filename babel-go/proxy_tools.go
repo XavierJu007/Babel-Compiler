@@ -1031,16 +1031,40 @@ func walkSchemaDescriptionNodes(ctx context.Context, toolLabel string, includeLa
 			}
 		}
 	}
+	for _, childKey := range schemaSingleChildKeywords {
+		if childMap, ok := node[childKey].(map[string]any); ok {
+			if (ctx != nil && ctx.Err() != nil) || (shouldStop != nil && shouldStop()) {
+				return
+			}
+			childLabel := ""
+			if includeLabel {
+				childLabel = appendToolLabelSegment(toolLabel, "."+childKey)
+			}
+			walkSchemaDescriptionNodes(ctx, childLabel, includeLabel, childMap, depth+1, shouldStop, onNode)
+		}
+	}
 }
 
 func collectSchemaBlocksDepthWithMinRunes(ctx context.Context, toolLabel string, node map[string]any, encoding string, minRunes, depth int, blocks *[]proxyTextBlock, estOrig, estComp *int) {
+	effectiveMinRunes := minRunes
+	if effectiveMinRunes <= 0 {
+		effectiveMinRunes = snapshotProxyPolicy().MinRunes
+	}
 	walkSchemaDescriptionNodes(ctx, toolLabel, true, node, depth, func() bool {
 		return len(*blocks) >= maxProxyCollectedBlocks
 	}, func(label string, m map[string]any) {
-		if desc, ok := m["description"].(string); ok {
-			target := m
-			appendProxyTextBlockWithMinRunesContext(ctx, blocks, label, desc, encoding, minRunes, nil, func(v string) { target["description"] = v }, estOrig, estComp)
+		desc, ok := m["description"].(string)
+		if !ok {
+			return
 		}
+		if len(*blocks) >= maxProxyCollectedBlocks || !hasAtLeastRunes(strings.TrimSpace(desc), effectiveMinRunes) {
+			t := countProxyTokensContext(ctx, desc, encoding)
+			*estOrig += t
+			*estComp += t
+			return
+		}
+		target := m
+		appendProxyTextBlockWithMinRunesContext(ctx, blocks, label, desc, encoding, effectiveMinRunes, nil, func(v string) { target["description"] = v }, estOrig, estComp)
 	})
 }
 
@@ -1050,6 +1074,28 @@ func hasCacheControl(m map[string]any) bool {
 	}
 	v, ok := m["cache_control"]
 	return ok && v != nil
+}
+
+func toolHasCacheControl(item map[string]any) bool {
+	if item == nil {
+		return false
+	}
+	if hasCacheControl(item) {
+		return true
+	}
+	if fnMap, ok := item["function"].(map[string]any); ok && hasCacheControl(fnMap) {
+		return true
+	}
+	for _, declKey := range functionDeclListKeys {
+		if decls, ok := item[declKey].([]any); ok {
+			for _, rawDecl := range decls {
+				if declMap, ok := rawDecl.(map[string]any); ok && hasCacheControl(declMap) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func messageHasCacheControl(msgMap map[string]any) bool {
@@ -1080,10 +1126,12 @@ func messageHasCacheControl(msgMap map[string]any) bool {
 }
 
 var (
-	openAIFunctionSchemaKeys = []string{"parameters"}
-	topLevelToolSchemaKeys   = []string{"input_schema", "parameters", "parametersJsonSchema", "parameters_json_schema"}
-	functionDeclListKeys     = []string{"functionDeclarations", "function_declarations"}
-	functionDeclSchemaKeys   = []string{"parameters", "parametersJsonSchema", "parameters_json_schema"}
+	openAIFunctionSchemaKeys   = []string{"parameters"}
+	topLevelToolSchemaKeys     = []string{"input_schema", "parameters", "parametersJsonSchema", "parameters_json_schema"}
+	functionDeclListKeys       = []string{"functionDeclarations", "function_declarations"}
+	functionDeclSchemaKeys     = []string{"parameters", "parametersJsonSchema", "parameters_json_schema"}
+	schemaSingleChildKeywords  = []string{"not", "if", "then", "else", "contains", "propertyNames"}
+	schemaDefBucketKeys        = []string{"$defs", "definitions"}
 )
 
 func toolLabelForHolder(holder map[string]any) string {
@@ -1244,7 +1292,7 @@ func collectToolsBlocksWithPolicy(ctx context.Context, tools []any, skipCacheCon
 			if ctx != nil && ctx.Err() != nil {
 				return lastCachedIdx >= 0
 			}
-			if toolMap, ok := item.(map[string]any); ok && hasCacheControl(toolMap) {
+			if toolMap, ok := item.(map[string]any); ok && toolHasCacheControl(toolMap) {
 				lastCachedIdx = i
 			}
 		}
@@ -1349,7 +1397,7 @@ func isToolSchemaCacheProtected(protocol string, payload map[string]any, skipCac
 func lastCachedToolIndex(tools []any) int {
 	lastCachedIdx := -1
 	for i, item := range tools {
-		if toolMap, ok := item.(map[string]any); ok && hasCacheControl(toolMap) {
+		if toolMap, ok := item.(map[string]any); ok && toolHasCacheControl(toolMap) {
 			lastCachedIdx = i
 		}
 	}
@@ -1434,7 +1482,266 @@ func ensureClonedSchemaMap(orig, cloned map[string]any) map[string]any {
 	return out
 }
 
+func unescapeJSONPointerSegment(seg string) string {
+	if !strings.ContainsRune(seg, '~') {
+		return seg
+	}
+	seg = strings.ReplaceAll(seg, "~1", "/")
+	return strings.ReplaceAll(seg, "~0", "~")
+}
+
+func parseLocalSchemaRef(ref string) (bucket, defName, anchor string) {
+	if !strings.HasPrefix(ref, "#") {
+		return "", "", ""
+	}
+	for _, b := range schemaDefBucketKeys {
+		prefix := "#/" + b + "/"
+		if strings.HasPrefix(ref, prefix) {
+			rest := ref[len(prefix):]
+			if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+				rest = rest[:idx]
+			}
+			if rest != "" {
+				return b, unescapeJSONPointerSegment(rest), ""
+			}
+			return "", "", ""
+		}
+	}
+	if len(ref) > 1 && !strings.ContainsRune(ref[1:], '/') {
+		return "", "", ref[1:]
+	}
+	return "", "", ""
+}
+
+func collectLocalSchemaRefs(node map[string]any, depth int, skipRootDefs bool, onRef func(bucket, name string), onAnchor func(anchor string)) {
+	if node == nil || depth > maxSchemaTraversalDepth {
+		return
+	}
+	if ref, ok := node["$ref"].(string); ok {
+		b, name, anchor := parseLocalSchemaRef(ref)
+		if b != "" && onRef != nil {
+			onRef(b, name)
+		} else if anchor != "" && onAnchor != nil {
+			onAnchor(anchor)
+		}
+	}
+	for _, mapKey := range schemaChildMapKeys {
+		if skipRootDefs && depth == 0 && (mapKey == "$defs" || mapKey == "definitions") {
+			continue
+		}
+		if m, ok := node[mapKey].(map[string]any); ok {
+			for _, rawChild := range m {
+				if child, ok := rawChild.(map[string]any); ok {
+					collectLocalSchemaRefs(child, depth+1, false, onRef, onAnchor)
+				}
+			}
+		}
+	}
+	for _, singleKey := range []string{"items", "additionalProperties"} {
+		if child, ok := node[singleKey].(map[string]any); ok {
+			collectLocalSchemaRefs(child, depth+1, false, onRef, onAnchor)
+		}
+	}
+	for _, singleKey := range schemaSingleChildKeywords {
+		if child, ok := node[singleKey].(map[string]any); ok {
+			collectLocalSchemaRefs(child, depth+1, false, onRef, onAnchor)
+		}
+	}
+	for _, listKey := range schemaChildListKeys {
+		if list, ok := node[listKey].([]any); ok {
+			for _, rawItem := range list {
+				if itemMap, ok := rawItem.(map[string]any); ok {
+					collectLocalSchemaRefs(itemMap, depth+1, false, onRef, onAnchor)
+				}
+			}
+		}
+	}
+}
+
+func schemaHasAnchorOrDefs(node map[string]any, depth int) (hasDefs bool, hasAnchor bool) {
+	if node == nil || depth > maxSchemaTraversalDepth {
+		return false, false
+	}
+	if depth == 0 {
+		for _, k := range schemaDefBucketKeys {
+			if m, ok := node[k].(map[string]any); ok && len(m) > 0 {
+				hasDefs = true
+				break
+			}
+		}
+	}
+	if _, ok := node["$anchor"]; ok {
+		hasAnchor = true
+	}
+	if hasDefs && hasAnchor {
+		return true, true
+	}
+	for _, mapKey := range schemaChildMapKeys {
+		if m, ok := node[mapKey].(map[string]any); ok {
+			for _, rawChild := range m {
+				if child, ok := rawChild.(map[string]any); ok {
+					_, a := schemaHasAnchorOrDefs(child, depth+1)
+					if a {
+						hasAnchor = true
+						if hasDefs {
+							return true, true
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, singleKey := range []string{"items", "additionalProperties"} {
+		if child, ok := node[singleKey].(map[string]any); ok {
+			_, a := schemaHasAnchorOrDefs(child, depth+1)
+			if a {
+				hasAnchor = true
+				if hasDefs {
+					return true, true
+				}
+			}
+		}
+	}
+	for _, singleKey := range schemaSingleChildKeywords {
+		if child, ok := node[singleKey].(map[string]any); ok {
+			_, a := schemaHasAnchorOrDefs(child, depth+1)
+			if a {
+				hasAnchor = true
+				if hasDefs {
+					return true, true
+				}
+			}
+		}
+	}
+	for _, listKey := range schemaChildListKeys {
+		if list, ok := node[listKey].([]any); ok {
+			for _, rawItem := range list {
+				if itemMap, ok := rawItem.(map[string]any); ok {
+					_, a := schemaHasAnchorOrDefs(itemMap, depth+1)
+					if a {
+						hasAnchor = true
+						if hasDefs {
+							return true, true
+						}
+					}
+				}
+			}
+		}
+	}
+	return hasDefs, hasAnchor
+}
+
+type schemaReachability struct {
+	usedDefs    map[string]map[string]struct{}
+	usedAnchors map[string]struct{}
+}
+
+func computeSchemaReachability(root map[string]any) *schemaReachability {
+	hasDefs, hasAnchor := schemaHasAnchorOrDefs(root, 0)
+	if !hasDefs && !hasAnchor {
+		return nil
+	}
+	r := &schemaReachability{}
+	if hasDefs {
+		r.usedDefs = make(map[string]map[string]struct{}, 2)
+	}
+	if hasAnchor {
+		r.usedAnchors = make(map[string]struct{})
+	}
+	type defRef struct {
+		bucket string
+		name   string
+	}
+	var worklist []defRef
+	enqueue := func(bucket, name string) {
+		if !hasDefs {
+			return
+		}
+		defs, ok := root[bucket].(map[string]any)
+		if !ok {
+			return
+		}
+		if _, exists := defs[name]; !exists {
+			return
+		}
+		seen := r.usedDefs[bucket]
+		if seen == nil {
+			seen = make(map[string]struct{})
+			r.usedDefs[bucket] = seen
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		seen[name] = struct{}{}
+		worklist = append(worklist, defRef{bucket: bucket, name: name})
+	}
+	recordAnchor := func(anchor string) {
+		if hasAnchor {
+			r.usedAnchors[anchor] = struct{}{}
+		}
+	}
+	collectLocalSchemaRefs(root, 0, true, enqueue, recordAnchor)
+	for len(worklist) > 0 {
+		item := worklist[0]
+		worklist = worklist[1:]
+		if defs, ok := root[item.bucket].(map[string]any); ok {
+			if defMap, ok := defs[item.name].(map[string]any); ok {
+				collectLocalSchemaRefs(defMap, 0, false, enqueue, recordAnchor)
+			}
+		}
+	}
+	return r
+}
+
+func isNullableSchemaNode(node map[string]any) bool {
+	if v, ok := node["nullable"].(bool); ok && v {
+		return true
+	}
+	if t, ok := node["type"].(string); ok && t == "null" {
+		return true
+	}
+	if types, ok := node["type"].([]any); ok {
+		for _, item := range types {
+			if s, ok := item.(string); ok && s == "null" {
+				return true
+			}
+		}
+	}
+	for _, comb := range []string{"anyOf", "oneOf"} {
+		if branches, ok := node[comb].([]any); ok {
+			for _, raw := range branches {
+				if bm, ok := raw.(map[string]any); ok {
+					if t, ok := bm["type"].(string); ok && t == "null" {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isPrunableAnchor(node map[string]any, reach *schemaReachability) bool {
+	raw, ok := node["$anchor"]
+	if !ok {
+		return false
+	}
+	if s, ok := raw.(string); ok && s != "" && reach != nil {
+		_, used := reach.usedAnchors[s]
+		return !used
+	}
+	return true
+}
+
 func pruneJSONSchemaCOW(node map[string]any, depth int, compactDescs bool) (map[string]any, bool) {
+	var reach *schemaReachability
+	if depth == 0 {
+		reach = computeSchemaReachability(node)
+	}
+	return pruneJSONSchemaCOWWithReach(node, depth, compactDescs, reach)
+}
+
+func pruneJSONSchemaCOWWithReach(node map[string]any, depth int, compactDescs bool, reach *schemaReachability) (map[string]any, bool) {
 	if node == nil || depth > maxSchemaTraversalDepth {
 		return node, false
 	}
@@ -1453,6 +1760,14 @@ func pruneJSONSchemaCOW(node map[string]any, depth int, compactDescs bool) (map[
 	if ex, ok := node["examples"].([]any); ok && len(ex) == 0 {
 		cloned = ensureClonedSchemaMap(node, cloned)
 		delete(cloned, "examples")
+	}
+	if enumSlice, ok := node["enum"].([]any); ok && len(enumSlice) == 0 {
+		cloned = ensureClonedSchemaMap(node, cloned)
+		delete(cloned, "enum")
+	}
+	if defVal, ok := node["default"]; ok && defVal == nil && !isNullableSchemaNode(node) {
+		cloned = ensureClonedSchemaMap(node, cloned)
+		delete(cloned, "default")
 	}
 	if title, ok := node["title"].(string); ok && strings.TrimSpace(title) == "" {
 		cloned = ensureClonedSchemaMap(node, cloned)
@@ -1492,13 +1807,39 @@ func pruneJSONSchemaCOW(node map[string]any, depth int, compactDescs bool) (map[
 		cloned = ensureClonedSchemaMap(node, cloned)
 		delete(cloned, "$comment")
 	}
+	if _, ok := node["$id"]; ok {
+		cloned = ensureClonedSchemaMap(node, cloned)
+		delete(cloned, "$id")
+	}
+	if isPrunableAnchor(node, reach) {
+		cloned = ensureClonedSchemaMap(node, cloned)
+		delete(cloned, "$anchor")
+	}
+	for k := range node {
+		if strings.HasPrefix(k, "x-") {
+			cloned = ensureClonedSchemaMap(node, cloned)
+			delete(cloned, k)
+		}
+	}
 
 	for _, mapKey := range schemaChildMapKeys {
 		if m, ok := node[mapKey].(map[string]any); ok && len(m) > 0 {
+			isRootDefBucket := depth == 0 && (mapKey == "$defs" || mapKey == "definitions")
+			var usedBucket map[string]struct{}
+			if isRootDefBucket && reach != nil {
+				usedBucket = reach.usedDefs[mapKey]
+			}
 			var clonedM map[string]any
 			for k, rawChild := range m {
+				if isRootDefBucket {
+					if _, used := usedBucket[k]; !used {
+						clonedM = ensureClonedSchemaMap(m, clonedM)
+						delete(clonedM, k)
+						continue
+					}
+				}
 				if child, ok := rawChild.(map[string]any); ok {
-					if nextChild, ch := pruneJSONSchemaCOW(child, depth+1, compactDescs); ch {
+					if nextChild, ch := pruneJSONSchemaCOWWithReach(child, depth+1, compactDescs, reach); ch {
 						clonedM = ensureClonedSchemaMap(m, clonedM)
 						clonedM[k] = nextChild
 					}
@@ -1506,20 +1847,32 @@ func pruneJSONSchemaCOW(node map[string]any, depth int, compactDescs bool) (map[
 			}
 			if clonedM != nil {
 				cloned = ensureClonedSchemaMap(node, cloned)
-				cloned[mapKey] = clonedM
+				if isRootDefBucket && len(clonedM) == 0 {
+					delete(cloned, mapKey)
+				} else {
+					cloned[mapKey] = clonedM
+				}
 			}
 		}
 	}
 	if items, ok := node["items"].(map[string]any); ok {
-		if nextItems, ch := pruneJSONSchemaCOW(items, depth+1, compactDescs); ch {
+		if nextItems, ch := pruneJSONSchemaCOWWithReach(items, depth+1, compactDescs, reach); ch {
 			cloned = ensureClonedSchemaMap(node, cloned)
 			cloned["items"] = nextItems
 		}
 	}
 	if addl, ok := node["additionalProperties"].(map[string]any); ok {
-		if nextAddl, ch := pruneJSONSchemaCOW(addl, depth+1, compactDescs); ch {
+		if nextAddl, ch := pruneJSONSchemaCOWWithReach(addl, depth+1, compactDescs, reach); ch {
 			cloned = ensureClonedSchemaMap(node, cloned)
 			cloned["additionalProperties"] = nextAddl
+		}
+	}
+	for _, singleKey := range schemaSingleChildKeywords {
+		if child, ok := node[singleKey].(map[string]any); ok {
+			if nextChild, ch := pruneJSONSchemaCOWWithReach(child, depth+1, compactDescs, reach); ch {
+				cloned = ensureClonedSchemaMap(node, cloned)
+				cloned[singleKey] = nextChild
+			}
 		}
 	}
 	for _, listKey := range schemaChildListKeys {
@@ -1527,7 +1880,7 @@ func pruneJSONSchemaCOW(node map[string]any, depth int, compactDescs bool) (map[
 			var clonedList []any
 			for idx, rawItem := range list {
 				if itemMap, ok := rawItem.(map[string]any); ok {
-					if nextItem, ch := pruneJSONSchemaCOW(itemMap, depth+1, compactDescs); ch {
+					if nextItem, ch := pruneJSONSchemaCOWWithReach(itemMap, depth+1, compactDescs, reach); ch {
 						if clonedList == nil {
 							clonedList = make([]any, len(list))
 							copy(clonedList, list)
@@ -1647,6 +2000,112 @@ func cloneProxyJSONValue(v any) any {
 	}
 }
 
+func hasPrunableProxySchemaNode(node map[string]any, depth int, compactDescs bool, reach *schemaReachability) bool {
+	if node == nil || depth > maxSchemaTraversalDepth {
+		return false
+	}
+	if desc, ok := node["description"].(string); ok {
+		if strings.TrimSpace(desc) == "" {
+			return true
+		}
+		if compactDescs {
+			if _, changed := localCompactToolDescription(desc); changed {
+				return true
+			}
+		}
+	}
+	if ex, ok := node["examples"].([]any); ok && len(ex) == 0 {
+		return true
+	}
+	if enumSlice, ok := node["enum"].([]any); ok && len(enumSlice) == 0 {
+		return true
+	}
+	if defVal, ok := node["default"]; ok && defVal == nil && !isNullableSchemaNode(node) {
+		return true
+	}
+	if title, ok := node["title"].(string); ok && strings.TrimSpace(title) == "" {
+		return true
+	}
+	if format, ok := node["format"].(string); ok && strings.TrimSpace(format) == "" {
+		return true
+	}
+	if reqs, ok := node["required"].([]any); ok && len(reqs) == 0 {
+		return true
+	}
+	if allOf, ok := node["allOf"].([]any); ok && len(allOf) == 0 {
+		return true
+	}
+	for _, boolKey := range prunableFalseBoolSchemaKeys {
+		if v, ok := node[boolKey].(bool); ok && !v {
+			return true
+		}
+	}
+	for _, intKey := range prunableZeroIntSchemaKeys {
+		if isJSONZeroInt(node[intKey]) {
+			return true
+		}
+	}
+	for _, mapKey := range prunableEmptyMapSchemaKeys {
+		if m, ok := node[mapKey].(map[string]any); ok && len(m) == 0 {
+			return true
+		}
+	}
+	if comment, ok := node["$comment"].(string); ok && strings.TrimSpace(comment) == "" {
+		return true
+	}
+	if _, ok := node["$id"]; ok {
+		return true
+	}
+	if isPrunableAnchor(node, reach) {
+		return true
+	}
+	for k := range node {
+		if strings.HasPrefix(k, "x-") {
+			return true
+		}
+	}
+	for _, mapKey := range schemaChildMapKeys {
+		if m, ok := node[mapKey].(map[string]any); ok && len(m) > 0 {
+			isRootDefBucket := depth == 0 && (mapKey == "$defs" || mapKey == "definitions")
+			var usedBucket map[string]struct{}
+			if isRootDefBucket && reach != nil {
+				usedBucket = reach.usedDefs[mapKey]
+			}
+			for k, rawChild := range m {
+				if isRootDefBucket {
+					if _, used := usedBucket[k]; !used {
+						return true
+					}
+				}
+				if child, ok := rawChild.(map[string]any); ok && hasPrunableProxySchemaNode(child, depth+1, compactDescs, reach) {
+					return true
+				}
+			}
+		}
+	}
+	if items, ok := node["items"].(map[string]any); ok && hasPrunableProxySchemaNode(items, depth+1, compactDescs, reach) {
+		return true
+	}
+	if addl, ok := node["additionalProperties"].(map[string]any); ok && hasPrunableProxySchemaNode(addl, depth+1, compactDescs, reach) {
+		return true
+	}
+	for _, singleKey := range schemaSingleChildKeywords {
+		if child, ok := node[singleKey].(map[string]any); ok && hasPrunableProxySchemaNode(child, depth+1, compactDescs, reach) {
+			return true
+		}
+	}
+	for _, listKey := range schemaChildListKeys {
+		if list, ok := node[listKey].([]any); ok {
+			for _, rawItem := range list {
+				if itemMap, ok := rawItem.(map[string]any); ok && hasPrunableProxySchemaNode(itemMap, depth+1, compactDescs, reach) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func hasPrunableToolsListSchemas(tools []any, skipCacheControl bool) bool {
 	return hasPrunableToolsListSchemasWithOptions(tools, skipCacheControl, false)
 }
@@ -1656,7 +2115,7 @@ func hasPrunableToolsListSchemasWithOptions(tools []any, skipCacheControl, compa
 		return true
 	}
 	return visitToolsListSchemas(tools, skipCacheControl, true, func(schema map[string]any) bool {
-		return hasPrunableJSONSchemaWithOptions(schema, compactDescs)
+		return hasPrunableProxySchemaNode(schema, 0, compactDescs, computeSchemaReachability(schema))
 	})
 }
 
@@ -1670,7 +2129,9 @@ func pruneToolsListSchemasWithOptions(tools []any, skipCacheControl, compactDesc
 		mutated = true
 	}
 	if visitToolsListSchemas(tools, skipCacheControl, false, func(schema map[string]any) bool {
-		return compactJSONSchemaLosslessWithOptions(schema, compactDescs)
+		var undo []schemaUndoEntry
+		pruneJSONSchemaInPlace(schema, 0, compactDescs, &undo)
+		return len(undo) > 0
 	}) {
 		mutated = true
 	}
@@ -1714,6 +2175,14 @@ type schemaUndoEntry struct {
 }
 
 func pruneJSONSchemaInPlace(node map[string]any, depth int, compactDescs bool, undo *[]schemaUndoEntry) {
+	var reach *schemaReachability
+	if depth == 0 {
+		reach = computeSchemaReachability(node)
+	}
+	pruneJSONSchemaInPlaceWithReach(node, depth, compactDescs, reach, undo)
+}
+
+func pruneJSONSchemaInPlaceWithReach(node map[string]any, depth int, compactDescs bool, reach *schemaReachability, undo *[]schemaUndoEntry) {
 	if node == nil || depth > maxSchemaTraversalDepth {
 		return
 	}
@@ -1731,6 +2200,14 @@ func pruneJSONSchemaInPlace(node map[string]any, depth int, compactDescs bool, u
 	if ex, ok := node["examples"].([]any); ok && len(ex) == 0 {
 		*undo = append(*undo, schemaUndoEntry{m: node, key: "examples", prev: ex})
 		delete(node, "examples")
+	}
+	if enumSlice, ok := node["enum"].([]any); ok && len(enumSlice) == 0 {
+		*undo = append(*undo, schemaUndoEntry{m: node, key: "enum", prev: enumSlice})
+		delete(node, "enum")
+	}
+	if defVal, ok := node["default"]; ok && defVal == nil && !isNullableSchemaNode(node) {
+		*undo = append(*undo, schemaUndoEntry{m: node, key: "default", prev: defVal})
+		delete(node, "default")
 	}
 	if title, ok := node["title"].(string); ok && strings.TrimSpace(title) == "" {
 		*undo = append(*undo, schemaUndoEntry{m: node, key: "title", prev: title})
@@ -1770,26 +2247,61 @@ func pruneJSONSchemaInPlace(node map[string]any, depth int, compactDescs bool, u
 		*undo = append(*undo, schemaUndoEntry{m: node, key: "$comment", prev: comment})
 		delete(node, "$comment")
 	}
+	if origID, ok := node["$id"]; ok {
+		*undo = append(*undo, schemaUndoEntry{m: node, key: "$id", prev: origID})
+		delete(node, "$id")
+	}
+	if isPrunableAnchor(node, reach) {
+		*undo = append(*undo, schemaUndoEntry{m: node, key: "$anchor", prev: node["$anchor"]})
+		delete(node, "$anchor")
+	}
+	for k, v := range node {
+		if strings.HasPrefix(k, "x-") {
+			*undo = append(*undo, schemaUndoEntry{m: node, key: k, prev: v})
+			delete(node, k)
+		}
+	}
 	for _, mapKey := range schemaChildMapKeys {
 		if m, ok := node[mapKey].(map[string]any); ok && len(m) > 0 {
-			for _, rawChild := range m {
-				if child, ok := rawChild.(map[string]any); ok {
-					pruneJSONSchemaInPlace(child, depth+1, compactDescs, undo)
+			isRootDefBucket := depth == 0 && (mapKey == "$defs" || mapKey == "definitions")
+			var usedBucket map[string]struct{}
+			if isRootDefBucket && reach != nil {
+				usedBucket = reach.usedDefs[mapKey]
+			}
+			for k, rawChild := range m {
+				if isRootDefBucket {
+					if _, used := usedBucket[k]; !used {
+						*undo = append(*undo, schemaUndoEntry{m: m, key: k, prev: rawChild})
+						delete(m, k)
+						continue
+					}
 				}
+				if child, ok := rawChild.(map[string]any); ok {
+					pruneJSONSchemaInPlaceWithReach(child, depth+1, compactDescs, reach, undo)
+				}
+			}
+			if isRootDefBucket && len(m) == 0 {
+				*undo = append(*undo, schemaUndoEntry{m: node, key: mapKey, prev: m})
+				delete(node, mapKey)
 			}
 		}
 	}
 	if items, ok := node["items"].(map[string]any); ok {
-		pruneJSONSchemaInPlace(items, depth+1, compactDescs, undo)
+		pruneJSONSchemaInPlaceWithReach(items, depth+1, compactDescs, reach, undo)
 	}
 	if addl, ok := node["additionalProperties"].(map[string]any); ok {
-		pruneJSONSchemaInPlace(addl, depth+1, compactDescs, undo)
+		pruneJSONSchemaInPlaceWithReach(addl, depth+1, compactDescs, reach, undo)
+	}
+	for _, singleKey := range schemaSingleChildKeywords {
+		if child, ok := node[singleKey].(map[string]any); ok {
+			pruneJSONSchemaInPlaceWithReach(child, depth+1, compactDescs, reach, undo)
+		}
 	}
 	for _, listKey := range schemaChildListKeys {
 		if list, ok := node[listKey].([]any); ok && len(list) > 0 {
 			for _, rawItem := range list {
 				if itemMap, ok := rawItem.(map[string]any); ok {
-					pruneJSONSchemaInPlace(itemMap, depth+1, compactDescs, undo)
+					pruneJSONSchemaInPlaceWithReach(itemMap, depth+1, compactDescs, reach, undo)
 				}
 			}
 		}

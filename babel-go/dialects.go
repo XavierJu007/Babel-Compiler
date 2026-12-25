@@ -131,6 +131,39 @@ func isEnglishOnlySource(text string) bool {
 	return hasASCIIAlpha
 }
 
+// isEnglishDominantSource returns true when text contains ASCII letters and
+// fewer than 3 CJK runes or <= 10% CJK runes among letter runes, so a few
+// quoted CJK literals inside an English prompt do not flip the compiler
+// and domain guidance into Chinese mode.
+func isEnglishDominantSource(text string) bool {
+	hasASCIIAlpha := false
+	letterRunes := 0
+	cjkRunes := 0
+	for i := 0; i < len(text); {
+		b := text[i]
+		if b < utf8.RuneSelf {
+			if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+				hasASCIIAlpha = true
+				letterRunes++
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
+			cjkRunes++
+			letterRunes++
+		} else if unicode.IsLetter(r) {
+			letterRunes++
+		}
+		i += size
+	}
+	if !hasASCIIAlpha {
+		return false
+	}
+	return cjkRunes < 3 || cjkRunes*10 <= letterRunes
+}
+
 var (
 	defaultDialectPrompt = mixedCompilerStyle + "\n\n" + mixedCompilerExamples
 	defaultDialect       = Dialect{
@@ -226,7 +259,7 @@ func composeDialect(mode string, domainNames []string, text string) (Dialect, er
 	if err != nil {
 		return Dialect{}, err
 	}
-	englishOnly := isEnglishOnlySource(text)
+	englishOnly := isEnglishDominantSource(text)
 	d := Dialect{
 		Name:   defaultDialectName,
 		Label:  defaultDialect.Label,

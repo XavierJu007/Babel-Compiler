@@ -176,16 +176,34 @@ func TestComposeDialectSelectsEnglishPromptForPureEnglish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, zhKey := range []string{`"公开表达"`, `"适用条件"`, `"原文有则保留"`, `"不可混淆"`, `"公开符号"`, `"示例"`, `"use_when"`, `"preserve"`, `"do_not_merge"`} {
+	for _, zhKey := range []string{`"公开表达"`, `"适用条件"`, `"原文有则保留"`, `"不可混淆"`, `"公开符号"`, `"示例"`, `"do_not_merge"`} {
 		if strings.Contains(enWithDomains.Guidance, zhKey) {
 			t.Fatalf("English-only domain_guidance leaked Chinese key/field %s: %s", zhKey, enWithDomains.Guidance)
 		}
 	}
-	if !strings.Contains(enWithDomains.Guidance, `"canonical":`) {
-		t.Fatalf("expected English canonical key in English-only guidance, got: %s", enWithDomains.Guidance)
+	if !strings.Contains(enWithDomains.Guidance, `"canonical":`) || !strings.Contains(enWithDomains.Guidance, `"use_when":`) || !strings.Contains(enWithDomains.Guidance, `"preserve":`) {
+		t.Fatalf("expected English canonical/use_when/preserve keys in English-only guidance, got: %s", enWithDomains.Guidance)
 	}
 	if containsHanScript(enWithDomains.Guidance) {
 		t.Fatalf("English-only domain_guidance leaked Han characters: %s", enWithDomains.Guidance)
+	}
+	for _, quotedCJK := range []string{
+		`POST /orders must validate HMAC signatures and reject error="签名" with HTTP 401.`,
+		`Always validate inbound HMAC signatures for POST /orders and reject error="签名无效" with HTTP 401 in READ-ONLY mode.`,
+	} {
+		enQuoted, err := composeDialect("", []string{"api-contract", "application-security"}, quotedCJK)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if enQuoted.Prompt != composedEnglishCompilerPrompt {
+			t.Fatalf("expected English-dominant prompt with quoted CJK %q to select composedEnglishCompilerPrompt", quotedCJK)
+		}
+		if containsHanScript(enQuoted.Guidance) {
+			t.Fatalf("English-dominant domain_guidance leaked Han characters: %s", enQuoted.Guidance)
+		}
+		if !strings.Contains(enQuoted.Guidance, `"use_when":`) || !strings.Contains(enQuoted.Guidance, `"preserve":`) {
+			t.Fatalf("expected English-dominant guidance to include use_when and preserve, got: %s", enQuoted.Guidance)
+		}
 	}
 	zh, err := composeDialect("", nil, "Always validate HMAC 签名并检查时间戳。")
 	if err != nil {

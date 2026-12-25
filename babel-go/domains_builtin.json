@@ -23,12 +23,14 @@
         ],
         "use_when": [
           "明确命题条件、合取或析取时用公开符号",
-          "保留必要/充分条件方向"
+          "保留必要/充分条件方向",
+          "Use logic symbols for explicit conjunction/disjunction and preserve only-if/if direction"
         ],
         "preserve": [
           "条件对象",
           "作用域与例外",
-          "排他/非排他或"
+          "排他/非排他或",
+          "Condition target, scope/exceptions, and exclusive vs inclusive OR"
         ],
         "do_not_merge_with": [
           "条件与原因",
@@ -77,12 +79,14 @@
         ],
         "use_when": [
           "保留事实否定、义务、许可、建议各自强度",
-          "¬仅用于命题否定；权限禁止保留禁止/MUST NOT"
+          "¬仅用于命题否定；权限禁止保留禁止/MUST NOT",
+          "Preserve distinct strength of factual negation, obligation, permission, and advice"
         ],
         "preserve": [
           "否定对象",
           "模态强度",
-          "例外"
+          "例外",
+          "Negated target, modal verb strength (MUST NOT vs MAY), and exceptions"
         ],
         "do_not_merge_with": [
           "未执行与禁止",
@@ -120,11 +124,13 @@
         ],
         "use_when": [
           "明确属于集合或子集关系时用集合符号",
-          "空集合仅用于确定集合语境"
+          "空集合仅用于确定集合语境",
+          "Use set notation only for explicit set membership, subset, or empty-set semantics"
         ],
         "preserve": [
           "成员与集合名",
-          "开放/封闭边界"
+          "开放/封闭边界",
+          "Member/set names and open vs closed set boundaries"
         ],
         "do_not_merge_with": [
           "空集合与null",
@@ -175,12 +181,14 @@
         ],
         "use_when": [
           "箭头需周围短语明确数据流/时序",
-          "比较需保留对象、单位及边界包含性"
+          "比较需保留对象、单位及边界包含性",
+          "Use -> only when surrounding context clarifies dataflow or ordering"
         ],
         "preserve": [
           "关系类型与实体",
           "顺序与成功条件",
-          "单位及边界"
+          "单位及边界",
+          "Relation type, entities, units, and inclusive/exclusive bounds"
         ],
         "do_not_merge_with": [
           "原因与先后",
@@ -238,7 +246,8 @@
         ],
         "use_when": [
           "原文要求判断主体是否有权对资源执行某项动作",
-          "原文只有认证检查时不得新增授权步骤"
+          "原文只有认证检查时不得新增授权步骤",
+          "Distinguish authentication from resource-level authorization without inventing checks"
         ],
         "preserve": [
           "主体",
@@ -246,7 +255,8 @@
           "动作",
           "租户边界",
           "允许条件",
-          "拒绝行为"
+          "拒绝行为",
+          "Actor, resource, action, tenant boundary, allow condition, deny behavior"
         ],
         "do_not_merge_with": [
           "认证与授权",
@@ -277,13 +287,15 @@
         ],
         "use_when": [
           "原文区分观察、猜测、已验证结论或来源时",
-          "只保留原文证据等级，不把关联推断成因果"
+          "只保留原文证据等级，不把关联推断成因果",
+          "Preserve evidence status (hypothesis, unverified, confirmed) without turning correlation into cause"
         ],
         "preserve": [
           "事实来源",
           "验证状态",
           "适用范围",
-          "不确定性"
+          "不确定性",
+          "Source, verification status, scope, and uncertainty"
         ],
         "do_not_merge_with": [
           "可能与确定",
@@ -313,13 +325,15 @@
           "production"
         ],
         "use_when": [
-          "原文限定环境、资产范围、允许操作或禁止副作用时"
+          "原文限定环境、资产范围、允许操作或禁止副作用时",
+          "Keep environment, asset scope, read-only/write boundaries, and forbidden side effects exact"
         ],
         "preserve": [
           "资产和环境范围",
           "只读或可写边界",
           "明确禁止项",
-          "例外授权条件"
+          "例外授权条件",
+          "Asset/env scope, read-only vs writable limits, exceptions"
         ],
         "do_not_merge_with": [
           "未写入与禁止写入",
@@ -362,14 +376,16 @@
           "接口路径"
         ],
         "use_when": [
-          "原文规定接口方法、路径、参数、响应码或格式时"
+          "原文规定接口方法、路径、参数、响应码或格式时",
+          "Preserve exact HTTP methods, paths, fields, status codes, and format contracts"
         ],
         "preserve": [
           "方法及路径",
           "字段原始拼写与大小写",
           "状态码与对应条件",
           "必填与可选",
-          "JSON及其他协议保留词"
+          "JSON及其他协议保留词",
+          "Method/path, exact field casing, status codes, required vs optional"
         ],
         "do_not_merge_with": [
           "401与403",
@@ -396,14 +412,16 @@
           "idempotency"
         ],
         "use_when": [
-          "原文明确规定重复请求、幂等键、请求体匹配或重试行为时"
+          "原文明确规定重复请求、幂等键、请求体匹配或重试行为时",
+          "Keep idempotency key scope, payload-match rule, conflict code, and retry limits exact"
         ],
         "preserve": [
           "键的作用范围",
           "请求体一致性条件",
           "首次结果",
           "冲突响应",
-          "重试次数和间隔"
+          "重试次数和间隔",
+          "Key scope, body-match rule, first-result/conflict behavior, retry limits"
         ],
         "do_not_merge_with": [
           "幂等与允许自动重试",
@@ -413,7 +431,7 @@
         "examples": [
           {
             "input": "同一 Idempotency-Key 且请求体相同，返回首次结果；请求体不同则返回 409，不创建新订单",
-          "output": "同一 Idempotency-Key: 请求体相同则返回首次结果；请求体不同则返回 409，不创建新订单"
+            "output": "同一 Idempotency-Key: 请求体相同则返回首次结果；请求体不同则返回 409，不创建新订单"
           }
         ]
       },
@@ -435,12 +453,14 @@
           "undefined"
         ],
         "use_when": [
-          "原文区分字段缺失、null、空字符串、空集合或默认值时"
+          "原文区分字段缺失、null、空字符串、空集合或默认值时",
+          "Distinguish missing field, null, empty string, empty collection, and default value"
         ],
         "preserve": [
           "具体值的原始字面量",
           "字段是否存在",
-          "默认值生效条件"
+          "默认值生效条件",
+          "Exact literal values, field presence, and default trigger condition"
         ],
         "do_not_merge_with": [
           "null与空字符串",
@@ -482,14 +502,16 @@
         ],
         "use_when": [
           "原文明确要求检查条件与修改状态构成一个原子操作",
-          "原文未要求原子性时不得补充该保证"
+          "原文未要求原子性时不得补充该保证",
+          "Preserve explicit compare-and-swap / atomic check-and-update guarantees without inventing them"
         ],
         "preserve": [
           "原子性",
           "检查字段与预期值",
           "更新内容",
           "版本变化",
-          "冲突响应与副作用"
+          "冲突响应与副作用",
+          "Atomicity, checked field/expected value, update, conflict response"
         ],
         "do_not_merge_with": [
           "先检查再写入与原子条件写入",
@@ -497,7 +519,7 @@
         ],
         "examples": [
           {
-          "input": "以一个原子操作检查 version 是否等于 expectedVersion，并在相等时更新 value 且将 version 加 1，否则返回 409 且禁止写入",
+            "input": "以一个原子操作检查 version 是否等于 expectedVersion，并在相等时更新 value 且将 version 加 1，否则返回 409 且禁止写入",
             "output": "原子操作: 仅当 version == expectedVersion，更新 value，version += 1；否则返回 409，禁止写入"
           }
         ]
@@ -524,14 +546,16 @@
           "重试"
         ],
         "use_when": [
-          "原文明确先后、并发、取消、终止或重试行为时"
+          "原文明确先后、并发、取消、终止或重试行为时",
+          "Keep sequence, concurrency, cancellation, termination, and retry limits exact"
         ],
         "preserve": [
           "先后与并行关系",
           "取消后允许和禁止的动作",
           "完成条件",
           "重试上限",
-          "失败后副作用"
+          "失败后副作用",
+          "Ordering vs parallelism, post-cancel forbidden/allowed actions, retry cap"
         ],
         "do_not_merge_with": [
           "请求取消与任务已经停止",
@@ -575,10 +599,12 @@
           "先检查"
         ],
         "use_when": [
-          "改代码前须先核查调用方、签名、路由或测试"
+          "改代码前须先核查调用方、签名、路由或测试",
+          "Enforce inspecting callers, signatures, routes, or tests before editing"
         ],
         "preserve": [
-          "核查对象与先读后改顺序"
+          "核查对象与先读后改顺序",
+          "Inspection targets and read-before-edit ordering"
         ],
         "do_not_merge_with": [
           "强制前置检查与建议",
@@ -611,10 +637,12 @@
           "文档字符串"
         ],
         "use_when": [
-          "修改限于任务文件，禁止无关格式化或删注释"
+          "修改限于任务文件，禁止无关格式化或删注释",
+          "Scope edits strictly to task files; forbid unrelated reformatting or deleting comments"
         ],
         "preserve": [
-          "范围限定与例外条件"
+          "范围限定与例外条件",
+          "Edit scope limits and exceptions"
         ],
         "do_not_merge_with": [
           "最小改动与禁修错",
@@ -647,10 +675,12 @@
           "删分支"
         ],
         "use_when": [
-          "破坏性Git/数据库/不可逆命令须先明确确认"
+          "破坏性Git/数据库/不可逆命令须先明确确认",
+          "Require explicit confirmation before destructive git, DB, or irreversible commands"
         ],
         "preserve": [
-          "精确命令与放行例外"
+          "精确命令与放行例外",
+          "Exact forbidden commands and confirmation exceptions"
         ],
         "do_not_merge_with": [
           "需确认才可与绝对禁止",
@@ -684,10 +714,12 @@
           "实测"
         ],
         "use_when": [
-          "改后跑检查并仅报实测计数，禁虚构通过"
+          "改后跑检查并仅报实测计数，禁虚构通过",
+          "Run required checks after edits and report only exact observed counts"
         ],
         "preserve": [
-          "必跑检查项与诚实边界"
+          "必跑检查项与诚实边界",
+          "Required checks and truthfulness boundaries"
         ],
         "do_not_merge_with": [
           "实测与假设通过",
@@ -725,10 +757,12 @@
           "令牌"
         ],
         "use_when": [
-          "禁提交/记录明文密钥，或约束工具超时与重试"
+          "禁提交/记录明文密钥，或约束工具超时与重试",
+          "Forbid committing/logging plaintext secrets; keep tool timeout and retry caps exact"
         ],
         "preserve": [
-          "凭据类型与工具/超时/重试上限"
+          "凭据类型与工具/超时/重试上限",
+          "Credential types and tool/timeout/retry limits"
         ],
         "do_not_merge_with": [
           "脱敏与禁记日志",
@@ -744,4 +778,3 @@
     ]
   }
 ]
-

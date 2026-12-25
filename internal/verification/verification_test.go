@@ -717,3 +717,79 @@ func TestS9OutlineLabelAndDateOrUnitZeroRegexParity(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckBlindReadingGroundingConditionalModalityConflict(t *testing.T) {
+	candidate := "Callers must not delete audit logs."
+	for _, tc := range []struct {
+		name       string
+		candidate  string
+		modality   string
+		negated    bool
+		conditions []string
+		scope      string
+		wantIssue  bool
+	}{
+		{
+			name:       "conditional prohibition misread as permission",
+			candidate:  candidate,
+			modality:   "permission",
+			conditions: []string{"env is prod"},
+			wantIssue:  true,
+		},
+		{
+			name:       "conditional prohibition misread as obligation",
+			candidate:  candidate,
+			modality:   "obligation",
+			conditions: []string{"env is prod"},
+			wantIssue:  true,
+		},
+		{
+			name:       "scoped conditional prohibition misread as permission",
+			candidate:  candidate,
+			modality:   "permission",
+			conditions: []string{"env is prod"},
+			scope:      "prod",
+			wantIssue:  true,
+		},
+		{
+			name:       "subjectless conditional prohibition misread as permission",
+			candidate:  "Must not delete audit logs if env is prod.",
+			modality:   "permission",
+			conditions: []string{"env is prod"},
+			wantIssue:  true,
+		},
+		{
+			name:       "conditional prohibition matched correctly",
+			candidate:  candidate,
+			modality:   "prohibition",
+			negated:    true,
+			conditions: []string{"env is prod"},
+			wantIssue:  false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reading := BlindReading{
+				Entities: []string{"callers", "audit logs"},
+				Relations: []BlindRelation{
+					{
+						Subject:    "callers",
+						Relation:   "delete",
+						Object:     "audit logs",
+						Conditions: tc.conditions,
+						Scope:      tc.scope,
+						Modality:   tc.modality,
+						Negated:    tc.negated,
+						Evidence:   tc.candidate,
+					},
+				},
+			}
+			issues := CheckBlindReadingGrounding(reading, tc.candidate)
+			if tc.wantIssue && len(issues) == 0 {
+				t.Fatalf("expected modality conflict issue, got none")
+			}
+			if !tc.wantIssue && len(issues) > 0 {
+				t.Fatalf("unexpected grounding issues: %v", issues)
+			}
+		})
+	}
+}

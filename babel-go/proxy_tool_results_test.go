@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -1598,5 +1599,266 @@ func TestCompressToolDescriptionsNoDoubleCountAndSinglePassCOW(t *testing.T) {
 	}
 	if got := toolsCOW[0].(map[string]any)["function"].(map[string]any)["description"]; got != bloatedDesc {
 		t.Fatalf("expected cloneFirst=true COW pruning not to mutate caller tool description")
+	}
+}
+
+func TestNestedToolCacheControlProtection(t *testing.T) {
+	longDesc := strings.Repeat("Validate request schema and enforce strict authorization boundaries. ", 4)
+	makeBloatedTool := func(name string) map[string]any {
+		return map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        name,
+				"description": longDesc,
+				"parameters": map[string]any{
+					"type":       "object",
+					"deprecated": false,
+					"properties": map[string]any{
+						"id": map[string]any{"type": "string", "description": longDesc},
+					},
+				},
+			},
+		}
+	}
+
+	// 1. OpenAI-compat tools[1].function.cache_control protects tools[0..1].
+	oaiTools := []any{
+		makeBloatedTool("cached_0"),
+		map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":          "cached_1",
+				"description":   longDesc,
+				"cache_control": map[string]any{"type": "ephemeral"},
+				"parameters": map[string]any{
+					"type":       "object",
+					"deprecated": false,
+				},
+			},
+		},
+		makeBloatedTool("uncached_2"),
+	}
+	if got := lastCachedToolIndex(oaiTools); got != 1 {
+		t.Fatalf("lastCachedToolIndex(oaiTools) = %d, want 1", got)
+	}
+	var blocks []proxyTextBlock
+	var origTok, compTok int
+	protected := collectToolsBlocksWithPolicy(context.Background(), oaiTools, true, true, "o200k_base", &blocks, &origTok, &compTok)
+	if !protected || len(blocks) != 2 {
+		t.Fatalf("expected protected=true and 2 trailing blocks, got protected=%v len=%d", protected, len(blocks))
+	}
+	if blocks[0].role != "tool:uncached_2" {
+		t.Fatalf("expected trailing block tool:uncached_2, got %q", blocks[0].role)
+	}
+	if pruneToolsListSchemas(oaiTools, true) {
+		// Only uncached_2 should be pruned; cached_0 and cached_1 must retain "deprecated": false.
+		if _, ok := oaiTools[0].(map[string]any)["function"].(map[string]any)["parameters"].(map[string]any)["deprecated"]; !ok {
+			t.Fatal("cached_0 before function.cache_control was mutated")
+		}
+		if _, ok := oaiTools[1].(map[string]any)["function"].(map[string]any)["parameters"].(map[string]any)["deprecated"]; !ok {
+			t.Fatal("cached_1 with function.cache_control was mutated")
+		}
+		if _, ok := oaiTools[2].(map[string]any)["function"].(map[string]any)["parameters"].(map[string]any)["deprecated"]; ok {
+			t.Fatal("expected trailing uncached_2 to be pruned")
+		}
+	} else {
+		t.Fatal("expected pruneToolsListSchemas to prune trailing uncached_2")
+	}
+
+	// 2. Gemini functionDeclarations / function_declarations nested cache_control protects tools[0..i].
+	for _, declKey := range []string{"functionDeclarations", "function_declarations"} {
+		gemTools := []any{
+			map[string]any{
+				declKey: []any{
+					map[string]any{"name": "g0", "description": longDesc},
+					map[string]any{"name": "g1", "description": longDesc, "cache_control": map[string]any{"type": "ephemeral"}},
+				},
+			},
+			map[string]any{
+				declKey: []any{
+					map[string]any{"name": "g2", "description": longDesc},
+				},
+			},
+		}
+		if got := lastCachedToolIndex(gemTools); got != 0 {
+			t.Fatalf("%s: lastCachedToolIndex = %d, want 0", declKey, got)
+		}
+		var gBlocks []proxyTextBlock
+		var gOrig, gComp int
+		gProtected := collectToolsBlocksWithPolicy(context.Background(), gemTools, true, true, "o200k_base", &gBlocks, &gOrig, &gComp)
+		if !gProtected || len(gBlocks) != 1 || gBlocks[0].role != "tool:g2" {
+			t.Fatalf("%s: expected protected=true and only tool:g2, got protected=%v blocks=%+v", declKey, gProtected, gBlocks)
+		}
+	}
+}
+
+func TestProxySchemaDefsGCAndOpenAPINoiseAndConditionalWalk(t *testing.T) {
+	makeRichSchema := func() map[string]any {
+		return map[string]any{
+			"$schema":  "https://json-schema.org/draft/2020-12/schema",
+			"$id":      "https://example.com/order.schema.json",
+			"$anchor":  "unused_root_anchor",
+			"x-gen":    "pydantic-v2",
+			"type":     "object",
+			"required": []any{"order"},
+			"properties": map[string]any{
+				"order": map[string]any{"$ref": "#/$defs/Order"},
+				"x-request-id": map[string]any{
+					"type":        "string",
+					"default":     nil,
+					"enum":        []any{},
+					"x-sensitive": true,
+				},
+				"nullable_note": map[string]any{
+					"type":    []any{"string", "null"},
+					"default": nil,
+				},
+				"legacy_nullable": map[string]any{
+					"type":     "string",
+					"nullable": true,
+					"default":  nil,
+				},
+				"ref_anchor": map[string]any{
+					"$ref": "#kept_anchor",
+				},
+			},
+			"if": map[string]any{
+				"properties": map[string]any{
+					"mode": map[string]any{"description": "Conditional if branch description that is long enough to be collected as a block."},
+				},
+			},
+			"then": map[string]any{
+				"description": "Conditional then branch description that is long enough to be collected as a block.",
+			},
+			"else": map[string]any{
+				"description": "Conditional else branch description that is long enough to be collected as a block.",
+			},
+			"not": map[string]any{
+				"description": "Conditional not branch description that is long enough to be collected as a block.",
+			},
+			"contains": map[string]any{
+				"description": "Array contains branch description that is long enough to be collected as a block.",
+			},
+			"propertyNames": map[string]any{
+				"description": "PropertyNames branch description that is long enough to be collected as a block.",
+			},
+			"$defs": map[string]any{
+				"Order": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"item": map[string]any{"$ref": "#/$defs/Item"},
+					},
+				},
+				"Item": map[string]any{
+					"type":    "string",
+					"$anchor": "kept_anchor",
+				},
+				"UnusedDef": map[string]any{
+					"type": "string",
+				},
+			},
+			"definitions": map[string]any{
+				"AllUnused": map[string]any{"type": "integer"},
+			},
+		}
+	}
+
+	// 1. walkSchemaDescriptionNodes traverses not/if/then/else/contains/propertyNames.
+	walkSchema := makeRichSchema()
+	var blocks []proxyTextBlock
+	var origTok, compTok int
+	collectSchemaBlocksDepthWithMinRunes(context.Background(), "tool:order", walkSchema, "o200k_base", 20, 0, &blocks, &origTok, &compTok)
+	seenRoles := make(map[string]bool, len(blocks))
+	for _, b := range blocks {
+		seenRoles[b.role] = true
+	}
+	for _, wantRole := range []string{
+		"tool:order.if.mode",
+		"tool:order.then",
+		"tool:order.else",
+		"tool:order.not",
+		"tool:order.contains",
+		"tool:order.propertyNames",
+	} {
+		if !seenRoles[wantRole] {
+			t.Fatalf("expected walkSchemaDescriptionNodes to collect %q, got roles=%v", wantRole, seenRoles)
+		}
+	}
+
+	// 2. COW and InPlace+Undo both GC unreferenced $defs/definitions and prune OpenAPI noise.
+	cowOrig := makeRichSchema()
+	cowPruned, changed := pruneJSONSchemaCOW(cowOrig, 0, false)
+	if !changed {
+		t.Fatal("expected pruneJSONSchemaCOW to mutate schema")
+	}
+	if _, ok := cowOrig["$id"]; !ok {
+		t.Fatal("pruneJSONSchemaCOW mutated original map")
+	}
+
+	inPlace := makeRichSchema()
+	if !hasPrunableProxySchemaNode(inPlace, 0, false, computeSchemaReachability(inPlace)) {
+		t.Fatal("expected hasPrunableProxySchemaNode to detect $defs GC / OpenAPI noise")
+	}
+	var undo []schemaUndoEntry
+	pruneJSONSchemaInPlace(inPlace, 0, false, &undo)
+	if len(undo) == 0 {
+		t.Fatal("expected pruneJSONSchemaInPlace to record undo entries")
+	}
+	if !reflect.DeepEqual(cowPruned, inPlace) {
+		t.Fatalf("COW vs InPlace mismatch:\nCOW=%#v\nInPlace=%#v", cowPruned, inPlace)
+	}
+	if hasPrunableProxySchemaNode(inPlace, 0, false, computeSchemaReachability(inPlace)) {
+		t.Fatal("expected pruned schema to be idempotent (no remaining prunable nodes)")
+	}
+
+	// Verify semantic preservations & GC results.
+	if _, ok := inPlace["$id"]; ok {
+		t.Fatal("expected $id to be pruned")
+	}
+	if _, ok := inPlace["$anchor"]; ok {
+		t.Fatal("expected unreferenced $anchor to be pruned")
+	}
+	if _, ok := inPlace["x-gen"]; ok {
+		t.Fatal("expected x-gen vendor extension to be pruned")
+	}
+	if _, ok := inPlace["definitions"]; ok {
+		t.Fatal("expected all-unreferenced definitions bucket to be deleted")
+	}
+	defs := inPlace["$defs"].(map[string]any)
+	if _, ok := defs["UnusedDef"]; ok {
+		t.Fatal("expected UnusedDef to be GC'd")
+	}
+	if _, ok := defs["Order"]; !ok {
+		t.Fatal("expected directly referenced Order to be kept")
+	}
+	itemDef := defs["Item"].(map[string]any)
+	if itemDef["$anchor"] != "kept_anchor" {
+		t.Fatalf("expected referenced $anchor 'kept_anchor' to be preserved, got %v", itemDef["$anchor"])
+	}
+	props := inPlace["properties"].(map[string]any)
+	xReqID, ok := props["x-request-id"].(map[string]any)
+	if !ok {
+		t.Fatal("property named x-request-id inside properties must NOT be deleted")
+	}
+	if _, hasDef := xReqID["default"]; hasDef {
+		t.Fatal("expected redundant default:null on non-nullable x-request-id to be pruned")
+	}
+	if _, hasEnum := xReqID["enum"]; hasEnum {
+		t.Fatal("expected empty enum on x-request-id to be pruned")
+	}
+	if _, hasXSens := xReqID["x-sensitive"]; hasXSens {
+		t.Fatal("expected x-sensitive schema extension to be pruned")
+	}
+	if v, ok := props["nullable_note"].(map[string]any)["default"]; !ok || v != nil {
+		t.Fatal("expected default:null on nullable type:['string','null'] to be preserved")
+	}
+	if v, ok := props["legacy_nullable"].(map[string]any)["default"]; !ok || v != nil {
+		t.Fatal("expected default:null on nullable:true to be preserved")
+	}
+
+	// Verify rollbackSchemaUndo restores the exact original schema.
+	rollbackSchemaUndo(undo)
+	if !reflect.DeepEqual(inPlace, cowOrig) {
+		t.Fatalf("rollbackSchemaUndo did not restore original schema:\ngot=%#v\nwant=%#v", inPlace, cowOrig)
 	}
 }

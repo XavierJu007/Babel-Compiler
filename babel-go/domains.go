@@ -955,7 +955,7 @@ func selectDomainGuidance(packs []DomainPack, text string) string {
 	if strings.TrimSpace(text) == "" {
 		return ""
 	}
-	return selectDomainGuidanceWithState(packs, text, toLowerDomainText(text), isEnglishOnlySource(text))
+	return selectDomainGuidanceWithState(packs, text, toLowerDomainText(text), isEnglishDominantSource(text))
 }
 
 func selectDomainGuidanceWithState(packs []DomainPack, text, lower string, englishOnly bool) string {
