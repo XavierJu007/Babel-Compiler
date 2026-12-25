@@ -832,17 +832,36 @@ func isDedicatedSearchToolName(name string) bool {
 	}
 }
 
+func isDedicatedDirListToolName(name string) bool {
+	switch normalizeToolShortName(name) {
+	case "list_dir", "list_directory", "directory_tree", "list_files", "ls":
+		return true
+	default:
+		return false
+	}
+}
+
+func isDedicatedGitDiffToolName(name string) bool {
+	return normalizeToolShortName(name) == "git_diff"
+}
+
 func isCommandOrSearchToolName(name string) bool {
-	return isShellCommandToolName(name) || isDedicatedSearchToolName(name)
+	return isShellCommandToolName(name) || isDedicatedSearchToolName(name) ||
+		isDedicatedDirListToolName(name) || isDedicatedGitDiffToolName(name)
 }
 
 func decodeToolArgsMap(rawArgs any) (map[string]any, bool) {
+	m, ok := decodeToolArgsMapAllowEmpty(rawArgs)
+	return m, ok && len(m) > 0
+}
+
+func decodeToolArgsMapAllowEmpty(rawArgs any) (map[string]any, bool) {
 	if rawArgs == nil {
 		return nil, false
 	}
 	switch a := rawArgs.(type) {
 	case map[string]any:
-		return a, len(a) > 0
+		return a, true
 	case string:
 		trimmed := strings.TrimSpace(a)
 		if len(trimmed) < 2 || trimmed[0] != '{' {
@@ -852,7 +871,7 @@ func decodeToolArgsMap(rawArgs any) (map[string]any, bool) {
 		if err := json.Unmarshal([]byte(trimmed), &m); err != nil {
 			return nil, false
 		}
-		return m, len(m) > 0
+		return m, true
 	case json.RawMessage:
 		trimmed := bytes.TrimSpace(a)
 		if len(trimmed) < 2 || trimmed[0] != '{' {
@@ -862,7 +881,7 @@ func decodeToolArgsMap(rawArgs any) (map[string]any, bool) {
 		if err := json.Unmarshal(trimmed, &m); err != nil {
 			return nil, false
 		}
-		return m, len(m) > 0
+		return m, true
 	default:
 		return nil, false
 	}
@@ -900,7 +919,32 @@ func extractToolCwd(argsMap map[string]any) string {
 }
 
 func parseCommandTargetFromArgs(toolName string, rawArgs any) (compression.CommandTarget, bool) {
-	if !isCommandOrSearchToolName(toolName) || rawArgs == nil {
+	if !isCommandOrSearchToolName(toolName) {
+		return compression.CommandTarget{}, false
+	}
+	if isDedicatedDirListToolName(toolName) {
+		var argsMap map[string]any
+		if rawArgs != nil {
+			var ok bool
+			argsMap, ok = decodeToolArgsMapAllowEmpty(rawArgs)
+			if !ok {
+				return compression.CommandTarget{}, false
+			}
+		}
+		return compression.ParseDedicatedDirListTarget(toolName, argsMap)
+	}
+	if isDedicatedGitDiffToolName(toolName) {
+		var argsMap map[string]any
+		if rawArgs != nil {
+			var ok bool
+			argsMap, ok = decodeToolArgsMapAllowEmpty(rawArgs)
+			if !ok {
+				return compression.CommandTarget{}, false
+			}
+		}
+		return compression.ParseDedicatedGitDiffTarget(toolName, argsMap)
+	}
+	if rawArgs == nil {
 		return compression.CommandTarget{}, false
 	}
 	argsMap, ok := decodeToolArgsMap(rawArgs)
@@ -948,7 +992,7 @@ func parseResponsesCommandTarget(itemType, toolName string, itemMap map[string]a
 	if rawArgs == nil {
 		rawArgs = itemMap["input"]
 	}
-	if rawArgs != nil {
+	if rawArgs != nil || isDedicatedDirListToolName(toolName) || isDedicatedGitDiffToolName(toolName) {
 		return parseCommandTargetFromArgs(toolName, rawArgs)
 	}
 	return compression.CommandTarget{}, false

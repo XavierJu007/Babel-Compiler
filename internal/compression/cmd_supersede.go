@@ -15,6 +15,7 @@ const (
 	CmdKindGitDiff   = "git_diff"
 	CmdKindSearch    = "search"
 	CmdKindLint      = "lint"
+	CmdKindDirList   = "dir_list"
 
 	// MinCmdSupersedeBytes is the minimum raw byte length of an older command output
 	// before it is eligible to be collapsed into a 1-line superseded stub.
@@ -35,9 +36,16 @@ const (
 // CommandTarget identifies a strictly read-only diagnostic command or search tool
 // invocation whose older output can safely be superseded by a newer identical run.
 type CommandTarget struct {
-	Kind   string // "test", "git_status", "git_diff", "search", "lint"
-	Key    string // canonical normalized key for exact cross-turn matching
-	RawCmd string // sanitized compact display command for outcome stub
+	Kind       string // "test", "git_status", "git_diff", "search", "lint", "dir_list"
+	Key        string // canonical normalized key for exact cross-turn matching
+	RawCmd     string // sanitized compact display command for outcome stub
+	Root       string // canonical normalized root (with cwd) for dir_list / repo scope for git_diff
+	RootDisp   string // concise display root label for dir_list stubs
+	Recursive  bool   // true for recursive directory listings (tree, find, ls -R, rg --files, fd)
+	Truncated  bool   // true if output was piped through | head or | tail
+	MaxDepth   int    // optional depth limit for dir_list (0 = unlimited for recursive, 1 = flat)
+	TypeFilter string // optional entry filter for find/fd ("", "f", "d")
+	Staged     bool   // true for git diff --staged / --cached
 }
 
 // CommandTurn describes a single tool-result occurrence participating in cross-turn
@@ -626,6 +634,9 @@ func classifyWhitelistedCommandTokens(tokens []string, pipeSuffix, cwd string) (
 		if !validateRGFlags(tokens[1:]) {
 			return CommandTarget{}, false
 		}
+		if tgt, isDir := classifyRGFilesDirList(tokens, pipeSuffix, cwd); isDir {
+			return tgt, true
+		}
 		return buildCommandTarget(CmdKindSearch, tokens, pipeSuffix, cwd)
 
 	case "grep", "egrep", "fgrep":
@@ -635,7 +646,19 @@ func classifyWhitelistedCommandTokens(tokens []string, pipeSuffix, cwd string) (
 		if !validateReadOnlyFindFlags(tokens[1:]) {
 			return CommandTarget{}, false
 		}
+		if tgt, isDir := classifyFindDirList(tokens, pipeSuffix, cwd); isDir {
+			return tgt, true
+		}
 		return buildCommandTarget(CmdKindSearch, tokens, pipeSuffix, cwd)
+
+	case "tree":
+		return classifyTreeDirList(tokens, pipeSuffix, cwd)
+
+	case "ls":
+		return classifyLsDirList(tokens, pipeSuffix, cwd)
+
+	case "fd", "fdfind":
+		return classifyFDCommand(tokens, pipeSuffix, cwd)
 
 	case "golangci-lint":
 		if !validateGolangCILintFlags(tokens[1:]) {
@@ -674,6 +697,7 @@ func classifyWhitelistedCommandTokens(tokens []string, pipeSuffix, cwd string) (
 func classifyGitCommand(tokens []string, pipeSuffix, cwd string) (CommandTarget, bool) {
 	// Walk safe read-only global git flags (`-C <dir>`, `--no-pager`) before subcommand.
 	// Explicitly reject `-c` (arbitrary config can execute external commands/hooks).
+	gitDir := ""
 	i := 1
 	for i < len(tokens) {
 		arg := tokens[i]
@@ -685,6 +709,7 @@ func classifyGitCommand(tokens []string, pipeSuffix, cwd string) (CommandTarget,
 			if i+1 >= len(tokens) {
 				return CommandTarget{}, false
 			}
+			gitDir = tokens[i+1]
 			i += 2
 		case arg == "--no-pager":
 			i++
@@ -701,12 +726,24 @@ func classifyGitCommand(tokens []string, pipeSuffix, cwd string) (CommandTarget,
 	case "status":
 		return buildCommandTarget(CmdKindGitStatus, tokens, pipeSuffix, cwd)
 	case "diff":
+		staged := false
 		for _, a := range rest {
 			if a == "--output" || strings.HasPrefix(a, "--output=") || a == "--ext-diff" {
 				return CommandTarget{}, false
 			}
+			if a == "--staged" || a == "--cached" {
+				staged = true
+			}
 		}
-		return buildCommandTarget(CmdKindGitDiff, tokens, pipeSuffix, cwd)
+		tgt, ok := buildCommandTarget(CmdKindGitDiff, tokens, pipeSuffix, cwd)
+		if !ok {
+			return CommandTarget{}, false
+		}
+		repoRoot, _ := normalizeDirListRoot(gitDir, cwd)
+		tgt.Root = repoRoot
+		tgt.Truncated = pipeSuffix != ""
+		tgt.Staged = staged
+		return tgt, true
 	default:
 		return CommandTarget{}, false
 	}
@@ -1369,6 +1406,832 @@ func passesCmdSupersedeSavingsGate(origLen, compLen int) bool {
 	return saved*100 >= origLen*MinCmdSupersedeSavingsPct
 }
 
+func containsAlreadySupersededCmdMarker(text string) bool {
+	return containsForbiddenBabelMarker(text) ||
+		strings.Contains(text, "[superseded directory listing:") ||
+		strings.Contains(text, "[superseded git diff for ")
+}
+
+// ---- Read-Only Directory Listing & Dedicated DirList / GitDiff Parsers ----
+
+func normalizeDirListRoot(rawPath, cwd string) (canonicalRoot, displayRoot string) {
+	p := strings.TrimSpace(rawPath)
+	p = strings.ReplaceAll(p, `\`, "/")
+	normCwd := normalizeCmdCwd(cwd)
+	if p == "" || p == "." || p == "./" {
+		if normCwd != "" {
+			return normCwd, normCwd
+		}
+		return ".", "."
+	}
+	cleaned := path.Clean(p)
+	if cleaned == "." {
+		if normCwd != "" {
+			return normCwd, normCwd
+		}
+		return ".", "."
+	}
+	disp := strings.TrimPrefix(cleaned, "./")
+	if disp == "" {
+		disp = "."
+	}
+	if strings.HasPrefix(cleaned, "/") || normCwd == "" {
+		return cleaned, disp
+	}
+	joined := path.Clean(normCwd + "/" + cleaned)
+	return joined, disp
+}
+
+func hasShellGlobChar(s string) bool {
+	return strings.ContainsAny(s, "*?[")
+}
+
+func isDirRootAncestorOrSame(ancestor, target string) bool {
+	if ancestor == "" || target == "" {
+		return false
+	}
+	if ancestor == target {
+		return true
+	}
+	if ancestor == "." {
+		// Relative "." covers any relative path not escaping upward ("..").
+		return !strings.HasPrefix(target, "/") && target != ".." && !strings.HasPrefix(target, "../")
+	}
+	if ancestor == "/" {
+		return strings.HasPrefix(target, "/")
+	}
+	return strings.HasPrefix(target, ancestor+"/")
+}
+
+func classifyTreeDirList(tokens []string, pipeSuffix, cwd string) (CommandTarget, bool) {
+	maxDepth := 0
+	var operands []string
+	for i := 1; i < len(tokens); i++ {
+		arg := tokens[i]
+		if arg == "--" {
+			operands = append(operands, tokens[i+1:]...)
+			break
+		}
+		if arg == "-o" || strings.HasPrefix(arg, "-o") || arg == "--output" || strings.HasPrefix(arg, "--output=") {
+			return CommandTarget{}, false // writes output file
+		}
+		if arg == "-L" {
+			if i+1 >= len(tokens) {
+				return CommandTarget{}, false
+			}
+			i++
+			if d, err := strconv.Atoi(tokens[i]); err == nil && d > 0 {
+				maxDepth = d
+			}
+			continue
+		}
+		if arg == "-I" || arg == "-P" || arg == "--charset" || arg == "--timefmt" || arg == "--filelimit" {
+			if i+1 < len(tokens) {
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		operands = append(operands, arg)
+	}
+	tgt, ok := buildCommandTarget(CmdKindDirList, tokens, pipeSuffix, cwd)
+	if !ok {
+		return CommandTarget{}, false
+	}
+	tgt.Recursive = true
+	tgt.MaxDepth = maxDepth
+	tgt.Truncated = pipeSuffix != ""
+	if len(operands) == 0 {
+		tgt.Root, tgt.RootDisp = normalizeDirListRoot(".", cwd)
+	} else if len(operands) == 1 && !hasShellGlobChar(operands[0]) {
+		tgt.Root, tgt.RootDisp = normalizeDirListRoot(operands[0], cwd)
+	} else {
+		tgt.RootDisp = sanitizeCmdDisplay(strings.Join(operands, " "))
+	}
+	return tgt, true
+}
+
+func classifyLsDirList(tokens []string, pipeSuffix, cwd string) (CommandTarget, bool) {
+	recursive := false
+	var operands []string
+	for i := 1; i < len(tokens); i++ {
+		arg := tokens[i]
+		if arg == "--" {
+			operands = append(operands, tokens[i+1:]...)
+			break
+		}
+		if arg == "--recursive" {
+			recursive = true
+			continue
+		}
+		if strings.HasPrefix(arg, "--") {
+			if arg == "--block-size" || arg == "--color" || arg == "--format" || arg == "--hide" || arg == "--ignore" || arg == "--indicator-style" || arg == "--quoting-style" || arg == "--sort" || arg == "--time" || arg == "--time-style" {
+				if i+1 < len(tokens) {
+					i++
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if strings.ContainsRune(arg[1:], 'R') {
+				recursive = true
+			}
+			if arg == "-I" || arg == "-T" || arg == "-w" {
+				if i+1 < len(tokens) {
+					i++
+				}
+			}
+			continue
+		}
+		operands = append(operands, arg)
+	}
+	tgt, ok := buildCommandTarget(CmdKindDirList, tokens, pipeSuffix, cwd)
+	if !ok {
+		return CommandTarget{}, false
+	}
+	tgt.Recursive = recursive
+	if !recursive {
+		tgt.MaxDepth = 1
+	}
+	tgt.Truncated = pipeSuffix != ""
+	if len(operands) == 0 {
+		tgt.Root, tgt.RootDisp = normalizeDirListRoot(".", cwd)
+	} else if len(operands) == 1 && !hasShellGlobChar(operands[0]) {
+		tgt.Root, tgt.RootDisp = normalizeDirListRoot(operands[0], cwd)
+	} else {
+		tgt.RootDisp = sanitizeCmdDisplay(strings.Join(operands, " "))
+	}
+	return tgt, true
+}
+
+func classifyFindDirList(tokens []string, pipeSuffix, cwd string) (CommandTarget, bool) {
+	// Collect leading root path operands (before first predicate `-...` / `!` / `(`).
+	var roots []string
+	i := 1
+	for i < len(tokens) {
+		a := tokens[i]
+		if a == "-L" || a == "-P" || a == "-H" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") || a == "!" || a == "(" {
+			break
+		}
+		roots = append(roots, a)
+		i++
+	}
+	maxDepth := 0
+	typeFilter := ""
+	for ; i < len(tokens); i++ {
+		a := tokens[i]
+		switch a {
+		case "-maxdepth":
+			if i+1 >= len(tokens) {
+				return CommandTarget{}, false
+			}
+			i++
+			if d, err := strconv.Atoi(tokens[i]); err == nil && d > 0 {
+				maxDepth = d
+			}
+		case "-mindepth":
+			// Non-trivial mindepth slice stays exact-key search.
+			return CommandTarget{}, false
+		case "-type":
+			if i+1 >= len(tokens) {
+				return CommandTarget{}, false
+			}
+			i++
+			typeFilter = tokens[i]
+		case "-print", "-print0", "-ls", "-xdev", "-mount":
+			// Pure listing display/traversal flags.
+		default:
+			// Filter predicates (-name, -iname, -path, -regex, -size, -mtime, etc.) stay CmdKindSearch!
+			return CommandTarget{}, false
+		}
+	}
+	tgt, ok := buildCommandTarget(CmdKindDirList, tokens, pipeSuffix, cwd)
+	if !ok {
+		return CommandTarget{}, false
+	}
+	tgt.Recursive = true
+	tgt.MaxDepth = maxDepth
+	tgt.TypeFilter = typeFilter
+	tgt.Truncated = pipeSuffix != ""
+	if len(roots) == 0 {
+		tgt.Root, tgt.RootDisp = normalizeDirListRoot(".", cwd)
+	} else if len(roots) == 1 && !hasShellGlobChar(roots[0]) {
+		tgt.Root, tgt.RootDisp = normalizeDirListRoot(roots[0], cwd)
+	} else {
+		tgt.RootDisp = sanitizeCmdDisplay(strings.Join(roots, " "))
+	}
+	return tgt, true
+}
+
+func classifyRGFilesDirList(tokens []string, pipeSuffix, cwd string) (CommandTarget, bool) {
+	hasFilesFlag := false
+	hasFilter := false
+	maxDepth := 0
+	var operands []string
+	for i := 1; i < len(tokens); i++ {
+		a := tokens[i]
+		if a == "--" {
+			operands = append(operands, tokens[i+1:]...)
+			break
+		}
+		switch {
+		case a == "--files":
+			hasFilesFlag = true
+		case a == "--max-depth":
+			if i+1 < len(tokens) {
+				i++
+				if d, err := strconv.Atoi(tokens[i]); err == nil && d > 0 {
+					maxDepth = d
+				}
+			}
+		case strings.HasPrefix(a, "--max-depth="):
+			if d, err := strconv.Atoi(strings.TrimPrefix(a, "--max-depth=")); err == nil && d > 0 {
+				maxDepth = d
+			}
+		case a == "-g" || a == "--glob" || strings.HasPrefix(a, "--glob=") ||
+			a == "--iglob" || strings.HasPrefix(a, "--iglob=") ||
+			a == "-t" || a == "--type" || strings.HasPrefix(a, "--type=") ||
+			a == "-T" || a == "--type-not" || strings.HasPrefix(a, "--type-not="):
+			hasFilter = true
+			if !strings.Contains(a, "=") && i+1 < len(tokens) {
+				i++
+			}
+		case strings.HasPrefix(a, "-"):
+			if a == "--sort" || a == "--sortr" || a == "--color" || a == "--ignore-file" {
+				if i+1 < len(tokens) {
+					i++
+				}
+			}
+		default:
+			operands = append(operands, a)
+		}
+	}
+	if !hasFilesFlag {
+		return CommandTarget{}, false
+	}
+	tgt, ok := buildCommandTarget(CmdKindDirList, tokens, pipeSuffix, cwd)
+	if !ok {
+		return CommandTarget{}, false
+	}
+	tgt.Recursive = true
+	tgt.MaxDepth = maxDepth
+	tgt.Truncated = pipeSuffix != ""
+	if !hasFilter {
+		if len(operands) == 0 {
+			tgt.Root, tgt.RootDisp = normalizeDirListRoot(".", cwd)
+		} else if len(operands) == 1 && !hasShellGlobChar(operands[0]) {
+			tgt.Root, tgt.RootDisp = normalizeDirListRoot(operands[0], cwd)
+		}
+	}
+	if tgt.RootDisp == "" {
+		if len(operands) > 0 {
+			tgt.RootDisp = sanitizeCmdDisplay(strings.Join(operands, " "))
+		} else {
+			tgt.RootDisp = "."
+		}
+	}
+	return tgt, true
+}
+
+func validateReadOnlyFDFlags(args []string) bool {
+	for _, a := range args {
+		if a == "-x" || a == "--exec" || strings.HasPrefix(a, "--exec=") ||
+			a == "-X" || a == "--exec-batch" || strings.HasPrefix(a, "--exec-batch=") {
+			return false
+		}
+	}
+	return true
+}
+
+func classifyFDCommand(tokens []string, pipeSuffix, cwd string) (CommandTarget, bool) {
+	if !validateReadOnlyFDFlags(tokens[1:]) {
+		return CommandTarget{}, false
+	}
+	maxDepth := 0
+	typeFilter := ""
+	hasExtOrFilter := false
+	var operands []string
+	for i := 1; i < len(tokens); i++ {
+		a := tokens[i]
+		if a == "--" {
+			operands = append(operands, tokens[i+1:]...)
+			break
+		}
+		switch {
+		case a == "-d" || a == "--max-depth":
+			if i+1 >= len(tokens) {
+				return CommandTarget{}, false
+			}
+			i++
+			if d, err := strconv.Atoi(tokens[i]); err == nil && d > 0 {
+				maxDepth = d
+			}
+		case strings.HasPrefix(a, "--max-depth="):
+			if d, err := strconv.Atoi(strings.TrimPrefix(a, "--max-depth=")); err == nil && d > 0 {
+				maxDepth = d
+			}
+		case a == "-t" || a == "--type":
+			if i+1 >= len(tokens) {
+				return CommandTarget{}, false
+			}
+			i++
+			v := tokens[i]
+			if v == "f" || v == "file" {
+				typeFilter = "f"
+			} else if v == "d" || v == "directory" {
+				typeFilter = "d"
+			} else {
+				hasExtOrFilter = true
+			}
+		case a == "-e" || a == "--extension" || strings.HasPrefix(a, "--extension=") ||
+			a == "-E" || a == "--exclude" || strings.HasPrefix(a, "--exclude=") ||
+			a == "-S" || a == "--size" || strings.HasPrefix(a, "--size="):
+			hasExtOrFilter = true
+			if !strings.Contains(a, "=") && i+1 < len(tokens) {
+				i++
+			}
+		case strings.HasPrefix(a, "-"):
+			if a == "--color" || a == "--base-directory" || a == "--search-path" {
+				if i+1 < len(tokens) {
+					i++
+				}
+			}
+		default:
+			operands = append(operands, a)
+		}
+	}
+
+	// `fd` (no args), `fd .`, `fd . <dir>`, or `fd "" <dir>` is a directory tree listing!
+	isPureDirList := false
+	rawRoot := "."
+	switch len(operands) {
+	case 0:
+		isPureDirList = true
+	case 1:
+		if operands[0] == "." || operands[0] == "" {
+			isPureDirList = true
+		}
+	case 2:
+		if operands[0] == "." || operands[0] == "" {
+			isPureDirList = true
+			rawRoot = operands[1]
+		}
+	}
+	if !isPureDirList {
+		return buildCommandTarget(CmdKindSearch, tokens, pipeSuffix, cwd)
+	}
+	tgt, ok := buildCommandTarget(CmdKindDirList, tokens, pipeSuffix, cwd)
+	if !ok {
+		return CommandTarget{}, false
+	}
+	tgt.Recursive = true
+	tgt.MaxDepth = maxDepth
+	tgt.TypeFilter = typeFilter
+	tgt.Truncated = pipeSuffix != ""
+	if !hasExtOrFilter && !hasShellGlobChar(rawRoot) {
+		tgt.Root, tgt.RootDisp = normalizeDirListRoot(rawRoot, cwd)
+	} else {
+		tgt.RootDisp = sanitizeCmdDisplay(rawRoot)
+	}
+	return tgt, true
+}
+
+func normalizeDedicatedDirListToolName(name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return ""
+	}
+	if idx := strings.LastIndex(lower, "__"); idx >= 0 {
+		lower = lower[idx+2:]
+	} else if idx := strings.LastIndexByte(lower, '.'); idx >= 0 {
+		lower = lower[idx+1:]
+	}
+	switch lower {
+	case "list_dir", "list_directory", "directory_tree", "list_files", "ls":
+		return lower
+	default:
+		return ""
+	}
+}
+
+// ParseDedicatedDirListTarget normalizes dedicated/MCP directory listing tools
+// (`list_dir`, `list_directory`, `directory_tree`, `list_files`, `ls`) into a
+// canonical CommandTarget{Kind: CmdKindDirList}.
+func ParseDedicatedDirListTarget(toolName string, args map[string]any) (CommandTarget, bool) {
+	normTool := normalizeDedicatedDirListToolName(toolName)
+	if normTool == "" {
+		return CommandTarget{}, false
+	}
+
+	rawPath := "."
+	cwdVal := ""
+	recursive := normTool == "directory_tree"
+	maxDepth := 0
+	if !recursive {
+		maxDepth = 1
+	}
+
+	keys := make([]string, 0, len(args))
+	for k := range args {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var parts []string
+	for _, k := range keys {
+		raw := args[k]
+		if raw == nil {
+			continue
+		}
+		lk := strings.ToLower(strings.TrimSpace(k))
+		valStr := formatCompactArgValue(raw)
+		switch lk {
+		case "path", "directory", "dir", "directory_path", "directorypath", "root", "target_directory", "absolutepath", "folder":
+			if valStr != "" {
+				rawPath = valStr
+			}
+		case "cwd", "workdir", "working_directory":
+			if valStr != "" {
+				cwdVal = valStr
+			}
+		case "recursive":
+			if b, ok := raw.(bool); ok {
+				recursive = b
+				if recursive {
+					maxDepth = 0
+				} else {
+					maxDepth = 1
+				}
+			}
+		case "max_depth", "maxdepth", "depth":
+			if iv, err := strconv.Atoi(valStr); err == nil && iv > 0 {
+				maxDepth = iv
+				if iv > 1 {
+					recursive = true
+				}
+			}
+		}
+		if valStr != "" {
+			parts = append(parts, lk+"="+valStr)
+		}
+	}
+
+	root, disp := normalizeDirListRoot(rawPath, cwdVal)
+	key := normTool + ":" + root
+	if len(parts) > 0 {
+		key = key + "\x00" + strings.Join(parts, "\x00")
+	}
+	return CommandTarget{
+		Kind:      CmdKindDirList,
+		Key:       key,
+		RawCmd:    sanitizeCmdDisplay(normTool + " " + disp),
+		Root:      root,
+		RootDisp:  disp,
+		Recursive: recursive,
+		MaxDepth:  maxDepth,
+	}, true
+}
+
+func normalizeDedicatedGitDiffToolName(name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return ""
+	}
+	if idx := strings.LastIndex(lower, "__"); idx >= 0 {
+		lower = lower[idx+2:]
+	} else if idx := strings.LastIndexByte(lower, '.'); idx >= 0 {
+		lower = lower[idx+1:]
+	}
+	if lower == "git_diff" {
+		return lower
+	}
+	return ""
+}
+
+// ParseDedicatedGitDiffTarget normalizes MCP `git_diff` tool invocations into
+// CommandTarget{Kind: CmdKindGitDiff}.
+func ParseDedicatedGitDiffTarget(toolName string, args map[string]any) (CommandTarget, bool) {
+	normTool := normalizeDedicatedGitDiffToolName(toolName)
+	if normTool == "" {
+		return CommandTarget{}, false
+	}
+	repoPath := ""
+	staged := false
+	keys := make([]string, 0, len(args))
+	for k := range args {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var parts []string
+	for _, k := range keys {
+		raw := args[k]
+		if raw == nil {
+			continue
+		}
+		lk := strings.ToLower(strings.TrimSpace(k))
+		valStr := formatCompactArgValue(raw)
+		switch lk {
+		case "repo_path", "repopath", "cwd", "workdir", "working_directory", "repository":
+			if valStr != "" {
+				repoPath = valStr
+			}
+		case "staged", "cached":
+			if b, ok := raw.(bool); ok && b {
+				staged = true
+			}
+		}
+		if valStr != "" {
+			parts = append(parts, lk+"="+valStr)
+		}
+	}
+	root, _ := normalizeDirListRoot(repoPath, "")
+	key := "git diff"
+	if len(parts) > 0 {
+		key = normTool + ":" + strings.Join(parts, "\x00")
+	}
+	return CommandTarget{
+		Kind:   CmdKindGitDiff,
+		Key:    key,
+		RawCmd: sanitizeCmdDisplay("git diff"),
+		Root:   root,
+		Staged: staged,
+	}, true
+}
+
+// ---- Directory Listing Supersession Formatting & Overlap Matching ----
+
+func canDirListSupersede(older, newer CommandTarget) bool {
+	if older.Kind != CmdKindDirList || newer.Kind != CmdKindDirList {
+		return false
+	}
+	if older.Key != "" && older.Key == newer.Key {
+		return true
+	}
+	if newer.Truncated || older.Root == "" || newer.Root == "" {
+		return false
+	}
+	if !isDirRootAncestorOrSame(newer.Root, older.Root) {
+		return false
+	}
+	if newer.TypeFilter != "" && newer.TypeFilter != older.TypeFilter {
+		return false
+	}
+	if newer.Root == older.Root {
+		if newer.Recursive {
+			if newer.MaxDepth == 0 {
+				return true
+			}
+			if !older.Recursive {
+				return true
+			}
+			return older.MaxDepth > 0 && newer.MaxDepth >= older.MaxDepth
+		}
+		return !older.Recursive
+	}
+	// Strict parent root must be unlimited recursive to safely supersede a subdirectory listing.
+	return newer.Recursive && newer.MaxDepth == 0
+}
+
+func countDirListEntries(body string) int {
+	lines := strings.Split(cleanToolResultANSIAndCR(body), "\n")
+	count := 0
+	for i, raw := range lines {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			continue
+		}
+		if i == 0 && (t == "." || strings.HasPrefix(t, "total ")) {
+			continue
+		}
+		if strings.HasPrefix(t, "total ") && len(t) > 6 && isAllASCIIDigits(strings.TrimSpace(t[6:])) {
+			continue
+		}
+		if strings.Contains(t, " directories, ") && strings.HasSuffix(t, " files") {
+			continue
+		}
+		if strings.Contains(t, " directory, ") && (strings.HasSuffix(t, " file") || strings.HasSuffix(t, " files")) {
+			continue
+		}
+		count++
+	}
+	return count
+}
+
+func tryBuildDirListSupersedeFold(olderIdx int, older CommandTurn, newerIdx int, newer CommandTurn) (CommandSupersedeFold, bool) {
+	if !isCrossTurnCommand(older, newer, olderIdx, newerIdx) {
+		return CommandSupersedeFold{}, false
+	}
+	if !canDirListSupersede(older.Target, newer.Target) {
+		return CommandSupersedeFold{}, false
+	}
+	if len(older.Text) < MinCmdSupersedeBytes || len(older.Text) > maxCmdSupersedeScanBytes {
+		return CommandSupersedeFold{}, false
+	}
+	if containsAlreadySupersededCmdMarker(older.Text) || looksLikeCmdToolInvocationError(older.Text, older.Target.Kind) {
+		return CommandSupersedeFold{}, false
+	}
+	if containsAlreadySupersededCmdMarker(newer.Text) || looksLikeCmdToolInvocationError(newer.Text, newer.Target.Kind) {
+		return CommandSupersedeFold{}, false
+	}
+	body, trailer := splitCmdXMLTrailer(older.Text)
+	entries := countDirListEntries(body)
+	rootDisp := older.Target.RootDisp
+	if rootDisp == "" {
+		rootDisp = older.Target.Root
+	}
+	if rootDisp == "" {
+		rootDisp = "."
+	}
+	stub := fmt.Sprintf("[superseded directory listing: %s, %d entries — see latest turn]", rootDisp, entries)
+	if trailer != "" {
+		stub = stub + "\n" + trailer
+	}
+	if !passesCmdSupersedeSavingsGate(len(older.Text), len(stub)) {
+		return CommandSupersedeFold{}, false
+	}
+	return CommandSupersedeFold{
+		TurnIdx:       olderIdx,
+		AnchorTurnIdx: newerIdx,
+		Target:        older.Target,
+		Summary:       fmt.Sprintf("%s (%d entries)", rootDisp, entries),
+		SavedBytes:    len(older.Text) - len(stub),
+		Rewritten:     stub,
+	}, true
+}
+
+// ---- Overlapping `git diff` Per-File Hunk Folding ----
+
+type gitDiffFileSection struct {
+	file  string
+	hunks int
+	lines int
+	raw   string
+}
+
+func parseDiffGitHeaderFilePath(line string) string {
+	if !strings.HasPrefix(line, "diff --git ") {
+		return ""
+	}
+	rest := strings.TrimSpace(line[len("diff --git "):])
+	if rest == "" {
+		return ""
+	}
+	// Standard unquoted format: `a/<path> b/<path>`
+	if strings.HasPrefix(rest, "a/") {
+		if idx := strings.LastIndex(rest, " b/"); idx > 0 {
+			return strings.TrimSpace(rest[idx+3:])
+		}
+	}
+	// Quoted paths with spaces: `"a/foo bar.go" "b/foo bar.go"`
+	if strings.HasPrefix(rest, `"a/`) {
+		if idx := strings.LastIndex(rest, ` "b/`); idx > 0 {
+			p := strings.TrimSuffix(strings.TrimSpace(rest[idx+4:]), `"`)
+			if p != "" {
+				return p
+			}
+		}
+	}
+	fields := strings.Fields(rest)
+	if len(fields) >= 2 {
+		return strings.TrimPrefix(strings.Trim(fields[len(fields)-1], `"`), "b/")
+	}
+	return ""
+}
+
+func parseGitDiffFileSections(body string) (preamble string, sections []gitDiffFileSection, ok bool) {
+	if !strings.Contains(body, "diff --git ") {
+		return "", nil, false
+	}
+	lines := strings.Split(body, "\n")
+	var preLines []string
+	curStart := -1
+	curFile := ""
+
+	flushSection := func(end int) {
+		if curStart < 0 || curFile == "" || end <= curStart {
+			return
+		}
+		secLines := lines[curStart:end]
+		hunks := 0
+		for _, l := range secLines {
+			if strings.HasPrefix(l, "@@ ") || l == "@@" {
+				hunks++
+			}
+		}
+		lineCount := len(secLines)
+		for lineCount > 1 && secLines[lineCount-1] == "" {
+			lineCount--
+		}
+		sections = append(sections, gitDiffFileSection{
+			file:  curFile,
+			hunks: hunks,
+			lines: lineCount,
+			raw:   strings.Join(secLines, "\n"),
+		})
+	}
+
+	for i, rawLine := range lines {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if strings.HasPrefix(line, "diff --git ") {
+			flushSection(i)
+			curStart = i
+			curFile = parseDiffGitHeaderFilePath(line)
+			continue
+		}
+		if curStart < 0 {
+			preLines = append(preLines, rawLine)
+		}
+	}
+	flushSection(len(lines))
+	if len(sections) == 0 {
+		return "", nil, false
+	}
+	if len(preLines) > 0 {
+		preamble = strings.Join(preLines, "\n")
+	}
+	return preamble, sections, true
+}
+
+func gitDiffScopeKey(tgt CommandTarget) string {
+	stagedFlag := "0"
+	if tgt.Staged {
+		stagedFlag = "1"
+	}
+	return tgt.Root + "\x00staged=" + stagedFlag
+}
+
+func tryFoldOverlappingGitDiff(olderIdx int, older CommandTurn, newerFiles map[string]int, turns []CommandTurn) (CommandSupersedeFold, bool) {
+	if len(older.Text) < MinCmdSupersedeBytes || len(older.Text) > maxCmdSupersedeScanBytes {
+		return CommandSupersedeFold{}, false
+	}
+	if containsForbiddenBabelMarker(older.Text) || looksLikeCmdToolInvocationError(older.Text, older.Target.Kind) {
+		return CommandSupersedeFold{}, false
+	}
+	body, trailer := splitCmdXMLTrailer(older.Text)
+	preamble, sections, ok := parseGitDiffFileSections(body)
+	if !ok || len(sections) == 0 {
+		return CommandSupersedeFold{}, false
+	}
+
+	var outParts []string
+	if preamble != "" {
+		outParts = append(outParts, preamble)
+	}
+	foldedFiles := 0
+	foldedOrigBytes := 0
+	foldedNewBytes := 0
+	anchorIdx := -1
+	var foldedNames []string
+
+	for _, sec := range sections {
+		newerIdx, seen := newerFiles[sec.file]
+		if seen && isCrossTurnCommand(older, turns[newerIdx], olderIdx, newerIdx) {
+			stub := fmt.Sprintf("[superseded git diff for %s: %d hunks / %d lines — updated in later turn]", sec.file, sec.hunks, sec.lines)
+			if len(stub) < len(sec.raw) {
+				outParts = append(outParts, stub)
+				foldedFiles++
+				foldedOrigBytes += len(sec.raw)
+				foldedNewBytes += len(stub)
+				if anchorIdx < 0 || newerIdx > anchorIdx {
+					anchorIdx = newerIdx
+				}
+				if len(foldedNames) < 3 {
+					foldedNames = append(foldedNames, sec.file)
+				}
+				continue
+			}
+		}
+		outParts = append(outParts, sec.raw)
+	}
+
+	if foldedFiles == 0 {
+		return CommandSupersedeFold{}, false
+	}
+	rewritten := strings.Join(outParts, "\n")
+	if trailer != "" {
+		rewritten = rewritten + "\n" + trailer
+	}
+	saved := len(older.Text) - len(rewritten)
+	foldedSaved := foldedOrigBytes - foldedNewBytes
+	if saved <= 0 || foldedSaved < 80 || foldedSaved*100 < foldedOrigBytes*30 {
+		return CommandSupersedeFold{}, false
+	}
+	return CommandSupersedeFold{
+		TurnIdx:       olderIdx,
+		AnchorTurnIdx: anchorIdx,
+		Target:        older.Target,
+		Summary:       "git diff folded: " + strings.Join(foldedNames, ", "),
+		SavedBytes:    saved,
+		Rewritten:     rewritten,
+	}, true
+}
+
 func tryBuildCommandSupersedeFold(olderIdx int, older CommandTurn, newerIdx int, newer CommandTurn) (CommandSupersedeFold, bool) {
 	if !isCrossTurnCommand(older, newer, olderIdx, newerIdx) {
 		return CommandSupersedeFold{}, false
@@ -1380,10 +2243,10 @@ func tryBuildCommandSupersedeFold(olderIdx int, older CommandTurn, newerIdx int,
 	if len(older.Text) < MinCmdSupersedeBytes || len(older.Text) > maxCmdSupersedeScanBytes {
 		return CommandSupersedeFold{}, false
 	}
-	if containsForbiddenBabelMarker(older.Text) || looksLikeCmdToolInvocationError(older.Text, older.Target.Kind) {
+	if containsAlreadySupersededCmdMarker(older.Text) || looksLikeCmdToolInvocationError(older.Text, older.Target.Kind) {
 		return CommandSupersedeFold{}, false
 	}
-	if containsForbiddenBabelMarker(newer.Text) || looksLikeCmdToolInvocationError(newer.Text, newer.Target.Kind) {
+	if containsAlreadySupersededCmdMarker(newer.Text) || looksLikeCmdToolInvocationError(newer.Text, newer.Target.Kind) {
 		return CommandSupersedeFold{}, false
 	}
 	stub, summary := formatSupersededCommandStub(older, newer)
@@ -1398,6 +2261,111 @@ func tryBuildCommandSupersedeFold(olderIdx int, older CommandTurn, newerIdx int,
 		SavedBytes:    len(older.Text) - len(stub),
 		Rewritten:     stub,
 	}, true
+}
+
+func resolveCommandSupersedeIndices(turns []CommandTurn, indices []int, skip, protectedAnchor []bool) CommandSupersedeResult {
+	res := CommandSupersedeResult{
+		Rewritten:  make(map[int]string),
+		FoldByTurn: make(map[int]CommandSupersedeFold),
+	}
+	if len(indices) < 2 {
+		return res
+	}
+
+	newestByKey := make(map[cmdSupersedeKey]int, len(indices))
+	var newerDirListIndices []int
+	newerDiffFilesByScope := make(map[string]map[string]int)
+
+	for p := len(indices) - 1; p >= 0; p-- {
+		idx := indices[p]
+		turn := turns[idx]
+		if turn.Target.Kind == "" || turn.Target.Key == "" {
+			continue
+		}
+		if containsForbiddenBabelMarker(turn.Text) || looksLikeCmdToolInvocationError(turn.Text, turn.Target.Kind) {
+			continue
+		}
+
+		isSkipped := turn.Skip || (idx < len(skip) && skip[idx])
+		isProt := turn.ProtectedAnchor || (idx < len(protectedAnchor) && protectedAnchor[idx])
+		canMutate := turn.Mutable && !isSkipped && !isProt
+
+		// 1) Directory listing / tree supersession (exact key OR same/parent root overlap).
+		if turn.Target.Kind == CmdKindDirList {
+			if strings.Contains(turn.Text, "[superseded directory listing:") {
+				continue
+			}
+			folded := false
+			if canMutate {
+				for _, newerIdx := range newerDirListIndices {
+					if fold, ok := tryBuildDirListSupersedeFold(idx, turn, newerIdx, turns[newerIdx]); ok {
+						res.Rewritten[idx] = fold.Rewritten
+						res.Folds = append(res.Folds, fold)
+						res.FoldByTurn[idx] = fold
+						folded = true
+						break
+					}
+				}
+			}
+			if !folded {
+				newerDirListIndices = append(newerDirListIndices, idx)
+			}
+			continue
+		}
+
+		// 2) Overlapping `git diff` per-file hunk folding (preserving non-overlapping files verbatim!).
+		if turn.Target.Kind == CmdKindGitDiff {
+			scope := gitDiffScopeKey(turn.Target)
+			foldedPartial := false
+			if canMutate {
+				if seenFiles := newerDiffFilesByScope[scope]; len(seenFiles) > 0 {
+					if fold, ok := tryFoldOverlappingGitDiff(idx, turn, seenFiles, turns); ok {
+						res.Rewritten[idx] = fold.Rewritten
+						res.Folds = append(res.Folds, fold)
+						res.FoldByTurn[idx] = fold
+						foldedPartial = true
+					}
+				}
+			}
+			// Register non-truncated diff files so even older turns can fold against them.
+			if !turn.Target.Truncated && strings.Contains(turn.Text, "diff --git ") {
+				body, _ := splitCmdXMLTrailer(turn.Text)
+				if _, secs, okSec := parseGitDiffFileSections(body); okSec {
+					if newerDiffFilesByScope[scope] == nil {
+						newerDiffFilesByScope[scope] = make(map[string]int, len(secs))
+					}
+					for _, sec := range secs {
+						if _, exists := newerDiffFilesByScope[scope][sec.file]; !exists {
+							newerDiffFilesByScope[scope][sec.file] = idx
+						}
+					}
+				}
+			}
+			if foldedPartial {
+				continue
+			}
+			// Fall through to exact-key supersession (e.g. newer empty clean `git diff` or `--stat` rerun).
+		}
+
+		// 3) Standard exact-key read-only command supersession.
+		k := cmdSupersedeKey{kind: turn.Target.Kind, key: turn.Target.Key}
+		if newerIdx, exists := newestByKey[k]; exists {
+			if canMutate {
+				if fold, ok := tryBuildCommandSupersedeFold(idx, turn, newerIdx, turns[newerIdx]); ok {
+					res.Rewritten[idx] = fold.Rewritten
+					res.Folds = append(res.Folds, fold)
+					res.FoldByTurn[idx] = fold
+				}
+			}
+			continue
+		}
+		newestByKey[k] = idx
+	}
+
+	sort.Slice(res.Folds, func(i, j int) bool {
+		return res.Folds[i].TurnIdx < res.Folds[j].TurnIdx
+	})
+	return res
 }
 
 // CommandEpochSupersedeResolver resolves same-epoch command supersession strictly
@@ -1419,6 +2387,8 @@ func NewCommandEpochSupersedeResolver(turns []CommandTurn) *CommandEpochSupersed
 		return r
 	}
 	countsByEpoch := make(map[int]map[cmdSupersedeKey]int)
+	dirListByEpoch := make(map[int]int)
+	gitDiffByEpoch := make(map[int]int)
 	for i, turn := range turns {
 		if turn.Skip || turn.Epoch <= 0 || turn.Target.Kind == "" || turn.Target.Key == "" {
 			continue
@@ -1431,9 +2401,18 @@ func NewCommandEpochSupersedeResolver(turns []CommandTurn) *CommandEpochSupersed
 			countsByEpoch[turn.Epoch] = make(map[cmdSupersedeKey]int)
 		}
 		countsByEpoch[turn.Epoch][cmdSupersedeKey{kind: turn.Target.Kind, key: turn.Target.Key}]++
+		if turn.Target.Kind == CmdKindDirList {
+			dirListByEpoch[turn.Epoch]++
+		} else if turn.Target.Kind == CmdKindGitDiff {
+			gitDiffByEpoch[turn.Epoch]++
+		}
 	}
 	hasAnyPair := false
-	for _, m := range countsByEpoch {
+	for ep, m := range countsByEpoch {
+		if dirListByEpoch[ep] >= 2 || gitDiffByEpoch[ep] >= 2 {
+			hasAnyPair = true
+			break
+		}
 		for _, c := range m {
 			if c >= 2 {
 				hasAnyPair = true
@@ -1473,51 +2452,16 @@ func (r *CommandEpochSupersedeResolver) UpdateTurnText(turnIdx int, text string)
 // ResolveEpoch collapses older mutable command outputs within committed epoch ep
 // that were re-executed later in the SAME epoch ep.
 func (r *CommandEpochSupersedeResolver) ResolveEpoch(ep int, skip, protectedAnchor []bool) CommandSupersedeResult {
-	res := CommandSupersedeResult{
-		Rewritten:  make(map[int]string),
-		FoldByTurn: make(map[int]CommandSupersedeFold),
-	}
 	if r == nil || len(r.committedByEpoch) == 0 {
-		return res
-	}
-	indices := r.committedByEpoch[ep]
-	if len(indices) < 2 {
-		return res
-	}
-
-	newestByKey := make(map[cmdSupersedeKey]int, len(indices))
-	for p := len(indices) - 1; p >= 0; p-- {
-		idx := indices[p]
-		turn := r.turns[idx]
-		if turn.Target.Kind == "" || turn.Target.Key == "" {
-			continue
+		return CommandSupersedeResult{
+			Rewritten:  make(map[int]string),
+			FoldByTurn: make(map[int]CommandSupersedeFold),
 		}
-		if containsForbiddenBabelMarker(turn.Text) || looksLikeCmdToolInvocationError(turn.Text, turn.Target.Kind) {
-			continue
-		}
-		k := cmdSupersedeKey{kind: turn.Target.Kind, key: turn.Target.Key}
-		if newerIdx, exists := newestByKey[k]; exists {
-			isSkipped := turn.Skip || (idx < len(skip) && skip[idx])
-			isProt := turn.ProtectedAnchor || (idx < len(protectedAnchor) && protectedAnchor[idx])
-			if turn.Mutable && !isSkipped && !isProt {
-				if fold, ok := tryBuildCommandSupersedeFold(idx, turn, newerIdx, r.turns[newerIdx]); ok {
-					res.Rewritten[idx] = fold.Rewritten
-					res.Folds = append(res.Folds, fold)
-					res.FoldByTurn[idx] = fold
-				}
-			}
-			continue
-		}
-		newestByKey[k] = idx
 	}
-
-	sort.Slice(res.Folds, func(i, j int) bool {
-		return res.Folds[i].TurnIdx < res.Folds[j].TurnIdx
-	})
-	return res
+	return resolveCommandSupersedeIndices(r.turns, r.committedByEpoch[ep], skip, protectedAnchor)
 }
 
-// ResolveCommandSupersedes runs cross-turn command/test/git/grep supersession in
+// ResolveCommandSupersedes runs cross-turn command/test/git/grep/dir-listing supersession in
 // either prompt-cache-safe epoch mode (epochMode=true, strictly same-epoch only) or
 // aggressive mode (epochMode=false, walking newest -> oldest across ALL turns
 // including protected keep_recent anchors).
@@ -1544,32 +2488,9 @@ func ResolveCommandSupersedes(turns []CommandTurn, epochMode bool) CommandSupers
 		return res
 	}
 
-	// Aggressive mode: walk newest -> oldest across ALL turns (keep_recent anchors included).
-	newestByKey := make(map[cmdSupersedeKey]int, len(turns))
-	for idx := len(turns) - 1; idx >= 0; idx-- {
-		turn := turns[idx]
-		if turn.Target.Kind == "" || turn.Target.Key == "" {
-			continue
-		}
-		if containsForbiddenBabelMarker(turn.Text) || looksLikeCmdToolInvocationError(turn.Text, turn.Target.Kind) {
-			continue
-		}
-		k := cmdSupersedeKey{kind: turn.Target.Kind, key: turn.Target.Key}
-		if newerIdx, exists := newestByKey[k]; exists {
-			if turn.Mutable && !turn.Skip && !turn.ProtectedAnchor {
-				if fold, ok := tryBuildCommandSupersedeFold(idx, turn, newerIdx, turns[newerIdx]); ok {
-					res.Rewritten[idx] = fold.Rewritten
-					res.Folds = append(res.Folds, fold)
-					res.FoldByTurn[idx] = fold
-				}
-			}
-			continue
-		}
-		newestByKey[k] = idx
+	allIndices := make([]int, len(turns))
+	for i := range turns {
+		allIndices[i] = i
 	}
-
-	sort.Slice(res.Folds, func(i, j int) bool {
-		return res.Folds[i].TurnIdx < res.Folds[j].TurnIdx
-	})
-	return res
+	return resolveCommandSupersedeIndices(turns, allIndices, nil, nil)
 }

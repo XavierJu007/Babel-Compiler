@@ -417,3 +417,250 @@ func TestParseShellCommandTargetRedTeamP1FlagHardening(t *testing.T) {
 		}
 	}
 }
+
+func makeSampleDirListing(prefix string, entries int) string {
+	var b strings.Builder
+	b.WriteString(prefix + "\n")
+	for i := 1; i <= entries; i++ {
+		fmt.Fprintf(&b, "├── %s/module_%03d/handler_%03d.go\n", prefix, i, i)
+	}
+	fmt.Fprintf(&b, "└── %s/main.go\n", prefix)
+	fmt.Fprintf(&b, "\n%d directories, %d files\n", entries, entries+1)
+	return b.String()
+}
+
+func makeMultiFileGitDiff(files []string, hunksPerFile int) string {
+	var b strings.Builder
+	for _, f := range files {
+		fmt.Fprintf(&b, "diff --git a/%s b/%s\n", f, f)
+		b.WriteString("index 1111111..2222222 100644\n")
+		fmt.Fprintf(&b, "--- a/%s\n+++ b/%s\n", f, f)
+		for h := 1; h <= hunksPerFile; h++ {
+			fmt.Fprintf(&b, "@@ -%d,6 +%d,10 @@ func hunk%d() {\n", h*20, h*20, h)
+			for j := 0; j < 8; j++ {
+				fmt.Fprintf(&b, "+    val_%d_%d := computeDiffPayload(%q, %d)\n", h, j, f, j)
+			}
+		}
+	}
+	return b.String()
+}
+
+func TestParseDirListCommandsAndMutatingSafety(t *testing.T) {
+	allowedDirList := []struct {
+		cmd       string
+		recursive bool
+	}{
+		{"tree", true},
+		{"tree src", true},
+		{"tree -L 2 internal", true},
+		{"find src", true},
+		{"find . -maxdepth 3", true},
+		{"find internal -type f", true},
+		{"ls -R src", true},
+		{"ls -laR src", true},
+		{"ls -la src", false},
+		{"rg --files", true},
+		{"rg --files internal", true},
+		{"fd", true},
+		{"fd . internal", true},
+	}
+	for _, tc := range allowedDirList {
+		tgt, ok := ParseShellCommandTarget(tc.cmd, "/repo")
+		if !ok || tgt.Kind != CmdKindDirList || tgt.Recursive != tc.recursive {
+			t.Errorf("expected dir_list %q (rec=%v), got ok=%v tgt=%+v", tc.cmd, tc.recursive, ok, tgt)
+		}
+	}
+
+	// MCP dedicated directory listing tools
+	m1, okM1 := ParseDedicatedDirListTarget("mcp__fs__list_directory", map[string]any{"path": "internal/compression"})
+	if !okM1 || m1.Kind != CmdKindDirList || m1.Recursive {
+		t.Fatalf("expected list_directory parsed as non-recursive dir_list, got ok=%v tgt=%+v", okM1, m1)
+	}
+	m2, okM2 := ParseDedicatedDirListTarget("list_dir", map[string]any{})
+	if !okM2 || m2.Kind != CmdKindDirList || m2.Root != "." {
+		t.Fatalf("expected empty-arg list_dir defaulted to '.', got ok=%v tgt=%+v", okM2, m2)
+	}
+	m3, okM3 := ParseDedicatedDirListTarget("mcp__fs__directory_tree", map[string]any{"path": "internal"})
+	if !okM3 || m3.Kind != CmdKindDirList || !m3.Recursive {
+		t.Fatalf("expected directory_tree parsed as recursive dir_list, got ok=%v tgt=%+v", okM3, m3)
+	}
+
+	// Safety: mutating commands MUST NEVER be accepted!
+	mutating := []string{
+		"git apply fix.patch",
+		"git commit -m 'msg'",
+		"rm -rf build/",
+		"mv src/a.go src/b.go",
+		"cp src/a.go src/b.go",
+		"find . -delete",
+		"find src -exec rm {} ;",
+		"fd -x rm",
+		"fd --exec=sh",
+		"fd -X rm",
+		"fd --exec-batch rm",
+		"tree -o listing.txt src",
+		"tree --output=listing.txt src",
+	}
+	for _, bad := range mutating {
+		if tgt, ok := ParseShellCommandTarget(bad, "/repo"); ok {
+			t.Errorf("SECURITY FAILURE: mutating command %q accepted as %+v", bad, tgt)
+		}
+	}
+}
+
+func TestResolveCommandSupersedesDirectoryListingsAndOverlapSafety(t *testing.T) {
+	tLsSub, _ := ParseShellCommandTarget("ls -la src/sub", "/repo")
+	tTreeRoot, _ := ParseShellCommandTarget("tree src", "/repo")
+	tFlatRoot, _ := ParseShellCommandTarget("ls -la src", "/repo")
+	tTruncTree, _ := ParseShellCommandTarget("tree src | head -n 20", "/repo")
+	tOtherCwd, _ := ParseShellCommandTarget("tree src", "/other-repo")
+
+	oldSubOut := makeSampleDirListing("src/sub", 22) + "\n<system-reminder>\nKeep me.\n</system-reminder>"
+	newRootOut := makeSampleDirListing("src", 30)
+
+	// 1) Recursive parent `tree src` supersedes older child `ls -la src/sub` cleanly!
+	turns := []CommandTurn{
+		{Text: oldSubOut, Target: tLsSub, TurnIndex: 1, SlotGroup: 1, Mutable: true, Epoch: 1},
+		{Text: newRootOut, Target: tTreeRoot, TurnIndex: 3, SlotGroup: 2, Mutable: true, Epoch: 1},
+	}
+	res := ResolveCommandSupersedes(turns, true)
+	rw0, ok := res.Rewritten[0]
+	if !ok {
+		t.Fatalf("expected child dir listing superseded by same-epoch parent tree")
+	}
+	if !strings.Contains(rw0, "[superseded directory listing: src/sub, ") ||
+		!strings.Contains(rw0, "entries — see latest turn]") ||
+		!strings.Contains(rw0, "<system-reminder>\nKeep me.\n</system-reminder>") {
+		t.Fatalf("unexpected dir_list superseded stub:\n%s", rw0)
+	}
+	// Idempotent on second run!
+	turns2 := []CommandTurn{
+		{Text: rw0, Target: tLsSub, TurnIndex: 1, SlotGroup: 1, Mutable: true, Epoch: 1},
+		turns[1],
+	}
+	if res2 := ResolveCommandSupersedes(turns2, true); len(res2.Rewritten) != 0 {
+		t.Fatalf("expected dir_list supersession idempotent, got %v", res2.Rewritten)
+	}
+
+	// 2) Safety: flat `ls -la src` MUST NOT supersede recursive `tree src`!
+	flatOverRec := []CommandTurn{
+		{Text: newRootOut, Target: tTreeRoot, TurnIndex: 1, SlotGroup: 1, Mutable: true},
+		{Text: oldSubOut, Target: tFlatRoot, TurnIndex: 2, SlotGroup: 2, Mutable: false},
+	}
+	if r := ResolveCommandSupersedes(flatOverRec, false); len(r.Rewritten) != 0 {
+		t.Fatalf("flat ls must NOT supersede recursive tree: %+v", r.Rewritten)
+	}
+
+	// 3) Safety: truncated `tree src | head -n 20` MUST NOT supersede full `tree src`!
+	truncOverFull := []CommandTurn{
+		{Text: newRootOut, Target: tTreeRoot, TurnIndex: 1, SlotGroup: 1, Mutable: true},
+		{Text: oldSubOut, Target: tTruncTree, TurnIndex: 2, SlotGroup: 2, Mutable: false},
+	}
+	if r := ResolveCommandSupersedes(truncOverFull, false); len(r.Rewritten) != 0 {
+		t.Fatalf("truncated | head tree must NOT supersede full tree: %+v", r.Rewritten)
+	}
+
+	// 4) Safety: different cwd MUST NOT supersede!
+	diffCwd := []CommandTurn{
+		{Text: newRootOut, Target: tTreeRoot, TurnIndex: 1, SlotGroup: 1, Mutable: true},
+		{Text: newRootOut, Target: tOtherCwd, TurnIndex: 2, SlotGroup: 2, Mutable: false},
+	}
+	if r := ResolveCommandSupersedes(diffCwd, false); len(r.Rewritten) != 0 {
+		t.Fatalf("different cwd dir listings must NOT supersede each other: %+v", r.Rewritten)
+	}
+}
+
+func TestResolveCommandSupersedesOverlappingGitDiffPerFileHunks(t *testing.T) {
+	tDiffAll, _ := ParseShellCommandTarget("git diff", "/repo")
+	tDiffAuth, _ := ParseShellCommandTarget("git diff pkg/auth.go", "/repo")
+	tDiffStaged, _ := ParseShellCommandTarget("git diff --staged", "/repo")
+	tDiffOtherRepo, _ := ParseShellCommandTarget("git diff", "/other-repo")
+
+	oldDiff := makeMultiFileGitDiff([]string{"pkg/auth.go", "pkg/router.go"}, 2) + "\n<system-reminder>\nKeep diff reminder.\n</system-reminder>"
+	newDiff := makeMultiFileGitDiff([]string{"pkg/auth.go", "pkg/metrics.go"}, 1)
+
+	// 1) Newer `git diff pkg/auth.go` folds ONLY pkg/auth.go in older `git diff`, keeping pkg/router.go verbatim!
+	turns := []CommandTurn{
+		{Text: oldDiff, Target: tDiffAll, TurnIndex: 1, SlotGroup: 1, Mutable: true, Epoch: 1},
+		{Text: newDiff, Target: tDiffAuth, TurnIndex: 3, SlotGroup: 2, Mutable: true, Epoch: 1},
+	}
+	res := ResolveCommandSupersedes(turns, true)
+	rw0, ok := res.Rewritten[0]
+	if !ok {
+		t.Fatalf("expected overlapping git diff file hunk folded in epoch mode")
+	}
+	if !strings.Contains(rw0, "[superseded git diff for pkg/auth.go: 2 hunks / ") ||
+		!strings.Contains(rw0, "lines — updated in later turn]") {
+		t.Fatalf("missing expected per-file git diff fold stub:\n%s", rw0)
+	}
+	if !strings.Contains(rw0, "diff --git a/pkg/router.go b/pkg/router.go") ||
+		!strings.Contains(rw0, `computeDiffPayload("pkg/router.go", 7)`) {
+		t.Fatalf("non-overlapping file pkg/router.go must be preserved verbatim:\n%s", rw0)
+	}
+	if strings.Contains(rw0, `computeDiffPayload("pkg/auth.go"`) {
+		t.Fatalf("superseded pkg/auth.go hunk lines should have been folded:\n%s", rw0)
+	}
+	if !strings.Contains(rw0, "<system-reminder>\nKeep diff reminder.\n</system-reminder>") {
+		t.Fatalf("XML trailer must be preserved verbatim:\n%s", rw0)
+	}
+
+	// Idempotent on second run!
+	turnsAgain := []CommandTurn{
+		{Text: rw0, Target: tDiffAll, TurnIndex: 1, SlotGroup: 1, Mutable: true, Epoch: 1},
+		turns[1],
+	}
+	if res2 := ResolveCommandSupersedes(turnsAgain, true); len(res2.Rewritten) != 0 {
+		t.Fatalf("expected overlapping git diff folding idempotent, got:\n%v", res2.Rewritten)
+	}
+
+	// 2) Safety: --staged diff MUST NOT fold unstaged diff!
+	stagedTurns := []CommandTurn{
+		{Text: oldDiff, Target: tDiffAll, TurnIndex: 1, SlotGroup: 1, Mutable: true},
+		{Text: newDiff, Target: tDiffStaged, TurnIndex: 2, SlotGroup: 2, Mutable: false},
+	}
+	if r := ResolveCommandSupersedes(stagedTurns, false); len(r.Rewritten) != 0 {
+		t.Fatalf("staged git diff must NOT fold unstaged git diff: %+v", r.Rewritten)
+	}
+
+	// 3) Safety: different repo cwd MUST NOT fold!
+	otherRepoTurns := []CommandTurn{
+		{Text: oldDiff, Target: tDiffAll, TurnIndex: 1, SlotGroup: 1, Mutable: true},
+		{Text: newDiff, Target: tDiffOtherRepo, TurnIndex: 2, SlotGroup: 2, Mutable: false},
+	}
+	if r := ResolveCommandSupersedes(otherRepoTurns, false); len(r.Rewritten) != 0 {
+		t.Fatalf("different repo cwd git diff must NOT fold: %+v", r.Rewritten)
+	}
+
+	// 4) Epoch cache safety: Epoch 1 diff MUST NOT be mutated by Epoch 2 diff!
+	crossEpoch := []CommandTurn{
+		{Text: oldDiff, Target: tDiffAll, TurnIndex: 1, SlotGroup: 1, Mutable: true, Epoch: 1},
+		{Text: newDiff, Target: tDiffAuth, TurnIndex: 5, SlotGroup: 2, Mutable: true, Epoch: 2},
+	}
+	if r := ResolveCommandSupersedes(crossEpoch, true); len(r.Rewritten) != 0 {
+		t.Fatalf("CACHE INVARIANT VIOLATION: Epoch 1 git diff mutated by Epoch 2: %+v", r.Rewritten)
+	}
+}
+
+func BenchmarkResolveCommandSupersedesDirListAndGitDiff(b *testing.B) {
+	tLs, _ := ParseShellCommandTarget("ls -la src/sub", "/repo")
+	tTree, _ := ParseShellCommandTarget("tree src", "/repo")
+	tDiff1, _ := ParseShellCommandTarget("git diff", "/repo")
+	tDiff2, _ := ParseShellCommandTarget("git diff pkg/auth.go", "/repo")
+	dirOut := makeSampleDirListing("src/sub", 60)
+	treeOut := makeSampleDirListing("src", 80)
+	diff1 := makeMultiFileGitDiff([]string{"pkg/auth.go", "pkg/router.go", "pkg/store.go"}, 3)
+	diff2 := makeMultiFileGitDiff([]string{"pkg/auth.go", "pkg/store.go"}, 2)
+	turns := []CommandTurn{
+		{Text: dirOut, Target: tLs, TurnIndex: 1, SlotGroup: 1, Mutable: true, Epoch: 1},
+		{Text: diff1, Target: tDiff1, TurnIndex: 2, SlotGroup: 2, Mutable: true, Epoch: 1},
+		{Text: treeOut, Target: tTree, TurnIndex: 3, SlotGroup: 3, Mutable: false, Epoch: 0},
+		{Text: diff2, Target: tDiff2, TurnIndex: 4, SlotGroup: 4, Mutable: false, Epoch: 0},
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res := ResolveCommandSupersedes(turns, false)
+		if len(res.Rewritten) != 2 {
+			b.Fatalf("expected 2 folds, got %d", len(res.Rewritten))
+		}
+	}
+}

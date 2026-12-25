@@ -1,6 +1,7 @@
 package compression
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -812,4 +813,787 @@ mod tests {
 			t.Fatalf("expected both CJK docstrings truncated safely with ellipsis:\n%s", pySkel)
 		}
 	})
+}
+
+func TestDistillCodeToSkeletonJava(t *testing.T) {
+	javaSrc := strings.TrimLeft(`
+// Copyright 2026 Acme Payments
+// Billing service orchestrator
+package com.acme.billing;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import org.springframework.stereotype.Service;
+
+public interface PaymentGateway {
+    boolean charge(String accountId, long cents);
+}
+
+public enum Currency {
+    USD,
+    EUR,
+    JPY
+}
+
+public record InvoiceSummary(String id, long totalCents) {}
+
+@Service
+public class BillingService implements PaymentGateway {
+    private final String region;
+    private final int maxRetries;
+
+    public BillingService(String region, int maxRetries) {
+        this.region = region;
+        this.maxRetries = maxRetries;
+    }
+
+    @Override
+    public boolean charge(String accountId, long cents) {
+        String tpl = """
+                { "fake": "brace }" }
+                """;
+        if (accountId == null || accountId.isEmpty()) {
+            return false;
+        }
+        // SECURITY: validate non-negative charge amount before dispatch
+        long normalized = cents;
+        List<String> steps = new ArrayList<>();
+        steps.add(region);
+        steps.add(accountId);
+        steps.add(Long.toString(normalized));
+        steps.add(tpl);
+        for (int i = 0; i < maxRetries; i++) {
+            steps.add("attempt-" + i);
+            if (normalized > 0) {
+                steps.add("ok-" + i);
+            }
+        }
+        return !steps.isEmpty();
+    }
+
+    public List<InvoiceSummary> reconcileBatch(List<String> ids, Map<String, Long> totals) {
+        List<InvoiceSummary> out = new ArrayList<>();
+        // TODO: stream large ledgers in chunks
+        for (String id : ids) {
+            Long amt = totals.getOrDefault(id, 0L);
+            if (amt <= 0) {
+                continue;
+            }
+            String cleanId = id.trim().toUpperCase();
+            if (cleanId.isEmpty()) {
+                continue;
+            }
+            out.add(new InvoiceSummary(cleanId, amt));
+        }
+        return out;
+    }
+}
+`, "\n")
+
+	numbered := addLineGutter(javaSrc, 10, "arrow")
+	skel, ok := DistillCodeToSkeleton(numbered, "src/main/java/com/acme/billing/BillingService.java")
+	if !ok {
+		t.Fatalf("expected Java skeletonization to succeed")
+	}
+	if len(skel)*100 > len(numbered)*75 {
+		t.Fatalf("expected >=25%% net reduction for Java: %d -> %d", len(numbered), len(skel))
+	}
+	for _, want := range []string{
+		"// Copyright 2026 Acme Payments",
+		"package com.acme.billing;",
+		"import ...; // 6 imports",
+		"public interface PaymentGateway {",
+		"public enum Currency {",
+		"public record InvoiceSummary(String id, long totalCents) {}",
+		"@Service",
+		"public class BillingService implements PaymentGateway {",
+		"private final String region;",
+		"@Override",
+		"public boolean charge(String accountId, long cents) {",
+		"lines omitted] */",
+		"SECURITY: validate non-negative charge amount before dispatch",
+		"public List<InvoiceSummary> reconcileBatch(List<String> ids, Map<String, Long> totals) {",
+		"TODO: stream large ledgers in chunks",
+	} {
+		if !strings.Contains(skel, want) {
+			t.Fatalf("Java skeleton missing %q:\n%s", want, skel)
+		}
+	}
+	// Content-only auto-detection without hintPath.
+	if skelNoHint, ok2 := DistillCodeToSkeleton(javaSrc, ""); !ok2 || !strings.Contains(skelNoHint, "public class BillingService") {
+		t.Fatalf("expected Java auto-detection without hintPath, ok=%v\n%s", ok2, skelNoHint)
+	}
+	// Idempotency.
+	if skelAgain, ok3 := DistillCodeToSkeleton(skel, "BillingService.java"); ok3 {
+		t.Fatalf("expected Java skeleton idempotent, got:\n%s", skelAgain)
+	}
+}
+
+func TestDistillCodeToSkeletonCCPP(t *testing.T) {
+	cppSrc := strings.TrimLeft(`
+// High-throughput ring buffer
+// Zero-allocation packet parser
+#pragma once
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <memory>
+#include <atomic>
+#include <mutex>
+#include "metrics.hpp"
+
+#define MAX_RING_CAPACITY 1048576
+
+namespace net {
+
+enum class PacketKind {
+    Data,
+    Ack,
+    Control
+};
+
+struct PacketHeader {
+    uint32_t magic;
+    uint32_t length;
+};
+
+template <typename T>
+class RingQueue {
+public:
+    explicit RingQueue(size_t cap);
+
+    bool push(const T& item) {
+        int limit = 1'000'000;
+        const char* raw = R"({ "unmatched": "{" })";
+        // SECURITY: guard against integer overflow on tail index
+        size_t next = (tail_ + 1) % cap_;
+        if (next == head_) {
+            return false;
+        }
+        buf_[tail_] = item;
+        tail_ = next;
+        count_++;
+        (void)limit;
+        (void)raw;
+        return true;
+    }
+
+    size_t size() const {
+        return count_;
+    }
+
+private:
+    std::vector<T> buf_;
+    size_t cap_;
+    size_t head_;
+    size_t tail_;
+    size_t count_;
+};
+
+int parsePacketStream(const uint8_t* data, size_t len, std::vector<PacketHeader>& out) {
+    // FIXME: support fragmented jumbo frames
+    size_t pos = 0;
+    int parsed = 0;
+    while (pos + sizeof(PacketHeader) <= len) {
+        PacketHeader hdr{};
+        std::memcpy(&hdr, data + pos, sizeof(PacketHeader));
+        if (hdr.magic != 0xCAFEBABE) {
+            return -1;
+        }
+        pos += sizeof(PacketHeader);
+        if (pos + hdr.length > len) {
+            return -2;
+        }
+        pos += hdr.length;
+        out.push_back(hdr);
+        parsed++;
+    }
+    return parsed;
+}
+
+} // namespace net
+`, "\n")
+
+	numbered := addLineGutter(cppSrc, 1, "colon")
+	skel, ok := DistillCodeToSkeleton(numbered, "include/ring_queue.hpp")
+	if !ok {
+		t.Fatalf("expected C/C++ skeletonization to succeed")
+	}
+	if len(skel)*100 > len(numbered)*75 {
+		t.Fatalf("expected >=25%% net reduction for C/C++: %d -> %d", len(numbered), len(skel))
+	}
+	for _, want := range []string{
+		"// High-throughput ring buffer",
+		"#pragma once",
+		"#include <cstdint>",
+		"#define MAX_RING_CAPACITY 1048576",
+		"namespace net {",
+		"enum class PacketKind {",
+		"struct PacketHeader {",
+		"template <typename T>",
+		"class RingQueue {",
+		"bool push(const T& item) {",
+		"SECURITY: guard against integer overflow on tail index",
+		"int parsePacketStream(const uint8_t* data, size_t len, std::vector<PacketHeader>& out) {",
+		"FIXME: support fragmented jumbo frames",
+		"lines omitted] */",
+	} {
+		if !strings.Contains(skel, want) {
+			t.Fatalf("C/C++ skeleton missing %q:\n%s", want, skel)
+		}
+	}
+	// Auto-detect without hintPath.
+	if skelNoHint, ok2 := DistillCodeToSkeleton(cppSrc, ""); !ok2 || !strings.Contains(skelNoHint, "class RingQueue") {
+		t.Fatalf("expected C/C++ auto-detection without hintPath, ok=%v\n%s", ok2, skelNoHint)
+	}
+	// Idempotency.
+	if skelAgain, ok3 := DistillCodeToSkeleton(skel, "ring_queue.hpp"); ok3 {
+		t.Fatalf("expected C/C++ skeleton idempotent, got:\n%s", skelAgain)
+	}
+}
+
+func TestDistillCodeToSkeletonCSharp(t *testing.T) {
+	csSrc := strings.TrimLeft(`
+// Acme Inventory API Controller
+// Handles stock reservation workflow
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Mvc;
+
+namespace Acme.Inventory.Controllers;
+
+public enum StockState
+{
+    Available,
+    Reserved,
+    Depleted
+}
+
+public record ReserveRequest(string Sku, int Quantity);
+
+public interface IInventoryStore
+{
+    Task<int> GetStockAsync(string sku, CancellationToken ct);
+}
+
+[ApiController]
+[Route("api/v1/inventory")]
+public sealed class InventoryController : ControllerBase
+{
+    private readonly IInventoryStore _store;
+
+    public string Region { get; init; } = "us-east";
+
+    public InventoryController(IInventoryStore store)
+    {
+        _store = store;
+    }
+
+    [HttpPost("reserve")]
+    public async Task<IActionResult> ReserveAsync([FromBody] ReserveRequest req, CancellationToken ct)
+    {
+        var rawTemplate = @"
+{ ""unclosed"": ""{"" }
+";
+        if (string.IsNullOrWhiteSpace(req.Sku) || req.Quantity <= 0)
+        {
+            return BadRequest("invalid request");
+        }
+        // SECURITY: verify tenant quota before decrementing inventory
+        var available = await _store.GetStockAsync(req.Sku, ct);
+        if (available < req.Quantity)
+        {
+            return Conflict(new { req.Sku, available });
+        }
+        var remaining = available - req.Quantity;
+        var summary = $"{Region}:{req.Sku}:{remaining}:{rawTemplate.Length}";
+        return Ok(new { status = "reserved", summary, remaining });
+    }
+
+    [HttpGet("audit")]
+    public List<string> BuildAuditReport(IEnumerable<string> skus)
+    {
+        // TODO: paginate results above 1000 SKUs
+        var report = new List<string>();
+        foreach (var sku in skus)
+        {
+            var trimmed = sku?.Trim();
+            if (string.IsNullOrEmpty(trimmed))
+            {
+                continue;
+            }
+            report.Add($"{Region}:{trimmed.ToUpperInvariant()}");
+            if (report.Count >= 500)
+            {
+                break;
+            }
+        }
+        return report;
+    }
+}
+`, "\n")
+
+	numbered := addLineGutter(csSrc, 1, "arrow")
+	skel, ok := DistillCodeToSkeleton(numbered, "Controllers/InventoryController.cs")
+	if !ok {
+		t.Fatalf("expected C# skeletonization to succeed")
+	}
+	if len(skel)*100 > len(numbered)*75 {
+		t.Fatalf("expected >=25%% net reduction for C#: %d -> %d", len(numbered), len(skel))
+	}
+	for _, want := range []string{
+		"// Acme Inventory API Controller",
+		"using ...; // 6 usings",
+		"namespace Acme.Inventory.Controllers;",
+		"public enum StockState",
+		"public record ReserveRequest(string Sku, int Quantity);",
+		"public interface IInventoryStore",
+		"[ApiController]",
+		"[Route(\"api/v1/inventory\")]",
+		"public sealed class InventoryController : ControllerBase",
+		"public string Region { get; init; } = \"us-east\";",
+		"[HttpPost(\"reserve\")]",
+		"public async Task<IActionResult> ReserveAsync(",
+		"SECURITY: verify tenant quota before decrementing inventory",
+		"TODO: paginate results above 1000 SKUs",
+		"lines omitted] */",
+	} {
+		if !strings.Contains(skel, want) {
+			t.Fatalf("C# skeleton missing %q:\n%s", want, skel)
+		}
+	}
+	// Auto-detect without hintPath.
+	if skelNoHint, ok2 := DistillCodeToSkeleton(csSrc, ""); !ok2 || !strings.Contains(skelNoHint, "InventoryController") {
+		t.Fatalf("expected C# auto-detection without hintPath, ok=%v\n%s", ok2, skelNoHint)
+	}
+	// Idempotency.
+	if skelAgain, ok3 := DistillCodeToSkeleton(skel, "InventoryController.cs"); ok3 {
+		t.Fatalf("expected C# skeleton idempotent, got:\n%s", skelAgain)
+	}
+}
+
+func TestDistillCodeToSkeletonSQL(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("-- Schema migration 0042: ledger tables and seed rows\n")
+	b.WriteString("-- Owner: platform-db\n")
+	b.WriteString("CREATE TABLE ledger_entries (\n")
+	b.WriteString("    id BIGSERIAL PRIMARY KEY,\n")
+	b.WriteString("    tenant_id VARCHAR(64) NOT NULL,\n")
+	b.WriteString("    amount_cents BIGINT NOT NULL,\n")
+	b.WriteString("    created_at TIMESTAMP NOT NULL DEFAULT NOW()\n")
+	b.WriteString(");\n\n")
+	b.WriteString("CREATE UNIQUE INDEX idx_ledger_tenant_created ON ledger_entries (tenant_id, created_at);\n\n")
+	b.WriteString("CREATE OR REPLACE FUNCTION audit_ledger_write() RETURNS TRIGGER AS $$\n")
+	b.WriteString("DECLARE\n")
+	b.WriteString("    v_total BIGINT := 0;\n")
+	b.WriteString("BEGIN\n")
+	b.WriteString("    -- SECURITY: prevent negative ledger balance corruption\n")
+	b.WriteString("    SELECT COALESCE(SUM(amount_cents), 0) INTO v_total FROM ledger_entries WHERE tenant_id = NEW.tenant_id;\n")
+	b.WriteString("    IF v_total + NEW.amount_cents < 0 THEN\n")
+	b.WriteString("        RAISE EXCEPTION 'insufficient balance';\n")
+	b.WriteString("    END IF;\n")
+	b.WriteString("    INSERT INTO audit_log(tenant_id, delta) VALUES (NEW.tenant_id, NEW.amount_cents);\n")
+	b.WriteString("    RETURN NEW;\n")
+	b.WriteString("END;\n")
+	b.WriteString("$$ LANGUAGE plpgsql;\n\n")
+	b.WriteString("INSERT INTO ledger_entries (id, tenant_id, amount_cents) VALUES\n")
+	for i := 1; i <= 25; i++ {
+		sep := ","
+		if i == 25 {
+			sep = ";"
+		}
+		fmt.Fprintf(&b, "  (%d, 'tenant_%03d', %d)%s\n", i, i, i*100, sep)
+	}
+	sqlSrc := b.String()
+
+	skel, ok := DistillCodeToSkeleton(sqlSrc, "migrations/0042_ledger.sql")
+	if !ok {
+		t.Fatalf("expected SQL skeletonization to succeed")
+	}
+	if len(skel)*100 > len(sqlSrc)*75 {
+		t.Fatalf("expected >=25%% net reduction for SQL: %d -> %d", len(sqlSrc), len(skel))
+	}
+	for _, want := range []string{
+		"-- Schema migration 0042: ledger tables and seed rows",
+		"CREATE TABLE ledger_entries (",
+		"tenant_id VARCHAR(64) NOT NULL,",
+		"CREATE UNIQUE INDEX idx_ledger_tenant_created",
+		"CREATE OR REPLACE FUNCTION audit_ledger_write() RETURNS TRIGGER AS $$",
+		"SECURITY: prevent negative ledger balance corruption",
+		"INSERT INTO ledger_entries (id, tenant_id, amount_cents) VALUES",
+		"(1, 'tenant_001', 100),",
+		"(2, 'tenant_002', 200),",
+		"[... 22 rows folded ...]",
+		"(25, 'tenant_025', 2500);",
+	} {
+		if !strings.Contains(skel, want) {
+			t.Fatalf("SQL skeleton missing %q:\n%s", want, skel)
+		}
+	}
+	if strings.Contains(skel, "tenant_012") {
+		t.Fatalf("expected middle bulk INSERT rows folded:\n%s", skel)
+	}
+	// Auto-detect without hintPath.
+	if skelNoHint, ok2 := DistillCodeToSkeleton(sqlSrc, ""); !ok2 || !strings.Contains(skelNoHint, "[... 22 rows folded ...]") {
+		t.Fatalf("expected SQL auto-detection without hintPath, ok=%v\n%s", ok2, skelNoHint)
+	}
+	// Idempotency.
+	if skelAgain, ok3 := DistillCodeToSkeleton(skel, "0042_ledger.sql"); ok3 {
+		t.Fatalf("expected SQL skeleton idempotent, got:\n%s", skelAgain)
+	}
+}
+
+func TestDistillCodeToSkeletonYAML(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("# Production deployment manifest\n")
+	b.WriteString("# Region: us-west-2\n")
+	b.WriteString("version: \"3.9\"\n")
+	b.WriteString("x-common: &default_env\n")
+	b.WriteString("  env: production\n")
+	b.WriteString("services:\n")
+	b.WriteString("  api:\n")
+	b.WriteString("    <<: *default_env\n")
+	b.WriteString("    name: billing-api\n")
+	b.WriteString("    image: ghcr.io/acme/billing-api:v4.1.0\n")
+	b.WriteString("    url: https://api.acme.internal\n")
+	b.WriteString("    host: 0.0.0.0\n")
+	b.WriteString("    ports:\n")
+	b.WriteString("      - \"8080:8080\"\n")
+	b.WriteString("    # SECURITY: enforce read-only root filesystem\n")
+	b.WriteString("    labels:\n")
+	for i := 1; i <= 18; i++ {
+		fmt.Fprintf(&b, "      custom.label.key_%02d: \"verbose-metadata-annotation-value-%02d\"\n", i, i)
+	}
+	b.WriteString("    routes:\n")
+	for i := 1; i <= 20; i++ {
+		fmt.Fprintf(&b, "      - path_rule_%02d: \"/v1/internal/endpoint_%02d\"\n", i, i)
+		fmt.Fprintf(&b, "        weight: %d\n", i*5)
+	}
+	yamlSrc := b.String()
+
+	skel, ok := DistillCodeToSkeleton(yamlSrc, "deploy/docker-compose.yaml")
+	if !ok {
+		t.Fatalf("expected YAML skeletonization to succeed")
+	}
+	if len(skel)*100 > len(yamlSrc)*75 {
+		t.Fatalf("expected >=25%% net reduction for YAML: %d -> %d", len(yamlSrc), len(skel))
+	}
+	for _, want := range []string{
+		"# Production deployment manifest",
+		`version: "3.9"`,
+		"x-common: &default_env",
+		"services:",
+		"api:",
+		"<<: *default_env",
+		"name: billing-api",
+		"image: ghcr.io/acme/billing-api:v4.1.0",
+		"url: https://api.acme.internal",
+		"host: 0.0.0.0",
+		"ports:",
+		"SECURITY: enforce read-only root filesystem",
+		"items folded (20 total)",
+	} {
+		if !strings.Contains(skel, want) {
+			t.Fatalf("YAML skeleton missing %q:\n%s", want, skel)
+		}
+	}
+	// Auto-detect without hintPath.
+	if skelNoHint, ok2 := DistillCodeToSkeleton(yamlSrc, ""); !ok2 || !strings.Contains(skelNoHint, "items folded (20 total)") {
+		t.Fatalf("expected YAML auto-detection without hintPath, ok=%v\n%s", ok2, skelNoHint)
+	}
+	// Idempotency.
+	if skelAgain, ok3 := DistillCodeToSkeleton(skel, "docker-compose.yaml"); ok3 {
+		t.Fatalf("expected YAML skeleton idempotent, got:\n%s", skelAgain)
+	}
+}
+
+func TestDistillCodeToSkeletonJSONSchemaAndOpenAPI(t *testing.T) {
+	cjkProse := "用于校验用户支付订单请求的完整语义结构。" + strings.Repeat("这是一段非常冗长的多句中文接口文档说明内容用于验证安全截断逻辑。", 6) + " SECURITY: 禁止透传明文银行卡号。"
+	openAPIDoc := map[string]any{
+		"openapi": "3.1.0",
+		"info": map[string]any{
+			"title":       "Acme Payments API",
+			"version":     "4.1.0",
+			"description": "This API manages payments across regions. It includes verbose onboarding tutorials, billing workflows, migration guides, and lengthy operational background prose that repeats across every endpoint.",
+		},
+		"paths": map[string]any{
+			"/v1/orders": map[string]any{
+				"post": map[string]any{
+					"operationId": "createOrder",
+					"summary":     "Create a payment order with full validation and extensive retry semantics across multiple regional clusters and fallback gateways.",
+					"description": "Creates a new payment order for the authenticated customer. Be sure to pass idempotency keys on every retry. SECURITY: Never log raw card tokens. Additional marketing prose explaining legacy v1 behavior in excessive detail.",
+					"requestBody": map[string]any{
+						"required": true,
+						"content": map[string]any{
+							"application/json": map[string]any{
+								"schema": map[string]any{"$ref": "#/components/schemas/OrderRequest"},
+								"examples": map[string]any{
+									"full": map[string]any{
+										"summary": "Large example",
+										"value":   map[string]any{"order_id": "ord_12345", "amount": 9900, "currency": "USD", "notes": strings.Repeat("verbose example payload ", 15)},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		"components": map[string]any{
+			"schemas": map[string]any{
+				"OrderRequest": map[string]any{
+					"type":     "object",
+					"required": []any{"order_id", "currency", "items"},
+					"properties": map[string]any{
+						"order_id": map[string]any{
+							"title":       "Order Id",
+							"type":        "string",
+							"format":      "uuid",
+							"description": "Unique UUID identifying the order. This field is generated by the client before submission and stored verbatim in the primary ledger and audit warehouse tables.",
+							"examples":    []any{"550e8400-e29b-41d4-a716-446655440000", "6ba7b810-9dad-11d1-80b4-00c04fd430c8"},
+						},
+						"currency": map[string]any{
+							"title":       "Currency",
+							"type":        "string",
+							"enum":        []any{"USD", "EUR", "JPY"},
+							"description": cjkProse,
+						},
+						"items": map[string]any{
+							"title": "Items",
+							"type":  "array",
+							"items": map[string]any{"type": "string", "const": "sku"},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	prettyBytes, err := json.MarshalIndent(openAPIDoc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := string(prettyBytes)
+
+	skel, ok := DistillCodeToSkeleton(raw, "spec/openapi.json")
+	if !ok {
+		t.Fatalf("expected OpenAPI JSON skeletonization to succeed")
+	}
+	if !json.Valid([]byte(skel)) {
+		t.Fatalf("OpenAPI skeleton is not valid JSON:\n%s", skel)
+	}
+	if !utf8.ValidString(skel) {
+		t.Fatalf("OpenAPI skeleton contains invalid UTF-8")
+	}
+	if len(skel)*100 > len(raw)*75 {
+		t.Fatalf("expected >=25%% net reduction for OpenAPI JSON: %d -> %d", len(raw), len(skel))
+	}
+	for _, want := range []string{
+		`"openapi":"3.1.0"`,
+		`"/v1/orders"`,
+		`"post"`,
+		`"$ref":"#/components/schemas/OrderRequest"`,
+		`"required":["order_id","currency","items"]`,
+		`"format":"uuid"`,
+		`"enum":["USD","EUR","JPY"]`,
+		`"const":"sku"`,
+		"SECURITY:",
+	} {
+		if !strings.Contains(skel, want) {
+			t.Fatalf("OpenAPI skeleton missing structural key %q:\n%s", want, skel)
+		}
+	}
+	if strings.Contains(skel, `"Order Id"`) || strings.Contains(skel, `"examples"`) {
+		t.Fatalf("expected redundant title and verbose examples removed:\n%s", skel)
+	}
+	// Content-only auto-detection (including minified single-line JSON Schema!).
+	minBytes, _ := json.Marshal(openAPIDoc)
+	if minSkel, okMin := DistillCodeToSkeleton(string(minBytes), ""); !okMin || !json.Valid([]byte(minSkel)) {
+		t.Fatalf("expected minified OpenAPI auto-detection to succeed, ok=%v", okMin)
+	}
+	// Idempotency.
+	if skelAgain, ok2 := DistillCodeToSkeleton(skel, "openapi.json"); ok2 {
+		t.Fatalf("expected OpenAPI skeleton idempotent, got:\n%s", skelAgain)
+	}
+	// Ordinary non-schema JSON data MUST return ok=false even with .json hint!
+	plainData := `{"users": [{"id": 1, "name": "alice"}, {"id": 2, "name": "bob"}], "status": "ok"}` + "\n"
+	if _, okPlain := DistillCodeToSkeleton(plainData, "users.json"); okPlain {
+		t.Fatalf("expected ordinary non-schema JSON to return ok=false")
+	}
+}
+
+func TestDistillCodeToSkeletonExtended25PctReductionGuard(t *testing.T) {
+	// Tiny Java file where folding saves < 25% MUST NOT be adopted.
+	tinyJava := strings.TrimLeft(`
+package com.tiny;
+
+public class Tiny {
+    public int a(int x) {
+        return x + 1;
+    }
+    public int b(int x) {
+        int y = x + 1;
+        int z = y + 2;
+        int w = z + 3;
+        return w;
+    }
+}
+`, "\n")
+	if skel, ok := DistillCodeToSkeleton(tinyJava, "Tiny.java"); ok && len(skel)*100 > len(tinyJava)*75 {
+		t.Fatalf("expected >=25%% guardrail enforced, got %d -> %d:\n%s", len(tinyJava), len(skel), skel)
+	}
+}
+
+func makeBenchJavaSource(numMethods int) string {
+	var b strings.Builder
+	b.WriteString("package com.bench;\n\nimport java.util.List;\nimport java.util.Map;\nimport java.util.ArrayList;\n\npublic class BenchService {\n")
+	for i := 0; i < numMethods; i++ {
+		fmt.Fprintf(&b, "    public int compute%03d(String input, int seed) {\n", i)
+		for j := 0; j < 18; j++ {
+			fmt.Fprintf(&b, "        int v%d = input.length() + seed + %d + %d;\n", j, i, j)
+		}
+		b.WriteString("        return v0;\n    }\n\n")
+	}
+	b.WriteString("}\n")
+	return addLineGutter(b.String(), 1, "arrow")
+}
+
+func makeBenchCCPPSource(numFuncs int) string {
+	var b strings.Builder
+	b.WriteString("#pragma once\n#include <cstdint>\n#include <string>\n#include <vector>\n\nnamespace bench {\n")
+	for i := 0; i < numFuncs; i++ {
+		fmt.Fprintf(&b, "int compute_%03d(const std::string& input, int seed) {\n", i)
+		for j := 0; j < 18; j++ {
+			fmt.Fprintf(&b, "    int v%d = static_cast<int>(input.size()) + seed + %d + %d;\n", j, i, j)
+		}
+		b.WriteString("    return v0;\n}\n\n")
+	}
+	b.WriteString("}\n")
+	return addLineGutter(b.String(), 1, "colon")
+}
+
+func makeBenchCSharpSource(numMethods int) string {
+	var b strings.Builder
+	b.WriteString("using System;\nusing System.Collections.Generic;\n\nnamespace Bench;\n\npublic class BenchRunner\n{\n")
+	for i := 0; i < numMethods; i++ {
+		fmt.Fprintf(&b, "    public int Compute%03d(string input, int seed)\n    {\n", i)
+		for j := 0; j < 18; j++ {
+			fmt.Fprintf(&b, "        var v%d = input.Length + seed + %d + %d;\n", j, i, j)
+		}
+		b.WriteString("        return v0;\n    }\n\n")
+	}
+	b.WriteString("}\n")
+	return addLineGutter(b.String(), 1, "arrow")
+}
+
+func makeBenchSQLSource(numRows int) string {
+	var b strings.Builder
+	b.WriteString("-- Bench migration\nCREATE TABLE events (id BIGINT PRIMARY KEY, name VARCHAR(64) NOT NULL, payload TEXT);\n\nINSERT INTO events (id, name, payload) VALUES\n")
+	for i := 1; i <= numRows; i++ {
+		sep := ","
+		if i == numRows {
+			sep = ";"
+		}
+		fmt.Fprintf(&b, "  (%d, 'evt_%04d', 'payload_value_for_benchmark_row_%04d')%s\n", i, i, i, sep)
+	}
+	return b.String()
+}
+
+func makeBenchYAMLSource(numItems int) string {
+	var b strings.Builder
+	b.WriteString("# Bench config\nversion: \"3.9\"\nservices:\n  api:\n    image: acme/api:latest\n    routes:\n")
+	for i := 1; i <= numItems; i++ {
+		fmt.Fprintf(&b, "      - target_%03d: \"/api/v1/resource/%03d\"\n        weight: %d\n", i, i, i)
+	}
+	return b.String()
+}
+
+func makeBenchJSONSchemaSource(numProps int) string {
+	props := make(map[string]any, numProps)
+	req := make([]any, 0, numProps)
+	for i := 0; i < numProps; i++ {
+		k := fmt.Sprintf("field_%03d", i)
+		req = append(req, k)
+		props[k] = map[string]any{
+			"title":       fmt.Sprintf("Field %03d", i),
+			"type":        "string",
+			"description": fmt.Sprintf("First sentence for field %03d. Second verbose documentation sentence describing operational usage patterns and historical migration constraints in excessive detail.", i),
+			"examples":    []any{fmt.Sprintf("example-value-%03d-alpha", i), fmt.Sprintf("example-value-%03d-beta", i)},
+		}
+	}
+	doc := map[string]any{
+		"$schema":    "https://json-schema.org/draft/2020-12/schema",
+		"type":       "object",
+		"required":   req,
+		"properties": props,
+	}
+	raw, _ := json.MarshalIndent(doc, "", "  ")
+	return string(raw)
+}
+
+func BenchmarkDistillCodeToSkeletonJava(b *testing.B) {
+	src := makeBenchJavaSource(12)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, ok := DistillCodeToSkeleton(src, "BenchService.java"); !ok {
+			b.Fatal("expected ok")
+		}
+	}
+}
+
+func BenchmarkDistillCodeToSkeletonCCPP(b *testing.B) {
+	src := makeBenchCCPPSource(12)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, ok := DistillCodeToSkeleton(src, "bench.cpp"); !ok {
+			b.Fatal("expected ok")
+		}
+	}
+}
+
+func BenchmarkDistillCodeToSkeletonCSharp(b *testing.B) {
+	src := makeBenchCSharpSource(12)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, ok := DistillCodeToSkeleton(src, "BenchRunner.cs"); !ok {
+			b.Fatal("expected ok")
+		}
+	}
+}
+
+func BenchmarkDistillCodeToSkeletonSQL(b *testing.B) {
+	src := makeBenchSQLSource(200)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, ok := DistillCodeToSkeleton(src, "seed.sql"); !ok {
+			b.Fatal("expected ok")
+		}
+	}
+}
+
+func BenchmarkDistillCodeToSkeletonYAML(b *testing.B) {
+	src := makeBenchYAMLSource(120)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, ok := DistillCodeToSkeleton(src, "config.yaml"); !ok {
+			b.Fatal("expected ok")
+		}
+	}
+}
+
+func BenchmarkDistillCodeToSkeletonJSONSchema(b *testing.B) {
+	src := makeBenchJSONSchemaSource(40)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, ok := DistillCodeToSkeleton(src, "schema.json"); !ok {
+			b.Fatal("expected ok")
+		}
+	}
 }
