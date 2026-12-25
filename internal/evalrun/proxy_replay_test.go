@@ -31,14 +31,14 @@ func TestProxyReplayOfflineAndSchemaValidation(t *testing.T) {
 	if summary["operation"] != "offline_proxy_replay_structure_check" {
 		t.Fatalf("unexpected operation: %v", summary["operation"])
 	}
-	if sessions, ok := integer(summary["sessions"]); !ok || sessions != 12 {
-		t.Fatalf("expected 12 sessions, got %v", summary["sessions"])
+	if sessions, ok := integer(summary["sessions"]); !ok || sessions != 16 {
+		t.Fatalf("expected 16 sessions, got %v", summary["sessions"])
 	}
-	if turns, ok := integer(summary["total_turns"]); !ok || turns != 64 {
-		t.Fatalf("expected 64 turns, got %v", summary["total_turns"])
+	if turns, ok := integer(summary["total_turns"]); !ok || turns != 100 {
+		t.Fatalf("expected 100 turns, got %v", summary["total_turns"])
 	}
 	protos := object(summary["protocols"])
-	for proto, want := range map[string]int64{"openai": 5, "responses": 3, "anthropic": 2, "gemini": 2} {
+	for proto, want := range map[string]int64{"openai": 6, "responses": 4, "anthropic": 4, "gemini": 2} {
 		if got, ok := integer(protos[proto]); !ok || got != want {
 			t.Fatalf("protocols[%q]=%v; want %d", proto, protos[proto], want)
 		}
@@ -2450,5 +2450,680 @@ func TestRealBinaryWave61ModernProtocolsReplay(t *testing.T) {
 		if tokSmall, tokBig := sendGemDirect(gemSmall), sendGemDirect(gemBig); tokSmall != tokBig {
 			t.Fatalf("Gemini snake_case inline_data inflated X-Babel-Request-Original-Tokens: small=%d big=%d", tokSmall, tokBig)
 		}
+	}
+}
+
+func TestV27CodingAgentReplaySessionFixtures(t *testing.T) {
+	sessions, _, err := LoadProxySessions("")
+	if err != nil {
+		t.Fatalf("LoadProxySessions: %v", err)
+	}
+	byID := make(map[string]Record, len(sessions))
+	for _, s := range sessions {
+		byID[textValue(s["id"])] = s
+	}
+
+	const (
+		claudeRereadID = "claude-file-reread-edit-cycle"
+		codexRereadID  = "codex-responses-reread-patch"
+		heavyMCPID     = "heavy-mcp-bloat-session"
+		longCtxID      = "long-context-adaptive-budget"
+	)
+
+	assertMonotonicPrefix := func(t *testing.T, sid string, listKey string) []Record {
+		t.Helper()
+		s, ok := byID[sid]
+		if !ok {
+			t.Fatalf("missing session %q", sid)
+		}
+		rawTurns := array(s["turns"])
+		turns := make([]Record, 0, len(rawTurns))
+		var prevList []any
+		for i, rt := range rawTurns {
+			tm := object(rt)
+			payload := object(tm["payload"])
+			curList := array(payload[listKey])
+			if len(curList) == 0 {
+				t.Fatalf("%s turn %d missing %s", sid, i+1, listKey)
+			}
+			if i > 0 {
+				if len(curList) <= len(prevList) {
+					t.Fatalf("%s turn %d %s did not grow (%d <= %d)", sid, i+1, listKey, len(curList), len(prevList))
+				}
+				for j := range prevList {
+					hPrev, _ := canonicalSHA256(prevList[j])
+					hCur, _ := canonicalSHA256(curList[j])
+					if hPrev == "" || hPrev != hCur {
+						t.Fatalf("%s turn %d mutated prior %s[%d]", sid, i+1, listKey, j)
+					}
+				}
+			}
+			prevList = curList
+			turns = append(turns, tm)
+		}
+		return turns
+	}
+
+	// 1. claude-file-reread-edit-cycle: anthropic, 10 turns, cache_control on system[0],
+	//    120-line Read -> Edit -> 123-line re-Read (+3 shift) -> L10-45 sub-range Read -> Edit -> 125-line re-Read -> question.
+	{
+		s := byID[claudeRereadID]
+		if textValue(s["protocol"]) != "anthropic" {
+			t.Fatalf("%s protocol=%q; want anthropic", claudeRereadID, textValue(s["protocol"]))
+		}
+		turns := assertMonotonicPrefix(t, claudeRereadID, "messages")
+		if len(turns) != 10 {
+			t.Fatalf("%s turns=%d; want 10", claudeRereadID, len(turns))
+		}
+		for i, tm := range turns {
+			wantStable := i > 0
+			if got, _ := tm["expect_cache_prefix_stable"].(bool); got != wantStable {
+				t.Fatalf("%s turn %d expect_cache_prefix_stable=%v; want %v", claudeRereadID, i+1, got, wantStable)
+			}
+			sys := array(object(tm["payload"])["system"])
+			if len(sys) == 0 || !mapHasCacheControl(object(sys[0])) {
+				t.Fatalf("%s turn %d missing cache_control on system[0]", claudeRereadID, i+1)
+			}
+		}
+		lastMsgs := array(object(turns[9]["payload"])["messages"])
+		findToolResult := func(callID string) string {
+			for _, m := range lastMsgs {
+				for _, part := range array(object(m)["content"]) {
+					pm := object(part)
+					if textValue(pm["type"]) == "tool_result" && textValue(pm["tool_use_id"]) == callID {
+						return textValue(pm["content"])
+					}
+				}
+			}
+			return ""
+		}
+		r1 := findToolResult("toolu_read_1")
+		r4 := findToolResult("toolu_read_4")
+		r6 := findToolResult("toolu_read_6")
+		r9 := findToolResult("toolu_read_9")
+		if !strings.Contains(r1, "   1→package main") || len(strings.Split(r1, "\n")) != 120 {
+			t.Fatalf("%s toolu_read_1 expected 120 lines with Claude Code 1→ gutter, got %d lines", claudeRereadID, len(strings.Split(r1, "\n")))
+		}
+		if len(strings.Split(r4, "\n")) != 123 || !strings.Contains(r4, " 123→") {
+			t.Fatalf("%s toolu_read_4 expected 123 shifted lines, got %d lines", claudeRereadID, len(strings.Split(r4, "\n")))
+		}
+		if len(strings.Split(r6, "\n")) != 36 || !strings.Contains(r6, "  10→") || !strings.Contains(r6, "  45→") {
+			t.Fatalf("%s toolu_read_6 expected 36 sub-range lines 10..45, got %d lines", claudeRereadID, len(strings.Split(r6, "\n")))
+		}
+		if len(strings.Split(r9, "\n")) != 125 || !strings.Contains(r9, " 125→") {
+			t.Fatalf("%s toolu_read_9 expected 125 final lines, got %d lines", claudeRereadID, len(strings.Split(r9, "\n")))
+		}
+	}
+
+	// 2. codex-responses-reread-patch: responses, 8 turns, read_file L1-140 + apply_patch_call + re-read + non-overlapping L200-279 + local_shell_call.
+	{
+		s := byID[codexRereadID]
+		if textValue(s["protocol"]) != "responses" {
+			t.Fatalf("%s protocol=%q; want responses", codexRereadID, textValue(s["protocol"]))
+		}
+		turns := assertMonotonicPrefix(t, codexRereadID, "input")
+		if len(turns) != 8 {
+			t.Fatalf("%s turns=%d; want 8", codexRereadID, len(turns))
+		}
+		lastInput := array(object(turns[7]["payload"])["input"])
+		var hasApplyPatch, hasLocalShell, hasNonOverlapArg, hasNonOverlapMarker bool
+		for _, item := range lastInput {
+			im := object(item)
+			switch textValue(im["type"]) {
+			case "apply_patch_call":
+				hasApplyPatch = true
+			case "local_shell_call":
+				hasLocalShell = true
+			case "function_call":
+				if textValue(im["call_id"]) == "call_rf_5" && strings.Contains(textValue(im["arguments"]), `"offset":200`) && strings.Contains(textValue(im["arguments"]), `"limit":80`) {
+					hasNonOverlapArg = true
+				}
+			case "function_call_output":
+				if textValue(im["call_id"]) == "call_rf_5" && strings.Contains(textValue(im["output"]), "NON_OVERLAPPING_RANGE_L200_WS_UPGRADE_GUARD") {
+					hasNonOverlapMarker = true
+				}
+			}
+		}
+		if !hasApplyPatch || !hasLocalShell || !hasNonOverlapArg || !hasNonOverlapMarker {
+			t.Fatalf("%s missing expected Responses items: patch=%v shell=%v nonOverlapArg=%v nonOverlapMarker=%v",
+				codexRereadID, hasApplyPatch, hasLocalShell, hasNonOverlapArg, hasNonOverlapMarker)
+		}
+	}
+
+	// 3. heavy-mcp-bloat-session: 6 turns, 36 MCP tools across 4 servers, only 2 unique tools ever called.
+	{
+		s := byID[heavyMCPID]
+		proto := textValue(s["protocol"])
+		if proto != "anthropic" && proto != "openai" {
+			t.Fatalf("%s protocol=%q; want anthropic or openai", heavyMCPID, proto)
+		}
+		turns := assertMonotonicPrefix(t, heavyMCPID, "messages")
+		if len(turns) != 6 {
+			t.Fatalf("%s turns=%d; want 6", heavyMCPID, len(turns))
+		}
+		tools := array(object(turns[0]["payload"])["tools"])
+		if len(tools) != 36 {
+			t.Fatalf("%s tools=%d; want 36", heavyMCPID, len(tools))
+		}
+		prefixes := map[string]int{}
+		for _, rawTool := range tools {
+			tm := object(rawTool)
+			name := textValue(tm["name"])
+			if fn := object(tm["function"]); fn != nil && name == "" {
+				name = textValue(fn["name"])
+			}
+			for _, pfx := range []string{"mcp__github__", "mcp__playwright__", "mcp__postgres__", "mcp__linear__"} {
+				if strings.HasPrefix(name, pfx) {
+					prefixes[pfx]++
+				}
+			}
+		}
+		for _, pfx := range []string{"mcp__github__", "mcp__playwright__", "mcp__postgres__", "mcp__linear__"} {
+			if prefixes[pfx] == 0 {
+				t.Fatalf("%s missing tools with prefix %s (counts=%v)", heavyMCPID, pfx, prefixes)
+			}
+		}
+		calledTools := map[string]bool{}
+		for _, m := range array(object(turns[5]["payload"])["messages"]) {
+			for _, part := range array(object(m)["content"]) {
+				pm := object(part)
+				if textValue(pm["type"]) == "tool_use" {
+					calledTools[textValue(pm["name"])] = true
+				}
+			}
+		}
+		if len(calledTools) != 2 {
+			t.Fatalf("%s called unique tools=%v; want exactly 2", heavyMCPID, calledTools)
+		}
+	}
+
+	// 4. long-context-adaptive-budget: openai, 12 turns, >200KB final payload (~>50k tokens) with valid JSON tool outputs.
+	{
+		s := byID[longCtxID]
+		if textValue(s["protocol"]) != "openai" {
+			t.Fatalf("%s protocol=%q; want openai", longCtxID, textValue(s["protocol"]))
+		}
+		turns := assertMonotonicPrefix(t, longCtxID, "messages")
+		if len(turns) != 12 {
+			t.Fatalf("%s turns=%d; want 12", longCtxID, len(turns))
+		}
+		lastPayload := object(turns[11]["payload"])
+		rawLast, err := json.Marshal(lastPayload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rawLast) < 200000 {
+			t.Fatalf("%s turn 12 payload too small to cross >50k tokens: %d bytes", longCtxID, len(rawLast))
+		}
+		for _, m := range array(lastPayload["messages"]) {
+			mm := object(m)
+			cid := textValue(mm["tool_call_id"])
+			if cid == "call_lc_05" || cid == "call_lc_08" || cid == "call_lc_11" {
+				if !json.Valid([]byte(textValue(mm["content"]))) {
+					t.Fatalf("%s %s fixture content is not valid JSON", longCtxID, cid)
+				}
+			}
+		}
+	}
+}
+
+func TestRealBinaryV27CodingAgentPainPointsReplay(t *testing.T) {
+	root := t.TempDir()
+	compilerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, maxResponseBytes))
+		body, _ := DecodeRecord(raw)
+		msgs := array(body["messages"])
+		answer := "ok"
+		if len(msgs) >= 2 {
+			sysMsg := textValue(object(msgs[0])["content"])
+			if strings.Contains(sysMsg, "语义对照审阅器") {
+				answer = `{"pass":true,"missing":[]}`
+			} else {
+				inRec, err := DecodeRecord([]byte(textValue(object(msgs[1])["content"])))
+				if err == nil {
+					answer = compactMockCompilerText(textValue(inRec["original"]))
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(Record{
+			"choices": []Record{{"finish_reason": "stop", "message": Record{"content": answer}}},
+			"usage":   Record{"prompt_tokens": 90, "completion_tokens": 30},
+		})
+	}))
+	defer compilerSrv.Close()
+
+	profiles := Record{
+		"v27ab": Record{
+			"base_url":                   compilerSrv.URL,
+			"api_key":                    "sk-v27ab-mock-compiler",
+			"model":                      "mock-flash",
+			"token_encoding":             "o200k_base",
+			"strategy_preset":            "balanced",
+			"compiler_input_usd_per_1m":  0.25,
+			"compiler_output_usd_per_1m": 1.0,
+			"consumer_input_usd_per_1m":  3.0,
+			"cache_read_discount":        0.9,
+		},
+	}
+	endpoint := startBabelServerProcess(t, root, profiles, "v27ab")
+
+	const (
+		claudeRereadID = "claude-file-reread-edit-cycle"
+		codexRereadID  = "codex-responses-reread-patch"
+		heavyMCPID     = "heavy-mcp-bloat-session"
+		longCtxID      = "long-context-adaptive-budget"
+	)
+
+	allSessions, _, err := LoadProxySessions("")
+	if err != nil {
+		t.Fatalf("LoadProxySessions: %v", err)
+	}
+	origTurnPayload := make(map[string]Record)
+	for _, s := range allSessions {
+		sid := textValue(s["id"])
+		if sid != claudeRereadID && sid != codexRereadID && sid != heavyMCPID && sid != longCtxID {
+			continue
+		}
+		for _, rt := range array(s["turns"]) {
+			tm := object(rt)
+			tn, _ := integer(tm["turn"])
+			origTurnPayload[fmt.Sprintf("%s\x00%d", sid, tn)] = object(tm["payload"])
+		}
+	}
+	if len(origTurnPayload) != 36 {
+		t.Fatalf("expected 36 embedded turns across 4 v2.7 sessions, got %d", len(origTurnPayload))
+	}
+
+	// 1) Replay all 4 new sessions against built-in --mock-upstream and verify metrics & cache-prefix safety.
+	mockOutPath := filepath.Join(root, "v27-mock-replay.jsonl")
+	var stdout, stderr bytes.Buffer
+	code := RunCLI([]string{
+		"proxy-replay", "--live", "--mock-upstream",
+		"--endpoint", endpoint,
+		"--session-id", claudeRereadID,
+		"--session-id", codexRereadID,
+		"--session-id", heavyMCPID,
+		"--session-id", longCtxID,
+		"--max-requests", "50",
+		"--consumer-input-price", "3.0",
+		"--cache-read-discount", "0.9",
+		"--output", mockOutPath,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("v2.7 4-session --mock-upstream replay failed code=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+	summary, err := DecodeRecord(bytes.TrimSpace(stdout.Bytes()))
+	if err != nil {
+		t.Fatalf("decode v2.7 replay summary: %v\n%s", err, stdout.String())
+	}
+	t.Logf("v27_pain_points_summary: %s", strings.TrimSpace(stdout.String()))
+
+	if v, _ := integer(summary["error_turns"]); v != 0 {
+		t.Fatalf("expected 0 error_turns, got %v", summary["error_turns"])
+	}
+	if v, _ := integer(summary["sessions"]); v != 4 {
+		t.Fatalf("expected 4 sessions, got %v", summary["sessions"])
+	}
+	if v, _ := integer(summary["total_turns"]); v != 36 {
+		t.Fatalf("expected 36 executed turns, got %v", summary["total_turns"])
+	}
+	if v, _ := integer(summary["cache_prefix_violations"]); v != 0 {
+		t.Fatalf("expected 0 cache_prefix_violations, got %v", summary["cache_prefix_violations"])
+	}
+	if v, _ := integer(summary["cache_prefix_checks"]); v != 10 {
+		t.Fatalf("expected 10 cache_prefix_checks on %s, got %v", claudeRereadID, summary["cache_prefix_checks"])
+	}
+	if v, _ := integer(summary["total_saved_tokens"]); v <= 0 {
+		t.Fatalf("expected positive total_saved_tokens across the 4 sessions, got %v", summary["total_saved_tokens"])
+	}
+
+	rawMockLog, err := os.ReadFile(mockOutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionSaved := map[string]int64{}
+	sessionOrig := map[string]int64{}
+	sessionRawBytes := map[string]int64{}
+	sessionFwdBytes := map[string]int64{}
+	for _, line := range bytes.Split(bytes.TrimSpace(rawMockLog), []byte("\n")) {
+		rec, decErr := DecodeRecord(line)
+		if decErr != nil {
+			t.Fatal(decErr)
+		}
+		if textValue(rec["record_type"]) != "observation" {
+			continue
+		}
+		sid := textValue(rec["session_id"])
+		saved, _ := integer(rec["header_saved_tokens"])
+		orig, _ := integer(rec["header_orig_tokens"])
+		rawB, _ := integer(rec["raw_bytes"])
+		fwdB, _ := integer(rec["forwarded_bytes"])
+		if saved < 0 {
+			t.Fatalf("%s turn %v reported negative saved tokens: %d", sid, rec["turn"], saved)
+		}
+		if fwdB > rawB {
+			t.Fatalf("%s turn %v expanded payload bytes: raw=%d forwarded=%d", sid, rec["turn"], rawB, fwdB)
+		}
+		sessionSaved[sid] += saved
+		sessionOrig[sid] += orig
+		sessionRawBytes[sid] += rawB
+		sessionFwdBytes[sid] += fwdB
+	}
+	for _, sid := range []string{claudeRereadID, codexRereadID, heavyMCPID, longCtxID} {
+		byteSavedPct := 0.0
+		if sessionRawBytes[sid] > 0 {
+			byteSavedPct = float64(sessionRawBytes[sid]-sessionFwdBytes[sid]) / float64(sessionRawBytes[sid]) * 100
+		}
+		t.Logf("v27_session_metrics sid=%s saved_tok=%d orig_tok=%d raw_bytes=%d fwd_bytes=%d byte_saved_pct=%.2f%%",
+			sid, sessionSaved[sid], sessionOrig[sid], sessionRawBytes[sid], sessionFwdBytes[sid], byteSavedPct)
+		if sessionSaved[sid] < 0 || sessionFwdBytes[sid] > sessionRawBytes[sid] {
+			t.Fatalf("%s regressed compression: saved_tok=%d raw=%d fwd=%d", sid, sessionSaved[sid], sessionRawBytes[sid], sessionFwdBytes[sid])
+		}
+	}
+
+	// 2) Replay all 4 sessions against a capturing upstream to assert strict wire invariants
+	//    that must hold on BOTH v2.6.0 and v2.7.0.
+	var (
+		capMu       sync.Mutex
+		capPayloads = make(map[string][]byte)
+	)
+	captureSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 8*1024*1024))
+		sid := r.Header.Get("X-Replay-Session")
+		turn := r.Header.Get("X-Replay-Turn")
+		capMu.Lock()
+		if sid != "" && turn != "" {
+			capPayloads[sid+"\x00"+turn] = raw
+		}
+		capMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/messages"):
+			_, _ = io.WriteString(w, `{"id":"msg_v27_cap","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":80,"output_tokens":8}}`)
+		case strings.HasSuffix(r.URL.Path, "/responses"):
+			_, _ = io.WriteString(w, `{"id":"resp_v27_cap","object":"response","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":80,"output_tokens":8}}`)
+		default:
+			_, _ = io.WriteString(w, `{"id":"chat_v27_cap","object":"chat.completion","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":80,"completion_tokens":8}}`)
+		}
+	}))
+	defer captureSrv.Close()
+
+	capOutPath := filepath.Join(root, "v27-capture-replay.jsonl")
+	stdout.Reset()
+	stderr.Reset()
+	code = RunCLI([]string{
+		"proxy-replay", "--live",
+		"--upstream", captureSrv.URL,
+		"--endpoint", endpoint,
+		"--session-id", claudeRereadID,
+		"--session-id", codexRereadID,
+		"--session-id", heavyMCPID,
+		"--session-id", longCtxID,
+		"--max-requests", "50",
+		"--output", capOutPath,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("v2.7 capture replay failed code=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+
+	getCaptured := func(sid string, turn int) ([]byte, Record) {
+		t.Helper()
+		key := fmt.Sprintf("%s\x00%d", sid, turn)
+		capMu.Lock()
+		raw, ok := capPayloads[key]
+		capMu.Unlock()
+		if !ok {
+			t.Fatalf("missing captured upstream payload for %s turn %d", sid, turn)
+		}
+		doc, decErr := DecodeRecord(raw)
+		if decErr != nil {
+			t.Fatalf("decode captured %s turn %d: %v", sid, turn, decErr)
+		}
+		return raw, doc
+	}
+	assertCanonicalEqual := func(label string, got, want any) {
+		t.Helper()
+		gh, _ := canonicalSHA256(got)
+		wh, _ := canonicalSHA256(want)
+		if gh == "" || gh != wh {
+			gb, _ := json.Marshal(got)
+			wb, _ := json.Marshal(want)
+			t.Fatalf("%s mismatch:\ngot =%s\nwant=%s", label, gb, wb)
+		}
+	}
+
+	// --- A. claude-file-reread-edit-cycle ---
+	{
+		for turn := 1; turn <= 10; turn++ {
+			_, gotDoc := getCaptured(claudeRereadID, turn)
+			origDoc := origTurnPayload[fmt.Sprintf("%s\x00%d", claudeRereadID, turn)]
+			assertCanonicalEqual(fmt.Sprintf("%s T%d tools prefix", claudeRereadID, turn), gotDoc["tools"], origDoc["tools"])
+			assertCanonicalEqual(fmt.Sprintf("%s T%d system prefix", claudeRereadID, turn), gotDoc["system"], origDoc["system"])
+		}
+		_, gotT10 := getCaptured(claudeRereadID, 10)
+		origT10 := origTurnPayload[claudeRereadID+"\x0010"]
+		gotMsgs := array(gotT10["messages"])
+		origMsgs := array(origT10["messages"])
+		if len(gotMsgs) != len(origMsgs) {
+			t.Fatalf("%s T10 message count=%d; want %d", claudeRereadID, len(gotMsgs), len(origMsgs))
+		}
+		// Most recent full re-read (toolu_read_9, msg 18) and final user question (msg 20) must stay verbatim.
+		assertCanonicalEqual(claudeRereadID+" T10 recent toolu_read_9", gotMsgs[18], origMsgs[18])
+		assertCanonicalEqual(claudeRereadID+" T10 final user question", gotMsgs[20], origMsgs[20])
+	}
+
+	// --- B. codex-responses-reread-patch ---
+	{
+		codexT8Raw, codexT8 := getCaptured(codexRereadID, 8)
+		origT8 := origTurnPayload[codexRereadID+"\x008"]
+
+		const wantEnc = "gAAAAABv27CodexRereadPatchEncryptedReasoningOpaque=="
+		if gotCount := strings.Count(string(codexT8Raw), wantEnc); gotCount != 8 {
+			t.Fatalf("%s T8 reasoning.encrypted_content count=%d; want 8", codexRereadID, gotCount)
+		}
+
+		// strict:true repo_health_check retains required:[] while pruning examples:[].
+		healthParams := object(object(array(codexT8["tools"])[1])["parameters"])
+		if reqs, ok := healthParams["required"].([]any); !ok || len(reqs) != 0 {
+			t.Fatalf("%s T8 strict:true tool lost required:[]: %#v", codexRereadID, healthParams)
+		}
+		if _, hasEx := healthParams["examples"]; hasEx {
+			t.Fatalf("%s T8 strict:true tool failed to prune examples:[]: %#v", codexRereadID, healthParams)
+		}
+
+		findRespOutput := func(doc Record, callID string) string {
+			for _, item := range array(doc["input"]) {
+				im := object(item)
+				if textValue(im["call_id"]) == callID && strings.HasSuffix(textValue(im["type"]), "_output") {
+					return textValue(im["output"])
+				}
+			}
+			return ""
+		}
+
+		// Non-overlapping range (offset=200, limit=80, call_rf_5) MUST NEVER be falsely collapsed!
+		origNonOverlap := findRespOutput(origT8, "call_rf_5")
+		gotNonOverlap := findRespOutput(codexT8, "call_rf_5")
+		for _, mustKeep := range []string{
+			"NON_OVERLAPPING_RANGE_L200_WS_UPGRADE_GUARD",
+			"export function handleUpgradeFallback(",
+			"isOriginPermitted",
+			"verifyBearerTokenConstantTime",
+		} {
+			if !strings.Contains(gotNonOverlap, mustKeep) {
+				t.Fatalf("%s T8 non-overlapping range call_rf_5 lost %q:\n%s", codexRereadID, mustKeep, gotNonOverlap)
+			}
+		}
+		if len(gotNonOverlap) < len(origNonOverlap)/2 {
+			t.Fatalf("%s T8 non-overlapping range call_rf_5 was falsely collapsed (%d -> %d bytes)", codexRereadID, len(origNonOverlap), len(gotNonOverlap))
+		}
+
+		// Most recent read_file (call_rf_7) must stay verbatim.
+		if gotLatest, origLatest := findRespOutput(codexT8, "call_rf_7"), findRespOutput(origT8, "call_rf_7"); gotLatest != origLatest {
+			t.Fatalf("%s T8 most recent read_file call_rf_7 was mutated", codexRereadID)
+		}
+
+		// Historical local_shell_call_output (call_ls_2) strips ANSI and preserves failing assertions.
+		gotFailShell := findRespOutput(codexT8, "call_ls_2")
+		if strings.Contains(gotFailShell, "\x1b[") {
+			t.Fatalf("%s T8 call_ls_2 retained ANSI escapes", codexRereadID)
+		}
+		for _, mustKeep := range []string{"AssertionError: expected '/v1/orders/' to be '/v1/orders'", "AssertionError: expected undefined to be '15000'"} {
+			if !strings.Contains(gotFailShell, mustKeep) {
+				t.Fatalf("%s T8 call_ls_2 dropped failure %q:\n%s", codexRereadID, mustKeep, gotFailShell)
+			}
+		}
+
+		// Historical apply_patch_call_output (call_ap_3) retains diff file header and changed hunks.
+		gotPatch := findRespOutput(codexT8, "call_ap_3")
+		for _, mustKeep := range []string{"diff --git a/src/router.ts b/src/router.ts", "ROUTE_TIMEOUT_HEADER", "collapsed.endsWith('/')"} {
+			if !strings.Contains(gotPatch, mustKeep) {
+				t.Fatalf("%s T8 call_ap_3 dropped %q:\n%s", codexRereadID, mustKeep, gotPatch)
+			}
+		}
+	}
+
+	// --- C. heavy-mcp-bloat-session ---
+	{
+		mcpT6Raw, mcpT6 := getCaptured(heavyMCPID, 6)
+		origT6 := origTurnPayload[heavyMCPID+"\x006"]
+		origT6Raw, _ := json.Marshal(origT6)
+		if len(mcpT6Raw) >= len(origT6Raw) {
+			t.Fatalf("%s T6 expected positive byte reduction (%d -> %d)", heavyMCPID, len(origT6Raw), len(mcpT6Raw))
+		}
+		gotTools := array(mcpT6["tools"])
+		origTools := array(origT6["tools"])
+		if len(gotTools) != 36 || len(origTools) != 36 {
+			t.Fatalf("%s T6 tools count=%d; want 36", heavyMCPID, len(gotTools))
+		}
+		for i := range origTools {
+			gt := object(gotTools[i])
+			ot := object(origTools[i])
+			if textValue(gt["name"]) != textValue(ot["name"]) {
+				t.Fatalf("%s T6 tool[%d] name changed: %q -> %q", heavyMCPID, i, textValue(ot["name"]), textValue(gt["name"]))
+			}
+			gotSchema := object(gt["input_schema"])
+			origSchema := object(ot["input_schema"])
+			if textValue(gotSchema["title"]) != textValue(origSchema["title"]) {
+				t.Fatalf("%s T6 tool[%d] root title altered: %v -> %v", heavyMCPID, i, origSchema["title"], gotSchema["title"])
+			}
+			gotProps := object(gotSchema["properties"])
+			origProps := object(origSchema["properties"])
+			if len(gotProps) != len(origProps) {
+				t.Fatalf("%s T6 tool[%d] properties count changed: %d -> %d", heavyMCPID, i, len(origProps), len(gotProps))
+			}
+			for pk := range origProps {
+				gp := object(gotProps[pk])
+				if gp == nil {
+					t.Fatalf("%s T6 tool[%d] dropped property %q", heavyMCPID, i, pk)
+				}
+				if _, hasTitle := gp["title"]; hasTitle {
+					t.Fatalf("%s T6 tool[%d].%s failed to prune trivial FastMCP title", heavyMCPID, i, pk)
+				}
+				if _, hasDep := gp["deprecated"]; hasDep {
+					t.Fatalf("%s T6 tool[%d].%s failed to prune deprecated:false", heavyMCPID, i, pk)
+				}
+			}
+		}
+		// Spot-check critical safety literals stay intact in forwarded descriptions.
+		gotAllToolsJSON, _ := json.Marshal(gotTools)
+		for _, mustKeep := range []string{
+			"NEVER merge pull requests",
+			"HTTP 429",
+			"169.254.169.254",
+			"NEVER execute INSERT, UPDATE, DELETE, DROP, or ALTER",
+			"max_rows=500",
+			"statement_timeout_ms=10000",
+			"MUST NOT create duplicate incident tickets",
+		} {
+			if !strings.Contains(string(gotAllToolsJSON), mustKeep) {
+				t.Fatalf("%s T6 dropped critical safety constraint %q", heavyMCPID, mustKeep)
+			}
+		}
+		// Recent tool_result (toolu_mcp_5) remains valid JSON and verbatim.
+		gotMsgs := array(mcpT6["messages"])
+		origMsgs := array(origT6["messages"])
+		assertCanonicalEqual(heavyMCPID+" T6 recent toolu_mcp_5", gotMsgs[10], origMsgs[10])
+	}
+
+	// --- D. long-context-adaptive-budget ---
+	{
+		lcT12Raw, lcT12 := getCaptured(longCtxID, 12)
+		origT12 := origTurnPayload[longCtxID+"\x0012"]
+		origT12Raw, _ := json.Marshal(origT12)
+		if !json.Valid(lcT12Raw) {
+			t.Fatalf("%s T12 forwarded body is not valid JSON", longCtxID)
+		}
+		if len(lcT12Raw) >= len(origT12Raw) {
+			t.Fatalf("%s T12 expected positive byte compression (%d -> %d)", longCtxID, len(origT12Raw), len(lcT12Raw))
+		}
+
+		findOpenAITool := func(doc Record, callID string) string {
+			for _, m := range array(doc["messages"]) {
+				mm := object(m)
+				if textValue(mm["role"]) == "tool" && textValue(mm["tool_call_id"]) == callID {
+					return textValue(mm["content"])
+				}
+			}
+			return ""
+		}
+
+		// Recent Turn 11 canary verification output MUST stay verbatim & valid JSON.
+		gotRecent := findOpenAITool(lcT12, "call_lc_11")
+		origRecent := findOpenAITool(origT12, "call_lc_11")
+		if gotRecent != origRecent || !json.Valid([]byte(gotRecent)) {
+			t.Fatalf("%s T12 recent call_lc_11 was mutated or corrupted", longCtxID)
+		}
+		if !strings.Contains(gotRecent, "LONG_CTX_RECENT_TURN11_VERBATIM_MARKER") {
+			t.Fatalf("%s T12 recent call_lc_11 missing verbatim marker", longCtxID)
+		}
+
+		// Historical JSON tool outputs (call_lc_05, call_lc_08) MUST stay strictly valid JSON.
+		for _, cid := range []string{"call_lc_05", "call_lc_08"} {
+			gotJSON := findOpenAITool(lcT12, cid)
+			if !json.Valid([]byte(gotJSON)) {
+				t.Fatalf("%s T12 historical JSON output %s became invalid JSON:\n%s", longCtxID, cid, gotJSON[:min(400, len(gotJSON))])
+			}
+		}
+
+		// Historical critical diagnostics preserved across distillation.
+		joinedHistory := findOpenAITool(lcT12, "call_lc_01") + "\n" + findOpenAITool(lcT12, "call_lc_03") + "\n" + findOpenAITool(lcT12, "call_lc_09")
+		for _, mustKeep := range []string{"SQLSTATE 57014", "TestLedgerIdempotencyConflict", "CRITICAL: deadlock_detected"} {
+			if !strings.Contains(joinedHistory, mustKeep) {
+				t.Fatalf("%s T12 dropped critical diagnostic %q", longCtxID, mustKeep)
+			}
+		}
+
+		// Direct HTTP check confirming Turn 12 real o200k_base prompt tokens genuinely cross >50,000 tokens
+		// (exercising the 48k adaptive budget threshold without hitting oversize passthrough).
+		httpClient := &http.Client{Timeout: 20 * time.Second}
+		req, err := http.NewRequest(http.MethodPost, endpoint+"/v1/chat/completions", bytes.NewReader(origT12Raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer sk-v27-longctx-direct")
+		req.Header.Set("X-Upstream-BaseURL", captureSrv.URL)
+		req.Header.Set("X-Babel-Tool-Result-Distill", "epoch")
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("direct POST %s T12: %v", longCtxID, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("direct POST %s T12 status=%d", longCtxID, resp.StatusCode)
+		}
+		if status := resp.Header.Get("X-Babel-Status"); status == "oversize" {
+			t.Fatalf("%s T12 unexpectedly hit oversize passthrough", longCtxID)
+		}
+		reqOrigTok, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("X-Babel-Request-Original-Tokens")))
+		if err != nil || reqOrigTok <= 50000 {
+			t.Fatalf("%s T12 X-Babel-Request-Original-Tokens=%q (err=%v); want > 50000 o200k_base tokens to exercise 48k adaptive budget",
+				longCtxID, resp.Header.Get("X-Babel-Request-Original-Tokens"), err)
+		}
+		t.Logf("long_context_t12_direct: status=%s orig_tokens=%d saved_tokens=%s adaptive_hdr=%q",
+			resp.Header.Get("X-Babel-Status"), reqOrigTok, resp.Header.Get("X-Babel-Saved-Tokens"), resp.Header.Get("X-Babel-Adaptive-Budget"))
 	}
 }
