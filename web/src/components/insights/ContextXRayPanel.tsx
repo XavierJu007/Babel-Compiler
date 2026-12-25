@@ -54,12 +54,18 @@ function formatCategoryLabel(category: string): string {
     case 'mcp_zombie':
     case 'mcp':
       return 'MCP 工具治理';
+    case 'file_reread':
+      return '文件重复读取';
     case 'file_read':
     case 'file_hotspot':
       return '文件读取折叠';
+    case 'shell_bloat':
+      return '终端日志膨胀';
     case 'shell_log':
     case 'shell':
       return '终端日志精简';
+    case 'cold_passthrough':
+      return '首轮预热优化';
     case 'prewarm':
       return '预热缓存';
     case 'statusline':
@@ -357,22 +363,22 @@ export default function ContextXRayPanel({
                     </div>
                   )}
                   <div className="overflow-x-auto">
-                    <table className="w-full border-collapse text-left text-xs tabular-nums">
+                    <table className="w-full min-w-[540px] border-collapse text-left text-xs tabular-nums">
                       <thead>
                         <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-inset)] text-[var(--text-muted)]">
-                          <th scope="col" className="px-4 py-2 font-medium">
+                          <th scope="col" className="whitespace-nowrap px-4 py-2 font-medium">
                             MCP Server
                           </th>
-                          <th scope="col" className="px-4 py-2 text-right font-medium">
+                          <th scope="col" className="whitespace-nowrap px-4 py-2 text-right font-medium">
                             已调用 / 定义工具
                           </th>
-                          <th scope="col" className="px-4 py-2 text-right font-medium">
+                          <th scope="col" className="whitespace-nowrap px-4 py-2 text-right font-medium">
                             调用次数
                           </th>
-                          <th scope="col" className="px-4 py-2 text-right font-medium">
+                          <th scope="col" className="whitespace-nowrap px-4 py-2 text-right font-medium">
                             每轮均耗
                           </th>
-                          <th scope="col" className="px-4 py-2 text-right font-medium">
+                          <th scope="col" className="whitespace-nowrap px-4 py-2 text-right font-medium">
                             累计浪费 Token
                           </th>
                         </tr>
@@ -396,20 +402,20 @@ export default function ContextXRayPanel({
                                   : 'hover:bg-[var(--bg-surface-2)]'
                               }
                             >
-                              <td className="px-4 py-2.5 font-mono">
-                                <div className="flex min-w-0 items-center gap-2">
+                              <td className="whitespace-nowrap px-4 py-2.5 font-mono">
+                                <div className="flex items-center gap-2">
                                   <span
                                     className={`h-2 w-2 shrink-0 rounded-[2px] ${
                                       srv.is_zombie ? 'bg-[var(--status-warn)]' : 'bg-[var(--status-ok)]'
                                     }`}
                                     aria-hidden="true"
                                   />
-                                  <span className="min-w-0 break-all font-medium text-[var(--text-primary)]">
+                                  <span className="font-medium text-[var(--text-primary)]">
                                     {srv.server}
                                   </span>
                                 </div>
                               </td>
-                              <td className="px-4 py-2.5 text-right font-mono">
+                              <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono">
                                 <span
                                   className={
                                     srv.is_zombie
@@ -425,14 +431,14 @@ export default function ContextXRayPanel({
                                       : ''}
                                 </span>
                               </td>
-                              <td className="px-4 py-2.5 text-right font-mono text-[var(--text-secondary)]">
+                              <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono text-[var(--text-secondary)]">
                                 {calls.toLocaleString()}
                               </td>
-                              <td className="px-4 py-2.5 text-right font-mono text-[var(--text-secondary)]">
+                              <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono text-[var(--text-secondary)]">
                                 {formatCompactTokens(avgPerTurn)} tok
                               </td>
                               <td
-                                className={`px-4 py-2.5 text-right font-mono font-medium ${
+                                className={`whitespace-nowrap px-4 py-2.5 text-right font-mono font-medium ${
                                   wasted > 0 && srv.is_zombie
                                     ? 'text-[var(--status-warn)]'
                                     : wasted > 0
@@ -466,22 +472,22 @@ export default function ContextXRayPanel({
                 </div>
               ) : (
                 <div className="overflow-x-auto">
-                  <table className="w-full border-collapse text-left text-xs tabular-nums">
+                  <table className="w-full min-w-[540px] border-collapse text-left text-xs tabular-nums">
                     <thead>
                       <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-inset)] text-[var(--text-muted)]">
-                        <th scope="col" className="px-4 py-2 font-medium">
+                        <th scope="col" className="whitespace-nowrap px-4 py-2 font-medium">
                           文件路径
                         </th>
-                        <th scope="col" className="px-4 py-2 text-right font-medium">
+                        <th scope="col" className="whitespace-nowrap px-4 py-2 text-right font-medium">
                           读取次数
                         </th>
-                        <th scope="col" className="px-4 py-2 text-right font-medium">
+                        <th scope="col" className="whitespace-nowrap px-4 py-2 text-right font-medium">
                           累计读取 Token
                         </th>
-                        <th scope="col" className="px-4 py-2 text-right font-medium">
+                        <th scope="col" className="whitespace-nowrap px-4 py-2 text-right font-medium">
                           Babel 已折叠
                         </th>
-                        <th scope="col" className="px-4 py-2 text-right font-medium">
+                        <th scope="col" className="whitespace-nowrap px-4 py-2 text-right font-medium">
                           净保留 Token
                         </th>
                       </tr>
@@ -498,20 +504,22 @@ export default function ContextXRayPanel({
                             data-testid="xray-file-row"
                             className="hover:bg-[var(--bg-surface-2)]"
                           >
-                            <td className="max-w-md px-4 py-2.5 font-mono text-[var(--text-primary)]">
-                              <span className="block min-w-0 break-all">{item.path}</span>
+                            <td className="min-w-[180px] max-w-md px-4 py-2.5 font-mono text-[var(--text-primary)]">
+                              <span className="block min-w-0 break-all" title={item.path}>
+                                {item.path}
+                              </span>
                             </td>
-                            <td className="px-4 py-2.5 text-right font-mono text-[var(--text-secondary)]">
+                            <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono text-[var(--text-secondary)]">
                               {clampNonNegative(item.read_count).toLocaleString()} 次
                             </td>
-                            <td className="px-4 py-2.5 text-right font-mono text-[var(--text-secondary)]">
+                            <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono text-[var(--text-secondary)]">
                               {formatExactTokens(total)}
                             </td>
-                            <td className="px-4 py-2.5 text-right font-mono text-[var(--status-ok)]">
+                            <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono text-[var(--status-ok)]">
                               {formatExactTokens(saved)}
                               {saved > 0 ? ` (-${savedPct.toFixed(0)}%)` : ''}
                             </td>
-                            <td className="px-4 py-2.5 text-right font-mono text-[var(--text-primary)]">
+                            <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono text-[var(--text-primary)]">
                               {formatExactTokens(remaining)}
                             </td>
                           </tr>
