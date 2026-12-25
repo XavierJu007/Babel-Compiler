@@ -581,12 +581,53 @@ describe('SettingsView', () => {
       expect(summaryAfter).toHaveTextContent('自适应预算：64,000 tok');
       expect(summaryAfter).toHaveTextContent('缓存前缀保护：已绕过（无缓存中转）');
       expect(summaryAfter).toHaveTextContent('策略版本 rev #12');
+      expect(summaryAfter).toHaveTextContent('存在 3 项覆盖');
     });
+
+    // Runtime API overrides are consolidated in EffectivePolicySummary, never duplicated 3x per row
+    expect(policyPanel).not.toHaveTextContent('覆盖：runtime_api');
+    const policyHeading = screen.getByRole('heading', { level: 3, name: /运行时精细策略开关/ });
+    expect(policyHeading.className).toContain('text-balance');
 
     // Switching preset radio to local_only previews local_only defaults (slim=false, budget=0, bypass=false)
     fireEvent.click(screen.getByRole('radio', { name: /仅本地压缩/ }));
     expect(slimCheckbox.checked).toBe(false);
     expect(budgetInput.value).toBe('0');
     expect(bypassCheckbox.checked).toBe(false);
+  });
+
+  it('keeps per-row override badges only for external env/cli sources and wraps long footer config paths cleanly', async () => {
+    const longMacPath =
+      '/var/folders/9q/1234567890abcdefghijklmnopqrstuvwxyz/T/babel-live-qa-home/.babel_config.json';
+    vi.spyOn(apiClient, 'getConfig').mockResolvedValueOnce({
+      ...BASE_CONFIG,
+      config_path: longMacPath,
+      configured_preset: 'balanced',
+      effective_preset: 'custom',
+      policy_revision: 15,
+      override_sources: {
+        slim_tool_descriptions: 'env:BABEL_PROXY_SLIM_TOOL_DESCRIPTIONS',
+        adaptive_budget_tokens: 'cli_flag',
+        bypass_prefix_cache_guard: 'runtime_api',
+      },
+    });
+
+    render(<SettingsView health={MOCK_HEALTH} authRevision={0} />);
+
+    const policyPanel = await screen.findByTestId('proxy-policy-controls');
+    expect(policyPanel).toHaveTextContent('覆盖：env:BABEL_PROXY_SLIM_TOOL_DESCRIPTIONS');
+    expect(policyPanel).toHaveTextContent('覆盖：cli_flag');
+    expect(policyPanel).not.toHaveTextContent('覆盖：runtime_api');
+
+    const summary = screen.getByTestId('effective-policy-summary');
+    expect(summary).toHaveTextContent('存在 3 项覆盖');
+    expect(summary).toHaveTextContent('bypass_prefix_cache_guard ← runtime_api');
+
+    const configPathEl = screen.getByTestId('settings-config-path');
+    expect(configPathEl).toHaveTextContent(`配置文件：${longMacPath}`);
+    expect(configPathEl.className).toContain('break-all');
+    expect(configPathEl.className).toContain('min-w-0');
+    expect(configPathEl.parentElement?.className).toContain('flex-wrap');
+    expect(configPathEl.parentElement?.className).toContain('min-w-0');
   });
 });

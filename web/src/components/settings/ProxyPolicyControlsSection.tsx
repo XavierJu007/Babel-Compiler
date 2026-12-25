@@ -103,12 +103,15 @@ export function resolvePolicyControlsFromServer(
   };
 }
 
-function formatExplicitOverride(source?: string): string {
+function formatExternalOverride(source?: string): string {
   const trimmed = String(source || '').trim();
-  if (!trimmed || trimmed === 'default' || trimmed.startsWith('preset:')) {
+  if (!trimmed || trimmed === 'default' || trimmed.startsWith('preset:') || trimmed === 'runtime_api') {
     return '';
   }
-  return trimmed;
+  if (trimmed.startsWith('env:') || trimmed === 'cli_flag' || trimmed.startsWith('cli:')) {
+    return trimmed;
+  }
+  return '';
 }
 
 export interface ProxyPolicyControlsSectionProps {
@@ -141,9 +144,9 @@ export default function ProxyPolicyControlsSection({
   const disabled = isSubmitting || applyingPolicy;
   const budgetCheck = validateAdaptiveBudgetTokens(controls.adaptiveBudgetInput);
 
-  const slimOverride = formatExplicitOverride(overrideSources?.slim_tool_descriptions);
-  const budgetOverride = formatExplicitOverride(overrideSources?.adaptive_budget_tokens);
-  const bypassOverride = formatExplicitOverride(overrideSources?.bypass_prefix_cache_guard);
+  const slimOverride = formatExternalOverride(overrideSources?.slim_tool_descriptions);
+  const budgetOverride = formatExternalOverride(overrideSources?.adaptive_budget_tokens);
+  const bypassOverride = formatExternalOverride(overrideSources?.bypass_prefix_cache_guard);
 
   return (
     <div
@@ -153,7 +156,7 @@ export default function ProxyPolicyControlsSection({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--accent-cyan)]" aria-hidden="true" />
-          <h3 className="m-0 text-xs font-semibold text-[var(--text-primary)]">
+          <h3 className="m-0 text-balance text-xs font-semibold text-[var(--text-primary)]">
             运行时精细策略开关（MCP 描述精简 · 自适应预算 · 无缓存中转）
           </h3>
           {controlsDirty && <StatusTag tone="warn" label="待应用" />}
