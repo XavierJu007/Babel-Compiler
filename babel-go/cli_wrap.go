@@ -689,6 +689,7 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if listenPref == "" {
 			listenPref = "127.0.0.1:0"
 		}
+		restorePolicy := snapshotWrapGlobalProxyPolicy()
 		var err error
 		proxyAddr, shutdown, _, err = startEmbeddedProxyServer(serverStartOpts{
 			PreferredAddr:        listenPref,
@@ -713,10 +714,14 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			ToolResultKeepRecent: toolResultKeepOverride,
 		})
 		if err != nil {
+			restorePolicy()
 			fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("babel wrap 启动透明代理失败", "babel wrap failed to start proxy"), err)
 			return 1
 		}
-		defer shutdown()
+		defer func() {
+			shutdown()
+			restorePolicy()
+		}()
 		if normPreset != "" || normDistill != "" {
 			if err := applyWrapRuntimePolicy(normPreset, normDistill); err != nil {
 				fmt.Fprintf(stderr, "[Error] %s: %v\n", cliText("应用临时代理策略失败", "failed to apply wrap proxy policy"), err)
@@ -946,6 +951,87 @@ func applyWrapRuntimePolicy(preset, toolResultDistill string) error {
 		publishProxyPolicyAtomically(normPreset, patches...)
 	}
 	return nil
+}
+
+// snapshotWrapGlobalProxyPolicy captures all process-global proxy policy state before
+// launching an ephemeral `babel wrap` server and returns a restore closure meant to run
+// after `shutdown()` completes, preventing ephemeral sessions from leaking policy state.
+func snapshotWrapGlobalProxyPolicy() func() {
+	proxyPolicyMu.RLock()
+	oldDryRun := proxyDryRun
+	oldProxyMode := proxyMode
+	oldSkipCache := proxySkipCacheControl
+	oldValPersist := proxyValidationCachePersist
+	oldCompressDev := proxyCompressDeveloper
+	oldCompressTools := proxyCompressToolResults
+	oldLocalFast := proxyLocalFastPath
+	oldDistill := proxyToolResultDistill
+	oldBudget := proxyCompileBudget
+	oldWarmup := proxyAsyncWarmup
+	oldMinHits := proxyWarmupUserMinHits
+	oldRevision := proxyPolicyRevision
+	oldMinRunes := proxyMinRunes
+	oldSkipNonProse := proxySkipNonProse
+	oldValCacheTTL := proxyValidationCacheTTL
+	oldNegCacheTTL := proxyNegativeCacheTTL
+	oldAutoRepairLiterals := proxyAutoRepairLiterals
+	oldCompressToolDescs := proxyCompressToolDescriptions
+	oldEnableCodeBlockDedup := proxyEnableCodeBlockDedup
+	oldDefaultDomains := append([]string(nil), proxyDefaultDomains...)
+	oldToolResultKeepRecent := proxyToolResultKeepRecent
+	oldWarmupWorkers := proxyWarmupWorkers
+
+	oldOverrideSources := make(map[string]string, len(proxyPolicyOverrideSources))
+	for k, v := range proxyPolicyOverrideSources {
+		oldOverrideSources[k] = v
+	}
+	oldCLIOverrides := make(map[string]bool, len(proxyCLIPolicyOverrides))
+	for k, v := range proxyCLIPolicyOverrides {
+		oldCLIOverrides[k] = v
+	}
+	proxyPolicyMu.RUnlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			proxyPolicyMu.Lock()
+			proxyDryRun = oldDryRun
+			proxyMode = oldProxyMode
+			proxySkipCacheControl = oldSkipCache
+			proxyValidationCachePersist = oldValPersist
+			proxyCompressDeveloper = oldCompressDev
+			proxyCompressToolResults = oldCompressTools
+			proxyLocalFastPath = oldLocalFast
+			proxyToolResultDistill = oldDistill
+			proxyCompileBudget = oldBudget
+			proxyAsyncWarmup = oldWarmup
+			proxyWarmupUserMinHits = oldMinHits
+			proxyPolicyOverrideSources = oldOverrideSources
+			proxyCLIPolicyOverrides = oldCLIOverrides
+			proxyPolicyRevision = oldRevision
+			proxyMinRunes = oldMinRunes
+			proxySkipNonProse = oldSkipNonProse
+			proxyValidationCacheTTL = oldValCacheTTL
+			proxyNegativeCacheTTL = oldNegCacheTTL
+			proxyAutoRepairLiterals = oldAutoRepairLiterals
+			proxyCompressToolDescriptions = oldCompressToolDescs
+			proxyEnableCodeBlockDedup = oldEnableCodeBlockDedup
+			proxyDefaultDomains = oldDefaultDomains
+			proxyToolResultKeepRecent = oldToolResultKeepRecent
+			proxyWarmupWorkers = oldWarmupWorkers
+			restoredSnap := snapshotProxyPolicyLocked()
+			restoredOverrides := copyPublicOverrideSourcesLocked()
+			proxyPolicyMu.Unlock()
+
+			dryRunLab.SyncMode(restoredSnap.ProxyMode, time.Now())
+			effProf, _ := resolveEffectiveServerProfile(loadConfig())
+			dryRunLab.SyncPresetWithMeta(
+				computeEffectivePreset(resolveActiveRuntimePreset(restoredSnap, effProf), restoredOverrides),
+				restoredSnap.Revision,
+				effectivePolicyDigest(restoredSnap),
+			)
+		})
+	}
 }
 
 type wrapProxyStats struct {

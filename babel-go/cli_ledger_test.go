@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -315,6 +317,29 @@ func TestCLILedgerOfflineFallbackAndEmptyHint(t *testing.T) {
 	}
 	if !beforeInfo.ModTime().Equal(afterInfo.ModTime()) || beforeInfo.Size() != afterInfo.Size() {
 		t.Fatalf("offline ledger read mutated disk file")
+	}
+
+	// 3. Symlink rejection: offline ledger fallback must refuse to follow symlinks.
+	if runtime.GOOS != "windows" {
+		realTarget := filepath.Join(t.TempDir(), "real-ledger.json")
+		if err := store.Save(realTarget); err != nil {
+			t.Fatalf("save symlink target: %v", err)
+		}
+		if err := os.Remove(lPath); err != nil {
+			t.Fatalf("remove original ledger: %v", err)
+		}
+		if err := os.Symlink(realTarget, lPath); err != nil {
+			t.Fatalf("os.Symlink: %v", err)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		code = runCLI([]string{"--lang", "en", "ledger", "--serve", closedAddr}, strings.NewReader(""), true, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("expected exit 1 when offline ledger path is a symlink, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(strings.ToLower(stderr.String()), "symlink") && !strings.Contains(strings.ToLower(stderr.String()), "regular") {
+			t.Fatalf("expected symlink/regular-file error in stderr, got %q", stderr.String())
+		}
 	}
 }
 

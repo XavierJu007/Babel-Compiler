@@ -2424,6 +2424,16 @@ func TestCLIWrapPresetAndToolResultDistillFlagsAndCompletions(t *testing.T) {
 		t.Fatalf("expected tool_result_distill override source=cli_flag, got %+v", hz.OverrideSources)
 	}
 
+	// Verify ZERO process-global proxy policy leak after ephemeral wrap exits!
+	afterSnap, afterOverrides := snapshotProxyPolicyWithOverrides()
+	afterCLIOverrides := snapshotCLIPolicyOverrides()
+	if afterSnap.ToolResultDistill != "aggressive" || !afterSnap.AsyncWarmup {
+		t.Fatalf("ephemeral wrap leaked global proxy policy after exit: distill=%q async_warmup=%v", afterSnap.ToolResultDistill, afterSnap.AsyncWarmup)
+	}
+	if afterCLIOverrides["tool_result_distill"] || afterOverrides["tool_result_distill"] != "env:BABEL_PROXY_TOOL_RESULT_DISTILL" {
+		t.Fatalf("ephemeral wrap leaked override sources/CLI flags after exit: cli=%+v sources=%+v", afterCLIOverrides, afterOverrides)
+	}
+
 	// 3. Test `--preset instant` without env override sets 250ms budget & epoch distill.
 	t.Setenv("BABEL_PROXY_TOOL_RESULT_DISTILL", "")
 	_ = os.Unsetenv("BABEL_PROXY_TOOL_RESULT_DISTILL")

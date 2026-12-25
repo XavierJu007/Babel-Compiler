@@ -1330,6 +1330,12 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 		return makeMCPToolResult(ledgerDoc, false), nil
 
 	case "babel_preview_compaction":
+		if len(params.Arguments) > maxMCPTextBytes {
+			return makeMCPToolResult(map[string]any{"error": fmt.Sprintf("total preview content exceeds %d bytes", maxMCPTextBytes)}, true), nil
+		}
+		if err := validateMCPJSONBounds(params.Arguments, maxMCPJSONDepth, maxMCPJSONNodes); err != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: %s", sanitizeMCPError(err))}
+		}
 		var a struct {
 			Text                  *string           `json:"text"`
 			Role                  string            `json:"role"`
@@ -1422,7 +1428,64 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 	}
 }
 
-const maxMCPPreviewBlocks = 2048
+const (
+	maxMCPPreviewBlocks = 2048
+	maxMCPJSONDepth     = 64
+	maxMCPJSONNodes     = 4096
+)
+
+func validateMCPJSONBounds(raw []byte, maxDepth, maxNodes int) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	depth := 0
+	nodes := 0
+	inObject := make([]bool, maxDepth+1)
+	expectKey := make([]bool, maxDepth+1)
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if delim, ok := tok.(json.Delim); ok {
+			switch delim {
+			case '{', '[':
+				if depth > 0 && inObject[depth] {
+					expectKey[depth] = true
+				}
+				depth++
+				if depth > maxDepth {
+					return fmt.Errorf("JSON nesting depth exceeds %d limit", maxDepth)
+				}
+				inObject[depth] = (delim == '{')
+				expectKey[depth] = (delim == '{')
+				nodes++
+				if nodes > maxNodes {
+					return fmt.Errorf("JSON node count exceeds %d limit", maxNodes)
+				}
+			case '}', ']':
+				depth--
+			}
+			continue
+		}
+		if depth > 0 && inObject[depth] && expectKey[depth] {
+			expectKey[depth] = false
+			continue
+		}
+		if depth > 0 && inObject[depth] {
+			expectKey[depth] = true
+		}
+		nodes++
+		if nodes > maxNodes {
+			return fmt.Errorf("JSON node count exceeds %d limit", maxNodes)
+		}
+	}
+}
 
 type mcpPreviewInputMode string
 
@@ -1495,19 +1558,40 @@ func sanitizeMCPMultilineText(raw string) string {
 }
 
 func redactMCPJSONValue(v any) any {
+	nodes := 0
+	return redactMCPJSONValueBounded(v, 0, &nodes)
+}
+
+func redactMCPJSONValueBounded(v any, depth int, nodes *int) any {
+	if depth > maxMCPJSONDepth {
+		return "[max_depth_exceeded]"
+	}
+	*nodes++
+	if *nodes > maxMCPJSONNodes {
+		return "[max_nodes_exceeded]"
+	}
 	switch x := v.(type) {
 	case string:
 		return sanitizeMCPMultilineText(x)
 	case []any:
-		out := make([]any, len(x))
-		for i, item := range x {
-			out[i] = redactMCPJSONValue(item)
+		out := make([]any, 0, len(x))
+		for _, item := range x {
+			if *nodes >= maxMCPJSONNodes {
+				out = append(out, "[max_nodes_exceeded]")
+				break
+			}
+			out = append(out, redactMCPJSONValueBounded(item, depth+1, nodes))
 		}
 		return out
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		for k, val := range x {
-			out[k] = redactMCPJSONValue(val)
+			safeKey := sanitizeMCPText(k, 0)
+			if *nodes >= maxMCPJSONNodes {
+				out[safeKey] = "[max_nodes_exceeded]"
+				break
+			}
+			out[safeKey] = redactMCPJSONValueBounded(val, depth+1, nodes)
 		}
 		return out
 	default:
@@ -1516,6 +1600,18 @@ func redactMCPJSONValue(v any) any {
 }
 
 func parseMCPPreviewInput(textPtr *string, role string, rawContent json.RawMessage, rawMessages []json.RawMessage) (*mcpPreviewParsedInput, *mcpRPCError, string) {
+	if len(rawContent) > maxMCPTextBytes {
+		return nil, nil, fmt.Sprintf("total preview content exceeds %d bytes", maxMCPTextBytes)
+	}
+	if len(rawMessages) > 0 {
+		rawSum := 0
+		for _, rm := range rawMessages {
+			rawSum += len(rm)
+			if rawSum > maxMCPTextBytes {
+				return nil, nil, fmt.Sprintf("total preview content exceeds %d bytes", maxMCPTextBytes)
+			}
+		}
+	}
 	parsed := &mcpPreviewParsedInput{}
 	totalBytes := 0
 
@@ -1580,7 +1676,7 @@ func parseMCPPreviewInput(textPtr *string, role string, rawContent json.RawMessa
 				lowerType = ""
 			}
 
-			// 1. Explicit non-text / image / thinking / tool-call blocks are preserved untouched.
+			// 1. Explicit non-text / image / thinking / signed / tool-call blocks are preserved untouched.
 			if thoughtFlag, ok := partMap["thought"].(bool); ok && thoughtFlag {
 				if rpcErr := addPreserved(msg, bIdx, -1, msg.Role, "thought"); rpcErr != nil {
 					return rpcErr, ""
@@ -1588,7 +1684,14 @@ func parseMCPPreviewInput(textPtr *string, role string, rawContent json.RawMessa
 				continue
 			}
 			preservedGeminiKey := ""
-			for _, k := range []string{"inlineData", "fileData", "functionCall"} {
+			for _, k := range []string{
+				"thoughtSignature", "thought_signature",
+				"inlineData", "inline_data",
+				"fileData", "file_data",
+				"functionCall", "function_call",
+				"executableCode", "executable_code",
+				"codeExecutionResult", "code_execution_result",
+			} {
 				if _, exists := partMap[k]; exists {
 					preservedGeminiKey = k
 					break
@@ -1601,8 +1704,14 @@ func parseMCPPreviewInput(textPtr *string, role string, rawContent json.RawMessa
 				continue
 			}
 
-			// 2. Gemini functionResponse part: {"functionResponse": {"name": "...", "response": {"output": "..."}}}
-			if fnResp, ok := partMap["functionResponse"].(map[string]any); ok {
+			// 2. Gemini functionResponse / function_response part.
+			fnRespKey := "functionResponse"
+			fnResp, hasFnResp := partMap[fnRespKey].(map[string]any)
+			if !hasFnResp {
+				fnRespKey = "function_response"
+				fnResp, hasFnResp = partMap[fnRespKey].(map[string]any)
+			}
+			if hasFnResp {
 				fnName, _ := fnResp["name"].(string)
 				if respMap, ok := fnResp["response"].(map[string]any); ok {
 					matchedField := false
@@ -1610,7 +1719,7 @@ func parseMCPPreviewInput(textPtr *string, role string, rawContent json.RawMessa
 						if txt, ok := respMap[fieldKey].(string); ok {
 							matchedField = true
 							targetMap, k := respMap, fieldKey
-							if rpcErr, tErr := addTextSlot(msg, bIdx, -1, "tool_result", "functionResponse", true, "", fnName, fmt.Sprintf("%s[%d].functionResponse.response.%s", labelPrefix, bIdx, fieldKey), txt, func(c string) {
+							if rpcErr, tErr := addTextSlot(msg, bIdx, -1, "tool_result", fnRespKey, true, "", fnName, fmt.Sprintf("%s[%d].%s.response.%s", labelPrefix, bIdx, fnRespKey, fieldKey), txt, func(c string) {
 								targetMap[k] = c
 							}); rpcErr != nil || tErr != "" {
 								return rpcErr, tErr
@@ -1621,7 +1730,19 @@ func parseMCPPreviewInput(textPtr *string, role string, rawContent json.RawMessa
 						continue
 					}
 				}
+				if rpcErr := addPreserved(msg, bIdx, -1, msg.Role, fnRespKey); rpcErr != nil {
+					return rpcErr, ""
+				}
+				continue
+			}
+			if _, exists := partMap["functionResponse"]; exists {
 				if rpcErr := addPreserved(msg, bIdx, -1, msg.Role, "functionResponse"); rpcErr != nil {
+					return rpcErr, ""
+				}
+				continue
+			}
+			if _, exists := partMap["function_response"]; exists {
+				if rpcErr := addPreserved(msg, bIdx, -1, msg.Role, "function_response"); rpcErr != nil {
 					return rpcErr, ""
 				}
 				continue
@@ -1662,6 +1783,9 @@ func parseMCPPreviewInput(textPtr *string, role string, rawContent json.RawMessa
 					for subIdx, rawSub := range tc {
 						subMap, ok := rawSub.(map[string]any)
 						if !ok {
+							if rpcErr := addPreserved(msg, bIdx, subIdx, "tool_result", "tool_result:non_object"); rpcErr != nil {
+								return rpcErr, ""
+							}
 							continue
 						}
 						subType := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", subMap["type"])))
@@ -2281,11 +2405,11 @@ func runMCPPreviewCompactionInput(parsed *mcpPreviewParsedInput, encoding, disti
 		"blocks":                   outBlocks,
 		"messages":                 outMsgs,
 	}
-	if parsed.Mode == mcpPreviewModeText && len(parsed.Messages) == 1 {
-		res["compacted"] = redactMCPJSONValue(parsed.Messages[0].ContentVal)
+	if parsed.Mode == mcpPreviewModeText && len(outMsgs) == 1 {
+		res["compacted"] = outMsgs[0]["content"]
 	}
-	if parsed.Mode == mcpPreviewModeContent && len(parsed.Messages) == 1 {
-		res["content"] = redactMCPJSONValue(parsed.Messages[0].ContentVal)
+	if parsed.Mode == mcpPreviewModeContent && len(outMsgs) == 1 {
+		res["content"] = outMsgs[0]["content"]
 	}
 	return res
 }

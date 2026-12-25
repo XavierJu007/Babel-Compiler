@@ -1810,3 +1810,151 @@ func TestMCPPreviewCompactionTextMultimodalMultiTurnDedupAndRedaction(t *testing
 		t.Fatalf("babel_preview_compaction mutated diskCache (%d -> %d)", cacheBefore, cacheAfter)
 	}
 }
+
+func TestMCPPreviewCompactionSecurityBoundsMapKeyRedactionAndGeminiKeys(t *testing.T) {
+	isolateProxyState(t)
+
+	const (
+		keySecret   = "sk-ant-api03-mapkeysecret12345678901234"
+		querySecret = "AIzaSyMapKeyQuerySecret1234567890123"
+	)
+
+	// 1. Deeply nested JSON (> maxMCPJSONDepth = 64) rejected with -32602 without stack blowup.
+	deepNested := strings.Repeat("[", maxMCPJSONDepth+5) + `"x"` + strings.Repeat("]", maxMCPJSONDepth+5)
+	deepLine := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"babel_preview_compaction","arguments":{"content":[{"type":"image","nested":%s}]}}}`, deepNested)
+
+	// 2. Excess JSON nodes (> maxMCPJSONNodes = 4096) rejected with -32602.
+	var manyNodes strings.Builder
+	manyNodes.WriteString("[")
+	for i := 0; i < maxMCPJSONNodes+20; i++ {
+		if i > 0 {
+			manyNodes.WriteByte(',')
+		}
+		manyNodes.WriteByte('1')
+	}
+	manyNodes.WriteString("]")
+	nodesLine := fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"babel_preview_compaction","arguments":{"content":[{"type":"image","arr":%s}]}}}`, manyNodes.String())
+
+	// 3. Excess non-object items in tool_result.content[] (> maxMCPPreviewBlocks = 2048, < maxMCPJSONNodes) rejected with -32602.
+	var manyScalars strings.Builder
+	manyScalars.WriteString("[")
+	for i := 0; i < maxMCPPreviewBlocks+5; i++ {
+		if i > 0 {
+			manyScalars.WriteByte(',')
+		}
+		manyScalars.WriteByte('0')
+	}
+	manyScalars.WriteString("]")
+	scalarBlocksLine := fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"babel_preview_compaction","arguments":{"content":[{"type":"tool_result","content":%s}]}}}`, manyScalars.String())
+
+	// 4. Oversized raw preserved non-text payload (> maxMCPTextBytes = 4 MiB) rejected as isError=true tool error.
+	oversizedBlob := strings.Repeat("A", maxMCPTextBytes+128)
+	oversizedLine := mustJSONLine(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "babel_preview_compaction",
+			"arguments": map[string]any{
+				"content": []any{
+					map[string]any{"type": "image", "data": oversizedBlob},
+				},
+			},
+		},
+	})
+
+	// 5. Map-key secret redaction + Gemini camelCase/snake_case/signed/code-execution preserved blocks.
+	mapKeyAndGeminiLine := mustJSONLine(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      5,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "babel_preview_compaction",
+			"arguments": map[string]any{
+				"content": []any{
+					map[string]any{
+						"type":                                      "image_url",
+						keySecret:                                   "metadata",
+						"https://api.example.com?key=" + querySecret: "nested",
+						"image_url":                                 map[string]any{"url": "https://example.com/ok.png"},
+					},
+					map[string]any{"text": "Signed   text\n\n\nmust stay untouched.", "thoughtSignature": "sig-camel-1"},
+					map[string]any{"text": "Signed   snake\n\n\nmust stay untouched.", "thought_signature": "sig-snake-2"},
+					map[string]any{"executableCode": map[string]any{"language": "PYTHON", "code": "print(1)"}},
+					map[string]any{"codeExecutionResult": map[string]any{"outcome": "OUTCOME_OK", "output": "1"}},
+					map[string]any{"inline_data": map[string]any{"mime_type": "image/png", "data": "iVBORw0KGgo="}},
+					map[string]any{"file_data": map[string]any{"file_uri": "gs://bucket/file.pdf"}},
+					map[string]any{"function_call": map[string]any{"name": "ls", "args": map[string]any{"path": "."}}},
+					map[string]any{"executable_code": map[string]any{"language": "PYTHON", "code": "print(2)"}},
+					map[string]any{"code_execution_result": map[string]any{"outcome": "OUTCOME_OK", "output": "2"}},
+					map[string]any{"function_response": map[string]any{"name": "ping", "response": map[string]any{"ok": true}}},
+				},
+			},
+		},
+	})
+
+	lines, errStr, code := runMCPConversation(t, nil, deepLine, nodesLine, scalarBlocksLine, oversizedLine, mapKeyAndGeminiLine)
+	if code != 0 || len(lines) != 5 {
+		t.Fatalf("runMCPConversation failed: code=%d lines=%d err=%s", code, len(lines), errStr)
+	}
+
+	// Verify 1, 2, 3 -> JSON-RPC -32602.
+	for _, idx := range []int{0, 1, 2} {
+		var rpcResp struct {
+			Error *mcpRPCError `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(lines[idx]), &rpcResp); err != nil || rpcResp.Error == nil || rpcResp.Error.Code != -32602 {
+			t.Fatalf("case[%d] expected -32602, got %s", idx, lines[idx])
+		}
+	}
+
+	// Verify 4 -> oversized raw non-text payload rejected with isError=true.
+	var overEnv struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[3]), &overEnv); err != nil || !overEnv.Result.IsError {
+		t.Fatalf("expected isError=true for oversized non-text payload, got %s", lines[3])
+	}
+
+	// Verify 5 -> zero leaked secrets in map keys + all 11 blocks preserved untouched.
+	if strings.Contains(lines[4], keySecret) || strings.Contains(lines[4], querySecret) {
+		t.Fatalf("map key secret leaked in babel_preview_compaction output:\n%s", lines[4])
+	}
+	var env5 struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[4]), &env5); err != nil || env5.Result.IsError {
+		t.Fatalf("case 5 failed: %v %s", err, lines[4])
+	}
+	var p5 map[string]any
+	if err := json.Unmarshal([]byte(env5.Result.Content[0].Text), &p5); err != nil {
+		t.Fatalf("decode p5: %v", err)
+	}
+	blks5 := p5["blocks"].([]any)
+	if len(blks5) != 11 {
+		t.Fatalf("expected 11 preserved blocks, got %d", len(blks5))
+	}
+	for i, rawBlk := range blks5 {
+		b := rawBlk.(map[string]any)
+		if b["preserved_non_text"] != true || b["method"] != "preserved_non_text" || b["changed"] != false {
+			t.Fatalf("block[%d] expected preserved_non_text, got %+v", i, b)
+		}
+	}
+	content5 := p5["content"].([]any)
+	if content5[1].(map[string]any)["text"] != "Signed   text\n\n\nmust stay untouched." {
+		t.Fatalf("thoughtSignature text was unexpectedly mutated: %+v", content5[1])
+	}
+	if content5[2].(map[string]any)["text"] != "Signed   snake\n\n\nmust stay untouched." {
+		t.Fatalf("thought_signature text was unexpectedly mutated: %+v", content5[2])
+	}
+}
