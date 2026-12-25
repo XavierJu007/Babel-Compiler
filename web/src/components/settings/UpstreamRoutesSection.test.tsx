@@ -34,7 +34,9 @@ describe('UpstreamRoutesSection', () => {
 
     fireEvent.click(within(section).getByRole('button', { name: '添加路由' }));
     const editor = within(section).getByTestId('upstream-route-editor');
-    expect(editor).toHaveTextContent('留空透传客户端自带 Key，推荐填 env:VAR，绝不借用编译模型 Key');
+    expect(editor).toHaveTextContent(
+      '留空透传客户端自带 Key；Web 仅保存脱敏明文 Key，如需新建 env:VAR 环境变量引用请使用 CLI（babel route add --api-key env:VAR），绝不借用编译模型 Key',
+    );
 
     // Validation catches missing required fields
     fireEvent.click(within(editor).getByRole('button', { name: '确认路由草稿' }));

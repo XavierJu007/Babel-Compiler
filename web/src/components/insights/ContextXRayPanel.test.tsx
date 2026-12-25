@@ -172,4 +172,96 @@ describe('ContextXRayPanel', () => {
       expect(within(recItems[0]).getByText('已复制')).toBeInTheDocument();
     });
   });
+
+  it('maps all backend X-Ray recommendation categories (file_reread, shell_bloat, cold_passthrough) to Chinese labels without snake_case leakage', () => {
+    const reportWithAllCategories: XRayReport = {
+      ...SAMPLE_REPORT,
+      recommendations: [
+        {
+          id: 'rec-file-reread',
+          severity: 'high',
+          category: 'file_reread',
+          title: '同一源码文件在会话内重复读取 6 次',
+          detail: '开启增量折叠可减少重复文件内容占用。',
+          est_saved_tokens_per_turn: 4200,
+        },
+        {
+          id: 'rec-shell-bloat',
+          severity: 'medium',
+          category: 'shell_bloat',
+          title: '终端测试日志占比过高',
+          detail: '建议启用 epoch 工具输出蒸馏精简历史 shell 日志。',
+          est_saved_tokens_per_turn: 2100,
+        },
+        {
+          id: 'rec-cold-passthrough',
+          severity: 'low',
+          category: 'cold_passthrough',
+          title: '预热工作区提示词消除首轮冷透传',
+          detail: '运行 babel prewarm 提前编译常见系统提示词。',
+          est_saved_tokens_per_turn: 1500,
+          action_command: 'babel prewarm --workspace .',
+        },
+      ],
+    };
+
+    render(
+      <ToastProvider>
+        <ContextXRayPanel report={reportWithAllCategories} rangeLabel="近 24 小时" loading={false} error={null} />
+      </ToastProvider>,
+    );
+
+    const panel = screen.getByTestId('context-xray-panel');
+    fireEvent.click(within(panel).getByRole('tab', { name: /减脂建议/ }));
+
+    const recItems = within(panel).getAllByTestId('xray-rec-item');
+    expect(recItems).toHaveLength(3);
+    expect(recItems[0]).toHaveTextContent('高优先 · 文件重复读取');
+    expect(recItems[0]).not.toHaveTextContent('file_reread');
+    expect(recItems[1]).toHaveTextContent('中优先 · 终端日志膨胀');
+    expect(recItems[1]).not.toHaveTextContent('shell_bloat');
+    expect(recItems[2]).toHaveTextContent('低优先 · 首轮预热优化');
+    expect(recItems[2]).not.toHaveTextContent('cold_passthrough');
+  });
+
+  it('guards mobile 390px MCP and File Hotspots tables with min-w-[540px] and whitespace-nowrap headers/cells', () => {
+    render(
+      <ToastProvider>
+        <ContextXRayPanel report={SAMPLE_REPORT} rangeLabel="近 24 小时" loading={false} error={null} />
+      </ToastProvider>,
+    );
+
+    const panel = screen.getByTestId('context-xray-panel');
+
+    // Tab 1: MCP table
+    const mcpTable = within(panel).getByRole('table');
+    expect(mcpTable.className).toContain('min-w-[540px]');
+    for (const th of within(mcpTable).getAllByRole('columnheader')) {
+      expect(th.className).toContain('whitespace-nowrap');
+    }
+    const mcpCells = within(within(mcpTable).getAllByTestId('xray-mcp-row')[0]).getAllByRole('cell');
+    expect(mcpCells).toHaveLength(5);
+    for (const td of mcpCells) {
+      expect(td.className).toContain('whitespace-nowrap');
+    }
+
+    // Tab 2: File Hotspots table
+    fireEvent.click(within(panel).getByRole('tab', { name: /重复读文件热点/ }));
+    const fileTable = within(panel).getByRole('table');
+    expect(fileTable.className).toContain('min-w-[540px]');
+    for (const th of within(fileTable).getAllByRole('columnheader')) {
+      expect(th.className).toContain('whitespace-nowrap');
+    }
+    const fileCells = within(within(fileTable).getAllByTestId('xray-file-row')[0]).getAllByRole('cell');
+    expect(fileCells).toHaveLength(5);
+    expect(fileCells[0].className).toContain('min-w-[180px]');
+    expect(
+      within(fileCells[0]).getByTitle(
+        'babel-go/internal/compression/very/long/nested/directory/file_read_delta.go',
+      ),
+    ).toBeInTheDocument();
+    for (const td of fileCells.slice(1)) {
+      expect(td.className).toContain('whitespace-nowrap');
+    }
+  });
 });

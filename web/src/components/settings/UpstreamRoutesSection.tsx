@@ -45,7 +45,8 @@ const TEST_PROTOCOL_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'gemini', label: 'gemini' },
 ];
 
-const KEY_POLICY_NOTE = '留空透传客户端自带 Key，推荐填 env:VAR，绝不借用编译模型 Key';
+const KEY_POLICY_NOTE =
+  '留空透传客户端自带 Key；Web 仅保存脱敏明文 Key，如需新建 env:VAR 环境变量引用请使用 CLI（babel route add --api-key env:VAR），绝不借用编译模型 Key';
 
 function generateRouteId(name: string, existingIds: Set<string>): string {
   const slug = name
@@ -137,7 +138,7 @@ function targetKeyPlaceholder(target: UpstreamRouteTargetDraft): string {
       : target.apiKeyMasked || '***';
     return `已保存 (${hint})，留空保持不变`;
   }
-  return '留空透传客户端 Key，或填 env:VAR_NAME';
+  return '留空透传客户端 Key，或输入独立明文 Key';
 }
 
 export default function UpstreamRoutesSection({
