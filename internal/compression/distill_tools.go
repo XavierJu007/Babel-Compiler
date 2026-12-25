@@ -1043,7 +1043,29 @@ func isCargoTestPassLine(line string) bool {
 		return false
 	}
 	mid := t[len("test ") : len(t)-len(" ... ok")]
-	return mid != "" && !strings.ContainsAny(mid, " \t")
+	if mid == "" || strings.ContainsRune(mid, '\t') {
+		return false
+	}
+	if !strings.ContainsRune(mid, ' ') {
+		return true
+	}
+	// Cargo doctest pass format: "<path> - <symbol> (line <N>)" (optionally followed by " - compile" etc.).
+	dashIdx := strings.Index(mid, " - ")
+	if dashIdx <= 0 || strings.ContainsRune(mid[:dashIdx], ' ') {
+		return false
+	}
+	rest := mid[dashIdx+len(" - "):]
+	lineIdx := strings.LastIndex(rest, "(line ")
+	if lineIdx <= 0 {
+		return false
+	}
+	afterLine := rest[lineIdx+len("(line "):]
+	closeIdx := strings.IndexByte(afterLine, ')')
+	if closeIdx <= 0 || !isAllASCIIDigits(afterLine[:closeIdx]) {
+		return false
+	}
+	tail := strings.TrimSpace(afterLine[closeIdx+1:])
+	return tail == "" || strings.HasPrefix(tail, "- ")
 }
 
 func parseJestVitestPassLineEx(line string) (indent string, isFileSummary bool, testCases int, ok bool) {
@@ -2967,6 +2989,8 @@ func looksLikeBuildKitOrInfraPlan(cleaned string) bool {
 	classicSteps := 0
 	tfProgress := 0
 	pulumiUnchanged := 0
+	gradleFoldable := 0
+	mavenFoldable := 0
 	pos := 0
 	for pos <= len(cleaned) {
 		rel := strings.IndexByte(cleaned[pos:], '\n')
@@ -2993,6 +3017,16 @@ func looksLikeBuildKitOrInfraPlan(cleaned string) bool {
 		} else if isPulumiUnchangedLine(line) {
 			pulumiUnchanged++
 			if pulumiUnchanged >= 6 {
+				return true
+			}
+		} else if isGradleFoldableTaskLine(line) {
+			gradleFoldable++
+			if gradleFoldable >= 4 {
+				return true
+			}
+		} else if isMavenFoldableInfoLine(line) {
+			mavenFoldable++
+			if mavenFoldable >= 4 {
 				return true
 			}
 		}
@@ -3213,6 +3247,54 @@ func distillBuildKitAndInfraLines(lines []string) (out []string, folded int, lab
 				folded += j - i - 2
 				if label == "" {
 					label = "Pulumi"
+				}
+				i = j
+				continue
+			}
+			if infraOut != nil {
+				infraOut = append(infraOut, cur[i:j]...)
+			}
+			i = j
+			continue
+		}
+		if isGradleFoldableTaskLine(cur[i]) {
+			j := i + 1
+			for j < len(cur) && isGradleFoldableTaskLine(cur[j]) {
+				j++
+			}
+			if j-i >= 4 {
+				if infraOut == nil {
+					infraOut = make([]string, 0, len(cur))
+					infraOut = append(infraOut, cur[:i]...)
+				}
+				infraOut = append(infraOut, cur[i], fmt.Sprintf("... [Babel folded %d Gradle up-to-date/cached tasks (%d total)] ...", j-i-2, j-i), cur[j-1])
+				folded += j - i - 2
+				if label == "" {
+					label = "Gradle"
+				}
+				i = j
+				continue
+			}
+			if infraOut != nil {
+				infraOut = append(infraOut, cur[i:j]...)
+			}
+			i = j
+			continue
+		}
+		if isMavenFoldableInfoLine(cur[i]) {
+			j := i + 1
+			for j < len(cur) && isMavenFoldableInfoLine(cur[j]) {
+				j++
+			}
+			if j-i >= 4 {
+				if infraOut == nil {
+					infraOut = make([]string, 0, len(cur))
+					infraOut = append(infraOut, cur[:i]...)
+				}
+				infraOut = append(infraOut, cur[i], fmt.Sprintf("... [Babel folded %d Maven download/plugin steps (%d total)] ...", j-i-2, j-i), cur[j-1])
+				folded += j - i - 2
+				if label == "" {
+					label = "Maven"
 				}
 				i = j
 				continue
@@ -3471,4 +3553,400 @@ func foldOversizedBase64DataURIs(text string) (folded string, count int, omitted
 	}
 	b.WriteString(text[last:])
 	return b.String(), count, omittedChars
+}
+
+func isGradleFoldableTaskLine(line string) bool {
+	t := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+	if !strings.HasPrefix(t, "> Task :") {
+		return false
+	}
+	return strings.HasSuffix(t, " UP-TO-DATE") ||
+		strings.HasSuffix(t, " FROM-CACHE") ||
+		strings.HasSuffix(t, " NO-SOURCE")
+}
+
+func isMavenFoldableInfoLine(line string) bool {
+	t := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+	if !strings.HasPrefix(t, "[INFO] ") {
+		return false
+	}
+	return strings.HasPrefix(t, "[INFO] Downloading from ") ||
+		strings.HasPrefix(t, "[INFO] Downloaded from ") ||
+		(strings.HasPrefix(t, "[INFO] --- ") && strings.HasSuffix(t, " ---"))
+}
+
+func looksLikeK8sOutput(cleaned string) bool {
+	if !strings.Contains(cleaned, "\n") {
+		return false
+	}
+	return strings.Contains(cleaned, "managedFields:") ||
+		strings.Contains(cleaned, "kubectl.kubernetes.io/last-applied-configuration:") ||
+		(strings.Contains(cleaned, "Events:") && strings.Contains(cleaned, "Normal"))
+}
+
+func isK8sNormalEventLine(line string) bool {
+	t := strings.TrimSuffix(line, "\r")
+	if len(t) == 0 || (t[0] != ' ' && t[0] != '\t') {
+		return false
+	}
+	trimmed := strings.TrimSpace(t)
+	if !strings.HasPrefix(trimmed, "Normal") || len(trimmed) <= len("Normal")+2 {
+		return false
+	}
+	after := trimmed[len("Normal"):]
+	return strings.HasPrefix(after, "  ") || strings.HasPrefix(after, "\t")
+}
+
+func distillK8sLines(lines []string) ([]string, int) {
+	if len(lines) < 4 {
+		return lines, 0
+	}
+	var out []string
+	folded := 0
+	for i := 0; i < len(lines); {
+		raw := strings.TrimSuffix(lines[i], "\r")
+		trimmed := strings.TrimSpace(raw)
+
+		// Fold metadata.managedFields block in K8s YAML.
+		if trimmed == "managedFields:" {
+			baseIndent := leadingIndentCols(raw)
+			j := i + 1
+			for j < len(lines) {
+				nxt := strings.TrimSuffix(lines[j], "\r")
+				if strings.TrimSpace(nxt) != "" && leadingIndentCols(nxt) <= baseIndent {
+					break
+				}
+				j++
+			}
+			for j > i+1 && strings.TrimSpace(lines[j-1]) == "" {
+				j--
+			}
+			if j-i >= 3 {
+				if out == nil {
+					out = make([]string, 0, len(lines))
+					out = append(out, lines[:i]...)
+				}
+				indent := raw[:len(raw)-len(strings.TrimLeft(raw, " \t"))]
+				out = append(out, fmt.Sprintf("%smanagedFields: ... [Babel folded %d managedFields lines] ...", indent, j-i-1))
+				folded += j - i - 1
+				i = j
+				continue
+			}
+		}
+
+		// Fold kubectl.kubernetes.io/last-applied-configuration JSON blobs (multi-line YAML or single-line).
+		if idx := strings.Index(raw, "kubectl.kubernetes.io/last-applied-configuration:"); idx >= 0 {
+			after := strings.TrimSpace(raw[idx+len("kubectl.kubernetes.io/last-applied-configuration:"):])
+			if after == "|" || after == "|-" || after == ">" || after == ">-" {
+				baseIndent := leadingIndentCols(raw)
+				j := i + 1
+				for j < len(lines) {
+					nxt := strings.TrimSuffix(lines[j], "\r")
+					if strings.TrimSpace(nxt) != "" && leadingIndentCols(nxt) <= baseIndent {
+						break
+					}
+					j++
+				}
+				for j > i+1 && strings.TrimSpace(lines[j-1]) == "" {
+					j--
+				}
+				if j-i >= 2 {
+					if out == nil {
+						out = make([]string, 0, len(lines))
+						out = append(out, lines[:i]...)
+					}
+					prefix := raw[:idx+len("kubectl.kubernetes.io/last-applied-configuration:")]
+					out = append(out, prefix+" [Babel folded last-applied-configuration]")
+					folded += j - i - 1
+					i = j
+					continue
+				}
+			} else if len(after) >= 100 && strings.Contains(after, "{") && !strings.Contains(after, "[Babel folded") {
+				if out == nil {
+					out = make([]string, 0, len(lines))
+					out = append(out, lines[:i]...)
+				}
+				prefix := raw[:idx+len("kubectl.kubernetes.io/last-applied-configuration:")]
+				out = append(out, fmt.Sprintf("%s [Babel folded last-applied-configuration (%d chars)]", prefix, len(after)))
+				folded++
+				i++
+				continue
+			}
+		}
+
+		// Fold >= 3 consecutive Normal rows in kubectl describe Events while keeping Warning rows.
+		if isK8sNormalEventLine(lines[i]) {
+			j := i + 1
+			for j < len(lines) && isK8sNormalEventLine(lines[j]) {
+				j++
+			}
+			if j-i >= 3 {
+				if out == nil {
+					out = make([]string, 0, len(lines))
+					out = append(out, lines[:i]...)
+				}
+				indent := raw[:len(raw)-len(strings.TrimLeft(raw, " \t"))]
+				out = append(out, lines[i], fmt.Sprintf("%s... [Babel folded %d Normal events (%d total)] ...", indent, j-i-2, j-i), lines[j-1])
+				folded += j - i - 2
+				i = j
+				continue
+			}
+			if out != nil {
+				out = append(out, lines[i:j]...)
+			}
+			i = j
+			continue
+		}
+
+		if out != nil {
+			out = append(out, lines[i])
+		}
+		i++
+	}
+	if out == nil {
+		return lines, 0
+	}
+	return out, folded
+}
+
+func isHTTPStatusOrRequestStart(line string) bool {
+	t := strings.TrimSuffix(line, "\r")
+	if strings.HasPrefix(t, "< ") {
+		t = t[2:]
+	}
+	if strings.HasPrefix(t, "HTTP/1.") || strings.HasPrefix(t, "HTTP/2") || strings.HasPrefix(t, "HTTP/3") {
+		return true
+	}
+	if strings.HasPrefix(line, "> ") {
+		rest := t[2:]
+		for _, m := range []string{"GET ", "POST ", "PUT ", "PATCH ", "DELETE ", "HEAD ", "OPTIONS "} {
+			if strings.HasPrefix(rest, m) && strings.Contains(rest, " HTTP/") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseHTTPDumpHeaderLine(line string) (prefix, origKey, lowerKey, val string, ok bool) {
+	t := strings.TrimSuffix(line, "\r")
+	switch {
+	case strings.HasPrefix(t, "< "):
+		prefix = "< "
+		t = t[2:]
+	case strings.HasPrefix(t, "> "):
+		prefix = "> "
+		t = t[2:]
+	}
+	if t == "" || t[0] == ' ' || t[0] == '\t' || t[0] == '{' || t[0] == '[' {
+		return "", "", "", "", false
+	}
+	colon := strings.IndexByte(t, ':')
+	if colon <= 0 {
+		return "", "", "", "", false
+	}
+	origKey = t[:colon]
+	for i := 0; i < len(origKey); i++ {
+		c := origKey[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return "", "", "", "", false
+		}
+	}
+	return prefix, origKey, strings.ToLower(origKey), t[colon+1:], true
+}
+
+func isVerboseFoldableHTTPHeader(prefix, lowerKey string) bool {
+	if strings.HasPrefix(lowerKey, "x-ratelimit-") || strings.HasPrefix(lowerKey, "x-github-") {
+		return true
+	}
+	if lowerKey == "content-security-policy" || lowerKey == "content-security-policy-report-only" || lowerKey == "strict-transport-security" {
+		return true
+	}
+	return prefix == "> " && lowerKey == "user-agent"
+}
+
+func looksLikeHTTPDumpLines(lines []string) bool {
+	for i := 0; i < len(lines); i++ {
+		if !isHTTPStatusOrRequestStart(lines[i]) {
+			continue
+		}
+		hdrs := 0
+		for j := i + 1; j < len(lines) && j < i+40; j++ {
+			t := strings.TrimSpace(strings.TrimSuffix(lines[j], "\r"))
+			if t == "" || t == "<" || t == ">" {
+				break
+			}
+			if _, _, _, _, ok := parseHTTPDumpHeaderLine(lines[j]); ok {
+				hdrs++
+				if hdrs >= 3 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func distillHTTPDumpLines(lines []string) ([]string, int) {
+	if len(lines) < 4 {
+		return lines, 0
+	}
+	var out []string
+	folded := 0
+	for i := 0; i < len(lines); {
+		if !isHTTPStatusOrRequestStart(lines[i]) {
+			if out != nil {
+				out = append(out, lines[i])
+			}
+			i++
+			continue
+		}
+		if out != nil {
+			out = append(out, lines[i])
+		}
+		j := i + 1
+		for j < len(lines) {
+			t := strings.TrimSuffix(lines[j], "\r")
+			trimmed := strings.TrimSpace(t)
+			if trimmed == "" || trimmed == "<" || trimmed == ">" {
+				break
+			}
+			if isHTTPStatusOrRequestStart(t) {
+				if out != nil {
+					out = append(out, lines[j])
+				}
+				j++
+				continue
+			}
+			if strings.HasPrefix(t, "* ") || strings.HasPrefix(t, "{ ") || strings.HasPrefix(t, "} ") {
+				if out != nil {
+					out = append(out, lines[j])
+				}
+				j++
+				continue
+			}
+			prefix, origKey, lowerKey, val, ok := parseHTTPDumpHeaderLine(lines[j])
+			if !ok {
+				break
+			}
+			if isVerboseFoldableHTTPHeader(prefix, lowerKey) {
+				k := j + 1
+				for k < len(lines) {
+					p2, _, lk2, _, ok2 := parseHTTPDumpHeaderLine(lines[k])
+					if !ok2 || p2 != prefix || !isVerboseFoldableHTTPHeader(p2, lk2) {
+						break
+					}
+					k++
+				}
+				if k-j >= 2 {
+					if out == nil {
+						out = make([]string, 0, len(lines))
+						out = append(out, lines[:j]...)
+					}
+					out = append(out, fmt.Sprintf("%s... [Babel folded %d verbose HTTP headers] ...", prefix, k-j))
+					folded += k - j
+					j = k
+					continue
+				}
+				if len(val) > 100 && !strings.Contains(val, "[Babel folded") {
+					if out == nil {
+						out = make([]string, 0, len(lines))
+						out = append(out, lines[:j]...)
+					}
+					out = append(out, fmt.Sprintf("%s%s: [Babel folded %d chars]", prefix, origKey, len(strings.TrimSpace(val))))
+					folded++
+					j++
+					continue
+				}
+			} else if lowerKey == "set-cookie" {
+				if semi := strings.IndexByte(val, ';'); semi > 0 && len(val)-semi > 24 && !strings.Contains(val[semi:], "[attributes folded]") {
+					if out == nil {
+						out = make([]string, 0, len(lines))
+						out = append(out, lines[:j]...)
+					}
+					out = append(out, prefix+origKey+":"+val[:semi]+"; ... [attributes folded]")
+					folded++
+					j++
+					continue
+				}
+			}
+			if out != nil {
+				out = append(out, lines[j])
+			}
+			j++
+		}
+		i = j
+	}
+	if out == nil {
+		return lines, 0
+	}
+	return out, folded
+}
+
+func isBundlerAssetTableLine(line string) bool {
+	t := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+	if t == "" {
+		return false
+	}
+	if strings.Contains(t, "│ gzip:") || strings.Contains(t, "| gzip:") {
+		return strings.Contains(t, "dist/") || strings.Contains(t, "assets/") ||
+			strings.Contains(t, ".js") || strings.Contains(t, ".css") || strings.Contains(t, ".html")
+	}
+	if (strings.HasPrefix(t, "┌ ") || strings.HasPrefix(t, "├ ") || strings.HasPrefix(t, "└ ")) &&
+		(strings.HasSuffix(t, " kB") || strings.HasSuffix(t, " B") || strings.HasSuffix(t, " MB")) {
+		return true
+	}
+	return false
+}
+
+func looksLikeBundlerTableLines(lines []string) bool {
+	cnt := 0
+	for _, ln := range lines {
+		if isBundlerAssetTableLine(ln) {
+			cnt++
+			if cnt >= 4 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func distillBundlerTableLines(lines []string) ([]string, int) {
+	if len(lines) < 4 {
+		return lines, 0
+	}
+	var out []string
+	folded := 0
+	for i := 0; i < len(lines); {
+		if !isBundlerAssetTableLine(lines[i]) {
+			if out != nil {
+				out = append(out, lines[i])
+			}
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(lines) && isBundlerAssetTableLine(lines[j]) {
+			j++
+		}
+		if j-i >= 4 {
+			if out == nil {
+				out = make([]string, 0, len(lines))
+				out = append(out, lines[:i]...)
+			}
+			out = append(out, lines[i], fmt.Sprintf("... [Babel folded %d bundler asset/route lines (%d total)] ...", j-i-2, j-i), lines[j-1])
+			folded += j - i - 2
+			i = j
+			continue
+		}
+		if out != nil {
+			out = append(out, lines[i:j]...)
+		}
+		i = j
+	}
+	if out == nil {
+		return lines, 0
+	}
+	return out, folded
 }

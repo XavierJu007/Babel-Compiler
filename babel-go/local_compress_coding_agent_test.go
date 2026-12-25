@@ -1716,3 +1716,99 @@ func TestDistillOversizedBase64DataURIsAndSourceMaps(t *testing.T) {
 		t.Fatalf("expected git diff with oversized base64 URI to fold blob cleanly: changed=%v %d->%d\n%s", dChanged, dOrig, dComp, dOut)
 	}
 }
+
+func TestW54DistillNewToolsCodingAgentIdempotence(t *testing.T) {
+	var cargoSB strings.Builder
+	cargoSB.WriteString("   Doc-tests my_crate\n\nrunning 46 tests\n")
+	for i := 1; i <= 45; i++ {
+		fmt.Fprintf(&cargoSB, "test src/modules/handler_%02d.rs - process_request_%02d (line %d) ... ok\n", i, i, i*10)
+	}
+	cargoSB.WriteString("test src/lib.rs - broken_fn (line 60) ... FAILED\n")
+	cargoSB.WriteString("test result: FAILED. 45 passed; 1 failed; 0 ignored\n")
+
+	var gradleSB strings.Builder
+	for i := 1; i <= 45; i++ {
+		fmt.Fprintf(&gradleSB, "> Task :service-module-%02d:compileJava UP-TO-DATE\n", i)
+	}
+	gradleSB.WriteString("> Task :app:test FAILED\nFAILURE: Build failed with an exception.\nBUILD FAILED in 5s\n")
+
+	var k8sSB strings.Builder
+	k8sSB.WriteString("Name: pod-1\n")
+	k8sSB.WriteString("Annotations: kubectl.kubernetes.io/last-applied-configuration: {\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"pod-1\",\"namespace\":\"default\",\"labels\":{\"app\":\"web\",\"tier\":\"backend\"}},\"spec\":{\"containers\":[{\"name\":\"web\",\"image\":\"nginx:1.25\"}]}}\n")
+	k8sSB.WriteString("Containers:\n  app:\n    Image: nginx:1.25\n    State: Waiting\n    Restart Count: 2\nConditions:\n  Ready False\nEvents:\n")
+	for i := 1; i <= 30; i++ {
+		fmt.Fprintf(&k8sSB, "  Normal   Pulled     %dm  kubelet            Successfully pulled image \"nginx:1.25\" on worker-node-%02d\n", i, i)
+	}
+	k8sSB.WriteString("  Warning  BackOff    1m  kubelet            Back-off restarting failed container\n")
+
+	var httpSB strings.Builder
+	httpSB.WriteString("> GET /repos/org/repo/issues HTTP/2\n> User-Agent: curl/8.4.0\n< HTTP/2 429 \n")
+	for i := 1; i <= 20; i++ {
+		fmt.Fprintf(&httpSB, "< x-github-meta-%02d: verbose-header-value-for-testing-compression-%02d-abcdef0123456789\n", i, i)
+	}
+	httpSB.WriteString("< x-ratelimit-limit: 5000\n< x-ratelimit-remaining: 0\n")
+	httpSB.WriteString("< content-security-policy: default-src 'none'; img-src *; script-src 'none'; style-src 'none'; connect-src 'none'; frame-ancestors 'none'\n")
+	httpSB.WriteString("< strict-transport-security: max-age=31536000; includeSubDomains; preload\n")
+	httpSB.WriteString("< set-cookie: sess=xyz; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly; Secure; SameSite=Lax\n")
+	httpSB.WriteString("< retry-after: 30\n< x-request-id: req-1\n<\n{\"error\":\"rate_limited\"}\n")
+
+	var tscViteSB strings.Builder
+	tscViteSB.WriteString("dist/index.html                0.45 kB │ gzip:  0.29 kB\n")
+	for i := 1; i <= 35; i++ {
+		fmt.Fprintf(&tscViteSB, "dist/assets/chunk-%02d-12345678.js     %d.34 kB │ gzip:  %d.56 kB\n", i, 10+i, 3+i)
+	}
+	tscViteSB.WriteString("src/index.ts(10,5): error TS2322: Type 'X' is not assignable to type 'Y'.\n")
+	tscViteSB.WriteString("  Type 'X' is not assignable to type 'Y'.\n")
+	tscViteSB.WriteString("    Types of property 'a' are incompatible.\n")
+	tscViteSB.WriteString("      Type 'A1' is not assignable to type 'A2'.\n")
+	tscViteSB.WriteString("        Type 'number' is not assignable to type 'boolean'.\n")
+
+	samples := []struct {
+		name string
+		raw  string
+		want []string
+	}{
+		{
+			name: "cargo_doctest",
+			raw:  cargoSB.String(),
+			want: []string{"folded 43 passing cargo tests (45 total)", "test src/lib.rs - broken_fn (line 60) ... FAILED"},
+		},
+		{
+			name: "gradle",
+			raw:  gradleSB.String(),
+			want: []string{"Gradle up-to-date/cached tasks", "> Task :app:test FAILED", "FAILURE: Build failed"},
+		},
+		{
+			name: "kubectl_describe",
+			raw:  k8sSB.String(),
+			want: []string{"Babel folded last-applied-configuration", "Babel folded 28 Normal events (30 total)", "Warning  BackOff", "Ready False", "Image: nginx:1.25"},
+		},
+		{
+			name: "http_dump",
+			raw:  httpSB.String(),
+			want: []string{"verbose HTTP headers", "[attributes folded]", "< retry-after: 30", "< x-request-id: req-1", "{\"error\":\"rate_limited\"}"},
+		},
+		{
+			name: "tsc_vite",
+			raw:  tscViteSB.String(),
+			want: []string{"bundler asset/route lines", "nested type-assignability lines", "error TS2322", "Type 'number' is not assignable to type 'boolean'."},
+		},
+	}
+
+	for _, tc := range samples {
+		t.Run(tc.name, func(t *testing.T) {
+			out, orig, comp, changed := distillToolResultDeterministic(tc.raw, "o200k_base", "epoch")
+			if !changed || comp >= orig {
+				t.Fatalf("%s: expected reduction: changed=%v %d->%d", tc.name, changed, orig, comp)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(out, w) {
+					t.Fatalf("%s: missing %q in:\n%s", tc.name, w, out)
+				}
+			}
+			if out2, _, _, ch2 := distillToolResultDeterministic(out, "o200k_base", "epoch"); ch2 || out2 != out {
+				t.Fatalf("%s: distill(distill(x)) not idempotent: ch2=%v", tc.name, ch2)
+			}
+		})
+	}
+}

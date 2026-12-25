@@ -106,7 +106,7 @@ func TestRunnerDefaultsToOfflineEmbeddedCases(t *testing.T) {
 	if code != 0 || stderr != "" || summary["operation"] != "offline_structure_check" || calls.Load() != 0 {
 		t.Fatalf("unexpected offline behavior: %d %v %s", code, summary, stderr)
 	}
-	for key, want := range map[string]int64{"cases": 36, "invalid_candidates": 72, "network_requests": 0} {
+	for key, want := range map[string]int64{"cases": 38, "invalid_candidates": 76, "network_requests": 0} {
 		if n, ok := integer(summary[key]); !ok || n != want {
 			t.Fatalf("%s=%v", key, summary[key])
 		}

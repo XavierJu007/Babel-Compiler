@@ -2336,7 +2336,7 @@ func foldCompilerDiagsAndRepeats(lines []string) ([]string, int) {
 		sigBuf = append(sigBuf, '|')
 		sigBuf = append(sigBuf, msg...)
 		end := i + 1
-		for end < len(lines) && end < i+3 {
+		for end < len(lines) && end < i+32 {
 			nxt := lines[end]
 			if !strings.HasPrefix(nxt, "  ") || isJSStackFrameLine(nxt) {
 				break
@@ -2344,8 +2344,10 @@ func foldCompilerDiagsAndRepeats(lines []string) ([]string, int) {
 			if _, _, _, _, isNextDiag := parseCompilerDiagLine(nxt); isNextDiag {
 				break
 			}
-			sigBuf = append(sigBuf, '\n')
-			sigBuf = append(sigBuf, nxt...)
+			if end < i+3 {
+				sigBuf = append(sigBuf, '\n')
+				sigBuf = append(sigBuf, nxt...)
+			}
 			end++
 		}
 		gid, exists := sigToGroup[string(sigBuf)]
@@ -2379,9 +2381,9 @@ func foldCompilerDiagsAndRepeats(lines []string) ([]string, int) {
 			grp := groups[ent.groupID]
 			if len(grp) >= 3 {
 				if grp[0] == diagCursor {
-					for k := ent.startIdx; k < ent.endIdx; k++ {
-						out = append(out, lines[k])
-					}
+					var treeFolded int
+					out, treeFolded = appendDiagLinesFoldingDeepTree(out, lines, ent.startIdx, ent.endIdx)
+					folded += treeFolded
 					locs := make([]string, 0, len(grp)-1)
 					for _, gIdx := range grp[1:] {
 						locs = append(locs, diags[gIdx].lineCol)
@@ -2397,9 +2399,9 @@ func foldCompilerDiagsAndRepeats(lines []string) ([]string, int) {
 				i = ent.endIdx
 				continue
 			}
-			for k := ent.startIdx; k < ent.endIdx; k++ {
-				out = append(out, lines[k])
-			}
+			var treeFolded int
+			out, treeFolded = appendDiagLinesFoldingDeepTree(out, lines, ent.startIdx, ent.endIdx)
+			folded += treeFolded
 			diagCursor++
 			i = ent.endIdx
 			continue
@@ -2475,7 +2477,7 @@ func foldCompilerDiagsAndRepeats(lines []string) ([]string, int) {
 
 		// Fold consecutive parameterized passing/info lines (>= 4 consecutive lines sharing normalized template)
 		t := strings.TrimSpace(lines[i])
-		if t != "" && (strings.HasPrefix(t, "✓ ") || strings.HasPrefix(t, "--- PASS: ") || isFoldableRepeatedLogLine(t)) {
+		if t != "" && (strings.HasPrefix(t, "✓ ") || strings.HasPrefix(t, "--- PASS: ") || strings.HasPrefix(t, "⚠ ") || strings.HasPrefix(t, "(!) ") || isFoldableRepeatedLogLine(t)) {
 			tmpl := normalizeLogSignatureText(t)
 			j := i + 1
 			for j < len(lines) {
@@ -2496,6 +2498,20 @@ func foldCompilerDiagsAndRepeats(lines []string) ([]string, int) {
 		out = append(out, lines[i])
 		i++
 	}
+	return out, folded
+}
+
+func appendDiagLinesFoldingDeepTree(out, lines []string, start, end int) ([]string, int) {
+	if end-start <= 4 {
+		return append(out, lines[start:end]...), 0
+	}
+	folded := end - start - 3
+	out = append(out,
+		lines[start],
+		lines[start+1],
+		fmt.Sprintf("    ... [Babel folded %d nested type-assignability lines] ...", folded),
+		lines[end-1],
+	)
 	return out, folded
 }
 
@@ -2573,12 +2589,37 @@ func distillLogOutputDeterministic(cleaned string, origRunes int) string {
 		totalFolded += blockFolded
 	}
 
+	// Pass 2f: kubectl describe / K8s YAML folding (managedFields, last-applied-configuration, Normal events).
+	specializedFolded := 0
+	if looksLikeK8sOutput(cleaned) {
+		var k8sFolded int
+		cur, k8sFolded = distillK8sLines(cur)
+		totalFolded += k8sFolded
+		specializedFolded += k8sFolded
+	}
+
+	// Pass 2g: gh / curl -i / curl -v HTTP dump verbose header folding.
+	if looksLikeHTTPDumpLines(cur) {
+		var httpFolded int
+		cur, httpFolded = distillHTTPDumpLines(cur)
+		totalFolded += httpFolded
+		specializedFolded += httpFolded
+	}
+
+	// Pass 2h: Vite/Next/Rollup asset & route build table folding.
+	if looksLikeBundlerTableLines(cur) {
+		var bundlerFolded int
+		cur, bundlerFolded = distillBundlerTableLines(cur)
+		totalFolded += bundlerFolded
+		specializedFolded += bundlerFolded
+	}
+
 	// Pass 3: Compiler diagnostic deduplication & repeated warning/retry/test folding.
 	var diagFolded int
 	cur, diagFolded = foldCompilerDiagsAndRepeats(cur)
 	totalFolded += diagFolded
 
-	if totalFolded > 0 && len(cur) < 55 {
+	if totalFolded > 0 && (len(cur) < 55 || (specializedFolded > 0 && len(cur) < 120)) {
 		header := fmt.Sprintf("[Babel 历史工具输出蒸馏：原 %d 行 / %d 字，已结构化折叠 %d 处重复诊断与栈帧]", len(lines), origRunes, totalFolded)
 		return header + "\n" + strings.Join(cur, "\n")
 	}

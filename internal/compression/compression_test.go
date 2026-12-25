@@ -969,3 +969,248 @@ func TestS9SplitLinesIntoExactParity(t *testing.T) {
 		scratch = got[:0]
 	}
 }
+
+func TestW54DistillNewToolsAndIdempotence(t *testing.T) {
+	assertIdempotent := func(t *testing.T, name, out string) {
+		t.Helper()
+		if out2, _, _, ch2 := DistillToolResultWithOptions(out, nil, DistillOptions{Mode: "epoch", MinRunes: -1}); ch2 || out2 != out {
+			t.Fatalf("%s: distill(distill(x)) not idempotent: ch2=%v\n%s", name, ch2, out2)
+		}
+	}
+
+	t.Run("cargo_doctest_pass_folding", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("   Doc-tests my_crate\n\nrunning 7 tests\n")
+		for i := 1; i <= 6; i++ {
+			fmt.Fprintf(&sb, "test src/lib.rs - fn_%02d (line %d) ... ok\n", i, i*10)
+		}
+		sb.WriteString("test src/parser.rs - parse_expr (line 99) ... FAILED\n\n")
+		sb.WriteString("failures:\n---- src/parser.rs - parse_expr (line 99) stdout ----\nassertion failed: left == right\n\n")
+		sb.WriteString("test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s\n")
+		out, origTok, compTok, changed, distilled := DistillToolOutput(sb.String(), nil, nil)
+		if !changed || !distilled || compTok >= origTok {
+			t.Fatalf("expected cargo doctest distillation: changed=%v distilled=%v %d->%d", changed, distilled, origTok, compTok)
+		}
+		for _, want := range []string{
+			"folded 4 passing cargo tests (6 total)",
+			"test src/parser.rs - parse_expr (line 99) ... FAILED",
+			"test result: FAILED. 6 passed; 1 failed",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("cargo doctest output missing %q:\n%s", want, out)
+			}
+		}
+		assertIdempotent(t, "cargo_doctest", out)
+	})
+
+	t.Run("gradle_and_maven_folding", func(t *testing.T) {
+		gradle := strings.Join([]string{
+			"> Task :core:compileJava UP-TO-DATE",
+			"> Task :core:processResources NO-SOURCE",
+			"> Task :core:classes UP-TO-DATE",
+			"> Task :api:compileJava FROM-CACHE",
+			"> Task :api:processResources UP-TO-DATE",
+			"> Task :api:classes UP-TO-DATE",
+			"> Task :worker:compileJava UP-TO-DATE",
+			"> Task :worker:processResources NO-SOURCE",
+			"> Task :worker:classes UP-TO-DATE",
+			"> Task :common:compileJava FROM-CACHE",
+			"> Task :app:test FAILED",
+			"FAILURE: Build failed with an exception.",
+			"* What went wrong: Execution failed for task ':app:test'.",
+			"BUILD FAILED in 8s",
+		}, "\n")
+		gOut, gOrig, gComp, gCh, gDist := DistillToolOutput(gradle, nil, nil)
+		if !gCh || !gDist || gComp >= gOrig {
+			t.Fatalf("expected Gradle distillation: ch=%v dist=%v %d->%d", gCh, gDist, gOrig, gComp)
+		}
+		for _, want := range []string{"Gradle up-to-date/cached tasks", "> Task :app:test FAILED", "FAILURE: Build failed", "BUILD FAILED in 8s"} {
+			if !strings.Contains(gOut, want) {
+				t.Fatalf("Gradle output missing %q:\n%s", want, gOut)
+			}
+		}
+		assertIdempotent(t, "gradle", gOut)
+
+		maven := strings.Join([]string{
+			"[INFO] Scanning for projects...",
+			"[INFO] Downloading from central: https://repo.maven.apache.org/maven2/org/example/a/1.0/a-1.0.pom",
+			"[INFO] Downloaded from central: https://repo.maven.apache.org/maven2/org/example/a/1.0/a-1.0.pom (2.1 kB at 45 kB/s)",
+			"[INFO] Downloading from central: https://repo.maven.apache.org/maven2/org/example/b/2.0/b-2.0.jar",
+			"[INFO] Downloaded from central: https://repo.maven.apache.org/maven2/org/example/b/2.0/b-2.0.jar (18 kB at 120 kB/s)",
+			"[INFO] --- maven-resources-plugin:3.3.1:resources (default-resources) @ my-service ---",
+			"[INFO] --- maven-compiler-plugin:3.11.0:compile (default-compile) @ my-service ---",
+			"[ERROR] /workspace/src/Main.java:[14,5] cannot find symbol",
+			"[INFO] BUILD FAILURE",
+		}, "\n")
+		mOut, mOrig, mComp, mCh, mDist := DistillToolOutput(maven, nil, nil)
+		if !mCh || !mDist || mComp >= mOrig {
+			t.Fatalf("expected Maven distillation: ch=%v dist=%v %d->%d", mCh, mDist, mOrig, mComp)
+		}
+		for _, want := range []string{"Maven download/plugin steps", "[ERROR] /workspace/src/Main.java", "[INFO] BUILD FAILURE"} {
+			if !strings.Contains(mOut, want) {
+				t.Fatalf("Maven output missing %q:\n%s", want, mOut)
+			}
+		}
+		assertIdempotent(t, "maven", mOut)
+	})
+
+	t.Run("kubectl_describe_and_yaml_folding", func(t *testing.T) {
+		k8sDescribe := strings.Join([]string{
+			"Name:             web-api-7f9b8c",
+			"Namespace:        prod",
+			"Annotations:      kubectl.kubernetes.io/last-applied-configuration: {\"apiVersion\":\"apps/v1\",\"kind\":\"Deployment\",\"metadata\":{\"name\":\"web-api\",\"namespace\":\"prod\"},\"spec\":{\"replicas\":3}}",
+			"Containers:",
+			"  web:",
+			"    Image:          ghcr.io/org/web-api:v1.4.2",
+			"    State:          Waiting",
+			"      Reason:       CrashLoopBackOff",
+			"    Restart Count:  4",
+			"Conditions:",
+			"  Type              Status",
+			"  Initialized       True",
+			"  Ready             False",
+			"Events:",
+			"  Type     Reason     Age   From               Message",
+			"  ----     ------     ---   ----               -------",
+			"  Normal   Scheduled  5m    default-scheduler  Successfully assigned prod/web-api-7f9b8c to node-1",
+			"  Normal   Pulling    5m    kubelet            Pulling image ghcr.io/org/web-api:v1.4.2",
+			"  Normal   Pulled     5m    kubelet            Successfully pulled image ghcr.io/org/web-api:v1.4.2",
+			"  Normal   Created    5m    kubelet            Created container web",
+			"  Normal   Started    5m    kubelet            Started container web",
+			"  Warning  BackOff    2m    kubelet            Back-off restarting failed container web",
+		}, "\n")
+		kOut, kOrig, kComp, kCh, kDist := DistillToolOutput(k8sDescribe, nil, nil)
+		if !kCh || !kDist || kComp >= kOrig {
+			t.Fatalf("expected kubectl describe distillation: ch=%v dist=%v %d->%d", kCh, kDist, kOrig, kComp)
+		}
+		for _, want := range []string{
+			"Babel folded last-applied-configuration",
+			"Babel folded 3 Normal events (5 total)",
+			"Image:          ghcr.io/org/web-api:v1.4.2",
+			"Restart Count:  4",
+			"State:          Waiting",
+			"Ready             False",
+			"Warning  BackOff",
+		} {
+			if !strings.Contains(kOut, want) {
+				t.Fatalf("kubectl describe output missing %q:\n%s", want, kOut)
+			}
+		}
+		assertIdempotent(t, "kubectl_describe", kOut)
+
+		k8sYAML := strings.Join([]string{
+			"apiVersion: v1",
+			"kind: Pod",
+			"metadata:",
+			"  name: web-api",
+			"  managedFields:",
+			"    - apiVersion: v1",
+			"      fieldsType: FieldsV1",
+			"      fieldsV1:",
+			"        f:spec:",
+			"          f:containers: {}",
+			"      manager: kube-controller-manager",
+			"      operation: Update",
+			"  annotations:",
+			"    kubectl.kubernetes.io/last-applied-configuration: |",
+			"      {\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"web-api\"}}",
+			"spec:",
+			"  containers:",
+			"    - name: web",
+			"      image: nginx:1.25",
+		}, "\n")
+		yOut, yOrig, yComp, yCh, yDist := DistillToolOutput(k8sYAML, nil, nil)
+		if !yCh || !yDist || yComp >= yOrig {
+			t.Fatalf("expected K8s YAML distillation: ch=%v dist=%v %d->%d", yCh, yDist, yOrig, yComp)
+		}
+		if !strings.Contains(yOut, "managedFields: ... [Babel folded") || !strings.Contains(yOut, "image: nginx:1.25") {
+			t.Fatalf("K8s YAML unexpected output:\n%s", yOut)
+		}
+		assertIdempotent(t, "k8s_yaml", yOut)
+	})
+
+	t.Run("http_dump_folding", func(t *testing.T) {
+		httpDump := strings.Join([]string{
+			"> GET /repos/org/repo/issues HTTP/2",
+			"> Host: api.github.com",
+			"> User-Agent: curl/8.4.0",
+			"> Accept: application/vnd.github+json",
+			">",
+			"< HTTP/2 429 ",
+			"< content-type: application/json; charset=utf-8",
+			"< x-ratelimit-limit: 5000",
+			"< x-ratelimit-remaining: 0",
+			"< x-ratelimit-reset: 1735000000",
+			"< x-github-request-id: ABCD:1234:5678",
+			"< x-github-media-type: github.v3; format=json",
+			"< content-security-policy: default-src 'none'; script-src 'none'; style-src 'none'",
+			"< strict-transport-security: max-age=31536000; includeSubdomains; preload",
+			"< set-cookie: _gh_sess=abc123; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly; Secure; SameSite=Lax",
+			"< location: https://api.github.com/next",
+			"< retry-after: 60",
+			"< www-authenticate: Bearer realm=\"GitHub\"",
+			"< x-request-id: req-999",
+			"< link: <https://api.github.com/next>; rel=\"next\"",
+			"<",
+			"{\"message\":\"API rate limit exceeded\"}",
+		}, "\n")
+		hOut, hOrig, hComp, hCh, hDist := DistillToolOutput(httpDump, nil, nil)
+		if !hCh || !hDist || hComp >= hOrig {
+			t.Fatalf("expected HTTP dump distillation: ch=%v dist=%v %d->%d", hCh, hDist, hOrig, hComp)
+		}
+		for _, want := range []string{
+			"verbose HTTP headers",
+			"[attributes folded]",
+			"< HTTP/2 429",
+			"< location: https://api.github.com/next",
+			"< retry-after: 60",
+			"< www-authenticate: Bearer",
+			"< x-request-id: req-999",
+			"< link: <https://api.github.com/next>",
+			"{\"message\":\"API rate limit exceeded\"}",
+		} {
+			if !strings.Contains(hOut, want) {
+				t.Fatalf("HTTP dump output missing %q:\n%s", want, hOut)
+			}
+		}
+		assertIdempotent(t, "http_dump", hOut)
+	})
+
+	t.Run("tsc_assignability_and_vite_table_folding", func(t *testing.T) {
+		tscAndVite := strings.Join([]string{
+			"vite v5.4.2 building for production...",
+			"dist/index.html                   0.46 kB │ gzip:  0.30 kB",
+			"dist/assets/index-D8a1b2c3.css   12.34 kB │ gzip:  4.56 kB",
+			"dist/assets/vendor-A1b2c3d4.js  142.10 kB │ gzip: 45.20 kB",
+			"dist/assets/chunk1-E5f6a7b8.js   18.40 kB │ gzip:  6.12 kB",
+			"dist/assets/chunk2-F9a0b1c2.js   22.15 kB │ gzip:  7.80 kB",
+			"dist/assets/chunk3-C3d4e5f6.js    9.10 kB │ gzip:  3.20 kB",
+			"⚠ [plugin] chunk 1 exceeds 500 kB",
+			"⚠ [plugin] chunk 2 exceeds 500 kB",
+			"⚠ [plugin] chunk 3 exceeds 500 kB",
+			"⚠ [plugin] chunk 4 exceeds 500 kB",
+			"src/app.ts(42,10): error TS2345: Argument of type 'A' is not assignable to parameter of type 'B'.",
+			"  Type 'A' is not assignable to type 'B'.",
+			"    Types of property 'config' are incompatible.",
+			"      Type 'ConfigV1' is not assignable to type 'ConfigV2'.",
+			"        Types of property 'retry' are incompatible.",
+			"          Type 'string' is not assignable to type 'number'.",
+		}, "\n")
+		tvOut, tvOrig, tvComp, tvCh, tvDist := DistillToolOutput(tscAndVite, nil, nil)
+		if !tvCh || !tvDist || tvComp >= tvOrig {
+			t.Fatalf("expected tsc/Vite distillation: ch=%v dist=%v %d->%d", tvCh, tvDist, tvOrig, tvComp)
+		}
+		for _, want := range []string{
+			"bundler asset/route lines",
+			"nested type-assignability lines",
+			"src/app.ts(42,10): error TS2345",
+			"Type 'A' is not assignable to type 'B'.",
+			"Type 'string' is not assignable to type 'number'.",
+		} {
+			if !strings.Contains(tvOut, want) {
+				t.Fatalf("tsc/Vite output missing %q:\n%s", want, tvOut)
+			}
+		}
+		assertIdempotent(t, "tsc_vite", tvOut)
+	})
+}

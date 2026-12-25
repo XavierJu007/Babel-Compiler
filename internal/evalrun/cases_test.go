@@ -34,8 +34,8 @@ func TestLoadCasesEmbeddedDraftsAndRawFingerprint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 36 {
-		t.Fatalf("embedded cases = %d; want 36", len(rows))
+	if len(rows) != 38 {
+		t.Fatalf("embedded cases = %d; want 38", len(rows))
 	}
 	mutants := 0
 	autoEligible := 0
@@ -53,8 +53,8 @@ func TestLoadCasesEmbeddedDraftsAndRawFingerprint(t *testing.T) {
 			longChunked++
 		}
 	}
-	if mutants != 72 {
-		t.Fatalf("embedded invalid candidates = %d; want 72", mutants)
+	if mutants != 76 {
+		t.Fatalf("embedded invalid candidates = %d; want 76", mutants)
 	}
 	if autoEligible < 6 || longChunked < 2 {
 		t.Fatalf("expected >=6 auto-eligible (>=180 runes) and >=2 long (>=2000 runes) cases, got auto=%d long=%d", autoEligible, longChunked)

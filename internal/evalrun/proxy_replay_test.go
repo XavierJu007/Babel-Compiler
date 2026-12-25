@@ -31,14 +31,14 @@ func TestProxyReplayOfflineAndSchemaValidation(t *testing.T) {
 	if summary["operation"] != "offline_proxy_replay_structure_check" {
 		t.Fatalf("unexpected operation: %v", summary["operation"])
 	}
-	if sessions, ok := integer(summary["sessions"]); !ok || sessions != 7 {
-		t.Fatalf("expected 7 sessions, got %v", summary["sessions"])
+	if sessions, ok := integer(summary["sessions"]); !ok || sessions != 9 {
+		t.Fatalf("expected 9 sessions, got %v", summary["sessions"])
 	}
-	if turns, ok := integer(summary["total_turns"]); !ok || turns != 45 {
-		t.Fatalf("expected 45 turns, got %v", summary["total_turns"])
+	if turns, ok := integer(summary["total_turns"]); !ok || turns != 52 {
+		t.Fatalf("expected 52 turns, got %v", summary["total_turns"])
 	}
 	protos := object(summary["protocols"])
-	for proto, want := range map[string]int64{"openai": 3, "responses": 2, "anthropic": 1, "gemini": 1} {
+	for proto, want := range map[string]int64{"openai": 5, "responses": 2, "anthropic": 1, "gemini": 1} {
 		if got, ok := integer(protos[proto]); !ok || got != want {
 			t.Fatalf("protocols[%q]=%v; want %d", proto, protos[proto], want)
 		}
