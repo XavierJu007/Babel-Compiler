@@ -1130,6 +1130,7 @@ func TestW54DistillNewToolsAndIdempotence(t *testing.T) {
 	})
 
 	t.Run("http_dump_folding", func(t *testing.T) {
+		longCookieToken := strings.Repeat("a1b2c3d4", 16)
 		httpDump := strings.Join([]string{
 			"> GET /repos/org/repo/issues HTTP/2",
 			"> Host: api.github.com",
@@ -1141,11 +1142,15 @@ func TestW54DistillNewToolsAndIdempotence(t *testing.T) {
 			"< x-ratelimit-limit: 5000",
 			"< x-ratelimit-remaining: 0",
 			"< x-ratelimit-reset: 1735000000",
+			"< ratelimit-remaining: 0",
 			"< x-github-request-id: ABCD:1234:5678",
 			"< x-github-media-type: github.v3; format=json",
+			"< x-github-api-version-selected: 2022-11-28",
+			"< report-to: {\"group\":\"default\",\"max_age\":31536000}",
+			"< nel: {\"report_to\":\"default\",\"max_age\":31536000}",
 			"< content-security-policy: default-src 'none'; script-src 'none'; style-src 'none'",
 			"< strict-transport-security: max-age=31536000; includeSubdomains; preload",
-			"< set-cookie: _gh_sess=abc123; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly; Secure; SameSite=Lax",
+			"< set-cookie: _gh_sess=" + longCookieToken + "; Path=/; Domain=.github.com; Max-Age=0; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly; Secure; SameSite=Lax",
 			"< location: https://api.github.com/next",
 			"< retry-after: 60",
 			"< www-authenticate: Bearer realm=\"GitHub\"",
@@ -1160,8 +1165,15 @@ func TestW54DistillNewToolsAndIdempotence(t *testing.T) {
 		}
 		for _, want := range []string{
 			"verbose HTTP headers",
-			"[attributes folded]",
 			"< HTTP/2 429",
+			"< x-ratelimit-limit: 5000",
+			"< x-ratelimit-remaining: 0",
+			"< x-ratelimit-reset: 1735000000",
+			"< ratelimit-remaining: 0",
+			"< x-github-request-id: ABCD:1234:5678",
+			"< content-security-policy: default-src 'none'; script-src 'none'; style-src 'none'",
+			"< strict-transport-security: max-age=31536000; includeSubdomains; preload",
+			"< set-cookie: _gh_sess=[Babel folded value (128 chars)]; Path=/; Domain=.github.com; Max-Age=0; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly; Secure; SameSite=Lax",
 			"< location: https://api.github.com/next",
 			"< retry-after: 60",
 			"< www-authenticate: Bearer",
@@ -1172,6 +1184,9 @@ func TestW54DistillNewToolsAndIdempotence(t *testing.T) {
 			if !strings.Contains(hOut, want) {
 				t.Fatalf("HTTP dump output missing %q:\n%s", want, hOut)
 			}
+		}
+		if strings.Contains(hOut, "[attributes folded]") {
+			t.Fatalf("HTTP dump must NEVER drop Set-Cookie security attributes:\n%s", hOut)
 		}
 		assertIdempotent(t, "http_dump", hOut)
 	})
@@ -1212,5 +1227,342 @@ func TestW54DistillNewToolsAndIdempotence(t *testing.T) {
 			}
 		}
 		assertIdempotent(t, "tsc_vite", tvOut)
+	})
+}
+
+func TestW58DistillTscDistinctErrorsAndCompilerGuard(t *testing.T) {
+	t.Run("tsc_distinct_leaf_errors_with_identical_first_3_lines_preserved", func(t *testing.T) {
+		lines := []string{
+			"src/app.ts(10,5): error TS2345: Argument of type 'A' is not assignable to parameter of type 'B'.",
+			"  Type 'A' is not assignable to type 'B'.",
+			"    Types of property 'config' are incompatible.",
+			"      Type 'ConfigV1' is not assignable to type 'ConfigV2'.",
+			"        Types of property 'retry' are incompatible.",
+			"          Type 'string' is not assignable to type 'number'.",
+			"src/app.ts(20,5): error TS2345: Argument of type 'A' is not assignable to parameter of type 'B'.",
+			"  Type 'A' is not assignable to type 'B'.",
+			"    Types of property 'config' are incompatible.",
+			"      Type 'ConfigV1' is not assignable to type 'ConfigV2'.",
+			"        Types of property 'timeout' are incompatible.",
+			"          Type 'boolean' is not assignable to type 'number'.",
+			"src/app.ts(30,5): error TS2345: Argument of type 'A' is not assignable to parameter of type 'B'.",
+			"  Type 'A' is not assignable to type 'B'.",
+			"    Types of property 'config' are incompatible.",
+			"      Type 'ConfigV1' is not assignable to type 'ConfigV2'.",
+			"        Types of property 'host' are incompatible.",
+			"          Type 'number' is not assignable to type 'string'.",
+		}
+		outLines, _ := foldCompilerDiagsAndRepeats(lines)
+		joined := strings.Join(outLines, "\n")
+		for _, mustKeep := range []string{
+			"src/app.ts(10,5): error TS2345",
+			"Type 'string' is not assignable to type 'number'.",
+			"src/app.ts(20,5): error TS2345",
+			"Type 'boolean' is not assignable to type 'number'.",
+			"src/app.ts(30,5): error TS2345",
+			"Type 'number' is not assignable to type 'string'.",
+		} {
+			if !strings.Contains(joined, mustKeep) {
+				t.Fatalf("distinct tsc error missing %q:\n%s", mustKeep, joined)
+			}
+		}
+		if strings.Contains(joined, "+2 more TS2345") {
+			t.Fatalf("distinct tsc errors with different leaf causes must NOT collide:\n%s", joined)
+		}
+		// Idempotence on direct foldCompilerDiagsAndRepeats call.
+		outLines2, folded2 := foldCompilerDiagsAndRepeats(outLines)
+		if folded2 != 0 || strings.Join(outLines2, "\n") != joined {
+			t.Fatalf("foldCompilerDiagsAndRepeats not idempotent: folded2=%d\n%s", folded2, strings.Join(outLines2, "\n"))
+		}
+	})
+
+	t.Run("tsc_identical_full_blocks_still_deduplicate", func(t *testing.T) {
+		lines := []string{
+			"src/app.ts(10,5): error TS2345: Argument of type 'A' is not assignable to parameter of type 'B'.",
+			"  Type 'A' is not assignable to type 'B'.",
+			"    Types of property 'config' are incompatible.",
+			"      Type 'string' is not assignable to type 'number'.",
+			"src/app.ts(20,5): error TS2345: Argument of type 'A' is not assignable to parameter of type 'B'.",
+			"  Type 'A' is not assignable to type 'B'.",
+			"    Types of property 'config' are incompatible.",
+			"      Type 'string' is not assignable to type 'number'.",
+			"src/app.ts(30,5): error TS2345: Argument of type 'A' is not assignable to parameter of type 'B'.",
+			"  Type 'A' is not assignable to type 'B'.",
+			"    Types of property 'config' are incompatible.",
+			"      Type 'string' is not assignable to type 'number'.",
+		}
+		outLines, folded := foldCompilerDiagsAndRepeats(lines)
+		joined := strings.Join(outLines, "\n")
+		if folded != 2 || !strings.Contains(joined, "[... +2 more ") || !strings.Contains(joined, "in src/app.ts at 20:5, 30:5 (3 total)]") {
+			t.Fatalf("expected identical tsc blocks to fold cleanly: folded=%d\n%s", folded, joined)
+		}
+	})
+
+	t.Run("rustc_and_gcc_multiline_errors_never_misfolded_as_tsc", func(t *testing.T) {
+		rustAndGCC := []string{
+			"src/main.rs:14:5: error[E0308]: mismatched types",
+			"  expected `Result<Foo, Bar>`, found `Option<Foo>`",
+			"  note: expected enum `Result<Foo, Bar>`",
+			"  note:    found enum `Option<Foo>`",
+			"  help: consider using `.ok_or(Bar::Missing)`",
+			"  help: see documentation for std::option::Option::ok_or",
+			"src/net.c:88:12: error: incompatible types when assigning to type 'struct addr' from type 'int'",
+			"  note: in expansion of macro 'SET_ADDR'",
+			"  note: expected 'struct addr' for argument 1",
+			"  error: macro expansion failed in caller",
+			"  help: pass a struct pointer instead of int",
+			"  help: check include/net.h:42",
+		}
+		outLines, folded := foldCompilerDiagsAndRepeats(rustAndGCC)
+		joined := strings.Join(outLines, "\n")
+		if folded != 0 {
+			t.Fatalf("rustc/gcc multi-line errors must NOT be folded as tsc trees: folded=%d\n%s", folded, joined)
+		}
+		if strings.Contains(joined, "nested type-assignability lines") {
+			t.Fatalf("rustc/gcc errors mislabeled as TypeScript assignability:\n%s", joined)
+		}
+		for _, want := range rustAndGCC {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("rustc/gcc line dropped %q:\n%s", want, joined)
+			}
+		}
+	})
+}
+
+func TestW58DistillHTTPAndK8sSafetyFixes(t *testing.T) {
+	assertIdempotent := func(t *testing.T, name, out string) {
+		t.Helper()
+		if out2, _, _, ch2 := DistillToolResultWithOptions(out, nil, DistillOptions{Mode: "epoch", MinRunes: -1}); ch2 || out2 != out {
+			t.Fatalf("%s: DistillToolResultWithOptions(distill(x)) not idempotent: ch2=%v\nfirst:\n%s\nsecond:\n%s", name, ch2, out, out2)
+		}
+		if _, _, _, _, dist2 := DistillToolOutput(out, nil, nil); dist2 {
+			t.Fatalf("%s: DistillToolOutput(distill(x)) re-distilled [Babel output", name)
+		}
+	}
+
+	t.Run("http_critical_headers_and_set_cookie_attributes_preserved", func(t *testing.T) {
+		longVal := strings.Repeat("x9y8z7w6", 12) // 96 chars
+		dump := strings.Join([]string{
+			"> GET /v1/repos HTTP/2",
+			"> User-Agent: curl/8.7.0",
+			">",
+			"< HTTP/2 403",
+			"< x-ratelimit-limit: 60",
+			"< x-ratelimit-remaining: 0",
+			"< x-ratelimit-reset: 1735001234",
+			"< ratelimit-limit: 100",
+			"< ratelimit-remaining: 0",
+			"< ratelimit-reset: 30",
+			"< retry-after: 120",
+			"< x-github-request-id: DEAD:BEEF:1234",
+			"< content-security-policy: default-src 'self'; object-src 'none'",
+			"< content-security-policy-report-only: default-src 'self'",
+			"< strict-transport-security: max-age=63072000; includeSubDomains; preload",
+			"< set-cookie: short_sid=abc123; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=3600",
+			"< set-cookie: long_sess=" + longVal + "; Path=/api; Domain=.example.com; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=None",
+			"< x-github-media-type: github.v3; format=json",
+			"< x-github-api-version-selected: 2022-11-28",
+			"< report-to: {\"group\":\"default\",\"max_age\":31536000}",
+			"< nel: {\"report_to\":\"default\",\"max_age\":31536000}",
+			"<",
+			"{\"message\":\"rate limit exceeded\"}",
+		}, "\n")
+
+		out, _, _, ch, dist := DistillToolOutput(dump, nil, nil)
+		if !ch || !dist {
+			t.Fatalf("expected HTTP dump to fold verbose headers & long cookie value: ch=%v dist=%v\n%s", ch, dist, out)
+		}
+		for _, want := range []string{
+			"< x-ratelimit-limit: 60",
+			"< x-ratelimit-remaining: 0",
+			"< x-ratelimit-reset: 1735001234",
+			"< ratelimit-limit: 100",
+			"< ratelimit-remaining: 0",
+			"< ratelimit-reset: 30",
+			"< retry-after: 120",
+			"< x-github-request-id: DEAD:BEEF:1234",
+			"< content-security-policy: default-src 'self'; object-src 'none'",
+			"< content-security-policy-report-only: default-src 'self'",
+			"< strict-transport-security: max-age=63072000; includeSubDomains; preload",
+			"< set-cookie: short_sid=abc123; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=3600",
+			"< set-cookie: long_sess=[Babel folded value (96 chars)]; Path=/api; Domain=.example.com; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=None",
+			"[Babel folded 4 verbose HTTP headers]",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("HTTP output missing protected header/attribute %q:\n%s", want, out)
+			}
+		}
+		if strings.Contains(out, longVal) {
+			t.Fatalf("expected overly long opaque Set-Cookie value to be compacted:\n%s", out)
+		}
+		assertIdempotent(t, "http_safety", out)
+
+		// Direct distillHTTPDumpLines idempotence without [Babel ] header.
+		firstLines, f1 := distillHTTPDumpLines(strings.Split(dump, "\n"))
+		if f1 == 0 {
+			t.Fatalf("expected direct distillHTTPDumpLines folding")
+		}
+		secondLines, f2 := distillHTTPDumpLines(firstLines)
+		if f2 != 0 || strings.Join(secondLines, "\n") != strings.Join(firstLines, "\n") {
+			t.Fatalf("direct distillHTTPDumpLines not idempotent: f2=%d", f2)
+		}
+	})
+
+	t.Run("k8s_events_scoping_and_critical_normal_events_preserved", func(t *testing.T) {
+		describe := strings.Join([]string{
+			"Name:         api-pod-1",
+			"Namespace:    prod",
+			"Data:",
+			"  Normal   ConfigA   1m   app   non-event line 1 must not fold",
+			"  Normal   ConfigB   1m   app   non-event line 2 must not fold",
+			"  Normal   ConfigC   1m   app   non-event line 3 must not fold",
+			"  Normal   ConfigD   1m   app   non-event line 4 must not fold",
+			"Events:",
+			"  Type     Reason               Age   From               Message",
+			"  ----     ------               ---   ----               -------",
+			"  Normal   Scheduled            5m    default-scheduler  Successfully assigned prod/api-pod-1 to node-1",
+			"  Normal   Pulling              5m    kubelet            Pulling image api:v1",
+			"  Normal   Pulled               5m    kubelet            Successfully pulled image api:v1",
+			"  Normal   Created              5m    kubelet            Created container api",
+			"  Normal   Started              5m    kubelet            Started container api",
+			"  Normal   Killing              3m    kubelet            Container api failed liveness probe, will be restarted",
+			"  Normal   Unhealthy            3m    kubelet            Liveness probe failed: HTTP 500",
+			"  Normal   BackOff              2m    kubelet            Back-off restarting failed container",
+			"  Normal   Failed               2m    kubelet            Failed to start container",
+			"  Normal   Evicted              2m    kubelet            Pod evicted due to memory pressure",
+			"  Normal   OOMKilling           2m    kernel-monitor     Memory cgroup out of memory",
+			"  Normal   Preempting           2m    default-scheduler  Preempted by higher priority pod",
+			"  Normal   ExceededGracePeriod  2m    kubelet            Container runtime did not kill the pod within specified grace period",
+			"  Normal   ProbeWarning         2m    kubelet            Liveness probe warning",
+			"  Normal   NodeNotReady         1m    node-controller    Node is not ready",
+			"  Normal   Pulling              1m    kubelet            Pulling image api:v1",
+			"  Normal   Pulled               1m    kubelet            Successfully pulled image api:v1",
+			"  Normal   Created              1m    kubelet            Created container api",
+			"  Normal   Started              1m    kubelet            Started container api",
+			"Name:         api-pod-2",
+			"Data:",
+			"  Normal   PostA     1m   app   after-events section line 1 must not fold",
+			"  Normal   PostB     1m   app   after-events section line 2 must not fold",
+			"  Normal   PostC     1m   app   after-events section line 3 must not fold",
+		}, "\n")
+
+		out, _, _, ch, dist := DistillToolOutput(describe, nil, nil)
+		if !ch || !dist {
+			t.Fatalf("expected kubectl describe benign Normal runs to fold: ch=%v dist=%v\n%s", ch, dist, out)
+		}
+		for _, mustKeep := range []string{
+			"Normal   ConfigB   1m   app   non-event line 2 must not fold",
+			"Normal   ConfigC   1m   app   non-event line 3 must not fold",
+			"Normal   PostB     1m   app   after-events section line 2 must not fold",
+			"Normal   Killing              3m    kubelet            Container api failed liveness probe, will be restarted",
+			"Normal   Unhealthy            3m",
+			"Normal   BackOff              2m",
+			"Normal   Failed               2m",
+			"Normal   Evicted              2m",
+			"Normal   OOMKilling           2m",
+			"Normal   Preempting           2m",
+			"Normal   ExceededGracePeriod  2m",
+			"Normal   ProbeWarning         2m",
+			"Normal   NodeNotReady         1m",
+			"Babel folded 3 Normal events (5 total)",
+			"Babel folded 2 Normal events (4 total)",
+		} {
+			if !strings.Contains(out, mustKeep) {
+				t.Fatalf("kubectl describe output missing %q:\n%s", mustKeep, out)
+			}
+		}
+		assertIdempotent(t, "k8s_events_safety", out)
+
+		// Direct distillK8sLines idempotence without [Babel ] header.
+		firstLines, f1 := distillK8sLines(strings.Split(describe, "\n"))
+		if f1 == 0 {
+			t.Fatalf("expected direct distillK8sLines folding")
+		}
+		secondLines, f2 := distillK8sLines(firstLines)
+		if f2 != 0 || strings.Join(secondLines, "\n") != strings.Join(firstLines, "\n") {
+			t.Fatalf("direct distillK8sLines not idempotent: f2=%d", f2)
+		}
+	})
+
+	t.Run("k8s_multiline_quoted_last_applied_configuration_zero_orphans", func(t *testing.T) {
+		doubleQuotedYAML := strings.Join([]string{
+			"apiVersion: apps/v1",
+			"kind: Deployment",
+			"metadata:",
+			"  name: web-api",
+			"  annotations:",
+			`    kubectl.kubernetes.io/last-applied-configuration: "{\"apiVersion\":\"apps/v1\",\"kind\":\"Deployment\",`,
+			`      \"metadata\":{\"name\":\"web-api\",\"namespace\":\"prod\",\"labels\":{\"app\":\"web\"}},`,
+			`      \"spec\":{\"replicas\":3,\"template\":{\"spec\":{\"containers\":[{\"name\":\"web\",\"image\":\"nginx:1.25\"}]}}}}"`,
+			"    deployment.kubernetes.io/revision: \"4\"",
+			"spec:",
+			"  replicas: 3",
+		}, "\n")
+
+		outDQ, _, _, chDQ, distDQ := DistillToolOutput(doubleQuotedYAML, nil, nil)
+		if !chDQ || !distDQ {
+			t.Fatalf("expected double-quoted multi-line last-applied-configuration to fold: ch=%v dist=%v\n%s", chDQ, distDQ, outDQ)
+		}
+		if !strings.Contains(outDQ, "kubectl.kubernetes.io/last-applied-configuration: [Babel folded last-applied-configuration]") {
+			t.Fatalf("missing folded placeholder in double-quoted YAML:\n%s", outDQ)
+		}
+		if !strings.Contains(outDQ, `deployment.kubernetes.io/revision: "4"`) || !strings.Contains(outDQ, "replicas: 3") {
+			t.Fatalf("sibling annotation or spec lost in double-quoted YAML:\n%s", outDQ)
+		}
+		for _, orphan := range []string{`\"metadata\"`, `\"template\"`, `nginx:1.25`} {
+			if strings.Contains(outDQ, orphan) {
+				t.Fatalf("orphaned JSON continuation %q leaked in double-quoted YAML:\n%s", orphan, outDQ)
+			}
+		}
+		assertIdempotent(t, "k8s_dq_last_applied", outDQ)
+
+		singleQuotedYAML := strings.Join([]string{
+			"apiVersion: apps/v1",
+			"kind: Deployment",
+			"metadata:",
+			"  name: web-api",
+			"  annotations:",
+			`    kubectl.kubernetes.io/last-applied-configuration: '{"apiVersion":"apps/v1","kind":"Deployment",`,
+			`    "metadata":{"name":"web-api","note":"it''s ok","namespace":"prod"},`,
+			`    "spec":{"replicas":3,"template":{"spec":{"containers":[{"name":"web","image":"redis:7"}]}}}}'`,
+			"    app.kubernetes.io/managed-by: Helm",
+			"spec:",
+			"  replicas: 3",
+		}, "\n")
+
+		outSQ, _, _, chSQ, distSQ := DistillToolOutput(singleQuotedYAML, nil, nil)
+		if !chSQ || !distSQ {
+			t.Fatalf("expected single-quoted multi-line last-applied-configuration to fold: ch=%v dist=%v\n%s", chSQ, distSQ, outSQ)
+		}
+		if !strings.Contains(outSQ, "kubectl.kubernetes.io/last-applied-configuration: [Babel folded last-applied-configuration]") {
+			t.Fatalf("missing folded placeholder in single-quoted YAML:\n%s", outSQ)
+		}
+		if !strings.Contains(outSQ, "app.kubernetes.io/managed-by: Helm") || !strings.Contains(outSQ, "replicas: 3") {
+			t.Fatalf("sibling annotation or spec lost in single-quoted YAML:\n%s", outSQ)
+		}
+		for _, orphan := range []string{`"it''s ok"`, `redis:7`, `"template"`} {
+			if strings.Contains(outSQ, orphan) {
+				t.Fatalf("orphaned JSON continuation %q leaked in single-quoted YAML:\n%s", orphan, outSQ)
+			}
+		}
+		assertIdempotent(t, "k8s_sq_last_applied", outSQ)
+
+		// Truncated unclosed double-quoted block must still fold indented JSON lines without swallowing sibling keys.
+		truncatedYAML := strings.Join([]string{
+			"apiVersion: v1",
+			"kind: Pod",
+			"metadata:",
+			"  annotations:",
+			`    kubectl.kubernetes.io/last-applied-configuration: "{\"apiVersion\":\"v1\",`,
+			`      \"kind\":\"Pod\",\"metadata\":{\"name\":\"truncated\"}`,
+			"    keep.me/annotation: preserved",
+			"spec:",
+			"  restartPolicy: Always",
+		}, "\n")
+		truncOutLines, truncFolded := distillK8sLines(strings.Split(truncatedYAML, "\n"))
+		truncOut := strings.Join(truncOutLines, "\n")
+		if truncFolded == 0 || !strings.Contains(truncOut, "keep.me/annotation: preserved") || !strings.Contains(truncOut, "restartPolicy: Always") || strings.Contains(truncOut, `\"truncated\"`) {
+			t.Fatalf("truncated quoted last-applied-configuration mishandled (folded=%d):\n%s", truncFolded, truncOut)
+		}
 	})
 }

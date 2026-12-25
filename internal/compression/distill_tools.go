@@ -3584,6 +3584,102 @@ func looksLikeK8sOutput(cleaned string) bool {
 		(strings.Contains(cleaned, "Events:") && strings.Contains(cleaned, "Normal"))
 }
 
+func colAtOffset(raw string, byteOffset int) int {
+	if byteOffset > len(raw) {
+		byteOffset = len(raw)
+	}
+	cols := 0
+	for i := 0; i < byteOffset; i++ {
+		if raw[i] == '\t' {
+			cols += 4 - (cols % 4)
+		} else {
+			cols++
+		}
+	}
+	return cols
+}
+
+func isYAMLBlockScalarHeader(s string) bool {
+	if len(s) == 0 || (s[0] != '|' && s[0] != '>') {
+		return false
+	}
+	i := 1
+	seenChomp := false
+	seenIndent := false
+	for i < len(s) {
+		c := s[i]
+		if (c == '-' || c == '+') && !seenChomp {
+			seenChomp = true
+			i++
+			continue
+		}
+		if c >= '1' && c <= '9' && !seenIndent {
+			seenIndent = true
+			i++
+			continue
+		}
+		break
+	}
+	rest := strings.TrimSpace(s[i:])
+	return rest == "" || strings.HasPrefix(rest, "#")
+}
+
+func yamlQuotedScalarClosesOnLine(s string, quote byte, start int) bool {
+	if quote == '"' {
+		for p := start; p < len(s); p++ {
+			if s[p] == '\\' {
+				p++
+				continue
+			}
+			if s[p] == '"' {
+				return true
+			}
+		}
+		return false
+	}
+	for p := start; p < len(s); p++ {
+		if s[p] == '\'' {
+			if p+1 < len(s) && s[p+1] == '\'' {
+				p++
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func isK8sCriticalNormalEvent(reason, rest string) bool {
+	lr := strings.ToLower(reason)
+	if strings.HasPrefix(lr, "err") {
+		return true
+	}
+	for _, bad := range []string{
+		"kill", "unhealthy", "backoff", "fail", "evict", "oom", "preempt",
+		"exceeded", "probe", "notready", "error", "warn", "crash", "restart",
+		"reboot", "pressure", "outof", "terminat", "timeout", "timedout",
+		"sandboxchanged", "invalid", "shutdown", "drain", "cordon",
+		"notschedulable", "reject", "denied", "forbidden", "unauthorized",
+		"panic", "fatal",
+	} {
+		if strings.Contains(lr, bad) {
+			return true
+		}
+	}
+	lm := strings.ToLower(rest)
+	for _, badMsg := range []string{
+		"failed liveness", "failed readiness", "failed startup",
+		"liveness probe", "readiness probe", "startup probe",
+		"oomkilled", "out of memory", "will be restarted",
+		"stopping container", "back-off",
+	} {
+		if strings.Contains(lm, badMsg) {
+			return true
+		}
+	}
+	return false
+}
+
 func isK8sNormalEventLine(line string) bool {
 	t := strings.TrimSuffix(line, "\r")
 	if len(t) == 0 || (t[0] != ' ' && t[0] != '\t') {
@@ -3594,7 +3690,22 @@ func isK8sNormalEventLine(line string) bool {
 		return false
 	}
 	after := trimmed[len("Normal"):]
-	return strings.HasPrefix(after, "  ") || strings.HasPrefix(after, "\t")
+	if !strings.HasPrefix(after, "  ") && !strings.HasPrefix(after, "\t") {
+		return false
+	}
+	rest := strings.TrimLeft(after, " \t")
+	if rest == "" {
+		return false
+	}
+	reasonEnd := strings.IndexAny(rest, " \t")
+	var reason, msg string
+	if reasonEnd < 0 {
+		reason = rest
+	} else {
+		reason = rest[:reasonEnd]
+		msg = rest[reasonEnd:]
+	}
+	return !isK8sCriticalNormalEvent(reason, msg)
 }
 
 func distillK8sLines(lines []string) ([]string, int) {
@@ -3603,9 +3714,25 @@ func distillK8sLines(lines []string) ([]string, int) {
 	}
 	var out []string
 	folded := 0
+	inEvents := false
+	eventsIndent := -1
 	for i := 0; i < len(lines); {
 		raw := strings.TrimSuffix(lines[i], "\r")
 		trimmed := strings.TrimSpace(raw)
+
+		if trimmed == "Events:" {
+			inEvents = true
+			eventsIndent = leadingIndentCols(raw)
+			if out != nil {
+				out = append(out, lines[i])
+			}
+			i++
+			continue
+		}
+		if inEvents && trimmed != "" && leadingIndentCols(raw) <= eventsIndent {
+			inEvents = false
+			eventsIndent = -1
+		}
 
 		// Fold metadata.managedFields block in K8s YAML.
 		if trimmed == "managedFields:" {
@@ -3634,50 +3761,143 @@ func distillK8sLines(lines []string) ([]string, int) {
 			}
 		}
 
-		// Fold kubectl.kubernetes.io/last-applied-configuration JSON blobs (multi-line YAML or single-line).
+		// Fold kubectl.kubernetes.io/last-applied-configuration JSON blobs (block scalar, multi-line quoted/wrapped, or single-line).
 		if idx := strings.Index(raw, "kubectl.kubernetes.io/last-applied-configuration:"); idx >= 0 {
-			after := strings.TrimSpace(raw[idx+len("kubectl.kubernetes.io/last-applied-configuration:"):])
-			if after == "|" || after == "|-" || after == ">" || after == ">-" {
-				baseIndent := leadingIndentCols(raw)
-				j := i + 1
-				for j < len(lines) {
-					nxt := strings.TrimSuffix(lines[j], "\r")
-					if strings.TrimSpace(nxt) != "" && leadingIndentCols(nxt) <= baseIndent {
-						break
+			keyEnd := idx + len("kubectl.kubernetes.io/last-applied-configuration:")
+			after := strings.TrimSpace(raw[keyEnd:])
+			if !strings.Contains(after, "[Babel folded") {
+				keyCol := colAtOffset(raw, idx)
+				if isYAMLBlockScalarHeader(after) {
+					j := i + 1
+					for j < len(lines) {
+						nxt := strings.TrimSuffix(lines[j], "\r")
+						if strings.TrimSpace(nxt) != "" && leadingIndentCols(nxt) <= keyCol {
+							break
+						}
+						j++
 					}
-					j++
-				}
-				for j > i+1 && strings.TrimSpace(lines[j-1]) == "" {
-					j--
-				}
-				if j-i >= 2 {
-					if out == nil {
-						out = make([]string, 0, len(lines))
-						out = append(out, lines[:i]...)
+					for j > i+1 && strings.TrimSpace(lines[j-1]) == "" {
+						j--
 					}
-					prefix := raw[:idx+len("kubectl.kubernetes.io/last-applied-configuration:")]
-					out = append(out, prefix+" [Babel folded last-applied-configuration]")
-					folded += j - i - 1
-					i = j
-					continue
+					if j-i >= 2 {
+						if out == nil {
+							out = make([]string, 0, len(lines))
+							out = append(out, lines[:i]...)
+						}
+						out = append(out, raw[:keyEnd]+" [Babel folded last-applied-configuration]")
+						folded += j - i - 1
+						i = j
+						continue
+					}
+				} else if len(after) > 0 && (after[0] == '"' || after[0] == '\'') {
+					quote := after[0]
+					if yamlQuotedScalarClosesOnLine(after, quote, 1) {
+						if len(after) >= 100 && strings.Contains(after, "{") {
+							if out == nil {
+								out = make([]string, 0, len(lines))
+								out = append(out, lines[:i]...)
+							}
+							out = append(out, fmt.Sprintf("%s [Babel folded last-applied-configuration (%d chars)]", raw[:keyEnd], len(after)))
+							folded++
+							i++
+							continue
+						}
+					} else {
+						j := i + 1
+						closed := false
+						hasBrace := strings.Contains(after, "{")
+						for j < len(lines) && j < i+256 {
+							nxt := strings.TrimSuffix(lines[j], "\r")
+							nt := strings.TrimSpace(nxt)
+							if nt != "" && leadingIndentCols(nxt) < keyCol {
+								break
+							}
+							if strings.Contains(nt, "{") {
+								hasBrace = true
+							}
+							if yamlQuotedScalarClosesOnLine(nxt, quote, 0) {
+								closed = true
+								j++
+								break
+							}
+							j++
+						}
+						if !closed {
+							j = i + 1
+							for j < len(lines) && j < i+256 {
+								nxt := strings.TrimSuffix(lines[j], "\r")
+								if strings.TrimSpace(nxt) != "" && leadingIndentCols(nxt) <= keyCol {
+									break
+								}
+								j++
+							}
+						}
+						for j > i+1 && strings.TrimSpace(lines[j-1]) == "" {
+							j--
+						}
+						if j-i >= 2 && hasBrace {
+							if out == nil {
+								out = make([]string, 0, len(lines))
+								out = append(out, lines[:i]...)
+							}
+							out = append(out, raw[:keyEnd]+" [Babel folded last-applied-configuration]")
+							folded += j - i - 1
+							i = j
+							continue
+						}
+					}
+				} else if after == "" || strings.HasPrefix(after, "{") {
+					j := i + 1
+					hasBrace := strings.HasPrefix(after, "{")
+					for j < len(lines) && j < i+256 {
+						nxt := strings.TrimSuffix(lines[j], "\r")
+						nt := strings.TrimSpace(nxt)
+						if nt != "" && leadingIndentCols(nxt) <= keyCol {
+							break
+						}
+						if strings.Contains(nt, "{") {
+							hasBrace = true
+						}
+						j++
+					}
+					for j > i+1 && strings.TrimSpace(lines[j-1]) == "" {
+						j--
+					}
+					if j-i >= 2 && hasBrace {
+						if out == nil {
+							out = make([]string, 0, len(lines))
+							out = append(out, lines[:i]...)
+						}
+						out = append(out, raw[:keyEnd]+" [Babel folded last-applied-configuration]")
+						folded += j - i - 1
+						i = j
+						continue
+					}
+					if len(after) >= 100 && hasBrace {
+						if out == nil {
+							out = make([]string, 0, len(lines))
+							out = append(out, lines[:i]...)
+						}
+						out = append(out, fmt.Sprintf("%s [Babel folded last-applied-configuration (%d chars)]", raw[:keyEnd], len(after)))
+						folded++
+						i++
+						continue
+					}
 				}
-			} else if len(after) >= 100 && strings.Contains(after, "{") && !strings.Contains(after, "[Babel folded") {
-				if out == nil {
-					out = make([]string, 0, len(lines))
-					out = append(out, lines[:i]...)
-				}
-				prefix := raw[:idx+len("kubectl.kubernetes.io/last-applied-configuration:")]
-				out = append(out, fmt.Sprintf("%s [Babel folded last-applied-configuration (%d chars)]", prefix, len(after)))
-				folded++
-				i++
-				continue
 			}
 		}
 
-		// Fold >= 3 consecutive Normal rows in kubectl describe Events while keeping Warning rows.
-		if isK8sNormalEventLine(lines[i]) {
+		// Fold >= 3 consecutive benign Normal rows strictly inside kubectl describe Events while preserving Warning & critical Normal rows.
+		if inEvents && isK8sNormalEventLine(lines[i]) {
 			j := i + 1
-			for j < len(lines) && isK8sNormalEventLine(lines[j]) {
+			for j < len(lines) {
+				nxtRaw := strings.TrimSuffix(lines[j], "\r")
+				if strings.TrimSpace(nxtRaw) != "" && leadingIndentCols(nxtRaw) <= eventsIndent {
+					break
+				}
+				if !isK8sNormalEventLine(lines[j]) {
+					break
+				}
 				j++
 			}
 			if j-i >= 3 {
@@ -3756,13 +3976,44 @@ func parseHTTPDumpHeaderLine(line string) (prefix, origKey, lowerKey, val string
 }
 
 func isVerboseFoldableHTTPHeader(prefix, lowerKey string) bool {
-	if strings.HasPrefix(lowerKey, "x-ratelimit-") || strings.HasPrefix(lowerKey, "x-github-") {
+	if strings.HasPrefix(lowerKey, "x-ratelimit-") ||
+		strings.HasPrefix(lowerKey, "ratelimit-") ||
+		lowerKey == "retry-after" ||
+		lowerKey == "x-github-request-id" ||
+		lowerKey == "x-github-sso" ||
+		lowerKey == "content-security-policy" ||
+		lowerKey == "content-security-policy-report-only" ||
+		lowerKey == "strict-transport-security" {
+		return false
+	}
+	if strings.HasPrefix(lowerKey, "x-github-") {
 		return true
 	}
-	if lowerKey == "content-security-policy" || lowerKey == "content-security-policy-report-only" || lowerKey == "strict-transport-security" {
+	switch lowerKey {
+	case "report-to", "nel", "reporting-endpoints", "alt-svc", "accept-ch", "critical-ch":
 		return true
 	}
 	return prefix == "> " && lowerKey == "user-agent"
+}
+
+func compactSetCookieHeaderVal(val string) (string, bool) {
+	trimmed := strings.TrimLeft(val, " \t")
+	lead := val[:len(val)-len(trimmed)]
+	nameVal := trimmed
+	attrs := ""
+	if semi := strings.IndexByte(trimmed, ';'); semi >= 0 {
+		nameVal = trimmed[:semi]
+		attrs = trimmed[semi:]
+	}
+	eq := strings.IndexByte(nameVal, '=')
+	if eq <= 0 {
+		return val, false
+	}
+	cookieVal := strings.TrimSpace(nameVal[eq+1:])
+	if len(cookieVal) <= 64 || strings.Contains(cookieVal, "[Babel folded") {
+		return val, false
+	}
+	return fmt.Sprintf("%s%s=[Babel folded value (%d chars)]%s", lead, nameVal[:eq], len(cookieVal), attrs), true
 }
 
 func looksLikeHTTPDumpLines(lines []string) bool {
@@ -3859,12 +4110,12 @@ func distillHTTPDumpLines(lines []string) ([]string, int) {
 					continue
 				}
 			} else if lowerKey == "set-cookie" {
-				if semi := strings.IndexByte(val, ';'); semi > 0 && len(val)-semi > 24 && !strings.Contains(val[semi:], "[attributes folded]") {
+				if compacted, ok := compactSetCookieHeaderVal(val); ok {
 					if out == nil {
 						out = make([]string, 0, len(lines))
 						out = append(out, lines[:j]...)
 					}
-					out = append(out, prefix+origKey+":"+val[:semi]+"; ... [attributes folded]")
+					out = append(out, prefix+origKey+":"+compacted)
 					folded++
 					j++
 					continue

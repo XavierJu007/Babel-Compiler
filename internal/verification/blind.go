@@ -508,6 +508,16 @@ func CheckBlindReadingGrounding(reading BlindReading, candidate string) []string
 				conflict = true
 			}
 		}
+		if conflict && !compatible && kind == "permission" && !relation.Negated && action != "" {
+			if !normSubjectReady {
+				normSubject = NormalizeClause(relation.Subject)
+				normSubjectReady = true
+			}
+			hasCondOrScope := len(relation.Conditions) > 0 || strings.TrimSpace(relation.Scope) != ""
+			if evidenceHasCompatiblePermissionClause(relation.Evidence, action, normSubject, hasCondOrScope) {
+				compatible = true
+			}
+		}
 		if conflict && !compatible {
 			issues = append(issues, fmt.Sprintf("关系 %d 的模态/否定与同一动作的引文冲突", i+1))
 		}
@@ -540,4 +550,253 @@ func unambiguousBlindMarker(marker string) bool {
 	default:
 		return false
 	}
+}
+
+func evidenceHasCompatiblePermissionClause(evidence, action, normSubject string, hasCondOrScope bool) bool {
+	if evidence == "" || action == "" {
+		return false
+	}
+	for i := 0; i < len(evidence); {
+		markerEnd, isPassive, ok := scanBlindPermissionMarkerAt(evidence, i)
+		if !ok {
+			if evidence[i] < utf8.RuneSelf {
+				if IsASCIIIdentifier(evidence[i]) {
+					for i < len(evidence) && evidence[i] < utf8.RuneSelf && IsASCIIIdentifier(evidence[i]) {
+						i++
+					}
+				} else {
+					i++
+				}
+			} else {
+				_, w := utf8.DecodeRuneInString(evidence[i:])
+				i += w
+			}
+			continue
+		}
+		after := evidence[markerEnd:]
+		if isPassive {
+			after = trimLeadingPassiveInfinitiveTo(after)
+		}
+		rawBody := ExtractModalClauseBody(after)
+		matched, hasTrailingCond := permissionBodyMatchesAction(rawBody, action)
+		if matched {
+			scopeEnd := i
+			if isPassive {
+				scopeEnd = trimTrailingPassiveAuxOffset(evidence, i)
+			}
+			permScope, _ := BoundedLocalModalScope(evidence, scopeEnd)
+			if hasCondOrScope || (!hasTrailingCond && (permScope == "" || permScope == normSubject)) {
+				return true
+			}
+		}
+		i = markerEnd
+	}
+	return false
+}
+
+func scanBlindPermissionMarkerAt(s string, i int) (end int, isPassive bool, ok bool) {
+	b := s[i]
+	if b < utf8.RuneSelf {
+		if !IsASCIIIdentifier(b) || (i > 0 && IsASCIIIdentifier(s[i-1])) {
+			return 0, false, false
+		}
+		switch b | 0x20 {
+		case 'm':
+			if HasASCIIFoldAt(s, i, "may") && (i+3 == len(s) || (!IsASCIIIdentifier(s[i+3]) && s[i+3] != '\'')) {
+				if !followedByNegationWord(s, i+3) && !hasImmediateASCIIPreNegation(s, i) {
+					return i + 3, false, true
+				}
+			}
+		case 'c':
+			if HasASCIIFoldAt(s, i, "can") && (i+3 == len(s) || (!IsASCIIIdentifier(s[i+3]) && s[i+3] != '\'')) {
+				if !followedByNegationWord(s, i+3) && !hasImmediateASCIIPreNegation(s, i) {
+					return i + 3, false, true
+				}
+			}
+		case 'a':
+			if HasASCIIFoldAt(s, i, "allowed") && (i+7 == len(s) || !IsASCIIIdentifier(s[i+7])) {
+				if !hasImmediateASCIIPreNegation(s, i) {
+					return i + 7, true, true
+				}
+			}
+		case 'p':
+			if HasASCIIFoldAt(s, i, "permitted") && (i+9 == len(s) || !IsASCIIIdentifier(s[i+9])) {
+				if !hasImmediateASCIIPreNegation(s, i) {
+					return i + 9, true, true
+				}
+			}
+		}
+		return 0, false, false
+	}
+
+	rest := s[i:]
+	switch {
+	case strings.HasPrefix(rest, "允许"):
+		if !hasImmediateCJKPreNegation(s, i) {
+			return i + len("允许"), false, true
+		}
+	case strings.HasPrefix(rest, "可以"):
+		if !hasImmediateCJKPreNegation(s, i) {
+			return i + len("可以"), false, true
+		}
+	case strings.HasPrefix(rest, "仅可"):
+		if !hasImmediateCJKPreNegation(s, i) {
+			return i + len("仅可"), false, true
+		}
+	case strings.HasPrefix(rest, "才可"):
+		if !hasImmediateCJKPreNegation(s, i) {
+			return i + len("才可"), false, true
+		}
+	case strings.HasPrefix(rest, "可"):
+		if !hasImmediateCJKPreNegation(s, i) && !hasDisqualifyingKeNeighbors(s, i, i+len("可")) {
+			return i + len("可"), false, true
+		}
+	}
+	return 0, false, false
+}
+
+func followedByNegationWord(s string, pos int) bool {
+	j := pos
+	for j < len(s) && IsRE2Space(s[j]) {
+		j++
+	}
+	if j == pos || j >= len(s) {
+		return false
+	}
+	if HasASCIIFoldAt(s, j, "not") && (j+3 == len(s) || !IsASCIIIdentifier(s[j+3])) {
+		return true
+	}
+	if HasASCIIFoldAt(s, j, "never") && (j+5 == len(s) || !IsASCIIIdentifier(s[j+5])) {
+		return true
+	}
+	return false
+}
+
+func hasImmediateASCIIPreNegation(s string, pos int) bool {
+	seg := s[:pos]
+	if boundary := strings.LastIndexAny(seg, ",;.:!?()[]\n\r，；。！？："); boundary >= 0 {
+		_, w := utf8.DecodeRuneInString(seg[boundary:])
+		seg = seg[boundary+w:]
+	}
+	for _, field := range strings.Fields(seg) {
+		w := strings.ToLower(strings.Trim(field, `"'`+"`"))
+		switch w {
+		case "not", "no", "never", "none", "nobody", "nothing", "neither", "nor",
+			"cannot", "can't", "won't", "don't", "doesn't", "didn't",
+			"isn't", "aren't", "wasn't", "weren't", "shouldn't", "mustn't",
+			"couldn't", "wouldn't", "mayn't", "without", "hardly", "barely",
+			"seldom", "rarely":
+			return true
+		}
+	}
+	return false
+}
+
+func hasImmediateCJKPreNegation(s string, pos int) bool {
+	if pos <= 0 {
+		return false
+	}
+	prev, _ := utf8.DecodeLastRuneInString(s[:pos])
+	if strings.ContainsRune("不未非勿禁绝严无莫岂何", prev) {
+		return true
+	}
+	seg := s[:pos]
+	if boundary := strings.LastIndexAny(seg, ",，;；。.!！?？\n\r"); boundary >= 0 {
+		_, w := utf8.DecodeRuneInString(seg[boundary:])
+		seg = seg[boundary+w:]
+	}
+	trimmed := strings.TrimSpace(seg)
+	for _, neg := range []string{"不得", "禁止", "严禁", "绝不", "不能", "无法", "无权", "未经", "未曾", "不可", "不允许", "不可以"} {
+		if strings.HasSuffix(trimmed, neg) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDisqualifyingKeNeighbors(s string, start, end int) bool {
+	if start > 0 {
+		prev, _ := utf8.DecodeLastRuneInString(s[:start])
+		if prev == '宁' || prev == '认' {
+			return true
+		}
+	}
+	if end < len(s) {
+		next, _ := utf8.DecodeRuneInString(s[end:])
+		if strings.ContainsRune("不未否无能惜怕疑见靠是", next) {
+			return true
+		}
+	}
+	return false
+}
+
+func trimLeadingPassiveInfinitiveTo(after string) string {
+	trimmed := strings.TrimLeft(after, " \t")
+	if len(trimmed) >= 3 && HasASCIIFoldAt(trimmed, 0, "to") && IsRE2Space(trimmed[2]) {
+		return trimmed[3:]
+	}
+	return after
+}
+
+func trimTrailingPassiveAuxOffset(s string, pos int) int {
+	end := pos
+	for step := 0; step < 2; step++ {
+		i := end
+		for i > 0 && (s[i-1] == ' ' || s[i-1] == '\t') {
+			i--
+		}
+		wordEnd := i
+		for i > 0 && IsASCIIIdentifier(s[i-1]) {
+			i--
+		}
+		if i == wordEnd {
+			break
+		}
+		w := strings.ToLower(s[i:wordEnd])
+		switch w {
+		case "is", "are", "be", "was", "were", "will", "shall", "would", "could", "should", "may", "can":
+			end = i
+		default:
+			return end
+		}
+	}
+	return end
+}
+
+func permissionBodyMatchesAction(rawBody, action string) (matched, hasTrailingCond bool) {
+	if rawBody == "" || action == "" {
+		return false, false
+	}
+	if NormalizeClause(rawBody) == action {
+		return true, false
+	}
+	for _, part := range CoordinatedModalItems(rawBody) {
+		if NormalizeClause(part) == action {
+			return true, false
+		}
+	}
+	cut := -1
+	lowerBody := strings.ToLower(rawBody)
+	for _, sep := range []string{" only if ", " only when ", " if ", " when ", " unless ", " provided ", " in case ", " once ", " after ", " upon "} {
+		if idx := strings.Index(lowerBody, sep); idx > 0 && (cut < 0 || idx < cut) {
+			cut = idx
+		}
+	}
+	for _, sep := range []string{"（", "("} {
+		if idx := strings.Index(rawBody, sep); idx > 0 && (cut < 0 || idx < cut) {
+			cut = idx
+		}
+	}
+	if cut > 0 {
+		head := strings.TrimSpace(rawBody[:cut])
+		if NormalizeClause(head) == action {
+			return true, true
+		}
+		for _, part := range CoordinatedModalItems(head) {
+			if NormalizeClause(part) == action {
+				return true, true
+			}
+		}
+	}
+	return false, false
 }

@@ -1786,7 +1786,16 @@ func TestW54DistillNewToolsCodingAgentIdempotence(t *testing.T) {
 		{
 			name: "http_dump",
 			raw:  httpSB.String(),
-			want: []string{"verbose HTTP headers", "[attributes folded]", "< retry-after: 30", "< x-request-id: req-1", "{\"error\":\"rate_limited\"}"},
+			want: []string{
+				"verbose HTTP headers",
+				"< x-ratelimit-remaining: 0",
+				"< content-security-policy:",
+				"< strict-transport-security:",
+				"< set-cookie: sess=xyz; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly; Secure; SameSite=Lax",
+				"< retry-after: 30",
+				"< x-request-id: req-1",
+				"{\"error\":\"rate_limited\"}",
+			},
 		},
 		{
 			name: "tsc_vite",

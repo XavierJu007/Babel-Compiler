@@ -2344,10 +2344,8 @@ func foldCompilerDiagsAndRepeats(lines []string) ([]string, int) {
 			if _, _, _, _, isNextDiag := parseCompilerDiagLine(nxt); isNextDiag {
 				break
 			}
-			if end < i+3 {
-				sigBuf = append(sigBuf, '\n')
-				sigBuf = append(sigBuf, nxt...)
-			}
+			sigBuf = append(sigBuf, '\n')
+			sigBuf = append(sigBuf, nxt...)
 			end++
 		}
 		gid, exists := sigToGroup[string(sigBuf)]
@@ -2382,7 +2380,7 @@ func foldCompilerDiagsAndRepeats(lines []string) ([]string, int) {
 			if len(grp) >= 3 {
 				if grp[0] == diagCursor {
 					var treeFolded int
-					out, treeFolded = appendDiagLinesFoldingDeepTree(out, lines, ent.startIdx, ent.endIdx)
+					out, treeFolded = appendDiagLinesFoldingDeepTree(out, lines, ent.code, ent.startIdx, ent.endIdx)
 					folded += treeFolded
 					locs := make([]string, 0, len(grp)-1)
 					for _, gIdx := range grp[1:] {
@@ -2400,7 +2398,7 @@ func foldCompilerDiagsAndRepeats(lines []string) ([]string, int) {
 				continue
 			}
 			var treeFolded int
-			out, treeFolded = appendDiagLinesFoldingDeepTree(out, lines, ent.startIdx, ent.endIdx)
+			out, treeFolded = appendDiagLinesFoldingDeepTree(out, lines, ent.code, ent.startIdx, ent.endIdx)
 			folded += treeFolded
 			diagCursor++
 			i = ent.endIdx
@@ -2501,8 +2499,86 @@ func foldCompilerDiagsAndRepeats(lines []string) ([]string, int) {
 	return out, folded
 }
 
-func appendDiagLinesFoldingDeepTree(out, lines []string, start, end int) ([]string, int) {
+func hasTSErrorCode(code, header string) bool {
+	if len(code) >= 6 && strings.HasPrefix(code, "TS") && isAllASCIIDigits(code[2:]) {
+		return true
+	}
+	pos := 0
+	for pos < len(header) {
+		rel := strings.Index(header[pos:], "TS")
+		if rel < 0 {
+			break
+		}
+		idx := pos + rel
+		if idx > 0 {
+			prev := header[idx-1]
+			if (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_' {
+				pos = idx + 2
+				continue
+			}
+		}
+		d := idx + 2
+		for d < len(header) && header[d] >= '0' && header[d] <= '9' {
+			d++
+		}
+		if d-idx >= 6 && (d == len(header) || header[d] == ':' || header[d] == ' ' || header[d] == ')') {
+			return true
+		}
+		pos = idx + 2
+	}
+	return false
+}
+
+func hasTSAssignabilityMarker(line string) bool {
+	return strings.Contains(line, "is not assignable to") ||
+		strings.Contains(line, "Types of property ") ||
+		strings.Contains(line, "Types of parameters ") ||
+		strings.Contains(line, "are incompatible") ||
+		strings.Contains(line, "is not comparable to") ||
+		strings.Contains(line, "has no properties in common with type")
+}
+
+func isNonTSCompilerContinuationLine(line string) bool {
+	t := strings.TrimSpace(line)
+	if t == "" {
+		return false
+	}
+	return strings.HasPrefix(t, "error:") ||
+		strings.HasPrefix(t, "error[") ||
+		strings.HasPrefix(t, "warning:") ||
+		strings.HasPrefix(t, "warning[") ||
+		strings.HasPrefix(t, "note:") ||
+		strings.HasPrefix(t, "help:") ||
+		strings.HasPrefix(t, "--> ") ||
+		strings.HasPrefix(t, "| ") ||
+		t == "|"
+}
+
+func isTSAssignabilityDiagTree(code string, lines []string, start, end int) bool {
 	if end-start <= 4 {
+		return false
+	}
+	hasTSCode := hasTSErrorCode(code, lines[start])
+	markerCount := 0
+	if hasTSAssignabilityMarker(lines[start]) {
+		markerCount++
+	}
+	for k := start + 1; k < end; k++ {
+		if isNonTSCompilerContinuationLine(lines[k]) {
+			return false
+		}
+		if hasTSAssignabilityMarker(lines[k]) {
+			markerCount++
+		}
+	}
+	if hasTSCode {
+		return markerCount >= 1
+	}
+	return markerCount >= 2
+}
+
+func appendDiagLinesFoldingDeepTree(out, lines []string, code string, start, end int) ([]string, int) {
+	if !isTSAssignabilityDiagTree(code, lines, start, end) {
 		return append(out, lines[start:end]...), 0
 	}
 	folded := end - start - 3

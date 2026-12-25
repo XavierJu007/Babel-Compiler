@@ -793,3 +793,375 @@ func TestCheckBlindReadingGroundingConditionalModalityConflict(t *testing.T) {
 		})
 	}
 }
+
+func TestW58CheckBlindReadingGroundingConditionalPermissionExceptions(t *testing.T) {
+	hasModalityConflict := func(issues []string) bool {
+		for _, iss := range issues {
+			if strings.Contains(iss, "模态/否定与同一动作的引文冲突") {
+				return true
+			}
+		}
+		return false
+	}
+
+	validCases := []struct {
+		name      string
+		candidate string
+		entities  []string
+		rel       BlindRelation
+	}{
+		{
+			name:      "english_may_conditional_exception",
+			candidate: "Users must not delete records; if role==admin, users may delete records.",
+			entities:  []string{"users", "records"},
+			rel: BlindRelation{
+				Subject:    "users",
+				Relation:   "delete",
+				Object:     "records",
+				Conditions: []string{"role==admin"},
+				Modality:   "permission",
+				Evidence:   "Users must not delete records; if role==admin, users may delete records.",
+			},
+		},
+		{
+			name:      "english_can_conditional_exception",
+			candidate: "Users must not delete records; if role==admin, users can delete records.",
+			entities:  []string{"users", "records"},
+			rel: BlindRelation{
+				Subject:    "users",
+				Relation:   "delete",
+				Object:     "records",
+				Conditions: []string{"role==admin"},
+				Modality:   "permission",
+				Evidence:   "Users must not delete records; if role==admin, users can delete records.",
+			},
+		},
+		{
+			name:      "english_allowed_conditional_exception",
+			candidate: "Users must not delete records; if role==admin, users are allowed to delete records.",
+			entities:  []string{"users", "records"},
+			rel: BlindRelation{
+				Subject:    "users",
+				Relation:   "delete",
+				Object:     "records",
+				Conditions: []string{"role==admin"},
+				Modality:   "permission",
+				Evidence:   "Users must not delete records; if role==admin, users are allowed to delete records.",
+			},
+		},
+		{
+			name:      "english_permitted_conditional_exception",
+			candidate: "Users must not delete records; if role==admin, users are permitted to delete records.",
+			entities:  []string{"users", "records"},
+			rel: BlindRelation{
+				Subject:    "users",
+				Relation:   "delete",
+				Object:     "records",
+				Conditions: []string{"role==admin"},
+				Modality:   "permission",
+				Evidence:   "Users must not delete records; if role==admin, users are permitted to delete records.",
+			},
+		},
+		{
+			name:      "english_trailing_if_conditional_exception",
+			candidate: "Users must not delete records; users may delete records if role==admin.",
+			entities:  []string{"users", "records"},
+			rel: BlindRelation{
+				Subject:    "users",
+				Relation:   "delete",
+				Object:     "records",
+				Conditions: []string{"role==admin"},
+				Modality:   "permission",
+				Evidence:   "Users must not delete records; users may delete records if role==admin.",
+			},
+		},
+		{
+			name:      "english_subjectless_prohibition_scoped_admins_allowed",
+			candidate: "Must not delete records; admins are allowed to delete records.",
+			entities:  []string{"admins", "records"},
+			rel: BlindRelation{
+				Subject:  "admins",
+				Relation: "delete",
+				Object:   "records",
+				Modality: "permission",
+				Evidence: "Must not delete records; admins are allowed to delete records.",
+			},
+		},
+		{
+			name:      "chinese_ke_conditional_exception_default_subject",
+			candidate: "默认禁止导出；授权后可导出",
+			entities:  []string{"导出"},
+			rel: BlindRelation{
+				Subject:    "默认",
+				Relation:   "导出",
+				Object:     "",
+				Conditions: []string{"授权后"},
+				Modality:   "permission",
+				Evidence:   "默认禁止导出；授权后可导出",
+			},
+		},
+		{
+			name:      "chinese_ke_conditional_exception_subjectless",
+			candidate: "禁止导出；授权后可导出",
+			entities:  []string{"导出"},
+			rel: BlindRelation{
+				Subject:    "",
+				Relation:   "导出",
+				Object:     "",
+				Conditions: []string{"授权后"},
+				Modality:   "permission",
+				Evidence:   "禁止导出；授权后可导出",
+			},
+		},
+		{
+			name:      "chinese_keyi_conditional_exception",
+			candidate: "禁止导出；授权后可以导出",
+			entities:  []string{"导出"},
+			rel: BlindRelation{
+				Subject:    "",
+				Relation:   "导出",
+				Object:     "",
+				Conditions: []string{"授权后"},
+				Modality:   "permission",
+				Evidence:   "禁止导出；授权后可以导出",
+			},
+		},
+		{
+			name:      "chinese_yunxu_conditional_exception",
+			candidate: "禁止导出；授权后允许导出",
+			entities:  []string{"导出"},
+			rel: BlindRelation{
+				Subject:    "",
+				Relation:   "导出",
+				Object:     "",
+				Conditions: []string{"授权后"},
+				Modality:   "permission",
+				Evidence:   "禁止导出；授权后允许导出",
+			},
+		},
+		{
+			name:      "epistemic_may_uncertain_not_falsely_flagged",
+			candidate: "The worker may fail under heavy load.",
+			entities:  []string{"worker"},
+			rel: BlindRelation{
+				Subject:  "worker",
+				Relation: "fail",
+				Object:   "under heavy load",
+				Modality: "uncertain",
+				Evidence: "The worker may fail under heavy load.",
+			},
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run("accept_"+tc.name, func(t *testing.T) {
+			issues := CheckBlindReadingGrounding(BlindReading{
+				Entities:  tc.entities,
+				Relations: []BlindRelation{tc.rel},
+			}, tc.candidate)
+			if len(issues) > 0 {
+				t.Fatalf("expected valid conditional permission grounding to pass, got issues: %v", issues)
+			}
+		})
+	}
+
+	rejectCases := []struct {
+		name      string
+		candidate string
+		entities  []string
+		rel       BlindRelation
+	}{
+		{
+			name:      "must_not_flipped_to_obligation",
+			candidate: "Users must not delete records.",
+			entities:  []string{"users", "records"},
+			rel: BlindRelation{
+				Subject:  "users",
+				Relation: "delete",
+				Object:   "records",
+				Modality: "obligation",
+				Evidence: "Users must not delete records.",
+			},
+		},
+		{
+			name:      "must_not_flipped_to_permission_without_exception",
+			candidate: "Users must not delete records.",
+			entities:  []string{"users", "records"},
+			rel: BlindRelation{
+				Subject:  "users",
+				Relation: "delete",
+				Object:   "records",
+				Modality: "permission",
+				Evidence: "Users must not delete records.",
+			},
+		},
+		{
+			name:      "must_not_flipped_to_conditional_permission_hallucinated_condition",
+			candidate: "Users must not delete records.",
+			entities:  []string{"users", "records"},
+			rel: BlindRelation{
+				Subject:    "users",
+				Relation:   "delete",
+				Object:     "records",
+				Conditions: []string{"role==admin"},
+				Modality:   "permission",
+				Evidence:   "Users must not delete records.",
+			},
+		},
+		{
+			name:      "conditional_exception_flipped_to_obligation",
+			candidate: "Users must not delete records; if role==admin, users may delete records.",
+			entities:  []string{"users", "records"},
+			rel: BlindRelation{
+				Subject:    "users",
+				Relation:   "delete",
+				Object:     "records",
+				Conditions: []string{"role==admin"},
+				Modality:   "obligation",
+				Evidence:   "Users must not delete records; if role==admin, users may delete records.",
+			},
+		},
+		{
+			name:      "conditional_exception_dropped_condition_unconditional_permission",
+			candidate: "Users must not delete records; if role==admin, users may delete records.",
+			entities:  []string{"users", "records"},
+			rel: BlindRelation{
+				Subject:  "users",
+				Relation: "delete",
+				Object:   "records",
+				Modality: "permission",
+				Evidence: "Users must not delete records; if role==admin, users may delete records.",
+			},
+		},
+		{
+			name:      "may_not_is_not_permission",
+			candidate: "Users must not delete records; guests may not delete records.",
+			entities:  []string{"users", "records"},
+			rel: BlindRelation{
+				Subject:    "users",
+				Relation:   "delete",
+				Object:     "records",
+				Conditions: []string{"guests"},
+				Modality:   "permission",
+				Evidence:   "Users must not delete records; guests may not delete records.",
+			},
+		},
+		{
+			name:      "cannot_and_cant_not_permission",
+			candidate: "Users must not delete records; guests can't delete records and cannot delete records.",
+			entities:  []string{"users", "records"},
+			rel: BlindRelation{
+				Subject:    "users",
+				Relation:   "delete",
+				Object:     "records",
+				Conditions: []string{"guests"},
+				Modality:   "permission",
+				Evidence:   "Users must not delete records; guests can't delete records and cannot delete records.",
+			},
+		},
+		{
+			name:      "not_allowed_is_not_permission",
+			candidate: "Users must not delete records; guests are not allowed to delete records.",
+			entities:  []string{"users", "records"},
+			rel: BlindRelation{
+				Subject:    "users",
+				Relation:   "delete",
+				Object:     "records",
+				Conditions: []string{"guests"},
+				Modality:   "permission",
+				Evidence:   "Users must not delete records; guests are not allowed to delete records.",
+			},
+		},
+		{
+			name:      "not_permitted_is_not_permission",
+			candidate: "Users must not delete records; guests are not permitted to delete records.",
+			entities:  []string{"users", "records"},
+			rel: BlindRelation{
+				Subject:    "users",
+				Relation:   "delete",
+				Object:     "records",
+				Conditions: []string{"guests"},
+				Modality:   "permission",
+				Evidence:   "Users must not delete records; guests are not permitted to delete records.",
+			},
+		},
+		{
+			name:      "no_guest_may_is_not_permission",
+			candidate: "Users must not delete records; no guest may delete records.",
+			entities:  []string{"users", "records"},
+			rel: BlindRelation{
+				Subject:    "users",
+				Relation:   "delete",
+				Object:     "records",
+				Conditions: []string{"guests"},
+				Modality:   "permission",
+				Evidence:   "Users must not delete records; no guest may delete records.",
+			},
+		},
+		{
+			name:      "chinese_buke_is_not_permission",
+			candidate: "禁止导出；未授权不可导出",
+			entities:  []string{"导出"},
+			rel: BlindRelation{
+				Subject:    "",
+				Relation:   "导出",
+				Object:     "",
+				Conditions: []string{"未授权"},
+				Modality:   "permission",
+				Evidence:   "禁止导出；未授权不可导出",
+			},
+		},
+		{
+			name:      "chinese_bukeyi_and_buyunxu_not_permission",
+			candidate: "禁止导出；未授权不可以导出，也不允许导出",
+			entities:  []string{"导出"},
+			rel: BlindRelation{
+				Subject:    "",
+				Relation:   "导出",
+				Object:     "",
+				Conditions: []string{"未授权"},
+				Modality:   "permission",
+				Evidence:   "禁止导出；未授权不可以导出，也不允许导出",
+			},
+		},
+		{
+			name:      "chinese_keneng_is_not_permission",
+			candidate: "禁止导出；可能导出",
+			entities:  []string{"导出"},
+			rel: BlindRelation{
+				Subject:    "",
+				Relation:   "导出",
+				Object:     "",
+				Conditions: []string{"可能"},
+				Modality:   "permission",
+				Evidence:   "禁止导出；可能导出",
+			},
+		},
+		{
+			name:      "negated_permission_not_rescued",
+			candidate: "禁止导出；授权后可导出",
+			entities:  []string{"导出"},
+			rel: BlindRelation{
+				Subject:    "",
+				Relation:   "导出",
+				Object:     "",
+				Conditions: []string{"授权后"},
+				Modality:   "permission",
+				Negated:    true,
+				Evidence:   "禁止导出；授权后可导出",
+			},
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			issues := CheckBlindReadingGrounding(BlindReading{
+				Entities:  tc.entities,
+				Relations: []BlindRelation{tc.rel},
+			}, tc.candidate)
+			if !hasModalityConflict(issues) {
+				t.Fatalf("expected modality conflict issue, got: %v", issues)
+			}
+		})
+	}
+}
