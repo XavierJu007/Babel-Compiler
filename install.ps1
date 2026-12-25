@@ -591,8 +591,8 @@ try {
     $extractDir = Join-Path $tmpDir 'extract'
 
     Write-Step "Downloading Babel $tag (windows/$arch)..."
-    Invoke-WebRequest -Uri $assetUrl -OutFile $zipPath -UseBasicParsing
-    Invoke-WebRequest -Uri $sumsUrl -OutFile $sumsPath -UseBasicParsing
+    Invoke-WebRequest -Uri $assetUrl -OutFile $zipPath -UseBasicParsing -TimeoutSec 60
+    Invoke-WebRequest -Uri $sumsUrl -OutFile $sumsPath -UseBasicParsing -TimeoutSec 60
 
     Write-Step 'Verifying SHA256 checksum...'
     $expectedHash = ''

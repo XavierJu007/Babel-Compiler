@@ -2176,3 +2176,146 @@ func TestCLIHelpParityAndScopedCompletions(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIUninstallUsesBabelServeAddrWhenStateMissing(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("BABEL_SERVE_ADDR", "127.0.0.1:18089")
+
+	claudeDir := filepath.Join(home, ".claude")
+	if err := os.MkdirAll(claudeDir, 0755); err != nil {
+		t.Fatalf("mkdir .claude: %v", err)
+	}
+	settingsPath := filepath.Join(claudeDir, "settings.json")
+	if err := os.WriteFile(settingsPath, []byte(`{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:18089"}}`), 0644); err != nil {
+		t.Fatalf("write settings.json: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := runUninstallCommand([]string{"--target", "claude", "--json"}, strings.NewReader(""), &stdout, &stderr); code != 0 {
+		t.Fatalf("runUninstallCommand failed code=%d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+	raw, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatalf("read settings.json: %v", err)
+	}
+	if strings.Contains(string(raw), "18089") {
+		t.Fatalf("expected custom BABEL_SERVE_ADDR to be unwired even without install-state.json, got %s", string(raw))
+	}
+}
+
+func TestCLIInstallShellFishAndPowerShell(t *testing.T) {
+	// 1. fish
+	fishHome := t.TempDir()
+	t.Setenv("HOME", fishHome)
+	t.Setenv("USERPROFILE", fishHome)
+	t.Setenv("SHELL", "/usr/local/bin/fish")
+	var out, errBuf bytes.Buffer
+	if code := runInstallCommand([]string{"--target", "shell", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("fish install failed code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	fishPath := filepath.Join(fishHome, ".config", "fish", "config.fish")
+	fishBytes, err := os.ReadFile(fishPath)
+	if err != nil {
+		t.Fatalf("read fish config: %v", err)
+	}
+	if !strings.Contains(string(fishBytes), `set -gx ANTHROPIC_BASE_URL "http://127.0.0.1:8080"`) {
+		t.Fatalf("expected fish set -gx in %s, got:\n%s", fishPath, string(fishBytes))
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runUninstallCommand([]string{"--target", "shell", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("fish uninstall failed code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	if _, statErr := os.Stat(fishPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected newly created fish config to be removed on uninstall, err=%v", statErr)
+	}
+
+	// 2. pwsh
+	psHome := t.TempDir()
+	psProfile := filepath.Join(psHome, "pwsh", "Microsoft.PowerShell_profile.ps1")
+	t.Setenv("HOME", psHome)
+	t.Setenv("USERPROFILE", psHome)
+	t.Setenv("SHELL", "pwsh")
+	t.Setenv("PROFILE", psProfile)
+	out.Reset()
+	errBuf.Reset()
+	if code := runInstallCommand([]string{"--target", "shell", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("pwsh install failed code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	psBytes, err := os.ReadFile(psProfile)
+	if err != nil {
+		t.Fatalf("read ps profile: %v", err)
+	}
+	if !strings.Contains(string(psBytes), `$env:ANTHROPIC_BASE_URL = 'http://127.0.0.1:8080'`) {
+		t.Fatalf("expected pwsh $env: in %s, got:\n%s", psProfile, string(psBytes))
+	}
+}
+
+func TestCLIInstallClaudeDesktopTarget(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+
+	var out, errBuf bytes.Buffer
+	if code := runInstallCommand([]string{"--target", "claude-desktop", "--mcp", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("claude-desktop install failed code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	var res struct {
+		OK bool `json:"ok"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil || !res.OK {
+		t.Fatalf("unexpected claude-desktop install json: %s", out.String())
+	}
+	tgt, ok := findAgentTarget("claude-desktop")
+	if !ok {
+		t.Fatal("claude-desktop target not registered")
+	}
+	det := tgt.Detect(installContext{HomeDir: home, Env: os.Getenv})
+	if !det.Installed || len(det.ConfigPaths) != 1 {
+		t.Fatalf("expected claude-desktop to be detected after install, got %+v", det)
+	}
+	cfgBytes, err := os.ReadFile(det.ConfigPaths[0])
+	if err != nil {
+		t.Fatalf("read claude_desktop_config.json: %v", err)
+	}
+	if !strings.Contains(string(cfgBytes), `"mcpServers"`) || !strings.Contains(string(cfgBytes), `"babel"`) {
+		t.Fatalf("expected mcpServers.babel in %s, got %s", det.ConfigPaths[0], string(cfgBytes))
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runUninstallCommand([]string{"--target", "claude-desktop", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("claude-desktop uninstall failed code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	if _, statErr := os.Stat(det.ConfigPaths[0]); !os.IsNotExist(statErr) {
+		t.Fatalf("expected newly created claude_desktop_config.json to be removed on uninstall, err=%v", statErr)
+	}
+}
+
+func TestCLIWrapOccupiedServePortDiagnostic(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	foreignSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer foreignSrv.Close()
+	addr := strings.TrimPrefix(foreignSrv.URL, "http://")
+
+	var stdout, stderr bytes.Buffer
+	code := runCLIWrap([]string{"-serve", addr, "--", "echo", "hi"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("expected exit code 1 for occupied non-Babel port, got %d (err=%s)", code, stderr.String())
+	}
+	errStr := stderr.String()
+	if strings.Contains(errStr, "address already in use") {
+		t.Fatalf("expected explicit port-conflict diagnostic instead of raw bind error, got: %s", errStr)
+	}
+	if !strings.Contains(errStr, "non-Babel") && !strings.Contains(errStr, "非 Babel") {
+		t.Fatalf("expected non-Babel port-conflict diagnostic, got: %s", errStr)
+	}
+}

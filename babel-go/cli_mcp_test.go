@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -96,8 +97,8 @@ func TestMCPProtocolLifecycleAndToolsList(t *testing.T) {
 	if err := json.Unmarshal([]byte(outLines[2]), &listResp); err != nil {
 		t.Fatalf("decode tools/list response: %v", err)
 	}
-	if len(listResp.Result.Tools) != 4 {
-		t.Fatalf("expected 4 MCP tools, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 7 {
+		t.Fatalf("expected 7 MCP tools, got %d", len(listResp.Result.Tools))
 	}
 	seen := make(map[string]bool)
 	for _, tool := range listResp.Result.Tools {
@@ -106,7 +107,7 @@ func TestMCPProtocolLifecycleAndToolsList(t *testing.T) {
 			t.Fatalf("tool %s missing inputSchema", tool.Name)
 		}
 	}
-	for _, want := range []string{"babel_compile", "babel_analyze", "babel_validate", "babel_proxy_status"} {
+	for _, want := range []string{"babel_compile", "babel_analyze", "babel_validate", "babel_proxy_status", "babel_doctor", "babel_proxy_ledger", "babel_preview_compaction"} {
 		if !seen[want] {
 			t.Fatalf("missing tool %s in tools/list", want)
 		}
@@ -198,19 +199,15 @@ func TestMCPCompileValidateProxyStatusAndErrorCodes(t *testing.T) {
 		t.Fatalf("writeConfigFile: %v", err)
 	}
 
-	proxyHealthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/healthz" {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status": "ok",
-			"roi":    map[string]any{"net_saved_tokens": 420},
-		})
-	}))
-	defer proxyHealthSrv.Close()
-	proxyAddr := strings.TrimPrefix(proxyHealthSrv.URL, "http://")
+	proxyAddr, shutdownProxy, _, proxyErr := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr: "127.0.0.1:0",
+		Quiet:         true,
+		Ephemeral:     true,
+	})
+	if proxyErr != nil {
+		t.Fatalf("startEmbeddedProxyServer: %v", proxyErr)
+	}
+	defer shutdownProxy()
 
 	prettyJSON := "{\n  \"service\": \"babel-proxy\",\n  \"listen\": \"127.0.0.1\",\n  \"port\": 8080,\n  \"strict_gate\": true,\n  \"retries\": 3,\n  \"features\": [\n    \"tool-compaction\",\n    \"mcp-stdio\",\n    \"roi-ledger\"\n  ]\n}"
 
@@ -317,7 +314,7 @@ func TestMCPCompileValidateProxyStatusAndErrorCodes(t *testing.T) {
 		// 8. Parse error (-32700)
 		`{"jsonrpc":"2.0","id":8,`,
 		// 9. Unknown method (-32601)
-		`{"jsonrpc":"2.0","id":9,"method":"resources/list"}`,
+		`{"jsonrpc":"2.0","id":9,"method":"babel/unknown_method"}`,
 		// 10. Unknown tool (-32602)
 		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}`,
 	}
@@ -853,8 +850,8 @@ func TestMCPHardeningBoundsSanitizationAndOptionParity(t *testing.T) {
 		t.Fatalf("expected blind_read passed validation, got %+v", blindPayload.Validation)
 	}
 
-	// Verify babel_proxy_status bounded error body
-	if len(outLines[10]) > 400 {
+	// Verify babel_proxy_status bounded error/offline body
+	if len(outLines[10]) > 600 {
 		t.Fatalf("expected bounded proxy status error output, got len=%d: %s", len(outLines[10]), outLines[10])
 	}
 
@@ -1088,4 +1085,373 @@ func mustJSONLine(t *testing.T, v any) string {
 		t.Fatalf("marshal test JSON: %v", err)
 	}
 	return string(b)
+}
+
+func TestMCPCompileDeepFailsFastWithoutAPIKey(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("BABEL_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+
+	longPrompt := strings.Repeat("Please carefully preserve all identifiers and error codes while keeping this prompt concise. ", 5)
+	lines, errStr, code := runMCPConversation(t, nil,
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "babel_compile",
+				"arguments": map[string]any{
+					"text":     longPrompt,
+					"strategy": "deep",
+				},
+			},
+		}),
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "babel_compile",
+				"arguments": map[string]any{
+					"text":     longPrompt,
+					"strategy": "auto",
+				},
+			},
+		}),
+	)
+	if code != 0 {
+		t.Fatalf("runCLIMCP failed code=%d err=%s", code, errStr)
+	}
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 responses, got %d: %v", len(lines), lines)
+	}
+
+	var deepResp, autoResp struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &deepResp); err != nil {
+		t.Fatalf("unmarshal deepResp: %v", err)
+	}
+	if !deepResp.Result.IsError {
+		t.Fatalf("expected strategy=deep without API key to return isError=true, got %+v", deepResp.Result)
+	}
+	var deepPayload map[string]any
+	if err := json.Unmarshal([]byte(deepResp.Result.Content[0].Text), &deepPayload); err != nil {
+		t.Fatalf("unmarshal deepPayload: %v", err)
+	}
+	if deepPayload["compiler_configured"] != false || deepPayload["strategy"] != "deep" {
+		t.Fatalf("unexpected deepPayload: %+v", deepPayload)
+	}
+
+	if err := json.Unmarshal([]byte(lines[1]), &autoResp); err != nil {
+		t.Fatalf("unmarshal autoResp: %v", err)
+	}
+	if autoResp.Result.IsError {
+		t.Fatalf("expected strategy=auto without API key to fallback cleanly, got %+v", autoResp.Result)
+	}
+}
+
+func TestMCPResourcesListAndRead(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("BABEL_API_KEY", "sk-secret-value-123456789")
+
+	lines, errStr, code := runMCPConversation(t, nil,
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "initialize",
+			"params":  map[string]any{"protocolVersion": mcpDefaultProtocolVersion},
+		}),
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "resources/list",
+		}),
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      3,
+			"method":  "resources/read",
+			"params":  map[string]any{"uri": "babel://domains"},
+		}),
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      4,
+			"method":  "resources/read",
+			"params":  map[string]any{"uri": "babel://config/summary"},
+		}),
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      5,
+			"method":  "resources/read",
+			"params":  map[string]any{"uri": "babel://unknown"},
+		}),
+	)
+	if code != 0 {
+		t.Fatalf("runCLIMCP failed code=%d err=%s", code, errStr)
+	}
+	if len(lines) != 5 {
+		t.Fatalf("expected 5 responses, got %d: %v", len(lines), lines)
+	}
+
+	var initResp map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &initResp); err != nil {
+		t.Fatalf("unmarshal init: %v", err)
+	}
+	caps := initResp["result"].(map[string]any)["capabilities"].(map[string]any)
+	if _, ok := caps["resources"]; !ok {
+		t.Fatalf("expected initialize capabilities.resources, got %+v", caps)
+	}
+
+	var listResp struct {
+		Result struct {
+			Resources []struct {
+				URI string `json:"uri"`
+			} `json:"resources"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
+		t.Fatalf("unmarshal listResp: %v", err)
+	}
+	if len(listResp.Result.Resources) < 2 {
+		t.Fatalf("expected at least 2 resources, got %+v", listResp.Result.Resources)
+	}
+
+	var domResp struct {
+		Result struct {
+			Contents []struct {
+				URI  string `json:"uri"`
+				Text string `json:"text"`
+			} `json:"contents"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[2]), &domResp); err != nil {
+		t.Fatalf("unmarshal domResp: %v", err)
+	}
+	if len(domResp.Result.Contents) != 1 || !strings.Contains(domResp.Result.Contents[0].Text, `"domains"`) {
+		t.Fatalf("unexpected domains resource: %+v", domResp.Result)
+	}
+
+	if strings.Contains(lines[3], "sk-secret-value-123456789") {
+		t.Fatalf("babel://config/summary leaked raw API key: %s", lines[3])
+	}
+	if !strings.Contains(lines[3], "api_key_masked") {
+		t.Fatalf("expected api_key_masked in babel://config/summary: %s", lines[3])
+	}
+
+	var unkResp struct {
+		Error *mcpRPCError `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(lines[4]), &unkResp); err != nil || unkResp.Error == nil || unkResp.Error.Code != -32002 {
+		t.Fatalf("expected -32002 for unknown resource uri, got %s", lines[4])
+	}
+}
+
+func TestMCPProxyStatusAndLedgerHMACProof(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	// 1. Spoofed /healthz listener without HMAC instance proof must be rejected (reported offline).
+	spoofMux := http.NewServeMux()
+	spoofMux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok","version":"spoof","proxy_speed":{}}`))
+	})
+	spoofSrv := httptest.NewServer(spoofMux)
+	defer spoofSrv.Close()
+	spoofAddr := strings.TrimPrefix(spoofSrv.URL, "http://")
+	t.Setenv("BABEL_SERVE_ADDR", spoofAddr)
+
+	outSpoofLines, errSpoofStr, code := runMCPConversation(t, nil,
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "babel_proxy_status",
+				"arguments": map[string]any{},
+			},
+		}),
+	)
+	if code != 0 || len(outSpoofLines) != 1 {
+		t.Fatalf("runCLIMCP failed: %d %s", code, errSpoofStr)
+	}
+	var spoofEnv struct {
+		Result struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(outSpoofLines[0]), &spoofEnv); err != nil || len(spoofEnv.Result.Content) == 0 {
+		t.Fatalf("unmarshal spoof response: %v %s", err, outSpoofLines[0])
+	}
+	var spoofPayload map[string]any
+	if err := json.Unmarshal([]byte(spoofEnv.Result.Content[0].Text), &spoofPayload); err != nil {
+		t.Fatalf("unmarshal spoof payload: %v", err)
+	}
+	if spoofPayload["instance_proof"] != false || spoofPayload["status"] != "offline" {
+		t.Fatalf("expected spoofed /healthz to be rejected as offline, got %+v", spoofPayload)
+	}
+
+	// 2. Real embedded Babel proxy with BABEL_AUTH_TOKEN and BABEL_SERVE_ADDR.
+	t.Setenv("BABEL_AUTH_TOKEN", "mcp-test-auth-token")
+	proxyAddr, shutdown, _, err := startEmbeddedProxyServer(serverStartOpts{
+		PreferredAddr: "127.0.0.1:0",
+		Quiet:         true,
+		Ephemeral:     true,
+	})
+	if err != nil {
+		t.Fatalf("startEmbeddedProxyServer: %v", err)
+	}
+	defer shutdown()
+	t.Setenv("BABEL_SERVE_ADDR", proxyAddr)
+
+	lines, errRealStr, code := runMCPConversation(t, nil,
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "babel_proxy_status",
+				"arguments": map[string]any{},
+			},
+		}),
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "babel_proxy_ledger",
+				"arguments": map[string]any{"range": "24h"},
+			},
+		}),
+	)
+	if code != 0 {
+		t.Fatalf("runCLIMCP failed: %d %s", code, errRealStr)
+	}
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 responses, got %d: %v", len(lines), lines)
+	}
+	decodeContent := func(line string) map[string]any {
+		t.Helper()
+		var env struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(line), &env); err != nil || env.Result.IsError || len(env.Result.Content) == 0 {
+			t.Fatalf("unexpected MCP result: %v %s", err, line)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(env.Result.Content[0].Text), &doc); err != nil {
+			t.Fatalf("unmarshal content JSON: %v", err)
+		}
+		return doc
+	}
+	statusDoc := decodeContent(lines[0])
+	if statusDoc["instance_proof"] != true || statusDoc["ledger"] == nil {
+		t.Fatalf("expected verified babel_proxy_status with ledger enrichment, got %+v", statusDoc)
+	}
+	ledgerDoc := decodeContent(lines[1])
+	if ledgerDoc["instance_proof"] != true || ledgerDoc["summary"] == nil {
+		t.Fatalf("expected verified babel_proxy_ledger summary, got %+v", ledgerDoc)
+	}
+}
+
+func TestMCPDoctorAndPreviewCompaction(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	var testLog strings.Builder
+	for i := 0; i < 60; i++ {
+		fmt.Fprintf(&testLog, "=== RUN   TestExample%02d\n--- PASS: TestExample%02d (0.01s)\n", i, i)
+	}
+	testLog.WriteString("PASS\nok  \texample.com/pkg\t0.650s\n")
+
+	lines, errStr, code := runMCPConversation(t, nil,
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "babel_doctor",
+				"arguments": map[string]any{},
+			},
+		}),
+		mustJSONLine(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "babel_preview_compaction",
+				"arguments": map[string]any{
+					"keep_recent_tool_results": 1,
+					"tool_result_distill":      "epoch",
+					"messages": []map[string]any{
+						{"role": "system", "content": "You are a helpful assistant.\n\n\n\nAlways preserve `--json`."},
+						{"role": "tool", "content": testLog.String()},
+						{"role": "tool", "content": testLog.String()},
+					},
+				},
+			},
+		}),
+	)
+	if code != 0 {
+		t.Fatalf("runCLIMCP failed code=%d err=%s", code, errStr)
+	}
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 responses, got %d: %v", len(lines), lines)
+	}
+
+	var docEnv, prevEnv struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &docEnv); err != nil {
+		t.Fatalf("unmarshal docEnv: %v", err)
+	}
+	if docEnv.Result.IsError || !strings.Contains(docEnv.Result.Content[0].Text, `"checks"`) {
+		t.Fatalf("unexpected babel_doctor output: %+v", docEnv.Result)
+	}
+
+	if err := json.Unmarshal([]byte(lines[1]), &prevEnv); err != nil {
+		t.Fatalf("unmarshal prevEnv: %v", err)
+	}
+	if prevEnv.Result.IsError {
+		t.Fatalf("babel_preview_compaction returned isError=true: %s", prevEnv.Result.Content[0].Text)
+	}
+	var prev struct {
+		SavedTokens int `json:"saved_tokens"`
+		Messages    []struct {
+			Index  int    `json:"index"`
+			Method string `json:"method"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(prevEnv.Result.Content[0].Text), &prev); err != nil {
+		t.Fatalf("unmarshal prev payload: %v", err)
+	}
+	if prev.SavedTokens <= 0 || len(prev.Messages) != 3 {
+		t.Fatalf("expected positive saved_tokens and 3 messages, got %+v", prev)
+	}
+	if prev.Messages[2].Method != "kept_recent_tool_result" {
+		t.Fatalf("expected newest tool message kept, got %+v", prev.Messages[2])
+	}
 }

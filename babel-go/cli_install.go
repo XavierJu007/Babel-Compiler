@@ -906,10 +906,11 @@ func runUninstallCommand(args []string, stdin io.Reader, stdout, stderr io.Write
 		))
 	}
 
-	serveAddr := strings.TrimSpace(st.ServeAddr)
-	if serveAddr == "" {
-		serveAddr = defaultInstallServeAddr
-	}
+	serveAddr := firstNonEmpty(
+		strings.TrimSpace(st.ServeAddr),
+		strings.TrimSpace(os.Getenv("BABEL_SERVE_ADDR")),
+		defaultInstallServeAddr,
+	)
 	ctx := installContext{
 		HomeDir:    home,
 		ServeAddr:  serveAddr,

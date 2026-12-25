@@ -242,6 +242,39 @@ func checkRunningBabelProxy(rawAddr string) (string, bool) {
 	return addr, ok
 }
 
+func diagnoseOccupiedWrapServePort(rawAddr string, stderr io.Writer) int {
+	addr, _, err := localProbeAddress(rawAddr)
+	if err != nil || !isLocalProbeAddr(addr) {
+		return 0
+	}
+	conn, dialErr := net.DialTimeout("tcp", addr, 300*time.Millisecond)
+	if dialErr != nil {
+		return 0
+	}
+	_ = conn.Close()
+
+	client := newLocalProbeHTTPClient(addr, 500*time.Millisecond)
+	resp, httpErr := client.Get("http://" + addr + "/healthz")
+	isBabelService := false
+	if httpErr == nil {
+		isBabelService = resp.Header.Get("X-Babel-Service") == "babel-compiler"
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}
+	if isBabelService {
+		fmt.Fprintf(stderr, cliText(
+			"[Error] 端口 %s 上已在运行一个 Babel 实例，但本机实例身份校验未通过（可能属于其他用户或不同的 HOME/BABEL_RUNTIME_DIR），无法安全复用或重复绑定；请更换 -serve 端口，或省略 -serve 使用隔离临时代理。\n",
+			"[Error] A Babel instance is already listening on %s, but instance-proof verification failed (it may belong to another user or a different HOME/BABEL_RUNTIME_DIR); choose another -serve port or omit -serve for an isolated ephemeral proxy.\n",
+		), addr)
+		return 1
+	}
+	fmt.Fprintf(stderr, cliText(
+		"[Error] 端口 %s 已被其他非 Babel 进程占用，无法复用或启动代理；请更换 -serve 端口（如 127.0.0.1:8081），或省略 -serve 使用隔离临时代理。\n",
+		"[Error] Port %s is already occupied by a non-Babel process; choose another -serve port (e.g. 127.0.0.1:8081) or omit -serve for an isolated ephemeral proxy.\n",
+	), addr)
+	return 1
+}
+
 func checkRunningBabelProxyWithToken(rawAddr string) (string, string, bool) {
 	addr, boundAddr, err := localProbeAddress(rawAddr)
 	if err != nil || !isLocalProbeAddr(addr) {
@@ -582,6 +615,8 @@ func runCLIWrap(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			proxyAddr = existingAddr
 			reusedToken = token
 			reused = true
+		} else if conflictCode := diagnoseOccupiedWrapServePort(normalizedServe, stderr); conflictCode != 0 {
+			return conflictCode
 		}
 	} else if !hasSessionOverrides {
 		reuseTarget := firstNonEmpty(normalizedEnvServe, defaultWrapReuseAddr)

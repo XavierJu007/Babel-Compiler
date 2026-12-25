@@ -31,11 +31,14 @@ const (
 	maxMCPKeywordItems        = 128
 	maxMCPKeywordBytes        = 512
 	maxMCPErrorRunes          = 400
-	mcpServerInstructions     = "Babel compiles and compacts verbose prompts/specs while preserving code blocks, file paths, identifiers, CLI flags, numbers, and JSON literals verbatim. " +
+	mcpServerInstructions = "Babel compiles and compacts verbose prompts/specs while preserving code blocks, file paths, identifiers, CLI flags, numbers, and JSON literals verbatim. " +
+		"Read resources babel://domains and babel://config/summary to inspect loaded domain dictionaries and active configuration. " +
 		"Use babel_analyze (zero LLM cost) first to inspect token composition and pick a strategy; " +
 		"use babel_compile (strategy=local for <1ms lossless compaction without an LLM, or auto/deep for semantic compilation); " +
+		"use babel_preview_compaction to preview <1ms local + tool_result distillation on messages[]; " +
 		"use babel_validate to check semantic fidelity between original and compiled text; " +
-		"use babel_proxy_status to inspect the local transparent proxy health and token-savings ROI."
+		"use babel_doctor to run local health/config/NO_PROXY diagnostics; " +
+		"use babel_proxy_status and babel_proxy_ledger to inspect the local transparent proxy health and token-savings ROI."
 )
 
 var isMCPStdinTTY = defaultIsMCPStdinTTY
@@ -488,7 +491,8 @@ func handleMCPLineWithTimeout(rawLine []byte, defaultProfile, defaultStrategy st
 			Result: map[string]any{
 				"protocolVersion": protoVer,
 				"capabilities": map[string]any{
-					"tools": map[string]any{"listChanged": false},
+					"tools":     map[string]any{"listChanged": false},
+					"resources": map[string]any{"subscribe": false, "listChanged": false},
 				},
 				"serverInfo": map[string]any{
 					"name":    "babel-compiler",
@@ -513,6 +517,28 @@ func handleMCPLineWithTimeout(rawLine []byte, defaultProfile, defaultStrategy st
 		}
 	case "tools/call":
 		res, rpcErr := handleMCPToolsCallWithTimeout(req.Params, defaultProfile, defaultStrategy, defaultTimeout)
+		if rpcErr != nil {
+			return &mcpJSONRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   rpcErr,
+			}
+		}
+		return &mcpJSONRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  res,
+		}
+	case "resources/list":
+		return &mcpJSONRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"resources": mcpResourceDefinitions(),
+			},
+		}
+	case "resources/read":
+		res, rpcErr := handleMCPResourcesRead(req.Params, defaultProfile)
 		if rpcErr != nil {
 			return &mcpJSONRPCResponse{
 				JSONRPC: "2.0",
@@ -602,12 +628,64 @@ func mcpToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "babel_proxy_status",
-			"description": "Query /healthz telemetry, latency percentiles, and ROI ledger from a local loopback Babel transparent proxy.",
+			"description": "Query /healthz telemetry, latency percentiles, and optional /api/ledger summary from a verified local loopback Babel transparent proxy.",
 			"inputSchema": map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"addr": map[string]any{"type": "string", "description": "Loopback host:port (defaults to 127.0.0.1:8080)"},
+					"addr": map[string]any{"type": "string", "description": "Loopback host:port (defaults to BABEL_SERVE_ADDR or 127.0.0.1:8080)"},
+				},
+			},
+		},
+		{
+			"name":        "babel_doctor",
+			"description": "Run local read-only Babel health checks across config, credentials, upstreams, proxy instance proof, and NO_PROXY.",
+			"inputSchema": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"addr":    map[string]any{"type": "string", "description": "Optional loopback host:port to probe"},
+					"profile": map[string]any{"type": "string", "description": "Optional profile name to inspect"},
+					"probe":   map[string]any{"type": "boolean", "description": "When true, also send a minimal 1-token compiler connectivity probe"},
+				},
+			},
+		},
+		{
+			"name":        "babel_proxy_ledger",
+			"description": "Query /api/ledger from a verified local loopback Babel proxy for actual token savings, Dry-Run potential savings, and net USD ROI.",
+			"inputSchema": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"addr":  map[string]any{"type": "string", "description": "Loopback host:port (defaults to BABEL_SERVE_ADDR or 127.0.0.1:8080)"},
+					"range": map[string]any{"type": "string", "enum": []string{"1h", "24h", "7d"}, "description": "Time window (default 24h)"},
+					"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 200, "description": "Optional max ledger entries"},
+				},
+			},
+		},
+		{
+			"name":        "babel_preview_compaction",
+			"description": "Preview Babel's <1ms deterministic local compaction and tool_result distillation on a messages[] array without calling any upstream or compiler LLM.",
+			"inputSchema": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"messages"},
+				"properties": map[string]any{
+					"messages": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type":     "object",
+							"required": []string{"role", "content"},
+							"properties": map[string]any{
+								"role":    map[string]any{"type": "string"},
+								"content": map[string]any{"type": "string"},
+							},
+						},
+					},
+					"token_encoding":           map[string]any{"type": "string", "enum": []string{"estimate", "cl100k_base", "o200k_base"}},
+					"tool_result_distill":      map[string]any{"type": "string", "enum": []string{"off", "epoch", "aggressive"}},
+					"keep_recent_tool_results": map[string]any{"type": "integer", "minimum": 0, "maximum": 100},
+					"required_keywords":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				},
 			},
 		},
@@ -826,6 +904,14 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 		cancel()
 		if err != nil {
 			if isMCPCompilerNotConfiguredText(err.Error()) {
+				if strategy == "deep" {
+					return makeMCPToolResult(map[string]any{
+						"error":               sanitizeMCPError(err),
+						"compiler_configured": false,
+						"strategy":            strategy,
+						"hint":                `strategy="deep" requires a configured compiler LLM API key. Run "babel init" or "babel -profile main -api-key <key> -save-config", or pass strategy="auto" / "local".`,
+					}, true), nil
+				}
 				enc := strings.TrimSpace(a.TokenEncoding)
 				if enc == "" {
 					cfg := loadConfig()
@@ -1061,22 +1147,32 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 		if err := validateMCPIdentifier("addr", a.Addr, maxMCPAddrBytes); err != nil {
 			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_proxy_status: %s", sanitizeMCPError(err))}
 		}
-		rawAddr := firstNonEmpty(strings.TrimSpace(a.Addr), "127.0.0.1:8080")
+		rawAddr := firstNonEmpty(strings.TrimSpace(a.Addr), strings.TrimSpace(os.Getenv("BABEL_SERVE_ADDR")), "127.0.0.1:8080")
 		host, port, err := loopbackListenAddress(rawAddr)
 		if err != nil {
 			return makeMCPToolResult(map[string]any{"error": sanitizeMCPError(err)}, true), nil
 		}
 		listenAddr := net.JoinHostPort(host, port)
 		targetURL := "http://" + listenAddr + "/healthz"
-		client := newOutboundHTTPClient(5 * time.Second)
-		resp, err := client.Get(targetURL)
+		verifiedAddr, _, alive := checkRunningBabelProxyWithToken(listenAddr)
+		if !alive {
+			return makeMCPToolResult(map[string]any{
+				"status":         "offline",
+				"running":        false,
+				"instance_proof": false,
+				"target":         targetURL,
+				"hint":           fmt.Sprintf("No verified Babel transparent proxy is running at %s. Start it with `babel -serve %s` or `babel daemon start`, or use `babel_compile` / `babel_analyze` offline with strategy=local.", listenAddr, listenAddr),
+			}, false), nil
+		}
+		client := newLocalProbeHTTPClient(verifiedAddr, 5*time.Second)
+		resp, err := client.Get("http://" + verifiedAddr + "/healthz")
 		if err != nil {
 			return makeMCPToolResult(map[string]any{
 				"status":  "offline",
 				"running": false,
 				"target":  targetURL,
 				"detail":  sanitizeMCPError(err),
-				"hint":    fmt.Sprintf("Babel transparent proxy is not running at %s. Start it with `babel -serve %s` or `babel daemon start`, or use `babel_compile` / `babel_analyze` offline with strategy=local.", listenAddr, listenAddr),
+				"hint":    fmt.Sprintf("Babel transparent proxy is not reachable at %s.", listenAddr),
 			}, false), nil
 		}
 		defer resp.Body.Close()
@@ -1097,9 +1193,417 @@ func handleMCPToolsCallWithTimeout(rawParams json.RawMessage, defaultProfile, de
 				"error": fmt.Sprintf("解析 /healthz JSON 失败: %s", sanitizeMCPError(err)),
 			}, true), nil
 		}
+		payload["instance_proof"] = true
+		if ledgerDoc, _, lErr := fetchVerifiedProxyLedger(verifiedAddr, "24h", 0); lErr == nil && ledgerDoc != nil {
+			payload["ledger"] = ledgerDoc
+		}
 		return makeMCPToolResult(payload, false), nil
+
+	case "babel_doctor":
+		var a struct {
+			Addr    string `json:"addr"`
+			Profile string `json:"profile"`
+			Probe   bool   `json:"probe"`
+		}
+		if err := decodeMCPToolArgs(params.Arguments, &a); err != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_doctor: %s", sanitizeMCPError(err))}
+		}
+		if err := validateMCPIdentifier("addr", a.Addr, maxMCPAddrBytes); err != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_doctor: %s", sanitizeMCPError(err))}
+		}
+		if err := validateMCPIdentifier("profile", a.Profile, maxMCPIdentifierBytes); err != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_doctor: %s", sanitizeMCPError(err))}
+		}
+		docArgs := []string{"-json"}
+		if p := firstNonEmpty(strings.TrimSpace(a.Profile), defaultProfile); p != "" {
+			docArgs = append(docArgs, "-profile", p)
+		}
+		if addr := strings.TrimSpace(a.Addr); addr != "" {
+			docArgs = append(docArgs, "-serve", addr)
+		}
+		if a.Probe {
+			docArgs = append(docArgs, "-probe")
+		}
+		var outBuf, errBuf bytes.Buffer
+		_ = runCLIDoctor(docArgs, &outBuf, &errBuf)
+		var report doctorReport
+		if err := json.Unmarshal(outBuf.Bytes(), &report); err != nil {
+			return makeMCPToolResult(map[string]any{
+				"error": fmt.Sprintf("failed to parse doctor report: %s", sanitizeMCPText(firstNonEmpty(errBuf.String(), outBuf.String(), err.Error()), 300)),
+			}, true), nil
+		}
+		return makeMCPToolResult(report, false), nil
+
+	case "babel_proxy_ledger":
+		var a struct {
+			Addr  string `json:"addr"`
+			Range string `json:"range"`
+			Limit int    `json:"limit"`
+		}
+		if err := decodeMCPToolArgs(params.Arguments, &a); err != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_proxy_ledger: %s", sanitizeMCPError(err))}
+		}
+		if err := validateMCPIdentifier("addr", a.Addr, maxMCPAddrBytes); err != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_proxy_ledger: %s", sanitizeMCPError(err))}
+		}
+		rng := firstNonEmpty(strings.TrimSpace(a.Range), "24h")
+		switch rng {
+		case "1h", "24h", "7d":
+		default:
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_proxy_ledger: unsupported range %q", sanitizeMCPText(rng, 20))}
+		}
+		if a.Limit < 0 || a.Limit > 200 {
+			return nil, &mcpRPCError{Code: -32602, Message: "invalid arguments for babel_proxy_ledger: limit must be between 0 and 200"}
+		}
+		rawAddr := firstNonEmpty(strings.TrimSpace(a.Addr), strings.TrimSpace(os.Getenv("BABEL_SERVE_ADDR")), "127.0.0.1:8080")
+		host, port, err := loopbackListenAddress(rawAddr)
+		if err != nil {
+			return makeMCPToolResult(map[string]any{"error": sanitizeMCPError(err)}, true), nil
+		}
+		listenAddr := net.JoinHostPort(host, port)
+		verifiedAddr, _, alive := checkRunningBabelProxyWithToken(listenAddr)
+		if !alive {
+			return makeMCPToolResult(map[string]any{
+				"status":         "offline",
+				"running":        false,
+				"instance_proof": false,
+				"target":         "http://" + listenAddr + "/api/ledger",
+				"hint":           fmt.Sprintf("No verified Babel transparent proxy is running at %s. Start it with `babel -serve %s`.", listenAddr, listenAddr),
+			}, false), nil
+		}
+		ledgerDoc, statusCode, err := fetchVerifiedProxyLedger(verifiedAddr, rng, a.Limit)
+		if err != nil {
+			hint := ""
+			if statusCode == http.StatusUnauthorized {
+				hint = "Proxy /api/ledger requires BABEL_AUTH_TOKEN to be set in the environment."
+			}
+			res := map[string]any{"error": sanitizeMCPError(err)}
+			if hint != "" {
+				res["hint"] = hint
+			}
+			return makeMCPToolResult(res, true), nil
+		}
+		ledgerDoc["instance_proof"] = true
+		return makeMCPToolResult(ledgerDoc, false), nil
+
+	case "babel_preview_compaction":
+		var a struct {
+			Messages              []mcpPreviewMessage `json:"messages"`
+			TokenEncoding         string              `json:"token_encoding"`
+			ToolResultDistill     string              `json:"tool_result_distill"`
+			KeepRecentToolResults *int                `json:"keep_recent_tool_results"`
+			RequiredKeywords      []string            `json:"required_keywords"`
+		}
+		if err := decodeMCPToolArgs(params.Arguments, &a); err != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: %s", sanitizeMCPError(err))}
+		}
+		if len(a.Messages) == 0 {
+			return nil, &mcpRPCError{Code: -32602, Message: "invalid arguments for babel_preview_compaction: messages must be a non-empty array"}
+		}
+		if len(a.Messages) > 512 {
+			return nil, &mcpRPCError{Code: -32602, Message: "invalid arguments for babel_preview_compaction: messages exceeds 512 items"}
+		}
+		if err := validateMCPIdentifier("token_encoding", a.TokenEncoding, maxMCPIdentifierBytes); err != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: %s", sanitizeMCPError(err))}
+		}
+		if err := validateMCPIdentifier("tool_result_distill", a.ToolResultDistill, maxMCPIdentifierBytes); err != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: %s", sanitizeMCPError(err))}
+		}
+		if err := validateMCPKeywords(a.RequiredKeywords); err != nil {
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: %s", sanitizeMCPError(err))}
+		}
+		enc := strings.TrimSpace(a.TokenEncoding)
+		if enc != "" {
+			if err := validateTokenEncoding(enc); err != nil {
+				return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: %s", sanitizeMCPError(err))}
+			}
+		} else {
+			cfg := loadConfig()
+			if p, pErr := resolveCompileProfile(cfg, CompileReq{Profile: defaultProfile}); pErr == nil {
+				enc = p.TokenEncoding
+			}
+		}
+		distillMode := firstNonEmpty(strings.TrimSpace(a.ToolResultDistill), "epoch")
+		switch distillMode {
+		case "off", "epoch", "aggressive":
+		default:
+			return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: unsupported tool_result_distill %q", sanitizeMCPText(distillMode, 32))}
+		}
+		keepRecent := 2
+		if a.KeepRecentToolResults != nil {
+			if *a.KeepRecentToolResults < 0 || *a.KeepRecentToolResults > 100 {
+				return nil, &mcpRPCError{Code: -32602, Message: "invalid arguments for babel_preview_compaction: keep_recent_tool_results must be between 0 and 100"}
+			}
+			keepRecent = *a.KeepRecentToolResults
+		}
+		totalBytes := 0
+		for i, m := range a.Messages {
+			if strings.TrimSpace(m.Role) == "" {
+				return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("invalid arguments for babel_preview_compaction: messages[%d].role must be non-empty", i)}
+			}
+			if !utf8.ValidString(m.Content) {
+				return makeMCPToolResult(map[string]any{"error": fmt.Sprintf("messages[%d].content must be valid UTF-8", i)}, true), nil
+			}
+			totalBytes += len(m.Content)
+			if totalBytes > maxMCPTextBytes {
+				return makeMCPToolResult(map[string]any{"error": fmt.Sprintf("total message content exceeds %d bytes", maxMCPTextBytes)}, true), nil
+			}
+		}
+		return makeMCPToolResult(runMCPPreviewCompaction(a.Messages, enc, distillMode, keepRecent, a.RequiredKeywords), false), nil
 
 	default:
 		return nil, &mcpRPCError{Code: -32602, Message: fmt.Sprintf("unknown tool: %s", sanitizeMCPText(params.Name, 80))}
+	}
+}
+
+type mcpPreviewMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+func fetchVerifiedProxyLedger(verifiedAddr, rng string, limit int) (map[string]any, int, error) {
+	u := fmt.Sprintf("http://%s/api/ledger?range=%s", verifiedAddr, rng)
+	if limit > 0 {
+		u += fmt.Sprintf("&limit=%d", limit)
+	}
+	req, err := http.NewRequest(http.MethodGet, u, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	if authTok := strings.TrimSpace(os.Getenv("BABEL_AUTH_TOKEN")); authTok != "" {
+		req.Header.Set("X-Babel-Auth-Token", authTok)
+		req.Header.Set("Authorization", "Bearer "+authTok)
+	}
+	client := newLocalProbeHTTPClient(verifiedAddr, 5*time.Second)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if readErr != nil {
+		return nil, resp.StatusCode, readErr
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, resp.StatusCode, fmt.Errorf("/api/ledger returned HTTP %d: %s", resp.StatusCode, sanitizeMCPText(string(bodyBytes), 200))
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(bodyBytes, &doc); err != nil {
+		return nil, resp.StatusCode, err
+	}
+	return doc, resp.StatusCode, nil
+}
+
+func runMCPPreviewCompaction(messages []mcpPreviewMessage, encoding, distillMode string, keepRecent int, requiredKeywords []string) map[string]any {
+	startedAt := time.Now()
+	var toolIndices []int
+	for i, m := range messages {
+		if strings.EqualFold(strings.TrimSpace(m.Role), "tool") || strings.EqualFold(strings.TrimSpace(m.Role), "tool_result") {
+			toolIndices = append(toolIndices, i)
+		}
+	}
+	keepSet := make(map[int]bool, keepRecent)
+	if keepRecent > 0 && len(toolIndices) > 0 {
+		start := len(toolIndices) - keepRecent
+		if start < 0 {
+			start = 0
+		}
+		for _, idx := range toolIndices[start:] {
+			keepSet[idx] = true
+		}
+	}
+
+	outMsgs := make([]map[string]any, 0, len(messages))
+	totalOrig := 0
+	totalComp := 0
+	for i, m := range messages {
+		isTool := strings.EqualFold(strings.TrimSpace(m.Role), "tool") || strings.EqualFold(strings.TrimSpace(m.Role), "tool_result")
+		comp := m.Content
+		origTok, compTok := 0, 0
+		changed := false
+		method := "passthrough"
+
+		if isTool && keepSet[i] {
+			origTok = countProxyTokens(m.Content, encoding)
+			compTok = origTok
+			method = "kept_recent_tool_result"
+		} else if isTool && distillMode != "off" {
+			dOut, dOrig, dComp, dChanged := distillToolResultDeterministic(m.Content, encoding, distillMode)
+			if dChanged && strings.TrimSpace(dOut) != "" && dComp < dOrig {
+				comp, origTok, compTok, changed = dOut, dOrig, dComp, true
+				method = "distill_tool_result"
+			} else {
+				lOut, lOrig, lComp, lChanged := localCompressToolResult(m.Content, encoding, requiredKeywords)
+				if lChanged && strings.TrimSpace(lOut) != "" && lComp < lOrig {
+					comp, origTok, compTok, changed = lOut, lOrig, lComp, true
+					method = "local_fast"
+				} else {
+					origTok = dOrig
+					if origTok <= 0 {
+						origTok = countProxyTokens(m.Content, encoding)
+					}
+					compTok = origTok
+				}
+			}
+		} else {
+			lOut, lOrig, lComp, lChanged := localCompressDeterministic(m.Content, encoding, requiredKeywords)
+			if lChanged && strings.TrimSpace(lOut) != "" && lComp < lOrig {
+				comp, origTok, compTok, changed = lOut, lOrig, lComp, true
+				method = "local_fast"
+			} else {
+				origTok = lOrig
+				if origTok <= 0 {
+					origTok = countProxyTokens(m.Content, encoding)
+				}
+				compTok = origTok
+			}
+		}
+		if isTool && keepSet[i] && !changed {
+			method = "kept_recent_tool_result"
+		}
+		totalOrig += origTok
+		totalComp += compTok
+		outMsgs = append(outMsgs, map[string]any{
+			"index":            i,
+			"role":             m.Role,
+			"content":          comp,
+			"original_tokens":  origTok,
+			"compacted_tokens": compTok,
+			"saved_tokens":     origTok - compTok,
+			"changed":          changed,
+			"method":           method,
+		})
+	}
+	saved := totalOrig - totalComp
+	pct := 0.0
+	if totalOrig > 0 {
+		pct = float64(saved) * 100.0 / float64(totalOrig)
+	}
+	return map[string]any{
+		"token_encoding":           normalizeTokenEncoding(encoding),
+		"tool_result_distill":      distillMode,
+		"keep_recent_tool_results": keepRecent,
+		"original_tokens":          totalOrig,
+		"compacted_tokens":         totalComp,
+		"saved_tokens":             saved,
+		"savings_pct":              math.Round(pct*100) / 100,
+		"elapsed_ms":               time.Since(startedAt).Milliseconds(),
+		"messages":                 outMsgs,
+	}
+}
+
+func mcpResourceDefinitions() []map[string]any {
+	return []map[string]any{
+		{
+			"uri":         "babel://domains",
+			"name":        "Babel Domain Dictionaries",
+			"description": "Loaded built-in and custom domain dictionaries with entry counts and sample keywords.",
+			"mimeType":    "application/json",
+		},
+		{
+			"uri":         "babel://config/summary",
+			"name":        "Babel Config Summary",
+			"description": "Active profile, strategy preset, and masked upstream/compiler configuration.",
+			"mimeType":    "application/json",
+		},
+	}
+}
+
+func handleMCPResourcesRead(rawParams json.RawMessage, defaultProfile string) (map[string]any, *mcpRPCError) {
+	if len(bytes.TrimSpace(rawParams)) == 0 {
+		return nil, &mcpRPCError{Code: -32602, Message: "invalid params: missing params object"}
+	}
+	var p struct {
+		URI string `json:"uri"`
+	}
+	if err := decodeMCPToolArgs(rawParams, &p); err != nil || strings.TrimSpace(p.URI) == "" {
+		return nil, &mcpRPCError{Code: -32602, Message: "invalid params: expected non-empty uri"}
+	}
+	uri := strings.TrimSpace(p.URI)
+	switch uri {
+	case "babel://domains":
+		packs := listSortedDomains()
+		items := make([]map[string]any, 0, len(packs))
+		for _, pack := range packs {
+			kwSeen := make(map[string]bool)
+			var keywords []string
+			for _, e := range pack.Entries {
+				for _, kw := range e.UseWhen {
+					kw = strings.TrimSpace(kw)
+					if kw != "" && !kwSeen[kw] {
+						kwSeen[kw] = true
+						keywords = append(keywords, kw)
+						if len(keywords) >= 12 {
+							break
+						}
+					}
+				}
+				if len(keywords) >= 12 {
+					break
+				}
+			}
+			items = append(items, map[string]any{
+				"name":        pack.Name,
+				"label":       pack.Label,
+				"version":     pack.Version,
+				"source":      pack.Source,
+				"entry_count": len(pack.Entries),
+				"keywords":    keywords,
+			})
+		}
+		raw, _ := json.MarshalIndent(map[string]any{
+			"count":   len(items),
+			"domains": items,
+		}, "", "  ")
+		return map[string]any{
+			"contents": []map[string]any{
+				{
+					"uri":      uri,
+					"mimeType": "application/json",
+					"text":     string(raw),
+				},
+			},
+		}, nil
+
+	case "babel://config/summary":
+		cfg := loadConfig()
+		activeName := firstNonEmpty(strings.TrimSpace(defaultProfile), strings.TrimSpace(cfg.ActiveProfile), "default")
+		prof := getActiveProfile(cfg, activeName)
+		profileNames := make([]string, 0, len(cfg.Profiles))
+		for name := range cfg.Profiles {
+			profileNames = append(profileNames, name)
+		}
+		raw, _ := json.MarshalIndent(map[string]any{
+			"active_profile":  activeName,
+			"config_path":     configPath(),
+			"strategy_preset": resolveConfiguredPreset(prof.StrategyPreset),
+			"token_encoding":  normalizeTokenEncoding(prof.TokenEncoding),
+			"validation_mode": normalizeValidationMode(prof.ValidationMode),
+			"profiles":        profileNames,
+			"compiler": map[string]any{
+				"model":          prof.Model,
+				"base_url":       sanitizeURLCredentialsForDisplay(prof.BaseURL),
+				"api_key_masked": maskKey(prof.APIKey),
+				"has_api_key":    strings.TrimSpace(prof.APIKey) != "",
+			},
+			"upstreams": map[string]any{
+				"url":       sanitizeURLCredentialsForDisplay(prof.UpstreamURL),
+				"openai":    sanitizeURLCredentialsForDisplay(prof.UpstreamOpenAI),
+				"anthropic": sanitizeURLCredentialsForDisplay(prof.UpstreamAnthropic),
+				"gemini":    sanitizeURLCredentialsForDisplay(prof.UpstreamGemini),
+			},
+		}, "", "  ")
+		return map[string]any{
+			"contents": []map[string]any{
+				{
+					"uri":      uri,
+					"mimeType": "application/json",
+					"text":     string(raw),
+				},
+			},
+		}, nil
+
+	default:
+		return nil, &mcpRPCError{Code: -32002, Message: fmt.Sprintf("resource not found: %s", sanitizeMCPText(uri, 120))}
 	}
 }

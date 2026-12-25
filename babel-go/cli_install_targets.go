@@ -146,6 +146,7 @@ func allAgentTargets() []agentTarget {
 		&opencodeTarget{},
 		&shellTarget{},
 		&cursorTarget{},
+		&claudeDesktopTarget{},
 	}
 }
 
@@ -1573,10 +1574,46 @@ func (t *opencodeTarget) PrintConfig(ctx installContext, opts installOpts) strin
 type shellTarget struct{}
 
 func (t *shellTarget) ID() string          { return "shell" }
-func (t *shellTarget) DisplayName() string { return "Shell Profile (zsh/bash)" }
+func (t *shellTarget) DisplayName() string { return "Shell Profile (zsh/bash/fish/pwsh)" }
 func (t *shellTarget) SupportsProxy() bool { return true }
 func (t *shellTarget) SupportsMCP() bool   { return false }
 func (t *shellTarget) OptInOnly() bool     { return true }
+
+func (t *shellTarget) shellKind(ctx installContext, profilePath string) string {
+	lowerPath := strings.ToLower(strings.TrimSpace(profilePath))
+	switch {
+	case strings.HasSuffix(lowerPath, ".fish"):
+		return "fish"
+	case strings.HasSuffix(lowerPath, ".ps1"):
+		return "powershell"
+	case strings.HasSuffix(lowerPath, ".zshrc"):
+		return "zsh"
+	case strings.HasSuffix(lowerPath, ".bashrc"):
+		return "bash"
+	}
+	shellBase := strings.ToLower(filepath.Base(strings.TrimSpace(ctx.getenv("SHELL"))))
+	switch shellBase {
+	case "fish":
+		return "fish"
+	case "pwsh", "powershell", "pwsh.exe", "powershell.exe":
+		return "powershell"
+	case "zsh":
+		return "zsh"
+	case "bash":
+		return "bash"
+	}
+	return "posix"
+}
+
+func (t *shellTarget) powershellProfilePath(ctx installContext) string {
+	if p := strings.TrimSpace(ctx.getenv("PROFILE")); p != "" {
+		return absPathOrClean(p)
+	}
+	if runtime.GOOS == "windows" {
+		return absPathOrClean(filepath.Join(ctx.HomeDir, "Documents", "PowerShell", "Microsoft.PowerShell_profile.ps1"))
+	}
+	return absPathOrClean(filepath.Join(ctx.HomeDir, ".config", "powershell", "Microsoft.PowerShell_profile.ps1"))
+}
 
 func (t *shellTarget) profilePath(ctx installContext, prior *targetInstallState) string {
 	if prior != nil {
@@ -1590,17 +1627,32 @@ func (t *shellTarget) profilePath(ctx installContext, prior *targetInstallState)
 	shellBase := strings.ToLower(filepath.Base(strings.TrimSpace(ctx.getenv("SHELL"))))
 	zshrc := absPathOrClean(filepath.Join(ctx.HomeDir, ".zshrc"))
 	bashrc := absPathOrClean(filepath.Join(ctx.HomeDir, ".bashrc"))
+	fishConfig := absPathOrClean(filepath.Join(ctx.HomeDir, ".config", "fish", "config.fish"))
+	psProfile := t.powershellProfilePath(ctx)
 	switch shellBase {
 	case "zsh":
 		return zshrc
 	case "bash":
 		return bashrc
+	case "fish":
+		return fishConfig
+	case "pwsh", "powershell", "pwsh.exe", "powershell.exe":
+		return psProfile
 	}
 	if pathExists(zshrc) {
 		return zshrc
 	}
 	if pathExists(bashrc) {
 		return bashrc
+	}
+	if pathExists(fishConfig) {
+		return fishConfig
+	}
+	if pathExists(psProfile) {
+		return psProfile
+	}
+	if runtime.GOOS == "windows" {
+		return psProfile
 	}
 	if runtime.GOOS == "darwin" {
 		return zshrc
@@ -1616,13 +1668,68 @@ func (t *shellTarget) Detect(ctx installContext) detectResult {
 	return detectResult{Installed: false}
 }
 
-func (t *shellTarget) renderBlockBody(ctx installContext) string {
-	return strings.Join([]string{
-		"# Managed by babel install — run `babel uninstall --target shell` to remove",
-		fmt.Sprintf("export ANTHROPIC_BASE_URL=%q", ctx.proxyBaseURL()),
-		fmt.Sprintf("export OPENAI_BASE_URL=%q", ctx.openAIProxyBaseURL()),
-		fmt.Sprintf("export GOOGLE_GEMINI_BASE_URL=%q", ctx.proxyBaseURL()),
-	}, "\n")
+func (t *shellTarget) renderBlockBodyForPath(ctx installContext, profilePath string) string {
+	switch t.shellKind(ctx, profilePath) {
+	case "fish":
+		return strings.Join([]string{
+			"# Managed by babel install — run `babel uninstall --target shell` to remove",
+			fmt.Sprintf("set -gx ANTHROPIC_BASE_URL %q", ctx.proxyBaseURL()),
+			fmt.Sprintf("set -gx OPENAI_BASE_URL %q", ctx.openAIProxyBaseURL()),
+			fmt.Sprintf("set -gx GOOGLE_GEMINI_BASE_URL %q", ctx.proxyBaseURL()),
+		}, "\n")
+	case "powershell":
+		return strings.Join([]string{
+			"# Managed by babel install — run `babel uninstall --target shell` to remove",
+			fmt.Sprintf("$env:ANTHROPIC_BASE_URL = '%s'", strings.ReplaceAll(ctx.proxyBaseURL(), "'", "''")),
+			fmt.Sprintf("$env:OPENAI_BASE_URL = '%s'", strings.ReplaceAll(ctx.openAIProxyBaseURL(), "'", "''")),
+			fmt.Sprintf("$env:GOOGLE_GEMINI_BASE_URL = '%s'", strings.ReplaceAll(ctx.proxyBaseURL(), "'", "''")),
+		}, "\n")
+	default:
+		return strings.Join([]string{
+			"# Managed by babel install — run `babel uninstall --target shell` to remove",
+			fmt.Sprintf("export ANTHROPIC_BASE_URL=%q", ctx.proxyBaseURL()),
+			fmt.Sprintf("export OPENAI_BASE_URL=%q", ctx.openAIProxyBaseURL()),
+			fmt.Sprintf("export GOOGLE_GEMINI_BASE_URL=%q", ctx.proxyBaseURL()),
+		}, "\n")
+	}
+}
+
+func extractShellEnvAssignment(src, envKey string) (string, bool) {
+	if val, ok := dotenvGet(src, envKey); ok && strings.TrimSpace(val) != "" {
+		return strings.TrimSpace(val), true
+	}
+	for _, rawLine := range strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		// fish: set -gx KEY "VAL" or set -gx KEY VAL
+		if strings.HasPrefix(line, "set ") {
+			fields := strings.Fields(line)
+			for i := 1; i < len(fields)-1; i++ {
+				if fields[i] == envKey {
+					val := strings.Trim(fields[i+1], `"'`)
+					if val != "" {
+						return val, true
+					}
+				}
+			}
+		}
+		// PowerShell: $env:KEY = 'VAL' or $env:KEY = "VAL"
+		if strings.HasPrefix(line, "$env:"+envKey) {
+			if eq := strings.IndexByte(line, '='); eq > 0 {
+				left := strings.TrimSpace(line[:eq])
+				if left == "$env:"+envKey {
+					val := strings.TrimSpace(line[eq+1:])
+					val = strings.Trim(val, `"'`)
+					if val != "" {
+						return val, true
+					}
+				}
+			}
+		}
+	}
+	return "", false
 }
 
 func scanShellProfileRelays(src string) []backedUpUpstream {
@@ -1641,7 +1748,7 @@ func scanShellProfileRelays(src string) []backedUpUpstream {
 	}
 	var out []backedUpUpstream
 	for _, item := range envMap {
-		if val, ok := dotenvGet(unmanaged, item.envKey); ok && strings.TrimSpace(val) != "" && !isLoopbackURL(val) {
+		if val, ok := extractShellEnvAssignment(unmanaged, item.envKey); ok && strings.TrimSpace(val) != "" && !isLoopbackURL(val) {
 			out = append(out, backedUpUpstream{Protocol: item.protocol, URL: strings.TrimSpace(val)})
 		}
 	}
@@ -1679,7 +1786,7 @@ func (t *shellTarget) Install(ctx installContext, opts installOpts) (targetActio
 
 	res.BackedUp = append(res.BackedUp, scanShellProfileRelays(src)...)
 
-	updated, err := upsertMarkerBlock(src, shellProxyBlockStart, shellProxyBlockEnd, t.renderBlockBody(ctx))
+	updated, err := upsertMarkerBlock(src, shellProxyBlockStart, shellProxyBlockEnd, t.renderBlockBodyForPath(ctx, rcPath))
 	if err != nil {
 		return res, err
 	}
@@ -1694,11 +1801,19 @@ func (t *shellTarget) Install(ctx installContext, opts installOpts) (targetActio
 	st.ConfigFiles = []string{rcPath}
 	res.ProxyApplied = true
 	res.ConfigFiles = []string{rcPath}
-	quotedRC := quotePOSIXShellSingle(rcPath)
-	res.Notes = append(res.Notes, cliText(
-		fmt.Sprintf("新终端会自动生效；当前终端请执行: source %s", quotedRC),
-		fmt.Sprintf("Applies to new shells automatically; reload current shell with: source %s", quotedRC),
-	))
+	if t.shellKind(ctx, rcPath) == "powershell" {
+		quotedPS := "'" + strings.ReplaceAll(rcPath, "'", "''") + "'"
+		res.Notes = append(res.Notes, cliText(
+			fmt.Sprintf("新终端会自动生效；当前终端请执行: . %s", quotedPS),
+			fmt.Sprintf("Applies to new shells automatically; reload current shell with: . %s", quotedPS),
+		))
+	} else {
+		quotedRC := quotePOSIXShellSingle(rcPath)
+		res.Notes = append(res.Notes, cliText(
+			fmt.Sprintf("新终端会自动生效；当前终端请执行: source %s", quotedRC),
+			fmt.Sprintf("Applies to new shells automatically; reload current shell with: source %s", quotedRC),
+		))
+	}
 	res.NewState = &st
 	return res, nil
 }
@@ -1745,7 +1860,7 @@ func (t *shellTarget) PrintConfig(ctx installContext, _ installOpts) string {
 	return fmt.Sprintf("# %s\n%s\n%s\n%s\n",
 		rcPath,
 		shellProxyBlockStart,
-		t.renderBlockBody(ctx),
+		t.renderBlockBodyForPath(ctx, rcPath),
 		shellProxyBlockEnd,
 	)
 }
@@ -1875,6 +1990,157 @@ func (t *cursorTarget) PrintConfig(ctx installContext, _ installOpts) string {
 	_, mcpPath := t.paths(ctx, nil)
 	var b strings.Builder
 	fmt.Fprintf(&b, "// %s\n", cursorNoProxyExplanation())
+	fmt.Fprintf(&b, "// %s\n", mcpPath)
+	snippet, _ := formatJSONValueWithIndent(map[string]any{
+		"mcpServers": map[string]any{
+			"babel": mcpServerEntry(ctx.babelCommand()),
+		},
+	}, "")
+	b.WriteString(snippet)
+	b.WriteByte('\n')
+	return b.String()
+}
+
+// ==================== 7. Claude Desktop Target (MCP-Only) ====================
+
+type claudeDesktopTarget struct{}
+
+func (t *claudeDesktopTarget) ID() string          { return "claude-desktop" }
+func (t *claudeDesktopTarget) DisplayName() string { return "Claude Desktop" }
+func (t *claudeDesktopTarget) SupportsProxy() bool { return false }
+func (t *claudeDesktopTarget) SupportsMCP() bool   { return true }
+
+func (t *claudeDesktopTarget) paths(ctx installContext, prior *targetInstallState) (dir, mcpPath string) {
+	switch runtime.GOOS {
+	case "darwin":
+		dir = absPathOrClean(filepath.Join(ctx.HomeDir, "Library", "Application Support", "Claude"))
+	case "windows":
+		appData := strings.TrimSpace(ctx.getenv("APPDATA"))
+		if appData == "" {
+			appData = filepath.Join(ctx.HomeDir, "AppData", "Roaming")
+		}
+		dir = absPathOrClean(filepath.Join(appData, "Claude"))
+	default:
+		xdg := strings.TrimSpace(ctx.getenv("XDG_CONFIG_HOME"))
+		if xdg == "" {
+			xdg = filepath.Join(ctx.HomeDir, ".config")
+		}
+		dir = absPathOrClean(filepath.Join(xdg, "Claude"))
+	}
+	mcpPath = filepath.Join(dir, "claude_desktop_config.json")
+	if prior != nil {
+		if p := strings.TrimSpace(prior.ManagedPaths["mcp"]); p != "" {
+			mcpPath = absPathOrClean(p)
+			dir = filepath.Dir(mcpPath)
+		}
+	}
+	return dir, mcpPath
+}
+
+func (t *claudeDesktopTarget) Detect(ctx installContext) detectResult {
+	dir, mcpPath := t.paths(ctx, nil)
+	if pathExists(mcpPath) {
+		return detectResult{Installed: true, Reason: "claude_desktop_config.json found", ConfigPaths: []string{mcpPath}}
+	}
+	if pathExists(dir) {
+		return detectResult{Installed: true, Reason: "Claude Desktop directory found", ConfigPaths: []string{mcpPath}}
+	}
+	return detectResult{Installed: false}
+}
+
+func claudeDesktopNoProxyExplanation() string {
+	return cliText(
+		"Claude Desktop 桌面端仅支持通过 --mcp 接入本地 Babel MCP 工具，不支持代理环境变量注入。",
+		"Claude Desktop supports local Babel MCP tools via --mcp only (proxy env wiring is not supported).",
+	)
+}
+
+func (t *claudeDesktopTarget) Install(ctx installContext, opts installOpts) (targetActionResult, error) {
+	_, mcpPath := t.paths(ctx, opts.PriorState)
+	st := cloneTargetState(t.ID(), opts.PriorState)
+	res := targetActionResult{
+		TargetID:    t.ID(),
+		DisplayName: t.DisplayName(),
+	}
+
+	if opts.Proxy {
+		res.Notes = append(res.Notes, claudeDesktopNoProxyExplanation())
+	}
+	if !opts.MCP {
+		res.Status = "skipped"
+		res.Notes = append(res.Notes, cliText(
+			"如需在 Claude Desktop 中启用 Babel MCP 工具，请运行: babel install --target claude-desktop --mcp",
+			"To enable Babel MCP tools in Claude Desktop, run: babel install --target claude-desktop --mcp",
+		))
+		return res, nil
+	}
+
+	obj, fileExisted, err := readJSONObjectFile(mcpPath)
+	if err != nil {
+		return res, err
+	}
+	recordExistenceOnce(&st, "mcp_file", fileExisted)
+	servers, serversExisted, err := ensureNestedMap(obj, "mcpServers")
+	if err != nil {
+		return res, fmt.Errorf("parse %s: %w", mcpPath, err)
+	}
+	recordExistenceOnce(&st, "mcp_servers_object", serversExisted)
+	backupJSONMCPEntry(&st, servers, opts.PriorState != nil && opts.PriorState.MCPInstalled)
+	servers["babel"] = mcpServerEntry(ctx.babelCommand())
+	obj["mcpServers"] = servers
+	if err := writeJSONObjectFileAtomic(mcpPath, obj, 0600); err != nil {
+		return res, err
+	}
+
+	st.ProxyInstalled = false
+	st.MCPInstalled = true
+	st.BabelBin = ctx.babelCommand()
+	st.ManagedPaths["mcp"] = mcpPath
+	st.ConfigFiles = []string{mcpPath}
+	res.Status = "installed"
+	res.MCPApplied = true
+	res.ConfigFiles = []string{mcpPath}
+	res.NewState = &st
+	return res, nil
+}
+
+func (t *claudeDesktopTarget) Uninstall(ctx installContext, opts uninstallOpts) (targetActionResult, error) {
+	prior := opts.PriorState
+	_, mcpPath := t.paths(ctx, prior)
+	res := targetActionResult{
+		TargetID:    t.ID(),
+		DisplayName: t.DisplayName(),
+		Status:      "unchanged",
+	}
+	if !pathExists(mcpPath) || prior == nil || !prior.MCPInstalled {
+		return res, nil
+	}
+	obj, _, err := readJSONObjectFile(mcpPath)
+	if err != nil {
+		return res, err
+	}
+	if restoreOrDeleteJSONMCPEntry(obj, prior) {
+		if len(obj) == 0 && !prior.PreviousExisted["mcp_file"] {
+			if err := os.Remove(mcpPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return res, err
+			}
+		} else if err := writeJSONObjectFileAtomic(mcpPath, obj, 0600); err != nil {
+			return res, err
+		}
+		res.Status = "uninstalled"
+		res.ConfigFiles = []string{mcpPath}
+	}
+	return res, nil
+}
+
+func (t *claudeDesktopTarget) Refresh(ctx installContext, opts installOpts) (targetActionResult, error) {
+	return refreshTargetDefault(t, ctx, opts)
+}
+
+func (t *claudeDesktopTarget) PrintConfig(ctx installContext, _ installOpts) string {
+	_, mcpPath := t.paths(ctx, nil)
+	var b strings.Builder
+	fmt.Fprintf(&b, "// %s\n", claudeDesktopNoProxyExplanation())
 	fmt.Fprintf(&b, "// %s\n", mcpPath)
 	snippet, _ := formatJSONValueWithIndent(map[string]any{
 		"mcpServers": map[string]any{

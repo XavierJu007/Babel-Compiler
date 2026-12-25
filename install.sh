@@ -252,9 +252,9 @@ download_file() {
   _df_url="$1"
   _df_out="$2"
   if [ "$DOWNLOADER" = "curl" ]; then
-    curl -fsSL -o "$_df_out" "$_df_url"
+    curl -fsSL --connect-timeout 15 --max-time 120 -o "$_df_out" "$_df_url"
   else
-    wget -q -O "$_df_out" "$_df_url"
+    wget -q --timeout=15 --tries=2 -O "$_df_out" "$_df_url"
   fi
 }
 
@@ -279,10 +279,10 @@ resolve_latest_tag() {
 
   # 1. Rate-limit-proof resolution via /releases/latest HTTP redirect
   if [ "$DOWNLOADER" = "curl" ]; then
-    _rlt_effective="$(curl -fsSL -o /dev/null -w '%{url_effective}' "$_rlt_latest_url" 2>/dev/null || true)"
+    _rlt_effective="$(curl -fsSL --connect-timeout 15 --max-time 120 -o /dev/null -w '%{url_effective}' "$_rlt_latest_url" 2>/dev/null || true)"
     _rlt_tag="$(extract_tag_from_url "$_rlt_effective")"
   else
-    _rlt_headers="$(wget -qS -O /dev/null "$_rlt_latest_url" 2>&1 || true)"
+    _rlt_headers="$(wget -qS --timeout=15 --tries=2 -O /dev/null "$_rlt_latest_url" 2>&1 || true)"
     _rlt_loc="$(printf '%s\n' "$_rlt_headers" | awk '
       /^[[:space:]]*[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:/ {
         sub(/\r$/, "")
@@ -303,9 +303,9 @@ resolve_latest_tag() {
   if [ -z "$DOWNLOAD_BASE" ]; then
     _rlt_api_url="https://api.github.com/repos/${REPO}/releases/latest"
     if [ "$DOWNLOADER" = "curl" ]; then
-      _rlt_json="$(curl -fsSL -H 'Accept: application/vnd.github+json' "$_rlt_api_url" 2>/dev/null || true)"
+      _rlt_json="$(curl -fsSL --connect-timeout 15 --max-time 120 -H 'Accept: application/vnd.github+json' "$_rlt_api_url" 2>/dev/null || true)"
     else
-      _rlt_json="$(wget -q -O - --header='Accept: application/vnd.github+json' "$_rlt_api_url" 2>/dev/null || true)"
+      _rlt_json="$(wget -q --timeout=15 --tries=2 -O - --header='Accept: application/vnd.github+json' "$_rlt_api_url" 2>/dev/null || true)"
     fi
     _rlt_tag="$(printf '%s\n' "$_rlt_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
     if [ -n "$_rlt_tag" ] && is_valid_tag "$_rlt_tag"; then

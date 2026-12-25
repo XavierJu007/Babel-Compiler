@@ -131,7 +131,7 @@ The client keeps its own API key or login. Change **only** the base URL.
 
 ### CLI clients (Claude Code, Codex, Gemini CLI)
 
-- **Reversible auto-wiring (ask user first)**: `babel install` detects installed coding agents (`claude`, `codex`, `gemini`, `opencode`, `shell`, plus `cursor --mcp`), backs up any existing relay URL into `~/.babel_runtime/install-state.json` (and seeds Babel's upstream automatically), and can be reversed cleanly at any time with `babel uninstall`. Use `babel install --print-config <id>` to preview without modifying files.
+- **Reversible auto-wiring (ask user first)**: `babel install` detects installed coding agents (`claude`, `codex`, `gemini`, `opencode`, plus `cursor --mcp` and `claude-desktop --mcp`; `shell` for `zsh`/`bash`/`fish`/`pwsh` is opt-in and requires `--target shell`), backs up any existing relay URL into `~/.babel_runtime/install-state.json` (and seeds Babel's upstream automatically), and can be reversed cleanly at any time with `babel uninstall`. Use `babel install --print-config <id>` to preview without modifying files.
 - **Per-session wrapper (zero config edits)**: `babel wrap` sets the variables (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`, `BABEL_PROXY_URL`, plus loopback `NO_PROXY` when an outbound `HTTP_PROXY`/`HTTPS_PROXY` is present) and launches the client through the Babel instance on `127.0.0.1:8080` (automatically reusing a healthy running instance or starting an ephemeral `127.0.0.1:0` proxy, and forwarding `SIGINT` cleanly in non-TTY sessions). On custom ports, pass `-serve <host:port>` so `wrap` targets the right instance.
 
 ```bash
