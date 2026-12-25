@@ -219,16 +219,16 @@ go run ./cmd/babel-eval report eval-runs/parity.jsonl --output eval-runs/parity.
 
 ## 8. 多轮透明代理回放基准（`babel-eval proxy-replay`）
 
-使用内置 12 组累计多轮会话夹具 [eval/proxy_sessions.jsonl](proxy_sessions.jsonl)（共 64 轮，涵盖 5 组 OpenAI Chat 会话、2 组 Anthropic 会话、2 组 Gemini v1beta 会话与 3 组 OpenAI Responses 会话），连续回放真实透明代理链路：
+使用内置 16 组累计多轮会话夹具 [eval/proxy_sessions.jsonl](proxy_sessions.jsonl)（共 100 轮，涵盖 6 组 OpenAI Chat 会话、4 组 Anthropic 会话、2 组 Gemini v1beta 会话与 4 组 OpenAI Responses 会话），连续回放真实透明代理链路：
 
 ```bash
 # 1) 离线检查内置多轮会话夹具 schema 与轮次连续性（0 网络请求）
 go run ./cmd/babel-eval proxy-replay
 
-# 2) 配合内置环回模拟上游对本地 Babel 透明代理执行 64 轮完整回放
+# 2) 配合内置环回模拟上游对本地 Babel 透明代理执行 100 轮完整回放
 go run ./cmd/babel-eval proxy-replay --live --mock-upstream \
   --endpoint http://127.0.0.1:8080 \
-  --max-requests 80 \
+  --max-requests 120 \
   --consumer-input-price 3.0 \
   --cache-read-discount 0.9 \
   --output eval-runs/proxy-replay.jsonl
