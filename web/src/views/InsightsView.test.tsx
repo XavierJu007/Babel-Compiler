@@ -61,6 +61,22 @@ function makeHealth(): HealthResponse {
 describe('InsightsView', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.spyOn(apiClient, 'getXRay').mockResolvedValue({
+      range: '24h',
+      requests_analyzed: 0,
+      avg_context_tokens: 0,
+      token_composition: {
+        system_tokens: 0,
+        mcp_tools_tokens: 0,
+        tool_results_tokens: 0,
+        conversation_tokens: 0,
+        other_tokens: 0,
+        total_tokens: 0,
+      },
+      zombie_mcp_servers: [],
+      file_reread_hotspots: [],
+      top_bloat_recommendations: [],
+    });
   });
 
   it('strictly separates 4 honest metrics (P1-01), renders cost waterfall ledger, why-not-compressed bars, and grouping selector', async () => {
