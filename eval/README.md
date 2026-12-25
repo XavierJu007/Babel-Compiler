@@ -1,6 +1,6 @@
 # 离线案例与模型评测入口
 
-这是一个小型、可审阅的语义回归包：36 个案例（18 中文、18 英文），每例包含一个拟定合法候选、两个定向反例和关键关系。
+这是一个小型、可审阅的语义回归包：38 个案例（18 中文、20 英文），每例包含一个拟定合法候选、两个定向反例和关键关系。
 所有案例均由助手起草，标记为 `assistant_drafted_requires_human_review`，尚未人工复核，也未运行真实模型评测。
 
 ## 三类结果需要分开
@@ -191,7 +191,7 @@ PowerShell 可先用 `go build -o bin/babel.exe ./babel-go` 构建，再设置 `
 
 ## 7. 下游消费模型等价性评测（`babel-eval parity`）
 
-除了编译和语法审计通过率外，`babel-eval parity` 使用内置的 16 个代表性任务夹具 [eval/parity_cases.jsonl](parity_cases.jsonl)（涵盖中文售后 SOP、编码 Agent 规则、MCP 工具路由、中英混合 API 契约、RBAC 数值边界、P0 故障响应 SLA、只读 SQL 守卫、PII 脱敏、灰度发布门禁、风险枚举分类、工具日志归因、多轮工单升级、并发锁围栏令牌、MCP 安全治理，以及长篇多章节 Coding Playbook 与事故运行手册）比较消费模型在原始 `system_prompt` 与 Babel 编译后 `system_prompt` 下的真实输出等价率：
+除了编译和语法审计通过率外，`babel-eval parity` 使用内置的 18 个代表性任务夹具 [eval/parity_cases.jsonl](parity_cases.jsonl)（涵盖中文售后 SOP、编码 Agent 规则、MCP 工具路由、中英混合 API 契约、RBAC 数值边界、P0 故障响应 SLA、只读 SQL 守卫、PII 脱敏、灰度发布门禁、风险枚举分类、工具日志归因、多轮工单升级、并发锁围栏令牌、MCP 安全治理，以及长篇多章节 Coding Playbook 与事故运行手册）比较消费模型在原始 `system_prompt` 与 Babel 编译后 `system_prompt` 下的真实输出等价率：
 
 ```bash
 # 1) 离线检查内置 parity 夹具 schema 与分布（0 网络请求）
@@ -207,8 +207,8 @@ go run ./cmd/babel-eval parity --live \
   --strategy auto \
   --token-encoding o200k_base \
   --concurrency 4 \
-  --limit 16 \
-  --max-requests 48 \
+  --limit 18 \
+  --max-requests 54 \
   --output eval-runs/parity.jsonl
 
 # 3) 生成单文件离线 CSP HTML Parity 报告（自动脱敏隐藏 endpoint）
@@ -219,16 +219,16 @@ go run ./cmd/babel-eval report eval-runs/parity.jsonl --output eval-runs/parity.
 
 ## 8. 多轮透明代理回放基准（`babel-eval proxy-replay`）
 
-使用内置 7 组累计多轮会话夹具 [eval/proxy_sessions.jsonl](proxy_sessions.jsonl)（共 45 轮，涵盖 3 组 OpenAI Chat 会话、1 组含递增 `cache_control` 断点的 Anthropic 会话、1 组 Gemini v1beta 会话与 2 组 OpenAI Responses 会话），连续回放真实透明代理链路：
+使用内置 12 组累计多轮会话夹具 [eval/proxy_sessions.jsonl](proxy_sessions.jsonl)（共 64 轮，涵盖 5 组 OpenAI Chat 会话、2 组 Anthropic 会话、2 组 Gemini v1beta 会话与 3 组 OpenAI Responses 会话），连续回放真实透明代理链路：
 
 ```bash
 # 1) 离线检查内置多轮会话夹具 schema 与轮次连续性（0 网络请求）
 go run ./cmd/babel-eval proxy-replay
 
-# 2) 配合内置环回模拟上游对本地 Babel 透明代理执行 45 轮完整回放
+# 2) 配合内置环回模拟上游对本地 Babel 透明代理执行 64 轮完整回放
 go run ./cmd/babel-eval proxy-replay --live --mock-upstream \
   --endpoint http://127.0.0.1:8080 \
-  --max-requests 50 \
+  --max-requests 80 \
   --consumer-input-price 3.0 \
   --cache-read-discount 0.9 \
   --output eval-runs/proxy-replay.jsonl

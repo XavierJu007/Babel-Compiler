@@ -31,14 +31,14 @@ func TestProxyReplayOfflineAndSchemaValidation(t *testing.T) {
 	if summary["operation"] != "offline_proxy_replay_structure_check" {
 		t.Fatalf("unexpected operation: %v", summary["operation"])
 	}
-	if sessions, ok := integer(summary["sessions"]); !ok || sessions != 9 {
-		t.Fatalf("expected 9 sessions, got %v", summary["sessions"])
+	if sessions, ok := integer(summary["sessions"]); !ok || sessions != 12 {
+		t.Fatalf("expected 12 sessions, got %v", summary["sessions"])
 	}
-	if turns, ok := integer(summary["total_turns"]); !ok || turns != 52 {
-		t.Fatalf("expected 52 turns, got %v", summary["total_turns"])
+	if turns, ok := integer(summary["total_turns"]); !ok || turns != 64 {
+		t.Fatalf("expected 64 turns, got %v", summary["total_turns"])
 	}
 	protos := object(summary["protocols"])
-	for proto, want := range map[string]int64{"openai": 5, "responses": 2, "anthropic": 1, "gemini": 1} {
+	for proto, want := range map[string]int64{"openai": 5, "responses": 3, "anthropic": 2, "gemini": 2} {
 		if got, ok := integer(protos[proto]); !ok || got != want {
 			t.Fatalf("protocols[%q]=%v; want %d", proto, protos[proto], want)
 		}
@@ -1821,4 +1821,634 @@ func TestRealBinaryV23ProxyCodeDedupPresetsAndMultimodalSafety(t *testing.T) {
 			t.Fatalf("Gemini SSE promptFeedback.blockReason falsely bumped upstream_error_total: %d -> %d", beforeErr, afterErr)
 		}
 	})
+}
+
+func TestRealBinaryWave61ModernProtocolsReplay(t *testing.T) {
+	root := t.TempDir()
+	compilerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, maxResponseBytes))
+		body, _ := DecodeRecord(raw)
+		msgs := array(body["messages"])
+		answer := "ok"
+		if len(msgs) >= 2 {
+			sysMsg := textValue(object(msgs[0])["content"])
+			if strings.Contains(sysMsg, "语义对照审阅器") {
+				answer = `{"pass":true,"missing":[]}`
+			} else {
+				inRec, err := DecodeRecord([]byte(textValue(object(msgs[1])["content"])))
+				if err == nil {
+					answer = compactMockCompilerText(textValue(inRec["original"]))
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(Record{
+			"choices": []Record{{"finish_reason": "stop", "message": Record{"content": answer}}},
+			"usage":   Record{"prompt_tokens": 90, "completion_tokens": 30},
+		})
+	}))
+	defer compilerSrv.Close()
+
+	profiles := Record{
+		"w61": Record{
+			"base_url":                   compilerSrv.URL,
+			"api_key":                    "sk-w61-mock-compiler",
+			"model":                      "mock-flash",
+			"token_encoding":             "o200k_base",
+			"strategy_preset":            "balanced",
+			"compiler_input_usd_per_1m":  0.25,
+			"compiler_output_usd_per_1m": 1.0,
+			"consumer_input_usd_per_1m":  3.0,
+			"cache_read_discount":        0.9,
+		},
+	}
+	endpoint := startBabelServerProcess(t, root, profiles, "w61")
+
+	const (
+		codexID  = "codex-responses-modern-tools-4t"
+		claudeID = "claude-code-xml-fastmcp-autocache-4t"
+		geminiID = "gemini-25-signed-parts-distill-4t"
+	)
+
+	// Load embedded fixtures so assertions compare directly against original turn payloads.
+	allSessions, _, err := LoadProxySessions("")
+	if err != nil {
+		t.Fatalf("LoadProxySessions: %v", err)
+	}
+	origTurnPayload := make(map[string]Record)
+	for _, s := range allSessions {
+		sid := textValue(s["id"])
+		if sid != codexID && sid != claudeID && sid != geminiID {
+			continue
+		}
+		for _, rt := range array(s["turns"]) {
+			tm := object(rt)
+			tn, _ := integer(tm["turn"])
+			origTurnPayload[fmt.Sprintf("%s\x00%d", sid, tn)] = object(tm["payload"])
+		}
+	}
+	if len(origTurnPayload) != 12 {
+		t.Fatalf("expected 12 embedded Wave 61 turns across 3 sessions, got %d", len(origTurnPayload))
+	}
+
+	// 1) Replay all 3 embedded sessions against --mock-upstream and verify CLI summary & cache checks.
+	mockOutPath := filepath.Join(root, "w61-mock-replay.jsonl")
+	var stdout, stderr bytes.Buffer
+	code := RunCLI([]string{
+		"proxy-replay", "--live", "--mock-upstream",
+		"--endpoint", endpoint,
+		"--session-id", codexID,
+		"--session-id", claudeID,
+		"--session-id", geminiID,
+		"--max-requests", "20",
+		"--consumer-input-price", "3.0",
+		"--cache-read-discount", "0.9",
+		"--output", mockOutPath,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("Wave 61 --mock-upstream replay failed code=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+	summary, err := DecodeRecord(bytes.TrimSpace(stdout.Bytes()))
+	if err != nil {
+		t.Fatalf("decode Wave 61 summary: %v\n%s", err, stdout.String())
+	}
+	t.Logf("wave61_real_binary_summary: %s", strings.TrimSpace(stdout.String()))
+
+	if v, _ := integer(summary["error_turns"]); v != 0 {
+		t.Fatalf("expected 0 error_turns, got %v", summary["error_turns"])
+	}
+	if v, _ := integer(summary["sessions"]); v != 3 {
+		t.Fatalf("expected 3 sessions, got %v", summary["sessions"])
+	}
+	if v, _ := integer(summary["total_turns"]); v != 12 {
+		t.Fatalf("expected 12 turns, got %v", summary["total_turns"])
+	}
+	if v, _ := integer(summary["cache_prefix_violations"]); v != 0 {
+		t.Fatalf("expected 0 cache_prefix_violations, got %v", summary["cache_prefix_violations"])
+	}
+	if v, _ := integer(summary["cache_prefix_checks"]); v != 2 {
+		t.Fatalf("expected 2 cache_prefix_checks (Codex T4 prompt_cache_key + Claude T4 top-level cache_control), got %v", summary["cache_prefix_checks"])
+	}
+	if v, _ := integer(summary["adopted_turns"]); v < 9 {
+		t.Fatalf("expected >=9 adopted_turns across unprotected turns, got %v", summary["adopted_turns"])
+	}
+	if v, _ := integer(summary["total_saved_tokens"]); v <= 0 {
+		t.Fatalf("expected positive total_saved_tokens, got %v", summary["total_saved_tokens"])
+	}
+	delta := object(summary["proxy_healthz_delta"])
+	if delta == nil {
+		t.Fatalf("missing proxy_healthz_delta")
+	}
+	if v, _ := integer(delta["tool_result_compacted_total"]); v <= 0 {
+		t.Fatalf("expected positive tool_result_compacted_total, got %v", delta["tool_result_compacted_total"])
+	}
+	if v, _ := integer(delta["tool_result_distilled_total"]); v <= 0 {
+		t.Fatalf("expected positive tool_result_distilled_total, got %v", delta["tool_result_distilled_total"])
+	}
+	if v, _ := integer(delta["cache_prefix_protected_total"]); v < 2 {
+		t.Fatalf("expected >=2 cache_prefix_protected_total, got %v", delta["cache_prefix_protected_total"])
+	}
+
+	// Verify per-session observation metrics from the JSONL log.
+	rawMockLog, err := os.ReadFile(mockOutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionSaved := map[string]int64{}
+	sessionOrig := map[string]int64{}
+	for _, line := range bytes.Split(bytes.TrimSpace(rawMockLog), []byte("\n")) {
+		rec, decErr := DecodeRecord(line)
+		if decErr != nil {
+			t.Fatal(decErr)
+		}
+		if textValue(rec["record_type"]) != "observation" {
+			continue
+		}
+		sid := textValue(rec["session_id"])
+		turn, _ := integer(rec["turn"])
+		status := textValue(rec["babel_status"])
+		saved, _ := integer(rec["header_saved_tokens"])
+		orig, _ := integer(rec["header_orig_tokens"])
+		sessionSaved[sid] += saved
+		sessionOrig[sid] += orig
+		if (sid == codexID || sid == claudeID) && turn == 4 {
+			if status == "adopted" || saved != 0 {
+				t.Fatalf("expected cache-frozen %s T4 to passthrough with 0 saved tokens, got status=%q saved=%d", sid, status, saved)
+			}
+		}
+	}
+	t.Logf("wave61_per_session_tokens: codex=%d/%d claude=%d/%d gemini=%d/%d",
+		sessionSaved[codexID], sessionOrig[codexID],
+		sessionSaved[claudeID], sessionOrig[claudeID],
+		sessionSaved[geminiID], sessionOrig[geminiID])
+	for _, sid := range []string{codexID, claudeID, geminiID} {
+		if sessionSaved[sid] <= 0 {
+			t.Fatalf("expected positive saved tokens for %s, got %d", sid, sessionSaved[sid])
+		}
+	}
+
+	// 2) Replay all 3 embedded sessions against a capturing mock upstream to assert forwarded wire invariants.
+	var (
+		capMu       sync.Mutex
+		capPayloads = make(map[string][]byte)
+		lastDirect  []byte
+	)
+	captureSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+		sid := r.Header.Get("X-Replay-Session")
+		turn := r.Header.Get("X-Replay-Turn")
+		capMu.Lock()
+		if sid != "" && turn != "" {
+			capPayloads[sid+"\x00"+turn] = raw
+		} else {
+			lastDirect = raw
+		}
+		capMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/messages"):
+			_, _ = io.WriteString(w, `{"id":"msg_w61_cap","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":80,"output_tokens":8}}`)
+		case strings.HasSuffix(r.URL.Path, "/responses"):
+			_, _ = io.WriteString(w, `{"id":"resp_w61_cap","object":"response","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":80,"output_tokens":8}}`)
+		case strings.HasPrefix(r.URL.Path, "/v1beta/models/"):
+			_, _ = io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":80,"candidatesTokenCount":8}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer captureSrv.Close()
+
+	capOutPath := filepath.Join(root, "w61-capture-replay.jsonl")
+	stdout.Reset()
+	stderr.Reset()
+	code = RunCLI([]string{
+		"proxy-replay", "--live",
+		"--upstream", captureSrv.URL,
+		"--endpoint", endpoint,
+		"--session-id", codexID,
+		"--session-id", claudeID,
+		"--session-id", geminiID,
+		"--max-requests", "20",
+		"--output", capOutPath,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("Wave 61 capture replay failed code=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+
+	getCaptured := func(sid string, turn int) ([]byte, Record) {
+		t.Helper()
+		key := fmt.Sprintf("%s\x00%d", sid, turn)
+		capMu.Lock()
+		raw, ok := capPayloads[key]
+		capMu.Unlock()
+		if !ok {
+			t.Fatalf("missing captured upstream payload for %s turn %d", sid, turn)
+		}
+		doc, decErr := DecodeRecord(raw)
+		if decErr != nil {
+			t.Fatalf("decode captured %s turn %d: %v", sid, turn, decErr)
+		}
+		return raw, doc
+	}
+	assertCanonicalEqual := func(label string, got, want any) {
+		t.Helper()
+		gh, _ := canonicalSHA256(got)
+		wh, _ := canonicalSHA256(want)
+		if gh == "" || gh != wh {
+			gb, _ := json.Marshal(got)
+			wb, _ := json.Marshal(want)
+			t.Fatalf("%s mismatch:\ngot =%s\nwant=%s", label, gb, wb)
+		}
+	}
+
+	// --- A. Codex Responses (`codex-responses-modern-tools-4t`) ---
+	{
+		codexT3Raw, codexT3 := getCaptured(codexID, 3)
+		origT3 := origTurnPayload[codexID+"\x003"]
+
+		// Top-level tools: strict:true preserves required:[] & prunes examples:[]; strict:false prunes required:[] & redundant title.
+		tools3 := array(codexT3["tools"])
+		strictParams := object(object(tools3[0])["parameters"])
+		if reqs, ok := strictParams["required"].([]any); !ok || len(reqs) != 0 {
+			t.Fatalf("Codex T3 strict:true top-level tool lost required:[]: %#v", strictParams)
+		}
+		if _, hasEx := strictParams["examples"]; hasEx {
+			t.Fatalf("Codex T3 strict:true top-level tool failed to prune examples:[]: %#v", strictParams)
+		}
+		nonStrictParams := object(object(tools3[1])["parameters"])
+		if _, hasReq := nonStrictParams["required"]; hasReq {
+			t.Fatalf("Codex T3 strict:false top-level tool failed to prune required:[]: %#v", nonStrictParams)
+		}
+		if _, hasTitle := object(object(nonStrictParams["properties"])["include_untracked"])["title"]; hasTitle {
+			t.Fatalf("Codex T3 non-strict tool failed to prune redundant FastMCP title")
+		}
+
+		// mcp_list_tools: $defs.InputSpec kept, UnusedDeadDef pruned, source.title/examples pruned, strict empty_meta.required:[] kept.
+		inp3 := array(codexT3["input"])
+		origInp3 := array(origT3["input"])
+		mcpSchema := object(object(array(object(inp3[0])["tools"])[0])["input_schema"])
+		mcpDefs := object(mcpSchema["$defs"])
+		if mcpDefs == nil || mcpDefs["InputSpec"] == nil {
+			t.Fatalf("Codex T3 mcp_list_tools corrupted $defs.InputSpec: %#v", mcpDefs)
+		}
+		if _, deadExists := mcpDefs["UnusedDeadDef"]; deadExists {
+			t.Fatalf("Codex T3 mcp_list_tools failed to prune unreachable $defs.UnusedDeadDef: %#v", mcpDefs)
+		}
+		mcpProps := object(mcpSchema["properties"])
+		sourceProp := object(mcpProps["source"])
+		if _, hasTitle := sourceProp["title"]; hasTitle {
+			t.Fatalf("Codex T3 mcp_list_tools failed to prune source.title: %#v", sourceProp)
+		}
+		if _, hasEx := sourceProp["examples"]; hasEx {
+			t.Fatalf("Codex T3 mcp_list_tools failed to prune source.examples: %#v", sourceProp)
+		}
+		emptyMeta := object(mcpProps["empty_meta"])
+		if reqs, ok := emptyMeta["required"].([]any); !ok || len(reqs) != 0 {
+			t.Fatalf("Codex T3 mcp_list_tools strict:true empty_meta lost required:[]: %#v", emptyMeta)
+		}
+
+		// reasoning.encrypted_content untouched across all 5 reasoning items.
+		const wantEnc = "gAAAAABw61EncryptedReasoningMustStayByteIdentical=="
+		if gotCount := strings.Count(string(codexT3Raw), wantEnc); gotCount != 5 {
+			t.Fatalf("Codex T3 reasoning.encrypted_content count=%d; want 5", gotCount)
+		}
+
+		// Historical local_shell_call_output (idx 4) distilled cleanly, keeping FAIL & removing ANSI.
+		origLS := textValue(object(origInp3[4])["output"])
+		gotLS := textValue(object(inp3[4])["output"])
+		if len(gotLS) >= len(origLS) || strings.Contains(gotLS, "\x1b[") {
+			t.Fatalf("Codex T3 local_shell_call_output not distilled (%d -> %d): %q", len(origLS), len(gotLS), gotLS)
+		}
+		for _, keep := range []string{"TestAuthTokenExpiry", "guard_test.go:114", "FAIL"} {
+			if !strings.Contains(gotLS, keep) {
+				t.Fatalf("Codex T3 local_shell_call_output dropped %q:\n%s", keep, gotLS)
+			}
+		}
+
+		// Historical apply_patch_call_output (idx 8) distilled cleanly, keeping diff headers & +/- changes.
+		origAP := textValue(object(origInp3[8])["output"])
+		gotAP := textValue(object(inp3[8])["output"])
+		if len(gotAP) >= len(origAP) {
+			t.Fatalf("Codex T3 apply_patch_call_output not distilled (%d -> %d)", len(origAP), len(gotAP))
+		}
+		for _, keep := range []string{"diff --git a/internal/auth/guard.go", "-\tif oldVerifyToken(ctx) {", "+\tif newVerifyToken(ctx) {", "new file mode 100644"} {
+			if !strings.Contains(gotAP, keep) {
+				t.Fatalf("Codex T3 apply_patch_call_output dropped %q:\n%s", keep, gotAP)
+			}
+		}
+		if strings.Contains(gotAP, "index 7b21c04..9f43a18") {
+			t.Fatalf("Codex T3 apply_patch_call_output failed to fold git index metadata")
+		}
+
+		// Historical shell_call_output (idx 12) stdout compacted while outcome.exit_code stays 0.
+		origSh := textValue(object(array(object(origInp3[12])["output"])[0])["stdout"])
+		gotShObj := object(array(object(inp3[12])["output"])[0])
+		gotSh := textValue(gotShObj["stdout"])
+		if len(gotSh) >= len(origSh) || strings.Contains(gotSh, "\x1b[") {
+			t.Fatalf("Codex T3 shell_call_output[0].stdout not compacted (%d -> %d): %q", len(origSh), len(gotSh), gotSh)
+		}
+		if ec, ok := integer(object(gotShObj["outcome"])["exit_code"]); !ok || ec != 0 {
+			t.Fatalf("Codex T3 shell_call_output outcome.exit_code corrupted: %#v", gotShObj["outcome"])
+		}
+
+		// Most recent mcp_call (idx 14) preserved verbatim despite trailing reasoning (idx 15).
+		assertCanonicalEqual("Codex T3 recent mcp_call", inp3[14], origInp3[14])
+
+		// Turn 4 with prompt_cache_key: full prefix & body protection (zero mutation).
+		_, codexT4 := getCaptured(codexID, 4)
+		assertCanonicalEqual("Codex T4 prompt_cache_key full payload", codexT4, origTurnPayload[codexID+"\x004"])
+	}
+
+	// --- B. Claude Code Anthropic (`claude-code-xml-fastmcp-autocache-4t`) ---
+	{
+		_, claudeT3 := getCaptured(claudeID, 3)
+		origT3 := origTurnPayload[claudeID+"\x003"]
+
+		// FastMCP tool schema: root title & informative property title preserved; trivial property titles & examples pruned.
+		schema3 := object(object(array(claudeT3["tools"])[0])["input_schema"])
+		if textValue(schema3["title"]) != "RunWorkspaceToolArgs" {
+			t.Fatalf("Claude T3 root FastMCP title altered: %#v", schema3["title"])
+		}
+		props3 := object(schema3["properties"])
+		if _, hasTitle := object(props3["file_path"])["title"]; hasTitle {
+			t.Fatalf("Claude T3 failed to prune trivial file_path.title")
+		}
+		if _, hasEx := object(props3["file_path"])["examples"]; hasEx {
+			t.Fatalf("Claude T3 failed to prune file_path.examples:[]")
+		}
+		if _, hasTitle := object(props3["max_lines"])["title"]; hasTitle {
+			t.Fatalf("Claude T3 failed to prune trivial max_lines.title")
+		}
+		if textValue(object(props3["timeout"])["title"]) != "Timeout in seconds" {
+			t.Fatalf("Claude T3 dropped informative timeout.title: %#v", props3["timeout"])
+		}
+
+		msgs3 := array(claudeT3["messages"])
+		origMsgs3 := array(origT3["messages"])
+		getToolSubText := func(msgs []any, msgIdx, subIdx int) string {
+			tr := object(array(object(msgs[msgIdx])["content"])[0])
+			return textValue(object(array(tr["content"])[subIdx])["text"])
+		}
+
+		// T1 single-line JSON-wrapped shell output distilled while remaining valid JSON & preserving FAIL TargetAuth.
+		origShellJSON := getToolSubText(origMsgs3, 1, 0)
+		gotShellJSON := getToolSubText(msgs3, 1, 0)
+		if len(gotShellJSON) >= len(origShellJSON) {
+			t.Fatalf("Claude T3 historical JSON shell output not distilled (%d -> %d)", len(origShellJSON), len(gotShellJSON))
+		}
+		if !json.Valid([]byte(gotShellJSON)) {
+			t.Fatalf("Claude T3 distilled shell JSON is invalid JSON:\n%s", gotShellJSON)
+		}
+		parsedShell, err := DecodeRecord([]byte(gotShellJSON))
+		if err != nil {
+			t.Fatalf("decode distilled shell JSON: %v", err)
+		}
+		if ec, ok := integer(parsedShell["exit_code"]); !ok || ec != 1 {
+			t.Fatalf("Claude T3 shell JSON exit_code=%v; want 1", parsedShell["exit_code"])
+		}
+		if !strings.Contains(textValue(parsedShell["stdout"]), "FAIL TargetAuth: token expired") {
+			t.Fatalf("Claude T3 distilled shell JSON dropped FAIL TargetAuth:\n%s", textValue(parsedShell["stdout"]))
+		}
+
+		// T2 MCP JSON-wrapped git diff distilled while remaining valid JSON & preserving -oldCall/+newCall.
+		origDiffJSON := getToolSubText(origMsgs3, 4, 0)
+		gotDiffJSON := getToolSubText(msgs3, 4, 0)
+		if len(gotDiffJSON) >= len(origDiffJSON) {
+			t.Fatalf("Claude T3 historical MCP git diff JSON not distilled (%d -> %d)", len(origDiffJSON), len(gotDiffJSON))
+		}
+		if !json.Valid([]byte(gotDiffJSON)) {
+			t.Fatalf("Claude T3 distilled MCP diff JSON is invalid JSON:\n%s", gotDiffJSON)
+		}
+		parsedDiff, err := DecodeRecord([]byte(gotDiffJSON))
+		if err != nil {
+			t.Fatalf("decode distilled MCP diff JSON: %v", err)
+		}
+		diffText := textValue(object(array(parsedDiff["content"])[0])["text"])
+		if !strings.Contains(diffText, "-\toldCall()") || !strings.Contains(diffText, "+\tnewCall()") {
+			t.Fatalf("Claude T3 distilled MCP git diff lost -oldCall/+newCall:\n%s", diffText)
+		}
+
+		// Cross-turn <system-reminder> XML dedup: T1 & T2 folded to backref, T3 stays verbatim anchor.
+		for _, idx := range []int{1, 4} {
+			gotRem := getToolSubText(msgs3, idx, 1)
+			if !strings.Contains(gotRem, "[Babel deduplicated identical <system-reminder>") || strings.Contains(gotRem, "</system-reminder>") {
+				t.Fatalf("Claude T3 msg[%d] <system-reminder> not deduplicated cleanly: %q", idx, gotRem)
+			}
+		}
+		gotAnchorRem := getToolSubText(msgs3, 7, 1)
+		origAnchorRem := getToolSubText(origMsgs3, 7, 1)
+		if gotAnchorRem != origAnchorRem || !strings.Contains(gotAnchorRem, "<system-reminder>") {
+			t.Fatalf("Claude T3 newest <system-reminder> anchor was mutated")
+		}
+
+		// Turn 4 top-level automatic cache_control: zero mutation of tools/system/messages & all Wave 61 blocks.
+		_, claudeT4 := getCaptured(claudeID, 4)
+		origClaudeT4 := origTurnPayload[claudeID+"\x004"]
+		assertCanonicalEqual("Claude T4 top-level cache_control full payload", claudeT4, origClaudeT4)
+
+		// Direct HTTP check on Claude T4: exact byte preservation, zero tool double-counting,
+		// and zero web_search_tool_result.encrypted_content token inflation.
+		httpClient := &http.Client{Timeout: 10 * time.Second}
+		sendAnthDirect := func(payload Record, dryRun bool) (int, string, []byte) {
+			t.Helper()
+			raw, mErr := json.Marshal(payload)
+			if mErr != nil {
+				t.Fatal(mErr)
+			}
+			req, rErr := http.NewRequest(http.MethodPost, endpoint+"/v1/messages", bytes.NewReader(raw))
+			if rErr != nil {
+				t.Fatal(rErr)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-api-key", "sk-w61-anth-direct")
+			req.Header.Set("anthropic-version", "2023-06-01")
+			req.Header.Set("X-Upstream-BaseURL", captureSrv.URL)
+			if dryRun {
+				req.Header.Set("X-Babel-Dry-Run", "true")
+			}
+			resp, doErr := httpClient.Do(req)
+			if doErr != nil {
+				t.Fatalf("direct POST /v1/messages: %v", doErr)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("direct POST /v1/messages status=%d", resp.StatusCode)
+			}
+			origTok, pErr := strconv.Atoi(strings.TrimSpace(resp.Header.Get("X-Babel-Request-Original-Tokens")))
+			if pErr != nil || origTok <= 0 {
+				t.Fatalf("invalid X-Babel-Request-Original-Tokens=%q err=%v", resp.Header.Get("X-Babel-Request-Original-Tokens"), pErr)
+			}
+			capMu.Lock()
+			fwd := append([]byte(nil), lastDirect...)
+			capMu.Unlock()
+			return origTok, resp.Header.Get("X-Babel-Status"), fwd
+		}
+
+		rawT4Bytes, _ := json.Marshal(origClaudeT4)
+		tokWithCache, statusWithCache, fwdT4Bytes := sendAnthDirect(origClaudeT4, false)
+		if statusWithCache != "passthrough" {
+			t.Fatalf("expected Claude T4 top-level cache_control status=passthrough, got %q", statusWithCache)
+		}
+		if !bytes.Equal(fwdT4Bytes, rawT4Bytes) {
+			t.Fatalf("Claude T4 top-level cache_control forwarded bytes differed from raw request")
+		}
+
+		// Clone without top-level cache_control -> X-Babel-Request-Original-Tokens must match (zero tool double-counting).
+		var noCacheClone Record
+		if err := json.Unmarshal(rawT4Bytes, &noCacheClone); err != nil {
+			t.Fatal(err)
+		}
+		delete(noCacheClone, "cache_control")
+		tokWithoutCache, _, _ := sendAnthDirect(noCacheClone, true)
+		if tokWithCache != tokWithoutCache {
+			t.Fatalf("Claude T4 top-level cache_control double-counted or miscounted tokens: with_cache=%d without_cache=%d", tokWithCache, tokWithoutCache)
+		}
+
+		// Clone with 4x larger encrypted_content -> X-Babel-Request-Original-Tokens must stay identical (zero inflation).
+		var bigEncClone Record
+		if err := json.Unmarshal(rawT4Bytes, &bigEncClone); err != nil {
+			t.Fatal(err)
+		}
+		bigMsgs := array(bigEncClone["messages"])
+		wsParts := array(object(bigMsgs[9])["content"])
+		wsRes := object(array(object(wsParts[3])["content"])[0])
+		wsRes["encrypted_content"] = strings.Repeat("ENC_W61_WEB_SEARCH_OPAQUE_", 320)
+		tokBigEnc, _, _ := sendAnthDirect(bigEncClone, false)
+		if tokBigEnc != tokWithCache {
+			t.Fatalf("Claude T4 web_search_tool_result.encrypted_content inflated tokens: base=%d big_enc=%d", tokWithCache, tokBigEnc)
+		}
+	}
+
+	// --- C. Gemini 2.5 Pro (`gemini-25-signed-parts-distill-4t`) ---
+	{
+		// Verify inline_data, thoughtSignature, thought:true, thought_signature sub-part, and signed
+		// snake_case function_response stay byte-identical across ALL 4 turns.
+		for turn := 1; turn <= 4; turn++ {
+			_, gemDoc := getCaptured(geminiID, turn)
+			origGem := origTurnPayload[fmt.Sprintf("%s\x00%d", geminiID, turn)]
+			gotC := array(gemDoc["contents"])
+			origC := array(origGem["contents"])
+			assertCanonicalEqual(fmt.Sprintf("Gemini T%d inline_data", turn), array(object(gotC[0])["parts"])[0], array(object(origC[0])["parts"])[0])
+			assertCanonicalEqual(fmt.Sprintf("Gemini T%d thoughtSignature user part", turn), array(object(gotC[0])["parts"])[1], array(object(origC[0])["parts"])[1])
+			assertCanonicalEqual(fmt.Sprintf("Gemini T%d model thought:true", turn), array(object(gotC[1])["parts"])[0], array(object(origC[1])["parts"])[0])
+			gotRuffParts := array(object(object(array(object(gotC[2])["parts"])[0])["functionResponse"])["parts"])
+			origRuffParts := array(object(object(array(object(origC[2])["parts"])[0])["functionResponse"])["parts"])
+			assertCanonicalEqual(fmt.Sprintf("Gemini T%d thought_signature sub-part", turn), gotRuffParts[1], origRuffParts[1])
+			assertCanonicalEqual(fmt.Sprintf("Gemini T%d signed snake_case function_response", turn), array(object(gotC[2])["parts"])[1], array(object(origC[2])["parts"])[1])
+		}
+
+		// Verify T4 tools pruning + ruff / terraform plan / git status distillations.
+		_, gemT4 := getCaptured(geminiID, 4)
+		origGemT4 := origTurnPayload[geminiID+"\x004"]
+
+		decls := array(object(array(gemT4["tools"])[0])["functionDeclarations"])
+		ruffSchema := object(object(decls[0])["parametersJsonSchema"])
+		if textValue(ruffSchema["title"]) != "RunRuffArgs" {
+			t.Fatalf("Gemini T4 root parametersJsonSchema title altered: %#v", ruffSchema["title"])
+		}
+		ruffProps := object(ruffSchema["properties"])
+		if _, hasTitle := object(ruffProps["target_path"])["title"]; hasTitle {
+			t.Fatalf("Gemini T4 failed to prune FastMCP target_path.title")
+		}
+		if _, hasEx := object(ruffProps["target_path"])["examples"]; hasEx {
+			t.Fatalf("Gemini T4 failed to prune target_path.examples:[]")
+		}
+		if textValue(object(ruffProps["select_rules"])["title"]) != "Ruff Rule Codes" {
+			t.Fatalf("Gemini T4 dropped informative select_rules.title: %#v", ruffProps["select_rules"])
+		}
+
+		gotC4 := array(gemT4["contents"])
+		origC4 := array(origGemT4["contents"])
+
+		// 1) T1 ruff check in functionResponse.parts[0].text
+		origRuff := textValue(object(array(object(object(array(object(origC4[2])["parts"])[0])["functionResponse"])["parts"])[0])["text"])
+		gotRuff := textValue(object(array(object(object(array(object(gotC4[2])["parts"])[0])["functionResponse"])["parts"])[0])["text"])
+		if len(gotRuff) >= len(origRuff) || !strings.Contains(gotRuff, "Ruff code-frame/help lines") || !strings.Contains(gotRuff, "Found 14 errors.") {
+			t.Fatalf("Gemini T4 ruff check not distilled cleanly (%d -> %d):\n%s", len(origRuff), len(gotRuff), gotRuff)
+		}
+		for i := 1; i <= 14; i++ {
+			loc := fmt.Sprintf("src/pkg/file_%02d.py:%d:8:", i, i*10)
+			if !strings.Contains(gotRuff, loc) {
+				t.Fatalf("Gemini T4 distilled ruff dropped location %q:\n%s", loc, gotRuff)
+			}
+		}
+
+		// 2) T2 terraform plan in nested MCP response.result.content[0].text
+		getMCPText := func(contents []any, idx int) string {
+			fr := object(object(array(object(contents[idx])["parts"])[0])["functionResponse"])
+			res := object(object(fr["response"])["result"])
+			return textValue(object(array(res["content"])[0])["text"])
+		}
+		origTF := getMCPText(origC4, 5)
+		gotTF := getMCPText(gotC4, 5)
+		if len(gotTF) >= len(origTF) {
+			t.Fatalf("Gemini T4 terraform plan not distilled (%d -> %d)", len(origTF), len(gotTF))
+		}
+		for _, want := range []string{
+			"Terraform (known after apply) attributes (45 total)",
+			`-/+ resource "aws_db_instance" "main"`,
+			`~ engine_version = "15.4" -> "16.1" # forces replacement`,
+			"Warning: Deprecated provider setting in prod",
+			"Plan: 2 to add, 0 to change, 1 to destroy.",
+		} {
+			if !strings.Contains(gotTF, want) {
+				t.Fatalf("Gemini T4 distilled terraform plan missing %q:\n%s", want, gotTF)
+			}
+		}
+
+		// 3) T3 git status in functionResponse.parts[0].text
+		origGit := textValue(object(array(object(object(array(object(origC4[8])["parts"])[0])["functionResponse"])["parts"])[0])["text"])
+		gotGit := textValue(object(array(object(object(array(object(gotC4[8])["parts"])[0])["functionResponse"])["parts"])[0])["text"])
+		if len(gotGit) >= len(origGit) {
+			t.Fatalf("Gemini T4 git status not distilled (%d -> %d)", len(origGit), len(gotGit))
+		}
+		for _, want := range []string{
+			"On branch feat/wave-61",
+			"Unmerged paths:",
+			"both modified:   internal/compression/distill.go",
+			"18 total",
+			"35 total",
+			"service_handler_01.go",
+			"generated_artifact_report_35.json",
+		} {
+			if !strings.Contains(gotGit, want) {
+				t.Fatalf("Gemini T4 distilled git status missing %q:\n%s", want, gotGit)
+			}
+		}
+
+		// 4) Direct HTTP check verifying snake_case inline_data does not inflate X-Babel-Request-Original-Tokens.
+		httpClient := &http.Client{Timeout: 10 * time.Second}
+		sendGemDirect := func(payload Record) int {
+			t.Helper()
+			raw, _ := json.Marshal(payload)
+			req, _ := http.NewRequest(http.MethodPost, endpoint+"/v1beta/models/gemini-2.5-pro:generateContent", bytes.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-goog-api-key", "gem-w61-direct")
+			req.Header.Set("X-Upstream-BaseURL", captureSrv.URL)
+			resp, doErr := httpClient.Do(req)
+			if doErr != nil {
+				t.Fatalf("direct POST Gemini: %v", doErr)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("direct POST Gemini status=%d", resp.StatusCode)
+			}
+			tok, pErr := strconv.Atoi(strings.TrimSpace(resp.Header.Get("X-Babel-Request-Original-Tokens")))
+			if pErr != nil || tok <= 0 {
+				t.Fatalf("invalid Gemini X-Babel-Request-Original-Tokens=%q err=%v", resp.Header.Get("X-Babel-Request-Original-Tokens"), pErr)
+			}
+			return tok
+		}
+		gemT1Bytes, _ := json.Marshal(origTurnPayload[geminiID+"\x001"])
+		var gemSmall, gemBig Record
+		_ = json.Unmarshal(gemT1Bytes, &gemSmall)
+		_ = json.Unmarshal(gemT1Bytes, &gemBig)
+		bigInline := object(object(array(object(array(gemBig["contents"])[0])["parts"])[0])["inline_data"])
+		bigInline["data"] = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x89, 'P', 'N', 'G', 0xde, 0xad, 0xbe, 0xef}, 1200))
+		if tokSmall, tokBig := sendGemDirect(gemSmall), sendGemDirect(gemBig); tokSmall != tokBig {
+			t.Fatalf("Gemini snake_case inline_data inflated X-Babel-Request-Original-Tokens: small=%d big=%d", tokSmall, tokBig)
+		}
+	}
 }
