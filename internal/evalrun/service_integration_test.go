@@ -394,8 +394,11 @@ func TestRealProxyReplayAgainstBabelBinary(t *testing.T) {
 	if errTurns, _ := integer(summary["error_turns"]); errTurns != 0 {
 		t.Fatalf("expected 0 error_turns, got %v", summary["error_turns"])
 	}
-	if totalTurns, _ := integer(summary["total_turns"]); totalTurns != 45 {
-		t.Fatalf("expected 45 executed turns, got %v", summary["total_turns"])
+	if sessions, _ := integer(summary["sessions"]); sessions != 9 {
+		t.Fatalf("expected 9 executed sessions, got %v", summary["sessions"])
+	}
+	if totalTurns, _ := integer(summary["total_turns"]); totalTurns != 52 {
+		t.Fatalf("expected 52 executed turns, got %v", summary["total_turns"])
 	}
 	if violations, _ := integer(summary["cache_prefix_violations"]); violations != 0 {
 		t.Fatalf("real Babel proxy violated cache prefix %v time(s)!", summary["cache_prefix_violations"])

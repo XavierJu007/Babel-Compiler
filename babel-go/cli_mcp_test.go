@@ -1088,9 +1088,7 @@ func mustJSONLine(t *testing.T, v any) string {
 }
 
 func TestMCPCompileDeepFailsFastWithoutAPIKey(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	isolateProxyState(t)
 	t.Setenv("BABEL_API_KEY", "")
 	t.Setenv("OPENAI_API_KEY", "")
 
@@ -1159,9 +1157,7 @@ func TestMCPCompileDeepFailsFastWithoutAPIKey(t *testing.T) {
 }
 
 func TestMCPResourcesListAndRead(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	isolateProxyState(t)
 	t.Setenv("BABEL_API_KEY", "sk-secret-value-123456789")
 
 	lines, errStr, code := runMCPConversation(t, nil,
@@ -1256,9 +1252,7 @@ func TestMCPResourcesListAndRead(t *testing.T) {
 }
 
 func TestMCPProxyStatusAndLedgerHMACProof(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	isolateProxyState(t)
 
 	// 1. Spoofed /healthz listener without HMAC instance proof must be rejected (reported offline).
 	spoofMux := http.NewServeMux()
@@ -1372,9 +1366,7 @@ func TestMCPProxyStatusAndLedgerHMACProof(t *testing.T) {
 }
 
 func TestMCPDoctorAndPreviewCompaction(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	isolateProxyState(t)
 
 	var testLog strings.Builder
 	for i := 0; i < 60; i++ {

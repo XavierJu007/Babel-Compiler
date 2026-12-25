@@ -180,9 +180,17 @@ func TestProxyAdoptionUsesSelectedEncodingInsteadOfHeuristic(t *testing.T) {
 	if got != original {
 		t.Fatal("proxy adopted a larger exact-token candidate because heuristic was smaller")
 	}
-	logsMutex.RLock()
-	entry := proxyLogs[0]
-	logsMutex.RUnlock()
+	entry, ok := func() (ProxyLog, bool) {
+		logsMutex.RLock()
+		defer logsMutex.RUnlock()
+		if len(proxyLogs) == 0 {
+			return ProxyLog{}, false
+		}
+		return proxyLogs[0], true
+	}()
+	if !ok {
+		t.Fatalf("expected proxy log entry, got 0")
+	}
 	if entry.MeasurementEncoding != "cl100k_base" || entry.MeasurementKind != "exact" || !strings.Contains(entry.Reason, "cl100k_base") {
 		t.Fatalf("missing decision provenance: %+v", entry)
 	}
