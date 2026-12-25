@@ -3946,6 +3946,15 @@ func distillLogOutputDeterministic(cleaned string, origRunes int) string {
 		return header + "\n" + strings.Join(cur, "\n")
 	}
 
+	// Pass 3b: Smart long build/test/CI log folding (Head 8 + Tail 12 + ALL diagnostic anchors ±2 context).
+	if len(cur) >= logFoldMinLines || len(cleaned) >= logFoldMinBytes {
+		curJoined := strings.Join(cur, "\n")
+		if foldedLog, okLog, lf := FoldLongBuildOrTestLog(curJoined); okLog && lf >= logFoldMinFoldedLines {
+			header := fmt.Sprintf("[Babel 历史工具输出蒸馏：保留首尾与关键诊断行，原 %d 行 / %d 字，已折叠 %d 行]", len(lines), origRunes, lf+totalFolded)
+			return header + "\n" + foldedLog
+		}
+	}
+
 	// Pass 4: Long unstructured log fallback (preserve head, tail, and diagnostic lines).
 	total := len(cur)
 	if total < 10 {
@@ -4207,7 +4216,11 @@ func distillToolResultWithOptions(original string, countTokens TokenCounterFunc,
 	if parsed, isValidJSON := parseSingleJSONDocument(trimmed); isValidJSON {
 		// Structure-preserving JSON-aware distillation; fail closed to intact valid JSON
 		// (NEVER fall through to raw-string head/tail mid-slicing that breaks JSON syntax).
-		if out, ok := distillParsedJSONToolResult(parsed, 0); ok {
+		// Check JSON Schema / OpenAPI structural compaction first so schema arrays like
+		// `required` or `enum` stay intact while verbose prose/examples compact cleanly.
+		if out, _, ok := distillJSONSchemaOrOpenAPIDoc(parsed, len(trimmed)); ok {
+			distilled = out
+		} else if out, ok := distillParsedJSONToolResult(parsed, 0); ok {
 			distilled = out
 		}
 	} else {
@@ -4315,7 +4328,19 @@ func distillTextPayloadDeterministic(cleaned string, origRunes int) string {
 			if checkCode() {
 				distilled = distillToolResultCode(getLines(), origRunes)
 			} else {
-				distilled = distillToolResultLogOrText(cleaned, origRunes)
+				if !looksLikeK8sOutput(cleaned) && len(getLines()) >= 45 {
+					if skel, lang, omitted, ok := distillCodeToSkeletonMeta(cleaned, ""); ok && omitted > 0 && len(skel)*100 <= len(cleaned)*75 {
+						hdr := fmt.Sprintf("[Babel 历史工具输出蒸馏：保留首尾与结构签名（AST骨架/%s），原 %d 行 / %d 字，已折叠 %d 行细节；如需细节可按行号重读]",
+							lang, len(getLines()), origRunes, omitted)
+						cand := hdr + "\n" + skel
+						if len(cand) < len(cleaned) {
+							distilled = cand
+						}
+					}
+				}
+				if distilled == "" {
+					distilled = distillToolResultLogOrText(cleaned, origRunes)
+				}
 			}
 		}
 	}

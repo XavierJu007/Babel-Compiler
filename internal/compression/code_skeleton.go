@@ -6,7 +6,9 @@ import (
 	"go/parser"
 	"go/token"
 	"path"
+	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -30,6 +32,12 @@ const (
 	skelLangTSJS
 	skelLangPython
 	skelLangRust
+	skelLangJava
+	skelLangCCPP
+	skelLangCSharp
+	skelLangSQL
+	skelLangYAML
+	skelLangJSONSchema
 )
 
 func (l codeSkeletonLang) label() string {
@@ -42,18 +50,30 @@ func (l codeSkeletonLang) label() string {
 		return "Python"
 	case skelLangRust:
 		return "Rust"
+	case skelLangJava:
+		return "Java"
+	case skelLangCCPP:
+		return "C/C++"
+	case skelLangCSharp:
+		return "C#"
+	case skelLangSQL:
+		return "SQL"
+	case skelLangYAML:
+		return "YAML"
+	case skelLangJSONSchema:
+		return "JSON Schema"
 	default:
 		return ""
 	}
 }
 
 // DistillCodeToSkeleton extracts a compact structural AST/signature skeleton for
-// Go (via stdlib go/parser), TypeScript/JavaScript, Python, and Rust source code
-// with zero external dependencies. Consistent leading line-number gutters
-// ("  123→", "123: ", "123\t", "123 | ", "L123: ") are stripped before parsing
-// while exact 1-based original line numbers are preserved in omission markers.
-// Returns ("", false) on unsupported languages, syntax/balance errors, or when
-// folding does not meaningfully reduce size.
+// Go (via stdlib go/parser), TypeScript/JavaScript, Python, Rust, Java, C/C++,
+// C#, SQL, YAML, and JSON Schema/OpenAPI with zero external dependencies.
+// Consistent leading line-number gutters ("  123→", "123: ", "123\t", "123 | ",
+// "L123: ") are stripped before parsing while exact 1-based original line numbers
+// are preserved in omission markers. Returns ("", false) on unsupported languages,
+// syntax/balance errors, or when folding does not meaningfully reduce size.
 func DistillCodeToSkeleton(text string, hintPath string) (string, bool) {
 	skel, _, _, ok := distillCodeToSkeletonMeta(text, hintPath)
 	return skel, ok
@@ -69,7 +89,11 @@ func distillCodeToSkeletonMeta(text string, hintPath string) (skeleton string, l
 	}
 
 	rawLines := splitSkeletonLines(text)
-	if len(rawLines) < 8 || len(rawLines) > maxCodeSkeletonLines {
+	if len(rawLines) == 0 || len(rawLines) > maxCodeSkeletonLines {
+		return "", "", 0, false
+	}
+	isPossibleCompactJSON := strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") && len(trimmed) >= 256
+	if len(rawLines) < 8 && !isPossibleCompactJSON {
 		return "", "", 0, false
 	}
 
@@ -77,7 +101,7 @@ func distillCodeToSkeletonMeta(text string, hintPath string) (skeleton string, l
 	if hintPath == "" && detectedHint != "" {
 		hintPath = detectedHint
 	}
-	if len(bodyLines) < 8 {
+	if len(bodyLines) < 8 && !isPossibleCompactJSON {
 		return "", "", 0, false
 	}
 
@@ -99,6 +123,18 @@ func distillCodeToSkeletonMeta(text string, hintPath string) (skeleton string, l
 		bodyOut, omitted, parsedOK = skeletonizePython(stripped, origLineNums)
 	case skelLangRust:
 		bodyOut, omitted, parsedOK = skeletonizeRust(stripped, origLineNums)
+	case skelLangJava:
+		bodyOut, omitted, parsedOK = skeletonizeJava(stripped, origLineNums)
+	case skelLangCCPP:
+		bodyOut, omitted, parsedOK = skeletonizeCCPP(stripped, origLineNums)
+	case skelLangCSharp:
+		bodyOut, omitted, parsedOK = skeletonizeCSharp(stripped, origLineNums)
+	case skelLangSQL:
+		bodyOut, omitted, parsedOK = skeletonizeSQL(stripped, origLineNums)
+	case skelLangYAML:
+		bodyOut, omitted, parsedOK = skeletonizeYAML(stripped, origLineNums)
+	case skelLangJSONSchema:
+		bodyOut, omitted, parsedOK = skeletonizeJSONSchema(stripped)
 	}
 	if !parsedOK || omitted <= 0 || strings.TrimSpace(bodyOut) == "" {
 		return "", "", 0, false
@@ -131,35 +167,79 @@ func distillCodeToSkeletonMeta(text string, hintPath string) (skeleton string, l
 		out.WriteString(xmlTrailer)
 	}
 	res := out.String()
-	if len(res) >= len(text) {
+	if len(res) >= len(text) || !utf8.ValidString(res) {
+		return "", "", 0, false
+	}
+	// Extended v4.1 languages strictly enforce >= 25% net byte reduction guardrail.
+	if lang >= skelLangJava && len(res)*100 > len(text)*75 {
 		return "", "", 0, false
 	}
 	return res, lang.label(), omitted, true
 }
 
 func collectLeadingHeaderComments(lines []string, lang codeSkeletonLang, bodyOut string) []string {
+	if lang == skelLangJSONSchema {
+		return nil
+	}
 	prefix := "//"
-	if lang == skelLangPython {
+	allowBlock := false
+	switch lang {
+	case skelLangPython, skelLangYAML:
 		prefix = "#"
+	case skelLangSQL:
+		prefix = "--"
+		allowBlock = true
+	case skelLangJava, skelLangCCPP, skelLangCSharp:
+		prefix = "//"
+		allowBlock = true
 	}
 	var kept []string
+	inBlock := false
 	for _, raw := range lines {
 		t := strings.TrimSpace(raw)
 		if t == "" {
-			if len(kept) > 0 {
+			if len(kept) > 0 && !inBlock {
 				break
 			}
 			continue
 		}
-		if !strings.HasPrefix(t, prefix) {
-			break
+		if lang == skelLangYAML && t == "---" && len(kept) == 0 {
+			continue
 		}
-		if len(t) <= 160 && !strings.Contains(bodyOut, t) {
-			kept = append(kept, strings.TrimRight(raw, " \t\r"))
-			if len(kept) >= 3 {
+		if inBlock {
+			if len(t) <= 160 && !strings.Contains(bodyOut, t) && len(kept) < 3 {
+				kept = append(kept, strings.TrimRight(raw, " \t\r"))
+			}
+			if strings.Contains(t, "*/") {
+				inBlock = false
+			}
+			if len(kept) >= 3 && !inBlock {
 				break
 			}
+			continue
 		}
+		if strings.HasPrefix(t, prefix) {
+			if len(t) <= 160 && !strings.Contains(bodyOut, t) {
+				kept = append(kept, strings.TrimRight(raw, " \t\r"))
+				if len(kept) >= 3 {
+					break
+				}
+			}
+			continue
+		}
+		if allowBlock && strings.HasPrefix(t, "/*") {
+			if len(t) <= 160 && !strings.Contains(bodyOut, t) && len(kept) < 3 {
+				kept = append(kept, strings.TrimRight(raw, " \t\r"))
+			}
+			if !strings.Contains(t[2:], "*/") {
+				inBlock = true
+			}
+			if len(kept) >= 3 && !inBlock {
+				break
+			}
+			continue
+		}
+		break
 	}
 	return kept
 }
@@ -316,9 +396,29 @@ func detectCodeSkeletonLang(lines []string, hintPath string) (codeSkeletonLang, 
 			return skelLangPython, true
 		case ".rs":
 			return skelLangRust, true
-		case ".json", ".yaml", ".yml", ".toml", ".md", ".txt", ".sql", ".html", ".htm", ".css", ".scss", ".xml", ".sh", ".bash", ".zsh", ".c", ".cc", ".cpp", ".h", ".hpp", ".java", ".kt", ".rb", ".php", ".swift", ".cs":
+		case ".java":
+			return skelLangJava, true
+		case ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh":
+			return skelLangCCPP, true
+		case ".cs":
+			return skelLangCSharp, true
+		case ".sql":
+			return skelLangSQL, true
+		case ".yml", ".yaml":
+			return skelLangYAML, true
+		case ".json":
+			if looksLikeJSONSchemaOrOpenAPILines(lines) {
+				return skelLangJSONSchema, true
+			}
+			return skelLangUnknown, false
+		case ".toml", ".md", ".txt", ".html", ".htm", ".css", ".scss", ".xml", ".sh", ".bash", ".zsh", ".kt", ".rb", ".php", ".swift":
 			return skelLangUnknown, false
 		}
+	}
+
+	// Fast check for JSON Schema / OpenAPI documents before scanning line-by-line code signals.
+	if looksLikeJSONSchemaOrOpenAPILines(lines) {
+		return skelLangJSONSchema, false
 	}
 
 	// Content-based detection over the first ~80 non-empty lines.
@@ -331,6 +431,15 @@ func detectCodeSkeletonLang(lines []string, hintPath string) (codeSkeletonLang, 
 	pyDefClass := 0
 	rsScore := 0
 	rsDecl := 0
+	javaScore := 0
+	javaDecl := 0
+	cppScore := 0
+	cppPreproc := 0
+	cppDecl := 0
+	csScore := 0
+	csDecl := 0
+	sqlScore := 0
+	sqlStmt := 0
 	hasBraces := false
 
 	seen := 0
@@ -348,7 +457,26 @@ func detectCodeSkeletonLang(lines []string, hintPath string) (codeSkeletonLang, 
 			}
 			continue
 		}
-		if strings.HasPrefix(t, "//") || strings.HasPrefix(t, "/*") || strings.HasPrefix(t, "*") || strings.HasPrefix(t, "#") {
+		// Check C/C++ preprocessor directives before skipping '#' comments!
+		if strings.HasPrefix(t, "#include ") || strings.HasPrefix(t, "#include<") || strings.HasPrefix(t, "#include\"") {
+			cppPreproc++
+			cppScore += 3
+			seen++
+			if seen > 80 {
+				break
+			}
+			continue
+		}
+		if strings.HasPrefix(t, "#pragma ") || strings.HasPrefix(t, "#ifndef ") || strings.HasPrefix(t, "#ifdef ") || strings.HasPrefix(t, "#define ") {
+			cppPreproc++
+			cppScore += 2
+			seen++
+			if seen > 80 {
+				break
+			}
+			continue
+		}
+		if strings.HasPrefix(t, "//") || strings.HasPrefix(t, "/*") || strings.HasPrefix(t, "*") || strings.HasPrefix(t, "#") || strings.HasPrefix(t, "--") {
 			continue
 		}
 		seen++
@@ -423,6 +551,67 @@ func detectCodeSkeletonLang(lines []string, hintPath string) (codeSkeletonLang, 
 		if strings.HasPrefix(t, "import ") && !strings.Contains(t, " from ") && !strings.Contains(t, "\"") && !strings.Contains(t, "'") && !strings.HasSuffix(t, ";") && !strings.Contains(t, "(") {
 			pyScore++
 		}
+
+		// Java signals
+		if isJavaPackageDeclLine(t) {
+			javaScore += 4
+		}
+		if (strings.HasPrefix(t, "import ") || strings.HasPrefix(t, "import static ")) && strings.HasSuffix(t, ";") && !strings.Contains(t, " from ") && !strings.Contains(t, "'") && !strings.Contains(t, "\"") {
+			javaScore += 2
+		}
+		if strings.HasPrefix(t, "@Override") || strings.HasPrefix(t, "@Service") ||
+			strings.HasPrefix(t, "@RestController") || strings.HasPrefix(t, "@Controller") ||
+			strings.HasPrefix(t, "@Repository") || strings.HasPrefix(t, "@Component") ||
+			strings.HasPrefix(t, "@Entity") || strings.HasPrefix(t, "@Autowired") ||
+			strings.HasPrefix(t, "@Transactional") || strings.HasPrefix(t, "@SuppressWarnings") {
+			javaScore += 2
+		}
+		if hasJavaTypeDeclSignal(t) {
+			javaDecl++
+			javaScore += 2
+		}
+		if strings.Contains(t, " throws ") || strings.Contains(t, "System.out.") || strings.Contains(t, " implements ") || strings.Contains(t, " extends ") {
+			javaScore += 2
+		}
+
+		// C# signals
+		if (strings.HasPrefix(t, "using ") || strings.HasPrefix(t, "global using ")) && strings.HasSuffix(t, ";") && !strings.HasPrefix(t, "using namespace ") && !strings.Contains(t, "=") {
+			csScore += 2
+		}
+		if isCSharpNamespaceLine(t) {
+			csScore += 3
+			csDecl++
+		}
+		if isCSharpAttributeLine(t) {
+			csScore += 2
+		}
+		if hasCSharpTypeOrMemberSignal(t) {
+			csDecl++
+			csScore += 2
+		}
+
+		// C / C++ signals
+		if strings.HasPrefix(t, "template<") || strings.HasPrefix(t, "template <") ||
+			strings.HasPrefix(t, "using namespace ") || strings.HasPrefix(t, "extern \"C\"") ||
+			strings.HasPrefix(t, "typedef struct") || strings.HasPrefix(t, "enum class ") {
+			cppDecl++
+			cppScore += 3
+		}
+		if strings.Contains(t, "std::") || strings.Contains(t, "nullptr") || strings.Contains(t, "size_t ") || strings.Contains(t, "uint64_t") || strings.Contains(t, "int64_t") {
+			cppScore += 2
+		}
+		if isCCPPDeclSignal(t) {
+			cppDecl++
+			cppScore += 2
+		}
+
+		// SQL signals
+		if isSQLStatementStartLine(t) {
+			sqlStmt++
+			sqlScore += 3
+		} else if hasSQLSchemaKeyword(t) {
+			sqlScore++
+		}
 	}
 
 	if goPkg {
@@ -431,14 +620,29 @@ func detectCodeSkeletonLang(lines []string, hintPath string) (codeSkeletonLang, 
 	if goFunc >= 2 && (goType >= 1 || hasBraces) && rsScore == 0 && tsDecl == 0 && pyDefClass == 0 {
 		return skelLangGo, false
 	}
-	if rsScore >= 3 && rsDecl >= 1 && goFunc == 0 {
+	if rsScore >= 3 && rsDecl >= 1 && goFunc == 0 && cppPreproc == 0 && javaScore == 0 && csScore == 0 {
 		return skelLangRust, false
 	}
 	if pyDefClass >= 1 && pyScore >= 3 && goFunc == 0 && tsDecl == 0 && rsDecl == 0 {
 		return skelLangPython, false
 	}
-	if (tsDecl >= 2 || (tsImport >= 1 && tsDecl >= 1)) && goFunc == 0 && rsDecl == 0 {
+	if (tsDecl >= 2 || (tsImport >= 1 && tsDecl >= 1)) && goFunc == 0 && rsDecl == 0 && javaScore == 0 && csScore == 0 {
 		return skelLangTSJS, false
+	}
+	if javaScore >= 4 && javaDecl >= 1 && csScore < javaScore && goFunc == 0 && rsScore == 0 && pyDefClass == 0 {
+		return skelLangJava, false
+	}
+	if csScore >= 4 && csDecl >= 1 && goFunc == 0 && pyDefClass == 0 && cppPreproc == 0 {
+		return skelLangCSharp, false
+	}
+	if (cppPreproc >= 1 && (cppDecl >= 1 || hasBraces)) || (cppScore >= 4 && cppDecl >= 1 && hasBraces && goFunc == 0 && javaScore == 0 && csScore == 0 && rsScore == 0) {
+		return skelLangCCPP, false
+	}
+	if sqlStmt >= 1 && sqlScore >= 4 && goFunc == 0 && tsDecl == 0 && pyDefClass == 0 && rsDecl == 0 && !hasBraces {
+		return skelLangSQL, false
+	}
+	if !hasBraces && goFunc == 0 && tsDecl == 0 && pyDefClass == 0 && rsDecl == 0 && javaScore == 0 && csScore == 0 && cppScore == 0 && sqlStmt == 0 && looksLikeYAMLDocument(lines) {
+		return skelLangYAML, false
 	}
 	return skelLangUnknown, false
 }
@@ -506,7 +710,9 @@ func isCodeSkeletonDiagLine(line string) bool {
 		return false
 	}
 	if strings.Contains(t, "TODO") || strings.Contains(t, "FIXME") ||
-		strings.Contains(t, "BUG:") || strings.Contains(t, "HACK:") || strings.Contains(t, "XXX:") {
+		strings.Contains(t, "SECURITY") ||
+		strings.Contains(t, "BUG:") || strings.Contains(t, "HACK:") || strings.Contains(t, "XXX:") ||
+		strings.Contains(t, "ERROR:") || strings.Contains(t, "CRITICAL:") || strings.Contains(t, "FATAL:") {
 		return true
 	}
 	if strings.Contains(t, "panic(") || strings.Contains(t, "panic!(") ||
@@ -874,13 +1080,16 @@ func formatGoValueDeclCompact(gd *ast.GenDecl, fset *token.FileSet, src string, 
 	return b.String(), max(0, declSpan-emittedLines)
 }
 
-// ---- Single-Pass Lexical Brace/String/Comment Scanner (TS/JS & Rust) ----
+// ---- Single-Pass Lexical Brace/String/Comment Scanner (TS/JS, Rust, Java, C/C++, C#) ----
 
 type cStyleScanMode uint8
 
 const (
 	cStyleTSJS cStyleScanMode = iota
 	cStyleRust
+	cStyleJava
+	cStyleCCPP
+	cStyleCSharp
 )
 
 type cStyleLineMeta struct {
@@ -889,6 +1098,7 @@ type cStyleLineMeta struct {
 	parenStart     int
 	parenEnd       int
 	inCommentStart bool
+	isPreprocessor bool
 	// bodyOpenCol is the byte column on this line of the last unclosed '{' opened
 	// at parenDepth == 0 whose matching '}' closes on a later line (or -1 if none).
 	bodyOpenCol   int
@@ -901,6 +1111,10 @@ type braceStackEntry struct {
 	parenDepth int
 }
 
+func isASCIIHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
 func scanCStyleStructure(lines []string, mode cStyleScanMode) ([]cStyleLineMeta, bool) {
 	n := len(lines)
 	meta := make([]cStyleLineMeta, n)
@@ -910,18 +1124,43 @@ func scanCStyleStructure(lines []string, mode cStyleScanMode) ([]cStyleLineMeta,
 	inTemplate := false
 	inRustRawStr := false
 	rustRawHashes := 0
+	inTripleQuote := false
+	inCSharpVerbatim := false
+	inCPPRawStr := false
+	cppRawEnd := ""
+	inPreprocessor := false
 
 	stack := make([]braceStackEntry, 0, 32)
 	for i := 0; i < n; i++ {
+		line := lines[i]
+		L := len(line)
+		isPreprocLine := false
+		if mode == cStyleCCPP && blockCommentDepth == 0 && !inCPPRawStr {
+			if inPreprocessor {
+				isPreprocLine = true
+			} else {
+				trimmedLeft := strings.TrimLeft(line, " \t")
+				if strings.HasPrefix(trimmedLeft, "#") {
+					isPreprocLine = true
+				}
+			}
+		}
 		meta[i] = cStyleLineMeta{
 			braceStart:     braceDepth,
 			parenStart:     parenDepth,
-			inCommentStart: blockCommentDepth > 0 || inTemplate || inRustRawStr,
+			inCommentStart: blockCommentDepth > 0 || inTemplate || inRustRawStr || inTripleQuote || inCSharpVerbatim || inCPPRawStr,
+			isPreprocessor: isPreprocLine,
 			bodyOpenCol:    -1,
 			bodyCloseLine:  -1,
 		}
-		line := lines[i]
-		L := len(line)
+		if isPreprocLine {
+			trimmedRight := strings.TrimRight(line, " \t\r")
+			inPreprocessor = strings.HasSuffix(trimmedRight, `\`)
+			meta[i].braceEnd = braceDepth
+			meta[i].parenEnd = parenDepth
+			continue
+		}
+
 		inSingle := false
 		inDouble := false
 		var prevNonSpace byte
@@ -957,6 +1196,40 @@ func scanCStyleStructure(lines []string, mode cStyleScanMode) ([]cStyleLineMeta,
 						inRustRawStr = false
 						j += rustRawHashes
 					}
+				}
+				continue
+			}
+
+			// Inside Java/C# triple-quoted text block / raw string """..."""
+			if inTripleQuote {
+				if mode == cStyleJava && c == '\\' {
+					j++
+					continue
+				}
+				if c == '"' && j+2 < L && line[j+1] == '"' && line[j+2] == '"' {
+					inTripleQuote = false
+					j += 2
+				}
+				continue
+			}
+
+			// Inside C# verbatim string @"..." ("" escapes a quote)
+			if inCSharpVerbatim {
+				if c == '"' {
+					if j+1 < L && line[j+1] == '"' {
+						j++
+						continue
+					}
+					inCSharpVerbatim = false
+				}
+				continue
+			}
+
+			// Inside C++ raw string R"delim(...)delim"
+			if inCPPRawStr {
+				if c == ')' && j+len(cppRawEnd) <= L && line[j:j+len(cppRawEnd)] == cppRawEnd {
+					inCPPRawStr = false
+					j += len(cppRawEnd) - 1
 				}
 				continue
 			}
@@ -1030,6 +1303,37 @@ func scanCStyleStructure(lines []string, mode cStyleScanMode) ([]cStyleLineMeta,
 				}
 			}
 
+			// C++ raw strings: R"delim(...)delim"
+			if mode == cStyleCCPP && c == 'R' && j+2 < L && line[j+1] == '"' && (j == 0 || !isRE2WordByte(line[j-1])) {
+				openP := strings.IndexByte(line[j+2:], '(')
+				if openP >= 0 && openP <= 16 {
+					delim := line[j+2 : j+2+openP]
+					if !strings.ContainsAny(delim, " \t\r\n()\\") {
+						inCPPRawStr = true
+						cppRawEnd = ")" + delim + "\""
+						j = j + 2 + openP
+						prevNonSpace = '"'
+						continue
+					}
+				}
+			}
+
+			// C# verbatim strings: @"..." or $@"..." / @$"..."
+			if mode == cStyleCSharp && c == '@' && j+1 < L && line[j+1] == '"' {
+				inCSharpVerbatim = true
+				j++
+				prevNonSpace = '"'
+				continue
+			}
+
+			// Java / C# triple-quoted text block """..."""
+			if (mode == cStyleJava || mode == cStyleCSharp) && c == '"' && j+2 < L && line[j+1] == '"' && line[j+2] == '"' {
+				inTripleQuote = true
+				j += 2
+				prevNonSpace = '"'
+				continue
+			}
+
 			// Strings & char literals
 			if c == '"' {
 				inDouble = true
@@ -1043,6 +1347,20 @@ func scanCStyleStructure(lines []string, mode cStyleScanMode) ([]cStyleLineMeta,
 			}
 			if c == '\'' {
 				if mode == cStyleTSJS {
+					inSingle = true
+					prevNonSpace = '\''
+					continue
+				}
+				if mode == cStyleCCPP {
+					// Skip C++14 numeric digit separators like 1'000'000 or 0xFF'FF.
+					if j > 0 && isASCIIHexDigit(line[j-1]) && j+1 < L && isASCIIHexDigit(line[j+1]) {
+						continue
+					}
+					inSingle = true
+					prevNonSpace = '\''
+					continue
+				}
+				if mode == cStyleJava || mode == cStyleCSharp {
 					inSingle = true
 					prevNonSpace = '\''
 					continue
@@ -1101,7 +1419,7 @@ func scanCStyleStructure(lines []string, mode cStyleScanMode) ([]cStyleLineMeta,
 		meta[i].parenEnd = parenDepth
 	}
 
-	if braceDepth != 0 || blockCommentDepth != 0 || inTemplate || inRustRawStr {
+	if braceDepth != 0 || blockCommentDepth != 0 || inTemplate || inRustRawStr || inTripleQuote || inCSharpVerbatim || inCPPRawStr {
 		return nil, false
 	}
 	return meta, true
@@ -1746,7 +2064,6 @@ func stripTSModifiers(t string) string {
 		}
 	}
 }
-
 // ---- Python Indentation-Based Structural Skeleton ----
 
 type pyLineMeta struct {
@@ -2669,4 +2986,2356 @@ func stripRustFnQualifiers(t string) string {
 			return s
 		}
 	}
+}
+
+// ---- Extended Language Content-Detection Helpers (Java, C/C++, C#, SQL, YAML, JSON Schema) ----
+
+func isJavaPackageDeclLine(trimmed string) bool {
+	if !strings.HasPrefix(trimmed, "package ") || !strings.HasSuffix(trimmed, ";") {
+		return false
+	}
+	rest := strings.TrimSpace(trimmed[len("package ") : len(trimmed)-1])
+	if rest == "" || len(rest) > 128 {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func hasJavaTypeDeclSignal(t string) bool {
+	core := stripJavaModifiers(t)
+	return strings.HasPrefix(core, "class ") ||
+		strings.HasPrefix(core, "interface ") ||
+		strings.HasPrefix(core, "enum ") ||
+		strings.HasPrefix(core, "record ")
+}
+
+func isCSharpNamespaceLine(t string) bool {
+	if !strings.HasPrefix(t, "namespace ") {
+		return false
+	}
+	rest := strings.TrimSpace(t[len("namespace "):])
+	if rest == "" {
+		return false
+	}
+	// File-scoped `namespace Foo.Bar;` or dotted `namespace Foo.Bar {`
+	if strings.HasSuffix(rest, ";") {
+		return true
+	}
+	ident := strings.TrimSpace(strings.TrimSuffix(rest, "{"))
+	return strings.Contains(ident, ".") && !strings.ContainsAny(ident, " \t()")
+}
+
+func isCSharpAttributeLine(t string) bool {
+	if !strings.HasPrefix(t, "[") || !strings.HasSuffix(t, "]") || len(t) < 4 {
+		return false
+	}
+	// Distinguish C# `[Attribute]` from Rust `#[...]` and JSON arrays `["a"]`.
+	inner := strings.TrimSpace(t[1 : len(t)-1])
+	if inner == "" || inner[0] == '"' || inner[0] == '\'' || inner[0] == '{' || inner[0] == '[' || (inner[0] >= '0' && inner[0] <= '9') {
+		return false
+	}
+	return (inner[0] >= 'A' && inner[0] <= 'Z') || strings.HasPrefix(inner, "assembly:") || strings.HasPrefix(inner, "return:")
+}
+
+func hasCSharpTypeOrMemberSignal(t string) bool {
+	if strings.Contains(t, "{ get; set; }") || strings.Contains(t, "{ get; init; }") ||
+		strings.Contains(t, "{ get; private set; }") || strings.Contains(t, "async Task<") ||
+		strings.Contains(t, "async Task ") || strings.Contains(t, "IReadOnlyList<") ||
+		strings.Contains(t, "IEnumerable<") || strings.Contains(t, "CancellationToken") {
+		return true
+	}
+	if strings.HasPrefix(t, "internal ") || strings.HasPrefix(t, "public sealed ") ||
+		strings.HasPrefix(t, "public partial ") || strings.HasPrefix(t, "public record ") ||
+		strings.HasPrefix(t, "public struct ") {
+		return true
+	}
+	return false
+}
+
+func isCCPPDeclSignal(t string) bool {
+	if strings.HasPrefix(t, "namespace ") && !strings.HasSuffix(t, ";") {
+		return true
+	}
+	if strings.HasPrefix(t, "struct ") && strings.Contains(t, "{") && !strings.Contains(t, ":") {
+		return true
+	}
+	if strings.HasPrefix(t, "class ") && (strings.Contains(t, " : public ") || strings.Contains(t, " : private ") || strings.Contains(t, " : protected ")) {
+		return true
+	}
+	if strings.HasPrefix(t, "int main(") || strings.HasPrefix(t, "static inline ") ||
+		strings.HasPrefix(t, "inline ") || strings.HasPrefix(t, "virtual ") ||
+		strings.HasPrefix(t, "constexpr ") || strings.HasPrefix(t, "void ") {
+		return strings.Contains(t, "(")
+	}
+	if strings.Contains(t, "::") && strings.Contains(t, "(") && !strings.HasPrefix(t, "use ") {
+		return true
+	}
+	return false
+}
+
+func isSQLStatementStartLine(t string) bool {
+	upper := strings.ToUpper(t)
+	for _, pfx := range []string{
+		"CREATE TABLE ", "CREATE TABLE(", "CREATE OR REPLACE ", "CREATE TEMP TABLE ",
+		"CREATE TEMPORARY TABLE ", "CREATE UNLOGGED TABLE ", "CREATE IF NOT EXISTS ",
+		"CREATE INDEX ", "CREATE UNIQUE INDEX ", "CREATE VIEW ", "CREATE MATERIALIZED VIEW ",
+		"CREATE FUNCTION ", "CREATE PROCEDURE ", "CREATE TRIGGER ", "CREATE TYPE ",
+		"CREATE SCHEMA ", "CREATE EXTENSION ", "INSERT INTO ", "INSERT OR ",
+		"ALTER TABLE ", "DROP TABLE ",
+	} {
+		if strings.HasPrefix(upper, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSQLSchemaKeyword(t string) bool {
+	upper := strings.ToUpper(t)
+	for _, kw := range []string{
+		"PRIMARY KEY", "FOREIGN KEY", "NOT NULL", "REFERENCES ",
+		"VARCHAR(", "TIMESTAMP", "BIGSERIAL", "AUTOINCREMENT",
+		"VALUES", "LANGUAGE PLPGSQL", "LANGUAGE SQL", "RETURNS TABLE",
+	} {
+		if strings.Contains(upper, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikeJSONSchemaOrOpenAPILines(lines []string) bool {
+	if len(lines) == 0 {
+		return false
+	}
+	first := ""
+	last := ""
+	for _, l := range lines {
+		t := strings.TrimSpace(l)
+		if t != "" {
+			if first == "" {
+				first = t
+			}
+			last = t
+		}
+	}
+	if !strings.HasPrefix(first, "{") || !strings.HasSuffix(last, "}") {
+		return false
+	}
+	joined := strings.TrimSpace(strings.Join(lines, "\n"))
+	if len(joined) < 64 {
+		return false
+	}
+	// Fast substring pre-filter before full JSON parse.
+	if !strings.Contains(joined, `"properties"`) &&
+		!strings.Contains(joined, `"$schema"`) &&
+		!strings.Contains(joined, `"openapi"`) &&
+		!strings.Contains(joined, `"swagger"`) &&
+		!strings.Contains(joined, `"paths"`) {
+		return false
+	}
+	parsed, ok := parseSingleJSONDocument(joined)
+	if !ok {
+		return false
+	}
+	root, ok := parsed.(map[string]any)
+	if !ok {
+		return false
+	}
+	return looksLikeJSONSchemaOrOpenAPI(root)
+}
+
+func looksLikeJSONSchemaOrOpenAPI(root map[string]any) bool {
+	if len(root) == 0 {
+		return false
+	}
+	if oa, ok := root["openapi"].(string); ok && strings.TrimSpace(oa) != "" {
+		if _, hasPaths := root["paths"].(map[string]any); hasPaths {
+			return true
+		}
+		if _, hasComp := root["components"].(map[string]any); hasComp {
+			return true
+		}
+		if _, hasInfo := root["info"].(map[string]any); hasInfo {
+			return true
+		}
+	}
+	if sw, ok := root["swagger"].(string); ok && strings.TrimSpace(sw) != "" {
+		if _, hasPaths := root["paths"].(map[string]any); hasPaths {
+			return true
+		}
+		if _, hasDefs := root["definitions"].(map[string]any); hasDefs {
+			return true
+		}
+	}
+	if sc, ok := root["$schema"].(string); ok && strings.Contains(strings.ToLower(sc), "schema") {
+		return true
+	}
+	if paths, ok := root["paths"].(map[string]any); ok && len(paths) > 0 {
+		for _, pv := range paths {
+			pm, ok := pv.(map[string]any)
+			if !ok {
+				continue
+			}
+			for _, m := range []string{"get", "post", "put", "patch", "delete", "head", "options"} {
+				if _, hasM := pm[m].(map[string]any); hasM {
+					return true
+				}
+			}
+		}
+	}
+	if props, ok := root["properties"].(map[string]any); ok && len(props) > 0 {
+		hasSchemaRootHint := false
+		if tp, ok := root["type"].(string); ok && tp == "object" {
+			hasSchemaRootHint = true
+		}
+		if _, ok := root["required"].([]any); ok {
+			hasSchemaRootHint = true
+		}
+		if _, ok := root["$defs"].(map[string]any); ok {
+			hasSchemaRootHint = true
+		}
+		if _, ok := root["definitions"].(map[string]any); ok {
+			hasSchemaRootHint = true
+		}
+		schemaProps := 0
+		for _, pv := range props {
+			pm, ok := pv.(map[string]any)
+			if !ok {
+				continue
+			}
+			if _, hasT := pm["type"]; hasT {
+				schemaProps++
+			} else if _, hasRef := pm["$ref"]; hasRef {
+				schemaProps++
+			} else if _, hasP := pm["properties"]; hasP {
+				schemaProps++
+			} else if _, hasI := pm["items"]; hasI {
+				schemaProps++
+			} else if _, hasE := pm["enum"]; hasE {
+				schemaProps++
+			} else if _, hasA := pm["anyOf"]; hasA {
+				schemaProps++
+			} else if _, hasO := pm["oneOf"]; hasO {
+				schemaProps++
+			} else if _, hasAll := pm["allOf"]; hasAll {
+				schemaProps++
+			}
+		}
+		if schemaProps > 0 && (hasSchemaRootHint || schemaProps*2 >= len(props)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidYAMLKeyToken(key string) bool {
+	if key == "" || len(key) > 96 {
+		return false
+	}
+	if strings.HasPrefix(key, `"`) && strings.HasSuffix(key, `"`) && len(key) >= 2 {
+		return true
+	}
+	if strings.HasPrefix(key, `'`) && strings.HasSuffix(key, `'`) && len(key) >= 2 {
+		return true
+	}
+	if key == "<<" {
+		return true
+	}
+	if strings.ContainsAny(key, " \t{}[]()<>|&*!@`") {
+		return false
+	}
+	// Reject URLs/timestamps/line numbers/logs like "http", "12", "2026-01-01T00"
+	if key == "http" || key == "https" || isAllASCIIDigits(key) {
+		return false
+	}
+	c0 := key[0]
+	return (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_' || c0 == '.' || c0 == '/'
+}
+
+func parseYAMLKeyValueLine(trimmed string) (key, val string, isList bool, ok bool) {
+	s := trimmed
+	if strings.HasPrefix(s, "- ") {
+		isList = true
+		s = strings.TrimSpace(s[2:])
+		if s == "" {
+			return "", "", true, false
+		}
+	} else if s == "-" {
+		return "", "", true, false
+	}
+	// Find unquoted ':' followed by EOL or space.
+	inSingle := false
+	inDouble := false
+	colonIdx := -1
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if c == '\\' {
+				i++
+				continue
+			}
+			if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		switch c {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case ':':
+			if i+1 == len(s) || s[i+1] == ' ' || s[i+1] == '\t' {
+				colonIdx = i
+			}
+		}
+		if colonIdx >= 0 {
+			break
+		}
+	}
+	if colonIdx <= 0 {
+		return "", "", isList, false
+	}
+	k := strings.TrimSpace(s[:colonIdx])
+	if !isValidYAMLKeyToken(k) {
+		return "", "", isList, false
+	}
+	return k, strings.TrimSpace(s[colonIdx+1:]), isList, true
+}
+
+func looksLikeYAMLDocument(lines []string) bool {
+	if len(lines) < 8 {
+		return false
+	}
+	topKeys := 0
+	nestedLines := 0
+	yamlLines := 0
+	nonEmpty := 0
+	inBlockScalar := false
+	blockScalarIndent := -1
+
+	limit := len(lines)
+	if limit > 120 {
+		limit = 120
+	}
+	for i := 0; i < limit; i++ {
+		raw := lines[i]
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			continue
+		}
+		// Hard reject non-YAML structured formats (diffs, HTTP dumps, tests, compiler errors).
+		if strings.HasPrefix(t, "diff --git ") || strings.HasPrefix(t, "@@ ") ||
+			strings.HasPrefix(t, "HTTP/1.") || strings.HasPrefix(t, "HTTP/2") ||
+			strings.HasPrefix(t, "=== RUN") || strings.HasPrefix(t, "--- PASS:") ||
+			strings.HasPrefix(t, "--- FAIL:") || strings.HasPrefix(t, "Traceback (") {
+			return false
+		}
+		ind := leadingIndentWidth(raw)
+		if inBlockScalar {
+			if ind > blockScalarIndent {
+				yamlLines++
+				nonEmpty++
+				continue
+			}
+			inBlockScalar = false
+			blockScalarIndent = -1
+		}
+		if strings.HasPrefix(t, "#") {
+			continue
+		}
+		if t == "---" || t == "..." {
+			yamlLines++
+			nonEmpty++
+			continue
+		}
+		nonEmpty++
+		if k, v, isList, ok := parseYAMLKeyValueLine(t); ok {
+			yamlLines++
+			if ind == 0 && !isList {
+				topKeys++
+			} else {
+				nestedLines++
+			}
+			_ = k
+			if isYAMLBlockScalarHeader(v) {
+				inBlockScalar = true
+				blockScalarIndent = ind
+			}
+			continue
+		}
+		if strings.HasPrefix(t, "- ") || t == "-" {
+			yamlLines++
+			if ind > 0 {
+				nestedLines++
+			}
+			if strings.HasPrefix(t, "- ") && isYAMLBlockScalarHeader(strings.TrimSpace(t[2:])) {
+				inBlockScalar = true
+				blockScalarIndent = ind
+			}
+			continue
+		}
+	}
+	if nonEmpty < 6 || nestedLines < 3 || topKeys < 1 {
+		return false
+	}
+	if topKeys == 1 && nestedLines < 5 {
+		return false
+	}
+	return yamlLines*4 >= nonEmpty*3
+}
+
+// ---- Shared C-Style Block Helper for Java / C++ / C# ----
+
+func formatCStyleSigPrefix(lines []string, start, openLine, openCol int) string {
+	if start == openLine {
+		return strings.TrimRight(lines[openLine][:openCol], " \t\r")
+	}
+	var sb strings.Builder
+	for k := start; k < openLine; k++ {
+		sb.WriteString(strings.TrimRight(lines[k], " \t\r"))
+		sb.WriteByte('\n')
+	}
+	beforeBrace := strings.TrimRight(lines[openLine][:openCol], " \t\r")
+	if strings.TrimSpace(beforeBrace) != "" {
+		sb.WriteString(beforeBrace)
+	} else {
+		return strings.TrimRight(sb.String(), "\n")
+	}
+	return sb.String()
+}
+
+func emitCStyleFoldedBlock(out *[]string, lines []string, origLineNums []int, start, openLine, openCol, closeLine int, diagBudget *int, omittedTotal *int) {
+	n := len(lines)
+	totalLines := closeLine - start + 1
+	innerBodyLines := closeLine - openLine - 1
+	if totalLines <= codeSkeletonTinyFuncLines || innerBodyLines < codeSkeletonMinFoldBody {
+		for k := start; k <= closeLine; k++ {
+			*out = append(*out, strings.TrimRight(lines[k], " \t\r"))
+		}
+		return
+	}
+	sig := formatCStyleSigPrefix(lines, start, openLine, openCol)
+	indent := lines[start][:len(lines[start])-len(strings.TrimLeft(lines[start], " \t"))]
+	diagPrefix := indent + "    //"
+	omitStart := origLineNums[clampLineIdx(openLine+1, n)]
+	omitEnd := origLineNums[clampLineIdx(closeLine-1, n)]
+	diags := collectSkeletonDiagLines(lines, origLineNums, openLine+1, closeLine, codeSkeletonMaxFuncDiags, diagBudget, diagPrefix)
+	closeTrail := strings.TrimSpace(lines[closeLine])
+	closeSuffix := "}"
+	if strings.HasPrefix(closeTrail, "}") && len(closeTrail) > 1 {
+		// Preserve trailing `;` on C++ struct/class or anonymous class initializers like `};`.
+		rest := strings.TrimSpace(closeTrail[1:])
+		if rest == ";" {
+			closeSuffix = "};"
+		}
+	}
+	if len(diags) == 0 {
+		*out = append(*out, fmt.Sprintf("%s { /* [L%d-L%d, %d lines omitted] */ %s", sig, omitStart, omitEnd, innerBodyLines, closeSuffix))
+	} else {
+		var fb strings.Builder
+		fmt.Fprintf(&fb, "%s { /* [L%d-L%d, %d lines omitted] */", sig, omitStart, omitEnd, innerBodyLines)
+		for _, dl := range diags {
+			fb.WriteByte('\n')
+			fb.WriteString(dl)
+		}
+		fb.WriteByte('\n')
+		fb.WriteString(indent)
+		fb.WriteString(closeSuffix)
+		*out = append(*out, fb.String())
+	}
+	*omittedTotal += innerBodyLines
+}
+
+// ---- Java Structural Skeleton ----
+
+func stripJavaModifiers(t string) string {
+	s := t
+	for {
+		matched := false
+		for _, mod := range []string{
+			"public ", "protected ", "private ", "abstract ", "final ",
+			"static ", "sealed ", "non-sealed ", "strictfp ", "synchronized ",
+			"native ", "default ", "transient ", "volatile ",
+		} {
+			if strings.HasPrefix(s, mod) {
+				s = strings.TrimSpace(s[len(mod):])
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return s
+		}
+	}
+}
+
+func isJavaTypeDecl(t string) bool {
+	core := stripJavaModifiers(t)
+	return strings.HasPrefix(core, "class ") ||
+		strings.HasPrefix(core, "interface ") ||
+		strings.HasPrefix(core, "@interface ") ||
+		strings.HasPrefix(core, "enum ") ||
+		strings.HasPrefix(core, "record ")
+}
+
+func skeletonizeJava(lines []string, origLineNums []int) (string, int, bool) {
+	meta, ok := scanCStyleStructure(lines, cStyleJava)
+	if !ok {
+		return "", 0, false
+	}
+	n := len(lines)
+	var out []string
+	omittedTotal := 0
+	declCount := 0
+	diagBudget := codeSkeletonMaxFileDiags
+
+	// Collapse top-level import statements.
+	importCount := 0
+	importSpanLines := 0
+	firstImportLine := -1
+	var singleImportLine string
+	importSkip := make([]bool, n)
+	for i := 0; i < n; i++ {
+		if meta[i].braceStart != 0 || meta[i].inCommentStart {
+			continue
+		}
+		t := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(t, "import ") {
+			if strings.HasPrefix(t, "import ...; //") {
+				continue
+			}
+			if firstImportLine < 0 {
+				firstImportLine = i
+			}
+			importCount++
+			importSkip[i] = true
+			importSpanLines++
+			if importCount == 1 {
+				singleImportLine = strings.TrimRight(lines[i], " \t\r")
+			}
+		}
+	}
+
+	emitImports := func() {
+		if importCount == 0 {
+			return
+		}
+		if importCount == 1 && importSpanLines == 1 && singleImportLine != "" {
+			out = append(out, singleImportLine)
+		} else {
+			out = append(out, fmt.Sprintf("import ...; // %d imports", importCount))
+			if importSpanLines > 1 {
+				omittedTotal += importSpanLines - 1
+			}
+		}
+		importCount = 0
+	}
+
+	findBlockOpen := func(start, endLimit, baseDepth int) (openLine, openCol, closeLine int, ok bool) {
+		limit := start + 14
+		if limit > endLimit {
+			limit = endLimit
+		}
+		for k := start; k < limit; k++ {
+			if meta[k].inCommentStart {
+				continue
+			}
+			if meta[k].bodyOpenCol >= 0 && meta[k].bodyCloseLine > k && meta[k].bodyCloseLine <= endLimit && meta[k].braceEnd >= baseDepth+1 {
+				return k, meta[k].bodyOpenCol, meta[k].bodyCloseLine, true
+			}
+			if meta[k].braceEnd == baseDepth && meta[k].parenEnd == 0 {
+				code := trimTrailingCStyleLineComment(strings.TrimSpace(lines[k]))
+				if strings.HasSuffix(code, ";") {
+					return -1, -1, -1, false
+				}
+			}
+		}
+		return -1, -1, -1, false
+	}
+
+	var walkJavaScope func(start, end, depth int)
+	walkJavaScope = func(start, end, depth int) {
+		var pendingAnns []string
+		fieldKept := 0
+		for i := start; i < end; {
+			if depth == 0 && importSkip[i] {
+				if i == firstImportLine {
+					emitImports()
+				}
+				pendingAnns = nil
+				i++
+				continue
+			}
+			if meta[i].braceStart != depth || meta[i].inCommentStart {
+				i++
+				continue
+			}
+			t := strings.TrimSpace(lines[i])
+			if t == "" {
+				i++
+				continue
+			}
+			if strings.HasPrefix(t, "//") || strings.HasPrefix(t, "/*") || strings.HasPrefix(t, "*") {
+				if isCodeSkeletonDiagLine(t) && diagBudget > 0 {
+					out = append(out, strings.TrimRight(lines[i], " \t\r"))
+					diagBudget--
+				} else {
+					omittedTotal++
+				}
+				i++
+				continue
+			}
+			if depth == 0 && (strings.HasPrefix(t, "package ") || strings.HasPrefix(t, "import ...; //")) {
+				out = append(out, strings.TrimRight(lines[i], " \t\r"))
+				i++
+				continue
+			}
+			// Annotations: `@Override`, `@Service`, `@RequestMapping(...)`
+			if strings.HasPrefix(t, "@") && !strings.HasPrefix(t, "@interface ") {
+				j := i
+				for j+1 < end && (meta[j].parenEnd > 0 || meta[j].braceEnd > depth) {
+					j++
+				}
+				if j-i+1 <= 4 {
+					for k := i; k <= j; k++ {
+						pendingAnns = append(pendingAnns, strings.TrimRight(lines[k], " \t\r"))
+					}
+				} else {
+					pendingAnns = append(pendingAnns, fmt.Sprintf("%s /* [L%d-L%d, %d lines omitted] */", strings.TrimRight(lines[i], " \t\r"), origLineNums[i+1], origLineNums[j], j-i))
+					omittedTotal += j - i
+				}
+				i = j + 1
+				continue
+			}
+
+			// Nested or top-level class / interface / enum / record container.
+			if isJavaTypeDecl(t) {
+				declCount++
+				out = append(out, pendingAnns...)
+				pendingAnns = nil
+				if openLine, _, closeLine, hasBlk := findBlockOpen(i, end, depth); hasBlk && closeLine < end {
+					for k := i; k <= openLine; k++ {
+						out = append(out, strings.TrimRight(lines[k], " \t\r"))
+					}
+					walkJavaScope(openLine+1, closeLine, depth+1)
+					out = append(out, strings.TrimRight(lines[closeLine], " \t\r"))
+					i = closeLine + 1
+					continue
+				}
+				out = append(out, strings.TrimRight(lines[i], " \t\r"))
+				i++
+				continue
+			}
+
+			// Methods, constructors, static initializer blocks, or multi-line brace fields.
+			if openLine, openCol, closeLine, hasBlk := findBlockOpen(i, end, depth); hasBlk && closeLine < end {
+				declCount++
+				out = append(out, pendingAnns...)
+				pendingAnns = nil
+				emitCStyleFoldedBlock(&out, lines, origLineNums, i, openLine, openCol, closeLine, &diagBudget, &omittedTotal)
+				i = closeLine + 1
+				continue
+			}
+
+			// Fields, enum constants, abstract/interface method declarations.
+			j := i
+			for j+1 < end && (meta[j].parenEnd > 0 || meta[j].braceEnd > depth) {
+				j++
+			}
+			span := j - i + 1
+			if depth > 0 && fieldKept < 24 {
+				out = append(out, pendingAnns...)
+				pendingAnns = nil
+				if span <= codeSkeletonTinyFuncLines {
+					for k := i; k <= j; k++ {
+						out = append(out, strings.TrimRight(lines[k], " \t\r"))
+					}
+				} else {
+					out = append(out, fmt.Sprintf("%s /* [L%d-L%d, %d lines omitted] */", strings.TrimRight(lines[i], " \t\r"), origLineNums[i+1], origLineNums[j], span-1))
+					omittedTotal += span - 1
+				}
+				fieldKept++
+			} else {
+				pendingAnns = nil
+				omittedTotal += span
+			}
+			i = j + 1
+		}
+	}
+
+	walkJavaScope(0, n, 0)
+	if declCount == 0 || omittedTotal <= 0 {
+		return "", 0, false
+	}
+	return strings.Join(out, "\n"), omittedTotal, true
+}
+
+// ---- C / C++ Structural Skeleton ----
+
+func isCCPPContainerDecl(t string) bool {
+	s := t
+	for _, pfx := range []string{"typedef ", "static ", "inline ", "extern "} {
+		if strings.HasPrefix(s, pfx) {
+			s = strings.TrimSpace(s[len(pfx):])
+		}
+	}
+	return strings.HasPrefix(s, "namespace ") ||
+		s == "namespace {" ||
+		strings.HasPrefix(s, "extern \"C\"") ||
+		strings.HasPrefix(s, "class ") ||
+		strings.HasPrefix(s, "struct ") ||
+		strings.HasPrefix(s, "union ")
+}
+
+func isCCPPAccessLabel(t string) bool {
+	return t == "public:" || t == "protected:" || t == "private:" ||
+		strings.HasPrefix(t, "public:") || strings.HasPrefix(t, "protected:") || strings.HasPrefix(t, "private:")
+}
+
+func skeletonizeCCPP(lines []string, origLineNums []int) (string, int, bool) {
+	meta, ok := scanCStyleStructure(lines, cStyleCCPP)
+	if !ok {
+		return "", 0, false
+	}
+	n := len(lines)
+	var out []string
+	omittedTotal := 0
+	declCount := 0
+	diagBudget := codeSkeletonMaxFileDiags
+
+	// Collect top-level #include lines so huge include lists (> 6) compact cleanly while keeping key includes.
+	var includeLines []int
+	for i := 0; i < n; i++ {
+		if meta[i].braceStart == 0 && meta[i].isPreprocessor {
+			t := strings.TrimSpace(lines[i])
+			if strings.HasPrefix(t, "#include ") || strings.HasPrefix(t, "#include<") || strings.HasPrefix(t, "#include\"") {
+				includeLines = append(includeLines, i)
+			}
+		}
+	}
+	compactIncludes := len(includeLines) > 6
+	includeKeep := make(map[int]bool, 4)
+	includeSummaryAt := -1
+	if compactIncludes {
+		includeKeep[includeLines[0]] = true
+		includeKeep[includeLines[1]] = true
+		includeKeep[includeLines[2]] = true
+		includeSummaryAt = includeLines[3]
+		includeKeep[includeLines[len(includeLines)-1]] = true
+	}
+
+	findBlockOpen := func(start, endLimit, baseDepth int) (openLine, openCol, closeLine int, ok bool) {
+		limit := start + 14
+		if limit > endLimit {
+			limit = endLimit
+		}
+		for k := start; k < limit; k++ {
+			if meta[k].inCommentStart || meta[k].isPreprocessor {
+				continue
+			}
+			if meta[k].bodyOpenCol >= 0 && meta[k].bodyCloseLine > k && meta[k].bodyCloseLine < endLimit && meta[k].braceEnd >= baseDepth+1 {
+				return k, meta[k].bodyOpenCol, meta[k].bodyCloseLine, true
+			}
+			if meta[k].braceEnd == baseDepth && meta[k].parenEnd == 0 {
+				code := trimTrailingCStyleLineComment(strings.TrimSpace(lines[k]))
+				if strings.HasSuffix(code, ";") {
+					return -1, -1, -1, false
+				}
+			}
+		}
+		return -1, -1, -1, false
+	}
+
+	defineKept := 0
+	var walkCCPPScope func(start, end, depth int)
+	walkCCPPScope = func(start, end, depth int) {
+		var pendingTemplates []string
+		memberKept := 0
+		for i := start; i < end; {
+			if meta[i].isPreprocessor {
+				// Consume full multi-line macro continuation.
+				j := i
+				for j+1 < end && meta[j+1].isPreprocessor && strings.HasSuffix(strings.TrimRight(lines[j], " \t\r"), `\`) {
+					j++
+				}
+				t := strings.TrimSpace(lines[i])
+				if depth == 0 && compactIncludes && (strings.HasPrefix(t, "#include ") || strings.HasPrefix(t, "#include<") || strings.HasPrefix(t, "#include\"")) {
+					if includeKeep[i] {
+						out = append(out, strings.TrimRight(lines[i], " \t\r"))
+					} else if i == includeSummaryAt {
+						foldedInc := len(includeLines) - 4
+						out = append(out, fmt.Sprintf("// ... +%d more #include directives", foldedInc))
+						omittedTotal += foldedInc
+					}
+					i = j + 1
+					continue
+				}
+				if strings.HasPrefix(t, "#define ") {
+					span := j - i + 1
+					if span <= codeSkeletonTinyFuncLines && defineKept < 24 {
+						for k := i; k <= j; k++ {
+							out = append(out, strings.TrimRight(lines[k], " \t\r"))
+						}
+						defineKept++
+					} else if span > codeSkeletonTinyFuncLines {
+						out = append(out, fmt.Sprintf("%s /* [L%d-L%d, %d lines omitted] */", strings.TrimRight(lines[i], " \t\r"), origLineNums[i+1], origLineNums[j], span-1))
+						omittedTotal += span - 1
+						defineKept++
+					} else {
+						omittedTotal += span
+					}
+					i = j + 1
+					continue
+				}
+				// Keep #include (when <= 6), #pragma, #ifndef/#ifdef/#endif header guards.
+				if strings.HasPrefix(t, "#include") || strings.HasPrefix(t, "#pragma") ||
+					strings.HasPrefix(t, "#ifndef") || strings.HasPrefix(t, "#ifdef") ||
+					strings.HasPrefix(t, "#endif") || strings.HasPrefix(t, "#if ") || strings.HasPrefix(t, "#else") || strings.HasPrefix(t, "#elif") {
+					out = append(out, strings.TrimRight(lines[i], " \t\r"))
+					if j > i {
+						omittedTotal += j - i
+					}
+				} else {
+					omittedTotal += j - i + 1
+				}
+				i = j + 1
+				continue
+			}
+
+			if meta[i].braceStart != depth || meta[i].inCommentStart {
+				i++
+				continue
+			}
+			t := strings.TrimSpace(lines[i])
+			if t == "" {
+				i++
+				continue
+			}
+			if strings.HasPrefix(t, "//") || strings.HasPrefix(t, "/*") || strings.HasPrefix(t, "*") {
+				if strings.HasPrefix(t, "// ... +") && strings.Contains(t, "#include") {
+					out = append(out, strings.TrimRight(lines[i], " \t\r"))
+				} else if isCodeSkeletonDiagLine(t) && diagBudget > 0 {
+					out = append(out, strings.TrimRight(lines[i], " \t\r"))
+					diagBudget--
+				} else {
+					omittedTotal++
+				}
+				i++
+				continue
+			}
+
+			// Buffer template<...> headers.
+			if strings.HasPrefix(t, "template<") || strings.HasPrefix(t, "template <") {
+				j := i
+				for j+1 < end && j-i < 6 && !strings.Contains(lines[j], ">") {
+					j++
+				}
+				for k := i; k <= j; k++ {
+					pendingTemplates = append(pendingTemplates, strings.TrimRight(lines[k], " \t\r"))
+				}
+				i = j + 1
+				continue
+			}
+
+			if depth > 0 && isCCPPAccessLabel(t) {
+				out = append(out, strings.TrimRight(lines[i], " \t\r"))
+				i++
+				continue
+			}
+
+			// Enum / enum class blocks.
+			if strings.HasPrefix(t, "enum ") || strings.HasPrefix(t, "typedef enum ") {
+				declCount++
+				out = append(out, pendingTemplates...)
+				pendingTemplates = nil
+				if openLine, _, closeLine, hasBlk := findBlockOpen(i, end, depth); hasBlk {
+					span := closeLine - i + 1
+					if span <= codeSkeletonMaxStructLines {
+						for k := i; k <= closeLine; k++ {
+							if strings.TrimSpace(lines[k]) != "" {
+								out = append(out, strings.TrimRight(lines[k], " \t\r"))
+							} else {
+								omittedTotal++
+							}
+						}
+					} else {
+						headEnd := i + 18
+						if headEnd < openLine+1 {
+							headEnd = openLine + 1
+						}
+						for k := i; k < headEnd; k++ {
+							out = append(out, strings.TrimRight(lines[k], " \t\r"))
+						}
+						midOmitted := closeLine - headEnd
+						out = append(out, fmt.Sprintf("  /* [L%d-L%d, %d lines omitted] */", origLineNums[headEnd], origLineNums[closeLine-1], midOmitted))
+						out = append(out, strings.TrimRight(lines[closeLine], " \t\r"))
+						omittedTotal += midOmitted
+					}
+					i = closeLine + 1
+					continue
+				}
+				out = append(out, strings.TrimRight(lines[i], " \t\r"))
+				i++
+				continue
+			}
+
+			// Namespace, extern "C", class, struct, union containers.
+			if isCCPPContainerDecl(t) {
+				if openLine, _, closeLine, hasBlk := findBlockOpen(i, end, depth); hasBlk {
+					// If it's a pure C struct without nested functions and small, keep compact; otherwise walk members.
+					declCount++
+					out = append(out, pendingTemplates...)
+					pendingTemplates = nil
+					for k := i; k <= openLine; k++ {
+						out = append(out, strings.TrimRight(lines[k], " \t\r"))
+					}
+					walkCCPPScope(openLine+1, closeLine, depth+1)
+					out = append(out, strings.TrimRight(lines[closeLine], " \t\r"))
+					i = closeLine + 1
+					continue
+				}
+			}
+
+			// Function / method definition with { ... } body.
+			if openLine, openCol, closeLine, hasBlk := findBlockOpen(i, end, depth); hasBlk {
+				declCount++
+				out = append(out, pendingTemplates...)
+				pendingTemplates = nil
+				emitCStyleFoldedBlock(&out, lines, origLineNums, i, openLine, openCol, closeLine, &diagBudget, &omittedTotal)
+				i = closeLine + 1
+				continue
+			}
+
+			// Prototypes, member fields, typedefs, using aliases.
+			j := i
+			for j+1 < end && (meta[j].parenEnd > 0 || meta[j].braceEnd > depth) {
+				j++
+			}
+			span := j - i + 1
+			if memberKept < 28 && (strings.HasSuffix(trimTrailingCStyleLineComment(strings.TrimSpace(lines[j])), ";") || strings.HasPrefix(t, "using ") || strings.HasPrefix(t, "typedef ")) {
+				out = append(out, pendingTemplates...)
+				pendingTemplates = nil
+				if span <= codeSkeletonTinyFuncLines {
+					for k := i; k <= j; k++ {
+						out = append(out, strings.TrimRight(lines[k], " \t\r"))
+					}
+				} else {
+					out = append(out, fmt.Sprintf("%s /* [L%d-L%d, %d lines omitted] */", strings.TrimRight(lines[i], " \t\r"), origLineNums[i+1], origLineNums[j], span-1))
+					omittedTotal += span - 1
+				}
+				memberKept++
+				declCount++
+			} else {
+				pendingTemplates = nil
+				omittedTotal += span
+			}
+			i = j + 1
+		}
+	}
+
+	walkCCPPScope(0, n, 0)
+	if declCount == 0 || omittedTotal <= 0 {
+		return "", 0, false
+	}
+	return strings.Join(out, "\n"), omittedTotal, true
+}
+
+// ---- C# Structural Skeleton ----
+
+func stripCSharpModifiers(t string) string {
+	s := t
+	for {
+		matched := false
+		for _, mod := range []string{
+			"public ", "private ", "protected ", "internal ", "static ",
+			"abstract ", "sealed ", "partial ", "readonly ", "ref ",
+			"file ", "new ", "unsafe ", "virtual ", "override ", "extern ", "async ",
+		} {
+			if strings.HasPrefix(s, mod) {
+				s = strings.TrimSpace(s[len(mod):])
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return s
+		}
+	}
+}
+
+func isCSharpTypeDecl(t string) bool {
+	core := stripCSharpModifiers(t)
+	return strings.HasPrefix(core, "class ") ||
+		strings.HasPrefix(core, "struct ") ||
+		strings.HasPrefix(core, "interface ") ||
+		strings.HasPrefix(core, "record ") ||
+		strings.HasPrefix(core, "enum ")
+}
+
+func skeletonizeCSharp(lines []string, origLineNums []int) (string, int, bool) {
+	meta, ok := scanCStyleStructure(lines, cStyleCSharp)
+	if !ok {
+		return "", 0, false
+	}
+	n := len(lines)
+	var out []string
+	omittedTotal := 0
+	declCount := 0
+	diagBudget := codeSkeletonMaxFileDiags
+
+	// Summarize top-level `using ...;` / `global using ...;` directives.
+	usingCount := 0
+	usingSpanLines := 0
+	firstUsingLine := -1
+	var singleUsingLine string
+	usingSkip := make([]bool, n)
+	for i := 0; i < n; i++ {
+		if meta[i].braceStart != 0 || meta[i].inCommentStart {
+			continue
+		}
+		t := strings.TrimSpace(lines[i])
+		if (strings.HasPrefix(t, "using ") || strings.HasPrefix(t, "global using ")) && strings.HasSuffix(t, ";") {
+			if strings.HasPrefix(t, "using ...; //") {
+				continue
+			}
+			if firstUsingLine < 0 {
+				firstUsingLine = i
+			}
+			usingCount++
+			usingSkip[i] = true
+			usingSpanLines++
+			if usingCount == 1 {
+				singleUsingLine = strings.TrimRight(lines[i], " \t\r")
+			}
+		}
+	}
+
+	emitUsings := func() {
+		if usingCount == 0 {
+			return
+		}
+		if usingCount == 1 && usingSpanLines == 1 && singleUsingLine != "" {
+			out = append(out, singleUsingLine)
+		} else {
+			out = append(out, fmt.Sprintf("using ...; // %d usings", usingCount))
+			if usingSpanLines > 1 {
+				omittedTotal += usingSpanLines - 1
+			}
+		}
+		usingCount = 0
+	}
+
+	findBlockOpen := func(start, endLimit, baseDepth int) (openLine, openCol, closeLine int, ok bool) {
+		limit := start + 14
+		if limit > endLimit {
+			limit = endLimit
+		}
+		for k := start; k < limit; k++ {
+			if meta[k].inCommentStart {
+				continue
+			}
+			if meta[k].bodyOpenCol >= 0 && meta[k].bodyCloseLine > k && meta[k].bodyCloseLine < endLimit && meta[k].braceEnd >= baseDepth+1 {
+				return k, meta[k].bodyOpenCol, meta[k].bodyCloseLine, true
+			}
+			if meta[k].braceEnd == baseDepth && meta[k].parenEnd == 0 {
+				code := trimTrailingCStyleLineComment(strings.TrimSpace(lines[k]))
+				if strings.HasSuffix(code, ";") {
+					return -1, -1, -1, false
+				}
+			}
+		}
+		return -1, -1, -1, false
+	}
+
+	var walkCSharpScope func(start, end, depth int)
+	walkCSharpScope = func(start, end, depth int) {
+		var pendingAttrs []string
+		memberKept := 0
+		for i := start; i < end; {
+			if depth == 0 && usingSkip[i] {
+				if i == firstUsingLine {
+					emitUsings()
+				}
+				pendingAttrs = nil
+				i++
+				continue
+			}
+			if meta[i].braceStart != depth || meta[i].inCommentStart {
+				i++
+				continue
+			}
+			t := strings.TrimSpace(lines[i])
+			if t == "" {
+				i++
+				continue
+			}
+			if strings.HasPrefix(t, "//") || strings.HasPrefix(t, "/*") || strings.HasPrefix(t, "*") {
+				if isCodeSkeletonDiagLine(t) && diagBudget > 0 {
+					out = append(out, strings.TrimRight(lines[i], " \t\r"))
+					diagBudget--
+				} else {
+					omittedTotal++
+				}
+				i++
+				continue
+			}
+			if depth == 0 && strings.HasPrefix(t, "using ...; //") {
+				out = append(out, strings.TrimRight(lines[i], " \t\r"))
+				i++
+				continue
+			}
+			// Attributes `[ApiController]`, `[HttpGet("...")]`
+			if strings.HasPrefix(t, "[") && strings.HasSuffix(t, "]") {
+				pendingAttrs = append(pendingAttrs, strings.TrimRight(lines[i], " \t\r"))
+				i++
+				continue
+			}
+			// Namespace: file-scoped `namespace Foo.Bar;` or block-scoped `namespace Foo.Bar { ... }`
+			if strings.HasPrefix(t, "namespace ") {
+				out = append(out, pendingAttrs...)
+				pendingAttrs = nil
+				if openLine, _, closeLine, hasBlk := findBlockOpen(i, end, depth); hasBlk {
+					for k := i; k <= openLine; k++ {
+						out = append(out, strings.TrimRight(lines[k], " \t\r"))
+					}
+					walkCSharpScope(openLine+1, closeLine, depth+1)
+					out = append(out, strings.TrimRight(lines[closeLine], " \t\r"))
+					i = closeLine + 1
+					continue
+				}
+				out = append(out, strings.TrimRight(lines[i], " \t\r"))
+				i++
+				continue
+			}
+			// Type declarations: class / struct / interface / record / enum
+			if isCSharpTypeDecl(t) {
+				declCount++
+				out = append(out, pendingAttrs...)
+				pendingAttrs = nil
+				if openLine, _, closeLine, hasBlk := findBlockOpen(i, end, depth); hasBlk {
+					for k := i; k <= openLine; k++ {
+						out = append(out, strings.TrimRight(lines[k], " \t\r"))
+					}
+					walkCSharpScope(openLine+1, closeLine, depth+1)
+					out = append(out, strings.TrimRight(lines[closeLine], " \t\r"))
+					i = closeLine + 1
+					continue
+				}
+				// Positional record (`public record User(string Id, string Name);`)
+				out = append(out, strings.TrimRight(lines[i], " \t\r"))
+				i++
+				continue
+			}
+			// Methods, constructors, multi-line properties/indexers with { ... } body.
+			if openLine, openCol, closeLine, hasBlk := findBlockOpen(i, end, depth); hasBlk {
+				declCount++
+				out = append(out, pendingAttrs...)
+				pendingAttrs = nil
+				emitCStyleFoldedBlock(&out, lines, origLineNums, i, openLine, openCol, closeLine, &diagBudget, &omittedTotal)
+				i = closeLine + 1
+				continue
+			}
+			// Fields, auto-properties (`{ get; set; }`), expression-bodied members, interface methods.
+			j := i
+			for j+1 < end && (meta[j].parenEnd > 0 || meta[j].braceEnd > depth) {
+				j++
+			}
+			span := j - i + 1
+			if memberKept < 24 {
+				out = append(out, pendingAttrs...)
+				pendingAttrs = nil
+				if span <= codeSkeletonTinyFuncLines {
+					for k := i; k <= j; k++ {
+						out = append(out, strings.TrimRight(lines[k], " \t\r"))
+					}
+				} else {
+					out = append(out, fmt.Sprintf("%s /* [L%d-L%d, %d lines omitted] */", strings.TrimRight(lines[i], " \t\r"), origLineNums[i+1], origLineNums[j], span-1))
+					omittedTotal += span - 1
+				}
+				memberKept++
+				declCount++
+			} else {
+				pendingAttrs = nil
+				omittedTotal += span
+			}
+			i = j + 1
+		}
+	}
+
+	walkCSharpScope(0, n, 0)
+	if declCount == 0 || omittedTotal <= 0 {
+		return "", 0, false
+	}
+	return strings.Join(out, "\n"), omittedTotal, true
+}
+
+// ---- SQL Structural Skeleton ----
+
+type sqlStmtSpan struct {
+	startLine int
+	endLine   int
+	kind      string // "table", "index", "view", "routine", "type", "insert", "other"
+	tableKey  string // normalized table name for consecutive single-row INSERT folding
+}
+
+func scanSQLDollarTag(s string, pos int) (string, bool) {
+	if pos >= len(s) || s[pos] != '$' {
+		return "", false
+	}
+	if pos+1 < len(s) && s[pos+1] == '$' {
+		return "$$", true
+	}
+	j := pos + 1
+	if j >= len(s) || !((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z') || s[j] == '_') {
+		return "", false
+	}
+	for j < len(s) && j-pos <= 24 {
+		c := s[j]
+		if c == '$' {
+			return s[pos : j+1], true
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return "", false
+		}
+		j++
+	}
+	return "", false
+}
+
+func classifySQLStatement(lines []string, start, end int) (kind, tableKey string) {
+	var head strings.Builder
+	for i := start; i <= end && i < start+4; i++ {
+		t := strings.TrimSpace(lines[i])
+		if t == "" || strings.HasPrefix(t, "--") {
+			continue
+		}
+		if head.Len() > 0 {
+			head.WriteByte(' ')
+		}
+		head.WriteString(t)
+		if head.Len() >= 180 {
+			break
+		}
+	}
+	upper := strings.ToUpper(head.String())
+	if strings.HasPrefix(upper, "INSERT ") {
+		if idx := strings.Index(upper, "INTO "); idx >= 0 {
+			rest := strings.TrimSpace(upper[idx+5:])
+			tbl := rest
+			if cut := strings.IndexAny(tbl, " \t("); cut > 0 {
+				tbl = tbl[:cut]
+			}
+			return "insert", tbl
+		}
+		return "insert", ""
+	}
+	if strings.HasPrefix(upper, "CREATE ") {
+		words := strings.Fields(upper)
+		for _, w := range words[1:] {
+			switch w {
+			case "OR", "REPLACE", "TEMP", "TEMPORARY", "UNLOGGED", "UNIQUE", "MATERIALIZED", "CONCURRENTLY", "GLOBAL", "LOCAL", "DEFINER":
+				continue
+			case "TABLE":
+				return "table", ""
+			case "INDEX":
+				return "index", ""
+			case "VIEW":
+				return "view", ""
+			case "FUNCTION", "PROCEDURE", "TRIGGER":
+				return "routine", ""
+			case "TYPE", "DOMAIN", "ENUM":
+				return "type", ""
+			default:
+				return "other", ""
+			}
+		}
+	}
+	return "other", ""
+}
+
+func parseSQLStatements(lines []string) []sqlStmtSpan {
+	n := len(lines)
+	var stmts []sqlStmtSpan
+	inSingle := false
+	inBlockComment := false
+	dollarTag := ""
+	stmtStart := -1
+
+	for i := 0; i < n; i++ {
+		line := lines[i]
+		L := len(line)
+		hasCode := false
+		for j := 0; j < L; j++ {
+			c := line[j]
+			if inBlockComment {
+				if c == '*' && j+1 < L && line[j+1] == '/' {
+					inBlockComment = false
+					j++
+				}
+				continue
+			}
+			if dollarTag != "" {
+				if c == '$' && j+len(dollarTag) <= L && line[j:j+len(dollarTag)] == dollarTag {
+					tagLen := len(dollarTag)
+					dollarTag = ""
+					j += tagLen - 1
+				}
+				continue
+			}
+			if inSingle {
+				if c == '\'' {
+					if j+1 < L && line[j+1] == '\'' {
+						j++
+						continue
+					}
+					inSingle = false
+				}
+				continue
+			}
+			if c == '-' && j+1 < L && line[j+1] == '-' {
+				break
+			}
+			if c == '/' && j+1 < L && line[j+1] == '*' {
+				inBlockComment = true
+				j++
+				continue
+			}
+			if c == ' ' || c == '\t' || c == '\r' {
+				continue
+			}
+			hasCode = true
+			if stmtStart < 0 {
+				stmtStart = i
+			}
+			if c == '\'' {
+				inSingle = true
+				continue
+			}
+			if c == '$' {
+				if tag, ok := scanSQLDollarTag(line, j); ok {
+					dollarTag = tag
+					j += len(tag) - 1
+					continue
+				}
+			}
+			if c == ';' {
+				kind, tbl := classifySQLStatement(lines, stmtStart, i)
+				stmts = append(stmts, sqlStmtSpan{startLine: stmtStart, endLine: i, kind: kind, tableKey: tbl})
+				stmtStart = -1
+			}
+		}
+		_ = hasCode
+	}
+	if stmtStart >= 0 {
+		kind, tbl := classifySQLStatement(lines, stmtStart, n-1)
+		stmts = append(stmts, sqlStmtSpan{startLine: stmtStart, endLine: n - 1, kind: kind, tableKey: tbl})
+	}
+	return stmts
+}
+
+func foldSQLBulkInsertStmt(lines []string, origLineNums []int, start, end int, diagBudget *int) (folded []string, omitted int, didFold bool) {
+	// Locate VALUES keyword line.
+	valuesLine := -1
+	valuesByteEnd := -1
+	for i := start; i <= end; i++ {
+		upper := strings.ToUpper(lines[i])
+		if idx := strings.Index(upper, "VALUES"); idx >= 0 {
+			// Verify VALUES is a keyword boundary.
+			okPre := idx == 0 || !isRE2WordByte(upper[idx-1])
+			after := idx + len("VALUES")
+			okPost := after == len(upper) || !isRE2WordByte(upper[after])
+			if okPre && okPost {
+				valuesLine = i
+				valuesByteEnd = after
+				break
+			}
+		}
+	}
+	if valuesLine < 0 {
+		return nil, 0, false
+	}
+
+	// Scan row tuples `( ... )` after VALUES across lines[valuesLine..end].
+	type tupleSpan struct {
+		startLine int
+		endLine   int
+		text      string
+	}
+	var rows []tupleSpan
+	inSingle := false
+	parenDepth := 0
+	curStartLine := -1
+	var curBuf strings.Builder
+	hasSameLineFirstTuple := false
+
+	for i := valuesLine; i <= end; i++ {
+		line := lines[i]
+		startCol := 0
+		if i == valuesLine {
+			startCol = valuesByteEnd
+		}
+		for j := startCol; j < len(line); j++ {
+			c := line[j]
+			if inSingle {
+				if parenDepth > 0 {
+					curBuf.WriteByte(c)
+				}
+				if c == '\'' {
+					if j+1 < len(line) && line[j+1] == '\'' {
+						if parenDepth > 0 {
+							curBuf.WriteByte(line[j+1])
+						}
+						j++
+						continue
+					}
+					inSingle = false
+				}
+				continue
+			}
+			if c == '-' && j+1 < len(line) && line[j+1] == '-' {
+				break
+			}
+			if c == '\'' {
+				inSingle = true
+				if parenDepth > 0 {
+					curBuf.WriteByte(c)
+				}
+				continue
+			}
+			if c == '(' {
+				if parenDepth == 0 {
+					curStartLine = i
+					if i == valuesLine {
+						hasSameLineFirstTuple = true
+					}
+					curBuf.Reset()
+				}
+				parenDepth++
+				curBuf.WriteByte(c)
+				continue
+			}
+			if c == ')' && parenDepth > 0 {
+				parenDepth--
+				curBuf.WriteByte(c)
+				if parenDepth == 0 {
+					rows = append(rows, tupleSpan{
+						startLine: curStartLine,
+						endLine:   i,
+						text:      curBuf.String(),
+					})
+					curStartLine = -1
+				}
+				continue
+			}
+			if parenDepth > 0 {
+				curBuf.WriteByte(c)
+			}
+		}
+		if parenDepth > 0 {
+			curBuf.WriteByte('\n')
+		}
+	}
+	if len(rows) <= 8 {
+		return nil, 0, false
+	}
+
+	var out []string
+	if hasSameLineFirstTuple {
+		for k := start; k < valuesLine; k++ {
+			out = append(out, strings.TrimRight(lines[k], " \t\r"))
+		}
+		out = append(out, strings.TrimRight(lines[valuesLine][:valuesByteEnd], " \t\r"))
+	} else {
+		for k := start; k <= valuesLine; k++ {
+			out = append(out, strings.TrimRight(lines[k], " \t\r"))
+		}
+	}
+	out = append(out, "  "+rows[0].text+",")
+	out = append(out, "  "+rows[1].text+",")
+	foldedRows := len(rows) - 3
+	out = append(out, fmt.Sprintf("  -- [... %d rows folded ...]", foldedRows))
+	// Preserve any diagnostic lines inside folded middle rows.
+	midStart := rows[2].startLine
+	midEnd := rows[len(rows)-1].startLine
+	if midEnd > midStart {
+		diags := collectSkeletonDiagLines(lines, origLineNums, midStart, midEnd, codeSkeletonMaxFuncDiags, diagBudget, "  --")
+		out = append(out, diags...)
+	}
+	lastSuffix := ";"
+	if !strings.Contains(lines[end], ";") {
+		lastSuffix = ""
+	}
+	out = append(out, "  "+rows[len(rows)-1].text+lastSuffix)
+
+	origSpan := end - start + 1
+	omittedLines := origSpan - len(out)
+	if omittedLines <= 0 {
+		omittedLines = foldedRows
+	}
+	return out, omittedLines, true
+}
+
+func skeletonizeSQL(lines []string, origLineNums []int) (string, int, bool) {
+	n := len(lines)
+	stmts := parseSQLStatements(lines)
+	if len(stmts) == 0 {
+		return "", 0, false
+	}
+	var out []string
+	omittedTotal := 0
+	declCount := 0
+	diagBudget := codeSkeletonMaxFileDiags
+
+	// Preserve diagnostic comment lines occurring outside statements.
+	emitInterStmtDiags := func(from, to int) {
+		for k := from; k < to; k++ {
+			t := strings.TrimSpace(lines[k])
+			if (strings.HasPrefix(t, "--") || strings.HasPrefix(t, "/*")) && isCodeSkeletonDiagLine(t) && diagBudget > 0 {
+				out = append(out, strings.TrimRight(lines[k], " \t\r"))
+				diagBudget--
+			}
+		}
+	}
+
+	prevEnd := 0
+	for idx := 0; idx < len(stmts); {
+		st := stmts[idx]
+		emitInterStmtDiags(prevEnd, st.startLine)
+
+		// Consecutive single-row INSERT statements into the same table (> 8 statements).
+		if st.kind == "insert" && st.tableKey != "" && st.endLine-st.startLine <= 2 {
+			j := idx + 1
+			for j < len(stmts) && stmts[j].kind == "insert" && stmts[j].tableKey == st.tableKey && stmts[j].endLine-stmts[j].startLine <= 2 {
+				j++
+			}
+			runCount := j - idx
+			if runCount > 8 {
+				declCount++
+				for r := idx; r < idx+2; r++ {
+					for k := stmts[r].startLine; k <= stmts[r].endLine; k++ {
+						out = append(out, strings.TrimRight(lines[k], " \t\r"))
+					}
+				}
+				foldedRows := runCount - 3
+				out = append(out, fmt.Sprintf("-- [... %d rows folded ...]", foldedRows))
+				midDiags := collectSkeletonDiagLines(lines, origLineNums, stmts[idx+2].startLine, stmts[j-1].startLine, codeSkeletonMaxFuncDiags, &diagBudget, "--")
+				out = append(out, midDiags...)
+				for k := stmts[j-1].startLine; k <= stmts[j-1].endLine; k++ {
+					out = append(out, strings.TrimRight(lines[k], " \t\r"))
+				}
+				omittedTotal += foldedRows
+				prevEnd = stmts[j-1].endLine + 1
+				idx = j
+				continue
+			}
+		}
+
+		span := st.endLine - st.startLine + 1
+		switch st.kind {
+		case "insert":
+			declCount++
+			if folded, om, okFold := foldSQLBulkInsertStmt(lines, origLineNums, st.startLine, st.endLine, &diagBudget); okFold {
+				out = append(out, folded...)
+				omittedTotal += om
+			} else {
+				for k := st.startLine; k <= st.endLine; k++ {
+					out = append(out, strings.TrimRight(lines[k], " \t\r"))
+				}
+			}
+
+		case "table", "type", "index":
+			declCount++
+			if span <= codeSkeletonMaxStructLines {
+				for k := st.startLine; k <= st.endLine; k++ {
+					t := strings.TrimSpace(lines[k])
+					if t == "" {
+						omittedTotal++
+						continue
+					}
+					if strings.HasPrefix(t, "--") && !isCodeSkeletonDiagLine(t) && span > 15 {
+						omittedTotal++
+						continue
+					}
+					out = append(out, strings.TrimRight(lines[k], " \t\r"))
+				}
+			} else {
+				headEnd := st.startLine + 25
+				tailStart := st.endLine - 2
+				for k := st.startLine; k < headEnd; k++ {
+					out = append(out, strings.TrimRight(lines[k], " \t\r"))
+				}
+				midOmitted := tailStart - headEnd
+				out = append(out, fmt.Sprintf("  -- [L%d-L%d, %d lines omitted]", origLineNums[headEnd], origLineNums[tailStart-1], midOmitted))
+				diags := collectSkeletonDiagLines(lines, origLineNums, headEnd, tailStart, codeSkeletonMaxFuncDiags, &diagBudget, "  --")
+				out = append(out, diags...)
+				for k := tailStart; k <= st.endLine; k++ {
+					out = append(out, strings.TrimRight(lines[k], " \t\r"))
+				}
+				omittedTotal += midOmitted
+			}
+
+		case "routine":
+			declCount++
+			if span <= codeSkeletonTinyFuncLines+2 {
+				for k := st.startLine; k <= st.endLine; k++ {
+					out = append(out, strings.TrimRight(lines[k], " \t\r"))
+				}
+			} else {
+				// Keep signature lines up through AS / BEGIN / $$ opener.
+				hdrEnd := st.startLine
+				for k := st.startLine; k <= st.endLine && k-st.startLine < 10; k++ {
+					hdrEnd = k
+					up := strings.ToUpper(strings.TrimSpace(lines[k]))
+					if strings.Contains(up, "$$") || strings.HasSuffix(up, "BEGIN") || strings.HasSuffix(up, " AS") || up == "BEGIN" {
+						break
+					}
+				}
+				if st.endLine-hdrEnd >= codeSkeletonMinFoldBody+1 {
+					for k := st.startLine; k <= hdrEnd; k++ {
+						out = append(out, strings.TrimRight(lines[k], " \t\r"))
+					}
+					midOmitted := st.endLine - hdrEnd - 1
+					out = append(out, fmt.Sprintf("  -- [L%d-L%d, %d lines omitted]", origLineNums[hdrEnd+1], origLineNums[st.endLine-1], midOmitted))
+					diags := collectSkeletonDiagLines(lines, origLineNums, hdrEnd+1, st.endLine, codeSkeletonMaxFuncDiags, &diagBudget, "  --")
+					out = append(out, diags...)
+					out = append(out, strings.TrimRight(lines[st.endLine], " \t\r"))
+					omittedTotal += midOmitted
+				} else {
+					for k := st.startLine; k <= st.endLine; k++ {
+						out = append(out, strings.TrimRight(lines[k], " \t\r"))
+					}
+				}
+			}
+
+		case "view":
+			declCount++
+			if span <= 12 {
+				for k := st.startLine; k <= st.endLine; k++ {
+					out = append(out, strings.TrimRight(lines[k], " \t\r"))
+				}
+			} else {
+				headEnd := st.startLine + 4
+				tailStart := st.endLine - 1
+				for k := st.startLine; k < headEnd; k++ {
+					out = append(out, strings.TrimRight(lines[k], " \t\r"))
+				}
+				midOmitted := tailStart - headEnd
+				out = append(out, fmt.Sprintf("  -- [L%d-L%d, %d lines omitted]", origLineNums[headEnd], origLineNums[tailStart-1], midOmitted))
+				diags := collectSkeletonDiagLines(lines, origLineNums, headEnd, tailStart, codeSkeletonMaxFuncDiags, &diagBudget, "  --")
+				out = append(out, diags...)
+				for k := tailStart; k <= st.endLine; k++ {
+					out = append(out, strings.TrimRight(lines[k], " \t\r"))
+				}
+				omittedTotal += midOmitted
+			}
+
+		default:
+			if span <= 8 {
+				for k := st.startLine; k <= st.endLine; k++ {
+					out = append(out, strings.TrimRight(lines[k], " \t\r"))
+				}
+			} else {
+				out = append(out, strings.TrimRight(lines[st.startLine], " \t\r"))
+				out = append(out, fmt.Sprintf("  -- [L%d-L%d, %d lines omitted]", origLineNums[st.startLine+1], origLineNums[st.endLine-1], span-2))
+				out = append(out, strings.TrimRight(lines[st.endLine], " \t\r"))
+				omittedTotal += span - 2
+			}
+		}
+
+		prevEnd = st.endLine + 1
+		idx++
+	}
+	emitInterStmtDiags(prevEnd, n)
+
+	if declCount == 0 || omittedTotal <= 0 {
+		return "", 0, false
+	}
+	return strings.Join(out, "\n"), omittedTotal, true
+}
+
+// ---- YAML Structural Skeleton ----
+
+func isImportantYAMLKey(key string) bool {
+	k := strings.ToLower(strings.Trim(strings.TrimSpace(key), `"'`))
+	switch k {
+	case "image", "ports", "port", "targetport", "containerport", "hostport", "protocol",
+		"env", "url", "host", "version", "name", "type", "required",
+		"error", "errors", "status", "command", "args", "entrypoint",
+		"path", "endpoint", "apiversion", "kind", "metadata", "namespace", "replicas", "service",
+		"<<":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasYAMLAnchorOrAlias(trimmed string) bool {
+	for i := 0; i < len(trimmed); i++ {
+		if (trimmed[i] == '&' || trimmed[i] == '*') && i+1 < len(trimmed) {
+			next := trimmed[i+1]
+			if (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') || next == '_' {
+				if i == 0 || trimmed[i-1] == ' ' || trimmed[i-1] == '\t' || trimmed[i-1] == ':' || trimmed[i-1] == '[' || trimmed[i-1] == ',' {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isImportantYAMLLine(trimmed string) bool {
+	if trimmed == "" {
+		return false
+	}
+	if hasYAMLAnchorOrAlias(trimmed) || isCodeSkeletonDiagLine(trimmed) {
+		return true
+	}
+	if k, _, _, ok := parseYAMLKeyValueLine(trimmed); ok && isImportantYAMLKey(k) {
+		return true
+	}
+	return false
+}
+
+func skeletonizeYAML(lines []string, origLineNums []int) (string, int, bool) {
+	n := len(lines)
+	if n < 8 {
+		return "", 0, false
+	}
+	var out []string
+	omittedTotal := 0
+	diagBudget := codeSkeletonMaxFileDiags
+	topKeyCount := 0
+	level2Indent := -1
+
+	// Helper to fold a list of sibling `- ` items starting at index `start` with indent `listIndent`.
+	collectListItems := func(start, listIndent int) (items [][2]int, nextIdx int) {
+		i := start
+		for i < n {
+			raw := lines[i]
+			t := strings.TrimSpace(raw)
+			if t == "" {
+				i++
+				continue
+			}
+			ind := leadingIndentWidth(raw)
+			if ind < listIndent {
+				break
+			}
+			if ind == listIndent && (strings.HasPrefix(t, "- ") || t == "-") {
+				itemStart := i
+				i++
+				for i < n {
+					nt := strings.TrimSpace(lines[i])
+					if nt == "" {
+						i++
+						continue
+					}
+					nind := leadingIndentWidth(lines[i])
+					if nind <= listIndent {
+						break
+					}
+					i++
+				}
+				// Trim trailing blank lines from item span.
+				itemEnd := i - 1
+				for itemEnd > itemStart && strings.TrimSpace(lines[itemEnd]) == "" {
+					itemEnd--
+				}
+				items = append(items, [2]int{itemStart, itemEnd})
+				continue
+			}
+			break
+		}
+		return items, i
+	}
+
+	emitYAMLItemCompact := func(itemStart, itemEnd, listIndent int) {
+		span := itemEnd - itemStart + 1
+		if span <= 6 {
+			for k := itemStart; k <= itemEnd; k++ {
+				if strings.TrimSpace(lines[k]) != "" {
+					out = append(out, strings.TrimRight(lines[k], " \t\r"))
+				}
+			}
+			return
+		}
+		// Keep first line + important lines inside a huge single list item.
+		out = append(out, strings.TrimRight(lines[itemStart], " \t\r"))
+		itemIndentStr := lines[itemStart][:len(lines[itemStart])-len(strings.TrimLeft(lines[itemStart], " \t"))] + "  "
+		skipped := 0
+		for k := itemStart + 1; k <= itemEnd; k++ {
+			kt := strings.TrimSpace(lines[k])
+			if kt == "" {
+				continue
+			}
+			if isImportantYAMLLine(kt) || leadingIndentWidth(lines[k]) <= listIndent+2 {
+				if skipped >= 3 {
+					out = append(out, fmt.Sprintf("%s# [... %d lines folded ...]", itemIndentStr, skipped))
+					omittedTotal += skipped
+					skipped = 0
+				} else if skipped > 0 {
+					for b := k - skipped; b < k; b++ {
+						out = append(out, strings.TrimRight(lines[b], " \t\r"))
+					}
+					skipped = 0
+				}
+				out = append(out, strings.TrimRight(lines[k], " \t\r"))
+			} else {
+				skipped++
+			}
+		}
+		if skipped >= 3 {
+			out = append(out, fmt.Sprintf("%s# [... %d lines folded ...]", itemIndentStr, skipped))
+			omittedTotal += skipped
+		} else if skipped > 0 {
+			for b := itemEnd - skipped + 1; b <= itemEnd; b++ {
+				out = append(out, strings.TrimRight(lines[b], " \t\r"))
+			}
+		}
+	}
+
+	for i := 0; i < n; {
+		raw := lines[i]
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			i++
+			continue
+		}
+		if t == "---" || t == "..." {
+			out = append(out, t)
+			level2Indent = -1
+			i++
+			continue
+		}
+		if strings.HasPrefix(t, "#") {
+			if strings.HasPrefix(t, "# [...") {
+				out = append(out, strings.TrimRight(raw, " \t\r"))
+			} else if isCodeSkeletonDiagLine(t) && diagBudget > 0 {
+				out = append(out, strings.TrimRight(raw, " \t\r"))
+				diagBudget--
+			}
+			i++
+			continue
+		}
+
+		ind := leadingIndentWidth(raw)
+		indentStr := raw[:len(raw)-len(strings.TrimLeft(raw, " \t"))]
+
+		// Check list block (`- ...`) at any indent.
+		if strings.HasPrefix(t, "- ") || t == "-" {
+			items, nextI := collectListItems(i, ind)
+			if len(items) > 6 {
+				// Keep first 2 items, any middle item with anchor/alias/error/diag, and last 1 item.
+				keepItem := make([]bool, len(items))
+				keepItem[0] = true
+				keepItem[1] = true
+				keepItem[len(items)-1] = true
+				for idx := 2; idx < len(items)-1; idx++ {
+					for k := items[idx][0]; k <= items[idx][1]; k++ {
+						kt := strings.TrimSpace(lines[k])
+						if hasYAMLAnchorOrAlias(kt) || isCodeSkeletonDiagLine(kt) || strings.Contains(strings.ToLower(kt), "error") {
+							keepItem[idx] = true
+							break
+						}
+					}
+				}
+				for idx := 0; idx < len(items); {
+					if keepItem[idx] {
+						emitYAMLItemCompact(items[idx][0], items[idx][1], ind)
+						idx++
+						continue
+					}
+					j := idx
+					linesInFolded := 0
+					for j < len(items) && !keepItem[j] {
+						linesInFolded += items[j][1] - items[j][0] + 1
+						j++
+					}
+					foldedItems := j - idx
+					out = append(out, fmt.Sprintf("%s# [... %d items folded (%d total) ...]", indentStr, foldedItems, len(items)))
+					omittedTotal += linesInFolded
+					idx = j
+				}
+				i = nextI
+				continue
+			}
+			// Small list (<= 6 items): if inside a deep block (> level2Indent) and no important lines, let normal logic or emit compactly.
+			for _, it := range items {
+				emitYAMLItemCompact(it[0], it[1], ind)
+			}
+			i = nextI
+			continue
+		}
+
+		k, v, _, isKV := parseYAMLKeyValueLine(t)
+		if isKV {
+			if ind == 0 {
+				topKeyCount++
+				level2Indent = -1
+				out = append(out, strings.TrimRight(raw, " \t\r"))
+			} else {
+				if level2Indent < 0 {
+					level2Indent = ind
+				}
+				// Check for huge multi-line block scalar (`key: |` / `key: >-`).
+				if isYAMLBlockScalarHeader(v) {
+					out = append(out, strings.TrimRight(raw, " \t\r"))
+					bStart := i + 1
+					bEnd := bStart
+					for bEnd < n {
+						bt := strings.TrimSpace(lines[bEnd])
+						if bt != "" && leadingIndentWidth(lines[bEnd]) <= ind {
+							break
+						}
+						bEnd++
+					}
+					for bEnd > bStart && strings.TrimSpace(lines[bEnd-1]) == "" {
+						bEnd--
+					}
+					bSpan := bEnd - bStart
+					if bSpan > 6 {
+						keptHead := 0
+						for p := bStart; p < bEnd && keptHead < 2; p++ {
+							if strings.TrimSpace(lines[p]) != "" {
+								out = append(out, strings.TrimRight(lines[p], " \t\r"))
+								keptHead++
+							}
+						}
+						foldedLines := bSpan - keptHead
+						out = append(out, fmt.Sprintf("%s  # [... %d lines folded ...]", indentStr, foldedLines))
+						diags := collectSkeletonDiagLines(lines, origLineNums, bStart+keptHead, bEnd, codeSkeletonMaxFuncDiags, &diagBudget, indentStr+"  #")
+						out = append(out, diags...)
+						omittedTotal += foldedLines
+					} else {
+						for p := bStart; p < bEnd; p++ {
+							out = append(out, strings.TrimRight(lines[p], " \t\r"))
+						}
+					}
+					i = bEnd
+					continue
+				}
+
+				if ind <= level2Indent || isImportantYAMLKey(k) || isImportantYAMLLine(t) {
+					// Check for huge flat run of > 12 plain scalar sibling key:val lines at level2Indent (none important, no children).
+					if ind == level2Indent && v != "" && !isImportantYAMLKey(k) && !isImportantYAMLLine(t) {
+						j := i + 1
+						for j < n {
+							jt := strings.TrimSpace(lines[j])
+							if jt == "" {
+								break
+							}
+							if leadingIndentWidth(lines[j]) != level2Indent {
+								break
+							}
+							jk, jv, jList, jOK := parseYAMLKeyValueLine(jt)
+							if !jOK || jList || jv == "" || isYAMLBlockScalarHeader(jv) || isImportantYAMLKey(jk) || isImportantYAMLLine(jt) {
+								break
+							}
+							j++
+						}
+						runLen := j - i
+						if runLen > 12 {
+							for p := i; p < i+4; p++ {
+								out = append(out, strings.TrimRight(lines[p], " \t\r"))
+							}
+							foldedEntries := runLen - 6
+							out = append(out, fmt.Sprintf("%s# [... %d entries folded (%d total) ...]", indentStr, foldedEntries, runLen))
+							for p := j - 2; p < j; p++ {
+								out = append(out, strings.TrimRight(lines[p], " \t\r"))
+							}
+							omittedTotal += foldedEntries
+							i = j
+							continue
+						}
+					}
+					out = append(out, strings.TrimRight(raw, " \t\r"))
+				} else {
+					// Deep (depth >= 3) non-important mapping lines: collapse runs >= 4.
+					j := i + 1
+					for j < n {
+						jt := strings.TrimSpace(lines[j])
+						if jt == "" {
+							j++
+							continue
+						}
+						jind := leadingIndentWidth(lines[j])
+						if jind <= level2Indent || strings.HasPrefix(jt, "- ") || isImportantYAMLLine(jt) {
+							break
+						}
+						j++
+					}
+					// Trim trailing blanks.
+					runEnd := j
+					for runEnd > i && strings.TrimSpace(lines[runEnd-1]) == "" {
+						runEnd--
+					}
+					runLines := runEnd - i
+					if runLines >= 4 {
+						out = append(out, fmt.Sprintf("%s# [... %d lines folded ...]", indentStr, runLines))
+						omittedTotal += runLines
+					} else {
+						for p := i; p < runEnd; p++ {
+							out = append(out, strings.TrimRight(lines[p], " \t\r"))
+						}
+					}
+					i = j
+					continue
+				}
+			}
+
+			// Handle block scalar on top-level key (`key: |`).
+			if ind == 0 && isYAMLBlockScalarHeader(v) {
+				bStart := i + 1
+				bEnd := bStart
+				for bEnd < n {
+					bt := strings.TrimSpace(lines[bEnd])
+					if bt != "" && leadingIndentWidth(lines[bEnd]) == 0 {
+						break
+					}
+					bEnd++
+				}
+				for bEnd > bStart && strings.TrimSpace(lines[bEnd-1]) == "" {
+					bEnd--
+				}
+				bSpan := bEnd - bStart
+				if bSpan > 6 {
+					keptHead := 0
+					for p := bStart; p < bEnd && keptHead < 2; p++ {
+						if strings.TrimSpace(lines[p]) != "" {
+							out = append(out, strings.TrimRight(lines[p], " \t\r"))
+							keptHead++
+						}
+					}
+					foldedLines := bSpan - keptHead
+					out = append(out, fmt.Sprintf("  # [... %d lines folded ...]", foldedLines))
+					diags := collectSkeletonDiagLines(lines, origLineNums, bStart+keptHead, bEnd, codeSkeletonMaxFuncDiags, &diagBudget, "  #")
+					out = append(out, diags...)
+					omittedTotal += foldedLines
+				} else {
+					for p := bStart; p < bEnd; p++ {
+						out = append(out, strings.TrimRight(lines[p], " \t\r"))
+					}
+				}
+				i = bEnd
+				continue
+			}
+
+			i++
+			continue
+		}
+
+		// Non-key continuation line (e.g. wrapped string value): keep if at shallow indent or important, else omit in deep fold.
+		if level2Indent < 0 || ind <= level2Indent || isImportantYAMLLine(t) {
+			out = append(out, strings.TrimRight(raw, " \t\r"))
+		} else {
+			omittedTotal++
+		}
+		i++
+	}
+
+	if topKeyCount == 0 || omittedTotal <= 0 {
+		return "", 0, false
+	}
+	return strings.Join(out, "\n"), omittedTotal, true
+}
+
+// ---- JSON Schema / OpenAPI Structural Skeleton ----
+
+func tokenizeSchemaKeyIdent(s string) ([]string, bool) {
+	runes := []rune(s)
+	var tokens []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			tokens = append(tokens, string(cur))
+			cur = cur[:0]
+		}
+	}
+	for i, r := range runes {
+		if r == '_' || r == '-' || unicode.IsSpace(r) {
+			flush()
+			continue
+		}
+		isL := unicode.IsLetter(r)
+		isD := unicode.IsDigit(r)
+		if !isL && !isD {
+			return nil, false
+		}
+		if len(cur) > 0 {
+			prev := runes[i-1]
+			if (unicode.IsLower(prev) && unicode.IsUpper(r)) ||
+				(unicode.IsUpper(prev) && unicode.IsUpper(r) && i+1 < len(runes) && unicode.IsLower(runes[i+1])) ||
+				(unicode.IsDigit(prev) && isL) ||
+				(!unicode.IsDigit(prev) && isD) {
+				flush()
+			}
+		}
+		cur = append(cur, unicode.ToLower(r))
+	}
+	flush()
+	return tokens, len(tokens) > 0
+}
+
+func isRedundantSchemaPropTitle(propKey, title string) bool {
+	k := strings.TrimSpace(propKey)
+	t := strings.TrimSpace(title)
+	if t == "" {
+		return true
+	}
+	if k == "" {
+		return false
+	}
+	if strings.EqualFold(k, t) {
+		return true
+	}
+	kt, okK := tokenizeSchemaKeyIdent(k)
+	tt, okT := tokenizeSchemaKeyIdent(t)
+	if !okK || !okT || len(kt) != len(tt) {
+		return false
+	}
+	for i := range kt {
+		if kt[i] != tt[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func compactSchemaDescriptionProse(desc string) (string, bool) {
+	trimmed := strings.TrimSpace(desc)
+	if trimmed == "" {
+		return "", true
+	}
+	// Normalize internal whitespace/newlines for prose comparison.
+	norm := strings.Join(strings.Fields(trimmed), " ")
+	if utf8.RuneCountInString(norm) <= 100 && !strings.Contains(trimmed, "\n") {
+		if norm != desc && len(norm)+12 <= len(desc) {
+			return norm, true
+		}
+		return desc, false
+	}
+
+	// Extract first sentence + any sentence containing critical/security/constraint markers.
+	sentences := splitSchemaProseSentences(norm)
+	if len(sentences) == 0 {
+		return desc, false
+	}
+	kept := []string{truncateUTF8Runes(sentences[0], 100)}
+	for _, s := range sentences[1:] {
+		if hasSchemaCriticalMarker(s) {
+			cand := truncateUTF8Runes(s, 100)
+			if cand != kept[0] {
+				kept = append(kept, cand)
+				if len(kept) >= 2 {
+					break
+				}
+			}
+		}
+	}
+	compact := strings.Join(kept, " ")
+	if len(compact)+8 >= len(desc) {
+		return desc, false
+	}
+	return compact, true
+}
+
+func splitSchemaProseSentences(s string) []string {
+	var out []string
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c == '.' || c == '!' || c == '?') && (i+1 == len(s) || s[i+1] == ' ') {
+			seg := strings.TrimSpace(s[start : i+1])
+			if seg != "" {
+				out = append(out, seg)
+			}
+			start = i + 1
+		}
+	}
+	if rem := strings.TrimSpace(s[start:]); rem != "" {
+		out = append(out, rem)
+	}
+	return out
+}
+
+func hasSchemaCriticalMarker(s string) bool {
+	up := strings.ToUpper(s)
+	return strings.Contains(up, "SECURITY") || strings.Contains(up, "TODO") ||
+		strings.Contains(up, "FIXME") || strings.Contains(up, "ERROR") ||
+		strings.Contains(up, "CRITICAL") || strings.Contains(up, "MUST NOT") ||
+		strings.Contains(up, "DEPRECATED")
+}
+
+func compactJSONSchemaTree(val any, propKey string, depth int, isOpenAPIInfo bool) (any, bool, int) {
+	if depth > 24 || val == nil {
+		return val, false, 0
+	}
+	switch v := val.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		mutated := false
+		omitted := 0
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			item := v[k]
+			switch k {
+			case "description", "summary":
+				if s, ok := item.(string); ok {
+					if strings.TrimSpace(s) == "" {
+						mutated = true
+						omitted++
+						continue
+					}
+					if compact, ch := compactSchemaDescriptionProse(s); ch {
+						out[k] = compact
+						mutated = true
+						omitted++
+						continue
+					}
+				}
+				out[k] = item
+
+			case "title":
+				if s, ok := item.(string); ok && !isOpenAPIInfo && isRedundantSchemaPropTitle(propKey, s) {
+					mutated = true
+					omitted++
+					continue
+				}
+				out[k] = item
+
+			case "examples", "example":
+				// Drop verbose documentation examples while keeping tiny scalar examples (<= 40 bytes).
+				if s, ok := item.(string); ok && len(s) <= 40 && !strings.Contains(s, "\n") {
+					out[k] = item
+					continue
+				}
+				if _, isBool := item.(bool); isBool {
+					out[k] = item
+					continue
+				}
+				if _, isNum := jsonNumberFloat(item); isNum {
+					out[k] = item
+					continue
+				}
+				mutated = true
+				omitted++
+				continue
+
+			case "properties":
+				if pm, ok := item.(map[string]any); ok {
+					newPM := make(map[string]any, len(pm))
+					for pk, pv := range pm {
+						nv, ch, om := compactJSONSchemaTree(pv, pk, depth+1, false)
+						newPM[pk] = nv
+						if ch {
+							mutated = true
+							omitted += om
+						}
+					}
+					out[k] = newPM
+					continue
+				}
+				out[k] = item
+
+			case "info":
+				nv, ch, om := compactJSONSchemaTree(item, "", depth+1, true)
+				out[k] = nv
+				if ch {
+					mutated = true
+					omitted += om
+				}
+
+			default:
+				if strings.HasPrefix(k, "x-") {
+					if enc, err := encodeCompactJSON(item); err == nil && len(enc) > 120 {
+						mutated = true
+						omitted++
+						continue
+					}
+				}
+				nv, ch, om := compactJSONSchemaTree(item, "", depth+1, false)
+				out[k] = nv
+				if ch {
+					mutated = true
+					omitted += om
+				}
+			}
+		}
+		return out, mutated, omitted
+
+	case []any:
+		out := make([]any, len(v))
+		mutated := false
+		omitted := 0
+		for i, elem := range v {
+			nv, ch, om := compactJSONSchemaTree(elem, "", depth+1, false)
+			out[i] = nv
+			if ch {
+				mutated = true
+				omitted += om
+			}
+		}
+		return out, mutated, omitted
+
+	default:
+		return val, false, 0
+	}
+}
+
+func distillJSONSchemaOrOpenAPIDoc(parsed any, rawLen int) (string, int, bool) {
+	root, ok := parsed.(map[string]any)
+	if !ok || !looksLikeJSONSchemaOrOpenAPI(root) {
+		return "", 0, false
+	}
+	compacted, mutated, omitted := compactJSONSchemaTree(root, "", 0, false)
+	encoded, err := encodeCompactJSON(compacted)
+	if err != nil || encoded == "" {
+		return "", 0, false
+	}
+	if !mutated && len(encoded)*100 > rawLen*75 {
+		return "", 0, false
+	}
+	if len(encoded)*100 > rawLen*75 {
+		return "", 0, false
+	}
+	if omitted == 0 {
+		omitted = 1
+	}
+	return encoded, omitted, true
+}
+
+func skeletonizeJSONSchema(lines []string) (string, int, bool) {
+	raw := strings.TrimSpace(strings.Join(lines, "\n"))
+	parsed, ok := parseSingleJSONDocument(raw)
+	if !ok {
+		return "", 0, false
+	}
+	encoded, omitted, ok := distillJSONSchemaOrOpenAPIDoc(parsed, len(raw))
+	if !ok {
+		return "", 0, false
+	}
+	if len(lines) > 1 {
+		if lineSaved := len(lines) - 1; lineSaved > omitted {
+			omitted = lineSaved
+		}
+	}
+	return encoded, omitted, true
 }
