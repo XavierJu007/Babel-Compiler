@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/zlib"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -9,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestProxyTranslateAnthropicToOpenAINonStreamAndStreamWithCompressionFirst(t *testing.T) {
@@ -941,5 +944,490 @@ func TestProxyTranslateResponsesToOpenAIAndGeminiAndUpstreamErrorTranslation(t *
 		if anthErr["type"] != "error" || !strings.Contains(rec.Body.String(), "OpenAI rate limit reached") {
 			t.Fatalf("unexpected translated Anthropic error envelope: %s", rec.Body.String())
 		}
+	}
+}
+
+func TestProxyTranslateStreamingDeflateZlibAndRaw(t *testing.T) {
+	// 1. Prove decompressReaderForTranslation streams deflate chunks incrementally
+	//    BEFORE upstream EOF (zero io.ReadAll buffering) for BOTH zlib and raw deflate.
+	for _, tc := range []struct {
+		name string
+		raw  bool
+	}{
+		{name: "zlib_wrapped_deflate", raw: false},
+		{name: "raw_rfc1951_deflate", raw: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pr, pw := io.Pipe()
+			defer pr.Close()
+
+			chunk1 := "data: {\"chunk\":1}\n\n"
+			chunk2 := "data: {\"chunk\":2}\n\n"
+			allowChunk2 := make(chan struct{})
+			writeErrCh := make(chan error, 1)
+
+			go func() {
+				defer pw.Close()
+				if tc.raw {
+					fw, err := flate.NewWriter(pw, flate.DefaultCompression)
+					if err != nil {
+						writeErrCh <- err
+						return
+					}
+					if _, err := io.WriteString(fw, chunk1); err != nil {
+						writeErrCh <- err
+						return
+					}
+					if err := fw.Flush(); err != nil {
+						writeErrCh <- err
+						return
+					}
+					<-allowChunk2
+					if _, err := io.WriteString(fw, chunk2); err != nil {
+						writeErrCh <- err
+						return
+					}
+					writeErrCh <- fw.Close()
+					return
+				}
+				zw := zlib.NewWriter(pw)
+				if _, err := io.WriteString(zw, chunk1); err != nil {
+					writeErrCh <- err
+					return
+				}
+				if err := zw.Flush(); err != nil {
+					writeErrCh <- err
+					return
+				}
+				<-allowChunk2
+				if _, err := io.WriteString(zw, chunk2); err != nil {
+					writeErrCh <- err
+					return
+				}
+				writeErrCh <- zw.Close()
+			}()
+
+			reader, closer, err := decompressReaderForTranslation(pr, "deflate")
+			if err != nil {
+				close(allowChunk2)
+				t.Fatalf("decompressReaderForTranslation failed: %v", err)
+			}
+			defer closer()
+
+			// Read chunk1 BEFORE allowChunk2 is closed — this would deadlock if deflate used io.ReadAll!
+			gotCh := make(chan string, 1)
+			readErrCh := make(chan error, 1)
+			go func() {
+				buf := make([]byte, len(chunk1))
+				_, rErr := io.ReadFull(reader, buf)
+				if rErr != nil {
+					readErrCh <- rErr
+					return
+				}
+				gotCh <- string(buf)
+			}()
+
+			select {
+			case got := <-gotCh:
+				if got != chunk1 {
+					close(allowChunk2)
+					t.Fatalf("expected chunk1=%q, got %q", chunk1, got)
+				}
+			case rErr := <-readErrCh:
+				close(allowChunk2)
+				t.Fatalf("read chunk1 failed: %v", rErr)
+			case <-time.After(2 * time.Second):
+				close(allowChunk2)
+				t.Fatalf("timed out waiting for streaming deflate chunk1 before EOF (buffering detected!)")
+			}
+
+			close(allowChunk2)
+			rest, err := io.ReadAll(reader)
+			if err != nil {
+				t.Fatalf("read chunk2 failed: %v", err)
+			}
+			if string(rest) != chunk2 {
+				t.Fatalf("expected chunk2=%q, got %q", chunk2, string(rest))
+			}
+			if wErr := <-writeErrCh; wErr != nil {
+				t.Fatalf("writer error: %v", wErr)
+			}
+		})
+	}
+
+	// 2. End-to-end deflated OpenAI SSE -> Anthropic SSE through anthropicProxyHandler.
+	isolateProxyState(t)
+	ssePayload := strings.Join([]string{
+		`data: {"id":"chatcmpl-def","model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":"Deflated OK"},"finish_reason":null}]}`,
+		`data: {"id":"chatcmpl-def","model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		`data: {"id":"chatcmpl-def","model":"gpt-4o","choices":[],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}}`,
+		`data: [DONE]`,
+	}, "\n\n") + "\n\n"
+
+	deflateUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Content-Encoding", "deflate")
+		w.WriteHeader(http.StatusOK)
+		zw := zlib.NewWriter(w)
+		_, _ = io.WriteString(zw, ssePayload)
+		_ = zw.Close()
+	}))
+	defer deflateUpstream.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "default",
+		Profiles: map[string]Profile{
+			"default": {
+				Name: "default",
+				UpstreamRoutes: []UpstreamRoute{{
+					ID:           "anth-deflate",
+					Name:         "Anthropic Deflate",
+					Protocol:     "anthropic",
+					ModelPattern: "claude-def*",
+					Primary: UpstreamRouteTarget{
+						URL:            deflateUpstream.URL + "/v1",
+						ModelRewrite:   "gpt-4o",
+						TargetProtocol: "openai",
+					},
+					Enabled: true,
+				}},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-def-1","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-api-key", "sk-client")
+	rec := httptest.NewRecorder()
+	anthropicProxyHandler(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"text":"Deflated OK"`) || !strings.Contains(rec.Body.String(), "event: message_stop") {
+		t.Fatalf("unexpected deflated SSE output:\n%s", rec.Body.String())
+	}
+}
+
+func TestProxyTranslateTruncatedUpstreamSSEAbortsWithoutCompletion(t *testing.T) {
+	isolateProxyState(t)
+
+	// Truncated OpenAI SSE (no finish_reason, no [DONE])
+	truncOpenAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `data: {"id":"chatcmpl-trunc","model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":"halfway edit"},"finish_reason":null}]}`+"\n\n")
+	}))
+	defer truncOpenAI.Close()
+
+	// Truncated Anthropic SSE (no message_stop)
+	truncAnthropic := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t\",\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n")
+		_, _ = io.WriteString(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+		_, _ = io.WriteString(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n")
+	}))
+	defer truncAnthropic.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "default",
+		Profiles: map[string]Profile{
+			"default": {
+				Name: "default",
+				UpstreamRoutes: []UpstreamRoute{
+					{
+						ID:           "anth-trunc-oa",
+						Name:         "Anthropic Truncated OpenAI",
+						Protocol:     "anthropic",
+						ModelPattern: "claude-trunc*",
+						Primary: UpstreamRouteTarget{
+							URL:            truncOpenAI.URL + "/v1",
+							ModelRewrite:   "gpt-4o",
+							TargetProtocol: "openai",
+						},
+						Enabled: true,
+					},
+					{
+						ID:           "oa-trunc-anth",
+						Name:         "OpenAI Truncated Anthropic",
+						Protocol:     "openai",
+						ModelPattern: "gpt-trunc*",
+						Primary: UpstreamRouteTarget{
+							URL:            truncAnthropic.URL,
+							ModelRewrite:   "claude-sonnet-4",
+							TargetProtocol: "anthropic",
+						},
+						Enabled: true,
+					},
+					{
+						ID:           "resp-trunc-oa",
+						Name:         "Responses Truncated OpenAI",
+						Protocol:     "responses",
+						ModelPattern: "codex-trunc*",
+						Primary: UpstreamRouteTarget{
+							URL:            truncOpenAI.URL + "/v1",
+							ModelRewrite:   "gpt-4o",
+							TargetProtocol: "openai",
+						},
+						Enabled: true,
+					},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	assertAbortedWithout := func(name string, run func(w http.ResponseWriter), forbidden []string, wantPartial string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		var panicked any
+		func() {
+			defer func() { panicked = recover() }()
+			run(rec)
+		}()
+		if panicked != http.ErrAbortHandler {
+			t.Fatalf("%s: expected panic(http.ErrAbortHandler) on truncated SSE, got %v (body=%s)", name, panicked, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if wantPartial != "" && !strings.Contains(body, wantPartial) {
+			t.Fatalf("%s: expected partial content %q before abort, got %s", name, wantPartial, body)
+		}
+		for _, bad := range forbidden {
+			if strings.Contains(body, bad) {
+				t.Fatalf("%s: truncated SSE must NEVER emit %q, got:\n%s", name, bad, body)
+			}
+		}
+	}
+
+	// 1. Anthropic client <- truncated OpenAI SSE: zero message_stop / message_delta!
+	assertAbortedWithout("anthropic<-openai", func(w http.ResponseWriter) {
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-trunc-1","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"edit"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("x-api-key", "sk-client")
+		anthropicProxyHandler(w, req)
+	}, []string{"message_stop", "message_delta", "[DONE]", "response.completed"}, "halfway edit")
+
+	// 2. OpenAI client <- truncated Anthropic SSE: zero [DONE] / finish_reason!
+	assertAbortedWithout("openai<-anthropic", func(w http.ResponseWriter) {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-trunc-1","stream":true,"messages":[{"role":"user","content":"edit"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer sk-client")
+		openAIProxyHandler(w, req)
+	}, []string{"[DONE]", `"finish_reason":"stop"`, "message_stop", "response.completed"}, "partial")
+
+	// 3. Responses client <- truncated OpenAI SSE: zero response.completed!
+	assertAbortedWithout("responses<-openai", func(w http.ResponseWriter) {
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"codex-trunc-1","stream":true,"input":"edit"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer sk-client")
+		openAIResponsesProxyHandler(w, req)
+	}, []string{"response.completed", "[DONE]", "message_stop"}, "halfway edit")
+}
+
+func TestProxyTranslateGeminiPromptFeedbackBlockReasonSSE(t *testing.T) {
+	isolateProxyState(t)
+
+	gemSafety := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `data: {"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":25,"totalTokenCount":25}}`+"\n\n")
+	}))
+	defer gemSafety.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "default",
+		Profiles: map[string]Profile{
+			"default": {
+				Name: "default",
+				UpstreamRoutes: []UpstreamRoute{{
+					ID:           "anth-to-gem-safety",
+					Name:         "Anthropic to Gemini Safety",
+					Protocol:     "anthropic",
+					ModelPattern: "claude-safe*",
+					Primary: UpstreamRouteTarget{
+						URL:            gemSafety.URL,
+						ModelRewrite:   "gemini-2.5-pro",
+						TargetProtocol: "gemini",
+					},
+					Enabled: true,
+				}},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-safe-1","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"blocked"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-api-key", "AIza-client")
+	rec := httptest.NewRecorder()
+	anthropicProxyHandler(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for Gemini safety-blocked SSE, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `"stop_reason":"refusal"`) || !strings.Contains(body, "event: message_stop") {
+		t.Fatalf("expected refusal + message_stop for Gemini promptFeedback.blockReason, got:\n%s", body)
+	}
+}
+
+func TestProxyTranslateStripsForeignMetadataHeaders(t *testing.T) {
+	src := http.Header{}
+	src.Set("Authorization", "Bearer sk-openai-client")
+	src.Set("OpenAI-Organization", "org-secret-123")
+	src.Set("OpenAI-Project", "proj-secret-456")
+	src.Set("OpenAI-Beta", "assistants=v2")
+	src.Set("X-Goog-User-Project", "gcp-proj-789")
+	src.Set("X-Goog-Api-Client", "gl-go/1.23")
+	src.Set("Anthropic-Beta", "prompt-caching-2024-07-31")
+	src.Set("X-Custom-Trace", "keep-me")
+
+	inReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	inReq.Header = src.Clone()
+
+	dst := http.Header{}
+	if err := prepareCrossProtocolRequestHeaders(dst, src, inReq, "openai", "anthropic", "sk-ant-route"); err != nil {
+		t.Fatalf("prepareCrossProtocolRequestHeaders failed: %v", err)
+	}
+	for _, stripped := range []string{
+		"OpenAI-Organization",
+		"OpenAI-Project",
+		"OpenAI-Beta",
+		"X-Goog-User-Project",
+		"X-Goog-Api-Client",
+		"Anthropic-Beta",
+		"Authorization",
+	} {
+		if got := dst.Get(stripped); got != "" {
+			t.Errorf("expected foreign metadata/auth header %q stripped, got %q", stripped, got)
+		}
+	}
+	if dst.Get("x-api-key") != "sk-ant-route" || dst.Get("anthropic-version") != "2023-06-01" {
+		t.Fatalf("expected target Anthropic headers set, got %v", dst)
+	}
+}
+
+func TestProxyTranslateGeminiURLNoDoubleEncodingAndModelValidation(t *testing.T) {
+	// 1. normalizeGeminiModelRewrite must reject backslash and percent-encoding injection
+	for _, bad := range []string{
+		"gemini%2f..%2fadmin",
+		`gemini\..\admin`,
+		"models/gemini%20bad",
+		`models/gemini\bad`,
+		"gemini..evil",
+	} {
+		if _, err := normalizeGeminiModelRewrite(bad); err == nil {
+			t.Fatalf("expected normalizeGeminiModelRewrite(%q) to fail", bad)
+		}
+	}
+
+	// 2. buildTranslatedCandidateURL must NOT double-encode path characters via url.PathEscape + u.Path
+	cand := resolvedUpstreamCandidate{
+		URL:            "https://generativelanguage.googleapis.com",
+		ModelRewrite:   "gemini-2.5[preview]",
+		TargetProtocol: "gemini",
+	}
+	gotURL, err := buildTranslatedCandidateURL(nil, "gemini", "", false, cand)
+	if err != nil {
+		t.Fatalf("buildTranslatedCandidateURL failed: %v", err)
+	}
+	if strings.Contains(gotURL, "%25") {
+		t.Fatalf("detected double percent-encoding in Gemini URL: %q", gotURL)
+	}
+	if gotURL != "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5%5Bpreview%5D:generateContent" {
+		t.Fatalf("unexpected Gemini URL: %q", gotURL)
+	}
+
+	// 3. Standard streaming Gemini model URL
+	candStream := resolvedUpstreamCandidate{
+		URL:            "https://generativelanguage.googleapis.com",
+		ModelRewrite:   "gemini-2.5-pro",
+		TargetProtocol: "gemini",
+	}
+	gotStreamURL, err := buildTranslatedCandidateURL(nil, "gemini", "", true, candStream)
+	if err != nil {
+		t.Fatalf("buildTranslatedCandidateURL stream failed: %v", err)
+	}
+	if gotStreamURL != "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse" {
+		t.Fatalf("unexpected Gemini streaming URL: %q", gotStreamURL)
+	}
+}
+
+func TestProxyTranslateMultiCandidateUnsupportedFeaturePreservesHTTP400(t *testing.T) {
+	isolateProxyState(t)
+
+	var upstreamHits atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "default",
+		Profiles: map[string]Profile{
+			"default": {
+				Name: "default",
+				UpstreamRoutes: []UpstreamRoute{{
+					ID:           "multi-cross-400",
+					Name:         "Multi Cross 400",
+					Protocol:     "anthropic",
+					ModelPattern: "claude-multi*",
+					Primary: UpstreamRouteTarget{
+						URL:            up.URL + "/v1",
+						ModelRewrite:   "gpt-4o",
+						TargetProtocol: "openai",
+					},
+					Fallbacks: []UpstreamRouteTarget{{
+						URL:            up.URL,
+						ModelRewrite:   "gemini-2.5-pro",
+						TargetProtocol: "gemini",
+					}},
+					Enabled: true,
+				}},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Multi-candidate route where ALL candidates fail with *UnsupportedFeatureError -> HTTP 400 (NOT 502)
+	pdfBody := `{"model":"claude-multi-1","max_tokens":64,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}}]}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(pdfBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-api-key", "sk-client")
+	rec := httptest.NewRecorder()
+	anthropicProxyHandler(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for multi-candidate UnsupportedFeatureError, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "document") {
+		t.Fatalf("expected document error message, got %s", rec.Body.String())
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("expected 0 upstream hits, got %d", upstreamHits.Load())
+	}
+
+	// 2. Multi-candidate executeStructuredCandidates where all candidates fail translation validation -> HTTP 400 (NOT 502)
+	cands := []resolvedUpstreamCandidate{
+		{URL: up.URL, TargetProtocol: "gemini", Role: "primary"},
+		{URL: up.URL, TargetProtocol: "gemini", Role: "fallback"},
+	}
+	rawReq := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	_, _, _, _, err, status := executeStructuredCandidates(
+		rawReq,
+		anthropicProxyAdapter,
+		"anthropic",
+		"",
+		cands,
+		[]byte(`{"messages":[{"role":"user","content":"hi"}]}`), // no model & no model_rewrite -> Gemini URL validation error
+		nil,
+		false,
+	)
+	if err == nil || status != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 when all multi-candidates fail translation validation, got status=%d err=%v", status, err)
 	}
 }

@@ -81,6 +81,7 @@ type CanonicalPart struct {
 	Kind       CanonicalPartKind
 	Text       string
 	Thinking   string
+	Signature  string
 	Image      *CanonicalImage
 	ToolCall   *CanonicalToolCall
 	ToolResult *CanonicalToolResult
@@ -338,6 +339,14 @@ func decodeAnthropicRequest(payload map[string]any, dst Kind, strictCross bool) 
 					Detail:         "Anthropic document (PDF) blocks cannot be faithfully translated",
 				}
 			}
+			if strictCross && bType != "" && bType != "text" {
+				return nil, &UnsupportedFeatureError{
+					SourceProtocol: KindAnthropic,
+					TargetProtocol: dst,
+					Feature:        bType,
+					Detail:         fmt.Sprintf("Anthropic system block type %q cannot be faithfully translated", bType),
+				}
+			}
 			if txt := asString(bm["text"]); txt != "" {
 				req.System = append(req.System, txt)
 			}
@@ -366,6 +375,14 @@ func decodeAnthropicRequest(payload map[string]any, dst Kind, strictCross bool) 
 					TargetProtocol: dst,
 					Feature:        "server_tool_use",
 					Detail:         "Anthropic built-in web_search server tools cannot be faithfully translated",
+				}
+			}
+			if strictCross && tType != "" && tType != "custom" {
+				return nil, &UnsupportedFeatureError{
+					SourceProtocol: KindAnthropic,
+					TargetProtocol: dst,
+					Feature:        tType,
+					Detail:         fmt.Sprintf("Anthropic built-in tool type %q cannot be faithfully translated", tType),
 				}
 			}
 			name := strings.TrimSpace(asString(tm["name"]))
@@ -470,13 +487,28 @@ func decodeAnthropicRequest(payload map[string]any, dst Kind, strictCross bool) 
 						if thinkingTxt == "" {
 							thinkingTxt = asString(bm["text"])
 						}
+						sig := strings.TrimSpace(asString(bm["signature"]))
 						if thinkingTxt != "" {
 							msg.Parts = append(msg.Parts, CanonicalPart{
-								Kind:     PartThinking,
-								Thinking: thinkingTxt,
+								Kind:      PartThinking,
+								Thinking:  thinkingTxt,
+								Signature: sig,
 							})
 						}
 					case "image":
+						if strictCross {
+							if src, okS := bm["source"].(map[string]any); okS {
+								srcType := strings.ToLower(strings.TrimSpace(asString(src["type"])))
+								if srcType == "file" || (srcType != "" && srcType != "base64" && srcType != "url") {
+									return nil, &UnsupportedFeatureError{
+										SourceProtocol: KindAnthropic,
+										TargetProtocol: dst,
+										Feature:        "image.source." + srcType,
+										Detail:         fmt.Sprintf("Anthropic image source type %q cannot be faithfully translated", srcType),
+									}
+								}
+							}
+						}
 						if img := parseAnthropicImageBlock(bm); img != nil {
 							msg.Parts = append(msg.Parts, CanonicalPart{Kind: PartImage, Image: img})
 						}
@@ -517,6 +549,18 @@ func decodeAnthropicRequest(payload map[string]any, dst Kind, strictCross bool) 
 							},
 						})
 					default:
+						if strictCross {
+							feat := bType
+							if feat == "" {
+								feat = "unknown_block"
+							}
+							return nil, &UnsupportedFeatureError{
+								SourceProtocol: KindAnthropic,
+								TargetProtocol: dst,
+								Feature:        feat,
+								Detail:         fmt.Sprintf("Anthropic content block type %q cannot be faithfully translated", feat),
+							}
+						}
 						if txt := asString(bm["text"]); txt != "" {
 							msg.Parts = append(msg.Parts, CanonicalPart{Kind: PartText, Text: txt})
 						}
@@ -540,6 +584,14 @@ func extractAnthropicToolResultContent(raw any, dst Kind, strictCross bool) (str
 		for _, item := range v {
 			bm, ok := item.(map[string]any)
 			if !ok {
+				if strictCross {
+					return "", &UnsupportedFeatureError{
+						SourceProtocol: KindAnthropic,
+						TargetProtocol: dst,
+						Feature:        "tool_result_block",
+						Detail:         "Anthropic non-object entry inside tool_result content cannot be faithfully translated",
+					}
+				}
 				continue
 			}
 			bType := strings.ToLower(strings.TrimSpace(asString(bm["type"])))
@@ -551,10 +603,30 @@ func extractAnthropicToolResultContent(raw any, dst Kind, strictCross bool) (str
 					Detail:         "Anthropic document (PDF) block inside tool_result cannot be faithfully translated",
 				}
 			}
+			if strictCross && bType != "" && bType != "text" {
+				return "", &UnsupportedFeatureError{
+					SourceProtocol: KindAnthropic,
+					TargetProtocol: dst,
+					Feature:        bType,
+					Detail:         fmt.Sprintf("Anthropic non-text %q block inside tool_result cannot be faithfully translated", bType),
+				}
+			}
+			if strictCross && bType == "" {
+				if _, hasText := bm["text"].(string); !hasText {
+					return "", &UnsupportedFeatureError{
+						SourceProtocol: KindAnthropic,
+						TargetProtocol: dst,
+						Feature:        "tool_result_block",
+						Detail:         "Anthropic non-text block inside tool_result cannot be faithfully translated",
+					}
+				}
+			}
 			if txt := asString(bm["text"]); txt != "" {
 				parts = append(parts, txt)
-			} else if encoded, err := marshalJSONNoEscape(bm); err == nil {
-				parts = append(parts, string(encoded))
+			} else if !strictCross {
+				if encoded, err := marshalJSONNoEscape(bm); err == nil {
+					parts = append(parts, string(encoded))
+				}
 			}
 		}
 		return strings.Join(parts, "\n"), nil
@@ -717,6 +789,15 @@ func decodeOpenAIRequest(payload map[string]any, dst Kind, strictCross bool) (*C
 									Detail:         "OpenAI Chat file attachment blocks cannot be faithfully translated",
 								}
 							}
+						case "input_audio":
+							if strictCross {
+								return nil, &UnsupportedFeatureError{
+									SourceProtocol: KindOpenAI,
+									TargetProtocol: dst,
+									Feature:        "input_audio",
+									Detail:         "OpenAI Chat input_audio content parts cannot be faithfully translated",
+								}
+							}
 						}
 					}
 				}
@@ -724,6 +805,14 @@ func decodeOpenAIRequest(payload map[string]any, dst Kind, strictCross bool) (*C
 					req.Messages = append(req.Messages, msg)
 				}
 			case "assistant":
+				if strictCross && mm["audio"] != nil {
+					return nil, &UnsupportedFeatureError{
+						SourceProtocol: KindOpenAI,
+						TargetProtocol: dst,
+						Feature:        "assistant.audio",
+						Detail:         "OpenAI Chat assistant.audio references cannot be faithfully translated",
+					}
+				}
 				msg := CanonicalMessage{Role: "assistant"}
 				reasoning := asString(mm["reasoning_content"])
 				if reasoning == "" {
@@ -775,7 +864,10 @@ func decodeOpenAIRequest(payload map[string]any, dst Kind, strictCross bool) (*C
 				if name == "" {
 					name = "tool"
 				}
-				content := extractOpenAITextContent(mm["content"])
+				content, err := extractOpenAIToolContent(mm["content"], dst, strictCross)
+				if err != nil {
+					return nil, err
+				}
 				req.Messages = append(req.Messages, CanonicalMessage{
 					Role: "tool",
 					Parts: []CanonicalPart{{
@@ -791,6 +883,71 @@ func decodeOpenAIRequest(payload map[string]any, dst Kind, strictCross bool) (*C
 		}
 	}
 	return req, nil
+}
+
+func extractOpenAIToolContent(raw any, dst Kind, strictCross bool) (string, error) {
+	switch v := raw.(type) {
+	case string:
+		return v, nil
+	case []any:
+		var parts []string
+		for _, item := range v {
+			pm, ok := item.(map[string]any)
+			if !ok {
+				if strictCross {
+					return "", &UnsupportedFeatureError{
+						SourceProtocol: KindOpenAI,
+						TargetProtocol: dst,
+						Feature:        "tool_content",
+						Detail:         "OpenAI Chat non-object entry inside role:tool content cannot be faithfully translated",
+					}
+				}
+				continue
+			}
+			pType := strings.ToLower(strings.TrimSpace(asString(pm["type"])))
+			if strictCross {
+				isTextType := pType == "text" || pType == "input_text" || pType == "output_text"
+				_, hasText := pm["text"].(string)
+				if !isTextType && !(pType == "" && hasText) {
+					feat := pType
+					if feat == "" {
+						switch {
+						case pm["file"] != nil:
+							feat = "file"
+						case pm["image_url"] != nil:
+							feat = "image_url"
+						case pm["input_audio"] != nil:
+							feat = "input_audio"
+						default:
+							feat = "tool_content"
+						}
+					}
+					return "", &UnsupportedFeatureError{
+						SourceProtocol: KindOpenAI,
+						TargetProtocol: dst,
+						Feature:        feat,
+						Detail:         fmt.Sprintf("OpenAI Chat non-text %q block inside role:tool content cannot be faithfully translated", feat),
+					}
+				}
+			}
+			if txt := asString(pm["text"]); txt != "" {
+				parts = append(parts, txt)
+			}
+		}
+		return strings.Join(parts, "\n"), nil
+	case nil:
+		return "", nil
+	default:
+		if strictCross {
+			return "", &UnsupportedFeatureError{
+				SourceProtocol: KindOpenAI,
+				TargetProtocol: dst,
+				Feature:        "tool_content",
+				Detail:         "OpenAI Chat non-text role:tool content cannot be faithfully translated",
+			}
+		}
+		return "", nil
+	}
 }
 
 func extractOpenAITextContent(raw any) string {
@@ -839,6 +996,16 @@ func parseOpenAIImagePart(pm map[string]any) *CanonicalImage {
 }
 
 func decodeGeminiRequest(payload map[string]any, dst Kind, strictCross bool, opts TranslateRequestOptions) (*CanonicalRequest, error) {
+	if strictCross {
+		if cc := strings.TrimSpace(asString(firstAny(payload, "cachedContent", "cached_content"))); cc != "" {
+			return nil, &UnsupportedFeatureError{
+				SourceProtocol: KindGemini,
+				TargetProtocol: dst,
+				Feature:        "cachedContent",
+				Detail:         "Gemini cachedContent references cannot be faithfully translated",
+			}
+		}
+	}
 	model := GeminiAdapter{}.ExtractModel(payload, opts.RequestPath)
 	req := &CanonicalRequest{
 		Model:  model,
@@ -856,6 +1023,24 @@ func decodeGeminiRequest(payload map[string]any, dst Kind, strictCross bool, opt
 					}
 					if err := checkGeminiUnsupportedPart(pm, dst, strictCross); err != nil {
 						return nil, err
+					}
+					if strictCross {
+						if pm["inlineData"] != nil || pm["inline_data"] != nil {
+							return nil, &UnsupportedFeatureError{
+								SourceProtocol: KindGemini,
+								TargetProtocol: dst,
+								Feature:        "systemInstruction.inlineData",
+								Detail:         "Gemini inlineData inside systemInstruction cannot be faithfully translated",
+							}
+						}
+						if pm["fileData"] != nil || pm["file_data"] != nil {
+							return nil, &UnsupportedFeatureError{
+								SourceProtocol: KindGemini,
+								TargetProtocol: dst,
+								Feature:        "systemInstruction.fileData",
+								Detail:         "Gemini fileData inside systemInstruction cannot be faithfully translated",
+							}
+						}
 					}
 					if txt := asString(pm["text"]); txt != "" {
 						req.System = append(req.System, txt)
@@ -894,12 +1079,9 @@ func decodeGeminiRequest(payload map[string]any, dst Kind, strictCross bool, opt
 			if !ok {
 				continue
 			}
-			if strictCross && (tm["codeExecution"] != nil || tm["code_execution"] != nil) {
-				return nil, &UnsupportedFeatureError{
-					SourceProtocol: KindGemini,
-					TargetProtocol: dst,
-					Feature:        "executableCode",
-					Detail:         "Gemini codeExecution tools cannot be faithfully translated",
+			if strictCross {
+				if err := checkGeminiUnsupportedTool(tm, dst); err != nil {
+					return nil, err
 				}
 			}
 			decls, _ := firstAny(tm, "functionDeclarations", "function_declarations").([]any)
@@ -967,6 +1149,14 @@ func decodeGeminiRequest(payload map[string]any, dst Kind, strictCross bool, opt
 					return nil, err
 				}
 				if fc := firstMap(pm, "functionCall", "function_call"); fc != nil {
+					if strictCross && strings.TrimSpace(asString(firstAny(fc, "thoughtSignature", "thought_signature"))) != "" {
+						return nil, &UnsupportedFeatureError{
+							SourceProtocol: KindGemini,
+							TargetProtocol: dst,
+							Feature:        "thoughtSignature",
+							Detail:         "Gemini thoughtSignature inside functionCall cannot be faithfully translated",
+						}
+					}
 					callSeq++
 					name := strings.TrimSpace(asString(fc["name"]))
 					id := strings.TrimSpace(asString(fc["id"]))
@@ -985,6 +1175,31 @@ func decodeGeminiRequest(payload map[string]any, dst Kind, strictCross bool, opt
 					continue
 				}
 				if fr := firstMap(pm, "functionResponse", "function_response"); fr != nil {
+					if strictCross {
+						if strings.TrimSpace(asString(firstAny(fr, "thoughtSignature", "thought_signature"))) != "" {
+							return nil, &UnsupportedFeatureError{
+								SourceProtocol: KindGemini,
+								TargetProtocol: dst,
+								Feature:        "thoughtSignature",
+								Detail:         "Gemini thoughtSignature inside functionResponse cannot be faithfully translated",
+							}
+						}
+						if frParts, okP := fr["parts"].([]any); okP && len(frParts) > 0 {
+							for _, nestedRaw := range frParts {
+								if nestedMap, okNM := nestedRaw.(map[string]any); okNM {
+									if err := checkGeminiUnsupportedPart(nestedMap, dst, strictCross); err != nil {
+										return nil, err
+									}
+								}
+							}
+							return nil, &UnsupportedFeatureError{
+								SourceProtocol: KindGemini,
+								TargetProtocol: dst,
+								Feature:        "functionResponse.parts",
+								Detail:         "Gemini multimodal functionResponse.parts cannot be faithfully translated",
+							}
+						}
+					}
 					name := strings.TrimSpace(asString(fr["name"]))
 					id := strings.TrimSpace(asString(fr["id"]))
 					if id == "" {
@@ -1031,7 +1246,7 @@ func decodeGeminiRequest(payload map[string]any, dst Kind, strictCross bool, opt
 						}
 					}
 				}
-				if firstMap(pm, "fileData", "file_data") != nil && strictCross {
+				if (pm["fileData"] != nil || pm["file_data"] != nil) && strictCross {
 					return nil, &UnsupportedFeatureError{
 						SourceProtocol: KindGemini,
 						TargetProtocol: dst,
@@ -1055,6 +1270,64 @@ func decodeGeminiRequest(payload map[string]any, dst Kind, strictCross bool, opt
 		}
 	}
 	return req, nil
+}
+
+func checkGeminiUnsupportedTool(tm map[string]any, dst Kind) error {
+	if tm == nil {
+		return nil
+	}
+	if tm["codeExecution"] != nil || tm["code_execution"] != nil {
+		return &UnsupportedFeatureError{
+			SourceProtocol: KindGemini,
+			TargetProtocol: dst,
+			Feature:        "executableCode",
+			Detail:         "Gemini codeExecution tools cannot be faithfully translated",
+		}
+	}
+	if tm["googleSearch"] != nil || tm["google_search"] != nil {
+		return &UnsupportedFeatureError{
+			SourceProtocol: KindGemini,
+			TargetProtocol: dst,
+			Feature:        "googleSearch",
+			Detail:         "Gemini googleSearch tools cannot be faithfully translated",
+		}
+	}
+	if tm["googleSearchRetrieval"] != nil || tm["google_search_retrieval"] != nil {
+		return &UnsupportedFeatureError{
+			SourceProtocol: KindGemini,
+			TargetProtocol: dst,
+			Feature:        "googleSearchRetrieval",
+			Detail:         "Gemini googleSearchRetrieval tools cannot be faithfully translated",
+		}
+	}
+	if tm["urlContext"] != nil || tm["url_context"] != nil {
+		return &UnsupportedFeatureError{
+			SourceProtocol: KindGemini,
+			TargetProtocol: dst,
+			Feature:        "urlContext",
+			Detail:         "Gemini urlContext tools cannot be faithfully translated",
+		}
+	}
+	if tm["computerUse"] != nil || tm["computer_use"] != nil {
+		return &UnsupportedFeatureError{
+			SourceProtocol: KindGemini,
+			TargetProtocol: dst,
+			Feature:        "computerUse",
+			Detail:         "Gemini computerUse tools cannot be faithfully translated",
+		}
+	}
+	for k, v := range tm {
+		if v == nil || k == "functionDeclarations" || k == "function_declarations" {
+			continue
+		}
+		return &UnsupportedFeatureError{
+			SourceProtocol: KindGemini,
+			TargetProtocol: dst,
+			Feature:        k,
+			Detail:         fmt.Sprintf("Gemini non-function tool %q cannot be faithfully translated", k),
+		}
+	}
+	return nil
 }
 
 func checkGeminiUnsupportedPart(pm map[string]any, dst Kind, strictCross bool) error {
@@ -1119,6 +1392,14 @@ func extractGeminiFunctionResponseText(raw any) (string, bool) {
 }
 
 func decodeResponsesRequest(payload map[string]any, dst Kind, strictCross bool) (*CanonicalRequest, error) {
+	if strictCross && strings.TrimSpace(asString(payload["previous_response_id"])) != "" {
+		return nil, &UnsupportedFeatureError{
+			SourceProtocol: KindResponses,
+			TargetProtocol: dst,
+			Feature:        "previous_response_id",
+			Detail:         "OpenAI Responses stateful previous_response_id chains cannot be faithfully translated",
+		}
+	}
 	req := &CanonicalRequest{
 		Model:  asString(payload["model"]),
 		Stream: asBool(payload["stream"]),
@@ -1166,6 +1447,15 @@ func decodeResponsesRequest(payload map[string]any, dst Kind, strictCross bool) 
 						TargetProtocol: dst,
 						Feature:        "computer_call",
 						Detail:         "OpenAI Responses computer_call tools cannot be faithfully translated",
+					}
+				default:
+					if tType != "" && tType != "function" {
+						return nil, &UnsupportedFeatureError{
+							SourceProtocol: KindResponses,
+							TargetProtocol: dst,
+							Feature:        tType,
+							Detail:         fmt.Sprintf("OpenAI Responses built-in tool type %q cannot be faithfully translated", tType),
+						}
 					}
 				}
 			}
@@ -1355,6 +1645,15 @@ func decodeResponsesRequest(payload map[string]any, dst Kind, strictCross bool) 
 						req.Messages = append(req.Messages, CanonicalMessage{Role: role, Parts: parts})
 					}
 				}
+			default:
+				if strictCross {
+					return nil, &UnsupportedFeatureError{
+						SourceProtocol: KindResponses,
+						TargetProtocol: dst,
+						Feature:        iType,
+						Detail:         fmt.Sprintf("OpenAI Responses input item type %q cannot be faithfully translated", iType),
+					}
+				}
 			}
 		}
 	}
@@ -1418,6 +1717,15 @@ func extractResponsesMessageParts(raw any, dst Kind, strictCross bool) ([]Canoni
 						TargetProtocol: dst,
 						Feature:        "input_file",
 						Detail:         "OpenAI Responses input_file attachments cannot be faithfully translated",
+					}
+				}
+			case "input_audio":
+				if strictCross {
+					return nil, &UnsupportedFeatureError{
+						SourceProtocol: KindResponses,
+						TargetProtocol: dst,
+						Feature:        "input_audio",
+						Detail:         "OpenAI Responses input_audio parts cannot be faithfully translated",
 					}
 				}
 			case "input_image", "image_url":
@@ -1656,10 +1964,11 @@ func encodeAnthropicRequest(req *CanonicalRequest) map[string]any {
 		for _, pt := range msg.Parts {
 			switch pt.Kind {
 			case PartThinking:
-				if role == "assistant" && pt.Thinking != "" {
+				if role == "assistant" && pt.Thinking != "" && strings.TrimSpace(pt.Signature) != "" {
 					blocks = append(blocks, map[string]any{
-						"type":     "thinking",
-						"thinking": pt.Thinking,
+						"type":      "thinking",
+						"thinking":  pt.Thinking,
+						"signature": strings.TrimSpace(pt.Signature),
 					})
 				}
 			case PartText:
@@ -2037,7 +2346,11 @@ func decodeAnthropicResponse(payload map[string]any, modelHint string) (*Canonic
 					thinking = asString(bm["text"])
 				}
 				if thinking != "" {
-					resp.Parts = append(resp.Parts, CanonicalPart{Kind: PartThinking, Thinking: thinking})
+					resp.Parts = append(resp.Parts, CanonicalPart{
+						Kind:      PartThinking,
+						Thinking:  thinking,
+						Signature: strings.TrimSpace(asString(bm["signature"])),
+					})
 				}
 			case "text":
 				resp.Parts = append(resp.Parts, CanonicalPart{Kind: PartText, Text: asString(bm["text"])})
@@ -2123,6 +2436,10 @@ func decodeGeminiResponse(payload map[string]any, modelHint string) (*CanonicalR
 					}
 				}
 			}
+		}
+	} else if pf := firstMap(payload, "promptFeedback", "prompt_feedback"); pf != nil {
+		if br := strings.TrimSpace(asString(firstAny(pf, "blockReason", "block_reason"))); br != "" {
+			resp.StopReason = "content_filter"
 		}
 	}
 	if hasToolCall && resp.StopReason == "end_turn" {
