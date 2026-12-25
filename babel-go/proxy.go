@@ -8085,12 +8085,13 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				extraSpans = extraSpanBacking[:1]
 			}
 		}
+		// Keep rawBodyPoolBuf alive until the deferred release after finalizeTelemetry:
+		// decodeProxyPayloadWithToolsFastPath retains zero-copy json.RawMessage slices
+		// into rawBody inside payload that evaluateFastTierRouting and X-Ray read later.
 		if !blockStats.unpatchableMutation && (len(blockStats.patches) > 0 || len(extraSpans) > 0) && ((schemaSavedDelta == 0 && !toolDescSlimRes.Changed && !mcpFilterRes.Changed) || len(extraSpans) > 0) {
 			if patched, patchedPoolBuf, ok := patchProxyRawBodyWithSpansFastAlloc(rawBody, blockStats.patches, extraSpans, acquireProxyBodyBuf); ok {
 				modifiedBody = patched
 				modifiedBodyPoolBuf = patchedPoolBuf
-				releaseProxyBodyBuf(rawBodyPoolBuf)
-				rawBodyPoolBuf = nil
 				perfMetrics.jsonPatchFastPathHits.Add(1)
 			} else {
 				perfMetrics.jsonPatchFallbacks.Add(1)
@@ -8098,8 +8099,6 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				if encoded, err := marshalProxyPayload(payload); err == nil {
 					modifiedBody = encoded
 					modifiedBodyPoolBuf = nil
-					releaseProxyBodyBuf(rawBodyPoolBuf)
-					rawBodyPoolBuf = nil
 				}
 			}
 		} else {
@@ -8108,8 +8107,6 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			if encoded, err := marshalProxyPayload(payload); err == nil {
 				modifiedBody = encoded
 				modifiedBodyPoolBuf = nil
-				releaseProxyBodyBuf(rawBodyPoolBuf)
-				rawBodyPoolBuf = nil
 			}
 		}
 	}

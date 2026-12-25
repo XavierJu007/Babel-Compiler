@@ -170,9 +170,18 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 			})
 		}
 	case isEnvSecretRef(prof.APIKey):
-		resolvedKey, keyErr := resolveAPIKeyValue(prof.APIKey)
 		ref := strings.TrimSpace(prof.APIKey)
-		if keyErr != nil {
+		varName := strings.TrimPrefix(ref, "env:")
+		if !envSecretRefPattern.MatchString(varName) {
+			credFailed = true
+			checks = append(checks, doctorCheck{
+				Name:    "credential",
+				Status:  "fail",
+				Summary: cliText("环境变量引用 env:<invalid> 格式无效", "Environment variable reference env:<invalid> has invalid syntax"),
+				Detail:  cliText("格式应为 env:VAR_NAME（仅支持字母、数字与下划线）", "Expected syntax env:VAR_NAME (letters, digits, and underscores only)"),
+				Hint:    cliText("请更新配置为合法的 env:VAR_NAME 引用，切勿将明文密钥直接写在 env: 后。", "Update the config to a valid env:VAR_NAME reference; never place a plaintext key after env:."),
+			})
+		} else if resolvedKey, keyErr := resolveAPIKeyValue(ref); keyErr != nil {
 			credFailed = true
 			checks = append(checks, doctorCheck{
 				Name:    "credential",
@@ -570,14 +579,20 @@ func checkDoctorCrossProtocolRoutes(prof Profile, resolveErr error) doctorCheck 
 		trimmedKey := strings.TrimSpace(ref.target.APIKey)
 		if trimmedKey != "" {
 			if isEnvSecretRef(trimmedKey) {
-				authDesc = trimmedKey
-				if _, keyErr := resolveAPIKeyValue(trimmedKey); keyErr != nil {
+				varName := strings.TrimPrefix(trimmedKey, "env:")
+				if !envSecretRefPattern.MatchString(varName) {
+					authDesc = "env:<invalid>"
 					targetOK = false
-					recordProblem(ref.route.Enabled, true, fmt.Sprintf(cliText("%s 凭据引用 %s 未就绪 (%s)", "%s credential ref %s unresolved (%s)"), label, trimmedKey, redactSecrets(keyErr.Error())))
-					varName := strings.TrimPrefix(trimmedKey, "env:")
-					if envSecretRefPattern.MatchString(varName) && !seenMissingEnv[varName] {
-						seenMissingEnv[varName] = true
-						missingEnvVars = append(missingEnvVars, varName)
+					recordProblem(ref.route.Enabled, false, fmt.Sprintf(cliText("%s 凭据引用 env:<invalid> 格式无效（格式应为 env:VAR_NAME）", "%s credential ref env:<invalid> has invalid syntax (expected env:VAR_NAME)"), label))
+				} else {
+					authDesc = trimmedKey
+					if _, keyErr := resolveAPIKeyValue(trimmedKey); keyErr != nil {
+						targetOK = false
+						recordProblem(ref.route.Enabled, true, fmt.Sprintf(cliText("%s 凭据引用 %s 未就绪 (%s)", "%s credential ref %s unresolved (%s)"), label, trimmedKey, redactSecrets(keyErr.Error())))
+						if !seenMissingEnv[varName] {
+							seenMissingEnv[varName] = true
+							missingEnvVars = append(missingEnvVars, varName)
+						}
 					}
 				}
 			} else {
@@ -699,6 +714,11 @@ func checkDoctorLinkedProfiles(cfg Config, requestedName string, prof Profile, r
 			continue
 		}
 		if isEnvSecretRef(apiKey) {
+			varName := strings.TrimPrefix(apiKey, "env:")
+			if !envSecretRefPattern.MatchString(varName) {
+				addProblem(ref.fatal, fmt.Sprintf(cliText("%s=%s 凭据引用 env:<invalid> 格式无效（格式应为 env:VAR_NAME）", "%s=%s credential ref env:<invalid> has invalid syntax (expected env:VAR_NAME)"), ref.field, ref.name))
+				continue
+			}
 			if _, err := resolveAPIKeyValue(apiKey); err != nil {
 				addProblem(ref.fatal, fmt.Sprintf(cliText("%s=%s 凭据引用 %s 未就绪 (%v)", "%s=%s credential ref %s unresolved (%v)"), ref.field, ref.name, apiKey, err))
 				continue
@@ -1220,9 +1240,14 @@ func collectDoctorConfiguredUpstreams(prof Profile) []string {
 	add(prof.UpstreamAnthropic)
 	add(prof.UpstreamGemini)
 	for _, r := range prof.UpstreamRoutes {
-		if r.Enabled {
-			add(r.Primary.URL)
+		if !r.Enabled {
+			continue
 		}
+		targetProto := strings.TrimSpace(r.Primary.TargetProtocol)
+		if targetProto != "" && !strings.EqualFold(targetProto, strings.TrimSpace(r.Protocol)) {
+			continue
+		}
+		add(r.Primary.URL)
 	}
 	return urls
 }

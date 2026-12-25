@@ -7,7 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -664,6 +666,304 @@ func TestPatchProxyRawBodyWithSpansFastAlloc_ParityWithReference(t *testing.T) {
 		releaseProxyBodyBuf(fastP)
 		if rOK || fOK {
 			t.Fatalf("%s: expected both patchers to reject, got refOK=%v fastOK=%v", tc.name, rOK, fOK)
+		}
+	}
+}
+
+func buildTaggedLargeAnthropicPayload(tag string, targetBytes int) []byte {
+	sysText := buildLargeBenchSystemPrompt() + "\nRequestTag: " + tag + "\n"
+	tools := buildLargeBenchAnthropicTools(8)
+	msgs := make([]any, 0, 64)
+	msgs = append(msgs, map[string]any{
+		"role": "user",
+		"content": []any{
+			map[string]any{"type": "text", "text": "Inspect modules for " + tag},
+		},
+	})
+	approxSize := len(sysText) + 8*1024
+	turn := 0
+	for approxSize < targetBytes-1024 {
+		callID := fmt.Sprintf("toolu_%s_%03d", tag, turn)
+		toolName := "read_file"
+		if turn%3 == 1 {
+			toolName = "grep_search"
+		} else if turn%3 == 2 {
+			toolName = "run_command"
+		}
+		msgs = append(msgs, map[string]any{
+			"role": "assistant",
+			"content": []any{
+				map[string]any{"type": "text", "text": fmt.Sprintf("Inspecting %s turn %d via %s.", tag, turn, toolName)},
+				map[string]any{
+					"type": "tool_use",
+					"id":   callID,
+					"name": toolName,
+					"input": map[string]any{
+						"path":  fmt.Sprintf("internal/service/%s_mod_%03d.go", tag, turn),
+						"limit": 200,
+					},
+				},
+			},
+		})
+		out := buildLargeBenchToolOutput(turn)
+		msgs = append(msgs, map[string]any{
+			"role": "user",
+			"content": []any{
+				map[string]any{
+					"type":        "tool_result",
+					"tool_use_id": callID,
+					"content":     out,
+				},
+			},
+		})
+		approxSize += len(out) + 320
+		turn++
+	}
+	msgs = append(msgs,
+		map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "text", "text": "Done inspecting " + tag}}},
+		map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": "Summarize findings for " + tag}}},
+	)
+	raw, err := json.Marshal(map[string]any{
+		"model":      "claude-sonnet-4-5-20250929",
+		"max_tokens": 1024,
+		"system":     []any{map[string]any{"type": "text", "text": sysText}},
+		"tools":      tools,
+		"messages":   msgs,
+	})
+	if err != nil {
+		panic(err)
+	}
+	return raw
+}
+
+func buildTaggedLargeOpenAIPayload(tag string, targetBytes int) []byte {
+	sysText := buildLargeBenchSystemPrompt() + "\nRequestTag: " + tag + "\n"
+	tools := buildLargeBenchOpenAITools(8)
+	msgs := make([]any, 0, 64)
+	msgs = append(msgs,
+		map[string]any{"role": "system", "content": sysText},
+		map[string]any{"role": "user", "content": "Inspect modules for " + tag},
+	)
+	approxSize := len(sysText) + 8*1024
+	turn := 0
+	for approxSize < targetBytes-1024 {
+		callID := fmt.Sprintf("call_%s_%03d", tag, turn)
+		toolName := "read_file"
+		if turn%3 == 1 {
+			toolName = "grep_search"
+		} else if turn%3 == 2 {
+			toolName = "run_command"
+		}
+		msgs = append(msgs, map[string]any{
+			"role":              "assistant",
+			"content":           fmt.Sprintf("Inspecting %s turn %d via %s.", tag, turn, toolName),
+			"reasoning_content": fmt.Sprintf("trace-%s-turn-%03d", tag, turn),
+			"tool_calls": []any{
+				map[string]any{
+					"id":   callID,
+					"type": "function",
+					"function": map[string]any{
+						"name":      toolName,
+						"arguments": fmt.Sprintf(`{"path":"internal/service/%s_mod_%03d.go","limit":200}`, tag, turn),
+					},
+				},
+			},
+		})
+		out := buildLargeBenchToolOutput(turn)
+		msgs = append(msgs, map[string]any{
+			"role":         "tool",
+			"tool_call_id": callID,
+			"name":         toolName,
+			"content":      out,
+		})
+		approxSize += len(out) + 320
+		turn++
+	}
+	msgs = append(msgs,
+		map[string]any{"role": "assistant", "content": "Done inspecting " + tag},
+		map[string]any{"role": "user", "content": "Summarize findings for " + tag},
+	)
+	raw, err := json.Marshal(map[string]any{
+		"model":    "gpt-4o",
+		"tools":    tools,
+		"messages": msgs,
+	})
+	if err != nil {
+		panic(err)
+	}
+	return raw
+}
+
+func TestProxyLargeMutatedBodyPoolAliasing_Race(t *testing.T) {
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	resetToolResultMemoCache()
+	resetToolSchemaArtifactCache()
+	resetToolWarmDecodeCache()
+	resetProxyGuardrailsState()
+	resetPerfMetrics()
+	t.Cleanup(func() {
+		resetToolResultMemoCache()
+		resetToolSchemaArtifactCache()
+		resetToolWarmDecodeCache()
+		resetProxyGuardrailsState()
+		resetPerfMetrics()
+	})
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "read error", http.StatusInternalServerError)
+			return
+		}
+		tag := r.Header.Get("X-Test-Worker-Tag")
+		if tag == "" {
+			http.Error(w, "missing X-Test-Worker-Tag", http.StatusBadRequest)
+			return
+		}
+		if !json.Valid(body) {
+			http.Error(w, "corrupted non-json body for "+tag, http.StatusBadRequest)
+			return
+		}
+		if !bytes.Contains(body, []byte("RequestTag: "+tag)) {
+			http.Error(w, "cross-request body corruption for "+tag, http.StatusConflict)
+			return
+		}
+		// Stagger upstream latency so fast workers immediately recycle sync.Pool
+		// buffers while slower workers are still in-flight before finalizeTelemetry.
+		if r.Header.Get("X-Test-Slow") == "1" {
+			time.Sleep(15 * time.Millisecond)
+		} else {
+			time.Sleep(1 * time.Millisecond)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(r.URL.Path, "/v1/messages") {
+			_, _ = w.Write([]byte(`{"id":"msg_race","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":12000,"output_tokens":16}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-race","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":12000,"completion_tokens":16}}`))
+	}))
+	defer upstream.Close()
+
+	prof := Profile{
+		Name:              "racepool",
+		StrategyPreset:    StrategyPresetLocalOnly,
+		TokenEncoding:     "o200k_base",
+		UpstreamOpenAI:    upstream.URL + "/v1",
+		UpstreamAnthropic: upstream.URL,
+		UpstreamGemini:    upstream.URL,
+	}
+	if err := writeConfigFile(Config{
+		ActiveProfile: "racepool",
+		Profiles:      map[string]Profile{"racepool": prof},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyStrategyPresetToRuntime(StrategyPresetLocalOnly); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateProxyPolicy(proxyPolicyPatch{ProxyMode: stringPtr("active")}); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		workers = 16
+		rounds  = 8
+		bodySz  = 96 * 1024 // lands cleanly in proxyBodyPoolTier2 (128KB) across all workers
+	)
+
+	// Pre-build unique payloads per worker+round so concurrent handlers contend tightly on the pool.
+	type reqJob struct {
+		isAnthropic bool
+		slow        bool
+		tag         string
+		body        []byte
+	}
+	jobs := make([][]reqJob, workers)
+	validTags := make(map[string]struct{}, workers*rounds)
+	for w := 0; w < workers; w++ {
+		jobs[w] = make([]reqJob, rounds)
+		for rd := 0; rd < rounds; rd++ {
+			isAnth := (w+rd)%2 == 0
+			tag := fmt.Sprintf("w%02dr%02d", w, rd)
+			validTags[tag] = struct{}{}
+			var raw []byte
+			if isAnth {
+				raw = buildTaggedLargeAnthropicPayload(tag, bodySz)
+			} else {
+				raw = buildTaggedLargeOpenAIPayload(tag, bodySz)
+			}
+			jobs[w][rd] = reqJob{isAnthropic: isAnth, slow: w%2 == 0, tag: tag, body: raw}
+		}
+	}
+
+	errCh := make(chan error, workers*rounds)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		w := w
+		go func() {
+			defer wg.Done()
+			for _, job := range jobs[w] {
+				var req *http.Request
+				rec := httptest.NewRecorder()
+				if job.isAnthropic {
+					req = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(job.body))
+					req.Header.Set("Content-Type", "application/json")
+					req.Header.Set("x-api-key", "sk-ant-race-test")
+					req.Header.Set("anthropic-version", "2023-06-01")
+					req.Header.Set("X-Test-Worker-Tag", job.tag)
+					if job.slow {
+						req.Header.Set("X-Test-Slow", "1")
+					}
+					anthropicProxyHandler(rec, req)
+				} else {
+					req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(job.body))
+					req.Header.Set("Content-Type", "application/json")
+					req.Header.Set("Authorization", "Bearer sk-openai-race-test")
+					req.Header.Set("X-Test-Worker-Tag", job.tag)
+					if job.slow {
+						req.Header.Set("X-Test-Slow", "1")
+					}
+					openAIProxyHandler(rec, req)
+				}
+				if rec.Code != http.StatusOK {
+					errCh <- fmt.Errorf("%s status=%d body=%s", job.tag, rec.Code, rec.Body.String())
+					return
+				}
+				saved, _ := strconv.Atoi(rec.Header().Get("X-Babel-Saved-Tokens"))
+				if saved <= 0 {
+					errCh <- fmt.Errorf("%s expected mutated request with X-Babel-Saved-Tokens > 0, got %q", job.tag, rec.Header().Get("X-Babel-Saved-Tokens"))
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	if hits := perfMetrics.jsonPatchFastPathHits.Load(); hits == 0 {
+		t.Fatalf("expected jsonPatchFastPathHits > 0 to exercise fast-path pooled mutation")
+	}
+
+	// Verify X-Ray snapshots read clean, uncorrupted paths from json.RawMessage slices.
+	snap := proxyXRayTracker.Snapshot("1h", time.Now())
+	if len(snap.FileHotspots) == 0 {
+		t.Fatalf("expected X-Ray FileHotspots from read_file tool calls, got 0")
+	}
+	for _, fh := range snap.FileHotspots {
+		if !strings.HasPrefix(fh.Path, "internal/service/w") || !strings.HasSuffix(fh.Path, ".go") {
+			t.Fatalf("corrupted X-Ray file hotspot path detected: %q", fh.Path)
+		}
+		rest := strings.TrimPrefix(fh.Path, "internal/service/")
+		idx := strings.Index(rest, "_mod_")
+		if idx <= 0 {
+			t.Fatalf("malformed X-Ray file hotspot path detected: %q", fh.Path)
+		}
+		if _, ok := validTags[rest[:idx]]; !ok {
+			t.Fatalf("unexpected/corrupted worker tag in X-Ray hotspot path: %q", fh.Path)
 		}
 	}
 }

@@ -1721,3 +1721,261 @@ func TestCLIDoctorGuardrailsAndTierRoutingDiagnostics(t *testing.T) {
 		t.Fatalf("human doctor output missing guardrails check:\n%s", stdout.String())
 	}
 }
+
+func TestCLIDoctorMalformedEnvSecretRefNeverLeaksRawSecrets(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	resetProxyGuardrailsState()
+	t.Cleanup(resetProxyGuardrailsState)
+	t.Setenv("DO_NOT_TRACK", "1")
+
+	const (
+		leakedSKSecret  = "sk-ant-real-secret-999"
+		leakedRawSecret = "my_raw_secret_xyz"
+		leakedMainKey   = "sk-ant-main-malformed-777"
+		leakedLinkKey   = "linked_raw_secret_888"
+	)
+
+	// 1. Cross-protocol route primary & fallback with malformed env: refs containing raw secrets.
+	cfgCross := Config{
+		ActiveProfile: "main",
+		Profiles: map[string]Profile{
+			"main": {
+				Name:            "main",
+				BaseURL:         "https://api.openai.com/v1/chat/completions",
+				Model:           "gpt-4o-mini",
+				APIKey:          "env:BABEL_DOCTOR_MALFORMED_MAIN",
+				UpstreamOpenAI:  "https://api.openai.com",
+				DisableThinking: true,
+				UpstreamRoutes: []UpstreamRoute{
+					{
+						ID:           "malformed-env-cross",
+						Name:         "MalformedEnvCross",
+						Protocol:     "anthropic",
+						ModelPattern: "claude-*",
+						Enabled:      true,
+						Primary: UpstreamRouteTarget{
+							URL:            "https://api.openai.com/v1",
+							APIKey:         "env:" + leakedSKSecret,
+							TargetProtocol: "openai",
+						},
+						Fallbacks: []UpstreamRouteTarget{
+							{
+								URL:            "https://generativelanguage.googleapis.com",
+								APIKey:         "env:TOKEN=" + leakedRawSecret,
+								ModelRewrite:   "gemini-2.5-flash",
+								TargetProtocol: "gemini",
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	t.Setenv("BABEL_DOCTOR_MALFORMED_MAIN", "sk-valid-main-key-never-echo")
+	if err := writeConfigFile(cfgCross); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, lang := range []string{"zh", "en"} {
+		t.Setenv("BABEL_LANG", lang)
+		for _, args := range [][]string{{"doctor"}, {"doctor", "-json"}} {
+			var stdout, stderr bytes.Buffer
+			code := runCLI(args, strings.NewReader(""), false, &stdout, &stderr)
+			if code != 1 {
+				t.Fatalf("lang=%s args=%v expected exit 1 for malformed env ref, got %d out=%s err=%s", lang, args, code, stdout.String(), stderr.String())
+			}
+			combined := stdout.String() + "\n" + stderr.String()
+			for _, forbidden := range []string{
+				leakedSKSecret,
+				"real-secret-999",
+				leakedRawSecret,
+				"TOKEN=",
+				"sk-valid-main-key-never-echo",
+			} {
+				if strings.Contains(combined, forbidden) {
+					t.Fatalf("P0-2 regression (lang=%s args=%v): doctor leaked %q in output:\n%s", lang, args, forbidden, combined)
+				}
+			}
+			if len(args) == 2 {
+				var rep doctorReport
+				if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+					t.Fatalf("decode doctor json: %v\nraw=%s", err, stdout.String())
+				}
+				checks := make(map[string]doctorCheck, len(rep.Checks))
+				for _, c := range rep.Checks {
+					checks[c.Name] = c
+				}
+				cr := checks["cross_protocol_routes"]
+				if cr.Status != "fail" || !strings.Contains(cr.Detail, "env:<invalid>") || cr.FixCmd != "babel route list" {
+					t.Fatalf("unexpected cross_protocol_routes check for malformed env ref: %+v", cr)
+				}
+			} else if !strings.Contains(combined, "env:<invalid>") {
+				t.Fatalf("lang=%s args=%v expected env:<invalid> placeholder in output:\n%s", lang, args, combined)
+			}
+		}
+	}
+
+	// 2. Same protection for primary profile credential and linked_profiles.
+	cfgCreds := Config{
+		ActiveProfile: "main",
+		Profiles: map[string]Profile{
+			"main": {
+				Name:            "main",
+				BaseURL:         "https://api.openai.com/v1/chat/completions",
+				Model:           "gpt-4o-mini",
+				APIKey:          "env:" + leakedMainKey,
+				AuditProfile:    "auditor",
+				UpstreamOpenAI:  "https://api.openai.com",
+				DisableThinking: true,
+			},
+			"auditor": {
+				Name:    "auditor",
+				BaseURL: "https://api.openai.com/v1/chat/completions",
+				Model:   "gpt-4o-mini",
+				APIKey:  "env:SECRET=" + leakedLinkKey,
+			},
+		},
+	}
+	if err := writeConfigFile(cfgCreds); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"doctor"}, {"doctor", "-json"}} {
+		var stdout, stderr bytes.Buffer
+		code := runCLI(args, strings.NewReader(""), false, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("args=%v expected exit 1 for malformed profile/linked env ref, got %d out=%s", args, code, stdout.String())
+		}
+		combined := stdout.String() + "\n" + stderr.String()
+		for _, forbidden := range []string{leakedMainKey, "main-malformed-777", leakedLinkKey, "SECRET="} {
+			if strings.Contains(combined, forbidden) {
+				t.Fatalf("args=%v leaked %q in credential/linked_profiles output:\n%s", args, forbidden, combined)
+			}
+		}
+		if len(args) == 2 {
+			var rep doctorReport
+			if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+				t.Fatalf("decode doctor json: %v\nraw=%s", err, stdout.String())
+			}
+			checks := make(map[string]doctorCheck, len(rep.Checks))
+			for _, c := range rep.Checks {
+				checks[c.Name] = c
+			}
+			if checks["credential"].Status != "fail" || !strings.Contains(checks["credential"].Summary, "env:<invalid>") {
+				t.Fatalf("unexpected credential check for malformed env ref: %+v", checks["credential"])
+			}
+			if checks["linked_profiles"].Status != "fail" || !strings.Contains(checks["linked_profiles"].Detail, "env:<invalid>") {
+				t.Fatalf("unexpected linked_profiles check for malformed env ref: %+v", checks["linked_profiles"])
+			}
+		} else if !strings.Contains(combined, "env:<invalid>") {
+			t.Fatalf("args=%v expected env:<invalid> placeholder in output:\n%s", args, combined)
+		}
+	}
+}
+
+func TestCLIDoctorGuardrailsExcludesCrossProtocolPrimaryFromSameOrigin(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	resetProxyGuardrailsState()
+	t.Cleanup(resetProxyGuardrailsState)
+	t.Setenv("DO_NOT_TRACK", "1")
+	t.Setenv("BABEL_LANG", "en")
+	t.Setenv("BABEL_DOCTOR_P22_KEY", "sk-doctor-p22-key")
+
+	// 1. fast_upstream_url ONLY matches an enabled cross-protocol route primary (anthropic -> openai).
+	// Runtime evaluateFastTierRouting skips cross-protocol primaries, so doctor MUST warn cross-origin.
+	cfgCrossOnly := Config{
+		ActiveProfile: "main",
+		Profiles: map[string]Profile{
+			"main": {
+				Name:              "main",
+				BaseURL:           "https://api.openai.com/v1/chat/completions",
+				Model:             "gpt-4o-mini",
+				APIKey:            "env:BABEL_DOCTOR_P22_KEY",
+				UpstreamAnthropic: "https://api.anthropic.com",
+				DisableThinking:   true,
+				UpstreamRoutes: []UpstreamRoute{
+					{
+						ID:           "anth-to-cross-relay",
+						Name:         "AnthToCrossRelay",
+						Protocol:     "anthropic",
+						ModelPattern: "claude-*",
+						Enabled:      true,
+						Primary: UpstreamRouteTarget{
+							URL:            "https://cross-only-relay.example.com/v1",
+							TargetProtocol: "openai",
+						},
+					},
+				},
+			},
+		},
+	}
+	if err := writeConfigFile(cfgCrossOnly); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := updateGuardrailAndTierConfig(nil, &tierRoutingConfigPatch{
+		Enabled:         boolPtr(true),
+		FastModel:       stringPtr("claude-haiku-4-5"),
+		FastUpstreamURL: stringPtr("https://cross-only-relay.example.com/v1/messages"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"doctor", "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected warn exit 0, got %d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+	var repCross doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &repCross); err != nil {
+		t.Fatalf("decode doctor json: %v\n%s", err, stdout.String())
+	}
+	checksCross := make(map[string]doctorCheck, len(repCross.Checks))
+	for _, c := range repCross.Checks {
+		checksCross[c.Name] = c
+	}
+	gc := checksCross["guardrails"]
+	if gc.Status != "warn" || !strings.Contains(gc.Summary, "cross-origin") {
+		t.Fatalf("P2-2 regression: expected guardrails cross-origin warn when fast_upstream_url only matches a cross-protocol primary, got %+v", gc)
+	}
+
+	// 2. Same-protocol route primary (explicit target_protocol == protocol or empty) MUST still count as same-origin.
+	cfgSameProto := cfgCrossOnly
+	pCopy := cfgSameProto.Profiles["main"]
+	pCopy.UpstreamRoutes = []UpstreamRoute{
+		{
+			ID:           "anth-same-relay",
+			Name:         "AnthSameRelay",
+			Protocol:     "anthropic",
+			ModelPattern: "claude-*",
+			Enabled:      true,
+			Primary: UpstreamRouteTarget{
+				URL:            "https://cross-only-relay.example.com/v1",
+				TargetProtocol: "anthropic",
+			},
+		},
+	}
+	cfgSameProto.Profiles = map[string]Profile{"main": pCopy}
+	if err := writeConfigFile(cfgSameProto); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"doctor", "-json"}, strings.NewReader(""), false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("expected pass exit 0 for same-protocol route primary, got %d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+	var repSame doctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &repSame); err != nil {
+		t.Fatalf("decode doctor json: %v\n%s", err, stdout.String())
+	}
+	checksSame := make(map[string]doctorCheck, len(repSame.Checks))
+	for _, c := range repSame.Checks {
+		checksSame[c.Name] = c
+	}
+	if checksSame["guardrails"].Status != "pass" {
+		t.Fatalf("expected guardrails pass when fast_upstream_url matches same-protocol route primary, got %+v", checksSame["guardrails"])
+	}
+}
