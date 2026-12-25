@@ -1791,6 +1791,8 @@ type serverStartOpts struct {
 	CompressToolResults  *bool
 	DefaultDomains       *string
 	ToolResultKeepRecent *int
+	StrategyPreset       string
+	Passthrough          bool
 	WatchPrewarm         bool
 }
 
@@ -1850,6 +1852,11 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 	if opts.ToolResultKeepRecent != nil && (*opts.ToolResultKeepRecent < 0 || *opts.ToolResultKeepRecent > 20) {
 		return "", nil, nil, fmt.Errorf("历史工具输出保留轮次须在 0 至 20 之间")
 	}
+	if cliPreset := strings.TrimSpace(opts.StrategyPreset); cliPreset != "" {
+		if err := validateStrategyPreset(cliPreset); err != nil {
+			return "", nil, nil, err
+		}
+	}
 
 	ln, actualAddr, err := bindAvailableListenerWithLAN(opts.PreferredAddr, opts.LANMode)
 	if err != nil {
@@ -1870,7 +1877,19 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 	activeProf := getActiveProfile(savedCfg, strings.TrimSpace(opts.DefaultProfile))
 	var startupPatches []sourcedValidatedPatch
 	var startupPreset string
-	if savedPreset := strings.TrimSpace(activeProf.StrategyPreset); savedPreset != "" {
+	if cliPreset := strings.TrimSpace(opts.StrategyPreset); cliPreset != "" {
+		if normalizeStrategyPreset(cliPreset) == StrategyPresetCustom {
+			startupPreset = StrategyPresetCustom
+		} else if norm, vPreset, hasPatch, pErr := resolveStrategyPresetPatchWithPrecedence(cliPreset); pErr != nil {
+			_ = ln.Close()
+			return "", nil, nil, pErr
+		} else {
+			startupPreset = norm
+			if hasPatch {
+				startupPatches = append(startupPatches, sourcedValidatedPatch{patch: vPreset, source: "preset:" + norm})
+			}
+		}
+	} else if savedPreset := strings.TrimSpace(activeProf.StrategyPreset); savedPreset != "" {
 		if normalizeStrategyPreset(savedPreset) == StrategyPresetCustom {
 			startupPreset = StrategyPresetCustom
 		} else if norm, vPreset, hasPatch, pErr := resolveStrategyPresetPatchWithPrecedence(savedPreset); pErr == nil {
@@ -1880,10 +1899,16 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 			}
 		}
 	}
-	if opts.DryRun != nil || opts.CompileBudget != nil || opts.AsyncWarmup != nil ||
+	var proxyModeOverride *string
+	if opts.Passthrough {
+		modeStr := "passthrough"
+		proxyModeOverride = &modeStr
+	}
+	if proxyModeOverride != nil || opts.DryRun != nil || opts.CompileBudget != nil || opts.AsyncWarmup != nil ||
 		opts.LocalFastPath != nil || opts.SkipCacheControl != nil || opts.CompressDeveloper != nil ||
 		opts.CompressToolResults != nil || opts.DefaultDomains != nil || opts.ToolResultKeepRecent != nil {
 		vCLI, err := validateProxyPolicyPatch(proxyPolicyPatch{
+			ProxyMode:            proxyModeOverride,
 			DryRun:               opts.DryRun,
 			CompileBudget:        opts.CompileBudget,
 			AsyncWarmup:          opts.AsyncWarmup,
@@ -1900,6 +1925,7 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 		}
 		startupPatches = append(startupPatches, sourcedValidatedPatch{patch: vCLI, source: "cli_flag"})
 	}
+	setServerRuntimeOverridesWithUpstreams(opts.DefaultProfile, opts.UpstreamURL, opts.UpstreamOpenAI, opts.UpstreamAnthropic, opts.UpstreamGemini, opts.DisableThinking, opts.ReasoningEffort)
 	if len(startupPatches) > 0 || startupPreset != "" {
 		publishProxyPolicyAtomically(startupPreset, startupPatches...)
 	} else {
@@ -1960,7 +1986,6 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 		}
 	}
 
-	setServerRuntimeOverridesWithUpstreams(opts.DefaultProfile, opts.UpstreamURL, opts.UpstreamOpenAI, opts.UpstreamAnthropic, opts.UpstreamGemini, opts.DisableThinking, opts.ReasoningEffort)
 	proxyTerminalLogEnabled.Store(!opts.Quiet)
 	prevLogRedactAsync := logRedactAsync.Load()
 	startAsyncLogRedaction()
@@ -1970,7 +1995,7 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	var stopPrewarmWatcher func()
-	if opts.WatchPrewarm || isWatchPrewarmEnabledByEnv() {
+	if !opts.Ephemeral && (opts.WatchPrewarm || isWatchPrewarmEnabledByEnv()) {
 		stopPrewarmWatcher = startWorkspacePrewarmWatcher(baseCtx, "", strings.TrimSpace(opts.DefaultProfile), 0)
 	}
 	var activeReqWG sync.WaitGroup

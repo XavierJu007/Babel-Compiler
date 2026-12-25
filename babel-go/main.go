@@ -2402,6 +2402,8 @@ func runCLIServe(args []string, stdout, stderr io.Writer) int {
 			CompressToolResults:  compressToolsPtr,
 			DefaultDomains:       domainsPtr,
 			ToolResultKeepRecent: toolKeepPtr,
+			StrategyPreset:       preset,
+			Passthrough:          *passthroughFlag,
 			WatchPrewarm:         *watchPrewarmFlag,
 		},
 		passthrough: *passthroughFlag,
@@ -2448,15 +2450,18 @@ func executeCLIServePlan(plan cliServePlan, stdout, stderr io.Writer) error {
 	if !plan.passthrough && strings.TrimSpace(plan.preset) == "" {
 		return startServerWithOptions(plan.opts)
 	}
-	actualAddr, shutdown, errCh, err := startEmbeddedProxyServer(plan.opts)
+	opts := plan.opts
+	if strings.TrimSpace(opts.StrategyPreset) == "" {
+		opts.StrategyPreset = plan.preset
+	}
+	if plan.passthrough {
+		opts.Passthrough = true
+	}
+	actualAddr, shutdown, errCh, err := startEmbeddedProxyServer(opts)
 	if err != nil {
 		return err
 	}
 	defer shutdown()
-
-	if err := applyServeRuntimePolicy(plan.preset, plan.passthrough); err != nil {
-		return err
-	}
 
 	manualStopCh := make(chan struct{})
 	var manualOnce sync.Once

@@ -494,6 +494,9 @@ func classifyWhitelistedCommandTokens(tokens []string, pipeSuffix, cwd string) (
 			}
 			return buildCommandTarget(CmdKindTest, tokens, pipeSuffix, cwd)
 		case "vet":
+			if !validateGoVetFlags(tokens[2:]) {
+				return CommandTarget{}, false
+			}
 			return buildCommandTarget(CmdKindLint, tokens, pipeSuffix, cwd)
 		default:
 			return CommandTarget{}, false
@@ -709,22 +712,72 @@ func classifyGitCommand(tokens []string, pipeSuffix, cwd string) (CommandTarget,
 	}
 }
 
+// parseGoFlag normalizes Go flag syntax (`-flag`, `--flag`, `-flag=val`, `--flag=val`)
+// into its dash-stripped flag name and optional inline value.
+func parseGoFlag(arg string) (name string, val string, hasVal bool, isFlag bool) {
+	if !strings.HasPrefix(arg, "-") || arg == "-" || arg == "--" {
+		return "", "", false, false
+	}
+	s := strings.TrimPrefix(arg, "-")
+	s = strings.TrimPrefix(s, "-")
+	if s == "" || strings.HasPrefix(s, "-") {
+		return "", "", false, false
+	}
+	if eq := strings.IndexByte(s, '='); eq >= 0 {
+		return s[:eq], s[eq+1:], true, true
+	}
+	return s, "", false, true
+}
+
 func validateGoTestFlags(args []string) bool {
-	for _, a := range args {
-		switch {
-		case a == "-c", a == "-o", a == "-cpuprofile", a == "-memprofile",
-			a == "-blockprofile", a == "-mutexprofile", a == "-trace",
-			a == "-coverprofile", a == "-outputdir":
+	for i := 0; i < len(args); i++ {
+		name, val, hasVal, isFlag := parseGoFlag(args[i])
+		if !isFlag {
+			continue
+		}
+		baseName := strings.TrimPrefix(name, "test.")
+		switch baseName {
+		case "c", "o", "cpuprofile", "memprofile", "blockprofile", "mutexprofile",
+			"trace", "coverprofile", "outputdir", "exec", "toolexec":
 			return false
-		case strings.HasPrefix(a, "-o="),
-			strings.HasPrefix(a, "-cpuprofile="),
-			strings.HasPrefix(a, "-memprofile="),
-			strings.HasPrefix(a, "-blockprofile="),
-			strings.HasPrefix(a, "-mutexprofile="),
-			strings.HasPrefix(a, "-trace="),
-			strings.HasPrefix(a, "-coverprofile="),
-			strings.HasPrefix(a, "-outputdir="):
+		case "mod":
+			modVal := val
+			if !hasVal {
+				if i+1 >= len(args) {
+					return false
+				}
+				i++
+				modVal = args[i]
+			}
+			if strings.TrimSpace(modVal) != "readonly" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validateGoVetFlags(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		name, val, hasVal, isFlag := parseGoFlag(args[i])
+		if !isFlag {
+			continue
+		}
+		switch name {
+		case "vettool", "toolexec":
 			return false
+		case "mod":
+			modVal := val
+			if !hasVal {
+				if i+1 >= len(args) {
+					return false
+				}
+				i++
+				modVal = args[i]
+			}
+			if strings.TrimSpace(modVal) != "readonly" {
+				return false
+			}
 		}
 	}
 	return true
@@ -838,13 +891,28 @@ func validateESLintFlags(args []string) bool {
 
 func validateTSCNoEmitFlags(args []string) bool {
 	hasNoEmit := false
-	for _, a := range args {
+	for i := 0; i < len(args); i++ {
+		low := strings.ToLower(args[i])
 		switch {
-		case a == "--noEmit":
+		case low == "--noemit":
+			if i+1 < len(args) {
+				nextLow := strings.ToLower(strings.TrimSpace(args[i+1]))
+				if nextLow == "false" || nextLow == "0" {
+					return false
+				}
+				if nextLow == "true" {
+					i++
+				}
+			}
 			hasNoEmit = true
-		case a == "--noEmit=true":
+		case strings.HasPrefix(low, "--noemit="):
+			val := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(low, "--noemit=")))
+			if val != "true" {
+				return false
+			}
 			hasNoEmit = true
-		case a == "-b", a == "--build", a == "--emitDeclarationOnly", a == "-w", a == "--watch":
+		case low == "-b", low == "--build", low == "--emitdeclarationonly", strings.HasPrefix(low, "--emitdeclarationonly="),
+			low == "-w", low == "--watch", strings.HasPrefix(low, "--watch="):
 			return false
 		}
 	}
