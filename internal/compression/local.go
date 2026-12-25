@@ -2498,20 +2498,34 @@ func visitSchemaChildren(node map[string]any, stopOnFirst bool, visit func(child
 // hasPrunableJSONSchema checks without mutation whether any subtree up to
 // maxSchemaTraversalDepth contains prunable schema boilerplate.
 func hasPrunableJSONSchema(schema map[string]any) bool {
-	return hasPrunableJSONSchemaNodeWithOptions(schema, "", 0, false)
+	return hasPrunableJSONSchemaNodeWithStrict(schema, "", 0, false, false)
 }
 
 func hasPrunableJSONSchemaWithOptions(schema map[string]any, compactDescs bool) bool {
-	return hasPrunableJSONSchemaNodeWithOptions(schema, "", 0, compactDescs)
+	return hasPrunableJSONSchemaNodeWithStrict(schema, "", 0, compactDescs, false)
+}
+
+// HasPrunableJSONSchemaWithStrict reports whether schema contains prunable
+// zero-semantics boilerplate keys, preserving "required": [] when strict is
+// true (or when any ancestor/node sets "strict": true).
+func HasPrunableJSONSchemaWithStrict(schema map[string]any, compactDescs, strict bool) bool {
+	return hasPrunableJSONSchemaNodeWithStrict(schema, "", 0, compactDescs, strict)
 }
 
 func hasPrunableJSONSchemaNode(node map[string]any, propKey string, depth int) bool {
-	return hasPrunableJSONSchemaNodeWithOptions(node, propKey, depth, false)
+	return hasPrunableJSONSchemaNodeWithStrict(node, propKey, depth, false, false)
 }
 
 func hasPrunableJSONSchemaNodeWithOptions(node map[string]any, propKey string, depth int, compactDescs bool) bool {
+	return hasPrunableJSONSchemaNodeWithStrict(node, propKey, depth, compactDescs, false)
+}
+
+func hasPrunableJSONSchemaNodeWithStrict(node map[string]any, propKey string, depth int, compactDescs, strict bool) bool {
 	if node == nil || depth > maxSchemaTraversalDepth {
 		return false
+	}
+	if isStrict, ok := node["strict"].(bool); ok && isStrict {
+		strict = true
 	}
 	if desc, ok := node["description"].(string); ok {
 		if strings.TrimSpace(desc) == "" {
@@ -2532,8 +2546,10 @@ func hasPrunableJSONSchemaNodeWithOptions(node map[string]any, propKey string, d
 	if format, ok := node["format"].(string); ok && strings.TrimSpace(format) == "" {
 		return true
 	}
-	if reqs, ok := node["required"].([]any); ok && len(reqs) == 0 {
-		return true
+	if !strict {
+		if reqs, ok := node["required"].([]any); ok && len(reqs) == 0 {
+			return true
+		}
 	}
 	if allOf, ok := node["allOf"].([]any); ok && len(allOf) == 0 {
 		return true
@@ -2557,7 +2573,7 @@ func hasPrunableJSONSchemaNodeWithOptions(node map[string]any, propKey string, d
 		return true
 	}
 	return visitSchemaChildren(node, true, func(child map[string]any, key string) bool {
-		return hasPrunableJSONSchemaNodeWithOptions(child, key, depth+1, compactDescs)
+		return hasPrunableJSONSchemaNodeWithStrict(child, key, depth+1, compactDescs, strict)
 	})
 }
 
@@ -2566,22 +2582,37 @@ func hasPrunableJSONSchemaNodeWithOptions(node map[string]any, propKey string, d
 // false-default flags like deprecated/readOnly/writeOnly/uniqueItems/nullable/exclusive*,
 // zero-default minLength/minItems/minProperties, empty $defs/definitions/patternProperties/
 // dependentSchemas/dependencies maps, and empty $comment) while preserving $schema
-// dialect URIs, additionalProperties booleans, and non-empty $comment guidance.
+// dialect URIs, additionalProperties booleans, non-empty $comment guidance, and
+// "required": [] under strict mode ("strict": true).
 func compactJSONSchemaLossless(schema map[string]any) bool {
-	return compactJSONSchemaNodeWithOptions(schema, "", 0, false)
+	return compactJSONSchemaNodeWithStrict(schema, "", 0, false, false)
 }
 
 func compactJSONSchemaLosslessWithOptions(schema map[string]any, compactDescs bool) bool {
-	return compactJSONSchemaNodeWithOptions(schema, "", 0, compactDescs)
+	return compactJSONSchemaNodeWithStrict(schema, "", 0, compactDescs, false)
+}
+
+// CompactJSONSchemaLosslessWithStrict prunes zero-semantics schema boilerplate in place
+// while preserving "required": [] whenever strict is true (or when any ancestor/node sets
+// "strict": true).
+func CompactJSONSchemaLosslessWithStrict(schema map[string]any, compactDescs, strict bool) bool {
+	return compactJSONSchemaNodeWithStrict(schema, "", 0, compactDescs, strict)
 }
 
 func compactJSONSchemaNode(node map[string]any, propKey string, depth int) bool {
-	return compactJSONSchemaNodeWithOptions(node, propKey, depth, false)
+	return compactJSONSchemaNodeWithStrict(node, propKey, depth, false, false)
 }
 
 func compactJSONSchemaNodeWithOptions(node map[string]any, propKey string, depth int, compactDescs bool) bool {
+	return compactJSONSchemaNodeWithStrict(node, propKey, depth, compactDescs, false)
+}
+
+func compactJSONSchemaNodeWithStrict(node map[string]any, propKey string, depth int, compactDescs, strict bool) bool {
 	if node == nil || depth > maxSchemaTraversalDepth {
 		return false
+	}
+	if isStrict, ok := node["strict"].(bool); ok && isStrict {
+		strict = true
 	}
 	mutated := false
 	if desc, ok := node["description"].(string); ok {
@@ -2607,9 +2638,11 @@ func compactJSONSchemaNodeWithOptions(node map[string]any, propKey string, depth
 		delete(node, "format")
 		mutated = true
 	}
-	if reqs, ok := node["required"].([]any); ok && len(reqs) == 0 {
-		delete(node, "required")
-		mutated = true
+	if !strict {
+		if reqs, ok := node["required"].([]any); ok && len(reqs) == 0 {
+			delete(node, "required")
+			mutated = true
+		}
 	}
 	if allOf, ok := node["allOf"].([]any); ok && len(allOf) == 0 {
 		delete(node, "allOf")
@@ -2638,7 +2671,7 @@ func compactJSONSchemaNodeWithOptions(node map[string]any, propKey string, depth
 		mutated = true
 	}
 	if visitSchemaChildren(node, false, func(child map[string]any, key string) bool {
-		return compactJSONSchemaNodeWithOptions(child, key, depth+1, compactDescs)
+		return compactJSONSchemaNodeWithStrict(child, key, depth+1, compactDescs, strict)
 	}) {
 		mutated = true
 	}

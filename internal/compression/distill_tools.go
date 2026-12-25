@@ -1627,6 +1627,27 @@ func distillTestRunnerLines(lines []string) ([]string, int) {
 				continue
 			}
 		}
+		if isGenericPassResultLine(cur[i]) {
+			j := i + 1
+			for j < len(cur) && isGenericPassResultLine(cur[j]) {
+				j++
+			}
+			if j-i >= 4 {
+				if out == nil {
+					out = make([]string, 0, len(cur))
+					out = append(out, cur[:i]...)
+				}
+				out = append(out, cur[i], fmt.Sprintf("... [folded %d passing lines (%d total)] ...", j-i-2, j-i), cur[j-1])
+				totalFolded += j - i - 2
+				i = j
+				continue
+			}
+			if out != nil {
+				out = append(out, cur[i:j]...)
+			}
+			i = j
+			continue
+		}
 		if out != nil {
 			out = append(out, cur[i])
 		}
@@ -1636,6 +1657,22 @@ func distillTestRunnerLines(lines []string) ([]string, int) {
 		return cur, totalFolded
 	}
 	return out, totalFolded
+}
+
+func isGenericPassResultLine(line string) bool {
+	t := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+	if !strings.HasPrefix(t, "PASS ") || len(t) <= len("PASS ") {
+		return false
+	}
+	if hasFoldStopPrefixCI(t) {
+		return false
+	}
+	upper := strings.ToUpper(t)
+	return !strings.Contains(upper, "FAIL") &&
+		!strings.Contains(upper, "ERROR") &&
+		!strings.Contains(upper, "WARN") &&
+		!strings.Contains(upper, "PANIC") &&
+		!strings.Contains(upper, "FATAL")
 }
 
 func isMarkdownTablePipeRow(line string) bool {
@@ -2221,6 +2258,13 @@ func parseFlatGrepMatchLine(raw string) (file, lineNo, body string, isCompilerLi
 		strings.HasPrefix(trimmedBody, "cannot use ") || strings.HasPrefix(trimmedBody, "undefined: ") {
 		isCompilerLike = true
 	}
+	if !isCompilerLike {
+		if _, _, _, _, _, okGL := parseGolangciLintLine(line); okGL {
+			isCompilerLike = true
+		} else if _, isFmtB, okRuff := parseRuffHeaderLine(line); okRuff && !isFmtB {
+			isCompilerLike = true
+		}
+	}
 	return file, lineNo, body, isCompilerLike, true
 }
 
@@ -2791,7 +2835,429 @@ func distillCompilerBlocksLines(lines []string) ([]string, int) {
 	if eslintOut != nil {
 		cur = eslintOut
 	}
+
+	// Stage 3: Ruff multi-line diagnostic blocks (file:line:col: RULE msg + code frame / = help:).
+	var ruffFolded int
+	cur, ruffFolded = foldRuffCheckBlocks(cur)
+	folded += ruffFolded
+
+	// Stage 4: Biome check multi-line diagnostic blocks (file:line:col lint/... ━━━ + code frame / fix diff).
+	var biomeFolded int
+	cur, biomeFolded = foldBiomeCheckBlocks(cur)
+	folded += biomeFolded
+
 	return cur, folded
+}
+
+func isRuffRuleCode(tok string) bool {
+	if tok == "invalid-syntax" || tok == "syntax-error" {
+		return true
+	}
+	if len(tok) < 4 || len(tok) > 10 {
+		return false
+	}
+	i := 0
+	for i < len(tok) && tok[i] >= 'A' && tok[i] <= 'Z' {
+		i++
+	}
+	if i == 0 || i > 6 {
+		return false
+	}
+	digits := len(tok) - i
+	if digits < 3 || digits > 4 {
+		return false
+	}
+	return isAllASCIIDigits(tok[i:])
+}
+
+func parseRuffHeaderLine(line string) (ruleCode string, isFormatB bool, ok bool) {
+	t := strings.TrimSuffix(line, "\r")
+	if t == "" || t[0] == ' ' || t[0] == '\t' {
+		return "", false, false
+	}
+	// Format A: path/file.py:12:8: F401 [*] `os` imported but unused
+	if _, _, code, msg, okDiag := parseCompilerDiagLine(t); okDiag && code == "" && msg != "" {
+		tok := msg
+		if sp := strings.IndexByte(tok, ' '); sp > 0 {
+			tok = tok[:sp]
+		}
+		if isRuffRuleCode(tok) && len(msg) > len(tok)+1 {
+			return tok, false, true
+		}
+	}
+	// Format B (Ruff 0.10+): F401 [*] `os` imported but unused  (next line: " --> file.py:12:8")
+	if sp := strings.IndexByte(t, ' '); sp >= 4 && sp <= 14 {
+		tok := t[:sp]
+		if isRuffRuleCode(tok) && strings.TrimSpace(t[sp+1:]) != "" {
+			return tok, true, true
+		}
+	}
+	return "", false, false
+}
+
+func isRuffArrowLocationLine(line string) bool {
+	t := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+	for _, pfx := range [...]string{"--> ", "┌─> ", "┌─ "} {
+		if strings.HasPrefix(t, pfx) {
+			loc := strings.TrimSpace(t[len(pfx):])
+			return strings.Contains(loc, ":")
+		}
+	}
+	return false
+}
+
+func isRuffSnippetOrHelpLine(line string) (isHelp bool, ok bool) {
+	t := strings.TrimSuffix(line, "\r")
+	trimmed := strings.TrimSpace(t)
+	if trimmed == "" {
+		return false, false
+	}
+	if strings.HasPrefix(trimmed, "= help:") || strings.HasPrefix(trimmed, "help:") {
+		return true, true
+	}
+	if strings.HasPrefix(trimmed, "= note:") || strings.HasPrefix(trimmed, "note:") || strings.HasPrefix(trimmed, "info:") {
+		return false, true
+	}
+	if trimmed == "|" || trimmed == "│" ||
+		strings.HasPrefix(trimmed, "| ") || strings.HasPrefix(trimmed, "│ ") ||
+		strings.HasPrefix(trimmed, "┌─") || strings.HasPrefix(trimmed, "╰─") ||
+		strings.HasPrefix(trimmed, "└─") || strings.HasPrefix(trimmed, "├─") {
+		return false, true
+	}
+	// Numbered source snippet line: "12 | import os" or "  12 │ import os"
+	i := 0
+	for i < len(trimmed) && trimmed[i] >= '0' && trimmed[i] <= '9' {
+		i++
+	}
+	if i > 0 && i < len(trimmed) {
+		afterNum := trimmed[i:]
+		if afterNum == " |" || afterNum == " │" || strings.HasPrefix(afterNum, " | ") || strings.HasPrefix(afterNum, " │ ") {
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func foldRuffCheckBlocks(lines []string) ([]string, int) {
+	type ruffBlock struct {
+		startIdx      int
+		headerEndIdx  int
+		endIdx        int
+		ruleCode      string
+		helpLine      string
+		foldableLines int
+	}
+	var blocks []ruffBlock
+	totalFoldable := 0
+
+	for i := 0; i < len(lines); {
+		rule, isFmtB, ok := parseRuffHeaderLine(lines[i])
+		if !ok {
+			i++
+			continue
+		}
+		headerEnd := i + 1
+		if isFmtB {
+			if headerEnd >= len(lines) || !isRuffArrowLocationLine(lines[headerEnd]) {
+				i++
+				continue
+			}
+			headerEnd++
+		}
+		j := headerEnd
+		helpLine := ""
+		for j < len(lines) {
+			isHelp, okFrame := isRuffSnippetOrHelpLine(lines[j])
+			if !okFrame {
+				break
+			}
+			if isHelp && helpLine == "" {
+				helpLine = lines[j]
+			}
+			j++
+		}
+		frameLen := j - headerEnd
+		if frameLen < 2 {
+			i++
+			continue
+		}
+		blocks = append(blocks, ruffBlock{
+			startIdx:      i,
+			headerEndIdx:  headerEnd,
+			endIdx:        j,
+			ruleCode:      rule,
+			helpLine:      helpLine,
+			foldableLines: frameLen,
+		})
+		totalFoldable += frameLen
+		i = j
+	}
+	if len(blocks) < 3 || totalFoldable < 4 {
+		return lines, 0
+	}
+
+	out := make([]string, 0, len(lines))
+	folded := 0
+	seenRule := make(map[string]bool, len(blocks))
+	bCursor := 0
+	lastBlockEnd := blocks[len(blocks)-1].endIdx
+	emittedSummary := false
+
+	for i := 0; i < len(lines); {
+		for bCursor < len(blocks) && blocks[bCursor].startIdx < i {
+			bCursor++
+		}
+		if bCursor < len(blocks) && blocks[bCursor].startIdx == i {
+			blk := blocks[bCursor]
+			out = append(out, lines[blk.startIdx:blk.headerEndIdx]...)
+			keptHelp := 0
+			if !seenRule[blk.ruleCode] {
+				seenRule[blk.ruleCode] = true
+				if blk.helpLine != "" {
+					out = append(out, blk.helpLine)
+					keptHelp = 1
+				}
+			}
+			folded += blk.foldableLines - keptHelp
+			i = blk.endIdx
+			bCursor++
+			// Collapse single blank separator line between consecutive folded Ruff blocks.
+			if i < len(lines) && strings.TrimSpace(lines[i]) == "" && bCursor < len(blocks) && blocks[bCursor].startIdx == i+1 {
+				folded++
+				i++
+			}
+			if i >= lastBlockEnd && !emittedSummary {
+				out = append(out, fmt.Sprintf("... [Babel folded %d Ruff code-frame/help lines across %d diagnostics] ...", folded, len(blocks)))
+				emittedSummary = true
+			}
+			continue
+		}
+		out = append(out, lines[i])
+		i++
+	}
+	if folded == 0 {
+		return lines, 0
+	}
+	return out, folded
+}
+
+func isBiomeRuleName(tok string) bool {
+	if strings.HasPrefix(tok, "lint/") || strings.HasPrefix(tok, "assist/") || strings.HasPrefix(tok, "suppressions/") || strings.HasPrefix(tok, "internalError/") {
+		return len(tok) > 5
+	}
+	switch tok {
+	case "format", "parse", "organizeImports":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseBiomeHeaderLine(line string) (compactHeader, rule string, hasBar bool, ok bool) {
+	t := strings.TrimSuffix(line, "\r")
+	if t == "" || t[0] == ' ' || t[0] == '\t' {
+		return "", "", false, false
+	}
+	sp := strings.IndexByte(t, ' ')
+	if sp <= 3 {
+		return "", "", false, false
+	}
+	loc := t[:sp]
+	rest := strings.TrimSpace(t[sp+1:])
+	if rest == "" {
+		return "", "", false, false
+	}
+	// Verify loc is <file>:<line>:<col> (with optional Windows drive letter).
+	searchFrom := 0
+	if hasWindowsDrivePrefix(loc) {
+		searchFrom = 2
+	}
+	lastColon := strings.LastIndexByte(loc, ':')
+	if lastColon <= searchFrom {
+		return "", "", false, false
+	}
+	col := loc[lastColon+1:]
+	if !isAllASCIIDigits(col) {
+		return "", "", false, false
+	}
+	prevColon := strings.LastIndexByte(loc[:lastColon], ':')
+	if prevColon <= searchFrom {
+		return "", "", false, false
+	}
+	ln := loc[prevColon+1 : lastColon]
+	if !isAllASCIIDigits(ln) {
+		return "", "", false, false
+	}
+	file := loc[:prevColon]
+	if !strings.ContainsAny(file, "./\\") {
+		return "", "", false, false
+	}
+	fields := strings.Fields(rest)
+	if len(fields) == 0 || !isBiomeRuleName(fields[0]) {
+		return "", "", false, false
+	}
+	rule = fields[0]
+	compactHeader = loc + " " + rule
+	for _, f := range fields[1:] {
+		if f == "FIXABLE" || f == "INTERNAL" {
+			compactHeader += " " + f
+		} else if strings.Contains(f, "━") || strings.Contains(f, "─") {
+			hasBar = true
+		}
+	}
+	return compactHeader, rule, hasBar, true
+}
+
+func isBiomeSummaryBoundaryLine(line string) bool {
+	t := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+	if t == "" {
+		return false
+	}
+	return strings.HasPrefix(t, "Checked ") ||
+		strings.HasPrefix(t, "Found ") ||
+		strings.HasPrefix(t, "The number of diagnostics") ||
+		strings.HasPrefix(t, "... [Babel folded ")
+}
+
+func foldBiomeCheckBlocks(lines []string) ([]string, int) {
+	type biomeBlock struct {
+		startIdx      int
+		endIdx        int
+		compactHeader string
+		rule          string
+		msgLines      []string
+		infoLine      string
+		foldableLines int
+	}
+	var blocks []biomeBlock
+	totalFoldable := 0
+
+	for i := 0; i < len(lines); {
+		compactHdr, rule, hasBar, ok := parseBiomeHeaderLine(lines[i])
+		if !ok {
+			i++
+			continue
+		}
+		j := i + 1
+		var msgLines []string
+		infoLine := ""
+		hasFrameOrFix := false
+		for j < len(lines) {
+			if _, _, _, isNextHdr := parseBiomeHeaderLine(lines[j]); isNextHdr {
+				break
+			}
+			if isBiomeSummaryBoundaryLine(lines[j]) {
+				break
+			}
+			raw := strings.TrimSuffix(lines[j], "\r")
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" {
+				j++
+				continue
+			}
+			// Stop at unindented non-Biome lines.
+			if raw[0] != ' ' && raw[0] != '\t' {
+				break
+			}
+			if strings.HasPrefix(trimmed, "× ") || strings.HasPrefix(trimmed, "! ") || strings.HasPrefix(trimmed, "✖ ") {
+				msgLines = append(msgLines, lines[j])
+			} else if strings.HasPrefix(trimmed, "i ") || strings.HasPrefix(trimmed, "ℹ ") {
+				if strings.HasPrefix(trimmed, "i Safe fix:") || strings.HasPrefix(trimmed, "i Unsafe fix:") ||
+					strings.HasPrefix(trimmed, "ℹ Safe fix:") || strings.HasPrefix(trimmed, "ℹ Unsafe fix:") {
+					hasFrameOrFix = true
+				} else if infoLine == "" {
+					infoLine = lines[j]
+				} else {
+					hasFrameOrFix = true
+				}
+			} else if strings.Contains(trimmed, "│") || strings.Contains(trimmed, "|") || strings.HasPrefix(trimmed, ">") {
+				hasFrameOrFix = true
+			}
+			j++
+		}
+		// Trim trailing blank lines from this block unless followed by another Biome block.
+		blockEnd := j
+		for blockEnd > i+1 && strings.TrimSpace(lines[blockEnd-1]) == "" {
+			blockEnd--
+		}
+		bodyLines := blockEnd - (i + 1)
+		if !hasFrameOrFix && !hasBar {
+			i = j
+			continue
+		}
+		foldable := bodyLines - len(msgLines)
+		if foldable < 0 {
+			foldable = 0
+		}
+		if hasBar && foldable == 0 {
+			foldable = 1
+		}
+		if foldable > 0 {
+			blocks = append(blocks, biomeBlock{
+				startIdx:      i,
+				endIdx:        blockEnd,
+				compactHeader: compactHdr,
+				rule:          rule,
+				msgLines:      msgLines,
+				infoLine:      infoLine,
+				foldableLines: foldable,
+			})
+			totalFoldable += foldable
+		}
+		i = blockEnd
+	}
+	if len(blocks) < 2 || totalFoldable < 4 {
+		return lines, 0
+	}
+
+	out := make([]string, 0, len(lines))
+	folded := 0
+	seenRule := make(map[string]bool, len(blocks))
+	bCursor := 0
+	lastBlockEnd := blocks[len(blocks)-1].endIdx
+	emittedSummary := false
+
+	for i := 0; i < len(lines); {
+		for bCursor < len(blocks) && blocks[bCursor].startIdx < i {
+			bCursor++
+		}
+		if bCursor < len(blocks) && blocks[bCursor].startIdx == i {
+			blk := blocks[bCursor]
+			out = append(out, blk.compactHeader)
+			out = append(out, blk.msgLines...)
+			keptInfo := 0
+			if !seenRule[blk.rule] {
+				seenRule[blk.rule] = true
+				if blk.infoLine != "" {
+					out = append(out, blk.infoLine)
+					keptInfo = 1
+				}
+			}
+			fCount := blk.foldableLines - keptInfo
+			if fCount < 0 {
+				fCount = 0
+			}
+			folded += fCount
+			i = blk.endIdx
+			bCursor++
+			// Collapse blank lines between consecutive folded Biome blocks.
+			for i < len(lines) && strings.TrimSpace(lines[i]) == "" && bCursor < len(blocks) && blocks[bCursor].startIdx > i {
+				folded++
+				i++
+			}
+			if i >= lastBlockEnd && !emittedSummary {
+				out = append(out, fmt.Sprintf("... [Babel folded %d Biome code-frame/explanation lines across %d diagnostics] ...", folded, len(blocks)))
+				emittedSummary = true
+			}
+			continue
+		}
+		out = append(out, lines[i])
+		i++
+	}
+	if folded == 0 {
+		return lines, 0
+	}
+	return out, folded
 }
 
 func looksLikeMultiPkgTestSummary(cleaned string) bool {
@@ -2890,6 +3356,184 @@ func parseBuildKitStepLine(line string) (stepID string, kind uint8, ok bool) {
 	return stepID, 4, true
 }
 
+func parseBuildKitTimedBodyLine(line string) (stepID, sec, body string, ok bool) {
+	t := strings.TrimSuffix(line, "\r")
+	if len(t) < 8 || t[0] != '#' {
+		return "", "", "", false
+	}
+	i := 1
+	for i < len(t) && i <= 6 && t[i] >= '0' && t[i] <= '9' {
+		i++
+	}
+	if i == 1 || i >= len(t) || t[i] != ' ' {
+		return "", "", "", false
+	}
+	stepID = t[1:i]
+	j := i + 1
+	for j < len(t) && t[j] == ' ' {
+		j++
+	}
+	secStart := j
+	dotIdx := -1
+	for j < len(t) && t[j] != ' ' {
+		c := t[j]
+		if c == '.' {
+			if dotIdx >= 0 {
+				return "", "", "", false
+			}
+			dotIdx = j
+		} else if c < '0' || c > '9' {
+			return "", "", "", false
+		}
+		j++
+	}
+	if dotIdx <= secStart || dotIdx >= j-1 || j >= len(t) {
+		return "", "", "", false
+	}
+	sec = t[secStart:j]
+	body = strings.TrimSpace(t[j:])
+	if body == "" {
+		return "", "", "", false
+	}
+	return stepID, sec, body, true
+}
+
+func isBuildKitErrorOrSummaryBody(body string) bool {
+	t := strings.TrimSpace(body)
+	if t == "" {
+		return false
+	}
+	lower := strings.ToLower(t)
+	// Preserve npm ERR!/error, apt E:, dpkg error, exit codes, fatal/panic/fail, and summaries.
+	// Note: npm warn / npm WARN deprecation spam is explicitly foldable inside BuildKit RUN bodies.
+	isNpmWarn := strings.HasPrefix(lower, "npm warn ")
+	if !isNpmWarn && hasFoldStopPrefixCI(t) {
+		return true
+	}
+	if strings.HasPrefix(t, "E: ") ||
+		strings.HasPrefix(t, "ERR!") ||
+		strings.HasPrefix(t, "ERR_PNPM_") ||
+		strings.HasPrefix(lower, "npm err") ||
+		strings.HasPrefix(lower, "npm error") ||
+		strings.HasPrefix(t, "FAIL ") ||
+		strings.HasPrefix(t, "--- FAIL:") ||
+		strings.HasPrefix(t, "Traceback (") ||
+		strings.Contains(t, " ERROR:") ||
+		strings.Contains(lower, ": error:") ||
+		strings.Contains(lower, "error[") ||
+		strings.Contains(lower, "dpkg: error") ||
+		strings.Contains(lower, "exit code") ||
+		strings.Contains(lower, "exit status") ||
+		strings.Contains(lower, "did not complete successfully") ||
+		strings.Contains(lower, "failed to ") ||
+		strings.Contains(lower, "build failed") ||
+		strings.Contains(lower, "fatal:") ||
+		strings.Contains(lower, "panic:") ||
+		strings.Contains(lower, "permission denied") ||
+		strings.Contains(lower, "no such file or directory") ||
+		strings.Contains(lower, "command not found") {
+		return true
+	}
+	// Preserve final step summary lines.
+	if (strings.HasPrefix(t, "added ") && strings.Contains(lower, " package")) ||
+		strings.HasPrefix(t, "Successfully installed") ||
+		strings.HasPrefix(t, "Successfully built") ||
+		strings.HasPrefix(t, "Done in ") ||
+		strings.HasPrefix(t, "Finished ") ||
+		strings.Contains(t, " upgraded, ") ||
+		strings.Contains(t, " newly installed") ||
+		isUVSummaryLine(t) {
+		return true
+	}
+	return false
+}
+
+func isAptGetHitIgnLine(t string) bool {
+	for _, pfx := range [...]string{"Get:", "Hit:", "Ign:"} {
+		if strings.HasPrefix(t, pfx) && len(t) > len(pfx) && t[len(pfx)] >= '0' && t[len(pfx)] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+func isAlpineApkProgressLine(t string) bool {
+	if strings.HasPrefix(t, "fetch http://") || strings.HasPrefix(t, "fetch https://") {
+		return true
+	}
+	if len(t) >= 8 && t[0] == '(' {
+		slash := strings.IndexByte(t, '/')
+		closeP := strings.IndexByte(t, ')')
+		if slash > 1 && closeP > slash+1 && closeP+2 < len(t) &&
+			isAllASCIIDigits(t[1:slash]) && isAllASCIIDigits(t[slash+1:closeP]) && t[closeP+1] == ' ' {
+			rest := t[closeP+2:]
+			return strings.HasPrefix(rest, "Installing ") || strings.HasPrefix(rest, "Upgrading ") || strings.HasPrefix(rest, "Purging ")
+		}
+	}
+	return false
+}
+
+func isBuildKitFoldableBody(body string) bool {
+	if isBuildKitErrorOrSummaryBody(body) {
+		return false
+	}
+	if _, ok := packageManagerProgressKind(body); ok {
+		return true
+	}
+	t := strings.TrimSpace(body)
+	lower := strings.ToLower(t)
+	if strings.HasPrefix(lower, "npm warn ") {
+		return true
+	}
+	if isAptGetHitIgnLine(t) || isAlpineApkProgressLine(t) {
+		return true
+	}
+	for _, pfx := range [...]string{
+		"Reading package lists",
+		"Building dependency tree",
+		"Reading state information",
+		"Selecting previously unselected package ",
+		"Preparing to unpack ",
+		"Unpacking ",
+		"Setting up ",
+		"Processing triggers for ",
+		"(Reading database ",
+		"Fetched ",
+		"debconf: ",
+		"The following NEW packages will be installed:",
+		"The following additional packages will be installed:",
+		"Need to get ",
+		"After this operation,",
+		"Installing : ",
+		"Downloading Packages:",
+		"Running transaction",
+	} {
+		if strings.HasPrefix(t, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTerraformKnownAfterApplyLine(line string) bool {
+	raw := strings.TrimSuffix(line, "\r")
+	if len(raw) == 0 || (raw[0] != ' ' && raw[0] != '\t') {
+		return false
+	}
+	t := strings.TrimSpace(raw)
+	if !strings.HasPrefix(t, "+ ") || !strings.HasSuffix(t, "= (known after apply)") {
+		return false
+	}
+	if strings.Contains(t, "->") || hasFoldStopPrefixCI(t) {
+		return false
+	}
+	lower := strings.ToLower(t)
+	if strings.Contains(lower, "forces replacement") || strings.Contains(lower, "must be replaced") {
+		return false
+	}
+	return true
+}
+
 func isClassicDockerBuildStepHeader(line string) bool {
 	t := strings.TrimSuffix(line, "\r")
 	if !strings.HasPrefix(t, "Step ") {
@@ -2986,8 +3630,10 @@ func looksLikeBuildKitOrInfraPlan(cleaned string) bool {
 		return false
 	}
 	bkFoldable := 0
+	bkBodyFoldable := 0
 	classicSteps := 0
 	tfProgress := 0
+	tfKnownAfterApply := 0
 	pulumiUnchanged := 0
 	gradleFoldable := 0
 	mavenFoldable := 0
@@ -2999,10 +3645,19 @@ func looksLikeBuildKitOrInfraPlan(cleaned string) bool {
 			end = pos + rel
 		}
 		line := strings.TrimSuffix(cleaned[pos:end], "\r")
-		if _, kind, ok := parseBuildKitStepLine(line); ok && kind == 1 {
-			bkFoldable++
-			if bkFoldable >= 6 {
-				return true
+		if _, kind, ok := parseBuildKitStepLine(line); ok {
+			if kind == 1 {
+				bkFoldable++
+				if bkFoldable >= 6 {
+					return true
+				}
+			} else if kind == 4 {
+				if _, _, body, okBody := parseBuildKitTimedBodyLine(line); okBody && isBuildKitFoldableBody(body) {
+					bkBodyFoldable++
+					if bkBodyFoldable >= 6 {
+						return true
+					}
+				}
 			}
 		} else if isClassicDockerBuildStepHeader(line) {
 			classicSteps++
@@ -3012,6 +3667,11 @@ func looksLikeBuildKitOrInfraPlan(cleaned string) bool {
 		} else if isTerraformProgressLine(line) {
 			tfProgress++
 			if tfProgress >= 6 {
+				return true
+			}
+		} else if isTerraformKnownAfterApplyLine(line) {
+			tfKnownAfterApply++
+			if tfKnownAfterApply >= 6 {
 				return true
 			}
 		} else if isPulumiUnchangedLine(line) {
@@ -3120,6 +3780,112 @@ func distillBuildKitAndInfraLines(lines []string) (out []string, folded int, lab
 		if next != nil {
 			cur = next
 		}
+
+		// Stage 1b: Fold repetitive BuildKit `#N <sec> <body>` RUN step body floods
+		// (apt Get:/Preparing to unpack/Unpacking/Setting up, npm warn, Downloading,
+		// package-manager progress, normalized template repeats, and long non-error runs)
+		// while preserving errors, exit codes, ERROR, step headers, and DONE summaries.
+		var bodyOut []string
+		for i := 0; i < len(cur); {
+			sid, _, body, ok := parseBuildKitTimedBodyLine(cur[i])
+			if !ok || isBuildKitErrorOrSummaryBody(body) {
+				if bodyOut != nil {
+					bodyOut = append(bodyOut, cur[i])
+				}
+				i++
+				continue
+			}
+			// 1) Known foldable progress/package-manager/apt/npm-warn run (>= 4 lines).
+			if isBuildKitFoldableBody(body) {
+				j := i + 1
+				for j < len(cur) {
+					sid2, _, body2, ok2 := parseBuildKitTimedBodyLine(cur[j])
+					if !ok2 || sid2 != sid || !isBuildKitFoldableBody(body2) {
+						break
+					}
+					j++
+				}
+				if j-i >= 4 {
+					if bodyOut == nil {
+						bodyOut = make([]string, 0, len(cur))
+						bodyOut = append(bodyOut, cur[:i]...)
+					}
+					bodyOut = append(bodyOut,
+						cur[i],
+						fmt.Sprintf("... [Babel folded %d BuildKit #%s step body lines (%d total)] ...", j-i-2, sid, j-i),
+						cur[j-1],
+					)
+					folded += j - i - 2
+					if label == "" {
+						label = "Docker BuildKit"
+					}
+					i = j
+					continue
+				}
+			}
+			// 2) Consecutive non-error timed body lines in the same step sharing normalized template (>= 4 lines).
+			tmpl := normalizeLogSignatureText(body)
+			j := i + 1
+			for j < len(cur) {
+				sid2, _, body2, ok2 := parseBuildKitTimedBodyLine(cur[j])
+				if !ok2 || sid2 != sid || isBuildKitErrorOrSummaryBody(body2) || isPass4DiagnosticLine(body2) || normalizeLogSignatureText(body2) != tmpl {
+					break
+				}
+				j++
+			}
+			if j-i >= 4 {
+				if bodyOut == nil {
+					bodyOut = make([]string, 0, len(cur))
+					bodyOut = append(bodyOut, cur[:i]...)
+				}
+				bodyOut = append(bodyOut,
+					cur[i],
+					fmt.Sprintf("... [Babel folded %d BuildKit #%s step body lines (%d total)] ...", j-i-2, sid, j-i),
+					cur[j-1],
+				)
+				folded += j - i - 2
+				if label == "" {
+					label = "Docker BuildKit"
+				}
+				i = j
+				continue
+			}
+			// 3) Long heterogeneous non-error/non-diagnostic timed body run within the same step (>= 12 lines).
+			if !isPass4DiagnosticLine(body) {
+				k := i + 1
+				for k < len(cur) {
+					sid2, _, body2, ok2 := parseBuildKitTimedBodyLine(cur[k])
+					if !ok2 || sid2 != sid || isBuildKitErrorOrSummaryBody(body2) || isPass4DiagnosticLine(body2) {
+						break
+					}
+					k++
+				}
+				if k-i >= 12 {
+					if bodyOut == nil {
+						bodyOut = make([]string, 0, len(cur))
+						bodyOut = append(bodyOut, cur[:i]...)
+					}
+					bodyOut = append(bodyOut,
+						cur[i], cur[i+1], cur[i+2],
+						fmt.Sprintf("... [Babel folded %d BuildKit #%s step body lines (%d total)] ...", k-i-6, sid, k-i),
+						cur[k-3], cur[k-2], cur[k-1],
+					)
+					folded += k - i - 6
+					if label == "" {
+						label = "Docker BuildKit"
+					}
+					i = k
+					continue
+				}
+			}
+			if bodyOut != nil {
+				bodyOut = append(bodyOut, cur[i])
+			}
+			i++
+		}
+		if bodyOut != nil {
+			cur = bodyOut
+		}
 	}
 
 	// Stage 2: Classic `docker build` Step X/Y + ` ---> Using cache` / ` ---> <hash>`.
@@ -3225,6 +3991,36 @@ func distillBuildKitAndInfraLines(lines []string) (out []string, folded int, lab
 					label = "Terraform/OpenTofu"
 				}
 				i = lastIdx + 1
+				continue
+			}
+			if infraOut != nil {
+				infraOut = append(infraOut, cur[i:j]...)
+			}
+			i = j
+			continue
+		}
+		if isTerraformKnownAfterApplyLine(cur[i]) {
+			j := i + 1
+			for j < len(cur) && isTerraformKnownAfterApplyLine(cur[j]) {
+				j++
+			}
+			if j-i >= 4 {
+				if infraOut == nil {
+					infraOut = make([]string, 0, len(cur))
+					infraOut = append(infraOut, cur[:i]...)
+				}
+				rawFirst := strings.TrimSuffix(cur[i], "\r")
+				indent := rawFirst[:len(rawFirst)-len(strings.TrimLeft(rawFirst, " \t"))]
+				infraOut = append(infraOut,
+					cur[i],
+					fmt.Sprintf("%s... [Babel folded %d Terraform (known after apply) attributes (%d total)] ...", indent, j-i-2, j-i),
+					cur[j-1],
+				)
+				folded += j - i - 2
+				if label == "" {
+					label = "Terraform/OpenTofu"
+				}
+				i = j
 				continue
 			}
 			if infraOut != nil {
@@ -3369,6 +4165,61 @@ func distillSpecializedTestOrInfraLinesCore(lines []string, origRunes int, isTes
 
 	if totalFolded == 0 {
 		return ""
+	}
+	// Do not early-return with an uncompressed verbose infra body when specialized
+	// step folding only trimmed a tiny slice of a large output.
+	if isInfra && len(cur) >= 80 && len(cur)*100 > len(lines)*75 {
+		keep := make([]bool, len(cur))
+		headEnd := distillLogHeadLines
+		if headEnd > len(cur) {
+			headEnd = len(cur)
+		}
+		for i := 0; i < headEnd; i++ {
+			keep[i] = true
+		}
+		tailStart := len(cur) - distillLogTailLines
+		if tailStart < headEnd {
+			tailStart = headEnd
+		}
+		for i := tailStart; i < len(cur); i++ {
+			keep[i] = true
+		}
+		diagCount := 0
+		for i := headEnd; i < tailStart && diagCount < distillLogMaxDiagLines; i++ {
+			t := strings.TrimSpace(cur[i])
+			if strings.Contains(t, "[Babel folded") || strings.Contains(t, "[folded ") ||
+				strings.HasPrefix(t, "Plan:") || strings.HasPrefix(t, "Warning:") ||
+				strings.Contains(t, "forces replacement") || strings.Contains(t, "must be replaced") ||
+				strings.HasPrefix(t, "- ") || strings.HasPrefix(t, "~ ") ||
+				isPass4DiagnosticLine(cur[i]) {
+				keep[i] = true
+				diagCount++
+			}
+		}
+		var trimmed []string
+		extraOmitted := 0
+		for i := 0; i < len(cur); {
+			if keep[i] {
+				trimmed = append(trimmed, cur[i])
+				i++
+				continue
+			}
+			j := i
+			for j < len(cur) && !keep[j] {
+				j++
+			}
+			if j-i < 3 {
+				trimmed = append(trimmed, cur[i:j]...)
+			} else {
+				trimmed = append(trimmed, fmt.Sprintf("... [omitted %d lines] ...", j-i))
+				extraOmitted += j - i
+			}
+			i = j
+		}
+		if extraOmitted > 0 {
+			cur = trimmed
+			totalFolded += extraOmitted
+		}
 	}
 	return fmt.Sprintf("[Babel 历史工具输出蒸馏：%s 原 %d 行 / %d 字，已折叠 %d 处重复步骤与通过项]\n%s", label, len(lines), origRunes, totalFolded, strings.Join(cur, "\n"))
 }
@@ -4200,4 +5051,480 @@ func distillBundlerTableLines(lines []string) ([]string, int) {
 		return lines, 0
 	}
 	return out, folded
+}
+
+// --- git status distiller ---
+
+func isGitStatusPorcelainConflict(line string) bool {
+	if len(line) < 4 || line[2] != ' ' {
+		return false
+	}
+	switch line[:2] {
+	case "UU", "AA", "DD", "AU", "UA", "DU", "UD":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseGitStatusPorcelainLine(line string) (code string, isConflict bool, ok bool) {
+	t := strings.TrimSuffix(line, "\r")
+	if len(t) < 4 || t[2] != ' ' || strings.TrimSpace(t[3:]) == "" {
+		return "", false, false
+	}
+	xy := t[:2]
+	if isGitStatusPorcelainConflict(t) {
+		return xy, true, true
+	}
+	switch xy {
+	case " M", "M ", "MM", " A", "A ", "AM", " D", "D ", "MD", " R", "R ", "RM", " C", "C ", "??", "!!":
+		return xy, false, true
+	default:
+		return "", false, false
+	}
+}
+
+func isGitStatusConflictLine(line string) bool {
+	lower := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(line, "\r")))
+	if lower == "" {
+		return false
+	}
+	return strings.HasPrefix(lower, "both modified:") ||
+		strings.HasPrefix(lower, "both added:") ||
+		strings.HasPrefix(lower, "both deleted:") ||
+		strings.HasPrefix(lower, "deleted by us:") ||
+		strings.HasPrefix(lower, "deleted by them:") ||
+		strings.HasPrefix(lower, "added by us:") ||
+		strings.HasPrefix(lower, "added by them:") ||
+		strings.Contains(lower, "unmerged")
+}
+
+func gitStatusSectionKind(line string) (string, bool) {
+	t := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+	switch t {
+	case "Unmerged paths:":
+		return "unmerged", true
+	case "Changes to be committed:":
+		return "staged", true
+	case "Changes not staged for commit:":
+		return "unstaged", true
+	case "Untracked files:":
+		return "untracked", true
+	case "Ignored files:":
+		return "ignored", true
+	default:
+		return "", false
+	}
+}
+
+func looksLikeGitStatus(cleaned string) bool {
+	if !strings.Contains(cleaned, "\n") || strings.HasPrefix(strings.TrimSpace(cleaned), "[Babel ") {
+		return false
+	}
+	hasBranchHdr := strings.Contains(cleaned, "On branch ") ||
+		strings.Contains(cleaned, "HEAD detached at ") ||
+		strings.Contains(cleaned, "HEAD detached from ") ||
+		strings.Contains(cleaned, "Not currently on any branch.")
+	if hasBranchHdr && (strings.Contains(cleaned, "Changes to be committed:") ||
+		strings.Contains(cleaned, "Changes not staged for commit:") ||
+		strings.Contains(cleaned, "Untracked files:") ||
+		strings.Contains(cleaned, "Unmerged paths:")) {
+		return true
+	}
+	// Short porcelain format: `git status -sb` ("## branch..." + >= 8 status lines).
+	firstNonEmpty := ""
+	porcelainCount := 0
+	nonEmpty := 0
+	pos := 0
+	for pos <= len(cleaned) {
+		rel := strings.IndexByte(cleaned[pos:], '\n')
+		end := len(cleaned)
+		if rel >= 0 {
+			end = pos + rel
+		}
+		ln := strings.TrimSuffix(cleaned[pos:end], "\r")
+		if strings.TrimSpace(ln) != "" {
+			nonEmpty++
+			if firstNonEmpty == "" {
+				firstNonEmpty = ln
+			} else if _, _, ok := parseGitStatusPorcelainLine(ln); ok {
+				porcelainCount++
+			}
+		}
+		if rel < 0 {
+			break
+		}
+		pos = end + 1
+	}
+	return strings.HasPrefix(firstNonEmpty, "## ") && porcelainCount >= 8 && porcelainCount*5 >= (nonEmpty-1)*4
+}
+
+func isGitStatusFoldableEntryLine(line, section string) bool {
+	if section == "" || section == "unmerged" {
+		return false
+	}
+	raw := strings.TrimSuffix(line, "\r")
+	if raw == "" || isGitStatusConflictLine(raw) {
+		return false
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.HasPrefix(trimmed, "(") || strings.HasPrefix(trimmed, "... [Babel folded") {
+		return false
+	}
+	// Long `git status` file lines are tab-indented (or indented by >= 4 spaces when tabs expanded).
+	if raw[0] != '\t' && !strings.HasPrefix(raw, "    ") {
+		return false
+	}
+	return true
+}
+
+func distillGitStatusLines(lines []string, origRunes int) string {
+	if len(lines) == 0 || strings.HasPrefix(strings.TrimSpace(lines[0]), "[Babel ") {
+		return ""
+	}
+	// Check porcelain (`git status -sb`) format first.
+	firstNonEmptyIdx := -1
+	for i, ln := range lines {
+		if strings.TrimSpace(ln) != "" {
+			firstNonEmptyIdx = i
+			break
+		}
+	}
+	if firstNonEmptyIdx >= 0 && strings.HasPrefix(strings.TrimSuffix(lines[firstNonEmptyIdx], "\r"), "## ") {
+		out := make([]string, 0, len(lines))
+		folded := 0
+		for i := 0; i < len(lines); {
+			code, isConflict, ok := parseGitStatusPorcelainLine(lines[i])
+			if !ok || isConflict {
+				out = append(out, lines[i])
+				i++
+				continue
+			}
+			j := i + 1
+			for j < len(lines) {
+				c2, conf2, ok2 := parseGitStatusPorcelainLine(lines[j])
+				if !ok2 || conf2 || c2 != code {
+					break
+				}
+				j++
+			}
+			if j-i >= 8 {
+				out = append(out,
+					lines[i], lines[i+1], lines[i+2],
+					fmt.Sprintf("... [Babel folded %d git status %q entries (%d total)] ...", j-i-5, strings.TrimSpace(code), j-i),
+					lines[j-2], lines[j-1],
+				)
+				folded += j - i - 5
+				i = j
+				continue
+			}
+			out = append(out, lines[i:j]...)
+			i = j
+		}
+		if folded == 0 {
+			return ""
+		}
+		return fmt.Sprintf("[Babel 历史工具输出蒸馏：git status 原 %d 行 / %d 字，保留分支、冲突与首尾文件样本，已折叠 %d 条重复状态行]\n%s", len(lines), origRunes, folded, strings.Join(out, "\n"))
+	}
+
+	// Standard long `git status` format.
+	out := make([]string, 0, len(lines))
+	folded := 0
+	section := ""
+	for i := 0; i < len(lines); {
+		if sec, ok := gitStatusSectionKind(lines[i]); ok {
+			section = sec
+			out = append(out, lines[i])
+			i++
+			continue
+		}
+		raw := strings.TrimSuffix(lines[i], "\r")
+		trimmed := strings.TrimSpace(raw)
+		if trimmed != "" && raw[0] != ' ' && raw[0] != '\t' {
+			section = ""
+			out = append(out, lines[i])
+			i++
+			continue
+		}
+		if isGitStatusFoldableEntryLine(lines[i], section) {
+			j := i + 1
+			for j < len(lines) && isGitStatusFoldableEntryLine(lines[j], section) {
+				j++
+			}
+			if j-i >= 8 {
+				indent := raw[:len(raw)-len(strings.TrimLeft(raw, " \t"))]
+				out = append(out,
+					lines[i], lines[i+1], lines[i+2],
+					fmt.Sprintf("%s... [Babel folded %d %s entries (%d total)] ...", indent, j-i-5, section, j-i),
+					lines[j-2], lines[j-1],
+				)
+				folded += j - i - 5
+				i = j
+				continue
+			}
+			out = append(out, lines[i:j]...)
+			i = j
+			continue
+		}
+		out = append(out, lines[i])
+		i++
+	}
+	if folded == 0 {
+		return ""
+	}
+	return fmt.Sprintf("[Babel 历史工具输出蒸馏：git status 原 %d 行 / %d 字，保留分支、冲突与各区首尾样本，已折叠 %d 条文件项]\n%s", len(lines), origRunes, folded, strings.Join(out, "\n"))
+}
+
+// --- git log distiller ---
+
+func isGitHexHash(s string) bool {
+	if len(s) < 7 || len(s) > 40 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseGitLogCommitHeader(line string) (hash, decorations string, ok bool) {
+	t := strings.TrimSuffix(line, "\r")
+	if !strings.HasPrefix(t, "commit ") {
+		return "", "", false
+	}
+	rest := t[len("commit "):]
+	hash = rest
+	if sp := strings.IndexByte(rest, ' '); sp > 0 {
+		hash = rest[:sp]
+		decorations = strings.TrimSpace(rest[sp+1:])
+		if !strings.HasPrefix(decorations, "(") || !strings.HasSuffix(decorations, ")") {
+			return "", "", false
+		}
+	}
+	if !isGitHexHash(hash) {
+		return "", "", false
+	}
+	return hash, decorations, true
+}
+
+func parseGitLogOneline(line string) (hash, rest string, ok bool) {
+	t := strings.TrimSuffix(line, "\r")
+	if t == "" || t[0] == ' ' || t[0] == '\t' {
+		return "", "", false
+	}
+	sp := strings.IndexByte(t, ' ')
+	if sp < 7 || sp > 40 {
+		return "", "", false
+	}
+	// Reject columnar table rows (e.g. `docker ps` hex container IDs followed by >= 2 spaces
+	// or wide column alignment padding). `git log --oneline` always separates hash and subject
+	// with a single space.
+	if sp+1 >= len(t) || t[sp+1] == ' ' || t[sp+1] == '\t' || strings.Contains(t[sp+1:], "   ") {
+		return "", "", false
+	}
+	hash = t[:sp]
+	if !isGitHexHash(hash) {
+		return "", "", false
+	}
+	rest = strings.TrimSpace(t[sp+1:])
+	if rest == "" || strings.Contains(rest, " | ") {
+		return "", "", false
+	}
+	// Reject hex dumps like "00000000 48 65 6c 6c ...".
+	hasAlphaWord := false
+	for _, f := range strings.Fields(rest) {
+		if len(f) >= 3 {
+			letters := 0
+			for i := 0; i < len(f); i++ {
+				if (f[i] >= 'g' && f[i] <= 'z') || (f[i] >= 'G' && f[i] <= 'Z') {
+					letters++
+				}
+			}
+			if letters > 0 {
+				hasAlphaWord = true
+				break
+			}
+		}
+	}
+	if !hasAlphaWord {
+		return "", "", false
+	}
+	return hash, rest, true
+}
+
+func looksLikeGitLog(cleaned string) bool {
+	if !strings.Contains(cleaned, "\n") || strings.HasPrefix(strings.TrimSpace(cleaned), "[Babel ") {
+		return false
+	}
+	commitHeaders := 0
+	metaHeaders := 0
+	onelineCount := 0
+	nonEmpty := 0
+	firstNonEmptyIsOneline := false
+	pos := 0
+	for pos <= len(cleaned) {
+		rel := strings.IndexByte(cleaned[pos:], '\n')
+		end := len(cleaned)
+		if rel >= 0 {
+			end = pos + rel
+		}
+		ln := strings.TrimSuffix(cleaned[pos:end], "\r")
+		if strings.TrimSpace(ln) != "" {
+			nonEmpty++
+			if _, _, ok := parseGitLogCommitHeader(ln); ok {
+				commitHeaders++
+			} else if strings.HasPrefix(ln, "Author:") || strings.HasPrefix(ln, "Date:") || strings.HasPrefix(ln, "AuthorDate:") {
+				metaHeaders++
+			} else if _, _, ok := parseGitLogOneline(ln); ok {
+				if nonEmpty == 1 {
+					firstNonEmptyIsOneline = true
+				}
+				onelineCount++
+			}
+		}
+		if commitHeaders >= 4 && metaHeaders >= 2 {
+			return true
+		}
+		if rel < 0 {
+			break
+		}
+		pos = end + 1
+	}
+	return firstNonEmptyIsOneline && onelineCount >= 12 && nonEmpty > 0 && onelineCount*5 >= nonEmpty*4
+}
+
+func shortGitHash(h string) string {
+	if len(h) > 10 {
+		return h[:10]
+	}
+	return h
+}
+
+func distillGitLogLines(lines []string, origRunes int) string {
+	if len(lines) == 0 || strings.HasPrefix(strings.TrimSpace(lines[0]), "[Babel ") {
+		return ""
+	}
+	// Format A: multi-line `git log` parsed into whole commit records (never cut mid-header).
+	type gitCommit struct {
+		start       int
+		end         int
+		hash        string
+		decorations string
+		subject     string
+	}
+	var commits []gitCommit
+	for i := 0; i < len(lines); i++ {
+		if h, dec, ok := parseGitLogCommitHeader(lines[i]); ok {
+			if len(commits) > 0 {
+				commits[len(commits)-1].end = i
+			}
+			commits = append(commits, gitCommit{
+				start:       i,
+				end:         len(lines),
+				hash:        h,
+				decorations: dec,
+			})
+		}
+	}
+	if len(commits) >= 4 {
+		for idx := range commits {
+			c := &commits[idx]
+			seenBlank := false
+			for k := c.start + 1; k < c.end; k++ {
+				raw := strings.TrimSuffix(lines[k], "\r")
+				tr := strings.TrimSpace(raw)
+				if tr == "" {
+					seenBlank = true
+					continue
+				}
+				if seenBlank && c.subject == "" {
+					c.subject = tr
+					break
+				}
+			}
+		}
+		out := make([]string, 0, len(commits)+32)
+		if commits[0].start > 0 {
+			out = append(out, lines[:commits[0].start]...)
+		}
+		formatOneLine := func(c gitCommit) string {
+			s := shortGitHash(c.hash)
+			if c.decorations != "" {
+				s += " " + c.decorations
+			}
+			if c.subject != "" {
+				s += " " + c.subject
+			}
+			return s
+		}
+		const keepRecentFull = 3
+		compactedCount := 0
+		foldedCount := 0
+		if len(commits) <= 25 {
+			for i, c := range commits {
+				if i < keepRecentFull {
+					out = append(out, lines[c.start:c.end]...)
+				} else {
+					out = append(out, formatOneLine(c))
+					compactedCount++
+				}
+			}
+		} else {
+			const headCompactEnd = 12
+			const tailKeep = 5
+			for i := 0; i < keepRecentFull; i++ {
+				out = append(out, lines[commits[i].start:commits[i].end]...)
+			}
+			for i := keepRecentFull; i < headCompactEnd; i++ {
+				out = append(out, formatOneLine(commits[i]))
+				compactedCount++
+			}
+			midStart := headCompactEnd
+			midEnd := len(commits) - tailKeep
+			foldedCount = midEnd - midStart
+			out = append(out, fmt.Sprintf("... [Babel folded %d older commits (%s..%s, %d total commits)] ...",
+				foldedCount, shortGitHash(commits[midStart].hash), shortGitHash(commits[midEnd-1].hash), len(commits)))
+			for i := midEnd; i < len(commits); i++ {
+				out = append(out, formatOneLine(commits[i]))
+				compactedCount++
+			}
+		}
+		if compactedCount == 0 && foldedCount == 0 {
+			return ""
+		}
+		return fmt.Sprintf("[Babel 历史工具输出蒸馏：git log 原 %d commits / %d 行 / %d 字，完整保留最近 %d 条提交，压缩 %d 条 / 折叠 %d 条历史提交]\n%s",
+			len(commits), len(lines), origRunes, keepRecentFull, compactedCount, foldedCount, strings.Join(out, "\n"))
+	}
+
+	// Format B: `git log --oneline` (>= 16 commits).
+	type onelineItem struct {
+		idx  int
+		hash string
+	}
+	var items []onelineItem
+	for i, ln := range lines {
+		if h, _, ok := parseGitLogOneline(ln); ok {
+			items = append(items, onelineItem{idx: i, hash: h})
+		}
+	}
+	if len(items) < 16 {
+		return ""
+	}
+	const keepHead = 8
+	const keepTail = 4
+	midStart := keepHead
+	midEnd := len(items) - keepTail
+	if midEnd-midStart < 4 {
+		return ""
+	}
+	out := make([]string, 0, keepHead+keepTail+4)
+	out = append(out, lines[:items[midStart].idx]...)
+	out = append(out, fmt.Sprintf("... [Babel folded %d commits (%s..%s, %d total)] ...",
+		midEnd-midStart, shortGitHash(items[midStart].hash), shortGitHash(items[midEnd-1].hash), len(items)))
+	out = append(out, lines[items[midEnd].idx:]...)
+	return fmt.Sprintf("[Babel 历史工具输出蒸馏：git log 原 %d 条提交 / %d 字，保留首尾提交，已折叠 %d 条中间提交]\n%s",
+		len(items), origRunes, midEnd-midStart, strings.Join(out, "\n"))
 }

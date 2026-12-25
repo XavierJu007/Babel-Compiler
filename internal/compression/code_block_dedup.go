@@ -20,9 +20,14 @@ const (
 	// MinCodeBlockDedupBytes is the minimum byte size a code block must contain
 	// before it is eligible for cross-turn fingerprint deduplication (Rule 3).
 	MinCodeBlockDedupBytes = 160
+	// MinContextXMLDedupRunes is the minimum rune length for exact cross-turn
+	// deduplication of <system-reminder> and <environment_context> XML blocks.
+	MinContextXMLDedupRunes = 200
 
 	maxExtractedCodeBlocksPerOutput = 128
+	maxExtractedContextXMLPerOutput = 64
 	maxCodeBlockScanBytes           = 2 * 1024 * 1024
+	contextXMLBackrefPrefix         = "[Babel deduplicated identical "
 )
 
 // CodeBlockKind classifies how a code span was delimited in a tool output.
@@ -1336,6 +1341,193 @@ func findMatchingCodeAnchor(
 	return matchContainedSubRangeAnchor(victim, victimTurn, victimTurnIdx, turns, numberedAnchors)
 }
 
+type extractedContextXMLBlock struct {
+	Tag            string
+	StartOffset    int
+	EndOffset      int
+	RuneCount      int
+	LineCount      int
+	NormalizedBody string
+	Hash           [32]byte
+}
+
+type contextXMLAnchorRef struct {
+	turnIdx  int
+	blockIdx int
+	block    extractedContextXMLBlock
+}
+
+func extractContextXMLBlocks(text string) []extractedContextXMLBlock {
+	if len(text) < MinContextXMLDedupRunes || len(text) > maxCodeBlockScanBytes {
+		return nil
+	}
+	if !strings.Contains(text, "<system-reminder>") && !strings.Contains(text, "<environment_context>") {
+		return nil
+	}
+
+	type openXMLTag struct {
+		tag   string
+		start int
+	}
+	var stack []openXMLTag
+	var blocks []extractedContextXMLBlock
+
+	// Track outer markdown code fences only when no XML context tag is currently open
+	// so example XML tags inside fenced code snippets are skipped, while code fences
+	// inside an open <system-reminder> remain part of that reminder block.
+	inFence := false
+	var fenceChar byte
+	fenceLen := 0
+	atLineStart := true
+
+	for pos := 0; pos < len(text) && len(blocks) < maxExtractedContextXMLPerOutput; {
+		if atLineStart && len(stack) == 0 {
+			lineEnd := len(text)
+			if relNL := strings.IndexByte(text[pos:], '\n'); relNL >= 0 {
+				lineEnd = pos + relNL
+			}
+			rawLine := strings.TrimSuffix(text[pos:lineEnd], "\r")
+			if inFence {
+				if isCodeFenceClose(rawLine, fenceChar, fenceLen) {
+					inFence = false
+					fenceChar = 0
+					fenceLen = 0
+				}
+				if lineEnd < len(text) {
+					pos = lineEnd + 1
+					atLineStart = true
+					continue
+				}
+				break
+			}
+			if fc, fl, _, ok := parseCodeFenceOpen(rawLine); ok {
+				inFence = true
+				fenceChar = fc
+				fenceLen = fl
+				if lineEnd < len(text) {
+					pos = lineEnd + 1
+					atLineStart = true
+					continue
+				}
+				break
+			}
+		}
+
+		ch := text[pos]
+		if ch == '\n' {
+			atLineStart = true
+			pos++
+			continue
+		}
+		if ch != '<' {
+			atLineStart = false
+			// Fast jump to next '<' or '\n'.
+			rel := strings.IndexAny(text[pos+1:], "<\n")
+			if rel < 0 {
+				break
+			}
+			pos += 1 + rel
+			continue
+		}
+		atLineStart = false
+
+		// Skip angle-bracketed tag names inside Babel's own deduplication markers.
+		if pos >= len(contextXMLBackrefPrefix) && text[pos-len(contextXMLBackrefPrefix):pos] == contextXMLBackrefPrefix {
+			pos++
+			continue
+		}
+
+		// Match exact opening tags.
+		if strings.HasPrefix(text[pos:], "<system-reminder>") {
+			stack = append(stack, openXMLTag{tag: "system-reminder", start: pos})
+			pos += len("<system-reminder>")
+			continue
+		}
+		if strings.HasPrefix(text[pos:], "<environment_context>") {
+			stack = append(stack, openXMLTag{tag: "environment_context", start: pos})
+			pos += len("<environment_context>")
+			continue
+		}
+
+		// Match exact closing tags.
+		var closeTag string
+		var closeEnd int
+		if strings.HasPrefix(text[pos:], "</system-reminder>") {
+			closeTag = "system-reminder"
+			closeEnd = pos + len("</system-reminder>")
+		} else if strings.HasPrefix(text[pos:], "</environment_context>") {
+			closeTag = "environment_context"
+			closeEnd = pos + len("</environment_context>")
+		}
+		if closeTag != "" {
+			if len(stack) == 0 {
+				pos = closeEnd
+				continue
+			}
+			top := stack[len(stack)-1]
+			if top.tag != closeTag {
+				// Misnested XML tags: abort open stack to avoid corrupting malformed input.
+				stack = stack[:0]
+				pos = closeEnd
+				continue
+			}
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				rawSpan := text[top.start:closeEnd]
+				if !strings.Contains(rawSpan, "[Babel ") && !strings.Contains(rawSpan, "[babel-ref:") {
+					runeCount := utf8.RuneCountInString(rawSpan)
+					if runeCount >= MinContextXMLDedupRunes {
+						norm := rawSpan
+						if strings.Contains(rawSpan, "\r\n") {
+							norm = strings.ReplaceAll(rawSpan, "\r\n", "\n")
+						}
+						blocks = append(blocks, extractedContextXMLBlock{
+							Tag:            top.tag,
+							StartOffset:    top.start,
+							EndOffset:      closeEnd,
+							RuneCount:      runeCount,
+							LineCount:      strings.Count(norm, "\n") + 1,
+							NormalizedBody: norm,
+							Hash:           sha256CodeStringSum(norm),
+						})
+					}
+				}
+			}
+			pos = closeEnd
+			continue
+		}
+		pos++
+	}
+	return blocks
+}
+
+func formatContextXMLBackRef(blk extractedContextXMLBlock) string {
+	sumHex := hex.EncodeToString(blk.Hash[:4])
+	return fmt.Sprintf("[Babel deduplicated identical <%s> (sha256:%s, %d chars)]",
+		blk.Tag, sumHex, blk.RuneCount)
+}
+
+func matchExactContextXMLAnchor(
+	victim extractedContextXMLBlock,
+	victimTurn CodeBlockTurn,
+	victimTurnIdx int,
+	turns []CodeBlockTurn,
+	candidates []contextXMLAnchorRef,
+) (contextXMLAnchorRef, bool) {
+	for _, cand := range candidates {
+		if !isCrossTurnAnchor(victimTurn, turns[cand.turnIdx], victimTurnIdx, cand.turnIdx) {
+			continue
+		}
+		if cand.block.Tag != victim.Tag {
+			continue
+		}
+		if cand.block.NormalizedBody == victim.NormalizedBody {
+			return cand, true
+		}
+	}
+	return contextXMLAnchorRef{}, false
+}
+
 type pendingCodeReplacement struct {
 	blockIdx      int
 	anchorTurnIdx int
@@ -1345,17 +1537,20 @@ type pendingCodeReplacement struct {
 	fold          CodeBlockFold
 }
 
-func applyTurnCodeReplacements(orig string, reps []pendingCodeReplacement) (string, bool) {
+func applyTurnCodeReplacements(orig string, reps []pendingCodeReplacement) (string, []pendingCodeReplacement, bool) {
 	if len(reps) == 0 {
-		return orig, false
+		return orig, nil, false
 	}
 	sort.Slice(reps, func(i, j int) bool {
-		return reps[i].startOffset < reps[j].startOffset
+		if reps[i].startOffset != reps[j].startOffset {
+			return reps[i].startOffset < reps[j].startOffset
+		}
+		return reps[i].endOffset > reps[j].endOffset
 	})
 	var b strings.Builder
 	b.Grow(len(orig))
+	appliedReps := make([]pendingCodeReplacement, 0, len(reps))
 	cursor := 0
-	applied := 0
 	for _, r := range reps {
 		if r.startOffset < cursor || r.endOffset > len(orig) || r.startOffset >= r.endOffset {
 			continue
@@ -1363,17 +1558,17 @@ func applyTurnCodeReplacements(orig string, reps []pendingCodeReplacement) (stri
 		b.WriteString(orig[cursor:r.startOffset])
 		b.WriteString(r.pointer)
 		cursor = r.endOffset
-		applied++
+		appliedReps = append(appliedReps, r)
 	}
-	if applied == 0 {
-		return orig, false
+	if len(appliedReps) == 0 {
+		return orig, nil, false
 	}
 	b.WriteString(orig[cursor:])
 	out := b.String()
 	if len(out) >= len(orig) {
-		return orig, false
+		return orig, nil, false
 	}
-	return out, true
+	return out, appliedReps, true
 }
 
 // EpochTurnMutation describes how an unanchored committed tool output would be
@@ -1401,19 +1596,22 @@ func ProbeEpochTurnMutation(text string, countTokens TokenCounterFunc) EpochTurn
 	return EpochTurnMutation{}
 }
 
-// CodeBlockEpochDeduper resolves cross-turn code-block deduplication strictly
-// epoch-by-epoch in ascending epoch order so each committed epoch depends ONLY
-// on earlier cache_control prefixes and epochs <= E, never on later epochs.
+// CodeBlockEpochDeduper resolves cross-turn code-block and XML context-tag
+// deduplication strictly epoch-by-epoch in ascending epoch order so each committed
+// epoch depends ONLY on earlier cache_control prefixes and epochs <= E, never on later epochs.
 type CodeBlockEpochDeduper struct {
-	turns               []CodeBlockTurn
-	extracted           [][]ExtractedCodeBlock
-	anchorsByHash       map[[32]byte][]codeAnchorRef
-	numberedAnchors     []codeAnchorRef
-	committedByEpoch    map[int][]int
-	epochNums           []int
-	probeMutation       func(string) EpochTurnMutation
-	pendingEpochUnfold  map[int]map[int][]int
-	pendingEpochAnchors map[int]map[int][]int
+	turns                 []CodeBlockTurn
+	extracted             [][]ExtractedCodeBlock
+	extractedXML          [][]extractedContextXMLBlock
+	anchorsByHash         map[[32]byte][]codeAnchorRef
+	xmlAnchorsByHash      map[[32]byte][]contextXMLAnchorRef
+	numberedAnchors       []codeAnchorRef
+	committedByEpoch      map[int][]int
+	epochNums             []int
+	probeMutation         func(string) EpochTurnMutation
+	pendingEpochUnfold    map[int]map[int][]int
+	pendingEpochUnfoldXML map[int]map[int][]int
+	pendingEpochAnchors   map[int]map[int][]int
 }
 
 // NewCodeBlockEpochDeduper extracts code blocks once, groups committed mutable
@@ -1433,13 +1631,16 @@ func NewCodeBlockEpochDeduperWithMutationProbe(turns []CodeBlockTurn, probe func
 		}
 	}
 	d := &CodeBlockEpochDeduper{
-		turns:               turns,
-		extracted:           make([][]ExtractedCodeBlock, len(turns)),
-		anchorsByHash:       make(map[[32]byte][]codeAnchorRef),
-		committedByEpoch:    make(map[int][]int),
-		probeMutation:       probe,
-		pendingEpochUnfold:  make(map[int]map[int][]int),
-		pendingEpochAnchors: make(map[int]map[int][]int),
+		turns:                 turns,
+		extracted:             make([][]ExtractedCodeBlock, len(turns)),
+		extractedXML:          make([][]extractedContextXMLBlock, len(turns)),
+		anchorsByHash:         make(map[[32]byte][]codeAnchorRef),
+		xmlAnchorsByHash:      make(map[[32]byte][]contextXMLAnchorRef),
+		committedByEpoch:      make(map[int][]int),
+		probeMutation:         probe,
+		pendingEpochUnfold:    make(map[int]map[int][]int),
+		pendingEpochUnfoldXML: make(map[int]map[int][]int),
+		pendingEpochAnchors:   make(map[int]map[int][]int),
 	}
 	if len(turns) < 2 {
 		return d
@@ -1450,8 +1651,14 @@ func NewCodeBlockEpochDeduperWithMutationProbe(turns []CodeBlockTurn, probe func
 			continue
 		}
 		blks := defaultCodeBlockExtractMemo.getOrExtractReadOnly(turn.Text)
+		xmlBlks := extractContextXMLBlocks(turn.Text)
 		if len(blks) > 0 {
 			d.extracted[i] = blks
+		}
+		if len(xmlBlks) > 0 {
+			d.extractedXML[i] = xmlBlks
+		}
+		if len(blks) > 0 || len(xmlBlks) > 0 {
 			turnsWithBlocks++
 		}
 	}
@@ -1484,6 +1691,9 @@ func NewCodeBlockEpochDeduperWithMutationProbe(turns []CodeBlockTurn, probe func
 		for bIdx, blk := range d.extracted[i] {
 			d.registerAnchor(codeAnchorRef{turnIdx: i, blockIdx: bIdx, block: blk})
 		}
+		for xIdx, xblk := range d.extractedXML[i] {
+			d.registerXMLAnchor(contextXMLAnchorRef{turnIdx: i, blockIdx: xIdx, block: xblk})
+		}
 	}
 	return d
 }
@@ -1495,6 +1705,10 @@ func (d *CodeBlockEpochDeduper) registerAnchor(ref codeAnchorRef) {
 	}
 }
 
+func (d *CodeBlockEpochDeduper) registerXMLAnchor(ref contextXMLAnchorRef) {
+	d.xmlAnchorsByHash[ref.block.Hash] = append(d.xmlAnchorsByHash[ref.block.Hash], ref)
+}
+
 // Epochs returns the sorted ascending list of committed epoch numbers.
 func (d *CodeBlockEpochDeduper) Epochs() []int {
 	if d == nil {
@@ -1503,10 +1717,10 @@ func (d *CodeBlockEpochDeduper) Epochs() []int {
 	return d.epochNums
 }
 
-// ResolveEpoch deduplicates code blocks within a single committed epoch ep
-// against already-committed earlier anchors and fresher verbatim turns within ep.
+// ResolveEpoch deduplicates code blocks and repeated XML context tags within a single
+// committed epoch ep against already-committed earlier anchors and fresher verbatim turns within ep.
 // Optional skip/protectedAnchor slices (indexed by turn index) let callers pass
-// epoch-local whole-string dedup state before resolving ep's code blocks.
+// epoch-local whole-string dedup state before resolving ep's blocks.
 func (d *CodeBlockEpochDeduper) ResolveEpoch(ep int, skip, protectedAnchor []bool) CodeBlockDedupResult {
 	res := CodeBlockDedupResult{
 		Rewritten:    make(map[int]string),
@@ -1521,6 +1735,7 @@ func (d *CodeBlockEpochDeduper) ResolveEpoch(ep int, skip, protectedAnchor []boo
 	}
 
 	tentativeExactByHash := make(map[[32]byte][]codeAnchorRef)
+	tentativeXMLByHash := make(map[[32]byte][]contextXMLAnchorRef)
 	var tentativeNumbered []codeAnchorRef
 	turnReplacements := make(map[int][]pendingCodeReplacement)
 	for p := len(indices) - 1; p >= 0; p-- {
@@ -1530,7 +1745,8 @@ func (d *CodeBlockEpochDeduper) ResolveEpoch(ep int, skip, protectedAnchor []boo
 			continue
 		}
 		blks := d.extracted[tIdx]
-		if len(blks) == 0 {
+		xmlBlks := d.extractedXML[tIdx]
+		if len(blks) == 0 && len(xmlBlks) == 0 {
 			continue
 		}
 		isProtected := turn.ProtectedAnchor || (tIdx < len(protectedAnchor) && protectedAnchor[tIdx])
@@ -1577,7 +1793,42 @@ func (d *CodeBlockEpochDeduper) ResolveEpoch(ep int, skip, protectedAnchor []boo
 			}
 			unfolded = append(unfolded, bIdx)
 		}
-		if len(unfolded) == 0 {
+
+		var unfoldedXML []int
+		for xIdx, xblk := range xmlBlks {
+			if canFoldTurn {
+				anchor, ok := matchExactContextXMLAnchor(xblk, turn, tIdx, d.turns, d.xmlAnchorsByHash[xblk.Hash])
+				if !ok {
+					anchor, ok = matchExactContextXMLAnchor(xblk, turn, tIdx, d.turns, tentativeXMLByHash[xblk.Hash])
+				}
+				if ok {
+					ptr := formatContextXMLBackRef(xblk)
+					origSpanBytes := xblk.EndOffset - xblk.StartOffset
+					if len(ptr) < origSpanBytes {
+						turnReplacements[tIdx] = append(turnReplacements[tIdx], pendingCodeReplacement{
+							blockIdx:      xIdx,
+							anchorTurnIdx: anchor.turnIdx,
+							startOffset:   xblk.StartOffset,
+							endOffset:     xblk.EndOffset,
+							pointer:       ptr,
+							fold: CodeBlockFold{
+								TurnIdx:       tIdx,
+								AnchorTurnIdx: anchor.turnIdx,
+								FilePath:      "<" + xblk.Tag + ">",
+								LineCount:     xblk.LineCount,
+								HashHex:       hex.EncodeToString(xblk.Hash[:4]),
+								Pointer:       ptr,
+								SavedBytes:    origSpanBytes - len(ptr),
+							},
+						})
+						continue
+					}
+				}
+			}
+			unfoldedXML = append(unfoldedXML, xIdx)
+		}
+
+		if len(unfolded) == 0 && len(unfoldedXML) == 0 {
 			continue
 		}
 		mut := d.probeMutation(turn.Text)
@@ -1587,6 +1838,9 @@ func (d *CodeBlockEpochDeduper) ResolveEpoch(ep int, skip, protectedAnchor []boo
 			// anchors for both epoch ep and subsequent epochs (> ep).
 			for _, bIdx := range unfolded {
 				d.registerAnchor(codeAnchorRef{turnIdx: tIdx, blockIdx: bIdx, block: blks[bIdx]})
+			}
+			for _, xIdx := range unfoldedXML {
+				d.registerXMLAnchor(contextXMLAnchorRef{turnIdx: tIdx, blockIdx: xIdx, block: xmlBlks[xIdx]})
 			}
 		} else {
 			// Turn would be mutated by downstream epoch distillation or local
@@ -1601,10 +1855,22 @@ func (d *CodeBlockEpochDeduper) ResolveEpoch(ep int, skip, protectedAnchor []boo
 					tentativeNumbered = append(tentativeNumbered, ref)
 				}
 			}
-			if d.pendingEpochUnfold[ep] == nil {
-				d.pendingEpochUnfold[ep] = make(map[int][]int)
+			for _, xIdx := range unfoldedXML {
+				xref := contextXMLAnchorRef{turnIdx: tIdx, blockIdx: xIdx, block: xmlBlks[xIdx]}
+				tentativeXMLByHash[xref.block.Hash] = append(tentativeXMLByHash[xref.block.Hash], xref)
 			}
-			d.pendingEpochUnfold[ep][tIdx] = unfolded
+			if len(unfolded) > 0 {
+				if d.pendingEpochUnfold[ep] == nil {
+					d.pendingEpochUnfold[ep] = make(map[int][]int)
+				}
+				d.pendingEpochUnfold[ep][tIdx] = unfolded
+			}
+			if len(unfoldedXML) > 0 {
+				if d.pendingEpochUnfoldXML[ep] == nil {
+					d.pendingEpochUnfoldXML[ep] = make(map[int][]int)
+				}
+				d.pendingEpochUnfoldXML[ep][tIdx] = unfoldedXML
+			}
 		}
 	}
 
@@ -1615,12 +1881,12 @@ func (d *CodeBlockEpochDeduper) ResolveEpoch(ep int, skip, protectedAnchor []boo
 	sort.Ints(turnIndices)
 	for _, tIdx := range turnIndices {
 		reps := turnReplacements[tIdx]
-		rewritten, changed := applyTurnCodeReplacements(d.turns[tIdx].Text, reps)
+		rewritten, applied, changed := applyTurnCodeReplacements(d.turns[tIdx].Text, reps)
 		if !changed {
 			continue
 		}
 		res.Rewritten[tIdx] = rewritten
-		for _, r := range reps {
+		for _, r := range applied {
 			res.UsedAsAnchor[r.anchorTurnIdx] = true
 			res.Folds = append(res.Folds, r.fold)
 			if d.pendingEpochAnchors[ep] == nil {
@@ -1641,14 +1907,21 @@ func (d *CodeBlockEpochDeduper) CommitEpoch(ep int, adoptedRewritten map[int]boo
 		return
 	}
 	pending := d.pendingEpochUnfold[ep]
+	pendingXML := d.pendingEpochUnfoldXML[ep]
 	anchorsByVictim := d.pendingEpochAnchors[ep]
 	delete(d.pendingEpochUnfold, ep)
+	delete(d.pendingEpochUnfoldXML, ep)
 	delete(d.pendingEpochAnchors, ep)
-	if len(pending) == 0 {
+	if len(pending) == 0 && len(pendingXML) == 0 {
 		return
 	}
 	promoted := make(map[int]bool)
 	for tIdx := range pending {
+		if adoptedRewritten[tIdx] {
+			promoted[tIdx] = true
+		}
+	}
+	for tIdx := range pendingXML {
 		if adoptedRewritten[tIdx] {
 			promoted[tIdx] = true
 		}
@@ -1658,7 +1931,9 @@ func (d *CodeBlockEpochDeduper) CommitEpoch(ep int, adoptedRewritten map[int]boo
 			continue
 		}
 		for _, aIdx := range anchorIndices {
-			if _, isPending := pending[aIdx]; isPending {
+			_, isPending := pending[aIdx]
+			_, isPendingXML := pendingXML[aIdx]
+			if isPending || isPendingXML {
 				promoted[aIdx] = true
 			}
 		}
@@ -1672,15 +1947,24 @@ func (d *CodeBlockEpochDeduper) CommitEpoch(ep int, adoptedRewritten map[int]boo
 	}
 	sort.Ints(keys)
 	for _, tIdx := range keys {
-		blks := d.extracted[tIdx]
-		for _, bIdx := range pending[tIdx] {
-			d.registerAnchor(codeAnchorRef{turnIdx: tIdx, blockIdx: bIdx, block: blks[bIdx]})
+		if bIndices := pending[tIdx]; len(bIndices) > 0 {
+			blks := d.extracted[tIdx]
+			for _, bIdx := range bIndices {
+				d.registerAnchor(codeAnchorRef{turnIdx: tIdx, blockIdx: bIdx, block: blks[bIdx]})
+			}
+		}
+		if xIndices := pendingXML[tIdx]; len(xIndices) > 0 {
+			xblks := d.extractedXML[tIdx]
+			for _, xIdx := range xIndices {
+				d.registerXMLAnchor(contextXMLAnchorRef{turnIdx: tIdx, blockIdx: xIdx, block: xblks[xIdx]})
+			}
 		}
 	}
 }
 
 // DeduplicateCodeBlocksAcrossTurns performs deterministic cross-turn block-level
-// SHA-256 fingerprint deduplication while strictly respecting prompt-cache prefixes,
+// SHA-256 fingerprint deduplication (code blocks plus exact repeated <system-reminder>
+// and <environment_context> XML blocks) while strictly respecting prompt-cache prefixes,
 // keep_recent protection, and epoch prefix stability.
 //
 // Fold direction rules:
@@ -1722,14 +2006,21 @@ func DeduplicateCodeBlocksAcrossTurns(turns []CodeBlockTurn, epochMode bool) Cod
 	}
 
 	extracted := make([][]ExtractedCodeBlock, len(turns))
+	extractedXML := make([][]extractedContextXMLBlock, len(turns))
 	turnsWithBlocks := 0
 	for i, turn := range turns {
 		if turn.Skip || len(turn.Text) < MinCodeBlockDedupBytes {
 			continue
 		}
 		blks := defaultCodeBlockExtractMemo.getOrExtractReadOnly(turn.Text)
+		xmlBlks := extractContextXMLBlocks(turn.Text)
 		if len(blks) > 0 {
 			extracted[i] = blks
+		}
+		if len(xmlBlks) > 0 {
+			extractedXML[i] = xmlBlks
+		}
+		if len(blks) > 0 || len(xmlBlks) > 0 {
 			turnsWithBlocks++
 		}
 	}
@@ -1740,6 +2031,8 @@ func DeduplicateCodeBlocksAcrossTurns(turns []CodeBlockTurn, epochMode bool) Cod
 	turnReplacements := make(map[int][]pendingCodeReplacement)
 	foldedBlock := make(map[[2]int]bool)
 	usedAnchorBlock := make(map[[2]int]bool)
+	foldedXMLBlock := make(map[[2]int]bool)
+	usedXMLAnchorBlock := make(map[[2]int]bool)
 
 	recordFold := func(turnIdx, blockIdx int, victim ExtractedCodeBlock, anchor codeAnchorRef) bool {
 		ptr := FormatCodeBlockBackRef(victim, anchor.block, turns[anchor.turnIdx])
@@ -1770,10 +2063,38 @@ func DeduplicateCodeBlocksAcrossTurns(turns []CodeBlockTurn, epochMode bool) Cod
 		return true
 	}
 
+	recordXMLFold := func(turnIdx, blockIdx int, victim extractedContextXMLBlock, anchor contextXMLAnchorRef) bool {
+		ptr := formatContextXMLBackRef(victim)
+		origSpanBytes := victim.EndOffset - victim.StartOffset
+		if len(ptr) >= origSpanBytes {
+			return false
+		}
+		foldedXMLBlock[[2]int{turnIdx, blockIdx}] = true
+		usedXMLAnchorBlock[[2]int{anchor.turnIdx, anchor.blockIdx}] = true
+		turnReplacements[turnIdx] = append(turnReplacements[turnIdx], pendingCodeReplacement{
+			blockIdx:      blockIdx,
+			anchorTurnIdx: anchor.turnIdx,
+			startOffset:   victim.StartOffset,
+			endOffset:     victim.EndOffset,
+			pointer:       ptr,
+			fold: CodeBlockFold{
+				TurnIdx:       turnIdx,
+				AnchorTurnIdx: anchor.turnIdx,
+				FilePath:      "<" + victim.Tag + ">",
+				LineCount:     victim.LineCount,
+				HashHex:       hex.EncodeToString(victim.Hash[:4]),
+				Pointer:       ptr,
+				SavedBytes:    origSpanBytes - len(ptr),
+			},
+		})
+		return true
+	}
+
 	{
 		// Non-epoch mode:
 		// Pass 1 (newest -> oldest): fold older mutable turns pointing forward to fresher verbatim turns.
 		newerAnchorsByHash := make(map[[32]byte][]codeAnchorRef)
+		newerXMLAnchorsByHash := make(map[[32]byte][]contextXMLAnchorRef)
 		var newerNumberedAnchors []codeAnchorRef
 		registerNewer := func(ref codeAnchorRef) {
 			newerAnchorsByHash[ref.block.Hash] = append(newerAnchorsByHash[ref.block.Hash], ref)
@@ -1784,7 +2105,8 @@ func DeduplicateCodeBlocksAcrossTurns(turns []CodeBlockTurn, epochMode bool) Cod
 		for tIdx := len(turns) - 1; tIdx >= 0; tIdx-- {
 			turn := turns[tIdx]
 			blks := extracted[tIdx]
-			if turn.Skip || len(blks) == 0 {
+			xmlBlks := extractedXML[tIdx]
+			if turn.Skip || (len(blks) == 0 && len(xmlBlks) == 0) {
 				continue
 			}
 			canFoldTurn := turn.Mutable && !turn.ProtectedAnchor
@@ -1798,16 +2120,28 @@ func DeduplicateCodeBlocksAcrossTurns(turns []CodeBlockTurn, epochMode bool) Cod
 				}
 				registerNewer(codeAnchorRef{turnIdx: tIdx, blockIdx: bIdx, block: blk})
 			}
+			for xIdx, xblk := range xmlBlks {
+				if canFoldTurn {
+					if anchor, ok := matchExactContextXMLAnchor(xblk, turn, tIdx, turns, newerXMLAnchorsByHash[xblk.Hash]); ok {
+						if recordXMLFold(tIdx, xIdx, xblk, anchor) {
+							continue
+						}
+					}
+				}
+				newerXMLAnchorsByHash[xblk.Hash] = append(newerXMLAnchorsByHash[xblk.Hash], contextXMLAnchorRef{turnIdx: tIdx, blockIdx: xIdx, block: xblk})
+			}
 		}
 
 		// Pass 2 (oldest -> newest): fold remaining uncached mutable duplicates pointing backward
 		// to earlier immutable cache_control-protected prefix turns (never mutating the prefix!).
 		prefixAnchorsByHash := make(map[[32]byte][]codeAnchorRef)
+		prefixXMLAnchorsByHash := make(map[[32]byte][]contextXMLAnchorRef)
 		var prefixNumberedAnchors []codeAnchorRef
 		for tIdx := 0; tIdx < len(turns); tIdx++ {
 			turn := turns[tIdx]
 			blks := extracted[tIdx]
-			if turn.Skip || len(blks) == 0 {
+			xmlBlks := extractedXML[tIdx]
+			if turn.Skip || (len(blks) == 0 && len(xmlBlks) == 0) {
 				continue
 			}
 			if turn.ImmutableAnchorOnly {
@@ -1818,9 +2152,13 @@ func DeduplicateCodeBlocksAcrossTurns(turns []CodeBlockTurn, epochMode bool) Cod
 						prefixNumberedAnchors = append(prefixNumberedAnchors, ref)
 					}
 				}
+				for xIdx, xblk := range xmlBlks {
+					xref := contextXMLAnchorRef{turnIdx: tIdx, blockIdx: xIdx, block: xblk}
+					prefixXMLAnchorsByHash[xblk.Hash] = append(prefixXMLAnchorsByHash[xblk.Hash], xref)
+				}
 				continue
 			}
-			if !turn.Mutable || turn.ProtectedAnchor || len(prefixAnchorsByHash) == 0 {
+			if !turn.Mutable || turn.ProtectedAnchor || (len(prefixAnchorsByHash) == 0 && len(prefixXMLAnchorsByHash) == 0) {
 				continue
 			}
 			for bIdx, blk := range blks {
@@ -1830,6 +2168,15 @@ func DeduplicateCodeBlocksAcrossTurns(turns []CodeBlockTurn, epochMode bool) Cod
 				}
 				if anchor, ok := findMatchingCodeAnchor(blk, turn, tIdx, turns, prefixAnchorsByHash, prefixNumberedAnchors); ok {
 					_ = recordFold(tIdx, bIdx, blk, anchor)
+				}
+			}
+			for xIdx, xblk := range xmlBlks {
+				key := [2]int{tIdx, xIdx}
+				if foldedXMLBlock[key] || usedXMLAnchorBlock[key] {
+					continue
+				}
+				if anchor, ok := matchExactContextXMLAnchor(xblk, turn, tIdx, turns, prefixXMLAnchorsByHash[xblk.Hash]); ok {
+					_ = recordXMLFold(tIdx, xIdx, xblk, anchor)
 				}
 			}
 		}
@@ -1843,12 +2190,12 @@ func DeduplicateCodeBlocksAcrossTurns(turns []CodeBlockTurn, epochMode bool) Cod
 	sort.Ints(turnIndices)
 	for _, tIdx := range turnIndices {
 		reps := turnReplacements[tIdx]
-		rewritten, changed := applyTurnCodeReplacements(turns[tIdx].Text, reps)
+		rewritten, applied, changed := applyTurnCodeReplacements(turns[tIdx].Text, reps)
 		if !changed {
 			continue
 		}
 		res.Rewritten[tIdx] = rewritten
-		for _, r := range reps {
+		for _, r := range applied {
 			res.UsedAsAnchor[r.anchorTurnIdx] = true
 			res.Folds = append(res.Folds, r.fold)
 		}

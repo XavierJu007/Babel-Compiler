@@ -46,10 +46,12 @@ const (
 	distillLogHeadLines             = 20
 	distillLogTailLines             = 20
 	distillLogMaxDiagLines          = 60
-	distillJSONArraySampleKeepTotal = 5
-	distillJSONMaxStringRunes       = 512
-	distillJSONKeepStringRunes      = 240
-	distillJSONMaxDepth             = 12
+	distillJSONArraySampleKeepTotal  = 5
+	distillJSONMaxStringRunes        = 512
+	distillJSONKeepStringRunes       = 240
+	distillJSONMaxDepth              = 12
+	distillJSONWrappedStringMinRunes = 600
+	distillJSONMaxNestDepth          = 2
 )
 
 var (
@@ -852,33 +854,130 @@ func jsonHasCollapsibleArray(val any, depth int) bool {
 	return false
 }
 
-func distillJSONNode(val any, depth int, inFoldedArray bool) any {
+func cleanToolResultANSIAndCR(s string) string {
+	cleaned := s
+	if strings.IndexByte(cleaned, '\x1b') >= 0 {
+		if strings.Contains(cleaned, "\x1b]") {
+			cleaned = localANSIOSCRE.ReplaceAllString(cleaned, "")
+		}
+		if strings.Contains(cleaned, "\x1b[") {
+			cleaned = localANSIEscapeRE.ReplaceAllString(cleaned, "")
+		}
+	}
+	if strings.IndexByte(cleaned, '\r') >= 0 {
+		cleaned = resolveTerminalCRProgress(cleaned)
+	}
+	return cleaned
+}
+
+func encodeCompactJSON(val any) (string, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(val); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(buf.String(), "\n"), nil
+}
+
+func parseSingleJSONDocument(trimmed string) (any, bool) {
+	if !((strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}")) ||
+		(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]"))) {
+		return nil, false
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+	var parsed any
+	if dec.Decode(&parsed) != nil {
+		return nil, false
+	}
+	var extra any
+	if dec.Decode(&extra) != io.EOF {
+		return nil, false
+	}
+	return parsed, true
+}
+
+func distillJSONWrappedString(v string, origRunes int, jsonNestDepth int) (string, bool) {
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" || strings.HasPrefix(trimmed, "[Babel ") {
+		return v, false
+	}
+	cleaned := cleanToolResultANSIAndCR(v)
+	trimmedClean := strings.TrimSpace(cleaned)
+	if nestedParsed, isNestedJSON := parseSingleJSONDocument(trimmedClean); isNestedJSON {
+		if jsonNestDepth < distillJSONMaxNestDepth {
+			if nestedOut, ok := distillParsedJSONToolResult(nestedParsed, jsonNestDepth+1); ok && len(nestedOut) < len(v) {
+				return nestedOut, true
+			}
+		}
+		// Fail closed on valid nested JSON: never fall through to raw-string mid-slicing.
+		return v, false
+	}
+	if cand := distillTextPayloadDeterministic(cleaned, origRunes); cand != "" && len(cand) < len(v) {
+		return cand, true
+	}
+	if cleaned != v && len(cleaned) < len(v) {
+		return cleaned, true
+	}
+	return v, false
+}
+
+func distillJSONValue(val any, depth int, inFoldedArray bool, foldDeep bool, jsonNestDepth int) (any, bool) {
 	if depth >= distillJSONMaxDepth {
+		if !foldDeep {
+			return val, false
+		}
 		switch v := val.(type) {
 		case map[string]any:
-			return map[string]any{"_babel_omitted_object_keys": len(v)}
+			return map[string]any{"_babel_omitted_object_keys": len(v)}, true
 		case []any:
-			return []any{map[string]any{"_babel_omitted_items": len(v)}}
+			return []any{map[string]any{"_babel_omitted_items": len(v)}}, true
 		}
+		return val, false
 	}
 	switch v := val.(type) {
 	case string:
-		if !inFoldedArray || len(v) <= distillJSONMaxStringRunes {
-			return v
+		if inFoldedArray {
+			if len(v) <= distillJSONMaxStringRunes {
+				return v, false
+			}
+			runes := []rune(v)
+			if len(runes) > distillJSONMaxStringRunes {
+				omitted := len(runes) - distillJSONKeepStringRunes
+				return fmt.Sprintf("%s... [%d chars omitted]", string(runes[:distillJSONKeepStringRunes]), omitted), true
+			}
+			return v, false
 		}
-		runes := []rune(v)
-		if len(runes) > distillJSONMaxStringRunes {
-			omitted := len(runes) - distillJSONKeepStringRunes
-			return fmt.Sprintf("%s... [%d chars omitted]", string(runes[:distillJSONKeepStringRunes]), omitted)
+		if len(v) < distillJSONWrappedStringMinRunes {
+			return v, false
 		}
-		return v
+		origRunes := utf8.RuneCountInString(v)
+		if origRunes < distillJSONWrappedStringMinRunes {
+			return v, false
+		}
+		return distillJSONWrappedString(v, origRunes, jsonNestDepth)
 	case []any:
 		if len(v) <= distillJSONArraySampleKeepTotal {
-			out := make([]any, len(v))
+			var out []any
+			mutated := false
 			for i, item := range v {
-				out[i] = distillJSONNode(item, depth+1, inFoldedArray)
+				nextItem, ch := distillJSONValue(item, depth+1, inFoldedArray, foldDeep, jsonNestDepth)
+				if ch {
+					if out == nil {
+						out = make([]any, len(v))
+						copy(out, v[:i])
+					}
+					mutated = true
+				}
+				if out != nil {
+					out[i] = nextItem
+				}
 			}
-			return out
+			if !mutated {
+				return v, false
+			}
+			return out, true
 		}
 		keep := make([]bool, len(v))
 		keep[0] = true
@@ -910,9 +1009,14 @@ func distillJSONNode(val any, depth int, inFoldedArray bool) any {
 			i = j
 		}
 		out := make([]any, 0, 8+keptAnomalies)
+		mutated := false
 		for i := 0; i < len(v); {
 			if keep[i] {
-				out = append(out, distillJSONNode(v[i], depth+1, true))
+				nextItem, ch := distillJSONValue(v[i], depth+1, true, foldDeep, jsonNestDepth)
+				if ch {
+					mutated = true
+				}
+				out = append(out, nextItem)
 				i++
 				continue
 			}
@@ -921,19 +1025,52 @@ func distillJSONNode(val any, depth int, inFoldedArray bool) any {
 				j++
 			}
 			out = append(out, map[string]any{"_babel_omitted_items": j - i})
+			mutated = true
 			i = j
 		}
-		return out
+		return out, mutated
 	case map[string]any:
 		// Preserve all object keys faithfully; never drop unknown business fields alphabetically.
-		out := make(map[string]any, len(v))
+		var out map[string]any
+		mutated := false
 		for k, item := range v {
-			out[k] = distillJSONNode(item, depth+1, inFoldedArray)
+			nextItem, ch := distillJSONValue(item, depth+1, inFoldedArray, foldDeep, jsonNestDepth)
+			if ch {
+				if out == nil {
+					out = make(map[string]any, len(v))
+					for pk, pv := range v {
+						out[pk] = pv
+					}
+				}
+				out[k] = nextItem
+				mutated = true
+			}
 		}
-		return out
+		if !mutated {
+			return v, false
+		}
+		return out, true
 	default:
-		return val
+		return val, false
 	}
+}
+
+func distillParsedJSONToolResult(parsed any, jsonNestDepth int) (string, bool) {
+	hasCollapsibleArray := jsonHasCollapsibleArray(parsed, 0)
+	nextVal, mutated := distillJSONValue(parsed, 0, false, hasCollapsibleArray, jsonNestDepth)
+	if !mutated && !hasCollapsibleArray {
+		return "", false
+	}
+	encoded, err := encodeCompactJSON(nextVal)
+	if err != nil {
+		return "", false
+	}
+	return encoded, true
+}
+
+func distillJSONNode(val any, depth int, inFoldedArray bool) any {
+	out, _ := distillJSONValue(val, depth, inFoldedArray, true, 0)
+	return out
 }
 
 func distillToolResultCode(lines []string, origRunes int) string {
@@ -2249,6 +2386,129 @@ func hasFoldStopPrefixCI(t string) bool {
 	return false
 }
 
+func isValidPkgIdentChars(s string, allowAtSlash bool) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+			continue
+		}
+		if allowAtSlash && (c == '@' || c == '/') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isUVSummaryLine(t string) bool {
+	lower := strings.ToLower(t)
+	return (strings.Contains(lower, " package in ") || strings.Contains(lower, " packages in "))
+}
+
+func isUVPkgDiffLine(t string) bool {
+	if len(t) < 6 || (t[0] != '+' && t[0] != '-' && t[0] != '~') || t[1] != ' ' {
+		return false
+	}
+	rest := strings.TrimSpace(t[2:])
+	if rest == "" {
+		return false
+	}
+	tok := rest
+	if sp := strings.IndexAny(tok, " \t"); sp > 0 {
+		tok = tok[:sp]
+	}
+	eq := strings.Index(tok, "==")
+	if eq <= 0 || eq+2 >= len(tok) {
+		return false
+	}
+	pkg := tok[:eq]
+	ver := tok[eq+2:]
+	if !isValidPkgIdentChars(pkg, false) {
+		return false
+	}
+	return (ver[0] >= '0' && ver[0] <= '9') || (len(ver) >= 2 && (ver[0] == 'v' || ver[0] == 'V') && ver[1] >= '0' && ver[1] <= '9')
+}
+
+func isUVProgressActionLine(t string) bool {
+	if isUVSummaryLine(t) {
+		return false
+	}
+	for _, pfx := range [...]string{"Prepared ", "Installed ", "Resolved ", "Built ", "Building ", "Uninstalled ", "Audited "} {
+		if strings.HasPrefix(t, pfx) {
+			rest := strings.TrimSpace(t[len(pfx):])
+			if rest == "" {
+				return false
+			}
+			lower := strings.ToLower(rest)
+			if strings.Contains(lower, "error") || strings.Contains(lower, "warn") || strings.Contains(lower, "fail") {
+				return false
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func isYarnBerryProgressLine(t string) bool {
+	if !strings.HasPrefix(t, "➤ YN0000:") && !strings.HasPrefix(t, "➤ YN0013:") {
+		return false
+	}
+	lower := strings.ToLower(t)
+	for _, stop := range [...]string{"done in ", "done with ", "failed", "error", "warn", "exception", "fatal"} {
+		if strings.Contains(lower, stop) {
+			return false
+		}
+	}
+	return true
+}
+
+func isBunInstallLine(t string) bool {
+	if strings.HasPrefix(t, "+ ") {
+		rest := strings.TrimSpace(t[2:])
+		if rest == "" {
+			return false
+		}
+		tok := rest
+		if sp := strings.IndexAny(tok, " \t"); sp > 0 {
+			tok = tok[:sp]
+		}
+		at := strings.LastIndexByte(tok, '@')
+		if at <= 0 || at+1 >= len(tok) {
+			return false
+		}
+		if tok[0] == '@' {
+			slash := strings.IndexByte(tok, '/')
+			if slash <= 1 || at <= slash+1 {
+				return false
+			}
+		}
+		pkg := tok[:at]
+		ver := tok[at+1:]
+		if !isValidPkgIdentChars(pkg, true) {
+			return false
+		}
+		c := ver[0]
+		if (c >= '0' && c <= '9') || c == '^' || c == '~' {
+			return true
+		}
+		if (c == 'v' || c == 'V') && len(ver) >= 2 && ver[1] >= '0' && ver[1] <= '9' {
+			return true
+		}
+		return strings.HasPrefix(ver, "workspace:") || strings.HasPrefix(ver, "npm:") || strings.HasPrefix(ver, "github:") || strings.HasPrefix(ver, "file:") || strings.HasPrefix(ver, "link:")
+	}
+	if strings.HasPrefix(t, "installed ") {
+		lower := strings.ToLower(t)
+		if strings.Contains(lower, "error") || strings.Contains(lower, "warn") || strings.Contains(lower, "fail") {
+			return false
+		}
+		return len(strings.TrimSpace(t[len("installed "):])) > 0
+	}
+	return false
+}
+
 func packageManagerProgressKind(line string) (kind string, ok bool) {
 	t := strings.TrimSpace(line)
 	if t == "" || hasFoldStopPrefixCI(t) {
@@ -2270,6 +2530,12 @@ func packageManagerProgressKind(line string) (kind string, ok bool) {
 		isPnpmPlusBarLine(t) ||
 		(strings.Contains(t, "node_modules/") && (strings.HasSuffix(t, "postinstall: Done") || strings.HasSuffix(t, "prepare: Done") || strings.Contains(t, " postinstall$ ") || strings.Contains(t, " prepare$ "))):
 		return "pnpm", true
+	case isYarnBerryProgressLine(t):
+		return "yarn", true
+	case isBunInstallLine(t):
+		return "bun", true
+	case isUVPkgDiffLine(t) || isUVProgressActionLine(t):
+		return "uv", true
 	case strings.HasPrefix(t, "Collecting ") ||
 		strings.HasPrefix(t, "Using cached ") ||
 		strings.HasPrefix(t, "Requirement already satisfied: ") ||
@@ -2307,7 +2573,206 @@ func samePkgProgressGroup(a, b string) (merged string, ok bool) {
 	return "", false
 }
 
+func isValidGolangciLinterName(s string) bool {
+	if len(s) < 2 || len(s) > 32 || s[0] < 'a' || s[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func parseGolangciLintLine(line string) (file, lineCol, linter, rulePrefix, msg string, ok bool) {
+	t := strings.TrimSuffix(line, "\r")
+	if !strings.HasSuffix(t, ")") {
+		return "", "", "", "", "", false
+	}
+	f, lc, code, rawMsg, okDiag := parseCompilerDiagLine(t)
+	if !okDiag || code != "" || !strings.HasSuffix(f, ".go") {
+		return "", "", "", "", "", false
+	}
+	openParen := strings.LastIndex(rawMsg, " (")
+	if openParen <= 0 || openParen+2 >= len(rawMsg)-1 {
+		return "", "", "", "", "", false
+	}
+	lName := rawMsg[openParen+2 : len(rawMsg)-1]
+	if !isValidGolangciLinterName(lName) {
+		return "", "", "", "", "", false
+	}
+	body := strings.TrimSpace(rawMsg[:openParen])
+	if body == "" {
+		return "", "", "", "", "", false
+	}
+	if colon := strings.Index(body, ": "); colon > 1 && colon <= 24 {
+		cand := body[:colon]
+		if isGolangciRulePrefix(cand) {
+			rulePrefix = cand
+		}
+	}
+	return f, lc, lName, rulePrefix, body, true
+}
+
+func isGolangciRulePrefix(s string) bool {
+	if len(s) < 2 || len(s) > 24 {
+		return false
+	}
+	if !((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeGolangciMsg(msg string) string {
+	var b strings.Builder
+	b.Grow(len(msg))
+	inDigits := false
+	for i := 0; i < len(msg); {
+		c := msg[i]
+		if c == '`' || c == '"' || c == '\'' {
+			inDigits = false
+			end := strings.IndexByte(msg[i+1:], c)
+			if end >= 0 && end <= 96 {
+				b.WriteByte(c)
+				b.WriteByte('*')
+				b.WriteByte(c)
+				i += end + 2
+				continue
+			}
+		}
+		if c >= '0' && c <= '9' {
+			if !inDigits {
+				b.WriteByte('#')
+				inDigits = true
+			}
+			i++
+			continue
+		}
+		inDigits = false
+		b.WriteByte(c)
+		i++
+	}
+	return b.String()
+}
+
+func foldGolangciLintDiags(lines []string) ([]string, int) {
+	type glEntry struct {
+		startIdx int
+		endIdx   int
+		fileLoc  string
+		label    string
+		groupID  int
+	}
+	var entries []glEntry
+	var sigToGroup map[string]int
+	var groups [][]int
+
+	for i := 0; i < len(lines); {
+		f, lc, linter, rulePrefix, body, ok := parseGolangciLintLine(lines[i])
+		if !ok {
+			i++
+			continue
+		}
+		if sigToGroup == nil {
+			sigToGroup = make(map[string]int, 8)
+		}
+		end := i + 1
+		// Capture optional indented source snippet + caret lines immediately after the finding.
+		for end < len(lines) && end < i+4 {
+			nxt := strings.TrimSuffix(lines[end], "\r")
+			if nxt == "" || (nxt[0] != '\t' && !strings.HasPrefix(nxt, "  ")) {
+				break
+			}
+			if _, _, _, _, _, isNext := parseGolangciLintLine(nxt); isNext {
+				break
+			}
+			end++
+		}
+		var sig, label string
+		if rulePrefix != "" {
+			sig = linter + "|R|" + rulePrefix
+			label = linter + " " + rulePrefix
+		} else {
+			sig = linter + "|M|" + normalizeGolangciMsg(body)
+			label = linter
+		}
+		gid, exists := sigToGroup[sig]
+		if !exists {
+			gid = len(groups)
+			sigToGroup[sig] = gid
+			groups = append(groups, nil)
+		}
+		idx := len(entries)
+		entries = append(entries, glEntry{
+			startIdx: i,
+			endIdx:   end,
+			fileLoc:  f + ":" + lc,
+			label:    label,
+			groupID:  gid,
+		})
+		groups[gid] = append(groups[gid], idx)
+		i = end
+	}
+	if len(entries) < 3 {
+		return lines, 0
+	}
+	hasFoldable := false
+	for _, grp := range groups {
+		if len(grp) >= 3 {
+			hasFoldable = true
+			break
+		}
+	}
+	if !hasFoldable {
+		return lines, 0
+	}
+	out := make([]string, 0, len(lines))
+	folded := 0
+	cursor := 0
+	for i := 0; i < len(lines); {
+		for cursor < len(entries) && entries[cursor].startIdx < i {
+			cursor++
+		}
+		if cursor < len(entries) && entries[cursor].startIdx == i {
+			ent := entries[cursor]
+			grp := groups[ent.groupID]
+			if len(grp) >= 3 {
+				if grp[0] == cursor {
+					out = append(out, lines[ent.startIdx:ent.endIdx]...)
+					locs := make([]string, 0, len(grp)-1)
+					for _, gIdx := range grp[1:] {
+						locs = append(locs, entries[gIdx].fileLoc)
+					}
+					out = append(out, fmt.Sprintf("[... +%d more (%s) findings at %s (%d total)]", len(grp)-1, ent.label, formatRustLocList(locs), len(grp)))
+					folded += len(grp) - 1
+				}
+				cursor++
+				i = ent.endIdx
+				continue
+			}
+			out = append(out, lines[ent.startIdx:ent.endIdx]...)
+			cursor++
+			i = ent.endIdx
+			continue
+		}
+		out = append(out, lines[i])
+		i++
+	}
+	return out, folded
+}
+
 func foldCompilerDiagsAndRepeats(lines []string) ([]string, int) {
+	lines, glFolded := foldGolangciLintDiags(lines)
+
 	type diagEntry struct {
 		startIdx int
 		endIdx   int
@@ -2368,7 +2833,7 @@ func foldCompilerDiagsAndRepeats(lines []string) ([]string, int) {
 	}
 
 	out := make([]string, 0, len(lines))
-	folded := 0
+	folded := glFolded
 	diagCursor := 0
 	for i := 0; i < len(lines); {
 		for diagCursor < len(diags) && diags[diagCursor].startIdx < i {
@@ -2438,7 +2903,7 @@ func foldCompilerDiagsAndRepeats(lines []string) ([]string, int) {
 			}
 		}
 
-		// Fold consecutive package-manager / build progress lines (cargo, pip, npm, pnpm; >= 4 lines)
+		// Fold consecutive package-manager / build progress lines (cargo, pip, uv, npm, pnpm, yarn, bun; >= 4 lines)
 		if kind, ok := packageManagerProgressKind(lines[i]); ok {
 			mergedKind := kind
 			j := i + 1
@@ -2461,10 +2926,16 @@ func foldCompilerDiagsAndRepeats(lines []string) ([]string, int) {
 					label = "cargo build steps"
 				case "pip":
 					label = "pip install steps"
+				case "uv":
+					label = "uv install steps"
 				case "npm":
 					label = "npm install steps"
 				case "pnpm":
 					label = "pnpm install steps"
+				case "yarn":
+					label = "yarn install steps"
+				case "bun":
+					label = "bun install steps"
 				}
 				out = append(out, lines[i], fmt.Sprintf("... [folded %d %s (%d total)] ...", j-i-2, label, j-i), lines[j-1])
 				folded += j - i - 2
@@ -2475,7 +2946,8 @@ func foldCompilerDiagsAndRepeats(lines []string) ([]string, int) {
 
 		// Fold consecutive parameterized passing/info lines (>= 4 consecutive lines sharing normalized template)
 		t := strings.TrimSpace(lines[i])
-		if t != "" && (strings.HasPrefix(t, "✓ ") || strings.HasPrefix(t, "--- PASS: ") || strings.HasPrefix(t, "⚠ ") || strings.HasPrefix(t, "(!) ") || isFoldableRepeatedLogLine(t)) {
+		isGenericPass := strings.HasPrefix(t, "PASS ") && !hasFoldStopPrefixCI(t) && !strings.Contains(t, "FAIL") && !strings.Contains(t, "ERROR")
+		if t != "" && (strings.HasPrefix(t, "✓ ") || strings.HasPrefix(t, "--- PASS: ") || isGenericPass || strings.HasPrefix(t, "⚠ ") || strings.HasPrefix(t, "(!) ") || isFoldableRepeatedLogLine(t)) {
 			tmpl := normalizeLogSignatureText(t)
 			j := i + 1
 			for j < len(lines) {
@@ -2594,9 +3066,38 @@ func appendDiagLinesFoldingDeepTree(out, lines []string, code string, start, end
 func distillLogOutputDeterministic(cleaned string, origRunes int) string {
 	lines := strings.Split(cleaned, "\n")
 	if len(lines) < 10 {
+		if strings.Contains(cleaned, "... [Babel 已折叠中间 ") {
+			return ""
+		}
 		runes := []rune(cleaned)
 		if len(runes) <= 1300 {
 			return ""
+		}
+		if len(lines) >= 2 {
+			hasDiagLine := false
+			for _, ln := range lines {
+				if isPass4DiagnosticLine(ln) {
+					hasDiagLine = true
+					break
+				}
+			}
+			if hasDiagLine {
+				outLines := make([]string, len(lines))
+				foldedAny := false
+				for i, ln := range lines {
+					lr := []rune(ln)
+					if len(lr) > 600 && !isPass4DiagnosticLine(ln) {
+						omitted := len(lr) - 400
+						outLines[i] = fmt.Sprintf("%s... [Babel 已折叠中间 %d 字] ...%s", string(lr[:240]), omitted, string(lr[len(lr)-160:]))
+						foldedAny = true
+					} else {
+						outLines[i] = ln
+					}
+				}
+				if foldedAny {
+					return strings.Join(outLines, "\n")
+				}
+			}
 		}
 		omitted := len(runes) - 1200
 		return fmt.Sprintf("%s\n... [Babel 已折叠中间 %d 字] ...\n%s", string(runes[:800]), omitted, string(runes[len(runes)-400:]))
@@ -2658,8 +3159,9 @@ func distillLogOutputDeterministic(cleaned string, origRunes int) string {
 		totalFolded += colFolded
 	}
 
-	// Pass 2e: Multi-line Rust/Clippy diagnostic blocks and ESLint stylish runs.
-	if len(cur) >= 6 && (strings.Contains(cleaned, "--> ") || strings.Contains(cleaned, " error ") || strings.Contains(cleaned, " warning ")) {
+	// Pass 2e: Multi-line Rust/Clippy, ESLint stylish, Ruff, and Biome diagnostic blocks.
+	if len(cur) >= 6 && (strings.Contains(cleaned, "--> ") || strings.Contains(cleaned, " error ") || strings.Contains(cleaned, " warning ") ||
+		strings.Contains(cleaned, " | ") || strings.Contains(cleaned, " │ ") || strings.Contains(cleaned, "lint/") || strings.Contains(cleaned, "= help:") || strings.Contains(cleaned, "━")) {
 		var blockFolded int
 		cur, blockFolded = distillCompilerBlocksLines(cur)
 		totalFolded += blockFolded
@@ -2947,109 +3449,18 @@ func distillToolResultWithOptions(original string, countTokens TokenCounterFunc,
 	if err != nil || origTok <= 0 {
 		return original, 0, 0, false
 	}
-	cleaned := original
-	if strings.IndexByte(cleaned, '\x1b') >= 0 {
-		if strings.Contains(cleaned, "\x1b]") {
-			cleaned = localANSIOSCRE.ReplaceAllString(cleaned, "")
-		}
-		if strings.Contains(cleaned, "\x1b[") {
-			cleaned = localANSIEscapeRE.ReplaceAllString(cleaned, "")
-		}
-	}
-	if strings.IndexByte(cleaned, '\r') >= 0 {
-		cleaned = resolveTerminalCRProgress(cleaned)
-	}
+	cleaned := cleanToolResultANSIAndCR(original)
 	trimmed := strings.TrimSpace(cleaned)
 
 	var distilled string
-	if (strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}")) ||
-		(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")) {
-		dec := json.NewDecoder(strings.NewReader(trimmed))
-		dec.UseNumber()
-		var parsed any
-		if dec.Decode(&parsed) == nil {
-			var extra any
-			if dec.Decode(&extra) == io.EOF && jsonHasCollapsibleArray(parsed, 0) {
-				if marshaled, mErr := json.Marshal(distillJSONNode(parsed, 0, false)); mErr == nil {
-					distilled = string(marshaled)
-				}
-			}
+	if parsed, isValidJSON := parseSingleJSONDocument(trimmed); isValidJSON {
+		// Structure-preserving JSON-aware distillation; fail closed to intact valid JSON
+		// (NEVER fall through to raw-string head/tail mid-slicing that breaks JSON syntax).
+		if out, ok := distillParsedJSONToolResult(parsed, 0); ok {
+			distilled = out
 		}
-	}
-	if distilled == "" {
-		var pooledLinesPtr *[]string
-		var lines []string
-		defer func() {
-			if lines == nil {
-				return
-			}
-			clear(lines)
-			if cap(lines) <= maxPooledDistillLines {
-				if pooledLinesPtr == nil {
-					pooledLinesPtr = new([]string)
-				}
-				*pooledLinesPtr = lines[:0]
-				distillLinesPool.Put(pooledLinesPtr)
-			} else if pooledLinesPtr != nil {
-				distillLinesPool.Put(pooledLinesPtr)
-			}
-		}()
-		getLines := func() []string {
-			if lines == nil {
-				var buf []string
-				if v := distillLinesPool.Get(); v != nil {
-					pooledLinesPtr = v.(*[]string)
-					buf = *pooledLinesPtr
-				}
-				lines = splitLinesInto(cleaned, buf)
-			}
-			return lines
-		}
-		if looksLikeGitDiff(cleaned) {
-			distilled = distillGitDiffLines(getLines())
-		} else {
-			var isGrep, checkedGrep bool
-			var isCode, checkedCode bool
-			checkGrep := func() bool {
-				if !checkedGrep {
-					isGrep = looksLikeGrepOutput(cleaned)
-					checkedGrep = true
-				}
-				return isGrep
-			}
-			checkCode := func() bool {
-				if !checkedCode {
-					isCode = looksLikeCodeToolOutput(cleaned)
-					checkedCode = true
-				}
-				return isCode
-			}
-			if looksLikeDirListingOnly(cleaned) {
-				distilled = distillDirListingOnlyLinesCore(getLines(), origRunes)
-			}
-			if distilled == "" && hasFoldableBase64DataURI(cleaned) {
-				distilled = distillBase64DataURIText(cleaned, origRunes)
-			}
-			if distilled == "" && !checkGrep() && !checkCode() {
-				isTest := looksLikeMultiPkgTestSummary(cleaned)
-				isInfra := looksLikeBuildKitOrInfraPlan(cleaned)
-				if isTest || isInfra {
-					distilled = distillSpecializedTestOrInfraLinesCore(getLines(), origRunes, isTest, isInfra)
-				}
-			}
-			if distilled == "" {
-				if checkGrep() {
-					distilled = distillGrepSearchLines(getLines(), origRunes)
-				}
-				if distilled == "" && !checkGrep() {
-					if checkCode() {
-						distilled = distillToolResultCode(getLines(), origRunes)
-					} else {
-						distilled = distillToolResultLogOrText(cleaned, origRunes)
-					}
-				}
-			}
-		}
+	} else {
+		distilled = distillTextPayloadDeterministic(cleaned, origRunes)
 	}
 	if strings.TrimSpace(distilled) == "" || distilled == original {
 		return original, origTok, origTok, false
@@ -3071,6 +3482,93 @@ func distillToolResultWithOptions(original string, countTokens TokenCounterFunc,
 		return original, origTok, origTok, false
 	}
 	return distilled, origTok, compTok, true
+}
+
+func distillTextPayloadDeterministic(cleaned string, origRunes int) string {
+	var pooledLinesPtr *[]string
+	var lines []string
+	defer func() {
+		if lines == nil {
+			return
+		}
+		clear(lines)
+		if cap(lines) <= maxPooledDistillLines {
+			if pooledLinesPtr == nil {
+				pooledLinesPtr = new([]string)
+			}
+			*pooledLinesPtr = lines[:0]
+			distillLinesPool.Put(pooledLinesPtr)
+		} else if pooledLinesPtr != nil {
+			distillLinesPool.Put(pooledLinesPtr)
+		}
+	}()
+	getLines := func() []string {
+		if lines == nil {
+			var buf []string
+			if v := distillLinesPool.Get(); v != nil {
+				pooledLinesPtr = v.(*[]string)
+				buf = *pooledLinesPtr
+			}
+			lines = splitLinesInto(cleaned, buf)
+		}
+		return lines
+	}
+	if looksLikeGitDiff(cleaned) {
+		return distillGitDiffLines(getLines())
+	}
+	if looksLikeGitStatus(cleaned) {
+		if out := distillGitStatusLines(getLines(), origRunes); out != "" {
+			return out
+		}
+	}
+	if looksLikeGitLog(cleaned) {
+		if out := distillGitLogLines(getLines(), origRunes); out != "" {
+			return out
+		}
+	}
+	var isGrep, checkedGrep bool
+	var isCode, checkedCode bool
+	checkGrep := func() bool {
+		if !checkedGrep {
+			isGrep = looksLikeGrepOutput(cleaned)
+			checkedGrep = true
+		}
+		return isGrep
+	}
+	checkCode := func() bool {
+		if !checkedCode {
+			isCode = looksLikeCodeToolOutput(cleaned)
+			checkedCode = true
+		}
+		return isCode
+	}
+	var distilled string
+	if looksLikeDirListingOnly(cleaned) {
+		distilled = distillDirListingOnlyLinesCore(getLines(), origRunes)
+	}
+	if distilled == "" && hasFoldableBase64DataURI(cleaned) {
+		distilled = distillBase64DataURIText(cleaned, origRunes)
+	}
+	if distilled == "" && !checkGrep() && !checkCode() {
+		isTest := looksLikeMultiPkgTestSummary(cleaned)
+		isInfra := looksLikeBuildKitOrInfraPlan(cleaned)
+		if isTest || isInfra {
+			distilled = distillSpecializedTestOrInfraLinesCore(getLines(), origRunes, isTest, isInfra)
+		}
+	}
+	if distilled == "" {
+		if checkGrep() {
+			distilled = distillGrepSearchLines(getLines(), origRunes)
+		}
+		if distilled == "" && !checkGrep() {
+			if checkCode() {
+				distilled = distillToolResultCode(getLines(), origRunes)
+			} else {
+				distilled = distillToolResultLogOrText(cleaned, origRunes)
+			}
+		}
+	}
+	return distilled
 }
 
 func distillToolOutput(original string, countTokens TokenCounterFunc, requiredKeywords []string) (out string, origTok, compTok int, changed, distilled bool) {
