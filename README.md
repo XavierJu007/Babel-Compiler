@@ -6,7 +6,7 @@
 
 **A local prompt compiler and transparent LLM proxy. It compresses redundant prompt text between your AI client and your model provider, and keeps the original whenever a check fails.**
 
-- **Compact**: one fixed mixed-language shallow-tree format that uses public terms, abbreviations and symbols for actors, conditions and dependencies.
+- **Compact**: one fixed mixed-language shallow-tree format that uses public terms, abbreviations and symbols for actors, conditions and dependencies (English-dominant prompts stay in English even with incidental CJK literals).
 - **Self-explanatory**: no private codebook or legend; write your own domain dictionaries.
 - **Verifiable**: token counts and semantic equivalence checks. The proxy adopts a candidate only if the check passes and it is shorter.
 
@@ -50,7 +50,7 @@ Then configure, start, and wire your coding agents in three commands:
 ```bash
 babel init       # interactive setup (upstreams, optional compiler model, preset)
 babel serve      # start the local transparent proxy + web console (127.0.0.1:8080)
-babel install    # reversibly wire Claude Code / Codex CLI / Gemini CLI / OpenCode
+babel install    # reversibly wire Claude Code / Codex / Gemini / OpenCode (+ claude-desktop --mcp, --target shell for zsh/bash/fish/pwsh)
 babel upgrade    # self-update to the latest release (or: babel --update)
 ```
 
@@ -101,9 +101,9 @@ Your client keeps its own API key or login; Babel forwards it unchanged across A
 
 - `babel wrap` auto-reuses a healthy `127.0.0.1:8080` proxy (pass `-serve <host:port>` for custom ports), injects loopback `NO_PROXY`, and forwards `SIGINT` cleanly. Cursor routes custom base URLs through its cloud and cannot reach `127.0.0.1`.
 - Free compiler model: local Ollama (`http://127.0.0.1:11434/v1/chat/completions`, key `ollama`, model `qwen2.5:7b`), or choose a strategy preset (`local_only` / `instant` / `balanced` / `custom`)—use `local_only` for strictly lossless zero-LLM deterministic compaction, or `instant` for a non-blocking `250ms` cache/local fast path with async warmup. Use **Dry-Run Lab** (`-dry-run` or `POST /api/dry-run/lab`) to measure potential savings safely—`stop` ends the experiment into `passthrough` mode, while `enable_compression` switches to `active` live compression.
-- Verify with `babel doctor -json` (or `babel doctor -serve <host:port> -json`, checking local HMAC instance proof before probing `/api/*` auth) and the console's 3 decoupled test actions (`/api/test/upstream`, `/api/test/compiler`, `/api/test/proxy`). In the console: 「透明代理」 shows live requests, per-stage Request Inspector observations, and separate Session vs Ledger scope; 「历史记录」 (`GET/DELETE /api/history`) persists 30-day redacted logs; and 「节省看板」 + Cost Ledger (`GET /api/ledger`) separate actual proxy savings, compiler workbench reduction, Dry-Run potential, and net USD ROI (polled with auth-safe weak ETag `304`).
+- Verify with `babel doctor -json` (or `babel doctor -serve <host:port> -json`, checking local HMAC instance proof before probing `/api/*` auth), the console's 3-step Guided Verification Onboarding Stepper, and its 3 decoupled test actions (`/api/test/upstream`, `/api/test/compiler`, `/api/test/proxy`). In the console: 「透明代理」 pairs a live list (`↑`/`↓`/`Enter` keyboard nav) and telemetry-reactive 3D Lattice with a Request Inspector (Waterfall Timeline, Token-Role Delta Bar, and "Simulate Policy in Compiler"), Dry-Run Lab, and separate Session vs Ledger scope; 「提示词编译台」 adds side-by-side Policy Compare mode; 「历史记录」 (`GET/DELETE /api/history`) persists 30-day redacted logs; and 「节省看板」 + Cost Ledger (`GET /api/ledger`) separate actual proxy savings, compiler reduction, Dry-Run potential, and net USD ROI—with CSV/JSON export, Breakdown → History drill-down, and auth-safe weak ETag `304` polling.
 
-The first request often passes through unchanged while compiling in the background; savings accrue once prompts repeat. Even without a compiler model, `<1ms` deterministic local compaction and cross-turn duplicate elision shrink historical `tool_result` outputs outside `keep_recent`/cache prefixes (strictly lossless under `local_only` / `tool_result_distill=off`). Enabling optional lossy structural distillation (`epoch` / `aggressive`) further summarizes older tool outputs—preserving head/tail context and diagnostics while folding repeated or middle sections across grep/rg, Rust/Clippy, ESLint/tsc, pytest/go test/cargo test/jest/vitest, `git diff`, Python/JS/Go tracebacks, JSON arrays/NDJSON, and Markdown/columnar tables.
+The first request often passes through unchanged while compiling in the background; savings accrue once prompts repeat. Even without a compiler model, `<1ms` deterministic local compaction, cross-turn duplicate elision, `$defs`/`definitions` schema GC & OpenAPI noise pruning, and nested OpenAI/Gemini `cache_control` prefix protection shrink repeated prompts and historical `tool_result` outputs outside `keep_recent`/cache prefixes (strictly lossless under `local_only` / `tool_result_distill=off`). Enabling deterministic structural distillation (`epoch` / `aggressive`) further summarizes older tool outputs—preserving head/tail context and diagnostics while folding repeated or verbose sections across grep/rg, Rust/Clippy/Cargo doctests, ESLint/`tsc` deep type trees, Gradle/Maven, pytest/go test/cargo test/jest/vitest, `git diff`, `kubectl describe`/K8s YAML, `gh`/`curl` HTTP dumps, Vite/Next/Rollup build tables, Python/JS/Go tracebacks, JSON arrays/NDJSON, and Markdown/columnar tables.
 
 ## Common commands
 
@@ -111,7 +111,7 @@ The first request often passes through unchanged while compiling in the backgrou
 babel init                              # interactive setup (upstreams, compiler model, preset)
 babel serve 127.0.0.1:8080              # web console + proxy on loopback (default)
 babel serve --lan                       # trusted LAN / headless Linux server (prints LAN URLs)
-babel install                           # reversibly wire coding agents (add --mcp for MCP server)
+babel install                           # reversibly wire agents (+ claude-desktop --mcp, --target shell for zsh/bash/fish/pwsh)
 babel status                            # live local daemon status, preset & update check
 babel upgrade                           # self-update to the latest release (alias: babel --update)
 babel wrap -- claude                    # run a CLI client through Babel for one session
@@ -119,7 +119,7 @@ babel doctor -json                      # read-only check (HMAC instance proof +
 babel daemon list                       # inspect or stop active local Babel daemons
 babel -f prompt.md -gate -o out.txt     # compile a file with strict checking
 babel analyze -f prompt.md              # zero-LLM savings estimate
-babel mcp -profile deepseek             # stdio MCP server (TTY-guarded, local_fast, blind, …)
+babel mcp -profile deepseek             # stdio MCP server (resources/list+read: babel://domains, babel://config/summary; tools: babel_doctor, babel_proxy_ledger, babel_preview_compaction, …)
 babel completion fish                   # shell completions: bash | zsh | fish | powershell
 ```
 
