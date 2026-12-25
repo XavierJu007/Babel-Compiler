@@ -341,20 +341,34 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
     ],
   );
 
+  const hasSnapshotRef = useRef(false);
+  hasSnapshotRef.current = snapshot !== null;
+
   const acceptIdleLogsSnapshot = useCallback(
-    (data: ProxyLogsResponse, meta: { startedAt: number }) => handleSnapshot(data, meta.startedAt),
-    [handleSnapshot],
+    (data: ProxyLogsResponse, meta: { startedAt: number }) => {
+      const acceptedGlobal = handleSnapshot(data, meta.startedAt);
+      if (acceptedGlobal) return true;
+      if (isOffline) return false;
+      const activeInstanceId = health?.instance_id?.trim() || '';
+      const payloadInstanceId = data.instance_id?.trim() || '';
+      if (activeInstanceId && payloadInstanceId && activeInstanceId !== payloadInstanceId) {
+        return false;
+      }
+      return !hasSnapshotRef.current;
+    },
+    [handleSnapshot, health?.instance_id, isOffline],
   );
 
   // Silent State-A polling (no hidden DOM / aria-hidden focus trap): fetches setup metadata and
   // auto-transitions to State B as soon as the first proxied request arrives.
-  useServerQuery<ProxyLogsResponse>({
+  const idleLogsQuery = useServerQuery<ProxyLogsResponse>({
     queryFn: (signal) => apiClient.getLogs({ page: 1, page_size: 5, view: 'summary' }, signal),
     deps: [authRevision, refreshSignal],
     enabled: !hasTraffic,
     pollIntervalMs: 5000,
     acceptResult: acceptIdleLogsSnapshot,
   });
+  const effectiveSetup = snapshot?.setup ?? idleLogsQuery.data?.setup;
 
   // Single authoritative runtime badge (never shows "实时编译启用" when offline!)
   const runtimeStatusBadge: { tone: StatusTone; label: string } = isOffline
@@ -524,7 +538,7 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
             </Button>
           </div>
           <div className="flex-1 overflow-y-auto p-4">
-            <ClientOnboardingPanel health={health} setup={snapshot?.setup} />
+            <ClientOnboardingPanel health={health} setup={effectiveSetup} />
           </div>
         </aside>
       </div>,
@@ -622,7 +636,7 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
         <div className="space-y-4">
           <FirstRunOnboarding
             health={health}
-            setup={snapshot?.setup}
+            setup={effectiveSetup}
             onNavigate={onNavigate}
             onTrafficProbeDone={triggerRefresh}
           />
@@ -821,7 +835,7 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
               metrics={metrics}
               proxySpeed={proxySpeed}
               breakdown={breakdown}
-              setup={snapshot?.setup}
+              setup={effectiveSetup}
               upstreams={upstreams}
             />
           </div>
@@ -968,7 +982,7 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
               metrics={metrics}
               proxySpeed={proxySpeed}
               breakdown={breakdown}
-              setup={snapshot?.setup}
+              setup={effectiveSetup}
               upstreams={upstreams}
             />
           </div>

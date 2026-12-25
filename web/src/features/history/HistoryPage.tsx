@@ -36,14 +36,29 @@ import {
 } from '../../shared/grouping/requestGroups';
 import type { ViewProps } from '../proxy/ProxyPage';
 
-function formatCompactHistoryTimestamp(raw?: string): string {
+function splitCompactHistoryTimestamp(raw?: string): { datePrefix: string | null; timeText: string } {
   const value = String(raw || '').trim();
-  if (!value) return '—';
+  if (!value) return { datePrefix: null, timeText: '—' };
   const match = value.match(/^\d{4}-(\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})/);
   if (match) {
-    return `${match[1]} ${match[2]}`;
+    return { datePrefix: match[1], timeText: match[2] };
   }
-  return value;
+  return { datePrefix: null, timeText: value };
+}
+
+function formatCompactHistoryTimestamp(raw?: string): string {
+  const { datePrefix, timeText } = splitCompactHistoryTimestamp(raw);
+  return datePrefix ? `${datePrefix} ${timeText}` : timeText;
+}
+
+function CompactHistoryTimestamp({ raw }: { raw?: string }) {
+  const { datePrefix, timeText } = splitCompactHistoryTimestamp(raw);
+  return (
+    <>
+      {datePrefix && <span className="hidden sm:inline">{datePrefix} </span>}
+      {timeText}
+    </>
+  );
 }
 
 function formatHistoryElapsed(entry: AuditHistoryEntry): string {
@@ -1064,10 +1079,10 @@ export default function HistoryPage({ authRevision }: ViewProps) {
                       >
                         <td
                           role="cell"
-                          className="order-4 block truncate whitespace-nowrap font-mono text-xs text-[var(--text-muted)] tabular-nums lg:order-none lg:table-cell lg:px-4 lg:py-2"
+                          className="order-4 block min-w-0 whitespace-nowrap font-mono text-xs text-[var(--text-muted)] tabular-nums lg:order-none lg:table-cell lg:px-4 lg:py-2"
                           title={newestEntry.created_at || newestEntry.timestamp || undefined}
                         >
-                          <span className="inline-flex items-center gap-1.5">
+                          <span className="flex max-w-full min-w-0 items-center gap-1.5 lg:inline-flex">
                             <button
                               type="button"
                               aria-expanded={isExpanded}
@@ -1088,10 +1103,12 @@ export default function HistoryPage({ authRevision }: ViewProps) {
                                 <ChevronRight className="h-3 w-3" aria-hidden="true" />
                               )}
                             </button>
-                            <span>{formatCompactHistoryTimestamp(newestEntry.created_at || newestEntry.timestamp)}</span>
+                            <span className="min-w-0 truncate">
+                              <CompactHistoryTimestamp raw={newestEntry.created_at || newestEntry.timestamp} />
+                            </span>
                             <span
                               title={blockCountTitle}
-                              className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-xs text-[var(--text-secondary)]"
+                              className="shrink-0 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-xs text-[var(--text-secondary)]"
                             >
                               {group.entries.length} 块
                             </span>
@@ -1224,7 +1241,7 @@ export default function HistoryPage({ authRevision }: ViewProps) {
                         className="order-4 block truncate whitespace-nowrap font-mono text-xs text-[var(--text-faint)] tabular-nums lg:order-none lg:table-cell lg:py-1.5 lg:pl-9 lg:pr-4"
                         title={child.created_at || child.timestamp || undefined}
                       >
-                        └ {formatCompactHistoryTimestamp(child.created_at || child.timestamp)}
+                        └ <CompactHistoryTimestamp raw={child.created_at || child.timestamp} />
                       </td>
                       <td
                         role="cell"

@@ -1,9 +1,12 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { useState } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiClient } from '../../../api/client';
-import type { ProxyLog, ProxyLogsResponse, RequestMetering } from '../../../api/types';
+import type { HealthResponse, ProxyLog, ProxyLogsResponse, RequestMetering } from '../../../api/types';
 import ShortcutsModal from '../../../components/layout/ShortcutsModal';
 import { ToastProvider } from '../../../components/ui/ToastProvider';
+import { LowPowerProvider } from '../../../runtime/LowPowerContext';
+import { RuntimeProvider, useRuntime } from '../../../runtime/RuntimeContext';
 import LiveRequestList from './LiveRequestList';
 
 function makeLogsResponse(logs: ProxyLog[]): ProxyLogsResponse {
@@ -275,5 +278,158 @@ describe('LiveRequestList keyboard navigation & ShortcutsModal docs', () => {
     fireEvent.click(within(drawer).getByRole('button', { name: '关闭详情抽屉' }));
     fireEvent.click(screen.getByRole('button', { name: '按块展开' }));
     expect(screen.queryByTestId('live-request-group')).not.toBeInTheDocument();
+  });
+
+  it('renders cached Page 1 rows on Page 1 -> Page 2 -> Page 1 (304 stale snapshot_seq) and tab-return mount without downgrading global runtime snapshot_seq', async () => {
+    const baseHealth: HealthResponse = {
+      status: 'ok',
+      version: 'v2.4.0',
+      instance_id: 'inst-w64',
+      snapshot_seq: 40,
+      server_time_unix: 1700000100,
+      circuit: { state: 'CLOSED' },
+      concurrency: { limit: 4, in_flight: 0 },
+      adaptive_concurrency: {},
+      proxy_speed: {} as HealthResponse['proxy_speed'],
+      metrics: {} as HealthResponse['metrics'],
+      roi: {} as HealthResponse['roi'],
+      breakdown: { by_role: {}, by_protocol: {} },
+      profile: {} as HealthResponse['profile'],
+      cache: { entries: 0, bytes: 0 },
+    };
+
+    const makePagedSnapshot = (
+      page: number,
+      snapshotSeq: number,
+      clientName: string,
+      instanceId = 'inst-w64',
+    ): ProxyLogsResponse => ({
+      ...makeLogsResponse([
+        {
+          id: `log-p${page}-seq${snapshotSeq}`,
+          timestamp: `2026-12-24 23:47:0${page}`,
+          protocol: 'anthropic',
+          client_name: clientName,
+          dialect: 'babel',
+          role: 'system',
+          decision: 'adopted',
+          ratio: '-28.0%',
+          cache_hit: false,
+          redacted: false,
+          original: `Original page ${page}`,
+          compiled: `Compiled page ${page}`,
+        },
+      ]),
+      instance_id: instanceId,
+      snapshot_seq: snapshotSeq,
+      server_time_unix: 1700000100,
+      pagination: {
+        page,
+        page_size: 20,
+        total_logs: 40,
+        filtered_total: 40,
+        total_pages: 2,
+      },
+    });
+
+    const page1Cached = makePagedSnapshot(1, 41, 'Page 1 Alpha Client');
+    const page2Fresh = makePagedSnapshot(2, 42, 'Page 2 Beta Client');
+
+    vi.spyOn(apiClient, 'healthz').mockResolvedValue({
+      ...baseHealth,
+      snapshot_seq: 45,
+      server_time_unix: 1700000120,
+    });
+    vi.spyOn(apiClient, 'getLogs').mockImplementation(async (params) => {
+      if (params?.page === 2) {
+        return page2Fresh;
+      }
+      // Simulates HTTP 304 Not Modified returning cached Page 1 JSON with snapshot_seq=41
+      return page1Cached;
+    });
+
+    const syncOutcomes: boolean[] = [];
+
+    function Harness() {
+      const runtime = useRuntime();
+      const [mounted, setMounted] = useState(true);
+      return (
+        <div>
+          <span data-testid="runtime-seq">{runtime.health?.snapshot_seq ?? 'none'}</span>
+          <button type="button" onClick={() => setMounted((v) => !v)}>
+            toggle-tab
+          </button>
+          <button type="button" onClick={() => void runtime.refreshHealth()}>
+            poll-healthz
+          </button>
+          {mounted && (
+            <LiveRequestList
+              authRevision={0}
+              onSnapshot={(snap, startedAt) => {
+                const accepted = runtime.syncFromLogsSnapshot(snap, startedAt);
+                syncOutcomes.push(accepted);
+                return accepted;
+              }}
+            />
+          )}
+        </div>
+      );
+    }
+
+    render(
+      <LowPowerProvider>
+        <RuntimeProvider initialHealth={baseHealth} disableAutoPolling>
+          <ToastProvider>
+            <Harness />
+          </ToastProvider>
+        </RuntimeProvider>
+      </LowPowerProvider>,
+    );
+
+    // 1. Page 1 loads with snapshot_seq=41 (> 40)
+    await waitFor(() => {
+      expect(screen.getByText('Page 1 Alpha Client')).toBeInTheDocument();
+      expect(screen.getByTestId('runtime-seq')).toHaveTextContent('41');
+    });
+    expect(syncOutcomes).toEqual([true]);
+
+    // 2. Navigate to Page 2 (snapshot_seq=42 advances RuntimeContext cursor to 42)
+    fireEvent.click(screen.getByRole('button', { name: '下一页' }));
+    await waitFor(() => {
+      expect(screen.getByText('Page 2 Beta Client')).toBeInTheDocument();
+      expect(screen.getByTestId('runtime-seq')).toHaveTextContent('42');
+    });
+    expect(syncOutcomes).toEqual([true, true]);
+
+    // 3. Navigate back to Page 1 -> 304 returns cached snapshot_seq=41 (< 42).
+    // syncFromLogsSnapshot returns false (global seq stays 42), yet Page 1 rows render immediately!
+    fireEvent.click(screen.getByRole('button', { name: '上一页' }));
+    await waitFor(() => {
+      expect(screen.getByText('Page 1 Alpha Client')).toBeInTheDocument();
+      expect(screen.queryByText('Page 2 Beta Client')).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('runtime-seq')).toHaveTextContent('42');
+    expect(syncOutcomes).toEqual([true, true, false]);
+
+    // 4. Tab-return: unmount LiveRequestList, advance /healthz to snapshot_seq=45, remount LiveRequestList.
+    // Cached Page 1 (snapshot_seq=41 < 45) still renders immediately instead of showing empty state!
+    fireEvent.click(screen.getByRole('button', { name: 'toggle-tab' }));
+    expect(screen.queryByTestId('live-request-stream')).not.toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'poll-healthz' }));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('runtime-seq')).toHaveTextContent('45');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'toggle-tab' }));
+    await waitFor(() => {
+      expect(screen.getByText('Page 1 Alpha Client')).toBeInTheDocument();
+    });
+    expect(screen.queryByText('暂无符合条件的代理请求')).not.toBeInTheDocument();
+    expect(screen.getByTestId('runtime-seq')).toHaveTextContent('45');
+    expect(syncOutcomes).toEqual([true, true, false, false]);
   });
 });

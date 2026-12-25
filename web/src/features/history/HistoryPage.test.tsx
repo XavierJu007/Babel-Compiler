@@ -327,6 +327,21 @@ describe('HistoryPage lifecycle regressions', () => {
     // Expand inline child <tr> sub-rows via chevron button
     const toggleBtn = within(groupRow).getByRole('button', { name: /展开请求 req-hist-grp/ });
     expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(toggleBtn.className).toContain('shrink-0');
+
+    // Wave 64 Bug #1 mobile geometry guards: date prefix hides below sm, timestamp truncates inside min-w-0,
+    // and both chevron and "N 块" badge keep shrink-0 so the badge is never clipped at 390px.
+    const groupTimeCell = groupRow.querySelector('td:first-child') as HTMLElement;
+    expect(groupTimeCell.className).toContain('min-w-0');
+    expect(groupTimeCell.className).not.toContain('truncate');
+    const blockBadge = within(groupTimeCell).getByText('2 块');
+    expect(blockBadge.className).toContain('shrink-0');
+    const groupDatePrefix = within(groupTimeCell).getByText('12-17');
+    expect(groupDatePrefix.className).toContain('hidden');
+    expect(groupDatePrefix.className).toContain('sm:inline');
+    expect(groupDatePrefix.parentElement?.className).toContain('min-w-0');
+    expect(groupDatePrefix.parentElement?.className).toContain('truncate');
+
     fireEvent.click(toggleBtn);
     expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
 
@@ -336,6 +351,10 @@ describe('HistoryPage lifecycle regressions', () => {
     expect(childRows[0]).toHaveTextContent('-800');
     expect(childRows[1]).toHaveTextContent('tools');
     expect(childRows[1]).toHaveTextContent('-400');
+    const childTimeCell = childRows[0].querySelector('td:first-child') as HTMLElement;
+    const childDatePrefix = within(childTimeCell).getByText('12-17');
+    expect(childDatePrefix.className).toContain('hidden');
+    expect(childDatePrefix.className).toContain('sm:inline');
 
     // Open inspector on grouped request -> fetches system detail, then switch to tools -> fetches tools detail
     fireEvent.click(within(groupRow).getByRole('button', { name: '查看 1700-21 对比详情' }));

@@ -115,7 +115,7 @@ function LiveRequestListInner({
   onOpenHistory,
 }: LiveRequestListProps) {
   const { pushToast } = useToast();
-  const { isOffline, stale, isProvided, syncFromLogsSnapshot } = useRuntime();
+  const { health, isOffline, stale, isProvided, syncFromLogsSnapshot } = useRuntime();
 
   const [viewMode, setViewMode] = useState<RequestViewMode>('grouped');
   const [expandedGroupKeys, setExpandedGroupKeys] = useState<Set<string>>(() => new Set());
@@ -152,27 +152,57 @@ function LiveRequestListInner({
     [filterKey],
   );
 
-  // A-P2-07 / R4-P2-06: Single snapshot acceptance authority — pass request-start timestamp (startedAt)
-  // captured BEFORE awaiting fetch and reject stale out-of-order /api/logs responses BEFORE updating state.
+  const logsQueryKey = useMemo(
+    () => [activeApiFilter, protocolKey, searchQuery.trim(), page] as const,
+    [activeApiFilter, protocolKey, searchQuery, page],
+  );
+  const serializedLogsQueryKey = useMemo(() => JSON.stringify(logsQueryKey), [logsQueryKey]);
+  const inFlightQueryKeyRef = useRef<string>(serializedLogsQueryKey);
+  const committedQueryKeyRef = useRef<string | null>(null);
+  const hasQueryErrorRef = useRef(false);
+
+  // A-P2-07 / R4-P2-06 / R5-P2-05 + HTTP 304 pagination/tab-return handling:
+  // Always pass responses through RuntimeContext/onSnapshot with request-start startedAt so global
+  // telemetry stays monotonically ordered and rejects retired instances. When HTTP 304 serves a
+  // cached page slice whose snapshot_seq is older than a newer /healthz or another page, still
+  // render the requested slice on fresh mount, page/filter switch, or error retry (same active
+  // instance, online), while rejecting stale out-of-order refreshes on the already-displayed slice.
   const acceptLogsSnapshot = useCallback(
     (data: ProxyLogsResponse, meta?: { startedAt: number }): boolean => {
       const startedAt = meta?.startedAt;
-      if (onSnapshot) {
-        return onSnapshot(data, startedAt) !== false;
+      const targetQueryKey = inFlightQueryKeyRef.current;
+      const acceptedGlobal = onSnapshot
+        ? onSnapshot(data, startedAt) !== false
+        : isProvided
+          ? syncFromLogsSnapshot(data, startedAt)
+          : true;
+      if (acceptedGlobal) {
+        committedQueryKeyRef.current = targetQueryKey;
+        return true;
       }
-      if (isProvided) {
-        return syncFromLogsSnapshot(data, startedAt);
+      if (isOffline) {
+        return false;
       }
-      return true;
+      const activeInstanceId = health?.instance_id?.trim() || '';
+      const payloadInstanceId = data.instance_id?.trim() || '';
+      if (activeInstanceId && payloadInstanceId && activeInstanceId !== payloadInstanceId) {
+        return false;
+      }
+      if (committedQueryKeyRef.current !== targetQueryKey || hasQueryErrorRef.current) {
+        committedQueryKeyRef.current = targetQueryKey;
+        return true;
+      }
+      return false;
     },
-    [isProvided, onSnapshot, syncFromLogsSnapshot],
+    [health?.instance_id, isOffline, isProvided, onSnapshot, syncFromLogsSnapshot],
   );
 
   // P2-01: Pass `protocol` as an independent server-side query param!
   // Never post-filter paginated slices on the client.
   const logsQuery = useServerQuery<ProxyLogsResponse>({
-    queryFn: (signal) =>
-      apiClient.getLogs(
+    queryFn: (signal) => {
+      inFlightQueryKeyRef.current = serializedLogsQueryKey;
+      return apiClient.getLogs(
         {
           page,
           page_size: PAGE_SIZE,
@@ -182,12 +212,15 @@ function LiveRequestListInner({
           view: 'summary',
         },
         signal,
-      ),
-    deps: [activeApiFilter, protocolKey, searchQuery, page, authRevision, refreshSignal],
+      );
+    },
+    queryKey: logsQueryKey,
+    deps: [authRevision, refreshSignal],
     pollIntervalMs: POLL_INTERVAL_MS,
     paused: pollingPaused || isOffline,
     acceptResult: acceptLogsSnapshot,
   });
+  hasQueryErrorRef.current = Boolean(logsQuery.error);
 
   useEffect(() => {
     return () => {
