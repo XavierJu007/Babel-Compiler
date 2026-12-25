@@ -950,4 +950,139 @@ describe('api/client', () => {
       profile: 'main',
     });
   });
+
+  it('posts POST /api/xray/mcp-policy for block_server, unblock_server, and set_policy and invalidates /api/xray ETag cache', async () => {
+    setBabelAuthToken('tok-v31-mcp');
+
+    const xrayPayload = {
+      range: '24h',
+      requests_analyzed: 5,
+      total_tokens: 18000,
+      saved_tokens: 4000,
+      composition: {
+        system_prompt: 2000,
+        tool_schemas: 8000,
+        file_reads: 4000,
+        shell_logs: 2000,
+        conversation: 2000,
+      },
+      mcp_servers: [],
+      file_hotspots: [],
+      recommendations: [],
+      updated_at: '2026-12-25T12:00:00Z',
+    };
+
+    const blockedResp = {
+      ok: true,
+      mcp_tool_policy: {
+        blocked_servers: ['mcp__playwright'],
+        dynamic_mode: 'off',
+      },
+    };
+    const unblockedResp = {
+      ok: true,
+      mcp_tool_policy: {
+        blocked_servers: [],
+        dynamic_mode: 'off',
+      },
+    };
+    const setPolicyResp = {
+      ok: true,
+      mcp_tool_policy: {
+        blocked_servers: ['mcp__linear'],
+        allowed_servers: ['mcp__github'],
+        dynamic_mode: 'monotonic',
+        max_dynamic_tools: 32,
+      },
+    };
+
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(xrayPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: 'W/"xray-before-policy"' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(blockedResp), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(xrayPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: 'W/"xray-after-policy"' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(unblockedResp), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(setPolicyResp), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+
+    await apiClient.getXRay('24h');
+
+    const controller = new AbortController();
+    const resBlock = await apiClient.updateMCPPolicy(
+      { action: 'block_server', server: 'mcp__playwright', profile: 'main' },
+      controller.signal,
+    );
+    expect(resBlock).toEqual(blockedResp);
+    expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/xray/mcp-policy');
+    const blockInit = fetchMock.mock.calls[1]?.[1];
+    expect(blockInit?.method).toBe('POST');
+    expect(blockInit?.signal).toBe(controller.signal);
+    expect((blockInit?.headers as Record<string, string>)['Content-Type']).toBe('application/json');
+    expect((blockInit?.headers as Record<string, string>)['X-Babel-Auth-Token']).toBe('tok-v31-mcp');
+    expect(JSON.parse(String(blockInit?.body))).toEqual({
+      action: 'block_server',
+      server: 'mcp__playwright',
+      profile: 'main',
+    });
+
+    // Mutating POST /api/xray/mcp-policy must invalidate /api/xray ETag cache
+    await apiClient.getXRay('24h');
+    expect((fetchMock.mock.calls[2]?.[1]?.headers as Record<string, string>)['If-None-Match']).toBeUndefined();
+
+    const resUnblock = await apiClient.updateMCPPolicy({
+      action: 'unblock_server',
+      server: 'mcp__playwright',
+    });
+    expect(resUnblock).toEqual(unblockedResp);
+    expect(JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body))).toEqual({
+      action: 'unblock_server',
+      server: 'mcp__playwright',
+    });
+
+    const resSet = await apiClient.updateMCPPolicy({
+      action: 'set_policy',
+      policy: {
+        blocked_servers: ['mcp__linear'],
+        allowed_servers: ['mcp__github'],
+        dynamic_mode: 'monotonic',
+        max_dynamic_tools: 32,
+      },
+      profile: 'main',
+    });
+    expect(resSet).toEqual(setPolicyResp);
+    expect(JSON.parse(String(fetchMock.mock.calls[4]?.[1]?.body))).toEqual({
+      action: 'set_policy',
+      policy: {
+        blocked_servers: ['mcp__linear'],
+        allowed_servers: ['mcp__github'],
+        dynamic_mode: 'monotonic',
+        max_dynamic_tools: 32,
+      },
+      profile: 'main',
+    });
+  });
 });

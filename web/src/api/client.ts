@@ -21,6 +21,8 @@ import type {
   DryRunLabResponse,
   HealthResponse,
   LedgerResponse,
+  MCPPolicyMutationRequest,
+  MCPPolicyMutationResponse,
   OpenAIChatCompletionRequest,
   OpenAIChatCompletionResponse,
   ProbeResult,
@@ -801,6 +803,18 @@ export const apiClient = {
 
   getXRay(range: SavingsRange = '24h', signal?: AbortSignal): Promise<XRayReport> {
     return fetchJSON<XRayReport>(`/api/xray?range=${encodeURIComponent(range)}`, { signal });
+  },
+
+  updateMCPPolicy(
+    payload: MCPPolicyMutationRequest,
+    signal?: AbortSignal,
+  ): Promise<MCPPolicyMutationResponse> {
+    return fetchJSON<MCPPolicyMutationResponse>('/api/xray/mcp-policy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
   },
 
   testRoutes(payload: RouteTestRequest, signal?: AbortSignal): Promise<RouteTestResponse> {

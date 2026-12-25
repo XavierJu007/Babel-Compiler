@@ -732,4 +732,94 @@ describe('SettingsView', () => {
       },
     ]);
   });
+
+  it('manages MCP tool filter & dynamic injection controls inside 03 · STRATEGY with quick-apply and full save', async () => {
+    const configWithMcp: ConfigResponse = {
+      ...BASE_CONFIG,
+      profiles: {
+        ...BASE_CONFIG.profiles,
+        main: {
+          ...BASE_CONFIG.profiles.main,
+          fallback_profile: '',
+          mcp_tool_policy: {
+            blocked_servers: ['mcp__linear'],
+            blocked_tools: ['mcp__github__delete_*'],
+            allowed_servers: ['mcp__github'],
+            dynamic_mode: 'monotonic',
+            max_dynamic_tools: 32,
+          },
+        },
+      },
+    };
+
+    vi.spyOn(apiClient, 'getConfig').mockResolvedValue(configWithMcp);
+    const updateMcpSpy = vi.spyOn(apiClient, 'updateMCPPolicy').mockResolvedValueOnce({
+      ok: true,
+      mcp_tool_policy: {
+        blocked_servers: ['mcp__linear', 'mcp__playwright'],
+        blocked_tools: ['mcp__github__delete_*'],
+        allowed_servers: ['mcp__github'],
+        dynamic_mode: 'monotonic',
+        max_dynamic_tools: 32,
+      },
+    });
+    const saveSpy = vi.spyOn(apiClient, 'saveConfig').mockResolvedValue({ status: 'ok' });
+
+    render(
+      <ToastProvider>
+        <SettingsView health={MOCK_HEALTH} authRevision={0} />
+      </ToastProvider>,
+    );
+
+    const strategySection = (await screen.findByRole('heading', { name: '压缩策略' })).closest('section');
+    expect(strategySection).not.toBeNull();
+    const mcpSection = screen.getByTestId('mcp-tool-filter-section');
+    expect(strategySection).toContainElement(mcpSection);
+
+    // Hydrated tags, dynamic mode, max_dynamic_tools, and preserved CLI blocked_tools
+    expect(screen.getByTestId('mcp-blocked-tag-mcp__linear')).toHaveTextContent('mcp__linear');
+    expect(screen.getByTestId('mcp-allowed-tag-mcp__github')).toHaveTextContent('mcp__github');
+    expect(screen.getByTestId('mcp-blocked-tools-preserved')).toHaveTextContent('mcp__github__delete_*');
+    expect(screen.getByTestId('mcp-dynamic-mode-monotonic')).toHaveAttribute('aria-pressed', 'true');
+    expect((screen.getByLabelText('动态注入工具上限') as HTMLInputElement).value).toBe('32');
+
+    // Add blocked server and quick-apply via POST /api/xray/mcp-policy
+    const blockedInput = screen.getByLabelText('添加已屏蔽 MCP 服务');
+    fireEvent.change(blockedInput, { target: { value: 'mcp__playwright' } });
+    fireEvent.keyDown(blockedInput, { key: 'Enter' });
+    expect(screen.getByText('有未保存更改')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '立即应用过滤' }));
+    await waitFor(() => {
+      expect(updateMcpSpy).toHaveBeenCalledWith({
+        action: 'set_policy',
+        profile: 'main',
+        policy: {
+          blocked_servers: ['mcp__linear', 'mcp__playwright'],
+          blocked_tools: ['mcp__github__delete_*'],
+          allowed_servers: ['mcp__github'],
+          dynamic_mode: 'monotonic',
+          max_dynamic_tools: 32,
+        },
+      });
+      expect(screen.getByTestId('mcp-policy-status')).toHaveTextContent('已更新并立即生效');
+    });
+
+    // Switch to per_turn + max_dynamic_tools=16 and persist via full saveConfig
+    fireEvent.click(screen.getByRole('button', { name: '每轮精确裁剪（无缓存中转站）' }));
+    fireEvent.change(screen.getByLabelText('动态注入工具上限'), { target: { value: '16' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存并激活方案' }));
+
+    await waitFor(() => {
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+    });
+
+    expect(saveSpy.mock.calls[0][0].mcp_tool_policy).toEqual({
+      blocked_servers: ['mcp__linear', 'mcp__playwright'],
+      blocked_tools: ['mcp__github__delete_*'],
+      allowed_servers: ['mcp__github'],
+      dynamic_mode: 'per_turn',
+      max_dynamic_tools: 16,
+    });
+  });
 });

@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { XRayReport } from '../../api/types';
+import { apiClient } from '../../api/client';
+import type { ConfigResponse, XRayReport } from '../../api/types';
 import { ToastProvider } from '../ui/ToastProvider';
 import ContextXRayPanel from './ContextXRayPanel';
 
@@ -224,23 +225,32 @@ describe('ContextXRayPanel', () => {
     expect(recItems[2]).not.toHaveTextContent('cold_passthrough');
   });
 
-  it('guards mobile 390px MCP and File Hotspots tables with min-w-[540px] and whitespace-nowrap headers/cells', () => {
+  it('guards mobile 390px MCP and File Hotspots tables with min-w-[600px]/min-w-[540px] and whitespace-nowrap headers/cells', () => {
     render(
       <ToastProvider>
-        <ContextXRayPanel report={SAMPLE_REPORT} rangeLabel="近 24 小时" loading={false} error={null} />
+        <ContextXRayPanel
+          report={SAMPLE_REPORT}
+          rangeLabel="近 24 小时"
+          loading={false}
+          error={null}
+          mcpToolPolicy={{}}
+        />
       </ToastProvider>,
     );
 
     const panel = screen.getByTestId('context-xray-panel');
 
-    // Tab 1: MCP table
+    // Tab 1: MCP table (6 columns including 操作)
     const mcpTable = within(panel).getByRole('table');
-    expect(mcpTable.className).toContain('min-w-[540px]');
-    for (const th of within(mcpTable).getAllByRole('columnheader')) {
+    expect(mcpTable.className).toContain('min-w-[600px]');
+    const mcpHeaders = within(mcpTable).getAllByRole('columnheader');
+    expect(mcpHeaders).toHaveLength(6);
+    expect(mcpHeaders[5]).toHaveTextContent('操作');
+    for (const th of mcpHeaders) {
       expect(th.className).toContain('whitespace-nowrap');
     }
     const mcpCells = within(within(mcpTable).getAllByTestId('xray-mcp-row')[0]).getAllByRole('cell');
-    expect(mcpCells).toHaveLength(5);
+    expect(mcpCells).toHaveLength(6);
     for (const td of mcpCells) {
       expect(td.className).toContain('whitespace-nowrap');
     }
@@ -263,5 +273,164 @@ describe('ContextXRayPanel', () => {
     for (const td of fileCells.slice(1)) {
       expect(td.className).toContain('whitespace-nowrap');
     }
+  });
+
+  it('supports 1-click MCP block/unblock via POST /api/xray/mcp-policy, renders — for builtin, and rolls back on failure', async () => {
+    const reportWithBuiltin: XRayReport = {
+      ...SAMPLE_REPORT,
+      mcp_servers: [
+        {
+          server: 'mcp__playwright',
+          defined_tools: 18,
+          called_tools: 0,
+          unused_tools: 18,
+          call_count: 0,
+          avg_tokens_per_turn: 3200,
+          total_tokens: 19200,
+          wasted_tokens: 19200,
+          is_zombie: true,
+        },
+        {
+          server: 'mcp__github',
+          defined_tools: 6,
+          called_tools: 2,
+          unused_tools: 4,
+          call_count: 5,
+          avg_tokens_per_turn: 900,
+          total_tokens: 5400,
+          wasted_tokens: 3600,
+          is_zombie: false,
+        },
+        {
+          server: 'builtin',
+          defined_tools: 10,
+          called_tools: 6,
+          unused_tools: 4,
+          call_count: 24,
+          avg_tokens_per_turn: 1100,
+          total_tokens: 6600,
+          wasted_tokens: 2000,
+          is_zombie: false,
+        },
+      ],
+    };
+
+    vi.spyOn(apiClient, 'getConfig').mockResolvedValueOnce({
+      active_profile: 'main',
+      config_path: '~/.babel_config.json',
+      cache_path: '~/.babel_cache.json',
+      cache_count: 0,
+      cache_bytes: 0,
+      token_encodings: ['o200k_base'],
+      validation_modes: ['compare'],
+      profiles: {
+        main: {
+          name: 'main',
+          api_key_masked: '',
+          has_api_key: false,
+          base_url: '',
+          model: '',
+          upstream_url: '',
+          upstream_openai: '',
+          upstream_anthropic: '',
+          upstream_gemini: '',
+          token_encoding: 'o200k_base',
+          validation_mode: 'compare',
+          reader_profile: '',
+          audit_profile: '',
+          fallback_profile: '',
+          disable_thinking: false,
+          reasoning_effort: '',
+          compiler_input_usd_per_1m: 0,
+          compiler_output_usd_per_1m: 0,
+          consumer_input_usd_per_1m: 0,
+          cache_read_discount: 0,
+          mcp_tool_policy: {
+            blocked_servers: ['mcp__github'],
+          },
+        },
+      },
+    } as ConfigResponse);
+
+    const updateSpy = vi
+      .spyOn(apiClient, 'updateMCPPolicy')
+      .mockResolvedValueOnce({
+        ok: true,
+        mcp_tool_policy: {
+          blocked_servers: ['mcp__github', 'mcp__playwright'],
+        },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        mcp_tool_policy: {
+          blocked_servers: ['mcp__playwright'],
+        },
+      })
+      .mockRejectedValueOnce(new Error('服务不可用'));
+
+    const onPolicyChange = vi.fn();
+
+    render(
+      <ToastProvider>
+        <ContextXRayPanel
+          report={reportWithBuiltin}
+          rangeLabel="近 24 小时"
+          loading={false}
+          error={null}
+          onMCPPolicyChange={onPolicyChange}
+        />
+      </ToastProvider>,
+    );
+
+    // Wait for lazy getConfig hydration: mcp__github should already show 恢复
+    await waitFor(() => {
+      expect(screen.getByTestId('xray-mcp-action-mcp__github')).toHaveTextContent('恢复');
+    });
+
+    // builtin renders — and has no block button
+    const rows = screen.getAllByTestId('xray-mcp-row');
+    expect(within(rows[2]).getByTestId('xray-mcp-builtin-dash')).toHaveTextContent('—');
+    expect(within(rows[2]).queryByRole('button')).not.toBeInTheDocument();
+
+    // 1-click block mcp__playwright
+    const playwrightBtn = screen.getByRole('button', { name: '屏蔽 MCP 服务 mcp__playwright' });
+    expect(playwrightBtn.className).toContain('rounded-[4px]');
+    expect(playwrightBtn).toHaveTextContent('屏蔽');
+    fireEvent.click(playwrightBtn);
+
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith({
+        action: 'block_server',
+        server: 'mcp__playwright',
+        profile: 'main',
+      });
+      expect(screen.getByTestId('xray-mcp-action-mcp__playwright')).toHaveTextContent('恢复');
+      expect(rows[0]).toHaveAttribute('data-blocked', 'true');
+      expect(screen.getByText('已屏蔽 MCP 服务 mcp__playwright')).toBeInTheDocument();
+    });
+    expect(onPolicyChange).toHaveBeenCalledWith({
+      blocked_servers: ['mcp__github', 'mcp__playwright'],
+    });
+
+    // 1-click unblock mcp__github
+    fireEvent.click(screen.getByRole('button', { name: '恢复 MCP 服务 mcp__github' }));
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith({
+        action: 'unblock_server',
+        server: 'mcp__github',
+        profile: 'main',
+      });
+      expect(screen.getByTestId('xray-mcp-action-mcp__github')).toHaveTextContent('屏蔽');
+      expect(rows[1]).toHaveAttribute('data-blocked', 'false');
+      expect(screen.getByText('已恢复 MCP 服务 mcp__github')).toBeInTheDocument();
+    });
+
+    // Failure rolls back optimistic state cleanly and shows error toast
+    fireEvent.click(screen.getByRole('button', { name: '屏蔽 MCP 服务 mcp__github' }));
+    await waitFor(() => {
+      expect(screen.getByText('屏蔽 MCP 服务 mcp__github 失败')).toBeInTheDocument();
+      expect(screen.getByTestId('xray-mcp-action-mcp__github')).toHaveTextContent('屏蔽');
+      expect(rows[1]).toHaveAttribute('data-blocked', 'false');
+    });
   });
 });

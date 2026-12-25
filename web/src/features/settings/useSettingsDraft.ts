@@ -1,4 +1,6 @@
 import type {
+  MCPDynamicMode,
+  MCPToolPolicy,
   SafeProfile,
   SafeUpstreamRoute,
   SafeUpstreamRouteTarget,
@@ -8,6 +10,25 @@ import type {
 } from '../../api/types';
 
 export type DraftStrategyPreset = StrategyPresetId | 'compat_default';
+
+export const MCP_MAX_DYNAMIC_TOOLS_MIN = 4;
+export const MCP_MAX_DYNAMIC_TOOLS_MAX = 200;
+export const MCP_MAX_DYNAMIC_TOOLS_DEFAULT = 24;
+export const MCP_SERVER_LIST_MAX = 256;
+
+export interface MCPToolPolicyDraft {
+  blockedServers: string[];
+  blockedTools: string[];
+  allowedServers: string[];
+  dynamicMode: MCPDynamicMode;
+  maxDynamicToolsInput: string;
+}
+
+export interface MaxDynamicToolsValidation {
+  valid: boolean;
+  value: number;
+  error: string;
+}
 
 export interface UpstreamRouteTargetDraft {
   url: string;
@@ -43,6 +64,8 @@ export interface ProfileDraft {
   upstreamUrl: string;
   upstreamRoutes: UpstreamRouteDraft[];
   upstreamRoutesTouched: boolean;
+  mcpToolPolicy: MCPToolPolicyDraft;
+  mcpToolPolicyTouched: boolean;
   tokenEncoding: string;
   validationMode: string;
   readerProfile: string;
@@ -207,6 +230,118 @@ export function duplicateRouteDraftsForNewProfile(routes: UpstreamRouteDraft[]):
   }));
 }
 
+function dedupServerEntries(items?: string[]): string[] {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of items) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+    if (out.length >= MCP_SERVER_LIST_MAX) break;
+  }
+  return out;
+}
+
+export function normalizeMCPDynamicMode(raw?: string): MCPDynamicMode {
+  const norm = String(raw || '').trim().toLowerCase();
+  if (norm === 'monotonic' || norm === 'per_turn') return norm;
+  return 'off';
+}
+
+export function createEmptyMCPToolPolicyDraft(): MCPToolPolicyDraft {
+  return {
+    blockedServers: [],
+    blockedTools: [],
+    allowedServers: [],
+    dynamicMode: 'off',
+    maxDynamicToolsInput: String(MCP_MAX_DYNAMIC_TOOLS_DEFAULT),
+  };
+}
+
+export function safeMCPPolicyToDraft(policy?: MCPToolPolicy | null): MCPToolPolicyDraft {
+  if (!policy) return createEmptyMCPToolPolicyDraft();
+  const maxTools =
+    typeof policy.max_dynamic_tools === 'number' &&
+    Number.isFinite(policy.max_dynamic_tools) &&
+    policy.max_dynamic_tools > 0
+      ? Math.round(policy.max_dynamic_tools)
+      : MCP_MAX_DYNAMIC_TOOLS_DEFAULT;
+  return {
+    blockedServers: dedupServerEntries(policy.blocked_servers).filter(
+      (s) => s.toLowerCase() !== 'builtin',
+    ),
+    blockedTools: dedupServerEntries(policy.blocked_tools),
+    allowedServers: dedupServerEntries(policy.allowed_servers),
+    dynamicMode: normalizeMCPDynamicMode(policy.dynamic_mode),
+    maxDynamicToolsInput: String(maxTools),
+  };
+}
+
+export function validateMaxDynamicTools(
+  raw: string,
+  dynamicMode: MCPDynamicMode,
+): MaxDynamicToolsValidation {
+  if (dynamicMode === 'off') {
+    return { valid: true, value: 0, error: '' };
+  }
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed || !/^\d+$/.test(trimmed)) {
+    return {
+      valid: false,
+      value: NaN,
+      error: `动态工具上限须为 ${MCP_MAX_DYNAMIC_TOOLS_MIN} – ${MCP_MAX_DYNAMIC_TOOLS_MAX} 之间的整数（默认 ${MCP_MAX_DYNAMIC_TOOLS_DEFAULT}）。`,
+    };
+  }
+  const num = Number(trimmed);
+  if (!Number.isSafeInteger(num) || num < MCP_MAX_DYNAMIC_TOOLS_MIN || num > MCP_MAX_DYNAMIC_TOOLS_MAX) {
+    return {
+      valid: false,
+      value: NaN,
+      error: `动态工具上限须介于 ${MCP_MAX_DYNAMIC_TOOLS_MIN} 与 ${MCP_MAX_DYNAMIC_TOOLS_MAX} 之间（默认 ${MCP_MAX_DYNAMIC_TOOLS_DEFAULT}）。`,
+    };
+  }
+  return { valid: true, value: num, error: '' };
+}
+
+export function hasMCPPolicyConfigured(draft: MCPToolPolicyDraft): boolean {
+  return (
+    draft.blockedServers.length > 0 ||
+    draft.blockedTools.length > 0 ||
+    draft.allowedServers.length > 0 ||
+    draft.dynamicMode !== 'off'
+  );
+}
+
+export function mcpPolicyDraftToInput(draft: MCPToolPolicyDraft): MCPToolPolicy {
+  const blockedServers = dedupServerEntries(draft.blockedServers).filter(
+    (s) => s.toLowerCase() !== 'builtin',
+  );
+  const blockedTools = dedupServerEntries(draft.blockedTools);
+  const allowedServers = dedupServerEntries(draft.allowedServers);
+
+  const policy: MCPToolPolicy = {
+    dynamic_mode: draft.dynamicMode,
+  };
+  if (blockedServers.length > 0) {
+    policy.blocked_servers = blockedServers;
+  }
+  if (blockedTools.length > 0) {
+    policy.blocked_tools = blockedTools;
+  }
+  if (allowedServers.length > 0) {
+    policy.allowed_servers = allowedServers;
+  }
+  if (draft.dynamicMode !== 'off') {
+    const check = validateMaxDynamicTools(draft.maxDynamicToolsInput, draft.dynamicMode);
+    policy.max_dynamic_tools = check.valid ? check.value : MCP_MAX_DYNAMIC_TOOLS_DEFAULT;
+  }
+  return policy;
+}
+
 export function profileToDraft(name: string, prof?: SafeProfile): { draft: ProfileDraft; hadSelfLoop: boolean } {
   const rawFallback = prof?.fallback_profile || '';
   const hadSelfLoop = Boolean(rawFallback && rawFallback.trim() === name.trim());
@@ -232,6 +367,8 @@ export function profileToDraft(name: string, prof?: SafeProfile): { draft: Profi
       upstreamUrl: prof?.upstream_url || '',
       upstreamRoutes: Array.isArray(prof?.upstream_routes) ? prof.upstream_routes.map(safeRouteToDraft) : [],
       upstreamRoutesTouched: false,
+      mcpToolPolicy: safeMCPPolicyToDraft(prof?.mcp_tool_policy),
+      mcpToolPolicyTouched: false,
       tokenEncoding: prof?.token_encoding || 'estimate',
       validationMode: prof?.validation_mode || 'compare',
       readerProfile: prof?.reader_profile || '',
@@ -262,6 +399,8 @@ export function createEmptyDraft(name: string): ProfileDraft {
     upstreamUrl: '',
     upstreamRoutes: [],
     upstreamRoutesTouched: false,
+    mcpToolPolicy: createEmptyMCPToolPolicyDraft(),
+    mcpToolPolicyTouched: false,
     tokenEncoding: 'estimate',
     validationMode: 'compare',
     readerProfile: '',
