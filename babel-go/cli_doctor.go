@@ -246,10 +246,11 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 	// 4. linked_profiles (audit_profile / reader_profile)
 	checks = append(checks, checkDoctorLinkedProfiles(cfg, strings.TrimSpace(*profileName), prof, resolveErr))
 
-	// 5. upstreams
+	// 5. upstreams & cross_protocol_routes
 	checks = append(checks, checkDoctorUpstreams(prof, resolveErr))
+	checks = append(checks, checkDoctorCrossProtocolRoutes(prof, resolveErr))
 
-	// 5. pricing
+	// 6. pricing
 	if resolveErr != nil {
 		checks = append(checks, doctorCheck{
 			Name:    "pricing",
@@ -282,8 +283,10 @@ func runCLIDoctor(args []string, stdout, stderr io.Writer) int {
 	checks = append(checks, checkDoctorCaches())
 	checks = append(checks, checkDoctorStateFiles())
 
-	// 7. proxy (/healthz, /api/* auth, and non-loopback BABEL_AUTH_TOKEN advisory)
-	checks = append(checks, checkDoctorProxyWithAuth(*serveAddr, explicitServe)...)
+	// 7. proxy (/healthz, /api/* auth, and non-loopback BABEL_AUTH_TOKEN advisory) + guardrails
+	proxyChecks, liveGuardrails, hasLiveGuardrails := checkDoctorProxyWithAuthAndGuardrails(*serveAddr, explicitServe)
+	checks = append(checks, proxyChecks...)
+	checks = append(checks, checkDoctorGuardrails(prof, resolveErr, liveGuardrails, hasLiveGuardrails))
 
 	// 8. version_update & daemon_drift (non-blocking informational/warning checks)
 	checks = append(checks, checkDoctorVersionUpdate(context.Background(), version))
@@ -465,6 +468,170 @@ func checkDoctorUpstreams(prof Profile, resolveErr error) doctorCheck {
 		Status:  "pass",
 		Summary: fmt.Sprintf(cliText("代理上游策略有效 (%s)", "Proxy upstream policy valid (%s)"), strings.Join(configured, ", ")),
 		Detail:  routeDetail,
+	}
+}
+
+func checkDoctorCrossProtocolRoutes(prof Profile, resolveErr error) doctorCheck {
+	if resolveErr != nil {
+		return doctorCheck{
+			Name:    "cross_protocol_routes",
+			Status:  "skip",
+			Summary: cliText("方案未解析，跳过跨协议路由检查", "Profile unresolved; skipped cross-protocol routes check"),
+		}
+	}
+
+	type crossTargetRef struct {
+		routeIdx int
+		route    UpstreamRoute
+		role     string
+		target   UpstreamRouteTarget
+	}
+	var refs []crossTargetRef
+	for i, route := range prof.UpstreamRoutes {
+		if strings.TrimSpace(route.Primary.TargetProtocol) != "" {
+			refs = append(refs, crossTargetRef{routeIdx: i, route: route, role: "primary", target: route.Primary})
+		}
+		for j, fb := range route.Fallbacks {
+			if strings.TrimSpace(fb.TargetProtocol) != "" {
+				refs = append(refs, crossTargetRef{routeIdx: i, route: route, role: fmt.Sprintf("fallback#%d", j+1), target: fb})
+			}
+		}
+	}
+	if len(refs) == 0 {
+		return doctorCheck{
+			Name:    "cross_protocol_routes",
+			Status:  "pass",
+			Summary: cliText("未配置跨协议路由（所有上游沿用同协议透传）", "No cross-protocol routes configured (all upstreams use same-protocol passthrough)"),
+		}
+	}
+
+	var (
+		activeTargets        int
+		validDescs           []string
+		activeProblems       []string
+		disabledProblems     []string
+		missingEnvVars       []string
+		seenMissingEnv       = make(map[string]bool)
+		hasActiveNonEnvIssue bool
+		hasDisNonEnvIssue    bool
+	)
+	recordProblem := func(enabled, isEnvOnly bool, msg string) {
+		if enabled {
+			activeProblems = append(activeProblems, msg)
+			if !isEnvOnly {
+				hasActiveNonEnvIssue = true
+			}
+		} else {
+			disabledProblems = append(disabledProblems, msg)
+			if !isEnvOnly {
+				hasDisNonEnvIssue = true
+			}
+		}
+	}
+
+	for _, ref := range refs {
+		if ref.route.Enabled {
+			activeTargets++
+		}
+		routeName := firstNonEmpty(sanitizeRouteLogName(ref.route.Name), sanitizeRouteLogName(ref.route.ID), fmt.Sprintf("route#%d", ref.routeIdx+1))
+		label := fmt.Sprintf("%s[%s]", routeName, ref.role)
+		if !ref.route.Enabled {
+			label += "(disabled)"
+		}
+
+		targetOK := true
+		rawTargetProto := strings.TrimSpace(ref.target.TargetProtocol)
+		targetProto, protoErr := normalizeRouteTargetProtocol(rawTargetProto)
+		if protoErr != nil {
+			targetOK = false
+			recordProblem(ref.route.Enabled, false, fmt.Sprintf("%s target_protocol=%q: %s", label, sanitizeGuardLabel(rawTargetProto, 32), redactSecrets(protoErr.Error())))
+		}
+
+		rawURL := strings.TrimSpace(ref.target.URL)
+		safeURL := redactSecrets(sanitizeURLForDisplay(rawURL))
+		if rawURL == "" {
+			targetOK = false
+			recordProblem(ref.route.Enabled, false, fmt.Sprintf(cliText("%s 上游 URL 为空", "%s upstream URL is empty"), label))
+		} else if err := validateOutboundURL(rawURL); err != nil {
+			targetOK = false
+			recordProblem(ref.route.Enabled, false, fmt.Sprintf(cliText("%s URL 未通过出站安全校验 (%s: %s)", "%s URL failed outbound security check (%s: %s)"), label, safeURL, redactSecrets(redactURLQuerySecret(err.Error()))))
+		}
+
+		effProto := effectiveCandidateProtocol(ref.route.Protocol, targetProto)
+		if protoErr != nil {
+			effProto = strings.ToLower(rawTargetProto)
+		}
+		if _, err := validateRouteModelRewrite(ref.target.ModelRewrite, effProto); err != nil {
+			targetOK = false
+			recordProblem(ref.route.Enabled, false, fmt.Sprintf(cliText("%s model_rewrite 非法 (%s)", "%s invalid model_rewrite (%s)"), label, redactSecrets(err.Error())))
+		}
+
+		authDesc := "client_passthrough"
+		trimmedKey := strings.TrimSpace(ref.target.APIKey)
+		if trimmedKey != "" {
+			if isEnvSecretRef(trimmedKey) {
+				authDesc = trimmedKey
+				if _, keyErr := resolveAPIKeyValue(trimmedKey); keyErr != nil {
+					targetOK = false
+					recordProblem(ref.route.Enabled, true, fmt.Sprintf(cliText("%s 凭据引用 %s 未就绪 (%s)", "%s credential ref %s unresolved (%s)"), label, trimmedKey, redactSecrets(keyErr.Error())))
+					varName := strings.TrimPrefix(trimmedKey, "env:")
+					if envSecretRefPattern.MatchString(varName) && !seenMissingEnv[varName] {
+						seenMissingEnv[varName] = true
+						missingEnvVars = append(missingEnvVars, varName)
+					}
+				}
+			} else {
+				authDesc = "inline_key"
+			}
+		}
+
+		if targetOK {
+			inProto := firstNonEmpty(strings.TrimSpace(ref.route.Protocol), "*")
+			desc := fmt.Sprintf("%s: %s->%s %s (auth=%s", label, inProto, targetProto, safeURL, authDesc)
+			if rw := strings.TrimSpace(ref.target.ModelRewrite); rw != "" {
+				desc += ", rewrite=" + sanitizeGuardLabel(rw, 64)
+			}
+			desc += ")"
+			validDescs = append(validDescs, desc)
+		}
+	}
+
+	buildFixCmd := func(hasNonEnv bool) string {
+		if len(missingEnvVars) > 0 && !hasNonEnv {
+			return fmt.Sprintf("export %s=<your-api-key>", missingEnvVars[0])
+		}
+		if len(missingEnvVars) > 0 && hasNonEnv {
+			return fmt.Sprintf("export %s=<your-api-key> && babel route list", missingEnvVars[0])
+		}
+		return "babel route list"
+	}
+
+	if len(activeProblems) > 0 {
+		allProblems := append(append([]string(nil), activeProblems...), disabledProblems...)
+		return doctorCheck{
+			Name:    "cross_protocol_routes",
+			Status:  "fail",
+			Summary: fmt.Sprintf(cliText("存在 %d 处启用的跨协议路由配置异常", "%d active cross-protocol route issue(s) found"), len(activeProblems)),
+			Detail:  strings.Join(allProblems, "; "),
+			Hint:    cliText("使用 `babel route list` 检查跨协议路由 URL、target_protocol、model_rewrite 及 env:VAR 环境变量。", "Run `babel route list` to fix cross-protocol URLs, target_protocol, model_rewrite, and export any missing env:VAR credentials."),
+			FixCmd:  buildFixCmd(hasActiveNonEnvIssue),
+		}
+	}
+	if len(disabledProblems) > 0 {
+		return doctorCheck{
+			Name:    "cross_protocol_routes",
+			Status:  "warn",
+			Summary: fmt.Sprintf(cliText("已禁用跨协议路由存在 %d 处配置异常（%d 个启用目标正常）", "%d issue(s) in disabled cross-protocol routes (%d active target(s) valid)"), len(disabledProblems), activeTargets),
+			Detail:  strings.Join(disabledProblems, "; "),
+			Hint:    cliText("启用这些路由前请先修复 URL / model_rewrite 或导出对应 env:VAR 环境变量。", "Fix disabled cross-protocol route URLs, model_rewrite, or missing env:VAR credentials before enabling them."),
+			FixCmd:  buildFixCmd(hasDisNonEnvIssue),
+		}
+	}
+	return doctorCheck{
+		Name:    "cross_protocol_routes",
+		Status:  "pass",
+		Summary: fmt.Sprintf(cliText("跨协议路由就绪（共 %d 个目标，%d 个启用）", "Cross-protocol routes ready (%d target(s), %d active)"), len(refs), activeTargets),
+		Detail:  strings.Join(validDescs, "; "),
 	}
 }
 
@@ -851,7 +1018,53 @@ func sanitizeDoctorProbeAddr(raw string) string {
 	return cleaned
 }
 
+type doctorProxyHealthz struct {
+	wrapProxyStats
+	GuardrailHealthSummary
+}
+
+func fetchDoctorProxyHealthzVerified(addr, expectedToken string) (doctorProxyHealthz, bool) {
+	var out doctorProxyHealthz
+	addr = strings.TrimSpace(addr)
+	if addr == "" || !isLocalProbeAddr(addr) {
+		return out, false
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/healthz", nil)
+	if err != nil {
+		return out, false
+	}
+	challenge := ""
+	if expectedToken != "" {
+		challenge, err = randomHexBytes(16)
+		if err != nil {
+			return out, false
+		}
+		req.Header.Set("X-Babel-Instance-Challenge", challenge)
+	}
+	client := newLocalProbeHTTPClient(addr, 500*time.Millisecond)
+	resp, err := client.Do(req)
+	if err != nil {
+		return out, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Babel-Service") != "babel-compiler" {
+		return out, false
+	}
+	if expectedToken != "" && !verifyInstanceHMAC(expectedToken, challenge, resp.Header.Get("X-Babel-Instance-Proof")) {
+		return out, false
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&out); err != nil {
+		return out, false
+	}
+	return out, true
+}
+
 func checkDoctorProxyWithAuth(rawAddr string, explicitServe bool) []doctorCheck {
+	checks, _, _ := checkDoctorProxyWithAuthAndGuardrails(rawAddr, explicitServe)
+	return checks
+}
+
+func checkDoctorProxyWithAuthAndGuardrails(rawAddr string, explicitServe bool) ([]doctorCheck, GuardrailHealthSummary, bool) {
 	trimmed := strings.TrimSpace(rawAddr)
 	if trimmed == "" && !explicitServe {
 		trimmed = strings.TrimSpace(os.Getenv("BABEL_SERVE_ADDR"))
@@ -880,26 +1093,27 @@ func checkDoctorProxyWithAuth(rawAddr string, explicitServe bool) []doctorCheck 
 			Summary: fmt.Sprintf(cliText("代理探测地址非法: %s", "Invalid proxy probe address: %s"), safeAddr),
 			Detail:  detail,
 			Hint:    cliText("请填写本机环回地址（如 127.0.0.1:8080）、通配地址（0.0.0.0:18080）或局域网私有 IP。", "Use a local loopback address (e.g. 127.0.0.1:8080), wildcard (0.0.0.0:18080), or private LAN IP."),
-		}}
+		}}, GuardrailHealthSummary{}, false
 	}
 	_, _, nonLoopback, _ := serverListenAddress(trimmed)
 
 	var (
-		stats         wrapProxyStats
+		hz            doctorProxyHealthz
 		ok            bool
 		proofVerified bool
 	)
 	if verifiedAddr, instanceToken, verified := checkRunningBabelProxyWithToken(trimmed); verified {
-		if s, sOK := fetchWrapProxyStatsVerified(verifiedAddr, instanceToken); sOK {
-			stats = s
+		if s, sOK := fetchDoctorProxyHealthzVerified(verifiedAddr, instanceToken); sOK {
+			hz = s
 			ok = true
 			proofVerified = true
 		}
 	} else {
-		stats, ok = fetchWrapProxyStats(normAddr)
+		hz, ok = fetchDoctorProxyHealthzVerified(normAddr, "")
 	}
 
 	if ok {
+		stats := hz.wrapProxyStats
 		mode := formatCLIProxyModeBadge(resolveWrapProxyMode(stats))
 		domainsDesc := "off"
 		if len(stats.ProxySpeed.DefaultDomains) > 0 {
@@ -942,7 +1156,7 @@ func checkDoctorProxyWithAuth(rawAddr string, explicitServe bool) []doctorCheck 
 		if authChk := checkDoctorProxyAuth(trimmed, nonLoopback, true, normAddr, proofVerified); authChk != nil {
 			out = append(out, *authChk)
 		}
-		return out
+		return out, hz.GuardrailHealthSummary, true
 	}
 
 	var proxyChk doctorCheck
@@ -967,7 +1181,203 @@ func checkDoctorProxyWithAuth(rawAddr string, explicitServe bool) []doctorCheck 
 	if authChk := checkDoctorProxyAuth(trimmed, nonLoopback, false, normAddr, false); authChk != nil {
 		out = append(out, *authChk)
 	}
-	return out
+	return out, GuardrailHealthSummary{}, false
+}
+
+// inspectRawGuardrailsFastUpstream reads the raw on-disk tier_routing.fast_upstream_url
+// (strictly read-only) so doctor still catches invalid/SSRF URLs that
+// loadGuardrailsConfigFile's best-effort sanitizer silently clears.
+func inspectRawGuardrailsFastUpstream(path string) string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" || checkRuntimeDirNotSymlink(filepath.Dir(trimmed)) != nil {
+		return ""
+	}
+	data, err := readBoundedRegularFile(trimmed, maxGuardrailsFileBytes)
+	if err != nil {
+		return ""
+	}
+	clean, _ := stripUTF8BOMBytes(data)
+	var raw struct {
+		TierRouting *struct {
+			FastUpstreamURL string `json:"fast_upstream_url"`
+		} `json:"tier_routing"`
+	}
+	if json.Unmarshal(clean, &raw) != nil || raw.TierRouting == nil {
+		return ""
+	}
+	return strings.TrimSpace(raw.TierRouting.FastUpstreamURL)
+}
+
+func collectDoctorConfiguredUpstreams(prof Profile) []string {
+	var urls []string
+	add := func(raw string) {
+		if u := strings.TrimSpace(raw); u != "" {
+			urls = append(urls, u)
+		}
+	}
+	add(prof.UpstreamURL)
+	add(prof.UpstreamOpenAI)
+	add(prof.UpstreamAnthropic)
+	add(prof.UpstreamGemini)
+	for _, r := range prof.UpstreamRoutes {
+		if r.Enabled {
+			add(r.Primary.URL)
+		}
+	}
+	return urls
+}
+
+func checkDoctorGuardrails(prof Profile, resolveErr error, liveGuard GuardrailHealthSummary, hasLive bool) doctorCheck {
+	path := guardrailsConfigFilePath()
+	gCfg, tCfg, exists, loadErr := loadGuardrailsConfigFile(path)
+
+	rawFastUpstream := ""
+	if exists && loadErr == nil {
+		rawFastUpstream = inspectRawGuardrailsFastUpstream(path)
+	}
+
+	var (
+		warns   []string
+		hints   []string
+		details []string
+		fixCmd  string
+	)
+	setFixCmd := func(cmd string) {
+		if fixCmd == "" {
+			fixCmd = cmd
+		}
+	}
+
+	if loadErr != nil {
+		warns = append(warns, fmt.Sprintf(cliText("guardrails 配置文件异常 (%s)", "guardrails config file invalid (%s)"), redactSecrets(loadErr.Error())))
+		hints = append(hints, cliText("请检查 ~/.babel_runtime/guardrails.json 权限或 JSON 格式，或执行 `babel guard reset --all` 重置。", "Check ~/.babel_runtime/guardrails.json permissions/JSON, or run `babel guard reset --all`."))
+		setFixCmd("babel guard reset --all")
+	}
+
+	// Build concise telemetry detail parts.
+	if gCfg.LoopDetectionEnabled {
+		loopMode := "warn_only"
+		if gCfg.LoopHardStop {
+			loopMode = "hard_stop"
+		}
+		details = append(details, fmt.Sprintf("loop=on(threshold=%d,window=%ds,mode=%s)", gCfg.LoopThreshold, gCfg.LoopWindowSeconds, loopMode))
+	} else {
+		details = append(details, "loop=off")
+	}
+	budgetMode := "warn_only"
+	if gCfg.BudgetHardStop {
+		budgetMode = "hard_stop"
+	}
+	details = append(details, fmt.Sprintf("budget(1h=%s,24h=%s,mode=%s)", formatGuardBudgetLimit(gCfg.HourlyBudgetUSD), formatGuardBudgetLimit(gCfg.DailyBudgetUSD), budgetMode))
+
+	tierEnabled := tCfg.Enabled || (hasLive && liveGuard.TierRoutingEnabled)
+	fastModel := strings.TrimSpace(tCfg.FastModel)
+	fastUpstreamURL := strings.TrimSpace(tCfg.FastUpstreamURL)
+	if rawFastUpstream != "" {
+		fastUpstreamURL = rawFastUpstream
+	}
+	if tierEnabled {
+		details = append(details, fmt.Sprintf("tier_routing=on(fast_model=%s,max_tokens=%d)", firstNonEmpty(sanitizeGuardLabel(fastModel, 64), "<empty>"), tCfg.MaxPromptTokens))
+	} else {
+		details = append(details, "tier_routing=off")
+	}
+	if hasLive {
+		details = append(details, fmt.Sprintf("live(alerts=%d,spend_1h=$%.4f,spend_24h=$%.4f,tier_routing=%t)",
+			liveGuard.GuardrailAlertsTotal, liveGuard.HourlySpendUSD, liveGuard.DailySpendUSD, liveGuard.TierRoutingEnabled))
+		if liveGuard.LatestGuardrailAlert != nil {
+			details = append(details, fmt.Sprintf("latest_alert=%s(%s)",
+				sanitizeGuardLabel(liveGuard.LatestGuardrailAlert.Kind, 32),
+				sanitizeGuardLabel(liveGuard.LatestGuardrailAlert.Severity, 16)))
+		}
+	}
+	if exists {
+		details = append(details, "config="+path)
+	} else {
+		details = append(details, "config=defaults")
+	}
+
+	// Live alert check (warn with fix_cmd="babel guard status").
+	if hasLive && liveGuard.GuardrailAlertsTotal > 0 {
+		warns = append(warns, fmt.Sprintf(
+			cliText("运行中代理已触发 %d 次护栏告警", "Running proxy recorded %d guardrail alert(s)"),
+			liveGuard.GuardrailAlertsTotal,
+		))
+		hints = append(hints, cliText("运行 `babel guard status` 查看近期告警详情，确认后可用 `babel guard reset --alerts-only` 清除计数。", "Run `babel guard status` to inspect alerts, then `babel guard reset --alerts-only` to clear acknowledged alerts."))
+		fixCmd = "babel guard status"
+	}
+
+	// Validate opt-in tier_routing configuration.
+	if tierEnabled && fastModel == "" {
+		warns = append(warns, cliText("已启用 tier_routing 但 fast_model 为空", "tier_routing is enabled but fast_model is empty"))
+		hints = append(hints, cliText("请指定 --fast-model（如 gpt-4o-mini / claude-haiku-4-5），或关闭 tier_routing。", "Set --fast-model (e.g. gpt-4o-mini / claude-haiku-4-5) or disable tier_routing."))
+		setFixCmd("babel guard set --fast-model <model-id>")
+	}
+	if fastUpstreamURL != "" {
+		safeFastURL := redactSecrets(sanitizeURLForDisplay(fastUpstreamURL))
+		if urlErr := validateOutboundURL(fastUpstreamURL); urlErr != nil {
+			warns = append(warns, fmt.Sprintf(
+				cliText("tier_routing fast_upstream_url 未通过出站安全校验 (%s: %s)", "tier_routing fast_upstream_url failed outbound security check (%s: %s)"),
+				safeFastURL, redactSecrets(redactURLQuerySecret(urlErr.Error())),
+			))
+			hints = append(hints, cliText("请修正或清空 fast_upstream_url（仅允许合法 http/https 公网或本机环回地址）。", "Fix or clear fast_upstream_url (only valid public HTTPS or loopback addresses are allowed)."))
+			setFixCmd(`babel guard set --fast-upstream-url ""`)
+		} else if resolveErr == nil {
+			configuredUpstreams := collectDoctorConfiguredUpstreams(prof)
+			if len(configuredUpstreams) > 0 {
+				sameOrigin := false
+				for _, up := range configuredUpstreams {
+					if sameUpstreamTargetOrigin(up, fastUpstreamURL) {
+						sameOrigin = true
+						break
+					}
+				}
+				if !sameOrigin {
+					warns = append(warns, fmt.Sprintf(
+						cliText("tier_routing fast_upstream_url (%s) 与全部已配置上游不同源", "tier_routing fast_upstream_url (%s) is cross-origin with all configured upstreams"),
+						safeFastURL,
+					))
+					hints = append(hints, cliText("Babel 强制同源凭据隔离（same-origin credential isolation），运行时不会向不同源的 fast_upstream_url 转发调用方凭据；请清空 fast_upstream_url 或与主上游保持同源。", "Babel enforces same-origin credential isolation and refuses cross-origin fast_upstream_url routing; clear fast_upstream_url or align its origin with a configured upstream."))
+					setFixCmd(`babel guard set --fast-upstream-url ""`)
+				}
+			}
+		}
+	}
+
+	if len(warns) > 0 {
+		return doctorCheck{
+			Name:    "guardrails",
+			Status:  "warn",
+			Summary: strings.Join(warns, "; "),
+			Detail:  strings.Join(details, ", "),
+			Hint:    strings.Join(hints, " "),
+			FixCmd:  fixCmd,
+		}
+	}
+
+	loopState := cliText("开启", "on")
+	if !gCfg.LoopDetectionEnabled {
+		loopState = cliText("关闭", "off")
+	}
+	tierState := cliText("关闭", "off")
+	if tierEnabled {
+		tierState = cliText("开启", "on")
+	}
+	summary := fmt.Sprintf(
+		cliText("护栏就绪（循环检测=%s, 预算 1h=%s/24h=%s, 复杂度降级=%s）", "Guardrails ready (loop=%s, budget 1h=%s/24h=%s, tier_routing=%s)"),
+		loopState, formatGuardBudgetLimit(gCfg.HourlyBudgetUSD), formatGuardBudgetLimit(gCfg.DailyBudgetUSD), tierState,
+	)
+	if hasLive {
+		summary = fmt.Sprintf(
+			cliText("护栏就绪（循环检测=%s, 预算 1h=%s/24h=%s, 复杂度降级=%s, 实时告警=%d）", "Guardrails ready (loop=%s, budget 1h=%s/24h=%s, tier_routing=%s, live_alerts=%d)"),
+			loopState, formatGuardBudgetLimit(gCfg.HourlyBudgetUSD), formatGuardBudgetLimit(gCfg.DailyBudgetUSD), tierState, liveGuard.GuardrailAlertsTotal,
+		)
+	}
+	return doctorCheck{
+		Name:    "guardrails",
+		Status:  "pass",
+		Summary: summary,
+		Detail:  strings.Join(details, ", "),
+	}
 }
 
 func checkDoctorProxy(rawAddr string, explicitServe bool) doctorCheck {

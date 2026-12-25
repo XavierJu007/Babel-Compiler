@@ -36,8 +36,8 @@ import (
 
 const (
 	maxProxyJSONDepth           = 10000
-	maxPooledJSONParserBufCap   = 256 * 1024
-	maxPooledProxyMarshalBufCap = 256 * 1024
+	maxPooledJSONParserBufCap   = 2 * 1024 * 1024
+	maxPooledProxyMarshalBufCap = 2 * 1024 * 1024
 )
 
 var (
@@ -841,6 +841,14 @@ func findApproxJSONStringEnd(raw []byte, pos int) int {
 }
 
 func (p *proxyJSONParser) parseStringSlow(start, i int) (string, error) {
+	buf, err := p.parseStringSlowBytes(start, i)
+	if err != nil {
+		return "", err
+	}
+	return string(buf), nil
+}
+
+func (p *proxyJSONParser) parseStringSlowBytes(start, i int) ([]byte, error) {
 	raw := p.raw
 	n := len(raw)
 	buf := p.buf[:0]
@@ -915,15 +923,15 @@ func (p *proxyJSONParser) parseStringSlow(start, i int) (string, error) {
 		if b == '"' {
 			p.pos = i + 1
 			p.buf = buf
-			return string(buf), nil
+			return buf, nil
 		}
 		if b < 0x20 {
-			return "", fmt.Errorf("invalid unescaped control byte 0x%02x in JSON string", b)
+			return nil, fmt.Errorf("invalid unescaped control byte 0x%02x in JSON string", b)
 		}
 		// b == '\\'
 		i++
 		if i >= n {
-			return "", fmt.Errorf("unterminated escape in JSON string")
+			return nil, fmt.Errorf("unterminated escape in JSON string")
 		}
 		switch raw[i] {
 		case '"', '\\', '/':
@@ -947,18 +955,18 @@ func (p *proxyJSONParser) parseStringSlow(start, i int) (string, error) {
 		case 'u':
 			i++
 			if i+4 > n {
-				return "", fmt.Errorf("short \\u escape in JSON string")
+				return nil, fmt.Errorf("short \\u escape in JSON string")
 			}
 			u1, ok := parseHex4(raw[i : i+4])
 			if !ok {
-				return "", fmt.Errorf("invalid \\u escape in JSON string")
+				return nil, fmt.Errorf("invalid \\u escape in JSON string")
 			}
 			i += 4
 			if utf16.IsSurrogate(u1) {
 				if u1 <= 0xDBFF && i+6 <= n && raw[i] == '\\' && raw[i+1] == 'u' {
 					u2, ok2 := parseHex4(raw[i+2 : i+6])
 					if !ok2 {
-						return "", fmt.Errorf("invalid \\u escape in JSON string")
+						return nil, fmt.Errorf("invalid \\u escape in JSON string")
 					}
 					if u2 >= 0xDC00 && u2 <= 0xDFFF {
 						buf = utf8.AppendRune(buf, utf16.DecodeRune(u1, u2))
@@ -971,10 +979,69 @@ func (p *proxyJSONParser) parseStringSlow(start, i int) (string, error) {
 				buf = utf8.AppendRune(buf, u1)
 			}
 		default:
-			return "", fmt.Errorf("invalid escape \\%c in JSON string", raw[i])
+			return nil, fmt.Errorf("invalid escape \\%c in JSON string", raw[i])
 		}
 	}
-	return "", fmt.Errorf("unterminated JSON string")
+	return nil, fmt.Errorf("unterminated JSON string")
+}
+
+// parseStringBytes parses a JSON string at p.pos into a byte slice backed either by
+// p.raw (when unescaped valid UTF-8) or p.buf (zero heap allocation when capacity suffices).
+func (p *proxyJSONParser) parseStringBytes() ([]byte, error) {
+	p.pos++ // skip opening '"'
+	start := p.pos
+	i := start
+	raw := p.raw
+	n := len(raw)
+	hasHigh := false
+	for i < n {
+		var hiAcc uint64
+		for i+8 <= n {
+			w := binary.LittleEndian.Uint64(raw[i:])
+			q := w ^ swarJSONQuote
+			bs := w ^ swarJSONBackslash
+			mask := (((w - swarJSONCtrl) &^ w) | ((q - swarJSONLo) &^ q) | ((bs - swarJSONLo) &^ bs)) & swarJSONHi
+			if mask != 0 {
+				off := bits.TrailingZeros64(mask) >> 3
+				if off > 0 {
+					hiAcc |= w & ((uint64(1) << (off * 8)) - 1)
+				}
+				i += off
+				break
+			}
+			hiAcc |= w
+			i += 8
+		}
+		if hiAcc&swarJSONHi != 0 {
+			hasHigh = true
+		}
+		if i >= n {
+			break
+		}
+		b := raw[i]
+		if b == '"' {
+			seg := raw[start:i]
+			if hasHigh && !utf8.Valid(seg) {
+				return p.parseStringSlowBytes(start, start)
+			}
+			p.pos = i + 1
+			return seg, nil
+		}
+		if b == '\\' {
+			if hasHigh && !utf8.Valid(raw[start:i]) {
+				return p.parseStringSlowBytes(start, start)
+			}
+			return p.parseStringSlowBytes(start, i)
+		}
+		if b < 0x20 {
+			return nil, fmt.Errorf("invalid unescaped control byte 0x%02x in JSON string", b)
+		}
+		if b >= 0x80 {
+			hasHigh = true
+		}
+		i++
+	}
+	return nil, fmt.Errorf("unterminated JSON string")
 }
 
 func (p *proxyJSONParser) scanNumberEnd() (int, error) {
@@ -1870,9 +1937,61 @@ func releaseProxyMarshalBuf(buf *bytes.Buffer) {
 	}
 }
 
+// proxyJSONStringEncodedLen computes the exact byte length that appendProxyJSONString
+// writes for s, allowing exact output sizing without intermediate slice allocations.
+func proxyJSONStringEncodedLen(s string) int {
+	n := len(s)
+	extra := 2 // opening and closing quotes
+	for i := 0; i < n; {
+		for i+8 <= n {
+			w := binary.LittleEndian.Uint64(unsafe.Slice(unsafe.StringData(s[i:]), 8))
+			q := w ^ swarJSONQuote
+			bs := w ^ swarJSONBackslash
+			mask := (w | (w - swarJSONCtrl) | ((q - swarJSONLo) &^ q) | ((bs - swarJSONLo) &^ bs)) & swarJSONHi
+			if mask != 0 {
+				i += bits.TrailingZeros64(mask) >> 3
+				break
+			}
+			i += 8
+		}
+		if i >= n {
+			break
+		}
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if b >= 0x20 && b != '"' && b != '\\' {
+				i++
+				continue
+			}
+			switch b {
+			case '\\', '"', '\b', '\f', '\n', '\r', '\t':
+				extra++
+			default:
+				extra += 5 // \u00XX replaces 1 byte with 6 bytes
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			extra += 2 // 1 invalid byte -> 3-byte U+FFFD
+			i++
+			continue
+		}
+		if r == '\u2028' || r == '\u2029' {
+			extra += 3 // 3 UTF-8 bytes -> 6-byte \u2028 / \u2029
+		}
+		i += size
+	}
+	return n + extra
+}
+
 // marshalProxyValue disables Go's default HTML escaping so `<`, `>`, `&` in
 // code blocks, tool outputs, tool schemas and prompts stay untouched in JSON.
 func marshalProxyValue(v any) ([]byte, error) {
+	if s, ok := v.(string); ok {
+		return appendProxyJSONString(make([]byte, 0, proxyJSONStringEncodedLen(s)), s), nil
+	}
 	buf, b, err := marshalProxyValueToPooledBuf(v)
 	if err != nil {
 		return nil, err
@@ -4057,23 +4176,26 @@ const (
 )
 
 const (
-	proxyBodyPoolTier0 = 8 * 1024
-	proxyBodyPoolTier1 = 32 * 1024
-	proxyBodyPoolTier2 = 128 * 1024
-	proxyBodyPoolTier3 = 512 * 1024
+	proxyBodyPoolTier0   = 8 * 1024
+	proxyBodyPoolTier1   = 32 * 1024
+	proxyBodyPoolTier2   = 128 * 1024
+	proxyBodyPoolTierMid = 512 * 1024
+	proxyBodyPoolTier3   = 2 * 1024 * 1024
 )
 
-var proxyBodyBufTierCaps = [4]int{
+var proxyBodyBufTierCaps = [5]int{
 	proxyBodyPoolTier0,
 	proxyBodyPoolTier1,
 	proxyBodyPoolTier2,
+	proxyBodyPoolTierMid,
 	proxyBodyPoolTier3,
 }
 
-var proxyBodyBufPools = [4]sync.Pool{
+var proxyBodyBufPools = [5]sync.Pool{
 	{New: func() any { b := make([]byte, 0, proxyBodyPoolTier0); return &b }},
 	{New: func() any { b := make([]byte, 0, proxyBodyPoolTier1); return &b }},
 	{New: func() any { b := make([]byte, 0, proxyBodyPoolTier2); return &b }},
+	{New: func() any { b := make([]byte, 0, proxyBodyPoolTierMid); return &b }},
 	{New: func() any { b := make([]byte, 0, proxyBodyPoolTier3); return &b }},
 }
 
@@ -4317,12 +4439,14 @@ type rawPromptSegRef struct {
 }
 
 type passthroughInspection struct {
-	upstreamModel string
-	isStream      bool
-	snapRole      string
-	snapText      string
-	reqOrigTokens int
-	heuristicEst  bool
+	upstreamModel    string
+	isStream         bool
+	snapRole         string
+	snapText         string
+	reqOrigTokens    int
+	heuristicEst     bool
+	trailingTurnSpan [2]int
+	hasTrailingTurn  bool
 }
 
 func jsonStringTokenIsBlank(tok []byte) bool {
@@ -4517,21 +4641,83 @@ func decodeJSONStringBounded(tok []byte, maxBytes int) (string, bool) {
 	return string(buf), true
 }
 
+// scanStrictJSONStringEnd validates and advances past a JSON string starting at
+// raw[start] == '"' using SWAR 8-byte scanning (strict RFC 8259 control-char and
+// escape validation matching encoding/json.Valid and decodeProxyPayload).
+func scanStrictJSONStringEnd(raw []byte, start int) (int, bool) {
+	n := len(raw)
+	if start >= n || raw[start] != '"' {
+		return 0, false
+	}
+	i := start + 1
+	for i < n {
+		for i+8 <= n {
+			w := binary.LittleEndian.Uint64(raw[i:])
+			q := w ^ swarJSONQuote
+			bs := w ^ swarJSONBackslash
+			mask := (((w - swarJSONCtrl) &^ w) | ((q - swarJSONLo) &^ q) | ((bs - swarJSONLo) &^ bs)) & swarJSONHi
+			if mask != 0 {
+				i += bits.TrailingZeros64(mask) >> 3
+				break
+			}
+			i += 8
+		}
+		if i >= n {
+			return 0, false
+		}
+		b := raw[i]
+		if b == '"' {
+			return i + 1, true
+		}
+		if b == '\\' {
+			i++
+			if i >= n {
+				return 0, false
+			}
+			switch raw[i] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				i++
+			case 'u':
+				if i+5 > n || !isJSONHexDigit(raw[i+1]) || !isJSONHexDigit(raw[i+2]) || !isJSONHexDigit(raw[i+3]) || !isJSONHexDigit(raw[i+4]) {
+					return 0, false
+				}
+				i += 5
+			default:
+				return 0, false
+			}
+			continue
+		}
+		if b < 0x20 {
+			return 0, false
+		}
+		i++
+	}
+	return 0, false
+}
+
 // fastSkipValidJSONString advances past a JSON string starting at raw[start] == '"'
-// inside a buffer already validated by json.Valid(raw), using SIMD bytes.IndexByte.
+// inside a buffer already validated as JSON, using SIMD bytes.IndexByte.
 func fastSkipValidJSONString(raw []byte, start int) (int, bool) {
-	if start >= len(raw) || raw[start] != '"' {
+	n := len(raw)
+	if start >= n || raw[start] != '"' {
 		return 0, false
 	}
 	pos := start + 1
-	for pos < len(raw) {
+	for pos < n {
 		idx := bytes.IndexByte(raw[pos:], '"')
 		if idx < 0 {
 			return 0, false
 		}
 		q := pos + idx
-		bs := 0
-		for j := q - 1; j >= start+1 && raw[j] == '\\'; j-- {
+		if q == pos || raw[q-1] != '\\' {
+			return q + 1, true
+		}
+		if q-1 == pos || raw[q-2] != '\\' {
+			pos = q + 1
+			continue
+		}
+		bs := 2
+		for j := q - 3; j >= pos && raw[j] == '\\'; j-- {
 			bs++
 		}
 		if bs&1 == 0 {
@@ -4542,12 +4728,15 @@ func fastSkipValidJSONString(raw []byte, start int) (int, bool) {
 	return 0, false
 }
 
-// passthroughScanner walks a json.Valid-verified payload monotonically in a single
-// forward pass without allocating DOM maps/slices or re-scanning large nested arrays.
+// passthroughScanner walks and strictly validates a JSON payload monotonically in a
+// single forward pass without allocating DOM maps/slices or re-scanning large nested arrays.
+// When prevalidated is true (re-scanning a subspan already validated by a parent pass),
+// strings use SIMD fastSkipValidJSONString without redundant escape re-validation.
 type passthroughScanner struct {
-	raw   []byte
-	pos   int
-	depth int
+	raw          []byte
+	pos          int
+	depth        int
+	prevalidated bool
 }
 
 func (s *passthroughScanner) skipWS() {
@@ -4568,7 +4757,15 @@ func (s *passthroughScanner) skipWS() {
 
 func (s *passthroughScanner) scanString() (int, int, bool) {
 	start := s.pos
-	end, ok := fastSkipValidJSONString(s.raw, start)
+	var (
+		end int
+		ok  bool
+	)
+	if s.prevalidated {
+		end, ok = fastSkipValidJSONString(s.raw, start)
+	} else {
+		end, ok = scanStrictJSONStringEnd(s.raw, start)
+	}
 	if !ok {
 		return 0, 0, false
 	}
@@ -4581,9 +4778,18 @@ func (s *passthroughScanner) skipValue() bool {
 	if s.pos >= len(s.raw) {
 		return false
 	}
-	switch s.raw[s.pos] {
+	raw := s.raw
+	switch raw[s.pos] {
 	case '"':
-		end, ok := fastSkipValidJSONString(s.raw, s.pos)
+		var (
+			end int
+			ok  bool
+		)
+		if s.prevalidated {
+			end, ok = fastSkipValidJSONString(raw, s.pos)
+		} else {
+			end, ok = scanStrictJSONStringEnd(raw, s.pos)
+		}
 		if !ok {
 			return false
 		}
@@ -4598,25 +4804,25 @@ func (s *passthroughScanner) skipValue() bool {
 			return s.skipValue()
 		})
 	case 't':
-		if s.pos+4 <= len(s.raw) {
+		if s.pos+4 <= len(raw) && raw[s.pos+1] == 'r' && raw[s.pos+2] == 'u' && raw[s.pos+3] == 'e' {
 			s.pos += 4
 			return true
 		}
 		return false
 	case 'f':
-		if s.pos+5 <= len(s.raw) {
+		if s.pos+5 <= len(raw) && raw[s.pos+1] == 'a' && raw[s.pos+2] == 'l' && raw[s.pos+3] == 's' && raw[s.pos+4] == 'e' {
 			s.pos += 5
 			return true
 		}
 		return false
 	case 'n':
-		if s.pos+4 <= len(s.raw) {
+		if s.pos+4 <= len(raw) && raw[s.pos+1] == 'u' && raw[s.pos+2] == 'l' && raw[s.pos+3] == 'l' {
 			s.pos += 4
 			return true
 		}
 		return false
 	default:
-		end, ok := skipJSONNumber(s.raw, s.pos)
+		end, ok := skipJSONNumber(raw, s.pos)
 		if !ok {
 			return false
 		}
@@ -4820,7 +5026,7 @@ func (s *passthroughScanner) collectContentValue(role string, exact bool, primar
 }
 
 func collectRawContentSegsAt(raw []byte, role string, valStart int, exact bool, primaryLen int, out *[]rawPromptSegRef, totalBytes *int64) bool {
-	sub := passthroughScanner{raw: raw, pos: valStart}
+	sub := passthroughScanner{raw: raw, pos: valStart, prevalidated: true}
 	return sub.collectContentValue(role, exact, primaryLen, out, totalBytes)
 }
 
@@ -4994,6 +5200,91 @@ func buildPassthroughSnapshotFromRefs(raw []byte, primary, fallback []rawPromptS
 	return role, strings.Join(parts, sep)
 }
 
+// hasASCIICaseInsensitivePrefix checks whether b starts with lower-case ASCII needle.
+func hasASCIICaseInsensitivePrefix(b []byte, lowerNeedle string) bool {
+	if len(b) < len(lowerNeedle) {
+		return false
+	}
+	for i := 0; i < len(lowerNeedle); i++ {
+		c := b[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerNeedle[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// rawBytesMayContainGuardrailFailure is a zero-allocation conservative pre-check over raw
+// JSON bytes (typically only the trailing turn) that returns false ONLY when it is
+// mathematically impossible for extractLatestFailureSignal / isToolOutputError /
+// isStrongUserErrorTrace to detect a failure (including explicit JSON error flags).
+// Any JSON \uXXXX escape conservatively returns true so escaped ASCII markers never bypass.
+func rawBytesMayContainGuardrailFailure(b []byte) bool {
+	n := len(b)
+	for i := 0; i < n; i++ {
+		c := b[i]
+		if c == '\\' {
+			if i+1 < n && b[i+1] == 'u' {
+				return true
+			}
+			continue
+		}
+		switch c | 0x20 {
+		case 'e':
+			if hasASCIICaseInsensitivePrefix(b[i:], "err") ||
+				hasASCIICaseInsensitivePrefix(b[i:], "exit") ||
+				hasASCIICaseInsensitivePrefix(b[i:], "excep") ||
+				hasASCIICaseInsensitivePrefix(b[i:], "enoent") ||
+				hasASCIICaseInsensitivePrefix(b[i:], "eacces") ||
+				hasASCIICaseInsensitivePrefix(b[i:], "econnrefused") ||
+				hasASCIICaseInsensitivePrefix(b[i:], "etimedout") {
+				return true
+			}
+		case 'f':
+			if hasASCIICaseInsensitivePrefix(b[i:], "fail") ||
+				hasASCIICaseInsensitivePrefix(b[i:], "fatal:") ||
+				hasASCIICaseInsensitivePrefix(b[i:], "fault") {
+				return true
+			}
+		case 'p':
+			if hasASCIICaseInsensitivePrefix(b[i:], "panic:") ||
+				hasASCIICaseInsensitivePrefix(b[i:], "permission") {
+				return true
+			}
+		case 't':
+			if hasASCIICaseInsensitivePrefix(b[i:], "traceback") {
+				return true
+			}
+		case 'n':
+			if hasASCIICaseInsensitivePrefix(b[i:], "no such file") {
+				return true
+			}
+		case 'c':
+			if hasASCIICaseInsensitivePrefix(b[i:], "cannot find") {
+				return true
+			}
+		case 'u':
+			if hasASCIICaseInsensitivePrefix(b[i:], "undefined:") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isResponsesModelTurnTypeJSONTok(tok []byte) bool {
+	return jsonKeyEquals(tok, "function_call") ||
+		jsonKeyEquals(tok, "custom_tool_call") ||
+		jsonKeyEquals(tok, "local_shell_call") ||
+		jsonKeyEquals(tok, "shell_call") ||
+		jsonKeyEquals(tok, "apply_patch_call") ||
+		jsonKeyEquals(tok, "computer_call") ||
+		jsonKeyEquals(tok, "mcp_call")
+}
+
 func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, protoKind protocol.Kind, reqPath, tokenEncoding string) (passthroughInspection, bool) {
 	var (
 		modelSpan, streamSpan, toolsSpan [2]int
@@ -5014,6 +5305,13 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 		msgPrimary      []rawPromptSegRef
 		msgFallback     []rawPromptSegRef
 		msgBytes        int64
+
+		// Trailing turn byte spans (items after last assistant/model turn) for zero-decode
+		// guardrail loop-detection pre-check on clean passthrough traffic.
+		inputTrailStart, inputTrailEnd int
+		hasInputTrail                  bool
+		msgTrailStart, msgTrailEnd     int
+		hasMsgTrail                    bool
 	)
 	exactCount := len(raw) <= passthroughExactTokenMaxBodyBytes
 	sc := passthroughScanner{raw: raw}
@@ -5099,7 +5397,7 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 	}
 
 	walkGeminiPartsArray := func(partsPos int, role string, allowFnResp bool, outPrimary, outFallback *[]rawPromptSegRef, bytesOut *int64) bool {
-		ps := passthroughScanner{raw: raw, pos: partsPos}
+		ps := passthroughScanner{raw: raw, pos: partsPos, prevalidated: true}
 		return ps.walkArray(func() bool {
 			if ps.pos >= len(raw) || raw[ps.pos] != '{' {
 				return ps.skipValue()
@@ -5250,12 +5548,22 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 			msgPrimary = msgPrimary[:0]
 			msgFallback = msgFallback[:0]
 			msgBytes = 0
+			msgTrailStart, msgTrailEnd, hasMsgTrail = 0, 0, false
 			if sc.pos >= len(raw) || raw[sc.pos] != '[' {
 				return sc.skipValue()
 			}
 			return sc.walkArray(func() bool {
+				elemStart := sc.pos
 				if sc.pos >= len(raw) || raw[sc.pos] != '{' {
-					return sc.skipValue()
+					if !sc.skipValue() {
+						return false
+					}
+					if !hasMsgTrail {
+						msgTrailStart = elemStart
+						hasMsgTrail = true
+					}
+					msgTrailEnd = sc.pos
+					return true
 				}
 				var rS, rE, cS, cE int
 				hasR, hasC, cIsStr := false, false, false
@@ -5289,12 +5597,22 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 				if !ok {
 					return false
 				}
+				elemEnd := sc.pos
+				if hasR && jsonKeyEquals(raw[rS:rE], "assistant") {
+					msgTrailStart, msgTrailEnd, hasMsgTrail = 0, 0, false
+				} else {
+					if !hasMsgTrail {
+						msgTrailStart = elemStart
+						hasMsgTrail = true
+					}
+					msgTrailEnd = elemEnd
+				}
 				if hasR && hasC && jsonKeyEquals(raw[rS:rE], "user") {
 					if cIsStr {
 						appendStringSeg("user", cS, cE, true, 0, &msgPrimary, &msgBytes)
 						return true
 					}
-					sub := passthroughScanner{raw: raw, pos: cS}
+					sub := passthroughScanner{raw: raw, pos: cS, prevalidated: true}
 					return walkAnthropicUserContent(&sub, &msgPrimary, &msgFallback, &msgBytes)
 				}
 				return true
@@ -5317,12 +5635,22 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 			msgPrimary = msgPrimary[:0]
 			msgFallback = msgFallback[:0]
 			msgBytes = 0
+			msgTrailStart, msgTrailEnd, hasMsgTrail = 0, 0, false
 			if sc.pos >= len(raw) || raw[sc.pos] != '[' {
 				return sc.skipValue()
 			}
 			return sc.walkArray(func() bool {
+				elemStart := sc.pos
 				if sc.pos >= len(raw) || raw[sc.pos] != '{' {
-					return sc.skipValue()
+					if !sc.skipValue() {
+						return false
+					}
+					if !hasMsgTrail {
+						msgTrailStart = elemStart
+						hasMsgTrail = true
+					}
+					msgTrailEnd = sc.pos
+					return true
 				}
 				var rS, rE, partsPos int
 				hasR, hasParts := false, false
@@ -5351,6 +5679,16 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 				}) {
 					return false
 				}
+				elemEnd := sc.pos
+				if hasR && (jsonKeyEquals(raw[rS:rE], "model") || jsonKeyEquals(raw[rS:rE], "assistant")) {
+					msgTrailStart, msgTrailEnd, hasMsgTrail = 0, 0, false
+				} else {
+					if !hasMsgTrail {
+						msgTrailStart = elemStart
+						hasMsgTrail = true
+					}
+					msgTrailEnd = elemEnd
+				}
 				if hasR && !jsonKeyEquals(raw[rS:rE], "") && !jsonKeyEquals(raw[rS:rE], "user") {
 					return true
 				}
@@ -5370,15 +5708,30 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 			inputPrimary = inputPrimary[:0]
 			inputFallback = inputFallback[:0]
 			inputBytes = 0
+			inputTrailStart, inputTrailEnd, hasInputTrail = 0, 0, false
 			if sc.pos < len(raw) && raw[sc.pos] == '"' {
-				return sc.collectContentValue("user", true, 0, &inputPrimary, &inputBytes)
+				strStart := sc.pos
+				if !sc.collectContentValue("user", true, 0, &inputPrimary, &inputBytes) {
+					return false
+				}
+				inputTrailStart, inputTrailEnd, hasInputTrail = strStart, sc.pos, true
+				return true
 			}
 			if sc.pos >= len(raw) || raw[sc.pos] != '[' {
 				return sc.skipValue()
 			}
 			return sc.walkArray(func() bool {
+				elemStart := sc.pos
 				if sc.pos >= len(raw) || raw[sc.pos] != '{' {
-					return sc.skipValue()
+					if !sc.skipValue() {
+						return false
+					}
+					if !hasInputTrail {
+						inputTrailStart = elemStart
+						hasInputTrail = true
+					}
+					inputTrailEnd = sc.pos
+					return true
 				}
 				var tS, tE, rS, rE, cS, cE, oS, oE int
 				hasT, hasR, hasC, cIsStr, hasO, oIsStr := false, false, false, false, false, false
@@ -5433,6 +5786,16 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 				if !ok {
 					return false
 				}
+				elemEnd := sc.pos
+				if (hasT && isResponsesModelTurnTypeJSONTok(raw[tS:tE])) || (hasR && jsonKeyEquals(raw[rS:rE], "assistant")) {
+					inputTrailStart, inputTrailEnd, hasInputTrail = 0, 0, false
+				} else {
+					if !hasInputTrail {
+						inputTrailStart = elemStart
+						hasInputTrail = true
+					}
+					inputTrailEnd = elemEnd
+				}
 				if hasT && (jsonKeyEquals(raw[tS:tE], "function_call_output") ||
 					jsonKeyEquals(raw[tS:tE], "local_shell_call_output") ||
 					jsonKeyEquals(raw[tS:tE], "shell_call_output") ||
@@ -5476,12 +5839,22 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 			msgPrimary = msgPrimary[:0]
 			msgFallback = msgFallback[:0]
 			msgBytes = 0
+			msgTrailStart, msgTrailEnd, hasMsgTrail = 0, 0, false
 			if sc.pos >= len(raw) || raw[sc.pos] != '[' {
 				return sc.skipValue()
 			}
 			return sc.walkArray(func() bool {
+				elemStart := sc.pos
 				if sc.pos >= len(raw) || raw[sc.pos] != '{' {
-					return sc.skipValue()
+					if !sc.skipValue() {
+						return false
+					}
+					if !hasMsgTrail {
+						msgTrailStart = elemStart
+						hasMsgTrail = true
+					}
+					msgTrailEnd = sc.pos
+					return true
 				}
 				var rS, rE, cS, cE int
 				hasR, hasC, cIsStr := false, false, false
@@ -5514,6 +5887,16 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 				})
 				if !ok {
 					return false
+				}
+				elemEnd := sc.pos
+				if hasR && jsonKeyEquals(raw[rS:rE], "assistant") {
+					msgTrailStart, msgTrailEnd, hasMsgTrail = 0, 0, false
+				} else {
+					if !hasMsgTrail {
+						msgTrailStart = elemStart
+						hasMsgTrail = true
+					}
+					msgTrailEnd = elemEnd
 				}
 				if hasR && hasC {
 					switch {
@@ -5553,6 +5936,10 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 	if !topOK {
 		return passthroughInspection{}, false
 	}
+	sc.skipWS()
+	if sc.pos != len(raw) {
+		return passthroughInspection{}, false
+	}
 
 	// Merge section slices in canonical extractProxyPromptSegments order (zero-copy in common single-section case).
 	totalBytes = sysBytes + sysSnakeBytes + inputBytes + msgBytes
@@ -5579,6 +5966,13 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 	}
 
 	var out passthroughInspection
+	if protoKind == protocol.KindResponses {
+		out.trailingTurnSpan = [2]int{inputTrailStart, inputTrailEnd}
+		out.hasTrailingTurn = hasInputTrail
+	} else {
+		out.trailingTurnSpan = [2]int{msgTrailStart, msgTrailEnd}
+		out.hasTrailingTurn = hasMsgTrail
+	}
 	if protoKind == protocol.KindGemini {
 		out.upstreamModel = protocol.For(protoKind).ExtractModel(nil, reqPath)
 	}
@@ -5647,6 +6041,393 @@ func inspectPassthroughPayload(ctx context.Context, raw []byte, proto string, pr
 		out.heuristicEst = true
 	}
 	return out, true
+}
+
+type fastJSONReplacementSpan struct {
+	start     int
+	end       int
+	hasNewStr bool
+	newStr    string
+	encoded   []byte
+}
+
+// patchProxyRawBodyWithSpansFastAlloc splices string leaf patches and pre-encoded raw JSON
+// value spans into raw in one SWAR pass, verifying oldValue against a pooled scratch buffer
+// (zero encoding/json.Unmarshal calls) and streaming escaped replacement strings directly into
+// the single pooled output buffer (zero per-patch []byte allocations).
+// Preserves exact safety parity with patchJSONRawBodyWithSpansAlloc (duplicate key rejection,
+// depth bounds, exact oldValue verification, non-overlapping spans, trailing whitespace check).
+func patchProxyRawBodyWithSpansFastAlloc(raw []byte, patches []jsonStringPatch, extra []jsonRawSpanPatch, alloc func(int) (*[]byte, []byte)) ([]byte, *[]byte, bool) {
+	if len(raw) == 0 || (len(patches) == 0 && len(extra) == 0) {
+		return nil, nil, false
+	}
+	totalSpans := len(patches) + len(extra)
+	var spanBacking [16]fastJSONReplacementSpan
+	var spans []fastJSONReplacementSpan
+	if totalSpans <= len(spanBacking) {
+		spans = spanBacking[:0]
+	} else {
+		spans = make([]fastJSONReplacementSpan, 0, totalSpans)
+	}
+	if len(patches) > 0 {
+		var pendingBacking [16]jsonStringPatch
+		var pending []jsonStringPatch
+		if len(patches) <= len(pendingBacking) {
+			pending = pendingBacking[:0]
+		} else {
+			pending = make([]jsonStringPatch, 0, len(patches))
+		}
+		for _, p := range patches {
+			if len(p.path) == 0 || len(p.path) > maxJSONPatchDepth {
+				return nil, nil, false
+			}
+			pending = append(pending, p)
+		}
+		pos := skipJSONWhitespace(raw, 0)
+		if pos >= len(raw) {
+			return nil, nil, false
+		}
+		bufPtr := proxyJSONParserBufPool.Get().(*[]byte)
+		parser := proxyJSONParser{raw: raw, buf: (*bufPtr)[:0]}
+		defer func() {
+			if cap(parser.buf) <= maxPooledJSONParserBufCap {
+				*bufPtr = parser.buf[:0]
+				proxyJSONParserBufPool.Put(bufPtr)
+			}
+		}()
+		nextPos, ok := collectFastJSONPatchSpans(&parser, pos, pending, 0, 0, &spans)
+		if !ok || len(spans) != len(patches) {
+			return nil, nil, false
+		}
+		if rest := skipJSONWhitespace(raw, nextPos); rest != len(raw) {
+			return nil, nil, false
+		}
+	}
+	for _, ex := range extra {
+		if ex.start < 0 || ex.end <= ex.start || ex.end > len(raw) || len(ex.encoded) == 0 {
+			return nil, nil, false
+		}
+		spans = append(spans, fastJSONReplacementSpan{
+			start:   ex.start,
+			end:     ex.end,
+			encoded: ex.encoded,
+		})
+	}
+	if len(spans) == 0 {
+		return nil, nil, false
+	}
+	if len(spans) > 1 {
+		sort.Slice(spans, func(i, j int) bool {
+			return spans[i].start < spans[j].start
+		})
+	}
+	estDelta := 0
+	prevEnd := 0
+	for i := range spans {
+		sp := spans[i]
+		if sp.start < prevEnd || sp.end < sp.start || sp.end > len(raw) {
+			return nil, nil, false
+		}
+		prevEnd = sp.end
+		var encEst int
+		if sp.hasNewStr {
+			encEst = len(sp.newStr) + len(sp.newStr)/8 + 16
+		} else {
+			encEst = len(sp.encoded)
+		}
+		estDelta += encEst - (sp.end - sp.start)
+	}
+	outCap := len(raw) + estDelta
+	if outCap < len(raw) && len(patches) > 0 {
+		// Keep capacity at least max(outCap, len(raw)/2) so escaping never triggers unnecessary growth.
+		if outCap < 0 {
+			outCap = len(raw)
+		}
+	}
+	if outCap < 0 {
+		return nil, nil, false
+	}
+	var (
+		poolBuf *[]byte
+		out     []byte
+	)
+	if alloc != nil {
+		poolBuf, out = alloc(outCap)
+	} else {
+		out = make([]byte, 0, outCap)
+	}
+	cursor := 0
+	for i := range spans {
+		sp := spans[i]
+		out = append(out, raw[cursor:sp.start]...)
+		if sp.hasNewStr {
+			out = appendProxyJSONString(out, sp.newStr)
+		} else {
+			out = append(out, sp.encoded...)
+		}
+		cursor = sp.end
+	}
+	out = append(out, raw[cursor:]...)
+	if poolBuf != nil && len(out) > cap(*poolBuf) {
+		releaseProxyBodyBuf(poolBuf)
+		poolBuf = nil
+	}
+	return out, poolBuf, true
+}
+
+func collectFastJSONPatchSpans(p *proxyJSONParser, pos int, pending []jsonStringPatch, stepIdx, depth int, out *[]fastJSONReplacementSpan) (int, bool) {
+	if depth > maxJSONPatchDepth {
+		return 0, false
+	}
+	raw := p.raw
+	pos = skipJSONWhitespace(raw, pos)
+	if pos >= len(raw) {
+		return 0, false
+	}
+	leafCount := 0
+	for i := range pending {
+		if stepIdx == len(pending[i].path) {
+			leafCount++
+		}
+	}
+	if leafCount > 0 {
+		if leafCount != 1 || len(pending) != 1 {
+			return 0, false
+		}
+		if raw[pos] != '"' {
+			return 0, false
+		}
+		p.pos = pos
+		actualBytes, err := p.parseStringBytes()
+		if err != nil {
+			return 0, false
+		}
+		oldVal := pending[0].oldValue
+		if len(actualBytes) != len(oldVal) || string(actualBytes) != oldVal {
+			return 0, false
+		}
+		*out = append(*out, fastJSONReplacementSpan{
+			start:     pos,
+			end:       p.pos,
+			hasNewStr: true,
+			newStr:    pending[0].newValue,
+		})
+		return p.pos, true
+	}
+
+	wantArray := false
+	wantObject := false
+	for i := range pending {
+		if pending[i].path[stepIdx].isIndex {
+			wantArray = true
+		} else {
+			wantObject = true
+		}
+	}
+	if wantArray && wantObject {
+		return 0, false
+	}
+	if wantObject {
+		return collectFastObjectPatchSpans(p, pos, pending, stepIdx, depth, out)
+	}
+	return collectFastArrayPatchSpans(p, pos, pending, stepIdx, depth, out)
+}
+
+func collectFastObjectPatchSpans(p *proxyJSONParser, pos int, pending []jsonStringPatch, stepIdx, depth int, out *[]fastJSONReplacementSpan) (int, bool) {
+	raw := p.raw
+	if raw[pos] != '{' {
+		return 0, false
+	}
+	pos = skipJSONWhitespace(raw, pos+1)
+	if pos >= len(raw) {
+		return 0, false
+	}
+	if raw[pos] == '}' {
+		return pos + 1, false
+	}
+
+	var smallSeen [8]string
+	seenCount := 0
+	var seenMap map[string]struct{}
+	addSeenKey := func(k string) bool {
+		if seenMap != nil {
+			if _, dup := seenMap[k]; dup {
+				return false
+			}
+			seenMap[k] = struct{}{}
+			return true
+		}
+		for i := 0; i < seenCount; i++ {
+			if smallSeen[i] == k {
+				return false
+			}
+		}
+		if seenCount < len(smallSeen) {
+			smallSeen[seenCount] = k
+			seenCount++
+			return true
+		}
+		seenMap = make(map[string]struct{}, 16)
+		for i := 0; i < seenCount; i++ {
+			seenMap[smallSeen[i]] = struct{}{}
+		}
+		seenMap[k] = struct{}{}
+		return true
+	}
+
+	singlePatch := len(pending) == 1
+	singleKey := ""
+	if singlePatch {
+		singleKey = pending[0].path[stepIdx].key
+	}
+	matchedPatches := 0
+	for {
+		pos = skipJSONWhitespace(raw, pos)
+		if pos >= len(raw) || raw[pos] != '"' {
+			return 0, false
+		}
+		p.pos = pos
+		key, err := p.parseString()
+		if err != nil || !addSeenKey(key) {
+			return 0, false
+		}
+		pos = skipJSONWhitespace(raw, p.pos)
+		if pos >= len(raw) || raw[pos] != ':' {
+			return 0, false
+		}
+		pos = skipJSONWhitespace(raw, pos+1)
+		if pos >= len(raw) {
+			return 0, false
+		}
+
+		if singlePatch {
+			if key == singleKey {
+				nextPos, ok := collectFastJSONPatchSpans(p, pos, pending, stepIdx+1, depth+1, out)
+				if !ok {
+					return 0, false
+				}
+				matchedPatches++
+				pos = nextPos
+			} else {
+				sc := passthroughScanner{raw: raw, pos: pos, prevalidated: true}
+				if !sc.skipValue() {
+					return 0, false
+				}
+				pos = sc.pos
+			}
+		} else {
+			var subBacking [8]jsonStringPatch
+			subPending := subBacking[:0]
+			for i := range pending {
+				if !pending[i].path[stepIdx].isIndex && pending[i].path[stepIdx].key == key {
+					subPending = append(subPending, pending[i])
+				}
+			}
+			if len(subPending) > 0 {
+				nextPos, ok := collectFastJSONPatchSpans(p, pos, subPending, stepIdx+1, depth+1, out)
+				if !ok {
+					return 0, false
+				}
+				matchedPatches += len(subPending)
+				pos = nextPos
+			} else {
+				sc := passthroughScanner{raw: raw, pos: pos, prevalidated: true}
+				if !sc.skipValue() {
+					return 0, false
+				}
+				pos = sc.pos
+			}
+		}
+		pos = skipJSONWhitespace(raw, pos)
+		if pos >= len(raw) {
+			return 0, false
+		}
+		if raw[pos] == ',' {
+			pos++
+			continue
+		}
+		if raw[pos] == '}' {
+			return pos + 1, matchedPatches == len(pending)
+		}
+		return 0, false
+	}
+}
+
+func collectFastArrayPatchSpans(p *proxyJSONParser, pos int, pending []jsonStringPatch, stepIdx, depth int, out *[]fastJSONReplacementSpan) (int, bool) {
+	raw := p.raw
+	if raw[pos] != '[' {
+		return 0, false
+	}
+	pos = skipJSONWhitespace(raw, pos+1)
+	if pos >= len(raw) {
+		return 0, false
+	}
+	if raw[pos] == ']' {
+		return pos + 1, false
+	}
+
+	sorted := pending
+	for i := range pending {
+		if pending[i].path[stepIdx].index < 0 {
+			return 0, false
+		}
+	}
+	if len(pending) > 1 {
+		alreadySorted := true
+		for i := 1; i < len(pending); i++ {
+			if pending[i].path[stepIdx].index < pending[i-1].path[stepIdx].index {
+				alreadySorted = false
+				break
+			}
+		}
+		if !alreadySorted {
+			slices.SortFunc(sorted, func(a, b jsonStringPatch) int {
+				return a.path[stepIdx].index - b.path[stepIdx].index
+			})
+		}
+	}
+
+	idx := 0
+	pi := 0
+	matchedPatches := 0
+	for {
+		pos = skipJSONWhitespace(raw, pos)
+		if pos >= len(raw) {
+			return 0, false
+		}
+		if pi < len(sorted) && sorted[pi].path[stepIdx].index == idx {
+			endPI := pi + 1
+			for endPI < len(sorted) && sorted[endPI].path[stepIdx].index == idx {
+				endPI++
+			}
+			nextPos, ok := collectFastJSONPatchSpans(p, pos, sorted[pi:endPI], stepIdx+1, depth+1, out)
+			if !ok {
+				return 0, false
+			}
+			matchedPatches += endPI - pi
+			pi = endPI
+			pos = nextPos
+		} else {
+			sc := passthroughScanner{raw: raw, pos: pos, prevalidated: true}
+			if !sc.skipValue() {
+				return 0, false
+			}
+			pos = sc.pos
+		}
+		idx++
+		pos = skipJSONWhitespace(raw, pos)
+		if pos >= len(raw) {
+			return 0, false
+		}
+		if raw[pos] == ',' {
+			pos++
+			continue
+		}
+		if raw[pos] == ']' {
+			return pos + 1, matchedPatches == len(sorted)
+		}
+		return 0, false
+	}
 }
 
 func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxyProtocolAdapter) {
@@ -5826,7 +6607,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			directRouteHeader = formatUpstreamRouteHeaderValue(directRouteName, directRouteID)
 		}
 		var directPayload map[string]any
-		if replayBody != nil && isGuardrailLoopDetectionEnabled() {
+		if replayBody != nil && isGuardrailLoopDetectionEnabled() && rawBytesMayContainGuardrailFailure(replayBody) {
 			if decoded, decErr := decodeProxyPayload(replayBody); decErr == nil {
 				directPayload = decoded
 			}
@@ -6016,10 +6797,15 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		warmToolsQueryValid  bool
 	)
 	if passthroughMode {
-		firstNonWS := skipJSONWhitespace(rawBody, 0)
-		if firstNonWS >= len(rawBody) || rawBody[firstNonWS] != '{' || !json.Valid(rawBody) {
-			writeProxyError(w, adapter.protocol, http.StatusBadRequest, "invalid_request_error", "无效的 JSON 请求体")
-			return
+		if profErr == nil {
+			ptInsp, passthroughFastOK = inspectPassthroughPayload(r.Context(), rawBody, adapter.protocol, protoKind, r.URL.Path, p.TokenEncoding)
+		}
+		if !passthroughFastOK {
+			firstNonWS := skipJSONWhitespace(rawBody, 0)
+			if firstNonWS >= len(rawBody) || rawBody[firstNonWS] != '{' || !json.Valid(rawBody) {
+				writeProxyError(w, adapter.protocol, http.StatusBadRequest, "invalid_request_error", "无效的 JSON 请求体")
+				return
+			}
 		}
 	} else {
 		var queryPtr *toolWarmDecodeKey
@@ -6065,11 +6851,11 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	}
 	var upstreamModel string
 	if passthroughMode {
-		ptInsp, passthroughFastOK = inspectPassthroughPayload(r.Context(), rawBody, adapter.protocol, protoKind, r.URL.Path, p.TokenEncoding)
 		if passthroughFastOK {
 			upstreamModel = ptInsp.upstreamModel
 			passthroughHeuristic = ptInsp.heuristicEst
-			if isGuardrailLoopDetectionEnabled() {
+			if isGuardrailLoopDetectionEnabled() && ptInsp.hasTrailingTurn &&
+				rawBytesMayContainGuardrailFailure(rawBody[ptInsp.trailingTurnSpan[0]:ptInsp.trailingTurnSpan[1]]) {
 				if decoded, decErr := decodeProxyPayload(rawBody); decErr == nil {
 					payload = decoded
 				}
@@ -7300,7 +8086,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			}
 		}
 		if !blockStats.unpatchableMutation && (len(blockStats.patches) > 0 || len(extraSpans) > 0) && ((schemaSavedDelta == 0 && !toolDescSlimRes.Changed && !mcpFilterRes.Changed) || len(extraSpans) > 0) {
-			if patched, patchedPoolBuf, ok := patchJSONRawBodyWithSpansAlloc(rawBody, blockStats.patches, extraSpans, acquireProxyBodyBuf); ok {
+			if patched, patchedPoolBuf, ok := patchProxyRawBodyWithSpansFastAlloc(rawBody, blockStats.patches, extraSpans, acquireProxyBodyBuf); ok {
 				modifiedBody = patched
 				modifiedBodyPoolBuf = patchedPoolBuf
 				releaseProxyBodyBuf(rawBodyPoolBuf)
