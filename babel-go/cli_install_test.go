@@ -1914,3 +1914,205 @@ func TestInstallShellIgnoresGenericProfileEnvAndParsesFishAndPowerShell(t *testi
 		}
 	})
 }
+
+func TestInstallClaudeStatuslineReversibleLifecycle(t *testing.T) {
+	t.Run("fresh_install_idempotent_refresh_and_uninstall_removes_key", func(t *testing.T) {
+		home := isolateInstallTestEnv(t)
+		settingsPath := filepath.Join(home, ".claude", "settings.json")
+		mustWriteTestFile(t, settingsPath, "{\n  \"theme\": \"dark\"\n}\n")
+
+		// 1. Default install WITHOUT --statusline must NOT add statusLine.
+		var out, errBuf bytes.Buffer
+		if code := runInstallCommand([]string{"--target", "claude", "--yes", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("default claude install failed (%d): %s %s", code, errBuf.String(), out.String())
+		}
+		obj, _, err := readJSONObjectFile(settingsPath)
+		if err != nil {
+			t.Fatalf("read settings: %v", err)
+		}
+		if _, hasSL := obj["statusLine"]; hasSL {
+			t.Fatalf("opt-in invariant violated: statusLine added without --statusline: %#v", obj)
+		}
+
+		// 2. Install WITH --statusline writes statusLine cleanly.
+		out.Reset()
+		errBuf.Reset()
+		if code := runInstallCommand([]string{"--target", "claude", "--statusline", "--yes", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("claude --statusline install failed (%d): %s %s", code, errBuf.String(), out.String())
+		}
+		var rep installCommandReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("decode install report: %v\n%s", err, out.String())
+		}
+		if len(rep.Results) != 1 || !rep.Results[0].StatuslineApplied {
+			t.Fatalf("expected statusline_applied=true in report: %+v", rep.Results)
+		}
+
+		obj, _, err = readJSONObjectFile(settingsPath)
+		if err != nil {
+			t.Fatalf("read settings after --statusline: %v", err)
+		}
+		sl, ok := obj["statusLine"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected statusLine object in settings.json, got %#v", obj["statusLine"])
+		}
+		wantCmd := formatClaudeStatuslineCommand(resolveInstallBabelBin())
+		if sl["type"] != "command" || sl["command"] != wantCmd {
+			t.Fatalf("unexpected statusLine = %#v, want command %q", sl, wantCmd)
+		}
+
+		// 3. Re-running --statusline and --refresh is idempotent.
+		out.Reset()
+		errBuf.Reset()
+		if code := runInstallCommand([]string{"--target", "claude", "--statusline", "--yes", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("second claude --statusline install failed (%d): %s", code, errBuf.String())
+		}
+		out.Reset()
+		errBuf.Reset()
+		if code := runInstallCommand([]string{"--refresh", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("refresh with statusline failed (%d): %s", code, errBuf.String())
+		}
+		st, exists, err := loadInstallStateForHome(home)
+		if err != nil || !exists {
+			t.Fatalf("load install-state: exists=%v err=%v", exists, err)
+		}
+		cst := st.Targets["claude"]
+		if !cst.StatuslineInstalled || cst.PreviousExisted["status_line"] {
+			t.Fatalf("unexpected claude state after idempotent install: %+v", cst)
+		}
+
+		// 4. Uninstall cleanly removes added statusLine and env while preserving theme.
+		out.Reset()
+		errBuf.Reset()
+		if code := runUninstallCommand([]string{"--target", "claude", "--yes", "--keep-cli", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("uninstall failed (%d): %s", code, errBuf.String())
+		}
+		obj, _, err = readJSONObjectFile(settingsPath)
+		if err != nil {
+			t.Fatalf("read settings after uninstall: %v", err)
+		}
+		if _, hasSL := obj["statusLine"]; hasSL {
+			t.Fatalf("statusLine not removed on uninstall: %#v", obj)
+		}
+		if _, hasEnv := obj["env"]; hasEnv {
+			t.Fatalf("added env not removed on uninstall: %#v", obj)
+		}
+		if obj["theme"] != "dark" {
+			t.Fatalf("sibling theme lost on uninstall: %#v", obj)
+		}
+	})
+
+	t.Run("preserves_and_restores_prior_user_statusline", func(t *testing.T) {
+		home := isolateInstallTestEnv(t)
+		settingsPath := filepath.Join(home, ".claude", "settings.json")
+		mustWriteTestFile(t, settingsPath, `{
+  "theme": "dark",
+  "statusLine": {
+    "type": "command",
+    "command": "/usr/local/bin/my-custom-statusline.sh --compact",
+    "padding": 0
+  }
+}
+`)
+
+		// Install twice to prove repeated installs never overwrite the backed-up user statusLine.
+		for i := 0; i < 2; i++ {
+			var out, errBuf bytes.Buffer
+			if code := runInstallCommand([]string{"--target", "claude", "--statusline", "--yes", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+				t.Fatalf("install #%d failed (%d): %s", i+1, code, errBuf.String())
+			}
+		}
+
+		obj, _, err := readJSONObjectFile(settingsPath)
+		if err != nil {
+			t.Fatalf("read settings: %v", err)
+		}
+		sl, _ := obj["statusLine"].(map[string]any)
+		if sl["command"] != formatClaudeStatuslineCommand(resolveInstallBabelBin()) {
+			t.Fatalf("expected Babel statusLine installed, got %#v", sl)
+		}
+
+		// Uninstall restores the exact original user-defined statusLine!
+		var out, errBuf bytes.Buffer
+		if code := runUninstallCommand([]string{"--target", "claude", "--yes", "--keep-cli", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("uninstall failed (%d): %s", code, errBuf.String())
+		}
+		obj, _, err = readJSONObjectFile(settingsPath)
+		if err != nil {
+			t.Fatalf("read settings after uninstall: %v", err)
+		}
+		restored, ok := obj["statusLine"].(map[string]any)
+		if !ok {
+			t.Fatalf("prior statusLine not restored: %#v", obj)
+		}
+		if restored["type"] != "command" || restored["command"] != "/usr/local/bin/my-custom-statusline.sh --compact" {
+			t.Fatalf("prior statusLine mismatch: %#v", restored)
+		}
+		if gotPad, ok := restored["padding"].(json.Number); !ok || gotPad.String() != "0" {
+			t.Fatalf("prior statusLine padding lost: %#v", restored)
+		}
+	})
+
+	t.Run("uninstall_respects_manually_edited_statusline", func(t *testing.T) {
+		home := isolateInstallTestEnv(t)
+		settingsPath := filepath.Join(home, ".claude", "settings.json")
+		mustWriteTestFile(t, settingsPath, "{\n  \"theme\": \"dark\"\n}\n")
+
+		var out, errBuf bytes.Buffer
+		if code := runInstallCommand([]string{"--target", "claude", "--statusline", "--yes", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("install failed (%d): %s", code, errBuf.String())
+		}
+
+		// User manually edits statusLine to another tool.
+		obj, _, _ := readJSONObjectFile(settingsPath)
+		obj["statusLine"] = map[string]any{"type": "command", "command": "/opt/custom/bar"}
+		if err := writeJSONObjectFileAtomic(settingsPath, obj, 0600); err != nil {
+			t.Fatalf("write modified settings: %v", err)
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		if code := runUninstallCommand([]string{"--target", "claude", "--yes", "--keep-cli", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("uninstall failed (%d): %s", code, errBuf.String())
+		}
+		after, _, err := readJSONObjectFile(settingsPath)
+		if err != nil {
+			t.Fatalf("read settings: %v", err)
+		}
+		sl, _ := after["statusLine"].(map[string]any)
+		if sl["command"] != "/opt/custom/bar" {
+			t.Fatalf("manually modified statusLine was clobbered: %#v", after)
+		}
+	})
+
+	t.Run("print_config_claude_statusline_is_readonly", func(t *testing.T) {
+		home := isolateInstallTestEnv(t)
+		var out, errBuf bytes.Buffer
+		code := runInstallCommand([]string{"--print-config", "claude", "--statusline"}, strings.NewReader(""), &out, &errBuf)
+		if code != 0 {
+			t.Fatalf("--print-config claude --statusline failed (%d): %s", code, errBuf.String())
+		}
+		snippet := out.String()
+		for _, want := range []string{`"statusLine"`, `"type": "command"`, `statusline --format claude`, `"ANTHROPIC_BASE_URL"`} {
+			if !strings.Contains(snippet, want) {
+				t.Fatalf("--print-config snippet missing %q:\n%s", want, snippet)
+			}
+		}
+		entries, err := os.ReadDir(home)
+		if err != nil {
+			t.Fatalf("readdir home: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("--print-config claude --statusline wrote files to home: %v", entries)
+		}
+	})
+
+	t.Run("statusline_and_proxy_only_conflict", func(t *testing.T) {
+		_ = isolateInstallTestEnv(t)
+		var out, errBuf bytes.Buffer
+		code := runInstallCommand([]string{"--target", "claude", "--statusline", "--proxy-only", "--json"}, strings.NewReader(""), &out, &errBuf)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit for --statusline + --proxy-only, got 0")
+		}
+	})
+}

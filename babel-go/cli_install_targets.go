@@ -31,17 +31,18 @@ type installState struct {
 }
 
 type targetInstallState struct {
-	TargetID        string            `json:"target_id"`
-	ProxyInstalled  bool              `json:"proxy_installed"`
-	MCPInstalled    bool              `json:"mcp_installed"`
-	ServeAddr       string            `json:"serve_addr,omitempty"`
-	BabelBin        string            `json:"babel_bin,omitempty"`
-	ConfigFiles     []string          `json:"config_files,omitempty"`
-	ManagedPaths    map[string]string `json:"managed_paths,omitempty"`
-	PreviousValues  map[string]string `json:"previous_values,omitempty"`
-	PreviousExisted map[string]bool   `json:"previous_existed,omitempty"`
-	InstalledAt     string            `json:"installed_at,omitempty"`
-	UpdatedAt       string            `json:"updated_at,omitempty"`
+	TargetID            string            `json:"target_id"`
+	ProxyInstalled      bool              `json:"proxy_installed"`
+	MCPInstalled        bool              `json:"mcp_installed"`
+	StatuslineInstalled bool              `json:"statusline_installed,omitempty"`
+	ServeAddr           string            `json:"serve_addr,omitempty"`
+	BabelBin            string            `json:"babel_bin,omitempty"`
+	ConfigFiles         []string          `json:"config_files,omitempty"`
+	ManagedPaths        map[string]string `json:"managed_paths,omitempty"`
+	PreviousValues      map[string]string `json:"previous_values,omitempty"`
+	PreviousExisted     map[string]bool   `json:"previous_existed,omitempty"`
+	InstalledAt         string            `json:"installed_at,omitempty"`
+	UpdatedAt           string            `json:"updated_at,omitempty"`
 }
 
 type installContext struct {
@@ -87,6 +88,7 @@ type detectResult struct {
 type installOpts struct {
 	Proxy      bool
 	MCP        bool
+	Statusline bool
 	Refresh    bool
 	PriorState *targetInstallState
 }
@@ -101,15 +103,16 @@ type backedUpUpstream struct {
 }
 
 type targetActionResult struct {
-	TargetID     string              `json:"target_id"`
-	DisplayName  string              `json:"display_name"`
-	Status       string              `json:"status"` // "installed" | "refreshed" | "uninstalled" | "skipped" | "unchanged"
-	ProxyApplied bool                `json:"proxy_applied,omitempty"`
-	MCPApplied   bool                `json:"mcp_applied,omitempty"`
-	ConfigFiles  []string            `json:"config_files,omitempty"`
-	Notes        []string            `json:"notes,omitempty"`
-	BackedUp     []backedUpUpstream  `json:"backed_up_upstreams,omitempty"`
-	NewState     *targetInstallState `json:"-"`
+	TargetID          string              `json:"target_id"`
+	DisplayName       string              `json:"display_name"`
+	Status            string              `json:"status"` // "installed" | "refreshed" | "uninstalled" | "skipped" | "unchanged"
+	ProxyApplied      bool                `json:"proxy_applied,omitempty"`
+	MCPApplied        bool                `json:"mcp_applied,omitempty"`
+	StatuslineApplied bool                `json:"statusline_applied,omitempty"`
+	ConfigFiles       []string            `json:"config_files,omitempty"`
+	Notes             []string            `json:"notes,omitempty"`
+	BackedUp          []backedUpUpstream  `json:"backed_up_upstreams,omitempty"`
+	NewState          *targetInstallState `json:"-"`
 }
 
 // agentTarget defines the plugin contract for each supported coding agent / shell surface.
@@ -293,6 +296,7 @@ func cloneTargetState(targetID string, prior *targetInstallState) targetInstallS
 	if prior != nil {
 		st.ProxyInstalled = prior.ProxyInstalled
 		st.MCPInstalled = prior.MCPInstalled
+		st.StatuslineInstalled = prior.StatuslineInstalled
 		st.ServeAddr = prior.ServeAddr
 		st.BabelBin = prior.BabelBin
 		if len(prior.ConfigFiles) > 0 {
@@ -506,10 +510,11 @@ func refreshTargetDefault(t agentTarget, ctx installContext, opts installOpts) (
 	refreshOpts := installOpts{
 		Proxy:      opts.PriorState.ProxyInstalled,
 		MCP:        opts.PriorState.MCPInstalled,
+		Statusline: opts.PriorState.StatuslineInstalled,
 		Refresh:    true,
 		PriorState: opts.PriorState,
 	}
-	if !refreshOpts.Proxy && !refreshOpts.MCP {
+	if !refreshOpts.Proxy && !refreshOpts.MCP && !refreshOpts.Statusline {
 		return targetActionResult{
 			TargetID:    t.ID(),
 			DisplayName: t.DisplayName(),
@@ -571,6 +576,66 @@ func (t *claudeTarget) Detect(ctx installContext) detectResult {
 	return detectResult{Installed: false}
 }
 
+func formatClaudeStatuslineCommand(babelBin string) string {
+	bin := strings.TrimSpace(babelBin)
+	if bin == "" {
+		bin = "babel"
+	}
+	if strings.ContainsAny(bin, " \t'\"$&;|<>()`") {
+		if runtime.GOOS == "windows" {
+			bin = `"` + strings.ReplaceAll(bin, `"`, `\"`) + `"`
+		} else {
+			bin = quotePOSIXShellSingle(bin)
+		}
+	}
+	return bin + " statusline --format claude"
+}
+
+func claudeStatusLineEntry(babelBin string) map[string]any {
+	return map[string]any{
+		"type":    "command",
+		"command": formatClaudeStatuslineCommand(babelBin),
+	}
+}
+
+func isBabelStatusLineEntry(raw any, prior *targetInstallState) bool {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return false
+	}
+	typ, _ := readStringKey(m, "type")
+	cmd, _ := readStringKey(m, "command")
+	if strings.TrimSpace(typ) != "command" || strings.TrimSpace(cmd) == "" {
+		return false
+	}
+	if prior != nil && strings.TrimSpace(prior.BabelBin) != "" && cmd == formatClaudeStatuslineCommand(prior.BabelBin) {
+		return true
+	}
+	lower := strings.ToLower(cmd)
+	return strings.Contains(lower, "statusline") && strings.Contains(lower, "babel")
+}
+
+func backupJSONStatusLine(st *targetInstallState, settingsObj map[string]any, prior *targetInstallState) {
+	if _, alreadyRecorded := st.PreviousExisted["status_line"]; alreadyRecorded {
+		return
+	}
+	if prior != nil && prior.StatuslineInstalled {
+		st.PreviousExisted["status_line"] = false
+		return
+	}
+	existing, exists := settingsObj["statusLine"]
+	if !exists || isBabelStatusLineEntry(existing, prior) {
+		st.PreviousExisted["status_line"] = false
+		return
+	}
+	if encoded, err := marshalJSONNoEscape(existing); err == nil {
+		st.PreviousExisted["status_line"] = true
+		st.PreviousValues["status_line"] = encoded
+		return
+	}
+	st.PreviousExisted["status_line"] = false
+}
+
 func (t *claudeTarget) Install(ctx installContext, opts installOpts) (targetActionResult, error) {
 	_, settingsPath, mcpPath := t.paths(ctx, opts.PriorState)
 	st := cloneTargetState(t.ID(), opts.PriorState)
@@ -593,15 +658,18 @@ func (t *claudeTarget) Install(ctx installContext, opts installOpts) (targetActi
 		servers         map[string]any
 		serversExisted  bool
 	)
-	if opts.Proxy {
+	needSettings := opts.Proxy || opts.Statusline
+	if needSettings {
 		var err error
 		settingsObj, settingsExisted, err = readJSONObjectFile(settingsPath)
 		if err != nil {
 			return res, err
 		}
-		envMap, envExisted, err = ensureNestedMap(settingsObj, "env")
-		if err != nil {
-			return res, fmt.Errorf("parse %s: %w", settingsPath, err)
+		if opts.Proxy {
+			envMap, envExisted, err = ensureNestedMap(settingsObj, "env")
+			if err != nil {
+				return res, fmt.Errorf("parse %s: %w", settingsPath, err)
+			}
 		}
 		if opts.MCP {
 			settingsSnap, err = snapshotFileForRollback(settingsPath)
@@ -623,23 +691,32 @@ func (t *claudeTarget) Install(ctx installContext, opts installOpts) (targetActi
 	}
 
 	wroteSettings := false
-	if opts.Proxy {
+	if needSettings {
 		recordExistenceOnce(&st, "settings_file", settingsExisted)
-		recordExistenceOnce(&st, "env_object", envExisted)
-		curVal, curExisted := readStringKey(envMap, "ANTHROPIC_BASE_URL")
-		if backed := recordURLBackup(&st, "anthropic_base_url", curVal, curExisted, ctx.ServeAddr, "anthropic"); backed != nil {
-			res.BackedUp = append(res.BackedUp, *backed)
+		if opts.Proxy {
+			recordExistenceOnce(&st, "env_object", envExisted)
+			curVal, curExisted := readStringKey(envMap, "ANTHROPIC_BASE_URL")
+			if backed := recordURLBackup(&st, "anthropic_base_url", curVal, curExisted, ctx.ServeAddr, "anthropic"); backed != nil {
+				res.BackedUp = append(res.BackedUp, *backed)
+			}
+			envMap["ANTHROPIC_BASE_URL"] = ctx.proxyBaseURL()
+			settingsObj["env"] = envMap
+			st.ProxyInstalled = true
+			st.ServeAddr = ctx.ServeAddr
+			res.ProxyApplied = true
 		}
-		envMap["ANTHROPIC_BASE_URL"] = ctx.proxyBaseURL()
-		settingsObj["env"] = envMap
+		if opts.Statusline {
+			backupJSONStatusLine(&st, settingsObj, opts.PriorState)
+			settingsObj["statusLine"] = claudeStatusLineEntry(ctx.babelCommand())
+			st.StatuslineInstalled = true
+			st.BabelBin = ctx.babelCommand()
+			res.StatuslineApplied = true
+		}
 		if err := writeJSONObjectFileAtomic(settingsPath, settingsObj, 0600); err != nil {
 			return res, err
 		}
 		wroteSettings = true
-		st.ProxyInstalled = true
-		st.ServeAddr = ctx.ServeAddr
 		st.ManagedPaths["settings"] = settingsPath
-		res.ProxyApplied = true
 		res.ConfigFiles = append(res.ConfigFiles, settingsPath)
 	}
 
@@ -679,48 +756,84 @@ func (t *claudeTarget) Uninstall(ctx installContext, opts uninstallOpts) (target
 	}
 	changed := false
 
-	// Restore or remove ANTHROPIC_BASE_URL in settings.json.
-	if pathExists(settingsPath) && (prior == nil || prior.ProxyInstalled) {
+	// Restore or remove ANTHROPIC_BASE_URL and/or statusLine in settings.json.
+	if pathExists(settingsPath) && (prior == nil || prior.ProxyInstalled || prior.StatuslineInstalled) {
 		obj, _, err := readJSONObjectFile(settingsPath)
 		if err != nil {
 			return res, err
 		}
-		if rawEnv, ok := obj["env"]; ok {
-			if envMap, ok := rawEnv.(map[string]any); ok {
-				curVal, hasKey := readStringKey(envMap, "ANTHROPIC_BASE_URL")
-				modified := false
-				if prior != nil && prior.ProxyInstalled {
-					if hasKey {
-						if sameCanonicalBaseURL(curVal, ctx.proxyBaseURL()) {
-							if prior.PreviousExisted["anthropic_base_url"] {
-								envMap["ANTHROPIC_BASE_URL"] = prior.PreviousValues["anthropic_base_url"]
+		modified := false
+		if prior == nil || prior.ProxyInstalled {
+			if rawEnv, ok := obj["env"]; ok {
+				if envMap, ok := rawEnv.(map[string]any); ok {
+					curVal, hasKey := readStringKey(envMap, "ANTHROPIC_BASE_URL")
+					envModified := false
+					if prior != nil && prior.ProxyInstalled {
+						if hasKey {
+							if sameCanonicalBaseURL(curVal, ctx.proxyBaseURL()) {
+								if prior.PreviousExisted["anthropic_base_url"] {
+									envMap["ANTHROPIC_BASE_URL"] = prior.PreviousValues["anthropic_base_url"]
+								} else {
+									delete(envMap, "ANTHROPIC_BASE_URL")
+								}
+								envModified = true
 							} else {
-								delete(envMap, "ANTHROPIC_BASE_URL")
+								res.Notes = append(res.Notes, userModifiedProxyNote("ANTHROPIC_BASE_URL", curVal))
 							}
-							modified = true
-						} else {
-							res.Notes = append(res.Notes, userModifiedProxyNote("ANTHROPIC_BASE_URL", curVal))
 						}
+					} else if hasKey && isLikelyBabelProxyURL(curVal, ctx.ServeAddr) {
+						delete(envMap, "ANTHROPIC_BASE_URL")
+						envModified = true
 					}
-				} else if hasKey && isLikelyBabelProxyURL(curVal, ctx.ServeAddr) {
-					delete(envMap, "ANTHROPIC_BASE_URL")
-					modified = true
-				}
-				if modified {
-					if len(envMap) == 0 && (prior == nil || !prior.PreviousExisted["env_object"]) {
-						delete(obj, "env")
-					}
-					if len(obj) == 0 && prior != nil && !prior.PreviousExisted["settings_file"] {
-						if err := os.Remove(settingsPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-							return res, err
+					if envModified {
+						if len(envMap) == 0 && (prior == nil || !prior.PreviousExisted["env_object"]) {
+							delete(obj, "env")
 						}
-					} else if err := writeJSONObjectFileAtomic(settingsPath, obj, 0600); err != nil {
-						return res, err
+						modified = true
 					}
-					changed = true
-					res.ConfigFiles = append(res.ConfigFiles, settingsPath)
 				}
 			}
+		}
+
+		if prior != nil && prior.StatuslineInstalled {
+			if curSL, hasSL := obj["statusLine"]; hasSL {
+				if isBabelStatusLineEntry(curSL, prior) {
+					if prior.PreviousExisted["status_line"] {
+						var prev any
+						dec := json.NewDecoder(bytes.NewReader([]byte(prior.PreviousValues["status_line"])))
+						dec.UseNumber()
+						if err := dec.Decode(&prev); err == nil {
+							obj["statusLine"] = prev
+							modified = true
+						}
+					} else {
+						delete(obj, "statusLine")
+						modified = true
+					}
+				} else {
+					res.Notes = append(res.Notes, cliText(
+						"检测到 statusLine 已被手动修改（不再指向 Babel），已保留您的设置未覆盖。",
+						"statusLine was manually modified (no longer pointing to Babel); preserved your setting unchanged.",
+					))
+				}
+			}
+		} else if prior == nil {
+			if curSL, hasSL := obj["statusLine"]; hasSL && isBabelStatusLineEntry(curSL, nil) {
+				delete(obj, "statusLine")
+				modified = true
+			}
+		}
+
+		if modified {
+			if len(obj) == 0 && prior != nil && !prior.PreviousExisted["settings_file"] {
+				if err := os.Remove(settingsPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return res, err
+				}
+			} else if err := writeJSONObjectFileAtomic(settingsPath, obj, 0600); err != nil {
+				return res, err
+			}
+			changed = true
+			res.ConfigFiles = append(res.ConfigFiles, settingsPath)
 		}
 	}
 
@@ -757,13 +870,18 @@ func (t *claudeTarget) PrintConfig(ctx installContext, opts installOpts) string 
 	_, settingsPath, mcpPath := t.paths(ctx, nil)
 	var b strings.Builder
 	showProxy := opts.Proxy || !opts.MCP
-	if showProxy {
+	if showProxy || opts.Statusline {
 		fmt.Fprintf(&b, "# %s\n", settingsPath)
-		snippet, _ := formatJSONValueWithIndent(map[string]any{
-			"env": map[string]any{
+		settingsSnippet := make(map[string]any)
+		if showProxy {
+			settingsSnippet["env"] = map[string]any{
 				"ANTHROPIC_BASE_URL": ctx.proxyBaseURL(),
-			},
-		}, "")
+			}
+		}
+		if opts.Statusline {
+			settingsSnippet["statusLine"] = claudeStatusLineEntry(ctx.babelCommand())
+		}
+		snippet, _ := formatJSONValueWithIndent(settingsSnippet, "")
 		b.WriteString(snippet)
 		b.WriteByte('\n')
 	}

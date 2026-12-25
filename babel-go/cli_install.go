@@ -392,6 +392,7 @@ func runInstallCommand(args []string, stdin io.Reader, stdout, stderr io.Writer)
 	fs.Usage = func() {}
 	targetFlag := fs.String("target", "auto", "auto | all | csv")
 	mcpFlag := fs.Bool("mcp", false, "also install MCP server entry")
+	statuslineFlag := fs.Bool("statusline", false, "also install Claude Code statusLine command")
 	proxyOnlyFlag := fs.Bool("proxy-only", false, "wire proxy base URL only")
 	yesFlag := fs.Bool("yes", false, "non-interactive confirmation")
 	fs.BoolVar(yesFlag, "y", false, "non-interactive confirmation")
@@ -425,6 +426,12 @@ func runInstallCommand(args []string, stdin io.Reader, stdout, stderr io.Writer)
 			"--mcp and --proxy-only cannot be used together",
 		))
 	}
+	if *statuslineFlag && *proxyOnlyFlag {
+		return writeCLIError(stderr, stdout, *jsonOut, cliText(
+			"--statusline 与 --proxy-only 不能同时指定",
+			"--statusline and --proxy-only cannot be used together",
+		))
+	}
 
 	serveAddr, err := resolveInstallServeAddr(*serveFlag, explicitServe)
 	if err != nil {
@@ -446,8 +453,9 @@ func runInstallCommand(args []string, stdin io.Reader, stdout, stderr io.Writer)
 			return 2
 		}
 		snippet := t.PrintConfig(ctx, installOpts{
-			Proxy: t.SupportsProxy(),
-			MCP:   *mcpFlag || !t.SupportsProxy(),
+			Proxy:      t.SupportsProxy(),
+			MCP:        *mcpFlag || !t.SupportsProxy(),
+			Statusline: *statuslineFlag,
 		})
 		fmt.Fprint(stdout, snippet)
 		return 0
@@ -524,6 +532,7 @@ func runInstallCommand(args []string, stdin io.Reader, stdout, stderr io.Writer)
 			res, rErr := t.Refresh(tCtx, installOpts{
 				Proxy:      priorCopy.ProxyInstalled,
 				MCP:        priorCopy.MCPInstalled,
+				Statusline: priorCopy.StatuslineInstalled,
 				Refresh:    true,
 				PriorState: &priorCopy,
 			})
@@ -639,8 +648,12 @@ func runInstallCommand(args []string, stdin io.Reader, stdout, stderr io.Writer)
 			names[i] = fmt.Sprintf("%s (%s)", t.DisplayName(), t.ID())
 		}
 		modeDesc := cliText("透明代理 Base URL", "transparent proxy base URL")
-		if *mcpFlag {
+		if *mcpFlag && *statuslineFlag {
+			modeDesc = cliText("透明代理 Base URL + MCP 服务 + 状态栏 (statusLine)", "transparent proxy base URL + MCP server + statusLine")
+		} else if *mcpFlag {
 			modeDesc = cliText("透明代理 Base URL + MCP 服务", "transparent proxy base URL + MCP server")
+		} else if *statuslineFlag {
+			modeDesc = cliText("透明代理 Base URL + 状态栏 (statusLine)", "transparent proxy base URL + statusLine")
 		}
 		ui.Note(cliText("将要配置以下目标", "Targets to configure"),
 			fmt.Sprintf("%s\n%s: %s\n%s: http://%s",
@@ -678,6 +691,7 @@ func runInstallCommand(args []string, stdin io.Reader, stdout, stderr io.Writer)
 		opts := installOpts{
 			Proxy:      true,
 			MCP:        *mcpFlag,
+			Statusline: *statuslineFlag,
 			PriorState: priorPtr,
 		}
 		res, iErr := t.Install(ctx, opts)
@@ -767,6 +781,9 @@ func printTargetInstallLine(ui *cliUI, res targetActionResult) {
 		}
 		if res.MCPApplied {
 			parts = append(parts, "mcp")
+		}
+		if res.StatuslineApplied {
+			parts = append(parts, "statusline")
 		}
 		files := strings.Join(res.ConfigFiles, ", ")
 		ui.StepDone(fmt.Sprintf("%s (%s) [%s] -> %s", res.DisplayName, res.TargetID, strings.Join(parts, "+"), files))
