@@ -2,6 +2,7 @@ name: Release
 # Runs the unified CI verify pre-gate on the exact release commit SHA before building
 # one unified Web UI artifact, verifying its SHA256 manifest on every platform,
 # building cross-platform binaries and self-signed macOS DMGs, and publishing GitHub Releases.
+# Embedded babel-go/ui/dist must stay committed and match `cd web && npm run build`.
 
 on:
   push:

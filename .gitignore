@@ -35,7 +35,7 @@ go.work.sum
 
 # Project local additions
 bin/
-dist/
+/dist/
 babel-go/babel
 .babel_config.json
 babel.config.json
