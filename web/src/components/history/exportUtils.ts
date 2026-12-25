@@ -10,7 +10,7 @@ export function formatBytes(bytes?: number): string {
 
 export function neutralizeCSVFormula(value: string): string {
   if (!value) return '';
-  if (/^[\t\r\n]|^\s*[=+\-@]/.test(value)) {
+  if (/^[\t\r\n]|^\s*[=+\-@|]/.test(value)) {
     return `'${value}`;
   }
   return value;
@@ -90,7 +90,7 @@ export function buildAuditCSV(entries: AuditHistoryEntry[]): string {
         .join(','),
     );
   }
-  return rows.join('\n');
+  return `\uFEFF${rows.join('\n')}`;
 }
 
 export function buildAuditJSON(

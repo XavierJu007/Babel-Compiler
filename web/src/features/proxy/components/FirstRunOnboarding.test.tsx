@@ -159,7 +159,10 @@ describe('FirstRunOnboarding', () => {
     // Step 1 inline trigger -> pass for anthropic
     fireEvent.click(within(step1).getByRole('button', { name: '测试上游连通' }));
     await waitFor(() => {
-      expect(testUpstreamSpy).toHaveBeenCalledWith({ protocol: 'anthropic', profile_name: 'main' });
+      expect(testUpstreamSpy).toHaveBeenCalledWith(
+        { protocol: 'anthropic', profile_name: 'main' },
+        expect.any(AbortSignal),
+      );
       expect(step1).toHaveAttribute('data-step-status', 'passed');
     });
     expect(within(step1).getByTestId('onboarding-upstream-result')).toHaveTextContent('Anthropic 上游连通可达');
@@ -170,7 +173,10 @@ describe('FirstRunOnboarding', () => {
     expect(step1).toHaveAttribute('data-step-status', 'untested');
     fireEvent.click(within(step1).getByRole('button', { name: '测试上游连通' }));
     await waitFor(() => {
-      expect(testUpstreamSpy).toHaveBeenLastCalledWith({ protocol: 'openai', profile_name: 'main' });
+      expect(testUpstreamSpy).toHaveBeenLastCalledWith(
+        { protocol: 'openai', profile_name: 'main' },
+        expect.any(AbortSignal),
+      );
       expect(step1).toHaveAttribute('data-step-status', 'failed');
     });
     expect(within(step1).getByTestId('onboarding-upstream-result')).toHaveTextContent('无法连接到 OpenAI 上游');
@@ -180,6 +186,7 @@ describe('FirstRunOnboarding', () => {
     fireEvent.click(within(step2).getByRole('button', { name: '探测编译器' }));
     await waitFor(() => {
       expect(testCompilerSpy).toHaveBeenCalledTimes(1);
+      expect(testCompilerSpy).toHaveBeenCalledWith({ profile_name: 'main' }, expect.any(AbortSignal));
       expect(step2).toHaveAttribute('data-step-status', 'passed');
     });
     expect(within(step2).getByTestId('onboarding-compiler-result')).toHaveTextContent('deepseek-chat');
@@ -195,5 +202,197 @@ describe('FirstRunOnboarding', () => {
     // Step 3 keeps ProxyDiagnosticsPanel toggle accessible
     fireEvent.click(within(step3).getByRole('button', { name: '检查连接' }));
     expect(await screen.findByTestId('decoupled-test-panel')).toBeInTheDocument();
+  });
+
+  it('aborts in-flight upstream and compiler probes cleanly on unmount (P1-12)', async () => {
+    const signals: AbortSignal[] = [];
+    vi.spyOn(apiClient, 'testUpstream').mockImplementation(
+      (_payload, signal) =>
+        new Promise((_resolve, reject) => {
+          if (signal) {
+            signals.push(signal);
+            signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+          }
+        }),
+    );
+    vi.spyOn(apiClient, 'testCompiler').mockImplementation(
+      (_payload, signal) =>
+        new Promise((_resolve, reject) => {
+          if (signal) {
+            signals.push(signal);
+            signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+          }
+        }),
+    );
+
+    const health = makeHealth();
+    const { unmount } = render(
+      <ToastProvider>
+        <LowPowerProvider>
+          <RuntimeProvider initialHealth={health} disableAutoPolling>
+            <FirstRunOnboarding health={health} />
+          </RuntimeProvider>
+        </LowPowerProvider>
+      </ToastProvider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '测试上游连通' }));
+    fireEvent.click(screen.getByRole('button', { name: '探测编译器' }));
+
+    expect(signals).toHaveLength(2);
+    expect(signals[0].aborted).toBe(false);
+    expect(signals[1].aborted).toBe(false);
+
+    unmount();
+
+    expect(signals[0].aborted).toBe(true);
+    expect(signals[1].aborted).toBe(true);
+  });
+
+  it('prevents duplicate concurrent probes and isolates protocol results across Claude -> Codex -> Claude switches (P1-12)', async () => {
+    let resolveAnthropic!: (v: Awaited<ReturnType<typeof apiClient.testUpstream>>) => void;
+    let resolveOpenAI!: (v: Awaited<ReturnType<typeof apiClient.testUpstream>>) => void;
+
+    const testUpstreamSpy = vi.spyOn(apiClient, 'testUpstream').mockImplementation((payload) => {
+      if (payload.protocol === 'anthropic') {
+        return new Promise((res) => {
+          resolveAnthropic = res;
+        });
+      }
+      return new Promise((res) => {
+        resolveOpenAI = res;
+      });
+    });
+
+    const health = makeHealth();
+    render(
+      <ToastProvider>
+        <LowPowerProvider>
+          <RuntimeProvider initialHealth={health} disableAutoPolling>
+            <FirstRunOnboarding health={health} />
+          </RuntimeProvider>
+        </LowPowerProvider>
+      </ToastProvider>,
+    );
+
+    const step1 = screen.getByTestId('onboarding-step-upstream');
+    const getProbeBtn = () => within(step1).getByRole('button', { name: '测试上游连通' });
+
+    // Start Anthropic probe
+    fireEvent.click(getProbeBtn());
+    expect(testUpstreamSpy).toHaveBeenCalledTimes(1);
+    expect(getProbeBtn()).toBeDisabled();
+
+    // Switch to Codex (OpenAI) -> OpenAI is independent and not busy; launch OpenAI probe
+    fireEvent.click(screen.getByRole('button', { name: 'Codex' }));
+    expect(getProbeBtn()).not.toBeDisabled();
+    fireEvent.click(getProbeBtn());
+    expect(testUpstreamSpy).toHaveBeenCalledTimes(2);
+    expect(getProbeBtn()).toBeDisabled();
+
+    // Switch back to Claude while Anthropic probe is STILL in flight -> button MUST stay disabled (no duplicate probe!)
+    fireEvent.click(screen.getByRole('button', { name: 'Claude Code' }));
+    expect(getProbeBtn()).toBeDisabled();
+    fireEvent.click(getProbeBtn());
+    expect(testUpstreamSpy).toHaveBeenCalledTimes(2);
+
+    // OpenAI probe resolves while viewing Claude -> must NOT pollute Anthropic step status
+    await act(async () => {
+      resolveOpenAI({
+        ok: false,
+        test_kind: 'upstream',
+        protocol: 'openai',
+        configured: true,
+        reachable: false,
+        auth_checked: false,
+        status_code: 502,
+        latency_ms: 55,
+        target_url: 'https://api.openai.com/v1',
+        detail: 'OpenAI 不可达',
+      });
+      await Promise.resolve();
+    });
+    expect(step1).toHaveAttribute('data-step-status', 'untested');
+    expect(getProbeBtn()).toBeDisabled();
+
+    // Anthropic probe resolves -> Claude shows passed and unlocks cleanly
+    await act(async () => {
+      resolveAnthropic({
+        ok: true,
+        test_kind: 'upstream',
+        protocol: 'anthropic',
+        configured: true,
+        reachable: true,
+        auth_checked: false,
+        status_code: 200,
+        latency_ms: 31,
+        target_url: 'https://api.anthropic.com',
+        detail: 'Anthropic 连通正常',
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(step1).toHaveAttribute('data-step-status', 'passed');
+      expect(getProbeBtn()).not.toBeDisabled();
+    });
+    expect(within(step1).getByTestId('onboarding-upstream-result')).toHaveTextContent('Anthropic 连通正常');
+
+    // Switching to Codex shows OpenAI's own isolated failed result
+    fireEvent.click(screen.getByRole('button', { name: 'Codex' }));
+    expect(step1).toHaveAttribute('data-step-status', 'failed');
+    expect(within(step1).getByTestId('onboarding-upstream-result')).toHaveTextContent('OpenAI 不可达');
+  });
+
+  it('treats default profile.model without compiler_profile.configured or has_api_key as unconfigured/optional (P1-12)', () => {
+    const healthWithDefaultModel = makeHealth({
+      profile: {
+        ...makeHealth().profile,
+        model: 'deepseek-chat',
+      },
+    });
+
+    const { rerender } = render(
+      <ToastProvider>
+        <LowPowerProvider>
+          <RuntimeProvider initialHealth={healthWithDefaultModel} disableAutoPolling>
+            <FirstRunOnboarding health={healthWithDefaultModel} />
+          </RuntimeProvider>
+        </LowPowerProvider>
+      </ToastProvider>,
+    );
+
+    const step2 = screen.getByTestId('onboarding-step-compiler');
+    expect(step2).toHaveAttribute('data-step-status', 'optional');
+    expect(step2).toHaveTextContent('可选 · 仅本地无损');
+
+    // Explicit compiler_profile.configured=true marks compiler configured (untested until probed)
+    const configuredHealth = makeHealth({
+      compiler_profile: {
+        name: 'main',
+        base_url: 'https://api.deepseek.com/chat/completions',
+        model: 'deepseek-chat',
+        configured: true,
+        validation_mode: 'compare',
+        reader_profile: '',
+        audit_profile: '',
+        fallback_profile: '',
+        disable_thinking: true,
+        reasoning_effort: '',
+        compiler_input_usd_per_1m: 0.14,
+        compiler_output_usd_per_1m: 0.28,
+      },
+    });
+    rerender(
+      <ToastProvider>
+        <LowPowerProvider>
+          <RuntimeProvider initialHealth={configuredHealth} disableAutoPolling>
+            <FirstRunOnboarding health={configuredHealth} />
+          </RuntimeProvider>
+        </LowPowerProvider>
+      </ToastProvider>,
+    );
+    expect(screen.getByTestId('onboarding-step-compiler')).toHaveAttribute('data-step-status', 'untested');
+    expect(screen.getByTestId('onboarding-step-compiler')).toHaveTextContent('未探测');
   });
 });

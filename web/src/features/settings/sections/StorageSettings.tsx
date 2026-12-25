@@ -99,7 +99,7 @@ export default function StorageSettings({
               <span>清空缓存</span>
             </Button>
           </div>
-          <div className="rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-3 py-2 font-mono text-xs text-[var(--text-secondary)] tabular-nums">
+          <div className="space-y-1 font-mono text-xs text-[var(--text-secondary)] tabular-nums">
             <div>
               编译缓存条目：{cacheCount.toLocaleString()} 条 · 体积 {formatBytes(cacheBytes)}
             </div>
@@ -194,8 +194,8 @@ export default function StorageSettings({
               label={hasAuthToken ? '当前会话已设置' : '当前会话未设置'}
             />
           </div>
-          <p className="m-0 text-xs text-[var(--text-muted)]">
-            凭据仅保存在当前标签页 sessionStorage，随 /api/* 请求自动附带 X-Babel-Auth-Token；不影响 /v1/* 代理转发流量。
+          <p className="m-0 text-xs leading-relaxed text-pretty text-[var(--text-muted)]">
+            凭据仅存于当前标签页 sessionStorage，随 /api/* 请求自动附带 X-Babel-Auth-Token，不影响 /v1/* 代理流量。
           </p>
           <div className="flex flex-wrap items-center gap-2">
             <input
@@ -228,7 +228,7 @@ export default function StorageSettings({
       {/* Compact Read-Only Data Handling Summary (Holistic Audit §7) */}
       <div
         data-testid="data-handling-summary"
-        className="space-y-2 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-3"
+        className="space-y-2 border-t border-[var(--border-hairline)] pt-3"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">

@@ -607,4 +607,115 @@ describe('api/client', () => {
     expect(labMutInit?.method).toBe('POST');
     expect(JSON.parse(String(labMutInit?.body))).toEqual({ action: 'enable_compression' });
   });
+
+  it('invalidates ETag cache both before and after mutating responses so concurrent GET polls cannot repopulate stale ETags (P2-13)', async () => {
+    let resolveMutation!: (res: Response) => void;
+    let resolveLateGet!: (res: Response) => void;
+    let callIdx = 0;
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      callIdx++;
+      const method = (init?.method || 'GET').toUpperCase();
+      if (method === 'POST' && String(input) === '/api/dry-run/lab') {
+        return new Promise<Response>((res) => {
+          resolveMutation = res;
+        });
+      }
+      if (callIdx === 2) {
+        // Concurrent GET #1 resolves BEFORE POST completes with a pre-mutation ETag
+        return Promise.resolve(
+          new Response(JSON.stringify({ active: true, observed_requests: 1 }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', ETag: 'W/"stale-before-commit"' },
+          }),
+        );
+      }
+      if (callIdx === 3) {
+        // Concurrent GET #2 starts BEFORE POST completes, resolves AFTER POST completes
+        return new Promise<Response>((res) => {
+          resolveLateGet = res;
+        });
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ active: false, observed_requests: 0 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: 'W/"fresh-post-commit"' },
+        }),
+      );
+    });
+
+    // 1. Start mutating POST (in-flight)
+    const mutPromise = apiClient.mutateDryRunLab({ action: 'reset' });
+
+    // 2. Concurrent GET #1 finishes before POST settles, populating stale ETag
+    await apiClient.getDryRunLab();
+
+    // 3. Concurrent GET #2 starts while POST is still in-flight
+    const lateGetPromise = apiClient.getDryRunLab();
+
+    // 4. POST completes -> post-mutation invalidation clears stale ETag and bumps epoch
+    resolveMutation(
+      new Response(JSON.stringify({ status: 'ok', lab: { active: false, observed_requests: 0 } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await mutPromise;
+
+    // 5. Late GET #2 now settles with a pre-mutation ETag -> bumped epoch prevents repopulation
+    resolveLateGet(
+      new Response(JSON.stringify({ active: true, observed_requests: 2 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', ETag: 'W/"stale-late-get"' },
+      }),
+    );
+    await lateGetPromise;
+
+    // 6. Fresh GET after mutation must NOT send any stale If-None-Match header
+    await apiClient.getDryRunLab();
+    const finalCallHeaders = (fetchMock.mock.calls[3]?.[1]?.headers ?? {}) as Record<string, string>;
+    expect(finalCallHeaders['If-None-Match']).toBeUndefined();
+  });
+
+  it('redacts URL userinfo, sensitive query params, and PEM private key blocks without corrupting benign URLs (P2-15)', () => {
+    const pemBlock = [
+      '-----BEGIN RSA PRIVATE KEY-----',
+      'MIIEowIBAAKCAQEAtokenBodySecretLine1',
+      'MIIEowIBAAKCAQEAtokenBodySecretLine2',
+      '-----END RSA PRIVATE KEY-----',
+    ].join('\n');
+    const ecPem = '-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIsecretKeyData\n-----END EC PRIVATE KEY-----';
+
+    const raw = [
+      'relay=https://admin:superSecretPass@relay.example.com:8443/v1?token=tok123&auth=auth456&sig=sig789&api_key=ak999&key=myKey000&model=claude',
+      'benign=https://example.com/users/alice@example.com?author=bob&email=alice@example.com',
+      pemBlock,
+      ecPem,
+    ].join('\n');
+
+    const clean = redactDiagnosticText(raw);
+
+    expect(clean).toContain('https://[REDACTED]@relay.example.com:8443/v1');
+    expect(clean).not.toContain('admin:superSecretPass');
+    expect(clean).toContain('?token=***[REDACTED]');
+    expect(clean).toContain('&auth=***[REDACTED]');
+    expect(clean).toContain('&sig=***[REDACTED]');
+    expect(clean).toContain('&api_key=***[REDACTED]');
+    expect(clean).toContain('&key=***[REDACTED]');
+    expect(clean).toContain('&model=claude');
+    expect(clean).not.toContain('tok123');
+    expect(clean).not.toContain('auth456');
+    expect(clean).not.toContain('sig789');
+    expect(clean).not.toContain('ak999');
+    expect(clean).not.toContain('myKey000');
+
+    // Benign URL paths and email query params must remain intact
+    expect(clean).toContain('https://example.com/users/alice@example.com?author=bob&email=alice@example.com');
+
+    // PEM private key blocks completely removed
+    expect(clean).not.toContain('BEGIN RSA PRIVATE KEY');
+    expect(clean).not.toContain('tokenBodySecretLine1');
+    expect(clean).not.toContain('BEGIN EC PRIVATE KEY');
+    expect(clean).not.toContain('MHcCAQEEIsecretKeyData');
+  });
 });

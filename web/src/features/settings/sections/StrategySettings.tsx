@@ -50,7 +50,7 @@ export default function StrategySettings({
       {isCompatDefault && (
         <div
           data-testid="strategy-compat-default-hint"
-          className="rounded-[4px] border border-[var(--status-warn)]/40 bg-[var(--status-warn-tint)] px-3 py-2 text-xs text-[var(--status-warn)]"
+          className="border-b border-[var(--border-hairline)] pb-3 text-xs leading-relaxed text-[var(--status-warn)]"
         >
           当前方案使用 CLI 兼容默认配置（compat_default），未显式绑定预设；修改其他字段并保存将保留该兼容策略，如需切换请直接点选下方任一预设卡片。
         </div>

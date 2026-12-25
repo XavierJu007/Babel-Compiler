@@ -65,6 +65,20 @@ export function computeLosslessWeight(fastPathTotal: number, adoptedTotal: numbe
   return Math.max(0, Math.min(1, safeFast / Math.max(1, safeAdopted)));
 }
 
+export function computeLaneLosslessAllocationFromCounts(
+  laneCount: number,
+  losslessCount: number,
+): boolean[] {
+  const count = Math.max(0, Math.floor(laneCount));
+  if (count === 0) return [];
+  const clamped = Math.max(0, Math.min(count, Math.round(losslessCount)));
+  return Array.from({ length: count }, (_, idx) => {
+    if (clamped <= 0) return false;
+    if (clamped >= count) return true;
+    return Math.floor(((idx + 1) * clamped) / count) > Math.floor((idx * clamped) / count);
+  });
+}
+
 export function computeLaneLosslessAllocation(
   laneCount: number,
   fastPathTotal: number,
@@ -73,12 +87,26 @@ export function computeLaneLosslessAllocation(
   const count = Math.max(0, Math.floor(laneCount));
   if (count === 0) return [];
   const weight = computeLosslessWeight(fastPathTotal, adoptedTotal);
-  const losslessCount = Math.round(count * weight);
-  return Array.from({ length: count }, (_, idx) => {
-    if (losslessCount <= 0) return false;
-    if (losslessCount >= count) return true;
-    return Math.floor(((idx + 1) * losslessCount) / count) > Math.floor((idx * losslessCount) / count);
-  });
+  return computeLaneLosslessAllocationFromCounts(count, Math.round(count * weight));
+}
+
+export function computeQuantizedLatticeCounts(
+  compressionRatioPct: number,
+  fastPathTotal: number,
+  adoptedTotal: number,
+): {
+  rightCount: number;
+  losslessCount: number;
+  losslessWeight: number;
+  quantizedLosslessWeight: number;
+} {
+  const clampedRatio = Math.max(5, Math.min(85, Number.isFinite(compressionRatioPct) ? compressionRatioPct : 32));
+  const retainedFactor = 1 - clampedRatio / 100;
+  const rightCount = Math.max(4, Math.min(12, Math.round(14 * retainedFactor)));
+  const losslessWeight = computeLosslessWeight(fastPathTotal, adoptedTotal);
+  const losslessCount = Math.max(0, Math.min(rightCount, Math.round(rightCount * losslessWeight)));
+  const quantizedLosslessWeight = rightCount > 0 ? losslessCount / rightCount : 0;
+  return { rightCount, losslessCount, losslessWeight, quantizedLosslessWeight };
 }
 
 export function resolveCircuitWaistTint(
@@ -110,76 +138,27 @@ function buildSegmentsGeometry(coords: number[]): THREE.BufferGeometry {
   return geometry;
 }
 
-/**
- * Data-driven 3-zone compression lattice:
- * Left dense nodes (original tokens) -> Contracted center waist (compression) -> Right sparse nodes (sent tokens)
- */
-function CompressionFlowLattice({
+export function useQuantizedLatticeResources({
   theme,
-  interactive,
   compressionRatioPct,
-  paused,
-  requestsTotal,
-  adoptedTotal,
   fastPathTotal,
+  adoptedTotal,
   circuitState,
-  orbitRef,
-  inspectedIdx,
-  onInspectNode,
 }: {
   theme: ResolvedTheme;
-  interactive: boolean;
   compressionRatioPct: number;
-  paused: boolean;
-  requestsTotal: number;
-  adoptedTotal: number;
   fastPathTotal: number;
+  adoptedTotal: number;
   circuitState: string;
-  orbitRef: React.MutableRefObject<OrbitState>;
-  inspectedIdx: number | null;
-  onInspectNode: (idx: number | null) => void;
 }) {
-  const groupRef = useRef<THREE.Group>(null);
-  const ringRef = useRef<THREE.Mesh>(null);
-  const pulseRefs = useRef<Array<THREE.Mesh | null>>([]);
-  const pulseMatRefs = useRef<Array<THREE.MeshBasicMaterial | null>>([]);
-  const autoYawRef = useRef(0.18);
-  const phaseRef = useRef(0);
-  const prevRequestsRef = useRef(requestsTotal);
-  const burstRef = useRef(0);
-  const reducedMotionRef = useRef(
-    typeof window !== 'undefined' &&
-      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches),
-  );
-
   const palette = THEME_PALETTES[theme];
   const lineOpacity = theme === 'light' ? 0.34 : 0.46;
   const waistTint = resolveCircuitWaistTint(theme, circuitState);
-
-  const clampedRatio = Math.max(5, Math.min(85, Number.isFinite(compressionRatioPct) ? compressionRatioPct : 32));
-  const retainedFactor = 1 - clampedRatio / 100;
-  const losslessWeight = computeLosslessWeight(fastPathTotal, adoptedTotal);
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return undefined;
-    const mql = window.matchMedia('(prefers-reduced-motion: reduce)');
-    reducedMotionRef.current = mql.matches;
-    const onChange = (event: MediaQueryListEvent) => {
-      reducedMotionRef.current = event.matches;
-      if (event.matches) {
-        burstRef.current = 0;
-      }
-    };
-    mql.addEventListener?.('change', onChange);
-    return () => mql.removeEventListener?.('change', onChange);
-  }, []);
-
-  useEffect(() => {
-    if (requestsTotal > prevRequestsRef.current && !reducedMotionRef.current) {
-      burstRef.current = 1;
-    }
-    prevRequestsRef.current = requestsTotal;
-  }, [requestsTotal]);
+  const { rightCount, losslessCount, quantizedLosslessWeight } = computeQuantizedLatticeCounts(
+    compressionRatioPct,
+    fastPathTotal,
+    adoptedTotal,
+  );
 
   const {
     primaryGeometry,
@@ -211,16 +190,15 @@ function CompressionFlowLattice({
       centerNodes.push([0, Math.sin(a) * waistRadius, Math.cos(a) * waistRadius]);
     }
 
-    // Right sparse output cluster scaled by retained token ratio (4..12 nodes)
-    const rightCount = Math.max(4, Math.min(12, Math.round(14 * retainedFactor)));
-    const rightRadius = 0.45 + 0.5 * retainedFactor;
+    // Right sparse output cluster scaled by quantized retained node count (4..12 nodes)
+    const rightRadius = 0.45 + 0.5 * (rightCount / 14);
     for (let i = 0; i < rightCount; i++) {
       const a = (i / rightCount) * Math.PI * 2 + 0.2;
       const x = 1.45 + (i % 2) * 0.55;
       rightNodes.push([x, Math.sin(a) * rightRadius, Math.cos(a) * rightRadius]);
     }
 
-    const laneAllocation = computeLaneLosslessAllocation(rightCount, fastPathTotal, adoptedTotal);
+    const laneAllocation = computeLaneLosslessAllocationFromCounts(rightCount, losslessCount);
 
     const primaryCoords: number[] = [];
     const losslessCoords: number[] = [];
@@ -282,7 +260,7 @@ function CompressionFlowLattice({
       nodeData: allNodes,
       lanes: flowLanes,
     };
-  }, [adoptedTotal, fastPathTotal, retainedFactor]);
+  }, [rightCount, losslessCount]);
 
   useEffect(() => {
     return () => {
@@ -303,12 +281,12 @@ function CompressionFlowLattice({
       losslessMaterial: new THREE.LineBasicMaterial({
         color: palette.lossless,
         transparent: true,
-        opacity: lineOpacity + losslessWeight * 0.14,
+        opacity: lineOpacity,
       }),
       llmMaterial: new THREE.LineBasicMaterial({
         color: palette.llm,
         transparent: true,
-        opacity: lineOpacity + (1 - losslessWeight) * 0.14,
+        opacity: lineOpacity,
       }),
       waistMaterial: new THREE.LineBasicMaterial({
         color: waistTint.color,
@@ -316,8 +294,13 @@ function CompressionFlowLattice({
         opacity: waistTint.isDegraded ? Math.min(0.95, lineOpacity + 0.35) : Math.min(0.85, lineOpacity + 0.2),
       }),
     }),
-    [lineOpacity, losslessWeight, palette.llm, palette.lossless, palette.primary, waistTint.color, waistTint.isDegraded],
+    [lineOpacity, palette.llm, palette.lossless, palette.primary, waistTint.color, waistTint.isDegraded],
   );
+
+  useEffect(() => {
+    losslessMaterial.opacity = Math.min(0.95, lineOpacity + quantizedLosslessWeight * 0.14);
+    llmMaterial.opacity = Math.min(0.95, lineOpacity + (1 - quantizedLosslessWeight) * 0.14);
+  }, [lineOpacity, llmMaterial, losslessMaterial, quantizedLosslessWeight]);
 
   useEffect(() => {
     return () => {
@@ -327,6 +310,112 @@ function CompressionFlowLattice({
       waistMaterial.dispose();
     };
   }, [llmMaterial, losslessMaterial, primaryMaterial, waistMaterial]);
+
+  return {
+    palette,
+    lineOpacity,
+    waistTint,
+    rightCount,
+    losslessCount,
+    quantizedLosslessWeight,
+    primaryGeometry,
+    losslessGeometry,
+    llmGeometry,
+    waistGeometry,
+    primaryMaterial,
+    losslessMaterial,
+    llmMaterial,
+    waistMaterial,
+    nodeData,
+    lanes,
+  };
+}
+
+/**
+ * Data-driven 3-zone compression lattice:
+ * Left dense nodes (original tokens) -> Contracted center waist (compression) -> Right sparse nodes (sent tokens)
+ */
+function CompressionFlowLattice({
+  theme,
+  interactive,
+  compressionRatioPct,
+  paused,
+  requestsTotal,
+  adoptedTotal,
+  fastPathTotal,
+  circuitState,
+  orbitRef,
+  inspectedIdx,
+  onInspectNode,
+}: {
+  theme: ResolvedTheme;
+  interactive: boolean;
+  compressionRatioPct: number;
+  paused: boolean;
+  requestsTotal: number;
+  adoptedTotal: number;
+  fastPathTotal: number;
+  circuitState: string;
+  orbitRef: React.MutableRefObject<OrbitState>;
+  inspectedIdx: number | null;
+  onInspectNode: (idx: number | null) => void;
+}) {
+  const groupRef = useRef<THREE.Group>(null);
+  const ringRef = useRef<THREE.Mesh>(null);
+  const pulseRefs = useRef<Array<THREE.Mesh | null>>([]);
+  const pulseMatRefs = useRef<Array<THREE.MeshBasicMaterial | null>>([]);
+  const autoYawRef = useRef(0.18);
+  const phaseRef = useRef(0);
+  const prevRequestsRef = useRef(requestsTotal);
+  const burstRef = useRef(0);
+  const reducedMotionRef = useRef(
+    typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches),
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return undefined;
+    const mql = window.matchMedia('(prefers-reduced-motion: reduce)');
+    reducedMotionRef.current = mql.matches;
+    const onChange = (event: MediaQueryListEvent) => {
+      reducedMotionRef.current = event.matches;
+      if (event.matches) {
+        burstRef.current = 0;
+      }
+    };
+    mql.addEventListener?.('change', onChange);
+    return () => mql.removeEventListener?.('change', onChange);
+  }, []);
+
+  useEffect(() => {
+    if (requestsTotal > prevRequestsRef.current && !reducedMotionRef.current) {
+      burstRef.current = 1;
+    }
+    prevRequestsRef.current = requestsTotal;
+  }, [requestsTotal]);
+
+  const {
+    palette,
+    lineOpacity,
+    waistTint,
+    quantizedLosslessWeight,
+    primaryGeometry,
+    losslessGeometry,
+    llmGeometry,
+    waistGeometry,
+    primaryMaterial,
+    losslessMaterial,
+    llmMaterial,
+    waistMaterial,
+    nodeData,
+    lanes,
+  } = useQuantizedLatticeResources({
+    theme,
+    compressionRatioPct,
+    fastPathTotal,
+    adoptedTotal,
+    circuitState,
+  });
 
   useFrame((state, delta) => {
     if (paused || (typeof document !== 'undefined' && document.hidden)) return;
@@ -365,8 +454,8 @@ function CompressionFlowLattice({
     const pulseScale = 1 + burst * 0.45;
     const pulseOpacity = Math.min(1, 0.84 + burst * 0.16);
 
-    losslessMaterial.opacity = Math.min(0.95, lineOpacity + losslessWeight * 0.14 + burst * 0.22);
-    llmMaterial.opacity = Math.min(0.95, lineOpacity + (1 - losslessWeight) * 0.14 + burst * 0.22);
+    losslessMaterial.opacity = Math.min(0.95, lineOpacity + quantizedLosslessWeight * 0.14 + burst * 0.22);
+    llmMaterial.opacity = Math.min(0.95, lineOpacity + (1 - quantizedLosslessWeight) * 0.14 + burst * 0.22);
     waistMaterial.opacity = Math.min(
       0.98,
       (waistTint.isDegraded ? lineOpacity + 0.35 : lineOpacity + 0.2) + burst * 0.2,
@@ -491,6 +580,7 @@ export default function BabelLatticeScene({
 }: BabelLatticeSceneProps) {
   const [inspectedIdx, setInspectedIdx] = useState<number | null>(null);
   const lastDragRef = useRef<{ x: number; y: number } | null>(null);
+  const activePointerIdRef = useRef<number | null>(null);
   const orbitRef = useRef<OrbitState>({
     targetYaw: 0,
     targetPitch: 0,
@@ -498,6 +588,40 @@ export default function BabelLatticeScene({
     hoverY: 0,
     dragging: false,
   });
+
+  const releaseDrag = (target?: HTMLDivElement | null, pointerId?: number) => {
+    const pid = typeof pointerId === 'number' ? pointerId : activePointerIdRef.current;
+    if (target && typeof pid === 'number') {
+      try {
+        if (target.hasPointerCapture?.(pid)) {
+          target.releasePointerCapture?.(pid);
+        }
+      } catch {
+        // Ignore release errors when pointer capture was already released.
+      }
+    }
+    activePointerIdRef.current = null;
+    orbitRef.current.dragging = false;
+    lastDragRef.current = null;
+  };
+
+  useEffect(() => {
+    if (!interactive) {
+      activePointerIdRef.current = null;
+      orbitRef.current.dragging = false;
+      lastDragRef.current = null;
+      setInspectedIdx(null);
+      return undefined;
+    }
+    if (typeof window === 'undefined') return undefined;
+    const onBlur = () => {
+      activePointerIdRef.current = null;
+      orbitRef.current.dragging = false;
+      lastDragRef.current = null;
+    };
+    window.addEventListener('blur', onBlur);
+    return () => window.removeEventListener('blur', onBlur);
+  }, [interactive]);
 
   const palette = THEME_PALETTES[theme];
   const waistTint = resolveCircuitWaistTint(theme, circuitState);
@@ -523,6 +647,14 @@ export default function BabelLatticeScene({
           ? (e) => {
               orbitRef.current.dragging = true;
               lastDragRef.current = { x: e.clientX, y: e.clientY };
+              if (typeof e.pointerId === 'number') {
+                activePointerIdRef.current = e.pointerId;
+                try {
+                  e.currentTarget.setPointerCapture?.(e.pointerId);
+                } catch {
+                  // Ignore unsupported synthetic pointer capture calls.
+                }
+              }
             }
           : undefined
       }
@@ -550,7 +682,25 @@ export default function BabelLatticeScene({
       }
       onPointerUp={
         interactive
+          ? (e) => {
+              releaseDrag(e.currentTarget, e.pointerId);
+            }
+          : undefined
+      }
+      onPointerCancel={
+        interactive
+          ? (e) => {
+              releaseDrag(e.currentTarget, e.pointerId);
+              orbitRef.current.hoverX = 0;
+              orbitRef.current.hoverY = 0;
+              setInspectedIdx(null);
+            }
+          : undefined
+      }
+      onLostPointerCapture={
+        interactive
           ? () => {
+              activePointerIdRef.current = null;
               orbitRef.current.dragging = false;
               lastDragRef.current = null;
             }
@@ -558,11 +708,15 @@ export default function BabelLatticeScene({
       }
       onPointerLeave={
         interactive
-          ? () => {
-              orbitRef.current.dragging = false;
+          ? (e) => {
+              const captured =
+                activePointerIdRef.current !== null &&
+                Boolean(e.currentTarget.hasPointerCapture?.(activePointerIdRef.current));
+              if (!captured) {
+                releaseDrag(e.currentTarget);
+              }
               orbitRef.current.hoverX = 0;
               orbitRef.current.hoverY = 0;
-              lastDragRef.current = null;
               setInspectedIdx(null);
             }
           : undefined

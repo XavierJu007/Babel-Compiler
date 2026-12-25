@@ -292,63 +292,69 @@ async function fetchJSONInternal<T>(
   }
 
   const headers = withBabelAuthHeaders(baseHeaders);
-  const res = await fetch(url, { ...init, cache: 'no-store', headers });
-
-  if (res.status === 304) {
-    const canReuseCached =
-      Boolean(conditionalEntry) &&
-      startEpoch === etagCacheEpoch &&
-      getBabelAuthToken() === requestToken &&
-      etagCache.get(cacheKey) === conditionalEntry;
-
-    if (canReuseCached && conditionalEntry) {
-      const updatedEtag = res.headers?.get?.('ETag')?.trim();
-      if (updatedEtag) {
-        conditionalEntry.etag = updatedEtag;
-      }
-      setEtagCacheEntry(cacheKey, conditionalEntry);
-      return conditionalEntry.data as T;
-    }
-
-    clearEtagCache();
-    if (allow304Retry) {
-      return fetchJSONInternal<T>(url, init, false);
-    }
-    throw new BabelApiError('HTTP 304：缓存未命中且服务端未返回响应体', { status: 304 });
-  }
-
-  if (!res.ok) {
-    // Expected 401 challenges are surfaced via auth event bus + thrown BabelApiError without noisy console.error.
-    throw await parseErrorResponse(res, url);
-  }
-
-  const rawText = await res.text();
-  if (!rawText.trim()) {
-    return {} as T;
-  }
-
-  let parsed: T;
   try {
-    parsed = JSON.parse(rawText) as T;
-  } catch {
-    const preview = rawText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
-    throw new BabelApiError(`HTTP ${res.status}：响应不是有效 JSON。\n响应摘要: ${preview}`, {
-      status: res.status,
-    });
-  }
+    const res = await fetch(url, { ...init, cache: 'no-store', headers });
 
-  if (isCacheableGet && res.status === 200) {
-    const etag = res.headers?.get?.('ETag')?.trim() || '';
-    if (etag && startEpoch === etagCacheEpoch && getBabelAuthToken() === requestToken) {
-      setEtagCacheEntry(cacheKey, {
-        etag,
-        authToken: requestToken,
-        data: parsed,
+    if (res.status === 304) {
+      const canReuseCached =
+        Boolean(conditionalEntry) &&
+        startEpoch === etagCacheEpoch &&
+        getBabelAuthToken() === requestToken &&
+        etagCache.get(cacheKey) === conditionalEntry;
+
+      if (canReuseCached && conditionalEntry) {
+        const updatedEtag = res.headers?.get?.('ETag')?.trim();
+        if (updatedEtag) {
+          conditionalEntry.etag = updatedEtag;
+        }
+        setEtagCacheEntry(cacheKey, conditionalEntry);
+        return conditionalEntry.data as T;
+      }
+
+      clearEtagCache();
+      if (allow304Retry) {
+        return fetchJSONInternal<T>(url, init, false);
+      }
+      throw new BabelApiError('HTTP 304：缓存未命中且服务端未返回响应体', { status: 304 });
+    }
+
+    if (!res.ok) {
+      // Expected 401 challenges are surfaced via auth event bus + thrown BabelApiError without noisy console.error.
+      throw await parseErrorResponse(res, url);
+    }
+
+    const rawText = await res.text();
+    if (!rawText.trim()) {
+      return {} as T;
+    }
+
+    let parsed: T;
+    try {
+      parsed = JSON.parse(rawText) as T;
+    } catch {
+      const preview = rawText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+      throw new BabelApiError(`HTTP ${res.status}：响应不是有效 JSON。\n响应摘要: ${preview}`, {
+        status: res.status,
       });
     }
-  }
 
-  return parsed;
+    if (isCacheableGet && res.status === 200) {
+      const etag = res.headers?.get?.('ETag')?.trim() || '';
+      if (etag && startEpoch === etagCacheEpoch && getBabelAuthToken() === requestToken) {
+        setEtagCacheEntry(cacheKey, {
+          etag,
+          authToken: requestToken,
+          data: parsed,
+        });
+      }
+    }
+
+    return parsed;
+  } finally {
+    if (isMutating) {
+      clearEtagCache();
+    }
+  }
 }
 
 export async function fetchJSON<T>(url: string, init: RequestInit = {}): Promise<T> {
@@ -363,116 +369,120 @@ export async function fetchCompileStream(
   clearEtagCache();
   const url = '/api/compile/stream';
   const headers = withBabelAuthHeaders({ 'Content-Type': 'application/json' });
-  const res = await fetch(url, {
-    method: 'POST',
-    cache: 'no-store',
-    headers,
-    body: JSON.stringify(req),
-    signal,
-  });
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      cache: 'no-store',
+      headers,
+      body: JSON.stringify(req),
+      signal,
+    });
 
-  const contentType = res.headers?.get?.('content-type') || '';
-  const canStream =
-    res.ok &&
-    Boolean(res.body) &&
-    typeof res.body?.getReader === 'function' &&
-    contentType.includes('text/event-stream');
+    const contentType = res.headers?.get?.('content-type') || '';
+    const canStream =
+      res.ok &&
+      Boolean(res.body) &&
+      typeof res.body?.getReader === 'function' &&
+      contentType.includes('text/event-stream');
 
-  if (!canStream) {
-    if (!res.ok) {
-      throw await parseErrorResponse(res, url);
-    }
-    return (await res.json()) as CompileResp;
-  }
-
-  const reader = res.body!.getReader();
-  const decoder = new TextDecoder('utf-8');
-  let buffer = '';
-  let finalResult: CompileResp | null = null;
-  let streamErr: BabelApiError | null = null;
-
-  const dispatchBlock = (block: string) => {
-    if (!block.trim()) return;
-    let eventName = 'message';
-    const dataLines: string[] = [];
-
-    for (const rawLine of block.split(/\r?\n/)) {
-      if (rawLine.startsWith('event:')) {
-        eventName = rawLine.slice(6).trim();
-      } else if (rawLine.startsWith('data:')) {
-        dataLines.push(rawLine.slice(5).trimStart());
+    if (!canStream) {
+      if (!res.ok) {
+        throw await parseErrorResponse(res, url);
       }
-    }
-    if (!dataLines.length) return;
-
-    let payload: Record<string, unknown>;
-    try {
-      payload = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
-    } catch {
-      return;
+      return (await res.json()) as CompileResp;
     }
 
-    if (eventName === 'stage') {
-      const stageMeta: CompileStreamStageMeta = {
-        stage: String(payload.stage || ''),
-        chunk_done: typeof payload.chunk_done === 'number' ? payload.chunk_done : undefined,
-        chunk_total: typeof payload.chunk_total === 'number' ? payload.chunk_total : undefined,
-      };
-      callbacks.onStage?.(stageMeta.stage, stageMeta);
-    } else if (eventName === 'delta') {
-      const chunk = typeof payload.chunk === 'string' ? payload.chunk : '';
-      const reset = Boolean(payload.reset);
-      callbacks.onDelta?.(chunk, reset);
-    } else if (eventName === 'result') {
-      finalResult = payload as unknown as CompileResp;
-    } else if (eventName === 'error') {
-      const validation = payload.validation as ValidationResult | undefined;
-      const status = validation?.status === 'failed' ? 422 : 502;
-      const compiledCandidate = (payload.compiled ?? payload.candidate) as string | undefined;
-      const errData = compiledCandidate
-        ? {
-            compiled: compiledCandidate,
-            dialect: payload.dialect,
-            cache_hit: payload.cache_hit,
-            strategy: payload.strategy,
-            elapsed_ms: payload.elapsed_ms,
-            stats: payload.stats,
-            validation,
-          }
-        : undefined;
-      streamErr = new BabelApiError(String(payload.error || '编译流失败'), {
-        status,
-        validation,
-        data: errData,
-      });
-    }
-  };
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let finalResult: CompileResp | null = null;
+    let streamErr: BabelApiError | null = null;
 
-  while (true) {
-    const { value, done } = await reader.read();
-    if (value) {
-      buffer += decoder.decode(value, { stream: !done });
-      const parts = buffer.split(/\r?\n\r?\n/);
-      buffer = parts.pop() || '';
-      for (const part of parts) {
+    const dispatchBlock = (block: string) => {
+      if (!block.trim()) return;
+      let eventName = 'message';
+      const dataLines: string[] = [];
+
+      for (const rawLine of block.split(/\r?\n/)) {
+        if (rawLine.startsWith('event:')) {
+          eventName = rawLine.slice(6).trim();
+        } else if (rawLine.startsWith('data:')) {
+          dataLines.push(rawLine.slice(5).trimStart());
+        }
+      }
+      if (!dataLines.length) return;
+
+      let payload: Record<string, unknown>;
+      try {
+        payload = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      if (eventName === 'stage') {
+        const stageMeta: CompileStreamStageMeta = {
+          stage: String(payload.stage || ''),
+          chunk_done: typeof payload.chunk_done === 'number' ? payload.chunk_done : undefined,
+          chunk_total: typeof payload.chunk_total === 'number' ? payload.chunk_total : undefined,
+        };
+        callbacks.onStage?.(stageMeta.stage, stageMeta);
+      } else if (eventName === 'delta') {
+        const chunk = typeof payload.chunk === 'string' ? payload.chunk : '';
+        const reset = Boolean(payload.reset);
+        callbacks.onDelta?.(chunk, reset);
+      } else if (eventName === 'result') {
+        finalResult = payload as unknown as CompileResp;
+      } else if (eventName === 'error') {
+        const validation = payload.validation as ValidationResult | undefined;
+        const status = validation?.status === 'failed' ? 422 : 502;
+        const compiledCandidate = (payload.compiled ?? payload.candidate) as string | undefined;
+        const errData = compiledCandidate
+          ? {
+              compiled: compiledCandidate,
+              dialect: payload.dialect,
+              cache_hit: payload.cache_hit,
+              strategy: payload.strategy,
+              elapsed_ms: payload.elapsed_ms,
+              stats: payload.stats,
+              validation,
+            }
+          : undefined;
+        streamErr = new BabelApiError(String(payload.error || '编译流失败'), {
+          status,
+          validation,
+          data: errData,
+        });
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        buffer += decoder.decode(value, { stream: !done });
+        const parts = buffer.split(/\r?\n\r?\n/);
+        buffer = parts.pop() || '';
+        for (const part of parts) {
+          dispatchBlock(part);
+        }
+      }
+      if (done) break;
+    }
+
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const part of buffer.split(/\r?\n\r?\n/)) {
         dispatchBlock(part);
       }
     }
-    if (done) break;
-  }
 
-  buffer += decoder.decode();
-  if (buffer.trim()) {
-    for (const part of buffer.split(/\r?\n\r?\n/)) {
-      dispatchBlock(part);
+    if (streamErr) throw streamErr;
+    if (!finalResult) {
+      throw new BabelApiError('编译流意外中断，未收到完整结果。', { status: 502 });
     }
+    return finalResult;
+  } finally {
+    clearEtagCache();
   }
-
-  if (streamErr) throw streamErr;
-  if (!finalResult) {
-    throw new BabelApiError('编译流意外中断，未收到完整结果。', { status: 502 });
-  }
-  return finalResult;
 }
 
 export interface PaginatedFetchOptions<TPage, TItem> {
@@ -558,12 +568,20 @@ export function redactDiagnosticText(text: string): string {
   const str = String(text || '');
   if (!str) return '';
   return str
+    .replace(
+      /-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----/g,
+      '***[REDACTED]',
+    )
+    .replace(/(\b[a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^\s/?#@"'<>\\]+@/g, '$1[REDACTED]@')
     .replace(/\bsk-(?:ant-|proj-)?[a-zA-Z0-9_-]{16,}\b/g, 'sk-***[REDACTED]')
     .replace(/\bAKIA[0-9A-Z]{16}\b/g, 'AKIA***[REDACTED]')
     .replace(/\bgh[pousr]_[a-zA-Z0-9]{20,}\b/g, 'gh*_***[REDACTED]')
     .replace(/\beyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\b/g, 'eyJ***[JWT_REDACTED]')
     .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, 'AIza***[REDACTED]')
-    .replace(/([?&]key=)[^&\s"']+/gi, '$1***[REDACTED]')
+    .replace(
+      /([?&](?:api[_-]?key|key|access[_-]?token|auth[_-]?token|token|auth|sig|signature)=)[^&#\s"']+/gi,
+      '$1***[REDACTED]',
+    )
     .replace(/(\bBearer\s+)[a-zA-Z0-9._\-+/=]{12,}/gi, '$1***[REDACTED]')
     .replace(
       /((?:api[_-]?key|secret[_-]?key|password|passwd|pwd|access[_-]?token|auth[_-]?token)\s*[:=]\s*["']?)[a-zA-Z0-9._\-+/=!@#$%^&*]{6,}(["']?)/gi,

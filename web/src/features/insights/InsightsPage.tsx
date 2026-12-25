@@ -48,29 +48,38 @@ export interface InsightsLedgerExportInput {
   liveBreakdown?: ProxyBreakdown | null;
 }
 
+function finiteNumber(value: unknown, fallback = 0): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function finiteNonNegative(value: unknown): number {
+  return Math.max(0, finiteNumber(value, 0));
+}
+
 function buildProtocolRoleExportRows(liveBreakdown?: ProxyBreakdown | null): ProtocolRoleExportRow[] {
   const rows: ProtocolRoleExportRow[] = [];
   const protocols = Object.entries(liveBreakdown?.by_protocol ?? {}).sort(
-    (a, b) => (b[1]?.saved_tokens ?? 0) - (a[1]?.saved_tokens ?? 0),
+    (a, b) => finiteNonNegative(b[1]?.saved_tokens) - finiteNonNegative(a[1]?.saved_tokens),
   );
   for (const [key, stat] of protocols) {
     rows.push({
       kind: 'protocol',
       key,
-      requests: Math.max(0, Number(stat?.requests) || 0),
-      saved_tokens: Math.max(0, Number(stat?.saved_tokens) || 0),
+      requests: finiteNonNegative(stat?.requests),
+      saved_tokens: finiteNonNegative(stat?.saved_tokens),
     });
   }
   const roles = Object.entries(liveBreakdown?.by_role ?? {}).sort(
-    (a, b) => (b[1]?.saved_tokens ?? 0) - (a[1]?.saved_tokens ?? 0),
+    (a, b) => finiteNonNegative(b[1]?.saved_tokens) - finiteNonNegative(a[1]?.saved_tokens),
   );
   for (const [key, stat] of roles) {
     rows.push({
       kind: 'role',
       key,
-      adopted_count: Math.max(0, Number(stat?.adopted_count) || 0),
-      orig_tokens: Math.max(0, Number(stat?.orig_tokens) || 0),
-      saved_tokens: Math.max(0, Number(stat?.saved_tokens) || 0),
+      adopted_count: finiteNonNegative(stat?.adopted_count),
+      orig_tokens: finiteNonNegative(stat?.orig_tokens),
+      saved_tokens: finiteNonNegative(stat?.saved_tokens),
     });
   }
   return rows;
@@ -78,6 +87,9 @@ function buildProtocolRoleExportRows(liveBreakdown?: ProxyBreakdown | null): Pro
 
 function safeLedgerCSVCell(value: unknown): string {
   if (value === null || value === undefined) return '';
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? escapeCSVCell(value) : '';
+  }
   if (typeof value === 'string') {
     return escapeCSVCell(redactDiagnosticText(value));
   }
@@ -164,11 +176,9 @@ export function buildInsightsLedgerCSV(input: InsightsLedgerExportInput): string
     rows.push(cells.map(safeLedgerCSVCell).join(','));
   };
 
-  const totalOperatingUsd =
-    typeof netSavings.total_operating_cost_usd === 'number'
-      ? Math.max(0, netSavings.total_operating_cost_usd)
-      : Math.max(0, Number(netSavings.compiler_cost_usd) || 0) +
-        Math.max(0, Number(netSavings.validator_cost_usd) || 0);
+  const totalOperatingUsd = Number.isFinite(netSavings.total_operating_cost_usd)
+    ? Math.max(0, netSavings.total_operating_cost_usd as number)
+    : finiteNonNegative(netSavings.compiler_cost_usd) + finiteNonNegative(netSavings.validator_cost_usd);
 
   // Summary metrics (net_savings & separated token metrics)
   pushRow([
@@ -179,11 +189,11 @@ export function buildInsightsLedgerCSV(input: InsightsLedgerExportInput): string
     proxyActual.adopted_requests,
     proxyActual.total_orig_tokens,
     proxyActual.saved_tokens,
-    Number(netSavings.net_cost_reduction_pct || 0).toFixed(2),
-    Number(netSavings.proxy_gross_saved_usd || 0).toFixed(6),
+    finiteNumber(netSavings.net_cost_reduction_pct).toFixed(2),
+    finiteNumber(netSavings.proxy_gross_saved_usd).toFixed(6),
     totalOperatingUsd.toFixed(6),
-    Number(netSavings.net_saved_usd || 0).toFixed(6),
-    `precision=${netSavings.metering_precision || 'estimated'};currency=${netSavings.currency || 'USD'};orig_cost_usd=${Number(netSavings.original_estimated_cost_usd || 0).toFixed(6)}`,
+    finiteNumber(netSavings.net_saved_usd).toFixed(6),
+    `precision=${netSavings.metering_precision || 'estimated'};currency=${netSavings.currency || 'USD'};orig_cost_usd=${finiteNumber(netSavings.original_estimated_cost_usd).toFixed(6)}`,
   ]);
   pushRow([
     'summary',
@@ -193,11 +203,11 @@ export function buildInsightsLedgerCSV(input: InsightsLedgerExportInput): string
     proxyActual.adopted_requests,
     proxyActual.total_orig_tokens,
     proxyActual.saved_tokens,
-    Number(proxyActual.full_traffic_savings_rate_pct || 0).toFixed(2),
+    finiteNumber(proxyActual.full_traffic_savings_rate_pct).toFixed(2),
     '',
     '',
     '',
-    `hit_only_pct=${Number(proxyActual.hit_only_compression_rate_pct || 0).toFixed(2)};passthrough_requests=${proxyActual.passthrough_requests}`,
+    `hit_only_pct=${finiteNumber(proxyActual.hit_only_compression_rate_pct).toFixed(2)};passthrough_requests=${finiteNonNegative(proxyActual.passthrough_requests)}`,
   ]);
   pushRow([
     'summary',
@@ -207,7 +217,7 @@ export function buildInsightsLedgerCSV(input: InsightsLedgerExportInput): string
     '',
     compilerWorkbench.orig_tokens,
     compilerWorkbench.reduced_tokens,
-    Number(compilerWorkbench.avg_reduction_pct || 0).toFixed(2),
+    finiteNumber(compilerWorkbench.avg_reduction_pct).toFixed(2),
     '',
     '',
     '',
@@ -221,9 +231,9 @@ export function buildInsightsLedgerCSV(input: InsightsLedgerExportInput): string
     dryRunPotential.would_adopt_requests,
     dryRunPotential.orig_tokens,
     dryRunPotential.potential_saved_tokens,
-    Number(dryRunPotential.potential_savings_rate_pct || 0).toFixed(2),
+    finiteNumber(dryRunPotential.potential_savings_rate_pct).toFixed(2),
     '',
-    Number(dryRunPotential.estimated_compiler_cost_usd || 0).toFixed(6),
+    finiteNumber(dryRunPotential.estimated_compiler_cost_usd).toFixed(6),
     '',
     'observation_only',
   ]);
@@ -236,7 +246,7 @@ export function buildInsightsLedgerCSV(input: InsightsLedgerExportInput): string
     '',
     '',
     '',
-    Number(netSavings.upstream_cache_saved_usd || 0).toFixed(6),
+    finiteNumber(netSavings.upstream_cache_saved_usd).toFixed(6),
     '',
     '',
     'not_attributed_to_babel_net_savings',
@@ -252,11 +262,11 @@ export function buildInsightsLedgerCSV(input: InsightsLedgerExportInput): string
       coverage.metered_requests,
       '',
       '',
-      Number(coverage.metering_coverage_pct || 0).toFixed(2),
+      finiteNumber(coverage.metering_coverage_pct).toFixed(2),
       '',
       '',
       '',
-      `unmetered=${coverage.unmetered_requests};complete=${coverage.complete};legacy_v1=${coverage.contains_legacy_v1_data};dropped=${coverage.dropped_entries}`,
+      `unmetered=${finiteNonNegative(coverage.unmetered_requests)};complete=${coverage.complete};legacy_v1=${coverage.contains_legacy_v1_data};dropped=${finiteNonNegative(coverage.dropped_entries)}`,
     ]);
   }
 
@@ -270,7 +280,7 @@ export function buildInsightsLedgerCSV(input: InsightsLedgerExportInput): string
       '',
       item.orig_tokens,
       0,
-      Number(item.share_pct || 0).toFixed(2),
+      finiteNumber(item.share_pct).toFixed(2),
       '',
       '',
       '',
@@ -280,7 +290,7 @@ export function buildInsightsLedgerCSV(input: InsightsLedgerExportInput): string
 
   // Breakdowns: by_upstream_model
   for (const row of series.breakdowns?.by_upstream_model ?? []) {
-    const opCost = (Number(row.compiler_cost_usd) || 0) + (Number(row.validator_cost_usd) || 0);
+    const opCost = finiteNumber(row.compiler_cost_usd) + finiteNumber(row.validator_cost_usd);
     pushRow([
       'by_upstream_model',
       row.key,
@@ -289,10 +299,10 @@ export function buildInsightsLedgerCSV(input: InsightsLedgerExportInput): string
       row.adopted_requests,
       row.orig_tokens,
       row.saved_tokens,
-      Number(row.savings_rate_pct || 0).toFixed(2),
-      Number(row.gross_saved_usd || 0).toFixed(6),
+      finiteNumber(row.savings_rate_pct).toFixed(2),
+      finiteNumber(row.gross_saved_usd).toFixed(6),
       opCost.toFixed(6),
-      Number(row.net_saved_usd || 0).toFixed(6),
+      finiteNumber(row.net_saved_usd).toFixed(6),
       '',
     ]);
   }
@@ -307,10 +317,10 @@ export function buildInsightsLedgerCSV(input: InsightsLedgerExportInput): string
       row.adopted_requests,
       row.orig_tokens,
       row.saved_tokens,
-      Number(row.savings_rate_pct || 0).toFixed(2),
+      finiteNumber(row.savings_rate_pct).toFixed(2),
       '',
       '',
-      Number(row.net_saved_usd || 0).toFixed(6),
+      finiteNumber(row.net_saved_usd).toFixed(6),
       '',
     ]);
   }
@@ -325,7 +335,7 @@ export function buildInsightsLedgerCSV(input: InsightsLedgerExportInput): string
       '',
       row.orig_tokens,
       row.saved_tokens,
-      Number(row.savings_rate_pct || 0).toFixed(2),
+      finiteNumber(row.savings_rate_pct).toFixed(2),
       '',
       '',
       '',
@@ -337,7 +347,7 @@ export function buildInsightsLedgerCSV(input: InsightsLedgerExportInput): string
   for (const row of buildProtocolRoleExportRows(liveBreakdown)) {
     const ratePct =
       row.kind === 'role' && row.orig_tokens && row.orig_tokens > 0
-        ? ((row.saved_tokens / row.orig_tokens) * 100).toFixed(2)
+        ? finiteNumber((row.saved_tokens / row.orig_tokens) * 100).toFixed(2)
         : '';
     pushRow([
       'by_protocol_role',
@@ -355,7 +365,7 @@ export function buildInsightsLedgerCSV(input: InsightsLedgerExportInput): string
     ]);
   }
 
-  const unattributedCost = Math.max(0, Number(series.breakdowns?.unattributed_operating_cost_usd) || 0);
+  const unattributedCost = finiteNonNegative(series.breakdowns?.unattributed_operating_cost_usd);
   if (unattributedCost > 0) {
     pushRow([
       'summary',
@@ -426,12 +436,11 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
     const adoptedOrig = clampNonNegative(totals?.proxy_adopted_orig ?? totalOrig);
     const totalSent = Math.max(0, totalOrig - proxySaved);
     const fullRate = totalOrig > 0 ? (proxySaved / totalOrig) * 100 : 0;
-    const hitRate =
-      typeof totals?.hit_only_ratio_pct === 'number'
-        ? totals.hit_only_ratio_pct
-        : adoptedOrig > 0
-          ? (proxySaved / adoptedOrig) * 100
-          : 0;
+    const hitRate = Number.isFinite(totals?.hit_only_ratio_pct)
+      ? (totals!.hit_only_ratio_pct as number)
+      : adoptedOrig > 0
+        ? (proxySaved / adoptedOrig) * 100
+        : 0;
     const reqs = clampNonNegative(health?.metrics?.requests_total ?? totals?.events);
     const adoptedReqs = clampNonNegative(health?.metrics?.adopted_total);
     const passReqs = clampNonNegative(health?.metrics?.passthrough_total);
@@ -527,10 +536,10 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
   const byMetering = series?.breakdowns?.by_metering;
   const sentMeteringSource = String(netSavings.metering_quality?.sent || '').toLowerCase();
   const hasSentDimensionCounts =
-    typeof byMetering?.sent_provider_requests === 'number' ||
-    typeof byMetering?.sent_estimated_requests === 'number';
-  const sentProviderRequests = Math.max(0, Number(byMetering?.sent_provider_requests ?? 0));
-  const sentEstimatedRequests = Math.max(0, Number(byMetering?.sent_estimated_requests ?? 0));
+    Number.isFinite(byMetering?.sent_provider_requests) ||
+    Number.isFinite(byMetering?.sent_estimated_requests);
+  const sentProviderRequests = finiteNonNegative(byMetering?.sent_provider_requests);
+  const sentEstimatedRequests = finiteNonNegative(byMetering?.sent_estimated_requests);
   const sentTokensSourceKind: 'provider' | 'mixed' | 'estimated' = hasSentDimensionCounts
     ? sentProviderRequests > 0 && sentEstimatedRequests === 0
       ? 'provider'
@@ -550,12 +559,9 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
   const isMixedSentSources = sentTokensSourceKind === 'mixed';
 
   // R4-P2-04: Surface dropped detail counts across requests, model calls, and workbench records.
-  const reqDetailDropped = Math.max(
-    0,
-    Number(coverage?.request_detail_dropped ?? coverage?.dropped_entries ?? 0),
-  );
-  const modelCallDetailDropped = Math.max(0, Number(coverage?.model_call_detail_dropped ?? 0));
-  const workbenchDetailDropped = Math.max(0, Number(coverage?.workbench_detail_dropped ?? 0));
+  const reqDetailDropped = finiteNonNegative(coverage?.request_detail_dropped ?? coverage?.dropped_entries);
+  const modelCallDetailDropped = finiteNonNegative(coverage?.model_call_detail_dropped);
+  const workbenchDetailDropped = finiteNonNegative(coverage?.workbench_detail_dropped);
   const totalDetailDropped = reqDetailDropped + modelCallDetailDropped + workbenchDetailDropped;
   const droppedDetailParts: string[] = [];
   if (reqDetailDropped > 0) {

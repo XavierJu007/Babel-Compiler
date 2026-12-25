@@ -217,4 +217,131 @@ describe('RequestInspectorDrawer H1 Waterfall, Token-Role Delta Bar & Simulator 
 
     window.removeEventListener('babel:navigate-tab', onNav);
   });
+
+  it('aggregates tool:<name> definitions into the tools bucket while keeping tool_result in tool_result (P1-10)', () => {
+    const record: ProxyLog = {
+      id: 'role-tool-def-1',
+      timestamp: '2026-12-24 10:15:00',
+      protocol: 'anthropic',
+      dialect: 'babel',
+      role: 'system',
+      decision: 'adopted',
+      ratio: '-25.0%',
+      cache_hit: false,
+      redacted: false,
+      original: 'Prompt text',
+      compiled: 'Short',
+      block_reasons: [
+        { role: 'tool:read_file', strategy: 'local_tool_schema', reason_code: 'adopted_local', reason_label: '工具定义压缩', orig_tokens: 800, saved_tokens: 200 },
+        { role: 'tool:get_tool_result', strategy: 'local_tool_schema', reason_code: 'adopted_local', reason_label: '工具定义压缩', orig_tokens: 400, saved_tokens: 100 },
+        { role: 'tool_result', strategy: 'tool_result_distill', reason_code: 'adopted_local', reason_label: '工具输出蒸馏', orig_tokens: 1000, saved_tokens: 500 },
+        { role: 'tool', strategy: 'local_tool_result', reason_code: 'adopted_local', reason_label: '工具输出压实', orig_tokens: 200, saved_tokens: 50 },
+      ],
+    };
+
+    render(
+      <ToastProvider>
+        <RequestInspectorDrawer open loading={false} error={null} record={record} onClose={vi.fn()} />
+      </ToastProvider>,
+    );
+
+    const deltaBar = screen.getByTestId('inspector-role-delta-bar');
+    const items = within(deltaBar).getAllByTestId('role-delta-item');
+    expect(items).toHaveLength(2);
+    expect(items[0]).toHaveAttribute('data-role', 'tools');
+    expect(items[0]).toHaveTextContent('1,200 → 省 300 tok (-25.0%)');
+    expect(items[1]).toHaveAttribute('data-role', 'tool_result');
+    expect(items[1]).toHaveTextContent('1,200 → 省 550 tok (-45.8%)');
+  });
+
+  it('collapses >6 all-passed validation attempts into a compact summary while expanding <=6 or failed/repaired trails', () => {
+    const passed16 = Array.from({ length: 16 }, (_, idx) => ({
+      attempt: idx + 1,
+      method: 'local_guards',
+      status: 'passed' as const,
+      duration_ms: 0.02,
+    }));
+
+    const baseRecord: ProxyLog = {
+      id: 'wf-attempts-1',
+      timestamp: '2026-12-24 10:20:00',
+      protocol: 'openai',
+      dialect: 'babel',
+      role: 'system',
+      decision: 'adopted',
+      ratio: '-13.7%',
+      cache_hit: false,
+      redacted: false,
+      elapsed_ms: 48,
+      original: 'Prompt text',
+      compiled: 'Short',
+      stages: [
+        {
+          name: 'validate',
+          label: '结构与语义校验',
+          executed: true,
+          status: 'passed',
+          duration_ms: 0.36,
+          method: 'local_guards',
+          final_disposition: 'adopted',
+          attempts: passed16,
+        },
+      ],
+    };
+
+    const { rerender } = render(
+      <ToastProvider>
+        <RequestInspectorDrawer open loading={false} error={null} record={baseRecord} onClose={vi.fn()} />
+      </ToastProvider>,
+    );
+
+    const trail16 = screen.getByTestId('stage-attempt-trail');
+    expect(trail16).toHaveTextContent('共 16 次校验全部通过（#1–#16）');
+    expect(trail16).not.toHaveTextContent('尝试 #1 通过');
+
+    // <= 6 all-passed attempts remain individually listed
+    rerender(
+      <ToastProvider>
+        <RequestInspectorDrawer
+          open
+          loading={false}
+          error={null}
+          record={{
+            ...baseRecord,
+            id: 'wf-attempts-6',
+            stages: [{ ...baseRecord.stages![0], attempts: passed16.slice(0, 6) }],
+          }}
+          onClose={vi.fn()}
+        />
+      </ToastProvider>,
+    );
+    const trail6 = screen.getByTestId('stage-attempt-trail');
+    expect(trail6).toHaveTextContent('尝试 #1 通过 → 尝试 #2 通过 → 尝试 #3 通过 → 尝试 #4 通过 → 尝试 #5 通过 → 尝试 #6 通过');
+
+    // > 6 attempts with a failed/repaired attempt ALWAYS render every step individually
+    const mixedAttempts = [
+      ...passed16.slice(0, 5),
+      { attempt: 6, method: 'local_guards', status: 'failed' as const, duration_ms: 0.1 },
+      { attempt: 6, method: 'literal_repair', status: 'repaired' as const, duration_ms: 0.1 },
+      { attempt: 7, method: 'local_guards', status: 'passed' as const, duration_ms: 0.1 },
+    ];
+    rerender(
+      <ToastProvider>
+        <RequestInspectorDrawer
+          open
+          loading={false}
+          error={null}
+          record={{
+            ...baseRecord,
+            id: 'wf-attempts-mixed',
+            stages: [{ ...baseRecord.stages![0], attempts: mixedAttempts }],
+          }}
+          onClose={vi.fn()}
+        />
+      </ToastProvider>,
+    );
+    const trailMixed = screen.getByTestId('stage-attempt-trail');
+    expect(trailMixed).toHaveTextContent('尝试 #6 未通过 → 自动字面量修复 → 尝试 #7 通过');
+    expect(trailMixed).not.toHaveTextContent('全部通过');
+  });
 });

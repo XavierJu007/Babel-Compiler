@@ -403,6 +403,8 @@ describe('Wave 55: Insights Ledger Export, Breakdown Drill-Down & Compiler Compa
       expect(neutralizeCSVFormula('\r+1')).toBe("'\r+1");
       expect(neutralizeCSVFormula('  -2')).toBe("'  -2");
       expect(neutralizeCSVFormula(' \t@HYPERLINK("x")')).toBe('\' \t@HYPERLINK("x")');
+      expect(neutralizeCSVFormula('|calc')).toBe("'|calc");
+      expect(neutralizeCSVFormula('  |calc')).toBe("'  |calc");
       expect(neutralizeCSVFormula('  plain text')).toBe('  plain text');
 
       const series = makeRichSeries();
@@ -432,10 +434,67 @@ describe('Wave 55: Insights Ledger Export, Breakdown Drill-Down & Compiler Compa
           decision: 'adopted',
           reason: '  =SUM(A1)',
           original: '\n=CMD()',
-          compiled: 'ok',
+          compiled: '|calc',
         },
       ]);
-      expect(historyCSV).toContain(",'  =SUM(A1),\"'\n=CMD()\",ok");
+      expect(historyCSV.startsWith('\uFEFF')).toBe(true);
+      expect(historyCSV).toContain(",'  =SUM(A1),\"'\n=CMD()\",'|calc");
+    });
+
+    it('guards non-finite numbers (NaN/Infinity/-Infinity) so they never leak into exported Insights CSV (P2-15)', () => {
+      const series = makeRichSeries();
+      series.net_savings = {
+        ...series.net_savings!,
+        total_operating_cost_usd: Number.NaN,
+        compiler_cost_usd: Number.POSITIVE_INFINITY,
+        validator_cost_usd: 0.002,
+        proxy_gross_saved_usd: Number.POSITIVE_INFINITY,
+        net_saved_usd: Number.NaN,
+        net_cost_reduction_pct: Number.NEGATIVE_INFINITY,
+        original_estimated_cost_usd: Number.NaN,
+        upstream_cache_saved_usd: Number.POSITIVE_INFINITY,
+      };
+      series.proxy_actual = {
+        ...series.proxy_actual!,
+        requests: Number.NaN,
+        full_traffic_savings_rate_pct: Number.POSITIVE_INFINITY,
+        hit_only_compression_rate_pct: Number.NaN,
+        passthrough_requests: Number.NaN,
+      };
+      series.breakdowns!.by_upstream_model = [
+        {
+          key: 'gpt-5',
+          requests: Number.POSITIVE_INFINITY,
+          adopted_requests: 2,
+          orig_tokens: Number.NaN,
+          saved_tokens: 300,
+          savings_rate_pct: Number.NaN,
+          gross_saved_usd: Number.POSITIVE_INFINITY,
+          compiler_cost_usd: Number.NaN,
+          validator_cost_usd: Number.NEGATIVE_INFINITY,
+          net_saved_usd: Number.NaN,
+        },
+      ];
+      series.breakdowns!.unattributed_operating_cost_usd = Number.POSITIVE_INFINITY;
+
+      const csv = buildInsightsLedgerCSV({
+        range: '24h',
+        series,
+        netSavings: series.net_savings,
+        proxyActual: series.proxy_actual,
+        compilerWorkbench: series.compiler_workbench!,
+        dryRunPotential: series.dry_run_potential!,
+        coverage: { ...series.coverage!, metering_coverage_pct: Number.NaN, dropped_entries: Number.POSITIVE_INFINITY },
+        liveBreakdown: {
+          by_protocol: { openai: { requests: Number.POSITIVE_INFINITY, saved_tokens: Number.NaN } },
+          by_role: { system: { orig_tokens: Number.NaN, saved_tokens: Number.POSITIVE_INFINITY, adopted_count: 1 } },
+        },
+      });
+
+      expect(csv).not.toContain('NaN');
+      expect(csv).not.toContain('Infinity');
+      // total_operating_cost_usd=NaN falls back to finiteNonNegative(Infinity)=0 + 0.002 = 0.002000
+      expect(csv).toContain(',0.002000,0.000000,');
     });
 
     it('disables ledger export buttons while loading and triggers CSV/JSON blob downloads once loaded', async () => {

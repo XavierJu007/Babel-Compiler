@@ -42,7 +42,7 @@ export default function EffectivePolicySummary({
   return (
     <div
       data-testid="effective-policy-summary"
-      className={`space-y-2 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-3 text-xs ${className}`.trim()}
+      className={`space-y-2 border-t border-[var(--border-hairline)] pt-3 text-xs ${className}`.trim()}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
@@ -89,7 +89,7 @@ export default function EffectivePolicySummary({
           {overrideEntries.map(([field, source]) => (
             <span
               key={field}
-              className="rounded-[3px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-secondary)]"
+              className="rounded-[3px] border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-secondary)]"
             >
               {field} ← {source}
             </span>

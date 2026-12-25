@@ -1,12 +1,21 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, renderHook, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import BabelLatticeCanvas from './BabelLatticeCanvas';
 import {
   computeLaneLosslessAllocation,
   computeLosslessWeight,
+  computeQuantizedLatticeCounts,
   resolveCircuitWaistTint,
+  useQuantizedLatticeResources,
   type BabelLatticeSceneProps,
 } from './BabelLatticeScene';
+
+vi.mock('@react-three/fiber', () => ({
+  Canvas: ({ style }: { style?: React.CSSProperties }) => (
+    <div data-testid="r3f-canvas-mock" style={style} />
+  ),
+  useFrame: vi.fn(),
+}));
 
 const scenePropsSpy = vi.fn<(props: BabelLatticeSceneProps) => void>();
 
@@ -144,5 +153,94 @@ describe('BabelLatticeCanvas WebGL probe lifecycle & live telemetry', () => {
       isDegraded: true,
       normalizedState: 'OPEN',
     });
+  });
+
+  it('quantizes GPU geometry and material memos to integer rightCount/losslessCount so incoming requests do not churn GPU objects (P2-16)', () => {
+    const q1 = computeQuantizedLatticeCounts(35.0, 50, 100);
+    const q2 = computeQuantizedLatticeCounts(35.4, 51, 101);
+    expect(q1.rightCount).toBe(q2.rightCount);
+    expect(q1.losslessCount).toBe(q2.losslessCount);
+
+    const { result, rerender, unmount } = renderHook(
+      (props: { compressionRatioPct: number; fastPathTotal: number; adoptedTotal: number }) =>
+        useQuantizedLatticeResources({
+          theme: 'night',
+          circuitState: 'CLOSED',
+          ...props,
+        }),
+      {
+        initialProps: { compressionRatioPct: 35.0, fastPathTotal: 50, adoptedTotal: 100 },
+      },
+    );
+
+    const initial = result.current;
+    const disposePrimarySpy = vi.spyOn(initial.primaryGeometry, 'dispose');
+    const disposeLosslessMatSpy = vi.spyOn(initial.losslessMaterial, 'dispose');
+
+    // Incoming request increments with unchanged quantized (rightCount, losslessCount)
+    // must keep ALL 4 GPU geometries and ALL 4 GPU materials identical!
+    rerender({ compressionRatioPct: 35.4, fastPathTotal: 51, adoptedTotal: 101 });
+    expect(result.current.primaryGeometry).toBe(initial.primaryGeometry);
+    expect(result.current.losslessGeometry).toBe(initial.losslessGeometry);
+    expect(result.current.llmGeometry).toBe(initial.llmGeometry);
+    expect(result.current.waistGeometry).toBe(initial.waistGeometry);
+    expect(result.current.primaryMaterial).toBe(initial.primaryMaterial);
+    expect(result.current.losslessMaterial).toBe(initial.losslessMaterial);
+    expect(result.current.llmMaterial).toBe(initial.llmMaterial);
+    expect(result.current.waistMaterial).toBe(initial.waistMaterial);
+    expect(disposePrimarySpy).not.toHaveBeenCalled();
+    expect(disposeLosslessMatSpy).not.toHaveBeenCalled();
+
+    // Crossing an integer losslessCount boundary rebuilds geometries once and updates material opacity in place
+    rerender({ compressionRatioPct: 35.4, fastPathTotal: 100, adoptedTotal: 101 });
+    expect(result.current.primaryGeometry).not.toBe(initial.primaryGeometry);
+    expect(disposePrimarySpy).toHaveBeenCalledTimes(1);
+    expect(result.current.losslessMaterial).toBe(initial.losslessMaterial);
+    expect(disposeLosslessMatSpy).not.toHaveBeenCalled();
+
+    unmount();
+    expect(disposeLosslessMatSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('captures and releases pointer cleanly on pointerup and pointercancel so dragging out of canvas never sticks (P2-16)', async () => {
+    const { default: Scene } = await vi.importActual<typeof import('./BabelLatticeScene')>('./BabelLatticeScene');
+    const { container } = render(<Scene theme="night" interactive />);
+    const root = container.querySelector('[data-lattice-mode="r3f-webgl"]') as HTMLDivElement;
+    expect(root).not.toBeNull();
+
+    let capturedId: number | null = null;
+    const setPointerCapture = vi.fn((id: number) => {
+      capturedId = id;
+    });
+    const releasePointerCapture = vi.fn((id: number) => {
+      if (capturedId === id) capturedId = null;
+    });
+    const hasPointerCapture = vi.fn((id: number) => capturedId === id);
+
+    Object.defineProperty(root, 'setPointerCapture', { configurable: true, value: setPointerCapture });
+    Object.defineProperty(root, 'releasePointerCapture', { configurable: true, value: releasePointerCapture });
+    Object.defineProperty(root, 'hasPointerCapture', { configurable: true, value: hasPointerCapture });
+
+    const makePointerEvent = (type: string, pointerId: number, clientX = 0, clientY = 0) => {
+      const ev = new MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY });
+      Object.defineProperty(ev, 'pointerId', { value: pointerId });
+      return ev;
+    };
+
+    // Start drag -> pointer captured; cancel releases capture cleanly
+    fireEvent(root, makePointerEvent('pointerdown', 7, 10, 10));
+    expect(setPointerCapture).toHaveBeenCalledWith(7);
+    expect(capturedId).toBe(7);
+
+    fireEvent(root, makePointerEvent('pointercancel', 7));
+    expect(releasePointerCapture).toHaveBeenCalledWith(7);
+    expect(capturedId).toBeNull();
+
+    // Start drag again -> pointerUp releases capture cleanly
+    fireEvent(root, makePointerEvent('pointerdown', 9, 20, 20));
+    expect(setPointerCapture).toHaveBeenCalledWith(9);
+    fireEvent(root, makePointerEvent('pointerup', 9));
+    expect(releasePointerCapture).toHaveBeenCalledWith(9);
+    expect(capturedId).toBeNull();
   });
 });

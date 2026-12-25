@@ -90,25 +90,36 @@ export default function FirstRunOnboarding({
   onTrafficProbeDone,
 }: FirstRunOnboardingProps) {
   const { pushToast } = useToast();
-  const { isOffline, compiler } = useRuntime();
+  const { isOffline, health: runtimeHealth } = useRuntime();
   const [selectedClient, setSelectedClient] = useState<AiClientTarget>('claude');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [showAiPrompt, setShowAiPrompt] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [showFullGuide, setShowFullGuide] = useState(false);
 
-  const [upstreamBusyProto, setUpstreamBusyProto] = useState<ProxyProtocolId | null>(null);
+  const [upstreamBusyByProto, setUpstreamBusyByProto] = useState<Partial<Record<ProxyProtocolId, boolean>>>({});
   const [upstreamProbes, setUpstreamProbes] = useState<Partial<Record<ProxyProtocolId, UpstreamProbeOutcome>>>({});
   const [compilerBusy, setCompilerBusy] = useState(false);
   const [compilerProbe, setCompilerProbe] = useState<CompilerProbeOutcome | null>(null);
 
   const copyTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
+  const upstreamControllersRef = useRef<Partial<Record<ProxyProtocolId, AbortController>>>({});
+  const upstreamSeqRef = useRef<Record<ProxyProtocolId, number>>({ anthropic: 0, openai: 0, gemini: 0 });
+  const compilerControllerRef = useRef<AbortController | null>(null);
+  const compilerSeqRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
+    const upstreamControllers = upstreamControllersRef.current;
     return () => {
       mountedRef.current = false;
+      for (const proto of Object.keys(upstreamControllers) as ProxyProtocolId[]) {
+        upstreamControllers[proto]?.abort();
+        delete upstreamControllers[proto];
+      }
+      compilerControllerRef.current?.abort();
+      compilerControllerRef.current = null;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
@@ -149,9 +160,18 @@ export default function FirstRunOnboarding({
   const activeUpstreamUrl = upstreamUrls[clientMeta.protocol];
   const activeUpstreamProbe = upstreamProbes[clientMeta.protocol] ?? null;
 
+  const compilerProfile = setup?.compiler_profile ?? health?.compiler_profile ?? runtimeHealth?.compiler_profile;
+  const compilerProfileHasKey = (compilerProfile as { has_api_key?: boolean } | undefined)?.has_api_key;
+  const profileHasKey = (health?.profile as { has_api_key?: boolean } | undefined)?.has_api_key;
+  const explicitCompilerStatus = health?.compiler_status ?? runtimeHealth?.compiler_status;
   const compilerConfigured =
-    compiler === 'ready' ||
-    Boolean(setup?.compiler_profile?.configured ?? health?.compiler_profile?.configured ?? health?.profile?.model);
+    typeof compilerProfile?.configured === 'boolean'
+      ? compilerProfile.configured
+      : typeof compilerProfileHasKey === 'boolean'
+        ? compilerProfileHasKey
+        : typeof profileHasKey === 'boolean'
+          ? profileHasKey
+          : explicitCompilerStatus === 'ready';
   const compilerModelName =
     setup?.compiler_profile?.model || health?.compiler_profile?.model || health?.profile?.model || '';
 
@@ -215,43 +235,72 @@ export default function FirstRunOnboarding({
 
   const handleTestUpstream = async () => {
     const proto = clientMeta.protocol;
-    setUpstreamBusyProto(proto);
+    const label = activeUpstreamLabel;
+    if (upstreamControllersRef.current[proto]) {
+      return;
+    }
+    const controller = new AbortController();
+    const seq = ++upstreamSeqRef.current[proto];
+    upstreamControllersRef.current[proto] = controller;
+    setUpstreamBusyByProto((prev) => ({ ...prev, [proto]: true }));
     try {
-      const res = await apiClient.testUpstream({
-        protocol: proto,
-        profile_name: health?.profile?.name || undefined,
-      });
-      if (!mountedRef.current) return;
+      const res = await apiClient.testUpstream(
+        {
+          protocol: proto,
+          profile_name: health?.profile?.name || undefined,
+        },
+        controller.signal,
+      );
+      if (!mountedRef.current || controller.signal.aborted || upstreamSeqRef.current[proto] !== seq) return;
       const status: 'passed' | 'failed' = res.ok ? 'passed' : 'failed';
       setUpstreamProbes((prev) => ({ ...prev, [proto]: { status, data: res } }));
       pushToast({
         title: res.ok
           ? res.auth_checked
-            ? `${activeUpstreamLabel}连通与认证通过`
-            : `${activeUpstreamLabel}网络可达`
-          : `${activeUpstreamLabel}连通失败`,
+            ? `${label}连通与认证通过`
+            : `${label}网络可达`
+          : `${label}连通失败`,
         description: res.detail,
         tone: res.ok ? 'ok' : 'error',
       });
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        upstreamSeqRef.current[proto] !== seq ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : '测试上游连通失败';
       setUpstreamProbes((prev) => ({ ...prev, [proto]: { status: 'failed', error: msg } }));
-      pushToast({ title: `${activeUpstreamLabel}连通测试失败`, description: msg, tone: 'error' });
+      pushToast({ title: `${label}连通测试失败`, description: msg, tone: 'error' });
     } finally {
-      if (mountedRef.current) {
-        setUpstreamBusyProto((prev) => (prev === proto ? null : prev));
+      if (upstreamControllersRef.current[proto] === controller) {
+        delete upstreamControllersRef.current[proto];
+      }
+      if (mountedRef.current && upstreamSeqRef.current[proto] === seq) {
+        setUpstreamBusyByProto((prev) => ({ ...prev, [proto]: false }));
       }
     }
   };
 
   const handleTestCompiler = async () => {
+    if (compilerControllerRef.current) {
+      return;
+    }
+    const controller = new AbortController();
+    const seq = ++compilerSeqRef.current;
+    compilerControllerRef.current = controller;
     setCompilerBusy(true);
     try {
-      const res = await apiClient.testCompiler({
-        profile_name: health?.profile?.name || undefined,
-      });
-      if (!mountedRef.current) return;
+      const res = await apiClient.testCompiler(
+        {
+          profile_name: health?.profile?.name || undefined,
+        },
+        controller.signal,
+      );
+      if (!mountedRef.current || controller.signal.aborted || compilerSeqRef.current !== seq) return;
       const status: 'passed' | 'failed' = res.ok ? 'passed' : 'failed';
       setCompilerProbe({ status, data: res });
       pushToast({
@@ -260,12 +309,22 @@ export default function FirstRunOnboarding({
         tone: res.ok ? 'ok' : 'error',
       });
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        compilerSeqRef.current !== seq ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : '探测编译器失败';
       setCompilerProbe({ status: 'failed', error: msg });
       pushToast({ title: '编译器模型探测失败', description: msg, tone: 'error' });
     } finally {
-      if (mountedRef.current) {
+      if (compilerControllerRef.current === controller) {
+        compilerControllerRef.current = null;
+      }
+      if (mountedRef.current && compilerSeqRef.current === seq) {
         setCompilerBusy(false);
       }
     }
@@ -297,7 +356,7 @@ export default function FirstRunOnboarding({
           ? { tone: 'neutral', label: '未探测' }
           : { tone: 'local', label: '可选 · 仅本地无损' };
 
-  const upstreamBusy = upstreamBusyProto === clientMeta.protocol;
+  const upstreamBusy = Boolean(upstreamBusyByProto[clientMeta.protocol]);
 
   return (
     <div

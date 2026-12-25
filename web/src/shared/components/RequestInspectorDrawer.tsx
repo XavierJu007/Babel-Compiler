@@ -233,6 +233,25 @@ function formatAttemptStep(att: ValidationAttempt): { label: string; tone: Statu
 
 function formatAttemptTrail(attempts?: ValidationAttempt[]): string | null {
   if (!Array.isArray(attempts) || attempts.length === 0) return null;
+  const allPlainPassed =
+    attempts.length > 6 &&
+    attempts.every(
+      (att) =>
+        String(att.status || '').toLowerCase() === 'passed' &&
+        String(att.method || '').toLowerCase() !== 'literal_repair',
+    );
+  if (allPlainPassed) {
+    const firstAttempt = attempts[0]?.attempt;
+    const lastAttempt = attempts[attempts.length - 1]?.attempt;
+    const rangeText =
+      typeof firstAttempt === 'number' &&
+      typeof lastAttempt === 'number' &&
+      firstAttempt > 0 &&
+      lastAttempt >= firstAttempt
+        ? `（#${firstAttempt}–#${lastAttempt}）`
+        : '';
+    return `共 ${attempts.length} 次校验全部通过${rangeText}`;
+  }
   return attempts.map((att) => formatAttemptStep(att).label).join(' → ');
 }
 
@@ -406,15 +425,17 @@ function normalizeRoleBucket(rawRole?: string): RoleBucketKey {
   if (!r) return 'other';
   if (r === 'system' || r === 'developer' || r === 'instructions' || r.startsWith('system')) return 'system';
   if (
-    r === 'tool_result' ||
-    r === 'tool_results' ||
-    r === 'tool' ||
-    r.includes('tool_result') ||
-    r.startsWith('tool:')
+    r === 'tools' ||
+    r.startsWith('tool:') ||
+    r.startsWith('tools') ||
+    r.includes('tool_schema') ||
+    r.includes('tool_def')
   ) {
+    return 'tools';
+  }
+  if (r === 'tool_result' || r === 'tool_results' || r === 'tool' || r.includes('tool_result')) {
     return 'tool_result';
   }
-  if (r === 'tools' || r.includes('tool_schema') || r.includes('tool_def') || r.startsWith('tools')) return 'tools';
   if (r === 'history' || r === 'assistant' || r.includes('history')) return 'history';
   if (r === 'user' || r.startsWith('user')) return 'user';
   return 'other';
