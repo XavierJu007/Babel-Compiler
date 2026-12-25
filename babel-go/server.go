@@ -1734,7 +1734,10 @@ func newServerMux() *http.ServeMux {
 				}
 			}
 		}
-		json.NewEncoder(w).Encode(healthPayload)
+	if st := snapshotPrewarmWatcherStatus(); st.Enabled {
+		healthPayload["prewarm_watcher"] = st
+	}
+	json.NewEncoder(w).Encode(healthPayload)
 	})
 
 	mux.HandleFunc("/api/compile/stream", compileStreamHandler)
@@ -1788,6 +1791,7 @@ type serverStartOpts struct {
 	CompressToolResults  *bool
 	DefaultDomains       *string
 	ToolResultKeepRecent *int
+	WatchPrewarm         bool
 }
 
 func startServer(preferredAddr string, autoOpen bool) {
@@ -1965,6 +1969,10 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 	}
 
 	baseCtx, cancelBase := context.WithCancel(context.Background())
+	var stopPrewarmWatcher func()
+	if opts.WatchPrewarm || isWatchPrewarmEnabledByEnv() {
+		stopPrewarmWatcher = startWorkspacePrewarmWatcher(baseCtx, "", strings.TrimSpace(opts.DefaultProfile), 0)
+	}
 	var activeReqWG sync.WaitGroup
 	trackedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		activeReqWG.Add(1)
@@ -2008,6 +2016,9 @@ func startEmbeddedProxyServer(opts serverStartOpts) (string, func(), <-chan erro
 			closeAllOutboundIdleConnections()
 			sharedLocalProbeTransport.CloseIdleConnections()
 			stopCacheFlusher()
+			if stopPrewarmWatcher != nil {
+				stopPrewarmWatcher()
+			}
 			if startedFlushers {
 				stopSavingsFlusher()
 				stopAuditHistoryFlusher()

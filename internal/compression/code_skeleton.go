@@ -103,10 +103,25 @@ func distillCodeToSkeletonMeta(text string, hintPath string) (skeleton string, l
 		return "", "", 0, false
 	}
 
+	// Preserve up to 3 concise leading file/slice header comment lines (e.g. //go:build,
+	// file banner, section markers, pragmas) when the skeletonizer didn't already include them.
+	leadingComments := collectLeadingHeaderComments(stripped, lang, bodyOut)
+	if len(leadingComments) > 0 {
+		if omitted > len(leadingComments) {
+			omitted -= len(leadingComments)
+		} else {
+			omitted = 1
+		}
+	}
+
 	var out strings.Builder
-	out.Grow(len(bodyOut) + len(headerLine) + len(xmlTrailer) + 4)
+	out.Grow(len(bodyOut) + len(headerLine) + len(xmlTrailer) + 128)
 	if headerLine != "" {
 		out.WriteString(headerLine)
+		out.WriteByte('\n')
+	}
+	for _, c := range leadingComments {
+		out.WriteString(c)
 		out.WriteByte('\n')
 	}
 	out.WriteString(bodyOut)
@@ -119,6 +134,33 @@ func distillCodeToSkeletonMeta(text string, hintPath string) (skeleton string, l
 		return "", "", 0, false
 	}
 	return res, lang.label(), omitted, true
+}
+
+func collectLeadingHeaderComments(lines []string, lang codeSkeletonLang, bodyOut string) []string {
+	prefix := "//"
+	if lang == skelLangPython {
+		prefix = "#"
+	}
+	var kept []string
+	for _, raw := range lines {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			if len(kept) > 0 {
+				break
+			}
+			continue
+		}
+		if !strings.HasPrefix(t, prefix) {
+			break
+		}
+		if len(t) <= 160 && !strings.Contains(bodyOut, t) {
+			kept = append(kept, strings.TrimRight(raw, " \t\r"))
+			if len(kept) >= 3 {
+				break
+			}
+		}
+	}
+	return kept
 }
 
 func splitSkeletonLines(text string) []string {

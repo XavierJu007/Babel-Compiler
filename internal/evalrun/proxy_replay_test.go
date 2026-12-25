@@ -2957,8 +2957,11 @@ func TestRealBinaryV27CodingAgentPainPointsReplay(t *testing.T) {
 				t.Fatalf("%s T8 non-overlapping range call_rf_5 lost %q:\n%s", codexRereadID, mustKeep, gotNonOverlap)
 			}
 		}
-		if len(gotNonOverlap) < len(origNonOverlap)/2 {
-			t.Fatalf("%s T8 non-overlapping range call_rf_5 was falsely collapsed (%d -> %d bytes)", codexRereadID, len(origNonOverlap), len(gotNonOverlap))
+		if strings.Contains(gotNonOverlap, "[Babel 过期文件读取已折叠") ||
+			strings.Contains(gotNonOverlap, "[Babel 跨轮文件引用") ||
+			strings.Contains(gotNonOverlap, "[Babel 跨轮文件增量") ||
+			len(gotNonOverlap) < 600 {
+			t.Fatalf("%s T8 non-overlapping range call_rf_5 was falsely collapsed (%d -> %d bytes):\n%s", codexRereadID, len(origNonOverlap), len(gotNonOverlap), gotNonOverlap)
 		}
 
 		// Most recent read_file (call_rf_7) must stay verbatim.

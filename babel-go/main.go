@@ -2280,6 +2280,7 @@ func runCLIServe(args []string, stdout, stderr io.Writer) int {
 	compressTools := fs.Bool("compress-tool-results", true, "compress tool results")
 	proxyDomains := fs.String("proxy-domains", "", "default proxy domains")
 	toolResultKeep := fs.Int("tool-result-keep", 2, "recent tool results to keep")
+	watchPrewarmFlag := fs.Bool("watch-prewarm", false, "watch workspace prompt files and auto-prewarm cache")
 
 	if err := fs.Parse(reordered); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -2401,6 +2402,7 @@ func runCLIServe(args []string, stdout, stderr io.Writer) int {
 			CompressToolResults:  compressToolsPtr,
 			DefaultDomains:       domainsPtr,
 			ToolResultKeepRecent: toolKeepPtr,
+			WatchPrewarm:         *watchPrewarmFlag,
 		},
 		passthrough: *passthroughFlag,
 		preset:      preset,
