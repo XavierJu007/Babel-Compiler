@@ -64,18 +64,19 @@ describe('InsightsView', () => {
     vi.spyOn(apiClient, 'getXRay').mockResolvedValue({
       range: '24h',
       requests_analyzed: 0,
-      avg_context_tokens: 0,
-      token_composition: {
-        system_tokens: 0,
-        mcp_tools_tokens: 0,
-        tool_results_tokens: 0,
-        conversation_tokens: 0,
-        other_tokens: 0,
-        total_tokens: 0,
+      total_tokens: 0,
+      saved_tokens: 0,
+      composition: {
+        system_prompt: 0,
+        tool_schemas: 0,
+        file_reads: 0,
+        shell_logs: 0,
+        conversation: 0,
       },
-      zombie_mcp_servers: [],
-      file_reread_hotspots: [],
-      top_bloat_recommendations: [],
+      mcp_servers: [],
+      file_hotspots: [],
+      recommendations: [],
+      updated_at: '2026-12-25T10:00:00Z',
     });
   });
 
