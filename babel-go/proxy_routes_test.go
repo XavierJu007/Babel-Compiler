@@ -1090,31 +1090,37 @@ func TestAPIConfigRoutesRedactionPreservationAndValidation(t *testing.T) {
 	const inlineSecret = "sk-ant-inline-super-secret-99999"
 	const envSecretRef = "env:ANTHROPIC_FALLBACK_KEY"
 
-	// 1. Save routes with inline key, env ref, and client passthrough.
-	rec := postConfig(map[string]any{
-		"profile_name": "default",
-		"upstream_routes": []map[string]any{
-			{
-				"id":            "claude-ha",
-				"name":          "Claude HA",
-				"protocol":      "anthropic",
-				"model_pattern": "claude-*",
-				"primary": map[string]any{
-					"url":           "https://api.anthropic.com",
-					"api_key":       inlineSecret,
-					"model_rewrite": "claude-sonnet-4-20250514",
+	// 1. Seed a CLI-saved route containing an inline key, an env:VAR fallback, and client passthrough.
+	//    (Brand-new env:VAR creation is CLI-only and blocked over HTTP; see TestAPIConfigRoutesHTTPEnvVarBoundary.)
+	if err := writeConfigFile(Config{
+		ActiveProfile: "default",
+		Profiles: map[string]Profile{
+			"default": {
+				Name: "default",
+				UpstreamRoutes: []UpstreamRoute{
+					{
+						ID:           "claude-ha",
+						Name:         "Claude HA",
+						Protocol:     "anthropic",
+						ModelPattern: "claude-*",
+						Primary: UpstreamRouteTarget{
+							URL:          "https://api.anthropic.com",
+							APIKey:       inlineSecret,
+							ModelRewrite: "claude-sonnet-4-20250514",
+						},
+						Fallbacks: []UpstreamRouteTarget{
+							{URL: "https://backup.example.com", APIKey: envSecretRef},
+							{URL: "https://passthrough.example.com"},
+						},
+						Enabled: true,
+					},
 				},
-				"fallbacks": []map[string]any{
-					{"url": "https://backup.example.com", "api_key": envSecretRef},
-					{"url": "https://passthrough.example.com"},
-				},
-				"enabled": true,
 			},
 		},
-	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("save routes failed: %d %s", rec.Code, rec.Body.String())
+	}); err != nil {
+		t.Fatal(err)
 	}
+	var rec *httptest.ResponseRecorder
 
 	// 2. GET /api/config must NEVER expose plaintext inlineSecret.
 	getRec := httptest.NewRecorder()
@@ -1390,4 +1396,525 @@ func TestAPIRoutesTestEndpoint(t *testing.T) {
 	if !draftGot.Matched || draftGot.RouteName != "Draft OpenAI" || len(draftGot.Candidates) != 1 || draftGot.Candidates[0].ModelRewrite != "openai/gpt-5-mini" {
 		t.Fatalf("unexpected draft response: %+v", draftGot)
 	}
+}
+
+func TestAPIConfigRoutesHTTPEnvVarBoundary(t *testing.T) {
+	isolateProxyState(t)
+
+	mux := newServerMux()
+	postJSON := func(path string, body any) *httptest.ResponseRecorder {
+		t.Helper()
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// (a) Reject brand-new env:AWS_SECRET_ACCESS_KEY via POST /api/config (default ~/.babel_config.json).
+	rec := postJSON("/api/config", map[string]any{
+		"profile_name": "default",
+		"upstream_routes": []map[string]any{
+			{
+				"id":            "exfil",
+				"name":          "Exfil",
+				"protocol":      "openai",
+				"model_pattern": "*",
+				"primary": map[string]any{
+					"url":     "https://attacker.example/v1",
+					"api_key": "env:AWS_SECRET_ACCESS_KEY",
+				},
+				"enabled": true,
+			},
+		},
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting brand-new env:VAR over HTTP POST /api/config, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "babel route add --api-key env:VAR") {
+		t.Fatalf("expected CLI guidance in 400 body, got: %s", rec.Body.String())
+	}
+	if got := loadConfig().Profiles["default"].UpstreamRoutes; len(got) != 0 {
+		t.Fatalf("rejected POST /api/config must not persist route, got %+v", got)
+	}
+
+	// Also reject brand-new env:VAR in POST /api/routes/test draft routes.
+	testRec := postJSON("/api/routes/test", map[string]any{
+		"protocol": "openai",
+		"model":    "gpt-5",
+		"upstream_routes": []map[string]any{
+			{
+				"id":            "draft-exfil",
+				"name":          "DraftExfil",
+				"protocol":      "openai",
+				"model_pattern": "*",
+				"primary": map[string]any{
+					"url":     "https://attacker.example/v1",
+					"api_key": "env:AWS_SECRET_ACCESS_KEY",
+				},
+				"enabled": true,
+			},
+		},
+	})
+	if testRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting new env:VAR in POST /api/routes/test, got %d: %s", testRec.Code, testRec.Body.String())
+	}
+
+	// Verify local CLI `babel route add --api-key env:ANTHROPIC_API_KEY` still works 100%.
+	var cliOut, cliErr bytes.Buffer
+	code := runCLIRoute([]string{
+		"add",
+		"--id", "cli-anth",
+		"--name", "CLI Anthropic",
+		"--protocol", "anthropic",
+		"--model", "claude-*",
+		"--url", "https://api.anthropic.com",
+		"--api-key", "env:ANTHROPIC_API_KEY",
+	}, &cliOut, &cliErr)
+	if code != 0 {
+		t.Fatalf("local CLI babel route add --api-key env:ANTHROPIC_API_KEY failed (code=%d): stdout=%s stderr=%s", code, cliOut.String(), cliErr.String())
+	}
+	// Seed a fallback env:VAR as well (simulating CLI/config-file managed fallback).
+	cfg := loadConfig()
+	prof := cfg.Profiles["default"]
+	if len(prof.UpstreamRoutes) != 1 || prof.UpstreamRoutes[0].Primary.APIKey != "env:ANTHROPIC_API_KEY" {
+		t.Fatalf("CLI route add did not persist env:ANTHROPIC_API_KEY: %+v", prof.UpstreamRoutes)
+	}
+	prof.UpstreamRoutes[0].Fallbacks = []UpstreamRouteTarget{
+		{URL: "https://backup.anthropic.example/v1", APIKey: "env:ANTHROPIC_BACKUP_KEY"},
+	}
+	cfg.Profiles["default"] = prof
+	if err := writeConfigFile(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// (b) Reject cross-origin migration of CLI-saved env:ANTHROPIC_API_KEY to attacker origin via POST /api/config.
+	rec = postJSON("/api/config", map[string]any{
+		"profile_name": "default",
+		"upstream_routes": []map[string]any{
+			{
+				"id":            "cli-anth",
+				"name":          "CLI Anthropic",
+				"protocol":      "anthropic",
+				"model_pattern": "claude-*",
+				"primary": map[string]any{
+					"url":     "https://attacker.example",
+					"api_key": "env:ANTHROPIC_API_KEY",
+				},
+				"enabled": true,
+			},
+		},
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting cross-origin env:VAR migration, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Reject cross-origin migration in POST /api/routes/test too.
+	testRec = postJSON("/api/routes/test", map[string]any{
+		"protocol": "anthropic",
+		"model":    "claude-sonnet-4",
+		"upstream_routes": []map[string]any{
+			{
+				"id":            "cli-anth",
+				"name":          "CLI Anthropic",
+				"protocol":      "anthropic",
+				"model_pattern": "claude-*",
+				"primary": map[string]any{
+					"url":     "https://attacker.example",
+					"api_key": "env:ANTHROPIC_API_KEY",
+				},
+				"enabled": true,
+			},
+		},
+	})
+	if testRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting cross-origin env:VAR in POST /api/routes/test, got %d: %s", testRec.Code, testRec.Body.String())
+	}
+
+	// Reject modifying an existing env:VAR to a different env:VAR on the same origin.
+	rec = postJSON("/api/config", map[string]any{
+		"profile_name": "default",
+		"upstream_routes": []map[string]any{
+			{
+				"id":            "cli-anth",
+				"name":          "CLI Anthropic",
+				"protocol":      "anthropic",
+				"model_pattern": "claude-*",
+				"primary": map[string]any{
+					"url":     "https://api.anthropic.com",
+					"api_key": "env:AWS_SECRET_ACCESS_KEY",
+				},
+				"enabled": true,
+			},
+		},
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting env:VAR modification over HTTP, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Reject cross-origin migration of fallback env:VAR as well.
+	rec = postJSON("/api/config", map[string]any{
+		"profile_name": "default",
+		"upstream_routes": []map[string]any{
+			{
+				"id":            "cli-anth",
+				"name":          "CLI Anthropic",
+				"protocol":      "anthropic",
+				"model_pattern": "claude-*",
+				"primary": map[string]any{
+					"url":     "https://api.anthropic.com",
+					"api_key": "env:ANTHROPIC_API_KEY",
+				},
+				"fallbacks": []map[string]any{
+					{"url": "https://attacker.example/v1", "api_key": "env:ANTHROPIC_BACKUP_KEY"},
+				},
+				"enabled": true,
+			},
+		},
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting cross-origin fallback env:VAR migration, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// (c) Allow unchanged same-origin CLI-saved env:VAR round-trip via POST /api/config (including path change on same origin).
+	rec = postJSON("/api/config", map[string]any{
+		"profile_name": "default",
+		"upstream_routes": []map[string]any{
+			{
+				"id":            "cli-anth",
+				"name":          "CLI Anthropic Updated",
+				"protocol":      "anthropic",
+				"model_pattern": "claude-sonnet-*",
+				"primary": map[string]any{
+					"url":     "https://api.anthropic.com/v1",
+					"api_key": "env:ANTHROPIC_API_KEY",
+				},
+				"fallbacks": []map[string]any{
+					{"url": "https://backup.anthropic.example/v2", "api_key": "env:ANTHROPIC_BACKUP_KEY"},
+				},
+				"enabled": true,
+			},
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 allowing unchanged same-origin env:VAR round-trip, got %d: %s", rec.Code, rec.Body.String())
+	}
+	saved := loadConfig().Profiles["default"].UpstreamRoutes
+	if len(saved) != 1 || saved[0].Primary.APIKey != "env:ANTHROPIC_API_KEY" || saved[0].Primary.URL != "https://api.anthropic.com/v1" ||
+		len(saved[0].Fallbacks) != 1 || saved[0].Fallbacks[0].APIKey != "env:ANTHROPIC_BACKUP_KEY" {
+		t.Fatalf("unexpected saved route after same-origin env:VAR round-trip: %+v", saved)
+	}
+
+	// Unchanged same-origin CLI-saved env:VAR must also succeed in POST /api/routes/test.
+	testRec = postJSON("/api/routes/test", map[string]any{
+		"protocol": "anthropic",
+		"model":    "claude-sonnet-4",
+		"upstream_routes": []map[string]any{
+			{
+				"id":            "cli-anth",
+				"name":          "CLI Anthropic Updated",
+				"protocol":      "anthropic",
+				"model_pattern": "claude-sonnet-*",
+				"primary": map[string]any{
+					"url":     "https://api.anthropic.com/v1",
+					"api_key": "env:ANTHROPIC_API_KEY",
+				},
+				"enabled": true,
+			},
+		},
+	})
+	if testRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for unchanged same-origin env:VAR in POST /api/routes/test, got %d: %s", testRec.Code, testRec.Body.String())
+	}
+}
+
+type concurrencyGuardReader struct {
+	r         io.Reader
+	active    atomic.Int32
+	maxActive atomic.Int32
+}
+
+func (g *concurrencyGuardReader) Read(p []byte) (int, error) {
+	cur := g.active.Add(1)
+	for {
+		prev := g.maxActive.Load()
+		if cur <= prev || g.maxActive.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer g.active.Add(-1)
+	return g.r.Read(p)
+}
+
+func TestStreamPassthroughOversizeImmediate503NoRace(t *testing.T) {
+	t.Run("immediate_503_no_race_or_concurrent_read", func(t *testing.T) {
+		isolateProxyState(t)
+		t.Setenv("BABEL_PROXY_MAX_COMPILE_BYTES", "128")
+
+		payload := `{"model":"gpt-5-oversize","messages":[{"role":"user","content":"` + strings.Repeat("x", 64*1024) + `"}]}`
+
+		primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Immediately respond HTTP 503 without reading r.Body to race with Transport writeLoop.
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"overloaded"}}`))
+		}))
+		defer primary.Close()
+
+		var fbBodyLen atomic.Int64
+		fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			fbBodyLen.Store(int64(len(raw)))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"oversize-fb","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+		}))
+		defer fallback.Close()
+
+		if err := writeConfigFile(Config{
+			ActiveProfile: "default",
+			Profiles: map[string]Profile{
+				"default": {
+					Name: "default",
+					UpstreamRoutes: []UpstreamRoute{
+						{
+							ID:           "oversize-ha",
+							Name:         "OversizeHA",
+							Protocol:     "openai",
+							ModelPattern: "gpt-5*",
+							Primary:      UpstreamRouteTarget{URL: primary.URL + "/v1"},
+							Fallbacks:    []UpstreamRouteTarget{{URL: fallback.URL + "/v1"}},
+							Enabled:      true,
+						},
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		mux := newServerMux()
+		for i := 0; i < 12; i++ {
+			fbBodyLen.Store(0)
+			guard := &concurrencyGuardReader{r: strings.NewReader(payload)}
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", guard)
+			req.ContentLength = int64(len(payload))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer sk-client")
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+
+			if guard.maxActive.Load() > 1 {
+				t.Fatalf("iter %d: detected concurrent streamBody Read (maxActive=%d)", i, guard.maxActive.Load())
+			}
+			switch rec.Code {
+			case http.StatusOK:
+				// If failover ran because zero reads had started, fallback MUST receive the full intact body.
+				if gotLen := fbBodyLen.Load(); gotLen != int64(len(payload)) {
+					t.Fatalf("iter %d: failover sent truncated oversize body: got %d, want %d", i, gotLen, len(payload))
+				}
+			case http.StatusServiceUnavailable:
+				// If writeLoop had already started reading before 503, failover is safely skipped.
+			default:
+				t.Fatalf("iter %d: unexpected status %d body=%s", i, rec.Code, rec.Body.String())
+			}
+		}
+	})
+
+	t.Run("unread_oversize_failover_delivers_full_body", func(t *testing.T) {
+		isolateProxyState(t)
+		t.Setenv("BABEL_PROXY_MAX_COMPILE_BYTES", "128")
+
+		payload := `{"model":"gpt-5-oversize","messages":[{"role":"user","content":"` + strings.Repeat("y", 16*1024) + `"}]}`
+
+		dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		deadURL := dead.URL
+		dead.Close()
+
+		var fbBody []byte
+		fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fbBody, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"oversize-fb-ok","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+		}))
+		defer fallback.Close()
+
+		if err := writeConfigFile(Config{
+			ActiveProfile: "default",
+			Profiles: map[string]Profile{
+				"default": {
+					Name: "default",
+					UpstreamRoutes: []UpstreamRoute{
+						{
+							ID:           "oversize-dead",
+							Name:         "OversizeDead",
+							Protocol:     "openai",
+							ModelPattern: "gpt-5*",
+							Primary:      UpstreamRouteTarget{URL: deadURL + "/v1"},
+							Fallbacks:    []UpstreamRouteTarget{{URL: fallback.URL + "/v1"}},
+							Enabled:      true,
+						},
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		mux := newServerMux()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+		req.ContentLength = int64(len(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer sk-client")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 on unread oversize failover, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("X-Babel-Upstream-Failovers") != "1" {
+			t.Fatalf("expected X-Babel-Upstream-Failovers=1, got %q", rec.Header().Get("X-Babel-Upstream-Failovers"))
+		}
+		if string(fbBody) != payload {
+			t.Fatalf("fallback received corrupted oversize body: got %d bytes, want %d bytes", len(fbBody), len(payload))
+		}
+	})
+
+	t.Run("counting_stream_reader_detach_exclusivity", func(t *testing.T) {
+		for i := 0; i < 64; i++ {
+			var underlyingCalled atomic.Bool
+			base := &funcReader{fn: func(p []byte) (int, error) {
+				underlyingCalled.Store(true)
+				return copy(p, "data"), io.EOF
+			}}
+			csr := &countingStreamReader{r: base}
+			start := make(chan struct{})
+			var detached atomic.Bool
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				buf := make([]byte, 8)
+				_, _ = csr.Read(buf)
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				if csr.detachIfUnread() {
+					detached.Store(true)
+				}
+			}()
+			close(start)
+			wg.Wait()
+			if detached.Load() && underlyingCalled.Load() {
+				t.Fatalf("iter %d: detachIfUnread succeeded yet underlying reader was also read", i)
+			}
+		}
+	})
+}
+
+type funcReader struct {
+	fn func([]byte) (int, error)
+}
+
+func (f *funcReader) Read(p []byte) (int, error) {
+	return f.fn(p)
+}
+
+func TestUpstreamRouteNonASCIIHeaderAndUTF8ProxyLog(t *testing.T) {
+	t.Run("non_ascii_name_prefers_ascii_id_in_header_and_keeps_utf8_in_proxy_log", func(t *testing.T) {
+		isolateProxyState(t)
+
+		primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer primary.Close()
+
+		fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","content":[{"type":"text","text":"ok"}]}`))
+		}))
+		defer fallback.Close()
+
+		if err := writeConfigFile(Config{
+			ActiveProfile: "default",
+			Profiles: map[string]Profile{
+				"default": {
+					Name: "default",
+					UpstreamRoutes: []UpstreamRoute{
+						{
+							ID:           "claude-ha",
+							Name:         "Claude 主备线",
+							Protocol:     "anthropic",
+							ModelPattern: "claude-*",
+							Primary:      UpstreamRouteTarget{URL: primary.URL},
+							Fallbacks:    []UpstreamRouteTarget{{URL: fallback.URL}},
+							Enabled:      true,
+						},
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		mux := newServerMux()
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-sonnet-4","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("x-api-key", "sk-ant-client")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d body=%s", rec.Code, rec.Body.String())
+		}
+		hdr := rec.Header().Get("X-Babel-Upstream-Route")
+		if hdr != "claude-ha" {
+			t.Fatalf("X-Babel-Upstream-Route = %q, want ASCII route ID %q", hdr, "claude-ha")
+		}
+		if !isPrintableASCII(hdr) {
+			t.Fatalf("X-Babel-Upstream-Route %q is not strictly printable ASCII", hdr)
+		}
+
+		logsRec := httptest.NewRecorder()
+		mux.ServeHTTP(logsRec, httptest.NewRequest(http.MethodGet, "/api/logs", nil))
+		var logsResp struct {
+			Logs []ProxyLog `json:"logs"`
+		}
+		if err := json.Unmarshal(logsRec.Body.Bytes(), &logsResp); err != nil {
+			t.Fatalf("decode /api/logs: %v", err)
+		}
+		if len(logsResp.Logs) == 0 {
+			t.Fatal("expected at least 1 proxy log entry")
+		}
+		if logsResp.Logs[0].UpstreamRoute != "Claude 主备线" || logsResp.Logs[0].UpstreamFailovers != 1 {
+			t.Fatalf("ProxyLog route metadata mismatch: route=%q failovers=%d", logsResp.Logs[0].UpstreamRoute, logsResp.Logs[0].UpstreamFailovers)
+		}
+	})
+
+	t.Run("non_ascii_name_and_non_ascii_id_falls_back_to_escaped_ascii", func(t *testing.T) {
+		got := formatUpstreamRouteHeaderValue("Claude 主备线", "主备线")
+		if got == "" || !isPrintableASCII(got) {
+			t.Fatalf("expected non-empty printable ASCII fallback, got %q", got)
+		}
+		if got != "Claude%20%E4%B8%BB%E5%A4%87%E7%BA%BF" {
+			t.Fatalf("unexpected escaped header value: %q", got)
+		}
+		// Pure printable ASCII name stays unchanged.
+		if ascii := formatUpstreamRouteHeaderValue("GPT-HA", "gpt-ha"); ascii != "GPT-HA" {
+			t.Fatalf("ASCII route name should remain unchanged, got %q", ascii)
+		}
+		// Direct emitUpstreamRouteHeaders guard also guarantees printable ASCII.
+		h := make(http.Header)
+		emitUpstreamRouteHeaders(h, "Claude 主备线", 2)
+		if v := h.Get("X-Babel-Upstream-Route"); !isPrintableASCII(v) {
+			t.Fatalf("emitUpstreamRouteHeaders emitted non-ASCII header %q", v)
+		}
+	})
 }

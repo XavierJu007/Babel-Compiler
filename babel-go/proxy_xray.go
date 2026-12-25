@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/XavierJu007/Babel-Compiler/internal/telemetry"
 )
@@ -191,6 +192,7 @@ func newXRayPayloadScanner() *xrayPayloadScanner {
 }
 
 func (s *xrayPayloadScanner) getServer(server string) *xrayServerScanAcc {
+	server = redactXRayText(server)
 	if server == "" {
 		server = "builtin"
 	}
@@ -204,11 +206,12 @@ func (s *xrayPayloadScanner) getServer(server string) *xrayServerScanAcc {
 
 func (s *xrayPayloadScanner) recordDefinedTool(server, toolName string, tokens int64) {
 	acc := s.getServer(server)
-	if toolName != "" {
+	cleanTool := redactXRayText(toolName)
+	if cleanTool != "" {
 		if acc.definedNames == nil {
 			acc.definedNames = make(map[string]struct{}, 8)
 		}
-		acc.definedNames[toolName] = struct{}{}
+		acc.definedNames[cleanTool] = struct{}{}
 	} else {
 		acc.definedCount++
 	}
@@ -217,10 +220,11 @@ func (s *xrayPayloadScanner) recordDefinedTool(server, toolName string, tokens i
 }
 
 func (s *xrayPayloadScanner) recordCalledTool(callID, serverOverride, toolName string, rawArgs any) string {
-	cleanName := strings.TrimSpace(toolName)
-	server := strings.TrimSpace(serverOverride)
+	rawTrimmedName := strings.TrimSpace(toolName)
+	cleanName := redactXRayText(rawTrimmedName)
+	server := redactXRayText(serverOverride)
 	if server == "" {
-		server = classifyXRayToolServer(cleanName)
+		server = classifyXRayToolServer(rawTrimmedName)
 	}
 	if cleanName != "" || serverOverride != "" {
 		acc := s.getServer(server)
@@ -232,14 +236,14 @@ func (s *xrayPayloadScanner) recordCalledTool(callID, serverOverride, toolName s
 			acc.calledNames[cleanName] = struct{}{}
 		}
 	}
-	if callID != "" && cleanName != "" {
+	if callID != "" && rawTrimmedName != "" {
 		if s.callIDToTool == nil {
 			s.callIDToTool = make(map[string]string, 16)
 		}
-		s.callIDToTool[callID] = cleanName
+		s.callIDToTool[callID] = rawTrimmedName
 	}
 	var sanitizedPath string
-	if isFileReadToolName(cleanName) && rawArgs != nil {
+	if isFileReadToolName(rawTrimmedName) && rawArgs != nil {
 		if rawPath := extractXRayFilePathFromArgs(rawArgs); rawPath != "" {
 			sanitizedPath = sanitizeXRayFilePath(rawPath, s.homeDir)
 		}
@@ -250,8 +254,8 @@ func (s *xrayPayloadScanner) recordCalledTool(callID, serverOverride, toolName s
 				}
 				s.callIDToFilePath[callID] = sanitizedPath
 			}
-		} else if cleanName != "" {
-			key := strings.ToLower(cleanName)
+		} else if rawTrimmedName != "" {
+			key := strings.ToLower(rawTrimmedName)
 			if s.fifoFilePaths == nil {
 				s.fifoFilePaths = make(map[string][]string, 4)
 			}
@@ -430,7 +434,7 @@ func buildProxyXRayEventWithPrecomputedTools(protocol, model string, payload map
 	return telemetry.XRayEvent{
 		Timestamp:       now.UTC(),
 		Protocol:        proto,
-		Model:           strings.TrimSpace(model),
+		Model:           redactXRayText(model),
 		TotalTokens:     finalTotal,
 		SavedTokens:     finalSaved,
 		Composition:     comp,
@@ -449,14 +453,23 @@ func normalizeXRayProtocol(protocol string, payload map[string]any) string {
 	case "gemini", "google":
 		return "gemini"
 	case "openai", "chat":
+		if payload != nil {
+			if _, hasInput := payload["input"]; hasInput {
+				if _, hasMessages := payload["messages"]; !hasMessages {
+					return "responses"
+				}
+			}
+		}
 		return "openai"
 	}
 	if payload != nil {
 		if _, ok := payload["contents"]; ok {
 			return "gemini"
 		}
-		if _, ok := payload["input"]; ok {
-			return "responses"
+		if _, hasInput := payload["input"]; hasInput {
+			if _, hasMessages := payload["messages"]; !hasMessages {
+				return "responses"
+			}
 		}
 		if _, ok := payload["system"]; ok {
 			return "anthropic"
@@ -808,15 +821,15 @@ func classifyXRayToolServer(toolName string) string {
 	if strings.HasPrefix(lower, "mcp__") {
 		rest := name[5:]
 		if idx := strings.Index(rest, "__"); idx > 0 {
-			return "mcp__" + rest[:idx]
+			return "mcp__" + redactXRayText(rest[:idx])
 		}
 		if rest != "" {
-			return "mcp__" + rest
+			return "mcp__" + redactXRayText(rest)
 		}
 		return "builtin"
 	}
 	if dot := strings.IndexByte(name, '.'); dot > 0 && dot < len(name)-1 {
-		return name[:dot]
+		return redactXRayText(name[:dot])
 	}
 	return "builtin"
 }
@@ -827,9 +840,9 @@ func normalizeMCPServerLabel(label string) string {
 		return "builtin"
 	}
 	if strings.HasPrefix(strings.ToLower(clean), "mcp__") {
-		return clean
+		return "mcp__" + redactXRayText(clean[5:])
 	}
-	return "mcp__" + clean
+	return "mcp__" + redactXRayText(clean)
 }
 
 func isShellToolName(name string) bool {
@@ -888,8 +901,223 @@ func extractXRayFilePathFromArgs(rawArgs any) string {
 	return ""
 }
 
-// sanitizeXRayFilePath removes usernames, home directory prefixes, and deep host prefixes so
-// zero personal identifiers or OS path secrets leak into X-Ray telemetry or snapshots.
+// redactXRayText scrubs credentials (API keys, tokens, URL userinfo/query secrets)
+// from X-Ray telemetry labels before recording into XRayEvent / snapshots.
+// It also checks "__"-delimited segments (such as mcp__<server>__<tool>) because
+// '_' is a regex word character and would otherwise suppress \b secret boundaries.
+func redactXRayText(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return ""
+	}
+	res := redactSecrets(redactURLQuerySecretFast(trimmed))
+	if !strings.Contains(res, "__") {
+		return res
+	}
+	var b strings.Builder
+	changed := false
+	rest := res
+	for {
+		idx := strings.Index(rest, "__")
+		var seg string
+		if idx < 0 {
+			seg = rest
+		} else {
+			seg = rest[:idx]
+		}
+		redSeg := redactSecrets(redactURLQuerySecretFast(seg))
+		if redSeg != seg && !changed {
+			b.Grow(len(res))
+			b.WriteString(res[:len(res)-len(rest)])
+			changed = true
+		}
+		if changed {
+			b.WriteString(redSeg)
+			if idx >= 0 {
+				b.WriteString("__")
+			}
+		}
+		if idx < 0 {
+			break
+		}
+		rest = rest[idx+2:]
+	}
+	if changed {
+		return b.String()
+	}
+	return res
+}
+
+func isASCIILetter(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isValidURLScheme(scheme string) bool {
+	if len(scheme) == 0 {
+		return false
+	}
+	for i := 0; i < len(scheme); i++ {
+		c := scheme[i]
+		if i == 0 {
+			if !isASCIILetter(c) {
+				return false
+			}
+			continue
+		}
+		if !isASCIILetter(c) && (c < '0' || c > '9') && c != '+' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// stripURLSchemeAuthority removes ANY <scheme>://[userinfo@]host[:port] authority
+// (including file://localhost, https://user:pass@host/...) and leaves only the
+// path component so credentials and hosts never leak into X-Ray file paths.
+func stripURLSchemeAuthority(s string) (string, bool) {
+	stripped := false
+	for iter := 0; iter < 4; iter++ {
+		idx := strings.Index(s, "://")
+		if idx <= 0 || !isValidURLScheme(s[:idx]) {
+			break
+		}
+		scheme := strings.ToLower(s[:idx])
+		rest := s[idx+3:]
+		stripped = true
+		if rest == "" {
+			return "", true
+		}
+		// file:///path/to/file has an empty authority and starts directly with '/'.
+		if rest[0] == '/' {
+			s = rest
+			continue
+		}
+		// Windows file://C:/path/to/file (drive letter immediately after file://).
+		if scheme == "file" && len(rest) >= 3 && isASCIILetter(rest[0]) && rest[1] == ':' && rest[2] == '/' {
+			s = rest
+			continue
+		}
+		slashIdx := strings.IndexByte(rest, '/')
+		if slashIdx < 0 {
+			return "", true
+		}
+		s = rest[slashIdx:]
+	}
+	return s, stripped
+}
+
+func collapseConsecutiveSlashes(s string) string {
+	if !strings.Contains(s, "//") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	prevSlash := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '/' {
+			if prevSlash {
+				continue
+			}
+			prevSlash = true
+		} else {
+			prevSlash = false
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func canonicalizeXRayPathParts(slashPath string) []string {
+	rawParts := strings.Split(slashPath, "/")
+	parts := make([]string, 0, len(rawParts))
+	for _, p := range rawParts {
+		p = strings.TrimSpace(p)
+		if p == "" || p == "." {
+			continue
+		}
+		if len(p) == 2 && unicode.IsLetter(rune(p[0])) && p[1] == ':' {
+			continue
+		}
+		if p == ".." {
+			if len(parts) > 0 {
+				parts = parts[:len(parts)-1]
+			}
+			continue
+		}
+		parts = append(parts, p)
+	}
+	return parts
+}
+
+func stripOSMountPrefixes(parts []string) []string {
+	for len(parts) > 0 {
+		switch {
+		case len(parts) >= 3 &&
+			strings.EqualFold(parts[0], "system") &&
+			strings.EqualFold(parts[1], "volumes") &&
+			strings.EqualFold(parts[2], "data"):
+			parts = parts[3:]
+		case strings.EqualFold(parts[0], "private"):
+			parts = parts[1:]
+		case len(parts) >= 3 &&
+			strings.EqualFold(parts[0], "mnt") &&
+			len(parts[1]) == 1 && isASCIILetter(parts[1][0]) &&
+			(strings.EqualFold(parts[2], "users") || strings.EqualFold(parts[2], "home")):
+			parts = parts[2:]
+		case len(parts) >= 3 &&
+			strings.EqualFold(parts[0], "volumes") &&
+			(strings.EqualFold(parts[2], "users") || strings.EqualFold(parts[2], "home")):
+			parts = parts[2:]
+		default:
+			return parts
+		}
+	}
+	return parts
+}
+
+func hasPathPrefixParts(parts, prefix []string) bool {
+	if len(prefix) == 0 || len(parts) < len(prefix) {
+		return false
+	}
+	for i := range prefix {
+		if parts[i] != prefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func stripAnyUserHomePrefixParts(parts []string) ([]string, bool) {
+	if len(parts) == 0 {
+		return nil, false
+	}
+	if strings.EqualFold(parts[0], "users") || strings.EqualFold(parts[0], "home") {
+		if len(parts) >= 2 {
+			return parts[2:], true
+		}
+		return nil, true
+	}
+	if strings.EqualFold(parts[0], "root") {
+		return parts[1:], true
+	}
+	return nil, false
+}
+
+func truncateUTF8SuffixBytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
+}
+
+// sanitizeXRayFilePath removes URL authorities/userinfo, usernames, home directory prefixes,
+// macOS APFS/private prefixes, deep host prefixes, and API key patterns so zero personal
+// identifiers, credentials, or OS path secrets leak into X-Ray telemetry or snapshots.
 func sanitizeXRayFilePath(raw, homeDir string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -912,50 +1140,50 @@ func sanitizeXRayFilePath(raw, homeDir string) string {
 	if s == "" {
 		return ""
 	}
-	// Strip any URL scheme/userinfo if passed accidentally.
-	if strings.HasPrefix(strings.ToLower(s), "file://") {
-		s = s[len("file://"):]
+
+	// 1. Strip ANY <scheme>://[userinfo@]host authority before path extraction.
+	var hadScheme bool
+	s, hadScheme = stripURLSchemeAuthority(s)
+	if s == "" {
+		return ""
+	}
+
+	// 2. Collapse repeated slashes (e.g. "//Users/alice/notes.md" -> "/Users/alice/notes.md").
+	s = collapseConsecutiveSlashes(s)
+
+	// 3. Canonicalize path segments (drop empty/dot/drive segments, resolve "..").
+	isAbs := hadScheme || strings.HasPrefix(s, "/") || (len(s) >= 2 && unicode.IsLetter(rune(s[0])) && s[1] == ':')
+	parts := canonicalizeXRayPathParts(s)
+	if len(parts) == 0 {
+		return ""
 	}
 
 	fromHome := false
-	// 1. Strip exact runtime home directory prefix if present.
-	if normHome := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(homeDir), "\\", "/"), "/"); normHome != "" {
-		if strings.HasPrefix(s, normHome+"/") {
-			s = s[len(normHome)+1:]
-			fromHome = true
-		}
+	if !isAbs && parts[0] == "~" {
+		fromHome = true
+		parts = parts[1:]
 	}
 
-	// 2. Strip standard Unix/macOS/Windows home prefixes even for other usernames (/Users/<user>/..., /home/<user>/..., C:/Users/<user>/...).
-	if !fromHome {
-		if rest, ok := stripAnyUserHomePrefix(s); ok {
-			s = rest
-			fromHome = true
-		} else if strings.HasPrefix(s, "~/") {
-			s = s[2:]
-			fromHome = true
-		}
-	}
-
-	// 3. Split and drop empty/dot segments (and neutralize any ".." traversal).
-	isAbs := strings.HasPrefix(s, "/") || (len(s) >= 2 && unicode.IsLetter(rune(s[0])) && s[1] == ':')
-	rawParts := strings.Split(s, "/")
-	parts := make([]string, 0, len(rawParts))
-	for _, p := range rawParts {
-		p = strings.TrimSpace(p)
-		if p == "" || p == "." {
-			continue
-		}
-		if len(p) == 2 && unicode.IsLetter(rune(p[0])) && p[1] == ':' {
-			continue
-		}
-		if p == ".." {
-			if len(parts) > 0 {
-				parts = parts[:len(parts)-1]
+	// 4. For absolute paths, strip macOS APFS (/System/Volumes/Data) & /private prefixes
+	//    BEFORE matching runtime homeDir or stripping users/<user>/ & home/<user>/.
+	if isAbs {
+		parts = stripOSMountPrefixes(parts)
+		if !fromHome {
+			normHome := collapseConsecutiveSlashes(strings.ReplaceAll(strings.TrimSpace(homeDir), "\\", "/"))
+			if normHome != "" {
+				homeParts := stripOSMountPrefixes(canonicalizeXRayPathParts(normHome))
+				if hasPathPrefixParts(parts, homeParts) {
+					parts = parts[len(homeParts):]
+					fromHome = true
+				}
 			}
-			continue
 		}
-		parts = append(parts, p)
+		if !fromHome {
+			if rest, ok := stripAnyUserHomePrefixParts(parts); ok {
+				parts = rest
+				fromHome = true
+			}
+		}
 	}
 	if len(parts) == 0 {
 		return ""
@@ -980,32 +1208,9 @@ func sanitizeXRayFilePath(raw, homeDir string) string {
 		}
 		out = strings.Join(parts, "/")
 	}
-	if len(out) > 160 {
-		out = out[len(out)-160:]
-	}
+	out = redactXRayText(out)
+	out = truncateUTF8SuffixBytes(out, 160)
 	return out
-}
-
-func stripAnyUserHomePrefix(slashPath string) (string, bool) {
-	p := slashPath
-	// Windows drive letter: C:/Users/<name>/...
-	if len(p) >= 3 && unicode.IsLetter(rune(p[0])) && p[1] == ':' && p[2] == '/' {
-		p = p[2:]
-	}
-	lower := strings.ToLower(p)
-	for _, prefix := range []string{"/users/", "/home/"} {
-		if strings.HasPrefix(lower, prefix) {
-			afterPrefix := p[len(prefix):]
-			if slashIdx := strings.IndexByte(afterPrefix, '/'); slashIdx > 0 && slashIdx < len(afterPrefix)-1 {
-				return afterPrefix[slashIdx+1:], true
-			}
-			return "", true
-		}
-	}
-	if strings.HasPrefix(lower, "/root/") && len(p) > len("/root/") {
-		return p[len("/root/"):], true
-	}
-	return "", false
 }
 
 func estimateAnyJSONBytes(v any, depth int) int64 {

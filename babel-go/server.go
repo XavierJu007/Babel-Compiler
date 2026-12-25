@@ -773,7 +773,7 @@ func newServerMux() *http.ServeMux {
 					}
 				}
 				if req.UpstreamRoutes != nil {
-					mergedRoutes, routeErr := mergeUpstreamRoutesInput(existing.UpstreamRoutes, *req.UpstreamRoutes, isWorkspaceConfigPath(configPath()))
+					mergedRoutes, routeErr := mergeUpstreamRoutesHTTPInput(existing.UpstreamRoutes, *req.UpstreamRoutes, isWorkspaceConfigPath(configPath()))
 					if routeErr != nil {
 						w.WriteHeader(http.StatusBadRequest)
 						json.NewEncoder(w).Encode(map[string]string{"detail": routeErr.Error()})

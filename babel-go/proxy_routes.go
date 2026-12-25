@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode"
 )
 
@@ -76,7 +78,19 @@ func containsControlChars(s string) bool {
 	return false
 }
 
-func sanitizeRouteHeaderValue(raw string) string {
+func isPrintableASCII(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeRouteLogName(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
@@ -95,6 +109,35 @@ func sanitizeRouteHeaderValue(raw string) string {
 		count++
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// sanitizeRouteHeaderValue guarantees a strictly printable ASCII value (RFC 9110
+// field-value) for HTTP response headers such as X-Babel-Upstream-Route.
+func sanitizeRouteHeaderValue(raw string) string {
+	clean := sanitizeRouteLogName(raw)
+	if clean == "" {
+		return ""
+	}
+	if isPrintableASCII(clean) {
+		return clean
+	}
+	return url.PathEscape(clean)
+}
+
+// formatUpstreamRouteHeaderValue selects an RFC 9110 printable-ASCII identifier
+// for X-Babel-Upstream-Route while ProxyLog.UpstreamRoute keeps full UTF-8 route.Name:
+// pure printable-ASCII routeName is kept as-is; otherwise ASCII routeID is preferred,
+// falling back to percent-encoded UTF-8.
+func formatUpstreamRouteHeaderValue(routeName, routeID string) string {
+	cleanName := sanitizeRouteLogName(routeName)
+	if cleanName != "" && isPrintableASCII(cleanName) {
+		return cleanName
+	}
+	cleanID := sanitizeRouteLogName(routeID)
+	if cleanID != "" && isPrintableASCII(cleanID) {
+		return cleanID
+	}
+	return sanitizeRouteHeaderValue(firstNonEmpty(cleanName, cleanID))
 }
 
 func normalizeRouteProtocol(raw string) (string, error) {
@@ -305,7 +348,7 @@ func mergeUpstreamRouteTargetInput(
 	hasOld bool,
 	in UpstreamRouteTargetInput,
 	proto string,
-	rejectEnvRef bool,
+	workspaceConfig bool,
 ) (UpstreamRouteTarget, error) {
 	rawURL := strings.TrimSpace(in.URL)
 	if rawURL == "" {
@@ -330,21 +373,33 @@ func mergeUpstreamRouteTargetInput(
 	case in.ClearAPIKey:
 		finalKey = ""
 	case inKey != "":
-		if explicitAPIKey(inKey) {
-			validatedKey, keyErr := validateRouteTargetAPIKeyValue(inKey, rejectEnvRef)
+		if isEnvSecretRef(inKey) {
+			// Mirror applyHTTPConfigSaveCredentials: over HTTP (POST /api/config &
+			// POST /api/routes/test), never allow creating, modifying, or moving an
+			// env:VAR ref to a different URL origin. Only allow keeping an unchanged
+			// CLI-saved env:VAR on the exact same origin outside workspace configs.
+			if workspaceConfig {
+				return UpstreamRouteTarget{}, fmt.Errorf("工作区配置文件（babel.config.json）禁止通过 HTTP 接口配置或保留 env: 环境变量引用；请使用 ~/.babel_config.json 并通过本机 CLI（babel route add --api-key env:VAR）配置，或设置 BABEL_ALLOW_WORKSPACE_ENV_REFS=1")
+			}
+			if !hasOld || oldKey != inKey || !sameUpstreamTargetOrigin(oldTarget.URL, rawURL) {
+				return UpstreamRouteTarget{}, fmt.Errorf("HTTP 接口不允许新增、修改或跨源迁移 env: 环境变量引用；请通过本机 CLI（babel route add --api-key env:VAR）配置，或直接填写显式 API Key")
+			}
+			validatedKey, keyErr := validateRouteTargetAPIKeyValue(inKey, false)
 			if keyErr != nil {
 				return UpstreamRouteTarget{}, keyErr
 			}
 			finalKey = validatedKey
+		} else if explicitAPIKey(inKey) {
+			finalKey = inKey
 		} else {
 			// Masked placeholder echoed back from UI (e.g. "sk-ant***").
 			if !hasOld || oldKey == "" {
-				return UpstreamRouteTarget{}, fmt.Errorf("路由目标 API Key 不能为脱敏占位值，请填写完整密钥、env:VAR 或留空以透传客户端鉴权")
+				return UpstreamRouteTarget{}, fmt.Errorf("路由目标 API Key 不能为脱敏占位值，请填写完整密钥或留空以透传客户端鉴权")
 			}
 			if !sameUpstreamTargetOrigin(oldTarget.URL, rawURL) {
 				return UpstreamRouteTarget{}, fmt.Errorf("更换路由目标的协议、主机或端口时，必须显式填写新的 API Key 或清除密钥；不会向新地址发送已保存的密钥")
 			}
-			if rejectEnvRef && isEnvSecretRef(oldKey) {
+			if workspaceConfig && isEnvSecretRef(oldKey) {
 				return UpstreamRouteTarget{}, fmt.Errorf("工作区配置文件（babel.config.json）禁止保留 env: 环境变量引用")
 			}
 			finalKey = oldKey
@@ -357,12 +412,12 @@ func mergeUpstreamRouteTargetInput(
 				if !sameOrigin {
 					return UpstreamRouteTarget{}, fmt.Errorf("更换路由目标的协议、主机或端口时，必须显式填写新的 API Key 或清除密钥；不会向新地址发送已保存的密钥")
 				}
-				if rejectEnvRef && isEnvSecretRef(oldKey) {
+				if workspaceConfig && isEnvSecretRef(oldKey) {
 					return UpstreamRouteTarget{}, fmt.Errorf("工作区配置文件（babel.config.json）禁止保留 env: 环境变量引用")
 				}
 				finalKey = oldKey
 			} else if sameOrigin && strings.EqualFold(sanitizeURLCredentialsForDisplay(oldTarget.URL), sanitizeURLCredentialsForDisplay(rawURL)) {
-				if !rejectEnvRef || !isEnvSecretRef(oldKey) {
+				if !workspaceConfig || !isEnvSecretRef(oldKey) {
 					finalKey = oldKey
 				}
 			}
@@ -398,10 +453,12 @@ func matchExistingFallbackTarget(oldFallbacks []UpstreamRouteTarget, idx int, in
 			return oldFB, true
 		}
 	}
-	// 3. Same index fallback when caller explicitly asked to preserve key or sent masked key
-	//    (so same-origin path edits preserve key and cross-origin edits are safely rejected).
+	// 3. Same index fallback when caller explicitly asked to preserve key, sent masked key,
+	//    or echoed an existing env:VAR (same-origin path edits preserve key; cross-origin
+	//    edits are rejected by mergeUpstreamRouteTargetInput).
 	if idx >= 0 && idx < len(oldFallbacks) && !consumed[idx] {
-		if in.KeepExistingAPIKey || (strings.TrimSpace(in.APIKey) != "" && !explicitAPIKey(in.APIKey)) {
+		inKey := strings.TrimSpace(in.APIKey)
+		if in.KeepExistingAPIKey || (inKey != "" && (!explicitAPIKey(inKey) || isEnvSecretRef(inKey))) {
 			consumed[idx] = true
 			return oldFallbacks[idx], true
 		}
@@ -409,7 +466,11 @@ func matchExistingFallbackTarget(oldFallbacks []UpstreamRouteTarget, idx int, in
 	return UpstreamRouteTarget{}, false
 }
 
-func mergeUpstreamRoutesInput(existing []UpstreamRoute, inputs []UpstreamRouteInput, rejectEnvRef bool) ([]UpstreamRoute, error) {
+// mergeUpstreamRoutesHTTPInput validates and merges upstream_routes submitted over
+// HTTP APIs (POST /api/config and POST /api/routes/test), enforcing the HTTP
+// credential boundary so env:VAR refs can never be created, altered, or moved
+// cross-origin via HTTP.
+func mergeUpstreamRoutesHTTPInput(existing []UpstreamRoute, inputs []UpstreamRouteInput, workspaceConfig bool) ([]UpstreamRoute, error) {
 	if len(inputs) == 0 {
 		return nil, nil
 	}
@@ -455,7 +516,7 @@ func mergeUpstreamRoutesInput(existing []UpstreamRoute, inputs []UpstreamRouteIn
 		}
 
 		oldRoute, hasOld := existingByID[id]
-		primary, err := mergeUpstreamRouteTargetInput(oldRoute.Primary, hasOld, in.Primary, proto, rejectEnvRef)
+		primary, err := mergeUpstreamRouteTargetInput(oldRoute.Primary, hasOld, in.Primary, proto, workspaceConfig)
 		if err != nil {
 			return nil, fmt.Errorf("路由 [%s] 主目标无效: %v", name, err)
 		}
@@ -469,7 +530,7 @@ func mergeUpstreamRoutesInput(existing []UpstreamRoute, inputs []UpstreamRouteIn
 			consumed := make([]bool, len(oldRoute.Fallbacks))
 			for j, inFB := range in.Fallbacks {
 				oldFB, hasOldFB := matchExistingFallbackTarget(oldRoute.Fallbacks, j, inFB, consumed)
-				mergedFB, fbErr := mergeUpstreamRouteTargetInput(oldFB, hasOldFB, inFB, proto, rejectEnvRef)
+				mergedFB, fbErr := mergeUpstreamRouteTargetInput(oldFB, hasOldFB, inFB, proto, workspaceConfig)
 				if fbErr != nil {
 					return nil, fmt.Errorf("路由 [%s] 第 %d 个备用目标无效: %v", name, j+1, fbErr)
 				}
@@ -982,14 +1043,41 @@ func peekJSONModelPrefix(data []byte) string {
 }
 
 type countingStreamReader struct {
-	r io.Reader
-	n int64
+	r           io.Reader
+	readStarted atomic.Bool
+	n           atomic.Int64
+	mu          sync.Mutex
+	detached    bool
 }
 
 func (c *countingStreamReader) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
-	c.n += int64(n)
+	c.mu.Lock()
+	if c.detached {
+		c.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	c.readStarted.Store(true)
+	r := c.r
+	c.mu.Unlock()
+
+	n, err := r.Read(p)
+	if n > 0 {
+		c.n.Add(int64(n))
+	}
 	return n, err
+}
+
+// detachIfUnread atomically checks whether any Read has started and, if not,
+// detaches the underlying reader so a lingering http.Transport writeLoop can
+// never race on streamBody after failover hands it to the next candidate.
+func (c *countingStreamReader) detachIfUnread() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.readStarted.Load() {
+		return false
+	}
+	c.detached = true
+	return true
 }
 
 // streamPassthroughCandidates forwards a direct passthrough request (bypass or
@@ -1098,7 +1186,7 @@ func streamPassthroughCandidates(
 		if reqErr != nil {
 			lastErr = reqErr
 			lastErrStatus = http.StatusInternalServerError
-			if hasMore && (replayBody != nil || streamCounter == nil || streamCounter.n == 0) {
+			if hasMore && (replayBody != nil || streamCounter == nil || streamCounter.detachIfUnread()) {
 				failovers++
 				continue
 			}
@@ -1118,7 +1206,7 @@ func streamPassthroughCandidates(
 		if err := applyCandidateAuthHeaders(proxyReq.Header, routeProto, cand.APIKey); err != nil {
 			lastErr = fmt.Errorf("上游路由凭据解析失败: %v", err)
 			lastErrStatus = http.StatusBadGateway
-			if hasMore && (replayBody != nil || streamCounter == nil || streamCounter.n == 0) {
+			if hasMore && (replayBody != nil || streamCounter == nil || streamCounter.detachIfUnread()) {
 				failovers++
 				continue
 			}
@@ -1137,15 +1225,14 @@ func streamPassthroughCandidates(
 			}
 			lastErr = doErr
 			lastErrStatus = http.StatusBadGateway
-			canRetryStream := replayBody != nil || streamCounter == nil || streamCounter.n == 0
-			if hasMore && canRetryStream {
+			if hasMore && (replayBody != nil || streamCounter == nil || streamCounter.detachIfUnread()) {
 				failovers++
 				continue
 			}
 			break
 		}
-		canRetryStream := replayBody != nil || streamCounter == nil || streamCounter.n == 0
-		if isRetryableUpstreamStatus(upResp.StatusCode) && hasMore && canRetryStream && r.Context().Err() == nil {
+		if isRetryableUpstreamStatus(upResp.StatusCode) && hasMore && r.Context().Err() == nil &&
+			(replayBody != nil || streamCounter == nil || streamCounter.detachIfUnread()) {
 			drainAndCloseResponseBody(upResp)
 			failovers++
 			continue
@@ -1257,7 +1344,7 @@ func clearPendingLogRouteMeta() {
 }
 
 func applyRouteMetaToProxyLogs(logIDs []string, routeName string, failovers int) {
-	safeRoute := sanitizeRouteHeaderValue(routeName)
+	safeRoute := sanitizeRouteLogName(routeName)
 	if len(logIDs) == 0 || (safeRoute == "" && failovers <= 0) {
 		return
 	}
@@ -1422,7 +1509,7 @@ func handleAPIRoutesTest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.UpstreamRoutes != nil {
-		merged, mergeErr := mergeUpstreamRoutesInput(prof.UpstreamRoutes, *req.UpstreamRoutes, isWorkspaceConfigPath(configPath()))
+		merged, mergeErr := mergeUpstreamRoutesHTTPInput(prof.UpstreamRoutes, *req.UpstreamRoutes, isWorkspaceConfigPath(configPath()))
 		if mergeErr != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]string{"detail": mergeErr.Error()})

@@ -5729,14 +5729,16 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				body = io.MultiReader(bytes.NewReader(peeked), body)
 			}
 		}
-		candidates, _, directRouteName, directNamedRoute := resolveUpstreamCandidatesDetailed(r, routeProto, directModel, p)
+		candidates, directRouteID, directRouteName, directNamedRoute := resolveUpstreamCandidatesDetailed(r, routeProto, directModel, p)
 		if errStatus, errMsg, ok := preValidateUpstreamCandidates(r, routeProto, candidates, p.Name); !ok {
 			writeProxyError(w, adapter.protocol, errStatus, "invalid_request_error", errMsg)
 			return
 		}
+		directRouteLogName := ""
 		directRouteHeader := ""
 		if directNamedRoute {
-			directRouteHeader = directRouteName
+			directRouteLogName = sanitizeRouteLogName(directRouteName)
+			directRouteHeader = formatUpstreamRouteHeaderValue(directRouteName, directRouteID)
 		}
 		if status == "bypass" {
 			proxyMetrics.bypassTotal.Add(1)
@@ -5766,7 +5768,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			Protocol: adapter.protocol, Role: "request",
 			RequestID: requestID, ClientName: clientName,
 			UpstreamModel: directModel,
-			UpstreamRoute: directRouteHeader,
+			UpstreamRoute: directRouteLogName,
 			Mode:          "live",
 			Original:      directPlaceholder, Compiled: directPlaceholder,
 			Decision:         status,
@@ -5826,8 +5828,8 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		var directFailovers int
 		setDiagnosticHeader(w.Header(), "X-Babel-Request-Id", requestID)
 		upstreamStatus, clientOversizeLimit, directFailovers = streamPassthroughCandidates(w, r, adapter, routeProto, candidates, directRouteHeader, status, replayBody, body, preReadPrefix, contentLength, extra)
-		if directRouteHeader != "" || directFailovers > 0 {
-			applyRouteMetaToProxyLogs([]string{directLogID}, directRouteHeader, directFailovers)
+		if directRouteLogName != "" || directFailovers > 0 {
+			applyRouteMetaToProxyLogs([]string{directLogID}, directRouteLogName, directFailovers)
 		}
 		if clientOversizeLimit > 0 {
 			if status != "oversize" {
@@ -5975,14 +5977,16 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		upstreamModel = protocol.For(protoKind).ExtractModel(payload, r.URL.Path)
 	}
 	// Resolve and validate upstream candidates before any generation or audit request.
-	candidates, _, matchedRouteName, matchedNamedRoute := resolveUpstreamCandidatesDetailed(r, routeProto, upstreamModel, p)
+	candidates, matchedRouteID, matchedRouteName, matchedNamedRoute := resolveUpstreamCandidatesDetailed(r, routeProto, upstreamModel, p)
 	if errStatus, errMsg, ok := preValidateUpstreamCandidates(r, routeProto, candidates, p.Name); !ok {
 		writeProxyError(w, adapter.protocol, errStatus, "invalid_request_error", errMsg)
 		return
 	}
+	routeLogName := ""
 	routeHeaderName := ""
 	if matchedNamedRoute {
-		routeHeaderName = matchedRouteName
+		routeLogName = sanitizeRouteLogName(matchedRouteName)
+		routeHeaderName = formatUpstreamRouteHeaderValue(matchedRouteName, matchedRouteID)
 	}
 	if !passthroughMode {
 		// If the non-tools parts of the payload carry cache_control / prompt_cache_key /
@@ -7258,7 +7262,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				if !dryRun && !passthroughMode && mutated && len(blockStats.fileSavedByPath) > 0 {
 					xrayFileSaved = blockStats.fileSavedByPath
 				}
-				recordProxyXRaySnapshotWithPrecomputedTools(adapter.protocol, upstreamModel, payload, warmXRayTools, evt.OriginalTokens, evt.SavedTokens, coldPassthrough, xrayFileSaved, !dryRun && !passthroughMode && mutated)
+				recordProxyXRaySnapshotWithPrecomputedTools(routeProto, upstreamModel, payload, warmXRayTools, evt.OriginalTokens, evt.SavedTokens, coldPassthrough, xrayFileSaved, !dryRun && !passthroughMode && mutated)
 			}
 			metering := evt.BuildMetering()
 			enrichProxyLogsInspector(logIDs, inspectorUpdatePayload{
@@ -7274,8 +7278,8 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				BlockReasons:  obs.blockReasons,
 				Metering:      &metering,
 			})
-			if routeHeaderName != "" || upstreamFailovers > 0 {
-				applyRouteMetaToProxyLogs(logIDs, routeHeaderName, upstreamFailovers)
+			if routeLogName != "" || upstreamFailovers > 0 {
+				applyRouteMetaToProxyLogs(logIDs, routeLogName, upstreamFailovers)
 			}
 			if probeCap != nil {
 				probeCap.mu.Lock()

@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/XavierJu007/Babel-Compiler/internal/telemetry"
 )
@@ -204,6 +206,278 @@ func TestSanitizeXRayFilePathPrivacy(t *testing.T) {
 		if tc.forbid != "" && strings.Contains(got, tc.forbid) {
 			t.Errorf("sanitizeXRayFilePath(%q) leaked %q in %q", tc.raw, tc.forbid, got)
 		}
+	}
+}
+
+func TestSanitizeXRayPathAndEventCredentialRedaction(t *testing.T) {
+	const (
+		ghSecret  = "ghp_1234567890abcdef1234567890abcdef1234"
+		antSecret = "sk-ant-api03-1234567890abcdef1234567890"
+	)
+
+	pathCases := []struct {
+		name   string
+		raw    string
+		want   string
+		forbid []string
+	}{
+		{
+			name:   "macos_apfs_data_volume",
+			raw:    "/System/Volumes/Data/Users/alice/notes.md",
+			want:   "~/notes.md",
+			forbid: []string{"alice", "System", "Volumes"},
+		},
+		{
+			name:   "macos_private_prefix",
+			raw:    "/private/Users/alice/notes.md",
+			want:   "~/notes.md",
+			forbid: []string{"alice", "private"},
+		},
+		{
+			name:   "macos_apfs_and_private_case_insensitive",
+			raw:    "/system/volumes/data/PRIVATE/users/alice/work/notes.md",
+			want:   "~/work/notes.md",
+			forbid: []string{"alice", "private", "volumes"},
+		},
+		{
+			name:   "repeated_leading_slashes",
+			raw:    "//Users/alice/notes.md",
+			want:   "~/notes.md",
+			forbid: []string{"alice"},
+		},
+		{
+			name:   "file_url_localhost",
+			raw:    "file://localhost/Users/alice/notes.md",
+			want:   "~/notes.md",
+			forbid: []string{"alice", "localhost", "file:"},
+		},
+		{
+			name:   "https_url_with_userinfo_ghp_token",
+			raw:    "https://alice:" + ghSecret + "@github.com/file.go",
+			want:   "file.go",
+			forbid: []string{"alice", ghSecret, "ghp_", "github.com", "https:"},
+		},
+		{
+			name:   "path_with_embedded_sk_ant_secret",
+			raw:    "/Users/alice/" + antSecret + "/notes.md",
+			want:   "~/sk-***[REDACTED]/notes.md",
+			forbid: []string{"alice", antSecret},
+		},
+		{
+			name:   "path_with_embedded_ghp_secret",
+			raw:    "/tmp/" + ghSecret + "/repo.go",
+			want:   "tmp/gh*_***[REDACTED]/repo.go",
+			forbid: []string{ghSecret},
+		},
+		{
+			name:   "wsl_mnt_drive_users",
+			raw:    "/mnt/c/Users/alice/notes.md",
+			want:   "~/notes.md",
+			forbid: []string{"alice"},
+		},
+	}
+	for _, tc := range pathCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sanitizeXRayFilePath(tc.raw, "/Users/other")
+			if got != tc.want {
+				t.Fatalf("sanitizeXRayFilePath(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+			for _, f := range tc.forbid {
+				if strings.Contains(got, f) {
+					t.Fatalf("sanitizeXRayFilePath(%q) leaked %q in %q", tc.raw, f, got)
+				}
+			}
+		})
+	}
+
+	// UTF-8 rune-safe truncation when sanitized path exceeds 160 bytes with multi-byte runes.
+	longUTF8 := "目录/" + strings.Repeat("中文", 60) + "/文档.md"
+	trunc := sanitizeXRayFilePath(longUTF8, "")
+	if !utf8.ValidString(trunc) {
+		t.Fatalf("sanitizeXRayFilePath produced invalid UTF-8 after truncation: %q", trunc)
+	}
+	if len(trunc) > 160 {
+		t.Fatalf("expected truncated path <= 160 bytes, got %d", len(trunc))
+	}
+	if !strings.HasSuffix(trunc, "/文档.md") {
+		t.Fatalf("expected truncated path to preserve filename suffix, got %q", trunc)
+	}
+
+	// Verify ZERO secrets/usernames reach GET /api/xray or persisted xray_snapshot.json.
+	isolateProxyState(t)
+	resetProxyXRayTracker()
+	t.Cleanup(resetProxyXRayTracker)
+
+	payload := map[string]any{
+		"system": "System instructions.",
+		"tools": []any{
+			map[string]any{
+				"name":        "mcp__" + antSecret + "__list_items",
+				"description": "List items",
+			},
+			map[string]any{
+				"name":        "Read",
+				"description": "Read file",
+			},
+		},
+		"messages": []any{
+			map[string]any{
+				"role": "assistant",
+				"content": []any{
+					map[string]any{"type": "tool_use", "id": "tu_1", "name": "Read", "input": map[string]any{"file_path": "/System/Volumes/Data/Users/alice/notes.md"}},
+					map[string]any{"type": "tool_use", "id": "tu_2", "name": "Read", "input": map[string]any{"file_path": "https://alice:" + ghSecret + "@github.com/file.go"}},
+					map[string]any{"type": "tool_use", "id": "tu_3", "name": "Read", "input": map[string]any{"file_path": "/private/Users/alice/" + antSecret + "/secret.txt"}},
+				},
+			},
+			map[string]any{
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "tool_result", "tool_use_id": "tu_1", "content": strings.Repeat("line\n", 40)},
+					map[string]any{"type": "tool_result", "tool_use_id": "tu_2", "content": strings.Repeat("code\n", 40)},
+					map[string]any{"type": "tool_result", "tool_use_id": "tu_3", "content": strings.Repeat("data\n", 40)},
+				},
+			},
+		},
+	}
+	recordProxyXRaySnapshot("anthropic", "claude-model-"+antSecret, payload, 2000, 100, false, nil)
+	if err := flushProxyXRaySnapshot(); err != nil {
+		t.Fatalf("flushProxyXRaySnapshot: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	handleAPIXRay(rec, httptest.NewRequest(http.MethodGet, "/api/xray?range=24h", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/xray failed: %d %s", rec.Code, rec.Body.String())
+	}
+	apiBody := rec.Body.String()
+	snapBytes, err := os.ReadFile(xraySnapshotFilePath())
+	if err != nil {
+		t.Fatalf("read xray_snapshot.json: %v", err)
+	}
+	snapBody := string(snapBytes)
+
+	for _, forbidden := range []string{"alice", ghSecret, antSecret, "sk-ant-api03"} {
+		if strings.Contains(apiBody, forbidden) {
+			t.Fatalf("GET /api/xray leaked %q in %s", forbidden, apiBody)
+		}
+		if strings.Contains(snapBody, forbidden) {
+			t.Fatalf("xray_snapshot.json leaked %q in %s", forbidden, snapBody)
+		}
+	}
+}
+
+func TestProxyXRayResponsesHandleStructuredProxyE2E(t *testing.T) {
+	// 1. Unit check normalizeXRayProtocol fallback for "openai" payloads with "input" and no "messages".
+	if got := normalizeXRayProtocol("openai", map[string]any{"input": []any{}}); got != "responses" {
+		t.Fatalf("normalizeXRayProtocol(openai, {input}) = %q, want responses", got)
+	}
+	if got := normalizeXRayProtocol("openai", map[string]any{"input": []any{}, "messages": []any{}}); got != "openai" {
+		t.Fatalf("normalizeXRayProtocol(openai, {input, messages}) = %q, want openai", got)
+	}
+
+	// 2. Full E2E POST /v1/responses through handleStructuredProxy.
+	isolateProxyState(t)
+	resetProxyXRayTracker()
+	t.Cleanup(resetProxyXRayTracker)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_e2e_1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}],"usage":{"input_tokens":1800,"output_tokens":20}}`))
+	}))
+	defer upstream.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "default",
+		Profiles: map[string]Profile{
+			"default": {
+				Name:           "default",
+				UpstreamOpenAI: upstream.URL + "/v1",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	longShellOut := strings.Repeat("PASS ok github.com/XavierJu007/Babel-Compiler/babel-go 0.250s\n", 30)
+	longFileOut := strings.Repeat("package main\nfunc main() {}\n", 40)
+	reqPayload := map[string]any{
+		"model":        "gpt-5-codex",
+		"instructions": strings.Repeat("You are Codex, an expert software engineering agent. ", 10),
+		"tools": []any{
+			map[string]any{"type": "mcp", "server_label": "sentry", "allowed_tools": []any{"list_events", "get_issue"}},
+			map[string]any{"type": "local_shell"},
+			map[string]any{"type": "function", "name": "read_file", "description": "Read a file from disk"},
+		},
+		"input": []any{
+			map[string]any{"type": "mcp_call", "id": "mc_1", "server_label": "sentry", "name": "list_events", "arguments": `{"project":"api"}`, "output": `[{"id":"ev1"}]`},
+			map[string]any{"type": "local_shell_call", "call_id": "sh_1", "action": map[string]any{"command": []any{"go", "test"}}},
+			map[string]any{"type": "local_shell_call_output", "call_id": "sh_1", "output": longShellOut},
+			map[string]any{"type": "function_call", "call_id": "fc_1", "name": "read_file", "arguments": `{"path":"/System/Volumes/Data/Users/alice/repo/main.go"}`},
+			map[string]any{"type": "function_call_output", "call_id": "fc_1", "output": longFileOut},
+		},
+	}
+	rawReq, err := json.Marshal(reqPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mux := newServerMux()
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(rawReq)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer sk-codex-client")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/responses failed: %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	xrayRec := httptest.NewRecorder()
+	mux.ServeHTTP(xrayRec, httptest.NewRequest(http.MethodGet, "/api/xray?range=24h", nil))
+	if xrayRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/xray failed: %d %s", xrayRec.Code, xrayRec.Body.String())
+	}
+	if strings.Contains(xrayRec.Body.String(), "alice") {
+		t.Fatalf("GET /api/xray leaked username 'alice': %s", xrayRec.Body.String())
+	}
+	var rep telemetry.XRayReport
+	if err := json.Unmarshal(xrayRec.Body.Bytes(), &rep); err != nil {
+		t.Fatalf("decode /api/xray: %v", err)
+	}
+	if rep.RequestsAnalyzed != 1 {
+		t.Fatalf("requests_analyzed = %d, want 1", rep.RequestsAnalyzed)
+	}
+	if rep.Composition.SystemPrompt <= 0 {
+		t.Fatalf("expected system_prompt > 0 for /v1/responses instructions, got %+v", rep.Composition)
+	}
+	if rep.Composition.ShellLogs <= 0 {
+		t.Fatalf("expected shell_logs > 0 for /v1/responses local_shell_call_output, got %+v", rep.Composition)
+	}
+	if rep.Composition.FileReads <= 0 {
+		t.Fatalf("expected file_reads > 0 for /v1/responses read_file output, got %+v", rep.Composition)
+	}
+
+	var foundSentry bool
+	for _, s := range rep.MCPServers {
+		if s.Server == "mcp__sentry" {
+			foundSentry = true
+			if s.IsZombie || s.CallCount < 1 {
+				t.Fatalf("mcp__sentry falsely marked zombie or uncalled: %+v", s)
+			}
+		}
+	}
+	if !foundSentry {
+		t.Fatalf("expected mcp__sentry in X-Ray MCPServers, got %+v", rep.MCPServers)
+	}
+
+	var foundFile bool
+	for _, h := range rep.FileHotspots {
+		if h.Path == "~/repo/main.go" {
+			foundFile = true
+		}
+	}
+	if !foundFile {
+		t.Fatalf("expected sanitized ~/repo/main.go in FileHotspots, got %+v", rep.FileHotspots)
 	}
 }
 
