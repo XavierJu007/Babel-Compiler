@@ -187,4 +187,40 @@ describe('HistoryPage lifecycle regressions', () => {
     });
     expect(signalA?.aborted).toBe(true);
   });
+
+  it('safely ignores invalid protocol or malformed JSON in babel:history_drilldown_filter and removes the key', async () => {
+    sessionStorage.setItem(
+      'babel:history_drilldown_filter',
+      JSON.stringify({ protocol: 'invalid_proto', query: 'claude-sonnet-4', label: '上游模型 · claude-sonnet-4' }),
+    );
+    const getHistorySpy = vi.spyOn(apiClient, 'getHistory').mockResolvedValue(makeHistoryResponse([]));
+
+    const { unmount } = render(
+      <ToastProvider>
+        <HistoryPage health={makeHealth()} authRevision={0} />
+      </ToastProvider>,
+    );
+
+    await waitFor(() => {
+      expect(getHistorySpy).toHaveBeenCalledWith(
+        expect.objectContaining({ protocol: undefined, q: 'claude-sonnet-4' }),
+        expect.any(AbortSignal),
+      );
+    });
+    expect(sessionStorage.getItem('babel:history_drilldown_filter')).toBeNull();
+    expect(screen.getByTestId('history-drilldown-banner')).toHaveTextContent('来自节省看板下钻: 上游模型 · claude-sonnet-4');
+    unmount();
+
+    // Malformed JSON should not crash and should be cleaned up.
+    sessionStorage.setItem('babel:history_drilldown_filter', '{not-json');
+    render(
+      <ToastProvider>
+        <HistoryPage health={makeHealth()} authRevision={0} />
+      </ToastProvider>,
+    );
+    await waitFor(() => {
+      expect(sessionStorage.getItem('babel:history_drilldown_filter')).toBeNull();
+    });
+    expect(screen.queryByTestId('history-drilldown-banner')).not.toBeInTheDocument();
+  });
 });

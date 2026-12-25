@@ -5,8 +5,10 @@ import {
   Download,
   Eye,
   RefreshCw,
+  RotateCcw,
   Search,
   Trash2,
+  X,
 } from 'lucide-react';
 import { apiClient, fetchPaginatedDeduplicated } from '../../api/client';
 import type { AuditHistoryEntry, AuditHistoryResponse } from '../../api/types';
@@ -53,16 +55,48 @@ function formatHistoryElapsed(entry: AuditHistoryEntry): string {
   return isSubMsCompleted ? '<1 ms' : '—';
 }
 
+const HISTORY_DRILLDOWN_STORAGE_KEY = 'babel:history_drilldown_filter';
+const VALID_HISTORY_PROTOCOLS = new Set(['anthropic', 'openai', 'responses', 'gemini', 'compiler']);
+
+interface HistoryDrilldownContext {
+  protocol: string;
+  query: string;
+  label: string;
+}
+
+function peekHistoryDrilldownFilter(): HistoryDrilldownContext | null {
+  try {
+    if (typeof sessionStorage === 'undefined' || typeof sessionStorage.getItem !== 'function') {
+      return null;
+    }
+    const raw = sessionStorage.getItem(HISTORY_DRILLDOWN_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const rawProto = typeof parsed.protocol === 'string' ? parsed.protocol.trim().toLowerCase() : '';
+    const validProtocol = VALID_HISTORY_PROTOCOLS.has(rawProto) ? rawProto : '';
+    const query = typeof parsed.query === 'string' ? parsed.query.trim() : '';
+    const rawLabel = typeof parsed.label === 'string' ? parsed.label.trim() : '';
+    const label = rawLabel || [validProtocol, query].filter(Boolean).join(' · ');
+    if (!validProtocol && !query && !label) return null;
+    return { protocol: validProtocol, query, label };
+  } catch {
+    return null;
+  }
+}
+
 export default function HistoryPage({ authRevision }: ViewProps) {
   const { pushToast } = useToast();
   const { isOffline } = useRuntime();
 
+  const [initialDrilldown] = useState<HistoryDrilldownContext | null>(() => peekHistoryDrilldownFilter());
   const [source, setSource] = useState('all');
   const [decision, setDecision] = useState('all');
-  const [protocol, setProtocol] = useState('all');
+  const [protocol, setProtocol] = useState(() => initialDrilldown?.protocol || 'all');
   const [range, setRange] = useState('30d');
-  const [searchInput, setSearchInput] = useState('');
-  const [searchQuery, setSearchQuery] = useState('');
+  const [searchInput, setSearchInput] = useState(() => initialDrilldown?.query || '');
+  const [searchQuery, setSearchQuery] = useState(() => initialDrilldown?.query || '');
+  const [drilldownContext, setDrilldownContext] = useState<HistoryDrilldownContext | null>(initialDrilldown);
   const [pageSize, setPageSize] = useState<20 | 50 | 100>(20);
   const [page, setPage] = useState(1);
 
@@ -102,11 +136,26 @@ export default function HistoryPage({ authRevision }: ViewProps) {
   });
 
   useEffect(() => {
+    try {
+      if (typeof sessionStorage !== 'undefined' && typeof sessionStorage.removeItem === 'function') {
+        sessionStorage.removeItem(HISTORY_DRILLDOWN_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore restricted sessionStorage contexts.
+    }
     return () => {
       detailAbortRef.current?.abort();
       exportAbortRef.current?.abort();
     };
   }, []);
+
+  const handleResetDrilldown = () => {
+    setProtocol('all');
+    setSearchInput('');
+    setSearchQuery('');
+    setPage(1);
+    setDrilldownContext(null);
+  };
 
   const entries = Array.isArray(historyQuery.data?.entries) ? historyQuery.data.entries : [];
   const pagination = historyQuery.data?.pagination ?? null;
@@ -339,6 +388,42 @@ export default function HistoryPage({ authRevision }: ViewProps) {
 
       {/* Filters & Export Toolbar */}
       <div className="babel-hairline-panel space-y-2.5 p-3.5">
+        {drilldownContext && (
+          <div
+            role="status"
+            data-testid="history-drilldown-banner"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[var(--accent-primary)]/40 bg-[var(--accent-tint)] px-3 py-2 text-xs"
+          >
+            <div className="flex flex-wrap items-center gap-2 text-[var(--text-primary)]">
+              <span className="font-medium">来自节省看板下钻: {drilldownContext.label}</span>
+              {drilldownContext.protocol && (
+                <span className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-secondary)]">
+                  协议={drilldownContext.protocol}
+                </span>
+              )}
+              {drilldownContext.query && (
+                <span className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-secondary)]">
+                  筛选={drilldownContext.query}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Button size="sm" variant="secondary" onClick={handleResetDrilldown}>
+                <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                <span>重置筛选</span>
+              </Button>
+              <button
+                type="button"
+                onClick={() => setDrilldownContext(null)}
+                aria-label="关闭下钻提示"
+                className="inline-flex h-6 w-6 items-center justify-center rounded-[4px] border border-transparent text-[var(--text-muted)] hover:border-[var(--border-hairline)] hover:text-[var(--text-primary)]"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <select

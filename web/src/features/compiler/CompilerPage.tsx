@@ -39,8 +39,12 @@ import {
 import { useRuntime } from '../../runtime/RuntimeContext';
 import { useServerQuery } from '../../runtime/useServerQuery';
 import type { ViewProps } from '../proxy/ProxyPage';
+import PolicyComparePanel from './PolicyComparePanel';
 
 export type { CompilerStrategyOption };
+export type CompilerWorkbenchMode = 'single' | 'compare';
+
+export const COMPILER_OPEN_COMPARE_STORAGE_KEY = 'babel:compiler_open_compare';
 
 export interface CompilerViewProps extends ViewProps {
   onOpenSettings?: () => void;
@@ -71,8 +75,24 @@ function CompilerWorkspaceInner({ health: propHealth, authRevision, onOpenSettin
   const profileName = health?.profile?.name || '';
 
   const [copied, setCopied] = useState(false);
+  const [workbenchMode, setWorkbenchMode] = useState<CompilerWorkbenchMode>('single');
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const copyTimerRef = useRef<number | null>(null);
+
+  // Inspector handoff contract: automatically enter compare mode when launched from RequestInspectorDrawer.
+  useEffect(() => {
+    try {
+      if (
+        typeof sessionStorage !== 'undefined' &&
+        sessionStorage.getItem(COMPILER_OPEN_COMPARE_STORAGE_KEY) === '1'
+      ) {
+        sessionStorage.removeItem(COMPILER_OPEN_COMPARE_STORAGE_KEY);
+        setWorkbenchMode('compare');
+      }
+    } catch {
+      // Ignore restricted sessionStorage access.
+    }
+  }, [compiler.rawInput]);
 
   const domainsQuery = useServerQuery<DomainsResponse>({
     queryFn: (signal) => apiClient.getDomains(signal),
@@ -243,6 +263,37 @@ function CompilerWorkspaceInner({ health: propHealth, authRevision, onOpenSettin
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="group"
+            aria-label="编译工作模式"
+            className="inline-flex items-center rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-0.5"
+          >
+            {(
+              [
+                { id: 'single', label: '单策略编译' },
+                { id: 'compare', label: '双策略对比' },
+              ] as const
+            ).map((opt) => {
+              const active = workbenchMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setWorkbenchMode(opt.id)}
+                  className={[
+                    'rounded-[4px] border px-2.5 py-1 text-xs font-medium transition-colors',
+                    active
+                      ? 'border-[var(--border-hairline)] bg-[var(--bg-surface-2)] text-[var(--text-primary)]'
+                      : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+                  ].join(' ')}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
           <select
             aria-label="示例模板"
             value={presetKey}
@@ -398,7 +449,18 @@ function CompilerWorkspaceInner({ health: propHealth, authRevision, onOpenSettin
         </div>
       </div>
 
-      {/* Dual-pane IDE workbench */}
+      {workbenchMode === 'compare' ? (
+        <PolicyComparePanel
+          health={health}
+          isOffline={isOffline}
+          profileName={profileName}
+          onApplySuggestedDomain={handleApplySuggestedDomain}
+          onClearWorkspace={handleClearWorkspace}
+          onOpenSettings={() => dispatchOpenSettingsEvent(onOpenSettings)}
+          textareaRef={textareaRef}
+        />
+      ) : (
+      /* Dual-pane IDE workbench */
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         {/* Left pane: 原文 Prompt */}
         <section className="babel-hairline-panel flex flex-col overflow-hidden" aria-label="原文 Prompt 工作区">
@@ -689,6 +751,7 @@ function CompilerWorkspaceInner({ health: propHealth, authRevision, onOpenSettin
           </div>
         </section>
       </div>
+      )}
     </section>
   );
 }

@@ -1,20 +1,25 @@
 import { useMemo, useState } from 'react';
-import { AlertTriangle, Info, Loader2, RefreshCw } from 'lucide-react';
-import { apiClient } from '../../api/client';
+import { AlertTriangle, Download, Info, Loader2, RefreshCw } from 'lucide-react';
+import { apiClient, redactDiagnosticText } from '../../api/client';
 import type {
   CompilerWorkbenchMetrics,
+  DataCoverage,
   DryRunPotentialMetrics,
   NetSavingsLedgerSummary,
   ProxyActualMetrics,
+  ProxyBreakdown,
   SavingsRange,
   SavingsSeries,
 } from '../../api/types';
+import { escapeCSVCell } from '../../components/history/exportUtils';
 import SavingsChart, { type SavingsChartMode } from '../../components/insights/SavingsChart';
 import { clampNonNegative, formatExactTokens } from '../../components/insights/chartUtils';
+import { triggerBlobDownload } from '../../components/proxy/formatters';
 import Button from '../../components/ui/Button';
 import Skeleton from '../../components/ui/Skeleton';
 import StatusTag from '../../components/ui/StatusTag';
 import Tabs, { type TabItem } from '../../components/ui/Tabs';
+import { useToast } from '../../components/ui/ToastProvider';
 import { useRuntime } from '../../runtime/RuntimeContext';
 import { useServerQuery } from '../../runtime/useServerQuery';
 import type { ViewProps } from '../proxy/ProxyPage';
@@ -22,6 +27,354 @@ import CostWaterfallLedger from './components/CostWaterfallLedger';
 import HonestMetricsGrid from './components/HonestMetricsGrid';
 import SavingsBreakdownPanel from './components/SavingsBreakdownPanel';
 import WhyNotCompressedPanel from './components/WhyNotCompressedPanel';
+
+export interface ProtocolRoleExportRow {
+  kind: 'protocol' | 'role';
+  key: string;
+  requests?: number;
+  adopted_count?: number;
+  orig_tokens?: number;
+  saved_tokens: number;
+}
+
+export interface InsightsLedgerExportInput {
+  range: SavingsRange | string;
+  series: SavingsSeries;
+  netSavings: NetSavingsLedgerSummary;
+  proxyActual: ProxyActualMetrics;
+  compilerWorkbench: CompilerWorkbenchMetrics;
+  dryRunPotential: DryRunPotentialMetrics;
+  coverage: DataCoverage | null;
+  liveBreakdown?: ProxyBreakdown | null;
+}
+
+function buildProtocolRoleExportRows(liveBreakdown?: ProxyBreakdown | null): ProtocolRoleExportRow[] {
+  const rows: ProtocolRoleExportRow[] = [];
+  const protocols = Object.entries(liveBreakdown?.by_protocol ?? {}).sort(
+    (a, b) => (b[1]?.saved_tokens ?? 0) - (a[1]?.saved_tokens ?? 0),
+  );
+  for (const [key, stat] of protocols) {
+    rows.push({
+      kind: 'protocol',
+      key,
+      requests: Math.max(0, Number(stat?.requests) || 0),
+      saved_tokens: Math.max(0, Number(stat?.saved_tokens) || 0),
+    });
+  }
+  const roles = Object.entries(liveBreakdown?.by_role ?? {}).sort(
+    (a, b) => (b[1]?.saved_tokens ?? 0) - (a[1]?.saved_tokens ?? 0),
+  );
+  for (const [key, stat] of roles) {
+    rows.push({
+      kind: 'role',
+      key,
+      adopted_count: Math.max(0, Number(stat?.adopted_count) || 0),
+      orig_tokens: Math.max(0, Number(stat?.orig_tokens) || 0),
+      saved_tokens: Math.max(0, Number(stat?.saved_tokens) || 0),
+    });
+  }
+  return rows;
+}
+
+function safeLedgerCSVCell(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string') {
+    return escapeCSVCell(redactDiagnosticText(value));
+  }
+  return escapeCSVCell(value);
+}
+
+export function buildInsightsLedgerJSON(input: InsightsLedgerExportInput): string {
+  const {
+    range,
+    series,
+    netSavings,
+    proxyActual,
+    compilerWorkbench,
+    dryRunPotential,
+    coverage,
+    liveBreakdown,
+  } = input;
+
+  const byProtocolRole = buildProtocolRoleExportRows(liveBreakdown);
+  const payload = {
+    exported_at: new Date().toISOString(),
+    range,
+    ledger: {
+      net_savings: netSavings,
+      coverage,
+      why_not_compressed: series.why_not_compressed ?? [],
+      breakdowns: {
+        ...(series.breakdowns ?? {}),
+        by_protocol_role: byProtocolRole,
+      },
+    },
+    savings: {
+      proxy_actual: proxyActual,
+      compiler_workbench: compilerWorkbench,
+      dry_run_potential: dryRunPotential,
+      totals: series.totals,
+      series: {
+        range: series.range,
+        step_seconds: series.step_seconds,
+        start: series.start,
+        end: series.end,
+        points: series.points ?? [],
+        note: series.note ?? '',
+      },
+    },
+  };
+
+  return JSON.stringify(
+    payload,
+    (_key, value) => (typeof value === 'string' ? redactDiagnosticText(value) : value),
+    2,
+  );
+}
+
+export function buildInsightsLedgerCSV(input: InsightsLedgerExportInput): string {
+  const {
+    range,
+    series,
+    netSavings,
+    proxyActual,
+    compilerWorkbench,
+    dryRunPotential,
+    coverage,
+    liveBreakdown,
+  } = input;
+
+  const header = [
+    'section',
+    'key',
+    'label',
+    'requests',
+    'adopted_requests',
+    'orig_tokens',
+    'saved_tokens',
+    'rate_pct',
+    'gross_saved_usd',
+    'operating_cost_usd',
+    'net_saved_usd',
+    'detail',
+  ];
+
+  const rows: string[] = [header.join(',')];
+  const pushRow = (cells: Array<unknown>) => {
+    rows.push(cells.map(safeLedgerCSVCell).join(','));
+  };
+
+  const totalOperatingUsd =
+    typeof netSavings.total_operating_cost_usd === 'number'
+      ? Math.max(0, netSavings.total_operating_cost_usd)
+      : Math.max(0, Number(netSavings.compiler_cost_usd) || 0) +
+        Math.max(0, Number(netSavings.validator_cost_usd) || 0);
+
+  // Summary metrics (net_savings & separated token metrics)
+  pushRow([
+    'summary',
+    'net_savings',
+    `净节省账本 (${range})`,
+    proxyActual.requests,
+    proxyActual.adopted_requests,
+    proxyActual.total_orig_tokens,
+    proxyActual.saved_tokens,
+    Number(netSavings.net_cost_reduction_pct || 0).toFixed(2),
+    Number(netSavings.proxy_gross_saved_usd || 0).toFixed(6),
+    totalOperatingUsd.toFixed(6),
+    Number(netSavings.net_saved_usd || 0).toFixed(6),
+    `precision=${netSavings.metering_precision || 'estimated'};currency=${netSavings.currency || 'USD'};orig_cost_usd=${Number(netSavings.original_estimated_cost_usd || 0).toFixed(6)}`,
+  ]);
+  pushRow([
+    'summary',
+    'proxy_actual',
+    '实际代理节省',
+    proxyActual.requests,
+    proxyActual.adopted_requests,
+    proxyActual.total_orig_tokens,
+    proxyActual.saved_tokens,
+    Number(proxyActual.full_traffic_savings_rate_pct || 0).toFixed(2),
+    '',
+    '',
+    '',
+    `hit_only_pct=${Number(proxyActual.hit_only_compression_rate_pct || 0).toFixed(2)};passthrough_requests=${proxyActual.passthrough_requests}`,
+  ]);
+  pushRow([
+    'summary',
+    'compiler_workbench',
+    '编译台文本缩减',
+    compilerWorkbench.events,
+    '',
+    compilerWorkbench.orig_tokens,
+    compilerWorkbench.reduced_tokens,
+    Number(compilerWorkbench.avg_reduction_pct || 0).toFixed(2),
+    '',
+    '',
+    '',
+    'independent_from_proxy_actual',
+  ]);
+  pushRow([
+    'summary',
+    'dry_run_potential',
+    'Dry-Run 潜在节省',
+    dryRunPotential.requests,
+    dryRunPotential.would_adopt_requests,
+    dryRunPotential.orig_tokens,
+    dryRunPotential.potential_saved_tokens,
+    Number(dryRunPotential.potential_savings_rate_pct || 0).toFixed(2),
+    '',
+    Number(dryRunPotential.estimated_compiler_cost_usd || 0).toFixed(6),
+    '',
+    'observation_only',
+  ]);
+  pushRow([
+    'summary',
+    'upstream_cache_saved_usd',
+    '上游缓存优惠（参考项）',
+    '',
+    '',
+    '',
+    '',
+    '',
+    Number(netSavings.upstream_cache_saved_usd || 0).toFixed(6),
+    '',
+    '',
+    'not_attributed_to_babel_net_savings',
+  ]);
+
+  // Coverage
+  if (coverage) {
+    pushRow([
+      'coverage',
+      'metering_coverage',
+      '计量覆盖率',
+      coverage.total_proxy_requests,
+      coverage.metered_requests,
+      '',
+      '',
+      Number(coverage.metering_coverage_pct || 0).toFixed(2),
+      '',
+      '',
+      '',
+      `unmetered=${coverage.unmetered_requests};complete=${coverage.complete};legacy_v1=${coverage.contains_legacy_v1_data};dropped=${coverage.dropped_entries}`,
+    ]);
+  }
+
+  // Why not compressed
+  for (const item of series.why_not_compressed ?? []) {
+    pushRow([
+      'why_not_compressed',
+      item.code,
+      item.label,
+      item.count,
+      '',
+      item.orig_tokens,
+      0,
+      Number(item.share_pct || 0).toFixed(2),
+      '',
+      '',
+      '',
+      '',
+    ]);
+  }
+
+  // Breakdowns: by_upstream_model
+  for (const row of series.breakdowns?.by_upstream_model ?? []) {
+    const opCost = (Number(row.compiler_cost_usd) || 0) + (Number(row.validator_cost_usd) || 0);
+    pushRow([
+      'by_upstream_model',
+      row.key,
+      '上游模型',
+      row.requests,
+      row.adopted_requests,
+      row.orig_tokens,
+      row.saved_tokens,
+      Number(row.savings_rate_pct || 0).toFixed(2),
+      Number(row.gross_saved_usd || 0).toFixed(6),
+      opCost.toFixed(6),
+      Number(row.net_saved_usd || 0).toFixed(6),
+      '',
+    ]);
+  }
+
+  // Breakdowns: by_client
+  for (const row of series.breakdowns?.by_client ?? []) {
+    pushRow([
+      'by_client',
+      row.key,
+      '客户端',
+      row.requests,
+      row.adopted_requests,
+      row.orig_tokens,
+      row.saved_tokens,
+      Number(row.savings_rate_pct || 0).toFixed(2),
+      '',
+      '',
+      Number(row.net_saved_usd || 0).toFixed(6),
+      '',
+    ]);
+  }
+
+  // Breakdowns: by_strategy
+  for (const row of series.breakdowns?.by_strategy ?? []) {
+    pushRow([
+      'by_strategy',
+      row.key,
+      '压缩策略',
+      row.requests,
+      '',
+      row.orig_tokens,
+      row.saved_tokens,
+      Number(row.savings_rate_pct || 0).toFixed(2),
+      '',
+      '',
+      '',
+      '',
+    ]);
+  }
+
+  // Breakdowns: by_protocol_role
+  for (const row of buildProtocolRoleExportRows(liveBreakdown)) {
+    const ratePct =
+      row.kind === 'role' && row.orig_tokens && row.orig_tokens > 0
+        ? ((row.saved_tokens / row.orig_tokens) * 100).toFixed(2)
+        : '';
+    pushRow([
+      'by_protocol_role',
+      row.key,
+      row.kind === 'protocol' ? '协议' : '角色',
+      row.requests ?? '',
+      row.adopted_count ?? '',
+      row.orig_tokens ?? '',
+      row.saved_tokens,
+      ratePct,
+      '',
+      '',
+      '',
+      row.kind,
+    ]);
+  }
+
+  const unattributedCost = Math.max(0, Number(series.breakdowns?.unattributed_operating_cost_usd) || 0);
+  if (unattributedCost > 0) {
+    pushRow([
+      'summary',
+      'unattributed_operating_cost_usd',
+      '未归属异步/失败开销',
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      unattributedCost.toFixed(6),
+      (-unattributedCost).toFixed(6),
+      'background_warmup_or_failed_upstream',
+    ]);
+  }
+
+  return `\uFEFF${rows.join('\n')}`;
+}
 
 const RANGE_TABS: TabItem<SavingsRange>[] = [
   { id: '1h', label: '1h' },
@@ -36,6 +389,7 @@ const RANGE_LABEL: Record<SavingsRange, string> = {
 };
 
 export default function InsightsPage({ health: propHealth, authRevision, onNavigate }: ViewProps) {
+  const { pushToast } = useToast();
   const runtime = useRuntime();
   const health = runtime.health ?? propHealth;
   const isOffline = runtime.isOffline;
@@ -214,6 +568,36 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
     droppedDetailParts.push(`编译台明细 ${workbenchDetailDropped.toLocaleString()} 条`);
   }
 
+  const handleExportLedger = (format: 'csv' | 'json') => {
+    if (!series) return;
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const input: InsightsLedgerExportInput = {
+      range: displayedRange,
+      series,
+      netSavings,
+      proxyActual,
+      compilerWorkbench,
+      dryRunPotential,
+      coverage,
+      liveBreakdown: health?.breakdown,
+    };
+    if (format === 'csv') {
+      triggerBlobDownload(
+        `babel-cost-ledger-${displayedRange}-${stamp}.csv`,
+        buildInsightsLedgerCSV(input),
+        'text/csv;charset=utf-8',
+      );
+      pushToast({ title: `已导出成本账本 CSV (${displayedRangeLabel})`, tone: 'ok' });
+    } else {
+      triggerBlobDownload(
+        `babel-cost-ledger-${displayedRange}-${stamp}.json`,
+        buildInsightsLedgerJSON(input),
+        'application/json;charset=utf-8',
+      );
+      pushToast({ title: `已导出成本账本 JSON (${displayedRangeLabel})`, tone: 'ok' });
+    }
+  };
+
   return (
     <section className="space-y-4">
       {/* Header (crisp static H1, no DecryptedText scramble) */}
@@ -230,6 +614,24 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
             tone="neutral"
             label={`计量编码 ${health?.profile?.token_encoding || 'estimate'}`}
           />
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={!series}
+            onClick={() => handleExportLedger('json')}
+          >
+            <Download className="h-3 w-3" aria-hidden="true" />
+            <span>导出账本 JSON</span>
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={!series}
+            onClick={() => handleExportLedger('csv')}
+          >
+            <Download className="h-3 w-3" aria-hidden="true" />
+            <span>导出账本 CSV</span>
+          </Button>
           <Button
             size="sm"
             variant="secondary"
@@ -501,6 +903,7 @@ export default function InsightsPage({ health: propHealth, authRevision, onNavig
         totalNetSavedUsd={series?.net_savings?.net_saved_usd}
         operatingCostComplete={netSavings.operating_cost_complete}
         unknownOperatingCostCalls={netSavings.unknown_operating_cost_calls}
+        onNavigate={onNavigate}
       />
     </section>
   );
