@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"hash/maphash"
 	"reflect"
 	"sort"
 	"strings"
@@ -440,7 +441,10 @@ func toolTurnNumbersFromLogicalTurns(turns []logicalToolTurn) map[int]int {
 }
 
 type proxyToolResultOccur struct {
-	hash        [32]byte
+	sha256Hash  [32]byte
+	hasSHA256   bool
+	fastHash    uint64
+	hasFastHash bool
 	text        string
 	turnIndex   int
 	slotGroup   int
@@ -449,6 +453,27 @@ type proxyToolResultOccur struct {
 	blockIdx    int
 	distillMode string
 	epoch       int
+}
+
+func (o *proxyToolResultOccur) getFastHash() uint64 {
+	if !o.hasFastHash {
+		o.fastHash = maphash.String(localMaphashSeed1, o.text)
+		o.hasFastHash = true
+	}
+	return o.fastHash
+}
+
+func (o *proxyToolResultOccur) getSHA256() [32]byte {
+	if !o.hasSHA256 {
+		o.sha256Hash = sha256SumString(o.text)
+		o.hasSHA256 = true
+	}
+	return o.sha256Hash
+}
+
+type toolResultWholeKey struct {
+	length   int
+	fastHash uint64
 }
 
 type proxyToolResultTracker struct {
@@ -476,7 +501,6 @@ func (t *proxyToolResultTracker) recordWithEpoch(text string, turnIndex, slotGro
 		return
 	}
 	t.occurs = append(t.occurs, proxyToolResultOccur{
-		hash:        sha256SumString(text),
 		text:        text,
 		turnIndex:   turnIndex,
 		slotGroup:   slotGroup,
@@ -506,18 +530,28 @@ func formatDuplicateToolResultTarget(occ proxyToolResultOccur) string {
 }
 
 func applyDuplicateBackRef(blocks *[]proxyTextBlock, occ, anchor proxyToolResultOccur, anchorIsEarlier bool, encoding string) {
-	applyDuplicateBackRefContext(context.Background(), blocks, occ, anchor, anchorIsEarlier, encoding)
+	applyDuplicateBackRefContext(context.Background(), blocks, &occ, &anchor, anchorIsEarlier, encoding)
 }
 
-func applyDuplicateBackRefContext(ctx context.Context, blocks *[]proxyTextBlock, occ, anchor proxyToolResultOccur, anchorIsEarlier bool, encoding string) {
-	if occ.blockIdx < 0 || occ.blockIdx >= len(*blocks) {
+func applyDuplicateBackRefContext(ctx context.Context, blocks *[]proxyTextBlock, occ, anchor *proxyToolResultOccur, anchorIsEarlier bool, encoding string) {
+	if occ == nil || anchor == nil || occ.blockIdx < 0 || occ.blockIdx >= len(*blocks) {
 		return
 	}
 	if anchor.turnIndex == occ.turnIndex && anchor.slotGroup == occ.slotGroup {
 		return
 	}
-	targetRef := formatDuplicateToolResultTarget(anchor)
-	sumHex := hex.EncodeToString(occ.hash[:4])
+	targetRef := formatDuplicateToolResultTarget(*anchor)
+	var sum [32]byte
+	if anchor.text == occ.text {
+		sum = anchor.getSHA256()
+		if !occ.hasSHA256 {
+			occ.sha256Hash = sum
+			occ.hasSHA256 = true
+		}
+	} else {
+		sum = occ.getSHA256()
+	}
+	sumHex := hex.EncodeToString(sum[:4])
 	lines := strings.Count(occ.text, "\n") + 1
 	bytesLen := len(occ.text)
 	distilled := occ.distillMode == "epoch" || occ.distillMode == "aggressive"
@@ -559,6 +593,42 @@ func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, b
 	}
 	wholeFolded := make([]bool, len(t.occurs))
 	wholeAnchor := make([]bool, len(t.occurs))
+
+	// Pre-filter by text byte length so unique-length tool outputs skip both maphash
+	// and SHA-256 completely; SHA-256 is deferred lazily until an exact duplicate folds.
+	var dupLengths map[int]bool
+	hasAnyDupLen := false
+	if len(t.occurs) <= 32 {
+		for i := 0; i < len(t.occurs); i++ {
+			li := len(t.occurs[i].text)
+			for j := i + 1; j < len(t.occurs); j++ {
+				if len(t.occurs[j].text) == li {
+					if dupLengths == nil {
+						dupLengths = make(map[int]bool, 4)
+					}
+					dupLengths[li] = true
+					hasAnyDupLen = true
+					break
+				}
+			}
+		}
+	} else {
+		seenLen := make(map[int]uint8, len(t.occurs))
+		for i := range t.occurs {
+			l := len(t.occurs[i].text)
+			if seenLen[l] == 1 {
+				if dupLengths == nil {
+					dupLengths = make(map[int]bool, 4)
+				}
+				dupLengths[l] = true
+				hasAnyDupLen = true
+			}
+			if seenLen[l] < 2 {
+				seenLen[l]++
+			}
+		}
+	}
+
 	if t.distillMode == "epoch" {
 		// In epoch mode, resolve whole-string and code-block dedup strictly epoch-by-epoch
 		// in ascending epoch order (1, 2, ...), ignoring uncommitted/keep_recent turns
@@ -617,38 +687,50 @@ func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, b
 			return -1
 		}
 
-		wholeAnchorByHash := make(map[[32]byte][]int)
-		// Seed earlier immutable prefix turns (e.g. cache_control-protected turns before
-		// the first committed epoch) so committed epochs can fold exact whole-string repeats
-		// pointing backward to the frozen cached prefix without ever mutating it.
-		for k := 0; k < firstCommittedIdx; k++ {
-			occ := t.occurs[k]
-			if occ.blockIdx < 0 {
-				wholeAnchorByHash[occ.hash] = append(wholeAnchorByHash[occ.hash], k)
+		var wholeAnchorByKey map[toolResultWholeKey][]int
+		if hasAnyDupLen {
+			wholeAnchorByKey = make(map[toolResultWholeKey][]int)
+			// Seed earlier immutable prefix turns (e.g. cache_control-protected turns before
+			// the first committed epoch) so committed epochs can fold exact whole-string repeats
+			// pointing backward to the frozen cached prefix without ever mutating it.
+			for k := 0; k < firstCommittedIdx; k++ {
+				occ := &t.occurs[k]
+				if occ.blockIdx < 0 && dupLengths[len(occ.text)] {
+					key := toolResultWholeKey{length: len(occ.text), fastHash: occ.getFastHash()}
+					wholeAnchorByKey[key] = append(wholeAnchorByKey[key], k)
+				}
 			}
 		}
 		for _, ep := range epochNums {
 			indices := committedByEpoch[ep]
-			epochWholeByHash := make(map[[32]byte][]int, len(indices))
-			epochWholeCandidates := make([]int, 0, len(indices))
+			var epochWholeByKey map[toolResultWholeKey][]int
+			var epochWholeCandidates []int
 
 			// 1. Whole-string dedup for epoch ep (newest -> oldest within ep).
-			for p := len(indices) - 1; p >= 0; p-- {
-				k := indices[p]
-				occ := t.occurs[k]
-				matchedAnchor := findWholeAnchor(wholeAnchorByHash[occ.hash], occ.text)
-				if matchedAnchor < 0 {
-					matchedAnchor = findWholeAnchor(epochWholeByHash[occ.hash], occ.text)
-				}
-				if matchedAnchor < 0 {
-					epochWholeByHash[occ.hash] = append(epochWholeByHash[occ.hash], k)
-					epochWholeCandidates = append(epochWholeCandidates, k)
-					continue
-				}
-				applyDuplicateBackRefContext(ctx, blocks, occ, t.occurs[matchedAnchor], matchedAnchor < k, encoding)
-				if occ.blockIdx >= 0 && occ.blockIdx < len(*blocks) && (*blocks)[occ.blockIdx].precompiled != "" {
-					wholeFolded[k] = true
-					wholeAnchor[matchedAnchor] = true
+			if hasAnyDupLen {
+				epochWholeByKey = make(map[toolResultWholeKey][]int, len(indices))
+				epochWholeCandidates = make([]int, 0, len(indices))
+				for p := len(indices) - 1; p >= 0; p-- {
+					k := indices[p]
+					occ := &t.occurs[k]
+					if !dupLengths[len(occ.text)] {
+						continue
+					}
+					key := toolResultWholeKey{length: len(occ.text), fastHash: occ.getFastHash()}
+					matchedAnchor := findWholeAnchor(wholeAnchorByKey[key], occ.text)
+					if matchedAnchor < 0 {
+						matchedAnchor = findWholeAnchor(epochWholeByKey[key], occ.text)
+					}
+					if matchedAnchor < 0 {
+						epochWholeByKey[key] = append(epochWholeByKey[key], k)
+						epochWholeCandidates = append(epochWholeCandidates, k)
+						continue
+					}
+					applyDuplicateBackRefContext(ctx, blocks, occ, &t.occurs[matchedAnchor], matchedAnchor < k, encoding)
+					if occ.blockIdx >= 0 && occ.blockIdx < len(*blocks) && (*blocks)[occ.blockIdx].precompiled != "" {
+						wholeFolded[k] = true
+						wholeAnchor[matchedAnchor] = true
+					}
 				}
 			}
 
@@ -667,33 +749,40 @@ func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, b
 				if adoptedCodeFold[k] {
 					continue
 				}
-				occ := t.occurs[k]
-				wholeAnchorByHash[occ.hash] = append(wholeAnchorByHash[occ.hash], k)
+				occ := &t.occurs[k]
+				key := toolResultWholeKey{length: len(occ.text), fastHash: occ.getFastHash()}
+				wholeAnchorByKey[key] = append(wholeAnchorByKey[key], k)
 			}
 		}
 		return
 	}
 	// Walk newest -> oldest so the newest identical copy is always kept intact,
 	// and every older unprotected duplicate outside keep_recent points to it.
-	newestByHash := make(map[[32]byte][]int, len(t.occurs))
-	for k := len(t.occurs) - 1; k >= 0; k-- {
-		occ := t.occurs[k]
-		bucket := newestByHash[occ.hash]
-		matchedNewest := -1
-		for _, candIdx := range bucket {
-			if t.occurs[candIdx].text == occ.text {
-				matchedNewest = candIdx
-				break
+	if hasAnyDupLen {
+		newestByKey := make(map[toolResultWholeKey][]int, len(t.occurs))
+		for k := len(t.occurs) - 1; k >= 0; k-- {
+			occ := &t.occurs[k]
+			if !dupLengths[len(occ.text)] {
+				continue
 			}
-		}
-		if matchedNewest < 0 {
-			newestByHash[occ.hash] = append(bucket, k)
-			continue
-		}
-		applyDuplicateBackRefContext(ctx, blocks, occ, t.occurs[matchedNewest], false, encoding)
-		if occ.blockIdx >= 0 && occ.blockIdx < len(*blocks) && (*blocks)[occ.blockIdx].precompiled != "" {
-			wholeFolded[k] = true
-			wholeAnchor[matchedNewest] = true
+			key := toolResultWholeKey{length: len(occ.text), fastHash: occ.getFastHash()}
+			bucket := newestByKey[key]
+			matchedNewest := -1
+			for _, candIdx := range bucket {
+				if t.occurs[candIdx].text == occ.text {
+					matchedNewest = candIdx
+					break
+				}
+			}
+			if matchedNewest < 0 {
+				newestByKey[key] = append(bucket, k)
+				continue
+			}
+			applyDuplicateBackRefContext(ctx, blocks, occ, &t.occurs[matchedNewest], false, encoding)
+			if occ.blockIdx >= 0 && occ.blockIdx < len(*blocks) && (*blocks)[occ.blockIdx].precompiled != "" {
+				wholeFolded[k] = true
+				wholeAnchor[matchedNewest] = true
+			}
 		}
 	}
 	t.resolveCodeBlockDuplicatesContext(ctx, blocks, encoding, wholeFolded, wholeAnchor)
@@ -2388,6 +2477,10 @@ func measurePrunedToolsArtifactWithContext(ctx context.Context, tools []any, clo
 }
 
 func measurePrunedToolsArtifactCore(ctx context.Context, tools []any, cloneFirst, skipCacheControl, compactDescs bool, encoding string, wantBeforeJSON bool, knownBeforeTok int, wantAfterRaw, wantPrunedSlice bool) (origTokens int, savedTokens int, beforeJSON string, afterRaw []byte, prunedTools []any, ok bool) {
+	return measurePrunedToolsArtifactCoreWithRaw(ctx, tools, cloneFirst, skipCacheControl, compactDescs, encoding, wantBeforeJSON, knownBeforeTok, nil, wantAfterRaw, wantPrunedSlice)
+}
+
+func measurePrunedToolsArtifactCoreWithRaw(ctx context.Context, tools []any, cloneFirst, skipCacheControl, compactDescs bool, encoding string, wantBeforeJSON bool, knownBeforeTok int, rawToolsSpan []byte, wantAfterRaw, wantPrunedSlice bool) (origTokens int, savedTokens int, beforeJSON string, afterRaw []byte, prunedTools []any, ok bool) {
 	if len(tools) == 0 {
 		return 0, 0, "", nil, nil, false
 	}
@@ -2401,8 +2494,11 @@ func measurePrunedToolsArtifactCore(ctx context.Context, tools []any, cloneFirst
 			return 0, 0, "", nil, nil, false
 		}
 		var beforeTok int
-		if !wantBeforeJSON && knownBeforeTok > 0 {
+		if knownBeforeTok > 0 && (!wantBeforeJSON || len(rawToolsSpan) > 0) {
 			beforeTok = knownBeforeTok
+			if wantBeforeJSON {
+				beforeJSON = string(rawToolsSpan)
+			}
 		} else {
 			beforeBuf, beforeBytes, beforeErr := marshalProxyValueToPooledBuf(tools)
 			if beforeErr != nil {
@@ -2410,7 +2506,11 @@ func measurePrunedToolsArtifactCore(ctx context.Context, tools []any, cloneFirst
 			}
 			if wantBeforeJSON {
 				beforeJSON = string(beforeBytes)
-				beforeTok = countProxyTokensContext(ctx, beforeJSON, encoding)
+				if knownBeforeTok > 0 {
+					beforeTok = knownBeforeTok
+				} else {
+					beforeTok = countProxyTokensContext(ctx, beforeJSON, encoding)
+				}
 			} else {
 				beforeTok = countProxyTokensBytesNoRetain(beforeBytes, encoding)
 			}
@@ -2466,8 +2566,11 @@ func measurePrunedToolsArtifactCore(ctx context.Context, tools []any, cloneFirst
 	// strictly independent of wantBeforeJSON, so enabling/suppressing diagnostic logging never shifts
 	// the request denominator (estOrigTotal / X-Babel-Request-Original-Tokens).
 	var beforeTok int
-	if !wantBeforeJSON && knownBeforeTok > 0 {
+	if knownBeforeTok > 0 && (!wantBeforeJSON || len(rawToolsSpan) > 0) {
 		beforeTok = knownBeforeTok
+		if wantBeforeJSON {
+			beforeJSON = string(rawToolsSpan)
+		}
 	} else {
 		beforeBuf, beforeBytes, beforeErr := marshalProxyValueToPooledBuf(tools)
 		if beforeErr != nil {
@@ -2475,7 +2578,11 @@ func measurePrunedToolsArtifactCore(ctx context.Context, tools []any, cloneFirst
 		}
 		if wantBeforeJSON {
 			beforeJSON = string(beforeBytes)
-			beforeTok = countProxyTokensContext(ctx, beforeJSON, encoding)
+			if knownBeforeTok > 0 {
+				beforeTok = knownBeforeTok
+			} else {
+				beforeTok = countProxyTokensContext(ctx, beforeJSON, encoding)
+			}
 		} else {
 			beforeTok = countProxyTokensBytesNoRetain(beforeBytes, encoding)
 		}
@@ -2598,12 +2705,12 @@ func compactUnprotectedToolSchemasFast(
 					beforeJSON = art.beforeJSON
 				}
 				if beforeJSON == "" {
-					if !toolsSkipped && len(tools) > 0 {
+					if len(rawToolsSpan) > 0 && !toolsMutatedEarlier {
+						beforeJSON = string(rawToolsSpan)
+					} else if !toolsSkipped && len(tools) > 0 {
 						if rawOrig, err := marshalProxyValue(tools); err == nil {
 							beforeJSON = string(rawOrig)
 						}
-					} else if len(rawToolsSpan) > 0 {
-						beforeJSON = string(rawToolsSpan)
 					}
 				}
 				if warmMeta != nil && warmMeta.cachedAfterJSON != "" {
@@ -2631,11 +2738,17 @@ func compactUnprotectedToolSchemasFast(
 	}
 
 	preOrig := 0
-	if !toolsMutatedEarlier && knownOrigTok > 0 {
-		preOrig = knownOrigTok
+	var rawBeforeSpan []byte
+	if !toolsMutatedEarlier {
+		if knownOrigTok > 0 {
+			preOrig = knownOrigTok
+		}
+		if hasRawSpan && len(rawToolsSpan) > 0 {
+			rawBeforeSpan = rawToolsSpan
+		}
 	}
-	origTok, savedTok, beforeStr, afterRaw, prunedTools, okPrune := measurePrunedToolsArtifactCore(
-		ctx, tools, readOnly, skipCacheControl, compactDescs, encoding, wantJSON, preOrig, true, true,
+	origTok, savedTok, beforeStr, afterRaw, prunedTools, okPrune := measurePrunedToolsArtifactCoreWithRaw(
+		ctx, tools, readOnly, skipCacheControl, compactDescs, encoding, wantJSON, preOrig, rawBeforeSpan, true, true,
 	)
 	if !okPrune || savedTok <= 0 {
 		if canCache {

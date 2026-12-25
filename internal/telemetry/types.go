@@ -302,6 +302,8 @@ type BlockReason struct {
 	ReasonCode       ReasonCode `json:"reason_code"`
 	ReasonLabel      string     `json:"reason_label"`
 	ValidationMethod string     `json:"validation_method,omitempty"`
+	OrigTokens       int        `json:"orig_tokens,omitempty"`
+	SavedTokens      int        `json:"saved_tokens,omitempty"`
 }
 
 // ValidationAttempt records an individual validation or repair attempt inside the validate stage.
@@ -320,6 +322,7 @@ type StageTiming struct {
 	Label            string              `json:"label"`
 	Executed         bool                `json:"executed"`
 	Status           string              `json:"status"` // passed | failed | skipped | not_applicable | reused_validation | unknown
+	StartOffsetMs    float64             `json:"start_offset_ms,omitempty"`
 	DurationMs       float64             `json:"duration_ms"`
 	Method           string              `json:"method,omitempty"`
 	Detail           string              `json:"detail,omitempty"`

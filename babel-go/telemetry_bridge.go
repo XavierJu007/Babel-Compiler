@@ -119,23 +119,28 @@ type requestUsageTracker struct {
 	localSaved         atomic.Int64
 	modelCallsRecorded atomic.Bool
 
-	mu                    sync.Mutex
-	compilerCostUSD       float64
-	validatorCostUSD      float64
-	localCompressExecuted bool
-	localCompressDur      time.Duration
-	localCompressMethods  []string
-	cacheLookupExecuted   bool
-	cacheLookupDur        time.Duration
-	cacheValidationMethod string
-	llmCompileExecuted    bool
-	llmCompileSucceeded   bool
-	llmCompileFailed      bool
-	llmErrorDetail        string
-	llmCompileDur         time.Duration
-	llmFallbackUsed       bool
-	llmModels             []string
+	mu                        sync.Mutex
+	startedAt                 time.Time
+	compilerCostUSD           float64
+	validatorCostUSD          float64
+	localCompressExecuted     bool
+	localCompressStartOffset  time.Duration
+	localCompressDur          time.Duration
+	localCompressMethods      []string
+	cacheLookupExecuted       bool
+	cacheLookupStartOffset    time.Duration
+	cacheLookupDur            time.Duration
+	cacheValidationMethod     string
+	llmCompileExecuted        bool
+	llmCompileStartOffset     time.Duration
+	llmCompileSucceeded       bool
+	llmCompileFailed          bool
+	llmErrorDetail            string
+	llmCompileDur             time.Duration
+	llmFallbackUsed           bool
+	llmModels                 []string
 	validationExecuted        bool
+	validationStartOffset     time.Duration
 	validationReused          bool
 	validationRejectionReused bool
 	validationRejectionMethod string
@@ -153,14 +158,35 @@ type requestUsageTracker struct {
 	primaryFallbackReason     string
 }
 
+func newRequestUsageTracker(startedAt time.Time) *requestUsageTracker {
+	if startedAt.IsZero() {
+		startedAt = time.Now()
+	}
+	return &requestUsageTracker{startedAt: startedAt}
+}
+
+func (tr *requestUsageTracker) stageStartOffsetLocked(d time.Duration) time.Duration {
+	if tr.startedAt.IsZero() {
+		return 0
+	}
+	elapsed := time.Since(tr.startedAt) - d
+	if elapsed <= 0 {
+		return time.Nanosecond
+	}
+	return elapsed
+}
+
 type stageObservationsSnapshot struct {
 	localCompressExecuted     bool
+	localCompressStartOffset  time.Duration
 	localCompressDur          time.Duration
 	localCompressMethods      []string
 	cacheLookupExecuted       bool
+	cacheLookupStartOffset    time.Duration
 	cacheLookupDur            time.Duration
 	cacheValidationMethod     string
 	llmCompileExecuted        bool
+	llmCompileStartOffset     time.Duration
 	llmCompileSucceeded       bool
 	llmCompileFailed          bool
 	llmErrorDetail            string
@@ -168,6 +194,7 @@ type stageObservationsSnapshot struct {
 	llmFallbackUsed           bool
 	llmModels                 []string
 	validationExecuted        bool
+	validationStartOffset     time.Duration
 	validationReused          bool
 	validationRejectionReused bool
 	validationRejectionMethod string
@@ -217,20 +244,24 @@ func (tr *requestUsageTracker) snapshotObservations() stageObservationsSnapshot 
 		}
 	}
 	return stageObservationsSnapshot{
-		localCompressExecuted: tr.localCompressExecuted,
-		localCompressDur:      tr.localCompressDur,
-		localCompressMethods:  append([]string(nil), tr.localCompressMethods...),
-		cacheLookupExecuted:   tr.cacheLookupExecuted,
-		cacheLookupDur:        tr.cacheLookupDur,
-		cacheValidationMethod: tr.cacheValidationMethod,
-		llmCompileExecuted:    tr.llmCompileExecuted,
-		llmCompileSucceeded:   tr.llmCompileSucceeded,
-		llmCompileFailed:      tr.llmCompileFailed,
-		llmErrorDetail:        tr.llmErrorDetail,
-		llmCompileDur:         tr.llmCompileDur,
-		llmFallbackUsed:       tr.llmFallbackUsed,
-		llmModels:             append([]string(nil), tr.llmModels...),
+		localCompressExecuted:     tr.localCompressExecuted,
+		localCompressStartOffset:  tr.localCompressStartOffset,
+		localCompressDur:          tr.localCompressDur,
+		localCompressMethods:      append([]string(nil), tr.localCompressMethods...),
+		cacheLookupExecuted:       tr.cacheLookupExecuted,
+		cacheLookupStartOffset:    tr.cacheLookupStartOffset,
+		cacheLookupDur:            tr.cacheLookupDur,
+		cacheValidationMethod:     tr.cacheValidationMethod,
+		llmCompileExecuted:        tr.llmCompileExecuted,
+		llmCompileStartOffset:     tr.llmCompileStartOffset,
+		llmCompileSucceeded:       tr.llmCompileSucceeded,
+		llmCompileFailed:          tr.llmCompileFailed,
+		llmErrorDetail:            tr.llmErrorDetail,
+		llmCompileDur:             tr.llmCompileDur,
+		llmFallbackUsed:           tr.llmFallbackUsed,
+		llmModels:                 append([]string(nil), tr.llmModels...),
 		validationExecuted:        tr.validationExecuted,
+		validationStartOffset:     tr.validationStartOffset,
 		validationReused:          tr.validationReused,
 		validationRejectionReused: tr.validationRejectionReused,
 		validationRejectionMethod: tr.validationRejectionMethod,
@@ -238,16 +269,16 @@ func (tr *requestUsageTracker) snapshotObservations() stageObservationsSnapshot 
 		validationRepaired:        tr.validationRepaired,
 		validationRepairedReused:  tr.validationRepairedReused,
 		validationDur:             tr.validationDur,
-		validationMethod:      tr.validationMethod,
-		validationStatus:      tr.validationStatus,
-		validationIssues:      append([]string(nil), tr.validationIssues...),
-		validationAttempts:    attempts,
-		compilerCostUSD:       tr.compilerCostUSD,
-		validatorCostUSD:      tr.validatorCostUSD,
-		blockReasons:          append([]telemetry.BlockReason(nil), tr.blockReasons...),
-		primaryFallbackCode:   tr.primaryFallbackCode,
-		primaryFallbackStrat:  tr.primaryFallbackStrat,
-		primaryFallbackReason: tr.primaryFallbackReason,
+		validationMethod:          tr.validationMethod,
+		validationStatus:          tr.validationStatus,
+		validationIssues:          append([]string(nil), tr.validationIssues...),
+		validationAttempts:        attempts,
+		compilerCostUSD:           tr.compilerCostUSD,
+		validatorCostUSD:          tr.validatorCostUSD,
+		blockReasons:              append([]telemetry.BlockReason(nil), tr.blockReasons...),
+		primaryFallbackCode:       tr.primaryFallbackCode,
+		primaryFallbackStrat:      tr.primaryFallbackStrat,
+		primaryFallbackReason:     tr.primaryFallbackReason,
 	}
 }
 
@@ -289,9 +320,22 @@ func blockReasonPriority(code telemetry.ReasonCode) int {
 }
 
 func recordRequestBlockReason(ctx context.Context, role, strategy string, code telemetry.ReasonCode, reason, validationMethod string) {
+	recordRequestBlockReasonWithTokens(ctx, role, strategy, code, reason, validationMethod, 0, 0)
+}
+
+func recordRequestBlockReasonWithTokens(ctx context.Context, role, strategy string, code telemetry.ReasonCode, reason, validationMethod string, origTokens, savedTokens int) {
 	tr := requestTrackerFromContext(ctx)
 	if tr == nil || code == "" {
 		return
+	}
+	if origTokens < 0 {
+		origTokens = 0
+	}
+	if savedTokens < 0 {
+		savedTokens = 0
+	}
+	if origTokens > 0 && savedTokens > origTokens {
+		savedTokens = origTokens
 	}
 	role, _ = redactSecretText(role)
 	reason, _ = redactSecretText(reason)
@@ -303,6 +347,8 @@ func recordRequestBlockReason(ctx context.Context, role, strategy string, code t
 		ReasonCode:       code,
 		ReasonLabel:      label,
 		ValidationMethod: validationMethod,
+		OrigTokens:       origTokens,
+		SavedTokens:      savedTokens,
 	})
 	if telemetry.IsNotCompressedReason(code) && blockReasonPriority(code) > blockReasonPriority(tr.primaryFallbackCode) {
 		tr.primaryFallbackCode = code
@@ -394,12 +440,18 @@ func recordRequestLocalCompressObservationWithGuard(ctx context.Context, d time.
 		tr.usedLocal.Store(true)
 	}
 	tr.mu.Lock()
+	if !tr.localCompressExecuted {
+		tr.localCompressStartOffset = tr.stageStartOffsetLocked(d)
+	}
 	tr.localCompressExecuted = true
 	tr.localCompressDur += d
 	if method != "" {
 		tr.localCompressMethods = appendUniqueStr(tr.localCompressMethods, method)
 	}
 	if guardMethod != "" {
+		if !tr.validationExecuted {
+			tr.validationStartOffset = tr.stageStartOffsetLocked(guardsDur)
+		}
 		tr.validationExecuted = true
 		tr.validationDur += guardsDur
 		if validationMethodRank(guardMethod) > validationMethodRank(tr.validationMethod) || tr.validationMethod == "" {
@@ -437,6 +489,9 @@ func recordRequestCacheLookupObservation(ctx context.Context, d time.Duration, h
 		tr.usedCache.Store(true)
 	}
 	tr.mu.Lock()
+	if !tr.cacheLookupExecuted {
+		tr.cacheLookupStartOffset = tr.stageStartOffsetLocked(d)
+	}
 	tr.cacheLookupExecuted = true
 	tr.cacheLookupDur += d
 	if hit {
@@ -454,6 +509,9 @@ func recordRequestLLMCompileObservation(ctx context.Context, d time.Duration, fa
 		return
 	}
 	tr.mu.Lock()
+	if !tr.llmCompileExecuted {
+		tr.llmCompileStartOffset = tr.stageStartOffsetLocked(d)
+	}
 	tr.llmCompileExecuted = true
 	tr.llmCompileDur += d
 	if fallback {
@@ -506,6 +564,9 @@ func recordRequestValidationObservation(ctx context.Context, method, status stri
 		}
 	}
 	tr.mu.Lock()
+	if !tr.validationExecuted {
+		tr.validationStartOffset = tr.stageStartOffsetLocked(d)
+	}
 	tr.validationExecuted = true
 	tr.validationDur += d
 	if validationMethodRank(method) > validationMethodRank(tr.validationMethod) || tr.validationMethod == "" {
@@ -553,6 +614,9 @@ func recordRequestValidationRepaired(ctx context.Context, method string, reused 
 			Detail:  detail,
 		})
 	} else {
+		if !tr.validationExecuted {
+			tr.validationStartOffset = tr.stageStartOffsetLocked(0)
+		}
 		tr.validationExecuted = true
 		tr.validationStatus = "passed"
 		if validationMethodRank(method) > validationMethodRank(tr.validationMethod) || tr.validationMethod == "" {

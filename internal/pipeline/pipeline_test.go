@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -117,5 +118,90 @@ func TestResolveDecisionAndStageTrace(t *testing.T) {
 	}
 	if len(dryLocal.WhyAdopted) == 0 || !strings.Contains(dryLocal.WhyAdopted[0], "Dry-Run") || !strings.Contains(dryLocal.WhyAdopted[0], "本地") {
 		t.Fatalf("unexpected dry-run local_fast WhyAdopted: %+v", dryLocal.WhyAdopted)
+	}
+}
+
+func TestStageTraceStartOffsetMs(t *testing.T) {
+	trace := NewStageTrace()
+
+	// Explicit StartOffset on executed stages must be rounded and monotonic.
+	trace.RecordObservation(StageObservation{
+		Stage:       StageExtractBlocks,
+		Executed:    true,
+		Status:      StageStatusPassed,
+		StartOffset: 500 * time.Microsecond,
+		Duration:    1200 * time.Microsecond,
+	})
+	trace.RecordObservation(StageObservation{
+		Stage:       StageLocalCompress,
+		Executed:    true,
+		Status:      StageStatusPassed,
+		StartOffset: 1700 * time.Microsecond,
+		Duration:    800 * time.Microsecond,
+	})
+
+	// Unexecuted stage MUST keep StartOffsetMs == 0 and DurationMs == 0 even if non-zero durations are passed.
+	trace.RecordObservation(StageObservation{
+		Stage:       StageLLMCompile,
+		Executed:    false,
+		Status:      StageStatusNotApplicable,
+		StartOffset: 10 * time.Millisecond,
+		Duration:    5 * time.Millisecond,
+	})
+
+	// Implicit StartOffset fallback (obs.StartOffset == 0) computes elapsed = max(0, since(startedAt) - Duration).
+	time.Sleep(5 * time.Millisecond)
+	trace.RecordObservation(StageObservation{
+		Stage:    StageUpstreamForward,
+		Executed: true,
+		Status:   StageStatusPassed,
+		Duration: 1 * time.Millisecond,
+	})
+
+	// Implicit StartOffset when Duration > elapsed since startedAt clamps cleanly to 0 (never negative).
+	trace.RecordObservation(StageObservation{
+		Stage:    StageValidate,
+		Executed: true,
+		Status:   StageStatusPassed,
+		Duration: 10 * time.Second,
+	})
+
+	stages := trace.Stages()
+	if len(stages) != 5 {
+		t.Fatalf("expected 5 stages, got %d", len(stages))
+	}
+	if stages[0].StartOffsetMs != 0.5 || stages[0].DurationMs != 1.2 {
+		t.Fatalf("stage 0 unexpected timing: %+v", stages[0])
+	}
+	if stages[1].StartOffsetMs != 1.7 || stages[1].DurationMs != 0.8 {
+		t.Fatalf("stage 1 unexpected timing: %+v", stages[1])
+	}
+	if stages[1].StartOffsetMs < stages[0].StartOffsetMs {
+		t.Fatalf("expected monotonic executed offsets: %v < %v", stages[1].StartOffsetMs, stages[0].StartOffsetMs)
+	}
+	if stages[2].Executed || stages[2].StartOffsetMs != 0 || stages[2].DurationMs != 0 {
+		t.Fatalf("unexecuted stage must not fabricate timings: %+v", stages[2])
+	}
+	if stages[3].StartOffsetMs <= 0 {
+		t.Fatalf("expected positive implicit start_offset_ms after sleep, got %+v", stages[3])
+	}
+	if stages[4].StartOffsetMs != 0 {
+		t.Fatalf("expected clamped 0 start_offset_ms when duration exceeds trace age, got %+v", stages[4])
+	}
+
+	// Verify JSON omitempty behavior: unexecuted stage omits start_offset_ms, executed > 0 includes it.
+	rawExec, err := json.Marshal(stages[0])
+	if err != nil {
+		t.Fatalf("marshal executed stage: %v", err)
+	}
+	if !strings.Contains(string(rawExec), `"start_offset_ms":0.5`) {
+		t.Fatalf("expected start_offset_ms in executed stage JSON: %s", string(rawExec))
+	}
+	rawSkip, err := json.Marshal(stages[2])
+	if err != nil {
+		t.Fatalf("marshal skipped stage: %v", err)
+	}
+	if strings.Contains(string(rawSkip), `"start_offset_ms"`) {
+		t.Fatalf("expected unexecuted stage JSON to omit start_offset_ms: %s", string(rawSkip))
 	}
 }

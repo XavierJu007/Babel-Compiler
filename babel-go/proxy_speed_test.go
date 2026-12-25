@@ -1022,10 +1022,16 @@ func TestProxyToolResultTrackerRecordHashParity(t *testing.T) {
 	}
 	for i, s := range samples {
 		tracker.record(s, i+1, 0, "call_1", "shell", "off", i)
-		got := tracker.occurs[i].hash
+		if tracker.occurs[i].hasSHA256 {
+			t.Fatalf("sample %d unexpectedly computed SHA-256 eagerly during record()", i)
+		}
+		got := tracker.occurs[i].getSHA256()
 		want := sha256.Sum256([]byte(s))
 		if got != want {
 			t.Fatalf("sample %d hash mismatch: got=%x want=%x", i, got, want)
+		}
+		if !tracker.occurs[i].hasSHA256 {
+			t.Fatalf("sample %d expected lazy SHA-256 to be cached after getSHA256()", i)
 		}
 	}
 }

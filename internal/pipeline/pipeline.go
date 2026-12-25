@@ -41,12 +41,16 @@ func StageLabel(name string) string {
 
 // StageTrace records ordered stage timings for a single proxy request.
 type StageTrace struct {
-	stages []telemetry.StageTiming
+	startedAt time.Time
+	stages    []telemetry.StageTiming
 }
 
 // NewStageTrace creates an empty StageTrace with preallocated capacity for the 6 standard stages.
 func NewStageTrace() *StageTrace {
-	return &StageTrace{stages: make([]telemetry.StageTiming, 0, 6)}
+	return &StageTrace{
+		startedAt: time.Now(),
+		stages:    make([]telemetry.StageTiming, 0, 6),
+	}
 }
 
 func roundMs(d time.Duration) float64 {
@@ -70,6 +74,7 @@ type StageObservation struct {
 	Stage            string
 	Executed         bool
 	Status           string // passed | failed | skipped | not_applicable | reused_validation | reused_rejection | unknown
+	StartOffset      time.Duration
 	Duration         time.Duration
 	Method           string
 	Detail           string
@@ -110,9 +115,21 @@ func (t *StageTrace) RecordObservation(obs StageObservation) {
 	if t == nil {
 		return
 	}
+	startOffsetMs := 0.0
 	durMs := 0.0
-	if obs.Executed && obs.Duration > 0 {
-		durMs = roundMs(obs.Duration)
+	if obs.Executed {
+		if obs.Duration > 0 {
+			durMs = roundMs(obs.Duration)
+		}
+		if obs.StartOffset > 0 {
+			startOffsetMs = roundMs(obs.StartOffset)
+		} else if !t.startedAt.IsZero() {
+			elapsed := time.Since(t.startedAt) - obs.Duration
+			if elapsed < 0 {
+				elapsed = 0
+			}
+			startOffsetMs = roundMs(elapsed)
+		}
 	}
 	var ev []string
 	if len(obs.Evidence) > 0 {
@@ -134,6 +151,7 @@ func (t *StageTrace) RecordObservation(obs StageObservation) {
 		Label:            StageLabel(obs.Stage),
 		Executed:         obs.Executed,
 		Status:           normalizeStageStatus(obs.Status, obs.Executed),
+		StartOffsetMs:    startOffsetMs,
 		DurationMs:       durMs,
 		Method:           obs.Method,
 		Detail:           obs.Detail,

@@ -52,13 +52,19 @@ var (
 	}
 )
 
+const (
+	historyModeNone uint8 = iota
+	historyModeMessages
+	historyModeGemini
+)
+
 type proxyJSONParser struct {
 	raw               []byte
 	pos               int
 	depth             int
 	buf               []byte
 	skipNestedRawArgs bool
-	inMessageHistory  bool
+	historyMode       uint8
 }
 
 func (p *proxyJSONParser) skipWS() {
@@ -95,6 +101,232 @@ func parseHex4(b []byte) (rune, bool) {
 	return v, true
 }
 
+var (
+	anyEmptyJSONArray        any = []any{}
+	anyStrEmpty              any = ""
+	anyStrAny                any = "any"
+	anyStrText               any = "text"
+	anyStrTool               any = "tool"
+	anyStrUser               any = "user"
+	anyStrNull               any = "null"
+	anyStrAuto               any = "auto"
+	anyStrNone               any = "none"
+	anyStrArray              any = "array"
+	anyStrModel              any = "model"
+	anyStrImage              any = "image"
+	anyStrString             any = "string"
+	anyStrObject             any = "object"
+	anyStrSystem             any = "system"
+	anyStrNumber             any = "number"
+	anyStrBase64             any = "base64"
+	anyStrBoolean            any = "boolean"
+	anyStrInteger            any = "integer"
+	anyStrMessage            any = "message"
+	anyStrFunction           any = "function"
+	anyStrToolUse            any = "tool_use"
+	anyStrThinking           any = "thinking"
+	anyStrRequired           any = "required"
+	anyStrAssistant          any = "assistant"
+	anyStrDeveloper          any = "developer"
+	anyStrEphemeral          any = "ephemeral"
+	anyStrReasoning          any = "reasoning"
+	anyStrInputText          any = "input_text"
+	anyStrOutputText         any = "output_text"
+	anyStrToolResult         any = "tool_result"
+	anyStrFunctionCall       any = "function_call"
+	anyStrFunctionCallOutput any = "function_call_output"
+
+	anyNumNeg1 any = json.Number("-1")
+	anyNum0    any = json.Number("0")
+	anyNum1    any = json.Number("1")
+	anyNum2    any = json.Number("2")
+	anyNum3    any = json.Number("3")
+	anyNum4    any = json.Number("4")
+	anyNum5    any = json.Number("5")
+	anyNum6    any = json.Number("6")
+	anyNum7    any = json.Number("7")
+	anyNum8    any = json.Number("8")
+	anyNum9    any = json.Number("9")
+	anyNum10   any = json.Number("10")
+	anyNum16   any = json.Number("16")
+	anyNum32   any = json.Number("32")
+	anyNum64   any = json.Number("64")
+	anyNum100  any = json.Number("100")
+	anyNum128  any = json.Number("128")
+	anyNum256  any = json.Number("256")
+	anyNum512  any = json.Number("512")
+	anyNum1000 any = json.Number("1000")
+	anyNum1024 any = json.Number("1024")
+	anyNum2048 any = json.Number("2048")
+	anyNum4096 any = json.Number("4096")
+	anyNum8192 any = json.Number("8192")
+)
+
+func internCommonJSONStringAny(b []byte) (any, bool) {
+	switch len(b) {
+	case 0:
+		return anyStrEmpty, true
+	case 3:
+		if string(b) == "any" {
+			return anyStrAny, true
+		}
+	case 4:
+		switch string(b) {
+		case "text":
+			return anyStrText, true
+		case "tool":
+			return anyStrTool, true
+		case "user":
+			return anyStrUser, true
+		case "null":
+			return anyStrNull, true
+		case "auto":
+			return anyStrAuto, true
+		case "none":
+			return anyStrNone, true
+		}
+	case 5:
+		switch string(b) {
+		case "array":
+			return anyStrArray, true
+		case "model":
+			return anyStrModel, true
+		case "image":
+			return anyStrImage, true
+		}
+	case 6:
+		switch string(b) {
+		case "string":
+			return anyStrString, true
+		case "object":
+			return anyStrObject, true
+		case "system":
+			return anyStrSystem, true
+		case "number":
+			return anyStrNumber, true
+		case "base64":
+			return anyStrBase64, true
+		}
+	case 7:
+		switch string(b) {
+		case "boolean":
+			return anyStrBoolean, true
+		case "integer":
+			return anyStrInteger, true
+		case "message":
+			return anyStrMessage, true
+		}
+	case 8:
+		switch string(b) {
+		case "function":
+			return anyStrFunction, true
+		case "tool_use":
+			return anyStrToolUse, true
+		case "thinking":
+			return anyStrThinking, true
+		case "required":
+			return anyStrRequired, true
+		}
+	case 9:
+		switch string(b) {
+		case "assistant":
+			return anyStrAssistant, true
+		case "developer":
+			return anyStrDeveloper, true
+		case "ephemeral":
+			return anyStrEphemeral, true
+		case "reasoning":
+			return anyStrReasoning, true
+		}
+	case 10:
+		if string(b) == "input_text" {
+			return anyStrInputText, true
+		}
+	case 11:
+		switch string(b) {
+		case "tool_result":
+			return anyStrToolResult, true
+		case "output_text":
+			return anyStrOutputText, true
+		}
+	case 13:
+		if string(b) == "function_call" {
+			return anyStrFunctionCall, true
+		}
+	case 20:
+		if string(b) == "function_call_output" {
+			return anyStrFunctionCallOutput, true
+		}
+	}
+	return nil, false
+}
+
+func internCommonJSONNumberAny(b []byte) (any, bool) {
+	switch len(b) {
+	case 1:
+		switch b[0] {
+		case '0':
+			return anyNum0, true
+		case '1':
+			return anyNum1, true
+		case '2':
+			return anyNum2, true
+		case '3':
+			return anyNum3, true
+		case '4':
+			return anyNum4, true
+		case '5':
+			return anyNum5, true
+		case '6':
+			return anyNum6, true
+		case '7':
+			return anyNum7, true
+		case '8':
+			return anyNum8, true
+		case '9':
+			return anyNum9, true
+		}
+	case 2:
+		switch string(b) {
+		case "-1":
+			return anyNumNeg1, true
+		case "10":
+			return anyNum10, true
+		case "16":
+			return anyNum16, true
+		case "32":
+			return anyNum32, true
+		case "64":
+			return anyNum64, true
+		}
+	case 3:
+		switch string(b) {
+		case "100":
+			return anyNum100, true
+		case "128":
+			return anyNum128, true
+		case "256":
+			return anyNum256, true
+		case "512":
+			return anyNum512, true
+		}
+	case 4:
+		switch string(b) {
+		case "1000":
+			return anyNum1000, true
+		case "1024":
+			return anyNum1024, true
+		case "2048":
+			return anyNum2048, true
+		case "4096":
+			return anyNum4096, true
+		case "8192":
+			return anyNum8192, true
+		}
+	}
+	return nil, false
+}
+
 func internCommonJSONString(b []byte) (string, bool) {
 	switch len(b) {
 	case 0:
@@ -125,6 +357,8 @@ func internCommonJSONString(b []byte) (string, bool) {
 			return "enum", true
 		case "args":
 			return "args", true
+		case "data":
+			return "data", true
 		}
 	case 5:
 		switch string(b) {
@@ -140,6 +374,8 @@ func internCommonJSONString(b []byte) (string, bool) {
 			return "parts", true
 		case "array":
 			return "array", true
+		case "title":
+			return "title", true
 		}
 	case 6:
 		switch string(b) {
@@ -153,6 +389,12 @@ func internCommonJSONString(b []byte) (string, bool) {
 			return "output", true
 		case "number":
 			return "number", true
+		case "format":
+			return "format", true
+		case "strict":
+			return "strict", true
+		case "source":
+			return "source", true
 		}
 	case 7:
 		switch string(b) {
@@ -168,6 +410,10 @@ func internCommonJSONString(b []byte) (string, bool) {
 			return "call_id", true
 		case "thought":
 			return "thought", true
+		case "message":
+			return "message", true
+		case "$schema":
+			return "$schema", true
 		}
 	case 8:
 		switch string(b) {
@@ -181,6 +427,12 @@ func internCommonJSONString(b []byte) (string, bool) {
 			return "response", true
 		case "contents":
 			return "contents", true
+		case "tool_use":
+			return "tool_use", true
+		case "examples":
+			return "examples", true
+		case "thinking":
+			return "thinking", true
 		}
 	case 9:
 		switch string(b) {
@@ -188,6 +440,14 @@ func internCommonJSONString(b []byte) (string, bool) {
 			return "assistant", true
 		case "arguments":
 			return "arguments", true
+		case "developer":
+			return "developer", true
+		case "signature":
+			return "signature", true
+		case "reasoning":
+			return "reasoning", true
+		case "ephemeral":
+			return "ephemeral", true
 		}
 	case 10:
 		switch string(b) {
@@ -208,6 +468,8 @@ func internCommonJSONString(b []byte) (string, bool) {
 			return "tool_result", true
 		case "tool_use_id":
 			return "tool_use_id", true
+		case "output_text":
+			return "output_text", true
 		}
 	case 12:
 		switch string(b) {
@@ -236,11 +498,19 @@ func internCommonJSONString(b []byte) (string, bool) {
 		switch string(b) {
 		case "systemInstruction":
 			return "systemInstruction", true
+		case "reasoning_content":
+			return "reasoning_content", true
+		case "encrypted_content":
+			return "encrypted_content", true
 		}
 	case 20:
 		switch string(b) {
 		case "additionalProperties":
 			return "additionalProperties", true
+		case "function_call_output":
+			return "function_call_output", true
+		case "parametersJsonSchema":
+			return "parametersJsonSchema", true
 		}
 	}
 	return "", false
@@ -253,6 +523,56 @@ const (
 	swarJSONBackslash = 0x5c5c5c5c5c5c5c5c
 	swarJSONCtrl      = 0x2020202020202020
 )
+
+func (p *proxyJSONParser) parseStringAny() (any, error) {
+	p.pos++ // skip opening '"'
+	start := p.pos
+	i := start
+	raw := p.raw
+	n := len(raw)
+	for i < n {
+		for i+8 <= n {
+			w := binary.LittleEndian.Uint64(raw[i:])
+			q := w ^ swarJSONQuote
+			bs := w ^ swarJSONBackslash
+			// Triggers on any byte < 0x20, >= 0x80, '"', or '\\'.
+			mask := (w | (w - swarJSONCtrl) | ((q - swarJSONLo) &^ q) | ((bs - swarJSONLo) &^ bs)) & swarJSONHi
+			if mask != 0 {
+				i += bits.TrailingZeros64(mask) >> 3
+				break
+			}
+			i += 8
+		}
+		if i >= n {
+			break
+		}
+		b := raw[i]
+		if b == '"' {
+			p.pos = i + 1
+			seg := raw[start:i]
+			if v, ok := internCommonJSONStringAny(seg); ok {
+				return v, nil
+			}
+			return string(seg), nil
+		}
+		if b == '\\' {
+			return p.parseStringSlow(start, i)
+		}
+		if b < 0x20 {
+			return nil, fmt.Errorf("invalid unescaped control byte 0x%02x in JSON string", b)
+		}
+		if b >= 0x80 {
+			r, size := utf8.DecodeRune(raw[i:])
+			if r == utf8.RuneError && size == 1 {
+				return p.parseStringSlow(start, i)
+			}
+			i += size
+			continue
+		}
+		i++
+	}
+	return nil, fmt.Errorf("unterminated JSON string")
+}
 
 func (p *proxyJSONParser) parseString() (string, error) {
 	p.pos++ // skip opening '"'
@@ -450,7 +770,7 @@ func (p *proxyJSONParser) parseStringSlow(start, i int) (string, error) {
 	return "", fmt.Errorf("unterminated JSON string")
 }
 
-func (p *proxyJSONParser) parseNumber() (json.Number, error) {
+func (p *proxyJSONParser) scanNumberEnd() (int, error) {
 	raw := p.raw
 	n := len(raw)
 	start := p.pos
@@ -459,7 +779,7 @@ func (p *proxyJSONParser) parseNumber() (json.Number, error) {
 		i++
 	}
 	if i >= n {
-		return "", fmt.Errorf("invalid JSON number at offset %d", start)
+		return 0, fmt.Errorf("invalid JSON number at offset %d", start)
 	}
 	if raw[i] == '0' {
 		i++
@@ -469,12 +789,12 @@ func (p *proxyJSONParser) parseNumber() (json.Number, error) {
 			i++
 		}
 	} else {
-		return "", fmt.Errorf("invalid JSON number at offset %d", start)
+		return 0, fmt.Errorf("invalid JSON number at offset %d", start)
 	}
 	if i < n && raw[i] == '.' {
 		i++
 		if i >= n || raw[i] < '0' || raw[i] > '9' {
-			return "", fmt.Errorf("invalid JSON number fraction at offset %d", start)
+			return 0, fmt.Errorf("invalid JSON number fraction at offset %d", start)
 		}
 		for i < n && raw[i] >= '0' && raw[i] <= '9' {
 			i++
@@ -486,14 +806,37 @@ func (p *proxyJSONParser) parseNumber() (json.Number, error) {
 			i++
 		}
 		if i >= n || raw[i] < '0' || raw[i] > '9' {
-			return "", fmt.Errorf("invalid JSON number exponent at offset %d", start)
+			return 0, fmt.Errorf("invalid JSON number exponent at offset %d", start)
 		}
 		for i < n && raw[i] >= '0' && raw[i] <= '9' {
 			i++
 		}
 	}
-	p.pos = i
-	return json.Number(string(raw[start:i])), nil
+	return i, nil
+}
+
+func (p *proxyJSONParser) parseNumberAny() (any, error) {
+	start := p.pos
+	end, err := p.scanNumberEnd()
+	if err != nil {
+		return nil, err
+	}
+	p.pos = end
+	seg := p.raw[start:end]
+	if v, ok := internCommonJSONNumberAny(seg); ok {
+		return v, nil
+	}
+	return json.Number(string(seg)), nil
+}
+
+func (p *proxyJSONParser) parseNumber() (json.Number, error) {
+	start := p.pos
+	end, err := p.scanNumberEnd()
+	if err != nil {
+		return "", err
+	}
+	p.pos = end
+	return json.Number(string(p.raw[start:end])), nil
 }
 
 func (p *proxyJSONParser) parseObject() (map[string]any, error) {
@@ -523,9 +866,9 @@ func (p *proxyJSONParser) parseObject() (map[string]any, error) {
 			return nil, fmt.Errorf("expected ':' in JSON object at offset %d", p.pos)
 		}
 		p.pos++
-		if p.skipNestedRawArgs && p.inMessageHistory && p.depth > 1 {
+		if p.skipNestedRawArgs && p.historyMode != historyModeNone && p.depth > 1 {
 			switch key {
-			case "args", "input", "inlineData", "fileData", "executableCode", "codeExecutionResult", "summary":
+			case "args", "input", "inlineData", "inline_data", "fileData", "executableCode", "executable_code", "codeExecutionResult", "code_execution_result", "summary":
 				p.skipWS()
 				if p.pos < len(p.raw) && (p.raw[p.pos] == '{' || p.raw[p.pos] == '[') {
 					valStart := p.pos
@@ -533,6 +876,64 @@ func (p *proxyJSONParser) parseObject() (map[string]any, error) {
 						p.pos = valEnd
 						m[key] = json.RawMessage(p.raw[valStart:valEnd])
 						goto afterObjField
+					}
+				}
+			case "cache_control":
+				p.skipWS()
+				if p.pos < len(p.raw) && p.raw[p.pos] == '{' {
+					valStart := p.pos
+					if valEnd, ok := skipJSONValue(p.raw, valStart); ok {
+						p.pos = valEnd
+						m[key] = json.RawMessage(p.raw[valStart:valEnd])
+						goto afterObjField
+					}
+				}
+			case "source":
+				if p.historyMode == historyModeMessages {
+					p.skipWS()
+					if p.pos < len(p.raw) && p.raw[p.pos] == '{' {
+						valStart := p.pos
+						if valEnd, ok := skipJSONValue(p.raw, valStart); ok {
+							p.pos = valEnd
+							m[key] = json.RawMessage(p.raw[valStart:valEnd])
+							goto afterObjField
+						}
+					}
+				}
+			case "signature", "encrypted_content", "reasoning_content":
+				if p.historyMode == historyModeMessages {
+					p.skipWS()
+					if p.pos < len(p.raw) && p.raw[p.pos] == '"' {
+						valStart := p.pos
+						if valEnd, ok := scanJSONStringEnd(p.raw, valStart); ok {
+							p.pos = valEnd
+							m[key] = json.RawMessage(p.raw[valStart:valEnd])
+							goto afterObjField
+						}
+					}
+				}
+			case "reasoning":
+				if p.historyMode == historyModeMessages {
+					p.skipWS()
+					if p.pos < len(p.raw) && (p.raw[p.pos] == '"' || p.raw[p.pos] == '{' || p.raw[p.pos] == '[') {
+						valStart := p.pos
+						if valEnd, ok := skipJSONValue(p.raw, valStart); ok {
+							p.pos = valEnd
+							m[key] = json.RawMessage(p.raw[valStart:valEnd])
+							goto afterObjField
+						}
+					}
+				}
+			case "data":
+				if p.historyMode == historyModeMessages && m["type"] == "redacted_thinking" {
+					p.skipWS()
+					if p.pos < len(p.raw) && p.raw[p.pos] == '"' {
+						valStart := p.pos
+						if valEnd, ok := scanJSONStringEnd(p.raw, valStart); ok {
+							p.pos = valEnd
+							m[key] = json.RawMessage(p.raw[valStart:valEnd])
+							goto afterObjField
+						}
 					}
 				}
 			}
@@ -562,7 +963,7 @@ func (p *proxyJSONParser) parseObject() (map[string]any, error) {
 	}
 }
 
-func (p *proxyJSONParser) parseArray() ([]any, error) {
+func (p *proxyJSONParser) parseArrayAny() (any, error) {
 	p.pos++ // skip '['
 	p.depth++
 	if p.depth > maxProxyJSONDepth {
@@ -572,7 +973,7 @@ func (p *proxyJSONParser) parseArray() ([]any, error) {
 	if p.pos < len(p.raw) && p.raw[p.pos] == ']' {
 		p.pos++
 		p.depth--
-		return []any{}, nil
+		return anyEmptyJSONArray, nil
 	}
 	arr := make([]any, 0, 4)
 	for {
@@ -607,9 +1008,9 @@ func (p *proxyJSONParser) parseValue() (any, error) {
 	case '{':
 		return p.parseObject()
 	case '[':
-		return p.parseArray()
+		return p.parseArrayAny()
 	case '"':
-		return p.parseString()
+		return p.parseStringAny()
 	case 't':
 		if p.pos+4 <= len(p.raw) && string(p.raw[p.pos:p.pos+4]) == "true" {
 			p.pos += 4
@@ -630,7 +1031,7 @@ func (p *proxyJSONParser) parseValue() (any, error) {
 		return nil, fmt.Errorf("invalid JSON literal at offset %d", p.pos)
 	default:
 		if p.raw[p.pos] == '-' || (p.raw[p.pos] >= '0' && p.raw[p.pos] <= '9') {
-			return p.parseNumber()
+			return p.parseNumberAny()
 		}
 		return nil, fmt.Errorf("unexpected character %q at offset %d", p.raw[p.pos], p.pos)
 	}
@@ -705,11 +1106,16 @@ func (p *proxyJSONParser) parseTopLevelObjectWithToolsFastPath(query *toolWarmDe
 			}
 		}
 		{
-			if p.skipNestedRawArgs && (key == "messages" || key == "input" || key == "contents") {
-				p.inMessageHistory = true
+			if p.skipNestedRawArgs {
+				switch key {
+				case "messages", "input":
+					p.historyMode = historyModeMessages
+				case "contents":
+					p.historyMode = historyModeGemini
+				}
 			}
 			val, err := p.parseValue()
-			p.inMessageHistory = false
+			p.historyMode = historyModeNone
 			if err != nil {
 				return nil, toolsFastDecodeResult{}, err
 			}
@@ -2664,8 +3070,12 @@ func compileProxyBlocksCore(ctx context.Context, protocol string, blocks []proxy
 		if !isToolDesc {
 			*estOrig += r.origTok
 		}
+		blockSaved := 0
+		if r.compiled != b.text && r.origTok > r.compTok {
+			blockSaved = r.origTok - r.compTok
+		}
 		if r.reasonCode != "" {
-			recordRequestBlockReason(ctx, b.role, r.strategy, r.reasonCode, r.reason, r.validationMethod)
+			recordRequestBlockReasonWithTokens(ctx, b.role, r.strategy, r.reasonCode, r.reason, r.validationMethod, r.origTok, blockSaved)
 		}
 		if !isToolDesc {
 			if dryRun || r.compiled == b.text || r.compTok >= r.origTok {
@@ -4637,7 +5047,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		blocks       []proxyTextBlock
 	)
 	compileStart := time.Now()
-	usageTracker := &requestUsageTracker{}
+	usageTracker := newRequestUsageTracker(compileStart)
 	stageTrace := pipeline.NewStageTrace()
 	compileCtx := withRequestUsageTracker(r.Context(), usageTracker)
 	compileCtx = withRequestTokenCache(compileCtx)
@@ -4677,11 +5087,12 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		estOrigTotal = ptInsp.reqOrigTokens
 		estCompTotal = ptInsp.reqOrigTokens
 		stageTrace.RecordObservation(pipeline.StageObservation{
-			Stage:    pipeline.StageExtractBlocks,
-			Executed: true,
-			Status:   pipeline.StageStatusPassed,
-			Duration: time.Since(extractStart),
-			Detail:   "仅透传模式（passthrough），已提取元数据并跳过全文解析",
+			Stage:       pipeline.StageExtractBlocks,
+			Executed:    true,
+			Status:      pipeline.StageStatusPassed,
+			StartOffset: max(0, extractStart.Sub(compileStart)),
+			Duration:    time.Since(extractStart),
+			Detail:      "仅透传模式（passthrough），已提取元数据并跳过全文解析",
 		})
 	} else {
 		// R5-P2-01 / R6-P2-05: Measure the full serialized tools section ONCE before any description mutation or
@@ -4742,11 +5153,12 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			excludeToolsFromTotals:   initialToolsOrig > 0,
 		}, &blocks, &estOrigTotal, &estCompTotal)
 		stageTrace.RecordObservation(pipeline.StageObservation{
-			Stage:    pipeline.StageExtractBlocks,
-			Executed: true,
-			Status:   pipeline.StageStatusPassed,
-			Duration: time.Since(extractStart),
-			Detail:   fmt.Sprintf("提取 %d 个候选文本块", len(blocks)),
+			Stage:       pipeline.StageExtractBlocks,
+			Executed:    true,
+			Status:      pipeline.StageStatusPassed,
+			StartOffset: max(0, extractStart.Sub(compileStart)),
+			Duration:    time.Since(extractStart),
+			Detail:      fmt.Sprintf("提取 %d 个候选文本块", len(blocks)),
 		})
 	}
 
@@ -4833,19 +5245,9 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		var cachedLogBefore, cachedLogAfter string
 		if policy.LocalFastPath && compileCtx.Err() == nil {
 			wantToolsLogJSON := len(logIDs) == 0 && (payload["tools"] != nil || toolsFast.skipped)
-			canReuseRawToolsBefore := hasToolsSpan && len(rawToolsSpan) > 0 && !blockStats.toolDescMutated && initialToolsOrig > 0
-			wantCoreToolsJSON := wantToolsLogJSON && !canReuseRawToolsBefore
 			if !dryRun {
 				schemaStart := time.Now()
-				if schemaOrig, schemaSaved, origToolsJSON, compToolsJSON, cachedPrunedRaw, cachedPrunedTools, ok := compactUnprotectedToolSchemasFast(compileCtx, adapter.protocol, payload, skipCache, compactSchemaDescs, p.TokenEncoding, wantCoreToolsJSON, toolsHash, rawToolsSpan, hasToolsSpan, false, blockStats.toolDescMutated, initialToolsOrig, warmMetaForPrune); ok && schemaSaved > 0 {
-					if wantToolsLogJSON && canReuseRawToolsBefore {
-						if origToolsJSON == "" {
-							origToolsJSON = string(rawToolsSpan)
-						}
-						if compToolsJSON == "" && len(cachedPrunedRaw) > 0 {
-							compToolsJSON = string(cachedPrunedRaw)
-						}
-					}
+				if schemaOrig, schemaSaved, origToolsJSON, compToolsJSON, cachedPrunedRaw, cachedPrunedTools, ok := compactUnprotectedToolSchemasFast(compileCtx, adapter.protocol, payload, skipCache, compactSchemaDescs, p.TokenEncoding, wantToolsLogJSON, toolsHash, rawToolsSpan, hasToolsSpan, false, blockStats.toolDescMutated, initialToolsOrig, warmMetaForPrune); ok && schemaSaved > 0 {
 					toolsAfterMeasured = true
 					schemaAfterTok = schemaOrig - schemaSaved
 					prunedToolsRaw = cachedPrunedRaw
@@ -4854,7 +5256,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 					cachedLogAfter = compToolsJSON
 					schemaDur := time.Since(schemaStart)
 					recordRequestLocalCompressObservationWithGuard(compileCtx, schemaDur, "local_tool_schema", schemaSaved, "schema_structural_guards", schemaDur)
-					recordRequestBlockReason(compileCtx, "tools", "local_tool_schema", telemetry.ReasonAdoptedLocal, "工具定义 Schema 本地无损瘦身", "schema_structural_guards")
+					recordRequestBlockReasonWithTokens(compileCtx, "tools", "local_tool_schema", telemetry.ReasonAdoptedLocal, "工具定义 Schema 本地无损瘦身", "schema_structural_guards", schemaOrig, schemaSaved)
 					mutated = true
 					schemaSavedDelta = schemaSaved
 					localFastSavedEst += schemaSaved
@@ -4892,7 +5294,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 					cachedLogAfter = compToolsJSON
 					schemaDur := time.Since(schemaStart)
 					recordRequestLocalCompressObservationWithGuard(compileCtx, schemaDur, "local_tool_schema", schemaSaved, "schema_structural_guards", schemaDur)
-					recordRequestBlockReason(compileCtx, "tools", "local_tool_schema", telemetry.ReasonDryRun, "Dry-Run 工具定义 Schema 可省测算", "schema_structural_guards")
+					recordRequestBlockReasonWithTokens(compileCtx, "tools", "local_tool_schema", telemetry.ReasonDryRun, "Dry-Run 工具定义 Schema 可省测算", "schema_structural_guards", schemaOrig, schemaSaved)
 					schemaSavedDelta = schemaSaved
 					localFastSavedEst += schemaSaved
 					if wantToolsLogJSON {
@@ -5006,21 +5408,23 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			localEvidence = append(localEvidence, fmt.Sprintf("估算节省约 %d tok", localFastSavedEst))
 			localEvidence = append(localEvidence, obs.localCompressMethods...)
 			stageTrace.RecordObservation(pipeline.StageObservation{
-				Stage:    pipeline.StageLocalCompress,
-				Executed: true,
-				Status:   pipeline.StageStatusPassed,
-				Duration: obs.localCompressDur,
-				Method:   localMethod,
-				Detail:   fmt.Sprintf("本地压缩/蒸馏命中（节省约 %d tok）", localFastSavedEst),
-				Evidence: localEvidence,
+				Stage:       pipeline.StageLocalCompress,
+				Executed:    true,
+				Status:      pipeline.StageStatusPassed,
+				StartOffset: obs.localCompressStartOffset,
+				Duration:    obs.localCompressDur,
+				Method:      localMethod,
+				Detail:      fmt.Sprintf("本地压缩/蒸馏命中（节省约 %d tok）", localFastSavedEst),
+				Evidence:    localEvidence,
 			})
 		} else if obs.localCompressExecuted {
 			stageTrace.RecordObservation(pipeline.StageObservation{
-				Stage:    pipeline.StageLocalCompress,
-				Executed: true,
-				Status:   pipeline.StageStatusSkipped,
-				Duration: obs.localCompressDur,
-				Detail:   "已执行本地无损规则检查，未触发进一步缩减",
+				Stage:       pipeline.StageLocalCompress,
+				Executed:    true,
+				Status:      pipeline.StageStatusSkipped,
+				StartOffset: obs.localCompressStartOffset,
+				Duration:    obs.localCompressDur,
+				Detail:      "已执行本地无损规则检查，未触发进一步缩减",
 			})
 		} else {
 			stageTrace.RecordObservation(pipeline.StageObservation{
@@ -5033,21 +5437,23 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 
 		if usedCache {
 			stageTrace.RecordObservation(pipeline.StageObservation{
-				Stage:    pipeline.StageCacheLookup,
-				Executed: true,
-				Status:   pipeline.StageStatusPassed,
-				Duration: obs.cacheLookupDur,
-				Method:   "compile_cache",
-				Detail:   "命中已校验的编译缓存",
+				Stage:       pipeline.StageCacheLookup,
+				Executed:    true,
+				Status:      pipeline.StageStatusPassed,
+				StartOffset: obs.cacheLookupStartOffset,
+				Duration:    obs.cacheLookupDur,
+				Method:      "compile_cache",
+				Detail:      "命中已校验的编译缓存",
 			})
 		} else if obs.cacheLookupExecuted {
 			stageTrace.RecordObservation(pipeline.StageObservation{
-				Stage:    pipeline.StageCacheLookup,
-				Executed: true,
-				Status:   pipeline.StageStatusSkipped,
-				Duration: obs.cacheLookupDur,
-				Method:   "compile_cache",
-				Detail:   "已查询编译缓存，未命中",
+				Stage:       pipeline.StageCacheLookup,
+				Executed:    true,
+				Status:      pipeline.StageStatusSkipped,
+				StartOffset: obs.cacheLookupStartOffset,
+				Duration:    obs.cacheLookupDur,
+				Method:      "compile_cache",
+				Detail:      "已查询编译缓存，未命中",
 			})
 		} else {
 			cacheDetail := "未查询编译缓存"
@@ -5085,13 +5491,14 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				llmEv = append(llmEv, "调用模型: "+strings.Join(obs.llmModels, ", "))
 			}
 			stageTrace.RecordObservation(pipeline.StageObservation{
-				Stage:    pipeline.StageLLMCompile,
-				Executed: true,
-				Status:   llmStatus,
-				Duration: obs.llmCompileDur,
-				Method:   llmMethod,
-				Detail:   llmDetail,
-				Evidence: llmEv,
+				Stage:       pipeline.StageLLMCompile,
+				Executed:    true,
+				Status:      llmStatus,
+				StartOffset: obs.llmCompileStartOffset,
+				Duration:    obs.llmCompileDur,
+				Method:      llmMethod,
+				Detail:      llmDetail,
+				Evidence:    llmEv,
 			})
 		} else if isLocalOnly {
 			stageTrace.RecordObservation(pipeline.StageObservation{
@@ -5230,6 +5637,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				Stage:            pipeline.StageValidate,
 				Executed:         true,
 				Status:           vStatus,
+				StartOffset:      obs.validationStartOffset,
 				Duration:         obs.validationDur,
 				Method:           vMethod,
 				Detail:           vDetail,
@@ -5567,11 +5975,12 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				}
 			}
 			stageTrace.RecordObservation(pipeline.StageObservation{
-				Stage:    pipeline.StageUpstreamForward,
-				Executed: true,
-				Status:   upStageStatus,
-				Duration: time.Since(upstreamStart),
-				Detail:   upStageDetail,
+				Stage:       pipeline.StageUpstreamForward,
+				Executed:    true,
+				Status:      upStageStatus,
+				StartOffset: max(0, upstreamStart.Sub(compileStart)),
+				Duration:    time.Since(upstreamStart),
+				Detail:      upStageDetail,
 			})
 
 			mode := "live"
