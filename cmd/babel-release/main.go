@@ -229,7 +229,7 @@ func renderMacOSInfoPlist(version, signID string) string {
 	<key>CFBundleDisplayName</key>
 	<string>Babel Compiler</string>
 	<key>CFBundleExecutable</key>
-	<string>babel-launcher</string>
+	<string>BabelTray</string>
 	<key>CFBundleIconFile</key>
 	<string>Babel.icns</string>
 	<key>CFBundleIdentifier</key>
@@ -245,7 +245,9 @@ func renderMacOSInfoPlist(version, signID string) string {
 	<key>CFBundleVersion</key>
 	<string>%s</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>12.0</string>
+	<string>13.0</string>
+	<key>LSUIElement</key>
+	<true/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 </dict>
@@ -343,7 +345,43 @@ func copyRegularFile(src, dst string, mode os.FileMode) error {
 	return os.WriteFile(dst, data, mode)
 }
 
-func createMacOSDMG(tmpRoot, version, arch, signID, binaryPath, icnsPath, outDMGPath string) error {
+func swiftTargetTripleForGoArch(goArch string) (string, error) {
+	switch strings.TrimSpace(goArch) {
+	case "arm64":
+		return "arm64-apple-macos13.0", nil
+	case "amd64":
+		return "x86_64-apple-macos13.0", nil
+	default:
+		return "", fmt.Errorf("unsupported macOS arch for BabelTray: %q", goArch)
+	}
+}
+
+func compileMacOSTray(srcPath, arch, outPath string) error {
+	targetTriple, err := swiftTargetTripleForGoArch(arch)
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(
+		"swiftc",
+		"-O",
+		"-target", targetTriple,
+		"-framework", "AppKit",
+		"-framework", "Foundation",
+		"-framework", "CryptoKit",
+		"-o", outPath,
+		srcPath,
+	)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("compile BabelTray (%s): %w", targetTriple, err)
+	}
+	if err := os.Chmod(outPath, 0755); err != nil {
+		return fmt.Errorf("chmod BabelTray (%s): %w", outPath, err)
+	}
+	return nil
+}
+
+func createMacOSDMG(tmpRoot, version, arch, signID, binaryPath, icnsPath, traySrcPath, outDMGPath string) error {
 	stageDir := filepath.Join(tmpRoot, "dmg-stage-"+arch)
 	if err := os.RemoveAll(stageDir); err != nil {
 		return err
@@ -361,8 +399,8 @@ func createMacOSDMG(tmpRoot, version, arch, signID, binaryPath, icnsPath, outDMG
 	if err := copyRegularFile(binaryPath, appBinPath, 0755); err != nil {
 		return err
 	}
-	launcher := "#!/bin/sh\nexec \"$(dirname \"$0\")/babel\" -app\n"
-	if err := os.WriteFile(filepath.Join(macosDir, "babel-launcher"), []byte(launcher), 0755); err != nil {
+	trayBinPath := filepath.Join(macosDir, "BabelTray")
+	if err := compileMacOSTray(traySrcPath, arch, trayBinPath); err != nil {
 		return err
 	}
 	if err := copyRegularFile(icnsPath, filepath.Join(resDir, "Babel.icns"), 0644); err != nil {
@@ -373,6 +411,9 @@ func createMacOSDMG(tmpRoot, version, arch, signID, binaryPath, icnsPath, outDMG
 		return err
 	}
 	if err := codesignAdHoc(appBinPath, signID, false); err != nil {
+		return err
+	}
+	if err := codesignAdHoc(trayBinPath, signID, false); err != nil {
 		return err
 	}
 	if err := codesignAdHoc(appDir, signID, true); err != nil {
@@ -418,8 +459,9 @@ func buildReleaseWithOptions(opts releaseOptions) error {
 	commit := strings.ToLower(opts.commit)
 	requiredFiles := []string{"go.mod", "LICENSE", "docs/THIRD_PARTY_NOTICES.md", "babel-go/main.go"}
 	icnsPath := filepath.Join("babel-go", "assets", "babel.icns")
+	traySrcPath := filepath.Join("macos", "BabelTray", "main.swift")
 	if opts.buildDMG {
-		requiredFiles = append(requiredFiles, icnsPath)
+		requiredFiles = append(requiredFiles, icnsPath, traySrcPath)
 	}
 	for _, name := range requiredFiles {
 		if info, err := os.Stat(name); err != nil || !info.Mode().IsRegular() {
@@ -470,7 +512,7 @@ func buildReleaseWithOptions(opts releaseOptions) error {
 			dmgName := fmt.Sprintf("babel_%s_%s_%s.dmg", version, target.label, target.arch)
 			dmgPath := filepath.Join(opts.out, dmgName)
 			fmt.Printf("Packaging macOS installer %s\n", dmgName)
-			if err := createMacOSDMG(tmp, version, target.arch, opts.macosSignID, binaryPath, icnsPath, dmgPath); err != nil {
+			if err := createMacOSDMG(tmp, version, target.arch, opts.macosSignID, binaryPath, icnsPath, traySrcPath, dmgPath); err != nil {
 				return err
 			}
 			archives = append(archives, dmgName)
