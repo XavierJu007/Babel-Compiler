@@ -137,6 +137,7 @@ func collectResponsesToolOutputItem(
 	turnNum, slotGroup int,
 	callID, toolName string,
 	fileTarget compression.FileReadTarget,
+	cmdTarget compression.CommandTarget,
 	blocks *[]proxyTextBlock,
 	estOrig, estComp *int,
 ) {
@@ -151,7 +152,7 @@ func collectResponsesToolOutputItem(
 		case string:
 			target := itemMap
 			prevLen := len(*blocks)
-			appendProxyToolResultBlockWithEpochAndTargetContext(opts.ctx, blocks, toolTracker, outVal, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, fileTarget, func(v string) { target["output"] = v }, estOrig, estComp)
+			appendProxyToolResultBlockWithEpochAndTargetsContext(opts.ctx, blocks, toolTracker, outVal, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, fileTarget, cmdTarget, func(v string) { target["output"] = v }, estOrig, estComp)
 			setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("input"), jsonIdxStep(inputIdx), jsonKeyStep("output"))
 		case []any:
 			for subIdx, sub := range outVal {
@@ -167,13 +168,13 @@ func collectResponsesToolOutputItem(
 						tok := countProxyTokensContext(opts.ctx, t, opts.tokenEncoding)
 						*estOrig += tok
 						*estComp += tok
-						toolTracker.recordWithTarget(t, turnNum, slotGroup, callID, toolName, "", -1, fileTarget)
+						toolTracker.recordWithTargets(t, turnNum, slotGroup, callID, toolName, "", -1, fileTarget, cmdTarget)
 						continue
 					}
 					if txt, ok := subMap["text"].(string); ok {
 						target := subMap
 						prevLen := len(*blocks)
-						appendProxyToolResultBlockWithEpochAndTargetContext(opts.ctx, blocks, toolTracker, txt, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, fileTarget, func(v string) { target["text"] = v }, estOrig, estComp)
+						appendProxyToolResultBlockWithEpochAndTargetsContext(opts.ctx, blocks, toolTracker, txt, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, fileTarget, cmdTarget, func(v string) { target["text"] = v }, estOrig, estComp)
 						setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("input"), jsonIdxStep(inputIdx), jsonKeyStep("output"), jsonIdxStep(subIdx), jsonKeyStep("text"))
 					}
 					continue
@@ -183,7 +184,7 @@ func collectResponsesToolOutputItem(
 						accumulateResponsesOutputTokensWithContext(opts.ctx, subMap, opts.tokenEncoding, estOrig, estComp)
 						for _, streamKey := range []string{"stdout", "stderr"} {
 							if txt, ok := subMap[streamKey].(string); ok {
-								toolTracker.recordWithTarget(txt, turnNum, slotGroup, callID, toolName, "", -1, fileTarget)
+								toolTracker.recordWithTargets(txt, turnNum, slotGroup, callID, toolName, "", -1, fileTarget, cmdTarget)
 							}
 						}
 						continue
@@ -193,7 +194,7 @@ func collectResponsesToolOutputItem(
 							target := subMap
 							fk := streamKey
 							prevLen := len(*blocks)
-							appendProxyToolResultBlockWithEpochAndTargetContext(opts.ctx, blocks, toolTracker, txt, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, fileTarget, func(v string) { target[fk] = v }, estOrig, estComp)
+							appendProxyToolResultBlockWithEpochAndTargetsContext(opts.ctx, blocks, toolTracker, txt, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, fileTarget, cmdTarget, func(v string) { target[fk] = v }, estOrig, estComp)
 							setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("input"), jsonIdxStep(inputIdx), jsonKeyStep("output"), jsonIdxStep(subIdx), jsonKeyStep(fk))
 						}
 					}
@@ -217,7 +218,7 @@ func collectResponsesToolOutputItem(
 		return
 	}
 	accumulateResponsesOutputTokensWithContext(opts.ctx, itemMap["output"], opts.tokenEncoding, estOrig, estComp)
-	recordProtectedToolContentToTrackerWithTarget(toolTracker, itemMap["output"], turnNum, slotGroup, callID, toolName, fileTarget)
+	recordProtectedToolContentToTrackerWithTargets(toolTracker, itemMap["output"], turnNum, slotGroup, callID, toolName, fileTarget, cmdTarget)
 }
 
 func isResponsesJSONFormat(payload map[string]any) bool {
@@ -297,6 +298,7 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 			toolTracker := newProxyToolResultTrackerWithMode(opts.compressToolResults && !cacheKeyProtected, opts.toolResultDistill)
 			callNames := make(map[string]string)
 			fileTargets := newToolCallFileTargetIndex()
+			cmdTargets := newToolCallCommandTargetIndex()
 			slotGroup := 0
 			var distillableToolEpochs map[int]int
 			if !cacheKeyProtected {
@@ -327,6 +329,7 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 						}
 						fileTargets.recordCall(cid, name, rawArgs)
 					}
+					cmdTargets.recordResponsesCall(cid, itemType, name, itemMap)
 					for _, key := range []string{"name", "arguments", "action", "operation", "input"} {
 						accumulateRawJSONValueTokensWithContext(opts.ctx, itemMap[key], opts.tokenEncoding, estOrig, estComp)
 					}
@@ -340,8 +343,9 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 						toolName = defaultResponsesToolName(itemType)
 					}
 					fileTarget := fileTargets.lookup(callID, toolName)
+					cmdTarget := cmdTargets.lookup(callID, toolName)
 					turnNum := toolTurnNums[i]
-					collectResponsesToolOutputItem(itemMap, i, opts, cacheKeyProtected, lastCachedInputIdx, protectedToolTurns, distillableToolEpochs, toolTracker, turnNum, slotGroup, callID, toolName, fileTarget, blocks, estOrig, estComp)
+					collectResponsesToolOutputItem(itemMap, i, opts, cacheKeyProtected, lastCachedInputIdx, protectedToolTurns, distillableToolEpochs, toolTracker, turnNum, slotGroup, callID, toolName, fileTarget, cmdTarget, blocks, estOrig, estComp)
 					continue
 				}
 				if itemType == "mcp_call" {
@@ -355,11 +359,12 @@ var openAIResponsesProxyAdapter = proxyProtocolAdapter{
 						toolName = "mcp_call"
 					}
 					fileTarget, _ := parseFileReadTargetFromArgs(toolName, itemMap["arguments"])
+					cmdTarget, _ := parseCommandTargetFromArgs(toolName, itemMap["arguments"])
 					turnNum := toolTurnNums[i]
 					for _, key := range []string{"server_label", "name", "arguments", "error"} {
 						accumulateRawJSONValueTokensWithContext(opts.ctx, itemMap[key], opts.tokenEncoding, estOrig, estComp)
 					}
-					collectResponsesToolOutputItem(itemMap, i, opts, cacheKeyProtected, lastCachedInputIdx, protectedToolTurns, distillableToolEpochs, toolTracker, turnNum, slotGroup, callID, toolName, fileTarget, blocks, estOrig, estComp)
+					collectResponsesToolOutputItem(itemMap, i, opts, cacheKeyProtected, lastCachedInputIdx, protectedToolTurns, distillableToolEpochs, toolTracker, turnNum, slotGroup, callID, toolName, fileTarget, cmdTarget, blocks, estOrig, estComp)
 					continue
 				}
 				if itemType == "mcp_list_tools" {

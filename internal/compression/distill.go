@@ -40,13 +40,13 @@ func splitLinesInto(s string, dst []string) []string {
 }
 
 const (
-	minToolResultDistillRunes       = 2000
-	distillCodeHeadLines            = 15
-	distillCodeTailLines            = 10
-	distillCodeMaxAnchors           = 80
-	distillLogHeadLines             = 20
-	distillLogTailLines             = 20
-	distillLogMaxDiagLines          = 60
+	minToolResultDistillRunes        = 2000
+	distillCodeHeadLines             = 15
+	distillCodeTailLines             = 10
+	distillCodeMaxAnchors            = 80
+	distillLogHeadLines              = 20
+	distillLogTailLines              = 20
+	distillLogMaxDiagLines           = 60
 	distillJSONArraySampleKeepTotal  = 5
 	distillJSONMaxStringRunes        = 512
 	distillJSONKeepStringRunes       = 240
@@ -1752,6 +1752,21 @@ func distillJSONNode(val any, depth int, inFoldedArray bool) any {
 
 func distillToolResultCode(lines []string, origRunes int) string {
 	total := len(lines)
+	var skelCandidate string
+	if total >= 45 {
+		raw := strings.Join(lines, "\n")
+		if skeleton, lang, omitted, ok := distillCodeToSkeletonMeta(raw, ""); ok && omitted > 0 && len(skeleton) < len(raw) {
+			hdr := fmt.Sprintf("[Babel 历史工具输出蒸馏：保留首尾与结构签名（AST骨架/%s），原 %d 行 / %d 字，已折叠 %d 行细节；如需细节可按行号重读]",
+				lang, total, origRunes, omitted)
+			candidate := hdr + "\n" + skeleton
+			if len(candidate) < len(raw) {
+				if len(candidate)*100 <= len(raw)*75 {
+					return candidate
+				}
+				skelCandidate = candidate
+			}
+		}
+	}
 	keep := make([]bool, total)
 	headEnd := distillCodeHeadLines
 	if headEnd > total {
@@ -1798,7 +1813,7 @@ func distillToolResultCode(lines []string, origRunes int) string {
 		}
 	}
 	if omittedTotal == 0 {
-		return ""
+		return skelCandidate
 	}
 	out := make([]string, 0, total-omittedTotal+16)
 	out = append(out, fmt.Sprintf("[Babel 历史工具输出蒸馏：保留首尾与结构签名，原 %d 行 / %d 字，已折叠 %d 行细节；如需细节可按行号重读]", total, origRunes, omittedTotal))
@@ -1823,7 +1838,11 @@ func distillToolResultCode(lines []string, origRunes int) string {
 		out = append(out, fmt.Sprintf("... [omitted %d lines (L%d-L%d)] ...", j-i, startLine, endLine))
 		i = j
 	}
-	return strings.Join(out, "\n")
+	fallback := strings.Join(out, "\n")
+	if skelCandidate != "" && len(skelCandidate) <= len(fallback) {
+		return skelCandidate
+	}
+	return fallback
 }
 
 func isNDJSONLineCandidate(trimmed string) bool {

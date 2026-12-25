@@ -1,0 +1,1507 @@
+package compression
+
+import (
+	"fmt"
+	"path"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+const (
+	// Strict read-only diagnostic command kinds eligible for cross-turn supersession.
+	CmdKindTest      = "test"
+	CmdKindGitStatus = "git_status"
+	CmdKindGitDiff   = "git_diff"
+	CmdKindSearch    = "search"
+	CmdKindLint      = "lint"
+
+	// MinCmdSupersedeBytes is the minimum raw byte length of an older command output
+	// before it is eligible to be collapsed into a 1-line superseded stub.
+	MinCmdSupersedeBytes = 240
+	// MinCmdSupersedeSavingsBytes is the minimum byte reduction required to adopt a fold.
+	MinCmdSupersedeSavingsBytes = 100
+	// MinCmdSupersedeSavingsPct is the minimum percentage byte reduction required (30%).
+	MinCmdSupersedeSavingsPct = 30
+
+	maxCmdSupersedeRawLen      = 1024
+	maxCmdSupersedeDisplayLen  = 120
+	maxCmdSupersedeSummaryLen  = 160
+	maxCmdSupersedeAnchors     = 3
+	maxCmdSupersedeScanBytes   = 2 * 1024 * 1024
+	maxCmdSupersedeAnchorRunes = 64
+)
+
+// CommandTarget identifies a strictly read-only diagnostic command or search tool
+// invocation whose older output can safely be superseded by a newer identical run.
+type CommandTarget struct {
+	Kind   string // "test", "git_status", "git_diff", "search", "lint"
+	Key    string // canonical normalized key for exact cross-turn matching
+	RawCmd string // sanitized compact display command for outcome stub
+}
+
+// CommandTurn describes a single tool-result occurrence participating in cross-turn
+// command/test/git/grep supersession.
+type CommandTurn struct {
+	Text            string
+	Target          CommandTarget
+	TurnIndex       int    // 1-based logical tool turn index
+	SlotGroup       int    // distinct tool output slot group
+	CallID          string // optional tool_call_id / tool_use_id
+	ToolName        string // optional tool name
+	Mutable         bool   // true iff outside cache_control prefix and outside keep_recent
+	Epoch           int    // 0 if uncommitted / non-epoch; >=1 for committed epoch buckets
+	Skip            bool   // true if already folded by whole-string / code-block / file-read-delta
+	ProtectedAnchor bool   // true if already referenced as an anchor by an earlier lossless pass
+}
+
+// CommandSupersedeFold records a single superseded command-output fold.
+type CommandSupersedeFold struct {
+	TurnIdx       int
+	AnchorTurnIdx int
+	Target        CommandTarget
+	Summary       string
+	SavedBytes    int
+	Rewritten     string
+}
+
+// CommandSupersedeResult captures rewritten command outputs and fold metadata.
+type CommandSupersedeResult struct {
+	Rewritten  map[int]string
+	Folds      []CommandSupersedeFold
+	FoldByTurn map[int]CommandSupersedeFold
+}
+
+type cmdSupersedeKey struct {
+	kind string
+	key  string
+}
+
+// ParseShellCommandTarget validates and classifies a shell command string against
+// Babel's strict read-only diagnostic whitelist. Any shell mutation, chaining,
+// redirection, or subshell operator (&&, ||, ;, |, >, <, $(, `) is REJECTED unless
+// it is purely `2>&1` or a single trailing `| head` / `| tail` with numeric flags.
+func ParseShellCommandTarget(rawCmd, cwd string) (CommandTarget, bool) {
+	s := strings.TrimSpace(rawCmd)
+	if s == "" || len(s) > maxCmdSupersedeRawLen {
+		return CommandTarget{}, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\n' || s[i] == '\r' || s[i] == 0 {
+			return CommandTarget{}, false
+		}
+	}
+
+	tokens, pipeSuffix, ok := parseSafeShellTokens(s)
+	if !ok || len(tokens) == 0 {
+		return CommandTarget{}, false
+	}
+	return classifyWhitelistedCommandTokens(tokens, pipeSuffix, cwd)
+}
+
+// ParseShellCommandArgs validates and classifies an argv slice (e.g. OpenAI Responses
+// `local_shell_call.action.command`), safely unwrapping single-command `sh/bash/zsh -c`
+// or `-lc` wrappers and applying the exact same strict read-only whitelist.
+func ParseShellCommandArgs(argv []string, cwd string) (CommandTarget, bool) {
+	if len(argv) == 0 || len(argv) > 64 {
+		return CommandTarget{}, false
+	}
+	totalLen := 0
+	for _, a := range argv {
+		totalLen += len(a) + 1
+		if totalLen > maxCmdSupersedeRawLen {
+			return CommandTarget{}, false
+		}
+		for i := 0; i < len(a); i++ {
+			if a[i] == '\n' || a[i] == '\r' || a[i] == 0 {
+				return CommandTarget{}, false
+			}
+		}
+	}
+
+	// Unwrap ["bash"|"sh"|"zsh", "-c"|"-lc", "<cmd>"] or ["/usr/bin/env", "bash", "-c"|"-lc", "<cmd>"].
+	if len(argv) == 3 && isShellBinaryName(argv[0]) && (argv[1] == "-c" || argv[1] == "-lc") {
+		return ParseShellCommandTarget(argv[2], cwd)
+	}
+	if len(argv) == 4 && path.Base(strings.ReplaceAll(argv[0], `\`, "/")) == "env" &&
+		isShellBinaryName(argv[1]) && (argv[2] == "-c" || argv[2] == "-lc") {
+		return ParseShellCommandTarget(argv[3], cwd)
+	}
+	if isShellBinaryName(argv[0]) {
+		return CommandTarget{}, false
+	}
+
+	tokens := make([]string, 0, len(argv))
+	for _, a := range argv {
+		if a == "" {
+			continue
+		}
+		tokens = append(tokens, a)
+	}
+	if len(tokens) == 0 {
+		return CommandTarget{}, false
+	}
+	return classifyWhitelistedCommandTokens(tokens, "", cwd)
+}
+
+func isShellBinaryName(bin string) bool {
+	base := strings.ToLower(path.Base(strings.ReplaceAll(strings.TrimSpace(bin), `\`, "/")))
+	switch base {
+	case "sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "cmd.exe", "powershell", "pwsh":
+		return true
+	default:
+		return false
+	}
+}
+
+// parseSafeShellTokens splits a single-line shell command into tokens while strictly
+// rejecting shell chaining, subshells, command substitution, redirections, and pipes,
+// permitting ONLY standalone `2>&1` and a single trailing `| head` / `| tail`.
+func parseSafeShellTokens(s string) (mainTokens []string, pipeSuffix string, ok bool) {
+	var leftTokens []string
+	var rightTokens []string
+	sawPipe := false
+
+	n := len(s)
+	i := 0
+	for i < n {
+		for i < n && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+
+		// Handle unquoted shell operators explicitly.
+		switch s[i] {
+		case ';', '<', '`', '(', ')':
+			return nil, "", false
+		case '&':
+			return nil, "", false
+		case '>':
+			return nil, "", false
+		case '|':
+			if i+1 < n && s[i+1] == '|' {
+				return nil, "", false // || chaining forbidden
+			}
+			if sawPipe || len(leftTokens) == 0 {
+				return nil, "", false // chained pipes or leading pipe forbidden
+			}
+			sawPipe = true
+			i++
+			continue
+		case '$':
+			if i+1 < n && (s[i+1] == '(' || s[i+1] == '{') {
+				return nil, "", false
+			}
+		}
+
+		// Check exact standalone `2>&1` redirection token.
+		if !sawPipe && i+4 <= n && s[i:i+4] == "2>&1" && (i+4 == n || s[i+4] == ' ' || s[i+4] == '\t' || s[i+4] == '|') {
+			i += 4
+			continue
+		}
+
+		// Scan one shell word (may include single/double quoted segments).
+		var tok strings.Builder
+		tokQuoted := false
+		for i < n {
+			c := s[i]
+			if c == ' ' || c == '\t' {
+				break
+			}
+			if c == '\'' {
+				tokQuoted = true
+				i++
+				closed := false
+				for i < n {
+					if s[i] == '\'' {
+						i++
+						closed = true
+						break
+					}
+					tok.WriteByte(s[i])
+					i++
+				}
+				if !closed {
+					return nil, "", false
+				}
+				continue
+			}
+			if c == '"' {
+				tokQuoted = true
+				i++
+				closed := false
+				for i < n {
+					ch := s[i]
+					if ch == '\\' {
+						if i+1 >= n {
+							return nil, "", false
+						}
+						next := s[i+1]
+						if next == '"' || next == '\\' || next == '$' || next == '`' {
+							tok.WriteByte(next)
+							i += 2
+							continue
+						}
+						tok.WriteByte(ch)
+						i++
+						continue
+					}
+					if ch == '`' {
+						return nil, "", false // backtick expansion inside double quotes
+					}
+					if ch == '$' && i+1 < n && (s[i+1] == '(' || s[i+1] == '{') {
+						return nil, "", false // command/var substitution inside double quotes
+					}
+					if ch == '"' {
+						i++
+						closed = true
+						break
+					}
+					tok.WriteByte(ch)
+					i++
+				}
+				if !closed {
+					return nil, "", false
+				}
+				continue
+			}
+			// Unquoted forbidden operators inside or adjacent to a word.
+			switch c {
+			case ';', '<', '>', '&', '`', '(', ')':
+				return nil, "", false
+			case '|':
+				// Allow `2>&1|head` / `foo|head` boundary by terminating current word before single `|`.
+				if i+1 < n && s[i+1] == '|' {
+					return nil, "", false
+				}
+				goto endWord
+			case '$':
+				if i+1 < n && (s[i+1] == '(' || s[i+1] == '{') {
+					return nil, "", false
+				}
+			case '\\':
+				if i+1 >= n {
+					return nil, "", false
+				}
+				tok.WriteByte(s[i+1])
+				i += 2
+				continue
+			}
+			tok.WriteByte(c)
+			i++
+		}
+	endWord:
+		word := tok.String()
+		if !tokQuoted && word == "2>&1" && !sawPipe {
+			continue
+		}
+		if sawPipe {
+			rightTokens = append(rightTokens, word)
+		} else {
+			leftTokens = append(leftTokens, word)
+		}
+	}
+
+	if len(leftTokens) == 0 {
+		return nil, "", false
+	}
+	if sawPipe {
+		normPipe, okPipe := normalizeSafeTrailingHeadTail(rightTokens)
+		if !okPipe {
+			return nil, "", false
+		}
+		return leftTokens, normPipe, true
+	}
+	return leftTokens, "", true
+}
+
+// normalizeSafeTrailingHeadTail validates that piped tokens are STRICTLY `head` or
+// `tail` with optional numeric line/byte limit flags and ZERO file operands or extras.
+func normalizeSafeTrailingHeadTail(tokens []string) (string, bool) {
+	if len(tokens) == 0 {
+		return "", false
+	}
+	cmd := path.Base(tokens[0])
+	if cmd != "head" && cmd != "tail" {
+		return "", false
+	}
+	if len(tokens) == 1 {
+		return "|" + cmd + ":10", true
+	}
+	unit := "n"
+	val := ""
+	for i := 1; i < len(tokens); i++ {
+		arg := tokens[i]
+		switch {
+		case arg == "-n" || arg == "-c" || arg == "--lines" || arg == "--bytes":
+			if val != "" || i+1 >= len(tokens) {
+				return "", false
+			}
+			if arg == "-c" || arg == "--bytes" {
+				unit = "c"
+			}
+			i++
+			if !isSafeHeadTailCount(tokens[i], cmd == "tail") {
+				return "", false
+			}
+			val = tokens[i]
+		case strings.HasPrefix(arg, "--lines="):
+			if val != "" {
+				return "", false
+			}
+			v := strings.TrimPrefix(arg, "--lines=")
+			if !isSafeHeadTailCount(v, cmd == "tail") {
+				return "", false
+			}
+			val = v
+		case strings.HasPrefix(arg, "--bytes="):
+			if val != "" {
+				return "", false
+			}
+			v := strings.TrimPrefix(arg, "--bytes=")
+			if !isSafeHeadTailCount(v, cmd == "tail") {
+				return "", false
+			}
+			unit = "c"
+			val = v
+		case strings.HasPrefix(arg, "-n") && len(arg) > 2:
+			if val != "" {
+				return "", false
+			}
+			v := arg[2:]
+			if !isSafeHeadTailCount(v, cmd == "tail") {
+				return "", false
+			}
+			val = v
+		case strings.HasPrefix(arg, "-c") && len(arg) > 2:
+			if val != "" {
+				return "", false
+			}
+			v := arg[2:]
+			if !isSafeHeadTailCount(v, cmd == "tail") {
+				return "", false
+			}
+			unit = "c"
+			val = v
+		case strings.HasPrefix(arg, "-") && len(arg) >= 2 && isAllASCIIDigits(arg[1:]):
+			if val != "" {
+				return "", false
+			}
+			val = arg[1:]
+		default:
+			return "", false
+		}
+	}
+	if val == "" {
+		val = "10"
+	}
+	if unit == "c" {
+		return "|" + cmd + ":c" + val, true
+	}
+	return "|" + cmd + ":" + val, true
+}
+
+func isSafeHeadTailCount(s string, allowPlus bool) bool {
+	if s == "" || len(s) > 8 {
+		return false
+	}
+	if allowPlus && s[0] == '+' {
+		s = s[1:]
+	}
+	return len(s) > 0 && isAllASCIIDigits(s)
+}
+
+func normalizeCmdCwd(cwd string) string {
+	s := strings.TrimSpace(cwd)
+	if s == "" || len(s) > 512 {
+		return ""
+	}
+	s = strings.ReplaceAll(s, `\`, "/")
+	cleaned := path.Clean(s)
+	if cleaned == "." {
+		return ""
+	}
+	return cleaned
+}
+
+func buildCommandTarget(kind string, tokens []string, pipeSuffix, cwd string) (CommandTarget, bool) {
+	if kind == "" || len(tokens) == 0 {
+		return CommandTarget{}, false
+	}
+	rawDisp := strings.Join(tokens, " ")
+	if pipeSuffix != "" {
+		rawDisp += " " + pipeSuffix
+	}
+	key := rawDisp
+	if normCwd := normalizeCmdCwd(cwd); normCwd != "" {
+		key = "cwd=" + normCwd + "\x00" + key
+	}
+	rawDisp = sanitizeCmdDisplay(rawDisp)
+	return CommandTarget{
+		Kind:   kind,
+		Key:    key,
+		RawCmd: rawDisp,
+	}, true
+}
+
+func sanitizeCmdDisplay(s string) string {
+	s = strings.TrimSpace(s)
+	var b strings.Builder
+	b.Grow(min(len(s), maxCmdSupersedeDisplayLen))
+	prevSpace := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '[' || c == ']' || c == '\n' || c == '\r' || c == '\t' {
+			c = ' '
+		}
+		if c == ' ' {
+			if prevSpace {
+				continue
+			}
+			prevSpace = true
+		} else {
+			prevSpace = false
+		}
+		b.WriteByte(c)
+		if b.Len() >= maxCmdSupersedeDisplayLen {
+			return strings.TrimSpace(b.String()) + "..."
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func classifyWhitelistedCommandTokens(tokens []string, pipeSuffix, cwd string) (CommandTarget, bool) {
+	if len(tokens) == 0 {
+		return CommandTarget{}, false
+	}
+	// Reject leading env assignments (e.g. LD_PRELOAD=... or FOO=bar) to stay strict.
+	if strings.Contains(tokens[0], "=") {
+		return CommandTarget{}, false
+	}
+	bin := strings.ToLower(path.Base(strings.ReplaceAll(tokens[0], `\`, "/")))
+
+	switch bin {
+	case "go":
+		if len(tokens) < 2 {
+			return CommandTarget{}, false
+		}
+		switch tokens[1] {
+		case "test":
+			if !validateGoTestFlags(tokens[2:]) {
+				return CommandTarget{}, false
+			}
+			return buildCommandTarget(CmdKindTest, tokens, pipeSuffix, cwd)
+		case "vet":
+			return buildCommandTarget(CmdKindLint, tokens, pipeSuffix, cwd)
+		default:
+			return CommandTarget{}, false
+		}
+
+	case "pytest", "py.test":
+		if !validatePytestFlags(tokens[1:]) {
+			return CommandTarget{}, false
+		}
+		return buildCommandTarget(CmdKindTest, tokens, pipeSuffix, cwd)
+
+	case "python", "python3":
+		// Support `python -m pytest ...` / `python3 -m pytest ...` and `python -m ruff check ...`
+		if len(tokens) >= 3 && tokens[1] == "-m" {
+			switch tokens[2] {
+			case "pytest":
+				if !validatePytestFlags(tokens[3:]) {
+					return CommandTarget{}, false
+				}
+				return buildCommandTarget(CmdKindTest, tokens, pipeSuffix, cwd)
+			case "ruff":
+				if len(tokens) >= 4 && tokens[3] == "check" && validateRuffCheckFlags(tokens[4:]) {
+					return buildCommandTarget(CmdKindLint, tokens, pipeSuffix, cwd)
+				}
+			}
+		}
+		return CommandTarget{}, false
+
+	case "vitest", "jest":
+		if !validateJSTestFlags(tokens[1:]) {
+			return CommandTarget{}, false
+		}
+		return buildCommandTarget(CmdKindTest, tokens, pipeSuffix, cwd)
+
+	case "npm":
+		if len(tokens) >= 2 && (tokens[1] == "test" || tokens[1] == "t") {
+			if !validateJSTestFlags(tokens[2:]) {
+				return CommandTarget{}, false
+			}
+			return buildCommandTarget(CmdKindTest, tokens, pipeSuffix, cwd)
+		}
+		return CommandTarget{}, false
+
+	case "pnpm":
+		if len(tokens) < 2 {
+			return CommandTarget{}, false
+		}
+		switch tokens[1] {
+		case "test":
+			if !validateJSTestFlags(tokens[2:]) {
+				return CommandTarget{}, false
+			}
+			return buildCommandTarget(CmdKindTest, tokens, pipeSuffix, cwd)
+		case "vitest", "jest":
+			if !validateJSTestFlags(tokens[2:]) {
+				return CommandTarget{}, false
+			}
+			return buildCommandTarget(CmdKindTest, tokens, pipeSuffix, cwd)
+		case "eslint":
+			if !validateESLintFlags(tokens[2:]) {
+				return CommandTarget{}, false
+			}
+			return buildCommandTarget(CmdKindLint, tokens, pipeSuffix, cwd)
+		case "tsc":
+			if !validateTSCNoEmitFlags(tokens[2:]) {
+				return CommandTarget{}, false
+			}
+			return buildCommandTarget(CmdKindLint, tokens, pipeSuffix, cwd)
+		case "biome":
+			if len(tokens) >= 3 && tokens[2] == "check" && validateBiomeCheckFlags(tokens[3:]) {
+				return buildCommandTarget(CmdKindLint, tokens, pipeSuffix, cwd)
+			}
+		}
+		return CommandTarget{}, false
+
+	case "npx":
+		// Only allow npx running local whitelisted read-only test/lint tools without --yes install.
+		if len(tokens) < 2 {
+			return CommandTarget{}, false
+		}
+		sub := strings.ToLower(tokens[1])
+		switch sub {
+		case "vitest", "jest":
+			if !validateJSTestFlags(tokens[2:]) {
+				return CommandTarget{}, false
+			}
+			return buildCommandTarget(CmdKindTest, tokens, pipeSuffix, cwd)
+		case "eslint":
+			if !validateESLintFlags(tokens[2:]) {
+				return CommandTarget{}, false
+			}
+			return buildCommandTarget(CmdKindLint, tokens, pipeSuffix, cwd)
+		case "tsc":
+			if !validateTSCNoEmitFlags(tokens[2:]) {
+				return CommandTarget{}, false
+			}
+			return buildCommandTarget(CmdKindLint, tokens, pipeSuffix, cwd)
+		case "biome":
+			if len(tokens) >= 3 && tokens[2] == "check" && validateBiomeCheckFlags(tokens[3:]) {
+				return buildCommandTarget(CmdKindLint, tokens, pipeSuffix, cwd)
+			}
+		}
+		return CommandTarget{}, false
+
+	case "cargo":
+		if len(tokens) >= 2 && tokens[1] == "test" {
+			return buildCommandTarget(CmdKindTest, tokens, pipeSuffix, cwd)
+		}
+		return CommandTarget{}, false
+
+	case "mvn", "mvnw":
+		if validateMavenOrGradleTestOnly(tokens[1:]) {
+			return buildCommandTarget(CmdKindTest, tokens, pipeSuffix, cwd)
+		}
+		return CommandTarget{}, false
+
+	case "gradle", "gradlew":
+		if validateMavenOrGradleTestOnly(tokens[1:]) {
+			return buildCommandTarget(CmdKindTest, tokens, pipeSuffix, cwd)
+		}
+		return CommandTarget{}, false
+
+	case "git":
+		return classifyGitCommand(tokens, pipeSuffix, cwd)
+
+	case "rg":
+		if !validateRGFlags(tokens[1:]) {
+			return CommandTarget{}, false
+		}
+		return buildCommandTarget(CmdKindSearch, tokens, pipeSuffix, cwd)
+
+	case "grep", "egrep", "fgrep":
+		return buildCommandTarget(CmdKindSearch, tokens, pipeSuffix, cwd)
+
+	case "find":
+		if !validateReadOnlyFindFlags(tokens[1:]) {
+			return CommandTarget{}, false
+		}
+		return buildCommandTarget(CmdKindSearch, tokens, pipeSuffix, cwd)
+
+	case "golangci-lint":
+		if !validateGolangCILintFlags(tokens[1:]) {
+			return CommandTarget{}, false
+		}
+		return buildCommandTarget(CmdKindLint, tokens, pipeSuffix, cwd)
+
+	case "ruff":
+		if len(tokens) >= 2 && tokens[1] == "check" && validateRuffCheckFlags(tokens[2:]) {
+			return buildCommandTarget(CmdKindLint, tokens, pipeSuffix, cwd)
+		}
+		return CommandTarget{}, false
+
+	case "eslint":
+		if !validateESLintFlags(tokens[1:]) {
+			return CommandTarget{}, false
+		}
+		return buildCommandTarget(CmdKindLint, tokens, pipeSuffix, cwd)
+
+	case "tsc":
+		if !validateTSCNoEmitFlags(tokens[1:]) {
+			return CommandTarget{}, false
+		}
+		return buildCommandTarget(CmdKindLint, tokens, pipeSuffix, cwd)
+
+	case "biome":
+		if len(tokens) >= 2 && tokens[1] == "check" && validateBiomeCheckFlags(tokens[2:]) {
+			return buildCommandTarget(CmdKindLint, tokens, pipeSuffix, cwd)
+		}
+		return CommandTarget{}, false
+	}
+
+	return CommandTarget{}, false
+}
+
+func classifyGitCommand(tokens []string, pipeSuffix, cwd string) (CommandTarget, bool) {
+	// Walk safe read-only global git flags (`-C <dir>`, `--no-pager`) before subcommand.
+	// Explicitly reject `-c` (arbitrary config can execute external commands/hooks).
+	i := 1
+	for i < len(tokens) {
+		arg := tokens[i]
+		if !strings.HasPrefix(arg, "-") {
+			break
+		}
+		switch {
+		case arg == "-C":
+			if i+1 >= len(tokens) {
+				return CommandTarget{}, false
+			}
+			i += 2
+		case arg == "--no-pager":
+			i++
+		default:
+			return CommandTarget{}, false
+		}
+	}
+	if i >= len(tokens) {
+		return CommandTarget{}, false
+	}
+	sub := tokens[i]
+	rest := tokens[i+1:]
+	switch sub {
+	case "status":
+		return buildCommandTarget(CmdKindGitStatus, tokens, pipeSuffix, cwd)
+	case "diff":
+		for _, a := range rest {
+			if a == "--output" || strings.HasPrefix(a, "--output=") || a == "--ext-diff" {
+				return CommandTarget{}, false
+			}
+		}
+		return buildCommandTarget(CmdKindGitDiff, tokens, pipeSuffix, cwd)
+	default:
+		return CommandTarget{}, false
+	}
+}
+
+func validateGoTestFlags(args []string) bool {
+	for _, a := range args {
+		switch {
+		case a == "-c", a == "-o", a == "-cpuprofile", a == "-memprofile",
+			a == "-blockprofile", a == "-mutexprofile", a == "-trace",
+			a == "-coverprofile", a == "-outputdir":
+			return false
+		case strings.HasPrefix(a, "-o="),
+			strings.HasPrefix(a, "-cpuprofile="),
+			strings.HasPrefix(a, "-memprofile="),
+			strings.HasPrefix(a, "-blockprofile="),
+			strings.HasPrefix(a, "-mutexprofile="),
+			strings.HasPrefix(a, "-trace="),
+			strings.HasPrefix(a, "-coverprofile="),
+			strings.HasPrefix(a, "-outputdir="):
+			return false
+		}
+	}
+	return true
+}
+
+func validatePytestFlags(args []string) bool {
+	for _, a := range args {
+		low := strings.ToLower(a)
+		if low == "--cache-clear" ||
+			low == "--junitxml" || strings.HasPrefix(low, "--junitxml=") ||
+			low == "--html" || strings.HasPrefix(low, "--html=") ||
+			low == "--resultlog" || strings.HasPrefix(low, "--resultlog=") ||
+			low == "--basetemp" || strings.HasPrefix(low, "--basetemp=") {
+			return false
+		}
+	}
+	return true
+}
+
+func validateJSTestFlags(args []string) bool {
+	for _, a := range args {
+		switch {
+		case a == "-u", a == "--update", a == "--updateSnapshot",
+			a == "--outputFile", strings.HasPrefix(a, "--outputFile="),
+			a == "--watch", a == "-w":
+			return false
+		}
+	}
+	return true
+}
+
+func validateMavenOrGradleTestOnly(args []string) bool {
+	sawTest := false
+	skipNext := false
+	for _, a := range args {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if a == "-pl" || a == "-f" || a == "-P" || a == "-s" || a == "-p" || a == "--tests" || a == "--project-dir" {
+			skipNext = true
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		if a == "test" {
+			sawTest = true
+			continue
+		}
+		// Any other goal/task (e.g. clean, install, deploy, build, publish) is forbidden.
+		return false
+	}
+	return sawTest
+}
+
+func validateRGFlags(args []string) bool {
+	for _, a := range args {
+		if a == "--pre" || strings.HasPrefix(a, "--pre=") || a == "--pre-glob" || strings.HasPrefix(a, "--pre-glob=") {
+			return false
+		}
+	}
+	return true
+}
+
+func validateReadOnlyFindFlags(args []string) bool {
+	for _, a := range args {
+		switch a {
+		case "-delete", "-exec", "-execdir", "-ok", "-okdir",
+			"-fls", "-fprint", "-fprint0", "-fprintf":
+			return false
+		}
+	}
+	return true
+}
+
+func validateGolangCILintFlags(args []string) bool {
+	// Only allow `golangci-lint run ...` (or default no-subcommand flags) without `--fix`.
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") && args[0] != "run" {
+		return false
+	}
+	for _, a := range args {
+		if a == "--fix" || strings.HasPrefix(a, "--fix=") {
+			return false
+		}
+	}
+	return true
+}
+
+func validateRuffCheckFlags(args []string) bool {
+	for _, a := range args {
+		if a == "--fix" || strings.HasPrefix(a, "--fix=") ||
+			a == "--unsafe-fixes" || a == "--fix-only" || a == "--add-noqa" ||
+			a == "-o" || a == "--output-file" || strings.HasPrefix(a, "--output-file=") {
+			return false
+		}
+	}
+	return true
+}
+
+func validateESLintFlags(args []string) bool {
+	for _, a := range args {
+		if a == "--fix" || strings.HasPrefix(a, "--fix=") ||
+			a == "--fix-type" || strings.HasPrefix(a, "--fix-type=") ||
+			a == "-o" || a == "--output-file" || strings.HasPrefix(a, "--output-file=") {
+			return false
+		}
+	}
+	return true
+}
+
+func validateTSCNoEmitFlags(args []string) bool {
+	hasNoEmit := false
+	for _, a := range args {
+		switch {
+		case a == "--noEmit":
+			hasNoEmit = true
+		case a == "--noEmit=true":
+			hasNoEmit = true
+		case a == "-b", a == "--build", a == "--emitDeclarationOnly", a == "-w", a == "--watch":
+			return false
+		}
+	}
+	return hasNoEmit
+}
+
+func validateBiomeCheckFlags(args []string) bool {
+	for _, a := range args {
+		if a == "--write" || a == "--apply" || a == "--apply-unsafe" || a == "--unsafe" || a == "--fix" {
+			return false
+		}
+	}
+	return true
+}
+
+// ParseDedicatedSearchTarget normalizes dedicated search tool calls (Grep, grep,
+// grep_search, Glob, glob, find_by_name, rg) into a canonical CommandTarget{Kind: "search"}.
+func ParseDedicatedSearchTarget(toolName string, args map[string]any) (CommandTarget, bool) {
+	normTool := normalizeDedicatedSearchToolName(toolName)
+	if normTool == "" || len(args) == 0 {
+		return CommandTarget{}, false
+	}
+
+	keys := make([]string, 0, len(args))
+	for k := range args {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var parts []string
+	var queryVal, pathVal, globVal string
+	hasMeaningfulArg := false
+
+	for _, k := range keys {
+		raw := args[k]
+		if raw == nil {
+			continue
+		}
+		valStr := formatCompactArgValue(raw)
+		if valStr == "" {
+			continue
+		}
+		lk := strings.ToLower(strings.TrimSpace(k))
+		switch lk {
+		case "pattern", "query", "regex", "search", "search_term":
+			queryVal = valStr
+			hasMeaningfulArg = true
+		case "path", "searchpath", "searchdirectory", "search_directory", "directory", "dir", "cwd", "root":
+			pathVal = normalizeCmdCwd(valStr)
+			valStr = pathVal
+			if valStr != "" {
+				hasMeaningfulArg = true
+			}
+		case "glob", "include", "includes", "file_pattern", "filename":
+			globVal = valStr
+			hasMeaningfulArg = true
+		}
+		if valStr != "" {
+			parts = append(parts, lk+"="+valStr)
+		}
+	}
+	if !hasMeaningfulArg || len(parts) == 0 {
+		return CommandTarget{}, false
+	}
+
+	key := normTool + ":" + strings.Join(parts, "\x00")
+	var disp strings.Builder
+	disp.WriteString(normTool)
+	if queryVal != "" {
+		fmt.Fprintf(&disp, " %q", queryVal)
+	} else if globVal != "" {
+		fmt.Fprintf(&disp, " %q", globVal)
+	}
+	if pathVal != "" {
+		fmt.Fprintf(&disp, " in %s", pathVal)
+	}
+	return CommandTarget{
+		Kind:   CmdKindSearch,
+		Key:    key,
+		RawCmd: sanitizeCmdDisplay(disp.String()),
+	}, true
+}
+
+func normalizeDedicatedSearchToolName(name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return ""
+	}
+	// Strip MCP / namespace prefix (`mcp__server__grep_search` or `fs.find_by_name`).
+	if idx := strings.LastIndex(lower, "__"); idx >= 0 {
+		lower = lower[idx+2:]
+	} else if idx := strings.LastIndexByte(lower, '.'); idx >= 0 {
+		lower = lower[idx+1:]
+	}
+	switch lower {
+	case "grep", "grep_search", "rg", "glob", "find_by_name":
+		return lower
+	default:
+		return ""
+	}
+}
+
+func formatCompactArgValue(raw any) string {
+	switch v := raw.(type) {
+	case string:
+		s := strings.TrimSpace(v)
+		if len(s) > 256 {
+			s = s[:256]
+		}
+		return s
+	case bool:
+		if v {
+			return "true"
+		}
+		return "false"
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case []any:
+		if len(v) == 0 {
+			return ""
+		}
+		elems := make([]string, 0, len(v))
+		for _, item := range v {
+			if s := formatCompactArgValue(item); s != "" {
+				elems = append(elems, s)
+			}
+		}
+		return strings.Join(elems, ",")
+	case []string:
+		return strings.Join(v, ",")
+	default:
+		return ""
+	}
+}
+
+// ---- Cross-Turn Supersession Resolution ----
+
+func looksLikeCmdToolInvocationError(text, kind string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		// git diff, linters, and search tools legitimately produce empty output on clean/0-match runs.
+		return kind != CmdKindGitDiff && kind != CmdKindLint && kind != CmdKindSearch
+	}
+	head := trimmed
+	if len(head) > 256 {
+		head = head[:256]
+	}
+	if hasASCIIPrefixFold(head, "<tool_use_error>") || strings.Contains(head, "<tool_use_error>") {
+		return true
+	}
+	return false
+}
+
+func isCrossTurnCommand(a, b CommandTurn, idxA, idxB int) bool {
+	if idxA == idxB {
+		return false
+	}
+	if a.TurnIndex > 0 && b.TurnIndex > 0 {
+		return a.TurnIndex != b.TurnIndex
+	}
+	if a.SlotGroup != 0 || b.SlotGroup != 0 {
+		return a.SlotGroup != b.SlotGroup
+	}
+	return true
+}
+
+func formatCmdAnchorLoc(t CommandTurn) string {
+	switch {
+	case t.TurnIndex > 0:
+		return fmt.Sprintf("turn=%d", t.TurnIndex)
+	case t.CallID != "":
+		return fmt.Sprintf("call_id=%s", t.CallID)
+	default:
+		return "较新调用"
+	}
+}
+
+func formatIntWithCommas(n int) string {
+	if n < 0 {
+		return "-" + formatIntWithCommas(-n)
+	}
+	s := strconv.Itoa(n)
+	if len(s) <= 3 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + (len(s)-1)/3)
+	rem := len(s) % 3
+	if rem > 0 {
+		b.WriteString(s[:rem])
+		if len(s) > rem {
+			b.WriteByte(',')
+		}
+	}
+	for i := rem; i < len(s); i += 3 {
+		if i > rem {
+			b.WriteByte(',')
+		}
+		b.WriteString(s[i : i+3])
+	}
+	return b.String()
+}
+
+func splitCmdXMLTrailer(text string) (body, trailer string) {
+	if !strings.Contains(text, "<system-reminder>") &&
+		!strings.Contains(text, "<environment_context>") &&
+		!strings.Contains(text, contextXMLBackrefPrefix) {
+		return text, ""
+	}
+	lines := strings.Split(text, "\n")
+	for cut := len(lines) - 1; cut > 0; cut-- {
+		t := strings.TrimSpace(lines[cut])
+		if strings.HasPrefix(t, "<system-reminder>") ||
+			strings.HasPrefix(t, "<environment_context>") ||
+			strings.HasPrefix(t, contextXMLBackrefPrefix) {
+			cand := strings.Join(lines[cut:], "\n")
+			if isRecognizedXMLTrailer(cand) {
+				return strings.TrimRight(strings.Join(lines[:cut], "\n"), "\r\n"), strings.TrimSpace(cand)
+			}
+		}
+	}
+	return text, ""
+}
+
+func sanitizeAnchorSnippet(s string) string {
+	cleaned := cleanToolResultANSIAndCR(s)
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(cleaned), maxCmdSupersedeAnchorRunes+8))
+	prevSpace := false
+	runes := 0
+	for _, r := range cleaned {
+		if r == '[' || r == ']' || r == '\n' || r == '\r' || r == '\t' {
+			r = ' '
+		}
+		if r == ' ' {
+			if prevSpace {
+				continue
+			}
+			prevSpace = true
+		} else {
+			prevSpace = false
+		}
+		b.WriteRune(r)
+		runes++
+		if runes >= maxCmdSupersedeAnchorRunes {
+			return strings.TrimSpace(b.String()) + "…"
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// extractCommandOutcomeAnchors extracts up to 3 brief critical FAIL/error/summary
+// anchor tokens from an older command output to retain diagnostic traceability
+// inside the 1-line superseded stub.
+func extractCommandOutcomeAnchors(kind, text string) string {
+	cleaned := cleanToolResultANSIAndCR(text)
+	lines := strings.Split(cleaned, "\n")
+
+	var failAnchors []string
+	var summaryAnchors []string
+	seen := make(map[string]bool, 8)
+	addUnique := func(dst *[]string, raw string) {
+		if len(*dst) >= maxCmdSupersedeAnchors {
+			return
+		}
+		s := sanitizeAnchorSnippet(raw)
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		*dst = append(*dst, s)
+	}
+
+	diffFiles := make([]string, 0, 3)
+	diffFileSeen := make(map[string]bool)
+	searchFiles := make([]string, 0, 3)
+	searchFileSeen := make(map[string]bool)
+	nonEmptyCount := 0
+	firstNonEmpty := ""
+
+	for _, rawLine := range lines {
+		t := strings.TrimSpace(rawLine)
+		if t == "" {
+			continue
+		}
+		nonEmptyCount++
+		if firstNonEmpty == "" {
+			firstNonEmpty = t
+		}
+
+		// High-priority failure / error / panic anchors across all runners & linters.
+		switch {
+		case strings.HasPrefix(t, "--- FAIL:"):
+			rest := strings.TrimSpace(strings.TrimPrefix(t, "--- FAIL:"))
+			if sp := strings.IndexByte(rest, ' '); sp > 0 {
+				rest = rest[:sp]
+			}
+			addUnique(&failAnchors, "FAIL "+rest)
+			continue
+		case strings.HasPrefix(t, "FAIL\t") || strings.HasPrefix(t, "FAIL "):
+			addUnique(&failAnchors, t)
+			continue
+		case strings.HasPrefix(t, "FAILED ") || strings.HasPrefix(t, "E   "):
+			addUnique(&failAnchors, t)
+			continue
+		case strings.HasPrefix(t, "panic:") || strings.HasPrefix(t, "FATAL") ||
+			strings.HasPrefix(t, "fatal:") || strings.HasPrefix(t, "ERROR:") ||
+			strings.HasPrefix(t, "error[") || strings.Contains(t, ": error TS") ||
+			strings.Contains(t, "): error TS") || strings.HasPrefix(t, "× ") ||
+			strings.HasPrefix(t, "✖ ") || strings.HasPrefix(t, "● "):
+			addUnique(&failAnchors, t)
+			continue
+		case strings.Contains(t, " ... FAILED"):
+			addUnique(&failAnchors, t)
+			continue
+		case strings.HasPrefix(t, "exit status ") || strings.HasPrefix(t, "exit code "):
+			addUnique(&failAnchors, t)
+			continue
+		}
+		if kind == CmdKindLint && (strings.Contains(t, " error ") || strings.Contains(t, ": error:") || strings.Contains(t, "Found ")) {
+			addUnique(&failAnchors, t)
+			continue
+		}
+
+		// Secondary summary anchors by command kind.
+		switch kind {
+		case CmdKindTest:
+			low := strings.ToLower(t)
+			if strings.HasPrefix(t, "ok\t") || t == "PASS" ||
+				strings.Contains(low, " failed") || strings.Contains(low, " passed") ||
+				strings.HasPrefix(low, "test result:") || strings.HasPrefix(low, "tests ") {
+				addUnique(&summaryAnchors, t)
+			}
+		case CmdKindGitStatus:
+			if strings.HasPrefix(t, "On branch ") || strings.HasPrefix(t, "## ") ||
+				strings.Contains(t, "modified:") || strings.Contains(t, "nothing to commit") ||
+				(len(t) >= 3 && (t[0] == 'M' || t[0] == 'A' || t[0] == 'D' || t[0] == '?' || t[1] == 'M') && t[2] == ' ') {
+				addUnique(&summaryAnchors, t)
+			}
+		case CmdKindGitDiff:
+			if strings.HasPrefix(t, "diff --git ") {
+				fields := strings.Fields(t)
+				if len(fields) >= 4 {
+					fp := strings.TrimPrefix(fields[3], "b/")
+					if !diffFileSeen[fp] && len(diffFiles) < 3 {
+						diffFileSeen[fp] = true
+						diffFiles = append(diffFiles, fp)
+					}
+				}
+			} else if strings.Contains(t, " file changed") || strings.Contains(t, " files changed") {
+				addUnique(&summaryAnchors, t)
+			}
+		case CmdKindSearch:
+			if colon := strings.IndexByte(t, ':'); colon > 0 && colon < 96 && !strings.Contains(t[:colon], " ") {
+				fp := t[:colon]
+				if !searchFileSeen[fp] && len(searchFiles) < 2 {
+					searchFileSeen[fp] = true
+					searchFiles = append(searchFiles, fp)
+				}
+			} else if len(searchFiles) < 2 && !strings.Contains(t, " ") && strings.Contains(t, "/") {
+				if !searchFileSeen[t] {
+					searchFileSeen[t] = true
+					searchFiles = append(searchFiles, t)
+				}
+			}
+		case CmdKindLint:
+			low := strings.ToLower(t)
+			if strings.Contains(low, "error") || strings.Contains(low, "warning") || strings.Contains(low, "problem") || strings.Contains(low, "checked") {
+				addUnique(&summaryAnchors, t)
+			}
+		}
+	}
+
+	if kind == CmdKindGitDiff && len(diffFiles) > 0 && len(summaryAnchors) < maxCmdSupersedeAnchors {
+		addUnique(&summaryAnchors, "files: "+strings.Join(diffFiles, ", "))
+	}
+	if kind == CmdKindSearch && len(failAnchors) == 0 && len(summaryAnchors) == 0 {
+		if len(searchFiles) > 0 {
+			addUnique(&summaryAnchors, fmt.Sprintf("%d matches (%s)", nonEmptyCount, strings.Join(searchFiles, ", ")))
+		} else if nonEmptyCount > 0 {
+			addUnique(&summaryAnchors, fmt.Sprintf("%d matches", nonEmptyCount))
+		}
+	}
+
+	// Merge fail anchors first, then fill up to 3 with summary anchors.
+	anchors := make([]string, 0, maxCmdSupersedeAnchors)
+	for _, a := range failAnchors {
+		if len(anchors) >= maxCmdSupersedeAnchors {
+			break
+		}
+		anchors = append(anchors, a)
+	}
+	for _, a := range summaryAnchors {
+		if len(anchors) >= maxCmdSupersedeAnchors {
+			break
+		}
+		anchors = append(anchors, a)
+	}
+	if len(anchors) == 0 && firstNonEmpty != "" {
+		if s := sanitizeAnchorSnippet(firstNonEmpty); s != "" {
+			anchors = append(anchors, s)
+		}
+	}
+
+	joined := strings.Join(anchors, "；")
+	if len([]rune(joined)) > maxCmdSupersedeSummaryLen {
+		rs := []rune(joined)
+		joined = string(rs[:maxCmdSupersedeSummaryLen]) + "…"
+	}
+	return joined
+}
+
+func formatSupersededCommandStub(older, newer CommandTurn) (string, string) {
+	body, trailer := splitCmdXMLTrailer(older.Text)
+	summary := extractCommandOutcomeAnchors(older.Target.Kind, body)
+	loc := formatCmdAnchorLoc(newer)
+	bytesStr := formatIntWithCommas(len(body))
+	lineCount := strings.Count(body, "\n") + 1
+	cmdDisp := older.Target.RawCmd
+	if cmdDisp == "" {
+		cmdDisp = older.Target.Kind
+	}
+
+	var stub string
+	if summary != "" {
+		stub = fmt.Sprintf("[Babel 过期命令输出已折叠：%s 已被较新 %s 重新执行（旧输出摘要：%s；原 %s 字节 / %d 行）]",
+			cmdDisp, loc, summary, bytesStr, lineCount)
+	} else {
+		stub = fmt.Sprintf("[Babel 过期命令输出已折叠：%s 已被较新 %s 重新执行（原 %s 字节 / %d 行）]",
+			cmdDisp, loc, bytesStr, lineCount)
+	}
+	if trailer != "" {
+		stub = stub + "\n" + trailer
+	}
+	return stub, summary
+}
+
+func passesCmdSupersedeSavingsGate(origLen, compLen int) bool {
+	if origLen < MinCmdSupersedeBytes {
+		return false
+	}
+	saved := origLen - compLen
+	if saved < MinCmdSupersedeSavingsBytes {
+		return false
+	}
+	return saved*100 >= origLen*MinCmdSupersedeSavingsPct
+}
+
+func tryBuildCommandSupersedeFold(olderIdx int, older CommandTurn, newerIdx int, newer CommandTurn) (CommandSupersedeFold, bool) {
+	if !isCrossTurnCommand(older, newer, olderIdx, newerIdx) {
+		return CommandSupersedeFold{}, false
+	}
+	if older.Target.Kind == "" || older.Target.Key == "" ||
+		older.Target.Kind != newer.Target.Kind || older.Target.Key != newer.Target.Key {
+		return CommandSupersedeFold{}, false
+	}
+	if len(older.Text) < MinCmdSupersedeBytes || len(older.Text) > maxCmdSupersedeScanBytes {
+		return CommandSupersedeFold{}, false
+	}
+	if containsForbiddenBabelMarker(older.Text) || looksLikeCmdToolInvocationError(older.Text, older.Target.Kind) {
+		return CommandSupersedeFold{}, false
+	}
+	if containsForbiddenBabelMarker(newer.Text) || looksLikeCmdToolInvocationError(newer.Text, newer.Target.Kind) {
+		return CommandSupersedeFold{}, false
+	}
+	stub, summary := formatSupersededCommandStub(older, newer)
+	if !passesCmdSupersedeSavingsGate(len(older.Text), len(stub)) {
+		return CommandSupersedeFold{}, false
+	}
+	return CommandSupersedeFold{
+		TurnIdx:       olderIdx,
+		AnchorTurnIdx: newerIdx,
+		Target:        older.Target,
+		Summary:       summary,
+		SavedBytes:    len(older.Text) - len(stub),
+		Rewritten:     stub,
+	}, true
+}
+
+// CommandEpochSupersedeResolver resolves same-epoch command supersession strictly
+// within each committed epoch ep so earlier committed epochs (< ep) and uncommitted /
+// keep_recent turns are NEVER mutated or cross-referenced (100% prompt-cache safe).
+type CommandEpochSupersedeResolver struct {
+	turns            []CommandTurn
+	committedByEpoch map[int][]int
+	epochNums        []int
+}
+
+// NewCommandEpochSupersedeResolver constructs a per-epoch resolver over command turns.
+func NewCommandEpochSupersedeResolver(turns []CommandTurn) *CommandEpochSupersedeResolver {
+	r := &CommandEpochSupersedeResolver{
+		turns:            turns,
+		committedByEpoch: make(map[int][]int),
+	}
+	if len(turns) < 2 {
+		return r
+	}
+	countsByEpoch := make(map[int]map[cmdSupersedeKey]int)
+	for i, turn := range turns {
+		if turn.Skip || turn.Epoch <= 0 || turn.Target.Kind == "" || turn.Target.Key == "" {
+			continue
+		}
+		if _, exists := r.committedByEpoch[turn.Epoch]; !exists {
+			r.epochNums = append(r.epochNums, turn.Epoch)
+		}
+		r.committedByEpoch[turn.Epoch] = append(r.committedByEpoch[turn.Epoch], i)
+		if countsByEpoch[turn.Epoch] == nil {
+			countsByEpoch[turn.Epoch] = make(map[cmdSupersedeKey]int)
+		}
+		countsByEpoch[turn.Epoch][cmdSupersedeKey{kind: turn.Target.Kind, key: turn.Target.Key}]++
+	}
+	hasAnyPair := false
+	for _, m := range countsByEpoch {
+		for _, c := range m {
+			if c >= 2 {
+				hasAnyPair = true
+				break
+			}
+		}
+		if hasAnyPair {
+			break
+		}
+	}
+	if !hasAnyPair {
+		r.epochNums = nil
+		r.committedByEpoch = nil
+		return r
+	}
+	sort.Ints(r.epochNums)
+	return r
+}
+
+// Epochs returns the sorted ascending list of committed epochs containing candidate runs.
+func (r *CommandEpochSupersedeResolver) Epochs() []int {
+	if r == nil {
+		return nil
+	}
+	return r.epochNums
+}
+
+// UpdateTurnText updates a turn's text in place (e.g. when code-block dedup only
+// folded a trailing XML tag without touching the command body).
+func (r *CommandEpochSupersedeResolver) UpdateTurnText(turnIdx int, text string) {
+	if r == nil || turnIdx < 0 || turnIdx >= len(r.turns) {
+		return
+	}
+	r.turns[turnIdx].Text = text
+}
+
+// ResolveEpoch collapses older mutable command outputs within committed epoch ep
+// that were re-executed later in the SAME epoch ep.
+func (r *CommandEpochSupersedeResolver) ResolveEpoch(ep int, skip, protectedAnchor []bool) CommandSupersedeResult {
+	res := CommandSupersedeResult{
+		Rewritten:  make(map[int]string),
+		FoldByTurn: make(map[int]CommandSupersedeFold),
+	}
+	if r == nil || len(r.committedByEpoch) == 0 {
+		return res
+	}
+	indices := r.committedByEpoch[ep]
+	if len(indices) < 2 {
+		return res
+	}
+
+	newestByKey := make(map[cmdSupersedeKey]int, len(indices))
+	for p := len(indices) - 1; p >= 0; p-- {
+		idx := indices[p]
+		turn := r.turns[idx]
+		if turn.Target.Kind == "" || turn.Target.Key == "" {
+			continue
+		}
+		if containsForbiddenBabelMarker(turn.Text) || looksLikeCmdToolInvocationError(turn.Text, turn.Target.Kind) {
+			continue
+		}
+		k := cmdSupersedeKey{kind: turn.Target.Kind, key: turn.Target.Key}
+		if newerIdx, exists := newestByKey[k]; exists {
+			isSkipped := turn.Skip || (idx < len(skip) && skip[idx])
+			isProt := turn.ProtectedAnchor || (idx < len(protectedAnchor) && protectedAnchor[idx])
+			if turn.Mutable && !isSkipped && !isProt {
+				if fold, ok := tryBuildCommandSupersedeFold(idx, turn, newerIdx, r.turns[newerIdx]); ok {
+					res.Rewritten[idx] = fold.Rewritten
+					res.Folds = append(res.Folds, fold)
+					res.FoldByTurn[idx] = fold
+				}
+			}
+			continue
+		}
+		newestByKey[k] = idx
+	}
+
+	sort.Slice(res.Folds, func(i, j int) bool {
+		return res.Folds[i].TurnIdx < res.Folds[j].TurnIdx
+	})
+	return res
+}
+
+// ResolveCommandSupersedes runs cross-turn command/test/git/grep supersession in
+// either prompt-cache-safe epoch mode (epochMode=true, strictly same-epoch only) or
+// aggressive mode (epochMode=false, walking newest -> oldest across ALL turns
+// including protected keep_recent anchors).
+func ResolveCommandSupersedes(turns []CommandTurn, epochMode bool) CommandSupersedeResult {
+	res := CommandSupersedeResult{
+		Rewritten:  make(map[int]string),
+		FoldByTurn: make(map[int]CommandSupersedeFold),
+	}
+	if len(turns) < 2 {
+		return res
+	}
+	if epochMode {
+		r := NewCommandEpochSupersedeResolver(turns)
+		for _, ep := range r.Epochs() {
+			epRes := r.ResolveEpoch(ep, nil, nil)
+			for idx, rw := range epRes.Rewritten {
+				res.Rewritten[idx] = rw
+			}
+			for _, f := range epRes.Folds {
+				res.Folds = append(res.Folds, f)
+				res.FoldByTurn[f.TurnIdx] = f
+			}
+		}
+		return res
+	}
+
+	// Aggressive mode: walk newest -> oldest across ALL turns (keep_recent anchors included).
+	newestByKey := make(map[cmdSupersedeKey]int, len(turns))
+	for idx := len(turns) - 1; idx >= 0; idx-- {
+		turn := turns[idx]
+		if turn.Target.Kind == "" || turn.Target.Key == "" {
+			continue
+		}
+		if containsForbiddenBabelMarker(turn.Text) || looksLikeCmdToolInvocationError(turn.Text, turn.Target.Kind) {
+			continue
+		}
+		k := cmdSupersedeKey{kind: turn.Target.Kind, key: turn.Target.Key}
+		if newerIdx, exists := newestByKey[k]; exists {
+			if turn.Mutable && !turn.Skip && !turn.ProtectedAnchor {
+				if fold, ok := tryBuildCommandSupersedeFold(idx, turn, newerIdx, turns[newerIdx]); ok {
+					res.Rewritten[idx] = fold.Rewritten
+					res.Folds = append(res.Folds, fold)
+					res.FoldByTurn[idx] = fold
+				}
+			}
+			continue
+		}
+		newestByKey[k] = idx
+	}
+
+	sort.Slice(res.Folds, func(i, j int) bool {
+		return res.Folds[i].TurnIdx < res.Folds[j].TurnIdx
+	})
+	return res
+}
