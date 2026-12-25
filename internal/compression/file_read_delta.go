@@ -1529,10 +1529,15 @@ func (r *FileReadEpochDeltaResolver) ResolveEpoch(ep int, skip, protectedAnchor 
 		res.FoldByTurn[f.TurnIdx] = f
 		foldedInEp[f.TurnIdx] = true
 		usedAnchorInEp[f.AnchorTurnIdx] = true
-		if r.pendingAnchors[ep] == nil {
-			r.pendingAnchors[ep] = make(map[int]int)
+		// Only lossless delta/subrange folds lock their same-epoch anchor verbatim
+		// and may promote a tentative anchor into confirmed cross-epoch anchors.
+		// Superseded-read stubs allow their historical anchor to distill normally.
+		if f.Kind != FileReadDeltaKindSuperseded {
+			if r.pendingAnchors[ep] == nil {
+				r.pendingAnchors[ep] = make(map[int]int)
+			}
+			r.pendingAnchors[ep][f.TurnIdx] = f.AnchorTurnIdx
 		}
-		r.pendingAnchors[ep][f.TurnIdx] = f.AnchorTurnIdx
 	}
 
 	// Pass 1 (newest -> oldest within epoch ep):
@@ -1612,6 +1617,11 @@ func (r *FileReadEpochDeltaResolver) ResolveEpoch(ep int, skip, protectedAnchor 
 				for ai := len(earlier) - 1; ai >= 0; ai-- {
 					aIdx := earlier[ai]
 					if f, ok := tryBuildSubrangeOrUnifiedDelta(tIdx, turn, pr, aIdx, r.turns[aIdx], r.parsed[aIdx]); ok {
+						// Never lock a distillable same-epoch anchor verbatim unless the delta
+						// fold itself saves more than distilling the anchor would.
+						if !r.lockedVerbatim[aIdx] && r.probeMutation(r.turns[aIdx].Text).WillDistill && f.SavedBytes <= len(r.turns[aIdx].Text)*65/100 {
+							continue
+						}
 						if f.Kind == FileReadDeltaKindSubrange {
 							bestFold = f
 							hasBest = true

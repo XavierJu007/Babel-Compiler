@@ -56,7 +56,7 @@ const (
 )
 
 var (
-	distillDiagMarkerRE = regexp.MustCompile(`(?i)(?:error|fail(?:ed|ure)?|panic|fatal|warn(?:ing)?|exception|traceback|assertion|exit\s+(?:code|status)|status=|summary|total|passed|--- fail|^ok\t|✔|✖|CrashLoopBackOff|ImagePullBackOff|OOMKilled|Exited\s*\(|ERR_PNPM_)`)
+	distillDiagMarkerRE = regexp.MustCompile(`(?i)(?:error|fail(?:ed|ure)?|panic|fatal|critical|deadlock|emerg(?:ency)?|severe|warn(?:ing)?|exception|traceback|assertion|exit\s+(?:code|status)|status=|summary|total|passed|--- fail|^ok\t|✔|✖|CrashLoopBackOff|ImagePullBackOff|OOMKilled|Exited\s*\(|ERR_PNPM_)`)
 )
 
 func isRE2WordByte(b byte) bool {

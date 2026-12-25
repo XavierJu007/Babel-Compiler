@@ -1301,11 +1301,16 @@ func (t *proxyToolResultTracker) applyFileReadDeltaResultContext(ctx context.Con
 		adoptedVictims[k] = true
 	}
 
-	// Keep any mutable anchor referenced by an adopted file-read delta / superseded-read
-	// fold byte-for-byte verbatim so downstream lossy distillation never invalidates it.
+	// Keep any mutable anchor referenced by an adopted lossless delta/subrange fold
+	// byte-for-byte verbatim so downstream lossy distillation never invalidates line-based
+	// references. Superseded-read stubs do NOT depend on verbatim anchor text, so their
+	// historical anchors remain free to distill (stacking superseded collapse + distillation).
 	// In epoch mode, never retroactively mutate an anchor from an earlier committed epoch.
 	for _, fold := range deltaRes.Folds {
 		if !adoptedVictims[fold.TurnIdx] {
+			continue
+		}
+		if fold.Kind == compression.FileReadDeltaKindSuperseded {
 			continue
 		}
 		if fold.AnchorTurnIdx < 0 || fold.AnchorTurnIdx >= len(t.occurs) {

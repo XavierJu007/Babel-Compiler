@@ -282,19 +282,19 @@ func TestProxyFileReadDeltaAllFourProtocolsEpochAndAggressive(t *testing.T) {
 			!strings.Contains(out9[0], "turn=4") || !strings.Contains(out9[0], "+3/-0") {
 			t.Fatalf("expected Turn 1 superseded by Turn 4, got:\n%s", out9[0])
 		}
-		// Turn 4 locked 100% verbatim.
-		if out9[3] != readV2 {
-			t.Fatalf("expected Epoch 1 anchor Turn 4 kept 100%% verbatim")
+		// Turn 4 is a large (>2000 runes) historical read referenced only by superseded_read,
+		// so it remains free to distill (stacking superseded collapse + distillation for max savings).
+		if len(out9[3]) >= len(readV2) {
+			t.Fatalf("expected large historical Turn 4 to distill instead of locking full 4.8KB verbatim (got %d vs %d)", len(out9[3]), len(readV2))
 		}
-		// Epoch 2 Turn 6 (sub-range L10-45) folded to lossless subrange_ref pointing back to Turn 4.
-		if !strings.Contains(out9[5], "[Babel 跨轮文件引用：babel-go/server.go:10-45") ||
-			!strings.Contains(out9[5], "turn=4") {
-			t.Fatalf("expected Turn 6 subrange_ref -> Turn 4, got:\n%s", out9[5])
+		// Epoch 2 Turn 6 (sub-range L10-45) is superseded by same-epoch full read Turn 8.
+		if !strings.Contains(out9[5], "[Babel 过期文件读取已折叠：babel-go/server.go:10-45") ||
+			!strings.Contains(out9[5], "turn=8") {
+			t.Fatalf("expected Epoch 2 Turn 6 superseded by Turn 8, got:\n%s", out9[5])
 		}
-		// Epoch 2 Turn 8 (v3) folded to lossless unified_delta pointing back to Turn 4.
-		if !strings.Contains(out9[7], "[Babel 跨轮文件增量：babel-go/server.go") ||
-			!strings.Contains(out9[7], "turn=4") || !strings.Contains(out9[7], "@@ -23,") {
-			t.Fatalf("expected Turn 8 unified_delta -> Turn 4, got:\n%s", out9[7])
+		// Epoch 2 Turn 8 (v3) also distills instead of remaining raw.
+		if len(out9[7]) >= len(readV3) {
+			t.Fatalf("expected Epoch 2 Turn 8 to compact/distill (got %d vs %d)", len(out9[7]), len(readV3))
 		}
 		// Turn 9 (keep_recent) verbatim.
 		if out9[8] != allTurns[8].out {
@@ -303,22 +303,19 @@ func TestProxyFileReadDeltaAllFourProtocolsEpochAndAggressive(t *testing.T) {
 
 		// Verify saved tokens and strategies recorded in ProxyLogs.
 		saved9, _ := strconv.Atoi(hdr9.Get("X-Babel-Saved-Tokens"))
-		if saved9 <= 500 {
-			t.Fatalf("expected large token savings on Anthropic re-read cycle, got %d", saved9)
+		if saved9 <= 1200 {
+			t.Fatalf("expected stacked superseded+distill savings >1200 tok on Anthropic re-read cycle, got %d", saved9)
 		}
 		logsMutex.RLock()
-		sawDelta, sawSuperseded := false, false
+		sawSuperseded := false
 		for _, l := range proxyLogs {
-			if l.Strategy == "file_read_delta" {
-				sawDelta = true
-			}
 			if l.Strategy == "superseded_read" {
 				sawSuperseded = true
 			}
 		}
 		logsMutex.RUnlock()
-		if !sawDelta || !sawSuperseded {
-			t.Fatalf("expected both file_read_delta (%v) and superseded_read (%v) in proxyLogs", sawDelta, sawSuperseded)
+		if !sawSuperseded {
+			t.Fatalf("expected superseded_read in proxyLogs")
 		}
 		if proxyMetrics.toolResultDistilledTotal.Load() == 0 {
 			t.Fatalf("expected superseded_read (distilled=true) to increment toolResultDistilledTotal")
@@ -672,25 +669,32 @@ func TestProxyFileReadDeltaAllFourProtocolsEpochAndAggressive(t *testing.T) {
 		proxyToolResultKeepRecent = 1
 		proxyPolicyMu.Unlock()
 
-		rawV1 := strings.Join(v1, "\n")
-		rawSub := strings.Join(v1[9:45], "\n")
-		rawV2 := strings.Join(v2, "\n")
+		// Use a compact (<2000 runes) unnumbered file so Epoch 1 Turn 4 is naturally
+		// non-distillable verbatim and safely promoted as an Epoch 2 subrange_ref anchor.
+		smallV1 := buildDeltaTestFileLines("Small", 32)
+		smallV2 := append(append(append([]string(nil), smallV1[:15]...),
+			"func SmallInserted1() string { return \"gem-v2-a\" }",
+			"func SmallInserted2() string { return \"gem-v2-b\" }",
+		), smallV1[15:]...)
+		rawV1 := strings.Join(smallV1, "\n")
+		rawSub := strings.Join(smallV1[4:24], "\n")
+		rawV2 := strings.Join(smallV2, "\n")
 
 		raw, _ := json.Marshal(map[string]any{
 			"contents": []any{
-				// Epoch 1: Turn 1 (v1), Turn 2 (v1 subrange L10-45 unnumbered), Turn 3 (noise), Turn 4 (v2)
-				// Wait: Turn 4 supersedes Turn 1 & Turn 2 in Epoch 1, locking Turn 4 verbatim!
-				// Epoch 2: Turn 5 (v2 subrange L10-45 unnumbered) -> subrange_ref pointing back to Turn 4!
+				// Epoch 1: Turn 1 (v1), Turn 2 (v1 subrange L5-24 unnumbered), Turn 3 (noise), Turn 4 (v2 <2000 runes)
+				// Turn 4 supersedes Turn 1 & Turn 2 in Epoch 1 and is naturally verbatim (non-distillable)!
+				// Epoch 2: Turn 5 (v2 subrange L5-24 unnumbered) -> subrange_ref pointing back to Turn 4!
 				map[string]any{"role": "model", "parts": []any{map[string]any{"function_call": map[string]any{"id": "g1", "name": "read_file", "args": map[string]any{"path": "pkg/raw.go"}}}}},
 				map[string]any{"role": "user", "parts": []any{map[string]any{"function_response": map[string]any{"id": "g1", "name": "read_file", "response": map[string]any{"output": rawV1}}}}},
-				map[string]any{"role": "model", "parts": []any{map[string]any{"function_call": map[string]any{"id": "g2", "name": "read_file", "args": map[string]any{"path": "pkg/raw.go", "offset": 10, "limit": 36}}}}},
+				map[string]any{"role": "model", "parts": []any{map[string]any{"function_call": map[string]any{"id": "g2", "name": "read_file", "args": map[string]any{"path": "pkg/raw.go", "offset": 5, "limit": 20}}}}},
 				map[string]any{"role": "user", "parts": []any{map[string]any{"function_response": map[string]any{"id": "g2", "name": "read_file", "response": map[string]any{"output": rawSub}}}}},
 				map[string]any{"role": "model", "parts": []any{map[string]any{"function_call": map[string]any{"id": "g3", "name": "bash", "args": map[string]any{}}}}},
 				map[string]any{"role": "user", "parts": []any{map[string]any{"function_response": map[string]any{"id": "g3", "name": "bash", "response": map[string]any{"output": "ok 3"}}}}},
 				map[string]any{"role": "model", "parts": []any{map[string]any{"function_call": map[string]any{"id": "g4", "name": "read_file", "args": map[string]any{"path": "pkg/raw.go"}}}}},
 				map[string]any{"role": "user", "parts": []any{map[string]any{"function_response": map[string]any{"id": "g4", "name": "read_file", "response": map[string]any{"output": rawV2}}}}},
-				map[string]any{"role": "model", "parts": []any{map[string]any{"function_call": map[string]any{"id": "g5", "name": "read_file", "args": map[string]any{"path": "pkg/raw.go", "offset": 10, "limit": 36}}}}},
-				map[string]any{"role": "user", "parts": []any{map[string]any{"function_response": map[string]any{"id": "g5", "name": "read_file", "response": map[string]any{"output": strings.Join(v2[9:45], "\n")}}}}},
+				map[string]any{"role": "model", "parts": []any{map[string]any{"function_call": map[string]any{"id": "g5", "name": "read_file", "args": map[string]any{"path": "pkg/raw.go", "offset": 5, "limit": 20}}}}},
+				map[string]any{"role": "user", "parts": []any{map[string]any{"function_response": map[string]any{"id": "g5", "name": "read_file", "response": map[string]any{"output": strings.Join(smallV2[4:24], "\n")}}}}},
 				map[string]any{"role": "model", "parts": []any{map[string]any{"function_call": map[string]any{"id": "g6", "name": "bash", "args": map[string]any{}}}}},
 				map[string]any{"role": "user", "parts": []any{map[string]any{"function_response": map[string]any{"id": "g6", "name": "bash", "response": map[string]any{"output": "ok 6"}}}}},
 				map[string]any{"role": "model", "parts": []any{map[string]any{"function_call": map[string]any{"id": "g7", "name": "bash", "args": map[string]any{}}}}},
@@ -713,13 +717,13 @@ func TestProxyFileReadDeltaAllFourProtocolsEpochAndAggressive(t *testing.T) {
 		getGemOut := func(contentIdx int) string {
 			return contents[contentIdx].(map[string]any)["parts"].([]any)[0].(map[string]any)["function_response"].(map[string]any)["response"].(map[string]any)["output"].(string)
 		}
-		if !strings.Contains(getGemOut(1), "[Babel 过期文件读取已折叠：pkg/raw.go:1-120") {
+		if !strings.Contains(getGemOut(1), "[Babel 过期文件读取已折叠：pkg/raw.go:1-32") {
 			t.Fatalf("expected Gemini Turn 1 superseded, got:\n%s", getGemOut(1))
 		}
 		if getGemOut(7) != rawV2 {
-			t.Fatalf("expected Gemini Turn 4 anchor kept verbatim")
+			t.Fatalf("expected non-distillable Gemini Turn 4 anchor kept verbatim")
 		}
-		if !strings.Contains(getGemOut(9), "[Babel 跨轮文件引用：pkg/raw.go:10-45") || !strings.Contains(getGemOut(9), "turn=4") {
+		if !strings.Contains(getGemOut(9), "[Babel 跨轮文件引用：pkg/raw.go:5-24") || !strings.Contains(getGemOut(9), "turn=4") {
 			t.Fatalf("expected Gemini Epoch 2 Turn 5 unnumbered subrange_ref -> Turn 4, got:\n%s", getGemOut(9))
 		}
 	})
