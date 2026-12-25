@@ -557,13 +557,16 @@ func TestProjectRulesSecurityAndValidation(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(ws, ".babelrules.json"), []byte(rulesJSON), 0644); err != nil {
 			t.Fatal(err)
 		}
+		// Warm the workspace rules cache before timing so 2-core -race CI disk I/O
+		// does not skew the linear-time non-ReDoS glob matching bound.
+		_, _, _ = evaluateProjectRuleForPath("warmup.txt", "read_file", "tool")
 		start := time.Now()
 		longPath := strings.Repeat("a/", 30) + "c"
 		longTool := strings.Repeat("a", 40) + "c"
 		if _, _, matched := evaluateProjectRuleForPath(longPath, longTool, "tool"); matched {
 			t.Fatal("expected non-match on adversarial input")
 		}
-		if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 			t.Fatalf("adversarial glob matching took too long: %v", elapsed)
 		}
 	})

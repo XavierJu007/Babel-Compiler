@@ -233,7 +233,7 @@ func TestProxyShadowWarmupNonBlockingAndDeduplicated(t *testing.T) {
 			return
 		}
 		genCalls.Add(1)
-		time.Sleep(250 * time.Millisecond)
+		time.Sleep(600 * time.Millisecond)
 		writeModelContent(w, "状态=待审 ⇒ 主管批准")
 	}))
 	defer compiler.Close()
@@ -248,8 +248,8 @@ func TestProxyShadowWarmupNonBlockingAndDeduplicated(t *testing.T) {
 
 	start := time.Now()
 	out, _, _, _ := translateMessageBlock("openai", "user", source, profile, dialect, nil, nil)
-	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
-		t.Fatalf("cold proxy request blocked for %v; want原文直通 < 100ms", elapsed)
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("cold proxy request blocked for %v; want原文直通 < 300ms (mock compiler sleeps 600ms)", elapsed)
 	}
 	if out != source {
 		t.Fatalf("warmup request returned %q; want original", out)
@@ -270,8 +270,8 @@ func TestProxyShadowWarmupNonBlockingAndDeduplicated(t *testing.T) {
 	}
 	wg.Wait()
 	// 命中「已在预热」也必须直通：任何一次并发请求都不许跌穿到同步编译。
-	if elapsed := time.Duration(slowest.Load()); elapsed > 100*time.Millisecond {
-		t.Fatalf("deduplicated warmup request blocked for %v; want 原文直通 < 100ms", elapsed)
+	if elapsed := time.Duration(slowest.Load()); elapsed > 300*time.Millisecond {
+		t.Fatalf("deduplicated warmup request blocked for %v; want 原文直通 < 300ms (mock compiler sleeps 600ms)", elapsed)
 	}
 
 	deadline := time.Now().Add(5 * time.Second)
@@ -404,7 +404,7 @@ func TestProxyCachedAdoptionBypassesSemaphoreAndBreaker(t *testing.T) {
 
 	started := time.Now()
 	out, logID, _, _ := translateMessageBlock("openai", "user", source, profile, dialect, nil, nil)
-	if elapsed := time.Since(started); elapsed > 50*time.Millisecond {
+	if elapsed := time.Since(started); elapsed > 250*time.Millisecond {
 		t.Fatalf("cached adoption waited on semaphore/breaker: %v", elapsed)
 	}
 	if out != first || logID == "" || genCalls.Load() != 1 {

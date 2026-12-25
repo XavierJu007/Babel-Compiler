@@ -7,7 +7,7 @@ name: Release
 on:
   push:
     branches: [main]
-    paths: [VERSION, .github/workflows/release.yml]
+    paths: [VERSION, .github/RELEASE_NOTES.md, .github/workflows/release.yml]
   workflow_dispatch:
 
 permissions:
