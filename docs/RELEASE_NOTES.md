@@ -1,6 +1,14 @@
-# Babel-Compiler Release Notes & Upgrade Guide (`v2.5.0`)
+# Babel-Compiler Release Notes & Upgrade Guide (`v2.6.0`)
 
-> **Release status**: `VERSION` is **`v2.5.0`**. See `.github/RELEASE_NOTES.md` for the published release summary and binary download table.
+> **Release status**: `VERSION` is **`v2.6.0`**. See `.github/RELEASE_NOTES.md` for the published release summary and binary download table.
+
+---
+
+## What's New in `v2.6.0` / `v2.6.0` 核心更新
+
+- **Request-Grouped Observability UI & Sibling-Block Inspector**: Both Live Request List (`LiveRequestList`) and Audit History (`HistoryPage`) now default to **Request-Grouped** view (`按请求聚合` | `按块展开` toggle) with inline expandable child block sub-rows (`↑`/`↓`/`←`/`→`/`Enter` keyboard nav) and strict 3-tier zero-double-counting request summaries (`metering` → `max(est_orig/real_prompt)`/`block_reasons` → per-block fallback; `max(elapsed_ms)` latency). `RequestInspectorDrawer` adds an **In-Drawer Sibling-Block Switcher** with lazy per-block detail fetch and diff-only skeleton loading (verified by `30/30` Vitest files / `190/190` tests and `36/36` live Playwright Chromium `--cdp` Impeccable checks).
+- **Engine Performance Round 4 (`v2.5.0` → `v2.6.0`)**: Single-pass `pruneJSONSchemaInPlaceWithReach` + pooled undo slice (`schemaUndoPool`) + `parseObjectWithHint` + expanded JSON string interning cut another **~45 KB/op (-11% to -12%)** and **~445 allocs/op (-20% to -23%)** across OpenAI Chat, OpenAI Responses, Anthropic, and Gemini; `ScanTextFeatures` runs **5× faster**, linear ANSI scanner runs **5.6× faster** (`-74% B/op`, `-93% allocs`), non-reflection `parseSingleJSONDocument` runs **7× faster** (`-71% allocs`), `cold_system_prompt_15kb` cuts **-45% B/op**, and `cold_distill_15turn_history_epoch` cuts **-28% B/op / -34% allocs**.
+- **End-to-End 2025–2026 Coding-Agent Replay Eval**: Expanded `eval/proxy_sessions.jsonl` to **12 sessions / 64 turns** (adding Codex Responses modern tools, Claude Code XML dedup + FastMCP + auto-cache, and Gemini 2.5 signed parts / `functionResponse.parts` distillers) with real-binary wire-invariant verification (`11/11 TestReal*`, `61.9%` overall token savings, `0` cache prefix violations).
 
 ---
 
@@ -117,7 +125,7 @@
 
 When cutting the next official release from `main`, apply all steps together in one synchronized release commit:
 
-1. Update `VERSION` from `v2.5.0` to the target semantic version (e.g. `v2.5.1` or `v2.6.0-rc.1`).
+1. Update `VERSION` from `v2.6.0` to the target semantic version (e.g. `v2.6.1` or `v2.7.0-rc.1`).
 2. Update version fields and archive URLs in `packaging/homebrew/babel-compiler.rb` and `packaging/scoop/babel-compiler.json` (placeholder hashes are replaced automatically in release artifacts by `babel-release -sync-manifests-from`).
 3. Finalize release notes into `.github/RELEASE_NOTES.md` (updating package table filenames to match `VERSION`).
 4. Rebuild embedded UI (`cd web && npm run build`) and verify `go vet ./...`, `go test -race -count=1 ./...` (including `cmd/babel-release` version/manifest/docs alignment tests), and full `babel-eval` gates.
