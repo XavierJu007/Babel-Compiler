@@ -141,33 +141,54 @@ func patchJSONRawBody(raw []byte, patches []jsonStringPatch) ([]byte, bool) {
 // patchJSONRawBodyWithSpans splices both string leaf patches and pre-encoded raw JSON
 // value spans into raw in one pass, aborting on invalid/overlapping/duplicate spans.
 func patchJSONRawBodyWithSpans(raw []byte, patches []jsonStringPatch, extra []jsonRawSpanPatch) ([]byte, bool) {
+	out, _, ok := patchJSONRawBodyWithSpansAlloc(raw, patches, extra, nil)
+	return out, ok
+}
+
+// patchJSONRawBodyWithSpansAlloc is like patchJSONRawBodyWithSpans, except when alloc
+// is non-nil it requests the output buffer from alloc(outLen) only after all spans are
+// validated so callers can reuse lifetime-safe pooled body buffers with zero leak on failure.
+func patchJSONRawBodyWithSpansAlloc(raw []byte, patches []jsonStringPatch, extra []jsonRawSpanPatch, alloc func(int) (*[]byte, []byte)) ([]byte, *[]byte, bool) {
 	if len(raw) == 0 || (len(patches) == 0 && len(extra) == 0) {
-		return nil, false
+		return nil, nil, false
 	}
-	spans := make([]jsonReplacementSpan, 0, len(patches)+len(extra))
+	totalSpans := len(patches) + len(extra)
+	var spanBacking [8]jsonReplacementSpan
+	var spans []jsonReplacementSpan
+	if totalSpans <= len(spanBacking) {
+		spans = spanBacking[:0]
+	} else {
+		spans = make([]jsonReplacementSpan, 0, totalSpans)
+	}
 	if len(patches) > 0 {
-		pending := make([]indexedJSONPatch, 0, len(patches))
+		var pendingBacking [8]indexedJSONPatch
+		var pending []indexedJSONPatch
+		if len(patches) <= len(pendingBacking) {
+			pending = pendingBacking[:0]
+		} else {
+			pending = make([]indexedJSONPatch, 0, len(patches))
+		}
 		for _, p := range patches {
 			if len(p.path) == 0 || len(p.path) > maxJSONPatchDepth {
-				return nil, false
+				return nil, nil, false
 			}
 			pending = append(pending, indexedJSONPatch{patch: p})
 		}
 		pos := skipJSONWhitespace(raw, 0)
 		if pos >= len(raw) {
-			return nil, false
+			return nil, nil, false
 		}
 		nextPos, ok := collectJSONPatchSpans(raw, pos, pending, 0, 0, &spans)
 		if !ok || len(spans) != len(patches) {
-			return nil, false
+			return nil, nil, false
 		}
 		if rest := skipJSONWhitespace(raw, nextPos); rest != len(raw) {
-			return nil, false
+			return nil, nil, false
 		}
 	}
 	for _, ex := range extra {
 		if ex.start < 0 || ex.end <= ex.start || ex.end > len(raw) || len(ex.encoded) == 0 {
-			return nil, false
+			return nil, nil, false
 		}
 		spans = append(spans, jsonReplacementSpan{
 			start:   ex.start,
@@ -176,7 +197,7 @@ func patchJSONRawBodyWithSpans(raw []byte, patches []jsonStringPatch, extra []js
 		})
 	}
 	if len(spans) == 0 {
-		return nil, false
+		return nil, nil, false
 	}
 	if len(spans) > 1 {
 		sort.Slice(spans, func(i, j int) bool {
@@ -188,16 +209,24 @@ func patchJSONRawBodyWithSpans(raw []byte, patches []jsonStringPatch, extra []js
 	for i := range spans {
 		sp := spans[i]
 		if sp.start < prevEnd || sp.end < sp.start || sp.end > len(raw) {
-			return nil, false
+			return nil, nil, false
 		}
 		prevEnd = sp.end
 		delta += len(sp.encoded) - (sp.end - sp.start)
 	}
 	outLen := len(raw) + delta
 	if outLen < 0 {
-		return nil, false
+		return nil, nil, false
 	}
-	out := make([]byte, 0, outLen)
+	var (
+		poolBuf *[]byte
+		out     []byte
+	)
+	if alloc != nil {
+		poolBuf, out = alloc(outLen)
+	} else {
+		out = make([]byte, 0, outLen)
+	}
 	cursor := 0
 	for _, sp := range spans {
 		out = append(out, raw[cursor:sp.start]...)
@@ -205,7 +234,7 @@ func patchJSONRawBodyWithSpans(raw []byte, patches []jsonStringPatch, extra []js
 		cursor = sp.end
 	}
 	out = append(out, raw[cursor:]...)
-	return out, true
+	return out, poolBuf, true
 }
 
 func skipJSONWhitespace(b []byte, pos int) int {

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 	"unsafe"
 
@@ -3050,18 +3051,94 @@ type toolWarmDecodeKey struct {
 	deterministicOnly bool
 }
 
+// cachedToolSchemaRedactedLog holds pre-redacted, pre-truncated, pre-hashed
+// warm tool-schema log blobs bound to a specific *toolSchemaPruneArtifact pointer.
+// Every cached string strictly passes redactSecrets(redactURLQuerySecretFast(...))
+// BEFORE maxProxyLogTextBytes truncation so unredacted secrets are never stored
+// or emitted on warm cache hits.
+type cachedToolSchemaRedactedLog struct {
+	art        *toolSchemaPruneArtifact
+	liveBody   preRedactedProxyLogBody
+	dryRunBody preRedactedProxyLogBody
+}
+
+func buildCachedToolSchemaRedactedLog(art *toolSchemaPruneArtifact, rawBefore, rawAfter string) *cachedToolSchemaRedactedLog {
+	if art == nil || rawBefore == "" || rawAfter == "" {
+		return nil
+	}
+	redactedBeforeRaw := redactSecrets(redactURLQuerySecretFast(rawBefore))
+	beforeChanged := redactedBeforeRaw != rawBefore
+	redactedBefore := truncateProxyLogText(redactedBeforeRaw, maxProxyLogTextBytes)
+	beforeChars := utf8.RuneCountInString(redactedBefore)
+	beforeHash := proxyLogTextHash(redactedBefore)
+
+	var redactedAfterRaw string
+	var afterChanged bool
+	if rawAfter == rawBefore {
+		redactedAfterRaw = redactedBeforeRaw
+		afterChanged = beforeChanged
+	} else {
+		redactedAfterRaw = redactSecrets(redactURLQuerySecretFast(rawAfter))
+		afterChanged = redactedAfterRaw != rawAfter
+	}
+
+	var redactedAfter string
+	var afterChars int
+	var afterHash string
+	if redactedAfterRaw == redactedBeforeRaw {
+		redactedAfter = redactedBefore
+		afterChars = beforeChars
+		afterHash = beforeHash
+	} else {
+		redactedAfter = truncateProxyLogText(redactedAfterRaw, maxProxyLogTextBytes)
+		if redactedAfter == redactedBefore {
+			redactedAfter = redactedBefore
+			afterChars = beforeChars
+			afterHash = beforeHash
+		} else {
+			afterChars = utf8.RuneCountInString(redactedAfter)
+			afterHash = proxyLogTextHash(redactedAfter)
+		}
+	}
+
+	return &cachedToolSchemaRedactedLog{
+		art: art,
+		liveBody: preRedactedProxyLogBody{
+			origText:    redactedBefore,
+			origHash:    beforeHash,
+			origChars:   beforeChars,
+			compText:    redactedAfter,
+			compHash:    afterHash,
+			compChars:   afterChars,
+			bodyChanged: beforeChanged || afterChanged,
+		},
+		dryRunBody: preRedactedProxyLogBody{
+			origText:    redactedBefore,
+			origHash:    beforeHash,
+			origChars:   beforeChars,
+			compText:    redactedBefore,
+			compHash:    beforeHash,
+			compChars:   beforeChars,
+			bodyChanged: beforeChanged,
+		},
+	}
+}
+
 type toolWarmDecodeMeta struct {
 	origTokens            int
 	hadCollectedToolDescs bool
 	pruneKey              toolSchemaPruneKey
-	cachedBeforeJSON      string
-	cachedAfterJSON       string
+	redactedLog           atomic.Pointer[cachedToolSchemaRedactedLog]
 }
 
-var toolWarmDecodeCache = newTTLLRU[toolWarmDecodeKey, *toolWarmDecodeMeta](128)
+var (
+	toolWarmDecodeCache        = newTTLLRU[toolWarmDecodeKey, *toolWarmDecodeMeta](128)
+	toolSchemaRedactedLogCache = newTTLLRU[toolSchemaPruneKey, *cachedToolSchemaRedactedLog](128)
+)
 
 func resetToolWarmDecodeCache() {
 	toolWarmDecodeCache.Reset()
+	toolSchemaRedactedLogCache.Reset()
 }
 
 func lookupWarmToolsDecodeMeta(key toolWarmDecodeKey) (*toolWarmDecodeMeta, bool) {
@@ -3081,6 +3158,53 @@ func lookupWarmToolsDecodeMeta(key toolWarmDecodeKey) (*toolWarmDecodeMeta, bool
 	return meta, true
 }
 
+func lookupOrBuildToolSchemaRedactedLog(
+	key toolSchemaPruneKey,
+	art *toolSchemaPruneArtifact,
+	warmMeta *toolWarmDecodeMeta,
+	rawToolsSpan []byte,
+	tools []any,
+	toolsSkipped bool,
+	toolsMutatedEarlier bool,
+) *cachedToolSchemaRedactedLog {
+	if art == nil {
+		return nil
+	}
+	if warmMeta != nil {
+		if blob := warmMeta.redactedLog.Load(); blob != nil && blob.art == art {
+			return blob
+		}
+	}
+	if blob, ok := toolSchemaRedactedLogCache.Get(key); ok && blob != nil && blob.art == art {
+		if warmMeta != nil {
+			warmMeta.redactedLog.Store(blob)
+		}
+		return blob
+	}
+	rawBefore := art.beforeJSON
+	if rawBefore == "" {
+		if len(rawToolsSpan) > 0 && !toolsMutatedEarlier {
+			rawBefore = string(rawToolsSpan)
+		} else if !toolsSkipped && len(tools) > 0 {
+			if rawOrig, err := marshalProxyValue(tools); err == nil {
+				rawBefore = string(rawOrig)
+			}
+		}
+	}
+	if rawBefore == "" || len(art.prunedToolsRaw) == 0 {
+		return nil
+	}
+	blob := buildCachedToolSchemaRedactedLog(art, rawBefore, string(art.prunedToolsRaw))
+	if blob == nil {
+		return nil
+	}
+	toolSchemaRedactedLogCache.Put(key, blob, toolSchemaArtifactTTL)
+	if warmMeta != nil {
+		warmMeta.redactedLog.Store(blob)
+	}
+	return blob
+}
+
 func compactUnprotectedToolSchemasFast(
 	ctx context.Context,
 	protocol string,
@@ -3096,13 +3220,36 @@ func compactUnprotectedToolSchemasFast(
 	knownOrigTok int,
 	warmMeta *toolWarmDecodeMeta,
 ) (origTokens int, savedTokens int, beforeJSON string, afterJSON string, prunedRaw []byte, prunedToolsSlice []any, ok bool) {
+	origTokens, savedTokens, beforeJSON, afterJSON, prunedRaw, prunedToolsSlice, _, ok = compactUnprotectedToolSchemasFastWithRedactedLog(
+		ctx, protocol, payload, skipCacheControl, compactDescs, encoding, wantJSON, false,
+		toolsHash, rawToolsSpan, hasRawSpan, readOnly, toolsMutatedEarlier, knownOrigTok, warmMeta,
+	)
+	return origTokens, savedTokens, beforeJSON, afterJSON, prunedRaw, prunedToolsSlice, ok
+}
+
+func compactUnprotectedToolSchemasFastWithRedactedLog(
+	ctx context.Context,
+	protocol string,
+	payload map[string]any,
+	skipCacheControl, compactDescs bool,
+	encoding string,
+	wantJSON bool,
+	wantRedactedLog bool,
+	toolsHash [32]byte,
+	rawToolsSpan []byte,
+	hasRawSpan bool,
+	readOnly bool,
+	toolsMutatedEarlier bool,
+	knownOrigTok int,
+	warmMeta *toolWarmDecodeMeta,
+) (origTokens int, savedTokens int, beforeJSON string, afterJSON string, prunedRaw []byte, prunedToolsSlice []any, redactedLog *cachedToolSchemaRedactedLog, ok bool) {
 	if payload == nil || isToolSchemaCacheProtected(protocol, payload, skipCacheControl) {
-		return 0, 0, "", "", nil, nil, false
+		return 0, 0, "", "", nil, nil, nil, false
 	}
 	toolsSkipped := warmMeta != nil
 	tools, okTools := payload["tools"].([]any)
 	if !toolsSkipped && (!okTools || len(tools) == 0) {
-		return 0, 0, "", "", nil, nil, false
+		return 0, 0, "", "", nil, nil, nil, false
 	}
 	canCache := hasRawSpan && !toolsMutatedEarlier && len(rawToolsSpan) > 0 && len(rawToolsSpan) <= maxToolSchemaArtifactRawBytes
 	var key toolSchemaPruneKey
@@ -3117,17 +3264,18 @@ func compactUnprotectedToolSchemasFast(
 		if art, hit := toolSchemaPruneCache.Get(key); hit && art != nil {
 			perfMetrics.toolSchemaArtifactHits.Add(1)
 			if art.savedTokens <= 0 {
-				return 0, 0, "", "", nil, nil, false
+				return 0, 0, "", "", nil, nil, nil, false
 			}
 			if !readOnly && !toolsSkipped && len(art.prunedTools) > 0 {
 				payload["tools"] = art.prunedTools
 			}
 			if wantJSON {
-				if warmMeta != nil && warmMeta.cachedBeforeJSON != "" {
-					beforeJSON = warmMeta.cachedBeforeJSON
-				} else {
-					beforeJSON = art.beforeJSON
+				if wantRedactedLog {
+					if blob := lookupOrBuildToolSchemaRedactedLog(key, art, warmMeta, rawToolsSpan, tools, toolsSkipped, toolsMutatedEarlier); blob != nil {
+						return art.origTokens, art.savedTokens, blob.liveBody.origText, blob.liveBody.compText, art.prunedToolsRaw, art.prunedTools, blob, true
+					}
 				}
+				beforeJSON = art.beforeJSON
 				if beforeJSON == "" {
 					if len(rawToolsSpan) > 0 && !toolsMutatedEarlier {
 						beforeJSON = string(rawToolsSpan)
@@ -3137,13 +3285,9 @@ func compactUnprotectedToolSchemasFast(
 						}
 					}
 				}
-				if warmMeta != nil && warmMeta.cachedAfterJSON != "" {
-					afterJSON = warmMeta.cachedAfterJSON
-				} else {
-					afterJSON = string(art.prunedToolsRaw)
-				}
+				afterJSON = string(art.prunedToolsRaw)
 			}
-			return art.origTokens, art.savedTokens, beforeJSON, afterJSON, art.prunedToolsRaw, art.prunedTools, true
+			return art.origTokens, art.savedTokens, beforeJSON, afterJSON, art.prunedToolsRaw, art.prunedTools, nil, true
 		}
 		perfMetrics.toolSchemaArtifactMisses.Add(1)
 	}
@@ -3151,12 +3295,12 @@ func compactUnprotectedToolSchemasFast(
 	if toolsSkipped {
 		decoded, err := decodeProxyJSONValue(rawToolsSpan)
 		if err != nil {
-			return 0, 0, "", "", nil, nil, false
+			return 0, 0, "", "", nil, nil, nil, false
 		}
 		var okDec bool
 		tools, okDec = decoded.([]any)
 		if !okDec || len(tools) == 0 {
-			return 0, 0, "", "", nil, nil, false
+			return 0, 0, "", "", nil, nil, nil, false
 		}
 		payload["tools"] = tools
 	}
@@ -3178,28 +3322,35 @@ func compactUnprotectedToolSchemasFast(
 		if canCache {
 			toolSchemaPruneCache.Put(key, &toolSchemaPruneArtifact{}, toolSchemaArtifactTTL)
 		}
-		return 0, 0, "", "", nil, nil, false
+		return 0, 0, "", "", nil, nil, nil, false
 	}
 	if !readOnly {
 		payload["tools"] = prunedTools
+	}
+	if wantJSON {
+		afterJSON = string(afterRaw)
 	}
 	if canCache && len(afterRaw) <= maxToolSchemaArtifactRawBytes {
 		cachedBefore := beforeStr
 		if len(cachedBefore) > maxToolSchemaBeforeLogBytes {
 			cachedBefore = ""
 		}
-		toolSchemaPruneCache.Put(key, &toolSchemaPruneArtifact{
+		art := &toolSchemaPruneArtifact{
 			origTokens:     origTok,
 			savedTokens:    savedTok,
 			beforeJSON:     cachedBefore,
 			prunedTools:    prunedTools,
 			prunedToolsRaw: afterRaw,
-		}, toolSchemaArtifactTTL)
+		}
+		toolSchemaPruneCache.Put(key, art, toolSchemaArtifactTTL)
+		if wantJSON && wantRedactedLog && beforeStr != "" && afterJSON != "" {
+			redactedLog = buildCachedToolSchemaRedactedLog(art, beforeStr, afterJSON)
+			if redactedLog != nil {
+				toolSchemaRedactedLogCache.Put(key, redactedLog, toolSchemaArtifactTTL)
+			}
+		}
 	}
-	if wantJSON {
-		afterJSON = string(afterRaw)
-	}
-	return origTok, savedTok, beforeStr, afterJSON, afterRaw, prunedTools, true
+	return origTok, savedTok, beforeStr, afterJSON, afterRaw, prunedTools, redactedLog, true
 }
 
 func compactUnprotectedToolSchemas(protocol string, payload map[string]any, skipCacheControl bool) (int, bool) {

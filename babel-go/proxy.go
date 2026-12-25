@@ -3860,6 +3860,216 @@ const (
 	passthroughExactTokenMaxBodyBytes = 64 * 1024
 )
 
+const (
+	proxyBodyPoolTier0 = 8 * 1024
+	proxyBodyPoolTier1 = 32 * 1024
+	proxyBodyPoolTier2 = 128 * 1024
+	proxyBodyPoolTier3 = 512 * 1024
+)
+
+var proxyBodyBufTierCaps = [4]int{
+	proxyBodyPoolTier0,
+	proxyBodyPoolTier1,
+	proxyBodyPoolTier2,
+	proxyBodyPoolTier3,
+}
+
+var proxyBodyBufPools = [4]sync.Pool{
+	{New: func() any { b := make([]byte, 0, proxyBodyPoolTier0); return &b }},
+	{New: func() any { b := make([]byte, 0, proxyBodyPoolTier1); return &b }},
+	{New: func() any { b := make([]byte, 0, proxyBodyPoolTier2); return &b }},
+	{New: func() any { b := make([]byte, 0, proxyBodyPoolTier3); return &b }},
+}
+
+func proxyBodyBufTierForCap(want int) int {
+	for i, c := range proxyBodyBufTierCaps {
+		if want <= c {
+			return i
+		}
+	}
+	return -1
+}
+
+func proxyBodyBufTierExact(c int) int {
+	for i, tc := range proxyBodyBufTierCaps {
+		if c == tc {
+			return i
+		}
+	}
+	return -1
+}
+
+func acquireProxyBodyBuf(wantCap int) (*[]byte, []byte) {
+	if wantCap < 0 {
+		wantCap = 0
+	}
+	if tier := proxyBodyBufTierForCap(wantCap); tier >= 0 {
+		ptr := proxyBodyBufPools[tier].Get().(*[]byte)
+		*ptr = (*ptr)[:0]
+		return ptr, *ptr
+	}
+	return nil, make([]byte, 0, wantCap)
+}
+
+func releaseProxyBodyBuf(ptr *[]byte) {
+	if ptr == nil {
+		return
+	}
+	tier := proxyBodyBufTierExact(cap(*ptr))
+	if tier < 0 {
+		return
+	}
+	*ptr = (*ptr)[:0]
+	proxyBodyBufPools[tier].Put(ptr)
+}
+
+// pooledBodyHolder owns a pooled upstream request body buffer across both the
+// request handler and http.Transport's concurrent writeLoop (including GetBody
+// replays on stale keep-alive connections and early responses/cancellations).
+// The underlying buffer returns to sync.Pool only when EVERY active reader has
+// closed AND the handler has released its own reference.
+type pooledBodyHolder struct {
+	mu          sync.Mutex
+	data        []byte
+	poolBuf     *[]byte
+	refs        int
+	firstReader pooledBodyReader
+	firstUsed   bool
+}
+
+type pooledBodyReader struct {
+	mu     sync.Mutex
+	holder *pooledBodyHolder
+	data   []byte
+	off    int
+	closed bool
+}
+
+func newPooledBodyHolder(data []byte, poolBuf *[]byte) *pooledBodyHolder {
+	return &pooledBodyHolder{
+		data:    data,
+		poolBuf: poolBuf,
+		refs:    1,
+	}
+}
+
+func (h *pooledBodyHolder) NewReader() (io.ReadCloser, error) {
+	h.mu.Lock()
+	if h.refs <= 0 {
+		h.mu.Unlock()
+		return nil, io.ErrClosedPipe
+	}
+	h.refs++
+	data := h.data
+	if !h.firstUsed {
+		h.firstUsed = true
+		h.firstReader = pooledBodyReader{holder: h, data: data}
+		h.mu.Unlock()
+		return &h.firstReader, nil
+	}
+	h.mu.Unlock()
+	return &pooledBodyReader{holder: h, data: data}, nil
+}
+
+func (h *pooledBodyHolder) Release() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.refs--
+	if h.refs != 0 {
+		h.mu.Unlock()
+		return
+	}
+	pb := h.poolBuf
+	h.poolBuf = nil
+	h.data = nil
+	h.mu.Unlock()
+	releaseProxyBodyBuf(pb)
+}
+
+func (r *pooledBodyReader) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	if r.closed || r.off >= len(r.data) {
+		r.mu.Unlock()
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.off:])
+	r.off += n
+	r.mu.Unlock()
+	return n, nil
+}
+
+func (r *pooledBodyReader) Close() error {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil
+	}
+	r.closed = true
+	h := r.holder
+	r.holder = nil
+	r.data = nil
+	r.mu.Unlock()
+	if h != nil {
+		h.Release()
+	}
+	return nil
+}
+
+func readBoundedProxyBodyPooled(r io.Reader, contentLength, limit int64) ([]byte, *[]byte, error) {
+	if limit <= 0 {
+		return nil, nil, nil
+	}
+	initCap := int64(proxyBodyPoolTier0)
+	if contentLength > 0 {
+		initCap = contentLength + 1
+		if initCap > maxPreallocProxyBodyBytes {
+			initCap = maxPreallocProxyBodyBytes
+		}
+	}
+	if initCap > limit {
+		initCap = limit
+	}
+	poolPtr, buf := acquireProxyBodyBuf(int(initCap))
+	lr := io.LimitReader(r, limit)
+	for {
+		if len(buf) == cap(buf) {
+			if int64(len(buf)) >= limit {
+				return buf, poolPtr, nil
+			}
+			newCap := cap(buf) * 2
+			if newCap < proxyBodyPoolTier0 {
+				newCap = proxyBodyPoolTier0
+			}
+			if int64(newCap) > limit {
+				newCap = int(limit)
+			}
+			nextPtr, grown := acquireProxyBodyBuf(newCap)
+			grown = append(grown, buf...)
+			releaseProxyBodyBuf(poolPtr)
+			poolPtr = nextPtr
+			buf = grown
+		}
+		maxEnd := cap(buf)
+		if rem := limit - int64(len(buf)); int64(maxEnd-len(buf)) > rem {
+			maxEnd = len(buf) + int(rem)
+		}
+		n, err := lr.Read(buf[len(buf):maxEnd])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if err == io.EOF {
+				return buf, poolPtr, nil
+			}
+			releaseProxyBodyBuf(poolPtr)
+			return nil, nil, err
+		}
+		if int64(len(buf)) >= limit {
+			return buf, poolPtr, nil
+		}
+	}
+}
+
 func readBoundedProxyBody(r io.Reader, contentLength, limit int64) ([]byte, error) {
 	if limit <= 0 {
 		return nil, nil
@@ -5355,7 +5565,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		return
 	}
 
-	rawBody, err := readBoundedProxyBody(r.Body, r.ContentLength, compileLimit+1)
+	rawBody, rawBodyPoolBuf, err := readBoundedProxyBodyPooled(r.Body, r.ContentLength, compileLimit+1)
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
@@ -5365,9 +5575,14 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 		writeProxyError(w, adapter.protocol, http.StatusBadRequest, "invalid_request_error", "读取请求失败")
 		return
 	}
+	defer func() {
+		releaseProxyBodyBuf(rawBodyPoolBuf)
+	}()
 	if int64(len(rawBody)) > compileLimit {
 		// Chunked or unknown-length body exceeded compileLimit: stream the already-read
 		// prefix plus the remaining request body directly upstream without buffering all of it.
+		// Detach from sync.Pool so forwardDirect's MultiReader/Transport never aliases a reused buffer.
+		rawBodyPoolBuf = nil
 		forwardDirect("oversize", io.MultiReader(bytes.NewReader(rawBody), r.Body), -1, rawBody)
 		return
 	}
@@ -5683,18 +5898,18 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			warmMetaForPrune = toolsFast.meta
 		}
 		compactSchemaDescs := compressToolDescs && !handledToolDescs
-		var cachedLogBefore, cachedLogAfter string
+		var cachedRedactedLog *cachedToolSchemaRedactedLog
 		if policy.LocalFastPath && compileCtx.Err() == nil {
 			wantToolsLogJSON := len(logIDs) == 0 && (payload["tools"] != nil || toolsFast.skipped)
+			wantRedactedToolsLog := wantToolsLogJSON && isLogRedactEnabled()
 			if !dryRun {
 				schemaStart := time.Now()
-				if schemaOrig, schemaSaved, origToolsJSON, compToolsJSON, cachedPrunedRaw, cachedPrunedTools, ok := compactUnprotectedToolSchemasFast(compileCtx, adapter.protocol, payload, skipCache, compactSchemaDescs, p.TokenEncoding, wantToolsLogJSON, toolsHash, rawToolsSpan, hasToolsSpan, false, blockStats.toolDescMutated, initialToolsOrig, warmMetaForPrune); ok && schemaSaved > 0 {
+				if schemaOrig, schemaSaved, origToolsJSON, compToolsJSON, cachedPrunedRaw, cachedPrunedTools, redactedLog, ok := compactUnprotectedToolSchemasFastWithRedactedLog(compileCtx, adapter.protocol, payload, skipCache, compactSchemaDescs, p.TokenEncoding, wantToolsLogJSON, wantRedactedToolsLog, toolsHash, rawToolsSpan, hasToolsSpan, false, blockStats.toolDescMutated, initialToolsOrig, warmMetaForPrune); ok && schemaSaved > 0 {
 					toolsAfterMeasured = true
 					schemaAfterTok = schemaOrig - schemaSaved
 					prunedToolsRaw = cachedPrunedRaw
 					prunedToolsSlice = cachedPrunedTools
-					cachedLogBefore = origToolsJSON
-					cachedLogAfter = compToolsJSON
+					cachedRedactedLog = redactedLog
 					schemaDur := time.Since(schemaStart)
 					recordRequestLocalCompressObservationWithGuard(compileCtx, schemaDur, "local_tool_schema", schemaSaved, "schema_structural_guards", schemaDur)
 					recordRequestBlockReasonWithTokens(compileCtx, "tools", "local_tool_schema", telemetry.ReasonAdoptedLocal, "工具定义 Schema 本地无损瘦身", "schema_structural_guards", schemaOrig, schemaSaved)
@@ -5705,7 +5920,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 					if wantToolsLogJSON && origToolsJSON != "" && compToolsJSON != "" {
 						ratio, kind, enc := formatLocalFastRatio(schemaOrig, schemaOrig-schemaSaved, p.TokenEncoding)
 						schemaLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
-						appendProxyLog(ProxyLog{
+						logEntry := ProxyLog{
 							ID: schemaLogID, Timestamp: time.Now().Format("15:04:05"),
 							Protocol: adapter.protocol, Dialect: dialect.Name, Domains: domains, Role: "tools",
 							Mode:     "live",
@@ -5718,7 +5933,17 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 							ValidationMethod:    "schema_structural_guards",
 							ElapsedMs:           time.Since(compileStart).Milliseconds(),
 							Strategy:            "local_tool_schema",
-						})
+						}
+						if redactedLog != nil && wantRedactedToolsLog {
+							preBody := &redactedLog.liveBody
+							logEntry.Original = preBody.origText
+							logEntry.Compiled = preBody.compText
+							logEntry.OriginalChars = preBody.origChars
+							logEntry.CompiledChars = preBody.compChars
+							appendProxyLogWithPreRedactedBody(logEntry, preBody)
+						} else {
+							appendProxyLog(logEntry)
+						}
 						logIDs = append(logIDs, schemaLogID)
 					}
 				}
@@ -5728,23 +5953,44 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 					dryRunToolsTarget = dryRunCandidatePayload
 				}
 				schemaStart := time.Now()
-				if schemaOrig, schemaSaved, origToolsJSON, compToolsJSON, _, _, ok := compactUnprotectedToolSchemasFast(compileCtx, adapter.protocol, dryRunToolsTarget, skipCache, compactSchemaDescs, p.TokenEncoding, wantToolsLogJSON, toolsHash, rawToolsSpan, hasToolsSpan, true, blockStats.toolDescMutated, initialToolsOrig, warmMetaForPrune); ok && schemaSaved > 0 {
+				if schemaOrig, schemaSaved, origToolsJSON, _, _, _, redactedLog, ok := compactUnprotectedToolSchemasFastWithRedactedLog(compileCtx, adapter.protocol, dryRunToolsTarget, skipCache, compactSchemaDescs, p.TokenEncoding, wantToolsLogJSON, wantRedactedToolsLog, toolsHash, rawToolsSpan, hasToolsSpan, true, blockStats.toolDescMutated, initialToolsOrig, warmMetaForPrune); ok && schemaSaved > 0 {
 					toolsAfterMeasured = true
 					schemaAfterTok = schemaOrig - schemaSaved
-					cachedLogBefore = origToolsJSON
-					cachedLogAfter = compToolsJSON
+					cachedRedactedLog = redactedLog
 					schemaDur := time.Since(schemaStart)
 					recordRequestLocalCompressObservationWithGuard(compileCtx, schemaDur, "local_tool_schema", schemaSaved, "schema_structural_guards", schemaDur)
 					recordRequestBlockReasonWithTokens(compileCtx, "tools", "local_tool_schema", telemetry.ReasonDryRun, "Dry-Run 工具定义 Schema 可省测算", "schema_structural_guards", schemaOrig, schemaSaved)
 					schemaSavedDelta = schemaSaved
 					localFastSavedEst += schemaSaved
 					if wantToolsLogJSON {
-						if origToolsJSON == "" && payload["tools"] != nil {
+						if origToolsJSON == "" && redactedLog == nil && payload["tools"] != nil {
 							if rawOrigTools, err := marshalProxyValue(payload["tools"]); err == nil && len(rawOrigTools) > 0 {
 								origToolsJSON = string(rawOrigTools)
 							}
 						}
-						if origToolsJSON != "" {
+						if redactedLog != nil && wantRedactedToolsLog {
+							ratio, kind, enc := formatLocalFastRatio(initialToolsOrig, schemaAfterTok, p.TokenEncoding)
+							schemaLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
+							preBody := &redactedLog.dryRunBody
+							appendProxyLogWithPreRedactedBody(ProxyLog{
+								ID: schemaLogID, Timestamp: time.Now().Format("15:04:05"),
+								Protocol: adapter.protocol, Dialect: dialect.Name, Domains: domains, Role: "tools",
+								Mode:          "dry_run",
+								Original:      preBody.origText,
+								Compiled:      preBody.compText,
+								OriginalChars: preBody.origChars,
+								CompiledChars: preBody.compChars,
+								Decision:            "dry_run_would_adopt",
+								Reason:              "Dry-Run 观察模式：工具定义 Schema 本地无损瘦身可省 Token，实际已原样转发原文",
+								Ratio:               ratio,
+								MeasurementKind:     kind,
+								MeasurementEncoding: enc,
+								ValidationMethod:    "schema_structural_guards",
+								ElapsedMs:           time.Since(compileStart).Milliseconds(),
+								Strategy:            "local_tool_schema",
+							}, preBody)
+							logIDs = append(logIDs, schemaLogID)
+						} else if origToolsJSON != "" {
 							ratio, kind, enc := formatLocalFastRatio(initialToolsOrig, schemaAfterTok, p.TokenEncoding)
 							schemaLogID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), proxyLogSequence.Add(1))
 							appendProxyLog(ProxyLog{
@@ -5783,19 +6029,15 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				compactDescs:     compactSchemaDescs,
 				encoding:         normalizeTokenEncoding(p.TokenEncoding),
 			}
-			if len(cachedLogBefore) > maxToolSchemaBeforeLogBytes {
-				cachedLogBefore = ""
-			}
-			if len(cachedLogAfter) > maxToolSchemaBeforeLogBytes {
-				cachedLogAfter = ""
-			}
-			toolWarmDecodeCache.Put(storeKey, &toolWarmDecodeMeta{
+			meta := &toolWarmDecodeMeta{
 				origTokens:            initialToolsOrig,
 				hadCollectedToolDescs: handledToolDescs,
 				pruneKey:              pruneKey,
-				cachedBeforeJSON:      cachedLogBefore,
-				cachedAfterJSON:       cachedLogAfter,
-			}, toolSchemaArtifactTTL)
+			}
+			if cachedRedactedLog != nil {
+				meta.redactedLog.Store(cachedRedactedLog)
+			}
+			toolWarmDecodeCache.Put(storeKey, meta, toolSchemaArtifactTTL)
 		}
 		// R5-P2-01 / R6-P2-05: Account the full tools section holistically ONCE (before any description mutation vs
 		// final tools state), strictly invariant to wantToolsLogJSON and symmetric 1:1 across live & dry-run.
@@ -6353,6 +6595,7 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 	// optional fields; usage is recorded only when it appears in their response.
 	// 未替换任何文本时直接复用原始字节，避免对上 MB 的工具输出重新序列化。
 	modifiedBody := rawBody
+	modifiedBodyPoolBuf := rawBodyPoolBuf
 	if mutated && !dryRun && !passthroughMode {
 		ensureToolsMaterializedForMarshal := func() {
 			if !toolsFast.skipped || payload["tools"] != nil {
@@ -6368,19 +6611,27 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 				}
 			}
 		}
+		var extraSpanBacking [1]jsonRawSpanPatch
 		var extraSpans []jsonRawSpanPatch
 		if schemaSavedDelta > 0 && hasToolsSpan && !blockStats.toolDescMutated && len(prunedToolsRaw) > 0 {
-			extraSpans = []jsonRawSpanPatch{{start: toolsSpanStart, end: toolsSpanEnd, encoded: prunedToolsRaw}}
+			extraSpanBacking[0] = jsonRawSpanPatch{start: toolsSpanStart, end: toolsSpanEnd, encoded: prunedToolsRaw}
+			extraSpans = extraSpanBacking[:1]
 		}
 		if !blockStats.unpatchableMutation && (len(blockStats.patches) > 0 || len(extraSpans) > 0) && (schemaSavedDelta == 0 || len(extraSpans) > 0) {
-			if patched, ok := patchJSONRawBodyWithSpans(rawBody, blockStats.patches, extraSpans); ok {
+			if patched, patchedPoolBuf, ok := patchJSONRawBodyWithSpansAlloc(rawBody, blockStats.patches, extraSpans, acquireProxyBodyBuf); ok {
 				modifiedBody = patched
+				modifiedBodyPoolBuf = patchedPoolBuf
+				releaseProxyBodyBuf(rawBodyPoolBuf)
+				rawBodyPoolBuf = nil
 				perfMetrics.jsonPatchFastPathHits.Add(1)
 			} else {
 				perfMetrics.jsonPatchFallbacks.Add(1)
 				ensureToolsMaterializedForMarshal()
 				if encoded, err := marshalProxyPayload(payload); err == nil {
 					modifiedBody = encoded
+					modifiedBodyPoolBuf = nil
+					releaseProxyBodyBuf(rawBodyPoolBuf)
+					rawBodyPoolBuf = nil
 				}
 			}
 		} else {
@@ -6388,16 +6639,40 @@ func handleStructuredProxy(w http.ResponseWriter, r *http.Request, adapter proxy
 			ensureToolsMaterializedForMarshal()
 			if encoded, err := marshalProxyPayload(payload); err == nil {
 				modifiedBody = encoded
+				modifiedBodyPoolBuf = nil
+				releaseProxyBodyBuf(rawBodyPoolBuf)
+				rawBodyPoolBuf = nil
 			}
 		}
 	}
 
 	upstreamStart := time.Now()
 	perfMetrics.proxyAddedLatency.Record(upstreamStart.Sub(reqStartedAt).Milliseconds())
-	proxyReq, err := http.NewRequestWithContext(proxyForwardContext(r), http.MethodPost, targetURL, bytes.NewBuffer(modifiedBody))
-	if err != nil {
-		writeProxyError(w, adapter.protocol, http.StatusInternalServerError, "api_error", err.Error())
-		return
+	var (
+		proxyReq *http.Request
+		reqErr   error
+	)
+	if modifiedBodyPoolBuf != nil {
+		if modifiedBodyPoolBuf == rawBodyPoolBuf {
+			rawBodyPoolBuf = nil
+		}
+		bodyHolder := newPooledBodyHolder(modifiedBody, modifiedBodyPoolBuf)
+		defer bodyHolder.Release()
+		reqBody, _ := bodyHolder.NewReader()
+		proxyReq, reqErr = http.NewRequestWithContext(proxyForwardContext(r), http.MethodPost, targetURL, reqBody)
+		if reqErr != nil {
+			_ = reqBody.Close()
+			writeProxyError(w, adapter.protocol, http.StatusInternalServerError, "api_error", reqErr.Error())
+			return
+		}
+		proxyReq.ContentLength = int64(len(modifiedBody))
+		proxyReq.GetBody = bodyHolder.NewReader
+	} else {
+		proxyReq, reqErr = http.NewRequestWithContext(proxyForwardContext(r), http.MethodPost, targetURL, bytes.NewBuffer(modifiedBody))
+		if reqErr != nil {
+			writeProxyError(w, adapter.protocol, http.StatusInternalServerError, "api_error", reqErr.Error())
+			return
+		}
 	}
 	adapter.prepareHeaders(proxyReq.Header, r.Header)
 	configureProxyUpstreamAcceptEncoding(proxyReq.Header, r.Header, isStream)

@@ -1105,9 +1105,32 @@ const (
 	proxyLogEventBarrier
 )
 
+// preRedactedProxyLogBody certifies that an immutable warm log body pair
+// (origText, compText) has already passed full redactSecrets+redactURLQuerySecretFast
+// followed by maxProxyLogTextBytes truncation, along with its exact SHA-256 hashes,
+// rune counts, and whether redaction altered either raw string.
+type preRedactedProxyLogBody struct {
+	origText    string
+	origHash    string
+	origChars   int
+	compText    string
+	compHash    string
+	compChars   int
+	bodyChanged bool
+}
+
+func (p *preRedactedProxyLogBody) matchesEntry(entry *ProxyLog) bool {
+	return p != nil && entry != nil &&
+		entry.Original == p.origText &&
+		entry.Compiled == p.compText &&
+		len(entry.Original) <= maxProxyLogTextBytes &&
+		len(entry.Compiled) <= maxProxyLogTextBytes
+}
+
 type proxyLogEvent struct {
 	kind            proxyLogEventKind
 	entry           ProxyLog
+	preRedactedBody *preRedactedProxyLogBody
 	logIDs          []string
 	estOrigTotal    int
 	estCompTotal    int
@@ -1153,8 +1176,12 @@ func startAsyncLogRedaction() {
 				}
 				switch ev.kind {
 				case proxyLogEventAppend:
-					redacted, didRedact := redactProxyLogChecked(ev.entry)
-					insertProxyLogWithSanitized(redacted, didRedact)
+					redacted, didRedact, usedPreBody := redactProxyLogWithPreRedactedBodyChecked(ev.entry, ev.preRedactedBody)
+					var preBody *preRedactedProxyLogBody
+					if usedPreBody {
+						preBody = ev.preRedactedBody
+					}
+					insertProxyLogWithPreRedactedBody(redacted, didRedact, preBody)
 				case proxyLogEventUsage:
 					applyUpstreamUsageSync(ev.logIDs, ev.estOrigTotal, ev.estCompTotal, ev.upstreamUsage)
 				case proxyLogEventOutcome:
@@ -1378,6 +1405,11 @@ func cloneStagesImmutable(in []telemetry.StageTiming) []telemetry.StageTiming {
 }
 
 func redactProxyLogChecked(entry ProxyLog) (ProxyLog, bool) {
+	redacted, didRedact, _ := redactProxyLogWithPreRedactedBodyChecked(entry, nil)
+	return redacted, didRedact
+}
+
+func redactProxyLogWithPreRedactedBodyChecked(entry ProxyLog, preBody *preRedactedProxyLogBody) (ProxyLog, bool, bool) {
 	if !isLogRedactEnabled() {
 		sameAsOrig := entry.Compiled == entry.Original
 		entry.Role = truncateProxyLogText(entry.Role, maxProxyLogRoleBytes)
@@ -1389,39 +1421,56 @@ func redactProxyLogChecked(entry ProxyLog) (ProxyLog, bool) {
 		}
 		entry.Reason = truncateProxyLogText(entry.Reason, maxProxyLogTextBytes)
 		entry.ReasonDetail = truncateProxyLogText(entry.ReasonDetail, maxProxyLogTextBytes)
-		return entry, false
+		return entry, false, false
 	}
 	redactedRole := redactSecrets(redactURLQuerySecretFast(entry.Role))
-	redactedOrig := redactSecrets(redactURLQuerySecretFast(entry.Original))
-	redactedComp := redactedOrig
-	if entry.Compiled != entry.Original {
-		redactedComp = redactSecrets(redactURLQuerySecretFast(entry.Compiled))
+	usedPreBody := preBody.matchesEntry(&entry)
+	var bodyChanged bool
+	if usedPreBody {
+		bodyChanged = preBody.bodyChanged
+		if entry.OriginalChars == 0 {
+			entry.OriginalChars = preBody.origChars
+		}
+		if entry.CompiledChars == 0 {
+			entry.CompiledChars = preBody.compChars
+		}
+	} else {
+		redactedOrig := redactSecrets(redactURLQuerySecretFast(entry.Original))
+		redactedComp := redactedOrig
+		if entry.Compiled != entry.Original {
+			redactedComp = redactSecrets(redactURLQuerySecretFast(entry.Compiled))
+		}
+		bodyChanged = redactedOrig != entry.Original || redactedComp != entry.Compiled
+		entry.Original = truncateProxyLogText(redactedOrig, maxProxyLogTextBytes)
+		if redactedComp == redactedOrig {
+			entry.Compiled = entry.Original
+		} else {
+			entry.Compiled = truncateProxyLogText(redactedComp, maxProxyLogTextBytes)
+		}
 	}
 	redactedReason := redactSecrets(redactURLQuerySecretFast(entry.Reason))
 	redactedReasonLabel, rlChanged := redactSecretText(entry.ReasonLabel)
 	redactedReasonDetail, rdChanged := redactSecretText(entry.ReasonDetail)
+	redactedClientName, cnChanged := redactSecretText(entry.ClientName)
+	redactedUpstreamModel, umChanged := redactSecretText(entry.UpstreamModel)
 	redactedBlockReasons, brChanged := redactBlockReasonsCOW(entry.BlockReasons)
 	redactedWhyAdopted, waChanged := redactStringsCOW(entry.WhyAdopted)
 	redactedStages, stChanged := redactStagesCOW(entry.Stages)
-	if redactedRole != entry.Role || redactedOrig != entry.Original || redactedComp != entry.Compiled || redactedReason != entry.Reason ||
-		rlChanged || rdChanged || brChanged || waChanged || stChanged {
+	if redactedRole != entry.Role || bodyChanged || redactedReason != entry.Reason ||
+		rlChanged || rdChanged || cnChanged || umChanged || brChanged || waChanged || stChanged {
 		entry.Redacted = true
 		proxyMetrics.redactMatchedTotal.Add(1)
 	}
 	entry.Role = truncateProxyLogText(redactedRole, maxProxyLogRoleBytes)
-	entry.Original = truncateProxyLogText(redactedOrig, maxProxyLogTextBytes)
-	if redactedComp == redactedOrig {
-		entry.Compiled = entry.Original
-	} else {
-		entry.Compiled = truncateProxyLogText(redactedComp, maxProxyLogTextBytes)
-	}
 	entry.Reason = truncateProxyLogText(redactedReason, maxProxyLogTextBytes)
 	entry.ReasonLabel = redactedReasonLabel
 	entry.ReasonDetail = truncateProxyLogText(redactedReasonDetail, maxProxyLogTextBytes)
+	entry.ClientName = redactedClientName
+	entry.UpstreamModel = redactedUpstreamModel
 	entry.BlockReasons = redactedBlockReasons
 	entry.WhyAdopted = redactedWhyAdopted
 	entry.Stages = redactedStages
-	return entry, true
+	return entry, true, usedPreBody
 }
 
 func redactProxyLog(entry ProxyLog) ProxyLog {
@@ -1644,33 +1693,55 @@ func insertProxyLog(entry ProxyLog) {
 }
 
 func insertProxyLogWithSanitized(entry ProxyLog, sanitized bool) {
+	insertProxyLogWithPreRedactedBody(entry, sanitized, nil)
+}
+
+func insertProxyLogWithPreRedactedBody(entry ProxyLog, sanitized bool, preBody *preRedactedProxyLogBody) {
 	ensureProxyLogReasonMeta(&entry)
+	usePreBody := sanitized && preBody.matchesEntry(&entry)
 	sameAsOrig := entry.Compiled == entry.Original
 	entry.Role = truncateProxyLogText(entry.Role, maxProxyLogRoleBytes)
-	entry.Original = truncateProxyLogText(entry.Original, maxProxyLogTextBytes)
-	if sameAsOrig {
-		entry.Compiled = entry.Original
-	} else {
-		entry.Compiled = truncateProxyLogText(entry.Compiled, maxProxyLogTextBytes)
+	if !usePreBody {
+		entry.Original = truncateProxyLogText(entry.Original, maxProxyLogTextBytes)
+		if sameAsOrig {
+			entry.Compiled = entry.Original
+		} else {
+			entry.Compiled = truncateProxyLogText(entry.Compiled, maxProxyLogTextBytes)
+		}
 	}
 	entry.Reason = truncateProxyLogText(entry.Reason, maxProxyLogTextBytes)
-	if entry.OriginalChars == 0 && entry.Original != "" {
-		entry.OriginalChars = utf8.RuneCountInString(entry.Original)
-	}
-	if entry.CompiledChars == 0 && entry.Compiled != "" {
-		if sameAsOrig {
-			entry.CompiledChars = entry.OriginalChars
-		} else {
-			entry.CompiledChars = utf8.RuneCountInString(entry.Compiled)
+	if usePreBody {
+		if entry.OriginalChars == 0 {
+			entry.OriginalChars = preBody.origChars
+		}
+		if entry.CompiledChars == 0 {
+			entry.CompiledChars = preBody.compChars
+		}
+	} else {
+		if entry.OriginalChars == 0 && entry.Original != "" {
+			entry.OriginalChars = utf8.RuneCountInString(entry.Original)
+		}
+		if entry.CompiledChars == 0 && entry.Compiled != "" {
+			if sameAsOrig {
+				entry.CompiledChars = entry.OriginalChars
+			} else {
+				entry.CompiledChars = utf8.RuneCountInString(entry.Compiled)
+			}
 		}
 	}
 
 	// Compute SHA-256 text hashes and build audit history entry outside logsMutex so
 	// hashing, regex scans, and parseRatioTokenPair never hold locks.
-	origHash := proxyLogTextHash(entry.Original)
-	compHash := origHash
-	if !sameAsOrig {
-		compHash = proxyLogTextHash(entry.Compiled)
+	var origHash, compHash string
+	if usePreBody {
+		origHash = preBody.origHash
+		compHash = preBody.compHash
+	} else {
+		origHash = proxyLogTextHash(entry.Original)
+		compHash = origHash
+		if !sameAsOrig {
+			compHash = proxyLogTextHash(entry.Compiled)
+		}
 	}
 	now := time.Now()
 	histEntry := buildProxyAuditHistoryEntry(entry, now, sanitized, sanitized)
@@ -1744,6 +1815,10 @@ func insertProxyLogWithSanitized(entry ProxyLog, sanitized bool) {
 }
 
 func appendProxyLog(entry ProxyLog) {
+	appendProxyLogWithPreRedactedBody(entry, nil)
+}
+
+func appendProxyLogWithPreRedactedBody(entry ProxyLog, preBody *preRedactedProxyLogBody) {
 	entry.Role = truncateProxyLogText(entry.Role, maxProxyLogRoleBytes)
 	if logRedactAsync.Load() && logRedactQueue != nil {
 		evBytes := approxProxyLogEventBytes(entry)
@@ -1753,18 +1828,19 @@ func appendProxyLog(entry ProxyLog) {
 			logRedactQueueBytes.Add(-evBytes)
 			entry.Original = ""
 			entry.Compiled = ""
+			preBody = nil
 			entry.Reason = truncateProxyLogText(entry.Reason, maxProxyLogTextBytes)
 			evBytes = approxProxyLogEventBytes(entry)
 			if logRedactQueueBytes.Add(evBytes) > maxAsyncLogQueueBytes {
 				logRedactQueueBytes.Add(-evBytes)
 				proxyMetrics.redactSyncFallbackTotal.Add(1)
-				redacted, didRedact := redactProxyLogChecked(entry)
-				insertProxyLogWithSanitized(redacted, didRedact)
+				redacted, didRedact, _ := redactProxyLogWithPreRedactedBodyChecked(entry, nil)
+				insertProxyLogWithPreRedactedBody(redacted, didRedact, nil)
 				return
 			}
 		}
 		select {
-		case logRedactQueue <- proxyLogEvent{kind: proxyLogEventAppend, entry: entry, reservedBytes: evBytes}:
+		case logRedactQueue <- proxyLogEvent{kind: proxyLogEventAppend, entry: entry, preRedactedBody: preBody, reservedBytes: evBytes}:
 			proxyMetrics.redactAsyncTotal.Add(1)
 			return
 		default: // 队列满时释放字节配额并退回同步路径，绝不阻塞请求
@@ -1772,8 +1848,12 @@ func appendProxyLog(entry ProxyLog) {
 			proxyMetrics.redactSyncFallbackTotal.Add(1)
 		}
 	}
-	redacted, didRedact := redactProxyLogChecked(entry)
-	insertProxyLogWithSanitized(redacted, didRedact)
+	redacted, didRedact, usedPreBody := redactProxyLogWithPreRedactedBodyChecked(entry, preBody)
+	var certifiedBody *preRedactedProxyLogBody
+	if usedPreBody {
+		certifiedBody = preBody
+	}
+	insertProxyLogWithPreRedactedBody(redacted, didRedact, certifiedBody)
 }
 
 func applyUpstreamUsage(logIDs []string, estOrigTotal, estCompTotal, realPromptTokens int) {
@@ -1987,6 +2067,14 @@ func sanitizeInspectorUpdatePayload(upd inspectorUpdatePayload) inspectorUpdateP
 	redacted := upd.redacted
 	if !upd.cloned {
 		upd = cloneInspectorPayloadOnce(upd)
+		if s, changed := redactSecretText(upd.ClientName); changed {
+			upd.ClientName = s
+			redacted = true
+		}
+		if s, changed := redactSecretText(upd.UpstreamModel); changed {
+			upd.UpstreamModel = s
+			redacted = true
+		}
 		if s, changed := redactSecretText(upd.ReasonLabel); changed {
 			upd.ReasonLabel = s
 			redacted = true
@@ -2046,6 +2134,14 @@ func sanitizeInspectorUpdatePayload(upd inspectorUpdatePayload) inspectorUpdateP
 
 	// Already cloned & potentially shared with unredacted ProxyLog (logRedactEnabled == false):
 	// copy-on-write only when a secret actually matches so we never mutate shared slices.
+	if s, changed := redactSecretText(upd.ClientName); changed {
+		upd.ClientName = s
+		redacted = true
+	}
+	if s, changed := redactSecretText(upd.UpstreamModel); changed {
+		upd.UpstreamModel = s
+		redacted = true
+	}
 	if s, changed := redactSecretText(upd.ReasonLabel); changed {
 		upd.ReasonLabel = s
 		redacted = true

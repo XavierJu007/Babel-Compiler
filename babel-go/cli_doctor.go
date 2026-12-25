@@ -842,7 +842,7 @@ func sanitizeDoctorProbeAddr(raw string) string {
 		return ""
 	}
 	if strings.Contains(trimmed, "://") {
-		return sanitizeURLForDisplay(trimmed)
+		return redactSecrets(sanitizeURLForDisplay(trimmed))
 	}
 	cleaned := redactSecrets(redactURLQuerySecret(trimmed))
 	if at := strings.LastIndexByte(cleaned, '@'); at >= 0 {

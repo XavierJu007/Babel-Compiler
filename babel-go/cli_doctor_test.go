@@ -1204,6 +1204,9 @@ func TestCLIDoctorRedactsInvalidProxyProbeAddressSecrets(t *testing.T) {
 		"http://user:" + secretPass + "@127.0.0.1:8080?key=" + secretQKey,
 		"user:" + secretPass + "@127.0.0.1:8080",
 		"127.0.0.1:" + secretSK,
+		"https://" + secretSK + ".example.com:8080/v1",
+		"https://127.0.0.1:8080/" + secretSK + "/healthz",
+		"http://192.0.2.10:8080/token/" + secretQKey,
 	}
 
 	for _, raw := range badAddrs {
@@ -1216,6 +1219,27 @@ func TestCLIDoctorRedactsInvalidProxyProbeAddressSecrets(t *testing.T) {
 			if strings.Contains(combined, secret) {
 				t.Fatalf("P1-5 regression: checkDoctorProxyWithAuth(%q) leaked secret %q in Summary/Detail:\n%s", raw, secret, combined)
 			}
+		}
+	}
+
+	// Direct sanitizeDoctorProbeAddr coverage for literal API keys embedded in URL host/path.
+	const secretGHP = "ghp_1234567890abcdefghij1234567890"
+	urlSecretCases := []struct {
+		raw    string
+		secret string
+	}{
+		{"https://" + secretSK + ".relay.example:8443/v1", secretSK},
+		{"http://127.0.0.1:8080/v1/" + secretSK, secretSK},
+		{"https://relay.example.com/" + secretGHP + "/chat", secretGHP},
+		{"https://relay.example.com/v1/" + secretQKey, secretQKey},
+	}
+	for _, tc := range urlSecretCases {
+		got := sanitizeDoctorProbeAddr(tc.raw)
+		if strings.Contains(got, tc.secret) {
+			t.Fatalf("sanitizeDoctorProbeAddr(%q) leaked literal secret %q: %q", tc.raw, tc.secret, got)
+		}
+		if !strings.Contains(got, "[REDACTED]") {
+			t.Fatalf("sanitizeDoctorProbeAddr(%q) expected [REDACTED] marker, got %q", tc.raw, got)
 		}
 	}
 }
