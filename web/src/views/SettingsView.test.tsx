@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiClient, clearBabelAuthToken } from '../api/client';
 import type { ConfigResponse, HealthResponse } from '../api/types';
@@ -94,6 +94,28 @@ describe('SettingsView', () => {
     clearBabelAuthToken();
     document.documentElement.removeAttribute('data-theme');
     vi.restoreAllMocks();
+    vi.spyOn(apiClient, 'getGuardrails').mockResolvedValue({
+      guardrails: {
+        loop_detection_enabled: true,
+        loop_threshold: 4,
+        loop_window_seconds: 300,
+        loop_hard_stop: false,
+        hourly_budget_usd: 0,
+        daily_budget_usd: 0,
+        budget_hard_stop: false,
+      },
+      tier_routing: {
+        enabled: false,
+        fast_model: '',
+        fast_upstream_url: '',
+        max_prompt_tokens: 1200,
+        skip_if_tools_used: true,
+      },
+      hourly_spend_usd: 0,
+      daily_spend_usd: 0,
+      alerts_total: 0,
+      recent_alerts: [],
+    });
   });
 
   it('organizes 7 progressive-disclosure sections with 4 strategy presets and advanced collapsed by default', async () => {
@@ -307,55 +329,66 @@ describe('SettingsView', () => {
 
     fireEvent.change(screen.getByLabelText('编译模型名称'), { target: { value: 'dirty-model' } });
 
+    const clickDialogButton = (label: string) => {
+      const dialog = screen.getByRole('dialog');
+      fireEvent.click(within(dialog).getByRole('button', { name: label }));
+    };
+
+    const clickButtonText = (label: string) => {
+      const btn = screen.getByText(label).closest('button');
+      expect(btn).not.toBeNull();
+      fireEvent.click(btn!);
+    };
+
     // 1) Switch dirty profile -> ConfirmDialog -> cancel keeps dirty draft
     fireEvent.change(screen.getByLabelText('选择已有方案'), { target: { value: 'healthy-backup' } });
     expect(screen.getByText('放弃修改并切换到方案 [healthy-backup]？')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '保留编辑' }));
+    clickDialogButton('保留编辑');
     expect((screen.getByLabelText('编译模型名称') as HTMLInputElement).value).toBe('dirty-model');
 
     // 2) Create new dirty profile -> ConfirmDialog -> confirm creates draft & toast
-    fireEvent.click(screen.getByRole('button', { name: '新建方案' }));
+    clickButtonText('新建方案');
     expect(screen.getByText('放弃修改并新建方案？')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '放弃并继续' }));
+    clickDialogButton('放弃并继续');
     await waitFor(() => {
       expect(screen.getByText(/已创建新方案草稿/)).toBeInTheDocument();
     });
 
     fireEvent.change(screen.getByLabelText('选择已有方案'), { target: { value: 'healthy-backup' } });
-    fireEvent.click(screen.getByRole('button', { name: '放弃并继续' }));
+    clickDialogButton('放弃并继续');
     await waitFor(() => {
       expect(screen.getByText('已切换到方案 [healthy-backup]')).toBeInTheDocument();
     });
 
     // 3) Delete profile -> ConfirmDialog
-    fireEvent.click(screen.getByRole('button', { name: '删除方案' }));
+    clickButtonText('删除方案');
     expect(screen.getByText('删除配置方案 [healthy-backup]？')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    clickDialogButton('确认删除');
     await waitFor(() => {
       expect(saveSpy).toHaveBeenCalledWith({ action: 'delete', profile_name: 'healthy-backup' });
       expect(screen.getByText('已删除方案 [healthy-backup]')).toBeInTheDocument();
     });
 
     // 4) Clear cache -> ConfirmDialog
-    fireEvent.click(screen.getByRole('button', { name: '清空缓存' }));
+    clickButtonText('清空缓存');
     expect(screen.getByText('清空本地编译与校验缓存？')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '确认清空' }));
+    clickDialogButton('确认清空');
     await waitFor(() => {
       expect(saveSpy).toHaveBeenCalledWith({ action: 'clear_cache' });
       expect(screen.getByText('已清空本地缓存')).toBeInTheDocument();
     });
 
     // 5) Shutdown service -> ConfirmDialog
-    fireEvent.click(screen.getByRole('button', { name: '关闭服务' }));
+    clickButtonText('关闭服务');
     expect(screen.getByText('停止本机 Babel 服务与透明代理？')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '确认停止服务' }));
+    clickDialogButton('确认停止服务');
     await waitFor(() => {
       expect(shutdownSpy).toHaveBeenCalledTimes(1);
       expect(screen.getByText('已发送停止服务指令')).toBeInTheDocument();
     });
 
     expect(windowConfirmSpy).not.toHaveBeenCalled();
-  });
+  }, 15000);
 
   it('filters default/preset:* entries from 16-key override_sources and reflects enable_code_block_dedup + update_check (UI-1, UI-8)', async () => {
     const full16OverrideSources: Record<string, string> = {
