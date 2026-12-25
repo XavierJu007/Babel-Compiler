@@ -1216,3 +1216,266 @@ func TestW61_Rank1_ResponsesModernToolsReasoningTurnsAndMCPListTools(t *testing.
 		}
 	}
 }
+
+func TestW61_P0_MCPListToolsHTTPDefsSafetyAndRawMessageFailClosed(t *testing.T) {
+	isolateDomainIntegration(t)
+	isolateProxyState(t)
+	resetProxySpeedVars(t)
+	proxySkipCacheControl = true
+
+	const encryptedBlob = "gAAAAABencryptedReasoningAfterMCPListToolsMustStayRaw=="
+
+	// 1. Live HTTP /v1/responses request (decoded via decodeProxyPayloadWithToolsFastPath
+	// with historyModeMessages active on "input") containing mcp_list_tools whose input_schema
+	// has properties named "input", "args", and "source" (keys that historyModeMessages normally
+	// skips into json.RawMessage!).
+	reqPayload := map[string]any{
+		"model": "gpt-5-codex",
+		"input": []any{
+			map[string]any{
+				"type":         "mcp_list_tools",
+				"id":           "mcpl_defs",
+				"server_label": "code_index",
+				"tools": []any{
+					map[string]any{
+						"name":        "run_query",
+						"description": "Run indexed code query.",
+						"input_schema": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"input": map[string]any{
+									"$ref": "#/$defs/InputSpec",
+								},
+								"args": map[string]any{
+									"$ref": "#/$defs/ArgsSpec",
+								},
+								"source": map[string]any{
+									"type":     "string",
+									"title":    "Source",
+									"examples": []any{},
+								},
+							},
+							"required": []any{"input"},
+							"$defs": map[string]any{
+								"InputSpec": map[string]any{
+									"type": "object",
+									"properties": map[string]any{
+										"query_text": map[string]any{"type": "string", "title": "Query Text"},
+									},
+								},
+								"ArgsSpec": map[string]any{
+									"type": "object",
+									"properties": map[string]any{
+										"limit": map[string]any{"type": "integer"},
+									},
+								},
+								"UnusedDeadDef": map[string]any{
+									"type": "boolean",
+								},
+							},
+						},
+					},
+				},
+			},
+			map[string]any{
+				"type":              "reasoning",
+				"id":                "rs_after_mcp",
+				"encrypted_content": encryptedBlob,
+			},
+			map[string]any{
+				"type":    "message",
+				"role":    "user",
+				"content": "Query symbols",
+			},
+		},
+	}
+	rawReq, err := json.Marshal(reqPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify decodeProxyPayloadWithToolsFastPath decodes mcp_list_tools schema children as maps
+	// while still keeping subsequent reasoning.encrypted_content as json.RawMessage.
+	decodedFast, _, err := decodeProxyPayloadWithToolsFastPath(rawReq, nil)
+	if err != nil {
+		t.Fatalf("decodeProxyPayloadWithToolsFastPath failed: %v", err)
+	}
+	fastInput := decodedFast["input"].([]any)
+	fastSchema := fastInput[0].(map[string]any)["tools"].([]any)[0].(map[string]any)["input_schema"].(map[string]any)
+	fastProps := fastSchema["properties"].(map[string]any)
+	for _, propName := range []string{"input", "args", "source"} {
+		if _, ok := fastProps[propName].(map[string]any); !ok {
+			t.Fatalf("expected mcp_list_tools properties.%s decoded as map[string]any, got %T", propName, fastProps[propName])
+		}
+	}
+	if _, ok := fastInput[1].(map[string]any)["encrypted_content"].(json.RawMessage); !ok {
+		t.Fatalf("expected reasoning.encrypted_content after mcp_list_tools to remain json.RawMessage, got %T", fastInput[1].(map[string]any)["encrypted_content"])
+	}
+
+	// Full live HTTP /v1/responses proxy round-trip!
+	var forwardedRaw []byte
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		forwardedRaw, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"resp_mcp_defs","status":"completed","usage":{"input_tokens":80}}`)
+	}))
+	defer upstream.Close()
+
+	if err := writeConfigFile(Config{
+		ActiveProfile: "w61-mcp-defs",
+		Profiles: map[string]Profile{
+			"w61-mcp-defs": {
+				Name:           "w61-mcp-defs",
+				UpstreamOpenAI: upstream.URL + "/v1",
+				TokenEncoding:  "o200k_base",
+				StrategyPreset: StrategyPresetLocalOnly,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = applyStrategyPresetToRuntime(StrategyPresetLocalOnly)
+	mux := newServerMux()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(rawReq))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer oa-key")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/v1/responses failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("X-Babel-Status") != "adopted" {
+		t.Fatalf("expected adopted status, got %q", rec.Header().Get("X-Babel-Status"))
+	}
+
+	forwardedDoc, err := decodeProxyPayload(forwardedRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outSchema := forwardedDoc["input"].([]any)[0].(map[string]any)["tools"].([]any)[0].(map[string]any)["input_schema"].(map[string]any)
+	outDefs := outSchema["$defs"].(map[string]any)
+	if _, ok := outDefs["InputSpec"]; !ok {
+		t.Fatalf("live HTTP mcp_list_tools corrupted schema: deleted referenced $defs.InputSpec! defs=%#v", outDefs)
+	}
+	if _, ok := outDefs["ArgsSpec"]; !ok {
+		t.Fatalf("live HTTP mcp_list_tools corrupted schema: deleted referenced $defs.ArgsSpec! defs=%#v", outDefs)
+	}
+	if _, ok := outDefs["UnusedDeadDef"]; ok {
+		t.Fatalf("expected genuinely unreachable $defs.UnusedDeadDef to be pruned, got %#v", outDefs)
+	}
+	outSource := outSchema["properties"].(map[string]any)["source"].(map[string]any)
+	if _, hasTitle := outSource["title"]; hasTitle {
+		t.Fatalf("expected mcp_list_tools properties.source redundant title pruned, got %#v", outSource)
+	}
+	if _, hasEx := outSource["examples"]; hasEx {
+		t.Fatalf("expected mcp_list_tools properties.source empty examples:[] pruned, got %#v", outSource)
+	}
+	if !strings.Contains(string(forwardedRaw), encryptedBlob) {
+		t.Fatalf("reasoning.encrypted_content lost or mutated in forwarded body")
+	}
+
+	// 2. Defense-in-depth: computeSchemaReachability MUST fail closed if ANY child subschema
+	// is an opaque json.RawMessage (never deleting $defs, $anchor, or root $id).
+	opaqueSchema := func() map[string]any {
+		return map[string]any{
+			"$id":     "https://example.com/root.json",
+			"$anchor": "root_anchor",
+			"type":    "object",
+			"properties": map[string]any{
+				"input": json.RawMessage(`{"$ref":"#/$defs/OpaqueTarget"}`),
+			},
+			"$defs": map[string]any{
+				"OpaqueTarget": map[string]any{"type": "string", "$anchor": "inner_anchor"},
+				"OtherDef":     map[string]any{"type": "integer"},
+			},
+		}
+	}
+	reach := computeSchemaReachability(opaqueSchema())
+	if reach == nil || !reach.skipDefsGC || !reach.skipAnchorPrune || !reach.skipRootIDPrune {
+		t.Fatalf("expected computeSchemaReachability to fail closed on json.RawMessage child, got %+v", reach)
+	}
+	prunedOpaque, changedOpaque := assertSchemaPruneCOWInPlaceRollback(t, opaqueSchema)
+	if changedOpaque {
+		t.Fatalf("expected opaque json.RawMessage schema to skip $defs/$anchor/$id pruning, got %#v", prunedOpaque)
+	}
+	if prunedOpaque["$id"] != "https://example.com/root.json" || prunedOpaque["$anchor"] != "root_anchor" {
+		t.Fatalf("expected $id and $anchor preserved on fail-closed opaque schema, got %#v", prunedOpaque)
+	}
+	if len(prunedOpaque["$defs"].(map[string]any)) != 2 {
+		t.Fatalf("expected all $defs preserved on fail-closed opaque schema, got %#v", prunedOpaque["$defs"])
+	}
+}
+
+func TestW61_P1_ResponsesLogicalTurnsMCPCallIsolationAndMultiStepLoop(t *testing.T) {
+	// 1. Multi-turn remote MCP loop separated by reasoning items:
+	// [0:user, 1:reasoning, 2:mcp_1, 3:reasoning, 4:mcp_2, 5:reasoning, 6:mcp_3,
+	//  7:reasoning, 8:mcp_4, 9:reasoning, 10:mcp_5, 11:reasoning, 12:assistant]
+	// Each reasoning boundary must close the prior mcp_call batch so all 5 steps stay
+	// distinct turns, keep_recent_turns=2 protects only mcp_5 + assistant, and the 4 older
+	// MCP batches commit as epoch 1!
+	mcpLoop := []any{
+		map[string]any{"type": "message", "role": "user", "content": "Investigate prod alerts"}, // 0 -> turn 0
+		map[string]any{"type": "reasoning", "encrypted_content": "R1"},                          // 1 -> skipped
+		map[string]any{"type": "mcp_call", "id": "m1", "output": "res1"},                        // 2 -> turn 1 (batch 1)
+		map[string]any{"type": "reasoning", "encrypted_content": "R2"},                          // 3 -> closes mcp batch
+		map[string]any{"type": "mcp_call", "id": "m2", "output": "res2"},                        // 4 -> turn 2 (batch 2)
+		map[string]any{"type": "reasoning", "encrypted_content": "R3"},                          // 5 -> closes mcp batch
+		map[string]any{"type": "mcp_call", "id": "m3", "output": "res3"},                        // 6 -> turn 3 (batch 3)
+		map[string]any{"type": "reasoning", "encrypted_content": "R4"},                          // 7 -> closes mcp batch
+		map[string]any{"type": "mcp_call", "id": "m4", "output": "res4"},                        // 8 -> turn 4 (batch 4)
+		map[string]any{"type": "reasoning", "encrypted_content": "R5"},                          // 9 -> closes mcp batch
+		map[string]any{"type": "mcp_call", "id": "m5", "output": "res5"},                        // 10 -> turn 5 (batch 5)
+		map[string]any{"type": "reasoning", "encrypted_content": "R6"},                          // 11 -> skipped
+		map[string]any{"type": "message", "role": "assistant", "content": "Root cause found."},  // 12 -> turn 6
+	}
+	loopTurns := responsesLogicalTurns(mcpLoop)
+	if len(loopTurns) != 7 {
+		t.Fatalf("expected 7 logical turns for 5-step MCP loop (user + 5 mcp_call + assistant), got %d: %#v", len(loopTurns), loopTurns)
+	}
+	for k, wantIdx := range []int{2, 4, 6, 8, 10} {
+		turn := loopTurns[k+1]
+		if !turn.isToolBatch || !reflect.DeepEqual(turn.indices, []int{wantIdx}) {
+			t.Fatalf("mcp loop turn[%d] = %#v, want isToolBatch=true indices=[%d]", k+1, turn, wantIdx)
+		}
+	}
+	prot := protectedIndicesFromLogicalTurns(loopTurns, 2)
+	if !prot[10] || !prot[12] {
+		t.Fatalf("expected latest mcp_call (10) and assistant (12) protected, got %#v", prot)
+	}
+	for _, oldIdx := range []int{2, 4, 6, 8} {
+		if prot[oldIdx] {
+			t.Fatalf("expected older mcp_call idx %d NOT protected under keepRecent=2, got %#v", oldIdx, prot)
+		}
+	}
+	epochs := distillableEpochsFromLogicalTurns(loopTurns, prot, -1, "epoch")
+	for _, oldIdx := range []int{2, 4, 6, 8} {
+		if epochs[oldIdx] != 1 {
+			t.Fatalf("expected older mcp_call idx %d committed to epoch 1, got epochs=%#v", oldIdx, epochs)
+		}
+	}
+
+	// 2. Directly adjacent parallel mcp_call items merge into 1 batch, while an adjacent
+	// client tool output (apply_patch_call_output) and mcp_call stay separate turns (and a
+	// following unmatched function_call_output also stays separate from the mcp_call batch).
+	mixed := []any{
+		map[string]any{"type": "apply_patch_call", "call_id": "ap1"},                       // 0 -> turn 0 (call)
+		map[string]any{"type": "apply_patch_call_output", "call_id": "ap1"},                // 1 -> turn 1 (client batch)
+		map[string]any{"type": "mcp_call", "id": "m_a", "output": "a"},                     // 2 -> turn 2 (mcp batch)
+		map[string]any{"type": "mcp_call", "id": "m_b", "output": "b"},                     // 3 -> turn 2 (same parallel mcp batch!)
+		map[string]any{"type": "function_call_output", "call_id": "orphan", "output": "x"}, // 4 -> turn 3 (separate client batch!)
+	}
+	mixedTurns := responsesLogicalTurns(mixed)
+	if len(mixedTurns) != 4 {
+		t.Fatalf("expected 4 separate turns [ap_call], [ap_output], [mcp_a, mcp_b], [fn_output], got %d: %#v", len(mixedTurns), mixedTurns)
+	}
+	if !mixedTurns[1].isToolBatch || !reflect.DeepEqual(mixedTurns[1].indices, []int{1}) {
+		t.Fatalf("expected apply_patch_call_output isolated in turn 1, got %#v", mixedTurns[1])
+	}
+	if !mixedTurns[2].isToolBatch || !reflect.DeepEqual(mixedTurns[2].indices, []int{2, 3}) {
+		t.Fatalf("expected parallel mcp_call pair [2,3] isolated in turn 2, got %#v", mixedTurns[2])
+	}
+	if !mixedTurns[3].isToolBatch || !reflect.DeepEqual(mixedTurns[3].indices, []int{4}) {
+		t.Fatalf("expected trailing function_call_output isolated in turn 3, got %#v", mixedTurns[3])
+	}
+}

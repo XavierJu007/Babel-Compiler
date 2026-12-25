@@ -998,7 +998,15 @@ func (p *proxyJSONParser) parseObject() (map[string]any, error) {
 			}
 		}
 		{
+			prevHistoryMode := p.historyMode
+			if key == "tools" && prevHistoryMode != historyModeNone {
+				// Decode nested tool lists (e.g. OpenAI Responses mcp_list_tools["tools"])
+				// identically to top-level payload["tools"] so schema fields named "input",
+				// "source", "args", etc. decode as full maps rather than opaque json.RawMessage.
+				p.historyMode = historyModeNone
+			}
 			val, err := p.parseValue()
+			p.historyMode = prevHistoryMode
 			if err != nil {
 				return nil, err
 			}

@@ -205,10 +205,12 @@ func responsesLogicalTurns(items []any) []logicalToolTurn {
 	batchTurnIdx := make(map[int]int)
 	nextBatchID := 0
 	inCallRun := false
+	inMCPBatch := false
 	for i, raw := range items {
 		itemMap, ok := raw.(map[string]any)
 		if !ok {
 			inCallRun = false
+			inMCPBatch = false
 			turns = append(turns, logicalToolTurn{indices: []int{i}})
 			continue
 		}
@@ -216,9 +218,13 @@ func responsesLogicalTurns(items []any) []logicalToolTurn {
 		switch {
 		case itemType == "reasoning":
 			// Reasoning items accompany model turns and must neither fragment
-			// parallel tool call/output batches nor erode keep_recent_turns.
+			// parallel client tool call/output batches nor erode keep_recent_turns,
+			// while closing any prior server-executed mcp_call turn so multi-step
+			// remote MCP loops stay separate logical turns.
+			inMCPBatch = false
 			continue
 		case isResponsesToolCallType(itemType):
+			inMCPBatch = false
 			if !inCallRun {
 				nextBatchID++
 				inCallRun = true
@@ -231,6 +237,8 @@ func responsesLogicalTurns(items []any) []logicalToolTurn {
 			}
 		case isResponsesToolOutputType(itemType):
 			inCallRun = false
+			prevWasMCPBatch := inMCPBatch
+			inMCPBatch = false
 			cid, _ := itemMap["call_id"].(string)
 			if cid != "" {
 				if bg, ok := pendingBatchByID[cid]; ok {
@@ -243,20 +251,22 @@ func responsesLogicalTurns(items []any) []logicalToolTurn {
 					continue
 				}
 			}
-			if len(turns) > 0 && turns[len(turns)-1].isToolBatch {
+			if !prevWasMCPBatch && len(turns) > 0 && turns[len(turns)-1].isToolBatch {
 				turns[len(turns)-1].indices = append(turns[len(turns)-1].indices, i)
 			} else {
 				turns = append(turns, logicalToolTurn{indices: []int{i}, isToolBatch: true})
 			}
 		case itemType == "mcp_call":
 			inCallRun = false
-			if len(turns) > 0 && turns[len(turns)-1].isToolBatch {
+			if inMCPBatch && len(turns) > 0 && turns[len(turns)-1].isToolBatch {
 				turns[len(turns)-1].indices = append(turns[len(turns)-1].indices, i)
 			} else {
 				turns = append(turns, logicalToolTurn{indices: []int{i}, isToolBatch: true})
+				inMCPBatch = true
 			}
 		default:
 			inCallRun = false
+			inMCPBatch = false
 			turns = append(turns, logicalToolTurn{indices: []int{i}})
 		}
 	}
@@ -1885,78 +1895,117 @@ func hasDynamicOrRecursiveSchemaKeyword(node map[string]any) bool {
 	return false
 }
 
-func forEachChildSubschema(node map[string]any, depth int, skipRootDefs bool, fn func(child map[string]any) bool) {
+func forEachChildSubschema(node map[string]any, depth int, skipRootDefs bool, fn func(child map[string]any) bool) (hasOpaqueRaw bool) {
 	for _, mapKey := range schemaChildMapKeys {
 		if skipRootDefs && depth == 0 && (mapKey == "$defs" || mapKey == "definitions") {
 			continue
 		}
-		if m, ok := node[mapKey].(map[string]any); ok {
+		switch m := node[mapKey].(type) {
+		case map[string]any:
 			for _, rawChild := range m {
-				if child, ok := rawChild.(map[string]any); ok {
+				switch child := rawChild.(type) {
+				case map[string]any:
 					if !fn(child) {
-						return
+						return hasOpaqueRaw
 					}
+				case json.RawMessage:
+					hasOpaqueRaw = true
 				}
 			}
+		case json.RawMessage:
+			hasOpaqueRaw = true
 		}
 	}
-	if deps, ok := node["dependencies"].(map[string]any); ok {
+	switch deps := node["dependencies"].(type) {
+	case map[string]any:
 		for _, rawChild := range deps {
-			if child, ok := rawChild.(map[string]any); ok {
+			switch child := rawChild.(type) {
+			case map[string]any:
 				if !fn(child) {
-					return
+					return hasOpaqueRaw
 				}
+			case json.RawMessage:
+				hasOpaqueRaw = true
 			}
 		}
+	case json.RawMessage:
+		hasOpaqueRaw = true
 	}
-	if comp, ok := node["components"].(map[string]any); ok {
-		if schemas, ok := comp["schemas"].(map[string]any); ok {
+	switch comp := node["components"].(type) {
+	case map[string]any:
+		switch schemas := comp["schemas"].(type) {
+		case map[string]any:
 			for _, rawChild := range schemas {
-				if child, ok := rawChild.(map[string]any); ok {
+				switch child := rawChild.(type) {
+				case map[string]any:
 					if !fn(child) {
-						return
+						return hasOpaqueRaw
 					}
+				case json.RawMessage:
+					hasOpaqueRaw = true
 				}
 			}
+		case json.RawMessage:
+			hasOpaqueRaw = true
 		}
+	case json.RawMessage:
+		hasOpaqueRaw = true
 	}
 	switch items := node["items"].(type) {
 	case map[string]any:
 		if !fn(items) {
-			return
+			return hasOpaqueRaw
 		}
 	case []any:
 		for _, rawItem := range items {
-			if itemMap, ok := rawItem.(map[string]any); ok {
+			switch itemMap := rawItem.(type) {
+			case map[string]any:
 				if !fn(itemMap) {
-					return
+					return hasOpaqueRaw
 				}
+			case json.RawMessage:
+				hasOpaqueRaw = true
 			}
 		}
+	case json.RawMessage:
+		hasOpaqueRaw = true
 	}
-	if addl, ok := node["additionalProperties"].(map[string]any); ok {
+	switch addl := node["additionalProperties"].(type) {
+	case map[string]any:
 		if !fn(addl) {
-			return
+			return hasOpaqueRaw
 		}
+	case json.RawMessage:
+		hasOpaqueRaw = true
 	}
 	for _, singleKey := range schemaSingleChildKeywords {
-		if child, ok := node[singleKey].(map[string]any); ok {
+		switch child := node[singleKey].(type) {
+		case map[string]any:
 			if !fn(child) {
-				return
+				return hasOpaqueRaw
 			}
+		case json.RawMessage:
+			hasOpaqueRaw = true
 		}
 	}
 	for _, listKey := range schemaChildListKeys {
-		if list, ok := node[listKey].([]any); ok {
+		switch list := node[listKey].(type) {
+		case []any:
 			for _, rawItem := range list {
-				if itemMap, ok := rawItem.(map[string]any); ok {
+				switch itemMap := rawItem.(type) {
+				case map[string]any:
 					if !fn(itemMap) {
-						return
+						return hasOpaqueRaw
 					}
+				case json.RawMessage:
+					hasOpaqueRaw = true
 				}
 			}
+		case json.RawMessage:
+			hasOpaqueRaw = true
 		}
 	}
+	return hasOpaqueRaw
 }
 
 func schemaNeedsReachabilityScan(node map[string]any, depth int) (hasDefs, hasAnchor, hasRootID, overflow bool) {
@@ -1968,9 +2017,13 @@ func schemaNeedsReachabilityScan(node map[string]any, depth int) (hasDefs, hasAn
 	}
 	if depth == 0 {
 		for _, k := range schemaDefBucketKeys {
-			if m, ok := node[k].(map[string]any); ok && len(m) > 0 {
-				hasDefs = true
-				break
+			switch m := node[k].(type) {
+			case map[string]any:
+				if len(m) > 0 {
+					hasDefs = true
+				}
+			case json.RawMessage:
+				overflow = true
 			}
 		}
 		if _, ok := node["$id"]; ok {
@@ -1980,10 +2033,10 @@ func schemaNeedsReachabilityScan(node map[string]any, depth int) (hasDefs, hasAn
 	if _, ok := node["$anchor"]; ok {
 		hasAnchor = true
 	}
-	if hasDefs && hasAnchor {
-		return true, true, hasRootID, false
+	if overflow {
+		return hasDefs, hasAnchor, hasRootID, true
 	}
-	forEachChildSubschema(node, depth, false, func(child map[string]any) bool {
+	if forEachChildSubschema(node, depth, false, func(child map[string]any) bool {
 		_, a, _, ov := schemaNeedsReachabilityScan(child, depth+1)
 		if ov {
 			overflow = true
@@ -1991,12 +2044,11 @@ func schemaNeedsReachabilityScan(node map[string]any, depth int) (hasDefs, hasAn
 		}
 		if a {
 			hasAnchor = true
-			if hasDefs {
-				return false
-			}
 		}
 		return true
-	})
+	}) {
+		overflow = true
+	}
 	return hasDefs, hasAnchor, hasRootID, overflow
 }
 
@@ -2078,16 +2130,25 @@ func computeSchemaReachability(root map[string]any) *schemaReachability {
 					}
 				}
 			}
-			forEachChildSubschema(n, d, false, func(child map[string]any) bool {
+			if forEachChildSubschema(n, d, false, func(child map[string]any) bool {
 				scanDefMeta(child, d+1, owner)
 				return true
-			})
+			}) {
+				r.skipDefsGC = true
+				r.skipAnchorPrune = true
+				r.skipRootIDPrune = true
+			}
 		}
 		for _, bucket := range schemaDefBucketKeys {
 			if defs, ok := root[bucket].(map[string]any); ok {
 				for defName, rawDef := range defs {
-					if defMap, ok := rawDef.(map[string]any); ok {
+					switch defMap := rawDef.(type) {
+					case map[string]any:
 						scanDefMeta(defMap, 1, defRef{bucket: bucket, name: defName})
+					case json.RawMessage:
+						r.skipDefsGC = true
+						r.skipAnchorPrune = true
+						r.skipRootIDPrune = true
 					}
 				}
 			}
@@ -2198,10 +2259,14 @@ func computeSchemaReachability(root map[string]any) *schemaReachability {
 				}
 			}
 		}
-		forEachChildSubschema(node, depth, skipRootDefs, func(child map[string]any) bool {
+		if forEachChildSubschema(node, depth, skipRootDefs, func(child map[string]any) bool {
 			scanRefs(child, depth+1, skipRootDefs)
 			return true
-		})
+		}) {
+			r.skipDefsGC = true
+			r.skipAnchorPrune = true
+			r.skipRootIDPrune = true
+		}
 	}
 
 	scanRefs(root, 0, true)
