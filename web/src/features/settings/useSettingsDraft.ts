@@ -5,6 +5,7 @@ import type {
   SafeUpstreamRoute,
   SafeUpstreamRouteTarget,
   StrategyPresetId,
+  TargetProtocol,
   UpstreamRouteInput,
   UpstreamRouteTargetInput,
 } from '../../api/types';
@@ -32,6 +33,7 @@ export interface MaxDynamicToolsValidation {
 
 export interface UpstreamRouteTargetDraft {
   url: string;
+  targetProtocol: TargetProtocol;
   modelRewrite: string;
   apiKeyInput: string;
   apiKeyConfigured: boolean;
@@ -133,9 +135,18 @@ function normalizeStrategyPreset(raw?: string): DraftStrategyPreset {
   return 'compat_default';
 }
 
+export function normalizeTargetProtocol(raw?: string): TargetProtocol {
+  const norm = String(raw || '').trim().toLowerCase();
+  if (norm === 'openai' || norm === 'anthropic' || norm === 'gemini') {
+    return norm;
+  }
+  return '';
+}
+
 export function createEmptyRouteTargetDraft(): UpstreamRouteTargetDraft {
   return {
     url: '',
+    targetProtocol: '',
     modelRewrite: '',
     apiKeyInput: '',
     apiKeyConfigured: false,
@@ -150,6 +161,7 @@ export function safeTargetToDraft(target?: SafeUpstreamRouteTarget | null): Upst
   if (!target) return createEmptyRouteTargetDraft();
   return {
     url: target.url || '',
+    targetProtocol: normalizeTargetProtocol(target.target_protocol),
     modelRewrite: target.model_rewrite || '',
     apiKeyInput: '',
     apiKeyConfigured: Boolean(target.api_key_configured),
@@ -176,6 +188,10 @@ export function routeTargetDraftToInput(target: UpstreamRouteTargetDraft): Upstr
   const input: UpstreamRouteTargetInput = {
     url: target.url.trim(),
   };
+  const targetProtocol = normalizeTargetProtocol(target.targetProtocol);
+  if (targetProtocol) {
+    input.target_protocol = targetProtocol;
+  }
   const rewrite = target.modelRewrite.trim();
   if (rewrite) {
     input.model_rewrite = rewrite;
@@ -212,6 +228,7 @@ function sanitizeTargetForDuplicate(target: UpstreamRouteTargetDraft): UpstreamR
   const carriedEnv = envRef ? (envRef.startsWith('env:') ? envRef : `env:${envRef}`) : '';
   return {
     url: target.url,
+    targetProtocol: normalizeTargetProtocol(target.targetProtocol),
     modelRewrite: target.modelRewrite,
     apiKeyInput: carriedEnv,
     apiKeyConfigured: false,

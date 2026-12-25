@@ -822,4 +822,113 @@ describe('SettingsView', () => {
       max_dynamic_tools: 16,
     });
   });
+
+  it('integrates top-level GuardrailsAndTierSection and persists cross-protocol target_protocol on upstream routes', async () => {
+    const configWithCrossProto: ConfigResponse = {
+      ...BASE_CONFIG,
+      profiles: {
+        ...BASE_CONFIG.profiles,
+        main: {
+          ...BASE_CONFIG.profiles.main,
+          fallback_profile: '',
+          upstream_routes: [
+            {
+              id: 'claude-to-openai',
+              name: 'Claude 转 OpenAI',
+              protocol: 'anthropic',
+              model_pattern: 'claude-*',
+              enabled: true,
+              primary: {
+                url: 'https://api.openai.com/v1',
+                target_protocol: 'openai',
+                model_rewrite: 'gpt-4.1',
+              },
+            },
+          ],
+        },
+      },
+    };
+
+    vi.spyOn(apiClient, 'getConfig').mockResolvedValue(configWithCrossProto);
+    vi.spyOn(apiClient, 'getGuardrails').mockResolvedValue({
+      guardrails: {
+        loop_detection_enabled: true,
+        loop_threshold: 4,
+        loop_window_seconds: 180,
+        loop_hard_stop: false,
+        hourly_budget_usd: 1,
+        daily_budget_usd: 10,
+        budget_hard_stop: false,
+      },
+      tier_routing: {
+        enabled: false,
+        fast_model: '',
+        fast_upstream_url: '',
+        max_prompt_tokens: 1200,
+        skip_if_tools_used: true,
+      },
+      hourly_spend_usd: 0.125,
+      daily_spend_usd: 1.5,
+      alerts_total: 0,
+      recent_alerts: [],
+    });
+    const updateGuardSpy = vi.spyOn(apiClient, 'updateGuardrails').mockResolvedValue({
+      guardrails: {
+        loop_detection_enabled: true,
+        loop_threshold: 4,
+        loop_window_seconds: 180,
+        loop_hard_stop: true,
+        hourly_budget_usd: 1,
+        daily_budget_usd: 10,
+        budget_hard_stop: false,
+      },
+      tier_routing: {
+        enabled: false,
+        fast_model: '',
+        fast_upstream_url: '',
+        max_prompt_tokens: 1200,
+        skip_if_tools_used: true,
+      },
+      hourly_spend_usd: 0.125,
+      daily_spend_usd: 1.5,
+      alerts_total: 0,
+      recent_alerts: [],
+    });
+
+    render(
+      <ToastProvider>
+        <SettingsView health={MOCK_HEALTH} authRevision={0} />
+      </ToastProvider>,
+    );
+
+    const routesSection = await screen.findByTestId('upstream-routes-section');
+    expect(routesSection).toHaveTextContent('跨协议 → OpenAI');
+
+    const guardSection = await screen.findByTestId('guardrails-and-tier-section');
+    expect(guardSection.tagName).toBe('SECTION');
+    expect(guardSection.className).toContain('babel-hairline-panel');
+    await waitFor(() => {
+      expect(screen.getByTestId('guardrails-hourly-spend')).toHaveTextContent('$0.125');
+      expect(screen.getByTestId('guardrails-daily-spend')).toHaveTextContent('$1.50');
+    });
+
+    fireEvent.click(screen.getByLabelText('死循环硬熔断'));
+    fireEvent.click(screen.getByRole('button', { name: '保存并立即生效' }));
+
+    await waitFor(() => {
+      expect(updateGuardSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          guardrails: expect.objectContaining({
+            loop_detection_enabled: true,
+            loop_threshold: 4,
+            loop_window_seconds: 180,
+            loop_hard_stop: true,
+          }),
+          tier_routing: expect.objectContaining({
+            enabled: false,
+          }),
+        }),
+      );
+    });
+  });
 });

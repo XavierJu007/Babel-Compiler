@@ -241,4 +241,137 @@ describe('UpstreamRoutesSection', () => {
     expect(candidates[1]).toHaveTextContent('→ gpt-5-deploy');
     expect(candidates[1]).toHaveTextContent('路由环境变量 Key');
   });
+
+  it('configures cross-protocol target_protocol on primary and fallback targets and displays crisp non-capsule indicators in rows and simulator results', async () => {
+    const onChangeRoutes = vi.fn();
+
+    const { rerender } = render(
+      <UpstreamRoutesSection
+        routes={[]}
+        profileName="main"
+        isOffline={false}
+        isSubmitting={false}
+        onChangeRoutes={onChangeRoutes}
+      />,
+    );
+
+    const section = screen.getByTestId('upstream-routes-section');
+    fireEvent.click(within(section).getByRole('button', { name: '添加路由' }));
+    const editor = within(section).getByTestId('upstream-route-editor');
+
+    // Verify all 4 target_protocol options exist on primary select
+    const primaryProtoSelect = within(editor).getByLabelText('主上游目标协议') as HTMLSelectElement;
+    expect(Array.from(primaryProtoSelect.options).map((o) => [o.value, o.textContent])).toEqual([
+      ['', '同协议直通（默认）'],
+      ['openai', 'OpenAI Chat'],
+      ['anthropic', 'Anthropic Messages'],
+      ['gemini', 'Gemini'],
+    ]);
+
+    fireEvent.change(within(editor).getByLabelText('路由名称'), { target: { value: 'Claude 跨协议线' } });
+    fireEvent.change(within(editor).getByLabelText('匹配协议'), { target: { value: 'anthropic' } });
+    fireEvent.change(within(editor).getByLabelText('模型匹配模式'), { target: { value: 'claude-*' } });
+    fireEvent.change(within(editor).getByLabelText('主上游 URL'), {
+      target: { value: 'https://api.openai.com/v1' },
+    });
+    fireEvent.change(primaryProtoSelect, { target: { value: 'openai' } });
+    fireEvent.change(within(editor).getByLabelText('主上游目标模型改写'), {
+      target: { value: 'gpt-4.1' },
+    });
+
+    // Add a fallback with Gemini target_protocol
+    fireEvent.click(within(editor).getByRole('button', { name: '添加备线' }));
+    fireEvent.change(within(editor).getByLabelText('备线 #1 URL'), {
+      target: { value: 'https://generativelanguage.googleapis.com' },
+    });
+    const fbProtoSelect = within(editor).getByLabelText('备线 #1 目标协议') as HTMLSelectElement;
+    fireEvent.change(fbProtoSelect, { target: { value: 'gemini' } });
+
+    fireEvent.click(within(editor).getByRole('button', { name: '确认路由草稿' }));
+
+    expect(onChangeRoutes).toHaveBeenCalledTimes(1);
+    const savedRoutes = onChangeRoutes.mock.calls[0][0] as UpstreamRouteDraft[];
+    expect(savedRoutes[0].primary.targetProtocol).toBe('openai');
+    expect(savedRoutes[0].fallbacks[0].targetProtocol).toBe('gemini');
+    expect(routeDraftToInput(savedRoutes[0])).toEqual({
+      id: 'claude',
+      name: 'Claude 跨协议线',
+      protocol: 'anthropic',
+      model_pattern: 'claude-*',
+      enabled: true,
+      primary: {
+        url: 'https://api.openai.com/v1',
+        target_protocol: 'openai',
+        model_rewrite: 'gpt-4.1',
+      },
+      fallbacks: [
+        {
+          url: 'https://generativelanguage.googleapis.com',
+          target_protocol: 'gemini',
+        },
+      ],
+    });
+
+    // Re-render with saved cross-protocol route and verify non-capsule indicators in row
+    rerender(
+      <UpstreamRoutesSection
+        routes={savedRoutes}
+        profileName="main"
+        isOffline={false}
+        isSubmitting={false}
+        onChangeRoutes={onChangeRoutes}
+      />,
+    );
+
+    const row = screen.getByTestId('upstream-route-row');
+    const primaryBadge = within(row).getByTestId('route-primary-target-protocol');
+    expect(primaryBadge).toHaveTextContent('跨协议 → OpenAI');
+    expect(primaryBadge.className).toContain('rounded-[4px]');
+    expect(primaryBadge.className).not.toContain('rounded-full');
+
+    const fbBadge = within(row).getByTestId('route-fallback-target-protocol');
+    expect(fbBadge).toHaveTextContent('备线跨协议 → Gemini');
+    expect(fbBadge.className).toContain('rounded-[4px]');
+    expect(fbBadge.className).not.toContain('rounded-full');
+
+    // Run simulator and verify target_protocol badge in candidate list
+    const testRoutesSpy = vi.spyOn(apiClient, 'testRoutes').mockResolvedValueOnce({
+      matched: true,
+      route_id: 'claude',
+      route_name: 'Claude 跨协议线',
+      candidates: [
+        {
+          url: 'https://api.openai.com/v1',
+          target_protocol: 'openai',
+          model_rewrite: 'gpt-4.1',
+          auth_mode: 'client_passthrough',
+          role: 'primary',
+        },
+        {
+          url: 'https://generativelanguage.googleapis.com',
+          target_protocol: 'gemini',
+          auth_mode: 'client_passthrough',
+          role: 'fallback',
+        },
+      ],
+    });
+
+    const tester = screen.getByTestId('route-match-tester');
+    fireEvent.click(within(tester).getByRole('button', { name: '模拟路由匹配' }));
+
+    await waitFor(() => {
+      expect(testRoutesSpy).toHaveBeenCalledTimes(1);
+    });
+
+    const result = await within(tester).findByTestId('route-test-result');
+    const candidates = within(result).getAllByTestId('route-test-candidate');
+    expect(candidates).toHaveLength(2);
+    const candBadge0 = within(candidates[0]).getByTestId('route-test-candidate-target-protocol');
+    expect(candBadge0).toHaveTextContent('跨协议 → OpenAI');
+    expect(candBadge0.className).toContain('rounded-[4px]');
+    expect(candBadge0.className).not.toContain('rounded-full');
+
+    const candBadge1 = within(candidates[1]).getByTestId('route-test-candidate-target-protocol');
+    expect(candBadge1).toHaveTextContent('跨协议 → Gemini');
+  });
 });
