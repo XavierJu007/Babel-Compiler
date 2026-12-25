@@ -2969,14 +2969,23 @@ func TestRealBinaryV27CodingAgentPainPointsReplay(t *testing.T) {
 			t.Fatalf("%s T8 most recent read_file call_rf_7 was mutated", codexRereadID)
 		}
 
-		// Historical local_shell_call_output (call_ls_2) strips ANSI and preserves failing assertions.
+		// Historical local_shell_call_output (call_ls_2) strips ANSI and preserves failing diagnostics
+		// (either full AssertionError lines or a v3.1+ cmd_supersede summary retaining both failed test names).
 		gotFailShell := findRespOutput(codexT8, "call_ls_2")
 		if strings.Contains(gotFailShell, "\x1b[") {
 			t.Fatalf("%s T8 call_ls_2 retained ANSI escapes", codexRereadID)
 		}
-		for _, mustKeep := range []string{"AssertionError: expected '/v1/orders/' to be '/v1/orders'", "AssertionError: expected undefined to be '15000'"} {
-			if !strings.Contains(gotFailShell, mustKeep) {
-				t.Fatalf("%s T8 call_ls_2 dropped failure %q:\n%s", codexRereadID, mustKeep, gotFailShell)
+		if strings.Contains(gotFailShell, "[Babel 过期命令输出已折叠：") {
+			for _, mustKeep := range []string{"normalizePath", "buildResponseHeaders", "failed"} {
+				if !strings.Contains(gotFailShell, mustKeep) {
+					t.Fatalf("%s T8 superseded call_ls_2 summary dropped %q:\n%s", codexRereadID, mustKeep, gotFailShell)
+				}
+			}
+		} else {
+			for _, mustKeep := range []string{"AssertionError: expected '/v1/orders/' to be '/v1/orders'", "AssertionError: expected undefined to be '15000'"} {
+				if !strings.Contains(gotFailShell, mustKeep) {
+					t.Fatalf("%s T8 call_ls_2 dropped failure %q:\n%s", codexRereadID, mustKeep, gotFailShell)
+				}
 			}
 		}
 
