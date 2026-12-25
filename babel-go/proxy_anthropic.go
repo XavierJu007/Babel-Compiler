@@ -120,6 +120,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 			toolTracker := newProxyToolResultTrackerWithMode(opts.compressToolResults, opts.toolResultDistill)
 			callNames := make(map[string]string)
 			fileTargets := newToolCallFileTargetIndex()
+			cmdTargets := newToolCallCommandTargetIndex()
 			slotGroup := 0
 			distillableToolEpochs := distillableEpochsFromLogicalTurns(anthTurns, protectedToolTurns, lastCachedMsgIdx, opts.toolResultDistill)
 			for i, m := range msgs {
@@ -143,6 +144,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 									}
 									if name != "" {
 										fileTargets.recordCall(id, name, pm["input"])
+										cmdTargets.recordCall(id, name, pm["input"])
 									}
 								}
 							}
@@ -197,6 +199,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 								callID, _ := partMap["tool_use_id"].(string)
 								toolName := callNames[callID]
 								fileTarget := fileTargets.lookup(callID, toolName)
+								cmdTarget := cmdTargets.lookup(callID, toolName)
 								turnNum := toolTurnNums[i]
 								if opts.compressToolResults && i > lastCachedMsgIdx && !msgLevelCached && j > lastCachedPartIdx && !protectedToolTurns[i] {
 									epoch := distillableToolEpochs[i]
@@ -209,7 +212,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 									case string:
 										target := partMap
 										prevLen := len(*blocks)
-										appendProxyToolResultBlockWithEpochAndTargetContext(opts.ctx, blocks, toolTracker, tc, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, fileTarget, func(v string) { target["content"] = v }, estOrig, estComp)
+										appendProxyToolResultBlockWithEpochAndTargetsContext(opts.ctx, blocks, toolTracker, tc, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, fileTarget, cmdTarget, func(v string) { target["content"] = v }, estOrig, estComp)
 										setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("messages"), jsonIdxStep(i), jsonKeyStep("content"), jsonIdxStep(j), jsonKeyStep("content"))
 									case []any:
 										for subIdx, sub := range tc {
@@ -220,13 +223,13 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 														tok := countProxyTokensContext(opts.ctx, t, opts.tokenEncoding)
 														*estOrig += tok
 														*estComp += tok
-														toolTracker.recordWithTarget(t, turnNum, slotGroup, callID, toolName, "", -1, fileTarget)
+														toolTracker.recordWithTargets(t, turnNum, slotGroup, callID, toolName, "", -1, fileTarget, cmdTarget)
 														continue
 													}
 													if txt, ok := subMap["text"].(string); ok {
 														target := subMap
 														prevLen := len(*blocks)
-														appendProxyToolResultBlockWithEpochAndTargetContext(opts.ctx, blocks, toolTracker, txt, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, fileTarget, func(v string) { target["text"] = v }, estOrig, estComp)
+														appendProxyToolResultBlockWithEpochAndTargetsContext(opts.ctx, blocks, toolTracker, txt, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, fileTarget, cmdTarget, func(v string) { target["text"] = v }, estOrig, estComp)
 														setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("messages"), jsonIdxStep(i), jsonKeyStep("content"), jsonIdxStep(j), jsonKeyStep("content"), jsonIdxStep(subIdx), jsonKeyStep("text"))
 													}
 												} else if subMap["type"] == "document" || subMap["type"] == "search_result" {
@@ -241,7 +244,7 @@ var anthropicProxyAdapter = proxyProtocolAdapter{
 									}
 								} else {
 									accumulateRawContentTokensWithContext(opts.ctx, partMap["content"], opts.tokenEncoding, estOrig, estComp)
-									recordProtectedToolContentToTrackerWithTarget(toolTracker, partMap["content"], turnNum, slotGroup, callID, toolName, fileTarget)
+									recordProtectedToolContentToTrackerWithTargets(toolTracker, partMap["content"], turnNum, slotGroup, callID, toolName, fileTarget, cmdTarget)
 								}
 							default:
 								accumulateContentBlockTokensWithContext(opts.ctx, partMap, opts.tokenEncoding, estOrig, estComp, 0)

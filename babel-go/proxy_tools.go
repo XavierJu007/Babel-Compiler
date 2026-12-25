@@ -799,6 +799,234 @@ func (idx *toolCallFileTargetIndex) lookup(callID, toolName string) compression.
 	return compression.FileReadTarget{}
 }
 
+func normalizeToolShortName(name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return ""
+	}
+	if idx := strings.LastIndex(lower, "__"); idx >= 0 {
+		lower = lower[idx+2:]
+	} else if idx := strings.LastIndexByte(lower, '.'); idx >= 0 {
+		lower = lower[idx+1:]
+	}
+	return lower
+}
+
+func isShellCommandToolName(name string) bool {
+	switch normalizeToolShortName(name) {
+	case "bash", "shell", "local_shell", "run_command", "run_shell_command",
+		"execute_command", "exec_command", "terminal", "cmd", "shell_command",
+		"run_terminal_cmd", "execute_bash", "run_bash", "sh", "zsh":
+		return true
+	default:
+		return false
+	}
+}
+
+func isDedicatedSearchToolName(name string) bool {
+	switch normalizeToolShortName(name) {
+	case "grep", "grep_search", "rg", "glob", "find_by_name":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCommandOrSearchToolName(name string) bool {
+	return isShellCommandToolName(name) || isDedicatedSearchToolName(name)
+}
+
+func decodeToolArgsMap(rawArgs any) (map[string]any, bool) {
+	if rawArgs == nil {
+		return nil, false
+	}
+	switch a := rawArgs.(type) {
+	case map[string]any:
+		return a, len(a) > 0
+	case string:
+		trimmed := strings.TrimSpace(a)
+		if len(trimmed) < 2 || trimmed[0] != '{' {
+			return nil, false
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &m); err != nil {
+			return nil, false
+		}
+		return m, len(m) > 0
+	case json.RawMessage:
+		trimmed := bytes.TrimSpace(a)
+		if len(trimmed) < 2 || trimmed[0] != '{' {
+			return nil, false
+		}
+		var m map[string]any
+		if err := json.Unmarshal(trimmed, &m); err != nil {
+			return nil, false
+		}
+		return m, len(m) > 0
+	default:
+		return nil, false
+	}
+}
+
+func extractCommandArgSlice(raw any) ([]string, bool) {
+	switch v := raw.(type) {
+	case []string:
+		return v, len(v) > 0
+	case []any:
+		if len(v) == 0 {
+			return nil, false
+		}
+		out := make([]string, 0, len(v))
+		for _, elem := range v {
+			s, ok := elem.(string)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, s)
+		}
+		return out, len(out) > 0
+	default:
+		return nil, false
+	}
+}
+
+func extractToolCwd(argsMap map[string]any) string {
+	for _, k := range []string{"cwd", "workdir", "working_directory", "Cwd", "WorkingDirectory", "dir"} {
+		if s, ok := argsMap[k].(string); ok && strings.TrimSpace(s) != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func parseCommandTargetFromArgs(toolName string, rawArgs any) (compression.CommandTarget, bool) {
+	if !isCommandOrSearchToolName(toolName) || rawArgs == nil {
+		return compression.CommandTarget{}, false
+	}
+	argsMap, ok := decodeToolArgsMap(rawArgs)
+	if !ok {
+		return compression.CommandTarget{}, false
+	}
+	if isDedicatedSearchToolName(toolName) {
+		return compression.ParseDedicatedSearchTarget(toolName, argsMap)
+	}
+	cwd := extractToolCwd(argsMap)
+	for _, key := range []string{"command", "cmd", "CommandLine", "command_line", "script"} {
+		raw, exists := argsMap[key]
+		if !exists || raw == nil {
+			continue
+		}
+		if s, isStr := raw.(string); isStr {
+			return compression.ParseShellCommandTarget(s, cwd)
+		}
+		if arr, isArr := extractCommandArgSlice(raw); isArr {
+			return compression.ParseShellCommandArgs(arr, cwd)
+		}
+		return compression.CommandTarget{}, false
+	}
+	if rawCmds, exists := argsMap["commands"]; exists && rawCmds != nil {
+		// OpenAI Responses `shell_call.action.commands`: only allow single-command batch.
+		if arr, isArr := extractCommandArgSlice(rawCmds); isArr && len(arr) == 1 {
+			return compression.ParseShellCommandTarget(arr[0], cwd)
+		}
+	}
+	return compression.CommandTarget{}, false
+}
+
+func parseResponsesCommandTarget(itemType, toolName string, itemMap map[string]any) (compression.CommandTarget, bool) {
+	if itemMap == nil {
+		return compression.CommandTarget{}, false
+	}
+	if itemType == "local_shell_call" || itemType == "shell_call" {
+		if action, ok := itemMap["action"].(map[string]any); ok {
+			if tgt, okAct := parseCommandTargetFromArgs("local_shell", action); okAct {
+				return tgt, true
+			}
+		}
+	}
+	rawArgs := itemMap["arguments"]
+	if rawArgs == nil {
+		rawArgs = itemMap["input"]
+	}
+	if rawArgs != nil {
+		return parseCommandTargetFromArgs(toolName, rawArgs)
+	}
+	return compression.CommandTarget{}, false
+}
+
+// toolCallCommandTargetIndex maps tool call IDs (and ID-less FIFO queues for
+// legacy Gemini functionCall) to parsed read-only diagnostic CommandTargets.
+type toolCallCommandTargetIndex struct {
+	byCallID   map[string]compression.CommandTarget
+	byToolFIFO map[string][]compression.CommandTarget
+}
+
+func newToolCallCommandTargetIndex() *toolCallCommandTargetIndex {
+	return &toolCallCommandTargetIndex{}
+}
+
+func (idx *toolCallCommandTargetIndex) recordParsed(callID, toolName string, target compression.CommandTarget, ok bool) {
+	if idx == nil {
+		return
+	}
+	if callID != "" {
+		if !ok {
+			return
+		}
+		if idx.byCallID == nil {
+			idx.byCallID = make(map[string]compression.CommandTarget, 8)
+		}
+		idx.byCallID[callID] = target
+		return
+	}
+	// Preserve 1-to-1 FIFO order for ID-less calls even when a middle call is non-whitelisted.
+	key := strings.ToLower(strings.TrimSpace(toolName))
+	if idx.byToolFIFO == nil {
+		idx.byToolFIFO = make(map[string][]compression.CommandTarget, 4)
+	}
+	if !ok {
+		target = compression.CommandTarget{}
+	}
+	idx.byToolFIFO[key] = append(idx.byToolFIFO[key], target)
+}
+
+func (idx *toolCallCommandTargetIndex) recordCall(callID, toolName string, rawArgs any) {
+	if idx == nil || !isCommandOrSearchToolName(toolName) {
+		return
+	}
+	target, ok := parseCommandTargetFromArgs(toolName, rawArgs)
+	idx.recordParsed(callID, toolName, target, ok)
+}
+
+func (idx *toolCallCommandTargetIndex) recordResponsesCall(callID, itemType, toolName string, itemMap map[string]any) {
+	if idx == nil {
+		return
+	}
+	if itemType != "local_shell_call" && itemType != "shell_call" && !isCommandOrSearchToolName(toolName) {
+		return
+	}
+	target, ok := parseResponsesCommandTarget(itemType, toolName, itemMap)
+	idx.recordParsed(callID, toolName, target, ok)
+}
+
+func (idx *toolCallCommandTargetIndex) lookup(callID, toolName string) compression.CommandTarget {
+	if idx == nil {
+		return compression.CommandTarget{}
+	}
+	if callID != "" {
+		return idx.byCallID[callID]
+	}
+	if toolName != "" && len(idx.byToolFIFO) > 0 {
+		key := strings.ToLower(strings.TrimSpace(toolName))
+		if q := idx.byToolFIFO[key]; len(q) > 0 {
+			target := q[0]
+			idx.byToolFIFO[key] = q[1:]
+			return target
+		}
+	}
+	return compression.CommandTarget{}
+}
+
 type proxyToolResultOccur struct {
 	sha256Hash  [32]byte
 	hasSHA256   bool
@@ -810,6 +1038,7 @@ type proxyToolResultOccur struct {
 	callID      string
 	toolName    string
 	fileTarget  compression.FileReadTarget
+	cmdTarget   compression.CommandTarget
 	blockIdx    int
 	distillMode string
 	epoch       int
@@ -853,19 +1082,30 @@ func newProxyToolResultTrackerWithMode(enabled bool, distillMode string) *proxyT
 }
 
 func (t *proxyToolResultTracker) record(text string, turnIndex, slotGroup int, callID, toolName, distillMode string, blockIdx int) {
-	t.recordWithEpochAndTarget(text, turnIndex, slotGroup, callID, toolName, distillMode, 0, blockIdx, compression.FileReadTarget{})
+	t.recordWithEpochAndTargets(text, turnIndex, slotGroup, callID, toolName, distillMode, 0, blockIdx, compression.FileReadTarget{}, compression.CommandTarget{})
 }
 
 func (t *proxyToolResultTracker) recordWithTarget(text string, turnIndex, slotGroup int, callID, toolName, distillMode string, blockIdx int, target compression.FileReadTarget) {
-	t.recordWithEpochAndTarget(text, turnIndex, slotGroup, callID, toolName, distillMode, 0, blockIdx, target)
+	t.recordWithEpochAndTargets(text, turnIndex, slotGroup, callID, toolName, distillMode, 0, blockIdx, target, compression.CommandTarget{})
+}
+
+func (t *proxyToolResultTracker) recordWithTargets(text string, turnIndex, slotGroup int, callID, toolName, distillMode string, blockIdx int, fileTarget compression.FileReadTarget, cmdTarget compression.CommandTarget) {
+	t.recordWithEpochAndTargets(text, turnIndex, slotGroup, callID, toolName, distillMode, 0, blockIdx, fileTarget, cmdTarget)
 }
 
 func (t *proxyToolResultTracker) recordWithEpoch(text string, turnIndex, slotGroup int, callID, toolName, distillMode string, epoch, blockIdx int) {
-	t.recordWithEpochAndTarget(text, turnIndex, slotGroup, callID, toolName, distillMode, epoch, blockIdx, compression.FileReadTarget{})
+	t.recordWithEpochAndTargets(text, turnIndex, slotGroup, callID, toolName, distillMode, epoch, blockIdx, compression.FileReadTarget{}, compression.CommandTarget{})
 }
 
 func (t *proxyToolResultTracker) recordWithEpochAndTarget(text string, turnIndex, slotGroup int, callID, toolName, distillMode string, epoch, blockIdx int, target compression.FileReadTarget) {
-	if t == nil || len(text) < minToolResultCompressRunes {
+	t.recordWithEpochAndTargets(text, turnIndex, slotGroup, callID, toolName, distillMode, epoch, blockIdx, target, compression.CommandTarget{})
+}
+
+func (t *proxyToolResultTracker) recordWithEpochAndTargets(text string, turnIndex, slotGroup int, callID, toolName, distillMode string, epoch, blockIdx int, fileTarget compression.FileReadTarget, cmdTarget compression.CommandTarget) {
+	if t == nil {
+		return
+	}
+	if len(text) < minToolResultCompressRunes && cmdTarget.Kind == "" {
 		return
 	}
 	t.occurs = append(t.occurs, proxyToolResultOccur{
@@ -874,7 +1114,8 @@ func (t *proxyToolResultTracker) recordWithEpochAndTarget(text string, turnIndex
 		slotGroup:   slotGroup,
 		callID:      callID,
 		toolName:    toolName,
-		fileTarget:  target,
+		fileTarget:  fileTarget,
+		cmdTarget:   cmdTarget,
 		blockIdx:    blockIdx,
 		distillMode: distillMode,
 		epoch:       epoch,
@@ -1058,6 +1299,11 @@ func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, b
 			}
 		}
 
+		var epochCmd *compression.CommandEpochSupersedeResolver
+		if cmdTurns, ok := t.buildCommandTurns(blocks, nil, nil, nil, nil, nil); ok {
+			epochCmd = compression.NewCommandEpochSupersedeResolver(cmdTurns)
+		}
+
 		findWholeAnchor := func(bucket []int, text string) int {
 			for _, candIdx := range bucket {
 				if t.occurs[candIdx].text == text {
@@ -1085,6 +1331,11 @@ func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, b
 		if epochDelta != nil {
 			deltaSkip = make([]bool, len(t.occurs))
 			deltaProtected = make([]bool, len(t.occurs))
+		}
+		var cmdSkip, cmdProtected []bool
+		if epochCmd != nil {
+			cmdSkip = make([]bool, len(t.occurs))
+			cmdProtected = make([]bool, len(t.occurs))
 		}
 		for _, ep := range epochNums {
 			indices := committedByEpoch[ep]
@@ -1132,6 +1383,7 @@ func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, b
 
 			// 3. Cross-turn file-read delta & same-epoch superseded-read compression for epoch ep.
 			var adoptedDeltaFold map[int]bool
+			var deltaRes compression.FileReadDeltaResult
 			if epochDelta != nil {
 				for _, k := range indices {
 					if wholeFolded[k] || codeBlockFolded[k] {
@@ -1157,7 +1409,7 @@ func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, b
 						}
 					}
 				}
-				deltaRes := epochDelta.ResolveEpoch(ep, deltaSkip, deltaProtected)
+				deltaRes = epochDelta.ResolveEpoch(ep, deltaSkip, deltaProtected)
 				adoptedDeltaFold = t.applyFileReadDeltaResultContext(ctx, blocks, encoding, deltaRes)
 				epochDelta.CommitEpoch(ep, adoptedDeltaFold)
 				if len(adoptedDeltaFold) > 0 {
@@ -1165,11 +1417,46 @@ func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, b
 				}
 			}
 
+			// 3b. Same-epoch read-only command/test/git/grep supersession for epoch ep.
+			var adoptedCmdFold map[int]bool
+			if epochCmd != nil {
+				for _, k := range indices {
+					if wholeFolded[k] || codeBlockFolded[k] || adoptedDeltaFold[k] {
+						cmdSkip[k] = true
+					}
+					if wholeAnchor[k] || codeAnchorUsed[k] {
+						cmdProtected[k] = true
+					}
+					if adoptedCodeFold[k] && !codeBlockFolded[k] && !adoptedDeltaFold[k] {
+						occ := t.occurs[k]
+						if occ.blockIdx >= 0 && occ.blockIdx < len(*blocks) && (*blocks)[occ.blockIdx].precompiled != "" {
+							epochCmd.UpdateTurnText(k, (*blocks)[occ.blockIdx].precompiled)
+						}
+					}
+				}
+				for aIdx := range codeAnchorUsed {
+					if aIdx >= 0 && aIdx < len(cmdProtected) {
+						cmdProtected[aIdx] = true
+					}
+				}
+				for _, fold := range deltaRes.Folds {
+					if adoptedDeltaFold[fold.TurnIdx] && fold.Kind != compression.FileReadDeltaKindSuperseded &&
+						fold.AnchorTurnIdx >= 0 && fold.AnchorTurnIdx < len(cmdProtected) {
+						cmdProtected[fold.AnchorTurnIdx] = true
+					}
+				}
+				cmdRes := epochCmd.ResolveEpoch(ep, cmdSkip, cmdProtected)
+				adoptedCmdFold = t.applyCommandSupersedeResultContext(ctx, blocks, encoding, cmdRes)
+				if len(adoptedCmdFold) > 0 {
+					compression.RevokeCodeBlockEpochAnchors(epochDedup, adoptedCmdFold)
+				}
+			}
+
 			// 4. Publish only NON-rewritten canonical turns from epoch ep as whole-string
 			// anchors for later epochs (> ep) so later epochs never create dangling/chained
-			// whole-string pointers onto a code-block-folded or file-read-delta turn.
+			// whole-string pointers onto a code-block-folded, file-read-delta, or cmd-superseded turn.
 			for _, k := range epochWholeCandidates {
-				if adoptedCodeFold[k] || adoptedDeltaFold[k] {
+				if adoptedCodeFold[k] || adoptedDeltaFold[k] || adoptedCmdFold[k] {
 					continue
 				}
 				occ := &t.occurs[k]
@@ -1210,7 +1497,8 @@ func (t *proxyToolResultTracker) resolveDuplicatesContext(ctx context.Context, b
 	}
 	adoptedCodeFold, codeBlockFolded, codeAnchorUsed := t.resolveCodeBlockDuplicatesDetailedContext(ctx, blocks, encoding, wholeFolded, wholeAnchor)
 	if t.distillMode == "aggressive" {
-		t.resolveFileReadDeltasContext(ctx, blocks, encoding, wholeFolded, wholeAnchor, adoptedCodeFold, codeBlockFolded, codeAnchorUsed)
+		adoptedDeltaFold, deltaAnchorUsed := t.resolveFileReadDeltasDetailedContext(ctx, blocks, encoding, wholeFolded, wholeAnchor, adoptedCodeFold, codeBlockFolded, codeAnchorUsed)
+		t.resolveCommandSupersedesContext(ctx, blocks, encoding, wholeFolded, wholeAnchor, adoptedCodeFold, codeBlockFolded, codeAnchorUsed, adoptedDeltaFold, deltaAnchorUsed)
 	}
 }
 
@@ -1341,14 +1629,18 @@ func (t *proxyToolResultTracker) resolveCodeBlockDuplicatesDetailedContext(ctx c
 }
 
 func (t *proxyToolResultTracker) resolveFileReadDeltasContext(ctx context.Context, blocks *[]proxyTextBlock, encoding string, wholeFolded, wholeAnchor []bool, adoptedCodeFold, codeBlockFolded, codeAnchorUsed map[int]bool) {
+	_, _ = t.resolveFileReadDeltasDetailedContext(ctx, blocks, encoding, wholeFolded, wholeAnchor, adoptedCodeFold, codeBlockFolded, codeAnchorUsed)
+}
+
+func (t *proxyToolResultTracker) resolveFileReadDeltasDetailedContext(ctx context.Context, blocks *[]proxyTextBlock, encoding string, wholeFolded, wholeAnchor []bool, adoptedCodeFold, codeBlockFolded, codeAnchorUsed map[int]bool) (adopted, anchorUsed map[int]bool) {
 	if t == nil || len(t.occurs) < 2 || blocks == nil || len(*blocks) == 0 {
-		return
+		return nil, nil
 	}
 	if t.distillMode != "epoch" && t.distillMode != "aggressive" {
-		return
+		return nil, nil
 	}
 	if ctx != nil && ctx.Err() != nil {
-		return
+		return nil, nil
 	}
 	mergedProt := wholeAnchor
 	if len(codeAnchorUsed) > 0 {
@@ -1362,10 +1654,141 @@ func (t *proxyToolResultTracker) resolveFileReadDeltasContext(ctx context.Contex
 	}
 	turns, ok := t.buildFileReadTurns(blocks, wholeFolded, mergedProt, adoptedCodeFold, codeBlockFolded)
 	if !ok {
-		return
+		return nil, nil
 	}
 	deltaRes := compression.ResolveFileReadDeltas(turns, t.distillMode == "epoch")
-	_ = t.applyFileReadDeltaResultContext(ctx, blocks, encoding, deltaRes)
+	adopted = t.applyFileReadDeltaResultContext(ctx, blocks, encoding, deltaRes)
+	for _, fold := range deltaRes.Folds {
+		if adopted[fold.TurnIdx] && fold.Kind != compression.FileReadDeltaKindSuperseded &&
+			fold.AnchorTurnIdx >= 0 && fold.AnchorTurnIdx < len(t.occurs) {
+			if anchorUsed == nil {
+				anchorUsed = make(map[int]bool)
+			}
+			anchorUsed[fold.AnchorTurnIdx] = true
+		}
+	}
+	return adopted, anchorUsed
+}
+
+func (t *proxyToolResultTracker) buildCommandTurns(blocks *[]proxyTextBlock, wholeFolded, wholeAnchor []bool, adoptedCodeFold, codeBlockFolded, adoptedDeltaFold map[int]bool) ([]compression.CommandTurn, bool) {
+	hasMutable := false
+	targetCount := 0
+	for _, occ := range t.occurs {
+		if occ.cmdTarget.Kind != "" && occ.cmdTarget.Key != "" {
+			targetCount++
+			if occ.blockIdx >= 0 && occ.blockIdx < len(*blocks) {
+				hasMutable = true
+			}
+		}
+	}
+	if !hasMutable || targetCount < 2 {
+		return nil, false
+	}
+
+	turns := make([]compression.CommandTurn, len(t.occurs))
+	for k, occ := range t.occurs {
+		skip := (k < len(wholeFolded) && wholeFolded[k]) || codeBlockFolded[k] || adoptedDeltaFold[k]
+		protAnchor := k < len(wholeAnchor) && wholeAnchor[k]
+		txt := occ.text
+		xmlOnlyFolded := adoptedCodeFold[k] && !codeBlockFolded[k] && !adoptedDeltaFold[k]
+		if !skip && xmlOnlyFolded && occ.blockIdx >= 0 && occ.blockIdx < len(*blocks) && (*blocks)[occ.blockIdx].precompiled != "" {
+			txt = (*blocks)[occ.blockIdx].precompiled
+		}
+		mutable := occ.blockIdx >= 0 && occ.blockIdx < len(*blocks) && !skip
+		if mutable && (*blocks)[occ.blockIdx].precompiled != "" && !xmlOnlyFolded {
+			mutable = false
+		}
+		turns[k] = compression.CommandTurn{
+			Text:            txt,
+			Target:          occ.cmdTarget,
+			TurnIndex:       occ.turnIndex,
+			SlotGroup:       occ.slotGroup,
+			CallID:          occ.callID,
+			ToolName:        occ.toolName,
+			Mutable:         mutable,
+			Epoch:           occ.epoch,
+			Skip:            skip,
+			ProtectedAnchor: protAnchor,
+		}
+	}
+	return turns, true
+}
+
+func (t *proxyToolResultTracker) resolveCommandSupersedesContext(ctx context.Context, blocks *[]proxyTextBlock, encoding string, wholeFolded, wholeAnchor []bool, adoptedCodeFold, codeBlockFolded, codeAnchorUsed, adoptedDeltaFold, deltaAnchorUsed map[int]bool) {
+	if t == nil || len(t.occurs) < 2 || blocks == nil || len(*blocks) == 0 {
+		return
+	}
+	if t.distillMode != "epoch" && t.distillMode != "aggressive" {
+		return
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	mergedProt := wholeAnchor
+	if len(codeAnchorUsed) > 0 || len(deltaAnchorUsed) > 0 {
+		mergedProt = make([]bool, len(t.occurs))
+		copy(mergedProt, wholeAnchor)
+		for aIdx := range codeAnchorUsed {
+			if aIdx >= 0 && aIdx < len(mergedProt) {
+				mergedProt[aIdx] = true
+			}
+		}
+		for aIdx := range deltaAnchorUsed {
+			if aIdx >= 0 && aIdx < len(mergedProt) {
+				mergedProt[aIdx] = true
+			}
+		}
+	}
+	turns, ok := t.buildCommandTurns(blocks, wholeFolded, mergedProt, adoptedCodeFold, codeBlockFolded, adoptedDeltaFold)
+	if !ok {
+		return
+	}
+	cmdRes := compression.ResolveCommandSupersedes(turns, t.distillMode == "epoch")
+	_ = t.applyCommandSupersedeResultContext(ctx, blocks, encoding, cmdRes)
+}
+
+func (t *proxyToolResultTracker) applyCommandSupersedeResultContext(ctx context.Context, blocks *[]proxyTextBlock, encoding string, cmdRes compression.CommandSupersedeResult) map[int]bool {
+	if len(cmdRes.Rewritten) == 0 {
+		return nil
+	}
+	rewrittenKeys := make([]int, 0, len(cmdRes.Rewritten))
+	for k := range cmdRes.Rewritten {
+		rewrittenKeys = append(rewrittenKeys, k)
+	}
+	sort.Ints(rewrittenKeys)
+
+	adoptedVictims := make(map[int]bool, len(rewrittenKeys))
+	for _, k := range rewrittenKeys {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		occ := t.occurs[k]
+		if occ.blockIdx < 0 || occ.blockIdx >= len(*blocks) {
+			continue
+		}
+		rewritten := cmdRes.Rewritten[k]
+		if len(rewritten) >= len(occ.text) {
+			continue
+		}
+		origTok := countProxyTokensContext(ctx, occ.text, encoding)
+		compTok := countProxyTokensContext(ctx, rewritten, encoding)
+		if origTok <= 0 || compTok >= origTok {
+			continue
+		}
+		b := &(*blocks)[occ.blockIdx]
+		if b.precompiled != "" && b.precompiledCompTok > 0 && compTok >= b.precompiledCompTok {
+			continue
+		}
+		// Never lock the newer anchor verbatim: command supersession stubs are self-contained
+		// outcome summaries so newer historical runs stay free to distill if needed.
+		b.precompiled = rewritten
+		b.precompiledOrigTok = origTok
+		b.precompiledCompTok = compTok
+		b.precompiledDistilled = true
+		b.precompiledStrategy = "cmd_supersede"
+		adoptedVictims[k] = true
+	}
+	return adoptedVictims
 }
 
 func (t *proxyToolResultTracker) applyFileReadDeltaResultContext(ctx context.Context, blocks *[]proxyTextBlock, encoding string, deltaRes compression.FileReadDeltaResult) map[int]bool {
@@ -1511,28 +1934,32 @@ func (t *proxyToolResultTracker) applyCodeBlockDedupResultContext(ctx context.Co
 }
 
 func recordProtectedToolContentToTracker(tracker *proxyToolResultTracker, content any, turnIndex, slotGroup int, callID, toolName string) {
-	recordProtectedToolContentToTrackerWithTarget(tracker, content, turnIndex, slotGroup, callID, toolName, compression.FileReadTarget{})
+	recordProtectedToolContentToTrackerWithTargets(tracker, content, turnIndex, slotGroup, callID, toolName, compression.FileReadTarget{}, compression.CommandTarget{})
 }
 
 func recordProtectedToolContentToTrackerWithTarget(tracker *proxyToolResultTracker, content any, turnIndex, slotGroup int, callID, toolName string, target compression.FileReadTarget) {
+	recordProtectedToolContentToTrackerWithTargets(tracker, content, turnIndex, slotGroup, callID, toolName, target, compression.CommandTarget{})
+}
+
+func recordProtectedToolContentToTrackerWithTargets(tracker *proxyToolResultTracker, content any, turnIndex, slotGroup int, callID, toolName string, fileTarget compression.FileReadTarget, cmdTarget compression.CommandTarget) {
 	if tracker == nil {
 		return
 	}
 	switch c := content.(type) {
 	case string:
-		tracker.recordWithTarget(c, turnIndex, slotGroup, callID, toolName, "", -1, target)
+		tracker.recordWithTargets(c, turnIndex, slotGroup, callID, toolName, "", -1, fileTarget, cmdTarget)
 	case []any:
 		for _, part := range c {
 			if partMap, ok := part.(map[string]any); ok {
 				pt, _ := partMap["type"].(string)
 				if pt == "text" || pt == "input_text" {
 					if txt, ok := partMap["text"].(string); ok {
-						tracker.recordWithTarget(txt, turnIndex, slotGroup, callID, toolName, "", -1, target)
+						tracker.recordWithTargets(txt, turnIndex, slotGroup, callID, toolName, "", -1, fileTarget, cmdTarget)
 					}
 				} else if pt == "" {
 					for _, k := range []string{"stdout", "stderr"} {
 						if txt, ok := partMap[k].(string); ok {
-							tracker.recordWithTarget(txt, turnIndex, slotGroup, callID, toolName, "", -1, target)
+							tracker.recordWithTargets(txt, turnIndex, slotGroup, callID, toolName, "", -1, fileTarget, cmdTarget)
 						}
 					}
 				}
@@ -1579,6 +2006,10 @@ func appendProxyToolResultBlockWithEpochContext(ctx context.Context, blocks *[]p
 }
 
 func appendProxyToolResultBlockWithEpochAndTargetContext(ctx context.Context, blocks *[]proxyTextBlock, tracker *proxyToolResultTracker, text, encoding, distillMode string, epoch int, skipLocalCompress bool, turnIndex, slotGroup int, callID, toolName string, target compression.FileReadTarget, apply func(string), estOrig, estComp *int) {
+	appendProxyToolResultBlockWithEpochAndTargetsContext(ctx, blocks, tracker, text, encoding, distillMode, epoch, skipLocalCompress, turnIndex, slotGroup, callID, toolName, target, compression.CommandTarget{}, apply, estOrig, estComp)
+}
+
+func appendProxyToolResultBlockWithEpochAndTargetsContext(ctx context.Context, blocks *[]proxyTextBlock, tracker *proxyToolResultTracker, text, encoding, distillMode string, epoch int, skipLocalCompress bool, turnIndex, slotGroup int, callID, toolName string, fileTarget compression.FileReadTarget, cmdTarget compression.CommandTarget, apply func(string), estOrig, estComp *int) {
 	blockIdx := -1
 	if len(*blocks) < maxProxyCollectedBlocks && hasAtLeastRunes(strings.TrimSpace(text), minToolResultCompressRunes) {
 		blockIdx = len(*blocks)
@@ -1589,14 +2020,14 @@ func appendProxyToolResultBlockWithEpochAndTargetContext(ctx context.Context, bl
 			localOnly:         true,
 			distillMode:       distillMode,
 			skipLocalCompress: skipLocalCompress,
-			fileTargetPath:    target.Path,
+			fileTargetPath:    fileTarget.Path,
 		})
 	} else {
 		t := countProxyTokensContext(ctx, text, encoding)
 		*estOrig += t
 		*estComp += t
 	}
-	tracker.recordWithEpochAndTarget(text, turnIndex, slotGroup, callID, toolName, distillMode, epoch, blockIdx, target)
+	tracker.recordWithEpochAndTargets(text, turnIndex, slotGroup, callID, toolName, distillMode, epoch, blockIdx, fileTarget, cmdTarget)
 }
 
 // appendProxyTextBlock 只把够长的文本加入编译队列；短文本按原文计入统计。

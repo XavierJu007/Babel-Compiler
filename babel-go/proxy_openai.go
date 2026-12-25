@@ -330,6 +330,7 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 			toolTracker := newProxyToolResultTrackerWithMode(opts.compressToolResults && !cacheKeyProtected, opts.toolResultDistill)
 			callNames := make(map[string]string)
 			fileTargets := newToolCallFileTargetIndex()
+			cmdTargets := newToolCallCommandTargetIndex()
 			slotGroup := 0
 			var distillableToolEpochs map[int]int
 			if !cacheKeyProtected {
@@ -355,6 +356,7 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 											callNames[id] = fnName
 										}
 										fileTargets.recordCall(id, fnName, fnMap["arguments"])
+										cmdTargets.recordCall(id, fnName, fnMap["arguments"])
 										accumulateRawJSONValueTokensWithContext(opts.ctx, fnName, opts.tokenEncoding, estOrig, estComp)
 									}
 									accumulateRawJSONValueTokensWithContext(opts.ctx, fnMap["arguments"], opts.tokenEncoding, estOrig, estComp)
@@ -365,6 +367,7 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 					if legacyCall, ok := msgMap["function_call"].(map[string]any); ok {
 						if fnName, _ := legacyCall["name"].(string); fnName != "" {
 							fileTargets.recordCall("", fnName, legacyCall["arguments"])
+							cmdTargets.recordCall("", fnName, legacyCall["arguments"])
 						}
 						accumulateRawJSONValueTokensWithContext(opts.ctx, legacyCall["name"], opts.tokenEncoding, estOrig, estComp)
 						accumulateRawJSONValueTokensWithContext(opts.ctx, legacyCall["arguments"], opts.tokenEncoding, estOrig, estComp)
@@ -379,6 +382,7 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 						callID, _ := msgMap["tool_call_id"].(string)
 						toolName := callNames[callID]
 						fileTarget := fileTargets.lookup(callID, toolName)
+						cmdTarget := cmdTargets.lookup(callID, toolName)
 						turnNum := toolTurnNums[i]
 						if opts.compressToolResults && !cacheKeyProtected && i > lastCachedMsgIdx && !protectedToolTurns[i] {
 							epoch := distillableToolEpochs[i]
@@ -391,7 +395,7 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 							case string:
 								target := msgMap
 								prevLen := len(*blocks)
-								appendProxyToolResultBlockWithEpochAndTargetContext(opts.ctx, blocks, toolTracker, tc, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, fileTarget, func(v string) { target["content"] = v }, estOrig, estComp)
+								appendProxyToolResultBlockWithEpochAndTargetsContext(opts.ctx, blocks, toolTracker, tc, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, fileTarget, cmdTarget, func(v string) { target["content"] = v }, estOrig, estComp)
 								setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("messages"), jsonIdxStep(i), jsonKeyStep("content"))
 							case []any:
 								for subIdx, part := range tc {
@@ -401,13 +405,13 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 											tok := countProxyTokensContext(opts.ctx, t, opts.tokenEncoding)
 											*estOrig += tok
 											*estComp += tok
-											toolTracker.recordWithTarget(t, turnNum, slotGroup, callID, toolName, "", -1, fileTarget)
+											toolTracker.recordWithTargets(t, turnNum, slotGroup, callID, toolName, "", -1, fileTarget, cmdTarget)
 											continue
 										}
 										if txt, ok := partMap["text"].(string); ok {
 											target := partMap
 											prevLen := len(*blocks)
-											appendProxyToolResultBlockWithEpochAndTargetContext(opts.ctx, blocks, toolTracker, txt, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, fileTarget, func(v string) { target["text"] = v }, estOrig, estComp)
+											appendProxyToolResultBlockWithEpochAndTargetsContext(opts.ctx, blocks, toolTracker, txt, opts.tokenEncoding, distillMode, epoch, skipLocal, turnNum, slotGroup, callID, toolName, fileTarget, cmdTarget, func(v string) { target["text"] = v }, estOrig, estComp)
 											setLastBlockJSONPath(blocks, prevLen, jsonKeyStep("messages"), jsonIdxStep(i), jsonKeyStep("content"), jsonIdxStep(subIdx), jsonKeyStep("text"))
 										}
 									}
@@ -416,7 +420,7 @@ var openAIProxyAdapter = proxyProtocolAdapter{
 							continue
 						}
 						accumulateRawContentTokensWithContext(opts.ctx, msgMap["content"], opts.tokenEncoding, estOrig, estComp)
-						recordProtectedToolContentToTrackerWithTarget(toolTracker, msgMap["content"], turnNum, slotGroup, callID, toolName, fileTarget)
+						recordProtectedToolContentToTrackerWithTargets(toolTracker, msgMap["content"], turnNum, slotGroup, callID, toolName, fileTarget, cmdTarget)
 						continue
 					}
 					accumulateRawContentTokensWithContext(opts.ctx, msgMap["content"], opts.tokenEncoding, estOrig, estComp)
