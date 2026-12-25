@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -31,14 +33,14 @@ func TestProxyReplayOfflineAndSchemaValidation(t *testing.T) {
 	if summary["operation"] != "offline_proxy_replay_structure_check" {
 		t.Fatalf("unexpected operation: %v", summary["operation"])
 	}
-	if sessions, ok := integer(summary["sessions"]); !ok || sessions != 16 {
-		t.Fatalf("expected 16 sessions, got %v", summary["sessions"])
+	if sessions, ok := integer(summary["sessions"]); !ok || sessions != 18 {
+		t.Fatalf("expected 18 sessions, got %v", summary["sessions"])
 	}
-	if turns, ok := integer(summary["total_turns"]); !ok || turns != 100 {
-		t.Fatalf("expected 100 turns, got %v", summary["total_turns"])
+	if turns, ok := integer(summary["total_turns"]); !ok || turns != 116 {
+		t.Fatalf("expected 116 turns, got %v", summary["total_turns"])
 	}
 	protos := object(summary["protocols"])
-	for proto, want := range map[string]int64{"openai": 6, "responses": 4, "anthropic": 4, "gemini": 2} {
+	for proto, want := range map[string]int64{"openai": 6, "responses": 5, "anthropic": 5, "gemini": 2} {
 		if got, ok := integer(protos[proto]); !ok || got != want {
 			t.Fatalf("protocols[%q]=%v; want %d", proto, protos[proto], want)
 		}
@@ -3125,5 +3127,442 @@ func TestRealBinaryV27CodingAgentPainPointsReplay(t *testing.T) {
 		}
 		t.Logf("long_context_t12_direct: status=%s orig_tokens=%d saved_tokens=%s adaptive_hdr=%q",
 			resp.Header.Get("X-Babel-Status"), reqOrigTok, resp.Header.Get("X-Babel-Saved-Tokens"), resp.Header.Get("X-Babel-Adaptive-Budget"))
+	}
+}
+
+func stripClaudeLineNumberGutter(src string) string {
+	lines := strings.Split(src, "\n")
+	out := make([]string, len(lines))
+	for i, ln := range lines {
+		if idx := strings.Index(ln, "→"); idx >= 0 {
+			out[i] = ln[idx+len("→"):]
+		} else {
+			out[i] = ln
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func TestV31CodingAgentReplaySessionFixtures(t *testing.T) {
+	sessions, _, err := LoadProxySessions("")
+	if err != nil {
+		t.Fatalf("LoadProxySessions: %v", err)
+	}
+	byID := make(map[string]Record, len(sessions))
+	for _, s := range sessions {
+		byID[textValue(s["id"])] = s
+	}
+
+	const (
+		astDistillID  = "go-ts-ast-code-distill-cycle"
+		repeatedCmdID = "repeated-test-git-grep-cycle"
+	)
+
+	assertMonotonic := func(t *testing.T, sid, listKey string) []Record {
+		t.Helper()
+		s, ok := byID[sid]
+		if !ok {
+			t.Fatalf("missing session %q", sid)
+		}
+		rawTurns := array(s["turns"])
+		turns := make([]Record, 0, len(rawTurns))
+		var prevList []any
+		for i, rt := range rawTurns {
+			tm := object(rt)
+			payload := object(tm["payload"])
+			curList := array(payload[listKey])
+			if len(curList) == 0 {
+				t.Fatalf("%s turn %d missing %s", sid, i+1, listKey)
+			}
+			if i > 0 {
+				if len(curList) <= len(prevList) {
+					t.Fatalf("%s turn %d %s did not grow (%d <= %d)", sid, i+1, listKey, len(curList), len(prevList))
+				}
+				for j := range prevList {
+					hPrev, _ := canonicalSHA256(prevList[j])
+					hCur, _ := canonicalSHA256(curList[j])
+					if hPrev == "" || hPrev != hCur {
+						t.Fatalf("%s turn %d mutated prior %s[%d]", sid, i+1, listKey, j)
+					}
+				}
+			}
+			prevList = curList
+			turns = append(turns, tm)
+		}
+		return turns
+	}
+
+	// 1. go-ts-ast-code-distill-cycle: anthropic, 8 turns, epoch distill, cache_control on system[0],
+	//    140-line syntactically valid Go engine.go + 130-line TypeScript session.ts.
+	{
+		s := byID[astDistillID]
+		if textValue(s["protocol"]) != "anthropic" || textValue(s["tool_result_distill"]) != "epoch" {
+			t.Fatalf("%s protocol=%q distill=%q; want anthropic/epoch", astDistillID, textValue(s["protocol"]), textValue(s["tool_result_distill"]))
+		}
+		turns := assertMonotonic(t, astDistillID, "messages")
+		if len(turns) != 8 {
+			t.Fatalf("%s turns=%d; want 8", astDistillID, len(turns))
+		}
+		for i, tm := range turns {
+			wantStable := i > 0
+			if got, _ := tm["expect_cache_prefix_stable"].(bool); got != wantStable {
+				t.Fatalf("%s turn %d expect_cache_prefix_stable=%v; want %v", astDistillID, i+1, got, wantStable)
+			}
+			sys := array(object(tm["payload"])["system"])
+			if len(sys) == 0 || !mapHasCacheControl(object(sys[0])) {
+				t.Fatalf("%s turn %d missing cache_control on system[0]", astDistillID, i+1)
+			}
+		}
+
+		lastMsgs := array(object(turns[7]["payload"])["messages"])
+		findAnthropicToolResult := func(callID string) string {
+			for _, m := range lastMsgs {
+				for _, part := range array(object(m)["content"]) {
+					pm := object(part)
+					if textValue(pm["type"]) == "tool_result" && textValue(pm["tool_use_id"]) == callID {
+						return textValue(pm["content"])
+					}
+				}
+			}
+			return ""
+		}
+
+		goGuttered := findAnthropicToolResult("toolu_ast_read_go_1")
+		goLines := strings.Split(goGuttered, "\n")
+		if len(goLines) != 140 || !strings.Contains(goGuttered, "   1→package router") {
+			t.Fatalf("%s toolu_ast_read_go_1 expected 140 guttered Go lines, got %d", astDistillID, len(goLines))
+		}
+		goClean := stripClaudeLineNumberGutter(goGuttered)
+		fset := token.NewFileSet()
+		if _, parseErr := parser.ParseFile(fset, "internal/router/engine.go", goClean, parser.ParseComments); parseErr != nil {
+			t.Fatalf("%s Go fixture failed go/parser.ParseFile: %v", astDistillID, parseErr)
+		}
+		for _, wantSym := range []string{"type TargetHealth interface", "type RouteSelector interface", "type UpstreamNode struct", "type RoutePolicy struct", "type Engine struct", "func NewEngine(", "func (e *Engine) SelectTarget(", "func (e *Engine) DrainUnhealthy("} {
+			if !strings.Contains(goClean, wantSym) {
+				t.Fatalf("%s Go fixture missing expected symbol %q", astDistillID, wantSym)
+			}
+		}
+
+		tsGuttered := findAnthropicToolResult("toolu_ast_read_ts_2")
+		tsLines := strings.Split(tsGuttered, "\n")
+		if len(tsLines) != 130 || !strings.Contains(tsGuttered, "   1→import ") {
+			t.Fatalf("%s toolu_ast_read_ts_2 expected 130 guttered TS lines, got %d", astDistillID, len(tsLines))
+		}
+		tsClean := stripClaudeLineNumberGutter(tsGuttered)
+		for _, wantSym := range []string{"export interface SessionTokenState", "export interface SessionMetricsSnapshot", "export class SessionStore", "export function parseExpiryHeader(", "export function normalizeSessionScope(", "export function createDefaultSessionStore("} {
+			if !strings.Contains(tsClean, wantSym) {
+				t.Fatalf("%s TS fixture missing expected symbol %q", astDistillID, wantSym)
+			}
+		}
+	}
+
+	// 2. repeated-test-git-grep-cycle: responses, 8 turns, aggressive distill,
+	//    go test 3x (fail->fail->pass), git status 3x, git diff 2x, rg 2x.
+	{
+		s := byID[repeatedCmdID]
+		if textValue(s["protocol"]) != "responses" || textValue(s["tool_result_distill"]) != "aggressive" {
+			t.Fatalf("%s protocol=%q distill=%q; want responses/aggressive", repeatedCmdID, textValue(s["protocol"]), textValue(s["tool_result_distill"]))
+		}
+		turns := assertMonotonic(t, repeatedCmdID, "input")
+		if len(turns) != 8 {
+			t.Fatalf("%s turns=%d; want 8", repeatedCmdID, len(turns))
+		}
+		lastInput := array(object(turns[7]["payload"])["input"])
+		cmdCounts := map[string]int{}
+		callOutputs := map[string]string{}
+		reasoningCount := 0
+		for _, item := range lastInput {
+			im := object(item)
+			switch textValue(im["type"]) {
+			case "reasoning":
+				if textValue(im["encrypted_content"]) != "" {
+					reasoningCount++
+				}
+			case "local_shell_call":
+				action := object(im["action"])
+				var parts []string
+				for _, arg := range array(action["command"]) {
+					parts = append(parts, textValue(arg))
+				}
+				cmdCounts[strings.Join(parts, " ")]++
+			case "local_shell_call_output":
+				callOutputs[textValue(im["call_id"])] = textValue(im["output"])
+			}
+		}
+		if reasoningCount != 8 {
+			t.Fatalf("%s expected 8 encrypted reasoning items, got %d", repeatedCmdID, reasoningCount)
+		}
+		wantCmdCounts := map[string]int{
+			"go test ./babel-go/...":       3,
+			"git status":                   3,
+			"git diff babel-go/proxy.go":   2,
+			"rg resolveUpstream babel-go/": 2,
+		}
+		for cmd, want := range wantCmdCounts {
+			if cmdCounts[cmd] != want {
+				t.Fatalf("%s command %q count=%d; want %d (all=%v)", repeatedCmdID, cmd, cmdCounts[cmd], want, cmdCounts)
+			}
+		}
+		if !strings.Contains(callOutputs["call_rtg_test_1"], "--- FAIL: TestProxyUpstreamRouteFailover") ||
+			!strings.Contains(callOutputs["call_rtg_test_2"], "--- FAIL: TestProxyUpstreamRouteFailover") ||
+			!strings.Contains(callOutputs["call_rtg_test_3"], "--- PASS: TestProxyUpstreamRouteFailover") ||
+			strings.Contains(callOutputs["call_rtg_test_3"], "--- FAIL:") {
+			t.Fatalf("%s go test progression must be fail -> fail -> pass", repeatedCmdID)
+		}
+	}
+}
+
+func TestRealBinaryV31CodingAgentReplayBaseline(t *testing.T) {
+	root := t.TempDir()
+	compilerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, maxResponseBytes))
+		body, _ := DecodeRecord(raw)
+		msgs := array(body["messages"])
+		answer := "ok"
+		if len(msgs) >= 2 {
+			sysMsg := textValue(object(msgs[0])["content"])
+			if strings.Contains(sysMsg, "语义对照审阅器") {
+				answer = `{"pass":true,"missing":[]}`
+			} else {
+				inRec, err := DecodeRecord([]byte(textValue(object(msgs[1])["content"])))
+				if err == nil {
+					answer = compactMockCompilerText(textValue(inRec["original"]))
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(Record{
+			"choices": []Record{{"finish_reason": "stop", "message": Record{"content": answer}}},
+			"usage":   Record{"prompt_tokens": 90, "completion_tokens": 30},
+		})
+	}))
+	defer compilerSrv.Close()
+
+	profiles := Record{
+		"v31ab": Record{
+			"base_url":                   compilerSrv.URL,
+			"api_key":                    "sk-v31ab-mock-compiler",
+			"model":                      "mock-flash",
+			"token_encoding":             "o200k_base",
+			"strategy_preset":            "balanced",
+			"compiler_input_usd_per_1m":  0.25,
+			"compiler_output_usd_per_1m": 1.0,
+			"consumer_input_usd_per_1m":  3.0,
+			"cache_read_discount":        0.9,
+		},
+	}
+	endpoint := startBabelServerProcess(t, root, profiles, "v31ab")
+
+	const (
+		astDistillID  = "go-ts-ast-code-distill-cycle"
+		repeatedCmdID = "repeated-test-git-grep-cycle"
+	)
+
+	allSessions, _, err := LoadProxySessions("")
+	if err != nil {
+		t.Fatalf("LoadProxySessions: %v", err)
+	}
+	origTurnPayload := make(map[string]Record)
+	for _, s := range allSessions {
+		sid := textValue(s["id"])
+		if sid != astDistillID && sid != repeatedCmdID {
+			continue
+		}
+		for _, rt := range array(s["turns"]) {
+			tm := object(rt)
+			tn, _ := integer(tm["turn"])
+			origTurnPayload[fmt.Sprintf("%s\x00%d", sid, tn)] = object(tm["payload"])
+		}
+	}
+	if len(origTurnPayload) != 16 {
+		t.Fatalf("expected 16 turns across 2 v3.1 sessions, got %d", len(origTurnPayload))
+	}
+
+	// 1. Replay both v3.1 sessions against --mock-upstream and log exact baseline metrics.
+	mockOutPath := filepath.Join(root, "v31-mock-replay.jsonl")
+	var stdout, stderr bytes.Buffer
+	code := RunCLI([]string{
+		"proxy-replay", "--live", "--mock-upstream",
+		"--endpoint", endpoint,
+		"--session-id", astDistillID,
+		"--session-id", repeatedCmdID,
+		"--max-requests", "25",
+		"--consumer-input-price", "3.0",
+		"--cache-read-discount", "0.9",
+		"--output", mockOutPath,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("v3.1 2-session --mock-upstream replay failed code=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+	summary, err := DecodeRecord(bytes.TrimSpace(stdout.Bytes()))
+	if err != nil {
+		t.Fatalf("decode v3.1 replay summary: %v\n%s", err, stdout.String())
+	}
+	t.Logf("v31_baseline_summary: %s", strings.TrimSpace(stdout.String()))
+
+	if v, _ := integer(summary["error_turns"]); v != 0 {
+		t.Fatalf("expected 0 error_turns, got %v", summary["error_turns"])
+	}
+	if v, _ := integer(summary["sessions"]); v != 2 {
+		t.Fatalf("expected 2 sessions, got %v", summary["sessions"])
+	}
+	if v, _ := integer(summary["total_turns"]); v != 16 {
+		t.Fatalf("expected 16 turns, got %v", summary["total_turns"])
+	}
+	if v, _ := integer(summary["cache_prefix_violations"]); v != 0 {
+		t.Fatalf("expected 0 cache_prefix_violations, got %v", summary["cache_prefix_violations"])
+	}
+	if v, _ := integer(summary["cache_prefix_checks"]); v != 8 {
+		t.Fatalf("expected 8 cache_prefix_checks on %s, got %v", astDistillID, summary["cache_prefix_checks"])
+	}
+
+	rawMockLog, err := os.ReadFile(mockOutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionSaved := map[string]int64{}
+	sessionOrig := map[string]int64{}
+	sessionRawBytes := map[string]int64{}
+	sessionFwdBytes := map[string]int64{}
+	for _, line := range bytes.Split(bytes.TrimSpace(rawMockLog), []byte("\n")) {
+		rec, decErr := DecodeRecord(line)
+		if decErr != nil {
+			t.Fatal(decErr)
+		}
+		if textValue(rec["record_type"]) != "observation" {
+			continue
+		}
+		sid := textValue(rec["session_id"])
+		saved, _ := integer(rec["header_saved_tokens"])
+		orig, _ := integer(rec["header_orig_tokens"])
+		rawB, _ := integer(rec["raw_bytes"])
+		fwdB, _ := integer(rec["forwarded_bytes"])
+		if saved < 0 {
+			t.Fatalf("%s turn %v reported negative saved tokens: %d", sid, rec["turn"], saved)
+		}
+		if fwdB > rawB {
+			t.Fatalf("%s turn %v expanded payload bytes: raw=%d forwarded=%d", sid, rec["turn"], rawB, fwdB)
+		}
+		sessionSaved[sid] += saved
+		sessionOrig[sid] += orig
+		sessionRawBytes[sid] += rawB
+		sessionFwdBytes[sid] += fwdB
+	}
+	for _, sid := range []string{astDistillID, repeatedCmdID} {
+		byteSavedPct := 0.0
+		if sessionRawBytes[sid] > 0 {
+			byteSavedPct = float64(sessionRawBytes[sid]-sessionFwdBytes[sid]) / float64(sessionRawBytes[sid]) * 100
+		}
+		t.Logf("v31_session_metrics sid=%s saved_tok=%d orig_tok=%d raw_bytes=%d fwd_bytes=%d byte_saved_pct=%.2f%%",
+			sid, sessionSaved[sid], sessionOrig[sid], sessionRawBytes[sid], sessionFwdBytes[sid], byteSavedPct)
+	}
+
+	// 2. Capture forwarded upstream payloads to assert strict wire invariants.
+	var (
+		capMu       sync.Mutex
+		capPayloads = make(map[string][]byte)
+	)
+	captureSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 8*1024*1024))
+		sid := r.Header.Get("X-Replay-Session")
+		turn := r.Header.Get("X-Replay-Turn")
+		capMu.Lock()
+		if sid != "" && turn != "" {
+			capPayloads[sid+"\x00"+turn] = raw
+		}
+		capMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/messages") {
+			_, _ = io.WriteString(w, `{"id":"msg_v31_cap","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":80,"output_tokens":8}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"id":"resp_v31_cap","object":"response","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":80,"output_tokens":8}}`)
+	}))
+	defer captureSrv.Close()
+
+	capOutPath := filepath.Join(root, "v31-capture-replay.jsonl")
+	stdout.Reset()
+	stderr.Reset()
+	code = RunCLI([]string{
+		"proxy-replay", "--live",
+		"--upstream", captureSrv.URL,
+		"--endpoint", endpoint,
+		"--session-id", astDistillID,
+		"--session-id", repeatedCmdID,
+		"--max-requests", "25",
+		"--output", capOutPath,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("v3.1 capture replay failed code=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+
+	getCaptured := func(sid string, turn int) ([]byte, Record) {
+		t.Helper()
+		key := fmt.Sprintf("%s\x00%d", sid, turn)
+		capMu.Lock()
+		raw, ok := capPayloads[key]
+		capMu.Unlock()
+		if !ok {
+			t.Fatalf("missing captured upstream payload for %s turn %d", sid, turn)
+		}
+		doc, decErr := DecodeRecord(raw)
+		if decErr != nil {
+			t.Fatalf("decode captured %s turn %d: %v", sid, turn, decErr)
+		}
+		return raw, doc
+	}
+	assertCanonicalEqual := func(label string, got, want any) {
+		t.Helper()
+		gh, _ := canonicalSHA256(got)
+		wh, _ := canonicalSHA256(want)
+		if gh == "" || gh != wh {
+			gb, _ := json.Marshal(got)
+			wb, _ := json.Marshal(want)
+			t.Fatalf("%s mismatch:\ngot =%s\nwant=%s", label, gb, wb)
+		}
+	}
+
+	// Verify Anthropic system/tools cache_control prefix immutability across all 8 turns & recent turn verbatim.
+	for turn := 1; turn <= 8; turn++ {
+		_, gotDoc := getCaptured(astDistillID, turn)
+		origDoc := origTurnPayload[fmt.Sprintf("%s\x00%d", astDistillID, turn)]
+		assertCanonicalEqual(fmt.Sprintf("%s T%d tools prefix", astDistillID, turn), gotDoc["tools"], origDoc["tools"])
+		assertCanonicalEqual(fmt.Sprintf("%s T%d system prefix", astDistillID, turn), gotDoc["system"], origDoc["system"])
+	}
+	_, astT8 := getCaptured(astDistillID, 8)
+	origAstT8 := origTurnPayload[astDistillID+"\x008"]
+	gotAstMsgs := array(astT8["messages"])
+	origAstMsgs := array(origAstT8["messages"])
+	if len(gotAstMsgs) != len(origAstMsgs) {
+		t.Fatalf("%s T8 message count=%d; want %d", astDistillID, len(gotAstMsgs), len(origAstMsgs))
+	}
+	assertCanonicalEqual(astDistillID+" T8 recent toolu_ast_bash_7", gotAstMsgs[len(gotAstMsgs)-3], origAstMsgs[len(origAstMsgs)-3])
+	assertCanonicalEqual(astDistillID+" T8 final user question", gotAstMsgs[len(gotAstMsgs)-1], origAstMsgs[len(origAstMsgs)-1])
+
+	// Verify Responses encrypted_content preservation, strict required:[], and latest git status / go test verbatim.
+	cmdT8Raw, cmdT8 := getCaptured(repeatedCmdID, 8)
+	origCmdT8 := origTurnPayload[repeatedCmdID+"\x008"]
+	const wantEnc = "gAAAAABv31RepeatedCmdCycleEncryptedReasoningOpaque=="
+	if gotCount := strings.Count(string(cmdT8Raw), wantEnc); gotCount != 8 {
+		t.Fatalf("%s T8 reasoning.encrypted_content count=%d; want 8", repeatedCmdID, gotCount)
+	}
+	healthParams := object(object(array(cmdT8["tools"])[1])["parameters"])
+	if reqs, ok := healthParams["required"].([]any); !ok || len(reqs) != 0 {
+		t.Fatalf("%s T8 strict:true tool lost required:[]: %#v", repeatedCmdID, healthParams)
+	}
+	findRespOutput := func(doc Record, callID string) string {
+		for _, item := range array(doc["input"]) {
+			im := object(item)
+			if textValue(im["call_id"]) == callID && strings.HasSuffix(textValue(im["type"]), "_output") {
+				return textValue(im["output"])
+			}
+		}
+		return ""
+	}
+	if got, orig := findRespOutput(cmdT8, "call_rtg_status_3"), findRespOutput(origCmdT8, "call_rtg_status_3"); got != orig {
+		t.Fatalf("%s T8 latest git status call_rtg_status_3 was mutated", repeatedCmdID)
+	}
+	if got := findRespOutput(cmdT8, "call_rtg_test_3"); !strings.Contains(got, "--- PASS: TestProxyUpstreamRouteFailover") {
+		t.Fatalf("%s T8 latest go test call_rtg_test_3 lost PASS summary", repeatedCmdID)
 	}
 }
