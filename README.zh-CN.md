@@ -99,11 +99,11 @@ go build -o bin/babel ./babel-go
 | Gemini CLI | `babel wrap -- gemini`，或 `GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8080` |
 | Cline / Cherry Studio | Base URL 填 `http://127.0.0.1:8080/v1`（Anthropic 协议填 `http://127.0.0.1:8080`） |
 
-- `babel wrap` 会自动复用健康运行的 `127.0.0.1:8080`（自定义端口加 `-serve <host:port>`）、为环回注入 `NO_PROXY` 并正确转发非 TTY `SIGINT`。Cursor 的自定义 Base URL 经由云端发起，无法直连 `127.0.0.1`。
+- `babel wrap` 会自动复用健康运行的 `127.0.0.1:8080`（自定义端口加 `-serve <host:port>`；传 `--preset <local_only|instant|balanced>` 或 `--tool-result-distill <off|epoch|aggressive>` 时自动拉起隔离临时代理执行会话级覆盖）、为环回注入 `NO_PROXY` 并正确转发非 TTY `SIGINT`。Cursor 的自定义 Base URL 经由云端发起，无法直连 `127.0.0.1`。
 - 零成本编译模型：本地 Ollama（`http://127.0.0.1:11434/v1/chat/completions`，Key `ollama`，模型 `qwen2.5:7b`），或按需选择策略预设（`local_only` / `instant` / `balanced` / `custom`）——`local_only` 严格无损零 LLM 压缩，`instant` 以 `250ms` 预算走缓存/本地快路径并后台异步预热。可在「透明代理」使用 **Dry-Run 实验**（`-dry-run` 或 `POST /api/dry-run/lab`）只测算不改写——`stop` 结束实验并进入 `passthrough` 纯透传，`enable_compression` 才切换为 `active` 实时压缩。
-- 用 `babel doctor -json`（自定义端口加 `-serve <host:port>`）一键体检（先校验本机 HMAC 实例证明再探测 `/api/*` 鉴权），或使用控制台 3 步引导验证条（Guided Verification Stepper）与 3 项解耦测试（`/api/test/upstream`、`/api/test/compiler`、`/api/test/proxy`）。控制台「透明代理」提供键盘导航实时列表（`↑`/`↓`/`Enter`）、实时遥测响应式 3D 晶格、带瀑布时间线（Waterfall Timeline）与角色 Token 缩减分布条（Token-Role Delta Bar）及「在编译台模拟策略」的 Request Inspector，以及独立的 Session/Ledger 统计口径；「提示词编译台」支持双策略并行对比（Policy Compare）；「历史记录」（`GET/DELETE /api/history`）跨重启持久化 30 天脱敏审计；「节省看板」与成本账本（`GET /api/ledger`）分别呈现实际代理节省、编译台文本缩减、Dry-Run 潜在节省与净美元 ROI，并支持账本 CSV/JSON 导出、分项下钻至历史记录与鉴权隔离弱 ETag `304` 轮询。
+- 用 `babel doctor -json`（自定义端口加 `-serve <host:port>`）一键体检（先校验本机 HMAC 实例证明再探测 `/api/*` 鉴权），或使用控制台 3 步引导验证条（Guided Verification Stepper）与 3 项解耦测试（`/api/test/upstream`、`/api/test/compiler`、`/api/test/proxy`）。控制台「透明代理」提供键盘导航实时列表（`↑`/`↓`/`Enter`）、实时遥测响应式 3D 晶格、带瀑布时间线（Waterfall Timeline）与角色 Token 缩减分布条（Token-Role Delta Bar）及「在编译台模拟策略」的 Request Inspector，以及独立的 Session/Ledger 统计口径；「提示词编译台」支持双策略并行对比（Policy Compare）；「历史记录」（`GET/DELETE /api/history`）跨重启持久化 30 天脱敏审计；「节省看板」与成本账本（`GET /api/ledger`，命令行 `babel ledger` / `babel stats`）分别呈现实际代理节省、编译台文本缩减、Dry-Run 潜在节省与净美元 ROI，并支持账本 CSV/JSON 导出、分项下钻至历史记录与鉴权隔离弱 ETag `304` 轮询。
 
-首次请求常原文透传并在后台编译，重复出现后开始压缩。即使不配编译模型，`<1ms` 确定性本地压实、跨轮重复引用去重、`$defs`/`definitions` Schema 垃圾回收与 OpenAPI 噪声剪枝，以及嵌套 OpenAI/Gemini `cache_control` 前缀保护都会自动瘦身工具定义与历史 `tool_result`（`local_only` / `tool_result_distill=off` 严格保持无损）；若启用确定性结构化蒸馏（`epoch` / `aggressive`），则会优先保留首尾与异常诊断并折叠重复或冗长片段（grep/rg、Rust/Clippy/Cargo doctest、ESLint/`tsc` 深层类型树、Gradle/Maven、pytest/go test/cargo test/jest/vitest、`git diff`、`kubectl describe`/K8s YAML、`gh`/`curl` HTTP 转储、Vite/Next/Rollup 构建资源表、Python/JS/Go 栈帧、JSON 数组与 NDJSON、Markdown 与列对齐表格）。
+首次请求常原文透传并在后台编译，重复出现后开始压缩。即使不配编译模型，`<1ms` 确定性本地压实、跨轮代码块与 `<system-reminder>`/`<environment_context>` XML 标签去重、`$defs`/`definitions` Schema 垃圾回收、FastMCP/Pydantic 冗余 `"title"` 与 OpenAPI 噪声剪枝（内置 OpenAI `"strict": true` `"required": []` 安全守卫），以及 2025–2026 现代编码代理协议支持——OpenAI Responses（`local_shell_call*`、`shell_call*`、`custom_tool_call*`、`apply_patch_call*`、`mcp_call`、`mcp_list_tools`）、Anthropic 自动缓存与全块记账（`tool_result`、`server_tool_use`、`web_search_tool_result`、`mcp_tool_*`、`document`、`search_result`）及 Gemini `thoughtSignature`/snake_case 保护与 `functionResponse.parts`/嵌套 MCP 压实——都会自动瘦身工具定义与历史工具输出（`local_only` / `tool_result_distill=off` 严格保持无损）；若启用确定性结构化蒸馏（`epoch` / `aggressive`），还会对 JSON 包装的 MCP/Shell 工具输出执行保结构蒸馏（绝不截断破坏 JSON），优先保留首尾与异常诊断并折叠重复或冗长片段（grep/rg、`ruff`/`biome`/`golangci-lint`、Rust/Clippy/ESLint/`tsc`、BuildKit `RUN`、`uv`/Yarn Berry/`bun`/Gradle/Maven、pytest/go/cargo/jest/vitest、`git diff`/`status`/`log`、Terraform `plan` `(known after apply)`、`kubectl`/K8s YAML、`gh`/`curl`、Vite/Next/Rollup、栈帧、JSON/NDJSON 与 Markdown/列对齐表格）。
 
 ## 常用命令
 
@@ -113,13 +113,14 @@ babel serve 127.0.0.1:8080              # 固定端口启动控制台与代理�
 babel serve --lan                       # 局域网 / 无桌面 Linux 服务器监听（自动打印局域网 URL）
 babel install                           # 可逆接入编码代理（含 claude-desktop --mcp 与 --target shell 支持 zsh/bash/fish/pwsh）
 babel status                            # 查看本地守护进程状态、预设与更新提示
+babel ledger --range 24h                # 查看节省 Token 与净美元 ROI（别名 babel stats；支持 --json/--csv、HMAC 探测与离线账本回退）
 babel upgrade                           # 一键自更新到最新版（等价于 babel --update）
-babel wrap -- claude                    # 让命令行客户端单次经由 Babel 运行
+babel wrap -- claude                    # 让命令行客户端单次经由 Babel 运行（支持 --preset 与 --tool-result-distill）
 babel doctor -json                      # 只读体检（HMAC 实例证明 + BABEL_AUTH_TOKEN 探测）
 babel daemon list                       # 查看或停止运行中的本地 Babel 守护进程
 babel -f prompt.md -gate -o out.txt     # 严格校验编译文件
 babel analyze -f prompt.md              # 零 LLM 估算可省空间
-babel mcp -profile deepseek             # stdio MCP 服务（resources/list+read: babel://domains、babel://config/summary；内置 babel_doctor、babel_proxy_ledger、babel_preview_compaction 等工具）
+babel mcp -profile deepseek             # stdio MCP 服务（babel://domains、babel://config/summary；内置 babel_doctor、babel_proxy_ledger、多模态/多轮 babel_preview_compaction 等工具）
 babel completion fish                   # 输出命令补全：bash | zsh | fish | powershell
 ```
 
