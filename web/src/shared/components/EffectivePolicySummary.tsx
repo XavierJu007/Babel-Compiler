@@ -78,8 +78,26 @@ export default function EffectivePolicySummary({
           <span>编译预算：{effectivePolicy.compile_budget || '—'}</span>
           <span>工具蒸馏：{effectivePolicy.tool_result_distill || 'off'}</span>
           <span>代码去重：{effectivePolicy.enable_code_block_dedup === false ? '关' : '开'}</span>
+          {typeof effectivePolicy.slim_tool_descriptions === 'boolean' && (
+            <span>MCP 描述精简：{effectivePolicy.slim_tool_descriptions ? '开' : '关'}</span>
+          )}
+          {typeof effectivePolicy.adaptive_budget_tokens === 'number' && (
+            <span>
+              自适应预算：
+              {effectivePolicy.adaptive_budget_tokens > 0
+                ? `${effectivePolicy.adaptive_budget_tokens.toLocaleString()} tok`
+                : '关闭'}
+            </span>
+          )}
           <span>最小字数：{effectivePolicy.min_runes}</span>
-          <span>缓存前缀保护：{effectivePolicy.skip_cache_control ? '开' : '关'}</span>
+          <span className={effectivePolicy.bypass_prefix_cache_guard ? 'text-[var(--status-warn)]' : undefined}>
+            缓存前缀保护：
+            {effectivePolicy.bypass_prefix_cache_guard
+              ? '已绕过（无缓存中转）'
+              : effectivePolicy.skip_cache_control
+                ? '开'
+                : '关'}
+          </span>
         </div>
       )}
 

@@ -1,4 +1,6 @@
 import type {
+  ABEvalRequest,
+  ABEvalResponse,
   AnalyzeRequest,
   AuditHistoryEntry,
   AuditHistoryResponse,
@@ -443,6 +445,9 @@ export async function fetchCompileStream(
               cache_hit: payload.cache_hit,
               strategy: payload.strategy,
               elapsed_ms: payload.elapsed_ms,
+              adopted_chunks: payload.adopted_chunks,
+              fallback_chunks: payload.fallback_chunks,
+              total_chunks: payload.total_chunks,
               stats: payload.stats,
               validation,
             }
@@ -674,6 +679,15 @@ export const apiClient = {
     signal?: AbortSignal,
   ): Promise<CompileResp> {
     return fetchCompileStream(payload, callbacks, signal);
+  },
+
+  compileABEval(payload: ABEvalRequest, signal?: AbortSignal): Promise<ABEvalResponse> {
+    return fetchJSON<ABEvalResponse>('/api/compile/ab-eval', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
   },
 
   validateCandidate(payload: ValidateRequest, signal?: AbortSignal): Promise<ValidateResponse> {

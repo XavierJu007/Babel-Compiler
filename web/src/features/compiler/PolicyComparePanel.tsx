@@ -516,6 +516,12 @@ export default function PolicyComparePanel({
                 label={RESULT_STRATEGY_LABELS[side.resp.strategy] || side.resp.strategy}
               />
             )}
+            {typeof side?.resp?.total_chunks === 'number' && side.resp.total_chunks > 0 && (
+              <StatusTag
+                tone={(side.resp.fallback_chunks ?? 0) > 0 ? 'warn' : 'ok'}
+                label={`分块 ${side.resp.adopted_chunks ?? 0}/${side.resp.total_chunks}`}
+              />
+            )}
             {vMeta && <StatusTag tone={vMeta.tone} label={vMeta.label} />}
           </div>
           <Button

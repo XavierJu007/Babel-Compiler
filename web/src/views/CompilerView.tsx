@@ -1,1 +1,6 @@
-export { default, type CompilerStrategyOption, type CompilerViewProps } from '../features/compiler/CompilerPage';
+export {
+  default,
+  type CompilerStrategyOption,
+  type CompilerViewProps,
+  type CompilerWorkbenchMode,
+} from '../features/compiler/CompilerPage';

@@ -718,4 +718,125 @@ describe('api/client', () => {
     expect(clean).not.toContain('BEGIN EC PRIVATE KEY');
     expect(clean).not.toContain('MHcCAQEEIsecretKeyData');
   });
+
+  it('posts Milestone 1 A/B fidelity eval to /api/compile/ab-eval and v2.7 policy fields to /api/logs without persisting upstream_api_key', async () => {
+    setBabelAuthToken('tok-m1-auth');
+    localStorage.clear();
+
+    const abResp = {
+      original: 'You must never skip checks.',
+      compiled: 'NEVER skip checks.',
+      orig_tokens: 120,
+      comp_tokens: 64,
+      saved_tokens: 56,
+      saved_pct: 46.7,
+      compile_ms: 215,
+      adopted_chunks: 2,
+      fallback_chunks: 1,
+      total_chunks: 3,
+      validation: {
+        status: 'passed',
+        method: 'llm_compare',
+        summary: 'Semantic constraints preserved',
+        issues: [],
+      },
+      upstream_ran: true,
+      orig_reply: 'All checks retained.',
+      comp_reply: 'All checks retained.',
+      orig_latency_ms: 680,
+      comp_latency_ms: 540,
+      orig_prompt_tokens: 132,
+      comp_prompt_tokens: 74,
+      overlap_score: 0.96,
+      net_usd_delta: 0.00018,
+    };
+
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(abResp), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            status: 'ok',
+            redact_enabled: true,
+            circuit: { state: 'CLOSED' },
+            proxy_speed: {
+              slim_tool_descriptions: true,
+              adaptive_budget_tokens: 64000,
+              bypass_prefix_cache_guard: true,
+            },
+            effective_policy: {
+              slim_tool_descriptions: true,
+              adaptive_budget_tokens: 64000,
+              bypass_prefix_cache_guard: true,
+            },
+            policy_revision: 9,
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        ),
+      );
+
+    const controller = new AbortController();
+    const evalResult = await apiClient.compileABEval(
+      {
+        text: 'You must never skip checks.',
+        domain: 'code',
+        profile: 'main',
+        question: 'Summarize forbidden rules.',
+        upstream_protocol: 'anthropic',
+        upstream_url: 'https://api.anthropic.com',
+        upstream_model: 'claude-sonnet-4',
+        upstream_api_key: 'sk-ant-ephemeral-secret',
+        run_upstream: true,
+      },
+      controller.signal,
+    );
+
+    expect(evalResult).toEqual(abResp);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/compile/ab-eval');
+    const evalInit = fetchMock.mock.calls[0]?.[1];
+    expect(evalInit?.method).toBe('POST');
+    expect(evalInit?.signal).toBe(controller.signal);
+    expect((evalInit?.headers as Record<string, string>)['Content-Type']).toBe('application/json');
+    expect((evalInit?.headers as Record<string, string>)['X-Babel-Auth-Token']).toBe('tok-m1-auth');
+    expect(JSON.parse(String(evalInit?.body))).toMatchObject({
+      text: 'You must never skip checks.',
+      domain: 'code',
+      upstream_protocol: 'anthropic',
+      upstream_api_key: 'sk-ant-ephemeral-secret',
+      run_upstream: true,
+    });
+
+    // upstream_api_key must NEVER be persisted to browser storage
+    expect(localStorage.length).toBe(0);
+    expect(sessionStorage.getItem(AUTH_TOKEN_STORAGE_KEY)).toBe('tok-m1-auth');
+    expect(JSON.stringify(sessionStorage)).not.toContain('sk-ant-ephemeral-secret');
+
+    const policyRes = await apiClient.postLogAction({
+      action: 'update_policy',
+      slim_tool_descriptions: true,
+      adaptive_budget_tokens: 64000,
+      bypass_prefix_cache_guard: true,
+      expected_policy_revision: 8,
+    });
+    expect(policyRes.effective_policy?.slim_tool_descriptions).toBe(true);
+    expect(policyRes.effective_policy?.adaptive_budget_tokens).toBe(64000);
+    expect(policyRes.effective_policy?.bypass_prefix_cache_guard).toBe(true);
+    expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/logs');
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({
+      action: 'update_policy',
+      slim_tool_descriptions: true,
+      adaptive_budget_tokens: 64000,
+      bypass_prefix_cache_guard: true,
+      expected_policy_revision: 8,
+    });
+  });
 });

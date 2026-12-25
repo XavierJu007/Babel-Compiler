@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { apiClient, countCodePoints } from '../../api/client';
 import type { DomainsResponse, ValidationMode } from '../../api/types';
+import ABComparePanel from '../../components/compiler/ABComparePanel';
 import CompileInsightBar, {
   estimateTokensQuick,
   predictCompileRoute,
@@ -42,7 +43,7 @@ import type { ViewProps } from '../proxy/ProxyPage';
 import PolicyComparePanel from './PolicyComparePanel';
 
 export type { CompilerStrategyOption };
-export type CompilerWorkbenchMode = 'single' | 'compare';
+export type CompilerWorkbenchMode = 'single' | 'compare' | 'ab-eval';
 
 export const COMPILER_OPEN_COMPARE_STORAGE_KEY = 'babel:compiler_open_compare';
 
@@ -266,12 +267,13 @@ function CompilerWorkspaceInner({ health: propHealth, authRevision, onOpenSettin
           <div
             role="group"
             aria-label="编译工作模式"
-            className="inline-flex items-center rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-0.5"
+            className="inline-flex flex-wrap items-center rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-0.5"
           >
             {(
               [
                 { id: 'single', label: '单策略编译' },
                 { id: 'compare', label: '双策略对比' },
+                { id: 'ab-eval', label: '真实 A/B 保真对比' },
               ] as const
             ).map((opt) => {
               const active = workbenchMode === opt.id;
@@ -459,6 +461,16 @@ function CompilerWorkspaceInner({ health: propHealth, authRevision, onOpenSettin
           onOpenSettings={() => dispatchOpenSettingsEvent(onOpenSettings)}
           textareaRef={textareaRef}
         />
+      ) : workbenchMode === 'ab-eval' ? (
+        <ABComparePanel
+          health={health}
+          isOffline={isOffline}
+          profileName={profileName}
+          domainPacks={domainPacks}
+          onClearWorkspace={handleClearWorkspace}
+          onOpenSettings={() => dispatchOpenSettingsEvent(onOpenSettings)}
+          textareaRef={textareaRef}
+        />
       ) : (
       /* Dual-pane IDE workbench */
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -611,6 +623,17 @@ function CompilerWorkspaceInner({ health: propHealth, authRevision, onOpenSettin
                   label={RESULT_STRATEGY_LABELS[compiler.compileResult.strategy] || compiler.compileResult.strategy}
                 />
               )}
+              {typeof compiler.compileResult?.total_chunks === 'number' && compiler.compileResult.total_chunks > 0 && (
+                <StatusTag
+                  data-testid="chunk-adoption-tag"
+                  tone={(compiler.compileResult.fallback_chunks ?? 0) > 0 ? 'warn' : 'ok'}
+                  label={
+                    (compiler.compileResult.fallback_chunks ?? 0) > 0
+                      ? `分块采纳 ${compiler.compileResult.adopted_chunks ?? 0}/${compiler.compileResult.total_chunks}（回退 ${compiler.compileResult.fallback_chunks}）`
+                      : `分块采纳 ${compiler.compileResult.adopted_chunks ?? 0}/${compiler.compileResult.total_chunks}`
+                  }
+                />
+              )}
             </div>
 
             <div className="flex items-center gap-1.5">
@@ -720,6 +743,19 @@ function CompilerWorkspaceInner({ health: propHealth, authRevision, onOpenSettin
                     {compiler.compileResult.stats.measurement_encoding || 'estimate'}
                   </div>
                 </div>
+                {typeof compiler.compileResult.total_chunks === 'number' &&
+                  compiler.compileResult.total_chunks > 0 && (
+                    <div
+                      data-testid="chunk-adoption-summary"
+                      className="col-span-2 border-t border-[var(--border-subtle)] pt-1.5 text-xs text-[var(--text-secondary)] sm:col-span-4"
+                    >
+                      分段并行采纳：{compiler.compileResult.adopted_chunks ?? 0}/{compiler.compileResult.total_chunks}{' '}
+                      块
+                      {(compiler.compileResult.fallback_chunks ?? 0) > 0
+                        ? `（${compiler.compileResult.fallback_chunks} 块未通过门禁已自动原样回退）`
+                        : '（全部分块均通过校验）'}
+                    </div>
+                  )}
               </div>
             )}
 

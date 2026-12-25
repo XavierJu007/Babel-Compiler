@@ -449,4 +449,144 @@ describe('SettingsView', () => {
     expect(screen.getByTestId('data-handling-summary')).toHaveTextContent('重复代码块去重');
     expect(screen.getByTestId('data-handling-summary')).toHaveTextContent('已关闭');
   });
+
+  it('manages v2.7 policy controls (MCP slimming, adaptive budget validation, opt-in no-cache relay switch) and applies via update_policy', async () => {
+    const v27EffectivePolicy: NonNullable<ConfigResponse['effective_policy']> = {
+      dry_run: false,
+      proxy_mode: 'active',
+      validation_cache_ttl: '10m',
+      negative_cache_ttl: '2m',
+      compile_budget: '5s',
+      async_warmup: true,
+      skip_cache_control: true,
+      validation_cache_persist: true,
+      compress_developer: false,
+      compress_tool_results: true,
+      auto_repair_literals: true,
+      compress_tool_descriptions: false,
+      tool_result_distill: 'epoch',
+      enable_code_block_dedup: true,
+      slim_tool_descriptions: true,
+      adaptive_budget_tokens: 48000,
+      bypass_prefix_cache_guard: false,
+      warmup_user_min_hits: 2,
+      min_runes: 150,
+      skip_non_prose: true,
+      local_fast_path: true,
+      warmup_workers: 4,
+      default_domains: [],
+      tool_result_keep_recent: 2,
+    };
+
+    vi.spyOn(apiClient, 'getConfig').mockResolvedValueOnce({
+      ...BASE_CONFIG,
+      configured_preset: 'balanced',
+      effective_preset: 'balanced',
+      policy_revision: 11,
+      effective_policy: v27EffectivePolicy,
+      override_sources: {
+        slim_tool_descriptions: 'preset:balanced',
+        adaptive_budget_tokens: 'preset:balanced',
+        bypass_prefix_cache_guard: 'default',
+      },
+    });
+
+    const postLogSpy = vi.spyOn(apiClient, 'postLogAction').mockResolvedValueOnce({
+      status: 'ok',
+      redact_enabled: true,
+      circuit: { state: 'CLOSED' },
+      proxy_speed: {
+        ...v27EffectivePolicy,
+        slim_tool_descriptions: false,
+        adaptive_budget_tokens: 64000,
+        bypass_prefix_cache_guard: true,
+      },
+      effective_policy: {
+        ...v27EffectivePolicy,
+        slim_tool_descriptions: false,
+        adaptive_budget_tokens: 64000,
+        bypass_prefix_cache_guard: true,
+      },
+      override_sources: {
+        slim_tool_descriptions: 'runtime_api',
+        adaptive_budget_tokens: 'runtime_api',
+        bypass_prefix_cache_guard: 'runtime_api',
+      },
+      policy_revision: 12,
+    });
+
+    render(
+      <ToastProvider>
+        <SettingsView health={MOCK_HEALTH} authRevision={0} />
+      </ToastProvider>,
+    );
+
+    const policyPanel = await screen.findByTestId('proxy-policy-controls');
+    const slimCheckbox = screen.getByLabelText('确定性 MCP 工具描述精简') as HTMLInputElement;
+    const budgetInput = screen.getByLabelText('自适应上下文预算阈值') as HTMLInputElement;
+    const bypassCheckbox = screen.getByLabelText('无缓存中转站模式') as HTMLInputElement;
+    const applyBtn = screen.getByRole('button', { name: '立即应用策略' });
+
+    // Initial hydrated state from effective_policy
+    expect(slimCheckbox.checked).toBe(true);
+    expect(budgetInput.value).toBe('48000');
+    expect(bypassCheckbox.checked).toBe(false);
+    expect(applyBtn).toBeDisabled();
+    expect(screen.queryByTestId('bypass-cache-guard-warning')).not.toBeInTheDocument();
+
+    const summaryBefore = screen.getByTestId('effective-policy-summary');
+    expect(summaryBefore).toHaveTextContent('MCP 描述精简：开');
+    expect(summaryBefore).toHaveTextContent('自适应预算：48,000 tok');
+    expect(summaryBefore).toHaveTextContent('缓存前缀保护：开');
+
+    // Out-of-range adaptive budget (e.g. 4000 < 8000) shows error and disables apply
+    fireEvent.change(budgetInput, { target: { value: '4000' } });
+    expect(screen.getByTestId('adaptive-budget-error')).toHaveTextContent('8,000');
+    expect(applyBtn).toBeDisabled();
+
+    // Above max (1500000 > 1000000) also rejected
+    fireEvent.change(budgetInput, { target: { value: '1500000' } });
+    expect(screen.getByTestId('adaptive-budget-error')).toBeInTheDocument();
+    expect(applyBtn).toBeDisabled();
+
+    // Quick preset button 64K sets valid value and enables apply
+    fireEvent.click(screen.getByRole('button', { name: '64K' }));
+    expect(budgetInput.value).toBe('64000');
+    expect(screen.queryByTestId('adaptive-budget-error')).not.toBeInTheDocument();
+    expect(applyBtn).not.toBeDisabled();
+
+    // Toggle MCP slimming off and opt-in bypass_prefix_cache_guard on
+    fireEvent.click(slimCheckbox);
+    fireEvent.click(bypassCheckbox);
+    expect(slimCheckbox.checked).toBe(false);
+    expect(bypassCheckbox.checked).toBe(true);
+    expect(screen.getByTestId('bypass-cache-guard-warning')).toHaveTextContent('X-Babel-Cache-Guard: bypassed');
+    expect(policyPanel).toHaveTextContent('待应用');
+
+    // Click apply -> sends update_policy with CAS expected_policy_revision
+    fireEvent.click(applyBtn);
+    await waitFor(() => {
+      expect(postLogSpy).toHaveBeenCalledWith({
+        action: 'update_policy',
+        slim_tool_descriptions: false,
+        adaptive_budget_tokens: 64000,
+        bypass_prefix_cache_guard: true,
+        expected_policy_revision: 11,
+      });
+    });
+
+    await waitFor(() => {
+      const summaryAfter = screen.getByTestId('effective-policy-summary');
+      expect(summaryAfter).toHaveTextContent('MCP 描述精简：关');
+      expect(summaryAfter).toHaveTextContent('自适应预算：64,000 tok');
+      expect(summaryAfter).toHaveTextContent('缓存前缀保护：已绕过（无缓存中转）');
+      expect(summaryAfter).toHaveTextContent('策略版本 rev #12');
+    });
+
+    // Switching preset radio to local_only previews local_only defaults (slim=false, budget=0, bypass=false)
+    fireEvent.click(screen.getByRole('radio', { name: /仅本地压缩/ }));
+    expect(slimCheckbox.checked).toBe(false);
+    expect(budgetInput.value).toBe('0');
+    expect(bypassCheckbox.checked).toBe(false);
+  });
 });
