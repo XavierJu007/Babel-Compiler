@@ -112,38 +112,51 @@ func parseHex4(b []byte) (rune, bool) {
 
 var (
 	anyEmptyJSONArray        any = []any{}
-	anyStrEmpty              any = ""
-	anyStrAny                any = "any"
-	anyStrText               any = "text"
-	anyStrTool               any = "tool"
-	anyStrUser               any = "user"
-	anyStrNull               any = "null"
-	anyStrAuto               any = "auto"
-	anyStrNone               any = "none"
-	anyStrArray              any = "array"
-	anyStrModel              any = "model"
-	anyStrImage              any = "image"
-	anyStrString             any = "string"
-	anyStrObject             any = "object"
-	anyStrSystem             any = "system"
-	anyStrNumber             any = "number"
-	anyStrBase64             any = "base64"
-	anyStrBoolean            any = "boolean"
-	anyStrInteger            any = "integer"
-	anyStrMessage            any = "message"
-	anyStrFunction           any = "function"
-	anyStrToolUse            any = "tool_use"
-	anyStrThinking           any = "thinking"
-	anyStrRequired           any = "required"
-	anyStrAssistant          any = "assistant"
-	anyStrDeveloper          any = "developer"
-	anyStrEphemeral          any = "ephemeral"
-	anyStrReasoning          any = "reasoning"
-	anyStrInputText          any = "input_text"
-	anyStrOutputText         any = "output_text"
-	anyStrToolResult         any = "tool_result"
-	anyStrFunctionCall       any = "function_call"
-	anyStrFunctionCallOutput any = "function_call_output"
+	anyStrEmpty                any = ""
+	anyStrDot                  any = "."
+	anyStrAny                  any = "any"
+	anyStrText                 any = "text"
+	anyStrTool                 any = "tool"
+	anyStrUser                 any = "user"
+	anyStrNull                 any = "null"
+	anyStrAuto                 any = "auto"
+	anyStrNone                 any = "none"
+	anyStrArray                any = "array"
+	anyStrModel                any = "model"
+	anyStrImage                any = "image"
+	anyStrUTF8                 any = "utf-8"
+	anyStrString               any = "string"
+	anyStrObject               any = "object"
+	anyStrSystem               any = "system"
+	anyStrNumber               any = "number"
+	anyStrBase64               any = "base64"
+	anyStrBoolean              any = "boolean"
+	anyStrInteger              any = "integer"
+	anyStrMessage              any = "message"
+	anyStrFunction             any = "function"
+	anyStrToolUse              any = "tool_use"
+	anyStrThinking             any = "thinking"
+	anyStrRequired             any = "required"
+	anyStrMCPCall              any = "mcp_call"
+	anyStrAssistant            any = "assistant"
+	anyStrDeveloper            any = "developer"
+	anyStrEphemeral            any = "ephemeral"
+	anyStrReasoning            any = "reasoning"
+	anyStrInputText            any = "input_text"
+	anyStrShellCall            any = "shell_call"
+	anyStrOutputText           any = "output_text"
+	anyStrToolResult           any = "tool_result"
+	anyStrFunctionCall         any = "function_call"
+	anyStrMCPListTools         any = "mcp_list_tools"
+	anyStrLocalShellCall       any = "local_shell_call"
+	anyStrApplyPatchCall       any = "apply_patch_call"
+	anyStrCustomToolCall       any = "custom_tool_call"
+	anyStrShellCallOutput      any = "shell_call_output"
+	anyStrFunctionCallOutput   any = "function_call_output"
+	anyStrLocalShellCallOutput any = "local_shell_call_output"
+	anyStrApplyPatchCallOutput any = "apply_patch_call_output"
+	anyStrCustomToolCallOutput any = "custom_tool_call_output"
+	anyStrJSONSchema202012     any = "https://json-schema.org/draft/2020-12/schema"
 
 	anyNumNeg1 any = json.Number("-1")
 	anyNum0    any = json.Number("0")
@@ -175,6 +188,10 @@ func internCommonJSONStringAny(b []byte) (any, bool) {
 	switch len(b) {
 	case 0:
 		return anyStrEmpty, true
+	case 1:
+		if b[0] == '.' {
+			return anyStrDot, true
+		}
 	case 3:
 		if string(b) == "any" {
 			return anyStrAny, true
@@ -202,6 +219,8 @@ func internCommonJSONStringAny(b []byte) (any, bool) {
 			return anyStrModel, true
 		case "image":
 			return anyStrImage, true
+		case "utf-8":
+			return anyStrUTF8, true
 		}
 	case 6:
 		switch string(b) {
@@ -235,6 +254,8 @@ func internCommonJSONStringAny(b []byte) (any, bool) {
 			return anyStrThinking, true
 		case "required":
 			return anyStrRequired, true
+		case "mcp_call":
+			return anyStrMCPCall, true
 		}
 	case 9:
 		switch string(b) {
@@ -248,8 +269,11 @@ func internCommonJSONStringAny(b []byte) (any, bool) {
 			return anyStrReasoning, true
 		}
 	case 10:
-		if string(b) == "input_text" {
+		switch string(b) {
+		case "input_text":
 			return anyStrInputText, true
+		case "shell_call":
+			return anyStrShellCall, true
 		}
 	case 11:
 		switch string(b) {
@@ -262,9 +286,39 @@ func internCommonJSONStringAny(b []byte) (any, bool) {
 		if string(b) == "function_call" {
 			return anyStrFunctionCall, true
 		}
+	case 14:
+		if string(b) == "mcp_list_tools" {
+			return anyStrMCPListTools, true
+		}
+	case 16:
+		switch string(b) {
+		case "local_shell_call":
+			return anyStrLocalShellCall, true
+		case "apply_patch_call":
+			return anyStrApplyPatchCall, true
+		case "custom_tool_call":
+			return anyStrCustomToolCall, true
+		}
+	case 17:
+		if string(b) == "shell_call_output" {
+			return anyStrShellCallOutput, true
+		}
 	case 20:
 		if string(b) == "function_call_output" {
 			return anyStrFunctionCallOutput, true
+		}
+	case 23:
+		switch string(b) {
+		case "local_shell_call_output":
+			return anyStrLocalShellCallOutput, true
+		case "apply_patch_call_output":
+			return anyStrApplyPatchCallOutput, true
+		case "custom_tool_call_output":
+			return anyStrCustomToolCallOutput, true
+		}
+	case 44:
+		if string(b) == "https://json-schema.org/draft/2020-12/schema" {
+			return anyStrJSONSchema202012, true
 		}
 	}
 	return nil, false
@@ -345,8 +399,11 @@ func internCommonJSONString(b []byte) (string, bool) {
 			return "id", true
 		}
 	case 3:
-		if string(b) == "any" {
+		switch string(b) {
+		case "any":
 			return "any", true
+		case "$id":
+			return "$id", true
 		}
 	case 4:
 		switch string(b) {
@@ -368,6 +425,8 @@ func internCommonJSONString(b []byte) (string, bool) {
 			return "args", true
 		case "data":
 			return "data", true
+		case "$ref":
+			return "$ref", true
 		}
 	case 5:
 		switch string(b) {
@@ -385,6 +444,14 @@ func internCommonJSONString(b []byte) (string, bool) {
 			return "array", true
 		case "title":
 			return "title", true
+		case "$defs":
+			return "$defs", true
+		case "oneOf":
+			return "oneOf", true
+		case "anyOf":
+			return "anyOf", true
+		case "allOf":
+			return "allOf", true
 		}
 	case 6:
 		switch string(b) {
@@ -423,6 +490,14 @@ func internCommonJSONString(b []byte) (string, bool) {
 			return "message", true
 		case "$schema":
 			return "$schema", true
+		case "$anchor":
+			return "$anchor", true
+		case "minimum":
+			return "minimum", true
+		case "maximum":
+			return "maximum", true
+		case "pattern":
+			return "pattern", true
 		}
 	case 8:
 		switch string(b) {
@@ -442,6 +517,18 @@ func internCommonJSONString(b []byte) (string, bool) {
 			return "examples", true
 		case "thinking":
 			return "thinking", true
+		case "readOnly":
+			return "readOnly", true
+		case "nullable":
+			return "nullable", true
+		case "minItems":
+			return "minItems", true
+		case "maxItems":
+			return "maxItems", true
+		case "$comment":
+			return "$comment", true
+		case "mcp_call":
+			return "mcp_call", true
 		}
 	case 9:
 		switch string(b) {
@@ -457,6 +544,12 @@ func internCommonJSONString(b []byte) (string, bool) {
 			return "reasoning", true
 		case "ephemeral":
 			return "ephemeral", true
+		case "writeOnly":
+			return "writeOnly", true
+		case "minLength":
+			return "minLength", true
+		case "maxLength":
+			return "maxLength", true
 		}
 	case 10:
 		switch string(b) {
@@ -468,6 +561,10 @@ func internCommonJSONString(b []byte) (string, bool) {
 			return "tool_calls", true
 		case "input_text":
 			return "input_text", true
+		case "deprecated":
+			return "deprecated", true
+		case "shell_call":
+			return "shell_call", true
 		}
 	case 11:
 		switch string(b) {
@@ -479,6 +576,10 @@ func internCommonJSONString(b []byte) (string, bool) {
 			return "tool_use_id", true
 		case "output_text":
 			return "output_text", true
+		case "definitions":
+			return "definitions", true
+		case "uniqueItems":
+			return "uniqueItems", true
 		}
 	case 12:
 		switch string(b) {
@@ -498,10 +599,22 @@ func internCommonJSONString(b []byte) (string, bool) {
 		case "function_call":
 			return "function_call", true
 		}
+	case 14:
+		if string(b) == "mcp_list_tools" {
+			return "mcp_list_tools", true
+		}
 	case 16:
 		switch string(b) {
 		case "functionResponse":
 			return "functionResponse", true
+		case "thoughtSignature":
+			return "thoughtSignature", true
+		case "local_shell_call":
+			return "local_shell_call", true
+		case "apply_patch_call":
+			return "apply_patch_call", true
+		case "custom_tool_call":
+			return "custom_tool_call", true
 		}
 	case 17:
 		switch string(b) {
@@ -511,6 +624,10 @@ func internCommonJSONString(b []byte) (string, bool) {
 			return "reasoning_content", true
 		case "encrypted_content":
 			return "encrypted_content", true
+		case "thought_signature":
+			return "thought_signature", true
+		case "shell_call_output":
+			return "shell_call_output", true
 		}
 	case 20:
 		switch string(b) {
@@ -520,6 +637,17 @@ func internCommonJSONString(b []byte) (string, bool) {
 			return "function_call_output", true
 		case "parametersJsonSchema":
 			return "parametersJsonSchema", true
+		case "functionDeclarations":
+			return "functionDeclarations", true
+		}
+	case 23:
+		switch string(b) {
+		case "local_shell_call_output":
+			return "local_shell_call_output", true
+		case "apply_patch_call_output":
+			return "apply_patch_call_output", true
+		case "custom_tool_call_output":
+			return "custom_tool_call_output", true
 		}
 	}
 	return "", false
@@ -683,15 +811,31 @@ func (p *proxyJSONParser) parseString() (string, error) {
 func findApproxJSONStringEnd(raw []byte, pos int) int {
 	n := len(raw)
 	for pos < n {
-		b := raw[pos]
-		if b == '"' {
-			return pos
+		rel := bytes.IndexByte(raw[pos:], '"')
+		if rel < 0 {
+			return n
 		}
-		if b == '\\' {
-			pos += 2
+		idx := pos + rel
+		// Fast path: unescaped closing quote (no preceding '\\').
+		if idx == pos || raw[idx-1] != '\\' {
+			return idx
+		}
+		// Fast path: single backslash before '"' (normal escaped '\"').
+		if idx-1 == pos || raw[idx-2] != '\\' {
+			pos = idx + 1
 			continue
 		}
-		pos++
+		// General case: count consecutive backslashes immediately before '"'.
+		// Because pos starts where raw[pos-1] != '\\', scanning back to pos
+		// yields the exact run length (even => closing quote, odd => escaped).
+		bs := 2
+		for j := idx - 3; j >= pos && raw[j] == '\\'; j-- {
+			bs++
+		}
+		if bs&1 == 0 {
+			return idx
+		}
+		pos = idx + 1
 	}
 	return n
 }
@@ -713,6 +857,7 @@ func (p *proxyJSONParser) parseStringSlow(start, i int) (string, error) {
 	for i < n {
 		segStart := i
 		var hiAcc uint64
+		found := false
 		for i+8 <= n {
 			w := binary.LittleEndian.Uint64(raw[i:])
 			q := w ^ swarJSONQuote
@@ -724,20 +869,23 @@ func (p *proxyJSONParser) parseStringSlow(start, i int) (string, error) {
 					hiAcc |= w & ((uint64(1) << (off * 8)) - 1)
 				}
 				i += off
+				found = true
 				break
 			}
 			hiAcc |= w
 			i += 8
 		}
-		for i < n {
-			b := raw[i]
-			if b == '"' || b == '\\' || b < 0x20 {
-				break
+		if !found {
+			for i < n {
+				b := raw[i]
+				if b == '"' || b == '\\' || b < 0x20 {
+					break
+				}
+				if b >= 0x80 {
+					hiAcc |= swarJSONHi
+				}
+				i++
 			}
-			if b >= 0x80 {
-				hiAcc |= swarJSONHi
-			}
-			i++
 		}
 		if i > segStart {
 			if !preGrown && len(buf)+(i-segStart) > cap(buf) {
@@ -898,18 +1046,38 @@ func (p *proxyJSONParser) parseNumber() (json.Number, error) {
 	return json.Number(string(p.raw[start:end])), nil
 }
 
+func jsonObjectFieldMapHint(key string) int {
+	switch key {
+	case "parameters", "input_schema", "parametersJsonSchema":
+		return 12
+	case "properties", "$defs", "definitions":
+		return 10
+	default:
+		return 0
+	}
+}
+
 func (p *proxyJSONParser) parseObject() (map[string]any, error) {
+	return p.parseObjectWithHint(0)
+}
+
+func (p *proxyJSONParser) parseObjectWithHint(hint int) (map[string]any, error) {
 	p.pos++ // skip '{'
 	p.depth++
 	if p.depth > maxProxyJSONDepth {
 		return nil, fmt.Errorf("exceeded max JSON nesting depth")
 	}
 	p.skipWS()
-	m := make(map[string]any)
 	if p.pos < len(p.raw) && p.raw[p.pos] == '}' {
 		p.pos++
 		p.depth--
-		return m, nil
+		return make(map[string]any), nil
+	}
+	var m map[string]any
+	if hint > 0 {
+		m = make(map[string]any, hint)
+	} else {
+		m = make(map[string]any)
 	}
 	for {
 		p.skipWS()
@@ -1005,7 +1173,18 @@ func (p *proxyJSONParser) parseObject() (map[string]any, error) {
 				// "source", "args", etc. decode as full maps rather than opaque json.RawMessage.
 				p.historyMode = historyModeNone
 			}
-			val, err := p.parseValue()
+			var val any
+			var err error
+			if hint := jsonObjectFieldMapHint(key); hint > 0 {
+				p.skipWS()
+				if p.pos < len(p.raw) && p.raw[p.pos] == '{' {
+					val, err = p.parseObjectWithHint(hint)
+				} else {
+					val, err = p.parseValue()
+				}
+			} else {
+				val, err = p.parseValue()
+			}
 			p.historyMode = prevHistoryMode
 			if err != nil {
 				return nil, err
@@ -1122,13 +1301,13 @@ func (p *proxyJSONParser) parseTopLevelObjectWithToolsFastPath(query *toolWarmDe
 		return nil, toolsFastDecodeResult{}, fmt.Errorf("exceeded max JSON nesting depth")
 	}
 	p.skipWS()
-	m := make(map[string]any)
 	var res toolsFastDecodeResult
 	if p.pos < len(p.raw) && p.raw[p.pos] == '}' {
 		p.pos++
 		p.depth--
-		return m, res, nil
+		return make(map[string]any), res, nil
 	}
+	m := make(map[string]any, 8)
 	seenTools := false
 	for {
 		p.skipWS()
@@ -1275,7 +1454,7 @@ func decodeProxyPayload(raw []byte) (map[string]any, error) {
 	if raw[p.pos] != '{' {
 		return nil, fmt.Errorf("request must be a JSON object")
 	}
-	payload, err := p.parseObject()
+	payload, err := p.parseObjectWithHint(8)
 	if err != nil {
 		return nil, err
 	}

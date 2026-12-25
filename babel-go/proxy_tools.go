@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
@@ -2909,7 +2910,15 @@ func pruneToolsListSchemasWithOptions(tools []any, skipCacheControl, compactDesc
 		mutated = true
 	}
 	if visitToolsListSchemasWithStrict(tools, skipCacheControl, false, func(schema map[string]any, strict bool) bool {
-		var undo []schemaUndoEntry
+		undoPtr := schemaUndoPool.Get().(*[]schemaUndoEntry)
+		undo := (*undoPtr)[:0]
+		defer func() {
+			clear(undo)
+			if cap(undo) <= maxPooledSchemaUndoCap {
+				*undoPtr = undo[:0]
+				schemaUndoPool.Put(undoPtr)
+			}
+		}()
 		pruneJSONSchemaInPlaceWithStrict(schema, 0, compactDescs, strict, &undo)
 		return len(undo) > 0
 	}) {
@@ -2954,6 +2963,18 @@ type schemaUndoEntry struct {
 	prev any
 }
 
+const (
+	defaultPooledSchemaUndoCap = 256
+	maxPooledSchemaUndoCap     = 2048
+)
+
+var schemaUndoPool = sync.Pool{
+	New: func() any {
+		s := make([]schemaUndoEntry, 0, defaultPooledSchemaUndoCap)
+		return &s
+	},
+}
+
 func pruneJSONSchemaInPlace(node map[string]any, depth int, compactDescs bool, undo *[]schemaUndoEntry) {
 	pruneJSONSchemaInPlaceWithStrict(node, depth, compactDescs, false, undo)
 }
@@ -2970,146 +2991,168 @@ func pruneJSONSchemaInPlaceWithReach(node map[string]any, depth int, compactDesc
 	if node == nil || depth > maxSchemaTraversalDepth {
 		return
 	}
-	if isToolHolderStrict(node) {
+	if !strict && isToolHolderStrict(node) {
 		strict = true
 	}
-	if desc, ok := node["description"].(string); ok {
-		if strings.TrimSpace(desc) == "" {
-			*undo = append(*undo, schemaUndoEntry{m: node, key: "description", prev: desc})
-			delete(node, "description")
-		} else if compactDescs {
-			if trimmed, changed := localCompactToolDescription(desc); changed {
-				*undo = append(*undo, schemaUndoEntry{m: node, key: "description", prev: desc})
-				node["description"] = trimmed
-			}
-		}
-	}
-	if ex, ok := node["examples"].([]any); ok && len(ex) == 0 {
-		*undo = append(*undo, schemaUndoEntry{m: node, key: "examples", prev: ex})
-		delete(node, "examples")
-	}
-	if enumSlice, ok := node["enum"].([]any); ok && len(enumSlice) == 0 {
-		*undo = append(*undo, schemaUndoEntry{m: node, key: "enum", prev: enumSlice})
-		delete(node, "enum")
-	}
-	if defVal, ok := node["default"]; ok && defVal == nil && !isNullableSchemaNode(node) {
-		*undo = append(*undo, schemaUndoEntry{m: node, key: "default", prev: defVal})
-		delete(node, "default")
-	}
-	if title, ok := node["title"].(string); ok && isPrunableSchemaTitle(title, propKey) {
-		*undo = append(*undo, schemaUndoEntry{m: node, key: "title", prev: title})
-		delete(node, "title")
-	}
-	if format, ok := node["format"].(string); ok && strings.TrimSpace(format) == "" {
-		*undo = append(*undo, schemaUndoEntry{m: node, key: "format", prev: format})
-		delete(node, "format")
-	}
-	if !strict {
-		if reqs, ok := node["required"].([]any); ok && len(reqs) == 0 {
-			*undo = append(*undo, schemaUndoEntry{m: node, key: "required", prev: reqs})
-			delete(node, "required")
-		}
-	}
-	if allOf, ok := node["allOf"].([]any); ok && len(allOf) == 0 {
-		*undo = append(*undo, schemaUndoEntry{m: node, key: "allOf", prev: allOf})
-		delete(node, "allOf")
-	}
-	for _, boolKey := range prunableFalseBoolSchemaKeys {
-		if v, ok := node[boolKey].(bool); ok && !v {
-			*undo = append(*undo, schemaUndoEntry{m: node, key: boolKey, prev: v})
-			delete(node, boolKey)
-		}
-	}
-	for _, intKey := range prunableZeroIntSchemaKeys {
-		if orig, ok := node[intKey]; ok && isJSONZeroInt(orig) {
-			*undo = append(*undo, schemaUndoEntry{m: node, key: intKey, prev: orig})
-			delete(node, intKey)
-		}
-	}
-	for _, mapKey := range prunableEmptyMapSchemaKeys {
-		if m, ok := node[mapKey].(map[string]any); ok && len(m) == 0 {
-			*undo = append(*undo, schemaUndoEntry{m: node, key: mapKey, prev: m})
-			delete(node, mapKey)
-		}
-	}
-	if comment, ok := node["$comment"].(string); ok && strings.TrimSpace(comment) == "" {
-		*undo = append(*undo, schemaUndoEntry{m: node, key: "$comment", prev: comment})
-		delete(node, "$comment")
-	}
-	if isPrunableSchemaID(node, depth, reach) {
-		*undo = append(*undo, schemaUndoEntry{m: node, key: "$id", prev: node["$id"]})
-		delete(node, "$id")
-	}
-	if isPrunableAnchor(node, reach) {
-		*undo = append(*undo, schemaUndoEntry{m: node, key: "$anchor", prev: node["$anchor"]})
-		delete(node, "$anchor")
-	}
 	for k, v := range node {
-		if strings.HasPrefix(k, "x-") {
-			*undo = append(*undo, schemaUndoEntry{m: node, key: k, prev: v})
-			delete(node, k)
-		}
-	}
-	for _, mapKey := range schemaChildMapKeys {
-		if m, ok := node[mapKey].(map[string]any); ok && len(m) > 0 {
-			isRootDefBucket := depth == 0 && (mapKey == "$defs" || mapKey == "definitions") && reach != nil && !reach.skipDefsGC
-			var usedBucket map[string]struct{}
-			if isRootDefBucket {
-				usedBucket = reach.usedDefs[mapKey]
-			}
-			for k, rawChild := range m {
-				if isRootDefBucket {
-					if _, used := usedBucket[k]; !used {
-						*undo = append(*undo, schemaUndoEntry{m: m, key: k, prev: rawChild})
-						delete(m, k)
-						continue
+		switch k {
+		case "description":
+			if desc, ok := v.(string); ok {
+				if strings.TrimSpace(desc) == "" {
+					*undo = append(*undo, schemaUndoEntry{m: node, key: k, prev: v})
+					delete(node, k)
+				} else if compactDescs {
+					if trimmed, changed := localCompactToolDescription(desc); changed {
+						*undo = append(*undo, schemaUndoEntry{m: node, key: k, prev: v})
+						node[k] = trimmed
 					}
 				}
-				if child, ok := rawChild.(map[string]any); ok {
-					childPropKey := ""
-					if mapKey == "properties" {
-						childPropKey = k
-					}
-					pruneJSONSchemaInPlaceWithReach(child, depth+1, compactDescs, strict, childPropKey, reach, undo)
+			}
+		case "examples", "enum":
+			if s, ok := v.([]any); ok && len(s) == 0 {
+				*undo = append(*undo, schemaUndoEntry{m: node, key: k, prev: v})
+				delete(node, k)
+			}
+		case "default":
+			if v == nil && !isNullableSchemaNode(node) {
+				*undo = append(*undo, schemaUndoEntry{m: node, key: k, prev: v})
+				delete(node, k)
+			}
+		case "title":
+			if title, ok := v.(string); ok && isPrunableSchemaTitle(title, propKey) {
+				*undo = append(*undo, schemaUndoEntry{m: node, key: k, prev: v})
+				delete(node, k)
+			}
+		case "format", "$comment":
+			if s, ok := v.(string); ok && strings.TrimSpace(s) == "" {
+				*undo = append(*undo, schemaUndoEntry{m: node, key: k, prev: v})
+				delete(node, k)
+			}
+		case "required":
+			if !strict {
+				if reqs, ok := v.([]any); ok && len(reqs) == 0 {
+					*undo = append(*undo, schemaUndoEntry{m: node, key: k, prev: v})
+					delete(node, k)
 				}
 			}
-			if isRootDefBucket && len(m) == 0 {
-				*undo = append(*undo, schemaUndoEntry{m: node, key: mapKey, prev: m})
-				delete(node, mapKey)
+		case "deprecated", "readOnly", "writeOnly", "uniqueItems", "nullable", "exclusiveMinimum", "exclusiveMaximum":
+			if b, ok := v.(bool); ok && !b {
+				*undo = append(*undo, schemaUndoEntry{m: node, key: k, prev: v})
+				delete(node, k)
 			}
-		}
-	}
-	if deps, ok := node["dependencies"].(map[string]any); ok && len(deps) > 0 {
-		for _, rawChild := range deps {
-			if child, ok := rawChild.(map[string]any); ok {
+		case "minLength", "minItems", "minProperties":
+			if isJSONZeroInt(v) {
+				*undo = append(*undo, schemaUndoEntry{m: node, key: k, prev: v})
+				delete(node, k)
+			}
+		case "$id":
+			if depth == 0 && (reach == nil || !reach.skipRootIDPrune) {
+				*undo = append(*undo, schemaUndoEntry{m: node, key: k, prev: v})
+				delete(node, k)
+			}
+		case "$anchor":
+			if reach != nil && !reach.skipAnchorPrune {
+				if s, ok := v.(string); ok {
+					if s == "" {
+						*undo = append(*undo, schemaUndoEntry{m: node, key: k, prev: v})
+						delete(node, k)
+					} else if _, used := reach.usedAnchors[s]; !used {
+						*undo = append(*undo, schemaUndoEntry{m: node, key: k, prev: v})
+						delete(node, k)
+					}
+				}
+			}
+		case "properties":
+			if m, ok := v.(map[string]any); ok && len(m) > 0 {
+				for childKey, rawChild := range m {
+					if child, ok := rawChild.(map[string]any); ok {
+						pruneJSONSchemaInPlaceWithReach(child, depth+1, compactDescs, strict, childKey, reach, undo)
+					}
+				}
+			}
+		case "$defs", "definitions":
+			if m, ok := v.(map[string]any); ok {
+				if len(m) == 0 {
+					*undo = append(*undo, schemaUndoEntry{m: node, key: k, prev: v})
+					delete(node, k)
+				} else {
+					isRootDefBucket := depth == 0 && reach != nil && !reach.skipDefsGC
+					var usedBucket map[string]struct{}
+					if isRootDefBucket {
+						usedBucket = reach.usedDefs[k]
+					}
+					for defKey, rawChild := range m {
+						if isRootDefBucket {
+							if _, used := usedBucket[defKey]; !used {
+								*undo = append(*undo, schemaUndoEntry{m: m, key: defKey, prev: rawChild})
+								delete(m, defKey)
+								continue
+							}
+						}
+						if child, ok := rawChild.(map[string]any); ok {
+							pruneJSONSchemaInPlaceWithReach(child, depth+1, compactDescs, strict, "", reach, undo)
+						}
+					}
+					if isRootDefBucket && len(m) == 0 {
+						*undo = append(*undo, schemaUndoEntry{m: node, key: k, prev: v})
+						delete(node, k)
+					}
+				}
+			}
+		case "patternProperties", "dependentSchemas", "dependencies":
+			if m, ok := v.(map[string]any); ok {
+				if len(m) == 0 {
+					*undo = append(*undo, schemaUndoEntry{m: node, key: k, prev: v})
+					delete(node, k)
+				} else {
+					for _, rawChild := range m {
+						if child, ok := rawChild.(map[string]any); ok {
+							pruneJSONSchemaInPlaceWithReach(child, depth+1, compactDescs, strict, "", reach, undo)
+						}
+					}
+				}
+			}
+		case "items":
+			switch items := v.(type) {
+			case map[string]any:
+				pruneJSONSchemaInPlaceWithReach(items, depth+1, compactDescs, strict, "", reach, undo)
+			case []any:
+				for _, rawItem := range items {
+					if itemMap, ok := rawItem.(map[string]any); ok {
+						pruneJSONSchemaInPlaceWithReach(itemMap, depth+1, compactDescs, strict, "", reach, undo)
+					}
+				}
+			}
+		case "additionalProperties", "not", "if", "then", "else", "contains", "propertyNames",
+			"additionalItems", "unevaluatedProperties", "unevaluatedItems", "contentSchema":
+			if child, ok := v.(map[string]any); ok {
 				pruneJSONSchemaInPlaceWithReach(child, depth+1, compactDescs, strict, "", reach, undo)
 			}
-		}
-	}
-	switch items := node["items"].(type) {
-	case map[string]any:
-		pruneJSONSchemaInPlaceWithReach(items, depth+1, compactDescs, strict, "", reach, undo)
-	case []any:
-		for _, rawItem := range items {
-			if itemMap, ok := rawItem.(map[string]any); ok {
-				pruneJSONSchemaInPlaceWithReach(itemMap, depth+1, compactDescs, strict, "", reach, undo)
-			}
-		}
-	}
-	if addl, ok := node["additionalProperties"].(map[string]any); ok {
-		pruneJSONSchemaInPlaceWithReach(addl, depth+1, compactDescs, strict, "", reach, undo)
-	}
-	for _, singleKey := range schemaSingleChildKeywords {
-		if child, ok := node[singleKey].(map[string]any); ok {
-			pruneJSONSchemaInPlaceWithReach(child, depth+1, compactDescs, strict, "", reach, undo)
-		}
-	}
-	for _, listKey := range schemaChildListKeys {
-		if list, ok := node[listKey].([]any); ok && len(list) > 0 {
-			for _, rawItem := range list {
-				if itemMap, ok := rawItem.(map[string]any); ok {
-					pruneJSONSchemaInPlaceWithReach(itemMap, depth+1, compactDescs, strict, "", reach, undo)
+		case "allOf":
+			if list, ok := v.([]any); ok {
+				if len(list) == 0 {
+					*undo = append(*undo, schemaUndoEntry{m: node, key: k, prev: v})
+					delete(node, k)
+				} else {
+					for _, rawItem := range list {
+						if itemMap, ok := rawItem.(map[string]any); ok {
+							pruneJSONSchemaInPlaceWithReach(itemMap, depth+1, compactDescs, strict, "", reach, undo)
+						}
+					}
 				}
+			}
+		case "prefixItems", "anyOf", "oneOf":
+			if list, ok := v.([]any); ok && len(list) > 0 {
+				for _, rawItem := range list {
+					if itemMap, ok := rawItem.(map[string]any); ok {
+						pruneJSONSchemaInPlaceWithReach(itemMap, depth+1, compactDescs, strict, "", reach, undo)
+					}
+				}
+			}
+		default:
+			if len(k) >= 2 && k[0] == 'x' && k[1] == '-' {
+				*undo = append(*undo, schemaUndoEntry{m: node, key: k, prev: v})
+				delete(node, k)
 			}
 		}
 	}
@@ -3117,10 +3160,12 @@ func pruneJSONSchemaInPlaceWithReach(node map[string]any, depth int, compactDesc
 
 func pruneSingleToolHolderInPlace(holder map[string]any, schemaKeys []string, compactDescs, strict bool, undo *[]schemaUndoEntry) {
 	if compactDescs {
-		if desc, ok := holder["description"].(string); ok {
-			if trimmed, changed := localCompactToolDescription(desc); changed {
-				*undo = append(*undo, schemaUndoEntry{m: holder, key: "description", prev: desc})
-				holder["description"] = trimmed
+		if rawDesc, ok := holder["description"]; ok {
+			if desc, ok := rawDesc.(string); ok {
+				if trimmed, changed := localCompactToolDescription(desc); changed {
+					*undo = append(*undo, schemaUndoEntry{m: holder, key: "description", prev: rawDesc})
+					holder["description"] = trimmed
+				}
 			}
 		}
 	}
@@ -3301,8 +3346,15 @@ func measurePrunedToolsArtifactCoreWithRaw(ctx context.Context, tools []any, clo
 			releaseProxyMarshalBuf(beforeBuf)
 		}
 
-		var undoBacking [64]schemaUndoEntry
-		undo := undoBacking[:0]
+		undoPtr := schemaUndoPool.Get().(*[]schemaUndoEntry)
+		undo := (*undoPtr)[:0]
+		defer func() {
+			clear(undo)
+			if cap(undo) <= maxPooledSchemaUndoCap {
+				*undoPtr = undo[:0]
+				schemaUndoPool.Put(undoPtr)
+			}
+		}()
 		for i := startIdx; i < len(tools); i++ {
 			pruneSingleToolInPlace(tools[i], compactDescs, &undo)
 		}
