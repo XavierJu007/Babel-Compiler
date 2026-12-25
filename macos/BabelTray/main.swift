@@ -252,17 +252,42 @@ func currentAuthToken() -> String? {
 
 // MARK: - API Models
 
+private func normalizedNonEmpty(_ raw: String?) -> String? {
+    guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+        return nil
+    }
+    return trimmed
+}
+
 struct HealthzGuardrailAlert: Decodable, Equatable, Sendable {
+    let id: String?
     let kind: String?
     let severity: String?
     let detail: String?
     let timestamp: String?
     let model: String?
+
+    init(
+        id: String? = nil,
+        kind: String?,
+        severity: String?,
+        detail: String?,
+        timestamp: String?,
+        model: String?
+    ) {
+        self.id = id
+        self.kind = kind
+        self.severity = severity
+        self.detail = detail
+        self.timestamp = timestamp
+        self.model = model
+    }
 }
 
 struct HealthzResponse: Decodable, Sendable {
     let status: String
     let version: String?
+    let instanceID: String?
     let proxyMode: String?
     let policyMode: String?
     let effectivePreset: String?
@@ -279,6 +304,7 @@ struct HealthzResponse: Decodable, Sendable {
     enum CodingKeys: String, CodingKey {
         case status
         case version
+        case instanceID = "instance_id"
         case proxyMode = "proxy_mode"
         case policyMode = "policy_mode"
         case effectivePreset = "effective_preset"
@@ -458,19 +484,44 @@ struct TraySnapshot: Equatable, Sendable {
     var guardrailAlertsTotal: Int = 0
     var latestGuardrailAlert: HealthzGuardrailAlert? = nil
     var acknowledgedGuardrailAlertsCount: Int = 0
+    var acknowledgedAlertID: String? = nil
+    var lastInstanceID: String? = nil
 
     var isOnline: Bool {
         connection == .onlineManaged || connection == .onlineExternal
     }
 
     var hasUnacknowledgedGuardrailAlert: Bool {
-        isOnline && guardrailAlertsTotal > 0 && guardrailAlertsTotal > acknowledgedGuardrailAlertsCount
+        guard isOnline && guardrailAlertsTotal > 0 else {
+            return false
+        }
+        if guardrailAlertsTotal > acknowledgedGuardrailAlertsCount {
+            return true
+        }
+        if let latestID = normalizedNonEmpty(latestGuardrailAlert?.id),
+           latestID != acknowledgedAlertID {
+            return true
+        }
+        return false
     }
 
-    mutating func applyGuardrailSummary(alertsTotal: Int?, latestAlert: HealthzGuardrailAlert?) {
+    mutating func applyGuardrailSummary(
+        alertsTotal: Int?,
+        latestAlert: HealthzGuardrailAlert?,
+        instanceID: String? = nil
+    ) {
+        let normalizedInstanceID = normalizedNonEmpty(instanceID)
+        let instanceChanged = normalizedInstanceID != nil &&
+            lastInstanceID != nil &&
+            normalizedInstanceID != lastInstanceID
+        if let normalizedInstanceID {
+            lastInstanceID = normalizedInstanceID
+        }
+
         let total = max(0, alertsTotal ?? 0)
-        if total < acknowledgedGuardrailAlertsCount {
-            acknowledgedGuardrailAlertsCount = total
+        if instanceChanged || total < acknowledgedGuardrailAlertsCount {
+            acknowledgedGuardrailAlertsCount = 0
+            acknowledgedAlertID = nil
         }
         guardrailAlertsTotal = total
         latestGuardrailAlert = total > 0 ? latestAlert : nil
@@ -478,6 +529,7 @@ struct TraySnapshot: Equatable, Sendable {
 
     mutating func acknowledgeGuardrailAlerts() {
         acknowledgedGuardrailAlertsCount = max(acknowledgedGuardrailAlertsCount, guardrailAlertsTotal)
+        acknowledgedAlertID = normalizedNonEmpty(latestGuardrailAlert?.id)
     }
 }
 
@@ -1241,7 +1293,8 @@ final class BabelTrayAppDelegate: NSObject, NSApplicationDelegate {
         snapshot.version = health.version ?? ""
         snapshot.applyGuardrailSummary(
             alertsTotal: health.guardrailAlertsTotal,
-            latestAlert: health.latestGuardrailAlert
+            latestAlert: health.latestGuardrailAlert,
+            instanceID: health.instanceID
         )
 
         // Keep fallback counters from /healthz if ledger hasn't responded yet.
@@ -1535,10 +1588,12 @@ func runSmokeCheck() -> Int32 {
     }
 
     let sampleHealthzWithGuardrails = """
-    {"status":"ok","version":"v4.0.0","proxy_mode":"active","effective_preset":"balanced","proxy_speed":{"dry_run":false,"proxy_mode":"active"},"guardrail_alerts_total":2,"latest_guardrail_alert":{"kind":"loop_detected","severity":"blocked","detail":"Repeated error 5x in 120s","timestamp":"2026-12-25T14:22:05Z"},"hourly_spend_usd":0.42,"daily_spend_usd":2.85}
+    {"status":"ok","version":"v4.0.0","instance_id":"inst-alpha","proxy_mode":"active","effective_preset":"balanced","proxy_speed":{"dry_run":false,"proxy_mode":"active"},"guardrail_alerts_total":2,"latest_guardrail_alert":{"id":"guard-100-2","kind":"loop_detected","severity":"blocked","detail":"Repeated error 5x in 120s","timestamp":"2026-12-25T14:22:05Z"},"hourly_spend_usd":0.42,"daily_spend_usd":2.85}
     """
     guard let guardHealthz = try? JSONDecoder().decode(HealthzResponse.self, from: Data(sampleHealthzWithGuardrails.utf8)),
+          guardHealthz.instanceID == "inst-alpha",
           guardHealthz.guardrailAlertsTotal == 2,
+          guardHealthz.latestGuardrailAlert?.id == "guard-100-2",
           guardHealthz.latestGuardrailAlert?.kind == "loop_detected",
           guardHealthz.latestGuardrailAlert?.severity == "blocked",
           guardHealthz.latestGuardrailAlert?.detail == "Repeated error 5x in 120s" else {
@@ -1598,7 +1653,11 @@ func runSmokeCheck() -> Int32 {
     }
 
     // Guardrail alert badge, menu line, local acknowledgment, newer-alert re-trigger, and server reset
-    snap.applyGuardrailSummary(alertsTotal: guardHealthz.guardrailAlertsTotal, latestAlert: guardHealthz.latestGuardrailAlert)
+    snap.applyGuardrailSummary(
+        alertsTotal: guardHealthz.guardrailAlertsTotal,
+        latestAlert: guardHealthz.latestGuardrailAlert,
+        instanceID: guardHealthz.instanceID
+    )
     guard snap.hasUnacknowledgedGuardrailAlert,
           formatStatusBarTitle(snapshot: snap) == "⚠ 护栏" else {
         return fail("guardrail idle title mismatch: \(formatStatusBarTitle(snapshot: snap))")
@@ -1620,9 +1679,20 @@ func runSmokeCheck() -> Int32 {
           formatGuardrailAlertLine(snapshot: snap) == nil else {
         return fail("guardrail acknowledge did not clear badge: \(formatStatusBarTitle(snapshot: snap))")
     }
+    // Same poll repeats -> remains acknowledged.
+    snap.applyGuardrailSummary(
+        alertsTotal: 2,
+        latestAlert: guardHealthz.latestGuardrailAlert,
+        instanceID: "inst-alpha"
+    )
+    guard !snap.hasUnacknowledgedGuardrailAlert else {
+        return fail("identical acknowledged alert falsely re-triggered badge")
+    }
+    // Newer alert count increases -> re-triggers badge.
     snap.applyGuardrailSummary(
         alertsTotal: 3,
-        latestAlert: HealthzGuardrailAlert(kind: "hourly_budget", severity: "warn", detail: "Spend $1.20 >= $1.00", timestamp: "2026-12-25T14:30:00Z", model: nil)
+        latestAlert: HealthzGuardrailAlert(id: "guard-105-3", kind: "hourly_budget", severity: "warn", detail: "Spend $1.20 >= $1.00", timestamp: "2026-12-25T14:30:00Z", model: nil),
+        instanceID: "inst-alpha"
     )
     guard snap.hasUnacknowledgedGuardrailAlert,
           formatStatusBarTitle(snapshot: snap) == "⚠ 护栏 · -34% · 12.4k",
@@ -1630,16 +1700,57 @@ func runSmokeCheck() -> Int32 {
         return fail("newer guardrail alert did not re-trigger badge")
     }
     snap.acknowledgeGuardrailAlerts()
-    snap.applyGuardrailSummary(alertsTotal: 0, latestAlert: nil)
+    // P1-7: Server resets alerts and 1 new alert arrives BEFORE next poll (total=1 < ack=3, even without id) -> MUST reset ack to 0 and trigger badge!
     snap.applyGuardrailSummary(
         alertsTotal: 1,
-        latestAlert: HealthzGuardrailAlert(kind: "daily_budget", severity: "warn", detail: "Daily budget exceeded", timestamp: "2026-12-25T15:00:00Z", model: nil)
+        latestAlert: HealthzGuardrailAlert(id: nil, kind: "loop_detected", severity: "warn", detail: "New alert after reset", timestamp: "2026-12-25T14:40:00Z", model: nil),
+        instanceID: "inst-alpha"
+    )
+    guard snap.hasUnacknowledgedGuardrailAlert,
+          snap.acknowledgedGuardrailAlertsCount == 0,
+          snap.acknowledgedAlertID == nil,
+          formatStatusBarTitle(snapshot: snap) == "⚠ 护栏 · -34% · 12.4k" else {
+        return fail("reset + immediate new alert (total < ack) was silently swallowed")
+    }
+    snap.acknowledgeGuardrailAlerts()
+    // P1-7: Same total (1 == ack 1) but DIFFERENT alert id -> MUST trigger badge!
+    snap.applyGuardrailSummary(
+        alertsTotal: 1,
+        latestAlert: HealthzGuardrailAlert(id: "guard-200-1", kind: "daily_budget", severity: "warn", detail: "Reset + same count new id", timestamp: "2026-12-25T14:45:00Z", model: nil),
+        instanceID: "inst-alpha"
+    )
+    guard snap.hasUnacknowledgedGuardrailAlert else {
+        return fail("same total with new alert id did not re-trigger badge")
+    }
+    snap.acknowledgeGuardrailAlerts()
+    guard !snap.hasUnacknowledgedGuardrailAlert,
+          snap.acknowledgedAlertID == "guard-200-1" else {
+        return fail("acknowledge did not record latest alert id")
+    }
+    // P1-7: Proxy restart changes instance_id with same total=1 (even with nil/same alert id) -> MUST reset ack and trigger badge!
+    snap.applyGuardrailSummary(
+        alertsTotal: 1,
+        latestAlert: HealthzGuardrailAlert(id: "guard-200-1", kind: "daily_budget", severity: "blocked", detail: "Post-restart alert", timestamp: "2026-12-25T14:50:00Z", model: nil),
+        instanceID: "inst-beta"
+    )
+    guard snap.hasUnacknowledgedGuardrailAlert,
+          snap.acknowledgedGuardrailAlertsCount == 0,
+          snap.acknowledgedAlertID == nil,
+          snap.lastInstanceID == "inst-beta" else {
+        return fail("instance_id change did not reset guardrail acknowledgment")
+    }
+    snap.acknowledgeGuardrailAlerts()
+    snap.applyGuardrailSummary(alertsTotal: 0, latestAlert: nil, instanceID: "inst-beta")
+    snap.applyGuardrailSummary(
+        alertsTotal: 1,
+        latestAlert: HealthzGuardrailAlert(id: "guard-300-1", kind: "daily_budget", severity: "warn", detail: "Daily budget exceeded", timestamp: "2026-12-25T15:00:00Z", model: nil),
+        instanceID: "inst-beta"
     )
     guard snap.hasUnacknowledgedGuardrailAlert,
           formatStatusBarTitle(snapshot: snap) == "⚠ 护栏 · -34% · 12.4k" else {
         return fail("guardrail reset -> new alert did not trigger badge")
     }
-    snap.applyGuardrailSummary(alertsTotal: 0, latestAlert: nil)
+    snap.applyGuardrailSummary(alertsTotal: 0, latestAlert: nil, instanceID: "inst-beta")
 
     snap.savedTokens24h = 0
     snap.proxyMode = "passthrough"

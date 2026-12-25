@@ -407,7 +407,154 @@ func (c *topController) handleKey(b byte) (quit bool, redraw bool) {
 	}
 }
 
+type topEscapeKeyState int
+
+const (
+	topKeyStateNormal topEscapeKeyState = iota
+	topKeyStateEsc
+	topKeyStateCSI
+	topKeyStateSS3
+	topKeyStateOSC
+	topKeyStateOSCEsc
+)
+
+// topEscapeKeyFilter parses and discards ANSI terminal escape sequences (CSI, SS3, OSC)
+// from raw TTY input so pressing Home/Insert/Delete/Arrow/F-keys or mouse scroll can
+// never accidentally dispatch embedded bytes like '1', '2', '3', 'm', 'q', or 'r'.
+type topEscapeKeyFilter struct {
+	state  topEscapeKeyState
+	seqLen int
+}
+
+func (f *topEscapeKeyFilter) Feed(b byte) (byte, bool) {
+	// Always pass Ctrl+C / Ctrl+D straight through regardless of parser state.
+	if b == 0x03 || b == 0x04 {
+		f.state = topKeyStateNormal
+		f.seqLen = 0
+		return b, true
+	}
+	switch f.state {
+	case topKeyStateNormal:
+		if b == 0x1b {
+			f.state = topKeyStateEsc
+			f.seqLen = 0
+			return 0, false
+		}
+		return b, true
+
+	case topKeyStateEsc:
+		switch b {
+		case '[':
+			f.state = topKeyStateCSI
+			f.seqLen = 0
+			return 0, false
+		case 'O':
+			f.state = topKeyStateSS3
+			f.seqLen = 0
+			return 0, false
+		case ']':
+			f.state = topKeyStateOSC
+			f.seqLen = 0
+			return 0, false
+		case 0x1b:
+			// Repeated ESC stays in ESC state.
+			return 0, false
+		default:
+			// Bare ESC followed by a regular key (e.g. Esc then 'q'): treat ESC as no-op and deliver the key.
+			f.state = topKeyStateNormal
+			f.seqLen = 0
+			return b, true
+		}
+
+	case topKeyStateCSI:
+		if b == 0x1b {
+			f.state = topKeyStateEsc
+			f.seqLen = 0
+			return 0, false
+		}
+		if b >= 0x40 && b <= 0x7e {
+			// Final CSI byte: sequence complete, discard it.
+			f.state = topKeyStateNormal
+			f.seqLen = 0
+			return 0, false
+		}
+		if b >= 0x20 && b <= 0x3f {
+			f.seqLen++
+			if f.seqLen > 64 {
+				f.state = topKeyStateNormal
+				f.seqLen = 0
+			}
+			return 0, false
+		}
+		// Unexpected control byte aborts malformed CSI sequence cleanly.
+		f.state = topKeyStateNormal
+		f.seqLen = 0
+		return 0, false
+
+	case topKeyStateSS3:
+		if b == 0x1b {
+			f.state = topKeyStateEsc
+			f.seqLen = 0
+			return 0, false
+		}
+		// SS3 consumes a single final byte (\x1bO.) and returns to normal.
+		f.state = topKeyStateNormal
+		f.seqLen = 0
+		return 0, false
+
+	case topKeyStateOSC:
+		if b == 0x07 {
+			// BEL terminates OSC cleanly.
+			f.state = topKeyStateNormal
+			f.seqLen = 0
+			return 0, false
+		}
+		if b == 0x1b {
+			f.state = topKeyStateOSCEsc
+			return 0, false
+		}
+		f.seqLen++
+		if f.seqLen > 512 {
+			f.state = topKeyStateNormal
+			f.seqLen = 0
+		}
+		return 0, false
+
+	case topKeyStateOSCEsc:
+		switch b {
+		case '\\':
+			// ST (\x1b\\) terminates OSC cleanly.
+			f.state = topKeyStateNormal
+			f.seqLen = 0
+			return 0, false
+		case '[':
+			f.state = topKeyStateCSI
+			f.seqLen = 0
+			return 0, false
+		case 'O':
+			f.state = topKeyStateSS3
+			f.seqLen = 0
+			return 0, false
+		case ']':
+			f.state = topKeyStateOSC
+			f.seqLen = 0
+			return 0, false
+		default:
+			f.state = topKeyStateNormal
+			f.seqLen = 0
+			return b, true
+		}
+	}
+	f.state = topKeyStateNormal
+	f.seqLen = 0
+	return b, true
+}
+
 func (c *topController) runInteractive(stdin io.Reader, stdout io.Writer, interactiveTTY bool) int {
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
 	var restoreRaw func()
 	if interactiveTTY {
 		if f, ok := stdin.(*os.File); ok {
@@ -431,10 +578,6 @@ func (c *topController) runInteractive(stdin io.Reader, stdout io.Writer, intera
 		// Enter ANSI alternate screen and hide cursor.
 		_, _ = io.WriteString(stdout, "\x1b[?1049h\x1b[?25l")
 	}
-
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
 
 	draw := func() {
 		w, h := defaultTopWidth, defaultTopHeight
@@ -467,11 +610,14 @@ func (c *topController) runInteractive(stdin io.Reader, stdout io.Writer, intera
 	eofCh := make(chan struct{})
 	go func() {
 		defer close(eofCh)
-		var buf [1]byte
+		var filter topEscapeKeyFilter
+		var buf [32]byte
 		for {
 			n, err := stdin.Read(buf[:])
-			if n > 0 {
-				keyCh <- buf[0]
+			for i := 0; i < n; i++ {
+				if key, ok := filter.Feed(buf[i]); ok {
+					keyCh <- key
+				}
 			}
 			if err != nil {
 				return
@@ -805,9 +951,7 @@ func fetchTopSnapshot(listenAddr, rng string) topSnapshot {
 	}
 	if hz.LedgerROI != nil {
 		snap.Requests = hz.LedgerROI.Requests
-		if hz.LedgerROI.AdoptedRequests > 0 {
-			snap.AdoptedRequests = hz.LedgerROI.AdoptedRequests
-		}
+		snap.AdoptedRequests = hz.LedgerROI.AdoptedRequests
 		snap.OrigTokens = hz.LedgerROI.ProxyFullOrigTokens
 		snap.SavedTokens = hz.LedgerROI.AdoptedSavedTokens
 		snap.SavingsRatePct = hz.LedgerROI.FullTrafficSavingsRatePct
@@ -1202,7 +1346,7 @@ func renderTopFrame(snap topSnapshot, opts topRenderOpts) string {
 			if unused == 0 && srv.DefinedTools > srv.CalledTools {
 				unused = srv.DefinedTools - srv.CalledTools
 			}
-			srvName := truncateDisplayWidth(sanitizeTopCell(srv.Server), srvW)
+			srvName := truncateDisplayWidth(sanitizeTopCell(srv.Server), srvW, opts.ASCIIOnly)
 			unusedStr := fmt.Sprintf("%d/%d", unused, srv.DefinedTools)
 			perTurnStr := formatXRayInt(srv.AvgTokensPerTurn) + " tok"
 			totalStr := formatXRayInt(srv.WastedTokens) + " tok"
@@ -1275,10 +1419,10 @@ func renderTopFrame(snap topSnapshot, opts topRenderOpts) string {
 		}
 		for _, entry := range shown {
 			tStr := formatTopLogTime(entry.Timestamp)
-			protoStr := truncateDisplayWidth(sanitizeTopCell(firstNonEmpty(entry.Protocol, "-")), protoW)
-			modelStr := truncateDisplayWidth(sanitizeTopCell(firstNonEmpty(entry.UpstreamModel, entry.Model, "-")), modelW)
+			protoStr := truncateDisplayWidth(sanitizeTopCell(firstNonEmpty(entry.Protocol, "-")), protoW, opts.ASCIIOnly)
+			modelStr := truncateDisplayWidth(sanitizeTopCell(firstNonEmpty(entry.UpstreamModel, entry.Model, "-")), modelW, opts.ASCIIOnly)
 			tagRaw, tagKind := formatTopLogTag(entry, arrowGlyph)
-			tagStr := padRightVisible(truncateDisplayWidth(tagRaw, tagW), tagW)
+			tagStr := padRightVisible(truncateDisplayWidth(tagRaw, tagW, opts.ASCIIOnly), tagW)
 			switch tagKind {
 			case "guard":
 				tagStr = st.boldRed(tagStr)
@@ -1292,14 +1436,14 @@ func renderTopFrame(snap topSnapshot, opts topRenderOpts) string {
 				tagStr = st.dim(tagStr)
 			}
 			savedText, savedPositive := formatTopLogSaved(entry)
-			savedCell := padLeftVisible(truncateDisplayWidth(savedText, savedW), savedW)
+			savedCell := padLeftVisible(truncateDisplayWidth(savedText, savedW, opts.ASCIIOnly), savedW)
 			if savedPositive {
 				savedCell = st.green(savedCell)
 			} else {
 				savedCell = st.dim(savedCell)
 			}
 			statusRaw, statusTone := formatTopLogStatus(entry)
-			statusCell := padRightVisible(truncateDisplayWidth(statusRaw, statusW), statusW)
+			statusCell := padRightVisible(truncateDisplayWidth(statusRaw, statusW, opts.ASCIIOnly), statusW)
 			switch statusTone {
 			case "green":
 				statusCell = st.green(statusCell)
@@ -1687,12 +1831,18 @@ func clampANSILine(s string, maxWidth int) string {
 	return b.String()
 }
 
-func truncateDisplayWidth(s string, maxWidth int) string {
+func truncateDisplayWidth(s string, maxWidth int, asciiOnly bool) string {
 	if maxWidth <= 0 {
 		return ""
 	}
 	if displayWidth(s) <= maxWidth {
 		return s
+	}
+	if asciiOnly {
+		if maxWidth <= 3 {
+			return clampANSILine(s, maxWidth)
+		}
+		return clampANSILine(s, maxWidth-3) + "..."
 	}
 	if maxWidth == 1 {
 		return clampANSILine(s, 1)
