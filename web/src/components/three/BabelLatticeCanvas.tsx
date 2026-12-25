@@ -9,6 +9,10 @@ export interface BabelLatticeCanvasProps {
   compressionRatioPct?: number;
   origTokens?: number;
   sentTokens?: number;
+  requestsTotal?: number;
+  adoptedTotal?: number;
+  fastPathTotal?: number;
+  circuitState?: string;
 }
 
 interface ErrorBoundaryState {
@@ -46,6 +50,10 @@ function StaticCompressionLattice({
   compressionRatioPct = 0,
   origTokens = 0,
   sentTokens = 0,
+  requestsTotal = 0,
+  adoptedTotal = 0,
+  fastPathTotal = 0,
+  circuitState = 'CLOSED',
 }: BabelLatticeCanvasProps) {
   const strokePrimary =
     theme === 'light'
@@ -53,19 +61,34 @@ function StaticCompressionLattice({
       : theme === 'dark'
         ? 'rgba(94, 106, 210, 0.34)'
         : 'rgba(108, 140, 255, 0.32)';
-  const strokeSecondary =
-    theme === 'light'
-      ? 'rgba(11, 107, 122, 0.32)'
-      : theme === 'dark'
-        ? 'rgba(56, 189, 248, 0.32)'
-        : 'rgba(56, 217, 245, 0.32)';
-  const sentColor = theme === 'light' ? '#0f6b3d' : theme === 'dark' ? '#2eb44d' : '#34d399';
-  const origColor = theme === 'light' ? '#2f45c5' : theme === 'dark' ? '#8c96ff' : '#6c8cff';
-  const coreColor = theme === 'light' ? '#0b6b7a' : theme === 'dark' ? '#38bdf8' : '#38d9f5';
+  const losslessColor = theme === 'light' ? '#0f6b3d' : theme === 'dark' ? '#2eb44d' : '#34d399';
+  const llmColor = theme === 'light' ? '#2f45c5' : theme === 'dark' ? '#8c96ff' : '#6c8cff';
 
+  const normalizedCircuit = String(circuitState || 'CLOSED').toUpperCase();
+  const isCircuitDegraded = normalizedCircuit !== 'CLOSED';
+  const coreColor = isCircuitDegraded
+    ? normalizedCircuit === 'HALF-OPEN'
+      ? theme === 'light'
+        ? '#8f4b04'
+        : theme === 'dark'
+          ? '#e5a00d'
+          : '#f59e0b'
+      : theme === 'light'
+        ? '#9a3412'
+        : theme === 'dark'
+          ? '#f97316'
+          : '#fb923c'
+    : theme === 'light'
+      ? '#0b6b7a'
+      : theme === 'dark'
+        ? '#38bdf8'
+        : '#38d9f5';
+
+  const losslessWeight = Math.max(0, Math.min(1, fastPathTotal / Math.max(1, adoptedTotal)));
   const ratio = Math.max(0, Math.min(85, Number.isFinite(compressionRatioPct) ? compressionRatioPct : 0));
   const retained = origTokens > 0 ? Math.max(0.15, Math.min(1, sentTokens / origTokens)) : 1 - ratio / 100;
   const rightNodeCount = Math.max(3, Math.min(9, Math.round(9 * retained)));
+  const losslessEdgeCount = Math.round(rightNodeCount * losslessWeight);
 
   const leftYs = [34, 56, 78, 100, 122, 144, 166, 188, 210];
   const centerYs = [92, 112, 132, 152];
@@ -83,6 +106,9 @@ function StaticCompressionLattice({
       aria-label="Babel 语义晶格静态视图"
       data-lattice-mode="static-fallback"
       data-lattice-interactive={interactive ? 'true' : 'false'}
+      data-circuit-state={normalizedCircuit}
+      data-lossless-weight={losslessWeight.toFixed(2)}
+      data-requests-total={String(requestsTotal)}
     >
       {/* Left dense original edges converging into compression waist */}
       <g stroke={strokePrimary} strokeWidth="1">
@@ -96,11 +122,28 @@ function StaticCompressionLattice({
         })}
       </g>
 
-      {/* Center waist expanding out to sparse actual sent nodes */}
-      <g stroke={strokeSecondary} strokeWidth="1.2">
+      {/* Center waist expanding out to sparse actual sent nodes (weighted lossless vs LLM lanes) */}
+      <g strokeWidth="1.25">
         {rightYs.map((ry, i) => {
           const cy = centerYs[i % centerYs.length];
-          return <line key={`r-${i}`} x1="320" y1={cy} x2="528" y2={ry} />;
+          const isLossless =
+            losslessEdgeCount >= rightNodeCount
+              ? true
+              : losslessEdgeCount <= 0
+                ? false
+                : Math.floor(((i + 1) * losslessEdgeCount) / rightNodeCount) >
+                  Math.floor((i * losslessEdgeCount) / rightNodeCount);
+          return (
+            <line
+              key={`r-${i}`}
+              x1="320"
+              y1={cy}
+              x2="528"
+              y2={ry}
+              stroke={isLossless ? losslessColor : llmColor}
+              opacity="0.48"
+            />
+          );
         })}
       </g>
 
@@ -111,17 +154,17 @@ function StaticCompressionLattice({
       <g>
         {leftYs.map((ly, i) => (
           <g key={`ln-${i}`}>
-            <rect x="89" y={ly - 3} width="6" height="6" rx="1" fill={origColor} opacity="0.88" />
+            <rect x="89" y={ly - 3} width="6" height="6" rx="1" fill={llmColor} opacity="0.88" />
             {i % 2 === 0 && (
-              <rect x="149" y={ly - 2.5} width="5" height="5" rx="1" fill={origColor} opacity="0.6" />
+              <rect x="149" y={ly - 2.5} width="5" height="5" rx="1" fill={llmColor} opacity="0.6" />
             )}
           </g>
         ))}
       </g>
 
-      {/* Center compression core */}
-      <g>
-        <rect x="302" y="76" width="36" height="92" rx="4" stroke={coreColor} strokeWidth="1.2" opacity="0.7" />
+      {/* Center compression core (amber/coral when circuitState !== CLOSED) */}
+      <g data-testid="static-lattice-waist" data-waist-color={coreColor}>
+        <rect x="302" y="76" width="36" height="92" rx="4" stroke={coreColor} strokeWidth="1.2" opacity="0.78" />
         {centerYs.map((cy, i) => (
           <rect key={`cn-${i}`} x="317" y={cy - 3} width="6" height="6" rx="1" fill={coreColor} />
         ))}
@@ -129,17 +172,36 @@ function StaticCompressionLattice({
 
       {/* Right sparse nodes (actual sent tokens) */}
       <g>
-        {rightYs.map((ry, i) => (
-          <rect key={`rn-${i}`} x="525" y={ry - 3.5} width="7" height="7" rx="1" fill={sentColor} />
-        ))}
+        {rightYs.map((ry, i) => {
+          const isLossless =
+            losslessEdgeCount >= rightNodeCount
+              ? true
+              : losslessEdgeCount <= 0
+                ? false
+                : Math.floor(((i + 1) * losslessEdgeCount) / rightNodeCount) >
+                  Math.floor((i * losslessEdgeCount) / rightNodeCount);
+          return (
+            <rect
+              key={`rn-${i}`}
+              x="525"
+              y={ry - 3.5}
+              width="7"
+              height="7"
+              rx="1"
+              fill={isLossless ? losslessColor : llmColor}
+            />
+          );
+        })}
       </g>
 
       {/* Zone labels */}
       <text x="92" y="234" fill="var(--text-muted)" fontSize="12" fontFamily="var(--font-mono)">
         原始文本 Token（密集）
       </text>
-      <text x="320" y="234" textAnchor="middle" fill="var(--text-secondary)" fontSize="12" fontFamily="var(--font-mono)">
-        压缩收敛 {ratio > 0 ? `-${ratio.toFixed(1)}%` : '待机'}
+      <text x="320" y="234" textAnchor="middle" fill={isCircuitDegraded ? coreColor : 'var(--text-secondary)'} fontSize="12" fontFamily="var(--font-mono)">
+        {isCircuitDegraded
+          ? `压缩核心 ${normalizedCircuit === 'HALF-OPEN' ? '熔断试探' : '熔断直通'}`
+          : `压缩收敛 ${ratio > 0 ? `-${ratio.toFixed(1)}%` : '待机'}`}
       </text>
       <text x="540" y="234" textAnchor="end" fill="var(--text-muted)" fontSize="12" fontFamily="var(--font-mono)">
         实际发送 Token（稀疏）
@@ -170,6 +232,10 @@ export default function BabelLatticeCanvas({
   compressionRatioPct = 0,
   origTokens = 0,
   sentTokens = 0,
+  requestsTotal = 0,
+  adoptedTotal = 0,
+  fastPathTotal = 0,
+  circuitState = 'CLOSED',
 }: BabelLatticeCanvasProps) {
   const [webglSupported, setWebglSupported] = useState(false);
 
@@ -194,6 +260,10 @@ export default function BabelLatticeCanvas({
       compressionRatioPct={compressionRatioPct}
       origTokens={origTokens}
       sentTokens={sentTokens}
+      requestsTotal={requestsTotal}
+      adoptedTotal={adoptedTotal}
+      fastPathTotal={fastPathTotal}
+      circuitState={circuitState}
     />
   );
 
@@ -214,6 +284,10 @@ export default function BabelLatticeCanvas({
             className={className}
             interactive={interactive}
             compressionRatioPct={compressionRatioPct}
+            requestsTotal={requestsTotal}
+            adoptedTotal={adoptedTotal}
+            fastPathTotal={fastPathTotal}
+            circuitState={circuitState}
           />
         </Suspense>
       </LatticeErrorBoundary>

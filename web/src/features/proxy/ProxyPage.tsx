@@ -132,10 +132,34 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const onboardingModalRef = useRef<HTMLElement>(null);
 
+  const closeOnboardingDrawer = useCallback(() => {
+    setOnboardingDrawerOpen(false);
+  }, []);
+
+  const triggerRefresh = useCallback(() => {
+    setRefreshSignal((n) => n + 1);
+  }, []);
+
+  const handleOpenHistory = useMemo(
+    () => (onNavigate ? () => onNavigate('history') : undefined),
+    [onNavigate],
+  );
+
+  const handleDryRunPolicyChanged = useCallback(
+    (action?: 'start' | 'reset' | 'stop' | 'enable_compression') => {
+      if (action === 'stop') {
+        setShowDryRunLab(true);
+      }
+      setRefreshSignal((n) => n + 1);
+      notifyHealthRefresh(onRefreshHealth);
+    },
+    [onRefreshHealth],
+  );
+
   useDialogA11y({
     open: onboardingDrawerOpen,
     containerRef: onboardingModalRef,
-    onClose: () => setOnboardingDrawerOpen(false),
+    onClose: closeOnboardingDrawer,
   });
 
   // A-P2-07: Single canonical source of truth.
@@ -302,6 +326,26 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
     [isProvided, syncFromLogsSnapshot],
   );
 
+  const upstreams = useMemo(
+    () => ({
+      openai: health?.profile?.upstream_openai,
+      anthropic: health?.profile?.upstream_anthropic,
+      gemini: health?.profile?.upstream_gemini,
+      fallbackUrl: health?.profile?.upstream_url,
+    }),
+    [
+      health?.profile?.upstream_anthropic,
+      health?.profile?.upstream_gemini,
+      health?.profile?.upstream_openai,
+      health?.profile?.upstream_url,
+    ],
+  );
+
+  const acceptIdleLogsSnapshot = useCallback(
+    (data: ProxyLogsResponse, meta: { startedAt: number }) => handleSnapshot(data, meta.startedAt),
+    [handleSnapshot],
+  );
+
   // Silent State-A polling (no hidden DOM / aria-hidden focus trap): fetches setup metadata and
   // auto-transitions to State B as soon as the first proxied request arrives.
   useServerQuery<ProxyLogsResponse>({
@@ -309,7 +353,7 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
     deps: [authRevision, refreshSignal],
     enabled: !hasTraffic,
     pollIntervalMs: 5000,
-    acceptResult: (data, meta) => handleSnapshot(data, meta.startedAt),
+    acceptResult: acceptIdleLogsSnapshot,
   });
 
   // Single authoritative runtime badge (never shows "实时编译启用" when offline!)
@@ -561,7 +605,7 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
 
       {/* Expandable 3-Way Decoupled Diagnostics Panel (P1-03) */}
       {showDiagnostics && (
-        <ProxyDiagnosticsPanel onCompleted={() => setRefreshSignal((n) => n + 1)} />
+        <ProxyDiagnosticsPanel onCompleted={triggerRefresh} />
       )}
 
       {/* Expandable Dry-Run Lab (auto-open when Dry-Run active or toggled) */}
@@ -569,13 +613,7 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
         <DryRunLabPanel
           authRevision={authRevision}
           refreshSignal={refreshSignal}
-          onPolicyChanged={(action) => {
-            if (action === 'stop') {
-              setShowDryRunLab(true);
-            }
-            setRefreshSignal((n) => n + 1);
-            notifyHealthRefresh(onRefreshHealth);
-          }}
+          onPolicyChanged={handleDryRunPolicyChanged}
         />
       )}
 
@@ -586,7 +624,7 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
             health={health}
             setup={snapshot?.setup}
             onNavigate={onNavigate}
-            onTrafficProbeDone={() => setRefreshSignal((n) => n + 1)}
+            onTrafficProbeDone={triggerRefresh}
           />
         </div>
       ) : (
@@ -784,12 +822,7 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
               proxySpeed={proxySpeed}
               breakdown={breakdown}
               setup={snapshot?.setup}
-              upstreams={{
-                openai: health?.profile?.upstream_openai,
-                anthropic: health?.profile?.upstream_anthropic,
-                gemini: health?.profile?.upstream_gemini,
-                fallbackUrl: health?.profile?.upstream_url,
-              }}
+              upstreams={upstreams}
             />
           </div>
 
@@ -799,7 +832,7 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
             refreshSignal={refreshSignal}
             compactMobileLimit={5}
             onSnapshot={handleSnapshot}
-            onOpenHistory={onNavigate ? () => onNavigate('history') : undefined}
+            onOpenHistory={handleOpenHistory}
           />
 
           {/* Compact Strategy Footer Bar + Expandable Strategy Drawer */}
@@ -936,12 +969,7 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
               proxySpeed={proxySpeed}
               breakdown={breakdown}
               setup={snapshot?.setup}
-              upstreams={{
-                openai: health?.profile?.upstream_openai,
-                anthropic: health?.profile?.upstream_anthropic,
-                gemini: health?.profile?.upstream_gemini,
-                fallbackUrl: health?.profile?.upstream_url,
-              }}
+              upstreams={upstreams}
             />
           </div>
 
@@ -950,6 +978,7 @@ export default function ProxyPage({ health: propHealth, authRevision, onNavigate
             requestsTotal={requestsTotal}
             adoptedTotal={adoptedTotal}
             fastPathTotal={Number(metrics?.fast_path_hit_total ?? 0)}
+            circuitState={circuitState}
             origTokens={fullOrigTokens}
             sentTokens={fullSentTokens}
             savingsRatePct={fullSavingsRatePct}

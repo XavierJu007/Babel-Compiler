@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { Box, ChevronDown, ChevronUp, Maximize2, Minimize2, Sparkles } from 'lucide-react';
 import { useLowPower } from '../../runtime/LowPowerContext';
 import BabelLatticeCanvas from '../three/BabelLatticeCanvas';
@@ -10,16 +10,18 @@ export interface ProxyLatticeShowcaseProps {
   requestsTotal: number;
   adoptedTotal: number;
   fastPathTotal: number;
+  circuitState?: string;
   origTokens?: number;
   sentTokens?: number;
   savingsRatePct?: number;
   defaultOpen?: boolean;
 }
 
-export default function ProxyLatticeShowcase({
+function ProxyLatticeShowcaseInner({
   requestsTotal,
   adoptedTotal,
   fastPathTotal,
+  circuitState = 'CLOSED',
   origTokens = 0,
   sentTokens = 0,
   savingsRatePct = 0,
@@ -32,6 +34,8 @@ export default function ProxyLatticeShowcase({
   const [interactive3D, setInteractive3D] = useState(false);
 
   const effective3D = interactive3D && !lowPower;
+  const normalizedCircuit = String(circuitState || 'CLOSED').toUpperCase();
+  const isCircuitDegraded = normalizedCircuit !== 'CLOSED';
 
   return (
     <section
@@ -57,6 +61,12 @@ export default function ProxyLatticeShowcase({
               <span>语义压缩 {adoptedTotal.toLocaleString()}</span>
             </span>
             <span>总样本 {requestsTotal.toLocaleString()}</span>
+            {isCircuitDegraded && (
+              <StatusTag
+                tone={normalizedCircuit === 'HALF-OPEN' ? 'warn' : 'degraded'}
+                label={normalizedCircuit === 'HALF-OPEN' ? '熔断试探' : '熔断直通'}
+              />
+            )}
             {lowPower && <StatusTag tone="neutral" label="低功耗静态" />}
           </div>
         </div>
@@ -128,6 +138,10 @@ export default function ProxyLatticeShowcase({
             compressionRatioPct={savingsRatePct}
             origTokens={origTokens}
             sentTokens={sentTokens}
+            requestsTotal={requestsTotal}
+            adoptedTotal={adoptedTotal}
+            fastPathTotal={fastPathTotal}
+            circuitState={normalizedCircuit}
             className="h-full w-full"
           />
           <div className="pointer-events-none absolute top-2 right-3 hidden font-mono text-xs text-[var(--text-muted)] sm:block">
@@ -140,3 +154,8 @@ export default function ProxyLatticeShowcase({
     </section>
   );
 }
+
+const ProxyLatticeShowcase = memo(ProxyLatticeShowcaseInner);
+ProxyLatticeShowcase.displayName = 'ProxyLatticeShowcase';
+
+export default ProxyLatticeShowcase;

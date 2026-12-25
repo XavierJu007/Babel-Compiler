@@ -1,12 +1,13 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { apiClient } from '../../../api/client';
 import type { HealthResponse } from '../../../api/types';
 import { ToastProvider } from '../../../components/ui/ToastProvider';
 import { LowPowerProvider } from '../../../runtime/LowPowerContext';
 import { RuntimeProvider } from '../../../runtime/RuntimeContext';
 import FirstRunOnboarding from './FirstRunOnboarding';
 
-function makeHealth(): HealthResponse {
+function makeHealth(overrides: Partial<HealthResponse> = {}): HealthResponse {
   return {
     status: 'ok',
     version: 'v2.3.0',
@@ -17,12 +18,19 @@ function makeHealth(): HealthResponse {
     metrics: {} as HealthResponse['metrics'],
     roi: {} as HealthResponse['roi'],
     breakdown: { by_role: {}, by_protocol: {} },
-    profile: {} as HealthResponse['profile'],
+    profile: {
+      name: 'main',
+      model: '',
+      upstream_anthropic: 'https://api.anthropic.com',
+      upstream_openai: 'https://api.openai.com/v1',
+      upstream_gemini: '',
+    } as HealthResponse['profile'],
     cache: { entries: 0, bytes: 0 },
+    ...overrides,
   };
 }
 
-describe('FirstRunOnboarding copy timer lifecycle', () => {
+describe('FirstRunOnboarding', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     Object.defineProperty(navigator, 'clipboard', {
@@ -80,5 +88,112 @@ describe('FirstRunOnboarding copy timer lifecycle', () => {
     const clearsBeforeUnmount = clearTimeoutSpy.mock.calls.length;
     unmount();
     expect(clearTimeoutSpy.mock.calls.length).toBeGreaterThan(clearsBeforeUnmount);
+  });
+
+  it('renders guided 3-step live verification stepper with inline upstream & compiler probes and diagnostics toggle', async () => {
+    const testUpstreamSpy = vi
+      .spyOn(apiClient, 'testUpstream')
+      .mockResolvedValueOnce({
+        ok: true,
+        test_kind: 'upstream',
+        protocol: 'anthropic',
+        configured: true,
+        reachable: true,
+        auth_checked: false,
+        status_code: 200,
+        latency_ms: 42,
+        target_url: 'https://api.anthropic.com',
+        detail: 'Anthropic 上游连通可达',
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        test_kind: 'upstream',
+        protocol: 'openai',
+        configured: true,
+        reachable: false,
+        auth_checked: false,
+        status_code: 502,
+        latency_ms: 88,
+        target_url: 'https://api.openai.com/v1',
+        detail: '无法连接到 OpenAI 上游',
+        hint: '请检查代理或中转站地址',
+      });
+
+    const testCompilerSpy = vi
+      .spyOn(apiClient, 'testCompiler')
+      .mockResolvedValueOnce({
+        ok: true,
+        test_kind: 'compiler',
+        detail: '200 OK',
+        latency_ms: 63,
+        status_code: 200,
+        target_url: 'https://api.deepseek.com/chat/completions',
+        model: 'deepseek-chat',
+      })
+      .mockRejectedValueOnce(new Error('编译模型鉴权失败 (401)'));
+
+    const health = makeHealth();
+    render(
+      <ToastProvider>
+        <LowPowerProvider>
+          <RuntimeProvider initialHealth={health} disableAutoPolling>
+            <FirstRunOnboarding health={health} />
+          </RuntimeProvider>
+        </LowPowerProvider>
+      </ToastProvider>,
+    );
+
+    const stepper = screen.getByTestId('onboarding-verification-stepper');
+    const step1 = within(stepper).getByTestId('onboarding-step-upstream');
+    const step2 = within(stepper).getByTestId('onboarding-step-compiler');
+    const step3 = within(stepper).getByTestId('onboarding-step-traffic');
+
+    // Initial states: Step 1 untested, Step 2 optional local-only, Step 3 listening
+    expect(step1).toHaveAttribute('data-step-status', 'untested');
+    expect(step1).toHaveTextContent('未测试');
+    expect(step2).toHaveAttribute('data-step-status', 'optional');
+    expect(step2).toHaveTextContent('可选 · 仅本地无损');
+    expect(step3).toHaveAttribute('data-step-status', 'listening');
+    expect(within(step3).getByTestId('onboarding-traffic-readiness')).toHaveTextContent(/等待第一条客户端请求/);
+
+    // Step 1 inline trigger -> pass for anthropic
+    fireEvent.click(within(step1).getByRole('button', { name: '测试上游连通' }));
+    await waitFor(() => {
+      expect(testUpstreamSpy).toHaveBeenCalledWith({ protocol: 'anthropic', profile_name: 'main' });
+      expect(step1).toHaveAttribute('data-step-status', 'passed');
+    });
+    expect(within(step1).getByTestId('onboarding-upstream-result')).toHaveTextContent('Anthropic 上游连通可达');
+    expect(within(step1).getByTestId('onboarding-upstream-result')).toHaveTextContent('42 ms');
+
+    // Switch client to Codex (openai protocol) -> Step 1 resets to untested for openai, then fails cleanly
+    fireEvent.click(screen.getByRole('button', { name: 'Codex' }));
+    expect(step1).toHaveAttribute('data-step-status', 'untested');
+    fireEvent.click(within(step1).getByRole('button', { name: '测试上游连通' }));
+    await waitFor(() => {
+      expect(testUpstreamSpy).toHaveBeenLastCalledWith({ protocol: 'openai', profile_name: 'main' });
+      expect(step1).toHaveAttribute('data-step-status', 'failed');
+    });
+    expect(within(step1).getByTestId('onboarding-upstream-result')).toHaveTextContent('无法连接到 OpenAI 上游');
+    expect(within(step1).getByTestId('onboarding-upstream-result')).toHaveTextContent('请检查代理或中转站地址');
+
+    // Step 2 inline compiler probe -> pass, then failure on re-probe
+    fireEvent.click(within(step2).getByRole('button', { name: '探测编译器' }));
+    await waitFor(() => {
+      expect(testCompilerSpy).toHaveBeenCalledTimes(1);
+      expect(step2).toHaveAttribute('data-step-status', 'passed');
+    });
+    expect(within(step2).getByTestId('onboarding-compiler-result')).toHaveTextContent('deepseek-chat');
+    expect(within(step2).getByTestId('onboarding-compiler-result')).toHaveTextContent('63 ms');
+
+    fireEvent.click(within(step2).getByRole('button', { name: '探测编译器' }));
+    await waitFor(() => {
+      expect(testCompilerSpy).toHaveBeenCalledTimes(2);
+      expect(step2).toHaveAttribute('data-step-status', 'failed');
+    });
+    expect(within(step2).getByTestId('onboarding-compiler-result')).toHaveTextContent('编译模型鉴权失败 (401)');
+
+    // Step 3 keeps ProxyDiagnosticsPanel toggle accessible
+    fireEvent.click(within(step3).getByRole('button', { name: '检查连接' }));
+    expect(await screen.findByTestId('decoupled-test-panel')).toBeInTheDocument();
   });
 });

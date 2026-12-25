@@ -100,6 +100,8 @@ export interface BlockReason {
   reason_code: string;
   reason_label: string;
   validation_method?: string;
+  orig_tokens?: number;
+  saved_tokens?: number;
 }
 
 export interface UpstreamProfileSummary {
@@ -294,6 +296,7 @@ export interface StageTiming {
   label: string;
   executed?: boolean;
   status: StageStatus | string;
+  start_offset_ms?: number;
   duration_ms: number;
   method?: string;
   detail?: string;

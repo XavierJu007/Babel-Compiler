@@ -11,11 +11,13 @@ import {
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   X,
 } from 'lucide-react';
 import { redactDiagnosticText } from '../../api/client';
 import type {
   AuditHistoryEntry,
+  BlockReason,
   ProxyLog,
   RequestMetering,
   StageTiming,
@@ -29,6 +31,7 @@ import StatusTag, { type StatusTone } from '../../components/ui/StatusTag';
 import Tabs, { type TabItem } from '../../components/ui/Tabs';
 import { useToast } from '../../components/ui/ToastProvider';
 import { useDialogA11y } from '../../components/ui/useDialogA11y';
+import { useOptionalDrafts } from '../../runtime/DraftsContext';
 import { decisionMeta, explainReason } from '../formatting/reasons';
 import { formatStrategyLabel } from '../formatting/strategies';
 import {
@@ -253,6 +256,224 @@ function formatStageDuration(st: StageTiming, meta: StageVisualMeta): string {
   return formatDurationMs(st.duration_ms);
 }
 
+type StageCategory = 'local_fast' | 'llm_compile' | 'validate_repair' | 'upstream';
+
+interface WaterfallRow {
+  stage: StageTiming;
+  meta: StageVisualMeta;
+  category: StageCategory;
+  barColor: string;
+  hasMeasuredDuration: boolean;
+  startMs: number;
+  durationMs: number;
+  leftPct: number;
+  widthPct: number;
+}
+
+function classifyStageCategory(st: StageTiming, meta: StageVisualMeta): StageCategory {
+  const name = String(st.name || '').toLowerCase();
+  const method = String(st.method || '').toLowerCase();
+  if (name.includes('upstream')) return 'upstream';
+  if (
+    name.includes('validate') ||
+    name.includes('schema') ||
+    name.includes('repair') ||
+    name.includes('guard') ||
+    method.includes('repair') ||
+    method.includes('guard') ||
+    method.includes('blind') ||
+    method.includes('compare')
+  ) {
+    return 'validate_repair';
+  }
+  if (
+    name.includes('llm') ||
+    name === 'compile' ||
+    method.includes('llm_compile') ||
+    method.includes('llm_parallel') ||
+    method === 'deep'
+  ) {
+    return 'llm_compile';
+  }
+  if (meta.executed && typeof st.duration_ms === 'number' && st.duration_ms > 0 && st.duration_ms < 1) {
+    return 'local_fast';
+  }
+  return 'local_fast';
+}
+
+function resolveWaterfallBarColor(category: StageCategory, meta: StageVisualMeta): string {
+  if (meta.normalizedStatus === 'failed') return 'var(--status-error)';
+  if (meta.normalizedStatus === 'fallback') return 'var(--status-degraded)';
+  if (meta.normalizedStatus === 'reused_rejection') return 'var(--status-warn)';
+  if (meta.normalizedStatus === 'reused_validation') return 'var(--status-cache)';
+  switch (category) {
+    case 'local_fast':
+      return 'var(--status-local)';
+    case 'llm_compile':
+      return 'var(--status-cache)';
+    case 'validate_repair':
+      return 'var(--status-ok)';
+    case 'upstream':
+      return 'var(--accent-primary)';
+  }
+}
+
+function buildWaterfallRows(
+  stages: StageTiming[],
+  totalElapsedMs?: number,
+): { rows: WaterfallRow[]; totalMs: number } {
+  let cursorMs = 0;
+  const prelim = stages.map((stage) => {
+    const meta = resolveStageMeta(stage);
+    const category = classifyStageCategory(stage, meta);
+    const barColor = resolveWaterfallBarColor(category, meta);
+    const hasMeasuredDuration =
+      meta.executed &&
+      typeof stage.duration_ms === 'number' &&
+      Number.isFinite(stage.duration_ms) &&
+      stage.duration_ms > 0;
+    const hasExplicitOffset =
+      typeof stage.start_offset_ms === 'number' &&
+      Number.isFinite(stage.start_offset_ms) &&
+      stage.start_offset_ms >= 0;
+
+    let startMs = 0;
+    const durationMs = hasMeasuredDuration ? stage.duration_ms : 0;
+    if (meta.executed) {
+      startMs = hasExplicitOffset ? stage.start_offset_ms! : cursorMs;
+      cursorMs = Math.max(cursorMs, startMs + durationMs);
+    }
+
+    return {
+      stage,
+      meta,
+      category,
+      barColor,
+      hasMeasuredDuration,
+      startMs,
+      durationMs,
+    };
+  });
+
+  const maxStageEnd = prelim.reduce(
+    (max, item) => (item.hasMeasuredDuration ? Math.max(max, item.startMs + item.durationMs) : max),
+    0,
+  );
+  const elapsed =
+    typeof totalElapsedMs === 'number' && Number.isFinite(totalElapsedMs) && totalElapsedMs > 0
+      ? totalElapsedMs
+      : 0;
+  const totalMs = Math.max(elapsed, maxStageEnd);
+
+  const rows: WaterfallRow[] = prelim.map((item) => {
+    if (!item.hasMeasuredDuration || totalMs <= 0) {
+      return { ...item, leftPct: 0, widthPct: 0 };
+    }
+    const leftPct = Math.min(98.5, Math.max(0, (item.startMs / totalMs) * 100));
+    const rawWidthPct = (item.durationMs / totalMs) * 100;
+    const widthPct = Math.min(100 - leftPct, Math.max(1.5, rawWidthPct));
+    return { ...item, leftPct, widthPct };
+  });
+
+  return { rows, totalMs };
+}
+
+type RoleBucketKey = 'system' | 'tools' | 'tool_result' | 'history' | 'user' | 'other';
+
+interface RoleTokenDeltaItem {
+  key: RoleBucketKey;
+  label: string;
+  color: string;
+  origTokens: number;
+  savedTokens: number;
+  sharePct: number;
+  savedPct: number;
+}
+
+const ROLE_BUCKET_ORDER: RoleBucketKey[] = ['system', 'tools', 'tool_result', 'history', 'user', 'other'];
+
+const ROLE_BUCKET_META: Record<RoleBucketKey, { label: string; color: string }> = {
+  system: { label: 'system', color: 'var(--accent-primary)' },
+  tools: { label: 'tools', color: 'var(--status-cache)' },
+  tool_result: { label: 'tool_result', color: 'var(--status-local)' },
+  history: { label: 'history', color: 'var(--status-warn)' },
+  user: { label: 'user', color: 'var(--status-ok)' },
+  other: { label: 'other', color: 'var(--text-muted)' },
+};
+
+function normalizeRoleBucket(rawRole?: string): RoleBucketKey {
+  const r = String(rawRole || '').trim().toLowerCase();
+  if (!r) return 'other';
+  if (r === 'system' || r === 'developer' || r === 'instructions' || r.startsWith('system')) return 'system';
+  if (
+    r === 'tool_result' ||
+    r === 'tool_results' ||
+    r === 'tool' ||
+    r.includes('tool_result') ||
+    r.startsWith('tool:')
+  ) {
+    return 'tool_result';
+  }
+  if (r === 'tools' || r.includes('tool_schema') || r.includes('tool_def') || r.startsWith('tools')) return 'tools';
+  if (r === 'history' || r === 'assistant' || r.includes('history')) return 'history';
+  if (r === 'user' || r.startsWith('user')) return 'user';
+  return 'other';
+}
+
+function aggregateRoleTokenDeltas(blockReasons?: BlockReason[]): {
+  items: RoleTokenDeltaItem[];
+  totalOrig: number;
+  totalSaved: number;
+} {
+  if (!Array.isArray(blockReasons) || blockReasons.length === 0) {
+    return { items: [], totalOrig: 0, totalSaved: 0 };
+  }
+
+  const totals = new Map<RoleBucketKey, { orig: number; saved: number }>();
+  for (const br of blockReasons) {
+    const orig = typeof br.orig_tokens === 'number' && Number.isFinite(br.orig_tokens) && br.orig_tokens > 0 ? br.orig_tokens : 0;
+    const saved =
+      typeof br.saved_tokens === 'number' && Number.isFinite(br.saved_tokens) && br.saved_tokens > 0 ? br.saved_tokens : 0;
+    if (orig <= 0 && saved <= 0) continue;
+    const key = normalizeRoleBucket(br.role);
+    const prev = totals.get(key) ?? { orig: 0, saved: 0 };
+    prev.orig += orig;
+    prev.saved += saved;
+    totals.set(key, prev);
+  }
+
+  if (totals.size === 0) {
+    return { items: [], totalOrig: 0, totalSaved: 0 };
+  }
+
+  let totalOrig = 0;
+  let totalSaved = 0;
+  for (const val of totals.values()) {
+    totalOrig += val.orig;
+    totalSaved += val.saved;
+  }
+
+  const denominator = totalOrig > 0 ? totalOrig : Math.max(1, totalSaved);
+  const items: RoleTokenDeltaItem[] = [];
+  for (const key of ROLE_BUCKET_ORDER) {
+    const val = totals.get(key);
+    if (!val) continue;
+    const weight = totalOrig > 0 ? val.orig : val.saved;
+    const meta = ROLE_BUCKET_META[key];
+    items.push({
+      key,
+      label: meta.label,
+      color: meta.color,
+      origTokens: val.orig,
+      savedTokens: val.saved,
+      sharePct: Math.max(2, (weight / denominator) * 100),
+      savedPct: val.orig > 0 ? Math.min(100, (val.saved / val.orig) * 100) : 0,
+    });
+  }
+
+  return { items, totalOrig, totalSaved };
+}
+
 function deriveStages(record: InspectorRecord): StageTiming[] {
   if (Array.isArray(record.stages) && record.stages.length > 0) {
     return record.stages;
@@ -458,6 +679,7 @@ export default function RequestInspectorDrawer({
   onRetry,
 }: RequestInspectorDrawerProps) {
   const { pushToast } = useToast();
+  const drafts = useOptionalDrafts();
   const [activeTab, setActiveTab] = useState<InspectorTabId>('diff');
   const [copied, setCopied] = useState(false);
   const drawerRef = useRef<HTMLElement>(null);
@@ -487,6 +709,8 @@ export default function RequestInspectorDrawer({
     [record],
   );
   const stages = useMemo(() => (record ? deriveStages(record) : []), [record]);
+  const waterfall = useMemo(() => buildWaterfallRows(stages, record?.elapsed_ms), [record?.elapsed_ms, stages]);
+  const roleTokenDeltas = useMemo(() => aggregateRoleTokenDeltas(record?.block_reasons), [record?.block_reasons]);
   const metering = useMemo(() => (record ? deriveMetering(record) : null), [record]);
   const dryRun = useMemo(() => (record ? isDryRunRecord(record) : false), [record]);
   const rejected = useMemo(() => (record ? isRejectedRecord(record) : false), [record]);
@@ -596,6 +820,22 @@ export default function RequestInspectorDrawer({
     }
   };
 
+  const canSimulateInCompiler = Boolean(record && record.original && record.original.trim().length > 0);
+
+  const handleSimulateInCompiler = () => {
+    if (!record || !record.original) return;
+    try {
+      sessionStorage.setItem('babel:compiler_open_compare', '1');
+    } catch {
+      // Ignore storage access errors in restricted contexts.
+    }
+    drafts?.setCompilerInput(record.original);
+    onClose();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('babel:navigate-tab', { detail: 'compiler' }));
+    }
+  };
+
   const renderStageIcon = (stageMeta: StageVisualMeta) => {
     switch (stageMeta.normalizedStatus) {
       case 'passed':
@@ -659,7 +899,13 @@ export default function RequestInspectorDrawer({
             </div>
 
             {record && (
-              <div className="shrink-0">
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                {canSimulateInCompiler && (
+                  <Button size="sm" variant="secondary" onClick={handleSimulateInCompiler}>
+                    <Sparkles className="h-3 w-3 text-[var(--accent-fg)]" aria-hidden="true" />
+                    <span>在编译台模拟策略</span>
+                  </Button>
+                )}
                 <Button size="sm" variant="secondary" onClick={() => void handleCopyDiag()}>
                   {copied ? (
                     <>
@@ -810,17 +1056,42 @@ export default function RequestInspectorDrawer({
                 </div>
               </div>
 
-              {/* Evidence-Driven Pipeline Checklist Preview (R2-P1-05) */}
+              {/* Evidence-Driven Pipeline Waterfall Timeline (R2-P1-05 + H1 Waterfall) */}
               <div
                 data-testid="inspector-stage-checklist"
-                className="space-y-1.5 border-t border-b border-[var(--border-subtle)] py-3"
+                className="space-y-2 border-t border-b border-[var(--border-subtle)] py-3"
               >
-                <div className="text-xs font-semibold text-[var(--text-primary)]">
-                  {hasRealStages ? '请求处理过程（真实阶段观测）' : '请求处理过程（由审计字段推断）'}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-semibold text-[var(--text-primary)]">
+                    {hasRealStages ? '请求处理过程（真实阶段观测）' : '请求处理过程（由审计字段推断）'}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3 font-mono text-xs text-[var(--text-muted)] tabular-nums">
+                    <span className="inline-flex items-center gap-1">
+                      <span className="h-2 w-2 rounded-[2px] bg-[var(--status-local)]" aria-hidden="true" />
+                      <span>本地快路径</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="h-2 w-2 rounded-[2px] bg-[var(--status-cache)]" aria-hidden="true" />
+                      <span>LLM 编译</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="h-2 w-2 rounded-[2px] bg-[var(--status-ok)]" aria-hidden="true" />
+                      <span>校验/修复</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="h-2 w-2 rounded-[2px] bg-[var(--accent-primary)]" aria-hidden="true" />
+                      <span>上游转发</span>
+                    </span>
+                    {waterfall.totalMs > 0 && (
+                      <span data-testid="waterfall-axis-total" className="text-[var(--text-secondary)]">
+                        0 ms — {formatDurationMs(waterfall.totalMs)}
+                      </span>
+                    )}
+                  </div>
                 </div>
-                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                  {stages.map((st, idx) => {
-                    const stMeta = resolveStageMeta(st);
+                <div className="space-y-1.5">
+                  {waterfall.rows.map((row, idx) => {
+                    const { stage: st, meta: stMeta } = row;
                     const durationText = formatStageDuration(st, stMeta);
                     const attemptTrail = formatAttemptTrail(st.attempts);
                     const rawDisposition = formatFinalDisposition(st.final_disposition);
@@ -835,7 +1106,7 @@ export default function RequestInspectorDrawer({
                         data-stage-status={stMeta.normalizedStatus}
                         data-stage-method={st.method || ''}
                         className={[
-                          'rounded-[4px] px-2.5 py-1.5 text-xs',
+                          'space-y-1.5 rounded-[4px] px-2.5 py-2 text-xs',
                           isFailed
                             ? 'border border-[var(--status-error)]/40 bg-[var(--status-error-tint)]'
                             : 'bg-[var(--bg-inset)]',
@@ -866,13 +1137,42 @@ export default function RequestInspectorDrawer({
                           </span>
                           <span className="flex shrink-0 items-center gap-1.5 font-mono text-xs tabular-nums">
                             <StatusTag tone={stMeta.tone} label={stMeta.label} />
-                            <span className="text-[var(--text-muted)]">{durationText}</span>
+                            <span className="min-w-[4.25rem] text-right text-[var(--text-muted)]">
+                              {durationText}
+                            </span>
                           </span>
                         </div>
+
+                        {/* Proportional horizontal waterfall track */}
+                        <div
+                          className={[
+                            'relative h-2 w-full overflow-hidden rounded-[4px] border bg-[var(--bg-surface)]',
+                            stMeta.executed
+                              ? 'border-[var(--border-subtle)]'
+                              : 'border-dashed border-[var(--border-subtle)] opacity-55',
+                          ].join(' ')}
+                          data-waterfall-unexecuted={stMeta.executed ? undefined : 'true'}
+                        >
+                          {row.hasMeasuredDuration && waterfall.totalMs > 0 && (
+                            <div
+                              data-testid="waterfall-bar"
+                              data-stage-category={row.category}
+                              data-start-ms={row.startMs.toFixed(2)}
+                              data-duration-ms={row.durationMs.toFixed(2)}
+                              className="absolute top-0 bottom-0 rounded-[4px]"
+                              style={{
+                                left: `${row.leftPct}%`,
+                                width: `${row.widthPct}%`,
+                                backgroundColor: row.barColor,
+                              }}
+                            />
+                          )}
+                        </div>
+
                         {(attemptTrail || disposition) && (
                           <div
                             data-testid="stage-attempt-trail"
-                            className="mt-1 flex flex-wrap items-center gap-1.5 pl-5 font-mono text-xs text-[var(--text-secondary)]"
+                            className="flex flex-wrap items-center gap-1.5 pl-5 font-mono text-xs text-[var(--text-secondary)]"
                           >
                             {attemptTrail && <span>{attemptTrail}</span>}
                             {disposition && <StatusTag tone={disposition.tone} label={disposition.label} />}
@@ -883,6 +1183,87 @@ export default function RequestInspectorDrawer({
                   })}
                 </div>
               </div>
+
+              {/* Token-Role Delta Bar (rendered when block_reasons carry orig_tokens / saved_tokens > 0) */}
+              {roleTokenDeltas.items.length > 0 && (
+                <div
+                  data-testid="inspector-role-delta-bar"
+                  className="space-y-2 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface-2)] px-3.5 py-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-[var(--text-primary)]">角色 Token 缩减分布</span>
+                    <span className="font-mono text-xs text-[var(--text-secondary)] tabular-nums">
+                      原 {formatExactTokens(roleTokenDeltas.totalOrig)} tok → 省{' '}
+                      <strong className="text-[var(--status-ok)]">
+                        {formatExactTokens(roleTokenDeltas.totalSaved)} tok
+                      </strong>
+                    </span>
+                  </div>
+
+                  {/* Stacked proportional bar across roles */}
+                  <div
+                    className="flex h-3 w-full overflow-hidden rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)]"
+                    role="img"
+                    aria-label="按消息角色分布的 Token 占比条"
+                  >
+                    {roleTokenDeltas.items.map((item) => (
+                      <div
+                        key={item.key}
+                        data-testid={`role-delta-segment-${item.key}`}
+                        title={`${item.label}: ${formatExactTokens(item.origTokens)} → 省 ${formatExactTokens(item.savedTokens)} tok`}
+                        className="h-full border-r border-[var(--bg-surface)] last:border-r-0"
+                        style={{
+                          width: `${item.sharePct}%`,
+                          backgroundColor: item.color,
+                        }}
+                      />
+                    ))}
+                  </div>
+
+                  {/* Per-role before -> saved breakdown */}
+                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+                    {roleTokenDeltas.items.map((item) => (
+                      <div
+                        key={item.key}
+                        data-testid="role-delta-item"
+                        data-role={item.key}
+                        className="space-y-1 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2.5 py-1.5 font-mono text-xs tabular-nums"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-[var(--text-primary)]">
+                            <span
+                              className="h-2 w-2 shrink-0 rounded-[2px]"
+                              style={{ backgroundColor: item.color }}
+                              aria-hidden="true"
+                            />
+                            <span className="font-medium">{item.label}</span>
+                          </span>
+                          <span
+                            className={
+                              item.savedTokens > 0 ? 'font-medium text-[var(--status-ok)]' : 'text-[var(--text-muted)]'
+                            }
+                          >
+                            {item.savedTokens > 0 ? `-${formatExactTokens(item.savedTokens)} tok` : '0 tok'}
+                          </span>
+                        </div>
+                        <div className="text-[var(--text-muted)]">
+                          {formatExactTokens(item.origTokens)} → 省 {formatExactTokens(item.savedTokens)} tok
+                          {item.savedPct > 0 ? ` (-${item.savedPct.toFixed(1)}%)` : ''}
+                        </div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-[4px] bg-[var(--bg-surface)]">
+                          <div
+                            className="h-full rounded-[4px]"
+                            style={{
+                              width: `${item.savedPct > 0 ? Math.max(4, item.savedPct) : 0}%`,
+                              backgroundColor: item.color,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* 3 Inspector Tabs */}
               <Tabs

@@ -293,6 +293,137 @@ describe('api/client', () => {
     expect((fetchMock.mock.calls[6]?.[1]?.headers as Record<string, string>)['If-None-Match']).toBe('W/"sav-24h"');
   });
 
+  it('caches /api/ledger and /api/dry-run/lab with If-None-Match + 304 reuse and isolates cache by auth scope', async () => {
+    setBabelAuthToken('tok-ledger-a');
+
+    const ledger24hPayload = { range: '24h', ledger_total_saved_tokens: 4200 };
+    const ledger7dPayload = { range: '7d', ledger_total_saved_tokens: 18900 };
+    const dryRunPayload = { active: true, observed_requests: 12, potential_saved_tokens: 960 };
+    const ledgerAfterTokenSwitch = { range: '24h', ledger_total_saved_tokens: 4300 };
+    const dryRunAfterDirectStorageMutation = { active: false, observed_requests: 15, potential_saved_tokens: 1120 };
+
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      // 1. Prime /api/ledger?range=24h
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(ledger24hPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: 'W/"ledger-24h-v1"' },
+        }),
+      )
+      // 2. 304 hit for /api/ledger?range=24h
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 304,
+          headers: { ETag: 'W/"ledger-24h-v1"' },
+        }),
+      )
+      // 3. Separate query slot /api/ledger?range=7d -> must not send 24h ETag
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(ledger7dPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: 'W/"ledger-7d-v1"' },
+        }),
+      )
+      // 4. Prime /api/dry-run/lab
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(dryRunPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: 'W/"dryrun-v1"' },
+        }),
+      )
+      // 5. 304 hit for /api/dry-run/lab
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 304,
+          headers: { ETag: 'W/"dryrun-v1"' },
+        }),
+      )
+      // 6. Auth token switch via setBabelAuthToken clears /api/ledger cache
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(ledgerAfterTokenSwitch), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: 'W/"ledger-24h-v2"' },
+        }),
+      )
+      // 7. Prime /api/dry-run/lab under new token before direct sessionStorage mutation
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(dryRunPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: 'W/"dryrun-v2"' },
+        }),
+      )
+      // 8. Direct sessionStorage mutation isolates /api/dry-run/lab cache across auth scopes
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(dryRunAfterDirectStorageMutation), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: 'W/"dryrun-v3"' },
+        }),
+      )
+      // 9. Mutating POST /api/dry-run/lab invalidates cache
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ status: 'ok', lab: dryRunAfterDirectStorageMutation }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      // 10. Subsequent GET /api/dry-run/lab must NOT send stale If-None-Match
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(dryRunAfterDirectStorageMutation), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ETag: 'W/"dryrun-v4"' },
+        }),
+      );
+
+    const parseSpy = vi.spyOn(JSON, 'parse');
+
+    expect(await apiClient.getLedger('24h')).toEqual(ledger24hPayload);
+    expect(fetchMock.mock.calls[0]?.[1]?.cache).toBe('no-store');
+    expect((fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>)['If-None-Match']).toBeUndefined();
+
+    const parsesBeforeLedger304 = parseSpy.mock.calls.length;
+    expect(await apiClient.getLedger('24h')).toEqual(ledger24hPayload);
+    expect(parseSpy.mock.calls.length).toBe(parsesBeforeLedger304);
+    expect(fetchMock.mock.calls[1]?.[1]?.cache).toBe('no-store');
+    expect((fetchMock.mock.calls[1]?.[1]?.headers as Record<string, string>)['If-None-Match']).toBe(
+      'W/"ledger-24h-v1"',
+    );
+
+    expect(await apiClient.getLedger('7d')).toEqual(ledger7dPayload);
+    expect((fetchMock.mock.calls[2]?.[1]?.headers as Record<string, string>)['If-None-Match']).toBeUndefined();
+
+    expect(await apiClient.getDryRunLab()).toEqual(dryRunPayload);
+    expect((fetchMock.mock.calls[3]?.[1]?.headers as Record<string, string>)['If-None-Match']).toBeUndefined();
+
+    const parsesBeforeDryRun304 = parseSpy.mock.calls.length;
+    expect(await apiClient.getDryRunLab()).toEqual(dryRunPayload);
+    expect(parseSpy.mock.calls.length).toBe(parsesBeforeDryRun304);
+    expect(fetchMock.mock.calls[4]?.[1]?.cache).toBe('no-store');
+    expect((fetchMock.mock.calls[4]?.[1]?.headers as Record<string, string>)['If-None-Match']).toBe('W/"dryrun-v1"');
+
+    // Auth-scope isolation via setBabelAuthToken
+    setBabelAuthToken('tok-ledger-b');
+    expect(await apiClient.getLedger('24h')).toEqual(ledgerAfterTokenSwitch);
+    expect((fetchMock.mock.calls[5]?.[1]?.headers as Record<string, string>)['If-None-Match']).toBeUndefined();
+    expect((fetchMock.mock.calls[5]?.[1]?.headers as Record<string, string>)['X-Babel-Auth-Token']).toBe(
+      'tok-ledger-b',
+    );
+
+    // Prime /api/dry-run/lab under tok-ledger-b, then mutate sessionStorage directly to tok-ledger-c
+    expect(await apiClient.getDryRunLab()).toEqual(dryRunPayload);
+    sessionStorage.setItem(AUTH_TOKEN_STORAGE_KEY, 'tok-ledger-c');
+    expect(await apiClient.getDryRunLab()).toEqual(dryRunAfterDirectStorageMutation);
+    expect((fetchMock.mock.calls[7]?.[1]?.headers as Record<string, string>)['If-None-Match']).toBeUndefined();
+    expect((fetchMock.mock.calls[7]?.[1]?.headers as Record<string, string>)['X-Babel-Auth-Token']).toBe(
+      'tok-ledger-c',
+    );
+
+    // Mutation clears cached /api/dry-run/lab ETag
+    await apiClient.mutateDryRunLab({ action: 'reset' });
+    await apiClient.getDryRunLab();
+    expect((fetchMock.mock.calls[9]?.[1]?.headers as Record<string, string>)['If-None-Match']).toBeUndefined();
+  });
+
   it('invalidates ETag cache on mutating requests, 401 responses, and auth token changes', async () => {
     setBabelAuthToken('tok-one');
 

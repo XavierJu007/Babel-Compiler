@@ -3,21 +3,28 @@ import {
   AlertCircle,
   Bot,
   Check,
-  CheckCircle2,
-  Circle,
   Code2,
   Copy,
+  Cpu,
+  Globe,
   Laptop,
   Settings,
   Sparkles,
   Stethoscope,
   Terminal,
 } from 'lucide-react';
-import type { HealthResponse, ProxyProtocolId, ProxySetupInfo } from '../../../api/types';
+import { apiClient } from '../../../api/client';
+import type {
+  HealthResponse,
+  ProbeResult,
+  ProxyProtocolId,
+  ProxySetupInfo,
+  TestUpstreamResponse,
+} from '../../../api/types';
 import ClientOnboardingPanel from '../../../components/proxy/ClientOnboardingPanel';
 import { copyToClipboard } from '../../../components/proxy/formatters';
 import Button from '../../../components/ui/Button';
-import StatusTag from '../../../components/ui/StatusTag';
+import StatusTag, { type StatusTone } from '../../../components/ui/StatusTag';
 import { useToast } from '../../../components/ui/ToastProvider';
 import { useRuntime } from '../../../runtime/RuntimeContext';
 import {
@@ -34,6 +41,18 @@ export interface FirstRunOnboardingProps {
   onTrafficProbeDone?: () => void;
 }
 
+interface UpstreamProbeOutcome {
+  status: 'passed' | 'failed';
+  data?: TestUpstreamResponse;
+  error?: string;
+}
+
+interface CompilerProbeOutcome {
+  status: 'passed' | 'failed';
+  data?: ProbeResult;
+  error?: string;
+}
+
 const CLIENT_OPTIONS: Array<{
   id: AiClientTarget;
   label: string;
@@ -46,6 +65,23 @@ const CLIENT_OPTIONS: Array<{
   { id: 'desktop', label: 'Desktop', protocol: 'openai', icon: <Laptop className="h-3.5 w-3.5" aria-hidden="true" /> },
   { id: 'sdk', label: 'SDK', protocol: 'openai', icon: <Code2 className="h-3.5 w-3.5" aria-hidden="true" /> },
 ];
+
+function stepBadgeClasses(state: 'passed' | 'failed' | 'warn' | 'optional' | 'active' | 'untested'): string {
+  switch (state) {
+    case 'passed':
+      return 'border-[var(--status-ok-border,var(--status-ok))] bg-[var(--status-ok-tint)] text-[var(--status-ok)]';
+    case 'failed':
+      return 'border-[var(--status-error)] bg-[var(--status-error-tint)] text-[var(--status-error)]';
+    case 'warn':
+      return 'border-[var(--status-warn)] bg-[var(--status-warn-tint)] text-[var(--status-warn)]';
+    case 'optional':
+      return 'border-[var(--border-hairline)] bg-[var(--status-local-tint)] text-[var(--status-local)]';
+    case 'active':
+      return 'border-[var(--accent-primary)] bg-[var(--accent-tint)] text-[var(--accent-fg)]';
+    default:
+      return 'border-[var(--border-hairline)] bg-[var(--bg-surface-2)] text-[var(--text-muted)]';
+  }
+}
 
 export default function FirstRunOnboarding({
   health,
@@ -60,10 +96,19 @@ export default function FirstRunOnboarding({
   const [showAiPrompt, setShowAiPrompt] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [showFullGuide, setShowFullGuide] = useState(false);
+
+  const [upstreamBusyProto, setUpstreamBusyProto] = useState<ProxyProtocolId | null>(null);
+  const [upstreamProbes, setUpstreamProbes] = useState<Partial<Record<ProxyProtocolId, UpstreamProbeOutcome>>>({});
+  const [compilerBusy, setCompilerBusy] = useState(false);
+  const [compilerProbe, setCompilerProbe] = useState<CompilerProbeOutcome | null>(null);
+
   const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
@@ -102,6 +147,7 @@ export default function FirstRunOnboarding({
         ? 'Gemini 上游'
         : 'OpenAI 上游';
   const activeUpstreamUrl = upstreamUrls[clientMeta.protocol];
+  const activeUpstreamProbe = upstreamProbes[clientMeta.protocol] ?? null;
 
   const compilerConfigured =
     compiler === 'ready' ||
@@ -167,31 +213,116 @@ export default function FirstRunOnboarding({
     }, 1800);
   };
 
+  const handleTestUpstream = async () => {
+    const proto = clientMeta.protocol;
+    setUpstreamBusyProto(proto);
+    try {
+      const res = await apiClient.testUpstream({
+        protocol: proto,
+        profile_name: health?.profile?.name || undefined,
+      });
+      if (!mountedRef.current) return;
+      const status: 'passed' | 'failed' = res.ok ? 'passed' : 'failed';
+      setUpstreamProbes((prev) => ({ ...prev, [proto]: { status, data: res } }));
+      pushToast({
+        title: res.ok
+          ? res.auth_checked
+            ? `${activeUpstreamLabel}连通与认证通过`
+            : `${activeUpstreamLabel}网络可达`
+          : `${activeUpstreamLabel}连通失败`,
+        description: res.detail,
+        tone: res.ok ? 'ok' : 'error',
+      });
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const msg = err instanceof Error ? err.message : '测试上游连通失败';
+      setUpstreamProbes((prev) => ({ ...prev, [proto]: { status: 'failed', error: msg } }));
+      pushToast({ title: `${activeUpstreamLabel}连通测试失败`, description: msg, tone: 'error' });
+    } finally {
+      if (mountedRef.current) {
+        setUpstreamBusyProto((prev) => (prev === proto ? null : prev));
+      }
+    }
+  };
+
+  const handleTestCompiler = async () => {
+    setCompilerBusy(true);
+    try {
+      const res = await apiClient.testCompiler({
+        profile_name: health?.profile?.name || undefined,
+      });
+      if (!mountedRef.current) return;
+      const status: 'passed' | 'failed' = res.ok ? 'passed' : 'failed';
+      setCompilerProbe({ status, data: res });
+      pushToast({
+        title: res.ok ? '编译器模型探测通过' : '编译器模型探测失败',
+        description: `${res.detail}${typeof res.latency_ms === 'number' ? ` · ${res.latency_ms} ms` : ''}`,
+        tone: res.ok ? 'ok' : 'error',
+      });
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const msg = err instanceof Error ? err.message : '探测编译器失败';
+      setCompilerProbe({ status: 'failed', error: msg });
+      pushToast({ title: '编译器模型探测失败', description: msg, tone: 'error' });
+    } finally {
+      if (mountedRef.current) {
+        setCompilerBusy(false);
+      }
+    }
+  };
+
+  const upstreamStepState: 'passed' | 'failed' | 'untested' = activeUpstreamProbe
+    ? activeUpstreamProbe.status
+    : 'untested';
+  const upstreamTag: { tone: StatusTone; label: string } =
+    activeUpstreamProbe?.status === 'passed'
+      ? { tone: 'ok', label: activeUpstreamProbe.data?.auth_checked ? '连通已验证' : '上游可达' }
+      : activeUpstreamProbe?.status === 'failed'
+        ? { tone: 'error', label: '连通失败' }
+        : activeUpstreamUrl
+          ? { tone: 'neutral', label: '未测试' }
+          : { tone: 'warn', label: '未配置' };
+
+  const compilerStepState: 'passed' | 'failed' | 'optional' | 'untested' = compilerProbe
+    ? compilerProbe.status
+    : compilerConfigured
+      ? 'untested'
+      : 'optional';
+  const compilerTag: { tone: StatusTone; label: string } =
+    compilerProbe?.status === 'passed'
+      ? { tone: 'ok', label: '探测通过' }
+      : compilerProbe?.status === 'failed'
+        ? { tone: 'error', label: '探测失败' }
+        : compilerConfigured
+          ? { tone: 'neutral', label: '未探测' }
+          : { tone: 'local', label: '可选 · 仅本地无损' };
+
+  const upstreamBusy = upstreamBusyProto === clientMeta.protocol;
+
   return (
     <div
       data-testid="first-run-onboarding"
       className="babel-hairline-panel space-y-5 p-4 sm:p-6"
     >
-      {/* Hero heading */}
-      <div className="space-y-1">
-        <div className="flex flex-wrap items-center gap-2">
-          <h2 className="m-0 text-lg font-semibold text-[var(--text-primary)]">连接你的 AI 客户端</h2>
-          <StatusTag tone={ctx.isCustomPort ? 'info' : 'neutral'} label={ctx.topologyLabel} />
+      {/* Hero heading + client target switcher */}
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="m-0 text-lg font-semibold text-[var(--text-primary)]">连接你的 AI 客户端</h2>
+              <StatusTag tone={ctx.isCustomPort ? 'info' : 'neutral'} label={ctx.topologyLabel} />
+            </div>
+            <p className="m-0 text-sm text-[var(--text-secondary)]">
+              保持现有模型与登录方式不变，按步骤验证连通后即可开始减少重复上下文的 Token 消耗。
+            </p>
+          </div>
+          <StatusTag
+            tone={isOffline ? 'error' : 'ok'}
+            label={isOffline ? 'Babel 服务已断开' : `代理监听 ${ctx.listenAddr}`}
+          />
         </div>
-        <p className="m-0 text-sm text-[var(--text-secondary)]">
-          保持现有模型与登录方式不变，开始减少重复上下文的 Token 消耗。
-        </p>
-      </div>
 
-      {/* Step 01: Select Client */}
-      <div className="space-y-2">
-        <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
-          <span className="inline-flex h-5 w-5 items-center justify-center rounded-[4px] bg-[var(--accent-tint)] font-mono text-[var(--accent-cyan)]">
-            01
-          </span>
-          <span>选择客户端</span>
-        </div>
-        <div className="flex flex-wrap gap-2" role="group" aria-label="选择要接入的客户端">
+        <div className="flex flex-wrap items-center gap-2" role="group" aria-label="选择要接入的客户端">
           {CLIENT_OPTIONS.map((opt) => {
             const active = selectedClient === opt.id;
             return (
@@ -215,204 +346,340 @@ export default function FirstRunOnboarding({
         </div>
       </div>
 
-      {/* Step 02: Verify Connection */}
-      <div className="space-y-2">
-        <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
-          <span className="inline-flex h-5 w-5 items-center justify-center rounded-[4px] bg-[var(--accent-tint)] font-mono text-[var(--accent-cyan)]">
-            02
-          </span>
-          <span>确认连接</span>
-        </div>
-
-        <div className="divide-y divide-[var(--border-subtle)] rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] text-xs">
-          {/* Row 1: Babel Proxy */}
-          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
-            <div className="flex min-w-0 items-center gap-2">
-              {isOffline ? (
-                <AlertCircle className="h-4 w-4 shrink-0 text-[var(--status-error)]" aria-hidden="true" />
-              ) : (
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--status-ok)]" aria-hidden="true" />
-              )}
-              <span className="font-medium text-[var(--text-primary)]">Babel 代理</span>
-              <span className="truncate font-mono text-[var(--text-secondary)]">
-                {ctx.listenAddr}
-                {ctx.origin !== `http://${ctx.listenAddr}` ? ` (${ctx.origin})` : ''}
+      {/* Guided 3-Step Live Verification Stepper */}
+      <ol
+        data-testid="onboarding-verification-stepper"
+        className="m-0 list-none divide-y divide-[var(--border-subtle)] rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-0"
+      >
+        {/* Step 1: Upstream configuration & connectivity check */}
+        <li
+          data-testid="onboarding-step-upstream"
+          data-step-status={upstreamStepState}
+          className="space-y-2.5 p-3.5 sm:p-4"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2.5">
+            <div className="flex min-w-0 flex-1 items-start gap-2.5">
+              <span
+                className={`mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[4px] border font-mono text-xs font-semibold tabular-nums ${stepBadgeClasses(
+                  activeUpstreamProbe?.status === 'passed'
+                    ? 'passed'
+                    : activeUpstreamProbe?.status === 'failed'
+                      ? 'failed'
+                      : activeUpstreamUrl
+                        ? 'active'
+                        : 'warn',
+                )}`}
+                aria-hidden="true"
+              >
+                {activeUpstreamProbe?.status === 'passed' ? <Check className="h-3.5 w-3.5" /> : '1'}
               </span>
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="m-0 text-xs font-semibold text-[var(--text-primary)]">
+                    上游服务配置与连通检查
+                  </h3>
+                  <StatusTag tone={upstreamTag.tone} label={upstreamTag.label} />
+                </div>
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-[var(--text-muted)]">
+                  <span className="text-[var(--text-secondary)]">{activeUpstreamLabel}</span>
+                  <span className="truncate">
+                    {activeUpstreamUrl || '尚未配置（需配置官方或中转站地址）'}
+                  </span>
+                </div>
+              </div>
             </div>
-            <StatusTag
-              tone={isOffline ? 'error' : 'ok'}
-              label={isOffline ? '服务已断开' : '监听就绪'}
-            />
-          </div>
 
-          {/* Row 2: Upstream */}
-          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
-            <div className="flex min-w-0 items-center gap-2">
-              {activeUpstreamUrl ? (
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--status-ok)]" aria-hidden="true" />
-              ) : (
-                <AlertCircle className="h-4 w-4 shrink-0 text-[var(--status-warn)]" aria-hidden="true" />
-              )}
-              <span className="font-medium text-[var(--text-primary)]">{activeUpstreamLabel}</span>
-              <span className="truncate font-mono text-[var(--text-muted)]">
-                {activeUpstreamUrl || '尚未配置（需配置官方或中转站地址）'}
-              </span>
-            </div>
-            {onNavigate && (
-              <Button size="sm" variant={activeUpstreamUrl ? 'ghost' : 'secondary'} onClick={() => onNavigate('settings')}>
-                <Settings className="h-3 w-3" aria-hidden="true" />
-                <span>{activeUpstreamUrl ? '修改' : '配置'}</span>
-              </Button>
-            )}
-          </div>
-
-          {/* Row 3: Compiler Model */}
-          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
-            <div className="flex min-w-0 items-center gap-2">
-              {compilerConfigured ? (
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--status-ok)]" aria-hidden="true" />
-              ) : (
-                <Circle className="h-4 w-4 shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
-              )}
-              <span className="font-medium text-[var(--text-primary)]">编译模型</span>
-              <span className="truncate font-mono text-[var(--text-muted)]">
-                {compilerConfigured
-                  ? `${compilerModelName || '已配置'}（支持语义压缩）`
-                  : '可选，当前仅使用 <1ms 本地无损压缩'}
-              </span>
-            </div>
-            {onNavigate && (
-              <Button size="sm" variant="ghost" onClick={() => onNavigate('settings')}>
-                <span>配置</span>
-              </Button>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* Step 03: Launch Client */}
-      <div className="space-y-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
-            <span className="inline-flex h-5 w-5 items-center justify-center rounded-[4px] bg-[var(--accent-tint)] font-mono text-[var(--accent-cyan)]">
-              03
-            </span>
-            <span>启动客户端</span>
-          </div>
-          <span className="font-mono text-xs text-[var(--text-muted)]">诊断：{ctx.doctorCmd} --json</span>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[var(--border-strong)] bg-[var(--bg-inset)] px-3 py-2.5">
-          <pre
-            data-testid="first-run-command"
-            className="m-0 min-w-0 flex-1 overflow-x-auto font-mono text-xs text-[var(--text-primary)]"
-          >
-            {primaryCommand}
-          </pre>
-          <Button
-            size="sm"
-            variant="primary"
-            onClick={() => void handleCopy('primary', '启动命令', primaryCommand)}
-          >
-            {copiedKey === 'primary' ? (
-              <>
-                <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>已复制</span>
-              </>
-            ) : (
-              <>
-                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>复制</span>
-              </>
-            )}
-          </Button>
-        </div>
-
-        <div className="font-mono text-xs text-[var(--text-muted)] break-all">{secondaryEnvHint}</div>
-
-        <div className="flex flex-wrap items-center gap-2 pt-1">
-          <Button
-            size="sm"
-            variant={showAiPrompt ? 'primary' : 'secondary'}
-            aria-expanded={showAiPrompt}
-            onClick={() => setShowAiPrompt((v) => !v)}
-          >
-            <Bot className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>发给 AI 帮我配</span>
-          </Button>
-          <Button
-            size="sm"
-            variant={showDiagnostics ? 'primary' : 'secondary'}
-            aria-expanded={showDiagnostics}
-            disabled={isOffline}
-            onClick={() => setShowDiagnostics((v) => !v)}
-          >
-            <Stethoscope className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>检查连接</span>
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            aria-expanded={showFullGuide}
-            onClick={() => setShowFullGuide((v) => !v)}
-          >
-            <span>{showFullGuide ? '收起完整接入矩阵' : '查看 LAN / 全部接入方式'}</span>
-          </Button>
-        </div>
-
-        {showAiPrompt && (
-          <div className="space-y-2 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-inset)] p-3">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-[var(--text-secondary)]">
-                复制下方提示词发给你的 AI 助手（含当前实例端口与验证步骤）
-              </span>
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
               <Button
                 size="sm"
                 variant="secondary"
-                onClick={() => void handleCopy('ai-prompt', 'AI 配置提示词', aiPrompt)}
+                disabled={isOffline || upstreamBusy}
+                loading={upstreamBusy}
+                onClick={() => void handleTestUpstream()}
               >
-                {copiedKey === 'ai-prompt' ? '已复制' : '复制提示词'}
+                <Globe className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>测试上游连通</span>
+              </Button>
+              {onNavigate && (
+                <Button
+                  size="sm"
+                  variant={activeUpstreamUrl ? 'ghost' : 'secondary'}
+                  onClick={() => onNavigate('settings')}
+                >
+                  <Settings className="h-3 w-3" aria-hidden="true" />
+                  <span>{activeUpstreamUrl ? '修改' : '配置'}</span>
+                </Button>
+              )}
+            </div>
+          </div>
+
+          {activeUpstreamProbe && (
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="onboarding-upstream-result"
+              className={`rounded-[4px] border px-3 py-2 text-xs ${
+                activeUpstreamProbe.status === 'passed'
+                  ? 'border-[var(--status-ok-border,var(--status-ok))] bg-[var(--status-ok-tint)] text-[var(--status-ok)]'
+                  : 'border-[var(--status-error)] bg-[var(--status-error-tint)] text-[var(--status-error)]'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums">
+                <span className="font-sans font-medium">
+                  {activeUpstreamProbe.error || activeUpstreamProbe.data?.detail || '上游检测完成'}
+                </span>
+                {activeUpstreamProbe.data && (
+                  <span>
+                    {activeUpstreamProbe.data.status_code !== undefined
+                      ? `HTTP ${activeUpstreamProbe.data.status_code} · `
+                      : ''}
+                    {activeUpstreamProbe.data.latency_ms} ms
+                  </span>
+                )}
+              </div>
+              {activeUpstreamProbe.data?.hint && (
+                <div className="mt-1 text-[var(--text-secondary)]">建议：{activeUpstreamProbe.data.hint}</div>
+              )}
+            </div>
+          )}
+        </li>
+
+        {/* Step 2: Compiler model probe */}
+        <li
+          data-testid="onboarding-step-compiler"
+          data-step-status={compilerStepState}
+          className="space-y-2.5 p-3.5 sm:p-4"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2.5">
+            <div className="flex min-w-0 flex-1 items-start gap-2.5">
+              <span
+                className={`mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[4px] border font-mono text-xs font-semibold tabular-nums ${stepBadgeClasses(
+                  compilerProbe?.status === 'passed'
+                    ? 'passed'
+                    : compilerProbe?.status === 'failed'
+                      ? 'failed'
+                      : compilerConfigured
+                        ? 'active'
+                        : 'optional',
+                )}`}
+                aria-hidden="true"
+              >
+                {compilerProbe?.status === 'passed' ? <Check className="h-3.5 w-3.5" /> : '2'}
+              </span>
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="m-0 text-xs font-semibold text-[var(--text-primary)]">
+                    编译器模型探测
+                  </h3>
+                  <StatusTag tone={compilerTag.tone} label={compilerTag.label} />
+                </div>
+                <div className="truncate font-mono text-xs text-[var(--text-muted)]">
+                  {compilerConfigured
+                    ? `${compilerModelName || '已配置'}（支持语义压缩与智能改写）`
+                    : '未配置编译模型仍可运行，默认执行 <1ms 本地无损压缩'}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              <Button
+                size="sm"
+                variant={compilerConfigured ? 'secondary' : 'ghost'}
+                disabled={isOffline || compilerBusy}
+                loading={compilerBusy}
+                onClick={() => void handleTestCompiler()}
+              >
+                <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>探测编译器</span>
+              </Button>
+              {onNavigate && (
+                <Button size="sm" variant="ghost" onClick={() => onNavigate('settings')}>
+                  <Settings className="h-3 w-3" aria-hidden="true" />
+                  <span>{compilerConfigured ? '修改' : '配置'}</span>
+                </Button>
+              )}
+            </div>
+          </div>
+
+          {compilerProbe && (
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="onboarding-compiler-result"
+              className={`rounded-[4px] border px-3 py-2 text-xs ${
+                compilerProbe.status === 'passed'
+                  ? 'border-[var(--status-ok-border,var(--status-ok))] bg-[var(--status-ok-tint)] text-[var(--status-ok)]'
+                  : 'border-[var(--status-error)] bg-[var(--status-error-tint)] text-[var(--status-error)]'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums">
+                <span className="font-sans font-medium">
+                  {compilerProbe.error || compilerProbe.data?.detail || '编译器探测完成'}
+                </span>
+                {compilerProbe.data && (
+                  <span>
+                    {compilerProbe.data.model ? `${compilerProbe.data.model} · ` : ''}
+                    {compilerProbe.data.latency_ms} ms
+                  </span>
+                )}
+              </div>
+              {compilerProbe.data?.hint && (
+                <div className="mt-1 text-[var(--text-secondary)]">建议：{compilerProbe.data.hint}</div>
+              )}
+            </div>
+          )}
+        </li>
+
+        {/* Step 3: Client setup recipe & live traffic listener */}
+        <li
+          data-testid="onboarding-step-traffic"
+          data-step-status={isOffline ? 'offline' : 'listening'}
+          className="space-y-3 p-3.5 sm:p-4"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="flex min-w-0 items-start gap-2.5">
+              <span
+                className={`mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[4px] border font-mono text-xs font-semibold tabular-nums ${stepBadgeClasses(
+                  isOffline ? 'failed' : 'active',
+                )}`}
+                aria-hidden="true"
+              >
+                {isOffline ? <AlertCircle className="h-3.5 w-3.5" /> : '3'}
+              </span>
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="m-0 text-xs font-semibold text-[var(--text-primary)]">
+                    客户端接入与实时流量监听
+                  </h3>
+                  <StatusTag
+                    tone={isOffline ? 'error' : 'info'}
+                    label={isOffline ? '监听离线' : '监听就绪'}
+                  />
+                </div>
+                <div className="font-mono text-xs text-[var(--text-muted)]">
+                  入口 {ctx.origin} · 诊断：{ctx.doctorCmd} --json
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-2.5 pl-0 sm:pl-8">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2.5">
+              <pre
+                data-testid="first-run-command"
+                className="m-0 min-w-0 flex-1 overflow-x-auto font-mono text-xs text-[var(--text-primary)]"
+              >
+                {primaryCommand}
+              </pre>
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => void handleCopy('primary', '启动命令', primaryCommand)}
+              >
+                {copiedKey === 'primary' ? (
+                  <>
+                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>已复制</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>复制</span>
+                  </>
+                )}
               </Button>
             </div>
-            <pre className="m-0 overflow-x-auto whitespace-pre-wrap font-mono text-xs leading-relaxed text-[var(--text-primary)]">
-              {aiPrompt}
-            </pre>
+
+            <div className="break-all font-mono text-xs text-[var(--text-muted)]">{secondaryEnvHint}</div>
+
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <Button
+                size="sm"
+                variant={showAiPrompt ? 'primary' : 'secondary'}
+                aria-expanded={showAiPrompt}
+                onClick={() => setShowAiPrompt((v) => !v)}
+              >
+                <Bot className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>发给 AI 帮我配</span>
+              </Button>
+              <Button
+                size="sm"
+                variant={showDiagnostics ? 'primary' : 'secondary'}
+                aria-expanded={showDiagnostics}
+                disabled={isOffline}
+                onClick={() => setShowDiagnostics((v) => !v)}
+              >
+                <Stethoscope className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>检查连接</span>
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-expanded={showFullGuide}
+                onClick={() => setShowFullGuide((v) => !v)}
+              >
+                <span>{showFullGuide ? '收起完整接入矩阵' : '查看 LAN / 全部接入方式'}</span>
+              </Button>
+            </div>
+
+            {showAiPrompt && (
+              <div className="space-y-2 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-[var(--text-secondary)]">
+                    复制下方提示词发给你的 AI 助手（含当前实例端口与验证步骤）
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => void handleCopy('ai-prompt', 'AI 配置提示词', aiPrompt)}
+                  >
+                    {copiedKey === 'ai-prompt' ? '已复制' : '复制提示词'}
+                  </Button>
+                </div>
+                <pre className="m-0 overflow-x-auto whitespace-pre-wrap font-mono text-xs leading-relaxed text-[var(--text-primary)]">
+                  {aiPrompt}
+                </pre>
+              </div>
+            )}
+
+            {showDiagnostics && (
+              <ProxyDiagnosticsPanel
+                defaultProtocol={clientMeta.protocol}
+                onCompleted={onTrafficProbeDone}
+              />
+            )}
+
+            {showFullGuide && (
+              <div className="pt-1">
+                <ClientOnboardingPanel health={health} setup={setup} />
+              </div>
+            )}
+
+            {/* Live traffic readiness indicator */}
+            <div
+              data-testid="onboarding-traffic-readiness"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-muted)]"
+            >
+              <div className="flex items-center gap-2">
+                <span
+                  className={`h-2 w-2 shrink-0 rounded-[1.5px] ${
+                    isOffline ? 'bg-[var(--status-error)]' : 'bg-[var(--accent-cyan)] animate-pulse'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span>
+                  {isOffline
+                    ? '服务已断开，重连后将自动监听首条客户端请求。'
+                    : '等待第一条客户端请求……收到流量后将自动切换为实时运行控制台。'}
+                </span>
+              </div>
+              <span className="font-mono text-xs text-[var(--text-faint)]">
+                首次出现的内容会先原文透传并在后台预热
+              </span>
+            </div>
           </div>
-        )}
-
-        {showDiagnostics && (
-          <ProxyDiagnosticsPanel
-            defaultProtocol={clientMeta.protocol}
-            onCompleted={onTrafficProbeDone}
-          />
-        )}
-
-        {showFullGuide && (
-          <div className="pt-2">
-            <ClientOnboardingPanel health={health} setup={setup} />
-          </div>
-        )}
-      </div>
-
-      {/* Waiting for first request footer */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3 text-xs text-[var(--text-muted)]">
-        <div className="flex items-center gap-2">
-          <span
-            className={`h-2 w-2 rounded-[1.5px] ${
-              isOffline ? 'bg-[var(--status-error)]' : 'bg-[var(--accent-cyan)] animate-pulse'
-            }`}
-            aria-hidden="true"
-          />
-          <span>
-            {isOffline
-              ? '服务已断开，重连后将自动监听首条客户端请求。'
-              : '等待第一条客户端请求……收到流量后将自动切换为实时运行控制台。'}
-          </span>
-        </div>
-        <span className="font-mono text-xs text-[var(--text-faint)]">
-          首次出现的内容会先原文透传并在后台预热
-        </span>
-      </div>
+        </li>
+      </ol>
     </div>
   );
 }

@@ -9,6 +9,10 @@ export interface BabelLatticeSceneProps {
   interactive?: boolean;
   compressionRatioPct?: number;
   paused?: boolean;
+  requestsTotal?: number;
+  adoptedTotal?: number;
+  fastPathTotal?: number;
+  circuitState?: string;
 }
 
 interface Palette {
@@ -18,6 +22,8 @@ interface Palette {
   lossless: string;
   llm: string;
   ring: string;
+  waistWarn: string;
+  waistOpen: string;
 }
 
 const THEME_PALETTES: Record<ResolvedTheme, Palette> = {
@@ -28,6 +34,8 @@ const THEME_PALETTES: Record<ResolvedTheme, Palette> = {
     lossless: '#34d399',
     llm: '#6c8cff',
     ring: '#38d9f5',
+    waistWarn: '#f59e0b',
+    waistOpen: '#fb923c',
   },
   dark: {
     primary: '#5e6ad2',
@@ -36,6 +44,8 @@ const THEME_PALETTES: Record<ResolvedTheme, Palette> = {
     lossless: '#27a644',
     llm: '#7a88ff',
     ring: '#7a88ff',
+    waistWarn: '#e5a00d',
+    waistOpen: '#f97316',
   },
   light: {
     primary: '#2f45c5',
@@ -44,8 +54,47 @@ const THEME_PALETTES: Record<ResolvedTheme, Palette> = {
     lossless: '#0f6b3d',
     llm: '#2f45c5',
     ring: '#2f45c5',
+    waistWarn: '#8f4b04',
+    waistOpen: '#9a3412',
   },
 };
+
+export function computeLosslessWeight(fastPathTotal: number, adoptedTotal: number): number {
+  const safeFast = Number.isFinite(fastPathTotal) ? Math.max(0, fastPathTotal) : 0;
+  const safeAdopted = Number.isFinite(adoptedTotal) ? Math.max(0, adoptedTotal) : 0;
+  return Math.max(0, Math.min(1, safeFast / Math.max(1, safeAdopted)));
+}
+
+export function computeLaneLosslessAllocation(
+  laneCount: number,
+  fastPathTotal: number,
+  adoptedTotal: number,
+): boolean[] {
+  const count = Math.max(0, Math.floor(laneCount));
+  if (count === 0) return [];
+  const weight = computeLosslessWeight(fastPathTotal, adoptedTotal);
+  const losslessCount = Math.round(count * weight);
+  return Array.from({ length: count }, (_, idx) => {
+    if (losslessCount <= 0) return false;
+    if (losslessCount >= count) return true;
+    return Math.floor(((idx + 1) * losslessCount) / count) > Math.floor((idx * losslessCount) / count);
+  });
+}
+
+export function resolveCircuitWaistTint(
+  theme: ResolvedTheme,
+  circuitState?: string,
+): { color: string; isDegraded: boolean; normalizedState: string } {
+  const palette = THEME_PALETTES[theme];
+  const normalizedState = String(circuitState || 'CLOSED').trim().toUpperCase() || 'CLOSED';
+  if (normalizedState === 'CLOSED') {
+    return { color: palette.secondary, isDegraded: false, normalizedState };
+  }
+  if (normalizedState === 'HALF-OPEN') {
+    return { color: palette.waistWarn, isDegraded: true, normalizedState };
+  }
+  return { color: palette.waistOpen, isDegraded: true, normalizedState };
+}
 
 interface OrbitState {
   targetYaw: number;
@@ -70,6 +119,10 @@ function CompressionFlowLattice({
   interactive,
   compressionRatioPct,
   paused,
+  requestsTotal,
+  adoptedTotal,
+  fastPathTotal,
+  circuitState,
   orbitRef,
   inspectedIdx,
   onInspectNode,
@@ -78,6 +131,10 @@ function CompressionFlowLattice({
   interactive: boolean;
   compressionRatioPct: number;
   paused: boolean;
+  requestsTotal: number;
+  adoptedTotal: number;
+  fastPathTotal: number;
+  circuitState: string;
   orbitRef: React.MutableRefObject<OrbitState>;
   inspectedIdx: number | null;
   onInspectNode: (idx: number | null) => void;
@@ -85,14 +142,53 @@ function CompressionFlowLattice({
   const groupRef = useRef<THREE.Group>(null);
   const ringRef = useRef<THREE.Mesh>(null);
   const pulseRefs = useRef<Array<THREE.Mesh | null>>([]);
+  const pulseMatRefs = useRef<Array<THREE.MeshBasicMaterial | null>>([]);
   const autoYawRef = useRef(0.18);
+  const phaseRef = useRef(0);
+  const prevRequestsRef = useRef(requestsTotal);
+  const burstRef = useRef(0);
+  const reducedMotionRef = useRef(
+    typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches),
+  );
+
   const palette = THEME_PALETTES[theme];
   const lineOpacity = theme === 'light' ? 0.34 : 0.46;
+  const waistTint = resolveCircuitWaistTint(theme, circuitState);
 
   const clampedRatio = Math.max(5, Math.min(85, Number.isFinite(compressionRatioPct) ? compressionRatioPct : 32));
   const retainedFactor = 1 - clampedRatio / 100;
+  const losslessWeight = computeLosslessWeight(fastPathTotal, adoptedTotal);
 
-  const { primaryGeometry, secondaryGeometry, nodeData, lanes } = useMemo(() => {
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return undefined;
+    const mql = window.matchMedia('(prefers-reduced-motion: reduce)');
+    reducedMotionRef.current = mql.matches;
+    const onChange = (event: MediaQueryListEvent) => {
+      reducedMotionRef.current = event.matches;
+      if (event.matches) {
+        burstRef.current = 0;
+      }
+    };
+    mql.addEventListener?.('change', onChange);
+    return () => mql.removeEventListener?.('change', onChange);
+  }, []);
+
+  useEffect(() => {
+    if (requestsTotal > prevRequestsRef.current && !reducedMotionRef.current) {
+      burstRef.current = 1;
+    }
+    prevRequestsRef.current = requestsTotal;
+  }, [requestsTotal]);
+
+  const {
+    primaryGeometry,
+    losslessGeometry,
+    llmGeometry,
+    waistGeometry,
+    nodeData,
+    lanes,
+  } = useMemo(() => {
     const leftNodes: Array<[number, number, number]> = [];
     const centerNodes: Array<[number, number, number]> = [];
     const rightNodes: Array<[number, number, number]> = [];
@@ -124,80 +220,113 @@ function CompressionFlowLattice({
       rightNodes.push([x, Math.sin(a) * rightRadius, Math.cos(a) * rightRadius]);
     }
 
+    const laneAllocation = computeLaneLosslessAllocation(rightCount, fastPathTotal, adoptedTotal);
+
     const primaryCoords: number[] = [];
-    const secondaryCoords: number[] = [];
-    const flowLanes: Array<{ start: [number, number, number]; mid: [number, number, number]; end: [number, number, number]; isLossless: boolean }> = [];
+    const losslessCoords: number[] = [];
+    const llmCoords: number[] = [];
+    const waistCoords: number[] = [];
+    const flowLanes: Array<{
+      start: [number, number, number];
+      mid: [number, number, number];
+      end: [number, number, number];
+      isLossless: boolean;
+    }> = [];
 
     // Connect dense left nodes into center contraction waist
     leftNodes.forEach((ln, idx) => {
       const cn = centerNodes[idx % centerNodes.length];
-      const target = idx % 2 === 0 ? primaryCoords : secondaryCoords;
-      target.push(ln[0], ln[1], ln[2], cn[0], cn[1], cn[2]);
-      // Ring adjacency on left
+      primaryCoords.push(ln[0], ln[1], ln[2], cn[0], cn[1], cn[2]);
       const nextLeft = leftNodes[(idx + 1) % leftNodes.length];
       if (Math.abs(ln[0] - nextLeft[0]) < 0.1) {
         primaryCoords.push(ln[0], ln[1], ln[2], nextLeft[0], nextLeft[1], nextLeft[2]);
       }
     });
 
-    // Center contraction hexagon
+    // Center contraction hexagon (tinted amber/coral when circuit !== CLOSED)
     for (let i = 0; i < centerNodes.length; i++) {
       const a = centerNodes[i];
       const b = centerNodes[(i + 1) % centerNodes.length];
-      secondaryCoords.push(a[0], a[1], a[2], b[0], b[1], b[2]);
+      waistCoords.push(a[0], a[1], a[2], b[0], b[1], b[2]);
     }
 
-    // Connect center waist out to sparse right nodes
+    // Connect center waist out to sparse right nodes, weighted emerald (lossless) vs indigo (LLM)
     rightNodes.forEach((rn, idx) => {
       const cn = centerNodes[idx % centerNodes.length];
-      secondaryCoords.push(cn[0], cn[1], cn[2], rn[0], rn[1], rn[2]);
+      const isLossless = Boolean(laneAllocation[idx]);
+      const targetCoords = isLossless ? losslessCoords : llmCoords;
+      targetCoords.push(cn[0], cn[1], cn[2], rn[0], rn[1], rn[2]);
       const ln = leftNodes[(idx * 2) % leftNodes.length];
-      flowLanes.push({ start: ln, mid: cn, end: rn, isLossless: idx % 2 === 0 });
+      flowLanes.push({ start: ln, mid: cn, end: rn, isLossless });
     });
 
-    const allNodes: Array<{ pos: [number, number, number]; zone: 'original' | 'compress' | 'sent' }> = [
+    const allNodes: Array<{
+      pos: [number, number, number];
+      zone: 'original' | 'compress' | 'sent';
+      isLossless?: boolean;
+    }> = [
       ...leftNodes.map((pos) => ({ pos, zone: 'original' as const })),
       ...centerNodes.map((pos) => ({ pos, zone: 'compress' as const })),
-      ...rightNodes.map((pos) => ({ pos, zone: 'sent' as const })),
+      ...rightNodes.map((pos, idx) => ({
+        pos,
+        zone: 'sent' as const,
+        isLossless: Boolean(laneAllocation[idx]),
+      })),
     ];
 
     return {
       primaryGeometry: buildSegmentsGeometry(primaryCoords),
-      secondaryGeometry: buildSegmentsGeometry(secondaryCoords),
+      losslessGeometry: buildSegmentsGeometry(losslessCoords),
+      llmGeometry: buildSegmentsGeometry(llmCoords),
+      waistGeometry: buildSegmentsGeometry(waistCoords),
       nodeData: allNodes,
       lanes: flowLanes,
     };
-  }, [retainedFactor]);
+  }, [adoptedTotal, fastPathTotal, retainedFactor]);
 
   useEffect(() => {
     return () => {
       primaryGeometry.dispose();
-      secondaryGeometry.dispose();
+      losslessGeometry.dispose();
+      llmGeometry.dispose();
+      waistGeometry.dispose();
     };
-  }, [primaryGeometry, secondaryGeometry]);
+  }, [llmGeometry, losslessGeometry, primaryGeometry, waistGeometry]);
 
-  const { primaryMaterial, secondaryMaterial } = useMemo(
+  const { primaryMaterial, losslessMaterial, llmMaterial, waistMaterial } = useMemo(
     () => ({
       primaryMaterial: new THREE.LineBasicMaterial({
         color: palette.primary,
         transparent: true,
-        opacity: lineOpacity,
+        opacity: lineOpacity * 0.85,
       }),
-      secondaryMaterial: new THREE.LineBasicMaterial({
-        color: palette.secondary,
+      losslessMaterial: new THREE.LineBasicMaterial({
+        color: palette.lossless,
         transparent: true,
-        opacity: lineOpacity,
+        opacity: lineOpacity + losslessWeight * 0.14,
+      }),
+      llmMaterial: new THREE.LineBasicMaterial({
+        color: palette.llm,
+        transparent: true,
+        opacity: lineOpacity + (1 - losslessWeight) * 0.14,
+      }),
+      waistMaterial: new THREE.LineBasicMaterial({
+        color: waistTint.color,
+        transparent: true,
+        opacity: waistTint.isDegraded ? Math.min(0.95, lineOpacity + 0.35) : Math.min(0.85, lineOpacity + 0.2),
       }),
     }),
-    [palette.primary, palette.secondary, lineOpacity],
+    [lineOpacity, losslessWeight, palette.llm, palette.lossless, palette.primary, waistTint.color, waistTint.isDegraded],
   );
 
   useEffect(() => {
     return () => {
       primaryMaterial.dispose();
-      secondaryMaterial.dispose();
+      losslessMaterial.dispose();
+      llmMaterial.dispose();
+      waistMaterial.dispose();
     };
-  }, [primaryMaterial, secondaryMaterial]);
+  }, [llmMaterial, losslessMaterial, primaryMaterial, waistMaterial]);
 
   useFrame((state, delta) => {
     if (paused || (typeof document !== 'undefined' && document.hidden)) return;
@@ -206,8 +335,21 @@ function CompressionFlowLattice({
 
     const orbit = orbitRef.current;
     const clampedDelta = Math.min(0.05, delta);
-    if (!orbit.dragging) {
-      autoYawRef.current += clampedDelta * 0.05;
+    const reducedMotion = reducedMotionRef.current;
+
+    if (reducedMotion) {
+      burstRef.current = 0;
+    } else if (burstRef.current > 0) {
+      burstRef.current = THREE.MathUtils.damp(burstRef.current, 0, 2.8, clampedDelta);
+      if (burstRef.current < 0.005) {
+        burstRef.current = 0;
+      }
+    }
+
+    const burst = burstRef.current;
+
+    if (!orbit.dragging && !reducedMotion) {
+      autoYawRef.current += clampedDelta * (0.05 + burst * 0.08);
     }
 
     const desiredYaw = autoYawRef.current + (interactive ? orbit.targetYaw + orbit.hoverX * 0.25 : 0);
@@ -215,11 +357,26 @@ function CompressionFlowLattice({
     group.rotation.y = THREE.MathUtils.damp(group.rotation.y, desiredYaw, 6, clampedDelta);
     group.rotation.x = THREE.MathUtils.damp(group.rotation.x, desiredPitch, 6, clampedDelta);
 
+    // Accumulate phase smoothly so burst accelerates flow without phase discontinuity.
+    if (!reducedMotion) {
+      phaseRef.current += clampedDelta * (1 + burst * 2.4);
+    }
+    const flowClock = phaseRef.current;
+    const pulseScale = 1 + burst * 0.45;
+    const pulseOpacity = Math.min(1, 0.84 + burst * 0.16);
+
+    losslessMaterial.opacity = Math.min(0.95, lineOpacity + losslessWeight * 0.14 + burst * 0.22);
+    llmMaterial.opacity = Math.min(0.95, lineOpacity + (1 - losslessWeight) * 0.14 + burst * 0.22);
+    waistMaterial.opacity = Math.min(
+      0.98,
+      (waistTint.isDegraded ? lineOpacity + 0.35 : lineOpacity + 0.2) + burst * 0.2,
+    );
+
     const t = state.clock.getElapsedTime();
     lanes.forEach((lane, idx) => {
       const mesh = pulseRefs.current[idx];
       if (!mesh) return;
-      const progress = (t * (lane.isLossless ? 0.28 : 0.2) + idx / Math.max(1, lanes.length)) % 1;
+      const progress = (flowClock * (lane.isLossless ? 0.28 : 0.2) + idx / Math.max(1, lanes.length)) % 1;
       const p0 = progress < 0.5 ? lane.start : lane.mid;
       const p1 = progress < 0.5 ? lane.mid : lane.end;
       const localF = progress < 0.5 ? progress * 2 : (progress - 0.5) * 2;
@@ -228,13 +385,22 @@ function CompressionFlowLattice({
         p0[1] + (p1[1] - p0[1]) * localF,
         p0[2] + (p1[2] - p0[2]) * localF,
       );
-      mesh.rotation.y = t * 1.2 + idx;
+      mesh.scale.setScalar(pulseScale);
+      if (!reducedMotion) {
+        mesh.rotation.y = flowClock * 1.2 + idx;
+      }
+      const mat = pulseMatRefs.current[idx];
+      if (mat) {
+        mat.opacity = pulseOpacity;
+      }
     });
 
     if (ringRef.current && inspectedIdx !== null) {
-      const pulse = 1 + 0.1 * Math.sin(t * 4);
+      const pulse = reducedMotion ? 1 : 1 + 0.1 * Math.sin(t * 4);
       ringRef.current.scale.set(pulse, pulse, pulse);
-      ringRef.current.rotation.z += clampedDelta;
+      if (!reducedMotion) {
+        ringRef.current.rotation.z += clampedDelta;
+      }
     }
   });
 
@@ -243,7 +409,9 @@ function CompressionFlowLattice({
   return (
     <group ref={groupRef} rotation={[0.14, 0.18, 0]}>
       <lineSegments geometry={primaryGeometry} material={primaryMaterial} />
-      <lineSegments geometry={secondaryGeometry} material={secondaryMaterial} />
+      <lineSegments geometry={losslessGeometry} material={losslessMaterial} />
+      <lineSegments geometry={llmGeometry} material={llmMaterial} />
+      <lineSegments geometry={waistGeometry} material={waistMaterial} />
 
       {lanes.map((lane, idx) => (
         <mesh
@@ -253,7 +421,14 @@ function CompressionFlowLattice({
           }}
         >
           <octahedronGeometry args={[0.045, 0]} />
-          <meshBasicMaterial color={lane.isLossless ? palette.lossless : palette.llm} transparent opacity={0.9} />
+          <meshBasicMaterial
+            ref={(el) => {
+              pulseMatRefs.current[idx] = el;
+            }}
+            color={lane.isLossless ? palette.lossless : palette.llm}
+            transparent
+            opacity={0.86}
+          />
         </mesh>
       ))}
 
@@ -262,15 +437,17 @@ function CompressionFlowLattice({
         const color = isInspected
           ? palette.ring
           : node.zone === 'compress'
-            ? palette.secondary
+            ? waistTint.color
             : node.zone === 'sent'
-              ? palette.lossless
+              ? node.isLossless
+                ? palette.lossless
+                : palette.llm
               : palette.node;
         return (
           <mesh
             key={idx}
             position={node.pos}
-            scale={isInspected ? 1.55 : node.zone === 'compress' ? 1.15 : 1}
+            scale={isInspected ? 1.55 : node.zone === 'compress' ? (waistTint.isDegraded ? 1.28 : 1.15) : 1}
             onPointerOver={
               interactive
                 ? (e) => {
@@ -282,7 +459,11 @@ function CompressionFlowLattice({
             onPointerOut={interactive ? () => onInspectNode(null) : undefined}
           >
             <boxGeometry args={[0.055, 0.055, 0.055]} />
-            <meshBasicMaterial color={color} transparent opacity={isInspected ? 1 : 0.78} />
+            <meshBasicMaterial
+              color={color}
+              transparent
+              opacity={isInspected ? 1 : node.zone === 'compress' && waistTint.isDegraded ? 0.94 : 0.78}
+            />
           </mesh>
         );
       })}
@@ -303,6 +484,10 @@ export default function BabelLatticeScene({
   interactive = true,
   compressionRatioPct = 32,
   paused = false,
+  requestsTotal = 0,
+  adoptedTotal = 0,
+  fastPathTotal = 0,
+  circuitState = 'CLOSED',
 }: BabelLatticeSceneProps) {
   const [inspectedIdx, setInspectedIdx] = useState<number | null>(null);
   const lastDragRef = useRef<{ x: number; y: number } | null>(null);
@@ -315,6 +500,8 @@ export default function BabelLatticeScene({
   });
 
   const palette = THEME_PALETTES[theme];
+  const waistTint = resolveCircuitWaistTint(theme, circuitState);
+  const losslessWeight = computeLosslessWeight(fastPathTotal, adoptedTotal);
 
   return (
     <div
@@ -327,6 +514,9 @@ export default function BabelLatticeScene({
         .join(' ')}
       data-lattice-mode="r3f-webgl"
       data-lattice-interactive={interactive ? 'true' : 'false'}
+      data-circuit-state={waistTint.normalizedState}
+      data-lossless-weight={losslessWeight.toFixed(2)}
+      data-requests-total={String(requestsTotal)}
       aria-label="Babel 3D 压缩晶格拓扑"
       onPointerDown={
         interactive
@@ -389,6 +579,10 @@ export default function BabelLatticeScene({
           interactive={interactive}
           compressionRatioPct={compressionRatioPct}
           paused={paused}
+          requestsTotal={requestsTotal}
+          adoptedTotal={adoptedTotal}
+          fastPathTotal={fastPathTotal}
+          circuitState={waistTint.normalizedState}
           orbitRef={orbitRef}
           inspectedIdx={inspectedIdx}
           onInspectNode={setInspectedIdx}
@@ -401,12 +595,20 @@ export default function BabelLatticeScene({
           <span>原始输入节点</span>
         </span>
         <span className="inline-flex items-center gap-1.5">
-          <span className="h-1.5 w-1.5 rounded-[1px]" style={{ backgroundColor: palette.secondary }} />
-          <span>压缩收敛核心</span>
+          <span className="h-1.5 w-1.5 rounded-[1px]" style={{ backgroundColor: waistTint.color }} />
+          <span>
+            {waistTint.isDegraded
+              ? `压缩核心 (${waistTint.normalizedState})`
+              : '压缩收敛核心'}
+          </span>
         </span>
         <span className="inline-flex items-center gap-1.5">
           <span className="h-1.5 w-1.5 rounded-[1px]" style={{ backgroundColor: palette.lossless }} />
-          <span>实际发送节点</span>
+          <span>无损快路径 {Math.round(losslessWeight * 100)}%</span>
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="h-1.5 w-1.5 rounded-[1px]" style={{ backgroundColor: palette.llm }} />
+          <span>语义编译 {Math.round((1 - losslessWeight) * 100)}%</span>
         </span>
       </div>
     </div>

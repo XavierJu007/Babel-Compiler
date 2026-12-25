@@ -38,6 +38,13 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
     ],
   },
   {
+    title: '实时请求与历史列表',
+    items: [
+      { keys: ['↑', '↓'], description: '在实时请求流与历史审计列表中上下移动行焦点' },
+      { keys: ['Enter'], description: '打开当前焦点行的请求详情检查器' },
+    ],
+  },
+  {
     title: '提示词编译台',
     items: [
       { keys: ['⌘ / Ctrl', '↵'], description: '立即触发编译（或停止进行中的流式编译）' },

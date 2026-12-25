@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -75,7 +75,7 @@ export function setCachedLogDetail(
   }
 }
 
-export default function LiveRequestList({
+function LiveRequestListInner({
   authRevision,
   refreshSignal = 0,
   compactMobileLimit = 5,
@@ -97,6 +97,7 @@ export default function LiveRequestList({
   // Request Inspector drawer state
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [activeLog, setActiveLog] = useState<ProxyLog | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
 
@@ -107,6 +108,7 @@ export default function LiveRequestList({
   const detailsByIdRef = useRef<Map<string, ProxyLog>>(new Map());
   const detailAbortRef = useRef<AbortController | null>(null);
   const exportAbortRef = useRef<AbortController | null>(null);
+  const rowRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const activeApiFilter = useMemo(
     () => FILTER_OPTIONS.find((item) => item.id === filterKey)?.apiFilter ?? 'all',
@@ -162,7 +164,12 @@ export default function LiveRequestList({
   const totalPages = Math.max(1, pagination?.total_pages ?? 1);
   const filteredTotal = pagination?.filtered_total ?? logs.length;
 
+  useEffect(() => {
+    rowRefs.current.length = logs.length;
+  }, [logs.length]);
+
   const openInspector = useCallback(async (log: ProxyLog) => {
+    setSelectedId(log.id);
     setInspectorOpen(true);
     setDetailError(null);
     const cached = getCachedLogDetail(detailsByIdRef.current, log.id);
@@ -281,6 +288,7 @@ export default function LiveRequestList({
       detailAbortRef.current?.abort();
       setInspectorOpen(false);
       setActiveLog(null);
+      setSelectedId(null);
       detailsByIdRef.current.clear();
       setPage(1);
       await logsQuery.refetch({ silent: false });
@@ -335,6 +343,9 @@ export default function LiveRequestList({
           <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">实时请求</h2>
           <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
             共 {filteredTotal.toLocaleString()} 条
+          </span>
+          <span className="hidden font-mono text-xs text-[var(--text-faint)] lg:inline">
+            ↑/↓ 切换行 · Enter 打开详情
           </span>
           {stale && <StatusTag tone="warn" label="数据已过期" />}
         </div>
@@ -526,15 +537,40 @@ export default function LiveRequestList({
             });
             const tokenPair = formatTokenSummary(log);
             const hideOnCompactMobile = !mobileShowAll && idx >= compactMobileLimit;
+            const isSelected = selectedId === log.id;
 
             return (
               <button
                 key={log.id}
+                ref={(el) => {
+                  rowRefs.current[idx] = el;
+                }}
                 type="button"
+                data-selected={isSelected ? 'true' : 'false'}
                 onClick={() => void openInspector(log)}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    const nextIdx = Math.min(logs.length - 1, idx + 1);
+                    setSelectedId(logs[nextIdx].id);
+                    rowRefs.current[nextIdx]?.focus();
+                  } else if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    const prevIdx = Math.max(0, idx - 1);
+                    setSelectedId(logs[prevIdx].id);
+                    rowRefs.current[prevIdx]?.focus();
+                  } else if (e.key === 'Enter') {
+                    e.preventDefault();
+                    setSelectedId(log.id);
+                    void openInspector(log);
+                  } else if (e.key === 'Escape' && !inspectorOpen && !confirmClear) {
+                    setSelectedId(null);
+                  }
+                }}
                 className={[
                   hideOnCompactMobile ? 'hidden md:flex' : 'flex',
-                  'w-full flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-left transition-colors hover:bg-[var(--bg-surface-2)]',
+                  'w-full flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-left transition-colors focus:outline-none focus-visible:shadow-[inset_0_0_0_2px_var(--accent-cyan)]',
+                  isSelected ? 'bg-[var(--accent-tint)]/35' : 'hover:bg-[var(--bg-surface-2)]',
                 ].join(' ')}
               >
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -653,3 +689,8 @@ export default function LiveRequestList({
     </section>
   );
 }
+
+const LiveRequestList = memo(LiveRequestListInner);
+LiveRequestList.displayName = 'LiveRequestList';
+
+export default LiveRequestList;

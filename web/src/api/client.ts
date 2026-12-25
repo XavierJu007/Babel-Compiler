@@ -70,7 +70,13 @@ function emitAuthRequired(payload: AuthEventPayload): void {
 }
 
 const MAX_ETAG_CACHE_ENTRIES = 64;
-const ETAG_CACHEABLE_PATHS = new Set(['/api/logs', '/api/history', '/api/savings']);
+const ETAG_CACHEABLE_PATHS = new Set([
+  '/api/logs',
+  '/api/history',
+  '/api/savings',
+  '/api/ledger',
+  '/api/dry-run/lab',
+]);
 
 interface EtagCacheEntry {
   etag: string;
